@@ -1,3 +1,21 @@
+// =============================================================================
+// libs/svpp_wavedb/src/fst_writer.cpp — Streaming Binary FST Waveform Writer
+// =============================================================================
+//
+// @file fst_writer.cpp
+// @brief Implements `MatchesDumpFilter()` and `FstWriter` zlib-compressed
+//        VCDATA/GEOM/HIER/HDR block streaming.
+//
+// Invariants:
+//   - Non-monotonic timestamps passed to `RecordChange()` are clamped to
+//     `global_end_time` so delta time tables never suffer unsigned underflow.
+//   - Any I/O or compression error during automatic `FlushVcBlock()` inside
+//     `RecordChange()` is latched into `sticky_error` and propagated on `Flush()`
+//     and `Close()`.
+//   - Shares `detail::FormatArrayElementSuffix()` and `detail::HierNode` with
+//     `wavedb.cpp` and `wavedb_vcd.cpp`.
+// =============================================================================
+
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -5,15 +23,15 @@
 #include <cstdint>
 #include <cstring>
 #include <fstream>
-#include <map>
-#include <set>
+#include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "fst_internal.hpp"
 #include "svpp/wavedb/fst.hpp"
+#include "wavedb_internal.hpp"
 
 namespace svpp::wavedb {
 
@@ -76,58 +94,12 @@ void EncodeVcEvent(std::vector<uint8_t>& stream, uint32_t width, uint64_t tdelta
   }
 }
 
-struct HierNode {
-  std::string name;
-  std::vector<std::unique_ptr<HierNode>> children;
-  std::unordered_map<std::string, size_t> child_index;
-  struct VarEntry {
-    std::string leaf_name;
-    uint32_t width = 1;
-    bool is_wire = false;
-    bool is_real = false;
-    uint32_t orig_index = 0;
-  };
-  std::vector<VarEntry> vars;
-};
-
-void InsertSignalIntoTree(HierNode& root, std::string_view full_path, uint32_t width, bool is_wire,
-                          uint32_t orig_index, bool is_real = false) {
-  HierNode* cur = &root;
-  size_t pos = 0;
-  while (true) {
-    const size_t dot = full_path.find('.', pos);
-    if (dot == std::string_view::npos) {
-      cur->vars.push_back(HierNode::VarEntry{
-          .leaf_name = std::string(full_path.substr(pos)),
-          .width = std::max<uint32_t>(1u, is_real ? 64u : width),
-          .is_wire = is_wire,
-          .is_real = is_real,
-          .orig_index = orig_index,
-      });
-      return;
-    }
-    const std::string seg(full_path.substr(pos, dot - pos));
-    auto it = cur->child_index.find(seg);
-    if (it == cur->child_index.end()) {
-      const size_t idx = cur->children.size();
-      auto node = std::make_unique<HierNode>();
-      node->name = seg;
-      cur->child_index.emplace(seg, idx);
-      cur->children.push_back(std::move(node));
-      cur = cur->children.back().get();
-    } else {
-      cur = cur->children[it->second].get();
-    }
-    pos = dot + 1u;
-  }
-}
-
 struct AssignedHandle {
   uint32_t orig_index = 0;
   uint32_t width = 1;
 };
 
-void SerializeHierTree(const HierNode& node, bool is_root, std::vector<uint8_t>& hier_buf,
+void SerializeHierTree(const detail::HierNode& node, bool is_root, std::vector<uint8_t>& hier_buf,
                        std::vector<AssignedHandle>& handles, uint64_t& scope_count) {
   if (!is_root) {
     ++scope_count;
@@ -153,55 +125,6 @@ void SerializeHierTree(const HierNode& node, bool is_root, std::vector<uint8_t>&
     hier_buf.push_back(kFstStVcdUpscope);
   }
 }
-
-std::string EncodeVcdId(uint32_t index) {
-  std::string out;
-  uint32_t n = index;
-  do {
-    out.push_back(static_cast<char>(33u + (n % 94u)));
-    n /= 94u;
-  } while (n > 0u);
-  return out;
-}
-
-void EmitVcdHier(std::ofstream& out, const HierNode& node, bool is_root,
-                 const std::vector<std::string>& vcd_ids) {
-  if (!is_root) {
-    out << "$scope module " << node.name << " $end\n";
-  }
-  for (const auto& v : node.vars) {
-    const char* vkind = v.is_real ? "real " : (v.is_wire ? "wire " : "reg ");
-    out << "$var " << vkind << (v.is_real ? 64u : v.width) << ' ' << vcd_ids[v.orig_index] << ' '
-        << v.leaf_name << " $end\n";
-  }
-  for (const auto& ch : node.children) {
-    EmitVcdHier(out, *ch, false, vcd_ids);
-  }
-  if (!is_root) {
-    out << "$upscope $end\n";
-  }
-}
-
-std::string_view FormatTimescaleVcd(int8_t exp) noexcept {
-  switch (exp) {
-    case 0:
-      return "1s";
-    case -3:
-      return "1ms";
-    case -6:
-      return "1us";
-    case -9:
-      return "1ns";
-    case -12:
-      return "1ps";
-    case -15:
-      return "1fs";
-    default:
-      return "1ns";
-  }
-}
-
-}  // namespace
 
 bool MatchesSingleDumpScope(std::string_view path, uint32_t depth,
                             std::string_view scope) noexcept {
@@ -232,6 +155,8 @@ bool MatchesSingleDumpScope(std::string_view path, uint32_t depth,
   return false;
 }
 
+}  // namespace
+
 bool MatchesDumpFilter(std::string_view path, const FstDumpFilter& filter) noexcept {
   if (MatchesSingleDumpScope(path, filter.depth, filter.scope)) {
     return true;
@@ -249,6 +174,7 @@ struct FstWriter::Impl {
   std::filesystem::path path;
   FstDumpFilter filter;
   bool is_open = false;
+  std::optional<Error> sticky_error;
 
   // Mapping from original SignalId / spec index -> 0-based FST handle index (-1 if filtered out).
   std::vector<int32_t> orig_to_handle;
@@ -327,6 +253,9 @@ struct FstWriter::Impl {
   }
 
   Status FlushVcBlock() {
+    if (sticky_error.has_value()) {
+      return std::unexpected(*sticky_error);
+    }
     if (block_times.empty() || handle_widths.empty()) {
       return OkStatus();
     }
@@ -382,12 +311,13 @@ struct FstWriter::Impl {
     }
     flush_zeros();
 
-    // 3. Delta-encoded time table.
+    // 3. Delta-encoded time table (guaranteed non-decreasing).
     std::vector<uint8_t> tt_u;
     uint64_t prev_t = 0;
     for (uint64_t t : block_times) {
-      AppendUleb128(tt_u, t - prev_t);
-      prev_t = t;
+      const uint64_t safe_t = (t >= prev_t) ? t : prev_t;
+      AppendUleb128(tt_u, safe_t - prev_t);
+      prev_t = safe_t;
     }
     SVPP_ASSIGN_OR_RETURN(std::vector<uint8_t> tt_c, ZlibCompress(tt_u));
     if (tt_c.size() >= tt_u.size()) {
@@ -425,7 +355,10 @@ struct FstWriter::Impl {
       return OkStatus();
     }
 
-    SVPP_RETURN_IF_ERROR(WriteRawBlock(kFstBlVcdataDynAlias2, payload));
+    if (Status st = WriteRawBlock(kFstBlVcdataDynAlias2, payload); !st.has_value()) {
+      sticky_error = st.error();
+      return st;
+    }
     ++num_vc_blocks;
 
     // Carry current state into next block's frame & reset accumulators.
@@ -489,10 +422,16 @@ Status FstWriter::Flush() {
   if (impl_ == nullptr || !impl_->is_open) {
     return OkStatus();
   }
+  if (impl_->sticky_error.has_value()) {
+    return std::unexpected(*impl_->sticky_error);
+  }
   SVPP_RETURN_IF_ERROR(impl_->FlushVcBlock());
   impl_->file.flush();
-  return impl_->file.good() ? OkStatus()
-                            : std::unexpected(Error::Make(ErrorCode::kIo, "FST flush failed"));
+  if (!impl_->file.good()) {
+    impl_->sticky_error = Error::Make(ErrorCode::kIo, "FST flush failed");
+    return std::unexpected(*impl_->sticky_error);
+  }
+  return OkStatus();
 }
 
 Status FstWriter::Open(const std::filesystem::path& path, const ir::SimDesign& design,
@@ -500,7 +439,6 @@ Status FstWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
   std::vector<SignalSpec> specs;
   specs.reserve(design.signals.size());
   for (const ir::SimSignal& s : design.signals) {
-    // Preserve exact SignalId index mapping; hide IP-protected signals via empty path skip.
     const bool allowed = design.IsSignalWaveformAllowed(s.id);
     specs.push_back(SignalSpec{
         .path = allowed ? s.full_path : std::string{},
@@ -518,24 +456,7 @@ Status FstWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
       }
       arr_map[ai].reserve(a.total_elems);
       for (uint32_t k = 0; k < a.total_elems; ++k) {
-        std::string suffix;
-        if (a.dims.empty()) {
-          suffix = fmt::format("[{}]", k);
-        } else {
-          std::vector<int32_t> idxs(a.dims.size(), 0);
-          uint32_t rem = k;
-          for (size_t d = a.dims.size(); d-- > 0u;) {
-            const uint32_t cnt = std::max<uint32_t>(1u, a.dims[d].count);
-            const uint32_t off = rem % cnt;
-            rem /= cnt;
-            idxs[d] = (a.dims[d].left <= a.dims[d].right)
-                          ? (a.dims[d].left + static_cast<int32_t>(off))
-                          : (a.dims[d].left - static_cast<int32_t>(off));
-          }
-          for (int32_t idx : idxs) {
-            suffix += fmt::format("[{}]", idx);
-          }
-        }
+        const std::string suffix = detail::FormatArrayElementSuffix(a, k);
         arr_map[ai].push_back(static_cast<uint32_t>(specs.size()));
         specs.push_back(SignalSpec{
             .path = a.full_path + suffix,
@@ -560,6 +481,7 @@ Status FstWriter::OpenSignals(const std::filesystem::path& path,
   if (impl_->is_open) {
     SVPP_RETURN_IF_ERROR(Close());
   }
+  impl_->sticky_error.reset();
   impl_->path = path;
   impl_->filter = filter;
   impl_->file.open(path, std::ios::binary | std::ios::trunc);
@@ -568,14 +490,13 @@ Status FstWriter::OpenSignals(const std::filesystem::path& path,
         Error::Make(ErrorCode::kIo, fmt::format("failed to open FST output '{}'", path.string())));
   }
 
-  // Build deterministic scope hierarchy tree for all signals matching `$dumpvars` filter.
-  HierNode root;
+  detail::HierNode root;
   for (size_t i = 0; i < signals.size(); ++i) {
     if (signals[i].path.empty() || !MatchesDumpFilter(signals[i].path, filter)) {
       continue;
     }
-    InsertSignalIntoTree(root, signals[i].path, signals[i].width, signals[i].is_wire,
-                         static_cast<uint32_t>(i), signals[i].is_real);
+    detail::InsertSignalIntoTree(root, signals[i].path, signals[i].width, signals[i].is_wire,
+                                 static_cast<uint32_t>(i), signals[i].is_real);
   }
 
   impl_->hier_uncompressed.clear();
@@ -616,7 +537,7 @@ Status FstWriter::OpenSignals(const std::filesystem::path& path,
 }
 
 void FstWriter::WriteInitial(uint64_t time, const std::vector<Logic4>& values) {
-  if (!impl_->is_open || impl_->handle_widths.empty()) {
+  if (!impl_->is_open || impl_->handle_widths.empty() || impl_->sticky_error.has_value()) {
     return;
   }
   for (size_t i = 0; i < values.size() && i < impl_->orig_to_handle.size(); ++i) {
@@ -634,7 +555,8 @@ void FstWriter::WriteInitial(uint64_t time, const std::vector<Logic4>& values) {
 
 void FstWriter::WriteInitialArrays(uint64_t time, const ir::SimDesign& design,
                                    const StateBuffer& state) {
-  if (!impl_->is_open || !impl_->dumping_enabled || impl_->hit_dump_limit) {
+  if (!impl_->is_open || !impl_->dumping_enabled || impl_->hit_dump_limit ||
+      impl_->sticky_error.has_value()) {
     return;
   }
   for (size_t ai = 0; ai < design.arrays.size() && ai < impl_->array_elem_to_spec.size(); ++ai) {
@@ -666,7 +588,8 @@ void FstWriter::RecordArrayChange(uint64_t time, ArrayId arr, uint32_t linear_id
 }
 
 void FstWriter::RecordChange(uint64_t time, SignalId id, const Logic4& value) {
-  if (!impl_->is_open || !impl_->dumping_enabled || impl_->hit_dump_limit || !id.IsValid() ||
+  if (!impl_->is_open || !impl_->dumping_enabled || impl_->hit_dump_limit ||
+      impl_->sticky_error.has_value() || !id.IsValid() ||
       id.Index() >= impl_->orig_to_handle.size()) {
     return;
   }
@@ -681,17 +604,24 @@ void FstWriter::RecordChange(uint64_t time, SignalId id, const Logic4& value) {
   }
   const auto hu = static_cast<size_t>(h);
 
+  // Enforce non-decreasing timestamps so delta time encoding never underflows.
   if (!impl_->has_any_time) {
     impl_->has_any_time = true;
     impl_->global_start_time = time;
+    impl_->global_end_time = time;
+  } else if (time < impl_->global_end_time) {
+    time = impl_->global_end_time;
+  } else {
+    impl_->global_end_time = time;
   }
-  impl_->global_end_time = std::max(impl_->global_end_time, time);
 
   if (impl_->block_times.empty() || impl_->block_times.back() != time) {
     if (!impl_->block_times.empty() &&
         impl_->buffered_vc_bytes >= impl_->filter.vc_block_max_bytes) {
-      const Status st = impl_->FlushVcBlock();
-      (void)st;
+      if (Status st = impl_->FlushVcBlock(); !st.has_value()) {
+        impl_->sticky_error = std::move(st).error();
+        return;
+      }
     }
     impl_->block_times.push_back(time);
   }
@@ -712,8 +642,17 @@ Status FstWriter::Close() {
   }
   impl_->is_open = false;
 
+  if (impl_->sticky_error.has_value()) {
+    Error err = *impl_->sticky_error;
+    impl_->file.close();
+    return std::unexpected(std::move(err));
+  }
+
   // 1. Flush final VCDATA block.
-  SVPP_RETURN_IF_ERROR(impl_->FlushVcBlock());
+  if (Status st = impl_->FlushVcBlock(); !st.has_value()) {
+    impl_->file.close();
+    return st;
+  }
 
   // 2. Write FST_BL_GEOM block.
   std::vector<uint8_t> geom_u;
@@ -744,268 +683,11 @@ Status FstWriter::Close() {
   const std::vector<uint8_t> final_hdr = impl_->BuildHeaderPayload();
   SVPP_RETURN_IF_ERROR(impl_->WriteRawBlock(kFstBlHdr, final_hdr, false));
   impl_->file.flush();
+  const bool ok = impl_->file.good();
   impl_->file.close();
-  return OkStatus();
-}
-
-FstRecorder::FstRecorder(FstWriter& writer, const ir::SimDesign& design, sim::PhaseHook* chained)
-    : writer_(writer), design_(design), chained_(chained) {}
-
-void FstRecorder::CaptureInitial(const StateBuffer& state) {
-  std::vector<Logic4> init_vals;
-  init_vals.reserve(design_.signals.size());
-  for (const ir::SimSignal& s : design_.signals) {
-    init_vals.push_back(state.ReadEffective(s.id).value_or(Logic4::AllX(s.width, s.is_signed)));
-  }
-  writer_.WriteInitial(0, init_vals);
-  writer_.WriteInitialArrays(0, design_, state);
-}
-
-void FstRecorder::OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
-                                ProcessId driver) {
-  writer_.RecordChange(time, sig, value);
-  if (chained_ != nullptr) {
-    chained_->OnValueChange(time, delta, sig, value, driver);
-  }
-}
-
-void FstRecorder::OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr,
-                                     uint32_t linear_idx, const Logic4& value, ProcessId driver) {
-  writer_.RecordArrayChange(time, arr, linear_idx, value);
-  if (chained_ != nullptr) {
-    chained_->OnArrayValueChange(time, delta, arr, linear_idx, value, driver);
-  }
-}
-
-void FstRecorder::OnDumpControl(const sim::DumpControlEvent& event) {
-  switch (event.kind) {
-    case sim::DumpControlEvent::Kind::kDumpOff:
-      writer_.SetDumpingEnabled(false);
-      break;
-    case sim::DumpControlEvent::Kind::kDumpOn:
-      writer_.SetDumpingEnabled(true);
-      break;
-    case sim::DumpControlEvent::Kind::kDumpLimit:
-      writer_.SetDumpLimitBytes(event.limit_bytes);
-      break;
-    case sim::DumpControlEvent::Kind::kDumpFlush: {
-      const Status st = writer_.Flush();
-      (void)st;
-      break;
-    }
-    default:
-      break;
-  }
-  if (chained_ != nullptr) {
-    chained_->OnDumpControl(event);
-  }
-}
-
-void FstRecorder::OnTransactionEvent(const sim::TransactionEvent& event) {
-  if (chained_ != nullptr) {
-    chained_->OnTransactionEvent(event);
-  }
-}
-
-void FstRecorder::OnBranchDecision(const sim::BranchDecision& decision) {
-  if (chained_ != nullptr) {
-    chained_->OnBranchDecision(decision);
-  }
-}
-
-void FstRecorder::OnAssertionEvent(const sim::AssertionEvent& event) {
-  if (chained_ != nullptr) {
-    chained_->OnAssertionEvent(event);
-  }
-}
-
-void FstRecorder::OnIllegalBinHit(const sim::IllegalBinHit& hit) {
-  if (chained_ != nullptr) {
-    chained_->OnIllegalBinHit(hit);
-  }
-}
-
-void FstRecorder::OnPowerDomainEvent(const sim::PowerDomainEvent& event) {
-  if (chained_ != nullptr) {
-    chained_->OnPowerDomainEvent(event);
-  }
-}
-
-void FstRecorder::OnPstTransitionEvent(const sim::PstTransitionEvent& event) {
-  if (chained_ != nullptr) {
-    chained_->OnPstTransitionEvent(event);
-  }
-}
-
-void FstRecorder::OnPostponed(uint64_t time, const StateBuffer& state) {
-  if (chained_ != nullptr) {
-    chained_->OnPostponed(time, state);
-  }
-}
-
-Status WaveDb::WriteFst(const std::filesystem::path& path, const FstDumpFilter& filter) const {
-  FstDumpFilter eff = filter;
-  if (filter.timescale_exp == -9 && timescale_exp_ != -9) {
-    eff.timescale_exp = timescale_exp_;
-  }
-  std::vector<FstWriter::SignalSpec> specs;
-  specs.reserve(signals_.size());
-  for (const WaveSignalRecord& rec : signals_) {
-    specs.push_back(FstWriter::SignalSpec{
-        .path = rec.ip_protected_hidden ? std::string{} : rec.path,
-        .width = rec.width,
-        .is_wire = false,
-        .is_real = rec.is_real,
-    });
-  }
-
-  FstWriter writer;
-  SVPP_RETURN_IF_ERROR(writer.OpenSignals(path, specs, eff));
-
-  // Collect all transitions across included signals in deterministic (time, delta, signal_idx)
-  // order.
-  struct TimedEvent {
-    uint64_t time = 0;
-    uint32_t delta = 0;
-    uint32_t sig_idx = 0;
-    size_t tx_idx = 0;
-  };
-  std::vector<TimedEvent> events;
-  for (size_t i = 0; i < signals_.size(); ++i) {
-    if (signals_[i].ip_protected_hidden || !MatchesDumpFilter(signals_[i].path, eff)) {
-      continue;
-    }
-    for (size_t k = 0; k < signals_[i].transitions.size(); ++k) {
-      events.push_back(TimedEvent{
-          .time = signals_[i].transitions[k].time,
-          .delta = signals_[i].transitions[k].delta,
-          .sig_idx = static_cast<uint32_t>(i),
-          .tx_idx = k,
-      });
-    }
-  }
-  std::ranges::sort(events, [](const TimedEvent& a, const TimedEvent& b) {
-    if (a.time != b.time) {
-      return a.time < b.time;
-    }
-    if (a.delta != b.delta) {
-      return a.delta < b.delta;
-    }
-    if (a.sig_idx != b.sig_idx) {
-      return a.sig_idx < b.sig_idx;
-    }
-    return a.tx_idx < b.tx_idx;
-  });
-
-  if (!events.empty()) {
-    // Seed initial frame values at the earliest timestamp if signals have t == start_time entries.
-    const uint64_t t0 = events.front().time;
-    std::vector<Logic4> init_vals;
-    init_vals.reserve(signals_.size());
-    bool any_init = false;
-    for (const WaveSignalRecord& s : signals_) {
-      if (!s.transitions.empty() && s.transitions.front().time == t0) {
-        init_vals.push_back(s.transitions.front().value);
-        any_init = true;
-      } else {
-        init_vals.push_back(Logic4::AllX(s.width, s.is_signed));
-      }
-    }
-    if (any_init) {
-      writer.WriteInitial(t0, init_vals);
-    }
-    for (const TimedEvent& ev : events) {
-      const WaveTransition& tr = signals_[ev.sig_idx].transitions[ev.tx_idx];
-      if (any_init && ev.tx_idx == 0u && tr.time == t0) {
-        continue;  // already emitted via WriteInitial
-      }
-      writer.RecordChange(tr.time, SignalId(ev.sig_idx), tr.value);
-    }
-  }
-
-  return writer.Close();
-}
-
-Status WaveDb::WriteVcd(const std::filesystem::path& path, const FstDumpFilter& filter) const {
-  std::ofstream out(path, std::ios::binary | std::ios::trunc);
-  if (!out.is_open()) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("failed to open VCD output '{}'", path.string())));
-  }
-
-  const int8_t ts =
-      (filter.timescale_exp == -9 && timescale_exp_ != -9) ? timescale_exp_ : filter.timescale_exp;
-  out << "$version sv++ C++23 simulator $end\n";
-  out << "$timescale " << FormatTimescaleVcd(ts) << " $end\n";
-
-  HierNode root;
-  std::vector<std::string> vcd_ids(signals_.size());
-  uint32_t next_id = 0;
-  for (size_t i = 0; i < signals_.size(); ++i) {
-    if (signals_[i].ip_protected_hidden || !MatchesDumpFilter(signals_[i].path, filter)) {
-      continue;
-    }
-    vcd_ids[i] = EncodeVcdId(next_id++);
-    InsertSignalIntoTree(root, signals_[i].path, signals_[i].width, false, static_cast<uint32_t>(i),
-                         signals_[i].is_real);
-  }
-  EmitVcdHier(out, root, true, vcd_ids);
-  out << "$enddefinitions $end\n";
-
-  struct TimedEvent {
-    uint64_t time = 0;
-    uint32_t delta = 0;
-    uint32_t sig_idx = 0;
-    size_t tx_idx = 0;
-  };
-  std::vector<TimedEvent> events;
-  for (size_t i = 0; i < signals_.size(); ++i) {
-    if (vcd_ids[i].empty()) {
-      continue;
-    }
-    for (size_t k = 0; k < signals_[i].transitions.size(); ++k) {
-      events.push_back(TimedEvent{
-          .time = signals_[i].transitions[k].time,
-          .delta = signals_[i].transitions[k].delta,
-          .sig_idx = static_cast<uint32_t>(i),
-          .tx_idx = k,
-      });
-    }
-  }
-  std::ranges::sort(events, [](const TimedEvent& a, const TimedEvent& b) {
-    if (a.time != b.time) {
-      return a.time < b.time;
-    }
-    if (a.delta != b.delta) {
-      return a.delta < b.delta;
-    }
-    if (a.sig_idx != b.sig_idx) {
-      return a.sig_idx < b.sig_idx;
-    }
-    return a.tx_idx < b.tx_idx;
-  });
-
-  std::optional<uint64_t> last_t;
-  for (const TimedEvent& ev : events) {
-    const WaveSignalRecord& s = signals_[ev.sig_idx];
-    const WaveTransition& tr = s.transitions[ev.tx_idx];
-    if (!last_t.has_value() || *last_t != tr.time) {
-      out << '#' << tr.time << '\n';
-      last_t = tr.time;
-    }
-    if (s.is_real) {
-      const auto rv = std::bit_cast<double>(tr.value.Resize(64, false).ToU64().value_or(0));
-      out << 'r' << fmt::format("{:.16g}", rv) << ' ' << vcd_ids[ev.sig_idx] << '\n';
-    } else if (s.width == 1u) {
-      out << Bit4ToChar(tr.value.Bit(0)) << vcd_ids[ev.sig_idx] << '\n';
-    } else {
-      out << 'b' << tr.value.ToVcdBits() << ' ' << vcd_ids[ev.sig_idx] << '\n';
-    }
-  }
-  out.flush();
-  if (!out.good()) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("failed writing VCD '{}'", path.string())));
+  if (!ok) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo, fmt::format("failed finalizing FST '{}'", impl_->path.string())));
   }
   return OkStatus();
 }

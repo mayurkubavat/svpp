@@ -1,21 +1,18 @@
 // =============================================================================
 // svpp/sim/hvl_heap.hpp — Copyable Value-Semantic HVL Runtime Heap (`HvlHeap`)
 // =============================================================================
-//
-// HOW THIS MODULE WORKS
-// ---------------------
-// Simulation-only SystemVerilog HVL constructs (IEEE 1800-2023 §6.16, §7.5-7.10,
-// §8, §15, §25) require dynamic handles:
-//   - Named `event` triggers & `triggered` state (persists for current time step)
-//   - `semaphore` key pools & FIFO blocked-process queues
-//   - `mailbox` bounded/unbounded FIFOs & blocked put/get queues
-//   - Dynamic arrays `T[]`, queues `T[$]`, associative arrays `T[K]`, `string`s
-//   - Non-`rand` OOP `class` instances (`ObjectId`, `0 == null`) & virtual interfaces
-//
-// Because `HvlHeap` stores EVERY handle in flat dense `std::vector` arenas with
-// zero raw pointers, cloning `HvlHeap` for `KernelSnapshot` (`what_if` rollback)
-// is a single trivial value copy — 100% ASan/TSan safe and deterministic!
-// =============================================================================
+
+/// @file hvl_heap.hpp
+/// @brief Value-semantic runtime arena (`svpp::sim::HvlHeap`) and slot types
+///        for dynamic SystemVerilog HVL constructs (IEEE 1800-2023 §6.16,
+///        §7.5-§7.10, §8, §15, §25).
+///
+/// Manages dense, handle-indexed arenas for named `event`s, `semaphore`s,
+/// `mailbox`es, queues (`T[$]`), dynamic arrays (`T[]`), associative arrays
+/// (`T[K]`), OOP `class` instances, covergroup instances, and shared lexical
+/// `fork..join` local-variable cells. Because every handle is stored in flat
+/// value-semantic vectors with zero raw pointers, cloning `HvlHeap` for
+/// `KernelSnapshot` rollback is a deterministic value copy.
 
 #pragma once
 
@@ -34,83 +31,132 @@
 
 namespace svpp::sim {
 
-/// Uniform runtime cell stored in HVL collections and class object fields.
+/// @brief Uniform runtime value cell stored in HVL collections and class object fields.
 struct HvlValue {
-  Logic4 bits = Logic4::Zero(32, true);
-  std::string str;
-  bool is_string = false;
+  Logic4 bits = Logic4::Zero(32, true);  ///< 4-state bit-vector or handle payload.
+  std::string str;                       ///< String payload when `is_string` is true.
+  bool is_string = false;                ///< True when this cell stores a SystemVerilog `string`.
 
+  /// @brief Creates an `HvlValue` wrapping a 4-state `Logic4` value.
+  /// @param v 4-state logic value to store.
+  /// @return Constructed `HvlValue`.
   [[nodiscard]] static HvlValue FromLogic(Logic4 v) {
     return HvlValue{.bits = std::move(v), .str = {}, .is_string = false};
   }
+
+  /// @brief Creates an `HvlValue` wrapping a SystemVerilog `string`.
+  /// @param s String value to store.
+  /// @return Constructed `HvlValue` with `is_string == true`.
   [[nodiscard]] static HvlValue FromString(std::string s) {
     return HvlValue{.bits = Logic4::Zero(1), .str = std::move(s), .is_string = true};
   }
+
+  /// @brief Creates an `HvlValue` encoding an opaque 1-based HVL handle.
+  /// @param handle 32-bit handle value (`0` represents `null`).
+  /// @return Constructed `HvlValue` storing @p handle in a 64-bit unsigned `Logic4`.
   [[nodiscard]] static HvlValue FromHandle(uint32_t handle) {
     return HvlValue{.bits = Logic4::FromU64(64, handle, false), .str = {}, .is_string = false};
   }
+
+  /// @brief Decodes this cell's bit payload as a 32-bit HVL handle (`0` if invalid/X).
+  /// @return Decoded 32-bit handle.
   [[nodiscard]] uint32_t AsHandle() const noexcept {
     return static_cast<uint32_t>(bits.ToU64().value_or(0));
   }
 };
 
+/// @brief Runtime state for a SystemVerilog named `event` handle (IEEE 1800 §15.5).
 struct EventSlot {
-  std::optional<uint64_t> last_triggered_time;
-  std::vector<ProcessId> waiters;
+  std::optional<uint64_t> last_triggered_time;  ///< Timestamp of the most recent `->` trigger.
+  std::vector<ProcessId>
+      waiters;  ///< Processes currently blocked on `@(ev)` or `wait(ev.triggered)`.
 };
 
+/// @brief Runtime state for a SystemVerilog `semaphore` handle (IEEE 1800 §15.3).
 struct SemaphoreSlot {
-  int64_t keys = 0;
+  int64_t keys = 0;  ///< Available semaphore key count.
+
+  /// @brief FIFO queue entry for a process blocked in `semaphore::get()`.
   struct Waiter {
-    ProcessId proc = ProcessId::Invalid();
-    int64_t requested = 1;
+    ProcessId proc = ProcessId::Invalid();  ///< Blocked process identifier.
+    int64_t requested = 1;                  ///< Number of keys requested by `proc`.
   };
-  std::deque<Waiter> waiters;
+
+  std::deque<Waiter> waiters;  ///< FIFO queue of processes waiting for keys.
 };
 
+/// @brief Runtime state for a SystemVerilog `mailbox` handle (IEEE 1800 §15.4).
 struct MailboxSlot {
-  uint32_t bound = 0;  ///< `0` means unbounded (IEEE 1800 §15.4.1).
-  std::deque<HvlValue> queue;
-  std::deque<ProcessId> get_waiters;
-  std::deque<ProcessId> put_waiters;
+  uint32_t bound = 0;          ///< Maximum entry count; `0` means unbounded (IEEE 1800 §15.4.1).
+  std::deque<HvlValue> queue;  ///< Buffered mailbox message entries.
+  std::deque<ProcessId> get_waiters;  ///< FIFO queue of processes blocked in `get()` / `peek()`.
+  std::deque<ProcessId> put_waiters;  ///< FIFO queue of processes blocked in `put()`.
 };
 
+/// @brief Runtime state for a SystemVerilog queue (`T[$]`, IEEE 1800 §7.10).
 struct QueueSlot {
-  uint32_t elem_width = 32;
-  bool elem_signed = true;
-  bool elem_string = false;
-  bool elem_is_handle = false;
-  uint32_t max_bound = 0;       ///< `0` means unbounded.
+  uint32_t elem_width = 32;     ///< Element bit-width for integral elements.
+  bool elem_signed = true;      ///< Signedness for integral elements.
+  bool elem_string = false;     ///< True when elements are SystemVerilog strings.
+  bool elem_is_handle = false;  ///< True when elements store HVL object/container handles.
+  uint32_t max_bound = 0;       ///< Maximum queue length (`0` means unbounded).
   uint32_t elem_max_bound = 0;  ///< Inner queue bound plus one for nested queues (`0` = unbounded).
-  std::vector<uint32_t> elem_handle_offsets;
-  std::deque<HvlValue> elems;
+  std::vector<uint32_t>
+      elem_handle_offsets;     ///< Bit offsets of handle subfields inside packed struct elements.
+  std::deque<HvlValue> elems;  ///< Stored queue elements.
 
-  // A ref argument follows its element as other entries shift (§7.10.3).
-  // The identity token is immutable. Mutable values remain in each heap
-  // snapshot, including the last value of an element removed during a call.
+  /// @brief Tracked `ref` argument handle that follows a queue element across shifts (IEEE 1800
+  /// §7.10.3).
+  ///
+  /// The identity token is immutable while mutable values remain in each heap snapshot,
+  /// including the last value of an element removed during a call.
   struct Reference {
-    std::weak_ptr<const uint8_t> token;
-    std::optional<size_t> index;
-    HvlValue detached;
+    std::weak_ptr<const uint8_t>
+        token;                    ///< Weak identity token shared with the caller's `ref` binding.
+    std::optional<size_t> index;  ///< Live element index, or `std::nullopt` once detached.
+    HvlValue detached;  ///< Preserved element value after erasure while `token` stays live.
   };
-  std::vector<Reference> references;
+
+  std::vector<Reference>
+      references;  ///< Active element `ref` bindings tracked across shifts/erases.
+
+  /// @brief Creates a `ref` identity token bound to the element currently at @p index.
+  /// @param index Zero-based element index in `elems`.
+  /// @return Shared identity token used to resolve the element via `Resolve()`.
   std::shared_ptr<const uint8_t> Bind(size_t index);
+
+  /// @brief Resolves a previously bound `ref` token to its live or detached `HvlValue` pointer.
+  /// @param token Identity token returned by `Bind()`.
+  /// @return Pointer to the referenced `HvlValue`, or `nullptr` if @p token is unknown.
   HvlValue* Resolve(const std::shared_ptr<const uint8_t>& token);
+
+  /// @brief Updates tracked `ref` bindings immediately prior to erasing @p count elements at @p
+  /// index.
+  /// @param index Starting zero-based index of the erasure.
+  /// @param count Number of contiguous elements being erased.
   void BeforeErase(size_t index, size_t count = 1);
+
+  /// @brief Updates tracked `ref` bindings immediately prior to inserting an element at @p index.
+  /// @param index Zero-based insertion index.
   void BeforeInsert(size_t index);
 };
 
+/// @brief Runtime state for a SystemVerilog dynamic or unpacked array (`T[]`, IEEE 1800 §7.5).
 struct DynArraySlot {
-  uint32_t elem_width = 32;
-  bool elem_signed = true;
-  bool elem_string = false;
-  bool elem_is_handle = false;
+  uint32_t elem_width = 32;     ///< Element bit-width for integral elements.
+  bool elem_signed = true;      ///< Signedness for integral elements.
+  bool elem_string = false;     ///< True when elements are SystemVerilog strings.
+  bool elem_is_handle = false;  ///< True when elements store HVL handles.
   uint32_t elem_max_bound = 0;  ///< Inner queue bound plus one for nested queues (`0` = unbounded).
-  int64_t index_lo = 0;
-  bool index_descending = false;
-  std::vector<uint32_t> elem_handle_offsets;
-  std::vector<HvlValue> elems;
+  int64_t index_lo = 0;         ///< Lowest declared index bound.
+  bool index_descending = false;  ///< True for descending index ranges (`[hi:lo]`).
+  std::vector<uint32_t>
+      elem_handle_offsets;      ///< Bit offsets of handle subfields inside packed elements.
+  std::vector<HvlValue> elems;  ///< Contiguous element storage.
 
+  /// @brief Translates a SystemVerilog array index @p raw_idx into a zero-based offset in `elems`.
+  /// @param raw_idx Declared-range index value.
+  /// @return Zero-based offset into `elems`, or `std::nullopt` if out of bounds.
   [[nodiscard]] std::optional<size_t> ResolveIndex(int64_t raw_idx) const noexcept {
     const auto n = static_cast<int64_t>(elems.size());
     if (n <= 0) {
@@ -124,187 +170,436 @@ struct DynArraySlot {
   }
 };
 
+/// @brief Runtime state for a SystemVerilog associative array (`T[K]`, IEEE 1800 §7.8).
 struct AssocArraySlot {
-  uint32_t elem_width = 32;
-  bool elem_signed = true;
-  bool key_is_string = false;
-  bool elem_string = false;
-  bool elem_is_handle = false;
-  bool key_is_handle = false;
+  uint32_t elem_width = 32;     ///< Element bit-width for integral elements.
+  bool elem_signed = true;      ///< Signedness for integral elements.
+  bool key_is_string = false;   ///< True when keys are SystemVerilog strings.
+  bool elem_string = false;     ///< True when values are SystemVerilog strings.
+  bool elem_is_handle = false;  ///< True when values store HVL handles.
+  bool key_is_handle = false;   ///< True when keys store HVL handles.
   uint32_t elem_max_bound = 0;  ///< Inner queue bound plus one for nested queues (`0` = unbounded).
-  std::vector<uint32_t> elem_handle_offsets;
-  std::map<std::string, HvlValue> str_map;
-  std::map<int64_t, HvlValue> int_map;
-  std::optional<HvlValue> default_value;
+  std::vector<uint32_t>
+      elem_handle_offsets;  ///< Bit offsets of handle subfields inside packed elements.
+  std::map<std::string, HvlValue> str_map;  ///< Ordered map used when `key_is_string` is true.
+  std::map<int64_t, HvlValue> int_map;      ///< Ordered map used for integral/handle keys.
+  std::optional<HvlValue> default_value;    ///< Optional default value assigned via `default:` key.
 };
 
+/// @brief Runtime state for an instantiated SystemVerilog OOP class object (IEEE 1800 §8).
 struct ClassObjectSlot {
-  ClassId class_id = ClassId::Invalid();
-  std::vector<HvlValue> fields;
-  std::unordered_map<std::string, bool> field_rand_mode;
-  std::unordered_map<std::string, bool> constraint_mode;
+  ClassId class_id = ClassId::Invalid();                  ///< Elaborated class type identifier.
+  std::vector<HvlValue> fields;                           ///< Dense per-field runtime values.
+  std::unordered_map<std::string, bool> field_rand_mode;  ///< Per-field `rand_mode()` overrides.
+  std::unordered_map<std::string, bool>
+      constraint_mode;           ///< Per-constraint `constraint_mode()` overrides.
   uint64_t rng_state = 0;        ///< Per-object RNG state (IEEE 1800-2023 §18.14).
-  bool rng_initialized = false;  ///< True once seeded from creating thread's RNG.
+  bool rng_initialized = false;  ///< True once seeded from the creating thread's RNG.
 };
 
+/// @brief Runtime binding for an instantiated SystemVerilog `covergroup` handle (IEEE 1800 §19).
 struct CovergroupInstSlot {
-  uint32_t covergroup_id = 0;
-  uint32_t collector_handle = 0;
-  ObjectId owner_obj = ObjectId::Invalid();
-  std::string inst_name;
+  uint32_t covergroup_id = 0;                ///< Elaborated covergroup IR identifier.
+  uint32_t collector_handle = 0;             ///< 1-based instance handle in `CoverageCollector`.
+  ObjectId owner_obj = ObjectId::Invalid();  ///< Owning class object (for embedded covergroups).
+  std::string inst_name;                     ///< Covergroup instance name.
 };
 
-/// Diagnostic counters for automatic mark-and-sweep HVL heap garbage collection.
+/// @brief Diagnostic counters for automatic mark-and-sweep HVL heap garbage collection.
 struct HvlGcStats {
-  uint64_t collections = 0;
-  uint64_t live_objects = 0;
-  uint64_t reclaimed_objects = 0;
-  uint64_t peak_live_objects = 0;
-  uint64_t total_allocated_objects = 0;
-  uint64_t live_containers = 0;
-  uint64_t reclaimed_containers = 0;
-  uint64_t peak_live_containers = 0;
-  uint64_t reclaimed_strings = 0;
-  uint64_t peak_estimated_bytes = 0;
+  uint64_t collections = 0;              ///< Total number of GC cycles executed.
+  uint64_t live_objects = 0;             ///< Current count of live OOP class objects.
+  uint64_t reclaimed_objects = 0;        ///< Cumulative class objects reclaimed by GC.
+  uint64_t peak_live_objects = 0;        ///< High-water mark of simultaneously live class objects.
+  uint64_t total_allocated_objects = 0;  ///< Cumulative class objects allocated.
+  uint64_t live_containers = 0;  ///< Current count of live queues, dyn arrays, and assoc arrays.
+  uint64_t reclaimed_containers = 0;  ///< Cumulative containers reclaimed by GC.
+  uint64_t peak_live_containers = 0;  ///< High-water mark of simultaneously live containers.
+  uint64_t reclaimed_strings = 0;     ///< Cumulative string buffers reclaimed by GC.
+  uint64_t peak_estimated_bytes = 0;  ///< High-water mark of estimated dynamic heap usage in bytes.
 };
 
-/// Value-semantic arena holding all dynamic HVL runtime state (copyable for `KernelSnapshot`).
+/// @brief Value-semantic arena holding all dynamic HVL runtime state (copyable for
+/// `KernelSnapshot`).
 class HvlHeap {
  public:
+  /// @brief Constructs an empty HVL heap initialized with index-0 null sentinel slots.
   HvlHeap();
 
-  // Named events (`event ev;`) — 1-based handle (`0` = invalid/null).
+  /// @brief Allocates a new named `event` slot (`0` = null/invalid).
+  /// @return 1-based event handle.
   [[nodiscard]] uint32_t AllocEvent();
+
+  /// @brief Looks up a mutable `EventSlot` by 1-based handle.
+  /// @param handle 1-based event handle.
+  /// @return Pointer to the `EventSlot`, or `nullptr` if invalid.
   [[nodiscard]] EventSlot* GetEvent(uint32_t handle) noexcept;
+
+  /// @brief Looks up a read-only `EventSlot` by 1-based handle.
+  /// @param handle 1-based event handle.
+  /// @return Const pointer to the `EventSlot`, or `nullptr` if invalid.
   [[nodiscard]] const EventSlot* GetEvent(uint32_t handle) const noexcept;
 
-  // Semaphores (`semaphore sem = new(n);`) — 1-based handle (`0` = null).
+  /// @brief Allocates a new `semaphore` initialized with @p initial_keys.
+  /// @param initial_keys Starting key count.
+  /// @return 1-based semaphore handle.
   [[nodiscard]] uint32_t AllocSemaphore(int64_t initial_keys);
+
+  /// @brief Looks up a mutable `SemaphoreSlot` by 1-based handle.
+  /// @param handle 1-based semaphore handle.
+  /// @return Pointer to the `SemaphoreSlot`, or `nullptr` if invalid.
   [[nodiscard]] SemaphoreSlot* GetSemaphore(uint32_t handle) noexcept;
+
+  /// @brief Looks up a read-only `SemaphoreSlot` by 1-based handle.
+  /// @param handle 1-based semaphore handle.
+  /// @return Const pointer to the `SemaphoreSlot`, or `nullptr` if invalid.
   [[nodiscard]] const SemaphoreSlot* GetSemaphore(uint32_t handle) const noexcept;
 
-  // Mailboxes (`mailbox mb = new(bound);`) — 1-based handle (`0` = null).
+  /// @brief Allocates a new `mailbox` with optional capacity @p bound (`0` = unbounded).
+  /// @param bound Maximum entry count (`0` for unbounded).
+  /// @return 1-based mailbox handle.
   [[nodiscard]] uint32_t AllocMailbox(uint32_t bound = 0);
+
+  /// @brief Looks up a mutable `MailboxSlot` by 1-based handle.
+  /// @param handle 1-based mailbox handle.
+  /// @return Pointer to the `MailboxSlot`, or `nullptr` if invalid.
   [[nodiscard]] MailboxSlot* GetMailbox(uint32_t handle) noexcept;
+
+  /// @brief Looks up a read-only `MailboxSlot` by 1-based handle.
+  /// @param handle 1-based mailbox handle.
+  /// @return Const pointer to the `MailboxSlot`, or `nullptr` if invalid.
   [[nodiscard]] const MailboxSlot* GetMailbox(uint32_t handle) const noexcept;
 
-  // Queues (`T q[$]`), dynamic arrays (`T d[]`), associative arrays (`T m[K]`) — 1-based handles.
+  /// @brief Allocates a new SystemVerilog queue (`T[$]`).
+  /// @param elem_width Element bit-width.
+  /// @param elem_signed True if integral elements are signed.
+  /// @param elem_string True if elements are SystemVerilog strings.
+  /// @param max_bound Maximum queue length (`0` = unbounded).
+  /// @param elem_is_handle True if elements store HVL handles.
+  /// @param elem_handle_offsets Bit offsets of handle subfields inside packed struct elements.
+  /// @param elem_max_bound Inner queue bound plus one for nested queues (`0` = unbounded).
+  /// @return 1-based queue handle.
   [[nodiscard]] uint32_t AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_string = false,
                                     uint32_t max_bound = 0, bool elem_is_handle = false,
                                     std::vector<uint32_t> elem_handle_offsets = {},
                                     uint32_t elem_max_bound = 0);
+
+  /// @brief Looks up a mutable `QueueSlot` by 1-based handle.
+  /// @param handle 1-based queue handle.
+  /// @return Pointer to the `QueueSlot`, or `nullptr` if invalid or reclaimed.
   [[nodiscard]] QueueSlot* GetQueue(uint32_t handle) noexcept;
+
+  /// @brief Looks up a read-only `QueueSlot` by 1-based handle.
+  /// @param handle 1-based queue handle.
+  /// @return Const pointer to the `QueueSlot`, or `nullptr` if invalid or reclaimed.
   [[nodiscard]] const QueueSlot* GetQueue(uint32_t handle) const noexcept;
 
+  /// @brief Allocates a new SystemVerilog dynamic or fixed unpacked array (`T[]`).
+  /// @param elem_width Element bit-width.
+  /// @param elem_signed True if integral elements are signed.
+  /// @param elem_string True if elements are SystemVerilog strings.
+  /// @param fixed_size Initial element count (`0` for an empty dynamic array).
+  /// @param elem_four_state True if integral elements default-initialize to `X` rather than `0`.
+  /// @param index_lo Lowest declared index bound.
+  /// @param index_descending True for descending declared index order.
+  /// @param elem_is_handle True if elements store HVL handles.
+  /// @param elem_handle_offsets Bit offsets of handle subfields inside packed struct elements.
+  /// @param elem_max_bound Inner queue bound plus one for nested queues (`0` = unbounded).
+  /// @return 1-based dynamic array handle.
   [[nodiscard]] uint32_t AllocDynArray(uint32_t elem_width, bool elem_signed,
                                        bool elem_string = false, uint32_t fixed_size = 0,
                                        bool elem_four_state = false, int64_t index_lo = 0,
                                        bool index_descending = false, bool elem_is_handle = false,
                                        std::vector<uint32_t> elem_handle_offsets = {},
                                        uint32_t elem_max_bound = 0);
+
+  /// @brief Looks up a mutable `DynArraySlot` by 1-based handle.
+  /// @param handle 1-based dynamic array handle.
+  /// @return Pointer to the `DynArraySlot`, or `nullptr` if invalid or reclaimed.
   [[nodiscard]] DynArraySlot* GetDynArray(uint32_t handle) noexcept;
+
+  /// @brief Looks up a read-only `DynArraySlot` by 1-based handle.
+  /// @param handle 1-based dynamic array handle.
+  /// @return Const pointer to the `DynArraySlot`, or `nullptr` if invalid or reclaimed.
   [[nodiscard]] const DynArraySlot* GetDynArray(uint32_t handle) const noexcept;
 
+  /// @brief Allocates a new SystemVerilog associative array (`T[K]`).
+  /// @param elem_width Element bit-width.
+  /// @param elem_signed True if integral elements are signed.
+  /// @param key_is_string True if keys are SystemVerilog strings.
+  /// @param elem_is_handle True if values store HVL handles.
+  /// @param key_is_handle True if keys store HVL handles.
+  /// @param elem_handle_offsets Bit offsets of handle subfields inside packed struct elements.
+  /// @param elem_string True if values are SystemVerilog strings.
+  /// @param elem_max_bound Inner queue bound plus one for nested queues (`0` = unbounded).
+  /// @return 1-based associative array handle.
   [[nodiscard]] uint32_t AllocAssocArray(uint32_t elem_width, bool elem_signed, bool key_is_string,
                                          bool elem_is_handle = false, bool key_is_handle = false,
                                          std::vector<uint32_t> elem_handle_offsets = {},
                                          bool elem_string = false, uint32_t elem_max_bound = 0);
+
+  /// @brief Looks up a mutable `AssocArraySlot` by 1-based handle.
+  /// @param handle 1-based associative array handle.
+  /// @return Pointer to the `AssocArraySlot`, or `nullptr` if invalid or reclaimed.
   [[nodiscard]] AssocArraySlot* GetAssocArray(uint32_t handle) noexcept;
+
+  /// @brief Looks up a read-only `AssocArraySlot` by 1-based handle.
+  /// @param handle 1-based associative array handle.
+  /// @return Const pointer to the `AssocArraySlot`, or `nullptr` if invalid or reclaimed.
   [[nodiscard]] const AssocArraySlot* GetAssocArray(uint32_t handle) const noexcept;
 
-  // OOP class objects (`Obj o = new(...);`) — 1-based `ObjectId` (`0` == `null`).
+  /// @brief Allocates a new OOP class object (`Obj o = new(...)`) with @p field_count fields.
+  /// @param class_id Elaborated class type identifier.
+  /// @param field_count Number of member fields to reserve.
+  /// @return 1-based `ObjectId` (`ObjectId::Invalid()` on allocation failure).
   [[nodiscard]] ObjectId AllocObject(ClassId class_id, size_t field_count);
+
+  /// @brief Looks up a mutable `ClassObjectSlot` by `ObjectId`.
+  /// @param id 1-based class object identifier.
+  /// @return Pointer to the `ClassObjectSlot`, or `nullptr` if invalid or reclaimed.
   [[nodiscard]] ClassObjectSlot* GetObject(ObjectId id) noexcept;
+
+  /// @brief Looks up a read-only `ClassObjectSlot` by `ObjectId`.
+  /// @param id 1-based class object identifier.
+  /// @return Const pointer to the `ClassObjectSlot`, or `nullptr` if invalid or reclaimed.
   [[nodiscard]] const ClassObjectSlot* GetObject(ObjectId id) const noexcept;
+
+  /// @brief Returns the number of currently live OOP class objects.
+  /// @return Count of live class objects.
   [[nodiscard]] size_t ObjectCount() const noexcept { return gc_stats_.live_objects; }
+
+  /// @brief Returns the total allocated class-object slot capacity (excluding slot 0).
+  /// @return Number of addressable object slots in the arena.
   [[nodiscard]] size_t ObjectSlotCapacity() const noexcept {
     return objects_.size() > 1u ? (objects_.size() - 1u) : 0u;
   }
 
-  // Covergroup instances (`my_cg cg = new();`) — 1-based handle (`0` == `null`).
+  /// @brief Allocates a runtime covergroup instance handle (`0` == `null`).
+  /// @param covergroup_id Elaborated covergroup IR identifier.
+  /// @param collector_handle 1-based instance handle in `CoverageCollector`.
+  /// @param owner_obj Owning class object (invalid for non-embedded covergroups).
+  /// @param inst_name Instance name assigned to the covergroup.
+  /// @return 1-based covergroup handle.
   [[nodiscard]] uint32_t AllocCovergroup(uint32_t covergroup_id, uint32_t collector_handle,
                                          ObjectId owner_obj, std::string inst_name);
+
+  /// @brief Looks up a mutable `CovergroupInstSlot` by 1-based handle.
+  /// @param handle 1-based covergroup handle.
+  /// @return Pointer to the `CovergroupInstSlot`, or `nullptr` if invalid.
   [[nodiscard]] CovergroupInstSlot* GetCovergroup(uint32_t handle) noexcept;
+
+  /// @brief Looks up a read-only `CovergroupInstSlot` by 1-based handle.
+  /// @param handle 1-based covergroup handle.
+  /// @return Const pointer to the `CovergroupInstSlot`, or `nullptr` if invalid.
   [[nodiscard]] const CovergroupInstSlot* GetCovergroup(uint32_t handle) const noexcept;
 
-  // Shared local-variable cells for `fork..join*` lexical sharing (IEEE §9.3.2) — 1-based handles.
+  /// @brief Allocates a shared local-variable cell for `fork..join*` lexical sharing (IEEE §9.3.2).
+  /// @param initial Initial 4-state value stored in the cell.
+  /// @return 1-based local-cell handle.
   [[nodiscard]] uint32_t AllocLocalCell(Logic4 initial);
+
+  /// @brief Looks up a mutable shared local-variable cell by 1-based handle.
+  /// @param handle 1-based local-cell handle.
+  /// @return Pointer to the `Logic4` cell, or `nullptr` if invalid.
   [[nodiscard]] Logic4* GetLocalCell(uint32_t handle) noexcept;
+
+  /// @brief Looks up a read-only shared local-variable cell by 1-based handle.
+  /// @param handle 1-based local-cell handle.
+  /// @return Const pointer to the `Logic4` cell, or `nullptr` if invalid.
   [[nodiscard]] const Logic4* GetLocalCell(uint32_t handle) const noexcept;
 
-  /// Direct mutable access to semaphore slots (for draining waiters after `CancelWaiter`).
+  /// @brief Provides direct mutable access to semaphore slots (e.g., for draining waiters after
+  ///        `CancelWaiter`).
+  /// @return Mutable reference to the semaphore slot arena.
   [[nodiscard]] std::vector<SemaphoreSlot>& Semaphores() noexcept { return semaphores_; }
 
-  // Read-only arena accessors (for GC reachability tracing and binary checkpoint serialization).
+  /// @brief Returns read-only access to the named event arena.
+  /// @return Const reference to the event slot vector.
   [[nodiscard]] const std::vector<EventSlot>& Events() const noexcept { return events_; }
+
+  /// @brief Returns read-only access to the semaphore arena.
+  /// @return Const reference to the semaphore slot vector.
   [[nodiscard]] const std::vector<SemaphoreSlot>& Semaphores() const noexcept {
     return semaphores_;
   }
+
+  /// @brief Returns read-only access to the mailbox arena.
+  /// @return Const reference to the mailbox slot vector.
   [[nodiscard]] const std::vector<MailboxSlot>& Mailboxes() const noexcept { return mailboxes_; }
+
+  /// @brief Returns read-only access to the queue arena.
+  /// @return Const reference to the queue slot vector.
   [[nodiscard]] const std::vector<QueueSlot>& Queues() const noexcept { return queues_; }
+
+  /// @brief Returns read-only access to the dynamic array arena.
+  /// @return Const reference to the dynamic array slot vector.
   [[nodiscard]] const std::vector<DynArraySlot>& DynArrays() const noexcept { return dyn_arrays_; }
+
+  /// @brief Returns read-only access to the associative array arena.
+  /// @return Const reference to the associative array slot vector.
   [[nodiscard]] const std::vector<AssocArraySlot>& AssocArrays() const noexcept {
     return assoc_arrays_;
   }
+
+  /// @brief Returns read-only access to the class object arena.
+  /// @return Const reference to the class object slot vector.
   [[nodiscard]] const std::vector<ClassObjectSlot>& Objects() const noexcept { return objects_; }
+
+  /// @brief Returns read-only access to the covergroup instance arena.
+  /// @return Const reference to the covergroup instance slot vector.
   [[nodiscard]] const std::vector<CovergroupInstSlot>& Covergroups() const noexcept {
     return covergroups_;
   }
+
+  /// @brief Returns read-only access to the shared local-variable cell arena.
+  /// @return Const reference to the local-cell vector.
   [[nodiscard]] const std::vector<Logic4>& LocalCells() const noexcept { return local_cells_; }
 
+  /// @brief Checks whether class object slot @p id is currently alive.
+  /// @param id 1-based object slot index.
+  /// @return True if @p id refers to a live object.
   [[nodiscard]] bool IsObjectAlive(uint32_t id) const noexcept {
     return id > 0u && id < object_alive_.size() && object_alive_[id] != 0u;
   }
+
+  /// @brief Checks whether queue slot @p id is currently alive.
+  /// @param id 1-based queue slot index.
+  /// @return True if @p id refers to a live queue.
   [[nodiscard]] bool IsQueueAlive(uint32_t id) const noexcept {
     return id > 0u && id < queue_alive_.size() && queue_alive_[id] != 0u;
   }
+
+  /// @brief Checks whether dynamic array slot @p id is currently alive.
+  /// @param id 1-based dynamic array slot index.
+  /// @return True if @p id refers to a live dynamic array.
   [[nodiscard]] bool IsDynArrayAlive(uint32_t id) const noexcept {
     return id > 0u && id < dyn_array_alive_.size() && dyn_array_alive_[id] != 0u;
   }
+
+  /// @brief Checks whether associative array slot @p id is currently alive.
+  /// @param id 1-based associative array slot index.
+  /// @return True if @p id refers to a live associative array.
   [[nodiscard]] bool IsAssocArrayAlive(uint32_t id) const noexcept {
     return id > 0u && id < assoc_array_alive_.size() && assoc_array_alive_[id] != 0u;
   }
 
-  // Mutable arena accessors for binary checkpoint restoration (`checkpoint_hvl.cpp`).
+  /// @brief Mutable event arena accessor for binary checkpoint restoration.
+  /// @return Mutable reference to the event slot vector.
   [[nodiscard]] std::vector<EventSlot>& MutableEvents() noexcept { return events_; }
+
+  /// @brief Mutable mailbox arena accessor for binary checkpoint restoration.
+  /// @return Mutable reference to the mailbox slot vector.
   [[nodiscard]] std::vector<MailboxSlot>& MutableMailboxes() noexcept { return mailboxes_; }
+
+  /// @brief Mutable queue arena accessor for binary checkpoint restoration.
+  /// @return Mutable reference to the queue slot vector.
   [[nodiscard]] std::vector<QueueSlot>& MutableQueues() noexcept { return queues_; }
+
+  /// @brief Mutable dynamic array arena accessor for binary checkpoint restoration.
+  /// @return Mutable reference to the dynamic array slot vector.
   [[nodiscard]] std::vector<DynArraySlot>& MutableDynArrays() noexcept { return dyn_arrays_; }
+
+  /// @brief Mutable associative array arena accessor for binary checkpoint restoration.
+  /// @return Mutable reference to the associative array slot vector.
   [[nodiscard]] std::vector<AssocArraySlot>& MutableAssocArrays() noexcept { return assoc_arrays_; }
+
+  /// @brief Mutable class object arena accessor for binary checkpoint restoration.
+  /// @return Mutable reference to the class object slot vector.
   [[nodiscard]] std::vector<ClassObjectSlot>& MutableObjects() noexcept { return objects_; }
+
+  /// @brief Mutable covergroup arena accessor for binary checkpoint restoration.
+  /// @return Mutable reference to the covergroup instance slot vector.
   [[nodiscard]] std::vector<CovergroupInstSlot>& MutableCovergroups() noexcept {
     return covergroups_;
   }
+
+  /// @brief Mutable shared local-cell arena accessor for binary checkpoint restoration.
+  /// @return Mutable reference to the local-cell vector.
   [[nodiscard]] std::vector<Logic4>& MutableLocalCells() noexcept { return local_cells_; }
+
+  /// @brief Mutable object-liveness bitmap accessor for binary checkpoint restoration.
+  /// @return Mutable reference to the object liveness vector.
   [[nodiscard]] std::vector<uint8_t>& MutableObjectAlive() noexcept { return object_alive_; }
+
+  /// @brief Mutable queue-liveness bitmap accessor for binary checkpoint restoration.
+  /// @return Mutable reference to the queue liveness vector.
   [[nodiscard]] std::vector<uint8_t>& MutableQueueAlive() noexcept { return queue_alive_; }
+
+  /// @brief Mutable dynamic-array-liveness bitmap accessor for binary checkpoint restoration.
+  /// @return Mutable reference to the dynamic array liveness vector.
   [[nodiscard]] std::vector<uint8_t>& MutableDynArrayAlive() noexcept { return dyn_array_alive_; }
+
+  /// @brief Mutable associative-array-liveness bitmap accessor for binary checkpoint restoration.
+  /// @return Mutable reference to the associative array liveness vector.
   [[nodiscard]] std::vector<uint8_t>& MutableAssocArrayAlive() noexcept {
     return assoc_array_alive_;
   }
+
+  /// @brief Rebuilds LIFO slot free lists, live counts, and estimated memory usage after
+  ///        checkpoint restoration.
   void RebuildFreeListsAndStats() noexcept;
 
-  // Automatic mark-and-sweep GC support.
+  /// @brief Returns the number of heap allocations performed since the previous GC pass.
+  /// @return Allocation count since last garbage collection.
   [[nodiscard]] uint64_t AllocsSinceGc() const noexcept { return allocs_since_gc_; }
+
+  /// @brief Resets the allocation counter used to schedule automatic GC passes.
   void ResetAllocsSinceGc() noexcept { allocs_since_gc_ = 0; }
+
+  /// @brief Returns accumulated mark-and-sweep GC statistics.
+  /// @return Const reference to `HvlGcStats`.
   [[nodiscard]] const HvlGcStats& GcStats() const noexcept { return gc_stats_; }
+
+  /// @brief Adds @p count reclaimed string buffers to `GcStats()`.
+  /// @param count Number of reclaimed string entries to record.
   void RecordReclaimedStrings(uint64_t count) noexcept { gc_stats_.reclaimed_strings += count; }
+
+  /// @brief Sweeps all unmarked class objects and containers into reusable LIFO free lists.
+  /// @param marked_objects Per-slot mark bitmap for `objects_` (non-zero = reachable).
+  /// @param marked_queues Per-slot mark bitmap for `queues_` (non-zero = reachable).
+  /// @param marked_dyn_arrays Per-slot mark bitmap for `dyn_arrays_` (non-zero = reachable).
+  /// @param marked_assoc_arrays Per-slot mark bitmap for `assoc_arrays_` (non-zero = reachable).
   void SweepUnmarked(const std::vector<uint8_t>& marked_objects,
                      const std::vector<uint8_t>& marked_queues,
                      const std::vector<uint8_t>& marked_dyn_arrays,
                      const std::vector<uint8_t>& marked_assoc_arrays) noexcept;
 
-  /// Removes `pid` from all pending semaphore/mailbox/event wait queues (used by `disable fork`).
+  /// @brief Removes @p pid from all pending semaphore, mailbox, and event wait queues (used by
+  ///        `disable fork`).
+  /// @param pid Process identifier to cancel from wait queues.
   void CancelWaiter(ProcessId pid) noexcept;
 
-  // Dynamic memory accounting & cap enforcement (`--max-mem-mb`).
+  /// @brief Configures the dynamic HVL memory cap in bytes (`0` = unlimited).
+  /// @param max_bytes Maximum allowed estimated heap bytes.
   void SetMemoryCapBytes(uint64_t max_bytes) noexcept { max_bytes_ = max_bytes; }
+
+  /// @brief Returns the configured dynamic HVL memory cap in bytes (`0` = unlimited).
+  /// @return Configured memory cap in bytes.
   [[nodiscard]] uint64_t MemoryCapBytes() const noexcept { return max_bytes_; }
+
+  /// @brief Returns the current estimated dynamic heap usage in bytes.
+  /// @return Estimated allocated heap size in bytes.
   [[nodiscard]] uint64_t EstimatedBytes() const noexcept { return estimated_bytes_; }
+
+  /// @brief Returns true if an allocation previously exceeded `MemoryCapBytes()`.
+  /// @return True when the memory limit flag is latched.
   [[nodiscard]] bool IsMemoryLimitExceeded() const noexcept { return memory_limit_exceeded_; }
+
+  /// @brief Attempts to charge @p delta_bytes against the memory cap.
+  /// @param delta_bytes Number of newly allocated bytes to account for.
+  /// @return True if within cap; false if the cap would be exceeded (latches limit flag).
   [[nodiscard]] bool TryAccountBytes(uint64_t delta_bytes) noexcept;
+
+  /// @brief Releases @p delta_bytes from the estimated heap usage counter.
+  /// @param delta_bytes Number of freed bytes to subtract.
   void ReleaseBytes(uint64_t delta_bytes) noexcept;
+
+  /// @brief Clears the latched `IsMemoryLimitExceeded()` flag.
   void ClearMemoryLimitExceeded() noexcept { memory_limit_exceeded_ = false; }
+
+  /// @brief Estimates the heap byte footprint of a single `HvlValue`.
+  /// @param val Runtime HVL value to measure.
+  /// @return Estimated byte size of @p val.
   [[nodiscard]] static uint64_t EstimateValueBytes(const HvlValue& val) noexcept;
 
  private:

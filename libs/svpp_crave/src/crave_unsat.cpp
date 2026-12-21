@@ -1,3 +1,21 @@
+// =============================================================================
+// crave_unsat.cpp — Deletion-Based MUS Minimization & UNSAT Diagnostics
+// =============================================================================
+//
+// Architectural invariants:
+//   * Strips synthetic internal constraint names (`__var_*`, `__pin_*`,
+//     `__p1_*`, `__size_cap_*`, `__cast_*`) and item `#N` suffixes so user
+//     diagnostics only report real constraint block names.
+//   * Excludes soft-only, `disable soft`-only, and `solve before`-only blocks
+//     from hard contradiction candidates via recursive `ItemHasAnyHard()`.
+//   * Runs deletion-based MUS minimization with a single initial SAT probe
+//     (widening to `all_hard_names` only if the raw core is not self-UNSAT),
+//     guaranteeing every remaining block is essential to the contradiction.
+// =============================================================================
+
+/// @file crave_unsat.cpp
+/// @brief UNSAT core normalization, deletion-based MUS minimization, and diagnostic formatting.
+
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -6,7 +24,9 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_set>
+#include <variant>
 #include <vector>
 
 #include "crave_internal.hpp"
@@ -15,19 +35,23 @@ namespace svpp::crave_adapter::detail {
 
 namespace {
 
-bool IsInternalConstraintName(std::string_view name) noexcept {
+/// @brief Returns `true` for synthetic adapter-internal constraint names hidden from diagnostics.
+[[nodiscard]] bool IsInternalConstraintName(std::string_view name) noexcept {
   return name.starts_with("__var_") || name.starts_with("__pin_") ||
          name.starts_with("__p1_var_") || name.starts_with("__p1_pin_") ||
-         name.starts_with("__p1_block_") || name.starts_with("__size_cap_");
+         name.starts_with("__p1_block_") || name.starts_with("__size_cap_") ||
+         name.starts_with("__cast_");
 }
 
-std::string NormalizeConstraintBlockName(std::string_view raw) {
+/// @brief Strips the per-item `#N` disambiguation suffix to recover the owning block name.
+[[nodiscard]] std::string NormalizeConstraintBlockName(std::string_view raw) {
   if (const size_t hash = raw.find('#'); hash != std::string_view::npos) {
     return std::string(raw.substr(0u, hash));
   }
   return std::string(raw);
 }
 
+/// @brief Collects active `rand`/`randc` variable names referenced by `expr`.
 void CollectExprVarNames(const ir::ConstraintExpr& expr,
                          const std::unordered_set<std::string>& rand_names,
                          const std::unordered_set<std::string>& bound_iters,
@@ -124,6 +148,7 @@ void CollectExprVarNames(const ir::ConstraintExpr& expr,
       expr.node);
 }
 
+/// @brief Recursively collects active `rand`/`randc` variable names referenced by `item`.
 void CollectItemVarNames(const ir::ConstraintItem& item,
                          const std::unordered_set<std::string>& rand_names,
                          const std::unordered_set<std::string>& bound_iters,
@@ -187,24 +212,38 @@ void CollectItemVarNames(const ir::ConstraintItem& item,
       item.node);
 }
 
-bool BlockHasAnyHardItem(const ir::ConstraintBlockIR& blk) noexcept {
+/// @brief Returns `true` if `item` (or any nested sub-item) emits at least one hard constraint.
+/// Excludes `soft`, `disable soft`, and `solve before` directives.
+[[nodiscard]] bool ItemHasAnyHard(const ir::ConstraintItem& item) noexcept {
+  return std::visit(
+      [](const auto& node) noexcept -> bool {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
+          return !node.is_soft && !node.is_disable_soft;
+        } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
+          return !node.is_soft;
+        } else if constexpr (std::is_same_v<T, ir::SolveOrderItem>) {
+          return false;
+        } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
+          return std::ranges::any_of(node.body, ItemHasAnyHard);
+        } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
+          return std::ranges::any_of(node.then_body, ItemHasAnyHard) ||
+                 std::ranges::any_of(node.else_body, ItemHasAnyHard);
+        } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
+          return std::ranges::any_of(node.body, ItemHasAnyHard);
+        } else {
+          return true;
+        }
+      },
+      item.node);
+}
+
+/// @brief Returns `true` if `blk` contains at least one hard (non-soft, non-disable-soft) item.
+[[nodiscard]] bool BlockHasAnyHardItem(const ir::ConstraintBlockIR& blk) noexcept {
   if (blk.is_soft) {
     return false;
   }
-  for (const ir::ConstraintItem& item : blk.items) {
-    if (const auto* ce = std::get_if<ir::ConstraintExprItem>(&item.node); ce != nullptr) {
-      if (!ce->is_soft) {
-        return true;
-      }
-    } else if (const auto* dc = std::get_if<ir::DistConstraintItem>(&item.node); dc != nullptr) {
-      if (!dc->is_soft) {
-        return true;
-      }
-    } else if (!std::holds_alternative<ir::SolveOrderItem>(item.node)) {
-      return true;
-    }
-  }
-  return false;
+  return std::ranges::any_of(blk.items, ItemHasAnyHard);
 }
 
 }  // namespace
@@ -225,7 +264,7 @@ void RefineUnsatOutcome(sim::SolveOutcome& outcome, std::string_view backend_nam
     }
   }
 
-  // 2. Normalize raw cores returned by CRAVE (strip `#N` suffixes and internal `__var_*` names).
+  // 2. Normalize raw cores returned by CRAVE (strip `#N` suffixes and internal `__*` names).
   std::vector<std::string> candidate;
   std::unordered_set<std::string> seen_cand;
   for (const auto& raw_core : outcome.unsat_cores) {
@@ -247,16 +286,20 @@ void RefineUnsatOutcome(sim::SolveOutcome& outcome, std::string_view backend_nam
   }
 
   // 3. Deletion-based MUS minimization: guarantee every block remaining in `mus` is necessary
-  //    for unsatisfiability (strictly excluding unrelated satisfied constraints).
+  //    for unsatisfiability without redundantly re-checking an already-verified UNSAT candidate.
   if (is_subset_sat && !candidate.empty()) {
     std::unordered_set<std::string> cur_set(candidate.begin(), candidate.end());
-    if (is_subset_sat(cur_set)) {
-      // Initial candidate wasn't UNSAT by itself; widen to all active hard blocks.
-      candidate = all_hard_names;
-      cur_set.clear();
-      cur_set.insert(candidate.begin(), candidate.end());
+    bool is_unsat = !is_subset_sat(cur_set);
+    if (!is_unsat) {
+      // Initial candidate wasn't UNSAT by itself; widen to all active hard blocks if distinct.
+      std::unordered_set<std::string> hard_set(all_hard_names.begin(), all_hard_names.end());
+      if (hard_set != cur_set && !hard_set.empty()) {
+        candidate = all_hard_names;
+        cur_set = std::move(hard_set);
+        is_unsat = !is_subset_sat(cur_set);
+      }
     }
-    if (!is_subset_sat(cur_set)) {
+    if (is_unsat) {
       std::vector<std::string> mus;
       mus.reserve(candidate.size());
       for (const std::string& bname : candidate) {
@@ -273,7 +316,7 @@ void RefineUnsatOutcome(sim::SolveOutcome& outcome, std::string_view backend_nam
     }
   }
 
-  // Sort deterministically while keeping clean readable order.
+  // Record minimized core deterministically while preserving declaration order.
   outcome.unsat_cores.clear();
   if (!candidate.empty()) {
     outcome.unsat_cores.push_back(candidate);

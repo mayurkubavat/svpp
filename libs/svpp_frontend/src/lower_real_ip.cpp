@@ -1,3 +1,8 @@
+/**
+ * @file lower_real_ip.cpp
+ * @brief 2D packed/array-parameter indexing, package/`$unit` globals, HVL argument lowering, and
+ * real-IP compatibility helpers.
+ */
 #include <fmt/format.h>
 
 #include <algorithm>

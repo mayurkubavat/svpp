@@ -1,3 +1,7 @@
+/**
+ * @file lower_cov.cpp
+ * @brief Pass 0/1c covergroup pre-registration, option lowering, and bin-range expression lowering.
+ */
 #include <fmt/format.h>
 
 #include <algorithm>

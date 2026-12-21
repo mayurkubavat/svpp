@@ -1,7 +1,7 @@
-// =============================================================================
-// libs/svpp_frontend/src/ip_protect_crypto.hpp — Internal IEEE 1735 Crypto Helpers
-// =============================================================================
-
+/**
+ * @file ip_protect_crypto.hpp
+ * @brief Internal cryptographic primitive declarations for IEEE 1735-2014 IP decryption.
+ */
 #pragma once
 
 #include <array>

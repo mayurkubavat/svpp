@@ -1,3 +1,8 @@
+/**
+ * @file lower_cov_ext.cpp
+ * @brief Covergroup body lowering, wildcard/transition bins, `with` bin filtering, and cross-select
+ * expressions.
+ */
 #include <algorithm>
 #include <bit>
 #include <cstdint>

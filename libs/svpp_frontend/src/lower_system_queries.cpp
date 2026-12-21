@@ -1,3 +1,8 @@
+/**
+ * @file lower_system_queries.cpp
+ * @brief IEEE 1800-2023 §20.6–§20.9 bit/vector/math system query lowering (`$clog2`, `$countones`,
+ * `$onehot`, etc.).
+ */
 #include <fmt/format.h>
 
 #include <algorithm>

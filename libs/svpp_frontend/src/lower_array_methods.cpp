@@ -1,17 +1,7 @@
-// =============================================================================
-// libs/svpp_frontend/src/lower_array_methods.cpp — IEEE 1800-2023 §7.12 Array
-//                                                  Locator/Ordering/Reduction
-// =============================================================================
-// Lowers §7.12 array manipulation methods on fixed unpacked arrays, dynamic
-// arrays, and queues:
-//   - Locators:   find, find_index, find_first, find_first_index, find_last,
-//                 find_last_index, unique, unique_index, min, max
-//   - Ordering:   sort, rsort, reverse, shuffle (in-place statements)
-//   - Reductions: sum, product, and, or, xor
-// Supports `with (expr)` clauses with default `item` or explicit iterator `(x)`,
-// `item.index`, packed struct fields (`item.field`), and class fields.
-// =============================================================================
-
+/**
+ * @file lower_array_methods.cpp
+ * @brief IEEE 1800-2023 §7.12 array locator, ordering, reduction, and `with (...)` method lowering.
+ */
 #include <fmt/format.h>
 
 #include <optional>

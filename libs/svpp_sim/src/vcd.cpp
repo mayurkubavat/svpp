@@ -1,3 +1,7 @@
+/// @file vcd.cpp
+/// @brief IEEE 1800-2023 §21.7 streaming Value Change Dump (VCD) writer with IP-protection &
+/// `$dumplimit` enforcement.
+
 #include "svpp/sim/vcd.hpp"
 
 #include <fmt/format.h>

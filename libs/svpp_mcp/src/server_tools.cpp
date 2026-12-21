@@ -1,11 +1,17 @@
+/// @file server_tools.cpp
+/// @brief MCP tool handlers for breakpoints, FST export, trace/evidence queries, CRV/coverage/UPF
+///        summaries, and live Studio UI-bridge commands (`libs/svpp_mcp`).
+
 #include <fmt/format.h>
 #include <yyjson.h>
 
+#include <algorithm>
 #include <chrono>
 #include <thread>
 #include <vector>
 
 #include "server_internal.hpp"
+#include "svpp/base/text_util.hpp"
 
 namespace svpp::mcp {
 
@@ -17,22 +23,8 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
   using detail::GetStrArray;
   using detail::WriteMutDoc;
 
-  auto lookup_session = [&](const char* key = "session_id") -> Result<McpServer::Session*> {
-    const auto sid = GetOptStr(args, key);
-    if (!sid.has_value()) {
-      return std::unexpected(Error::Make(ErrorCode::kInvalidOption,
-                                         fmt::format("missing required argument '{}'", key)));
-    }
-    const auto it = server.sessions_.find(*sid);
-    if (it == server.sessions_.end()) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kInvalidOption, fmt::format("unknown session '{}'", *sid)));
-    }
-    return it->second.get();
-  };
-
   if (tool_name == "sim_breakpoint") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, LookupSession(server, args));
     const std::string action = GetOptStr(args, "action").value_or("list");
     auto& dbg = s->kernel->Debugger();
 
@@ -79,7 +71,7 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
       }
       s->journal.Record(s->kernel->CurrentTime(), "breakpoint_add", s->id,
                         fmt::format("id={} kind={}", id, kind));
-      return fmt::format(R"({{"ok":true,"id":{},"kind":"{}"}})", id, kind);
+      return fmt::format(R"({{"ok":true,"id":{},"kind":"{}"}})", id, svpp::base::EscapeJson(kind));
     }
 
     if (action == "remove" || action == "delete") {
@@ -136,7 +128,7 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
   }
 
   if (tool_name == "wave_write_fst") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, LookupSession(server, args));
     const auto path = GetOptStr(args, "path");
     if (!path.has_value() || path->empty()) {
       return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'path'"));
@@ -160,7 +152,7 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
   }
 
   if (tool_name == "trace_query") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, LookupSession(server, args));
     const std::string mode = GetOptStr(args, "mode").value_or("window");
     const query::TraceIndex idx(s->wavedb);
     if (mode == "find_first_x") {
@@ -168,8 +160,9 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
       if (!hit.has_value()) {
         return std::string(R"({"found":false})");
       }
-      return fmt::format(R"({{"found":true,"path":"{}","time":{},"value":"{}"}})", hit->path,
-                         hit->time, hit->value);
+      return fmt::format(R"({{"found":true,"path":"{}","time":{},"value":"{}"}})",
+                         svpp::base::EscapeJson(hit->path), hit->time,
+                         svpp::base::EscapeJson(hit->value));
     }
     if (mode == "find_edge") {
       const auto path = GetOptStr(args, "path").value_or("");
@@ -185,7 +178,8 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
         return std::string(R"({"found":false})");
       }
       return fmt::format(R"({{"found":true,"time":{},"prev":"{}","new":"{}"}})", hit->time,
-                         hit->prev_value, hit->new_value);
+                         svpp::base::EscapeJson(hit->prev_value),
+                         svpp::base::EscapeJson(hit->new_value));
     }
     const auto pkt = s->wavedb.QueryWaveWindow(
         GetOptStr(args, "glob").value_or("*"), GetOptU64(args, "t_start").value_or(0),
@@ -194,7 +188,7 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
   }
 
   if (tool_name == "why_changed" || tool_name == "active_driver_cone") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, LookupSession(server, args));
     const auto path = GetOptStr(args, "signal").value_or(GetOptStr(args, "path").value_or(""));
     const uint64_t t = GetOptU64(args, "time").value_or(s->wavedb.MaxTime());
     const auto pkt = s->wavedb.ActiveDriverCone(
@@ -204,7 +198,7 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
   }
 
   if (tool_name == "why_x" || tool_name == "find_x_origin") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, LookupSession(server, args));
     const auto path = GetOptStr(args, "signal").value_or(GetOptStr(args, "path").value_or(""));
     const uint64_t t = GetOptU64(args, "time").value_or(s->wavedb.MaxTime());
     const auto pkt = s->wavedb.FindXOrigin(
@@ -214,14 +208,14 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
   }
 
   if (tool_name == "inspect_state") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, LookupSession(server, args));
     const uint64_t t = GetOptU64(args, "time").value_or(s->wavedb.MaxTime());
     const auto pkt = s->wavedb.InspectState(t, GetOptStr(args, "query").value_or("*"));
     return pkt.ToJson(GetOptU64(args, "budget_bytes").value_or(wavedb::kDefaultBudgetBytes));
   }
 
   if (tool_name == "query_wave_window") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, LookupSession(server, args));
     const auto pkt = s->wavedb.QueryWaveWindow(
         GetOptStr(args, "query").value_or("*"), GetOptU64(args, "t_start").value_or(0),
         GetOptU64(args, "t_end").value_or(s->wavedb.MaxTime()));
@@ -229,8 +223,8 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
   }
 
   if (tool_name == "diff_traces") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * lhs, lookup_session("lhs_session_id"));
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * rhs, lookup_session("rhs_session_id"));
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * lhs, LookupSession(server, args, "lhs_session_id"));
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * rhs, LookupSession(server, args, "rhs_session_id"));
     const auto pkt = wavedb::WaveDb::DiffTraces(lhs->wavedb, rhs->wavedb,
                                                 GetOptStr(args, "query").value_or("*"));
     query::SyncUiFromEvidence(*server.bridge_, pkt);
@@ -238,7 +232,7 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
   }
 
   if (tool_name == "what_if") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, LookupSession(server, args));
     std::vector<query::WhatIfMutation> muts;
     if (const auto path = GetOptStr(args, "path"); path.has_value()) {
       muts.push_back(query::WhatIfMutation{
@@ -270,12 +264,12 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
   }
 
   if (tool_name == "journal_export") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, LookupSession(server, args));
     return s->journal.ExportJson();
   }
 
   if (tool_name == "coverage_summary") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, LookupSession(server, args));
     yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* r = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, r);
@@ -330,7 +324,7 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
   }
 
   if (tool_name == "unsat_diagnostics") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, LookupSession(server, args));
     yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
     yyjson_mut_val* r = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, r);
@@ -360,7 +354,7 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
   }
 
   if (tool_name == "power_summary") {
-    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, lookup_session());
+    SVPP_ASSIGN_OR_RETURN(McpServer::Session * s, LookupSession(server, args));
     const sim::PowerSummaryReport rep =
         s->power_engine != nullptr ? s->power_engine->Summary() : sim::PowerSummaryReport{};
     yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
@@ -505,7 +499,6 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
       std::free(raw);
     }
 
-    server.last_wave_diagram_json_ = patch_str;
     bool dispatched = false;
     if (server.ui_bridge_dir_.has_value()) {
       ++server.wave_diagram_seq_;
@@ -559,8 +552,11 @@ Result<std::string> McpToolDispatcher::DispatchAnalysisOrUiTool(McpServer& serve
 
   if (tool_name == "ui_wait_decision") {
     const uint64_t did = GetOptU64(args, "decision_id").value_or(1);
-    const uint64_t timeout_ms = GetOptU64(args, "timeout_ms").value_or(50);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    constexpr uint64_t kMaxWaitMs = 600'000u;
+    const uint64_t timeout_ms =
+        std::min<uint64_t>(GetOptU64(args, "timeout_ms").value_or(50), kMaxWaitMs);
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::milliseconds(static_cast<int64_t>(timeout_ms));
     while (true) {
       const UiState st = server.bridge_->Snapshot();
       for (const UiDecision& d : st.decisions) {

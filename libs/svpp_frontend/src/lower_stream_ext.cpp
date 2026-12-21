@@ -1,8 +1,8 @@
-// =============================================================================
-// libs/svpp_frontend/src/lower_stream_ext.cpp — IEEE 1800 §11.4.14 Streaming,
-//                                               $bits(type), Casts & Coll Lits
-// =============================================================================
-
+/**
+ * @file lower_stream_ext.cpp
+ * @brief IEEE 1800-2023 §11.4.14 streaming operator (`{<<{}}`/`{>>{}}`), `$bits`, collection
+ * literals, and extended casts.
+ */
 #include <fmt/format.h>
 
 #include <algorithm>

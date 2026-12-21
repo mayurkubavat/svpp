@@ -753,3 +753,49 @@ target_compile_definitions(svpp_uvm2020_hdl_backdoor_test PRIVATE
 )
 svpp_apply_test_cxx(svpp_uvm2020_hdl_backdoor_test)
 gtest_discover_tests(svpp_uvm2020_hdl_backdoor_test)
+
+# Wave 2A C++ foundation hardening (svpp_base, svpp_ir, svpp_frontend)
+add_executable(svpp_core_frontend_hardening_test core_frontend_hardening_test.cpp)
+target_link_libraries(svpp_core_frontend_hardening_test PRIVATE
+  svpp::base svpp::ir svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_core_frontend_hardening_test)
+gtest_discover_tests(svpp_core_frontend_hardening_test)
+
+# Wave 2D simulation kernel & leaf adapter hardening (svpp_sim, svpp_crave, svpp_fc4sc, svpp_lp)
+add_executable(svpp_sim_hardening_regression_test sim_hardening_regression_test.cpp)
+target_link_libraries(svpp_sim_hardening_regression_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+set(_wave2d_rpaths "")
+if(SVPP_HAS_CRAVE)
+  target_link_libraries(svpp_sim_hardening_regression_test PRIVATE svpp::crave)
+  target_compile_definitions(svpp_sim_hardening_regression_test PRIVATE SVPP_HAS_CRAVE=1)
+  list(APPEND _wave2d_rpaths ${SVPP_CRAVE_RPATH_DIRS})
+endif()
+if(SVPP_HAS_FC4SC)
+  target_link_libraries(svpp_sim_hardening_regression_test PRIVATE svpp::fc4sc)
+  target_compile_definitions(svpp_sim_hardening_regression_test PRIVATE SVPP_HAS_FC4SC=1)
+endif()
+if(SVPP_HAS_LP)
+  target_link_libraries(svpp_sim_hardening_regression_test PRIVATE svpp::lp)
+  target_compile_definitions(svpp_sim_hardening_regression_test PRIVATE SVPP_HAS_LP=1)
+  list(APPEND _wave2d_rpaths ${SVPP_LP_RPATH_DIRS})
+endif()
+if(_wave2d_rpaths)
+  list(REMOVE_DUPLICATES _wave2d_rpaths)
+  set_target_properties(svpp_sim_hardening_regression_test PROPERTIES BUILD_RPATH "${_wave2d_rpaths}")
+endif()
+svpp_apply_test_cxx(svpp_sim_hardening_regression_test)
+gtest_discover_tests(svpp_sim_hardening_regression_test)
+
+# Wave 2E cosim, wavedb, query, mcp, ai, sdk & CLI hardening regressions
+add_executable(svpp_cosim_services_regression_test cosim_services_regression_test.cpp)
+target_link_libraries(svpp_cosim_services_regression_test PRIVATE
+  svpp::frontend svpp::sim svpp::dpi svpp::vpi svpp::sc svpp::wavedb svpp::query svpp::mcp
+  svpp::ai svpp::sdk yyjson::yyjson GTest::gtest_main)
+set_target_properties(svpp_cosim_services_regression_test PROPERTIES ENABLE_EXPORTS ON)
+target_compile_definitions(svpp_cosim_services_regression_test PRIVATE
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_cosim_services_regression_test svpp)
+svpp_apply_test_cxx(svpp_cosim_services_regression_test)
+gtest_discover_tests(svpp_cosim_services_regression_test)

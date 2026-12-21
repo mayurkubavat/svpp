@@ -1,25 +1,17 @@
 // =============================================================================
 // svpp/sim/ucis_db.hpp — Unified UCIS Merging, Exclusion Waivers & Test Ranking
 // =============================================================================
-//
-// HOW THIS MODULE WORKS
-// ---------------------
-// Provides a pure C++23 (`-fno-exceptions -fno-rtti`) Accellera UCIS 1.0
-// database engine covering BOTH IEEE 1800-2023 §19 functional coverage AND
-// RTL code coverage (Line/Branch/Condition/MC-DC/4-State Toggle/FSM):
-//
-//   seed_1.ucis.xml ──┐
-//   seed_2.ucis.xml ──┼──► ReadUnifiedUcisXml() ──► MergeUnifiedUcis()
-//   seed_N.ucis.xml ──┘                                   │
-//                                                         ├──► ApplyExclusions()  (auditable
-//                                                         waivers) ├──► RankTestsByCoverage()
-//                                                         (greedy minimal set) └──►
-//                                                         WriteUnifiedUcisXml()
-//
-// MC/DC truth-table rows (`<evalRow>`) are unioned across seeds before
-// re-running `ComputeMcdcCoverage()`, so complementary seeds unlock exact
-// cross-seed MC/DC independence pairs.
-// =============================================================================
+
+/// @file ucis_db.hpp
+/// @brief Unified Accellera UCIS 1.0 coverage database I/O, deterministic
+///        cross-seed merging, auditable exclusion waivers, and greedy
+///        coverage-driven test ranking.
+///
+/// Covers both IEEE 1800-2023 §19 functional coverage and RTL code coverage
+/// (Line, Branch, Condition, MC/DC, 4-State Toggle, and FSM) in pure C++23 with
+/// `-fno-exceptions -fno-rtti`. MC/DC truth-table rows (`<evalRow>`) are
+/// unioned across seeds before re-running `ComputeMcdcCoverage()`, so
+/// complementary seeds unlock exact cross-seed MC/DC independence pairs.
 
 #pragma once
 
@@ -35,7 +27,7 @@
 
 namespace svpp::sim {
 
-/// Target domain of a coverage exclusion / waiver rule.
+/// @brief Target domain of a coverage exclusion / waiver rule.
 enum class ExclusionKind : uint8_t {
   kInstance = 0,       ///< Waive entire hierarchical scope prefix (functional + code).
   kCoverpointBin = 1,  ///< Waive specific coverpoint bin (`[cg.]cp.bin` or `bin`).
@@ -49,127 +41,167 @@ enum class ExclusionKind : uint8_t {
   kFsmTransition = 9,  ///< Waive unreachable FSM arc (`[fsm_path:]from->to`).
 };
 
-/// Structured, auditable coverage waiver / exclusion rule.
+/// @brief Structured, auditable coverage waiver / exclusion rule.
 struct ExclusionRule {
-  std::string id;
-  ExclusionKind kind = ExclusionKind::kInstance;
-  std::string scope;   ///< Scope/instance filter (exact, prefix for kInstance, or glob `*`).
-  std::string target;  ///< Metric-specific target pattern.
-  std::string rationale;
-  std::string author;
+  std::string id;                                 ///< Unique waiver identifier for audit tracking.
+  ExclusionKind kind = ExclusionKind::kInstance;  ///< Target metric domain.
+  std::string scope;      ///< Scope/instance filter (exact, prefix for `kInstance`, or glob `*`).
+  std::string target;     ///< Metric-specific target pattern.
+  std::string rationale;  ///< Engineering justification for the waiver.
+  std::string author;     ///< Reviewer or engineer authoring the waiver.
 };
 
-/// Collection of waiver rules loaded from a JSON waiver file or built programmatically.
+/// @brief Collection of waiver rules loaded from a JSON waiver file or built programmatically.
 struct ExclusionSet {
-  std::vector<ExclusionRule> rules;
+  std::vector<ExclusionRule> rules;  ///< Ordered list of exclusion rules.
 };
 
-/// Per-rule match telemetry emitted by `ApplyExclusions()`.
+/// @brief Per-rule match telemetry emitted by `ApplyExclusions()`.
 struct ExclusionAuditEntry {
-  ExclusionRule rule;
-  uint64_t matched_items = 0;
+  ExclusionRule rule;          ///< Copy of the evaluated exclusion rule.
+  uint64_t matched_items = 0;  ///< Number of coverage items/bins waived by `rule`.
 };
 
-/// Complete audit trail of applied waivers and before/after coverage impact.
+/// @brief Complete audit trail of applied waivers and before/after coverage impact.
 struct ExclusionAuditReport {
-  double func_pct_before = 0.0;
-  double func_pct_after = 0.0;
-  double code_pct_before = 0.0;
-  double code_pct_after = 0.0;
-  uint64_t total_excluded_items = 0;
-  std::vector<ExclusionAuditEntry> entries;
+  double func_pct_before = 0.0;       ///< Functional coverage percentage prior to exclusions.
+  double func_pct_after = 0.0;        ///< Functional coverage percentage after exclusions.
+  double code_pct_before = 0.0;       ///< Code coverage percentage prior to exclusions.
+  double code_pct_after = 0.0;        ///< Code coverage percentage after exclusions.
+  uint64_t total_excluded_items = 0;  ///< Total items/bins marked excluded across all rules.
+  std::vector<ExclusionAuditEntry> entries;  ///< Per-rule match counts and metadata.
 };
 
-/// Unified UCIS 1.0 coverage database combining functional & RTL code coverage.
+/// @brief Unified UCIS 1.0 coverage database combining functional and RTL code coverage.
 struct UnifiedCoverageDb {
-  std::string test_name;
-  std::vector<std::string> merged_tests;
-  CoverageReport functional;
-  CodeCoverageReport code;
-  std::vector<ExclusionRule> applied_exclusions;
+  std::string test_name;                  ///< Primary test name for this database.
+  std::vector<std::string> merged_tests;  ///< Contributing test names after union merges.
+  CoverageReport functional;              ///< IEEE 1800 §19 functional coverage payload.
+  CodeCoverageReport code;                ///< RTL code coverage payload.
+  std::vector<ExclusionRule>
+      applied_exclusions;  ///< Audit log of waivers applied to this database.
 };
 
-/// Metric scope for greedy coverage-driven test ranking.
+/// @brief Metric scope for greedy coverage-driven test ranking.
 enum class RankingScope : uint8_t {
   kCombined = 0,        ///< Rank across all functional + RTL code coverage bins.
   kFunctionalOnly = 1,  ///< Rank across IEEE §19 functional coverage bins only.
   kCodeOnly = 2,        ///< Rank across RTL code coverage bins only.
 };
 
-/// Single ranked entry produced by `RankTestsByCoverage()`.
+/// @brief Single ranked test entry produced by `RankTestsByCoverage()`.
 struct RankedTestEntry {
-  uint32_t rank = 0;
-  std::string test_name;
-  uint64_t standalone_covered = 0;
-  uint64_t incremental_covered = 0;
-  uint64_t cumulative_covered = 0;
-  uint64_t total_bins = 0;
-  double standalone_pct = 0.0;
-  double incremental_pct = 0.0;
-  double cumulative_pct = 0.0;
-  bool redundant = false;
+  uint32_t rank = 0;                 ///< 1-based greedy selection rank (`0` if unranked).
+  std::string test_name;             ///< Test identifier.
+  uint64_t standalone_covered = 0;   ///< Bins covered by this test alone.
+  uint64_t incremental_covered = 0;  ///< Newly covered bins contributed over higher-ranked tests.
+  uint64_t cumulative_covered = 0;   ///< Cumulative union of covered bins through this rank.
+  uint64_t total_bins = 0;           ///< Total coverable non-excluded bins in the ranking scope.
+  double standalone_pct = 0.0;       ///< Standalone coverage percentage `[0.0, 100.0]`.
+  double incremental_pct = 0.0;      ///< Incremental marginal coverage gain percentage.
+  double cumulative_pct = 0.0;       ///< Cumulative coverage percentage `[0.0, 100.0]`.
+  bool redundant = false;            ///< True when `incremental_covered == 0`.
 };
 
-/// Output of greedy coverage-driven test ranking across N per-test UCIS databases.
+/// @brief Output of greedy coverage-driven test ranking across N per-test UCIS databases.
 struct TestRankingReport {
-  uint64_t total_coverable_bins = 0;
-  uint64_t achieved_covered_bins = 0;
-  double achieved_pct = 0.0;
-  uint32_t selected_count = 0;
-  uint32_t redundant_count = 0;
-  std::vector<RankedTestEntry> ranked_tests;
-  std::vector<std::string> minimal_subset;
-  std::vector<std::string> redundant_tests;
+  uint64_t total_coverable_bins = 0;   ///< Total coverable bins across the merged universe.
+  uint64_t achieved_covered_bins = 0;  ///< Total bins covered by the full test suite.
+  double achieved_pct = 0.0;           ///< Achieved union coverage percentage `[0.0, 100.0]`.
+  uint32_t selected_count = 0;         ///< Number of non-redundant tests in the minimal subset.
+  uint32_t redundant_count = 0;        ///< Number of redundant tests contributing zero new bins.
+  std::vector<RankedTestEntry> ranked_tests;  ///< Full ranked list of tests in selection order.
+  std::vector<std::string> minimal_subset;   ///< Names of tests required to achieve `achieved_pct`.
+  std::vector<std::string> redundant_tests;  ///< Names of redundant tests.
 };
 
-/// Recomputes per-bin, per-coverpoint, per-cross, per-instance, per-type (`merge_instances`),
-/// and overall percentages on `report`, excluding waived (`excluded == true`) bins.
+/// @brief Recomputes per-bin, per-coverpoint, per-cross, per-instance, per-type
+///        (`merge_instances`), and overall percentages on @p report, excluding waived
+///        (`excluded == true`) bins.
+/// @param report Functional coverage report to update in place.
 void RecomputeFunctionalCoverageSummaries(CoverageReport& report);
 
-/// Reads a standalone, functional-only, or unified UCIS 1.0 XML file into `UnifiedCoverageDb`.
+/// @brief Reads a standalone, functional-only, or unified UCIS 1.0 XML file into
+///        `UnifiedCoverageDb`.
+/// @param path Source UCIS XML file path.
+/// @return Parsed `UnifiedCoverageDb`, or an I/O / XML parse error.
 [[nodiscard]] Result<UnifiedCoverageDb> ReadUnifiedUcisXml(std::string_view path);
 
-/// Writes `db` (functional + code coverage + optional exclusion audit metadata) to UCIS 1.0 XML.
+/// @brief Writes @p db (functional + code coverage + optional exclusion audit metadata) to UCIS
+///        1.0 XML.
+/// @param db Unified coverage database to serialize.
+/// @param path Destination UCIS XML file path.
+/// @return `OkStatus()` on success, or an I/O error.
 [[nodiscard]] Status WriteUnifiedUcisXml(const UnifiedCoverageDb& db, std::string_view path);
 
-/// Deterministically merges one or more `UnifiedCoverageDb` instances via union aggregation.
+/// @brief Deterministically merges one or more `UnifiedCoverageDb` instances via union aggregation.
+/// @param inputs Span of input coverage databases to merge.
+/// @return Merged `UnifiedCoverageDb`, or an error if @p inputs is empty.
 [[nodiscard]] Result<UnifiedCoverageDb> MergeUnifiedUcis(std::span<const UnifiedCoverageDb> inputs);
 
-/// Reads, merges, optionally applies `exclusions`, and optionally writes `output_path`.
+/// @brief Reads, merges, optionally applies @p exclusions, and optionally writes @p output_path.
+/// @param input_paths List of input UCIS XML file paths.
+/// @param output_path Optional destination UCIS XML file path (empty skips writing).
+/// @param exclusions Optional exclusion waiver set to apply after merging (may be `nullptr`).
+/// @return Merged `UnifiedCoverageDb`, or an I/O / parse error.
 [[nodiscard]] Result<UnifiedCoverageDb> MergeUnifiedUcisFiles(
     const std::vector<std::string>& input_paths, std::string_view output_path = {},
     const ExclusionSet* exclusions = nullptr);
 
-/// Parses a structured JSON exclusion waiver file (`svpp.cov_exclusions/1`).
+/// @brief Parses a structured JSON exclusion waiver document (`svpp.cov_exclusions/1`).
+/// @param json_text Raw JSON text containing waiver rules.
+/// @return Parsed `ExclusionSet`, or a parse error.
 [[nodiscard]] Result<ExclusionSet> ParseExclusionJson(std::string_view json_text);
 
-/// Loads and parses a structured JSON exclusion waiver file from disk.
+/// @brief Loads and parses a structured JSON exclusion waiver file from disk.
+/// @param path Filesystem path to the JSON waiver file.
+/// @return Parsed `ExclusionSet`, or an I/O / parse error.
 [[nodiscard]] Result<ExclusionSet> LoadExclusionFile(std::string_view path);
 
-/// Applies all waiver rules in `exclusions` to `db`, recomputes percentages, and returns an audit.
+/// @brief Applies all waiver rules in @p exclusions to @p db, recomputes percentages, and returns
+///        an audit trail.
+/// @param db Unified coverage database to mutate in place.
+/// @param exclusions Waiver rules to apply.
+/// @return `ExclusionAuditReport` detailing per-rule matches and coverage delta.
 [[nodiscard]] ExclusionAuditReport ApplyExclusions(UnifiedCoverageDb& db,
                                                    const ExclusionSet& exclusions);
 
-/// Greedy marginal-gain test ranking across N per-test coverage databases.
+/// @brief Computes greedy marginal-gain test ranking across N per-test coverage databases.
+/// @param tests Per-test `UnifiedCoverageDb` entries to rank.
+/// @param scope Metric scope (`kCombined`, `kFunctionalOnly`, or `kCodeOnly`).
+/// @param exclusions Optional waiver set applied before ranking (may be `nullptr`).
+/// @return `TestRankingReport` containing the minimal subset and redundant tests.
 [[nodiscard]] TestRankingReport RankTestsByCoverage(std::span<const UnifiedCoverageDb> tests,
                                                     RankingScope scope = RankingScope::kCombined,
                                                     const ExclusionSet* exclusions = nullptr);
 
-/// Loads N UCIS XML files and computes their greedy coverage-driven test ranking.
+/// @brief Loads N UCIS XML files and computes their greedy coverage-driven test ranking.
+/// @param input_paths List of per-test UCIS XML file paths.
+/// @param scope Metric scope (`kCombined`, `kFunctionalOnly`, or `kCodeOnly`).
+/// @param exclusions Optional waiver set applied before ranking (may be `nullptr`).
+/// @return `TestRankingReport` on success, or an I/O / parse error.
 [[nodiscard]] Result<TestRankingReport> RankUcisFilesByCoverage(
     const std::vector<std::string>& input_paths, RankingScope scope = RankingScope::kCombined,
     const ExclusionSet* exclusions = nullptr);
 
-/// Formats a human-readable coverage exclusion audit report.
+/// @brief Formats a human-readable coverage exclusion audit report.
+/// @param audit Audit report returned by `ApplyExclusions()`.
+/// @return Multi-line text audit report.
 [[nodiscard]] std::string FormatExclusionAuditText(const ExclusionAuditReport& audit);
 
-/// Formats a deterministic JSON coverage exclusion audit report.
+/// @brief Formats a deterministic JSON coverage exclusion audit report.
+/// @param audit Audit report returned by `ApplyExclusions()`.
+/// @return JSON-formatted string.
 [[nodiscard]] std::string FormatExclusionAuditJson(const ExclusionAuditReport& audit);
 
-/// Formats a human-readable greedy test ranking table.
+/// @brief Formats a human-readable greedy test ranking table.
+/// @param report Test ranking report returned by `RankTestsByCoverage()`.
+/// @return Multi-line text ranking table.
 [[nodiscard]] std::string FormatRankingReportText(const TestRankingReport& report);
 
-/// Formats a deterministic JSON greedy test ranking report (`svpp.cov_rank/1`).
+/// @brief Formats a deterministic JSON greedy test ranking report (`svpp.cov_rank/1`).
+/// @param report Test ranking report returned by `RankTestsByCoverage()`.
+/// @return JSON-formatted string.
 [[nodiscard]] std::string FormatRankingReportJson(const TestRankingReport& report);
 
 }  // namespace svpp::sim

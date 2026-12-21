@@ -1,3 +1,21 @@
+// =============================================================================
+// ucis_exclusions.cpp — Coverage Waiver Parser, Applier & Audit Formatters
+// =============================================================================
+
+/// @file ucis_exclusions.cpp
+/// @brief Parses structured JSON coverage exclusion waivers (`waivers` /
+///        `exclusions`), applies scope/target wildcard rules across functional
+///        and RTL code coverage in `UnifiedCoverageDb`, and formats before/after
+///        exclusion audit reports in text and JSON (`svpp.cov_exclusion_audit/1`).
+///
+/// Invariants:
+///   - Wildcard matching delegates to `svpp::ir::GlobMatchHier` while preserving
+///     empty-pattern wildcard semantics (an omitted scope or target acts as `*`).
+///   - JSON escaping delegates to Layer-0 `svpp::base::EscapeJson`, and
+///     `ExclusionKind` codecs are shared with UCIS XML via `ucis_internal.hpp`.
+///   - `ApplyExclusions()` recomputes both functional and code summaries before
+///     and after applying rules so `ExclusionAuditReport` records exact deltas.
+
 #include <fmt/format.h>
 #include <yyjson.h>
 
@@ -8,74 +26,28 @@
 #include <string>
 #include <string_view>
 
+#include "svpp/base/text_util.hpp"
+#include "svpp/ir/gls_timing.hpp"
 #include "svpp/sim/ucis_db.hpp"
+#include "ucis_internal.hpp"
 
 namespace svpp::sim {
 
 namespace {
 
-[[nodiscard]] std::string EscapeJsonExcl(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8u);
-  for (const char c : s) {
-    switch (c) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        out.push_back(c);
-        break;
-    }
-  }
-  return out;
+// Matches an exclusion wildcard pattern (`*` / `?`) against `str`; an empty pattern acts as `*`.
+[[nodiscard]] bool MatchExclusionGlob(std::string_view pat, std::string_view str) noexcept {
+  return pat.empty() || ir::GlobMatchHier(pat, str);
 }
 
-[[nodiscard]] bool GlobMatch(std::string_view pat, std::string_view str) noexcept {
-  if (pat.empty() || pat == "*") {
-    return true;
-  }
-  size_t p = 0u;
-  size_t s = 0u;
-  size_t star = std::string_view::npos;
-  size_t match = 0u;
-  while (s < str.size()) {
-    if (p < pat.size() && (pat[p] == '?' || pat[p] == str[s])) {
-      ++p;
-      ++s;
-    } else if (p < pat.size() && pat[p] == '*') {
-      star = p++;
-      match = s;
-    } else if (star != std::string_view::npos) {
-      p = star + 1u;
-      s = ++match;
-    } else {
-      return false;
-    }
-  }
-  while (p < pat.size() && pat[p] == '*') {
-    ++p;
-  }
-  return p == pat.size();
-}
-
+// Matches `item_scope` against `rule_scope` via glob or (when `prefix_mode` is set)
+// hierarchical dot-prefix containment (`rule_scope` or `rule_scope.*`).
 [[nodiscard]] bool ScopeMatches(std::string_view rule_scope, std::string_view item_scope,
                                 bool prefix_mode = false) noexcept {
   if (rule_scope.empty() || rule_scope == "*") {
     return true;
   }
-  if (GlobMatch(rule_scope, item_scope)) {
+  if (ir::GlobMatchHier(rule_scope, item_scope)) {
     return true;
   }
   if (prefix_mode && item_scope.size() > rule_scope.size() && item_scope.starts_with(rule_scope) &&
@@ -85,63 +57,6 @@ namespace {
   return false;
 }
 
-[[nodiscard]] ExclusionKind ParseKindJson(std::string_view s) noexcept {
-  if (s == "coverpoint_bin") {
-    return ExclusionKind::kCoverpointBin;
-  }
-  if (s == "cross_bin") {
-    return ExclusionKind::kCrossBin;
-  }
-  if (s == "line") {
-    return ExclusionKind::kLine;
-  }
-  if (s == "branch") {
-    return ExclusionKind::kBranch;
-  }
-  if (s == "condition") {
-    return ExclusionKind::kCondition;
-  }
-  if (s == "mcdc") {
-    return ExclusionKind::kMcdc;
-  }
-  if (s == "toggle") {
-    return ExclusionKind::kToggle;
-  }
-  if (s == "fsm_state") {
-    return ExclusionKind::kFsmState;
-  }
-  if (s == "fsm_transition") {
-    return ExclusionKind::kFsmTransition;
-  }
-  return ExclusionKind::kInstance;
-}
-
-[[nodiscard]] std::string_view KindToJsonStr(ExclusionKind k) noexcept {
-  switch (k) {
-    case ExclusionKind::kInstance:
-      return "instance";
-    case ExclusionKind::kCoverpointBin:
-      return "coverpoint_bin";
-    case ExclusionKind::kCrossBin:
-      return "cross_bin";
-    case ExclusionKind::kLine:
-      return "line";
-    case ExclusionKind::kBranch:
-      return "branch";
-    case ExclusionKind::kCondition:
-      return "condition";
-    case ExclusionKind::kMcdc:
-      return "mcdc";
-    case ExclusionKind::kToggle:
-      return "toggle";
-    case ExclusionKind::kFsmState:
-      return "fsm_state";
-    case ExclusionKind::kFsmTransition:
-      return "fsm_transition";
-  }
-  return "instance";
-}
-
 [[nodiscard]] bool MatchLineTarget(std::string_view target, std::string_view file,
                                    uint32_t line) noexcept {
   if (target.empty() || target == "*") {
@@ -149,13 +64,13 @@ namespace {
   }
   const std::string full = fmt::format("{}:{}", file, line);
   const std::string line_only = fmt::format("{}", line);
-  if (GlobMatch(target, full) || GlobMatch(target, line_only)) {
+  if (ir::GlobMatchHier(target, full) || ir::GlobMatchHier(target, line_only)) {
     return true;
   }
   const size_t slash = file.rfind('/');
   if (slash != std::string_view::npos) {
     const std::string base = fmt::format("{}:{}", file.substr(slash + 1u), line);
-    if (GlobMatch(target, base)) {
+    if (ir::GlobMatchHier(target, base)) {
       return true;
     }
   }
@@ -175,7 +90,7 @@ namespace {
       arm.label,
   };
   for (const std::string& cand : candidates) {
-    if (GlobMatch(target, cand)) {
+    if (ir::GlobMatchHier(target, cand)) {
       return true;
     }
   }
@@ -195,7 +110,7 @@ namespace {
       atom.expr,
   };
   for (const std::string& cand : candidates) {
-    if (GlobMatch(target, cand)) {
+    if (ir::GlobMatchHier(target, cand)) {
       return true;
     }
   }
@@ -250,7 +165,7 @@ Result<ExclusionSet> ParseExclusionJson(std::string_view json_text) {
     if (rule.id.empty()) {
       rule.id = fmt::format("W-{:03}", idx + 1u);
     }
-    rule.kind = ParseKindJson(get_str(item, "kind"));
+    rule.kind = detail::ParseExclusionKindStr(get_str(item, "kind"));
     rule.scope = get_str(item, "scope");
     rule.target = get_str(item, "target");
     rule.rationale = get_str(item, "rationale");
@@ -401,8 +316,8 @@ ExclusionAuditReport ApplyExclusions(UnifiedCoverageDb& db, const ExclusionSet& 
               }
               const std::string t1 = fmt::format("{}.{}", cp.name, b.name);
               const std::string t2 = fmt::format("{}.{}.{}", cg.type_name, cp.name, b.name);
-              if (GlobMatch(rule.target, b.name) || GlobMatch(rule.target, t1) ||
-                  GlobMatch(rule.target, t2)) {
+              if (MatchExclusionGlob(rule.target, b.name) || MatchExclusionGlob(rule.target, t1) ||
+                  MatchExclusionGlob(rule.target, t2)) {
                 MarkBinExclusion(b, rule);
                 ++matched;
               }
@@ -424,8 +339,8 @@ ExclusionAuditReport ApplyExclusions(UnifiedCoverageDb& db, const ExclusionSet& 
               }
               const std::string t1 = fmt::format("{}.{}", cx.name, b.name);
               const std::string t2 = fmt::format("{}.{}.{}", cg.type_name, cx.name, b.name);
-              if (GlobMatch(rule.target, b.name) || GlobMatch(rule.target, t1) ||
-                  GlobMatch(rule.target, t2)) {
+              if (MatchExclusionGlob(rule.target, b.name) || MatchExclusionGlob(rule.target, t1) ||
+                  MatchExclusionGlob(rule.target, t2)) {
                 MarkBinExclusion(b, rule);
                 ++matched;
               }
@@ -488,14 +403,14 @@ ExclusionAuditReport ApplyExclusions(UnifiedCoverageDb& db, const ExclusionSet& 
               !ScopeMatches(rule.scope, t.full_path, true)) {
             continue;
           }
-          const bool whole_sig = GlobMatch(rule.target, t.full_path);
+          const bool whole_sig = MatchExclusionGlob(rule.target, t.full_path);
           for (ToggleBitCov& tb : t.bits) {
             const std::string bit_path = fmt::format("{}[{}]", t.full_path, tb.bit);
             const std::string dir01 = fmt::format("{}:0->1", bit_path);
             const std::string dir10 = fmt::format("{}:1->0", bit_path);
-            const bool match_bit = whole_sig || GlobMatch(rule.target, bit_path);
-            const bool match_01 = match_bit || GlobMatch(rule.target, dir01);
-            const bool match_10 = match_bit || GlobMatch(rule.target, dir10);
+            const bool match_bit = whole_sig || MatchExclusionGlob(rule.target, bit_path);
+            const bool match_01 = match_bit || MatchExclusionGlob(rule.target, dir01);
+            const bool match_10 = match_bit || MatchExclusionGlob(rule.target, dir10);
             if (match_01 && !tb.excluded_01) {
               tb.excluded_01 = true;
               tb.exclusion_id = rule.id;
@@ -522,7 +437,8 @@ ExclusionAuditReport ApplyExclusions(UnifiedCoverageDb& db, const ExclusionSet& 
           }
           for (FsmStateCov& s : f.states) {
             const std::string full = fmt::format("{}:{}", f.full_path, s.name);
-            if (!s.excluded && (GlobMatch(rule.target, s.name) || GlobMatch(rule.target, full))) {
+            if (!s.excluded && (MatchExclusionGlob(rule.target, s.name) ||
+                                MatchExclusionGlob(rule.target, full))) {
               s.excluded = true;
               s.exclusion_id = rule.id;
               s.exclusion_rationale = rule.rationale;
@@ -542,7 +458,8 @@ ExclusionAuditReport ApplyExclusions(UnifiedCoverageDb& db, const ExclusionSet& 
           for (FsmTransitionCov& tr : f.transitions) {
             const std::string arc = fmt::format("{}->{}", tr.from_name, tr.to_name);
             const std::string full = fmt::format("{}:{}", f.full_path, arc);
-            if (!tr.excluded && (GlobMatch(rule.target, arc) || GlobMatch(rule.target, full))) {
+            if (!tr.excluded &&
+                (MatchExclusionGlob(rule.target, arc) || MatchExclusionGlob(rule.target, full))) {
               tr.excluded = true;
               tr.exclusion_id = rule.id;
               tr.exclusion_rationale = rule.rationale;
@@ -576,7 +493,7 @@ std::string FormatExclusionAuditText(const ExclusionAuditReport& audit) {
       << "%\n";
   oss << "Total Waived Items:  " << audit.total_excluded_items << "\n";
   for (const ExclusionAuditEntry& e : audit.entries) {
-    oss << "  [" << e.rule.id << "] kind=" << KindToJsonStr(e.rule.kind)
+    oss << "  [" << e.rule.id << "] kind=" << detail::ExclusionKindToStr(e.rule.kind)
         << " scope=" << (e.rule.scope.empty() ? "*" : e.rule.scope)
         << " target=" << (e.rule.target.empty() ? "*" : e.rule.target)
         << " matched=" << e.matched_items << " author=" << e.rule.author << " (" << e.rule.rationale
@@ -598,11 +515,11 @@ std::string FormatExclusionAuditJson(const ExclusionAuditReport& audit) {
       oss << ',';
     }
     const ExclusionAuditEntry& e = audit.entries[i];
-    oss << R"({"id":")" << EscapeJsonExcl(e.rule.id) << R"(","kind":")"
-        << KindToJsonStr(e.rule.kind) << R"(","scope":")" << EscapeJsonExcl(e.rule.scope)
-        << R"(","target":")" << EscapeJsonExcl(e.rule.target) << R"(","rationale":")"
-        << EscapeJsonExcl(e.rule.rationale) << R"(","author":")" << EscapeJsonExcl(e.rule.author)
-        << R"(","matched_items":)" << e.matched_items << '}';
+    oss << R"({"id":")" << base::EscapeJson(e.rule.id) << R"(","kind":")"
+        << detail::ExclusionKindToStr(e.rule.kind) << R"(","scope":")"
+        << base::EscapeJson(e.rule.scope) << R"(","target":")" << base::EscapeJson(e.rule.target)
+        << R"(","rationale":")" << base::EscapeJson(e.rule.rationale) << R"(","author":")"
+        << base::EscapeJson(e.rule.author) << R"(","matched_items":)" << e.matched_items << '}';
   }
   oss << "]}";
   return oss.str();

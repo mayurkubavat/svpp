@@ -1,6 +1,6 @@
-// =============================================================================
-// gls_udp_lower.cpp — IEEE 1800-2023 §29 User-Defined Primitive (UDP) Lowering
-// =============================================================================
+/// @file gls_udp_lower.cpp
+/// @brief IEEE 1800-2023 §29 User-Defined Primitive (UDP) table extraction,
+///        instance lowering, and timing-condition token binding.
 
 #include <fmt/format.h>
 
@@ -29,11 +29,12 @@ namespace {
       }
     } else if (text[i] == '/' && i + 1u < text.size() && text[i + 1u] == '*') {
       i += 2u;
-      while (i + 1u < text.size() && (text[i] != '*' || text[i + 1u] != '/')) {
+      while (i < text.size()) {
+        if (i + 1u < text.size() && text[i] == '*' && text[i + 1u] == '/') {
+          i += 2u;
+          break;
+        }
         ++i;
-      }
-      if (i + 1u < text.size()) {
-        i += 2u;
       }
     } else {
       out.push_back(text[i++]);

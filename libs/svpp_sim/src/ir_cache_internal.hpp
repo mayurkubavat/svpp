@@ -2,6 +2,9 @@
 // svpp_sim/src/ir_cache_internal.hpp — Private Binary Codec for SimDesign Cache
 // =============================================================================
 
+/// @file ir_cache_internal.hpp
+/// @brief Private binary framing and cursor helpers shared by SimDesign IR cache codecs.
+
 #pragma once
 
 #include <cstdint>

@@ -1,8 +1,8 @@
-// =============================================================================
-// elab_bind_gen.hpp — IEEE 1800-2023 §23.11 Generate-Scoped `bind`, §27.6
-//                     Unnamed `genblkN`, and §23.10 Cross-Branch `defparam`
-// =============================================================================
-
+/**
+ * @file elab_bind_gen.hpp
+ * @brief Declarations for AST deep-cloning, unnamed `genblkN` naming, generate-nested `bind`, and
+ * `defparam` hoisting.
+ */
 #pragma once
 
 #include <cstdint>
@@ -13,6 +13,15 @@
 #include "svpp/frontend/lower.hpp"
 
 namespace svpp::frontend::detail {
+
+/// Deep-clones a `RangeDim`, optionally substituting integer constants in bounds.
+[[nodiscard]] lang::RangeDim CloneRangeDim(
+    const lang::RangeDim& rd, const std::unordered_map<std::string, int64_t>* subst_ints = nullptr);
+
+/// Deep-clones a `NamedConn`, optionally substituting integer constants in its expression.
+[[nodiscard]] lang::NamedConn CloneNamedConn(
+    const lang::NamedConn& nc,
+    const std::unordered_map<std::string, int64_t>* subst_ints = nullptr);
 
 /// Deep-clones an AST expression, optionally substituting integer constants for
 /// identifiers listed in `subst_ints` (e.g., active `genvar` loop variables).

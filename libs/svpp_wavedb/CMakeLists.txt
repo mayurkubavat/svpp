@@ -4,8 +4,11 @@ endif()
 
 add_library(svpp_wavedb STATIC
   src/wavedb.cpp
+  src/wavedb_json.cpp
+  src/wavedb_vcd.cpp
   src/wavedb_evidence.cpp
   src/fst_writer.cpp
+  src/fst_recorder.cpp
   src/fst_reader.cpp
 )
 add_library(svpp::wavedb ALIAS svpp_wavedb)

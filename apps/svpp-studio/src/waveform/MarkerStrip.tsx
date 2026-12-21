@@ -5,6 +5,7 @@ import type { TraceColorPreset, WaveMarker } from "../types";
 import { MARKER_COLOR_PALETTE, markerHex } from "./markers";
 import { formatTimeWithUnit, type TimescaleMeta } from "./timescale";
 
+/** Renders clickable named marker flags along the `svWave` time ruler. */
 export function MarkerRulerFlags({
   markers,
   tStart,
@@ -55,6 +56,7 @@ export function MarkerRulerFlags({
   );
 }
 
+/** Collapsible panel for adding, renaming, recoloring, jumping to, and deleting markers. */
 export function MarkersPanel({
   markers,
   c1,

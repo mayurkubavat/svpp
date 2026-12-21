@@ -1,3 +1,7 @@
+/// @file cli_interactive.cpp
+/// @brief Interactive simulation debugger REPL (`sv++ -i`) supporting stepping, breakpoints,
+///        watchpoints, force/deposit/release, checkpoints, and VCD/FST export (`apps/svpp`).
+
 #include <fmt/format.h>
 #ifdef _WIN32
 #include <io.h>
@@ -9,16 +13,17 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <filesystem>
 #include <iostream>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
 
 #include "cli_internal.hpp"
+#include "svpp/base/text_util.hpp"
 #include "svpp/sim/checkpoint.hpp"
 #include "svpp/wavedb/fst.hpp"
 
@@ -60,6 +65,9 @@ std::vector<std::string> SplitCommandTokens(std::string_view line) {
 
 svpp::Result<svpp::Logic4> ParseCliLogicLiteral(std::string_view raw, uint32_t width,
                                                 bool is_signed) {
+  if (raw.empty()) {
+    return std::unexpected(svpp::Error::Make(svpp::ErrorCode::kInvalidOption, "empty value"));
+  }
   if (raw.find('\'') != std::string_view::npos) {
     auto lv = svpp::Logic4::ParseSvLiteral(raw);
     if (!lv.has_value()) {
@@ -76,8 +84,9 @@ svpp::Result<svpp::Logic4> ParseCliLogicLiteral(std::string_view raw, uint32_t w
   }
   const std::string s(raw);
   char* end = nullptr;
+  errno = 0;
   const long long v = std::strtoll(s.c_str(), &end, 0);
-  if (end == s.c_str() || *end != '\0') {
+  if (end == s.c_str() || *end != '\0' || errno == ERANGE) {
     return std::unexpected(
         svpp::Error::Make(svpp::ErrorCode::kInvalidOption, fmt::format("invalid value '{}'", raw)));
   }
@@ -158,8 +167,13 @@ int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel
     if (cmd == "run" || cmd == "continue" || cmd == "c") {
       svpp::Result<svpp::sim::RunResult> res = svpp::sim::RunResult{};
       if (toks.size() >= 2u) {
-        const uint64_t dur = std::strtoull(toks[1].c_str(), nullptr, 10);
-        res = kernel.RunFor(dur);
+        auto dur = ParseCliU64("run", toks[1]);
+        if (!dur.has_value()) {
+          out << "error: " << dur.error().Format() << '\n';
+          out.flush();
+          continue;
+        }
+        res = kernel.RunFor(*dur);
       } else {
         res = kernel.Run();
       }
@@ -175,14 +189,28 @@ int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel
     if (cmd == "step" || cmd == "s") {
       svpp::Result<svpp::sim::RunResult> res = svpp::sim::RunResult{};
       if (toks.size() >= 2u && (toks[1] == "delta" || toks[1] == "d")) {
-        const uint64_t n = (toks.size() >= 3u)
-                               ? std::max<uint64_t>(1u, std::strtoull(toks[2].c_str(), nullptr, 10))
-                               : 1u;
+        uint64_t n = 1u;
+        if (toks.size() >= 3u) {
+          auto parsed = ParseCliU64("step delta", toks[2]);
+          if (!parsed.has_value()) {
+            out << "error: " << parsed.error().Format() << '\n';
+            out.flush();
+            continue;
+          }
+          n = std::max<uint64_t>(1u, *parsed);
+        }
         res = kernel.StepDelta(n);
       } else {
-        const uint64_t n = (toks.size() >= 2u)
-                               ? std::max<uint64_t>(1u, std::strtoull(toks[1].c_str(), nullptr, 10))
-                               : 1u;
+        uint64_t n = 1u;
+        if (toks.size() >= 2u) {
+          auto parsed = ParseCliU64("step", toks[1]);
+          if (!parsed.has_value()) {
+            out << "error: " << parsed.error().Format() << '\n';
+            out.flush();
+            continue;
+          }
+          n = std::max<uint64_t>(1u, *parsed);
+        }
         res = kernel.StepTime(n);
       }
       if (!res.has_value()) {
@@ -198,19 +226,26 @@ int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel
       if (toks.size() < 2u) {
         out << "usage: break <file:line|@time>\n";
       } else if (toks[1][0] == '@') {
-        const uint64_t t = std::strtoull(toks[1].c_str() + 1, nullptr, 10);
-        const uint32_t id = kernel.Debugger().AddTimeBreakpoint(t);
-        out << fmt::format("breakpoint #{} set at @{}\n", id, t);
+        auto t = ParseCliU64("break @time", std::string_view(toks[1]).substr(1u));
+        if (!t.has_value()) {
+          out << "error: " << t.error().Format() << '\n';
+        } else {
+          const uint32_t id = kernel.Debugger().AddTimeBreakpoint(*t);
+          out << fmt::format("breakpoint #{} set at @{}\n", id, *t);
+        }
       } else {
         const size_t colon = toks[1].rfind(':');
         if (colon == std::string::npos || colon == 0u || colon + 1u >= toks[1].size()) {
           out << "error: expected <file:line> or <@time>\n";
         } else {
           const std::string file = toks[1].substr(0, colon);
-          const auto ln =
-              static_cast<uint32_t>(std::strtoul(toks[1].c_str() + colon + 1, nullptr, 10));
-          const uint32_t id = kernel.Debugger().AddLineBreakpoint(file, ln);
-          out << fmt::format("breakpoint #{} set at {}:{}\n", id, file, ln);
+          auto ln = ParseCliU32("break line", std::string_view(toks[1]).substr(colon + 1u));
+          if (!ln.has_value()) {
+            out << "error: " << ln.error().Format() << '\n';
+          } else {
+            const uint32_t id = kernel.Debugger().AddLineBreakpoint(file, *ln);
+            out << fmt::format("breakpoint #{} set at {}:{}\n", id, file, *ln);
+          }
         }
       }
       out.flush();
@@ -283,10 +318,14 @@ int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel
       if (toks.size() < 2u) {
         out << fmt::format("usage: {} <id>\n", cmd);
       } else {
-        const auto id = static_cast<uint32_t>(std::strtoul(toks[1].c_str(), nullptr, 10));
-        const bool ok = kernel.Debugger().SetEnabled(id, cmd == "enable");
-        out << (ok ? fmt::format("breakpoint #{} {}d\n", id, cmd)
-                   : fmt::format("error: unknown breakpoint #{}\n", id));
+        auto id = ParseCliU32(cmd, toks[1]);
+        if (!id.has_value()) {
+          out << "error: " << id.error().Format() << '\n';
+        } else {
+          const bool ok = kernel.Debugger().SetEnabled(*id, cmd == "enable");
+          out << (ok ? fmt::format("breakpoint #{} {}d\n", *id, cmd)
+                     : fmt::format("error: unknown breakpoint #{}\n", *id));
+        }
       }
       out.flush();
       continue;
@@ -296,10 +335,14 @@ int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel
       if (toks.size() < 2u) {
         out << "usage: delete <id>\n";
       } else {
-        const auto id = static_cast<uint32_t>(std::strtoul(toks[1].c_str(), nullptr, 10));
-        const bool ok = kernel.Debugger().Remove(id);
-        out << (ok ? fmt::format("deleted breakpoint #{}\n", id)
-                   : fmt::format("error: unknown breakpoint #{}\n", id));
+        auto id = ParseCliU32(cmd, toks[1]);
+        if (!id.has_value()) {
+          out << "error: " << id.error().Format() << '\n';
+        } else {
+          const bool ok = kernel.Debugger().Remove(*id);
+          out << (ok ? fmt::format("deleted breakpoint #{}\n", *id)
+                     : fmt::format("error: unknown breakpoint #{}\n", *id));
+        }
       }
       out.flush();
       continue;
@@ -436,9 +479,7 @@ int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel
         out << "usage: wave <file.vcd|file.fst>\n";
       } else {
         const std::filesystem::path wp(toks[1]);
-        std::string ext = wp.extension().string();
-        std::ranges::transform(ext, ext.begin(),
-                               [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const std::string ext = svpp::base::ToLowerAscii(wp.extension().string());
         svpp::wavedb::FstDumpFilter filter;
         filter.timescale_exp = static_cast<int8_t>(design.timescale.precision_exp);
         auto st = (ext == ".fst") ? wavedb.WriteFst(wp, filter) : wavedb.WriteVcd(wp, filter);

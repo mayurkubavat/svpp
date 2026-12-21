@@ -11,6 +11,10 @@
 //   their own stack-local `PureEvalCtx` + 128B-aligned `SimWriteLog`.
 // =============================================================================
 
+/// @file kernel_parallel_internal.hpp
+/// @brief Private `PureEvalCtx` seam shared between `kernel_pure_eval.cpp`, `kernel_pure_stmt.cpp`,
+/// and `kernel_parallel.cpp`.
+
 #pragma once
 
 #include <cstdint>
@@ -85,6 +89,21 @@ struct PureEvalCtx {
   }
 };
 
+struct PureTypeInfo {
+  uint32_t width = 1u;
+  bool is_signed = false;
+};
+
+[[nodiscard]] Logic4 ResizeForPureAssign(const Logic4& rhs, uint32_t target_w, bool target_signed);
+[[nodiscard]] PureTypeInfo InferPureTypeInfo(const PureEvalCtx& ctx,
+                                             const ir::IrExpr& expr) noexcept;
+[[nodiscard]] std::optional<uint32_t> EvalPureArrayIndex(
+    PureEvalCtx& ctx, const ir::SimArray& arr, const std::vector<ir::IrExprPtr>& idx_exprs);
+void StagePureConditionDecision(PureEvalCtx& ctx, const ir::IrExpr* cond_expr, bool decision_true);
+[[nodiscard]] Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr,
+                                  std::optional<uint32_t> ctx_width = std::nullopt,
+                                  std::optional<bool> ctx_signed = std::nullopt);
+[[nodiscard]] Logic4 EvalPureGate(PureEvalCtx& ctx, const ir::GateEvalSpec& spec);
 void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt);
 void EvalPureProcessIntoLog(PureEvalCtx& ctx, const ir::SimProcess& proc);
 [[nodiscard]] bool TryEvalTwoStateFastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& proc,

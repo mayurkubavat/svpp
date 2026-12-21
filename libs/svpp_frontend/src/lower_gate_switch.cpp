@@ -1,21 +1,8 @@
-// =============================================================================
-// lower_gate_switch.cpp — IEEE 1800-2023 §6.6 / §10.11 / §28 Gate, Switch,
-//                         Strength, Trireg, Delay & Alias Lowering
-// =============================================================================
-//
-// Lowers:
-//   1. Directed MOS switches (`nmos`, `pmos`, `cmos`, `rnmos`, `rpmos`, `rcmos`)
-//   2. Bidirectional passive switches (`tran`, `rtran`, `tranif0`, `tranif1`,
-//      `rtranif0`, `rtranif1`)
-//   3. Pull sources (`pullup`, `pulldown`) with explicit or default Pull strength
-//   4. 8-level drive strengths `(strength0, strength1)` on logic/tri gates and
-//      continuous assignments
-//   5. `#d`, `#(rise, fall)`, `#(rise, fall, turnoff/decay)` (including
-//      `min:typ:max` triplets) on gates, switches, continuous assigns, nets,
-//      and `trireg (small|medium|large)` capacitive charge storage/decay
-//   6. IEEE 1800-2023 §10.11 net `alias a = b [= c ...];` statements
-// =============================================================================
-
+/**
+ * @file lower_gate_switch.cpp
+ * @brief IEEE 1800-2023 §6.6/§10.11/§28 MOS/bidirectional switches, pull sources, drive strengths,
+ * delays, `trireg`, and `alias`.
+ */
 #include <fmt/format.h>
 
 #include <algorithm>

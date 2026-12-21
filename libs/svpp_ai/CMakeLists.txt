@@ -1,5 +1,7 @@
 add_library(svpp_ai STATIC
-  src/ollama.cpp
+  src/ollama_http.cpp
+  src/ollama_models.cpp
+  src/ollama_generate.cpp
   src/ollama_chat.cpp
   src/chat_session.cpp
   src/intent.cpp

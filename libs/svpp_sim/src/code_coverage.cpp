@@ -1,177 +1,38 @@
+// =============================================================================
+// code_coverage.cpp — Static IR Instrumentation & Lock-Free Runtime Counters
+// =============================================================================
+
+/// @file code_coverage.cpp
+/// @brief Core `CodeCoverageCollector` attachment, static coverable-site
+///        registration (Lines, Branches, 4-state Toggles), and lock-free
+///        runtime hit recording hooks called by `sim::Kernel`.
+///
+/// Architecture & Concurrency Invariants:
+///   - `Attach()` builds the complete immutable coverable universe once before
+///     simulation starts, allocating atomic counters in a stable `std::deque`
+///     (indices never invalidate after attachment).
+///   - Runtime hooks (`RecordLineHit`, `RecordBranchHit`, `RecordSignalChange`,
+///     `RecordInitialState`) perform only lock-free `memory_order_relaxed`
+///     increments on pre-allocated counters, keeping parallel simulation
+///     TSan-clean.
+///   - FSM auto-detection lives in `code_coverage_fsm.cpp`, Condition/MC-DC
+///     analysis in `code_coverage_mcdc.cpp`, report/rollup assembly in
+///     `code_coverage_rollup.cpp`, and formatters in `code_coverage_report.cpp`.
+
 #include "svpp/sim/code_coverage.hpp"
 
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <map>
-#include <set>
-#include <unordered_set>
+#include <string>
+
+#include "code_coverage_internal.hpp"
 
 namespace svpp::sim {
 
 namespace {
 
-[[nodiscard]] uint64_t PackLineKey(uint32_t file_id, uint32_t line) noexcept {
-  return (static_cast<uint64_t>(file_id) << 32u) | static_cast<uint64_t>(line);
-}
-
-[[nodiscard]] uint64_t PackTransKey(uint64_t from_val, uint64_t to_val) noexcept {
-  return ((from_val & 0xFFFF'FFFFULL) << 32u) | (to_val & 0xFFFF'FFFFULL);
-}
-
-void CollectNextStateMapFromStmt(const ir::IrStmt& stmt,
-                                 std::unordered_map<size_t, SignalId>& next_to_state,
-                                 std::unordered_set<size_t>& seq_written_sigs) {
-  std::visit(
-      [&](const auto& node) {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
-          for (const ir::IrStmtPtr& s : node.stmts) {
-            if (s != nullptr) {
-              CollectNextStateMapFromStmt(*s, next_to_state, seq_written_sigs);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          if (const auto* sl = std::get_if<ir::SignalLval>(&node.lhs.target);
-              sl != nullptr && sl->signal.IsValid()) {
-            seq_written_sigs.insert(sl->signal.Index());
-            if (node.rhs != nullptr) {
-              if (const auto* sr = std::get_if<ir::SignalReadExpr>(&node.rhs->node);
-                  sr != nullptr && sr->signal.IsValid() && sr->signal != sl->signal) {
-                next_to_state.emplace(sr->signal.Index(), sl->signal);
-              }
-            }
-          }
-        } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
-          if (node.then_branch != nullptr) {
-            CollectNextStateMapFromStmt(*node.then_branch, next_to_state, seq_written_sigs);
-          }
-          if (node.else_branch != nullptr) {
-            CollectNextStateMapFromStmt(*node.else_branch, next_to_state, seq_written_sigs);
-          }
-        } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
-          for (const ir::CaseIrItem& item : node.items) {
-            if (item.body != nullptr) {
-              CollectNextStateMapFromStmt(*item.body, next_to_state, seq_written_sigs);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, ir::EventWaitIrStmt> ||
-                             std::is_same_v<T, ir::DelayIrStmt> ||
-                             std::is_same_v<T, ir::ForIrStmt> ||
-                             std::is_same_v<T, ir::WhileIrStmt> ||
-                             std::is_same_v<T, ir::RepeatIrStmt> ||
-                             std::is_same_v<T, ir::ForeverIrStmt>) {
-          if (node.body != nullptr) {
-            CollectNextStateMapFromStmt(*node.body, next_to_state, seq_written_sigs);
-          }
-        }
-      },
-      stmt.node);
-}
-
-void CollectConstExprTargets(const ir::IrExpr& expr, std::vector<uint64_t>& out) {
-  if (const auto* c = std::get_if<ir::ConstExpr>(&expr.node); c != nullptr) {
-    if (c->value.IsKnown()) {
-      if (const auto u = c->value.ToU64(); u.has_value()) {
-        out.push_back(*u);
-      }
-    }
-    return;
-  }
-  if (const auto* t = std::get_if<ir::TernaryIrExpr>(&expr.node); t != nullptr) {
-    if (t->then_expr != nullptr) {
-      CollectConstExprTargets(*t->then_expr, out);
-    }
-    if (t->else_expr != nullptr) {
-      CollectConstExprTargets(*t->else_expr, out);
-    }
-  }
-}
-
-void CollectTargetStateAssignments(const ir::IrStmt& stmt, SignalId state_sig,
-                                   const std::unordered_set<size_t>& next_state_sigs,
-                                   std::vector<uint64_t>& dst_vals) {
-  std::visit(
-      [&](const auto& node) {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
-          for (const ir::IrStmtPtr& s : node.stmts) {
-            if (s != nullptr) {
-              CollectTargetStateAssignments(*s, state_sig, next_state_sigs, dst_vals);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          if (const auto* sl = std::get_if<ir::SignalLval>(&node.lhs.target);
-              sl != nullptr && sl->signal.IsValid() && node.rhs != nullptr) {
-            if (sl->signal == state_sig || next_state_sigs.contains(sl->signal.Index())) {
-              CollectConstExprTargets(*node.rhs, dst_vals);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
-          if (node.then_branch != nullptr) {
-            CollectTargetStateAssignments(*node.then_branch, state_sig, next_state_sigs, dst_vals);
-          }
-          if (node.else_branch != nullptr) {
-            CollectTargetStateAssignments(*node.else_branch, state_sig, next_state_sigs, dst_vals);
-          }
-        } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
-          for (const ir::CaseIrItem& item : node.items) {
-            if (item.body != nullptr) {
-              CollectTargetStateAssignments(*item.body, state_sig, next_state_sigs, dst_vals);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, ir::EventWaitIrStmt> ||
-                             std::is_same_v<T, ir::DelayIrStmt> ||
-                             std::is_same_v<T, ir::ForIrStmt> ||
-                             std::is_same_v<T, ir::WhileIrStmt> ||
-                             std::is_same_v<T, ir::RepeatIrStmt> ||
-                             std::is_same_v<T, ir::ForeverIrStmt>) {
-          if (node.body != nullptr) {
-            CollectTargetStateAssignments(*node.body, state_sig, next_state_sigs, dst_vals);
-          }
-        }
-      },
-      stmt.node);
-}
-
-void CollectCaseStmts(const ir::IrStmt& stmt, std::vector<const ir::CaseIrStmt*>& out) {
-  std::visit(
-      [&](const auto& node) {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
-          out.push_back(&node);
-          for (const ir::CaseIrItem& item : node.items) {
-            if (item.body != nullptr) {
-              CollectCaseStmts(*item.body, out);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
-          for (const ir::IrStmtPtr& s : node.stmts) {
-            if (s != nullptr) {
-              CollectCaseStmts(*s, out);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
-          if (node.then_branch != nullptr) {
-            CollectCaseStmts(*node.then_branch, out);
-          }
-          if (node.else_branch != nullptr) {
-            CollectCaseStmts(*node.else_branch, out);
-          }
-        } else if constexpr (std::is_same_v<T, ir::EventWaitIrStmt> ||
-                             std::is_same_v<T, ir::DelayIrStmt> ||
-                             std::is_same_v<T, ir::ForIrStmt> ||
-                             std::is_same_v<T, ir::WhileIrStmt> ||
-                             std::is_same_v<T, ir::RepeatIrStmt> ||
-                             std::is_same_v<T, ir::ForeverIrStmt>) {
-          if (node.body != nullptr) {
-            CollectCaseStmts(*node.body, out);
-          }
-        }
-      },
-      stmt.node);
-}
-
+// Formats a compact display label for a `case` arm from its constant patterns.
 [[nodiscard]] std::string FormatCaseItemLabel(const ir::CaseIrItem& item, uint32_t idx) {
   if (item.is_default) {
     return "default";
@@ -232,7 +93,7 @@ void CodeCoverageCollector::RegisterLineSite(ScopeId scope_id, SourceLoc loc,
       .counter_idx = cidx,
   });
   line_by_scope_key_.emplace(skey, idx);
-  line_by_key_.try_emplace(PackLineKey(loc.file, loc.line), idx);
+  line_by_key_.try_emplace(detail::PackLineKey(loc.file, loc.line), idx);
 }
 
 void CodeCoverageCollector::RegisterExprBranches(const ir::SimDesign& design,
@@ -270,7 +131,9 @@ void CodeCoverageCollector::RegisterExprBranches(const ir::SimDesign& design,
             RegisterExprBranches(design, *node.else_expr, scope_path, module_name);
           }
         } else if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
-          RegisterExprBranches(design, *node.rhs, scope_path, module_name);
+          if (node.rhs != nullptr) {
+            RegisterExprBranches(design, *node.rhs, scope_path, module_name);
+          }
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
           if (node.operand != nullptr) {
             RegisterExprBranches(design, *node.operand, scope_path, module_name);
@@ -528,192 +391,6 @@ void CodeCoverageCollector::RegisterStmtRecursive(const ir::SimDesign& design,
       stmt.node);
 }
 
-void CodeCoverageCollector::DetectFsms(const ir::SimDesign& design) {
-  // 1. Identify sequential state registers & `state <= next_state` pairs.
-  std::unordered_map<size_t, SignalId> next_to_state;
-  std::unordered_set<size_t> seq_written_sigs;
-  for (const ir::SimProcess& proc : design.processes) {
-    if ((proc.kind == ir::SimProcessKind::kAlwaysFf || proc.kind == ir::SimProcessKind::kAlways) &&
-        proc.body != nullptr) {
-      CollectNextStateMapFromStmt(*proc.body, next_to_state, seq_written_sigs);
-    }
-  }
-
-  // Group all `next_state` signals belonging to each state register.
-  std::unordered_map<size_t, std::unordered_set<size_t>> state_to_nexts;
-  for (const auto& [ns_idx, st_sig] : next_to_state) {
-    state_to_nexts[st_sig.Index()].insert(ns_idx);
-  }
-
-  // 2. Collect all `case (state_sig)` blocks across RTL processes.
-  std::map<size_t, std::vector<const ir::CaseIrStmt*>> cases_by_sig;
-  for (const ir::SimProcess& proc : design.processes) {
-    if (proc.body == nullptr) {
-      continue;
-    }
-    if (proc.kind == ir::SimProcessKind::kAlwaysComb ||
-        proc.kind == ir::SimProcessKind::kAlwaysFf || proc.kind == ir::SimProcessKind::kAlways ||
-        proc.kind == ir::SimProcessKind::kAlwaysLatch) {
-      std::vector<const ir::CaseIrStmt*> found;
-      CollectCaseStmts(*proc.body, found);
-      for (const ir::CaseIrStmt* cs : found) {
-        if (cs->selector == nullptr) {
-          continue;
-        }
-        if (const auto* sr = std::get_if<ir::SignalReadExpr>(&cs->selector->node);
-            sr != nullptr && sr->signal.IsValid()) {
-          cases_by_sig[sr->signal.Index()].push_back(cs);
-        }
-      }
-    }
-  }
-
-  // 3. Qualify each candidate state register and extract states + legal transitions.
-  for (const auto& [sig_idx, cs_list] : cases_by_sig) {
-    if (sig_idx >= design.signals.size()) {
-      continue;
-    }
-    const ir::SimSignal& meta = design.signals[sig_idx];
-    if (meta.hvl_kind != ir::HvlKind::kNone || meta.width == 0u || meta.width > 32u) {
-      continue;
-    }
-
-    std::map<uint64_t, std::string> state_names;
-    const bool is_enum_fsm = meta.enum_id.has_value() && *meta.enum_id < design.enums.size();
-    if (is_enum_fsm) {
-      const ir::SimEnumDef& edef = design.enums[*meta.enum_id];
-      for (const auto& [mname, mval] : edef.members) {
-        if (mval.IsKnown()) {
-          if (const auto u = mval.ToU64(); u.has_value()) {
-            state_names.emplace(*u, mname);
-          }
-        }
-      }
-    } else {
-      // Localparam / constant-driven FSM must be sequentially written and have >= 2 constant arms.
-      if (!seq_written_sigs.contains(sig_idx)) {
-        continue;
-      }
-      std::set<uint64_t> pattern_vals;
-      for (const ir::CaseIrStmt* cs : cs_list) {
-        for (const ir::CaseIrItem& item : cs->items) {
-          if (item.is_default) {
-            continue;
-          }
-          for (const ir::IrExprPtr& pat : item.patterns) {
-            if (pat == nullptr) {
-              continue;
-            }
-            if (const auto* c = std::get_if<ir::ConstExpr>(&pat->node);
-                c != nullptr && c->value.IsKnown()) {
-              if (const auto u = c->value.ToU64(); u.has_value()) {
-                pattern_vals.insert(*u);
-              }
-            }
-          }
-        }
-      }
-      if (pattern_vals.size() < 2u) {
-        continue;
-      }
-      // Label states from scope localparams when available.
-      std::unordered_map<uint64_t, std::string> lp_names;
-      if (meta.scope.IsValid() && meta.scope.Index() < design.scopes.size()) {
-        for (const auto& [pname, pval] : design.scopes[meta.scope.Index()].localparams) {
-          if (pval.IsKnown()) {
-            if (const auto u = pval.ToU64(); u.has_value()) {
-              if (!lp_names.contains(*u) || pval.Width() == meta.width) {
-                lp_names[*u] = pname;
-              }
-            }
-          }
-        }
-      }
-      for (uint64_t v : pattern_vals) {
-        const auto it = lp_names.find(v);
-        state_names.emplace(v, (it != lp_names.end()) ? it->second : fmt::format("S{}", v));
-      }
-    }
-
-    if (state_names.size() < 2u) {
-      continue;
-    }
-
-    // Extract static state-to-state arcs from every `case (state)` arm.
-    const std::unordered_set<size_t> empty_set;
-    const auto ns_it = state_to_nexts.find(sig_idx);
-    const std::unordered_set<size_t>& next_sigs =
-        (ns_it != state_to_nexts.end()) ? ns_it->second : empty_set;
-
-    std::set<std::pair<uint64_t, uint64_t>> static_arcs;
-    for (const ir::CaseIrStmt* cs : cs_list) {
-      for (const ir::CaseIrItem& item : cs->items) {
-        if (item.is_default || item.body == nullptr) {
-          continue;
-        }
-        std::vector<uint64_t> src_vals;
-        for (const ir::IrExprPtr& pat : item.patterns) {
-          if (pat == nullptr) {
-            continue;
-          }
-          if (const auto* c = std::get_if<ir::ConstExpr>(&pat->node);
-              c != nullptr && c->value.IsKnown()) {
-            if (const auto u = c->value.ToU64(); u.has_value() && state_names.contains(*u)) {
-              src_vals.push_back(*u);
-            }
-          }
-        }
-        if (src_vals.empty()) {
-          continue;
-        }
-        std::vector<uint64_t> dst_vals;
-        CollectTargetStateAssignments(*item.body, meta.id, next_sigs, dst_vals);
-        for (uint64_t sv : src_vals) {
-          for (uint64_t dv : dst_vals) {
-            if (dv != sv && state_names.contains(dv)) {
-              static_arcs.emplace(sv, dv);
-            }
-          }
-        }
-      }
-    }
-
-    FsmMeta fm;
-    fm.signal = meta.id;
-    fm.full_path = meta.full_path;
-    fm.scope = (meta.scope.IsValid() && meta.scope.Index() < design.scopes.size())
-                   ? design.scopes[meta.scope.Index()].full_path
-                   : std::string{};
-    fm.module_name = (meta.scope.IsValid() && meta.scope.Index() < design.scopes.size())
-                         ? design.scopes[meta.scope.Index()].module_name
-                         : std::string{};
-    for (const auto& [val, sname] : state_names) {
-      const size_t sidx = fm.states.size();
-      fm.states.push_back(FsmStateMeta{
-          .value = val,
-          .name = sname,
-          .counter_idx = AllocCounter(),
-      });
-      fm.state_idx_by_val.emplace(val, sidx);
-    }
-    for (const auto& [from_v, to_v] : static_arcs) {
-      const size_t tidx = fm.transitions.size();
-      fm.transitions.push_back(FsmTransMeta{
-          .from_val = from_v,
-          .to_val = to_v,
-          .from_name = state_names[from_v],
-          .to_name = state_names[to_v],
-          .counter_idx = AllocCounter(),
-      });
-      fm.trans_idx_by_key.emplace(PackTransKey(from_v, to_v), tidx);
-    }
-
-    const auto fidx = static_cast<int32_t>(fsms_.size());
-    fsms_.push_back(std::move(fm));
-    fsm_idx_by_sig_[sig_idx] = fidx;
-  }
-}
-
 void CodeCoverageCollector::Attach(const ir::SimDesign& design, CodeCoverageOptions options) {
   options_ = options;
   file_paths_.clear();
@@ -844,7 +521,7 @@ void CodeCoverageCollector::RecordLineHit(SourceLoc loc) noexcept {
   if (!loc.IsKnown()) {
     return;
   }
-  const auto it = line_by_key_.find(PackLineKey(loc.file, loc.line));
+  const auto it = line_by_key_.find(detail::PackLineKey(loc.file, loc.line));
   if (it != line_by_key_.end()) {
     counters_[lines_[it->second].counter_idx].fetch_add(1u, std::memory_order_relaxed);
   }
@@ -914,7 +591,7 @@ void CodeCoverageCollector::RecordSignalChange(SignalId sig, const Logic4& old_v
         if (old_val.IsKnown()) {
           const auto src_opt = old_val.ToU64();
           if (src_opt.has_value() && *src_opt != *dst_opt) {
-            const uint64_t tkey = PackTransKey(*src_opt, *dst_opt);
+            const uint64_t tkey = detail::PackTransKey(*src_opt, *dst_opt);
             if (const auto tit = fm.trans_idx_by_key.find(tkey); tit != fm.trans_idx_by_key.end()) {
               counters_[fm.transitions[tit->second].counter_idx].fetch_add(
                   1u, std::memory_order_relaxed);
@@ -924,169 +601,6 @@ void CodeCoverageCollector::RecordSignalChange(SignalId sig, const Logic4& old_v
       }
     }
   }
-}
-
-CodeCoverageReport CodeCoverageCollector::BuildReport() const {
-  CodeCoverageReport rep;
-  rep.strict_2state_toggle = options_.strict_2state_toggle;
-
-  // 1. Line coverage
-  rep.lines.reserve(lines_.size());
-  for (const LineMeta& lm : lines_) {
-    const uint64_t h = counters_[lm.counter_idx].load(std::memory_order_relaxed);
-    rep.lines.push_back(LineCovItem{
-        .file_id = lm.file_id,
-        .file = ResolveFileName(lm.file_id),
-        .line = lm.line,
-        .scope = lm.scope,
-        .module_name = lm.module_name,
-        .hits = h,
-    });
-  }
-  std::ranges::sort(rep.lines, [](const LineCovItem& a, const LineCovItem& b) {
-    if (a.file != b.file) {
-      return a.file < b.file;
-    }
-    if (a.line != b.line) {
-      return a.line < b.line;
-    }
-    return a.scope < b.scope;
-  });
-
-  // 2. Branch coverage
-  rep.branches.reserve(branches_.size());
-  for (const BranchMeta& bm : branches_) {
-    BranchCovItem bi;
-    bi.file_id = bm.file_id;
-    bi.file = ResolveFileName(bm.file_id);
-    bi.line = bm.line;
-    bi.scope = bm.scope;
-    bi.module_name = bm.module_name;
-    bi.kind = bm.kind;
-    bi.condition = bm.condition;
-    bi.arms.reserve(bm.arms.size());
-    for (const BranchArmMeta& am : bm.arms) {
-      const uint64_t h = counters_[am.counter_idx].load(std::memory_order_relaxed);
-      bi.arms.push_back(BranchArmCov{.index = am.index, .label = am.label, .hits = h});
-    }
-    rep.branches.push_back(std::move(bi));
-  }
-
-  // 3. Condition & MC/DC coverage
-  rep.conditions.reserve(conditions_.size());
-  for (const ConditionSiteMeta& cm : conditions_) {
-    ConditionCovItem ci;
-    ci.file_id = cm.file_id;
-    ci.file = ResolveFileName(cm.file_id);
-    ci.line = cm.line;
-    ci.scope = cm.scope;
-    ci.module_name = cm.module_name;
-    ci.kind = cm.kind;
-    ci.expr = cm.expr;
-    ci.atoms.reserve(cm.atoms.size());
-    for (uint32_t i = 0; i < static_cast<uint32_t>(cm.atoms.size()); ++i) {
-      ci.atoms.push_back(ConditionAtomCov{
-          .index = i,
-          .expr = cm.atoms[i].expr,
-          .true_hits = counters_[cm.atoms[i].true_counter_idx].load(std::memory_order_relaxed),
-          .false_hits = counters_[cm.atoms[i].false_counter_idx].load(std::memory_order_relaxed),
-      });
-    }
-    for (const CondRowSlot& slot : cm.row_table) {
-      const uint64_t k = slot.key.load(std::memory_order_acquire);
-      if (k == 0u) {
-        continue;
-      }
-      const uint64_t cnt = slot.count.load(std::memory_order_relaxed);
-      if (cnt == 0u) {
-        continue;
-      }
-      ci.eval_rows.push_back(ConditionEvalRow{
-          .bits = static_cast<uint32_t>(k & 0xFFFULL),
-          .mask = static_cast<uint32_t>((k >> 12u) & 0xFFFULL),
-          .decision = ((k >> 24u) & 1ULL) != 0u,
-          .hits = cnt,
-      });
-    }
-    {
-      std::lock_guard<std::mutex> lk(cm.overflow_mu);
-      for (const auto& [k, cnt] : cm.overflow_rows) {
-        if (k == 0u || cnt == 0u) {
-          continue;
-        }
-        ci.eval_rows.push_back(ConditionEvalRow{
-            .bits = static_cast<uint32_t>(k & 0xFFFULL),
-            .mask = static_cast<uint32_t>((k >> 12u) & 0xFFFULL),
-            .decision = ((k >> 24u) & 1ULL) != 0u,
-            .hits = cnt,
-        });
-      }
-    }
-    std::ranges::sort(ci.eval_rows, [](const ConditionEvalRow& a, const ConditionEvalRow& b) {
-      if (a.mask != b.mask) {
-        return a.mask < b.mask;
-      }
-      if (a.bits != b.bits) {
-        return a.bits < b.bits;
-      }
-      return a.decision < b.decision;
-    });
-    rep.conditions.push_back(std::move(ci));
-  }
-
-  // 4. Toggle coverage
-  rep.toggles.reserve(toggles_.size());
-  for (const ToggleMeta& tm : toggles_) {
-    ToggleSignalCov ts;
-    ts.signal = tm.signal;
-    ts.full_path = tm.full_path;
-    ts.scope = tm.scope;
-    ts.module_name = tm.module_name;
-    ts.width = tm.width;
-    ts.bits.reserve(tm.width);
-    for (uint32_t b = 0; b < tm.width; ++b) {
-      ts.bits.push_back(ToggleBitCov{
-          .bit = b,
-          .rise_01 = counters_[tm.rise_base_idx + b].load(std::memory_order_relaxed),
-          .fall_10 = counters_[tm.fall_base_idx + b].load(std::memory_order_relaxed),
-          .to_x = counters_[tm.to_x_base_idx + b].load(std::memory_order_relaxed),
-          .from_x = counters_[tm.from_x_base_idx + b].load(std::memory_order_relaxed),
-          .to_z = counters_[tm.to_z_base_idx + b].load(std::memory_order_relaxed),
-          .from_z = counters_[tm.from_z_base_idx + b].load(std::memory_order_relaxed),
-      });
-    }
-    rep.toggles.push_back(std::move(ts));
-  }
-
-  // 5. FSM coverage
-  rep.fsms.reserve(fsms_.size());
-  for (const FsmMeta& fm : fsms_) {
-    FsmCovItem fi;
-    fi.signal = fm.signal;
-    fi.full_path = fm.full_path;
-    fi.scope = fm.scope;
-    fi.module_name = fm.module_name;
-    for (const FsmStateMeta& sm : fm.states) {
-      fi.states.push_back(FsmStateCov{
-          .value = sm.value,
-          .name = sm.name,
-          .hits = counters_[sm.counter_idx].load(std::memory_order_relaxed),
-      });
-    }
-    for (const FsmTransMeta& tm : fm.transitions) {
-      fi.transitions.push_back(FsmTransitionCov{
-          .from_val = tm.from_val,
-          .to_val = tm.to_val,
-          .from_name = tm.from_name,
-          .to_name = tm.to_name,
-          .hits = counters_[tm.counter_idx].load(std::memory_order_relaxed),
-      });
-    }
-    rep.fsms.push_back(std::move(fi));
-  }
-
-  RecomputeCodeCoverageSummaries(rep);
-  return rep;
 }
 
 }  // namespace svpp::sim

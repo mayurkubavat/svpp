@@ -1,6 +1,6 @@
-// =============================================================================
-// svpp_frontend/src/incremental_elab.cpp — Partitioned Incremental Elaboration
-// =============================================================================
+/// @file incremental_elab.cpp
+/// @brief Partitioned incremental elaboration cache (`ElabCache`) and bottom-up
+///        Merkle partition fingerprinting across logical libraries.
 
 #include <fmt/format.h>
 #include <yyjson.h>
@@ -75,7 +75,8 @@ Status ElabCache::Load() {
     return OkStatus();
   }
   const std::filesystem::path cache_file = cache_dir_ / "elab_cache.json";
-  if (!std::filesystem::exists(cache_file)) {
+  std::error_code exists_ec;
+  if (!std::filesystem::exists(cache_file, exists_ec) || exists_ec) {
     return OkStatus();
   }
   SVPP_ASSIGN_OR_RETURN(std::string raw, sc_detail::ReadTextFile(cache_file));
@@ -213,6 +214,7 @@ void ComputeAndUpdatePartitionCache(
 
   // Compute fingerprints strictly bottom-up so every parent's `dep_hash` incorporates its
   // children's `combined_hash` (sound invalidation propagation on parameter/port/interface edits).
+  // State values: `0` = unvisited, `1` = in-progress (cycle guard), `2` = completed.
   std::vector<PartitionFingerprint> by_scope(design.scopes.size());
   std::vector<uint8_t> computed(design.scopes.size(), 0u);
 
@@ -221,6 +223,7 @@ void ComputeAndUpdatePartitionCache(
     if (computed[idx] != 0u) {
       return by_scope[idx];
     }
+    computed[idx] = 1u;
     const ir::SimScope& sc = design.scopes[idx];
     PartitionFingerprint fp;
     fp.instance_path = sc.full_path;
@@ -271,7 +274,18 @@ void ComputeAndUpdatePartitionCache(
       ih = HashU64(ih, s.is_input_port ? 1u : 0u);
       ih = HashU64(ih, s.is_inout ? 1u : 0u);
     }
+    std::vector<ArrayId> sorted_arrs;
+    sorted_arrs.reserve(sc.arrays.size());
     for (ArrayId a_id : sc.arrays) {
+      if (a_id.IsValid() && a_id.Index() < design.arrays.size()) {
+        sorted_arrs.push_back(a_id);
+      }
+    }
+    std::ranges::sort(sorted_arrs, [&](ArrayId a, ArrayId b) {
+      return design.arrays[a.Index()].name < design.arrays[b.Index()].name;
+    });
+    ih = HashU64(ih, sorted_arrs.size());
+    for (ArrayId a_id : sorted_arrs) {
       const ir::SimArray& a = design.arrays[a_id.Index()];
       ih = HashStr(ih, a.name);
       ih = HashU64(ih, a.elem_width);
@@ -294,6 +308,9 @@ void ComputeAndUpdatePartitionCache(
     std::vector<std::pair<std::string, uint64_t>> child_hashes;
     child_hashes.reserve(sc.children.size());
     for (ScopeId child : sc.children) {
+      if (!child.IsValid() || child.Index() >= design.scopes.size()) {
+        continue;
+      }
       const PartitionFingerprint& cfp = self(self, child);
       child_hashes.emplace_back(design.scopes[child.Index()].name, cfp.combined_hash);
     }
@@ -316,7 +333,7 @@ void ComputeAndUpdatePartitionCache(
     fp.combined_hash = ch;
 
     by_scope[idx] = std::move(fp);
-    computed[idx] = 1u;
+    computed[idx] = 2u;
     return by_scope[idx];
   };
 
@@ -402,6 +419,7 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
     for (const AnalyzedUnitRecord& u : libs[0].lib.units) {
       if (u.kind == DesignUnitKind::kModule) {
         root_name = u.name;
+        break;
       }
     }
   }
@@ -450,6 +468,42 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
         enqueue_unit(ref);
       }
     }
+  }
+
+  // Topologically sort `ordered_pkgs` so dependencies always precede dependents (with cycle guard).
+  {
+    std::unordered_map<std::string, ResolvedUnit> pkg_by_name;
+    for (const ResolvedUnit& ru : ordered_pkgs) {
+      pkg_by_name.try_emplace(ru.rec->name, ru);
+    }
+    std::unordered_map<std::string, uint8_t> state;  // 1 = visiting, 2 = done
+    std::vector<ResolvedUnit> topo_pkgs;
+    topo_pkgs.reserve(ordered_pkgs.size());
+    auto dfs_pkg = [&](auto&& self, const std::string& pname) -> void {
+      const auto it = pkg_by_name.find(pname);
+      if (it == pkg_by_name.end()) {
+        return;
+      }
+      uint8_t& st = state[pname];
+      if (st != 0u) {
+        return;
+      }
+      st = 1u;
+      for (const std::string& dep : it->second.rec->imported_packages) {
+        self(self, dep);
+      }
+      for (const std::string& ref : it->second.rec->referenced_units) {
+        if (pkg_by_name.contains(ref)) {
+          self(self, ref);
+        }
+      }
+      st = 2u;
+      topo_pkgs.push_back(it->second);
+    };
+    for (const ResolvedUnit& ru : ordered_pkgs) {
+      dfs_pkg(dfs_pkg, ru.rec->name);
+    }
+    ordered_pkgs = std::move(topo_pkgs);
   }
 
   // Assemble deduplicated source entries (packages first, then design units) & track unit cache.

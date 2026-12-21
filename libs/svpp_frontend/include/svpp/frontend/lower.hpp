@@ -1,12 +1,13 @@
 // =============================================================================
-// svpp/frontend/lower.hpp — Lowering `svpp_lang::ElaboratedDesign` -> `svpp_ir::SimDesign`
+// svpp/frontend/lower.hpp — Lowering `sv::sema::ElaboratedDesign` -> `svpp::ir::SimDesign`
 // =============================================================================
 //
 // HOW THIS MODULE WORKS
 // ---------------------
-// `svpp_frontend` bridges the compiler frontend (`libs/svpp_lang`) and the
-// format-neutral simulation IR (`libs/svpp_ir`). It is the ONLY library that
-// imports both `svpp/lang/*` and `svpp/ir/*`.
+// `svpp_frontend` bridges the `svlang/c++` compiler frontend
+// (`sv::syntax` / `sv::sema`) and the format-neutral simulation IR
+// (`libs/svpp_ir`). It is the ONLY library that imports both `sv::syntax`/`sv::sema`
+// and `svpp/ir/*`.
 //
 // Key lowering transformations:
 //   1. Flattens elaborated module/interface instances into dense `ScopeId`,
@@ -21,6 +22,10 @@
 //   5. Extracts complete read-signal sensitivity sets (including module signals
 //      captured by functions invoked from continuous `assign`s).
 // =============================================================================
+
+/// @file lower.hpp
+/// @brief Public compilation and lowering API transforming `sv::syntax`/`sv::sema`
+///        sources and elaborated designs into `svpp::ir::SimDesign`.
 
 #pragma once
 
@@ -49,78 +54,109 @@ using sv::syntax::NetKind;
 
 namespace svpp::frontend {
 
-/// IEEE 1800-2023 §3.12.1 compilation-unit partitioning mode (`-mfcu` vs `-sfcu`).
+/// @brief IEEE 1800-2023 §3.12.1 compilation-unit partitioning mode (`-mfcu` vs `-sfcu`).
 enum class CompilationUnitMode : uint8_t {
   kMfcu = 0,  ///< Multi-file single shared compilation unit (`$unit` & macros shared across files).
   kSfcu = 1,  ///< Single-file isolated compilation unit per file (shared `package`/`module`s only).
 };
 
-/// End-to-end compile options (preprocessor + parser feature flags + elaboration + diagnostics).
+/// @brief End-to-end compile options (preprocessor, parser feature flags, elaboration,
+/// diagnostics).
 struct CompileOptions {
-  std::vector<std::filesystem::path> include_dirs;
-  std::unordered_map<std::string, std::string> defines;
-  std::optional<std::string> top_module;
-  std::optional<std::string> config_name;
-  std::vector<std::filesystem::path> libmap_files;
-  std::vector<std::string> lib_search_order;
-  std::vector<std::filesystem::path> lib_files;
-  std::vector<std::filesystem::path> lib_dirs;
-  std::vector<std::string> lib_exts;
-  std::unordered_map<std::string, std::string> param_overrides;
-  lang::FeatureFlags features{};
-  lang::LrmEdition lrm_edition = lang::LrmEdition::kSv2023;
-  lang::EditionPolicy edition_policy = lang::EditionPolicy::All();
-  DiagnosticFilter diag_filter{};
-  std::optional<ir::TimescaleInfo> timescale_override;
-  CompilationUnitMode cu_mode = CompilationUnitMode::kMfcu;
+  std::vector<std::filesystem::path> include_dirs;       ///< `+incdir+` / `-I` search paths.
+  std::unordered_map<std::string, std::string> defines;  ///< `+define+` / `-D` macros.
+  std::optional<std::string> top_module;                 ///< Explicit top module name.
+  std::optional<std::string> config_name;                ///< Explicit IEEE §33 `config`.
+  std::vector<std::filesystem::path> libmap_files;       ///< `-libmap` library map files.
+  std::vector<std::string> lib_search_order;             ///< `-L` logical library order.
+  std::vector<std::filesystem::path> lib_files;          ///< `-v` library files.
+  std::vector<std::filesystem::path> lib_dirs;           ///< `-y` library directories.
+  std::vector<std::string> lib_exts;                     ///< `+libext+` file extensions.
+  std::unordered_map<std::string, std::string> param_overrides;     ///< `-G` parameter overrides.
+  lang::FeatureFlags features{};                                    ///< Language feature toggles.
+  lang::LrmEdition lrm_edition = lang::LrmEdition::kSv2023;         ///< IEEE 1800 target edition.
+  lang::EditionPolicy edition_policy = lang::EditionPolicy::All();  ///< Edition enforcement policy.
+  DiagnosticFilter diag_filter{};                            ///< Warning/error severity filter.
+  std::optional<ir::TimescaleInfo> timescale_override;       ///< `--timescale` default override.
+  CompilationUnitMode cu_mode = CompilationUnitMode::kMfcu;  ///< `-mfcu` vs `-sfcu` mode.
+  /// Maximum preprocessor macro expansion depth/count guard.
   uint64_t max_macro_expansions = lang::PreprocessOptions{}.max_macro_expansions;
+  /// Maximum preprocessed source buffer size in bytes.
   size_t max_expanded_bytes = lang::PreprocessOptions{}.max_expanded_bytes;
-  bool vcs_compat_ops = false;
-  bool allow_no_modules = false;
-  IpKeyResolver
-      ip_key_resolver;  ///< Optional IEEE 1735-2014 key-store callback for `pragma protect`.
+  bool vcs_compat_ops = false;    ///< Enable compatibility relaxation for legacy syntax idioms.
+  bool allow_no_modules = false;  ///< Permit compilation of package-only inputs without top module.
+  IpKeyResolver ip_key_resolver;  ///< Optional IEEE 1735-2014 key-store callback.
 };
 
-/// Multi-diagnostic compilation output retaining `SourceManager` for snippet/caret rendering.
+/// @brief Multi-diagnostic compilation output retaining `SourceManager` for snippet/caret
+/// rendering.
 struct CompileResult {
-  std::optional<ir::SimDesign> design;
-  DiagnosticBag diagnostics;
-  std::shared_ptr<lang::SourceManager> sources;
+  std::optional<ir::SimDesign> design;           ///< Lowered design when compilation succeeded.
+  DiagnosticBag diagnostics;                     ///< Collected compiler/elaboration diagnostics.
+  std::shared_ptr<lang::SourceManager> sources;  ///< Source buffers for diagnostic rendering.
 
+  /// @brief Returns true when a lowered design was produced without any error diagnostics.
+  /// @return True iff `design.has_value() && !diagnostics.HasErrors()`.
   [[nodiscard]] bool Ok() const noexcept { return design.has_value() && !diagnostics.HasErrors(); }
+
+  /// @brief Computes the canonical CLI exit code corresponding to this compilation result.
+  /// @return `ExitCode::kOk` when `Ok()`, otherwise `diagnostics.DetermineExitCode()`.
   [[nodiscard]] ExitCode CliExitCode() const noexcept {
     return Ok() ? ExitCode::kOk : diagnostics.DetermineExitCode();
   }
 };
 
-/// Lowers an already-elaborated `ElaboratedDesign` into an immutable `SimDesign`.
+/// @brief Lowers an already-elaborated `ElaboratedDesign` into an immutable `SimDesign`.
+/// @param sources Source manager owning all parsed files and macro buffers.
+/// @param elaborated Elaborated semantic design graph from `sv::sema`.
+/// @param diags Optional diagnostic bag receiving warnings and lowering errors.
+/// @return Immutable `SimDesign`, or an error on unsupported/invalid constructs.
 [[nodiscard]] Result<ir::SimDesign> LowerToIr(const lang::SourceManager& sources,
                                               const lang::ElaboratedDesign& elaborated,
                                               DiagnosticBag* diags = nullptr);
 
-/// Preprocessing has no simulation design. Retain sources for diagnostic rendering.
+/// @brief Result of running preprocessing alone (retains sources for diagnostic rendering).
 struct PreprocessResult {
-  DiagnosticBag diagnostics;
-  std::shared_ptr<lang::SourceManager> sources;
+  DiagnosticBag diagnostics;                     ///< Diagnostics emitted during preprocessing.
+  std::shared_ptr<lang::SourceManager> sources;  ///< Preprocessed source buffers.
 };
 
+/// @brief Preprocesses one or more SystemVerilog source files and collects diagnostics.
+/// @param files Input SystemVerilog file paths in compilation order.
+/// @param options Preprocessor and compilation-unit options.
+/// @return `PreprocessResult` containing diagnostics and loaded sources.
 [[nodiscard]] PreprocessResult PreprocessFilesWithDiagnostics(
     const std::vector<std::filesystem::path>& files, const CompileOptions& options = {});
 
-/// Compiles one or more SystemVerilog source files on disk collecting multi-error diagnostics.
+/// @brief Compiles one or more SystemVerilog source files on disk collecting multi-error
+///        diagnostics.
+/// @param files Input SystemVerilog file paths in compilation order.
+/// @param options Preprocessor, parser, elaboration, and lowering options.
+/// @return `CompileResult` containing optional `SimDesign`, diagnostics, and sources.
 [[nodiscard]] CompileResult CompileFilesWithDiagnostics(
     const std::vector<std::filesystem::path>& files, const CompileOptions& options = {});
 
-/// Compiles an in-memory SystemVerilog source string collecting multi-error diagnostics.
+/// @brief Compiles an in-memory SystemVerilog source string collecting multi-error diagnostics.
+/// @param virtual_path Synthetic filename shown in diagnostics and source spans.
+/// @param content SystemVerilog source text.
+/// @param options Preprocessor, parser, elaboration, and lowering options.
+/// @return `CompileResult` containing optional `SimDesign`, diagnostics, and sources.
 [[nodiscard]] CompileResult CompileStringWithDiagnostics(std::string virtual_path,
                                                          std::string content,
                                                          const CompileOptions& options = {});
 
-/// Compiles one or more SystemVerilog source files on disk directly into `SimDesign`.
+/// @brief Compiles one or more SystemVerilog source files on disk directly into `SimDesign`.
+/// @param files Input SystemVerilog file paths in compilation order.
+/// @param options Compilation options.
+/// @return Lowered `SimDesign`, or the first fatal `svpp::Error`.
 [[nodiscard]] Result<ir::SimDesign> CompileFiles(const std::vector<std::filesystem::path>& files,
                                                  const CompileOptions& options = {});
 
-/// Compiles an in-memory SystemVerilog source string directly into `SimDesign`.
+/// @brief Compiles an in-memory SystemVerilog source string directly into `SimDesign`.
+/// @param virtual_path Synthetic filename shown in diagnostics.
+/// @param content SystemVerilog source text.
+/// @param options Compilation options.
+/// @return Lowered `SimDesign`, or the first fatal `svpp::Error`.
 [[nodiscard]] Result<ir::SimDesign> CompileString(std::string virtual_path, std::string content,
                                                   const CompileOptions& options = {});
 

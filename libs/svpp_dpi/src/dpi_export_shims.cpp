@@ -2,11 +2,15 @@
 // libs/svpp_dpi/src/dpi_export_shims.cpp — IEEE 1800-2023 §35.8 Real C Export Shims
 // =============================================================================
 //
-// Provides 512 static compiled-in C export trampoline stubs (`svpp_dpi_get_export_shim`)
-// that expose real callable C function pointers for `export "DPI-C"` SV functions
-// and tasks with full IEEE-754 `real`/`shortreal`, >6-arg, `string`, open-array,
-// `output`/`inout`, `svSetScope`/`svGetScope`, and cooperative fiber suspension
-// support — with zero runtime JIT / W^X pages.
+// @file dpi_export_shims.cpp
+// @brief Provides 512 static C export trampoline stubs (`svpp_dpi_get_export_shim`)
+//        supporting full IEEE 1800 §35 C ABI marshaling and cooperative task fibers.
+//
+// Invariants:
+//   - System V AMD64 assembly is guarded with `&& !defined(_WIN32)`.
+//   - All access to `ShimReg()` is serialized by a `std::mutex`.
+//   - `kOutput` vector pointers (`kLogicVec`/`kBitVec`) are never dereferenced
+//     on entry; export dispatch always restores `svScope` via `ScopedDpiScopeGuard`.
 // =============================================================================
 
 #include <algorithm>
@@ -15,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -80,7 +85,7 @@ __asm__(
           "  mov x16, #" #N "\n"                                     \
           "  b " SVPP_SHIM_SYM(svpp_dpi_export_shim_common) "\n");
 
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) && !defined(_WIN32)
 
 __asm__(
     ".text\n"
@@ -241,6 +246,7 @@ const std::array<ShimFnPtr, kMaxExportShims>& ShimTable() noexcept {
 }
 
 struct ExportShimRegistry {
+  std::mutex mu;
   std::array<std::string, kMaxExportShims> names;
   std::unordered_map<std::string, uint32_t> slot_by_name;
   uint32_t next_slot = 0;
@@ -255,47 +261,18 @@ ExportShimRegistry& ShimReg() {
 
 const char* InternExportStr(std::string s) {
   auto& reg = ShimReg();
+  std::scoped_lock lk(reg.mu);
   std::string& slot = reg.str_ring[reg.str_pos];
   reg.str_pos = (reg.str_pos + 1u) % kExportStrRing;
   slot = std::move(s);
   return slot.c_str();
 }
 
-size_t AlignUpShim(size_t offset, size_t align) noexcept {
-  return (offset + align - 1u) & ~(align - 1u);
-}
-
-svLogic Bit4ToSvLogicShim(Bit4 b) noexcept {
-  if (b == Bit4::kZero) {
-    return sv_0;
-  }
-  if (b == Bit4::kOne) {
-    return sv_1;
-  }
-  if (b == Bit4::kZ) {
-    return sv_z;
-  }
-  return sv_x;
-}
-
-Bit4 SvLogicToBit4Shim(svLogic s) noexcept {
-  switch (s & 3u) {
-    case sv_0:
-      return Bit4::kZero;
-    case sv_1:
-      return Bit4::kOne;
-    case sv_z:
-      return Bit4::kZ;
-    default:
-      return Bit4::kX;
-  }
-}
-
 struct AbiArgReadState {
   static constexpr size_t kGprLimit =
 #if defined(__aarch64__)
       8u;
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) && !defined(_WIN32)
       6u;
 #else
       8u;
@@ -316,12 +293,12 @@ struct AbiArgReadState {
     uint64_t val = 0;
 #if defined(__aarch64__) && defined(__APPLE__)
     const size_t align = std::clamp<size_t>(byte_size, 1u, 8u);
-    stack_off = AlignUpShim(stack_off, align);
+    stack_off = AlignUp(stack_off, align);
     std::memcpy(&val, stack + stack_off, byte_size);
     stack_off += byte_size;
 #else
     (void)byte_size;
-    stack_off = AlignUpShim(stack_off, 8u);
+    stack_off = AlignUp(stack_off, 8u);
     std::memcpy(&val, stack + stack_off, 8u);
     stack_off += 8u;
 #endif
@@ -333,7 +310,7 @@ struct AbiArgReadState {
       return std::bit_cast<double>(fpr[nfpr++]);
     }
     uint64_t bits = 0;
-    stack_off = AlignUpShim(stack_off, 8u);
+    stack_off = AlignUp(stack_off, 8u);
     std::memcpy(&bits, stack + stack_off, 8u);
     stack_off += 8u;
     return std::bit_cast<double>(bits);
@@ -345,11 +322,11 @@ struct AbiArgReadState {
     }
     uint32_t bits32 = 0;
 #if defined(__aarch64__) && defined(__APPLE__)
-    stack_off = AlignUpShim(stack_off, 4u);
+    stack_off = AlignUp(stack_off, 4u);
     std::memcpy(&bits32, stack + stack_off, 4u);
     stack_off += 4u;
 #else
-    stack_off = AlignUpShim(stack_off, 8u);
+    stack_off = AlignUp(stack_off, 8u);
     std::memcpy(&bits32, stack + stack_off, 4u);
     stack_off += 8u;
 #endif
@@ -361,6 +338,7 @@ struct AbiArgReadState {
 
 void* RegisterExportShimSlot(std::string c_name) {
   auto& reg = ShimReg();
+  std::scoped_lock lk(reg.mu);
   if (const auto it = reg.slot_by_name.find(c_name); it != reg.slot_by_name.end()) {
     return reinterpret_cast<void*>(ShimTable()[it->second]);
   }
@@ -374,7 +352,8 @@ void* RegisterExportShimSlot(std::string c_name) {
 }
 
 void* LookupExportShimSlot(std::string_view c_name) noexcept {
-  const auto& reg = ShimReg();
+  auto& reg = ShimReg();
+  std::scoped_lock lk(reg.mu);
   const auto it = reg.slot_by_name.find(std::string(c_name));
   if (it == reg.slot_by_name.end()) {
     return nullptr;
@@ -388,6 +367,7 @@ size_t ExportShimCapacity() noexcept {
 
 void ClearExportShimSlots() noexcept {
   auto& reg = ShimReg();
+  std::scoped_lock lk(reg.mu);
   for (uint32_t i = 0; i < reg.next_slot; ++i) {
     reg.names[i].clear();
   }
@@ -420,10 +400,16 @@ void svpp_dpi_dispatch_export_shim(uint32_t slot, const uint64_t* gpr, const uin
   }
   ret->gpr0 = 0;
   ret->fpr0 = 0;
-  const std::string& c_name = svpp::dpi::detail::ShimReg().names[slot];
+  std::string c_name;
+  {
+    auto& reg = svpp::dpi::detail::ShimReg();
+    std::scoped_lock lk(reg.mu);
+    c_name = reg.names[slot];
+  }
   if (c_name.empty()) {
     return;
   }
+  svpp::dpi::detail::ScopedDpiScopeGuard scope_guard;
   const svpp::dpi::ExportFullEntry* fe = svpp::dpi::detail::FindScopedExportForAbi(c_name);
   if (fe == nullptr || fe->sub == nullptr) {
     return;
@@ -499,16 +485,24 @@ void svpp_dpi_dispatch_export_shim(uint32_t slot, const uint64_t* gpr, const uin
       }
       case svpp::ir::DpiTypeKind::kLogicVec: {
         out_ptrs[i] = static_cast<uintptr_t>(reader.ReadGpr(sizeof(void*)));
-        // NOLINTNEXTLINE(performance-no-int-to-ptr)
-        av.bits = svpp::dpi::SvLogicVecToLogic4(reinterpret_cast<const svLogicVecVal*>(out_ptrs[i]),
-                                                meta.width, meta.is_signed);
+        if (meta.dir == svpp::ir::ArgDir::kOutput) {
+          av.bits = svpp::Logic4::AllX(meta.width, meta.is_signed);
+        } else {
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          av.bits = svpp::dpi::SvLogicVecToLogic4(
+              reinterpret_cast<const svLogicVecVal*>(out_ptrs[i]), meta.width, meta.is_signed);
+        }
         break;
       }
       case svpp::ir::DpiTypeKind::kBitVec: {
         out_ptrs[i] = static_cast<uintptr_t>(reader.ReadGpr(sizeof(void*)));
-        // NOLINTNEXTLINE(performance-no-int-to-ptr)
-        av.bits = svpp::dpi::SvBitVecToLogic4(reinterpret_cast<const svBitVecVal*>(out_ptrs[i]),
-                                              meta.width, meta.is_signed);
+        if (meta.dir == svpp::ir::ArgDir::kOutput) {
+          av.bits = svpp::Logic4::Zero(meta.width, meta.is_signed);
+        } else {
+          // NOLINTNEXTLINE(performance-no-int-to-ptr)
+          av.bits = svpp::dpi::SvBitVecToLogic4(reinterpret_cast<const svBitVecVal*>(out_ptrs[i]),
+                                                meta.width, meta.is_signed);
+        }
         break;
       }
       case svpp::ir::DpiTypeKind::kLogicScalar: {
@@ -523,7 +517,7 @@ void svpp_dpi_dispatch_export_shim(uint32_t slot, const uint64_t* gpr, const uin
           v = static_cast<svLogic>(reader.ReadGpr(sizeof(svLogic)) & 0xFFu);
         }
         svpp::Logic4 lv(1u, false);
-        lv.SetBit(0u, svpp::dpi::detail::SvLogicToBit4Shim(v));
+        lv.SetBit(0u, svpp::dpi::detail::SvLogicToBit4(v));
         av.bits = std::move(lv);
         break;
       }
@@ -673,7 +667,7 @@ void svpp_dpi_dispatch_export_shim(uint32_t slot, const uint64_t* gpr, const uin
       case svpp::ir::DpiTypeKind::kLogicScalar:
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
         *reinterpret_cast<svLogic*>(out_ptrs[i]) =
-            svpp::dpi::detail::Bit4ToSvLogicShim(av.bits.Bit(0u));
+            svpp::dpi::detail::Bit4ToSvLogic(av.bits.Bit(0u));
         break;
       case svpp::ir::DpiTypeKind::kBitScalar:
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
@@ -718,7 +712,7 @@ void svpp_dpi_dispatch_export_shim(uint32_t slot, const uint64_t* gpr, const uin
   } else if (sub.return_dpi_type == svpp::ir::DpiTypeKind::kString) {
     ret->gpr0 = reinterpret_cast<uintptr_t>(svpp::dpi::detail::InternExportStr(call_ret.str));
   } else if (sub.return_dpi_type == svpp::ir::DpiTypeKind::kLogicScalar) {
-    ret->gpr0 = static_cast<uint64_t>(svpp::dpi::detail::Bit4ToSvLogicShim(call_ret.bits.Bit(0u)));
+    ret->gpr0 = static_cast<uint64_t>(svpp::dpi::detail::Bit4ToSvLogic(call_ret.bits.Bit(0u)));
   } else if (sub.return_dpi_type == svpp::ir::DpiTypeKind::kBitScalar) {
     ret->gpr0 = (call_ret.bits.Bit(0u) == svpp::Bit4::kOne) ? 1u : 0u;
   } else if (sub.return_dpi_type == svpp::ir::DpiTypeKind::kInt64 ||

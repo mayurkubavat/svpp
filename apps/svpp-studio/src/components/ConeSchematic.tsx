@@ -151,6 +151,12 @@ function collectConnectedPath(focusId: string | null, edges: LaidEdge[]): { node
   return { nodes: nodeSet, edges: edgeSet };
 }
 
+/**
+ * Interactive ELK.js causal cone and X-origin schematic viewer (`svCone`).
+ *
+ * Lays out backward causality DAGs from `svpp.evidence/1` packets with typed
+ * hardware badges, branch predicates, hover path highlighting, and zoom controls.
+ */
 export function ConeSchematic({
   evidence,
   onFocusNode,
@@ -245,6 +251,9 @@ export function ConeSchematic({
       })
       .catch(() => {
         // Keep deterministic fallback layout if ELK fails in restricted environments.
+        if (!cancelled) {
+          setLayout(initial);
+        }
       });
 
     return () => {

@@ -2,6 +2,9 @@
 // svpp_sim/src/ir_cache_stmt_codec.cpp — IrStmt Binary Codec
 // =============================================================================
 
+/// @file ir_cache_stmt_codec.cpp
+/// @brief Deterministic binary encoder/decoder for `IrStmt` trees in the SimDesign cache.
+
 #include <memory>
 #include <type_traits>
 #include <utility>

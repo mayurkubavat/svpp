@@ -2,20 +2,13 @@
 // libs/svpp_vpi/src/vpi_uvm_hdl.cpp — IEEE 1800.2-2020 §21 UVM HDL Backdoor VPI
 // =============================================================================
 //
-// Implements native VPI-backed UVM RAL backdoor DPI routines:
-//   - `uvm_hdl_check_path`
-//   - `uvm_hdl_read`
-//   - `uvm_hdl_deposit`
-//   - `uvm_hdl_force`
-//   - `uvm_hdl_release`
-//   - `uvm_hdl_release_and_read`
+// @file vpi_uvm_hdl.cpp
+// @brief Implements native VPI-backed UVM RAL backdoor routines (`uvm_hdl_*`).
 //
-// Resolves hierarchical paths (modules, generate scopes, unpacked/multi-dim
-// memories `mem[idx]`, packed bit-selects `sig[b]`, and packed part-selects
-// `sig[msb:lsb]`) through the active `VpiSession` (`vpi_handle_by_name`,
-// `vpi_handle_by_index`, `vpi_get_value`, `vpi_put_value`), so UVM RAL backdoor
-// operations trigger standard VPI value-change / force / release callbacks and
-// honor IEEE 1735 IP protection rights without `-DUVM_HDL_NO_DPI=1`.
+// Invariants:
+//   - Reuses `NormalizeSignalBitIndex()` from `vpi_internal.hpp`.
+//   - Releases non-leaf transient handles before falling through so transient
+//     handle counts never leak on invalid/non-leaf paths.
 // =============================================================================
 
 #include <algorithm>
@@ -129,23 +122,6 @@ void ReleaseTarget(ResolvedVpiTarget& tgt) {
   }
 }
 
-std::optional<uint32_t> ComputeSignalBitOffset(const ir::SimSignal& sig,
-                                               int32_t user_idx) noexcept {
-  if (sig.width == 0u) {
-    return std::nullopt;
-  }
-  if (sig.msb >= sig.lsb) {
-    if (user_idx < sig.lsb || user_idx > sig.msb) {
-      return std::nullopt;
-    }
-    return static_cast<uint32_t>(user_idx - sig.lsb);
-  }
-  if (user_idx > sig.lsb || user_idx < sig.msb) {
-    return std::nullopt;
-  }
-  return static_cast<uint32_t>(sig.lsb - user_idx);
-}
-
 std::optional<ResolvedVpiTarget> ResolveVpiPath(VpiSession::Impl& ctx, std::string_view raw_path) {
   const std::string norm = NormalizeHdlPath(raw_path);
   if (norm.empty()) {
@@ -164,6 +140,9 @@ std::optional<ResolvedVpiTarget> ResolveVpiPath(VpiSession::Impl& ctx, std::stri
           .is_part_select = false,
           .owns_transient = !obj->is_static,
       };
+    }
+    if (!obj->is_static) {
+      (void)vpi_release_handle(direct);
     }
   }
 
@@ -200,8 +179,8 @@ std::optional<ResolvedVpiTarget> ResolveVpiPath(VpiSession::Impl& ctx, std::stri
       return std::nullopt;
     }
     const ir::SimSignal& sig = ctx.design.signals[obj->index];
-    const auto lo_off = ComputeSignalBitOffset(sig, ps.right);
-    const auto hi_off = ComputeSignalBitOffset(sig, ps.left);
+    const auto lo_off = NormalizeSignalBitIndex(sig, ps.right);
+    const auto hi_off = NormalizeSignalBitIndex(sig, ps.left);
     if (!lo_off.has_value() || !hi_off.has_value()) {
       if (cur_transient) {
         (void)vpi_release_handle(cur);
@@ -322,7 +301,7 @@ bool VpiSession::Impl::CheckPath(std::string_view path) {
   if (!tgt.has_value()) {
     return false;
   }
-  const bool allowed = IsHandleVpiAllowed(design, *static_cast<const HandleObj*>(tgt->handle));
+  const bool allowed = IsHandleVpiAllowed(*this, *static_cast<const HandleObj*>(tgt->handle));
   ReleaseTarget(*tgt);
   return allowed;
 }
@@ -333,7 +312,7 @@ std::optional<Logic4> VpiSession::Impl::Read(std::string_view path, uint32_t out
     return std::nullopt;
   }
   const auto* obj = static_cast<const HandleObj*>(tgt->handle);
-  if (!IsHandleVpiAllowed(design, *obj)) {
+  if (!IsHandleVpiAllowed(*this, *obj)) {
     ReleaseTarget(*tgt);
     return std::nullopt;
   }

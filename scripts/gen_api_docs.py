@@ -25,19 +25,28 @@ ROOT = Path(__file__).resolve().parent.parent
 DOCS_DIR = ROOT / "docs" / "api"
 SCHEMAS_DIR = ROOT / "schemas"
 
+_TYPE_DECL_RE = re.compile(
+    r"^(class|struct|enum\s+class|enum)\s+"
+    r"(?:(?:alignas\s*\([^)]*\)|\[\[[^\]]+\]\])\s+)*"
+    r"([A-Za-z_]\w*)\b"
+)
+
 
 def query_mcp_tools(svpp_bin: Path) -> list[dict]:
+    """Query the live ``svpp mcp`` server via stdio JSON-RPC and return its tool list."""
     payload = (
-        json.dumps({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "initialize",
-            "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
-                "clientInfo": {"name": "svpp-docgen", "version": "1.0"},
-            },
-        })
+        json.dumps(
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": {"name": "svpp-docgen", "version": "1.0"},
+                },
+            }
+        )
         + "\n"
         + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         + "\n"
@@ -55,13 +64,17 @@ def query_mcp_tools(svpp_bin: Path) -> list[dict]:
         line = line.strip()
         if not line:
             continue
-        obj = json.loads(line)
-        if obj.get("id") == 2 and "result" in obj:
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(obj, dict) and obj.get("id") == 2 and "result" in obj:
             return obj["result"]["tools"]
     raise RuntimeError("Failed to read tools/list from `svpp mcp`")
 
 
 def query_cli_help(svpp_bin: Path) -> str:
+    """Invoke ``svpp --help`` and return its stdout text."""
     proc = subprocess.run(
         [str(svpp_bin), "--help"],
         capture_output=True,
@@ -74,6 +87,7 @@ def query_cli_help(svpp_bin: Path) -> str:
 
 
 def parse_cli_contract(help_text: str) -> dict:
+    """Parse frozen CLI subcommands, flags, and exit codes from ``sv++ --help`` output."""
     subcommands: list[str] = []
     options: list[str] = []
     for line in help_text.splitlines():
@@ -103,60 +117,136 @@ def parse_cli_contract(help_text: str) -> dict:
     }
 
 
+def _strip_body_outside_parens(sig: str) -> str:
+    """Strip an inline function body ``{...}`` outside parentheses and any trailing ``;``."""
+    depth = 0
+    for idx, ch in enumerate(sig):
+        if ch == "(":
+            depth += 1
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif ch == "{" and depth == 0:
+            return sig[:idx].rstrip()
+    return sig.rstrip(";").rstrip()
+
+
+def _has_terminator_outside_parens(sig: str) -> bool:
+    """Return True once parentheses balance and a ``;`` or top-level ``{`` is present."""
+    depth = 0
+    saw_open = False
+    for ch in sig:
+        if ch == "(":
+            depth += 1
+            saw_open = True
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif depth == 0 and saw_open and ch in (";", "{"):
+            return True
+    return False
+
+
 def extract_cpp_declarations(header: Path) -> list[tuple[str, str]]:
     """Extract documented classes, structs, enums, and functions from a C/C++ header."""
     lines = header.read_text(encoding="utf-8").splitlines()
     results: list[tuple[str, str]] = []
     doc_buf: list[str] = []
-    for raw in lines:
-        s = raw.strip()
+    idx = 0
+    total = len(lines)
+
+    while idx < total:
+        s = lines[idx].strip()
         if s.startswith("///"):
             doc_buf.append(s[3:].strip())
+            idx += 1
             continue
-        if not s or s.startswith("//") or s.startswith("#"):
-            if not s:
-                doc_buf.clear()
+        if not s:
+            doc_buf.clear()
+            idx += 1
             continue
-        m_type = re.match(r"^(class|struct|enum\s+class|enum)\s+([A-Za-z_]\w*)\b", s)
+        if s.startswith("//") or s.startswith("#"):
+            idx += 1
+            continue
+
+        # Preserve doc_buf across single- or multi-line template headers.
+        if re.match(r"^template\s*<", s):
+            angle_depth = s.count("<") - s.count(">")
+            idx += 1
+            while angle_depth > 0 and idx < total:
+                nxt = lines[idx].strip()
+                angle_depth += nxt.count("<") - nxt.count(">")
+                idx += 1
+            continue
+
+        m_type = _TYPE_DECL_RE.match(s)
         if m_type and not s.endswith(";"):
             sig = f"{m_type.group(1)} {m_type.group(2)}"
             results.append((sig, " ".join(doc_buf)))
             doc_buf.clear()
+            idx += 1
             continue
+
         if doc_buf and "(" in s and not s.startswith(("if ", "for ", "while ", "return ")):
-            sig = re.sub(r"\s*\{.*$", "", s).rstrip(";")
+            parts = [s]
+            look = idx + 1
+            joined = s
+            while not _has_terminator_outside_parens(joined) and look < min(total, idx + 8):
+                nxt = lines[look].strip()
+                if not nxt:
+                    break
+                parts.append(nxt)
+                joined = " ".join(parts)
+                look += 1
+            sig = _strip_body_outside_parens(re.sub(r"\s+", " ", joined))
             results.append((sig, " ".join(doc_buf)))
             doc_buf.clear()
+            idx = look
             continue
+
         doc_buf.clear()
+        idx += 1
     return results
 
 
 def render_readme(tools: list[dict], schemas: list[Path], cli_contract: dict) -> str:
+    """Render the top-level ``docs/api/README.md`` API freeze index."""
     lines = [
         "# sv++ API Reference & v1 Freeze Policy",
         "",
         "<!-- Auto-generated by scripts/gen_api_docs.py — do not edit manually. -->",
         "",
-        "This directory contains the generated API documentation and **v1 stability contracts** for `sv++`.",
+        "This directory contains the generated API documentation and **v1 stability contracts** "
+        "for `sv++`.",
         "",
         "## Stability Tiers",
         "",
         "| Surface | Status | Compatibility Guarantee | Reference |",
         "| :--- | :--- | :--- | :--- |",
-        "| **C++23 Embedder SDK (`svpp::v1::Session`)** | **Frozen v1.0** | PIMPL-isolated (`libs/svpp_sdk/include/svpp/sdk.hpp`); additive-only within major v1; zero AST/IR/Kernel header leakage | [cpp-sdk-v1.md](cpp-sdk-v1.md) |",
-        "| **IEEE 1800 DPI-C / VPI C Headers** | **Frozen v1.0** | Standard `svdpi.h` & `vpi_user.h` C ABI + `svpp_dpi_invoke_export*` | [cpp-sdk-v1.md](cpp-sdk-v1.md) |",
-        f"| **JSON Wire Contracts (`svpp.*/1`)** | **Frozen v1.0** | {len(schemas)} versioned JSON Schemas in `schemas/`; additive-only fields | [schemas-v1.md](schemas-v1.md) |",
-        f"| **MCP Tool Surface (`sv++ mcp`)** | **Frozen v1.0** | {len(tools)} locked tools in `schemas/mcp_tools.v1.lock.json`; no removals or breaking required params | [mcp-tools-v1.md](mcp-tools-v1.md) |",
-        f"| **CLI Subcommands, Flags & Exit Codes** | **Frozen v1.0** | {len(cli_contract['subcommands'])} subcommands & {len(cli_contract['options'])} flags locked in `schemas/cli_contract.v1.lock.json` | [cli-v1.md](cli-v1.md) |",
-        "| **Internal C++ Libraries (`svpp_lang`, `svpp_ir`, `svpp_sim`, ...)** | **Internal** | Evolving implementation modules behind `svpp::v1`; documented for contributors | [cpp-sdk-v1.md](cpp-sdk-v1.md#internal-c23-library-headers) |",
+        "| **C++23 Embedder SDK (`svpp::v1::Session`)** | **Frozen v1.0** | "
+        "PIMPL-isolated (`libs/svpp_sdk/include/svpp/sdk.hpp`); additive-only within major v1; "
+        "zero AST/IR/Kernel header leakage | [cpp-sdk-v1.md](cpp-sdk-v1.md) |",
+        "| **IEEE 1800 DPI-C / VPI C Headers** | **Frozen v1.0** | "
+        "Standard `svdpi.h` & `vpi_user.h` C ABI + `svpp_dpi_invoke_export*` | "
+        "[cpp-sdk-v1.md](cpp-sdk-v1.md) |",
+        f"| **JSON Wire Contracts (`svpp.*/1`)** | **Frozen v1.0** | "
+        f"{len(schemas)} versioned JSON Schemas in `schemas/`; additive-only fields | "
+        "[schemas-v1.md](schemas-v1.md) |",
+        f"| **MCP Tool Surface (`sv++ mcp`)** | **Frozen v1.0** | "
+        f"{len(tools)} locked tools in `schemas/mcp_tools.v1.lock.json`; no removals or breaking "
+        "required params | [mcp-tools-v1.md](mcp-tools-v1.md) |",
+        f"| **CLI Subcommands, Flags & Exit Codes** | **Frozen v1.0** | "
+        f"{len(cli_contract['subcommands'])} subcommands & {len(cli_contract['options'])} flags "
+        "locked in `schemas/cli_contract.v1.lock.json` | [cli-v1.md](cli-v1.md) |",
+        "| **Internal C++ Libraries (`svlang/c++`, `svpp_ir`, `svpp_sim`, `svpp_ams`, ...)** | "
+        "**Internal** | Evolving implementation modules behind `svpp::v1`; documented for "
+        "contributors | [cpp-sdk-v1.md](cpp-sdk-v1.md#internal-c23-library-headers) |",
         "",
         "## Regenerating & Verifying",
         "",
         "```bash",
         "python3 scripts/gen_api_docs.py          # regenerate docs/api/*.md",
         "python3 scripts/verify_api_freeze.py     # enforce v1 compatibility & schema checks",
-        "doxygen docs/api/Doxyfile                # optional HTML/XML C++ docs (if doxygen installed)",
+        "doxygen docs/api/Doxyfile                # build public C++23 API HTML/XML docs",
+        "doxygen docs/api/Doxyfile.internals      # build full internal C++23 HTML/XML docs",
         "```",
         "",
     ]
@@ -164,6 +254,7 @@ def render_readme(tools: list[dict], schemas: list[Path], cli_contract: dict) ->
 
 
 def render_cpp_sdk_doc() -> str:
+    """Render ``docs/api/cpp-sdk-v1.md`` from public SDK, C ABI, and library headers."""
     lines = [
         "# C++23 SDK (`svpp::v1`), DPI/VPI C ABI & Library Reference",
         "",
@@ -171,7 +262,8 @@ def render_cpp_sdk_doc() -> str:
         "",
         "## Frozen v1 Public C++23 SDK (`libs/svpp_sdk/include/svpp/sdk.hpp`)",
         "",
-        "Link against CMake target `svpp::sdk` (or install with `cmake --install`). Only standard C++23 headers are included by `svpp/sdk.hpp`.",
+        "Link against CMake target `svpp::sdk` (or install with `cmake --install`). "
+        "Only standard C++23 headers are included by `svpp/sdk.hpp`.",
         "",
     ]
     sdk_hdr = ROOT / "libs/svpp_sdk/include/svpp/sdk.hpp"
@@ -204,14 +296,18 @@ def render_cpp_sdk_doc() -> str:
 
     lines.append("## Internal C++23 Library Headers")
     lines.append("")
-    lines.append("Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI-frozen):")
+    lines.append(
+        "Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI-frozen):"
+    )
     lines.append("")
     lines.append("| Library | Public Headers | Documented Declarations |")
     lines.append("| :--- | ---: | :--- |")
     for lib_dir in sorted((ROOT / "libs").iterdir()):
         if not lib_dir.is_dir() or lib_dir.name == "svpp_sdk":
             continue
-        hdrs = sorted((lib_dir / "include").rglob("*.hpp")) if (lib_dir / "include").exists() else []
+        hdrs = (
+            sorted((lib_dir / "include").rglob("*.hpp")) if (lib_dir / "include").exists() else []
+        )
         top_syms: list[str] = []
         for h in hdrs:
             for sig, _ in extract_cpp_declarations(h):
@@ -224,6 +320,7 @@ def render_cpp_sdk_doc() -> str:
 
 
 def render_mcp_doc(tools: list[dict]) -> str:
+    """Render ``docs/api/mcp-tools-v1.md`` from the live MCP tool definitions."""
     lines = [
         "# MCP Server Tool Reference (`sv++ mcp` — Frozen v1)",
         "",
@@ -234,16 +331,17 @@ def render_mcp_doc(tools: list[dict]) -> str:
         "| # | Tool | Required Parameters | Description |",
         "| ---: | :--- | :--- | :--- |",
     ]
-    for idx, t in enumerate(tools, 1):
-        schema = t.get("inputSchema", {})
+    for idx, tool in enumerate(tools, 1):
+        schema = tool.get("inputSchema", {})
         req = ", ".join(f"`{r}`" for r in schema.get("required", [])) or "*(none)*"
-        desc = (t.get("description") or "").replace("\n", " ").replace("|", "\\|")
-        lines.append(f"| {idx} | `{t['name']}` | {req} | {desc} |")
+        desc = (tool.get("description") or "").replace("\n", " ").replace("|", "\\|")
+        lines.append(f"| {idx} | `{tool['name']}` | {req} | {desc} |")
     lines.append("")
     return "\n".join(lines)
 
 
 def render_cli_doc(cli_contract: dict, help_text: str) -> str:
+    """Render ``docs/api/cli-v1.md`` from the parsed CLI contract and help output."""
     lines = [
         "# CLI Reference & Exit Code Contract (`sv++` — Frozen v1)",
         "",
@@ -258,23 +356,26 @@ def render_cli_doc(cli_contract: dict, help_text: str) -> str:
     ]
     for code, meaning in cli_contract["exit_codes"].items():
         lines.append(f"| `{code}` | {meaning} |")
-    lines.extend([
-        "",
-        "## Frozen Subcommands",
-        "",
-        ", ".join(f"`{s}`" for s in cli_contract["subcommands"]),
-        "",
-        "## Full `sv++ --help` Output",
-        "",
-        "```text",
-        help_text.rstrip(),
-        "```",
-        "",
-    ])
+    lines.extend(
+        [
+            "",
+            "## Frozen Subcommands",
+            "",
+            ", ".join(f"`{s}`" for s in cli_contract["subcommands"]),
+            "",
+            "## Full `sv++ --help` Output",
+            "",
+            "```text",
+            help_text.rstrip(),
+            "```",
+            "",
+        ]
+    )
     return "\n".join(lines)
 
 
 def render_schemas_doc(schemas: list[Path]) -> str:
+    """Render ``docs/api/schemas-v1.md`` from frozen JSON Schema files."""
     lines = [
         "# Frozen JSON Wire Schemas (`svpp.*/1`)",
         "",
@@ -294,10 +395,19 @@ def render_schemas_doc(schemas: list[Path]) -> str:
 
 
 def main() -> int:
+    """CLI entry point for generating or checking ``docs/api/*.md``."""
     ap = argparse.ArgumentParser(description="Generate sv++ v1 API docs and freeze lockfiles")
     ap.add_argument("--bin", default=str(ROOT / "out/build/release/apps/svpp/svpp"))
-    ap.add_argument("--update-lock", action="store_true", help="Write/update v1 lockfiles under schemas/")
-    ap.add_argument("--check", action="store_true", help="Verify docs/api/*.md are up to date without writing")
+    ap.add_argument(
+        "--update-lock",
+        action="store_true",
+        help="Write/update v1 lockfiles under schemas/",
+    )
+    ap.add_argument(
+        "--check",
+        action="store_true",
+        help="Verify docs/api/*.md are up to date without writing",
+    )
     args = ap.parse_args()
 
     svpp_bin = Path(args.bin)

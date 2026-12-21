@@ -1,3 +1,19 @@
+// =============================================================================
+// libs/svpp_lp/src/lp_iso_ret.cpp — Isolation Clamping & Retention Evaluation
+// =============================================================================
+//
+// Evaluates IEEE 1801 isolation strategies (`EvaluateIsolations`) and retention
+// strategies (`EvaluateRetentions`) during post-delta convergence:
+//   * Isolation clamps (`0`, `1`, `z`, `latch`, `any`) apply via
+//     `StateBuffer::Force`/`Release` so the driven value plane remains intact.
+//   * Retention checks supply brownout/drop, `retention_condition`, automatic
+//     `use_retention_as_primary` save/restore, edge-triggered save/restore,
+//     simultaneous save+restore hazards, and restore-without-save hazards.
+// =============================================================================
+
+/// @file lp_iso_ret.cpp
+/// @brief Runtime isolation clamp and retention save/restore/hazard evaluation.
+
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -258,7 +274,7 @@ void SvppLpEngine::EvaluateRetentions(
       std::vector<std::string> paths;
       for (size_t idx : br.bound_sig_indices) {
         BoundSignal& bs = bound_signals_[idx];
-        const uint64_t s = options_.seed ^ Fnv1a64(bs.hier_path) ^ salt;
+        const uint64_t s = options_.seed ^ base::Fnv1a64(bs.hier_path) ^ salt;
         if (bs.retained_shadow != nullptr) {
           *bs.retained_shadow = ComputeCorruptValue(*bs.retained_shadow, bs.width, bs.is_signed,
                                                     bs.four_state, options_.corrupt_policy, s);

@@ -1,16 +1,8 @@
-// =============================================================================
-// lower_sva_control.cpp — IEEE 1800-2023 §20.11 Assertion Control & §16.17 Expect
-// =============================================================================
-//
-// Lowers:
-//   - `$asserton`, `$assertoff`, `$assertkill`, `$assertpasson`, `$assertpassoff`,
-//     `$assertfailon`, `$assertfailoff`, `$assertnonvacuouson`, `$assertvacuousoff`,
-//     and `$assertcontrol(ctrl, atype, dtype, levels, scope_or_assert_list...)`
-//     (both parenthesized and paren-less forms, with omitted/empty middle args)
-//   - Procedural blocking `expect (property_spec) [pass_stmt] [else fail_stmt]`
-//     sentinel lowered into `ir::ExpectIrStmt` + `SimConcurrentAssert(is_expect=true)`
-// =============================================================================
-
+/**
+ * @file lower_sva_control.cpp
+ * @brief Immediate/deferred assertion control tasks (`$asserton`/`$assertoff`/`$assertkill`),
+ * `expect`, and sampled-value clocks.
+ */
 #include <fmt/format.h>
 
 #include <algorithm>

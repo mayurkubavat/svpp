@@ -1,7 +1,8 @@
-// =============================================================================
-// upf_builtin_pkg.cpp — Built-In IEEE 1801 §7.4 `package UPF;` Injector
-// =============================================================================
-
+/**
+ * @file upf_builtin_pkg.cpp
+ * @brief Built-in `UPF` SystemVerilog package source text injection for IEEE 1801 power-aware
+ * simulation.
+ */
 #include "upf_builtin_pkg.hpp"
 
 #include <algorithm>

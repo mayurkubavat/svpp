@@ -2,8 +2,7 @@
 // apps/svpp-studio/src/testing/studioAutomationBus.ts
 // Typed Studio Command Bus & Inspection Handle (`window.__SVPP_STUDIO__`)
 // =============================================================================
-// Implements the Arrange-Act-Assert automation boundary recommended in the
-// SV++ Studio Verification Architecture blueprint:
+// Implements the Arrange-Act-Assert automation boundary for SV++ verification:
 // - Arrange via typed `dispatch(cmd, params)` commands (no brittle setup clicks)
 // - Act via real pointer/keyboard events in CDP / Playwright / Vitest
 // - Assert via `getState()`, `getDockviewSnapshot()`, and `getCanvasAudit()`
@@ -19,6 +18,7 @@ import {
   resetGlobalCanvasAudit,
 } from "../waveform/validatingCanvasProxy";
 
+/** Dimensions and active status of a single mounted Dockview panel. */
 export interface DockviewPanelMetrics {
   id: string;
   title: string;
@@ -27,6 +27,7 @@ export interface DockviewPanelMetrics {
   isActive: boolean;
 }
 
+/** Structural snapshot of the live Dockview workspace grid. */
 export interface DockviewSnapshot {
   mounted: boolean;
   panelCount: number;
@@ -35,6 +36,7 @@ export interface DockviewSnapshot {
   serializedValid: boolean;
 }
 
+/** Serializable workbench state snapshot exposed to automated test harnesses. */
 export interface StudioStateSnapshot {
   theme: ThemeId;
   layoutPreset: LayoutPreset;
@@ -83,6 +85,7 @@ export interface StudioStateSnapshot {
   canvasAudit: CanvasAuditStats;
 }
 
+/** Global automation handle mounted on `window.__SVPP_STUDIO__`. */
 export interface StudioAutomationHandle {
   version: "1.0";
   getState: () => StudioStateSnapshot;
@@ -96,10 +99,12 @@ let activeDockApi: DockviewApi | null = null;
 let paneVisGetter: () => PaneVisibility = () => ({ left: true, bottom: true, right: false });
 let paneVisSetter: (updater: (prev: PaneVisibility) => PaneVisibility) => void = () => {};
 
+/** Registers the mounted Dockview API instance with the automation bus. */
 export function registerDockviewApiForAutomation(api: DockviewApi | null): void {
   activeDockApi = api;
 }
 
+/** Registers pane-visibility getter/setter callbacks with the automation bus. */
 export function registerPaneVisibilityForAutomation(
   getter: () => PaneVisibility,
   setter: (updater: (prev: PaneVisibility) => PaneVisibility) => void,
@@ -108,6 +113,7 @@ export function registerPaneVisibilityForAutomation(
   paneVisSetter = setter;
 }
 
+/** Captures a structural snapshot of all currently mounted Dockview panels and groups. */
 export function getDockviewSnapshot(): DockviewSnapshot {
   const api = activeDockApi;
   if (!api) {
@@ -136,6 +142,7 @@ export function getDockviewSnapshot(): DockviewSnapshot {
   };
 }
 
+/** Captures a flattened snapshot of store state, pane visibility, and Canvas2D audit stats. */
 export function getStudioStateSnapshot(): StudioStateSnapshot {
   const s = useStudioStore.getState();
   return {
@@ -184,6 +191,7 @@ export function getStudioStateSnapshot(): StudioStateSnapshot {
   };
 }
 
+/** Executes a typed workbench command through the automation bus for E2E/unit test setup. */
 export async function dispatchStudioCommand(
   command: string,
   params: Record<string, unknown> = {},
@@ -300,6 +308,7 @@ export async function dispatchStudioCommand(
   }
 }
 
+/** Installs the `window.__SVPP_STUDIO__` inspection and command handle. */
 export function installStudioAutomationBus(): StudioAutomationHandle {
   const handle: StudioAutomationHandle = {
     version: "1.0",

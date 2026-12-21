@@ -1,3 +1,22 @@
+// =============================================================================
+// crave_canonical.cpp — Deterministic Z3 Partition Model Canonicalization
+// =============================================================================
+//
+// Architectural invariants:
+//   * Z3 returns a fixed minimal model dependent on internal symbol hashes; this
+//     pass re-solves each non-`dist` partition incrementally by binary-splitting
+//     64-bit MSB-to-LSB bit slices towards a deterministic `active_rng` target.
+//   * `randc` and `solve-before` variables are pinned to their `VariableGenerator`
+//     assignments so cyclic permutations and solve-ordering distributions remain
+//     exact.
+//   * Truly unconstrained single-variable partitions (containing only `__var_*`)
+//     take an O(1) fast path drawing directly from `DrawRandomLogic4()`.
+//   * Bit decoding and PRNG draws delegate to shared helpers in `crave_expr.cpp`.
+// =============================================================================
+
+/// @file crave_canonical.cpp
+/// @brief Deterministic seed-driven Z3 partition canonicalization via incremental bit-splitting.
+
 #include <algorithm>
 #include <crave/backend/FactoryMetaSMT.hpp>
 #include <crave/backend/VariableGenerator.hpp>
@@ -5,9 +24,7 @@
 #include <crave/ir/Node.hpp>
 #include <crave/ir/visitor/FixWidthVisitor.hpp>
 #include <cstdint>
-#include <map>
 #include <random>
-#include <set>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -20,47 +37,8 @@ namespace svpp::crave_adapter::detail {
 
 namespace {
 
-/// Decodes MSB-first CRAVE bitstring into `Logic4`, filling don't-care `'X'` bits from `fallback`.
-Logic4 DecodeBitsWithFallback(const std::string& bits, uint32_t width, bool is_signed,
-                              const Logic4& fallback) {
-  Logic4 out = Logic4::Zero(width, is_signed);
-  if (bits.empty()) {
-    return fallback;
-  }
-  const size_t n = bits.size();
-  const Bit4 sign_fill = (is_signed && bits[0] == '1') ? Bit4::kOne : Bit4::kZero;
-  for (uint32_t b = 0; b < width; ++b) {
-    if (b < n) {
-      const char ch = bits[n - 1u - b];
-      if (ch == '1') {
-        out.SetBit(b, Bit4::kOne);
-      } else if (ch == '0') {
-        out.SetBit(b, Bit4::kZero);
-      } else {
-        out.SetBit(b, fallback.Bit(b));
-      }
-    } else {
-      out.SetBit(b, sign_fill);
-    }
-  }
-  return out;
-}
-
-/// Draws a deterministic `width`-bit random `Logic4` from `rng`.
-Logic4 DrawRandomLogic4(uint32_t width, bool is_signed, std::mt19937& rng) {
-  Logic4 out = Logic4::Zero(width, is_signed);
-  uint32_t word = 0u;
-  for (uint32_t b = 0; b < width; ++b) {
-    if ((b & 31u) == 0u) {
-      word = rng();
-    }
-    out.SetBit(b, (((word >> (b & 31u)) & 1u) != 0u) ? Bit4::kOne : Bit4::kZero);
-  }
-  return out;
-}
-
-/// Extracts bits `[lo..hi]` (width `<= 64`) of `v` into an unsigned `uint64_t`.
-uint64_t ExtractSliceU64(const Logic4& v, uint32_t lo, uint32_t hi) noexcept {
+/// @brief Extracts bits `[lo..hi]` (width `<= 64`) of `v` into an unsigned `uint64_t`.
+[[nodiscard]] uint64_t ExtractSliceU64(const Logic4& v, uint32_t lo, uint32_t hi) noexcept {
   uint64_t acc = 0u;
   for (uint32_t b = lo; b <= hi; ++b) {
     if (v.Bit(b) == Bit4::kOne) {
@@ -70,9 +48,9 @@ uint64_t ExtractSliceU64(const Logic4& v, uint32_t lo, uint32_t hi) noexcept {
   return acc;
 }
 
-/// Builds a CRAVE node for `v[hi:lo] == val` (or `!= val`), width-fixed for `metaSMTVisitor`.
-crave::NodePtr MakeSliceCompare(const VarInfo& vi, uint32_t lo, uint32_t hi, uint64_t val,
-                                bool is_eq) {
+/// @brief Builds a width-fixed CRAVE node for `v[hi:lo] == val` (or `!= val`).
+[[nodiscard]] crave::NodePtr MakeSliceCompare(const VarInfo& vi, uint32_t lo, uint32_t hi,
+                                              uint64_t val, bool is_eq) {
   const uint32_t slice_w = hi - lo + 1u;
   const bool full_var = (lo == 0u && hi + 1u == vi.width);
   crave::NodePtr lhs = full_var ? vi.node
@@ -86,7 +64,7 @@ crave::NodePtr MakeSliceCompare(const VarInfo& vi, uint32_t lo, uint32_t hi, uin
   return crave::NodePtr(fwv.fixWidth(*cmp));
 }
 
-/// Pins every bit of `vi` in `[lo..hi]` (width `<= 64`) deterministically towards `target`.
+/// @brief Pins every bit of `vi` in `[lo..hi]` (width `<= 64`) deterministically towards `target`.
 /// Invariant: `cur_model` is always a valid model of all assertions committed to `solver`.
 void FixSliceRange(crave::metaSMTVisitor& solver, const VarInfo& vi, const Logic4& target,
                    Logic4& cur_model, bool& model_valid, uint32_t lo, uint32_t hi) {
@@ -116,14 +94,14 @@ void FixSliceRange(crave::metaSMTVisitor& solver, const VarInfo& vi, const Logic
   }
   model_valid = false;
 
-  // Single bit failed to match `target` -> opposite bit (`cur_model[lo]`) is uniquely forced!
+  // Single bit failed to match `target` -> opposite bit (`cur_model[lo]`) is uniquely forced.
   if (lo == hi) {
     crave::NodePtr eq_cur = MakeSliceCompare(vi, lo, hi, cur_u, /*is_eq=*/true);
     solver.makeAssertion(*eq_cur);
     return;
   }
 
-  // Fast skip: if the entire slice is uniquely forced to `cur_u`, commit it in 1 check!
+  // Fast skip: if the entire slice is uniquely forced to `cur_u`, commit it in 1 check.
   crave::NodePtr neq_cur = MakeSliceCompare(vi, lo, hi, cur_u, /*is_eq=*/false);
   solver.makeAssumption(*neq_cur);
   if (!solver.solve(/*ignoreSofts=*/true)) {
@@ -140,6 +118,7 @@ void FixSliceRange(crave::metaSMTVisitor& solver, const VarInfo& vi, const Logic
   FixSliceRange(solver, vi, target, cur_model, model_valid, lo, mid - 1u);
 }
 
+/// @brief Re-solves one Z3 partition with pinned `randc`/ordered vars and randomized free vars.
 void CanonicalizeOnePartition(const crave::ConstraintPartition& cp,
                               const std::unordered_set<std::string>& inactive_softs,
                               const std::vector<VarInfo>& pinned_vars,

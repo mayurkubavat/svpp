@@ -1,7 +1,12 @@
+/// @file cli_evidence.cpp
+/// @brief Evidence-seam subcommands (`inspect`, `cone`, `x-origin`, `wave-window`, `diff-traces`),
+///        local Ollama diagnosis (`diagnose`), and UCIS coverage tools (`cov-merge`, `cov-report`)
+///        (`apps/svpp`).
+
 #include <fmt/format.h>
 #include <yyjson.h>
 
-#include <cstdlib>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -40,23 +45,83 @@ int HandleEvidenceSubcommand(std::string_view subcmd, int argc, char** argv) {
       continue;
     }
     const std::string_view arg(argv[i]);
-    if ((arg == "--time" || arg == "-t") && i + 1 < argc) {
-      query_time = std::strtoull(argv[++i], nullptr, 10);
-    } else if ((arg == "--signal" || arg == "-s") && i + 1 < argc) {
+    auto need_val = [&]() -> bool {
+      if (i + 1 >= argc) {
+        fmt::print(stderr, "error: missing argument for option '{}'\n", arg);
+        return false;
+      }
+      return true;
+    };
+    if (arg == "--time" || arg == "-t") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      auto v = ParseCliU64(arg, argv[++i]);
+      if (!v.has_value()) {
+        fmt::print(stderr, "{}\n", v.error().Format());
+        return static_cast<int>(v.error().CliExitCode());
+      }
+      query_time = *v;
+    } else if (arg == "--signal" || arg == "-s") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       signal_path = argv[++i];
-    } else if ((arg == "--query" || arg == "-q") && i + 1 < argc) {
+    } else if (arg == "--query" || arg == "-q") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       glob_query = argv[++i];
-    } else if (arg == "--start" && i + 1 < argc) {
-      t_start = std::strtoull(argv[++i], nullptr, 10);
-    } else if (arg == "--end" && i + 1 < argc) {
-      t_end = std::strtoull(argv[++i], nullptr, 10);
-    } else if (arg == "--max-depth" && i + 1 < argc) {
-      max_depth = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
-    } else if ((arg == "--max-signals" || arg == "--max-transitions" || arg == "--max-diffs") &&
-               i + 1 < argc) {
-      max_items = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
-    } else if (arg == "--budget" && i + 1 < argc) {
-      budget_bytes = static_cast<size_t>(std::strtoull(argv[++i], nullptr, 10));
+    } else if (arg == "--start") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      auto v = ParseCliU64(arg, argv[++i]);
+      if (!v.has_value()) {
+        fmt::print(stderr, "{}\n", v.error().Format());
+        return static_cast<int>(v.error().CliExitCode());
+      }
+      t_start = *v;
+    } else if (arg == "--end") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      auto v = ParseCliU64(arg, argv[++i]);
+      if (!v.has_value()) {
+        fmt::print(stderr, "{}\n", v.error().Format());
+        return static_cast<int>(v.error().CliExitCode());
+      }
+      t_end = *v;
+    } else if (arg == "--max-depth") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      auto v = ParseCliU32(arg, argv[++i]);
+      if (!v.has_value()) {
+        fmt::print(stderr, "{}\n", v.error().Format());
+        return static_cast<int>(v.error().CliExitCode());
+      }
+      max_depth = *v;
+    } else if (arg == "--max-signals" || arg == "--max-transitions" || arg == "--max-diffs") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      auto v = ParseCliU64(arg, argv[++i]);
+      if (!v.has_value()) {
+        fmt::print(stderr, "{}\n", v.error().Format());
+        return static_cast<int>(v.error().CliExitCode());
+      }
+      max_items = static_cast<size_t>(*v);
+    } else if (arg == "--budget") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      auto v = ParseCliU64(arg, argv[++i]);
+      if (!v.has_value()) {
+        fmt::print(stderr, "{}\n", v.error().Format());
+        return static_cast<int>(v.error().CliExitCode());
+      }
+      budget_bytes = static_cast<size_t>(*v);
     } else if (arg == "--fail-on-diff") {
       fail_on_diff = true;
     } else if (!arg.empty() && arg[0] == '-') {
@@ -159,17 +224,52 @@ int HandleDiagnoseSubcommand(int argc, char** argv) {
       continue;
     }
     const std::string_view arg(argv[i]);
-    if ((arg == "--signal" || arg == "-s") && i + 1 < argc) {
+    auto need_val = [&]() -> bool {
+      if (i + 1 >= argc) {
+        fmt::print(stderr, "error: missing argument for option '{}'\n", arg);
+        return false;
+      }
+      return true;
+    };
+    if (arg == "--signal" || arg == "-s") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       signal_path = argv[++i];
-    } else if ((arg == "--time" || arg == "-t") && i + 1 < argc) {
-      query_time = std::strtoull(argv[++i], nullptr, 10);
-    } else if ((arg == "--question" || arg == "-q") && i + 1 < argc) {
+    } else if (arg == "--time" || arg == "-t") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      auto v = ParseCliU64(arg, argv[++i]);
+      if (!v.has_value()) {
+        fmt::print(stderr, "{}\n", v.error().Format());
+        return static_cast<int>(v.error().CliExitCode());
+      }
+      query_time = *v;
+    } else if (arg == "--question" || arg == "-q") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       question = argv[++i];
-    } else if (arg == "--ollama-host" && i + 1 < argc) {
+    } else if (arg == "--ollama-host") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       endpoint.host = argv[++i];
-    } else if (arg == "--ollama-port" && i + 1 < argc) {
-      endpoint.port = static_cast<uint16_t>(std::strtoul(argv[++i], nullptr, 10));
-    } else if (arg == "--model" && i + 1 < argc) {
+    } else if (arg == "--ollama-port") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      auto p = ParseCliU64(arg, argv[++i]);
+      if (!p.has_value() || *p == 0u || *p > std::numeric_limits<uint16_t>::max()) {
+        fmt::print(stderr, "error: invalid --ollama-port '{}' (expected 1..65535)\n", argv[i]);
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      endpoint.port = static_cast<uint16_t>(*p);
+    } else if (arg == "--model") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       router.fast_override = argv[++i];
       router.coder_override = router.fast_override;
     } else if (arg == "--require-ollama") {
@@ -239,9 +339,17 @@ int HandleCovMergeSubcommand(int argc, char** argv) {
   std::string exclude_path;
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg(argv[i]);
-    if ((arg == "-o" || arg == "--out") && i + 1 < argc) {
+    if (arg == "-o" || arg == "--out") {
+      if (i + 1 >= argc) {
+        fmt::print(stderr, "error: missing argument for option '{}'\n", arg);
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       output = argv[++i];
-    } else if (arg == "--exclude" && i + 1 < argc) {
+    } else if (arg == "--exclude") {
+      if (i + 1 >= argc) {
+        fmt::print(stderr, "error: missing argument for option '--exclude'\n");
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       exclude_path = argv[++i];
     } else if (!arg.empty() && arg[0] == '-') {
       fmt::print(stderr, "error: unknown option '{}' for 'sv++ cov-merge'\n", arg);
@@ -300,7 +408,11 @@ int HandleCovReportSubcommand(int argc, char** argv) {
       json_out = true;
     } else if (arg == "--rank") {
       rank_mode = true;
-    } else if (arg == "--exclude" && i + 1 < argc) {
+    } else if (arg == "--exclude") {
+      if (i + 1 >= argc) {
+        fmt::print(stderr, "error: missing argument for option '--exclude'\n");
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       exclude_path = argv[++i];
     } else if (!arg.empty() && arg[0] == '-') {
       fmt::print(stderr, "error: unknown option '{}' for 'sv++ cov-report'\n", arg);

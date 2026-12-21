@@ -1,12 +1,12 @@
 # sv++ (`svpp`)
 
-`sv++` is a C++23 simulator and desktop verification workbench for IEEE 1800-2023 SystemVerilog, UVM 1.2, IEEE 1666 SystemC 3.0 / TLM-2.0, and IEEE 1801 UPF 3.1. It runs locally on macOS and Linux with no license server, cloud dependency, or telemetry.
+`sv++` is a C++23 simulator and desktop verification workbench for IEEE 1800-2023 SystemVerilog, UVM 1.2 & UVM 2020, IEEE 1666 SystemC 3.0 / TLM-2.0, IEEE 1666.1 SystemC-AMS, and IEEE 1801 UPF 3.1. It runs locally on macOS, Linux, and Windows with no license server, cloud dependency, or telemetry.
 
-> **Release: `v1.10.0`** (C++23, `-std=c++23 -fno-exceptions -fno-rtti`), macOS (`SV++.app`, Mac App Store), Linux (`svpp` Snap on Ubuntu App Center, headless SSH `--web` mode), and Windows (MSIX / Edge WebView2).
+> **Release: `v1.12.0`** (C++23, `-std=c++23 -fno-exceptions -fno-rtti`), macOS (`SV++.app`, Mac App Store & Direct DMG), Linux (`svpp` Snap on Ubuntu App Center, headless SSH `--web` mode), and Windows (MSIX / Edge WebView2).
 
 ## Desktop Workbench Windows
 
-SV++ launches in the Graphite Mono Light theme with `svAgent` toggled off by default so hierarchy, waveforms, source, and schematics occupy the full screen:
+SV++ launches in the **Warm Archival Lab (`archival-lab-light`)** light theme by default — with Graphite Mono Light, Dark, and High-Contrast themes available as user-selectable presets — and keeps `svAgent` toggled off by default so hierarchy, waveforms, source, and schematics occupy the full window:
 
 - **`svTree`**: Collapsible design hierarchy tree and 3-column signals table (name, kind/width, live value at cursor `C1`), filter bar, and drag-to-waveform selection.
 - **`svWave`**: HiDPI 2D Canvas 4-state (`0/1/X/Z`) and analog waveform viewer with SystemVerilog timescale snapping, `C1`/`C2` cursors (`Δt` and frequency readout), markers, search, bus expansion, protocol decoders, SVA/UPF overlays, `svDiff` mismatch spans, and `.svppw` / `.gtkw` / `.svpp-session` interchange.
@@ -18,21 +18,22 @@ SV++ launches in the Graphite Mono Light theme with `svAgent` toggled off by def
 
 ## Architecture & Libraries
 
-Walkthroughs for each subsystem live in [`docs/internals/`](docs/internals/).
+Full system architecture lives in [`docs/architecture.md`](docs/architecture.md), subsystem walkthroughs live in [`docs/internals/`](docs/internals/00-base-and-memory-layout.md), and the frozen v1 API reference lives in [`docs/api/README.md`](docs/api/README.md).
 
 | Library / App | Path | Purpose |
 | --- | --- | --- |
+| **`svlang/c++`** | `sv::base`, `sv::syntax`, `sv::sema` | Shared IEEE 1800-2023 SystemVerilog lexer, preprocessor, parser, and semantic elaborator |
 | **`svpp_base`** | `libs/svpp_base/` | `Result<T>` (`std::expected`), `Arena`, planar 4-state `Logic4`, `StateBuffer`, 128B `PartitionWriteLog`, `yyjson` `UiState`, atomic `FileMailboxUiBridge` |
-| **`svpp_lang`** | `libs/svpp_lang/` | IEEE 1800-2023 `SourceManager`, `Lexer`, `Preprocessor`, modular Pratt `Parser`, `Elaborator` |
-| **`svpp_ir`** & **`svpp_frontend`** | `libs/svpp_ir/`, `libs/svpp_frontend/` | Dense-indexed `SimDesign` IR, connected-component `PartitionPlan`, AST-to-IR lowering |
-| **`svpp_sim`** | `libs/svpp_sim/` | Stratified IEEE 1800 §4.4 event kernel, Taskflow parallel wave execution, VCD/FST output, `HvlHeap`, `KernelSnapshot` |
-| **`svpp_wavedb`** & **`svpp_query`** | `libs/svpp_wavedb/`, `libs/svpp_query/` | Bounded `svpp.evidence/1` queries (`inspect_state`, `active_driver_cone`, `find_x_origin`, `query_wave_window`, `diff_traces`), 4-stage compactor, VCD/FST reader, `TraceIndex`, `RunWhatIf` |
-| **`svpp_mcp`** & **`svpp_ai`** | `libs/svpp_mcp/`, `libs/svpp_ai/` | 28-tool stdio JSON-RPC 2.0 `sv++ mcp` server and isolated loopback-only Ollama client (`127.0.0.1:11434`) |
-| **`svpp_sc`**, **`svpp_dpi`**, **`svpp_vpi`** | `libs/svpp_{sc,dpi,vpi}/` | In-process Accellera SystemC 3.0 / TLM-2.0 lockstep co-simulation, IEEE 1800 §35 DPI-C (`svdpi.h`), and §36–§38 VPI (`vpi_user.h`, `cocotb 2.1.0`) |
-| **`svpp_crave`**, **`svpp_fc4sc`**, **`svpp_lp`** | `libs/svpp_{crave,fc4sc,lp}/` | Optional leaf adapters (`-fexceptions -frtti`) for Accellera CRAVE (Z3/CUDD CRV), FC4SC (UCIS functional coverage), and `systemc-lp` (IEEE 1801 UPF 3.1) |
-| **`sv++` (`svpp`)** & **`svpp-studio`** | `apps/svpp/`, `apps/svpp-studio/` | CLI simulator (`sv++ design.sv`, `sv++ --upf chip.upf`, `sv++ mcp`, `sv++ -gui`) and native `WKWebView` / `WebKitGTK` / `--web` desktop host |
+| **`svpp_ir`** & **`svpp_frontend`** | `libs/svpp_ir/`, `libs/svpp_frontend/` | Dense-indexed `SimDesign` IR, `PartitionPlan`, `svlang/c++` AST/sema-to-IR lowering, GLS/SDF timing, IEEE 1735 IP protection, separate compilation |
+| **`svpp_sim`** | `libs/svpp_sim/` | Stratified IEEE 1800 §4.4 event kernel, Taskflow parallel wave execution, IR cache codegen, GLS/SDF timing, X-prop (`tmerge`/`xmerge`), code coverage & UCIS, checkpoints, `HvlHeap`, UVM 1.2 & 2020 runtime (`share/uvm`, `share/uvm2020`) |
+| **`svpp_wavedb`** & **`svpp_query`** | `libs/svpp_wavedb/`, `libs/svpp_query/` | Bounded `svpp.evidence/1` queries (`inspect_state`, `active_driver_cone`, `find_x_origin`, `query_wave_window`, `diff_traces`), 4-stage compactor, VCD/FST reader & writer, `TraceIndex`, `RunWhatIf` |
+| **`svpp_mcp`** & **`svpp_ai`** | `libs/svpp_mcp/`, `libs/svpp_ai/` | 34-tool stdio JSON-RPC 2.0 `sv++ mcp` server and isolated loopback-only Ollama client (`127.0.0.1:11434`) |
+| **`svpp_sc`**, **`svpp_dpi`**, **`svpp_vpi`** | `libs/svpp_{sc,dpi,vpi}/` | In-process Accellera SystemC 3.0 / TLM-2.0 lockstep co-simulation, IEEE 1800 §35 DPI-C (`svdpi.h`), and §36–§38 VPI (`vpi_user.h`, `cocotb`) |
+| **`svpp_sdk`** | `libs/svpp_sdk/` | Frozen v1 PIMPL-isolated C++23 embedder SDK (`svpp::v1::Session`, `libs/svpp_sdk/include/svpp/sdk.hpp`) |
+| **`svpp_crave`**, **`svpp_fc4sc`**, **`svpp_lp`**, **`svpp_ams`** | `libs/svpp_{crave,fc4sc,lp,ams}/` | Optional leaf adapters (`-fexceptions -frtti`) for Accellera CRAVE (CRV), FC4SC (UCIS functional coverage), `systemc-lp` (IEEE 1801 UPF 3.1), and SystemC-AMS (IEEE 1666.1, `share/uvm-ms`, `share/vams`) |
+| **`sv++` (`svpp`)** & workbench host | `apps/svpp/`, `apps/svpp-studio/` | CLI simulator (`sv++ design.sv`, `sv++ --upf chip.upf`, `sv++ mcp`, `sv++ -gui`) and native `WKWebView` / `WebKitGTK` / `WebView2` / `--web` desktop host |
 
-## Quick Start (macOS & Linux)
+## Quick Start (macOS, Linux & Windows)
 
 ```bash
 # Configure, build, and test Debug preset
@@ -47,7 +48,7 @@ cmake --build --preset release
 # Run headless CLI simulation
 ./out/build/release/apps/svpp/sv++ design.sv --backend parallel --threads 4 --vcd wave.vcd --json
 
-# Run 28-tool stdio MCP server
+# Run 34-tool stdio MCP server
 ./out/build/release/apps/svpp/sv++ mcp
 
 # Launch SV++ desktop app (or headless SSH --web mode)
@@ -58,7 +59,7 @@ cmake --build --preset release
 ./scripts/gate.sh
 ```
 
-Release and store packaging instructions for macOS (App Store Connect) and Linux (Ubuntu App Center / Snap Store) are in [`docs/release-playbook.md`](docs/release-playbook.md).
+Release and store packaging instructions for macOS (App Store Connect), Linux (Ubuntu App Center / Snap Store), and Windows (MSIX) are in [`docs/release-playbook.md`](docs/release-playbook.md).
 
 ## License
 

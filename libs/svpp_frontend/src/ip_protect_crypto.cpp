@@ -1,7 +1,7 @@
-// =============================================================================
-// libs/svpp_frontend/src/ip_protect_crypto.cpp — Compact FIPS-197 AES-128-CBC + Base64
-// =============================================================================
-
+/**
+ * @file ip_protect_crypto.cpp
+ * @brief IEEE 1735-2014 Base64, AES-128/256-CBC, and RSA-OAEP/PKCS1v15 decryption primitives.
+ */
 #include "ip_protect_crypto.hpp"
 
 #include <algorithm>

@@ -1,7 +1,8 @@
-// =============================================================================
-// lower_modport_ifarray.cpp — Lowering for §25 Modports, Interface Arrays & Param VIFs
-// =============================================================================
-
+/**
+ * @file lower_modport_ifarray.cpp
+ * @brief Interface port binding, `modport` access direction validation, instance arrays, and
+ * virtual interface checks.
+ */
 #include <fmt/format.h>
 
 #include <optional>

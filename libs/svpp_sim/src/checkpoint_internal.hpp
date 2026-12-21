@@ -1,10 +1,32 @@
 // =============================================================================
 // svpp_sim/src/checkpoint_internal.hpp — Private Binary Codec & Stmt/Expr Table
 // =============================================================================
+//
+// HOW THIS MODULE WORKS
+// ---------------------
+// Internal framing and binary codec shared across `checkpoint.cpp`,
+// `checkpoint_load.cpp`, `checkpoint_hvl.cpp`, and `checkpoint_ext.cpp`:
+//   1. `StmtPointerTable`: deterministic preorder index over all `IrStmt`,
+//      out-lvalue vectors, and `iff` expressions in `SimDesign`, allowing
+//      process `ExecFrame` pointers and waiters to serialize as stable 32-bit
+//      IDs across restart runs.
+//   2. `BinWriter` / `BinReader`: little-endian, exception-free binary codec
+//      for scalars, strings, byte blobs, 4-state `Logic4` planes, and
+//      `HvlValue` tagged variants. `BinReader::NeedElements` performs
+//      overflow-free bounds validation prior to any container allocation.
+//   3. Cross-TU helpers (`ComputeDesignFingerprint`, `ReadAndVerifyCheckpointFile`,
+//      `WriteHvlHeapSection`, `ReadHvlHeapSection`) keeping each translation
+//      unit focused and bounded.
+// =============================================================================
+
+/// @file checkpoint_internal.hpp
+/// @brief Private checkpoint binary codec, deterministic IR pointer table, and
+///        cross-TU framing/HVL serialization declarations for `svpp_sim`.
 
 #pragma once
 
 #include <cstdint>
+#include <filesystem>
 #include <span>
 #include <string>
 #include <string_view>
@@ -13,6 +35,7 @@
 #include <vector>
 
 #include "kernel_internal.hpp"
+#include "svpp/sim/checkpoint.hpp"
 
 namespace svpp::sim::ckpt_detail {
 
@@ -214,6 +237,14 @@ struct BinReader {
   size_t pos = 0;
 
   [[nodiscard]] bool Need(size_t n) const noexcept { return n <= buf.size() - pos; }
+  /// Overflow-free pre-allocation check ensuring at least `count * min_bytes_per_elem`
+  /// unread bytes remain in `buf` before resizing a target container.
+  [[nodiscard]] bool NeedElements(size_t count, size_t min_bytes_per_elem) const noexcept {
+    if (min_bytes_per_elem == 0u) {
+      return true;
+    }
+    return count <= (buf.size() - pos) / min_bytes_per_elem;
+  }
   bool U8(uint8_t& out) noexcept {
     if (!Need(1u)) {
       return false;
@@ -283,7 +314,8 @@ struct BinReader {
     if (!U32(width) || !Bool(is_signed) || !U32(nwords)) {
       return false;
     }
-    if (width == 0u || width > 1'048'576u || nwords != WordCount(width)) {
+    if (width == 0u || width > 1'048'576u || nwords != WordCount(width) ||
+        !NeedElements(nwords, 8u)) {
       return false;
     }
     std::vector<uint32_t> vw(nwords);
@@ -322,6 +354,15 @@ struct BinReader {
     return true;
   }
 };
+
+struct RawCheckpointFile {
+  CheckpointMetadata meta;
+  std::vector<uint8_t> payload;
+};
+
+[[nodiscard]] uint64_t ComputeDesignFingerprint(const ir::SimDesign& design) noexcept;
+[[nodiscard]] Result<RawCheckpointFile> ReadAndVerifyCheckpointFile(
+    const std::filesystem::path& path);
 
 void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap);
 [[nodiscard]] Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap);

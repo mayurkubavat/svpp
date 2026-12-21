@@ -1,7 +1,7 @@
 # Silicon Suite — Unified D3 Branding System
 
 All four sibling Silicon verification tools share the **D3 Die Keyline** visual language:
-pure-white macOS Big Sur/Sequoia squircle (`rx=188` on a `1024×1024` canvas), subtle graphite inner die keyline (`#1D1D1F` @ 11% opacity), and a centered heavy `#1D1D1F` typographic base paired with each tool's signature Silicon accent color.
+a white macOS Big Sur/Sequoia squircle (`rx=188` on a `1024×1024` canvas), subtle graphite inner die keyline (`#1D1D1F` @ 11% opacity), and a centered heavy `#1D1D1F` typographic base paired with each tool's signature Silicon accent color.
 
 | Tool | Glyph | Role | Accent Name | Hex | Master SVG | Compact SVG |
 |---|---|---|---|---|---|---|

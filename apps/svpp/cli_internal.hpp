@@ -1,5 +1,13 @@
-// Shared CLI contracts. ParsedInputs feeds compilation and simulation.
-// ClassifyRun supplies run, stats, batch and JUnit verdicts from the same result.
+/// @file cli_internal.hpp
+/// @brief Shared internal CLI data contracts, argument parsing helpers, JSON formatters,
+///        simulation session bootstrap, and subcommand entry points (`apps/svpp`).
+///
+/// Architectural invariants:
+///   - `ParsedInputs` feeds compilation and simulation uniformly across all subcommands.
+///   - `ClassifyRun` supplies `run`, `stats`, `batch`, and JUnit verdicts from one source of truth.
+///   - `CliSimSession` declares all hooks, recorders, and leaf engines BEFORE `kernel` so
+///     `kernel` is always detached and destroyed first.
+
 #pragma once
 
 #include <yyjson.h>
@@ -16,10 +24,15 @@
 #include "runtime_limits.hpp"
 #include "svpp/base/diagnostic.hpp"
 #include "svpp/base/error.hpp"
+#include "svpp/dpi/dpi.hpp"
 #include "svpp/frontend/lower.hpp"
 #include "svpp/ir/design.hpp"
+#include "svpp/sim/code_coverage.hpp"
+#include "svpp/sim/cov_port.hpp"
+#include "svpp/sim/crv_port.hpp"
 #include "svpp/sim/kernel.hpp"
 #include "svpp/sim/lp_port.hpp"
+#include "svpp/wavedb/fst.hpp"
 #include "svpp/wavedb/wavedb.hpp"
 
 namespace svpp::cli {
@@ -56,9 +69,51 @@ struct RecordedSim {
   svpp::sim::RunResult run_result;
 };
 
+/// Configuration for `BootstrapCliSimSession`.
+struct CliSimBootstrapOptions {
+  bool sim_only = false;
+  uint32_t crv_seed = 1u;
+  std::string solver_name = "z3";
+  bool enable_code_cov = false;
+  std::optional<std::filesystem::path> restart_ckpt_path;
+  std::optional<std::filesystem::path> fst_path;
+  svpp::wavedb::FstDumpFilter fst_filter;
+  bool attach_fst_recorder = true;
+};
+
+/// Owns a simulation `Kernel` together with its engines, DPI runtime, and FST recorder
+/// in strict safe-teardown order (`kernel` is ALWAYS destroyed before its hooks/engines).
+struct CliSimSession {
+  // Declared BEFORE `kernel` so reverse-order destruction tears down `kernel` first.
+  std::unique_ptr<svpp::sim::PowerIntentEngine> lp_engine;
+  std::unique_ptr<svpp::sim::ConstraintSolver> crv_solver;
+  std::unique_ptr<svpp::sim::CoverageCollector> cov_collector;
+  std::unique_ptr<svpp::sim::CodeCoverageCollector> code_cov;
+  svpp::dpi::DpiRuntime dpi;
+  svpp::wavedb::FstWriter fst_writer;
+  std::unique_ptr<svpp::wavedb::FstRecorder> fst_rec;
+  std::unique_ptr<svpp::sim::Kernel> kernel;
+
+  CliSimSession() = default;
+  ~CliSimSession();
+
+  CliSimSession(const CliSimSession&) = delete;
+  CliSimSession& operator=(const CliSimSession&) = delete;
+};
+
+svpp::Status BootstrapCliSimSession(svpp::ir::SimDesign& design, const ParsedInputs& in,
+                                    const svpp::sim::RunOptions& run_opts,
+                                    const CliSimBootstrapOptions& bopts, CliSimSession& out);
+
+svpp::Result<svpp::sim::RunResult> RunWithOptionalVpi(
+    svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel,
+    const std::vector<std::filesystem::path>& vpi_libs, int argc, char** argv,
+    std::string& vpi_log_out);
+
 void PrintBriefUsage();
 void PrintHelp();
 std::string WriteMut(yyjson_mut_doc* doc);
+
 // The run verdict is independent of command success and of how the kernel stopped.
 enum class RunVerdict : uint8_t { kPass, kFail, kIncomplete };
 
@@ -79,6 +134,13 @@ std::string FormatStatsJson(const svpp::ir::SimDesign& design, const svpp::sim::
                             std::string_view backend_name, const RunOutcome& outcome);
 std::string FormatErrorJson(const svpp::Error& err);
 void ParseKeyValue(std::string_view kv, std::unordered_map<std::string, std::string>& out);
+
+/// Strictly parses an unsigned 64-bit decimal integer (rejecting empty, trailing garbage, or
+/// overflow).
+[[nodiscard]] svpp::Result<uint64_t> ParseCliU64(std::string_view flag, std::string_view raw);
+
+/// Strictly parses an unsigned 32-bit decimal integer.
+[[nodiscard]] svpp::Result<uint32_t> ParseCliU32(std::string_view flag, std::string_view raw);
 
 svpp::Result<std::unique_ptr<svpp::sim::PowerIntentEngine>> MakePowerEngineIfConfigured(
     const ParsedInputs& in);

@@ -8,6 +8,10 @@ import { useListKeyboardNav } from "../hooks/useListKeyboardNav";
 import { RefreshIcon } from "./Icons";
 import type { DiagnosticsReportPayload } from "../types";
 
+/**
+ * Compiler & elaboration diagnostics panel (`svDiag`) with severity filtering,
+ * source code caret snippets, and click-to-jump navigation to `svSource`.
+ */
 export function DiagnosticsPanel({
   report,
   onRefresh,

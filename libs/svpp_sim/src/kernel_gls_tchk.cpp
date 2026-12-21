@@ -2,11 +2,16 @@
 // kernel_gls_tchk.cpp — IEEE 1800-2023 §31 System Timing Check Evaluators
 // =============================================================================
 
+/// @file kernel_gls_tchk.cpp
+/// @brief IEEE 1800-2023 §31 system timing check evaluators (`$setup`, `$hold`, `$setuphold`,
+/// `$recovery`, `$removal`, `$width`, `$period`, `$skew`).
+
 #include <fmt/format.h>
 
 #include <cmath>
 #include <string>
 
+#include "kernel_ops_internal.hpp"
 #include "svpp/sim/gls_timing.hpp"
 
 namespace svpp::sim {
@@ -14,10 +19,7 @@ namespace svpp::sim {
 namespace {
 
 [[nodiscard]] int64_t RoundToTicks(double v) noexcept {
-  if (!std::isfinite(v)) {
-    return 0;
-  }
-  return static_cast<int64_t>(std::llround(v));
+  return detail::SafeDoubleToI64(v);
 }
 
 }  // namespace

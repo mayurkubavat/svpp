@@ -3,6 +3,7 @@
 
 import { backend, isTauriRuntime } from "../backend";
 import type { ForceActionResponse } from "../types";
+import { downloadBlobFile } from "../utils/download";
 import {
   normalizeWcpColor,
   parseGtkw,
@@ -46,6 +47,14 @@ type PanelsAndSessionKeys =
   | "exportSession"
   | "importSession";
 
+/**
+ * Creates the verification-panels, live debug controls, rewind, UVM, patch
+ * verification, and `.gtkw`/`.svpp-session` interchange slice for {@link useStudioStore}.
+ *
+ * @param set - Zustand state setter.
+ * @param get - Zustand state getter.
+ * @returns Slice actions merged into `StudioStore`.
+ */
 export function createPanelsAndSessionSlice(
   set: StoreSet,
   get: StoreGet,
@@ -358,7 +367,7 @@ export function createPanelsAndSessionSlice(
     async clearDiffOverlay() {
       try {
         const ov = await backend.clearDiffOverlay();
-        set({ diffOverlay: ov, statusMessage: "Cleared SimCompare diff overlay" });
+        set({ diffOverlay: ov, statusMessage: "Cleared svDiff overlay" });
       } catch (e) {
         set({ errorMessage: String(e) });
       }
@@ -443,7 +452,7 @@ export function createPanelsAndSessionSlice(
       if (download && isTauriRuntime()) {
         void backend
           .saveTextFile({
-            title: "Export GTKWave Layout",
+            title: "Export Waveform Layout (.gtkw)",
             defaultName: "waveform.gtkw",
             extensions: ["gtkw"],
             content: gtkw,
@@ -458,18 +467,8 @@ export function createPanelsAndSessionSlice(
           .catch((e) => set({ errorMessage: String(e) }));
         return gtkw;
       }
-      if (download && typeof window !== "undefined" && typeof Blob !== "undefined") {
-        try {
-          const blob = new Blob([gtkw], { type: "text/plain" });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = "waveform.gtkw";
-          a.click();
-          URL.revokeObjectURL(url);
-        } catch {
-          // jsdom fallback
-        }
+      if (download) {
+        downloadBlobFile(gtkw, "waveform.gtkw", "text/plain");
       }
       set({
         statusMessage: `Exported .gtkw (${s.workspace?.ui_state.watched_signals.length ?? 0} signals)`,
@@ -558,18 +557,8 @@ export function createPanelsAndSessionSlice(
           .catch((e) => set({ errorMessage: String(e) }));
         return json;
       }
-      if (download && typeof window !== "undefined" && typeof Blob !== "undefined") {
-        try {
-          const blob = new Blob([json], { type: "application/json" });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = "debug.svpp-session";
-          a.click();
-          URL.revokeObjectURL(url);
-        } catch {
-          // jsdom fallback
-        }
+      if (download) {
+        downloadBlobFile(json, "debug.svpp-session", "application/json");
       }
       set({
         statusMessage: `Exported canonical .svpp-session (${session.signals.length} signals, ${session.markers.length} markers)`,

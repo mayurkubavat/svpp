@@ -1,8 +1,18 @@
+/// @file sdk.cpp
+/// @brief PIMPL implementation of the frozen `svpp::v1` C++23 embedder SDK facade
+///        (`libs/svpp_sdk`).
+///
+/// Architectural invariants:
+///   - Keeps `svpp/sdk.hpp` completely free of internal `svpp/*` headers.
+///   - Handles moved-from `Session` (`impl_ == nullptr`) safely without dereferencing null.
+///   - Validates `RunOptions::xprop_mode` explicitly and JSON-escapes all error payloads.
+
 #include "svpp/sdk.hpp"
 
 #include <utility>
 
 #include "svpp/base/diagnostic.hpp"
+#include "svpp/base/text_util.hpp"
 #include "svpp/frontend/lower.hpp"
 #include "svpp/ir/design.hpp"
 #include "svpp/sim/kernel.hpp"
@@ -34,19 +44,28 @@ CompileSummary BuildCompileSummary(const frontend::CompileResult& res) {
   return sum;
 }
 
+CompileSummary MakeMovedFromCompileSummary() {
+  CompileSummary sum;
+  sum.ok = false;
+  sum.error_count = 1u;
+  sum.first_error = "cannot compile into a moved-from svpp::v1::Session";
+  sum.diagnostics_json = R"({"schema":"svpp.diagnostics/1","diagnostics":[]})";
+  return sum;
+}
+
 }  // namespace
 
 struct Session::Impl {
   std::optional<ir::SimDesign> design;
-  std::unique_ptr<sim::Kernel> kernel;
   std::unique_ptr<wavedb::WaveDb> wave_db;
+  std::unique_ptr<sim::Kernel> kernel;
 };
 
 ApiVersion GetApiVersion() {
   return ApiVersion{
       .major = kApiVersionMajor,
       .minor = kApiVersionMinor,
-      .product_version = "1.11.0",
+      .product_version = "1.12.0",
   };
 }
 
@@ -57,6 +76,9 @@ Session& Session::operator=(Session&&) noexcept = default;
 
 CompileSummary Session::CompileString(std::string virtual_path, std::string content,
                                       const CompileOptions& options) {
+  if (impl_ == nullptr) {
+    return MakeMovedFromCompileSummary();
+  }
   auto res = frontend::CompileStringWithDiagnostics(std::move(virtual_path), std::move(content),
                                                     ToFrontendOptions(options));
   CompileSummary sum = BuildCompileSummary(res);
@@ -72,6 +94,9 @@ CompileSummary Session::CompileString(std::string virtual_path, std::string cont
 
 CompileSummary Session::CompileFiles(const std::vector<std::filesystem::path>& files,
                                      const CompileOptions& options) {
+  if (impl_ == nullptr) {
+    return MakeMovedFromCompileSummary();
+  }
   auto res = frontend::CompileFilesWithDiagnostics(files, ToFrontendOptions(options));
   CompileSummary sum = BuildCompileSummary(res);
   impl_->kernel.reset();
@@ -105,6 +130,10 @@ RunSummary Session::Run(const RunOptions& options) {
   kopts.vcd_path = options.vcd_path;
   if (const auto xm = sim::ParseXPropMode(options.xprop_mode); xm.has_value()) {
     kopts.xprop.mode = *xm;
+  } else {
+    sum.error_message =
+        "invalid xprop_mode '" + options.xprop_mode + "' (expected off|tmerge|xmerge)";
+    return sum;
   }
   kopts.xprop.clock_edges = options.xprop_clock_edges;
   kopts.xprop.warn_two_state = options.xprop_warn_two_state;
@@ -112,6 +141,7 @@ RunSummary Session::Run(const RunOptions& options) {
   kopts.xprop.modules = options.xprop_modules;
   kopts.xprop.exclude = options.xprop_exclude;
 
+  impl_->kernel.reset();
   impl_->kernel = std::make_unique<sim::Kernel>(design, kopts);
 
   std::unique_ptr<wavedb::WaveDbRecorder> recorder;
@@ -225,11 +255,11 @@ std::string Session::DiffTraceFilesJson(const std::filesystem::path& lhs_path,
                                         std::string_view glob_pattern, size_t max_diffs) {
   auto lhs = wavedb::WaveDb::LoadAuto(lhs_path);
   if (!lhs.has_value()) {
-    return std::string(R"({"error":")") + lhs.error().Format() + R"("})";
+    return std::string(R"({"error":")") + svpp::base::EscapeJson(lhs.error().Format()) + R"("})";
   }
   auto rhs = wavedb::WaveDb::LoadAuto(rhs_path);
   if (!rhs.has_value()) {
-    return std::string(R"({"error":")") + rhs.error().Format() + R"("})";
+    return std::string(R"({"error":")") + svpp::base::EscapeJson(rhs.error().Format()) + R"("})";
   }
   return wavedb::WaveDb::DiffTraces(*lhs, *rhs, glob_pattern, max_diffs).ToJson();
 }

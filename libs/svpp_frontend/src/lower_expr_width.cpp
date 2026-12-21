@@ -1,3 +1,7 @@
+/// @file lower_expr_width.cpp
+/// @brief Packed bit/part-select lowering, real-operand classification, `inside`
+///        expression lowering, and canonical type-name string literals.
+
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -30,11 +34,16 @@ bool Lowerer::IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb)
     return c->is_real;
   }
   if (const auto* sig = std::get_if<ir::SignalReadExpr>(&expr.node)) {
-    return sig->signal.IsValid() && design_.signals[sig->signal.Index()].is_real;
+    return sig->signal.IsValid() && sig->signal.Index() < design_.signals.size() &&
+           design_.signals[sig->signal.Index()].is_real;
   }
   if (const auto* read = std::get_if<ir::ArrayReadExpr>(&expr.node);
-      read != nullptr && !read->indices.empty()) {
+      read != nullptr && !read->indices.empty() && read->array.IsValid() &&
+      read->array.Index() < design_.arrays.size()) {
     const auto& arr = design_.arrays[read->array.Index()];
+    if (!arr.scope.IsValid() || arr.scope.Index() >= scopes_.size()) {
+      return false;
+    }
     const auto& types = scopes_[arr.scope.Index()].array_elem_types;
     const auto elem = types.find(arr.name);
     return elem != types.end() && elem->second.kind == lang::BaseTypeKind::kReal;
@@ -64,16 +73,18 @@ bool Lowerer::IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb)
   }
   if (const auto* op = std::get_if<ir::UnaryIrExpr>(&expr.node)) {
     return (op->op == ir::IrUnaryOp::kPlus || op->op == ir::IrUnaryOp::kMinus) &&
-           IsRealOperand(*op->operand, fb);
+           op->operand != nullptr && IsRealOperand(*op->operand, fb);
   }
   if (const auto* op = std::get_if<ir::BinaryIrExpr>(&expr.node)) {
     using Op = ir::IrBinaryOp;
     const bool arithmetic = op->op == Op::kAdd || op->op == Op::kSub || op->op == Op::kMul ||
                             op->op == Op::kDiv || op->op == Op::kPow;
-    return arithmetic && (IsRealOperand(*op->lhs, fb) || IsRealOperand(*op->rhs, fb));
+    return arithmetic && ((op->lhs != nullptr && IsRealOperand(*op->lhs, fb)) ||
+                          (op->rhs != nullptr && IsRealOperand(*op->rhs, fb)));
   }
   if (const auto* op = std::get_if<ir::TernaryIrExpr>(&expr.node)) {
-    return IsRealOperand(*op->then_expr, fb) || IsRealOperand(*op->else_expr, fb);
+    return (op->then_expr != nullptr && IsRealOperand(*op->then_expr, fb)) ||
+           (op->else_expr != nullptr && IsRealOperand(*op->else_expr, fb));
   }
   return false;
 }
@@ -86,7 +97,11 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
   if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
       bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
     if (fb != nullptr && fb->slot_by_name.contains(bid->name)) {
-      // Local automatic variable shadows any module-level signal with non-zero/ascending bounds.
+      // Local automatic variable shadows any module-level signal; recover its own packed bounds.
+      if (const auto tit = fb->type_by_name.find(bid->name); tit != fb->type_by_name.end()) {
+        bounds.lsb = tit->second.lsb;
+        bounds.descending = (tit->second.msb >= tit->second.lsb);
+      }
     } else if (fb != nullptr && fb->static_signals.contains(bid->name)) {
       const ir::SimSignal& meta = design_.signals[fb->static_signals.at(bid->name).Index()];
       bounds.lsb = meta.lsb;
@@ -157,7 +172,11 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
   if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
       bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
     if (fb != nullptr && fb->slot_by_name.contains(bid->name)) {
-      // Local automatic variable shadows any module-level signal with non-zero/ascending bounds.
+      // Local automatic variable shadows any module-level signal; recover its own packed bounds.
+      if (const auto tit = fb->type_by_name.find(bid->name); tit != fb->type_by_name.end()) {
+        bounds.lsb = tit->second.lsb;
+        bounds.descending = (tit->second.msb >= tit->second.lsb);
+      }
     } else if (fb != nullptr && fb->static_signals.contains(bid->name)) {
       const ir::SimSignal& meta = design_.signals[fb->static_signals.at(bid->name).Index()];
       bounds.lsb = meta.lsb;
@@ -225,12 +244,44 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
       }
     }
     if (base_is_queue || !hi_res.has_value() || !lo_res.has_value()) {
+      // Reject non-constant `[i:j]` range slices on packed integral vectors (IEEE 1800 §11.5.1),
+      // while preserving dynamic slicing on queues, dynamic arrays, strings, and class fields.
+      auto is_packed_integral_base = [&](const ir::IrExpr& e) -> bool {
+        if (const auto* sr = std::get_if<ir::SignalReadExpr>(&e.node); sr != nullptr) {
+          return sr->signal.IsValid() && sr->signal.Index() < design_.signals.size() &&
+                 design_.signals[sr->signal.Index()].hvl_kind == ir::HvlKind::kNone;
+        }
+        if (const auto* lr = std::get_if<ir::LocalReadExpr>(&e.node); lr != nullptr) {
+          return fb != nullptr && fb->slots != nullptr && lr->slot < fb->slots->size() &&
+                 (*fb->slots)[lr->slot].hvl_kind == ir::HvlKind::kNone;
+        }
+        if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&e.node); ar != nullptr) {
+          return ar->array.IsValid() && ar->array.Index() < design_.arrays.size() &&
+                 design_.arrays[ar->array.Index()].hvl_elem_kind == ir::HvlKind::kNone;
+        }
+        if (const auto* ce = std::get_if<ir::CastIrExpr>(&e.node); ce != nullptr) {
+          return !ce->to_string;
+        }
+        return std::holds_alternative<ir::ConstExpr>(e.node) ||
+               std::holds_alternative<ir::SliceIrExpr>(e.node) ||
+               std::holds_alternative<ir::ConcatIrExpr>(e.node) ||
+               std::holds_alternative<ir::ReplicateIrExpr>(e.node) ||
+               std::holds_alternative<ir::UnaryIrExpr>(e.node) ||
+               std::holds_alternative<ir::BinaryIrExpr>(e.node);
+      };
       // IEEE 1800-2023 §7.10.1: Queue/dynarray slice `q[lo:hi]` (constant or dynamic bounds).
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lo_e, LowerExpr(*node.lhs, sidx, fb, nullptr, pkg_ctx));
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr hi_e, LowerExpr(*node.rhs, sidx, fb, nullptr, pkg_ctx));
       if (!base_is_queue && (IsRealOperand(*lo_e, fb) || IsRealOperand(*hi_e, fb))) {
         return std::unexpected(
             Error::Make(ErrorCode::kElaboration, "real index is illegal in a packed select", loc));
+      }
+      if (!base_is_queue && is_packed_integral_base(*b_e)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            "packed part-select range bounds must be constant expressions (use +: or -: for "
+            "indexed part-selects)",
+            loc));
       }
       std::vector<ir::IrExprPtr> slice_args;
       slice_args.push_back(std::move(lo_e));

@@ -30,6 +30,10 @@ import {
 } from "./Icons";
 import type { DemoKey, Radix, SimControlAction, WorkspaceSummary } from "../types";
 
+/**
+ * Top segmented workbench toolbar providing demo/file loading, simulator
+ * step/run controls, cursor readouts, zoom controls, radix selector, and panel shortcuts.
+ */
 export function ContextBar({
   workspace,
   radix,

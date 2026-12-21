@@ -1,3 +1,7 @@
+/// @file kernel_ops.cpp
+/// @brief Pure 4-state `Logic4` unary/binary/shift/slice/comparison/formatting/edge-matching
+/// helpers.
+
 #include <fmt/format.h>
 
 #include <algorithm>

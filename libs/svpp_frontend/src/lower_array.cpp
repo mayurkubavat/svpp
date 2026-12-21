@@ -1,3 +1,7 @@
+/**
+ * @file lower_array.cpp
+ * @brief Fixed-size array bounds, aggregate array lowering, and `foreach` loop lowering.
+ */
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -422,4 +426,277 @@ Result<ir::IrExprPtr> Lowerer::LowerArrayField(const lang::AssignPatternExpr& pa
   }
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = loc});
 }
+
+Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
+                                                std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                                const std::string& pkg_ctx, SourceLoc loc) {
+  if (node.array_expr == nullptr || node.loop_vars.empty() || fb == nullptr) {
+    return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = loc});
+  }
+  SVPP_RETURN_IF_ERROR(ValidateForeachTargetDims(node, sidx, fb, pkg_ctx, loc));
+  const std::string& iter_name = node.loop_vars[0];
+  auto saved_slots = fb->slot_by_name;
+  auto saved_types = fb->type_by_name;
+
+  auto build_index_for = [&](uint32_t slot, ir::IrExprPtr coll_e,
+                             ir::IrStmtPtr inner_body) -> ir::IrStmtPtr {
+    auto mk_lv = [&]() {
+      return ir::IrLvalue{.target = ir::LocalLval{.slot = slot, .width = 32, .is_signed = true},
+                          .width = 32,
+                          .is_signed = true};
+    };
+    auto mk_rd = [&]() {
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::LocalReadExpr{.slot = slot, .width = 32, .is_signed = true}, .loc = loc});
+    };
+    ir::ForIrStmt fs;
+    fs.init.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+        .node = ir::AssignIrStmt{.lhs = mk_lv(),
+                                 .rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                     .node = ir::ConstExpr{.value = Logic4::Zero(32, true)},
+                                     .loc = loc})},
+        .loc = loc}));
+    fs.cond = std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kLt,
+                                 .lhs = mk_rd(),
+                                 .rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                     .node = ir::HvlMethodCallIrExpr{.receiver = std::move(coll_e),
+                                                                     .method = "__foreach_size"},
+                                     .loc = loc})},
+        .loc = loc});
+    fs.step.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+        .node =
+            ir::AssignIrStmt{.lhs = mk_lv(),
+                             .rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                 .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kAdd,
+                                                          .lhs = mk_rd(),
+                                                          .rhs = std::make_unique<ir::IrExpr>(
+                                                              ir::IrExpr{
+                                                                  .node = ir::ConstExpr{.value =
+                                                                                            Logic4::FromI64(32, 1, true)},
+                                                                  .loc = loc})},
+                                 .loc = loc})},
+        .loc = loc}));
+    fs.body = std::move(inner_body);
+    return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(fs), .loc = loc});
+  };
+
+  // IEEE 1800-2023 §12.7.3: Associative array iteration via `first(k)` / `next(k)`.
+  if (const auto assoc_info = TryResolveAssocArrayExpr(*node.array_expr, sidx, fb, pkg_ctx);
+      assoc_info.has_value()) {
+    lang::ResolvedType key_rt;
+    ir::HvlKind key_hk = ir::HvlKind::kNone;
+    ClassId key_cid = ClassId::Invalid();
+    uint32_t key_w = 64u;
+    bool key_signed = true;
+    if (assoc_info->is_string) {
+      key_rt.kind = lang::BaseTypeKind::kString;
+      key_rt.width = 64u;
+      key_rt.is_signed = false;
+      key_hk = ir::HvlKind::kString;
+      key_signed = false;
+    } else if (assoc_info->key_class_id.IsValid() &&
+               assoc_info->key_class_id.Index() < design_.classes.size()) {
+      key_rt.kind = lang::BaseTypeKind::kNamed;
+      key_rt.type_name = design_.classes[assoc_info->key_class_id.Index()].name;
+      key_rt.width = 64u;
+      key_rt.is_signed = false;
+      key_hk = ir::HvlKind::kClassObject;
+      key_cid = assoc_info->key_class_id;
+      key_signed = false;
+    } else {
+      key_rt.kind = lang::BaseTypeKind::kInt;
+      key_rt.width = 64u;
+      key_rt.is_signed = true;
+    }
+    const uint32_t key_slot = fb->AddSlot(iter_name, key_rt, Logic4::Zero(key_w, key_signed),
+                                          key_hk, key_cid, assoc_info->key_enum_id);
+
+    auto make_iter_call = [&](std::string method) -> Result<ir::IrExprPtr> {
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr arr_e,
+                            LowerExpr(*node.array_expr, sidx, fb, nullptr, pkg_ctx));
+      ir::HvlMethodCallIrExpr mc;
+      mc.receiver = std::move(arr_e);
+      mc.method = std::move(method);
+      mc.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node =
+              ir::LocalReadExpr{
+                  .slot = key_slot, .width = key_w, .is_signed = key_signed, .four_state = false},
+          .loc = loc}));
+      mc.arg_lvals.emplace_back(ir::IrLvalue{
+          .target =
+              ir::LocalLval{
+                  .slot = key_slot, .width = key_w, .is_signed = key_signed, .four_state = false},
+          .width = key_w,
+          .is_signed = key_signed,
+          .hvl_kind = key_hk,
+          .class_id = key_cid});
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
+    };
+
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr first_call, make_iter_call("first"));
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr next_call, make_iter_call("next"));
+    ir::IrStmtPtr body_ir;
+    if (node.loop_vars.size() >= 2u && !node.loop_vars[1].empty()) {
+      lang::ResolvedType int_rt;
+      int_rt.kind = lang::BaseTypeKind::kInt;
+      int_rt.width = 32;
+      int_rt.is_signed = true;
+      const uint32_t j_slot = fb->AddSlot(node.loop_vars[1], int_rt, Logic4::Zero(32, true));
+      SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr inner_body, LowerStmt(*node.body, sidx, fb, pkg_ctx));
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr outer_arr,
+                            LowerExpr(*node.array_expr, sidx, fb, nullptr, pkg_ctx));
+      const ir::HvlKind inner_hk = (assoc_info->elem_kind != ir::HvlKind::kNone)
+                                       ? assoc_info->elem_kind
+                                       : ir::HvlKind::kQueue;
+      auto outer_elem = std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::HvlIndexReadIrExpr{.handle_expr = std::move(outer_arr),
+                                         .kind = ir::HvlKind::kAssocArray,
+                                         .elem_kind = inner_hk,
+                                         .key_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                             .node = ir::LocalReadExpr{.slot = key_slot,
+                                                                       .width = key_w,
+                                                                       .is_signed = key_signed,
+                                                                       .four_state = false},
+                                             .loc = loc})},
+          .loc = loc});
+      body_ir = build_index_for(j_slot, std::move(outer_elem), std::move(inner_body));
+    } else {
+      SVPP_ASSIGN_OR_RETURN(body_ir, LowerStmt(*node.body, sidx, fb, pkg_ctx));
+    }
+    fb->slot_by_name = std::move(saved_slots);
+    fb->type_by_name = std::move(saved_types);
+    auto loop = std::make_unique<ir::IrStmt>(ir::IrStmt{
+        .node =
+            ir::WhileIrStmt{
+                .is_do_while = true, .cond = std::move(next_call), .body = std::move(body_ir)},
+        .loc = loc});
+    return std::make_unique<ir::IrStmt>(ir::IrStmt{
+        .node = ir::IfIrStmt{.cond = std::move(first_call), .then_branch = std::move(loop)},
+        .loc = loc});
+  }
+
+  lang::ResolvedType int_rt;
+  int_rt.kind = lang::BaseTypeKind::kInt;
+  int_rt.width = 32;
+  int_rt.is_signed = true;
+
+  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr arr_e,
+                        LowerExpr(*node.array_expr, sidx, fb, nullptr, pkg_ctx));
+  // IEEE 1800-2023 §12.7.3: Fixed-size unpacked arrays (`SimArray`) iterate each dimension from
+  // `left` to `right` inclusive (ascending `+1` or descending `-1`), supporting multi-dim
+  // `foreach`.
+  if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&arr_e->node);
+      ar != nullptr && ar->indices.empty() && ar->array.IsValid() &&
+      ar->array.Index() < design_.arrays.size()) {
+    const ir::SimArray& sim_arr = design_.arrays[ar->array.Index()];
+    const size_t ndims = std::min(node.loop_vars.size(), sim_arr.dims.size());
+    std::vector<std::optional<uint32_t>> dim_slots(ndims, std::nullopt);
+    for (size_t d = 0u; d < ndims; ++d) {
+      if (!node.loop_vars[d].empty()) {
+        dim_slots[d] = fb->AddSlot(node.loop_vars[d], int_rt, Logic4::Zero(32, true));
+      }
+    }
+    SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr cur_body, LowerStmt(*node.body, sidx, fb, pkg_ctx));
+    fb->slot_by_name = std::move(saved_slots);
+    fb->type_by_name = std::move(saved_types);
+    for (size_t rd = ndims; rd > 0u; --rd) {
+      const size_t d = rd - 1u;
+      if (!dim_slots[d].has_value()) {
+        continue;
+      }
+      const uint32_t slot = *dim_slots[d];
+      const ir::ArrayDimInfo& dim = sim_arr.dims[d];
+      const bool asc = (dim.left <= dim.right);
+      auto mk_lv = [&]() {
+        return ir::IrLvalue{.target = ir::LocalLval{.slot = slot, .width = 32, .is_signed = true},
+                            .width = 32,
+                            .is_signed = true};
+      };
+      auto mk_rd = [&]() {
+        return std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::LocalReadExpr{.slot = slot, .width = 32, .is_signed = true}, .loc = loc});
+      };
+      ir::ForIrStmt fs;
+      fs.init.push_back(std::make_unique<ir::IrStmt>(
+          ir::IrStmt{.node = ir::AssignIrStmt{.lhs = mk_lv(),
+                                              .rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                                  .node = ir::ConstExpr{.value = Logic4::FromI64(
+                                                                            32, dim.left, true)},
+                                                  .loc = loc})},
+                     .loc = loc}));
+      fs.cond = std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node =
+              ir::BinaryIrExpr{
+                  .op = asc ? ir::IrBinaryOp::kLe : ir::IrBinaryOp::kGe,
+                  .lhs = mk_rd(),
+                  .rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::ConstExpr{.value = Logic4::FromI64(32, dim.right, true)},
+                      .loc = loc})},
+          .loc = loc});
+      fs.step.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+          .node =
+              ir::AssignIrStmt{.lhs = mk_lv(),
+                               .rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                   .node =
+                                       ir::BinaryIrExpr{.op = asc ? ir::IrBinaryOp::kAdd
+                                                                  : ir::IrBinaryOp::kSub,
+                                                        .lhs = mk_rd(),
+                                                        .rhs =
+                                                            std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                                                .node =
+                                                                    ir::ConstExpr{.value = Logic4::FromI64(32, 1, true)},
+                                                                .loc = loc})},
+                                   .loc = loc})},
+          .loc = loc}));
+      fs.body = std::move(cur_body);
+      cur_body = std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(fs), .loc = loc});
+    }
+    return cur_body;
+  }
+
+  const uint32_t idx_slot = fb->AddSlot(iter_name, int_rt, Logic4::Zero(32, true));
+  ir::IrStmtPtr body_s;
+  if (node.loop_vars.size() >= 2u && !node.loop_vars[1].empty()) {
+    ir::HvlKind outer_hk = ir::HvlKind::kDynArray;
+    ir::HvlKind inner_hk = ir::HvlKind::kQueue;
+    if (const auto* sr = std::get_if<ir::SignalReadExpr>(&arr_e->node);
+        sr != nullptr && sr->signal.IsValid() && sr->signal.Index() < design_.signals.size()) {
+      const ir::SimSignal& s = design_.signals[sr->signal.Index()];
+      outer_hk = s.hvl_kind;
+      if (s.hvl_elem_kind != ir::HvlKind::kNone) {
+        inner_hk = s.hvl_elem_kind;
+      }
+    } else if (const auto* lr = std::get_if<ir::LocalReadExpr>(&arr_e->node);
+               lr != nullptr && lr->slot < fb->slots->size()) {
+      const ir::LocalSlotMeta& lm = (*fb->slots)[lr->slot];
+      outer_hk = lm.hvl_kind;
+      if (lm.hvl_elem_kind != ir::HvlKind::kNone) {
+        inner_hk = lm.hvl_elem_kind;
+      }
+    }
+    const uint32_t j_slot = fb->AddSlot(node.loop_vars[1], int_rt, Logic4::Zero(32, true));
+    SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr inner_body, LowerStmt(*node.body, sidx, fb, pkg_ctx));
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr outer_arr,
+                          LowerExpr(*node.array_expr, sidx, fb, nullptr, pkg_ctx));
+    auto outer_elem = std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::HvlIndexReadIrExpr{.handle_expr = std::move(outer_arr),
+                                       .kind = outer_hk,
+                                       .elem_kind = inner_hk,
+                                       .key_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                           .node = ir::LocalReadExpr{.slot = idx_slot,
+                                                                     .width = 32,
+                                                                     .is_signed = true,
+                                                                     .four_state = false},
+                                           .loc = loc})},
+        .loc = loc});
+    body_s = build_index_for(j_slot, std::move(outer_elem), std::move(inner_body));
+  } else {
+    SVPP_ASSIGN_OR_RETURN(body_s, LowerStmt(*node.body, sidx, fb, pkg_ctx));
+  }
+  fb->slot_by_name = std::move(saved_slots);
+  fb->type_by_name = std::move(saved_types);
+  return build_index_for(idx_slot, std::move(arr_e), std::move(body_s));
+}
+
 }  // namespace svpp::frontend::detail

@@ -55,6 +55,7 @@ import type {
   WorkspaceSummary,
 } from "../types";
 
+/** Complete state and action contract for the central SV++ Zustand store. */
 export interface StudioStore {
   workspace: WorkspaceSummary | null;
   waveform: WaveformWindowPayload | null;
@@ -278,13 +279,19 @@ export interface StudioStore {
   cancelOllama: () => Promise<void>;
 }
 
+/** Zustand state setter passed into store slice factories. */
 export type StoreSet = (
   partial: Partial<StudioStore> | ((state: StudioStore) => Partial<StudioStore>),
 ) => void;
+/** Zustand state getter passed into store slice factories. */
 export type StoreGet = () => StudioStore;
 
-export const FOCUS_MODE_STORAGE_KEY = "svpp.focusMode";
+const FOCUS_MODE_STORAGE_KEY = "svpp.focusMode";
 
+/**
+ * Loads the persisted workbench focus mode from `localStorage`, falling back
+ * to `"debug"` when unavailable or unrecognized.
+ */
 export function initialFocusMode(): FocusMode {
   if (typeof window === "undefined") return "debug";
   try {
@@ -298,6 +305,7 @@ export function initialFocusMode(): FocusMode {
   return "debug";
 }
 
+/** Persists the active workbench focus mode to `localStorage`. */
 export function saveFocusMode(mode: FocusMode): void {
   if (typeof window === "undefined") return;
   try {
@@ -307,10 +315,12 @@ export function saveFocusMode(mode: FocusMode): void {
   }
 }
 
+/** Resolves the initial theme ID from `localStorage` or {@link DEFAULT_THEME_ID}. */
 export function initialTheme(): ThemeId {
   return loadSavedTheme();
 }
 
+/** Applies and persists the active theme ID to `document.documentElement`. */
 export function applyThemeAttr(theme: ThemeId): void {
   applyTheme(theme, true);
 }

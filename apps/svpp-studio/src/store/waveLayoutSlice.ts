@@ -1,5 +1,5 @@
 // Waveform groups, per-signal display config, `.svppw` layout persistence,
-// markers, WaveDrom-style relations/folds/refClock, zoom history, and signal-source jump slice.
+// markers, diagram relations/folds/refClock, zoom history, and signal-source jump slice.
 
 import { backend, isTauriRuntime } from "../backend";
 import type {
@@ -8,6 +8,7 @@ import type {
   WaveRelation,
   WaveTimeFold,
 } from "../types";
+import { downloadBlobFile } from "../utils/download";
 import {
   createMarker,
   deleteMarker,
@@ -51,6 +52,14 @@ type WaveLayoutKeys =
   | "whySignalValue"
   | "goToSignalSource";
 
+/**
+ * Creates the waveform layout, signal grouping, marker, diagram overlay,
+ * zoom history, and signal-source navigation slice for {@link useStudioStore}.
+ *
+ * @param set - Zustand state setter.
+ * @param get - Zustand state getter.
+ * @returns Slice actions merged into `StudioStore`.
+ */
 export function createWaveLayoutSlice(
   set: StoreSet,
   get: StoreGet,
@@ -217,19 +226,7 @@ export function createWaveLayoutSlice(
           .catch((e) => set({ errorMessage: String(e) }));
         return json;
       }
-      if (typeof window !== "undefined" && typeof Blob !== "undefined") {
-        try {
-          const blob = new Blob([json], { type: "application/json" });
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = "waveform.svppw";
-          a.click();
-          URL.revokeObjectURL(url);
-        } catch {
-          // jsdom fallback
-        }
-      }
+      downloadBlobFile(json, "waveform.svppw", "application/json");
       set({
         statusMessage: `Saved .svppw layout (${layout.signals.length} signals, ${layout.groups.length} groups, ${markerCnt} markers)`,
       });

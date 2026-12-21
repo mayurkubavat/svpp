@@ -9,6 +9,7 @@
 // Silicon Dark, High Contrast Light, plus hardware EDA presets
 // (`obsidian-eda-dark` and `slate-eda-hybrid`).
 
+/** Identifier of any built-in SV++ workbench color theme preset. */
 export type ThemeId =
   | "archival-lab-light"
   | "archival-lab-dark"
@@ -21,6 +22,7 @@ export type ThemeId =
   | "obsidian-eda-dark"
   | "slate-eda-hybrid";
 
+/** Complete color theme preset definition with semantic CSS custom property tokens. */
 export interface StudioTheme {
   id: ThemeId;
   label: string;
@@ -29,6 +31,7 @@ export interface StudioTheme {
   tokens: Record<string, string>;
 }
 
+/** Resolved concrete color palette consumed by the `svWave` Canvas2D renderer. */
 export interface WaveformPalette {
   bg: string;
   rowAlt: string;
@@ -55,9 +58,12 @@ export interface WaveformPalette {
   groupAccent?: string;
 }
 
+/** Default light theme applied on fresh launch (`"archival-lab-light"`). */
 export const DEFAULT_THEME_ID: ThemeId = "archival-lab-light";
+/** `localStorage` key storing the user's selected {@link ThemeId}. */
 export const THEME_STORAGE_KEY = "svpp.theme";
 
+/** Ordered list of all built-in light, dark, high-contrast, and EDA workbench themes. */
 export const STUDIO_THEMES: readonly StudioTheme[] = [
   {
     id: "archival-lab-light",
@@ -648,14 +654,17 @@ const THEME_MAP: Record<ThemeId, StudioTheme> = {
   "slate-eda-hybrid": STUDIO_THEMES[9],
 };
 
+/** Type guard verifying that `value` is a recognized {@link ThemeId}. */
 export function isThemeId(value: unknown): value is ThemeId {
   return typeof value === "string" && Object.prototype.hasOwnProperty.call(THEME_MAP, value);
 }
 
+/** Looks up a {@link StudioTheme} by ID, falling back to {@link DEFAULT_THEME_ID}. */
 export function getThemeById(id: ThemeId): StudioTheme {
   return THEME_MAP[id] ?? THEME_MAP[DEFAULT_THEME_ID];
 }
 
+/** Loads the saved theme ID from `localStorage`, defaulting to {@link DEFAULT_THEME_ID}. */
 export function loadSavedTheme(): ThemeId {
   if (typeof window === "undefined") return DEFAULT_THEME_ID;
   try {
@@ -671,6 +680,14 @@ const ALL_THEME_TOKEN_KEYS: readonly string[] = Array.from(
   new Set(STUDIO_THEMES.flatMap((t) => Object.keys(t.tokens))),
 );
 
+/**
+ * Applies a theme's CSS custom properties and `data-theme` attribute to
+ * `document.documentElement`, optionally persisting the choice to `localStorage`.
+ *
+ * @param id - Theme preset ID to activate.
+ * @param persist - When `true` (default), saves `id` under {@link THEME_STORAGE_KEY}.
+ * @returns The applied {@link StudioTheme} object.
+ */
 export function applyTheme(id: ThemeId, persist = true): StudioTheme {
   const theme = getThemeById(id);
   if (typeof document !== "undefined") {
@@ -696,6 +713,13 @@ export function applyTheme(id: ThemeId, persist = true): StudioTheme {
   return theme;
 }
 
+/**
+ * Reads the active waveform canvas color palette from computed CSS custom properties,
+ * falling back to static theme token values when running headless.
+ *
+ * @param themeId - Active theme preset ID used for fallback token lookup.
+ * @returns Resolved {@link WaveformPalette} for Canvas2D drawing.
+ */
 export function readWaveformPalette(themeId: ThemeId): WaveformPalette {
   const fallback = getThemeById(themeId).tokens;
   const computed =

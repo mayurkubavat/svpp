@@ -26,7 +26,7 @@ import type {
   SourceOutlinePayload,
   ThemeMode,
 } from "../types";
-import { getThemeById } from "../themes";
+import { DEFAULT_THEME_ID, getThemeById } from "../themes";
 import {
   SourceBrowserSidebar,
   SourceContextMenu,
@@ -140,6 +140,11 @@ function buildSvSyntaxPlugin() {
   );
 }
 
+/**
+ * CodeMirror 6 SystemVerilog source viewer (`svSource`) with syntax highlighting,
+ * causal-cone overlays, live inline signal values at C1, breakpoint gutters,
+ * and symbol cross-probing.
+ */
 export function SourceView({
   file,
   text,
@@ -152,7 +157,7 @@ export function SourceView({
   liveSignals,
   breakpoints = [],
   c1,
-  theme = "graphite-mono-light",
+  theme = DEFAULT_THEME_ID,
   onSelectFile,
   onJumpBranch,
   onToggleLineBreakpoint,
@@ -191,6 +196,7 @@ export function SourceView({
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
   const gotoInputRef = useRef<HTMLInputElement>(null);
+  const gotoRafRef = useRef<number | null>(null);
   const [gotoOpen, setGotoOpen] = useState(false);
   const [gotoDraft, setGotoDraft] = useState("");
   const [browserOpen, setBrowserOpen] = useState(() => sourceFiles.length > 1);
@@ -354,9 +360,19 @@ export function SourceView({
   const tokenHandlersRef = useRef<{
     onTraceCodeSymbol?: typeof onTraceCodeSymbol;
     file: string | null;
+    focusLine: number;
     resolveSignalForToken: typeof resolveSignalForToken;
-  }>({ onTraceCodeSymbol, file, resolveSignalForToken });
-  tokenHandlersRef.current = { onTraceCodeSymbol, file, resolveSignalForToken };
+  }>({ onTraceCodeSymbol, file, focusLine, resolveSignalForToken });
+  tokenHandlersRef.current = { onTraceCodeSymbol, file, focusLine, resolveSignalForToken };
+
+  useEffect(() => {
+    return () => {
+      if (gotoRafRef.current !== null) {
+        cancelAnimationFrame(gotoRafRef.current);
+        gotoRafRef.current = null;
+      }
+    };
+  }, []);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -402,7 +418,8 @@ export function SourceView({
           const pos = view.posAtCoords({ x: e.clientX, y: e.clientY });
           const sel = view.state.selection.main;
           let token = "";
-          let line = focusLine > 0 ? focusLine : 1;
+          const curFocusLine = tokenHandlersRef.current.focusLine;
+          let line = curFocusLine > 0 ? curFocusLine : 1;
           if (pos !== null) {
             const extracted = extractTokenAtPos(view, pos);
             token = extracted.token;
@@ -445,6 +462,7 @@ export function SourceView({
     return () => {
       view.destroy();
       viewRef.current = null;
+      lastScrolledFocusRef.current = null;
     };
   }, [text]);
 
@@ -577,7 +595,11 @@ export function SourceView({
       e.stopPropagation();
       setGotoDraft(String(resolveCurrentLine()));
       setGotoOpen(true);
-      requestAnimationFrame(() => {
+      if (gotoRafRef.current !== null) {
+        cancelAnimationFrame(gotoRafRef.current);
+      }
+      gotoRafRef.current = requestAnimationFrame(() => {
+        gotoRafRef.current = null;
         gotoInputRef.current?.focus();
         gotoInputRef.current?.select();
       });

@@ -3,8 +3,15 @@
 // Dynamic Library Loader & InFormal SEC Translation Validation Runner
 // =============================================================================
 //
-// Isolated in `svpp_dpi` (never linked into sandboxed Mac App Store binaries)
-// so `svpp_sim` remains strictly free of subprocess execution and `dlopen`.
+// @file native_exec_host.cpp
+// @brief Implements host-side C++20 native fused model compilation, `dlopen`
+//        loading (`NativeModelHandle`), and formal SEC translation validation.
+//
+// Invariants:
+//   - Isolated in `svpp_dpi` (never linked into sandboxed Mac App Store
+//     binaries) so `svpp_sim` stays free of subprocess execution and `dlopen`.
+//   - Formal binary discovery uses `SVPP_INFORMAL_BIN`, `INFORMAL_BIN`, and
+//     `PATH` lookup with zero hardcoded developer paths.
 // =============================================================================
 
 #include <fmt/format.h>
@@ -36,8 +43,33 @@ namespace svpp::sim {
 namespace {
 
 std::string QuoteShellArg(const std::filesystem::path& p) {
+  const std::string raw = p.string();
+#ifdef _WIN32
+  std::string out = "\"";
+  size_t backslashes = 0;
+  for (char c : raw) {
+    if (c == '\\') {
+      ++backslashes;
+    } else if (c == '"') {
+      out.append(backslashes * 2u + 1u, '\\');
+      out.push_back('"');
+      backslashes = 0;
+    } else {
+      if (backslashes > 0u) {
+        out.append(backslashes, '\\');
+        backslashes = 0;
+      }
+      out.push_back(c);
+    }
+  }
+  if (backslashes > 0u) {
+    out.append(backslashes * 2u, '\\');
+  }
+  out.push_back('"');
+  return out;
+#else
   std::string out = "'";
-  for (char c : p.string()) {
+  for (char c : raw) {
     if (c == '\'') {
       out += "'\\''";
     } else {
@@ -46,6 +78,37 @@ std::string QuoteShellArg(const std::filesystem::path& p) {
   }
   out.push_back('\'');
   return out;
+#endif
+}
+
+std::optional<std::filesystem::path> FindExecutableInPath(std::string_view name) {
+  const char* path_env = std::getenv("PATH");
+  if (path_env == nullptr || path_env[0] == '\0') {
+    return std::nullopt;
+  }
+#ifdef _WIN32
+  constexpr char kSep = ';';
+#else
+  constexpr char kSep = ':';
+#endif
+  std::string_view remaining(path_env);
+  std::error_code ec;
+  while (!remaining.empty()) {
+    const size_t pos = remaining.find(kSep);
+    const std::string_view dir =
+        (pos == std::string_view::npos) ? remaining : remaining.substr(0, pos);
+    if (!dir.empty()) {
+      const std::filesystem::path cand = std::filesystem::path(dir) / std::string(name);
+      if (std::filesystem::is_regular_file(cand, ec)) {
+        return cand;
+      }
+    }
+    if (pos == std::string_view::npos) {
+      break;
+    }
+    remaining.remove_prefix(pos + 1u);
+  }
+  return std::nullopt;
 }
 
 std::string RunCommandCapture(const std::string& cmd, int& exit_code) {
@@ -163,7 +226,8 @@ Result<std::filesystem::path> CompileNativeEmbedLibrary(const NativeExportArtifa
                   QuoteShellArg(artifacts.source_path), QuoteShellArg(output_lib));
   int rc = 0;
   const std::string log = RunCommandCapture(cmd, rc);
-  if (rc != 0 || !std::filesystem::exists(output_lib)) {
+  std::error_code exists_ec;
+  if (rc != 0 || !std::filesystem::exists(output_lib, exists_ec) || exists_ec) {
     return std::unexpected(
         Error::Make(ErrorCode::kCompile,
                     fmt::format("native C++20 codegen compile failed (rc={}): {}", rc, log)));
@@ -270,6 +334,11 @@ Result<NativeModelHandle> NativeModelHandle::Load(const std::filesystem::path& l
                                        "missing required exported C ABI symbol in native library"));
   }
   mh.model_ptr_ = fn_create();
+  if (mh.model_ptr_ == nullptr) {
+    mh.Close();
+    return std::unexpected(
+        Error::Make(ErrorCode::kRuntime, "native model _create() returned null"));
+  }
   return mh;
 #endif
 }
@@ -367,12 +436,21 @@ Result<SecValidationResult> RunInformalSecValidation(const ir::SimDesign& design
     if (const char* configured = std::getenv("SVPP_INFORMAL_BIN");
         configured != nullptr && configured[0] != '\0') {
       solver = configured;
+    } else if (const char* env_bin = std::getenv("INFORMAL_BIN");
+               env_bin != nullptr && env_bin[0] != '\0') {
+      solver = env_bin;
     } else {
-      solver = "/Users/mkubavat/Silicon/git/informal/target/release/informal";
-      if (!std::filesystem::is_regular_file(solver, ec)) {
-        return std::unexpected(
-            Error::Make(ErrorCode::kRuntime, "informal binary not found (set SVPP_INFORMAL_BIN)"));
+#ifdef _WIN32
+      const auto found = FindExecutableInPath("informal.exe");
+#else
+      const auto found = FindExecutableInPath("informal");
+#endif
+      if (!found.has_value()) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kRuntime,
+            "informal binary not found (set SVPP_INFORMAL_BIN, INFORMAL_BIN, or add to PATH)"));
       }
+      solver = *found;
     }
   }
   if (!std::filesystem::is_regular_file(solver, ec)) {

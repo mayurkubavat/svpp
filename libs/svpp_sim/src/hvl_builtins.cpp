@@ -10,6 +10,10 @@
 //     num, size, delete
 // =============================================================================
 
+/// @file hvl_builtins.cpp
+/// @brief IEEE 1800-2023 built-in methods for strings (§6.16), queues (§7.10), and associative
+/// arrays (§7.9).
+
 #include <fmt/format.h>
 
 #include <algorithm>

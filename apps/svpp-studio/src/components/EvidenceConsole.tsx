@@ -1,7 +1,7 @@
 // Tabbed Evidence Packet JSON inspector (`svpp.evidence/1`),
 // Rung 3 SC↔RTL `diff_traces` divergence table + runner, and Activity / `$display` Console.
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useListKeyboardNav } from "../hooks/useListKeyboardNav";
 import {
   extractEvidenceMetaLabel,
@@ -11,6 +11,10 @@ import type { ConsoleEntry, EvidencePacket } from "../types";
 
 type SubTab = "evidence" | "diff" | "console";
 
+/**
+ * Tabbed `svConsole` panel displaying raw `svpp.evidence/1` JSON packets,
+ * `diff_traces` divergence tables, and simulation `$display` / activity logs.
+ */
 export function EvidenceConsole({
   evidence,
   consoleEntries,
@@ -29,6 +33,16 @@ export function EvidenceConsole({
   const [dutPath, setDutPath] = useState("");
   const [clockSig, setClockSig] = useState("");
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const diffPayload = normalizeDiffTracesPayload(evidence);
   const prettyJson = evidence ? JSON.stringify(evidence, null, 2) : "";
@@ -87,7 +101,13 @@ export function EvidenceConsole({
                   ?.writeText(prettyJson)
                   .then(() => {
                     setCopied(true);
-                    setTimeout(() => setCopied(false), 1500);
+                    if (copyTimerRef.current !== null) {
+                      clearTimeout(copyTimerRef.current);
+                    }
+                    copyTimerRef.current = setTimeout(() => {
+                      copyTimerRef.current = null;
+                      setCopied(false);
+                    }, 1500);
                   })
                   .catch(() => {});
               }}

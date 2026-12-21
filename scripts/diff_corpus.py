@@ -4,27 +4,41 @@
 Runs every SystemVerilog fixture under `tests/fixtures/rtl/` through:
   1. `sv++ --backend scalar` and `sv++ --backend parallel` (checking bit-exact determinism)
   2. `iverilog -g2012` / `vvp` (4-state IEEE 1800 reference)
-  3. `verilator --binary` (2-state compiled reference; skipped on fixtures tagged `diff-oracle: 4state`)
+  3. `verilator --binary` (2-state compiled reference; skipped on fixtures tagged
+     `diff-oracle: 4state`)
   4. `insim` (4-state IEEE 1800 reference, when present)
 
 Optionally (`--svlang-corpus-smoke`), runs a read-only `sv++ check --diag-format=json` smoke pass
-over a curated list of real open-source RTL files from `/Users/mkubavat/Silicon/git/svlang/references/corpus/`
-(common_cells, ibex) confirming zero crashes/hangs and valid `svpp.diagnostics/1` JSON output.
+over a curated list of real open-source RTL files from
+`/Users/mkubavat/Silicon/git/svlang/references/corpus/` (common_cells, ibex) confirming zero
+crashes/hangs and valid `svpp.diagnostics/1` JSON output.
 """
 
 from __future__ import annotations
 
 import argparse
-import difflib
 import json
-import os
-import re
 import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
+
+if __package__:
+    from . import _sim_common as sim_common
+else:
+    import _sim_common as sim_common
+
+normalize_transcript = sim_common.normalize_transcript
+unified_diff_snippet = sim_common.unified_diff_snippet
+run_svpp = sim_common.run_svpp
+run_iverilog = sim_common.run_iverilog
+run_insim = sim_common.run_insim
+
+_DIFF_VERILATOR_EXTRA_FLAGS: tuple[str, ...] = (
+    "-Wno-SYNCASYNCNET",
+    "-Wno-MULTIDRIVEN",
+)
 
 CURATED_CORPUS_FILES: list[tuple[str, list[str]]] = [
     # common_cells leaf & mid-level RTL modules (with common_cells/include)
@@ -62,161 +76,20 @@ CURATED_CORPUS_FILES: list[tuple[str, list[str]]] = [
 ]
 
 
-def normalize_transcript(text: str) -> str:
-    lines = [ln.rstrip() for ln in text.splitlines()]
-    return "\n".join(lines).strip()
-
-
-def unified_diff_snippet(lhs_label: str, lhs: str, rhs_label: str, rhs: str) -> str:
-    diff = list(
-        difflib.unified_diff(
-            lhs.splitlines(),
-            rhs.splitlines(),
-            fromfile=lhs_label,
-            tofile=rhs_label,
-            lineterm="",
-            n=2,
-        )
-    )
-    return "\n".join(diff[:40])
-
-
-def run_svpp(svpp_bin: Path, sv_file: Path, backend: str, threads: int | None) -> dict:
-    cmd = [str(svpp_bin), str(sv_file), "--json", "--backend", backend]
-    if threads is not None and backend == "parallel":
-        cmd.extend(["--threads", str(threads)])
-    t0 = time.monotonic()
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-    except subprocess.TimeoutExpired:
-        return {
-            "schema": "svpp.raw/1",
-            "returncode": -1,
-            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
-            "stdout": "",
-            "stderr": f"sv++ ({backend}) timed out after 30s",
-        }
-    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
-    try:
-        payload = json.loads(proc.stdout.strip())
-    except json.JSONDecodeError:
-        payload = {"schema": "svpp.raw/1", "stdout": proc.stdout, "stderr": proc.stderr}
-    payload["returncode"] = proc.returncode
-    payload["elapsed_ms"] = elapsed_ms
-    if proc.stderr.strip():
-        payload["stderr"] = proc.stderr.strip()
-    return payload
-
-
-def run_iverilog(
-    iverilog_bin: Path, vvp_bin: Path, sv_file: Path, tmp_dir: Path
-) -> tuple[str | None, str | None]:
-    out_vvp = tmp_dir / f"{sv_file.stem}.vvp"
-    comp = subprocess.run(
-        [str(iverilog_bin), "-g2012", "-o", str(out_vvp), str(sv_file)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if comp.returncode != 0:
-        return None, f"iverilog compile failed (rc={comp.returncode}): {(comp.stderr or comp.stdout).strip()}"
-
-    sim = subprocess.run(
-        [str(vvp_bin), str(out_vvp)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if sim.returncode != 0:
-        return None, f"vvp failed (rc={sim.returncode}): {(sim.stderr or sim.stdout).strip()}"
-
-    finish_re = re.compile(r"^.*:\d+: \$finish called at \d+")
-    lines = [ln for ln in sim.stdout.splitlines() if not finish_re.match(ln)]
-    return normalize_transcript("\n".join(lines)), None
-
-
 def run_verilator(
     verilator_bin: Path, sv_file: Path, tmp_dir: Path
 ) -> tuple[str | None, str | None]:
-    obj_dir = tmp_dir / f"vlt_{sv_file.stem}"
-    comp = subprocess.run(
-        [
-            str(verilator_bin),
-            "--binary",
-            "--timing",
-            "--no-assert",
-            "-Wno-WIDTHEXPAND",
-            "-Wno-WIDTHTRUNC",
-            "-Wno-UNOPTFLAT",
-            "-Wno-BLKSEQ",
-            "-Wno-INITIALDLY",
-            "-Wno-CASEINCOMPLETE",
-            "-Wno-PROCASSINIT",
-            "-Wno-SYNCASYNCNET",
-            "-Wno-MULTIDRIVEN",
-            "-Mdir",
-            str(obj_dir),
-            "-o",
-            "Vsim",
-            str(sv_file),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
+    """Run a single RTL fixture with Verilator using corpus warning suppressions."""
+    return sim_common.run_verilator(
+        verilator_bin,
+        sv_file,
+        tmp_dir,
+        extra_flags=_DIFF_VERILATOR_EXTRA_FLAGS,
     )
-    if comp.returncode != 0:
-        return None, f"verilator compile failed (rc={comp.returncode}): {(comp.stderr or comp.stdout).strip()[:400]}"
-
-    sim_bin = obj_dir / "Vsim"
-    if not sim_bin.exists():
-        return None, f"verilator binary missing at {sim_bin}"
-
-    sim = subprocess.run(
-        [str(sim_bin)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if sim.returncode != 0:
-        return None, f"verilator sim failed (rc={sim.returncode}): {(sim.stderr or sim.stdout).strip()[:400]}"
-
-    finish_re = re.compile(r"^- .*:\d+: Verilog \$finish$")
-    lines = [
-        ln
-        for ln in sim.stdout.splitlines()
-        if not finish_re.match(ln)
-        and not ln.startswith("- S i m u l a t i o n")
-        and not ln.startswith("- Verilator: ")
-    ]
-    return normalize_transcript("\n".join(lines)), None
-
-
-def run_insim(insim_bin: Path, sv_file: Path) -> tuple[str | None, str | None]:
-    proc = subprocess.run(
-        [str(insim_bin), str(sv_file), "--no-cache"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        return None, f"insim exited with code {proc.returncode}: {detail[:400]}"
-    lines = [
-        ln
-        for ln in proc.stdout.splitlines()
-        if not ln.startswith("=== insim ")
-        and not ln.startswith("git ")
-        and not ln.startswith("Simulation finished at time ")
-    ]
-    return normalize_transcript("\n".join(lines)), None
 
 
 def run_corpus_smoke(svpp_bin: Path, corpus_dir: Path) -> dict:
+    """Run ``sv++ check --diag-format=json`` over curated read-only RTL corpus files."""
     if not corpus_dir.is_dir():
         return {
             "enabled": True,
@@ -308,8 +181,11 @@ def run_corpus_smoke(svpp_bin: Path, corpus_dir: Path) -> dict:
 
 
 def main() -> int:
+    """CLI entry point for the curated real-RTL differential & corpus smoke harness."""
     repo_root = Path(__file__).resolve().parent.parent
-    parser = argparse.ArgumentParser(description="sv++ curated real-RTL differential & corpus smoke harness")
+    parser = argparse.ArgumentParser(
+        description="sv++ curated real-RTL differential & corpus smoke harness"
+    )
     parser.add_argument(
         "--svpp",
         type=Path,
@@ -341,7 +217,9 @@ def main() -> int:
     parser.add_argument(
         "--insim",
         type=Path,
-        default=Path.home() / "Silicon" / "git" / "active" / "insim" / "target" / "release" / "insim",
+        default=(
+            Path.home() / "Silicon" / "git" / "active" / "insim" / "target" / "release" / "insim"
+        ),
     )
     parser.add_argument("--no-iverilog", action="store_true")
     parser.add_argument("--no-verilator", action="store_true")
@@ -349,7 +227,7 @@ def main() -> int:
     parser.add_argument(
         "--svlang-corpus-smoke",
         action="store_true",
-        help="Run read-only sv++ check --diag-format=json smoke pass over curated svlang corpus files",
+        help="Run read-only sv++ check --diag-format=json smoke pass over curated corpus files",
     )
     parser.add_argument(
         "--corpus-dir",
@@ -430,7 +308,9 @@ def main() -> int:
                     matched = scalar_ok and (scalar_out == iv_out)
                     entry: dict[str, object] = {"status": "match" if matched else "mismatch"}
                     if not matched:
-                        entry["diff"] = unified_diff_snippet("sv++", scalar_out, "iverilog", iv_out or "")
+                        entry["diff"] = unified_diff_snippet(
+                            "sv++", scalar_out, "iverilog", iv_out or ""
+                        )
                         fixture_ok = False
                     oracles["iverilog"] = entry
 
@@ -446,7 +326,9 @@ def main() -> int:
                         matched = scalar_ok and (scalar_out == vlt_out)
                         entry = {"status": "match" if matched else "mismatch"}
                         if not matched:
-                            entry["diff"] = unified_diff_snippet("sv++", scalar_out, "verilator", vlt_out or "")
+                            entry["diff"] = unified_diff_snippet(
+                                "sv++", scalar_out, "verilator", vlt_out or ""
+                            )
                             fixture_ok = False
                         oracles["verilator"] = entry
 
@@ -459,7 +341,9 @@ def main() -> int:
                     matched = scalar_ok and (scalar_out == in_out)
                     entry = {"status": "match" if matched else "mismatch"}
                     if not matched:
-                        entry["diff"] = unified_diff_snippet("sv++", scalar_out, "insim", in_out or "")
+                        entry["diff"] = unified_diff_snippet(
+                            "sv++", scalar_out, "insim", in_out or ""
+                        )
                         fixture_ok = False
                     oracles["insim"] = entry
 
@@ -481,7 +365,9 @@ def main() -> int:
             if not scalar_ok:
                 rec["svpp_error"] = scalar.get("stderr") or scalar.get("stdout", "")[:400]
             elif not det_ok:
-                rec["determinism_diff"] = unified_diff_snippet("scalar", scalar_out, "parallel", parallel_out)
+                rec["determinism_diff"] = unified_diff_snippet(
+                    "scalar", scalar_out, "parallel", parallel_out
+                )
             case_results.append(rec)
 
     summary: dict[str, object] = {

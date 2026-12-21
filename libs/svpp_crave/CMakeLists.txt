@@ -1,5 +1,7 @@
 add_library(svpp_crave STATIC
   src/crave_solver.cpp
+  src/crave_solve_phases.cpp
+  src/crave_expr.cpp
   src/crave_lower.cpp
   src/crave_dynarray.cpp
   src/crave_unsat.cpp

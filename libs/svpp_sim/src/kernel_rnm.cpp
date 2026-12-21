@@ -1,3 +1,7 @@
+/// @file kernel_rnm.cpp
+/// @brief IEEE 1800-2023 §6.6.7 / §20.5 / §20.8 / §20.15 real-number modeling (RNM), user nettypes,
+/// and math/distribution functions.
+
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -119,10 +123,7 @@ void Kernel::Impl::CoerceAssignRhs(const ir::SimDesign& design, const ir::IrLval
     return;
   }
   if (rhs.is_real && lv.hvl_kind == ir::HvlKind::kNone && lv.width <= 64u) {
-    int64_t iv = 0;
-    if (std::isfinite(rhs.real_val) && rhs.real_val >= -9.0e18 && rhs.real_val <= 9.0e18) {
-      iv = static_cast<int64_t>(std::llround(rhs.real_val));
-    }
+    const int64_t iv = detail::SafeDoubleToI64(rhs.real_val);
     rhs.is_real = false;
     rhs.logic = Logic4::FromI64(std::max<uint32_t>(1u, lv.width), iv, lv.is_signed);
   }
@@ -242,11 +243,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRnmSysFunc(const ir::SimDesign& design,
       } else if (node.kind == ir::SysFuncKind::kDistNormal) {
         const double mean = EvalValAsDouble(eval_arg(1));
         const double stddev = std::max(0.0, EvalValAsDouble(eval_arg(2)));
-        sample = static_cast<int64_t>(std::llround(mean + stddev * NextStandardNormal(seed)));
+        sample = detail::SafeDoubleToI64(mean + stddev * NextStandardNormal(seed));
       } else if (node.kind == ir::SysFuncKind::kDistExponential) {
         const double mean = std::max(1e-12, EvalValAsDouble(eval_arg(1)));
         const double u = std::max(1e-15, NextDistUniform01(seed));
-        sample = static_cast<int64_t>(std::llround(-mean * std::log(u)));
+        sample = detail::SafeDoubleToI64(-mean * std::log(u));
       } else if (node.kind == ir::SysFuncKind::kDistPoisson) {
         const double mean = std::max(0.0, EvalValAsDouble(eval_arg(1)));
         if (mean <= 30.0) {
@@ -259,21 +260,21 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRnmSysFunc(const ir::SimDesign& design,
           } while (prod > lim && k < 10000);
           sample = k - 1;
         } else {
-          sample = std::max<int64_t>(0, static_cast<int64_t>(std::llround(
-                                            mean + std::sqrt(mean) * NextStandardNormal(seed))));
+          sample = std::max<int64_t>(
+              0, detail::SafeDoubleToI64(mean + std::sqrt(mean) * NextStandardNormal(seed)));
         }
       } else if (node.kind == ir::SysFuncKind::kDistChiSquare) {
         const double dof = std::max(1.0, EvalValAsDouble(eval_arg(1)));
-        sample = static_cast<int64_t>(std::llround(2.0 * NextGamma(seed, dof * 0.5)));
+        sample = detail::SafeDoubleToI64(2.0 * NextGamma(seed, dof * 0.5));
       } else if (node.kind == ir::SysFuncKind::kDistT) {
         const double dof = std::max(1.0, EvalValAsDouble(eval_arg(1)));
         const double z = NextStandardNormal(seed);
         const double v = std::max(1e-12, 2.0 * NextGamma(seed, dof * 0.5));
-        sample = static_cast<int64_t>(std::llround(z / std::sqrt(v / dof)));
+        sample = detail::SafeDoubleToI64(z / std::sqrt(v / dof));
       } else if (node.kind == ir::SysFuncKind::kDistErlang) {
         const double k_stage = std::max(1.0, EvalValAsDouble(eval_arg(1)));
         const double mean = std::max(0.0, EvalValAsDouble(eval_arg(2)));
-        sample = static_cast<int64_t>(std::llround((mean / k_stage) * NextGamma(seed, k_stage)));
+        sample = detail::SafeDoubleToI64((mean / k_stage) * NextGamma(seed, k_stage));
       }
       // Write updated seed back to inout arg0.
       if (!node.arg_lvals.empty() && mut_state_for_calls_ != nullptr) {

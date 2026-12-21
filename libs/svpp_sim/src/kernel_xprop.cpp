@@ -1,20 +1,52 @@
 // =============================================================================
-// svpp_sim/src/kernel_xprop.cpp — X-Prop Runtime Init, Overlay, If/Loop/Edge
+// svpp_sim/src/kernel_xprop.cpp — X-Prop Init, Scope Filtering & Overlay Merge
+// =============================================================================
+//
+// HOW THIS MODULE WORKS
+// ---------------------
+// Implements the core X-Propagation runtime infrastructure for `Kernel::Impl`:
+//   1. Scope/module enablement (`InitXPropRuntime`, `IsXPropEnabled`,
+//      `ActiveXPropMode`, `IsXPropClockEnabled`) using Layer-0/IR glob matching
+//      (`svpp::ir::GlobMatchHier`) with ancestor inheritance and exclude lists.
+//   2. Mergeability predicate (`xprop_detail::IsStmtXPropMergeable`) and bit-
+//      mask utilities (`MakeSliceMask`, `OrMask`, `IsUnknownCond`) guarding
+//      which control-flow bodies can safely execute under speculative overlays.
+//   3. Hierarchical speculative overlays (`ReadXPropOverlaySig/Arr`,
+//      `RecordXPropOverlaySig/Arr/LocalWrite`) that capture blocking, NBA, and
+//      local writes per arm without mutating live simulation state.
+//   4. Arm value reconciliation (`MergeArmValues`, `MergeXPropOverlaysAndCommit`)
+//      implementing both pessimistic `kXMerge` (all written bits -> `X`) and
+//      optimistic `kTMerge` (bitwise consensus, differing bits -> `X`).
+//
+// Invariants:
+// - Nested overlays (`xprop_overlay_ != nullptr`) ALWAYS clamp 2-state signals
+//   and 2-state arrays via `ToTwoState()` on write and merge so 2-state targets
+//   never retain `X` bits during subsequent speculative reads.
+// - Top-level commits (`xprop_overlay_ == nullptr`) delegate to
+//   `CommitSignalWrite` / `CommitArrayWrite` (and NBA queues) BEFORE 2-state
+//   clamping so `WarnTwoStateXLoss` telemetry fires accurately.
+// - Slice bit-index arithmetic uses `detail::AddI64Wrap` to avoid signed
+//   integer overflow UB on extreme 64-bit offsets.
 // =============================================================================
 
-#include <fmt/format.h>
+/// @file kernel_xprop.cpp
+/// @brief X-Propagation runtime initialization, mergeability analysis,
+///        speculative overlay I/O, and arm-merge commit engine.
 
 #include <algorithm>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "kernel_xprop_internal.hpp"
+#include "svpp/ir/gls_timing.hpp"
 
 namespace svpp::sim {
 
@@ -26,33 +58,8 @@ uint64_t PackArrKey(ArrayId arr, uint32_t linear_idx) noexcept {
   return (static_cast<uint64_t>(arr.Index()) << 32u) | static_cast<uint64_t>(linear_idx);
 }
 
-bool MatchGlobText(std::string_view pat, std::string_view text) noexcept {
-  size_t pi = 0;
-  size_t ti = 0;
-  size_t star_pi = std::string_view::npos;
-  size_t star_ti = 0;
-  while (ti < text.size()) {
-    if (pi < pat.size() && (pat[pi] == '?' || pat[pi] == text[ti])) {
-      ++pi;
-      ++ti;
-    } else if (pi < pat.size() && pat[pi] == '*') {
-      star_pi = pi++;
-      star_ti = ti;
-    } else if (star_pi != std::string_view::npos) {
-      pi = star_pi + 1u;
-      ti = ++star_ti;
-    } else {
-      return false;
-    }
-  }
-  while (pi < pat.size() && pat[pi] == '*') {
-    ++pi;
-  }
-  return pi == pat.size();
-}
-
 bool MatchScopeOrDescendant(std::string_view pat, std::string_view full_path) noexcept {
-  if (MatchGlobText(pat, full_path)) {
+  if (ir::GlobMatchHier(pat, full_path)) {
     return true;
   }
   if (full_path.size() > pat.size() && full_path.starts_with(pat) && full_path[pat.size()] == '.') {
@@ -61,6 +68,10 @@ bool MatchScopeOrDescendant(std::string_view pat, std::string_view full_path) no
   return false;
 }
 
+/// Reconciles speculative per-arm values over the union of written bit positions:
+/// - `kXMerge`: every bit touched by any arm becomes `X` (pessimistic).
+/// - `kTMerge`: bitwise consensus across all arms; bits that agree keep their
+///   known value, bits that disagree or contain `X`/`Z` become `X`.
 Logic4 MergeArmValues(const Logic4& base_val, const std::vector<Logic4>& arm_vals,
                       const Logic4& any_written_mask, XPropMode mode, uint32_t width,
                       bool is_signed) {
@@ -107,7 +118,7 @@ Logic4 MakeSliceMask(uint32_t total_width, std::optional<int64_t> slice_lsb, uin
   }
   Logic4 mask = Logic4::Zero(total_width, false);
   for (uint32_t i = 0; i < slice_width; ++i) {
-    const int64_t dst = *slice_lsb + static_cast<int64_t>(i);
+    const int64_t dst = AddI64Wrap(*slice_lsb, static_cast<int64_t>(i));
     if (dst >= 0 && std::cmp_less(dst, total_width)) {
       mask.SetBit(static_cast<uint32_t>(dst), Bit4::kOne);
     }
@@ -190,7 +201,7 @@ void Kernel::Impl::MergeXPropOverlaysAndCommit(const ir::SimDesign& design, Stat
   const bool is_reactive =
       pid.IsValid() && pid.Index() < procs.size() && procs[pid.Index()].is_reactive;
 
-  // 1. Blocking signal writes.
+  // 1. Blocking signal writes (deterministic insertion order across arms).
   std::vector<uint32_t> blk_sigs;
   std::unordered_set<uint32_t> seen_blk_sigs;
   for (const auto& ov : arm_ovs) {
@@ -219,15 +230,19 @@ void Kernel::Impl::MergeXPropOverlaysAndCommit(const ir::SimDesign& design, Stat
         vals.push_back(base);
       }
     }
-    const Logic4 merged = MergeArmValues(base, vals, any_mask, mode, meta.width, meta.is_signed);
+    Logic4 merged = MergeArmValues(base, vals, any_mask, mode, meta.width, meta.is_signed);
     if (xprop_overlay_ != nullptr) {
+      if (!meta.four_state) {
+        merged = merged.ToTwoState();
+      }
       auto& dst_tbl = xprop_overlay_->sig_blocking;
       auto it = dst_tbl.find(sraw);
       if (it == dst_tbl.end()) {
         xprop_overlay_->sig_blocking_order.push_back(sraw);
-        dst_tbl.emplace(sraw, XPropOverlay::Entry{.value = merged, .written_mask = any_mask});
+        dst_tbl.emplace(sraw,
+                        XPropOverlay::Entry{.value = std::move(merged), .written_mask = any_mask});
       } else {
-        it->second.value = merged;
+        it->second.value = std::move(merged);
         it->second.written_mask = xprop_detail::OrMask(it->second.written_mask, any_mask);
       }
     } else {
@@ -267,15 +282,19 @@ void Kernel::Impl::MergeXPropOverlaysAndCommit(const ir::SimDesign& design, Stat
         vals.push_back(base);
       }
     }
-    const Logic4 merged = MergeArmValues(base, vals, any_mask, mode, meta.width, meta.is_signed);
+    Logic4 merged = MergeArmValues(base, vals, any_mask, mode, meta.width, meta.is_signed);
     if (xprop_overlay_ != nullptr) {
+      if (!meta.four_state) {
+        merged = merged.ToTwoState();
+      }
       auto& dst_tbl = xprop_overlay_->sig_nba;
       auto it = dst_tbl.find(sraw);
       if (it == dst_tbl.end()) {
         xprop_overlay_->sig_nba_order.push_back(sraw);
-        dst_tbl.emplace(sraw, XPropOverlay::Entry{.value = merged, .written_mask = any_mask});
+        dst_tbl.emplace(sraw,
+                        XPropOverlay::Entry{.value = std::move(merged), .written_mask = any_mask});
       } else {
-        it->second.value = merged;
+        it->second.value = std::move(merged);
         it->second.written_mask = xprop_detail::OrMask(it->second.written_mask, any_mask);
       }
     } else {
@@ -283,7 +302,7 @@ void Kernel::Impl::MergeXPropOverlaysAndCommit(const ir::SimDesign& design, Stat
           .sig = sid,
           .slice_lsb = std::nullopt,
           .slice_width = 0,
-          .value = merged,
+          .value = std::move(merged),
           .driver = pid,
       });
     }
@@ -319,15 +338,19 @@ void Kernel::Impl::MergeXPropOverlaysAndCommit(const ir::SimDesign& design, Stat
         vals.push_back(base);
       }
     }
-    const Logic4 merged = MergeArmValues(base, vals, any_mask, mode, am.elem_width, am.elem_signed);
+    Logic4 merged = MergeArmValues(base, vals, any_mask, mode, am.elem_width, am.elem_signed);
     if (xprop_overlay_ != nullptr) {
+      if (!am.elem_four_state) {
+        merged = merged.ToTwoState();
+      }
       auto& dst_tbl = xprop_overlay_->arr_blocking;
       auto it = dst_tbl.find(key);
       if (it == dst_tbl.end()) {
         xprop_overlay_->arr_blocking_order.push_back(key);
-        dst_tbl.emplace(key, XPropOverlay::Entry{.value = merged, .written_mask = any_mask});
+        dst_tbl.emplace(key,
+                        XPropOverlay::Entry{.value = std::move(merged), .written_mask = any_mask});
       } else {
-        it->second.value = merged;
+        it->second.value = std::move(merged);
         it->second.written_mask = xprop_detail::OrMask(it->second.written_mask, any_mask);
       }
     } else {
@@ -369,15 +392,19 @@ void Kernel::Impl::MergeXPropOverlaysAndCommit(const ir::SimDesign& design, Stat
         vals.push_back(base);
       }
     }
-    const Logic4 merged = MergeArmValues(base, vals, any_mask, mode, am.elem_width, am.elem_signed);
+    Logic4 merged = MergeArmValues(base, vals, any_mask, mode, am.elem_width, am.elem_signed);
     if (xprop_overlay_ != nullptr) {
+      if (!am.elem_four_state) {
+        merged = merged.ToTwoState();
+      }
       auto& dst_tbl = xprop_overlay_->arr_nba;
       auto it = dst_tbl.find(key);
       if (it == dst_tbl.end()) {
         xprop_overlay_->arr_nba_order.push_back(key);
-        dst_tbl.emplace(key, XPropOverlay::Entry{.value = merged, .written_mask = any_mask});
+        dst_tbl.emplace(key,
+                        XPropOverlay::Entry{.value = std::move(merged), .written_mask = any_mask});
       } else {
-        it->second.value = merged;
+        it->second.value = std::move(merged);
         it->second.written_mask = xprop_detail::OrMask(it->second.written_mask, any_mask);
       }
     } else {
@@ -386,7 +413,7 @@ void Kernel::Impl::MergeXPropOverlaysAndCommit(const ir::SimDesign& design, Stat
           .linear_idx = lin,
           .slice_lsb = std::nullopt,
           .slice_width = 0,
-          .value = merged,
+          .value = std::move(merged),
       });
     }
   }
@@ -455,7 +482,7 @@ void Kernel::Impl::InitXPropRuntime(const ir::SimDesign& design) {
          ++guard) {
       const ir::SimScope& sc = design.scopes[cur.Index()];
       for (const std::string& pat : xopt.exclude) {
-        if (MatchScopeOrDescendant(pat, sc.full_path) || MatchGlobText(pat, sc.module_name)) {
+        if (MatchScopeOrDescendant(pat, sc.full_path) || ir::GlobMatchHier(pat, sc.module_name)) {
           return true;
         }
       }
@@ -482,7 +509,7 @@ void Kernel::Impl::InitXPropRuntime(const ir::SimDesign& design) {
         }
       }
       for (const std::string& mpat : xopt.modules) {
-        if (MatchGlobText(mpat, sc.module_name)) {
+        if (ir::GlobMatchHier(mpat, sc.module_name)) {
           return true;
         }
       }
@@ -682,289 +709,6 @@ void Kernel::Impl::RecordXPropOverlayLocalWrite(uint32_t slot, uint32_t width,
   } else {
     it->second = xprop_detail::OrMask(it->second, sm);
   }
-}
-
-void Kernel::Impl::EvalXPropSpeculativeStmt(const ir::SimDesign& design, StateBuffer& state,
-                                            ProcessId pid, const ir::IrStmt* stmt,
-                                            std::vector<Logic4>& locals, uint64_t now,
-                                            uint64_t& loop_iters) {
-  if (stmt == nullptr || runtime_error.has_value()) {
-    return;
-  }
-  std::visit(
-      [&](const auto& node) {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ir::NopStmt>) {
-          return;
-        } else if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
-          for (const ir::IrStmtPtr& s : node.stmts) {
-            EvalXPropSpeculativeStmt(design, state, pid, s.get(), locals, now, loop_iters);
-            if (runtime_error.has_value()) {
-              return;
-            }
-          }
-        } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          EvalVal rhs = EvalExpr(design, state, *node.rhs, locals, now, 0, node.lhs.width);
-          CoerceAssignRhs(design, node.lhs, rhs);
-          if (node.non_blocking) {
-            ScheduleNbaLvalue(design, state, node.lhs, rhs.logic, locals, now, pid);
-          } else {
-            CommitBlockingLvalue(
-                design, state, node.lhs, rhs.logic, locals, now, pid,
-                rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt);
-          }
-        } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
-          const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, 0);
-          if (xprop_detail::IsUnknownCond(c.logic) &&
-              TryExecXPropIf(design, state, pid, stmt, node, c.logic, locals, now)) {
-            return;
-          }
-          if (c.logic.IsTrue()) {
-            EvalXPropSpeculativeStmt(design, state, pid, node.then_branch.get(), locals, now,
-                                     loop_iters);
-          } else if (node.else_branch != nullptr) {
-            EvalXPropSpeculativeStmt(design, state, pid, node.else_branch.get(), locals, now,
-                                     loop_iters);
-          }
-        } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
-          if (TryExecXPropCase(design, state, pid, stmt, node, locals, now)) {
-            return;
-          }
-          const CaseSelectResult cs = EvalCaseSelect(design, state, node, locals, now, 0);
-          if (cs.chosen_body != nullptr) {
-            EvalXPropSpeculativeStmt(design, state, pid, cs.chosen_body, locals, now, loop_iters);
-          }
-        } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
-          for (const ir::IrStmtPtr& init_s : node.init) {
-            EvalXPropSpeculativeStmt(design, state, pid, init_s.get(), locals, now, loop_iters);
-          }
-          while (!runtime_error.has_value()) {
-            if (node.cond != nullptr) {
-              const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, 0);
-              if (xprop_detail::IsUnknownCond(c.logic)) {
-                (void)TryExecXPropLoop(design, state, pid, node.body.get(), &node.step, stmt->loc,
-                                       "for", "", c.logic, locals, now);
-                break;
-              }
-              if (!c.logic.IsTrue()) {
-                break;
-              }
-            }
-            if (!CheckLoopBudget(loop_iters, stmt->loc)) {
-              break;
-            }
-            EvalXPropSpeculativeStmt(design, state, pid, node.body.get(), locals, now, loop_iters);
-            for (const ir::IrStmtPtr& step_s : node.step) {
-              EvalXPropSpeculativeStmt(design, state, pid, step_s.get(), locals, now, loop_iters);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, ir::WhileIrStmt>) {
-          bool first = true;
-          while (!runtime_error.has_value()) {
-            if (!(first && node.is_do_while)) {
-              const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, 0);
-              if (xprop_detail::IsUnknownCond(c.logic)) {
-                (void)TryExecXPropLoop(design, state, pid, node.body.get(), nullptr, stmt->loc,
-                                       "while", "", c.logic, locals, now);
-                break;
-              }
-              if (!c.logic.IsTrue()) {
-                break;
-              }
-            }
-            first = false;
-            if (!CheckLoopBudget(loop_iters, stmt->loc)) {
-              break;
-            }
-            EvalXPropSpeculativeStmt(design, state, pid, node.body.get(), locals, now, loop_iters);
-          }
-        } else if constexpr (std::is_same_v<T, ir::RepeatIrStmt>) {
-          const EvalVal cnt = EvalExpr(design, state, *node.count, locals, now, 0);
-          if (!cnt.logic.IsKnown()) {
-            (void)TryExecXPropLoop(design, state, pid, node.body.get(), nullptr, stmt->loc,
-                                   "repeat", "", cnt.logic, locals, now);
-            return;
-          }
-          const auto n =
-              static_cast<int64_t>(cnt.logic.Resize(64, cnt.logic.IsSigned()).ToU64().value_or(0));
-          for (int64_t k = 0; k < n && !runtime_error.has_value(); ++k) {
-            if (!CheckLoopBudget(loop_iters, stmt->loc)) {
-              break;
-            }
-            EvalXPropSpeculativeStmt(design, state, pid, node.body.get(), locals, now, loop_iters);
-          }
-        }
-      },
-      stmt->node);
-}
-
-bool Kernel::Impl::TryExecXPropIf(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
-                                  const ir::IrStmt* cur_stmt, const ir::IfIrStmt& node,
-                                  const Logic4& cond_val, std::vector<Logic4>& locals,
-                                  uint64_t now) {
-  const XPropMode mode = ActiveXPropMode(pid);
-  if (mode == XPropMode::kOff || !xprop_detail::IsUnknownCond(cond_val)) {
-    return false;
-  }
-  if (!xprop_detail::IsStmtXPropMergeable(node.then_branch.get()) ||
-      !xprop_detail::IsStmtXPropMergeable(node.else_branch.get())) {
-    return false;
-  }
-
-  std::vector<Logic4> base_locals = (xprop_overlay_ != nullptr || current_shared_cells_ == nullptr)
-                                        ? locals
-                                        : SnapshotEffectiveLocals(locals, *current_shared_cells_);
-
-  std::vector<XPropOverlay> arm_ovs(2u);
-  std::vector<std::vector<Logic4>> arm_locals(2u, base_locals);
-
-  XPropOverlay* saved_ov = xprop_overlay_;
-  std::vector<uint32_t>* saved_shared = current_shared_cells_;
-  current_shared_cells_ = nullptr;
-  uint64_t spec_iters = 0;
-
-  arm_ovs[0].parent = saved_ov;
-  xprop_overlay_ = &arm_ovs[0];
-  EvalXPropSpeculativeStmt(design, state, pid, node.then_branch.get(), arm_locals[0], now,
-                           spec_iters);
-
-  arm_ovs[1].parent = saved_ov;
-  xprop_overlay_ = &arm_ovs[1];
-  EvalXPropSpeculativeStmt(design, state, pid, node.else_branch.get(), arm_locals[1], now,
-                           spec_iters);
-
-  xprop_overlay_ = saved_ov;
-  current_shared_cells_ = saved_shared;
-
-  ++xprop_merges;
-  if (saved_ov == nullptr && owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
-    owner_kernel_->hook_->OnBranchDecision(BranchDecision{
-        .time = now,
-        .delta = current_delta,
-        .process = pid,
-        .loc = (cur_stmt != nullptr) ? cur_stmt->loc : SourceLoc::Unknown(),
-        .kind = (mode == XPropMode::kTMerge) ? "if (xprop-tmerge)" : "if (xprop-xmerge)",
-        .condition = node.cond_text,
-        .evaluated = cond_val.FormatCompactSv(),
-        .taken = true,
-        .xprop_merged = true,
-        .arm_index = -1,
-    });
-  }
-
-  MergeXPropOverlaysAndCommit(design, state, pid, mode, arm_ovs, arm_locals, locals, now);
-  return true;
-}
-
-bool Kernel::Impl::TryExecXPropLoop(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
-                                    const ir::IrStmt* body, const std::vector<ir::IrStmtPtr>* step,
-                                    SourceLoc loc, std::string_view kind,
-                                    std::string_view cond_text, const Logic4& cond_val,
-                                    std::vector<Logic4>& locals, uint64_t now) {
-  const XPropMode mode = ActiveXPropMode(pid);
-  if (mode == XPropMode::kOff || !xprop_detail::IsStmtXPropMergeable(body)) {
-    return false;
-  }
-  if (step != nullptr) {
-    for (const ir::IrStmtPtr& st : *step) {
-      if (!xprop_detail::IsStmtXPropMergeable(st.get())) {
-        return false;
-      }
-    }
-  }
-
-  std::vector<Logic4> base_locals = (xprop_overlay_ != nullptr || current_shared_cells_ == nullptr)
-                                        ? locals
-                                        : SnapshotEffectiveLocals(locals, *current_shared_cells_);
-
-  std::vector<XPropOverlay> arm_ovs(2u);
-  std::vector<std::vector<Logic4>> arm_locals(2u, base_locals);
-
-  XPropOverlay* saved_ov = xprop_overlay_;
-  std::vector<uint32_t>* saved_shared = current_shared_cells_;
-  current_shared_cells_ = nullptr;
-  uint64_t spec_iters = 0;
-
-  arm_ovs[0].parent = saved_ov;
-  arm_ovs[1].parent = saved_ov;
-  xprop_overlay_ = &arm_ovs[1];
-  EvalXPropSpeculativeStmt(design, state, pid, body, arm_locals[1], now, spec_iters);
-  if (step != nullptr) {
-    for (const ir::IrStmtPtr& st : *step) {
-      EvalXPropSpeculativeStmt(design, state, pid, st.get(), arm_locals[1], now, spec_iters);
-    }
-  }
-
-  xprop_overlay_ = saved_ov;
-  current_shared_cells_ = saved_shared;
-
-  ++xprop_merges;
-  if (saved_ov == nullptr && owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
-    owner_kernel_->hook_->OnBranchDecision(BranchDecision{
-        .time = now,
-        .delta = current_delta,
-        .process = pid,
-        .loc = loc,
-        .kind = fmt::format("{} (xprop-{})", kind, XPropModeName(mode)),
-        .condition = std::string(cond_text),
-        .evaluated = cond_val.FormatCompactSv(),
-        .taken = true,
-        .xprop_merged = true,
-        .arm_index = -1,
-    });
-  }
-
-  MergeXPropOverlaysAndCommit(design, state, pid, mode, arm_ovs, arm_locals, locals, now);
-  return true;
-}
-
-bool Kernel::Impl::TryExecXPropAmbiguousEdge(const ir::SimDesign& design, StateBuffer& state,
-                                             ProcessId pid, const ir::IrStmt* body,
-                                             std::vector<Logic4>& locals, uint64_t now) {
-  const XPropMode mode = ActiveXPropMode(pid);
-  if (mode == XPropMode::kOff || !IsXPropClockEnabled(pid) ||
-      !xprop_detail::IsStmtXPropMergeable(body)) {
-    return false;
-  }
-
-  std::vector<Logic4> base_locals = (xprop_overlay_ != nullptr || current_shared_cells_ == nullptr)
-                                        ? locals
-                                        : SnapshotEffectiveLocals(locals, *current_shared_cells_);
-
-  std::vector<XPropOverlay> arm_ovs(2u);
-  std::vector<std::vector<Logic4>> arm_locals(2u, base_locals);
-
-  XPropOverlay* saved_ov = xprop_overlay_;
-  std::vector<uint32_t>* saved_shared = current_shared_cells_;
-  current_shared_cells_ = nullptr;
-  uint64_t spec_iters = 0;
-
-  arm_ovs[0].parent = saved_ov;
-  arm_ovs[1].parent = saved_ov;
-  xprop_overlay_ = &arm_ovs[1];
-  EvalXPropSpeculativeStmt(design, state, pid, body, arm_locals[1], now, spec_iters);
-
-  xprop_overlay_ = saved_ov;
-  current_shared_cells_ = saved_shared;
-
-  ++xprop_merges;
-  if (saved_ov == nullptr && owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
-    owner_kernel_->hook_->OnBranchDecision(BranchDecision{
-        .time = now,
-        .delta = current_delta,
-        .process = pid,
-        .loc = (body != nullptr) ? body->loc : SourceLoc::Unknown(),
-        .kind = (mode == XPropMode::kTMerge) ? "edge (xprop-tmerge)" : "edge (xprop-xmerge)",
-        .condition = "ambiguous clock/reset edge",
-        .evaluated = "x",
-        .taken = true,
-        .xprop_merged = true,
-        .arm_index = -1,
-    });
-  }
-
-  MergeXPropOverlaysAndCommit(design, state, pid, mode, arm_ovs, arm_locals, locals, now);
-  return true;
 }
 
 }  // namespace svpp::sim

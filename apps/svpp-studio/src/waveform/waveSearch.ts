@@ -10,8 +10,10 @@ import {
   stripHexPrefix,
 } from "./formatters";
 
+/** Search predicate mode supported by the `svWave` toolbar search bar. */
 export type WaveSearchMode = "eq" | "neq" | "rising" | "falling" | "any_edge" | "xz";
 
+/** Match timestamp, formatted value, and segment index returned by waveform search. */
 export interface WaveSearchResult {
   time: number;
   value: string;

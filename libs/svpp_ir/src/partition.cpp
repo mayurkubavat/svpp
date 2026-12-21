@@ -1,3 +1,7 @@
+/// @file partition.cpp
+/// @brief Deterministic write-set analysis, parallel/fast-path eligibility classification,
+///        and LPT-balanced bucket partitioning (`BuildPartitionPlan`).
+
 #include "svpp/ir/partition.hpp"
 
 #include <algorithm>
@@ -5,6 +9,8 @@
 #include <type_traits>
 #include <unordered_set>
 #include <variant>
+
+#include "partition_internal.hpp"
 
 namespace svpp::ir {
 
@@ -19,7 +25,8 @@ bool IsNumericSignal(const SimDesign& design, SignalId sig) noexcept {
 }
 
 bool IsNumericArray(const SimDesign& design, ArrayId arr) noexcept {
-  return arr.IsValid() && arr.Index() < design.arrays.size();
+  return arr.IsValid() && arr.Index() < design.arrays.size() &&
+         design.arrays[arr.Index()].hvl_elem_kind == HvlKind::kNone;
 }
 
 bool AllLocalsNumeric(const SimProcess& proc) noexcept {
@@ -93,8 +100,8 @@ bool IsParallelSafeExpr(const SimDesign& design, const IrExpr& expr, bool allow_
           }
           return true;
         } else if constexpr (std::is_same_v<T, SliceIrExpr>) {
-          // The pure worker evaluator cannot report a failing active-tag check.
-          if (node.tag_check) {
+          // Pure workers cannot report tag errors or access real/string pools.
+          if (node.tag_check || node.is_real || node.is_string) {
             return false;
           }
           return (node.base == nullptr ||
@@ -102,7 +109,7 @@ bool IsParallelSafeExpr(const SimDesign& design, const IrExpr& expr, bool allow_
                  (node.lsb_expr == nullptr ||
                   IsParallelSafeExpr(design, *node.lsb_expr, allow_locals, cost));
         } else if constexpr (std::is_same_v<T, CastIrExpr>) {
-          if (node.to_real || node.from_real_to_int) {
+          if (node.to_real || node.from_real_to_int || node.to_string || node.to_string_id) {
             return false;
           }
           return node.operand == nullptr ||
@@ -292,6 +299,36 @@ bool IsParallelSafePureStmt(const SimDesign& design, const IrStmt& stmt, bool ff
 }
 
 void CollectExprReadSignals(const IrExpr& expr, std::unordered_set<uint32_t>& sigs,
+                            std::unordered_set<uint32_t>& arrs);
+
+void CollectLvalReadSignals(const IrLvalue& lval, std::unordered_set<uint32_t>& sigs,
+                            std::unordered_set<uint32_t>& arrs) {
+  std::visit(
+      [&](const auto& target) {
+        using T = std::decay_t<decltype(target)>;
+        if constexpr (std::is_same_v<T, SignalLval> || std::is_same_v<T, LocalLval>) {
+          if (target.slice.has_value() && target.slice->lsb_expr != nullptr) {
+            CollectExprReadSignals(*target.slice->lsb_expr, sigs, arrs);
+          }
+        } else if constexpr (std::is_same_v<T, ArrayLval>) {
+          for (const IrExprPtr& idx : target.indices) {
+            if (idx != nullptr) {
+              CollectExprReadSignals(*idx, sigs, arrs);
+            }
+          }
+          if (target.slice.has_value() && target.slice->lsb_expr != nullptr) {
+            CollectExprReadSignals(*target.slice->lsb_expr, sigs, arrs);
+          }
+        } else if constexpr (std::is_same_v<T, ConcatLval>) {
+          for (const IrLvalue& part : target.parts) {
+            CollectLvalReadSignals(part, sigs, arrs);
+          }
+        }
+      },
+      lval.target);
+}
+
+void CollectExprReadSignals(const IrExpr& expr, std::unordered_set<uint32_t>& sigs,
                             std::unordered_set<uint32_t>& arrs) {
   std::visit(
       [&](const auto& node) {
@@ -306,7 +343,12 @@ void CollectExprReadSignals(const IrExpr& expr, std::unordered_set<uint32_t>& si
             }
           }
         } else if constexpr (std::is_same_v<T, AssignmentIrExpr>) {
-          CollectExprReadSignals(*node.rhs, sigs, arrs);
+          if (node.lhs != nullptr) {
+            CollectLvalReadSignals(*node.lhs, sigs, arrs);
+          }
+          if (node.rhs != nullptr) {
+            CollectExprReadSignals(*node.rhs, sigs, arrs);
+          }
         } else if constexpr (std::is_same_v<T, UnaryIrExpr>) {
           if (node.operand != nullptr) {
             CollectExprReadSignals(*node.operand, sigs, arrs);
@@ -328,8 +370,16 @@ void CollectExprReadSignals(const IrExpr& expr, std::unordered_set<uint32_t>& si
           if (node.else_expr != nullptr) {
             CollectExprReadSignals(*node.else_expr, sigs, arrs);
           }
-        } else if constexpr (std::is_same_v<T, ConcatIrExpr> ||
-                             std::is_same_v<T, ReplicateIrExpr>) {
+        } else if constexpr (std::is_same_v<T, ConcatIrExpr>) {
+          for (const IrExprPtr& el : node.parts) {
+            if (el != nullptr) {
+              CollectExprReadSignals(*el, sigs, arrs);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ReplicateIrExpr>) {
+          if (node.dyn_count != nullptr) {
+            CollectExprReadSignals(*node.dyn_count, sigs, arrs);
+          }
           for (const IrExprPtr& el : node.parts) {
             if (el != nullptr) {
               CollectExprReadSignals(*el, sigs, arrs);
@@ -424,8 +474,20 @@ bool IsSplittableIndependentCombStmt(const IrStmt* body, bool has_locals, uint32
     if (asgn == nullptr || asgn->non_blocking || asgn->rhs == nullptr) {
       return false;
     }
-    if (!CollectLvalTargets(asgn->lhs, write_sigs, write_arrs, read_sigs, read_arrs)) {
+    std::unordered_set<uint32_t> stmt_write_sigs;
+    std::unordered_set<uint32_t> stmt_write_arrs;
+    if (!CollectLvalTargets(asgn->lhs, stmt_write_sigs, stmt_write_arrs, read_sigs, read_arrs)) {
       return false;
+    }
+    for (uint32_t ws : stmt_write_sigs) {
+      if (!write_sigs.insert(ws).second) {
+        return false;  // WAW hazard across statements (including disjoint bit-slices).
+      }
+    }
+    for (uint32_t wa : stmt_write_arrs) {
+      if (!write_arrs.insert(wa).second) {
+        return false;
+      }
     }
     CollectExprReadSignals(*asgn->rhs, read_sigs, read_arrs);
   }
@@ -493,182 +555,6 @@ bool IsParallelSafeGate(const SimDesign& design, const SimProcess& proc, uint32_
   return true;
 }
 
-void ScanStmtForceTargets(const IrStmt* stmt, std::vector<bool>& forced_sigs,
-                          bool& any_force) noexcept {
-  if (stmt == nullptr) {
-    return;
-  }
-  std::visit(
-      [&](const auto& node) {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ForceReleaseIrStmt>) {
-          any_force = true;
-          if (node.signal.IsValid() && node.signal.Index() < forced_sigs.size()) {
-            forced_sigs[node.signal.Index()] = true;
-          }
-        } else if constexpr (std::is_same_v<T, BlockIrStmt>) {
-          for (const IrStmtPtr& s : node.stmts) {
-            ScanStmtForceTargets(s.get(), forced_sigs, any_force);
-          }
-        } else if constexpr (std::is_same_v<T, IfIrStmt>) {
-          ScanStmtForceTargets(node.then_branch.get(), forced_sigs, any_force);
-          ScanStmtForceTargets(node.else_branch.get(), forced_sigs, any_force);
-        } else if constexpr (std::is_same_v<T, CaseIrStmt>) {
-          for (const CaseIrItem& item : node.items) {
-            ScanStmtForceTargets(item.body.get(), forced_sigs, any_force);
-          }
-        } else if constexpr (std::is_same_v<T, ForIrStmt>) {
-          ScanStmtForceTargets(node.body.get(), forced_sigs, any_force);
-        } else if constexpr (std::is_same_v<T, WhileIrStmt> || std::is_same_v<T, RepeatIrStmt> ||
-                             std::is_same_v<T, ForeverIrStmt> || std::is_same_v<T, DelayIrStmt> ||
-                             std::is_same_v<T, EventWaitIrStmt> ||
-                             std::is_same_v<T, WaitCondIrStmt> ||
-                             std::is_same_v<T, WaitEventHandleIrStmt> ||
-                             std::is_same_v<T, CycleDelayIrStmt>) {
-          ScanStmtForceTargets(node.body.get(), forced_sigs, any_force);
-        } else if constexpr (std::is_same_v<T, ForkIrStmt>) {
-          for (const IrStmtPtr& b : node.branches) {
-            ScanStmtForceTargets(b.get(), forced_sigs, any_force);
-          }
-        }
-      },
-      stmt->node);
-}
-
-bool IsTwoStateFastSignal(const SimDesign& design, const std::vector<bool>& forced_sigs,
-                          SignalId sig, bool for_write = false) noexcept {
-  if (!sig.IsValid() || sig.Index() >= design.signals.size()) {
-    return false;
-  }
-  if (sig.Index() < forced_sigs.size() && forced_sigs[sig.Index()]) {
-    return false;
-  }
-  const SimSignal& s = design.signals[sig.Index()];
-  if (s.hvl_kind != HvlKind::kNone || s.is_real || s.four_state || s.width == 0u || s.width > 32u) {
-    return false;
-  }
-  if (for_write && s.backing_net.IsValid()) {
-    return false;
-  }
-  return true;
-}
-
-bool IsTwoStateFastExpr(const SimDesign& design, const std::vector<bool>& forced_sigs,
-                        const IrExpr& expr) noexcept {
-  if (expr.cached_width > 32u) {
-    return false;
-  }
-  return std::visit(
-      [&](const auto& node) -> bool {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ConstExpr>) {
-          if (node.is_real || node.is_unsized_fill) {
-            return false;
-          }
-          return node.value.Width() <= 32u && node.value.IsKnown();
-        } else if constexpr (std::is_same_v<T, SignalReadExpr>) {
-          return IsTwoStateFastSignal(design, forced_sigs, node.signal);
-        } else if constexpr (std::is_same_v<T, LocalReadExpr>) {
-          return !node.four_state && node.width >= 1u && node.width <= 32u;
-        } else if constexpr (std::is_same_v<T, UnaryIrExpr>) {
-          if (node.op == IrUnaryOp::kPostInc || node.op == IrUnaryOp::kPreInc ||
-              node.op == IrUnaryOp::kPostDec || node.op == IrUnaryOp::kPreDec) {
-            return false;
-          }
-          return node.operand != nullptr && IsTwoStateFastExpr(design, forced_sigs, *node.operand);
-        } else if constexpr (std::is_same_v<T, BinaryIrExpr>) {
-          if (node.op == IrBinaryOp::kDiv || node.op == IrBinaryOp::kMod ||
-              node.op == IrBinaryOp::kPow || node.op == IrBinaryOp::kWildEq ||
-              node.op == IrBinaryOp::kWildNeq || node.op == IrBinaryOp::kImplies ||
-              node.op == IrBinaryOp::kIff) {
-            return false;
-          }
-          return node.lhs != nullptr && node.rhs != nullptr &&
-                 IsTwoStateFastExpr(design, forced_sigs, *node.lhs) &&
-                 IsTwoStateFastExpr(design, forced_sigs, *node.rhs);
-        } else if constexpr (std::is_same_v<T, TernaryIrExpr>) {
-          return node.cond != nullptr && node.then_expr != nullptr && node.else_expr != nullptr &&
-                 IsTwoStateFastExpr(design, forced_sigs, *node.cond) &&
-                 IsTwoStateFastExpr(design, forced_sigs, *node.then_expr) &&
-                 IsTwoStateFastExpr(design, forced_sigs, *node.else_expr);
-        } else if constexpr (std::is_same_v<T, CastIrExpr>) {
-          if (node.to_real || node.from_real_to_int || node.to_string_id ||
-              node.target_width > 32u) {
-            return false;
-          }
-          return node.operand != nullptr && IsTwoStateFastExpr(design, forced_sigs, *node.operand);
-        } else {
-          return false;
-        }
-      },
-      expr.node);
-}
-
-bool IsTwoStateFastLval(const SimDesign& design, const std::vector<bool>& forced_sigs,
-                        const IrLvalue& lval) noexcept {
-  if (lval.hvl_kind != HvlKind::kNone || lval.is_real || lval.four_state || lval.width == 0u ||
-      lval.width > 32u) {
-    return false;
-  }
-  if (const auto* sl = std::get_if<SignalLval>(&lval.target); sl != nullptr) {
-    return !sl->slice.has_value() && sl->clocking_skew == 0u &&
-           !sl->clocking_block_id.has_value() &&
-           IsTwoStateFastSignal(design, forced_sigs, sl->signal, /*for_write=*/true);
-  }
-  if (const auto* ll = std::get_if<LocalLval>(&lval.target); ll != nullptr) {
-    return !ll->slice.has_value() && !ll->four_state && ll->width >= 1u && ll->width <= 32u;
-  }
-  return false;
-}
-
-bool IsTwoStateFastStmt(const SimDesign& design, const std::vector<bool>& forced_sigs,
-                        const IrStmt& stmt) noexcept {
-  return std::visit(
-      [&](const auto& node) -> bool {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, NopStmt>) {
-          return true;
-        } else if constexpr (std::is_same_v<T, BlockIrStmt>) {
-          for (const IrStmtPtr& s : node.stmts) {
-            if (s != nullptr && !IsTwoStateFastStmt(design, forced_sigs, *s)) {
-              return false;
-            }
-          }
-          return true;
-        } else if constexpr (std::is_same_v<T, AssignIrStmt>) {
-          return node.intra_delay == nullptr && node.intra_cycle_delay == nullptr &&
-                 node.rhs != nullptr && IsTwoStateFastLval(design, forced_sigs, node.lhs) &&
-                 IsTwoStateFastExpr(design, forced_sigs, *node.rhs);
-        } else if constexpr (std::is_same_v<T, IfIrStmt>) {
-          if (node.cond == nullptr || !IsTwoStateFastExpr(design, forced_sigs, *node.cond)) {
-            return false;
-          }
-          if (node.then_branch != nullptr &&
-              !IsTwoStateFastStmt(design, forced_sigs, *node.then_branch)) {
-            return false;
-          }
-          if (node.else_branch != nullptr &&
-              !IsTwoStateFastStmt(design, forced_sigs, *node.else_branch)) {
-            return false;
-          }
-          return true;
-        } else {
-          return false;
-        }
-      },
-      stmt.node);
-}
-
-bool AllLocalsTwoStateFast(const SimProcess& proc) noexcept {
-  for (const LocalSlotMeta& lm : proc.locals) {
-    if (lm.hvl_kind != HvlKind::kNone || lm.is_real || lm.four_state || lm.width == 0u ||
-        lm.width > 32u) {
-      return false;
-    }
-  }
-  return true;
-}
-
 }  // namespace
 
 PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partitions) {
@@ -689,12 +575,13 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
   plan.process_cost.resize(n, 1u);
 
   for (const SimProcess& p : design.processes) {
-    ScanStmtForceTargets(p.body.get(), plan.signal_is_forced_target,
-                         plan.design_has_procedural_force);
+    detail::ScanStmtForceTargets(p.body.get(), plan.signal_is_forced_target,
+                                 plan.design_has_procedural_force);
   }
   for (const SimSubprogram& sub : design.subprograms) {
     for (const IrStmtPtr& s : sub.body) {
-      ScanStmtForceTargets(s.get(), plan.signal_is_forced_target, plan.design_has_procedural_force);
+      detail::ScanStmtForceTargets(s.get(), plan.signal_is_forced_target,
+                                   plan.design_has_procedural_force);
     }
   }
 
@@ -714,9 +601,17 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
       }
     } else if ((proc.kind == SimProcessKind::kAlwaysFf || proc.kind == SimProcessKind::kAlways) &&
                !proc.is_reactive && proc.body != nullptr && AllLocalsNumeric(proc)) {
+      auto has_iff = [](const std::vector<Sensitivity>& evs) noexcept {
+        for (const Sensitivity& s : evs) {
+          if (s.iff_expr != nullptr) {
+            return true;
+          }
+        }
+        return false;
+      };
       if (const auto* ew = std::get_if<EventWaitIrStmt>(&proc.body->node);
           ew != nullptr && !ew->events.empty() && ew->dynamic_events.empty() &&
-          ew->body != nullptr) {
+          !ew->sequence_monitor.has_value() && !has_iff(ew->events) && ew->body != nullptr) {
         if (proc.kind == SimProcessKind::kAlways && AllLevelEvents(ew->events)) {
           uint32_t comb_cost = 1u;
           if (IsParallelSafePureStmt(design, *ew->body, false, comb_cost)) {
@@ -730,20 +625,20 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
         }
       }
     }
-    if (!plan.design_has_procedural_force && AllLocalsTwoStateFast(proc)) {
+    if (!plan.design_has_procedural_force && detail::AllLocalsTwoStateFast(proc)) {
       if (plan.parallel_eligible[i] && proc.kind == SimProcessKind::kContinuousAssign &&
           !proc.cont_net_target.has_value() && proc.body != nullptr) {
         plan.two_state_cone_eligible[i] =
-            IsTwoStateFastStmt(design, plan.signal_is_forced_target, *proc.body);
+            detail::IsTwoStateFastStmt(design, plan.signal_is_forced_target, *proc.body);
       } else if (plan.parallel_comb_eligible[i] && proc.body != nullptr) {
         plan.two_state_cone_eligible[i] =
-            IsTwoStateFastStmt(design, plan.signal_is_forced_target, *proc.body);
+            detail::IsTwoStateFastStmt(design, plan.signal_is_forced_target, *proc.body);
       } else if ((plan.parallel_level_comb[i] || plan.parallel_ff_eligible[i]) &&
                  proc.body != nullptr) {
         if (const auto* ew = std::get_if<EventWaitIrStmt>(&proc.body->node);
             ew != nullptr && ew->body != nullptr) {
           plan.two_state_cone_eligible[i] =
-              IsTwoStateFastStmt(design, plan.signal_is_forced_target, *ew->body);
+              detail::IsTwoStateFastStmt(design, plan.signal_is_forced_target, *ew->body);
         }
       }
     }

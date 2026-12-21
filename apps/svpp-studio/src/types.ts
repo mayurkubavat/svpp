@@ -3,16 +3,26 @@
 
 import type { ThemeId } from "./themes";
 
+/** Numeric or text radix used to format multi-bit vectors in `svWave` and `svTree`. */
 export type Radix = "hex" | "bin" | "dec" | "signed" | "oct" | "ascii";
+/** Dockview multi-pane layout preset identifier. */
 export type LayoutPreset = "debug" | "wave-source" | "full" | "wide-wave" | "uvm" | "signoff" | "whatif";
+/** Top-level verification focus mode controlling active rail views and presets. */
 export type FocusMode = "debug" | "uvm" | "signoff" | "whatif";
+/** Alias for {@link ThemeId} representing the active workbench color theme. */
 export type ThemeMode = ThemeId;
+/** Identifier for one of the bundled runnable SystemVerilog demos. */
 export type DemoKey = "x-origin" | "counter" | "tristate";
+/** Active host-to-UI event transport mode. */
 export type SseTransportMode = "sse" | "polling" | "mock";
 
+/** Rendering style for a signal trace row (`digital`, stepped `analog`, or interpolated `analog_linear`). */
 export type TraceDisplayMode = "digital" | "analog" | "analog_linear";
+/** Row height preset for a waveform trace. */
 export type TraceRowHeight = "compact" | "normal" | "tall";
+/** Identifier of a built-in value decoder plugin selectable per signal trace. */
 export type TraceDecoderId = "none" | "fsm_enum" | "axi4_resp" | "apb_phase" | "riscv_rv32i" | "fixed_q8";
+/** Semantic color override preset for signal traces, groups, and markers. */
 export type TraceColorPreset =
   | "default"
   | "indigo"
@@ -22,6 +32,7 @@ export type TraceColorPreset =
   | "cyan"
   | "violet";
 
+/** Per-signal display configuration persisted in `.svppw` and `.svpp-session` layouts. */
 export interface TraceSignalConfig {
   radix?: Radix;
   color?: TraceColorPreset;
@@ -31,6 +42,7 @@ export interface TraceSignalConfig {
   groupId?: string | null;
 }
 
+/** Named collapsible (optionally nested) group of waveform signals. */
 export interface TraceGroup {
   id: string;
   name: string;
@@ -39,6 +51,7 @@ export interface TraceGroup {
   color?: TraceColorPreset;
 }
 
+/** Named, color-coded timestamp marker displayed on the `svWave` ruler and canvas. */
 export interface WaveMarker {
   id: string;
   label: string;
@@ -47,8 +60,10 @@ export interface WaveMarker {
   note?: string;
 }
 
+/** Visual connector geometry for a signal-to-signal timing relation arrow. */
 export type WaveRelationStyle = "spline" | "ortho" | "straight" | "span";
 
+/** Directed signal-to-signal timing or causal arrow rendered on the `svWave` canvas. */
 export interface WaveRelation {
   id: string;
   fromSignal: string;
@@ -61,6 +76,7 @@ export interface WaveRelation {
   source?: "manual" | "causal" | "mcp";
 }
 
+/** Collapsed idle time interval folded into a `≈` break on the waveform timeline. */
 export interface WaveTimeFold {
   id: string;
   tStart: number;
@@ -68,6 +84,7 @@ export interface WaveTimeFold {
   label?: string;
 }
 
+/** Reference clock signal configuration for cycle-index rulers and edge arrows. */
 export interface RefClockConfig {
   signal: string;
   edge?: "posedge" | "negedge";
@@ -75,6 +92,7 @@ export interface RefClockConfig {
   showCycleRuler?: boolean;
 }
 
+/** Incremental or full timing-diagram overlay patch pushed from the host or MCP. */
 export interface WaveDiagramPatch {
   op?: "merge" | "replace" | "clear";
   signals?: string[];
@@ -93,6 +111,7 @@ export interface WaveDiagramPatch {
   viewport?: UiViewport;
 }
 
+/** Optional IEEE 1800 timescale exponent, precision step, and label fields. */
 export interface TimescaleFields {
   timeunit_exp?: number;
   timeprecision_exp?: number;
@@ -101,6 +120,7 @@ export interface TimescaleFields {
   timescale_str?: string;
 }
 
+/** Single zero-time delta-cycle signal transition record. */
 export interface DeltaCycleEntry {
   path: string;
   width: number;
@@ -114,12 +134,14 @@ export interface DeltaCycleEntry {
   source_loc: string | null;
 }
 
+/** Response payload listing delta-cycle transitions at a queried simulation time. */
 export interface DeltaCyclesPayload extends TimescaleFields {
   time: number;
   total: number;
   transitions: DeltaCycleEntry[];
 }
 
+/** Serializable `.svppw` waveform layout document (`svpp.wave_layout/1`). */
 export interface SvppwLayout {
   schema: "svpp.wave_layout/1";
   version: 1;
@@ -136,6 +158,7 @@ export interface SvppwLayout {
   viewport?: UiViewport;
 }
 
+/** Canonical `.svpp-session` workbench session interchange schema (`svpp.session/1`). */
 export interface SvppSessionFile {
   schema: "svpp.session/1";
   version: 1;
@@ -154,11 +177,13 @@ export interface SvppSessionFile {
   showUpfOverlay?: boolean;
 }
 
+/** Waveform Control Protocol (WCP v0) per-signal color update event. */
 export interface WcpSignalColorEvent {
   signal: string;
   color: string;
 }
 
+/** Downstream signal load driven by a queried source signal at a given time. */
 export interface ActiveLoadEntry {
   signal: string;
   width: number;
@@ -171,6 +196,7 @@ export interface ActiveLoadEntry {
   last_change_time: number;
 }
 
+/** Fan-out query payload (`svpp.loads/1`) listing active downstream loads. */
 export interface ActiveLoadsPayload {
   schema: "svpp.loads/1";
   signal: string;
@@ -180,6 +206,7 @@ export interface ActiveLoadsPayload {
   loads: ActiveLoadEntry[];
 }
 
+/** Time span where reference and DUT signal values diverge in `svDiff`. */
 export interface DiffMismatchSpan {
   signal: string;
   t_start: number;
@@ -189,6 +216,7 @@ export interface DiffMismatchSpan {
   classification: string;
 }
 
+/** Waveform mismatch overlay payload (`svpp.diff_overlay/1`) for `svDiff`. */
 export interface DiffOverlayPayload {
   schema: "svpp.diff_overlay/1";
   ref_label: string;
@@ -197,6 +225,7 @@ export interface DiffOverlayPayload {
   spans: DiffMismatchSpan[];
 }
 
+/** Result of a simulator rewind / reverse-debug operation (`svpp.rewind/1`). */
 export interface RewindResponse {
   schema: "svpp.rewind/1";
   target_time: number;
@@ -206,6 +235,7 @@ export interface RewindResponse {
   checkpoints_available: number;
 }
 
+/** Summary of a single UVM 1.2 component or elaborated DUT module in `svUVM`. */
 export interface UvmComponentSummary {
   name: string;
   path: string;
@@ -215,6 +245,7 @@ export interface UvmComponentSummary {
   connected: boolean;
 }
 
+/** Single UVM phase objection raise/drop event recorded during simulation. */
 export interface UvmObjectionEvent {
   component: string;
   phase: string;
@@ -224,6 +255,7 @@ export interface UvmObjectionEvent {
   loc: string;
 }
 
+/** Snapshot of a UVM RAL register comparing desired, mirrored, and hardware values. */
 export interface UvmRalRegister {
   block: string;
   name: string;
@@ -238,6 +270,7 @@ export interface UvmRalRegister {
   last_access_time: number;
 }
 
+/** Complete UVM 1.2 topology, objection ledger, and RAL report (`svpp.uvm/1`). */
 export interface UvmReportPayload {
   available?: boolean;
   schema: "svpp.uvm/1";
@@ -266,6 +299,7 @@ interface LegacyPatchReceipt {
   summary: string;
 }
 
+/** Result receipt (`svpp.verify_patch/2`) for an isolated candidate RTL snippet check. */
 export interface SnippetReceipt {
   schema: "svpp.verify_patch/2";
   path: string;
@@ -286,8 +320,10 @@ export interface SnippetReceipt {
   summary: string;
 }
 
+/** Union of legacy and v2 RTL patch verification receipts. */
 export type VerifyPatchReceipt = LegacyPatchReceipt | SnippetReceipt;
 
+/** Intent classification guiding whether `svAgent` invokes deterministic simulator evidence. */
 export type PromptIntentKind =
   | "conversational"
   | "general_sv"
@@ -297,6 +333,7 @@ export type PromptIntentKind =
   | "diff_triage"
   | "pending";
 
+/** Synchronized waveform time window and primary/secondary cursor timestamps. */
 export interface UiViewport {
   t_start: number;
   t_end: number;
@@ -304,6 +341,7 @@ export interface UiViewport {
   cursor_secondary: number | null;
 }
 
+/** Severity-tagged timeline annotation chip synchronized via `UiState`. */
 export interface UiAnnotation {
   id: number;
   time: number;
@@ -312,17 +350,20 @@ export interface UiAnnotation {
   severity: "info" | "warning" | "error";
 }
 
+/** Selectable option presented in a Human-in-the-Loop (HITL) decision card. */
 export interface DecisionOption {
   id: string;
   label: string;
   description: string;
 }
 
+/** Lifecycle state of a HITL decision (`pending`, `resolved`, or `dismissed`). */
 export type DecisionStatus =
   | { state: "pending" }
   | { state: "resolved"; option_id: string; note: string | null }
   | { state: "dismissed" };
 
+/** Structured Human-in-the-Loop decision proposed to the verification engineer. */
 export interface UiDecision {
   id: number;
   title: string;
@@ -331,6 +372,7 @@ export interface UiDecision {
   status: DecisionStatus;
 }
 
+/** Host-synchronized workbench UI state (`svpp.ui_state/1`). */
 export interface UiState {
   schema: "svpp.ui_state/1";
   revision: number;
@@ -344,6 +386,7 @@ export interface UiState {
   decisions: UiDecision[];
 }
 
+/** Constant-value 4-state interval `[t_start, t_end]` for a waveform signal. */
 export interface WaveSegment {
   t_start: number;
   t_end: number;
@@ -358,6 +401,7 @@ export interface WaveSegment {
   forced: boolean;
 }
 
+/** Single watched signal row with cursor-C1 values and time-bounded segments. */
 export interface SignalTraceRow {
   path: string;
   scope: string;
@@ -377,6 +421,7 @@ export interface SignalTraceRow {
   segments: WaveSegment[];
 }
 
+/** Complete waveform window query response painted by `svWave`. */
 export interface WaveformWindowPayload extends TimescaleFields {
   t_start: number;
   t_end: number;
@@ -387,11 +432,13 @@ export interface WaveformWindowPayload extends TimescaleFields {
   delta_cycles?: DeltaCycleEntry[];
 }
 
+/** Active file path and 1-based line number focused in `svSource`. */
 export interface SourceFocus {
   file: string;
   line: number;
 }
 
+/** Summary metadata and cursor-C1 value for a signal shown in `svTree`. */
 export interface SignalSummary {
   path: string;
   name: string;
@@ -405,17 +452,20 @@ export interface SignalSummary {
   in_cone: boolean;
 }
 
+/** Elaborated hierarchy scope and its directly owned signals. */
 export interface ScopeNode {
   scope: string;
   signals: SignalSummary[];
 }
 
+/** Structured activity log entry rendered in `svConsole`. */
 export interface ConsoleEntry {
   source: string;
   headline: string;
   detail: string;
 }
 
+/** Evaluated RTL `if`/`case` branch predicate recorded inside an evidence packet. */
 export interface PacketBranchOutcome {
   loc: string | null;
   line?: number;
@@ -429,6 +479,7 @@ export interface PacketBranchOutcome {
   delta?: number;
 }
 
+/** Single hop in a nested `active_driver_cone` evidence chain. */
 export interface DriverConeNode {
   depth: number;
   path: string;
@@ -446,6 +497,7 @@ export interface DriverConeNode {
   upstream: string[];
 }
 
+/** Single hop in a flat native C++23 `svpp.evidence/1` cone array. */
 export interface FlatConeNode {
   signal: string;
   path?: string;
@@ -462,6 +514,7 @@ export interface FlatConeNode {
   power_cause?: string;
 }
 
+/** Signal entry in a flat native C++23 `inspect_state` evidence packet. */
 export interface FlatInspectSignal {
   path: string;
   width: number;
@@ -475,6 +528,7 @@ export interface FlatInspectSignal {
   sample_time?: number;
 }
 
+/** Sampled transition series in a flat native C++23 `query_wave_window` packet. */
 export interface FlatWaveSeries {
   path: string;
   width: number;
@@ -482,6 +536,7 @@ export interface FlatWaveSeries {
   samples: { time: number; delta: number; value: string; has_x: boolean }[];
 }
 
+/** Mismatch entry in a flat native C++23 `diff_traces` evidence packet. */
 export interface FlatTraceDiffEntry {
   path: string;
   time: number;
@@ -490,6 +545,7 @@ export interface FlatTraceDiffEntry {
   classification: string;
 }
 
+/** Nested payload schema for Seam 2 (`active_driver_cone`) evidence packets. */
 export interface ActiveDriverConePayload {
   target: string;
   query_time: number;
@@ -499,6 +555,7 @@ export interface ActiveDriverConePayload {
   chain: DriverConeNode[];
 }
 
+/** Single causal step in a nested Seam 3 (`find_x_origin`) propagation chain. */
 export interface XOriginStep {
   depth: number;
   signal: string;
@@ -514,6 +571,7 @@ export interface XOriginStep {
   x_inputs: string[];
 }
 
+/** Nested payload schema for Seam 3 (`find_x_origin`) evidence packets. */
 export interface FindXOriginPayload {
   target: string;
   query_time: number;
@@ -531,6 +589,7 @@ export interface FindXOriginPayload {
   chain: XOriginStep[];
 }
 
+/** Signal value divergence record comparing reference and DUT traces. */
 export interface DivergenceEntry {
   time: number;
   ref_signal: string;
@@ -540,6 +599,7 @@ export interface DivergenceEntry {
   kind?: string;
 }
 
+/** 4-state X/Z value crossing an SV-to-SystemC 2-state boundary. */
 export interface XGuardViolation {
   time: number;
   ref_signal: string;
@@ -547,6 +607,7 @@ export interface XGuardViolation {
   dut_value: string;
 }
 
+/** Normalized Seam 5 (`diff_traces`) trace equivalence and divergence report. */
 export interface DiffTracesPayload {
   equivalent: boolean;
   t_div: number | null;
@@ -556,6 +617,7 @@ export interface DiffTracesPayload {
   local_causal_cone: DriverConeNode[];
 }
 
+/** Canonical bounded evidence packet (`svpp.evidence/1`) emitted by all 5 query seams. */
 export interface EvidencePacket {
   schema: "svpp.evidence/1";
   kind:
@@ -589,6 +651,7 @@ export interface EvidencePacket {
   diffs?: FlatTraceDiffEntry[];
 }
 
+/** Supported interactive simulator execution control actions. */
 export type SimControlAction =
   | "reset"
   | "step_delta"
@@ -597,6 +660,7 @@ export type SimControlAction =
   | "run_to_end"
   | "stop";
 
+/** Live simulator execution state, timestamp, delta count, and active force count. */
 export interface SimControlStatus {
   available: boolean;
   time: number;
@@ -610,6 +674,7 @@ export interface SimControlStatus {
   active_forces?: ActiveForceEntry[];
 }
 
+/** Status of the live atomic MCP file-mailbox bridge. */
 export interface McpBridgeStatus {
   enabled: boolean;
   dir: string | null;
@@ -617,6 +682,7 @@ export interface McpBridgeStatus {
   last_command: string | null;
 }
 
+/** Capabilities advertised by a locally installed Ollama model. */
 export interface OllamaModelCapabilities {
   tools: boolean;
   chat: boolean;
@@ -624,6 +690,7 @@ export interface OllamaModelCapabilities {
   vision_only_warning: boolean;
 }
 
+/** Metadata for a locally installed Ollama model shown in the `svAgent` picker. */
 export interface OllamaModelInfo {
   name: string;
   size_bytes: number;
@@ -635,6 +702,7 @@ export interface OllamaModelInfo {
   capabilities: OllamaModelCapabilities;
 }
 
+/** Loopback Ollama health and model discovery payload. */
 export interface OllamaStatusPayload {
   checked: boolean;
   reachable: boolean;
@@ -651,6 +719,7 @@ export interface OllamaStatusPayload {
   checked_at_ms: number;
 }
 
+/** Token throughput, context window utilization, and KV-cache metrics for a chat turn. */
 export interface ChatMetricsPayload {
   prompt_eval_count: number;
   prompt_eval_duration_ns: number;
@@ -663,6 +732,7 @@ export interface ChatMetricsPayload {
   auto_compact_recommended: boolean;
 }
 
+/** Record of an evidence tool call invoked by `svAgent` during a response. */
 export interface CopilotToolCallRecord {
   call_id: string;
   tool: string;
@@ -675,8 +745,10 @@ export interface CopilotToolCallRecord {
   proposed_decision?: boolean;
 }
 
+/** Operating mode of `svAgent` (`"agent"` with evidence tools vs. `"ask"` Q&A). */
 export type CopilotMode = "agent" | "ask";
 
+/** Persisted settings governing `svAgent` behavior and model selection. */
 export interface CopilotSettings {
   mode: CopilotMode;
   keep_alive: string;
@@ -684,6 +756,7 @@ export interface CopilotSettings {
   selected_model: string | null;
 }
 
+/** Summary metadata for a single `svAgent` conversation thread. */
 export interface CopilotThreadSummary {
   id: string;
   title: string;
@@ -694,11 +767,13 @@ export interface CopilotThreadSummary {
   metrics?: ChatMetricsPayload;
 }
 
+/** Active thread identifier and summary list returned by `list_threads`. */
 export interface CopilotThreadListPayload {
   active_thread_id: string;
   threads: CopilotThreadSummary[];
 }
 
+/** Full message history and settings for a single `svAgent` thread. */
 export interface CopilotThreadDetailPayload {
   id: string;
   title: string;
@@ -721,6 +796,7 @@ export interface CopilotThreadDetailPayload {
   }[];
 }
 
+/** Summary returned after compacting an `svAgent` conversation thread. */
 export interface CopilotCompactResult {
   thread_id: string;
   compaction_count: number;
@@ -728,6 +804,7 @@ export interface CopilotCompactResult {
   metrics: ChatMetricsPayload;
 }
 
+/** Streaming SSE event emitted when `svAgent` begins invoking a simulator tool. */
 export interface CopilotToolStartEvent {
   job_id: string;
   thread_id: string;
@@ -736,6 +813,7 @@ export interface CopilotToolStartEvent {
   arguments_json: string;
 }
 
+/** Streaming SSE event emitted when an `svAgent` tool call finishes. */
 export interface CopilotToolDoneEvent {
   job_id: string;
   thread_id: string;
@@ -749,6 +827,7 @@ export interface CopilotToolDoneEvent {
   proposed_decision: boolean;
 }
 
+/** Streaming SSE token delta emitted during `svAgent` generation. */
 export interface CopilotTokenEvent {
   job_id: string;
   thread_id: string;
@@ -756,14 +835,17 @@ export interface CopilotTokenEvent {
   accumulated_len: number;
 }
 
+/** Streaming SSE error event emitted when an `svAgent` job fails. */
 export interface CopilotErrorEvent {
   job_id: string;
   thread_id: string;
   error: string;
 }
 
+/** Execution lifecycle state of a background Ollama job. */
 export type OllamaJobState = "idle" | "running" | "completed" | "cancelled" | "error";
 
+/** Full status snapshot of a background streaming Ollama job. */
 export interface OllamaJobStatus {
   job_id: string;
   thread_id?: string;
@@ -784,6 +866,7 @@ export interface OllamaJobStatus {
   updated_at_ms: number;
 }
 
+/** Legacy streaming chunk delta event emitted for a running Ollama job. */
 export interface OllamaChunkEvent {
   job_id: string;
   thread_id?: string;
@@ -791,6 +874,7 @@ export interface OllamaChunkEvent {
   accumulated_len: number;
 }
 
+/** Request payload passed to `start_ollama_job` to launch an `svAgent` turn. */
 export interface StartOllamaJobRequest {
   mode: "ask" | "diagnose";
   copilotMode?: CopilotMode;
@@ -803,17 +887,20 @@ export interface StartOllamaJobRequest {
   includeEvidence?: boolean;
 }
 
+/** Response returned when cancelling an active Ollama job. */
 export interface CancelOllamaJobResponse {
   cancelled: boolean;
   job_id: string;
   status: OllamaJobState;
 }
 
+/** Single `(signalPath, 4-state literal)` force specification for a What-If probe. */
 export interface WhatIfForceInput {
   path: string;
   value: string;
 }
 
+/** Before/after signal state diff produced by a counterfactual What-If probe. */
 export interface WhatIfSignalDiff {
   path: string;
   before: string;
@@ -822,6 +909,7 @@ export interface WhatIfSignalDiff {
   after_has_x: boolean;
 }
 
+/** Complete response from a zero-side-effect rolled-back What-If simulation probe. */
 export interface WhatIfResponse {
   start_time: number;
   end_time: number;
@@ -835,6 +923,7 @@ export interface WhatIfResponse {
   changed_signals: WhatIfSignalDiff[];
 }
 
+/** Top-level workspace snapshot returned by the SV++ host on load and refresh. */
 export interface WorkspaceSummary extends TimescaleFields {
   title: string;
   demo_key: string | null;
@@ -862,11 +951,13 @@ export interface WorkspaceSummary extends TimescaleFields {
   last_evidence: EvidencePacket | null;
 }
 
+/** Source file path and UTF-8 text returned by `get_source_file`. */
 export interface SourceFilePayload {
   path: string;
   text: string;
 }
 
+/** Synchronous response payload returned by `ask_ollama` and `diagnose_ollama`. */
 export interface OllamaResponsePayload {
   job_id?: string;
   thread_id?: string;
@@ -883,6 +974,7 @@ export interface OllamaResponsePayload {
   workspace: WorkspaceSummary;
 }
 
+/** Rendered chat message bubble displayed inside `ProposalsCopilot` (`svAgent`). */
 export interface CopilotMessage {
   id: string;
   jobId?: string;
@@ -906,6 +998,7 @@ export interface CopilotMessage {
 // Dedicated Feature Panels & Interactive Debug Contracts (v1.0.0)
 // =============================================================================
 
+/** Hit count and goal summary for a single functional coverage bin. */
 export interface CoverageBinSummary {
   name: string;
   hits: number;
@@ -914,12 +1007,14 @@ export interface CoverageBinSummary {
   illegal?: boolean;
 }
 
+/** Percentage and bin breakdown for a single functional coverpoint. */
 export interface CoverpointSummary {
   name: string;
   pct: number;
   bins: CoverageBinSummary[];
 }
 
+/** Covered/total tuple summary for a functional cross coverage item. */
 export interface CoverCrossSummary {
   name: string;
   pct: number;
@@ -927,6 +1022,7 @@ export interface CoverCrossSummary {
   total: number;
 }
 
+/** Sample count, coverpoints, and crosses for a SystemVerilog covergroup. */
 export interface CovergroupSummary {
   name: string;
   pct: number;
@@ -935,12 +1031,14 @@ export interface CovergroupSummary {
   crosses: CoverCrossSummary[];
 }
 
+/** Covered/total count and percentage for one RTL code coverage category. */
 export interface CodeCoverageMetric {
   covered: number;
   total: number;
   pct: number | null;
 }
 
+/** Complete RTL code + functional coverage report rendered in `svCov`. */
 export interface CoverageReportPayload {
   source?: "simulation" | "waveform";
   overall_pct: number | null;
@@ -956,6 +1054,7 @@ export interface CoverageReportPayload {
   ucis_xml_preview?: string;
 }
 
+/** Runtime power state and isolation/retention metadata for one UPF domain. */
 export interface PowerDomainSummary {
   name: string;
   scope: string | null;
@@ -967,6 +1066,7 @@ export interface PowerDomainSummary {
   corrupted_signals: number;
 }
 
+/** Static or runtime IEEE 1801 UPF power-intent lint finding. */
 export interface PowerLintFinding {
   id: string;
   severity: "error" | "warning" | "info";
@@ -976,12 +1076,14 @@ export interface PowerLintFinding {
   loc?: string | null;
 }
 
+/** Timestamped Power State Table (PST) transition record. */
 export interface PowerTransitionEntry {
   time: number;
   from_state: string;
   to_state: string;
 }
 
+/** Complete IEEE 1801 UPF 3.1 power telemetry payload rendered in `svPower`. */
 export interface PowerReportPayload {
   available?: boolean;
   lint_available?: boolean;
@@ -992,8 +1094,10 @@ export interface PowerReportPayload {
   transitions: PowerTransitionEntry[];
 }
 
+/** Evaluation outcome classification for an SVA assertion or cover property. */
 export type AssertionStatusKind = "PASS" | "FAIL" | "VACUOUS" | "COVERED" | "DISABLED" | "UNEVALUATED";
 
+/** Summary counts and first-hit/fail timestamps for one SVA directive. */
 export interface AssertionSummary {
   id: string;
   label: string;
@@ -1009,6 +1113,7 @@ export interface AssertionSummary {
   message: string;
 }
 
+/** Aggregated SVA assertion and cover report rendered in `svAssert`. */
 export interface AssertionsReportPayload {
   status?: AssertionStatusKind;
   unevaluated?: number;
@@ -1019,6 +1124,7 @@ export interface AssertionsReportPayload {
   items: AssertionSummary[];
 }
 
+/** Single compiler/elaboration error, warning, or note diagnostic item. */
 export interface DiagnosticItem {
   id: string;
   code: string;
@@ -1031,12 +1137,14 @@ export interface DiagnosticItem {
   caret_len?: number;
 }
 
+/** Complete diagnostics report rendered in `svDiag`. */
 export interface DiagnosticsReportPayload {
   error_count: number;
   warning_count: number;
   items: DiagnosticItem[];
 }
 
+/** Active sticky `force` or `deposit` entry tracked on the live simulator. */
 export interface ActiveForceEntry {
   path: string;
   value: string;
@@ -1044,6 +1152,7 @@ export interface ActiveForceEntry {
   applied_at_time: number | null;
 }
 
+/** Confirmation payload returned after a live `force`, `deposit`, or `release` RPC. */
 export interface ForceActionResponse {
   ok: boolean;
   path: string;
@@ -1053,8 +1162,10 @@ export interface ForceActionResponse {
   sim_time: number;
 }
 
+/** Supported live simulator breakpoint trigger kinds. */
 export type BreakpointKind = "line" | "signal" | "time";
 
+/** Single configured line, signal-watch, or simulation-time breakpoint. */
 export interface BreakpointEntry {
   id: number;
   kind: BreakpointKind;
@@ -1067,16 +1178,19 @@ export interface BreakpointEntry {
   hit_count: number;
 }
 
+/** Response payload returning the current list of simulator breakpoints. */
 export interface BreakpointsResponse {
   breakpoints: BreakpointEntry[];
 }
 
+/** Signal declaration outline entry used by the `svSource` code browser. */
 export interface SourceOutlineSignal {
   name: string;
   direction: string;
   line: number;
 }
 
+/** Parsed module/interface/package unit entry in a source outline. */
 export interface SourceOutlineUnit {
   kind: string;
   name: string;
@@ -1086,6 +1200,7 @@ export interface SourceOutlineUnit {
   signals: SourceOutlineSignal[];
 }
 
+/** Parsed outline metadata for one workspace SystemVerilog source file. */
 export interface SourceOutlineFile {
   path: string;
   name: string;
@@ -1094,6 +1209,7 @@ export interface SourceOutlineFile {
   units: SourceOutlineUnit[];
 }
 
+/** Mapping from an elaborated instance scope path to its declaring RTL unit. */
 export interface SourceOutlineScopeBinding {
   unit_name: string;
   unit_kind: string;
@@ -1101,6 +1217,7 @@ export interface SourceOutlineScopeBinding {
   line: number;
 }
 
+/** Complete multi-file source outline payload (`svpp.source_outline/1`). */
 export interface SourceOutlinePayload {
   schema: "svpp.source_outline/1";
   attached_root: string | null;
@@ -1108,8 +1225,10 @@ export interface SourceOutlinePayload {
   scope_bindings: Record<string, SourceOutlineScopeBinding>;
 }
 
+/** Symbol cross-probing query mode in `svSource`. */
 export type CodeTraceAction = "drivers" | "loads" | "declaration";
 
+/** Single source location hit returned by a `trace_code_symbol` query. */
 export interface CodeTraceHit {
   kind: string;
   signal: string;
@@ -1124,6 +1243,7 @@ export interface CodeTraceHit {
   has_z: boolean;
 }
 
+/** Result payload (`svpp.code_trace/1`) for a source symbol driver/load/declaration query. */
 export interface CodeTraceResult {
   schema: "svpp.code_trace/1";
   action: CodeTraceAction | string;

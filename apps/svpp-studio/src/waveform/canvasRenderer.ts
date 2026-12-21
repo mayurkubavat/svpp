@@ -1,4 +1,4 @@
-// HiDPI 2D Canvas Renderer for VCS / Verdi-Grade 4-State + Analog Waveforms.
+// HiDPI 2D Canvas Renderer for svWave 4-State + Analog Waveforms.
 
 import { readWaveformPalette, type ThemeId } from "../themes";
 import type {
@@ -40,11 +40,15 @@ import {
 } from "./timescale";
 import { createValidatingContext, recordCanvasRenderMeta } from "./validatingCanvasProxy";
 
+/** Pixel height of the top waveform time ruler. */
 export const RULER_H = 26;
+/** Pixel height of a signal group header row. */
 export const GROUP_ROW_H = 26;
+/** Pixel height of an expanded single-bit sub-row. */
 export const BIT_ROW_H = 22;
 const HEX_BEVEL = 5;
 
+/** Discriminated union representing a laid-out group, signal, or bit row in `svWave`. */
 export type DisplayRow =
   | {
       kind: "group";
@@ -75,11 +79,13 @@ export type DisplayRow =
       y: number;
     };
 
+/** Laid-out display row array together with the total vertical content height in pixels. */
 export interface RowLayoutResult {
   rows: DisplayRow[];
   totalHeight: number;
 }
 
+/** Returns the pixel row height for a group header, bit sub-trace, or configured signal row. */
 export function rowHeightForDisplayKind(
   kind: "group" | "signal" | "bit",
   cfg?: TraceSignalConfig,
@@ -100,6 +106,7 @@ export function findDisplayRowAtY(rows: readonly DisplayRow[], y: number): Displ
   return null;
 }
 
+/** Hover crosshair and magnetic-edge snap indicator painted over the waveform canvas. */
 export interface HoverSnapIndicator {
   time: number;
   snappedToEdge: boolean;
@@ -107,6 +114,7 @@ export interface HoverSnapIndicator {
   rowH: number | null;
 }
 
+/** Complete input bundle passed to {@link renderWaveformCanvas}. */
 export interface RenderWaveformParams {
   canvas: HTMLCanvasElement;
   canvasW: number;
@@ -275,6 +283,10 @@ function paintPowerBandForRow(
   }
 }
 
+/**
+ * Paints the complete HiDPI 2D `svWave` canvas including ruler, grid, 4-state
+ * digital/analog traces, UPF/SVA/diff overlays, markers, relations, and cursors.
+ */
 export function renderWaveformCanvas({
   canvas,
   canvasW,
@@ -646,7 +658,7 @@ export function renderWaveformCanvas({
         ctx.closePath();
 
         if (seg.has_x) {
-          // Vivado-clean X bus: crisp soft red fill + solid red border, no dense hatching obscuring hex text.
+          // High-contrast X bus: crisp soft red fill + solid red border, no dense hatching obscuring hex text.
           ctx.fillStyle = pal.xFill;
           ctx.fill();
           ctx.strokeStyle = pal.x;
@@ -680,7 +692,7 @@ export function renderWaveformCanvas({
       }
     }
 
-    // SimCompare Golden-vs-Actual Red Mismatch Spans Overlay
+    // svDiff Golden-vs-Actual Red Mismatch Spans Overlay
     if (showDiffOverlay && diffSpans.length > 0) {
       for (const sp of diffSpans) {
         if (sp.signal !== row.path) continue;
@@ -857,7 +869,7 @@ export function renderWaveformCanvas({
     ctx.stroke();
   }
 
-  // WaveDrom-Inspired Overlays:
+  // Timing Diagram Overlays:
   // 1) Dead-Zone Time Folding (`≈` vertical break slashes)
   if (projection.visibleFolds.length > 0) {
     paintTimeFoldsOverlay({

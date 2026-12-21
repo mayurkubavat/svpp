@@ -1,3 +1,8 @@
+/**
+ * @file lower_class_constants.cpp
+ * @brief Pre-lowering evaluation and folding of class `parameter`/`localparam` constant
+ * expressions.
+ */
 #include <fmt/format.h>
 
 #include "lower_internal.hpp"

@@ -9,6 +9,7 @@ import type {
   WorkspaceSummary,
 } from "../types";
 
+/** Builds a deterministic mock active-loads fan-out payload for preview/test mode. */
 export function buildMockActiveLoads(
   state: WorkspaceSummary,
   signal: string,
@@ -43,6 +44,7 @@ export function buildMockActiveLoads(
   };
 }
 
+/** Builds an empty `svDiff` mismatch overlay payload. */
 export function buildMockEmptyDiffOverlay(): DiffOverlayPayload {
   return {
     schema: "svpp.diff_overlay/1",
@@ -53,6 +55,7 @@ export function buildMockEmptyDiffOverlay(): DiffOverlayPayload {
   };
 }
 
+/** Synthesizes a preview-mode UVM component, objection, and RAL register report from workspace scopes. */
 export function buildMockUvmReport(state: WorkspaceSummary): UvmReportPayload {
   const qTime = state.ui_state.viewport.cursor_primary ?? state.end_time;
   const components = state.scopes.map((sc) => ({
@@ -106,6 +109,7 @@ export function buildMockUvmReport(state: WorkspaceSummary): UvmReportPayload {
   };
 }
 
+/** Returns an unverified preview receipt when RTL patch verification is triggered outside the native host. */
 export function buildMockVerifyPatchReceipt(
   state: WorkspaceSummary,
   path: string,

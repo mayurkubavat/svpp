@@ -1,6 +1,37 @@
 // =============================================================================
-// svpp_sim/src/kernel_xprop_ext.cpp — X-Prop Case, Qualifiers, Indexed Writes
+// svpp_sim/src/kernel_xprop_ext.cpp — X-Prop Case Cube-Splitting & Qualifiers
 // =============================================================================
+//
+// HOW THIS MODULE WORKS
+// ---------------------
+// Implements SystemVerilog branch-qualifier checking, 2-state X-loss warnings,
+// and `case` / `casez` / `casex` / `case inside` X-Propagation:
+//   1. `WarnTwoStateXLoss`: emits a once-per-signal/array diagnostic when a
+//      4-state value containing `X`/`Z` is truncated to a 2-state target.
+//   2. `CheckIfQualifierViolations` & `CheckCaseQualifierViolations`: enforces
+//      IEEE 1800-2023 §12.4.2 / §12.5.3 `unique`, `unique0`, and `priority`
+//      overlap and no-match checks outside speculative overlays.
+//   3. `TryExecXPropCase`: determines the set of reachable case arms when the
+//      selector contains unknown (`X`/`Z`) bits:
+//      - Projects unknown selector bits down to care bits (bits that are not
+//        wildcard `?` across every candidate pattern).
+//      - Enumerates all `2^k` concrete resolutions exactly when `k <= 8`.
+//      - Falls back to bounded recursive cube-splitting (`512` splits) over
+//        priority-ordered implicants to prove joint exhaustiveness without
+//        over-approximating unless budget is exhausted or range items exist.
+//      - Evaluates all reachable arms in isolated `XPropOverlay` frames and
+//        reconciles them via `MergeXPropOverlaysAndCommit`.
+//
+// Invariants:
+// - If selector/pattern evaluation or any speculative arm triggers
+//   `runtime_error`, overlay state is restored and partial writes are aborted.
+// - Qualifier checks and 2-state warnings are suppressed while inside an active
+//   speculative overlay (`xprop_overlay_ != nullptr`).
+// =============================================================================
+
+/// @file kernel_xprop_ext.cpp
+/// @brief 2-state X-loss warnings, `unique`/`unique0`/`priority` branch
+///        qualifier diagnostics, and X-Prop `case` reachability + arm merging.
 
 #include <fmt/format.h>
 
@@ -11,6 +42,7 @@
 #include <string_view>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "kernel_xprop_internal.hpp"
@@ -312,6 +344,9 @@ bool Kernel::Impl::TryExecXPropCase(const ir::SimDesign& design, StateBuffer& st
   }
 
   EvalVal sel = EvalExpr(design, state, *node.selector, locals, now, 0, ctx_w, all_signed);
+  if (runtime_error.has_value()) {
+    return true;
+  }
   if (sel.is_string || sel.is_real) {
     return false;
   }
@@ -355,6 +390,9 @@ bool Kernel::Impl::TryExecXPropCase(const ir::SimDesign& design, StateBuffer& st
       pv.logic = pv.logic.Resize(std::max(ctx_w, pv.logic.Width()), all_signed);
       item_pats[ii].push_back(EvalPattern{.is_range = false, .val = std::move(pv.logic)});
     }
+  }
+  if (runtime_error.has_value()) {
+    return true;
   }
 
   auto match_concrete = [&](const Logic4& csel) -> int32_t {
@@ -410,7 +448,7 @@ bool Kernel::Impl::TryExecXPropCase(const ir::SimDesign& design, StateBuffer& st
         if (node.kind == ir::IrCaseKind::kCase) {
           return true;
         }
-        const Bit4 pb = ep.val.Bit(bit);
+        const Bit4 pb = (bit < ep.val.Width()) ? ep.val.Bit(bit) : Bit4::kZero;
         if (node.kind == ir::IrCaseKind::kCasez) {
           if (pb != Bit4::kZ) {
             return true;
@@ -473,7 +511,7 @@ bool Kernel::Impl::TryExecXPropCase(const ir::SimDesign& design, StateBuffer& st
                   if (cube.Bit(bit) == Bit4::kZero || cube.Bit(bit) == Bit4::kOne) {
                     continue;
                   }
-                  const Bit4 pb = ep.val.Bit(bit);
+                  const Bit4 pb = (bit < ep.val.Width()) ? ep.val.Bit(bit) : Bit4::kZero;
                   const bool is_dc = (node.kind == ir::IrCaseKind::kCasez && pb == Bit4::kZ) ||
                                      ((node.kind == ir::IrCaseKind::kCasex ||
                                        node.kind == ir::IrCaseKind::kCaseInside) &&
@@ -589,7 +627,7 @@ bool Kernel::Impl::TryExecXPropCase(const ir::SimDesign& design, StateBuffer& st
   current_shared_cells_ = nullptr;
   uint64_t spec_iters = 0;
 
-  for (size_t k = 0; k < reachable_arms.size(); ++k) {
+  for (size_t k = 0; k < reachable_arms.size() && !runtime_error.has_value(); ++k) {
     arm_ovs[k].parent = saved_ov;
     xprop_overlay_ = &arm_ovs[k];
     const int32_t arm = reachable_arms[k];
@@ -599,6 +637,9 @@ bool Kernel::Impl::TryExecXPropCase(const ir::SimDesign& design, StateBuffer& st
 
   xprop_overlay_ = saved_ov;
   current_shared_cells_ = saved_shared;
+  if (runtime_error.has_value()) {
+    return true;
+  }
 
   ++xprop_merges;
   if (saved_ov == nullptr && owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
@@ -618,249 +659,6 @@ bool Kernel::Impl::TryExecXPropCase(const ir::SimDesign& design, StateBuffer& st
 
   MergeXPropOverlaysAndCommit(design, state, pid, mode, arm_ovs, arm_locals, locals, now);
   return true;
-}
-
-void Kernel::Impl::ApplyXPropUnknownSliceWrite(const ir::SimDesign& design, StateBuffer& state,
-                                               SignalId sig, const Logic4& idx_val,
-                                               const Logic4& rhs, uint32_t slice_width,
-                                               bool non_blocking, ProcessId driver) {
-  const XPropMode mode = ActiveXPropMode(driver);
-  if (mode == XPropMode::kOff || !sig.IsValid() || sig.Index() >= design.signals.size()) {
-    return;
-  }
-  const ir::SimSignal& meta = design.signals[sig.Index()];
-  const auto ov_cur = ReadXPropOverlaySig(sig);
-  const Logic4 cur = ov_cur.has_value()
-                         ? *ov_cur
-                         : state.ReadDriven(sig).value_or(Logic4::AllX(meta.width, meta.is_signed));
-  const Logic4 sized_rhs = rhs.Resize(slice_width, false);
-  Logic4 updated = cur;
-  Logic4 mask = Logic4::Zero(meta.width, false);
-  bool any_hit = false;
-
-  const int64_t min_lsb = -static_cast<int64_t>(slice_width) + 1;
-  const int64_t max_lsb = static_cast<int64_t>(meta.width) - 1;
-  for (int64_t lsb = min_lsb; lsb <= max_lsb; ++lsb) {
-    if (!MatchesKnownBits(idx_val, lsb)) {
-      continue;
-    }
-    for (uint32_t b = 0; b < slice_width; ++b) {
-      const int64_t dst = lsb + static_cast<int64_t>(b);
-      if (dst < 0 || std::cmp_greater_equal(dst, meta.width)) {
-        continue;
-      }
-      any_hit = true;
-      const auto db = static_cast<uint32_t>(dst);
-      mask.SetBit(db, Bit4::kOne);
-      updated.SetBit(db, (mode == XPropMode::kXMerge)
-                             ? Bit4::kX
-                             : MergeTMergeBit(updated.Bit(db), sized_rhs.Bit(b)));
-    }
-  }
-  if (!any_hit) {
-    return;
-  }
-  ++xprop_merges;
-  if (xprop_overlay_ != nullptr) {
-    auto& tbl = non_blocking ? xprop_overlay_->sig_nba : xprop_overlay_->sig_blocking;
-    auto& order = non_blocking ? xprop_overlay_->sig_nba_order : xprop_overlay_->sig_blocking_order;
-    auto it = tbl.find(sig.raw);
-    if (it == tbl.end()) {
-      order.push_back(sig.raw);
-      tbl.emplace(sig.raw, XPropOverlay::Entry{.value = updated, .written_mask = mask});
-    } else {
-      it->second.value = updated;
-      it->second.written_mask = xprop_detail::OrMask(it->second.written_mask, mask);
-    }
-    return;
-  }
-  if (non_blocking) {
-    const bool is_reactive =
-        driver.IsValid() && driver.Index() < procs.size() && procs[driver.Index()].is_reactive;
-    auto& sig_q = is_reactive ? re_nba_signal_queue : nba_signal_queue;
-    sig_q.push_back(NbaSignalWrite{
-        .sig = sig,
-        .slice_lsb = std::nullopt,
-        .slice_width = 0,
-        .value = updated,
-        .driver = driver,
-    });
-  } else {
-    CommitSignalWrite(design, state, sig, updated, driver);
-  }
-}
-
-void Kernel::Impl::ApplyXPropUnknownLocalSliceWrite(const ir::LocalLval& lv, const Logic4& idx_val,
-                                                    const Logic4& rhs, uint32_t slice_width,
-                                                    std::vector<Logic4>& locals) {
-  const XPropMode mode = ActiveXPropMode(current_proc_);
-  if (mode == XPropMode::kOff || lv.slot >= locals.size()) {
-    return;
-  }
-  Logic4 cur = ReadLocalSlot(lv.slot, locals);
-  const Logic4 sized_rhs = rhs.Resize(slice_width, false);
-  Logic4 updated = cur;
-  bool any_hit = false;
-  const int64_t min_lsb = -static_cast<int64_t>(slice_width) + 1;
-  const int64_t max_lsb = static_cast<int64_t>(cur.Width()) - 1;
-  for (int64_t lsb = min_lsb; lsb <= max_lsb; ++lsb) {
-    if (!MatchesKnownBits(idx_val, lsb)) {
-      continue;
-    }
-    for (uint32_t b = 0; b < slice_width; ++b) {
-      const int64_t dst = lsb + static_cast<int64_t>(b);
-      if (dst < 0 || std::cmp_greater_equal(dst, cur.Width())) {
-        continue;
-      }
-      any_hit = true;
-      const auto db = static_cast<uint32_t>(dst);
-      updated.SetBit(db, (mode == XPropMode::kXMerge)
-                             ? Bit4::kX
-                             : MergeTMergeBit(updated.Bit(db), sized_rhs.Bit(b)));
-    }
-  }
-  if (!any_hit) {
-    return;
-  }
-  ++xprop_merges;
-  if (!lv.four_state) {
-    updated = updated.ToTwoState();
-  }
-  if (xprop_overlay_ != nullptr) {
-    locals[lv.slot] = std::move(updated);
-    RecordXPropOverlayLocalWrite(lv.slot, cur.Width(), std::nullopt, 0u);
-  } else {
-    Logic4& dst = MutLocalSlot(lv.slot, locals);
-    dst = updated;
-    if (&dst != &locals[lv.slot]) {
-      locals[lv.slot] = std::move(updated);
-    }
-  }
-}
-
-void Kernel::Impl::ApplyXPropUnknownArrayWrite(const ir::SimDesign& design, StateBuffer& state,
-                                               const ir::ArrayLval& target, const Logic4& rhs,
-                                               std::optional<int64_t> slice_lsb,
-                                               uint32_t slice_width,
-                                               const std::optional<Logic4>& unknown_slice_idx,
-                                               const std::vector<Logic4>& locals, uint64_t now,
-                                               bool non_blocking, ProcessId driver) {
-  const XPropMode mode = ActiveXPropMode(driver);
-  if (mode == XPropMode::kOff || !target.array.IsValid() ||
-      target.array.Index() >= design.arrays.size()) {
-    return;
-  }
-  const ir::SimArray& arr = design.arrays[target.array.Index()];
-  if (target.indices.size() != arr.dims.size() || arr.total_elems == 0u ||
-      arr.total_elems > 65536u) {
-    return;
-  }
-
-  std::vector<std::vector<uint32_t>> dim_reachable(arr.dims.size());
-  for (size_t d = 0; d < arr.dims.size(); ++d) {
-    const EvalVal iv = EvalExpr(design, state, *target.indices[d], locals, now, 0);
-    const ir::ArrayDimInfo& di = arr.dims[d];
-    if (iv.logic.IsKnown()) {
-      const auto idx_i64 =
-          static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
-      if (const auto norm = arr.NormalizeIndex(d, idx_i64); norm.has_value()) {
-        dim_reachable[d].push_back(*norm);
-      } else {
-        return;
-      }
-    } else {
-      const int32_t step = (di.left <= di.right) ? 1 : -1;
-      for (uint32_t off = 0; off < di.count; ++off) {
-        const int64_t sv_idx = static_cast<int64_t>(di.left) + static_cast<int64_t>(off) * step;
-        if (MatchesKnownBits(iv.logic, sv_idx)) {
-          dim_reachable[d].push_back(off);
-        }
-      }
-      if (dim_reachable[d].empty()) {
-        return;
-      }
-    }
-  }
-
-  std::vector<uint32_t> linear_targets{0u};
-  for (size_t d = 0; d < arr.dims.size(); ++d) {
-    std::vector<uint32_t> next;
-    next.reserve(linear_targets.size() * dim_reachable[d].size());
-    for (uint32_t pref : linear_targets) {
-      for (uint32_t off : dim_reachable[d]) {
-        next.push_back(pref * arr.dims[d].count + off);
-      }
-    }
-    linear_targets = std::move(next);
-  }
-  if (linear_targets.empty()) {
-    return;
-  }
-
-  ++xprop_merges;
-  const bool is_reactive =
-      driver.IsValid() && driver.Index() < procs.size() && procs[driver.Index()].is_reactive;
-  auto& arr_q = is_reactive ? re_nba_array_queue : nba_array_queue;
-
-  for (uint32_t lin : linear_targets) {
-    const auto ov_old = ReadXPropOverlayArr(target.array, lin);
-    const Logic4 old_val = ov_old.has_value()
-                               ? *ov_old
-                               : state.ReadArrayElem(target.array, lin)
-                                     .value_or(Logic4::AllX(arr.elem_width, arr.elem_signed));
-    Logic4 updated = old_val;
-    if (unknown_slice_idx.has_value()) {
-      const Logic4 sized_rhs = rhs.Resize(slice_width, false);
-      const int64_t min_lsb = -static_cast<int64_t>(slice_width) + 1;
-      const int64_t max_lsb = static_cast<int64_t>(arr.elem_width) - 1;
-      for (int64_t lsb = min_lsb; lsb <= max_lsb; ++lsb) {
-        if (!MatchesKnownBits(*unknown_slice_idx, lsb)) {
-          continue;
-        }
-        for (uint32_t b = 0; b < slice_width; ++b) {
-          const int64_t dst = lsb + static_cast<int64_t>(b);
-          if (dst >= 0 && std::cmp_less(dst, arr.elem_width)) {
-            const auto db = static_cast<uint32_t>(dst);
-            updated.SetBit(db, (mode == XPropMode::kXMerge)
-                                   ? Bit4::kX
-                                   : MergeTMergeBit(updated.Bit(db), sized_rhs.Bit(b)));
-          }
-        }
-      }
-    } else if (slice_lsb.has_value()) {
-      const Logic4 after = ApplySliceWrite(old_val, rhs, *slice_lsb, slice_width);
-      if (mode == XPropMode::kXMerge) {
-        updated = old_val;
-        for (uint32_t b = 0; b < slice_width; ++b) {
-          const int64_t dst = *slice_lsb + static_cast<int64_t>(b);
-          if (dst >= 0 && std::cmp_less(dst, arr.elem_width)) {
-            updated.SetBit(static_cast<uint32_t>(dst), Bit4::kX);
-          }
-        }
-      } else {
-        updated = MergeTMergeLogic4(old_val, after);
-      }
-    } else {
-      const Logic4 sized_rhs = ResizeForAssign(rhs, arr.elem_width, arr.elem_signed);
-      updated = (mode == XPropMode::kXMerge) ? Logic4::AllX(arr.elem_width, arr.elem_signed)
-                                             : MergeTMergeLogic4(old_val, sized_rhs);
-    }
-
-    if (xprop_overlay_ != nullptr) {
-      RecordXPropOverlayArrWrite(design, state, target.array, lin, updated, std::nullopt, 0u,
-                                 non_blocking);
-    } else if (non_blocking) {
-      arr_q.push_back(NbaArrayWrite{
-          .arr = target.array,
-          .linear_idx = lin,
-          .slice_lsb = std::nullopt,
-          .slice_width = 0,
-          .value = updated,
-      });
-    } else {
-      CommitArrayWrite(state, target.array, lin, updated);
-    }
-  }
 }
 
 }  // namespace svpp::sim

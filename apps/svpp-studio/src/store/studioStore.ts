@@ -28,12 +28,53 @@ import type {
 export type { StudioStore };
 
 let aiFallbackPollTimer: ReturnType<typeof setInterval> | null = null;
+let aiFallbackPollInFlight = false;
 let viewportReqSeq = 0;
-function stopAiFallbackPoller() {
+
+/**
+ * Stops the active AI job fallback poller and clears its in-flight guard.
+ */
+export function stopAiFallbackPoller(): void {
   if (aiFallbackPollTimer !== null) {
     clearInterval(aiFallbackPollTimer);
     aiFallbackPollTimer = null;
   }
+  aiFallbackPollInFlight = false;
+}
+
+/**
+ * Starts a deduplicated interval poller for the active native AI job with a
+ * re-entrancy guard so overlapping async `getOllamaJob` calls never pile up.
+ *
+ * @param get - Zustand store getter.
+ * @param intervalMs - Poll period in milliseconds.
+ */
+export function startAiFallbackPoller(get: StoreGet, intervalMs = 600): void {
+  stopAiFallbackPoller();
+  aiFallbackPollTimer = setInterval(() => {
+    const curId = get().activeAiJobId;
+    if (!curId) {
+      stopAiFallbackPoller();
+      return;
+    }
+    if (aiFallbackPollInFlight) {
+      return;
+    }
+    aiFallbackPollInFlight = true;
+    void backend
+      .getOllamaJob(curId)
+      .then(async (latest) => {
+        if (latest.job_id === curId && latest.status !== "running") {
+          await get().handleOllamaJob(latest);
+        }
+      })
+      .catch(() => {
+        // Ignore transient polling errors.
+      })
+      .finally(() => {
+        aiFallbackPollInFlight = false;
+      });
+  }, intervalMs);
 }
 
 // Older hosts only return the force count. Keep the last receipt for the
@@ -88,6 +129,13 @@ async function loadProject(
   }
 }
 
+/**
+ * Central Zustand store for the SV++ workbench UI.
+ *
+ * Synchronizes `WorkspaceSummary`, `WaveformWindowPayload`, CodeMirror source
+ * state, Dockview layout presets, verification panels, HITL decisions, and
+ * optional local `svAgent` threads.
+ */
 export const useStudioStore = create<StudioStore>((set, get) => ({
   workspace: null,
   waveform: null,
@@ -1279,22 +1327,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
             copilotMessages: nextMsgs,
           };
         });
-        stopAiFallbackPoller();
-        aiFallbackPollTimer = setInterval(async () => {
-          const curId = get().activeAiJobId;
-          if (!curId) {
-            stopAiFallbackPoller();
-            return;
-          }
-          try {
-            const latest = await backend.getOllamaJob(curId);
-            if (latest.job_id === curId && latest.status !== "running") {
-              await get().handleOllamaJob(latest);
-            }
-          } catch {
-            // Ignore transient polling errors.
-          }
-        }, 600);
+        startAiFallbackPoller(get);
         return;
       } catch (e) {
         const msg = String(e);
@@ -1414,22 +1447,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
             copilotMessages: nextMsgs,
           };
         });
-        stopAiFallbackPoller();
-        aiFallbackPollTimer = setInterval(async () => {
-          const curId = get().activeAiJobId;
-          if (!curId) {
-            stopAiFallbackPoller();
-            return;
-          }
-          try {
-            const latest = await backend.getOllamaJob(curId);
-            if (latest.job_id === curId && latest.status !== "running") {
-              await get().handleOllamaJob(latest);
-            }
-          } catch {
-            // Ignore transient polling errors.
-          }
-        }, 600);
+        startAiFallbackPoller(get);
         return;
       } catch (e) {
         const msg = String(e);

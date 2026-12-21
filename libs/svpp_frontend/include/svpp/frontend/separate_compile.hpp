@@ -24,6 +24,10 @@
 //      and design fingerprint, and returns the ready-to-run `ir::SimDesign`.
 // =============================================================================
 
+/// @file separate_compile.hpp
+/// @brief 3-step separate compilation (`analyze` / `elaborate` / `simulate`),
+///        persistent logical libraries, incremental `ElabCache`, and `.svppsnap` snapshots.
+
 #pragma once
 
 #include <cstdint>
@@ -33,6 +37,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "svpp/base/diagnostic.hpp"
@@ -42,16 +47,19 @@
 
 namespace svpp::frontend {
 
-/// Kind of top-level SystemVerilog design unit persisted in a logical library.
+/// @brief Kind of top-level SystemVerilog design unit persisted in a logical library.
 enum class DesignUnitKind : uint8_t {
-  kModule = 0,
-  kInterface,
-  kPackage,
-  kProgram,
-  kChecker,
-  kConfig,
+  kModule = 0,  ///< `module` design unit.
+  kInterface,   ///< `interface` design unit.
+  kPackage,     ///< `package` design unit.
+  kProgram,     ///< `program` design unit.
+  kChecker,     ///< `checker` design unit.
+  kConfig,      ///< `config` design unit.
 };
 
+/// @brief Returns the lowercase SystemVerilog keyword string for @p k.
+/// @param k Design unit kind.
+/// @return Keyword string view (`"module"`, `"interface"`, `"package"`, etc.).
 [[nodiscard]] constexpr std::string_view DesignUnitKindName(DesignUnitKind k) noexcept {
   switch (k) {
     case DesignUnitKind::kModule:
@@ -70,180 +78,228 @@ enum class DesignUnitKind : uint8_t {
   return "module";
 }
 
-/// Persistent metadata for one analyzed design unit stored inside a logical library.
+/// @brief Persistent metadata for one analyzed design unit stored inside a logical library.
 struct AnalyzedUnitRecord {
-  DesignUnitKind kind = DesignUnitKind::kModule;
-  std::string name;
-  std::string library = "work";
-  std::string source_path;
-  std::string cached_source_relpath;
-  uint64_t source_hash = 0;
-  uint64_t interface_sig_hash = 0;
-  uint64_t param_defaults_hash = 0;
-  std::vector<std::string> referenced_units;
-  std::vector<std::string> imported_packages;
+  DesignUnitKind kind = DesignUnitKind::kModule;  ///< Top-level design unit kind.
+  std::string name;                               ///< Unit declaration name.
+  std::string library = "work";                   ///< Owning logical library name.
+  std::string source_path;                        ///< Original input source file path.
+  std::string cached_source_relpath;              ///< Relative path under `<lib>/units/`.
+  uint64_t source_hash = 0;                       ///< FNV-1a digest of preprocessed unit text.
+  uint64_t interface_sig_hash = 0;                ///< FNV-1a digest of port/parameter interface.
+  uint64_t param_defaults_hash = 0;               ///< FNV-1a digest of default parameter values.
+  std::vector<std::string> referenced_units;      ///< Instantiated module/interface/checker names.
+  std::vector<std::string> imported_packages;     ///< Imported or `pkg::` referenced packages.
 };
 
-/// Persistent logical library manifest stored at `<lib_dir>/<name>/library.json`.
+/// @brief Persistent logical library manifest stored at `<lib_dir>/<name>/library.json`.
 struct LogicalLibrary {
-  std::string name = "work";
-  std::filesystem::path library_dir;
-  std::vector<AnalyzedUnitRecord> units;
-  std::unordered_map<std::string, std::string> unit_sources;  ///< `cached_source_relpath -> text`
+  std::string name = "work";                                  ///< Logical library name.
+  std::filesystem::path library_dir;                          ///< Directory backing this library.
+  std::vector<AnalyzedUnitRecord> units;                      ///< Analyzed unit records.
+  std::unordered_map<std::string, std::string> unit_sources;  ///< `cached_source_relpath -> text`.
 
+  /// @brief Finds an analyzed unit record by @p unit_name within this library.
+  /// @param unit_name Design unit identifier to search for.
+  /// @return Pointer to matching record, or `nullptr` if absent.
   [[nodiscard]] const AnalyzedUnitRecord* FindUnit(std::string_view unit_name) const noexcept;
 };
 
-/// Options for Step 1 (`AnalyzeToLibrary` / `sv++ analyze`).
+/// @brief Options for Step 1 (`AnalyzeToLibrary` / `sv++ analyze`).
 struct AnalyzeOptions {
-  std::string work_library = "work";
-  std::filesystem::path lib_root_dir = ".svpp_libs";
-  CompileOptions compile_opts;
-  /// When true, replaces previous units from the same source path or unit name in this library.
-  bool overwrite_existing = true;
+  std::string work_library = "work";                  ///< Target logical library name (`-work`).
+  std::filesystem::path lib_root_dir = ".svpp_libs";  ///< Root directory holding all libraries.
+  CompileOptions compile_opts;                        ///< Preprocessor & parser options.
+  bool overwrite_existing = true;                     ///< Replace prior units of same name/path.
 };
 
-/// Output of Step 1 (`AnalyzeToLibrary`).
+/// @brief Output of Step 1 (`AnalyzeToLibrary`).
 struct AnalyzeResult {
-  std::string library_name;
-  std::filesystem::path library_manifest_path;
-  std::vector<AnalyzedUnitRecord> analyzed_units;
-  DiagnosticBag diagnostics;
-  std::shared_ptr<lang::SourceManager> sources;
+  std::string library_name;                        ///< Populated logical library name.
+  std::filesystem::path library_manifest_path;     ///< Path to persisted `library.json`.
+  std::vector<AnalyzedUnitRecord> analyzed_units;  ///< Units analyzed during this invocation.
+  DiagnosticBag diagnostics;                       ///< Diagnostics emitted during analysis.
+  std::shared_ptr<lang::SourceManager> sources;    ///< Source buffers for diagnostic rendering.
 
+  /// @brief Returns true if analysis completed with zero error diagnostics.
+  /// @return True iff `!diagnostics.HasErrors()`.
   [[nodiscard]] bool Ok() const noexcept { return !diagnostics.HasErrors(); }
 };
 
-/// Bottom-up fingerprint of one elaborated module/interface/program partition.
+/// @brief Bottom-up fingerprint of one elaborated module/interface/program partition.
 struct PartitionFingerprint {
-  std::string instance_path;
-  std::string module_name;
-  std::string library;
-  uint64_t source_hash = 0;
-  uint64_t param_env_hash = 0;
-  uint64_t interface_sig_hash = 0;
-  uint64_t dep_hash = 0;
-  uint64_t combined_hash = 0;
-  uint32_t signal_count = 0;
-  uint32_t array_count = 0;
+  std::string instance_path;        ///< Full hierarchical path of the elaborated instance.
+  std::string module_name;          ///< Elaborated module/interface/program name.
+  std::string library;              ///< Logical library providing `module_name`.
+  uint64_t source_hash = 0;         ///< Source FNV-1a hash of the definition unit.
+  uint64_t param_env_hash = 0;      ///< Hash of resolved parameter/localparam values.
+  uint64_t interface_sig_hash = 0;  ///< Hash of port/interface signature.
+  uint64_t dep_hash = 0;            ///< Combined hash of child instances and imported packages.
+  uint64_t combined_hash = 0;       ///< Final Merkle-style partition fingerprint.
+  uint32_t signal_count = 0;        ///< Direct signal count in this partition.
+  uint32_t array_count = 0;         ///< Direct unpacked array count in this partition.
 };
 
-/// Diagnostic summary of incremental elaboration cache reuse and invalidation.
+/// @brief Diagnostic summary of incremental elaboration cache reuse and invalidation.
 struct ElabCacheStats {
-  uint32_t total_partitions = 0;
-  uint32_t cache_hits = 0;
-  uint32_t cache_misses = 0;
-  uint32_t unit_cache_hits = 0;
-  uint32_t unit_cache_misses = 0;
-  uint64_t elab_wall_us = 0;
-  std::vector<std::string> hit_partitions;
-  std::vector<std::string> missed_partitions;
-  std::vector<std::string> invalidated_partitions;
+  uint32_t total_partitions = 0;                    ///< Total elaborated instance partitions.
+  uint32_t cache_hits = 0;                          ///< Partitions matched in `ElabCache`.
+  uint32_t cache_misses = 0;                        ///< Partitions missed in `ElabCache`.
+  uint32_t unit_cache_hits = 0;                     ///< Units whose source digest matched cache.
+  uint32_t unit_cache_misses = 0;                   ///< Units newly analyzed or changed.
+  uint64_t elab_wall_us = 0;                        ///< Wall-clock elaboration duration (us).
+  std::vector<std::string> hit_partitions;          ///< Instance paths that hit the cache.
+  std::vector<std::string> missed_partitions;       ///< Instance paths newly elaborated.
+  std::vector<std::string> invalidated_partitions;  ///< Instance paths invalidated since last run.
 };
 
-/// Persistent partitioned incremental elaboration cache (in-memory + optional disk persistence).
+/// @brief Persistent partitioned incremental elaboration cache (in-memory + optional disk storage).
 class ElabCache {
  public:
+  /// @brief Constructs an in-memory-only elaboration cache.
   ElabCache() = default;
+
+  /// @brief Constructs a disk-backed elaboration cache rooted at @p cache_dir.
+  /// @param cache_dir Directory storing `elab_cache.json`.
   explicit ElabCache(std::filesystem::path cache_dir);
 
-  /// Loads cached partition fingerprints & unit digests from disk if present.
+  /// @brief Loads cached partition fingerprints and unit digests from disk if present.
+  /// @return `OkStatus()` on success (or absent cache file), or `ErrorCode::kIo` on failure.
   [[nodiscard]] Status Load();
 
-  /// Persists cached partition fingerprints & unit digests to disk if `cache_dir` is set.
+  /// @brief Persists cached partition fingerprints and unit digests to disk if `cache_dir` is set.
+  /// @return `OkStatus()` on success, or `ErrorCode::kIo` on failure.
   [[nodiscard]] Status Save() const;
 
+  /// @brief Empties all in-memory partition and unit cache tables.
   void Clear() noexcept;
 
-  /// Looks up a previously cached partition by `(instance_path, combined_hash)`.
+  /// @brief Looks up a previously cached partition by `(@p instance_path, @p combined_hash)`.
+  /// @param instance_path Hierarchical instance path.
+  /// @param combined_hash Expected Merkle partition fingerprint.
+  /// @return True iff an identical partition fingerprint is cached.
   [[nodiscard]] bool HasPartition(std::string_view instance_path,
                                   uint64_t combined_hash) const noexcept;
 
-  /// Returns the previously recorded `combined_hash` for `instance_path`, if any.
+  /// @brief Returns the previously recorded `combined_hash` for @p instance_path, if any.
+  /// @param instance_path Hierarchical instance path.
+  /// @return Cached hash, or `std::nullopt` if not previously recorded.
   [[nodiscard]] std::optional<uint64_t> PreviousPartitionHash(
       std::string_view instance_path) const noexcept;
 
-  /// Records/updates a partition fingerprint in the cache.
+  /// @brief Records or updates a partition fingerprint @p fp in the cache.
+  /// @param fp Partition fingerprint to store.
   void RecordPartition(const PartitionFingerprint& fp);
 
-  /// Checks whether a `(library, unit_name)` source hash was previously cached.
+  /// @brief Checks whether a `(@p library, @p unit_name)` source hash was previously cached.
+  /// @param library Logical library name.
+  /// @param unit_name Design unit name.
+  /// @param source_hash FNV-1a source digest.
+  /// @return True iff the cached digest equals @p source_hash.
   [[nodiscard]] bool HasUnitDigest(std::string_view library, std::string_view unit_name,
                                    uint64_t source_hash) const noexcept;
 
-  /// Records a `(library, unit_name)` source hash in the unit cache.
+  /// @brief Records a `(@p library, @p unit_name)` source hash in the unit cache.
+  /// @param library Logical library name.
+  /// @param unit_name Design unit name.
+  /// @param source_hash FNV-1a source digest to record.
   void RecordUnitDigest(std::string_view library, std::string_view unit_name, uint64_t source_hash);
 
+  /// @brief Returns the number of cached instance partitions.
+  /// @return Entry count in `partitions_by_path_`.
   [[nodiscard]] size_t CachedPartitionCount() const noexcept { return partitions_by_path_.size(); }
+
+  /// @brief Returns the configured disk persistence directory (empty if in-memory only).
+  /// @return Reference to `cache_dir_`.
   [[nodiscard]] const std::filesystem::path& CacheDir() const noexcept { return cache_dir_; }
 
  private:
   std::filesystem::path cache_dir_;
-  /// `instance_path -> latest PartitionFingerprint`
   std::unordered_map<std::string, PartitionFingerprint> partitions_by_path_;
-  /// `combined_hash -> PartitionFingerprint` (supports moved/sibling identical partitions)
   std::unordered_map<uint64_t, PartitionFingerprint> partitions_by_hash_;
-  /// `"lib::unit" -> source_hash`
   std::unordered_map<std::string, uint64_t> unit_source_hashes_;
 };
 
-/// Options for Step 2 (`ElaborateFromLibraries` / `sv++ elaborate`).
+/// @brief Options for Step 2 (`ElaborateFromLibraries` / `sv++ elaborate`).
 struct ElaborateSnapshotOptions {
-  std::filesystem::path lib_root_dir = ".svpp_libs";
-  std::vector<std::string> library_search_order;  ///< Ordered `-L` libraries (defaults to `work`).
-  std::optional<std::string> top_module;
-  std::optional<std::string> config_name;
-  CompileOptions compile_opts;
+  std::filesystem::path lib_root_dir = ".svpp_libs";  ///< Root directory of logical libraries.
+  std::vector<std::string> library_search_order;      ///< Ordered `-L` libraries (default `work`).
+  std::optional<std::string> top_module;              ///< Explicit top module name.
+  std::optional<std::string> config_name;             ///< Explicit IEEE §33 `config` name.
+  CompileOptions compile_opts;                        ///< Compilation/elaboration options.
   ElabCache* elab_cache = nullptr;                    ///< Optional in-memory incremental cache.
   std::optional<std::filesystem::path> cache_dir;     ///< Optional disk-backed incremental cache.
-  std::optional<std::filesystem::path> snapshot_out;  ///< Optional `.svppsnap` output file path.
+  std::optional<std::filesystem::path> snapshot_out;  ///< Optional `.svppsnap` output path.
 };
 
-/// Result of Step 2 (`ElaborateFromLibraries`) and Step 3 (`LoadElaboratedSnapshot`).
+/// @brief Result of Step 2 (`ElaborateFromLibraries`) and Step 3 (`LoadElaboratedSnapshot`).
 struct ElaboratedSnapshot {
-  std::string top_module;
-  uint64_t design_hash = 0;
-  std::vector<std::string> library_search_order;
-  std::unordered_map<std::string, std::string> unit_provenance;  ///< `unit_name -> library`
-  std::vector<PartitionFingerprint> partitions;
-  ElabCacheStats cache_stats;
-  ir::SimDesign design;
-  /// Canonical resolved source bundle (ordered, deduplicated) persisted inside `.svppsnap`.
+  /// @brief Canonical deduplicated source unit entry persisted inside `.svppsnap`.
   struct ResolvedSourceEntry {
-    std::string library;
-    std::string virtual_path;
-    uint64_t source_hash = 0;
-    std::string content;
+    std::string library;       ///< Logical library supplying this source file.
+    std::string virtual_path;  ///< Virtual path recorded in the snapshot.
+    uint64_t source_hash = 0;  ///< FNV-1a digest of `content`.
+    std::string content;       ///< Preprocessed/captured source text.
   };
-  std::vector<ResolvedSourceEntry> resolved_sources;
-  CompileOptions effective_compile_opts;
-  std::filesystem::path snapshot_path;
+
+  std::string top_module;                                        ///< Elaborated top module name.
+  uint64_t design_hash = 0;                                      ///< `ComputeSimDesignHash` value.
+  std::vector<std::string> library_search_order;                 ///< Effective `-L` search order.
+  std::unordered_map<std::string, std::string> unit_provenance;  ///< `unit_name -> library`.
+  std::vector<PartitionFingerprint> partitions;                  ///< Bottom-up partition digests.
+  ElabCacheStats cache_stats;                                    ///< Incremental cache telemetry.
+  ir::SimDesign design;                                          ///< Ready-to-run `SimDesign`.
+  std::vector<ResolvedSourceEntry> resolved_sources;  ///< Ordered resolved source bundle.
+  CompileOptions effective_compile_opts;              ///< Effective compile options.
+  std::filesystem::path snapshot_path;                ///< Disk path if saved/loaded.
 };
 
-/// Computes a deterministic structural fingerprint of a lowered `SimDesign`.
+/// @brief Computes a deterministic structural fingerprint of a lowered `SimDesign`.
+/// @param design Lowered immutable simulation design.
+/// @return 64-bit FNV-1a structural hash.
 [[nodiscard]] uint64_t ComputeSimDesignHash(const ir::SimDesign& design) noexcept;
 
-/// Step 1: Analyzes source files into persistent logical library `<lib_root_dir>/<work_library>`.
+/// @brief Step 1: Analyzes source files into persistent logical library
+///        `<lib_root_dir>/<work_library>`.
+/// @param files Input SystemVerilog file paths.
+/// @param options Library target and compilation options.
+/// @return `AnalyzeResult` with analyzed unit records and diagnostics, or an error.
 [[nodiscard]] Result<AnalyzeResult> AnalyzeToLibrary(
     const std::vector<std::filesystem::path>& files, const AnalyzeOptions& options);
 
-/// Step 1 (in-memory convenience): Analyzes named virtual buffers into a persistent logical
-/// library.
+/// @brief Step 1 (in-memory convenience): Analyzes named virtual buffers into a persistent logical
+///        library.
+/// @param buffers Pairs of `(virtual_path, source_content)` to analyze.
+/// @param options Library target and compilation options.
+/// @return `AnalyzeResult` with analyzed unit records and diagnostics, or an error.
 [[nodiscard]] Result<AnalyzeResult> AnalyzeBuffersToLibrary(
     const std::vector<std::pair<std::string, std::string>>& buffers, const AnalyzeOptions& options);
 
-/// Loads an existing persistent logical library manifest from `<lib_root_dir>/<library_name>`.
+/// @brief Loads an existing persistent logical library manifest from
+///        `<lib_root_dir>/<library_name>`.
+/// @param lib_root_dir Root library storage directory.
+/// @param library_name Logical library name.
+/// @return Loaded `LogicalLibrary`, or an error if missing or corrupt.
 [[nodiscard]] Result<LogicalLibrary> LoadLogicalLibrary(const std::filesystem::path& lib_root_dir,
                                                         std::string_view library_name);
 
-/// Step 2: Elaborates `-top` across persistent logical libraries with optional incremental cache.
+/// @brief Step 2: Elaborates `-top` across persistent logical libraries with optional incremental
+///        cache.
+/// @param options Elaboration, library search order, cache, and snapshot options.
+/// @return `ElaboratedSnapshot` with lowered `SimDesign` and partition fingerprints, or an error.
 [[nodiscard]] Result<ElaboratedSnapshot> ElaborateFromLibraries(
     const ElaborateSnapshotOptions& options);
 
-/// Persists an `ElaboratedSnapshot` to disk with FNV-1a integrity checksum.
+/// @brief Persists an `ElaboratedSnapshot` to disk with FNV-1a integrity checksum.
+/// @param snapshot Snapshot to serialize.
+/// @param path Destination `.svppsnap` file path.
+/// @return `OkStatus()` on success, or `ErrorCode::kIo` on failure.
 [[nodiscard]] Status SaveElaboratedSnapshot(const ElaboratedSnapshot& snapshot,
                                             const std::filesystem::path& path);
 
-/// Step 3: Loads and verifies a persisted `.svppsnap` file and reconstructs its `SimDesign`.
+/// @brief Step 3: Loads and verifies a persisted `.svppsnap` file and reconstructs its `SimDesign`.
+/// @param path Path to the `.svppsnap` file.
+/// @return Verified `ElaboratedSnapshot`, or an error on I/O, checksum, or compile failure.
 [[nodiscard]] Result<ElaboratedSnapshot> LoadElaboratedSnapshot(const std::filesystem::path& path);
 
 }  // namespace svpp::frontend

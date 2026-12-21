@@ -24,10 +24,7 @@ and remaining blocker diagnostics without inflating or hiding failures.
 from __future__ import annotations
 
 import argparse
-import difflib
 import json
-import os
-import re
 import shutil
 import subprocess
 import sys
@@ -36,12 +33,31 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+if __package__:
+    from . import _sim_common as sim_common
+else:
+    import _sim_common as sim_common
+
+normalize_transcript = sim_common.normalize_transcript
+unified_diff_snippet = sim_common.unified_diff_snippet
 
 DEFAULT_CORPUS = Path("/Users/mkubavat/Silicon/git/svlang/references/corpus")
+
+_REAL_IP_VERILATOR_EXTRA_FLAGS: tuple[str, ...] = (
+    "-Wno-SYNCASYNCNET",
+    "-Wno-MULTIDRIVEN",
+    "-Wno-UNSIGNED",
+    "-Wno-CMPCONST",
+    "-Wno-DECLFILENAME",
+    "-Wno-PINCONNECTEMPTY",
+    "-Wno-UNUSED",
+)
 
 
 @dataclass(frozen=True)
 class RealIpTarget:
+    """Definition of one real-IP differential simulation target."""
+
     name: str
     family: str
     top: str
@@ -159,25 +175,8 @@ REAL_IP_TARGETS: tuple[RealIpTarget, ...] = (
 )
 
 
-def normalize_transcript(text: str) -> str:
-    return "\n".join(ln.rstrip() for ln in text.splitlines()).strip()
-
-
-def unified_diff_snippet(lhs_label: str, lhs: str, rhs_label: str, rhs: str) -> str:
-    diff = list(
-        difflib.unified_diff(
-            lhs.splitlines(),
-            rhs.splitlines(),
-            fromfile=lhs_label,
-            tofile=rhs_label,
-            lineterm="",
-            n=2,
-        )
-    )
-    return "\n".join(diff[:40])
-
-
 def resolve_svpp_bin(repo_root: Path, explicit: str | None) -> Path:
+    """Locate the built ``sv++`` binary from an explicit argument or default build dirs."""
     if explicit:
         p = Path(explicit)
         if p.is_file():
@@ -205,35 +204,17 @@ def run_svpp_sim(
     backend: str,
     threads: int | None,
 ) -> dict:
-    cmd = [str(svpp_bin), "--json", "--top", top, "--backend", backend]
-    if threads is not None and backend == "parallel":
-        cmd.extend(["--threads", str(threads)])
-    for inc in inc_dirs:
-        cmd.extend(["-I", str(inc)])
-    for d in defines:
-        cmd.extend(["-D", d])
-    cmd.extend(str(f) for f in files)
-
-    t0 = time.monotonic()
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
-    except subprocess.TimeoutExpired:
-        return {
-            "returncode": -1,
-            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
-            "stdout": "",
-            "stderr": f"sv++ ({backend}) timed out after 60s",
-        }
-    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
-    try:
-        payload = json.loads(proc.stdout.strip())
-    except json.JSONDecodeError:
-        payload = {"stdout": proc.stdout, "stderr": proc.stderr}
-    payload["returncode"] = proc.returncode
-    payload["elapsed_ms"] = elapsed_ms
-    if proc.stderr.strip():
-        payload["stderr"] = proc.stderr.strip()
-    return payload
+    """Run ``sv++`` on a multi-file real-IP target and return the parsed JSON result."""
+    return sim_common.run_svpp(
+        svpp_bin,
+        files,
+        backend,
+        threads,
+        inc_dirs=inc_dirs,
+        defines=defines,
+        top=top,
+        timeout=60,
+    )
 
 
 def run_verilator_sim(
@@ -245,73 +226,23 @@ def run_verilator_sim(
     tmp_dir: Path,
     tag: str,
 ) -> tuple[str | None, str | None, float]:
-    obj_dir = tmp_dir / f"vlt_{tag}"
-    cmd = [
-        str(verilator_bin),
-        "--binary",
-        "--timing",
-        "--no-assert",
-        "-Wno-WIDTHEXPAND",
-        "-Wno-WIDTHTRUNC",
-        "-Wno-UNOPTFLAT",
-        "-Wno-BLKSEQ",
-        "-Wno-INITIALDLY",
-        "-Wno-CASEINCOMPLETE",
-        "-Wno-PROCASSINIT",
-        "-Wno-SYNCASYNCNET",
-        "-Wno-MULTIDRIVEN",
-        "-Wno-UNSIGNED",
-        "-Wno-CMPCONST",
-        "-Wno-DECLFILENAME",
-        "-Wno-PINCONNECTEMPTY",
-        "-Wno-UNUSED",
-        "--top-module",
-        top,
-        "-Mdir",
-        str(obj_dir),
-        "-o",
-        "Vsim",
-    ]
-    for inc in inc_dirs:
-        cmd.append(f"-I{inc}")
-    for d in defines:
-        cmd.append(f"-D{d}")
-    cmd.extend(str(f) for f in files)
-
-    t0 = time.monotonic()
-    try:
-        comp = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
-    except subprocess.TimeoutExpired:
-        return None, "verilator compile timed out after 120s", round((time.monotonic() - t0) * 1000.0, 2)
-    if comp.returncode != 0:
-        detail = (comp.stderr or comp.stdout).strip()[:500]
-        return None, f"verilator compile failed (rc={comp.returncode}): {detail}", round((time.monotonic() - t0) * 1000.0, 2)
-
-    sim_bin = obj_dir / "Vsim"
-    if not sim_bin.is_file():
-        return None, f"verilator binary missing at {sim_bin}", round((time.monotonic() - t0) * 1000.0, 2)
-
-    try:
-        sim = subprocess.run([str(sim_bin)], capture_output=True, text=True, timeout=60, check=False)
-    except subprocess.TimeoutExpired:
-        return None, "verilator sim timed out after 60s", round((time.monotonic() - t0) * 1000.0, 2)
-    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
-    if sim.returncode != 0:
-        detail = (sim.stderr or sim.stdout).strip()[:500]
-        return None, f"verilator sim failed (rc={sim.returncode}): {detail}", elapsed_ms
-
-    finish_re = re.compile(r"^- .*:\d+: Verilog \$finish$")
-    lines = [
-        ln
-        for ln in sim.stdout.splitlines()
-        if not finish_re.match(ln)
-        and not ln.startswith("- S i m u l a t i o n")
-        and not ln.startswith("- Verilator: ")
-    ]
-    return normalize_transcript("\n".join(lines)), None, elapsed_ms
+    """Compile and simulate a multi-file real-IP target with Verilator."""
+    return sim_common.run_verilator_timed(
+        verilator_bin,
+        files,
+        tmp_dir,
+        tag=tag,
+        inc_dirs=inc_dirs,
+        defines=defines,
+        top=top,
+        extra_flags=_REAL_IP_VERILATOR_EXTRA_FLAGS,
+        compile_timeout=120,
+        sim_timeout=60,
+    )
 
 
 def run_uvm12_probe(svpp_bin: Path, corpus_dir: Path, tmp_dir: Path) -> dict:
+    """Probe upstream read-only Accellera ``uvm-1.2/src/uvm_pkg.sv`` compilation and sim."""
     uvm_pkg = corpus_dir / "uvm-1.2/src/uvm_pkg.sv"
     uvm_inc = corpus_dir / "uvm-1.2/src"
     if not uvm_pkg.is_file():
@@ -327,13 +258,13 @@ def run_uvm12_probe(svpp_bin: Path, corpus_dir: Path, tmp_dir: Path) -> dict:
         "module uvm12_probe_tb;\n"
         "  import uvm_pkg::*;\n"
         "  class probe_obj extends uvm_object;\n"
-        "    function new(string name = \"probe_obj\");\n"
+        '    function new(string name = "probe_obj");\n'
         "      super.new(name);\n"
         "    endfunction\n"
         "  endclass\n"
         "  initial begin\n"
         "    probe_obj o;\n"
-        "    o = new(\"p0\");\n"
+        '    o = new("p0");\n'
         '    $display("UVM12_PROBE_SIM_OK name=%s", o.get_name());\n'
         "    $finish;\n"
         "  end\n"
@@ -397,9 +328,9 @@ def run_uvm12_probe(svpp_bin: Path, corpus_dir: Path, tmp_dir: Path) -> dict:
             sample_errors.append(f"{fname}:{line} [{code}] {d.get('message', '')}")
 
     total_errors = parse_errors + elab_or_lower_errors
-    crashed = (chk.returncode < 0 or chk.returncode >= 128)
-    parse_ok = (not crashed and parse_errors == 0)
-    check_ok = (not crashed and chk.returncode == 0 and total_errors == 0)
+    crashed = chk.returncode < 0 or chk.returncode >= 128
+    parse_ok = not crashed and parse_errors == 0
+    check_ok = not crashed and chk.returncode == 0 and total_errors == 0
 
     sim_ok = False
     sim_stdout = ""
@@ -418,7 +349,7 @@ def run_uvm12_probe(svpp_bin: Path, corpus_dir: Path, tmp_dir: Path) -> dict:
         sim_rc = sim_res.get("returncode")
         sim_ms = sim_res.get("elapsed_ms", 0.0)
         sim_stdout = normalize_transcript(str(sim_res.get("stdout", "")))
-        sim_ok = (sim_rc == 0 and "UVM12_PROBE_SIM_OK" in sim_stdout)
+        sim_ok = sim_rc == 0 and "UVM12_PROBE_SIM_OK" in sim_stdout
 
     return {
         "enabled": True,
@@ -442,12 +373,17 @@ def run_uvm12_probe(svpp_bin: Path, corpus_dir: Path, tmp_dir: Path) -> dict:
 
 
 def main() -> int:
+    """CLI entry point for the real open-source silicon IP differential gate."""
     ap = argparse.ArgumentParser(description="sv++ Real Open-Source Silicon IP & UVM 1.2 Gate")
     ap.add_argument("--svpp", default=None, help="Path to sv++ executable")
     ap.add_argument("--corpus", default=str(DEFAULT_CORPUS), help="Read-only corpus root directory")
     ap.add_argument("--threads", type=int, default=4, help="Thread count for parallel backend")
     ap.add_argument("--only", default=None, help="Run only one target by name")
-    ap.add_argument("--uvm12-probe", action="store_true", help="Run upstream Accellera uvm-1.2 probe")
+    ap.add_argument(
+        "--uvm12-probe",
+        action="store_true",
+        help="Run upstream Accellera uvm-1.2 probe",
+    )
     ap.add_argument("--json", action="store_true", help="Emit structured JSON report to stdout")
     args = ap.parse_args()
 
@@ -474,20 +410,34 @@ def main() -> int:
             for tgt in targets:
                 tb_path = repo_root / tgt.tb_rel
                 rtl_paths = [corpus_dir / rel for rel in tgt.rtl_rels]
-                inc_paths = [corpus_dir / rel for rel in tgt.inc_rels if (corpus_dir / rel).is_dir()]
+                inc_paths = [
+                    corpus_dir / rel for rel in tgt.inc_rels if (corpus_dir / rel).is_dir()
+                ]
                 missing = [str(p) for p in rtl_paths if not p.is_file()]
                 if missing:
-                    results.append({
-                        "name": tgt.name,
-                        "family": tgt.family,
-                        "status": "skipped",
-                        "reason": f"missing read-only RTL: {', '.join(missing)}",
-                    })
+                    results.append(
+                        {
+                            "name": tgt.name,
+                            "family": tgt.family,
+                            "status": "skipped",
+                            "reason": f"missing read-only RTL: {', '.join(missing)}",
+                        }
+                    )
                     continue
 
                 all_files = rtl_paths + [tb_path]
-                scalar = run_svpp_sim(svpp_bin, all_files, inc_paths, tgt.defines, tgt.top, "scalar", None)
-                parallel = run_svpp_sim(svpp_bin, all_files, inc_paths, tgt.defines, tgt.top, "parallel", args.threads)
+                scalar = run_svpp_sim(
+                    svpp_bin, all_files, inc_paths, tgt.defines, tgt.top, "scalar", None
+                )
+                parallel = run_svpp_sim(
+                    svpp_bin,
+                    all_files,
+                    inc_paths,
+                    tgt.defines,
+                    tgt.top,
+                    "parallel",
+                    args.threads,
+                )
 
                 s_out = normalize_transcript(str(scalar.get("stdout", "")))
                 p_out = normalize_transcript(str(parallel.get("stdout", "")))
@@ -502,7 +452,11 @@ def main() -> int:
                     "parallel_rc": parallel.get("returncode"),
                     "scalar_ms": scalar.get("elapsed_ms"),
                     "parallel_ms": parallel.get("elapsed_ms"),
-                    "scalar_parallel_match": (scalar.get("returncode") == 0 and parallel.get("returncode") == 0 and s_out == p_out),
+                    "scalar_parallel_match": (
+                        scalar.get("returncode") == 0
+                        and parallel.get("returncode") == 0
+                        and s_out == p_out
+                    ),
                     "verilator_status": "unavailable",
                     "verilator_match": None,
                     "verilator_ms": None,
@@ -510,17 +464,36 @@ def main() -> int:
                 }
 
                 if scalar.get("returncode") != 0:
-                    entry["errors"].append(f"sv++ scalar failed (rc={scalar.get('returncode')}): {scalar.get('stderr', scalar.get('message', ''))[:400]}")
+                    detail = scalar.get("stderr", scalar.get("message", ""))[:400]
+                    entry["errors"].append(
+                        f"sv++ scalar failed (rc={scalar.get('returncode')}): {detail}"
+                    )
                 if parallel.get("returncode") != 0:
-                    entry["errors"].append(f"sv++ parallel failed (rc={parallel.get('returncode')}): {parallel.get('stderr', parallel.get('message', ''))[:400]}")
-                if scalar.get("returncode") == 0 and parallel.get("returncode") == 0 and s_out != p_out:
-                    entry["errors"].append("scalar != parallel:\n" + unified_diff_snippet("scalar", s_out, "parallel", p_out))
+                    detail = parallel.get("stderr", parallel.get("message", ""))[:400]
+                    entry["errors"].append(
+                        f"sv++ parallel failed (rc={parallel.get('returncode')}): {detail}"
+                    )
+                if (
+                    scalar.get("returncode") == 0
+                    and parallel.get("returncode") == 0
+                    and s_out != p_out
+                ):
+                    entry["errors"].append(
+                        "scalar != parallel:\n"
+                        + unified_diff_snippet("scalar", s_out, "parallel", p_out)
+                    )
                 if line_count == 0 and scalar.get("returncode") == 0:
                     entry["errors"].append("empty transcript (0 output lines)")
 
                 if verilator_bin is not None:
                     v_out, v_err, v_ms = run_verilator_sim(
-                        verilator_bin, all_files, inc_paths, tgt.defines, tgt.top, tmp_dir, tgt.name
+                        verilator_bin,
+                        all_files,
+                        inc_paths,
+                        tgt.defines,
+                        tgt.top,
+                        tmp_dir,
+                        tgt.name,
                     )
                     entry["verilator_ms"] = v_ms
                     if v_err is not None:
@@ -529,10 +502,11 @@ def main() -> int:
                         entry["errors"].append(v_err)
                     else:
                         entry["verilator_status"] = "ok"
-                        entry["verilator_match"] = (s_out == v_out)
+                        entry["verilator_match"] = s_out == v_out
                         if s_out != v_out:
                             entry["errors"].append(
-                                "sv++ != verilator:\n" + unified_diff_snippet("sv++", s_out, "verilator", v_out or "")
+                                "sv++ != verilator:\n"
+                                + unified_diff_snippet("sv++", s_out, "verilator", v_out or "")
                             )
 
                 ok = len(entry["errors"]) == 0
@@ -544,19 +518,21 @@ def main() -> int:
                 results.append(entry)
 
                 if not args.json:
-                    v_tag = (
-                        "verilator=MATCH"
-                        if entry["verilator_match"] is True
-                        else ("verilator=MISMATCH" if entry["verilator_match"] is False else f"verilator={entry['verilator_status']}")
-                    )
+                    if entry["verilator_match"] is True:
+                        v_tag = "verilator=MATCH"
+                    elif entry["verilator_match"] is False:
+                        v_tag = "verilator=MISMATCH"
+                    else:
+                        v_tag = f"verilator={entry['verilator_status']}"
                     sp_tag = "det=OK" if entry["scalar_parallel_match"] else "det=FAIL"
                     print(
                         f"[{'PASS' if ok else 'FAIL'}] {tgt.name:24s} ({tgt.family:17s}) "
                         f"lines={line_count:4d} {sp_tag:8s} {v_tag:18s} "
-                        f"sv++={entry['scalar_ms']}ms par={entry['parallel_ms']}ms vlt={entry['verilator_ms']}ms"
+                        f"sv++={entry['scalar_ms']}ms par={entry['parallel_ms']}ms "
+                        f"vlt={entry['verilator_ms']}ms"
                     )
-                    for e in entry["errors"]:
-                        print(f"       -> {e}")
+                    for err in entry["errors"]:
+                        print(f"       -> {err}")
 
         uvm_report = run_uvm12_probe(svpp_bin, corpus_dir, tmp_dir) if args.uvm12_probe else None
 

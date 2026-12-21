@@ -1,7 +1,23 @@
 // =============================================================================
 // libs/svpp_lp/src/lp_level_shifter.cpp — UPF 3.1 Level Shifters, Cell Maps,
-// Cross-Domain PST Legality Checks & `bind_checker` Runtime Hooks
+// Power-State Legality Checks & `bind_checker` Runtime Hooks
 // =============================================================================
+//
+// Separation of Quiescent vs. Delta-Cycle Checks:
+//   * `CheckPowerStateLegality` evaluates domain & supply-set `-illegal` states
+//     and transition legality ONLY at quiescent `OnPreTimestepImpl` /
+//     `OnPostStopImpl` settlement so transient intermediate delta states are
+//     never falsely flagged.
+//   * `EvaluateCrossDomainChecks(..., emit_violations)` enforces level-shifter
+//     signal forces (`ls_corrupt_forced`) during `OnPostDeltaImpl` (with
+//     `emit_violations = false`) so combinational fanout converges cleanly, and
+//     emits deduplicated `kCrossDomainViolation` / `kLevelShifterViolation`
+//     events at quiescent `OnPreTimestepImpl` / `OnPostStopImpl` (`true`).
+// =============================================================================
+
+/// @file lp_level_shifter.cpp
+/// @brief Level-shifter binding & checking, cell-map lint, quiescent power
+///        state legality, and `bind_checker` callback dispatch.
 
 #include <fmt/format.h>
 
@@ -231,9 +247,9 @@ void SvppLpEngine::RunExtensionLint() {
   }
 }
 
-void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta, StateBuffer& state,
-                                             std::vector<SignalId>& changed) {
-  // 1. Check `add_power_state ... -illegal` states & illegal transitions on domains & supply sets.
+void SvppLpEngine::CheckPowerStateLegality(uint64_t time, uint32_t delta) {
+  // Check `add_power_state ... -illegal` states & illegal transitions on domains & supply sets
+  // at quiescent timestep settlement so intermediate delta-cycle states are never flagged.
   for (const auto& [dname, ddef] : intent_.domains) {
     const auto dom_it = domains_.find(dname);
     if (dom_it == domains_.end()) {
@@ -324,8 +340,11 @@ void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta, Stat
     }
     prev_ss_states_[ss_name] = ait->second;
   }
+}
 
-  // 2. Check cross-domain boundary signals for missing isolation & level-shifter violations.
+void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta, StateBuffer& state,
+                                             std::vector<SignalId>& changed, bool emit_violations) {
+  // Check cross-domain boundary signals for missing isolation & level-shifter violations.
   for (size_t idx = 0; idx < bound_signals_.size(); ++idx) {
     BoundSignal& bs = bound_signals_[idx];
     if (!bs.is_boundary || bs.domain.empty() || bs.sink_domain.empty() ||
@@ -350,26 +369,28 @@ void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta, Stat
     }
 
     auto apply_ls_corrupt = [&](std::string ls_err, const std::string& vkey) {
-      const std::string ls_map_key = "ls:" + bs.hier_path;
-      if (last_xdom_violation_[ls_map_key] != vkey) {
-        last_xdom_violation_[ls_map_key] = vkey;
-        EmitEvent(sim::PowerDomainEvent{
-            .time = time,
-            .delta = delta,
-            .domain = bs.domain,
-            .kind = sim::LpDomainEventKind::kLevelShifterViolation,
-            .switch_name = {},
-            .detail = std::move(ls_err),
-            .affected_signals = {bs.id},
-            .affected_paths = {bs.hier_path},
-        });
+      if (emit_violations) {
+        const std::string ls_map_key = "ls:" + bs.hier_path;
+        if (last_xdom_violation_[ls_map_key] != vkey) {
+          last_xdom_violation_[ls_map_key] = vkey;
+          EmitEvent(sim::PowerDomainEvent{
+              .time = time,
+              .delta = delta,
+              .domain = bs.domain,
+              .kind = sim::LpDomainEventKind::kLevelShifterViolation,
+              .switch_name = {},
+              .detail = std::move(ls_err),
+              .affected_signals = {bs.id},
+              .affected_paths = {bs.hier_path},
+          });
+        }
       }
       if (!bs.iso_clamped) {
         const Logic4 cur =
             state.ReadEffective(bs.id).value_or(Logic4::Zero(bs.width, bs.is_signed));
         const Logic4 bad =
             ComputeCorruptValue(cur, bs.width, bs.is_signed, bs.four_state, options_.corrupt_policy,
-                                options_.seed ^ Fnv1a64(bs.hier_path) ^ 0x1515'1515ULL);
+                                options_.seed ^ base::Fnv1a64(bs.hier_path) ^ 0x1515'1515ULL);
         const auto res = state.Force(bs.id, bad);
         bs.ls_corrupt_forced = true;
         if (res.has_value() && *res) {
@@ -408,7 +429,7 @@ void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta, Stat
     // 2b. Un-isolated crossing from powered-OFF / non-NORMAL source domain into ON sink domain.
     if (src_dom.simstate != sc_lp::simstate_e::NORMAL &&
         dst_dom.simstate == sc_lp::simstate_e::NORMAL) {
-      if (!bs.iso_clamped && !bs.no_isolation) {
+      if (emit_violations && !bs.iso_clamped && !bs.no_isolation) {
         const std::string iso_map_key = "iso:" + bs.hier_path;
         const std::string vkey =
             fmt::format("iso:{}:{}:{}", bs.hier_path, src_dom.collapse_epoch, dst_dom.name);
@@ -492,7 +513,7 @@ void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta, Stat
         if (matched_ls != nullptr) {
           apply_ls_corrupt(std::move(ls_err), vkey);
         } else {
-          if (last_xdom_violation_[ls_map_key] != vkey) {
+          if (emit_violations && last_xdom_violation_[ls_map_key] != vkey) {
             last_xdom_violation_[ls_map_key] = vkey;
             EmitEvent(sim::PowerDomainEvent{
                 .time = time,
@@ -509,7 +530,9 @@ void SvppLpEngine::EvaluateCrossDomainChecks(uint64_t time, uint32_t delta, Stat
         }
       } else {
         release_ls_corrupt();
-        last_xdom_violation_.erase("ls:" + bs.hier_path);
+        if (emit_violations) {
+          last_xdom_violation_.erase("ls:" + bs.hier_path);
+        }
       }
     } else {
       release_ls_corrupt();

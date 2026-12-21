@@ -29,6 +29,10 @@ function badgeClass(status: AssertionStatusKind): string {
   }
 }
 
+/**
+ * SVA Assertions & Cover monitor panel (`svAssert`) displaying assertion
+ * statuses, hit/fail counts, filtering, and click-to-jump waveform/source links.
+ */
 export function AssertionsPanel({
   report,
   onRefresh,

@@ -2,6 +2,9 @@
 // libs/svpp_sim/src/kernel_dump_tr.cpp — $dump* Control & Transaction Streams
 // =============================================================================
 
+/// @file kernel_dump_tr.cpp
+/// @brief IEEE 1800-2023 §21.7 `$dump*` waveform control and structured transaction stream APIs.
+
 #include <cstdint>
 #include <filesystem>
 #include <string>

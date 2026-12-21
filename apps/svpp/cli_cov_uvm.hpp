@@ -1,16 +1,15 @@
-// =============================================================================
-// apps/svpp/cli_cov_uvm.hpp — CLI Helpers for RTL Code Coverage, Unified UCIS & UVM
-// =============================================================================
-//
-// Isolated helper header keeping `apps/svpp/main.cpp` diffs minimal and clean.
-// Handles `--code-cov`, `--code-cov-json <path>`, `--ucis <path>`, `-uvm`, and
-// `+UVM_TESTNAME=<name>` forwarding into `sim::RunOptions::plusargs`.
-// =============================================================================
+/// @file cli_cov_uvm.hpp
+/// @brief CLI helpers for RTL code coverage, unified UCIS export, and UVM/UVM-MS discovery
+///        (`apps/svpp`).
+///
+/// Handles `--code-cov`, `--code-cov-json <path>`, `--ucis <path>`, `-uvm`, `-uvm-2020`,
+/// `-uvm-ms`, and `+UVM_*` plusarg forwarding into `sim::RunOptions::plusargs`.
 
 #pragma once
 
 #include <fmt/format.h>
 
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <optional>
@@ -53,10 +52,13 @@ struct CovUvmCliOptions {
       candidates.push_back(env_path);
     }
   }
-  candidates.emplace_back(std::filesystem::current_path(ec) / "share" / subdir);
+  const auto cwd = std::filesystem::current_path(ec);
+  if (!ec && !cwd.empty()) {
+    candidates.emplace_back(cwd / "share" / subdir);
+  }
   std::filesystem::path bin;
 #ifdef __linux__
-  if (std::filesystem::exists("/proc/self/exe", ec)) {
+  if (std::filesystem::exists("/proc/self/exe", ec) && !ec) {
     bin = std::filesystem::weakly_canonical("/proc/self/exe", ec);
   }
 #endif
@@ -88,13 +90,18 @@ struct CovUvmCliOptions {
 }
 
 inline bool TryConsumeCovUvmOption(int argc, char** argv, int& i, CovUvmCliOptions& opts,
-                                   svpp::sim::RunOptions& run_opts) {
+                                   svpp::sim::RunOptions& run_opts, svpp::Status& err_out) {
   const std::string_view arg(argv[i]);
   if (arg == "--code-cov") {
     opts.code_cov = true;
     return true;
   }
-  if (arg == "--code-cov-json" && i + 1 < argc) {
+  if (arg == "--code-cov-json") {
+    if (i + 1 >= argc) {
+      err_out = std::unexpected(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                                  "missing argument for option '--code-cov-json'"));
+      return true;
+    }
     opts.code_cov_json_path = argv[++i];
     return true;
   }
@@ -102,7 +109,12 @@ inline bool TryConsumeCovUvmOption(int argc, char** argv, int& i, CovUvmCliOptio
     opts.code_cov_json_path = std::string(arg.substr(16));
     return true;
   }
-  if (arg == "--ucis" && i + 1 < argc) {
+  if (arg == "--ucis") {
+    if (i + 1 >= argc) {
+      err_out = std::unexpected(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                                  "missing argument for option '--ucis'"));
+      return true;
+    }
     opts.ucis_path = argv[++i];
     return true;
   }

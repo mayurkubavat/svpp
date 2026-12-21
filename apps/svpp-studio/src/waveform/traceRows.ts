@@ -9,6 +9,10 @@ import {
 } from "./canvasRenderer";
 import { synthesizeBitRow } from "./formatters";
 
+/**
+ * Flattens nested signal groups, expanded multi-bit bus rows, and ungrouped
+ * traces into a pixel-positioned {@link DisplayRow} array and total canvas height.
+ */
 export function buildTraceDisplayRows(
   rows: readonly SignalTraceRow[],
   traceGroups: readonly TraceGroup[],

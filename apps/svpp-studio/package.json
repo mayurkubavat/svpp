@@ -6,6 +6,7 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
     "build:mcp-app": "tsc --noEmit && vite build --config vite.mcp-app.config.ts",
     "test": "vitest run",

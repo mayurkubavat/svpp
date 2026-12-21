@@ -16,8 +16,10 @@ import type {
   WcpSignalColorEvent,
 } from "../types";
 
+/** Callback that unsubscribes an active host event listener or stream. */
 export type UnlistenFn = () => void;
 
+/** Event callbacks dispatched by the native C++23 host SSE/bridge transport. */
 export interface StudioEventHandlers {
   onUiState?: (state: UiState) => void;
   onLayoutLoaded?: (rawJson: string) => void;
@@ -80,6 +82,10 @@ const getNativeRpcHandler = (): NativeRpcMessageHandler | null => {
   return h && typeof h.postMessage === "function" ? h : null;
 };
 
+/**
+ * Returns `true` when running inside the sandboxed macOS/desktop in-process
+ * `WKScriptMessageHandlerWithReply` (`svppRpc`) or `svpp://` custom scheme bridge.
+ */
 export const isNativeInProcessBridge = (): boolean => {
   if (typeof window === "undefined") return false;
   const w = window as unknown as SvppNativeWindow;
@@ -89,6 +95,10 @@ export const isNativeInProcessBridge = (): boolean => {
   return window.location.protocol === "svpp:";
 };
 
+/**
+ * Returns `true` when running against a live native C++23 SV++ host
+ * (in-process `WKWebView`/`WebKitGTK` bridge or localhost HTTP loopback).
+ */
 export const isTauriRuntime = (): boolean =>
   typeof window !== "undefined" &&
   !(import.meta as unknown as { env?: { VITEST?: unknown; MODE?: string } }).env?.VITEST &&
@@ -98,6 +108,7 @@ export const isTauriRuntime = (): boolean =>
       (window.location.hostname === "127.0.0.1" || window.location.hostname === "localhost") &&
       window.location.port !== ""));
 
+/** Returns `true` when hosted inside the native macOS Cocoa `WKWebView` shell. */
 export const isNativeMacOsRuntime = (): boolean => {
   if (typeof window === "undefined") return false;
   const w = window as unknown as SvppNativeWindow;
@@ -129,6 +140,13 @@ async function hostError(response: Response, operation: string): Promise<Error> 
   return new Error(detail ? `${failure} · ${detail.slice(0, 1024)}` : failure);
 }
 
+/**
+ * Invokes a named RPC method on the C++23 host via the in-process bridge or `POST /api/rpc`.
+ *
+ * @param method - Host RPC method name.
+ * @param args - Serializable JSON argument object.
+ * @returns Parsed JSON response payload.
+ */
 export async function invoke<T>(method: string, args: Record<string, unknown> = {}): Promise<T> {
   const nativeRpc = getNativeRpcHandler();
   if (nativeRpc) {
@@ -153,6 +171,13 @@ export async function invoke<T>(method: string, args: Record<string, unknown> = 
   return (await resp.json()) as T;
 }
 
+/**
+ * Calls a host REST/RPC endpoint path directly via the in-process bridge or HTTP `GET`/`POST`.
+ *
+ * @param endpoint - Host endpoint path (e.g. `"/rpc/coverage"`).
+ * @param body - Optional JSON request body (`POST` when provided, `GET` otherwise).
+ * @returns Parsed JSON response payload.
+ */
 export async function invokeEndpoint<T>(
   endpoint: string,
   body?: Record<string, unknown>,

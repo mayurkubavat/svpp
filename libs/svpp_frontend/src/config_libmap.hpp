@@ -1,15 +1,8 @@
-// =============================================================================
-// config_libmap.hpp — IEEE 1800-2023 Clause 33 Config/lib.map & §33.7 Cell Search
-// =============================================================================
-//
-// Implements:
-//   - IEEE 1800-2023 §33.3 `lib.map` parsing (`library`, `include`, `-incdir`, globs)
-//   - IEEE 1800-2023 §33.4 multi-library view binding (`default liblist`, `cell`,
-//     `instance` `liblist`/`use` rules, including nested generate scopes)
-//   - IEEE 1800-2023 §33.7 / §22.10 on-demand `-v` / `-y` / `+libext+` library cell
-//     resolution and `` `celldefine `` / `` `endcelldefine `` cell scoping
-// =============================================================================
-
+/**
+ * @file config_libmap.hpp
+ * @brief IEEE 1800-2023 Clause 33 `lib.map`, multi-library config binding, and `-v`/`-y`/`+libext+`
+ * search declarations.
+ */
 #pragma once
 
 #include <filesystem>

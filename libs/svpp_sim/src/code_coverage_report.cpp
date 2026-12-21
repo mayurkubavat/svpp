@@ -1,3 +1,18 @@
+// =============================================================================
+// code_coverage_report.cpp — Text, JSON & UCIS 1.0 XML Code Coverage Formatters
+// =============================================================================
+
+/// @file code_coverage_report.cpp
+/// @brief Deterministic serializers for `CodeCoverageReport`: CLI summary text,
+///        structured JSON (`svpp.code_cov/1`), UCIS 1.0 XML code-coverage
+///        fragments, run-context attachment, and unified UCIS 1.0 XML output.
+///
+/// Invariants:
+///   - All JSON and XML escaping delegates to Layer-0 `svpp::base::EscapeJson`
+///     and `svpp::base::EscapeXml` (`svpp/base/text_util.hpp`).
+///   - Simulation time in `<historyNodes>` appends decimal zeros for 10/100
+///     precision scales rather than multiplying, preventing 64-bit overflow.
+
 #include <fmt/format.h>
 
 #include <array>
@@ -5,68 +20,16 @@
 #include <iomanip>
 #include <map>
 #include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
 
+#include "svpp/base/text_util.hpp"
 #include "svpp/sim/code_coverage.hpp"
 
 namespace svpp::sim {
 
 namespace {
-
-[[nodiscard]] std::string EscapeJson(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8u);
-  for (const char c : s) {
-    switch (c) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        out.push_back(c);
-        break;
-    }
-  }
-  return out;
-}
-
-[[nodiscard]] std::string EscapeXml(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8u);
-  for (const char c : s) {
-    switch (c) {
-      case '&':
-        out += "&amp;";
-        break;
-      case '<':
-        out += "&lt;";
-        break;
-      case '>':
-        out += "&gt;";
-        break;
-      case '"':
-        out += "&quot;";
-        break;
-      case '\'':
-        out += "&apos;";
-        break;
-      default:
-        out.push_back(c);
-        break;
-    }
-  }
-  return out;
-}
 
 void WriteMetricJson(std::ostringstream& oss, const CodeCovMetricSummary& m) {
   oss << R"({"covered":)" << m.covered << R"(,"total":)" << m.total << R"(,"pct":)" << m.pct << '}';
@@ -175,9 +138,9 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
       oss << ',';
     }
     const LineCovItem& l = report.lines[i];
-    oss << R"({"file":")" << EscapeJson(l.file) << R"(","line":)" << l.line << R"(,"scope":")"
-        << EscapeJson(l.scope) << R"(","module":")" << EscapeJson(l.module_name) << R"(","hits":)"
-        << l.hits << R"(,"excluded":)" << (l.excluded ? "true" : "false") << '}';
+    oss << R"({"file":")" << base::EscapeJson(l.file) << R"(","line":)" << l.line << R"(,"scope":")"
+        << base::EscapeJson(l.scope) << R"(","module":")" << base::EscapeJson(l.module_name)
+        << R"(","hits":)" << l.hits << R"(,"excluded":)" << (l.excluded ? "true" : "false") << '}';
   }
   oss << R"(],"branches":[)";
   for (size_t i = 0; i < report.branches.size(); ++i) {
@@ -185,16 +148,18 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
       oss << ',';
     }
     const BranchCovItem& b = report.branches[i];
-    oss << R"({"file":")" << EscapeJson(b.file) << R"(","line":)" << b.line << R"(,"scope":")"
-        << EscapeJson(b.scope) << R"(","module":")" << EscapeJson(b.module_name) << R"(","kind":")"
-        << EscapeJson(b.kind) << R"(","condition":")" << EscapeJson(b.condition) << R"(","arms":[)";
+    oss << R"({"file":")" << base::EscapeJson(b.file) << R"(","line":)" << b.line << R"(,"scope":")"
+        << base::EscapeJson(b.scope) << R"(","module":")" << base::EscapeJson(b.module_name)
+        << R"(","kind":")" << base::EscapeJson(b.kind) << R"(","condition":")"
+        << base::EscapeJson(b.condition) << R"(","arms":[)";
     for (size_t j = 0; j < b.arms.size(); ++j) {
       if (j > 0u) {
         oss << ',';
       }
       const BranchArmCov& a = b.arms[j];
-      oss << R"({"index":)" << a.index << R"(,"label":")" << EscapeJson(a.label) << R"(","hits":)"
-          << a.hits << R"(,"excluded":)" << (a.excluded ? "true" : "false") << '}';
+      oss << R"({"index":)" << a.index << R"(,"label":")" << base::EscapeJson(a.label)
+          << R"(","hits":)" << a.hits << R"(,"excluded":)" << (a.excluded ? "true" : "false")
+          << '}';
     }
     oss << "]}";
   }
@@ -204,16 +169,17 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
       oss << ',';
     }
     const ConditionCovItem& c = report.conditions[i];
-    oss << R"({"file":")" << EscapeJson(c.file) << R"(","line":)" << c.line << R"(,"scope":")"
-        << EscapeJson(c.scope) << R"(","module":")" << EscapeJson(c.module_name) << R"(","kind":")"
-        << EscapeJson(c.kind) << R"(","expr":")" << EscapeJson(c.expr) << R"(","cond_pct":)"
-        << c.cond_pct << R"(,"mcdc_pct":)" << c.mcdc_pct << R"(,"atoms":[)";
+    oss << R"({"file":")" << base::EscapeJson(c.file) << R"(","line":)" << c.line << R"(,"scope":")"
+        << base::EscapeJson(c.scope) << R"(","module":")" << base::EscapeJson(c.module_name)
+        << R"(","kind":")" << base::EscapeJson(c.kind) << R"(","expr":")"
+        << base::EscapeJson(c.expr) << R"(","cond_pct":)" << c.cond_pct << R"(,"mcdc_pct":)"
+        << c.mcdc_pct << R"(,"atoms":[)";
     for (size_t j = 0; j < c.atoms.size(); ++j) {
       if (j > 0u) {
         oss << ',';
       }
       const ConditionAtomCov& a = c.atoms[j];
-      oss << R"({"index":)" << a.index << R"(,"expr":")" << EscapeJson(a.expr)
+      oss << R"({"index":)" << a.index << R"(,"expr":")" << base::EscapeJson(a.expr)
           << R"(","true_hits":)" << a.true_hits << R"(,"false_hits":)" << a.false_hits
           << R"(,"mcdc_covered":)" << (a.mcdc_covered ? "true" : "false") << R"(,"excluded":)"
           << (a.excluded ? "true" : "false") << '}';
@@ -226,10 +192,10 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
       oss << ',';
     }
     const ToggleSignalCov& t = report.toggles[i];
-    oss << R"({"signal":")" << EscapeJson(t.full_path) << R"(","scope":")" << EscapeJson(t.scope)
-        << R"(","module":")" << EscapeJson(t.module_name) << R"(","width":)" << t.width
-        << R"(,"covered_bins":)" << t.covered_bins << R"(,"total_bins":)" << t.total_bins
-        << R"(,"pct":)" << t.pct << R"(,"bits":[)";
+    oss << R"({"signal":")" << base::EscapeJson(t.full_path) << R"(","scope":")"
+        << base::EscapeJson(t.scope) << R"(","module":")" << base::EscapeJson(t.module_name)
+        << R"(","width":)" << t.width << R"(,"covered_bins":)" << t.covered_bins
+        << R"(,"total_bins":)" << t.total_bins << R"(,"pct":)" << t.pct << R"(,"bits":[)";
     for (size_t j = 0; j < t.bits.size(); ++j) {
       if (j > 0u) {
         oss << ',';
@@ -247,18 +213,18 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
       oss << ',';
     }
     const FsmCovItem& f = report.fsms[i];
-    oss << R"({"signal":")" << EscapeJson(f.full_path) << R"(","scope":")" << EscapeJson(f.scope)
-        << R"(","covered_states":)" << f.covered_states << R"(,"total_states":)" << f.total_states
-        << R"(,"state_pct":)" << f.state_pct << R"(,"covered_transitions":)"
-        << f.covered_transitions << R"(,"total_transitions":)" << f.total_transitions
-        << R"(,"transition_pct":)" << f.transition_pct << R"(,"states":[)";
+    oss << R"({"signal":")" << base::EscapeJson(f.full_path) << R"(","scope":")"
+        << base::EscapeJson(f.scope) << R"(","covered_states":)" << f.covered_states
+        << R"(,"total_states":)" << f.total_states << R"(,"state_pct":)" << f.state_pct
+        << R"(,"covered_transitions":)" << f.covered_transitions << R"(,"total_transitions":)"
+        << f.total_transitions << R"(,"transition_pct":)" << f.transition_pct << R"(,"states":[)";
     for (size_t j = 0; j < f.states.size(); ++j) {
       if (j > 0u) {
         oss << ',';
       }
       const FsmStateCov& s = f.states[j];
-      oss << R"({"name":")" << EscapeJson(s.name) << R"(","value":)" << s.value << R"(,"hits":)"
-          << s.hits << '}';
+      oss << R"({"name":")" << base::EscapeJson(s.name) << R"(","value":)" << s.value
+          << R"(,"hits":)" << s.hits << '}';
     }
     oss << R"(],"transitions":[)";
     for (size_t j = 0; j < f.transitions.size(); ++j) {
@@ -266,9 +232,9 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
         oss << ',';
       }
       const FsmTransitionCov& tr = f.transitions[j];
-      oss << R"({"from":")" << EscapeJson(tr.from_name) << R"(","to":")" << EscapeJson(tr.to_name)
-          << R"(","from_val":)" << tr.from_val << R"(,"to_val":)" << tr.to_val << R"(,"hits":)"
-          << tr.hits << '}';
+      oss << R"({"from":")" << base::EscapeJson(tr.from_name) << R"(","to":")"
+          << base::EscapeJson(tr.to_name) << R"(","from_val":)" << tr.from_val << R"(,"to_val":)"
+          << tr.to_val << R"(,"hits":)" << tr.hits << '}';
     }
     oss << "]}";
   }
@@ -282,8 +248,8 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
         oss << ',';
       }
       first = false;
-      oss << R"({"file":")" << EscapeJson(l.file) << R"(","line":)" << l.line << R"(,"scope":")"
-          << EscapeJson(l.scope) << R"("})";
+      oss << R"({"file":")" << base::EscapeJson(l.file) << R"(","line":)" << l.line
+          << R"(,"scope":")" << base::EscapeJson(l.scope) << R"("})";
     }
   }
   oss << R"(],"branches":[)";
@@ -295,9 +261,9 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
           oss << ',';
         }
         first = false;
-        oss << R"({"file":")" << EscapeJson(b.file) << R"(","line":)" << b.line << R"(,"kind":")"
-            << EscapeJson(b.kind) << R"(","arm":)" << a.index << R"(,"label":")"
-            << EscapeJson(a.label) << R"("})";
+        oss << R"({"file":")" << base::EscapeJson(b.file) << R"(","line":)" << b.line
+            << R"(,"kind":")" << base::EscapeJson(b.kind) << R"(","arm":)" << a.index
+            << R"(,"label":")" << base::EscapeJson(a.label) << R"("})";
       }
     }
   }
@@ -310,8 +276,8 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
           oss << ',';
         }
         first = false;
-        oss << R"({"signal":")" << EscapeJson(f.full_path) << R"(","state":")" << EscapeJson(s.name)
-            << R"(","value":)" << s.value << '}';
+        oss << R"({"signal":")" << base::EscapeJson(f.full_path) << R"(","state":")"
+            << base::EscapeJson(s.name) << R"(","value":)" << s.value << '}';
       }
     }
   }
@@ -324,8 +290,9 @@ std::string FormatCodeCoverageJson(const CodeCoverageReport& report) {
           oss << ',';
         }
         first = false;
-        oss << R"({"signal":")" << EscapeJson(f.full_path) << R"(","from":")"
-            << EscapeJson(tr.from_name) << R"(","to":")" << EscapeJson(tr.to_name) << R"("})";
+        oss << R"({"signal":")" << base::EscapeJson(f.full_path) << R"(","from":")"
+            << base::EscapeJson(tr.from_name) << R"(","to":")" << base::EscapeJson(tr.to_name)
+            << R"("})";
       }
     }
   }
@@ -338,9 +305,9 @@ std::string FormatCodeCoverageUcisFragment(const CodeCoverageReport& report) {
   // Statement (Line) Coverage
   oss << "    <statementCoverage>\n";
   for (const LineCovItem& l : report.lines) {
-    oss << "      <statementId file=\"" << l.file_id << "\" fileName=\"" << EscapeXml(l.file)
-        << "\" line=\"" << l.line << "\" scope=\"" << EscapeXml(l.scope) << "\" module=\""
-        << EscapeXml(l.module_name) << "\" excluded=\"" << (l.excluded ? "true" : "false")
+    oss << "      <statementId file=\"" << l.file_id << "\" fileName=\"" << base::EscapeXml(l.file)
+        << "\" line=\"" << l.line << "\" scope=\"" << base::EscapeXml(l.scope) << "\" module=\""
+        << base::EscapeXml(l.module_name) << "\" excluded=\"" << (l.excluded ? "true" : "false")
         << "\">\n"
         << "        <contents coverageCount=\"" << l.hits << "\"/>\n"
         << "      </statementId>\n";
@@ -350,12 +317,12 @@ std::string FormatCodeCoverageUcisFragment(const CodeCoverageReport& report) {
   // Branch Coverage
   oss << "    <branchCoverage>\n";
   for (const BranchCovItem& b : report.branches) {
-    oss << "      <branch file=\"" << b.file_id << "\" fileName=\"" << EscapeXml(b.file)
-        << "\" line=\"" << b.line << "\" kind=\"" << EscapeXml(b.kind) << "\" condition=\""
-        << EscapeXml(b.condition) << "\" scope=\"" << EscapeXml(b.scope) << "\" module=\""
-        << EscapeXml(b.module_name) << "\">\n";
+    oss << "      <branch file=\"" << b.file_id << "\" fileName=\"" << base::EscapeXml(b.file)
+        << "\" line=\"" << b.line << "\" kind=\"" << base::EscapeXml(b.kind) << "\" condition=\""
+        << base::EscapeXml(b.condition) << "\" scope=\"" << base::EscapeXml(b.scope)
+        << "\" module=\"" << base::EscapeXml(b.module_name) << "\">\n";
     for (const BranchArmCov& a : b.arms) {
-      oss << "        <branchBin index=\"" << a.index << "\" name=\"" << EscapeXml(a.label)
+      oss << "        <branchBin index=\"" << a.index << "\" name=\"" << base::EscapeXml(a.label)
           << "\" excluded=\"" << (a.excluded ? "true" : "false") << "\">\n"
           << "          <contents coverageCount=\"" << a.hits << "\"/>\n"
           << "        </branchBin>\n";
@@ -368,12 +335,12 @@ std::string FormatCodeCoverageUcisFragment(const CodeCoverageReport& report) {
   if (!report.conditions.empty()) {
     oss << "    <conditionCoverage>\n";
     for (const ConditionCovItem& c : report.conditions) {
-      oss << "      <condition file=\"" << c.file_id << "\" fileName=\"" << EscapeXml(c.file)
-          << "\" line=\"" << c.line << "\" kind=\"" << EscapeXml(c.kind) << "\" expr=\""
-          << EscapeXml(c.expr) << "\" scope=\"" << EscapeXml(c.scope) << "\" module=\""
-          << EscapeXml(c.module_name) << "\">\n";
+      oss << "      <condition file=\"" << c.file_id << "\" fileName=\"" << base::EscapeXml(c.file)
+          << "\" line=\"" << c.line << "\" kind=\"" << base::EscapeXml(c.kind) << "\" expr=\""
+          << base::EscapeXml(c.expr) << "\" scope=\"" << base::EscapeXml(c.scope) << "\" module=\""
+          << base::EscapeXml(c.module_name) << "\">\n";
       for (const ConditionAtomCov& a : c.atoms) {
-        oss << "        <atom index=\"" << a.index << "\" expr=\"" << EscapeXml(a.expr)
+        oss << "        <atom index=\"" << a.index << "\" expr=\"" << base::EscapeXml(a.expr)
             << "\" trueHits=\"" << a.true_hits << "\" falseHits=\"" << a.false_hits << "\" mcdc=\""
             << (a.mcdc_covered ? "true" : "false") << "\" excluded=\""
             << (a.excluded ? "true" : "false") << "\"/>\n";
@@ -390,10 +357,10 @@ std::string FormatCodeCoverageUcisFragment(const CodeCoverageReport& report) {
   // Toggle Coverage (4-state bit-level)
   oss << "    <toggleCoverage>\n";
   for (const ToggleSignalCov& t : report.toggles) {
-    oss << "      <toggleObject name=\"" << EscapeXml(t.full_path) << "\" scope=\""
-        << EscapeXml(t.scope) << "\" module=\"" << EscapeXml(t.module_name) << "\" width=\""
-        << t.width << "\" strict2State=\"" << (report.strict_2state_toggle ? "true" : "false")
-        << "\">\n";
+    oss << "      <toggleObject name=\"" << base::EscapeXml(t.full_path) << "\" scope=\""
+        << base::EscapeXml(t.scope) << "\" module=\"" << base::EscapeXml(t.module_name)
+        << "\" width=\"" << t.width << "\" strict2State=\""
+        << (report.strict_2state_toggle ? "true" : "false") << "\">\n";
     for (const ToggleBitCov& tb : t.bits) {
       oss << "        <toggleBit bit=\"" << tb.bit << "\" excluded01=\""
           << (tb.excluded_01 ? "true" : "false") << "\" excluded10=\""
@@ -413,18 +380,18 @@ std::string FormatCodeCoverageUcisFragment(const CodeCoverageReport& report) {
   // FSM Coverage
   oss << "    <fsmCoverage>\n";
   for (const FsmCovItem& f : report.fsms) {
-    oss << "      <fsm name=\"" << EscapeXml(f.full_path) << "\" scope=\"" << EscapeXml(f.scope)
-        << "\" module=\"" << EscapeXml(f.module_name) << "\">\n";
+    oss << "      <fsm name=\"" << base::EscapeXml(f.full_path) << "\" scope=\""
+        << base::EscapeXml(f.scope) << "\" module=\"" << base::EscapeXml(f.module_name) << "\">\n";
     for (const FsmStateCov& s : f.states) {
-      oss << "        <fsmState name=\"" << EscapeXml(s.name) << "\" value=\"" << s.value
+      oss << "        <fsmState name=\"" << base::EscapeXml(s.name) << "\" value=\"" << s.value
           << "\" excluded=\"" << (s.excluded ? "true" : "false") << "\">\n"
           << "          <contents coverageCount=\"" << s.hits << "\"/>\n"
           << "        </fsmState>\n";
     }
     for (const FsmTransitionCov& tr : f.transitions) {
-      oss << "        <fsmTransition from=\"" << EscapeXml(tr.from_name) << "\" to=\""
-          << EscapeXml(tr.to_name) << "\" fromVal=\"" << tr.from_val << "\" toVal=\"" << tr.to_val
-          << "\" excluded=\"" << (tr.excluded ? "true" : "false") << "\">\n"
+      oss << "        <fsmTransition from=\"" << base::EscapeXml(tr.from_name) << "\" to=\""
+          << base::EscapeXml(tr.to_name) << "\" fromVal=\"" << tr.from_val << "\" toVal=\""
+          << tr.to_val << "\" excluded=\"" << (tr.excluded ? "true" : "false") << "\">\n"
           << "          <contents coverageCount=\"" << tr.hits << "\"/>\n"
           << "        </fsmTransition>\n";
     }
@@ -480,7 +447,7 @@ Status WriteCodeCoverageUcisXml(const CodeCoverageReport& code_report, std::stri
   out << "<ucis:UCIS xmlns:ucis=\"UCIS\" ucisVersion=\"1.0\" writtenBy=\"sv++\">\n";
   out << "  <sourceFiles>\n";
   for (const auto& [fid, fpath] : files) {
-    out << "    <sourceFile fileName=\"" << EscapeXml(fpath) << "\" id=\"" << fid << "\"/>\n";
+    out << "    <sourceFile fileName=\"" << base::EscapeXml(fpath) << "\" id=\"" << fid << "\"/>\n";
   }
   out << "  </sourceFiles>\n";
   // A coverage report alone carries no pass/fail verdict.
@@ -500,7 +467,7 @@ Status WriteCodeCoverageUcisXml(const CodeCoverageReport& code_report, std::stri
   out << "/>\n";
   out << "  <instanceCoverages name=\"svpp_design\"";
   if (run && !run->root_module.empty()) {
-    out << " moduleName=\"" << EscapeXml(run->root_module) << "\"";
+    out << " moduleName=\"" << base::EscapeXml(run->root_module) << "\"";
   }
   out << " instanceId=\"1\">\n";
   out << FormatCodeCoverageUcisFragment(code_report);
@@ -508,24 +475,24 @@ Status WriteCodeCoverageUcisXml(const CodeCoverageReport& code_report, std::stri
   if (func_report != nullptr && !func_report->covergroups.empty()) {
     out << "    <covergroupCoverage>\n";
     for (const CovergroupSummary& cg : func_report->covergroups) {
-      out << "      <cgInstance name=\"" << EscapeXml(cg.inst_name) << "\" alias=\""
-          << EscapeXml(cg.type_name) << "\">\n";
+      out << "      <cgInstance name=\"" << base::EscapeXml(cg.inst_name) << "\" alias=\""
+          << base::EscapeXml(cg.type_name) << "\">\n";
       out << "        <options weight=\"" << cg.weight << "\" goal=\"" << cg.goal
           << "\" at_least=\"" << cg.at_least << "\" auto_bin_max=\"" << cg.auto_bin_max
           << "\" per_instance=\"" << (cg.per_instance ? "true" : "false") << "\" merge_instances=\""
           << (cg.merge_instances ? "true" : "false") << "\"/>\n";
       for (const CoverpointSummary& cp : cg.coverpoints) {
         const uint32_t cp_al = cp.bins.empty() ? cg.at_least : cp.bins[0].at_least;
-        out << "        <coverpoint name=\"" << EscapeXml(cp.name) << "\">\n";
+        out << "        <coverpoint name=\"" << base::EscapeXml(cp.name) << "\">\n";
         out << "          <options weight=\"" << cp.weight << "\" at_least=\"" << cp_al << "\"/>\n";
         for (const CoverageBinSummary& b : cp.bins) {
           const char* btype = b.is_illegal ? "illegal" : (b.is_ignore ? "ignore" : "default");
-          out << "          <coverpointBin name=\"" << EscapeXml(b.name) << "\" type=\"" << btype
-              << "\" excluded=\"" << (b.excluded ? "true" : "false") << "\">\n";
+          out << "          <coverpointBin name=\"" << base::EscapeXml(b.name) << "\" type=\""
+              << btype << "\" excluded=\"" << (b.excluded ? "true" : "false") << "\">\n";
           if (b.is_transition) {
             out << "            <sequence><contents coverageCount=\"" << b.hits << "\"/>";
             if (!b.sequences.empty()) {
-              out << "<seqValue>" << EscapeXml(b.sequences[0]) << "</seqValue>";
+              out << "<seqValue>" << base::EscapeXml(b.sequences[0]) << "</seqValue>";
             }
             out << "</sequence>\n";
           } else if (b.intervals.empty()) {
@@ -545,14 +512,14 @@ Status WriteCodeCoverageUcisXml(const CodeCoverageReport& code_report, std::stri
       }
       for (const CrossSummary& crs : cg.crosses) {
         const uint32_t cx_al = crs.bins.empty() ? cg.at_least : crs.bins[0].at_least;
-        out << "        <cross name=\"" << EscapeXml(crs.name) << "\">\n";
+        out << "        <cross name=\"" << base::EscapeXml(crs.name) << "\">\n";
         out << "          <options weight=\"" << crs.weight << "\" at_least=\"" << cx_al
             << "\"/>\n";
         if (!crs.bins.empty()) {
           for (const CoverageBinSummary& xb : crs.bins) {
             const char* btype = xb.is_illegal ? "illegal" : (xb.is_ignore ? "ignore" : "default");
-            out << "          <crossBin name=\"" << EscapeXml(xb.name) << "\" type=\"" << btype
-                << "\" excluded=\"" << (xb.excluded ? "true" : "false")
+            out << "          <crossBin name=\"" << base::EscapeXml(xb.name) << "\" type=\""
+                << btype << "\" excluded=\"" << (xb.excluded ? "true" : "false")
                 << R"("><contents coverageCount=")" << xb.hits << "\"/></crossBin>\n";
           }
         } else {

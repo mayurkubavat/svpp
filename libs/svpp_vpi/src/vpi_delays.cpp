@@ -1,21 +1,22 @@
 // =============================================================================
-// vpi_delays.cpp — IEEE 1800-2023 §38.17 / §38.28 VPI Delay Reflection
-//                  (`vpi_get_delays` / `vpi_put_delays`) & Timing Objects
+// libs/svpp_vpi/src/vpi_delays.cpp — IEEE 1800-2023 §38.17 / §38.28 VPI Delay
+// Reflection (`vpi_get_delays` / `vpi_put_delays`) & Timing Objects
 // =============================================================================
 //
-// Reflects and mutates LIVE simulation delays on:
-//   - `vpiModPath`: IEEE 1800 §30 module specify paths & IEEE 1497 SDF `IOPATH`
-//     overrides (including `PATHPULSE$` reject/error limits when `pulsere_flag`)
-//   - `vpiTchk`: IEEE 1800 §31 system timing checks (all 12 checks including
-//     `$timeskew` and `$fullskew`) & IEEE 1497 SDF `TIMINGCHECK` overrides
-//   - `vpiNet` / `vpiPort`: IEEE 1497 SDF `INTERCONNECT`/`PORT` delays and net
-//     declaration `#(rise, fall, turnoff)` delays
-//   - `vpiPrimitive`: gate/switch/assign `#(rise, fall, turnoff)` delays
+// @file vpi_delays.cpp
+// @brief Implements VPI delay and strength reflection across `vpiModPath`,
+//        `vpiTchk`, `vpiNet`/`vpiPort`, and `vpiPrimitive` handles.
+//
+// Invariants:
+//   - `WriteDelayTimeEntry()` clamps negative or non-finite tick values to `0`
+//     (and saturates huge values at `UINT64_MAX`) to prevent unsigned underflow.
+//   - IP protection is enforced via `IsHandleVpiAllowed(*ctx, *obj)`.
 // =============================================================================
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -42,12 +43,19 @@ void WriteDelayTimeEntry(double ticks_val, PLI_INT32 time_type, s_vpi_time& out)
     out.low = 0u;
     return;
   }
-  const int64_t rounded =
-      std::isfinite(ticks_val) ? static_cast<int64_t>(std::llround(ticks_val)) : 0;
-  const auto bits = static_cast<uint64_t>(rounded);
+  uint64_t bits = 0u;
+  if (std::isfinite(ticks_val) && ticks_val > 0.0) {
+    const double rounded = std::round(ticks_val);
+    constexpr double kMaxRepresentableU64 = 18446744073709549568.0;
+    if (rounded >= kMaxRepresentableU64) {
+      bits = std::numeric_limits<uint64_t>::max();
+    } else {
+      bits = static_cast<uint64_t>(rounded);
+    }
+  }
   out.high = static_cast<PLI_UINT32>(bits >> 32u);
   out.low = static_cast<PLI_UINT32>(bits & 0xFFFF'FFFFu);
-  out.real = ticks_val;
+  out.real = (std::isfinite(ticks_val) && ticks_val > 0.0) ? ticks_val : 0.0;
 }
 
 [[nodiscard]] PLI_INT32 TimingCheckKindToVpi(ir::TimingCheckKind k) noexcept {
@@ -343,7 +351,7 @@ void vpi_get_delays(vpiHandle object, p_vpi_delay delay_p) {
   if (!obj->in_use) {
     return;
   }
-  if (!svpp::vpi::IsHandleVpiAllowed(ctx->design, *obj)) {
+  if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *obj)) {
     ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                      "vpi_get_delays denied by IEEE 1735 IP protection rights");
     return;
@@ -431,7 +439,7 @@ void vpi_put_delays(vpiHandle object, p_vpi_delay delay_p) {
   if (!obj->in_use) {
     return;
   }
-  if (!svpp::vpi::IsHandleVpiAllowed(ctx->design, *obj)) {
+  if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *obj)) {
     ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                      "vpi_put_delays denied by IEEE 1735 IP protection rights");
     return;

@@ -1,6 +1,26 @@
 // =============================================================================
-// svpp_lp/src/lp_checkpoint.cpp — IEEE 1801 UPF Low-Power Checkpoint Codec
+// libs/svpp_lp/src/lp_checkpoint.cpp — IEEE 1801 UPF Low-Power Checkpoint Codec
 // =============================================================================
+//
+// Binary checkpoint codec (`UPF2`) for deterministic save/restore of live
+// `SvppLpEngine` runtime state (supply nets, domains, signal retention shadows
+// and clamp/corrupt flags, SRAM snapshots, power switch acks, isolation latches
+// and hazard flags, retention triggers/hazards, PST coverage, and dedup maps).
+//
+// Hardening Invariants:
+//   * Every enum deserialized from untrusted bytes (`supply_state_e`,
+//     `simstate_e`) is range-checked before casting.
+//   * Every memory snapshot count is validated against `elem_count`, and every
+//     collection length is bounded against remaining payload bytes to prevent
+//     unbounded allocations on corrupt/malicious checkpoints.
+//   * Existing `shared_ptr` identities for `retained_shadow` and
+//     `snapshot_words` are preserved in place so bound `ops` closures observe
+//     deserialized values immediately.
+// =============================================================================
+
+/// @file lp_checkpoint.cpp
+/// @brief Binary checkpoint serialization and validated deserialization for
+///        `SvppLpEngine`.
 
 #include <cstdint>
 #include <cstring>
@@ -15,7 +35,16 @@ namespace svpp::lp::detail {
 
 namespace {
 
-constexpr uint32_t kLpCkptMagic = 0x55504631u;  // "UPF1"
+constexpr uint32_t kLpCkptMagic = 0x55504632u;  // "UPF2"
+constexpr uint32_t kMaxCkptEntries = 1'000'000u;
+
+[[nodiscard]] bool IsValidSupplyState(uint32_t v) noexcept {
+  return v <= static_cast<uint32_t>(sc_lp::supply_state_e::FULL_ON);
+}
+
+[[nodiscard]] bool IsValidSimstate(uint32_t v) noexcept {
+  return v <= static_cast<uint32_t>(sc_lp::simstate_e::CORRUPT_STATE_ON_CHANGE);
+}
 
 struct LpWriter {
   std::vector<uint8_t> buf;
@@ -110,6 +139,9 @@ struct LpReader {
     if (width == 0u || width > 1'048'576u || nwords != WordCount(width)) {
       return false;
     }
+    if (!Need(static_cast<size_t>(nwords) * 8u)) {
+      return false;
+    }
     std::vector<uint32_t> vw(nwords);
     std::vector<uint32_t> xw(nwords);
     for (uint32_t& w : vw) {
@@ -162,9 +194,11 @@ Result<std::vector<uint8_t>> SvppLpEngine::SerializeState() const noexcept {
       w.Bool(dom.simstate_behavior_enabled);
     }
 
-    // 3. Bound signal retention shadows & last corrupted values.
+    // 3. Bound signal clamp/corrupt flags, retention shadows & last corrupted values.
     w.U32(static_cast<uint32_t>(bound_signals_.size()));
     for (const BoundSignal& bs : bound_signals_) {
+      w.Bool(bs.iso_clamped);
+      w.Bool(bs.ls_corrupt_forced);
       w.Bool(bs.retained_shadow != nullptr);
       if (bs.retained_shadow != nullptr) {
         w.Logic(*bs.retained_shadow);
@@ -204,10 +238,11 @@ Result<std::vector<uint8_t>> SvppLpEngine::SerializeState() const noexcept {
       }
     }
 
-    // 6. Isolations & latched clamp values.
+    // 6. Isolations, control-unknown hazard flag & latched clamp values.
     w.U32(static_cast<uint32_t>(isolations_.size()));
     for (const BoundIso& iso : isolations_) {
       w.Bool(iso.last_active);
+      w.Bool(iso.ctrl_unknown_viol_fired);
       w.U32(static_cast<uint32_t>(iso.latched_values.size()));
       for (const auto& [sig_raw, lv] : iso.latched_values) {
         w.U32(sig_raw);
@@ -215,15 +250,15 @@ Result<std::vector<uint8_t>> SvppLpEngine::SerializeState() const noexcept {
       }
     }
 
-    // 7. Retentions.
+    // 7. Retentions & hazard flags.
     w.U32(static_cast<uint32_t>(retentions_.size()));
     for (const BoundRet& ret : retentions_) {
       w.Bool(ret.prev_save);
       w.Bool(ret.prev_restore);
       w.Bool(ret.initialized);
-      w.Bool(ret.save_level_holding);
       w.Bool(ret.sim_sr_hazard_fired);
       w.Bool(ret.brownout_hazard_fired);
+      w.Bool(ret.ret_supply_off_hazard_fired);
       w.Bool(ret.ret_cond_hazard_fired);
     }
 
@@ -244,7 +279,7 @@ Result<std::vector<uint8_t>> SvppLpEngine::SerializeState() const noexcept {
       }
     }
 
-    // 9. Supply-set & group active state maps.
+    // 9. Supply-set active state & violation deduplication maps.
     auto write_map = [&](const std::unordered_map<std::string, std::string>& m) {
       w.U32(static_cast<uint32_t>(m.size()));
       for (const auto& [k, v] : m) {
@@ -254,8 +289,8 @@ Result<std::vector<uint8_t>> SvppLpEngine::SerializeState() const noexcept {
     };
     write_map(active_ss_states_);
     write_map(prev_ss_states_);
-    write_map(active_group_states_);
-    write_map(prev_group_states_);
+    write_map(last_xdom_violation_);
+    write_map(last_illegal_state_);
 
     return w.buf;
   } catch (const std::exception& e) {
@@ -283,8 +318,8 @@ Status SvppLpEngine::DeserializeState(std::span<const uint8_t> data, StateBuffer
 
     // 1. Supply nets.
     uint32_t nnets = 0;
-    if (!r.U32(nnets)) {
-      return fail("truncated UPF supply nets");
+    if (!r.U32(nnets) || nnets > kMaxCkptEntries || !r.Need(nnets)) {
+      return fail("invalid UPF supply net count");
     }
     net_values_.clear();
     for (uint32_t i = 0; i < nnets; ++i) {
@@ -294,13 +329,16 @@ Status SvppLpEngine::DeserializeState(std::span<const uint8_t> data, StateBuffer
       if (!r.Str(name) || !r.U32(st_u32) || !r.I32(uv)) {
         return fail("truncated UPF supply net entry");
       }
+      if (!IsValidSupplyState(st_u32)) {
+        return fail("invalid UPF supply_state_e value in checkpoint");
+      }
       net_values_[name] = MakeSupplyNet(static_cast<sc_lp::supply_state_e>(st_u32), uv);
     }
 
     // 2. Domains.
     uint32_t ndoms = 0;
-    if (!r.U32(ndoms)) {
-      return fail("truncated UPF domains");
+    if (!r.U32(ndoms) || ndoms > kMaxCkptEntries || !r.Need(ndoms)) {
+      return fail("invalid UPF domain count");
     }
     for (uint32_t i = 0; i < ndoms; ++i) {
       std::string name;
@@ -318,6 +356,9 @@ Status SvppLpEngine::DeserializeState(std::span<const uint8_t> data, StateBuffer
           !r.U64(epoch) || !r.U64(jstep) || !r.Bool(ret_val) || !r.Bool(await_res) ||
           !r.Bool(res_ok) || !r.Bool(iso_act) || !r.Bool(simst_en)) {
         return fail("truncated UPF domain entry");
+      }
+      if (!IsValidSimstate(simst_u32)) {
+        return fail("invalid UPF simstate_e value in checkpoint");
       }
       if (auto it = domains_.find(name); it != domains_.end()) {
         it->second.active_power_state = std::move(active_ps);
@@ -339,17 +380,21 @@ Status SvppLpEngine::DeserializeState(std::span<const uint8_t> data, StateBuffer
       return fail("UPF bound_signals count mismatch");
     }
     for (uint32_t i = 0; i < nbs; ++i) {
+      bool iso_clamped = false;
+      bool ls_corrupt_forced = false;
       bool has_sh = false;
-      if (!r.Bool(has_sh)) {
-        return fail("truncated UPF signal shadow flag");
+      if (!r.Bool(iso_clamped) || !r.Bool(ls_corrupt_forced) || !r.Bool(has_sh)) {
+        return fail("truncated UPF signal state flags");
       }
+      bound_signals_[i].iso_clamped = iso_clamped;
+      bound_signals_[i].ls_corrupt_forced = ls_corrupt_forced;
       if (has_sh) {
         Logic4 lv;
         if (!r.Logic(lv)) {
           return fail("truncated UPF signal shadow");
         }
         // Preserve the existing shared_ptr identity captured by bound_signals_[i].ops.save_fn /
-        // restore_fn so retention restore reads the deserialized value!
+        // restore_fn so retention restore reads the deserialized value.
         if (bound_signals_[i].retained_shadow != nullptr) {
           *bound_signals_[i].retained_shadow = std::move(lv);
         } else {
@@ -386,8 +431,8 @@ Status SvppLpEngine::DeserializeState(std::span<const uint8_t> data, StateBuffer
       }
       if (has_snap) {
         uint32_t nw = 0;
-        if (!r.U32(nw)) {
-          return fail("truncated UPF memory snapshot count");
+        if (!r.U32(nw) || nw > bound_memories_[i].elem_count || !r.Need(nw)) {
+          return fail("invalid UPF memory snapshot count");
         }
         std::vector<Logic4> words(nw);
         for (uint32_t k = 0; k < nw; ++k) {
@@ -433,8 +478,9 @@ Status SvppLpEngine::DeserializeState(std::span<const uint8_t> data, StateBuffer
     }
     for (uint32_t i = 0; i < niso; ++i) {
       uint32_t nlat = 0;
-      if (!r.Bool(isolations_[i].last_active) || !r.U32(nlat)) {
-        return fail("truncated UPF isolation");
+      if (!r.Bool(isolations_[i].last_active) || !r.Bool(isolations_[i].ctrl_unknown_viol_fired) ||
+          !r.U32(nlat) || nlat > kMaxCkptEntries || !r.Need(nlat)) {
+        return fail("truncated or invalid UPF isolation state");
       }
       isolations_[i].latched_values.clear();
       for (uint32_t k = 0; k < nlat; ++k) {
@@ -455,16 +501,16 @@ Status SvppLpEngine::DeserializeState(std::span<const uint8_t> data, StateBuffer
     for (uint32_t i = 0; i < nret; ++i) {
       BoundRet& ret = retentions_[i];
       if (!r.Bool(ret.prev_save) || !r.Bool(ret.prev_restore) || !r.Bool(ret.initialized) ||
-          !r.Bool(ret.save_level_holding) || !r.Bool(ret.sim_sr_hazard_fired) ||
-          !r.Bool(ret.brownout_hazard_fired) || !r.Bool(ret.ret_cond_hazard_fired)) {
+          !r.Bool(ret.sim_sr_hazard_fired) || !r.Bool(ret.brownout_hazard_fired) ||
+          !r.Bool(ret.ret_supply_off_hazard_fired) || !r.Bool(ret.ret_cond_hazard_fired)) {
         return fail("truncated UPF retention state");
       }
     }
 
     // 8. PSTs.
     uint32_t npst = 0;
-    if (!r.U32(npst)) {
-      return fail("truncated UPF PSTs");
+    if (!r.U32(npst) || npst > kMaxCkptEntries || !r.Need(npst)) {
+      return fail("invalid UPF PST count");
     }
     for (uint32_t i = 0; i < npst; ++i) {
       std::string name;
@@ -472,8 +518,9 @@ Status SvppLpEngine::DeserializeState(std::span<const uint8_t> data, StateBuffer
       std::string prev;
       bool legal = true;
       uint32_t nhs = 0;
-      if (!r.Str(name) || !r.Str(act) || !r.Str(prev) || !r.Bool(legal) || !r.U32(nhs)) {
-        return fail("truncated UPF PST entry");
+      if (!r.Str(name) || !r.Str(act) || !r.Str(prev) || !r.Bool(legal) || !r.U32(nhs) ||
+          nhs > kMaxCkptEntries || !r.Need(nhs)) {
+        return fail("truncated or invalid UPF PST entry");
       }
       std::set<std::string> hit_s;
       for (uint32_t k = 0; k < nhs; ++k) {
@@ -484,8 +531,8 @@ Status SvppLpEngine::DeserializeState(std::span<const uint8_t> data, StateBuffer
         hit_s.insert(std::move(s));
       }
       uint32_t nht = 0;
-      if (!r.U32(nht)) {
-        return fail("truncated UPF PST hit transitions");
+      if (!r.U32(nht) || nht > kMaxCkptEntries || !r.Need(nht)) {
+        return fail("truncated or invalid UPF PST hit transitions");
       }
       std::set<std::string> hit_t;
       for (uint32_t k = 0; k < nht; ++k) {
@@ -504,10 +551,10 @@ Status SvppLpEngine::DeserializeState(std::span<const uint8_t> data, StateBuffer
       }
     }
 
-    // 9. Supply-set & group maps.
+    // 9. Supply-set & deduplication maps.
     auto read_map = [&](std::unordered_map<std::string, std::string>& m) -> bool {
       uint32_t n = 0;
-      if (!r.U32(n)) {
+      if (!r.U32(n) || n > kMaxCkptEntries || !r.Need(n)) {
         return false;
       }
       m.clear();
@@ -522,8 +569,12 @@ Status SvppLpEngine::DeserializeState(std::span<const uint8_t> data, StateBuffer
       return true;
     };
     if (!read_map(active_ss_states_) || !read_map(prev_ss_states_) ||
-        !read_map(active_group_states_) || !read_map(prev_group_states_)) {
-      return fail("truncated UPF supply-set/group maps");
+        !read_map(last_xdom_violation_) || !read_map(last_illegal_state_)) {
+      return fail("truncated or invalid UPF state maps");
+    }
+
+    if (r.pos != data.size()) {
+      return fail("trailing bytes in UPF checkpoint blob");
     }
 
     pending_events_.clear();

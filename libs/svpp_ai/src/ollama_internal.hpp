@@ -1,6 +1,11 @@
-// =============================================================================
-// ollama_internal.hpp — Internal POSIX HTTP/1.1 & Chunked Decoding Helpers
-// =============================================================================
+/// @file ollama_internal.hpp
+/// @brief Internal POSIX/Winsock HTTP/1.1, chunked decoding, and NDJSON streaming helpers
+///        shared across `ollama_http.cpp`, `ollama_models.cpp`, `ollama_generate.cpp`, and
+///        `ollama_chat.cpp` (`libs/svpp_ai`).
+///
+/// Architectural invariants:
+///   - `svpp_ai` is the ONLY library allowed to include OS socket headers.
+///   - All HTTP header, response, and NDJSON line buffers enforce strict upper size caps.
 
 #pragma once
 
@@ -8,10 +13,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 
+#include "svpp/ai/ollama.hpp"
 #include "svpp/base/error.hpp"
 
 namespace svpp::ai::detail {
@@ -32,6 +40,13 @@ inline constexpr int kSendFlags =
 #else
     0;
 #endif
+
+/// Maximum HTTP header block size accepted from loopback Ollama (64 KiB).
+inline constexpr size_t kMaxHttpHeaderBytes = size_t{64} * 1024u;
+/// Maximum buffered HTTP response size accepted for non-streaming calls (64 MiB).
+inline constexpr size_t kMaxHttpResponseBytes = size_t{64} * 1024u * 1024u;
+/// Maximum single buffered NDJSON line / chunk size during streaming (16 MiB).
+inline constexpr size_t kMaxNdjsonBufferBytes = size_t{16} * 1024u * 1024u;
 
 [[nodiscard]] std::string WriteMut(yyjson_mut_doc* doc);
 [[nodiscard]] bool IsCancelled(const std::atomic<bool>* cancel) noexcept;
@@ -58,10 +73,10 @@ struct SocketGuard {
   explicit SocketGuard(NativeSocket f) : fd(f) {}
 };
 
-/// Incremental HTTP/1.1 `Transfer-Encoding: chunked` decoder.
+/// Incremental HTTP/1.1 `Transfer-Encoding: chunked` decoder with strict hex & CRLF validation.
 class ChunkedDecoder {
  public:
-  void Feed(std::string_view raw, std::string& out);
+  [[nodiscard]] Status Feed(std::string_view raw, std::string& out);
   [[nodiscard]] bool Done() const noexcept { return done_; }
 
  private:
@@ -70,5 +85,21 @@ class ChunkedDecoder {
   bool need_crlf_ = false;
   bool done_ = false;
 };
+
+/// Callback invoked once HTTP response headers arrive. Set `stop_early = true` to finish cleanly
+/// without reading body frames (e.g. HTTP 400 tool-rejection fallback).
+using StreamHeadersCallback =
+    std::function<Status(std::string_view headers, int status_code, bool& stop_early)>;
+
+/// Callback invoked for each trimmed, non-empty NDJSON line. Set `saw_done = true` to terminate.
+using StreamNdjsonLineCallback = std::function<Status(std::string_view line, bool& saw_done)>;
+
+/// Shared loopback HTTP POST + optional chunked decoding + NDJSON streaming loop used by both
+/// `OllamaClient::GenerateStream` and `OllamaClient::ChatStream`.
+[[nodiscard]] Status StreamNdjsonPost(const OllamaEndpoint& endpoint, std::string_view path,
+                                      std::string_view req_body, const std::atomic<bool>* cancel,
+                                      const StreamHeadersCallback& on_headers,
+                                      const StreamNdjsonLineCallback& on_line,
+                                      std::string_view stream_label);
 
 }  // namespace svpp::ai::detail

@@ -1,6 +1,6 @@
-// =============================================================================
-// libs/svpp_frontend/src/ip_protect_1735.cpp — IEEE 1735-2014 In-Memory IP Protection
-// =============================================================================
+/// @file ip_protect_1735.cpp
+/// @brief IEEE 1735-2014 `` `pragma protect `` encryption, strictly in-memory
+///        decryption, rights-block parsing, and diagnostic/source redaction.
 
 #include <fmt/format.h>
 
@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "ip_protect_crypto.hpp"
+#include "svpp/base/text_util.hpp"
 #include "svpp/frontend/ip_protect.hpp"
 #include "svpp/frontend/lower.hpp"
 
@@ -30,17 +31,11 @@ using detail::Aes128CbcEncrypt;
 using detail::Base64Decode;
 using detail::Base64Encode;
 using detail::DeriveAes128Key;
+using svpp::base::ToLowerAscii;
+using svpp::base::TrimAscii;
 
 std::string Trim(std::string_view sv) {
-  size_t a = 0;
-  while (a < sv.size() && std::isspace(static_cast<unsigned char>(sv[a])) != 0) {
-    ++a;
-  }
-  size_t b = sv.size();
-  while (b > a && std::isspace(static_cast<unsigned char>(sv[b - 1u])) != 0) {
-    --b;
-  }
-  return std::string(sv.substr(a, b - a));
+  return std::string(TrimAscii(sv));
 }
 
 std::string Unquote(std::string_view sv) {
@@ -51,21 +46,13 @@ std::string Unquote(std::string_view sv) {
   return t;
 }
 
-std::string ToLower(std::string_view sv) {
-  std::string out(sv);
-  for (char& c : out) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  return out;
-}
-
 bool ParseRightsBool(std::string_view raw) noexcept {
-  const std::string v = ToLower(Unquote(raw));
+  const std::string v = ToLowerAscii(Unquote(raw));
   return v == "true" || v == "1" || v == "all" || v == "allow" || v == "full" || v == "yes";
 }
 
 ir::IpErrorHandling ParseErrorHandling(std::string_view raw) noexcept {
-  const std::string v = ToLower(Unquote(raw));
+  const std::string v = ToLowerAscii(Unquote(raw));
   if (v == "hide" || v == "none") {
     return ir::IpErrorHandling::kHide;
   }
@@ -84,14 +71,14 @@ void ParseRightsDirectiveLine(std::string_view body, ir::IpProtectionRights& rig
     return;
   }
   // Strip optional leading `control ` keyword per IEEE 1735-2014.
-  if (ToLower(t).starts_with("control ")) {
+  if (ToLowerAscii(t).starts_with("control ")) {
     t = Trim(std::string_view(t).substr(8u));
   }
   const size_t eq = t.find('=');
   if (eq == std::string::npos) {
     return;
   }
-  const std::string key = ToLower(Trim(std::string_view(t).substr(0u, eq)));
+  const std::string key = ToLowerAscii(TrimAscii(std::string_view(t).substr(0u, eq)));
   const std::string val = Trim(std::string_view(t).substr(eq + 1u));
   if (key == "waveform" || key == "runtime_waveform" || key == "wave") {
     rights.allow_waveform = ParseRightsBool(val);
@@ -108,7 +95,7 @@ void ParseRightsDirectiveLine(std::string_view body, ir::IpProtectionRights& rig
     rights.error_handling = ParseErrorHandling(val);
   } else if (key == "viewport") {
     // Support `viewport = (object = "sig", access = "read")` or `viewport = "a,b"`.
-    const size_t obj_pos = ToLower(val).find("object");
+    const size_t obj_pos = ToLowerAscii(val).find("object");
     if (obj_pos != std::string::npos) {
       const size_t oeq = val.find('=', obj_pos);
       if (oeq != std::string::npos) {
@@ -201,14 +188,24 @@ void CascadeScopeProtection(ir::SimDesign& design, ScopeId sid,
 }
 
 std::string RedactTextTokens(std::string text, const ProtectedEnvelopeMeta& env) {
+  auto is_ident_char = [](char ch) noexcept {
+    return std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_';
+  };
   for (const std::string& tok : env.sensitive_tokens) {
     if (tok.size() < 4u || env.rights.IsViewportSignal(tok)) {
       continue;
     }
     size_t pos = 0;
     while ((pos = text.find(tok, pos)) != std::string::npos) {
-      text.replace(pos, tok.size(), "<protected>");
-      pos += 11u;
+      const bool left_ok = (pos == 0u) || !is_ident_char(text[pos - 1u]);
+      const bool right_ok =
+          (pos + tok.size() >= text.size()) || !is_ident_char(text[pos + tok.size()]);
+      if (left_ok && right_ok) {
+        text.replace(pos, tok.size(), "<protected>");
+        pos += 11u;
+      } else {
+        pos += 1u;
+      }
     }
   }
   return text;
@@ -254,7 +251,7 @@ IpKeyResolver IpKeyStore::AsResolver() const {
 
 Result<std::string> EncryptEnvelope1735(std::string_view plaintext_sv,
                                         const IpEncryptOptions& options) {
-  const std::string method = ToLower(options.data_method);
+  const std::string method = ToLowerAscii(options.data_method);
   if (method != "aes128-cbc" && method != "xor-stream" && method != "raw") {
     return std::unexpected(Error::Make(
         ErrorCode::kInvalidOption, fmt::format("unsupported IEEE 1735 data_method '{}'", method)));
@@ -396,7 +393,7 @@ Result<IpDecryptBufferResult> DecryptSource1735(std::string_view file_path,
 
     if (is_pragma) {
       const std::string body = Trim(std::string_view(trimmed).substr(15u));
-      const std::string body_low = ToLower(body);
+      const std::string body_low = ToLowerAscii(body);
 
       if (body_low == "begin_protected") {
         st = State::kHeader;
@@ -425,11 +422,13 @@ Result<IpDecryptBufferResult> DecryptSource1735(std::string_view file_path,
       }
       if (body_low == "end_protected") {
         if (st != State::kPlain) {
-          const std::string method = ToLower(cur_env.data_method);
+          const std::string method = ToLowerAscii(cur_env.data_method);
           SVPP_ASSIGN_OR_RETURN(std::vector<uint8_t> raw_bytes, Base64Decode(data_payload));
           std::string plain;
           if (method == "raw") {
-            plain.assign(reinterpret_cast<const char*>(raw_bytes.data()), raw_bytes.size());
+            if (!raw_bytes.empty()) {
+              plain.assign(reinterpret_cast<const char*>(raw_bytes.data()), raw_bytes.size());
+            }
           } else {
             if (!resolver) {
               // Legacy IEEE 1800 §34 opaque foreign-tool v1 envelope with no rights block and no
@@ -492,7 +491,7 @@ Result<IpDecryptBufferResult> DecryptSource1735(std::string_view file_path,
         }
         const size_t eq = body.find('=');
         if (eq != std::string::npos) {
-          const std::string k = ToLower(Trim(std::string_view(body).substr(0u, eq)));
+          const std::string k = ToLowerAscii(TrimAscii(std::string_view(body).substr(0u, eq)));
           const std::string v = Unquote(std::string_view(body).substr(eq + 1u));
           if (k == "version") {
             if (v == "1") {
@@ -600,10 +599,19 @@ void FinalizeProtectedCompilation(
     if (env == nullptr) {
       // Even if a diagnostic points outside the envelope (e.g. instantiation/elab error),
       // still scrub any protected internal tokens if rights forbid plain error handling.
+      // Only clear `d.suggestions` on diagnostics belonging to a protected file.
       for (const ProtectedEnvelopeMeta& e : envelopes) {
         if (e.rights.error_handling != ir::IpErrorHandling::kPlain) {
           d.message = RedactTextTokens(std::move(d.message), e);
-          d.suggestions.clear();
+          const bool same_file = (!d.span.file_path.empty() && d.span.file_path == e.file_path) ||
+                                 (e.file_id != 0u && d.span.file_id == e.file_id);
+          if (same_file) {
+            d.suggestions.clear();
+          } else {
+            for (std::string& sug : d.suggestions) {
+              sug = RedactTextTokens(std::move(sug), e);
+            }
+          }
         }
       }
       continue;

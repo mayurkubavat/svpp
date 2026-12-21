@@ -1,13 +1,8 @@
-// =============================================================================
-// libs/svpp_frontend/src/lower_process_ipc.cpp — IEEE 1800 §9/§13/§15 Lowering
-// =============================================================================
-// Handles paren-less procedural call statements (IEEE 1800-2023 §13.5 / §9.7):
-//   - Bare system tasks (`$finish;`, `$stop;`, `$exit;`, `$monitoron/off;`)
-//   - Bare class method / task calls inside `this` (`m_hb_process;`)
-//   - Bare module / package task calls (`my_task;`)
-//   - Paren-less member calls (`m_sequence_process.kill;`, `super.foo;`, `obj.bar;`)
-// =============================================================================
-
+/**
+ * @file lower_process_ipc.cpp
+ * @brief IEEE 1800-2023 §9.7 `process` class handles, `wait_order`, `force`/`release`, and
+ * hierarchical lvalue helpers.
+ */
 #include <fmt/format.h>
 
 #include <algorithm>

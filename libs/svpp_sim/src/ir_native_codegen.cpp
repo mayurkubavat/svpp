@@ -3,6 +3,10 @@
 // Standalone C/DPI-C Library Export & InFormal SEC Translation Validation
 // =============================================================================
 
+/// @file ir_native_codegen.cpp
+/// @brief Native fused C++20 4-state/2-state RTL code generator and standalone C/DPI-C library
+/// exporter.
+
 #include <fmt/format.h>
 
 #include <algorithm>

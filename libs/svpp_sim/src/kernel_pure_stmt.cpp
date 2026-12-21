@@ -1,0 +1,455 @@
+// =============================================================================
+// svpp_sim/src/kernel_pure_stmt.cpp — Thread-Local Pure RTL Statement Evaluator
+// =============================================================================
+
+/// @file kernel_pure_stmt.cpp
+/// @brief Side-effect-free RTL statement & process evaluator (`EvalPureStmt`,
+///        `EvalPureProcessIntoLog`) staging writes, coverage hits, and branch
+///        decisions into thread-local `SimWriteLog` buffers.
+
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <optional>
+#include <utility>
+#include <vector>
+
+#include "kernel_parallel_internal.hpp"
+
+namespace svpp::sim::detail {
+
+namespace {
+
+void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4& rhs,
+                          bool non_blocking) {
+  std::visit(
+      [&](const auto& target) {
+        using T = std::decay_t<decltype(target)>;
+        if constexpr (std::is_same_v<T, ir::SignalLval>) {
+          std::optional<int64_t> slice_lsb;
+          uint32_t slice_w = 0;
+          if (target.slice.has_value()) {
+            int64_t lsb = target.slice->const_lsb;
+            if (target.slice->lsb_expr != nullptr) {
+              const Logic4 iv = EvalPureExpr(ctx, *target.slice->lsb_expr);
+              if (!iv.IsKnown()) {
+                return;
+              }
+              lsb = static_cast<int64_t>(iv.Resize(64, iv.IsSigned()).ToU64().value_or(0));
+            }
+            slice_lsb = lsb;
+            slice_w = target.slice->width;
+          }
+          if (non_blocking) {
+            ctx.log.nba_sig_writes.push_back(SimWriteLog::NbaSigEntry{
+                .proc = ctx.pid,
+                .sig = target.signal,
+                .slice_lsb = slice_lsb,
+                .slice_width = slice_w,
+                .value = rhs,
+            });
+          } else {
+            const ir::SimSignal& meta = ctx.design.signals[target.signal.Index()];
+            Logic4 full_val;
+            if (!slice_lsb.has_value()) {
+              full_val = ResizeForPureAssign(rhs, meta.width, meta.is_signed);
+            } else {
+              const Logic4* prev_ov = ctx.FindOverlay(target.signal);
+              Logic4 base =
+                  prev_ov != nullptr
+                      ? *prev_ov
+                      : ctx.state.ReadDriven(target.signal).value_or(Logic4::AllX(meta.width));
+              full_val = ApplySliceWrite(base, rhs, *slice_lsb, slice_w);
+            }
+            if (!meta.four_state) {
+              full_val = full_val.ToTwoState();
+            }
+            ctx.PutOverlay(target.signal, full_val);
+            ctx.log.direct_writes.push_back(SimWriteLog::DirectWrite{
+                .proc = ctx.pid,
+                .sig = target.signal,
+                .slice_lsb = slice_lsb,
+                .slice_width = slice_w,
+                .value = rhs,
+            });
+          }
+        } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
+          const ir::SimArray& arr = ctx.design.arrays[target.array.Index()];
+          const auto lin = EvalPureArrayIndex(ctx, arr, target.indices);
+          if (!lin.has_value()) {
+            return;
+          }
+          std::optional<int64_t> slice_lsb;
+          uint32_t slice_w = 0;
+          if (target.slice.has_value()) {
+            int64_t lsb = target.slice->const_lsb;
+            if (target.slice->lsb_expr != nullptr) {
+              const Logic4 iv = EvalPureExpr(ctx, *target.slice->lsb_expr);
+              if (!iv.IsKnown()) {
+                return;
+              }
+              lsb = static_cast<int64_t>(iv.Resize(64, iv.IsSigned()).ToU64().value_or(0));
+            }
+            slice_lsb = lsb;
+            slice_w = target.slice->width;
+          }
+          if (non_blocking) {
+            ctx.log.nba_arr_writes.push_back(SimWriteLog::NbaArrEntry{
+                .proc = ctx.pid,
+                .arr = target.array,
+                .linear_idx = *lin,
+                .slice_lsb = slice_lsb,
+                .slice_width = slice_w,
+                .value = rhs,
+            });
+          } else {
+            Logic4 full_val;
+            if (!slice_lsb.has_value()) {
+              full_val = ResizeForPureAssign(rhs, arr.elem_width, arr.elem_signed);
+            } else {
+              const Logic4* prev_ov = ctx.FindArrayOverlay(target.array, *lin);
+              Logic4 base = prev_ov != nullptr ? *prev_ov
+                                               : ctx.state.ReadArrayElem(target.array, *lin)
+                                                     .value_or(Logic4::AllX(arr.elem_width));
+              full_val = ApplySliceWrite(base, rhs, *slice_lsb, slice_w);
+            }
+            if (!arr.elem_four_state) {
+              full_val = full_val.ToTwoState();
+            }
+            ctx.PutArrayOverlay(target.array, *lin, full_val);
+            ctx.log.array_writes.push_back(SimWriteLog::ArrayWrite{
+                .proc = ctx.pid,
+                .arr = target.array,
+                .linear_idx = *lin,
+                .slice_lsb = slice_lsb,
+                .slice_width = slice_w,
+                .value = rhs,
+            });
+          }
+        } else if constexpr (std::is_same_v<T, ir::LocalLval>) {
+          if (ctx.locals == nullptr || target.slot >= ctx.locals->size()) {
+            return;
+          }
+          if (!target.slice.has_value()) {
+            Logic4 v = ResizeForPureAssign(rhs, target.width, target.is_signed);
+            if (!target.four_state) {
+              v = v.ToTwoState();
+            }
+            (*ctx.locals)[target.slot] = std::move(v);
+          } else {
+            int64_t lsb = target.slice->const_lsb;
+            if (target.slice->lsb_expr != nullptr) {
+              const Logic4 iv = EvalPureExpr(ctx, *target.slice->lsb_expr);
+              if (!iv.IsKnown()) {
+                return;
+              }
+              lsb = static_cast<int64_t>(iv.Resize(64, iv.IsSigned()).ToU64().value_or(0));
+            }
+            (*ctx.locals)[target.slot] =
+                ApplySliceWrite((*ctx.locals)[target.slot], rhs, lsb, target.slice->width);
+            if (!target.four_state) {
+              (*ctx.locals)[target.slot] = (*ctx.locals)[target.slot].ToTwoState();
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
+          const Logic4 sized = rhs.Resize(lv.width, false);
+          uint32_t cursor = lv.width;
+          for (const ir::IrLvalue& part : target.parts) {
+            cursor -= part.width;
+            const Logic4 slice = ExtractSlice(sized, cursor, part.width, part.is_signed);
+            StagePureLvalueWrite(ctx, part, slice, non_blocking);
+          }
+        }
+      },
+      lv.target);
+}
+
+}  // namespace
+
+void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
+  if (ctx.log.worker_error.has_value()) {
+    return;
+  }
+  if (ctx.record_cov && stmt.loc.IsKnown() && !std::holds_alternative<ir::NopStmt>(stmt.node) &&
+      !std::holds_alternative<ir::BlockIrStmt>(stmt.node)) {
+    const ScopeId sc = (ctx.pid.IsValid() && ctx.pid.Index() < ctx.design.processes.size())
+                           ? ctx.design.processes[ctx.pid.Index()].scope
+                           : ScopeId::Invalid();
+    ctx.log.cov_line_hits.push_back(SimWriteLog::StagedCovLine{.scope = sc, .loc = stmt.loc});
+  }
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::NopStmt>) {
+          return;
+        } else if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
+          for (const ir::IrStmtPtr& s : node.stmts) {
+            if (s != nullptr) {
+              EvalPureStmt(ctx, *s);
+              if (ctx.log.worker_error.has_value()) {
+                return;
+              }
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
+          const Logic4 rhs = EvalPureExpr(ctx, *node.rhs, node.lhs.width);
+          StagePureLvalueWrite(ctx, node.lhs, rhs, node.non_blocking);
+        } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
+          const Logic4 c = EvalPureExpr(ctx, *node.cond);
+          const bool taken = c.IsTrue();
+          if (ctx.record_branches) {
+            ctx.log.branch_decisions.push_back(SimWriteLog::StagedBranch{
+                .proc = ctx.pid,
+                .decision =
+                    BranchDecision{
+                        .time = ctx.now,
+                        .delta = ctx.current_delta,
+                        .process = ctx.pid,
+                        .loc = stmt.loc,
+                        .kind = "if",
+                        .condition = node.cond_text,
+                        .evaluated = c.FormatCompactSv(),
+                        .taken = taken,
+                        .arm_index = taken ? 0 : (node.else_branch != nullptr ? 1 : -1),
+                    },
+            });
+          }
+          if (ctx.record_cov) {
+            ctx.log.cov_branch_hits.push_back(
+                SimWriteLog::StagedCovBranch{.ir_node = &stmt, .arm_index = taken ? 0u : 1u});
+            if (c.IsKnown() || taken) {
+              StagePureConditionDecision(ctx, node.cond.get(), taken);
+            }
+          }
+          if (taken) {
+            if (node.then_branch != nullptr) {
+              EvalPureStmt(ctx, *node.then_branch);
+            }
+          } else if (node.else_branch != nullptr) {
+            EvalPureStmt(ctx, *node.else_branch);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
+          const PureTypeInfo sel_info = InferPureTypeInfo(ctx, *node.selector);
+          uint32_t ctx_w = sel_info.width;
+          bool all_signed = sel_info.is_signed;
+          for (const ir::CaseIrItem& item : node.items) {
+            if (item.is_default) {
+              continue;
+            }
+            for (const ir::IrExprPtr& pat : item.patterns) {
+              if (const auto* rp = std::get_if<ir::InsideIrExpr>(&pat->node);
+                  rp != nullptr && rp->value == nullptr) {
+                for (const ir::InsideIrRange& r : rp->ranges) {
+                  if (r.low != nullptr) {
+                    const PureTypeInfo li = InferPureTypeInfo(ctx, *r.low);
+                    ctx_w = std::max(ctx_w, li.width);
+                    all_signed = all_signed && li.is_signed;
+                  }
+                  if (r.high != nullptr) {
+                    const PureTypeInfo hi = InferPureTypeInfo(ctx, *r.high);
+                    ctx_w = std::max(ctx_w, hi.width);
+                    all_signed = all_signed && hi.is_signed;
+                  }
+                }
+                continue;
+              }
+              const PureTypeInfo pi = InferPureTypeInfo(ctx, *pat);
+              ctx_w = std::max(ctx_w, pi.width);
+              all_signed = all_signed && pi.is_signed;
+            }
+          }
+          Logic4 sel = EvalPureExpr(ctx, *node.selector, ctx_w, all_signed);
+          sel = sel.Resize(std::max(ctx_w, sel.Width()), all_signed);
+
+          const ir::IrStmt* chosen = nullptr;
+          int32_t matched_arm = -1;
+          int32_t matched_item_idx = -1;
+          const ir::CaseIrItem* def_item = nullptr;
+          int32_t def_item_idx = -1;
+          int32_t arm_idx = 0;
+
+          for (size_t ii = 0; ii < node.items.size() && chosen == nullptr; ++ii) {
+            const ir::CaseIrItem& item = node.items[ii];
+            if (item.is_default) {
+              def_item = &item;
+              def_item_idx = static_cast<int32_t>(ii);
+              continue;
+            }
+            for (const ir::IrExprPtr& pat : item.patterns) {
+              bool eq = false;
+              if (node.kind == ir::IrCaseKind::kCaseInside) {
+                if (const auto* rp = std::get_if<ir::InsideIrExpr>(&pat->node);
+                    rp != nullptr && rp->value == nullptr) {
+                  for (const ir::InsideIrRange& r : rp->ranges) {
+                    if (r.low == nullptr || r.high == nullptr) {
+                      continue;
+                    }
+                    const Logic4 lo = EvalPureExpr(ctx, *r.low, ctx_w, all_signed);
+                    const Logic4 hi = EvalPureExpr(ctx, *r.high, ctx_w, all_signed);
+                    const uint32_t w = std::max({sel.Width(), lo.Width(), hi.Width()});
+                    const Logic4 ge = EvalBinary(ir::IrBinaryOp::kGe, sel.Resize(w, all_signed),
+                                                 lo.Resize(w, all_signed));
+                    const Logic4 le = EvalBinary(ir::IrBinaryOp::kLe, sel.Resize(w, all_signed),
+                                                 hi.Resize(w, all_signed));
+                    if (EvalBinary(ir::IrBinaryOp::kLogAnd, ge, le).IsTrue()) {
+                      eq = true;
+                      break;
+                    }
+                  }
+                } else {
+                  Logic4 pv = EvalPureExpr(ctx, *pat, ctx_w, all_signed);
+                  pv = pv.Resize(std::max(ctx_w, pv.Width()), all_signed);
+                  eq = EvalWildEq(sel, pv, false).IsTrue();
+                }
+              } else {
+                Logic4 pv = EvalPureExpr(ctx, *pat, ctx_w, all_signed);
+                pv = pv.Resize(std::max(ctx_w, pv.Width()), all_signed);
+                if (node.kind == ir::IrCaseKind::kCase) {
+                  eq = EvalCaseEq(sel, pv, false).IsTrue();
+                } else if (node.kind == ir::IrCaseKind::kCasez) {
+                  eq = EvalCaseZEq(sel, pv).IsTrue();
+                } else {
+                  eq = EvalCaseXEq(sel, pv).IsTrue();
+                }
+              }
+              if (eq) {
+                chosen = item.body.get();
+                matched_arm = arm_idx;
+                matched_item_idx = static_cast<int32_t>(ii);
+                break;
+              }
+            }
+            ++arm_idx;
+          }
+          if (chosen == nullptr && def_item != nullptr) {
+            chosen = def_item->body.get();
+            matched_arm = -1;
+            matched_item_idx = def_item_idx;
+          }
+          if (ctx.record_cov && matched_item_idx >= 0) {
+            ctx.log.cov_branch_hits.push_back(SimWriteLog::StagedCovBranch{
+                .ir_node = &stmt, .arm_index = static_cast<uint32_t>(matched_item_idx)});
+          }
+          if (ctx.record_branches) {
+            const char* ckind = "case";
+            if (node.kind == ir::IrCaseKind::kCasex) {
+              ckind = "casex";
+            } else if (node.kind == ir::IrCaseKind::kCasez) {
+              ckind = "casez";
+            } else if (node.kind == ir::IrCaseKind::kCaseInside) {
+              ckind = "case_inside";
+            }
+            ctx.log.branch_decisions.push_back(SimWriteLog::StagedBranch{
+                .proc = ctx.pid,
+                .decision =
+                    BranchDecision{
+                        .time = ctx.now,
+                        .delta = ctx.current_delta,
+                        .process = ctx.pid,
+                        .loc = stmt.loc,
+                        .kind = ckind,
+                        .condition = node.selector_text,
+                        .evaluated = sel.FormatCompactSv(),
+                        .taken = chosen != nullptr,
+                        .arm_index = matched_arm,
+                    },
+            });
+          }
+          if (chosen != nullptr) {
+            EvalPureStmt(ctx, *chosen);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
+          for (const ir::IrStmtPtr& init : node.init) {
+            if (init != nullptr) {
+              EvalPureStmt(ctx, *init);
+              if (ctx.log.worker_error.has_value()) {
+                return;
+              }
+            }
+          }
+          while (!ctx.log.worker_error.has_value()) {
+            if (node.cond != nullptr) {
+              const Logic4 fc = EvalPureExpr(ctx, *node.cond);
+              const bool ftrue = fc.IsTrue();
+              if (ctx.record_cov) {
+                ctx.log.cov_branch_hits.push_back(
+                    SimWriteLog::StagedCovBranch{.ir_node = &stmt, .arm_index = ftrue ? 0u : 1u});
+                if (fc.IsKnown() || ftrue) {
+                  StagePureConditionDecision(ctx, node.cond.get(), ftrue);
+                }
+              }
+              if (!ftrue) {
+                break;
+              }
+            } else if (ctx.record_cov) {
+              ctx.log.cov_branch_hits.push_back(
+                  SimWriteLog::StagedCovBranch{.ir_node = &stmt, .arm_index = 0u});
+            }
+            ++ctx.loop_iters;
+            if (ctx.max_loop_iters > 0u && ctx.loop_iters > ctx.max_loop_iters) {
+              ctx.log.worker_error = std::make_pair(
+                  ctx.pid,
+                  Error::Make(ErrorCode::kWatchdogTimeout,
+                              fmt::format("loop iteration limit ({}) exceeded in parallel worker",
+                                          ctx.max_loop_iters),
+                              stmt.loc));
+              return;
+            }
+            if (node.body != nullptr) {
+              EvalPureStmt(ctx, *node.body);
+            }
+            for (const ir::IrStmtPtr& st : node.step) {
+              if (st != nullptr && !ctx.log.worker_error.has_value()) {
+                EvalPureStmt(ctx, *st);
+              }
+            }
+          }
+        }
+      },
+      stmt.node);
+}
+
+void EvalPureProcessIntoLog(PureEvalCtx& ctx, const ir::SimProcess& proc) {
+  ctx.pid = proc.id;
+  ctx.sig_overlay.clear();
+  ctx.arr_overlay.clear();
+  if (proc.kind == ir::SimProcessKind::kGatePrimitive && proc.gate_spec.has_value()) {
+    const ir::GateEvalSpec& spec = *proc.gate_spec;
+    Logic4 val = EvalPureGate(ctx, spec);
+    if (spec.net_target.has_value()) {
+      ctx.log.net_writes.push_back(SimWriteLog::NetDriverWrite{
+          .proc = proc.id,
+          .net = spec.net_target->net,
+          .driver = spec.net_target->driver,
+          .value = std::move(val),
+      });
+    } else if (spec.direct_target.has_value()) {
+      StagePureLvalueWrite(ctx, *spec.direct_target, val, false);
+    }
+    return;
+  }
+  if (proc.kind == ir::SimProcessKind::kContinuousAssign) {
+    if (ctx.record_cov && proc.loc.IsKnown()) {
+      ctx.log.cov_line_hits.push_back(
+          SimWriteLog::StagedCovLine{.scope = proc.scope, .loc = proc.loc});
+    }
+    if (proc.cont_net_target.has_value() && proc.cont_rhs != nullptr) {
+      Logic4 rv = EvalPureExpr(ctx, *proc.cont_rhs, proc.cont_net_target->width);
+      ctx.log.net_writes.push_back(SimWriteLog::NetDriverWrite{
+          .proc = proc.id,
+          .net = proc.cont_net_target->net,
+          .driver = proc.cont_net_target->driver,
+          .value = std::move(rv),
+      });
+    } else if (proc.body != nullptr) {
+      EvalPureStmt(ctx, *proc.body);
+    }
+    return;
+  }
+  if (proc.kind == ir::SimProcessKind::kAlwaysComb && proc.body != nullptr) {
+    EvalPureStmt(ctx, *proc.body);
+  }
+}
+
+}  // namespace svpp::sim::detail

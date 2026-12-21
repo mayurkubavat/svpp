@@ -1,3 +1,8 @@
+/**
+ * @file lower_io_format.cpp
+ * @brief System display/file-I/O task lowering, format-argument metadata attachment, and timescale
+ * query helpers.
+ */
 #include <fmt/format.h>
 
 #include <algorithm>

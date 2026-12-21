@@ -2,7 +2,8 @@
 """AlphaEvolve-style automated evaluation & differential oracle harness for sv++ (svpp).
 
 Scores the current sv++ build on three objective axes and emits JSON (`schema: svpp.eval/1`):
-  1. Conformance parity against an optional local reference simulator (default: ~/Silicon/git/active/insim).
+  1. Conformance parity against an optional local reference simulator
+     (default: ~/Silicon/git/active/insim).
   2. Bit-exact determinism between `--backend scalar` and `--backend parallel`.
   3. Throughput telemetry (`deltas_per_sec`, `wall_us`) on Apple Silicon / host CPU.
 """
@@ -11,11 +12,15 @@ from __future__ import annotations
 
 import argparse
 import json
-import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+
+if __package__:
+    from . import _sim_common as sim_common
+else:
+    import _sim_common as sim_common
 
 
 @dataclass(frozen=True)
@@ -558,7 +563,7 @@ endmodule
     $display("p1_mod u8=%0h tag=%0h raw=%0h", p1.u8, p1.tag, p1);
 
     // Nested packed struct (use %0h / %0d on unsigned fields, avoiding 2-level nested signed %0d
-    // and 2-level nested field part-select writes which insim 0.1.0 mis-handles; covered in v02_language.rs)
+    // and 2-level nested field part-select writes which insim 0.1.0 mis-handles)
     o1 = '{flags: 4'hC, inner: p1, tail: 8'h5A};
     o2 = o1;
     o2.inner.tag = 4'h3;
@@ -790,7 +795,8 @@ module t3_inout_gate_func;
     #1 $display("u0_on=%b obs=%b,%b", shared_bus, obs0, obs1);
     m0 = 1'b0; m1 = 1'b1; r1 = 4'h3;
     #1 $display("u1_on=%b obs=%b,%b", shared_bus, obs0, obs1);
-    m0 = 1'b1; r0 = 4'h6; // u0 drives 6^A=1100, u1 drives 3^A=1001 -> bit2:1/0=x, bit0:0/1=x -> 1x0x
+    // u0 drives 6^A=1100, u1 drives 3^A=1001 -> bit2:1/0=x, bit0:0/1=x -> 1x0x
+    m0 = 1'b1; r0 = 4'h6;
     #1 $display("both=%b obs=%b,%b", shared_bus, obs0, obs1);
     $finish;
   end
@@ -1233,47 +1239,29 @@ endmodule
 
 
 def run_svpp(bin_path: Path, sv_file: Path, backend: str, threads: int | None) -> dict:
-    cmd = [str(bin_path), sv_file.name, "--json", "--backend", backend]
-    if threads is not None and backend == "parallel":
-        cmd.extend(["--threads", str(threads)])
-    proc = subprocess.run(cmd, cwd=sv_file.parent, capture_output=True, text=True, check=False)
-    try:
-        payload = json.loads(proc.stdout.strip())
-    except json.JSONDecodeError:
-        payload = {"schema": "svpp.raw/1", "stdout": proc.stdout, "stderr": proc.stderr}
-    payload["returncode"] = proc.returncode
-    return payload
+    """Run ``sv++`` in JSON mode on a materialized case directory."""
+    return sim_common.run_svpp(
+        bin_path,
+        sv_file,
+        backend,
+        threads,
+        cwd=sv_file.parent,
+        timeout=None,
+    )
 
 
 def run_oracle(oracle_bin: Path, sv_file: Path) -> tuple[str | None, list[str], str | None]:
-    proc = subprocess.run(
-        [str(oracle_bin), sv_file.name, "--no-cache"],
+    """Run the reference ``insim`` oracle on a materialized case directory."""
+    return sim_common.run_insim_with_warnings(
+        oracle_bin,
+        sv_file,
         cwd=sv_file.parent,
-        capture_output=True,
-        text=True,
-        check=False,
+        timeout=None,
     )
-    warnings = [
-        ln
-        for ln in (proc.stdout.splitlines() + proc.stderr.splitlines())
-        if "[insim][warning]" in ln
-    ]
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        err = f"oracle exited with code {proc.returncode}" + (f": {detail}" if detail else "")
-        return None, warnings, err
-    # Strip insim startup banner and finish footer lines; preserve any [insim][warning] lines.
-    lines = [
-        ln
-        for ln in proc.stdout.splitlines()
-        if not ln.startswith("=== insim ")
-        and not ln.startswith("git ")
-        and not ln.startswith("Simulation finished at time ")
-    ]
-    return "\n".join(lines).strip(), warnings, None
 
 
 def load_cases_dir(cases_dir: Path) -> list[EvalCase]:
+    """Load additional ``EvalCase`` fixtures from a directory on disk."""
     loaded: list[EvalCase] = []
     seen: set[str] = set()
 
@@ -1317,6 +1305,7 @@ def load_cases_dir(cases_dir: Path) -> list[EvalCase]:
 
 
 def materialize_case(base_dir: Path, case: EvalCase) -> Path:
+    """Write a case's SystemVerilog source and auxiliary files under ``base_dir``."""
     base_root = base_dir.resolve()
     if (
         not case.name
@@ -1349,6 +1338,7 @@ def materialize_case(base_dir: Path, case: EvalCase) -> Path:
 
 
 def main() -> int:
+    """CLI entry point for the automated evaluation and differential harness."""
     parser = argparse.ArgumentParser(description="sv++ automated evaluation & differential harness")
     parser.add_argument(
         "--svpp",
@@ -1367,7 +1357,9 @@ def main() -> int:
     parser.add_argument(
         "--oracle",
         type=Path,
-        default=Path.home() / "Silicon" / "git" / "active" / "insim" / "target" / "release" / "insim",
+        default=(
+            Path.home() / "Silicon" / "git" / "active" / "insim" / "target" / "release" / "insim"
+        ),
         help="Optional reference simulator binary for differential parity checks",
     )
     parser.add_argument("--threads", type=int, default=4, help="Threads for --backend parallel")
@@ -1375,7 +1367,7 @@ def main() -> int:
         "--cases-dir",
         type=Path,
         default=None,
-        help="Optional directory of extra .sv cases (top-level or per-case subdirectories with auxiliary files)",
+        help="Optional directory of extra .sv cases (top-level or per-case subdirectories)",
     )
     args = parser.parse_args()
 
@@ -1384,7 +1376,10 @@ def main() -> int:
             json.dumps(
                 {
                     "schema": "svpp.eval/1",
-                    "error": f"sv++ binary not found at {args.svpp}; build with `cmake --preset release && cmake --build --preset release`",
+                    "error": (
+                        f"sv++ binary not found at {args.svpp}; build with "
+                        "`cmake --preset release && cmake --build --preset release`"
+                    ),
                 }
             )
         )
@@ -1398,7 +1393,7 @@ def main() -> int:
                 json.dumps(
                     {
                         "schema": "svpp.eval/1",
-                        "error": f"--cases-dir does not exist or is not a directory: {args.cases_dir}",
+                        "error": f"--cases-dir is not an existing directory: {args.cases_dir}",
                     }
                 )
             )
@@ -1483,7 +1478,11 @@ def main() -> int:
         "cases": results,
     }
     print(json.dumps(summary, indent=2))
-    all_good = passed == len(cases) and determinism_ok == len(cases) and oracle_matched == oracle_checked
+    all_good = (
+        passed == len(cases)
+        and determinism_ok == len(cases)
+        and oracle_matched == oracle_checked
+    )
     return 0 if all_good else 1
 
 

@@ -2,6 +2,10 @@
 // kernel_gate_switch_eval.cpp — Switch Evaluation, Delay Flush & Kernel Hooks
 // =============================================================================
 
+/// @file kernel_gate_switch_eval.cpp
+/// @brief Transistor/switch network evaluation, inertial/transport delay flush, and Kernel bridge
+/// hooks.
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>

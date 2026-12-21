@@ -1,9 +1,25 @@
+// =============================================================================
+// libs/svpp_wavedb/src/fst_reader.cpp — Binary FST Waveform Loader & Auto-Sniff
+// =============================================================================
+//
+// @file fst_reader.cpp
+// @brief Implements `WaveDb::LoadFst()` and `WaveDb::LoadAuto()` with bounds
+//        checks against truncated or malformed binary FST streams.
+//
+// Invariants:
+//   - File size is checked against `kMaxFstFileBytes` before allocating.
+//   - Dynamic position-table aliases are resolved iteratively to fixpoint with
+//     cycle detection.
+//   - Scope stacks remain balanced beyond `kMaxFstScopeDepth`, and `w == 0`
+//     real handles advance 8-byte IEEE-754 double frames cleanly.
+// =============================================================================
+
 #include <fmt/format.h>
 
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <span>
 #include <string>
@@ -12,6 +28,7 @@
 #include <vector>
 
 #include "fst_internal.hpp"
+#include "svpp/base/text_util.hpp"
 #include "svpp/wavedb/wavedb.hpp"
 
 namespace svpp::wavedb {
@@ -35,7 +52,7 @@ bool ReadCString(std::span<const uint8_t> buf, size_t& pos, std::string& out) {
 }
 
 std::string StripTrailingBitRange(std::string_view name) {
-  // GTKWave/Verilator FST var names may look like "data [7:0]"; strip trailing " [a:b]".
+  // Some FST var names include a trailing " [msb:lsb]" range; strip it.
   const size_t sp = name.find(' ');
   if (sp != std::string_view::npos) {
     return std::string(name.substr(0, sp));
@@ -44,7 +61,7 @@ std::string StripTrailingBitRange(std::string_view name) {
 }
 
 Bit4 DecodeExt1Bit(uint64_t code) noexcept {
-  // GTKWave 1-bit extended alphabet: "xzhuwl-?"
+  // Standard FST 1-bit extended alphabet: "xzhuwl-?"
   switch (code & 7u) {
     case 0u:
       return Bit4::kX;
@@ -195,11 +212,22 @@ Result<std::vector<VcSlice>> DecodePositionTable(uint8_t block_type,
     }
     slices[cur_h].length = next_off - slices[cur_h].offset;
   }
-  // Resolve validated dynamic aliases.
+  // Resolve validated dynamic aliases iteratively to fixpoint (with cycle guard).
+  constexpr size_t kMaxAliasHops = 64u;
   for (size_t i = 0; i < maxhandle; ++i) {
-    if (alias_targets[i] > 0u) {
-      slices[i] = slices[static_cast<size_t>(alias_targets[i] - 1u)];
+    if (alias_targets[i] == 0u) {
+      continue;
     }
+    size_t cur = static_cast<size_t>(alias_targets[i] - 1u);
+    size_t hops = 0u;
+    while (alias_targets[cur] > 0u) {
+      if (++hops > kMaxAliasHops || cur == i) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "cyclic or excessive dynamic alias chain in FST"));
+      }
+      cur = static_cast<size_t>(alias_targets[cur] - 1u);
+    }
+    slices[i] = slices[cur];
   }
   return slices;
 }
@@ -279,6 +307,11 @@ Result<WaveDb> WaveDb::LoadFst(const std::filesystem::path& path, uint64_t max_w
   if (std::cmp_less(end_pos, 1u + kFstHdrSectionLen)) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("FST file '{}' is truncated", path.string())));
+  }
+  if (std::cmp_greater(end_pos, kMaxFstFileBytes)) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo, fmt::format("FST file '{}' exceeds maximum allowed size ({} bytes)",
+                                    path.string(), kMaxFstFileBytes)));
   }
   const auto file_size = static_cast<size_t>(end_pos);
   std::vector<uint8_t> data(file_size);
@@ -418,6 +451,7 @@ Result<WaveDb> WaveDb::LoadFst(const std::filesystem::path& path, uint64_t max_w
   }
 
   std::vector<std::string> scope_stack;
+  size_t overflow_scope_depth = 0u;
   std::vector<std::vector<SignalId>> handle_to_sigs(handle_widths.size());
   uint64_t next_handle = 0;
   size_t hpos = 0;
@@ -435,9 +469,13 @@ Result<WaveDb> WaveDb::LoadFst(const std::filesystem::path& path, uint64_t max_w
       }
       if (scope_stack.size() < kMaxFstScopeDepth) {
         scope_stack.push_back(std::move(sname));
+      } else {
+        ++overflow_scope_depth;
       }
     } else if (tag == kFstStVcdUpscope) {
-      if (!scope_stack.empty()) {
+      if (overflow_scope_depth > 0u) {
+        --overflow_scope_depth;
+      } else if (!scope_stack.empty()) {
         scope_stack.pop_back();
       }
     } else if (tag == kFstHtAttrBegin) {
@@ -537,7 +575,21 @@ Result<WaveDb> WaveDb::LoadFst(const std::filesystem::path& path, uint64_t max_w
       size_t bpos = 0;
       for (size_t h = 0; h < handle_widths.size() && h < bits_cnt; ++h) {
         const uint32_t w = handle_widths[h];
-        if (w == 0u || w == 0xFFFF'FFFFu) {
+        if (w == 0xFFFF'FFFFu) {
+          continue;
+        }
+        if (w == 0u) {
+          // Standard FST stores `real` handles (`geom == 0`) as 8-byte IEEE-754 double frames.
+          if (bpos + 8u > bits_u.size()) {
+            break;
+          }
+          uint64_t raw_bits = 0u;
+          std::memcpy(&raw_bits, bits_u.data() + bpos, sizeof(uint64_t));
+          bpos += 8u;
+          const Logic4 fv = Logic4::FromU64(64u, raw_bits, false);
+          for (SignalId sid : handle_to_sigs[h]) {
+            db.RecordTransition(sid, blk_start_time, 0, fv);
+          }
           continue;
         }
         if (bpos + w > bits_u.size()) {
@@ -646,9 +698,7 @@ Result<WaveDb> WaveDb::LoadFst(const std::filesystem::path& path, uint64_t max_w
 }
 
 Result<WaveDb> WaveDb::LoadAuto(const std::filesystem::path& path, uint64_t max_wave_bytes) {
-  std::string ext = path.extension().string();
-  std::ranges::transform(ext, ext.begin(),
-                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  const std::string ext = base::ToLowerAscii(path.extension().string());
   if (ext == ".fst") {
     return LoadFst(path, max_wave_bytes);
   }

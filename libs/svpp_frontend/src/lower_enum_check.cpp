@@ -1,3 +1,8 @@
+/**
+ * @file lower_enum_check.cpp
+ * @brief IEEE 1800-2023 §6.19 enumeration declaration, base-width, and strong type-assignment
+ * validation.
+ */
 #include <fmt/format.h>
 
 #include <algorithm>

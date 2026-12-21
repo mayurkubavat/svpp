@@ -1,3 +1,32 @@
+/**
+ * @file lower_internal.hpp
+ * @brief Internal `Lowerer` orchestrator declaration for the 6-pass AST-to-IR lowering pipeline.
+ *
+ * `Lowerer::Run` transforms an elaborated `sv::sema::ElaboratedDesign` into an immutable
+ * `svpp::ir::SimDesign` via six ordered passes (with sub-passes):
+ *  - **Pass 0**: Index delay tokens & class syntax; pre-register all OOP `class` definitions and
+ *    `covergroup` types so handles resolve during scope allocation.
+ *  - **Pass 1 (+ 1a, 1b, 1c)**: Allocate the instance scope tree, signals, arrays, and backing
+ *    nets top-down (`AllocateScopeTree`); compute global finest timescale precision; validate
+ *    enum declarations; allocate `$unit`/package globals (`RegisterGlobalVars`, 1a); register
+ *    all `clocking` blocks (`RegisterAllClockingBlocksEnhanced`, 1b); lower `covergroup` bodies
+ *    (`LowerAllCovergroupBodies`, 1c).
+ *  - **Pass 2 (+ 2b)**: Pre-register all package, class, and instance subprogram signatures so
+ *    mutual recursion and cross-instance calls resolve cleanly (`RegisterAllSubprogramSignatures`),
+ *    then bind IEEE 1800-2023 §6.6.7 user-defined `nettype` resolution functions (2b).
+ *  - **Pass 3 (+ 3b, 3c)**: Lower all subprogram bodies (`LowerAllSubprogramBodies`); emit class
+ *    static property initializers (3b) and scope variable declaration initializers (3c) ahead of
+ *    user `initial`/`always` processes.
+ *  - **Pass 4 (+ 4b, 4c, 4d)**: Lower port connections, continuous assigns, gate/switch
+ *    primitives, and procedural processes (`LowerScopeBehavior`); splice discovered §6.21 static
+ *    stream initializers ahead of user processes; lower concurrent SVA assertions (4b); validate
+ *    §9.2.2.4 `always_ff` single-driver rules (4c); lower §29 UDP tables, §30–§31 `specify` paths
+ *    and timing checks, and net drive-strength/delay metadata (4d).
+ *  - **Pass 5**: Compute complete transitive read-signal and read-array sensitivity lists across
+ *    processes and called subprograms (`FinalizeProcessSensitivities`).
+ *  - **Pass 6**: Precompute O(1) self-determined expression types bottom-up via
+ *    `ir::PrecomputeExprTypes`.
+ */
 #pragma once
 
 #include <array>
@@ -13,114 +42,37 @@
 #include <utility>
 #include <vector>
 
-#include "svpp/frontend/lower.hpp"
+#include "lower_context.hpp"
 
 namespace svpp::frontend::detail {
 
-struct UnitDirectiveInfo;
-
-Status ResolveClassConstants(lang::CompilationUnit& unit, std::span<const lang::Token> tokens);
-void NormalizeSequenceEvents(lang::CompilationUnit& unit);
-
-ir::IrUnaryOp ConvertUnaryOp(lang::UnaryOp op) noexcept;
-ir::IrBinaryOp ConvertBinaryOp(lang::BinaryOp op) noexcept;
-ir::SimGateKind ConvertGateKind(lang::GateKind k) noexcept;
-NetKind ConvertNetKind(lang::NetKind nk) noexcept;
-NetKind MergeNetKind(NetKind a, NetKind b) noexcept;
-Logic4 DefaultInitForType(const lang::ResolvedType& rt);
-
-/// One physical slice backing a child `inout` port (ordered MSB-first).
-struct InoutSlice {
-  SignalId phys_sig = SignalId::Invalid();
-  uint32_t phys_lsb = 0;   ///< 0-based LSB bit offset in `phys_sig`.
-  uint32_t child_lsb = 0;  ///< 0-based LSB bit offset in the child port.
-  uint32_t width = 1;
-};
-
-/// Runtime lowering metadata for a module/interface instance array (`my_if ifs[4](clk);`).
-struct InstanceArrayCtx {
-  int32_t left = 0;
-  int32_t right = 0;
-  bool is_interface = false;
-  std::vector<size_t> elem_scope_indices;
-};
-
-struct ScopeContext {
-  ScopeId scope_id = ScopeId::Invalid();
-  std::optional<size_t> parent_ctx_idx;
-  const lang::ElaboratedInstance* elab = nullptr;
-  std::unordered_map<std::string, SignalId> signals;
-  std::unordered_map<std::string, ArrayId> arrays;
-  std::unordered_map<std::string, lang::ResolvedType> signal_types;
-  std::unordered_map<std::string, lang::ResolvedType> array_elem_types;
-  /// Non-empty when a child `inout` port is aliased directly to parent physical net slices.
-  std::unordered_map<std::string, std::vector<InoutSlice>> inout_aliases;
-  /// Child instance name -> ScopeContext index.
-  std::unordered_map<std::string, size_t> child_scopes;
-  /// Instance array base name -> element scope indices (`ifs` -> `ifs[0..N-1]`).
-  std::unordered_map<std::string, InstanceArrayCtx> instance_arrays;
-  /// Interface port name -> active `modport` name (from port decl or connection `.modport`).
-  std::unordered_map<std::string, std::string> interface_port_modports;
-  /// Scope's default clocking block index into `design_.clockings` (for `##N` cycle delays).
-  std::optional<uint32_t> default_clocking_idx;
-  /// Local or imported subprogram name -> subprogram ID.
-  std::unordered_map<std::string, uint32_t> subprograms;
-  /// Instance-local classes declared directly inside this module/interface (`class C ...`).
-  std::unordered_map<std::string, ClassId> local_classes;
-  /// `ref` port names aliased directly to parent signals or arrays (IEEE 1800-2023 §23.3.2.2).
-  std::unordered_set<std::string> ref_ports;
-};
-
-struct LocalFrameBuilder {
-  const lang::SubprogramDecl* subprogram = nullptr;
-  bool assignment_forbidden = false;
-  bool inside_fork = false;
-  std::vector<ir::LocalSlotMeta>* slots = nullptr;
-  std::unordered_map<std::string, uint32_t> slot_by_name;
-  std::unordered_map<std::string, lang::ResolvedType> type_by_name;
-  /// Static locals inside a non-automatic/static subprogram map to real `SignalId`s.
-  std::unordered_map<std::string, SignalId> static_signals;
-  std::unordered_map<std::string, ArrayId> static_arrays;
-  std::unordered_map<std::string, lang::ResolvedType> static_types;
-  /// `const ref` formal argument names rejected as write targets (IEEE 1800 §13.5.2).
-  std::unordered_set<std::string> const_ref_names;
-  /// Active §7.12 `with (...)` iterator name -> local slot holding `item.index`.
-  std::unordered_map<std::string, uint32_t> array_with_index_slots;
-
-  uint32_t AddSlot(std::string name, const lang::ResolvedType& rt, Logic4 init,
-                   ir::HvlKind hk = ir::HvlKind::kNone, ClassId cid = ClassId::Invalid(),
-                   std::optional<uint32_t> enum_id = std::nullopt,
-                   std::optional<uint32_t> covergroup_id = std::nullopt) {
-    const auto idx = static_cast<uint32_t>(slots->size());
-    slots->push_back(ir::LocalSlotMeta{
-        .name = name,
-        .width = (hk != ir::HvlKind::kNone) ? 64u : rt.width,
-        .is_signed = rt.is_signed,
-        .four_state = (hk != ir::HvlKind::kNone) ? false : rt.four_state,
-        .hvl_kind = hk,
-        .class_id = cid,
-        .covergroup_id = covergroup_id,
-        .enum_id = enum_id,
-        .init_val = (hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false) : std::move(init),
-    });
-    slot_by_name.insert_or_assign(name, idx);
-    type_by_name.insert_or_assign(std::move(name), rt);
-    return idx;
-  }
-};
-
+/// Stateful multi-pass AST-to-`ir::SimDesign` lowerer (split across `lower_*.cpp` TUs).
 class Lowerer {
  public:
   Lowerer(const lang::SourceManager& sources, const lang::ElaboratedDesign& elab,
           DiagnosticBag* diags = nullptr)
       : sources_(sources), elab_(elab), diags_(diags) {}
 
+  /// Executes the full 6-pass lowering pipeline and returns the immutable simulation IR.
   Result<ir::SimDesign> Run(std::span<const lang::ModuleItem> unit_items = {},
                             std::span<const lang::Token> tokens = {},
                             const std::unordered_map<std::string, lang::NetKind>& net_types = {},
                             const UnitDirectiveInfo* directives = nullptr);
 
  private:
+  using PendingCovergroup = detail::PendingCovergroup;
+  using PendingSubprogram = detail::PendingSubprogram;
+  using StructFieldChain = detail::StructFieldChain;
+  using ClassParamEnv = detail::ClassParamEnv;
+  using CollectedClass = detail::CollectedClass;
+  using ConstraintReduceCtx = detail::ConstraintReduceCtx;
+  using AssocKeyInfo = detail::AssocKeyInfo;
+  using FixedArrayPair = detail::FixedArrayPair;
+  using ParsedTimeLiteral = detail::ParsedTimeLiteral;
+  using PendingGlobalInit = detail::PendingGlobalInit;
+  using SynthesizedCtor = detail::SynthesizedCtor;
+  using ScopedGenCtx = detail::ScopedGenCtx;
+
   Status LowerUdpInstance(size_t parent_sidx, size_t child_sidx);
   void LowerGlsSpecifyAndUdps(std::span<const lang::Token> tokens);
   void IndexDelayTokens(std::span<const lang::Token> tokens);
@@ -147,45 +99,6 @@ class Lowerer {
                                                            const std::string& pkg_ctx) const;
   [[nodiscard]] std::vector<std::string> SuggestParentSignal(std::string_view needle,
                                                              size_t parent_idx) const;
-  struct PendingCovergroup {
-    uint32_t id = 0;
-    const lang::CovergroupDecl* decl = nullptr;
-    const lang::ElaboratedInstance* owner_inst = nullptr;
-    ClassId owner_class = ClassId::Invalid();
-  };
-
-  struct PendingSubprogram {
-    uint32_t id = 0;
-    std::optional<size_t> scope_idx;  ///< `std::nullopt` for package/class subprogram.
-    std::string pkg_name;
-    ClassId owner_class = ClassId::Invalid();
-    const lang::SubprogramDecl* decl = nullptr;
-  };
-
-  struct StructFieldChain {
-    const lang::Expr* root_expr = nullptr;
-    uint32_t lsb_offset = 0;
-    uint32_t width = 1;
-    bool is_signed = false;
-    bool four_state = true;
-    const lang::ResolvedStructField* leaf_field = nullptr;
-    std::unique_ptr<ir::TaggedMemberCheck> tag_check;
-  };
-
-  struct ClassParamEnv {
-    std::unordered_map<std::string, lang::ResolvedType> type_params;
-    std::unordered_map<std::string, const lang::CompactVector<lang::RangeDim>*>
-        type_param_unpacked_dims;
-    std::unordered_map<std::string, Logic4> val_params;
-    std::unordered_map<std::string, std::string> str_params;
-    std::unordered_map<std::string, lang::ResolvedType> typedefs;
-  };
-
-  struct CollectedClass {
-    const lang::ClassDecl* decl = nullptr;
-    const lang::ElaboratedInstance* owner_inst = nullptr;
-    std::string pkg_name;
-  };
 
   [[nodiscard]] ir::IrExprPtr ClassParameter(ClassId cid, const std::string& name,
                                              SourceLoc loc) const;
@@ -243,14 +156,6 @@ class Lowerer {
   Result<ir::ConstraintExprPtr> LowerLocalScopeConstraintExpr(
       const lang::Expr& expr, std::optional<size_t> sidx, LocalFrameBuilder* fb,
       const std::string& pkg_ctx, std::vector<std::pair<std::string, ir::IrExprPtr>>& captures);
-  struct ConstraintReduceCtx {
-    std::string iter_name;
-    std::string index_var;
-    std::string array_name;
-    uint32_t elem_width = 32;
-    bool elem_signed = false;
-    ClassId elem_class_id = ClassId::Invalid();
-  };
 
   std::optional<Result<ir::ConstraintExprPtr>> TryLowerConstraintReduceIterExpr(
       const lang::Expr& expr,
@@ -316,12 +221,6 @@ class Lowerer {
                                                        std::optional<size_t> sidx) const;
   std::optional<uint32_t> TryResolveScopedClassMethod(const lang::IdentExpr& id,
                                                       std::optional<size_t> sidx) const;
-  struct AssocKeyInfo {
-    bool is_string = false;
-    ClassId key_class_id = ClassId::Invalid();
-    std::optional<uint32_t> key_enum_id;
-    ir::HvlKind elem_kind = ir::HvlKind::kNone;
-  };
   [[nodiscard]] std::optional<AssocKeyInfo> TryResolveAssocKeyDim(const lang::RangeDim& ud);
   [[nodiscard]] std::optional<AssocKeyInfo> TryResolveAssocArrayExpr(
       const lang::Expr& expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
@@ -374,8 +273,6 @@ class Lowerer {
                                   uint32_t width, SourceLoc loc, std::vector<InoutSlice>& out);
   Status ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr, uint32_t child_lsb,
                                 uint32_t expected_width, std::vector<InoutSlice>& out);
-  static uint64_t ParseClockingSkewText(std::string_view text);
-  void RegisterAllClockingBlocks();
   Status RegisterAllClockingBlocksEnhanced();
   void PopulateInstanceArrays(size_t ctx_idx, const lang::ElaboratedInstance& inst);
   bool TryBindInterfacePort(size_t ctx_idx, size_t parent_ctx_idx,
@@ -421,11 +318,6 @@ class Lowerer {
   uint32_t RegisterSubprogramStub(std::string full_path, std::optional<size_t> scope_idx,
                                   const lang::SubprogramDecl& sub);
   Status LowerAllSubprogramBodies();
-  struct FixedArrayPair {
-    ir::IrLvalue target;
-    ir::IrExprPtr left;
-    ir::IrExprPtr right;
-  };
   std::optional<Result<FixedArrayPair>> TryLowerArrayPair(const lang::Expr& lhs,
                                                           const lang::Expr& rhs, bool writing,
                                                           std::optional<size_t> sidx,
@@ -520,6 +412,12 @@ class Lowerer {
   Result<ir::IrExprPtr> LowerExpr(const lang::Expr& expr, std::optional<size_t> sidx,
                                   LocalFrameBuilder* fb, const lang::ResolvedType* struct_hint,
                                   const std::string& pkg_ctx);
+  Result<ir::IrExprPtr> LowerExprIndex(const lang::Expr& expr, const lang::IndexExpr& node,
+                                       std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                       const std::string& pkg_ctx);
+  Result<ir::IrExprPtr> LowerExprCall(const lang::CallExpr& node, std::optional<size_t> sidx,
+                                      LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                      SourceLoc loc);
   Result<ir::IrExprPtr> LowerStringLiteralExpr(const lang::StringLiteralExpr& node,
                                                std::optional<size_t> sidx, SourceLoc loc) const;
   Result<ir::IrExprPtr> LowerNewExpr(const lang::NewExpr& ne, const ir::IrLvalue& lhs,
@@ -530,8 +428,6 @@ class Lowerer {
                                                  const lang::ResolvedType& struct_type,
                                                  std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                                  const std::string& pkg_ctx, SourceLoc loc);
-  // IEEE 1800 §7.3/§7.12/§11.4.14/§13.5.2 extensions (`lower_types_ext.cpp`,
-  // `lower_array_methods.cpp`).
   lang::ResolvedType ResolveDataTypeFull(const lang::DataType& dt,
                                          std::optional<size_t> sidx) const;
   Result<ir::IrExprPtr> LowerTaggedExpr(const lang::TaggedExpr& te,
@@ -619,11 +515,6 @@ class Lowerer {
       const std::unordered_map<std::string, const lang::Expr*>& arg_subst,
       std::optional<lang::EventControl>& inferred_clk, lang::ExprPtr& inferred_disable,
       std::vector<SignalId>& async_abort_signals, uint32_t depth = 0);
-  Status LowerSvaStepList(
-      const std::vector<lang::SvaSeqStep>& steps, size_t sidx,
-      const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
-      const std::unordered_map<std::string, const lang::Expr*>& arg_subst,
-      std::vector<ir::SimSvaSeqStep>& out, uint32_t depth = 0);
   Status LowerScopeAssertions(size_t sidx);
   Status LowerScopeAssertionsFull(size_t sidx);
   void FinalizeProcessSensitivities();
@@ -680,12 +571,6 @@ class Lowerer {
                                                               SourceLoc loc);
   lang::ResolvedType ResolveAstTypeQuick(const lang::DataType& dt,
                                          std::optional<size_t> sidx) const;
-  struct ParsedTimeLiteral {
-    uint64_t int_units = 0;
-    double real_units = 0.0;
-    bool is_real = false;
-    bool is_step = false;
-  };
   [[nodiscard]] ParsedTimeLiteral EvalTimeLiteral(
       std::string_view raw, std::optional<size_t> sidx = std::nullopt) const noexcept;
   [[nodiscard]] uint64_t EvalTimeLiteralTicks(
@@ -756,18 +641,6 @@ class Lowerer {
       const lang::MemberExpr& node, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
       SourceLoc loc) const;
 
-  struct ScopedGenCtx {
-    const lang::GenerateContext*& slot;
-    const lang::GenerateContext* prev;
-    ScopedGenCtx(const lang::GenerateContext*& s, const lang::GenerateContext* next) noexcept
-        : slot(s), prev(s) {
-      slot = next;
-    }
-    ~ScopedGenCtx() noexcept { slot = prev; }
-    ScopedGenCtx(const ScopedGenCtx&) = delete;
-    ScopedGenCtx& operator=(const ScopedGenCtx&) = delete;
-  };
-
   const lang::SourceManager& sources_;
   const lang::ElaboratedDesign& elab_;
   DiagnosticBag* diags_ = nullptr;
@@ -794,23 +667,10 @@ class Lowerer {
   std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> pkg_subprograms_;
   std::unordered_map<std::string, lang::ConstValue> unit_params_;
   std::unordered_map<std::string, std::unordered_map<std::string, SignalId>> pkg_signals_;
-  struct PendingGlobalInit {
-    const lang::VarDecl* decl;
-    SignalId signal;
-    std::string pkg_name;
-    ClassId owner_class = ClassId::Invalid();
-    std::optional<size_t> scope_idx;
-  };
   std::vector<PendingGlobalInit> global_inits_;
   std::set<std::array<uint32_t, 5>> early_unit_uses_;
   std::unordered_map<std::string, uint32_t> unit_subprograms_;
   std::vector<PendingSubprogram> pending_subprograms_;
-  struct SynthesizedCtor {
-    uint32_t sub_id = 0;
-    ClassId class_id = ClassId::Invalid();
-    std::optional<size_t> scope_idx;
-    std::string pkg_name;
-  };
   std::vector<SynthesizedCtor> synthesized_ctors_;
   std::unordered_map<std::string, lang::ResolvedType> block_typedefs_;
   std::span<const lang::ModuleItem> unit_items_;

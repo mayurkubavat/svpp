@@ -9,6 +9,7 @@ import {
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
 
+/** `true` when the workbench is embedded inside a SEP-1865 MCP App host iframe. */
 export const isMcpAppSurface: boolean = (() => {
   if (typeof window === "undefined") return false;
   if ("__TAURI_INTERNALS__" in window) return false;
@@ -114,4 +115,5 @@ class SvppMcpAppBridge {
   }
 }
 
+/** Singleton SEP-1865 MCP App bridge connecting the embedded workbench to its host. */
 export const mcpBridge = new SvppMcpAppBridge();

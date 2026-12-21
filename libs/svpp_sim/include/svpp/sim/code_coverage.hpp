@@ -1,29 +1,18 @@
 // =============================================================================
 // svpp/sim/code_coverage.hpp — RTL Code Coverage Engine (Line/Branch/Cond/MC-DC/Toggle/FSM)
 // =============================================================================
-//
-// HOW THIS MODULE WORKS
-// ---------------------
-// `CodeCoverageCollector` instruments an immutable `svpp::ir::SimDesign` at
-// construction/attachment time to build the exact static universe of coverable
-// RTL items, then records runtime hits lock-free via atomic counters:
-//
-//   SimDesign (static walk) ──► Coverable Universe (per-instance + per-module):
-//                                 ├── Line Coverage      (`scope:file:line` executable stmts)
-//                                 ├── Branch Coverage    (`if`/`else`, `case*` arms, `?:`, loops)
-//                                 ├── Condition & MC/DC  (atomic booleans + independence pairs)
-//                                 ├── 4-State Toggle     (0->1, 1->0 + configurable X/Z tracking)
-//                                 └── FSM Coverage       (auto-detected enum/localparam FSMs)
-//
-//   Kernel runtime hooks ─────► Lock-free atomic hit updates (TSan-clean in parallel mode)
-//   BuildReport() ────────────► Structured `CodeCoverageReport`
-//                                 ├── FormatCodeCoverageSummaryText() (CLI table)
-//                                 ├── FormatCodeCoverageJson()        (Studio Coverage Panel)
-//                                 └── WriteCodeCoverageUcisXml()      (Unified UCIS XML)
-//
-// Pure C++23 `-fno-exceptions -fno-rtti`, zero third-party XML/FC4SC deps so it
-// works identically in both Full and Sim-Only (`SVPP_ENABLE_FC4SC=OFF`) builds.
-// =============================================================================
+
+/// @file code_coverage.hpp
+/// @brief Thread-safe RTL code coverage collector (`svpp::sim::CodeCoverageCollector`),
+///        structured report models (`svpp::sim::CodeCoverageReport`), MC/DC evaluation,
+///        and text/JSON/UCIS XML formatters.
+///
+/// `CodeCoverageCollector` statically inspects an immutable `svpp::ir::SimDesign`
+/// at attachment time to build the exact coverable universe across Line, Branch,
+/// Condition, MC/DC, 4-State Toggle, and auto-detected FSM metrics, then records
+/// runtime hits lock-free via atomic counters. Compiles cleanly under C++23 with
+/// `-fno-exceptions -fno-rtti` and zero external XML or functional-coverage
+/// dependencies.
 
 #pragma once
 
@@ -48,77 +37,78 @@
 
 namespace svpp::sim {
 
-/// Configuration options for `CodeCoverageCollector`.
+/// @brief Configuration options for `CodeCoverageCollector`.
 struct CodeCoverageOptions {
-  /// When true (default), toggle coverage counts strictly binary 0->1 and 1->0
-  /// transitions (X/Z edges are recorded as 4-state telemetry without polluting 0->1 / 1->0).
-  /// When false, 4-state X/Z transition bins (to_x, from_x, to_z, from_z) are also included
-  /// in toggle coverage percentage calculations.
+  /// @brief When true (default), toggle coverage counts strictly binary `0->1` and `1->0`
+  ///        transitions (`X`/`Z` edges are recorded as telemetry without affecting percentage).
+  ///        When false, 4-state `X`/`Z` transition bins (`to_x`, `from_x`, `to_z`, `from_z`)
+  ///        are also included in toggle coverage percentage calculations.
   bool strict_2state_toggle = true;
 };
 
-/// Aggregated covered / total / excluded / percentage summary for one code coverage metric.
+/// @brief Aggregated covered, total, excluded, and percentage summary for one code coverage metric.
 struct CodeCovMetricSummary {
-  uint64_t covered = 0;
-  uint64_t total = 0;
-  uint64_t excluded = 0;
-  double pct = 0.0;
+  uint64_t covered = 0;   ///< Number of covered non-excluded items/bins.
+  uint64_t total = 0;     ///< Total number of non-excluded coverable items/bins.
+  uint64_t excluded = 0;  ///< Number of waived/excluded items/bins.
+  double pct = 0.0;       ///< Coverage percentage in `[0.0, 100.0]`.
 };
 
-/// Single executable RTL source line entry (per-instance with module attribution).
+/// @brief Single executable RTL source line entry (per-instance with module attribution).
 struct LineCovItem {
-  uint32_t file_id = 0;
-  std::string file;
-  uint32_t line = 0;
-  std::string scope;
-  std::string module_name;
-  uint64_t hits = 0;
-  bool excluded = false;
-  std::string exclusion_id;
-  std::string exclusion_rationale;
-  std::string exclusion_author;
+  uint32_t file_id = 0;             ///< Source file identifier in `SimDesign`.
+  std::string file;                 ///< Resolved source file path.
+  uint32_t line = 0;                ///< 1-based source line number.
+  std::string scope;                ///< Hierarchical instance scope path.
+  std::string module_name;          ///< Enclosing module definition name.
+  uint64_t hits = 0;                ///< Total execution hit count.
+  bool excluded = false;            ///< True if excluded by a coverage waiver rule.
+  std::string exclusion_id;         ///< Waiver rule identifier (when `excluded` is true).
+  std::string exclusion_rationale;  ///< Waiver justification text.
+  std::string exclusion_author;     ///< Author of the applied waiver rule.
 };
 
-/// Single branch arm (`then`/`else`, `case` item, ternary true/false, or loop enter/exit).
+/// @brief Single branch arm (`then`/`else`, `case` item, ternary true/false, or loop enter/exit).
 struct BranchArmCov {
-  uint32_t index = 0;
-  std::string label;
-  uint64_t hits = 0;
-  bool excluded = false;
-  std::string exclusion_id;
-  std::string exclusion_rationale;
-  std::string exclusion_author;
+  uint32_t index = 0;        ///< Zero-based arm index within the parent decision site.
+  std::string label;         ///< Human-readable arm label (e.g., `"then"`, `"else"`, `"default"`).
+  uint64_t hits = 0;         ///< Number of times this branch arm executed.
+  bool excluded = false;     ///< True if excluded by a coverage waiver rule.
+  std::string exclusion_id;  ///< Waiver rule identifier.
+  std::string exclusion_rationale;  ///< Waiver justification text.
+  std::string exclusion_author;     ///< Author of the applied waiver rule.
 };
 
-/// Single branch decision site (`if`, `case`, `casex`, `casez`, `ternary`, `for`, `while`,
-/// `repeat`).
+/// @brief Single branch decision site (`if`, `case`, `casex`, `casez`, `ternary`, `for`, `while`,
+///        `repeat`).
 struct BranchCovItem {
-  uint32_t file_id = 0;
-  std::string file;
-  uint32_t line = 0;
-  std::string scope;
-  std::string module_name;
-  std::string kind;
-  std::string condition;
-  std::vector<BranchArmCov> arms;
+  uint32_t file_id = 0;            ///< Source file identifier in `SimDesign`.
+  std::string file;                ///< Resolved source file path.
+  uint32_t line = 0;               ///< 1-based source line number.
+  std::string scope;               ///< Hierarchical instance scope path.
+  std::string module_name;         ///< Enclosing module definition name.
+  std::string kind;                ///< Decision statement/expression kind (`"if"`, `"case"`, etc.).
+  std::string condition;           ///< Pretty-printed decision condition text.
+  std::vector<BranchArmCov> arms;  ///< Per-arm hit and exclusion records.
 };
 
-/// Single atomic boolean condition inside a decision expression (Condition + MC/DC).
+/// @brief Single atomic boolean condition inside a decision expression (Condition + MC/DC).
 struct ConditionAtomCov {
-  uint32_t index = 0;
-  std::string expr;
-  uint64_t true_hits = 0;
-  uint64_t false_hits = 0;
-  bool mcdc_covered = false;
-  uint32_t mcdc_pair_row_a = 0;
-  uint32_t mcdc_pair_row_b = 0;
-  bool excluded = false;
-  std::string exclusion_id;
-  std::string exclusion_rationale;
-  std::string exclusion_author;
+  uint32_t index = 0;               ///< Zero-based atom index within the parent decision.
+  std::string expr;                 ///< Pretty-printed atomic boolean sub-expression.
+  uint64_t true_hits = 0;           ///< Count of evaluations where this atom was `1`.
+  uint64_t false_hits = 0;          ///< Count of evaluations where this atom was `0`.
+  bool mcdc_covered = false;        ///< True when a valid MC/DC independence pair was observed.
+  uint32_t mcdc_pair_row_a = 0;     ///< Index into `eval_rows` for the first MC/DC witness row.
+  uint32_t mcdc_pair_row_b = 0;     ///< Index into `eval_rows` for the second MC/DC witness row.
+  bool excluded = false;            ///< True if excluded by a coverage waiver rule.
+  std::string exclusion_id;         ///< Waiver rule identifier.
+  std::string exclusion_rationale;  ///< Waiver justification text.
+  std::string exclusion_author;     ///< Author of the applied waiver rule.
 };
 
-/// Observed truth-table row `(bits, mask) -> decision` for exact MC/DC & cross-seed UCIS union.
+/// @brief Observed truth-table row `(bits, mask) -> decision` for exact MC/DC and cross-seed
+///        UCIS union aggregation.
 struct ConditionEvalRow {
   uint32_t bits = 0;      ///< Bit `i` = evaluated truth value (`0` or `1`) of atom `i`.
   uint32_t mask = 0;      ///< Bit `i` = `1` if atom `i` was known/evaluated (not X/Z/masked).
@@ -126,197 +116,239 @@ struct ConditionEvalRow {
   uint64_t hits = 0;      ///< Number of times this exact `(bits, mask, decision)` vector occurred.
 };
 
-/// Single decision expression instrumented for Condition Coverage and MC/DC.
+/// @brief Single decision expression instrumented for Condition Coverage and MC/DC.
 struct ConditionCovItem {
-  uint32_t file_id = 0;
-  std::string file;
-  uint32_t line = 0;
-  std::string scope;
-  std::string module_name;
-  std::string kind;
-  std::string expr;
-  std::vector<ConditionAtomCov> atoms;
-  std::vector<ConditionEvalRow> eval_rows;
-  uint64_t covered_cond_bins = 0;
-  uint64_t total_cond_bins = 0;
-  double cond_pct = 0.0;
-  uint64_t covered_mcdc_atoms = 0;
-  uint64_t total_mcdc_atoms = 0;
-  double mcdc_pct = 0.0;
+  uint32_t file_id = 0;                 ///< Source file identifier in `SimDesign`.
+  std::string file;                     ///< Resolved source file path.
+  uint32_t line = 0;                    ///< 1-based source line number.
+  std::string scope;                    ///< Hierarchical instance scope path.
+  std::string module_name;              ///< Enclosing module definition name.
+  std::string kind;                     ///< Enclosing construct kind (`"if"`, `"ternary"`, etc.).
+  std::string expr;                     ///< Pretty-printed full decision expression.
+  std::vector<ConditionAtomCov> atoms;  ///< Per-atom condition and MC/DC coverage state.
+  std::vector<ConditionEvalRow> eval_rows;  ///< Observed truth-table evaluation rows.
+  uint64_t covered_cond_bins = 0;           ///< Covered atomic true/false condition bins.
+  uint64_t total_cond_bins = 0;             ///< Total non-excluded atomic condition bins.
+  double cond_pct = 0.0;                    ///< Condition coverage percentage in `[0.0, 100.0]`.
+  uint64_t covered_mcdc_atoms = 0;          ///< Number of atoms with a valid MC/DC pair.
+  uint64_t total_mcdc_atoms = 0;            ///< Total non-excluded atoms eligible for MC/DC.
+  double mcdc_pct = 0.0;                    ///< MC/DC coverage percentage in `[0.0, 100.0]`.
 };
 
-/// Per-bit 4-state toggle transition counts (`0->1`, `1->0`, plus X/Z transition telemetry).
+/// @brief Per-bit 4-state toggle transition counts (`0->1`, `1->0`, plus `X`/`Z` transition
+///        telemetry).
 struct ToggleBitCov {
-  uint32_t bit = 0;
-  uint64_t rise_01 = 0;
-  uint64_t fall_10 = 0;
-  uint64_t to_x = 0;
-  uint64_t from_x = 0;
-  uint64_t to_z = 0;
-  uint64_t from_z = 0;
-  bool excluded_01 = false;
-  bool excluded_10 = false;
-  std::string exclusion_id;
-  std::string exclusion_rationale;
-  std::string exclusion_author;
+  uint32_t bit = 0;                 ///< Zero-based bit index within the signal.
+  uint64_t rise_01 = 0;             ///< Count of `0 -> 1` transitions.
+  uint64_t fall_10 = 0;             ///< Count of `1 -> 0` transitions.
+  uint64_t to_x = 0;                ///< Count of transitions into `X`.
+  uint64_t from_x = 0;              ///< Count of transitions out of `X`.
+  uint64_t to_z = 0;                ///< Count of transitions into `Z`.
+  uint64_t from_z = 0;              ///< Count of transitions out of `Z`.
+  bool excluded_01 = false;         ///< True if the `0 -> 1` bin is waived.
+  bool excluded_10 = false;         ///< True if the `1 -> 0` bin is waived.
+  std::string exclusion_id;         ///< Waiver rule identifier.
+  std::string exclusion_rationale;  ///< Waiver justification text.
+  std::string exclusion_author;     ///< Author of the applied waiver rule.
 };
 
-/// Per-signal toggle coverage breakdown.
+/// @brief Per-signal toggle coverage breakdown.
 struct ToggleSignalCov {
-  SignalId signal = SignalId::Invalid();
-  std::string full_path;
-  std::string scope;
-  std::string module_name;
-  uint32_t width = 1;
-  uint64_t covered_bins = 0;
-  uint64_t total_bins = 0;
-  uint64_t excluded_bins = 0;
-  double pct = 0.0;
-  std::vector<ToggleBitCov> bits;
+  SignalId signal = SignalId::Invalid();  ///< Runtime signal identifier.
+  std::string full_path;                  ///< Full hierarchical signal path.
+  std::string scope;                      ///< Enclosing instance scope path.
+  std::string module_name;                ///< Enclosing module definition name.
+  uint32_t width = 1;                     ///< Signal bit-width.
+  uint64_t covered_bins = 0;              ///< Covered non-excluded toggle bins across all bits.
+  uint64_t total_bins = 0;                ///< Total non-excluded toggle bins across all bits.
+  uint64_t excluded_bins = 0;             ///< Total excluded toggle bins across all bits.
+  double pct = 0.0;                       ///< Toggle coverage percentage in `[0.0, 100.0]`.
+  std::vector<ToggleBitCov> bits;         ///< Per-bit transition records.
 };
 
-/// Single FSM state hit count.
+/// @brief Single FSM state hit count.
 struct FsmStateCov {
-  uint64_t value = 0;
-  std::string name;
-  uint64_t hits = 0;
-  bool excluded = false;
-  std::string exclusion_id;
-  std::string exclusion_rationale;
-  std::string exclusion_author;
+  uint64_t value = 0;               ///< Encoded integer value of the FSM state.
+  std::string name;                 ///< Symbolic enum or `localparam` state name.
+  uint64_t hits = 0;                ///< Number of times this state was entered or observed.
+  bool excluded = false;            ///< True if excluded by a coverage waiver rule.
+  std::string exclusion_id;         ///< Waiver rule identifier.
+  std::string exclusion_rationale;  ///< Waiver justification text.
+  std::string exclusion_author;     ///< Author of the applied waiver rule.
 };
 
-/// Single FSM state-to-state transition arc hit count.
+/// @brief Single FSM state-to-state transition arc hit count.
 struct FsmTransitionCov {
-  uint64_t from_val = 0;
-  uint64_t to_val = 0;
-  std::string from_name;
-  std::string to_name;
-  uint64_t hits = 0;
-  bool excluded = false;
-  std::string exclusion_id;
-  std::string exclusion_rationale;
-  std::string exclusion_author;
+  uint64_t from_val = 0;            ///< Encoded source state value.
+  uint64_t to_val = 0;              ///< Encoded destination state value.
+  std::string from_name;            ///< Symbolic source state name.
+  std::string to_name;              ///< Symbolic destination state name.
+  uint64_t hits = 0;                ///< Number of times this transition occurred.
+  bool excluded = false;            ///< True if excluded by a coverage waiver rule.
+  std::string exclusion_id;         ///< Waiver rule identifier.
+  std::string exclusion_rationale;  ///< Waiver justification text.
+  std::string exclusion_author;     ///< Author of the applied waiver rule.
 };
 
-/// Auto-detected FSM coverage breakdown.
+/// @brief Auto-detected FSM coverage breakdown.
 struct FsmCovItem {
-  SignalId signal = SignalId::Invalid();
-  std::string full_path;
-  std::string scope;
-  std::string module_name;
-  std::vector<FsmStateCov> states;
-  std::vector<FsmTransitionCov> transitions;
-  uint64_t covered_states = 0;
-  uint64_t total_states = 0;
-  uint64_t excluded_states = 0;
-  double state_pct = 0.0;
-  uint64_t covered_transitions = 0;
-  uint64_t total_transitions = 0;
-  uint64_t excluded_transitions = 0;
-  double transition_pct = 0.0;
+  SignalId signal = SignalId::Invalid();      ///< Runtime signal ID of the state register.
+  std::string full_path;                      ///< Full hierarchical path of the state register.
+  std::string scope;                          ///< Enclosing instance scope path.
+  std::string module_name;                    ///< Enclosing module definition name.
+  std::vector<FsmStateCov> states;            ///< Per-state hit records.
+  std::vector<FsmTransitionCov> transitions;  ///< Per-transition arc hit records.
+  uint64_t covered_states = 0;                ///< Count of covered non-excluded states.
+  uint64_t total_states = 0;                  ///< Total non-excluded states.
+  uint64_t excluded_states = 0;               ///< Count of excluded states.
+  double state_pct = 0.0;                     ///< State coverage percentage in `[0.0, 100.0]`.
+  uint64_t covered_transitions = 0;           ///< Count of covered non-excluded transition arcs.
+  uint64_t total_transitions = 0;             ///< Total non-excluded transition arcs.
+  uint64_t excluded_transitions = 0;          ///< Count of excluded transition arcs.
+  double transition_pct = 0.0;                ///< Transition coverage percentage in `[0.0, 100.0]`.
 };
 
-/// Per-module union-aggregated code coverage summary across all instances of `module_name`.
+/// @brief Per-module union-aggregated code coverage summary across all instances of `module_name`.
 struct ModuleCodeCovSummary {
-  std::string module_name;
-  uint32_t instance_count = 0;
-  CodeCovMetricSummary line_summary;
-  CodeCovMetricSummary branch_summary;
-  CodeCovMetricSummary condition_summary;
-  CodeCovMetricSummary mcdc_summary;
-  CodeCovMetricSummary toggle_summary;
-  CodeCovMetricSummary fsm_state_summary;
-  CodeCovMetricSummary fsm_transition_summary;
-  double overall_pct = 0.0;
+  std::string module_name;                      ///< Module definition name.
+  uint32_t instance_count = 0;                  ///< Number of elaborated instances aggregated.
+  CodeCovMetricSummary line_summary;            ///< Union-aggregated line coverage summary.
+  CodeCovMetricSummary branch_summary;          ///< Union-aggregated branch coverage summary.
+  CodeCovMetricSummary condition_summary;       ///< Union-aggregated condition coverage summary.
+  CodeCovMetricSummary mcdc_summary;            ///< Union-aggregated MC/DC coverage summary.
+  CodeCovMetricSummary toggle_summary;          ///< Union-aggregated toggle coverage summary.
+  CodeCovMetricSummary fsm_state_summary;       ///< Union-aggregated FSM state summary.
+  CodeCovMetricSummary fsm_transition_summary;  ///< Union-aggregated FSM transition summary.
+  double overall_pct = 0.0;                     ///< Combined unweighted metric average percentage.
 };
 
-/// Complete RTL code coverage report across Line, Branch, Condition, MC/DC, Toggle, and FSM.
+/// @brief Complete RTL code coverage report across Line, Branch, Condition, MC/DC, Toggle, and FSM.
 struct CodeCoverageReport {
-  bool strict_2state_toggle = true;
-  CodeCovMetricSummary line_summary;
-  CodeCovMetricSummary branch_summary;
-  CodeCovMetricSummary condition_summary;
-  CodeCovMetricSummary mcdc_summary;
-  CodeCovMetricSummary toggle_summary;
-  CodeCovMetricSummary fsm_state_summary;
-  CodeCovMetricSummary fsm_transition_summary;
-  double overall_pct = 0.0;
+  bool strict_2state_toggle = true;             ///< Toggle mode active when report was computed.
+  CodeCovMetricSummary line_summary;            ///< Design-wide line coverage summary.
+  CodeCovMetricSummary branch_summary;          ///< Design-wide branch coverage summary.
+  CodeCovMetricSummary condition_summary;       ///< Design-wide condition coverage summary.
+  CodeCovMetricSummary mcdc_summary;            ///< Design-wide MC/DC coverage summary.
+  CodeCovMetricSummary toggle_summary;          ///< Design-wide toggle coverage summary.
+  CodeCovMetricSummary fsm_state_summary;       ///< Design-wide FSM state coverage summary.
+  CodeCovMetricSummary fsm_transition_summary;  ///< Design-wide FSM transition coverage summary.
+  double overall_pct = 0.0;                     ///< Design-wide combined coverage percentage.
 
-  std::vector<LineCovItem> lines;
-  std::vector<BranchCovItem> branches;
-  std::vector<ConditionCovItem> conditions;
-  std::vector<ToggleSignalCov> toggles;
-  std::vector<FsmCovItem> fsms;
-  std::vector<ModuleCodeCovSummary> modules;
+  std::vector<LineCovItem> lines;             ///< Per-instance executable line records.
+  std::vector<BranchCovItem> branches;        ///< Per-instance branch decision records.
+  std::vector<ConditionCovItem> conditions;   ///< Per-instance condition and MC/DC records.
+  std::vector<ToggleSignalCov> toggles;       ///< Per-signal toggle records.
+  std::vector<FsmCovItem> fsms;               ///< Auto-detected FSM records.
+  std::vector<ModuleCodeCovSummary> modules;  ///< Per-module union-aggregated rollups.
 
-  // A waveform or standalone collector cannot establish the originating run's end time.
+  /// @brief Optional originating simulation run context (omitted when unavailable, e.g. from
+  ///        standalone or waveform-only collectors).
   struct RunContext {
-    uint64_t ticks;
-    int32_t precision_exp;
-    std::string root_module;
+    uint64_t ticks;           ///< Final simulation time in simulator precision ticks.
+    int32_t precision_exp;    ///< Base-10 time precision exponent (e.g., `-9` for 1 ns).
+    std::string root_module;  ///< Top-level elaborated root module name.
   };
-  std::optional<RunContext> run;
+
+  std::optional<RunContext> run;  ///< Originating simulation run metadata, if known.
+
+  /// @brief Populates `run` from @p design and the final simulation timestamp @p ticks.
+  /// @param design Elaborated simulation design providing precision and root module metadata.
+  /// @param ticks Final simulation timestamp in simulator precision ticks.
   void SetRunContext(const ir::SimDesign& design, uint64_t ticks);
 };
 
-/// Runtime descriptor for one atomic condition inside a tracked decision expression.
+/// @brief Runtime descriptor for one atomic condition inside a tracked decision expression.
 struct ConditionAtomRef {
-  const ir::IrExpr* expr = nullptr;
-  bool is_pure = true;
+  const ir::IrExpr* expr = nullptr;  ///< Non-owning pointer to the atomic IR expression node.
+  bool is_pure = true;               ///< True if evaluating `expr` has no side effects.
 };
 
-/// Recomputes Condition coverage, MC/DC independence pairs, per-module rollups, and all
-/// top-level summaries on `report` (used by `BuildReport()`, UCIS merge, and exclusion waivers).
+/// @brief Recomputes Condition coverage, MC/DC independence pairs, per-module rollups, and all
+///        top-level summaries on @p report.
+///
+/// Used by `CodeCoverageCollector::BuildReport()`, UCIS merging, and exclusion waiver application.
+/// @param report Code coverage report to recompute in place.
 void RecomputeCodeCoverageSummaries(CodeCoverageReport& report);
 
-/// Evaluates MC/DC independence pairs on `item.eval_rows` and updates `item.atoms` / percentages.
+/// @brief Evaluates MC/DC independence pairs on `item.eval_rows` and updates `item.atoms` and
+///        condition/MC-DC summary percentages.
+/// @param item Condition coverage item to update in place.
 void ComputeMcdcCoverage(ConditionCovItem& item);
 
-/// Thread-safe RTL code coverage collector attached to `sim::Kernel`.
+/// @brief Thread-safe RTL code coverage collector attached to `sim::Kernel`.
 class CodeCoverageCollector {
  public:
+  /// @brief Maximum number of atomic boolean conditions tracked per decision for MC/DC.
   static constexpr uint32_t kMaxMcdcAtoms = 12u;
+  /// @brief Number of lock-free open-addressed slots per decision for truth-table rows.
   static constexpr size_t kCondRowTableSlots = 64u;
 
+  /// @brief Default constructor creating an unattached collector.
   CodeCoverageCollector() = default;
+
+  /// @brief Constructs a collector and immediately attaches it to @p design.
+  /// @param design Immutable elaborated simulation design to instrument.
+  /// @param options Collector configuration options.
   explicit CodeCoverageCollector(const ir::SimDesign& design, CodeCoverageOptions options = {});
 
+  /// @brief Deleted copy constructor (owns non-copyable atomic counter storage).
   CodeCoverageCollector(const CodeCoverageCollector&) = delete;
+
+  /// @brief Deleted copy assignment operator.
   CodeCoverageCollector& operator=(const CodeCoverageCollector&) = delete;
 
-  /// Analyzes `design` and initializes the static coverable item tables.
+  /// @brief Analyzes @p design and initializes the static coverable item tables.
+  /// @param design Immutable elaborated simulation design to instrument.
+  /// @param options Collector configuration options.
   void Attach(const ir::SimDesign& design, CodeCoverageOptions options = {});
 
-  /// Resets all runtime hit counters back to zero while keeping static metadata.
+  /// @brief Resets all runtime hit counters back to zero while keeping static metadata.
   void Reset() noexcept;
 
-  /// Captures initial known FSM states at time 0 after elaboration.
+  /// @brief Captures initial known FSM states at time 0 after elaboration.
+  /// @param state Initial elaborated simulation state buffer.
   void RecordInitialState(const StateBuffer& state) noexcept;
 
-  /// Records a hit on executable statement source location `loc` attributed to `scope`.
+  /// @brief Records a hit on executable statement source location @p loc attributed to @p scope.
+  /// @param scope Instance scope executing the statement.
+  /// @param loc Source file/line location of the statement.
   void RecordLineHit(ScopeId scope, SourceLoc loc) noexcept;
 
-  /// Backward-compatible line hit overload (credits first matching `(file, line)` site).
+  /// @brief Backward-compatible line hit overload crediting the first matching `(file, line)` site.
+  /// @param loc Source file/line location of the statement.
   void RecordLineHit(SourceLoc loc) noexcept;
 
-  /// Records a hit on branch site `ir_node` (`IrStmt*` or `IrExpr*`) arm `arm_index`.
+  /// @brief Records a hit on branch site @p ir_node (`IrStmt*` or `IrExpr*`) arm @p arm_index.
+  /// @param ir_node Pointer to the instrumented IR statement or expression node.
+  /// @param arm_index Zero-based branch arm index taken at runtime.
   void RecordBranchHit(const void* ir_node, uint32_t arm_index) noexcept;
 
-  /// Returns the registered atomic sub-expressions for a decision `cond_expr`, or empty span.
+  /// @brief Returns the registered atomic sub-expressions for a decision @p cond_expr.
+  /// @param cond_expr Pointer to the decision IR expression node.
+  /// @return Span of registered `ConditionAtomRef` descriptors, or an empty span if untracked.
   [[nodiscard]] std::span<const ConditionAtomRef> GetConditionAtoms(
       const ir::IrExpr* cond_expr) const noexcept;
 
-  /// Records one truth-table observation `(bits, mask) -> decision` for decision `cond_expr`.
+  /// @brief Records one truth-table observation `(bits, mask) -> decision` for @p cond_expr.
+  /// @param cond_expr Pointer to the decision IR expression node.
+  /// @param bits Bitmask of evaluated boolean truth values for each atom.
+  /// @param mask Bitmask indicating which atoms were known/evaluated (not X/Z/short-circuited).
+  /// @param decision Boolean outcome of the enclosing decision expression.
   void RecordConditionEval(const ir::IrExpr* cond_expr, uint32_t bits, uint32_t mask,
                            bool decision) noexcept;
 
-  /// Records 4-state toggle transitions and FSM state/transition hits for `sig`.
+  /// @brief Records 4-state toggle transitions and FSM state/transition hits for @p sig.
+  /// @param sig Signal identifier whose value changed.
+  /// @param old_val Previous 4-state value of @p sig.
+  /// @param new_val New 4-state value of @p sig.
   void RecordSignalChange(SignalId sig, const Logic4& old_val, const Logic4& new_val) noexcept;
 
-  /// Builds a deterministic, sorted `CodeCoverageReport`.
+  /// @brief Builds a deterministic, sorted `CodeCoverageReport` from current counters.
+  /// @return Populated `CodeCoverageReport`.
   [[nodiscard]] CodeCoverageReport BuildReport() const;
 
+  /// @brief Returns the active collector configuration options.
+  /// @return Const reference to `CodeCoverageOptions`.
   [[nodiscard]] const CodeCoverageOptions& Options() const noexcept { return options_; }
 
  private:
@@ -456,18 +488,29 @@ class CodeCoverageCollector {
   std::vector<int32_t> fsm_idx_by_sig_;
 };
 
-/// Renders a clean human-readable RTL code coverage summary table + uncovered holes.
+/// @brief Renders a human-readable RTL code coverage summary table and uncovered holes.
+/// @param report Code coverage report to format.
+/// @return Formatted multi-line summary text.
 [[nodiscard]] std::string FormatCodeCoverageSummaryText(const CodeCoverageReport& report);
 
-/// Renders a deterministic structured JSON report (`svpp.code_cov/1`) for Studio & tooling.
+/// @brief Renders a deterministic structured JSON report (`svpp.code_cov/1`) for UI and tooling.
+/// @param report Code coverage report to serialize.
+/// @return JSON-encoded coverage report string.
 [[nodiscard]] std::string FormatCodeCoverageJson(const CodeCoverageReport& report);
 
-/// Renders the UCIS XML `<statementCoverage>`/`<branchCoverage>`/`<conditionCoverage>`/
-/// `<toggleCoverage>`/`<fsmCoverage>` fragment for embedding inside a Unified UCIS XML document.
+/// @brief Renders the UCIS XML `<statementCoverage>`, `<branchCoverage>`, `<conditionCoverage>`,
+///        `<toggleCoverage>`, and `<fsmCoverage>` fragment for embedding in a unified UCIS file.
+/// @param report Code coverage report to serialize.
+/// @return XML fragment string.
 [[nodiscard]] std::string FormatCodeCoverageUcisFragment(const CodeCoverageReport& report);
 
-/// Writes a standalone or unified UCIS 1.0 XML file merging `code_report` with optional
-/// functional `func_report` (works in both Full and Sim-Only builds).
+/// @brief Writes a standalone or unified UCIS 1.0 XML file merging @p code_report with an
+///        optional functional @p func_report.
+/// @param code_report RTL code coverage report to write.
+/// @param path Destination filesystem path for the UCIS XML file.
+/// @param func_report Optional IEEE 1800 §19 functional coverage report to merge alongside code
+///                    coverage (may be `nullptr`).
+/// @return `OkStatus()` on success, or an I/O error status.
 [[nodiscard]] Status WriteCodeCoverageUcisXml(const CodeCoverageReport& code_report,
                                               std::string_view path,
                                               const CoverageReport* func_report = nullptr);

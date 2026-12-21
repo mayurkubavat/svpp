@@ -3,6 +3,10 @@
 //     Introspection, Driver/Load Connectivity, Dump Control & Transactions
 // =============================================================================
 
+/// @file kernel_profiler_debug.cpp
+/// @brief Low-overhead process/constraint/class-allocation profiler and hung-process/fanout
+/// introspection.
+
 #include <fmt/format.h>
 #include <yyjson.h>
 

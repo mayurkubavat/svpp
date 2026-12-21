@@ -1,10 +1,25 @@
+// =============================================================================
+// kernel_internal.hpp — Private `Kernel::Impl` Coordinator Header
+// =============================================================================
+
+/// @file kernel_internal.hpp
+/// @brief Private `svpp::sim::Kernel::Impl` definition shared across all
+///        `libs/svpp_sim/src/` translation units.
+///
+/// Subsystem runtime state is factored into focused internal headers and
+/// composed cleanly onto `Kernel::Impl`:
+/// - `kernel_ops_internal.hpp` — 4-state bitwise helpers & `SimWriteLog`
+/// - `kernel_sva_state.hpp` — IEEE 1800 §16 SVA monitors, attempts & history
+/// - `kernel_xprop_state.hpp` — X-propagation telemetry & overlay pointer
+/// - `kernel_clocking_state.hpp` — IEEE 1800 §14 clocking sampling & drives
+/// - `kernel_file_io_state.hpp` — IEEE 1800 §21 MCD/FD descriptors & `$timeformat`
+/// - `kernel_profiler_state.hpp` — process/constraint profiler & `$dumpvars` rules
+
 #pragma once
 
-#include <array>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <map>
 #include <memory>
 #include <optional>
@@ -14,164 +29,24 @@
 #include <utility>
 #include <vector>
 
+#include "kernel_clocking_state.hpp"
+#include "kernel_file_io_state.hpp"
+#include "kernel_ops_internal.hpp"
+#include "kernel_profiler_state.hpp"
+#include "kernel_sva_state.hpp"
+#include "kernel_xprop_state.hpp"
 #include "svpp/sim/kernel.hpp"
 #include "svpp/sim/vcd.hpp"
 
 namespace svpp::sim {
 
-namespace detail {
-
-Bit4 InvertBit4(Bit4 b) noexcept;
-Bit4 EvalTriBufBit(Bit4 d, Bit4 en, bool invert_data, bool invert_en) noexcept;
-Logic4 FillBits(uint32_t width, Bit4 bit, bool is_signed = false);
-Logic4 Bit1(Bit4 b);
-Logic4 Bool1(bool v);
-std::optional<int> CompareLogic4(const Logic4& a, const Logic4& b, bool as_signed);
-Logic4 EvalLogicalEq(const Logic4& a, const Logic4& b, bool negate);
-Logic4 EvalCaseEq(const Logic4& a, const Logic4& b, bool negate);
-Logic4 EvalCaseZEq(const Logic4& a, const Logic4& b);
-Logic4 EvalCaseXEq(const Logic4& a, const Logic4& b);
-Logic4 EvalWildEq(const Logic4& a, const Logic4& b, bool negate);
-Logic4 EvalShift(const Logic4& lhs, const Logic4& rhs, ir::IrBinaryOp op);
-Logic4 EvalUnary(ir::IrUnaryOp op, const Logic4& v);
-Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b);
-Logic4 ExtractSlice(const Logic4& base, int64_t lsb, uint32_t width, bool result_signed);
-Logic4 ApplySliceWrite(const Logic4& current, const Logic4& rhs, int64_t lsb, uint32_t width);
-std::string FormatBinary(const Logic4& v, bool trim_zeros);
-std::string FormatHex(const Logic4& v, bool trim_zeros);
-std::string FormatDecimal(const Logic4& v, bool zero_width);
-bool MatchesEdge(ir::IrEdge edge, Bit4 old_lsb, Bit4 new_lsb) noexcept;
-bool IsAmbiguousEdge(ir::IrEdge edge, Bit4 old_lsb, Bit4 new_lsb) noexcept;
-Bit4 MergeTMergeBit(Bit4 a, Bit4 b) noexcept;
-Logic4 MergeTMergeLogic4(const Logic4& a, const Logic4& b);
-bool MatchesKnownBits(const Logic4& pat, int64_t val) noexcept;
-
-/// Cache-line-isolated write log for lock-free parallel wave evaluation.
-struct alignas(128) SimWriteLog {
-  struct DirectWrite {
-    ProcessId proc = ProcessId::Invalid();
-    SignalId sig = SignalId::Invalid();
-    std::optional<int64_t> slice_lsb;
-    uint32_t slice_width = 0;
-    Logic4 value;
-  };
-  struct NetDriverWrite {
-    ProcessId proc = ProcessId::Invalid();
-    NetId net = NetId::Invalid();
-    DriverId driver = DriverId::Invalid();
-    Logic4 value;
-  };
-  struct ArrayWrite {
-    ProcessId proc = ProcessId::Invalid();
-    ArrayId arr = ArrayId::Invalid();
-    uint32_t linear_idx = 0;
-    std::optional<int64_t> slice_lsb;
-    uint32_t slice_width = 0;
-    Logic4 value;
-  };
-  struct NbaSigEntry {
-    ProcessId proc = ProcessId::Invalid();
-    SignalId sig = SignalId::Invalid();
-    std::optional<int64_t> slice_lsb;
-    uint32_t slice_width = 0;
-    Logic4 value;
-  };
-  struct NbaArrEntry {
-    ProcessId proc = ProcessId::Invalid();
-    ArrayId arr = ArrayId::Invalid();
-    uint32_t linear_idx = 0;
-    std::optional<int64_t> slice_lsb;
-    uint32_t slice_width = 0;
-    Logic4 value;
-  };
-  struct StagedBranch {
-    ProcessId proc = ProcessId::Invalid();
-    BranchDecision decision;
-  };
-  struct StagedCovLine {
-    ScopeId scope = ScopeId::Invalid();
-    SourceLoc loc = SourceLoc::Unknown();
-  };
-  struct StagedCovBranch {
-    const void* ir_node = nullptr;
-    uint32_t arm_index = 0;
-  };
-  struct StagedCovCond {
-    const ir::IrExpr* expr = nullptr;
-    uint32_t bits = 0;
-    uint32_t mask = 0;
-    bool decision = false;
-  };
-  std::vector<DirectWrite> direct_writes;
-  std::vector<NetDriverWrite> net_writes;
-  std::vector<ArrayWrite> array_writes;
-  std::vector<NbaSigEntry> nba_sig_writes;
-  std::vector<NbaArrEntry> nba_arr_writes;
-  std::vector<StagedBranch> branch_decisions;
-  std::vector<StagedCovLine> cov_line_hits;
-  std::vector<StagedCovBranch> cov_branch_hits;
-  std::vector<StagedCovCond> cov_cond_hits;
-  uint64_t xprop_merges = 0;
-  uint64_t fastpath_evals = 0;
-  std::optional<std::pair<ProcessId, Error>> worker_error;
-
-  void Clear() noexcept {
-    direct_writes.clear();
-    net_writes.clear();
-    array_writes.clear();
-    nba_sig_writes.clear();
-    nba_arr_writes.clear();
-    branch_decisions.clear();
-    cov_line_hits.clear();
-    cov_branch_hits.clear();
-    cov_cond_hits.clear();
-    xprop_merges = 0;
-    fastpath_evals = 0;
-    worker_error.reset();
-  }
-};
-
-class ParallelWavePool;
-struct ParallelWavePoolDeleter {
-  void operator()(ParallelWavePool* p) const noexcept;
-};
-using ParallelWavePoolPtr = std::unique_ptr<ParallelWavePool, ParallelWavePoolDeleter>;
-
-struct SvaSeqRuntimeState;
-struct SvaSeqStateDeleter {
-  void operator()(SvaSeqRuntimeState* p) const noexcept;
-};
-using SvaSeqRuntimePtr = std::unique_ptr<SvaSeqRuntimeState, SvaSeqStateDeleter>;
-
-struct SvaSeqStepResult {
-  std::vector<std::vector<Logic4>> matches;
-  bool alive = false;
-};
-
-struct SvaPropRuntimeState;
-struct SvaPropStateDeleter {
-  void operator()(SvaPropRuntimeState* p) const noexcept;
-};
-using SvaPropRuntimePtr = std::unique_ptr<SvaPropRuntimeState, SvaPropStateDeleter>;
-
-struct SvaMultiClkAttempt;
-struct SvaMultiClkAttemptDeleter {
-  void operator()(SvaMultiClkAttempt* p) const noexcept;
-};
-using SvaMultiClkAttemptPtr = std::unique_ptr<SvaMultiClkAttempt, SvaMultiClkAttemptDeleter>;
-
-struct GatedPastSite {
-  const ir::SysFuncIrExpr* node = nullptr;
-  uint64_t clock_key = 0;
-  size_t max_depth = 64u;
-  std::deque<Logic4> values;
-};
-
-}  // namespace detail
-
 class GateSwitchEngine;
 
-struct Kernel::Impl {
+struct Kernel::Impl : detail::SvaRuntimeState,
+                      detail::XPropRuntimeState,
+                      detail::ClockingRuntimeState,
+                      detail::FileIoRuntimeState,
+                      detail::ProfilerRuntimeState {
   Impl();
   ~Impl();
 
@@ -202,7 +77,7 @@ struct Kernel::Impl {
     std::shared_ptr<const uint8_t> queue_token;
   };
 
-  // Procedural execution stack frame (supports arbitrary suspension inside tasks & loops).
+  /// Procedural execution stack frame (supports arbitrary suspension inside tasks & loops).
   struct ExecFrame {
     enum class Kind : uint8_t {
       kStmt,
@@ -307,14 +182,6 @@ struct Kernel::Impl {
     ScopeId owner_scope = ScopeId::Invalid();
   };
 
-  struct TimeFormatState {
-    bool configured = false;
-    int32_t units_exp = -9;
-    uint32_t prec_digits = 0;
-    std::string suffix;
-    uint32_t min_width = 20;
-  };
-
   struct TimeSlot {
     std::vector<ProcessId> wake_procs;
     std::vector<std::pair<uint32_t, bool>>
@@ -371,7 +238,6 @@ struct Kernel::Impl {
   std::vector<DeferredAssertEntry> final_deferred_asserts;
   std::vector<StrobeEntry> strobe_queue;
   std::vector<FileStrobeEntry> file_strobe_queue;
-  TimeFormatState time_format;
   ActiveMonitor active_monitor;
   std::vector<bool> program_scope_exited;
   std::vector<ScopeId> all_program_scopes;
@@ -393,95 +259,8 @@ struct Kernel::Impl {
   std::vector<std::vector<ProcessId>> parallel_per_part;
   detail::ParallelWavePoolPtr wave_pool;
 
-  // IEEE 1800-2023 §16 Concurrent & Immediate SVA Runtime State
-  struct SvaNfaState {
-    bool in_consequent = false;
-    uint32_t step_idx = 0;
-    uint32_t wait_min = 0;  ///< Remaining minimum cycles before evaluating `step_idx`.
-    uint32_t wait_max = 0;  ///< Remaining maximum cycles before `step_idx` expires.
-  };
-
-  struct SvaAttempt {
-    uint32_t start_cycle = 0;
-    uint64_t start_time = 0;
-    bool ante_ever_matched = false;
-    std::vector<SvaNfaState> frontier;
-  };
-
-  struct SvaControlState {
-    bool locked = false;
-    bool enabled = true;
-    bool pass_nonvacuous_enabled = true;
-    bool pass_vacuous_enabled = true;
-    bool fail_enabled = true;
-  };
-
-  struct SvaPropAttempt {
-    uint32_t start_cycle = 0;
-    uint64_t start_time = 0;
-    ProcessId expect_waiter = ProcessId::Invalid();
-    const ir::IrStmt* expect_stmt = nullptr;
-    std::optional<uint64_t> skip_tick_time;
-    detail::SvaPropRuntimePtr root;
-  };
-
-  struct SvaMonitorState {
-    SvaMonitorState() = default;
-    SvaMonitorState(const SvaMonitorState&) = delete;
-    SvaMonitorState& operator=(const SvaMonitorState&) = delete;
-    SvaMonitorState(SvaMonitorState&&) = default;
-    SvaMonitorState& operator=(SvaMonitorState&&) = default;
-
-    uint32_t cycle = 0;
-    SvaControlState ctl;
-    std::deque<StateBuffer>
-        history;  ///< Preponed state snapshots at prior clock ticks (back=prev).
-    std::vector<SvaAttempt> attempts;
-    std::vector<SvaPropAttempt> prop_attempts;
-    std::vector<detail::SvaMultiClkAttemptPtr> multiclk_attempts;
-    std::vector<detail::SvaSeqRuntimePtr> event_attempts;
-    std::vector<ProcessId> event_waiters;
-    std::optional<uint64_t> last_event_match_time;
-  };
-
-  std::vector<SvaMonitorState> sva_monitors;
-  std::unordered_map<uint64_t, SvaControlState> imm_assert_ctl;
-  std::unordered_map<std::string, SvaControlState> imm_assert_label_ctl;
-  std::unordered_map<std::string, size_t> assertion_stats_index;
-  std::vector<AssertionStats> assertion_stats;
-  std::vector<std::vector<uint32_t>> sva_by_clock;
-  std::vector<std::vector<uint32_t>> sva_by_async_abort;
-  std::vector<uint32_t> pending_sva_ticks;
-  std::vector<ir::SvaClockEvent> fired_sva_clocks;
-  struct QueuedSvaMatchCall {
-    const ir::IrStmt* stmt = nullptr;
-    std::vector<Logic4> locals;
-  };
-  std::vector<QueuedSvaMatchCall> pending_sva_match_calls;
-  const std::deque<StateBuffer>* active_sva_history_ = nullptr;
-  std::unordered_map<uint64_t, std::deque<StateBuffer>> clock_sva_history;
-  size_t sva_history_limit_ = 64u;
-  std::vector<detail::GatedPastSite> gated_past_sites;
-  std::unordered_map<uint64_t, std::vector<size_t>> gated_past_by_clock;
-  std::unordered_map<const ir::SysFuncIrExpr*, size_t> gated_past_by_node;
-  std::vector<std::vector<ir::IrEdge>> tracked_sample_clocks;
-  std::vector<uint64_t> pending_sample_clock_ticks;
-  uint64_t assertions_passed = 0;
-  uint64_t assertions_failed = 0;
-  uint64_t assertions_vacuous = 0;
-  uint64_t assertions_covered = 0;
-  uint64_t assertions_disabled = 0;
-  uint64_t assertions_killed = 0;
   uint64_t error_count = 0;
   uint64_t fatal_count = 0;
-  uint64_t xprop_merges = 0;
-  uint64_t xprop_2state_losses = 0;
-  std::vector<uint8_t> proc_xprop_enabled;
-  std::vector<uint8_t> xprop_warned_2state_sigs;
-  std::vector<uint8_t> xprop_warned_2state_arrs;
-  struct XPropOverlay;
-  XPropOverlay* xprop_overlay_ = nullptr;
-  std::vector<AssertionEvent> assertion_events;
   std::vector<IllegalBinHit> illegal_bin_hits;
   std::vector<PowerDomainEvent> power_events;
   std::vector<PstTransitionEvent> pst_transitions;
@@ -499,6 +278,8 @@ struct Kernel::Impl {
   bool finalized = false;
   bool finished = false;
   bool time_slot_settled = false;
+  bool preponed_captured = false;
+  bool pre_timestep_ran_at_now = false;
   bool stop_requested = false;
   bool stopped_externally = false;
   uint64_t delta_count = 0;
@@ -521,46 +302,12 @@ struct Kernel::Impl {
     uint64_t max_deltas = 0;
   };
 
-  // Local string pool, file I/O descriptors, and positive clocking input-skew history.
+  // Subprogram local-slot context pointers during active synchronous calls.
   const std::vector<ir::LocalSlotMeta>* current_local_metas_ = nullptr;
   const std::vector<Logic4>* current_locals_base_ = nullptr;
   std::vector<uint32_t>* current_shared_cells_ = nullptr;
   std::string_view current_subprogram_full_path_;
   std::optional<uint32_t> current_subprogram_id_;
-  std::unordered_map<uint64_t, std::string> local_string_pool;
-  uint64_t next_local_str_id = 1;
-  struct OpenFile {
-    std::fstream stream;
-    std::string mode;
-    bool readable = false;
-    bool writable = false;
-    int32_t last_error = 0;
-    std::string last_error_msg;
-    std::optional<unsigned char> pushed;
-  };
-  std::array<std::unique_ptr<OpenFile>, 31> mcd_channels;  ///< MCD bits 1..30 (bit 0 = stdout).
-  std::unordered_map<uint32_t, std::unique_ptr<OpenFile>> open_files;  ///< Bit-31 FDs.
-  uint32_t next_fd_id = 3;  ///< 0=stdin, 1=stdout, 2=stderr reserved per IEEE §21.3.1.
-  std::filesystem::path active_work_dir;
-  bool track_clocking_history = false;
-  std::vector<std::vector<std::pair<uint64_t, Logic4>>> sig_history;
-
-  // IEEE 1800-2023 §14 Clocking Block Runtime State (`clocking_runtime.cpp`).
-  struct PendingCycleDrive {
-    SignalId clk_sig = SignalId::Invalid();
-    ir::IrEdge clk_edge = ir::IrEdge::kPosedge;
-    uint64_t remaining_cycles = 0;
-    SignalId target_sig = SignalId::Invalid();
-    uint64_t output_skew = 0;
-    Logic4 value = Logic4::Zero(1);
-    ProcessId driver = ProcessId::Invalid();
-  };
-  std::vector<std::vector<uint32_t>> clockings_by_signal;
-  std::vector<std::unordered_map<std::string, Logic4>> clocking_sampled_values;
-  std::vector<bool> clocking_has_sampled;
-  std::vector<uint64_t> clocking_last_event_time;
-  std::vector<uint32_t> pending_clocking_zero_samples;
-  std::vector<PendingCycleDrive> pending_cycle_drives;
 
   struct EvalVal {
     bool is_string = false;
@@ -603,6 +350,7 @@ struct Kernel::Impl {
   std::vector<std::vector<SignalId>> force_fanout;
   bool in_force_reeval_ = false;
 
+  // Clocking runtime (`clocking_runtime.cpp`)
   void RecordClockingHistory(uint64_t t, const StateBuffer& st);
   void InitClockingRuntime(const ir::SimDesign& design);
   void ResetClockingRuntimeOnRestore();
@@ -629,6 +377,9 @@ struct Kernel::Impl {
   bool RegisterDynamicClockingWaiter(const ir::SimDesign& design, const StateBuffer& state,
                                      ProcessId pid, const ir::DynamicSensitivity& dev,
                                      const std::vector<Logic4>& locals, uint64_t now);
+
+  // String pool, timescale formatting, and file I/O (`kernel_timescale_fmt.cpp`,
+  // `kernel_file_io*.cpp`, `kernel_scan.cpp`)
   uint64_t InternLocalString(std::string_view sv);
   std::string LookupLocalString(uint64_t id) const;
   [[nodiscard]] ScopeId ActiveScopeId(const ir::SimDesign& design) const noexcept;
@@ -676,12 +427,17 @@ struct Kernel::Impl {
                           const ir::IrLvalue& dest_lv, const Logic4& src_bits,
                           std::optional<std::string_view> src_str, std::vector<Logic4>& target_locs,
                           uint64_t now, ProcessId driver);
+
+  // Expression evaluation (`kernel_expr*.cpp`, `kernel_types_ext*.cpp`, `kernel_expr_4state.cpp`)
   static double EvalValAsDouble(const EvalVal& v) noexcept;
   EvalVal EvalExpr(const ir::SimDesign& design, const StateBuffer& state, const ir::IrExpr& expr,
                    const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth,
                    std::optional<uint32_t> ctx_width = std::nullopt,
                    std::optional<bool> ctx_signed = std::nullopt);
-  // IEEE 1800 §7.12/§10.6/§11.4.14/§11.6/§11.8/§13.5.2 runtime (`kernel_types_ext.cpp`).
+  EvalVal EvalSysFuncExpr(const ir::SimDesign& design, const StateBuffer& state,
+                          const ir::SysFuncIrExpr& node, const std::vector<Logic4>& locals,
+                          uint64_t now, uint32_t rec_depth);
+
   struct ExprTypeInfo {
     uint32_t width = 32;
     bool is_signed = false;
@@ -704,8 +460,6 @@ struct Kernel::Impl {
   EvalVal EvalCollectionLit(const ir::SimDesign& design, const StateBuffer& state,
                             const ir::CollectionLitIrExpr& clit, const std::vector<Logic4>& locals,
                             uint64_t now, uint32_t rec_depth);
-  // IEEE 1800 §11.4.13 / §12.5 4-state `inside` & `case`/`casez`/`casex`
-  // (`kernel_expr_4state.cpp`).
   struct CaseSelectResult {
     EvalVal selector_val;
     bool matched = false;
@@ -733,7 +487,6 @@ struct Kernel::Impl {
                        const std::optional<ir::BitSliceTarget>& slice, const Logic4& rhs,
                        std::optional<std::string_view> rhs_str, const std::vector<Logic4>& locals,
                        uint64_t now, ProcessId driver);
-  // Queue ref indices are evaluated once, by BuildRefBindings at call entry.
   static bool NeedsArgumentValue(ir::ArgDir dir, const ir::IrExpr& actual) {
     const auto* read = std::get_if<ir::HvlIndexReadIrExpr>(&actual.node);
     return dir != ir::ArgDir::kOutput &&
@@ -764,6 +517,8 @@ struct Kernel::Impl {
                                                const std::vector<ir::IrExprPtr>& idx_exprs,
                                                const std::vector<Logic4>& locals, uint64_t now,
                                                uint32_t rec_depth);
+
+  // HVL & OOP runtime (`kernel_hvl*.cpp`, `hvl_builtins.cpp`, `kernel_crv_cov*.cpp`)
   EvalVal EvalHvlNew(const ir::SimDesign& design, const StateBuffer& state,
                      const ir::HvlNewIrExpr& ne, const std::vector<Logic4>& locals, uint64_t now,
                      uint32_t rec_depth);
@@ -787,7 +542,6 @@ struct Kernel::Impl {
   EvalVal EvalHvlMethodExpr(const ir::SimDesign& design, const StateBuffer& state,
                             const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals,
                             uint64_t now, uint32_t rec_depth);
-  // Modular HVL built-in methods (`hvl_builtins.cpp`: string §6.16, assoc §7.9, queue §7.10).
   Logic4 AllocInitialLocalValue(const ir::LocalSlotMeta& m);
   bool InitObjectFields(const ir::SimDesign& design, const StateBuffer& state, ObjectId oid,
                         const ir::SimClassDef& cdef, const std::vector<Logic4>& locals,
@@ -840,6 +594,8 @@ struct Kernel::Impl {
   void ExecCrvModeStmt(const ir::SimDesign& design, const StateBuffer& state,
                        const ir::CrvModeIrStmt& ms, const std::vector<Logic4>& locals, uint64_t now,
                        uint32_t rec_depth);
+
+  // DPI-C & subprogram calls (`kernel_crv_cov*.cpp`, `dpi_export_runtime.cpp`, `kernel_stmt*.cpp`)
   EvalVal EvalDpiCall(const ir::SimDesign& design, const StateBuffer& state,
                       const ir::SimSubprogram& sub, const std::vector<ir::IrExprPtr>& args,
                       const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
@@ -887,6 +643,9 @@ struct Kernel::Impl {
   void WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs, std::vector<Logic4>& locals,
                       const ir::SimDesign& design, const StateBuffer& state, uint64_t now,
                       uint32_t rec_depth);
+
+  // Core scheduler & state commits (`kernel_scheduler*.cpp`, `kernel_state*.cpp`,
+  // `kernel_parallel.cpp`)
   void CommitSignalWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                          const Logic4& new_val, ProcessId driver);
   Status ApplyForce(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
@@ -895,6 +654,8 @@ struct Kernel::Impl {
                       ProcessId driver);
   void RequeueActiveFront(ProcessId pid);
   Result<RunResult> RunSlice(const RunSliceOpts& slice);
+  Status RunActiveRegionWave(const ir::SimDesign& design, StateBuffer& state, uint64_t now,
+                             const RunOptions& options);
   Status EnsureInitialized();
   Status RunFinalBlocksIfNeeded();
   void CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t linear_idx, const Logic4& val,
@@ -934,9 +695,13 @@ struct Kernel::Impl {
                                 uint64_t now);
   Status RunParallelFfWave(const ir::SimDesign& design, StateBuffer& state,
                            const std::vector<ProcessId>& ff_wave, uint64_t now);
-  void FlushParallelCoverageAndBranches(uint32_t active_logs);
+  void FlushParallelCoverageAndBranches(uint32_t active_logs, bool k_way_merge_branches = true);
+  void CommitDirectLogWrite(const ir::SimDesign& design, StateBuffer& state,
+                            const detail::SimWriteLog::DirectWrite& w);
   void CommitMergedCombLogs(const ir::SimDesign& design, StateBuffer& state, uint32_t active_logs);
   void EnsureWavePoolInitialized();
+
+  // System tasks & formatting (`kernel_systasks*.cpp`)
   std::string FormatDisplayArgs(const ir::SimDesign& design, const StateBuffer& state,
                                 const std::vector<ir::IrExprPtr>& args,
                                 const std::vector<Logic4>& locals, uint64_t now);
@@ -946,12 +711,14 @@ struct Kernel::Impl {
   Status ExecReadMem(const ir::SimDesign& design, StateBuffer& state, const ir::ReadMemIrStmt& rm,
                      const std::vector<Logic4>& locals, uint64_t now,
                      const std::filesystem::path& work_dir);
+
+  // Process / IPC / RNG runtime (`kernel_process_ipc.cpp`, `kernel_stmt*.cpp`,
+  // `kernel_hvl_stmt.cpp`)
   void DisableDescendants(ProcessId parent_id);
   void NotifyForkChildFinished(ProcessId child_id);
   void TriggerEventHandle(uint32_t handle, uint64_t now);
   void NotifyProcessFinished(ProcessId pid);
   void KillProcess(ProcessId target);
-  // IEEE 1800-2023 §9 & §15 process / IPC helpers (`kernel_process_ipc.cpp`).
   [[nodiscard]] const Logic4& ReadLocalSlot(uint32_t slot,
                                             const std::vector<Logic4>& locals) const noexcept;
   [[nodiscard]] Logic4& MutLocalSlot(uint32_t slot, std::vector<Logic4>& locals) noexcept;
@@ -1008,10 +775,25 @@ struct Kernel::Impl {
                                                                 ProcessId pid) const;
   Status RunProceduralProcess(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
                               uint64_t now, const std::filesystem::path& work_dir);
+  Status StepProceduralStmt(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                            const ir::IrStmt* cur_stmt, uint64_t now,
+                            const std::filesystem::path& work_dir, bool& suspended);
+
+  // SVA & region helpers (`kernel_sva*.cpp`, `kernel_regions*.cpp`)
+  struct McEvalCtx;
   void RecordAssertionEvent(AssertionEvent ev);
+  void ExecSvaActionStmtMut(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,
+                            uint64_t now, std::vector<Logic4>& locs,
+                            const std::string* sampled_display);
+  void ExecSvaMatchCallStmtMut(const ir::SimDesign& design, StateBuffer& state,
+                               const ir::IrStmt* stmt, std::vector<Logic4>& locs, uint64_t now);
   void ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,
                          uint64_t now, const std::vector<Logic4>* locals_override = nullptr,
                          const std::string* sampled_display = nullptr);
+  void ApplySvaMatchItems(const ir::SimDesign& design, const StateBuffer& st,
+                          const ir::SimConcurrentAssert& a,
+                          const std::vector<ir::SvaLocalAssignIr>& items, std::vector<Logic4>& locs,
+                          uint64_t now);
   static detail::SvaSeqRuntimePtr MakeSvaSeqState(const ir::SvaSeqNode* node,
                                                   std::vector<Logic4> locals);
   static detail::SvaPropRuntimePtr MakeSvaPropState(const ir::SvaPropNode* node,
@@ -1019,8 +801,20 @@ struct Kernel::Impl {
   detail::SvaSeqStepResult StepSvaSeq(const ir::SimDesign& design, const StateBuffer& st,
                                       const ir::SimConcurrentAssert& a,
                                       detail::SvaSeqRuntimeState& s, uint64_t now);
+  [[nodiscard]] detail::SvaPropEvalStatus StepSvaProp(const ir::SimDesign& design,
+                                                      const StateBuffer& st,
+                                                      const StateBuffer& live_st,
+                                                      const ir::SimConcurrentAssert& a,
+                                                      detail::SvaPropRuntimeState& p, uint64_t now);
+  [[nodiscard]] detail::SvaPropEvalStatus CheckPropAsyncAbort(const ir::SimDesign& design,
+                                                              const StateBuffer& live_state,
+                                                              detail::SvaPropRuntimeState& p,
+                                                              uint64_t now);
+  [[nodiscard]] bool DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonitorState& mon,
+                                        const SvaPropAttempt& att, detail::SvaPropEvalStatus status,
+                                        uint64_t now, bool is_async,
+                                        std::vector<QueuedSvaMatchCall>& queued_actions);
   void EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
-  void EvaluatePendingSvaTicksFull(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
   void EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuffer& state, uint32_t aid,
                                uint64_t now);
   void ExecSvaMatchCallStmt(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,
@@ -1070,8 +864,7 @@ struct Kernel::Impl {
                              const ir::HvlMethodCallIrStmt& node, std::vector<Logic4>& locals,
                              uint64_t now, uint32_t rec_depth);
 
-  // Runtime safety watchdogs, resource caps, and output flushing (`kernel_safety.cpp`).
-  // IEEE 1800-2023 §6.6.7 / §20.5 / §20.8 / §20.15 RNM runtime (`kernel_rnm.cpp`).
+  // RNM, condition coverage, safety watchdogs, GC, and checkpointing
   void CoerceAssignRhs(const ir::SimDesign& design, const ir::IrLvalue& lv, EvalVal& rhs) const;
   EvalVal EvalRnmSysFunc(const ir::SimDesign& design, const StateBuffer& state,
                          const ir::SysFuncIrExpr& node, const std::vector<Logic4>& locals,
@@ -1092,16 +885,12 @@ struct Kernel::Impl {
   [[nodiscard]] bool CheckHeapBudget(uint64_t extra_bytes, SourceLoc loc = SourceLoc::Unknown());
   void ReportHeapLimitIfExceeded(SourceLoc loc = SourceLoc::Unknown());
   void FlushAndCloseOutputs() noexcept;
-
-  // Automatic mark-and-sweep HVL heap garbage collection (`hvl_gc.cpp`).
   HvlGcStats CollectGarbageNow();
   void MaybeRunAutoGc();
-
-  // Extended checkpoint codec (`checkpoint_hvl.cpp`).
   void WriteExtendedCheckpointSection(void* writer_ptr, const void* stbl_ptr) const;
   [[nodiscard]] Status ReadExtendedCheckpointSection(void* reader_ptr, const void* stbl_ptr);
 
-  // IEEE 1800-2023 X-Optimism & X-Propagation Engine (`kernel_xprop.cpp`).
+  // X-Propagation engine (`kernel_xprop*.cpp`)
   void InitXPropRuntime(const ir::SimDesign& design);
   [[nodiscard]] bool IsXPropEnabled(ProcessId pid) const noexcept;
   [[nodiscard]] XPropMode ActiveXPropMode(ProcessId pid) const noexcept;
@@ -1158,7 +947,7 @@ struct Kernel::Impl {
                                    const std::vector<std::vector<Logic4>>& arm_locals,
                                    std::vector<Logic4>& target_locals, uint64_t now);
 
-  // IEEE 1800-2023 §29-§31 GLS Timing, UDP, SDF & Waiver Engine (`kernel_gls_timing.cpp`).
+  // GLS Timing, UDP, SDF & Waiver Engine (`kernel_gls_timing*.cpp`)
   std::unique_ptr<GlsTimingEngine> gls_timing;
   bool in_gls_commit_ = false;
   void InitGlsTiming(const ir::SimDesign& design);
@@ -1181,7 +970,7 @@ struct Kernel::Impl {
                        const ir::TimeSysTaskIrStmt& stmt, const std::vector<Logic4>& locals,
                        uint64_t now);
 
-  // IEEE 1800-2023 §6.6 / §10.11 / §28 Gate/Switch/Strength/Trireg/Alias Engine.
+  // Gate/Switch/Strength/Trireg/Alias Engine (`kernel_gate_switch*.cpp`)
   std::unique_ptr<GateSwitchEngine> gate_switch;
   bool in_gate_switch_commit_ = false;
   void InitGateSwitch(const ir::SimDesign& design);
@@ -1195,32 +984,8 @@ struct Kernel::Impl {
   void NotifyGateSwitchSignalChanged(StateBuffer& state, SignalId sig, uint64_t now);
   void FlushGateSwitchEventsAtTime(StateBuffer& state, uint64_t now);
 
-  // Waveform dump control (`$dumpfile`/`$dumpvars`/`$dumpoff`/`$dumpon`/`$dumplimit`/`$dumpflush`),
-  // transaction streams, hung-process introspection, and low-overhead profiler
-  // (`kernel_profiler_debug.cpp`).
-  struct ProcProfileCounter {
-    uint64_t call_count = 0;
-    uint64_t total_ns = 0;
-    uint64_t max_ns = 0;
-  };
-  struct ConstraintProfileCounter {
-    uint64_t call_count = 0;
-    uint64_t sat_count = 0;
-    uint64_t unsat_count = 0;
-    uint64_t total_ns = 0;
-    uint64_t max_ns = 0;
-  };
-  bool profiler_enabled = false;
-  std::optional<std::filesystem::path> profile_json_path;
-  std::vector<ProcProfileCounter> proc_profile;
-  std::unordered_map<std::string, ConstraintProfileCounter> constraint_profile;
-  std::vector<uint64_t> class_alloc_counts;
-  std::filesystem::path pending_dumpfile_path;
-  std::vector<VcdDumpRule> dump_rules;
-  uint64_t pending_dump_limit_bytes = 0;
-  bool dump_rules_configured = false;
-  uint64_t next_tr_id = 1;
-
+  // Profiler, dump control, and transaction streams (`kernel_profiler_debug.cpp`,
+  // `kernel_dump_tr.cpp`)
   void InitProfiler(const ir::SimDesign& design, const RunOptions& opts);
   void RecordProcessProfile(ProcessId pid, uint64_t elapsed_ns) noexcept;
   void RecordConstraintProfile(std::string_view class_name, bool sat, uint64_t elapsed_ns);

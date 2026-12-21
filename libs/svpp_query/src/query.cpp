@@ -1,10 +1,24 @@
+/// @file query.cpp
+/// @brief Implementation of `svpp::query` (`TraceIndex`, `RunWhatIf`, `ActionJournal`,
+///        `SyncUiFromEvidence`, and recovering `AnalyzeSourceOutline`).
+///
+/// Architectural invariants:
+///   - `TraceIndex::FindEdge` uses binary search (`std::upper_bound`) over sorted `WaveDb`
+///     transitions with strict `time > after_time` semantics and IEEE 1800 Table 9-2 edge rules.
+///   - `RunWhatIf` creates isolated baseline and mutated kernels so live sessions remain intact.
+///   - `BuildClassNode` and `AppendMemberChildren` share a single member-serialization helper.
+
 #include "svpp/query/query.hpp"
 
 #include <fmt/format.h>
 #include <yyjson.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
 
 #include "sv/sema/design_index.hpp"
 #include "sv/sema/type_format.hpp"
@@ -17,6 +31,9 @@ namespace svpp::query {
 namespace {
 
 Result<Logic4> ParseMutationValue(std::string_view lit, uint32_t width, bool is_signed) {
+  if (lit.empty()) {
+    return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "empty mutation value literal"));
+  }
   if (lit.find('\'') != std::string_view::npos) {
     auto parsed = Logic4::ParseSvLiteral(lit);
     if (!parsed.has_value()) {
@@ -25,10 +42,18 @@ Result<Logic4> ParseMutationValue(std::string_view lit, uint32_t width, bool is_
     }
     return parsed->Resize(width, is_signed);
   }
-  char* end = nullptr;
   const std::string s(lit);
+  char* end = nullptr;
+  errno = 0;
   const long long v = std::strtoll(s.c_str(), &end, 0);
-  if (end == s.c_str()) {
+  if (end == s.c_str() || errno == ERANGE) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, fmt::format("invalid literal value '{}'", lit)));
+  }
+  while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)) != 0) {
+    ++end;
+  }
+  if (*end != '\0') {
     return std::unexpected(
         Error::Make(ErrorCode::kInvalidOption, fmt::format("invalid literal value '{}'", lit)));
   }
@@ -48,19 +73,33 @@ std::optional<EdgeHit> TraceIndex::FindEdge(std::string_view signal_path, EdgeQu
     return std::nullopt;
   }
   const auto& tx = db_.Signals()[sid->Index()].transitions;
-  for (size_t i = 1; i < tx.size(); ++i) {
-    if (tx[i].time < after_time) {
-      continue;
-    }
-    const Bit4 prev = tx[i - 1].value.Bit(0);
-    const Bit4 cur = tx[i].value.Bit(0);
+  if (tx.size() < 2u) {
+    return std::nullopt;
+  }
+
+  // Binary search for the first transition with time > after_time (skipping index 0, which has no
+  // predecessor transition).
+  auto it =
+      std::upper_bound(tx.begin() + 1, tx.end(), after_time,
+                       [](uint64_t t, const wavedb::WaveTransition& w) { return t < w.time; });
+  const size_t start_idx = static_cast<size_t>(it - tx.begin());
+
+  for (size_t i = start_idx; i < tx.size(); ++i) {
     bool match = false;
-    if (kind == EdgeQueryKind::kPosedge) {
-      match = (prev != Bit4::kOne && cur == Bit4::kOne);
-    } else if (kind == EdgeQueryKind::kNegedge) {
-      match = (prev != Bit4::kZero && cur == Bit4::kZero);
+    if (kind == EdgeQueryKind::kAnyEdge) {
+      match = (tx[i - 1].value != tx[i].value);
     } else {
-      match = (prev != cur);
+      const Bit4 prev = tx[i - 1].value.Bit(0);
+      const Bit4 cur = tx[i].value.Bit(0);
+      if (kind == EdgeQueryKind::kPosedge) {
+        // IEEE 1800 Table 9-2: 0->1, 0->X, 0->Z, X->1, Z->1.
+        match = (prev == Bit4::kZero && cur != Bit4::kZero) ||
+                (prev != Bit4::kOne && cur == Bit4::kOne);
+      } else {
+        // IEEE 1800 Table 9-2: 1->0, 1->X, 1->Z, X->0, Z->0.
+        match = (prev == Bit4::kOne && cur != Bit4::kOne) ||
+                (prev != Bit4::kZero && cur == Bit4::kZero);
+      }
     }
     if (match) {
       return EdgeHit{
@@ -201,7 +240,8 @@ void SyncUiFromEvidence(UiBridge& bridge, const wavedb::EvidencePacket& pkt) {
   const uint64_t focus_t =
       pkt.x_origin_time.value_or(pkt.first_divergence_time.value_or(pkt.query_time));
   const uint64_t t_start = (focus_t > 20u) ? (focus_t - 20u) : 0u;
-  const uint64_t t_end = focus_t + 20u;
+  constexpr uint64_t kMaxU64 = std::numeric_limits<uint64_t>::max();
+  const uint64_t t_end = (focus_t > kMaxU64 - 20u) ? kMaxU64 : (focus_t + 20u);
   bridge.Apply(CmdFocusTime{
       .t_start = t_start,
       .t_end = t_end,
@@ -242,85 +282,15 @@ SourceSpan EffectiveNodeSpan(const SourceSpan& span, SourceLoc loc) noexcept {
 }
 
 SourceOutlineNode BuildClassNode(const sv::sema::DesignIndex& idx, const sv::sema::ClassSymbol& cls,
-                                 const sv::syntax::SourceManager& sm) {
-  SourceOutlineNode node;
-  node.kind = cls.is_interface_class ? "interface class" : "class";
-  node.name = cls.name;
-  node.qualified_name = cls.qualified_name;
-  node.span = EffectiveNodeSpan(cls.span, cls.loc);
-  node.call_site_loc = sm.ResolveCallSiteLoc(cls.loc);
-
-  for (const uint32_t pid : cls.param_ids) {
-    if (const auto* p = idx.GetParam(pid); p != nullptr) {
-      node.children.push_back(SourceOutlineNode{
-          .kind = p->is_localparam ? "localparam" : "param",
-          .name = p->name,
-          .qualified_name = p->qualified_name,
-          .type_detail = (p->decl != nullptr && !p->is_type_param)
-                             ? sv::sema::FormatDataType(p->decl->type)
-                             : (p->is_type_param ? "type" : ""),
-          .span = EffectiveNodeSpan(p->span, p->loc),
-          .call_site_loc = sm.ResolveCallSiteLoc(p->loc),
-          .children = {},
-      });
-    }
-  }
-  for (const uint32_t tid : cls.typedef_ids) {
-    if (const auto* td = idx.GetTypedef(tid); td != nullptr) {
-      node.children.push_back(SourceOutlineNode{
-          .kind = "typedef",
-          .name = td->name,
-          .qualified_name = td->qualified_name,
-          .type_detail = td->decl != nullptr ? sv::sema::FormatDataType(td->decl->type) : "",
-          .span = EffectiveNodeSpan(td->span, td->loc),
-          .call_site_loc = sm.ResolveCallSiteLoc(td->loc),
-          .children = {},
-      });
-    }
-  }
-  for (const uint32_t vid : cls.field_ids) {
-    if (const auto* v = idx.GetVar(vid); v != nullptr) {
-      node.children.push_back(SourceOutlineNode{
-          .kind = "field",
-          .name = v->name,
-          .qualified_name = v->qualified_name,
-          .type_detail = v->canonical_type,
-          .span = EffectiveNodeSpan(v->span, v->loc),
-          .call_site_loc = sm.ResolveCallSiteLoc(v->loc),
-          .children = {},
-      });
-    }
-  }
-  for (const uint32_t mid : cls.method_ids) {
-    if (const auto* m = idx.GetSubprogram(mid); m != nullptr) {
-      node.children.push_back(SourceOutlineNode{
-          .kind = m->is_task ? "task" : "function",
-          .name = m->name,
-          .qualified_name = m->qualified_name,
-          .type_detail = (m->decl != nullptr && !m->is_task)
-                             ? sv::sema::FormatDataType(m->decl->return_type)
-                             : "",
-          .span = EffectiveNodeSpan(m->span, m->loc),
-          .call_site_loc = sm.ResolveCallSiteLoc(m->loc),
-          .children = {},
-      });
-    }
-  }
-  for (const uint32_t ncid : cls.nested_class_ids) {
-    if (const auto* nc = idx.GetClass(ncid); nc != nullptr) {
-      node.children.push_back(BuildClassNode(idx, *nc, sm));
-    }
-  }
-  return node;
-}
+                                 const sv::syntax::SourceManager& sm);
 
 void AppendMemberChildren(const sv::sema::DesignIndex& idx, const sv::syntax::SourceManager& sm,
                           const std::vector<uint32_t>& param_ids,
                           const std::vector<uint32_t>& typedef_ids,
                           const std::vector<uint32_t>& var_ids,
                           const std::vector<uint32_t>& sub_ids,
-                          const std::vector<uint32_t>& cls_ids,
-                          std::vector<SourceOutlineNode>& out) {
+                          const std::vector<uint32_t>& cls_ids, std::vector<SourceOutlineNode>& out,
+                          std::string_view var_kind_override = {}) {
   for (const uint32_t pid : param_ids) {
     if (const auto* p = idx.GetParam(pid); p != nullptr) {
       out.push_back(SourceOutlineNode{
@@ -351,8 +321,11 @@ void AppendMemberChildren(const sv::sema::DesignIndex& idx, const sv::syntax::So
   }
   for (const uint32_t vid : var_ids) {
     if (const auto* v = idx.GetVar(vid); v != nullptr) {
+      std::string vkind = !var_kind_override.empty()
+                              ? std::string(var_kind_override)
+                              : std::string((v->port_decl != nullptr) ? "port" : "var");
       out.push_back(SourceOutlineNode{
-          .kind = (v->port_decl != nullptr) ? "port" : "var",
+          .kind = std::move(vkind),
           .name = v->name,
           .qualified_name = v->qualified_name,
           .type_detail = v->canonical_type,
@@ -382,6 +355,19 @@ void AppendMemberChildren(const sv::sema::DesignIndex& idx, const sv::syntax::So
       out.push_back(BuildClassNode(idx, *c, sm));
     }
   }
+}
+
+SourceOutlineNode BuildClassNode(const sv::sema::DesignIndex& idx, const sv::sema::ClassSymbol& cls,
+                                 const sv::syntax::SourceManager& sm) {
+  SourceOutlineNode node;
+  node.kind = cls.is_interface_class ? "interface class" : "class";
+  node.name = cls.name;
+  node.qualified_name = cls.qualified_name;
+  node.span = EffectiveNodeSpan(cls.span, cls.loc);
+  node.call_site_loc = sm.ResolveCallSiteLoc(cls.loc);
+  AppendMemberChildren(idx, sm, cls.param_ids, cls.typedef_ids, cls.field_ids, cls.method_ids,
+                       cls.nested_class_ids, node.children, "field");
+  return node;
 }
 
 yyjson_mut_val* SerializeOutlineNode(yyjson_mut_doc* doc, const SourceOutlineNode& node) {

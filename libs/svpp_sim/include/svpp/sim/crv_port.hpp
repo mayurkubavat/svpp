@@ -1,21 +1,17 @@
 // =============================================================================
 // svpp/sim/crv_port.hpp — Pure Abstract Constraint Solver Port (IEEE 1800 §18)
 // =============================================================================
-//
-// HOW THIS MODULE WORKS
-// ---------------------
-// `svpp_sim` compiles with `-fno-exceptions -fno-rtti` and MUST remain 100% free
-// of third-party solver headers/libraries (`crave`, `z3`, `cudd`, `Boost`,
-// `SystemC`).
-//
-// This header defines the strict hexagonal port (`sim::ConstraintSolver`) that
-// `Kernel` calls whenever SystemVerilog executes `obj.randomize() [with { ... }]`
-// or `std::randomize(...) [with { ... }]`.
-//
-// Concrete leaf adapters (such as `libs/svpp_crave`) implement this interface
-// with `-fexceptions -frtti`, catch ALL exceptions at the boundary, and return
-// `svpp::Result<T>` / `svpp::Status` cleanly.
-// =============================================================================
+
+/// @file crv_port.hpp
+/// @brief Pure abstract IEEE 1800 §18 constrained-randomization solver port
+///        (`svpp::sim::ConstraintSolver`) and request/outcome data structures.
+///
+/// `svpp_sim` compiles with `-fno-exceptions -fno-rtti` and remains completely
+/// free of third-party constraint solver headers and libraries. This header
+/// defines the strict hexagonal port invoked by `Kernel` whenever SystemVerilog
+/// executes `obj.randomize() [with { ... }]` or `std::randomize(...) [with { ... }]`.
+/// Concrete leaf solver adapters implement this interface, catch all exceptions
+/// at the boundary, and return `svpp::Result<T>` / `svpp::Status`.
 
 #pragma once
 
@@ -34,83 +30,102 @@
 
 namespace svpp::sim {
 
-/// Opaque immutable snapshot payload owned by a `ConstraintSolver` implementation
-/// (captures PRNG state and all active `randc` cycle permutations for `RunWhatIf`).
+/// @brief Opaque immutable snapshot payload owned by a `ConstraintSolver` implementation.
+///
+/// Captures solver PRNG state and all active `randc` cycle permutations for
+/// speculative `KernelSnapshot` rollback.
 struct SolverSnapshotData {
+  /// @brief Virtual destructor.
   virtual ~SolverSnapshotData() = default;
 };
 
-/// Complete input bundle for one `obj.randomize()` or `std::randomize()` call.
+/// @brief Complete input bundle for one `obj.randomize()` or `std::randomize()` invocation.
 struct SolveRequest {
-  /// Class ID for `obj.randomize()`, or `ClassId::Invalid()` for `std::randomize()`.
+  /// @brief Class ID for `obj.randomize()`, or `ClassId::Invalid()` for `std::randomize()`.
   ClassId class_id = ClassId::Invalid();
-  /// Heap object ID for per-object `randc` cycles (`ObjectId::Invalid()` for `std::randomize()`).
+  /// @brief Heap object ID for per-object `randc` cycles (`ObjectId::Invalid()` for
+  ///        `std::randomize()`).
   ObjectId object_id = ObjectId::Invalid();
-  /// Ad-hoc variable declarations used when `class_id` is invalid (`std::randomize()`).
+  /// @brief Ad-hoc variable declarations used when `class_id` is invalid (`std::randomize()`).
   std::vector<ir::RandFieldDecl> adhoc_fields;
-  /// Optional inline constraints from `randomize() with { ... }`.
+  /// @brief Optional inline constraints from `randomize() with { ... }`.
   std::vector<ir::ConstraintBlockIR> inline_constraints;
-  /// Current runtime values of state fields, `rand_mode(0)` fields, and captured outer signals.
+  /// @brief Current runtime values of state fields, `rand_mode(0)` fields, and captured outer
+  ///        signals.
   std::unordered_map<std::string, Logic4> state_values;
-  /// Current values of array fields (`foreach` / `unique` / `.size()`).
+  /// @brief Current values of array fields (`foreach` / `unique` / `.size()`).
   std::unordered_map<std::string, std::vector<Logic4>> array_values;
-  /// Per-field `rand_mode(0/1)` overrides (`false` locks a `rand`/`randc` field as state).
+  /// @brief Per-field `rand_mode(0/1)` overrides (`false` locks a `rand`/`randc` field as state).
   std::unordered_map<std::string, bool> field_rand_mode;
-  /// Per-constraint-block `constraint_mode(0/1)` overrides (`false` disables named constraint).
+  /// @brief Per-constraint-block `constraint_mode(0/1)` overrides (`false` disables named
+  ///        constraint).
   std::unordered_map<std::string, bool> constraint_mode;
-  /// Optional per-call RNG seed (IEEE 1800-2023 §18.14 per-object / per-thread RNG stability).
-  /// When set, the solver uses an isolated PRNG seeded with this value rather than shared state.
+  /// @brief Optional per-call RNG seed (IEEE 1800-2023 §18.14 per-object / per-thread RNG
+  ///        stability). When set, the solver uses an isolated PRNG seeded with this value rather
+  ///        than shared state.
   std::optional<uint32_t> rng_seed;
 };
 
-/// Outcome returned by `ConstraintSolver::Solve()`.
+/// @brief Outcome returned by `ConstraintSolver::Solve()`.
 struct SolveOutcome {
-  bool sat = false;
-  /// Newly randomized scalar field values keyed by field/variable name.
+  bool sat = false;  ///< True if a satisfying assignment was found; false on UNSAT.
+  /// @brief Newly randomized scalar field values keyed by field/variable name.
   std::unordered_map<std::string, Logic4> assignments;
-  /// Newly randomized array element values keyed by array field name.
+  /// @brief Newly randomized array element values keyed by array field name.
   std::unordered_map<std::string, std::vector<Logic4>> array_assignments;
-  /// Minimal unsatisfiable constraint subsets when `sat == false`.
+  /// @brief Minimal unsatisfiable constraint subsets when `sat == false`.
   std::vector<std::vector<std::string>> unsat_cores;
-  /// Deduplicated `rand`/`randc` variable names participating in `unsat_cores`.
+  /// @brief Deduplicated `rand`/`randc` variable names participating in `unsat_cores`.
   std::vector<std::string> conflicting_vars;
-  /// Soft constraint names relaxed/dropped to achieve SAT.
+  /// @brief Soft constraint names relaxed/dropped to achieve SAT.
   std::vector<std::string> inactive_softs;
-  /// Human-readable diagnostic summary (for UNSAT / CLI / MCP / Studio).
+  /// @brief Human-readable diagnostic summary (for UNSAT / CLI / UI reporting).
   std::string diagnostic;
 };
 
-/// Pure abstract `noexcept` constraint solver port injected into `sim::Kernel`.
+/// @brief Pure abstract `noexcept` constraint solver port injected into `sim::Kernel`.
 class ConstraintSolver {
  public:
+  /// @brief Virtual destructor.
   virtual ~ConstraintSolver() = default;
 
-  /// Returns the active solver backend name (e.g., `"crave:Z3"` or `"crave:CUDD"`).
+  /// @brief Returns the active solver backend identifier (e.g., `"backend:engine"`).
+  /// @return Solver backend name string view.
   [[nodiscard]] virtual std::string_view BackendName() const noexcept = 0;
 
-  /// Registers a class's random fields and named constraints before simulation runs.
+  /// @brief Registers a class's random fields and named constraints before simulation runs.
+  /// @param cls Elaborated class constraint IR definition.
+  /// @return `OkStatus()` on success, or an error status on invalid constraint IR.
   [[nodiscard]] virtual Status RegisterClass(const ir::ConstraintClassIR& cls) noexcept = 0;
 
-  /// Solves one `randomize()` invocation, returning SAT assignments or UNSAT cores.
+  /// @brief Solves one `randomize()` invocation, returning SAT assignments or UNSAT cores.
+  /// @param req Input constraint solve request bundle.
+  /// @return `SolveOutcome` containing variable assignments or UNSAT diagnostics, or an error.
   [[nodiscard]] virtual Result<SolveOutcome> Solve(const SolveRequest& req) noexcept = 0;
 
-  /// Reseeds the solver's deterministic PRNG stream (`--seed`).
+  /// @brief Reseeds the solver's deterministic PRNG stream (`--seed`).
+  /// @param seed 32-bit deterministic seed value.
   virtual void SetSeed(uint32_t seed) noexcept = 0;
 
-  /// Returns the solver's configured seed (0 if unspecified).
+  /// @brief Returns the solver's configured seed (`0` if unspecified).
+  /// @return Active 32-bit PRNG seed.
   [[nodiscard]] virtual uint32_t Seed() const noexcept { return 0u; }
 
-  /// Releases any per-object `randc` cyclic state associated with `object_id`.
+  /// @brief Releases any per-object `randc` cyclic state associated with @p object_id.
+  /// @param object_id Heap object identifier whose cyclic state should be cleared.
   virtual void ResetObjectState(ObjectId object_id) noexcept = 0;
 
-  /// Captures an immutable snapshot of PRNG & `randc` state for `KernelSnapshot` / `RunWhatIf`.
+  /// @brief Captures an immutable snapshot of PRNG and `randc` state for `KernelSnapshot` rollback.
+  /// @return Immutable shared pointer to backend-specific snapshot data.
   [[nodiscard]] virtual std::shared_ptr<const SolverSnapshotData> CaptureSnapshot()
       const noexcept = 0;
 
-  /// Restores PRNG & `randc` state from a previously captured snapshot.
+  /// @brief Restores PRNG and `randc` state from a previously captured snapshot.
+  /// @param snap Snapshot previously returned by `CaptureSnapshot()`.
   virtual void RestoreSnapshot(const std::shared_ptr<const SolverSnapshotData>& snap) noexcept = 0;
 
-  /// Returns all UNSAT diagnostics recorded during the current simulation run.
+  /// @brief Returns all UNSAT diagnostics recorded during the current simulation run.
+  /// @return Const reference to the accumulated list of UNSAT `SolveOutcome` records.
   [[nodiscard]] virtual const std::vector<SolveOutcome>& RecentUnsatDiagnostics()
       const noexcept = 0;
 };

@@ -2,6 +2,9 @@
 // win_regex_internal.hpp — Zero-Exception ERE Matcher for Windows UVM DPI
 // =============================================================================
 
+/// @file win_regex_internal.hpp
+/// @brief Zero-exception extended regular expression matcher used by UVM DPI on Windows hosts.
+
 #pragma once
 
 #include <cstddef>

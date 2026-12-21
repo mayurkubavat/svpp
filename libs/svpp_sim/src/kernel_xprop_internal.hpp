@@ -1,3 +1,12 @@
+// =============================================================================
+// kernel_xprop_internal.hpp — Internal X-Propagation Overlay & Mask Helpers
+// =============================================================================
+
+/// @file kernel_xprop_internal.hpp
+/// @brief Defines `svpp::sim::detail::XPropOverlay` (speculative branch
+///        overlay for X-merge/T-merge evaluation) and shared mask/mergeability
+///        helpers used across `kernel_xprop*.cpp`.
+
 #pragma once
 
 #include <cstdint>
@@ -10,7 +19,9 @@
 
 namespace svpp::sim {
 
-struct Kernel::Impl::XPropOverlay {
+namespace detail {
+
+struct XPropOverlay {
   struct Entry {
     Logic4 value = Logic4::Zero(1);
     Logic4 written_mask = Logic4::Zero(1);
@@ -26,6 +37,8 @@ struct Kernel::Impl::XPropOverlay {
   std::vector<uint64_t> arr_blocking_order;
   std::vector<uint64_t> arr_nba_order;
 };
+
+}  // namespace detail
 
 namespace xprop_detail {
 

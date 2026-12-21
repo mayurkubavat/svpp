@@ -9,16 +9,20 @@
 //
 // Architectural invariants:
 //   1. This public header includes ZERO FC4SC / XML / SystemC headers (all
-//      third-party includes are isolated inside `src/fc4sc_collector.cpp` to
+//      third-party includes are isolated inside `libs/svpp_fc4sc/src/` to
 //      prevent `fc4sc.hpp`'s global `using fc4sc::...` pollution — FC4SC-02).
-//   2. `libs/svpp_fc4sc` compiles with `-fexceptions -frtti` while core `svl`
+//   2. `libs/svpp_fc4sc` compiles with `-fexceptions -frtti` while core `svpp`
 //      libraries stay 100% `-fno-exceptions -fno-rtti`.
-//   3. Every method catches `fc4sc::illegal_bin_sample_exception`,
-//      `std::exception`, raw `std::string`, raw `const char*`, and `...` at the
-//      boundary and returns `svpp::Status` / `svpp::Result<T>` (FC4SC-01).
+//   3. Every `noexcept` boundary catches `fc4sc::illegal_bin_sample_exception`,
+//      `std::exception`, and `...`, returning `svpp::Status` / `svpp::Result<T>`
+//      (FC4SC-01).
 //   4. Each collector instance owns an isolated `fc4sc::global` context so
 //      multiple `sim::Kernel` instances run concurrently without cross-talk.
 // =============================================================================
+
+/// @file fc4sc_collector.hpp
+/// @brief Public leaf-adapter entry points for the Accellera FC4SC functional
+///        coverage collector, UCIS XML persistence/merging, and report rendering.
 
 #pragma once
 
@@ -31,26 +35,61 @@
 #include "svpp/sim/code_coverage.hpp"
 #include "svpp/sim/cov_port.hpp"
 
+/// @brief Leaf adapter namespace isolating Accellera FC4SC behind `sim::CoverageCollector`.
 namespace svpp::fc4sc_adapter {
 
-/// Constructs an isolated FC4SC-backed `sim::CoverageCollector`.
+/// @brief Constructs an isolated FC4SC-backed `sim::CoverageCollector`.
+///
+/// Each returned collector owns an independent `fc4sc::global` context so
+/// concurrent simulation kernels never share coverage tables or DB names.
+///
+/// @return Newly allocated collector, or `nullptr` if allocation fails.
 [[nodiscard]] std::unique_ptr<sim::CoverageCollector> CreateFc4scCollector() noexcept;
 
-/// Merges one or more UCIS XML coverage files written by FC4SC into `output`.
+/// @brief Merges one or more UCIS 1.0 XML coverage files into @p output.
+///
+/// When any input file contains RTL code-coverage sections, delegates to the
+/// unified UCIS merger (`sim::MergeUnifiedUcisFiles`). Otherwise validates
+/// covergroup/bin schema compatibility before invoking FC4SC's native UCIS
+/// database merger.
+///
+/// @param inputs Non-empty list of source UCIS XML file paths to merge.
+/// @param output Destination UCIS XML file path.
+/// @return `OkStatus()` on success, or an error (`kInvalidOption` / `kIo`) on failure.
 [[nodiscard]] Status MergeUcisCoverageFiles(const std::vector<std::string>& inputs,
                                             std::string_view output) noexcept;
 
-/// Parses a UCIS XML coverage file into a backend-neutral `sim::CoverageReport`.
+/// @brief Parses a UCIS 1.0 XML coverage file into a backend-neutral `sim::CoverageReport`.
+///
+/// Recomputes per-bin, per-coverpoint, per-cross, per-instance, per-type
+/// (honoring `type_option.merge_instances`), and total coverage percentages.
+///
+/// @param path Path to the input UCIS XML file.
+/// @return Populated `sim::CoverageReport` on success, or an I/O / parse error.
 [[nodiscard]] Result<sim::CoverageReport> ReadUcisCoverageReport(std::string_view path) noexcept;
 
-/// Renders a human-readable text summary of `report`.
+/// @brief Renders a human-readable plain-text summary of @p report.
+///
+/// @param report Structured functional coverage report to render.
+/// @return Multi-line text summary listing total, covergroup, coverpoint, bin,
+///         cross, and illegal-bin hit counts.
 [[nodiscard]] std::string FormatCoverageReportText(const sim::CoverageReport& report);
 
-/// Renders a deterministic JSON summary of `report`.
+/// @brief Renders a deterministic JSON summary of @p report.
+///
+/// @param report Structured functional coverage report to serialize.
+/// @return Compact RFC 8259 JSON string representing @p report.
 [[nodiscard]] std::string FormatCoverageReportJson(const sim::CoverageReport& report);
 
-/// Writes a Unified UCIS 1.0 XML file combining FC4SC functional coverage and RTL code coverage.
-/// Either pointer may be null (e.g. code-only or functional-only runs).
+/// @brief Writes a Unified UCIS 1.0 XML file combining functional and RTL code coverage.
+///
+/// Either @p func_cov or @p code_cov may be `nullptr` for functional-only or
+/// code-only runs, but at least one must be non-null.
+///
+/// @param func_cov Optional functional coverage collector (may be `nullptr`).
+/// @param code_cov Optional RTL code coverage report (may be `nullptr`).
+/// @param path Destination UCIS XML file path.
+/// @return `OkStatus()` on success, or an error (`kInvalidOption` / `kIo`) on failure.
 [[nodiscard]] Status SaveUnifiedUcis(const sim::CoverageCollector* func_cov,
                                      const sim::CodeCoverageReport* code_cov,
                                      std::string_view path) noexcept;

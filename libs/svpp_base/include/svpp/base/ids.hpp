@@ -2,6 +2,9 @@
 // svpp/base/ids.hpp — Thin Forwarding Shim to Shared `sv::StrongId` (`svlang/c++`)
 // =============================================================================
 
+/// @file ids.hpp
+/// @brief Re-exports strongly-typed simulation and compiler handle IDs from `svlang/c++`.
+
 #pragma once
 
 #include "sv/base/ids.hpp"

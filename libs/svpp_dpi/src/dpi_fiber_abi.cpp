@@ -3,16 +3,14 @@
 // & Cooperative Suspending DPI-C Task Fibers
 // =============================================================================
 //
-// Implements:
-//   1. Native C ABI caller (`InvokeNativeDpiImport`) supporting up to 32
-//      mixed-type arguments (`int`, `int64`, `real`/`double`, `shortreal`/`float`,
-//      `string`, `svLogic`, `svBit`, `svLogicVecVal*`, `svBitVecVal*`,
-//      `svOpenArrayHandle`, `chandle`, plus `output`/`inout` writebacks) across
-//      ARM64 (Apple Darwin packed stack & Linux AAPCS64) and x86-64 System V.
-//   2. Cooperative lockstep fibers (`StartNativeDpiTaskFiber`) so an
-//      `import "DPI-C" context task` calling an `export "DPI-C" task` with
-//      `#delay` or `@(posedge clk)` suspends the C stack cleanly while the
-//      simulation kernel advances time and resumes the C frame on completion.
+// @file dpi_fiber_abi.cpp
+// @brief Implements native C ABI import invocation (`InvokeNativeDpiImport`)
+//        and cooperative lockstep fiber sessions for suspending DPI-C tasks.
+//
+// Invariants:
+//   - System V AMD64 assembly is guarded with `&& !defined(_WIN32)`.
+//   - `InvokeNativeDpiImport()` validates `args.size() >= sub.args.size()`
+//     before marshaling any arguments or writing back output parameters.
 // =============================================================================
 
 #include <fmt/format.h>
@@ -43,7 +41,7 @@ struct SvppDpiAbiRet {
 #if defined(__aarch64__)
 void svpp_dpi_arm64_call(void* fn, const uint64_t* gpr, const uint64_t* fpr,
                          const uint8_t* stack_data, size_t stack_bytes, SvppDpiAbiRet* ret);
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) && !defined(_WIN32)
 void svpp_dpi_x64_call(void* fn, const uint64_t* gpr, const uint64_t* fpr,
                        const uint8_t* stack_data, size_t stack_bytes, SvppDpiAbiRet* ret);
 #endif
@@ -97,7 +95,7 @@ __asm__(
     "  ldp x29, x30, [sp], #32\n"
     "  ret\n");
 
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) && !defined(_WIN32)
 
 __asm__(
     ".text\n"
@@ -151,37 +149,6 @@ namespace svpp::dpi::detail {
 namespace {
 
 constexpr size_t kMaxDpiArgs = 32u;
-
-svLogic Bit4ToSvLogicLocal(Bit4 b) noexcept {
-  switch (b) {
-    case Bit4::kZero:
-      return sv_0;
-    case Bit4::kOne:
-      return sv_1;
-    case Bit4::kZ:
-      return sv_z;
-    case Bit4::kX:
-      return sv_x;
-  }
-  return sv_x;
-}
-
-Bit4 SvLogicToBit4Local(svLogic s) noexcept {
-  switch (s & 3u) {
-    case sv_0:
-      return Bit4::kZero;
-    case sv_1:
-      return Bit4::kOne;
-    case sv_z:
-      return Bit4::kZ;
-    default:
-      return Bit4::kX;
-  }
-}
-
-size_t AlignUp(size_t offset, size_t align) noexcept {
-  return (offset + align - 1u) & ~(align - 1u);
-}
 
 struct FiberBridge {
   enum class Phase : uint8_t {
@@ -314,7 +281,7 @@ struct AbiArgPushState {
   static constexpr size_t kGprLimit =
 #if defined(__aarch64__)
       8u;
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) && !defined(_WIN32)
       6u;
 #else
       8u;
@@ -426,6 +393,11 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
                     fmt::format("DPI-C import '{}' exceeds {}-argument marshaling limit (got {})",
                                 sub.dpi_c_name, kMaxDpiArgs, sub.args.size())));
   }
+  if (args.size() < sub.args.size()) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kRuntime, fmt::format("DPI-C import '{}' requires {} arguments, got {}",
+                                         sub.dpi_c_name, sub.args.size(), args.size())));
+  }
 
   struct ArgStorage {
     std::vector<svLogicVecVal> logic_vec;
@@ -473,7 +445,7 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
         break;
       }
       case ir::DpiTypeKind::kLogicScalar: {
-        storage[i].logic_scalar = Bit4ToSvLogicLocal(av.bits.Bit(0));
+        storage[i].logic_scalar = Bit4ToSvLogic(av.bits.Bit(0));
         if (is_out) {
           abi.PushGpr(reinterpret_cast<uintptr_t>(&storage[i].logic_scalar), sizeof(void*));
         } else {
@@ -562,7 +534,7 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
   SvppDpiAbiRet raw_ret{.gpr0 = 0, .fpr0 = 0};
 #if defined(__aarch64__)
   svpp_dpi_arm64_call(sym, abi.gpr.data(), abi.fpr.data(), abi.stack.data(), stack_bytes, &raw_ret);
-#elif defined(__x86_64__)
+#elif defined(__x86_64__) && !defined(_WIN32)
   svpp_dpi_x64_call(sym, abi.gpr.data(), abi.fpr.data(), abi.stack.data(), stack_bytes, &raw_ret);
 #else
   (void)sym;
@@ -593,7 +565,7 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
     ret.bits = Logic4::Zero(1);
   } else if (sub.return_dpi_type == ir::DpiTypeKind::kLogicScalar) {
     Logic4 lv(1, false);
-    lv.SetBit(0, SvLogicToBit4Local(static_cast<svLogic>(raw_ret.gpr0 & 0xFFu)));
+    lv.SetBit(0, SvLogicToBit4(static_cast<svLogic>(raw_ret.gpr0 & 0xFFu)));
     ret.bits = std::move(lv);
   } else if (sub.return_dpi_type == ir::DpiTypeKind::kBitScalar) {
     ret.bits = Logic4::FromU64(1, raw_ret.gpr0 & 1u, false);
@@ -625,7 +597,7 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
         break;
       case ir::DpiTypeKind::kLogicScalar: {
         Logic4 lv(1, false);
-        lv.SetBit(0, SvLogicToBit4Local(storage[i].logic_scalar));
+        lv.SetBit(0, SvLogicToBit4(storage[i].logic_scalar));
         args[i].bits = std::move(lv);
         break;
       }

@@ -96,6 +96,8 @@ install(FILES libs/svpp_vpi/include/svpp/vpi/vpi_user.h
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/svpp/vpi")
 install(DIRECTORY share/uvm
         DESTINATION "${CMAKE_INSTALL_DATADIR}/svpp")
+install(DIRECTORY share/uvm2020
+        DESTINATION "${CMAKE_INSTALL_DATADIR}/svpp")
 install(DIRECTORY share/uvm-ms
         DESTINATION "${CMAKE_INSTALL_DATADIR}/svpp")
 install(DIRECTORY share/vams

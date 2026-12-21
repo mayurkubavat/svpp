@@ -14,7 +14,7 @@ import type {
   PromptIntentKind,
 } from "../types";
 
-export const DEFAULT_MOCK_MODEL_INFOS: OllamaModelInfo[] = [
+const DEFAULT_MOCK_MODEL_INFOS: OllamaModelInfo[] = [
   {
     name: "qwen2.5-coder:7b",
     size_bytes: 4_700_000_000,
@@ -47,6 +47,7 @@ export const DEFAULT_MOCK_MODEL_INFOS: OllamaModelInfo[] = [
   },
 ];
 
+/** Creates the default preview-mode Ollama status payload with local model metadata. */
 export function createDefaultMockOllamaStatus(): OllamaStatusPayload {
   return {
     checked: true,
@@ -65,6 +66,7 @@ export function createDefaultMockOllamaStatus(): OllamaStatusPayload {
   };
 }
 
+/** Creates the default preview-mode `svAgent` settings object. */
 export function createDefaultMockCopilotSettings(): CopilotSettings {
   return {
     mode: "agent",
@@ -74,6 +76,7 @@ export function createDefaultMockCopilotSettings(): CopilotSettings {
   };
 }
 
+/** Creates the initial empty `svAgent` conversation thread list for preview mode. */
 export function createDefaultMockThreads(): CopilotThreadDetailPayload[] {
   return [
     {
@@ -87,6 +90,7 @@ export function createDefaultMockThreads(): CopilotThreadDetailPayload[] {
   ];
 }
 
+/** Creates the default preview-mode line and signal breakpoints. */
 export function createDefaultMockBreakpoints(): BreakpointEntry[] {
   return [
     {
@@ -108,6 +112,7 @@ export function createDefaultMockBreakpoints(): BreakpointEntry[] {
   ];
 }
 
+/** Builds a deterministic mock RTL + functional coverage report for preview mode. */
 export function buildMockCoverage(designTitle: string): CoverageReportPayload {
   return {
     overall_pct: 76.4,
@@ -151,6 +156,7 @@ export function buildMockCoverage(designTitle: string): CoverageReportPayload {
   };
 }
 
+/** Builds a deterministic mock IEEE 1801 UPF 3.1 power domain report for preview mode. */
 export function buildMockPower(): PowerReportPayload {
   return {
     upf_version: "IEEE 1801-2018 (UPF 3.1)",
@@ -202,6 +208,7 @@ export function buildMockPower(): PowerReportPayload {
   };
 }
 
+/** Builds a deterministic mock SVA assertion and cover summary for preview mode. */
 export function buildMockAssertions(): AssertionsReportPayload {
   return {
     passed: 2,
@@ -269,6 +276,7 @@ export function buildMockAssertions(): AssertionsReportPayload {
   };
 }
 
+/** Builds a deterministic mock compiler diagnostics report for preview mode. */
 export function buildMockDiagnostics(): DiagnosticsReportPayload {
   return {
     error_count: 1,
@@ -311,6 +319,7 @@ export function buildMockDiagnostics(): DiagnosticsReportPayload {
   };
 }
 
+/** Classifies a user prompt into conversational vs. evidence-backed debug intent. */
 export function classifyMockIntent(question: string): { intent: PromptIntentKind; usedEvidence: boolean } {
   const lower = question.trim().toLowerCase().replace(/[!?.]+$/g, "");
   if (

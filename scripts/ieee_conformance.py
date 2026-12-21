@@ -8,7 +8,8 @@ against `sv++` (`sv++ check --preprocess-only` for preprocessing-only tests,
 
 Classifies every test honestly:
   - PASS    : expected pass -> exit 0 (and all `:assert:` log lines pass for simulation),
-              or `:should_fail:` / `:should_fail_because:` -> compilation or simulation failure (not usage, unsupported, or timeout)
+              or `:should_fail:` / `:should_fail_because:` -> compilation or simulation
+              failure (not usage, unsupported, or timeout)
   - FAIL    : unexpected diagnostic/runtime failure on valid test, failed `:assert:`,
               or false accept (exit 0) on a `:should_fail:` test
   - CRASH   : signal termination (rc < 0 or rc >= 126) — MUST be 0
@@ -78,6 +79,8 @@ ASSERT_LINE_RE = re.compile(r":assert:\s*(.+)$")
 
 @dataclass
 class TestSpec:
+    """Parsed metadata and execution configuration for a single conformance test."""
+
     chapter: str
     rel_path: str
     abs_path: Path
@@ -104,6 +107,8 @@ class TestSpec:
 
 @dataclass
 class TestResult:
+    """Structured outcome and evidence recorded for one executed conformance test."""
+
     chapter: str
     rel_path: str
     name: str
@@ -245,6 +250,7 @@ def check_svtests_sim_log(stdout: str, expected: int | None = None) -> tuple[boo
 
 
 def chapter_sort_key(chapter: str) -> tuple[int, int, str]:
+    """Return a numeric sort key ordering ``chapter-N`` folders before extras."""
     m = re.match(r"^chapter-(\d+)$", chapter)
     if m:
         return (0, int(m.group(1)), chapter)
@@ -269,6 +275,7 @@ def resolve_tests_root(sv_tests_dir: Path) -> Path | None:
 def parse_test_file(
     sv_file: Path, chapter: str, tests_root: Path, uvm_dir: Path | None
 ) -> TestSpec:
+    """Parse ``sv-tests`` comment metadata and build a ``TestSpec`` for ``sv_file``."""
     meta: dict[str, str] = {}
     try:
         text = sv_file.read_text(encoding="utf-8", errors="replace")
@@ -335,7 +342,8 @@ def parse_test_file(
     code = re.sub(r'//[^\n]*|/\*.*?\*/', '', text, flags=re.S)
     markers = re.findall(r'\$(?:display|write)\s*\(\s*"[^"\n]*:assert:\s*([^"\n]*)', code)
     expected = sum(not re.fullmatch(r"\s*\(?\s*False\s*\)?\s*", m) for m in markers)
-    expected = verdict.MARKER_COUNTS.get(hashlib.sha256(sv_file.read_bytes()).hexdigest(), expected or None)
+    src_digest = hashlib.sha256(sv_file.read_bytes()).hexdigest()
+    expected = verdict.MARKER_COUNTS.get(src_digest, expected or None)
     if "assert_count" in meta:
         expected = int(meta["assert_count"])
         if expected < 0:
@@ -373,6 +381,7 @@ def discover_tests(
     smoke: bool,
     smoke_per_chapter: int,
 ) -> list[TestSpec]:
+    """Discover and optionally filter/sample conformance tests across chapters."""
     specs: list[TestSpec] = []
 
     if tests_root is not None:
@@ -388,11 +397,15 @@ def discover_tests(
             ch_specs: list[TestSpec] = []
             for sv in sv_files:
                 spec = parse_test_file(sv, chapter, tests_root, uvm_dir)
-                if name_filter and name_filter not in spec.rel_path and name_filter not in spec.name:
+                if (
+                    name_filter
+                    and name_filter not in spec.rel_path
+                    and name_filter not in spec.name
+                ):
                     continue
                 ch_specs.append(spec)
             if smoke and len(ch_specs) > smoke_per_chapter:
-                # Deterministic stratified sample: pick evenly across chapter + include should_fail & sim
+                # Deterministic stratified sample across chapter including should_fail & sim.
                 picked: list[TestSpec] = []
                 seen: set[str] = set()
                 for pred in (
@@ -423,7 +436,11 @@ def discover_tests(
         if not chapters_filter or "in-repo" in chapters_filter:
             for sv in sorted(in_repo_dir.rglob("*.sv")):
                 spec = parse_test_file(sv, "in-repo", in_repo_dir, uvm_dir)
-                if name_filter and name_filter not in spec.rel_path and name_filter not in spec.name:
+                if (
+                    name_filter
+                    and name_filter not in spec.rel_path
+                    and name_filter not in spec.name
+                ):
                     continue
                 specs.append(spec)
 
@@ -431,6 +448,7 @@ def discover_tests(
 
 
 def first_diag_line(stdout: str, stderr: str) -> str:
+    """Return the first actionable diagnostic line from combined tool output."""
     combined = (stderr or "") + "\n" + (stdout or "")
     fallback = ""
     for line in combined.splitlines():
@@ -448,6 +466,7 @@ def first_diag_line(stdout: str, stderr: str) -> str:
 
 
 def normalize_error_bucket(diag: str, reason: str) -> str:
+    """Normalize a diagnostic string into a deduplicated root-cause bucket label."""
     text = diag or reason
     if not text:
         return "unknown"
@@ -467,6 +486,7 @@ def run_one_test(
     timeout_s: float,
     sim_max_time: int,
 ) -> TestResult:
+    """Execute one ``TestSpec`` against ``svpp_bin`` and classify its typed evidence."""
     cmd: list[str] = [str(svpp_bin)]
     if spec.mode != "simulation":
         cmd.append("check")
@@ -509,7 +529,10 @@ def run_one_test(
                             status="CRASH" if rc < 0 or rc >= 126 else "FAIL", returncode=rc,
                             elapsed_ms=round((time.monotonic() - t0) * 1000.0, 2),
                             reason="coverage fixture setup failed",
-                            diagnostic=(detail if rc else problem) or "missing or empty coverage database",
+                            diagnostic=(
+                                (detail if rc else problem)
+                                or "missing or empty coverage database"
+                            ),
                             evidence={"stage": "seed_coverage"},
                         )
                 if spec.sim_input is not None:
@@ -635,6 +658,7 @@ def summarize_results(
     wall_s: float,
     smoke: bool,
 ) -> dict[str, Any]:
+    """Aggregate per-chapter totals, pass rates, and failure buckets into a JSON report."""
     by_ch: dict[str, list[TestResult]] = defaultdict(list)
     for r in results:
         by_ch[r.chapter].append(r)
@@ -679,7 +703,10 @@ def summarize_results(
     bucket_examples: dict[str, list[str]] = defaultdict(list)
     for r in results:
         if r.status != "PASS":
-            bucket_src = r.reason if (r.should_fail and r.returncode == 0) else (r.diagnostic or r.reason)
+            if r.should_fail and r.returncode == 0:
+                bucket_src = r.reason
+            else:
+                bucket_src = r.diagnostic or r.reason
             b = normalize_error_bucket(bucket_src, r.reason)
             bucket_counts[b] += 1
             if len(bucket_examples[b]) < 3:
@@ -746,7 +773,9 @@ def summarize_results(
 def render_markdown_scoreboard(
     report: dict[str, Any], baseline: dict[str, Any] | None = None
 ) -> str:
+    """Render the IEEE 1800 conformance summary report as a Markdown scoreboard."""
     t = report["totals"]
+    mode_label = "smoke" if report["smoke"] else "full chapter suite"
     lines: list[str] = [
         "# sv++ IEEE 1800-2023 Clause-by-Clause Conformance Scoreboard",
         "",
@@ -754,17 +783,23 @@ def render_markdown_scoreboard(
         "[SymbiFlow `sv-tests`](https://github.com/chipsalliance/sv-tests) IEEE 1800 chapter suite",
         "(chapters 5–26) via `scripts/ieee_conformance.py`.",
         "",
-        ("**Control suite with reviewed fixture changes**"
-         if "reviewed_fixtures" in report else "**Original fixtures**"),
+        (
+            "**Control suite with reviewed fixture changes**"
+            if "reviewed_fixtures" in report
+            else "**Original fixtures**"
+        ),
         "",
         "## Summary",
         "",
         f"- **Generated (UTC):** `{report['generated_utc']}`",
-        f"- **Mode:** `{'smoke' if report['smoke'] else 'full chapter suite'}` (`{report['wall_seconds']}s` wall-clock)",
+        f"- **Mode:** `{mode_label}` (`{report['wall_seconds']}s` wall-clock)",
         f"- **Overall Pass Rate:** **{t['pass']} / {t['total']} ({t['pass_rate_pct']}%)**",
-        f"- **Non-UVM Chapter Pass Rate:** **{t['non_uvm_pass']} / {t['non_uvm_total']} ({t['non_uvm_pass_rate_pct']}%)**",
-        f"- **Simulation Tests (`:type: ... simulation`):** **{t['sim_pass']} / {t['sim_total']}** (verified with `:assert:` log checking)",
-        f"- **Negative Tests (`:should_fail:` / `:should_fail_because:`):** **{t['should_fail_pass']} / {t['should_fail_total']}**",
+        f"- **Non-UVM Chapter Pass Rate:** **{t['non_uvm_pass']} / {t['non_uvm_total']} "
+        f"({t['non_uvm_pass_rate_pct']}%)**",
+        f"- **Simulation Tests (`:type: ... simulation`):** **{t['sim_pass']} / "
+        f"{t['sim_total']}** (verified with `:assert:` log checking)",
+        f"- **Negative Tests (`:should_fail:` / `:should_fail_because:`):** "
+        f"**{t['should_fail_pass']} / {t['should_fail_total']}**",
         f"- **Crashes (signals / aborts):** **{t['crash']}** (target: `0`)",
         f"- **Timeouts / Hangs:** **{t['timeout']}** (target: `0`)",
         "",
@@ -780,8 +815,11 @@ def render_markdown_scoreboard(
             [
                 "### Track 3 Improvement (Before → After)",
                 "",
-                f"- **Overall:** `{bt['pass']}/{bt['total']} ({bt['pass_rate_pct']}%)` → **`{t['pass']}/{t['total']} ({t['pass_rate_pct']}%)`** (`{sign}{delta_pass}` tests, `{pct_sign}{delta_pct} pp`)",
-                f"- **Crashes:** `{bt['crash']}` → **`{t['crash']}`** | **Timeouts:** `{bt['timeout']}` → **`{t['timeout']}`**",
+                f"- **Overall:** `{bt['pass']}/{bt['total']} ({bt['pass_rate_pct']}%)` → "
+                f"**`{t['pass']}/{t['total']} ({t['pass_rate_pct']}%)`** "
+                f"(`{sign}{delta_pass}` tests, `{pct_sign}{delta_pct} pp`)",
+                f"- **Crashes:** `{bt['crash']}` → **`{t['crash']}`** | "
+                f"**Timeouts:** `{bt['timeout']}` → **`{t['timeout']}`**",
                 "",
             ]
         )
@@ -791,11 +829,10 @@ def render_markdown_scoreboard(
 
     if baseline is not None and "chapters" in baseline:
         lines.append(
-            "| Chapter | IEEE 1800 Clause | Baseline | After | Delta | Sim Pass | Should-Fail | Crash | Timeout |"
+            "| Chapter | IEEE 1800 Clause | Baseline | After | Delta | "
+            "Sim Pass | Should-Fail | Crash | Timeout |"
         )
-        lines.append(
-            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-        )
+        lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         b_chs = baseline["chapters"]
         for ch, stats in report["chapters"].items():
             b = b_chs.get(ch)
@@ -814,23 +851,26 @@ def render_markdown_scoreboard(
                 else "—"
             )
             lines.append(
-                f"| `{ch}` | {stats['title']} | {b_str} | {a_str} | {d_str} | {sim_str} | {sf_str} | {stats['crash']} | {stats['timeout']} |"
+                f"| `{ch}` | {stats['title']} | {b_str} | {a_str} | {d_str} | "
+                f"{sim_str} | {sf_str} | {stats['crash']} | {stats['timeout']} |"
             )
         bt = baseline["totals"]
         d_tot = t["pass"] - bt["pass"]
         lines.append(
-            f"| **Total** | **All Chapters** | **{bt['pass']}/{bt['total']} ({bt['pass_rate_pct']}%)** | "
-            f"**{t['pass']}/{t['total']} ({t['pass_rate_pct']}%)** | **{'+' if d_tot > 0 else ''}{d_tot}** | "
-            f"**{t['sim_pass']}/{t['sim_total']}** | **{t['should_fail_pass']}/{t['should_fail_total']}** | "
+            f"| **Total** | **All Chapters** | "
+            f"**{bt['pass']}/{bt['total']} ({bt['pass_rate_pct']}%)** | "
+            f"**{t['pass']}/{t['total']} ({t['pass_rate_pct']}%)** | "
+            f"**{'+' if d_tot > 0 else ''}{d_tot}** | "
+            f"**{t['sim_pass']}/{t['sim_total']}** | "
+            f"**{t['should_fail_pass']}/{t['should_fail_total']}** | "
             f"**{t['crash']}** | **{t['timeout']}** |"
         )
     else:
         lines.append(
-            "| Chapter | IEEE 1800 Clause | Pass | Fail | Pass Rate | Sim Pass | Should-Fail | Crash | Timeout |"
+            "| Chapter | IEEE 1800 Clause | Pass | Fail | Pass Rate | "
+            "Sim Pass | Should-Fail | Crash | Timeout |"
         )
-        lines.append(
-            "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-        )
+        lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
         for ch, stats in report["chapters"].items():
             sim_str = f"{stats['sim_pass']}/{stats['sim_total']}" if stats["sim_total"] else "—"
             sf_str = (
@@ -840,12 +880,14 @@ def render_markdown_scoreboard(
             )
             lines.append(
                 f"| `{ch}` | {stats['title']} | {stats['pass']} | {stats['fail']} | "
-                f"**{stats['pass_rate_pct']}%** | {sim_str} | {sf_str} | {stats['crash']} | {stats['timeout']} |"
+                f"**{stats['pass_rate_pct']}%** | {sim_str} | {sf_str} | "
+                f"{stats['crash']} | {stats['timeout']} |"
             )
         lines.append(
             f"| **Total** | **All Chapters** | **{t['pass']}** | **{t['fail']}** | "
             f"**{t['pass_rate_pct']}%** | **{t['sim_pass']}/{t['sim_total']}** | "
-            f"**{t['should_fail_pass']}/{t['should_fail_total']}** | **{t['crash']}** | **{t['timeout']}** |"
+            f"**{t['should_fail_pass']}/{t['should_fail_total']}** | "
+            f"**{t['crash']}** | **{t['timeout']}** |"
         )
 
     lines.extend(
@@ -853,11 +895,21 @@ def render_markdown_scoreboard(
             "",
             "## Methodology & Honesty Rules",
             "",
-            "1. **Zero skipped hard cases:** Every `.sv` test across `chapter-5` through `chapter-26` in the local `sv-tests` corpus is executed and counted.",
-            "2. **Execution modes:** Tests whose `:type:` includes `simulation` require a completed structured outcome and validate expected log markers. Preprocessing-only tests use `sv++ check --preprocess-only`. Parsing and elaboration tests use `sv++ check`.",
-            "3. **Negative tests:** Tests tagged `:should_fail: 1` or `:should_fail_because:` require a structured error at the expected phase (compile by default). A log comparison alone cannot establish rejection.",
-            "4. **UVM-tagged tests:** Chapter 16 and Chapter 18 include 92 tests tagged `:tags: ... uvm`; these are run against `sv++`'s built-in `share/uvm/uvm_pkg.sv` (`-I share/uvm`). Both overall and non-UVM pass rates are reported above.",
-            "5. **Zero-crash / zero-hang invariant:** Any signal termination (`rc < 0` or `rc >= 126`) is counted as `CRASH`; any wall-clock expiration is counted as `TIMEOUT` and fails the harness exit status.",
+            "1. **Zero skipped hard cases:** Every `.sv` test across `chapter-5` through "
+            "`chapter-26` in the local `sv-tests` corpus is executed and counted.",
+            "2. **Execution modes:** Tests whose `:type:` includes `simulation` require a "
+            "completed structured outcome and validate expected log markers. Preprocessing-only "
+            "tests use `sv++ check --preprocess-only`. Parsing and elaboration tests use "
+            "`sv++ check`.",
+            "3. **Negative tests:** Tests tagged `:should_fail: 1` or `:should_fail_because:` "
+            "require a structured error at the expected phase (compile by default). A log "
+            "comparison alone cannot establish rejection.",
+            "4. **UVM-tagged tests:** Chapter 16 and Chapter 18 include 92 tests tagged "
+            "`:tags: ... uvm`; these are run against `sv++`'s built-in `share/uvm/uvm_pkg.sv` "
+            "(`-I share/uvm`). Both overall and non-UVM pass rates are reported above.",
+            "5. **Zero-crash / zero-hang invariant:** Any signal termination (`rc < 0` or "
+            "`rc >= 126`) is counted as `CRASH`; any wall-clock expiration is counted as "
+            "`TIMEOUT` and fails the harness exit status.",
             "",
             "## Remaining Top Failure Buckets",
             "",
@@ -876,6 +928,7 @@ def render_markdown_scoreboard(
 
 
 def main() -> int:
+    """CLI entry point for the IEEE 1800 conformance harness and scoreboard."""
     repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
         description="sv++ IEEE 1800-2023 clause-by-clause conformance harness against sv-tests"
@@ -1075,13 +1128,17 @@ def main() -> int:
     print(
         f"IEEE 1800 Conformance ({'smoke' if args.smoke else 'full'}): "
         f"{tot['pass']}/{tot['total']} PASS ({tot['pass_rate_pct']}%) | "
-        f"non-UVM: {tot['non_uvm_pass']}/{tot['non_uvm_total']} ({tot['non_uvm_pass_rate_pct']}%) | "
-        f"FAIL={tot['fail']} CRASH={tot['crash']} TIMEOUT={tot['timeout']} ({report['wall_seconds']}s)"
+        f"non-UVM: {tot['non_uvm_pass']}/{tot['non_uvm_total']} "
+        f"({tot['non_uvm_pass_rate_pct']}%) | "
+        f"FAIL={tot['fail']} CRASH={tot['crash']} TIMEOUT={tot['timeout']} "
+        f"({report['wall_seconds']}s)"
     )
     for ch, stats in report["chapters"].items():
         print(
-            f"  {ch:12s} {stats['pass']:3d}/{stats['total']:3d} ({stats['pass_rate_pct']:5.1f}%) "
-            f"sim={stats['sim_pass']}/{stats['sim_total']} sf={stats['should_fail_pass']}/{stats['should_fail_total']} "
+            f"  {ch:12s} {stats['pass']:3d}/{stats['total']:3d} "
+            f"({stats['pass_rate_pct']:5.1f}%) "
+            f"sim={stats['sim_pass']}/{stats['sim_total']} "
+            f"sf={stats['should_fail_pass']}/{stats['should_fail_total']} "
             f"crash={stats['crash']} timeout={stats['timeout']}"
         )
 
@@ -1092,7 +1149,8 @@ def main() -> int:
         print(f"\nFirst {args.dump_failures} failures:", file=sys.stderr)
         for f in report["failures"][: args.dump_failures]:
             print(
-                f"  [{f['status']}] {f['path']} (mode={f['mode']}, sf={f['should_fail']}, rc={f['rc']}): "
+                f"  [{f['status']}] {f['path']} "
+                f"(mode={f['mode']}, sf={f['should_fail']}, rc={f['rc']}): "
                 f"{f['reason']} | {f['diagnostic']}",
                 file=sys.stderr,
             )

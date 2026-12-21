@@ -1,17 +1,17 @@
 // =============================================================================
 // svpp_sim/src/hvl_gc.cpp — Automatic Cycle-Safe Mark-and-Sweep HVL Heap GC
 // =============================================================================
-//
-// Traces all reachable HVL handles from deterministic roots (signals / static
-// fields / UVM resource & config DBs, live process frames & locals, pending
-// NBA / strobe / monitor / deferred-assert snapshots, mailboxes, covergroups,
-// and DPI/VPI pinned handles) and reclaims unreachable OOP class objects,
-// dynamic arrays, queues, associative arrays, and local string pool entries
-// into O(1) LIFO free lists.
-//
-// Runs ONLY at exact safepoints (`sync_call_depth == 0`) so no C++ stack
-// temporaries can ever be prematurely reclaimed.
-// =============================================================================
+
+/// @file hvl_gc.cpp
+/// @brief Automatic cycle-safe mark-and-sweep garbage collector for `HvlHeap`.
+///
+/// Traces all reachable HVL handles from deterministic roots (signals, static
+/// fields, live process frames & locals, pending/delayed NBA queues, strobe &
+/// file-strobe snapshots, deferred assertions, active SVA sequence/property
+/// locals & match calls, mailboxes, covergroups, and pinned handles) and
+/// reclaims unreachable objects, dynamic containers, and local string pool
+/// entries. Runs only at safepoints (`sync_call_depth == 0`) and resets
+/// recycled `ObjectId` state on any attached `ConstraintSolver`.
 
 #include <algorithm>
 #include <cstdint>
@@ -42,7 +42,7 @@ struct WorkItem {
 }  // namespace
 
 HvlGcStats Kernel::Impl::CollectGarbageNow() {
-  if (owner_kernel_ == nullptr) {
+  if (owner_kernel_ == nullptr || sync_call_depth > 0u) {
     return hvl_heap.GcStats();
   }
   const ir::SimDesign& design = owner_kernel_->design_;
@@ -228,6 +228,50 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     }
   };
 
+  // Collect all embedded handle bit offsets declared anywhere in the design so
+  // untyped wide structs (e.g. mailbox payloads or untyped snapshots) are traced.
+  std::vector<uint32_t> known_embedded_offsets;
+  auto add_known_offsets = [&](const std::vector<uint32_t>& offs) {
+    for (uint32_t off : offs) {
+      if (std::ranges::find(known_embedded_offsets, off) == known_embedded_offsets.end()) {
+        known_embedded_offsets.push_back(off);
+      }
+    }
+  };
+  for (const ir::SimSignal& s : design.signals) {
+    for (const ir::StructFieldInfo& sf : s.struct_fields) {
+      if (sf.width == 64u && !sf.is_real) {
+        if (std::ranges::find(known_embedded_offsets, sf.lsb_offset) ==
+            known_embedded_offsets.end()) {
+          known_embedded_offsets.push_back(sf.lsb_offset);
+        }
+      }
+    }
+  }
+  for (const ir::SimProcess& p : design.processes) {
+    for (const ir::LocalSlotMeta& lm : p.locals) {
+      add_known_offsets(lm.embedded_handle_offsets);
+    }
+  }
+  for (const ir::SimSubprogram& sp : design.subprograms) {
+    for (const ir::LocalSlotMeta& lm : sp.locals) {
+      add_known_offsets(lm.embedded_handle_offsets);
+    }
+  }
+  for (const ir::SimClassDef& cd : design.classes) {
+    for (const ir::ClassFieldMeta& fm : cd.fields) {
+      add_known_offsets(fm.embedded_handle_offsets);
+    }
+  }
+
+  auto mark_wide_or_conservative = [&](const Logic4& val) {
+    if (val.Width() == 64u && !val.IsSigned()) {
+      mark_conservative_val(val);
+    } else if (val.Width() > 64u && !known_embedded_offsets.empty()) {
+      mark_embedded_handles(val, known_embedded_offsets);
+    }
+  };
+
   // 1. Roots: all design signals (modules, interfaces, packages, class static fields, UVM DBs).
   for (size_t i = 0; i < design.signals.size(); ++i) {
     const ir::SimSignal& s = design.signals[i];
@@ -290,7 +334,7 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
           }
         }
       } else {
-        mark_conservative_val(*lv);
+        mark_wide_or_conservative(*lv);
       }
     }
   };
@@ -307,8 +351,28 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     const auto* active_metas = ActiveLocalMetasForProc(design, pid);
     trace_locals_with_metas(pr.locals, pr.shared_local_cells, active_metas);
 
-    const std::vector<ir::LocalSlotMeta>* prev_frame_metas =
-        (pi < design.processes.size()) ? &design.processes[pi].locals : nullptr;
+    const std::vector<ir::LocalSlotMeta>* prev_frame_metas = nullptr;
+    if (pi < design.processes.size()) {
+      prev_frame_metas = &design.processes[pi].locals;
+    } else if (pr.origin_subprogram_id.has_value() &&
+               *pr.origin_subprogram_id < design.subprograms.size()) {
+      prev_frame_metas = &design.subprograms[*pr.origin_subprogram_id].locals;
+    } else {
+      ProcessId anc = pr.parent_proc;
+      size_t hops = 0u;
+      while (anc.IsValid() && anc.Index() < procs.size() && hops++ < procs.size()) {
+        if (anc.Index() < design.processes.size()) {
+          prev_frame_metas = &design.processes[anc.Index()].locals;
+          break;
+        }
+        if (procs[anc.Index()].origin_subprogram_id.has_value() &&
+            *procs[anc.Index()].origin_subprogram_id < design.subprograms.size()) {
+          prev_frame_metas = &design.subprograms[*procs[anc.Index()].origin_subprogram_id].locals;
+          break;
+        }
+        anc = procs[anc.Index()].parent_proc;
+      }
+    }
     for (const ExecFrame& fr : pr.frames) {
       if (fr.saved_this.IsValid()) {
         mark_object(fr.saved_this.raw);
@@ -342,14 +406,44 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
   };
   trace_nba_queue(nba_signal_queue);
   trace_nba_queue(re_nba_signal_queue);
+  for (const auto& [ts, slot] : time_wheel) {
+    (void)ts;
+    trace_nba_queue(slot.delayed_nba_signals);
+    trace_nba_queue(slot.delayed_re_nba_signals);
+  }
 
   auto trace_snapshot_locals = [&](const std::vector<Logic4>& snap) {
     for (const Logic4& lv : snap) {
-      mark_conservative_val(lv);
+      mark_wide_or_conservative(lv);
     }
   };
   for (const StrobeEntry& se : strobe_queue) {
     trace_snapshot_locals(se.locals_snapshot);
+  }
+  for (const FileStrobeEntry& fse : file_strobe_queue) {
+    trace_snapshot_locals(fse.locals_snapshot);
+  }
+  for (const QueuedSvaMatchCall& mc : pending_sva_match_calls) {
+    trace_snapshot_locals(mc.locals);
+  }
+  {
+    std::vector<const std::vector<Logic4>*> sva_locals;
+    for (const SvaMonitorState& mon : sva_monitors) {
+      for (const SvaPropAttempt& pa : mon.prop_attempts) {
+        detail::CollectSvaPropLocalsForGc(pa.root.get(), sva_locals);
+      }
+      for (const detail::SvaMultiClkAttemptPtr& mc : mon.multiclk_attempts) {
+        detail::CollectSvaMultiClkLocalsForGc(mc.get(), sva_locals);
+      }
+      for (const detail::SvaSeqRuntimePtr& ev : mon.event_attempts) {
+        detail::CollectSvaSeqLocalsForGc(ev.get(), sva_locals);
+      }
+    }
+    for (const std::vector<Logic4>* lvec : sva_locals) {
+      if (lvec != nullptr) {
+        trace_snapshot_locals(*lvec);
+      }
+    }
   }
   for (const DeferredAssertEntry& da : observed_deferred_asserts) {
     trace_snapshot_locals(da.locals_snapshot);
@@ -382,6 +476,9 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     const MailboxSlot& mb = hvl_heap.Mailboxes()[i];
     for (const HvlValue& hv : mb.queue) {
       mark_hvl_value_as_handle(hv, false);
+      if (!hv.is_string && hv.bits.Width() > 64u && !known_embedded_offsets.empty()) {
+        mark_embedded_handles(hv.bits, known_embedded_offsets);
+      }
     }
   }
   for (ObjectId pin : pinned_objects) {
@@ -509,7 +606,15 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     }
   }
 
-  // 6. Sweep unmarked HVL objects, containers, and local string pool entries.
+  // 6. Reset constraint-solver per-object state (e.g. `randc` history) for every
+  //    ObjectId about to be recycled, then sweep unmarked objects, containers & strings.
+  if (owner_kernel_->solver_ != nullptr) {
+    for (size_t i = 1u; i < n_obj; ++i) {
+      if (hvl_heap.IsObjectAlive(static_cast<uint32_t>(i)) && marked_objects[i] == 0u) {
+        owner_kernel_->solver_->ResetObjectState(ObjectId(static_cast<uint32_t>(i)));
+      }
+    }
+  }
   hvl_heap.SweepUnmarked(marked_objects, marked_queues, marked_dyn_arrays, marked_assoc_arrays);
 
   uint64_t reclaimed_strs = 0u;
@@ -542,6 +647,9 @@ void Kernel::Impl::MaybeRunAutoGc() {
 }
 
 HvlGcStats Kernel::CollectGarbage() {
+  if (impl_->sync_call_depth > 0u) {
+    return impl_->hvl_heap.GcStats();
+  }
   return impl_->CollectGarbageNow();
 }
 

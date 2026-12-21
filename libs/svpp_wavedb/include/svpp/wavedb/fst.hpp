@@ -1,11 +1,11 @@
 // =============================================================================
-// svpp/wavedb/fst.hpp — Native Pure-C++23 GTKWave FST Streaming Writer & Hook
+// svpp/wavedb/fst.hpp — Native C++23 Binary FST Streaming Writer & PhaseHook
 // =============================================================================
 //
 // HOW THIS MODULE WORKS
 // ---------------------
-// Implements the standard GTKWave Fast Signal Trace (FST) binary waveform format
-// in pure C++23 (`-fno-exceptions -fno-rtti`) using system `zlib` compression:
+// Implements the standard Fast Signal Trace (FST) binary waveform format in
+// C++23 (`-fno-exceptions -fno-rtti`) using system `zlib` compression:
 //
 //   FST File Layout:
 //     [Block 0: FST_BL_HDR (330B)]     start/end time, handle count, timescale
@@ -21,6 +21,10 @@
 // supports IEEE 1800 §21.7.1.2 selective `$dumpvars(depth, scope)` filtering.
 // `FstRecorder` wraps `FstWriter` as a live `svpp::sim::PhaseHook`.
 // =============================================================================
+
+/// @file fst.hpp
+/// @brief Public streaming binary FST waveform writer (`FstWriter`) and live
+///        simulation recorder hook (`FstRecorder`).
 
 #pragma once
 
@@ -40,59 +44,106 @@
 
 namespace svpp::wavedb {
 
-/// Streaming GTKWave FST binary waveform writer with zlib compression.
+/// @brief Streaming binary FST waveform writer with zlib block compression.
 class FstWriter {
  public:
+  /// @brief Descriptor for an explicit signal passed to `OpenSignals()`.
+  struct SignalSpec {
+    std::string path;      ///< Full hierarchical signal path (empty skips/hides signal).
+    uint32_t width = 1;    ///< Signal bit width (`64` when `is_real` is `true`).
+    bool is_wire = false;  ///< `true` for net/wire variables; `false` for reg/logic variables.
+    bool is_real = false;  ///< `true` for IEEE-754 `real` variables.
+  };
+
+  /// @brief Constructs an unopened FST writer.
   FstWriter();
+
+  /// @brief Automatically flushes and closes the FST file if still open.
   ~FstWriter();
 
   FstWriter(const FstWriter&) = delete;
   FstWriter& operator=(const FstWriter&) = delete;
 
-  /// Opens an FST file from a compiled `SimDesign`, applying optional `$dumpvars` filtering.
+  /// @brief Opens an FST file from an elaborated `SimDesign`, applying optional `$dumpvars`
+  /// filtering.
+  /// @param path Output `.fst` filesystem path.
+  /// @param design Elaborated simulation design.
+  /// @param filter Selective scope/depth/timescale/limit filter.
+  /// @return `OkStatus()` on success, or `ErrorCode::kIo` on failure.
   [[nodiscard]] Status Open(const std::filesystem::path& path, const ir::SimDesign& design,
                             const FstDumpFilter& filter = {});
 
-  /// Opens an FST file from explicit signal metadata (used by `WaveDb::WriteFst`).
-  struct SignalSpec {
-    std::string path;
-    uint32_t width = 1;
-    bool is_wire = false;
-    bool is_real = false;
-  };
+  /// @brief Opens an FST file from explicit signal metadata (used by `WaveDb::WriteFst`).
+  /// @param path Output `.fst` filesystem path.
+  /// @param signals Ordered signal specifications.
+  /// @param filter Selective scope/depth/timescale/limit filter.
+  /// @return `OkStatus()` on success, or `ErrorCode::kIo` on failure.
   [[nodiscard]] Status OpenSignals(const std::filesystem::path& path,
                                    const std::vector<SignalSpec>& signals,
                                    const FstDumpFilter& filter = {});
 
-  /// Records t=0 initial values for all signals (indexed by `SignalId` or spec index).
+  /// @brief Records t=0 initial values for all signals (indexed by `SignalId` or spec index).
+  /// @param time Initial simulation timestamp.
+  /// @param values Initial 4-state values matching signal declaration order.
   void WriteInitial(uint64_t time, const std::vector<Logic4>& values);
 
-  /// Records t=0 initial values for all included multidimensional unpacked array elements.
+  /// @brief Records t=0 initial values for all included multidimensional unpacked array elements.
+  /// @param time Initial simulation timestamp.
+  /// @param design Elaborated simulation design.
+  /// @param state Initial kernel `StateBuffer`.
   void WriteInitialArrays(uint64_t time, const ir::SimDesign& design, const StateBuffer& state);
 
-  /// Records a single signal value transition at `time` (non-decreasing).
+  /// @brief Records a single signal value transition at non-decreasing timestamp @p time.
+  /// @param time Simulation timestamp.
+  /// @param id Target signal ID.
+  /// @param value Committed 4-state value.
   void RecordChange(uint64_t time, SignalId id, const Logic4& value);
 
-  /// Records a multidimensional unpacked array element transition at `time`.
+  /// @brief Records a multidimensional unpacked array element transition at @p time.
+  /// @param time Simulation timestamp.
+  /// @param arr Target array ID.
+  /// @param linear_idx Zero-based flattened element index.
+  /// @param value Committed 4-state element value.
   void RecordArrayChange(uint64_t time, ArrayId arr, uint32_t linear_idx, const Logic4& value);
 
-  /// Enables or disables value-change recording (`$dumpoff` / `$dumpon`).
+  /// @brief Enables or disables value-change recording (`$dumpoff` / `$dumpon`).
+  /// @param enabled `true` to record transitions, `false` to pause recording.
   void SetDumpingEnabled(bool enabled) noexcept;
 
-  /// Sets `$dumplimit(bytes)` hard size cap (`0` = unlimited).
+  /// @brief Sets the `$dumplimit(bytes)` hard size cap (`0` = unlimited).
+  /// @param limit_bytes Maximum output size in bytes.
   void SetDumpLimitBytes(uint64_t limit_bytes) noexcept;
 
-  /// Explicitly flushes buffered VCDATA block and output stream (`$dumpflush`).
+  /// @brief Explicitly flushes the buffered VCDATA block and output stream (`$dumpflush`).
+  /// @return `OkStatus()` on success, or any deferred/flush I/O error.
   [[nodiscard]] Status Flush();
 
-  /// Flushes pending VCDATA block, writes GEOM + HIER blocks, back-patches HDR, and closes.
+  /// @brief Flushes pending VCDATA, writes GEOM + HIER blocks, back-patches HDR, and closes.
+  /// @return `OkStatus()` on success, or any deferred/close I/O error.
   [[nodiscard]] Status Close();
 
+  /// @brief Returns whether the FST file is currently open.
+  /// @return `true` if open.
   [[nodiscard]] bool IsOpen() const noexcept;
+
+  /// @brief Returns whether value-change recording is currently enabled.
+  /// @return `true` if dumping is enabled.
   [[nodiscard]] bool IsDumpingEnabled() const noexcept;
+
+  /// @brief Returns whether recording stopped due to reaching `$dumplimit`.
+  /// @return `true` if the byte dump limit was reached.
   [[nodiscard]] bool HitDumpLimit() const noexcept;
+
+  /// @brief Returns the total number of bytes written to the FST stream so far.
+  /// @return Written byte count.
   [[nodiscard]] uint64_t BytesWritten() const noexcept;
+
+  /// @brief Returns the number of VCDATA blocks flushed to disk so far.
+  /// @return Flushed VCDATA block count.
   [[nodiscard]] uint64_t FlushedBlockCount() const noexcept;
+
+  /// @brief Returns the number of signals included after applying `FstDumpFilter`.
+  /// @return Included FST handle count.
   [[nodiscard]] uint64_t IncludedSignalCount() const noexcept;
 
  private:
@@ -100,25 +151,70 @@ class FstWriter {
   std::unique_ptr<Impl> impl_;
 };
 
-/// Live `svpp::sim::PhaseHook` streaming value changes directly into an `FstWriter`
-/// (optionally forwarding every hook event to a secondary `PhaseHook`, e.g. `WaveDbRecorder`).
+/// @brief Live `svpp::sim::PhaseHook` streaming value changes directly into an `FstWriter`
+///        (optionally chaining every hook event to a secondary `PhaseHook`, e.g. `WaveDbRecorder`).
 class FstRecorder final : public sim::PhaseHook {
  public:
+  /// @brief Constructs an FST recorder bound to @p writer and @p design.
+  /// @param writer Open `FstWriter` destination (must outlive this recorder).
+  /// @param design Elaborated simulation design.
+  /// @param chained Optional secondary `PhaseHook` receiving all forwarded events.
   FstRecorder(FstWriter& writer, const ir::SimDesign& design, sim::PhaseHook* chained = nullptr);
 
+  /// @brief Captures initial t=0 signal and array values into `writer_`.
+  /// @param state Initial kernel `StateBuffer`.
   void CaptureInitial(const StateBuffer& state);
 
+  /// @brief Records a signal change into FST and forwards to `chained_`.
+  /// @param time Simulation timestamp.
+  /// @param delta Delta-cycle index.
+  /// @param sig Changed signal ID.
+  /// @param value Newly committed 4-state value.
+  /// @param driver Driving process ID.
   void OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
                      ProcessId driver) override;
+
+  /// @brief Records an array element change into FST and forwards to `chained_`.
+  /// @param time Simulation timestamp.
+  /// @param delta Delta-cycle index.
+  /// @param arr Modified array ID.
+  /// @param linear_idx Zero-based flattened element index.
+  /// @param value Newly committed 4-state value.
+  /// @param driver Driving process ID.
   void OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr, uint32_t linear_idx,
                           const Logic4& value, ProcessId driver) override;
+
+  /// @brief Forwards a branch decision event to `chained_`.
+  /// @param decision Branch decision metadata.
   void OnBranchDecision(const sim::BranchDecision& decision) override;
+
+  /// @brief Forwards an SVA assertion event to `chained_`.
+  /// @param event Assertion event.
   void OnAssertionEvent(const sim::AssertionEvent& event) override;
+
+  /// @brief Forwards a coverage `illegal_bins` hit to `chained_`.
+  /// @param hit Illegal-bin hit record.
   void OnIllegalBinHit(const sim::IllegalBinHit& hit) override;
+
+  /// @brief Forwards a UPF power-domain event to `chained_`.
+  /// @param event Power-domain event.
   void OnPowerDomainEvent(const sim::PowerDomainEvent& event) override;
+
+  /// @brief Forwards a UPF PST transition event to `chained_`.
+  /// @param event PST transition event.
   void OnPstTransitionEvent(const sim::PstTransitionEvent& event) override;
+
+  /// @brief Applies `$dumpoff`/`$dumpon`/`$dumplimit`/`$dumpflush` to `writer_` and forwards.
+  /// @param event Dump control event.
   void OnDumpControl(const sim::DumpControlEvent& event) override;
+
+  /// @brief Forwards a transaction stream event to `chained_`.
+  /// @param event Transaction event.
   void OnTransactionEvent(const sim::TransactionEvent& event) override;
+
+  /// @brief Forwards a Postponed region callback to `chained_`.
+  /// @param time Current quiescent timestamp.
+  /// @param state Read-only settled `StateBuffer`.
   void OnPostponed(uint64_t time, const StateBuffer& state) override;
 
  private:

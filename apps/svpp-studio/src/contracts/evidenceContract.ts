@@ -14,6 +14,7 @@ import type {
   PromptIntentKind,
 } from "../types";
 
+/** Normalized node rendered by `ConeSchematic` from either flat or nested evidence packets. */
 export interface NormalizedConeNode {
   id: string;
   signal: string;
@@ -29,22 +30,32 @@ export interface NormalizedConeNode {
   role: "target" | "hop" | "origin";
 }
 
+/** Directed causal edge connecting an upstream driver node to a downstream load node. */
 export interface NormalizedConeEdge {
   id: string;
   from: string;
   to: string;
 }
 
+/** Title, nodes, and edges ready for ELK.js layout in `ConeSchematic`. */
 export interface NormalizedConeGraph {
   title: string;
   nodes: NormalizedConeNode[];
   edges: NormalizedConeEdge[];
 }
 
+/** Returns `true` when an `svAgent` prompt intent does not require simulation evidence. */
 export function isConversationalIntent(intent?: PromptIntentKind | null): boolean {
   return intent === "conversational" || intent === "general_sv";
 }
 
+/**
+ * Normalizes both flat native C++23 and nested preview `svpp.evidence/1` packets
+ * (`active_driver_cone` / `find_x_origin`) into a uniform DAG for `ConeSchematic`.
+ *
+ * @param evidence - Latest evidence packet or `null`.
+ * @returns Normalized cone graph with title, nodes, and directed edges.
+ */
 export function normalizeConeGraph(evidence: EvidencePacket | null): NormalizedConeGraph {
   if (!evidence) return { title: "No causal cone active", nodes: [], edges: [] };
 
@@ -230,6 +241,12 @@ export function normalizeConeGraph(evidence: EvidencePacket | null): NormalizedC
   return { title: `Active packet: ${evidence.kind}`, nodes: [], edges: [] };
 }
 
+/**
+ * Normalizes a `diff_traces` evidence packet into a consistent {@link DiffTracesPayload}.
+ *
+ * @param evidence - Active evidence packet or `null`.
+ * @returns Normalized diff payload, or `null` if the packet is not a `diff_traces` result.
+ */
 export function normalizeDiffTracesPayload(
   evidence: EvidencePacket | null,
 ): DiffTracesPayload | null {
@@ -270,6 +287,12 @@ export function normalizeDiffTracesPayload(
   };
 }
 
+/**
+ * Extracts all evaluated RTL branch predicates (`if`/`case`) carried inside an evidence packet.
+ *
+ * @param evidence - Active evidence packet or `null`.
+ * @returns Flat list of branch outcome records for `SourceView` branch pills.
+ */
 export function extractBranchOutcomes(evidence: EvidencePacket | null): PacketBranchOutcome[] {
   if (!evidence) return [];
   const out: PacketBranchOutcome[] = [];
@@ -291,6 +314,7 @@ export function extractBranchOutcomes(evidence: EvidencePacket | null): PacketBr
   return out;
 }
 
+/** Formats a concise metadata badge summarizing an evidence packet's kind and size. */
 export function extractEvidenceMetaLabel(evidence: EvidencePacket): string {
   if (evidence.token_estimate != null) {
     return `${evidence.kind} · ~${evidence.token_estimate}/${evidence.max_tokens ?? 1024} tok`;
@@ -310,6 +334,7 @@ export function extractEvidenceMetaLabel(evidence: EvidencePacket): string {
   return evidence.kind;
 }
 
+/** Validates and parses a raw host payload into an {@link OllamaStatusPayload}. */
 export function parseOllamaStatus(raw: unknown): OllamaStatusPayload | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;
@@ -333,6 +358,7 @@ export function parseOllamaStatus(raw: unknown): OllamaStatusPayload | null {
   };
 }
 
+/** Validates and parses a raw host payload into an {@link OllamaJobStatus}. */
 export function parseOllamaJob(raw: unknown): OllamaJobStatus | null {
   if (!raw || typeof raw !== "object") return null;
   const r = raw as Record<string, unknown>;

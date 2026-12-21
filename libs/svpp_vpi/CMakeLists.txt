@@ -1,6 +1,10 @@
 add_library(svpp_vpi STATIC
   src/vpi_session.cpp
+  src/vpi_value_codec.cpp
+  src/vpi_cocotb.cpp
+  src/vpi_gen_hierarchy.cpp
   src/vpi_handles.cpp
+  src/vpi_props.cpp
   src/vpi_abi.cpp
   src/vpi_delays.cpp
   src/vpi_checkpoint.cpp

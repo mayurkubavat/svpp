@@ -6,6 +6,7 @@ add_library(
   src/hvl_builtins.cpp
   src/kernel_ops.cpp
   src/kernel_pure_eval.cpp
+  src/kernel_pure_stmt.cpp
   src/kernel_fastpath.cpp
   src/kernel_parallel.cpp
   src/ir_cache_expr_codec.cpp
@@ -14,24 +15,37 @@ add_library(
   src/ir_native_codegen.cpp
   src/ir_sec_btor2.cpp
   src/kernel_scheduler.cpp
+  src/kernel_scheduler_init.cpp
   src/kernel_regions.cpp
+  src/kernel_regions_assert.cpp
   src/kernel_state.cpp
+  src/kernel_state_lval.cpp
   src/clocking_runtime.cpp
   src/kernel_expr.cpp
   src/kernel_expr_4state.cpp
+  src/kernel_expr_sysfunc.cpp
   src/kernel_rnm.cpp
   src/kernel_types_ext.cpp
+  src/kernel_force_ref.cpp
   src/kernel_array_methods.cpp
   src/kernel_hvl.cpp
+  src/kernel_hvl_method.cpp
+  src/kernel_dpi_call.cpp
   src/kernel_crv_cov.cpp
+  src/kernel_crv_cov_rand.cpp
   src/kernel_systasks.cpp
+  src/kernel_sync_call.cpp
   src/kernel_file_io.cpp
+  src/kernel_readmem.cpp
   src/kernel_timescale_fmt.cpp
   src/kernel_scan.cpp
   src/kernel_stmt.cpp
+  src/kernel_stmt_exec.cpp
   src/kernel_xprop.cpp
+  src/kernel_xprop_eval.cpp
   src/kernel_xprop_ext.cpp
   src/kernel_gls_timing.cpp
+  src/kernel_gls_timing_paths.cpp
   src/kernel_gls_tchk.cpp
   src/kernel_gls_sdf_annotate.cpp
   src/kernel_gls_waiver_solver.cpp
@@ -41,18 +55,27 @@ add_library(
   src/kernel_process_ipc.cpp
   src/kernel_safety.cpp
   src/kernel_sva.cpp
+  src/kernel_sva_sampled.cpp
+  src/kernel_sva_prop.cpp
   src/kernel_sva_ext.cpp
   src/kernel_sva_multiclk.cpp
+  src/kernel_sva_multiclk_seq.cpp
   src/kernel_sva_control.cpp
   src/debug_control.cpp
+  src/kernel_debug_force.cpp
   src/kernel_profiler_debug.cpp
   src/kernel_dump_tr.cpp
   src/checkpoint.cpp
+  src/checkpoint_load.cpp
   src/checkpoint_hvl.cpp
+  src/checkpoint_ext.cpp
   src/code_coverage.cpp
+  src/code_coverage_fsm.cpp
   src/code_coverage_mcdc.cpp
+  src/code_coverage_rollup.cpp
   src/code_coverage_report.cpp
   src/ucis_db.cpp
+  src/ucis_db_xml.cpp
   src/ucis_exclusions.cpp
   src/ucis_merge_rank.cpp
   src/dpi_export_runtime.cpp

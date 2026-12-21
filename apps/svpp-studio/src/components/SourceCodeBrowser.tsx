@@ -30,6 +30,7 @@ function unitKindBadge(kind: string): string {
   }
 }
 
+/** Sidebar file and module/signal outline tree for navigating attached RTL sources. */
 export function SourceBrowserSidebar({
   outline,
   sourceFiles,
@@ -226,6 +227,7 @@ export function SourceBrowserSidebar({
   );
 }
 
+/** Results strip displaying driver, load, or declaration trace hits in `svSource`. */
 export function SourceTraceResultsStrip({
   trace,
   activeFile,
@@ -360,6 +362,7 @@ export function SourceTraceResultsStrip({
   );
 }
 
+/** Position and resolved token metadata for the `svSource` right-click menu. */
 export interface SourceContextMenuState {
   x: number;
   y: number;
@@ -369,6 +372,7 @@ export interface SourceContextMenuState {
   valueAtC1: string | null;
 }
 
+/** Portal context menu offering driver/load/declaration trace and breakpoint actions in `svSource`. */
 export function SourceContextMenu({
   menu,
   file,

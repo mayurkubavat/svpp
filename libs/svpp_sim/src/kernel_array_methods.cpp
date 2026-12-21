@@ -3,6 +3,9 @@
 //                                              Locator, Ordering & Reductions
 // =============================================================================
 
+/// @file kernel_array_methods.cpp
+/// @brief IEEE 1800-2023 §7.12 array locator, ordering, and reduction method evaluation.
+
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>

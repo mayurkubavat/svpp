@@ -3,6 +3,7 @@
 import type { MouseEvent, RefObject } from "react";
 import { formatTimeWithUnit, type TimescaleMeta } from "./timescale";
 
+/** Props for {@link WaveVerticalScrollbar}. */
 export interface WaveVerticalScrollbarProps {
   trackRef: RefObject<HTMLDivElement>;
   canScrollY: boolean;
@@ -18,6 +19,7 @@ export interface WaveVerticalScrollbarProps {
   onThumbMouseDown: (e: MouseEvent<HTMLDivElement>) => void;
 }
 
+/** Always-visible vertical scrollbar with step buttons for scrolling `svWave` rows. */
 export function WaveVerticalScrollbar({
   trackRef,
   canScrollY,
@@ -90,6 +92,7 @@ export function WaveVerticalScrollbar({
   );
 }
 
+/** Props for {@link WaveHorizontalScrollbar}. */
 export interface WaveHorizontalScrollbarProps {
   trackRef: RefObject<HTMLDivElement>;
   isZoomedIn: boolean;
@@ -106,6 +109,7 @@ export interface WaveHorizontalScrollbarProps {
   onThumbMouseDown: (e: MouseEvent<HTMLDivElement>) => void;
 }
 
+/** Always-visible horizontal scrollbar for panning zoomed `svWave` time windows. */
 export function WaveHorizontalScrollbar({
   trackRef,
   isZoomedIn,

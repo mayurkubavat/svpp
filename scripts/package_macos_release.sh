@@ -18,7 +18,8 @@ REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "${REPO_ROOT}"
 
 MODE=""
-VERSION="1.10.0"
+DEFAULT_VERSION="$(sed -nE 's/^[[:space:]]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n 1)"
+VERSION="${DEFAULT_VERSION:-1.12.0}"
 BUILD_NUMBER="1"
 MIN_MACOS="14.0"
 OUT_DIR="${REPO_ROOT}/out/dist/macos"
@@ -38,7 +39,7 @@ Usage: scripts/package_macos_release.sh --mode <mas|direct> [options]
 
 Options:
   --mode <mas|direct>       Release channel (required)
-  --version <semver>        CFBundleShortVersionString (default: 1.10.0)
+  --version <semver>        CFBundleShortVersionString (default: version from CMakeLists.txt)
   --build <int>             CFBundleVersion (default: 1)
   --min-macos <ver>         LSMinimumSystemVersion (default: 14.0)
   --out-dir <dir>           Output directory (default: out/dist/macos)
@@ -77,7 +78,7 @@ MAS_BUILD_DIR="${REPO_ROOT}/out/build/release-mas"
 DIRECT_BUILD_DIR="${REPO_ROOT}/out/build/release"
 
 if [[ "${SKIP_BUILD}" -eq 0 ]]; then
-  echo "==> Building fresh SV++ Studio frontend (apps/svpp-studio/dist/)"
+  echo "==> Building fresh SV++ workbench frontend (apps/svpp-studio/dist/)"
   (
     cd apps/svpp-studio
     if [[ ! -d node_modules ]]; then
@@ -99,6 +100,7 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
       -DSVPP_ENABLE_CRAVE=OFF \
       -DSVPP_ENABLE_FC4SC=OFF \
       -DSVPP_ENABLE_LP=OFF \
+      -DSVPP_ENABLE_AMS=OFF \
       -DSVPP_MAS_SANDBOX=ON
     cmake --build "${MAS_BUILD_DIR}" --target svpp-studio -j 6
   else

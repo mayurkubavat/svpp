@@ -9,6 +9,7 @@ import type {
   WaveSegment,
 } from "../types";
 
+/** Built-in per-signal trace color presets selectable in `svWave`. */
 export const TRACE_COLOR_PRESETS: readonly {
   id: TraceColorPreset;
   label: string;
@@ -23,25 +24,30 @@ export const TRACE_COLOR_PRESETS: readonly {
   { id: "violet", label: "Violet", hex: "#7C3AED" },
 ];
 
+/** Pixel heights corresponding to each {@link TraceRowHeight} preset. */
 export const ROW_HEIGHT_PX: Record<TraceRowHeight, number> = {
   compact: 22,
   normal: 28,
   tall: 44,
 };
 
+/** Resolves a {@link TraceRowHeight} preset to its pixel height (defaults to `"normal"`). */
 export function rowHeightPx(height?: TraceRowHeight): number {
   return ROW_HEIGHT_PX[height ?? "normal"] ?? ROW_HEIGHT_PX.normal;
 }
 
+/** Resolves a {@link TraceColorPreset} to its CSS hex color string, or `null` for `"default"`. */
 export function colorHexForPreset(preset?: TraceColorPreset): string | null {
   if (!preset || preset === "default") return null;
   return TRACE_COLOR_PRESETS.find((c) => c.id === preset)?.hex ?? null;
 }
 
+/** Strips SystemVerilog (`N'b`) or `0b` prefixes and underscores from a binary literal string. */
 export function stripBinPrefix(raw: string): string {
   return raw.trim().replace(/^(?:0[bB]|\d+'[sS]?[bB])/, "").replace(/_/g, "");
 }
 
+/** Strips SystemVerilog (`N'h`) or `0x` prefixes and underscores from a hexadecimal literal string. */
 export function stripHexPrefix(raw: string): string {
   return raw.trim().replace(/^(?:0[xX]|\d+'[sS]?[hH])/, "").replace(/_/g, "");
 }
@@ -50,6 +56,7 @@ function isAllLogicChar(s: string, ch: string): boolean {
   return s.length > 0 && s.toLowerCase().split("").every((c) => c === ch);
 }
 
+/** Converts a clean 2-state binary string to an arbitrary-precision unsigned decimal string. */
 export function computeUnsignedDecFromBin(bin: string): string | null {
   if (!bin || !/^[01]+$/.test(bin)) return null;
   try {
@@ -59,6 +66,7 @@ export function computeUnsignedDecFromBin(bin: string): string | null {
   }
 }
 
+/** Converts a clean 2-state binary string to a two's-complement signed decimal string. */
 export function computeSignedDecFromBin(bin: string, width: number): string | null {
   if (!bin || !/^[01]+$/.test(bin)) return null;
   const w = Math.max(width, bin.length);
@@ -74,6 +82,7 @@ export function computeSignedDecFromBin(bin: string, width: number): string | nu
   }
 }
 
+/** Converts a 4-state binary string of given bit width into lowercase nibble-aligned hex. */
 export function binToHexNormalized(bin: string, width: number): string {
   const w = Math.max(1, width);
   const padCh = bin.length > 0 && /[xXzZ]/.test(bin[0]) ? bin[0].toLowerCase() : "0";
@@ -90,6 +99,7 @@ export function binToHexNormalized(bin: string, width: number): string {
   return out;
 }
 
+/** Converts a 4-state binary string of given bit width into octal digits preserving X/Z. */
 export function binToOctNormalized(bin: string, width: number): string {
   const w = Math.max(1, width);
   const padCh = bin.length > 0 && /[xXzZ]/.test(bin[0]) ? bin[0].toLowerCase() : "0";
@@ -189,6 +199,7 @@ function formatNormalizedBus(
   }
 }
 
+/** Formats a single waveform segment value for canvas bus pills according to `radix`. */
 export function formatSegValue(
   seg: WaveSegment,
   width: number,
@@ -210,6 +221,7 @@ export function formatSegValue(
   );
 }
 
+/** Formats a signal row's cursor-C1 value for the gutter readout according to `radix`. */
 export function formatC1Value(row: SignalTraceRow, radix: Radix): string {
   if (row.is_real) return row.dec_at_c1 ?? row.value_at_c1;
   if (row.width <= 1) return row.value_at_c1;
@@ -226,6 +238,7 @@ export function formatC1Value(row: SignalTraceRow, radix: Radix): string {
   );
 }
 
+/** Extracts a single 4-state bit (`"0"`, `"1"`, `"X"`, or `"Z"`) at `bitIndex` from a binary string. */
 export function extractBitChar(
   bin: string,
   width: number,
@@ -243,6 +256,7 @@ export function extractBitChar(
   return "X";
 }
 
+/** Synthesizes a 1-bit {@link SignalTraceRow} for bit `bitIndex` of an expanded multi-bit bus. */
 export function synthesizeBitRow(parent: SignalTraceRow, bitIndex: number): SignalTraceRow {
   const c1Bit = extractBitChar(parent.bin_at_c1, parent.width, bitIndex);
   const segs: WaveSegment[] = parent.segments.map((seg) => {

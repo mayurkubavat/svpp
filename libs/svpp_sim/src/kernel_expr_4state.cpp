@@ -1,3 +1,6 @@
+/// @file kernel_expr_4state.cpp
+/// @brief IEEE 1800-2023 §11.4.13 `inside` and §12.5 `case`/`casez`/`casex` 4-state matcher.
+
 #include <algorithm>
 #include <utility>
 

@@ -1,3 +1,7 @@
+/// @file chat_session.cpp
+/// @brief Multi-turn agent chat session loop, KV-cache metrics, and thread compaction
+///        (`libs/svpp_ai`).
+
 #include "svpp/ai/chat_session.hpp"
 
 #include <fmt/format.h>
@@ -30,7 +34,7 @@ constexpr std::string_view kStaticSystemPromptCore =
     "- Format replies in clean Markdown (headings, bullet lists, tables, and fenced "
     "```systemverilog code blocks). Keep explanations crisp and actionable for senior DV "
     "engineers.\n"
-    "- SV++ CLI reference: `sv++ run <files>`, `sv++ check`, `sv++ diff`, `sv++ mcp`, "
+    "- SV++ CLI reference: `sv++ run <files>`, `sv++ check`, `sv++ diff-traces`, `sv++ mcp`, "
     "`--upf <file>`, `--lp-lint`, `--vcd/--fst`, `--cov-report`, `--vpi <lib>`.";
 
 uint64_t EstimateMessageTokens(const ChatMessage& m) noexcept {
@@ -122,6 +126,7 @@ void ChatThread::ClearTurns() {
   last_metrics = ChatMetrics{};
   prev_estimated_tokens = 0;
   turn_count = 0;
+  context_length_queried = false;
 }
 
 uint64_t ChatThread::EstimateTokens() const noexcept {
@@ -152,9 +157,12 @@ Result<AgentTurnResult> RunAgentTurn(const OllamaClient& client, ChatThread& thr
                                      size_t max_tool_output_bytes) {
   thread.EnsureSystemPrefix();
   const bool had_prior_turn = (thread.turn_count > 0u);
-  const uint32_t ctx_len = (thread.last_metrics.context_length >= 1024u)
-                               ? thread.last_metrics.context_length
-                               : client.QueryModelContextLength(model, cancel);
+  uint32_t ctx_len = thread.last_metrics.context_length;
+  if (!thread.context_length_queried || ctx_len < 1024u) {
+    ctx_len = client.QueryModelContextLength(model, cancel);
+    thread.last_metrics.context_length = ctx_len;
+    thread.context_length_queried = true;
+  }
 
   AgentTurnResult result;
   result.model.assign(model);
@@ -275,6 +283,10 @@ Result<AgentTurnResult> RunAgentTurn(const OllamaClient& client, ChatThread& thr
 
   // Reached max_tool_rounds without a final text response; perform one synthesis round without
   // tools so the user always gets a concrete final reply.
+  if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+    result.cancelled = true;
+    return result;
+  }
   ChatRequest final_req;
   final_req.model.assign(model);
   final_req.messages = thread.messages;
@@ -282,10 +294,16 @@ Result<AgentTurnResult> RunAgentTurn(const OllamaClient& client, ChatThread& thr
       thread.keep_alive.empty() ? std::string(kDefaultKeepAlive) : thread.keep_alive;
   final_req.max_tokens = 1024u;
   final_req.stream = true;
-  SVPP_ASSIGN_OR_RETURN(ChatResponse synth,
-                        client.ChatStream(final_req, callbacks.on_token, cancel));
-  result.content = std::move(synth.content);
-  result.metrics = synth.metrics;
+  auto synth_res = client.ChatStream(final_req, callbacks.on_token, cancel);
+  if (!synth_res.has_value()) {
+    if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
+      result.cancelled = true;
+      return result;
+    }
+    return std::unexpected(synth_res.error());
+  }
+  result.content = std::move(synth_res->content);
+  result.metrics = synth_res->metrics;
   thread.messages.push_back(MakeMsg("assistant", result.content));
   const uint64_t total_est = thread.EstimateTokens();
   UpdateThreadMetrics(thread, result.metrics, ctx_len, total_est, had_prior_turn);
@@ -300,7 +318,7 @@ Result<std::string> CompactThread(const OllamaClient& client, ChatThread& thread
     return std::string("Conversation is already compact (nothing to summarize).");
   }
 
-  // Preserve `messages[0]` (the static KV-cache system prompt) 100% verbatim!
+  // Preserve `messages[0]` (the static KV-cache system prompt) 100% verbatim.
   const ChatMessage frozen_system = thread.messages.front();
 
   std::string transcript;

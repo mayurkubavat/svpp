@@ -19,6 +19,10 @@
 //      identical to single-threaded scalar execution regardless of OS scheduling.
 // =============================================================================
 
+/// @file partition.hpp
+/// @brief Expression type precomputation and deterministic parallel-wave process
+///        partitioning (`PartitionPlan`).
+
 #pragma once
 
 #include <cstdint>
@@ -29,10 +33,10 @@
 
 namespace svpp::ir {
 
-/// Static partitioning of `SimDesign::processes` into worker buckets.
+/// @brief Static partitioning and fast-path eligibility flags for `SimDesign::processes`.
 struct PartitionPlan {
-  uint32_t num_partitions = 1;
-  /// `process_partition[pid.Index()]` gives the partition index `0..num_partitions-1`.
+  uint32_t num_partitions = 1;  ///< Number of parallel worker buckets (`>= 1`).
+  /// `process_partition[pid.Index()]` gives the assigned partition bucket `0..num_partitions-1`.
   std::vector<uint32_t> process_partition;
   /// Processes grouped by partition bucket (each bucket sorted in ascending `ProcessId` order).
   std::vector<std::vector<ProcessId>> buckets;
@@ -52,16 +56,20 @@ struct PartitionPlan {
   std::vector<bool> two_state_cone_eligible;
   /// True when a signal is targeted by any procedural `force`/`release`/`assign`/`deassign`.
   std::vector<bool> signal_is_forced_target;
-  /// True when any process in the design contains a procedural `force`/`release` statement.
+  /// True when any process or subprogram in the design contains a procedural `force`/`release`.
   bool design_has_procedural_force = false;
   /// Static estimated AST operation cost per process (used for load balancing & adaptive cutoff).
   std::vector<uint32_t> process_cost;
 };
 
-/// Precomputes O(1) self-determined `(width, signed)` hints on immutable `IrExpr` nodes.
+/// @brief Precomputes O(1) self-determined `(width, signed)` hints on immutable `IrExpr` nodes.
+/// @param design Elaborated design whose process and subprogram expressions are annotated in place.
 void PrecomputeExprTypes(SimDesign& design);
 
-/// Builds a balanced, deterministic `PartitionPlan` for `design`.
+/// @brief Builds a balanced, deterministic `PartitionPlan` for @p design.
+/// @param design Immutable elaborated simulation design.
+/// @param num_partitions Requested worker partition count (clamped to `>= 1`).
+/// @return Deterministic `PartitionPlan` with LPT-balanced buckets and fast-path eligibility masks.
 [[nodiscard]] PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partitions);
 
 }  // namespace svpp::ir

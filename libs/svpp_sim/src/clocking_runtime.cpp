@@ -2,6 +2,9 @@
 // clocking_runtime.cpp — IEEE 1800-2023 §14 Clocking Block & Interface Array Runtime
 // =============================================================================
 
+/// @file clocking_runtime.cpp
+/// @brief IEEE 1800-2023 §14 clocking block sampling, skew history, and interface-array runtime.
+
 #include <algorithm>
 #include <optional>
 #include <string>

@@ -1,3 +1,8 @@
+/**
+ * @file directive_check.cpp
+ * @brief IEEE 1800-2023 Clause 22 compiler-directive legality checks (`default_nettype`,
+ * `unconnected_drive`, etc.).
+ */
 #include "directive_check.hpp"
 
 #include <fmt/format.h>

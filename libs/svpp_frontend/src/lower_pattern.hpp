@@ -1,3 +1,8 @@
+/**
+ * @file lower_pattern.hpp
+ * @brief Shared packed-struct bit-range normalization helpers for lvalue, expression, and pattern
+ * lowering.
+ */
 #pragma once
 
 #include <fmt/format.h>

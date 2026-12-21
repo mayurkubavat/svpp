@@ -2,6 +2,9 @@
 // kernel_gls_waiver_solver.cpp — §31.9 Negative-Limit Solver, Waivers & Kernel Hooks
 // =============================================================================
 
+/// @file kernel_gls_waiver_solver.cpp
+/// @brief IEEE 1800-2023 §31.9 negative timing-limit solver, tfile waivers, and Kernel GLS hooks.
+
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -401,7 +404,8 @@ void Kernel::Impl::ExecSdfAnnotate(const ir::SimDesign& design, StateBuffer& sta
   std::filesystem::path sdf_path(fval.str);
   if (sdf_path.is_relative() && !active_work_dir.empty()) {
     const auto candidate = active_work_dir / sdf_path;
-    if (std::filesystem::exists(candidate)) {
+    std::error_code exists_ec;
+    if (std::filesystem::exists(candidate, exists_ec) && !exists_ec) {
       sdf_path = candidate;
     }
   }

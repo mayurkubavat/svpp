@@ -12,8 +12,13 @@ import type {
 
 const LITERAL_PRESETS = ["1'b0", "1'b1", "8'h00", "8'hff", "'x", "4'bzzzz"];
 
+/** Active tab inside {@link WhatIfDrawer} (`"whatif"` counterfactual probe vs. live `"force"`). */
 export type WhatIfDrawerTab = "whatif" | "force";
 
+/**
+ * Interactive drawer for running zero-side-effect counterfactual `what_if`
+ * probes and applying live simulator force/deposit/release overrides.
+ */
 export function WhatIfDrawer({
   open,
   initialTab = "whatif",

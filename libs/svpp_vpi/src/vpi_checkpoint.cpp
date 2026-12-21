@@ -1,5 +1,10 @@
 // =============================================================================
-// svpp_vpi/src/vpi_checkpoint.cpp — VPI Callback & Handle Checkpoint Metadata
+// libs/svpp_vpi/src/vpi_checkpoint.cpp — VPI Callback & Handle Checkpoint State
+// =============================================================================
+//
+// @file vpi_checkpoint.cpp
+// @brief Serializes and restores VPI session metadata and re-synchronizes
+//        active `cbValueChange` caches against restored `StateBuffer` values.
 // =============================================================================
 
 #include <cstdint>

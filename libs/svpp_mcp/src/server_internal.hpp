@@ -1,3 +1,7 @@
+/// @file server_internal.hpp
+/// @brief Internal shared JSON helpers, session lookup, and kernel lifecycle helpers
+///        shared between `server.cpp` and `server_tools.cpp` (`libs/svpp_mcp`).
+
 #pragma once
 
 #include <yyjson.h>
@@ -27,6 +31,10 @@ Result<Logic4> ParseValLiteral(std::string_view lit, uint32_t width, bool is_sig
 }  // namespace detail
 
 struct McpToolDispatcher {
+  static Result<McpServer::Session*> LookupSession(McpServer& server, yyjson_val* args,
+                                                   const char* key = "session_id");
+  static void InitOrResetSessionKernel(McpServer& server, McpServer::Session& session,
+                                       bool clear_wavedb);
   static Result<std::string> DispatchAnalysisOrUiTool(McpServer& server, std::string_view tool_name,
                                                       yyjson_val* args);
 };

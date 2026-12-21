@@ -1,9 +1,9 @@
 """Check macOS asset catalog inputs without requiring Xcode or iconutil."""
 
 import json
-from pathlib import Path
 import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 if __package__:
@@ -13,7 +13,10 @@ else:
 
 
 class AppIconTest(unittest.TestCase):
+    """Unit tests for macOS ``AppIcon.appiconset`` generation."""
+
     def setUp(self):
+        """Create an isolated temporary directory for generated icon catalog outputs."""
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
@@ -21,14 +24,19 @@ class AppIconTest(unittest.TestCase):
         self.script = str(root / "scripts" / "generate_app_icon.py")
 
     def generate(self, *options):
-        with patch.object(icons, "__file__", self.script), patch(
-            "sys.argv", [self.script, "--appiconset", str(self.catalog), *options]
-        ), patch.object(icons, "build_icns") as icns, patch.object(icons, "render_png") as render:
+        """Invoke ``generate_app_icon.main`` with mocked rasterizer and return calls."""
+        with (
+            patch.object(icons, "__file__", self.script),
+            patch("sys.argv", [self.script, "--appiconset", str(self.catalog), *options]),
+            patch.object(icons, "build_icns") as icns,
+            patch.object(icons, "render_png") as render,
+        ):
             self.assertEqual(icons.main(), 0)
             icns.assert_not_called()
             return render.call_args_list
 
     def test_catalog_matches_rendered_slots(self):
+        """Verify Contents.json entries match all 10 rendered macOS icon sizes."""
         calls = self.generate()
         manifest = json.loads((self.catalog / "Contents.json").read_text())
         expected = {}
@@ -49,6 +57,7 @@ class AppIconTest(unittest.TestCase):
         self.assertFalse(expected)
 
     def test_svg_only_skips_catalog(self):
+        """Verify ``--svg-only`` skips PNG rasterization and appiconset creation."""
         self.assertEqual(self.generate("--svg-only"), [])
         self.assertFalse(self.catalog.exists())
 

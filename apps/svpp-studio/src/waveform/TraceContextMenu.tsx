@@ -1,4 +1,4 @@
-// Portal-Rendered VCS / Verdi Right-Click Trace Context Menu (z-index: 10000, viewport-clamped).
+// Portal-Rendered svWave Right-Click Trace Context Menu (z-index: 10000, viewport-clamped).
 
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
@@ -12,6 +12,7 @@ import type {
 import { BUILTIN_DECODERS } from "./decoders";
 import { TRACE_COLOR_PRESETS } from "./formatters";
 
+/** Props for {@link TraceContextMenu}. */
 export interface TraceContextMenuProps {
   x: number;
   y: number;
@@ -51,6 +52,12 @@ const HEIGHT_OPTIONS: readonly { id: TraceRowHeight; label: string }[] = [
   { id: "tall", label: "Tall (44px)" },
 ];
 
+/**
+ * Portal-rendered right-click context menu for an `svWave` signal trace.
+ *
+ * Exposes radix, display mode, value decoder, row height, color preset, bus
+ * expansion, reference clock, causal cone/X-origin/loads, and group actions.
+ */
 export function TraceContextMenu({
   x,
   y,

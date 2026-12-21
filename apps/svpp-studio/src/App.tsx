@@ -76,6 +76,13 @@ function findSignalDeclLine(sourceText: string, signalPath: string): number {
   return 1;
 }
 
+/**
+ * Root SV++ workbench shell.
+ *
+ * Coordinates menu commands, global keyboard shortcuts, Dockview pane visibility,
+ * live host event subscriptions, and modal drawers (Command Palette, Shortcuts,
+ * What-If / Force drawer, and Trace Diff modal).
+ */
 export function App() {
   const store = useStudioStore();
   const {
@@ -159,6 +166,7 @@ export function App() {
 
   useEffect(() => {
     void store.init();
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void backend
       .subscribeStudioEvents({
@@ -197,7 +205,14 @@ export function App() {
         },
       })
       .then((fn) => {
-        unlisten = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlisten = fn;
+        }
+      })
+      .catch(() => {
+        // Subscription failures are surfaced via transport state; prevent unhandled rejection.
       });
 
     const unsubMcp = isMcpAppSurface
@@ -207,12 +222,21 @@ export function App() {
       : () => {};
 
     return () => {
+      disposed = true;
       unlisten?.();
+      unlisten = null;
       unsubMcp();
     };
   }, []);
 
   useEffect(() => {
+    let focusRafId: number | null = null;
+    const cancelFocusRaf = () => {
+      if (focusRafId !== null) {
+        cancelAnimationFrame(focusRafId);
+        focusRafId = null;
+      }
+    };
     const onKeyDown = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       const st = useStudioStore.getState();
@@ -263,11 +287,15 @@ export function App() {
         e.preventDefault();
         const paneIdx = Number(e.key);
         const focusEl = (getEl: () => HTMLElement | null) => {
+          cancelFocusRaf();
           const el = getEl();
           if (el) {
             el.focus();
           } else {
-            requestAnimationFrame(() => getEl()?.focus());
+            focusRafId = requestAnimationFrame(() => {
+              focusRafId = null;
+              getEl()?.focus();
+            });
           }
         };
         if (paneIdx === 1) {
@@ -363,7 +391,10 @@ export function App() {
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      cancelFocusRaf();
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, []);
 
   const allSignals = useMemo(
@@ -1528,9 +1559,14 @@ export function App() {
                     type="button"
                     className="btn small"
                     onClick={() => {
-                      void backend.pickNativeFile().then((p) => {
-                        if (p) setDiffRef(p);
-                      });
+                      void backend
+                        .pickNativeFile()
+                        .then((p) => {
+                          if (p) setDiffRef(p);
+                        })
+                        .catch((err) => {
+                          useStudioStore.setState({ errorMessage: String(err) });
+                        });
                     }}
                   >
                     Browse…
@@ -1551,9 +1587,14 @@ export function App() {
                     type="button"
                     className="btn small"
                     onClick={() => {
-                      void backend.pickNativeFile().then((p) => {
-                        if (p) setDiffDut(p);
-                      });
+                      void backend
+                        .pickNativeFile()
+                        .then((p) => {
+                          if (p) setDiffDut(p);
+                        })
+                        .catch((err) => {
+                          useStudioStore.setState({ errorMessage: String(err) });
+                        });
                     }}
                   >
                     Browse…
@@ -1592,15 +1633,20 @@ export function App() {
           const f = e.target.files?.[0];
           e.target.value = "";
           if (!f) return;
-          void f.text().then((txt) => {
-            if (importKind === "gtkw" || f.name.endsWith(".gtkw")) {
-              void store.importGtkw(txt);
-            } else if (f.name.endsWith(".svppw")) {
-              void store.loadSvppwLayout(txt);
-            } else {
-              void store.importSession(txt);
-            }
-          });
+          void f
+            .text()
+            .then((txt) => {
+              if (importKind === "gtkw" || f.name.endsWith(".gtkw")) {
+                void store.importGtkw(txt);
+              } else if (f.name.endsWith(".svppw")) {
+                void store.loadSvppwLayout(txt);
+              } else {
+                void store.importSession(txt);
+              }
+            })
+            .catch((err) => {
+              useStudioStore.setState({ errorMessage: String(err) });
+            });
         }}
       />
     </div>

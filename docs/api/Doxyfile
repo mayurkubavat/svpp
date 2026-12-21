@@ -3,13 +3,12 @@
 
 PROJECT_NAME           = "sv++ (SVPP)"
 PROJECT_NUMBER         = 1.12.0
-PROJECT_BRIEF          = "C++23 IEEE 1800-2023 SystemVerilog, UVM 1.2, UPF 3.1 & SystemC 3.0 Simulator"
-OUTPUT_DIRECTORY       = out/docs/doxygen
+PROJECT_BRIEF          = "C++23 IEEE 1800-2023 SystemVerilog, UVM 1.2/2020, UPF 3.1, SystemC 3.0 & SystemC-AMS Simulator"
+OUTPUT_DIRECTORY       = out/docs/doxygen/public
 INPUT                  = libs/svpp_sdk/include \
                          libs/svpp_dpi/include \
                          libs/svpp_vpi/include \
                          libs/svpp_base/include \
-                         libs/svpp_lang/include \
                          libs/svpp_ir/include \
                          libs/svpp_frontend/include \
                          libs/svpp_sim/include \
@@ -20,7 +19,8 @@ INPUT                  = libs/svpp_sdk/include \
                          libs/svpp_sc/include \
                          libs/svpp_crave/include \
                          libs/svpp_fc4sc/include \
-                         libs/svpp_lp/include
+                         libs/svpp_lp/include \
+                         libs/svpp_ams/include
 RECURSIVE              = YES
 FILE_PATTERNS          = *.hpp *.h
 EXTRACT_ALL            = NO
@@ -29,8 +29,10 @@ EXTRACT_STATIC         = NO
 GENERATE_HTML          = YES
 GENERATE_XML           = YES
 GENERATE_LATEX         = NO
+HAVE_DOT               = YES
 JAVADOC_AUTOBRIEF      = YES
 QT_AUTOBRIEF           = YES
 QUIET                  = YES
-WARN_IF_UNDOCUMENTED   = NO
-WARN_AS_ERROR          = NO
+WARN_IF_UNDOCUMENTED   = YES
+WARN_NO_PARAMDOC       = YES
+WARN_AS_ERROR          = YES

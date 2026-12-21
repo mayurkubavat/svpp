@@ -1,45 +1,44 @@
+// =============================================================================
+// ucis_merge_rank.cpp — Unified UCIS Merging & Greedy Coverage Test Ranking
+// =============================================================================
+
+/// @file ucis_merge_rank.cpp
+/// @brief Deterministic multi-seed UCIS 1.0 union merging (`MergeUnifiedUcis`,
+///        `MergeUnifiedUcisFiles`) and greedy marginal-gain test ranking
+///        (`RankTestsByCoverage`, `RankUcisFilesByCoverage`) with text and JSON
+///        (`svpp.cov_rank/1`) formatters.
+///
+/// Algorithm & Invariants:
+///   - Covergroup merges validate structural bin compatibility (type, sorted
+///     intervals, transition sequences) and fail fast on mismatched models.
+///   - Code coverage merges union MC/DC truth-table rows before recomputing
+///     `ComputeMcdcCoverage()`, unlocking cross-seed MC/DC independence pairs.
+///   - Greedy ranking re-merges candidate tests against the cumulative DB at
+///     each step (rather than unioning precomputed hit sets) so cross-seed
+///     threshold (`at_least`) and MC/DC pair unlocks are credited accurately;
+///     ties break deterministically by standalone coverage then test name.
+///   - JSON escaping delegates to Layer-0 `svpp::base::EscapeJson`.
+
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
 #include <iomanip>
 #include <map>
-#include <set>
+#include <optional>
 #include <sstream>
+#include <string>
+#include <tuple>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
+#include "svpp/base/text_util.hpp"
 #include "svpp/sim/ucis_db.hpp"
 
 namespace svpp::sim {
 
 namespace {
-
-[[nodiscard]] std::string EscapeJsonLocal(std::string_view s) {
-  std::string out;
-  out.reserve(s.size() + 8u);
-  for (const char c : s) {
-    switch (c) {
-      case '"':
-        out += "\\\"";
-        break;
-      case '\\':
-        out += "\\\\";
-        break;
-      case '\n':
-        out += "\\n";
-        break;
-      case '\r':
-        out += "\\r";
-        break;
-      case '\t':
-        out += "\\t";
-        break;
-      default:
-        out.push_back(c);
-        break;
-    }
-  }
-  return out;
-}
 
 bool IntervalsEqualNormalized(std::vector<std::pair<int64_t, int64_t>> a,
                               std::vector<std::pair<int64_t, int64_t>> b) {
@@ -305,6 +304,7 @@ struct AtomicCovSet {
   std::unordered_set<std::string> covered_bins;
 };
 
+// Projects a `UnifiedCoverageDb` into canonical atomic bin IDs for set-cover ranking.
 AtomicCovSet ExtractAtomicCoverage(const UnifiedCoverageDb& db, RankingScope scope) {
   AtomicCovSet out;
   if (scope == RankingScope::kCombined || scope == RankingScope::kFunctionalOnly) {
@@ -673,7 +673,7 @@ std::string FormatRankingReportJson(const TestRankingReport& report) {
       oss << ',';
     }
     const RankedTestEntry& e = report.ranked_tests[i];
-    oss << R"({"rank":)" << e.rank << R"(,"test_name":")" << EscapeJsonLocal(e.test_name)
+    oss << R"({"rank":)" << e.rank << R"(,"test_name":")" << base::EscapeJson(e.test_name)
         << R"(","standalone_covered":)" << e.standalone_covered << R"(,"incremental_covered":)"
         << e.incremental_covered << R"(,"cumulative_covered":)" << e.cumulative_covered
         << R"(,"total_bins":)" << e.total_bins << R"(,"standalone_pct":)" << e.standalone_pct

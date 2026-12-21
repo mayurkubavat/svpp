@@ -3,6 +3,9 @@
 // Standalone Runtime Templates for Native Fused RTL Export
 // =============================================================================
 
+/// @file ir_native_runtime_templates.hpp
+/// @brief Embedded C++20 4-state/2-state runtime templates emitted by `ir_native_codegen.cpp`.
+
 #pragma once
 
 #include <string_view>

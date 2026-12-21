@@ -1,9 +1,75 @@
-/* SV++ Studio workbench: Graphite Mono IDE-Grade Chrome & Motion default
-   (`graphite-mono-light`, `graphite-mono-dark`, `apple-calendar-light`,
-   `apple-calendar-dark`, `silicon-dark`, `high-contrast`).
+/* SV++ workbench: Warm Archival Light default (`archival-lab-light`)
+   paired with `archival-lab-dark`, `graphite-mono-light`, `graphite-mono-dark`,
+   `apple-calendar-light`, `apple-calendar-dark`, `silicon-dark`, `high-contrast`,
+   `obsidian-eda-dark`, and `slate-eda-hybrid`.
    Local SF Pro / IBM Plex font stacks only (zero runtime fetch). */
 
 :root,
+:root[data-theme="archival-lab-light"] {
+  --bg: #f6f5f1;
+  --chrome: #eeece5;
+  --sidebar: #eae7de;
+  --surface: #fdfcfa;
+  --surface-2: #f1efe9;
+  --elevated: #fdfcfa;
+  --cmd-bg: rgba(34, 33, 30, 0.05);
+  --border: #e3e0d7;
+  --border-strong: #d5d0c4;
+  --text: #22211e;
+  --text-2: #55524a;
+  --muted: #6a665d;
+  --accent: #1d5f5b;
+  --accent-soft: #e3eeeb;
+  --accent-ink: #ffffff;
+  --copilot-accent: #1d5f5b;
+  --copilot-accent-soft: rgba(29, 95, 91, 0.11);
+  --copilot-accent-border: rgba(29, 95, 91, 0.34);
+  --hl-line: #fbf1d9;
+  --hover: rgba(34, 33, 30, 0.05);
+
+  --st-one: #2f7a4c;
+  --st-zero: #3b5bc4;
+  --st-cex: #b4471b;
+  --st-z: #9a6700;
+  --st-error: #b42318;
+  --st-covered: #3b5bc4;
+
+  --wave-bg: #fdfcfa;
+  --wave-row-alt: #f7f5ef;
+  --wave-row-cone: rgba(180, 71, 27, 0.09);
+  --wave-ruler-bg: #eeece5;
+  --wave-grid: rgba(34, 33, 30, 0.065);
+  --wave-border: #d9d5ca;
+  --wave-text: #22211e;
+  --wave-muted: #6a665d;
+  --wave-one: #2f7a4c;
+  --wave-zero: #22211e;
+  --wave-x: #b4471b;
+  --wave-x-fill: rgba(180, 71, 27, 0.11);
+  --wave-z: #9a6700;
+  --wave-z-fill: rgba(154, 103, 0, 0.11);
+  --wave-bus-fill: rgba(59, 91, 196, 0.08);
+  --wave-bus-stroke: #3b5bc4;
+  --wave-c1: #1d5f5b;
+  --wave-c2: #3b5bc4;
+  --wave-ann-err: #b4471b;
+  --wave-ann-warn: #9a6700;
+  --wave-ann-info: #1d5f5b;
+  --wave-group-bg: #f1efe9;
+  --wave-group-accent: #1d5f5b;
+
+  --ease-snappy: cubic-bezier(0.2, 0.9, 0.2, 1);
+  --dur-fast: 140ms;
+  --dur-med: 200ms;
+
+  --font-ui: -apple-system, BlinkMacSystemFont, "SF Pro Text", "IBM Plex Sans", "Segoe UI", Roboto, sans-serif;
+  --font-mono: "SF Mono", "IBM Plex Mono", ui-monospace, "JetBrains Mono", Menlo, Consolas, monospace;
+
+  color-scheme: light;
+  font: 12.5px/1.4 var(--font-ui);
+  color: var(--text);
+}
+
 :root[data-theme="graphite-mono-light"] {
   --bg: #ffffff;
   --chrome: #f6f6f7;
@@ -1540,7 +1606,7 @@ select {
   background: color-mix(in srgb, var(--st-error) 10%, var(--surface));
 }
 
-/* ---- Antigravity-Style Copilot Pane (Silicon Indigo #5856D6 accent) ---- */
+/* ---- svAgent Pane ---- */
 .copilot-pane {
   display: flex;
   flex-direction: column;
@@ -1792,7 +1858,7 @@ select {
   gap: 6px;
 }
 
-/* Collapsible Antigravity-style tool-call cards */
+/* Collapsible svAgent tool-call cards */
 .tool-calls-list { display: flex; flex-direction: column; gap: 4px; }
 .tool-call-card {
   border: 1px solid var(--border);
@@ -2973,7 +3039,7 @@ select {
   gap: 4px;
 }
 
-/* ---- VCS / Xcelium (SimVision)-Style Split Design Explorer ---- */
+/* ---- svTree Split Design Explorer ---- */
 .explorer-split {
   display: flex;
   flex-direction: column;

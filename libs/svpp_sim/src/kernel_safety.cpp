@@ -1,3 +1,7 @@
+/// @file kernel_safety.cpp
+/// @brief Runtime watchdogs (external stop, loop/recursion/heap budgets) and output flush/close
+/// hooks.
+
 #include <fmt/format.h>
 
 #include "kernel_internal.hpp"

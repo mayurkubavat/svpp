@@ -4,6 +4,12 @@
 
 ## Current Milestone
 
+**Two-tier API documentation, monolith decomposition, deduplication, and correctness hardening (`libs/`, `apps/`, `scripts/`, `docs/`):**
+
+- **C++23 libraries & CLI (`libs/svpp_*`, `apps/svpp/`):** Added Layer-0 `svpp/base/text_util.hpp` (`EscapeJson`, `EscapeXml`, `ToLowerAscii`, `ToUpperAscii`, `TrimAscii`, `Fnv1a64`), decomposed `svpp/ir/design.hpp`, `kernel_internal.hpp`, and all >800-LOC `.cpp` files under `libs/` and `apps/svpp/` (every `.cpp` now `<= 796` LOC, zero files over the 800-LOC guardrail), added `@file`/`@brief`/`@param`/`@return`/`///<` Doxygen across all 16 public library `include/` trees (including `svpp_ams` and frozen `svpp_sdk`) and architectural banners across internal sources, and fixed latent bugs across base/IR/frontend/sim/CRAVE/FC4SC/LP/DPI/VPI/SC/AMS/WaveDB/Query/MCP/AI/SDK/CLI with 46 new GoogleTest regressions (verified under Release + ASan/UBSan).
+- **Workbench UI (`apps/svpp-studio/`):** Extracted `src/backend/mockBackend.ts`, `src/waveform/{useTraceKeyboard.ts,TraceLabelGutter.tsx}`, `src/hooks/useWindowDrag.ts`, and `src/utils/download.ts`; added 100% TSDoc across 408 exports and `"typecheck": "tsc --noEmit"`; fixed StrictMode subscription leaks, mid-drag unmount leaks, stale `focusLine` closure, AI fallback poller re-entrancy, theme default alignment (`archival-lab-light`), and copy policy (`138/138` Vitest + `build`).
+- **Scripts & unified docs portal (`scripts/`, `docs/`, `ruff.toml`, `zensical.toml`):** Extracted `scripts/_sim_common.py`, fixed `verify_api_freeze.py`, `gen_api_docs.py`, `package_macos_release.sh`, `run_fuzz_smoke.sh`, `gate.sh`, and `CMakeLists.txt` (`share/uvm2020`), resolved all Ruff `D,E,F` findings across `scripts/`, refreshed `docs/architecture.md` and `docs/internals/00..06`, wired strict Doxygen (`docs/api/Doxyfile` `WARN_AS_ERROR=YES` + `Doxyfile.internals`) and Zensical portal into `scripts/check_docs.py --strict`.
+
 **External solver evidence**
 
 - Set `SVPP_INFORMAL_BIN` to the solver executable for the sequential equivalence test. An explicit path passed to the API takes priority. Missing configured paths fail the test.

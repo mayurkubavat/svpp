@@ -8,8 +8,10 @@
 
 import { useId } from "react";
 
+/** Identifier of a tool in the unified Silicon Suite logo family. */
 export type SuiteToolId = "svpp" | "informal" | "svlang" | "siliconpaper";
 
+/** Brand glyph and accent specification for a Silicon Suite tool icon. */
 export interface SuiteBrandSpec {
   id: SuiteToolId;
   name: string;
@@ -21,6 +23,7 @@ export interface SuiteBrandSpec {
   letterSpacing: string;
 }
 
+/** Registry of SVG glyph and color tokens for all Silicon Suite tools. */
 export const SUITE_BRANDS: Record<SuiteToolId, SuiteBrandSpec> = {
   svpp: {
     id: "svpp",
@@ -64,6 +67,7 @@ export const SUITE_BRANDS: Record<SuiteToolId, SuiteBrandSpec> = {
   },
 };
 
+/** Renders the squircle SVG brand icon for any Silicon Suite tool. */
 export function SuiteLogo({
   tool,
   size = 24,
@@ -139,22 +143,27 @@ export function SuiteLogo({
   );
 }
 
+/** Renders the `sv++` squircle SVG icon. */
 export function SvppLogo({ size = 24, className, title }: { size?: number; className?: string; title?: string }) {
   return <SuiteLogo tool="svpp" size={size} className={className} title={title} />;
 }
 
+/** Renders the `InFormal` squircle SVG icon. */
 export function InformalLogo({ size = 24, className, title }: { size?: number; className?: string; title?: string }) {
   return <SuiteLogo tool="informal" size={size} className={className} title={title} />;
 }
 
+/** Renders the `svlang` squircle SVG icon. */
 export function SvlangLogo({ size = 24, className, title }: { size?: number; className?: string; title?: string }) {
   return <SuiteLogo tool="svlang" size={size} className={className} title={title} />;
 }
 
+/** Renders the `SiliconPaper` squircle SVG icon. */
 export function SiliconPaperLogo({ size = 24, className, title }: { size?: number; className?: string; title?: string }) {
   return <SuiteLogo tool="siliconpaper" size={size} className={className} title={title} />;
 }
 
+/** Convenience wrapper rendering the default `sv++` logo at `size` pixels. */
 export function Logo({ size = 18 }: { size?: number }) {
   return <SvppLogo size={size} />;
 }

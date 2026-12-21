@@ -1,4 +1,4 @@
-/* Track 4 VCS / Verdi Waveform Viewer Styles (isolated from styles.css) */
+/* svWave Waveform Viewer Styles (isolated from styles.css) */
 
 /* ---- Waveform Toolbar (compact single-row bar) ---- */
 .wave-toolbar {
@@ -208,7 +208,7 @@
   border: 1px solid #000000;
 }
 
-/* ---- Clean Signal Rows (Vivado Name | Value + Hover-Reveal Trace Drivers) ---- */
+/* ---- Clean Signal Rows (Name | Value + Hover-Reveal Trace Drivers) ---- */
 .trace-wrap .trace-labels {
   width: 248px;
   min-width: 210px;
@@ -612,7 +612,7 @@
   text-overflow: ellipsis;
 }
 
-/* Phase 3C SimCompare Golden-vs-Actual Mismatch Strip */
+/* svDiff Golden-vs-Actual Mismatch Strip */
 .wave-diff-strip {
   display: flex;
   align-items: center;

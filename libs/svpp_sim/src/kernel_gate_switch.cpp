@@ -2,6 +2,10 @@
 // kernel_gate_switch.cpp — IEEE 1800-2023 §6.6 / §10.11 / §28 Runtime Engine
 // =============================================================================
 
+/// @file kernel_gate_switch.cpp
+/// @brief IEEE 1800-2023 §6.6 / §10.11 / §28 gate, switch, strength, trireg, and alias runtime
+/// engine.
+
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
@@ -11,16 +15,14 @@
 #include <vector>
 
 #include "kernel_gate_switch_internal.hpp"
+#include "kernel_ops_internal.hpp"
 
 namespace svpp::sim {
 
 namespace {
 
 [[nodiscard]] uint64_t RoundToNonNegTicks(double v) noexcept {
-  if (!std::isfinite(v) || v <= 0.0) {
-    return 0u;
-  }
-  return static_cast<uint64_t>(std::llround(v));
+  return detail::SafeDoubleToU64(v);
 }
 
 [[nodiscard]] bool LogicExactEq(const Logic4& a, const Logic4& b) noexcept {

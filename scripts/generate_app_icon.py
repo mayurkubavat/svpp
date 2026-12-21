@@ -29,6 +29,8 @@ from pathlib import Path
 
 @dataclass(frozen=True)
 class SuiteBrand:
+    """Visual identity parameters for one Silicon Suite tool icon."""
+
     tool_id: str
     display_name: str
     role: str
@@ -89,13 +91,17 @@ SUITE_BRANDS: tuple[SuiteBrand, ...] = (
 
 
 def render_master_svg(brand: SuiteBrand) -> str:
+    """Render the 1024x1024 master SVG icon for a suite brand."""
     uid = brand.tool_id
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg"
+     width="1024" height="1024" viewBox="0 0 1024 1024" fill="none">
   <defs>
-    <filter id="cardShadow_{uid}" x="56" y="64" width="912" height="920" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+    <filter id="cardShadow_{uid}" x="56" y="64" width="912" height="920"
+            filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
       <feDropShadow dx="0" dy="18" stdDeviation="22" flood-color="#000000" flood-opacity="0.16"/>
     </filter>
-    <linearGradient id="bodyWhite_{uid}" x1="512" y1="96" x2="512" y2="928" gradientUnits="userSpaceOnUse">
+    <linearGradient id="bodyWhite_{uid}" x1="512" y1="96" x2="512" y2="928"
+                    gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#FFFFFF"/>
       <stop offset="100%" stop-color="#F5F5F7"/>
     </linearGradient>
@@ -104,12 +110,13 @@ def render_master_svg(brand: SuiteBrand) -> str:
     </clipPath>
   </defs>
 
-  <!-- Clean white macOS squircle body with subtle depth shadow (D3 Die Keyline + {brand.accent_name}) -->
+  <!-- White macOS squircle body with shadow (D3 Die Keyline + {brand.accent_name}) -->
   <g filter="url(#cardShadow_{uid})">
     <g clip-path="url(#squircleClip_{uid})">
       <rect x="96" y="96" width="832" height="832" fill="url(#bodyWhite_{uid})"/>
       <!-- Subtle graphite inner die keyline -->
-      <rect x="148" y="148" width="728" height="728" rx="142" ry="142" fill="none" stroke="#1D1D1F" stroke-opacity="0.11" stroke-width="7"/>
+      <rect x="148" y="148" width="728" height="728" rx="142" ry="142"
+            fill="none" stroke="#1D1D1F" stroke-opacity="0.11" stroke-width="7"/>
       <!-- Centered bold centerpiece: {brand.base_glyph}{brand.accent_glyph} -->
       <text
         x="512"
@@ -120,7 +127,8 @@ def render_master_svg(brand: SuiteBrand) -> str:
         font-size="240"
         font-weight="800"
         letter-spacing="{brand.letter_spacing_master}"
-      ><tspan fill="#1D1D1F">{brand.base_glyph}</tspan><tspan fill="{brand.accent_hex}">{brand.accent_glyph}</tspan></text>
+      ><tspan fill="#1D1D1F">{brand.base_glyph}</tspan><tspan
+        fill="{brand.accent_hex}">{brand.accent_glyph}</tspan></text>
     </g>
     <!-- Crisp macOS hairline border -->
     <rect
@@ -140,8 +148,10 @@ def render_master_svg(brand: SuiteBrand) -> str:
 
 
 def render_compact_svg(brand: SuiteBrand) -> str:
+    """Render the 64x64 compact favicon/header SVG for a suite brand."""
     uid = brand.tool_id
-    return f"""<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+    return f"""<svg xmlns="http://www.w3.org/2000/svg"
+     width="64" height="64" viewBox="0 0 64 64" fill="none">
   <defs>
     <clipPath id="favClip_{uid}">
       <rect x="3" y="3" width="58" height="58" rx="14" ry="14"/>
@@ -149,7 +159,8 @@ def render_compact_svg(brand: SuiteBrand) -> str:
   </defs>
   <g clip-path="url(#favClip_{uid})">
     <rect x="3" y="3" width="58" height="58" fill="#FFFFFF"/>
-    <rect x="7" y="7" width="50" height="50" rx="10.5" ry="10.5" fill="none" stroke="#1D1D1F" stroke-opacity="0.12" stroke-width="0.75"/>
+    <rect x="7" y="7" width="50" height="50" rx="10.5" ry="10.5"
+          fill="none" stroke="#1D1D1F" stroke-opacity="0.12" stroke-width="0.75"/>
     <text
       x="32"
       y="32.5"
@@ -159,9 +170,11 @@ def render_compact_svg(brand: SuiteBrand) -> str:
       font-size="17.25"
       font-weight="800"
       letter-spacing="{brand.letter_spacing_compact}"
-    ><tspan fill="#1D1D1F">{brand.base_glyph}</tspan><tspan fill="{brand.accent_hex}">{brand.accent_glyph}</tspan></text>
+    ><tspan fill="#1D1D1F">{brand.base_glyph}</tspan><tspan
+      fill="{brand.accent_hex}">{brand.accent_glyph}</tspan></text>
   </g>
-  <rect x="3.5" y="3.5" width="57" height="57" rx="13.5" ry="13.5" stroke="#D1D1D6" stroke-width="1"/>
+  <rect x="3.5" y="3.5" width="57" height="57" rx="13.5" ry="13.5"
+        stroke="#D1D1D6" stroke-width="1"/>
 </svg>
 """
 
@@ -184,6 +197,7 @@ ICONSET_SPECS = [
 
 
 def render_png(svg_path: Path, png_path: Path, size: int) -> None:
+    """Rasterize an SVG file to a square PNG via ``rsvg-convert``."""
     rsvg = shutil.which("rsvg-convert")
     if rsvg:
         subprocess.run(
@@ -213,6 +227,7 @@ def build_appiconset(master_svg: Path, out_dir: Path) -> None:
 
 
 def build_icns(master_svg: Path, icns_out: Path) -> None:
+    """Compile a macOS ``.icns`` icon bundle from ``master_svg`` using ``iconutil``."""
     iconutil = shutil.which("iconutil")
     if not iconutil:
         raise RuntimeError("iconutil not found (macOS required to build .icns)")
@@ -226,6 +241,7 @@ def build_icns(master_svg: Path, icns_out: Path) -> None:
 
 
 def generate_suite(branding_dir: Path, build_pngs: bool, build_icns_files: bool) -> list[Path]:
+    """Write SVG (and optional PNG/ICNS) assets for all Silicon Suite tools."""
     branding_dir.mkdir(parents=True, exist_ok=True)
     written: list[Path] = []
     for brand in SUITE_BRANDS:
@@ -246,6 +262,7 @@ def generate_suite(branding_dir: Path, build_pngs: bool, build_icns_files: bool)
 
 
 def main() -> int:
+    """CLI entry point for generating SV++ and Silicon Suite icon assets."""
     repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
         description="Generate unified D3 Suite & sv++ Apple Calendar–style SVG / PNG / .icns assets"
@@ -269,7 +286,10 @@ def main() -> int:
     parser.add_argument(
         "--suite",
         action="store_true",
-        help="Generate unified D3 Suite logos for sv++, InFormal, svlang, and SiliconPaper in docs/branding/",
+        help=(
+            "Generate unified D3 Suite logos for sv++, InFormal, svlang, "
+            "and SiliconPaper in docs/branding/"
+        ),
     )
     parser.add_argument(
         "--suite-dir",
@@ -285,7 +305,10 @@ def main() -> int:
     parser.add_argument(
         "--suite-icns",
         action="store_true",
-        help="Also compile macOS .icns bundles for all 4 suite tools (requires rsvg-convert & iconutil)",
+        help=(
+            "Also compile macOS .icns bundles for all 4 suite tools "
+            "(requires rsvg-convert & iconutil)"
+        ),
     )
     args = parser.parse_args()
 
@@ -311,7 +334,10 @@ def main() -> int:
             build_pngs=(args.suite_png and not args.svg_only),
             build_icns_files=(args.suite_icns and not args.svg_only),
         )
-        rel_list = [str(p.relative_to(repo_root)) if p.is_relative_to(repo_root) else str(p) for p in written]
+        rel_list = [
+            str(p.relative_to(repo_root)) if p.is_relative_to(repo_root) else str(p)
+            for p in written
+        ]
         print(f"Wrote D3 Suite assets ({len(rel_list)} files): {', '.join(rel_list)}")
 
     if args.appiconset is not None and not args.svg_only:

@@ -1,6 +1,6 @@
-// =============================================================================
-// svpp_frontend/src/separate_compile_internal.hpp — Private Hash & JSON Helpers
-// =============================================================================
+/// @file separate_compile_internal.hpp
+/// @brief Private FNV-1a hashing, JSON serialization, and disk-library helpers
+///        shared between `separate_compile.cpp` and `incremental_elab.cpp`.
 
 #pragma once
 
@@ -14,25 +14,21 @@
 #include <string_view>
 #include <vector>
 
+#include "svpp/base/text_util.hpp"
 #include "svpp/frontend/separate_compile.hpp"
 
 namespace svpp::frontend::sc_detail {
 
-constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ULL;
-constexpr uint64_t kFnvPrime = 1099511628211ULL;
+constexpr uint64_t kFnvOffsetBasis = svpp::base::kFnv1a64OffsetBasis;
+constexpr uint64_t kFnvPrime = svpp::base::kFnv1a64Prime;
 
 [[nodiscard]] inline uint64_t Fnv1a64(std::span<const uint8_t> data,
                                       uint64_t seed = kFnvOffsetBasis) noexcept {
-  uint64_t h = seed;
-  for (uint8_t b : data) {
-    h ^= static_cast<uint64_t>(b);
-    h *= kFnvPrime;
-  }
-  return h;
+  return svpp::base::Fnv1a64(data, seed);
 }
 
 [[nodiscard]] inline uint64_t HashStr(uint64_t h, std::string_view s) noexcept {
-  return Fnv1a64(std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(s.data()), s.size()), h);
+  return svpp::base::Fnv1a64(s, h);
 }
 
 [[nodiscard]] inline uint64_t HashU64(uint64_t h, uint64_t v) noexcept {

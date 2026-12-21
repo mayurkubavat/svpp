@@ -1,3 +1,19 @@
+// =============================================================================
+// libs/svpp_wavedb/src/fst_internal.hpp — Private FST Binary Codec Utilities
+// =============================================================================
+//
+// @file fst_internal.hpp
+// @brief Standard FST block/hierarchy/variable tags, big-endian and LEB128
+//        varint codecs, and zlib/gzip compression wrappers for `fst_writer.cpp`
+//        and `fst_reader.cpp`.
+//
+// Invariants:
+//   - `ReadUleb128()` and `ReadSleb128()` reject 64-bit varint overflow on the
+//     10th byte (`shift == 63`) rather than silently truncating high bits.
+//   - `kMaxFstFileBytes` and `kMaxFstUncompressedBytes` bound allocations on
+//     untrusted/corrupted inputs.
+// =============================================================================
+
 #pragma once
 
 #include <zlib.h>
@@ -16,7 +32,7 @@
 
 namespace svpp::wavedb::fst_detail {
 
-// Standard GTKWave FST block type tags.
+// Standard FST block type tags.
 inline constexpr uint8_t kFstBlHdr = 0;
 inline constexpr uint8_t kFstBlVcdata = 1;
 inline constexpr uint8_t kFstBlBlackout = 2;
@@ -29,14 +45,14 @@ inline constexpr uint8_t kFstBlVcdataDynAlias2 = 8;
 inline constexpr uint8_t kFstBlZwrapper = 254;
 inline constexpr uint8_t kFstBlSkip = 255;
 
-// Standard GTKWave FST hierarchy stream tags.
+// Standard FST hierarchy stream tags.
 inline constexpr uint8_t kFstStVcdModule = 0;
 inline constexpr uint8_t kFstHtAttrBegin = 252;
 inline constexpr uint8_t kFstHtAttrEnd = 253;
 inline constexpr uint8_t kFstStVcdScope = 254;
 inline constexpr uint8_t kFstStVcdUpscope = 255;
 
-// Standard GTKWave FST variable type tags.
+// Standard FST variable type tags.
 inline constexpr uint8_t kFstVtVcdReal = 3;
 inline constexpr uint8_t kFstVtVcdReg = 5;
 inline constexpr uint8_t kFstVtVcdRealtime = 6;
@@ -46,6 +62,7 @@ inline constexpr uint64_t kFstHdrSectionLen = 329;
 inline constexpr double kFstRealEndiannessMagic = std::numbers::e;
 
 // Safety ceilings against corrupted / maliciously crafted FST inputs.
+inline constexpr uint64_t kMaxFstFileBytes = 512ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kMaxFstUncompressedBytes = 256ULL * 1024ULL * 1024ULL;
 inline constexpr uint64_t kMaxFstHandles = 4ULL * 1024ULL * 1024ULL;
 inline constexpr uint32_t kMaxFstSignalWidth = 65536u;
@@ -104,6 +121,10 @@ inline bool ReadUleb128(std::span<const uint8_t> buf, size_t& pos, uint64_t& out
   uint32_t shift = 0;
   while (pos < buf.size() && shift < 64u) {
     const uint8_t b = buf[pos++];
+    if (shift == 63u && b > 1u) {
+      // 10th byte must not set continuation bit or payload bits above bit 63.
+      return false;
+    }
     out |= static_cast<uint64_t>(b & 0x7Fu) << shift;
     if ((b & 0x80u) == 0u) {
       return true;
@@ -118,6 +139,15 @@ inline bool ReadSleb128(std::span<const uint8_t> buf, size_t& pos, int64_t& out)
   uint32_t shift = 0;
   while (pos < buf.size() && shift < 64u) {
     const uint8_t b = buf[pos++];
+    if (shift == 63u) {
+      // 10th byte must terminate and carry only valid sign-extension of bit 63 (`0x00` or `0x7F`).
+      if (b != 0x00u && b != 0x7Fu) {
+        return false;
+      }
+      acc |= static_cast<uint64_t>(b & 1u) << 63u;
+      out = static_cast<int64_t>(acc);
+      return true;
+    }
     acc |= static_cast<uint64_t>(b & 0x7Fu) << shift;
     shift += 7u;
     if ((b & 0x80u) == 0u) {

@@ -1,3 +1,8 @@
+/**
+ * @file lower_assignment_expr.cpp
+ * @brief IEEE 1800-2023 §11.3.6 expression-context assignment (`(a = b)`) lowering and legality
+ * checks.
+ */
 #include <algorithm>
 
 #include "lower_internal.hpp"

@@ -1,10 +1,15 @@
 // Strict SV++ waveform Drag-and-Drop MIME parsing & typing-target guards.
 
+/** MIME type carrying a single dragged SV++ signal path payload. */
 export const DND_SIGNAL_MIME = "application/x-svpp-signal";
+/** MIME type carrying a JSON array of dragged SV++ signal paths. */
 export const DND_SIGNALS_MIME = "application/x-svpp-signals";
+/** MIME type identifying an in-viewer `svWave` trace drag source. */
 export const DND_WAVE_TRACE_MIME = "application/x-svpp-wave-trace";
+/** MIME type carrying the source signal path during vertical trace reordering. */
 export const DND_REORDER_MIME = "application/x-svpp-reorder";
 
+/** Complete allowlist of SV++ waveform Drag-and-Drop MIME types. */
 export const ALLOWED_WAVE_DND_MIMES = [
   DND_SIGNAL_MIME,
   DND_SIGNALS_MIME,
@@ -33,6 +38,7 @@ export function hasAllowedWaveDndMime(dt: DataTransfer | null | undefined): bool
   return false;
 }
 
+/** Extracts dragged signal paths from an HTML5 `DataTransfer` payload. */
 export function extractDroppedSignals(dt: DataTransfer | null): string[] {
   if (!dt) return [];
   for (const mime of [DND_SIGNALS_MIME, DND_SIGNAL_MIME]) {
@@ -57,11 +63,13 @@ export function extractDroppedSignals(dt: DataTransfer | null): string[] {
   return [];
 }
 
+/** Extracts the source signal path being reordered within `svWave`, or `""` if none. */
 export function extractReorderPath(dt: DataTransfer | null): string {
   if (!dt) return "";
   return dt.getData(DND_WAVE_TRACE_MIME) || dt.getData(DND_REORDER_MIME) || "";
 }
 
+/** Returns `true` when `target` is an editable form control or `contentEditable` element. */
 export function isTypingElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
   const tag = target.tagName;

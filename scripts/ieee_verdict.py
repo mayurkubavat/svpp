@@ -86,16 +86,34 @@ REJECTIONS = {
     "chapter-6/6.5--variable_multiple_assignments.sv": ("E3099", "multiple continuous assignments"),
     "chapter-6/6.5--variable_redeclare.sv": ("E3099", "redeclaration"),
     "chapter-6/6.9.2--vector_vectored_inv.sv": ("E3099", "vectored"),
-    "chapter-7/arrays/packed/variable-slice-zero.sv": ("E3099", "part-select width must be positive"),
+    "chapter-7/arrays/packed/variable-slice-zero.sv": (
+        "E3099",
+        "part-select width must be positive",
+    ),
     "chapter-7/structures/packed/default-value.sv": ("E2001", "default member initializer"),
     "chapter-8/8.21--abstract_class_inst.sv": ("E3099", "cannot instantiate abstract class"),
-    "chapter-8/8.25.1--parametrized_class_invalid_scope_resolution.sv": ("E3099", "specialization"),
+    "chapter-8/8.25.1--parametrized_class_invalid_scope_resolution.sv": (
+        "E3099",
+        "specialization",
+    ),
     "chapter-8/8.26.3--type_access_implements_invalid.sv": ("E3019", "not inherited"),
-    "chapter-8/8.26.4--illegal_forward_def_implements.sv": ("E3019", "declared before use as a base"),
-    "chapter-8/8.26.4--illegal_implements_parameter.sv": ("E3019", "cannot serve as an interface class base"),
-    "chapter-8/8.26.5--invalid_interface_instantiation.sv": ("E3099", "cannot instantiate abstract class"),
+    "chapter-8/8.26.4--illegal_forward_def_implements.sv": (
+        "E3019",
+        "declared before use as a base",
+    ),
+    "chapter-8/8.26.4--illegal_implements_parameter.sv": (
+        "E3019",
+        "cannot serve as an interface class base",
+    ),
+    "chapter-8/8.26.5--invalid_interface_instantiation.sv": (
+        "E3099",
+        "cannot instantiate abstract class",
+    ),
     "chapter-8/8.26.6.1--name_conflict_unresolved.sv": ("E3019", "conflicting interface class"),
-    "chapter-8/8.26.6.2--parameter_type_conflict_unresolved.sv": ("E3019", "declaration 'T' conflicts"),
+    "chapter-8/8.26.6.2--parameter_type_conflict_unresolved.sv": (
+        "E3019",
+        "declaration 'T' conflicts",
+    ),
     "chapter-8/8.26.6.3--diamond_relationship_parametrized.sv": (
         "E3019", "conflicting interface class prototypes for 'fn' in 'ic3'"),
     "chapter-9/9.3.3--fork_return.sv": ("E3099", "return from a fork"),
@@ -106,9 +124,18 @@ REJECTIONS = {
     "chapter-13/13.4.1--function-void-return.sv": ("E3099", "void function cannot return a value"),
     "chapter-13/13.4.4--fork-invalid.sv": ("E3099", "function may only spawn fork...join_none"),
     "chapter-14/14.3--clocking-block-signals-error.sv": ("E3099", "procedural assignment to net"),
-    "chapter-18/18.17.2--if-else-production-statements_0_fail.sv": ("E3005", "unknown identifier 'switch'"),
-    "chapter-18/18.17.2--if-else-production-statements_2_fail.sv": ("E3005", "unknown identifier 'switch'"),
-    "chapter-18/18.17.3--case-production-statements_0_fail.sv": ("E3005", "unknown identifier 'switch'"),
+    "chapter-18/18.17.2--if-else-production-statements_0_fail.sv": (
+        "E3005",
+        "unknown identifier 'switch'",
+    ),
+    "chapter-18/18.17.2--if-else-production-statements_2_fail.sv": (
+        "E3005",
+        "unknown identifier 'switch'",
+    ),
+    "chapter-18/18.17.3--case-production-statements_0_fail.sv": (
+        "E3005",
+        "unknown identifier 'switch'",
+    ),
     "chapter-18/18.17.6--aborting-productions-break-and-return_2_fail.sv": (
         "E2001", "unknown randsequence production 'secondi'"),
     "chapter-18/18.5.1--explicit-external-constraint_1.sv": ("E3099", "extern constraint"),
@@ -121,7 +148,10 @@ REJECTIONS = {
     "chapter-22/22.3--resetall_illegal.sv": ("E1506", "resetall"),
     **{f"chapter-22/22.5.1--define-expansion_{n}.sv": ("E1505", "arguments, got")
        for n in (6, 7, 8, 12)},
-    "chapter-22/22.5.1--define-expansion_18.sv": ("E1505", "expected '(' after function-like macro"),
+    "chapter-22/22.5.1--define-expansion_18.sv": (
+        "E1505",
+        "expected '(' after function-like macro",
+    ),
     "chapter-22/22.5.1--define-expansion_21.sv": ("E1001", "unterminated string literal"),
     "chapter-22/22.5.1--define-expansion_23.sv": ("E1506", "cannot redefine compiler directive"),
     "chapter-22/22.7--timescale-basic-3.sv": ("E1508", "timescale magnitude"),
@@ -155,24 +185,44 @@ def rejection_error(spec, rc: int, data: dict) -> str:
         return f"false accept on should_fail test ({spec.should_fail_because or 'should_fail=1'})"
     if phase not in ("compile", "runtime") or rc != (2 if phase == "runtime" else 1):
         return f"expected a {phase} rejection, got rc={rc}"
-    builtin = re.search(r"\b(rand_mode|constraint_mode|randomize)\(\) method is built-in", spec.should_fail_because)
+    builtin = re.search(
+        r"\b(rand_mode|constraint_mode|randomize)\(\) method is built-in",
+        spec.should_fail_because,
+    )
     if not (expected_code or assertion_case or builtin or spec.expected_diagnostic):
         return "unreviewed negative requires :expected_diagnostic:"
     if phase == "runtime":
-        if (spec.mode != "simulation" or data.get("hit_time_limit") or data.get("interrupted")
-                or data.get("verdict") == "incomplete"):
+        if (
+            spec.mode != "simulation"
+            or data.get("hit_time_limit")
+            or data.get("interrupted")
+            or data.get("verdict") == "incomplete"
+        ):
             return "runtime rejection requires an executing simulation"
         if data.get("schema") == "svpp.run/1":
             first = data.get("first_assertion_failure")
-            if (data.get("verdict") != "fail" or data.get("stop_reason") not in ("finished", "event_exhausted")
-                    or data.get("hit_time_limit") is not False or data.get("interrupted") is not False
-                    or type(data.get("assertions_failed")) is not int or data["assertions_failed"] <= 0
-                    or not isinstance(first, dict) or not isinstance(first.get("message"), str) or not first["message"]
-                    or Path(str(first.get("file", ""))).name != spec.abs_path.name
-                    or (assertion_case and (first.get("line"), first.get("time"))
-                        != ASSERTION_NEGATIVES[spec.rel_path])
-                    or (spec.expected_diagnostic and spec.expected_diagnostic not in first["message"])
-                    or expected_code == "E5001"):
+            if (
+                data.get("verdict") != "fail"
+                or data.get("stop_reason") not in ("finished", "event_exhausted")
+                or data.get("hit_time_limit") is not False
+                or data.get("interrupted") is not False
+                or type(data.get("assertions_failed")) is not int
+                or data["assertions_failed"] <= 0
+                or not isinstance(first, dict)
+                or not isinstance(first.get("message"), str)
+                or not first["message"]
+                or Path(str(first.get("file", ""))).name != spec.abs_path.name
+                or (
+                    assertion_case
+                    and (first.get("line"), first.get("time"))
+                    != ASSERTION_NEGATIVES[spec.rel_path]
+                )
+                or (
+                    spec.expected_diagnostic
+                    and spec.expected_diagnostic not in first["message"]
+                )
+                or expected_code == "E5001"
+            ):
                 return "missing expected runtime assertion failure at the target source"
             return ""
         if assertion_case:
@@ -195,7 +245,11 @@ def rejection_error(spec, rc: int, data: dict) -> str:
         return "diagnostic lacks its source"
     if expected_code and (code != expected_code or expected_text not in message):
         return f"expected {expected_code} containing {expected_text!r}, got {code}"
-    if builtin and (code != "E3099" or builtin[1] not in message or not re.search(r"overrid", message, re.I)):
+    if builtin and (
+        code != "E3099"
+        or builtin[1] not in message
+        or not re.search(r"overrid", message, re.I)
+    ):
         return f"wrong rejection for built-in method {builtin[1]}"
     if spec.expected_diagnostic and spec.expected_diagnostic not in (code, error.get("slug")):
         return f"expected diagnostic {spec.expected_diagnostic}, got {code}"

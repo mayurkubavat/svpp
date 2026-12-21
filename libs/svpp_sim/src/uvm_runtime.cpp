@@ -1,3 +1,7 @@
+/// @file uvm_runtime.cpp
+/// @brief Native SystemVerilog UVM 1.2 DPI-C bridge helpers (plusargs, regex matching, command-line
+/// queries).
+
 #include "svpp/sim/uvm_runtime.hpp"
 
 #ifndef _WIN32

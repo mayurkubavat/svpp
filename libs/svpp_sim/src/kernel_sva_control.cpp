@@ -1,22 +1,25 @@
 // =============================================================================
-// kernel_sva_control.cpp — IEEE 1800-2023 §20.11 Assertion Control, §16.14.8
-//                          Vacuity Stats & §16.17 Procedural `expect` Runtime
+// kernel_sva_control.cpp — IEEE 1800-2023 §20.11 Control & §16.17 `expect`
 // =============================================================================
-//
-// Implements:
-//   - `$assertcontrol`, `$asserton`, `$assertoff`, `$assertkill`,
-//     `$assertpasson`, `$assertpassoff`, `$assertfailon`, `$assertfailoff`,
-//     `$assertnonvacuouson`, `$assertvacuousoff`
-//   - Hierarchical `levels` filtering (0 = all descendants, 1 = target scope,
-//     N = N levels deep), `assertion_type` bitmask (Concurrent, SimpleImmediate,
-//     ObservedDeferred, FinalDeferred, Expect), and `directive_type` bitmask
-//     (Assert, Cover, Assume, Expect)
-//   - Per-assertion `AssertionStats` tracking (`vacuous_pass_count`,
-//     `nonvacuous_pass_count`, `fail_count`, `disabled_count`, `killed_count`,
-//     `pass_action_count`, `fail_action_count`)
-//   - Procedural blocking `expect (property_spec)` attempt spawning & Reactive
-//     process resumption
-// =============================================================================
+
+/// @file kernel_sva_control.cpp
+/// @brief IEEE 1800-2023 §20.11 assertion control system tasks, §16.14.8
+///        per-assertion vacuity statistics, and §16.17 procedural `expect`.
+///
+/// Implements:
+///   - `$assertcontrol`, `$asserton`, `$assertoff`, `$assertkill`,
+///     `$assertpasson`, `$assertpassoff`, `$assertfailon`, `$assertfailoff`,
+///     `$assertnonvacuouson`, `$assertvacuousoff`
+///   - Hierarchical `levels` filtering (`0` = all descendants, `1` = target
+///     scope, `N` = `N` levels deep), `assertion_type` bitmask (`Concurrent`,
+///     `SimpleImmediate`, `ObservedDeferred`, `FinalDeferred`, `Expect`), and
+///     `directive_type` bitmask (`Assert`, `Cover`, `Assume`, `Expect`)
+///   - Per-assertion `AssertionStats` tracking (`vacuous_pass_count`,
+///     `nonvacuous_pass_count`, `fail_count`, `disabled_count`, `killed_count`,
+///     `pass_action_count`, `fail_action_count`)
+///   - Procedural blocking `expect (property_spec)` attempt spawning & Reactive
+///     process resumption (deferring start when the current time slot's clock
+///     edge has already fired)
 
 #include <fmt/format.h>
 
@@ -26,9 +29,10 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
-#include "kernel_internal.hpp"
+#include "kernel_sva_internal.hpp"
 
 namespace svpp::sim {
 
@@ -75,19 +79,6 @@ uint32_t DirectiveBitForKind(ir::AssertKind ak) noexcept {
   return kDirAssert;
 }
 
-const char* KindNameStr(ir::AssertKind ak) noexcept {
-  if (ak == ir::AssertKind::kAssume) {
-    return "assume";
-  }
-  if (ak == ir::AssertKind::kCover) {
-    return "cover";
-  }
-  if (ak == ir::AssertKind::kExpect) {
-    return "expect";
-  }
-  return "assert";
-}
-
 bool MatchesTypeAndDirective(bool is_concurrent, bool is_expect, ir::AssertDeferKind defer_kind,
                              ir::AssertKind kind, uint32_t atype_mask,
                              uint32_t dtype_mask) noexcept {
@@ -109,8 +100,8 @@ bool MatchesTypeAndDirective(bool is_concurrent, bool is_expect, ir::AssertDefer
   return ((atype_mask & ab) != 0u) && ((dtype_mask & db) != 0u);
 }
 
-// Returns depth from `target_scope` down to `cand_scope` (0 = same scope, 1 = direct child, ...),
-// or `std::nullopt` if `cand_scope` is not inside `target_scope`.
+/// Returns depth from `target_scope` down to `cand_scope` (0 = same scope, 1 = direct child, ...),
+/// or `std::nullopt` if `cand_scope` is not inside `target_scope`.
 std::optional<int64_t> ScopeRelativeDepth(const ir::SimDesign& design, ScopeId target_scope,
                                           ScopeId cand_scope) noexcept {
   if (!target_scope.IsValid() || !cand_scope.IsValid()) {
@@ -175,7 +166,7 @@ bool MatchesScopeList(const ir::SimDesign& design, ScopeId cand_scope, std::stri
       }
       continue;
     }
-    // Check if `tp` matches any scope's `module_name` (or instance path prefix) or specific label.
+    // Check if `tp` matches the assertion label (exact or dotted suffix).
     if (!label.empty() && (label == tp || (label.size() > tp.size() && label.ends_with(tp) &&
                                            label[label.size() - tp.size() - 1u] == '.'))) {
       return true;
@@ -184,7 +175,7 @@ bool MatchesScopeList(const ir::SimDesign& design, ScopeId cand_scope, std::stri
   return false;
 }
 
-// Applies IEEE 1800-2023 Table 20-5 `control_type` to `ctl`. Returns true if `Kill` took effect.
+/// Applies IEEE 1800-2023 Table 20-5 `control_type` to `ctl`. Returns true if `Kill` took effect.
 template <typename CtlT>
 bool ApplyControlType(CtlT& ctl, int64_t control_type) noexcept {
   if (control_type == 1) {  // Lock
@@ -345,7 +336,7 @@ void Kernel::Impl::ExecAssertControlStmt(const ir::SimDesign& design, StateBuffe
     if (did_kill && !mon.prop_attempts.empty()) {
       std::vector<SvaPropAttempt> killed = std::move(mon.prop_attempts);
       mon.prop_attempts.clear();
-      const char* kstr = KindNameStr(a.kind);
+      const char* kstr = SvaAssertKindStr(a.kind);
       AssertionStats& st = EnsureAssertionStats(a.label, kstr, true);
       for (const SvaPropAttempt& att : killed) {
         ++assertions_killed;
@@ -363,6 +354,26 @@ void Kernel::Impl::ExecAssertControlStmt(const ir::SimDesign& design, StateBuffe
         if (att.expect_waiter.IsValid()) {
           ResumeExpectWaiter(att.expect_waiter, nullptr);
         }
+      }
+    }
+    if (did_kill && !mon.multiclk_attempts.empty()) {
+      const size_t mc_count = mon.multiclk_attempts.size();
+      mon.multiclk_attempts.clear();
+      const char* kstr = SvaAssertKindStr(a.kind);
+      AssertionStats& st = EnsureAssertionStats(a.label, kstr, true);
+      for (size_t k = 0; k < mc_count; ++k) {
+        ++assertions_killed;
+        ++st.killed_count;
+        RecordAssertionEvent(AssertionEvent{
+            .time = now,
+            .cycle = mon.cycle,
+            .label = a.label,
+            .kind = kstr,
+            .outcome = AssertionOutcome::kDisabled,
+            .is_concurrent = true,
+            .loc = a.loc,
+            .message = "multi-clock attempt killed via $assertkill",
+        });
       }
     }
   }
@@ -425,7 +436,7 @@ void Kernel::Impl::ExecAssertControlStmt(const ir::SimDesign& design, StateBuffe
           return false;
         }
         ++assertions_killed;
-        const char* kstr = KindNameStr(as->kind);
+        const char* kstr = SvaAssertKindStr(as->kind);
         ++EnsureAssertionStats(lbl, kstr, false).killed_count;
         RecordAssertionEvent(AssertionEvent{
             .time = now,
@@ -481,7 +492,7 @@ void Kernel::Impl::ExecExpectStmt(const ir::SimDesign& design, StateBuffer& stat
   att.expect_stmt = cur_stmt;
   // IEEE 1800-2023 §16.17: evaluation starts on the FIRST clocking event AFTER `expect` is reached.
   // If the clock edge in the current time slot already fired (`aid` is already in pending ticks),
-  // skip this time slot's Observed tick and start on the next edge!
+  // skip this time slot's Observed tick and start on the next edge.
   if (std::ranges::find(pending_sva_ticks, node.assertion_id) != pending_sva_ticks.end()) {
     att.skip_tick_time = now;
   }

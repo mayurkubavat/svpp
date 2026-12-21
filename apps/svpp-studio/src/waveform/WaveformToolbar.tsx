@@ -1,4 +1,4 @@
-// Compact VCS / Verdi Waveform Toolbar:
+// Compact svWave Waveform Toolbar:
 // Zoom History ([ / ]), Fit (F), Snap-to-Edge, Named Markers, Delta-Cycle Inspector Popover,
 // Value / Edge / X-Z Search Bar, and Live C1/C2/Δt/Freq + SV Timescale Readout.
 
@@ -12,6 +12,7 @@ import {
 } from "./timescale";
 import type { WaveSearchMode } from "./waveSearch";
 
+/** Props for {@link WaveformToolbar}. */
 export interface WaveformToolbarProps {
   timescale: TimescaleMeta;
   c1: number | null;
@@ -58,6 +59,10 @@ export interface WaveformToolbarProps {
   onTraceXOrigin?: () => void;
 }
 
+/**
+ * Compact `svWave` toolbar providing zoom history, edge-snap toggle, marker
+ * controls, delta-cycle inspector, timing diagram controls, and value/edge search.
+ */
 export function WaveformToolbar({
   timescale,
   c1,
@@ -313,7 +318,7 @@ export function WaveformToolbar({
         </button>
       </div>
 
-      {/* WaveDrom Diagram Controls: Relation Arrows, Auto-Causal, Dead-Zone Folds, Ref Clock */}
+      {/* Timing Diagram Controls: Relation Arrows, Auto-Causal, Dead-Zone Folds, Ref Clock */}
       <div className="wave-tb-group" role="group" aria-label="Diagram relations and folding">
         {onToggleArrowMode && (
           <button

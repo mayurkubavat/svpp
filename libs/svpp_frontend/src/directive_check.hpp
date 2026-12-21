@@ -1,3 +1,7 @@
+/**
+ * @file directive_check.hpp
+ * @brief Internal declarations for IEEE 1800-2023 Clause 22 directive validation passes.
+ */
 // IEEE 1800-2023 §22.3. Check active compiler directives before lowering.
 // Source buffers and preprocessed tokens consumed by the parser remain immutable.
 #pragma once

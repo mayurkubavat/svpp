@@ -1,4 +1,19 @@
-add_executable(svpp cli_args.cpp cli_batch_junit.cpp cli_diag.cpp cli_evidence.cpp cli_interactive.cpp cli_kdb.cpp cli_scale.cpp cli_studio.cpp runtime_limits.cpp main.cpp)
+add_executable(svpp
+  cli_args.cpp
+  cli_batch_junit.cpp
+  cli_cosim_cocotb.cpp
+  cli_diag.cpp
+  cli_evidence.cpp
+  cli_format.cpp
+  cli_interactive.cpp
+  cli_kdb.cpp
+  cli_scale.cpp
+  cli_sim_setup.cpp
+  cli_studio.cpp
+  cli_studio_diagram.cpp
+  runtime_limits.cpp
+  main.cpp
+)
 
 target_link_libraries(svpp PRIVATE
   sv::ir_rtl

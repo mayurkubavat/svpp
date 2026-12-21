@@ -75,6 +75,7 @@ const GUIDE_GROUPS: GuideGroup[] = [
   },
 ];
 
+/** Accessible modal reference sheet listing SV++ keyboard shortcuts and gestures. */
 export function ShortcutSheet({ open, onClose }: { open: boolean; onClose: () => void }) {
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);

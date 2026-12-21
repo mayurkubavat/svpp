@@ -1,24 +1,38 @@
+// =============================================================================
+// code_coverage_mcdc.cpp — Condition & Unique-Cause MC/DC Instrumentation/Eval
+// =============================================================================
+
+/// @file code_coverage_mcdc.cpp
+/// @brief Decision atom extraction, side-effect purity analysis, lock-free
+///        truth-table observation recording, and Unique-Cause MC/DC
+///        independence pair evaluation (`ComputeMcdcCoverage`).
+///
+/// Safety & Concurrency Invariants:
+///   - `CollectDecisionAtoms` flattens `&&`, `||`, `->`, `<->`, and `!` trees
+///     up to `CodeCoverageCollector::kMaxMcdcAtoms` (12) atomic leaves.
+///   - `RecordConditionEval` inserts packed 64-bit truth-table keys into a
+///     64-slot lock-free linear-probed open-addressing table using CAS with
+///     `acq_rel`/`acquire`, overflowing deterministically into a mutex-guarded
+///     map if more than 64 distinct rows occur.
+///   - Both `ComputeMcdcCoverage` and `RecordConditionEval` guard bit-shift
+///     indices strictly `< 32` so programmatically populated or deserialized
+///     items with `>= 32` atoms never trigger 32-bit shift UB.
+
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <map>
-#include <set>
 #include <string>
-#include <unordered_set>
+#include <vector>
 
+#include "code_coverage_internal.hpp"
 #include "svpp/sim/code_coverage.hpp"
 
 namespace svpp::sim {
 
 namespace {
 
-[[nodiscard]] double ComputePctLocal(uint64_t covered, uint64_t total) noexcept {
-  if (total == 0u) {
-    return 0.0;
-  }
-  return (100.0 * static_cast<double>(covered)) / static_cast<double>(total);
-}
-
+// Returns true iff evaluating `expr` has no observable simulation side effects
+// (safe to probe even when short-circuit evaluation skipped the RHS).
 [[nodiscard]] bool IsExprSideEffectFree(const ir::IrExpr& expr) noexcept {
   return std::visit(
       [](const auto& node) -> bool {
@@ -69,6 +83,7 @@ namespace {
   return (dot == std::string::npos) ? fp : fp.substr(dot + 1u);
 }
 
+// Formats a concise human-readable expression label bounded to depth 6.
 [[nodiscard]] std::string FormatIrExprShort(const ir::SimDesign& design, const ir::IrExpr& expr,
                                             uint32_t depth = 0u) {
   if (depth > 6u) {
@@ -188,6 +203,7 @@ namespace {
       expr.node);
 }
 
+// Flattens logical boolean connectives into leaf decision atoms (capped at `kMaxMcdcAtoms`).
 void CollectDecisionAtoms(const ir::IrExpr& expr, std::vector<const ir::IrExpr*>& atoms) {
   if (atoms.size() >= CodeCoverageCollector::kMaxMcdcAtoms) {
     return;
@@ -212,20 +228,6 @@ void CollectDecisionAtoms(const ir::IrExpr& expr, std::vector<const ir::IrExpr*>
   atoms.push_back(&expr);
 }
 
-[[nodiscard]] uint64_t PackCondRowKey(uint32_t bits, uint32_t mask, bool decision) noexcept {
-  return (uint64_t{1} << 63u) | (static_cast<uint64_t>(decision ? 1u : 0u) << 24u) |
-         ((static_cast<uint64_t>(mask) & 0xFFFULL) << 12u) |
-         (static_cast<uint64_t>(bits) & 0xFFFULL);
-}
-
-[[nodiscard]] std::string StripScopePrefix(std::string_view full_path, std::string_view scope) {
-  if (!scope.empty() && full_path.size() > scope.size() && full_path.starts_with(scope) &&
-      full_path[scope.size()] == '.') {
-    return std::string(full_path.substr(scope.size() + 1u));
-  }
-  return std::string(full_path);
-}
-
 }  // namespace
 
 void ComputeMcdcCoverage(ConditionCovItem& item) {
@@ -235,6 +237,9 @@ void ComputeMcdcCoverage(ConditionCovItem& item) {
   item.total_mcdc_atoms = 0u;
 
   const size_t n_atoms = item.atoms.size();
+  const uint32_t all_atoms_mask =
+      (n_atoms >= 32u) ? ~uint32_t{0} : ((uint32_t{1} << static_cast<uint32_t>(n_atoms)) - 1u);
+
   for (size_t i = 0; i < n_atoms; ++i) {
     ConditionAtomCov& atom = item.atoms[i];
     atom.mcdc_covered = false;
@@ -252,15 +257,19 @@ void ComputeMcdcCoverage(ConditionCovItem& item) {
     }
     ++item.total_mcdc_atoms;
 
+    // Truth-table bitmasks (`ConditionEvalRow::bits` / `mask`) are 32 bits wide;
+    // guard `i < 32u` to avoid 32-bit shift UB on oversized atom vectors.
+    if (i >= 32u) {
+      continue;
+    }
+
     // Search observed rows for an MC/DC independence pair for atom `i`:
     //   - Row A and Row B have opposite decision outcomes (`a.decision != b.decision`)
     //   - Atom `i` is known in both rows and flips (`bit_i(a) != bit_i(b)`)
     //   - Every other atom `j != i` known in both rows has identical value (`bit_j(a) ==
-    //   bit_j(b)`),
-    //     and we prefer Unique-Cause pairs where every other atom is known in both rows.
-    const uint32_t atom_bit = uint32_t{1} << i;
-    const uint32_t all_other_mask =
-        ((n_atoms >= 32u ? ~uint32_t{0} : ((uint32_t{1} << n_atoms) - 1u)) & ~atom_bit);
+    //     bit_j(b)`), and we require matching known masks across all other atoms.
+    const uint32_t atom_bit = uint32_t{1} << static_cast<uint32_t>(i);
+    const uint32_t all_other_mask = all_atoms_mask & ~atom_bit;
 
     bool found = false;
     uint32_t best_a = 0u;
@@ -284,7 +293,7 @@ void ComputeMcdcCoverage(ConditionCovItem& item) {
         if (((ra.bits ^ rb.bits) & both_other_known) != 0u) {
           continue;
         }
-        // If all other atoms are known in both rows, exact Unique-Cause independence pair!
+        // If all other atoms are known in both rows (or identical masked subset), pair found.
         if (both_other_known == all_other_mask ||
             ((ra.mask & all_other_mask) == (rb.mask & all_other_mask))) {
           found = true;
@@ -302,8 +311,8 @@ void ComputeMcdcCoverage(ConditionCovItem& item) {
     }
   }
 
-  item.cond_pct = ComputePctLocal(item.covered_cond_bins, item.total_cond_bins);
-  item.mcdc_pct = ComputePctLocal(item.covered_mcdc_atoms, item.total_mcdc_atoms);
+  item.cond_pct = detail::ComputeCovPct(item.covered_cond_bins, item.total_cond_bins);
+  item.mcdc_pct = detail::ComputeCovPct(item.covered_mcdc_atoms, item.total_mcdc_atoms);
 }
 
 void CodeCoverageCollector::RegisterConditionSite(
@@ -362,16 +371,18 @@ void CodeCoverageCollector::RecordConditionEval(const ir::IrExpr* cond_expr, uin
     return;
   }
   ConditionSiteMeta& cm = conditions_[it->second];
-  for (size_t i = 0; i < cm.atoms.size(); ++i) {
-    if (((mask >> i) & 1u) != 0u) {
-      const bool t = ((bits >> i) & 1u) != 0u;
+  const size_t n_atoms = std::min<size_t>(cm.atoms.size(), 32u);
+  for (size_t i = 0; i < n_atoms; ++i) {
+    const auto shift = static_cast<uint32_t>(i);
+    if (((mask >> shift) & 1u) != 0u) {
+      const bool t = ((bits >> shift) & 1u) != 0u;
       counters_[t ? cm.atoms[i].true_counter_idx : cm.atoms[i].false_counter_idx].fetch_add(
           1u, std::memory_order_relaxed);
     }
   }
 
-  // Lock-free linear-probed truth-table row insertion.
-  const uint64_t packed = PackCondRowKey(bits, mask, decision);
+  // Lock-free linear-probed truth-table row insertion (Fibonacci hash into 64 slots).
+  const uint64_t packed = detail::PackCondRowKey(bits, mask, decision);
   const size_t start =
       static_cast<size_t>((packed * 11400714819323198485ULL) >> 58u) & (kCondRowTableSlots - 1u);
   for (size_t probe = 0; probe < kCondRowTableSlots; ++probe) {
@@ -396,423 +407,6 @@ void CodeCoverageCollector::RecordConditionEval(const ir::IrExpr* cond_expr, uin
   // Exact order-independent overflow storage when more than 64 distinct truth rows occur.
   std::lock_guard<std::mutex> lk(cm.overflow_mu);
   cm.overflow_rows[packed] += 1u;
-}
-
-void RecomputeCodeCoverageSummaries(CodeCoverageReport& rep) {
-  rep.line_summary = {};
-  rep.branch_summary = {};
-  rep.condition_summary = {};
-  rep.mcdc_summary = {};
-  rep.toggle_summary = {};
-  rep.fsm_state_summary = {};
-  rep.fsm_transition_summary = {};
-
-  // 1. Line summary
-  for (const LineCovItem& l : rep.lines) {
-    if (l.excluded) {
-      ++rep.line_summary.excluded;
-      continue;
-    }
-    ++rep.line_summary.total;
-    if (l.hits > 0u) {
-      ++rep.line_summary.covered;
-    }
-  }
-  rep.line_summary.pct = ComputePctLocal(rep.line_summary.covered, rep.line_summary.total);
-
-  // 2. Branch summary
-  for (const BranchCovItem& b : rep.branches) {
-    for (const BranchArmCov& a : b.arms) {
-      if (a.excluded) {
-        ++rep.branch_summary.excluded;
-        continue;
-      }
-      ++rep.branch_summary.total;
-      if (a.hits > 0u) {
-        ++rep.branch_summary.covered;
-      }
-    }
-  }
-  rep.branch_summary.pct = ComputePctLocal(rep.branch_summary.covered, rep.branch_summary.total);
-
-  // 3. Condition & MC/DC summary
-  for (ConditionCovItem& c : rep.conditions) {
-    ComputeMcdcCoverage(c);
-    rep.condition_summary.covered += c.covered_cond_bins;
-    rep.condition_summary.total += c.total_cond_bins;
-    rep.mcdc_summary.covered += c.covered_mcdc_atoms;
-    rep.mcdc_summary.total += c.total_mcdc_atoms;
-    for (const ConditionAtomCov& a : c.atoms) {
-      if (a.excluded) {
-        rep.condition_summary.excluded += 2u;
-        ++rep.mcdc_summary.excluded;
-      }
-    }
-  }
-  rep.condition_summary.pct =
-      ComputePctLocal(rep.condition_summary.covered, rep.condition_summary.total);
-  rep.mcdc_summary.pct = ComputePctLocal(rep.mcdc_summary.covered, rep.mcdc_summary.total);
-
-  // 4. Toggle summary (2-state strict vs 4-state mode)
-  for (ToggleSignalCov& ts : rep.toggles) {
-    ts.covered_bins = 0u;
-    ts.total_bins = 0u;
-    ts.excluded_bins = 0u;
-    for (const ToggleBitCov& tb : ts.bits) {
-      if (tb.excluded_01) {
-        ++ts.excluded_bins;
-      } else {
-        ++ts.total_bins;
-        if (tb.rise_01 > 0u) {
-          ++ts.covered_bins;
-        }
-      }
-      if (tb.excluded_10) {
-        ++ts.excluded_bins;
-      } else {
-        ++ts.total_bins;
-        if (tb.fall_10 > 0u) {
-          ++ts.covered_bins;
-        }
-      }
-      if (!rep.strict_2state_toggle) {
-        ts.total_bins += 4u;
-        if (tb.to_x > 0u) {
-          ++ts.covered_bins;
-        }
-        if (tb.from_x > 0u) {
-          ++ts.covered_bins;
-        }
-        if (tb.to_z > 0u) {
-          ++ts.covered_bins;
-        }
-        if (tb.from_z > 0u) {
-          ++ts.covered_bins;
-        }
-      }
-    }
-    ts.pct = ComputePctLocal(ts.covered_bins, ts.total_bins);
-    rep.toggle_summary.covered += ts.covered_bins;
-    rep.toggle_summary.total += ts.total_bins;
-    rep.toggle_summary.excluded += ts.excluded_bins;
-  }
-  rep.toggle_summary.pct = ComputePctLocal(rep.toggle_summary.covered, rep.toggle_summary.total);
-
-  // 5. FSM summary
-  for (FsmCovItem& fi : rep.fsms) {
-    fi.covered_states = 0u;
-    fi.total_states = 0u;
-    fi.excluded_states = 0u;
-    for (const FsmStateCov& s : fi.states) {
-      if (s.excluded) {
-        ++fi.excluded_states;
-        continue;
-      }
-      ++fi.total_states;
-      if (s.hits > 0u) {
-        ++fi.covered_states;
-      }
-    }
-    fi.covered_transitions = 0u;
-    fi.total_transitions = 0u;
-    fi.excluded_transitions = 0u;
-    for (const FsmTransitionCov& tr : fi.transitions) {
-      if (tr.excluded) {
-        ++fi.excluded_transitions;
-        continue;
-      }
-      ++fi.total_transitions;
-      if (tr.hits > 0u) {
-        ++fi.covered_transitions;
-      }
-    }
-    fi.state_pct = ComputePctLocal(fi.covered_states, fi.total_states);
-    fi.transition_pct = ComputePctLocal(fi.covered_transitions, fi.total_transitions);
-    rep.fsm_state_summary.covered += fi.covered_states;
-    rep.fsm_state_summary.total += fi.total_states;
-    rep.fsm_state_summary.excluded += fi.excluded_states;
-    rep.fsm_transition_summary.covered += fi.covered_transitions;
-    rep.fsm_transition_summary.total += fi.total_transitions;
-    rep.fsm_transition_summary.excluded += fi.excluded_transitions;
-  }
-  rep.fsm_state_summary.pct =
-      ComputePctLocal(rep.fsm_state_summary.covered, rep.fsm_state_summary.total);
-  rep.fsm_transition_summary.pct =
-      ComputePctLocal(rep.fsm_transition_summary.covered, rep.fsm_transition_summary.total);
-
-  // 6. Per-module union rollup across all instances of each `module_name`.
-  struct ModAccum {
-    std::set<std::string> instances;
-    std::map<std::pair<std::string, uint32_t>, std::pair<uint64_t, bool>> lines;
-    std::map<std::tuple<std::string, uint32_t, std::string, uint32_t>, std::pair<uint64_t, bool>>
-        branches;
-    std::map<std::tuple<std::string, uint32_t, std::string>, ConditionCovItem> conds;
-    std::map<std::pair<std::string, uint32_t>, ToggleBitCov> toggles;
-    std::map<std::pair<std::string, uint64_t>, std::pair<uint64_t, bool>> fsm_states;
-    std::map<std::tuple<std::string, uint64_t, uint64_t>, std::pair<uint64_t, bool>> fsm_trans;
-  };
-  std::map<std::string, ModAccum> by_mod;
-
-  for (const LineCovItem& l : rep.lines) {
-    if (l.module_name.empty()) {
-      continue;
-    }
-    auto& m = by_mod[l.module_name];
-    if (!l.scope.empty()) {
-      m.instances.insert(l.scope);
-    }
-    auto& entry = m.lines[{l.file, l.line}];
-    if (entry.first == 0u && !entry.second) {
-      entry.second = l.excluded;
-    } else {
-      entry.second = entry.second && l.excluded;
-    }
-    entry.first += l.hits;
-  }
-  for (const BranchCovItem& b : rep.branches) {
-    if (b.module_name.empty()) {
-      continue;
-    }
-    auto& m = by_mod[b.module_name];
-    if (!b.scope.empty()) {
-      m.instances.insert(b.scope);
-    }
-    for (const BranchArmCov& a : b.arms) {
-      const auto key = std::make_tuple(b.file, b.line, b.kind, a.index);
-      auto it = m.branches.find(key);
-      if (it == m.branches.end()) {
-        m.branches.emplace(key, std::make_pair(a.hits, a.excluded));
-      } else {
-        it->second.first += a.hits;
-        it->second.second = it->second.second && a.excluded;
-      }
-    }
-  }
-  for (const ConditionCovItem& c : rep.conditions) {
-    if (c.module_name.empty()) {
-      continue;
-    }
-    auto& m = by_mod[c.module_name];
-    if (!c.scope.empty()) {
-      m.instances.insert(c.scope);
-    }
-    const auto key = std::make_tuple(c.file, c.line, c.expr);
-    auto it = m.conds.find(key);
-    if (it == m.conds.end()) {
-      m.conds.emplace(key, c);
-    } else {
-      ConditionCovItem& dst = it->second;
-      for (size_t i = 0; i < std::min(dst.atoms.size(), c.atoms.size()); ++i) {
-        dst.atoms[i].true_hits += c.atoms[i].true_hits;
-        dst.atoms[i].false_hits += c.atoms[i].false_hits;
-        dst.atoms[i].excluded = dst.atoms[i].excluded && c.atoms[i].excluded;
-      }
-      for (const ConditionEvalRow& r : c.eval_rows) {
-        bool merged = false;
-        for (ConditionEvalRow& dr : dst.eval_rows) {
-          if (dr.bits == r.bits && dr.mask == r.mask && dr.decision == r.decision) {
-            dr.hits += r.hits;
-            merged = true;
-            break;
-          }
-        }
-        if (!merged) {
-          dst.eval_rows.push_back(r);
-        }
-      }
-    }
-  }
-  for (const ToggleSignalCov& ts : rep.toggles) {
-    if (ts.module_name.empty()) {
-      continue;
-    }
-    auto& m = by_mod[ts.module_name];
-    if (!ts.scope.empty()) {
-      m.instances.insert(ts.scope);
-    }
-    const std::string rel = StripScopePrefix(ts.full_path, ts.scope);
-    for (const ToggleBitCov& tb : ts.bits) {
-      const auto key = std::make_pair(rel, tb.bit);
-      auto it = m.toggles.find(key);
-      if (it == m.toggles.end()) {
-        m.toggles.emplace(key, tb);
-      } else {
-        it->second.rise_01 += tb.rise_01;
-        it->second.fall_10 += tb.fall_10;
-        it->second.to_x += tb.to_x;
-        it->second.from_x += tb.from_x;
-        it->second.to_z += tb.to_z;
-        it->second.from_z += tb.from_z;
-        it->second.excluded_01 = it->second.excluded_01 && tb.excluded_01;
-        it->second.excluded_10 = it->second.excluded_10 && tb.excluded_10;
-      }
-    }
-  }
-  for (const FsmCovItem& fi : rep.fsms) {
-    if (fi.module_name.empty()) {
-      continue;
-    }
-    auto& m = by_mod[fi.module_name];
-    if (!fi.scope.empty()) {
-      m.instances.insert(fi.scope);
-    }
-    const std::string rel = StripScopePrefix(fi.full_path, fi.scope);
-    for (const FsmStateCov& s : fi.states) {
-      const auto key = std::make_pair(rel, s.value);
-      auto it = m.fsm_states.find(key);
-      if (it == m.fsm_states.end()) {
-        m.fsm_states.emplace(key, std::make_pair(s.hits, s.excluded));
-      } else {
-        it->second.first += s.hits;
-        it->second.second = it->second.second && s.excluded;
-      }
-    }
-    for (const FsmTransitionCov& tr : fi.transitions) {
-      const auto key = std::make_tuple(rel, tr.from_val, tr.to_val);
-      auto it = m.fsm_trans.find(key);
-      if (it == m.fsm_trans.end()) {
-        m.fsm_trans.emplace(key, std::make_pair(tr.hits, tr.excluded));
-      } else {
-        it->second.first += tr.hits;
-        it->second.second = it->second.second && tr.excluded;
-      }
-    }
-  }
-
-  rep.modules.clear();
-  rep.modules.reserve(by_mod.size());
-  for (auto& [mname, ma] : by_mod) {
-    ModuleCodeCovSummary ms;
-    ms.module_name = mname;
-    ms.instance_count = static_cast<uint32_t>(std::max<size_t>(1u, ma.instances.size()));
-    for (const auto& [k, v] : ma.lines) {
-      (void)k;
-      if (v.second) {
-        ++ms.line_summary.excluded;
-      } else {
-        ++ms.line_summary.total;
-        if (v.first > 0u) {
-          ++ms.line_summary.covered;
-        }
-      }
-    }
-    ms.line_summary.pct = ComputePctLocal(ms.line_summary.covered, ms.line_summary.total);
-
-    for (const auto& [k, v] : ma.branches) {
-      (void)k;
-      if (v.second) {
-        ++ms.branch_summary.excluded;
-      } else {
-        ++ms.branch_summary.total;
-        if (v.first > 0u) {
-          ++ms.branch_summary.covered;
-        }
-      }
-    }
-    ms.branch_summary.pct = ComputePctLocal(ms.branch_summary.covered, ms.branch_summary.total);
-
-    for (auto& [k, ci] : ma.conds) {
-      (void)k;
-      ComputeMcdcCoverage(ci);
-      ms.condition_summary.covered += ci.covered_cond_bins;
-      ms.condition_summary.total += ci.total_cond_bins;
-      ms.mcdc_summary.covered += ci.covered_mcdc_atoms;
-      ms.mcdc_summary.total += ci.total_mcdc_atoms;
-    }
-    ms.condition_summary.pct =
-        ComputePctLocal(ms.condition_summary.covered, ms.condition_summary.total);
-    ms.mcdc_summary.pct = ComputePctLocal(ms.mcdc_summary.covered, ms.mcdc_summary.total);
-
-    for (const auto& [k, tb] : ma.toggles) {
-      (void)k;
-      if (tb.excluded_01) {
-        ++ms.toggle_summary.excluded;
-      } else {
-        ++ms.toggle_summary.total;
-        if (tb.rise_01 > 0u) {
-          ++ms.toggle_summary.covered;
-        }
-      }
-      if (tb.excluded_10) {
-        ++ms.toggle_summary.excluded;
-      } else {
-        ++ms.toggle_summary.total;
-        if (tb.fall_10 > 0u) {
-          ++ms.toggle_summary.covered;
-        }
-      }
-      if (!rep.strict_2state_toggle) {
-        ms.toggle_summary.total += 4u;
-        if (tb.to_x > 0u) {
-          ++ms.toggle_summary.covered;
-        }
-        if (tb.from_x > 0u) {
-          ++ms.toggle_summary.covered;
-        }
-        if (tb.to_z > 0u) {
-          ++ms.toggle_summary.covered;
-        }
-        if (tb.from_z > 0u) {
-          ++ms.toggle_summary.covered;
-        }
-      }
-    }
-    ms.toggle_summary.pct = ComputePctLocal(ms.toggle_summary.covered, ms.toggle_summary.total);
-
-    for (const auto& [k, v] : ma.fsm_states) {
-      (void)k;
-      if (v.second) {
-        ++ms.fsm_state_summary.excluded;
-      } else {
-        ++ms.fsm_state_summary.total;
-        if (v.first > 0u) {
-          ++ms.fsm_state_summary.covered;
-        }
-      }
-    }
-    ms.fsm_state_summary.pct =
-        ComputePctLocal(ms.fsm_state_summary.covered, ms.fsm_state_summary.total);
-
-    for (const auto& [k, v] : ma.fsm_trans) {
-      (void)k;
-      if (v.second) {
-        ++ms.fsm_transition_summary.excluded;
-      } else {
-        ++ms.fsm_transition_summary.total;
-        if (v.first > 0u) {
-          ++ms.fsm_transition_summary.covered;
-        }
-      }
-    }
-    ms.fsm_transition_summary.pct =
-        ComputePctLocal(ms.fsm_transition_summary.covered, ms.fsm_transition_summary.total);
-
-    double msum = 0.0;
-    uint32_t mactive = 0u;
-    for (const CodeCovMetricSummary* m :
-         {&ms.line_summary, &ms.branch_summary, &ms.condition_summary, &ms.mcdc_summary,
-          &ms.toggle_summary, &ms.fsm_state_summary, &ms.fsm_transition_summary}) {
-      if (m->total > 0u) {
-        msum += m->pct;
-        ++mactive;
-      }
-    }
-    ms.overall_pct = mactive > 0u ? (msum / static_cast<double>(mactive)) : 0.0;
-    rep.modules.push_back(std::move(ms));
-  }
-
-  // 7. Overall score = arithmetic mean of active metrics (categories with total > 0).
-  double pct_sum = 0.0;
-  uint32_t active_metrics = 0u;
-  for (const CodeCovMetricSummary* ms :
-       {&rep.line_summary, &rep.branch_summary, &rep.condition_summary, &rep.mcdc_summary,
-        &rep.toggle_summary, &rep.fsm_state_summary, &rep.fsm_transition_summary}) {
-    if (ms->total > 0u) {
-      pct_sum += ms->pct;
-      ++active_metrics;
-    }
-  }
-  rep.overall_pct = (active_metrics > 0u) ? (pct_sum / static_cast<double>(active_metrics)) : 0.0;
 }
 
 }  // namespace svpp::sim

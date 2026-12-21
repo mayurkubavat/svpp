@@ -1,6 +1,5 @@
-// =============================================================================
-// gls_sdf_parser.cpp — IEEE 1497-2001 SDF & Timing Waiver (`tfile`) Parsers
-// =============================================================================
+/// @file gls_sdf_parser.cpp
+/// @brief Recursive-descent IEEE 1497-2001 SDF (`DELAYFILE`) tokenizer and parser.
 
 #include <fmt/format.h>
 
@@ -14,11 +13,15 @@
 #include <string_view>
 #include <vector>
 
+#include "svpp/base/text_util.hpp"
 #include "svpp/ir/gls_timing.hpp"
 
 namespace svpp::ir {
 
 namespace {
+
+using svpp::base::ToLowerAscii;
+using svpp::base::ToUpperAscii;
 
 enum class SdfTokKind : uint8_t {
   kLParen,
@@ -33,22 +36,6 @@ struct SdfToken {
   std::string text;
   uint32_t line = 1;
 };
-
-[[nodiscard]] std::string ToUpperAscii(std::string_view s) {
-  std::string out(s);
-  for (char& c : out) {
-    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-  }
-  return out;
-}
-
-[[nodiscard]] std::string ToLowerAscii(std::string_view s) {
-  std::string out(s);
-  for (char& c : out) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  return out;
-}
 
 [[nodiscard]] Result<std::vector<SdfToken>> TokenizeSdf(std::string_view text) {
   std::vector<SdfToken> toks;
@@ -417,23 +404,40 @@ class SdfParser {
         SVPP_ASSIGN_OR_RETURN(spec.port, ExpectAtom("port name"));
         SVPP_RETURN_IF_ERROR(Expect(SdfTokKind::kRParen, "')'"));
       } else if (kw == "COND") {
-        // `(COND expr port_spec)` — collect tokens up to final port_spec before `)`.
+        // `(COND expr port_spec)` — collect tokens up to final port_spec before closing `)`,
+        // tracking nested parenthesis depth inside `expr`.
         std::vector<SdfToken> raw_cond;
-        while (!AtEof() && !Check(SdfTokKind::kRParen)) {
-          // If the next item is a port_spec right before `)`, stop collecting cond tokens.
-          if (Check(SdfTokKind::kLParen)) {
-            // Look ahead: `(posedge p)` or `(negedge p)` right before `)`.
+        uint32_t paren_depth = 0;
+        while (!AtEof()) {
+          if (paren_depth == 0u && Check(SdfTokKind::kRParen)) {
+            break;
+          }
+          if (paren_depth == 0u && Check(SdfTokKind::kLParen)) {
+            // Look ahead: `(posedge p)` / `(negedge p)` / `(01 p)` / `(10 p)` right before `)`.
             if (pos_ + 3u < toks_.size() && toks_[pos_ + 3u].kind == SdfTokKind::kRParen &&
                 pos_ + 4u < toks_.size() && toks_[pos_ + 4u].kind == SdfTokKind::kRParen) {
               const std::string sub = ToUpperAscii(toks_[pos_ + 1u].text);
-              if (sub == "POSEDGE" || sub == "NEGEDGE") {
+              if (sub == "POSEDGE" || sub == "NEGEDGE" || sub == "01" || sub == "10") {
                 SVPP_ASSIGN_OR_RETURN(SdfPortSpec inner, ParsePortSpec());
                 spec.port = std::move(inner.port);
                 spec.edge = inner.edge;
                 break;
               }
             }
-          } else if (pos_ + 1u < toks_.size() && toks_[pos_ + 1u].kind == SdfTokKind::kRParen) {
+            ++paren_depth;
+            raw_cond.push_back(Advance());
+            continue;
+          }
+          if (paren_depth > 0u) {
+            if (Check(SdfTokKind::kLParen)) {
+              ++paren_depth;
+            } else if (Check(SdfTokKind::kRParen)) {
+              --paren_depth;
+            }
+            raw_cond.push_back(Advance());
+            continue;
+          }
+          if (pos_ + 1u < toks_.size() && toks_[pos_ + 1u].kind == SdfTokKind::kRParen) {
             spec.port = Advance().text;
             break;
           }
@@ -500,10 +504,14 @@ class SdfParser {
       const uint32_t entry_line = PrevLine();
 
       if (kw == "COND") {
-        // `(COND expr (IOPATH ...))`
+        // `(COND expr (IOPATH ...))` — track parenthesized subexpressions in `expr`.
         std::string cond_str;
-        while (!AtEof() && !Check(SdfTokKind::kRParen)) {
-          if (Check(SdfTokKind::kLParen) && pos_ + 1u < toks_.size() &&
+        uint32_t paren_depth = 0;
+        while (!AtEof()) {
+          if (paren_depth == 0u && Check(SdfTokKind::kRParen)) {
+            break;
+          }
+          if (paren_depth == 0u && Check(SdfTokKind::kLParen) && pos_ + 1u < toks_.size() &&
               ToUpperAscii(toks_[pos_ + 1u].text) == "IOPATH") {
             Advance();  // '('
             Advance();  // 'IOPATH'
@@ -518,6 +526,11 @@ class SdfParser {
             SVPP_RETURN_IF_ERROR(Expect(SdfTokKind::kRParen, "')'"));
             cell.delays.push_back(std::move(e));
             break;
+          }
+          if (Check(SdfTokKind::kLParen)) {
+            ++paren_depth;
+          } else if (Check(SdfTokKind::kRParen) && paren_depth > 0u) {
+            --paren_depth;
           }
           if (!cond_str.empty()) {
             cond_str.push_back(' ');

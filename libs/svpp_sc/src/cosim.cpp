@@ -1,3 +1,22 @@
+// =============================================================================
+// libs/svpp_sc/src/cosim.cpp — Lockstep SV + SystemC / VHDL / RNM Co-Sim Engine
+// =============================================================================
+//
+// @file cosim.cpp
+// @brief Implements planar `sc_lv` / VHDL 9-state / struct boundary converters
+//        and `CosimCoordinator::Run()` lockstep multi-domain scheduling.
+//
+// Invariants:
+//   - `ScLvToLogic4()` always pads/truncates both `val` and `xz` planes to
+//     `ceil(width / 32)` words so short/long inputs never mismatch `Logic4`.
+//   - `ExternalDeposit()` and `ScheduleReadWriteSynch()` are only invoked in
+//     `ReadWriteSynch` callbacks, never from inside `OnPostponed()` (IEEE 1800 §4.4).
+//   - WaveDb transitions recorded in `OnPostponed()` preserve monotonic
+//     `(time, delta)` ordering and signal signedness.
+//   - When `compare_start_time_ > 0`, both comparison traces are seeded with
+//     `ValueAt(compare_start_time_)` if no transition occurs at that exact tick.
+// =============================================================================
+
 #include "svpp/sc/cosim.hpp"
 
 #include <fmt/format.h>
@@ -29,13 +48,17 @@ ScLvWords Logic4ToScLv(const Logic4& v) {
 }
 
 Logic4 ScLvToLogic4(const ScLvWords& lv, bool is_signed) {
-  std::vector<uint32_t> val(lv.data_words.size(), 0u);
-  std::vector<uint32_t> xz = lv.ctrl_words;
-  for (size_t i = 0; i < lv.data_words.size(); ++i) {
+  const uint32_t width = std::max<uint32_t>(1u, lv.width);
+  const size_t nwords = (static_cast<size_t>(width) + 31u) / 32u;
+  std::vector<uint32_t> val(nwords, 0u);
+  std::vector<uint32_t> xz(nwords, 0u);
+  for (size_t i = 0; i < nwords; ++i) {
+    const uint32_t d = (i < lv.data_words.size()) ? lv.data_words[i] : 0u;
     const uint32_t c = (i < lv.ctrl_words.size()) ? lv.ctrl_words[i] : 0u;
-    val[i] = lv.data_words[i] ^ c;
+    val[i] = d ^ c;
+    xz[i] = c;
   }
-  return Logic4::FromPlanes(lv.width, is_signed, std::move(val), std::move(xz));
+  return Logic4::FromPlanes(width, is_signed, std::move(val), std::move(xz));
 }
 
 char VhdlStdLogicToChar(VhdlStdLogic v) noexcept {
@@ -214,6 +237,7 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
     PortBinding cfg;
     SignalId sv_sig = SignalId::Invalid();
     SignalId sc_wave_sig = SignalId::Invalid();
+    bool is_signed = false;
   };
 
   std::vector<ResolvedBinding> resolved;
@@ -231,14 +255,17 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
           ErrorCode::kSignalNotFound,
           fmt::format("SystemC binding signal '{}' not found in SV design", b.sv_path)));
     }
+    const ir::SimSignal& sig_meta = design_.signals[sid->Index()];
     PortBinding cfg = b;
-    if (design_.signals[sid->Index()].is_real) {
+    if (sig_meta.is_real) {
       cfg.is_real = true;
       cfg.width = 64u;
     }
-    const SignalId sc_wid = report.sc_wavedb.AddSignal(cfg.sv_path, cfg.width, false, cfg.is_real);
-    resolved.push_back(
-        ResolvedBinding{.cfg = std::move(cfg), .sv_sig = *sid, .sc_wave_sig = sc_wid});
+    const bool is_signed = sig_meta.is_signed && !cfg.is_real;
+    const SignalId sc_wid =
+        report.sc_wavedb.AddSignal(cfg.sv_path, cfg.width, is_signed, cfg.is_real);
+    resolved.push_back(ResolvedBinding{
+        .cfg = std::move(cfg), .sv_sig = *sid, .sc_wave_sig = sc_wid, .is_signed = is_signed});
   }
 
   class LockstepHook final : public sim::PhaseHook {
@@ -256,7 +283,7 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
           fatal_(fatal) {}
 
     void ArmForCurrentTime() {
-      kernel_.ScheduleReadWriteSynch([this]() { SyncDeltaAtNow(); });
+      kernel_.ScheduleReadWriteSynch([this]() { SyncDeltaAtNow(/*allow_sv_drive=*/true); });
       kernel_.ScheduleNextSimTime([this]() {
         deltas_at_cur_time_ = 0;
         synced_cur_time_ = false;
@@ -266,14 +293,16 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
 
     void OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
                        ProcessId driver) override {
+      NoteDelta(time, delta);
       rep_.sv_wavedb.RecordTransition(sig, time, delta, value, driver, false);
     }
 
-    void SyncDeltaAtNow() {
+    void SyncDeltaAtNow(bool allow_sv_drive) {
       if (fatal_.has_value()) {
         return;
       }
       const uint64_t time = kernel_.CurrentTime();
+      const uint32_t delta = NextMonotonicDelta(time, kernel_.CurrentDelta());
       const StateBuffer& state = kernel_.State();
 
       // 1. Advance every domain to `time` BEFORE driving inputs at `time`.
@@ -310,7 +339,7 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
             }
           }
           dom.WriteRealPort(rb.cfg.sc_port, rv);
-          rep_.sc_wavedb.RecordTransition(rb.sc_wave_sig, time, kernel_.CurrentDelta(),
+          rep_.sc_wavedb.RecordTransition(rb.sc_wave_sig, time, delta,
                                           Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false));
           continue;
         }
@@ -333,7 +362,7 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
           to_sc = sv_val->ToTwoState();
         }
         dom.WritePort(rb.cfg.sc_port, to_sc);
-        rep_.sc_wavedb.RecordTransition(rb.sc_wave_sig, time, kernel_.CurrentDelta(), to_sc);
+        rep_.sc_wavedb.RecordTransition(rb.sc_wave_sig, time, delta, to_sc);
       }
 
       // 3. Settle zero-time deltas in all domains in deterministic domain order.
@@ -342,7 +371,11 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
       }
       synced_cur_time_ = true;
 
-      // 4. Read external outputs and drive SV ports inside the active delta-cycle loop!
+      if (!allow_sv_drive) {
+        return;
+      }
+
+      // 4. Read external outputs and drive SV ports inside the active delta-cycle loop.
       bool any_sv_driven_change = false;
       for (const ResolvedBinding& rb : binds_) {
         if (rb.cfg.sv_to_sc) {
@@ -359,7 +392,7 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
         }
         if (rb.cfg.drive_sv && sc_val.has_value()) {
           const auto prev = state.ReadEffective(rb.sv_sig);
-          const Logic4 sized = sc_val->Resize(rb.cfg.width, false);
+          const Logic4 sized = sc_val->Resize(rb.cfg.width, rb.is_signed);
           if (!prev.has_value() || *prev != sized) {
             const auto dep = kernel_.ExternalDeposit(rb.sv_sig, sized);
             if (!dep.has_value()) {
@@ -372,7 +405,7 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
         }
       }
 
-      // If any domain drove a new value into SV, loop another zero-time delta at `time`!
+      // If any domain drove a new value into SV, loop another zero-time delta at `time`.
       if (any_sv_driven_change) {
         ++deltas_at_cur_time_;
         ++rep_.cosim_delta_cycles;
@@ -383,7 +416,7 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
           kernel_.RequestFinish();
           return;
         }
-        kernel_.ScheduleReadWriteSynch([this]() { SyncDeltaAtNow(); });
+        kernel_.ScheduleReadWriteSynch([this]() { SyncDeltaAtNow(/*allow_sv_drive=*/true); });
       }
     }
 
@@ -392,11 +425,14 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
         return;
       }
       if (!synced_cur_time_) {
-        SyncDeltaAtNow();
+        // Postponed is read-only per IEEE 1800 §4.4: sync external state without calling
+        // `ExternalDeposit()` or scheduling `ReadWriteSynch` at the current timestamp.
+        SyncDeltaAtNow(/*allow_sv_drive=*/false);
         if (fatal_.has_value()) {
           return;
         }
       }
+      const uint32_t settled_delta = NextMonotonicDelta(time, kernel_.CurrentDelta());
       // Record final settled traces at `time` for `DiffTraces`.
       for (const ResolvedBinding& rb : binds_) {
         if (rb.cfg.sv_to_sc) {
@@ -412,12 +448,16 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
           sc_val = dom.ReadPort(rb.cfg.sc_port);
         }
         if (const auto sv_val = state.ReadEffective(rb.sv_sig); sv_val.has_value()) {
-          rep_.sv_wavedb.RecordTransition(rb.sv_sig, time, 0, *sv_val);
+          rep_.sv_wavedb.RecordTransition(rb.sv_sig, time, settled_delta, *sv_val);
         }
         if (sc_val.has_value()) {
-          rep_.sc_wavedb.RecordTransition(rb.sc_wave_sig, time, 0, *sc_val);
+          rep_.sc_wavedb.RecordTransition(rb.sc_wave_sig, time, settled_delta,
+                                          sc_val->Resize(rb.cfg.width, rb.is_signed));
         }
       }
+
+      // Prune already-elapsed timestamps to keep `scheduled_sc_times_` bounded.
+      std::erase_if(scheduled_sc_times_, [time](uint64_t t) { return t <= time; });
 
       // Schedule earliest independent event timestamp across all external domains.
       std::optional<uint64_t> earliest_next;
@@ -436,6 +476,30 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
     }
 
    private:
+    void NoteDelta(uint64_t time, uint32_t delta) noexcept {
+      if (!last_delta_time_.has_value() || time > *last_delta_time_) {
+        last_delta_time_ = time;
+        max_delta_at_time_ = delta;
+      } else if (time == *last_delta_time_ && delta > max_delta_at_time_) {
+        max_delta_at_time_ = delta;
+      }
+    }
+
+    [[nodiscard]] uint32_t NextMonotonicDelta(uint64_t time, uint32_t candidate) noexcept {
+      if (!last_delta_time_.has_value() || time > *last_delta_time_) {
+        last_delta_time_ = time;
+        max_delta_at_time_ = candidate;
+        return candidate;
+      }
+      if (time == *last_delta_time_ && candidate < max_delta_at_time_) {
+        return max_delta_at_time_;
+      }
+      if (time == *last_delta_time_) {
+        max_delta_at_time_ = candidate;
+      }
+      return candidate;
+    }
+
     sim::Kernel& kernel_;
     const std::vector<ScModelAdapter*>& domains_;
     std::vector<ResolvedBinding>& binds_;
@@ -445,6 +509,8 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
     uint32_t max_deltas_ = 1024;
     uint32_t deltas_at_cur_time_ = 0;
     bool synced_cur_time_ = false;
+    std::optional<uint64_t> last_delta_time_;
+    uint32_t max_delta_at_time_ = 0;
     std::unordered_set<uint64_t> scheduled_sc_times_;
     std::optional<Error>& fatal_;
   };
@@ -463,6 +529,7 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
   hook.ArmForCurrentTime();
 
   SVPP_ASSIGN_OR_RETURN(const sim::RunResult sim_res, kernel.Run());
+  kernel.SetPhaseHook(nullptr);
   if (fatal_err.has_value()) {
     return std::unexpected(std::move(*fatal_err));
   }
@@ -477,14 +544,40 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
     if (rb.cfg.sv_to_sc) {
       continue;
     }
-    const SignalId sid_l = sv_outs.AddSignal(rb.cfg.sv_path, rb.cfg.width, false, rb.cfg.is_real);
-    const SignalId sid_r = sc_outs.AddSignal(rb.cfg.sv_path, rb.cfg.width, false, rb.cfg.is_real);
-    for (const auto& w : report.sv_wavedb.Signals()[rb.sv_sig.Index()].transitions) {
+    const SignalId sid_l =
+        sv_outs.AddSignal(rb.cfg.sv_path, rb.cfg.width, rb.is_signed, rb.cfg.is_real);
+    const SignalId sid_r =
+        sc_outs.AddSignal(rb.cfg.sv_path, rb.cfg.width, rb.is_signed, rb.cfg.is_real);
+
+    const auto& sv_trans = report.sv_wavedb.Signals()[rb.sv_sig.Index()].transitions;
+    const auto& sc_trans = report.sc_wavedb.Signals()[rb.sc_wave_sig.Index()].transitions;
+    if (compare_start_time_ > 0u) {
+      const bool sv_has_at_start =
+          std::any_of(sv_trans.begin(), sv_trans.end(),
+                      [t = compare_start_time_](const auto& w) { return w.time == t; });
+      if (!sv_has_at_start) {
+        if (const auto seed = report.sv_wavedb.ValueAt(rb.sv_sig, compare_start_time_);
+            seed.has_value()) {
+          sv_outs.RecordTransition(sid_l, compare_start_time_, 0, seed->value);
+        }
+      }
+      const bool sc_has_at_start =
+          std::any_of(sc_trans.begin(), sc_trans.end(),
+                      [t = compare_start_time_](const auto& w) { return w.time == t; });
+      if (!sc_has_at_start) {
+        if (const auto seed = report.sc_wavedb.ValueAt(rb.sc_wave_sig, compare_start_time_);
+            seed.has_value()) {
+          sc_outs.RecordTransition(sid_r, compare_start_time_, 0, seed->value);
+        }
+      }
+    }
+
+    for (const auto& w : sv_trans) {
       if (w.time >= compare_start_time_) {
         sv_outs.RecordTransition(sid_l, w.time, w.delta, w.value);
       }
     }
-    for (const auto& w : report.sc_wavedb.Signals()[rb.sc_wave_sig.Index()].transitions) {
+    for (const auto& w : sc_trans) {
       if (w.time >= compare_start_time_) {
         sc_outs.RecordTransition(sid_r, w.time, w.delta, w.value);
       }

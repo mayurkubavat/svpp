@@ -1,6 +1,6 @@
 // =============================================================================
 // apps/svpp-studio/src/waveform/gtkw.ts
-// Bidirectional GTKWave `.gtkw` & Canonical `.svpp-session` Interchange
+// Bidirectional `.gtkw` Waveform Layout & Canonical `.svpp-session` Interchange
 // =============================================================================
 
 import type {
@@ -16,7 +16,7 @@ import type {
   WaveMarker,
 } from "../types";
 
-// GTKWave trace flag bitmask constants (standard GTKWave `.gtkw` format).
+// Standard `.gtkw` trace flag bitmask constants.
 const GTKW_FLAG_HEX = 0x22;
 const GTKW_FLAG_DEC = 0x24;
 const GTKW_FLAG_SIGNED = 0x28;
@@ -49,6 +49,7 @@ const GTKW_TO_COLOR: Record<number, TraceColorPreset> = {
   7: "emerald",
 };
 
+/** Normalizes a WCP color name into a built-in {@link TraceColorPreset}. */
 export function normalizeWcpColor(raw: string): TraceColorPreset {
   const c = raw.trim().toLowerCase();
   switch (c) {
@@ -81,6 +82,7 @@ export function normalizeWcpColor(raw: string): TraceColorPreset {
   }
 }
 
+/** Decoded signals, groups, per-signal configs, markers, and viewport parsed from a `.gtkw` file. */
 export interface ParsedGtkwLayout {
   signals: string[];
   groups: TraceGroup[];
@@ -90,6 +92,7 @@ export interface ParsedGtkwLayout {
   radix?: Radix;
 }
 
+/** Input payload serialized into a `.gtkw` layout file by {@link serializeGtkw}. */
 export interface GtkwSerializeInput {
   signals: string[];
   groups: TraceGroup[];
@@ -156,10 +159,11 @@ function encodeGtkwFlags(cfg?: TraceSignalConfig, fallbackRadix?: Radix): number
 }
 
 function stripGtkwBusRange(rawPath: string): string {
-  // GTKWave appends `[msb:lsb]` to vector signals; strip trailing range suffix.
+  // `.gtkw` files append `[msb:lsb]` to vector signals; strip trailing range suffix.
   return rawPath.replace(/\[\d+:\d+\]$/, "").trim();
 }
 
+/** Parses a `.gtkw` layout file into SV++ signals, groups, display configs, markers, and viewport. */
 export function parseGtkw(text: string): ParsedGtkwLayout {
   const lines = text.split(/\r?\n/);
   const signals: string[] = [];
@@ -320,6 +324,7 @@ export function parseGtkw(text: string): ParsedGtkwLayout {
   };
 }
 
+/** Serializes watched signals, groups, display configs, markers, and viewport to `.gtkw` text. */
 export function serializeGtkw(input: GtkwSerializeInput): string {
   const out: string[] = [];
   out.push("[*] SV++ svWave Layout Export (.gtkw)");
@@ -377,6 +382,7 @@ export function serializeGtkw(input: GtkwSerializeInput): string {
   return `${out.join("\n")}\n`;
 }
 
+/** Recursively sorts object keys for deterministic JSON serialization. */
 export function canonicalizeJson(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map(canonicalizeJson);
@@ -394,10 +400,12 @@ export function canonicalizeJson(value: unknown): unknown {
   return value;
 }
 
+/** Serializes a {@link SvppSessionFile} to deterministic, pretty-printed JSON. */
 export function serializeSvppSession(session: SvppSessionFile): string {
   return `${JSON.stringify(canonicalizeJson(session), null, 2)}\n`;
 }
 
+/** Parses and validates a `.svpp-session` JSON string into a {@link SvppSessionFile}. */
 export function parseSvppSession(text: string): SvppSessionFile {
   const parsed = JSON.parse(text) as Partial<SvppSessionFile>;
   if (parsed.schema !== "svpp.session/1" || !Array.isArray(parsed.signals)) {

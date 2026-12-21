@@ -1,3 +1,19 @@
+// =============================================================================
+// libs/svpp_lp/src/lp_expr.cpp — UPF Path Matching, Corruption & Expr Eval
+// =============================================================================
+//
+// Provides shared low-power helpers used across `svpp_lp`:
+//   * Process-wide mutex for libtcl & global `sclp_simcontext::instance()`
+//   * UPF-to-SystemVerilog hierarchical path and glob matching
+//   * 4-state / 2-state deterministic `Logic4` corruption value synthesis
+//   * Recursive-descent evaluators for UPF boolean expressions (`BoolExprEval`)
+//     and `-supply_expr` predicates (`SupplyExprEval`)
+// =============================================================================
+
+/// @file lp_expr.cpp
+/// @brief Hierarchical path matchers, `Logic4` corruption generators, and UPF
+///        boolean/supply expression evaluators.
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -7,8 +23,6 @@
 
 namespace svpp::lp::detail {
 
-/// Process-wide mutex serializing libtcl interpreter creation inside
-/// `sc_lp::sclp_tcl_loader` and any access to global `sclp_simcontext::instance()`.
 std::mutex& LpGlobalMutex() {
   static std::mutex mu;
   return mu;
@@ -25,29 +39,6 @@ std::mutex& LpGlobalMutex() {
   } catch (...) {
     return Error{.code = code, .message = {}, .loc = SourceLoc::Unknown(), .suggestions = {}};
   }
-}
-
-std::string ToLowerCopy(std::string_view sv) {
-  std::string out(sv);
-  std::ranges::transform(out, out.begin(),
-                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-  return out;
-}
-
-std::string ToUpperCopy(std::string_view sv) {
-  std::string out(sv);
-  std::ranges::transform(out, out.begin(),
-                         [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
-  return out;
-}
-
-uint64_t Fnv1a64(std::string_view s) noexcept {
-  uint64_t h = 14695981039346656037ULL;
-  for (unsigned char c : s) {
-    h ^= static_cast<uint64_t>(c);
-    h *= 1099511628211ULL;
-  }
-  return h;
 }
 
 bool PathMatchesPrefix(std::string_view obj_path, std::string_view scope_prefix) noexcept {
@@ -401,7 +392,7 @@ bool SupplyExprEval::MatchSupplyRhs(const sc_lp::supply_net_type& actual,
   SkipWs();
   if (pos_ < src_.size() && src_[pos_] == '{') {
     ++pos_;
-    const std::string st_tok = ToUpperCopy(ReadIdent());
+    const std::string st_tok = base::ToUpperAscii(ReadIdent());
     sc_lp::supply_state_e exp_st = sc_lp::supply_state_e::OFF;
     if (st_tok == "FULL_ON") {
       exp_st = sc_lp::supply_state_e::FULL_ON;
@@ -443,7 +434,7 @@ bool SupplyExprEval::MatchSupplyRhs(const sc_lp::supply_net_type& actual,
     return true;
   }
   const std::string rhs_tok = ReadIdent();
-  const std::string u = ToUpperCopy(rhs_tok);
+  const std::string u = base::ToUpperAscii(rhs_tok);
   if (u == "FULL_ON") {
     return actual.state == sc_lp::supply_state_e::FULL_ON;
   }
@@ -465,7 +456,7 @@ bool SupplyExprEval::ParseAtom() {
   if (lhs.empty()) {
     return false;
   }
-  const std::string ulhs = ToUpperCopy(lhs);
+  const std::string ulhs = base::ToUpperAscii(lhs);
   if (lhs == "1" || ulhs == "TRUE") {
     return true;
   }

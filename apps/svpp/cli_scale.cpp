@@ -1,11 +1,10 @@
-// =============================================================================
-// apps/svpp/cli_scale.cpp — 3-Step Separate Compilation CLI (`analyze`/`elaborate`/`simulate`)
-// =============================================================================
+/// @file cli_scale.cpp
+/// @brief 3-step separate compilation CLI (`sv++ analyze`, `sv++ elaborate`, `sv++ simulate`)
+///        (`apps/svpp`).
 
 #include <fmt/format.h>
 #include <yyjson.h>
 
-#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -15,16 +14,7 @@
 
 #include "cli_cov_uvm.hpp"
 #include "cli_internal.hpp"
-#include "svpp/dpi/dpi.hpp"
 #include "svpp/frontend/separate_compile.hpp"
-#include "svpp/vpi/vpi.hpp"
-#include "svpp/wavedb/fst.hpp"
-#ifdef SVPP_HAS_CRAVE
-#include "svpp/crave/crave_solver.hpp"
-#endif
-#ifdef SVPP_HAS_FC4SC
-#include "svpp/fc4sc/fc4sc_collector.hpp"
-#endif
 
 namespace svpp::cli {
 
@@ -37,11 +27,23 @@ int HandleAnalyzeSubcommand(int argc, char** argv) {
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg(argv[i]);
-    if ((arg == "-work" || arg == "--work") && i + 1 < argc) {
+    if (arg == "-work" || arg == "--work") {
+      if (i + 1 >= argc) {
+        PrintCliError(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                        fmt::format("missing argument for option '{}'", arg)),
+                      in.diag_opts, json_mode);
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       aopts.work_library = argv[++i];
       continue;
     }
-    if ((arg == "--lib-dir" || arg == "-lib-dir") && i + 1 < argc) {
+    if (arg == "--lib-dir" || arg == "-lib-dir") {
+      if (i + 1 >= argc) {
+        PrintCliError(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                        fmt::format("missing argument for option '{}'", arg)),
+                      in.diag_opts, json_mode);
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       aopts.lib_root_dir = argv[++i];
       continue;
     }
@@ -126,15 +128,33 @@ int HandleElaborateSubcommand(int argc, char** argv) {
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg(argv[i]);
-    if ((arg == "--lib-dir" || arg == "-lib-dir") && i + 1 < argc) {
+    auto need_val = [&]() -> bool {
+      if (i + 1 >= argc) {
+        PrintCliError(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                        fmt::format("missing argument for option '{}'", arg)),
+                      in.diag_opts, json_mode);
+        return false;
+      }
+      return true;
+    };
+    if (arg == "--lib-dir" || arg == "-lib-dir") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       eopts.lib_root_dir = argv[++i];
       continue;
     }
-    if ((arg == "--cache-dir" || arg == "-cache-dir") && i + 1 < argc) {
+    if (arg == "--cache-dir" || arg == "-cache-dir") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       eopts.cache_dir = argv[++i];
       continue;
     }
-    if ((arg == "-o" || arg == "--out" || arg == "--snapshot") && i + 1 < argc) {
+    if (arg == "-o" || arg == "--out" || arg == "--snapshot") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       eopts.snapshot_out = argv[++i];
       continue;
     }
@@ -226,15 +246,35 @@ int HandleSimulateSubcommand(int argc, char** argv) {
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg(argv[i]);
+    auto need_val = [&]() -> bool {
+      if (i + 1 >= argc) {
+        PrintCliError(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                        fmt::format("missing argument for option '{}'", arg)),
+                      in.diag_opts, json_mode || stats_json);
+        return false;
+      }
+      return true;
+    };
     if (arg == "--sim-only") {
       sim_only = true;
       continue;
     }
-    if (arg == "--seed" && i + 1 < argc) {
-      crv_seed = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+    if (arg == "--seed") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      auto parsed = ParseCliU32(arg, argv[++i]);
+      if (!parsed.has_value()) {
+        PrintCliError(parsed.error(), in.diag_opts, json_mode || stats_json);
+        return static_cast<int>(parsed.error().CliExitCode());
+      }
+      crv_seed = *parsed;
       continue;
     }
-    if (arg == "--solver" && i + 1 < argc) {
+    if (arg == "--solver") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       solver_name = argv[++i];
       continue;
     }
@@ -250,7 +290,10 @@ int HandleSimulateSubcommand(int argc, char** argv) {
       run_opts.strict_time_limit = true;
       continue;
     }
-    if (arg == "--backend" && i + 1 < argc) {
+    if (arg == "--backend") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       backend_name = argv[++i];
       if (backend_name == "scalar") {
         run_opts.backend = svpp::sim::BackendKind::kCpuScalar;
@@ -263,23 +306,43 @@ int HandleSimulateSubcommand(int argc, char** argv) {
       }
       continue;
     }
-    if (arg == "--threads" && i + 1 < argc) {
-      run_opts.threads = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
+    if (arg == "--threads") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      auto parsed = ParseCliU32(arg, argv[++i]);
+      if (!parsed.has_value()) {
+        PrintCliError(parsed.error(), in.diag_opts, json_mode || stats_json);
+        return static_cast<int>(parsed.error().CliExitCode());
+      }
+      run_opts.threads = *parsed;
       continue;
     }
-    if (arg == "--vcd" && i + 1 < argc) {
+    if (arg == "--vcd") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       run_opts.vcd_path = argv[++i];
       continue;
     }
-    if (arg == "--fst" && i + 1 < argc) {
+    if (arg == "--fst") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       fst_path = argv[++i];
       continue;
     }
-    if (arg == "--save" && i + 1 < argc) {
+    if (arg == "--save") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       save_ckpt_path = argv[++i];
       continue;
     }
-    if (arg == "--restart" && i + 1 < argc) {
+    if (arg == "--restart") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       restart_ckpt_path = argv[++i];
       continue;
     }
@@ -325,95 +388,71 @@ int HandleSimulateSubcommand(int argc, char** argv) {
   run_opts.xprop = in.xprop;
   run_opts.stop_flag = sig_guard.StopFlag();
 
-  svpp::sim::Kernel kernel(design, run_opts);
-
-  auto lp_engine_res = MakePowerEngineIfConfigured(in);
-  if (!lp_engine_res.has_value()) {
-    PrintCliError(lp_engine_res.error(), in.diag_opts, json_mode || stats_json);
-    return static_cast<int>(lp_engine_res.error().CliExitCode());
-  }
-  std::unique_ptr<svpp::sim::PowerIntentEngine> lp_engine = std::move(*lp_engine_res);
-  if (lp_engine != nullptr) {
-    kernel.SetPowerIntentEngine(lp_engine.get());
+  const bool strict_limit = run_opts.strict_time_limit;
+  if (strict_limit) {
+    run_opts.strict_time_limit = false;
   }
 
-  std::unique_ptr<svpp::sim::ConstraintSolver> crv_solver;
-  std::unique_ptr<svpp::sim::CoverageCollector> cov_collector;
-  if (!sim_only) {
-#ifdef SVPP_HAS_CRAVE
-    svpp::crave_adapter::CraveOptions copts;
-    copts.seed = crv_seed;
-    copts.backend = svpp::crave_adapter::ParseCraveBackend(solver_name)
-                        .value_or(svpp::crave_adapter::CraveBackend::kZ3);
-    crv_solver = svpp::crave_adapter::CreateCraveSolver(copts);
-    if (crv_solver != nullptr) {
-      kernel.SetConstraintSolver(crv_solver.get());
-    }
-#else
-    (void)solver_name;
-#endif
-#ifdef SVPP_HAS_FC4SC
-    cov_collector = svpp::fc4sc_adapter::CreateFc4scCollector();
-    if (cov_collector != nullptr) {
-      kernel.SetCoverageCollector(cov_collector.get());
-    }
-#endif
+  CliSimSession sess;
+  CliSimBootstrapOptions bopts;
+  bopts.sim_only = sim_only;
+  bopts.crv_seed = crv_seed;
+  bopts.solver_name = solver_name;
+  bopts.restart_ckpt_path = restart_ckpt_path;
+  bopts.fst_path = fst_path;
+  bopts.fst_filter = fst_filter;
+  bopts.attach_fst_recorder = true;
+  if (auto bst = BootstrapCliSimSession(design, in, run_opts, bopts, sess); !bst.has_value()) {
+    PrintCliError(bst.error(), in.diag_opts, json_mode || stats_json);
+    return static_cast<int>(bst.error().CliExitCode());
   }
 
-  svpp::dpi::DpiRuntime dpi;
-  if (!in.sv_libs.empty()) {
-    for (const auto& lib : in.sv_libs) {
-      if (auto st = dpi.LoadLibrary(lib); !st.has_value()) {
-        PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
-        return static_cast<int>(st.error().CliExitCode());
-      }
-    }
-    dpi.Attach(design, kernel);
-  }
-
-  if (restart_ckpt_path.has_value()) {
-    if (auto st = kernel.LoadCheckpoint(*restart_ckpt_path); !st.has_value()) {
-      PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
-      return static_cast<int>(st.error().CliExitCode());
-    }
-  }
-
-  svpp::wavedb::FstWriter fst_writer;
-  std::unique_ptr<svpp::wavedb::FstRecorder> fst_rec;
+  std::string vpi_log;
+  auto res = RunWithOptionalVpi(design, *sess.kernel, in.vpi_libs, argc, argv, vpi_log);
+  sess.kernel->SetPhaseHook(nullptr);
   if (fst_path.has_value()) {
-    fst_filter.timescale_exp = static_cast<int8_t>(design.timescale.precision_exp);
-    if (auto st = fst_writer.Open(*fst_path, design, fst_filter); !st.has_value()) {
-      PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
-      return static_cast<int>(st.error().CliExitCode());
+    if (auto fst_st = sess.fst_writer.Close(); !fst_st.has_value()) {
+      PrintCliError(fst_st.error(), in.diag_opts, json_mode || stats_json);
+      return static_cast<int>(fst_st.error().CliExitCode());
     }
-    fst_rec = std::make_unique<svpp::wavedb::FstRecorder>(fst_writer, design);
-    fst_rec->CaptureInitial(kernel.State());
-    kernel.SetPhaseHook(fst_rec.get());
-  }
-
-  auto res = kernel.Run();
-  if (fst_path.has_value()) {
-    const auto fst_close_st = fst_writer.Close();
-    (void)fst_close_st;
   }
   if (!res.has_value()) {
     PrintCliError(res.error(), in.diag_opts, json_mode || stats_json);
     return static_cast<int>(res.error().CliExitCode());
   }
-  if (save_ckpt_path.has_value()) {
-    if (auto st = kernel.SaveCheckpoint(*save_ckpt_path); !st.has_value()) {
+
+  const bool capped = strict_limit && res->hit_time_limit;
+  if (!capped && save_ckpt_path.has_value()) {
+    if (auto st = sess.kernel->SaveCheckpoint(*save_ckpt_path); !st.has_value()) {
       PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
       return static_cast<int>(st.error().CliExitCode());
     }
   }
 
   const RunOutcome outcome = ClassifyRun(design, *res);
+  if (capped) {
+    const auto err =
+        svpp::Error::Make(svpp::ErrorCode::kTimeLimit,
+                          fmt::format("simulation reached --max-time {}", res->end_time));
+    if ((json_mode || stats_json) && in.diag_opts.format == svpp::DiagnosticFormat::kHuman) {
+      fmt::print("{}\n", FormatRunJson(*res, backend_name, outcome, &err));
+    } else {
+      PrintCliError(err, in.diag_opts, json_mode || stats_json);
+    }
+    return static_cast<int>(err.CliExitCode());
+  }
+
   if (json_mode) {
     fmt::print("{}\n", FormatRunJson(*res, backend_name, outcome, nullptr));
   } else if (stats_json) {
     fmt::print("{}\n", FormatStatsJson(design, *res, backend_name, outcome));
-  } else if (!res->stdout_text.empty()) {
-    fmt::print("{}", res->stdout_text);
+  } else {
+    if (!res->stdout_text.empty()) {
+      fmt::print("{}", res->stdout_text);
+    }
+    if (!vpi_log.empty()) {
+      fmt::print("{}", vpi_log);
+    }
   }
   return outcome.verdict == RunVerdict::kPass ? 0 : static_cast<int>(svpp::ExitCode::kRuntime);
 }

@@ -1,3 +1,6 @@
+/// @file kernel_scan.cpp
+/// @brief IEEE 1800-2023 §21.3.4.3 `$sscanf`/`$fscanf` formatted input scanner.
+
 #include <fmt/format.h>
 
 #include <algorithm>

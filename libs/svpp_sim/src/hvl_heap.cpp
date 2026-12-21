@@ -1,3 +1,12 @@
+// =============================================================================
+// hvl_heap.cpp — Arena-Backed HVL Object, Container & Synchronization Heap
+// =============================================================================
+
+/// @file hvl_heap.cpp
+/// @brief Implements `svpp::sim::HvlHeap` allocation, free-list recycling,
+///        byte-budget accounting (`TryAccountBytes`/`ReleaseBytes`), and
+///        mark-and-sweep reclamation (`SweepUnmarked`).
+
 #include "svpp/sim/hvl_heap.hpp"
 
 #include <algorithm>
@@ -539,6 +548,14 @@ const CovergroupInstSlot* HvlHeap::GetCovergroup(uint32_t handle) const noexcept
 }
 
 uint32_t HvlHeap::AllocLocalCell(Logic4 initial) {
+  uint64_t cost = sizeof(Logic4);
+  if (initial.Width() > 64u) {
+    const uint64_t words = (static_cast<uint64_t>(initial.Width()) + 63u) / 64u;
+    cost += words * 16u;
+  }
+  if (!TryAccountBytes(cost)) {
+    return 0u;
+  }
   const auto id = static_cast<uint32_t>(local_cells_.size());
   local_cells_.push_back(std::move(initial));
   return id;

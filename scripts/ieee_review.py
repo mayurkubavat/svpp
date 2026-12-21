@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 
 def replace_once(text: str, old: str, new: str) -> str:
+    """Replace a unique substring ``old`` with ``new`` or raise ``ValueError``."""
     if text.count(old) != 1:
         raise ValueError(f"expected one fixture anchor for {old!r}")
     return text.replace(old, new, 1)
@@ -56,7 +57,8 @@ def amend(text: str, action: str, lines: list[int]) -> str:
 
 def prepare(specs: list[TestSpec], directory: Path) -> dict:
     """Reject stale inputs and never convert a negative test to a positive one."""
-    manifest = json.loads(Path(__file__).with_name("ieee_fixtures.json").read_text(encoding="utf-8"))
+    manifest_path = Path(__file__).with_name("ieee_fixtures.json")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     applied = {}
     for index, spec in enumerate(specs):
         entry = manifest.get(spec.rel_path)

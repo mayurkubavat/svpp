@@ -18,7 +18,6 @@ non-zero on any failure.
 from __future__ import annotations
 
 import argparse
-import difflib
 import hashlib
 import json
 import os
@@ -27,32 +26,30 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from pathlib import Path
 
 if __package__:
+    from . import _sim_common as sim_common
     from . import ieee_verdict as verdict
 else:
+    import _sim_common as sim_common
     import ieee_verdict as verdict
 
+normalize_transcript = sim_common.normalize_transcript
+run_iverilog = sim_common.run_iverilog
+run_insim = sim_common.run_insim
 
-def normalize_transcript(text: str) -> str:
-    lines = [ln.rstrip() for ln in text.splitlines()]
-    return "\n".join(lines).strip()
+_EXPR_VERILATOR_EXTRA_FLAGS: tuple[str, ...] = (
+    "-Wno-UNSIGNED",
+    "-Wno-CMPCONST",
+)
 
 
-def unified_diff_snippet(lhs_label: str, lhs: str, rhs_label: str, rhs: str, max_lines: int = 32) -> str:
-    diff = list(
-        difflib.unified_diff(
-            lhs.splitlines(),
-            rhs.splitlines(),
-            fromfile=lhs_label,
-            tofile=rhs_label,
-            lineterm="",
-            n=2,
-        )
-    )
-    return "\n".join(diff[:max_lines])
+def unified_diff_snippet(
+    lhs_label: str, lhs: str, rhs_label: str, rhs: str, max_lines: int = 32
+) -> str:
+    """Return a bounded unified diff snippet comparing two transcripts."""
+    return sim_common.unified_diff_snippet(lhs_label, lhs, rhs_label, rhs, max_lines=max_lines)
 
 
 def parse_directive_tags(src_text: str, prefix: str) -> dict[str, str]:
@@ -69,6 +66,7 @@ def parse_directive_tags(src_text: str, prefix: str) -> dict[str, str]:
 
 
 def find_default_insim() -> Path | None:
+    """Locate an executable ``insim`` reference simulator if installed locally."""
     which = shutil.which("insim")
     if which:
         return Path(which)
@@ -83,6 +81,7 @@ def find_default_insim() -> Path | None:
 
 
 def find_default_svpp(repo_root: Path) -> Path:
+    """Locate the default built ``sv++`` binary under ``out/build/``."""
     candidates = [
         repo_root / "out" / "build" / "dev" / "apps" / "svpp" / "sv++",
         repo_root / "out" / "build" / "release" / "apps" / "svpp" / "sv++",
@@ -94,136 +93,35 @@ def find_default_svpp(repo_root: Path) -> Path:
 
 
 def run_svpp(svpp_bin: Path, sv_file: Path, backend: str, threads: int | None) -> dict:
-    cmd = [str(svpp_bin), str(sv_file), "--json", "--strict-time-limit", "--backend", backend]
-    if threads is not None and backend == "parallel":
-        cmd.extend(["--threads", str(threads)])
-    t0 = time.monotonic()
-    try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30, check=False)
-    except subprocess.TimeoutExpired:
-        return {
-            "returncode": -1,
-            "elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
-            "stdout": "",
-            "stderr": f"sv++ ({backend}) timed out after 30s",
-        }
-    elapsed_ms = round((time.monotonic() - t0) * 1000.0, 2)
-    payload = verdict.read_payload(proc.stdout)
-    problem = verdict.run_error(payload, backend)
-    if not problem and not normalize_transcript(payload["stdout"]):
-        problem = "missing expression output"
-    payload["evidence_error"] = problem
-    payload["returncode"] = proc.returncode
-    payload["elapsed_ms"] = elapsed_ms
-    if proc.stderr.strip():
-        payload["stderr"] = proc.stderr.strip()
+    """Run ``sv++`` with strict typed-evidence validation on one expression fixture."""
+    payload = sim_common.run_svpp(
+        svpp_bin,
+        sv_file,
+        backend,
+        threads,
+        extra_args=("--strict-time-limit",),
+        timeout=30,
+        parse_payload=lambda stdout, _stderr: verdict.read_payload(stdout),
+        runner=subprocess.run,
+    )
+    if payload.get("returncode") != -1:
+        problem = verdict.run_error(payload, backend)
+        if not problem and not normalize_transcript(payload["stdout"]):
+            problem = "missing expression output"
+        payload["evidence_error"] = problem
     return payload
-
-
-def run_iverilog(
-    iverilog_bin: Path, vvp_bin: Path, sv_file: Path, tmp_dir: Path
-) -> tuple[str | None, str | None]:
-    out_vvp = tmp_dir / f"{sv_file.stem}.vvp"
-    comp = subprocess.run(
-        [str(iverilog_bin), "-g2012", "-o", str(out_vvp), str(sv_file)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if comp.returncode != 0:
-        return None, f"iverilog compile failed (rc={comp.returncode}): {(comp.stderr or comp.stdout).strip()[:400]}"
-    sim = subprocess.run(
-        [str(vvp_bin), str(out_vvp)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if sim.returncode != 0:
-        return None, f"vvp failed (rc={sim.returncode}): {(sim.stderr or sim.stdout).strip()[:400]}"
-    finish_re = re.compile(r"^.*:\d+: \$finish called at \d+")
-    lines = [ln for ln in sim.stdout.splitlines() if not finish_re.match(ln)]
-    return normalize_transcript("\n".join(lines)), None
 
 
 def run_verilator(
     verilator_bin: Path, sv_file: Path, tmp_dir: Path
 ) -> tuple[str | None, str | None]:
-    obj_dir = tmp_dir / f"vlt_{sv_file.stem}"
-    comp = subprocess.run(
-        [
-            str(verilator_bin),
-            "--binary",
-            "--timing",
-            "--no-assert",
-            "-Wno-WIDTHEXPAND",
-            "-Wno-WIDTHTRUNC",
-            "-Wno-UNOPTFLAT",
-            "-Wno-BLKSEQ",
-            "-Wno-INITIALDLY",
-            "-Wno-CASEINCOMPLETE",
-            "-Wno-PROCASSINIT",
-            "-Wno-UNSIGNED",
-            "-Wno-CMPCONST",
-            "-Mdir",
-            str(obj_dir),
-            "-o",
-            "Vsim",
-            str(sv_file),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
+    """Compile and run a 2-state expression fixture with Verilator."""
+    return sim_common.run_verilator(
+        verilator_bin,
+        sv_file,
+        tmp_dir,
+        extra_flags=_EXPR_VERILATOR_EXTRA_FLAGS,
     )
-    if comp.returncode != 0:
-        return None, f"verilator compile failed (rc={comp.returncode}): {(comp.stderr or comp.stdout).strip()[:400]}"
-    sim_bin = obj_dir / "Vsim"
-    if not sim_bin.exists():
-        return None, f"verilator binary missing at {sim_bin}"
-    sim = subprocess.run(
-        [str(sim_bin)],
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    if sim.returncode != 0:
-        return None, f"verilator sim failed (rc={sim.returncode}): {(sim.stderr or sim.stdout).strip()[:400]}"
-    finish_re = re.compile(r"^- .*:\d+: Verilog \$finish$")
-    lines = [
-        ln
-        for ln in sim.stdout.splitlines()
-        if not finish_re.match(ln)
-        and not ln.startswith("- S i m u l a t i o n")
-        and not ln.startswith("- Verilator: ")
-    ]
-    return normalize_transcript("\n".join(lines)), None
-
-
-def run_insim(insim_bin: Path, sv_file: Path) -> tuple[str | None, str | None]:
-    try:
-        proc = subprocess.run(
-            [str(insim_bin), str(sv_file), "--no-cache"],
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-    except subprocess.TimeoutExpired:
-        return None, "insim timed out after 30s"
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout or "").strip()
-        return None, f"insim exited with code {proc.returncode}: {detail[:400]}"
-    lines = [
-        ln
-        for ln in proc.stdout.splitlines()
-        if not ln.startswith("=== insim ")
-        and not ln.startswith("git ")
-        and not ln.startswith("Simulation finished at time ")
-    ]
-    return normalize_transcript("\n".join(lines)), None
 
 
 # The two class-new errors are the return expression and the call argument.
@@ -237,21 +135,35 @@ SVLANG_CASES = {
 }
 
 
-def validate_compilers(candidate, reference, source: Path, expected: list[tuple[int, int]]) -> str:
+def validate_compilers(
+    candidate, reference, source: Path, expected: list[tuple[int, int]]
+) -> str:
+    """Check that both ``sv++`` and ``svlang`` emit the exact expected diagnostics."""
     errors = verdict.compiler_errors(verdict.read_payload(candidate.stdout))
-    if candidate.returncode != int(bool(expected)) or errors is None or len(errors) != len(expected):
+    if (
+        candidate.returncode != int(bool(expected))
+        or errors is None
+        or len(errors) != len(expected)
+    ):
         return "unexpected SV++ status or error count"
     for error, (line, column) in zip(errors, expected):
         loc = error.get("location")
-        if (not isinstance(loc, dict) or Path(str(loc.get("file"))) != source
-                or (loc.get("line"), loc.get("column")) != (line, column)
-                or error["code"] != "E3099" or "'new' is only legal" not in error["message"]):
+        if (
+            not isinstance(loc, dict)
+            or Path(str(loc.get("file"))) != source
+            or (loc.get("line"), loc.get("column")) != (line, column)
+            or error["code"] != "E3099"
+            or "'new' is only legal" not in error["message"]
+        ):
             return "wrong SV++ class-new diagnostic"
     log = reference.stdout + "\n" + reference.stderr
     summaries = re.findall(r"^(\d+) error\(s\), \d+ warning\(s\)$", log, re.M)
     diagnostics = [s for s in log.splitlines() if ": error:" in s]
-    if (reference.returncode != int(bool(expected)) or summaries != [str(len(expected))]
-            or len(diagnostics) != len(expected)):
+    if (
+        reference.returncode != int(bool(expected))
+        or summaries != [str(len(expected))]
+        or len(diagnostics) != len(expected)
+    ):
         return "unexpected svlang status or error count"
     for diagnostic, (line, column) in zip(diagnostics, expected):
         if not diagnostic.startswith(f"{source}:{line}:{column}: error: 'new' is only legal"):
@@ -270,15 +182,27 @@ def run_svlang_cross_check(svpp_bin: Path, svlang_root: Path, svlang_bin: Path) 
         rows.append(row)
         try:
             row["sha256"] = hashlib.sha256(source.read_bytes()).hexdigest()
-            candidate = subprocess.run([svpp_bin, "check", "--diag-format=json", source],
-                                       capture_output=True, text=True, timeout=15, check=False)
-            reference = subprocess.run([svlang_bin, "check", source],
-                                       capture_output=True, text=True, timeout=15, check=False)
+            candidate = subprocess.run(
+                [svpp_bin, "check", "--diag-format=json", source],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            reference = subprocess.run(
+                [svlang_bin, "check", source],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
             row["svpp_rc"] = candidate.returncode
             row["svlang_rc"] = reference.returncode
             row["svpp_output"] = candidate.stdout + candidate.stderr
             row["svlang_output"] = reference.stdout + reference.stderr
-            crashes += int(any(r.returncode < 0 or r.returncode >= 126 for r in (candidate, reference)))
+            crashes += int(
+                any(r.returncode < 0 or r.returncode >= 126 for r in (candidate, reference))
+            )
             problem = validate_compilers(candidate, reference, source, expected)
         except subprocess.TimeoutExpired:
             hangs += 1
@@ -292,15 +216,22 @@ def run_svlang_cross_check(svpp_bin: Path, svlang_root: Path, svlang_bin: Path) 
         else:
             clean += 1
     return {
-        "enabled": True, "skipped": False, "svlang": str(svlang_bin),
+        "enabled": True,
+        "skipped": False,
+        "svlang": str(svlang_bin),
         "checked": sum("svlang_rc" in row for row in rows),
-        "clean": clean, "diag_err": diag_err, "crashes": crashes, "hangs": hangs,
+        "clean": clean,
+        "diag_err": diag_err,
+        "crashes": crashes,
+        "hangs": hangs,
         "ok": not failures and clean + diag_err == len(SVLANG_CASES) > 0,
-        "failures": failures, "cases": rows,
+        "failures": failures,
+        "cases": rows,
     }
 
 
 def main() -> int:
+    """CLI entry point for the IEEE 1800 §11 expression differential oracle."""
     repo_root = Path(__file__).resolve().parent.parent
     parser = argparse.ArgumentParser(
         description="IEEE 1800-2023 §11 Expression & 4-State Differential Oracle for sv++"
@@ -348,8 +279,16 @@ def main() -> int:
         default=repo_root.parent / "svlang",
         help="Read-only svlang repository path",
     )
-    parser.add_argument("--svlang-bin", type=Path, help="svlang executable for --svlang-cross-check")
-    parser.add_argument("--json", action="store_true", help="Emit JSON report instead of ASCII table")
+    parser.add_argument(
+        "--svlang-bin",
+        type=Path,
+        help="svlang executable for --svlang-cross-check",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON report instead of ASCII table",
+    )
     args = parser.parse_args()
 
     if not args.svpp.exists():
@@ -395,9 +334,17 @@ def main() -> int:
             scalar_out = normalize_transcript(str(scalar.get("stdout", "")))
             parallel_out = normalize_transcript(str(parallel.get("stdout", "")))
 
-            self_fail_lines = [ln for ln in scalar_out.splitlines()
-                               if re.match(r"^\s*(?:FAIL|ERROR|FATAL)\b", ln, re.I)]
-            det_ok = scalar_ok and parallel_ok and scalar_out == parallel_out and not self_fail_lines
+            self_fail_lines = [
+                ln
+                for ln in scalar_out.splitlines()
+                if re.match(r"^\s*(?:FAIL|ERROR|FATAL)\b", ln, re.I)
+            ]
+            det_ok = (
+                scalar_ok
+                and parallel_ok
+                and scalar_out == parallel_out
+                and not self_fail_lines
+            )
 
             case_entry: dict = {
                 "fixture": sv_file.name,
@@ -412,10 +359,19 @@ def main() -> int:
                 "diffs": [],
             }
 
-            for mode, result, ok in (("scalar", scalar, scalar_ok), ("parallel", parallel, parallel_ok)):
+            for mode, result, ok in (
+                ("scalar", scalar, scalar_ok),
+                ("parallel", parallel, parallel_ok),
+            ):
                 if not ok:
-                    detail = result.get("stderr") or result.get("evidence_error") or result.get("stdout")
-                    case_entry["diffs"].append(f"sv++ {mode} failed (rc={result['returncode']}): {detail}")
+                    detail = (
+                        result.get("stderr")
+                        or result.get("evidence_error")
+                        or result.get("stdout")
+                    )
+                    case_entry["diffs"].append(
+                        f"sv++ {mode} failed (rc={result['returncode']}): {detail}"
+                    )
             if self_fail_lines:
                 case_entry["diffs"].append(f"self-check failed: {self_fail_lines[0]}")
             elif scalar_ok and parallel_ok and not det_ok:
@@ -494,7 +450,9 @@ def main() -> int:
 
     svlang_report = None
     if args.svlang_cross_check:
-        svlang_bin = args.svlang_bin or Path(shutil.which("svlang") or args.svlang_root / "target/release/svlang")
+        svlang_bin = args.svlang_bin or Path(
+            shutil.which("svlang") or args.svlang_root / "target/release/svlang"
+        )
         svlang_report = run_svlang_cross_check(args.svpp, args.svlang_root, svlang_bin)
         if svlang_report.get("ok") is not True:
             all_ok = False
@@ -534,13 +492,11 @@ def main() -> int:
     print("-" * len(hdr))
     for r in results:
         iv_col = "SKIP" if r["iverilog"].startswith("SKIP") else r["iverilog"]
-        if r["insim"].startswith("SKIP"):
-            in_col = "SKIP"
-        else:
-            in_col = r["insim"]
+        in_col = "SKIP" if r["insim"].startswith("SKIP") else r["insim"]
         st = "PASS" if r["pass"] else "FAIL"
         print(
-            f"{r['fixture']:<36} {r['determinism']:<6} {iv_col:<12} {r['verilator']:<14} {in_col:<12} {st}"
+            f"{r['fixture']:<36} {r['determinism']:<6} {iv_col:<12} "
+            f"{r['verilator']:<14} {in_col:<12} {st}"
         )
         if r["iverilog"].startswith("SKIP"):
             print(f"    note: iverilog {r['iverilog']}")

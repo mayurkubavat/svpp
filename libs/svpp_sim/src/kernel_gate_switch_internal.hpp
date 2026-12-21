@@ -1,6 +1,9 @@
 // =============================================================================
 // kernel_gate_switch_internal.hpp — Runtime Gate/Switch/Strength/Trireg Engine
 // =============================================================================
+/// @file kernel_gate_switch_internal.hpp
+/// @brief Private data structures for the gate/switch/strength/trireg runtime engine.
+
 #pragma once
 
 #include <cstdint>

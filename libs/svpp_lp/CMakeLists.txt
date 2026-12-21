@@ -1,9 +1,12 @@
 add_library(svpp_lp STATIC
   src/lp_engine.cpp
+  src/lp_report.cpp
   src/lp_expr.cpp
   src/lp_bind.cpp
+  src/lp_bind_strategies.cpp
   src/lp_iso_ret.cpp
   src/lp_eval.cpp
+  src/lp_eval_domain.cpp
   src/lp_upf_ext.cpp
   src/lp_level_shifter.cpp
   src/lp_checkpoint.cpp

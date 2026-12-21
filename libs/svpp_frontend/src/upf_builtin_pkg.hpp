@@ -1,13 +1,7 @@
-// =============================================================================
-// upf_builtin_pkg.hpp — Built-In IEEE 1801 §7.4 `package UPF;` Injector
-// =============================================================================
-//
-// Automatically injects the IEEE 1801-2018 §7.4 SystemVerilog `package UPF;`
-// declarations into a compilation unit whenever `UPF` is referenced (e.g. via
-// `import UPF::*;` or `UPF::supply_on(...)`) and the user has not already
-// provided an explicit `package UPF;` definition.
-// =============================================================================
-
+/**
+ * @file upf_builtin_pkg.hpp
+ * @brief Internal declarations for built-in IEEE 1801 `UPF` package registration.
+ */
 #pragma once
 
 #include <span>

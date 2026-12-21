@@ -1,0 +1,456 @@
+/**
+ * @file lower_lvalue_struct.cpp
+ * @brief Packed struct/union field-chain resolution, struct assignment patterns, and `inout` slice
+ * read builders.
+ */
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <unordered_set>
+
+#include "lower_internal.hpp"
+#include "lower_pattern.hpp"
+#include "sv/sema/type_format.hpp"
+
+namespace svpp::frontend::detail {
+
+std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
+    const lang::Expr& expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
+  std::vector<const lang::Expr*> nodes;
+  std::vector<std::string_view> chain;
+  const lang::Expr* cur = &expr;
+  while (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node)) {
+    nodes.push_back(cur);
+    chain.push_back(mem->member);
+    cur = mem->base.get();
+  }
+  if (chain.empty()) {
+    return std::nullopt;
+  }
+  std::ranges::reverse(nodes);
+  std::ranges::reverse(chain);
+
+  const lang::Expr* root_expr = cur;
+  size_t chain_start = 0u;
+  const lang::ResolvedType* root_rt = InferBaseStructType(*cur, sidx, fb);
+  if (root_rt == nullptr || root_rt->struct_fields.empty()) {
+    // Also support struct fields inside class objects (`obj.cfg.a` or `this.cfg.a`).
+    if (const ir::SimClassDef* cdef = ResolveExprClassDef(*cur, sidx, fb);
+        cdef != nullptr && cdef->id.Index() < class_field_types_.size() && chain.size() >= 2u) {
+      if (const auto cfit = class_field_types_[cdef->id.Index()].find(std::string(chain[0]));
+          cfit != class_field_types_[cdef->id.Index()].end() &&
+          !cfit->second.struct_fields.empty()) {
+        root_expr = nodes[0];
+        root_rt = &cfit->second;
+        chain_start = 1u;
+      }
+    }
+  }
+  if ((root_rt == nullptr || root_rt->struct_fields.empty()) && chain.size() >= 2u) {
+    // IEEE 1800-2023 §7.2.1/§25.9: Struct signal inside child interface (`u_if.bus.hi`),
+    // virtual interface (`vif.rx_pkt.data0`), or hierarchical XMR (`dut.sub.pkt.tag`).
+    if (const auto if_sidx = FindInterfaceScopeForExpr(*cur, sidx, fb); if_sidx.has_value()) {
+      const auto& stypes = scopes_[*if_sidx].signal_types;
+      if (const auto sit = stypes.find(std::string(chain[0]));
+          sit != stypes.end() && !sit->second.struct_fields.empty()) {
+        root_expr = nodes[0];
+        root_rt = &sit->second;
+        chain_start = 1u;
+      }
+    }
+    if (root_rt == nullptr || root_rt->struct_fields.empty()) {
+      for (size_t split = 0u; split + 1u < chain.size(); ++split) {
+        const lang::Expr* scope_e = (split == 0u) ? cur : nodes[split - 1u];
+        const auto target_sidx = ResolveHierarchicalScopeTarget(*scope_e, sidx, fb);
+        if (!target_sidx.has_value() || *target_sidx >= scopes_.size()) {
+          continue;
+        }
+        const auto& stypes = scopes_[*target_sidx].signal_types;
+        if (const auto sit = stypes.find(std::string(chain[split]));
+            sit != stypes.end() && !sit->second.struct_fields.empty()) {
+          root_expr = nodes[split];
+          root_rt = &sit->second;
+          chain_start = split + 1u;
+          break;
+        }
+      }
+    }
+  }
+  if (root_rt == nullptr || root_rt->struct_fields.empty()) {
+    return std::nullopt;
+  }
+
+  const std::vector<lang::ResolvedStructField>* fields = &root_rt->struct_fields;
+  uint32_t acc_lsb = 0;
+  const lang::ResolvedStructField* found = nullptr;
+  std::unique_ptr<ir::TaggedMemberCheck> tag_check;
+  for (size_t ci = chain_start; ci < chain.size(); ++ci) {
+    const std::string_view fname = chain[ci];
+    found = nullptr;
+    for (const lang::ResolvedStructField& f : *fields) {
+      if (f.name == fname) {
+        found = &f;
+        break;
+      }
+    }
+    if (found == nullptr) {
+      return std::nullopt;
+    }
+    // Preserve the selected union member even when the final field is
+    // deeper in its payload (e.g. instruction.Add.reg1).
+    if (ci == chain_start && root_rt->is_tagged_union) {
+      tag_check = std::make_unique<ir::TaggedMemberCheck>(ir::TaggedMemberCheck{
+          .tag_lsb = root_rt->tag_lsb,
+          .tag_width = root_rt->tag_width,
+          .expected = found->tag_index,
+          .member = found->name,
+      });
+    }
+    acc_lsb += found->lsb_offset;
+    fields = &found->sub_fields;
+  }
+  if (found == nullptr) {
+    return std::nullopt;
+  }
+  return StructFieldChain{
+      .root_expr = root_expr,
+      .lsb_offset = acc_lsb,
+      .width = found->width,
+      .is_signed = found->is_signed,
+      .four_state = found->four_state,
+      .leaf_field = found,
+      .tag_check = std::move(tag_check),
+  };
+}
+
+const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
+                                                       std::optional<size_t> sidx,
+                                                       const LocalFrameBuilder* fb) const {
+  if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
+    if (fb != nullptr) {
+      if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
+        return &tit->second;
+      }
+      if (const auto stit = fb->static_types.find(id->name); stit != fb->static_types.end()) {
+        return &stit->second;
+      }
+    }
+    if (current_class_.IsValid() && current_class_.Index() < class_field_types_.size()) {
+      const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+      const auto fit = cdef.field_index.find(id->name);
+      const bool is_scalar_struct = fit == cdef.field_index.end() ||
+                                    (!cdef.fields[fit->second].is_array &&
+                                     cdef.fields[fit->second].hvl_kind == ir::HvlKind::kNone);
+      if (is_scalar_struct) {
+        if (const auto cfit = class_field_types_[current_class_.Index()].find(id->name);
+            cfit != class_field_types_[current_class_.Index()].end()) {
+          return &cfit->second;
+        }
+      }
+    }
+    if (sidx.has_value()) {
+      if (const auto sit = scopes_[*sidx].signal_types.find(id->name);
+          sit != scopes_[*sidx].signal_types.end()) {
+        return &sit->second;
+      }
+      if (scopes_[*sidx].elab != nullptr) {
+        const auto& ptypes = scopes_[*sidx].elab->param_types;
+        if (const auto pit = ptypes.find(id->name); pit != ptypes.end()) {
+          return &pit->second;
+        }
+      }
+    }
+  }
+  // Array element of packed/unpacked struct: `tbl[2]` or `obj.arr[2]` -> element type `elem_t`!
+  if (const auto* ix = std::get_if<lang::IndexExpr>(&expr.node); ix != nullptr) {
+    size_t index_depth = 1u;
+    const lang::Expr* base = ix->base.get();
+    while (const auto* inner = std::get_if<lang::IndexExpr>(&base->node)) {
+      ++index_depth;
+      base = inner->base.get();
+    }
+    if (const auto* bmem = std::get_if<lang::MemberExpr>(&base->node); bmem != nullptr) {
+      if (const ir::SimClassDef* cdef = ResolveExprClassDef(*bmem->base, sidx, fb);
+          cdef != nullptr && cdef->id.Index() < class_field_types_.size()) {
+        if (const auto fit = cdef->field_index.find(bmem->member); fit != cdef->field_index.end()) {
+          if (index_depth == 1u && cdef->fields[fit->second].hvl_elem_kind != ir::HvlKind::kNone) {
+            return nullptr;
+          }
+        }
+        if (const auto cfit = class_field_types_[cdef->id.Index()].find(bmem->member);
+            cfit != class_field_types_[cdef->id.Index()].end() &&
+            !cfit->second.struct_fields.empty()) {
+          return &cfit->second;
+        }
+      }
+    }
+    if (const auto* aid = std::get_if<lang::IdentExpr>(&base->node); aid != nullptr) {
+      if (fb != nullptr) {
+        if (const auto lit = fb->slot_by_name.find(aid->name);
+            lit != fb->slot_by_name.end() && index_depth == 1u &&
+            (*fb->slots)[lit->second].hvl_elem_kind != ir::HvlKind::kNone) {
+          return nullptr;
+        }
+        if (const auto tit = fb->type_by_name.find(aid->name);
+            tit != fb->type_by_name.end() && !tit->second.struct_fields.empty()) {
+          return &tit->second;
+        }
+        if (const auto stit = fb->static_types.find(aid->name);
+            stit != fb->static_types.end() && !stit->second.struct_fields.empty()) {
+          return &stit->second;
+        }
+      }
+      if (current_class_.IsValid() && current_class_.Index() < class_field_types_.size()) {
+        const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+        if (const auto fit = cdef.field_index.find(aid->name);
+            fit != cdef.field_index.end() && index_depth == 1u &&
+            cdef.fields[fit->second].hvl_elem_kind != ir::HvlKind::kNone) {
+          return nullptr;
+        }
+        if (const auto cfit = class_field_types_[current_class_.Index()].find(aid->name);
+            cfit != class_field_types_[current_class_.Index()].end() &&
+            !cfit->second.struct_fields.empty()) {
+          return &cfit->second;
+        }
+      }
+      if (sidx.has_value()) {
+        if (const auto sit = scopes_[*sidx].signals.find(aid->name);
+            sit != scopes_[*sidx].signals.end() && index_depth == 1u &&
+            design_.signals[sit->second.Index()].hvl_elem_kind != ir::HvlKind::kNone) {
+          return nullptr;
+        }
+        if (const auto ait = scopes_[*sidx].array_elem_types.find(aid->name);
+            ait != scopes_[*sidx].array_elem_types.end()) {
+          return &ait->second;
+        }
+        if (const auto sit = scopes_[*sidx].signal_types.find(aid->name);
+            sit != scopes_[*sidx].signal_types.end() && !sit->second.struct_fields.empty()) {
+          return &sit->second;
+        }
+        if (scopes_[*sidx].elab != nullptr) {
+          const auto& ptypes = scopes_[*sidx].elab->param_types;
+          if (const auto pit = ptypes.find(aid->name);
+              pit != ptypes.end() && !pit->second.struct_fields.empty()) {
+            return &pit->second;
+          }
+        }
+      }
+    }
+  }
+  // Hierarchical packed struct signal (`u_dut.u_sub.pkt`).
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node);
+      mem != nullptr && mem->base != nullptr) {
+    if (const auto target_sidx = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
+        target_sidx.has_value() && *target_sidx < scopes_.size()) {
+      const auto& stypes = scopes_[*target_sidx].signal_types;
+      if (const auto sit = stypes.find(mem->member); sit != stypes.end()) {
+        return &sit->second;
+      }
+    }
+  }
+  return nullptr;
+}
+
+const lang::ResolvedType* Lowerer::InferLhsStructType(const lang::Expr& lhs,
+                                                      std::optional<size_t> sidx,
+                                                      const LocalFrameBuilder* fb) const {
+  return InferBaseStructType(lhs, sidx, fb);
+}
+
+const lang::ResolvedType* Lowerer::LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) const {
+  for (const PendingSubprogram& ps : pending_subprograms_) {
+    if (ps.id == sub_id && ps.decl != nullptr && arg_idx < ps.decl->args.size()) {
+      const lang::DataType& dt = ps.decl->args[arg_idx].type;
+      if (dt.kind != lang::BaseTypeKind::kNamed) {
+        return nullptr;
+      }
+      if (!dt.package_name.empty()) {
+        if (const auto ptit = elab_.package_typedefs.find(dt.package_name);
+            ptit != elab_.package_typedefs.end()) {
+          if (const auto it = ptit->second.find(dt.type_name); it != ptit->second.end()) {
+            return &it->second;
+          }
+        }
+      }
+      if (ps.owner_class.IsValid()) {
+        ClassId walk = ps.owner_class;
+        for (uint32_t g = 0u; g < 32u && walk.IsValid(); ++g) {
+          if (walk.Index() < class_param_envs_.size()) {
+            const ClassParamEnv& penv = class_param_envs_[walk.Index()];
+            if (const auto tpit = penv.type_params.find(dt.type_name);
+                tpit != penv.type_params.end()) {
+              return &tpit->second;
+            }
+            if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
+              return &tdit->second;
+            }
+          }
+          walk = design_.classes[walk.Index()].base_class;
+        }
+      }
+      if (ps.scope_idx.has_value() && scopes_[*ps.scope_idx].elab != nullptr) {
+        const auto& tds = scopes_[*ps.scope_idx].elab->typedefs;
+        if (const auto it = tds.find(dt.type_name); it != tds.end()) {
+          return &it->second;
+        }
+      }
+      if (!ps.pkg_name.empty()) {
+        if (const auto ptit = elab_.package_typedefs.find(ps.pkg_name);
+            ptit != elab_.package_typedefs.end()) {
+          if (const auto it = ptit->second.find(dt.type_name); it != ptit->second.end()) {
+            return &it->second;
+          }
+        }
+      }
+      if (dt.package_name.empty()) {
+        for (const auto& [pname, ptds] : elab_.package_typedefs) {
+          (void)pname;
+          if (const auto it = ptds.find(dt.type_name); it != ptds.end()) {
+            return &it->second;
+          }
+        }
+      }
+      return nullptr;
+    }
+  }
+  return nullptr;
+}
+
+Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatternExpr& pat,
+                                                        const lang::ResolvedType& struct_type,
+                                                        std::optional<size_t> sidx,
+                                                        LocalFrameBuilder* fb,
+                                                        const std::string& pkg_ctx, SourceLoc loc) {
+  const auto& fields = struct_type.struct_fields;
+  std::vector<const lang::Expr*> assigned(fields.size(), nullptr);
+  const lang::Expr* default_expr = nullptr;
+
+  if (pat.items.empty() || !pat.items[0].key.has_value()) {
+    SVPP_ASSIGN_OR_RETURN(
+        assigned,
+        BindPositionalPattern(pat, fields.size(), "structure", loc, [&](const lang::Expr& e) {
+          return EvalStaticI64(e, sidx.value_or(0));
+        }));
+  } else {
+    for (const lang::PatternItem& item : pat.items) {
+      if (!item.key) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration, "assignment pattern mixes positional and keyed items", loc));
+      }
+      const std::string& key = *item.key;
+      if (key == "default") {
+        default_expr = item.value.get();
+      } else {
+        for (size_t fi = 0; fi < fields.size(); ++fi) {
+          if (fields[fi].name == key) {
+            assigned[fi] = item.value.get();
+            break;
+          }
+        }
+      }
+    }
+  }
+
+  ir::ConcatIrExpr cat;
+  for (size_t fi = 0; fi < fields.size(); ++fi) {
+    const lang::ResolvedStructField& f = fields[fi];
+    const lang::Expr* fexpr = assigned[fi] != nullptr ? assigned[fi] : default_expr;
+    ir::IrExprPtr lowered;
+    if (fexpr == nullptr) {
+      lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ConstExpr{.value = Logic4::Zero(f.width, f.is_signed)},
+          .loc = loc,
+      });
+    } else {
+      if (!f.unpacked_dims.empty() && f.packed_elem_width != 0) {
+        if (const auto* pattern = std::get_if<lang::AssignPatternExpr>(&fexpr->node)) {
+          SVPP_ASSIGN_OR_RETURN(auto element, LowerArrayField(*pattern, f, sidx, fb, pkg_ctx, loc));
+          cat.parts.push_back(std::move(element));
+          continue;
+        }
+      }
+      lang::ResolvedType sub_hint;
+      sub_hint.width = f.width;
+      sub_hint.is_signed = f.is_signed;
+      sub_hint.four_state = f.four_state;
+      sub_hint.struct_fields = f.sub_fields;
+      SVPP_ASSIGN_OR_RETURN(
+          lowered,
+          LowerExpr(*fexpr, sidx, fb, f.sub_fields.empty() ? nullptr : &sub_hint, pkg_ctx));
+      // Explicitly convert real struct fields or resize integer fields to exact bit width!
+      if (f.is_real) {
+        lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::CastIrExpr{.to_real = true, .operand = std::move(lowered)},
+            .loc = loc,
+        });
+      } else if (f.is_string) {
+        lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node =
+                ir::CastIrExpr{
+                    .target_width = 64u, .to_string_id = true, .operand = std::move(lowered)},
+            .loc = loc,
+        });
+      } else {
+        lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::CastIrExpr{.target_width = f.width,
+                                   .target_signed = f.is_signed,
+                                   .operand = std::move(lowered)},
+            .loc = loc,
+        });
+      }
+    }
+    cat.parts.push_back(std::move(lowered));
+  }
+  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = loc});
+}
+
+ir::IrExprPtr Lowerer::BuildInoutReadExpr(const std::vector<InoutSlice>& slices,
+                                          SourceLoc loc) const {
+  if (slices.size() == 1) {
+    const InoutSlice& sl = slices[0];
+    const ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
+    auto rd = std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = ir::SignalReadExpr{.signal = sl.phys_sig}, .loc = loc});
+    if (sl.phys_lsb == 0 && sl.width == psig.width) {
+      return rd;
+    }
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::SliceIrExpr{.base = std::move(rd),
+                                .lsb_expr = MakeConstU32(sl.phys_lsb, loc),
+                                .width = sl.width,
+                                .result_signed = false,
+                                .base_lsb = 0,
+                                .base_descending = true,
+                                .raw_zero_based = true},
+        .loc = loc,
+    });
+  }
+  // Sort MSB-first by `child_lsb` descending for `ConcatIrExpr`.
+  std::vector<InoutSlice> sorted = slices;
+  std::ranges::sort(
+      sorted, [](const InoutSlice& a, const InoutSlice& b) { return a.child_lsb > b.child_lsb; });
+  ir::ConcatIrExpr cat;
+  for (const InoutSlice& sl : sorted) {
+    auto rd = std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = ir::SignalReadExpr{.signal = sl.phys_sig}, .loc = loc});
+    const ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
+    if (sl.phys_lsb != 0 || sl.width != psig.width) {
+      rd = std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::SliceIrExpr{.base = std::move(rd),
+                                  .lsb_expr = MakeConstU32(sl.phys_lsb, loc),
+                                  .width = sl.width,
+                                  .result_signed = false,
+                                  .base_lsb = 0,
+                                  .base_descending = true,
+                                  .raw_zero_based = true},
+          .loc = loc,
+      });
+    }
+    cat.parts.push_back(std::move(rd));
+  }
+  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = loc});
+}
+
+}  // namespace svpp::frontend::detail

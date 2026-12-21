@@ -2,6 +2,9 @@
 // svpp_sim/src/ir_cache_serialize.cpp — Binary SimDesign IR Cache + SHA-256
 // =============================================================================
 
+/// @file ir_cache_serialize.cpp
+/// @brief SHA-256 keyed SimDesign binary IR cache serialization and restoration.
+
 #include <fmt/format.h>
 
 #include <algorithm>

@@ -1,25 +1,24 @@
-#ifdef _WIN32
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#ifndef WIN32_LEAN_AND_MEAN
-#define WIN32_LEAN_AND_MEAN
-#endif
-#include <windows.h>
-#else
-#include <dlfcn.h>
-#include <sys/wait.h>
-#include <unistd.h>
-#endif
-#include <fmt/format.h>
+// =============================================================================
+// libs/svpp_vpi/src/vpi_session.cpp — VPI Session Lifecycle, Pools & Dispatch
+// =============================================================================
+//
+// @file vpi_session.cpp
+// @brief Implements `VpiSession` and `VpiSession::Impl` handle/callback pools,
+//        reentrancy-safe deferred reclamation, `PhaseHook` event dispatch, and
+//        `RetainVpiAbiSymbols()`.
+//
+// Invariants:
+//   - Dynamic plugin loading (`dlopen`) and Python `cocotb` subprocess probing
+//     (`fork`/`execvp`) live exclusively in `vpi_cocotb.cpp`.
+//   - `RetainVpiAbiSymbols()` anchors every `vpi_*` C ABI symbol including
+//     `vpi_get_delays` and `vpi_put_delays`.
+// =============================================================================
 
 #include <algorithm>
-#include <array>
-#include <bit>
 #include <cstdint>
-#include <cstdlib>
-#include <cstring>
-#include <string_view>
+#include <string>
+#include <utility>
+#include <vector>
 
 #include "vpi_internal.hpp"
 
@@ -35,48 +34,6 @@ bool IsOneShotReason(PLI_INT32 reason) noexcept {
          reason == cbNextSimTime || reason == cbStartOfSimulation || reason == cbEndOfSimulation;
 }
 
-void* DynOpen(const char* path, bool global) noexcept {
-#ifdef _WIN32
-  (void)global;
-  return static_cast<void*>(::LoadLibraryA(path));
-#else
-  return ::dlopen(path, RTLD_NOW | (global ? RTLD_GLOBAL : RTLD_LOCAL));
-#endif
-}
-
-void* DynSym(void* lib, const char* sym) noexcept {
-#ifdef _WIN32
-  return reinterpret_cast<void*>(::GetProcAddress(static_cast<HMODULE>(lib), sym));
-#else
-  return ::dlsym(lib, sym);
-#endif
-}
-
-void DynClose(void* lib) noexcept {
-#ifdef _WIN32
-  ::FreeLibrary(static_cast<HMODULE>(lib));
-#else
-  ::dlclose(lib);
-#endif
-}
-
-std::string DynError() {
-#ifdef _WIN32
-  return fmt::format("Win32 error {}", ::GetLastError());
-#else
-  const char* err = ::dlerror();
-  return err != nullptr ? std::string(err) : std::string();
-#endif
-}
-
-void SetEnvVar(const char* name, const char* value) noexcept {
-#ifdef _WIN32
-  (void)::_putenv_s(name, value);
-#else
-  (void)::setenv(name, value, 1);
-#endif
-}
-
 void EraseCbFromVec(std::vector<uint32_t>& vec, uint32_t cb_idx) {
   std::erase(vec, cb_idx);
 }
@@ -85,291 +42,6 @@ void EraseCbFromVec(std::vector<uint32_t>& vec, uint32_t cb_idx) {
 
 VpiSession::Impl*& ActiveVpiImpl() noexcept {
   return g_active_vpi;
-}
-
-uint64_t ReadVpiTime(const p_vpi_time tp) noexcept {
-  if (tp == nullptr) {
-    return 0u;
-  }
-  return (static_cast<uint64_t>(tp->high) << 32u) | static_cast<uint64_t>(tp->low);
-}
-
-void FillVpiValue(const Logic4& lv, p_vpi_value value_p, bool is_real, VpiSession::Impl& ctx) {
-  if (value_p->format == vpiObjTypeVal) {
-    if (is_real) {
-      value_p->format = vpiRealVal;
-    } else {
-      value_p->format = (lv.Width() == 1u) ? vpiScalarVal : vpiBinStrVal;
-    }
-  }
-
-  switch (value_p->format) {
-    case vpiIntVal:
-      if (is_real) {
-        const auto d = std::bit_cast<double>(lv.ToU64().value_or(0u));
-        value_p->value.integer = static_cast<PLI_INT32>(d);
-      } else {
-        value_p->value.integer =
-            static_cast<PLI_INT32>(lv.Resize(32, lv.IsSigned()).ToU64().value_or(0));
-      }
-      break;
-    case vpiScalarVal: {
-      const Bit4 b = lv.Bit(0);
-      if (b == Bit4::kZero) {
-        value_p->value.scalar = vpi0;
-      } else if (b == Bit4::kOne) {
-        value_p->value.scalar = vpi1;
-      } else if (b == Bit4::kZ) {
-        value_p->value.scalar = vpiZ;
-      } else {
-        value_p->value.scalar = vpiX;
-      }
-      break;
-    }
-    case vpiBinStrVal: {
-      std::string bits;
-      bits.reserve(lv.Width());
-      for (uint32_t i = lv.Width(); i-- > 0;) {
-        bits.push_back(Bit4ToChar(lv.Bit(i)));
-      }
-      value_p->value.str = ctx.InternStr(std::move(bits));
-      break;
-    }
-    case vpiOctStrVal: {
-      std::string oct;
-      const uint32_t ndigits = (lv.Width() + 2u) / 3u;
-      oct.reserve(ndigits);
-      for (uint32_t d = ndigits; d-- > 0;) {
-        uint32_t val = 0;
-        bool any_x = false;
-        bool any_z = false;
-        bool all_z = true;
-        bool all_x = true;
-        uint32_t bits_in_oct = 0;
-        for (uint32_t k = 0; k < 3u; ++k) {
-          const uint32_t bit = d * 3u + k;
-          if (bit >= lv.Width()) {
-            continue;
-          }
-          ++bits_in_oct;
-          const Bit4 b = lv.Bit(bit);
-          if (b == Bit4::kOne) {
-            val |= (1u << k);
-            all_z = false;
-            all_x = false;
-          } else if (b == Bit4::kZero) {
-            all_z = false;
-            all_x = false;
-          } else if (b == Bit4::kZ) {
-            any_z = true;
-            all_x = false;
-          } else {
-            any_x = true;
-            all_z = false;
-          }
-        }
-        if (bits_in_oct == 0u) {
-          oct.push_back('0');
-        } else if (all_x) {
-          oct.push_back('x');
-        } else if (all_z) {
-          oct.push_back('z');
-        } else if (any_x) {
-          oct.push_back('X');
-        } else if (any_z) {
-          oct.push_back('Z');
-        } else {
-          oct.push_back(static_cast<char>('0' + val));
-        }
-      }
-      value_p->value.str = ctx.InternStr(std::move(oct));
-      break;
-    }
-    case vpiHexStrVal: {
-      std::string hex;
-      const uint32_t nnib = (lv.Width() + 3u) / 4u;
-      hex.reserve(nnib);
-      for (uint32_t n = nnib; n-- > 0;) {
-        uint32_t val = 0;
-        bool any_x = false;
-        bool any_z = false;
-        bool all_z = true;
-        bool all_x = true;
-        uint32_t bits_in_nib = 0;
-        for (uint32_t k = 0; k < 4u; ++k) {
-          const uint32_t bit = n * 4u + k;
-          if (bit >= lv.Width()) {
-            continue;
-          }
-          ++bits_in_nib;
-          const Bit4 b = lv.Bit(bit);
-          if (b == Bit4::kOne) {
-            val |= (1u << k);
-            all_z = false;
-            all_x = false;
-          } else if (b == Bit4::kZero) {
-            all_z = false;
-            all_x = false;
-          } else if (b == Bit4::kZ) {
-            any_z = true;
-            all_x = false;
-          } else {
-            any_x = true;
-            all_z = false;
-          }
-        }
-        if (bits_in_nib == 0u) {
-          hex.push_back('0');
-        } else if (all_x) {
-          hex.push_back('x');
-        } else if (all_z) {
-          hex.push_back('z');
-        } else if (any_x) {
-          hex.push_back('X');
-        } else if (any_z) {
-          hex.push_back('Z');
-        } else {
-          constexpr std::string_view kHex = "0123456789abcdef";
-          hex.push_back(kHex[val & 0xFu]);
-        }
-      }
-      value_p->value.str = ctx.InternStr(std::move(hex));
-      break;
-    }
-    case vpiDecStrVal: {
-      if (is_real) {
-        const auto d = std::bit_cast<double>(lv.ToU64().value_or(0u));
-        value_p->value.str = ctx.InternStr(fmt::format("{}", d));
-      } else if (lv.IsKnown()) {
-        value_p->value.str = ctx.InternStr(fmt::format("{}", lv.ToU64().value_or(0)));
-      } else {
-        value_p->value.str = ctx.InternStr("x");
-      }
-      break;
-    }
-    case vpiVectorVal: {
-      const auto vw = lv.ValWords();
-      const auto xz = lv.XzWords();
-      std::vector<s_vpi_vecval_vpi> vec(vw.size());
-      for (size_t i = 0; i < vw.size(); ++i) {
-        vec[i].aval = vw[i] ^ xz[i];
-        vec[i].bval = xz[i];
-      }
-      value_p->value.vector = ctx.AllocVecBuf(std::move(vec));
-      break;
-    }
-    case vpiRealVal: {
-      if (is_real) {
-        value_p->value.real = std::bit_cast<double>(lv.ToU64().value_or(0u));
-      } else {
-        value_p->value.real = static_cast<double>(lv.ToU64().value_or(0));
-      }
-      break;
-    }
-    case vpiStringVal: {
-      std::string out;
-      const uint32_t nbytes = (lv.Width() + 7u) / 8u;
-      for (uint32_t b = nbytes; b-- > 0;) {
-        uint8_t ch = 0;
-        for (uint32_t k = 0; k < 8u; ++k) {
-          const uint32_t bit = b * 8u + k;
-          if (bit < lv.Width() && lv.Bit(bit) == Bit4::kOne) {
-            ch |= static_cast<uint8_t>(1u << k);
-          }
-        }
-        if (ch != 0) {
-          out.push_back(static_cast<char>(ch));
-        }
-      }
-      value_p->value.str = ctx.InternStr(std::move(out));
-      break;
-    }
-    default:
-      break;
-  }
-}
-
-Logic4 DecodeVpiValue(const p_vpi_value value_p, uint32_t width, bool is_signed, bool is_real) {
-  if (value_p == nullptr) {
-    return Logic4::Zero(width, is_signed);
-  }
-  switch (value_p->format) {
-    case vpiIntVal:
-      if (is_real) {
-        const auto bits = std::bit_cast<uint64_t>(static_cast<double>(value_p->value.integer));
-        return Logic4::FromU64(64u, bits, false);
-      }
-      return Logic4::FromI64(width, value_p->value.integer, is_signed);
-    case vpiRealVal:
-      if (is_real) {
-        const auto bits = std::bit_cast<uint64_t>(value_p->value.real);
-        return Logic4::FromU64(64u, bits, false);
-      }
-      return Logic4::FromI64(width, static_cast<int64_t>(value_p->value.real), is_signed);
-    case vpiScalarVal: {
-      Bit4 b = Bit4::kZero;
-      if (value_p->value.scalar == vpi1 || value_p->value.scalar == vpiH) {
-        b = Bit4::kOne;
-      } else if (value_p->value.scalar == vpiZ) {
-        b = Bit4::kZ;
-      } else if (value_p->value.scalar == vpiX || value_p->value.scalar == vpiDontCare) {
-        b = Bit4::kX;
-      }
-      Logic4 lv = Logic4::Zero(width, is_signed);
-      lv.SetBit(0, b);
-      return lv;
-    }
-    case vpiBinStrVal: {
-      if (value_p->value.str != nullptr) {
-        const std::string lit = fmt::format("{}'b{}", width, value_p->value.str);
-        if (auto parsed = Logic4::ParseSvLiteral(lit); parsed.has_value()) {
-          return parsed->Resize(width, is_signed);
-        }
-      }
-      return Logic4::Zero(width, is_signed);
-    }
-    case vpiHexStrVal: {
-      if (value_p->value.str != nullptr) {
-        const std::string lit = fmt::format("{}'h{}", width, value_p->value.str);
-        if (auto parsed = Logic4::ParseSvLiteral(lit); parsed.has_value()) {
-          return parsed->Resize(width, is_signed);
-        }
-      }
-      return Logic4::Zero(width, is_signed);
-    }
-    case vpiVectorVal: {
-      if (value_p->value.vector != nullptr) {
-        const size_t nwords = (width + 31u) / 32u;
-        std::vector<uint32_t> val(nwords, 0u);
-        std::vector<uint32_t> xz(nwords, 0u);
-        for (size_t i = 0; i < nwords; ++i) {
-          xz[i] = value_p->value.vector[i].bval;
-          val[i] = value_p->value.vector[i].aval ^ value_p->value.vector[i].bval;
-        }
-        return Logic4::FromPlanes(width, is_signed, std::move(val), std::move(xz));
-      }
-      return Logic4::Zero(width, is_signed);
-    }
-    case vpiStringVal: {
-      Logic4 lv = Logic4::Zero(width, is_signed);
-      if (value_p->value.str != nullptr) {
-        const size_t len = std::strlen(value_p->value.str);
-        for (size_t i = 0; i < len; ++i) {
-          const auto ch = static_cast<uint8_t>(value_p->value.str[len - 1u - i]);
-          for (uint32_t k = 0; k < 8u; ++k) {
-            const auto bit = static_cast<uint32_t>(i * 8u + k);
-            if (bit < width) {
-              const auto shifted = static_cast<uint32_t>(ch) >> k;
-              lv.SetBit(bit, (shifted & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
-            }
-          }
-        }
-      }
-      return lv;
-    }
-    default:
-      return Logic4::Zero(width, is_signed);
-  }
 }
 
 VpiSession::Impl::Impl(const ir::SimDesign& d, sim::Kernel& k) : design(d), kernel(k) {
@@ -411,7 +83,7 @@ VpiSession::Impl::~Impl() {
   if (!keep_libs_open) {
     for (void* lib : loaded_libs) {
       if (lib != nullptr) {
-        DynClose(lib);
+        DynCloseLib(lib);
       }
     }
   }
@@ -812,111 +484,6 @@ void VpiSession::SetProductVersion(std::string version) {
   impl_->product_version = std::move(version);
 }
 
-Status VpiSession::LoadPlugin(const std::filesystem::path& plugin_path, bool global_symbols) {
-  RetainVpiAbiSymbols();
-  // Support standard EDA `<lib_path>:<entry_symbol>` syntax (VCS/Xcelium convention).
-  std::string raw_spec = plugin_path.string();
-  std::string lib_str = raw_spec;
-  std::string entry_sym;
-  if (!std::filesystem::exists(plugin_path)) {
-    const size_t colon = raw_spec.rfind(':');
-    if (colon != std::string::npos && colon > 1u && colon + 1u < raw_spec.size()) {
-      const std::string candidate = raw_spec.substr(0, colon);
-      if (std::filesystem::exists(candidate)) {
-        lib_str = candidate;
-        entry_sym = raw_spec.substr(colon + 1u);
-      }
-    }
-  }
-
-  // When an external cocotb runner invokes `sv++ --vpi libcocotbvpi_*.so`, preload `LIBPYTHON_LOC`
-  // with `RTLD_GLOBAL` and keep CPython resident so Python extensions resolve cleanly.
-  const bool looks_like_cocotb =
-      (lib_str.find("cocotb") != std::string::npos || lib_str.find("libgpi") != std::string::npos);
-  if (looks_like_cocotb) {
-    global_symbols = true;
-    impl_->keep_libs_open = true;
-    if (const char* libpy = std::getenv("LIBPYTHON_LOC");
-        libpy != nullptr && libpy[0] != '\0' && std::filesystem::exists(libpy)) {
-      (void)DynOpen(libpy, /*global=*/true);
-    }
-  }
-
-  void* lib = DynOpen(lib_str.c_str(), global_symbols);
-  if (lib == nullptr) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kIo, fmt::format("failed to load VPI plugin '{}': {}", lib_str, DynError())));
-  }
-  impl_->loaded_libs.push_back(lib);
-
-  using StartupFn = void (*)();
-  if (!entry_sym.empty()) {
-    void* fn = DynSym(lib, entry_sym.c_str());
-    if (fn == nullptr) {
-      return std::unexpected(Error::Make(
-          ErrorCode::kRuntime,
-          fmt::format("VPI plugin '{}' missing entry symbol '{}'", lib_str, entry_sym)));
-    }
-    reinterpret_cast<StartupFn>(fn)();
-    return OkStatus();
-  }
-
-  void* sym = DynSym(lib, "vlog_startup_routines");
-  if (sym == nullptr) {
-    void* boot = DynSym(lib, "vlog_startup_routines_bootstrap");
-    if (boot != nullptr) {
-      reinterpret_cast<StartupFn>(boot)();
-      return OkStatus();
-    }
-    return std::unexpected(
-        Error::Make(ErrorCode::kRuntime, "VPI plugin missing 'vlog_startup_routines' table"));
-  }
-  auto* table = reinterpret_cast<StartupFn*>(sym);
-  for (size_t i = 0; table[i] != nullptr; ++i) {
-    table[i]();
-  }
-  return OkStatus();
-}
-
-Status VpiSession::LoadCocotb(const CocotbEnv& env, std::string_view test_module,
-                              const std::optional<std::filesystem::path>& pythonpath) {
-  // Export cocotb 2.x + 1.9.x GPI/PyGPI runtime environment variables before loading
-  // `libcocotbvpi`.
-  const std::string mod_str(test_module);
-  SetEnvVar("COCOTB_TEST_MODULES", mod_str.c_str());
-  SetEnvVar("MODULE", mod_str.c_str());
-  const std::string libpy_str = env.libpython.string();
-  const std::string pybin_str = env.python_bin.string();
-  SetEnvVar("LIBPYTHON_LOC", libpy_str.c_str());
-  SetEnvVar("PYGPI_PYTHON_BIN", pybin_str.c_str());
-  if (!env.pygpi_entry.empty()) {
-    SetEnvVar("PYGPI_ENTRY_POINT", env.pygpi_entry.c_str());
-    const std::string gpi_users =
-        !env.libpython.empty() ? (libpy_str + ";" + env.pygpi_entry) : env.pygpi_entry;
-    SetEnvVar("GPI_USERS", gpi_users.c_str());
-  }
-
-  if (pythonpath.has_value()) {
-    std::string pp = pythonpath->string();
-    if (const char* cur = std::getenv("PYTHONPATH"); cur != nullptr && cur[0] != '\0') {
-#ifdef _WIN32
-      pp += ';';
-#else
-      pp += ':';
-#endif
-      pp += cur;
-    }
-    SetEnvVar("PYTHONPATH", pp.c_str());
-  }
-
-  // Keep CPython / libgpi resident for process lifetime (CPython cannot safely dlclose/reinit).
-  impl_->keep_libs_open = true;
-  if (!env.libpython.empty() && std::filesystem::exists(env.libpython)) {
-    (void)DynOpen(libpy_str.c_str(), /*global=*/true);
-  }
-  return LoadPlugin(env.vpi_lib, /*global_symbols=*/true);
-}
-
 Result<sim::RunResult> VpiSession::Run() {
   ActiveVpiImpl() = impl_.get();
   impl_->FireReason(cbStartOfSimulation);
@@ -937,161 +504,6 @@ size_t VpiSession::ActiveCallbackCount() const noexcept {
   return impl_->active_callbacks;
 }
 
-Result<CocotbEnv> DiscoverCocotbEnv(std::optional<std::filesystem::path> python_override) {
-  std::vector<std::filesystem::path> candidates;
-  if (python_override.has_value()) {
-    candidates.push_back(*python_override);
-  } else {
-    if (const char* env_py = std::getenv("PYGPI_PYTHON_BIN"); env_py != nullptr && env_py[0] != 0) {
-      candidates.emplace_back(env_py);
-    }
-    candidates.emplace_back("python3");
-    candidates.emplace_back("/opt/miniconda3/bin/python3");
-  }
-
-  // Version-adaptive probe: supports cocotb 2.x (`cocotb_tools.config`) AND falls back to
-  // cocotb 1.9.x (`cocotb.config`) for legacy pyuvm 3.x environments.
-  constexpr const char* kProbe =
-      "import os, sys, cocotb, find_libpython\n"
-      "ver = getattr(cocotb, '__version__', '')\n"
-      "is_1x = 0\n"
-      "try:\n"
-      "    import cocotb_tools.config as c\n"
-      "    pygpi = str(c.pygpi_entry_point())\n"
-      "except ImportError:\n"
-      "    import cocotb.config as c\n"
-      "    is_1x = 1\n"
-      "    pygpi = ''\n"
-      "vpi = os.environ.get('SVPP_VPI_LIB', '')\n"
-      "if not vpi:\n"
-      "    for sim in ('dsim', 'modelsim', 'icarus'):\n"
-      "        try:\n"
-      "            p = str(c.lib_name_path('vpi', sim))\n"
-      "            if os.path.exists(p):\n"
-      "                vpi = p\n"
-      "                break\n"
-      "        except Exception:\n"
-      "            pass\n"
-      "print('VER=' + ver)\n"
-      "print('IS1X=' + str(is_1x))\n"
-      "print('VPI=' + vpi)\n"
-      "print('LIBS=' + str(getattr(c, 'libs_dir', '')))\n"
-      "print('LIBPYTHON=' + str(find_libpython.find_libpython() or ''))\n"
-      "print('PYGPI=' + pygpi)\n";
-
-  for (const auto& py : candidates) {
-    std::string out;
-#ifdef _WIN32
-    SECURITY_ATTRIBUTES sa{};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-    HANDLE rd = nullptr;
-    HANDLE wr = nullptr;
-    if (!::CreatePipe(&rd, &wr, &sa, 0)) {
-      continue;
-    }
-    (void)::SetHandleInformation(rd, HANDLE_FLAG_INHERIT, 0);
-    STARTUPINFOA si{};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdOutput = wr;
-    si.hStdError = ::GetStdHandle(STD_ERROR_HANDLE);
-    si.hStdInput = ::GetStdHandle(STD_INPUT_HANDLE);
-    PROCESS_INFORMATION pi{};
-    std::string cmdline = fmt::format("\"{}\" -c \"{}\"", py.string(), kProbe);
-    const BOOL ok = ::CreateProcessA(nullptr, cmdline.data(), nullptr, nullptr, TRUE,
-                                     CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
-    ::CloseHandle(wr);
-    if (!ok) {
-      ::CloseHandle(rd);
-      continue;
-    }
-    std::array<char, 512> buf{};
-    DWORD nread = 0;
-    while (::ReadFile(rd, buf.data(), static_cast<DWORD>(buf.size()), &nread, nullptr) &&
-           nread > 0) {
-      out.append(buf.data(), static_cast<size_t>(nread));
-    }
-    ::CloseHandle(rd);
-    (void)::WaitForSingleObject(pi.hProcess, INFINITE);
-    DWORD exit_code = 1;
-    (void)::GetExitCodeProcess(pi.hProcess, &exit_code);
-    ::CloseHandle(pi.hProcess);
-    ::CloseHandle(pi.hThread);
-    if (exit_code != 0) {
-      continue;
-    }
-#else
-    std::array<int, 2> fds{-1, -1};
-    if (::pipe(fds.data()) != 0) {
-      continue;
-    }
-    const pid_t pid = ::fork();
-    if (pid < 0) {
-      ::close(fds[0]);
-      ::close(fds[1]);
-      continue;
-    }
-    if (pid == 0) {
-      ::close(fds[0]);
-      (void)::dup2(fds[1], STDOUT_FILENO);
-      ::close(fds[1]);
-      std::string py_str = py.string();
-      std::string flag_c = "-c";
-      std::string probe_str(kProbe);
-      std::array<char*, 4> argv{py_str.data(), flag_c.data(), probe_str.data(), nullptr};
-      ::execvp(py_str.c_str(), argv.data());
-      ::_exit(127);
-    }
-    ::close(fds[1]);
-    std::array<char, 512> buf{};
-    while (true) {
-      const ssize_t n = ::read(fds[0], buf.data(), buf.size());
-      if (n <= 0) {
-        break;
-      }
-      out.append(buf.data(), static_cast<size_t>(n));
-    }
-    ::close(fds[0]);
-    int status = 0;
-    (void)::waitpid(pid, &status, 0);
-    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-      continue;
-    }
-#endif
-
-    CocotbEnv env;
-    env.python_bin = py;
-    size_t pos = 0;
-    while (pos < out.size()) {
-      size_t nl = out.find('\n', pos);
-      if (nl == std::string::npos) {
-        nl = out.size();
-      }
-      const std::string_view line(out.data() + pos, nl - pos);
-      pos = nl + 1u;
-      if (line.starts_with("VER=")) {
-        env.cocotb_version = std::string(line.substr(4));
-      } else if (line.starts_with("IS1X=")) {
-        env.is_cocotb_1x = (line.substr(5) == "1");
-      } else if (line.starts_with("VPI=")) {
-        env.vpi_lib = std::string(line.substr(4));
-      } else if (line.starts_with("LIBS=")) {
-        env.libs_dir = std::string(line.substr(5));
-      } else if (line.starts_with("LIBPYTHON=")) {
-        env.libpython = std::string(line.substr(10));
-      } else if (line.starts_with("PYGPI=")) {
-        env.pygpi_entry = std::string(line.substr(6));
-      }
-    }
-    if (!env.vpi_lib.empty() && std::filesystem::exists(env.vpi_lib) && !env.libpython.empty()) {
-      return env;
-    }
-  }
-  return std::unexpected(
-      Error::Make(ErrorCode::kIo, "cocotb (2.x or 1.9.x) Python environment not found on host"));
-}
-
 void RetainVpiAbiSymbols() noexcept {
   static volatile uintptr_t anchor = 0;
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_handle);
@@ -1103,6 +515,8 @@ void RetainVpiAbiSymbols() noexcept {
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_get_str);
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_get_value);
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_put_value);
+  anchor ^= reinterpret_cast<uintptr_t>(&vpi_get_delays);
+  anchor ^= reinterpret_cast<uintptr_t>(&vpi_put_delays);
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_get_time);
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_register_cb);
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_remove_cb);

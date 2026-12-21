@@ -10,6 +10,10 @@ import type { UvmReportPayload } from "../types";
 
 type UvmSubTab = "topology" | "objections" | "ral";
 
+/**
+ * UVM 1.2 & RAL inspector panel (`svUVM`) showing component topology,
+ * objection timeline events, and RAL register mirror/hardware state.
+ */
 export function UvmPanel({
   report,
   onRefresh,

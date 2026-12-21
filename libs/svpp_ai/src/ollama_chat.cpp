@@ -1,10 +1,10 @@
+/// @file ollama_chat.cpp
+/// @brief Multi-turn `/api/chat` deterministic request serializer and streaming NDJSON client
+///        with native tool calling and KV-cache metrics (`libs/svpp_ai`).
+
 #include <fmt/format.h>
 #include <yyjson.h>
 
-#include <algorithm>
-#include <array>
-#include <cerrno>
-#include <chrono>
 #include <cstdlib>
 #include <string>
 #include <string_view>
@@ -178,82 +178,42 @@ Result<ChatResponse> OllamaClient::ChatStream(const ChatRequest& req,
                                               const StreamCallback& on_chunk,
                                               const std::atomic<bool>* cancel) const {
   SVPP_RETURN_IF_ERROR(ValidateLoopback());
-  const uint32_t idle_timeout_ms = std::max<uint32_t>(250u, endpoint_.timeout_ms);
   const std::string req_body = BuildChatRequestJson(req);
 
-  SVPP_ASSIGN_OR_RETURN(detail::NativeSocket raw_fd,
-                        detail::ConnectLoopback(endpoint_.port, idle_timeout_ms, cancel));
-  detail::SocketGuard sock(raw_fd);
-
-  const std::string http_req =
-      detail::BuildHttpRequest("POST", "/api/chat", endpoint_.port, req_body);
-  SVPP_RETURN_IF_ERROR(detail::SendAll(sock.fd, http_req, idle_timeout_ms, cancel));
-
-  bool headers_parsed = false;
-  bool is_chunked = false;
-  bool saw_done = false;
-  std::string raw_hdr_buf;
-  detail::ChunkedDecoder chunked;
-  std::string payload_buf;
   ChatResponse out;
   size_t call_seq = 0;
 
-  auto process_lines = [&](bool flush_trailing) -> Status {
-    while (true) {
-      const size_t nl = payload_buf.find('\n');
-      if (nl == std::string::npos && !flush_trailing) {
-        break;
-      }
-      std::string line;
-      if (nl != std::string::npos) {
-        line = payload_buf.substr(0, nl);
-        payload_buf.erase(0, nl + 1u);
-      } else {
-        line = std::move(payload_buf);
-        payload_buf.clear();
-      }
-      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
-        line.pop_back();
-      }
-      if (line.empty()) {
-        if (nl == std::string::npos) {
-          break;
-        }
-        continue;
-      }
-      yyjson_doc* ldoc = yyjson_read(line.data(), line.size(), 0);
-      if (ldoc == nullptr) {
-        return std::unexpected(
-            Error::Make(ErrorCode::kIo, "invalid NDJSON chunk from Ollama /api/chat"));
-      }
-      yyjson_val* root = yyjson_doc_get_root(ldoc);
-      if (yyjson_val* err = yyjson_obj_get(root, "error"); err != nullptr && yyjson_is_str(err)) {
-        std::string msg(yyjson_get_str(err), yyjson_get_len(err));
-        yyjson_doc_free(ldoc);
-        if (!req.tools.empty() && msg.find("does not support tools") != std::string::npos) {
-          out.tools_rejected_400 = true;
-          saw_done = true;
-          return OkStatus();
-        }
-        return std::unexpected(Error::Make(ErrorCode::kIo, fmt::format("Ollama error: {}", msg)));
-      }
+  auto on_headers = [&](std::string_view hdrs, int status_code, bool& stop_early) -> Status {
+    if (status_code == 400 && !req.tools.empty()) {
+      out.tools_rejected_400 = true;
+      stop_early = true;
+      return OkStatus();
+    }
+    return detail::ValidateStatusLine(hdrs);
+  };
 
-      if (yyjson_val* msg = yyjson_obj_get(root, "message"); msg != nullptr && yyjson_is_obj(msg)) {
-        if (yyjson_val* content = yyjson_obj_get(msg, "content");
-            content != nullptr && yyjson_is_str(content)) {
-          const std::string_view piece(yyjson_get_str(content), yyjson_get_len(content));
-          if (!piece.empty()) {
-            out.content.append(piece);
-            if (on_chunk) {
-              on_chunk(piece);
-            }
-          }
-        }
-        AppendToolCallsFromMessage(msg, out.tool_calls, call_seq);
-      } else if (yyjson_val* resp = yyjson_obj_get(root, "response");
-                 resp != nullptr && yyjson_is_str(resp)) {
-        // Fallback compatibility with minimal mock servers emitting `/api/generate` chunks.
-        const std::string_view piece(yyjson_get_str(resp), yyjson_get_len(resp));
+  auto on_line = [&](std::string_view line, bool& saw_done) -> Status {
+    yyjson_doc* ldoc = yyjson_read(line.data(), line.size(), 0);
+    if (ldoc == nullptr) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "invalid NDJSON chunk from Ollama /api/chat"));
+    }
+    yyjson_val* root = yyjson_doc_get_root(ldoc);
+    if (yyjson_val* err = yyjson_obj_get(root, "error"); err != nullptr && yyjson_is_str(err)) {
+      std::string msg(yyjson_get_str(err), yyjson_get_len(err));
+      yyjson_doc_free(ldoc);
+      if (!req.tools.empty() && msg.find("does not support tools") != std::string::npos) {
+        out.tools_rejected_400 = true;
+        saw_done = true;
+        return OkStatus();
+      }
+      return std::unexpected(Error::Make(ErrorCode::kIo, fmt::format("Ollama error: {}", msg)));
+    }
+
+    if (yyjson_val* msg = yyjson_obj_get(root, "message"); msg != nullptr && yyjson_is_obj(msg)) {
+      if (yyjson_val* content = yyjson_obj_get(msg, "content");
+          content != nullptr && yyjson_is_str(content)) {
+        const std::string_view piece(yyjson_get_str(content), yyjson_get_len(content));
         if (!piece.empty()) {
           out.content.append(piece);
           if (on_chunk) {
@@ -261,99 +221,36 @@ Result<ChatResponse> OllamaClient::ChatStream(const ChatRequest& req,
           }
         }
       }
-
-      if (yyjson_val* done = yyjson_obj_get(root, "done");
-          done != nullptr && yyjson_is_bool(done) && yyjson_get_bool(done)) {
-        out.metrics.prompt_eval_count = GetU64Field(root, "prompt_eval_count");
-        out.metrics.prompt_eval_duration_ns = GetU64Field(root, "prompt_eval_duration");
-        out.metrics.eval_count = GetU64Field(root, "eval_count");
-        out.metrics.eval_duration_ns = GetU64Field(root, "eval_duration");
-        out.metrics.prompt_eval_ms =
-            static_cast<double>(out.metrics.prompt_eval_duration_ns) / 1'000'000.0;
-        saw_done = true;
-      }
-
-      yyjson_doc_free(ldoc);
-      if (saw_done || nl == std::string::npos) {
-        break;
+      AppendToolCallsFromMessage(msg, out.tool_calls, call_seq);
+    } else if (yyjson_val* resp = yyjson_obj_get(root, "response");
+               resp != nullptr && yyjson_is_str(resp)) {
+      // Fallback compatibility with minimal mock servers emitting `/api/generate` chunks.
+      const std::string_view piece(yyjson_get_str(resp), yyjson_get_len(resp));
+      if (!piece.empty()) {
+        out.content.append(piece);
+        if (on_chunk) {
+          on_chunk(piece);
+        }
       }
     }
+
+    if (yyjson_val* done = yyjson_obj_get(root, "done");
+        done != nullptr && yyjson_is_bool(done) && yyjson_get_bool(done)) {
+      out.metrics.prompt_eval_count = GetU64Field(root, "prompt_eval_count");
+      out.metrics.prompt_eval_duration_ns = GetU64Field(root, "prompt_eval_duration");
+      out.metrics.eval_count = GetU64Field(root, "eval_count");
+      out.metrics.eval_duration_ns = GetU64Field(root, "eval_duration");
+      out.metrics.prompt_eval_ms =
+          static_cast<double>(out.metrics.prompt_eval_duration_ns) / 1'000'000.0;
+      saw_done = true;
+    }
+
+    yyjson_doc_free(ldoc);
     return OkStatus();
   };
 
-  std::array<char, 4096> buf{};
-  auto last_activity = detail::Clock::now();
-  while (!saw_done) {
-    if (detail::IsCancelled(cancel)) {
-      return std::unexpected(Error::Make(ErrorCode::kRuntime, "Ollama request cancelled"));
-    }
-    const auto now = detail::Clock::now();
-    const auto idle_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(now - last_activity).count();
-    if (std::cmp_greater_equal(idle_ms, idle_timeout_ms)) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kTimeLimit, "timed out waiting for Ollama chat stream chunk"));
-    }
-    const int wait_ms =
-        static_cast<int>(std::min<int64_t>(50, static_cast<int64_t>(idle_timeout_ms) - idle_ms));
-    const int ready = detail::PollReadable(sock.fd, std::max(1, wait_ms));
-    if (ready == -1) {
-      continue;
-    }
-    if (ready < -1) {
-      return std::unexpected(Error::Make(ErrorCode::kIo, "poll failed reading Ollama chat stream"));
-    }
-    if (ready == 0) {
-      continue;
-    }
-    const ptrdiff_t n = detail::RecvNonBlocking(sock.fd, buf.data(), buf.size());
-    if (n == -1) {
-      continue;
-    }
-    if (n < -1) {
-      return std::unexpected(Error::Make(ErrorCode::kIo, "failed reading Ollama chat stream"));
-    }
-    if (n == 0) {
-      break;
-    }
-    last_activity = detail::Clock::now();
-    std::string_view incoming(buf.data(), static_cast<size_t>(n));
-    if (!headers_parsed) {
-      raw_hdr_buf.append(incoming);
-      const size_t sep = raw_hdr_buf.find("\r\n\r\n");
-      if (sep == std::string::npos) {
-        continue;
-      }
-      const std::string_view hdrs(raw_hdr_buf.data(), sep);
-      const int status_code = detail::ParseHttpStatusCode(hdrs);
-      if (status_code == 400 && !req.tools.empty()) {
-        out.tools_rejected_400 = true;
-        return out;
-      }
-      SVPP_RETURN_IF_ERROR(detail::ValidateStatusLine(hdrs));
-      is_chunked = detail::HasHeaderChunkedEncoding(hdrs);
-      headers_parsed = true;
-      incoming = std::string_view(raw_hdr_buf.data() + sep + 4u, raw_hdr_buf.size() - (sep + 4u));
-    }
-    if (!incoming.empty()) {
-      if (is_chunked) {
-        chunked.Feed(incoming, payload_buf);
-      } else {
-        payload_buf.append(incoming);
-      }
-      SVPP_RETURN_IF_ERROR(process_lines(false));
-      if (is_chunked && chunked.Done()) {
-        break;
-      }
-    }
-  }
-
-  if (!headers_parsed) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "malformed HTTP response from Ollama"));
-  }
-  if (!out.tools_rejected_400) {
-    SVPP_RETURN_IF_ERROR(process_lines(true));
-  }
+  SVPP_RETURN_IF_ERROR(detail::StreamNdjsonPost(endpoint_, "/api/chat", req_body, cancel,
+                                                on_headers, on_line, "Ollama chat stream chunk"));
   return out;
 }
 

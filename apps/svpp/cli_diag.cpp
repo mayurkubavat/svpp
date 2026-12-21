@@ -1,3 +1,7 @@
+/// @file cli_diag.cpp
+/// @brief Diagnostic formatting options (`--diag-format`, `-Werror`, `-Wno-*`) and the
+///        compile-only `sv++ check` subcommand (`apps/svpp`).
+
 #include <fmt/format.h>
 
 #include <cstdio>
@@ -5,6 +9,7 @@
 #include <string>
 #include <string_view>
 
+#include "cli_cov_uvm.hpp"
 #include "cli_internal.hpp"
 #include "svpp/base/diagnostic.hpp"
 #include "svpp/frontend/lower.hpp"
@@ -119,6 +124,8 @@ void PrintCliError(const svpp::Error& err, const DiagCliOptions& opts, bool lega
 
 int HandleCheckSubcommand(int argc, char** argv) {
   ParsedInputs in;
+  CovUvmCliOptions cov_uvm_opts;
+  svpp::sim::RunOptions dummy_run_opts;
   std::optional<uint64_t> max_time;
   bool sim_only = false;
   bool preprocess_only = false;
@@ -132,7 +139,7 @@ int HandleCheckSubcommand(int argc, char** argv) {
           "  Compile, elaborate, and lower SystemVerilog files without simulating.\n"
           "  --preprocess-only checks directives and macro expansion, stopping before parsing.\n"
           "  Supports --diag-format=human|json|sarif, -Werror, -Wno-<id>, --sim-only,\n"
-          "  --top, -f, -F, -I, -D, -G.\n");
+          "  -uvm, --top, -f, -F, -I, -D, -G.\n");
       return static_cast<int>(svpp::ExitCode::kOk);
     }
     if (arg == "--preprocess-only") {
@@ -145,6 +152,14 @@ int HandleCheckSubcommand(int argc, char** argv) {
     }
     if (arg == "--json") {
       json_mode = true;
+      continue;
+    }
+    svpp::Status cov_st = svpp::OkStatus();
+    if (TryConsumeCovUvmOption(argc, argv, i, cov_uvm_opts, dummy_run_opts, cov_st)) {
+      if (!cov_st.has_value()) {
+        PrintCliError(cov_st.error(), in.diag_opts, json_mode);
+        return static_cast<int>(cov_st.error().CliExitCode());
+      }
       continue;
     }
     svpp::Status st = svpp::OkStatus();
@@ -172,6 +187,15 @@ int HandleCheckSubcommand(int argc, char** argv) {
                                               "'sv++ check' requires at least one input file");
     PrintCliError(err, in.diag_opts, json_mode);
     return static_cast<int>(svpp::ExitCode::kUsage);
+  }
+
+  if (in.enable_uvm) {
+    cov_uvm_opts.enable_uvm = true;
+  }
+  if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files);
+      !ust.has_value()) {
+    PrintCliError(ust.error(), in.diag_opts, json_mode);
+    return static_cast<int>(ust.error().CliExitCode());
   }
 
   if (!sim_only) {

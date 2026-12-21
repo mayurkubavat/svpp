@@ -13,12 +13,13 @@ This directory contains the generated API documentation and **v1 stability contr
 | **JSON Wire Contracts (`svpp.*/1`)** | **Frozen v1.0** | 7 versioned JSON Schemas in `schemas/`; additive-only fields | [schemas-v1.md](schemas-v1.md) |
 | **MCP Tool Surface (`sv++ mcp`)** | **Frozen v1.0** | 34 locked tools in `schemas/mcp_tools.v1.lock.json`; no removals or breaking required params | [mcp-tools-v1.md](mcp-tools-v1.md) |
 | **CLI Subcommands, Flags & Exit Codes** | **Frozen v1.0** | 17 subcommands & 59 flags locked in `schemas/cli_contract.v1.lock.json` | [cli-v1.md](cli-v1.md) |
-| **Internal C++ Libraries (`svpp_lang`, `svpp_ir`, `svpp_sim`, ...)** | **Internal** | Evolving implementation modules behind `svpp::v1`; documented for contributors | [cpp-sdk-v1.md](cpp-sdk-v1.md#internal-c23-library-headers) |
+| **Internal C++ Libraries (`svlang/c++`, `svpp_ir`, `svpp_sim`, `svpp_ams`, ...)** | **Internal** | Evolving implementation modules behind `svpp::v1`; documented for contributors | [cpp-sdk-v1.md](cpp-sdk-v1.md#internal-c23-library-headers) |
 
 ## Regenerating & Verifying
 
 ```bash
 python3 scripts/gen_api_docs.py          # regenerate docs/api/*.md
 python3 scripts/verify_api_freeze.py     # enforce v1 compatibility & schema checks
-doxygen docs/api/Doxyfile                # optional HTML/XML C++ docs (if doxygen installed)
+doxygen docs/api/Doxyfile                # build public C++23 API HTML/XML docs
+doxygen docs/api/Doxyfile.internals      # build full internal C++23 HTML/XML docs
 ```

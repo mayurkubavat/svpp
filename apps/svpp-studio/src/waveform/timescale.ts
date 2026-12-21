@@ -2,6 +2,7 @@
 
 import type { SignalTraceRow, TimescaleFields } from "../types";
 
+/** Resolved IEEE 1800 timescale unit, precision, step, and display metadata. */
 export interface TimescaleMeta {
   timeunit_exp: number;
   timeprecision_exp: number;
@@ -10,6 +11,7 @@ export interface TimescaleMeta {
   timescale_str: string;
 }
 
+/** Default fallback timescale (`1ns / 1ns`) used when a trace omits timescale metadata. */
 export const DEFAULT_TIMESCALE: TimescaleMeta = {
   timeunit_exp: -9,
   timeprecision_exp: -9,
@@ -18,6 +20,7 @@ export const DEFAULT_TIMESCALE: TimescaleMeta = {
   timescale_str: "1ns / 1ns",
 };
 
+/** Maps a base-10 timescale exponent (e.g. `-9`) to its SI unit label (`"ns"`, `"ps"`, `"fs"`). */
 export function unitLabelForExp(exp: number): string {
   if (!Number.isFinite(exp) || exp > 0 || exp < -15) return "ticks";
   if (exp === 0) return "s";
@@ -28,6 +31,7 @@ export function unitLabelForExp(exp: number): string {
   return "fs";
 }
 
+/** Formats a base-10 timescale exponent into an IEEE 1800 literal such as `"100ps"` or `"1ns"`. */
 export function formatExpPart(exp: number): string {
   switch (exp) {
     case 0:
@@ -159,6 +163,7 @@ export function niceTimescaleTickStep(
   return Math.max(step, Math.ceil(nice / step) * step);
 }
 
+/** Returns the base-10 exponent (`0`, `-3`, `-6`, `-9`, `-12`, `-15`) for an SI time unit label. */
 export function baseExpForUnitLabel(label: string): number | null {
   switch (label) {
     case "s":

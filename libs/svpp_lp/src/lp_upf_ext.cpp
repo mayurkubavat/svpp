@@ -5,11 +5,20 @@
 // Expands IEEE 1801 UPF 3.1 commands not directly implemented in the underlying
 // `systemc-lp` Tcl loader while preserving 100% compatibility with standard UPF:
 //   - Hierarchical `load_upf <file> [-scope <hier_inst>] [-version <ver>]`
-//   - `map_power_switch`
-//   - `map_isolation_cell`
-//   - `map_retention_cell`
+//   - `map_power_switch`, `map_isolation_cell`, `map_retention_cell`
 //   - `bind_checker`
+//   - `-clamp_value any` on `set_isolation`
+//   - `-internal_supply_set` / `-shifter_supply_set` on `set_level_shifter`
+//
+// Tcl Tokenizer Invariant:
+//   * Inside braced `{...}` tokens, backslash escapes (`\{`, `\}`, `\\`) are
+//     skipped as pairs per Tcl rule 6 so escaped braces never corrupt nesting
+//     depth and `\\}` properly terminates the braced word.
 // =============================================================================
+
+/// @file lp_upf_ext.cpp
+/// @brief Recursive UPF 3.1 preprocessor for `load_upf`, cell mappings,
+///        `bind_checker`, and Tcl brace/quote command tokenization.
 
 #include <fmt/format.h>
 
@@ -27,6 +36,55 @@ namespace svpp::lp::detail {
 
 namespace {
 
+/// @brief Reads a Tcl `{...}` braced token starting at `text[pos] == '{'`,
+///        honoring backslash-escaped braces (`\{`, `\}`) and `\\`.
+std::string ReadTclBracedToken(std::string_view text, size_t& pos) {
+  const size_t n = text.size();
+  ++pos;  // consume opening '{'
+  int depth = 1;
+  const size_t start = pos;
+  while (pos < n && depth > 0) {
+    if (text[pos] == '\\' && pos + 1u < n) {
+      pos += 2u;
+      continue;
+    }
+    if (text[pos] == '{') {
+      ++depth;
+    } else if (text[pos] == '}') {
+      --depth;
+      if (depth == 0) {
+        break;
+      }
+    }
+    ++pos;
+  }
+  std::string tok(text.substr(start, pos - start));
+  if (pos < n && text[pos] == '}') {
+    ++pos;
+  }
+  return tok;
+}
+
+/// @brief Reads a Tcl `"..."` quoted token starting at `text[pos] == '"'`,
+///        honoring backslash escapes.
+std::string ReadTclQuotedToken(std::string_view text, size_t& pos) {
+  const size_t n = text.size();
+  ++pos;  // consume opening '"'
+  const size_t start = pos;
+  while (pos < n && text[pos] != '"') {
+    if (text[pos] == '\\' && pos + 1u < n) {
+      pos += 2u;
+    } else {
+      ++pos;
+    }
+  }
+  std::string tok(text.substr(start, pos - start));
+  if (pos < n && text[pos] == '"') {
+    ++pos;
+  }
+  return tok;
+}
+
 std::vector<std::string> SplitTclList(std::string_view text) {
   std::vector<std::string> out;
   size_t i = 0;
@@ -39,38 +97,9 @@ std::vector<std::string> SplitTclList(std::string_view text) {
       break;
     }
     if (text[i] == '{') {
-      ++i;
-      int depth = 1;
-      const size_t start = i;
-      while (i < n && depth > 0) {
-        if (text[i] == '{') {
-          ++depth;
-        } else if (text[i] == '}') {
-          --depth;
-          if (depth == 0) {
-            break;
-          }
-        }
-        ++i;
-      }
-      out.emplace_back(text.substr(start, i - start));
-      if (i < n && text[i] == '}') {
-        ++i;
-      }
+      out.push_back(ReadTclBracedToken(text, i));
     } else if (text[i] == '"') {
-      ++i;
-      const size_t start = i;
-      while (i < n && text[i] != '"') {
-        if (text[i] == '\\' && i + 1u < n) {
-          i += 2u;
-        } else {
-          ++i;
-        }
-      }
-      out.emplace_back(text.substr(start, i - start));
-      if (i < n && text[i] == '"') {
-        ++i;
-      }
+      out.push_back(ReadTclQuotedToken(text, i));
     } else {
       const size_t start = i;
       while (i < n && std::isspace(static_cast<unsigned char>(text[i])) == 0) {
@@ -134,38 +163,9 @@ std::vector<std::vector<std::string>> ParseLogicalCommands(std::string_view scri
         break;
       }
       if (joined[i] == '{') {
-        ++i;
-        int depth = 1;
-        const size_t start = i;
-        while (i < n && depth > 0) {
-          if (joined[i] == '{') {
-            ++depth;
-          } else if (joined[i] == '}') {
-            --depth;
-            if (depth == 0) {
-              break;
-            }
-          }
-          ++i;
-        }
-        tokens.emplace_back(joined.substr(start, i - start));
-        if (i < n && joined[i] == '}') {
-          ++i;
-        }
+        tokens.push_back(ReadTclBracedToken(joined, i));
       } else if (joined[i] == '"') {
-        ++i;
-        const size_t start = i;
-        while (i < n && joined[i] != '"') {
-          if (joined[i] == '\\' && i + 1u < n) {
-            i += 2u;
-          } else {
-            ++i;
-          }
-        }
-        tokens.emplace_back(joined.substr(start, i - start));
-        if (i < n && joined[i] == '"') {
-          ++i;
-        }
+        tokens.push_back(ReadTclQuotedToken(joined, i));
       } else {
         const size_t start = i;
         while (i < n && joined[i] != ' ' && joined[i] != '\t' && joined[i] != '\r' &&
@@ -241,7 +241,6 @@ std::string QualifyScopedPath(std::string_view scope, std::string_view raw) {
   if (raw.starts_with("../")) {
     return CombineUpfScope(scope, raw);
   }
-  // Already qualified with `scope/` or `scope.`?
   if (raw == scope || (raw.size() > scope.size() && raw.starts_with(scope) &&
                        (raw[scope.size()] == '/' || raw[scope.size()] == '.'))) {
     return std::string(raw);
@@ -486,7 +485,7 @@ Status PreprocessRecursive(std::string_view script, const std::filesystem::path&
     if (cmd == "set_isolation" && toks.size() >= 2u) {
       const std::string& iso_name = toks[1];
       for (size_t i = 2u; i + 1u < toks.size(); ++i) {
-        if (toks[i] == "-clamp_value" && ToLowerCopy(toks[i + 1u]) == "any") {
+        if (toks[i] == "-clamp_value" && base::ToLowerAscii(toks[i + 1u]) == "any") {
           ext_out.any_clamp_isos.insert(iso_name);
           toks[i + 1u] = "0";
           break;

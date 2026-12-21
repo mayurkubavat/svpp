@@ -1,6 +1,26 @@
+// =============================================================================
+// crave_dynarray.cpp — Dynamic Array `.size()` Two-Phase Filtering Helpers
+// =============================================================================
+//
+// Architectural invariants:
+//   * IEEE 1800-2023 §18.5.8 requires dynamic/queue `.size()` constraints to be
+//     solved before allocating element variables; this module identifies which
+//     active random dynamic arrays have `.size()` constraints, computes a safe
+//     upper bound (`[kDefaultDynArraySizeCap, kHardDynArraySizeCap]`), and
+//     filters Phase-1 items to omit any item referencing dynamic-array elements.
+//   * Element-free constraints (including `arr.size()`, scalars, and fixed-size
+//     arrays) are preserved in Phase 1 so size variables respect coupled scalar
+//     constraints before Phase-2 element allocation.
+// =============================================================================
+
+/// @file crave_dynarray.cpp
+/// @brief Dynamic-array `.size()` discovery, length cap estimation, and Phase-1 item filtering.
+
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 #include <unordered_set>
+#include <variant>
 
 #include "crave_internal.hpp"
 
@@ -8,9 +28,13 @@ namespace svpp::crave_adapter::detail {
 
 namespace {
 
+/// @brief Default upper bound on unconstrained dynamic-array lengths during Phase 1.
 constexpr uint32_t kDefaultDynArraySizeCap = 256u;
+
+/// @brief Absolute upper bound preventing pathological solver blow-up on huge size constants.
 constexpr uint32_t kHardDynArraySizeCap = 4096u;
 
+/// @brief Walks `expr` collecting dynamic-array `.size()` targets and bounded numeric constants.
 void CollectSizeRefsExpr(const ir::ConstraintExpr& expr, std::unordered_set<std::string>& out_names,
                          uint32_t& max_const) {
   std::visit(
@@ -80,6 +104,7 @@ void CollectSizeRefsExpr(const ir::ConstraintExpr& expr, std::unordered_set<std:
       expr.node);
 }
 
+/// @brief Recursively collects `.size()` references and bounded constants across a constraint item.
 void CollectSizeRefsItem(const ir::ConstraintItem& item, std::unordered_set<std::string>& out_names,
                          uint32_t& max_const) {
   std::visit(
@@ -136,8 +161,10 @@ void CollectSizeRefsItem(const ir::ConstraintItem& item, std::unordered_set<std:
       item.node);
 }
 
-bool ExprRefsDynArrayElem(const ir::ConstraintExpr& expr,
-                          const std::unordered_set<std::string>& dyn_arrays) {
+/// @brief Returns `true` if `expr` indexes or reduces elements of any dynamic array in
+/// `dyn_arrays`.
+[[nodiscard]] bool ExprRefsDynArrayElem(const ir::ConstraintExpr& expr,
+                                        const std::unordered_set<std::string>& dyn_arrays) {
   return std::visit(
       [&](const auto& node) -> bool {
         using T = std::decay_t<decltype(node)>;

@@ -1,182 +1,47 @@
+// =============================================================================
+// svpp_fc4sc/src/fc4sc_bins.cpp — Covergroup Factory & Bin Registration
+// =============================================================================
+//
+// HOW THIS MODULE WORKS
+// ---------------------
+// Compiles a format-neutral `ir::CovergroupIR` into an FC4SC
+// `dynamic_covergroup_factory` plus `CpCustomMeta` / `CrossCustomMeta` tables
+// in three ordered passes per coverpoint:
+//   - Pass 1: `ignore_bins` and `illegal_bins` (value and transition), recording
+//     excluded intervals for IEEE 1800-2023 §19.5.1 auto-bin subtraction.
+//   - Pass 2: explicit, array (`bins b[]`), fixed-array (`bins b[N]`), and
+//     transition bins — or width-aware automatic bins when no regular bin is
+//     declared.
+//   - Pass 3: `default` and `default sequence` bins last so FC4SC's
+//     `update_default_bins()` observes all declared intervals.
+//
+// Wide / unsigned-64 / 4-state invariants:
+//   - Unsigned coverpoints with `width >= 64` (values >= 2^63 cannot fit in
+//     signed `int64_t`), coverpoints wider than 64 bits, and coverpoints with
+//     explicit X/Z bin bounds set `is_wide_or_4state = true` so sampling routes
+//     through `Logic4`-exact matching in `fc4sc_iff.cpp`.
+//   - Element bins of `kArray` and `kFixedArray` receive ONLY their own element
+//     or partition slice in `WildcardBinMeta::logic_ranges` (never the entire
+//     parent `b.ranges`).
+// =============================================================================
+
+/// @file fc4sc_bins.cpp
+/// @brief `SvppFc4scCollector::RegisterCovergroupImpl` and wide/4-state/unsigned-64
+///        bin-array, fixed-array, and auto-bin materialization helpers.
+
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <charconv>
-#include <limits>
-#include <sstream>
-#include <stdexcept>
+#include <cstddef>
+#include <optional>
 #include <tuple>
-#include <variant>
+#include <vector>
 
 #include "fc4sc_internal.hpp"
 
 namespace svpp::fc4sc_adapter::detail {
 
-[[nodiscard]] std::pair<int64_t, int64_t> CoverpointDomain(uint32_t width,
-                                                           bool is_signed) noexcept {
-  const uint32_t w = width == 0U ? 32U : std::min(width, 64U);
-  if (is_signed) {
-    if (w >= 64U) {
-      return {std::numeric_limits<int64_t>::min(), std::numeric_limits<int64_t>::max()};
-    }
-    const uint64_t half = uint64_t{1} << (w - 1U);
-    return {-static_cast<int64_t>(half), static_cast<int64_t>(half - 1U)};
-  }
-  if (w >= 63U) {
-    return {0, std::numeric_limits<int64_t>::max()};
-  }
-  const uint64_t max_u = (uint64_t{1} << w) - 1U;
-  return {0, static_cast<int64_t>(max_u)};
-}
-
-[[nodiscard]] Interval64 ResolveRange(const ir::BinRangeIR& r, int64_t dom_lo,
-                                      int64_t dom_hi) noexcept {
-  int64_t lo = r.is_open_low ? dom_lo : r.low;
-  int64_t hi = r.is_open_high ? dom_hi : (r.is_range ? r.high : r.low);
-  if (lo > hi) {
-    std::swap(lo, hi);
-  }
-  return fc4sc::interval<int64_t>(lo, hi);
-}
-
-[[nodiscard]] std::vector<Interval64> ResolveRanges(const std::vector<ir::BinRangeIR>& ranges,
-                                                    int64_t dom_lo, int64_t dom_hi) {
-  std::vector<Interval64> out;
-  out.reserve(ranges.size());
-  for (const ir::BinRangeIR& r : ranges) {
-    out.push_back(ResolveRange(r, dom_lo, dom_hi));
-  }
-  return out;
-}
-
-[[nodiscard]] std::vector<Interval64> NormalizeIntervals(std::vector<Interval64> ivs) {
-  if (ivs.empty()) {
-    return ivs;
-  }
-  std::ranges::sort(ivs, [](const Interval64& a, const Interval64& b) {
-    if (a.first != b.first) {
-      return a.first < b.first;
-    }
-    return a.second < b.second;
-  });
-  std::vector<Interval64> merged;
-  merged.push_back(ivs.front());
-  for (size_t i = 1; i < ivs.size(); ++i) {
-    auto& back = merged.back();
-    if (ivs[i].first <= back.second ||
-        (back.second < std::numeric_limits<int64_t>::max() && ivs[i].first == back.second + 1)) {
-      back.second = std::max(back.second, ivs[i].second);
-    } else {
-      merged.push_back(ivs[i]);
-    }
-  }
-  return merged;
-}
-
-[[nodiscard]] std::vector<Interval64> SubtractIntervals(const Interval64& base,
-                                                        const std::vector<Interval64>& excl) {
-  if (excl.empty()) {
-    return {base};
-  }
-  std::vector<Interval64> kept;
-  int64_t cur = base.first;
-  bool done = false;
-  for (const Interval64& ex : excl) {
-    if (ex.second < cur) {
-      continue;
-    }
-    if (ex.first > base.second) {
-      break;
-    }
-    if (cur < ex.first) {
-      kept.push_back(fc4sc::interval<int64_t>(cur, ex.first - 1));
-    }
-    if (ex.second >= base.second) {
-      done = true;
-      break;
-    }
-    cur = ex.second + 1;
-  }
-  if (!done && cur <= base.second) {
-    kept.push_back(fc4sc::interval<int64_t>(cur, base.second));
-  }
-  return kept;
-}
-
-/// Computes unsigned distance `hi - lo + 1` saturating at `UINT64_MAX`.
-[[nodiscard]] uint64_t IntervalSpanCount(int64_t lo, int64_t hi) noexcept {
-  if (hi < lo) {
-    return 0;
-  }
-  const uint64_t diff = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
-  if (diff == std::numeric_limits<uint64_t>::max()) {
-    return std::numeric_limits<uint64_t>::max();
-  }
-  return diff + 1U;
-}
-
-/// Splits `[lo, hi]` into at most `max_bins` bins per IEEE 1800-2023 §19.5.1
-/// (`floor(N / M)` values each, remainder in last bin).
-[[nodiscard]] std::vector<Interval64> SplitDomainIntoAutoBins(int64_t lo, int64_t hi,
-                                                              uint32_t max_bins) {
-  std::vector<Interval64> parts;
-  if (hi < lo || max_bins == 0U) {
-    return parts;
-  }
-  const uint64_t count = IntervalSpanCount(lo, hi);
-  const uint64_t num_bins = std::min<uint64_t>(count, max_bins);
-  if (num_bins == 0U) {
-    return parts;
-  }
-  const uint64_t base_step = count / num_bins;
-  parts.reserve(static_cast<size_t>(num_bins));
-  int64_t cur = lo;
-  for (uint64_t i = 0; i < num_bins; ++i) {
-    int64_t end = hi;
-    if (i + 1U < num_bins) {
-      end = static_cast<int64_t>(static_cast<uint64_t>(cur) + base_step - 1U);
-    }
-    parts.push_back(fc4sc::interval<int64_t>(cur, end));
-    if (end == hi) {
-      break;
-    }
-    cur = end + 1;
-  }
-  return parts;
-}
-
-/// Converts a single `ir::TransStepIR` into FC4SC's `trans_repeat_t<vector<Interval64>>`.
-[[nodiscard]] fc4sc::trans_repeat_t<std::vector<Interval64>> ConvertTransStep(
-    const ir::TransStepIR& step, int64_t dom_lo, int64_t dom_hi) {
-  std::vector<Interval64> ivs = ResolveRanges(step.values, dom_lo, dom_hi);
-  if (ivs.empty()) {
-    ivs.push_back(fc4sc::interval<int64_t>(0, 0));
-  }
-  const uint64_t lo = step.min_rep;
-  const uint64_t hi = std::max({static_cast<uint64_t>(step.max_rep), lo, uint64_t{1}});
-  switch (step.repeat) {
-    case ir::TransRepeatKind::kGoto:
-      return fc4sc::goto_repeat(std::move(ivs), std::max<uint64_t>(lo, 1U), hi);
-    case ir::TransRepeatKind::kNonConsecutive:
-      return fc4sc::nonconsecutive_repeat(std::move(ivs), std::max<uint64_t>(lo, 1U), hi);
-    case ir::TransRepeatKind::kNone:
-      return fc4sc::repeat(std::move(ivs), 1U, 1U);
-    case ir::TransRepeatKind::kConsecutive:
-      return fc4sc::repeat(std::move(ivs), lo, hi);
-  }
-  return fc4sc::repeat(std::move(ivs), 1U, 1U);
-}
-
-/// Builds an `fc4sc::trans<int64_t>` directly from a runtime step vector (FC4SC-09).
-[[nodiscard]] fc4sc::trans<int64_t> MakeTransFromSteps(
-    const std::vector<ir::TransStepIR>& raw_steps, int64_t dom_lo, int64_t dom_hi) {
-  std::vector<fc4sc::trans_repeat_t<std::vector<Interval64>>> steps;
-  steps.reserve(raw_steps.size());
-  for (const ir::TransStepIR& s : raw_steps) {
-    steps.push_back(ConvertTransStep(s, dom_lo, dom_hi));
-  }
-  return fc4sc::trans<int64_t>(steps);
-}
+namespace {
 
 template <typename BinT>
 void AddTransitionBinList(fc4sc::coverpoint<int64_t>& cvp, const std::string& name,
@@ -184,260 +49,184 @@ void AddTransitionBinList(fc4sc::coverpoint<int64_t>& cvp, const std::string& na
   BinT(name, ts).add_to_cvp(cvp);
 }
 
-/// Builds an FC4SC `select_expression` tree from `svpp::ir::CrossSelectExpr`.
-[[nodiscard]] fc4sc::select_expression BuildCrossSelect(
-    const ir::CrossSelectExpr& expr,
-    const std::unordered_map<std::string, fc4sc::coverpoint<int64_t>*>& cp_map,
-    const std::unordered_map<std::string, std::pair<int64_t, int64_t>>& cp_domains) {
-  if (const auto* leaf = std::get_if<ir::CrossBinsofExpr>(&expr.node)) {
-    auto it = cp_map.find(leaf->coverpoint);
-    if (it == cp_map.end() || it->second == nullptr) {
-      throw std::invalid_argument("cross binsof references unknown coverpoint '" +
-                                  leaf->coverpoint + "'");
+/// Materializes `kArray` (`bins b[] = { ... }`) for wide / unsigned-64 / 4-state coverpoints,
+/// returning per-element `logic_ranges` so each created bin matches only its own value/range.
+std::vector<std::vector<ir::BinRangeIR>> AddWideOr4StateArrayBins(
+    const ir::BinSpecIR& b, uint32_t width, bool is_signed, int64_t dom_lo, int64_t dom_hi,
+    fc4sc::coverpoint<int64_t>& raw_cp) {
+  constexpr uint64_t kMaxArrayElems = 4096U;
+  std::vector<ir::BinRangeIR> expanded;
+  bool too_large = false;
+  const Logic4 one = Logic4::FromU64(width, 1U, is_signed);
+
+  for (const ir::BinRangeIR& r : b.ranges) {
+    if (!r.is_range) {
+      if (expanded.size() >= kMaxArrayElems) {
+        too_large = true;
+        break;
+      }
+      expanded.push_back(r);
+      continue;
     }
-    fc4sc::binsof<int64_t> cond(it->second, leaf->bin_name);
-    if (leaf->has_intersect) {
-      const auto dom_it = cp_domains.find(leaf->coverpoint);
-      const int64_t dom_lo =
-          dom_it != cp_domains.end() ? dom_it->second.first : std::numeric_limits<int64_t>::min();
-      const int64_t dom_hi =
-          dom_it != cp_domains.end() ? dom_it->second.second : std::numeric_limits<int64_t>::max();
-      const std::vector<Interval64> ivs = ResolveRanges(leaf->intersect_ranges, dom_lo, dom_hi);
-      return cond.intersect(ivs);
+    if (r.is_open_low || r.is_open_high) {
+      too_large = true;
+      break;
     }
-    return cond;
-  }
-  if (const auto* neg = std::get_if<ir::CrossSelectNot>(&expr.node)) {
-    if (neg->operand == nullptr) {
-      throw std::invalid_argument("null operand in cross select negation");
+    Logic4 lo = ResolveBoundLogic4(r.low_logic, r.low, width, is_signed);
+    Logic4 hi = ResolveBoundLogic4(r.high_logic, r.high, width, is_signed);
+    if (!lo.IsKnown() || !hi.IsKnown()) {
+      too_large = true;
+      break;
     }
-    return !BuildCrossSelect(*neg->operand, cp_map, cp_domains);
+    if (CompareKnownLogic4(lo, hi, is_signed) > 0) {
+      std::swap(lo, hi);
+    }
+    const auto span = TryLogic4SpanU64(lo, hi, width, is_signed, kMaxArrayElems - expanded.size());
+    if (!span.has_value()) {
+      too_large = true;
+      break;
+    }
+    Logic4 cur = lo;
+    for (uint64_t k = 0; k < *span; ++k) {
+      expanded.push_back(MakeLogic4BinRange(cur, cur, is_signed));
+      if (k + 1U < *span) {
+        cur = cur.Add(one).Resize(width, is_signed);
+      }
+    }
   }
-  const auto& binop = std::get<ir::CrossSelectBinOp>(expr.node);
-  if (binop.lhs == nullptr || binop.rhs == nullptr) {
-    throw std::invalid_argument("null operand in cross select binary operator");
+
+  std::vector<std::vector<ir::BinRangeIR>> per_bin_ranges;
+  const std::vector<ir::BinRangeIR>& elems =
+      (!too_large && !expanded.empty()) ? expanded : b.ranges;
+  per_bin_ranges.reserve(elems.size());
+  for (size_t i = 0; i < elems.size(); ++i) {
+    const std::string elem_name = fmt::format("{}[{}]", b.name, i);
+    fc4sc::bin<int64_t>(elem_name, ResolveRange(elems[i], dom_lo, dom_hi)).add_to_cvp(raw_cp);
+    per_bin_ranges.push_back({elems[i]});
   }
-  const fc4sc::select_expression lhs = BuildCrossSelect(*binop.lhs, cp_map, cp_domains);
-  const fc4sc::select_expression rhs = BuildCrossSelect(*binop.rhs, cp_map, cp_domains);
-  return binop.op == ir::CrossSelectBinOp::Op::kAnd ? (lhs && rhs) : (lhs || rhs);
+  return per_bin_ranges;
 }
 
-/// Dispatches `add_cross_with_bins` for runtime arity 2..8 (FC4SC-03).
-void AddCrossByArity(fc4sc::dynamic_covergroup_factory& factory, const std::string& crs_name,
-                     const std::vector<fc4sc::coverpoint<int64_t>*>& cps,
-                     const fc4sc::cross_bin_array& restrictions, bool has_restrictions) {
-  auto dispatch = [&](auto... ptrs) {
-    if (has_restrictions) {
-      factory.add_cross_with_bins<decltype(ptrs)...>(crs_name, ptrs..., restrictions);
-    } else {
-      factory.add_cross_with_bins(crs_name, ptrs...);
+/// Materializes `kFixedArray` (`bins b[N] = { ... }`) for wide / unsigned-64 / 4-state coverpoints,
+/// returning per-element `logic_ranges` so each created bin matches only its own partition.
+std::vector<std::vector<ir::BinRangeIR>> AddWideOr4StateFixedArrayBins(
+    const ir::BinSpecIR& b, uint32_t width, bool is_signed, int64_t dom_lo, int64_t dom_hi,
+    fc4sc::coverpoint<int64_t>& raw_cp) {
+  constexpr uint64_t kMaxFixedElems = 16384U;
+  const uint32_t n_bins = std::max<uint32_t>(1U, b.fixed_count);
+  std::vector<std::vector<ir::BinRangeIR>> per_bin_ranges;
+
+  // Fast exact path for a single contiguous known range (avoids enumerating huge 64+/128-bit
+  // spans).
+  if (b.ranges.size() == 1U && b.ranges[0].is_range) {
+    const ir::BinRangeIR& r = b.ranges[0];
+    Logic4 lo = r.is_open_low ? DomainMinLogic4(width, is_signed)
+                              : ResolveBoundLogic4(r.low_logic, r.low, width, is_signed);
+    Logic4 hi = r.is_open_high ? DomainMaxLogic4(width, is_signed)
+                               : ResolveBoundLogic4(r.high_logic, r.high, width, is_signed);
+    if (lo.IsKnown() && hi.IsKnown()) {
+      if (CompareKnownLogic4(lo, hi, is_signed) > 0) {
+        std::swap(lo, hi);
+      }
+      const auto parts = SplitLogic4RangeIntoBins(lo, hi, width, is_signed, n_bins);
+      per_bin_ranges.reserve(parts.size());
+      for (size_t i = 0; i < parts.size(); ++i) {
+        const ir::BinRangeIR pr = MakeLogic4BinRange(parts[i].first, parts[i].second, is_signed);
+        const std::string elem_name = fmt::format("{}[{}]", b.name, i);
+        fc4sc::bin<int64_t>(elem_name, ResolveRange(pr, dom_lo, dom_hi)).add_to_cvp(raw_cp);
+        per_bin_ranges.push_back({pr});
+      }
+      return per_bin_ranges;
     }
-  };
-  (void)dispatch;
-  switch (cps.size()) {
-    case 2:
-      if (has_restrictions) {
-        factory.add_cross_with_bins<int64_t, int64_t>(crs_name, cps[0], cps[1], restrictions);
-      } else {
-        factory.add_cross_with_bins<int64_t, int64_t>(crs_name, cps[0], cps[1]);
-      }
-      return;
-    case 3:
-      if (has_restrictions) {
-        factory.add_cross_with_bins<int64_t, int64_t, int64_t>(crs_name, cps[0], cps[1], cps[2],
-                                                               restrictions);
-      } else {
-        factory.add_cross_with_bins<int64_t, int64_t, int64_t>(crs_name, cps[0], cps[1], cps[2]);
-      }
-      return;
-    case 4:
-      if (has_restrictions) {
-        factory.add_cross_with_bins<int64_t, int64_t, int64_t, int64_t>(
-            crs_name, cps[0], cps[1], cps[2], cps[3], restrictions);
-      } else {
-        factory.add_cross_with_bins<int64_t, int64_t, int64_t, int64_t>(crs_name, cps[0], cps[1],
-                                                                        cps[2], cps[3]);
-      }
-      return;
-    case 5:
-      if (has_restrictions) {
-        factory.add_cross_with_bins<int64_t, int64_t, int64_t, int64_t, int64_t>(
-            crs_name, cps[0], cps[1], cps[2], cps[3], cps[4], restrictions);
-      } else {
-        factory.add_cross_with_bins<int64_t, int64_t, int64_t, int64_t, int64_t>(
-            crs_name, cps[0], cps[1], cps[2], cps[3], cps[4]);
-      }
-      return;
-    case 6:
-      if (has_restrictions) {
-        factory.add_cross_with_bins<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>(
-            crs_name, cps[0], cps[1], cps[2], cps[3], cps[4], cps[5], restrictions);
-      } else {
-        factory.add_cross_with_bins<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>(
-            crs_name, cps[0], cps[1], cps[2], cps[3], cps[4], cps[5]);
-      }
-      return;
-    case 7:
-      if (has_restrictions) {
-        factory.add_cross_with_bins<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>(
-            crs_name, cps[0], cps[1], cps[2], cps[3], cps[4], cps[5], cps[6], restrictions);
-      } else {
-        factory.add_cross_with_bins<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t>(
-            crs_name, cps[0], cps[1], cps[2], cps[3], cps[4], cps[5], cps[6]);
-      }
-      return;
-    case 8:
-      if (has_restrictions) {
-        factory.add_cross_with_bins<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                    int64_t>(crs_name, cps[0], cps[1], cps[2], cps[3], cps[4],
-                                             cps[5], cps[6], cps[7], restrictions);
-      } else {
-        factory.add_cross_with_bins<int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t,
-                                    int64_t>(crs_name, cps[0], cps[1], cps[2], cps[3], cps[4],
-                                             cps[5], cps[6], cps[7]);
-      }
-      return;
-    default:
-      throw std::invalid_argument("cross '" + crs_name + "' arity " + std::to_string(cps.size()) +
-                                  " is outside FC4SC supported range [2, 8]");
   }
+
+  // General path: expand discrete known values up to 16384 (keeping unenumerable/4-state entries
+  // intact) and partition evenly per IEEE 1800-2023 §19.5.1.
+  std::vector<ir::BinRangeIR> elems;
+  const Logic4 one = Logic4::FromU64(width, 1U, is_signed);
+  for (const ir::BinRangeIR& r : b.ranges) {
+    if (elems.size() >= kMaxFixedElems) {
+      break;
+    }
+    if (!r.is_range || r.is_open_low || r.is_open_high) {
+      elems.push_back(r);
+      continue;
+    }
+    Logic4 lo = ResolveBoundLogic4(r.low_logic, r.low, width, is_signed);
+    Logic4 hi = ResolveBoundLogic4(r.high_logic, r.high, width, is_signed);
+    if (!lo.IsKnown() || !hi.IsKnown()) {
+      elems.push_back(r);
+      continue;
+    }
+    if (CompareKnownLogic4(lo, hi, is_signed) > 0) {
+      std::swap(lo, hi);
+    }
+    const auto span = TryLogic4SpanU64(lo, hi, width, is_signed, kMaxFixedElems - elems.size());
+    if (!span.has_value()) {
+      elems.push_back(MakeLogic4BinRange(lo, hi, is_signed));
+      continue;
+    }
+    Logic4 cur = lo;
+    for (uint64_t k = 0; k < *span; ++k) {
+      elems.push_back(MakeLogic4BinRange(cur, cur, is_signed));
+      if (k + 1U < *span) {
+        cur = cur.Add(one).Resize(width, is_signed);
+      }
+    }
+  }
+
+  const size_t actual_bins = std::min<size_t>(n_bins, elems.size());
+  if (actual_bins == 0U) {
+    return per_bin_ranges;
+  }
+  const size_t chunk = elems.size() / actual_bins;
+  per_bin_ranges.reserve(actual_bins);
+  for (size_t i = 0; i < actual_bins; ++i) {
+    const size_t start = i * chunk;
+    const size_t end = (i + 1U == actual_bins) ? elems.size() : (start + chunk);
+    std::vector<ir::BinRangeIR> bin_ranges(elems.begin() + static_cast<std::ptrdiff_t>(start),
+                                           elems.begin() + static_cast<std::ptrdiff_t>(end));
+    const std::string elem_name = fmt::format("{}[{}]", b.name, i);
+    fc4sc::bin<int64_t>(elem_name, ResolveRanges(bin_ranges, dom_lo, dom_hi)).add_to_cvp(raw_cp);
+    per_bin_ranges.push_back(std::move(bin_ranges));
+  }
+  return per_bin_ranges;
 }
 
-/// Parses FC4SC's `illegal_bin_sample_exception::what()` message
-/// `"Illegal sample in [cvg/cvp/bin] on value [val]!"` into `(bin_name, value)`.
-void ParseIllegalExceptionMessage(std::string_view msg, std::string& bin_name,
-                                  int64_t& value) noexcept {
-  try {
-    const size_t open1 = msg.find('[');
-    const size_t close1 = open1 != std::string_view::npos ? msg.find(']', open1 + 1) : open1;
-    if (open1 != std::string_view::npos && close1 != std::string_view::npos && close1 > open1) {
-      const std::string_view inside = msg.substr(open1 + 1, close1 - open1 - 1);
-      const size_t last_slash = inside.rfind('/');
-      if (last_slash != std::string_view::npos && last_slash + 1 < inside.size()) {
-        bin_name = std::string(inside.substr(last_slash + 1));
-      } else if (!inside.empty()) {
-        bin_name = std::string(inside);
-      }
+/// Materializes automatic bins over the full `(width, is_signed)` `Logic4` domain when
+/// `cp_meta.is_wide_or_4state` is true, attaching exact `logic_ranges` to `cp_meta`.
+void AddWideOr4StateAutoBins(uint32_t width, bool is_signed, uint32_t max_bins,
+                             const std::vector<Logic4Interval>& norm_excl, size_t auto_spec_idx,
+                             int64_t dom_lo, int64_t dom_hi, fc4sc::coverpoint<int64_t>& raw_cp,
+                             CpCustomMeta& cp_meta) {
+  const Logic4 dmin = DomainMinLogic4(width, is_signed);
+  const Logic4 dmax = DomainMaxLogic4(width, is_signed);
+  const std::vector<Logic4Interval> parts =
+      SplitLogic4RangeIntoBins(dmin, dmax, width, is_signed, max_bins);
+  for (const Logic4Interval& p : parts) {
+    const std::vector<Logic4Interval> kept =
+        SubtractLogic4Intervals(p, norm_excl, width, is_signed);
+    if (kept.empty()) {
+      continue;
     }
-    const size_t val_tag = msg.find("on value [");
-    if (val_tag != std::string_view::npos) {
-      const size_t vstart = val_tag + 10;
-      const size_t vend = msg.find(']', vstart);
-      if (vend != std::string_view::npos && vend > vstart) {
-        const std::string_view vstr = msg.substr(vstart, vend - vstart);
-        int64_t parsed = 0;
-        const auto [ptr, ec] = std::from_chars(vstr.data(), vstr.data() + vstr.size(), parsed);
-        if (ec == std::errc{}) {
-          value = parsed;
-        }
-      }
+    std::vector<ir::BinRangeIR> kept_ranges;
+    kept_ranges.reserve(kept.size());
+    for (const Logic4Interval& k : kept) {
+      kept_ranges.push_back(MakeLogic4BinRange(k.first, k.second, is_signed));
     }
-  } catch (...) {
-    // Keep fallback defaults on allocation error.
-    (void)msg;
-  }
-}
-
-void SvppFc4scCollector::ApplyCoverpointOptions(fc4sc::coverpoint<int64_t>& cp,
-                                                const ir::CoverageOptionsIR& opt,
-                                                const ir::CoverageOptionsIR& topt) {
-  if (opt.weight.has_value()) {
-    cp.option().weight = *opt.weight;
-  }
-  if (opt.goal.has_value()) {
-    cp.option().goal = *opt.goal;
-  }
-  if (opt.at_least.has_value()) {
-    cp.option().at_least = *opt.at_least;
-  }
-  if (opt.auto_bin_max.has_value()) {
-    cp.option().auto_bin_max = *opt.auto_bin_max;
-  }
-  if (opt.comment.has_value()) {
-    cp.option().comment = *opt.comment;
-  }
-  if (topt.weight.has_value()) {
-    cp.get_data()->own_type_option.weight = *topt.weight;
-  }
-  if (topt.goal.has_value()) {
-    cp.get_data()->own_type_option.goal = *topt.goal;
-  }
-  if (topt.comment.has_value()) {
-    cp.get_data()->own_type_option.comment = *topt.comment;
+    const std::string bname = FormatWideAutoBinName(p.first, p.second, width, is_signed);
+    fc4sc::bin<int64_t>(bname, ResolveRanges(kept_ranges, dom_lo, dom_hi)).add_to_cvp(raw_cp);
+    cp_meta.regular_spec_idx.push_back(auto_spec_idx);
+    cp_meta.regular_wildcards.push_back(WildcardBinMeta{
+        .has_real_intervals = true,
+        .is_wildcard = false,
+        .patterns = {},
+        .logic_ranges = std::move(kept_ranges),
+    });
   }
 }
 
-void SvppFc4scCollector::ApplyCrossOptions(fc4sc::cross_base& crs, const ir::CoverageOptionsIR& opt,
-                                           const ir::CoverageOptionsIR& topt) {
-  if (opt.weight.has_value()) {
-    crs.option().weight = *opt.weight;
-  }
-  if (opt.goal.has_value()) {
-    crs.option().goal = *opt.goal;
-  }
-  if (opt.at_least.has_value()) {
-    crs.option().at_least = *opt.at_least;
-  }
-  if (opt.cross_num_print_missing.has_value()) {
-    crs.option().cross_num_print_missing = *opt.cross_num_print_missing;
-  }
-  if (opt.comment.has_value()) {
-    crs.option().comment = *opt.comment;
-  }
-  if (topt.weight.has_value()) {
-    crs.get_data()->own_type_option.weight = *topt.weight;
-  }
-  if (topt.goal.has_value()) {
-    crs.get_data()->own_type_option.goal = *topt.goal;
-  }
-  if (topt.comment.has_value()) {
-    crs.get_data()->own_type_option.comment = *topt.comment;
-  }
-}
-
-void SvppFc4scCollector::ApplyCovergroupOptions(fc4sc::dynamic_covergroup& cg,
-                                                const ir::CoverageOptionsIR& opt,
-                                                const ir::CoverageOptionsIR& topt) {
-  if (opt.weight.has_value()) {
-    cg.option().weight = *opt.weight;
-  }
-  if (opt.goal.has_value()) {
-    cg.option().goal = *opt.goal;
-  }
-  if (opt.at_least.has_value()) {
-    cg.option().at_least = *opt.at_least;
-  }
-  if (opt.auto_bin_max.has_value()) {
-    cg.option().auto_bin_max = *opt.auto_bin_max;
-  }
-  if (opt.per_instance.has_value()) {
-    cg.option().per_instance = *opt.per_instance;
-    cg.option().get_inst_coverage = *opt.per_instance;
-  }
-  if (opt.cross_num_print_missing.has_value()) {
-    cg.option().cross_num_print_missing = *opt.cross_num_print_missing;
-  }
-  if (opt.comment.has_value()) {
-    cg.option().comment = *opt.comment;
-  }
-  if (topt.weight.has_value()) {
-    cg.type_option().weight = *topt.weight;
-  }
-  if (topt.goal.has_value()) {
-    cg.type_option().goal = *topt.goal;
-  }
-  if (topt.merge_instances.has_value()) {
-    cg.type_option().merge_instances = *topt.merge_instances;
-  }
-  if (topt.comment.has_value()) {
-    cg.type_option().comment = *topt.comment;
-  }
-  for (auto* cvp_base : cg.cvps) {
-    if (auto* d = cvp_base->get_data()) {
-      d->sync_options_from_parent();
-    }
-  }
-}
+}  // namespace
 
 Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
   if (types_.find(cg.name) != types_.end()) {
@@ -473,7 +262,9 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
     CpCustomMeta cp_meta;
     cp_meta.width = cp.width == 0U ? 32U : cp.width;
     cp_meta.is_signed = cp.is_signed;
-    if (cp_meta.width > 64U) {
+    // Route wide (>64b) and unsigned >=64b coverpoints through the `Logic4` path so
+    // unsigned values >= 2^63 never wrap negative when cast to signed `int64_t`.
+    if (cp_meta.width > 64U || (!cp_meta.is_signed && cp_meta.width >= 64U)) {
       cp_meta.is_wide_or_4state = true;
     }
     for (const ir::BinSpecIR& b : cp.bins) {
@@ -494,15 +285,26 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
     auto track_added = [&](std::vector<size_t>& idx_vec, std::vector<WildcardBinMeta>* wc_vec,
                            size_t before, size_t after, size_t spec_idx, bool has_real_ivs,
                            const std::vector<ir::WildcardPatternIR>& wcs,
-                           const std::vector<ir::BinRangeIR>& l_ranges, bool is_wc) {
+                           const std::vector<ir::BinRangeIR>& l_ranges, bool is_wc,
+                           const std::vector<std::vector<ir::BinRangeIR>>* per_bin_ranges =
+                               nullptr) {
       for (size_t k = before; k < after; ++k) {
         idx_vec.push_back(spec_idx);
         if (wc_vec != nullptr) {
+          std::vector<ir::BinRangeIR> bin_logic_ranges;
+          if (cp_meta.is_wide_or_4state) {
+            const size_t rel = k - before;
+            if (per_bin_ranges != nullptr && rel < per_bin_ranges->size()) {
+              bin_logic_ranges = (*per_bin_ranges)[rel];
+            } else {
+              bin_logic_ranges = l_ranges;
+            }
+          }
           wc_vec->push_back(WildcardBinMeta{
               .has_real_intervals = has_real_ivs,
               .is_wildcard = is_wc,
               .patterns = wcs,
-              .logic_ranges = cp_meta.is_wide_or_4state ? l_ranges : std::vector<ir::BinRangeIR>{},
+              .logic_ranges = std::move(bin_logic_ranges),
           });
         }
       }
@@ -510,6 +312,29 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
 
     // Pass 1: ignore & illegal value/transition bins first, collecting excluded intervals.
     std::vector<Interval64> excl_intervals;
+    std::vector<Logic4Interval> excl_logic_intervals;
+    auto collect_wide_excl = [&](const std::vector<ir::BinRangeIR>& ranges) {
+      if (!cp_meta.is_wide_or_4state) {
+        return;
+      }
+      for (const ir::BinRangeIR& r : ranges) {
+        Logic4 lo = r.is_open_low
+                        ? DomainMinLogic4(cp_meta.width, cp_meta.is_signed)
+                        : ResolveBoundLogic4(r.low_logic, r.low, cp_meta.width, cp_meta.is_signed);
+        Logic4 hi = r.is_open_high
+                        ? DomainMaxLogic4(cp_meta.width, cp_meta.is_signed)
+                        : (r.is_range ? ResolveBoundLogic4(r.high_logic, r.high, cp_meta.width,
+                                                           cp_meta.is_signed)
+                                      : lo);
+        if (!lo.IsKnown() || !hi.IsKnown()) {
+          continue;
+        }
+        if (CompareKnownLogic4(lo, hi, cp_meta.is_signed) > 0) {
+          std::swap(lo, hi);
+        }
+        excl_logic_intervals.emplace_back(std::move(lo), std::move(hi));
+      }
+    };
     bool has_regular_bin = false;
     for (size_t bi = 0; bi < cp.bins.size(); ++bi) {
       const ir::BinSpecIR& b = cp.bins[bi];
@@ -522,6 +347,7 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
       if (b.kind == ir::BinKind::kIgnore) {
         const auto ivs = ResolveRanges(b.ranges, dom_lo, dom_hi);
         excl_intervals.insert(excl_intervals.end(), ivs.begin(), ivs.end());
+        collect_wide_excl(b.ranges);
         const size_t before = raw_cpd != nullptr ? raw_cpd->ignore_bins_data.size() : 0u;
         if (!ivs.empty()) {
           fc4sc::ignore_bin<int64_t>(b.name, ivs).add_to_cvp(*raw_cp);
@@ -534,6 +360,7 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
       } else if (b.kind == ir::BinKind::kIllegal) {
         const auto ivs = ResolveRanges(b.ranges, dom_lo, dom_hi);
         excl_intervals.insert(excl_intervals.end(), ivs.begin(), ivs.end());
+        collect_wide_excl(b.ranges);
         const size_t before = raw_cpd != nullptr ? raw_cpd->illegal_bins_data.size() : 0u;
         if (!ivs.empty()) {
           fc4sc::illegal_bin<int64_t>(b.name, ivs).add_to_cvp(*raw_cp);
@@ -582,6 +409,8 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
       for (size_t bi = 0; bi < cp.bins.size(); ++bi) {
         const ir::BinSpecIR& b = cp.bins[bi];
         const size_t before = raw_cpd != nullptr ? raw_cpd->bins_data.size() : 0u;
+        std::vector<std::vector<ir::BinRangeIR>> per_bin_logic_ranges;
+        bool use_per_bin_ranges = false;
         switch (b.kind) {
           case ir::BinKind::kExplicit: {
             const auto ivs = ResolveRanges(b.ranges, dom_lo, dom_hi);
@@ -593,6 +422,12 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
             break;
           }
           case ir::BinKind::kArray: {
+            if (cp_meta.is_wide_or_4state) {
+              per_bin_logic_ranges = AddWideOr4StateArrayBins(b, cp_meta.width, cp_meta.is_signed,
+                                                              dom_lo, dom_hi, *raw_cp);
+              use_per_bin_ranges = true;
+              break;
+            }
             const auto ivs = ResolveRanges(b.ranges, dom_lo, dom_hi);
             // IEEE 1800 §19.5.1: `bins b[] = { ... }` creates one bin per value.
             uint64_t total_vals = 0;
@@ -624,6 +459,12 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
             break;
           }
           case ir::BinKind::kFixedArray: {
+            if (cp_meta.is_wide_or_4state) {
+              per_bin_logic_ranges = AddWideOr4StateFixedArrayBins(
+                  b, cp_meta.width, cp_meta.is_signed, dom_lo, dom_hi, *raw_cp);
+              use_per_bin_ranges = true;
+              break;
+            }
             const auto ivs = NormalizeIntervals(ResolveRanges(b.ranges, dom_lo, dom_hi));
             const uint32_t n_bins = std::max<uint32_t>(1U, b.fixed_count);
             if (ivs.size() == 1U) {
@@ -696,22 +537,30 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
         }
         const size_t after = raw_cpd != nullptr ? raw_cpd->bins_data.size() : 0u;
         track_added(cp_meta.regular_spec_idx, &cp_meta.regular_wildcards, before, after, bi,
-                    !b.ranges.empty(), b.wildcard_patterns, b.ranges, b.is_wildcard);
+                    !b.ranges.empty(), b.wildcard_patterns, b.ranges, b.is_wildcard,
+                    use_per_bin_ranges ? &per_bin_logic_ranges : nullptr);
       }
     } else {
       // IEEE 1800-2023 §19.5.1 automatic bins over the coverpoint's exact bit-width domain.
       const uint32_t max_bins =
           cp.options.auto_bin_max.value_or(cg.options.auto_bin_max.value_or(64U));
-      const std::vector<Interval64> parts = SplitDomainIntoAutoBins(dom_lo, dom_hi, max_bins);
-      for (const Interval64& p : parts) {
-        const std::vector<Interval64> kept = SubtractIntervals(p, norm_excl);
-        if (kept.empty()) {
-          continue;
+      if (cp_meta.is_wide_or_4state) {
+        const auto norm_wide_excl = NormalizeLogic4Intervals(std::move(excl_logic_intervals),
+                                                             cp_meta.width, cp_meta.is_signed);
+        AddWideOr4StateAutoBins(cp_meta.width, cp_meta.is_signed, max_bins, norm_wide_excl,
+                                cp.bins.size(), dom_lo, dom_hi, *raw_cp, cp_meta);
+      } else {
+        const std::vector<Interval64> parts = SplitDomainIntoAutoBins(dom_lo, dom_hi, max_bins);
+        for (const Interval64& p : parts) {
+          const std::vector<Interval64> kept = SubtractIntervals(p, norm_excl);
+          if (kept.empty()) {
+            continue;
+          }
+          const std::string bname = p.first == p.second
+                                        ? fmt::format("auto[{}]", p.first)
+                                        : fmt::format("auto[{}:{}]", p.first, p.second);
+          fc4sc::bin<int64_t>(bname, kept).add_to_cvp(*raw_cp);
         }
-        const std::string bname = p.first == p.second
-                                      ? fmt::format("auto[{}]", p.first)
-                                      : fmt::format("auto[{}:{}]", p.first, p.second);
-        fc4sc::bin<int64_t>(bname, kept).add_to_cvp(*raw_cp);
       }
     }
 

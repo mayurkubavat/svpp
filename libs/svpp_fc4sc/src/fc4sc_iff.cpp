@@ -1,5 +1,29 @@
+// =============================================================================
+// svpp_fc4sc/src/fc4sc_iff.cpp — Custom Per-Bin `iff`, Wildcard & Wide Sampling
+// =============================================================================
+//
+// HOW THIS MODULE WORKS
+// ---------------------
+// Handles covergroup sampling whenever native FC4SC `coverpoint<int64_t>::sample()`
+// is insufficient:
+//   - Per-bin `iff` guards on coverpoint bins and user cross bins, or
+//     cross-level `iff` guards (IEEE 1800-2023 §19.5 / §19.6).
+//   - Sparse `wildcard bins` bitmask predicates `(sample & mask) == (value & mask)`
+//     (evaluated BEFORE `logic_ranges` so mixed wildcard + wide/4-state bins
+//     honor both bitmask patterns and exact ranges).
+//   - Wide (`width > 64`), unsigned 64-bit (`width >= 64` unsigned, preventing
+//     values >= 2^63 from wrapping negative in `int64_t`), and explicit 4-state
+//     X/Z (`===`) bins via `Logic4` comparisons.
+//   - Transition bins (`=>`, `[*m:n]`, `[->m:n]`, `[=m:n]`) with per-bin `iff`.
+// =============================================================================
+
+/// @file fc4sc_iff.cpp
+/// @brief Custom sampling path for per-bin/cross `iff` guards, sparse wildcard
+///        bitmasks, transition bins, and arbitrary-width / 4-state coverpoints.
+
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "fc4sc_internal.hpp"
@@ -15,27 +39,6 @@ bool BinIffPasses(size_t spec_idx, const std::vector<uint8_t>& bin_iffs) noexcep
   return bin_iffs[spec_idx] != 0u;
 }
 
-int CompareKnownLogic4(const Logic4& a, const Logic4& b, bool is_signed) noexcept {
-  const uint32_t w = std::max(a.Width(), b.Width());
-  const Logic4 sa = a.Resize(w, is_signed);
-  const Logic4 sb = b.Resize(w, is_signed);
-  if (is_signed && w > 0u) {
-    const bool neg_a = sa.Bit(w - 1u) == Bit4::kOne;
-    const bool neg_b = sb.Bit(w - 1u) == Bit4::kOne;
-    if (neg_a != neg_b) {
-      return neg_a ? -1 : 1;
-    }
-  }
-  for (uint32_t bit = w; bit-- > 0u;) {
-    const bool ba = sa.Bit(bit) == Bit4::kOne;
-    const bool bb = sb.Bit(bit) == Bit4::kOne;
-    if (ba != bb) {
-      return ba ? 1 : -1;
-    }
-  }
-  return 0;
-}
-
 bool ExactCaseEqLogic4(const Logic4& a, const Logic4& b, uint32_t width, bool is_signed) noexcept {
   const Logic4 sa = a.Resize(width, is_signed);
   const Logic4 sb = b.Resize(width, is_signed);
@@ -47,26 +50,34 @@ bool ExactCaseEqLogic4(const Logic4& a, const Logic4& b, uint32_t width, bool is
   return true;
 }
 
-Logic4 ResolveBoundLogic4(const std::optional<Logic4>& exact, int64_t fallback, uint32_t width,
-                          bool is_signed) noexcept {
-  if (exact.has_value()) {
-    return exact->Resize(width, is_signed);
-  }
-  if (is_signed) {
-    return Logic4::FromI64(width, fallback, true);
-  }
-  return Logic4::FromU64(width, static_cast<uint64_t>(fallback), false);
-}
-
+/// Evaluates whether a sample hits `bd`, checking sparse wildcard bitmasks
+/// BEFORE `logic_ranges` so mixed wildcard + wide/unsigned-64/4-state bins work
+/// without `logic_ranges` short-circuiting the bitmask check.
 bool MatchAndHitBin(fc4sc::bin_base_data_model* bd, int64_t val, const WildcardBinMeta& wc_meta,
                     const CpCustomMeta& cp_meta, const Logic4* raw_val, bool has_xz) {
   if (bd == nullptr || bd->is_transition_bin()) {
     return false;
   }
-  if (cp_meta.is_wide_or_4state && raw_val != nullptr && !wc_meta.logic_ranges.empty()) {
-    if (has_xz && wc_meta.is_wildcard) {
+  if (has_xz && wc_meta.is_wildcard) {
+    return false;
+  }
+  if (!has_xz && !wc_meta.patterns.empty()) {
+    const uint64_t uv = (raw_val != nullptr) ? raw_val->ToU64().value_or(static_cast<uint64_t>(val))
+                                             : static_cast<uint64_t>(val);
+    for (const ir::WildcardPatternIR& wp : wc_meta.patterns) {
+      if ((uv & wp.mask) == (wp.value & wp.mask)) {
+        auto& hits = bd->get_interval_hits();
+        if (!hits.empty()) {
+          hits[0]++;
+        }
+        return true;
+      }
+    }
+    if (!wc_meta.has_real_intervals) {
       return false;
     }
+  }
+  if (cp_meta.is_wide_or_4state && raw_val != nullptr && !wc_meta.logic_ranges.empty()) {
     const Logic4 sample = raw_val->Resize(cp_meta.width, cp_meta.is_signed);
     for (size_t j = 0; j < wc_meta.logic_ranges.size(); ++j) {
       const ir::BinRangeIR& r = wc_meta.logic_ranges[j];
@@ -112,21 +123,6 @@ bool MatchAndHitBin(fc4sc::bin_base_data_model* bd, int64_t val, const WildcardB
   if (has_xz) {
     return false;
   }
-  if (!wc_meta.patterns.empty()) {
-    const auto uv = static_cast<uint64_t>(val);
-    for (const ir::WildcardPatternIR& wp : wc_meta.patterns) {
-      if ((uv & wp.mask) == (wp.value & wp.mask)) {
-        auto& hits = bd->get_interval_hits();
-        if (!hits.empty()) {
-          hits[0]++;
-        }
-        return true;
-      }
-    }
-    if (!wc_meta.has_real_intervals) {
-      return false;
-    }
-  }
   auto* typed = dynamic_cast<fc4sc::bin_data_model<int64_t>*>(bd);
   if (typed == nullptr) {
     return false;
@@ -142,6 +138,8 @@ bool MatchAndHitBin(fc4sc::bin_base_data_model* bd, int64_t val, const WildcardB
   return false;
 }
 
+/// Steps all transition bins (ignore, illegal, regular, default sequence) on `cp`
+/// while enforcing per-bin `iff` guards.
 void SampleCoverpointTransitionsCustom(
     fc4sc::coverpoint<int64_t>& cp, fc4sc::coverpoint_base_data_model& cpd,
     const CpCustomMeta& meta, int64_t val, bool val_ignored, const std::vector<uint8_t>& bin_iffs,
@@ -299,29 +297,8 @@ void SampleCoverpointTransitionsCustom(
   cp.restore_trans_state(ts);
 }
 
-void RecordIllegalException(const fc4sc::illegal_bin_sample_exception& e,
-                            const std::string& type_name, const std::string& inst_name,
-                            SourceLoc loc, uint64_t sim_time,
-                            const std::unordered_map<std::string, size_t>& cp_index,
-                            const std::deque<int64_t>& staged_vals,
-                            std::vector<sim::IllegalBinHit>& hits,
-                            std::vector<sim::IllegalBinHit>& recorded_illegal_hits) {
-  sim::IllegalBinHit hit;
-  hit.time = sim_time;
-  hit.covergroup = type_name;
-  hit.instance = inst_name;
-  hit.coverpoint = e.get_cvp_name();
-  hit.bin_name = e.get_bin_name().empty() ? "illegal" : e.get_bin_name();
-  hit.loc = loc;
-  const auto idx_it = cp_index.find(hit.coverpoint);
-  if (idx_it != cp_index.end() && idx_it->second < staged_vals.size()) {
-    hit.value = staged_vals[idx_it->second];
-  }
-  ParseIllegalExceptionMessage(e.what(), hit.bin_name, hit.value);
-  hits.push_back(hit);
-  recorded_illegal_hits.push_back(std::move(hit));
-}
-
+/// Samples a single coverpoint in IEEE 1800-2023 §19.5 priority order:
+/// ignore -> illegal -> transition -> regular -> default.
 void SampleCoverpointCustom(fc4sc::coverpoint<int64_t>& cp, const CpCustomMeta& meta, int64_t val,
                             const Logic4* raw_val, bool has_xz, bool cp_iff_pass,
                             const std::vector<uint8_t>& bin_iffs, const std::string& type_name,
@@ -424,15 +401,24 @@ void SampleCoverpointCustom(fc4sc::coverpoint<int64_t>& cp, const CpCustomMeta& 
         if (auto* def =
                 dynamic_cast<fc4sc::default_bin_data_model<int64_t>*>(cpd->default_bins_data[i])) {
           if (!def->sequence) {
-            for (size_t j = 0; j < def->intervals.size(); ++j) {
-              if (val >= def->intervals[j].first && val <= def->intervals[j].second) {
-                if (j < def->interval_hits.size()) {
-                  def->interval_hits[j]++;
+            if (meta.is_wide_or_4state) {
+              if (!def->interval_hits.empty()) {
+                def->interval_hits[0]++;
+              }
+              if (def->array) {
+                def->value_hits[val]++;
+              }
+            } else {
+              for (size_t j = 0; j < def->intervals.size(); ++j) {
+                if (val >= def->intervals[j].first && val <= def->intervals[j].second) {
+                  if (j < def->interval_hits.size()) {
+                    def->interval_hits[j]++;
+                  }
+                  if (def->array) {
+                    def->value_hits[val]++;
+                  }
+                  break;
                 }
-                if (def->array) {
-                  def->value_hits[val]++;
-                }
-                break;
               }
             }
           }
@@ -471,23 +457,35 @@ void SvppFc4scCollector::SampleCovergroupCustom(
   const TypeState* ts = inst.type_state;
   for (auto* cvp_base : inst.cg->cvps) {
     if (auto* cp = dynamic_cast<fc4sc::coverpoint<int64_t>*>(cvp_base)) {
+      // Guard against missing coverpoint index: never silently fall back to index 0.
       const auto idx_it = inst.cp_index.find(cp->name());
-      const size_t cp_idx = (idx_it != inst.cp_index.end()) ? idx_it->second : 0u;
       const bool has_custom =
-          (ts != nullptr && cp_idx < ts->cp_custom.size() && ts->cp_custom[cp_idx].NeedsCustom());
+          (idx_it != inst.cp_index.end() && ts != nullptr &&
+           idx_it->second < ts->cp_custom.size() && ts->cp_custom[idx_it->second].NeedsCustom());
       if (has_custom) {
+        const size_t cp_idx = idx_it->second;
+        const CpCustomMeta& cp_meta = ts->cp_custom[cp_idx];
         const std::vector<uint8_t> empty_iffs;
         const auto sv_it = cp_sv_map.find(cp->name());
         const sim::SamplePointValue* sv_ptr = (sv_it != cp_sv_map.end()) ? sv_it->second : nullptr;
         const auto& bin_iffs = (sv_ptr != nullptr) ? sv_ptr->bin_iff_pass : empty_iffs;
-        const Logic4* raw_val =
-            (sv_ptr != nullptr && sv_ptr->raw_val.has_value()) ? &*sv_ptr->raw_val : nullptr;
+        std::optional<Logic4> synthesized_raw;
+        const Logic4* raw_val = nullptr;
+        if (sv_ptr != nullptr) {
+          if (sv_ptr->raw_val.has_value()) {
+            raw_val = &*sv_ptr->raw_val;
+          } else if (!sv_ptr->has_xz && cp_meta.is_wide_or_4state) {
+            synthesized_raw = cp_meta.is_signed
+                                  ? Logic4::FromI64(cp_meta.width, sv_ptr->signed_val, true)
+                                  : Logic4::FromU64(cp_meta.width, sv_ptr->unsigned_val, false);
+            raw_val = &*synthesized_raw;
+          }
+        }
         const bool has_xz = (sv_ptr != nullptr) && sv_ptr->has_xz;
         const int64_t val = (cp_idx < inst.staged_vals.size()) ? inst.staged_vals[cp_idx] : 0;
         const bool iff_ok = (cp_idx < inst.staged_iffs.size()) ? inst.staged_iffs[cp_idx] : false;
-        SampleCoverpointCustom(*cp, ts->cp_custom[cp_idx], val, raw_val, has_xz, iff_ok, bin_iffs,
-                               inst.type_name, inst.inst_name, inst.loc, sim_time, hits,
-                               recorded_illegal_hits);
+        SampleCoverpointCustom(*cp, cp_meta, val, raw_val, has_xz, iff_ok, bin_iffs, inst.type_name,
+                               inst.inst_name, inst.loc, sim_time, hits, recorded_illegal_hits);
       } else {
         try {
           cp->sample();

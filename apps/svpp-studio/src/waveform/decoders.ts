@@ -6,13 +6,16 @@
 
 import type { SignalTraceRow, TraceDecoderId, WaveSegment } from "../types";
 
+/** Decoded display label and optional accent color produced by a waveform value decoder. */
 export interface DecodedWaveLabel {
   text: string;
   color?: string;
 }
 
+/** Pure function mapping a single {@link WaveSegment} and bit width to a decoded label. */
 export type SignalDecoderFn = (seg: WaveSegment, width: number) => DecodedWaveLabel | null;
 
+/** Descriptor registered for a built-in or custom value decoder plugin. */
 export interface DecoderDescriptor {
   id: TraceDecoderId;
   label: string;
@@ -20,6 +23,7 @@ export interface DecoderDescriptor {
   decode: SignalDecoderFn;
 }
 
+/** Multi-signal protocol transaction span synthesized from bus handshake signals. */
 export interface ProtocolTransaction {
   t_start: number;
   t_end: number;
@@ -93,6 +97,7 @@ function decodeRv32i(seg: WaveSegment): DecodedWaveLabel | null {
   }
 }
 
+/** Built-in sandbox-safe value decoders selectable in `svWave` context menus. */
 export const BUILTIN_DECODERS: readonly DecoderDescriptor[] = [
   {
     id: "none",
@@ -151,6 +156,7 @@ export const BUILTIN_DECODERS: readonly DecoderDescriptor[] = [
 
 const customDecoders = new Map<string, DecoderDescriptor>();
 
+/** Registers a custom in-process value decoder plugin by ID. */
 export function registerCustomDecoder(
   id: string,
   label: string,
@@ -164,6 +170,7 @@ export function registerCustomDecoder(
   });
 }
 
+/** Decodes a single waveform segment using the requested built-in or custom decoder. */
 export function decodeSegmentWithPlugin(
   decoderId: TraceDecoderId | undefined,
   seg: WaveSegment,

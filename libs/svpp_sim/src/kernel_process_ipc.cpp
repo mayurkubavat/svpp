@@ -10,6 +10,10 @@
 //   - §15.5.4 `wait_order` ordered event tracking
 // =============================================================================
 
+/// @file kernel_process_ipc.cpp
+/// @brief IEEE 1800-2023 §9 & §15 process lifecycle, `fork..join*`, `wait_order`, IPC, and
+/// per-process RNG stability.
+
 #include <fmt/format.h>
 
 #include <algorithm>

@@ -1,12 +1,8 @@
-// =============================================================================
-// timescale_unit.hpp — IEEE 1800-2023 §3.12.1 / §3.14.2 / §22.7 / §22.12 Helpers
-// =============================================================================
-//
-// Collects per-design-element timescales (`timescale`, `timeunit`, `timeprecision`,
-// `resetall` resets), applies `` `line `` virtual file/line overrides to `__FILE__`
-// and `__LINE__`, and orchestrates `-mfcu` vs. `-sfcu` compilation-unit isolation.
-// =============================================================================
-
+/**
+ * @file timescale_unit.hpp
+ * @brief Internal declarations for per-element timescale collection, `` `line `` overrides, and
+ * `-mfcu`/`-sfcu` orchestration.
+ */
 #pragma once
 
 #include <cstdint>

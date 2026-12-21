@@ -1,3 +1,8 @@
+/**
+ * @file lower_rnm.cpp
+ * @brief IEEE 1800-2023 §6.6.7 user-defined `nettype` resolution function binding and real-number
+ * modeling (RNM) sysfuncs.
+ */
 #include <fmt/format.h>
 
 #include "lower_internal.hpp"

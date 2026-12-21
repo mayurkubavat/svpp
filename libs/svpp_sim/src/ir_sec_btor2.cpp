@@ -2,6 +2,10 @@
 // svpp_sim/src/ir_sec_btor2.cpp — Btor2 SEC Miter & InFormal Validation Gate
 // =============================================================================
 
+/// @file ir_sec_btor2.cpp
+/// @brief Btor2 sequential equivalence miter emitter for translation validation of native RTL
+/// kernels.
+
 #include <fmt/format.h>
 
 #include <algorithm>

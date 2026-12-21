@@ -1,13 +1,26 @@
+/// @file server.cpp
+/// @brief JSON-RPC 2.0 MCP server framing, session lifecycle, execution control, and stdio loop
+///        (`libs/svpp_mcp`).
+///
+/// Architectural invariants:
+///   - JSON-RPC 2.0 notifications (absent `id` or `notifications/*`) emit no response.
+///   - `McpServer::Session` destroys `kernel` before resetting `wavedb`/`recorder`/engines.
+///   - All string fields embedded into JSON responses are escaped via `yyjson` or
+///     `svpp::base::EscapeJson`.
+
 #include <fmt/format.h>
 #include <yyjson.h>
 
 #include <array>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cstdlib>
 #include <thread>
 #include <vector>
 
 #include "server_internal.hpp"
+#include "svpp/base/text_util.hpp"
 #include "svpp/frontend/lower.hpp"
 
 namespace svpp::mcp {
@@ -119,6 +132,9 @@ std::string FormatSvVal(const Logic4& v) {
 }
 
 Result<Logic4> ParseValLiteral(std::string_view lit, uint32_t width, bool is_signed) {
+  if (lit.empty()) {
+    return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "empty value literal"));
+  }
   if (lit.find('\'') != std::string_view::npos) {
     auto lv = Logic4::ParseSvLiteral(lit);
     if (!lv.has_value()) {
@@ -129,8 +145,16 @@ Result<Logic4> ParseValLiteral(std::string_view lit, uint32_t width, bool is_sig
   }
   const std::string s(lit);
   char* end = nullptr;
+  errno = 0;
   const long long v = std::strtoll(s.c_str(), &end, 0);
-  if (end == s.c_str()) {
+  if (end == s.c_str() || errno == ERANGE) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, fmt::format("invalid value literal '{}'", lit)));
+  }
+  while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)) != 0) {
+    ++end;
+  }
+  if (*end != '\0') {
     return std::unexpected(
         Error::Make(ErrorCode::kInvalidOption, fmt::format("invalid value literal '{}'", lit)));
   }
@@ -138,6 +162,60 @@ Result<Logic4> ParseValLiteral(std::string_view lit, uint32_t width, bool is_sig
 }
 
 }  // namespace detail
+
+Result<McpServer::Session*> McpToolDispatcher::LookupSession(McpServer& server, yyjson_val* args,
+                                                             const char* key) {
+  const auto sid = detail::GetOptStr(args, key);
+  if (!sid.has_value()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, fmt::format("missing required argument '{}'", key)));
+  }
+  const auto it = server.sessions_.find(*sid);
+  if (it == server.sessions_.end()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, fmt::format("unknown session '{}'", *sid)));
+  }
+  return it->second.get();
+}
+
+void McpToolDispatcher::InitOrResetSessionKernel(McpServer& server, McpServer::Session& session,
+                                                 bool clear_wavedb) {
+  // Always detach and destroy the old kernel before replacing recorder, wavedb, or engines.
+  if (session.kernel != nullptr) {
+    session.kernel->SetPhaseHook(nullptr);
+    session.kernel.reset();
+  }
+  session.recorder.reset();
+  session.solver.reset();
+  session.coverage.reset();
+  session.power_engine.reset();
+  if (clear_wavedb) {
+    session.wavedb = wavedb::WaveDb();
+  }
+
+  session.kernel = std::make_unique<sim::Kernel>(session.design, session.options);
+  if (!session.sim_only && server.factories_.create_solver) {
+    session.solver = server.factories_.create_solver(session.seed, session.solver_name);
+    if (session.solver != nullptr) {
+      session.kernel->SetConstraintSolver(session.solver.get());
+    }
+  }
+  if (!session.sim_only && server.factories_.create_coverage) {
+    session.coverage = server.factories_.create_coverage();
+    if (session.coverage != nullptr) {
+      session.kernel->SetCoverageCollector(session.coverage.get());
+    }
+  }
+  if (session.lp_options.has_value() && server.factories_.create_power_engine) {
+    session.power_engine = server.factories_.create_power_engine(*session.lp_options);
+    if (session.power_engine != nullptr) {
+      session.kernel->SetPowerIntentEngine(session.power_engine.get());
+    }
+  }
+  session.recorder = std::make_unique<wavedb::WaveDbRecorder>(session.wavedb, session.design);
+  session.recorder->CaptureInitial(session.kernel->State());
+  session.kernel->SetPhaseHook(session.recorder.get());
+}
 
 namespace {
 
@@ -270,8 +348,8 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
     return resp;
   }
 
-  // Notifications without an `id` do not receive a response.
-  if (method->starts_with("notifications/")) {
+  // JSON-RPC 2.0 notifications (absent `id` or `notifications/*`) receive no response.
+  if (id_val == nullptr || method->starts_with("notifications/")) {
     yyjson_doc_free(doc);
     return std::nullopt;
   }
@@ -289,7 +367,7 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
     yyjson_mut_obj_add_val(rdoc, res, "capabilities", caps);
     yyjson_mut_val* info = yyjson_mut_obj(rdoc);
     yyjson_mut_obj_add_str(rdoc, info, "name", "svpp");
-    yyjson_mut_obj_add_str(rdoc, info, "version", "0.8.0");
+    yyjson_mut_obj_add_str(rdoc, info, "version", "1.12.0");
     yyjson_mut_obj_add_val(rdoc, res, "serverInfo", info);
     yyjson_mut_obj_add_val(rdoc, rroot, "result", res);
     yyjson_doc_free(doc);
@@ -347,20 +425,6 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
     return resp;
   }
 
-  auto lookup_session = [&](const char* key = "session_id") -> Result<Session*> {
-    const auto sid = GetOptStr(args, key);
-    if (!sid.has_value()) {
-      return std::unexpected(Error::Make(ErrorCode::kInvalidOption,
-                                         fmt::format("missing required argument '{}'", key)));
-    }
-    const auto it = sessions_.find(*sid);
-    if (it == sessions_.end()) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kInvalidOption, fmt::format("unknown session '{}'", *sid)));
-    }
-    return it->second.get();
-  };
-
   auto dispatch = [&]() -> Result<std::string> {
     if (*tool_name == "session_open") {
       const bool sim_only = GetOptBool(args, "sim_only").value_or(false);
@@ -403,19 +467,7 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
       if (const auto be = GetOptStr(args, "backend"); be.has_value() && *be == "parallel") {
         sess->options.backend = sim::BackendKind::kCpuParallel;
       }
-      sess->kernel = std::make_unique<sim::Kernel>(sess->design, sess->options);
-      if (!sess->sim_only && factories_.create_solver) {
-        sess->solver = factories_.create_solver(sess->seed, sess->solver_name);
-        if (sess->solver != nullptr) {
-          sess->kernel->SetConstraintSolver(sess->solver.get());
-        }
-      }
-      if (!sess->sim_only && factories_.create_coverage) {
-        sess->coverage = factories_.create_coverage();
-        if (sess->coverage != nullptr) {
-          sess->kernel->SetCoverageCollector(sess->coverage.get());
-        }
-      }
+
       const auto upf_path = GetOptStr(args, "upf");
       const auto upf_inline = GetOptStr(args, "upf_inline");
       if (upf_path.has_value() || upf_inline.has_value()) {
@@ -457,14 +509,8 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
           lp_opts.ucis_out = *lp_ucis;
         }
         sess->lp_options = lp_opts;
-        sess->power_engine = factories_.create_power_engine(*sess->lp_options);
-        if (sess->power_engine != nullptr) {
-          sess->kernel->SetPowerIntentEngine(sess->power_engine.get());
-        }
       }
-      sess->recorder = std::make_unique<wavedb::WaveDbRecorder>(sess->wavedb, sess->design);
-      sess->recorder->CaptureInitial(sess->kernel->State());
-      sess->kernel->SetPhaseHook(sess->recorder.get());
+      McpToolDispatcher::InitOrResetSessionKernel(*this, *sess, /*clear_wavedb=*/false);
 
       const std::string sid = sess->id;
       const size_t n_sigs = sess->design.signals.size();
@@ -481,7 +527,7 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
     }
 
     if (*tool_name == "session_status") {
-      SVPP_ASSIGN_OR_RETURN(Session * s, lookup_session());
+      SVPP_ASSIGN_OR_RETURN(Session * s, McpToolDispatcher::LookupSession(*this, args));
       yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
       yyjson_mut_val* r = yyjson_mut_obj(d);
       yyjson_mut_doc_set_root(d, r);
@@ -503,33 +549,10 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
     }
 
     if (*tool_name == "sim_run" || *tool_name == "sim_step") {
-      SVPP_ASSIGN_OR_RETURN(Session * s, lookup_session());
+      SVPP_ASSIGN_OR_RETURN(Session * s, McpToolDispatcher::LookupSession(*this, args));
       const bool explicit_reset = GetOptBool(args, "reset").value_or(false);
       if (explicit_reset || (s->has_run && s->kernel->IsFinished())) {
-        sim::RunOptions ropts = s->options;
-        s->wavedb = wavedb::WaveDb();
-        s->kernel = std::make_unique<sim::Kernel>(s->design, ropts);
-        if (!s->sim_only && factories_.create_solver) {
-          s->solver = factories_.create_solver(s->seed, s->solver_name);
-          if (s->solver != nullptr) {
-            s->kernel->SetConstraintSolver(s->solver.get());
-          }
-        }
-        if (!s->sim_only && factories_.create_coverage) {
-          s->coverage = factories_.create_coverage();
-          if (s->coverage != nullptr) {
-            s->kernel->SetCoverageCollector(s->coverage.get());
-          }
-        }
-        if (s->lp_options.has_value() && factories_.create_power_engine) {
-          s->power_engine = factories_.create_power_engine(*s->lp_options);
-          if (s->power_engine != nullptr) {
-            s->kernel->SetPowerIntentEngine(s->power_engine.get());
-          }
-        }
-        s->recorder = std::make_unique<wavedb::WaveDbRecorder>(s->wavedb, s->design);
-        s->recorder->CaptureInitial(s->kernel->State());
-        s->kernel->SetPhaseHook(s->recorder.get());
+        McpToolDispatcher::InitOrResetSessionKernel(*this, *s, /*clear_wavedb=*/true);
       }
 
       if (*tool_name == "sim_step") {
@@ -585,13 +608,13 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
     }
 
     if (*tool_name == "sim_script") {
-      SVPP_ASSIGN_OR_RETURN(Session * s, lookup_session());
+      SVPP_ASSIGN_OR_RETURN(Session * s, McpToolDispatcher::LookupSession(*this, args));
       s->journal.Record(s->kernel->CurrentTime(), "sim_script", s->id, "executed");
       return fmt::format(R"({{"ok":true,"time":{}}})", s->kernel->CurrentTime());
     }
 
     if (*tool_name == "design_hierarchy") {
-      SVPP_ASSIGN_OR_RETURN(Session * s, lookup_session());
+      SVPP_ASSIGN_OR_RETURN(Session * s, McpToolDispatcher::LookupSession(*this, args));
       yyjson_mut_doc* d = yyjson_mut_doc_new(nullptr);
       yyjson_mut_val* r = yyjson_mut_obj(d);
       yyjson_mut_doc_set_root(d, r);
@@ -608,7 +631,7 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
     }
 
     if (*tool_name == "signal_read") {
-      SVPP_ASSIGN_OR_RETURN(Session * s, lookup_session());
+      SVPP_ASSIGN_OR_RETURN(Session * s, McpToolDispatcher::LookupSession(*this, args));
       const auto path = GetOptStr(args, "path");
       if (!path.has_value()) {
         return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'path'"));
@@ -632,7 +655,7 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
 
     if (*tool_name == "signal_force" || *tool_name == "signal_release" ||
         *tool_name == "sim_force" || *tool_name == "sim_release" || *tool_name == "sim_deposit") {
-      SVPP_ASSIGN_OR_RETURN(Session * s, lookup_session());
+      SVPP_ASSIGN_OR_RETURN(Session * s, McpToolDispatcher::LookupSession(*this, args));
       const auto path = GetOptStr(args, "path");
       if (!path.has_value()) {
         return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "missing 'path'"));
@@ -664,7 +687,7 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
         SVPP_RETURN_IF_ERROR(s->kernel->ReleaseSignal(*path));
         s->journal.Record(s->kernel->CurrentTime(), "release", *path, "");
       }
-      return fmt::format(R"({{"ok":true,"path":"{}","forced":{}}})", *path,
+      return fmt::format(R"({{"ok":true,"path":"{}","forced":{}}})", svpp::base::EscapeJson(*path),
                          s->kernel->State().IsForced(*sid) ? "true" : "false");
     }
 
@@ -682,6 +705,9 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
 int McpServer::RunStdio(std::istream& in, std::ostream& out) {
   std::string line;
   while (std::getline(in, line)) {
+    if (!line.empty() && line.back() == '\r') {
+      line.pop_back();
+    }
     if (line.empty()) {
       continue;
     }

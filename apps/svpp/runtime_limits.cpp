@@ -1,3 +1,7 @@
+/// @file runtime_limits.cpp
+/// @brief Implementation of CLI runtime safety limit parsing and cooperative signal stop handling
+///        (`apps/svpp`).
+
 #include "runtime_limits.hpp"
 
 #include <fmt/format.h>

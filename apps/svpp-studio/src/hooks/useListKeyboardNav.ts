@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useState, type KeyboardEvent, type RefObject } from "react";
 
+/** Configuration options for {@link useListKeyboardNav}. */
 export interface UseListKeyboardNavOptions<T> {
   items: readonly T[];
   onActivate?: (item: T, index: number) => void;
   filterRef?: RefObject<HTMLInputElement | null>;
 }
 
+/** Return value of {@link useListKeyboardNav}. */
 export interface UseListKeyboardNavResult {
   activeIdx: number;
   setActiveIdx: (idx: number) => void;

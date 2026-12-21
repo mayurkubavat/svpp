@@ -1,5 +1,5 @@
 // =============================================================================
-// diagramOverlays.ts — WaveDrom-Inspired Timing Diagram Engine for svWave
+// diagramOverlays.ts — Timing Diagram Overlay Engine for svWave
 // =============================================================================
 // Implements 4 cohesive timing-diagram visualization layers:
 //   1. Auto-Drawn Causal Arrows (`deriveCausalRelations`) from `last_evidence.cone`
@@ -7,10 +7,10 @@
 //   2. Interactive & Promptable Signal-to-Signal Relations (`WaveRelation`):
 //      cubic spline (`~>`), orthogonal elbow (`-|>`), straight (`->`), and
 //      double-ended latency span (`<->`) with centered pill labels (`Δt` + cycles).
-//   3. Reference Clock (`RefClockConfig`): WaveDrom `P`/`N` edge arrowheads
-//      (`▲`/`▼`) + Tock cycle-index ruler (`#0, #1, #2...`) + cycle counting.
+//   3. Reference Clock (`RefClockConfig`): rising/falling edge arrowheads
+//      (`▲`/`▼`) + cycle-index ruler (`#0, #1, #2...`) + cycle counting.
 //   4. Dead-Zone Time Folding (`WaveTimeFold`): piecewise-linear timeline
-//      projection collapsing idle windows into WaveDrom-style `≈` break glyphs.
+//      projection collapsing idle windows into `≈` break glyphs.
 // =============================================================================
 
 import type {
@@ -28,8 +28,10 @@ import type { TimescaleMeta } from "./timescale";
 import { formatDeltaAndFreq } from "./timescale";
 import type { WaveformPalette } from "../themes";
 
+/** Horizontal pixel width reserved for each folded dead-zone gap on the timeline. */
 export const FOLD_GAP_PX = 22;
 
+/** Projected geometry of an active timeline fold clipped to the visible viewport. */
 export interface VisibleTimeFold {
   fold: WaveTimeFold;
   t0: number;
@@ -39,6 +41,7 @@ export interface VisibleTimeFold {
   dt: number;
 }
 
+/** Bidirectional piecewise-linear mapping between simulation time and canvas X pixels. */
 export interface TimelineProjection {
   timeToX: (t: number) => number;
   xToTime: (x: number) => number;
@@ -78,7 +81,7 @@ export function normalizeVisibleFolds(
 }
 
 /**
- * Piecewise-linear timeline projection supporting WaveDrom-style dead-zone folds.
+ * Piecewise-linear timeline projection supporting dead-zone folds.
  * Degrades to exact linear projection when `folds` is empty.
  */
 export function createTimelineProjection(
@@ -221,7 +224,7 @@ export function countClockCyclesBetween(
 }
 
 /**
- * Automatically derives WaveDrom-style causal arrows from `sv++` evidence packets
+ * Automatically derives causal arrows from `sv++` evidence packets
  * (Driver Cone / X-Origin) and Active Downstream Loads (`trace_active_loads`).
  */
 export function deriveCausalRelations(
@@ -346,7 +349,7 @@ export function deriveCausalRelations(
 }
 
 /**
- * Paints WaveDrom-style `P`/`N` edge arrowheads (`▲` / `▼`) directly on the reference clock lane,
+ * Paints rising/falling edge arrowheads (`▲` / `▼`) directly on the reference clock lane,
  * plus the Tock cycle-index labels (`#0, #1, #2...`) inside the ruler band.
  */
 export function paintRefClockOverlay(params: {
@@ -385,7 +388,7 @@ export function paintRefClockOverlay(params: {
 
   ctx.save();
 
-  // 1. WaveDrom Tock cycle-index labels centered inside each clock period in the ruler
+  // 1. Cycle-index labels centered inside each clock period in the ruler
   if (showCycleRuler) {
     ctx.font = '600 9.5px "IBM Plex Mono", ui-monospace, monospace';
     ctx.textAlign = "center";
@@ -407,7 +410,7 @@ export function paintRefClockOverlay(params: {
     }
   }
 
-  // 2. WaveDrom P/N rising/falling edge arrowheads (▲ / ▼) on the reference clock lane
+  // 2. Rising/falling edge arrowheads (▲ / ▼) on the reference clock lane
   if (showArrows && clockDisplayRow) {
     const laneY = clockDisplayRow.y - scrollY;
     if (laneY + clockDisplayRow.height > rulerH && laneY < safeH) {
@@ -448,7 +451,7 @@ export function paintRefClockOverlay(params: {
 }
 
 /**
- * Paints WaveDrom-style vertical wavy break slashes (`≈`) for every visible folded dead-zone.
+ * Paints vertical wavy break slashes (`≈`) for every visible folded dead-zone.
  */
 export function paintTimeFoldsOverlay(params: {
   ctx: CanvasRenderingContext2D;
@@ -470,7 +473,7 @@ export function paintTimeFoldsOverlay(params: {
     ctx.fillStyle = pal.rulerBg;
     ctx.fillRect(vf.x0, rulerH, w, safeH - rulerH);
 
-    // Draw double wavy break lines (WaveDrom `|` break glyph)
+    // Draw double wavy break lines (`≈` break glyph)
     const drawWaveLine = (offsetX: number) => {
       ctx.beginPath();
       const amp = 2.6;
@@ -553,7 +556,7 @@ function formatRelationLabel(
 }
 
 /**
- * Renders all WaveDrom-inspired signal-to-signal relations (auto-causal + manual/MCP)
+ * Renders all signal-to-signal timing relations (auto-causal + manual/MCP)
  * as curved splines (`~>`), orthogonal elbows (`-|>`), straight vectors (`->`), or
  * double-ended latency spans (`<->`) with surface-backed pill labels.
  */

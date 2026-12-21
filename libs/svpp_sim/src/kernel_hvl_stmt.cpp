@@ -1,3 +1,7 @@
+/// @file kernel_hvl_stmt.cpp
+/// @brief Procedural HVL method statement execution (events, semaphores, mailboxes, classes,
+/// covergroups).
+
 #include <algorithm>
 #include <bit>
 #include <cstddef>

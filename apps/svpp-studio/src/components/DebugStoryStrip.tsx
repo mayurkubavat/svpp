@@ -18,6 +18,10 @@ function baseName(p: string | null): string | null {
   return parts[parts.length - 1] || p;
 }
 
+/**
+ * Compact causal narrative strip showing active focus mode, design/assertion status,
+ * selected signal value at C1, active source location, and evidence jump chips.
+ */
 export function DebugStoryStrip({
   workspace,
   focusMode,

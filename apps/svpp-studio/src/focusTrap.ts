@@ -19,10 +19,17 @@ function isVisibleTabbable(el: HTMLElement): boolean {
   return true;
 }
 
-export function getTabbables(container: HTMLElement): HTMLElement[] {
+function getTabbables(container: HTMLElement): HTMLElement[] {
   return [...container.querySelectorAll<HTMLElement>(TABBABLE_SELECTOR)].filter(isVisibleTabbable);
 }
 
+/**
+ * Handles `Tab` / `Shift+Tab` keyboard focus cycling inside an `aria-modal` container.
+ *
+ * @param container - Modal root element bounding focus traversal.
+ * @param e - Keyboard event to inspect and intercept on `Tab`.
+ * @returns `true` if focus was trapped and handled, `false` otherwise.
+ */
 export function trapFocusKeyDown(
   container: HTMLElement | null,
   e: Pick<KeyboardEvent, "key" | "shiftKey" | "preventDefault">,

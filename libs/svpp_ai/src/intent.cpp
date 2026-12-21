@@ -1,3 +1,7 @@
+/// @file intent.cpp
+/// @brief Prompt intent classification and high-level `AiCompanion` evidence-grounded workflows
+///        (`libs/svpp_ai`).
+
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -7,19 +11,11 @@
 #include <string_view>
 
 #include "svpp/ai/ollama.hpp"
+#include "svpp/base/text_util.hpp"
 
 namespace svpp::ai {
 
 namespace {
-
-std::string ToLower(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (char c : s) {
-    out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-  }
-  return out;
-}
 
 std::string TrimPunctAndSpace(std::string_view s) {
   size_t b = 0;
@@ -74,7 +70,7 @@ std::optional<std::string> MatchMentionedSignal(std::string_view lower_q,
   // 1. Prefer exact hierarchical path match (longest first).
   std::optional<std::string> best_full;
   for (const std::string& sig : known_signals) {
-    const std::string low_sig = ToLower(sig);
+    const std::string low_sig = svpp::base::ToLowerAscii(sig);
     if (ContainsWord(lower_q, low_sig)) {
       if (!best_full.has_value() || sig.size() > best_full->size()) {
         best_full = sig;
@@ -97,7 +93,7 @@ std::optional<std::string> MatchMentionedSignal(std::string_view lower_q,
     if (leaf.size() < 2u) {
       continue;
     }
-    const std::string low_leaf = ToLower(leaf);
+    const std::string low_leaf = svpp::base::ToLowerAscii(leaf);
     if (!ContainsWord(lower_q, low_leaf)) {
       continue;
     }
@@ -137,7 +133,7 @@ std::string_view PromptIntentName(PromptIntent intent) noexcept {
 }
 
 IntentClassification ClassifyPromptIntent(std::string_view question, const PromptContext& ctx) {
-  const std::string lower = ToLower(question);
+  const std::string lower = svpp::base::ToLowerAscii(question);
   const std::string trimmed = TrimPunctAndSpace(lower);
 
   // Explicit greetings / small-talk check (only when evidence wasn't forced).

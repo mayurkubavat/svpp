@@ -2,10 +2,11 @@
 // drag-and-drop `.sv`/`.vcd`/`.fst`, 3-column runnable demos, recent sessions,
 // keyboard shortcuts, and optional live loopback AI driver snippet.
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { DemoKey } from "../types";
 import { Logo } from "./Logo";
 
+/** Recent workspace entry persisted in `localStorage` for quick reopening. */
 export interface RecentEntry {
   kind: "file" | "demo";
   label: string;
@@ -74,6 +75,10 @@ const SHORTCUT_ROWS: { label: string; keys: string[] }[] = [
   { label: "Save waveform layout", keys: ["⌘", "S"] },
 ];
 
+/**
+ * Standalone launchpad pane for opening files/demos, browsing recent sessions,
+ * and viewing keyboard shortcuts.
+ */
 export function WelcomePane({
   driverPort,
   inProcessBridge = false,
@@ -95,6 +100,16 @@ export function WelcomePane({
   const [customPath, setCustomPath] = useState("");
   const [copied, setCopied] = useState(false);
   const [recents, setRecents] = useState<RecentEntry[]>(() => loadRecents());
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const driverCmd = driverPort ? `curl -s http://127.0.0.1:${driverPort}/ui/state` : "";
 
@@ -285,7 +300,13 @@ export function WelcomePane({
               onClick={() => {
                 navigator.clipboard?.writeText(driverCmd).then(() => {
                   setCopied(true);
-                  setTimeout(() => setCopied(false), 1600);
+                  if (copyTimerRef.current !== null) {
+                    clearTimeout(copyTimerRef.current);
+                  }
+                  copyTimerRef.current = setTimeout(() => {
+                    copyTimerRef.current = null;
+                    setCopied(false);
+                  }, 1600);
                 }).catch(() => {});
               }}
             >

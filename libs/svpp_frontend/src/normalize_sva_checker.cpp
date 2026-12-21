@@ -1,12 +1,12 @@
-// =============================================================================
-// normalize_sva_checker.cpp — IEEE 1800-2023 §17.3 Procedural `checker` &
-//                             §17.7 `rand` Free Variable Token Normalization
-// =============================================================================
-
+/**
+ * @file normalize_sva_checker.cpp
+ * @brief IEEE 1800-2023 §17.3 procedural `checker` instantiation and loop-context wrapping.
+ */
 #include <fmt/format.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -21,209 +21,6 @@ namespace svpp::frontend::detail::sva_tok {
 using lang::Token;
 using lang::TokenKind;
 
-// =============================================================================
-// Pass 2: IEEE 1800-2023 §17.7 `rand [const]` Free Variables Inside `checker`
-// =============================================================================
-
-void NormalizeCheckerRandVars(std::vector<Token>& toks) {
-  bool has_checker = false;
-  bool has_rand = false;
-  for (const Token& t : toks) {
-    if (IsIdentKw(t, "checker")) {
-      has_checker = true;
-    } else if (t.kind == TokenKind::kKwRand || t.kind == TokenKind::kKwRandc) {
-      has_rand = true;
-    }
-  }
-  if (!has_checker || !has_rand) {
-    return;
-  }
-
-  std::vector<Token> out;
-  out.reserve(toks.size() + 64u);
-
-  for (size_t i = 0; i < toks.size();) {
-    if (!IsIdentKw(toks[i], "checker") || i + 1u >= toks.size() ||
-        toks[i + 1u].kind != TokenKind::kIdent) {
-      out.push_back(toks[i++]);
-      continue;
-    }
-
-    // Find matching `endchecker`
-    size_t end_idx = i + 1u;
-    int depth = 1;
-    while (end_idx < toks.size() && depth > 0) {
-      if (IsIdentKw(toks[end_idx], "checker")) {
-        ++depth;
-      } else if (IsIdentKw(toks[end_idx], "endchecker")) {
-        --depth;
-        if (depth == 0) {
-          break;
-        }
-      }
-      ++end_idx;
-    }
-    if (end_idx >= toks.size()) {
-      out.push_back(toks[i++]);
-      continue;
-    }
-
-    // Find checker clock `@(posedge/negedge clk)` inside body (or port named `clk`/`clock`).
-    std::string clk_name;
-    TokenKind clk_edge = TokenKind::kKwPosedge;
-    for (size_t k = i; k + 3u < end_idx; ++k) {
-      if (toks[k].kind == TokenKind::kAt && toks[k + 1u].kind == TokenKind::kLParen &&
-          (toks[k + 2u].kind == TokenKind::kKwPosedge ||
-           toks[k + 2u].kind == TokenKind::kKwNegedge) &&
-          toks[k + 3u].kind == TokenKind::kIdent) {
-        clk_edge = toks[k + 2u].kind;
-        clk_name = toks[k + 3u].text;
-        break;
-      }
-    }
-
-    struct FreeVar {
-      std::string name;
-      bool is_const = false;
-      SourceLoc loc = SourceLoc::Unknown();
-    };
-    std::vector<FreeVar> free_vars;
-
-    int class_depth = 0;
-    int brace_depth = 0;
-    for (size_t k = i; k < end_idx;) {
-      const Token& ct = toks[k];
-      if (ct.kind == TokenKind::kKwClass) {
-        ++class_depth;
-      } else if (ct.kind == TokenKind::kKwEndclass && class_depth > 0) {
-        --class_depth;
-      } else if (ct.kind == TokenKind::kLBrace) {
-        ++brace_depth;
-      } else if (ct.kind == TokenKind::kRBrace && brace_depth > 0) {
-        --brace_depth;
-      }
-
-      if (class_depth == 0 && brace_depth == 0 &&
-          (ct.kind == TokenKind::kKwRand || ct.kind == TokenKind::kKwRandc)) {
-        const SourceLoc rloc = ct.loc;
-        ++k;  // skip `rand` / `randc`
-        bool is_const = false;
-        if (k < end_idx && toks[k].kind == TokenKind::kKwConst) {
-          is_const = true;
-          ++k;  // strip `const` so `initial` can seed it deterministically
-        }
-        // Emit the variable declaration up to `;` and capture variable names.
-        size_t semi = k;
-        int pd = 0;
-        int bd = 0;
-        while (semi < end_idx) {
-          if (toks[semi].kind == TokenKind::kLParen) {
-            ++pd;
-          } else if (toks[semi].kind == TokenKind::kRParen && pd > 0) {
-            --pd;
-          } else if (toks[semi].kind == TokenKind::kLBracket) {
-            ++bd;
-          } else if (toks[semi].kind == TokenKind::kRBracket && bd > 0) {
-            --bd;
-          } else if (toks[semi].kind == TokenKind::kSemicolon && pd == 0 && bd == 0) {
-            break;
-          }
-          ++semi;
-        }
-        // Extract declared variable identifier(s): last `kIdent` before `,` / `=` / `;` at depth 0.
-        size_t seg_start = k;
-        pd = 0;
-        bd = 0;
-        bool seen_eq = false;
-        std::string last_ident;
-        for (size_t m = k; m <= semi && m < end_idx; ++m) {
-          const TokenKind mk = toks[m].kind;
-          if (mk == TokenKind::kLParen) {
-            ++pd;
-          } else if (mk == TokenKind::kRParen && pd > 0) {
-            --pd;
-          } else if (mk == TokenKind::kLBracket) {
-            ++bd;
-          } else if (mk == TokenKind::kRBracket && bd > 0) {
-            --bd;
-          } else if (pd == 0 && bd == 0) {
-            if (mk == TokenKind::kAssign) {
-              seen_eq = true;
-            } else if (mk == TokenKind::kComma || mk == TokenKind::kSemicolon) {
-              if (!last_ident.empty()) {
-                free_vars.push_back(FreeVar{.name = last_ident, .is_const = is_const, .loc = rloc});
-              }
-              last_ident.clear();
-              seen_eq = false;
-              seg_start = m + 1u;
-            } else if (!seen_eq && mk == TokenKind::kIdent) {
-              last_ident = toks[m].text;
-            }
-          }
-          (void)seg_start;
-        }
-        for (size_t m = k; m <= semi && m < end_idx; ++m) {
-          out.push_back(toks[m]);
-        }
-        k = (semi < end_idx) ? (semi + 1u) : end_idx;
-        continue;
-      }
-      out.push_back(toks[k++]);
-    }
-
-    // Inject deterministic PRNG init + clocked updates for free variables before `endchecker`.
-    if (!free_vars.empty()) {
-      const SourceLoc eloc = toks[end_idx].loc;
-      out.push_back(MakeTok(TokenKind::kKwInitial, "initial", eloc));
-      out.push_back(MakeTok(TokenKind::kKwBegin, "begin", eloc));
-      for (const FreeVar& fv : free_vars) {
-        out.push_back(MakeTok(TokenKind::kIdent, fv.name, fv.loc));
-        out.push_back(MakeTok(TokenKind::kAssign, "=", fv.loc));
-        out.push_back(MakeTok(TokenKind::kSystemIdent, "$urandom", fv.loc));
-        out.push_back(MakeTok(TokenKind::kSemicolon, ";", fv.loc));
-      }
-      out.push_back(MakeTok(TokenKind::kKwEnd, "end", eloc));
-
-      bool any_dynamic = false;
-      for (const FreeVar& fv : free_vars) {
-        if (!fv.is_const) {
-          any_dynamic = true;
-          break;
-        }
-      }
-      if (any_dynamic && !clk_name.empty()) {
-        out.push_back(MakeTok(TokenKind::kKwAlways, "always", eloc));
-        out.push_back(MakeTok(TokenKind::kAt, "@", eloc));
-        out.push_back(MakeTok(TokenKind::kLParen, "(", eloc));
-        out.push_back(
-            MakeTok(clk_edge, clk_edge == TokenKind::kKwNegedge ? "negedge" : "posedge", eloc));
-        out.push_back(MakeTok(TokenKind::kIdent, clk_name, eloc));
-        out.push_back(MakeTok(TokenKind::kRParen, ")", eloc));
-        out.push_back(MakeTok(TokenKind::kKwBegin, "begin", eloc));
-        for (const FreeVar& fv : free_vars) {
-          if (fv.is_const) {
-            continue;
-          }
-          out.push_back(MakeTok(TokenKind::kIdent, fv.name, fv.loc));
-          out.push_back(MakeTok(TokenKind::kLe, "<=", fv.loc));
-          out.push_back(MakeTok(TokenKind::kSystemIdent, "$urandom", fv.loc));
-          out.push_back(MakeTok(TokenKind::kSemicolon, ";", fv.loc));
-        }
-        out.push_back(MakeTok(TokenKind::kKwEnd, "end", eloc));
-      }
-    }
-
-    out.push_back(toks[end_idx]);  // `endchecker`
-    i = end_idx + 1u;
-  }
-
-  toks = std::move(out);
-}
-
-// =============================================================================
-// Pass 3: IEEE 1800-2023 §17.3 Procedural `checker` Instantiation
-// =============================================================================
-
 namespace {
 
 struct CheckerTemplate {
@@ -233,117 +30,6 @@ struct CheckerTemplate {
   std::vector<Token> body;
 };
 
-std::vector<Token> SubstTokenIdents(
-    const std::vector<Token>& src,
-    const std::unordered_map<std::string, std::vector<Token>>& subst) {
-  std::vector<Token> out;
-  out.reserve(src.size() + 8u);
-  for (size_t i = 0; i < src.size(); ++i) {
-    const bool after_dot = (i > 0u && src[i - 1u].kind == TokenKind::kDot);
-    const bool is_label = (i + 1u < src.size() && src[i + 1u].kind == TokenKind::kColon);
-    if (!after_dot && !is_label && src[i].kind == TokenKind::kIdent) {
-      if (const auto it = subst.find(src[i].text); it != subst.end()) {
-        const bool wrap = NeedsParenWrap(it->second);
-        if (wrap) {
-          out.push_back(MakeTok(TokenKind::kLParen, "(", src[i].loc));
-        }
-        for (const Token& rt : it->second) {
-          out.push_back(rt);
-        }
-        if (wrap) {
-          out.push_back(MakeTok(TokenKind::kRParen, ")", src[i].loc));
-        }
-        continue;
-      }
-    }
-    out.push_back(src[i]);
-  }
-  return out;
-}
-
-std::optional<int64_t> ParseSimpleIntTok(const Token& t) noexcept {
-  if (t.kind != TokenKind::kIntLiteral || t.text.empty()) {
-    return std::nullopt;
-  }
-  int64_t val = 0;
-  for (char ch : t.text) {
-    if (ch < '0' || ch > '9') {
-      return std::nullopt;
-    }
-    val = val * 10 + (ch - '0');
-  }
-  return val;
-}
-
-struct StaticForInfo {
-  std::string var_name;
-  int64_t start = 0;
-  int64_t end_exclusive = 0;
-  int64_t step = 1;
-};
-
-std::optional<StaticForInfo> TryParseStaticForHeader(const std::vector<Token>& toks, size_t lparen,
-                                                     size_t rparen) {
-  // Recognizes `for ( [int|integer] i = LO ; i < HI | i <= HI ; i = i + 1 | i++ | ++i | i += 1 )`
-  size_t s1 = lparen + 1u;
-  while (s1 < rparen && toks[s1].kind != TokenKind::kSemicolon) {
-    ++s1;
-  }
-  if (s1 >= rparen) {
-    return std::nullopt;
-  }
-  size_t s2 = s1 + 1u;
-  while (s2 < rparen && toks[s2].kind != TokenKind::kSemicolon) {
-    ++s2;
-  }
-  if (s2 >= rparen) {
-    return std::nullopt;
-  }
-
-  // Init: `[int] var = LO`
-  size_t p = lparen + 1u;
-  if (p < s1 && (toks[p].kind == TokenKind::kKwInt || toks[p].kind == TokenKind::kKwInteger ||
-                 toks[p].kind == TokenKind::kKwLogic || toks[p].kind == TokenKind::kKwBit)) {
-    ++p;
-  }
-  if (p + 2u >= s1 || toks[p].kind != TokenKind::kIdent ||
-      toks[p + 1u].kind != TokenKind::kAssign) {
-    return std::nullopt;
-  }
-  const std::string var_name = toks[p].text;
-  const auto lo = ParseSimpleIntTok(toks[p + 2u]);
-  if (!lo.has_value()) {
-    return std::nullopt;
-  }
-
-  // Cond: `var < HI` or `var <= HI`
-  size_t c = s1 + 1u;
-  if (c + 2u >= s2 || toks[c].kind != TokenKind::kIdent || toks[c].text != var_name) {
-    return std::nullopt;
-  }
-  const bool is_lt = (toks[c + 1u].kind == TokenKind::kLt);
-  const bool is_le = (toks[c + 1u].kind == TokenKind::kLe);
-  if (!is_lt && !is_le) {
-    return std::nullopt;
-  }
-  const auto hi = ParseSimpleIntTok(toks[c + 2u]);
-  if (!hi.has_value()) {
-    return std::nullopt;
-  }
-  const int64_t end_excl = is_le ? (*hi + 1) : *hi;
-  if (end_excl < *lo || (end_excl - *lo) > 64) {
-    return std::nullopt;
-  }
-
-  return StaticForInfo{
-      .var_name = var_name,
-      .start = *lo,
-      .end_exclusive = end_excl,
-      .step = 1,
-  };
-}
-
-// Splits a checker body into concurrent/structural tokens vs procedural immediate/deferred tokens.
 void PartitionCheckerBody(const std::vector<Token>& body, std::vector<Token>& concurrent_out,
                           std::vector<Token>& procedural_out) {
   for (size_t i = 0; i < body.size();) {
@@ -743,13 +429,18 @@ void NormalizeProceduralCheckers(std::vector<Token>& toks) {
                   const std::string lbl = inst_name;
                   emit_hoisted_instance(lbl, {});
                 } else {
-                  // Unroll outermost-to-innermost static `for` loops.
+                  // Unroll static `for` loop safely (supporting positive and negative steps).
                   const StaticForInfo& fl = for_loops.back();
-                  for (int64_t v = fl.start; v < fl.end_exclusive; v += fl.step) {
+                  int64_t v = fl.start;
+                  for (uint32_t iter = 0u; iter < 64u && (fl.step > 0 ? (v < fl.end_exclusive)
+                                                                      : (v > fl.end_exclusive));
+                       ++iter) {
                     std::unordered_map<std::string, std::vector<Token>> isub;
                     isub[fl.var_name] = {MakeTok(TokenKind::kIntLiteral, std::to_string(v), loc)};
                     const std::string lbl = fmt::format("{}_{}", inst_name, v);
                     emit_hoisted_instance(lbl, isub);
+                    v = static_cast<int64_t>(static_cast<uint64_t>(v) +
+                                             static_cast<uint64_t>(fl.step));
                   }
                 }
                 ++unique_id;

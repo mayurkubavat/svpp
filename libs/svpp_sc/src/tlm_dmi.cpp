@@ -1,11 +1,24 @@
 // =============================================================================
 // libs/svpp_sc/src/tlm_dmi.cpp — IEEE 1666 TLM-2.0 DMI & QuantumKeeper
 // =============================================================================
+//
+// @file tlm_dmi.cpp
+// @brief Implements `TlmMemoryTarget` and `TlmInitiatorDmiCache` for IEEE 1666
+//        TLM-2.0 blocking transport, DMI grant/invalidation, and fast-path I/O.
+//
+// Invariants:
+//   - `GetDirectMemPtr()` saturates `end_address` at `UINT64_MAX` without
+//     unsigned wraparound when `base_address_ + mem_.size() - 1` overflows.
+//   - `TlmInitiatorDmiCache::~TlmInitiatorDmiCache()` unregisters every
+//     invalidation callback from targets whose weak lifetime token is still
+//     live, preventing dangling-`this` UAF regardless of teardown order.
+// =============================================================================
 
 #include "svpp/sc/tlm_dmi.hpp"
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 
 namespace svpp::sc {
 
@@ -55,7 +68,10 @@ bool TlmMemoryTarget::GetDirectMemPtr(const TlmPayload& trans, TlmDmiDescriptor&
   if (!dmi_enabled_ || dmi_access_ == TlmDmiAccess::kNone || mem_.empty()) {
     return false;
   }
-  const uint64_t end_addr = base_address_ + static_cast<uint64_t>(mem_.size()) - 1u;
+  const uint64_t max_offset = static_cast<uint64_t>(mem_.size()) - 1u;
+  const uint64_t end_addr = (base_address_ > std::numeric_limits<uint64_t>::max() - max_offset)
+                                ? std::numeric_limits<uint64_t>::max()
+                                : (base_address_ + max_offset);
   if (trans.address < base_address_ || trans.address > end_addr) {
     return false;
   }
@@ -71,20 +87,47 @@ bool TlmMemoryTarget::GetDirectMemPtr(const TlmPayload& trans, TlmDmiDescriptor&
 
 void TlmMemoryTarget::InvalidateDirectMemPtr(uint64_t start_range, uint64_t end_range) {
   ++dmi_invalidate_count_;
-  for (const auto& cb : invalidators_) {
-    if (cb) {
-      cb(start_range, end_range);
+  // Copy callback snapshot so callbacks may safely unregister during broadcast.
+  const auto snapshot = invalidators_;
+  for (const auto& entry : snapshot) {
+    if (entry.cb) {
+      entry.cb(start_range, end_range);
     }
   }
 }
 
 void TlmMemoryTarget::RegisterInvalidationCallback(InvalidateCallback cb) {
-  invalidators_.push_back(std::move(cb));
+  (void)RegisterInvalidationCallbackWithId(std::move(cb));
+}
+
+uint64_t TlmMemoryTarget::RegisterInvalidationCallbackWithId(InvalidateCallback cb) {
+  const uint64_t id = next_callback_id_++;
+  invalidators_.push_back(CallbackEntry{.id = id, .cb = std::move(cb)});
+  return id;
+}
+
+void TlmMemoryTarget::UnregisterInvalidationCallback(uint64_t token) noexcept {
+  std::erase_if(invalidators_, [token](const CallbackEntry& entry) { return entry.id == token; });
+}
+
+TlmInitiatorDmiCache::~TlmInitiatorDmiCache() {
+  for (const AttachedTarget& att : attached_targets_) {
+    if (att.target != nullptr && !att.lifetime.expired()) {
+      att.target->UnregisterInvalidationCallback(att.token);
+    }
+  }
+  attached_targets_.clear();
 }
 
 void TlmInitiatorDmiCache::AttachToTarget(TlmMemoryTarget& target) {
-  target.RegisterInvalidationCallback([this](uint64_t start_range, uint64_t end_range) {
-    OnInvalidateDirectMemPtr(start_range, end_range);
+  const uint64_t token =
+      target.RegisterInvalidationCallbackWithId([this](uint64_t start_range, uint64_t end_range) {
+        OnInvalidateDirectMemPtr(start_range, end_range);
+      });
+  attached_targets_.push_back(AttachedTarget{
+      .target = &target,
+      .lifetime = target.LifetimeToken(),
+      .token = token,
   });
 }
 

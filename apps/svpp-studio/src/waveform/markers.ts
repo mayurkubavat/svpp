@@ -3,6 +3,7 @@
 import type { TraceColorPreset, WaveMarker } from "../types";
 import { snapToTimescale } from "./timescale";
 
+/** Built-in color presets available for named `svWave` timeline markers. */
 export const MARKER_COLOR_PALETTE: readonly {
   id: TraceColorPreset;
   label: string;
@@ -16,10 +17,12 @@ export const MARKER_COLOR_PALETTE: readonly {
   { id: "violet", label: "Violet", hex: "#7C3AED" },
 ];
 
+/** Resolves the CSS hex color for a marker's {@link TraceColorPreset}. */
 export function markerHex(color?: TraceColorPreset): string {
   return MARKER_COLOR_PALETTE.find((c) => c.id === color)?.hex ?? "#5856D6";
 }
 
+/** Returns a new marker array sorted chronologically by `time`, then `label`. */
 export function sortMarkers(markers: readonly WaveMarker[]): WaveMarker[] {
   return [...markers].sort((a, b) => {
     if (a.time !== b.time) return a.time - b.time;
@@ -29,6 +32,7 @@ export function sortMarkers(markers: readonly WaveMarker[]): WaveMarker[] {
 
 let markerSeq = 0;
 
+/** Creates a timescale-snapped marker and returns it with the updated sorted marker list. */
 export function createMarker(
   existing: readonly WaveMarker[],
   rawTime: number,
@@ -53,6 +57,7 @@ export function createMarker(
   return { marker, markers: sortMarkers([...existing, marker]) };
 }
 
+/** Renames an existing marker by ID and re-sorts the marker list. */
 export function renameMarker(
   markers: readonly WaveMarker[],
   id: string,
@@ -65,6 +70,7 @@ export function renameMarker(
   );
 }
 
+/** Updates the color preset of an existing marker by ID. */
 export function recolorMarker(
   markers: readonly WaveMarker[],
   id: string,
@@ -73,6 +79,7 @@ export function recolorMarker(
   return markers.map((m) => (m.id === id ? { ...m, color } : m));
 }
 
+/** Removes a marker by ID from the marker list. */
 export function deleteMarker(
   markers: readonly WaveMarker[],
   id: string,

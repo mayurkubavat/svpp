@@ -1,6 +1,5 @@
-// =============================================================================
-// gls_tfile_hier.cpp — Per-Instance Timing Waiver (`tfile`) & Hier Path Utils
-// =============================================================================
+/// @file gls_tfile_hier.cpp
+/// @brief Timing waiver (`tfile`) parser and hierarchical path/glob utilities.
 
 #include <fmt/format.h>
 
@@ -12,29 +11,13 @@
 #include <string_view>
 #include <vector>
 
+#include "svpp/base/text_util.hpp"
 #include "svpp/ir/gls_timing.hpp"
 
 namespace svpp::ir {
 
-namespace {
-
-[[nodiscard]] std::string ToUpperAscii(std::string_view s) {
-  std::string out(s);
-  for (char& c : out) {
-    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-  }
-  return out;
-}
-
-[[nodiscard]] std::string ToLowerAscii(std::string_view s) {
-  std::string out(s);
-  for (char& c : out) {
-    c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
-  }
-  return out;
-}
-
-}  // namespace
+using svpp::base::ToLowerAscii;
+using svpp::base::ToUpperAscii;
 
 Result<std::vector<TfileRule>> ParseTfileString(std::string_view text) {
   std::vector<TfileRule> rules;
@@ -51,14 +34,20 @@ Result<std::vector<TfileRule>> ParseTfileString(std::string_view text) {
       }
     } else if (text[i] == '/' && i + 1u < text.size() && text[i + 1u] == '*') {
       i += 2u;
-      while (i + 1u < text.size() && (text[i] != '*' || text[i + 1u] != '/')) {
+      bool closed = false;
+      while (i < text.size()) {
+        if (i + 1u < text.size() && text[i] == '*' && text[i + 1u] == '/') {
+          i += 2u;
+          closed = true;
+          break;
+        }
         if (text[i] == '\n') {
           cleaned.push_back('\n');
         }
         ++i;
       }
-      if (i + 1u < text.size()) {
-        i += 2u;
+      if (!closed) {
+        return std::unexpected(Error::Make(ErrorCode::kCompile, "tfile: unterminated /* comment"));
       }
     } else {
       cleaned.push_back(text[i++]);

@@ -2,6 +2,9 @@
 // kernel_gls_sdf_annotate.cpp — IEEE 1497-2001 SDF Annotator, §31.9 Solver & Waivers
 // =============================================================================
 
+/// @file kernel_gls_sdf_annotate.cpp
+/// @brief IEEE 1497-2001 SDF delay/timing-check annotator and `$sdf_annotate` runtime.
+
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -16,30 +19,20 @@
 #include <vector>
 
 #include "kernel_internal.hpp"
+#include "svpp/base/text_util.hpp"
 #include "svpp/sim/gls_timing.hpp"
 
 namespace svpp::sim {
 
 namespace {
 
-[[nodiscard]] std::string ToUpperAscii(std::string_view s) {
-  std::string out(s);
-  for (char& c : out) {
-    c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
-  }
-  return out;
-}
-
 [[nodiscard]] int64_t RoundTicks(double v) noexcept {
-  if (!std::isfinite(v)) {
-    return 0;
-  }
-  return static_cast<int64_t>(std::llround(v));
+  return detail::SafeDoubleToI64(v);
 }
 
 [[nodiscard]] ir::DelayTriplet ScaleTriplet(const ir::DelayTriplet& t, std::array<double, 3> sf,
                                             std::string_view scale_type) noexcept {
-  const std::string st = ToUpperAscii(scale_type);
+  const std::string st = base::ToUpperAscii(scale_type);
   ir::DelayTriplet out = t;
   auto pick = [&](const std::optional<double>& v, double factor) -> std::optional<double> {
     return v.has_value() ? std::optional<double>(*v * factor) : std::nullopt;

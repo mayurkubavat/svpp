@@ -1,14 +1,91 @@
+// =============================================================================
+// libs/svpp_wavedb/src/wavedb_evidence.cpp — Five `svpp.evidence/1` Seams
+// =============================================================================
+//
+// @file wavedb_evidence.cpp
+// @brief Implements `InspectState`, `ActiveDriverCone`, `FindXOrigin`,
+//        `QueryWaveWindow`, and `DiffTraces` over `WaveDb`.
+//
+// Invariants:
+//   - Shared `FindPowerCause()` and `CollectSignalLoads()` helpers serve both
+//     `ActiveDriverCone()` and `FindXOrigin()`.
+//   - IEEE 1735 `ip_protected_hidden` / `ip_debug_hidden` guards are enforced
+//     across all five seams, including `QueryWaveWindow` and `DiffTraces`.
+//   - `DiffTraces()` sets `first_divergence_time` (and `truncated`) whenever a
+//     `missing_signal` diff exists so missing signals never report as matching.
+// =============================================================================
+
 #include <fmt/format.h>
 
 #include <algorithm>
 #include <queue>
 #include <ranges>
 #include <set>
+#include <string>
+#include <string_view>
 #include <unordered_set>
+#include <vector>
 
 #include "wavedb_internal.hpp"
 
 namespace svpp::wavedb {
+
+namespace {
+
+const sim::PowerDomainEvent* FindPowerCause(const std::vector<sim::PowerDomainEvent>& power_events,
+                                            SignalId sid, std::string_view sig_path,
+                                            uint64_t t_change, bool allow_earlier) {
+  const sim::PowerDomainEvent* fallback = nullptr;
+  for (const sim::PowerDomainEvent& ev : std::views::reverse(power_events)) {
+    if (ev.time > t_change) {
+      continue;
+    }
+    if (ev.kind != sim::LpDomainEventKind::kEnterCorrupt &&
+        ev.kind != sim::LpDomainEventKind::kRetentionHazard &&
+        ev.kind != sim::LpDomainEventKind::kSramDisturb) {
+      continue;
+    }
+    const bool sig_match =
+        std::ranges::find(ev.affected_signals, sid) != ev.affected_signals.end() ||
+        std::ranges::find(ev.affected_paths, sig_path) != ev.affected_paths.end();
+    if (!sig_match) {
+      continue;
+    }
+    if (ev.time == t_change) {
+      return &ev;
+    }
+    if (allow_earlier && fallback == nullptr) {
+      fallback = &ev;
+    }
+  }
+  return fallback;
+}
+
+template <typename ProcessMetaVec>
+void CollectSignalLoads(SignalId sid, const std::vector<std::vector<ProcessId>>& readers_of_signal,
+                        const ProcessMetaVec& process_meta,
+                        const std::vector<WaveSignalRecord>& signals,
+                        std::vector<std::string>& out_loads) {
+  if (sid.Index() >= readers_of_signal.size()) {
+    return;
+  }
+  for (ProcessId lpid : readers_of_signal[sid.Index()]) {
+    if (lpid.Index() >= process_meta.size()) {
+      continue;
+    }
+    for (SignalId out_sid : process_meta[lpid.Index()].write_signals) {
+      if (out_sid != sid && out_sid.Index() < signals.size() &&
+          !signals[out_sid.Index()].ip_debug_hidden) {
+        const std::string& lp = signals[out_sid.Index()].path;
+        if (std::ranges::find(out_loads, lp) == out_loads.end()) {
+          out_loads.push_back(lp);
+        }
+      }
+    }
+  }
+}
+
+}  // namespace
 
 EvidencePacket WaveDb::InspectState(uint64_t time, std::string_view glob_pattern,
                                     size_t max_signals) const {
@@ -76,34 +153,6 @@ EvidencePacket WaveDb::ActiveDriverCone(std::string_view signal_path, uint64_t t
   bfs.emplace(*root, 0u);
   visited.insert(root->Index());
 
-  auto find_power_cause = [&](SignalId sid, std::string_view sig_path, uint64_t t_change,
-                              bool allow_earlier) -> const sim::PowerDomainEvent* {
-    const sim::PowerDomainEvent* fallback = nullptr;
-    for (const sim::PowerDomainEvent& ev : std::views::reverse(power_events_)) {
-      if (ev.time > t_change) {
-        continue;
-      }
-      if (ev.kind != sim::LpDomainEventKind::kEnterCorrupt &&
-          ev.kind != sim::LpDomainEventKind::kRetentionHazard &&
-          ev.kind != sim::LpDomainEventKind::kSramDisturb) {
-        continue;
-      }
-      const bool sig_match =
-          std::ranges::find(ev.affected_signals, sid) != ev.affected_signals.end() ||
-          std::ranges::find(ev.affected_paths, sig_path) != ev.affected_paths.end();
-      if (!sig_match) {
-        continue;
-      }
-      if (ev.time == t_change) {
-        return &ev;
-      }
-      if (allow_earlier && fallback == nullptr) {
-        fallback = &ev;
-      }
-    }
-    return fallback;
-  };
-
   while (!bfs.empty()) {
     const auto [sid, depth] = bfs.front();
     bfs.pop();
@@ -118,7 +167,8 @@ EvidencePacket WaveDb::ActiveDriverCone(std::string_view signal_path, uint64_t t
 
     const bool had_explicit_driver = tv.has_value() && tv->driver.IsValid();
     if (!had_explicit_driver && tv.has_value()) {
-      if (const auto* pev = find_power_cause(sid, rec.path, node.last_change_time, true);
+      if (const auto* pev =
+              FindPowerCause(power_events_, sid, rec.path, node.last_change_time, true);
           pev != nullptr) {
         node.power_domain = pev->domain;
         node.power_cause =
@@ -146,21 +196,7 @@ EvidencePacket WaveDb::ActiveDriverCone(std::string_view signal_path, uint64_t t
         }
       }
     }
-    if (sid.Index() < readers_of_signal_.size()) {
-      for (ProcessId lpid : readers_of_signal_[sid.Index()]) {
-        if (lpid.Index() < process_meta_.size()) {
-          for (SignalId out_sid : process_meta_[lpid.Index()].write_signals) {
-            if (out_sid != sid && out_sid.Index() < signals_.size() &&
-                !signals_[out_sid.Index()].ip_debug_hidden) {
-              const std::string& lp = signals_[out_sid.Index()].path;
-              if (std::ranges::find(node.loads, lp) == node.loads.end()) {
-                node.loads.push_back(lp);
-              }
-            }
-          }
-        }
-      }
-    }
+    CollectSignalLoads(sid, readers_of_signal_, process_meta_, signals_, node.loads);
     pkt.cone.push_back(std::move(node));
   }
 
@@ -188,9 +224,6 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
     return pkt;
   }
 
-  // Helper: find earliest timestamp <= `limit_time` where `sig`'s settled per-timestep value
-  // entered an X state continuously leading up to `limit_time` (ignoring transient intra-timestep
-  // delta glitches such as ungated clock NBA writes immediately re-corrupted in PostDelta).
   auto find_x_entry = [&](SignalId sid, uint64_t limit_time) -> std::optional<WaveTransition> {
     const auto& tx = signals_[sid.Index()].transitions;
     std::optional<WaveTransition> entry;
@@ -210,34 +243,6 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
       }
     }
     return entry;
-  };
-
-  auto find_power_cause = [&](SignalId sid, std::string_view sig_path, uint64_t t_change,
-                              bool allow_earlier) -> const sim::PowerDomainEvent* {
-    const sim::PowerDomainEvent* fallback = nullptr;
-    for (const sim::PowerDomainEvent& ev : std::views::reverse(power_events_)) {
-      if (ev.time > t_change) {
-        continue;
-      }
-      if (ev.kind != sim::LpDomainEventKind::kEnterCorrupt &&
-          ev.kind != sim::LpDomainEventKind::kRetentionHazard &&
-          ev.kind != sim::LpDomainEventKind::kSramDisturb) {
-        continue;
-      }
-      const bool sig_match =
-          std::ranges::find(ev.affected_signals, sid) != ev.affected_signals.end() ||
-          std::ranges::find(ev.affected_paths, sig_path) != ev.affected_paths.end();
-      if (!sig_match) {
-        continue;
-      }
-      if (ev.time == t_change) {
-        return &ev;
-      }
-      if (allow_earlier && fallback == nullptr) {
-        fallback = &ev;
-      }
-    }
-    return fallback;
   };
 
   auto cur_entry = find_x_entry(*root, time);
@@ -261,8 +266,9 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
     node.last_change_time = cur_time;
 
     const sim::PowerDomainEvent* power_ev =
-        !cur_entry->driver.IsValid() ? find_power_cause(cur_sig, rec.path, cur_time, true)
-                                     : nullptr;
+        !cur_entry->driver.IsValid()
+            ? FindPowerCause(power_events_, cur_sig, rec.path, cur_time, true)
+            : nullptr;
     if (power_ev != nullptr) {
       node.power_domain = power_ev->domain;
       node.power_cause =
@@ -302,21 +308,7 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
         }
       }
     }
-    if (cur_sig.Index() < readers_of_signal_.size()) {
-      for (ProcessId lpid : readers_of_signal_[cur_sig.Index()]) {
-        if (lpid.Index() < process_meta_.size()) {
-          for (SignalId out_sid : process_meta_[lpid.Index()].write_signals) {
-            if (out_sid != cur_sig && out_sid.Index() < signals_.size() &&
-                !signals_[out_sid.Index()].ip_debug_hidden) {
-              const std::string& lp = signals_[out_sid.Index()].path;
-              if (std::ranges::find(node.loads, lp) == node.loads.end()) {
-                node.loads.push_back(lp);
-              }
-            }
-          }
-        }
-      }
-    }
+    CollectSignalLoads(cur_sig, readers_of_signal_, process_meta_, signals_, node.loads);
 
     pkt.x_origin_signal = rec.path;
     pkt.x_origin_time = cur_time;
@@ -364,7 +356,7 @@ EvidencePacket WaveDb::QueryWaveWindow(std::string_view glob_pattern, uint64_t t
   }
 
   for (const WaveSignalRecord& rec : signals_) {
-    if (!MatchGlob(glob_pattern, rec.path)) {
+    if (rec.ip_protected_hidden || !MatchGlob(glob_pattern, rec.path)) {
       continue;
     }
     WindowSignalSeries ser;
@@ -406,12 +398,12 @@ EvidencePacket WaveDb::DiffTraces(const WaveDb& lhs, const WaveDb& rhs,
 
   std::set<std::string> all_paths;
   for (const WaveSignalRecord& s : lhs.signals_) {
-    if (MatchGlob(glob_pattern, s.path)) {
+    if (!s.ip_protected_hidden && MatchGlob(glob_pattern, s.path)) {
       all_paths.insert(s.path);
     }
   }
   for (const WaveSignalRecord& s : rhs.signals_) {
-    if (MatchGlob(glob_pattern, s.path)) {
+    if (!s.ip_protected_hidden && MatchGlob(glob_pattern, s.path)) {
       all_paths.insert(s.path);
     }
   }
@@ -419,15 +411,22 @@ EvidencePacket WaveDb::DiffTraces(const WaveDb& lhs, const WaveDb& rhs,
   for (const std::string& path : all_paths) {
     const auto lid = lhs.FindSignal(path);
     const auto rid = rhs.FindSignal(path);
-    if (!lid.has_value() || !rid.has_value()) {
+    const bool lhs_visible = lid.has_value() && !lhs.signals_[lid->Index()].ip_protected_hidden;
+    const bool rhs_visible = rid.has_value() && !rhs.signals_[rid->Index()].ip_protected_hidden;
+    if (!lhs_visible || !rhs_visible) {
+      if (!pkt.first_divergence_time.has_value() || 0u < *pkt.first_divergence_time) {
+        pkt.first_divergence_time = 0u;
+      }
       if (pkt.diffs.size() < max_diffs) {
         pkt.diffs.push_back(TraceDiffEntry{
             .path = path,
             .time = 0,
-            .lhs_value = lid.has_value() ? "present" : "missing",
-            .rhs_value = rid.has_value() ? "present" : "missing",
+            .lhs_value = lhs_visible ? "present" : "missing",
+            .rhs_value = rhs_visible ? "present" : "missing",
             .classification = "missing_signal",
         });
+      } else {
+        pkt.truncated = true;
       }
       continue;
     }

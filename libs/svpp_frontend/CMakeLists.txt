@@ -1,52 +1,77 @@
 add_library(
   svpp_frontend STATIC
+  src/compile_driver.cpp
   src/lower_scope.cpp
+  src/lower_net_inout.cpp
   src/config_libmap.cpp
+  src/config_libmap_resolve.cpp
   src/elab_bind_gen.cpp
+  src/elab_bind_gen_materialize.cpp
   src/lower_xmr_ports.cpp
+  src/lower_xmr_hier.cpp
   src/lower_array.cpp
   src/lower_system_queries.cpp
   src/lower_clocking_bind.cpp
+  src/lower_clocking_expr.cpp
   src/lower_modport_ifarray.cpp
   src/lower_behavior.cpp
+  src/lower_behavior_sens.cpp
   src/lower_class.cpp
+  src/lower_subprogram.cpp
   src/lower_class_constants.cpp
   src/lower_class_check.cpp
+  src/lower_class_iface.cpp
   src/lower_class_ctor.cpp
+  src/lower_class_spec.cpp
   src/lower_uvm_class.cpp
+  src/lower_uvm_class_static.cpp
   src/lower_crv.cpp
+  src/lower_crv_expr.cpp
   src/lower_crv_ext.cpp
   src/lower_cov.cpp
   src/lower_cov_ext.cpp
   src/lower_stmt.cpp
+  src/lower_expr_stmt.cpp
   src/lower_process_ipc.cpp
   src/lower_lvalue.cpp
+  src/lower_lvalue_struct.cpp
   src/lower_io_format.cpp
   src/directive_check.cpp
   src/timescale_unit.cpp
+  src/timescale_sfcu.cpp
   src/lower_enum_check.cpp
   src/lower_assignment_expr.cpp
   src/lower_expr.cpp
+  src/lower_expr_index.cpp
+  src/lower_expr_call.cpp
   src/lower_expr_width.cpp
   src/lower_rnm.cpp
   src/lower_types_ext.cpp
+  src/lower_pattern.cpp
   src/lower_stream_ext.cpp
   src/lower_array_methods.cpp
   src/lower_sva.cpp
   src/lower_sva_ext.cpp
+  src/lower_sva_prop.cpp
   src/lower_sva_control.cpp
   src/normalize_sva_tokens.cpp
+  src/normalize_sva_let.cpp
   src/normalize_sva_checker.cpp
+  src/normalize_sva_checker_rand.cpp
   src/lower_real_ip.cpp
   src/lower_conformance.cpp
+  src/lower_conformance_checks.cpp
   src/lower_helpers.cpp
+  src/lower_helpers_type.cpp
   src/upf_builtin_pkg.cpp
   src/gls_udp_lower.cpp
   src/gls_sdf_timing.cpp
+  src/gls_sdf_specify.cpp
   src/lower_gate_switch.cpp
   src/ip_protect_1735.cpp
   src/ip_protect_crypto.cpp
   src/separate_compile.cpp
+  src/separate_compile_snapshot.cpp
   src/incremental_elab.cpp)
 
 add_library(svpp::frontend ALIAS svpp_frontend)

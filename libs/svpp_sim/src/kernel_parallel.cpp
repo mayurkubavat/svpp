@@ -2,6 +2,12 @@
 // svpp_sim/src/kernel_parallel.cpp — Persistent Spin-Barrier Pool & Wave Dispatch
 // =============================================================================
 
+/// @file kernel_parallel.cpp
+/// @brief Persistent epoch-indexed spin-barrier worker pool (`ParallelWavePool`)
+///        and deterministic Phase-1/Phase-2 parallel RTL wave dispatch for
+///        combinational waves, splittable combinational blocks, and `always_ff`
+///        batches. Guarantees bit-identical commit order to scalar execution.
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -146,7 +152,21 @@ void Kernel::Impl::EnsureWavePoolInitialized() {
 #endif
 }
 
-void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs) {
+void Kernel::Impl::CommitDirectLogWrite(const ir::SimDesign& design, StateBuffer& state,
+                                        const SimWriteLog::DirectWrite& w) {
+  if (!w.slice_lsb.has_value()) {
+    CommitSignalWrite(design, state, w.sig, w.value, w.proc);
+  } else {
+    const auto cur = state.ReadDriven(w.sig);
+    if (cur.has_value()) {
+      const Logic4 updated = ApplySliceWrite(*cur, w.value, *w.slice_lsb, w.slice_width);
+      CommitSignalWrite(design, state, w.sig, updated, w.proc);
+    }
+  }
+}
+
+void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs,
+                                                    bool k_way_merge_branches) {
   for (uint32_t p = 0; p < active_logs; ++p) {
     xprop_merges += parallel_logs[p].xprop_merges;
     fastpath_eval_count += parallel_logs[p].fastpath_evals;
@@ -168,6 +188,14 @@ void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs) {
     }
   }
   if (owner_kernel_->hook_ != nullptr) {
+    if (!k_way_merge_branches) {
+      for (uint32_t p = 0; p < active_logs; ++p) {
+        for (const auto& sb : parallel_logs[p].branch_decisions) {
+          owner_kernel_->hook_->OnBranchDecision(sb.decision);
+        }
+      }
+      return;
+    }
     // K-way merge staged branch decisions in strict ascending ProcessId order.
     std::vector<size_t> pos(active_logs, 0u);
     while (true) {
@@ -193,22 +221,10 @@ void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs) {
 
 void Kernel::Impl::CommitMergedCombLogs(const ir::SimDesign& design, StateBuffer& state,
                                         uint32_t active_logs) {
-  auto commit_direct = [&](const SimWriteLog::DirectWrite& w) {
-    if (!w.slice_lsb.has_value()) {
-      CommitSignalWrite(design, state, w.sig, w.value, w.proc);
-    } else {
-      const auto cur = state.ReadDriven(w.sig);
-      if (cur.has_value()) {
-        const Logic4 updated = ApplySliceWrite(*cur, w.value, *w.slice_lsb, w.slice_width);
-        CommitSignalWrite(design, state, w.sig, updated, w.proc);
-      }
-    }
-  };
-
   if (active_logs == 1u) {
     const SimWriteLog& log = parallel_logs[0];
     for (const auto& w : log.direct_writes) {
-      commit_direct(w);
+      CommitDirectLogWrite(design, state, w);
     }
     for (const auto& w : log.net_writes) {
       CommitNetDriverWrite(design, state, w.net, w.driver, w.value, w.proc);
@@ -253,7 +269,7 @@ void Kernel::Impl::CommitMergedCombLogs(const ir::SimDesign& design, StateBuffer
       if (best_p == active_logs) {
         break;
       }
-      commit_direct(parallel_logs[best_p].direct_writes[pos[best_p]++]);
+      CommitDirectLogWrite(design, state, parallel_logs[best_p].direct_writes[pos[best_p]++]);
     }
   }
 
@@ -396,20 +412,17 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
       return std::unexpected(werr->second);
     }
   }
-  FlushParallelCoverageAndBranches(nparts);
+  FlushParallelCoverageAndBranches(nparts, /*k_way_merge_branches=*/false);
   // Chunk w holds statements [begin_w..end_w), so iterating p=0..nparts-1 commits in exact order
-  // matching `CommitMergedCombLogs` (all direct writes, then all array writes).
+  // matching `CommitMergedCombLogs` (all direct writes, then net writes, then array writes).
   for (uint32_t p = 0; p < nparts; ++p) {
     for (const auto& w : parallel_logs[p].direct_writes) {
-      if (!w.slice_lsb.has_value()) {
-        CommitSignalWrite(design, state, w.sig, w.value, w.proc);
-      } else {
-        const auto cur = state.ReadDriven(w.sig);
-        if (cur.has_value()) {
-          const Logic4 updated = ApplySliceWrite(*cur, w.value, *w.slice_lsb, w.slice_width);
-          CommitSignalWrite(design, state, w.sig, updated, w.proc);
-        }
-      }
+      CommitDirectLogWrite(design, state, w);
+    }
+  }
+  for (uint32_t p = 0; p < nparts; ++p) {
+    for (const auto& w : parallel_logs[p].net_writes) {
+      CommitNetDriverWrite(design, state, w.net, w.driver, w.value, w.proc);
     }
   }
   for (uint32_t p = 0; p < nparts; ++p) {
@@ -704,32 +717,7 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
   }
 
   // Flush coverage and staged branch decisions in exact `ff_wave` arrival order (matching scalar).
-  for (uint32_t p = 0; p < active_workers; ++p) {
-    xprop_merges += parallel_logs[p].xprop_merges;
-    fastpath_eval_count += parallel_logs[p].fastpath_evals;
-  }
-  if (owner_kernel_ != nullptr) {
-    if (owner_kernel_->code_cov_ != nullptr) {
-      for (uint32_t p = 0; p < active_workers; ++p) {
-        for (const auto& lh : parallel_logs[p].cov_line_hits) {
-          owner_kernel_->code_cov_->RecordLineHit(lh.scope, lh.loc);
-        }
-        for (const auto& bh : parallel_logs[p].cov_branch_hits) {
-          owner_kernel_->code_cov_->RecordBranchHit(bh.ir_node, bh.arm_index);
-        }
-        for (const auto& ch : parallel_logs[p].cov_cond_hits) {
-          owner_kernel_->code_cov_->RecordConditionEval(ch.expr, ch.bits, ch.mask, ch.decision);
-        }
-      }
-    }
-    if (owner_kernel_->hook_ != nullptr) {
-      for (uint32_t p = 0; p < active_workers; ++p) {
-        for (const auto& sb : parallel_logs[p].branch_decisions) {
-          owner_kernel_->hook_->OnBranchDecision(sb.decision);
-        }
-      }
-    }
-  }
+  FlushParallelCoverageAndBranches(active_workers, /*k_way_merge_branches=*/false);
 
   // Workers processed contiguous chunks of `ff_wave`, so concatenating p=0..active-1
   // preserves the exact wave execution order of NBA writes!

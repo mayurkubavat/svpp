@@ -17,6 +17,7 @@ import "dockview/dist/styles/dockview.css";
 import { registerDockviewApiForAutomation } from "../testing/studioAutomationBus";
 import type { LayoutPreset } from "../types";
 
+/** Map of workbench slot identifiers to React nodes portaled into Dockview panels. */
 export interface DockSlots {
   tree: React.ReactNode;
   trace: React.ReactNode;
@@ -415,6 +416,13 @@ const DYNAMIC_PANEL_META: Record<string, { slot: keyof DockSlots; title: string 
   "panel-uvm": { slot: "uvm", title: "svUVM" },
 };
 
+/**
+ * Removes any stale Dockview drag-and-drop overlay elements or classes left
+ * behind after cancelled pane drags.
+ *
+ * @param root - Root DOM container or `document` to clean.
+ * @returns Number of orphaned overlay elements removed.
+ */
 export function clearOrphanedDockviewDropzones(root: HTMLElement | Document | null = document): number {
   if (!root) return 0;
   let removed = 0;
@@ -444,12 +452,17 @@ export function clearOrphanedDockviewDropzones(root: HTMLElement | Document | nu
   return removed;
 }
 
+/** Visibility flags for the left (`svTree`), bottom (`svSource`/`svCone`), and right (`svAgent`) dock regions. */
 export interface PaneVisibility {
   left: boolean;
   bottom: boolean;
   right: boolean;
 }
 
+/**
+ * Multi-pane Dockview workspace host managing layout presets, pane visibility
+ * transitions, and React portal mounts for all SV++ tool views.
+ */
 export function WorkbenchDock({
   preset,
   slots,

@@ -1,0 +1,40 @@
+# Doxygen configuration for sv++ C++23 Full Internal Implementation Documentation
+# Run: doxygen docs/api/Doxyfile.internals
+
+PROJECT_NAME           = "sv++ (SVPP) Internals"
+PROJECT_NUMBER         = 1.12.0
+PROJECT_BRIEF          = "Full C++23 internal architecture, libraries, CLI, and native workbench host"
+OUTPUT_DIRECTORY       = out/docs/doxygen/internals
+INPUT                  = libs/svpp_base \
+                         libs/svpp_ir \
+                         libs/svpp_frontend \
+                         libs/svpp_sim \
+                         libs/svpp_wavedb \
+                         libs/svpp_query \
+                         libs/svpp_mcp \
+                         libs/svpp_ai \
+                         libs/svpp_sc \
+                         libs/svpp_dpi \
+                         libs/svpp_vpi \
+                         libs/svpp_sdk \
+                         libs/svpp_crave \
+                         libs/svpp_fc4sc \
+                         libs/svpp_lp \
+                         libs/svpp_ams \
+                         apps/svpp \
+                         apps/svpp-studio/host
+RECURSIVE              = YES
+FILE_PATTERNS          = *.hpp *.h *.cpp *.mm
+EXTRACT_ALL            = YES
+EXTRACT_PRIVATE        = YES
+EXTRACT_STATIC         = YES
+GENERATE_HTML          = YES
+GENERATE_XML           = YES
+GENERATE_LATEX         = NO
+HAVE_DOT               = YES
+JAVADOC_AUTOBRIEF      = YES
+QT_AUTOBRIEF           = YES
+QUIET                  = YES
+WARN_IF_UNDOCUMENTED   = NO
+WARN_NO_PARAMDOC       = NO
+WARN_AS_ERROR          = NO

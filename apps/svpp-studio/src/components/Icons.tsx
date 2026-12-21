@@ -1,8 +1,9 @@
-// Zero-dependency crisp 16px stroke SVG icon library for SV++ Studio.
+// Zero-dependency crisp 16px stroke SVG icon library for SV++.
 // Follows the macOS-native segmented toolbar aesthetic (1.85 stroke, round caps/joins).
 
 import type { SVGProps } from "react";
 
+/** Shared SVG props accepted by all SV++ monochrome stroke icon components. */
 export interface IconProps extends SVGProps<SVGSVGElement> {
   size?: number;
 }
@@ -26,6 +27,7 @@ function Svg({ size = 15, children, ...rest }: IconProps) {
   );
 }
 
+/** Open folder / file picker icon. */
 export function FolderOpenIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -34,6 +36,7 @@ export function FolderOpenIcon(props: IconProps) {
   );
 }
 
+/** Circular refresh / reload icon. */
 export function RefreshIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -43,6 +46,7 @@ export function RefreshIcon(props: IconProps) {
   );
 }
 
+/** Reset simulation to t=0 icon. */
 export function ResetIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -52,6 +56,7 @@ export function ResetIcon(props: IconProps) {
   );
 }
 
+/** Step single delta-cycle icon. */
 export function StepDeltaIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -61,6 +66,7 @@ export function StepDeltaIcon(props: IconProps) {
   );
 }
 
+/** Step single simulation time unit icon. */
 export function StepTimeIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -70,6 +76,7 @@ export function StepTimeIcon(props: IconProps) {
   );
 }
 
+/** Solid play / run ticks icon. */
 export function PlayIcon({ size = 15, ...rest }: IconProps) {
   return (
     <svg
@@ -85,6 +92,7 @@ export function PlayIcon({ size = 15, ...rest }: IconProps) {
   );
 }
 
+/** Fast-forward / run-to-end icon. */
 export function FastForwardIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -94,6 +102,7 @@ export function FastForwardIcon(props: IconProps) {
   );
 }
 
+/** Stop / pause simulation icon. */
 export function StopPauseIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -102,6 +111,7 @@ export function StopPauseIcon(props: IconProps) {
   );
 }
 
+/** Magnifying glass zoom-in icon. */
 export function ZoomInIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -113,6 +123,7 @@ export function ZoomInIcon(props: IconProps) {
   );
 }
 
+/** Magnifying glass zoom-out icon. */
 export function ZoomOutIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -123,6 +134,7 @@ export function ZoomOutIcon(props: IconProps) {
   );
 }
 
+/** Diagonal expand / fit-full-trace icon. */
 export function FitAllIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -131,6 +143,7 @@ export function FitAllIcon(props: IconProps) {
   );
 }
 
+/** Trace comparison / `svDiff` icon. */
 export function DiffIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -141,6 +154,7 @@ export function DiffIcon(props: IconProps) {
   );
 }
 
+/** Floppy disk save-layout icon. */
 export function SaveLayoutIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -151,6 +165,7 @@ export function SaveLayoutIcon(props: IconProps) {
   );
 }
 
+/** Upload / load-layout icon. */
 export function LoadLayoutIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -161,6 +176,7 @@ export function LoadLayoutIcon(props: IconProps) {
   );
 }
 
+/** Causal driver cone (`svCone`) graph icon. */
 export function ConeIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -172,15 +188,7 @@ export function ConeIcon(props: IconProps) {
   );
 }
 
-export function XOriginIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <circle cx="12" cy="12" r="9" />
-      <path d="M15 9l-6 6M9 9l6 6" />
-    </Svg>
-  );
-}
-
+/** Flask icon for counterfactual What-If probes. */
 export function WhatIfIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -189,6 +197,7 @@ export function WhatIfIcon(props: IconProps) {
   );
 }
 
+/** Target dot icon for `svDebug` breakpoints and forces. */
 export function BreakpointIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -198,6 +207,7 @@ export function BreakpointIcon(props: IconProps) {
   );
 }
 
+/** Pie chart icon for `svCov` coverage telemetry. */
 export function CoverageIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -207,6 +217,7 @@ export function CoverageIcon(props: IconProps) {
   );
 }
 
+/** Lightning bolt icon for `svPower` UPF domains. */
 export function PowerIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -215,6 +226,7 @@ export function PowerIcon(props: IconProps) {
   );
 }
 
+/** Shield check icon for `svAssert` SVA assertions. */
 export function AssertionsIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -224,6 +236,7 @@ export function AssertionsIcon(props: IconProps) {
   );
 }
 
+/** Warning triangle icon for `svDiag` diagnostics. */
 export function DiagnosticsIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -234,6 +247,7 @@ export function DiagnosticsIcon(props: IconProps) {
   );
 }
 
+/** Sun icon for color theme switching. */
 export function ThemeIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -243,6 +257,7 @@ export function ThemeIcon(props: IconProps) {
   );
 }
 
+/** Command symbol (`⌘`) icon for the Command Palette. */
 export function CommandIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -251,6 +266,7 @@ export function CommandIcon(props: IconProps) {
   );
 }
 
+/** Question mark icon for the Keyboard & Workflow Guide. */
 export function HelpIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -261,6 +277,7 @@ export function HelpIcon(props: IconProps) {
   );
 }
 
+/** Plus (`+`) add-item icon. */
 export function PlusIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -270,16 +287,7 @@ export function PlusIcon(props: IconProps) {
   );
 }
 
-export function FolderPlusIcon(props: IconProps) {
-  return (
-    <Svg {...props}>
-      <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z" />
-      <line x1="12" y1="11" x2="12" y2="17" />
-      <line x1="9" y1="14" x2="15" y2="14" />
-    </Svg>
-  );
-}
-
+/** Trash bin delete-item icon. */
 export function TrashIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -290,6 +298,7 @@ export function TrashIcon(props: IconProps) {
   );
 }
 
+/** Downward arrow download / export icon. */
 export function DownloadIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -300,6 +309,7 @@ export function DownloadIcon(props: IconProps) {
   );
 }
 
+/** Collapsed tree chevron-right icon. */
 export function ChevronRightIcon({ size = 12, ...rest }: IconProps) {
   return (
     <Svg size={size} {...rest}>
@@ -308,6 +318,7 @@ export function ChevronRightIcon({ size = 12, ...rest }: IconProps) {
   );
 }
 
+/** Expanded tree chevron-down icon. */
 export function ChevronDownIcon({ size = 12, ...rest }: IconProps) {
   return (
     <Svg size={size} {...rest}>
@@ -316,6 +327,7 @@ export function ChevronDownIcon({ size = 12, ...rest }: IconProps) {
   );
 }
 
+/** Silicon chip icon for top-level module scopes in `svTree`. */
 export function ScopeModuleIcon({ size = 14, ...rest }: IconProps) {
   return (
     <Svg size={size} {...rest}>
@@ -326,6 +338,7 @@ export function ScopeModuleIcon({ size = 14, ...rest }: IconProps) {
   );
 }
 
+/** Block icon for instantiated child module scopes in `svTree`. */
 export function ScopeInstanceIcon({ size = 14, ...rest }: IconProps) {
   return (
     <Svg size={size} {...rest}>
@@ -337,6 +350,7 @@ export function ScopeInstanceIcon({ size = 14, ...rest }: IconProps) {
   );
 }
 
+/** Bus port icon for SystemVerilog `interface` scopes in `svTree`. */
 export function ScopeInterfaceIcon({ size = 14, ...rest }: IconProps) {
   return (
     <Svg size={size} {...rest}>
@@ -346,6 +360,7 @@ export function ScopeInterfaceIcon({ size = 14, ...rest }: IconProps) {
   );
 }
 
+/** Stacked block icon for `generate` scopes in `svTree`. */
 export function ScopeGenerateIcon({ size = 14, ...rest }: IconProps) {
   return (
     <Svg size={size} {...rest}>
@@ -355,6 +370,7 @@ export function ScopeGenerateIcon({ size = 14, ...rest }: IconProps) {
   );
 }
 
+/** Cube package icon for SystemVerilog `package` scopes in `svTree`. */
 export function ScopePackageIcon({ size = 14, ...rest }: IconProps) {
   return (
     <Svg size={size} {...rest}>
@@ -365,6 +381,7 @@ export function ScopePackageIcon({ size = 14, ...rest }: IconProps) {
   );
 }
 
+/** Left sidebar visibility toggle icon (`svTree`). */
 export function PaneLeftIcon({ size = 14, active = true, ...rest }: IconProps & { active?: boolean }) {
   return (
     <Svg size={size} {...rest}>
@@ -383,6 +400,7 @@ export function PaneLeftIcon({ size = 14, active = true, ...rest }: IconProps & 
   );
 }
 
+/** Bottom dock region visibility toggle icon (`svSource` & `svCone`). */
 export function PaneBottomIcon({ size = 14, active = true, ...rest }: IconProps & { active?: boolean }) {
   return (
     <Svg size={size} {...rest}>
@@ -401,6 +419,7 @@ export function PaneBottomIcon({ size = 14, active = true, ...rest }: IconProps 
   );
 }
 
+/** Right sidebar visibility toggle icon (`svAgent`). */
 export function PaneRightIcon({ size = 14, active = true, ...rest }: IconProps & { active?: boolean }) {
   return (
     <Svg size={size} {...rest}>
@@ -419,6 +438,7 @@ export function PaneRightIcon({ size = 14, active = true, ...rest }: IconProps &
   );
 }
 
+/** Activity rail icon for `svTree`. */
 export function TreeRailIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -431,6 +451,7 @@ export function TreeRailIcon(props: IconProps) {
   );
 }
 
+/** Activity rail icon for `svWave`. */
 export function WaveRailIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -439,6 +460,7 @@ export function WaveRailIcon(props: IconProps) {
   );
 }
 
+/** Activity rail icon for `svSource`. */
 export function SourceRailIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -449,6 +471,7 @@ export function SourceRailIcon(props: IconProps) {
   );
 }
 
+/** Activity rail icon for `svConsole`. */
 export function ConsoleRailIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -459,6 +482,7 @@ export function ConsoleRailIcon(props: IconProps) {
   );
 }
 
+/** Activity rail icon for `svUVM`. */
 export function UvmRailIcon(props: IconProps) {
   return (
     <Svg {...props}>
@@ -470,6 +494,7 @@ export function UvmRailIcon(props: IconProps) {
   );
 }
 
+/** Activity rail icon for toggling Wide `svWave` layout. */
 export function WideWaveLayoutIcon(props: IconProps) {
   return (
     <Svg {...props}>

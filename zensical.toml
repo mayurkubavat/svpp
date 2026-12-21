@@ -1,0 +1,76 @@
+[project]
+site_name = "SV++ Documentation"
+site_description = "C++23 IEEE 1800-2023 SystemVerilog, UVM 1.2/2020, IEEE 1666 SystemC 3.0 / TLM-2.0, IEEE 1666.1 SystemC-AMS, and IEEE 1801 UPF 3.1 simulator and desktop verification workbench"
+repo_url = "https://github.com/mayurkubavat/svpp"
+repo_name = "mayurkubavat/svpp"
+docs_dir = "docs"
+site_dir = "site"
+
+nav = [
+  { "Overview" = "README.md" },
+  { "Architecture" = "architecture.md" },
+  { "Engine Internals" = [
+    { "00 — Base & Memory Layout" = "internals/00-base-and-memory-layout.md" },
+    { "01 — Frontend (svlang/c++) & Lowering" = "internals/01-frontend-svlang-bridge.md" },
+    { "02 — Simulation IR & Event Kernel" = "internals/02-ir-and-event-kernel.md" },
+    { "03 — HVL, UVM, X-Prop, Coverage & UPF" = "internals/03-sim-only-hvl-runtime.md" },
+    { "04 — WaveDb, Query, 34-Tool MCP & AI" = "internals/04-wavedb-mcp-and-local-ai.md" },
+    { "05 — Co-Sim (SC, AMS, DPI, VPI) & SDK" = "internals/05-cosim-systemc-dpi-vpi.md" },
+    { "06 — Workbench Host & UI Bridge" = "internals/06-workbench-host-and-ui-bridge.md" },
+  ] },
+  { "Frozen v1 API" = [
+    { "API Freeze & Policy" = "api/README.md" },
+    { "C++23 SDK & C ABI" = "api/cpp-sdk-v1.md" },
+    { "MCP Tools (34)" = "api/mcp-tools-v1.md" },
+    { "CLI Reference" = "api/cli-v1.md" },
+    { "JSON Schemas" = "api/schemas-v1.md" },
+  ] },
+  { "Verification & Release" = [
+    { "IEEE 1800 Scoreboard" = "compliance/IEEE_1800_SCOREBOARD.md" },
+    { "5-Layer UI Testing" = "testing/UI_TESTING_METHODOLOGY.md" },
+    { "Release Playbook" = "release-playbook.md" },
+    { "Silicon Suite Branding" = "branding/README.md" },
+  ] },
+]
+
+[project.theme]
+language = "en"
+features = [
+  "content.code.annotate",
+  "content.code.copy",
+  "content.tabs.link",
+  "navigation.footer",
+  "navigation.indexes",
+  "navigation.instant",
+  "navigation.sections",
+  "navigation.tabs",
+  "navigation.top",
+  "search.highlight",
+]
+
+[[project.theme.palette]]
+scheme = "default"
+primary = "indigo"
+accent = "teal"
+toggle.icon = "lucide/moon"
+toggle.name = "Switch to dark mode"
+
+[[project.theme.palette]]
+scheme = "slate"
+primary = "indigo"
+accent = "teal"
+toggle.icon = "lucide/sun"
+toggle.name = "Switch to light mode"
+
+[project.markdown_extensions]
+admonition = {}
+attr_list = {}
+tables = {}
+toc.permalink = true
+pymdownx.details = {}
+pymdownx.highlight.anchor_linenums = true
+pymdownx.superfences.custom_fences = [
+  { name = "mermaid", class = "mermaid", format = "pymdownx.superfences.fence_code_format" },
+]
+pymdownx.tabbed.alternate_style = true
+pymdownx.tabbed.combine_header_slug = true

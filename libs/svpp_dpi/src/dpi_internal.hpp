@@ -1,13 +1,81 @@
+// =============================================================================
+// libs/svpp_dpi/src/dpi_internal.hpp — Private DPI-C Runtime & ABI Utilities
+// =============================================================================
+//
+// @file dpi_internal.hpp
+// @brief Shared private helpers, `OpenArrayBox` backing layout, scope guard,
+//        and cross-TU declarations for `svpp_dpi`.
+//
+// Invariants:
+//   - Shared scalar/alignment helpers (`Bit4ToSvLogic`, `SvLogicToBit4`,
+//     `AlignUp`, `ScopedDpiScopeGuard`) live here once for `dpi.cpp`,
+//     `dpi_fiber_abi.cpp`, and `dpi_export_shims.cpp`.
+//   - `OpenArrayBox` keeps `buf_cstr` pointers backed by `buf_string_storage`
+//     so `kString` open-array elements expose valid `const char**` storage.
+// =============================================================================
+
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "svpp/dpi/dpi.hpp"
 
 namespace svpp::dpi::detail {
+
+/// Converts a 4-state `Bit4` value to an IEEE 1800 Annex I `svLogic` scalar.
+[[nodiscard]] inline svLogic Bit4ToSvLogic(Bit4 b) noexcept {
+  switch (b) {
+    case Bit4::kZero:
+      return sv_0;
+    case Bit4::kOne:
+      return sv_1;
+    case Bit4::kZ:
+      return sv_z;
+    case Bit4::kX:
+      return sv_x;
+  }
+  return sv_x;
+}
+
+/// Converts an IEEE 1800 Annex I `svLogic` scalar to a 4-state `Bit4` value.
+[[nodiscard]] inline Bit4 SvLogicToBit4(svLogic s) noexcept {
+  switch (s & 3u) {
+    case sv_0:
+      return Bit4::kZero;
+    case sv_1:
+      return Bit4::kOne;
+    case sv_z:
+      return Bit4::kZ;
+    default:
+      return Bit4::kX;
+  }
+}
+
+/// Rounds @p offset up to the next multiple of power-of-two @p align.
+[[nodiscard]] inline size_t AlignUp(size_t offset, size_t align) noexcept {
+  return (offset + align - 1u) & ~(align - 1u);
+}
+
+/// RAII guard restoring the thread-local active DPI `svScope` on scope exit.
+struct ScopedDpiScopeGuard {
+  svScope prev = nullptr;
+
+  explicit ScopedDpiScopeGuard(svScope next_scope) noexcept : prev(svGetScope()) {
+    if (next_scope != nullptr) {
+      svSetScope(next_scope);
+    }
+  }
+  ScopedDpiScopeGuard() noexcept : prev(svGetScope()) {}
+  ~ScopedDpiScopeGuard() noexcept { svSetScope(prev); }
+
+  ScopedDpiScopeGuard(const ScopedDpiScopeGuard&) = delete;
+  ScopedDpiScopeGuard& operator=(const ScopedDpiScopeGuard&) = delete;
+};
 
 /// Concrete backing storage for an IEEE 1800-2023 §35.5.6.1 `svOpenArrayHandle`.
 struct OpenArrayBox {
@@ -29,6 +97,8 @@ struct OpenArrayBox {
   std::vector<svBitVecVal> buf_bit_vec;
   std::vector<svLogic> buf_logic_scalar;
   std::vector<svBit> buf_bit_scalar;
+  std::vector<std::string> buf_string_storage;
+  std::vector<const char*> buf_cstr;
 
   [[nodiscard]] void* DataPtr() noexcept;
   [[nodiscard]] const void* DataPtr() const noexcept;
@@ -42,6 +112,25 @@ void MarshalOpenArrayToBox(const sim::DpiOpenArrayData& src, OpenArrayBox& box);
 
 /// Marshals potentially mutated C elements from `OpenArrayBox` back into `sim::DpiOpenArrayData`.
 void MarshalBoxToOpenArray(const OpenArrayBox& box, sim::DpiOpenArrayData& dst);
+
+/// Normalizes an SV dimension index into `[0, dim.count)` using 64-bit arithmetic.
+[[nodiscard]] bool NormalizeDimIndex(const ir::ArrayDimInfo& dim, int idx,
+                                     size_t& out_norm) noexcept;
+
+/// Computes the byte address of linear element @p linear inside @p box.
+[[nodiscard]] void* ElemPtrAtLinear(OpenArrayBox* box, size_t linear) noexcept;
+
+/// Writes a 2-state canonical vector @p s into element @p ptr (checking `elem_dpi_type`).
+void PutBitVecAtPtr(OpenArrayBox* box, void* ptr, const svBitVecVal* s) noexcept;
+
+/// Reads element @p ptr into 2-state canonical vector @p d (checking `elem_dpi_type`).
+void GetBitVecAtPtr(const OpenArrayBox* box, const void* ptr, svBitVecVal* d) noexcept;
+
+/// Writes a 4-state canonical vector @p s into element @p ptr (checking `elem_dpi_type`).
+void PutLogicVecAtPtr(OpenArrayBox* box, void* ptr, const svLogicVecVal* s) noexcept;
+
+/// Reads element @p ptr into 4-state canonical vector @p d (checking `elem_dpi_type`).
+void GetLogicVecAtPtr(const OpenArrayBox* box, const void* ptr, svLogicVecVal* d) noexcept;
 
 /// Anchors open-array & part-select `extern "C"` symbols so dead-stripping never drops them.
 void RetainOpenArrayAbiSymbols() noexcept;

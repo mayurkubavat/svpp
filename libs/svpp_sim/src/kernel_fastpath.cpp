@@ -8,6 +8,10 @@
 // justified by `DesignLayoutCertificate` (matching `KernelSafety.layoutCertValid`).
 // =============================================================================
 
+/// @file kernel_fastpath.cpp
+/// @brief Certified check-free 1-word (<=32-bit) 2-state planar fast path for combinational/FF
+/// cones.
+
 #include <algorithm>
 #include <bit>
 #include <cstdint>

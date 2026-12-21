@@ -11,6 +11,10 @@
 //     and live signal/array state mutations.
 // =============================================================================
 
+/// @file dpi_export_runtime.cpp
+/// @brief IEEE 1800-2023 §35 DPI-C open-array marshaling, export dispatch, and context-task fiber
+/// runtime.
+
 #include <fmt/format.h>
 
 #include <algorithm>

@@ -7,6 +7,7 @@ import { backend, isTauriRuntime } from "../backend";
 import { SvppLogo } from "./Logo";
 import { PortalMenu } from "./PortalMenu";
 
+/** Single menu action entry or divider rendered inside {@link MenuBar}. */
 export type MenuItem =
   | {
       label: string;
@@ -19,11 +20,16 @@ export type MenuItem =
     }
   | { sep: true };
 
+/** Top-level dropdown menu definition for {@link MenuBar}. */
 export interface MenuDef {
   label: string;
   items: MenuItem[];
 }
 
+/**
+ * Top application menu bar and inline toolbar host with portal-rendered
+ * keyboard-navigable menus and macOS titlebar inset support.
+ */
 export function MenuBar({
   menus,
   macOverlay,

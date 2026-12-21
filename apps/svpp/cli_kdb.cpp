@@ -1,6 +1,6 @@
-// =============================================================================
-// apps/svpp/cli_kdb.cpp — `.svkdb` v1 Persistence, `informal` Bundle & CEX Replay
-// =============================================================================
+/// @file cli_kdb.cpp
+/// @brief `.svkdb` v1 persistence (`sv++ kdb-dump`), formal bundle export, and BTOR2
+///        counterexample replay (`sv++ replay-cex`) (`apps/svpp`).
 
 #include <fmt/format.h>
 #include <yyjson.h>
@@ -8,6 +8,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -54,11 +55,19 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg(argv[i]);
-    if (arg == "-o" && i + 1 < argc) {
+    if (arg == "-o") {
+      if (i + 1 >= argc) {
+        fmt::print(stderr, "sv++ kdb-dump: missing argument for option '-o'\n");
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       out_kdb = argv[++i];
       continue;
     }
-    if (arg == "--bundle" && i + 1 < argc) {
+    if (arg == "--bundle") {
+      if (i + 1 >= argc) {
+        fmt::print(stderr, "sv++ kdb-dump: missing argument for option '--bundle'\n");
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       bundle_dir = argv[++i];
       continue;
     }
@@ -151,7 +160,7 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
   }
 
   sv::kdb::KdbSnapshot snap;
-  snap.producer = "sv++ / svlang-c++ 0.6.2";
+  snap.producer = fmt::format("sv++ {}", kSvppVersion);
   snap.netlist = std::move(*nl);
 
   std::vector<sv::ir_power::LpViolation> lp_violations;
@@ -223,13 +232,32 @@ int HandleReplayCexSubcommand(int argc, char** argv) {
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg(argv[i]);
-    if (arg == "--kdb" && i + 1 < argc) {
+    auto need_val = [&]() -> bool {
+      if (i + 1 >= argc) {
+        fmt::print(stderr, "sv++ replay-cex: missing argument for option '{}'\n", arg);
+        return false;
+      }
+      return true;
+    };
+    if (arg == "--kdb") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       kdb_path = argv[++i];
-    } else if (arg == "--witness" && i + 1 < argc) {
+    } else if (arg == "--witness") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       witness_path = argv[++i];
-    } else if (arg == "--vcd" && i + 1 < argc) {
+    } else if (arg == "--vcd") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       vcd_path = argv[++i];
-    } else if (arg == "--emit-tb" && i + 1 < argc) {
+    } else if (arg == "--emit-tb") {
+      if (!need_val()) {
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       emit_tb_path = argv[++i];
     } else if (arg == "--json") {
       json_mode = true;
@@ -284,9 +312,14 @@ int HandleReplayCexSubcommand(int argc, char** argv) {
   if (emit_tb_path.has_value()) {
     tb_file = *emit_tb_path;
   } else {
+    std::error_code ec;
+    const auto tmp_dir = std::filesystem::temp_directory_path(ec);
+    if (ec || tmp_dir.empty()) {
+      fmt::print(stderr, "sv++ replay-cex: cannot resolve temp directory: {}\n", ec.message());
+      return static_cast<int>(svpp::ExitCode::kUsage);
+    }
     const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    tb_file = std::filesystem::temp_directory_path() /
-              fmt::format("svpp_cex_replay_{}_{}.sv", snap->netlist.top_name, ts);
+    tb_file = tmp_dir / fmt::format("svpp_cex_replay_{}_{}.sv", snap->netlist.top_name, ts);
     cleanup_tb = true;
   }
   {
@@ -314,9 +347,10 @@ int HandleReplayCexSubcommand(int argc, char** argv) {
     return static_cast<int>(svpp::ExitCode::kCompile);
   }
 
-  svpp::sim::Kernel kernel(*design);
+  // Declare WaveDb and recorder BEFORE kernel so kernel is destroyed first.
   svpp::wavedb::WaveDb wavedb;
   std::unique_ptr<svpp::wavedb::WaveDbRecorder> rec;
+  svpp::sim::Kernel kernel(*design);
   if (vcd_path.has_value()) {
     rec = std::make_unique<svpp::wavedb::WaveDbRecorder>(wavedb, *design);
     rec->CaptureInitial(kernel.State());
@@ -324,6 +358,7 @@ int HandleReplayCexSubcommand(int argc, char** argv) {
   }
 
   auto run_res = kernel.Run();
+  kernel.SetPhaseHook(nullptr);
   if (!run_res.has_value()) {
     fmt::print(stderr, "sv++ replay-cex: {}\n", run_res.error().Format());
     return static_cast<int>(svpp::ExitCode::kRuntime);

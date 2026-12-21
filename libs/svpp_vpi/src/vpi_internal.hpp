@@ -1,9 +1,29 @@
+// =============================================================================
+// libs/svpp_vpi/src/vpi_internal.hpp — Private VPI Session & Handle Internals
+// =============================================================================
+//
+// @file vpi_internal.hpp
+// @brief Shared private handle representation, generate-scope hierarchy tables,
+//        IP-protection checks, bit-index normalization, and `VpiSession::Impl`
+//        declaration shared across `svpp_vpi` translation units.
+//
+// Invariants:
+//   - `NormalizeSignalBitIndex()` is the single source of truth for mapping SV
+//     packed `[msb:lsb]` user indices to 0-based bit offsets (shared by
+//     `vpi_handles.cpp` and `vpi_uvm_hdl.cpp`).
+//   - `IsHandleVpiAllowed()` enforces IEEE 1735 IP-protection rights across
+//     signals, arrays, parameters, generate scopes, modpaths, tchks, and
+//     primitives.
+//   - `VpiSession::Impl` forwards all `sim::PhaseHook` virtuals to `prev_hook`.
+// =============================================================================
+
 #pragma once
 
 #include <array>
 #include <cstdint>
 #include <deque>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -35,7 +55,7 @@ struct HandleObj {
   HandleKind kind = HandleKind::kScope;
   uint32_t index = 0;       ///< Primary ID (scope/signal/array/gen_arr/gen_scope/cb_idx)
   uint32_t sub_index = 0;   ///< Secondary ID (bit_offset/field_idx/param_idx/linear_base)
-  uint32_t dim_depth = 0;   ///< For `kArraySlice`: number of dimensions already indexed
+  uint32_t dim_depth = 0;   ///< For `kArraySlice`/`kArrayWord`: number of dimensions indexed
   int32_t user_index = 0;   ///< SV user index for `vpiIndex` (`kBitSelect`, `kArrayWord`, etc.)
   int32_t const_int = 0;    ///< Value for `kConstInt`
   uint32_t pool_slot = 0;   ///< Slot index in `transient_pool` (when `!is_static`)
@@ -54,6 +74,7 @@ struct GenScopeEntry {
 struct GenScopeNode {
   uint32_t id = 0;
   uint32_t array_id = 0;
+  ScopeId owner_scope = ScopeId::Invalid();
   int32_t gen_index = 0;
   vpiHandle parent_scope = nullptr;
   std::string name;
@@ -66,6 +87,7 @@ struct GenScopeNode {
 
 struct GenScopeArrayNode {
   uint32_t id = 0;
+  ScopeId owner_scope = ScopeId::Invalid();
   vpiHandle parent_scope = nullptr;
   std::string name;
   std::string full_path;
@@ -80,7 +102,7 @@ struct RegisteredCb {
   PLI_INT32 (*rtn)(p_cb_data) = nullptr;
   vpiHandle obj = nullptr;
   PLI_BYTE8* user_data = nullptr;
-  PLI_INT32 value_format = vpiBinStrVal;
+  PLI_INT32 value_format = vpiSuppressVal;
   uint32_t generation = 0;
   // Indexed watcher metadata for O(1) lookup & unregister.
   HandleKind watch_kind = HandleKind::kScope;
@@ -100,10 +122,43 @@ std::optional<PLI_BYTE8*> GetDelayObjStrProp(VpiSession::Impl& ctx, const Handle
                                              PLI_INT32 property);
 bool TryFillSignalStrengthVal(VpiSession::Impl& ctx, SignalId sig, uint32_t bit,
                               p_vpi_value value_p);
+void DynCloseLib(void* lib) noexcept;
 
 /// Encodes `(ArrayId, linear_idx)` into a single 64-bit lookup key.
 inline constexpr uint64_t MakeArrayWatchKey(uint32_t arr_idx, uint32_t linear_idx) noexcept {
   return (static_cast<uint64_t>(arr_idx) << 32u) | static_cast<uint64_t>(linear_idx);
+}
+
+/// Computes the 0-based bit offset inside a packed signal `[msb:lsb]` for user index `indx`.
+[[nodiscard]] inline std::optional<uint32_t> NormalizeSignalBitIndex(const ir::SimSignal& sig,
+                                                                     int32_t indx) noexcept {
+  if (sig.width == 0u) {
+    return std::nullopt;
+  }
+  const int64_t idx64 = static_cast<int64_t>(indx);
+  const int64_t msb64 = static_cast<int64_t>(sig.msb);
+  const int64_t lsb64 = static_cast<int64_t>(sig.lsb);
+  if (msb64 >= lsb64) {
+    if (idx64 < lsb64 || idx64 > msb64) {
+      return std::nullopt;
+    }
+    const auto off = static_cast<uint64_t>(idx64 - lsb64);
+    return (off < sig.width) ? std::optional<uint32_t>(static_cast<uint32_t>(off)) : std::nullopt;
+  }
+  if (idx64 > lsb64 || idx64 < msb64) {
+    return std::nullopt;
+  }
+  const auto off = static_cast<uint64_t>(lsb64 - idx64);
+  return (off < sig.width) ? std::optional<uint32_t>(static_cast<uint32_t>(off)) : std::nullopt;
+}
+
+/// Computes the stride (number of leaf elements) per step along dimension `dim_idx`.
+[[nodiscard]] inline uint32_t ArrayDimStride(const ir::SimArray& arr, size_t dim_idx) noexcept {
+  uint32_t stride = 1u;
+  for (size_t d = dim_idx + 1u; d < arr.dims.size(); ++d) {
+    stride *= std::max<uint32_t>(1u, arr.dims[d].count);
+  }
+  return stride;
 }
 
 inline Logic4 ExtractBitSlice(const Logic4& full, uint32_t lsb, uint32_t width,
@@ -115,24 +170,6 @@ inline Logic4 ExtractBitSlice(const Logic4& full, uint32_t lsb, uint32_t width,
     }
   }
   return out;
-}
-
-/// Returns false if IEEE 1735-2014 IP protection rights forbid VPI introspection of `obj`.
-inline bool IsHandleVpiAllowed(const ir::SimDesign& design, const HandleObj& obj) noexcept {
-  switch (obj.kind) {
-    case HandleKind::kSignal:
-    case HandleKind::kBitSelect:
-    case HandleKind::kStructMember:
-      return design.IsSignalVpiAllowed(SignalId(obj.index));
-    case HandleKind::kArray:
-    case HandleKind::kArraySlice:
-    case HandleKind::kArrayWord:
-      return design.IsArrayVpiAllowed(ArrayId(obj.index));
-    case HandleKind::kParameter:
-      return design.IsScopeVpiAllowed(ScopeId(obj.index));
-    default:
-      return true;
-  }
 }
 
 struct VpiSession::Impl final : public sim::PhaseHook,
@@ -197,7 +234,7 @@ struct VpiSession::Impl final : public sim::PhaseHook,
 
   // Persistent simulator info for `vpi_get_vlog_info` (never evicted by scratch rings).
   std::string product_name = "svpp";
-  std::string product_version = "1.11.0";
+  std::string product_version = "1.12.0";
   std::vector<std::string> vlog_args;
   std::vector<PLI_BYTE8*> vlog_argv_ptrs;
 
@@ -236,6 +273,41 @@ struct VpiSession::Impl final : public sim::PhaseHook,
                      ProcessId driver) override;
   void OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr, uint32_t linear_idx,
                           const Logic4& value, ProcessId driver) override;
+  void OnBranchDecision(const sim::BranchDecision& decision) override {
+    if (prev_hook != nullptr) {
+      prev_hook->OnBranchDecision(decision);
+    }
+  }
+  void OnAssertionEvent(const sim::AssertionEvent& event) override {
+    if (prev_hook != nullptr) {
+      prev_hook->OnAssertionEvent(event);
+    }
+  }
+  void OnIllegalBinHit(const sim::IllegalBinHit& hit) override {
+    if (prev_hook != nullptr) {
+      prev_hook->OnIllegalBinHit(hit);
+    }
+  }
+  void OnPowerDomainEvent(const sim::PowerDomainEvent& event) override {
+    if (prev_hook != nullptr) {
+      prev_hook->OnPowerDomainEvent(event);
+    }
+  }
+  void OnPstTransitionEvent(const sim::PstTransitionEvent& event) override {
+    if (prev_hook != nullptr) {
+      prev_hook->OnPstTransitionEvent(event);
+    }
+  }
+  void OnDumpControl(const sim::DumpControlEvent& event) override {
+    if (prev_hook != nullptr) {
+      prev_hook->OnDumpControl(event);
+    }
+  }
+  void OnTransactionEvent(const sim::TransactionEvent& event) override {
+    if (prev_hook != nullptr) {
+      prev_hook->OnTransactionEvent(event);
+    }
+  }
   void OnPostponed(uint64_t time, const StateBuffer& state) override {
     if (prev_hook != nullptr) {
       prev_hook->OnPostponed(time, state);
@@ -252,6 +324,63 @@ struct VpiSession::Impl final : public sim::PhaseHook,
   bool Release(std::string_view path) override;
   std::optional<Logic4> ReleaseAndRead(std::string_view path, uint32_t out_width) override;
 };
+
+/// Returns false if IEEE 1735-2014 IP protection rights forbid VPI introspection of `obj`.
+[[nodiscard]] inline bool IsHandleVpiAllowed(const VpiSession::Impl& ctx,
+                                             const HandleObj& obj) noexcept {
+  switch (obj.kind) {
+    case HandleKind::kSignal:
+    case HandleKind::kBitSelect:
+    case HandleKind::kStructMember:
+      return ctx.design.IsSignalVpiAllowed(SignalId(obj.index));
+    case HandleKind::kArray:
+    case HandleKind::kArraySlice:
+    case HandleKind::kArrayWord:
+      return ctx.design.IsArrayVpiAllowed(ArrayId(obj.index));
+    case HandleKind::kParameter:
+      return ctx.design.IsScopeVpiAllowed(ScopeId(obj.index));
+    case HandleKind::kGenScopeArray:
+      if (obj.index < ctx.gen_arrays.size() && ctx.gen_arrays[obj.index].owner_scope.IsValid()) {
+        return ctx.design.IsScopeVpiAllowed(ctx.gen_arrays[obj.index].owner_scope);
+      }
+      return true;
+    case HandleKind::kGenScope:
+      if (obj.index < ctx.gen_scopes.size() && ctx.gen_scopes[obj.index].owner_scope.IsValid()) {
+        return ctx.design.IsScopeVpiAllowed(ctx.gen_scopes[obj.index].owner_scope);
+      }
+      return true;
+    case HandleKind::kModPath: {
+      const sim::GlsTimingEngine* gls = ctx.kernel.MutableGlsTiming();
+      if (gls != nullptr) {
+        if (const auto view = gls->GetSpecifyPathDelay(obj.index);
+            view.has_value() && view->scope.IsValid()) {
+          return ctx.design.IsScopeVpiAllowed(view->scope);
+        }
+      }
+      return true;
+    }
+    case HandleKind::kTchk: {
+      const sim::GlsTimingEngine* gls = ctx.kernel.MutableGlsTiming();
+      if (gls != nullptr) {
+        if (const auto view = gls->GetTimingCheckLimits(obj.index);
+            view.has_value() && view->scope.IsValid()) {
+          return ctx.design.IsScopeVpiAllowed(view->scope);
+        }
+      }
+      return true;
+    }
+    case HandleKind::kPrimitive: {
+      ScopeId ps = ScopeId::Invalid();
+      if (ctx.kernel.GetGateSwitchPrimitiveDelay(obj.index, &ps, nullptr).has_value() &&
+          ps.IsValid()) {
+        return ctx.design.IsScopeVpiAllowed(ps);
+      }
+      return true;
+    }
+    default:
+      return true;
+  }
+}
 
 VpiSession::Impl*& ActiveVpiImpl() noexcept;
 void RetainUvmHdlSymbols() noexcept;

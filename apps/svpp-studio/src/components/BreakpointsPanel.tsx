@@ -13,6 +13,10 @@ import type {
   SignalSummary,
 } from "../types";
 
+/**
+ * Breakpoints & Live Forces panel (`svDebug`) managing line, signal-watch,
+ * and time breakpoints alongside active IEEE 1800 force/deposit/release controls.
+ */
 export function BreakpointsPanel({
   breakpoints,
   activeForces,

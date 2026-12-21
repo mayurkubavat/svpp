@@ -1,4 +1,4 @@
-// VCS / Xcelium (SimVision)-style split Design Explorer:
+// svTree split Design Explorer:
 // - Top pane (`design-hierarchy-tree`): collapsible nested SV scope/instance tree
 //   with monochrome 14px SVG scope icons, kind badge, signal count, and keyboard arrow navigation.
 // - Bottom pane (`design-signals-table`): clean 3-column signals table
@@ -8,6 +8,7 @@
 // - Right-click Portal context menu (`explorer-signal-context-menu`) rendered at `z-index: 10000`.
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useWindowDrag } from "../hooks/useWindowDrag";
 import {
   ChevronDownIcon,
   ChevronRightIcon,
@@ -19,12 +20,14 @@ import {
 } from "./Icons";
 import { PortalMenu } from "./PortalMenu";
 import type { ScopeNode, SignalSummary } from "../types";
+import { DND_SIGNAL_MIME, DND_SIGNALS_MIME } from "../waveform/waveDnd";
 
-export const DND_SIGNAL_MIME = "application/x-svpp-signal";
-export const DND_SIGNALS_MIME = "application/x-svpp-signals";
+export { DND_SIGNAL_MIME, DND_SIGNALS_MIME };
 
+/** Structural kind inferred for a SystemVerilog hierarchy scope segment. */
 export type HierarchyScopeKind = "module" | "instance" | "interface" | "generate" | "package";
 
+/** Tree node representing a SystemVerilog scope and its direct/recursive signals. */
 export interface HierarchyTreeNode {
   fullPath: string;
   label: string;
@@ -37,6 +40,14 @@ export interface HierarchyTreeNode {
   children: HierarchyTreeNode[];
 }
 
+/**
+ * Infers the SystemVerilog scope kind (module, instance, interface, generate,
+ * or package) from a hierarchy path segment and nesting depth.
+ *
+ * @param segment - Leaf scope segment name.
+ * @param depth - Zero-based nesting depth in the hierarchy tree.
+ * @returns Inferred {@link HierarchyScopeKind}.
+ */
 export function inferScopeKind(segment: string, depth: number): HierarchyScopeKind {
   const low = segment.toLowerCase();
   if (segment.includes("::") || low.endsWith("_pkg") || low.startsWith("pkg_") || low === "pkg") {
@@ -57,6 +68,12 @@ export function inferScopeKind(segment: string, depth: number): HierarchyScopeKi
   return depth === 0 ? "module" : "instance";
 }
 
+/**
+ * Returns the compact display badge text for a {@link HierarchyScopeKind}.
+ *
+ * @param kind - Scope kind to format.
+ * @returns Short monospace label (`"mod"`, `"inst"`, `"if"`, `"gen"`, or `"pkg"`).
+ */
 export function scopeKindBadge(kind: HierarchyScopeKind): string {
   switch (kind) {
     case "module":
@@ -72,6 +89,13 @@ export function scopeKindBadge(kind: HierarchyScopeKind): string {
   }
 }
 
+/**
+ * Builds a nested hierarchy tree from flat dot-delimited {@link ScopeNode} records,
+ * computing deduplicated recursive signal lists and counts per node.
+ *
+ * @param scopes - Flat list of elaborated scopes from the workspace summary.
+ * @returns Top-level hierarchy tree roots.
+ */
 export function buildHierarchyTree(scopes: ScopeNode[]): HierarchyTreeNode[] {
   const nodeMap = new Map<string, HierarchyTreeNode>();
   const roots: HierarchyTreeNode[] = [];
@@ -254,6 +278,7 @@ function copyTextFallback(text: string) {
   }
 }
 
+/** Props for {@link DesignTree}. */
 export interface DesignTreeProps {
   scopes: ScopeNode[];
   selectedSignal: string | null;
@@ -271,6 +296,10 @@ export interface DesignTreeProps {
   onCopyPath?: (path: string) => void;
 }
 
+/**
+ * Split svTree Design Explorer rendering a collapsible hierarchy tree above
+ * a filterable multi-select signals table with Drag-and-Drop and context menus.
+ */
 export function DesignTree({
   scopes,
   selectedSignal,
@@ -307,6 +336,7 @@ export function DesignTree({
   const rootRef = useRef<HTMLDivElement | null>(null);
   const filterInputRef = useRef<HTMLInputElement | null>(null);
   const signalsListRef = useRef<HTMLDivElement | null>(null);
+  const { startDrag } = useWindowDrag();
 
   const treeRoots = useMemo(() => buildHierarchyTree(scopes), [scopes]);
   const visibleNodes = useMemo(
@@ -501,16 +531,12 @@ export function DesignTree({
     const rect = container.getBoundingClientRect();
     if (rect.height <= 0) return;
 
-    const onMove = (ev: MouseEvent) => {
-      const pct = ((ev.clientY - rect.top) / rect.height) * 100;
-      setSplitPct(Math.max(20, Math.min(72, Math.round(pct))));
-    };
-    const onUp = () => {
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    startDrag({
+      onMove: (ev) => {
+        const pct = ((ev.clientY - rect.top) / rect.height) * 100;
+        setSplitPct(Math.max(20, Math.min(72, Math.round(pct))));
+      },
+    });
   };
 
   const multipleScopes = nodeByPath.size > 1;
@@ -539,7 +565,7 @@ export function DesignTree({
         }
       }}
     >
-      {/* Top Pane: VCS / Xcelium (SimVision)-Style Collapsible Design Hierarchy Tree */}
+      {/* Top Pane: svTree Collapsible Design Hierarchy Tree */}
       <section
         className="explorer-hier-pane"
         style={{ flexBasis: `${splitPct}%` }}
@@ -648,7 +674,7 @@ export function DesignTree({
         onMouseDown={startSplitResize}
       />
 
-      {/* Bottom Pane: Clean SimVision-Style Signals Table (ZERO inline row buttons) */}
+      {/* Bottom Pane: Clean svTree Signals Table (ZERO inline row buttons) */}
       <section
         className="explorer-signals-pane"
         data-testid="design-signals-table"

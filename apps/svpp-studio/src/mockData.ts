@@ -11,6 +11,7 @@ import type {
   WorkspaceSummary,
 } from "./types";
 
+/** Bundled SystemVerilog source texts for the interactive runnable demos. */
 export const DEMO_SOURCES: Record<string, string> = {
   "demo/x_origin_pipe.sv": `module x_origin_pipe;
   logic clk = 0;
@@ -157,6 +158,7 @@ function busSeg(
   };
 }
 
+/** Builds a deterministic `find_x_origin` evidence packet for the X-Origin pipeline demo. */
 export function createMockXOriginEvidence(): EvidencePacket {
   return {
     schema: "svpp.evidence/1",
@@ -259,6 +261,7 @@ export function createMockXOriginEvidence(): EvidencePacket {
   };
 }
 
+/** Creates a complete preview/test {@link WorkspaceSummary} for the selected demo scenario. */
 export function createMockWorkspace(demo: DemoKey = "x-origin"): WorkspaceSummary {
   if (demo === "tristate") {
     const ui: UiState = {
@@ -534,6 +537,7 @@ export function createMockWorkspace(demo: DemoKey = "x-origin"): WorkspaceSummar
   };
 }
 
+/** Synthesizes a 4-state {@link WaveformWindowPayload} aligned with the workspace viewport. */
 export function createMockWaveformWindow(ws: WorkspaceSummary): WaveformWindowPayload {
   const vp = ws.ui_state.viewport;
   const coneSet = new Set(ws.ui_state.highlighted_cone);

@@ -9,25 +9,29 @@ Link against CMake target `svpp::sdk` (or install with `cmake --install`). Only 
 | Symbol | Description |
 | :--- | :--- |
 | `struct ApiVersion` | Semantic version tuple of the linked `svpp::sdk` library. |
-| `[[nodiscard]] ApiVersion GetApiVersion()` | Returns the version of the linked `svpp` runtime. |
+| `[[nodiscard]] ApiVersion GetApiVersion()` | Returns the version of the linked `svpp` runtime. @return Semantic API and product version descriptor. |
 | `struct CompileOptions` | Compilation & elaboration options for `Session::CompileString` / `Session::CompileFiles`. |
 | `struct RunOptions` | Execution options for `Session::Run`. |
 | `struct CompileSummary` | Summary returned by `Session::CompileString` / `Session::CompileFiles`. |
 | `struct RunSummary` | Summary returned by `Session::Run`. |
 | `struct SignalSnapshot` | Single-signal 4-state snapshot read from a live or completed `Session`. |
 | `class Session` | High-level, PIMPL-isolated IEEE 1800-2023 simulation & evidence session (`svpp::v1`). |
-| `[[nodiscard]] CompileSummary CompileString(std::string virtual_path, std::string content,` | Compiles and lowers an in-memory SystemVerilog source string into this session. |
-| `[[nodiscard]] CompileSummary CompileFiles(const std::vector<std::filesystem::path>& files,` | Compiles and lowers one or more SystemVerilog source files on disk into this session. |
-| `[[nodiscard]] bool HasDesign() const noexcept` | Returns true if a compiled design is loaded in this session. |
-| `[[nodiscard]] RunSummary Run(const RunOptions& options =` | Executes the compiled design and populates the in-memory `WaveDb` (when `record_waves`). |
-| `[[nodiscard]] std::vector<std::string> SignalPaths() const` | Returns all hierarchical signal paths in the compiled design. |
-| `[[nodiscard]] std::optional<SignalSnapshot> ReadSignal(std::string_view signal_path) const` | Reads the current settled 4-state value of `signal_path` from the simulation state. |
-| `[[nodiscard]] std::string InspectStateJson(uint64_t time, std::string_view glob_pattern = "*",` | Returns a bounded `svpp.evidence/1` JSON snapshot of signals matching `glob_pattern` at `time`. |
-| `[[nodiscard]] std::string ActiveDriverConeJson(std::string_view signal_path, uint64_t time,` | Returns a bounded `svpp.evidence/1` JSON backward active driver cone for `signal_path` at `time`. |
-| `[[nodiscard]] std::string FindXOriginJson(std::string_view signal_path, uint64_t time,` | Returns a bounded `svpp.evidence/1` JSON causal X-origin chain for `signal_path` at `time`. |
-| `[[nodiscard]] std::string WriteVcd(const std::filesystem::path& path) const` | Writes the recorded waveform database to IEEE 1364 VCD format; returns empty string on success or an error message on failure. |
-| `[[nodiscard]] std::string WriteFst(const std::filesystem::path& path) const` | Writes the recorded waveform database to compressed binary FST format; returns empty string on success or an error message on failure. |
-| `[[nodiscard]] static std::string DiffTraceFilesJson(const std::filesystem::path& lhs_path,` | Compares two waveform files (`.vcd` or `.fst`) and returns `svpp.evidence/1` `diff_traces` JSON, or an error JSON object if loading fails. |
+| `Session()` | Constructs an empty simulation session. |
+| `~Session()` | Destroys the session and releases all internal design, kernel, and waveform state. |
+| `Session(Session&& other) noexcept` | Move-constructs a session, transferring ownership of the underlying PIMPL state. @param other Source session to move from. |
+| `Session& operator=(Session&& other) noexcept` | Move-assigns a session, transferring ownership of the underlying PIMPL state. @param other Source session to move from. @return Reference to `*this`. |
+| `[[nodiscard]] CompileSummary CompileString(std::string virtual_path, std::string content, const CompileOptions& options = {})` | Compiles and lowers an in-memory SystemVerilog source string into this session. @param virtual_path Logical source filename used in diagnostics. @param content SystemVerilog source text. @param options Compilation and elaboration options. @return `CompileSummary` with status and serialized diagnostics. |
+| `[[nodiscard]] CompileSummary CompileFiles(const std::vector<std::filesystem::path>& files, const CompileOptions& options = {})` | Compiles and lowers one or more SystemVerilog source files on disk into this session. @param files Ordered list of SystemVerilog source file paths. @param options Compilation and elaboration options. @return `CompileSummary` with status and serialized diagnostics. |
+| `[[nodiscard]] bool HasDesign() const noexcept` | Returns true if a compiled design is loaded in this session. @return `true` when a valid compiled design is loaded. |
+| `[[nodiscard]] RunSummary Run(const RunOptions& options = {})` | Executes the compiled design and populates the in-memory `WaveDb` (when `record_waves`). @param options Execution, X-propagation, plusarg, and waveform options. @return `RunSummary` containing status, timing metrics, stdout, or error message. |
+| `[[nodiscard]] std::vector<std::string> SignalPaths() const` | Returns all hierarchical signal paths in the compiled design. @return Vector of hierarchical signal paths (empty if no design is loaded). |
+| `[[nodiscard]] std::optional<SignalSnapshot> ReadSignal(std::string_view signal_path) const` | Reads the current settled 4-state value of `signal_path` from the simulation state. @param signal_path Hierarchical path of the signal to inspect. @return `SignalSnapshot` if the signal exists and a kernel state is available. |
+| `[[nodiscard]] std::string InspectStateJson(uint64_t time, std::string_view glob_pattern = "*", size_t max_signals = 64, size_t budget_bytes = 65536) const` | Returns a bounded `svpp.evidence/1` JSON snapshot of signals matching `glob_pattern` at `time`. @param time Simulation timestamp to inspect. @param glob_pattern Wildcard filter over hierarchical signal paths. @param max_signals Maximum number of matching signals to include. @param budget_bytes Maximum serialized JSON byte budget. @return Bounded `svpp.evidence/1` JSON string (or `"{}"` if no waveform DB exists). |
+| `[[nodiscard]] std::string ActiveDriverConeJson(std::string_view signal_path, uint64_t time, uint32_t max_depth = 4, size_t budget_bytes = 65536) const` | Returns a bounded `svpp.evidence/1` JSON backward active driver cone for `signal_path` at `time`. @param signal_path Target hierarchical signal path. @param time Simulation timestamp for the backward cone trace. @param max_depth Maximum backward driver traversal depth. @param budget_bytes Maximum serialized JSON byte budget. @return Bounded `svpp.evidence/1` JSON string (or `"{}"` if no waveform DB exists). |
+| `[[nodiscard]] std::string FindXOriginJson(std::string_view signal_path, uint64_t time, uint32_t max_depth = 6, size_t budget_bytes = 65536) const` | Returns a bounded `svpp.evidence/1` JSON causal X-origin chain for `signal_path` at `time`. @param signal_path Target hierarchical signal path. @param time Simulation timestamp where X is observed. @param max_depth Maximum backward causal traversal depth. @param budget_bytes Maximum serialized JSON byte budget. @return Bounded `svpp.evidence/1` JSON string (or `"{}"` if no waveform DB exists). |
+| `[[nodiscard]] std::string WriteVcd(const std::filesystem::path& path) const` | Writes the recorded waveform database to IEEE 1364 VCD format. @param path Destination VCD file path. @return Empty string on success, or a human-readable error message on failure. |
+| `[[nodiscard]] std::string WriteFst(const std::filesystem::path& path) const` | Writes the recorded waveform database to compressed binary FST format. @param path Destination FST file path. @return Empty string on success, or a human-readable error message on failure. |
+| `[[nodiscard]] static std::string DiffTraceFilesJson(const std::filesystem::path& lhs_path, const std::filesystem::path& rhs_path, std::string_view glob_pattern = "*", size_t max_diffs = 32)` | Compares two waveform files (`.vcd` or `.fst`) and returns `svpp.evidence/1` `diff_traces` JSON, or an error JSON object if loading fails. @param lhs_path Baseline waveform file path. @param rhs_path Candidate waveform file path. @param glob_pattern Wildcard filter over hierarchical signal paths. @param max_diffs Maximum number of divergence entries to include. @return JSON string containing the diff packet or an escaped `{"error":"..."}` object. |
 
 ## Frozen IEEE 1800 C Interop Headers (`DPI-C` & `VPI`)
 
@@ -49,12 +53,12 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | :--- | ---: | :--- |
 | `svpp_ai` | 2 | `ToolExecutionResult`, `ToolCallEvent`, `ToolDoneEvent`, `ChatUiToolRecord`, `ChatUiMessage`, `ChatThread`, `AgentTurnCallbacks`, `AgentTurnResult` ... |
 | `svpp_ams` | 1 | `ScaCosimAdapter` |
-| `svpp_base` | 7 | `SignalLayout`, `ArrayLayout`, `BranchKind`, `StagedBranch`, `StagedWrite`, `StagedArrayWrite`, `alignas`, `DesignLayoutCertificate` ... |
+| `svpp_base` | 8 | `SignalLayout`, `ArrayLayout`, `BranchKind`, `StagedBranch`, `StagedWrite`, `StagedArrayWrite`, `PartitionWriteLog`, `DesignLayoutCertificate` ... |
 | `svpp_crave` | 1 | `CraveBackend`, `CraveOptions` |
 | `svpp_dpi` | 1 | `ScopedOpenArrayHandle`, `BoxDeleter`, `DpiLibrary`, `DpiScopeTable`, `ScopeEntry`, `ExportFullEntry`, `DpiRuntime` |
 | `svpp_fc4sc` | 1 | — |
 | `svpp_frontend` | 4 | `IpKeyRequest`, `IpKeyStore`, `ProtectedEnvelopeMeta`, `IpEncryptOptions`, `IpDecryptBufferResult`, `CompilationUnitMode`, `CompileOptions`, `CompileResult` ... |
-| `svpp_ir` | 6 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
+| `svpp_ir` | 10 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
 | `svpp_lp` | 1 | — |
 | `svpp_mcp` | 1 | `SessionFactories`, `McpServer`, `Session` |
 | `svpp_query` | 1 | `EdgeQueryKind`, `EdgeHit`, `FirstXHit`, `TraceIndex`, `WhatIfMutation`, `SignalDiff`, `WhatIfReport`, `JournalEntry` ... |

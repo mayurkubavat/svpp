@@ -13,6 +13,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { backend } from "../backend";
+import { useWindowDrag } from "../hooks/useWindowDrag";
 import { useStudioStore } from "../store/studioStore";
 import type { ThemeId } from "../themes";
 import type {
@@ -30,7 +31,6 @@ import {
   findDisplayRowAtY,
   renderWaveformCanvas,
   RULER_H,
-  type DisplayRow,
   type HoverSnapIndicator,
 } from "../waveform/canvasRenderer";
 import {
@@ -38,7 +38,6 @@ import {
   deriveCausalRelations,
 } from "../waveform/diagramOverlays";
 import {
-  colorHexForPreset,
   formatC1Value,
   formatSegValue,
   TRACE_COLOR_PRESETS,
@@ -52,7 +51,12 @@ import {
   snapToTimescale,
 } from "../waveform/timescale";
 import { TraceContextMenu } from "../waveform/TraceContextMenu";
+import { TraceLabelGutter } from "../waveform/TraceLabelGutter";
 import { buildTraceDisplayRows } from "../waveform/traceRows";
+import {
+  useTraceKeyboard,
+  type TraceContextMenuTarget,
+} from "../waveform/useTraceKeyboard";
 import {
   ALLOWED_WAVE_DND_MIMES,
   DND_REORDER_MIME,
@@ -70,7 +74,6 @@ import {
   WaveVerticalScrollbar,
 } from "../waveform/WaveScrollbars";
 import {
-  findAdjacentTransition,
   findNextWaveMatch,
   type WaveSearchMode,
 } from "../waveform/waveSearch";
@@ -88,11 +91,7 @@ export {
   TRACE_COLOR_PRESETS,
 };
 
-interface ContextMenuState {
-  x: number;
-  y: number;
-  path: string;
-}
+type ContextMenuState = TraceContextMenuTarget;
 
 interface RubberBandState {
   startX: number;
@@ -121,6 +120,13 @@ type PointerGesture =
       moved: boolean;
     };
 
+/**
+ * Interactive 4-state digital and analog waveform viewer (`svWave`).
+ *
+ * Combines a HiDPI Canvas2D waveform stage, synchronized signal/group gutter,
+ * pointer rubber-band zoom & pan, magnetic edge snapping, named markers,
+ * timing relation overlays, and keyboard navigation.
+ */
 export function TraceView({
   waveform,
   annotations,
@@ -264,6 +270,7 @@ export function TraceView({
   const [isPanning, setIsPanning] = useState(false);
 
   const gestureRef = useRef<PointerGesture | null>(null);
+  const { startDrag: startWindowDrag } = useWindowDrag();
   const camRef = useRef<{ start: number; end: number; initialized: boolean; rafId: number }>({
     start: 0,
     end: 100,
@@ -493,341 +500,37 @@ export function TraceView({
     ],
   );
 
-  // Waveform keyboard shortcuts: ↑/↓/Home/End/PgUp/PgDn row navigation, ←/→ pan & ⇧←/⇧→ C1 step,
-  // Enter/Space expand/collapse bus/group, Alt+↑/↓ reorder, G/⇧G group, ⌘F search, Shift+F10 menu,
-  // M, A, [, ], Tab/⇧Tab/N, Ctrl+D, L, Delete/Backspace, 0–6 color.
-  useEffect(() => {
-    const scrollDisplayRowIntoView = (item: DisplayRow) => {
-      const grid = traceGridRef.current;
-      if (!grid) return;
-      const viewH = grid.clientHeight || viewportH;
-      if (viewH <= RULER_H + 8) return;
-      const topBound = grid.scrollTop + RULER_H;
-      const botBound = grid.scrollTop + viewH;
-      let nextScroll: number | null = null;
-      if (item.y < topBound) {
-        nextScroll = Math.max(0, item.y - RULER_H);
-      } else if (item.y + item.height > botBound) {
-        nextScroll = Math.max(0, item.y + item.height - viewH);
-      }
-      if (nextScroll !== null) {
-        grid.scrollTop = nextScroll;
-        setScrollTop(Math.floor(nextScroll));
-      }
-    };
-
-    const currentDisplayIdx = (): number => {
-      if (focusedGroupId) {
-        const gi = displayRows.findIndex(
-          (d) => d.kind === "group" && d.group.id === focusedGroupId,
-        );
-        if (gi >= 0) return gi;
-      }
-      if (focusedBitKey) {
-        const bi = displayRows.findIndex(
-          (d) => d.kind === "bit" && `${d.parentPath}[${d.bitIndex}]` === focusedBitKey,
-        );
-        if (bi >= 0) return bi;
-      }
-      if (selectedSignal) {
-        const si = displayRows.findIndex(
-          (d) => d.kind === "signal" && d.row.path === selectedSignal,
-        );
-        if (si >= 0) return si;
-      }
-      return -1;
-    };
-
-    const focusDisplayRowAt = (idx: number) => {
-      if (displayRows.length === 0) return;
-      const clamped = Math.max(0, Math.min(displayRows.length - 1, idx));
-      const item = displayRows[clamped];
-      if (!item) return;
-      if (item.kind === "group") {
-        setFocusedGroupId(item.group.id);
-        setFocusedBitKey(null);
-      } else if (item.kind === "bit") {
-        setFocusedGroupId(null);
-        setFocusedBitKey(`${item.parentPath}[${item.bitIndex}]`);
-        onSelectSignal(item.parentPath);
-      } else {
-        setFocusedGroupId(null);
-        setFocusedBitKey(null);
-        onSelectSignal(item.row.path);
-      }
-      scrollDisplayRowIntoView(item);
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isTypingElement(e.target)) return;
-      const lower = e.key.toLowerCase();
-      const mod = e.metaKey || e.ctrlKey;
-      const targetNode = e.target instanceof Node ? e.target : null;
-      const insideWave =
-        rootRef.current !== null &&
-        (rootRef.current.contains(document.activeElement) ||
-          (targetNode !== null && rootRef.current.contains(targetNode)));
-      const waveCanHandleNav = insideWave || document.activeElement === document.body;
-
-      // ⌘F / Ctrl+F inside svWave -> focus wave value/edge search box
-      if (mod && !e.altKey && !e.shiftKey && lower === "f" && waveCanHandleNav) {
-        const inp = rootRef.current?.querySelector<HTMLInputElement>(
-          '[data-testid="wave-search-input"]',
-        );
-        if (inp) {
-          e.preventDefault();
-          inp.focus();
-          inp.select();
-          return;
-        }
-      }
-
-      // Alt+↑ / Alt+↓ -> reorder selected signal up/down
-      if (
-        e.altKey &&
-        !mod &&
-        (e.key === "ArrowUp" || e.key === "ArrowDown") &&
-        selectedSignal &&
-        onReorderSignal &&
-        waveCanHandleNav
-      ) {
-        if (rows.some((r) => r.path === selectedSignal)) {
-          e.preventDefault();
-          onReorderSignal(selectedSignal, e.key === "ArrowUp" ? -1 : 1);
-          return;
-        }
-      }
-
-      // ↑ / ↓ / Home / End / PageUp / PageDown -> navigate visible waveform rows (signals, bits, groups)
-      if (
-        !mod &&
-        !e.altKey &&
-        waveCanHandleNav &&
-        displayRows.length > 0 &&
-        (e.key === "ArrowDown" ||
-          e.key === "ArrowUp" ||
-          e.key === "Home" ||
-          e.key === "End" ||
-          e.key === "PageDown" ||
-          e.key === "PageUp")
-      ) {
-        e.preventDefault();
-        const cur = currentDisplayIdx();
-        const pageStep = Math.max(4, Math.floor((viewportH || 280) / 30));
-        if (e.key === "Home") {
-          focusDisplayRowAt(0);
-        } else if (e.key === "End") {
-          focusDisplayRowAt(displayRows.length - 1);
-        } else if (e.key === "PageDown") {
-          focusDisplayRowAt(cur < 0 ? 0 : cur + pageStep);
-        } else if (e.key === "PageUp") {
-          focusDisplayRowAt(cur < 0 ? 0 : cur - pageStep);
-        } else if (e.key === "ArrowDown") {
-          focusDisplayRowAt(cur < 0 ? 0 : cur + 1);
-        } else {
-          focusDisplayRowAt(cur <= 0 ? 0 : cur - 1);
-        }
-        return;
-      }
-
-      // ← / → -> collapse/expand focused group, or Shift+←/→ step C1 by 1 tick, or pan timeline
-      if (!mod && !e.altKey && waveCanHandleNav && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
-        if (focusedGroupId) {
-          const grp = traceGroups.find((g) => g.id === focusedGroupId);
-          if (grp) {
-            e.preventDefault();
-            if (e.key === "ArrowLeft" && !grp.collapsed) {
-              onToggleGroup?.(grp.id);
-            } else if (e.key === "ArrowRight" && grp.collapsed) {
-              onToggleGroup?.(grp.id);
-            }
-            return;
-          }
-        }
-        e.preventDefault();
-        const dir = e.key === "ArrowRight" ? 1 : -1;
-        if (e.shiftKey) {
-          const baseC1 = c1 ?? snapToTimescale(tStart, step, 0, endMax);
-          const nextC1 = snapToTimescale(
-            Math.max(0, Math.min(endMax, baseC1 + dir * step)),
-            step,
-            0,
-            endMax,
-          );
-          onFocusTime(tStart, tEnd, nextC1, c2);
-        } else {
-          const span = Math.max(step, tEnd - tStart);
-          const panDelta = Math.max(step, Math.round(span * 0.15)) * dir;
-          let ns = snapToTimescale(Math.max(0, tStart + panDelta), step, 0, endMax);
-          let ne = snapToTimescale(ns + span, step, 0, endMax);
-          if (ne > endMax) {
-            ne = endMax;
-            ns = Math.max(0, snapToTimescale(ne - span, step, 0, endMax));
-          }
-          onFocusTime(ns, Math.max(ns + step, ne), c1, c2);
-        }
-        return;
-      }
-
-      // Enter -> expand/collapse focused group or multi-bit bus
-      if (!mod && !e.altKey && e.key === "Enter" && waveCanHandleNav) {
-        if (focusedGroupId) {
-          e.preventDefault();
-          onToggleGroup?.(focusedGroupId);
-          return;
-        }
-        if (selectedSignal) {
-          const srow = rows.find((r) => r.path === selectedSignal);
-          if (srow && srow.width > 1 && onToggleExpandBus) {
-            e.preventDefault();
-            onToggleExpandBus(srow.path);
-            return;
-          }
-        }
-      }
-
-      // G / Shift+G -> create new signal group or subgroup
-      if (!mod && !e.altKey && lower === "g" && waveCanHandleNav && onCreateGroup) {
-        e.preventDefault();
-        if (e.shiftKey) {
-          const parentId =
-            focusedGroupId ??
-            (selectedSignal ? (traceSignalConfigs[selectedSignal]?.groupId ?? null) : null);
-          if (parentId) {
-            setAddingSubgroupParentId(parentId);
-            setNewSubgroupDraft("");
-            return;
-          }
-        }
-        setAddingGroup(true);
-        setNewGroupDraft("");
-        return;
-      }
-
-      // Shift+F10 or ContextMenu key -> open TraceContextMenu for selected signal
-      if (
-        ((e.shiftKey && e.key === "F10") || e.key === "ContextMenu") &&
-        selectedSignal &&
-        waveCanHandleNav
-      ) {
-        const srow = rows.find((r) => r.path === selectedSignal);
-        if (srow) {
-          e.preventDefault();
-          const escapedSig =
-            typeof CSS !== "undefined" && typeof CSS.escape === "function"
-              ? CSS.escape(selectedSignal)
-              : selectedSignal.replace(/["\\]/g, "\\$&");
-          const rowEl = rootRef.current?.querySelector<HTMLElement>(
-            `[data-testid="trace-row-${escapedSig}"]`,
-          );
-          const rect = rowEl?.getBoundingClientRect() ?? rootRef.current?.getBoundingClientRect();
-          setContextMenu({
-            path: srow.path,
-            x: rect ? rect.left + Math.min(180, Math.max(24, rect.width * 0.5)) : 240,
-            y: rect ? rect.top + Math.min(28, rect.height) : 200,
-          });
-          return;
-        }
-      }
-
-      if (lower === "m" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-        e.preventDefault();
-        const anchor = c1 ?? snapToTimescale((tStart + tEnd) / 2, step, 0, endMax);
-        handleDropMarkerAt(anchor);
-        return;
-      }
-      if (lower === "a" && !e.metaKey && !e.ctrlKey && !e.altKey && insideWave) {
-        e.preventDefault();
-        setArrowMode((v) => {
-          if (v) setPendingArrowAnchor(null);
-          return !v;
-        });
-        return;
-      }
-      if (e.key === "Escape" && (arrowMode || pendingArrowAnchor)) {
-        setPendingArrowAnchor(null);
-        setArrowMode(false);
-        return;
-      }
-      if (e.key === "[" && !e.metaKey && !e.ctrlKey) {
-        e.preventDefault();
-        void zoomBack();
-        return;
-      }
-      if (e.key === "]" && !e.metaKey && !e.ctrlKey) {
-        e.preventDefault();
-        void zoomForward();
-        return;
-      }
-      if ((e.ctrlKey || e.metaKey) && lower === "d" && selectedSignal) {
-        e.preventDefault();
-        onRunCone(selectedSignal);
-        return;
-      }
-      if (lower === "l" && !e.metaKey && !e.ctrlKey && !e.altKey && selectedSignal) {
-        e.preventDefault();
-        void runTraceLoads(selectedSignal);
-        return;
-      }
-      if (
-        (e.key === "Tab" || (lower === "n" && !e.metaKey && !e.ctrlKey && !e.altKey)) &&
-        selectedSignal &&
-        (e.key !== "Tab" || insideWave || document.activeElement === document.body)
-      ) {
-        const row = rows.find((r) => r.path === selectedSignal) ?? null;
-        if (row) {
-          e.preventDefault();
-          const dir = e.shiftKey ? "prev" : "next";
-          const fromT = c1 ?? (dir === "next" ? -1 : endMax + 1);
-          const nextT = findAdjacentTransition(row, fromT, dir);
-          if (nextT !== null) {
-            centerCursorAt(nextT);
-          }
-        }
-        return;
-      }
-      if ((e.key === "Delete" || e.key === "Backspace") && selectedSignal && insideWave) {
-        if (rows.some((r) => r.path === selectedSignal)) {
-          e.preventDefault();
-          onRemoveSignal(selectedSignal);
-        }
-        return;
-      }
-      // VaporView-style keys 1-6 (and 0 for Default) recolor the selected signal on the fly
-      if (
-        !e.metaKey &&
-        !e.ctrlKey &&
-        !e.altKey &&
-        selectedSignal &&
-        onSetSignalConfig &&
-        /^[0-6]$/.test(e.key)
-      ) {
-        const idx = Number(e.key);
-        const preset = TRACE_COLOR_PRESETS[idx];
-        if (preset) {
-          e.preventDefault();
-          onSetSignalConfig(selectedSignal, { color: preset.id });
-        }
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    c1,
-    c2,
-    tStart,
-    tEnd,
-    step,
-    endMax,
-    viewportH,
-    selectedSignal,
-    focusedGroupId,
-    focusedBitKey,
+  useTraceKeyboard({
+    rootRef,
+    traceGridRef,
     rows,
     displayRows,
     traceGroups,
     traceSignalConfigs,
+    selectedSignal,
+    focusedGroupId,
+    focusedBitKey,
+    viewportH,
+    tStart,
+    tEnd,
+    step,
+    endMax,
+    c1,
+    c2,
+    arrowMode,
+    pendingArrowAnchor,
+    setScrollTop,
+    setFocusedGroupId,
+    setFocusedBitKey,
+    setAddingGroup,
+    setNewGroupDraft,
+    setAddingSubgroupParentId,
+    setNewSubgroupDraft,
+    setContextMenu,
+    setArrowMode,
+    setPendingArrowAnchor,
     handleDropMarkerAt,
+    centerCursorAt,
     zoomBack,
     zoomForward,
     onFocusTime,
@@ -838,12 +541,9 @@ export function TraceView({
     onCreateGroup,
     onRunCone,
     runTraceLoads,
-    centerCursorAt,
     onRemoveSignal,
     onSetSignalConfig,
-    arrowMode,
-    pendingArrowAnchor,
-  ]);
+  });
 
   // Marching Mode: track right edge as live simulation advances
   const prevEndRef = useRef(endMax);
@@ -1101,22 +801,20 @@ export function TraceView({
       span: visibleSpan,
       trackW,
     };
-    const onMove = (ev: MouseEvent) => {
-      const drag = hScrollDragRef.current;
-      if (!drag) return;
-      const dx = ev.clientX - drag.startClientX;
-      const thumbPx = (hThumbWidthPct / 100) * drag.trackW;
-      const travelPx = Math.max(1, drag.trackW - thumbPx);
-      const dt = (dx / travelPx) * Math.max(0, endMax - drag.span);
-      panToStart(drag.origStart + dt);
-    };
-    const onUp = () => {
-      hScrollDragRef.current = null;
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    startWindowDrag({
+      onMove: (ev) => {
+        const drag = hScrollDragRef.current;
+        if (!drag) return;
+        const dx = ev.clientX - drag.startClientX;
+        const thumbPx = (hThumbWidthPct / 100) * drag.trackW;
+        const travelPx = Math.max(1, drag.trackW - thumbPx);
+        const dt = (dx / travelPx) * Math.max(0, endMax - drag.span);
+        panToStart(drag.origStart + dt);
+      },
+      onEnd: () => {
+        hScrollDragRef.current = null;
+      },
+    });
   };
 
   const onVScrollTrackMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -1143,20 +841,18 @@ export function TraceView({
       trackH,
       thumbPx,
     };
-    const onMove = (ev: MouseEvent) => {
-      const drag = vScrollDragRef.current;
-      if (!drag) return;
-      const dy = ev.clientY - drag.startClientY;
-      const travelPx = Math.max(1, drag.trackH - drag.thumbPx);
-      scrollVerticalTo(drag.origScrollTop + (dy / travelPx) * drag.maxScroll);
-    };
-    const onUp = () => {
-      vScrollDragRef.current = null;
-      window.removeEventListener("mousemove", onMove);
-      window.removeEventListener("mouseup", onUp);
-    };
-    window.addEventListener("mousemove", onMove);
-    window.addEventListener("mouseup", onUp);
+    startWindowDrag({
+      onMove: (ev) => {
+        const drag = vScrollDragRef.current;
+        if (!drag) return;
+        const dy = ev.clientY - drag.startClientY;
+        const travelPx = Math.max(1, drag.trackH - drag.thumbPx);
+        scrollVerticalTo(drag.origScrollTop + (dy / travelPx) * drag.maxScroll);
+      },
+      onEnd: () => {
+        vScrollDragRef.current = null;
+      },
+    });
   };
 
   const localYToContentY = (localY: number) =>
@@ -1318,7 +1014,7 @@ export function TraceView({
 
       const info = computePointerTime(localX, localY);
 
-      // Interactive WaveDrom Arrow Mode: click 1 = source anchor, click 2 = target anchor
+      // Interactive Timing Arrow Mode: click 1 = source anchor, click 2 = target anchor
       if (arrowMode && info.sigRow) {
         if (!pendingArrowAnchor) {
           setPendingArrowAnchor({ signal: info.sigRow.path, time: info.time });
@@ -1348,7 +1044,7 @@ export function TraceView({
     if (gesture.moved) {
       const dx = gesture.curX - gesture.startX;
       if (dx <= -5) {
-        // Right-to-left drag -> VCS / Verdi Zoom Full [0, endMax]
+        // Right-to-left drag -> Zoom Full [0, endMax]
         void fitAll();
       } else if (dx >= 5) {
         // Left-to-right drag -> Zoom into [t0, t1] (pushing onto zoom history stack)
@@ -1452,7 +1148,7 @@ export function TraceView({
         </div>
       )}
 
-      {/* VCS / Verdi Waveform Toolbar */}
+      {/* svWave Waveform Toolbar */}
       <WaveformToolbar
         timescale={timescale}
         c1={c1}
@@ -1632,358 +1328,41 @@ export function TraceView({
             }
           }}
         >
-          {/* Clean Signal Gutter (ZERO noisy C/X/↑/↓/× inline buttons!) */}
-          <div className="trace-labels" aria-label="Watched signals" style={{ minHeight: totalH }}>
-          <div className="trace-label-head small muted">
-            <span>Signal</span>
-            <span className="spacer" />
-            {addingGroup ? (
-              <form
-                className="trace-group-inline-form"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const nm = newGroupDraft.trim();
-                  if (nm && onCreateGroup) {
-                    onCreateGroup(nm);
-                  }
-                  setNewGroupDraft("");
-                  setAddingGroup(false);
-                }}
-              >
-                <input
-                  className="trace-group-input small"
-                  aria-label="New signal group name"
-                  placeholder="Group name…"
-                  autoFocus
-                  value={newGroupDraft}
-                  onChange={(e) => setNewGroupDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Escape") {
-                      setAddingGroup(false);
-                      setNewGroupDraft("");
-                    }
-                  }}
-                />
-                <button type="submit" className="icon-tiny" aria-label="Create signal group">
-                  ✓
-                </button>
-              </form>
-            ) : (
-              <button
-                type="button"
-                className="icon-tiny trace-add-group-btn"
-                aria-label="New Signal Group"
-                data-testid="trace-new-group-btn"
-                title="Create named signal group"
-                onClick={() => setAddingGroup(true)}
-              >
-                +G
-              </button>
-            )}
-            <span>@ C1</span>
-            {c2 !== null && (
-              <span className="trace-head-c2 mono" title={`Secondary cursor C2=${formatTimeWithUnit(c2, timescale)}`}>
-                Δ
-              </span>
-            )}
-          </div>
-
-          {displayRows.length === 0 ? (
-            <p className="empty small">Drag signals or scopes from Design Explorer.</p>
-          ) : (
-            displayRows.map((drow) => {
-              if (drow.kind === "group") {
-                const { group, memberCount } = drow;
-                const depth = drow.depth ?? 0;
-                const isRenaming = renamingGroupId === group.id;
-                const isAddingSub = addingSubgroupParentId === group.id;
-                const grpHex = colorHexForPreset(group.color);
-                return (
-                  <div
-                    key={`grp-${group.id}`}
-                    className={`trace-group-row ${depth > 0 ? "trace-subgroup-row" : ""} ${focusedGroupId === group.id ? "is-kbd-focused" : ""}`}
-                    style={{
-                      height: drow.height,
-                      paddingLeft: `${6 + depth * 14}px`,
-                      borderLeft: `3px solid ${grpHex ?? "var(--wave-group-accent, var(--st-z))"}`,
-                    }}
-                    data-testid={`trace-group-${group.id}`}
-                    data-group-depth={String(depth)}
-                    data-kbd-focused={focusedGroupId === group.id ? "true" : "false"}
-                    onDragOver={(e) => {
-                      if (!hasAllowedWaveDndMime(e.dataTransfer)) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                    }}
-                    onDrop={(e) => {
-                      if (!hasAllowedWaveDndMime(e.dataTransfer)) return;
-                      e.preventDefault();
-                      e.stopPropagation();
-                      setDropActive(false);
-                      const reorderFrom = extractReorderPath(e.dataTransfer);
-                      if (reorderFrom && onAssignSignalGroup) {
-                        onAssignSignalGroup(reorderFrom, group.id);
-                        return;
-                      }
-                      const dropped = extractDroppedSignals(e.dataTransfer);
-                      if (dropped.length > 0) {
-                        onAddSignals?.(dropped);
-                        for (const p of dropped) onAssignSignalGroup?.(p, group.id);
-                      }
-                    }}
-                  >
-                    <button
-                      type="button"
-                      className="icon-tiny"
-                      aria-label={`${group.collapsed ? "Expand" : "Collapse"} group ${group.name}`}
-                      data-testid={`trace-group-toggle-${group.id}`}
-                      onClick={() => onToggleGroup?.(group.id)}
-                    >
-                      {group.collapsed ? "▸" : "▾"}
-                    </button>
-                    {isRenaming ? (
-                      <form
-                        className="trace-group-inline-form"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          if (renameDraft.trim()) onRenameGroup?.(group.id, renameDraft.trim());
-                          setRenamingGroupId(null);
-                        }}
-                      >
-                        <input
-                          className="trace-group-input small"
-                          aria-label="Rename group"
-                          autoFocus
-                          value={renameDraft}
-                          onChange={(e) => setRenameDraft(e.target.value)}
-                          onBlur={() => {
-                            if (renameDraft.trim()) onRenameGroup?.(group.id, renameDraft.trim());
-                            setRenamingGroupId(null);
-                          }}
-                        />
-                      </form>
-                    ) : isAddingSub ? (
-                      <form
-                        className="trace-group-inline-form"
-                        onSubmit={(e) => {
-                          e.preventDefault();
-                          const nm = newSubgroupDraft.trim();
-                          if (nm && onCreateGroup) {
-                            onCreateGroup(nm, undefined, group.id);
-                          }
-                          setNewSubgroupDraft("");
-                          setAddingSubgroupParentId(null);
-                        }}
-                      >
-                        <input
-                          className="trace-group-input small"
-                          aria-label={`New subgroup under ${group.name}`}
-                          placeholder="Subgroup name…"
-                          autoFocus
-                          value={newSubgroupDraft}
-                          onChange={(e) => setNewSubgroupDraft(e.target.value)}
-                          onKeyDown={(e) => {
-                            if (e.key === "Escape") {
-                              setAddingSubgroupParentId(null);
-                              setNewSubgroupDraft("");
-                            }
-                          }}
-                        />
-                        <button type="submit" className="icon-tiny" aria-label="Create subgroup">
-                          ✓
-                        </button>
-                      </form>
-                    ) : (
-                      <span
-                        className="strong ellipsis small"
-                        title={group.name}
-                        onDoubleClick={() => {
-                          setRenamingGroupId(group.id);
-                          setRenameDraft(group.name);
-                        }}
-                      >
-                        {group.name}
-                      </span>
-                    )}
-                    <span className="muted mono small">({memberCount})</span>
-                    <span className="spacer" />
-                    <button
-                      type="button"
-                      className="icon-tiny"
-                      aria-label={`Add subgroup to ${group.name}`}
-                      data-testid={`trace-add-subgroup-${group.id}`}
-                      title="Add nested subgroup"
-                      onClick={() => {
-                        setAddingSubgroupParentId(group.id);
-                        setNewSubgroupDraft("");
-                      }}
-                    >
-                      +S
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-tiny"
-                      aria-label={`Rename group ${group.name}`}
-                      title="Rename group"
-                      onClick={() => {
-                        setRenamingGroupId(group.id);
-                        setRenameDraft(group.name);
-                      }}
-                    >
-                      ✎
-                    </button>
-                    <button
-                      type="button"
-                      className="icon-tiny"
-                      aria-label={`Delete group ${group.name}`}
-                      title="Delete group (ungroups traces)"
-                      onClick={() => onDeleteGroup?.(group.id)}
-                    >
-                      ×
-                    </button>
-                  </div>
-                );
-              }
-
-              if (drow.kind === "bit") {
-                const bitRow = drow.row;
-                const depth = drow.depth ?? 0;
-                return (
-                  <div
-                    key={bitRow.path}
-                    className="trace-label-row trace-bit-row"
-                    style={{ height: drow.height, paddingLeft: `${10 + depth * 10}px` }}
-                    data-testid={`trace-bit-row-${bitRow.path}`}
-                    onClick={() => onSelectSignal(drow.parentPath)}
-                  >
-                    <span className="trace-bit-indent mono muted">└</span>
-                    <span className="trace-sig-name mono ellipsis" title={bitRow.path}>
-                      {bitRow.name}
-                    </span>
-                    <span
-                      className={`trace-sig-val mono ${bitRow.has_x_at_c1 ? "val-x" : bitRow.has_z_at_c1 ? "val-z" : ""}`}
-                    >
-                      {bitRow.value_at_c1}
-                    </span>
-                  </div>
-                );
-              }
-
-              const { row, cfg, isExpanded } = drow;
-              const depth = drow.depth ?? 0;
-              const rowRadix: Radix = cfg.radix ?? radix;
-              const customHex = colorHexForPreset(cfg.color);
-              const modeTag =
-                cfg.displayMode === "analog"
-                  ? "step"
-                  : cfg.displayMode === "analog_linear"
-                    ? "lin"
-                    : null;
-
-              return (
-                <div
-                  key={row.path}
-                  draggable
-                  style={{
-                    height: drow.height,
-                    ...(depth > 0 ? { paddingLeft: `${6 + depth * 10}px` } : {}),
-                  }}
-                  data-testid={`trace-row-${row.path}`}
-                  data-radix={rowRadix}
-                  data-display-mode={cfg.displayMode ?? "digital"}
-                  data-color={cfg.color ?? "default"}
-                  data-row-height={cfg.rowHeight ?? "normal"}
-                  className={`trace-label-row ${row.in_cone ? "causal-sig" : ""} ${selectedSignal === row.path ? "selected-sig" : ""} ${dragOverRowPath === row.path ? "drag-over-row" : ""}`}
-                  onDragStart={(e) => {
-                    try {
-                      e.dataTransfer.setData(DND_WAVE_TRACE_MIME, row.path);
-                      e.dataTransfer.setData(DND_REORDER_MIME, row.path);
-                      e.dataTransfer.effectAllowed = "move";
-                    } catch {
-                      // jsdom fallback
-                    }
-                  }}
-                  onDragOver={(e) => {
-                    if (!hasAllowedWaveDndMime(e.dataTransfer)) return;
-                    e.preventDefault();
-                    setDragOverRowPath(row.path);
-                  }}
-                  onDrop={(e) => {
-                    if (!hasAllowedWaveDndMime(e.dataTransfer)) return;
-                    e.preventDefault();
-                    e.stopPropagation();
-                    setDropActive(false);
-                    setDragOverRowPath(null);
-                    const fromPath = extractReorderPath(e.dataTransfer);
-                    if (fromPath && fromPath !== row.path) {
-                      onMoveSignalTo?.(fromPath, row.path);
-                      return;
-                    }
-                    const dropped = extractDroppedSignals(e.dataTransfer);
-                    if (dropped.length > 0) {
-                      onAddSignals?.(dropped);
-                    }
-                  }}
-                  onClick={() => onSelectSignal(row.path)}
-                  onDoubleClick={() => {
-                    onSelectSignal(row.path);
-                    onRunCone(row.path);
-                  }}
-                  onContextMenu={(e) => openContextMenuFor(e, row.path)}
-                >
-                  {row.width > 1 ? (
-                    <button
-                      type="button"
-                      className="icon-tiny trace-expand-btn"
-                      aria-label={`${isExpanded ? "Collapse" : "Expand"} bits of ${row.path}`}
-                      data-testid={`expand-bus-${row.path}`}
-                      title={isExpanded ? "Collapse bit sub-traces" : "Expand individual bits"}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onToggleExpandBus?.(row.path);
-                      }}
-                    >
-                      {isExpanded ? "▾" : "▸"}
-                    </button>
-                  ) : (
-                    <span className="trace-drag-grip" aria-hidden="true">
-                      ⋮
-                    </span>
-                  )}
-
-                  {customHex && (
-                    <span
-                      className="trace-color-dot"
-                      style={{ backgroundColor: customHex }}
-                      aria-hidden="true"
-                    />
-                  )}
-
-                  <span
-                    className="trace-sig-name mono ellipsis"
-                    title={`${row.path} (double-click to trace drivers; right-click for menu)`}
-                  >
-                    {row.name}
-                    {row.width > 1 && <span className="muted">[{row.width - 1}:0]</span>}
-                  </span>
-
-                  {modeTag && (
-                    <span className="trace-mode-tag mono" title={`Analog (${modeTag})`}>
-                      {modeTag}
-                    </span>
-                  )}
-
-                  <span
-                    className={`trace-sig-val mono ${row.has_x_at_c1 ? "val-x" : row.has_z_at_c1 ? "val-z" : ""}`}
-                    data-testid={`trace-val-${row.path}`}
-                  >
-                    {formatC1Value(row, rowRadix)}
-                  </span>
-                </div>
-              );
-            })
-          )}
-        </div>
+          <TraceLabelGutter
+            displayRows={displayRows}
+            totalH={totalH}
+            radix={radix}
+            c2={c2}
+            timescale={timescale}
+            selectedSignal={selectedSignal}
+            focusedGroupId={focusedGroupId}
+            dragOverRowPath={dragOverRowPath}
+            addingGroup={addingGroup}
+            newGroupDraft={newGroupDraft}
+            renamingGroupId={renamingGroupId}
+            renameDraft={renameDraft}
+            addingSubgroupParentId={addingSubgroupParentId}
+            newSubgroupDraft={newSubgroupDraft}
+            setDropActive={setDropActive}
+            setDragOverRowPath={setDragOverRowPath}
+            setAddingGroup={setAddingGroup}
+            setNewGroupDraft={setNewGroupDraft}
+            setRenamingGroupId={setRenamingGroupId}
+            setRenameDraft={setRenameDraft}
+            setAddingSubgroupParentId={setAddingSubgroupParentId}
+            setNewSubgroupDraft={setNewSubgroupDraft}
+            onSelectSignal={onSelectSignal}
+            onRunCone={onRunCone}
+            onOpenContextMenu={openContextMenuFor}
+            onMoveSignalTo={onMoveSignalTo}
+            onAddSignals={onAddSignals}
+            onToggleExpandBus={onToggleExpandBus}
+            onCreateGroup={onCreateGroup}
+            onRenameGroup={onRenameGroup}
+            onToggleGroup={onToggleGroup}
+            onDeleteGroup={onDeleteGroup}
+            onAssignSignalGroup={onAssignSignalGroup}
+          />
 
         {/* Interactive Waveform Canvas + Marker Ruler Flags + Rubber-Band Zoom Overlay */}
         <div

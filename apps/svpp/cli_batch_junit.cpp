@@ -1,22 +1,12 @@
-// =============================================================================
-// apps/svpp/cli_batch_junit.cpp — Native JUnit XML Export & In-Process Batch Runner
-// =============================================================================
-//
-// HOW THIS MODULE WORKS
-// ---------------------
-// 1. `WriteJunitReport`: Serializes one or more test case outcomes (name, pass/fail/skipped,
-//    elapsed wall-clock seconds, stdout, failure summary) into a standard JUnit XML
-//    `<testsuites><testsuite>...` file for CI / Bazel / pytest consumption.
-// 2. `HandleBatchSubcommand` (`sv++ batch`):
-//    - Mode A (Snapshot reuse): `sv++ batch [opts] <design.sv>... --run <name>[:+ARG1,+ARG2] ...`
-//      Compiles & elaborates the design ONCE, captures a `t=0` `KernelSnapshot`, and
-//      executes each `--run` case in-process after `RestoreSnapshot` (zero process-spawn
-//      or re-elaboration overhead).
-//    - Mode B (Multi-suite in-process): `sv++ batch [opts] --suite <name>=<file.sv> ...`
-//      Compiles and runs multiple independent SV/SVUnit suites inside a single `sv++`
-//      process, reporting aggregated pass/fail + wall time as human text, `--json`,
-//      and/or `--junit <results.xml>`.
-// =============================================================================
+/// @file cli_batch_junit.cpp
+/// @brief Native JUnit XML export, run verdict classification, and in-process `sv++ batch` runner
+///        (`apps/svpp`).
+///
+/// Supports:
+///   - Mode A (multi-run): elaborates once and runs each `--run <name>[:+ARGS]` case in-process.
+///   - Mode B (multi-suite): compiles and runs multiple `--suite <name>=<file.sv>` suites in one
+///     process, propagating `-C`, `--upf`, `-sv_lib`, `--vpi`, `-uvm`, and `--max-*` runtime
+///     limits.
 
 #include <fmt/format.h>
 #include <yyjson.h>
@@ -296,7 +286,9 @@ svpp::Status WriteJunitReport(const std::filesystem::path& out_path, std::string
 int HandleBatchSubcommand(int argc, char** argv) {
   ParsedInputs in;
   svpp::sim::RunOptions run_opts;
+  CovUvmCliOptions cov_uvm_opts;
   bool json_mode = false;
+  bool strict_time_limit = false;
   std::optional<std::filesystem::path> junit_path;
   struct SuiteSpec {
     std::string name;
@@ -308,6 +300,14 @@ int HandleBatchSubcommand(int argc, char** argv) {
   };
   std::vector<SuiteSpec> suites;
   std::vector<RunSpec> runs;
+
+  auto resolve_path = [&](std::string_view raw) -> std::filesystem::path {
+    std::filesystem::path p(raw);
+    if (in.cli_cwd.has_value() && p.is_relative()) {
+      return *in.cli_cwd / p;
+    }
+    return p;
+  };
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg(argv[i]);
@@ -324,23 +324,45 @@ int HandleBatchSubcommand(int argc, char** argv) {
       json_mode = true;
       continue;
     }
-    if (arg == "--junit" && i + 1 < argc) {
+    if (arg == "--strict-time-limit") {
+      strict_time_limit = true;
+      continue;
+    }
+    if (arg == "--junit") {
+      if (i + 1 >= argc) {
+        PrintCliError(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                        "missing argument for option '--junit'"),
+                      in.diag_opts, json_mode);
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       junit_path = argv[++i];
       continue;
     }
-    if (arg == "--suite" && i + 1 < argc) {
+    if (arg == "--suite") {
+      if (i + 1 >= argc) {
+        PrintCliError(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                        "missing argument for option '--suite'"),
+                      in.diag_opts, json_mode);
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       const std::string_view spec(argv[++i]);
       const size_t eq = spec.find('=');
       if (eq != std::string_view::npos) {
         suites.push_back(SuiteSpec{.name = std::string(spec.substr(0, eq)),
-                                   .file = std::filesystem::path(spec.substr(eq + 1u))});
+                                   .file = resolve_path(spec.substr(eq + 1u))});
       } else {
-        std::filesystem::path p(spec);
+        std::filesystem::path p = resolve_path(spec);
         suites.push_back(SuiteSpec{.name = p.stem().string(), .file = std::move(p)});
       }
       continue;
     }
-    if (arg == "--run" && i + 1 < argc) {
+    if (arg == "--run") {
+      if (i + 1 >= argc) {
+        PrintCliError(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                        "missing argument for option '--run'"),
+                      in.diag_opts, json_mode);
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
       const std::string_view spec(argv[++i]);
       const size_t colon = spec.find(':');
       if (colon == std::string_view::npos) {
@@ -348,6 +370,14 @@ int HandleBatchSubcommand(int argc, char** argv) {
       } else {
         runs.push_back(RunSpec{.name = std::string(spec.substr(0, colon)),
                                .plusargs = SplitCsv(spec.substr(colon + 1u))});
+      }
+      continue;
+    }
+    svpp::Status cov_st = svpp::OkStatus();
+    if (TryConsumeCovUvmOption(argc, argv, i, cov_uvm_opts, run_opts, cov_st)) {
+      if (!cov_st.has_value()) {
+        PrintCliError(cov_st.error(), in.diag_opts, json_mode);
+        return static_cast<int>(cov_st.error().CliExitCode());
       }
       continue;
     }
@@ -363,7 +393,7 @@ int HandleBatchSubcommand(int argc, char** argv) {
       fmt::print(stderr, "error: unknown option '{}' for 'sv++ batch'\n", arg);
       return static_cast<int>(svpp::ExitCode::kUsage);
     }
-    in.files.emplace_back(arg);
+    in.files.emplace_back(resolve_path(arg));
   }
 
   if (suites.empty() && (in.files.empty() || runs.empty())) {
@@ -372,17 +402,113 @@ int HandleBatchSubcommand(int argc, char** argv) {
                "<name>=<file.sv>...)\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
+  if (in.enable_uvm) {
+    cov_uvm_opts.enable_uvm = true;
+  }
 
+  ScopedSignalStopGuard sig_guard;
   const auto t_start = std::chrono::steady_clock::now();
   std::vector<JunitTestCase> results;
   bool any_fail = false;
+  bool any_strict_incomplete = false;
+  bool any_unexpected_incomplete = false;
+
+  auto run_single_case = [&](svpp::ir::SimDesign& design, const std::string& case_name,
+                             const std::vector<std::string>& extra_plusargs,
+                             std::chrono::steady_clock::time_point ct0) {
+    svpp::sim::RunOptions opts = run_opts;
+    ApplyRuntimeLimits(in.limits, opts);
+    opts.xprop = in.xprop;
+    opts.stop_flag = sig_guard.StopFlag();
+    opts.plusargs.insert(opts.plusargs.end(), in.plusargs.begin(), in.plusargs.end());
+    opts.plusargs.insert(opts.plusargs.end(), extra_plusargs.begin(), extra_plusargs.end());
+
+    CliSimSession sess;
+    CliSimBootstrapOptions bopts;
+    bopts.sim_only = false;
+    bopts.attach_fst_recorder = false;
+    if (auto bst = BootstrapCliSimSession(design, in, opts, bopts, sess); !bst.has_value()) {
+      any_fail = true;
+      const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+                          std::chrono::steady_clock::now() - ct0)
+                          .count();
+      results.push_back(JunitTestCase{
+          .classname = "svpp.batch",
+          .name = case_name,
+          .verdict = RunVerdict::kFail,
+          .wall_us = static_cast<uint64_t>(dt),
+          .failure_message = bst.error().Format(),
+          .stdout_text = {},
+      });
+      return;
+    }
+
+    std::string vpi_log;
+    auto res = RunWithOptionalVpi(design, *sess.kernel, in.vpi_libs, argc, argv, vpi_log);
+    const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - ct0)
+                        .count();
+    if (!res.has_value()) {
+      any_fail = true;
+      results.push_back(JunitTestCase{
+          .classname = "svpp.batch",
+          .name = case_name,
+          .verdict = RunVerdict::kFail,
+          .wall_us = static_cast<uint64_t>(dt),
+          .failure_message = res.error().Format(),
+          .stdout_text = {},
+      });
+      return;
+    }
+    auto outcome = ClassifyRun(design, *res);
+    if (outcome.verdict == RunVerdict::kFail) {
+      any_fail = true;
+    } else if (outcome.verdict == RunVerdict::kIncomplete) {
+      if (res->hit_time_limit) {
+        if (strict_time_limit) {
+          any_strict_incomplete = true;
+        }
+      } else {
+        any_unexpected_incomplete = true;
+      }
+    }
+    std::string combined_out = std::move(res->stdout_text);
+    if (!vpi_log.empty()) {
+      combined_out.append(vpi_log);
+    }
+    results.push_back(JunitTestCase{
+        .classname = "svpp.batch",
+        .name = case_name,
+        .verdict = outcome.verdict,
+        .wall_us = static_cast<uint64_t>(dt),
+        .failure_message = std::move(outcome.detail),
+        .stdout_text = std::move(combined_out),
+    });
+  };
 
   if (!suites.empty()) {
     for (const auto& s : suites) {
       const auto ct0 = std::chrono::steady_clock::now();
       std::vector<std::filesystem::path> files = in.files;
       files.push_back(s.file);
-      auto design = svpp::frontend::CompileFiles(files, in.comp_opts);
+      svpp::frontend::CompileOptions suite_comp = in.comp_opts;
+      if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, suite_comp, files);
+          !ust.has_value()) {
+        any_fail = true;
+        const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - ct0)
+                            .count();
+        results.push_back(JunitTestCase{
+            .classname = "svpp.batch",
+            .name = s.name,
+            .verdict = RunVerdict::kFail,
+            .wall_us = static_cast<uint64_t>(dt),
+            .failure_message = ust.error().Format(),
+            .stdout_text = {},
+        });
+        continue;
+      }
+      auto design = svpp::frontend::CompileFiles(files, suite_comp);
       if (!design.has_value()) {
         any_fail = true;
         const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -401,41 +527,15 @@ int HandleBatchSubcommand(int argc, char** argv) {
       if (in.timescale_override.has_value()) {
         design->timescale = *in.timescale_override;
       }
-      svpp::sim::RunOptions opts = run_opts;
-      opts.xprop = in.xprop;
-      opts.plusargs = in.plusargs;
-      svpp::sim::Kernel kernel(*design, opts);
-      auto res = kernel.Run();
-      const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
-                          std::chrono::steady_clock::now() - ct0)
-                          .count();
-      if (!res.has_value()) {
-        any_fail = true;
-        results.push_back(JunitTestCase{
-            .classname = "svpp.batch",
-            .name = s.name,
-            .verdict = RunVerdict::kFail,
-            .wall_us = static_cast<uint64_t>(dt),
-            .failure_message = res.error().Format(),
-            .stdout_text = {},
-        });
-      } else {
-        auto outcome = ClassifyRun(*design, *res);
-        if (outcome.verdict == RunVerdict::kFail) {
-          any_fail = true;
-        }
-        results.push_back(JunitTestCase{
-            .classname = "svpp.batch",
-            .name = s.name,
-            .verdict = outcome.verdict,
-            .wall_us = static_cast<uint64_t>(dt),
-            .failure_message = std::move(outcome.detail),
-            .stdout_text = std::move(res->stdout_text),
-        });
-      }
+      run_single_case(*design, s.name, {}, ct0);
     }
   } else {
     // Elaborate once, instantiate a fresh `Kernel` per `--run` case (zero re-parse/re-elab).
+    if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files);
+        !ust.has_value()) {
+      PrintCliError(ust.error(), in.diag_opts, json_mode);
+      return static_cast<int>(ust.error().CliExitCode());
+    }
     auto design = svpp::frontend::CompileFiles(in.files, in.comp_opts);
     if (!design.has_value()) {
       PrintCliError(design.error(), in.diag_opts, json_mode);
@@ -446,40 +546,7 @@ int HandleBatchSubcommand(int argc, char** argv) {
     }
 
     for (const auto& r : runs) {
-      const auto ct0 = std::chrono::steady_clock::now();
-      svpp::sim::RunOptions opts = run_opts;
-      opts.xprop = in.xprop;
-      opts.plusargs = in.plusargs;
-      opts.plusargs.insert(opts.plusargs.end(), r.plusargs.begin(), r.plusargs.end());
-      svpp::sim::Kernel kernel(*design, opts);
-      auto res = kernel.Run();
-      const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
-                          std::chrono::steady_clock::now() - ct0)
-                          .count();
-      if (!res.has_value()) {
-        any_fail = true;
-        results.push_back(JunitTestCase{
-            .classname = "svpp.batch",
-            .name = r.name,
-            .verdict = RunVerdict::kFail,
-            .wall_us = static_cast<uint64_t>(dt),
-            .failure_message = res.error().Format(),
-            .stdout_text = {},
-        });
-      } else {
-        auto outcome = ClassifyRun(*design, *res);
-        if (outcome.verdict == RunVerdict::kFail) {
-          any_fail = true;
-        }
-        results.push_back(JunitTestCase{
-            .classname = "svpp.batch",
-            .name = r.name,
-            .verdict = outcome.verdict,
-            .wall_us = static_cast<uint64_t>(dt),
-            .failure_message = std::move(outcome.detail),
-            .stdout_text = std::move(res->stdout_text),
-        });
-      }
+      run_single_case(*design, r.name, r.plusargs, std::chrono::steady_clock::now());
     }
   }
 
@@ -512,8 +579,16 @@ int HandleBatchSubcommand(int argc, char** argv) {
     fmt::print("sv++ batch: {}/{} passed ({:.2f} ms total)\n", pass_cnt, results.size(),
                static_cast<double>(total_us) / 1000.0);
   }
-  return any_fail ? static_cast<int>(svpp::ExitCode::kRuntime)
-                  : static_cast<int>(svpp::ExitCode::kOk);
+  if (const int sig = sig_guard.ReceivedSignal(); sig != 0) {
+    return 128 + sig;
+  }
+  if (any_strict_incomplete) {
+    return static_cast<int>(svpp::ExitCode::kTimeLimit);
+  }
+  if (any_fail || any_unexpected_incomplete) {
+    return static_cast<int>(svpp::ExitCode::kRuntime);
+  }
+  return static_cast<int>(svpp::ExitCode::kOk);
 }
 
 }  // namespace svpp::cli

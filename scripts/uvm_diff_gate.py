@@ -30,6 +30,8 @@ ROOT = Path(__file__).resolve().parent.parent
 
 @dataclass(frozen=True)
 class UvmDiffCase:
+    """Single UVM differential test case and its canonical oracle event lines."""
+
     area: int
     name: str
     sv_src: str
@@ -354,10 +356,12 @@ endmodule
 
 
 def extract_oracle(stdout: str) -> tuple[str, ...]:
+    """Extract canonical ``ORACLE:`` transcript lines from simulator stdout."""
     return tuple(ln.strip() for ln in stdout.splitlines() if ln.startswith("ORACLE:"))
 
 
 def main() -> int:
+    """CLI entry point for the UVM 1.2 differential oracle gate."""
     ap = argparse.ArgumentParser(description="Run M4_IEEE1800_2_Uvm Differential Oracle Gate")
     ap.add_argument("--bin", default=str(ROOT / "out/build/release/apps/svpp/svpp"))
     ap.add_argument("--svlang", default=shutil.which("svlang") or "")
@@ -381,43 +385,95 @@ def main() -> int:
 
             # 1. sv++ scalar
             p_sc = subprocess.run(
-                [str(svpp), "-uvm", "--backend", "scalar", "--max-time", "10000",
-                 str(sv_path), "+UVM_NO_RELNOTES"],
-                cwd=str(ROOT), capture_output=True, text=True, timeout=60,
+                [
+                    str(svpp),
+                    "-uvm",
+                    "--backend",
+                    "scalar",
+                    "--max-time",
+                    "10000",
+                    str(sv_path),
+                    "+UVM_NO_RELNOTES",
+                ],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=60,
             )
             if p_sc.returncode != 0 or "UVM_ERROR :    0" not in p_sc.stdout:
-                print(f"[FAIL] area={case.area} {case.name} (scalar): rc={p_sc.returncode}\n{p_sc.stdout}\n{p_sc.stderr}", file=sys.stderr)
+                print(
+                    f"[FAIL] area={case.area} {case.name} (scalar): rc={p_sc.returncode}\n"
+                    f"{p_sc.stdout}\n{p_sc.stderr}",
+                    file=sys.stderr,
+                )
                 return 1
             sc_lines = extract_oracle(p_sc.stdout)
             if sc_lines != case.golden_lines:
-                print(f"[FAIL] area={case.area} {case.name} (oracle mismatch):\n  got:  {sc_lines}\n  want: {case.golden_lines}", file=sys.stderr)
+                print(
+                    f"[FAIL] area={case.area} {case.name} (oracle mismatch):\n"
+                    f"  got:  {sc_lines}\n  want: {case.golden_lines}",
+                    file=sys.stderr,
+                )
                 return 1
 
             # 2. sv++ parallel (4 threads)
             p_par = subprocess.run(
-                [str(svpp), "-uvm", "--backend", "parallel", "--threads", "4", "--max-time", "10000",
-                 str(sv_path), "+UVM_NO_RELNOTES"],
-                cwd=str(ROOT), capture_output=True, text=True, timeout=60,
+                [
+                    str(svpp),
+                    "-uvm",
+                    "--backend",
+                    "parallel",
+                    "--threads",
+                    "4",
+                    "--max-time",
+                    "10000",
+                    str(sv_path),
+                    "+UVM_NO_RELNOTES",
+                ],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                timeout=60,
             )
             if p_par.returncode != 0 or extract_oracle(p_par.stdout) != sc_lines:
-                print(f"[FAIL] area={case.area} {case.name} (parallel mismatch): rc={p_par.returncode}", file=sys.stderr)
+                print(
+                    f"[FAIL] area={case.area} {case.name} (parallel mismatch): "
+                    f"rc={p_par.returncode}",
+                    file=sys.stderr,
+                )
                 return 1
 
             # 3. Independent Rust svlang check oracle (elaboration & semantic parity)
             svlang_note = "svlang=N/A"
             if svlang_bin is not None:
                 p_sl = subprocess.run(
-                    [str(svlang_bin), "check", "-I", str(ROOT / "share/uvm"),
-                     str(ROOT / "share/uvm/uvm_pkg.sv"), str(sv_path)],
-                    cwd=str(ROOT), capture_output=True, text=True, timeout=60,
+                    [
+                        str(svlang_bin),
+                        "check",
+                        "-I",
+                        str(ROOT / "share/uvm"),
+                        str(ROOT / "share/uvm/uvm_pkg.sv"),
+                        str(sv_path),
+                    ],
+                    cwd=str(ROOT),
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
                 )
                 if p_sl.returncode != 0:
-                    print(f"[FAIL] area={case.area} {case.name} (svlang check): rc={p_sl.returncode}\n{p_sl.stdout}\n{p_sl.stderr}", file=sys.stderr)
+                    print(
+                        f"[FAIL] area={case.area} {case.name} (svlang check): "
+                        f"rc={p_sl.returncode}\n{p_sl.stdout}\n{p_sl.stderr}",
+                        file=sys.stderr,
+                    )
                     return 1
                 svlang_note = "svlang=OK"
 
             dt_ms = (time.monotonic() - t0) * 1000.0
-            print(f"[PASS] area={case.area} {case.name:<32s} scalar==parallel==golden ({len(sc_lines)} events, {svlang_note}, {dt_ms:.0f}ms)")
+            print(
+                f"[PASS] area={case.area} {case.name:<32s} scalar==parallel==golden "
+                f"({len(sc_lines)} events, {svlang_note}, {dt_ms:.0f}ms)"
+            )
 
     print(f"\nUVM Differential Oracle Gate Summary: {len(CASES)}/{len(CASES)} passed")
     return 0

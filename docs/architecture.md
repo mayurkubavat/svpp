@@ -1,146 +1,101 @@
-# svl Architecture & Unified IEEE 1800 / IEEE 1666 Verification Plan
+# `sv++` C++23 System Architecture (`v1.12.0`)
 
-## 1. Scope Decision
+## 1. Mission & Standards Scope
 
-`svl` is a modular, deterministic Rust simulation kernel targeting **industry-standard verification languages only**:
+`sv++` (`svpp`) is a local C++23 verification simulator and desktop workbench implementing open hardware verification standards:
 
-- **IEEE 1800-2023**: SystemVerilog RTL, gate-level/SDF, UPF, SVA, functional/code coverage, and UVM 1800.2.
-- **IEEE 1666**: SystemC 3.0 and TLM-2.0 (`b_transport` + `tlm_quantumkeeper`) via the optional C++17 `crates/svl-sc` adapter crate (`UVM-SystemC`, `CRAVE`, `FC4SC`, and `systemc-lp` deferred to future milestones / Rung 4).
-
-`svl` deliberately **does not** introduce a bespoke Rust testbench or UVM DSL. Instead, it anchors the dynamic execution half of the `svlang` + `svcc` + `InFormal` + `svl` toolchain.
-
----
-
-## 2. The 4-Rung SystemC ↔ RTL ↔ SV/UVM Proof Bar
-
-| Rung | Owner | Verification Guarantee |
-| :--- | :--- | :--- |
-| **1. Static Contract** | `svlang` + `svcc` | Verifies pin, bit-width, signedness, 2-state vs. 4-state, clock, and reset parity between SV RTL and SystemC `SC_MODULE`/TLM headers. |
-| **2. Formal Equivalence** | `svcc` (`rtl-prove`/`prove-sec`) + `InFormal` (`check_sec`) | Proves functional / C2RTL equivalence and explicitly reports `NOT COVERED` boundaries (multi-clock, async reset, delta-cycle races, 4-state X/Z, UPF). |
-| **3. Lockstep Dual-DUT Co-Sim** | `svl` + `svl-sc` | Executes SystemC model and SV RTL side-by-side inside `svl`'s single unified scheduler under the **same** testbench (SV-UVM or UVM-SystemC/CRAVE/FC4SC) to close every formal `NOT COVERED` boundary (delta cycles, multi-clock, 4-state X/Z, UPF, long stress). |
-| **4. Cross-Language TB & Coverage Parity** | `svl` + `svl-sc` | Supports **Swap-the-DUT** (UVM-SystemC/CRAVE/FC4SC TB on SC model vs. SV RTL) and **Swap-the-TB** (SV-UVM vs. UVM-SystemC/CRAVE/FC4SC on the same RTL), unifying **FC4SC + SV covergroups + SVA + RTL code coverage** and comparing CRAVE vs. SV CRV closure. |
+- **IEEE 1800-2023 SystemVerilog & HVL:** 4-state RTL, tri-state nets and switch primitives, GLS/SDF timing, `interface` / `virtual interface`, dynamic concurrency (`fork..join*`, `process`), IPC (`event`, `semaphore`, `mailbox`), OOP classes, SVA concurrent & immediate assertions, X-propagation (`tmerge` / `xmerge`), line/branch/condition/toggle/FSM code coverage + UCIS, DPI-C (§35), and VPI / `cocotb` (§36–§38).
+- **UVM 1.2 & UVM 2020:** Bundled Accellera libraries (`share/uvm`, `share/uvm2020`), plus mixed-signal UVM-MS (`share/uvm-ms`) and Verilog-AMS headers (`share/vams`).
+- **IEEE 1666 SystemC 3.0 / TLM-2.0 & IEEE 1666.1 SystemC-AMS:** In-process co-simulation via `svpp_sc` (lockstep scheduler, planar `sc_lv` conversion, TLM-2.0 DMI, SV→SC X-guards) and optional `svpp_ams` (TDF/LSF/ELN analog/mixed-signal adapter).
+- **IEEE 1801 UPF 3.1, §18 CRV & §19 Functional Coverage:** Optional leaf adapters (`svpp_lp`, `svpp_crave`, `svpp_fc4sc`) wired behind abstract ports on `svpp_sim`. In `--sim-only` builds (`SVPP_ENABLE_CRAVE=OFF`, `SVPP_ENABLE_FC4SC=OFF`, `SVPP_ENABLE_LP=OFF`), restricted constructs fail cleanly with `ErrorCode::kUnsupportedConstruct` (CLI exit code `4`).
+- **Cross-Platform Delivery:** Headless CLI (`apps/svpp`) and native desktop workbench (`apps/svpp-studio/host`) across macOS (`WKWebView`, Mac App Store & Direct DMG), Linux (`WebKitGTK 4.1` Snap + headless SSH `--web`), and Windows (`Edge WebView2` MSIX).
 
 ---
 
-## 3. Workspace Layout, Core Module DAG & Extraction Boundaries
+## 2. Acyclic Library DAG & Compiler Boundary
 
-The `svl` Cargo workspace (`Cargo.toml`, `rust-version = "1.85"`, `missing_docs = "warn"`, `clippy::pedantic -D warnings`) comprises four crates (`svl`, `svl-wavedb`, and `svl-ai` enforce `unsafe_code = "forbid"`, while `svl-sc` sets `unsafe_code = "deny"` and confines all `unsafe` strictly to `crates/svl-sc/src/ffi.rs`):
+All core libraries compile with `-std=c++23 -fno-exceptions -fno-rtti -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Werror` and return errors via `svpp::Result<T>` (`std::expected<T, svpp::Error>`).
 
-| Crate | Path | `crates.io` | Role & Dependencies |
-| :--- | :--- | :--- | :--- |
-| **`svl`** | `.` (`src/`) | Publishable (`0.3.0`) | Core IEEE 1800-2023 simulator, CLI (including `svl cosim` subprocess delegation), and optional `--features mcp` / `--features fst` / `--features parallel`. `#![forbid(unsafe_code)]`; zero `svl-sc`, C++, HTTP, or LLM deps. |
-| **`svl-wavedb`** | `crates/svl-wavedb/` | Publishable (`0.3.0`) | Standalone planar 4-state waveform DB, pure-Rust VCD reader, `--features fst` FST reader, `--features serde` JSON export, and 5 bounded `svpp.evidence/1` seams. `#![forbid(unsafe_code)]`; zero `svl`, `svlang`, `svl-sc`, C++, HTTP, or LLM deps. |
-| **`svl-ai`** | `apps/svpp-ai/` | `publish = false` (`0.3.0`) | Optional local Ollama companion (`localhost:11434`, pure-`std` `TcpStream` HTTP/1.1 + `serde_json`) for Gemma 3 + Qwen Coder workflows over bounded `svpp.evidence/1` packets and `UiBridge` (including `triage_divergence_with_ui`). `#![forbid(unsafe_code)]`. |
-| **`svl-sc`** | `crates/svl-sc/` | `publish = false` (`0.3.0`, `links = "svpp_sc"`) | Optional C++17 IEEE 1666 SystemC 3.0 & TLM-2.0 (`b_transport` + `tlm_quantumkeeper`) adapter, planar `StateBuffer` bindings, SV→SC 2-state X-guards, and Rung 3 lockstep co-sim harness (`svl-sc` CLI). Builds cleanly in safe stub mode when SystemC is absent (`SVPP_SC_NO_SYSTEMC=1`). |
-
-Inside the root `svl` crate, `scripts/gate.sh` (Stage 4) mechanically enforces a **strict acyclic module DAG** and purity boundaries (including zero `svl-sc`, C++, or `unsafe` in `svl`/`svl-wavedb` and strict isolation of `unsafe` to `crates/svl-sc/src/ffi.rs`):
+`CMakeLists.txt` and `scripts/gate.sh` (Stage 4) enforce a strict acyclic dependency graph across the `svlang/c++` frontend and the 16 C++23 libraries under `libs/`:
 
 ```text
-error (zero crate:: deps)
-value (zero crate:: deps; planar 4-state Logic4, flat StateBuffer w/ effective_word + force/deposit/release, 128B PartitionWriteLog)
-ui    (zero crate:: deps; zero GUI deps; UiState, UiCommand, UiBridge, HeadlessUiBridge)
-  └── ir (depends only on: value; zero svlang / svpp_wavedb; files, SourceLoc, StmtId, BranchKind, StmtMeta)
-        ├── partition (depends on: ir; static cone/level DAG + DSU multi-driver/array coalescing)
-        ├── frontend  (depends on: error, ir, value; ONLY module permitted to import `svlang`; lowers Loc + branch metadata)
-        ├── trace     (depends on: error, ir, value; TraceSink, BranchDecision, WriteAttribution, MemoryTraceSink, VcdSink, FstSink)
-        ├── backend   (depends on: error, ir, partition, value; ExecutionBackend: CpuScalar, CpuParallel, Gpu seam)
-        └── scheduler (depends on: backend, error, ir, partition, trace, value; IEEE 1800 §4.4 + PhaseHook co-sim seams + deterministic attribution)
-              └── debug   (depends on: error, ir, scheduler, value; DebugSession stepping, force, hierarchy, driver/load cones)
-              └── query   (depends on: error, ir, scheduler::StopReason, trace, ui, value, svpp_wavedb; zero svlang/frontend/session/mcp)
-                    └── session (depends on core modules + svpp_wavedb; SimOptions, Simulator, wavedb(), batch parallel)
-                          ├── mcp  (--features mcp; 24 stdio JSON-RPC 2.0 tools, `svl.<kind>/1`)
-                          └── main (human + agent-first CLI, Evidence subcommands, `svl diagnose` & `svl cosim` subprocess delegation)
+svlang/c++:  sv::base ──▶ sv::syntax ──▶ sv::sema
+                                            │
+svpp_base (Result, Arena, Logic4, StateBuffer, 128B PartitionWriteLog, UiState, FileMailboxUiBridge)
+  ├── svpp_ir        (SimDesign, PartitionPlan, CRV/Cov/Gate/GLS IR — ZERO sv::syntax/sv::sema dep)
+  ├── svpp_dpi       (IEEE 1800 §35 svdpi.h + dlopen/dlsym export bridge)
+  └── svpp_frontend  (ONLY library importing both sv::sema and svpp_ir; lowers AST/sema, GLS/SDF,
+                      IEEE 1735 IP protection, and separate compilation / incremental elab)
+
+svpp_ir ──▶ svpp_sim (IEEE 1800 §4.4 Kernel, Taskflow parallel wave, IR cache codegen, GLS/SDF,
+                      X-prop, code coverage & UCIS, checkpoints, HvlHeap, UVM runtime, abstract ports)
+              ├── svpp_wavedb (5 svpp.evidence/1 seams, 4-stage compactor, VCD & FST reader/writer)
+              │     ├── svpp_query (TraceIndex, RunWhatIf, ActionJournal, SyncUiFromEvidence)
+              │     │     └── svpp_mcp (34-tool stdio JSON-RPC 2.0 `sv++ mcp`)
+              │     ├── svpp_sc    (in-process SystemC 3.0 / TLM-2.0 lockstep + DMI + XGuard)
+              │     └── svpp_ai    (ISOLATED loopback-only POSIX HTTP -> local Ollama 127.0.0.1:11434)
+              ├── svpp_vpi   (IEEE 1800 §36-§38 vpi_user.h + cocotb discovery)
+              ├── svpp_sdk   (Frozen v1 PIMPL C++23 embedder facade: svpp::v1::Session)
+              ├── [LEAF, -fexceptions -frtti] svpp_crave (optional Accellera CRAVE CRV adapter)
+              ├── [LEAF, -fexceptions -frtti] svpp_fc4sc (optional Accellera FC4SC UCIS adapter)
+              ├── [LEAF, -fexceptions -frtti] svpp_lp    (optional Accellera systemc-lp UPF 3.1 adapter)
+              └── [LEAF, -fexceptions -frtti] svpp_ams   (optional Accellera SystemC-AMS 1666.1 adapter)
 ```
 
----
+### Library Inventory (16 Libraries under `libs/`)
 
-## 4. Preserved Architectural Seams & Provenance
-
-### 4.1 `StateBuffer` (`src/value.rs`) — Apple M5 Max UMA + `svl-sc` Boundary
-- Planar contiguous `u32` arenas (`val_words`, `xz_words`, `array_val_words`, `array_xz_words`) and orthogonal `force_mask`, `force_val`, `force_xz` planes indexed by dense `SignalId(u32)` and `ArrayId(u32)`:
-  - **Apple M5 Max:** Direct zero-copy mapping onto Metal `MTLStorageModeShared` buffers; `#[repr(align(128))]` per-partition `PartitionWriteLog` (with `StagedWrite`, `StagedArrayWrite`, `StagedLoc`, `StagedBranch`) avoids P-core false sharing while keeping `CpuScalar` and `CpuParallel` bit-exact.
-  - **Optional `svl-sc` (C++17) Boundary (`src/value.rs`, `crates/svl-sc/src/bindings.rs`):** `StateBuffer::effective_word` and `StateBuffer::read_effective_words` blend `(val_words, xz_words)` with active `force_mask`/`force_val`/`force_xz` words cleanly. `SvppScModuleBridge` maps `SignalId` layouts to SystemC `sc_lv`/`sc_logic` using `(m_data = val ^ xz, m_ctrl = xz)` (reconciling `svl`'s `X=(0,1), Z=(1,1)` with SystemC's `Log_Z=(0,1), Log_X=(1,1)`).
-  - **Orthogonal `force`/`deposit`/`release` planes:** Implemented cleanly without changing signal indexing (`read_driven` preserves unforced driven bits; `blend_forced` preserves intra-block `force` observation).
-  - **Automatic SV→SC 2-state boundary guards (`crates/svl-sc/src/xguard.rs`, `svl-wavedb`):** On every 4-state SV → 2-state SystemC (`bool`, `sc_uint`, `sc_int`, `sc_bv`, or TLM-2.0 readback) crossing, `read_and_guard_signal` / `read_sv_signal_for_tlm` inspects effective `xz_words != 0`, logs a deterministic `XGuardEvent`, and coerces `X/Z -> 0` (`val & !xz`). In Rung 3 lockstep co-sim, `merge_x_guard_events` merges runtime `XGuardEvent`s with `svl-wavedb::diff_traces` (`PortMapping::is_two_state_ref`) into `svpp.evidence/1`.
-
-### 4.2 Stratified Event Scheduler (`src/scheduler.rs`) — IEEE 1800 ↔ IEEE 1666 Interleaving
-`Kernel` executes IEEE 1800-2023 §4.4 regions in strict order per timestamp, aligning directly with IEEE 1666 SystemC simulation phases via backward-compatible `PhaseHook` extensions (`on_initialize_with_state`, `on_delta_end_with_state`, `on_postponed_with_state`, `next_pending_time`), `Kernel::next_event_time`, `Kernel::commit_external_writes` (attributing external writes to `ProcessId(u32::MAX)` / `"<external>"` without setting `under_ai = true`), and `step_delta` hook parity. `LockstepPhaseHook` (`crates/svl-sc/src/cosim.rs`) drives `ScRuntime` via `sc_stage_callback_if` (`SC_POST_UPDATE | SC_PRE_TIMESTEP | SC_PRE_PAUSE`), `sc_pending_activity_at_current_time()`, `simc->next_time(nt)`, and `tlm_quantumkeeper`:
-
-| IEEE 1800-2023 Region (`svl`) | IEEE 1666 SystemC Phase (`svl-sc`) |
-| :--- | :--- |
-| `Active` | `Evaluate` (SC_METHOD / SC_THREAD) |
-| `Inactive` (`#0`) | Immediate notification (`notify()`) |
-| `NBA` (`<=`) | `Update` (`sc_signal::update()`) |
-| Delta-cycle convergence loop | `Delta-Notify` (`notify(SC_ZERO_TIME)`) |
-| Time wheel (`BTreeMap<u64, TimeSlot>`) | `Timed-Notify` (`notify(t)`) & TLM-2.0 quantum sync |
-| `Postponed` (`$strobe`) | End-of-time-slot lockstep comparator & trace commit |
-
-### 4.3 Source Provenance & Deterministic Trace Attribution (`src/ir.rs`, `src/frontend.rs`, `src/trace.rs`, `src/query.rs`)
-- `SimDesign` stores `files: Vec<String>` (`file == 0` sentinel for `SourceLoc::UNKNOWN`), `stmt_table: Vec<StmtMeta>`, and `SourceLoc` spans lowered from `svlang::Locator` in `src/frontend.rs` for scopes, signals, arrays, subroutines, processes, statements, and `SimExpr::Cond`.
-- During simulation, `BranchDecision { loc, kind, condition, evaluated, taken }` and `WriteAttribution { time, delta, signal, process, stmt_id, loc, branches }` stream through `TraceSink::wants_attribution()` / `TraceSink::on_write_attribution(&WriteAttribution)` in strict 1:1 chronological pairing with `TraceSink::on_change` (`src/scheduler.rs`).
-- `MemoryTraceSink` maintains 1:1 `event_attr_counts: Vec<usize>` aligned with `TraceEvent`s (`SharedMemorySink::event_attr_counts_snapshot`), consumed by `build_wavedb_with_event_counts` in `SimSession::wavedb()`, while `SharedWaveDbSink` provides direct live `(time, delta)` streaming into `svpp_wavedb::WaveDb`.
-- `TraceSink` remains transport- and language-agnostic (`VcdSink`, `--features fst` `FstSink`, `MemoryTraceSink`, `SharedWaveDbSink`, `TeeSink`), serving alongside Rung 3 reference `WaveDb` capture and ready for future Rung 4 unified SV + SystemC coverage/trace streams.
+| Layer | Libraries | Key Responsibility |
+| :--- | :--- | :--- |
+| **Foundation** | `svpp_base` | Dense typed IDs, zero-exception `Result<T>`, bump `Arena`, planar 4-state `Logic4`, flat SoA `StateBuffer`, 128-byte aligned `PartitionWriteLog`, `UiState` / `FileMailboxUiBridge` |
+| **IR & Lowering** | `svpp_ir`, `svpp_frontend` | Immutable simulation IR decoupled from `svlang/c++` AST; hierarchical elaboration, `inout` slice aliasing, SDF back-annotation, IEEE 1735 decryption, separate-compile snapshots |
+| **Execution** | `svpp_sim` | Stratified §4.4 event kernel, deterministic Taskflow parallel waves, compiled IR cache codegen, checkpoints, HVL heap, UVM 1.2/2020 hooks, X-prop, code coverage & UCIS |
+| **Evidence & AI** | `svpp_wavedb`, `svpp_query`, `svpp_mcp`, `svpp_ai` | Bounded `svpp.evidence/1` packets, VCD/FST I/O, counterfactual `RunWhatIf`, 34-tool stdio MCP server, loopback-only local Ollama companion |
+| **Co-Sim & SDK** | `svpp_sc`, `svpp_dpi`, `svpp_vpi`, `svpp_sdk` | Native SystemC/TLM-2.0 lockstep, standard `svdpi.h` & `vpi_user.h` C ABIs, frozen v1 PIMPL C++23 embedder SDK |
+| **Optional Leaf Adapters** | `svpp_crave`, `svpp_fc4sc`, `svpp_lp`, `svpp_ams` | Isolated `-fexceptions -frtti` adapters for CRAVE, FC4SC, UPF 3.1 (`systemc-lp`), and SystemC-AMS (`1666.1`) |
 
 ---
 
-## 5. AI-Controlled Live UI Architecture (Chrome-DevTools / AG-UI / MCP Apps Pattern)
+## 3. Core Purity & Security Invariants
 
-To let a human engineer **observe the live UI in real time and steer decisions via clicks or prompts** while an AI agent operates the simulator and GUI autonomously, `svl` separates the UI control plane into three clean layers (with **zero GUI crate dependencies** inside the core `svl` crate):
-
-1. **Domain-Level Semantic UI Control (`src/ui.rs` + `src/query.rs` + `svl mcp`, implemented in Phase 2A & extended in `v0.3.0`):**
-   - `UiState` (`schema: svpp.ui_state/1`) is a compact semantic snapshot of the GUI (`active_panel`, `viewport` + `C1`/`C2` cursors, `watched_signals`, `highlighted_cone`, `selected_scope`, `annotations`, `decisions`, monotonic `revision`).
-   - `UiCommand` (`SetPanel`, `FocusTime`, `AddSignals`, `SetWatchedSignals`, `RemoveSignals`, `HighlightCone`, `SelectScope`, `AddAnnotation`, `ClearAnnotations`, `ProposeDecision`, `ResolveDecision`, `DismissDecision`) + `UiBridge` / `HeadlessUiBridge` (`ui_snapshot`, `ui_control`, `ui_propose_decision`, `ui_resolve_decision`) allow agents to focus bug timestamps, pin signals, highlight causal cones, drop callouts, and present interactive HITL decision cards.
-   - `UiBridge::focus_causal_evidence` and `query::sync_ui_from_evidence(&mut dyn UiBridge, &EvidencePacket)` automatically synchronize panels, viewport windows, cursors, watched signals, cone highlights, and severity-tagged annotations directly from any `svpp.evidence/1` packet (used by `svl mcp` and `apps/svpp-ai`).
-2. **Bidirectional Live Streaming & HITL Interrupts (AG-UI Pattern, planned for `apps/svpp-studio`):**
-   - Connect `apps/svpp-studio` to `svl mcp` via a local WebSocket/Unix socket carrying AG-UI-style live events (`StateSnapshot`, `StateDelta`, `ToolCallStart/End`, `Interrupt` on `UiDecision::Pending`, and `Resume` when the user clicks or enters a prompt).
-   - Add `ui_capture` (optional PNG/SVG viewport snapshot) for multimodal inspection alongside deterministic semantic snapshots.
-3. **Two Delivery Targets Sharing One `UiBridge`:**
-   - **Embedded Agent Host UI (MCP Apps / `mcp-ui`):** Serve a lightweight sandboxed interactive waveform + causal-cone + decision-card view directly inside MCP-App-capable hosts (Antigravity, Claude, Cursor) with zero separate app launch.
-   - **Native M5 Max Desktop Studio (`apps/svpp-studio`, `publish = false`):**
-     - If built in **`egui` + `wgpu`** (120 FPS Metal): enable **AccessKit** (`ctx.enable_accesskit()`) and expose an embedded CDP-style `--driver <port>` endpoint returning semantic widget trees (`[ref=eN]`) plus `ui_click`/`ui_type` alongside domain `UiCommand`s — avoiding brittle pixel/coordinate automation.
-     - If built in **Tauri 2.0** (reusing PulseWave Studio): expose the WebView remote-debugging CDP endpoint plus `UiBridge` WebSocket.
+1. **Zero-HTTP Core Boundary:** `svpp_base`, `svpp_ir`, `svpp_frontend`, `svpp_sim`, `svpp_wavedb`, `svpp_query`, `svpp_mcp`, `svpp_sc`, `svpp_dpi`, `svpp_vpi`, `svpp_sdk`, and all four optional leaf adapters contain zero socket, HTTP, or LLM headers. Network access is strictly isolated to `svpp_ai`, which enforces loopback-only (`127.0.0.1` / `localhost`) validation before opening a POSIX TCP socket to a local Ollama daemon.
+2. **Mac App Store Sandbox Purity (`SVPP_MAS_SANDBOX=ON`):** MAS builds exclude the HTTP `DriverServer` entirely, serve the workbench UI in-process via `WKURLSchemeHandler` (`svpp://app/`) and `WKScriptMessageHandlerWithReply` (`svppRpc`), link zero `_bind`/`_listen`/`_accept`/`_system`/`_popen`/`_fork`/`_posix_spawn`/`_dlopen` symbols, and restrict `packaging/macos/entitlements-mas.plist` to `app-sandbox`, `files.user-selected.read-write`, and `network.client`.
+3. **File-Size & Modularity Discipline:** `scripts/gate.sh` Stage 4 checks every `.cpp` under `libs/` and `apps/` against a soft 800 LOC target and hard 1,200 LOC failure limit.
 
 ---
 
-## 6. Deterministic Evidence Packets (`crates/svl-wavedb`) & Local-AI Layer (`apps/svpp-ai`)
+## 4. Planar 4-State Memory Layout & Deterministic Parallelism
 
-- **Core invariant:** `svl` and `svl-wavedb` are **100% deterministic, zero-HTTP, and zero-LLM-SDK**. Raw multi-GB VCD/FST dumps or large RTL files are never fed directly into local models.
-- Instead, `crates/svl-wavedb` distills live simulation or VCD/FST traces into bounded, `file:line`-cited **JSON Evidence Packets (`schema: "svpp.evidence/1"`, ~500–2,000 tokens via a 4-stage AST compactor + fixed-point `token_estimate` solver defaulting to `1800`)**, shared identically across Rust APIs, CLI, MCP, `apps/svpp-ai`, and future `apps/svpp-studio`:
-  1. `inspect_state(scope_or_glob, time, max_signals)` (`svl inspect`, MCP `inspect_state`) — historical/live flat `StateBuffer` / `WaveDb` reads with explicit 4-state `has_x`/`has_z`/`xz_bit_count`/`xz_bits`/`forced` flags.
-  2. `active_driver_cone(signal, time, max_depth, what_if)` (`svl cone`, MCP `active_driver_cone`) — dynamic backward causality chain preserving `svlang` `file:line` (`SourceLoc`) spans and `PacketBranchOutcome` predicates, static fallback when unattributed, and optional `WhatIfSummary` counterfactual snapshots.
-  3. `find_x_origin(signal, time)` (`svl x-origin`, MCP `find_x_origin`) — backward walk over planar `xz_words != 0` to the exact first cycle, delta, process, `XInjectionKind`, and `file:line` statement that injected `X`.
-  4. `query_wave_window(signals, t_start, t_end, options)` (`svl wave-window`, MCP `query_wave_window`) — transition counts, stuck-at & multi-signal condition stalls (`StallCondSpec`), auto/explicit FSM timelines (`FsmSpec`), and valid/ready protocol bursts (`BurstSpec`) over VCD/FST/live `WaveDb`.
-  5. `diff_traces(ref_trace, dut_trace, mapping)` (`svl diff-traces`, MCP `diff_traces`) — exact first-divergence timestamp `T_div`, diverging signals, SV→SC 2-state X-guard violations (`PortMapping::is_two_state_ref`), local causal cone at `T_div`, and timescale/0-posedge diagnostic warnings (directly serving Rung 3 SC↔RTL co-sim).
-- **CLI & MCP Integration (`src/main.rs`, `src/mcp.rs`):**
-  - `svl` CLI adds `inspect`, `cone`, `x-origin`, `wave-window`, `diff-traces` (supporting `--vcd`, `--fst`, or live SV sources), and `diagnose` (clean subprocess delegation to `svl-ai`).
-  - `svl mcp` (`--features mcp`) exposes **24** schema-versioned (`svl.<kind>/1`) JSON-RPC 2.0 tools: the 19 Phase 2A session/debug/trace/UI tools plus the 5 `svpp.evidence/1` seams.
-- **Local Ollama Companion (`apps/svpp-ai`, `publish = false`):**
-  - Pure-`std` HTTP/1.1 client (`http.rs`, `ollama.rs`) over `std::net::TcpStream` targeting local **Ollama (`http://localhost:11434`)** (zero external HTTP/TLS/LLM-SDK dependencies; zero IP egress).
-  - **`ModelRouter` (`router.rs`):** Discovers installed tags via `/api/tags` and routes `ModelRole::Fast` (`gemma3:12b` -> `gemma3:4b` -> fallback) for NL-to-`WaveDb` planning (`nl_query_wavedb`, `svl.ai_query/1`), `UiBridge` auto-population (`populate_ui_from_nl`, `svpp.ui_state/1`), and regression cluster briefs (`cluster_triage_cases` keyed by `(causal_cone_hash, T_div_hash)`), and `ModelRole::Coder` (`qwen2.5-coder:7b` -> `qwen*` -> `gemma3*`) for cited root-cause diagnosis (`diagnose`, `svl.ai_diagnose/1`) and SC-vs-RTL divergence triage (`triage_divergence`, `svl.ai_triage/1`).
-  - **Prompt Boundedness & Citation Guard (`prompt.rs`):** `BoundedPrompt` enforces `<= 2000` tokens per `svpp.evidence/1` packet and `<= 128` signals in `DesignCatalogSummary`, while `verify_citations` checks model-cited `file:line` spans and signals against the supplied evidence.
+`StateBuffer` (`libs/svpp_base/include/svpp/base/state_buffer.hpp`) stores all packed signals and unpacked arrays as contiguous 32-bit `val` and `xz` planes plus orthogonal `force_mask`, `force_val`, and `force_xz` override planes:
+
+- **Planar Encoding:** `0=(0,0)`, `1=(1,0)`, `X=(0,1)`, `Z=(1,1)`. Releasing a forced signal restores the driven bit immediately without re-evaluation.
+- **Bit-Exact Scalar == Parallel Determinism:** During each `Active` delta under `--backend parallel`, Taskflow workers evaluate independent partitions against the frozen pre-wave `StateBuffer`, staging writes into cache-line-aligned `alignas(128) PartitionWriteLog` buffers. After the wave barrier, the coordinator commits staged writes in ascending `ProcessId` order so parallel runs match `--backend scalar` bit-for-bit.
+- **Value-Semantic Rollback:** `KernelSnapshot` clones both `StateBuffer` and the flat arena-backed `HvlHeap` (events, semaphores, mailboxes, queues, dynamic/associative arrays, OOP objects) in one deterministic copy for `RunWhatIf` counterfactuals and simulation rewind.
 
 ---
 
-## 7. Optional SystemC 3.0 / TLM-2.0 Bridge & Rung 3 Lockstep Co-Sim (`crates/svl-sc`)
+## 5. Evidence Engine (`svpp.evidence/1`), 34-Tool MCP & Workbench Host
 
-1. **SystemC 3.0 Discovery & Stub Mode (`crates/svl-sc/build.rs`, `src/runtime.rs`):**
-   - Build-time discovery follows the strict precedence order: `SVPP_SC_NO_SYSTEMC=1|true` (stub mode) -> `$SYSTEMC_HOME` -> `pkg-config --atleast-version=3.0.0 systemc` -> `/usr/local/systemc-3.0.0` -> `/opt/homebrew/opt/systemc` -> `/usr/local`.
-   - Requires SystemC >= 3.0 headers (`SC_VERSION_MAJOR >= 3`) and a dynamic `libsystemc` (`libsystemc.dylib` / `libsystemc.so`), compiling C++17 shims (`-std=c++17`) with `-Wl,-rpath,<libdir>` (and macOS `-Wl,-u,_sc_main` retention). When absent or disabled, `crates/svl-sc` compiles safe Rust stubs (`cfg(not(svpp_has_systemc))`) where `systemc_available()` returns `false` and `ScRuntime::new` returns `Err(ScError::Unsupported)`.
-2. **FFI Isolation & Safety Invariants (`crates/svl-sc/src/ffi.rs`, `src/runtime.rs`, `cpp/svpp_sc_runtime.cpp`):**
-   - `crates/svl-sc` sets `unsafe_code = "deny"` and confines every `unsafe` block strictly to `src/ffi.rs` (`#![forbid(unsafe_code)]` on every sibling module).
-   - Safety invariants: process-global `SESSION_OWNER` `Mutex<Option<ThreadId>> + Condvar` serializes concurrent sessions across OS threads while failing fast on same-thread re-entrancy (`ScError::SessionActive`); `ScRuntime` is `!Send + !Sync` to bind QuickThreads coroutines to their creating OS thread; handle tokens validate thread-local `ACTIVE_SESSION` `session_id`; `ContextHandle::drop` destroys the C++ runtime before releasing pinned `TlmTargetCallbackState` closures; C++ `try/catch` + `sc_report_handler` + Rust `catch_unwind_ffi` prevent exceptions/panics from crossing FFI; and teardown retires `sc_simcontext` rather than deleting suspended `SC_THREAD`/`SC_CTHREAD` QuickThreads contexts (`ScRuntime::last_teardown_retired()`).
-3. **Planar Port Bindings & SV→SC 2-State X-Guards (`src/bindings.rs`, `src/xguard.rs`, `cpp/svpp_sc_ports.*`):**
-   - `SvppScModuleBridge` binds `SignalId`s via `PortBindingSpec` across `BindingDirection::{SvToSc, ScToSv, InOut}` and `ScPortType::{Bool, ScUint(u32), ScInt(u32), ScBv(u32), ScLv(u32), ScLogic}` (supporting arbitrary `sc_bv`/`sc_lv` widths via `SvppDynSignalPort` and pre-elaboration `init_sv_to_sc` / `set_initial_no_event` seeding).
-   - Planar 4-state translation applies `m_ctrl = xz`, `m_data = val ^ xz`. Every SV→SC crossing to a 2-state target (`Bool`, `ScUint`, `ScInt`, `ScBv`, or TLM-2.0 readback) runs `read_and_guard_signal` / `read_sv_signal_for_tlm` (`crates/svl-sc/src/xguard.rs`), recording deterministic `XGuardEvent`s whenever effective `xz_words != 0` and coercing `X/Z -> 0`.
-4. **Loosely-Timed TLM-2.0 & `QuantumKeeper` Scheduling (`src/tlm.rs`, `cpp/svpp_sc_tlm.*`):**
-   - Exposes `TlmInitiatorBridge` (immediate and `SC_THREAD`-backed `b_transport` + `qk_sync_threaded`), `TlmTargetBridge` (safe Rust handler closures wrapped in `catch_unwind_ffi`), `TlmTxn` (`TlmCmd`, `TlmStatus`), and `QuantumKeeper` (`set_global_quantum`, `inc`, `need_sync`, `sync`, and `schedule_sync` via pooled `SyncSlot` `sc_event`s surfaced through `ScRuntime::next_pending_ps()`).
-5. **Rung 3 Lockstep Co-Sim, Evidence & Companion Integration (`src/cosim.rs`, `src/main.rs`, `apps/svpp-ai`):**
-   - `run_lockstep` / `run_lockstep_with_setup` (`LockstepPhaseHook`) synchronizes SV and SystemC delta loops and time-wheel wakeups (`next_pending_ticks = ps.div_ceil(ps_per_tick)`), records settled `Postponed` SystemC outputs into `ref_wavedb` (timescale-aligned to `dut_wavedb`), runs `svpp_wavedb::diff_traces` + `merge_x_guard_events` to emit `svpp.evidence/1`, and feeds `svpp::sync_ui_from_evidence` (`UiBridge`) and `svpp_ai::triage_divergence_with_ui` (`svl.ai_triage/1`).
-   - Exposed via the `svl-sc` CLI binary and `svl cosim [ARGS...]` subprocess delegation (`SVPP_COSIM_BIN` -> sibling `svl-sc` -> `PATH`). `uvm-systemc`, `crave`, `fc4sc`, and `systemc-lp` remain deferred to future milestones / Rung 4.
+Rather than streaming multi-gigabyte waveforms to external consumers, `svpp_wavedb` and `svpp_query` distill live or VCD/FST traces into bounded, `file:line`-cited JSON evidence packets (`svpp.evidence/1`) compacted through a 4-stage byte-budget solver:
+
+1. `inspect_state` — historical/live 4-state signal snapshots with explicit `X`/`Z` bit counts and force flags.
+2. `active_driver_cone` — dynamic backward causality cone with source locations and branch predicates.
+3. `find_x_origin` — backward walk over planar `xz_words != 0` to the earliest `X` injection cycle, delta, process, and source line.
+4. `query_wave_window` — bounded transitions, stall detection, FSM timelines, and protocol bursts.
+5. `diff_traces` — first-divergence timestamp `T_div`, diverging signals, SV→SC X-guard violations, and local causal cones.
+
+The same `StudioController` and `UiBridge` abstractions serve:
+- **Headless CLI (`apps/svpp`):** Direct simulation, `check`, `analyze`/`elaborate`/`simulate`, evidence subcommands, `cov-merge`/`cov-report`, `cosim`, `cocotb`, and 34-tool stdio `sv++ mcp`.
+- **Native Desktop Workbench (`apps/svpp-studio/host`):** React 18 + Dockview + 2D Canvas waveform + CodeMirror 6 + ELK schematic hosted inside Cocoa `WKWebView` (macOS), `WebKitGTK 4.1` (Linux), `Edge WebView2` (Windows), or `--web` loopback mode for remote SSH debugging. Launches in **Warm Archival Lab (`archival-lab-light`)** with `svAgent` off by default.
 
 ---
 
-## 8. Monorepo vs. `crates.io` Policy
+## 6. Further Reading
 
-- **One private GitHub monorepo** (`mayurkubavat/svpp`) holds the publishable Rust crates (`svl`, `crates/svl-wavedb`), local-only companion apps (`apps/svpp-ai` and future `apps/svpp-studio`, `publish = false`), full docs (`docs/`), research vault (`research/`), scripts (`scripts/`), and optional `svl-sc` C++17 bridge.
-- When published to `crates.io`, `Cargo.toml`'s `exclude` strips non-crate directories (`apps/`, `crates/`, `docs/`, `research/`, `scripts/`, etc.) so `svl` and `svl-wavedb` remain lean, headless, and tag-aligned (`v0.x.y`).
+- [00 — Base & Memory Layout](internals/00-base-and-memory-layout.md)
+- [01 — Frontend (`svlang/c++`) & Lowering (`svpp_frontend`)](internals/01-frontend-svlang-bridge.md)
+- [02 — Simulation IR (`svpp_ir`) & Event Kernel (`svpp_sim`)](internals/02-ir-and-event-kernel.md)
+- [03 — HVL, UVM 1.2/2020, X-Prop, Coverage, CRV & UPF Runtime](internals/03-sim-only-hvl-runtime.md)
+- [04 — Evidence Engine (`svpp_wavedb`), Query, 34-Tool MCP & Local AI](internals/04-wavedb-mcp-and-local-ai.md)
+- [05 — Co-Simulation (SystemC, SystemC-AMS, DPI-C, VPI) & Frozen v1 SDK](internals/05-cosim-systemc-dpi-vpi.md)
+- [06 — Native Workbench Host & UI Bridge](internals/06-workbench-host-and-ui-bridge.md)
+- [Frozen v1 API Reference](api/README.md)

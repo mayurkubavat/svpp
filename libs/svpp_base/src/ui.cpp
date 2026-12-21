@@ -1,3 +1,7 @@
+/// @file ui.cpp
+/// @brief Implementation of `UiState`/`UiCommand` JSON serialization, `HeadlessUiBridge`,
+///        atomic POSIX file writes (`WriteAtomicFile`), and `FileMailboxUiBridge`.
+
 #include "svpp/base/ui.hpp"
 
 #include <fmt/format.h>
@@ -9,6 +13,7 @@
 #include <yyjson.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
@@ -78,6 +83,9 @@ void AddOptU64(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key,
 void AddStrVec(yyjson_mut_doc* doc, yyjson_mut_val* obj, const char* key,
                const std::vector<std::string>& items) {
   yyjson_mut_val* arr = yyjson_mut_arr(doc);
+  if (arr == nullptr) {
+    return;
+  }
   for (const std::string& item : items) {
     yyjson_mut_arr_add_strncpy(doc, arr, item.data(), item.size());
   }
@@ -153,7 +161,13 @@ std::string_view AnnotationSeverityName(AnnotationSeverity sev) noexcept {
 
 std::string UiState::ToJson() const {
   MutDocPtr doc(yyjson_mut_doc_new(nullptr));
+  if (!doc) {
+    return "{}";
+  }
   yyjson_mut_val* root = yyjson_mut_obj(doc.get());
+  if (root == nullptr) {
+    return "{}";
+  }
   yyjson_mut_doc_set_root(doc.get(), root);
 
   yyjson_mut_obj_add_str(doc.get(), root, "schema", "svpp.ui_state/1");
@@ -162,67 +176,79 @@ std::string UiState::ToJson() const {
                              active_panel.size());
   AddOptStr(doc.get(), root, "session_id", session_id);
 
-  yyjson_mut_val* vp = yyjson_mut_obj(doc.get());
-  yyjson_mut_obj_add_uint(doc.get(), vp, "t_start", viewport.t_start);
-  yyjson_mut_obj_add_uint(doc.get(), vp, "t_end", viewport.t_end);
-  AddOptU64(doc.get(), vp, "cursor_primary", viewport.cursor_primary);
-  AddOptU64(doc.get(), vp, "cursor_secondary", viewport.cursor_secondary);
-  yyjson_mut_obj_add_val(doc.get(), root, "viewport", vp);
+  if (yyjson_mut_val* vp = yyjson_mut_obj(doc.get()); vp != nullptr) {
+    yyjson_mut_obj_add_uint(doc.get(), vp, "t_start", viewport.t_start);
+    yyjson_mut_obj_add_uint(doc.get(), vp, "t_end", viewport.t_end);
+    AddOptU64(doc.get(), vp, "cursor_primary", viewport.cursor_primary);
+    AddOptU64(doc.get(), vp, "cursor_secondary", viewport.cursor_secondary);
+    yyjson_mut_obj_add_val(doc.get(), root, "viewport", vp);
+  }
 
   AddStrVec(doc.get(), root, "watched_signals", watched_signals);
   AddStrVec(doc.get(), root, "highlighted_cone", highlighted_cone);
   AddOptStr(doc.get(), root, "selected_scope", selected_scope);
 
-  yyjson_mut_val* anns = yyjson_mut_arr(doc.get());
-  for (const UiAnnotation& ann : annotations) {
-    yyjson_mut_val* o = yyjson_mut_obj(doc.get());
-    yyjson_mut_obj_add_uint(doc.get(), o, "id", ann.id);
-    yyjson_mut_obj_add_uint(doc.get(), o, "time", ann.time);
-    AddOptStr(doc.get(), o, "signal_path", ann.signal_path);
-    yyjson_mut_obj_add_strncpy(doc.get(), o, "label", ann.label.data(), ann.label.size());
-    const std::string_view sev = AnnotationSeverityName(ann.severity);
-    yyjson_mut_obj_add_strncpy(doc.get(), o, "severity", sev.data(), sev.size());
-    yyjson_mut_arr_add_val(anns, o);
-  }
-  yyjson_mut_obj_add_val(doc.get(), root, "annotations", anns);
-
-  yyjson_mut_val* decs = yyjson_mut_arr(doc.get());
-  for (const UiDecision& dec : decisions) {
-    yyjson_mut_val* o = yyjson_mut_obj(doc.get());
-    yyjson_mut_obj_add_uint(doc.get(), o, "id", dec.id);
-    yyjson_mut_obj_add_strncpy(doc.get(), o, "title", dec.title.data(), dec.title.size());
-    yyjson_mut_obj_add_strncpy(doc.get(), o, "summary", dec.summary.data(), dec.summary.size());
-    yyjson_mut_val* opts = yyjson_mut_arr(doc.get());
-    for (const DecisionOption& opt : dec.options) {
-      yyjson_mut_val* oo = yyjson_mut_obj(doc.get());
-      yyjson_mut_obj_add_strncpy(doc.get(), oo, "id", opt.id.data(), opt.id.size());
-      yyjson_mut_obj_add_strncpy(doc.get(), oo, "label", opt.label.data(), opt.label.size());
-      yyjson_mut_obj_add_strncpy(doc.get(), oo, "description", opt.description.data(),
-                                 opt.description.size());
-      yyjson_mut_arr_add_val(opts, oo);
-    }
-    yyjson_mut_obj_add_val(doc.get(), o, "options", opts);
-
-    yyjson_mut_val* st = yyjson_mut_obj(doc.get());
-    if (st != nullptr) {
-      switch (dec.state) {
-        case DecisionStateKind::kPending:
-          yyjson_mut_obj_add_str(doc.get(), st, "state", "pending");
-          break;
-        case DecisionStateKind::kResolved:
-          yyjson_mut_obj_add_str(doc.get(), st, "state", "resolved");
-          AddOptStr(doc.get(), st, "option_id", dec.resolved_option_id);
-          AddOptStr(doc.get(), st, "note", dec.resolved_note);
-          break;
-        case DecisionStateKind::kDismissed:
-          yyjson_mut_obj_add_str(doc.get(), st, "state", "dismissed");
-          break;
+  if (yyjson_mut_val* anns = yyjson_mut_arr(doc.get()); anns != nullptr) {
+    for (const UiAnnotation& ann : annotations) {
+      yyjson_mut_val* o = yyjson_mut_obj(doc.get());
+      if (o == nullptr) {
+        continue;
       }
-      yyjson_mut_obj_add_val(doc.get(), o, "status", st);
+      yyjson_mut_obj_add_uint(doc.get(), o, "id", ann.id);
+      yyjson_mut_obj_add_uint(doc.get(), o, "time", ann.time);
+      AddOptStr(doc.get(), o, "signal_path", ann.signal_path);
+      yyjson_mut_obj_add_strncpy(doc.get(), o, "label", ann.label.data(), ann.label.size());
+      const std::string_view sev = AnnotationSeverityName(ann.severity);
+      yyjson_mut_obj_add_strncpy(doc.get(), o, "severity", sev.data(), sev.size());
+      yyjson_mut_arr_add_val(anns, o);
     }
-    yyjson_mut_arr_add_val(decs, o);
+    yyjson_mut_obj_add_val(doc.get(), root, "annotations", anns);
   }
-  yyjson_mut_obj_add_val(doc.get(), root, "decisions", decs);
+
+  if (yyjson_mut_val* decs = yyjson_mut_arr(doc.get()); decs != nullptr) {
+    for (const UiDecision& dec : decisions) {
+      yyjson_mut_val* o = yyjson_mut_obj(doc.get());
+      if (o == nullptr) {
+        continue;
+      }
+      yyjson_mut_obj_add_uint(doc.get(), o, "id", dec.id);
+      yyjson_mut_obj_add_strncpy(doc.get(), o, "title", dec.title.data(), dec.title.size());
+      yyjson_mut_obj_add_strncpy(doc.get(), o, "summary", dec.summary.data(), dec.summary.size());
+      if (yyjson_mut_val* opts = yyjson_mut_arr(doc.get()); opts != nullptr) {
+        for (const DecisionOption& opt : dec.options) {
+          yyjson_mut_val* oo = yyjson_mut_obj(doc.get());
+          if (oo == nullptr) {
+            continue;
+          }
+          yyjson_mut_obj_add_strncpy(doc.get(), oo, "id", opt.id.data(), opt.id.size());
+          yyjson_mut_obj_add_strncpy(doc.get(), oo, "label", opt.label.data(), opt.label.size());
+          yyjson_mut_obj_add_strncpy(doc.get(), oo, "description", opt.description.data(),
+                                     opt.description.size());
+          yyjson_mut_arr_add_val(opts, oo);
+        }
+        yyjson_mut_obj_add_val(doc.get(), o, "options", opts);
+      }
+
+      if (yyjson_mut_val* st = yyjson_mut_obj(doc.get()); st != nullptr) {
+        switch (dec.state) {
+          case DecisionStateKind::kPending:
+            yyjson_mut_obj_add_str(doc.get(), st, "state", "pending");
+            break;
+          case DecisionStateKind::kResolved:
+            yyjson_mut_obj_add_str(doc.get(), st, "state", "resolved");
+            AddOptStr(doc.get(), st, "option_id", dec.resolved_option_id);
+            AddOptStr(doc.get(), st, "note", dec.resolved_note);
+            break;
+          case DecisionStateKind::kDismissed:
+            yyjson_mut_obj_add_str(doc.get(), st, "state", "dismissed");
+            break;
+        }
+        yyjson_mut_obj_add_val(doc.get(), o, "status", st);
+      }
+      yyjson_mut_arr_add_val(decs, o);
+    }
+    yyjson_mut_obj_add_val(doc.get(), root, "decisions", decs);
+  }
 
   return WriteMutDoc(doc.get());
 }
@@ -326,7 +352,13 @@ Result<UiState> UiState::FromJson(std::string_view json) {
 
 std::string UiCommandToJson(const UiCommand& cmd) {
   MutDocPtr doc(yyjson_mut_doc_new(nullptr));
+  if (!doc) {
+    return "{}";
+  }
   yyjson_mut_val* root = yyjson_mut_obj(doc.get());
+  if (root == nullptr) {
+    return "{}";
+  }
   yyjson_mut_doc_set_root(doc.get(), root);
 
   std::visit(
@@ -370,16 +402,21 @@ std::string UiCommandToJson(const UiCommand& cmd) {
           yyjson_mut_obj_add_strncpy(doc.get(), root, "title", c.title.data(), c.title.size());
           yyjson_mut_obj_add_strncpy(doc.get(), root, "summary", c.summary.data(),
                                      c.summary.size());
-          yyjson_mut_val* opts = yyjson_mut_arr(doc.get());
-          for (const DecisionOption& opt : c.options) {
-            yyjson_mut_val* oo = yyjson_mut_obj(doc.get());
-            yyjson_mut_obj_add_strncpy(doc.get(), oo, "id", opt.id.data(), opt.id.size());
-            yyjson_mut_obj_add_strncpy(doc.get(), oo, "label", opt.label.data(), opt.label.size());
-            yyjson_mut_obj_add_strncpy(doc.get(), oo, "description", opt.description.data(),
-                                       opt.description.size());
-            yyjson_mut_arr_add_val(opts, oo);
+          if (yyjson_mut_val* opts = yyjson_mut_arr(doc.get()); opts != nullptr) {
+            for (const DecisionOption& opt : c.options) {
+              yyjson_mut_val* oo = yyjson_mut_obj(doc.get());
+              if (oo == nullptr) {
+                continue;
+              }
+              yyjson_mut_obj_add_strncpy(doc.get(), oo, "id", opt.id.data(), opt.id.size());
+              yyjson_mut_obj_add_strncpy(doc.get(), oo, "label", opt.label.data(),
+                                         opt.label.size());
+              yyjson_mut_obj_add_strncpy(doc.get(), oo, "description", opt.description.data(),
+                                         opt.description.size());
+              yyjson_mut_arr_add_val(opts, oo);
+            }
+            yyjson_mut_obj_add_val(doc.get(), root, "options", opts);
           }
-          yyjson_mut_obj_add_val(doc.get(), root, "options", opts);
         } else if constexpr (std::is_same_v<T, CmdResolveDecision>) {
           yyjson_mut_obj_add_str(doc.get(), root, "action", "resolve_decision");
           yyjson_mut_obj_add_uint(doc.get(), root, "decision_id", c.decision_id);
@@ -593,6 +630,7 @@ UiState HeadlessUiBridge::Apply(const UiCommand& cmd) {
 }
 
 Status WriteAtomicFile(const std::filesystem::path& target, std::string_view content) {
+  static std::atomic<uint64_t> tmp_seq{0};
   std::error_code ec;
   if (target.has_parent_path()) {
     std::filesystem::create_directories(target.parent_path(), ec);
@@ -603,8 +641,10 @@ Status WriteAtomicFile(const std::filesystem::path& target, std::string_view con
   }
   const auto pid = CurrentProcessId();
   const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+  const uint64_t seq = tmp_seq.fetch_add(1, std::memory_order_relaxed);
   const std::filesystem::path tmp =
-      target.parent_path() / fmt::format(".{}.tmp.{}.{}", target.filename().string(), pid, now_ns);
+      target.parent_path() /
+      fmt::format(".{}.tmp.{}.{}.{}", target.filename().string(), pid, now_ns, seq);
   {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     if (!out.is_open()) {
@@ -614,14 +654,16 @@ Status WriteAtomicFile(const std::filesystem::path& target, std::string_view con
     out.write(content.data(), static_cast<std::streamsize>(content.size()));
     out.flush();
     if (!out.good()) {
-      std::filesystem::remove(tmp, ec);
+      std::error_code remove_ec;
+      std::filesystem::remove(tmp, remove_ec);
       return std::unexpected(
           Error::Make(ErrorCode::kIo, fmt::format("failed to write temp file {}", tmp.string())));
     }
   }
   std::filesystem::rename(tmp, target, ec);
   if (ec) {
-    std::filesystem::remove(tmp, ec);
+    std::error_code remove_ec;
+    std::filesystem::remove(tmp, remove_ec);
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("atomic rename failed: {}", ec.message())));
   }

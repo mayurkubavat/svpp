@@ -1,0 +1,244 @@
+/**
+ * @file lower_context.hpp
+ * @brief Shared lowering context, scope/frame builders, and helper records for `svpp_frontend`.
+ *
+ * Factors out the per-scope, per-frame, class-parameter, and pending-work records used across
+ * all `Lowerer` translation units so `lower_internal.hpp` remains focused on the `Lowerer`
+ * pass interface and member state.
+ */
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "svpp/frontend/lower.hpp"
+
+namespace svpp::frontend::detail {
+
+struct UnitDirectiveInfo;
+
+/// Resolves compile-time class `localparam`/`parameter` constants before lowering.
+Status ResolveClassConstants(lang::CompilationUnit& unit, std::span<const lang::Token> tokens);
+
+/// Normalizes sequence event expressions into canonical AST nodes prior to lowering.
+void NormalizeSequenceEvents(lang::CompilationUnit& unit);
+
+/// Converts a frontend AST unary operator to its simulation IR equivalent.
+ir::IrUnaryOp ConvertUnaryOp(lang::UnaryOp op) noexcept;
+
+/// Converts a frontend AST binary operator to its simulation IR equivalent.
+ir::IrBinaryOp ConvertBinaryOp(lang::BinaryOp op) noexcept;
+
+/// Converts a frontend AST gate primitive kind to its simulation IR equivalent.
+ir::SimGateKind ConvertGateKind(lang::GateKind k) noexcept;
+
+/// Converts a frontend AST net kind to its simulation IR net kind.
+NetKind ConvertNetKind(lang::NetKind nk) noexcept;
+
+/// Merges two net kinds on an aliased or connected net using IEEE 1800 dominance rules.
+NetKind MergeNetKind(NetKind a, NetKind b) noexcept;
+
+/// Returns the default IEEE 1800 initial value for a resolved data type.
+Logic4 DefaultInitForType(const lang::ResolvedType& rt);
+
+/// One physical slice backing a child `inout` port (ordered MSB-first).
+struct InoutSlice {
+  SignalId phys_sig = SignalId::Invalid();
+  uint32_t phys_lsb = 0;   ///< 0-based LSB bit offset in `phys_sig`.
+  uint32_t child_lsb = 0;  ///< 0-based LSB bit offset in the child port.
+  uint32_t width = 1;
+};
+
+/// Runtime lowering metadata for a module/interface instance array (`my_if ifs[4](clk);`).
+struct InstanceArrayCtx {
+  int32_t left = 0;
+  int32_t right = 0;
+  bool is_interface = false;
+  std::vector<size_t> elem_scope_indices;
+};
+
+/// Per-elaborated-instance lowering table mapping AST names to IR IDs and aliases.
+struct ScopeContext {
+  ScopeId scope_id = ScopeId::Invalid();
+  std::optional<size_t> parent_ctx_idx;
+  const lang::ElaboratedInstance* elab = nullptr;
+  std::unordered_map<std::string, SignalId> signals;
+  std::unordered_map<std::string, ArrayId> arrays;
+  std::unordered_map<std::string, lang::ResolvedType> signal_types;
+  std::unordered_map<std::string, lang::ResolvedType> array_elem_types;
+  /// Non-empty when a child `inout` port is aliased directly to parent physical net slices.
+  std::unordered_map<std::string, std::vector<InoutSlice>> inout_aliases;
+  /// Child instance name -> `ScopeContext` index.
+  std::unordered_map<std::string, size_t> child_scopes;
+  /// Instance array base name -> element scope indices (`ifs` -> `ifs[0..N-1]`).
+  std::unordered_map<std::string, InstanceArrayCtx> instance_arrays;
+  /// Interface port name -> active `modport` name (from port decl or connection `.modport`).
+  std::unordered_map<std::string, std::string> interface_port_modports;
+  /// Scope's default clocking block index into `design_.clockings` (for `##N` cycle delays).
+  std::optional<uint32_t> default_clocking_idx;
+  /// Local or imported subprogram name -> subprogram ID.
+  std::unordered_map<std::string, uint32_t> subprograms;
+  /// Instance-local classes declared directly inside this module/interface (`class C ...`).
+  std::unordered_map<std::string, ClassId> local_classes;
+  /// `ref` port names aliased directly to parent signals or arrays (IEEE 1800-2023 §23.3.2.2).
+  std::unordered_set<std::string> ref_ports;
+};
+
+/// Active procedural/subprogram local-slot builder for stack frames and static locals.
+struct LocalFrameBuilder {
+  const lang::SubprogramDecl* subprogram = nullptr;
+  bool assignment_forbidden = false;
+  bool inside_fork = false;
+  std::vector<ir::LocalSlotMeta>* slots = nullptr;
+  std::unordered_map<std::string, uint32_t> slot_by_name;
+  std::unordered_map<std::string, lang::ResolvedType> type_by_name;
+  /// Static locals inside a non-automatic/static subprogram map to real `SignalId`s.
+  std::unordered_map<std::string, SignalId> static_signals;
+  std::unordered_map<std::string, ArrayId> static_arrays;
+  std::unordered_map<std::string, lang::ResolvedType> static_types;
+  /// `const ref` formal argument names rejected as write targets (IEEE 1800 §13.5.2).
+  std::unordered_set<std::string> const_ref_names;
+  /// Active §7.12 `with (...)` iterator name -> local slot holding `item.index`.
+  std::unordered_map<std::string, uint32_t> array_with_index_slots;
+
+  /// Appends a local slot to `slots` and records its name/type bindings.
+  uint32_t AddSlot(std::string name, const lang::ResolvedType& rt, Logic4 init,
+                   ir::HvlKind hk = ir::HvlKind::kNone, ClassId cid = ClassId::Invalid(),
+                   std::optional<uint32_t> enum_id = std::nullopt,
+                   std::optional<uint32_t> covergroup_id = std::nullopt) {
+    const auto idx = static_cast<uint32_t>(slots->size());
+    slots->push_back(ir::LocalSlotMeta{
+        .name = name,
+        .width = (hk != ir::HvlKind::kNone) ? 64u : rt.width,
+        .is_signed = rt.is_signed,
+        .four_state = (hk != ir::HvlKind::kNone) ? false : rt.four_state,
+        .hvl_kind = hk,
+        .class_id = cid,
+        .covergroup_id = covergroup_id,
+        .enum_id = enum_id,
+        .init_val = (hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false) : std::move(init),
+    });
+    slot_by_name.insert_or_assign(name, idx);
+    type_by_name.insert_or_assign(std::move(name), rt);
+    return idx;
+  }
+};
+
+/// Deferred covergroup body queued during Pass 0 and lowered in Pass 1c.
+struct PendingCovergroup {
+  uint32_t id = 0;
+  const lang::CovergroupDecl* decl = nullptr;
+  const lang::ElaboratedInstance* owner_inst = nullptr;
+  ClassId owner_class = ClassId::Invalid();
+};
+
+/// Deferred subprogram body queued during Pass 2 and lowered in Pass 3.
+struct PendingSubprogram {
+  uint32_t id = 0;
+  std::optional<size_t> scope_idx;  ///< `std::nullopt` for package/class subprogram.
+  std::string pkg_name;
+  ClassId owner_class = ClassId::Invalid();
+  const lang::SubprogramDecl* decl = nullptr;
+};
+
+/// Resolved packed struct/union member chain from root expression down to a leaf field.
+struct StructFieldChain {
+  const lang::Expr* root_expr = nullptr;
+  uint32_t lsb_offset = 0;
+  uint32_t width = 1;
+  bool is_signed = false;
+  bool four_state = true;
+  const lang::ResolvedStructField* leaf_field = nullptr;
+  std::unique_ptr<ir::TaggedMemberCheck> tag_check;
+};
+
+/// Type/value/string parameter bindings and local typedefs for a specialized class.
+struct ClassParamEnv {
+  std::unordered_map<std::string, lang::ResolvedType> type_params;
+  std::unordered_map<std::string, const lang::CompactVector<lang::RangeDim>*>
+      type_param_unpacked_dims;
+  std::unordered_map<std::string, Logic4> val_params;
+  std::unordered_map<std::string, std::string> str_params;
+  std::unordered_map<std::string, lang::ResolvedType> typedefs;
+};
+
+/// Raw class declaration collected from packages or elaborated module/interface instances.
+struct CollectedClass {
+  const lang::ClassDecl* decl = nullptr;
+  const lang::ElaboratedInstance* owner_inst = nullptr;
+  std::string pkg_name;
+};
+
+/// Active array-reduction iterator context inside a CRV constraint expression.
+struct ConstraintReduceCtx {
+  std::string iter_name;
+  std::string index_var;
+  std::string array_name;
+  uint32_t elem_width = 32;
+  bool elem_signed = false;
+  ClassId elem_class_id = ClassId::Invalid();
+};
+
+/// Key/element classification for an associative array dimension or expression.
+struct AssocKeyInfo {
+  bool is_string = false;
+  ClassId key_class_id = ClassId::Invalid();
+  std::optional<uint32_t> key_enum_id;
+  ir::HvlKind elem_kind = ir::HvlKind::kNone;
+};
+
+/// Paired fixed-array lvalue/rvalue operands for aggregate array assignments or comparisons.
+struct FixedArrayPair {
+  ir::IrLvalue target;
+  ir::IrExprPtr left;
+  ir::IrExprPtr right;
+};
+
+/// Parsed SystemVerilog time literal scaled into the active scope's simulation precision.
+struct ParsedTimeLiteral {
+  uint64_t int_units = 0;
+  double real_units = 0.0;
+  bool is_real = false;
+  bool is_step = false;
+};
+
+/// Deferred package/unit/class-static variable initializer lowered in Pass 3b.
+struct PendingGlobalInit {
+  const lang::VarDecl* decl = nullptr;
+  SignalId signal = SignalId::Invalid();
+  std::string pkg_name;
+  ClassId owner_class = ClassId::Invalid();
+  std::optional<size_t> scope_idx;
+};
+
+/// Auto-synthesized default `new()` constructor record for classes lacking an explicit one.
+struct SynthesizedCtor {
+  uint32_t sub_id = 0;
+  ClassId class_id = ClassId::Invalid();
+  std::optional<size_t> scope_idx;
+  std::string pkg_name;
+};
+
+/// RAII guard pushing and restoring `Lowerer::active_gen_ctx_` while lowering generate items.
+struct ScopedGenCtx {
+  const lang::GenerateContext*& slot;
+  const lang::GenerateContext* prev;
+  ScopedGenCtx(const lang::GenerateContext*& s, const lang::GenerateContext* next) noexcept
+      : slot(s), prev(s) {
+    slot = next;
+  }
+  ~ScopedGenCtx() noexcept { slot = prev; }
+  ScopedGenCtx(const ScopedGenCtx&) = delete;
+  ScopedGenCtx& operator=(const ScopedGenCtx&) = delete;
+};
+
+}  // namespace svpp::frontend::detail

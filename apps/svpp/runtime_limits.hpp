@@ -1,3 +1,7 @@
+/// @file runtime_limits.hpp
+/// @brief CLI runtime watchdog, memory-cap options (`--max-*`), and async-signal-safe
+///        `SIGINT`/`SIGTERM` cooperative stop guard (`apps/svpp`).
+
 #pragma once
 
 #include <atomic>

@@ -5,6 +5,7 @@
 
 import { useMemo, useState } from "react";
 import { useListKeyboardNav } from "../hooks/useListKeyboardNav";
+import { downloadBlobFile } from "../utils/download";
 import { DownloadIcon, RefreshIcon } from "./Icons";
 import type { CoverageReportPayload } from "../types";
 
@@ -14,6 +15,10 @@ function pctColorClass(pct: number): string {
   return "cov-bar-low";
 }
 
+/**
+ * Coverage & UCIS workbench panel (`svCov`) displaying RTL code coverage bars,
+ * functional covergroups/coverpoints/bins, hole filtering, and UCIS XML export.
+ */
 export function CoveragePanel({
   report,
   knownSignals = [],
@@ -86,17 +91,8 @@ export function CoveragePanel({
           : result.saved ? "Exported UCIS XML" : "Export failed");
       } else if (report.ucis_xml_preview) {
         // A browser can confirm a download request, but not a completed save.
-        const blob = new Blob([report.ucis_xml_preview], { type: "application/xml" });
-        const url = URL.createObjectURL(blob);
-        try {
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = "svpp_coverage.ucis.xml";
-          a.click();
-          setExportedNote("UCIS download requested");
-        } finally {
-          URL.revokeObjectURL(url);
-        }
+        downloadBlobFile(report.ucis_xml_preview, "svpp_coverage.ucis.xml", "application/xml");
+        setExportedNote("UCIS download requested");
       }
     } catch (e) {
       setExportedNote(`Export failed · ${String(e)}`);

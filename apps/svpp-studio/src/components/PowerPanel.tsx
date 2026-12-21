@@ -14,6 +14,10 @@ function stateBadgeClass(state: string): string {
   return "pill-warn";
 }
 
+/**
+ * IEEE 1801 UPF 3.1 Power Intent panel (`svPower`) showing power domains,
+ * supply nets, isolation/retention strategies, and lint findings.
+ */
 export function PowerPanel({
   report,
   onRefresh,

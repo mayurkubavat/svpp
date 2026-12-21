@@ -6,6 +6,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
+/** Bounding rectangle of an anchor element used to position a {@link PortalMenu}. */
 export interface PortalAnchorRect {
   left: number;
   top: number;
@@ -15,6 +16,7 @@ export interface PortalAnchorRect {
   height: number;
 }
 
+/** Props for {@link PortalMenu}. */
 export interface PortalMenuProps {
   open: boolean;
   onClose: () => void;
@@ -42,6 +44,10 @@ export interface PortalMenuProps {
 const VIEWPORT_MARGIN = 6;
 const ANCHOR_GAP = 3;
 
+/**
+ * Computes viewport-clamped `(left, top, maxHeight)` coordinates for a portal
+ * menu, flipping above or below its anchor when space is constrained.
+ */
 export function computeClampedMenuPosition(params: {
   anchorRect?: PortalAnchorRect | null;
   position?: { x: number; y: number } | null;
@@ -126,6 +132,10 @@ export function computeClampedMenuPosition(params: {
   return { left: Math.round(left), top: Math.round(top), maxHeight };
 }
 
+/**
+ * Viewport-clamped React portal menu rendered directly into `document.body`
+ * at `z-index: 10000` so dropdowns and context menus are never occluded.
+ */
 export function PortalMenu({
   open,
   onClose,

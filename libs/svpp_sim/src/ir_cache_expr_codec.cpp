@@ -2,6 +2,10 @@
 // svpp_sim/src/ir_cache_expr_codec.cpp — IrExpr & IrLvalue Binary Codec
 // =============================================================================
 
+/// @file ir_cache_expr_codec.cpp
+/// @brief Deterministic binary encoder/decoder for `IrExpr` and `IrLvalue` nodes in the SimDesign
+/// cache.
+
 #include <memory>
 #include <type_traits>
 #include <utility>

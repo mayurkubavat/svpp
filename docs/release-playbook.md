@@ -1,10 +1,10 @@
-# SV++ Release & Store Upload Playbook (macOS App Store + Ubuntu App Center)
+# SV++ Release & Store Upload Playbook (macOS, Linux Snap & Windows MSIX)
 
-This playbook records the build, verification, upload, and storefront-update steps used for SV++ releases on Apple App Store Connect and Ubuntu App Center (Snap Store).
+This playbook records the build, verification, upload, and storefront-update steps used for SV++ releases on Apple App Store Connect, Ubuntu App Center (Snap Store), and Windows MSIX.
 
 ---
 
-## 1. Live Store Identifiers (`v1.5.0`)
+## 1. Live Store Identifiers (`v1.12.0`)
 
 - **Mac App Store (App Store Connect)**
   - App Name: `SV++` | Bundle ID: `com.mayurkubavat.svpp` | Apple ID: `6840538592` | Team ID: `D5QC3DXKLB`
@@ -12,15 +12,19 @@ This playbook records the build, verification, upload, and storefront-update ste
 - **Ubuntu App Center / Snap Store (`latest/stable`)**
   - Public URL: <https://snapcraft.io/svpp>
   - Install: `sudo snap install svpp` (`svpp` desktop app + `svpp.cli` headless CLI; works on Ubuntu, Debian, Fedora, Arch, and Windows WSL2 with `systemd=true`)
-  - Channel: `latest/stable` (`1.5.0`, Rev 1, `amd64`, `4.0 MB`, `strict` confinement, automated store approval)
+  - Channel: `latest/stable` (`strict` confinement, `amd64` + `arm64`, automated store approval)
   - Kit: `snap/snapcraft.yaml`, `packaging/linux/{com.mayurkubavat.svpp.desktop,com.mayurkubavat.svpp.metainfo.xml,README.md}`, `.github/workflows/linux-snap-release.yml`
-  - Reference commits on `main`: `7898e80`, `26240dc`, `dbb2346`, `08c8e34`, `133f107`, `1e99ed9`
+- **Windows MSIX (Microsoft Store / Sideload)**
+  - Runtime Host: Native Win32 + Microsoft Edge WebView2 (`apps/svpp-studio/host/host_windows.cpp`)
+  - Kit: `scripts/package_windows_msix.ps1`, `packaging/windows/`
+- **Bundled Verification Libraries (`share/`)**
+  - Every release bundle and `cmake --install` prefix ships `share/uvm` (Accellera UVM 1.2), `share/uvm2020` (IEEE 1800.2 UVM 2020), `share/uvm-ms` (mixed-signal UVM-MS), `share/vams` (Verilog-AMS), and `share/cocotb`.
 
 ---
 
-## 2. Screenshot Policy (Both Stores)
+## 2. Screenshot Policy (All Stores)
 
-Both App Store Connect and Snapcraft accept 16:10 Retina PNGs (`2880×1800`). Always generate screenshots in **Graphite Mono Light (`graphite-mono-light`)** matching the SV++ icon, with `svAgent` toggled off so `svTree`, `svWave`, `svSource`, `svCone`, and `svCov` occupy the full window:
+App Store Connect, Snapcraft, and Microsoft Store accept 16:10 Retina PNGs (`2880×1800`). Generate screenshots in the default **Warm Archival Lab (`archival-lab-light`)** light theme (Graphite Mono Light, Dark, and High-Contrast remain optional user-selectable presets) with `svAgent` toggled off so `svTree`, `svWave`, `svSource`, `svCone`, and `svCov` occupy the full window:
 
 ```bash
 node apps/svpp-studio/scripts/capture_mas_screenshots.mjs \
@@ -40,31 +44,30 @@ Outputs:
 
 ### Build and Package (`SVPP_MAS_SANDBOX=ON`)
 ```bash
-./scripts/package_macos_release.sh --mode mas --version <X.Y.Z> --build <N>
+./scripts/package_macos_release.sh --mode mas --version 1.12.0 --build <N>
 ```
-This compiles the Vite frontend, builds the C++23 host with `-DSVPP_MAS_SANDBOX=ON` (checked by `MasPurityAuditZeroForbiddenApis`), bundles `Contents/share/uvm/*`, compiles `Assets.car` with `actool`, injects Xcode `DT*` SDK metadata (`DTPlatformName`, `DTSDKName`, `DTXcode`, `DTCompiler`, `LSMinimumSystemVersion`), vendors non-system `.dylib` files, strips external `LC_RPATH` entries, signs with Apple Distribution + Installer certificates, and packs `.pkg`.
+When `--version` is omitted, `scripts/package_macos_release.sh` reads `PROJECT_VERSION` (`1.12.0`) directly from `CMakeLists.txt`. The script compiles the Vite frontend, builds the C++23 host with `-DSVPP_MAS_SANDBOX=ON -DSVPP_ENABLE_CRAVE=OFF -DSVPP_ENABLE_FC4SC=OFF -DSVPP_ENABLE_LP=OFF -DSVPP_ENABLE_AMS=OFF`, bundles `Contents/share/{uvm,uvm2020,uvm-ms,vams}`, compiles `Assets.car` with `actool`, injects Xcode `DT*` SDK metadata (`DTPlatformName`, `DTSDKName`, `DTXcode`, `DTCompiler`, `LSMinimumSystemVersion`), vendors non-system `.dylib` files, strips external `LC_RPATH` entries, merges provisioning profile team/app IDs at sign time, signs with Apple Distribution + Installer certificates, and packs `.pkg`.
 
-### App Store Entitlements (`entitlements-mas.plist`)
+### App Store Entitlements (`packaging/macos/entitlements-mas.plist`)
 Keep only:
 - `com.apple.security.app-sandbox`
 - `com.apple.security.files.user-selected.read-write`
-- `com.apple.security.network.server` (`127.0.0.1` loopback bridge only)
-- `com.apple.security.network.client` (loopback bridge + optional `127.0.0.1:11434` Ollama)
+- `com.apple.security.network.client` (outbound-only optional `127.0.0.1:11434` Ollama when user enables `svAgent`)
 
-Never add `disable-library-validation` or JIT entitlements to MAS builds.
+In MAS mode, UI ↔ C++23 IPC runs strictly in-process via `WKURLSchemeHandler` (`svpp://app/`) and `WKScriptMessageHandlerWithReply` (`svppRpc`). Never add `network.server`, `disable-library-validation`, or JIT entitlements to MAS builds.
 
 ### Standalone Verification Gate
 ```bash
 ./scripts/verify_macos_bundle.sh --mode mas \
   --app out/dist/macos/mas/SV++.app \
-  --pkg out/dist/macos/mas/SV++-<X.Y.Z>-mas.pkg
+  --pkg out/dist/macos/mas/SV++-1.12.0-mas.pkg
 ```
 
 ### Upload `.pkg` to App Store Connect
 ```bash
-xcrun altool --upload-package out/dist/macos/mas/SV++-<X.Y.Z>-mas.pkg \
+xcrun altool --upload-package out/dist/macos/mas/SV++-1.12.0-mas.pkg \
   --type macos --apple-id 6840538592 --bundle-id com.mayurkubavat.svpp \
-  --bundle-version <N> --bundle-short-version-string <X.Y.Z> \
+  --bundle-version <N> --bundle-short-version-string 1.12.0 \
   --apiKey <KEY_ID> --apiIssuer <ISSUER_ID>
 ```
 Apple Transporter and `.github/workflows/macos-release.yml` execute the same pipeline.
@@ -75,18 +78,18 @@ Apple Transporter and `.github/workflows/macos-release.yml` execute the same pip
 
 ### Linux Sandbox Architecture
 - **Portal File Dialogs (`apps/svpp-studio/host/host_linux.cpp`):** Uses `GtkFileChooserNative` marshaled onto the GTK main loop (`g_main_context_invoke_full` + mutex/cv, fast path on `g_main_context_is_owner`), routing through `xdg-desktop-portal` under `strict` confinement without needing `classic` approval.
-- **FHS & Snap Asset Discovery (`main.cpp`, `studio_controller.cpp`, `cli_cov_uvm.hpp`):** Canonicalizes `/proc/self/exe` (`readlink`), supports `SVPP_DIST_DIR`/`SVPP_SHARE_DIR` and `<prefix>/share/svpp/{dist,uvm}`, and resolves the live bridge mailbox as `$SNAP_USER_COMMON/live-bridge` -> `$XDG_STATE_HOME/svpp/live-bridge` -> `$HOME/.svpp/live-bridge`.
+- **FHS & Snap Asset Discovery (`main.cpp`, `studio_controller.cpp`, `cli_cov_uvm.hpp`):** Canonicalizes `/proc/self/exe` (`readlink`), supports `SVPP_DIST_DIR`/`SVPP_SHARE_DIR` and `<prefix>/share/svpp/{dist,uvm,uvm2020,uvm-ms,vams}`, and resolves the live bridge mailbox as `$SNAP_USER_COMMON/live-bridge` -> `$XDG_STATE_HOME/svpp/live-bridge` -> `$HOME/.svpp/live-bridge`.
 
 ### Six Ubuntu 24.04 (`core24`) Pitfalls Already Fixed (Do Not Regress)
 1. **GCC 13 vs Taskflow `-fno-exceptions`:** GCC 13 rejects `catch(...)` inside `taskflow/core/executor.hpp` under `-fno-exceptions`. Build with Clang.
 2. **Clang 18 vs `libstdc++-13` `<expected>`:** Clang 18 sets `__cpp_concepts=201907L`, hiding `std::expected` in `libstdc++-13` (which requires `>= 202002L`). Pin `clang-20` (`noble-updates`) in `snap/snapcraft.yaml`.
 3. **CMake 3.28 + Clang + Ninja C++23 module scanning:** Fails with `CMAKE_CXX_COMPILER_CLANG_SCAN_DEPS-NOTFOUND`. Pass `-DCMAKE_CXX_SCAN_FOR_MODULES=OFF`.
-4. **`libstdc++` non-`noexcept` `std::deque` move:** `SvaMonitorState` (`libs/svpp_sim/src/kernel_internal.hpp`) holds `std::deque<StateBuffer>` and move-only `std::vector<SvaPropAttempt>`. Keep its copy constructor/assignment explicitly `= delete` and move constructor/assignment `= default`.
-5. **`gnome-46-2404` WebKitGTK ABI & Snap size:** `extensions: [gnome]` already provides `libwebkit2gtk-4.1`. Do not add `libwebkit2gtk-4.1-dev` to `build-packages` or `libwebkit2gtk-4.1-0` to `stage-packages` (staging apt WebKitGTK breaks Pango/GLib linking and adds ~180 MB). Keep only `libfmt9` and `zlib1g` in `stage-packages` and link against `${SNAPCRAFT_GNOME_SDK}/usr/lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR}`. Result: ~4.0 MB `.snap` passing all 4 Snapcraft linters (`classic`, `gpu`, `library`, `metadata`).
+4. **`libstdc++` non-`noexcept` `std::deque` move:** `SvaMonitorState` (`libs/svpp_sim/src/kernel_sva_state.hpp`) holds `std::deque<StateBuffer>` and move-only `std::vector<SvaPropAttempt>`. Keep its copy constructor/assignment explicitly `= delete` and move constructor/assignment `= default`.
+5. **`gnome-46-2404` WebKitGTK ABI & Snap size:** `extensions: [gnome]` already provides `libwebkit2gtk-4.1`. Do not add `libwebkit2gtk-4.1-dev` to `build-packages` or `libwebkit2gtk-4.1-0` to `stage-packages`. Keep only `libfmt9` and `zlib1g` in `stage-packages` and link against `${SNAPCRAFT_GNOME_SDK}/usr/lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR}`.
 6. **Metadata & CI rules:** Keep `license: Proprietary` (capital `P`) in `snap/snapcraft.yaml`, install `$CRAFT_PART_BUILD/apps/svpp/svpp` (real binary, not `sv++` symlink), and in GitHub Actions evaluate `secrets.SNAPCRAFT_STORE_CREDENTIALS != ''` via step `env:` rather than `if:`.
 
 ### Method A: Private Local Build on `linux` Host (`amd64`, ~90s, 0 CI Minutes)
-Never run `snapcraft remote-build` while `mayurkubavat/svpp` is private (Launchpad requires public source upload). Use the `linux` Ubuntu host (`snapd` + `lxd` + `snapcraft 9.2.2`, passing `-o ControlPath=none` if ControlMaster caches old groups):
+Never run `snapcraft remote-build` while `mayurkubavat/svpp` is private (Launchpad requires public source upload). Use the `linux` Ubuntu host (`snapd` + `lxd` + `snapcraft`):
 
 ```bash
 # 1. Stage clean archive of HEAD onto linux host
@@ -106,13 +109,29 @@ snapcraft status svpp
 ```
 
 ### Method B: GitHub Actions CI (`amd64` + `arm64`)
-`SNAPCRAFT_STORE_CREDENTIALS` is configured in repository Actions secrets. Trigger `.github/workflows/linux-snap-release.yml` via `gh workflow run linux-snap-release.yml -f channel=candidate` or a `v*.*.*` tag. (For private repos, monthly CI quota resets on the 1st of each month; run once after reset to publish `arm64` alongside `amd64`.)
+`SNAPCRAFT_STORE_CREDENTIALS` is configured in repository Actions secrets. Trigger `.github/workflows/linux-snap-release.yml` via `gh workflow run linux-snap-release.yml -f channel=candidate` or a `v*.*.*` tag.
 
 ---
 
-## 5. Storefront Web UI Automation (`chrome-devtools` MCP)
+## 5. Windows MSIX Packaging (`scripts/package_windows_msix.ps1`)
 
-Applies to both App Store Connect (`appstoreconnect.apple.com/apps/6840538592`) and Snapcraft (`snapcraft.io/svpp/listing`):
+Build the Windows release preset (`svpp.exe`, `svpp-studio.exe`, and `apps/svpp-studio/dist/`), then stage and pack the MSIX bundle with bundled `share/{uvm,uvm2020,uvm-ms,vams}` runtime libraries:
+
+```powershell
+# Stage & package SV++-<version>-x64.msix (requires Windows SDK makeappx.exe & optional signtool.exe)
+pwsh -File scripts/package_windows_msix.ps1 -Version 1.12.0 -Arch x64
+
+# Optional Authenticode signing with a PFX certificate or thumbprint
+pwsh -File scripts/package_windows_msix.ps1 -Version 1.12.0 -Arch x64 -CertThumbprint <THUMBPRINT>
+```
+
+Verify the packaged `.msix` launches cleanly on Windows 11 with Microsoft Edge WebView2 Runtime, opens native file dialogs (`IFileOpenDialog` / `IFileSaveDialog`), and runs both `sv++` CLI and UVM 1.2 / UVM 2020 testbenches from the installed `share/` directory.
+
+---
+
+## 6. Storefront Web UI Automation (`chrome-devtools` MCP)
+
+Applies to App Store Connect (`appstoreconnect.apple.com/apps/6840538592`), Snapcraft (`snapcraft.io/svpp/listing`), and Microsoft Partner Center:
 
 1. Attach to the signed-in Chrome session via `chrome-devtools` MCP (`list_pages`, `select_page`, `navigate_page`, `take_snapshot`, `fill`, `click`, `upload_file`). Prefer `take_snapshot` accessibility UIDs over screenshots.
 2. **Human-in-the-loop boundary:** Never enter credentials/2FA, accept legal agreements, or click irreversible Submit/Register buttons without explicit user confirmation. Pause on login/ToS pages for the user to complete those steps, then resume on the same tab.
@@ -121,14 +140,19 @@ Applies to both App Store Connect (`appstoreconnect.apple.com/apps/6840538592`) 
    - Uploading a `.snap` syncs Icon, Title, Summary, Description, and License from `snap/snapcraft.yaml`. Categories (`Development`, `Science`), links, and screenshots are configured in the web UI.
    - Image upload slots validate dimensions asynchronously via `Image.onload` before enabling slot `i+1`; take a snapshot between uploads.
    - After saving and releasing to `stable`, open <https://snapcraft.io/svpp> and run `snapcraft status svpp` to verify the live listing.
-4. **Public URL note:** While `mayurkubavat/svpp` is private, links to `github.com/mayurkubavat/svpp`, `/issues`, and `PRIVACY.md` return 404 to external visitors until either the repo becomes public or a public landing/support repo is linked.
 
 ---
 
-## 6. Version Bump Checklist (e.g., `v1.6.0`)
+## 7. Version Bump Checklist (e.g., `v1.12.0` -> `v1.13.0`)
 
-1. Bump version in `CMakeLists.txt`, `apps/svpp-studio/package.json`, `snap/snapcraft.yaml`, `packaging/linux/com.mayurkubavat.svpp.metainfo.xml`, and `packaging/macos/README.md`.
-2. Regenerate the 4 Light-theme `2880×1800` screenshots with `capture_mas_screenshots.mjs` and inspect each PNG.
-3. Update store copy in `packaging/macos/README.md`, `packaging/linux/README.md`, and `snap/snapcraft.yaml`, then run `paper-sheen-lint`.
+1. Bump version in `CMakeLists.txt`, `apps/svpp-studio/package.json`, `snap/snapcraft.yaml`, `packaging/linux/com.mayurkubavat.svpp.metainfo.xml`, `docs/api/Doxyfile`, `docs/api/Doxyfile.internals`, and `packaging/macos/README.md`.
+2. Regenerate API docs and run the documentation gate:
+   ```bash
+   python3 scripts/gen_api_docs.py
+   python3 scripts/verify_api_freeze.py
+   python3 scripts/check_docs.py --strict
+   ```
+3. Regenerate the 4 Light-theme `2880×1800` screenshots with `capture_mas_screenshots.mjs` and inspect each PNG.
 4. **macOS:** `package_macos_release.sh --mode mas` -> `verify_macos_bundle.sh` -> `xcrun altool --upload-package` -> update What's New and screenshots in App Store Connect -> user clicks Submit for Review.
 5. **Linux Snap:** Pack via `linux` LXD or `.github/workflows/linux-snap-release.yml` -> `snapcraft upload --release=candidate` -> smoke test (`svpp.cli --help` + GUI) -> `snapcraft release svpp <REV> stable` -> update screenshots on `snapcraft.io/svpp/listing` if changed -> verify live at <https://snapcraft.io/svpp>.
+6. **Windows MSIX:** Run `scripts/package_windows_msix.ps1` -> verify signed `.msix` install & WebView2 launch -> upload to Partner Center.

@@ -2,6 +2,10 @@
 // kernel_timescale_fmt.cpp — Mixed Timescales, `$printtimescale`, `$timeformat`, `%p`
 // =============================================================================
 
+/// @file kernel_timescale_fmt.cpp
+/// @brief Mixed-timescale scaling, `$printtimescale`, `$timeformat`, and `%p` assignment-pattern
+/// formatting.
+
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -168,7 +172,7 @@ uint64_t Kernel::Impl::ScaleDelayToTicks(const ir::SimDesign& design, const Eval
     if (raw_steps >= kMaxSafeI64) {
       return std::numeric_limits<uint64_t>::max();
     }
-    const auto scope_steps = static_cast<uint64_t>(std::llround(raw_steps));
+    const uint64_t scope_steps = detail::SafeDoubleToU64(raw_steps);
     if (scope_steps == 0u) {
       return 0u;
     }

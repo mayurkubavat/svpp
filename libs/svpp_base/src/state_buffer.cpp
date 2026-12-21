@@ -1,3 +1,7 @@
+/// @file state_buffer.cpp
+/// @brief Implementation of planar SoA `StateBuffer` storage, force/release
+///        blending, unpacked array access, and `DesignLayoutCertificate`.
+
 #include "svpp/base/state_buffer.hpp"
 
 #include <fmt/format.h>
@@ -10,8 +14,17 @@ namespace svpp {
 
 SignalId StateBuffer::AddSignal(uint32_t width, bool is_signed, bool four_state,
                                 const Logic4& init) {
+  constexpr uint32_t kMaxIndex = std::numeric_limits<uint32_t>::max();
+  if (signals_.size() >= kMaxIndex) {
+    return SignalId::Invalid();
+  }
   const uint32_t w = width == 0 ? 1u : width;
-  const auto wc = static_cast<uint32_t>(WordCount(w));
+  const size_t wc_sz = WordCount(w);
+  if (wc_sz == 0u || wc_sz > kMaxIndex || val_words_.size() > kMaxIndex ||
+      wc_sz > static_cast<size_t>(kMaxIndex) - val_words_.size()) {
+    return SignalId::Invalid();
+  }
+  const auto wc = static_cast<uint32_t>(wc_sz);
   const auto offset = static_cast<uint32_t>(val_words_.size());
 
   Logic4 sized = init.Resize(w, is_signed);
@@ -38,16 +51,29 @@ SignalId StateBuffer::AddSignal(uint32_t width, bool is_signed, bool four_state,
 
 ArrayId StateBuffer::AddArray(uint32_t elem_width, uint32_t elem_count, bool is_signed,
                               bool four_state, const Logic4& elem_init) {
+  constexpr uint32_t kMaxIndex = std::numeric_limits<uint32_t>::max();
+  if (arrays_.size() >= kMaxIndex) {
+    return ArrayId::Invalid();
+  }
   const uint32_t w = elem_width == 0 ? 1u : elem_width;
-  const auto ewc = static_cast<uint32_t>(WordCount(w));
+  const size_t ewc_sz = WordCount(w);
+  if (ewc_sz == 0u || ewc_sz > kMaxIndex || array_val_words_.size() > kMaxIndex) {
+    return ArrayId::Invalid();
+  }
+  const auto ewc = static_cast<uint32_t>(ewc_sz);
+  const uint64_t total_words_u64 = static_cast<uint64_t>(ewc) * static_cast<uint64_t>(elem_count);
+  if (total_words_u64 >
+      static_cast<uint64_t>(kMaxIndex) - static_cast<uint64_t>(array_val_words_.size())) {
+    return ArrayId::Invalid();
+  }
   const auto offset = static_cast<uint32_t>(array_val_words_.size());
+  const auto total_words = static_cast<size_t>(total_words_u64);
 
   Logic4 sized = elem_init.Resize(w, is_signed);
   if (!four_state) {
     sized = sized.ToTwoState();
   }
 
-  const size_t total_words = static_cast<size_t>(ewc) * static_cast<size_t>(elem_count);
   array_val_words_.reserve(array_val_words_.size() + total_words);
   array_xz_words_.reserve(array_xz_words_.size() + total_words);
   for (uint32_t elem = 0; elem < elem_count; ++elem) {
@@ -512,7 +538,9 @@ bool DesignLayoutCertificate::Covers(const StateBuffer& buf) const noexcept {
   return valid && buf.SignalCount() == signal_count && buf.ArrayCount() == array_count &&
          buf.ValWords().size() == total_signal_words &&
          buf.XzWords().size() == total_signal_words &&
-         buf.ForceMaskWords().size() == total_signal_words;
+         buf.ForceMaskWords().size() == total_signal_words &&
+         buf.ArrayValWords().size() == total_array_words &&
+         buf.ArrayXzWords().size() == total_array_words;
 }
 
 Result<DesignLayoutCertificate> StateBuffer::BuildLayoutCertificate() const {
@@ -527,8 +555,8 @@ Result<DesignLayoutCertificate> StateBuffer::BuildLayoutCertificate() const {
   }
   if (val_words_.size() > std::numeric_limits<uint32_t>::max() ||
       array_val_words_.size() > std::numeric_limits<uint32_t>::max() ||
-      signals_.size() > std::numeric_limits<uint32_t>::max() ||
-      arrays_.size() > std::numeric_limits<uint32_t>::max()) {
+      signals_.size() >= std::numeric_limits<uint32_t>::max() ||
+      arrays_.size() >= std::numeric_limits<uint32_t>::max()) {
     return std::unexpected(
         Error::Make(ErrorCode::kInternal, "StateBuffer exceeds 32-bit planar layout ceiling"));
   }

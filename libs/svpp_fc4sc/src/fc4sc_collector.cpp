@@ -9,29 +9,30 @@
 // `fc4sc::coverpoint<int64_t>`, `fc4sc::cross<int64_t, ...>`) owned inside an
 // isolated per-collector `fc4sc::global` context.
 //
-// Adapter design notes:
+// Adapter invariants:
 //   - `<fc4sc.hpp>` is isolated inside `libs/svpp_fc4sc/src/` with
 //     `FC4SC_NO_GLOBAL_USING` (FC4SC-02).
 //   - Every `noexcept` boundary catches `std::exception` and `...` (FC4SC-01).
-//   - Compile-time variadic `cross<int64_t, ...>` dispatched for arities 2..8
-//     using `cross_bin_array` as a runtime restriction bag (FC4SC-03).
-//   - In-memory `Snapshot`/`Restore` captures and restores hit counts and
-//     coverpoint transition history (`snapshot_trans_state`, FC4SC-04).
-//   - UCIS XML export (`xml_printer`) is thread-safe via `localtime_r` (FC4SC-05)
-//     and `~fc4sc::global()` owns `dflt_scp` cleanup natively (FC4SC-06).
+//   - In-memory `CaptureSnapshot`/`RestoreSnapshot` captures and restores hit
+//     counts, coverpoint transition history (`snapshot_trans_state`, FC4SC-04),
+//     and collector instance registry state (`next_inst_id_`, `instance_order_`,
+//     `used_inst_names_`, and teardown of post-snapshot instances from `ctx_`).
 //   - `Sample()` uses `covergroup::sample_collect_illegal()` so an illegal-bin
 //     hit records a structured `IllegalBinHit` and continues sibling coverpoints
 //     (FC4SC-07, FC4SC-10).
 //   - Duplicate instance names are disambiguated for `svpp` ergonomics; upstream
 //     FC4SC also throws catchable `std::invalid_argument` (FC4SC-08).
-//   - Dynamic transition bins use `fc4sc::trans<int64_t>(steps)` and vector
-//     transition constructors natively (FC4SC-09).
 // =============================================================================
+
+/// @file fc4sc_collector.cpp
+/// @brief Core `SvppFc4scCollector` lifecycle, instantiation, sampling dispatch,
+///        illegal-bin exception recording, and rollback snapshot/restore logic.
 
 #include <fmt/format.h>
 
 #include <algorithm>
 #include <stdexcept>
+#include <unordered_set>
 
 #include "fc4sc_internal.hpp"
 
@@ -39,7 +40,6 @@ namespace svpp::fc4sc_adapter {
 
 namespace detail {
 
-/// Exception-safe Error constructor for `noexcept` boundary methods (FC4SC-01).
 [[nodiscard]] Error MakeSafeErrorObj(ErrorCode code, std::string_view prefix,
                                      std::string_view detail) noexcept {
   try {
@@ -51,6 +51,29 @@ namespace detail {
   } catch (...) {
     return Error{.code = code, .message = {}, .loc = SourceLoc::Unknown(), .suggestions = {}};
   }
+}
+
+void RecordIllegalException(const fc4sc::illegal_bin_sample_exception& e,
+                            const std::string& type_name, const std::string& inst_name,
+                            SourceLoc loc, uint64_t sim_time,
+                            const std::unordered_map<std::string, size_t>& cp_index,
+                            const std::deque<int64_t>& staged_vals,
+                            std::vector<sim::IllegalBinHit>& hits,
+                            std::vector<sim::IllegalBinHit>& recorded_illegal_hits) {
+  sim::IllegalBinHit hit;
+  hit.time = sim_time;
+  hit.covergroup = type_name;
+  hit.instance = inst_name;
+  hit.coverpoint = e.get_cvp_name();
+  hit.bin_name = e.get_bin_name().empty() ? "illegal" : e.get_bin_name();
+  hit.loc = loc;
+  const auto idx_it = cp_index.find(hit.coverpoint);
+  if (idx_it != cp_index.end() && idx_it->second < staged_vals.size()) {
+    hit.value = staged_vals[idx_it->second];
+  }
+  ParseIllegalExceptionMessage(e.what(), hit.bin_name, hit.value);
+  hits.push_back(hit);
+  recorded_illegal_hits.push_back(std::move(hit));
 }
 
 BinHitSnapshot CaptureBinHit(const fc4sc::bin_base_data_model* bd) {
@@ -96,6 +119,67 @@ SvppFc4scCollector::~SvppFc4scCollector() {
   instances_.clear();
   types_.clear();
   ctx_.reset();
+}
+
+void SvppFc4scCollector::UnlinkAndDestroyInstance(InstState& inst) noexcept {
+  if (inst.cg == nullptr) {
+    return;
+  }
+  fc4sc::cvg_base_data_model* cvg_data = nullptr;
+  try {
+    cvg_data = inst.cg->get_cvg_data();
+  } catch (...) {
+    cvg_data = nullptr;
+  }
+  fc4sc::scp_base* parent_scp = inst.cg->parent_scp;
+  if (parent_scp != nullptr) {
+    try {
+      if (const auto it = parent_scp->cvg_insts.find(inst.cg->name());
+          it != parent_scp->cvg_insts.end() && it->second == inst.cg.get()) {
+        parent_scp->cvg_insts.erase(it);
+      }
+    } catch (...) {
+      // Fall back to linear scan by pointer if `name()` threw.
+      for (auto it = parent_scp->cvg_insts.begin(); it != parent_scp->cvg_insts.end(); ++it) {
+        if (it->second == inst.cg.get()) {
+          parent_scp->cvg_insts.erase(it);
+          break;
+        }
+      }
+    }
+  }
+  fc4sc::cvg_metadata* empty_td = nullptr;
+  if (cvg_data != nullptr) {
+    if (fc4sc::scp_base_data_model* scp_data = cvg_data->parent_scp; scp_data != nullptr) {
+      if (const auto it = scp_data->cvg_insts.find(cvg_data->name);
+          it != scp_data->cvg_insts.end() && it->second == cvg_data) {
+        scp_data->cvg_insts.erase(it);
+      }
+      for (auto& [k, vec] : scp_data->cvgs) {
+        (void)k;
+        std::erase(vec, cvg_data);
+      }
+    }
+    if (fc4sc::cvg_metadata* td = cvg_data->type_data; td != nullptr) {
+      std::erase(td->cvg_insts, cvg_data);
+      if (td->cvg_insts.empty() && ctx_ != nullptr) {
+        auto& scopes = fc4sc::global::get_scopes_data(ctx_.get());
+        if (const auto sit = scopes.find(td->scp_type_name);
+            sit != scopes.end() && sit->second != nullptr) {
+          if (const auto tit = sit->second->cvg_type_table.find(td->type_name);
+              tit != sit->second->cvg_type_table.end() && tit->second == td) {
+            sit->second->cvg_type_table.erase(tit);
+            empty_td = td;
+          }
+        }
+      }
+    }
+  }
+  // Destroy the `dynamic_covergroup` wrapper before deleting `cvg_data` so its
+  // destructor never observes freed data-model memory, then free unlinked models.
+  inst.cg.reset();
+  delete cvg_data;
+  delete empty_td;
 }
 
 [[nodiscard]] Status SvppFc4scCollector::RegisterCovergroup(const ir::CovergroupIR& cg) noexcept {
@@ -242,6 +326,9 @@ Status SvppFc4scCollector::SetInstName(uint32_t inst_id, std::string_view inst_n
     const noexcept {
   try {
     auto snap = std::make_shared<Fc4scSnapshotData>();
+    snap->next_inst_id = next_inst_id_;
+    snap->instance_order = instance_order_;
+    snap->used_inst_names = used_inst_names_;
     snap->illegal_hits = recorded_illegal_hits_;
     snap->instances.reserve(instance_order_.size());
 
@@ -253,6 +340,7 @@ Status SvppFc4scCollector::SetInstName(uint32_t inst_id, std::string_view inst_n
       const InstState& inst = *it->second;
       InstanceSnapshot is;
       is.inst_id = inst_id;
+      is.inst_name = inst.inst_name;
       is.started = inst.started;
       is.collect = inst.cg->is_collecting();
 
@@ -303,7 +391,61 @@ void SvppFc4scCollector::RestoreSnapshot(
     if (fc_snap == nullptr) {
       return;
     }
+
+    // 1. Identify and cleanly unlink/destroy any covergroup instances created after snapshot.
+    std::unordered_set<uint32_t> keep_ids(fc_snap->instance_order.begin(),
+                                          fc_snap->instance_order.end());
+    for (const InstanceSnapshot& is : fc_snap->instances) {
+      keep_ids.insert(is.inst_id);
+    }
+    std::vector<uint32_t> post_snap_ids;
+    for (const auto& [inst_id, inst_ptr] : instances_) {
+      (void)inst_ptr;
+      if (!keep_ids.contains(inst_id)) {
+        post_snap_ids.push_back(inst_id);
+      }
+    }
+    for (const uint32_t inst_id : post_snap_ids) {
+      if (const auto it = instances_.find(inst_id); it != instances_.end()) {
+        if (it->second != nullptr) {
+          UnlinkAndDestroyInstance(*it->second);
+        }
+        instances_.erase(it);
+      }
+    }
+
+    // 2. Restore collector instance registry and recorded illegal hits.
+    next_inst_id_ = fc_snap->next_inst_id;
+    instance_order_ = fc_snap->instance_order;
+    used_inst_names_ = fc_snap->used_inst_names;
     recorded_illegal_hits_ = fc_snap->illegal_hits;
+
+    // 3. Restore any pre-snapshot instances that were renamed post-snapshot using a two-pass
+    //    collision-free rename so swapped names never trigger FC4SC duplicate-name exceptions.
+    std::vector<std::pair<InstState*, std::string>> to_rename;
+    for (const InstanceSnapshot& is : fc_snap->instances) {
+      const auto it = instances_.find(is.inst_id);
+      if (it == instances_.end() || it->second == nullptr || it->second->cg == nullptr) {
+        continue;
+      }
+      if (!is.inst_name.empty() && it->second->inst_name != is.inst_name) {
+        to_rename.emplace_back(it->second.get(), is.inst_name);
+      }
+    }
+    if (!to_rename.empty()) {
+      uint64_t tmp_seq = 0u;
+      for (auto& [inst_ptr, target_name] : to_rename) {
+        (void)target_name;
+        const std::string tmp_name = fmt::format("__svpp_snap_restore_{}", tmp_seq++);
+        inst_ptr->cg->set_inst_name(tmp_name);
+      }
+      for (auto& [inst_ptr, target_name] : to_rename) {
+        inst_ptr->cg->set_inst_name(target_name);
+        inst_ptr->inst_name = target_name;
+      }
+    }
+
+    // 4. Restore per-instance collection state, bin hit counters, transition history, and crosses.
     for (const InstanceSnapshot& is : fc_snap->instances) {
       auto it = instances_.find(is.inst_id);
       if (it == instances_.end() || it->second == nullptr || it->second->cg == nullptr) {
@@ -463,7 +605,7 @@ Result<std::vector<sim::IllegalBinHit>> SvppFc4scCollector::SampleImpl(
     inst.staged_iffs[idx] = true;
   }
 
-  // Use custom per-bin/cross `iff` & sparse-wildcard path when required; otherwise fast FC4SC path.
+  // Use custom per-bin/cross `iff`, sparse-wildcard, or wide/4-state/unsigned-64 path when needed.
   bool has_cross_record = false;
   for (const sim::SamplePointValue& sv : values) {
     if (sv.is_cross || !sv.bin_iff_pass.empty()) {
@@ -481,20 +623,8 @@ Result<std::vector<sim::IllegalBinHit>> SvppFc4scCollector::SampleImpl(
   std::vector<fc4sc::illegal_bin_sample_exception> illegal_excs;
   inst.cg->sample_collect_illegal(illegal_excs);
   for (const auto& e : illegal_excs) {
-    sim::IllegalBinHit hit;
-    hit.time = sim_time;
-    hit.covergroup = inst.type_name;
-    hit.instance = inst.inst_name;
-    hit.coverpoint = e.get_cvp_name();
-    hit.bin_name = e.get_bin_name().empty() ? "illegal" : e.get_bin_name();
-    hit.loc = inst.loc;
-    const auto idx_it = inst.cp_index.find(hit.coverpoint);
-    if (idx_it != inst.cp_index.end()) {
-      hit.value = inst.staged_vals[idx_it->second];
-    }
-    ParseIllegalExceptionMessage(e.what(), hit.bin_name, hit.value);
-    hits.push_back(hit);
-    recorded_illegal_hits_.push_back(std::move(hit));
+    RecordIllegalException(e, inst.type_name, inst.inst_name, inst.loc, sim_time, inst.cp_index,
+                           inst.staged_vals, hits, recorded_illegal_hits_);
   }
 
   return hits;

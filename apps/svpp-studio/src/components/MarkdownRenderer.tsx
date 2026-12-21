@@ -1,10 +1,11 @@
-// Zero-dependency GFM Markdown renderer tailored for SV++ Studio Copilot:
+// Zero-dependency GFM Markdown renderer tailored for SV++ svAgent:
 // - Headings, paragraphs, bold, italic, inline code, bullet & numbered lists, GFM tables
 // - Fenced SystemVerilog / code blocks with language pill & one-click Copy button
 // - Interactive inline DV reference chips (`signal @ t=15`, `file.sv:18`, `t=62`)
 
-import { Fragment, useState, type ReactNode } from "react";
+import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 
+/** Props for {@link MarkdownRenderer}. */
 export interface MarkdownRendererProps {
   text: string;
   knownSignals?: string[];
@@ -14,6 +15,16 @@ export interface MarkdownRendererProps {
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const handleCopy = () => {
     try {
@@ -22,7 +33,13 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
       // Clipboard API may be absent in jsdom / restricted frames.
     }
     setCopied(true);
-    setTimeout(() => setCopied(false), 1400);
+    if (copyTimerRef.current !== null) {
+      clearTimeout(copyTimerRef.current);
+    }
+    copyTimerRef.current = setTimeout(() => {
+      copyTimerRef.current = null;
+      setCopied(false);
+    }, 1400);
   };
 
   return (
@@ -205,6 +222,10 @@ function isTableSeparator(line: string): boolean {
   return /^\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?$/.test(trimmed);
 }
 
+/**
+ * Renders GFM markdown with fenced code copy buttons and clickable DV
+ * reference chips (`file.sv:line`, `signal @ t=N`, `t=N`).
+ */
 export function MarkdownRenderer({
   text,
   knownSignals = [],

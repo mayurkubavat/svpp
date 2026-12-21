@@ -30,6 +30,11 @@
 //      flat `memcpy` of 5 contiguous vectors.
 // =============================================================================
 
+/// @file state_buffer.hpp
+/// @brief Flat planar Structure-of-Arrays (SoA) simulation state buffer,
+///        orthogonal `force`/`release` planes, 128B-aligned parallel write logs,
+///        and layout certificates.
+
 #pragma once
 
 #include <cstdint>
@@ -44,68 +49,75 @@
 
 namespace svpp {
 
-/// Contiguous slice descriptor for one packed signal inside `StateBuffer`.
+/// @brief Contiguous slice descriptor for one packed signal inside `StateBuffer`.
 struct SignalLayout {
-  uint32_t word_offset = 0;
-  uint32_t word_count = 1;
-  uint32_t width = 1;
-  bool is_signed = false;
-  bool four_state = true;
+  uint32_t word_offset = 0;  ///< Starting 32-bit word offset in planar signal arrays.
+  uint32_t word_count = 1;   ///< Number of 32-bit words storing `width` bits.
+  uint32_t width = 1;        ///< Bit width of the packed signal (>= 1).
+  bool is_signed = false;    ///< True when the signal has signed semantics.
+  bool four_state = true;    ///< True for 4-state (`logic`/`reg`), false for 2-state (`bit`/`int`).
+
+  /// @brief Defaulted member-wise equality comparison.
+  /// @return True iff all fields compare equal.
   bool operator==(const SignalLayout&) const noexcept = default;
 };
 
-/// Contiguous slice descriptor for one unpacked array inside `StateBuffer`.
+/// @brief Contiguous slice descriptor for one unpacked array inside `StateBuffer`.
 struct ArrayLayout {
-  uint32_t word_offset = 0;
-  uint32_t elem_word_count = 1;
-  uint32_t elem_width = 1;
-  uint32_t elem_count = 0;
-  bool is_signed = false;
-  bool four_state = true;
+  uint32_t word_offset = 0;      ///< Starting 32-bit word offset in planar array buffers.
+  uint32_t elem_word_count = 1;  ///< Number of 32-bit words per array element.
+  uint32_t elem_width = 1;       ///< Bit width of each unpacked array element.
+  uint32_t elem_count = 0;       ///< Total flattened element count of the array.
+  bool is_signed = false;        ///< True when array elements have signed semantics.
+  bool four_state = true;        ///< True for 4-state elements, false for 2-state elements.
+
+  /// @brief Defaulted member-wise equality comparison.
+  /// @return True iff all fields compare equal.
   bool operator==(const ArrayLayout&) const noexcept = default;
 };
 
-/// Branch construct kind preserved for deterministic `svpp.evidence/1` attribution.
+/// @brief Branch construct kind preserved for deterministic `svpp.evidence/1` attribution.
 enum class BranchKind : uint8_t {
-  kIf,
-  kCase,
-  kTernary,
+  kIf,       ///< Procedural `if`/`else` conditional branch.
+  kCase,     ///< Procedural `case`/`casez`/`casex` selector branch.
+  kTernary,  ///< Conditional ternary operator `cond ? a : b`.
 };
 
-/// Evaluated branch predicate recorded during procedural/dataflow evaluation.
+/// @brief Evaluated branch predicate recorded during procedural/dataflow evaluation.
 struct StagedBranch {
-  SourceLoc loc = SourceLoc::Unknown();
-  BranchKind kind = BranchKind::kIf;
-  std::string condition;
-  std::string evaluated;
-  bool taken = false;
+  SourceLoc loc = SourceLoc::Unknown();  ///< Source location of the branch construct.
+  BranchKind kind = BranchKind::kIf;     ///< Syntactic branch construct kind.
+  std::string condition;                 ///< Formatted branch condition expression text.
+  std::string evaluated;                 ///< Formatted evaluated predicate value.
+  bool taken = false;                    ///< True when this branch arm was taken.
 };
 
-/// Single staged signal write emitted by a parallel worker into `PartitionWriteLog`.
+/// @brief Single staged signal write emitted by a parallel worker into `PartitionWriteLog`.
 struct StagedWrite {
-  SignalId signal;
-  Logic4 value;
-  ProcessId process;
-  StmtId stmt;
-  SourceLoc loc = SourceLoc::Unknown();
-  uint32_t branch_offset = 0;
-  uint32_t branch_count = 0;
+  SignalId signal;                       ///< Target packed signal identifier.
+  Logic4 value;                          ///< Driven 4-state value to commit.
+  ProcessId process;                     ///< Originating process identifier.
+  StmtId stmt;                           ///< Originating statement identifier.
+  SourceLoc loc = SourceLoc::Unknown();  ///< Source location of the assignment.
+  uint32_t branch_offset = 0;            ///< Starting index into `PartitionWriteLog::branches`.
+  uint32_t branch_count = 0;             ///< Number of controlling branch records attached.
 };
 
-/// Single staged unpacked-array element write emitted into `PartitionWriteLog`.
+/// @brief Single staged unpacked-array element write emitted into `PartitionWriteLog`.
 struct StagedArrayWrite {
-  ArrayId array;
-  uint32_t flat_index = 0;
-  Logic4 value;
+  ArrayId array;            ///< Target unpacked array identifier.
+  uint32_t flat_index = 0;  ///< Zero-based flattened element index.
+  Logic4 value;             ///< Driven 4-state element value to commit.
 };
 
-/// 128-byte cache-line-aligned per-partition scratch buffer for lock-free
-/// parallel evaluation (`CpuParallel` via Taskflow).
+/// @brief 128-byte cache-line-aligned per-partition scratch buffer for lock-free
+///        parallel evaluation (`CpuParallel` via Taskflow).
 struct alignas(128) PartitionWriteLog {
-  std::vector<StagedWrite> writes;
-  std::vector<StagedArrayWrite> array_writes;
-  std::vector<StagedBranch> branches;
+  std::vector<StagedWrite> writes;             ///< Staged packed signal writes.
+  std::vector<StagedArrayWrite> array_writes;  ///< Staged unpacked array element writes.
+  std::vector<StagedBranch> branches;          ///< Staged branch attribution records.
 
+  /// @brief Clears all staged writes, array writes, and branch records while retaining capacity.
   void Clear() noexcept {
     writes.clear();
     array_writes.clear();
@@ -118,103 +130,201 @@ static_assert(alignof(PartitionWriteLog) == 128,
 
 class StateBuffer;
 
-/// Machine-checked layout certificate built once at `Kernel` construction verifying
-/// that every `SignalId` and `ArrayId` slice has non-overflowing
-/// `word_offset + word_count <= total_words` (matching `KernelSafety.layoutCertValid`).
+/// @brief Machine-checked layout certificate built once at `Kernel` construction verifying
+///        that every `SignalId` and `ArrayId` slice has non-overflowing
+///        `word_offset + word_count <= total_words` (matching `KernelSafety.layoutCertValid`).
 struct DesignLayoutCertificate {
-  uint32_t signal_count = 0;
-  uint32_t array_count = 0;
-  uint32_t total_signal_words = 0;
-  uint32_t total_array_words = 0;
-  bool valid = false;
+  uint32_t signal_count = 0;        ///< Certified number of packed signals.
+  uint32_t array_count = 0;         ///< Certified number of unpacked arrays.
+  uint32_t total_signal_words = 0;  ///< Certified length of each planar signal word vector.
+  uint32_t total_array_words = 0;   ///< Certified length of each planar array word vector.
+  bool valid = false;               ///< True when certificate verification succeeded.
 
+  /// @brief Checks whether this certificate still matches the live dimensions of @p buf.
+  /// @param buf Simulation state buffer to verify against.
+  /// @return True iff `valid` is set and all signal/array counts and word vector sizes match.
   [[nodiscard]] bool Covers(const StateBuffer& buf) const noexcept;
 };
 
-/// Flat planar SoA simulation state with orthogonal `force`/`release` planes.
+/// @brief Flat planar SoA simulation state with orthogonal `force`/`release` planes.
 class StateBuffer {
  public:
+  /// @brief Constructs an empty `StateBuffer` with zero signals and arrays.
   StateBuffer() = default;
 
-  /// Registers a packed signal and allocates its planar words (initialized to `init`).
+  /// @brief Registers a packed signal and allocates its planar words initialized to @p init.
+  /// @param width Bit width of the packed signal (0 is normalized to 1).
+  /// @param is_signed True for signed packed vectors.
+  /// @param four_state True for 4-state (`logic`/`reg`), false for 2-state (`bit`/`int`).
+  /// @param init Initial value resized to @p width (and folded to 2-state if `!four_state`).
+  /// @return Newly allocated `SignalId`, or `SignalId::Invalid()` on 32-bit overflow.
   [[nodiscard]] SignalId AddSignal(uint32_t width, bool is_signed, bool four_state,
                                    const Logic4& init);
 
-  /// Registers a fixed-size unpacked array and allocates its planar element arena.
+  /// @brief Registers a fixed-size unpacked array and allocates its planar element arena.
+  /// @param elem_width Bit width of each element (0 is normalized to 1).
+  /// @param elem_count Number of elements in the flattened array.
+  /// @param is_signed True for signed element vectors.
+  /// @param four_state True for 4-state elements, false for 2-state elements.
+  /// @param elem_init Initial value replicated into every element slot.
+  /// @return Newly allocated `ArrayId`, or `ArrayId::Invalid()` on 32-bit overflow.
   [[nodiscard]] ArrayId AddArray(uint32_t elem_width, uint32_t elem_count, bool is_signed,
                                  bool four_state, const Logic4& elem_init);
 
+  /// @brief Returns the number of registered packed signals.
+  /// @return Total packed signal count.
   [[nodiscard]] size_t SignalCount() const noexcept { return signals_.size(); }
+
+  /// @brief Returns the number of registered unpacked arrays.
+  /// @return Total unpacked array count.
   [[nodiscard]] size_t ArrayCount() const noexcept { return arrays_.size(); }
+
+  /// @brief Returns a read-only view of all packed signal layout descriptors.
+  /// @return Span of `SignalLayout` entries indexed by `SignalId::Index()`.
   [[nodiscard]] std::span<const SignalLayout> SignalLayouts() const noexcept { return signals_; }
+
+  /// @brief Returns a read-only view of all unpacked array layout descriptors.
+  /// @return Span of `ArrayLayout` entries indexed by `ArrayId::Index()`.
   [[nodiscard]] std::span<const ArrayLayout> ArrayLayouts() const noexcept { return arrays_; }
 
-  /// Reads the effective (force-blended) value of `id`.
+  /// @brief Reads the effective (force-blended) value of @p id.
+  /// @param id Packed signal identifier.
+  /// @return Effective 4-state value, or `ErrorCode::kSignalNotFound` if @p id is out of range.
   [[nodiscard]] Result<Logic4> ReadEffective(SignalId id) const;
 
-  /// Zero-allocation single-bit effective read (OOB returns `Bit4::kX` per IEEE 1800 §11.5.1).
+  /// @brief Zero-allocation single-bit effective read (OOB returns `Bit4::kX` per IEEE 1800
+  ///        §11.5.1).
+  /// @param id Packed signal identifier.
+  /// @param bit_idx Zero-based canonical bit index.
+  /// @return Effective `Bit4` value, or `Bit4::kX` if @p id or @p bit_idx is out of bounds.
   [[nodiscard]] Bit4 ReadEffectiveBit(SignalId id, int64_t bit_idx) const noexcept;
 
-  /// Reads the underlying unforced driven value of `id`.
+  /// @brief Reads the underlying unforced driven value of @p id.
+  /// @param id Packed signal identifier.
+  /// @return Underlying driven 4-state value, or `ErrorCode::kSignalNotFound`.
   [[nodiscard]] Result<Logic4> ReadDriven(SignalId id) const;
 
-  /// Fast O(words) check: true iff any effective bit of `id` is `X` or `Z`.
+  /// @brief Fast O(words) check returning true iff any effective bit of @p id is `X` or `Z`.
+  /// @param id Packed signal identifier.
+  /// @return True if any effective bit has its `xz` plane bit set.
   [[nodiscard]] bool HasUnknown(SignalId id) const noexcept;
 
-  /// Returns true if any bit of `id` is currently overridden by procedural `force`.
+  /// @brief Returns true if any bit of @p id is currently overridden by procedural `force`.
+  /// @param id Packed signal identifier.
+  /// @return True when any word of @p id has a non-zero `force_mask_`.
   [[nodiscard]] bool IsForced(SignalId id) const noexcept;
 
-  /// Count of signals currently having at least one forced bit.
+  /// @brief Returns the number of signals currently having at least one forced bit.
+  /// @return Count of forced signals.
   [[nodiscard]] size_t ForcedSignalCount() const noexcept;
 
-  /// Deposits a driven value into `id`, returning `true` if the effective value changed.
+  /// @brief Deposits a driven value into @p id, returning true if the effective value changed.
+  /// @param id Target packed signal identifier.
+  /// @param value Driven value to store.
+  /// @return True if the force-blended effective value changed, or an error on invalid @p id.
   [[nodiscard]] Result<bool> Deposit(SignalId id, const Logic4& value);
 
-  /// Deposits a driven value into `id`; when the effective value changes, writes the prior and
-  /// updated effective values into `prev_eff` and `new_eff` without extra `ReadEffective` calls.
+  /// @brief Deposits a driven value into @p id and captures prior/updated effective values on
+  ///        change without extra `ReadEffective` calls.
+  /// @param id Target packed signal identifier.
+  /// @param value Driven value to store.
+  /// @param prev_eff Output receiving the previous effective value when the call returns true.
+  /// @param new_eff Output receiving the updated effective value when the call returns true.
+  /// @return True if the effective value changed, or an error on invalid @p id.
   [[nodiscard]] Result<bool> DepositWithChange(SignalId id, const Logic4& value, Logic4& prev_eff,
                                                Logic4& new_eff);
 
-  /// Applies a procedural `force` override on `id`, returning `true` if effective value changed.
+  /// @brief Applies a procedural `force` override on @p id.
+  /// @param id Target packed signal identifier.
+  /// @param value Forced value to apply across all bits of @p id.
+  /// @return True if the effective value changed, or an error on invalid @p id.
   [[nodiscard]] Result<bool> Force(SignalId id, const Logic4& value);
 
-  /// Applies a procedural `force` override on bit slice `[lsb, lsb + width)` of `id`.
+  /// @brief Applies a procedural `force` override on bit slice `[lsb, lsb + width)` of @p id.
+  /// @param id Target packed signal identifier.
+  /// @param lsb Zero-based least-significant bit offset within @p id.
+  /// @param width Number of bits in the slice to force.
+  /// @param value Forced slice value.
+  /// @return True if the effective value changed, or an error on invalid @p id.
   [[nodiscard]] Result<bool> ForceSlice(SignalId id, uint32_t lsb, uint32_t width,
                                         const Logic4& value);
 
-  /// Releases any procedural `force` on `id`, returning `true` if effective value changed.
-  /// When `hold_forced_value` is true (IEEE 1800-2023 §10.6.2 variable `release` without an active
-  /// procedural `assign`), the forced bits are committed into the underlying driven value before
-  /// clearing the force mask so the variable holds its forced value until the next assignment.
+  /// @brief Releases any procedural `force` on @p id, returning true if effective value changed.
+  ///
+  /// When @p hold_forced_value is true (IEEE 1800-2023 §10.6.2 variable `release` without an
+  /// active procedural `assign`), the forced bits are committed into the underlying driven value
+  /// before clearing the force mask so the variable holds its forced value until the next
+  /// assignment.
+  ///
+  /// @param id Target packed signal identifier.
+  /// @param hold_forced_value Whether to commit forced bits into the driven plane on release.
+  /// @return True if the effective value changed, or an error on invalid @p id.
   [[nodiscard]] Result<bool> Release(SignalId id, bool hold_forced_value = false);
 
-  /// Releases procedural `force` on bit slice `[lsb, lsb + width)` of `id`.
+  /// @brief Releases procedural `force` on bit slice `[lsb, lsb + width)` of @p id.
+  /// @param id Target packed signal identifier.
+  /// @param lsb Zero-based least-significant bit offset within @p id.
+  /// @param width Number of bits in the slice to release.
+  /// @param hold_forced_value Whether to commit forced slice bits into the driven plane.
+  /// @return True if the effective value changed, or an error on invalid @p id.
   [[nodiscard]] Result<bool> ReleaseSlice(SignalId id, uint32_t lsb, uint32_t width,
                                           bool hold_forced_value = false);
 
-  /// Reads unpacked array element `flat_index` (out-of-bounds returns X/0 per IEEE 1800 §7.4.6).
+  /// @brief Reads unpacked array element @p flat_index (out-of-bounds returns X/0 per IEEE 1800
+  ///        §7.4.6).
+  /// @param id Unpacked array identifier.
+  /// @param flat_index Zero-based flattened element index.
+  /// @return Element value, or `ErrorCode::kSignalNotFound` on invalid @p id.
   [[nodiscard]] Result<Logic4> ReadArrayElem(ArrayId id, uint32_t flat_index) const;
 
-  /// Writes unpacked array element `flat_index` (out-of-bounds write is a safe no-op).
+  /// @brief Writes unpacked array element @p flat_index (out-of-bounds write is a safe no-op).
+  /// @param id Unpacked array identifier.
+  /// @param flat_index Zero-based flattened element index.
+  /// @param value Element value to store.
+  /// @return True if the element changed, or `ErrorCode::kSignalNotFound` on invalid @p id.
   [[nodiscard]] Result<bool> WriteArrayElem(ArrayId id, uint32_t flat_index, const Logic4& value);
 
-  /// Raw read-only access to planar arenas (zero-copy seam for `svpp_sc`, `svpp_dpi`, `metal-cpp`).
+  /// @brief Returns raw read-only access to the planar signal value words.
+  /// @return Span over `val_words_`.
   [[nodiscard]] std::span<const uint32_t> ValWords() const noexcept { return val_words_; }
+
+  /// @brief Returns raw read-only access to the planar signal X/Z mask words.
+  /// @return Span over `xz_words_`.
   [[nodiscard]] std::span<const uint32_t> XzWords() const noexcept { return xz_words_; }
+
+  /// @brief Returns raw read-only access to the planar signal force mask words.
+  /// @return Span over `force_mask_`.
   [[nodiscard]] std::span<const uint32_t> ForceMaskWords() const noexcept { return force_mask_; }
 
-  /// Builds and verifies a `DesignLayoutCertificate` once after design elaboration.
+  /// @brief Returns raw read-only access to the planar unpacked-array value words.
+  /// @return Span over `array_val_words_`.
+  [[nodiscard]] std::span<const uint32_t> ArrayValWords() const noexcept {
+    return array_val_words_;
+  }
+
+  /// @brief Returns raw read-only access to the planar unpacked-array X/Z mask words.
+  /// @return Span over `array_xz_words_`.
+  [[nodiscard]] std::span<const uint32_t> ArrayXzWords() const noexcept { return array_xz_words_; }
+
+  /// @brief Builds and verifies a `DesignLayoutCertificate` once after design elaboration.
+  /// @return Verified `DesignLayoutCertificate`, or `ErrorCode::kInternal` if invariants fail.
   [[nodiscard]] Result<DesignLayoutCertificate> BuildLayoutCertificate() const;
 
-  /// O(1) check: true iff any signal word currently has a non-zero `force_mask_`.
+  /// @brief O(1) check returning true iff any signal word currently has a non-zero `force_mask_`.
+  /// @return True when at least one signal word is actively forced.
   [[nodiscard]] bool HasAnyActiveForce() const noexcept { return active_force_words_ != 0u; }
 
-  /// Direct unchecked signal layout lookup (caller holds a valid `DesignLayoutCertificate`).
+  /// @brief Direct unchecked signal layout lookup (caller holds a valid `DesignLayoutCertificate`).
+  /// @param id Certified valid signal identifier.
+  /// @return Reference to the signal's `SignalLayout`.
   [[nodiscard]] const SignalLayout& LayoutUnchecked(SignalId id) const noexcept {
     return signals_[id.Index()];
   }
 
-  /// Check-free single-word effective `(val, xz)` read for certified `word_count == 1` signals.
+  /// @brief Check-free single-word effective `(val, xz)` read for certified `word_count == 1`
+  ///        signals.
+  /// @param id Certified single-word signal identifier.
+  /// @return Pair of effective `(val, xz)` 32-bit words.
   [[nodiscard]] std::pair<uint32_t, uint32_t> ReadEffectiveWordUnchecked(
       SignalId id) const noexcept {
     const uint32_t idx = signals_[id.Index()].word_offset;
@@ -224,13 +334,20 @@ class StateBuffer {
     return {v, x};
   }
 
-  /// Check-free single-word 2-state unforced read (caller verified `!HasAnyActiveForce()` and
-  /// `word_count == 1 && !four_state`).
+  /// @brief Check-free single-word 2-state unforced read (caller verified `!HasAnyActiveForce()`
+  ///        and `word_count == 1 && !four_state`).
+  /// @param id Certified single-word 2-state signal identifier.
+  /// @return Driven 32-bit value word.
   [[nodiscard]] uint32_t ReadTwoStateUnforcedWordUnchecked(SignalId id) const noexcept {
     return val_words_[signals_[id.Index()].word_offset];
   }
 
-  /// Check-free single-word deposit returning true iff the effective `(val, xz)` word changed.
+  /// @brief Check-free single-word deposit returning true iff the effective `(val, xz)` word
+  ///        changed.
+  /// @param id Certified single-word signal identifier.
+  /// @param val New value bits (masked to signal width).
+  /// @param xz New X/Z mask bits (masked to signal width, cleared for 2-state signals).
+  /// @return True if the force-blended effective word changed.
   [[nodiscard]] bool DepositWordUnchecked(SignalId id, uint32_t val, uint32_t xz) noexcept {
     const SignalLayout& lay = signals_[id.Index()];
     const uint32_t mask = TopWordMask(lay.width);
@@ -247,7 +364,10 @@ class StateBuffer {
     return old_eff_v != new_eff_v || old_eff_x != new_eff_x;
   }
 
-  /// Check-free single-word 2-state unforced deposit returning true iff `val` changed.
+  /// @brief Check-free single-word 2-state unforced deposit returning true iff `val` changed.
+  /// @param id Certified single-word 2-state signal identifier.
+  /// @param val New 2-state value bits (masked to signal width).
+  /// @return True if the stored word changed.
   [[nodiscard]] bool DepositTwoStateUnforcedWordUnchecked(SignalId id, uint32_t val) noexcept {
     const SignalLayout& lay = signals_[id.Index()];
     const uint32_t masked_v = val & TopWordMask(lay.width);
@@ -259,6 +379,9 @@ class StateBuffer {
     return prev_v != masked_v || prev_x != 0u;
   }
 
+  /// @brief Member-wise equality comparison across all planar arenas and layouts.
+  /// @param rhs Other `StateBuffer` to compare against.
+  /// @return True iff both buffers have identical layouts and planar state.
   bool operator==(const StateBuffer& rhs) const noexcept = default;
 
  private:

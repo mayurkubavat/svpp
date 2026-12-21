@@ -1,8 +1,8 @@
-// Antigravity-Style SV++ Studio Copilot Pane:
+// Optional SV++ `svAgent` Pane:
 // - Minimal 1-row header: thread switcher, context/KV-cache pill, /compact, Settings popover, + New Chat
 // - Zero empty HITL chrome (inline HITL approval cards appear inside the chat stream only when active)
 // - Rich GFM Markdown + clickable DV signal/time/file chips + follow-up action chips
-// - Collapsible single-line Antigravity-style tool-call cards with expandable svpp.evidence/1 payload
+// - Collapsible single-line tool-call cards with expandable svpp.evidence/1 payload
 // - Unified bottom composer with @mention & /slash autocomplete, removable context chips,
 //   Agent/Ask mode toggle, Live Model Picker (VRAM dot + capability badges), and Send/Stop control
 
@@ -137,6 +137,7 @@ const SLASH_COMMANDS: SlashCommandItem[] = [
 
 const KEEP_ALIVE_OPTIONS = ["5m", "15m", "60m", "24h", "-1"];
 
+/** Props for {@link ProposalsCopilot}. */
 export interface ProposalsCopilotProps {
   decisions: UiDecision[];
   mcpDecisionIds?: number[];
@@ -194,6 +195,12 @@ function extractTimestampChips(text: string): number[] {
   return Array.from(out);
 }
 
+/**
+ * Optional right-pane `svAgent` assistant and HITL decision review panel.
+ *
+ * Always collapsed by default (`paneVisibility.right = false`) and opened only
+ * when the user explicitly toggles it on.
+ */
 export function ProposalsCopilot({
   decisions,
   mcpDecisionIds,
@@ -436,7 +443,7 @@ export function ProposalsCopilot({
         }
       }}
     >
-      {/* Responsive Antigravity-style Copilot header (wraps cleanly at narrow widths 200-320px) */}
+      {/* Responsive svAgent header (wraps cleanly at narrow widths 200-320px) */}
       <header className="copilot-header" data-testid="copilot-header">
         <select
           className="copilot-thread-select small"
@@ -733,7 +740,7 @@ export function ProposalsCopilot({
                   </span>
                 </div>
 
-                {/* Collapsible Antigravity-style tool call cards */}
+                {/* Collapsible tool call cards */}
                 {m.toolCalls && m.toolCalls.length > 0 && (
                   <div className="tool-calls-list" data-testid="tool-calls-list">
                     {m.toolCalls.map((tc) => (
@@ -844,7 +851,7 @@ export function ProposalsCopilot({
         )}
       </div>
 
-      {/* Unified Antigravity-style Bottom Composer Box */}
+      {/* Unified Bottom Composer Box */}
       <form
         ref={composerRef}
         className="copilot-composer"

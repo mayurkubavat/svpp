@@ -1,13 +1,17 @@
-#include <fmt/format.h>
-#include <yyjson.h>
+/// @file cli_args.cpp
+/// @brief Common CLI option parsing, filelist ingestion, UPF engine construction, and
+///        compile-and-record helpers (`apps/svpp`).
+///
+/// Architectural invariants:
+///   - All filesystem queries pass `std::error_code` to remain `-fno-exceptions`-safe.
+///   - Every value-requiring option reports a clean `kInvalidOption` error when trailing.
+///   - All numeric CLI options validate full-token decimal parsing and range bounds.
 
-#include <algorithm>
-#include <cctype>
-#include <charconv>
-#include <cstdlib>
-#include <fstream>
+#include <fmt/format.h>
+
 #include <limits>
-#include <sstream>
+#include <string>
+#include <string_view>
 
 #include "cli_internal.hpp"
 #include "sv/query/filelist.hpp"
@@ -18,292 +22,7 @@
 
 namespace svpp::cli {
 
-void PrintBriefUsage() {
-  fmt::print(
-      "sv++ {} — IEEE 1800-2023 SystemVerilog, IEEE 1666 SystemC & IEEE 1801 UPF simulator\n"
-      "\n"
-      "Usage:\n"
-      "  sv++ [options] <file.sv>...   Compile and simulate design files\n"
-      "  sv++ -gui [file.sv]           Launch the SV++ desktop workbench\n"
-      "  sv++ <command> [options]      Run check, inspect, cone, x-origin, cosim, mcp\n"
-      "\n"
-      "Run 'sv++ --help' for all options and subcommands.\n",
-      kSvppVersion);
-}
-
-void PrintHelp() {
-  fmt::print(
-      "sv++ {} (C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator)\n"
-      "\n"
-      "Usage:\n"
-      "  sv++ [options] <file.sv>...\n"
-      "  sv++ analyze     [-work <lib>] [--lib-dir <dir>] [options] <file.sv>...\n"
-      "  sv++ elaborate   -top <top> [-L <lib>...] [--lib-dir <dir>] [--cache-dir <dir>] -o "
-      "<snap>\n"
-      "  sv++ simulate    <snapshot> [options]\n"
-      "  sv++ check       [options] <file.sv>...\n"
-      "  sv++ inspect     [options] <file.sv|trace.vcd>\n"
-      "  sv++ cone        [options] <file.sv> --signal <path>\n"
-      "  sv++ x-origin    [options] <file.sv> --signal <path>\n"
-      "  sv++ wave-window [options] <file.sv|trace.vcd>\n"
-      "  sv++ diff-traces [options] <lhs.vcd|lhs.sv> <rhs.vcd|rhs.sv>\n"
-      "  sv++ diagnose    [options] <file.sv>\n"
-      "  sv++ cosim       [options] <dut.sv> [--ref <ref.sv|ref.vcd>]\n"
-      "  sv++ cocotb      [options] <file.sv>... --module <py_mod>\n"
-      "  sv++ batch       [options] (<file.sv>... --run <spec>... | --suite <name>=<file.sv>...)\n"
-      "  sv++ cov-merge   <in1.xml> [in2.xml ...] -o <out.xml>\n"
-      "  sv++ cov-report  <db.xml> [--json]\n"
-      "  sv++ mcp         [--ui-bridge-dir <dir>] [--sim-only]\n"
-      "  sv++ studio      [--port <N>] <status|open|add-signals|cursor|zoom|sim|reload|loads|wcp>\n"
-      "  sv++ -gui        [file.sv]\n"
-      "\n"
-      "Simulation Options:\n"
-      "  --top <module|config>   Select explicit top module or configuration\n"
-      "  --config <name>         Select IEEE 1800-2023 Clause 33 configuration\n"
-      "  -libmap <file>          Load IEEE 1800-2023 Clause 33 library map file\n"
-      "  -L <lib>                Append library to default search order\n"
-      "  -v <file>               Add on-demand library cell file\n"
-      "  -y <dir>                Add on-demand library cell search directory\n"
-      "  +libext+<ext>[+<ext>]   File extensions searched under -y directories\n"
-      "  -f <filelist>           Read options/files (relative to CWD)\n"
-      "  -F <filelist>           Read options/files (relative to filelist dir)\n"
-      "  -I <dir>, +incdir+<dir> Add include search directory\n"
-      "  -D <K[=V]>, +define+... Define preprocessor macro\n"
-      "  -G <NAME=VAL>           Override top-level parameter\n"
-      "  -sv_lib <path>          Load compiled DPI-C shared library (.dylib/.so)\n"
-      "  --vpi <path>            Load compiled VPI plugin (.dylib/.so)\n"
-      "  --sim-only              Disable CRV & functional coverage (exit 4 on rand/covergroup)\n"
-      "  --seed <N>              Deterministic PRNG seed for CRAVE CRV (default: 1)\n"
-      "  --solver z3|cudd        CRAVE constraint solver backend (default: z3)\n"
-      "  --cov-out <ucis.xml>    Write UCIS XML functional coverage database\n"
-      "  --upf <file.upf>        Load IEEE 1801 UPF 3.1 low-power intent (Flow A)\n"
-      "  --lp-lint off|warn|error  Static UPF sign-off lint mode (default: warn)\n"
-      "  --lp-corrupt x|flip|scramble|jitter|zero|one  Power-down corruption (default: x)\n"
-      "  --lp-seed <N>           Deterministic PRNG seed for UPF scramble/jitter\n"
-      "  --lp-ucis <file.xml>    Write UCIS XML PST coverage database\n"
-      "  --xprop off|tmerge|xmerge  X-propagation pessimism mode (default: off)\n"
-      "  --xprop-scope <glob>    Enable X-prop only on matching instance hierarchy paths\n"
-      "  --xprop-module <name>   Enable X-prop only on matching module names\n"
-      "  --xprop-exclude <glob>  Exclude matching scopes or modules from X-prop\n"
-      "  --xprop-clock on|off    X-prop on ambiguous clock/reset edges (default: on)\n"
-      "  --xprop-warn-2state     Warn & count 4-state X/Z -> 2-state truncation\n"
-      "  --backend scalar|parallel  Execution backend (default: scalar)\n"
-      "  --threads <N>           Worker threads for parallel backend (default: 4)\n"
-      "  --max-time <T>          Stop simulation at time T\n"
-      "  --strict-time-limit     Exit with code 5 if --max-time is reached\n"
-      "{}"
-      "  --max-macro-expansions <N>  Preprocessor macro expansion budget (default: 2000000, "
-      "0=off)\n"
-      "  --max-expanded-mb <MB>  Preprocessor expanded byte budget in MiB (default: 256, 0=off)\n"
-      "  -vcs-compat             Enable legacy =?= / !?= case-equality operators\n"
-      "  --vcd <path>            Write IEEE 1364 VCD waveform to <path>\n"
-      "  --fst <path>            Write compressed FST waveform (zlib) to <path>\n"
-      "  --fst-depth <N>         Selective $dumpvars depth for --fst (0 = all)\n"
-      "  --fst-scope <scope>     Selective $dumpvars scope prefix for --fst\n"
-      "  -i, --interactive       Launch interactive simulation console\n"
-      "  --save <ckpt>           Save deterministic simulation checkpoint at pause/end\n"
-      "  --restart <ckpt>        Restore simulation state from checkpoint before running\n"
-      "  -timescale <u/p>        Override default simulation timescale (e.g. 1ns/1ps)\n"
-      "  -mfcu                   Multi-file single compilation unit (default, IEEE §3.12.1)\n"
-      "  -sfcu                   Single-file isolated compilation units (IEEE §3.12.1)\n"
-      "  +<ARG>[=<VAL>]          Forward runtime plusarg to $test$plusargs/$value$plusargs\n"
-      "  --diag-format=FMT       Diagnostic format: human|json|sarif (default: human)\n"
-      "  -Werror                 Promote all compiler warnings to errors\n"
-      "  -Wno-<id>               Suppress warning by code or slug (e.g. -Wno-W1501)\n"
-      "  --json                  Emit structured JSON result (`svpp.run/1`)\n"
-      "  --stats-json            Emit structured design/run stats (`svpp.stats/1`)\n"
-      "  --junit <path>          Write JUnit XML test report to <path>\n"
-      "  -gui, --gui             Launch the SV++ desktop workbench\n"
-      "  -V, --version           Print version and exit\n"
-      "  -h, --help              Print this help and exit\n",
-      kSvppVersion, RuntimeLimitHelpText());
-}
-
-std::string WriteMut(yyjson_mut_doc* doc) {
-  size_t len = 0;
-  yyjson_write_err err{};
-  char* raw = yyjson_mut_write_opts(doc, YYJSON_WRITE_NOFLAG, nullptr, &len, &err);
-  if (raw == nullptr && err.code == YYJSON_WRITE_ERROR_INVALID_STRING) {
-    // Packed %s can emit arbitrary bytes. Together these flags replace malformed
-    // UTF-8 with U+FFFD and keep the rest of the report, including its verdict.
-    raw = yyjson_mut_write(doc, YYJSON_WRITE_ALLOW_INVALID_UNICODE | YYJSON_WRITE_ESCAPE_UNICODE,
-                           &len);
-  }
-  std::string out(raw != nullptr ? raw : "{}", raw != nullptr ? len : 2);
-  std::free(raw);
-  yyjson_mut_doc_free(doc);
-  return out;
-}
-
 namespace {
-
-void AddRunOutcome(yyjson_mut_doc* doc, yyjson_mut_val* root, const svpp::sim::RunResult& res,
-                   const RunOutcome& outcome) {
-  const auto reason = svpp::sim::StopReasonName(res.stop_event.reason);
-  yyjson_mut_obj_add_str(doc, root, "verdict", VerdictName(outcome.verdict));
-  yyjson_mut_obj_add_strncpy(doc, root, "stop_reason", reason.data(), reason.size());
-  yyjson_mut_obj_add_uint(doc, root, "assertions_passed", res.assertions_passed);
-  yyjson_mut_obj_add_uint(doc, root, "assertions_failed", res.assertions_failed);
-  yyjson_mut_obj_add_uint(doc, root, "fatal_count", res.fatal_count);
-  yyjson_mut_obj_add_uint(doc, root, "error_count", res.error_count);
-  yyjson_mut_obj_add_bool(doc, root, "uvm_report_errors", outcome.uvm_report_errors);
-  if (outcome.first_failure) {
-    const auto& ev = *outcome.first_failure;
-    auto* first = yyjson_mut_obj_add_obj(doc, root, "first_assertion_failure");
-    yyjson_mut_obj_add_uint(doc, first, "time", ev.time);
-    yyjson_mut_obj_add_strncpy(doc, first, "label", ev.label.data(), ev.label.size());
-    yyjson_mut_obj_add_strncpy(doc, first, "message", ev.message.data(), ev.message.size());
-    if (!outcome.failure_file.empty()) {
-      yyjson_mut_obj_add_strcpy(doc, first, "file", outcome.failure_file.c_str());
-      yyjson_mut_obj_add_uint(doc, first, "line", outcome.failure_line);
-    }
-  }
-  yyjson_mut_obj_add_uint(doc, root, "end_time", res.end_time);
-  yyjson_mut_obj_add_uint(doc, root, "delta_count", res.delta_count);
-  yyjson_mut_obj_add_uint(doc, root, "wall_us", res.wall_us);
-  yyjson_mut_obj_add_bool(doc, root, "finished", res.finished_by_system_task);
-  yyjson_mut_obj_add_bool(doc, root, "hit_time_limit", res.hit_time_limit);
-  yyjson_mut_obj_add_bool(doc, root, "interrupted", res.stopped_externally);
-}
-
-void AddError(yyjson_mut_doc* doc, yyjson_mut_val* root, const svpp::Error& err) {
-  yyjson_mut_obj_add_str(doc, root, "schema", "svpp.error/1");
-  const std::string_view code = svpp::ErrorCodeName(err.code);
-  yyjson_mut_obj_add_strncpy(doc, root, "code", code.data(), code.size());
-  yyjson_mut_obj_add_strncpy(doc, root, "message", err.message.data(), err.message.size());
-}
-
-}  // namespace
-
-std::string FormatRunJson(const svpp::sim::RunResult& res, std::string_view backend_name,
-                          const RunOutcome& outcome, const svpp::Error* strict_error) {
-  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
-  yyjson_mut_val* root = yyjson_mut_obj(doc);
-  yyjson_mut_doc_set_root(doc, root);
-
-  if (strict_error != nullptr) {
-    AddError(doc, root, *strict_error);
-  } else {
-    yyjson_mut_obj_add_str(doc, root, "schema", "svpp.run/1");
-    // Frozen v1 "status" denotes successful execution of the command. See verdict for the test.
-    yyjson_mut_obj_add_str(doc, root, "status", "ok");
-  }
-  AddRunOutcome(doc, root, res, outcome);
-  yyjson_mut_obj_add_strncpy(doc, root, "backend", backend_name.data(), backend_name.size());
-  yyjson_mut_obj_add_strncpy(doc, root, "stdout", res.stdout_text.data(), res.stdout_text.size());
-  return WriteMut(doc);
-}
-
-std::string FormatStatsJson(const svpp::ir::SimDesign& design, const svpp::sim::RunResult& res,
-                            std::string_view backend_name, const RunOutcome& outcome) {
-  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
-  yyjson_mut_val* root = yyjson_mut_obj(doc);
-  yyjson_mut_doc_set_root(doc, root);
-
-  yyjson_mut_obj_add_str(doc, root, "schema", "svpp.stats/1");
-  yyjson_mut_obj_add_strncpy(doc, root, "version", kSvppVersion.data(), kSvppVersion.size());
-  yyjson_mut_obj_add_strncpy(doc, root, "backend", backend_name.data(), backend_name.size());
-  yyjson_mut_obj_add_uint(doc, root, "scopes", design.scopes.size());
-  yyjson_mut_obj_add_uint(doc, root, "signals", design.signals.size());
-  yyjson_mut_obj_add_uint(doc, root, "arrays", design.arrays.size());
-  yyjson_mut_obj_add_uint(doc, root, "nets", design.nets.size());
-  yyjson_mut_obj_add_uint(doc, root, "processes", design.processes.size());
-  yyjson_mut_obj_add_uint(doc, root, "subprograms", design.subprograms.size());
-  yyjson_mut_obj_add_uint(doc, root, "dpi_exports", design.dpi_exports.size());
-  yyjson_mut_obj_add_uint(doc, root, "concurrent_assertions", design.assertions.size());
-  yyjson_mut_obj_add_uint(doc, root, "assertions_vacuous", res.assertions_vacuous);
-  yyjson_mut_obj_add_uint(doc, root, "assertions_covered", res.assertions_covered);
-  yyjson_mut_obj_add_uint(doc, root, "illegal_bin_hits", res.illegal_bin_hits.size());
-  yyjson_mut_obj_add_uint(doc, root, "power_events", res.power_events.size());
-  yyjson_mut_obj_add_uint(doc, root, "pst_transitions", res.pst_transitions.size());
-  yyjson_mut_obj_add_uint(doc, root, "xprop_merges", res.xprop_merges);
-  yyjson_mut_obj_add_uint(doc, root, "xprop_2state_losses", res.xprop_2state_losses);
-  AddRunOutcome(doc, root, res, outcome);
-  return WriteMut(doc);
-}
-
-std::string FormatErrorJson(const svpp::Error& err) {
-  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
-  yyjson_mut_val* root = yyjson_mut_obj(doc);
-  yyjson_mut_doc_set_root(doc, root);
-
-  AddError(doc, root, err);
-  return WriteMut(doc);
-}
-
-void ParseKeyValue(std::string_view kv, std::unordered_map<std::string, std::string>& out) {
-  const size_t eq = kv.find('=');
-  if (eq == std::string_view::npos) {
-    out.insert_or_assign(std::string(kv), "1");
-  } else {
-    out.insert_or_assign(std::string(kv.substr(0, eq)), std::string(kv.substr(eq + 1)));
-  }
-}
-
-namespace {
-
-svpp::Result<int32_t> ParseSingleTimescaleUnit(std::string_view raw) {
-  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.front())) != 0) {
-    raw.remove_prefix(1);
-  }
-  while (!raw.empty() && std::isspace(static_cast<unsigned char>(raw.back())) != 0) {
-    raw.remove_suffix(1);
-  }
-  size_t split = 0;
-  while (split < raw.size() && std::isdigit(static_cast<unsigned char>(raw[split])) != 0) {
-    ++split;
-  }
-  const std::string_view mag = raw.substr(0, split);
-  const std::string_view unit = raw.substr(split);
-  int32_t mag_exp = 0;
-  if (mag == "1") {
-    mag_exp = 0;
-  } else if (mag == "10") {
-    mag_exp = 1;
-  } else if (mag == "100") {
-    mag_exp = 2;
-  } else {
-    return std::unexpected(svpp::Error::Make(
-        svpp::ErrorCode::kInvalidOption,
-        fmt::format("invalid timescale magnitude '{}' (expected 1, 10, or 100)", mag)));
-  }
-  int32_t unit_exp = 0;
-  if (unit == "s") {
-    unit_exp = 0;
-  } else if (unit == "ms") {
-    unit_exp = -3;
-  } else if (unit == "us") {
-    unit_exp = -6;
-  } else if (unit == "ns") {
-    unit_exp = -9;
-  } else if (unit == "ps") {
-    unit_exp = -12;
-  } else if (unit == "fs") {
-    unit_exp = -15;
-  } else {
-    return std::unexpected(svpp::Error::Make(
-        svpp::ErrorCode::kInvalidOption,
-        fmt::format("invalid timescale unit '{}' (expected s|ms|us|ns|ps|fs)", unit)));
-  }
-  return unit_exp + mag_exp;
-}
-
-svpp::Result<uint64_t> ParseBudgetU64(std::string_view flag, std::string_view raw) {
-  if (raw.empty()) {
-    return std::unexpected(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
-                                             fmt::format("missing value for '{}'", flag)));
-  }
-  uint64_t val = 0;
-  const char* begin = raw.data();
-  const char* end = raw.data() + raw.size();
-  const auto [ptr, ec] = std::from_chars(begin, end, val, 10);
-  if (ec != std::errc{} || ptr != end) {
-    return std::unexpected(
-        svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
-                          fmt::format("invalid unsigned integer '{}' for '{}'", raw, flag)));
-  }
-  return val;
-}
 
 bool MatchBudgetFlag(int argc, char** argv, int& i, std::string_view f1, std::string_view f2,
                      std::string_view& val_out, svpp::Status& err_out) {
@@ -344,23 +63,6 @@ void SplitPlusList(std::string_view rest, auto&& fn) {
 }
 
 }  // namespace
-
-svpp::Result<svpp::ir::TimescaleInfo> ParseTimescaleFlag(std::string_view spec) {
-  const size_t slash = spec.find('/');
-  if (slash == std::string_view::npos) {
-    return std::unexpected(svpp::Error::Make(
-        svpp::ErrorCode::kInvalidOption,
-        fmt::format("invalid -timescale '{}' (expected <unit>/<precision>, e.g. 1ns/1ps)", spec)));
-  }
-  SVPP_ASSIGN_OR_RETURN(const int32_t u_exp, ParseSingleTimescaleUnit(spec.substr(0, slash)));
-  SVPP_ASSIGN_OR_RETURN(const int32_t p_exp, ParseSingleTimescaleUnit(spec.substr(slash + 1u)));
-  if (p_exp > u_exp) {
-    return std::unexpected(svpp::Error::Make(
-        svpp::ErrorCode::kInvalidOption,
-        fmt::format("invalid -timescale '{}': precision must not be coarser than unit", spec)));
-  }
-  return svpp::ir::TimescaleInfo{.unit_exp = u_exp, .precision_exp = p_exp};
-}
 
 svpp::Result<std::unique_ptr<svpp::sim::PowerIntentEngine>> MakePowerEngineIfConfigured(
     const ParsedInputs& in) {
@@ -404,8 +106,18 @@ svpp::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_t
         svpp::Error::Make(svpp::ErrorCode::kInvalidOption, "nested filelist depth limit exceeded"));
   }
   sv::query::FilelistParseOptions fl_opts;
-  fl_opts.base_dir =
-      out.cli_cwd.has_value() ? out.cli_cwd->string() : std::filesystem::current_path().string();
+  if (out.cli_cwd.has_value()) {
+    fl_opts.base_dir = out.cli_cwd->string();
+  } else {
+    std::error_code ec;
+    const auto cwd = std::filesystem::current_path(ec);
+    if (ec) {
+      return std::unexpected(
+          svpp::Error::Make(svpp::ErrorCode::kIo,
+                            fmt::format("failed to query working directory: {}", ec.message())));
+    }
+    fl_opts.base_dir = cwd.string();
+  }
   fl_opts.max_depth = 16u;
 
   SVPP_ASSIGN_OR_RETURN(
@@ -497,26 +209,20 @@ svpp::Result<RecordedSim> CompileAndRecord(const ParsedInputs& in,
   RecordedSim out;
   out.design = std::move(design);
   ApplyWaveDbLimit(in.limits, out.wavedb);
+
+  // Declare recorder, engines, and DPI runtime BEFORE kernel so kernel is destroyed first.
   svpp::wavedb::WaveDbRecorder rec(out.wavedb, out.design);
-  svpp::sim::Kernel kernel(out.design, ropts);
+  CliSimSession sess;
+  CliSimBootstrapOptions bopts;
+  bopts.sim_only = true;
+  bopts.attach_fst_recorder = false;
+  SVPP_RETURN_IF_ERROR(BootstrapCliSimSession(out.design, in, ropts, bopts, sess));
 
-  SVPP_ASSIGN_OR_RETURN(std::unique_ptr<svpp::sim::PowerIntentEngine> lp_engine,
-                        MakePowerEngineIfConfigured(in));
-  if (lp_engine != nullptr) {
-    kernel.SetPowerIntentEngine(lp_engine.get());
-  }
-
-  svpp::dpi::DpiRuntime dpi;
-  if (!in.sv_libs.empty()) {
-    for (const auto& lib : in.sv_libs) {
-      SVPP_RETURN_IF_ERROR(dpi.LoadLibrary(lib));
-    }
-    dpi.Attach(out.design, kernel);
-  }
-
-  rec.CaptureInitial(kernel.State());
-  kernel.SetPhaseHook(&rec);
-  SVPP_ASSIGN_OR_RETURN(out.run_result, kernel.Run());
+  rec.CaptureInitial(sess.kernel->State());
+  sess.kernel->SetPhaseHook(&rec);
+  auto run_res = sess.kernel->Run();
+  sess.kernel->SetPhaseHook(nullptr);
+  SVPP_ASSIGN_OR_RETURN(out.run_result, std::move(run_res));
   return out;
 }
 
@@ -662,44 +368,78 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   }
   if (arg == "--max-time") {
     if (require_arg(arg)) {
-      max_time = std::strtoull(argv[++i], nullptr, 10);
+      auto parsed = ParseCliU64(arg, argv[++i]);
+      if (!parsed.has_value()) {
+        err_out = std::unexpected(std::move(parsed).error());
+      } else {
+        max_time = *parsed;
+      }
     }
     return true;
   }
-  if (arg == "--upf" && i + 1 < argc) {
-    in.upf_path = argv[++i];
+  if (arg.starts_with("--max-time=")) {
+    auto parsed = ParseCliU64("--max-time", arg.substr(11u));
+    if (!parsed.has_value()) {
+      err_out = std::unexpected(std::move(parsed).error());
+    } else {
+      max_time = *parsed;
+    }
+    return true;
+  }
+  if (arg == "--upf") {
+    if (require_arg(arg)) {
+      in.upf_path = argv[++i];
+    }
     return true;
   }
   if (arg.starts_with("--upf=")) {
     in.upf_path = std::string(arg.substr(6));
     return true;
   }
-  if (arg == "--lp-lint" && i + 1 < argc) {
-    in.lp_lint_str = argv[++i];
+  if (arg == "--lp-lint") {
+    if (require_arg(arg)) {
+      in.lp_lint_str = argv[++i];
+    }
     return true;
   }
   if (arg.starts_with("--lp-lint=")) {
     in.lp_lint_str = std::string(arg.substr(10));
     return true;
   }
-  if (arg == "--lp-corrupt" && i + 1 < argc) {
-    in.lp_corrupt_str = argv[++i];
+  if (arg == "--lp-corrupt") {
+    if (require_arg(arg)) {
+      in.lp_corrupt_str = argv[++i];
+    }
     return true;
   }
   if (arg.starts_with("--lp-corrupt=")) {
     in.lp_corrupt_str = std::string(arg.substr(13));
     return true;
   }
-  if (arg == "--lp-seed" && i + 1 < argc) {
-    in.lp_seed = std::strtoull(argv[++i], nullptr, 10);
+  if (arg == "--lp-seed") {
+    if (require_arg(arg)) {
+      auto parsed = ParseCliU64(arg, argv[++i]);
+      if (!parsed.has_value()) {
+        err_out = std::unexpected(std::move(parsed).error());
+      } else {
+        in.lp_seed = *parsed;
+      }
+    }
     return true;
   }
   if (arg.starts_with("--lp-seed=")) {
-    in.lp_seed = std::strtoull(std::string(arg.substr(10)).c_str(), nullptr, 10);
+    auto parsed = ParseCliU64("--lp-seed", arg.substr(10u));
+    if (!parsed.has_value()) {
+      err_out = std::unexpected(std::move(parsed).error());
+    } else {
+      in.lp_seed = *parsed;
+    }
     return true;
   }
-  if (arg == "--lp-ucis" && i + 1 < argc) {
-    in.lp_ucis_path = argv[++i];
+  if (arg == "--lp-ucis") {
+    if (require_arg(arg)) {
+      in.lp_ucis_path = argv[++i];
+    }
     return true;
   }
   if (arg.starts_with("--lp-ucis=")) {
@@ -737,7 +477,7 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   if (MatchBudgetFlag(argc, argv, i, "--max-macro-expansions", "-max-macro-expansions", budget_val,
                       err_out)) {
     if (err_out.has_value()) {
-      auto parsed = ParseBudgetU64("--max-macro-expansions", budget_val);
+      auto parsed = ParseCliU64("--max-macro-expansions", budget_val);
       if (!parsed.has_value()) {
         err_out = std::unexpected(std::move(parsed).error());
       } else {
@@ -749,7 +489,7 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   if (MatchBudgetFlag(argc, argv, i, "--max-expanded-mb", "-max-expanded-mb", budget_val,
                       err_out)) {
     if (err_out.has_value()) {
-      auto parsed = ParseBudgetU64("--max-expanded-mb", budget_val);
+      auto parsed = ParseCliU64("--max-expanded-mb", budget_val);
       if (!parsed.has_value()) {
         err_out = std::unexpected(std::move(parsed).error());
       } else {
@@ -856,61 +596,6 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
     return true;
   }
   return false;
-}
-
-svpp::Result<uint64_t> ParseBudgetU64(std::string_view flag, std::string_view raw) {
-  if (raw.empty()) {
-    return std::unexpected(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
-                                             fmt::format("missing value for '{}'", flag)));
-  }
-  uint64_t val = 0;
-  const char* begin = raw.data();
-  const char* end = raw.data() + raw.size();
-  const auto [ptr, ec] = std::from_chars(begin, end, val, 10);
-  if (ec != std::errc{} || ptr != end) {
-    return std::unexpected(
-        svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
-                          fmt::format("invalid unsigned integer '{}' for '{}'", raw, flag)));
-  }
-  return val;
-}
-
-bool MatchBudgetFlag(int argc, char** argv, int& i, std::string_view f1, std::string_view f2,
-                     std::string_view& val_out, svpp::Status& err_out) {
-  const std::string_view arg(argv[i]);
-  for (const std::string_view flag : {f1, f2}) {
-    if (arg == flag) {
-      if (i + 1 >= argc) {
-        err_out = std::unexpected(
-            svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
-                              fmt::format("missing argument for option '{}'", flag)));
-        return true;
-      }
-      val_out = argv[++i];
-      return true;
-    }
-    if (arg.size() > flag.size() && arg.starts_with(flag) && arg[flag.size()] == '=') {
-      val_out = arg.substr(flag.size() + 1u);
-      return true;
-    }
-  }
-  return false;
-}
-
-void SplitPlusList(std::string_view rest, auto&& fn) {
-  size_t pos = 0;
-  while (pos <= rest.size()) {
-    const size_t plus = rest.find('+', pos);
-    const std::string_view part =
-        (plus == std::string_view::npos) ? rest.substr(pos) : rest.substr(pos, plus - pos);
-    if (!part.empty()) {
-      fn(part);
-    }
-    if (plus == std::string_view::npos) {
-      break;
-    }
-    pos = plus + 1u;
-  }
 }
 
 }  // namespace svpp::cli

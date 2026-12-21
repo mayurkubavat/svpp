@@ -1,3 +1,8 @@
+/**
+ * @file lower_crv_ext.cpp
+ * @brief Extended CRV constraint lowering for `local::`, array reductions, object-array members,
+ * and `rand_mode`/`constraint_mode`.
+ */
 #include <fmt/format.h>
 
 #include <algorithm>

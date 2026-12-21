@@ -1,3 +1,19 @@
+// =============================================================================
+// libs/svpp_dpi/src/dpi.cpp — IEEE 1800-2023 §35 DPI-C Runtime & Scope ABI
+// =============================================================================
+//
+// @file dpi.cpp
+// @brief Implements 4-state/2-state DPI vector marshaling, dynamic shared
+//        library loading (`DpiLibrary`), hierarchical scope management,
+//        `DpiRuntime`, and core `extern "C"` `svdpi.h` entry points.
+//
+// Invariants:
+//   - `RestoreMetadata()` validates library existence cleanly, loads missing
+//     shared libraries, and parses all serialized scope and builtin sections.
+//   - All C->SV export entry points guard active thread-local `svScope` via
+//     `detail::ScopedDpiScopeGuard`.
+// =============================================================================
+
 #include "svpp/dpi/dpi.hpp"
 
 #ifdef _WIN32
@@ -65,19 +81,6 @@ const ExportFullEntry* FindScopedExport(std::string_view name) {
   }
   return nullptr;
 }
-
-struct ScopedDpiScopeGuard {
-  svScope prev = nullptr;
-  explicit ScopedDpiScopeGuard(svScope next_scope) noexcept : prev(svGetScope()) {
-    if (next_scope != nullptr) {
-      svSetScope(next_scope);
-    }
-  }
-  ScopedDpiScopeGuard() noexcept : prev(svGetScope()) {}
-  ~ScopedDpiScopeGuard() noexcept { svSetScope(prev); }
-  ScopedDpiScopeGuard(const ScopedDpiScopeGuard&) = delete;
-  ScopedDpiScopeGuard& operator=(const ScopedDpiScopeGuard&) = delete;
-};
 
 }  // namespace
 
@@ -253,7 +256,7 @@ void RegisterScopedExport(svScope scope, std::string name, ExportFullEntry entry
 }
 
 Result<int64_t> InvokeExportCallback(std::string_view name, int64_t arg) {
-  ScopedDpiScopeGuard scope_guard;
+  detail::ScopedDpiScopeGuard scope_guard;
   if (const ExportFullEntry* fe = FindScopedExport(name); fe != nullptr && fe->invoke) {
     std::vector<Logic4> sv_args;
     if (fe->sub != nullptr && !fe->sub->args.empty()) {
@@ -272,7 +275,7 @@ Result<int64_t> InvokeExportCallback(std::string_view name, int64_t arg) {
 }
 
 Result<Logic4> InvokeExportFull(std::string_view name, std::vector<Logic4>& args) {
-  ScopedDpiScopeGuard scope_guard;
+  detail::ScopedDpiScopeGuard scope_guard;
   const ExportFullEntry* fe = FindScopedExport(name);
   if (fe == nullptr || !fe->invoke) {
     return std::unexpected(
@@ -378,7 +381,12 @@ Status DpiRuntime::RestoreMetadata(std::span<const uint8_t> data) noexcept {
     if (!read_str(lp)) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "truncated DPI library path"));
     }
-    if (std::ranges::find(lib_paths_, lp) == lib_paths_.end() && std::filesystem::exists(lp)) {
+    if (std::ranges::find(lib_paths_, lp) == lib_paths_.end()) {
+      std::error_code ec;
+      if (!std::filesystem::exists(lp, ec)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo, fmt::format("DPI library '{}' required by checkpoint not found", lp)));
+      }
       SVPP_RETURN_IF_ERROR(LoadLibrary(lp));
     }
   }
@@ -393,6 +401,18 @@ Status DpiRuntime::RestoreMetadata(std::span<const uint8_t> data) noexcept {
     }
     if (!scope_handles_.contains(sn)) {
       scope_handles_.emplace(sn, scopes_.RegisterScope(sn));
+    }
+  }
+  if (pos < data.size()) {
+    uint32_t nbuiltins = 0;
+    if (!read_u32(nbuiltins)) {
+      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated DPI builtin metadata"));
+    }
+    for (uint32_t i = 0; i < nbuiltins; ++i) {
+      std::string bn;
+      if (!read_str(bn)) {
+        return std::unexpected(Error::Make(ErrorCode::kIo, "truncated DPI builtin name"));
+      }
     }
   }
   scopes_.Activate();
@@ -473,7 +493,7 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
       call_scope = sit->second;
     }
   }
-  ScopedDpiScopeGuard scope_guard(call_scope);
+  detail::ScopedDpiScopeGuard scope_guard(call_scope);
 
   if (const auto bit = builtins_.find(sub.dpi_c_name); bit != builtins_.end()) {
     return bit->second(scope_path, args);
@@ -660,7 +680,7 @@ int svpp_dpi_invoke_export_args(const char* name, int nargs, const int64_t* in_a
   if (name == nullptr || nargs < 0) {
     return -1;
   }
-  svpp::dpi::ScopedDpiScopeGuard scope_guard;
+  svpp::dpi::detail::ScopedDpiScopeGuard scope_guard;
   const svpp::dpi::ExportFullEntry* fe = svpp::dpi::FindScopedExport(name);
   if (fe == nullptr || !fe->invoke) {
     return -1;
@@ -697,7 +717,7 @@ int svpp_dpi_invoke_export_logic(const char* name, int nargs, svLogicVecVal* con
   if (name == nullptr || nargs < 0) {
     return -1;
   }
-  svpp::dpi::ScopedDpiScopeGuard scope_guard;
+  svpp::dpi::detail::ScopedDpiScopeGuard scope_guard;
   const svpp::dpi::ExportFullEntry* fe = svpp::dpi::FindScopedExport(name);
   if (fe == nullptr || !fe->invoke || fe->sub == nullptr) {
     return -1;
@@ -741,6 +761,7 @@ int svpp_dpi_invoke_export_task(const char* name, int nargs, const int64_t* in_a
   if (name == nullptr || nargs < 0) {
     return -1;
   }
+  svpp::dpi::detail::ScopedDpiScopeGuard scope_guard;
   const svpp::dpi::ExportFullEntry* fe = svpp::dpi::FindScopedExport(name);
   if (fe != nullptr && fe->sub != nullptr && fe->sub->is_task) {
     const auto n = static_cast<size_t>(nargs);

@@ -9,11 +9,13 @@
 // collapsed Dockview panes, or single-timestamp traces can never silently erase
 // waveforms.
 
+/** Record of a non-finite (`NaN`/`Infinity`) argument passed to a Canvas2D method. */
 export interface CanvasNanViolation {
   method: string;
   args: unknown[];
 }
 
+/** Aggregated Canvas2D draw-call and coordinate integrity audit metrics. */
 export interface CanvasAuditStats {
   renders: number;
   drawCalls: number;
@@ -36,6 +38,7 @@ const gAuditStats: CanvasAuditStats = {
   lastTEnd: 0,
 };
 
+/** Returns a shallow snapshot of the global Canvas2D coordinate audit counters. */
 export function getGlobalCanvasAudit(): CanvasAuditStats {
   return {
     ...gAuditStats,
@@ -43,6 +46,7 @@ export function getGlobalCanvasAudit(): CanvasAuditStats {
   };
 }
 
+/** Resets all global Canvas2D audit counters and recorded NaN violations. */
 export function resetGlobalCanvasAudit(): void {
   gAuditStats.renders = 0;
   gAuditStats.drawCalls = 0;
@@ -54,6 +58,7 @@ export function resetGlobalCanvasAudit(): void {
   gAuditStats.lastTEnd = 0;
 }
 
+/** Records dimensions and viewport metadata for the latest `svWave` render pass. */
 export function recordCanvasRenderMeta(meta: {
   width: number;
   height: number;
@@ -69,6 +74,7 @@ export function recordCanvasRenderMeta(meta: {
   gAuditStats.lastTEnd = meta.tEnd;
 }
 
+/** Wraps a `CanvasRenderingContext2D` in a Proxy that traps any non-finite numeric argument. */
 export function createValidatingContext(
   realCtx: CanvasRenderingContext2D,
   stats: CanvasAuditStats = gAuditStats,
