@@ -4,7 +4,7 @@ This playbook records the build, verification, upload, and storefront-update ste
 
 ---
 
-## 1. Live Store Identifiers (`v1.12.0`)
+## 1. Live Store Identifiers (`v1.13.0`)
 
 - **Mac App Store (App Store Connect)**
   - App Name: `SV++` | Bundle ID: `com.mayurkubavat.svpp` | Apple ID: `6840538592` | Team ID: `D5QC3DXKLB`
@@ -44,9 +44,9 @@ Outputs:
 
 ### Build and Package (`SVPP_MAS_SANDBOX=ON`)
 ```bash
-./scripts/package_macos_release.sh --mode mas --version 1.12.0 --build <N>
+./scripts/package_macos_release.sh --mode mas --version 1.13.0 --build <N>
 ```
-When `--version` is omitted, `scripts/package_macos_release.sh` reads `PROJECT_VERSION` (`1.12.0`) directly from `CMakeLists.txt`. The script compiles the Vite frontend, builds the C++23 host with `-DSVPP_MAS_SANDBOX=ON -DSVPP_ENABLE_CRAVE=OFF -DSVPP_ENABLE_FC4SC=OFF -DSVPP_ENABLE_LP=OFF -DSVPP_ENABLE_AMS=OFF`, bundles `Contents/share/{uvm,uvm2020,uvm-ms,vams}`, compiles `Assets.car` with `actool`, injects Xcode `DT*` SDK metadata (`DTPlatformName`, `DTSDKName`, `DTXcode`, `DTCompiler`, `LSMinimumSystemVersion`), vendors non-system `.dylib` files, strips external `LC_RPATH` entries, merges provisioning profile team/app IDs at sign time, signs with Apple Distribution + Installer certificates, and packs `.pkg`.
+When `--version` is omitted, `scripts/package_macos_release.sh` reads `PROJECT_VERSION` (`1.13.0`) directly from `CMakeLists.txt`. The script compiles the Vite frontend, builds the C++23 host with `-DSVPP_MAS_SANDBOX=ON -DSVPP_ENABLE_CRAVE=OFF -DSVPP_ENABLE_FC4SC=OFF -DSVPP_ENABLE_LP=OFF -DSVPP_ENABLE_AMS=OFF`, bundles `Contents/share/{uvm,uvm2020,uvm-ms,vams}`, compiles `Assets.car` with `actool`, injects Xcode `DT*` SDK metadata (`DTPlatformName`, `DTSDKName`, `DTXcode`, `DTCompiler`, `LSMinimumSystemVersion`), vendors non-system `.dylib` files, strips external `LC_RPATH` entries, merges provisioning profile team/app IDs at sign time, signs with Apple Distribution + Installer certificates, and packs `.pkg`.
 
 ### App Store Entitlements (`packaging/macos/entitlements-mas.plist`)
 Keep only:
@@ -60,14 +60,14 @@ In MAS mode, UI ↔ C++23 IPC runs strictly in-process via `WKURLSchemeHandler` 
 ```bash
 ./scripts/verify_macos_bundle.sh --mode mas \
   --app out/dist/macos/mas/SV++.app \
-  --pkg out/dist/macos/mas/SV++-1.12.0-mas.pkg
+  --pkg out/dist/macos/mas/SV++-1.13.0-mas.pkg
 ```
 
 ### Upload `.pkg` to App Store Connect
 ```bash
-xcrun altool --upload-package out/dist/macos/mas/SV++-1.12.0-mas.pkg \
+xcrun altool --upload-package out/dist/macos/mas/SV++-1.13.0-mas.pkg \
   --type macos --apple-id 6840538592 --bundle-id com.mayurkubavat.svpp \
-  --bundle-version <N> --bundle-short-version-string 1.12.0 \
+  --bundle-version <N> --bundle-short-version-string 1.13.0 \
   --apiKey <KEY_ID> --apiIssuer <ISSUER_ID>
 ```
 Apple Transporter and `.github/workflows/macos-release.yml` execute the same pipeline.
@@ -119,10 +119,10 @@ Build the Windows release preset (`svpp.exe`, `svpp-studio.exe`, and `apps/svpp-
 
 ```powershell
 # Stage & package SV++-<version>-x64.msix (requires Windows SDK makeappx.exe & optional signtool.exe)
-pwsh -File scripts/package_windows_msix.ps1 -Version 1.12.0 -Arch x64
+pwsh -File scripts/package_windows_msix.ps1 -Version 1.13.0 -Arch x64
 
 # Optional Authenticode signing with a PFX certificate or thumbprint
-pwsh -File scripts/package_windows_msix.ps1 -Version 1.12.0 -Arch x64 -CertThumbprint <THUMBPRINT>
+pwsh -File scripts/package_windows_msix.ps1 -Version 1.13.0 -Arch x64 -CertThumbprint <THUMBPRINT>
 ```
 
 Verify the packaged `.msix` launches cleanly on Windows 11 with Microsoft Edge WebView2 Runtime, opens native file dialogs (`IFileOpenDialog` / `IFileSaveDialog`), and runs both `sv++` CLI and UVM 1.2 / UVM 2020 testbenches from the installed `share/` directory.
@@ -143,7 +143,7 @@ Applies to App Store Connect (`appstoreconnect.apple.com/apps/6840538592`), Snap
 
 ---
 
-## 7. Version Bump Checklist (e.g., `v1.12.0` -> `v1.13.0`)
+## 7. Version Bump Checklist (e.g., `v1.13.0` -> `v1.14.0`)
 
 1. Bump version in `CMakeLists.txt`, `apps/svpp-studio/package.json`, `snap/snapcraft.yaml`, `packaging/linux/com.mayurkubavat.svpp.metainfo.xml`, `docs/api/Doxyfile`, `docs/api/Doxyfile.internals`, and `packaging/macos/README.md`.
 2. Regenerate API docs and run the documentation gate:

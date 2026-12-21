@@ -18,7 +18,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config \
-            libfmt-dev zlib1g-dev clang-format python3
+            libfmt-dev zlib1g-dev tcl8.6-dev clang-format python3
 
       - name: Build & Install svlang/sdk Spine (`find_package(svlang 0.6 CONFIG)`)
         run: |

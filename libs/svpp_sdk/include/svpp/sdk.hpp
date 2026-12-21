@@ -32,7 +32,7 @@ inline constexpr uint32_t kApiVersionMinor = 0u;
 struct ApiVersion {
   uint32_t major = kApiVersionMajor;  ///< SDK major API version.
   uint32_t minor = kApiVersionMinor;  ///< SDK minor API version.
-  std::string product_version;        ///< Product release string (e.g. `"1.12.0"`).
+  std::string product_version;        ///< Product release string (e.g. `"1.13.0"`).
 };
 
 /// Returns the version of the linked `svpp` runtime.

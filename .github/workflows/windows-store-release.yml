@@ -7,7 +7,7 @@ on:
         description: "Marketing version (major.minor.patch; MSIX appends .0)"
         type: string
         required: true
-        default: "1.10.0"
+        default: "1.13.0"
       run_tests:
         description: "Run Windows CTest suite before packing MSIX"
         type: boolean
@@ -114,6 +114,7 @@ jobs:
             -DSVPP_ENABLE_FC4SC=OFF `
             -DSVPP_ENABLE_LP=OFF `
             -DSVPP_ENABLE_AMS=OFF `
+            -DSVPP_ENABLE_TCL=OFF `
             -DSVPP_USE_STATIC_FMT=ON `
             -DSVPP_WEBVIEW2_DIR="$env:SVPP_WEBVIEW2_DIR"
           cmake --build out/build/windows-release --target svpp svpp-studio -j 4

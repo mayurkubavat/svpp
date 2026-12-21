@@ -19,7 +19,7 @@ cd "${REPO_ROOT}"
 
 MODE=""
 DEFAULT_VERSION="$(sed -nE 's/^[[:space:]]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n 1)"
-VERSION="${DEFAULT_VERSION:-1.12.0}"
+VERSION="${DEFAULT_VERSION:-1.13.0}"
 BUILD_NUMBER="1"
 MIN_MACOS="14.0"
 OUT_DIR="${REPO_ROOT}/out/dist/macos"

@@ -9,7 +9,7 @@ MACOS_DIR="${BUNDLE_DIR}/Contents/MacOS"
 RESOURCES_DIR="${BUNDLE_DIR}/Contents/Resources"
 LOCAL_BIN_DIR="${HOME}/.local/bin"
 SVPP_VERSION="$(sed -nE 's/^[[:space:]]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n 1)"
-SVPP_VERSION="${SVPP_VERSION:-1.12.0}"
+SVPP_VERSION="${SVPP_VERSION:-1.13.0}"
 
 echo "==> Generating Apple Calendar–style SV++ AppIcon.icns & SVG assets"
 ICON_TMP_DIR="$(mktemp -d)"
