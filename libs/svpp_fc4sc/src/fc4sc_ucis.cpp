@@ -115,7 +115,55 @@ void CollectCovergroupsFromXml(const fc4sc::ucis_db::xml_node& node,
       continue;
     }
     if (child->name == "covergroupCoverage") {
-      for (const auto* cg_inst : child->elements("cgInstance")) {
+      const auto cg_instances = child->elements("cgInstance");
+      if (cg_instances.empty() && !child->elements("coverpoint").empty()) {
+        // Support flat `<covergroupCoverage name="..."><coverpoint name="..."><bin name="..." count="..."/>`
+        // emitted by `--lp-ucis` (SvppLpEngine) alongside standard UCIS `<cgInstance>`.
+        sim::CovergroupSummary cgs;
+        cgs.inst_name = child->get("name");
+        cgs.type_name = child->get("alias");
+        if (cgs.type_name.empty()) {
+          cgs.type_name = cgs.inst_name;
+        }
+        for (const auto* cp_node : child->elements("coverpoint")) {
+          sim::CoverpointSummary cps;
+          cps.name = cp_node->get("name");
+          uint32_t at_least = 1;
+          if (const auto* opts = cp_node->element("options")) {
+            cps.weight = static_cast<uint32_t>(ParseU64(opts->get("weight"), 1));
+            at_least = static_cast<uint32_t>(ParseU64(opts->get("at_least"), 1));
+          }
+          for (const auto* b_node : cp_node->elements("bin")) {
+            sim::CoverageBinSummary bs;
+            bs.name = b_node->get("name");
+            bs.at_least = at_least;
+            const std::string btype = b_node->get("type");
+            bs.is_ignore = (btype == "ignore");
+            bs.is_illegal = (btype == "illegal");
+            bs.hits = ParseU64(b_node->get("count"), 0);
+            cps.bins.push_back(std::move(bs));
+          }
+          for (const auto* b_node : cp_node->elements("coverpointBin")) {
+            sim::CoverageBinSummary bs;
+            bs.name = b_node->get("name");
+            bs.at_least = at_least;
+            const std::string btype = b_node->get("type");
+            bs.is_ignore = (btype == "ignore");
+            bs.is_illegal = (btype == "illegal");
+            uint64_t total_hits = ParseU64(b_node->get("count"), 0);
+            for (const auto* r_node : b_node->elements("range")) {
+              if (const auto* stat = r_node->element("contents")) {
+                total_hits += ParseU64(stat->get("coverageCount"), 0);
+              }
+            }
+            bs.hits = total_hits;
+            cps.bins.push_back(std::move(bs));
+          }
+          cgs.coverpoints.push_back(std::move(cps));
+        }
+        out.push_back(std::move(cgs));
+      }
+      for (const auto* cg_inst : cg_instances) {
         sim::CovergroupSummary cgs;
         cgs.inst_name = cg_inst->get("name");
         cgs.type_name = cg_inst->get("alias");

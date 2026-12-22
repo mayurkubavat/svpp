@@ -228,6 +228,16 @@ TEST(SvppLpEvidenceTest, CliUpfSimulationXOriginAndUcisEndToEnd) {
     EXPECT_NE(xml.find(R"(bin name="SLEEP")"), std::string::npos) << xml;
   }
 
+  // 1b. Verify `sv++ cov-report --json` imports the `--lp-ucis` PST covergroup (BUG-010).
+  {
+    const auto cov_res = RunSvppCli({"cov-report", "--json", ucis_path.string()});
+    EXPECT_EQ(cov_res.exit_code, 0) << cov_res.output;
+    EXPECT_NE(cov_res.output.find(R"("cg_pst_PST_SOC")"), std::string::npos) << cov_res.output;
+    EXPECT_NE(cov_res.output.find(R"("cp_pst_state")"), std::string::npos) << cov_res.output;
+    EXPECT_EQ(cov_res.output.find(R"("total_coverage_pct":0.0000)"), std::string::npos)
+        << cov_res.output;
+  }
+
   // 2. Run `svl x-origin --upf ... --signal top.obs --time 16 dut.sv`.
   const auto xres = RunSvppCli({"x-origin", "--upf", upf_path.string(), "--signal", "top.obs",
                                 "--time", "16", sv_path.string()});
