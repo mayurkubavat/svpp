@@ -7,6 +7,7 @@
 
 #include <utility>
 
+#include "svpp/base/fs_util.hpp"
 #include "svpp/control/sim_controller.hpp"
 
 namespace svpp::control {
@@ -228,6 +229,7 @@ Status WaveDumpManager::OpenEntryNow(DatabaseEntry& entry, uint64_t current_time
   if (entry.opened || entry.closed) {
     return OkStatus();
   }
+  SVPP_RETURN_IF_ERROR(base::EnsureParentDir(entry.path));
   entry.effective_include_arrays = entry.include_memories || entry.rules.empty();
   if (entry.format == DumpFormat::kFst) {
     wavedb::FstDumpFilter filter;

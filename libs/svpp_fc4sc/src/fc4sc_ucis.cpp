@@ -22,11 +22,13 @@
 /// @brief UCIS 1.0 XML save/load/merge/parse operations for `svpp_fc4sc`.
 
 #include <charconv>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
 
 #include "fc4sc_internal.hpp"
+#include "svpp/base/fs_util.hpp"
 #include "svpp/sim/ucis_db.hpp"
 
 namespace svpp::fc4sc_adapter {
@@ -54,6 +56,9 @@ namespace detail {
     if (target.empty()) {
       return std::unexpected(
           detail::MakeSafeErrorObj(ErrorCode::kIo, "SaveUcis: empty coverage database path"));
+    }
+    if (auto dir_st = base::EnsureParentDir(std::filesystem::path(target)); !dir_st.has_value()) {
+      return dir_st;
     }
     {
       std::ofstream probe(target);
@@ -117,8 +122,9 @@ void CollectCovergroupsFromXml(const fc4sc::ucis_db::xml_node& node,
     if (child->name == "covergroupCoverage") {
       const auto cg_instances = child->elements("cgInstance");
       if (cg_instances.empty() && !child->elements("coverpoint").empty()) {
-        // Support flat `<covergroupCoverage name="..."><coverpoint name="..."><bin name="..." count="..."/>`
-        // emitted by `--lp-ucis` (SvppLpEngine) alongside standard UCIS `<cgInstance>`.
+        // Support flat `<covergroupCoverage name="..."><coverpoint name="..."><bin name="..."
+        // count="..."/>` emitted by `--lp-ucis` (SvppLpEngine) alongside standard UCIS
+        // `<cgInstance>`.
         sim::CovergroupSummary cgs;
         cgs.inst_name = child->get("name");
         cgs.type_name = child->get("alias");
@@ -395,6 +401,9 @@ Status SaveUnifiedUcis(const sim::CoverageCollector* func_cov,
       return sim::WriteCodeCoverageUcisXml(*code_cov, path, &frep);
     }
 
+    if (auto dir_st = base::EnsureParentDir(std::filesystem::path(path)); !dir_st.has_value()) {
+      return dir_st;
+    }
     std::ofstream out(std::string(path), std::ios::out | std::ios::trunc);
     if (!out.is_open()) {
       return std::unexpected(detail::MakeSafeErrorObj(

@@ -226,6 +226,7 @@ struct VpiSession::Impl final : public sim::PhaseHook,
 
   std::unordered_map<uint32_t, uint64_t> inertial_gen;
   std::vector<void*> loaded_libs;
+  std::vector<std::filesystem::path> search_roots;
 
   // Bounded O(1)-memory scratch rings for ephemeral VPI strings & vectors (IEEE 1800 §38.3.6).
   std::array<std::string, kStrRingSize> str_ring;

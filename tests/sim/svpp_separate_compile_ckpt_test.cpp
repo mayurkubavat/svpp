@@ -507,4 +507,54 @@ TEST(SvppSeparateCompileCkptTest, PartitionedIncrElabIncrementalTbRebuild) {
   EXPECT_EQ(Kernel(s2->design).Run()->stdout_text, "W=16 ya=301 yb=59\n");
 }
 
+TEST(SvppSeparateCompileCkptTest, ElaborateFromLibrariesPreservesPerFilePathsAndSfcu) {
+  ScopedTempDir tmp("elab_vpaths_sfcu");
+  const auto lib_dir = tmp.dir / "libs";
+  const auto snap_path = tmp.dir / "sfcu.snap.json";
+
+  constexpr const char* kUnitA =
+      "localparam int TAG = 101;\n"
+      "module mod_a;\n"
+      "  initial $display(\"A file=%s line=%0d tag=%0d\", `__FILE__, `__LINE__, TAG);\n"
+      "endmodule\n";
+  constexpr const char* kUnitB =
+      "localparam int TAG = 202;\n"
+      "module top;\n"
+      "  mod_a u_a();\n"
+      "  initial begin\n"
+      "    #1;\n"
+      "    $display(\"B file=%s line=%0d tag=%0d\", `__FILE__, `__LINE__, TAG);\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+  ASSERT_TRUE(AnalyzeBuffersToLibrary({{"alpha/unit_a.sv", kUnitA}},
+                                      {.work_library = "lib_a", .lib_root_dir = lib_dir})
+                  .has_value());
+  ASSERT_TRUE(AnalyzeBuffersToLibrary({{"beta/unit_b.sv", kUnitB}},
+                                      {.work_library = "lib_b", .lib_root_dir = lib_dir})
+                  .has_value());
+
+  ElaborateSnapshotOptions eopts;
+  eopts.lib_root_dir = lib_dir;
+  eopts.library_search_order = {"lib_b", "lib_a"};
+  eopts.top_module = "top";
+  eopts.compile_opts.cu_mode = CompilationUnitMode::kSfcu;
+  eopts.snapshot_out = snap_path;
+
+  auto snap = ElaborateFromLibraries(eopts);
+  ASSERT_TRUE(snap.has_value()) << snap.error().Format();
+  auto run1 = Kernel(snap->design).Run();
+  ASSERT_TRUE(run1.has_value()) << run1.error().Format();
+  EXPECT_EQ(run1->stdout_text,
+            "A file=alpha/unit_a.sv line=3 tag=101\n"
+            "B file=beta/unit_b.sv line=6 tag=202\n");
+
+  auto reloaded = LoadElaboratedSnapshot(snap_path);
+  ASSERT_TRUE(reloaded.has_value()) << reloaded.error().Format();
+  auto run2 = Kernel(reloaded->design).Run();
+  ASSERT_TRUE(run2.has_value()) << run2.error().Format();
+  EXPECT_EQ(run2->stdout_text, run1->stdout_text);
+}
+
 }  // namespace

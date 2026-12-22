@@ -30,6 +30,7 @@
 #include <vector>
 
 #include "fst_internal.hpp"
+#include "svpp/base/fs_util.hpp"
 #include "svpp/wavedb/fst.hpp"
 #include "wavedb_internal.hpp"
 
@@ -484,6 +485,7 @@ Status FstWriter::OpenSignals(const std::filesystem::path& path,
   impl_->sticky_error.reset();
   impl_->path = path;
   impl_->filter = filter;
+  SVPP_RETURN_IF_ERROR(base::EnsureParentDir(path));
   impl_->file.open(path, std::ios::binary | std::ios::trunc);
   if (!impl_->file.is_open()) {
     return std::unexpected(

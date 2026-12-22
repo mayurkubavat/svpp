@@ -16,6 +16,7 @@
 #include <fmt/format.h>
 
 #include <array>
+#include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -24,6 +25,7 @@
 #include <string_view>
 #include <vector>
 
+#include "svpp/base/fs_util.hpp"
 #include "svpp/base/text_util.hpp"
 #include "svpp/sim/code_coverage.hpp"
 
@@ -425,6 +427,7 @@ Status WriteCodeCoverageUcisXml(const CodeCoverageReport& code_report, std::stri
     return std::unexpected(
         Error::Make(ErrorCode::kIo, "WriteCodeCoverageUcisXml: empty output path"));
   }
+  SVPP_RETURN_IF_ERROR(base::EnsureParentDir(std::filesystem::path(path)));
   std::ofstream out(std::string(path), std::ios::out | std::ios::trunc);
   if (!out.is_open()) {
     return std::unexpected(Error::Make(

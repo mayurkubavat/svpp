@@ -3,18 +3,36 @@
 ///        compile-only `sv++ check` subcommand (`apps/svpp`).
 
 #include <fmt/format.h>
+#include <yyjson.h>
 
 #include <cstdio>
 #include <optional>
 #include <string>
 #include <string_view>
 
+#include "cli_compat.hpp"
 #include "cli_cov_uvm.hpp"
 #include "cli_internal.hpp"
+#include "cli_log.hpp"
 #include "svpp/base/diagnostic.hpp"
 #include "svpp/frontend/lower.hpp"
 
 namespace svpp::cli {
+
+namespace {
+
+std::string FormatCheckPassJson(size_t warning_count) {
+  yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
+  yyjson_mut_val* root = yyjson_mut_obj(doc);
+  yyjson_mut_doc_set_root(doc, root);
+  yyjson_mut_obj_add_str(doc, root, "schema", "svpp.check/1");
+  yyjson_mut_obj_add_str(doc, root, "status", "ok");
+  yyjson_mut_obj_add_uint(doc, root, "error_count", 0u);
+  yyjson_mut_obj_add_uint(doc, root, "warning_count", warning_count);
+  return WriteMut(doc);
+}
+
+}  // namespace
 
 bool TryConsumeDiagOption(int argc, char** argv, int& i, ParsedInputs& in, svpp::Status& err_out) {
   const std::string_view arg(argv[i]);
@@ -40,7 +58,7 @@ bool TryConsumeDiagOption(int argc, char** argv, int& i, ParsedInputs& in, svpp:
   }
 
   if (arg.starts_with("--diag-format=")) {
-    const std::string_view val = arg.substr(14);
+    const std::string_view val = arg.substr(14u);
     const auto parsed = svpp::ParseDiagnosticFormat(val);
     if (!parsed.has_value()) {
       err_out = std::unexpected(svpp::Error::Make(
@@ -59,7 +77,7 @@ bool TryConsumeDiagOption(int argc, char** argv, int& i, ParsedInputs& in, svpp:
   }
 
   if (arg.starts_with("-Wno-")) {
-    const std::string_view id = arg.substr(5);
+    const std::string_view id = arg.substr(5u);
     if (id.empty()) {
       err_out = std::unexpected(svpp::Error::Make(
           svpp::ErrorCode::kInvalidOption, "expected warning ID after '-Wno-' (e.g. -Wno-W1501)"));
@@ -79,32 +97,32 @@ void PrintDiagnostics(const svpp::DiagnosticBag& bag, const svpp::lang::SourceMa
       (sources != nullptr) ? sources->MakeSourceLookup() : svpp::SourceLookup{};
 
   if (opts.format == svpp::DiagnosticFormat::kJson) {
-    const std::string json = svpp::RenderJson(bag, lookup);
+    const std::string json = svpp::RenderJson(bag, lookup) + "\n";
     if (to_stdout_on_structured) {
-      fmt::print("{}\n", json);
+      CliPrintStdout(json);
     } else {
-      fmt::print(stderr, "{}\n", json);
+      CliPrintStderr(json);
     }
     return;
   }
 
   if (opts.format == svpp::DiagnosticFormat::kSarif) {
-    const std::string sarif = svpp::RenderSarif(bag, lookup, kSvppVersion);
+    const std::string sarif = svpp::RenderSarif(bag, lookup, kSvppVersion) + "\n";
     if (to_stdout_on_structured) {
-      fmt::print("{}\n", sarif);
+      CliPrintStdout(sarif);
     } else {
-      fmt::print(stderr, "{}\n", sarif);
+      CliPrintStderr(sarif);
     }
     return;
   }
 
   if (legacy_json_mode && !opts.explicit_format && bag.HasErrors()) {
-    fmt::print("{}\n", FormatErrorJson(bag.FirstError()));
+    CliPrintStdout(FormatErrorJson(bag.FirstError()) + "\n");
     return;
   }
 
   if (!bag.Empty()) {
-    fmt::print(stderr, "{}", svpp::RenderHuman(bag, lookup, false));
+    CliPrintStderr(svpp::RenderHuman(bag, lookup, false));
   }
 }
 
@@ -116,70 +134,91 @@ void PrintCliError(const svpp::Error& err, const DiagCliOptions& opts, bool lega
     return;
   }
   if (legacy_json_mode) {
-    fmt::print("{}\n", FormatErrorJson(err));
+    CliPrintStdout(FormatErrorJson(err) + "\n");
     return;
   }
-  fmt::print(stderr, "{}\n", err.Format());
+  CliPrintStderr(err.Format() + "\n");
 }
 
 int HandleCheckSubcommand(int argc, char** argv) {
   ParsedInputs in;
   CovUvmCliOptions cov_uvm_opts;
-  svpp::sim::RunOptions dummy_run_opts;
   std::optional<uint64_t> max_time;
   bool sim_only = false;
   bool preprocess_only = false;
   bool json_mode = false;
+  bool stats_json_unused = false;
+  bool end_of_options = false;
+
+  PreScanOutputFlags(argc, argv, 2, json_mode, stats_json_unused, in.diag_opts);
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg(argv[i]);
-    if (arg == "-h" || arg == "--help") {
-      fmt::print(
-          "usage: sv++ check [options] <file.sv>...\n"
-          "  Compile, elaborate, and lower SystemVerilog files without simulating.\n"
-          "  --preprocess-only checks directives and macro expansion, stopping before parsing.\n"
-          "  Supports --diag-format=human|json|sarif, -Werror, -Wno-<id>, --sim-only,\n"
-          "  -uvm, --top, -f, -F, -I, -D, -G.\n");
-      return static_cast<int>(svpp::ExitCode::kOk);
-    }
-    if (arg == "--preprocess-only") {
-      preprocess_only = true;
-      continue;
-    }
-    if (arg == "--sim-only") {
-      sim_only = true;
-      continue;
-    }
-    if (arg == "--json") {
-      json_mode = true;
-      continue;
-    }
-    svpp::Status cov_st = svpp::OkStatus();
-    if (TryConsumeCovUvmOption(argc, argv, i, cov_uvm_opts, dummy_run_opts, cov_st)) {
-      if (!cov_st.has_value()) {
-        PrintCliError(cov_st.error(), in.diag_opts, json_mode);
-        return static_cast<int>(cov_st.error().CliExitCode());
+    if (!end_of_options) {
+      if (arg == "--") {
+        end_of_options = true;
+        continue;
       }
-      continue;
-    }
-    svpp::Status st = svpp::OkStatus();
-    if (TryConsumeCommonOption(argc, argv, i, in, max_time, st)) {
-      if (!st.has_value()) {
-        PrintCliError(st.error(), in.diag_opts, json_mode);
-        return static_cast<int>(st.error().CliExitCode());
+      if (arg == "-h" || arg == "--help") {
+        fmt::print(
+            "usage: sv++ check [options] <file.sv>...\n"
+            "  Compile, elaborate, and lower SystemVerilog files without simulating.\n"
+            "  --preprocess-only checks directives and macro expansion, stopping before parsing.\n"
+            "  Supports --diag-format=human|json|sarif, -Werror, -Wno-<id>, --sim-only,\n"
+            "  --upf, -uvm, --top, -f, -F, -I, -D, -G.\n");
+        return static_cast<int>(svpp::ExitCode::kOk);
       }
-      continue;
+      if (arg == "--preprocess-only") {
+        preprocess_only = true;
+        continue;
+      }
+      if (arg == "--sim-only") {
+        sim_only = true;
+        continue;
+      }
+      if (arg == "--json") {
+        json_mode = true;
+        continue;
+      }
+      svpp::Status cov_st = svpp::OkStatus();
+      if (TryConsumeCovUvmOption(argc, argv, i, cov_uvm_opts, cov_st)) {
+        if (!cov_st.has_value()) {
+          PrintCliError(cov_st.error(), in.diag_opts, json_mode);
+          return static_cast<int>(cov_st.error().CliExitCode());
+        }
+        continue;
+      }
+      svpp::Status st = svpp::OkStatus();
+      if (TryConsumeCommonOption(argc, argv, i, in, max_time, st,
+                                 CompatOptionPolicy{.allow_quiet = true})) {
+        if (!st.has_value()) {
+          PrintCliError(st.error(), in.diag_opts, json_mode);
+          return static_cast<int>(st.error().CliExitCode());
+        }
+        continue;
+      }
+      if (!arg.empty() && arg[0] == '-') {
+        const svpp::Error err =
+            svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                              fmt::format("unknown option '{}' for 'sv++ check'", arg));
+        PrintCliError(err, in.diag_opts, json_mode);
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
     }
-    if (!arg.empty() && arg[0] == '-') {
-      const svpp::Error err =
-          svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
-                            fmt::format("unknown option '{}' for 'sv++ check'", arg));
-      PrintCliError(err, in.diag_opts, json_mode);
-      return static_cast<int>(svpp::ExitCode::kUsage);
+    if (auto cst = CheckPositionalNotCSource(arg); !cst.has_value()) {
+      PrintCliError(cst.error(), in.diag_opts, json_mode);
+      return static_cast<int>(cst.error().CliExitCode());
     }
-    in.files.emplace_back(in.cli_cwd.has_value() && std::filesystem::path(arg).is_relative()
-                              ? (*in.cli_cwd / arg)
-                              : std::filesystem::path(arg));
+    in.files.push_back(ResolveCliPath(in.cli_cwd, arg));
+  }
+
+  CliLogTee log_tee;
+  if (in.log_path.has_value()) {
+    if (auto lst = log_tee.Open(ResolveCliPath(in.cli_cwd, in.log_path->string()));
+        !lst.has_value()) {
+      PrintCliError(lst.error(), in.diag_opts, json_mode);
+      return static_cast<int>(lst.error().CliExitCode());
+    }
   }
 
   if (in.files.empty() && in.comp_opts.libmap_files.empty()) {
@@ -189,9 +228,7 @@ int HandleCheckSubcommand(int argc, char** argv) {
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
 
-  if (in.enable_uvm) {
-    cov_uvm_opts.enable_uvm = true;
-  }
+  SyncParsedInputsToCovUvm(in, cov_uvm_opts);
   if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files);
       !ust.has_value()) {
     PrintCliError(ust.error(), in.diag_opts, json_mode);
@@ -215,13 +252,41 @@ int HandleCheckSubcommand(int argc, char** argv) {
   if (preprocess_only) {
     const auto pp = svpp::frontend::PreprocessFilesWithDiagnostics(in.files, in.comp_opts);
     report(pp);
+    if (!pp.diagnostics.HasErrors() && json_mode && !in.diag_opts.explicit_format) {
+      CliPrintStdout(FormatCheckPassJson(pp.diagnostics.WarningCount()) + "\n");
+    }
     return static_cast<int>(pp.diagnostics.HasErrors() ? pp.diagnostics.DetermineExitCode()
                                                        : svpp::ExitCode::kOk);
   }
-  in.comp_opts.allow_no_modules = true;
+
+  in.comp_opts.allow_no_modules =
+      !in.comp_opts.top_module.has_value() && !in.comp_opts.config_name.has_value();
   const auto comp = svpp::frontend::CompileFilesWithDiagnostics(in.files, in.comp_opts);
   report(comp);
-  return static_cast<int>(comp.CliExitCode());
+  if (!comp.Ok()) {
+    return static_cast<int>(comp.CliExitCode());
+  }
+
+  if (in.upf_path.has_value() && comp.design.has_value()) {
+    auto lp = MakePowerEngineIfConfigured(in);
+    if (!lp.has_value()) {
+      PrintCliError(lp.error(), in.diag_opts, json_mode);
+      return static_cast<int>(lp.error().CliExitCode());
+    }
+    if (*lp != nullptr) {
+      svpp::sim::Kernel check_kernel(*comp.design);
+      if (auto ust = (*lp)->OnElaborate(*comp.design, check_kernel.MutableState());
+          !ust.has_value()) {
+        PrintCliError(ust.error(), in.diag_opts, json_mode);
+        return static_cast<int>(ust.error().CliExitCode());
+      }
+    }
+  }
+
+  if (json_mode && !in.diag_opts.explicit_format) {
+    CliPrintStdout(FormatCheckPassJson(comp.diagnostics.WarningCount()) + "\n");
+  }
+  return static_cast<int>(svpp::ExitCode::kOk);
 }
 
 }  // namespace svpp::cli

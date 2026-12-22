@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <utility>
 
@@ -50,13 +51,86 @@ void Kernel::Impl::ResetClockingRuntimeOnRestore() {
 
 bool Kernel::Impl::EvalEventIffGuard(const ir::SimDesign& design, const StateBuffer& state,
                                      const ir::IrExpr* iff_expr, uint64_t now,
-                                     const std::vector<Logic4>* locals) {
+                                     ProcessId waiter_proc) {
   if (iff_expr == nullptr) {
     return true;
   }
   static const std::vector<Logic4> kEmptyLocals;
-  const EvalVal res =
-      EvalExpr(design, state, *iff_expr, locals != nullptr ? *locals : kEmptyLocals, now, 0u);
+  if (waiter_proc.IsValid() && waiter_proc.Index() < procs.size()) {
+    const ObjectId saved_this = current_this_;
+    const ProcessId saved_proc = current_proc_;
+    const auto* saved_locals_base = current_locals_base_;
+    auto* saved_caller_locals = caller_locals_for_calls_;
+    auto* saved_shared_cells = current_shared_cells_;
+    const auto* saved_local_metas = current_local_metas_;
+    const auto* saved_ref_bindings = active_ref_bindings_;
+    const std::string_view saved_sub_path = current_subprogram_full_path_;
+    const std::optional<uint32_t> saved_sub_id = current_subprogram_id_;
+
+    const bool saved_proc_valid = saved_proc.IsValid() && saved_proc.Index() < procs.size();
+    const bool saved_locals_from_proc =
+        saved_proc_valid && saved_locals_base == &procs[saved_proc.Index()].locals;
+    const bool saved_caller_from_proc =
+        saved_proc_valid && saved_caller_locals == &procs[saved_proc.Index()].locals;
+    const bool saved_shared_from_proc =
+        saved_proc_valid && saved_shared_cells == &procs[saved_proc.Index()].shared_local_cells;
+    const bool saved_refs_from_proc =
+        saved_proc_valid && saved_ref_bindings == ActiveRefBindingsForProc(saved_proc);
+
+    // Copy waiter locals, shared-cell table, and ref-bindings onto the stack so `procs`
+    // reallocation (e.g. from `fork..join_none` inside a function called in `iff_expr`)
+    // cannot invalidate pointers held by `EvalExpr` or nested function calls.
+    std::vector<Logic4> waiter_locals = procs[waiter_proc.Index()].locals;
+    std::vector<uint32_t> waiter_shared = procs[waiter_proc.Index()].shared_local_cells;
+    std::vector<std::optional<RefBinding>> waiter_refs;
+    if (const auto* rb = ActiveRefBindingsForProc(waiter_proc); rb != nullptr) {
+      waiter_refs = *rb;
+    }
+    const ObjectId waiter_this = procs[waiter_proc.Index()].current_this;
+
+    current_proc_ = waiter_proc;
+    current_this_ = waiter_this;
+    current_locals_base_ = &waiter_locals;
+    caller_locals_for_calls_ = &waiter_locals;
+    current_shared_cells_ = &waiter_shared;
+    current_local_metas_ = ActiveLocalMetasForProc(design, waiter_proc);
+    active_ref_bindings_ = waiter_refs.empty() ? nullptr : &waiter_refs;
+    current_subprogram_full_path_ = {};
+    current_subprogram_id_.reset();
+    for (const auto& fr : std::views::reverse(procs[waiter_proc.Index()].frames)) {
+      if (fr.kind == ExecFrame::Kind::kTaskCall && fr.subprogram_id < design.subprograms.size()) {
+        current_subprogram_full_path_ = design.subprograms[fr.subprogram_id].full_path;
+        current_subprogram_id_ = fr.subprogram_id;
+        break;
+      }
+    }
+
+    const EvalVal res = EvalExpr(design, state, *iff_expr, waiter_locals, now, 0u);
+
+    // Sync any side-effecting local updates back to `procs[waiter_proc.Index()]` by index.
+    if (waiter_proc.Index() < procs.size()) {
+      procs[waiter_proc.Index()].locals = std::move(waiter_locals);
+      procs[waiter_proc.Index()].shared_local_cells = std::move(waiter_shared);
+    }
+
+    // Re-derive caller pointers by index if they belonged to `saved_proc` so `procs`
+    // reallocation never restores dangling addresses.
+    current_proc_ = saved_proc;
+    current_this_ = saved_this;
+    current_locals_base_ =
+        saved_locals_from_proc ? &procs[saved_proc.Index()].locals : saved_locals_base;
+    caller_locals_for_calls_ =
+        saved_caller_from_proc ? &procs[saved_proc.Index()].locals : saved_caller_locals;
+    current_shared_cells_ =
+        saved_shared_from_proc ? &procs[saved_proc.Index()].shared_local_cells : saved_shared_cells;
+    current_local_metas_ = saved_local_metas;
+    active_ref_bindings_ =
+        saved_refs_from_proc ? ActiveRefBindingsForProc(saved_proc) : saved_ref_bindings;
+    current_subprogram_full_path_ = saved_sub_path;
+    current_subprogram_id_ = saved_sub_id;
+    return res.logic.IsTrue();
+  }
+  const EvalVal res = EvalExpr(design, state, *iff_expr, kEmptyLocals, now, 0u);
   return res.logic.IsTrue();
 }
 

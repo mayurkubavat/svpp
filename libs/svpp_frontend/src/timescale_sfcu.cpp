@@ -21,292 +21,6 @@
 namespace svpp::frontend::detail {
 namespace {
 
-void RewriteUnitScopeExpr(lang::Expr& expr, std::string_view unit_pkg);
-void RewriteUnitScopeType(lang::DataType& dt, std::string_view unit_pkg);
-void RewriteUnitScopeStmt(lang::Stmt& stmt, std::string_view unit_pkg);
-void RewriteUnitScopeItem(lang::ModuleItem& item, std::string_view unit_pkg);
-
-void RewriteUnitScopeType(lang::DataType& dt, std::string_view unit_pkg) {
-  if (dt.package_name == "$unit") {
-    dt.package_name = std::string(unit_pkg);
-  }
-  if (dt.type_name.starts_with("$unit::")) {
-    dt.type_name = std::string(unit_pkg) + dt.type_name.substr(5u);
-  }
-  for (auto& d : dt.packed_dims) {
-    if (d.msb != nullptr) {
-      RewriteUnitScopeExpr(*d.msb, unit_pkg);
-    }
-    if (d.lsb != nullptr) {
-      RewriteUnitScopeExpr(*d.lsb, unit_pkg);
-    }
-  }
-  for (auto& m : dt.struct_fields) {
-    if (m.type != nullptr) {
-      RewriteUnitScopeType(*m.type, unit_pkg);
-    }
-    if (m.default_init != nullptr) {
-      RewriteUnitScopeExpr(*m.default_init, unit_pkg);
-    }
-  }
-  for (auto& em : dt.enum_members) {
-    if (em.value != nullptr) {
-      RewriteUnitScopeExpr(*em.value, unit_pkg);
-    }
-  }
-  if (dt.type_op_expr != nullptr) {
-    RewriteUnitScopeExpr(*dt.type_op_expr, unit_pkg);
-  }
-}
-
-void RewriteUnitScopeExpr(lang::Expr& expr, std::string_view unit_pkg) {
-  std::visit(
-      [&](auto& n) {
-        using T = std::decay_t<decltype(n)>;
-        if constexpr (std::is_same_v<T, lang::IdentExpr>) {
-          if (n.package_scope == "$unit") {
-            n.package_scope = std::string(unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
-          if (n.operand != nullptr) {
-            RewriteUnitScopeExpr(*n.operand, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
-          if (n.lhs != nullptr) {
-            RewriteUnitScopeExpr(*n.lhs, unit_pkg);
-          }
-          if (n.rhs != nullptr) {
-            RewriteUnitScopeExpr(*n.rhs, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
-          if (n.cond != nullptr) {
-            RewriteUnitScopeExpr(*n.cond, unit_pkg);
-          }
-          if (n.then_expr != nullptr) {
-            RewriteUnitScopeExpr(*n.then_expr, unit_pkg);
-          }
-          if (n.else_expr != nullptr) {
-            RewriteUnitScopeExpr(*n.else_expr, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
-          if (n.callee != nullptr) {
-            RewriteUnitScopeExpr(*n.callee, unit_pkg);
-          }
-          for (auto& a : n.args) {
-            if (a != nullptr) {
-              RewriteUnitScopeExpr(*a, unit_pkg);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
-          if (n.base != nullptr) {
-            RewriteUnitScopeExpr(*n.base, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
-          if (n.base != nullptr) {
-            RewriteUnitScopeExpr(*n.base, unit_pkg);
-          }
-          if (n.index != nullptr) {
-            RewriteUnitScopeExpr(*n.index, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
-          if (n.base != nullptr) {
-            RewriteUnitScopeExpr(*n.base, unit_pkg);
-          }
-          if (n.lhs != nullptr) {
-            RewriteUnitScopeExpr(*n.lhs, unit_pkg);
-          }
-          if (n.rhs != nullptr) {
-            RewriteUnitScopeExpr(*n.rhs, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::ConcatExpr>) {
-          for (auto& el : n.elements) {
-            if (el != nullptr) {
-              RewriteUnitScopeExpr(*el, unit_pkg);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, lang::ReplicateExpr>) {
-          if (n.count != nullptr) {
-            RewriteUnitScopeExpr(*n.count, unit_pkg);
-          }
-          for (auto& el : n.elements) {
-            if (el != nullptr) {
-              RewriteUnitScopeExpr(*el, unit_pkg);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, lang::CastExpr>) {
-          if (n.package_scope == "$unit") {
-            n.package_scope = std::string(unit_pkg);
-          }
-          if (n.target_data_type != nullptr) {
-            RewriteUnitScopeType(*n.target_data_type, unit_pkg);
-          }
-          if (n.width_expr != nullptr) {
-            RewriteUnitScopeExpr(*n.width_expr, unit_pkg);
-          }
-          if (n.operand != nullptr) {
-            RewriteUnitScopeExpr(*n.operand, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::AssignPatternExpr>) {
-          for (auto& it : n.items) {
-            if (it.value != nullptr) {
-              RewriteUnitScopeExpr(*it.value, unit_pkg);
-            }
-          }
-        }
-      },
-      expr.node);
-}
-
-void RewriteUnitScopeStmt(lang::Stmt& stmt, std::string_view unit_pkg) {
-  std::visit(
-      [&](auto& n) {
-        using T = std::decay_t<decltype(n)>;
-        if constexpr (std::is_same_v<T, lang::BlockStmt>) {
-          for (auto& lv : n.local_vars) {
-            RewriteUnitScopeType(lv.type, unit_pkg);
-            if (lv.init != nullptr) {
-              RewriteUnitScopeExpr(*lv.init, unit_pkg);
-            }
-          }
-          for (auto& s : n.stmts) {
-            if (s != nullptr) {
-              RewriteUnitScopeStmt(*s, unit_pkg);
-            }
-          }
-        } else if constexpr (std::is_same_v<T, lang::AssignStmt>) {
-          if (n.lhs != nullptr) {
-            RewriteUnitScopeExpr(*n.lhs, unit_pkg);
-          }
-          if (n.rhs != nullptr) {
-            RewriteUnitScopeExpr(*n.rhs, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::ExprStmt>) {
-          if (n.expr != nullptr) {
-            RewriteUnitScopeExpr(*n.expr, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::IfStmt>) {
-          if (n.cond != nullptr) {
-            RewriteUnitScopeExpr(*n.cond, unit_pkg);
-          }
-          if (n.then_branch != nullptr) {
-            RewriteUnitScopeStmt(*n.then_branch, unit_pkg);
-          }
-          if (n.else_branch != nullptr) {
-            RewriteUnitScopeStmt(*n.else_branch, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::ForStmt>) {
-          for (auto& iv : n.init_vars) {
-            RewriteUnitScopeType(iv.type, unit_pkg);
-            if (iv.init != nullptr) {
-              RewriteUnitScopeExpr(*iv.init, unit_pkg);
-            }
-          }
-          for (auto& s : n.init_stmts) {
-            if (s != nullptr) {
-              RewriteUnitScopeStmt(*s, unit_pkg);
-            }
-          }
-          if (n.cond != nullptr) {
-            RewriteUnitScopeExpr(*n.cond, unit_pkg);
-          }
-          for (auto& s : n.step_stmts) {
-            if (s != nullptr) {
-              RewriteUnitScopeStmt(*s, unit_pkg);
-            }
-          }
-          if (n.body != nullptr) {
-            RewriteUnitScopeStmt(*n.body, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::WhileStmt>) {
-          if (n.cond != nullptr) {
-            RewriteUnitScopeExpr(*n.cond, unit_pkg);
-          }
-          if (n.body != nullptr) {
-            RewriteUnitScopeStmt(*n.body, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::RepeatStmt>) {
-          if (n.count != nullptr) {
-            RewriteUnitScopeExpr(*n.count, unit_pkg);
-          }
-          if (n.body != nullptr) {
-            RewriteUnitScopeStmt(*n.body, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::ForeverStmt>) {
-          if (n.body != nullptr) {
-            RewriteUnitScopeStmt(*n.body, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::DelayStmt>) {
-          if (n.delay != nullptr) {
-            RewriteUnitScopeExpr(*n.delay, unit_pkg);
-          }
-          if (n.body != nullptr) {
-            RewriteUnitScopeStmt(*n.body, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::EventCtrlStmt>) {
-          if (n.body != nullptr) {
-            RewriteUnitScopeStmt(*n.body, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::ReturnStmt>) {
-          if (n.value != nullptr) {
-            RewriteUnitScopeExpr(*n.value, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::ForkStmt>) {
-          for (auto& b : n.branches) {
-            if (b != nullptr) {
-              RewriteUnitScopeStmt(*b, unit_pkg);
-            }
-          }
-        }
-      },
-      stmt.node);
-}
-
-void RewriteUnitScopeItem(lang::ModuleItem& item, std::string_view unit_pkg) {
-  std::visit(
-      [&](auto& n) {
-        using T = std::decay_t<decltype(n)>;
-        if constexpr (std::is_same_v<T, lang::VarDecl>) {
-          RewriteUnitScopeType(n.type, unit_pkg);
-          if (n.init != nullptr) {
-            RewriteUnitScopeExpr(*n.init, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::ParamDecl>) {
-          RewriteUnitScopeType(n.type, unit_pkg);
-          if (n.default_value != nullptr) {
-            RewriteUnitScopeExpr(*n.default_value, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::TypedefDecl>) {
-          RewriteUnitScopeType(n.type, unit_pkg);
-        } else if constexpr (std::is_same_v<T, lang::ContinuousAssignDecl>) {
-          if (n.lhs != nullptr) {
-            RewriteUnitScopeExpr(*n.lhs, unit_pkg);
-          }
-          if (n.rhs != nullptr) {
-            RewriteUnitScopeExpr(*n.rhs, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::ProcessDecl>) {
-          if (n.body != nullptr) {
-            RewriteUnitScopeStmt(*n.body, unit_pkg);
-          }
-        } else if constexpr (std::is_same_v<T, lang::SubprogramDecl>) {
-          RewriteUnitScopeType(n.return_type, unit_pkg);
-          for (auto& a : n.args) {
-            RewriteUnitScopeType(a.type, unit_pkg);
-          }
-          for (auto& s : n.body) {
-            if (s != nullptr) {
-              RewriteUnitScopeStmt(*s, unit_pkg);
-            }
-          }
-        }
-      },
-      item.node);
-}
-
-}  // namespace
-
-namespace {
-
 /// IEEE 1800-2023 §22.5.1: inside macro stringification (`` `" ... `" ``), the 4-character
 /// escape `` `\`" `` produces `\"`. Normalize `` `\`" `` -> `` `\" `` in a replay VFS overlay
 /// only when at least one source buffer actually contains `` `\`" ``.
@@ -357,6 +71,16 @@ Result<lang::PreprocessOutput> PreprocessFilesWithMacroEscapes(
   return norm_pp.PreprocessFiles(fids);
 }
 
+void NormalizeUnitScopeTokens(lang::PreprocessOutput& pp_out) {
+  auto& toks = pp_out.tokens;
+  for (size_t i = 0; i + 1u < toks.size(); ++i) {
+    if (toks[i].Is(lang::TokenKind::kSystemIdent) && toks[i].text == "$unit" &&
+        toks[i + 1u].text == "::") {
+      toks[i].kind = lang::TokenKind::kIdent;
+    }
+  }
+}
+
 }  // namespace
 
 bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>& fids,
@@ -388,6 +112,7 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
       NormalizeSvaConstructTokens(*pp_out);
     }
     NormalizeMatchesCaseGuardTokens(*pp_out);
+    NormalizeUnitScopeTokens(*pp_out);
     auto cu = lang::ParseTokens(*pp_out, parse_features, result.sources.get(), &result.diagnostics);
     if (!cu.has_value() || result.diagnostics.HasErrors()) {
       if (!cu.has_value()) {
@@ -441,7 +166,11 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
     if (file_dir.has_any_timescale) {
       out.directives.has_any_timescale = true;
     }
-    if (file_dir.finest_precision_exp.has_value()) {
+    if (file_dir.forced_override_timescale.has_value()) {
+      out.directives.forced_override_timescale = file_dir.forced_override_timescale;
+      out.directives.unit_timescale = file_dir.forced_override_timescale;
+      out.directives.finest_precision_exp = file_dir.forced_override_timescale->precision_exp;
+    } else if (file_dir.finest_precision_exp.has_value()) {
       out.directives.finest_precision_exp =
           out.directives.finest_precision_exp.has_value()
               ? std::min(*out.directives.finest_precision_exp, *file_dir.finest_precision_exp)
@@ -458,6 +187,7 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
       NormalizeSvaConstructTokens(*pp_out);
     }
     NormalizeMatchesCaseGuardTokens(*pp_out);
+    NormalizeUnitScopeTokens(*pp_out);
     auto cu = lang::ParseTokens(*pp_out, parse_features, result.sources.get(), &result.diagnostics);
     if (!cu.has_value() || result.diagnostics.HasErrors()) {
       if (!cu.has_value()) {
@@ -471,9 +201,9 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
     }
     // Under -sfcu, ensure elements in files with no `timescale`/`timeunit` keep their own
     // unit default instead of inheriting another file's `timescale`.
-    const ir::TimescaleInfo file_default_ts =
+    const ir::TimescaleInfo file_default_ts = options.override_timescale.value_or(
         file_dir.unit_timescale.value_or(options.timescale_override.value_or(
-            ir::TimescaleInfo{.unit_exp = -9, .precision_exp = -9}));
+            ir::TimescaleInfo{.unit_exp = -9, .precision_exp = -9})));
     for (const auto& mod : cu->modules) {
       if (!out.directives.element_timescales.contains(mod.name)) {
         out.directives.element_timescales.emplace(mod.name, file_default_ts);
@@ -515,11 +245,19 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
     return false;
   }
 
-  // First append all user-declared packages across all files so synthetic `$unit` packages can
-  // reference any shared `package` regardless of file order.
+  // Emit each file's isolated synthetic `$unit` package BEFORE that file's user packages so
+  // `import __svpp_sfcu_unit_<fi>::*;` inside user packages elaborates cleanly while still
+  // allowing earlier files' user packages to be imported by later files' `$unit` items.
   for (auto& u : units) {
+    const bool has_synth = !u.isolated_unit_items.empty();
+    if (has_synth) {
+      lang::PackageDecl synth_pkg;
+      synth_pkg.name = u.unit_pkg_name;
+      synth_pkg.items = std::move(u.isolated_unit_items);
+      out.cu.packages.push_back(std::move(synth_pkg));
+    }
     for (auto& pkg : u.cu.packages) {
-      if (!u.isolated_unit_items.empty()) {
+      if (has_synth) {
         for (auto& it : pkg.items) {
           RewriteUnitScopeItem(it, u.unit_pkg_name);
         }
@@ -534,15 +272,6 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
       out.cu.packages.push_back(std::move(pkg));
     }
   }
-  // Then append each file's isolated synthetic `$unit` package.
-  for (auto& u : units) {
-    if (!u.isolated_unit_items.empty()) {
-      lang::PackageDecl synth_pkg;
-      synth_pkg.name = u.unit_pkg_name;
-      synth_pkg.items = std::move(u.isolated_unit_items);
-      out.cu.packages.push_back(std::move(synth_pkg));
-    }
-  }
   // Merge modules, interfaces, programs, checkers, and configs with per-file unit imports.
   for (auto& u : units) {
     const bool has_unit_pkg =
@@ -553,12 +282,21 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
       if (has_unit_pkg) {
         for (auto& p : mod.params) {
           RewriteUnitScopeType(p.type, u.unit_pkg_name);
+          for (auto& ud : p.unpacked_dims) {
+            RewriteUnitScopeRangeDim(ud, u.unit_pkg_name);
+          }
           if (p.default_value != nullptr) {
             RewriteUnitScopeExpr(*p.default_value, u.unit_pkg_name);
           }
         }
         for (auto& p : mod.ports) {
           RewriteUnitScopeType(p.type, u.unit_pkg_name);
+          for (auto& ud : p.unpacked_dims) {
+            RewriteUnitScopeRangeDim(ud, u.unit_pkg_name);
+          }
+          if (p.default_value != nullptr) {
+            RewriteUnitScopeExpr(*p.default_value, u.unit_pkg_name);
+          }
         }
         for (auto& it : mod.items) {
           RewriteUnitScopeItem(it, u.unit_pkg_name);

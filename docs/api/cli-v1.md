@@ -59,9 +59,11 @@ Simulation Options:
   -D <K[=V]>, +define+... Define preprocessor macro
   -G <NAME=VAL>           Override top-level parameter
   -sv_lib <path>          Load compiled DPI-C shared library (.dylib/.so)
+  -sv_root <dir>          Add search root directory for DPI-C/VPI shared libraries
+  -sv_liblist <file>      Load DPI-C library list bootstrap file
   --vpi <path>            Load compiled VPI plugin (.dylib/.so)
   --sim-only              Disable CRV & functional coverage (exit 4 on rand/covergroup)
-  --seed <N>              Deterministic PRNG seed for CRAVE CRV (default: 1)
+  --seed <N>, -seed <N>, -svseed <N|random>  Deterministic PRNG & CRV seed (default: 1)
   --solver z3|cudd        CRAVE constraint solver backend (default: z3)
   --cov-out <ucis.xml>    Write UCIS XML functional coverage database
   --upf <file.upf>        Load IEEE 1801 UPF 3.1 low-power intent (Flow A)
@@ -99,7 +101,13 @@ Simulation Options:
   --tcl-flavor <mode>     Tcl command flavor: auto|svpp|ucli|probe|do (default: auto)
   --save <ckpt>           Save deterministic simulation checkpoint at pause/end
   --restart <ckpt>        Restore simulation state from checkpoint before running
-  -timescale <u/p>        Override default simulation timescale (e.g. 1ns/1ps)
+  -timescale <u/p>        Default timescale for scopes lacking `timescale/timeunit
+  -override_timescale <u/p>  Force timescale uniformly across all scopes (e.g. 1ns/1ps)
+  -uvm, -uvm-2020, -uvm-ms  Enable built-in UVM 1.2 / 1800.2-2020 / UVM-MS package
+  -uvmhome <dir>          Use external UVM library directory
+  -l <file>, --log <file> Tee simulation output and diagnostics to <file>
+  -c, --compile           Compile and elaborate only without simulating
+  -q, --quiet             Suppress non-essential status banners
   -mfcu                   Multi-file single compilation unit (default, IEEE §3.12.1)
   -sfcu                   Single-file isolated compilation units (IEEE §3.12.1)
   +<ARG>[=<VAL>]          Forward runtime plusarg to $test$plusargs/$value$plusargs

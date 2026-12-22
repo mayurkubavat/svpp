@@ -128,9 +128,17 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
     if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
         cid != nullptr && !cid->name.empty() && cid->name[0] == '$') {
       if (cid->name == "$finish" || cid->name == "$stop" || cid->name == "$exit") {
+        ir::FinishIrStmt fin{
+            .is_stop = (cid->name == "$stop"),
+            .is_exit = (cid->name == "$exit"),
+            .diag_level = nullptr,
+        };
+        if (!fin.is_exit && !call->args.empty() && call->args[0] != nullptr) {
+          SVPP_ASSIGN_OR_RETURN(fin.diag_level,
+                                LowerExpr(*call->args[0], sidx, fb, nullptr, pkg_ctx));
+        }
         return std::make_unique<ir::IrStmt>(ir::IrStmt{
-            .node = ir::FinishIrStmt{.is_stop = (cid->name == "$stop"),
-                                     .is_exit = (cid->name == "$exit")},
+            .node = std::move(fin),
             .loc = expr.loc,
         });
       }

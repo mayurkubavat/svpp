@@ -517,6 +517,11 @@ class SimController {
   /// @return Formatted description string, or an error if @p path does not exist or is protected.
   [[nodiscard]] Result<std::string> DescribeObject(std::string_view path) const;
 
+  /// @brief Finalizes the simulation session by running SV `final` blocks, UPF post-stop hooks,
+  ///        and flushing SV file/VCD buffers via `Kernel::FinishSession()`.
+  /// @return Newly emitted stdout text from `final` blocks, or an error status.
+  [[nodiscard]] Result<std::string> Finish();
+
   /// @brief Returns the latest captured `$display`/`$write` delta since the last drain.
   /// @param res `RunResult` containing cumulative `stdout_text`.
   /// @return Newly emitted stdout substring since previous call.

@@ -128,7 +128,7 @@ int HandleEvidenceSubcommand(std::string_view subcmd, int argc, char** argv) {
       fmt::print(stderr, "error: unknown option '{}' for 'sv++ {}'\n", arg, subcmd);
       return static_cast<int>(svpp::ExitCode::kUsage);
     } else {
-      in.files.emplace_back(arg);
+      in.files.push_back(ResolveCliPath(in.cli_cwd, arg));
     }
   }
 
@@ -278,7 +278,7 @@ int HandleDiagnoseSubcommand(int argc, char** argv) {
       fmt::print(stderr, "error: unknown option '{}' for 'sv++ diagnose'\n", arg);
       return static_cast<int>(svpp::ExitCode::kUsage);
     } else {
-      in.files.emplace_back(arg);
+      in.files.push_back(ResolveCliPath(in.cli_cwd, arg));
     }
   }
 

@@ -12,6 +12,7 @@
 
 #include "separate_compile_internal.hpp"
 #include "svpp/frontend/separate_compile.hpp"
+#include "timescale_unit.hpp"
 
 namespace svpp::frontend {
 
@@ -573,14 +574,18 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
     emit_resolved(ru);
   }
 
-  // Compile and elaborate the resolved cross-library unit closure.
-  std::string combined;
-  for (const auto& se : snap.resolved_sources) {
-    combined += se.content;
-    combined += '\n';
+  // Compile and elaborate the resolved cross-library unit closure as distinct virtual files
+  // so per-file `__FILE__`/`__LINE__` and `-sfcu` isolation remain intact.
+  std::vector<std::pair<std::string, std::string>> virtual_files;
+  virtual_files.reserve(snap.resolved_sources.size());
+  for (size_t i = 0; i < snap.resolved_sources.size(); ++i) {
+    const auto& se = snap.resolved_sources[i];
+    std::string vpath =
+        se.virtual_path.empty() ? fmt::format("{}_{}.sv", snap.top_module, i) : se.virtual_path;
+    virtual_files.emplace_back(std::move(vpath), se.content);
   }
-  CompileResult comp = CompileStringWithDiagnostics(snap.top_module + ".sv", std::move(combined),
-                                                    snap.effective_compile_opts);
+  CompileResult comp =
+      detail::CompileVirtualFilesWithDiagnostics(virtual_files, snap.effective_compile_opts);
   if (!comp.design.has_value() || comp.diagnostics.HasErrors()) {
     return std::unexpected(comp.diagnostics.FirstError());
   }

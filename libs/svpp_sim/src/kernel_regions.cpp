@@ -428,7 +428,42 @@ void Kernel::ScheduleNextSimTime(ExternalCallback cb) {
 }
 
 void Kernel::RequestFinish() {
+  impl_->stopped_by_sv_stop = false;
   impl_->stop_requested = true;
+}
+
+Status Kernel::FinishSession() {
+  SVPP_RETURN_IF_ERROR(impl_->EnsureInitialized());
+  impl_->stopped_by_sv_stop = false;
+  impl_->stop_requested = true;
+  impl_->finished = true;
+  return impl_->RunFinalBlocksIfNeeded();
+}
+
+void Kernel::SyncRunResultSummary(RunResult& out) const {
+  out.end_time = now_;
+  out.delta_count = impl_->delta_count;
+  out.stopped_externally = impl_->stopped_externally;
+  out.stdout_text = impl_->stdout_buf;
+  out.assertions_passed = impl_->assertions_passed;
+  out.assertions_failed = impl_->assertions_failed;
+  out.assertions_vacuous = impl_->assertions_vacuous;
+  out.assertions_covered = impl_->assertions_covered;
+  out.assertions_disabled = impl_->assertions_disabled;
+  out.assertions_killed = impl_->assertions_killed;
+  out.error_count = impl_->error_count;
+  out.fatal_count = impl_->fatal_count;
+  out.xprop_merges = impl_->xprop_merges;
+  out.xprop_2state_losses = impl_->xprop_2state_losses;
+  out.assertion_events = impl_->assertion_events;
+  out.assertion_stats = impl_->assertion_stats;
+  out.illegal_bin_hits = impl_->illegal_bin_hits;
+  out.power_events = impl_->power_events;
+  out.pst_transitions = impl_->pst_transitions;
+}
+
+std::string_view Kernel::StdoutText() const noexcept {
+  return impl_->stdout_buf;
 }
 
 Status Kernel::ExternalDeposit(SignalId sig, const Logic4& val) {

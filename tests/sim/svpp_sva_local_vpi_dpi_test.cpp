@@ -19,6 +19,7 @@
 #include <string_view>
 #include <vector>
 
+#include "svpp/base/fs_util.hpp"
 #include "svpp/dpi/dpi.hpp"
 #include "svpp/frontend/lower.hpp"
 #include "svpp/sim/kernel.hpp"
@@ -863,6 +864,95 @@ endmodule
   auto st = kernel.Run();
   ASSERT_TRUE(st.has_value()) << st.error().Format();
   EXPECT_EQ(ReadU64(design, kernel, "top.ok_cnt"), 80u);
+}
+
+TEST(SvppSvaLocalVpiDpiTest, DpiAndVpiExtensionlessLibPrefixAndSvRootResolution) {
+  const std::filesystem::path src_lib(SVPP_DPI_FIBER_ABI_LIB_PATH);
+  ASSERT_TRUE(std::filesystem::exists(src_lib));
+  const std::string ext = src_lib.extension().string();
+
+  std::error_code ec;
+  const auto sv_root = std::filesystem::temp_directory_path(ec) / "svpp_l7_svroot_test_dir";
+  std::filesystem::remove_all(sv_root, ec);
+  ASSERT_TRUE(std::filesystem::create_directories(sv_root, ec));
+
+  const auto lib_prefixed = sv_root / ("libcustomdpi" + ext);
+  const auto plain_named = sv_root / ("plaindpi" + ext);
+  ASSERT_TRUE(std::filesystem::copy_file(src_lib, lib_prefixed,
+                                         std::filesystem::copy_options::overwrite_existing, ec));
+  ASSERT_TRUE(std::filesystem::copy_file(src_lib, plain_named,
+                                         std::filesystem::copy_options::overwrite_existing, ec));
+
+  // 1. Extensionless + missing `lib` prefix resolved via `-sv_root` (`DpiLibrary::Open`).
+  const std::vector<std::filesystem::path> roots = {sv_root};
+  auto opened = svpp::dpi::DpiLibrary::Open("customdpi", roots);
+  ASSERT_TRUE(opened.has_value()) << opened.error().Format();
+  EXPECT_TRUE(opened->IsOpen());
+
+  // 2. `DpiRuntime::AddSearchRoot` + extensionless relative `LoadLibrary("plaindpi")`.
+  constexpr const char* kSrc = R"sv(
+    module top;
+      import "DPI-C" function int c_sum_ten_ints(
+          input int a0, input int a1, input int a2, input int a3, input int a4,
+          input int a5, input int a6, input int a7, input int a8, input int a9);
+      int out_v = 0;
+      initial begin
+        out_v = c_sum_ten_ints(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+        $finish;
+      end
+    endmodule
+  )sv";
+  auto cr = svpp::frontend::CompileStringWithDiagnostics("dpi_svroot.sv", kSrc);
+  ASSERT_TRUE(cr.Ok() && cr.design.has_value()) << FormatDiags(cr);
+  svpp::sim::Kernel kernel(*cr.design);
+  svpp::dpi::DpiRuntime dpi;
+  dpi.AddSearchRoot(sv_root);
+  auto l1 = dpi.LoadLibrary("customdpi");
+  ASSERT_TRUE(l1.has_value()) << l1.error().Format();
+  auto l2 = dpi.LoadLibrary("plaindpi");
+  ASSERT_TRUE(l2.has_value()) << l2.error().Format();
+  dpi.Attach(*cr.design, kernel);
+  auto run_st = kernel.Run();
+  ASSERT_TRUE(run_st.has_value()) << run_st.error().Format();
+  EXPECT_EQ(ReadU64(*cr.design, kernel, "top.out_v"), 385u);
+
+  // 3. `VpiSession::AddSearchRoot` + extensionless & `<lib>:<entry>` probing under `-sv_root`.
+  //    Since `libcustomdpi` is a DPI library (not a VPI plugin), successful dlopen reaches the
+  //    `ErrorCode::kRuntime` missing-symbol check instead of `ErrorCode::kIo` file-not-found!
+  svpp::vpi::VpiSession vpi(*cr.design, kernel);
+  vpi.AddSearchRoot(sv_root);
+  auto v1 = vpi.LoadPlugin("customdpi");
+  ASSERT_FALSE(v1.has_value());
+  EXPECT_EQ(v1.error().code, svpp::ErrorCode::kRuntime) << v1.error().Format();
+
+  auto v2 = vpi.LoadPlugin("plaindpi:missing_vpi_entry");
+  ASSERT_FALSE(v2.has_value());
+  EXPECT_EQ(v2.error().code, svpp::ErrorCode::kRuntime) << v2.error().Format();
+  EXPECT_NE(v2.error().message.find("missing_vpi_entry"), std::string::npos) << v2.error().Format();
+
+  // 4. Extensionless stems containing dots (`libdpi.v2`, `dpi.v2`) must still probe platform
+  //    shared-library suffixes rather than treating `.v2` as a shared-library extension.
+  const auto dotted_cands = svpp::base::CollectSharedLibCandidates("libdpi.v2", roots);
+  bool found_dotted_ext = false;
+  for (const auto& c : dotted_cands) {
+    if (c == (sv_root / ("libdpi.v2" + ext))) {
+      found_dotted_ext = true;
+      break;
+    }
+  }
+  EXPECT_TRUE(found_dotted_ext);
+
+  const auto dotted_lib = sv_root / ("libdpi.v2" + ext);
+  ASSERT_TRUE(std::filesystem::copy_file(src_lib, dotted_lib,
+                                         std::filesystem::copy_options::overwrite_existing, ec));
+  auto opened_dotted = svpp::dpi::DpiLibrary::Open("libdpi.v2", roots);
+  ASSERT_TRUE(opened_dotted.has_value()) << opened_dotted.error().Format();
+  EXPECT_TRUE(opened_dotted->IsOpen());
+  auto opened_dotted_noprefix = svpp::dpi::DpiLibrary::Open("dpi.v2", roots);
+  ASSERT_TRUE(opened_dotted_noprefix.has_value()) << opened_dotted_noprefix.error().Format();
+  EXPECT_TRUE(opened_dotted_noprefix->IsOpen());
+
+  std::filesystem::remove_all(sv_root, ec);
 }
 
 }  // namespace

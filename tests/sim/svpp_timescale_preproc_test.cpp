@@ -766,4 +766,164 @@ TEST(TimescalePreprocTest, MacroPasteStringifyBoundaryOverflowDiag) {
   EXPECT_FALSE(bad_rec.Ok());
 }
 
+TEST(TimescalePreprocTest, TimescaleDefaultVsUnconditionalOverride) {
+  ScopedTempDir tmp("ts_default_vs_override");
+  const auto fa = tmp.WriteFile("mod_a.sv", R"sv(
+    `timescale 1ns/1ps
+    module mod_a;
+      initial begin
+        #1;
+        $display("A_T=%0t", $realtime);
+      end
+    endmodule
+  )sv");
+  const auto fb = tmp.WriteFile("mod_b.sv", R"sv(
+    module top;
+      mod_a u_a();
+      initial begin
+        #1;
+        $display("B_T=%0t", $realtime);
+        #2;
+        $finish;
+      end
+    endmodule
+  )sv");
+
+  // 1. Default timescale (`timescale_override = 10ns/10ns`): mod_a retains explicit 1ns/1ps while
+  //    top (no directive) receives 10ns/10ns, and global precision is 1ps (-12).
+  svpp::frontend::CompileOptions def_opts;
+  def_opts.cu_mode = svpp::frontend::CompilationUnitMode::kSfcu;
+  def_opts.timescale_override = svpp::ir::TimescaleInfo{.unit_exp = -8, .precision_exp = -8};
+  auto def_comp = svpp::frontend::CompileFilesWithDiagnostics({fa, fb}, def_opts);
+  ASSERT_TRUE(def_comp.Ok() && def_comp.design.has_value());
+  EXPECT_EQ(def_comp.design->timescale.precision_exp, -12);
+  bool saw_top = false;
+  bool saw_a = false;
+  for (const auto& sc : def_comp.design->scopes) {
+    if (sc.full_path == "top") {
+      saw_top = true;
+      EXPECT_EQ(sc.timescale.unit_exp, -8);
+      EXPECT_EQ(sc.timescale.precision_exp, -8);
+    } else if (sc.full_path == "top.u_a") {
+      saw_a = true;
+      EXPECT_EQ(sc.timescale.unit_exp, -9);
+      EXPECT_EQ(sc.timescale.precision_exp, -12);
+    }
+  }
+  EXPECT_TRUE(saw_top);
+  EXPECT_TRUE(saw_a);
+
+  // 2. Unconditional override (`override_timescale = 100ns/10ns`): overrides BOTH mod_a and top
+  //    uniformly and computes design.timescale directly from it.
+  svpp::frontend::CompileOptions ov_opts;
+  ov_opts.cu_mode = svpp::frontend::CompilationUnitMode::kSfcu;
+  ov_opts.override_timescale = svpp::ir::TimescaleInfo{.unit_exp = -7, .precision_exp = -8};
+  auto ov_comp = svpp::frontend::CompileFilesWithDiagnostics({fa, fb}, ov_opts);
+  ASSERT_TRUE(ov_comp.Ok() && ov_comp.design.has_value());
+  EXPECT_EQ(ov_comp.design->timescale.unit_exp, -7);
+  EXPECT_EQ(ov_comp.design->timescale.precision_exp, -8);
+  for (const auto& sc : ov_comp.design->scopes) {
+    EXPECT_EQ(sc.timescale.unit_exp, -7) << sc.full_path;
+    EXPECT_EQ(sc.timescale.precision_exp, -8) << sc.full_path;
+  }
+}
+
+TEST(TimescalePreprocTest, SfcuUnitPackageOrderAndExhaustiveUnitRewriter) {
+  ScopedTempDir tmp("sfcu_unit_pkg_rewrite");
+  // File 0: `$unit` items referenced by a user package declared in the SAME file.
+  const auto f0 = tmp.WriteFile("u0_pkg.sv", R"sv(
+    localparam int UNIT_K = 11;
+    typedef logic [7:0] u_byte_t;
+    package p_from_unit;
+      localparam int PKG_VAL = $unit::UNIT_K + 1;
+      function automatic u_byte_t bump(u_byte_t x);
+        return x + u_byte_t'($unit::UNIT_K);
+      endfunction
+    endpackage
+  )sv");
+  // File 1: its own isolated `$unit` with the same symbol names, referenced across
+  // ModuleInstDecl params/ports, generate if/for/case, class, covergroup, case, foreach, assert.
+  const auto f1 = tmp.WriteFile("u1_top.sv", R"sv(
+    localparam int UNIT_K = 29;
+    localparam int GAIN = 3;
+
+    module sub #(parameter int P = 0) (input int din, output int dout);
+      assign dout = P + din;
+    endmodule
+
+    module top;
+      import p_from_unit::*;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      int inst_out;
+      int gen_out;
+      int case_out = 0;
+      int fe_sum = 0;
+      int arr[2];
+
+      class unit_box;
+        int val;
+        function new();
+          val = $unit::UNIT_K;
+        endfunction
+      endclass
+
+      covergroup unit_cg;
+        cp: coverpoint inst_out {
+          bins target = {$unit::UNIT_K + $unit::GAIN};
+        }
+      endgroup
+
+      if ($unit::UNIT_K == 29) begin : g_if
+        sub #(.P($unit::UNIT_K)) u_s(.din($unit::GAIN), .dout(inst_out));
+      end
+
+      case ($unit::GAIN)
+        3: begin : g_case
+          for (genvar gi = 0; gi < 1; gi = gi + 1) begin : g_for
+            sub #(.P($unit::UNIT_K + gi)) u_g(.din($unit::GAIN + 1), .dout(gen_out));
+          end
+        end
+        default: begin : g_def
+          assign gen_out = -1;
+        end
+      endcase
+
+      assert property (@(posedge clk) inst_out == ($unit::UNIT_K + $unit::GAIN));
+
+      initial begin
+        automatic unit_box b = new();
+        arr[0] = 1;
+        arr[1] = 2;
+        #1;
+        case (inst_out)
+          $unit::UNIT_K + $unit::GAIN: case_out = $unit::UNIT_K;
+          default: case_out = -1;
+        endcase
+        foreach (arr[idx]) begin
+          fe_sum = fe_sum + arr[idx] + $unit::GAIN;
+        end
+        assert (b.val == $unit::UNIT_K);
+        #6;
+        $display("SFCU pkg=%0d bump=%0d inst=%0d gen=%0d cls=%0d case=%0d fe=%0d",
+                 PKG_VAL, bump(8'd5), inst_out, gen_out, b.val, case_out, fe_sum);
+        $finish;
+      end
+    endmodule
+  )sv");
+
+  svpp::frontend::CompileOptions opts;
+  opts.cu_mode = svpp::frontend::CompilationUnitMode::kSfcu;
+  opts.features.enable_coverage = true;
+  auto comp = svpp::frontend::CompileFilesWithDiagnostics({f0, f1}, opts);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << comp.diagnostics.FirstError().Format();
+  EXPECT_EQ(comp.design->covergroups.size(), 1u);
+  svpp::sim::Kernel kernel(*comp.design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->assertions_failed, 0u);
+  EXPECT_EQ(res->stdout_text, "SFCU pkg=12 bump=16 inst=32 gen=33 cls=29 case=29 fe=9\n");
+}
+
 }  // namespace

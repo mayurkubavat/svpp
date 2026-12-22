@@ -408,4 +408,225 @@ endmodule
   EXPECT_EQ(kernel.State().ReadEffective(*s2)->ToU64(), 35u);
 }
 
+TEST(SvppDebugForceTest, StopBatchVsInteractiveAndFinishDiagLevels) {
+  // 1. Batch Kernel::Run() on `$stop` returns `StopReason::kStopped` (NOT `kFinished`).
+  {
+    auto design = frontend::CompileString(
+        "stop_batch.sv",
+        "module top; initial begin $display(\"HIT_STOP\"); $stop; $display(\"UNREACHED\"); end "
+        "endmodule\n");
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    Kernel kernel(*design);
+    auto r = kernel.Run();
+    ASSERT_TRUE(r.has_value()) << r.error().Format();
+    EXPECT_EQ(r->stop_event.reason, StopReason::kStopped);
+    EXPECT_FALSE(r->finished_by_system_task);
+    EXPECT_EQ(r->stdout_text, "HIT_STOP\n");
+  }
+
+  // 2. Interactive `RunUntil` pauses on `$stop` with `StopReason::kDebugStop` and resumes cleanly.
+  {
+    auto design = frontend::CompileString("stop_interactive.sv",
+                                          "module top; initial begin $display(\"BEFORE\"); $stop; "
+                                          "$display(\"AFTER\"); $finish(0); end endmodule\n");
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    Kernel kernel(*design);
+    auto r1 = kernel.RunUntil(100);
+    ASSERT_TRUE(r1.has_value()) << r1.error().Format();
+    EXPECT_EQ(r1->stop_event.reason, StopReason::kDebugStop);
+    EXPECT_FALSE(kernel.IsFinished());
+    EXPECT_EQ(r1->stdout_text, "BEFORE\n");
+
+    auto r2 = kernel.RunUntil(100);
+    ASSERT_TRUE(r2.has_value()) << r2.error().Format();
+    EXPECT_EQ(r2->stop_event.reason, StopReason::kFinished);
+    EXPECT_TRUE(r2->finished_by_system_task);
+    EXPECT_EQ(r2->stdout_text, "BEFORE\nAFTER\n");
+  }
+
+  // 3. `$finish(1)` prints time/location and `$finish(2)` includes delta stats.
+  {
+    auto d1 = frontend::CompileString("fin1.sv", "module top; initial #5 $finish(1); endmodule\n");
+    ASSERT_TRUE(d1.has_value());
+    auto r1 = Kernel(*d1).Run();
+    ASSERT_TRUE(r1.has_value());
+    EXPECT_EQ(r1->stop_event.reason, StopReason::kFinished);
+    EXPECT_NE(r1->stdout_text.find("$finish called at time 5"), std::string::npos)
+        << r1->stdout_text;
+
+    auto d2 = frontend::CompileString("fin2.sv", "module top; initial #7 $finish(2); endmodule\n");
+    ASSERT_TRUE(d2.has_value());
+    auto r2 = Kernel(*d2).Run();
+    ASSERT_TRUE(r2.has_value());
+    EXPECT_NE(r2->stdout_text.find("deltas="), std::string::npos) << r2->stdout_text;
+  }
+}
+
+TEST(SvppDebugForceTest, ValuePlusargsContinuesRejectsGarbageAndUvmDpiVersionArgv) {
+  // 1. Continues past parse mismatches and rejects trailing garbage unless literal suffix matches.
+  const std::vector<std::string> plusargs = {
+      "N=bad", "N=42abc", "N=77", "U=-5", "U=12z",  "U=99",   "H=deadg",  "H=cafe",
+      "B=102", "B=1011",  "O=78", "O=75", "F=1.5x", "F=2.25", "DUR=42ms",
+  };
+  const auto nd = MatchValuePlusarg(plusargs, "N=%d", 32, true);
+  ASSERT_TRUE(nd.has_value());
+  EXPECT_EQ(nd->bits.ToU64(), 77u);
+
+  const auto nu = MatchValuePlusarg(plusargs, "U=%u", 32, false);
+  ASSERT_TRUE(nu.has_value());
+  EXPECT_EQ(nu->bits.ToU64(), 99u);
+
+  const auto nh = MatchValuePlusarg(plusargs, "H=%h", 32, false);
+  ASSERT_TRUE(nh.has_value());
+  EXPECT_EQ(nh->bits.ToU64(), 0xcafeu);
+
+  const auto nb = MatchValuePlusarg(plusargs, "B=%b", 8, false);
+  ASSERT_TRUE(nb.has_value());
+  EXPECT_EQ(nb->bits.ToU64(), 0b1011u);
+
+  const auto no = MatchValuePlusarg(plusargs, "O=%o", 8, false);
+  ASSERT_TRUE(no.has_value());
+  EXPECT_EQ(no->bits.ToU64(), 075u);
+
+  const auto nf = MatchValuePlusarg(plusargs, "F=%f", 64, false);
+  ASSERT_TRUE(nf.has_value());
+  EXPECT_NEAR(nf->real_val, 2.25, 1e-9);
+
+  // Rejects trailing garbage when no valid fallback exists.
+  EXPECT_FALSE(MatchValuePlusarg({"BAD=42abc"}, "BAD=%d", 32, true).has_value());
+  EXPECT_FALSE(MatchValuePlusarg({"BAD=deadbeef!"}, "BAD=%h", 32, false).has_value());
+  EXPECT_FALSE(MatchValuePlusarg({"BAD=3.14rad"}, "BAD=%f", 64, false).has_value());
+
+  // Accepts literal suffix in format string (`DUR=%dms`).
+  const auto dur = MatchValuePlusarg(plusargs, "DUR=%dms", 32, true);
+  ASSERT_TRUE(dur.has_value());
+  EXPECT_EQ(dur->bits.ToU64(), 42u);
+
+  // 2. UVM DPI tool version ("1.13.1") and `raw_argv` vs `plusargs` fallback.
+  constexpr const char* kUvmDpiSv = R"sv(
+    module top;
+      import "DPI-C" function string uvm_dpi_get_tool_version_c();
+      import "DPI-C" function string uvm_dpi_get_next_arg_c(int init);
+      initial begin
+        automatic string ver = uvm_dpi_get_tool_version_c();
+        automatic string a0 = uvm_dpi_get_next_arg_c(1);
+        automatic string a1 = uvm_dpi_get_next_arg_c(0);
+        automatic string a2 = uvm_dpi_get_next_arg_c(0);
+        $display("VER=%s A0=%s A1=%s A2=%s", ver, a0, a1, a2);
+        $finish;
+      end
+    endmodule
+  )sv";
+  auto design = frontend::CompileString("uvm_dpi_args.sv", kUvmDpiSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  RunOptions opts_raw;
+  opts_raw.raw_argv = {"sv++", "-top", "+UVM_TESTNAME=smoke"};
+  auto r_raw = Kernel(*design, opts_raw).Run();
+  ASSERT_TRUE(r_raw.has_value()) << r_raw.error().Format();
+  EXPECT_EQ(r_raw->stdout_text, "VER=1.13.1 A0=sv++ A1=-top A2=+UVM_TESTNAME=smoke\n");
+
+  RunOptions opts_fb;
+  opts_fb.plusargs = {"UVM_TESTNAME=fallback"};
+  auto r_fb = Kernel(*design, opts_fb).Run();
+  ASSERT_TRUE(r_fb.has_value()) << r_fb.error().Format();
+  EXPECT_EQ(r_fb->stdout_text, "VER=1.13.1 A0=sv++ A1=+UVM_TESTNAME=fallback A2=\n");
+}
+
+TEST(SvppDebugForceTest, ClassTaskDynamicEventIffUsesWaiterThisContext) {
+  constexpr const char* kSv = R"sv(
+    interface bus_if(input logic clk);
+      logic rst_n;
+      logic [7:0] data;
+    endinterface
+
+    class driver_c;
+      virtual bus_if vif;
+      bit gate_en;
+
+      function new(virtual bus_if v);
+        this.vif = v;
+        this.gate_en = 1'b1;
+      endfunction
+
+      task run_wait();
+        @(posedge vif.clk iff vif.rst_n);
+        $display("WOKE_RST t=%0t data=%0d", $time, vif.data);
+        @(posedge vif.clk iff (this.gate_en && vif.data == 8'd7));
+        $display("WOKE_GATE t=%0t data=%0d", $time, vif.data);
+      endtask
+    endclass
+
+    module top;
+      logic clk = 1'b0;
+      always #5 clk = ~clk;
+      bus_if u_if(clk);
+
+      initial begin
+        u_if.rst_n = 1'b0;
+        u_if.data = 8'd1;
+        #12;
+        u_if.rst_n = 1'b1;
+        u_if.data = 8'd3;
+        #10;
+        u_if.data = 8'd7;
+        #20;
+        $finish;
+      end
+
+      initial begin
+        automatic driver_c drv = new(u_if);
+        drv.run_wait();
+      end
+    endmodule
+  )sv";
+  auto design = frontend::CompileString("class_iff_wait.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto r = Kernel(*design).Run();
+  ASSERT_TRUE(r.has_value()) << r.error().Format();
+  EXPECT_EQ(r->stdout_text, "WOKE_RST t=15 data=3\nWOKE_GATE t=25 data=7\n");
+}
+
+TEST(SvppDebugForceTest, EventIffSupportsRefArgAndForkReallocInIffFunction) {
+  constexpr const char* kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      logic en = 1'b0;
+      int spawned = 0;
+      always #5 clk = ~clk;
+
+      function automatic bit spawn_and_check();
+        for (int i = 0; i < 8; i = i + 1) begin
+          fork
+            spawned = spawned + 1;
+          join_none
+        end
+        return 1'b1;
+      endfunction
+
+      task automatic wait_on_ref(ref logic flag);
+        automatic bit local_ok = 1'b1;
+        @(posedge clk iff (spawn_and_check() && local_ok && flag));
+        $display("WOKE_REF t=%0t flag=%0b", $time, flag);
+      endtask
+
+      initial begin
+        #12 en = 1'b1;
+        #20 $finish;
+      end
+
+      initial begin
+        wait_on_ref(en);
+      end
+    endmodule
+  )sv";
+  auto design = frontend::CompileString("iff_ref_fork.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto r = Kernel(*design).Run();
+  ASSERT_TRUE(r.has_value()) << r.error().Format();
+  EXPECT_EQ(r->stdout_text, "WOKE_REF t=15 flag=1\n");
+}
+
 }  // namespace

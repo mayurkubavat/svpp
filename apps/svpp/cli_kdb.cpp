@@ -15,6 +15,8 @@
 #include <string_view>
 #include <vector>
 
+#include "cli_compat.hpp"
+#include "cli_cov_uvm.hpp"
 #include "cli_internal.hpp"
 #include "sv/base/diagnostic.hpp"
 #include "sv/ir_power/upf.hpp"
@@ -48,6 +50,7 @@ std::string ReadAllText(const std::filesystem::path& p, bool& ok) {
 
 int HandleKdbDumpSubcommand(int argc, char** argv) {
   ParsedInputs in;
+  CovUvmCliOptions cov_uvm_opts;
   std::optional<uint64_t> max_time;
   std::optional<std::filesystem::path> out_kdb;
   std::optional<std::filesystem::path> bundle_dir;
@@ -60,7 +63,7 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
         fmt::print(stderr, "sv++ kdb-dump: missing argument for option '-o'\n");
         return static_cast<int>(svpp::ExitCode::kUsage);
       }
-      out_kdb = argv[++i];
+      out_kdb = ResolveCliPath(in.cli_cwd, argv[++i]);
       continue;
     }
     if (arg == "--bundle") {
@@ -68,7 +71,7 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
         fmt::print(stderr, "sv++ kdb-dump: missing argument for option '--bundle'\n");
         return static_cast<int>(svpp::ExitCode::kUsage);
       }
-      bundle_dir = argv[++i];
+      bundle_dir = ResolveCliPath(in.cli_cwd, argv[++i]);
       continue;
     }
     if (arg == "--json") {
@@ -78,8 +81,16 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
     if (arg == "-h" || arg == "--help") {
       fmt::print(
           "Usage: sv++ kdb-dump <file.sv>... [-o out.svkdb] [--top M] [--upf file.upf] "
-          "[--bundle dir] [--json]\n");
+          "[-uvm] [--bundle dir] [--json]\n");
       return 0;
+    }
+    svpp::Status cov_st = svpp::OkStatus();
+    if (TryConsumeCovUvmOption(argc, argv, i, cov_uvm_opts, cov_st)) {
+      if (!cov_st.has_value()) {
+        fmt::print(stderr, "sv++ kdb-dump: {}\n", cov_st.error().Format());
+        return static_cast<int>(cov_st.error().CliExitCode());
+      }
+      continue;
     }
     svpp::Status st = svpp::OkStatus();
     if (TryConsumeCommonOption(argc, argv, i, in, max_time, st)) {
@@ -93,12 +104,24 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
       fmt::print(stderr, "sv++ kdb-dump: unknown option '{}'\n", arg);
       return static_cast<int>(svpp::ExitCode::kUsage);
     }
-    in.files.emplace_back(argv[i]);
+    in.files.push_back(ResolveCliPath(in.cli_cwd, arg));
   }
 
   if (in.files.empty()) {
     fmt::print(stderr, "sv++ kdb-dump: missing input SystemVerilog file(s)\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
+  }
+  if (out_kdb.has_value()) {
+    out_kdb = ResolveCliPath(in.cli_cwd, out_kdb->string());
+  }
+  if (bundle_dir.has_value()) {
+    bundle_dir = ResolveCliPath(in.cli_cwd, bundle_dir->string());
+  }
+  SyncParsedInputsToCovUvm(in, cov_uvm_opts);
+  if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files);
+      !ust.has_value()) {
+    fmt::print(stderr, "sv++ kdb-dump: {}\n", ust.error().Format());
+    return static_cast<int>(ust.error().CliExitCode());
   }
 
   sv::syntax::SourceManager sources;
@@ -223,7 +246,8 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
 }
 
 int HandleReplayCexSubcommand(int argc, char** argv) {
-  std::vector<std::filesystem::path> dut_files;
+  ParsedInputs in;
+  std::optional<uint64_t> max_time;
   std::optional<std::filesystem::path> kdb_path;
   std::optional<std::filesystem::path> witness_path;
   std::optional<std::filesystem::path> vcd_path;
@@ -243,22 +267,22 @@ int HandleReplayCexSubcommand(int argc, char** argv) {
       if (!need_val()) {
         return static_cast<int>(svpp::ExitCode::kUsage);
       }
-      kdb_path = argv[++i];
+      kdb_path = ResolveCliPath(in.cli_cwd, argv[++i]);
     } else if (arg == "--witness") {
       if (!need_val()) {
         return static_cast<int>(svpp::ExitCode::kUsage);
       }
-      witness_path = argv[++i];
+      witness_path = ResolveCliPath(in.cli_cwd, argv[++i]);
     } else if (arg == "--vcd") {
       if (!need_val()) {
         return static_cast<int>(svpp::ExitCode::kUsage);
       }
-      vcd_path = argv[++i];
+      vcd_path = ResolveCliPath(in.cli_cwd, argv[++i]);
     } else if (arg == "--emit-tb") {
       if (!need_val()) {
         return static_cast<int>(svpp::ExitCode::kUsage);
       }
-      emit_tb_path = argv[++i];
+      emit_tb_path = ResolveCliPath(in.cli_cwd, argv[++i]);
     } else if (arg == "--json") {
       json_mode = true;
     } else if (arg == "-h" || arg == "--help") {
@@ -266,19 +290,36 @@ int HandleReplayCexSubcommand(int argc, char** argv) {
           "Usage: sv++ replay-cex <dut.sv>... --kdb <design.svkdb> --witness <cex.btor2> "
           "[--vcd out.vcd] [--emit-tb tb.sv] [--json]\n");
       return 0;
-    } else if (!arg.empty() && arg[0] == '-') {
-      fmt::print(stderr, "sv++ replay-cex: unknown option '{}'\n", arg);
-      return static_cast<int>(svpp::ExitCode::kUsage);
     } else {
-      dut_files.emplace_back(argv[i]);
+      svpp::Status st = svpp::OkStatus();
+      if (TryConsumeCommonOption(argc, argv, i, in, max_time, st)) {
+        if (!st.has_value()) {
+          fmt::print(stderr, "sv++ replay-cex: {}\n", st.error().Format());
+          return static_cast<int>(st.error().CliExitCode());
+        }
+        continue;
+      }
+      if (!arg.empty() && arg[0] == '-') {
+        fmt::print(stderr, "sv++ replay-cex: unknown option '{}'\n", arg);
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      in.files.push_back(ResolveCliPath(in.cli_cwd, arg));
     }
   }
 
-  if (dut_files.empty() || !kdb_path.has_value() || !witness_path.has_value()) {
+  if (in.files.empty() || !kdb_path.has_value() || !witness_path.has_value()) {
     fmt::print(stderr,
                "sv++ replay-cex: requires <dut.sv>..., --kdb <design.svkdb>, and --witness "
                "<cex.btor2>\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
+  }
+  kdb_path = ResolveCliPath(in.cli_cwd, kdb_path->string());
+  witness_path = ResolveCliPath(in.cli_cwd, witness_path->string());
+  if (vcd_path.has_value()) {
+    vcd_path = ResolveCliPath(in.cli_cwd, vcd_path->string());
+  }
+  if (emit_tb_path.has_value()) {
+    emit_tb_path = ResolveCliPath(in.cli_cwd, emit_tb_path->string());
   }
 
   auto snap = sv::kdb::LoadKdbFile(*kdb_path);
@@ -332,10 +373,10 @@ int HandleReplayCexSubcommand(int argc, char** argv) {
     ofs.write(tb_sv->data(), static_cast<std::streamsize>(tb_sv->size()));
   }
 
-  std::vector<std::filesystem::path> sim_files = dut_files;
+  std::vector<std::filesystem::path> sim_files = in.files;
   sim_files.push_back(tb_file);
 
-  svpp::frontend::CompileOptions copts;
+  svpp::frontend::CompileOptions copts = in.comp_opts;
   copts.top_module = fmt::format("tb_replay_{}", snap->netlist.top_name);
   auto design = svpp::frontend::CompileFiles(sim_files, copts);
   if (cleanup_tb) {
@@ -350,7 +391,15 @@ int HandleReplayCexSubcommand(int argc, char** argv) {
   // Declare WaveDb and recorder BEFORE kernel so kernel is destroyed first.
   svpp::wavedb::WaveDb wavedb;
   std::unique_ptr<svpp::wavedb::WaveDbRecorder> rec;
-  svpp::sim::Kernel kernel(*design);
+  svpp::sim::RunOptions ropts;
+  ropts.max_time = max_time;
+  ropts.plusargs = in.plusargs;
+  ropts.xprop = in.xprop;
+  if (in.cli_cwd.has_value()) {
+    ropts.work_dir = *in.cli_cwd;
+  }
+  ApplyRuntimeLimits(in.limits, ropts);
+  svpp::sim::Kernel kernel(*design, ropts);
   if (vcd_path.has_value()) {
     rec = std::make_unique<svpp::wavedb::WaveDbRecorder>(wavedb, *design);
     rec->CaptureInitial(kernel.State());

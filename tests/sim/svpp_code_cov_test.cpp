@@ -421,6 +421,22 @@ endmodule
   ASSERT_TRUE(parsed.has_value()) << parsed.error().Format();
   ASSERT_EQ(parsed->covergroups.size(), 1u);
   EXPECT_NEAR(parsed->covergroups[0].inst_coverage_pct, 200.0 / 3.0, 0.2);
+
+  // Verify nested parent directories are created automatically for UCIS outputs (L9).
+  std::error_code ec;
+  const auto nested_root = std::filesystem::temp_directory_path(ec) / "svpp_l9_cov_nested";
+  std::filesystem::remove_all(nested_root, ec);
+  const auto nested_code_xml = nested_root / "code" / "deep" / "code.xml";
+  const auto nested_func_xml = nested_root / "func" / "deep" / "func.xml";
+  const auto nested_uni_xml = nested_root / "uni" / "deep" / "uni.xml";
+  ASSERT_TRUE(svpp::sim::WriteCodeCoverageUcisXml(crep, nested_code_xml.string()).has_value());
+  ASSERT_TRUE(fc4sc_cov->SaveUcis(nested_func_xml.string()).has_value());
+  ASSERT_TRUE(svpp::fc4sc_adapter::SaveUnifiedUcis(fc4sc_cov.get(), &crep, nested_uni_xml.string())
+                  .has_value());
+  EXPECT_TRUE(std::filesystem::exists(nested_code_xml));
+  EXPECT_TRUE(std::filesystem::exists(nested_func_xml));
+  EXPECT_TRUE(std::filesystem::exists(nested_uni_xml));
+  std::filesystem::remove_all(nested_root, ec);
 }
 #endif
 

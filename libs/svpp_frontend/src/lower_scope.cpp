@@ -71,7 +71,10 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
   if (directives != nullptr) {
     element_timescales_ = directives->element_timescales;
     unit_timescale_ = directives->unit_timescale;
-    if (directives->has_any_timescale) {
+    forced_override_timescale_ = directives->forced_override_timescale;
+    if (forced_override_timescale_.has_value()) {
+      design_.timescale = *forced_override_timescale_;
+    } else if (directives->has_any_timescale) {
       design_.timescale = directives->unit_timescale.value_or(
           ir::TimescaleInfo{.unit_exp = -9, .precision_exp = -9});
       if (directives->finest_precision_exp.has_value()) {
@@ -104,17 +107,28 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
   }
 
   // Compute finest global precision across all elaborated scopes and packages (IEEE §3.14.2.3).
-  if (!design_.scopes.empty() && design_.scopes[0].has_timescale) {
-    design_.timescale.unit_exp = design_.scopes[0].timescale.unit_exp;
-  }
-  for (const ir::SimScope& sc : design_.scopes) {
-    if (sc.has_timescale) {
-      design_.timescale.precision_exp =
-          std::min(design_.timescale.precision_exp, sc.timescale.precision_exp);
+  if (forced_override_timescale_.has_value()) {
+    design_.timescale = *forced_override_timescale_;
+  } else {
+    if (!design_.scopes.empty() && design_.scopes[0].has_timescale) {
+      design_.timescale.unit_exp = design_.scopes[0].timescale.unit_exp;
     }
-  }
-  for (const auto& [ename, ets] : element_timescales_) {
-    design_.timescale.precision_exp = std::min(design_.timescale.precision_exp, ets.precision_exp);
+    std::optional<int32_t> min_scope_prec;
+    for (const ir::SimScope& sc : design_.scopes) {
+      if (sc.has_timescale) {
+        min_scope_prec = min_scope_prec.has_value()
+                             ? std::min(*min_scope_prec, sc.timescale.precision_exp)
+                             : sc.timescale.precision_exp;
+      }
+    }
+    for (const auto& [ename, ets] : element_timescales_) {
+      (void)ename;
+      min_scope_prec = min_scope_prec.has_value() ? std::min(*min_scope_prec, ets.precision_exp)
+                                                  : ets.precision_exp;
+    }
+    if (min_scope_prec.has_value()) {
+      design_.timescale.precision_exp = *min_scope_prec;
+    }
   }
   if (design_.timescale.precision_exp > design_.timescale.unit_exp) {
     design_.timescale.precision_exp = design_.timescale.unit_exp;
@@ -318,8 +332,16 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   const std::string logical_mod(LogicalModuleName(inst.module_name));
   ir::TimescaleInfo scope_ts = design_.timescale;
   bool scope_has_ts = false;
-  if (const auto tsit = element_timescales_.find(logical_mod); tsit != element_timescales_.end()) {
+  if (forced_override_timescale_.has_value()) {
+    scope_ts = *forced_override_timescale_;
+    scope_has_ts = true;
+  } else if (const auto tsit = element_timescales_.find(inst.module_name);
+             tsit != element_timescales_.end()) {
     scope_ts = tsit->second;
+    scope_has_ts = true;
+  } else if (const auto ltsit = element_timescales_.find(logical_mod);
+             ltsit != element_timescales_.end()) {
+    scope_ts = ltsit->second;
     scope_has_ts = true;
   } else if (unit_timescale_.has_value()) {
     scope_ts = *unit_timescale_;

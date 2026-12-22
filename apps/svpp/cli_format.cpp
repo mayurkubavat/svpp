@@ -69,9 +69,11 @@ void PrintHelp() {
       "  -D <K[=V]>, +define+... Define preprocessor macro\n"
       "  -G <NAME=VAL>           Override top-level parameter\n"
       "  -sv_lib <path>          Load compiled DPI-C shared library (.dylib/.so)\n"
+      "  -sv_root <dir>          Add search root directory for DPI-C/VPI shared libraries\n"
+      "  -sv_liblist <file>      Load DPI-C library list bootstrap file\n"
       "  --vpi <path>            Load compiled VPI plugin (.dylib/.so)\n"
       "  --sim-only              Disable CRV & functional coverage (exit 4 on rand/covergroup)\n"
-      "  --seed <N>              Deterministic PRNG seed for CRAVE CRV (default: 1)\n"
+      "  --seed <N>, -seed <N>, -svseed <N|random>  Deterministic PRNG & CRV seed (default: 1)\n"
       "  --solver z3|cudd        CRAVE constraint solver backend (default: z3)\n"
       "  --cov-out <ucis.xml>    Write UCIS XML functional coverage database\n"
       "  --upf <file.upf>        Load IEEE 1801 UPF 3.1 low-power intent (Flow A)\n"
@@ -106,7 +108,13 @@ void PrintHelp() {
       "  --tcl-flavor <mode>     Tcl command flavor: auto|svpp|ucli|probe|do (default: auto)\n"
       "  --save <ckpt>           Save deterministic simulation checkpoint at pause/end\n"
       "  --restart <ckpt>        Restore simulation state from checkpoint before running\n"
-      "  -timescale <u/p>        Override default simulation timescale (e.g. 1ns/1ps)\n"
+      "  -timescale <u/p>        Default timescale for scopes lacking `timescale/timeunit\n"
+      "  -override_timescale <u/p>  Force timescale uniformly across all scopes (e.g. 1ns/1ps)\n"
+      "  -uvm, -uvm-2020, -uvm-ms  Enable built-in UVM 1.2 / 1800.2-2020 / UVM-MS package\n"
+      "  -uvmhome <dir>          Use external UVM library directory\n"
+      "  -l <file>, --log <file> Tee simulation output and diagnostics to <file>\n"
+      "  -c, --compile           Compile and elaborate only without simulating\n"
+      "  -q, --quiet             Suppress non-essential status banners\n"
       "  -mfcu                   Multi-file single compilation unit (default, IEEE §3.12.1)\n"
       "  -sfcu                   Single-file isolated compilation units (IEEE §3.12.1)\n"
       "  +<ARG>[=<VAL>]          Forward runtime plusarg to $test$plusargs/$value$plusargs\n"
@@ -283,9 +291,9 @@ std::string FormatErrorJson(const svpp::Error& err) {
 void ParseKeyValue(std::string_view kv, std::unordered_map<std::string, std::string>& out) {
   const size_t eq = kv.find('=');
   if (eq == std::string_view::npos) {
-    out.insert_or_assign(std::string(kv), "1");
-  } else {
-    out.insert_or_assign(std::string(kv.substr(0, eq)), std::string(kv.substr(eq + 1)));
+    out.insert_or_assign(std::string(kv), std::string{});
+  } else if (eq > 0u) {
+    out.insert_or_assign(std::string(kv.substr(0, eq)), std::string(kv.substr(eq + 1u)));
   }
 }
 

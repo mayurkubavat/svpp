@@ -95,6 +95,16 @@ Status SimController::ExecLineCommand(std::string_view line, std::ostream& out,
     return OkStatus();
   }
   const std::string cmd = base::ToLowerAscii(toks[0]);
+  if (cmd == "finish") {
+    if (toks.size() > 2u) {
+      return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "usage: finish [code]"));
+    }
+    SVPP_ASSIGN_OR_RETURN(std::string fin_out, Finish());
+    out << fin_out;
+    SVPP_RETURN_IF_ERROR(dumps_.CloseAll());
+    quit_requested = true;
+    return OkStatus();
+  }
   if (cmd == "quit" || cmd == "exit" || cmd == "q") {
     if (toks.size() > 2u) {
       return std::unexpected(Error::Make(ErrorCode::kInvalidOption, "usage: quit [code]"));

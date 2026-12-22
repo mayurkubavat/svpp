@@ -145,6 +145,11 @@ ir::TimescaleInfo Lowerer::ActiveScopeTimescale(std::optional<size_t> sidx) cons
 
 void Lowerer::AssignSubprogramTimescale(ir::SimSubprogram& ir_sub, std::optional<size_t> scope_idx,
                                         const std::string& pkg_name) const noexcept {
+  if (forced_override_timescale_.has_value()) {
+    ir_sub.timescale = *forced_override_timescale_;
+    ir_sub.has_timescale = true;
+    return;
+  }
   if (scope_idx.has_value()) {
     ir_sub.timescale = ActiveScopeTimescale(scope_idx);
     ir_sub.has_timescale = true;

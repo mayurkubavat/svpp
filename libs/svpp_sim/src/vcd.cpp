@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <bit>
 
+#include "svpp/base/fs_util.hpp"
 #include "svpp/base/state_buffer.hpp"
 
 namespace svpp::sim {
@@ -122,6 +123,7 @@ Status VcdWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
   Close();
   has_error_ = false;
   file_.clear();
+  SVPP_RETURN_IF_ERROR(base::EnsureParentDir(path));
   file_.open(path, std::ios::binary | std::ios::trunc);
   if (!file_.is_open()) {
     has_error_ = true;

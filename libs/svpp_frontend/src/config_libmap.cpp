@@ -25,109 +25,6 @@ namespace svpp::frontend::detail {
 
 namespace {
 
-std::vector<std::filesystem::path> ExpandFilePathSpec(const std::filesystem::path& base_dir,
-                                                      std::string_view raw_spec) {
-  std::filesystem::path spec(raw_spec);
-  if (spec.is_relative()) {
-    spec = base_dir / spec;
-  }
-  const std::string fname = spec.filename().string();
-  if (fname.find('*') == std::string::npos && fname.find('?') == std::string::npos) {
-    return {spec.lexically_normal()};
-  }
-  const std::filesystem::path dir = spec.parent_path().empty() ? base_dir : spec.parent_path();
-  std::vector<std::filesystem::path> matched;
-  std::error_code ec;
-  if (!std::filesystem::is_directory(dir, ec)) {
-    return matched;
-  }
-  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
-    if (entry.is_regular_file(ec) && ir::GlobMatchHier(fname, entry.path().filename().string())) {
-      matched.push_back(entry.path().lexically_normal());
-    }
-  }
-  std::ranges::sort(matched);
-  return matched;
-}
-
-std::vector<std::string> TokenizeLibMap(std::string_view text) {
-  std::vector<std::string> toks;
-  size_t i = 0u;
-  while (i < text.size()) {
-    const auto c = static_cast<unsigned char>(text[i]);
-    if (std::isspace(c) != 0) {
-      ++i;
-      continue;
-    }
-    if (text[i] == '/' && i + 1u < text.size() && text[i + 1u] == '/') {
-      i += 2u;
-      while (i < text.size() && text[i] != '\n') {
-        ++i;
-      }
-      continue;
-    }
-    if (text[i] == '/' && i + 1u < text.size() && text[i + 1u] == '*') {
-      i += 2u;
-      while (i + 1u < text.size() && (text[i] != '*' || text[i + 1u] != '/')) {
-        ++i;
-      }
-      i = std::min(i + 2u, text.size());
-      continue;
-    }
-    if (text[i] == ',' || text[i] == ';') {
-      toks.emplace_back(1u, text[i]);
-      ++i;
-      continue;
-    }
-    if (text[i] == '"') {
-      ++i;
-      std::string lit;
-      while (i < text.size() && text[i] != '"') {
-        if (text[i] == '\\' && i + 1u < text.size()) {
-          ++i;
-        }
-        lit.push_back(text[i++]);
-      }
-      if (i < text.size() && text[i] == '"') {
-        ++i;
-      }
-      toks.push_back(std::move(lit));
-      continue;
-    }
-    const bool in_non_path_token =
-        toks.empty() || toks.back() == ";" || toks.back() == "library" || toks.back() == "config";
-    const size_t start = i;
-    while (i < text.size()) {
-      const char ch = text[i];
-      if (std::isspace(static_cast<unsigned char>(ch)) != 0 || ch == ',' || ch == ';') {
-        break;
-      }
-      if (ch == '/' && i + 1u < text.size() && text[i + 1u] == '/') {
-        break;
-      }
-      if (ch == '/' && i + 1u < text.size() && text[i + 1u] == '*') {
-        // IEEE 1800-2023 §33.3.1: `rtl/*.sv` is a file_path_spec glob, not a block comment.
-        // Only split on `/*` inside a word when outside a path spec or when a closing `*/`
-        // appears within the same token before any whitespace, separator, or nested `/*`.
-        if (in_non_path_token) {
-          break;
-        }
-        const size_t close = text.find("*/", i + 2u);
-        if (close != std::string_view::npos) {
-          const std::string_view body = text.substr(i + 2u, close - (i + 2u));
-          if (body.find("/*") == std::string_view::npos &&
-              body.find_first_of(" \t\r\n,;") == std::string_view::npos) {
-            break;
-          }
-        }
-      }
-      ++i;
-    }
-    toks.emplace_back(text.substr(start, i - start));
-  }
-  return toks;
-}
-
 void ScanCelldefineModulesInText(std::string_view text, std::unordered_set<std::string>& out) {
   bool in_cell = false;
   size_t i = 0u;
@@ -220,23 +117,60 @@ void ScanCelldefineModulesInText(std::string_view text, std::unordered_set<std::
   }
 }
 
-Result<lang::CompilationUnit> ParseSingleFileIntoCu(lang::SourceManager& sources,
-                                                    const std::filesystem::path& file_path,
-                                                    const lang::PreprocessOptions& pp_opts,
-                                                    const lang::FeatureFlags& parse_features,
-                                                    DiagnosticBag& diags) {
-  auto fid = sources.LoadFile(file_path);
-  if (!fid.has_value()) {
-    return std::unexpected(fid.error());
+Result<LibraryFileParseOutput> ParseSingleFileIntoCu(
+    CompileResult& result, const std::filesystem::path& file_path, const CompileOptions& options,
+    const lang::PreprocessOptions& pp_opts, const lang::FeatureFlags& parse_features,
+    std::vector<ProtectedEnvelopeMeta>* ip_envelopes,
+    std::vector<std::pair<std::string, std::string>>* redacted_buffers) {
+  return ParseSingleLibraryFile(result, file_path, options, pp_opts, parse_features, ip_envelopes,
+                                redacted_buffers);
+}
+
+void AppendNonEofTokens(std::vector<lang::Token>& dst, const std::vector<lang::Token>& src) {
+  for (const auto& t : src) {
+    if (!t.Is(lang::TokenKind::kEof)) {
+      dst.push_back(t);
+    }
   }
-  lang::PreprocessOptions local_pp = pp_opts;
-  local_pp.diagnostics = &diags;
-  lang::Preprocessor pp(sources, local_pp);
-  SVPP_ASSIGN_OR_RETURN(auto pp_out, pp.PreprocessFiles({*fid}));
-  SVPP_ASSIGN_OR_RETURN(auto sub_cu, lang::ParseTokens(pp_out, parse_features, &sources, &diags));
-  SVPP_RETURN_IF_ERROR(ResolveClassConstants(sub_cu, pp_out.tokens));
-  NormalizeSequenceEvents(sub_cu);
-  return sub_cu;
+}
+
+void MergeElementDirectives(UnitDirectiveInfo& dst, const UnitDirectiveInfo& src,
+                            const std::string& logical_name, const std::string& canonical_name) {
+  if (const auto nt = src.net_types.find(logical_name); nt != src.net_types.end()) {
+    dst.net_types.insert_or_assign(canonical_name, nt->second);
+  }
+  std::optional<ir::TimescaleInfo> elem_ts;
+  if (const auto ts = src.element_timescales.find(logical_name);
+      ts != src.element_timescales.end()) {
+    elem_ts = ts->second;
+  } else if (src.unit_timescale.has_value()) {
+    elem_ts = *src.unit_timescale;
+  }
+  if (elem_ts.has_value()) {
+    dst.element_timescales.insert_or_assign(canonical_name, *elem_ts);
+    dst.has_any_timescale = true;
+    dst.finest_precision_exp = dst.finest_precision_exp.has_value()
+                                   ? std::min(*dst.finest_precision_exp, elem_ts->precision_exp)
+                                   : elem_ts->precision_exp;
+  }
+}
+
+void CollectReferencedInterfacePorts(const std::vector<lang::PortDecl>& ports,
+                                     std::vector<std::string>& out,
+                                     std::unordered_set<std::string>& seen) {
+  for (const lang::PortDecl& p : ports) {
+    if (p.type.kind != lang::BaseTypeKind::kNamed &&
+        p.type.kind != lang::BaseTypeKind::kVirtualInterface) {
+      continue;
+    }
+    std::string tname(p.type.type_name);
+    if (const size_t hpos = tname.find("#("); hpos != std::string::npos) {
+      tname.resize(hpos);
+    }
+    if (!tname.empty() && tname != "interface" && seen.insert(tname).second) {
+      out.push_back(std::move(tname));
+    }
+  }
 }
 
 void CollectReferencedModulesInItems(const std::vector<lang::ModuleItem>& items,
@@ -253,10 +187,20 @@ void CollectReferencedModulesInItems(const std::vector<lang::ModuleItem>& items,
     } else if (const auto* bd = std::get_if<lang::BindDecl>(&item.node); bd != nullptr) {
       add(bd->inst.module_type);
     } else if (const auto* gif = std::get_if<lang::GenerateIfDecl>(&item.node); gif != nullptr) {
+      // Covers both `generate if` and `generate case` (lowered into chained `GenerateIfDecl`).
       CollectReferencedModulesInItems(gif->then_items, out, seen);
       CollectReferencedModulesInItems(gif->else_items, out, seen);
     } else if (const auto* gfor = std::get_if<lang::GenerateForDecl>(&item.node); gfor != nullptr) {
       CollectReferencedModulesInItems(gfor->body_items, out, seen);
+    } else if (const auto* vd = std::get_if<lang::VarDecl>(&item.node);
+               vd != nullptr && vd->type.kind == lang::BaseTypeKind::kVirtualInterface) {
+      std::string tname(vd->type.type_name);
+      if (const size_t hpos = tname.find("#("); hpos != std::string::npos) {
+        tname.resize(hpos);
+      }
+      if (tname != "interface") {
+        add(tname);
+      }
     }
   }
 }
@@ -270,6 +214,7 @@ void CollectReferencedModules(const lang::CompilationUnit& cu, std::vector<std::
   };
   CollectReferencedModulesInItems(cu.unit_items, out, seen);
   for (const lang::ModuleDecl& m : cu.modules) {
+    CollectReferencedInterfacePorts(m.ports, out, seen);
     CollectReferencedModulesInItems(m.items, out, seen);
   }
   for (const lang::ConfigDecl& cfg : cu.configs) {
@@ -346,116 +291,30 @@ std::string NormalizeLibExt(std::string_view ext) {
 
 }  // namespace
 
-Result<std::vector<LibMapEntry>> ParseLibMapFile(const std::filesystem::path& path,
-                                                 uint32_t depth) {
-  if (depth > 16u) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kCompile,
-        fmt::format("lib.map include depth exceeded while reading '{}'", path.string())));
-  }
-  std::ifstream ifs(path);
-  if (!ifs.good()) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("cannot open lib.map '{}'", path.string())));
-  }
-  std::ostringstream ss;
-  ss << ifs.rdbuf();
-  const std::vector<std::string> toks = TokenizeLibMap(ss.str());
-  std::filesystem::path base_dir = path.parent_path();
-  if (base_dir.empty()) {
-    std::error_code cwd_ec;
-    base_dir = std::filesystem::current_path(cwd_ec);
-  }
+Status PrepareConfigAndLibraries(
+    CompileResult& result, const std::vector<uint32_t>& primary_fids,
+    PreparedCompilationUnits& prepared, const CompileOptions& options,
+    const lang::PreprocessOptions& pp_opts, const lang::FeatureFlags& parse_features,
+    ConfigLibState& state, std::vector<ProtectedEnvelopeMeta>* ip_envelopes,
+    std::vector<std::pair<std::string, std::string>>* redacted_buffers) {
+  lang::SourceManager& sources = *result.sources;
+  lang::CompilationUnit& cu = prepared.cu;
+  const std::string work_lib =
+      options.default_work_lib.empty() ? std::string("work") : options.default_work_lib;
+  state.default_work_lib = work_lib;
 
-  std::vector<LibMapEntry> entries;
-  size_t i = 0u;
-  while (i < toks.size()) {
-    if (toks[i] == ";") {
-      ++i;
-      continue;
-    }
-    if (toks[i] == "include") {
-      ++i;
-      if (i >= toks.size()) {
-        return std::unexpected(
-            Error::Make(ErrorCode::kCompile, "expected file path after 'include' in lib.map"));
-      }
-      const std::string& inc_spec = toks[i++];
-      if (i < toks.size() && toks[i] == ";") {
-        ++i;
-      }
-      const auto expanded = ExpandFilePathSpec(base_dir, inc_spec);
-      for (const auto& inc_path : expanded) {
-        SVPP_ASSIGN_OR_RETURN(auto sub, ParseLibMapFile(inc_path, depth + 1u));
-        for (auto& e : sub) {
-          entries.push_back(std::move(e));
-        }
-      }
-      continue;
-    }
-    if (toks[i] == "library") {
-      ++i;
-      if (i >= toks.size()) {
-        return std::unexpected(
-            Error::Make(ErrorCode::kCompile, "expected library name after 'library' in lib.map"));
-      }
-      LibMapEntry entry;
-      entry.name = toks[i++];
-      bool in_incdir = false;
-      while (i < toks.size() && toks[i] != ";") {
-        if (toks[i] == ",") {
-          ++i;
-          continue;
-        }
-        if (toks[i] == "-incdir") {
-          in_incdir = true;
-          ++i;
-          continue;
-        }
-        if (in_incdir) {
-          std::filesystem::path d(toks[i++]);
-          if (d.is_relative()) {
-            d = base_dir / d;
-          }
-          entry.incdirs.push_back(d.lexically_normal());
-        } else {
-          auto matched = ExpandFilePathSpec(base_dir, toks[i++]);
-          for (auto& fp : matched) {
-            entry.files.push_back(std::move(fp));
-          }
-        }
-      }
-      if (i < toks.size() && toks[i] == ";") {
-        ++i;
-      }
-      entries.push_back(std::move(entry));
-      continue;
-    }
-    return std::unexpected(
-        Error::Make(ErrorCode::kCompile,
-                    fmt::format("unexpected token '{}' in lib.map '{}'", toks[i], path.string())));
-  }
-  return entries;
-}
-
-Status PrepareConfigAndLibraries(lang::SourceManager& sources,
-                                 const std::vector<uint32_t>& primary_fids,
-                                 lang::CompilationUnit& cu, const CompileOptions& options,
-                                 const lang::PreprocessOptions& pp_opts,
-                                 const lang::FeatureFlags& parse_features, DiagnosticBag& diags,
-                                 ConfigLibState& state) {
   // 1. Scan primary files for `` `celldefine `` / `` `endcelldefine `` module markers.
   for (uint32_t fid : primary_fids) {
-    if (fid < sources.Files().size()) {
-      ScanCelldefineModulesInText(sources.Files()[fid].content, state.celldefine_modules);
+    if (const auto* sf = sources.GetFile(fid); sf != nullptr) {
+      ScanCelldefineModulesInText(sf->content, state.celldefine_modules);
     }
   }
 
-  // 2. Register primary compilation-unit modules under `"work"`.
-  RegisterLibOrder(state, "work");
+  // 2. Register primary compilation-unit modules under `work_lib`.
+  RegisterLibOrder(state, work_lib);
   for (const lang::ModuleDecl& m : cu.modules) {
     state.primary_modules.insert(m.name);
-    state.lib_cells["work"][m.name] = m.name;
+    state.lib_cells[work_lib][m.name] = m.name;
     state.logical_to_canonical[m.name].push_back(m.name);
   }
 
@@ -468,8 +327,15 @@ Status PrepareConfigAndLibraries(lang::SourceManager& sources,
         sources.AddIncludeDir(inc);
       }
       for (const auto& fpath : entry.files) {
-        SVPP_ASSIGN_OR_RETURN(
-            auto lib_cu, ParseSingleFileIntoCu(sources, fpath, pp_opts, parse_features, diags));
+        SVPP_ASSIGN_OR_RETURN(auto lib_parsed,
+                              ParseSingleFileIntoCu(result, fpath, options, pp_opts, parse_features,
+                                                    ip_envelopes, redacted_buffers));
+        std::unordered_set<std::string> lib_cells;
+        if (const auto* sf = sources.GetFile(lib_parsed.file_id); sf != nullptr) {
+          ScanCelldefineModulesInText(sf->content, lib_cells);
+        }
+        AppendNonEofTokens(prepared.tokens, lib_parsed.tokens);
+        auto& lib_cu = lib_parsed.cu;
         MergePackagesIfMissing(cu, lib_cu);
         for (lang::ConfigDecl& cfg : lib_cu.configs) {
           cu.configs.push_back(std::move(cfg));
@@ -480,6 +346,10 @@ Status PrepareConfigAndLibraries(lang::SourceManager& sources,
         for (lang::ModuleDecl& mod : lib_cu.modules) {
           const std::string logical = mod.name;
           const std::string mangled = MakeLibMangledName(entry.name, logical);
+          MergeElementDirectives(prepared.directives, lib_parsed.directives, logical, mangled);
+          if (lib_cells.contains(logical)) {
+            state.celldefine_modules.insert(mangled);
+          }
           mod.name = mangled;
           state.lib_cells[entry.name][logical] = mangled;
           auto& vec = state.logical_to_canonical[logical];
@@ -526,13 +396,13 @@ Status PrepareConfigAndLibraries(lang::SourceManager& sources,
       }
       const auto canon = state.FindCellInLib(target_lib, dcell);
       if (canon.has_value() && *canon != dcell) {
-        // Move any existing unmangled `"work"` cell out of the way so `target_lib`'s cell takes
+        // Move any existing unmangled `work_lib` cell out of the way so `target_lib`'s cell takes
         // the unmangled top name `dcell`.
         for (lang::ModuleDecl& m : cu.modules) {
           if (m.name == dcell) {
-            const std::string work_mangled = MakeLibMangledName("work", dcell);
+            const std::string work_mangled = MakeLibMangledName(work_lib, dcell);
             m.name = work_mangled;
-            state.lib_cells["work"][dcell] = work_mangled;
+            state.lib_cells[work_lib][dcell] = work_mangled;
             auto& vec = state.logical_to_canonical[dcell];
             std::ranges::replace(vec, dcell, work_mangled);
             break;
@@ -564,7 +434,8 @@ Status PrepareConfigAndLibraries(lang::SourceManager& sources,
     std::deque<std::string> worklist(initial_refs.begin(), initial_refs.end());
 
     // Parse `-v` files lazily into a per-file cache so unreferenced cells never collide.
-    std::vector<std::optional<lang::CompilationUnit>> vfile_cache(options.lib_files.size());
+    std::vector<std::optional<LibraryFileParseOutput>> vfile_cache(options.lib_files.size());
+    std::vector<bool> vfile_tokens_merged(options.lib_files.size(), false);
     std::vector<std::string> exts;
     if (options.lib_exts.empty()) {
       exts = {".sv", ".v", ".vg", ""};
@@ -575,17 +446,31 @@ Status PrepareConfigAndLibraries(lang::SourceManager& sources,
       }
     }
 
-    auto pull_module = [&](lang::CompilationUnit& src_cu, const std::string& target) -> bool {
+    auto pull_module = [&](LibraryFileParseOutput& src_out, const std::string& target,
+                           bool merge_tokens) -> bool {
+      auto& src_cu = src_out.cu;
       for (auto it = src_cu.modules.begin(); it != src_cu.modules.end(); ++it) {
         if (it->name == target) {
           MergePackagesIfMissing(cu, src_cu);
+          MergeElementDirectives(prepared.directives, src_out.directives, target, target);
+          if (const auto* sf = sources.GetFile(src_out.file_id); sf != nullptr) {
+            std::unordered_set<std::string> file_cells;
+            ScanCelldefineModulesInText(sf->content, file_cells);
+            if (file_cells.contains(target)) {
+              state.celldefine_modules.insert(target);
+            }
+          }
+          if (merge_tokens) {
+            AppendNonEofTokens(prepared.tokens, src_out.tokens);
+          }
           std::vector<std::string> new_refs;
+          CollectReferencedInterfacePorts(it->ports, new_refs, seen_refs);
           CollectReferencedModulesInItems(it->items, new_refs, seen_refs);
           for (const std::string& r : new_refs) {
             worklist.push_back(r);
           }
           defined_logical.insert(target);
-          state.lib_cells["work"][target] = target;
+          state.lib_cells[work_lib][target] = target;
           state.logical_to_canonical[target].push_back(target);
           cu.modules.push_back(std::move(*it));
           src_cu.modules.erase(it);
@@ -604,14 +489,18 @@ Status PrepareConfigAndLibraries(lang::SourceManager& sources,
       bool resolved = false;
       for (size_t vi = 0u; vi < options.lib_files.size() && !resolved; ++vi) {
         if (!vfile_cache[vi].has_value()) {
-          auto parsed =
-              ParseSingleFileIntoCu(sources, options.lib_files[vi], pp_opts, parse_features, diags);
+          auto parsed = ParseSingleFileIntoCu(result, options.lib_files[vi], options, pp_opts,
+                                              parse_features, ip_envelopes, redacted_buffers);
           if (!parsed.has_value()) {
             return std::unexpected(std::move(parsed).error());
           }
           vfile_cache[vi] = std::move(*parsed);
         }
-        resolved = pull_module(*vfile_cache[vi], missing);
+        const bool need_toks = !vfile_tokens_merged[vi];
+        if (pull_module(*vfile_cache[vi], missing, need_toks)) {
+          vfile_tokens_merged[vi] = true;
+          resolved = true;
+        }
       }
       if (!resolved) {
         std::error_code ec;
@@ -621,11 +510,12 @@ Status PrepareConfigAndLibraries(lang::SourceManager& sources,
             if (!std::filesystem::is_regular_file(cand, ec)) {
               continue;
             }
-            auto parsed = ParseSingleFileIntoCu(sources, cand, pp_opts, parse_features, diags);
+            auto parsed = ParseSingleFileIntoCu(result, cand, options, pp_opts, parse_features,
+                                                ip_envelopes, redacted_buffers);
             if (!parsed.has_value()) {
               return std::unexpected(std::move(parsed).error());
             }
-            if (pull_module(*parsed, missing)) {
+            if (pull_module(*parsed, missing, /*merge_tokens=*/true)) {
               resolved = true;
               break;
             }

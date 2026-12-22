@@ -144,8 +144,7 @@ void Kernel::Impl::ExecSvaActionStmtMut(const ir::SimDesign& design, StateBuffer
     ExecAssertControlStmt(design, state, *ac, locs, now);
   } else if (const auto* fin = std::get_if<ir::FinishIrStmt>(&stmt->node); fin != nullptr) {
     if (!fin->is_exit) {
-      finished = true;
-      stop_requested = true;
+      ExecFinishOrStop(design, state, *fin, stmt->loc, locs, now);
     }
   } else if (const auto* trig = std::get_if<ir::TriggerEventIrStmt>(&stmt->node); trig != nullptr) {
     uint32_t h = 0u;

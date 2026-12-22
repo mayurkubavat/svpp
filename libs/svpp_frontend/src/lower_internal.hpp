@@ -682,6 +682,7 @@ class Lowerer {
   std::unordered_map<std::string, uint32_t> seq_event_monitors_;
   std::unordered_map<std::string, ir::TimescaleInfo> element_timescales_;
   std::optional<ir::TimescaleInfo> unit_timescale_;
+  std::optional<ir::TimescaleInfo> forced_override_timescale_;
   std::span<const lang::Token> tokens_;
   std::unordered_map<uint64_t, size_t> token_idx_by_loc_;
 };

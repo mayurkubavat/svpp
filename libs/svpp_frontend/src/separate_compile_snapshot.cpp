@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "separate_compile_internal.hpp"
+#include "timescale_unit.hpp"
 
 namespace svpp::frontend {
 
@@ -35,6 +36,16 @@ Status SaveElaboratedSnapshot(const ElaboratedSnapshot& snapshot,
     yyjson_mut_obj_add_sint(doc, root, "timescale_override_precision_exp",
                             snapshot.effective_compile_opts.timescale_override->precision_exp);
   }
+  yyjson_mut_obj_add_bool(doc, root, "has_override_timescale",
+                          snapshot.effective_compile_opts.override_timescale.has_value());
+  if (snapshot.effective_compile_opts.override_timescale.has_value()) {
+    yyjson_mut_obj_add_sint(doc, root, "override_timescale_unit_exp",
+                            snapshot.effective_compile_opts.override_timescale->unit_exp);
+    yyjson_mut_obj_add_sint(doc, root, "override_timescale_precision_exp",
+                            snapshot.effective_compile_opts.override_timescale->precision_exp);
+  }
+  yyjson_mut_obj_add_uint(doc, root, "cu_mode",
+                          static_cast<uint64_t>(snapshot.effective_compile_opts.cu_mode));
   yyjson_mut_obj_add_bool(doc, root, "enable_crv",
                           snapshot.effective_compile_opts.features.enable_crv);
   yyjson_mut_obj_add_bool(doc, root, "enable_coverage",
@@ -174,6 +185,23 @@ Result<ElaboratedSnapshot> LoadElaboratedSnapshot(const std::filesystem::path& p
       };
     }
   }
+  if (yyjson_val* hot = yyjson_obj_get(root, "has_override_timescale");
+      hot != nullptr && yyjson_is_bool(hot) && yyjson_get_bool(hot)) {
+    yyjson_val* tu = yyjson_obj_get(root, "override_timescale_unit_exp");
+    yyjson_val* tp = yyjson_obj_get(root, "override_timescale_precision_exp");
+    if (tu != nullptr && yyjson_is_int(tu) && tp != nullptr && yyjson_is_int(tp)) {
+      snap.effective_compile_opts.override_timescale = ir::TimescaleInfo{
+          .unit_exp = static_cast<int32_t>(yyjson_get_sint(tu)),
+          .precision_exp = static_cast<int32_t>(yyjson_get_sint(tp)),
+      };
+    }
+  }
+  if (yyjson_val* cm = yyjson_obj_get(root, "cu_mode"); cm != nullptr && yyjson_is_uint(cm)) {
+    snap.effective_compile_opts.cu_mode =
+        (yyjson_get_uint(cm) == static_cast<uint64_t>(CompilationUnitMode::kSfcu))
+            ? CompilationUnitMode::kSfcu
+            : CompilationUnitMode::kMfcu;
+  }
   if (yyjson_val* ec = yyjson_obj_get(root, "enable_crv"); ec != nullptr && yyjson_is_bool(ec)) {
     snap.effective_compile_opts.features.enable_crv = yyjson_get_bool(ec);
   }
@@ -308,14 +336,23 @@ Result<ElaboratedSnapshot> LoadElaboratedSnapshot(const std::filesystem::path& p
   }
   yyjson_doc_free(doc);
 
-  // Reconstruct the exact `SimDesign` from the snapshot's resolved source closure.
-  std::string combined;
-  for (const auto& se : snap.resolved_sources) {
-    combined += se.content;
-    combined += '\n';
+  // Reconstruct the exact `SimDesign` from the snapshot's resolved source closure, preserving
+  // per-file virtual paths and `-sfcu` compilation-unit boundaries.
+  std::vector<std::pair<std::string, std::string>> virtual_files;
+  virtual_files.reserve(snap.resolved_sources.size());
+  for (size_t i = 0; i < snap.resolved_sources.size(); ++i) {
+    const auto& se = snap.resolved_sources[i];
+    std::string vpath = se.virtual_path.empty()
+                            ? fmt::format("{}_{}.sv", path.filename().string(), i)
+                            : se.virtual_path;
+    virtual_files.emplace_back(std::move(vpath), se.content);
   }
-  SVPP_ASSIGN_OR_RETURN(snap.design, CompileString(path.filename().string(), std::move(combined),
-                                                   snap.effective_compile_opts));
+  CompileResult comp =
+      detail::CompileVirtualFilesWithDiagnostics(virtual_files, snap.effective_compile_opts);
+  if (!comp.design.has_value() || comp.diagnostics.HasErrors()) {
+    return std::unexpected(comp.diagnostics.FirstError());
+  }
+  snap.design = std::move(*comp.design);
   const uint64_t actual_hash = ComputeSimDesignHash(snap.design);
   if (snap.design_hash != 0u && actual_hash != snap.design_hash) {
     return std::unexpected(Error::Make(

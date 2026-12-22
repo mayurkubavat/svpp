@@ -328,6 +328,7 @@ struct ReadMemIrStmt {
 struct FinishIrStmt {
   bool is_stop = false;  ///< True for `$stop`.
   bool is_exit = false;  ///< True for IEEE 1800 §24.7 `$exit` inside `program` blocks.
+  IrExprPtr diag_level;  ///< Optional IEEE 1800 §20.2 diagnostic level expression (`0`/`1`/`2`).
 };
 
 /// @brief Assertion directive kind (IEEE 1800-2023 §16).

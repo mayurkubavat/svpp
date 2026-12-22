@@ -134,6 +134,28 @@ struct ScopedReentrancyGuard {
   return resolved;
 }
 
+[[nodiscard]] std::string NormalizeHierSeparators(std::string_view raw) {
+  std::string out;
+  out.reserve(raw.size());
+  bool in_escaped = false;
+  for (const char ch : raw) {
+    if (in_escaped) {
+      out.push_back(ch);
+      if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+        in_escaped = false;
+      }
+      continue;
+    }
+    if (ch == '\\') {
+      in_escaped = true;
+      out.push_back(ch);
+      continue;
+    }
+    out.push_back(ch == '/' ? '.' : ch);
+  }
+  return out;
+}
+
 }  // namespace
 
 SimController::SimController(const ir::SimDesign& design, sim::Kernel& kernel,
@@ -227,7 +249,7 @@ Status SimController::RestoreCheckpoint(const std::filesystem::path& path) {
 }
 
 Result<std::string> SimController::SetScope(std::string_view path) {
-  const std::string_view trimmed = base::TrimAscii(path);
+  std::string_view trimmed = base::TrimAscii(path);
   if (trimmed.empty() || trimmed == "/" || trimmed == ".") {
     if (trimmed == "/") {
       current_scope_.clear();
@@ -237,8 +259,14 @@ Result<std::string> SimController::SetScope(std::string_view path) {
   if (trimmed == "..") {
     return ScopeUp();
   }
-  const bool anchored = !trimmed.empty() && trimmed.front() == '/';
-  const std::string candidate(anchored ? trimmed.substr(1u) : trimmed);
+  const bool anchored = !trimmed.empty() && (trimmed.front() == '/' || trimmed.front() == '.');
+  if (anchored) {
+    trimmed.remove_prefix(1u);
+  }
+  while (trimmed.size() > 1u && trimmed.back() == '/') {
+    trimmed.remove_suffix(1u);
+  }
+  const std::string candidate = NormalizeHierSeparators(trimmed);
   auto has_allowed_scope = [&](const std::string& sp) -> bool {
     const auto it = design_.scope_by_path.find(sp);
     return it != design_.scope_by_path.end() && design_.IsScopeDebugAllowed(it->second);
@@ -271,11 +299,12 @@ std::string SimController::ScopeUp() {
 std::string SimController::ResolvePath(std::string_view path) const {
   std::string_view trimmed = base::TrimAscii(path);
   if (!trimmed.empty() && (trimmed.front() == '/' || trimmed.front() == '.')) {
-    trimmed.remove_prefix(1);
-    return std::string(trimmed);
+    trimmed.remove_prefix(1u);
+    return NormalizeHierSeparators(trimmed);
   }
+  std::string normalized = NormalizeHierSeparators(trimmed);
   if (!current_scope_.empty()) {
-    const std::string rel = fmt::format("{}.{}", current_scope_, trimmed);
+    std::string rel = fmt::format("{}.{}", current_scope_, normalized);
     if (const auto sid = design_.FindSignal(rel);
         sid.has_value() && design_.IsSignalDebugAllowed(*sid)) {
       return rel;
@@ -289,7 +318,7 @@ std::string SimController::ResolvePath(std::string_view path) const {
       return rel;
     }
   }
-  return std::string(trimmed);
+  return normalized;
 }
 
 Result<SimController::StopDispatchOutcome> SimController::DispatchStopAction(
@@ -708,6 +737,21 @@ Result<std::string> SimController::DescribeObject(std::string_view path) const {
   }
   return std::unexpected(
       Error::Make(ErrorCode::kInvalidOption, fmt::format("unknown object '{}'", path)));
+}
+
+Result<std::string> SimController::Finish() {
+  SVPP_RETURN_IF_ERROR(kernel_.FinishSession());
+  has_run_ = true;
+  kernel_.SyncRunResultSummary(last_result_);
+  last_result_.finished_by_system_task = true;
+  last_result_.hit_time_limit = false;
+  last_result_.stop_event = sim::StopEvent{
+      .reason = sim::StopReason::kFinished,
+      .time = kernel_.CurrentTime(),
+      .delta = kernel_.CurrentDelta(),
+      .detail = fmt::format("simulation finished at t={}", kernel_.CurrentTime()),
+  };
+  return DrainStdoutDelta(last_result_);
 }
 
 std::string SimController::DrainStdoutDelta(const sim::RunResult& res) {

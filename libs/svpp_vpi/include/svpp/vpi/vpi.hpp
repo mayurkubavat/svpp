@@ -26,6 +26,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -80,8 +81,12 @@ class VpiSession {
   /// @param version Product version string (defaults to `"1.13.1"`).
   void SetProductVersion(std::string version);
 
-  /// @brief Loads a compiled VPI plugin (`.so` / `.dylib`, optional `:entry_symbol` suffix) and
-  ///        executes its startup routine(s).
+  /// @brief Appends a search directory consulted when loading relative VPI plugins.
+  /// @param root Directory path to append to the plugin search list.
+  void AddSearchRoot(std::filesystem::path root);
+
+  /// @brief Loads a compiled VPI plugin (`.so` / `.dylib` / `.dll`, extension optional per IEEE
+  ///        §35.5, optional `:entry_symbol` suffix) and executes its startup routine(s).
   ///
   /// Pass `global_symbols = true` when loading `libcocotbvpi_*` so Python extensions resolve
   /// `libpython` symbols cleanly.
@@ -90,6 +95,15 @@ class VpiSession {
   /// @return `OkStatus()` on success, or `ErrorCode::kIo`/`ErrorCode::kRuntime` on failure.
   [[nodiscard]] Status LoadPlugin(const std::filesystem::path& plugin_path,
                                   bool global_symbols = false);
+
+  /// @brief Loads a compiled VPI plugin using explicit @p search_roots in addition to configured
+  ///        search directories.
+  /// @param plugin_path Path to the shared library (optionally suffixed with `:entry_symbol`).
+  /// @param global_symbols Load with `RTLD_GLOBAL` instead of `RTLD_LOCAL`.
+  /// @param search_roots Ordered search directories probed for relative plugin paths.
+  /// @return `OkStatus()` on success, or `ErrorCode::kIo`/`ErrorCode::kRuntime` on failure.
+  [[nodiscard]] Status LoadPlugin(const std::filesystem::path& plugin_path, bool global_symbols,
+                                  std::span<const std::filesystem::path> search_roots);
 
   /// @brief Configures environment variables (`COCOTB_TEST_MODULES`, `MODULE`, `PYTHONPATH`,
   ///        `LIBPYTHON_LOC`, `PYGPI_PYTHON_BIN`, `PYGPI_ENTRY_POINT`, `GPI_USERS`) and loads

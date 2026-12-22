@@ -456,7 +456,12 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUvmDpiBridge(
     }
     std::string out_arg;
     if (owner_kernel_ != nullptr) {
-      if (uvm_dpi_arg_idx_ == 0u) {
+      if (!owner_kernel_->options_.raw_argv.empty()) {
+        if (uvm_dpi_arg_idx_ < owner_kernel_->options_.raw_argv.size()) {
+          out_arg = owner_kernel_->options_.raw_argv[uvm_dpi_arg_idx_];
+          ++uvm_dpi_arg_idx_;
+        }
+      } else if (uvm_dpi_arg_idx_ == 0u) {
         out_arg = "sv++";
         ++uvm_dpi_arg_idx_;
       } else {
@@ -473,7 +478,7 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUvmDpiBridge(
     return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "SV++"};
   }
   if (sub.dpi_c_name == "uvm_dpi_get_tool_version_c") {
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "1.11.0"};
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "1.13.1"};
   }
 
   // 2. Accellera UVM 1.2 & 1800.2-2020 POSIX regex DPI bridge (`uvm_regex.svh`).

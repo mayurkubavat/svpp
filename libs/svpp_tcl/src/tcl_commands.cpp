@@ -5,8 +5,6 @@
 #include <fmt/format.h>
 
 #include <cctype>
-#include <charconv>
-#include <cmath>
 #include <iterator>
 #include <limits>
 #include <optional>
@@ -14,111 +12,9 @@
 #include <string_view>
 #include <vector>
 
-#include "svpp/base/text_util.hpp"
 #include "tcl_internal.hpp"
 
 namespace svpp::tcl::detail {
-
-bool ParseU64Strict(std::string_view raw, uint64_t& out) {
-  if (raw.find('\0') != std::string_view::npos) {
-    return false;
-  }
-  const std::string_view s = base::TrimAscii(raw);
-  if (s.empty() || std::isdigit(static_cast<unsigned char>(s.front())) == 0) {
-    return false;
-  }
-  uint64_t val = 0;
-  const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val, 10);
-  if (ec != std::errc{} || ptr != s.data() + s.size()) {
-    return false;
-  }
-  out = val;
-  return true;
-}
-
-bool ParseI64Strict(std::string_view raw, int64_t& out) {
-  if (raw.find('\0') != std::string_view::npos) {
-    return false;
-  }
-  const std::string_view s = base::TrimAscii(raw);
-  if (s.empty() || s.front() == '+') {
-    return false;
-  }
-  if (s.front() == '-') {
-    if (s.size() < 2u || std::isdigit(static_cast<unsigned char>(s[1])) == 0) {
-      return false;
-    }
-  } else if (std::isdigit(static_cast<unsigned char>(s.front())) == 0) {
-    return false;
-  }
-  int64_t val = 0;
-  const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val, 10);
-  if (ec != std::errc{} || ptr != s.data() + s.size()) {
-    return false;
-  }
-  out = val;
-  return true;
-}
-
-bool ParseU32Strict(std::string_view raw, uint32_t& out) {
-  uint64_t v = 0;
-  if (!ParseU64Strict(raw, v) || v > std::numeric_limits<uint32_t>::max()) {
-    return false;
-  }
-  out = static_cast<uint32_t>(v);
-  return true;
-}
-
-bool ParseDoubleStrict(std::string_view raw, double& out) {
-  if (raw.find('\0') != std::string_view::npos) {
-    return false;
-  }
-  const std::string_view s = base::TrimAscii(raw);
-  if (s.empty() || s.front() == '+') {
-    return false;
-  }
-  double val = 0.0;
-  const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
-  if (ec != std::errc{} || ptr != s.data() + s.size() || !std::isfinite(val)) {
-    return false;
-  }
-  out = val;
-  return true;
-}
-
-Result<uint64_t> ParseTimeTokens(const std::vector<std::string_view>& args, size_t& idx,
-                                 ir::TimescaleInfo ts) {
-  if (idx >= args.size()) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kInvalidOption, "missing simulation time argument"));
-  }
-  const std::string_view first = args[idx];
-  if (first.find('\0') != std::string_view::npos) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kInvalidOption, "simulation time contains embedded NUL"));
-  }
-  auto is_time_unit = [](std::string_view tok) -> bool {
-    const std::string low = base::ToLowerAscii(base::TrimAscii(tok));
-    return low == "fs" || low == "ps" || low == "ns" || low == "us" || low == "ms" || low == "s";
-  };
-  if (idx + 1u < args.size() && is_time_unit(args[idx + 1u])) {
-    std::string combined(first);
-    combined.push_back(' ');
-    combined.append(args[idx + 1u]);
-    auto parsed = control::ParseSimTimeTicks(combined, ts);
-    if (!parsed.has_value()) {
-      return std::unexpected(parsed.error());
-    }
-    idx += 2u;
-    return *parsed;
-  }
-  auto parsed = control::ParseSimTimeTicks(first, ts);
-  if (!parsed.has_value()) {
-    return std::unexpected(parsed.error());
-  }
-  idx += 1u;
-  return *parsed;
-}
 
 namespace {
 
@@ -325,7 +221,14 @@ void RegisterCanonicalCommands(EngineState& state) {
                          }
                          code = static_cast<int>(v);
                        }
-                       state.ctrl.Kernel().RequestFinish();
+                       auto fin_out = state.ctrl.Finish();
+                       if (!fin_out.has_value()) {
+                         return ReturnTclError(ip, fin_out.error());
+                       }
+                       if (!fin_out->empty()) {
+                         state.Out() << *fin_out;
+                         state.Out().flush();
+                       }
                        return CloseWavesAndQuit(state, ip, code);
                      });
 
@@ -593,41 +496,54 @@ void RegisterCanonicalCommands(EngineState& state) {
                        return TCL_OK;
                      });
 
-  // ::svpp::scope [-up|-cd <path>|<path>]
-  RegisterObjCommand(interp, "::svpp::scope",
-                     [&state](Tcl_Interp* ip, const std::vector<std::string_view>& args) -> int {
-                       if (args.size() == 1u) {
-                         SetResultStr(ip, state.ctrl.CurrentScope());
-                         return TCL_OK;
-                       }
-                       if (args[1] == "-up") {
-                         if (args.size() != 2u) {
-                           return ReturnTclErrorMsg(ip, "usage: scope -up");
-                         }
-                         SetResultStr(ip, state.ctrl.ScopeUp());
-                         return TCL_OK;
-                       }
-                       std::string_view target;
-                       if (args[1] == "-cd") {
-                         if (args.size() != 3u) {
-                           return ReturnTclErrorMsg(ip, "usage: scope -cd <path>");
-                         }
-                         target = args[2];
-                       } else if (!args[1].starts_with('-') && args.size() == 2u) {
-                         target = args[1];
-                       } else if (args[1].starts_with('-')) {
-                         return ReturnTclErrorMsg(
-                             ip, fmt::format("scope: unknown option '{}'", args[1]));
-                       } else {
-                         return ReturnTclErrorMsg(ip, "usage: scope [-up|-cd <path>|<path>]");
-                       }
-                       auto sc = state.ctrl.SetScope(target);
-                       if (!sc.has_value()) {
-                         return ReturnTclError(ip, sc.error());
-                       }
-                       SetResultStr(ip, *sc);
-                       return TCL_OK;
-                     });
+  // ::svpp::scope [-tops|-up|-cd <path>|<path>]
+  RegisterObjCommand(
+      interp, "::svpp::scope",
+      [&state](Tcl_Interp* ip, const std::vector<std::string_view>& args) -> int {
+        if (args.size() == 1u) {
+          SetResultStr(ip, state.ctrl.CurrentScope());
+          return TCL_OK;
+        }
+        if (args[1] == "-tops") {
+          if (args.size() != 2u) {
+            return ReturnTclErrorMsg(ip, "usage: scope -tops");
+          }
+          std::vector<std::string> tops;
+          for (const auto& sc : state.ctrl.Design().scopes) {
+            if (!sc.parent.IsValid() && state.ctrl.Design().IsScopeDebugAllowed(sc.id)) {
+              tops.push_back(sc.full_path);
+            }
+          }
+          SetResultList(ip, tops);
+          return TCL_OK;
+        }
+        if (args[1] == "-up") {
+          if (args.size() != 2u) {
+            return ReturnTclErrorMsg(ip, "usage: scope -up");
+          }
+          SetResultStr(ip, state.ctrl.ScopeUp());
+          return TCL_OK;
+        }
+        std::string_view target;
+        if (args[1] == "-cd") {
+          if (args.size() != 3u) {
+            return ReturnTclErrorMsg(ip, "usage: scope -cd <path>");
+          }
+          target = args[2];
+        } else if (!args[1].starts_with('-') && args.size() == 2u) {
+          target = args[1];
+        } else if (args[1].starts_with('-')) {
+          return ReturnTclErrorMsg(ip, fmt::format("scope: unknown option '{}'", args[1]));
+        } else {
+          return ReturnTclErrorMsg(ip, "usage: scope [-tops|-up|-cd <path>|<path>]");
+        }
+        auto sc = state.ctrl.SetScope(target);
+        if (!sc.has_value()) {
+          return ReturnTclError(ip, sc.error());
+        }
+        SetResultStr(ip, *sc);
+        return TCL_OK;
+      });
 
   // ::svpp::find [-scopes|-signals|-instances] [-scoped] [-r] [--] [glob]
   RegisterObjCommand(

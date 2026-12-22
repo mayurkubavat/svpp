@@ -82,6 +82,8 @@ struct BreakpointInfo {
 enum class StopReason : uint8_t {
   kNone,            ///< Simulation has not stopped (initial/default value).
   kFinished,        ///< Simulation executed `$finish`.
+  kStopped,         ///< Simulation terminated via `$stop` in batch/non-interactive mode.
+  kDebugStop,       ///< Simulation paused via `$stop` in interactive/stepped debug mode.
   kEventExhausted,  ///< Event queues became empty.
   kTimeLimit,       ///< Reached configured `max_time` or `RunUntil` / `RunFor` horizon.
   kExternalStop,    ///< Halted via `RequestStop()` or `RunOptions::stop_flag`.

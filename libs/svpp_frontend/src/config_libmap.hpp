@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "svpp/frontend/lower.hpp"
+#include "timescale_unit.hpp"
 
 namespace svpp::frontend::detail {
 
@@ -39,7 +40,9 @@ struct LibMapEntry {
 
 /// Parsed multi-library registry and active IEEE Clause 33 configuration state.
 struct ConfigLibState {
-  /// Library declaration order (includes `"work"` for primary files).
+  /// Default logical library name for primary compilation-unit modules (`-work`).
+  std::string default_work_lib = "work";
+  /// Library declaration order (includes `default_work_lib` for primary files).
   std::vector<std::string> lib_order;
   /// `library_name -> (logical_cell_name -> canonical_module_name_in_cu)`.
   std::unordered_map<std::string, std::unordered_map<std::string, std::string>> lib_cells;
@@ -77,13 +80,12 @@ struct ConfigLibState {
 
 /// Loads `lib.map` libraries, resolves `-v`/`-y`/`+libext+` on-demand cells, tracks
 /// `` `celldefine `` cells, and prepares Clause 33 `config` rules on `cu` before elaboration.
-[[nodiscard]] Status PrepareConfigAndLibraries(lang::SourceManager& sources,
-                                               const std::vector<uint32_t>& primary_fids,
-                                               lang::CompilationUnit& cu,
-                                               const CompileOptions& options,
-                                               const lang::PreprocessOptions& pp_opts,
-                                               const lang::FeatureFlags& parse_features,
-                                               DiagnosticBag& diags, ConfigLibState& state);
+[[nodiscard]] Status PrepareConfigAndLibraries(
+    CompileResult& result, const std::vector<uint32_t>& primary_fids,
+    PreparedCompilationUnits& prepared, const CompileOptions& options,
+    const lang::PreprocessOptions& pp_opts, const lang::FeatureFlags& parse_features,
+    ConfigLibState& state, std::vector<ProtectedEnvelopeMeta>* ip_envelopes = nullptr,
+    std::vector<std::pair<std::string, std::string>>* redacted_buffers = nullptr);
 
 /// Runs IEEE §33.4.1 hierarchical config resolution (`instance`/`cell` `liblist`/`use`,
 /// including generate-scope prefixes) against `elab`. Returns `true` if `cu` was updated

@@ -4,6 +4,10 @@
 
 #include <fmt/format.h>
 
+#include <cctype>
+#include <charconv>
+#include <cmath>
+#include <limits>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -15,6 +19,107 @@
 #include "tcl_internal.hpp"
 
 namespace svpp::tcl::detail {
+
+bool ParseU64Strict(std::string_view raw, uint64_t& out) {
+  if (raw.find('\0') != std::string_view::npos) {
+    return false;
+  }
+  const std::string_view s = base::TrimAscii(raw);
+  if (s.empty() || std::isdigit(static_cast<unsigned char>(s.front())) == 0) {
+    return false;
+  }
+  uint64_t val = 0;
+  const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val, 10);
+  if (ec != std::errc{} || ptr != s.data() + s.size()) {
+    return false;
+  }
+  out = val;
+  return true;
+}
+
+bool ParseI64Strict(std::string_view raw, int64_t& out) {
+  if (raw.find('\0') != std::string_view::npos) {
+    return false;
+  }
+  const std::string_view s = base::TrimAscii(raw);
+  if (s.empty() || s.front() == '+') {
+    return false;
+  }
+  if (s.front() == '-') {
+    if (s.size() < 2u || std::isdigit(static_cast<unsigned char>(s[1])) == 0) {
+      return false;
+    }
+  } else if (std::isdigit(static_cast<unsigned char>(s.front())) == 0) {
+    return false;
+  }
+  int64_t val = 0;
+  const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val, 10);
+  if (ec != std::errc{} || ptr != s.data() + s.size()) {
+    return false;
+  }
+  out = val;
+  return true;
+}
+
+bool ParseU32Strict(std::string_view raw, uint32_t& out) {
+  uint64_t v = 0;
+  if (!ParseU64Strict(raw, v) || v > std::numeric_limits<uint32_t>::max()) {
+    return false;
+  }
+  out = static_cast<uint32_t>(v);
+  return true;
+}
+
+bool ParseDoubleStrict(std::string_view raw, double& out) {
+  if (raw.find('\0') != std::string_view::npos) {
+    return false;
+  }
+  const std::string_view s = base::TrimAscii(raw);
+  if (s.empty() || s.front() == '+') {
+    return false;
+  }
+  double val = 0.0;
+  const auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), val);
+  if (ec != std::errc{} || ptr != s.data() + s.size() || !std::isfinite(val)) {
+    return false;
+  }
+  out = val;
+  return true;
+}
+
+Result<uint64_t> ParseTimeTokens(const std::vector<std::string_view>& args, size_t& idx,
+                                 ir::TimescaleInfo ts) {
+  if (idx >= args.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, "missing simulation time argument"));
+  }
+  const std::string_view first = args[idx];
+  if (first.find('\0') != std::string_view::npos) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, "simulation time contains embedded NUL"));
+  }
+  auto is_time_unit = [](std::string_view tok) -> bool {
+    const std::string low = base::ToLowerAscii(base::TrimAscii(tok));
+    return low == "fs" || low == "ps" || low == "ns" || low == "us" || low == "ms" || low == "s";
+  };
+  if (idx + 1u < args.size() && is_time_unit(args[idx + 1u])) {
+    std::string combined(first);
+    combined.push_back(' ');
+    combined.append(args[idx + 1u]);
+    auto parsed = control::ParseSimTimeTicks(combined, ts);
+    if (!parsed.has_value()) {
+      return std::unexpected(parsed.error());
+    }
+    idx += 2u;
+    return *parsed;
+  }
+  auto parsed = control::ParseSimTimeTicks(first, ts);
+  if (!parsed.has_value()) {
+    return std::unexpected(parsed.error());
+  }
+  idx += 1u;
+  return *parsed;
+}
 
 namespace {
 
@@ -85,7 +190,7 @@ void RegisterWaveAndSubsystemCommands(EngineState& state) {
           uint64_t limit_bytes = 0u;
           for (size_t i = 2u; i < args.size(); ++i) {
             const std::string_view tok = args[i];
-            if (tok == "-fst") {
+            if (tok == "-fst" || tok == "-shm") {
               fmt = control::DumpFormat::kFst;
               fmt_explicit = true;
             } else if (tok == "-vcd") {
@@ -224,7 +329,7 @@ void RegisterWaveAndSubsystemCommands(EngineState& state) {
               }
             } else if (tok == "-memories" || tok == "-aggregates") {
               memories = true;
-            } else if (tok == "-all" || tok == "-ports" || tok == "-variables") {
+            } else if (tok == "-all" || tok == "-ports" || tok == "-variables" || tok == "-shm") {
               continue;
             } else if (!tok.starts_with('-')) {
               targets.push_back(state.ctrl.ResolvePath(tok));

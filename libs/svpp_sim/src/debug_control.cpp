@@ -74,6 +74,10 @@ std::string_view StopReasonName(StopReason reason) noexcept {
       return "none";
     case StopReason::kFinished:
       return "finished";
+    case StopReason::kStopped:
+      return "stopped";
+    case StopReason::kDebugStop:
+      return "debug_stop";
     case StopReason::kEventExhausted:
       return "event_exhausted";
     case StopReason::kTimeLimit:
@@ -361,13 +365,31 @@ std::optional<ParsedPlusargValue> MatchValuePlusarg(const std::vector<std::strin
     return std::nullopt;
   }
   const char spec = static_cast<char>(std::tolower(static_cast<unsigned char>(fmt_str[spec_idx])));
+  const std::string_view suffix = fmt_str.substr(spec_idx + 1u);
   const uint32_t w = std::max<uint32_t>(1u, dest_width);
+
+  auto is_valid_hex = [](char c) noexcept {
+    const auto u = static_cast<unsigned char>(c);
+    return std::isxdigit(u) != 0 || c == 'x' || c == 'X' || c == 'z' || c == 'Z' || c == '?';
+  };
+  auto is_valid_bin = [](char c) noexcept {
+    return c == '0' || c == '1' || c == 'x' || c == 'X' || c == 'z' || c == 'Z' || c == '?';
+  };
+  auto is_valid_oct = [](char c) noexcept {
+    return (c >= '0' && c <= '7') || c == 'x' || c == 'X' || c == 'z' || c == 'Z' || c == '?';
+  };
 
   for (const std::string& arg : plusargs) {
     if (!arg.starts_with(prefix)) {
       continue;
     }
-    const std::string_view val_sv = std::string_view(arg).substr(prefix.size());
+    std::string_view val_sv = std::string_view(arg).substr(prefix.size());
+    if (!suffix.empty()) {
+      if (!val_sv.ends_with(suffix)) {
+        continue;
+      }
+      val_sv.remove_suffix(suffix.size());
+    }
     if (spec == 's') {
       return ParsedPlusargValue{
           .is_string = true,
@@ -383,14 +405,14 @@ std::optional<ParsedPlusargValue> MatchValuePlusarg(const std::vector<std::strin
         cleaned.push_back(c);
       }
     }
-    if (cleaned.empty()) {
-      return std::nullopt;
+    if (cleaned.empty() || std::isspace(static_cast<unsigned char>(cleaned.front())) != 0) {
+      continue;
     }
     char* end = nullptr;
     if (spec == 'f' || spec == 'g' || spec == 'e') {
       const double dv = std::strtod(cleaned.c_str(), &end);
-      if (end == cleaned.c_str()) {
-        return std::nullopt;
+      if (end == cleaned.c_str() || *end != '\0') {
+        continue;
       }
       return ParsedPlusargValue{
           .is_string = false,
@@ -407,8 +429,8 @@ std::optional<ParsedPlusargValue> MatchValuePlusarg(const std::vector<std::strin
         return ParsedPlusargValue{.is_string = false, .bits = Logic4::AllZ(w, dest_signed)};
       }
       const long long v = std::strtoll(cleaned.c_str(), &end, 10);
-      if (end == cleaned.c_str()) {
-        return std::nullopt;
+      if (end == cleaned.c_str() || *end != '\0') {
+        continue;
       }
       return ParsedPlusargValue{
           .is_string = false,
@@ -416,9 +438,12 @@ std::optional<ParsedPlusargValue> MatchValuePlusarg(const std::vector<std::strin
       };
     }
     if (spec == 'u') {
+      if (cleaned.front() == '-') {
+        continue;
+      }
       const unsigned long long v = std::strtoull(cleaned.c_str(), &end, 10);
-      if (end == cleaned.c_str()) {
-        return std::nullopt;
+      if (end == cleaned.c_str() || *end != '\0') {
+        continue;
       }
       return ParsedPlusargValue{
           .is_string = false,
@@ -430,26 +455,36 @@ std::optional<ParsedPlusargValue> MatchValuePlusarg(const std::vector<std::strin
       if (hex.starts_with("0x") || hex.starts_with("0X")) {
         hex = hex.substr(2);
       }
+      if (hex.empty() || !std::ranges::all_of(hex, is_valid_hex)) {
+        continue;
+      }
       const std::string sv_lit = fmt::format("{}'h{}", w, hex);
       if (auto lv = Logic4::ParseSvLiteral(sv_lit); lv.has_value()) {
         return ParsedPlusargValue{.is_string = false, .bits = lv->Resize(w, dest_signed)};
       }
-      return std::nullopt;
+      continue;
     }
     if (spec == 'b') {
+      if (!std::ranges::all_of(cleaned, is_valid_bin)) {
+        continue;
+      }
       const std::string sv_lit = fmt::format("{}'b{}", w, cleaned);
       if (auto lv = Logic4::ParseSvLiteral(sv_lit); lv.has_value()) {
         return ParsedPlusargValue{.is_string = false, .bits = lv->Resize(w, dest_signed)};
       }
-      return std::nullopt;
+      continue;
     }
     if (spec == 'o') {
+      if (!std::ranges::all_of(cleaned, is_valid_oct)) {
+        continue;
+      }
       const std::string sv_lit = fmt::format("{}'o{}", w, cleaned);
       if (auto lv = Logic4::ParseSvLiteral(sv_lit); lv.has_value()) {
         return ParsedPlusargValue{.is_string = false, .bits = lv->Resize(w, dest_signed)};
       }
-      return std::nullopt;
+      continue;
     }
+    return std::nullopt;
   }
   return std::nullopt;
 }

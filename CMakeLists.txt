@@ -95,6 +95,32 @@ include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
 install(TARGETS svpp RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+if(NOT WIN32)
+  install(CODE "
+    file(MAKE_DIRECTORY \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}\")
+    execute_process(
+      COMMAND \"${CMAKE_COMMAND}\" -E create_symlink svpp
+              \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/sv++\"
+      RESULT_VARIABLE _svpp_rc
+    )
+    if(NOT _svpp_rc EQUAL 0)
+      message(FATAL_ERROR \"Failed to create sv++ symlink (exit \${_svpp_rc})\")
+    endif()
+  ")
+else()
+  install(CODE "
+    file(MAKE_DIRECTORY \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}\")
+    execute_process(
+      COMMAND \"${CMAKE_COMMAND}\" -E copy_if_different
+              \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/svpp.exe\"
+              \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${CMAKE_INSTALL_BINDIR}/sv++.exe\"
+      RESULT_VARIABLE _svpp_rc
+    )
+    if(NOT _svpp_rc EQUAL 0)
+      message(FATAL_ERROR \"Failed to install sv++.exe alias (exit \${_svpp_rc})\")
+    endif()
+  ")
+endif()
 install(FILES libs/svpp_sdk/include/svpp/sdk.hpp
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/svpp")
 install(FILES libs/svpp_dpi/include/svpp/dpi/svdpi.h

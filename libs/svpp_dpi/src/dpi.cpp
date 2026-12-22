@@ -43,6 +43,7 @@
 #include <unordered_map>
 
 #include "dpi_internal.hpp"
+#include "svpp/base/fs_util.hpp"
 
 namespace svpp::dpi {
 
@@ -167,26 +168,56 @@ DpiLibrary& DpiLibrary::operator=(DpiLibrary&& other) noexcept {
 }
 
 Result<DpiLibrary> DpiLibrary::Open(const std::filesystem::path& path) {
+  return Open(path, {});
+}
+
+Result<DpiLibrary> DpiLibrary::Open(const std::filesystem::path& path,
+                                    std::span<const std::filesystem::path> search_roots) {
   RetainDpiAbiSymbols();
+  auto try_open = [](const std::filesystem::path& cand, std::string& err_out) -> void* {
 #ifdef _WIN32
-  void* h = static_cast<void*>(::LoadLibraryW(path.c_str()));
-  if (h == nullptr) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kIo,
-        fmt::format("LoadLibraryW('{}') failed (err={})", path.string(), ::GetLastError())));
-  }
+    void* h = static_cast<void*>(::LoadLibraryW(cand.c_str()));
+    if (h == nullptr) {
+      err_out = fmt::format("LoadLibraryW('{}') failed (err={})", cand.string(), ::GetLastError());
+    }
+    return h;
 #else
-  void* h = ::dlopen(path.c_str(), RTLD_NOW | RTLD_LOCAL);
-  if (h == nullptr) {
-    const char* err = ::dlerror();
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("dlopen('{}') failed: {}", path.string(),
-                                                err != nullptr ? err : "unknown error")));
-  }
+    void* h = ::dlopen(cand.c_str(), RTLD_NOW | RTLD_LOCAL);
+    if (h == nullptr) {
+      const char* err = ::dlerror();
+      err_out = fmt::format("dlopen('{}') failed: {}", cand.string(),
+                            err != nullptr ? err : "unknown error");
+    }
+    return h;
 #endif
-  DpiLibrary lib;
-  lib.handle_ = h;
-  return lib;
+  };
+
+  const auto candidates = base::CollectSharedLibCandidates(path, search_roots);
+  std::string last_err;
+  bool tried_existing = false;
+  for (const std::filesystem::path& cand : candidates) {
+    std::error_code ec;
+    if (!std::filesystem::exists(cand, ec)) {
+      continue;
+    }
+    tried_existing = true;
+    if (void* h = try_open(cand, last_err); h != nullptr) {
+      DpiLibrary lib;
+      lib.handle_ = h;
+      return lib;
+    }
+  }
+  if (!tried_existing) {
+    if (void* h = try_open(path, last_err); h != nullptr) {
+      DpiLibrary lib;
+      lib.handle_ = h;
+      return lib;
+    }
+  }
+  return std::unexpected(Error::Make(
+      ErrorCode::kIo, last_err.empty()
+                          ? fmt::format("failed to open DPI library '{}'", path.string())
+                          : std::move(last_err)));
 }
 
 Result<void*> DpiLibrary::LookupRaw(std::string_view symbol) const {
@@ -326,8 +357,23 @@ void DpiRuntime::RegisterBuiltinHandler(std::string c_name, BuiltinHandler handl
   builtins_.insert_or_assign(std::move(c_name), std::move(handler));
 }
 
+void DpiRuntime::AddSearchRoot(std::filesystem::path root) {
+  if (!root.empty()) {
+    search_roots_.push_back(std::move(root));
+  }
+}
+
 Status DpiRuntime::LoadLibrary(const std::filesystem::path& path) {
-  SVPP_ASSIGN_OR_RETURN(DpiLibrary lib, DpiLibrary::Open(path));
+  return LoadLibrary(path, {});
+}
+
+Status DpiRuntime::LoadLibrary(const std::filesystem::path& path,
+                               std::span<const std::filesystem::path> search_roots) {
+  std::vector<std::filesystem::path> all_roots;
+  all_roots.reserve(search_roots.size() + search_roots_.size());
+  all_roots.insert(all_roots.end(), search_roots.begin(), search_roots.end());
+  all_roots.insert(all_roots.end(), search_roots_.begin(), search_roots_.end());
+  SVPP_ASSIGN_OR_RETURN(DpiLibrary lib, DpiLibrary::Open(path, all_roots));
   libs_.push_back(std::move(lib));
   lib_paths_.push_back(path.string());
   return OkStatus();

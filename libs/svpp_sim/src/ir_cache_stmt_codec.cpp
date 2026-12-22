@@ -145,6 +145,7 @@ Status WriteStmt(BinWriter& w, const ir::IrStmt* stmt) {
           w.U8(18u);
           w.Bool(n.is_stop);
           w.Bool(n.is_exit);
+          SVPP_RETURN_IF_ERROR(WriteExpr(w, n.diag_level.get()));
         } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
           w.U8(19u);
           w.U8(static_cast<uint8_t>(n.kind));
@@ -369,7 +370,8 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
       ir::FinishIrStmt fn;
       fn.is_stop = r.Bool();
       fn.is_exit = r.Bool();
-      st->node = fn;
+      SVPP_ASSIGN_OR_RETURN(fn.diag_level, ReadExpr(r));
+      st->node = std::move(fn);
       break;
     }
     case 19u: {

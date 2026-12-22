@@ -45,6 +45,7 @@
 #include <vector>
 
 #include "checkpoint_internal.hpp"
+#include "svpp/base/fs_util.hpp"
 #include "svpp/base/text_util.hpp"
 
 namespace svpp::sim {
@@ -406,6 +407,7 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
   const uint64_t checksum = base::Fnv1a64(std::span<const uint8_t>(file_buf.buf));
   file_buf.U64(checksum);
 
+  SVPP_RETURN_IF_ERROR(base::EnsureParentDir(path));
   std::ofstream out(path, std::ios::binary | std::ios::trunc);
   if (!out.is_open()) {
     return std::unexpected(

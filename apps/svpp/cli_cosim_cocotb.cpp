@@ -14,7 +14,10 @@
 #include <string_view>
 #include <vector>
 
+#include "cli_compat.hpp"
 #include "cli_internal.hpp"
+#include "cli_log.hpp"
+#include "svpp/base/fs_util.hpp"
 #include "svpp/sc/cosim.hpp"
 #include "svpp/vpi/vpi.hpp"
 
@@ -39,6 +42,33 @@ class WaveDbRefAdapter final : public svpp::sc::ScModelAdapter {
   uint64_t cur_time_ = 0;
 };
 
+bool MatchCosimVal(int argc, char** argv, int& i, std::initializer_list<std::string_view> flags,
+                   std::string_view& val_out, svpp::Status& err_out) {
+  const std::string_view arg(argv[i]);
+  for (const std::string_view flag : flags) {
+    if (arg == flag) {
+      if (i + 1 >= argc) {
+        err_out = std::unexpected(
+            svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                              fmt::format("missing argument for option '{}'", flag)));
+        return true;
+      }
+      val_out = argv[++i];
+      return true;
+    }
+    if (arg.size() > flag.size() && arg.starts_with(flag) && arg[flag.size()] == '=') {
+      val_out = arg.substr(flag.size() + 1u);
+      if (val_out.empty()) {
+        err_out = std::unexpected(
+            svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                              fmt::format("missing argument for option '{}'", flag)));
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 int HandleCosimSubcommand(int argc, char** argv) {
@@ -58,12 +88,18 @@ int HandleCosimSubcommand(int argc, char** argv) {
       continue;
     }
     const std::string_view arg(argv[i]);
+    if (arg == "-h" || arg == "--help") {
+      fmt::print(
+          "usage: sv++ cosim <dut.sv> [--ref <ref.sv|ref.vcd>] [--bind ...] "
+          "[--strict-xguard]\n");
+      return 0;
+    }
     if (arg == "--ref") {
       if (i + 1 >= argc) {
         fmt::print(stderr, "error: missing argument for option '--ref'\n");
         return static_cast<int>(svpp::ExitCode::kUsage);
       }
-      ref_path = argv[++i];
+      ref_path = ResolveCliPath(in.cli_cwd, argv[++i]);
     } else if (arg == "--strict-xguard") {
       strict_xguard = true;
     } else if (arg == "--bind") {
@@ -82,7 +118,7 @@ int HandleCosimSubcommand(int argc, char** argv) {
           break;
         }
         parts.emplace_back(spec.substr(start, colon - start));
-        start = colon + 1;
+        start = colon + 1u;
       }
       if (!parts.empty() && !parts[0].empty()) {
         svpp::sc::PortBinding b;
@@ -96,15 +132,16 @@ int HandleCosimSubcommand(int argc, char** argv) {
       fmt::print(stderr, "error: unknown option '{}' for 'sv++ cosim'\n", arg);
       return static_cast<int>(svpp::ExitCode::kUsage);
     } else {
-      in.files.emplace_back(in.cli_cwd.has_value() && std::filesystem::path(arg).is_relative()
-                                ? (*in.cli_cwd / arg)
-                                : std::filesystem::path(arg));
+      in.files.push_back(ResolveCliPath(in.cli_cwd, arg));
     }
   }
 
   if (in.files.empty() && in.comp_opts.libmap_files.empty()) {
     fmt::print(stderr, "usage: sv++ cosim <dut.sv> [--ref <ref.sv|ref.vcd>] [--bind ...]\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
+  }
+  if (ref_path.has_value()) {
+    ref_path = ResolveCliPath(in.cli_cwd, ref_path->string());
   }
   auto design = svpp::frontend::CompileFiles(in.files, in.comp_opts);
   if (!design.has_value()) {
@@ -151,6 +188,10 @@ int HandleCosimSubcommand(int argc, char** argv) {
   svpp::sim::RunOptions ropts;
   ropts.max_time = max_time;
   ropts.xprop = in.xprop;
+  ropts.prng_seed = in.seed.value_or(1u);
+  if (in.cli_cwd.has_value()) {
+    ropts.work_dir = *in.cli_cwd;
+  }
   ApplyRuntimeLimits(in.limits, ropts);
   ropts.stop_flag = sig_guard.StopFlag();
   auto rep = coord.Run(ropts);
@@ -192,83 +233,143 @@ int HandleCocotbSubcommand(int argc, char** argv) {
   ParsedInputs in;
   std::optional<uint64_t> max_time;
   std::string py_module;
+  std::optional<std::string> testcase_filter;
+  std::optional<std::filesystem::path> results_xml_opt;
   std::optional<std::filesystem::path> py_bin;
   std::optional<std::filesystem::path> py_path;
   std::optional<std::filesystem::path> vcd_path;
   std::optional<std::filesystem::path> fst_path;
   svpp::wavedb::FstDumpFilter fst_filter;
+  bool end_of_options = false;
 
   for (int i = 2; i < argc; ++i) {
-    svpp::Status st = svpp::OkStatus();
-    if (TryConsumeCommonOption(argc, argv, i, in, max_time, st)) {
-      if (!st.has_value()) {
-        fmt::print(stderr, "{}\n", st.error().Format());
-        return static_cast<int>(st.error().CliExitCode());
-      }
-      continue;
-    }
     const std::string_view arg(argv[i]);
-    auto need_val = [&]() -> bool {
-      if (i + 1 >= argc) {
-        fmt::print(stderr, "error: missing argument for option '{}'\n", arg);
-        return false;
+    if (!end_of_options) {
+      if (arg == "--") {
+        end_of_options = true;
+        continue;
       }
-      return true;
-    };
-    if (arg == "--module" || arg == "-m") {
-      if (!need_val()) {
+      if (arg == "-h" || arg == "--help") {
+        fmt::print(
+            "usage: sv++ cocotb [options] <file.sv>... --module <py_mod> [--pythonpath <dir>] "
+            "[--testcase <name>] [--seed <N>] [--results-xml <path>]\n");
+        return 0;
+      }
+      svpp::Status st = svpp::OkStatus();
+      if (TryConsumeCommonOption(argc, argv, i, in, max_time, st)) {
+        if (!st.has_value()) {
+          fmt::print(stderr, "{}\n", st.error().Format());
+          return static_cast<int>(st.error().CliExitCode());
+        }
+        continue;
+      }
+      std::string_view val;
+      svpp::Status opt_err = svpp::OkStatus();
+      if (MatchCosimVal(argc, argv, i, {"--module", "-m"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          fmt::print(stderr, "{}\n", opt_err.error().Format());
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        py_module = std::string(val);
+        continue;
+      }
+      if (MatchCosimVal(argc, argv, i, {"--testcase"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          fmt::print(stderr, "{}\n", opt_err.error().Format());
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        testcase_filter = std::string(val);
+        continue;
+      }
+      if (MatchCosimVal(argc, argv, i, {"--results-xml"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          fmt::print(stderr, "{}\n", opt_err.error().Format());
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        results_xml_opt = ResolveCliPath(in.cli_cwd, val);
+        continue;
+      }
+      if (MatchCosimVal(argc, argv, i, {"--python"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          fmt::print(stderr, "{}\n", opt_err.error().Format());
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        py_bin = ResolveCliPath(in.cli_cwd, val);
+        continue;
+      }
+      if (MatchCosimVal(argc, argv, i, {"--pythonpath"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          fmt::print(stderr, "{}\n", opt_err.error().Format());
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        py_path = ResolveCliPath(in.cli_cwd, val);
+        continue;
+      }
+      if (MatchCosimVal(argc, argv, i, {"--vcd"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          fmt::print(stderr, "{}\n", opt_err.error().Format());
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        vcd_path = ResolveCliPath(in.cli_cwd, val);
+        continue;
+      }
+      if (MatchCosimVal(argc, argv, i, {"--fst"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          fmt::print(stderr, "{}\n", opt_err.error().Format());
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        fst_path = ResolveCliPath(in.cli_cwd, val);
+        continue;
+      }
+      if (MatchCosimVal(argc, argv, i, {"--fst-depth"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          fmt::print(stderr, "{}\n", opt_err.error().Format());
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        auto d = ParseCliU32("--fst-depth", val);
+        if (!d.has_value()) {
+          fmt::print(stderr, "{}\n", d.error().Format());
+          return static_cast<int>(d.error().CliExitCode());
+        }
+        fst_filter.depth = *d;
+        continue;
+      }
+      if (MatchCosimVal(argc, argv, i, {"--fst-scope"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          fmt::print(stderr, "{}\n", opt_err.error().Format());
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        fst_filter.scope = std::string(val);
+        continue;
+      }
+      if (!arg.empty() && arg[0] == '-') {
+        fmt::print(stderr, "error: unknown option '{}' for 'sv++ cocotb'\n", arg);
         return static_cast<int>(svpp::ExitCode::kUsage);
       }
-      py_module = argv[++i];
-    } else if (arg == "--python") {
-      if (!need_val()) {
-        return static_cast<int>(svpp::ExitCode::kUsage);
-      }
-      py_bin = argv[++i];
-    } else if (arg == "--pythonpath") {
-      if (!need_val()) {
-        return static_cast<int>(svpp::ExitCode::kUsage);
-      }
-      py_path = argv[++i];
-    } else if (arg == "--vcd") {
-      if (!need_val()) {
-        return static_cast<int>(svpp::ExitCode::kUsage);
-      }
-      vcd_path = argv[++i];
-    } else if (arg == "--fst") {
-      if (!need_val()) {
-        return static_cast<int>(svpp::ExitCode::kUsage);
-      }
-      fst_path = argv[++i];
-    } else if (arg == "--fst-depth") {
-      if (!need_val()) {
-        return static_cast<int>(svpp::ExitCode::kUsage);
-      }
-      auto d = ParseCliU32(arg, argv[++i]);
-      if (!d.has_value()) {
-        fmt::print(stderr, "{}\n", d.error().Format());
-        return static_cast<int>(d.error().CliExitCode());
-      }
-      fst_filter.depth = *d;
-    } else if (arg == "--fst-scope") {
-      if (!need_val()) {
-        return static_cast<int>(svpp::ExitCode::kUsage);
-      }
-      fst_filter.scope = argv[++i];
-    } else if (!arg.empty() && arg[0] == '-') {
-      fmt::print(stderr, "error: unknown option '{}' for 'sv++ cocotb'\n", arg);
-      return static_cast<int>(svpp::ExitCode::kUsage);
-    } else {
-      in.files.emplace_back(in.cli_cwd.has_value() && std::filesystem::path(arg).is_relative()
-                                ? (*in.cli_cwd / arg)
-                                : std::filesystem::path(arg));
     }
+    in.files.push_back(ResolveCliPath(in.cli_cwd, arg));
   }
 
   if (in.files.empty() || py_module.empty()) {
     fmt::print(stderr, "usage: sv++ cocotb <file.sv>... --module <py_mod> [--pythonpath <dir>]\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
+  if (py_bin.has_value()) {
+    py_bin = ResolveCliPath(in.cli_cwd, py_bin->string());
+  }
+  if (py_path.has_value()) {
+    py_path = ResolveCliPath(in.cli_cwd, py_path->string());
+  }
+  if (vcd_path.has_value()) {
+    vcd_path = ResolveCliPath(in.cli_cwd, vcd_path->string());
+  }
+  if (fst_path.has_value()) {
+    fst_path = ResolveCliPath(in.cli_cwd, fst_path->string());
+  }
+  if (results_xml_opt.has_value()) {
+    results_xml_opt = ResolveCliPath(in.cli_cwd, results_xml_opt->string());
+  }
+
   auto env = svpp::vpi::DiscoverCocotbEnv(py_bin);
   if (!env.has_value()) {
     fmt::print(stderr, "{}\n", env.error().Format());
@@ -279,22 +380,25 @@ int HandleCocotbSubcommand(int argc, char** argv) {
     fmt::print(stderr, "{}\n", design.error().Format());
     return static_cast<int>(design.error().CliExitCode());
   }
-  if (in.timescale_override.has_value()) {
-    design->timescale = *in.timescale_override;
-  }
 
+  const uint32_t crv_seed = in.seed.value_or(1u);
   ScopedSignalStopGuard sig_guard;
   svpp::sim::RunOptions ropts;
   ropts.max_time = max_time;
   ropts.vcd_path = vcd_path;
   ropts.plusargs = in.plusargs;
+  ropts.prng_seed = crv_seed;
   ropts.xprop = in.xprop;
+  if (in.cli_cwd.has_value()) {
+    ropts.work_dir = *in.cli_cwd;
+  }
   ApplyRuntimeLimits(in.limits, ropts);
   ropts.stop_flag = sig_guard.StopFlag();
 
   CliSimSession sess;
   CliSimBootstrapOptions bopts;
   bopts.sim_only = true;
+  bopts.crv_seed = crv_seed;
   bopts.fst_path = fst_path;
   bopts.fst_filter = fst_filter;
   bopts.attach_fst_recorder = true;
@@ -309,18 +413,46 @@ int HandleCocotbSubcommand(int argc, char** argv) {
     vlog_args.emplace_back(argv[i]);
   }
 
-  const char* res_env = std::getenv("COCOTB_RESULTS_FILE");
-  const std::filesystem::path results_xml = (res_env != nullptr && res_env[0] != '\0')
-                                                ? std::filesystem::path(res_env)
-                                                : std::filesystem::path("results.xml");
+  if (testcase_filter.has_value()) {
+    SetProcessEnvVar("COCOTB_TEST_FILTER", testcase_filter->c_str());
+    SetProcessEnvVar("TESTCASE", testcase_filter->c_str());
+  }
+  if (in.seed.has_value()) {
+    const std::string seed_str = std::to_string(*in.seed);
+    SetProcessEnvVar("COCOTB_RANDOM_SEED", seed_str.c_str());
+    SetProcessEnvVar("RANDOM_SEED", seed_str.c_str());
+  }
+
+  std::filesystem::path results_xml;
+  if (results_xml_opt.has_value()) {
+    if (auto dst = svpp::base::EnsureParentDir(*results_xml_opt); !dst.has_value()) {
+      fmt::print(stderr, "{}\n", dst.error().Format());
+      return static_cast<int>(dst.error().CliExitCode());
+    }
+    results_xml = *results_xml_opt;
+    const std::string rxs = results_xml.string();
+    SetProcessEnvVar("COCOTB_RESULTS_FILE", rxs.c_str());
+  } else {
+    const char* res_env = std::getenv("COCOTB_RESULTS_FILE");
+    results_xml = (res_env != nullptr && res_env[0] != '\0')
+                      ? std::filesystem::path(res_env)
+                      : ResolveCliPath(in.cli_cwd, "results.xml");
+  }
+
   std::error_code ec;
-  const auto pre_mtime = std::filesystem::exists(results_xml, ec)
+  const auto pre_mtime = (std::filesystem::exists(results_xml, ec) && !ec)
                              ? std::optional(std::filesystem::last_write_time(results_xml, ec))
                              : std::nullopt;
 
   svpp::vpi::VpiSession vpi(*design, *sess.kernel);
   vpi.SetProductVersion(std::string(kSvppVersion));
   vpi.SetVlogArgs(std::move(vlog_args));
+  for (const auto& root : in.sv_roots) {
+    vpi.AddSearchRoot(root);
+  }
+  if (in.cli_cwd.has_value()) {
+    vpi.AddSearchRoot(*in.cli_cwd);
+  }
   for (const auto& vlib : in.vpi_libs) {
     if (auto st = vpi.LoadPlugin(vlib); !st.has_value()) {
       fmt::print(stderr, "{}\n", st.error().Format());
@@ -352,9 +484,13 @@ int HandleCocotbSubcommand(int argc, char** argv) {
   if (const int sig = sig_guard.ReceivedSignal(); sig != 0) {
     return 128 + sig;
   }
-  if (std::filesystem::exists(results_xml, ec)) {
+
+  bool results_updated = false;
+  ec.clear();
+  if (std::filesystem::exists(results_xml, ec) && !ec) {
     const auto post_mtime = std::filesystem::last_write_time(results_xml, ec);
-    if (!pre_mtime.has_value() || post_mtime != *pre_mtime) {
+    if (!ec && (!pre_mtime.has_value() || post_mtime != *pre_mtime)) {
+      results_updated = true;
       std::ifstream xml_in(results_xml);
       std::string xml_text((std::istreambuf_iterator<char>(xml_in)),
                            std::istreambuf_iterator<char>());
@@ -363,6 +499,10 @@ int HandleCocotbSubcommand(int argc, char** argv) {
         return static_cast<int>(svpp::ExitCode::kRuntime);
       }
     }
+  }
+  if (!results_updated) {
+    fmt::print(stderr, "error: cocotb run did not produce or update '{}'\n", results_xml.string());
+    return static_cast<int>(svpp::ExitCode::kRuntime);
   }
   return 0;
 }

@@ -198,6 +198,8 @@ proc dump {args} {
   set i 0
   set open_file ""
   set open_type ""
+  set fid ""
+  set action ""
   set add_targets {}
   set depth 0
   set aggregates 0
@@ -214,6 +216,10 @@ proc dump {args} {
       if {$open_type ne "fst" && $open_type ne "vcd"} {
         error "dump: unsupported -type '$open_type' (expected fst or vcd)"
       }
+    } elseif {$tok eq "-fid"} {
+      if {$i + 1 >= $argc} { error "dump: -fid requires a database handle" }
+      incr i
+      set fid [lindex $args $i]
     } elseif {$tok eq "-add"} {
       if {$i + 1 >= $argc} { error "dump: -add requires a target" }
       incr i
@@ -224,27 +230,30 @@ proc dump {args} {
       set depth [lindex $args $i]
     } elseif {$tok eq "-aggregates"} {
       set aggregates 1
-    } elseif {$tok eq "-disable"} {
-      if {$argc != 1} { error "dump: -disable takes no additional arguments" }
-      ::svpp::probe -disable
-      return ""
-    } elseif {$tok eq "-enable"} {
-      if {$argc != 1} { error "dump: -enable takes no additional arguments" }
-      ::svpp::probe -enable
-      return ""
-    } elseif {$tok eq "-flush"} {
-      if {$argc != 1} { error "dump: -flush takes no additional arguments" }
-      ::svpp::database -flush
-      return ""
-    } elseif {$tok eq "-close"} {
-      if {$argc != 1} { error "dump: -close takes no additional arguments" }
-      ::svpp::database -close
-      return ""
+    } elseif {$tok eq "-disable" || $tok eq "-enable" || $tok eq "-flush" || $tok eq "-close"} {
+      if {$action ne ""} { error "dump: multiple control actions specified" }
+      set action $tok
     } else {
       error "dump: unknown option '$tok'"
     }
     incr i
   }
+  if {$action ne ""} {
+    if {$open_file ne "" || $open_type ne "" || [llength $add_targets] > 0 || $aggregates} {
+      error "dump: $action cannot be combined with -file/-type/-add"
+    }
+    if {$action eq "-disable"} {
+      if {$fid ne ""} { ::svpp::probe -disable -db $fid } else { ::svpp::probe -disable }
+    } elseif {$action eq "-enable"} {
+      if {$fid ne ""} { ::svpp::probe -enable -db $fid } else { ::svpp::probe -enable }
+    } elseif {$action eq "-flush"} {
+      if {$fid ne ""} { ::svpp::database -flush $fid } else { ::svpp::database -flush }
+    } elseif {$action eq "-close"} {
+      if {$fid ne ""} { ::svpp::database -close $fid } else { ::svpp::database -close }
+    }
+    return ""
+  }
+  set created_fid ""
   if {$open_file ne ""} {
     set ocmd [list ::svpp::database -open]
     if {$open_type eq "fst"} {
@@ -253,15 +262,19 @@ proc dump {args} {
       lappend ocmd -vcd
     }
     lappend ocmd -into $open_file -default
-    {*}$ocmd
+    if {$fid ne ""} {
+      lappend ocmd $fid
+    }
+    set created_fid [{*}$ocmd]
   }
   if {[llength $add_targets] > 0} {
     set pcmd [list ::svpp::probe -create -depth $depth]
+    if {$fid ne ""} { lappend pcmd -db $fid }
     if {$aggregates} { lappend pcmd -memories }
     foreach t $add_targets { lappend pcmd $t }
     {*}$pcmd
   }
-  return ""
+  return $created_fid
 }
 )tcl";
 

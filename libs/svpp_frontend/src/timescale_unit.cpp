@@ -282,7 +282,12 @@ void CollectUnitTimescales(CompileResult& result, const std::vector<uint32_t>& i
         out.finest_precision_exp.has_value() ? std::min(*out.finest_precision_exp, p_exp) : p_exp;
   };
   if (!has_directive && !has_time_decl) {
-    if (options.timescale_override.has_value()) {
+    if (options.override_timescale.has_value()) {
+      out.forced_override_timescale = *options.override_timescale;
+      out.unit_timescale = *options.override_timescale;
+      out.has_any_timescale = true;
+      out.finest_precision_exp = options.override_timescale->precision_exp;
+    } else if (options.timescale_override.has_value()) {
       out.unit_timescale = *options.timescale_override;
       out.has_any_timescale = true;
       update_finest(options.timescale_override->precision_exp);
@@ -543,7 +548,16 @@ void CollectUnitTimescales(CompileResult& result, const std::vector<uint32_t>& i
     }
   }
 
-  if (cu_unit.has_value() || cu_prec.has_value()) {
+  if (options.override_timescale.has_value()) {
+    out.forced_override_timescale = *options.override_timescale;
+    out.unit_timescale = *options.override_timescale;
+    out.finest_precision_exp = options.override_timescale->precision_exp;
+    out.has_any_timescale = true;
+    for (auto& [ename, ets] : out.element_timescales) {
+      (void)ename;
+      ets = *options.override_timescale;
+    }
+  } else if (cu_unit.has_value() || cu_prec.has_value()) {
     const int32_t u = cu_unit.value_or(fallback_ts.unit_exp);
     const int32_t p = cu_prec.value_or(std::min(u, fallback_ts.precision_exp));
     out.unit_timescale = ir::TimescaleInfo{.unit_exp = u, .precision_exp = p};

@@ -30,6 +30,7 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -121,9 +122,17 @@ class DpiLibrary {
   DpiLibrary& operator=(DpiLibrary&& other) noexcept;
 
   /// @brief Dynamically opens a compiled DPI-C shared library at @p path.
-  /// @param path Filesystem path to `.dylib`, `.so`, or `.dll`.
+  /// @param path Filesystem path to `.dylib`, `.so`, or `.dll` (extension optional per IEEE §35.5).
   /// @return Loaded `DpiLibrary` handle, or `ErrorCode::kIo` on load failure.
   [[nodiscard]] static Result<DpiLibrary> Open(const std::filesystem::path& path);
+
+  /// @brief Dynamically opens a compiled DPI-C shared library at @p path, probing IEEE 1800-2023
+  ///        §35.5 platform extensions, `lib` prefixes, and @p search_roots (`-sv_root`).
+  /// @param path Filesystem path (with or without extension) to the shared library.
+  /// @param search_roots Ordered `-sv_root` search directories for relative library paths.
+  /// @return Loaded `DpiLibrary` handle, or `ErrorCode::kIo` on load failure.
+  [[nodiscard]] static Result<DpiLibrary> Open(const std::filesystem::path& path,
+                                               std::span<const std::filesystem::path> search_roots);
 
   /// @brief Looks up a C symbol by name and casts it to function pointer `Fn`.
   /// @tparam Fn Target C function pointer type.
@@ -242,10 +251,23 @@ class DpiRuntime final : public sim::DpiDispatcher {
   /// @param handler Callable handling invocations of @p c_name.
   void RegisterBuiltinHandler(std::string c_name, BuiltinHandler handler);
 
-  /// @brief Loads a compiled C/C++ shared library (`.dylib`/`.so`) for `import "DPI-C"` resolution.
-  /// @param path Filesystem path to the shared library.
+  /// @brief Appends a `-sv_root` search directory consulted when loading relative DPI libraries.
+  /// @param root Directory path to append to the library search list.
+  void AddSearchRoot(std::filesystem::path root);
+
+  /// @brief Loads a compiled C/C++ shared library (`.dylib`/`.so`/`.dll`) for `import "DPI-C"`
+  ///        resolution, honoring configured `-sv_root` search directories.
+  /// @param path Filesystem path (extension optional per IEEE 1800-2023 §35.5).
   /// @return `OkStatus()` on success, or `ErrorCode::kIo` on load failure.
   [[nodiscard]] Status LoadLibrary(const std::filesystem::path& path);
+
+  /// @brief Loads a compiled C/C++ shared library using explicit @p search_roots in addition to
+  ///        configured `-sv_root` directories.
+  /// @param path Filesystem path (extension optional per IEEE 1800-2023 §35.5).
+  /// @param search_roots Extra `-sv_root` search directories probed for relative paths.
+  /// @return `OkStatus()` on success, or `ErrorCode::kIo` on load failure.
+  [[nodiscard]] Status LoadLibrary(const std::filesystem::path& path,
+                                   std::span<const std::filesystem::path> search_roots);
 
   /// @brief Explicitly allowlists a trusted directory for dynamic DPI library loading during
   ///        `RestoreMetadata()`. By default, checkpoints may only reference already-loaded
@@ -304,6 +326,7 @@ class DpiRuntime final : public sim::DpiDispatcher {
 
   std::vector<DpiLibrary> libs_;
   std::vector<std::string> lib_paths_;
+  std::vector<std::filesystem::path> search_roots_;
   std::vector<std::filesystem::path> trusted_ckpt_lib_dirs_;
   std::unordered_map<std::string, BuiltinHandler> builtins_;
   DpiScopeTable scopes_;

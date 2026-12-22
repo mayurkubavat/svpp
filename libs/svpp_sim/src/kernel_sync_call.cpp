@@ -346,12 +346,15 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                 EvalExpr(design, state, *node.value, locals, now, rec_depth, sub.return_width);
             if (sub.return_slot < sub.locals.size() &&
                 sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kString) {
-              locals[sub.return_slot] = Logic4::FromU64(64, InternLocalString(rv.str), false);
+              MutLocalSlot(sub.return_slot, locals) =
+                  Logic4::FromU64(64, InternLocalString(rv.str), false);
             } else if (sub.return_is_real) {
               const double dv = EvalValAsDouble(rv);
-              locals[sub.return_slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);
+              MutLocalSlot(sub.return_slot, locals) =
+                  Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);
             } else {
-              locals[sub.return_slot] = rv.logic.Resize(sub.return_width, sub.return_signed);
+              MutLocalSlot(sub.return_slot, locals) =
+                  rv.logic.Resize(sub.return_width, sub.return_signed);
             }
           }
           returned = true;
@@ -508,7 +511,9 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             TriggerEventHandle(h, now);
           }
         } else if constexpr (std::is_same_v<T, ir::FinishIrStmt>) {
-          stop_requested = true;
+          if (!node.is_exit) {
+            ExecFinishOrStop(design, state, node, stmt.loc, locals, now);
+          }
         } else if constexpr (std::is_same_v<T, ir::CastIrStmt>) {
           if (mut_state_for_calls_ != nullptr) {
             const EvalVal src_v = EvalExpr(design, state, *node.src, locals, now, rec_depth + 1);

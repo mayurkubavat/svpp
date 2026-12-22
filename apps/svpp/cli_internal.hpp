@@ -5,8 +5,8 @@
 /// Architectural invariants:
 ///   - `ParsedInputs` feeds compilation and simulation uniformly across all subcommands.
 ///   - `ClassifyRun` supplies `run`, `stats`, `batch`, and JUnit verdicts from one source of truth.
-///   - `CliSimSession` declares all hooks, recorders, and leaf engines BEFORE `kernel` so
-///     `kernel` is always detached and destroyed first.
+///   - `CliSimSession` declares all hooks, recorders, and leaf engines BEFORE `kernel` and
+///     `vpi` AFTER `kernel` so `vpi` detaches first, then `kernel`, then hooks/engines.
 
 #pragma once
 
@@ -32,6 +32,7 @@
 #include "svpp/sim/crv_port.hpp"
 #include "svpp/sim/kernel.hpp"
 #include "svpp/sim/lp_port.hpp"
+#include "svpp/vpi/vpi.hpp"
 #include "svpp/wavedb/fst.hpp"
 #include "svpp/wavedb/wavedb.hpp"
 
@@ -44,11 +45,20 @@ struct DiagCliOptions {
   bool explicit_format = false;
 };
 
+/// Parsed command-line or filelist SDF annotation specification (`-sdf`, `-sdfmin`, `-sdfmax`,
+/// `-sdftyp`).
+struct CliSdfSpec {
+  std::filesystem::path path;
+  std::string scope_path;
+  std::optional<svpp::ir::MtmCorner> corner;
+};
+
 struct ParsedInputs {
   svpp::frontend::CompileOptions comp_opts;
   DiagCliOptions diag_opts;
   std::vector<std::filesystem::path> files;
   std::vector<std::filesystem::path> sv_libs;
+  std::vector<std::filesystem::path> sv_roots;
   std::vector<std::filesystem::path> vpi_libs;
   std::optional<std::filesystem::path> upf_path;
   std::string lp_lint_str = "warn";
@@ -56,9 +66,21 @@ struct ParsedInputs {
   uint64_t lp_seed = 0x5EED1801ULL;
   std::optional<std::filesystem::path> lp_ucis_path;
   std::vector<std::string> plusargs;
-  std::optional<svpp::ir::TimescaleInfo> timescale_override;
+  std::vector<CliSdfSpec> sdf_specs;
+  std::optional<uint32_t> seed;
   bool enable_uvm = false;
+  bool enable_uvm_2020 = false;
+  bool enable_uvm_ms = false;
+  std::optional<std::filesystem::path> uvm_home;
   std::optional<std::filesystem::path> cli_cwd;
+  std::optional<std::filesystem::path> log_path;
+  bool compile_only = false;
+  bool quiet_mode = false;
+  bool compat_code_cov = false;
+  std::optional<std::string> compat_cm_dir;
+  std::optional<std::string> compat_cm_name;
+  std::optional<std::string> compat_cov_test;
+  std::optional<uint64_t> filelist_finish_time;
   RuntimeLimitOptions limits;
   svpp::sim::XPropOptions xprop;
 };
@@ -79,12 +101,13 @@ struct CliSimBootstrapOptions {
   std::optional<std::filesystem::path> fst_path;
   svpp::wavedb::FstDumpFilter fst_filter;
   bool attach_fst_recorder = true;
+  bool attach_vpi_session = false;
 };
 
-/// Owns a simulation `Kernel` together with its engines, DPI runtime, and FST recorder
-/// in strict safe-teardown order (`kernel` is ALWAYS destroyed before its hooks/engines).
+/// Owns a simulation `Kernel` together with its engines, DPI runtime, FST recorder, and optional
+/// VPI session in strict safe-teardown order (`vpi` detaches first, then `kernel`, then hooks).
 struct CliSimSession {
-  // Declared BEFORE `kernel` so reverse-order destruction tears down `kernel` first.
+  // Declared BEFORE `kernel` so reverse-order destruction tears down `kernel` before hooks/engines.
   std::unique_ptr<svpp::sim::PowerIntentEngine> lp_engine;
   std::unique_ptr<svpp::sim::ConstraintSolver> crv_solver;
   std::unique_ptr<svpp::sim::CoverageCollector> cov_collector;
@@ -93,6 +116,8 @@ struct CliSimSession {
   svpp::wavedb::FstWriter fst_writer;
   std::unique_ptr<svpp::wavedb::FstRecorder> fst_rec;
   std::unique_ptr<svpp::sim::Kernel> kernel;
+  // Declared AFTER `kernel` so `vpi` detaches its PhaseHook/UvmHdlHook while `kernel` is alive.
+  std::unique_ptr<svpp::vpi::VpiSession> vpi;
 
   CliSimSession() = default;
   ~CliSimSession();
@@ -105,10 +130,10 @@ svpp::Status BootstrapCliSimSession(svpp::ir::SimDesign& design, const ParsedInp
                                     const svpp::sim::RunOptions& run_opts,
                                     const CliSimBootstrapOptions& bopts, CliSimSession& out);
 
-svpp::Result<svpp::sim::RunResult> RunWithOptionalVpi(
-    svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel,
-    const std::vector<std::filesystem::path>& vpi_libs, int argc, char** argv,
-    std::string& vpi_log_out);
+svpp::Result<svpp::sim::RunResult> RunWithOptionalVpi(svpp::ir::SimDesign& design,
+                                                      svpp::sim::Kernel& kernel,
+                                                      const ParsedInputs& in, int argc, char** argv,
+                                                      std::string& vpi_log_out);
 
 void PrintBriefUsage();
 void PrintHelp();
@@ -128,6 +153,9 @@ struct RunOutcome {
 
 RunOutcome ClassifyRun(const svpp::ir::SimDesign& design, const svpp::sim::RunResult& res);
 const char* VerdictName(RunVerdict verdict);
+[[nodiscard]] int ExitCodeForRun(const RunOutcome& outcome, bool strict_time_limit_hit) noexcept;
+void EmitRunVerdictStderr(const svpp::sim::RunResult& res, const RunOutcome& outcome,
+                          bool has_save_ckpt, bool quiet_mode);
 std::string FormatRunJson(const svpp::sim::RunResult& res, std::string_view backend_name,
                           const RunOutcome& outcome, const svpp::Error* strict_error);
 std::string FormatStatsJson(const svpp::ir::SimDesign& design, const svpp::sim::RunResult& res,
@@ -142,10 +170,17 @@ void ParseKeyValue(std::string_view kv, std::unordered_map<std::string, std::str
 /// Strictly parses an unsigned 32-bit decimal integer.
 [[nodiscard]] svpp::Result<uint32_t> ParseCliU32(std::string_view flag, std::string_view raw);
 
+/// Resolves a CLI path against optional `-C` working directory when relative.
+[[nodiscard]] std::filesystem::path ResolveCliPath(
+    const std::optional<std::filesystem::path>& cli_cwd, std::string_view raw);
+
+/// Resolves the canonical path to the running `svpp` executable across macOS, Linux, and Windows.
+[[nodiscard]] std::filesystem::path ResolveSelfExecutablePath(const char* argv0);
+
 svpp::Result<std::unique_ptr<svpp::sim::PowerIntentEngine>> MakePowerEngineIfConfigured(
     const ParsedInputs& in);
 svpp::Status ParseFilelist(const std::filesystem::path& fl_path, bool relative_to_filelist,
-                           ParsedInputs& out, uint32_t depth = 0);
+                           ParsedInputs& out);
 svpp::Result<RecordedSim> CompileAndRecord(const ParsedInputs& in,
                                            std::optional<uint64_t> max_time);
 svpp::Result<svpp::wavedb::WaveDb> LoadWaveDbFromPath(const std::filesystem::path& p,
@@ -157,8 +192,16 @@ void PrintDiagnostics(const svpp::DiagnosticBag& bag, const svpp::lang::SourceMa
                       const DiagCliOptions& opts, bool legacy_json_mode,
                       bool to_stdout_on_structured);
 void PrintCliError(const svpp::Error& err, const DiagCliOptions& opts, bool legacy_json_mode);
+/// Controls which subcommand-sensitive compatibility flags are active during parsing.
+struct CompatOptionPolicy {
+  bool allow_compile_only = false;  ///< Enable `-c` / `-compile` / `--compile`.
+  bool allow_quiet = false;         ///< Enable `-q` / `-quiet` / `--quiet`.
+  bool allow_build_out = false;     ///< Enable `-o <out>` build-output compat switch (1-step only).
+};
+
 bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
-                            std::optional<uint64_t>& max_time, svpp::Status& err_out);
+                            std::optional<uint64_t>& max_time, svpp::Status& err_out,
+                            CompatOptionPolicy compat_policy = {});
 
 struct JunitTestCase {
   std::string classname;
@@ -188,11 +231,12 @@ int HandleSimulateSubcommand(int argc, char** argv);
 svpp::Result<svpp::ir::TimescaleInfo> ParseTimescaleFlag(std::string_view spec);
 struct CovUvmCliOptions;
 
-/// One ordered Tcl CLI action (`-input <file>` or `-do <file|cmd>`).
+/// One ordered Tcl CLI action (`-input <file>`, `-input @<cmd>`, or `-do <file|cmd>`).
 struct TclAction {
   enum class Kind : uint8_t {
     kInputFile = 0,
     kDoCmdOrFile = 1,
+    kInlineCmd = 2,
   };
   Kind kind = Kind::kInputFile;
   std::string value;
@@ -219,11 +263,13 @@ struct TclSessionContext {
   const std::optional<std::filesystem::path>* save_ckpt_path = nullptr;
   const std::optional<std::filesystem::path>* cov_out_path = nullptr;
   const std::optional<std::filesystem::path>* junit_path = nullptr;
+  const std::optional<std::filesystem::path>* first_user_file = nullptr;
   const CovUvmCliOptions* cov_uvm_opts = nullptr;
   const ScopedSignalStopGuard* sig_guard = nullptr;
   std::string_view backend_name = "scalar";
   bool json_mode = false;
   bool stats_json = false;
+  bool quiet_mode = false;
 };
 
 /// Consumes one Tcl CLI flag (`-ucli`, `-tcl`, `--tcl`, `-input`, `--input`, `--input=...`,
@@ -231,10 +277,11 @@ struct TclSessionContext {
 [[nodiscard]] bool TryConsumeTclOption(int argc, char** argv, int& i, TclCliOptions& tcl_opts,
                                        std::string& err);
 
-/// Consumes `-i <script>` as a UCLI input file only when `-ucli` is active and the following
-/// argument is clearly a non-flag script file (never swallowing flags or a sole design input).
+/// Consumes `-i <script>` as a unified Tcl input file when `-ucli` is active (before or after `-i`)
+/// and the following argument is clearly a non-flag, non-SV script file.
 [[nodiscard]] bool TryConsumeUcliInputShortFlag(int argc, char** argv, int& i,
-                                                bool has_design_input, TclCliOptions& tcl_opts);
+                                                bool has_design_input, bool ucli_active,
+                                                TclCliOptions& tcl_opts, std::string& err);
 
 /// Validates Tcl CLI options and enforces early `SVPP_ENABLE_TCL=OFF` rejection.
 [[nodiscard]] svpp::Status ValidateTclCliOptions(const TclCliOptions& tcl_opts);
@@ -244,5 +291,12 @@ int RunTclControlSession(svpp::ir::SimDesign& design, CliSimSession& sess, const
 
 int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel,
                           svpp::wavedb::WaveDb& wavedb, std::istream& in, std::ostream& out);
+
+/// Executes an interactive console session with optional FST, VPI, and checkpoint persistence.
+int RunCliInteractiveSession(svpp::ir::SimDesign& design, CliSimSession& sess,
+                             const ParsedInputs& in, const svpp::sim::RunOptions& run_opts,
+                             const std::optional<std::filesystem::path>& fst_path,
+                             const std::optional<std::filesystem::path>& save_ckpt_path,
+                             bool structured_json);
 
 }  // namespace svpp::cli

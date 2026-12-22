@@ -79,10 +79,12 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
   };
 
   pending_stop.reset();
+  active_slice_interactive = slice.stop_on_time_limit_pauses || options.interactive_stop;
   if (finished) {
-    return make_run_result(
-        0u, stop_requested && !stopped_externally, false,
-        StopEvent{.reason = StopReason::kFinished, .time = now, .delta = current_delta});
+    const StopReason done_reason =
+        stopped_by_sv_stop ? StopReason::kStopped : StopReason::kFinished;
+    return make_run_result(0u, stop_requested && !stopped_externally && !stopped_by_sv_stop, false,
+                           StopEvent{.reason = done_reason, .time = now, .delta = current_delta});
   }
 
   auto drain_lp_events = [&]() {
@@ -563,18 +565,25 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     }
   }
 
-  const bool finished_by_sys = stop_requested && !stopped_externally;
+  const bool stopped_by_sys = stopped_by_sv_stop && !stopped_externally;
+  const bool finished_by_sys = stop_requested && !stopped_externally && !stopped_by_sys;
   const bool paused_debug = pending_stop.has_value() || paused_by_step ||
                             (hit_time_limit && slice.stop_on_time_limit_pauses);
   if (!paused_debug && !stopped_externally) {
-    if (finished_by_sys || (!hit_time_limit && time_wheel.empty() &&
-                            !next_lp_wakeup().has_value() && !has_pending_work_at_now())) {
+    if (finished_by_sys || stopped_by_sys ||
+        (!hit_time_limit && time_wheel.empty() && !next_lp_wakeup().has_value() &&
+         !has_pending_work_at_now())) {
       finished = true;
     }
   }
 
   if (slice.run_final_on_done && !paused_debug) {
-    SVPP_RETURN_IF_ERROR(RunFinalBlocksIfNeeded());
+    if (stopped_by_sys) {
+      FlushAndCloseOutputs();
+      FlushProfilerOutputIfConfigured();
+    } else {
+      SVPP_RETURN_IF_ERROR(RunFinalBlocksIfNeeded());
+    }
   }
 
   if (hit_time_limit && slice.strict_time_limit) {
@@ -598,6 +607,13 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         .time = now,
         .delta = current_delta,
         .detail = fmt::format("stopped externally at t={}", now),
+    };
+  } else if (stopped_by_sys) {
+    stop_ev = StopEvent{
+        .reason = StopReason::kStopped,
+        .time = now,
+        .delta = current_delta,
+        .detail = fmt::format("simulation stopped by $stop at t={}", now),
     };
   } else if (finished_by_sys) {
     stop_ev = StopEvent{

@@ -1,125 +1,126 @@
 /// @file cli_batch_junit.cpp
-/// @brief Native JUnit XML export, run verdict classification, and in-process `sv++ batch` runner
+/// @brief In-process `sv++ batch` runner supporting multi-run and multi-suite regressions
 ///        (`apps/svpp`).
 ///
 /// Supports:
 ///   - Mode A (multi-run): elaborates once and runs each `--run <name>[:+ARGS]` case in-process.
 ///   - Mode B (multi-suite): compiles and runs multiple `--suite <name>=<file.sv>` suites in one
-///     process, propagating `-C`, `--upf`, `-sv_lib`, `--vpi`, `-uvm`, and `--max-*` runtime
-///     limits.
+///     process, propagating `-C`, `--upf`, `-sv_lib`, `--vpi`, `-uvm`, `--seed`, and `--max-*`
+///     runtime limits.
 
 #include <fmt/format.h>
 #include <yyjson.h>
 
 #include <chrono>
 #include <filesystem>
-#include <fstream>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "cli_compat.hpp"
 #include "cli_cov_uvm.hpp"
 #include "cli_internal.hpp"
+#include "cli_log.hpp"
 
 namespace svpp::cli {
 
 namespace {
 
-// Return the byte count for a non-ASCII UTF-8 scalar, or zero on malformed input.
-size_t Utf8ScalarWidth(std::string_view s) {
-  const auto lead = static_cast<unsigned char>(s.front());
-  if (lead < 0xc2u || lead > 0xf4u) {
-    return 0;
+struct ParsedRunSpec {
+  std::string name;
+  std::vector<std::string> plusargs;
+  std::optional<uint32_t> seed;
+};
+
+// Splits `--run` plusarg specifications without shredding commas inside UVM values such as
+// `+uvm_set_config_int=uvm_test_top.env,cnt,4`.
+svpp::Result<ParsedRunSpec> ParseRunSpec(std::string_view spec) {
+  ParsedRunSpec out;
+  const size_t colon = spec.find(':');
+  if (colon == std::string_view::npos) {
+    out.name = std::string(spec);
+    return out;
   }
-  const size_t width = lead < 0xe0u ? 2u : (lead < 0xf0u ? 3u : 4u);
-  if (s.size() < width) {
-    return 0;
+  out.name = std::string(spec.substr(0, colon));
+  const std::string_view rest = spec.substr(colon + 1u);
+  if (rest.empty()) {
+    return out;
   }
-  for (size_t i = 1; i < width; ++i) {
-    if ((static_cast<unsigned char>(s[i]) & 0xc0u) != 0x80u) {
-      return 0;
+
+  std::vector<std::string_view> raw_tokens;
+  if (rest.find(';') != std::string_view::npos) {
+    size_t pos = 0;
+    while (pos <= rest.size()) {
+      const size_t semi = rest.find(';', pos);
+      const std::string_view tok =
+          (semi == std::string_view::npos) ? rest.substr(pos) : rest.substr(pos, semi - pos);
+      if (!tok.empty()) {
+        raw_tokens.push_back(tok);
+      }
+      if (semi == std::string_view::npos) {
+        break;
+      }
+      pos = semi + 1u;
+    }
+  } else if (rest.front() == '+' || rest.find(",+") != std::string_view::npos) {
+    size_t start = 0;
+    for (size_t i = 0; i < rest.size(); ++i) {
+      if (rest[i] == ',' && i + 1u < rest.size()) {
+        const std::string_view after = rest.substr(i + 1u);
+        if (after.front() == '+' || after.starts_with("seed=")) {
+          if (i > start) {
+            raw_tokens.push_back(rest.substr(start, i - start));
+          }
+          start = i + 1u;
+        }
+      }
+    }
+    if (start < rest.size()) {
+      raw_tokens.push_back(rest.substr(start));
+    }
+  } else {
+    size_t pos = 0;
+    while (pos <= rest.size()) {
+      const size_t comma = rest.find(',', pos);
+      const std::string_view tok =
+          (comma == std::string_view::npos) ? rest.substr(pos) : rest.substr(pos, comma - pos);
+      if (!tok.empty()) {
+        raw_tokens.push_back(tok);
+      }
+      if (comma == std::string_view::npos) {
+        break;
+      }
+      pos = comma + 1u;
     }
   }
-  // Exclude overlong encodings, surrogate code points and values above U+10FFFF.
-  const auto second = static_cast<unsigned char>(s[1]);
-  if ((lead == 0xe0u && second < 0xa0u) || (lead == 0xedu && second >= 0xa0u) ||
-      (lead == 0xf0u && second < 0x90u) || (lead == 0xf4u && second >= 0x90u)) {
-    return 0;
-  }
-  return width;
-}
 
-std::string EscapeXml(std::string_view s, bool attribute) {
-  std::string out;
-  out.reserve(s.size() + 16u);
-  while (!s.empty()) {
-    const char ch = s.front();
-    if (static_cast<unsigned char>(ch) >= 0x80u) {
-      const size_t width = Utf8ScalarWidth(s);
-      const auto scalar = s.substr(0, width);
-      // XML 1.0 also excludes the otherwise valid UTF-8 scalars U+FFFE and U+FFFF.
-      if (width == 0 || scalar == "\xef\xbf\xbe" || scalar == "\xef\xbf\xbf") {
-        out += "\xef\xbf\xbd";
-      } else {
-        out += scalar;
-      }
-      s.remove_prefix(width == 0 ? 1u : width);
+  for (const std::string_view raw : raw_tokens) {
+    const bool had_plus = (!raw.empty() && raw.front() == '+');
+    const std::string_view clean = had_plus ? raw.substr(1u) : raw;
+    if (clean.empty()) {
       continue;
     }
-    s.remove_prefix(1);
-    switch (ch) {
-      case '&':
-        out += "&amp;";
-        break;
-      case '<':
-        out += "&lt;";
-        break;
-      case '>':
-        out += "&gt;";
-        break;
-      case '"':
-        out += attribute ? "&quot;" : "\"";
-        break;
-      case '\'':
-        out += attribute ? "&apos;" : "'";
-        break;
-      default:
-        if (static_cast<unsigned char>(ch) >= 0x20u || ch == '\n' || ch == '\r' || ch == '\t') {
-          out.push_back(ch);
-        }
-        break;
+    if (!had_plus && clean.starts_with("seed=")) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t s, ParseSeedToken("seed", clean.substr(5u)));
+      out.seed = s;
+      continue;
     }
-  }
-  return out;
-}
-
-std::string EscapeXmlAttr(std::string_view s) {
-  return EscapeXml(s, true);
-}
-
-std::string EscapeXmlText(std::string_view s) {
-  return EscapeXml(s, false);
-}
-
-std::vector<std::string> SplitCsv(std::string_view s) {
-  std::vector<std::string> out;
-  size_t pos = 0;
-  while (pos <= s.size()) {
-    const size_t comma = s.find(',', pos);
-    const std::string_view tok =
-        (comma == std::string_view::npos) ? s.substr(pos) : s.substr(pos, comma - pos);
-    if (!tok.empty()) {
-      const std::string_view clean = (tok.front() == '+') ? tok.substr(1u) : tok;
-      if (!clean.empty()) {
-        out.emplace_back(clean);
-      }
+    if (clean.starts_with("ntb_random_seed=")) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t s,
+                            ParseSeedToken("+ntb_random_seed", clean.substr(16u)));
+      out.seed = s;
+      out.plusargs.push_back(fmt::format("ntb_random_seed={}", s));
+      continue;
     }
-    if (comma == std::string_view::npos) {
-      break;
+    if (clean == "ntb_random_seed_automatic") {
+      const uint32_t s = DrawRandomSeed32();
+      out.seed = s;
+      out.plusargs.emplace_back("ntb_random_seed_automatic");
+      out.plusargs.push_back(fmt::format("ntb_random_seed={}", s));
+      continue;
     }
-    pos = comma + 1u;
+    out.plusargs.emplace_back(clean);
   }
   return out;
 }
@@ -165,247 +166,234 @@ std::string FormatBatchJson(const std::vector<JunitTestCase>& cases, uint64_t to
 
 }  // namespace
 
-const char* VerdictName(RunVerdict verdict) {
-  switch (verdict) {
-    case RunVerdict::kPass:
-      return "pass";
-    case RunVerdict::kFail:
-      return "fail";
-    case RunVerdict::kIncomplete:
-      return "incomplete";
-  }
-  return "incomplete";
-}
-
-RunOutcome ClassifyRun(const svpp::ir::SimDesign& design, const svpp::sim::RunResult& res) {
-  RunOutcome out{.verdict = RunVerdict::kFail,
-                 .uvm_report_errors = HasUvmReportErrors(res.stdout_text)};
-  // An observed failure remains actionable even if the run later times out.
-  if (res.assertions_failed > 0u) {
-    out.detail = fmt::format("{} assertion(s) failed", res.assertions_failed);
-    for (const auto& event : res.assertion_events) {
-      if (event.outcome == svpp::sim::AssertionOutcome::kFail &&
-          (!out.first_failure || event.time < out.first_failure->time)) {
-        out.first_failure = event;
-      }
-    }
-    if (out.first_failure) {
-      const auto& event = *out.first_failure;
-      const auto& loc = event.loc;
-      const uint32_t file = loc.HasExpansion() ? loc.expansion_file : loc.file;
-      const uint32_t line = loc.HasExpansion() ? loc.expansion_line : loc.line;
-      std::string prefix;
-      if (file > 0u && file <= design.files.size() && line > 0u) {
-        out.failure_file = design.files[file - 1u].path;
-        out.failure_line = line;
-        prefix = fmt::format("{}:{}: ", out.failure_file, line);
-      }
-      out.detail = fmt::format("{}assertion failed at t={} [{}] {}", prefix, event.time,
-                               event.label, event.message);
-    }
-  } else if (res.fatal_count > 0u) {
-    out.detail = fmt::format("{} $fatal invocation(s)", res.fatal_count);
-  } else if (res.error_count > 0u) {
-    out.detail = fmt::format("{} $error invocation(s)", res.error_count);
-  } else if (out.uvm_report_errors) {
-    out.detail = "UVM_ERROR / UVM_FATAL reported in simulation log";
-  } else if (res.hit_time_limit || res.stopped_externally ||
-             (res.stop_event.reason != svpp::sim::StopReason::kFinished &&
-              res.stop_event.reason != svpp::sim::StopReason::kEventExhausted)) {
-    out.verdict = RunVerdict::kIncomplete;
-    out.detail = res.stop_event.detail;
-  } else {
-    out.verdict = RunVerdict::kPass;
-  }
-  return out;
-}
-
-svpp::Status WriteJunitReport(const std::filesystem::path& out_path, std::string_view suite_name,
-                              const std::vector<JunitTestCase>& cases) {
-  std::error_code ec;
-  if (const auto parent = out_path.parent_path(); !parent.empty()) {
-    std::filesystem::create_directories(parent, ec);
-  }
-  std::ofstream ofs(out_path, std::ios::binary | std::ios::trunc);
-  if (!ofs.is_open()) {
-    return std::unexpected(svpp::Error::Make(
-        svpp::ErrorCode::kIo, fmt::format("cannot open JUnit XML output '{}'", out_path.string())));
-  }
-
-  size_t failures = 0;
-  size_t skipped = 0;
-  uint64_t total_us = 0;
-  for (const auto& tc : cases) {
-    if (tc.verdict == RunVerdict::kFail) {
-      ++failures;
-    } else if (tc.verdict == RunVerdict::kIncomplete) {
-      ++skipped;
-    }
-    total_us += tc.wall_us;
-  }
-  const double total_sec = static_cast<double>(total_us) / 1e6;
-
-  ofs << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
-  ofs << fmt::format("<testsuites tests=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{:.6f}\">\n",
-                     cases.size(), failures, skipped, total_sec);
-  ofs << fmt::format(
-      "  <testsuite name=\"{}\" tests=\"{}\" failures=\"{}\" skipped=\"{}\" time=\"{:.6f}\">\n",
-      EscapeXmlAttr(suite_name), cases.size(), failures, skipped, total_sec);
-  for (const auto& tc : cases) {
-    const double sec = static_cast<double>(tc.wall_us) / 1e6;
-    const std::string cls = tc.classname.empty() ? std::string(suite_name) : tc.classname;
-    ofs << fmt::format("    <testcase classname=\"{}\" name=\"{}\" time=\"{:.6f}\"",
-                       EscapeXmlAttr(cls), EscapeXmlAttr(tc.name), sec);
-    if (tc.verdict == RunVerdict::kPass && tc.stdout_text.empty()) {
-      ofs << "/>\n";
-      continue;
-    }
-    ofs << ">\n";
-    if (tc.verdict == RunVerdict::kFail) {
-      ofs << fmt::format("      <failure message=\"{}\">{}</failure>\n",
-                         EscapeXmlAttr(tc.failure_message), EscapeXmlText(tc.failure_message));
-    } else if (tc.verdict == RunVerdict::kIncomplete) {
-      ofs << fmt::format("      <skipped message=\"{}\"/>\n", EscapeXmlAttr(tc.failure_message));
-    }
-    if (!tc.stdout_text.empty()) {
-      ofs << "      <system-out>" << EscapeXmlText(tc.stdout_text) << "</system-out>\n";
-    }
-    ofs << "    </testcase>\n";
-  }
-  ofs << "  </testsuite>\n";
-  ofs << "</testsuites>\n";
-  ofs.flush();
-  if (!ofs.good()) {
-    return std::unexpected(
-        svpp::Error::Make(svpp::ErrorCode::kIo,
-                          fmt::format("failed writing JUnit XML output '{}'", out_path.string())));
-  }
-  return svpp::OkStatus();
-}
-
 int HandleBatchSubcommand(int argc, char** argv) {
   ParsedInputs in;
   svpp::sim::RunOptions run_opts;
   CovUvmCliOptions cov_uvm_opts;
   bool json_mode = false;
+  bool stats_json_unused = false;
   bool strict_time_limit = false;
+  bool sim_only = false;
+  bool end_of_options = false;
+  std::string solver_name = "z3";
   std::optional<std::filesystem::path> junit_path;
+  std::optional<std::filesystem::path> fst_path;
   struct SuiteSpec {
     std::string name;
     std::filesystem::path file;
   };
-  struct RunSpec {
-    std::string name;
-    std::vector<std::string> plusargs;
-  };
   std::vector<SuiteSpec> suites;
-  std::vector<RunSpec> runs;
+  std::vector<ParsedRunSpec> runs;
 
-  auto resolve_path = [&](std::string_view raw) -> std::filesystem::path {
-    std::filesystem::path p(raw);
-    if (in.cli_cwd.has_value() && p.is_relative()) {
-      return *in.cli_cwd / p;
-    }
-    return p;
-  };
+  PreScanOutputFlags(argc, argv, 2, json_mode, stats_json_unused, in.diag_opts);
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg(argv[i]);
-    if (arg == "-h" || arg == "--help") {
-      fmt::print(
-          "Usage:\n"
-          "  sv++ batch [options] <file.sv>... --run <name>[:+ARG1,+ARG2] [--junit <xml>] "
-          "[--json]\n"
-          "  sv++ batch [options] --suite <name>=<file.sv> [--suite ...] [--junit <xml>] "
-          "[--json]\n");
-      return 0;
-    }
-    if (arg == "--json") {
-      json_mode = true;
-      continue;
-    }
-    if (arg == "--strict-time-limit") {
-      strict_time_limit = true;
-      continue;
-    }
-    if (arg == "--junit") {
-      if (i + 1 >= argc) {
-        PrintCliError(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
-                                        "missing argument for option '--junit'"),
-                      in.diag_opts, json_mode);
+    if (!end_of_options) {
+      if (arg == "--") {
+        end_of_options = true;
+        continue;
+      }
+      if (arg == "-h" || arg == "--help") {
+        fmt::print(
+            "Usage:\n"
+            "  sv++ batch [options] <file.sv>... --run <name>[:+ARG1,+ARG2] [--junit <xml>] "
+            "[--json]\n"
+            "  sv++ batch [options] --suite <name>=<file.sv> [--suite ...] [--junit <xml>] "
+            "[--json]\n");
+        return 0;
+      }
+      if (arg == "--json") {
+        json_mode = true;
+        continue;
+      }
+      if (arg == "--strict-time-limit") {
+        strict_time_limit = true;
+        continue;
+      }
+      if (arg == "--sim-only") {
+        sim_only = true;
+        continue;
+      }
+      std::string_view val;
+      svpp::Status opt_err = svpp::OkStatus();
+      if (MatchCliFlagValue(argc, argv, i, {"--junit"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          PrintCliError(opt_err.error(), in.diag_opts, json_mode);
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        junit_path = ResolveCliPath(in.cli_cwd, val);
+        continue;
+      }
+      if (MatchCliFlagValue(argc, argv, i, {"--solver"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          PrintCliError(opt_err.error(), in.diag_opts, json_mode);
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        solver_name = std::string(val);
+        if (solver_name != "z3" && solver_name != "cudd" && solver_name != "Z3" &&
+            solver_name != "CUDD") {
+          const auto err = svpp::Error::Make(
+              svpp::ErrorCode::kInvalidOption,
+              fmt::format("unknown solver '{}' (expected z3 or cudd)", solver_name));
+          PrintCliError(err, in.diag_opts, json_mode);
+          return static_cast<int>(err.CliExitCode());
+        }
+        continue;
+      }
+      if (MatchCliFlagValue(argc, argv, i, {"--backend"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          PrintCliError(opt_err.error(), in.diag_opts, json_mode);
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        if (val == "scalar") {
+          run_opts.backend = svpp::sim::BackendKind::kCpuScalar;
+        } else if (val == "parallel") {
+          run_opts.backend = svpp::sim::BackendKind::kCpuParallel;
+        } else {
+          const auto err = svpp::Error::Make(
+              svpp::ErrorCode::kInvalidOption,
+              fmt::format("unknown backend '{}' (expected scalar or parallel)", val));
+          PrintCliError(err, in.diag_opts, json_mode);
+          return static_cast<int>(err.CliExitCode());
+        }
+        continue;
+      }
+      if (MatchCliFlagValue(argc, argv, i, {"--threads"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          PrintCliError(opt_err.error(), in.diag_opts, json_mode);
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        auto parsed = ParseCliU32("--threads", val);
+        if (!parsed.has_value()) {
+          PrintCliError(parsed.error(), in.diag_opts, json_mode);
+          return static_cast<int>(parsed.error().CliExitCode());
+        }
+        run_opts.threads = *parsed;
+        continue;
+      }
+      if (MatchCliFlagValue(argc, argv, i, {"--vcd"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          PrintCliError(opt_err.error(), in.diag_opts, json_mode);
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        run_opts.vcd_path = ResolveCliPath(in.cli_cwd, val);
+        continue;
+      }
+      if (MatchCliFlagValue(argc, argv, i, {"--fst"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          PrintCliError(opt_err.error(), in.diag_opts, json_mode);
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        fst_path = ResolveCliPath(in.cli_cwd, val);
+        continue;
+      }
+      if (MatchCliFlagValue(argc, argv, i, {"--suite"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          PrintCliError(opt_err.error(), in.diag_opts, json_mode);
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        const size_t eq = val.find('=');
+        if (eq != std::string_view::npos) {
+          suites.push_back(SuiteSpec{.name = std::string(val.substr(0, eq)),
+                                     .file = ResolveCliPath(in.cli_cwd, val.substr(eq + 1u))});
+        } else {
+          std::filesystem::path p = ResolveCliPath(in.cli_cwd, val);
+          suites.push_back(SuiteSpec{.name = p.stem().string(), .file = std::move(p)});
+        }
+        continue;
+      }
+      if (MatchCliFlagValue(argc, argv, i, {"--run"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          PrintCliError(opt_err.error(), in.diag_opts, json_mode);
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        auto parsed = ParseRunSpec(val);
+        if (!parsed.has_value()) {
+          PrintCliError(parsed.error(), in.diag_opts, json_mode);
+          return static_cast<int>(parsed.error().CliExitCode());
+        }
+        runs.push_back(std::move(*parsed));
+        continue;
+      }
+      svpp::Status cov_st = svpp::OkStatus();
+      if (TryConsumeCovUvmOption(argc, argv, i, cov_uvm_opts, cov_st)) {
+        if (!cov_st.has_value()) {
+          PrintCliError(cov_st.error(), in.diag_opts, json_mode);
+          return static_cast<int>(cov_st.error().CliExitCode());
+        }
+        continue;
+      }
+      svpp::Status st = svpp::OkStatus();
+      if (TryConsumeCommonOption(argc, argv, i, in, run_opts.max_time, st,
+                                 CompatOptionPolicy{.allow_quiet = true})) {
+        if (!st.has_value()) {
+          PrintCliError(st.error(), in.diag_opts, json_mode);
+          return static_cast<int>(st.error().CliExitCode());
+        }
+        continue;
+      }
+      if (!arg.empty() && arg[0] == '-') {
+        const auto err =
+            svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                              fmt::format("unknown option '{}' for 'sv++ batch'", arg));
+        PrintCliError(err, in.diag_opts, json_mode);
         return static_cast<int>(svpp::ExitCode::kUsage);
       }
-      junit_path = argv[++i];
-      continue;
     }
-    if (arg == "--suite") {
-      if (i + 1 >= argc) {
-        PrintCliError(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
-                                        "missing argument for option '--suite'"),
-                      in.diag_opts, json_mode);
-        return static_cast<int>(svpp::ExitCode::kUsage);
-      }
-      const std::string_view spec(argv[++i]);
-      const size_t eq = spec.find('=');
-      if (eq != std::string_view::npos) {
-        suites.push_back(SuiteSpec{.name = std::string(spec.substr(0, eq)),
-                                   .file = resolve_path(spec.substr(eq + 1u))});
-      } else {
-        std::filesystem::path p = resolve_path(spec);
-        suites.push_back(SuiteSpec{.name = p.stem().string(), .file = std::move(p)});
-      }
-      continue;
+    if (auto cst = CheckPositionalNotCSource(arg); !cst.has_value()) {
+      PrintCliError(cst.error(), in.diag_opts, json_mode);
+      return static_cast<int>(cst.error().CliExitCode());
     }
-    if (arg == "--run") {
-      if (i + 1 >= argc) {
-        PrintCliError(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
-                                        "missing argument for option '--run'"),
-                      in.diag_opts, json_mode);
-        return static_cast<int>(svpp::ExitCode::kUsage);
-      }
-      const std::string_view spec(argv[++i]);
-      const size_t colon = spec.find(':');
-      if (colon == std::string_view::npos) {
-        runs.push_back(RunSpec{.name = std::string(spec), .plusargs = {}});
-      } else {
-        runs.push_back(RunSpec{.name = std::string(spec.substr(0, colon)),
-                               .plusargs = SplitCsv(spec.substr(colon + 1u))});
-      }
-      continue;
+    in.files.push_back(ResolveCliPath(in.cli_cwd, arg));
+  }
+
+  CliLogTee log_tee;
+  if (in.log_path.has_value()) {
+    if (auto lst = log_tee.Open(ResolveCliPath(in.cli_cwd, in.log_path->string()));
+        !lst.has_value()) {
+      PrintCliError(lst.error(), in.diag_opts, json_mode);
+      return static_cast<int>(lst.error().CliExitCode());
     }
-    svpp::Status cov_st = svpp::OkStatus();
-    if (TryConsumeCovUvmOption(argc, argv, i, cov_uvm_opts, run_opts, cov_st)) {
-      if (!cov_st.has_value()) {
-        PrintCliError(cov_st.error(), in.diag_opts, json_mode);
-        return static_cast<int>(cov_st.error().CliExitCode());
-      }
-      continue;
-    }
-    svpp::Status st = svpp::OkStatus();
-    if (TryConsumeCommonOption(argc, argv, i, in, run_opts.max_time, st)) {
-      if (!st.has_value()) {
-        PrintCliError(st.error(), in.diag_opts, json_mode);
-        return static_cast<int>(st.error().CliExitCode());
-      }
-      continue;
-    }
-    if (!arg.empty() && arg[0] == '-') {
-      fmt::print(stderr, "error: unknown option '{}' for 'sv++ batch'\n", arg);
-      return static_cast<int>(svpp::ExitCode::kUsage);
-    }
-    in.files.emplace_back(resolve_path(arg));
   }
 
   if (suites.empty() && (in.files.empty() || runs.empty())) {
-    fmt::print(stderr,
-               "usage: sv++ batch [options] (<file.sv>... --run <name>[:+ARGS]... | --suite "
-               "<name>=<file.sv>...)\n");
+    CliPrintStderr(
+        "usage: sv++ batch [options] (<file.sv>... --run <name>[:+ARGS]... | --suite "
+        "<name>=<file.sv>...)\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
-  if (in.enable_uvm) {
-    cov_uvm_opts.enable_uvm = true;
+  SyncParsedInputsToCovUvm(in, cov_uvm_opts);
+  const size_t total_cases = suites.empty() ? runs.size() : suites.size();
+  if (total_cases > 1u &&
+      (cov_uvm_opts.code_cov_json_path.has_value() || cov_uvm_opts.ucis_path.has_value())) {
+    const auto err = svpp::Error::Make(
+        svpp::ErrorCode::kInvalidOption,
+        "--code-cov-json and --ucis cannot write multiple batch cases to one output path");
+    PrintCliError(err, in.diag_opts, json_mode);
+    return static_cast<int>(err.CliExitCode());
   }
 
+  if (!sim_only) {
+#ifdef SVPP_HAS_CRAVE
+    in.comp_opts.features.enable_crv = true;
+#endif
+#ifdef SVPP_HAS_FC4SC
+    in.comp_opts.features.enable_coverage = true;
+#endif
+  }
+
+  if (junit_path.has_value()) {
+    junit_path = ResolveCliPath(in.cli_cwd, junit_path->string());
+  }
+  if (run_opts.vcd_path.has_value()) {
+    run_opts.vcd_path = ResolveCliPath(in.cli_cwd, run_opts.vcd_path->string());
+  }
+  if (fst_path.has_value()) {
+    fst_path = ResolveCliPath(in.cli_cwd, fst_path->string());
+  }
+
+  const uint32_t base_seed = in.seed.value_or(1u);
   ScopedSignalStopGuard sig_guard;
   const auto t_start = std::chrono::steady_clock::now();
   std::vector<JunitTestCase> results;
@@ -413,64 +401,85 @@ int HandleBatchSubcommand(int argc, char** argv) {
   bool any_strict_incomplete = false;
   bool any_unexpected_incomplete = false;
 
+  auto push_fail = [&](const std::string& case_name, std::string msg,
+                       std::chrono::steady_clock::time_point ct0) {
+    any_fail = true;
+    const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - ct0)
+                        .count();
+    results.push_back(JunitTestCase{
+        .classname = "svpp.batch",
+        .name = case_name,
+        .verdict = RunVerdict::kFail,
+        .wall_us = static_cast<uint64_t>(dt),
+        .failure_message = std::move(msg),
+        .stdout_text = {},
+    });
+  };
+
   auto run_single_case = [&](svpp::ir::SimDesign& design, const std::string& case_name,
                              const std::vector<std::string>& extra_plusargs,
+                             std::optional<uint32_t> case_seed_override,
                              std::chrono::steady_clock::time_point ct0) {
+    const uint32_t case_seed = case_seed_override.value_or(base_seed);
     svpp::sim::RunOptions opts = run_opts;
     ApplyRuntimeLimits(in.limits, opts);
     opts.xprop = in.xprop;
+    opts.prng_seed = case_seed;
     opts.stop_flag = sig_guard.StopFlag();
-    opts.plusargs.insert(opts.plusargs.end(), in.plusargs.begin(), in.plusargs.end());
+    if (in.cli_cwd.has_value()) {
+      opts.work_dir = *in.cli_cwd;
+    }
+    // Prepend per-run plusargs ahead of base plusargs so `$value$plusargs` first-match honors
+    // per-run overrides.
     opts.plusargs.insert(opts.plusargs.end(), extra_plusargs.begin(), extra_plusargs.end());
+    opts.plusargs.insert(opts.plusargs.end(), in.plusargs.begin(), in.plusargs.end());
 
     CliSimSession sess;
     CliSimBootstrapOptions bopts;
-    bopts.sim_only = false;
-    bopts.attach_fst_recorder = false;
+    bopts.sim_only = sim_only;
+    bopts.crv_seed = case_seed;
+    bopts.solver_name = solver_name;
+    bopts.enable_code_cov = cov_uvm_opts.NeedsCodeCoverage();
+    bopts.fst_path = fst_path;
+    bopts.attach_fst_recorder = fst_path.has_value();
     if (auto bst = BootstrapCliSimSession(design, in, opts, bopts, sess); !bst.has_value()) {
-      any_fail = true;
-      const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
-                          std::chrono::steady_clock::now() - ct0)
-                          .count();
-      results.push_back(JunitTestCase{
-          .classname = "svpp.batch",
-          .name = case_name,
-          .verdict = RunVerdict::kFail,
-          .wall_us = static_cast<uint64_t>(dt),
-          .failure_message = bst.error().Format(),
-          .stdout_text = {},
-      });
+      push_fail(case_name, bst.error().Format(), ct0);
       return;
     }
 
     std::string vpi_log;
-    auto res = RunWithOptionalVpi(design, *sess.kernel, in.vpi_libs, argc, argv, vpi_log);
+    auto res = RunWithOptionalVpi(design, *sess.kernel, in, argc, argv, vpi_log);
+    sess.kernel->SetPhaseHook(nullptr);
+    if (fst_path.has_value()) {
+      if (auto fst_st = sess.fst_writer.Close(); !fst_st.has_value()) {
+        push_fail(case_name, fst_st.error().Format(), ct0);
+        return;
+      }
+    }
+    if (!res.has_value()) {
+      push_fail(case_name, res.error().Format(), ct0);
+      return;
+    }
+    if (cov_uvm_opts.NeedsCodeCoverage()) {
+      if (auto cst = EmitCodeCovAndUcisOutputs(cov_uvm_opts, sess.code_cov.get(),
+                                               sess.cov_collector.get(), *sess.kernel, json_mode);
+          !cst.has_value()) {
+        push_fail(case_name, cst.error().Format(), ct0);
+        return;
+      }
+    }
     const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
                         std::chrono::steady_clock::now() - ct0)
                         .count();
-    if (!res.has_value()) {
-      any_fail = true;
-      results.push_back(JunitTestCase{
-          .classname = "svpp.batch",
-          .name = case_name,
-          .verdict = RunVerdict::kFail,
-          .wall_us = static_cast<uint64_t>(dt),
-          .failure_message = res.error().Format(),
-          .stdout_text = {},
-      });
-      return;
-    }
     auto outcome = ClassifyRun(design, *res);
-    if (outcome.verdict == RunVerdict::kFail) {
+    const int case_rc = ExitCodeForRun(outcome, strict_time_limit && res->hit_time_limit);
+    if (case_rc == static_cast<int>(svpp::ExitCode::kTimeLimit)) {
+      any_strict_incomplete = true;
+    } else if (case_rc == static_cast<int>(svpp::ExitCode::kRuntime)) {
       any_fail = true;
-    } else if (outcome.verdict == RunVerdict::kIncomplete) {
-      if (res->hit_time_limit) {
-        if (strict_time_limit) {
-          any_strict_incomplete = true;
-        }
-      } else {
-        any_unexpected_incomplete = true;
-      }
+    } else if (outcome.verdict == RunVerdict::kIncomplete && !res->hit_time_limit) {
+      any_unexpected_incomplete = true;
     }
     std::string combined_out = std::move(res->stdout_text);
     if (!vpi_log.empty()) {
@@ -494,40 +503,15 @@ int HandleBatchSubcommand(int argc, char** argv) {
       svpp::frontend::CompileOptions suite_comp = in.comp_opts;
       if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, suite_comp, files);
           !ust.has_value()) {
-        any_fail = true;
-        const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - ct0)
-                            .count();
-        results.push_back(JunitTestCase{
-            .classname = "svpp.batch",
-            .name = s.name,
-            .verdict = RunVerdict::kFail,
-            .wall_us = static_cast<uint64_t>(dt),
-            .failure_message = ust.error().Format(),
-            .stdout_text = {},
-        });
+        push_fail(s.name, ust.error().Format(), ct0);
         continue;
       }
       auto design = svpp::frontend::CompileFiles(files, suite_comp);
       if (!design.has_value()) {
-        any_fail = true;
-        const auto dt = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - ct0)
-                            .count();
-        results.push_back(JunitTestCase{
-            .classname = "svpp.batch",
-            .name = s.name,
-            .verdict = RunVerdict::kFail,
-            .wall_us = static_cast<uint64_t>(dt),
-            .failure_message = design.error().Format(),
-            .stdout_text = {},
-        });
+        push_fail(s.name, design.error().Format(), ct0);
         continue;
       }
-      if (in.timescale_override.has_value()) {
-        design->timescale = *in.timescale_override;
-      }
-      run_single_case(*design, s.name, {}, ct0);
+      run_single_case(*design, s.name, {}, std::nullopt, ct0);
     }
   } else {
     // Elaborate once, instantiate a fresh `Kernel` per `--run` case (zero re-parse/re-elab).
@@ -541,12 +525,8 @@ int HandleBatchSubcommand(int argc, char** argv) {
       PrintCliError(design.error(), in.diag_opts, json_mode);
       return static_cast<int>(design.error().CliExitCode());
     }
-    if (in.timescale_override.has_value()) {
-      design->timescale = *in.timescale_override;
-    }
-
     for (const auto& r : runs) {
-      run_single_case(*design, r.name, r.plusargs, std::chrono::steady_clock::now());
+      run_single_case(*design, r.name, r.plusargs, r.seed, std::chrono::steady_clock::now());
     }
   }
 
@@ -562,7 +542,7 @@ int HandleBatchSubcommand(int argc, char** argv) {
   }
 
   if (json_mode) {
-    fmt::print("{}\n", FormatBatchJson(results, total_us));
+    CliPrintStdout(FormatBatchJson(results, total_us) + "\n");
   } else {
     size_t pass_cnt = 0;
     for (const auto& tc : results) {
@@ -572,12 +552,14 @@ int HandleBatchSubcommand(int argc, char** argv) {
       const char* status = tc.verdict == RunVerdict::kPass   ? "PASS"
                            : tc.verdict == RunVerdict::kFail ? "FAIL"
                                                              : "INCOMPLETE";
-      fmt::print("[{}] {:<32} ({:.2f} ms){}\n", status, tc.name,
-                 static_cast<double>(tc.wall_us) / 1000.0,
-                 tc.verdict == RunVerdict::kPass ? "" : fmt::format(" — {}", tc.failure_message));
+      CliPrintStdout(fmt::format(
+          "[{}] {:<32} ({:.2f} ms){}\n", status, tc.name, static_cast<double>(tc.wall_us) / 1000.0,
+          tc.verdict == RunVerdict::kPass ? "" : fmt::format(" — {}", tc.failure_message)));
     }
-    fmt::print("sv++ batch: {}/{} passed ({:.2f} ms total)\n", pass_cnt, results.size(),
-               static_cast<double>(total_us) / 1000.0);
+    if (!in.quiet_mode) {
+      CliPrintStdout(fmt::format("sv++ batch: {}/{} passed ({:.2f} ms total)\n", pass_cnt,
+                                 results.size(), static_cast<double>(total_us) / 1000.0));
+    }
   }
   if (const int sig = sig_guard.ReceivedSignal(); sig != 0) {
     return 128 + sig;

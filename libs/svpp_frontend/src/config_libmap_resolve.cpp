@@ -6,13 +6,212 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cctype>
 #include <deque>
+#include <fstream>
+#include <sstream>
 
 #include "config_libmap.hpp"
 #include "elab_bind_gen.hpp"
 #include "svpp/ir/gls_timing.hpp"
 
 namespace svpp::frontend::detail {
+
+namespace {
+
+std::vector<std::filesystem::path> ExpandFilePathSpec(const std::filesystem::path& base_dir,
+                                                      std::string_view raw_spec) {
+  std::filesystem::path spec(raw_spec);
+  if (spec.is_relative()) {
+    spec = base_dir / spec;
+  }
+  const std::string fname = spec.filename().string();
+  if (fname.find('*') == std::string::npos && fname.find('?') == std::string::npos) {
+    return {spec.lexically_normal()};
+  }
+  const std::filesystem::path dir = spec.parent_path().empty() ? base_dir : spec.parent_path();
+  std::vector<std::filesystem::path> matched;
+  std::error_code ec;
+  if (!std::filesystem::is_directory(dir, ec)) {
+    return matched;
+  }
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (entry.is_regular_file(ec) && ir::GlobMatchHier(fname, entry.path().filename().string())) {
+      matched.push_back(entry.path().lexically_normal());
+    }
+  }
+  std::ranges::sort(matched);
+  return matched;
+}
+
+std::vector<std::string> TokenizeLibMap(std::string_view text) {
+  std::vector<std::string> toks;
+  size_t i = 0u;
+  while (i < text.size()) {
+    const auto c = static_cast<unsigned char>(text[i]);
+    if (std::isspace(c) != 0) {
+      ++i;
+      continue;
+    }
+    if (text[i] == '/' && i + 1u < text.size() && text[i + 1u] == '/') {
+      i += 2u;
+      while (i < text.size() && text[i] != '\n') {
+        ++i;
+      }
+      continue;
+    }
+    if (text[i] == '/' && i + 1u < text.size() && text[i + 1u] == '*') {
+      i += 2u;
+      while (i + 1u < text.size() && (text[i] != '*' || text[i + 1u] != '/')) {
+        ++i;
+      }
+      i = std::min(i + 2u, text.size());
+      continue;
+    }
+    if (text[i] == ',' || text[i] == ';') {
+      toks.emplace_back(1u, text[i]);
+      ++i;
+      continue;
+    }
+    if (text[i] == '"') {
+      ++i;
+      std::string lit;
+      while (i < text.size() && text[i] != '"') {
+        if (text[i] == '\\' && i + 1u < text.size()) {
+          ++i;
+        }
+        lit.push_back(text[i++]);
+      }
+      if (i < text.size() && text[i] == '"') {
+        ++i;
+      }
+      toks.push_back(std::move(lit));
+      continue;
+    }
+    const bool in_non_path_token =
+        toks.empty() || toks.back() == ";" || toks.back() == "library" || toks.back() == "config";
+    const size_t start = i;
+    while (i < text.size()) {
+      const char ch = text[i];
+      if (std::isspace(static_cast<unsigned char>(ch)) != 0 || ch == ',' || ch == ';') {
+        break;
+      }
+      if (ch == '/' && i + 1u < text.size() && text[i + 1u] == '/') {
+        break;
+      }
+      if (ch == '/' && i + 1u < text.size() && text[i + 1u] == '*') {
+        if (in_non_path_token) {
+          break;
+        }
+        const size_t close = text.find("*/", i + 2u);
+        if (close != std::string_view::npos) {
+          const std::string_view body = text.substr(i + 2u, close - (i + 2u));
+          if (body.find("/*") == std::string_view::npos &&
+              body.find_first_of(" \t\r\n,;") == std::string_view::npos) {
+            break;
+          }
+        }
+      }
+      ++i;
+    }
+    toks.emplace_back(text.substr(start, i - start));
+  }
+  return toks;
+}
+
+}  // namespace
+
+Result<std::vector<LibMapEntry>> ParseLibMapFile(const std::filesystem::path& path,
+                                                 uint32_t depth) {
+  if (depth > 16u) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kCompile,
+        fmt::format("lib.map include depth exceeded while reading '{}'", path.string())));
+  }
+  std::ifstream ifs(path);
+  if (!ifs.good()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, fmt::format("cannot open lib.map '{}'", path.string())));
+  }
+  std::ostringstream ss;
+  ss << ifs.rdbuf();
+  const std::vector<std::string> toks = TokenizeLibMap(ss.str());
+  std::filesystem::path base_dir = path.parent_path();
+  if (base_dir.empty()) {
+    std::error_code cwd_ec;
+    base_dir = std::filesystem::current_path(cwd_ec);
+  }
+
+  std::vector<LibMapEntry> entries;
+  size_t i = 0u;
+  while (i < toks.size()) {
+    if (toks[i] == ";") {
+      ++i;
+      continue;
+    }
+    if (toks[i] == "include") {
+      ++i;
+      if (i >= toks.size()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kCompile, "expected file path after 'include' in lib.map"));
+      }
+      const std::string& inc_spec = toks[i++];
+      if (i < toks.size() && toks[i] == ";") {
+        ++i;
+      }
+      const auto expanded = ExpandFilePathSpec(base_dir, inc_spec);
+      for (const auto& inc_path : expanded) {
+        SVPP_ASSIGN_OR_RETURN(auto sub, ParseLibMapFile(inc_path, depth + 1u));
+        for (auto& e : sub) {
+          entries.push_back(std::move(e));
+        }
+      }
+      continue;
+    }
+    if (toks[i] == "library") {
+      ++i;
+      if (i >= toks.size()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kCompile, "expected library name after 'library' in lib.map"));
+      }
+      LibMapEntry entry;
+      entry.name = toks[i++];
+      bool in_incdir = false;
+      while (i < toks.size() && toks[i] != ";") {
+        if (toks[i] == ",") {
+          ++i;
+          continue;
+        }
+        if (toks[i] == "-incdir") {
+          in_incdir = true;
+          ++i;
+          continue;
+        }
+        if (in_incdir) {
+          std::filesystem::path d(toks[i++]);
+          if (d.is_relative()) {
+            d = base_dir / d;
+          }
+          entry.incdirs.push_back(d.lexically_normal());
+        } else {
+          auto matched = ExpandFilePathSpec(base_dir, toks[i++]);
+          for (auto& fp : matched) {
+            entry.files.push_back(std::move(fp));
+          }
+        }
+      }
+      if (i < toks.size() && toks[i] == ";") {
+        ++i;
+      }
+      entries.push_back(std::move(entry));
+      continue;
+    }
+    return std::unexpected(
+        Error::Make(ErrorCode::kCompile,
+                    fmt::format("unexpected token '{}' in lib.map '{}'", toks[i], path.string())));
+  }
+  return entries;
+}
 
 std::string MakeLibMangledName(std::string_view lib, std::string_view cell) {
   std::string out;
@@ -186,7 +385,7 @@ bool RefineConfigBindingsFromElab(const lang::ElaboratedDesign& elab, lang::Comp
       } else {
         // Determine default library for `orig_mod` in `child_ll` to match `cell lib.cell` rules.
         const auto default_canon = state.ResolveCellInLiblist(orig_mod, child_ll);
-        std::string default_lib = "work";
+        std::string default_lib = state.default_work_lib;
         if (default_canon.has_value()) {
           if (const auto sp = SplitLibMangledName(*default_canon); sp.has_value()) {
             default_lib = std::string(sp->first);

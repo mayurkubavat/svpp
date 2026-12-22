@@ -848,4 +848,93 @@ TEST_F(SvppConfigBindTest, BindInGenerate_ParameterizedHierarchy) {
   EXPECT_NE(res->stdout_text.find("F3C3 TAG=30 W=12 d=1e"), std::string::npos);
 }
 
+TEST_F(SvppConfigBindTest, LibFilesFullPipelineTimescaleCelldefineInterfacePortAndWorkLib) {
+  ScopedTempDir tmp("lib_full_pipeline_work");
+  // `-y` library directory with an interface referenced ONLY via an interface port and a
+  // `celldefine` cell with its own `timescale` instantiated inside a `generate case`.
+  tmp.WriteFile("ydir/bus_if.sv", R"sv(
+    interface bus_if;
+      logic [7:0] data;
+    endinterface
+  )sv");
+  tmp.WriteFile("ydir/leaf_cell.sv", R"sv(
+    `timescale 10ns/1ps
+    `celldefine
+    module leaf_cell(bus_if b, output logic [7:0] y);
+      assign y = b.data + 8'd1;
+    endmodule
+    `endcelldefine
+  )sv");
+  const auto vlib = tmp.WriteFile("vcells.v", R"sv(
+    `timescale 100ns/1ns
+    `celldefine
+    module unused_cell(output logic z);
+      assign z = 1'b0;
+    endmodule
+    module used_cell(input logic [7:0] a, output logic [7:0] y);
+      assign y = a + 8'd2;
+    endmodule
+    `endcelldefine
+  )sv");
+  const auto top_sv = tmp.WriteFile("top.sv", R"sv(
+    `timescale 1ns/1ns
+    module top #(parameter int SEL = 1);
+      bus_if u_bus();
+      logic [7:0] y_leaf;
+      logic [7:0] y_used;
+      case (SEL)
+        1: begin : g_sel
+          leaf_cell u_leaf(.b(u_bus), .y(y_leaf));
+        end
+        default: begin : g_other
+          assign y_leaf = 8'd0;
+        end
+      endcase
+      used_cell u_used(.a(y_leaf), .y(y_used));
+      initial begin
+        u_bus.data = 8'd40;
+        #1;
+        $display("LIB_PIPE leaf=%0d used=%0d", y_leaf, y_used);
+        $finish;
+      end
+    endmodule
+
+    config cfg_custom_work;
+      design my_work.top;
+      default liblist my_work;
+    endconfig
+  )sv");
+
+  CompileOptions copts;
+  copts.lib_dirs.push_back(tmp.path / "ydir");
+  copts.lib_files.push_back(vlib);
+  copts.default_work_lib = "my_work";
+  copts.config_name = "cfg_custom_work";
+
+  auto cr = svpp::frontend::CompileFilesWithDiagnostics({top_sv}, copts);
+  ASSERT_TRUE(cr.Ok() && cr.design.has_value());
+  // Global finest precision must reflect `leaf_cell`'s `10ns/1ps` (-12).
+  EXPECT_EQ(cr.design->timescale.precision_exp, -12);
+  bool saw_leaf = false;
+  bool saw_used = false;
+  for (const auto& sc : cr.design->scopes) {
+    if (sc.module_name == "leaf_cell") {
+      saw_leaf = true;
+      EXPECT_EQ(sc.timescale.unit_exp, -8);
+      EXPECT_EQ(sc.timescale.precision_exp, -12);
+    } else if (sc.module_name == "used_cell") {
+      saw_used = true;
+      EXPECT_EQ(sc.timescale.unit_exp, -7);
+      EXPECT_EQ(sc.timescale.precision_exp, -9);
+    }
+  }
+  EXPECT_TRUE(saw_leaf);
+  EXPECT_TRUE(saw_used);
+
+  svpp::sim::Kernel kernel(*cr.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "LIB_PIPE leaf=41 used=43\n");
+}
+
 }  // namespace

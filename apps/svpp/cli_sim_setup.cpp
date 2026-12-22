@@ -1,13 +1,18 @@
 /// @file cli_sim_setup.cpp
-/// @brief Shared simulation kernel, UPF, CRV, FC4SC, code coverage, DPI, FST, and VPI session
+/// @brief Shared simulation kernel, UPF, CRV, FC4SC, code coverage, DPI, SDF, FST, and VPI session
 ///        bootstrap used across `main.cpp`, `cli_scale.cpp`, `cli_cosim_cocotb.cpp`,
 ///        `cli_batch_junit.cpp`, and `cli_args.cpp` (`apps/svpp`).
 ///
 /// Architectural invariant:
-///   - `CliSimSession` always clears `kernel->SetPhaseHook(nullptr)` and destroys `kernel`
-///     BEFORE destroying any hooks, recorders, DPI runtime, or leaf engines.
+///   - `CliSimSession` always destroys `vpi` first, clears `kernel->SetPhaseHook(nullptr)`, and
+///     destroys `kernel` BEFORE destroying any hooks, recorders, DPI runtime, or leaf engines.
+
+#include <fmt/format.h>
+
+#include <iostream>
 
 #include "cli_internal.hpp"
+#include "cli_log.hpp"
 #include "svpp/vpi/vpi.hpp"
 #ifdef SVPP_HAS_CRAVE
 #include "svpp/crave/crave_solver.hpp"
@@ -19,6 +24,7 @@
 namespace svpp::cli {
 
 CliSimSession::~CliSimSession() {
+  vpi.reset();
   if (kernel != nullptr) {
     kernel->SetPhaseHook(nullptr);
     kernel.reset();
@@ -60,10 +66,30 @@ svpp::Status BootstrapCliSimSession(svpp::ir::SimDesign& design, const ParsedInp
   }
 
   if (!in.sv_libs.empty()) {
+    for (const auto& root : in.sv_roots) {
+      out.dpi.AddSearchRoot(root);
+    }
+    if (in.cli_cwd.has_value()) {
+      out.dpi.AddSearchRoot(*in.cli_cwd);
+    }
     for (const auto& lib : in.sv_libs) {
       SVPP_RETURN_IF_ERROR(out.dpi.LoadLibrary(lib));
     }
     out.dpi.Attach(design, *out.kernel);
+  }
+
+  for (const CliSdfSpec& sdf : in.sdf_specs) {
+    svpp::ScopeId target_scope = svpp::ScopeId::Invalid();
+    if (!sdf.scope_path.empty()) {
+      const auto it = design.scope_by_path.find(sdf.scope_path);
+      if (it == design.scope_by_path.end()) {
+        return std::unexpected(
+            svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                              fmt::format("unknown SDF target scope '{}'", sdf.scope_path)));
+      }
+      target_scope = it->second;
+    }
+    SVPP_RETURN_IF_ERROR(out.kernel->AnnotateSdfFile(sdf.path, target_scope, sdf.corner));
   }
 
   if (bopts.restart_ckpt_path.has_value()) {
@@ -81,15 +107,30 @@ svpp::Status BootstrapCliSimSession(svpp::ir::SimDesign& design, const ParsedInp
     }
   }
 
+  if (bopts.attach_vpi_session && !in.vpi_libs.empty()) {
+    out.vpi = std::make_unique<svpp::vpi::VpiSession>(design, *out.kernel);
+    out.vpi->SetProductVersion(std::string(kSvppVersion));
+    out.vpi->SetVlogArgs(run_opts.raw_argv);
+    for (const auto& root : in.sv_roots) {
+      out.vpi->AddSearchRoot(root);
+    }
+    if (in.cli_cwd.has_value()) {
+      out.vpi->AddSearchRoot(*in.cli_cwd);
+    }
+    for (const auto& vlib : in.vpi_libs) {
+      SVPP_RETURN_IF_ERROR(out.vpi->LoadPlugin(vlib));
+    }
+  }
+
   return svpp::OkStatus();
 }
 
-svpp::Result<svpp::sim::RunResult> RunWithOptionalVpi(
-    svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel,
-    const std::vector<std::filesystem::path>& vpi_libs, int argc, char** argv,
-    std::string& vpi_log_out) {
+svpp::Result<svpp::sim::RunResult> RunWithOptionalVpi(svpp::ir::SimDesign& design,
+                                                      svpp::sim::Kernel& kernel,
+                                                      const ParsedInputs& in, int argc, char** argv,
+                                                      std::string& vpi_log_out) {
   vpi_log_out.clear();
-  if (vpi_libs.empty()) {
+  if (in.vpi_libs.empty()) {
     return kernel.Run();
   }
   std::vector<std::string> vlog_args;
@@ -102,12 +143,80 @@ svpp::Result<svpp::sim::RunResult> RunWithOptionalVpi(
   svpp::vpi::VpiSession vpi(design, kernel);
   vpi.SetProductVersion(std::string(kSvppVersion));
   vpi.SetVlogArgs(std::move(vlog_args));
-  for (const auto& vlib : vpi_libs) {
+  for (const auto& root : in.sv_roots) {
+    vpi.AddSearchRoot(root);
+  }
+  if (in.cli_cwd.has_value()) {
+    vpi.AddSearchRoot(*in.cli_cwd);
+  }
+  for (const auto& vlib : in.vpi_libs) {
     SVPP_RETURN_IF_ERROR(vpi.LoadPlugin(vlib));
   }
   auto res = vpi.Run();
   vpi_log_out = vpi.VpiLog();
   return res;
+}
+
+int RunCliInteractiveSession(svpp::ir::SimDesign& design, CliSimSession& sess,
+                             const ParsedInputs& in, const svpp::sim::RunOptions& run_opts,
+                             const std::optional<std::filesystem::path>& fst_path,
+                             const std::optional<std::filesystem::path>& save_ckpt_path,
+                             bool structured_json) {
+  svpp::wavedb::WaveDb interactive_db;
+  ApplyWaveDbLimit(in.limits, interactive_db);
+  svpp::wavedb::WaveDbRecorder db_rec(interactive_db, design);
+  db_rec.CaptureInitial(sess.kernel->State());
+  if (fst_path.has_value()) {
+    sess.fst_rec = std::make_unique<svpp::wavedb::FstRecorder>(sess.fst_writer, design, &db_rec);
+    sess.fst_rec->CaptureInitial(sess.kernel->State());
+    sess.kernel->SetPhaseHook(sess.fst_rec.get());
+  } else {
+    sess.kernel->SetPhaseHook(&db_rec);
+  }
+  if (!in.vpi_libs.empty()) {
+    sess.vpi = std::make_unique<svpp::vpi::VpiSession>(design, *sess.kernel);
+    sess.vpi->SetProductVersion(std::string(kSvppVersion));
+    sess.vpi->SetVlogArgs(run_opts.raw_argv);
+    for (const auto& root : in.sv_roots) {
+      sess.vpi->AddSearchRoot(root);
+    }
+    if (in.cli_cwd.has_value()) {
+      sess.vpi->AddSearchRoot(*in.cli_cwd);
+    }
+    for (const auto& vlib : in.vpi_libs) {
+      if (auto vst = sess.vpi->LoadPlugin(vlib); !vst.has_value()) {
+        sess.vpi.reset();
+        sess.kernel->SetPhaseHook(nullptr);
+        sess.fst_rec.reset();
+        PrintCliError(vst.error(), in.diag_opts, structured_json);
+        return static_cast<int>(vst.error().CliExitCode());
+      }
+    }
+  }
+  CliTeeOStream tee_out(&std::cout, /*tee_to_log=*/true);
+  const int rc = RunInteractiveConsole(design, *sess.kernel, interactive_db, std::cin, tee_out);
+  if (sess.vpi != nullptr) {
+    if (!sess.vpi->VpiLog().empty()) {
+      CliPrintStdout(sess.vpi->VpiLog());
+    }
+    sess.vpi.reset();
+  }
+  // Detach PhaseHook and destroy FstRecorder before local `db_rec` / `interactive_db` exit scope.
+  sess.kernel->SetPhaseHook(nullptr);
+  sess.fst_rec.reset();
+  if (fst_path.has_value()) {
+    if (auto fst_st = sess.fst_writer.Close(); !fst_st.has_value()) {
+      PrintCliError(fst_st.error(), in.diag_opts, structured_json);
+      return static_cast<int>(fst_st.error().CliExitCode());
+    }
+  }
+  if (save_ckpt_path.has_value()) {
+    if (auto st = sess.kernel->SaveCheckpoint(*save_ckpt_path); !st.has_value()) {
+      PrintCliError(st.error(), in.diag_opts, structured_json);
+      return static_cast<int>(st.error().CliExitCode());
+    }
+  }
+  return rc;
 }
 
 }  // namespace svpp::cli

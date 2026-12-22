@@ -39,6 +39,7 @@ add_library(
   src/directive_check.cpp
   src/timescale_unit.cpp
   src/timescale_sfcu.cpp
+  src/timescale_sfcu_rewrite.cpp
   src/lower_enum_check.cpp
   src/lower_assignment_expr.cpp
   src/lower_expr.cpp

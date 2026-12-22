@@ -28,9 +28,39 @@ Result<ir::SimDesign> LowerToIr(const lang::SourceManager& sources,
 
 namespace {
 
-CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
-                                 const std::vector<uint32_t>& fids, const CompileOptions& options,
-                                 DiagnosticBag diags, bool preprocess_only = false) {
+Result<uint32_t> AddSourceBufferWith1735(
+    lang::SourceManager& sm, std::string virtual_path, std::string raw,
+    const CompileOptions& options, std::vector<ProtectedEnvelopeMeta>* ip_envelopes,
+    std::vector<std::pair<std::string, std::string>>* redacted_buffers) {
+  if (raw.contains("`pragma protect")) {
+    auto dec = DecryptSource1735(virtual_path, raw, options.ip_key_resolver);
+    if (!dec.has_value()) {
+      return std::unexpected(std::move(dec).error());
+    }
+    const uint32_t fid = sm.AddBuffer(virtual_path, std::move(dec->decrypted_source));
+    if (ip_envelopes != nullptr) {
+      for (ProtectedEnvelopeMeta& env : dec->envelopes) {
+        env.file_id = fid;
+        ip_envelopes->push_back(std::move(env));
+      }
+    }
+    if (redacted_buffers != nullptr) {
+      redacted_buffers->emplace_back(std::move(virtual_path), std::move(dec->redacted_source));
+    }
+    return fid;
+  }
+  const uint32_t fid = sm.AddBuffer(virtual_path, raw);
+  if (redacted_buffers != nullptr) {
+    redacted_buffers->emplace_back(std::move(virtual_path), std::move(raw));
+  }
+  return fid;
+}
+
+CompileResult RunCompilePipeline(
+    std::shared_ptr<lang::SourceManager> sm, const std::vector<uint32_t>& fids,
+    const CompileOptions& options, DiagnosticBag diags, bool preprocess_only = false,
+    std::vector<ProtectedEnvelopeMeta>* ip_envelopes = nullptr,
+    std::vector<std::pair<std::string, std::string>>* redacted_buffers = nullptr) {
   CompileResult res;
   res.sources = std::move(sm);
   res.diagnostics = std::move(diags);
@@ -78,8 +108,9 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
   }
   detail::NormalizeSequenceEvents(*cu);
   detail::ConfigLibState cfg_state;
-  if (auto st = detail::PrepareConfigAndLibraries(*res.sources, fids, *cu, options, pp_opts,
-                                                  parse_features, res.diagnostics, cfg_state);
+  if (auto st =
+          detail::PrepareConfigAndLibraries(res, fids, prepared, options, pp_opts, parse_features,
+                                            cfg_state, ip_envelopes, redacted_buffers);
       !st.has_value() || res.diagnostics.HasErrors()) {
     if (!res.diagnostics.HasErrors() && !st.has_value()) {
       Diagnostic d = Diagnostic::FromError(st.error());
@@ -87,6 +118,10 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
       res.diagnostics.Emit(std::move(d));
     }
     return res;
+  }
+  if (std::ranges::any_of(prepared.directives.net_types,
+                          [](const auto& entry) { return entry.second != lang::NetKind::kNone; })) {
+    cu->default_nettype = "wire";
   }
   detail::NormalizeUnnamedGenerateBlocks(*cu);
   detail::StashedGenerateBinds stashed_gen_binds;
@@ -168,7 +203,20 @@ CompileResult RunCompilePipeline(std::shared_ptr<lang::SourceManager> sm,
     return res;
   }
 
-  if (options.timescale_override.has_value() && !prepared.directives.has_any_timescale) {
+  if (options.override_timescale.has_value()) {
+    prepared.directives.forced_override_timescale = *options.override_timescale;
+    prepared.directives.unit_timescale = *options.override_timescale;
+    prepared.directives.finest_precision_exp = options.override_timescale->precision_exp;
+    prepared.directives.has_any_timescale = true;
+    for (auto& [ename, ets] : prepared.directives.element_timescales) {
+      (void)ename;
+      ets = *options.override_timescale;
+    }
+    elab->timescale = lang::Timescale{
+        .unit_exp = options.override_timescale->unit_exp,
+        .precision_exp = options.override_timescale->precision_exp,
+    };
+  } else if (options.timescale_override.has_value() && !prepared.directives.has_any_timescale) {
     elab->timescale = lang::Timescale{
         .unit_exp = options.timescale_override->unit_exp,
         .precision_exp = options.timescale_override->precision_exp,
@@ -212,33 +260,86 @@ CompileResult RunFilePipeline(const std::vector<std::filesystem::path>& files,
     std::ostringstream ss;
     ss << ifs.rdbuf();
     std::string raw = ss.str();
-    if (raw.contains("`pragma protect")) {
-      auto dec = DecryptSource1735(path.string(), raw, options.ip_key_resolver);
-      if (!dec.has_value()) {
-        diags.EmitError(DiagnosticCode::kParseInvalidDecl, dec.error().message,
-                        DiagnosticSpan{.file_path = path.string()});
-        continue;
-      }
-      const uint32_t fid = sm->AddBuffer(path.string(), std::move(dec->decrypted_source));
-      fids.push_back(fid);
-      for (ProtectedEnvelopeMeta& env : dec->envelopes) {
-        env.file_id = fid;
-        ip_envelopes.push_back(std::move(env));
-      }
-      redacted_buffers.emplace_back(path.string(), std::move(dec->redacted_source));
-    } else {
-      const uint32_t fid = sm->AddBuffer(path.string(), raw);
-      fids.push_back(fid);
-      redacted_buffers.emplace_back(path.string(), std::move(raw));
+    auto fid = AddSourceBufferWith1735(*sm, path.string(), std::move(raw), options, &ip_envelopes,
+                                       &redacted_buffers);
+    if (!fid.has_value()) {
+      diags.EmitError(DiagnosticCode::kParseInvalidDecl, fid.error().message,
+                      DiagnosticSpan{.file_path = path.string()});
+      continue;
     }
+    fids.push_back(*fid);
   }
-  CompileResult res =
-      RunCompilePipeline(std::move(sm), fids, options, std::move(diags), preprocess_only);
+  CompileResult res = RunCompilePipeline(std::move(sm), fids, options, std::move(diags),
+                                         preprocess_only, &ip_envelopes, &redacted_buffers);
   FinalizeProtectedCompilation(res, ip_envelopes, redacted_buffers);
   return res;
 }
 
 }  // namespace
+
+namespace detail {
+
+Result<LibraryFileParseOutput> ParseSingleLibraryFile(
+    CompileResult& result, const std::filesystem::path& file_path, const CompileOptions& options,
+    const lang::PreprocessOptions& pp_opts, const lang::FeatureFlags& parse_features,
+    std::vector<ProtectedEnvelopeMeta>* ip_envelopes,
+    std::vector<std::pair<std::string, std::string>>* redacted_buffers) {
+  std::ifstream ifs(file_path, std::ios::binary);
+  if (!ifs.is_open()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, fmt::format("failed to open '{}'", file_path.string())));
+  }
+  std::ostringstream ss;
+  ss << ifs.rdbuf();
+  SVPP_ASSIGN_OR_RETURN(const uint32_t fid,
+                        AddSourceBufferWith1735(*result.sources, file_path.string(), ss.str(),
+                                                options, ip_envelopes, redacted_buffers));
+  lang::PreprocessOptions local_pp = pp_opts;
+  local_pp.diagnostics = &result.diagnostics;
+  PreparedCompilationUnits sub_prepared;
+  if (!PrepareCompilationUnits(result, {fid}, options, local_pp, parse_features,
+                               /*preprocess_only=*/false, sub_prepared)) {
+    return std::unexpected(result.diagnostics.FirstError());
+  }
+  NormalizeSequenceEvents(sub_prepared.cu);
+  return LibraryFileParseOutput{
+      .file_id = fid,
+      .cu = std::move(sub_prepared.cu),
+      .tokens = std::move(sub_prepared.tokens),
+      .directives = std::move(sub_prepared.directives),
+  };
+}
+
+CompileResult CompileVirtualFilesWithDiagnostics(
+    const std::vector<std::pair<std::string, std::string>>& virtual_files,
+    const CompileOptions& options) {
+  auto sm = std::make_shared<lang::SourceManager>();
+  for (const auto& dir : options.include_dirs) {
+    sm->AddIncludeDir(dir);
+  }
+  DiagnosticBag diags(options.diag_filter);
+  std::vector<uint32_t> fids;
+  fids.reserve(virtual_files.size());
+  std::vector<ProtectedEnvelopeMeta> ip_envelopes;
+  std::vector<std::pair<std::string, std::string>> redacted_buffers;
+  for (const auto& [vpath, content] : virtual_files) {
+    auto fid =
+        AddSourceBufferWith1735(*sm, vpath, content, options, &ip_envelopes, &redacted_buffers);
+    if (!fid.has_value()) {
+      diags.EmitError(DiagnosticCode::kParseInvalidDecl, fid.error().message,
+                      DiagnosticSpan{.file_path = vpath});
+      continue;
+    }
+    fids.push_back(*fid);
+  }
+  CompileResult res =
+      RunCompilePipeline(std::move(sm), fids, options, std::move(diags),
+                         /*preprocess_only=*/false, &ip_envelopes, &redacted_buffers);
+  FinalizeProtectedCompilation(res, ip_envelopes, redacted_buffers);
+  return res;
+}
+
+}  // namespace detail
 
 PreprocessResult PreprocessFilesWithDiagnostics(const std::vector<std::filesystem::path>& files,
                                                 const CompileOptions& options) {
@@ -253,30 +354,8 @@ CompileResult CompileFilesWithDiagnostics(const std::vector<std::filesystem::pat
 
 CompileResult CompileStringWithDiagnostics(std::string virtual_path, std::string content,
                                            const CompileOptions& options) {
-  auto sm = std::make_shared<lang::SourceManager>();
-  for (const auto& dir : options.include_dirs) {
-    sm->AddIncludeDir(dir);
-  }
-  if (content.contains("`pragma protect")) {
-    DiagnosticBag diags(options.diag_filter);
-    auto dec = DecryptSource1735(virtual_path, content, options.ip_key_resolver);
-    if (!dec.has_value()) {
-      diags.EmitError(DiagnosticCode::kParseInvalidDecl, dec.error().message,
-                      DiagnosticSpan{.file_path = virtual_path});
-      return CompileResult{.design = std::nullopt, .diagnostics = std::move(diags), .sources = sm};
-    }
-    const uint32_t fid = sm->AddBuffer(virtual_path, std::move(dec->decrypted_source));
-    for (ProtectedEnvelopeMeta& env : dec->envelopes) {
-      env.file_id = fid;
-    }
-    std::vector<std::pair<std::string, std::string>> redacted;
-    redacted.emplace_back(virtual_path, std::move(dec->redacted_source));
-    CompileResult res = RunCompilePipeline(std::move(sm), {fid}, options, std::move(diags));
-    FinalizeProtectedCompilation(res, dec->envelopes, redacted);
-    return res;
-  }
-  const uint32_t fid = sm->AddBuffer(std::move(virtual_path), std::move(content));
-  return RunCompilePipeline(std::move(sm), {fid}, options, DiagnosticBag(options.diag_filter));
+  return detail::CompileVirtualFilesWithDiagnostics({{std::move(virtual_path), std::move(content)}},
+                                                    options);
 }
 
 Result<ir::SimDesign> CompileFiles(const std::vector<std::filesystem::path>& files,

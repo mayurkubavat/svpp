@@ -13,8 +13,10 @@
 #include <string_view>
 #include <vector>
 
+#include "cli_compat.hpp"
 #include "cli_cov_uvm.hpp"
 #include "cli_internal.hpp"
+#include "cli_log.hpp"
 #include "svpp/base/text_util.hpp"
 #include "svpp/control/sim_controller.hpp"
 #include "svpp/wavedb/fst.hpp"
@@ -35,7 +37,46 @@ namespace {
   return ext == ".tcl" || ext == ".do" || ext == ".ucli";
 }
 
+[[nodiscard]] bool IsDesignSourceExtension(std::string_view raw) noexcept {
+  const size_t dot = raw.rfind('.');
+  if (dot == std::string_view::npos) {
+    return false;
+  }
+  const std::string ext = svpp::base::ToLowerAscii(raw.substr(dot));
+  return ext == ".sv" || ext == ".v" || ext == ".svh" || ext == ".vh" || ext == ".svi" ||
+         ext == ".vp" || ext == ".svp" || ext == ".svppsnap";
+}
+
+void PushInputAction(std::string_view val, TclCliOptions& tcl_opts, std::string& err) {
+  if (val.starts_with('@')) {
+    const std::string_view inline_cmd = val.substr(1u);
+    if (inline_cmd.empty()) {
+      err = "missing inline Tcl command after '@' in '-input'";
+      return;
+    }
+    tcl_opts.actions.push_back(
+        TclAction{.kind = TclAction::Kind::kInlineCmd, .value = std::string(inline_cmd)});
+    return;
+  }
+  tcl_opts.actions.push_back(
+      TclAction{.kind = TclAction::Kind::kInputFile, .value = std::string(val)});
+}
+
 #if defined(SVPP_HAS_TCL)
+[[nodiscard]] bool IsSingleBareToken(std::string_view raw) noexcept {
+  if (raw.empty()) {
+    return false;
+  }
+  for (const char ch : raw) {
+    const auto uch = static_cast<unsigned char>(ch);
+    if (std::isspace(uch) != 0 || ch == ';' || ch == '[' || ch == ']' || ch == '{' || ch == '}' ||
+        ch == '$' || ch == '"' || ch == '\\' || ch == '\0') {
+      return false;
+    }
+  }
+  return true;
+}
+
 [[nodiscard]] bool LooksLikeTclScriptPath(std::string_view raw) noexcept {
   if (raw.empty()) {
     return false;
@@ -63,7 +104,8 @@ struct ScopedFstClose {
     if (armed && writer != nullptr) {
       auto st = writer->Close();
       if (!st.has_value()) {
-        std::cerr << "svpp: warning: failed to close FST writer: " << st.error().message << "\n";
+        CliPrintStderr(
+            fmt::format("svpp: warning: failed to close FST writer: {}\n", st.error().message));
       }
     }
   }
@@ -105,7 +147,7 @@ bool TryConsumeTclOption(int argc, char** argv, int& i, TclCliOptions& tcl_opts,
       err = fmt::format("missing argument for option '{}'", arg);
       return true;
     }
-    tcl_opts.actions.push_back(TclAction{.kind = TclAction::Kind::kInputFile, .value = argv[++i]});
+    PushInputAction(argv[++i], tcl_opts, err);
     return true;
   }
   if (arg.starts_with("--input=") || arg.starts_with("-input=")) {
@@ -116,8 +158,7 @@ bool TryConsumeTclOption(int argc, char** argv, int& i, TclCliOptions& tcl_opts,
       err = fmt::format("missing argument for option '{}'", arg.substr(0, eq));
       return true;
     }
-    tcl_opts.actions.push_back(
-        TclAction{.kind = TclAction::Kind::kInputFile, .value = std::string(val)});
+    PushInputAction(val, tcl_opts, err);
     return true;
   }
   if (arg == "-do" || arg == "--do") {
@@ -167,16 +208,18 @@ bool TryConsumeTclOption(int argc, char** argv, int& i, TclCliOptions& tcl_opts,
 }
 
 bool TryConsumeUcliInputShortFlag(int argc, char** argv, int& i, bool has_design_input,
-                                  TclCliOptions& tcl_opts) {
-  if (std::string_view(argv[i]) != "-i" || !tcl_opts.ucli_mode) {
+                                  bool ucli_active, TclCliOptions& tcl_opts, std::string& err) {
+  err.clear();
+  if (std::string_view(argv[i]) != "-i" || !ucli_active) {
     return false;
   }
   if (i + 1 < argc) {
     const std::string_view next(argv[i + 1]);
-    if (!next.starts_with('-') && !next.starts_with('+') &&
-        (has_design_input || i + 2 < argc || HasTclScriptExtension(next))) {
-      tcl_opts.actions.push_back(
-          TclAction{.kind = TclAction::Kind::kInputFile, .value = std::string(next)});
+    if (!next.starts_with('-') && !next.starts_with('+') && !IsDesignSourceExtension(next) &&
+        (has_design_input || i + 2 < argc || HasTclScriptExtension(next) ||
+         next.starts_with('@'))) {
+      tcl_opts.any_tcl_flag = true;
+      PushInputAction(next, tcl_opts, err);
       ++i;
       return true;
     }
@@ -255,11 +298,13 @@ int RunTclControlSession(svpp::ir::SimDesign& design, CliSimSession& sess, const
 
   svpp::control::SimController ctrl(design, *sess.kernel, dumps, nullptr);
   std::ostringstream json_discard_out;
+  CliTeeOStream tee_cout(&std::cout, /*tee_to_log=*/true);
+  CliTeeOStream tee_cerr(&std::cerr, /*tee_to_log=*/true);
   svpp::tcl::TclOptions eng_opts;
   eng_opts.flavor = *flavor;
   eng_opts.out = structured_json ? static_cast<std::ostream*>(&json_discard_out)
-                                 : static_cast<std::ostream*>(&std::cout);
-  eng_opts.err = &std::cerr;
+                                 : static_cast<std::ostream*>(&tee_cout);
+  eng_opts.err = &tee_cerr;
 
   auto eng = svpp::tcl::TclEngine::Create(ctrl, eng_opts);
   if (!eng.has_value()) {
@@ -268,21 +313,22 @@ int RunTclControlSession(svpp::ir::SimDesign& design, CliSimSession& sess, const
     return static_cast<int>(eng.error().CliExitCode());
   }
 
-  auto resolve_path = [&](std::string_view raw) -> std::filesystem::path {
-    std::filesystem::path p(raw);
-    if (in.cli_cwd.has_value() && p.is_relative()) {
-      return *in.cli_cwd / p;
-    }
-    return p;
-  };
-
   int exit_code = 0;
   for (const TclAction& action : tcl_opts.actions) {
     if ((*eng)->QuitRequested()) {
       break;
     }
+    if (action.kind == TclAction::Kind::kInlineCmd) {
+      auto res = (*eng)->EvalString(action.value);
+      if (!res.has_value()) {
+        emit_cli_error(res.error());
+        exit_code = static_cast<int>(res.error().CliExitCode());
+        break;
+      }
+      continue;
+    }
     if (action.kind == TclAction::Kind::kInputFile) {
-      const std::filesystem::path script_path = resolve_path(action.value);
+      const std::filesystem::path script_path = ResolveCliPath(in.cli_cwd, action.value);
       if (auto st = (*eng)->EvalFile(script_path); !st.has_value()) {
         emit_cli_error(st.error());
         exit_code = static_cast<int>(st.error().CliExitCode());
@@ -292,7 +338,7 @@ int RunTclControlSession(svpp::ir::SimDesign& design, CliSimSession& sess, const
     }
     svpp::Result<std::string> res;
     if (LooksLikeTclScriptPath(action.value)) {
-      const std::filesystem::path candidate = resolve_path(action.value);
+      const std::filesystem::path candidate = ResolveCliPath(in.cli_cwd, action.value);
       std::error_code ec;
       if (std::filesystem::is_directory(candidate, ec) && !ec) {
         const auto err = svpp::Error::Make(
@@ -311,6 +357,17 @@ int RunTclControlSession(svpp::ir::SimDesign& design, CliSimSession& sess, const
         break;
       }
       res = (*eng)->EvalFile(candidate);
+    } else if (IsSingleBareToken(action.value)) {
+      const std::filesystem::path candidate = ResolveCliPath(in.cli_cwd, action.value);
+      std::error_code ec;
+      bool treat_as_file = false;
+      if (std::filesystem::is_regular_file(candidate, ec) && !ec) {
+        // Never hijack a registered Tcl command (such as `run` or `quit`) with a local file.
+        auto probe =
+            (*eng)->EvalString(fmt::format("llength [info commands {{{}}}]", action.value));
+        treat_as_file = probe.has_value() && (*probe == "0");
+      }
+      res = treat_as_file ? (*eng)->EvalFile(candidate) : (*eng)->EvalString(action.value);
     } else {
       res = (*eng)->EvalString(action.value);
     }
@@ -325,16 +382,43 @@ int RunTclControlSession(svpp::ir::SimDesign& design, CliSimSession& sess, const
       tcl_opts.interactive_tcl || (tcl_opts.ucli_mode && tcl_opts.actions.empty());
   if (exit_code == 0 && enter_repl && !(*eng)->QuitRequested()) {
     std::ostream& repl_out = structured_json ? static_cast<std::ostream&>(json_discard_out)
-                                             : static_cast<std::ostream&>(std::cout);
+                                             : static_cast<std::ostream&>(tee_cout);
     exit_code = (*eng)->RunInteractiveLoop(std::cin, repl_out);
   } else if (exit_code == 0 && (*eng)->QuitRequested()) {
     exit_code = (*eng)->ExitCode();
   }
 
-  // Destroy Tcl interpreter before detaching hooks and flushing waveform databases.
+  // Finalize SV `final` blocks and file/VCD buffers only when simulation ran to completion without
+  // an error, signal interruption, or checkpoint save request (never finalize paused sessions).
+  const bool sig_received = (ctx.sig_guard != nullptr && ctx.sig_guard->ReceivedSignal() != 0);
+  const bool has_save_ckpt = (ctx.save_ckpt_path != nullptr && ctx.save_ckpt_path->has_value());
+  const svpp::sim::StopReason last_reason = ctrl.LastResult().stop_event.reason;
+  const bool completed_normally = (last_reason == svpp::sim::StopReason::kFinished ||
+                                   last_reason == svpp::sim::StopReason::kEventExhausted);
+  if (ctrl.HasRun() && exit_code == 0 && !sig_received && !has_save_ckpt && completed_normally) {
+    auto fin_out = ctrl.Finish();
+    if (fin_out.has_value()) {
+      if (!fin_out->empty() && !structured_json) {
+        CliPrintStdout(*fin_out);
+      }
+    } else {
+      emit_cli_error(fin_out.error());
+      exit_code = static_cast<int>(fin_out.error().CliExitCode());
+    }
+  }
+
+  // Destroy Tcl interpreter before detaching hooks, tearing down VPI, and flushing waveforms.
   eng->reset();
   dumps.Detach();
+  std::string vpi_log;
+  if (sess.vpi != nullptr) {
+    vpi_log = sess.vpi->VpiLog();
+    sess.vpi.reset();
+  }
   sess.kernel->SetPhaseHook(nullptr);
+  if (!vpi_log.empty() && !structured_json) {
+    CliPrintStdout(vpi_log);
+  }
   if (auto dst = dumps.CloseAll(); !dst.has_value() && exit_code == 0) {
     emit_cli_error(dst.error());
     exit_code = static_cast<int>(dst.error().CliExitCode());
@@ -347,8 +431,9 @@ int RunTclControlSession(svpp::ir::SimDesign& design, CliSimSession& sess, const
   if (ctx.sig_guard != nullptr) {
     if (const int sig = ctx.sig_guard->ReceivedSignal(); sig != 0) {
       if (!structured_json) {
-        fmt::print(stderr, "sv++: interrupted by signal {} at t={}; outputs flushed cleanly\n", sig,
-                   sess.kernel->CurrentTime());
+        CliPrintStderr(
+            fmt::format("sv++: interrupted by signal {} at t={}; outputs flushed cleanly\n", sig,
+                        sess.kernel->CurrentTime()));
       }
       return 128 + sig;
     }
@@ -362,11 +447,9 @@ int RunTclControlSession(svpp::ir::SimDesign& design, CliSimSession& sess, const
   }
 
   if (ctrl.HasRun()) {
-    const svpp::sim::RunResult& last_res = ctrl.LastResult();
     if (exit_code == 0 && ctx.cov_out_path != nullptr && ctx.cov_out_path->has_value()) {
       if (sess.cov_collector == nullptr) {
-        fmt::print(
-            stderr,
+        CliPrintStderr(
             "error: --cov-out requires FC4SC coverage support (disabled in --sim-only mode)\n");
         return static_cast<int>(svpp::ExitCode::kUnsupported);
       }
@@ -384,37 +467,53 @@ int RunTclControlSession(svpp::ir::SimDesign& design, CliSimSession& sess, const
         return static_cast<int>(cst.error().CliExitCode());
       }
     }
+  }
 
-    const RunOutcome outcome = ClassifyRun(design, last_res);
-    if (!emitted_error && ctx.junit_path != nullptr && ctx.junit_path->has_value()) {
-      const std::string tname =
-          in.files.empty() ? std::string("svpp") : in.files.front().stem().string();
-      const std::vector<JunitTestCase> cases = {JunitTestCase{
-          .classname = "svpp",
-          .name = tname,
-          .verdict = outcome.verdict,
-          .wall_us = last_res.wall_us,
-          .failure_message = outcome.detail,
-          .stdout_text = last_res.stdout_text,
-      }};
-      if (auto jst = WriteJunitReport(**ctx.junit_path, "svpp", cases); !jst.has_value()) {
-        emit_cli_error(jst.error());
-        return static_cast<int>(jst.error().CliExitCode());
-      }
+  svpp::sim::RunResult effective_res;
+  if (ctrl.HasRun()) {
+    effective_res = ctrl.LastResult();
+  } else {
+    effective_res.end_time = sess.kernel->CurrentTime();
+    effective_res.finished_by_system_task = true;
+    effective_res.stdout_text = std::string(sess.kernel->StdoutText());
+    effective_res.stop_event = svpp::sim::StopEvent{
+        .reason = svpp::sim::StopReason::kFinished,
+        .time = effective_res.end_time,
+        .detail = "session exited cleanly",
+    };
+  }
+
+  const RunOutcome outcome = ClassifyRun(design, effective_res);
+  if (!emitted_error && ctx.junit_path != nullptr && ctx.junit_path->has_value()) {
+    const std::optional<std::filesystem::path> first_user =
+        (ctx.first_user_file != nullptr) ? *ctx.first_user_file : std::nullopt;
+    const std::string tname = ResolveJunitTestName(in, first_user);
+    const std::vector<JunitTestCase> cases = {JunitTestCase{
+        .classname = "svpp",
+        .name = tname,
+        .verdict = outcome.verdict,
+        .wall_us = effective_res.wall_us,
+        .failure_message = outcome.detail,
+        .stdout_text = effective_res.stdout_text,
+    }};
+    if (auto jst = WriteJunitReport(**ctx.junit_path, "svpp", cases); !jst.has_value()) {
+      emit_cli_error(jst.error());
+      return static_cast<int>(jst.error().CliExitCode());
     }
-    if (!emitted_error) {
-      if (ctx.stats_json) {
-        fmt::print("{}\n", FormatStatsJson(design, last_res, ctx.backend_name, outcome));
-      } else if (ctx.json_mode) {
-        fmt::print("{}\n", FormatRunJson(last_res, ctx.backend_name, outcome, nullptr));
-      }
+  }
+  if (!emitted_error) {
+    if (ctx.stats_json) {
+      CliPrintStdout(FormatStatsJson(design, effective_res, ctx.backend_name, outcome) + "\n");
+    } else if (ctx.json_mode) {
+      CliPrintStdout(FormatRunJson(effective_res, ctx.backend_name, outcome, nullptr) + "\n");
     }
-    if (exit_code == 0 && outcome.verdict == RunVerdict::kFail) {
-      if (!structured_json && !outcome.detail.empty()) {
-        fmt::print(stderr, "sv++: fail: {}\n", outcome.detail);
-      }
-      exit_code = static_cast<int>(svpp::ExitCode::kRuntime);
+  }
+  if (exit_code == 0) {
+    if (!structured_json) {
+      const bool has_save = (ctx.save_ckpt_path != nullptr && ctx.save_ckpt_path->has_value());
+      EmitRunVerdictStderr(effective_res, outcome, has_save, ctx.quiet_mode);
     }
+    exit_code = ExitCodeForRun(outcome, /*strict_time_limit_hit=*/false);
   }
 
   return exit_code;

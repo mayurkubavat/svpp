@@ -21,6 +21,48 @@ namespace svpp::sim {
 
 using namespace detail;
 
+void Kernel::Impl::ExecFinishOrStop(const ir::SimDesign& design, const StateBuffer& state,
+                                    const ir::FinishIrStmt& node, SourceLoc loc,
+                                    const std::vector<Logic4>& locals, uint64_t now) {
+  std::string loc_str;
+  if (loc.IsKnown()) {
+    const std::string_view fname = (loc.file > 0u && loc.file <= design.files.size())
+                                       ? std::string_view(design.files[loc.file - 1u].path)
+                                       : std::string_view("<unknown>");
+    loc_str = fmt::format("{}:{}", fname, loc.line);
+  }
+  if (node.diag_level != nullptr) {
+    const EvalVal lv = EvalExpr(design, state, *node.diag_level, locals, now, 0);
+    const int64_t diag_lvl = static_cast<int64_t>(lv.logic.Resize(64, true).ToU64().value_or(1u));
+    const std::string_view task_name = node.is_stop ? "$stop" : "$finish";
+    if (diag_lvl == 1) {
+      stdout_buf += fmt::format("{} called at time {}{}\n", task_name, now,
+                                loc_str.empty() ? std::string{} : fmt::format(" ({})", loc_str));
+    } else if (diag_lvl >= 2) {
+      stdout_buf +=
+          fmt::format("{} called at time {}{}, deltas={}\n", task_name, now,
+                      loc_str.empty() ? std::string{} : fmt::format(" ({})", loc_str), delta_count);
+    }
+  }
+  if (node.is_stop) {
+    if (active_slice_interactive || debugger.HasActiveBreakpoints()) {
+      pending_stop = StopEvent{
+          .reason = StopReason::kDebugStop,
+          .time = now,
+          .delta = current_delta,
+          .location = std::move(loc_str),
+          .detail = fmt::format("$stop at t={}", now),
+      };
+    } else {
+      stopped_by_sv_stop = true;
+      stop_requested = true;
+    }
+  } else {
+    stopped_by_sv_stop = false;
+    stop_requested = true;
+  }
+}
+
 Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer& state,
                                         ProcessId pid, const ir::IrStmt* cur_stmt, uint64_t now,
                                         const std::filesystem::path& work_dir, bool& suspended) {
@@ -459,7 +501,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             ExecProgramExit(design, pid);
             suspended = true;
           } else {
-            stop_requested = true;
+            ExecFinishOrStop(design, state, node, cur_stmt->loc, procs[pid.Index()].locals, now);
           }
         } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
           ExecImmediateOrDeferredAssert(design, state, pid, cur_stmt, node, now);

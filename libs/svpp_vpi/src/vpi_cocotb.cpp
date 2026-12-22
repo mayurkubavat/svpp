@@ -39,6 +39,7 @@
 #include <string_view>
 #include <vector>
 
+#include "svpp/base/fs_util.hpp"
 #include "vpi_internal.hpp"
 
 namespace svpp::vpi {
@@ -89,26 +90,54 @@ void DynCloseLib(void* lib) noexcept {
 #endif
 }
 
+void VpiSession::AddSearchRoot(std::filesystem::path root) {
+  if (!root.empty()) {
+    impl_->search_roots.push_back(std::move(root));
+  }
+}
+
 Status VpiSession::LoadPlugin(const std::filesystem::path& plugin_path, bool global_symbols) {
+  return LoadPlugin(plugin_path, global_symbols, {});
+}
+
+Status VpiSession::LoadPlugin(const std::filesystem::path& plugin_path, bool global_symbols,
+                              std::span<const std::filesystem::path> search_roots) {
   RetainVpiAbiSymbols();
-  // Support standard `<lib_path>:<entry_symbol>` syntax.
-  std::string raw_spec = plugin_path.string();
-  std::string lib_str = raw_spec;
+  std::vector<std::filesystem::path> all_roots;
+  all_roots.reserve(search_roots.size() + impl_->search_roots.size());
+  all_roots.insert(all_roots.end(), search_roots.begin(), search_roots.end());
+  all_roots.insert(all_roots.end(), impl_->search_roots.begin(), impl_->search_roots.end());
+
+  auto has_existing_candidate = [&](const std::filesystem::path& p) -> bool {
+    const auto cands = base::CollectSharedLibCandidates(p, all_roots);
+    std::error_code ec;
+    for (const auto& cand : cands) {
+      if (std::filesystem::exists(cand, ec)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  // Support standard `<lib_path>:<entry_symbol>` syntax (even with extensionless / -sv_root libs).
+  const std::string raw_spec = plugin_path.string();
+  std::filesystem::path lib_path = plugin_path;
   std::string entry_sym;
-  std::error_code ec;
-  if (!std::filesystem::exists(plugin_path, ec)) {
+  if (!has_existing_candidate(plugin_path)) {
     const size_t colon = raw_spec.rfind(':');
     if (colon != std::string::npos && colon > 1u && colon + 1u < raw_spec.size()) {
-      const std::string candidate = raw_spec.substr(0, colon);
-      if (std::filesystem::exists(candidate, ec)) {
-        lib_str = candidate;
+      const std::filesystem::path candidate(raw_spec.substr(0, colon));
+      if (has_existing_candidate(candidate)) {
+        lib_path = candidate;
         entry_sym = raw_spec.substr(colon + 1u);
       }
     }
   }
 
+  std::string lib_str = lib_path.string();
   // When an external cocotb runner invokes `sv++ --vpi libcocotbvpi_*.so`, preload `LIBPYTHON_LOC`
   // with `RTLD_GLOBAL` and keep CPython resident so Python extensions resolve cleanly.
+  std::error_code ec;
   const bool looks_like_cocotb =
       (lib_str.find("cocotb") != std::string::npos || lib_str.find("libgpi") != std::string::npos);
   if (looks_like_cocotb) {
@@ -120,10 +149,33 @@ Status VpiSession::LoadPlugin(const std::filesystem::path& plugin_path, bool glo
     }
   }
 
-  void* lib = DynOpen(lib_str.c_str(), global_symbols);
+  const auto candidates = base::CollectSharedLibCandidates(lib_path, all_roots);
+  void* lib = nullptr;
+  std::string last_err;
+  bool tried_existing = false;
+  for (const std::filesystem::path& cand : candidates) {
+    std::error_code cand_ec;
+    if (!std::filesystem::exists(cand, cand_ec)) {
+      continue;
+    }
+    tried_existing = true;
+    const std::string cand_s = cand.string();
+    lib = DynOpen(cand_s.c_str(), global_symbols);
+    if (lib != nullptr) {
+      lib_str = cand_s;
+      break;
+    }
+    last_err = DynError();
+  }
+  if (lib == nullptr && !tried_existing) {
+    lib = DynOpen(lib_str.c_str(), global_symbols);
+    if (lib == nullptr) {
+      last_err = DynError();
+    }
+  }
   if (lib == nullptr) {
     return std::unexpected(Error::Make(
-        ErrorCode::kIo, fmt::format("failed to load VPI plugin '{}': {}", lib_str, DynError())));
+        ErrorCode::kIo, fmt::format("failed to load VPI plugin '{}': {}", lib_str, last_err)));
   }
   impl_->loaded_libs.push_back(lib);
 

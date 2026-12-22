@@ -69,15 +69,19 @@ struct CompileOptions {
   std::optional<std::string> config_name;                ///< Explicit IEEE §33 `config`.
   std::vector<std::filesystem::path> libmap_files;       ///< `-libmap` library map files.
   std::vector<std::string> lib_search_order;             ///< `-L` logical library order.
-  std::vector<std::filesystem::path> lib_files;          ///< `-v` library files.
-  std::vector<std::filesystem::path> lib_dirs;           ///< `-y` library directories.
-  std::vector<std::string> lib_exts;                     ///< `+libext+` file extensions.
+  std::string default_work_lib = "work";  ///< Default logical library name for primary units.
+  std::vector<std::filesystem::path> lib_files;                     ///< `-v` library files.
+  std::vector<std::filesystem::path> lib_dirs;                      ///< `-y` library directories.
+  std::vector<std::string> lib_exts;                                ///< `+libext+` file extensions.
   std::unordered_map<std::string, std::string> param_overrides;     ///< `-G` parameter overrides.
   lang::FeatureFlags features{};                                    ///< Language feature toggles.
   lang::LrmEdition lrm_edition = lang::LrmEdition::kSv2023;         ///< IEEE 1800 target edition.
   lang::EditionPolicy edition_policy = lang::EditionPolicy::All();  ///< Edition enforcement policy.
-  DiagnosticFilter diag_filter{};                            ///< Warning/error severity filter.
-  std::optional<ir::TimescaleInfo> timescale_override;       ///< `--timescale` default override.
+  DiagnosticFilter diag_filter{};  ///< Warning/error severity filter.
+  /// Default timescale applied only to scopes lacking explicit `` `timescale `` or `timeunit`.
+  std::optional<ir::TimescaleInfo> timescale_override;
+  /// Unconditional timescale override applied uniformly to all scopes (`-override_timescale`).
+  std::optional<ir::TimescaleInfo> override_timescale;
   CompilationUnitMode cu_mode = CompilationUnitMode::kMfcu;  ///< `-mfcu` vs `-sfcu` mode.
   /// Maximum preprocessor macro expansion depth/count guard.
   uint64_t max_macro_expansions = lang::PreprocessOptions{}.max_macro_expansions;

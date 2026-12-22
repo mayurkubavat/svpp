@@ -149,7 +149,11 @@ struct RunOptions {
   std::filesystem::path work_dir =
       std::filesystem::current_path();  ///< Working directory for relative SV file I/O.
   std::vector<std::string> plusargs;    ///< CLI `+ARG` values (stored without leading `'+'`).
-  uint64_t prng_seed = 1;               ///< Deterministic kernel PRNG seed.
+  /// Optional full CLI `argv` exposed via `uvm_dpi_get_next_arg_c` (falls back to `plusargs` when
+  /// empty).
+  std::vector<std::string> raw_argv;
+  bool interactive_stop = false;  ///< Pause `$stop` as `StopReason::kDebugStop` instead of exit.
+  uint64_t prng_seed = 1;         ///< Deterministic kernel PRNG seed.
   /// @brief Allow simulated `$fopen` and `$readmemh`/`$readmemb`. Does not restrict compiler
   ///        includes or host I/O.
   bool allow_sv_file_io = true;
@@ -642,6 +646,21 @@ class Kernel {
 
   /// @brief Requests clean simulation termination as if `$finish` were executed.
   void RequestFinish();
+
+  /// @brief Finalizes an interactive or stepped session by running SV `final` blocks, UPF
+  ///        post-stop hooks, and flushing/closing SV file and VCD buffers.
+  /// @return `OkStatus()` on success, or an error if finalization fails.
+  [[nodiscard]] Status FinishSession();
+
+  /// @brief Refreshes cumulative summary counters, stdout, assertions, coverage, and power event
+  ///        logs on @p out from live kernel state (for example after `FinishSession()` runs `final`
+  ///        blocks).
+  /// @param out `RunResult` instance updated in place.
+  void SyncRunResultSummary(RunResult& out) const;
+
+  /// @brief Returns the cumulative captured `$display`/`$write`/`$strobe` stdout buffer.
+  /// @return Read-only view of accumulated simulation stdout text.
+  [[nodiscard]] std::string_view StdoutText() const noexcept;
 
   /// @brief Thread-safe and async-signal-safe cooperative cancellation request.
   void RequestStop() noexcept { external_stop_.store(true, std::memory_order_release); }

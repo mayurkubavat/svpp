@@ -709,6 +709,83 @@ TEST(SvppTclControlTest, CliBatchInputDoAndUcliEndToEnd) {
   std::filesystem::remove_all(tmp, ec);
 }
 
+TEST(SvppTclControlTest, TclFinalBlocksSlashPathsScopeTopsShmDumpFidAndNestedDirs) {
+  constexpr const char* kFinalDut = R"sv(
+`timescale 1ns/1ps
+module sub_unit;
+  logic [7:0] val = 8'h3C;
+endmodule
+
+module tb;
+  logic clk = 0;
+  logic [7:0] cnt = 8'd0;
+  sub_unit u_sub();
+  always #5 clk = ~clk;
+  always @(posedge clk) cnt <= cnt + 8'd1;
+  final begin
+    $display("FINAL_BLOCK_EXECUTED cnt=%0d", cnt);
+  end
+endmodule
+)sv";
+
+  auto compiled = svpp::frontend::CompileString("final_dut.sv", std::string(kFinalDut));
+  ASSERT_TRUE(compiled.has_value()) << compiled.error().Format();
+  svpp::sim::Kernel kernel(*compiled);
+  svpp::control::WaveDumpManager dumps(*compiled);
+  dumps.Attach(kernel);
+  svpp::control::SimController ctrl(*compiled, kernel, dumps);
+
+  // Verify escaped-identifier `/` preservation in `ResolvePath`.
+  EXPECT_EQ(ctrl.ResolvePath("/tb/u_sub/val"), "tb.u_sub.val");
+  EXPECT_EQ(ctrl.ResolvePath("tb/\\a/b /sig"), "tb.\\a/b .sig");
+
+  const auto tmp = MakeTempDir("l8_l9_tcl");
+  // Nested nonexistent parent directories test L9 `EnsureParentDir` for FST/VCD/WaveDumpManager.
+  const auto shm_fst = tmp / "nested_a" / "deep" / "shm_wave.fst";
+  const auto fid_vcd = tmp / "nested_b" / "deep" / "fid_wave.vcd";
+
+  std::ostringstream out;
+  svpp::tcl::TclOptions opts;
+  opts.out = &out;
+  opts.flavor = svpp::tcl::TclFlavor::kAuto;
+  auto eng = svpp::tcl::TclEngine::Create(ctrl, opts);
+  ASSERT_TRUE(eng.has_value()) << eng.error().Format();
+
+  std::ostringstream script;
+  script << "puts TOPS=[scope -tops]\n"
+         << "scope /tb/u_sub\n"
+         << "puts CUR=[scope]\n"
+         << "puts REL_VAL=[get -radix hex val]\n"
+         << "puts SLASH_VAL=[get -radix hex /tb/u_sub/val]\n"
+         << "database -open -shm -into {" << shm_fst.string() << "} -default\n"
+         << "probe -create -shm /tb\n"
+         << "set f2 [dump -file {" << fid_vcd.string() << "} -type vcd]\n"
+         << "dump -fid $f2 -add /tb\n"
+         << "run 25ns\n"
+         << "dump -fid $f2 -disable\n"
+         << "run 10ns\n"
+         << "dump -fid $f2 -enable\n"
+         << "dump -fid $f2 -flush\n"
+         << "dump -fid $f2 -close\n"
+         << "finish\n";
+
+  auto res = (*eng)->EvalString(script.str());
+  dumps.Detach();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  const std::string text = out.str();
+  EXPECT_NE(text.find("TOPS=tb"), std::string::npos) << text;
+  EXPECT_NE(text.find("CUR=tb.u_sub"), std::string::npos) << text;
+  EXPECT_NE(text.find("REL_VAL=3c"), std::string::npos) << text;
+  EXPECT_NE(text.find("SLASH_VAL=3c"), std::string::npos) << text;
+  EXPECT_NE(text.find("FINAL_BLOCK_EXECUTED cnt=4"), std::string::npos) << text;
+  EXPECT_TRUE(std::filesystem::exists(shm_fst));
+  EXPECT_TRUE(std::filesystem::exists(fid_vcd));
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
+}
+
 #else  // !SVPP_HAS_TCL
 
 TEST(SvppTclControlTest, CliTclFlagsExitUnsupportedWhenBuiltWithoutTcl) {

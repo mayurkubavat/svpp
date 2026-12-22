@@ -174,4 +174,23 @@ TEST(SvppCheckpointTest, RejectsCorruptedAndMismatchedCheckpointsSafely) {
   EXPECT_FALSE(k1b.LoadCheckpoint(trunc).has_value());
 }
 
+TEST(SvppCheckpointTest, SaveCheckpointCreatesMissingParentDirectories) {
+  TempDir tmp("ckpt_nested_parent");
+  auto design = frontend::CompileString(
+      "ckpt_nested.sv", "module top; logic [7:0] v = 8'h5A; initial #10 $finish; endmodule\n");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const auto nested_ckpt = tmp.dir / "a" / "b" / "c" / "state.ckpt";
+  Kernel k1(*design);
+  ASSERT_TRUE(k1.RunUntil(5).has_value());
+  auto save_st = k1.SaveCheckpoint(nested_ckpt);
+  ASSERT_TRUE(save_st.has_value()) << save_st.error().Format();
+  EXPECT_TRUE(std::filesystem::exists(nested_ckpt));
+
+  Kernel k2(*design);
+  auto load_st = k2.LoadCheckpoint(nested_ckpt);
+  ASSERT_TRUE(load_st.has_value()) << load_st.error().Format();
+  EXPECT_EQ(k2.CurrentTime(), 5u);
+}
+
 }  // namespace

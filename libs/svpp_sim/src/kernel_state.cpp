@@ -242,12 +242,15 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
     std::vector<DynamicWaiter> remaining;
     remaining.reserve(snapshot.size());
     for (const DynamicWaiter& w : snapshot) {
-      const bool iff_ok =
-          w.iff_expr == nullptr || owner_kernel_ == nullptr ||
-          EvalEventIffGuard(
-              owner_kernel_->design_, owner_kernel_->state_, w.iff_expr, owner_kernel_->now_,
-              (w.proc.Index() < procs.size()) ? &procs[w.proc.Index()].locals : nullptr);
-      if (MatchesEdge(w.edge, old_lsb, new_lsb) && iff_ok) {
+      if (!w.proc.IsValid() || w.proc.Index() >= procs.size() ||
+          !procs[w.proc.Index()].waiting_event) {
+        continue;
+      }
+      const bool edge_ok = MatchesEdge(w.edge, old_lsb, new_lsb);
+      const bool iff_ok = !edge_ok || w.iff_expr == nullptr || owner_kernel_ == nullptr ||
+                          EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
+                                            w.iff_expr, owner_kernel_->now_, w.proc);
+      if (edge_ok && iff_ok) {
         const bool is_ambig = IsAmbiguousEdge(w.edge, old_lsb, new_lsb);
         if (procs[w.proc.Index()].waiting_event) {
           procs[w.proc.Index()].waiting_event = false;

@@ -281,7 +281,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   bool preponed_captured = false;
   bool pre_timestep_ran_at_now = false;
   bool stop_requested = false;
+  bool stopped_by_sv_stop = false;
   bool stopped_externally = false;
+  bool active_slice_interactive = false;
   uint64_t delta_count = 0;
   uint32_t current_delta = 0;
   uint32_t sync_call_depth = 0;
@@ -356,7 +358,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void ResetClockingRuntimeOnRestore();
   bool EvalEventIffGuard(const ir::SimDesign& design, const StateBuffer& state,
                          const ir::IrExpr* iff_expr, uint64_t now,
-                         const std::vector<Logic4>* locals = nullptr);
+                         ProcessId waiter_proc = ProcessId::Invalid());
   void OnClockingEventsForSignal(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                  const Logic4& old_val, const Logic4& new_val, uint64_t now);
   void FlushObservedClockingSamples(const ir::SimDesign& design, const StateBuffer& state);
@@ -662,6 +664,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                              const RunOptions& options);
   Status EnsureInitialized();
   Status RunFinalBlocksIfNeeded();
+  void ExecFinishOrStop(const ir::SimDesign& design, const StateBuffer& state,
+                        const ir::FinishIrStmt& node, SourceLoc loc,
+                        const std::vector<Logic4>& locals, uint64_t now);
   void CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t linear_idx, const Logic4& val,
                         std::optional<int64_t> slice_lsb = std::nullopt, uint32_t slice_width = 0);
   void CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer& state, NetId net_id,

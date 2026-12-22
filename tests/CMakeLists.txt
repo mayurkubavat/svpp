@@ -328,6 +328,30 @@ add_dependencies(svpp_cli_test svpp svpp_dpi_sample_lib svpp_vpi_sample_plugin)
 svpp_apply_test_cxx(svpp_cli_test)
 gtest_discover_tests(svpp_cli_test)
 
+add_executable(svpp_cli_parity_test cli/svpp_cli_parity_test.cpp)
+target_link_libraries(svpp_cli_parity_test PRIVATE svpp::vpi yyjson::yyjson GTest::gtest_main)
+target_compile_definitions(svpp_cli_parity_test PRIVATE
+  SVPP_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+  SVPP_DPI_SAMPLE_LIB_PATH="$<TARGET_FILE:svpp_dpi_sample_lib>"
+  SVPP_VPI_SAMPLE_PLUGIN_PATH="$<TARGET_FILE:svpp_vpi_sample_plugin>"
+)
+if(SVPP_HAS_CRAVE)
+  target_compile_definitions(svpp_cli_parity_test PRIVATE SVPP_HAS_CRAVE=1)
+endif()
+if(SVPP_HAS_FC4SC)
+  target_compile_definitions(svpp_cli_parity_test PRIVATE SVPP_HAS_FC4SC=1)
+endif()
+if(SVPP_HAS_LP)
+  target_compile_definitions(svpp_cli_parity_test PRIVATE SVPP_HAS_LP=1)
+endif()
+if(SVPP_HAS_TCL)
+  target_compile_definitions(svpp_cli_parity_test PRIVATE SVPP_HAS_TCL=1)
+endif()
+add_dependencies(svpp_cli_parity_test svpp svpp_dpi_sample_lib svpp_vpi_sample_plugin)
+svpp_apply_test_cxx(svpp_cli_parity_test)
+gtest_discover_tests(svpp_cli_parity_test)
+
 if(SVPP_HAS_CRAVE)
   add_executable(svpp_crave_test crv_cov/svpp_crave_test.cpp)
   target_link_libraries(svpp_crave_test PRIVATE svpp::frontend svpp::sim svpp::crave GTest::gtest_main)

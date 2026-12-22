@@ -136,6 +136,7 @@ int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel
   const bool interactive_tty = (::isatty(STDIN_FILENO) != 0);
 #endif
   size_t printed_stdout_len = 0;
+  std::optional<svpp::sim::RunResult> last_result;
 
   if (interactive_tty) {
     out << fmt::format("sv++ {} interactive console (type 'help' for commands)\n", kSvppVersion);
@@ -181,6 +182,7 @@ int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel
         out << "error: " << res.error().Format() << '\n';
       } else {
         EmitRunDeltaStdout(out, *res, printed_stdout_len);
+        last_result = std::move(*res);
       }
       out.flush();
       continue;
@@ -217,6 +219,7 @@ int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel
         out << "error: " << res.error().Format() << '\n';
       } else {
         EmitRunDeltaStdout(out, *res, printed_stdout_len);
+        last_result = std::move(*res);
       }
       out.flush();
       continue;
@@ -496,6 +499,10 @@ int RunInteractiveConsole(svpp::ir::SimDesign& design, svpp::sim::Kernel& kernel
 
     out << fmt::format("unknown command '{}' (type 'help')\n", cmd);
     out.flush();
+  }
+  if (last_result.has_value()) {
+    const RunOutcome outcome = ClassifyRun(design, *last_result);
+    return ExitCodeForRun(outcome, /*strict_time_limit_hit=*/false);
   }
   return 0;
 }
