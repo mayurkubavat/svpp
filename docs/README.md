@@ -1,6 +1,6 @@
 # SV++ Documentation
 
-Welcome to the documentation portal for **`sv++` (`svpp` v1.13.0)** — a C++23 simulator and native desktop verification workbench for IEEE 1800-2023 SystemVerilog, UVM 1.2 & UVM 2020, IEEE 1666 SystemC 3.0 / TLM-2.0, IEEE 1666.1 SystemC-AMS, and IEEE 1801 UPF 3.1.
+Welcome to the documentation portal for **`sv++` (`svpp` v1.13.1)** — a C++23 simulator and native desktop verification workbench for IEEE 1800-2023 SystemVerilog, UVM 1.2 & UVM 2020, IEEE 1666 SystemC 3.0 / TLM-2.0, IEEE 1666.1 SystemC-AMS, and IEEE 1801 UPF 3.1.
 
 ## Documentation Map
 

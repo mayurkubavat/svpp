@@ -97,6 +97,10 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     w.Bool(qs[i].elem_is_handle);
     w.U32(qs[i].max_bound);
     w.U32(qs[i].elem_max_bound);
+    w.U32(static_cast<uint32_t>(qs[i].elem_handle_offsets.size()));
+    for (uint32_t off : qs[i].elem_handle_offsets) {
+      w.U32(off);
+    }
     w.U32(static_cast<uint32_t>(qs[i].elems.size()));
     for (const HvlValue& hv : qs[i].elems) {
       w.Value(hv);
@@ -119,6 +123,10 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     w.U32(das[i].elem_max_bound);
     w.I64(das[i].index_lo);
     w.Bool(das[i].index_descending);
+    w.U32(static_cast<uint32_t>(das[i].elem_handle_offsets.size()));
+    for (uint32_t off : das[i].elem_handle_offsets) {
+      w.U32(off);
+    }
     w.U32(static_cast<uint32_t>(das[i].elems.size()));
     for (const HvlValue& hv : das[i].elems) {
       w.Value(hv);
@@ -141,6 +149,10 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     w.Bool(aas[i].elem_is_handle);
     w.Bool(aas[i].key_is_handle);
     w.U32(aas[i].elem_max_bound);
+    w.U32(static_cast<uint32_t>(aas[i].elem_handle_offsets.size()));
+    for (uint32_t off : aas[i].elem_handle_offsets) {
+      w.U32(off);
+    }
     w.U32(static_cast<uint32_t>(aas[i].str_map.size()));
     for (const auto& [k, v] : aas[i].str_map) {
       w.Str(k);
@@ -205,10 +217,14 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
   }
 }
 
-Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
+Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t nclasses) {
   auto fail = [](std::string_view msg) -> Status {
     return std::unexpected(Error::Make(ErrorCode::kIo, std::string(msg)));
   };
+  auto valid_proc = [nprocs](ProcessId p) noexcept -> bool {
+    return p.IsValid() && p.Index() < nprocs;
+  };
+  auto valid_elem_width = [](uint32_t w) noexcept -> bool { return w > 0u && w <= 1'048'576u; };
 
   // 1. Named events.
   uint32_t nev = 0;
@@ -232,6 +248,9 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
       if (!r.U32(evs[i].waiters[k].raw)) {
         return fail("truncated checkpoint HVL event waiter");
       }
+      if (!valid_proc(evs[i].waiters[k])) {
+        return fail("invalid ProcessId in checkpoint HVL event waiter");
+      }
     }
   }
 
@@ -251,6 +270,9 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
       SemaphoreSlot::Waiter sw;
       if (!r.U32(sw.proc.raw) || !r.I64(sw.requested)) {
         return fail("truncated checkpoint HVL semaphore waiter");
+      }
+      if (!valid_proc(sw.proc)) {
+        return fail("invalid ProcessId in checkpoint HVL semaphore waiter");
       }
       sems[i].waiters.push_back(sw);
     }
@@ -284,6 +306,9 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
       if (!r.U32(pid.raw)) {
         return fail("truncated checkpoint HVL mailbox get_waiter");
       }
+      if (!valid_proc(pid)) {
+        return fail("invalid ProcessId in checkpoint HVL mailbox get_waiter");
+      }
       mbs[i].get_waiters.push_back(pid);
     }
     uint32_t npw = 0;
@@ -294,6 +319,9 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
       ProcessId pid;
       if (!r.U32(pid.raw)) {
         return fail("truncated checkpoint HVL mailbox put_waiter");
+      }
+      if (!valid_proc(pid)) {
+        return fail("invalid ProcessId in checkpoint HVL mailbox put_waiter");
       }
       mbs[i].put_waiters.push_back(pid);
     }
@@ -317,11 +345,28 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
     if (!alive) {
       continue;
     }
+    uint32_t nho = 0;
     uint32_t ne = 0;
     if (!r.U32(qs[i].elem_width) || !r.Bool(qs[i].elem_signed) || !r.Bool(qs[i].elem_string) ||
         !r.Bool(qs[i].elem_is_handle) || !r.U32(qs[i].max_bound) || !r.U32(qs[i].elem_max_bound) ||
-        !r.U32(ne) || !r.NeedElements(ne, 5u)) {
+        !r.U32(nho) || !r.NeedElements(nho, 4u)) {
       return fail("truncated checkpoint HVL queue header");
+    }
+    if (!valid_elem_width(qs[i].elem_width)) {
+      return fail("invalid elem_width in checkpoint HVL queue");
+    }
+    qs[i].elem_handle_offsets.resize(nho);
+    for (uint32_t k = 0; k < nho; ++k) {
+      if (!r.U32(qs[i].elem_handle_offsets[k])) {
+        return fail("truncated checkpoint HVL queue handle offset");
+      }
+      if (static_cast<uint64_t>(qs[i].elem_handle_offsets[k]) + 64u >
+          static_cast<uint64_t>(qs[i].elem_width)) {
+        return fail("invalid handle offset in checkpoint HVL queue");
+      }
+    }
+    if (!r.U32(ne) || !r.NeedElements(ne, 5u)) {
+      return fail("truncated checkpoint HVL queue elem count");
     }
     for (uint32_t k = 0; k < ne; ++k) {
       HvlValue hv;
@@ -350,12 +395,29 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
     if (!alive) {
       continue;
     }
+    uint32_t nho = 0;
     uint32_t ne = 0;
     if (!r.U32(das[i].elem_width) || !r.Bool(das[i].elem_signed) || !r.Bool(das[i].elem_string) ||
         !r.Bool(das[i].elem_is_handle) || !r.U32(das[i].elem_max_bound) ||
-        !r.I64(das[i].index_lo) || !r.Bool(das[i].index_descending) || !r.U32(ne) ||
-        !r.NeedElements(ne, 5u)) {
+        !r.I64(das[i].index_lo) || !r.Bool(das[i].index_descending) || !r.U32(nho) ||
+        !r.NeedElements(nho, 4u)) {
       return fail("truncated checkpoint HVL dyn_array header");
+    }
+    if (!valid_elem_width(das[i].elem_width)) {
+      return fail("invalid elem_width in checkpoint HVL dyn_array");
+    }
+    das[i].elem_handle_offsets.resize(nho);
+    for (uint32_t k = 0; k < nho; ++k) {
+      if (!r.U32(das[i].elem_handle_offsets[k])) {
+        return fail("truncated checkpoint HVL dyn_array handle offset");
+      }
+      if (static_cast<uint64_t>(das[i].elem_handle_offsets[k]) + 64u >
+          static_cast<uint64_t>(das[i].elem_width)) {
+        return fail("invalid handle offset in checkpoint HVL dyn_array");
+      }
+    }
+    if (!r.U32(ne) || !r.NeedElements(ne, 5u)) {
+      return fail("truncated checkpoint HVL dyn_array elem count");
     }
     das[i].elems.resize(ne);
     for (uint32_t k = 0; k < ne; ++k) {
@@ -383,12 +445,29 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
     if (!alive) {
       continue;
     }
+    uint32_t nho = 0;
     uint32_t ns = 0;
     if (!r.U32(aas[i].elem_width) || !r.Bool(aas[i].elem_signed) || !r.Bool(aas[i].key_is_string) ||
         !r.Bool(aas[i].elem_string) || !r.Bool(aas[i].elem_is_handle) ||
-        !r.Bool(aas[i].key_is_handle) || !r.U32(aas[i].elem_max_bound) || !r.U32(ns) ||
-        !r.NeedElements(ns, 9u)) {
+        !r.Bool(aas[i].key_is_handle) || !r.U32(aas[i].elem_max_bound) || !r.U32(nho) ||
+        !r.NeedElements(nho, 4u)) {
       return fail("truncated checkpoint HVL assoc_array header");
+    }
+    if (!valid_elem_width(aas[i].elem_width)) {
+      return fail("invalid elem_width in checkpoint HVL assoc_array");
+    }
+    aas[i].elem_handle_offsets.resize(nho);
+    for (uint32_t k = 0; k < nho; ++k) {
+      if (!r.U32(aas[i].elem_handle_offsets[k])) {
+        return fail("truncated checkpoint HVL assoc_array handle offset");
+      }
+      if (static_cast<uint64_t>(aas[i].elem_handle_offsets[k]) + 64u >
+          static_cast<uint64_t>(aas[i].elem_width)) {
+        return fail("invalid handle offset in checkpoint HVL assoc_array");
+      }
+    }
+    if (!r.U32(ns) || !r.NeedElements(ns, 9u)) {
+      return fail("truncated checkpoint HVL assoc_array str count");
     }
     for (uint32_t k = 0; k < ns; ++k) {
       std::string key;
@@ -445,6 +524,9 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
     if (!r.U32(objs[i].class_id.raw) || !r.U64(objs[i].rng_state) ||
         !r.Bool(objs[i].rng_initialized) || !r.U32(nf) || !r.NeedElements(nf, 5u)) {
       return fail("truncated checkpoint HVL object header");
+    }
+    if (!objs[i].class_id.IsValid() || objs[i].class_id.Index() >= nclasses) {
+      return fail("invalid ClassId in checkpoint HVL object");
     }
     objs[i].fields.resize(nf);
     for (uint32_t k = 0; k < nf; ++k) {
@@ -506,6 +588,9 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap) {
   }
 
   heap.RebuildFreeListsAndStats();
+  if (heap.IsMemoryLimitExceeded()) {
+    return fail("checkpoint HVL heap exceeds configured memory limit");
+  }
   return OkStatus();
 }
 

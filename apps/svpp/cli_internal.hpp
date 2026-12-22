@@ -37,7 +37,7 @@
 
 namespace svpp::cli {
 
-inline constexpr std::string_view kSvppVersion = "1.13.0";
+inline constexpr std::string_view kSvppVersion = "1.13.1";
 
 struct DiagCliOptions {
   svpp::DiagnosticFormat format = svpp::DiagnosticFormat::kHuman;

@@ -237,10 +237,10 @@ FastVal EvalFastExpr(const FastEvalCtx& ctx, const ir::IrExpr& expr,
               b = (v == 0u) ? 1u : 0u;
               break;
             case ir::IrUnaryOp::kRedXor:
-              b = static_cast<uint32_t>(std::popcount(v) & 1);
+              b = static_cast<uint32_t>(std::popcount(v)) & 1u;
               break;
             case ir::IrUnaryOp::kRedXnor:
-              b = static_cast<uint32_t>(std::popcount(v) & 1) ^ 1u;
+              b = (static_cast<uint32_t>(std::popcount(v)) & 1u) ^ 1u;
               break;
             default:
               b = 0u;

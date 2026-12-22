@@ -484,7 +484,7 @@ void CodeCoverageCollector::Reset() noexcept {
       slot.key.store(0u, std::memory_order_relaxed);
       slot.count.store(0u, std::memory_order_relaxed);
     }
-    std::lock_guard<std::mutex> lk(cm.overflow_mu);
+    std::scoped_lock lk(cm.overflow_mu);
     cm.overflow_rows.clear();
   }
 }

@@ -552,18 +552,16 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
     const auto& sv_trans = report.sv_wavedb.Signals()[rb.sv_sig.Index()].transitions;
     const auto& sc_trans = report.sc_wavedb.Signals()[rb.sc_wave_sig.Index()].transitions;
     if (compare_start_time_ > 0u) {
-      const bool sv_has_at_start =
-          std::any_of(sv_trans.begin(), sv_trans.end(),
-                      [t = compare_start_time_](const auto& w) { return w.time == t; });
+      const bool sv_has_at_start = std::ranges::any_of(
+          sv_trans, [t = compare_start_time_](const auto& w) { return w.time == t; });
       if (!sv_has_at_start) {
         if (const auto seed = report.sv_wavedb.ValueAt(rb.sv_sig, compare_start_time_);
             seed.has_value()) {
           sv_outs.RecordTransition(sid_l, compare_start_time_, 0, seed->value);
         }
       }
-      const bool sc_has_at_start =
-          std::any_of(sc_trans.begin(), sc_trans.end(),
-                      [t = compare_start_time_](const auto& w) { return w.time == t; });
+      const bool sc_has_at_start = std::ranges::any_of(
+          sc_trans, [t = compare_start_time_](const auto& w) { return w.time == t; });
       if (!sc_has_at_start) {
         if (const auto seed = report.sc_wavedb.ValueAt(rb.sc_wave_sig, compare_start_time_);
             seed.has_value()) {

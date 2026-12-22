@@ -43,7 +43,7 @@ void* ResolveVariadicElemPtr(OpenArrayBox* box, int indx1, va_list ap) noexcept 
     if (!NormalizeDimIndex(box->dims[d], idx, nd)) {
       return nullptr;
     }
-    const size_t dim_count = static_cast<size_t>(box->dims[d].count);
+    const auto dim_count = static_cast<size_t>(box->dims[d].count);
     if (dim_count > 0u && lin > (std::numeric_limits<size_t>::max() - nd) / dim_count) {
       return nullptr;
     }
@@ -314,7 +314,7 @@ void* svGetArrElemPtr2(const svOpenArrayHandle h, int indx1, int indx2) {
       !svpp::dpi::detail::NormalizeDimIndex(box->dims[1], indx2, n2)) {
     return nullptr;
   }
-  const size_t d1 = static_cast<size_t>(box->dims[1].count);
+  const auto d1 = static_cast<size_t>(box->dims[1].count);
   if (d1 > 0u && n1 > (std::numeric_limits<size_t>::max() - n2) / d1) {
     return nullptr;
   }
@@ -337,8 +337,8 @@ void* svGetArrElemPtr3(const svOpenArrayHandle h, int indx1, int indx2, int indx
       !svpp::dpi::detail::NormalizeDimIndex(box->dims[2], indx3, n3)) {
     return nullptr;
   }
-  const size_t d1 = static_cast<size_t>(box->dims[1].count);
-  const size_t d2 = static_cast<size_t>(box->dims[2].count);
+  const auto d1 = static_cast<size_t>(box->dims[1].count);
+  const auto d2 = static_cast<size_t>(box->dims[2].count);
   if ((d1 > 0u && n1 > (std::numeric_limits<size_t>::max() - n2) / d1)) {
     return nullptr;
   }

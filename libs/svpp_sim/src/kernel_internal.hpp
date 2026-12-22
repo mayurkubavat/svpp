@@ -650,8 +650,12 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                          const Logic4& new_val, ProcessId driver);
   Status ApplyForce(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                     const Logic4& val, ProcessId driver);
+  Status ApplyForceSlice(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
+                         uint32_t lsb, uint32_t width, const Logic4& val, ProcessId driver);
   Status ApplyRelease(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                       ProcessId driver);
+  Status ApplyReleaseSlice(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
+                           uint32_t lsb, uint32_t width, ProcessId driver);
   void RequeueActiveFront(ProcessId pid);
   Result<RunResult> RunSlice(const RunSliceOpts& slice);
   Status RunActiveRegionWave(const ir::SimDesign& design, StateBuffer& state, uint64_t now,
@@ -887,8 +891,44 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void FlushAndCloseOutputs() noexcept;
   HvlGcStats CollectGarbageNow();
   void MaybeRunAutoGc();
+  struct StagedCheckpoint {
+    StateBuffer state;
+    std::vector<std::string> string_signals;
+    std::unordered_map<uint64_t, std::string> local_string_pool;
+    std::vector<std::vector<Logic4>> net_drivers;
+    std::vector<ProcRuntime> procs;
+    std::deque<ProcessId> active_queue;
+    std::deque<ProcessId> inactive_queue;
+    std::vector<NbaSignalWrite> nba_signal_queue;
+    std::vector<NbaArrayWrite> nba_array_queue;
+    std::vector<std::vector<DynamicWaiter>> dynamic_waiters;
+    std::map<uint64_t, TimeSlot> time_wheel;
+    HvlHeap hvl_heap;
+
+    // Extended V2 state.
+    std::deque<ProcessId> reactive_queue;
+    std::deque<ProcessId> re_inactive_queue;
+    std::vector<NbaSignalWrite> re_nba_signal_queue;
+    std::vector<NbaArrayWrite> re_nba_array_queue;
+    std::vector<uint32_t> nba_event_triggers;
+    std::vector<uint32_t> re_nba_event_triggers;
+    std::vector<ProcessId> cond_waiters;
+    std::vector<WaitOrderWaiter> wait_order_waiters;
+    std::vector<StrobeEntry> strobe_queue;
+    uint64_t error_count = 0;
+    uint64_t fatal_count = 0;
+    uint64_t xprop_merges = 0;
+    uint64_t xprop_2state_losses = 0;
+    bool pending_implicit_finish = false;
+    std::vector<bool> program_scope_exited;
+    std::vector<ObjectId> pinned_objects;
+  };
+
   void WriteExtendedCheckpointSection(void* writer_ptr, const void* stbl_ptr) const;
-  [[nodiscard]] Status ReadExtendedCheckpointSection(void* reader_ptr, const void* stbl_ptr);
+  [[nodiscard]] static Status ReadExtendedCheckpointSectionStaged(void* reader_ptr,
+                                                                  const void* stbl_ptr,
+                                                                  const ir::SimDesign& design,
+                                                                  StagedCheckpoint& staged);
 
   // X-Propagation engine (`kernel_xprop*.cpp`)
   void InitXPropRuntime(const ir::SimDesign& design);

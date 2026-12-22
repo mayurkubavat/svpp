@@ -65,7 +65,7 @@ ApiVersion GetApiVersion() {
   return ApiVersion{
       .major = kApiVersionMajor,
       .minor = kApiVersionMinor,
-      .product_version = "1.13.0",
+      .product_version = "1.13.1",
   };
 }
 

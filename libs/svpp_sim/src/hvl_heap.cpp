@@ -483,10 +483,38 @@ void HvlHeap::RebuildFreeListsAndStats() noexcept {
     }
   }
 
+  uint64_t total_bytes = 0u;
+  if (events_.size() > 1u) {
+    total_bytes += (events_.size() - 1u) * sizeof(EventSlot);
+  }
+  if (semaphores_.size() > 1u) {
+    total_bytes += (semaphores_.size() - 1u) * sizeof(SemaphoreSlot);
+  }
+  for (size_t i = 1u; i < mailboxes_.size(); ++i) {
+    total_bytes += sizeof(MailboxSlot);
+    for (const HvlValue& hv : mailboxes_[i].queue) {
+      total_bytes += EstimateValueBytes(hv);
+    }
+  }
+  for (size_t i = 1u; i < covergroups_.size(); ++i) {
+    total_bytes += sizeof(CovergroupInstSlot) + covergroups_[i].inst_name.size();
+  }
+  for (size_t i = 1u; i < local_cells_.size(); ++i) {
+    total_bytes += sizeof(Logic4);
+    if (local_cells_[i].Width() > 64u) {
+      const uint64_t words = (static_cast<uint64_t>(local_cells_[i].Width()) + 63u) / 64u;
+      total_bytes += words * 16u;
+    }
+  }
+
   uint64_t live_obj = 0u;
   for (size_t i = objects_.size(); i-- > 1u;) {
     if (object_alive_[i] != 0u) {
       ++live_obj;
+      total_bytes += sizeof(ClassObjectSlot);
+      for (const HvlValue& fv : objects_[i].fields) {
+        total_bytes += EstimateValueBytes(fv);
+      }
     } else {
       free_objects_.push_back(static_cast<uint32_t>(i));
     }
@@ -495,6 +523,10 @@ void HvlHeap::RebuildFreeListsAndStats() noexcept {
   for (size_t i = queues_.size(); i-- > 1u;) {
     if (queue_alive_[i] != 0u) {
       ++live_cont;
+      total_bytes += sizeof(QueueSlot);
+      for (const HvlValue& ev : queues_[i].elems) {
+        total_bytes += EstimateValueBytes(ev);
+      }
     } else {
       free_queues_.push_back(static_cast<uint32_t>(i));
     }
@@ -502,6 +534,10 @@ void HvlHeap::RebuildFreeListsAndStats() noexcept {
   for (size_t i = dyn_arrays_.size(); i-- > 1u;) {
     if (dyn_array_alive_[i] != 0u) {
       ++live_cont;
+      total_bytes += sizeof(DynArraySlot);
+      for (const HvlValue& ev : dyn_arrays_[i].elems) {
+        total_bytes += EstimateValueBytes(ev);
+      }
     } else {
       free_dyn_arrays_.push_back(static_cast<uint32_t>(i));
     }
@@ -509,6 +545,18 @@ void HvlHeap::RebuildFreeListsAndStats() noexcept {
   for (size_t i = assoc_arrays_.size(); i-- > 1u;) {
     if (assoc_array_alive_[i] != 0u) {
       ++live_cont;
+      const AssocArraySlot& aa = assoc_arrays_[i];
+      total_bytes += sizeof(AssocArraySlot);
+      for (const auto& [k, v] : aa.str_map) {
+        total_bytes += k.size() + EstimateValueBytes(v);
+      }
+      for (const auto& [k, v] : aa.int_map) {
+        (void)k;
+        total_bytes += sizeof(int64_t) + EstimateValueBytes(v);
+      }
+      if (aa.default_value.has_value()) {
+        total_bytes += EstimateValueBytes(*aa.default_value);
+      }
     } else {
       free_assoc_arrays_.push_back(static_cast<uint32_t>(i));
     }
@@ -521,6 +569,12 @@ void HvlHeap::RebuildFreeListsAndStats() noexcept {
   if (live_cont > gc_stats_.peak_live_containers) {
     gc_stats_.peak_live_containers = live_cont;
   }
+  estimated_bytes_ = total_bytes;
+  if (estimated_bytes_ > gc_stats_.peak_estimated_bytes) {
+    gc_stats_.peak_estimated_bytes = estimated_bytes_;
+  }
+  allocs_since_gc_ = 0u;
+  memory_limit_exceeded_ = (max_bytes_ > 0u && estimated_bytes_ > max_bytes_);
 }
 
 uint32_t HvlHeap::AllocCovergroup(uint32_t covergroup_id, uint32_t collector_handle,

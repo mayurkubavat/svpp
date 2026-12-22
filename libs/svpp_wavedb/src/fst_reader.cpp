@@ -218,7 +218,7 @@ Result<std::vector<VcSlice>> DecodePositionTable(uint8_t block_type,
     if (alias_targets[i] == 0u) {
       continue;
     }
-    size_t cur = static_cast<size_t>(alias_targets[i] - 1u);
+    auto cur = static_cast<size_t>(alias_targets[i] - 1u);
     size_t hops = 0u;
     while (alias_targets[cur] > 0u) {
       if (++hops > kMaxAliasHops || cur == i) {

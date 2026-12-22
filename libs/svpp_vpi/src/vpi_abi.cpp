@@ -20,12 +20,104 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 
 #include "vpi_internal.hpp"
+
+namespace svpp::vpi {
+
+namespace {
+
+uint32_t ProtectedHandleBitWidth(const VpiSession::Impl& ctx, const HandleObj& obj) noexcept {
+  if (obj.kind == HandleKind::kSignal && obj.index < ctx.design.signals.size()) {
+    return std::max<uint32_t>(1u, ctx.design.signals[obj.index].width);
+  }
+  if (obj.kind == HandleKind::kArrayWord && obj.index < ctx.design.arrays.size()) {
+    return std::max<uint32_t>(1u, ctx.design.arrays[obj.index].elem_width);
+  }
+  if (obj.kind == HandleKind::kStructMember && obj.index < ctx.design.signals.size()) {
+    const auto& fields = ctx.design.signals[obj.index].struct_fields;
+    if (obj.sub_index < fields.size()) {
+      return std::max<uint32_t>(1u, fields[obj.sub_index].width);
+    }
+  }
+  return 1u;
+}
+
+void FillProtectedSentinelValue(VpiSession::Impl& ctx, const HandleObj& obj, p_vpi_value value_p) {
+  std::memset(&value_p->value, 0, sizeof(value_p->value));
+  const uint32_t width = ProtectedHandleBitWidth(ctx, obj);
+  if (value_p->format == vpiObjTypeVal) {
+    value_p->format = (width == 1u) ? vpiScalarVal : vpiBinStrVal;
+  }
+  switch (value_p->format) {
+    case vpiStringVal:
+    case vpiBinStrVal:
+    case vpiOctStrVal:
+    case vpiDecStrVal:
+    case vpiHexStrVal:
+      value_p->value.str = ctx.InternStr("<protected>");
+      break;
+    case vpiIntVal:
+      value_p->value.integer = 0;
+      break;
+    case vpiScalarVal:
+      value_p->value.scalar = vpiX;
+      break;
+    case vpiRealVal:
+      value_p->value.real = 0.0;
+      break;
+    case vpiVectorVal: {
+      const size_t nwords = std::max<size_t>(1u, (static_cast<size_t>(width) + 31u) / 32u);
+      std::vector<s_vpi_vecval_vpi> vec(
+          nwords, s_vpi_vecval_vpi{.aval = 0xFFFF'FFFFu, .bval = 0xFFFF'FFFFu});
+      value_p->value.vector = ctx.AllocVecBuf(std::move(vec));
+      break;
+    }
+    case vpiStrengthVal: {
+      s_vpi_strengthval& slot = ctx.strength_ring[ctx.strength_ring_pos];
+      ctx.strength_ring_pos = (ctx.strength_ring_pos + 1u) % VpiSession::Impl::kStrRingSize;
+      slot.logic = vpiX;
+      slot.s0 = vpiHiZ;
+      slot.s1 = vpiHiZ;
+      value_p->value.strength = &slot;
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+ir::TimescaleInfo ResolveObjectTimescale(const VpiSession::Impl& ctx, vpiHandle object) noexcept {
+  if (const HandleObj* obj = ctx.ResolveHandle(object); obj != nullptr) {
+    ScopeId sc = ScopeId::Invalid();
+    if (obj->kind == HandleKind::kScope && obj->index < ctx.design.scopes.size()) {
+      sc = ScopeId(obj->index);
+    } else if ((obj->kind == HandleKind::kSignal || obj->kind == HandleKind::kBitSelect ||
+                obj->kind == HandleKind::kStructMember) &&
+               obj->index < ctx.design.signals.size()) {
+      sc = ctx.design.signals[obj->index].scope;
+    } else if ((obj->kind == HandleKind::kArray || obj->kind == HandleKind::kArraySlice ||
+                obj->kind == HandleKind::kArrayWord) &&
+               obj->index < ctx.design.arrays.size()) {
+      sc = ctx.design.arrays[obj->index].scope;
+    }
+    if (sc.IsValid() && sc.Index() < ctx.design.scopes.size() &&
+        ctx.design.scopes[sc.Index()].has_timescale) {
+      return ctx.design.scopes[sc.Index()].timescale;
+    }
+  }
+  return ctx.design.timescale;
+}
+
+}  // namespace
+
+}  // namespace svpp::vpi
 
 extern "C" {
 
@@ -34,21 +126,14 @@ void vpi_get_value(vpiHandle expr, p_vpi_value value_p) {
   if (ctx == nullptr || expr == nullptr || value_p == nullptr) {
     return;
   }
-  const auto* obj = static_cast<const svpp::vpi::HandleObj*>(expr);
-  if (!obj->in_use) {
+  const svpp::vpi::HandleObj* obj = ctx->ResolveHandle(expr);
+  if (obj == nullptr) {
     return;
   }
   if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *obj)) {
     ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                      "vpi_get_value denied by IEEE 1735 IP protection rights");
-    std::memset(&value_p->value, 0, sizeof(value_p->value));
-    if (value_p->format == vpiStringVal || value_p->format == vpiBinStrVal ||
-        value_p->format == vpiOctStrVal || value_p->format == vpiDecStrVal ||
-        value_p->format == vpiHexStrVal) {
-      value_p->value.str = ctx->InternStr("<protected>");
-    } else if (value_p->format == vpiIntVal) {
-      value_p->value.integer = 0;
-    }
+    svpp::vpi::FillProtectedSentinelValue(*ctx, *obj, value_p);
     return;
   }
 
@@ -69,9 +154,11 @@ void vpi_get_value(vpiHandle expr, p_vpi_value value_p) {
     }
     case svpp::vpi::HandleKind::kArrayWord: {
       if (obj->index < ctx->design.arrays.size()) {
+        const svpp::ir::SimArray& arr = ctx->design.arrays[obj->index];
         const svpp::ArrayId aid(obj->index);
-        const svpp::Logic4 lv =
-            ctx->kernel.State().ReadArrayElem(aid, obj->sub_index).value_or(svpp::Logic4::AllX(1));
+        const svpp::Logic4 lv = ctx->kernel.State()
+                                    .ReadArrayElem(aid, obj->sub_index)
+                                    .value_or(svpp::Logic4::AllX(arr.elem_width, arr.elem_signed));
         svpp::vpi::FillVpiValue(lv, value_p, false, *ctx);
       }
       return;
@@ -140,8 +227,8 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
                      "vpi_put_value is illegal during cbReadOnlySynch (IEEE 1800 §38.4.2)");
     return nullptr;
   }
-  const auto* obj = static_cast<const svpp::vpi::HandleObj*>(object);
-  if (!obj->in_use) {
+  const svpp::vpi::HandleObj* obj = ctx->ResolveHandle(object);
+  if (obj == nullptr) {
     return nullptr;
   }
   if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *obj)) {
@@ -150,10 +237,13 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
     return nullptr;
   }
   const auto base_flag = static_cast<PLI_INT32>(static_cast<uint32_t>(flags) & 0x0FFFu);
+  const svpp::ir::TimescaleInfo ts = svpp::vpi::ResolveObjectTimescale(*ctx, object);
+  const int32_t global_prec_exp = ctx->design.timescale.precision_exp;
   const uint64_t delay = (base_flag == vpiInertialDelay || base_flag == vpiTransportDelay ||
                           base_flag == vpiPureTransportDelay)
-                             ? svpp::vpi::ReadVpiTime(time_p)
+                             ? svpp::vpi::ReadVpiTime(time_p, ts, global_prec_exp)
                              : 0u;
+  const std::weak_ptr<bool> alive = ctx->alive_token;
 
   if (obj->kind == svpp::vpi::HandleKind::kArrayWord && obj->index < ctx->design.arrays.size()) {
     if (value_p == nullptr) {
@@ -165,7 +255,11 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
     const svpp::Logic4 lv =
         svpp::vpi::DecodeVpiValue(value_p, arr.elem_width, arr.elem_signed, false);
     if (delay > 0u) {
-      ctx->kernel.ScheduleAfterDelay(delay, [ctx, aid, lin_idx, lv]() {
+      ctx->kernel.ScheduleAfterDelay(delay, [ctx, alive, aid, lin_idx, lv]() {
+        const auto guard = alive.lock();
+        if (!guard || !*guard) {
+          return;
+        }
         const auto wr = ctx->kernel.ExternalWriteArrayElem(aid, lin_idx, lv);
         (void)wr;
       });
@@ -179,36 +273,45 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
 
   if (obj->kind == svpp::vpi::HandleKind::kBitSelect && obj->index < ctx->design.signals.size()) {
     const svpp::SignalId sid(obj->index);
+    const uint32_t bit_off = obj->sub_index;
     const svpp::ir::SimSignal& meta = ctx->design.signals[obj->index];
+    const svpp::vpi::HandleObj obj_snap = *obj;
     if (base_flag == vpiReleaseFlag) {
       ctx->inertial_gen[sid.raw] += 1u;
-      if (const auto r = ctx->kernel.ExternalRelease(sid); !r.has_value()) {
+      if (const auto r = ctx->kernel.ExternalReleaseSlice(sid, bit_off, 1u); !r.has_value()) {
         return nullptr;
       }
       const svpp::Logic4 cur =
           ctx->kernel.State().ReadEffective(sid).value_or(svpp::Logic4::AllX(meta.width));
-      ctx->FireSignalReason(cbRelease, object, &cur);
+      svpp::Logic4 bit_cur = svpp::Logic4::Zero(1u, false);
+      bit_cur.SetBit(0u, cur.Bit(bit_off));
+      ctx->FireSignalReason(cbRelease, obj_snap, &cur, &bit_cur);
       return object;
     }
     if (value_p == nullptr) {
       return nullptr;
     }
-    const uint32_t bit_off = obj->sub_index;
     const svpp::Logic4 bit_lv = svpp::vpi::DecodeVpiValue(value_p, 1u, false, false);
     const bool is_force = (base_flag == vpiForceFlag);
-    auto apply_bit = [ctx, sid, bit_off, b = bit_lv.Bit(0u), is_force, object]() -> bool {
+    auto apply_bit = [ctx, alive, sid, bit_off, bit_lv, is_force, obj_snap]() -> bool {
+      const auto guard = alive.lock();
+      if (!guard || !*guard) {
+        return false;
+      }
       const svpp::ir::SimSignal& sm = ctx->design.signals[sid.Index()];
-      svpp::Logic4 cur =
-          ctx->kernel.State().ReadEffective(sid).value_or(svpp::Logic4::AllX(sm.width));
-      cur.SetBit(bit_off, b);
       if (is_force) {
         ctx->inertial_gen[sid.raw] += 1u;
-        if (!ctx->kernel.ExternalForce(sid, cur).has_value()) {
+        if (!ctx->kernel.ExternalForceSlice(sid, bit_off, 1u, bit_lv).has_value()) {
           return false;
         }
-        ctx->FireSignalReason(cbForce, object, &cur);
+        const svpp::Logic4 cur =
+            ctx->kernel.State().ReadEffective(sid).value_or(svpp::Logic4::AllX(sm.width));
+        ctx->FireSignalReason(cbForce, obj_snap, &cur, &bit_lv);
         return true;
       }
+      svpp::Logic4 cur =
+          ctx->kernel.State().ReadEffective(sid).value_or(svpp::Logic4::AllX(sm.width));
+      cur.SetBit(bit_off, bit_lv.Bit(0u));
       return ctx->kernel.ExternalDeposit(sid, cur).has_value();
     };
     if (delay > 0u && !is_force) {
@@ -225,37 +328,47 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
       return nullptr;
     }
     const svpp::SignalId sid(obj->index);
+    const svpp::ir::StructFieldInfo& fld = meta.struct_fields[obj->sub_index];
+    const svpp::vpi::HandleObj obj_snap = *obj;
     if (base_flag == vpiReleaseFlag) {
       ctx->inertial_gen[sid.raw] += 1u;
-      if (const auto r = ctx->kernel.ExternalRelease(sid); !r.has_value()) {
+      if (const auto r = ctx->kernel.ExternalReleaseSlice(sid, fld.lsb_offset, fld.width);
+          !r.has_value()) {
         return nullptr;
       }
       const svpp::Logic4 cur =
           ctx->kernel.State().ReadEffective(sid).value_or(svpp::Logic4::AllX(meta.width));
-      ctx->FireSignalReason(cbRelease, object, &cur);
+      const svpp::Logic4 fld_cur =
+          svpp::vpi::ExtractBitSlice(cur, fld.lsb_offset, fld.width, fld.is_signed);
+      ctx->FireSignalReason(cbRelease, obj_snap, &cur, &fld_cur);
       return object;
     }
     if (value_p == nullptr) {
       return nullptr;
     }
-    const svpp::ir::StructFieldInfo& fld = meta.struct_fields[obj->sub_index];
     const svpp::Logic4 fld_lv = svpp::vpi::DecodeVpiValue(value_p, fld.width, fld.is_signed, false);
     const bool is_force = (base_flag == vpiForceFlag);
-    auto apply_field = [ctx, sid, lsb = fld.lsb_offset, w = fld.width, fld_lv, is_force,
-                        object]() -> bool {
+    auto apply_field = [ctx, alive, sid, lsb = fld.lsb_offset, w = fld.width, fld_lv, is_force,
+                        obj_snap]() -> bool {
+      const auto guard = alive.lock();
+      if (!guard || !*guard) {
+        return false;
+      }
       const svpp::ir::SimSignal& sm = ctx->design.signals[sid.Index()];
+      if (is_force) {
+        ctx->inertial_gen[sid.raw] += 1u;
+        if (!ctx->kernel.ExternalForceSlice(sid, lsb, w, fld_lv).has_value()) {
+          return false;
+        }
+        const svpp::Logic4 cur =
+            ctx->kernel.State().ReadEffective(sid).value_or(svpp::Logic4::AllX(sm.width));
+        ctx->FireSignalReason(cbForce, obj_snap, &cur, &fld_lv);
+        return true;
+      }
       svpp::Logic4 cur =
           ctx->kernel.State().ReadEffective(sid).value_or(svpp::Logic4::AllX(sm.width));
       for (uint32_t b = 0; b < w && (lsb + b) < sm.width; ++b) {
         cur.SetBit(lsb + b, fld_lv.Bit(b));
-      }
-      if (is_force) {
-        ctx->inertial_gen[sid.raw] += 1u;
-        if (!ctx->kernel.ExternalForce(sid, cur).has_value()) {
-          return false;
-        }
-        ctx->FireSignalReason(cbForce, object, &cur);
-        return true;
       }
       return ctx->kernel.ExternalDeposit(sid, cur).has_value();
     };
@@ -271,6 +384,7 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
   }
   const svpp::SignalId sid(obj->index);
   const svpp::ir::SimSignal& meta = ctx->design.signals[obj->index];
+  const svpp::vpi::HandleObj obj_snap = *obj;
 
   if (base_flag == vpiReleaseFlag) {
     ctx->inertial_gen[sid.raw] += 1u;
@@ -279,7 +393,7 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
     }
     const svpp::Logic4 cur =
         ctx->kernel.State().ReadEffective(sid).value_or(svpp::Logic4::AllX(meta.width));
-    ctx->FireSignalReason(cbRelease, object, &cur);
+    ctx->FireSignalReason(cbRelease, obj_snap, &cur, &cur);
     return object;
   }
   if (value_p == nullptr) {
@@ -289,7 +403,11 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
   if (meta.hvl_kind == svpp::ir::HvlKind::kString && value_p->format == vpiStringVal) {
     const std::string s = (value_p->value.str != nullptr) ? std::string(value_p->value.str) : "";
     if (delay > 0u) {
-      ctx->kernel.ScheduleAfterDelay(delay, [ctx, sid, s]() {
+      ctx->kernel.ScheduleAfterDelay(delay, [ctx, alive, sid, s]() {
+        const auto guard = alive.lock();
+        if (!guard || !*guard) {
+          return;
+        }
         const auto wr = ctx->kernel.ExternalWriteStringSignal(sid, s);
         (void)wr;
       });
@@ -307,7 +425,11 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
   if (base_flag == vpiInertialDelay) {
     const uint64_t gen = ++ctx->inertial_gen[sid.raw];
     if (delay > 0u) {
-      ctx->kernel.ScheduleAfterDelay(delay, [ctx, sid, lv, gen]() {
+      ctx->kernel.ScheduleAfterDelay(delay, [ctx, alive, sid, lv, gen]() {
+        const auto guard = alive.lock();
+        if (!guard || !*guard) {
+          return;
+        }
         if (ctx->inertial_gen[sid.raw] != gen) {
           return;  // Cancelled by a newer inertial/force/deposit write (IEEE 1800 §36.9).
         }
@@ -323,7 +445,11 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
   }
 
   if (delay > 0u) {
-    ctx->kernel.ScheduleAfterDelay(delay, [ctx, sid, lv]() {
+    ctx->kernel.ScheduleAfterDelay(delay, [ctx, alive, sid, lv]() {
+      const auto guard = alive.lock();
+      if (!guard || !*guard) {
+        return;
+      }
       const auto dep = ctx->kernel.ExternalDeposit(sid, lv);
       (void)dep;
     });
@@ -336,7 +462,7 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
     if (const auto f = ctx->kernel.ExternalForce(sid, lv); !f.has_value()) {
       return nullptr;
     }
-    ctx->FireSignalReason(cbForce, object, &lv);
+    ctx->FireSignalReason(cbForce, obj_snap, &lv, &lv);
   } else {
     if (const auto d = ctx->kernel.ExternalDeposit(sid, lv); !d.has_value()) {
       return nullptr;
@@ -346,12 +472,22 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
 }
 
 void vpi_get_time(vpiHandle object, p_vpi_time time_p) {
-  (void)object;
   auto* ctx = svpp::vpi::ActiveVpiImpl();
   if (ctx == nullptr || time_p == nullptr) {
     return;
   }
+  if (time_p->type == vpiSuppressTime) {
+    return;
+  }
   const uint64_t now = ctx->kernel.CurrentTime();
+  if (time_p->type == vpiScaledRealTime) {
+    const svpp::ir::TimescaleInfo ts = svpp::vpi::ResolveObjectTimescale(*ctx, object);
+    const int exp_diff = ctx->design.timescale.precision_exp - ts.unit_exp;
+    time_p->real = static_cast<double>(now) * std::pow(10.0, static_cast<double>(exp_diff));
+    time_p->high = 0u;
+    time_p->low = 0u;
+    return;
+  }
   time_p->high = static_cast<PLI_UINT32>(now >> 32u);
   time_p->low = static_cast<PLI_UINT32>(now & 0xFFFF'FFFFu);
   time_p->real = static_cast<double>(now);
@@ -362,9 +498,13 @@ vpiHandle vpi_register_cb(p_cb_data cb_data_p) {
   if (ctx == nullptr || cb_data_p == nullptr || cb_data_p->cb_rtn == nullptr) {
     return nullptr;
   }
+  const svpp::vpi::HandleObj* wobj = nullptr;
   if (cb_data_p->obj != nullptr) {
-    const auto* wobj = static_cast<const svpp::vpi::HandleObj*>(cb_data_p->obj);
-    if (wobj->in_use && !svpp::vpi::IsHandleVpiAllowed(*ctx, *wobj)) {
+    wobj = ctx->ResolveHandle(cb_data_p->obj);
+    if (wobj == nullptr) {
+      return nullptr;
+    }
+    if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *wobj)) {
       ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                        "vpi_register_cb denied by IEEE 1735 IP protection rights");
       return nullptr;
@@ -376,45 +516,58 @@ vpiHandle vpi_register_cb(p_cb_data cb_data_p) {
   svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kCallback);
   h->index = cb_idx;
   h->sub_index = cb_gen;  // Stores callback generation for ABA-safe `vpi_remove_cb`.
+  const vpiHandle cb_handle = h->self_handle;
 
   const PLI_INT32 val_fmt =
       (cb_data_p->value != nullptr)
           ? cb_data_p->value->format
           : ((cb_data_p->reason == cbValueChange) ? vpiBinStrVal : vpiSuppressVal);
   svpp::vpi::RegisteredCb& entry = ctx->callbacks[cb_idx];
-  entry.handle = h;
+  entry.handle = cb_handle;
   entry.reason = cb_data_p->reason;
   entry.rtn = cb_data_p->cb_rtn;
   entry.obj = cb_data_p->obj;
   entry.user_data = cb_data_p->user_data;
   entry.value_format = val_fmt;
+  if (wobj != nullptr) {
+    entry.has_watch_obj = true;
+    entry.watch_kind = wobj->kind;
+    entry.watch_primary = wobj->index;
+    entry.watch_secondary = wobj->sub_index;
+  }
 
-  if (cb_data_p->reason == cbValueChange && cb_data_p->obj != nullptr) {
-    const auto* target = static_cast<const svpp::vpi::HandleObj*>(cb_data_p->obj);
-    if (target->in_use) {
-      entry.watch_kind = target->kind;
-      entry.watch_primary = target->index;
-      entry.watch_secondary = target->sub_index;
-      if ((target->kind == svpp::vpi::HandleKind::kSignal ||
-           target->kind == svpp::vpi::HandleKind::kBitSelect ||
-           target->kind == svpp::vpi::HandleKind::kStructMember) &&
-          target->index < ctx->sig_vc_watchers.size()) {
-        ctx->sig_vc_watchers[target->index].push_back(cb_idx);
-        if (target->kind == svpp::vpi::HandleKind::kBitSelect ||
-            target->kind == svpp::vpi::HandleKind::kStructMember) {
-          if (ctx->last_watched_sig_val.find(target->index) == ctx->last_watched_sig_val.end()) {
-            const svpp::ir::SimSignal& meta = ctx->design.signals[target->index];
-            ctx->last_watched_sig_val.emplace(target->index,
-                                              ctx->kernel.State()
-                                                  .ReadEffective(svpp::SignalId(target->index))
-                                                  .value_or(svpp::Logic4::AllX(meta.width)));
-          }
-        }
-      } else if (target->kind == svpp::vpi::HandleKind::kArrayWord &&
-                 target->index < ctx->design.arrays.size()) {
-        const uint64_t key = svpp::vpi::MakeArrayWatchKey(target->index, target->sub_index);
-        ctx->arr_vc_watchers[key].push_back(cb_idx);
+  const svpp::ir::TimescaleInfo ts = svpp::vpi::ResolveObjectTimescale(*ctx, cb_data_p->obj);
+  const std::weak_ptr<bool> alive = ctx->alive_token;
+  auto make_cb_thunk = [ctx, alive, cb_idx, cb_gen]() {
+    return [ctx, alive, cb_idx, cb_gen]() {
+      const auto guard = alive.lock();
+      if (!guard || !*guard) {
+        return;
       }
+      ctx->FireOneCallback(cb_idx, cb_gen);
+    };
+  };
+
+  if (cb_data_p->reason == cbValueChange && wobj != nullptr) {
+    if ((wobj->kind == svpp::vpi::HandleKind::kSignal ||
+         wobj->kind == svpp::vpi::HandleKind::kBitSelect ||
+         wobj->kind == svpp::vpi::HandleKind::kStructMember) &&
+        wobj->index < ctx->sig_vc_watchers.size()) {
+      ctx->sig_vc_watchers[wobj->index].push_back(cb_idx);
+      if (wobj->kind == svpp::vpi::HandleKind::kBitSelect ||
+          wobj->kind == svpp::vpi::HandleKind::kStructMember) {
+        if (ctx->last_watched_sig_val.find(wobj->index) == ctx->last_watched_sig_val.end()) {
+          const svpp::ir::SimSignal& meta = ctx->design.signals[wobj->index];
+          ctx->last_watched_sig_val.emplace(wobj->index,
+                                            ctx->kernel.State()
+                                                .ReadEffective(svpp::SignalId(wobj->index))
+                                                .value_or(svpp::Logic4::AllX(meta.width)));
+        }
+      }
+    } else if (wobj->kind == svpp::vpi::HandleKind::kArrayWord &&
+               wobj->index < ctx->design.arrays.size()) {
+      const uint64_t key = svpp::vpi::MakeArrayWatchKey(wobj->index, wobj->sub_index);
+      ctx->arr_vc_watchers[key].push_back(cb_idx);
     }
   } else if (cb_data_p->reason == cbStartOfSimulation || cb_data_p->reason == cbEndOfSimulation) {
     ctx->lifecycle_cbs.push_back(cb_idx);
@@ -423,45 +576,42 @@ vpiHandle vpi_register_cb(p_cb_data cb_data_p) {
   } else if (cb_data_p->reason == cbAtStartOfSimTime) {
     std::optional<uint64_t> abs_t;
     if (cb_data_p->time != nullptr && cb_data_p->time->type != vpiSuppressTime) {
-      abs_t = svpp::vpi::ReadVpiTime(cb_data_p->time);
+      abs_t = svpp::vpi::ReadVpiTime(cb_data_p->time, ts, ctx->design.timescale.precision_exp);
     }
-    ctx->kernel.ScheduleAtStartOfSimTime(
-        abs_t, [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
+    ctx->kernel.ScheduleAtStartOfSimTime(abs_t, make_cb_thunk());
   } else if (cb_data_p->reason == cbNBASynch) {
-    const uint64_t delay = svpp::vpi::ReadVpiTime(cb_data_p->time);
-    ctx->kernel.ScheduleNbaSynch(delay,
-                                 [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
+    const uint64_t delay =
+        svpp::vpi::ReadVpiTime(cb_data_p->time, ts, ctx->design.timescale.precision_exp);
+    ctx->kernel.ScheduleNbaSynch(delay, make_cb_thunk());
   } else if (cb_data_p->reason == cbAfterDelay) {
-    const uint64_t delay = svpp::vpi::ReadVpiTime(cb_data_p->time);
-    ctx->kernel.ScheduleAfterDelay(
-        delay, [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
+    const uint64_t delay =
+        svpp::vpi::ReadVpiTime(cb_data_p->time, ts, ctx->design.timescale.precision_exp);
+    ctx->kernel.ScheduleAfterDelay(delay, make_cb_thunk());
   } else if (cb_data_p->reason == cbReadWriteSynch) {
-    const uint64_t delay = svpp::vpi::ReadVpiTime(cb_data_p->time);
+    const uint64_t delay =
+        svpp::vpi::ReadVpiTime(cb_data_p->time, ts, ctx->design.timescale.precision_exp);
     if (delay == 0u && ctx->in_read_only_synch) {
       ctx->DeactivateCallback(cb_idx, /*recycle_handle=*/true);
       ctx->RecordError(vpiError, "VPI_RO_SYNCH",
                        "cbReadWriteSynch with delay 0 is illegal during cbReadOnlySynch");
       return nullptr;
     }
-    ctx->kernel.ScheduleReadWriteSynchAfterDelay(
-        delay, [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
+    ctx->kernel.ScheduleReadWriteSynchAfterDelay(delay, make_cb_thunk());
   } else if (cb_data_p->reason == cbReadOnlySynch) {
-    const uint64_t delay = svpp::vpi::ReadVpiTime(cb_data_p->time);
-    ctx->kernel.ScheduleReadOnlySynchAfterDelay(
-        delay, [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
+    const uint64_t delay =
+        svpp::vpi::ReadVpiTime(cb_data_p->time, ts, ctx->design.timescale.precision_exp);
+    ctx->kernel.ScheduleReadOnlySynchAfterDelay(delay, make_cb_thunk());
   } else if (cb_data_p->reason == cbAtEndOfSimTime) {
     std::optional<uint64_t> abs_t;
     if (cb_data_p->time != nullptr && cb_data_p->time->type != vpiSuppressTime) {
-      abs_t = svpp::vpi::ReadVpiTime(cb_data_p->time);
+      abs_t = svpp::vpi::ReadVpiTime(cb_data_p->time, ts, ctx->design.timescale.precision_exp);
     }
-    ctx->kernel.ScheduleAtEndOfSimTime(
-        abs_t, [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
+    ctx->kernel.ScheduleAtEndOfSimTime(abs_t, make_cb_thunk());
   } else if (cb_data_p->reason == cbNextSimTime) {
-    ctx->kernel.ScheduleNextSimTime(
-        [ctx, cb_idx, cb_gen]() { ctx->FireOneCallback(cb_idx, cb_gen); });
+    ctx->kernel.ScheduleNextSimTime(make_cb_thunk());
   }
 
-  return h;
+  return cb_handle;
 }
 
 PLI_INT32 vpi_remove_cb(vpiHandle cb_obj) {
@@ -469,8 +619,8 @@ PLI_INT32 vpi_remove_cb(vpiHandle cb_obj) {
   if (ctx == nullptr || cb_obj == nullptr) {
     return 0;
   }
-  const auto* obj = static_cast<const svpp::vpi::HandleObj*>(cb_obj);
-  if (!obj->in_use || obj->kind != svpp::vpi::HandleKind::kCallback ||
+  const svpp::vpi::HandleObj* obj = ctx->ResolveHandle(cb_obj);
+  if (obj == nullptr || obj->kind != svpp::vpi::HandleKind::kCallback ||
       obj->index >= ctx->callbacks.size()) {
     return 0;
   }
@@ -495,11 +645,14 @@ PLI_INT32 vpi_free_object(vpiHandle object) {
   if (ctx == nullptr || object == nullptr) {
     return 0;
   }
-  const auto* obj = static_cast<const svpp::vpi::HandleObj*>(object);
+  const svpp::vpi::HandleObj* obj = ctx->ResolveHandle(object);
+  if (obj == nullptr) {
+    return 0;
+  }
   if (obj->kind == svpp::vpi::HandleKind::kCallback) {
     // IEEE 1800: freeing a callback handle does not cancel an active callback (use vpi_remove_cb);
     // if already inactive, recycle safely.
-    if (obj->in_use && obj->index < ctx->callbacks.size() && ctx->callbacks[obj->index].active &&
+    if (obj->index < ctx->callbacks.size() && ctx->callbacks[obj->index].active &&
         ctx->callbacks[obj->index].generation == obj->sub_index) {
       return 1;
     }

@@ -166,7 +166,7 @@ void FillDelayArrayFromTuple(const ir::DelayTuple& tup, double scale, ir::MtmCor
 
 void CollectDelayIterItems(VpiSession::Impl& ctx, PLI_INT32 type, ScopeId scope_id,
                            std::vector<vpiHandle>& items) {
-  if (!ctx.design.IsScopeVpiAllowed(scope_id)) {
+  if (!IsScopeHierarchyVpiAllowed(ctx.design, scope_id, /*include_self=*/true)) {
     return;
   }
   if (type == vpiModPath) {
@@ -180,7 +180,7 @@ void CollectDelayIterItems(VpiSession::Impl& ctx, PLI_INT32 type, ScopeId scope_
           view.has_value() && view->scope == scope_id) {
         HandleObj* h = ctx.AllocTransient(HandleKind::kModPath);
         h->index = static_cast<uint32_t>(i);
-        items.push_back(h);
+        items.push_back(h->self_handle);
       }
     }
   } else if (type == vpiTchk) {
@@ -194,7 +194,7 @@ void CollectDelayIterItems(VpiSession::Impl& ctx, PLI_INT32 type, ScopeId scope_
           view.has_value() && view->scope == scope_id) {
         HandleObj* h = ctx.AllocTransient(HandleKind::kTchk);
         h->index = static_cast<uint32_t>(i);
-        items.push_back(h);
+        items.push_back(h->self_handle);
       }
     }
   } else if (type == vpiPrimitive) {
@@ -204,7 +204,7 @@ void CollectDelayIterItems(VpiSession::Impl& ctx, PLI_INT32 type, ScopeId scope_
       if (ctx.kernel.GetGateSwitchPrimitiveDelay(i, &ps, nullptr).has_value() && ps == scope_id) {
         HandleObj* h = ctx.AllocTransient(HandleKind::kPrimitive);
         h->index = static_cast<uint32_t>(i);
-        items.push_back(h);
+        items.push_back(h->self_handle);
       }
     }
   }
@@ -347,8 +347,8 @@ void vpi_get_delays(vpiHandle object, p_vpi_delay delay_p) {
       delay_p->no_of_delays <= 0) {
     return;
   }
-  const auto* obj = static_cast<const svpp::vpi::HandleObj*>(object);
-  if (!obj->in_use) {
+  const svpp::vpi::HandleObj* obj = ctx->ResolveHandle(object);
+  if (obj == nullptr) {
     return;
   }
   if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *obj)) {
@@ -435,8 +435,8 @@ void vpi_put_delays(vpiHandle object, p_vpi_delay delay_p) {
       delay_p->no_of_delays <= 0) {
     return;
   }
-  const auto* obj = static_cast<const svpp::vpi::HandleObj*>(object);
-  if (!obj->in_use) {
+  const svpp::vpi::HandleObj* obj = ctx->ResolveHandle(object);
+  if (obj == nullptr) {
     return;
   }
   if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *obj)) {

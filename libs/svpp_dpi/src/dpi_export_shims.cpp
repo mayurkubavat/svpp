@@ -232,7 +232,7 @@ namespace svpp::dpi::detail {
 namespace {
 
 constexpr size_t kMaxExportShims = 512u;
-constexpr size_t kExportStrRing = 64u;
+constexpr size_t kExportStrRing = 512u;
 
 using ShimFnPtr = void (*)();
 
@@ -250,8 +250,6 @@ struct ExportShimRegistry {
   std::array<std::string, kMaxExportShims> names;
   std::unordered_map<std::string, uint32_t> slot_by_name;
   uint32_t next_slot = 0;
-  std::array<std::string, kExportStrRing> str_ring;
-  size_t str_pos = 0;
 };
 
 ExportShimRegistry& ShimReg() {
@@ -259,11 +257,13 @@ ExportShimRegistry& ShimReg() {
   return reg;
 }
 
+/// Thread-local string scratch ring matching IEEE 1800 §35.5.5 string lifetime without
+/// cross-thread aliasing or mutex contention.
 const char* InternExportStr(std::string s) {
-  auto& reg = ShimReg();
-  std::scoped_lock lk(reg.mu);
-  std::string& slot = reg.str_ring[reg.str_pos];
-  reg.str_pos = (reg.str_pos + 1u) % kExportStrRing;
+  thread_local std::array<std::string, kExportStrRing> ring;
+  thread_local size_t pos = 0;
+  std::string& slot = ring[pos];
+  pos = (pos + 1u) % kExportStrRing;
   slot = std::move(s);
   return slot.c_str();
 }
@@ -410,8 +410,8 @@ void svpp_dpi_dispatch_export_shim(uint32_t slot, const uint64_t* gpr, const uin
     return;
   }
   svpp::dpi::detail::ScopedDpiScopeGuard scope_guard;
-  const svpp::dpi::ExportFullEntry* fe = svpp::dpi::detail::FindScopedExportForAbi(c_name);
-  if (fe == nullptr || fe->sub == nullptr) {
+  const auto fe = svpp::dpi::detail::FindScopedExportForAbi(c_name);
+  if (!fe.has_value() || fe->sub == nullptr) {
     return;
   }
   const svpp::ir::SimSubprogram& sub = *fe->sub;
@@ -489,8 +489,8 @@ void svpp_dpi_dispatch_export_shim(uint32_t slot, const uint64_t* gpr, const uin
           av.bits = svpp::Logic4::AllX(meta.width, meta.is_signed);
         } else {
           // NOLINTNEXTLINE(performance-no-int-to-ptr)
-          av.bits = svpp::dpi::SvLogicVecToLogic4(
-              reinterpret_cast<const svLogicVecVal*>(out_ptrs[i]), meta.width, meta.is_signed);
+          const auto* vec = reinterpret_cast<const svLogicVecVal*>(out_ptrs[i]);
+          av.bits = svpp::dpi::SvLogicVecToLogic4(vec, meta.width, meta.is_signed);
         }
         break;
       }
@@ -622,7 +622,7 @@ void svpp_dpi_dispatch_export_shim(uint32_t slot, const uint64_t* gpr, const uin
     if (meta.is_open_array && av.is_open_array) {
       // NOLINTNEXTLINE(performance-no-int-to-ptr)
       auto* box = reinterpret_cast<svpp::dpi::detail::OpenArrayBox*>(out_ptrs[i]);
-      svpp::dpi::detail::MarshalOpenArrayToBox(av.open_array, *box);
+      svpp::dpi::detail::WritebackOpenArrayToBoxInPlace(av.open_array, *box);
       continue;
     }
     switch (meta.dpi_type) {
@@ -677,19 +677,19 @@ void svpp_dpi_dispatch_export_shim(uint32_t slot, const uint64_t* gpr, const uin
       case svpp::ir::DpiTypeKind::kInt64:
       case svpp::ir::DpiTypeKind::kChandle:
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
-        *reinterpret_cast<int64_t*>(out_ptrs[i]) =
-            static_cast<int64_t>(av.bits.Resize(64, meta.is_signed).ToU64().value_or(0));
+        *reinterpret_cast<int64_t*>(out_ptrs[i]) = static_cast<int64_t>(
+            av.bits.ToTwoState().Resize(64, meta.is_signed).ToU64().value_or(0));
         break;
       case svpp::ir::DpiTypeKind::kUint32:
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
         *reinterpret_cast<uint32_t*>(out_ptrs[i]) =
-            static_cast<uint32_t>(av.bits.Resize(32, false).ToU64().value_or(0));
+            static_cast<uint32_t>(av.bits.ToTwoState().Resize(32, false).ToU64().value_or(0));
         break;
       case svpp::ir::DpiTypeKind::kVoid:
       case svpp::ir::DpiTypeKind::kInt32:
         // NOLINTNEXTLINE(performance-no-int-to-ptr)
-        *reinterpret_cast<int32_t*>(out_ptrs[i]) =
-            static_cast<int32_t>(av.bits.Resize(32, meta.is_signed).ToU64().value_or(0));
+        *reinterpret_cast<int32_t*>(out_ptrs[i]) = static_cast<int32_t>(
+            av.bits.ToTwoState().Resize(32, meta.is_signed).ToU64().value_or(0));
         break;
     }
   }
@@ -715,11 +715,22 @@ void svpp_dpi_dispatch_export_shim(uint32_t slot, const uint64_t* gpr, const uin
     ret->gpr0 = static_cast<uint64_t>(svpp::dpi::detail::Bit4ToSvLogic(call_ret.bits.Bit(0u)));
   } else if (sub.return_dpi_type == svpp::ir::DpiTypeKind::kBitScalar) {
     ret->gpr0 = (call_ret.bits.Bit(0u) == svpp::Bit4::kOne) ? 1u : 0u;
+  } else if (sub.return_dpi_type == svpp::ir::DpiTypeKind::kLogicVec) {
+    const auto vec =
+        svpp::dpi::Logic4ToSvLogicVec(call_ret.bits.Resize(sub.return_width, sub.return_signed));
+    const uint32_t aval = vec.empty() ? 0u : vec[0].aval;
+    const uint32_t bval = vec.empty() ? 0u : vec[0].bval;
+    ret->gpr0 = static_cast<uint64_t>(aval) | (static_cast<uint64_t>(bval) << 32u);
+  } else if (sub.return_dpi_type == svpp::ir::DpiTypeKind::kBitVec) {
+    const uint32_t rw = std::min<uint32_t>(sub.return_width, 64u);
+    ret->gpr0 = call_ret.bits.ToTwoState().Resize(rw, sub.return_signed).ToU64().value_or(0);
   } else if (sub.return_dpi_type == svpp::ir::DpiTypeKind::kInt64 ||
              sub.return_dpi_type == svpp::ir::DpiTypeKind::kChandle) {
-    ret->gpr0 = call_ret.bits.Resize(64, sub.return_signed).ToU64().value_or(0);
+    ret->gpr0 = call_ret.bits.ToTwoState().Resize(64, sub.return_signed).ToU64().value_or(0);
+  } else if (sub.return_dpi_type == svpp::ir::DpiTypeKind::kUint32) {
+    ret->gpr0 = call_ret.bits.ToTwoState().Resize(32, false).ToU64().value_or(0);
   } else {
-    ret->gpr0 = call_ret.bits.Resize(32, sub.return_signed).ToU64().value_or(0);
+    ret->gpr0 = call_ret.bits.ToTwoState().Resize(32, sub.return_signed).ToU64().value_or(0);
   }
 }
 

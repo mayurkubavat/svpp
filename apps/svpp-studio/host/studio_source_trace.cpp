@@ -2,8 +2,6 @@
 // studio_source_trace.cpp — SourceCodeIndex WaveDb Binding, Tracing & JSON
 // =============================================================================
 
-#include "studio_source_index.hpp"
-
 #include <fmt/format.h>
 #include <yyjson.h>
 
@@ -14,6 +12,7 @@
 #include <vector>
 
 #include "studio_controller_internal.hpp"
+#include "studio_source_index.hpp"
 
 namespace svpp::studio {
 

@@ -46,7 +46,7 @@ class VpiCheckpointHook {
 
   /// @brief Serializes live VPI callback and handle metadata into a byte buffer.
   /// @return Serialized VPI metadata bytes, or an error status on failure.
-  [[nodiscard]] virtual Result<std::vector<uint8_t>> SerializeMetadata() const noexcept {
+  [[nodiscard]] virtual Result<std::vector<uint8_t>> SerializeMetadata() const {
     return std::vector<uint8_t>{};
   }
 
@@ -55,7 +55,7 @@ class VpiCheckpointHook {
   /// @param restored_time Simulation timestamp restored from the checkpoint.
   /// @return `OkStatus()` on success, or an error status if restoration fails.
   [[nodiscard]] virtual Status RestoreMetadata(std::span<const uint8_t> data,
-                                               uint64_t restored_time) noexcept {
+                                               uint64_t restored_time) {
     (void)data;
     (void)restored_time;
     return OkStatus();

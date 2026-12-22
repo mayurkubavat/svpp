@@ -398,6 +398,15 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
         ErrorCode::kRuntime, fmt::format("DPI-C import '{}' requires {} arguments, got {}",
                                          sub.dpi_c_name, sub.args.size(), args.size())));
   }
+  if (!sub.returns_void && sub.return_dpi_type == ir::DpiTypeKind::kLogicVec &&
+      sub.return_width > 32u) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kRuntime,
+        fmt::format(
+            "DPI-C import '{}' has {}-bit 4-state vector return; IEEE 1800 §35.5.5 limits "
+            "4-state DPI function return values to <= 32 bits (use an output argument instead)",
+            sub.dpi_c_name, sub.return_width)));
+  }
 
   struct ArgStorage {
     std::vector<svLogicVecVal> logic_vec;
@@ -497,7 +506,8 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
       case ir::DpiTypeKind::kInt64:
       case ir::DpiTypeKind::kChandle: {
         storage[i].i64 = static_cast<int64_t>(
-            av.bits.Resize(64, meta.dpi_type == ir::DpiTypeKind::kInt64 && meta.is_signed)
+            av.bits.ToTwoState()
+                .Resize(64, meta.dpi_type == ir::DpiTypeKind::kInt64 && meta.is_signed)
                 .ToU64()
                 .value_or(0));
         if (is_out) {
@@ -508,7 +518,8 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
         break;
       }
       case ir::DpiTypeKind::kUint32: {
-        storage[i].u32 = static_cast<uint32_t>(av.bits.ToU64().value_or(0));
+        storage[i].u32 =
+            static_cast<uint32_t>(av.bits.ToTwoState().Resize(32, false).ToU64().value_or(0));
         if (is_out) {
           abi.PushGpr(reinterpret_cast<uintptr_t>(&storage[i].u32), sizeof(void*));
         } else {
@@ -518,8 +529,8 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
       }
       case ir::DpiTypeKind::kVoid:
       case ir::DpiTypeKind::kInt32: {
-        storage[i].i32 =
-            static_cast<int32_t>(av.bits.Resize(32, meta.is_signed).ToU64().value_or(0));
+        storage[i].i32 = static_cast<int32_t>(
+            av.bits.ToTwoState().Resize(32, meta.is_signed).ToU64().value_or(0));
         if (is_out) {
           abi.PushGpr(reinterpret_cast<uintptr_t>(&storage[i].i32), sizeof(void*));
         } else {
@@ -569,6 +580,16 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
     ret.bits = std::move(lv);
   } else if (sub.return_dpi_type == ir::DpiTypeKind::kBitScalar) {
     ret.bits = Logic4::FromU64(1, raw_ret.gpr0 & 1u, false);
+  } else if (sub.return_dpi_type == ir::DpiTypeKind::kLogicVec) {
+    // IEEE 1800 §35.5.5: <=32-bit 4-state `svLogicVecVal` returns `{aval, bval}` packed in GPR0.
+    const svLogicVecVal v{
+        .aval = static_cast<uint32_t>(raw_ret.gpr0 & 0xFFFF'FFFFu),
+        .bval = static_cast<uint32_t>(raw_ret.gpr0 >> 32u),
+    };
+    const uint32_t safe_w = std::min<uint32_t>(sub.return_width, 32u);
+    ret.bits = SvLogicVecToLogic4(&v, safe_w, sub.return_signed);
+  } else if (sub.return_dpi_type == ir::DpiTypeKind::kBitVec) {
+    ret.bits = Logic4::FromU64(sub.return_width, raw_ret.gpr0, sub.return_signed);
   } else if (sub.return_dpi_type == ir::DpiTypeKind::kInt64 ||
              sub.return_dpi_type == ir::DpiTypeKind::kChandle) {
     ret.bits = Logic4::FromU64(sub.return_width, raw_ret.gpr0, sub.return_signed);

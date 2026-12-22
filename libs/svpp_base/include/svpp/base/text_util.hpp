@@ -64,7 +64,7 @@ inline constexpr uint64_t kFnv1a64Prime = 1099511628211ULL;
     return {};
   }
   const size_t last = text.find_last_not_of(kWhitespace);
-  return text.substr(first, last - first + 1u);
+  return {text.data() + first, last - first + 1u};
 }
 
 /// @brief Escapes @p text as a JSON string body per RFC 8259 §7.

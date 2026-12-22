@@ -342,7 +342,7 @@ TEST(CosimServicesRegressionTest, VpiValueCodecSignedWideForceAndSafety) {
   // Check product version via vpi_get_vlog_info.
   s_vpi_vlog_info vinfo{};
   ASSERT_EQ(vpi_get_vlog_info(&vinfo), 1);
-  EXPECT_STREQ(vinfo.version, "1.13.0");
+  EXPECT_STREQ(vinfo.version, "1.13.1");
 
   static bool saw_cb = false;
   static std::string s8_dec;
@@ -716,11 +716,11 @@ TEST(CosimServicesRegressionTest, McpNotificationsVersionLiteralValidationAndCrl
   const auto notif = server.HandleLine(R"({"jsonrpc":"2.0","method":"ping","params":{}})");
   EXPECT_FALSE(notif.has_value());
 
-  // Initialize reports version 1.13.0; tools/list reports 34 tools.
+  // Initialize reports version 1.13.1; tools/list reports 34 tools.
   const auto init =
       server.HandleLine(R"({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}})");
   ASSERT_TRUE(init.has_value());
-  EXPECT_NE(init->find("\"version\":\"1.13.0\""), std::string::npos);
+  EXPECT_NE(init->find("\"version\":\"1.13.1\""), std::string::npos);
 
   const auto list =
       server.HandleLine(R"({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})");
@@ -850,7 +850,7 @@ TEST(CosimServicesRegressionTest, AiChunkedMalformedRejectionAndTurn1ContextQuer
 TEST(CosimServicesRegressionTest, SdkVersionMovedFromXpropAndErrorJsonEscaping) {
   const auto ver = svpp::v1::GetApiVersion();
   EXPECT_EQ(ver.major, svpp::v1::kApiVersionMajor);
-  EXPECT_EQ(ver.product_version, "1.13.0");
+  EXPECT_EQ(ver.product_version, "1.13.1");
 
   // Moved-from Session must not crash on CompileString / CompileFiles.
   svpp::v1::Session s1;
@@ -883,10 +883,10 @@ TEST(CosimServicesRegressionTest, SdkVersionMovedFromXpropAndErrorJsonEscaping) 
 
 #ifndef _WIN32
 TEST(CosimServicesRegressionTest, CliValidationVersionStudioSafetyAndBatchStrict) {
-  // Version string aligned to 1.13.0.
+  // Version string aligned to 1.13.1.
   const auto ver = RunCliProcess({"--version"});
   EXPECT_EQ(ver.exit_code, 0);
-  EXPECT_NE(ver.output.find("1.13.0"), std::string::npos);
+  EXPECT_NE(ver.output.find("1.13.1"), std::string::npos);
 
   // Trailing value-requiring flags report missing argument (exit 3).
   const auto miss_upf = RunCliProcess({"--upf"});

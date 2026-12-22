@@ -164,8 +164,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
       return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = std::move(formatted)};
     }
     case ir::SysFuncKind::kCast: {
-      if (node.args.size() < 2u || node.arg_lvals.empty() || !node.arg_lvals[0].has_value() ||
-          mut_state_for_calls_ == nullptr) {
+      if (node.args.size() < 2u || node.arg_lvals.empty() || mut_state_for_calls_ == nullptr) {
+        return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+      }
+      const std::optional<ir::IrLvalue>& dst_opt = node.arg_lvals[0];
+      if (!dst_opt.has_value()) {
         return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
       }
       const EvalVal src_v = EvalExpr(design, state, *node.args[1], locals, now, rec_depth + 1);
@@ -173,7 +176,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
       std::vector<Logic4>& target_locs =
           (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : fallback_locs;
       const bool ok = PerformCheckedCast(
-          design, *mut_state_for_calls_, *node.arg_lvals[0], src_v.logic,
+          design, *mut_state_for_calls_, *dst_opt, src_v.logic,
           src_v.is_string ? std::optional<std::string_view>(src_v.str) : std::nullopt, target_locs,
           now, current_proc_);
       return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, ok ? 1u : 0u, true)};
@@ -347,9 +350,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
         return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
       }
       const EvalVal fv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
-      const ir::IrLvalue* dst_lv = (node.arg_lvals.size() >= 2u && node.arg_lvals[1].has_value())
-                                       ? &(*node.arg_lvals[1])
-                                       : nullptr;
+      const ir::IrLvalue* dst_lv = nullptr;
+      if (node.arg_lvals.size() >= 2u) {
+        if (const std::optional<ir::IrLvalue>& opt = node.arg_lvals[1]; opt.has_value()) {
+          dst_lv = &(*opt);
+        }
+      }
       const uint32_t w = (dst_lv != nullptr) ? dst_lv->width : 32u;
       const bool sg = (dst_lv != nullptr) ? dst_lv->is_signed : true;
       const auto parsed = owner_kernel_->ValuePlusarg(fv.str, w, sg);
@@ -428,9 +434,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
       if (!node.args.empty() && node.args[0] != nullptr) {
         const EvalVal idv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
         const auto mid = static_cast<uint32_t>(idv.logic.ToU64().value_or(UINT32_MAX));
-        if (mid < sva_monitors.size() && sva_monitors[mid].last_event_match_time.has_value() &&
-            *sva_monitors[mid].last_event_match_time == now) {
-          matched_now = true;
+        if (mid < sva_monitors.size()) {
+          if (const auto mt = sva_monitors[mid].last_event_match_time;
+              mt.has_value() && *mt == now) {
+            matched_now = true;
+          }
         }
       }
       return EvalVal{.is_string = false, .logic = Logic4::FromU64(1, matched_now ? 1u : 0u, false)};

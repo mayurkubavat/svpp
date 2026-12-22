@@ -29,8 +29,8 @@ vpiHandle vpi_handle(PLI_INT32 type, vpiHandle refHandle) {
   if (ctx == nullptr || refHandle == nullptr) {
     return nullptr;
   }
-  const auto* obj = static_cast<const svpp::vpi::HandleObj*>(refHandle);
-  if (!obj->in_use) {
+  const svpp::vpi::HandleObj* obj = ctx->ResolveHandle(refHandle);
+  if (obj == nullptr) {
     return nullptr;
   }
   if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *obj)) {
@@ -200,6 +200,12 @@ vpiHandle vpi_handle(PLI_INT32 type, vpiHandle refHandle) {
       if (obj->index < ctx->design.scopes.size()) {
         const svpp::ir::SimScope& sc = ctx->design.scopes[obj->index];
         if ((type == vpiScope || type == vpiParent || type == vpiModule) && sc.parent.IsValid()) {
+          if (!svpp::vpi::IsScopeHierarchyVpiAllowed(ctx->design, sc.parent,
+                                                     /*include_self=*/false)) {
+            ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
+                             "vpi_handle parent denied by IEEE 1735 IP protection rights");
+            return nullptr;
+          }
           return ctx->scope_handles[static_cast<uint32_t>(sc.parent.Index())];
         }
       }
@@ -216,8 +222,8 @@ vpiHandle vpi_handle_by_index(vpiHandle object, PLI_INT32 indx) {
   if (ctx == nullptr || object == nullptr) {
     return nullptr;
   }
-  const auto* obj = static_cast<const svpp::vpi::HandleObj*>(object);
-  if (!obj->in_use) {
+  const svpp::vpi::HandleObj* obj = ctx->ResolveHandle(object);
+  if (obj == nullptr) {
     return nullptr;
   }
   if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *obj)) {
@@ -248,7 +254,7 @@ vpiHandle vpi_handle_by_index(vpiHandle object, PLI_INT32 indx) {
     h->index = obj->index;
     h->sub_index = *bit_off;
     h->user_index = indx;
-    return h;
+    return h->self_handle;
   }
 
   if (obj->kind == svpp::vpi::HandleKind::kStructMember &&
@@ -265,7 +271,7 @@ vpiHandle vpi_handle_by_index(vpiHandle object, PLI_INT32 indx) {
     h->index = obj->index;
     h->sub_index = fld.lsb_offset + static_cast<uint32_t>(indx);
     h->user_index = indx;
-    return h;
+    return h->self_handle;
   }
 
   if ((obj->kind == svpp::vpi::HandleKind::kArray ||
@@ -286,14 +292,14 @@ vpiHandle vpi_handle_by_index(vpiHandle object, PLI_INT32 indx) {
       h->sub_index = next_off;
       h->dim_depth = dim_idx + 1u;
       h->user_index = indx;
-      return h;
+      return h->self_handle;
     }
     svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kArrayWord);
     h->index = obj->index;
     h->sub_index = next_off;
     h->dim_depth = static_cast<uint32_t>(arr.dims.size());
     h->user_index = indx;
-    return h;
+    return h->self_handle;
   }
 
   return nullptr;
@@ -307,8 +313,8 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
   const std::string_view name_sv(name);
 
   if (scope != nullptr) {
-    const auto* sc_obj = static_cast<const svpp::vpi::HandleObj*>(scope);
-    if (!sc_obj->in_use) {
+    const svpp::vpi::HandleObj* sc_obj = ctx->ResolveHandle(scope);
+    if (sc_obj == nullptr) {
       return nullptr;
     }
     if (sc_obj->kind == svpp::vpi::HandleKind::kSignal &&
@@ -324,7 +330,7 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
           svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kStructMember);
           h->index = sc_obj->index;
           h->sub_index = fi;
-          return h;
+          return h->self_handle;
         }
       }
       return nullptr;
@@ -339,7 +345,7 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
       const auto& gs = ctx->gen_scopes[sc_obj->index];
       for (const auto& entry : gs.signals) {
         if (entry.local_name == name_sv) {
-          const auto* eo = static_cast<const svpp::vpi::HandleObj*>(entry.handle);
+          const svpp::vpi::HandleObj* eo = ctx->ResolveHandle(entry.handle);
           if (eo == nullptr || !svpp::vpi::IsHandleVpiAllowed(*ctx, *eo)) {
             ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                              "VPI access denied by IEEE 1735 IP protection rights");
@@ -350,7 +356,7 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
       }
       for (const auto& entry : gs.arrays) {
         if (entry.local_name == name_sv) {
-          const auto* eo = static_cast<const svpp::vpi::HandleObj*>(entry.handle);
+          const svpp::vpi::HandleObj* eo = ctx->ResolveHandle(entry.handle);
           if (eo == nullptr || !svpp::vpi::IsHandleVpiAllowed(*ctx, *eo)) {
             ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                              "VPI access denied by IEEE 1735 IP protection rights");
@@ -362,7 +368,7 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
       for (uint32_t aid : gs.child_gen_arrays) {
         if (ctx->gen_arrays[aid].name == name_sv) {
           vpiHandle ch = ctx->gen_array_handles[aid];
-          const auto* co = static_cast<const svpp::vpi::HandleObj*>(ch);
+          const svpp::vpi::HandleObj* co = ctx->ResolveHandle(ch);
           if (co == nullptr || !svpp::vpi::IsHandleVpiAllowed(*ctx, *co)) {
             ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                              "VPI access denied by IEEE 1735 IP protection rights");
@@ -377,18 +383,18 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
 
   std::string full_name(name_sv);
   if (scope != nullptr) {
-    const auto* sc_obj = static_cast<const svpp::vpi::HandleObj*>(scope);
-    if (sc_obj->kind == svpp::vpi::HandleKind::kScope &&
+    const svpp::vpi::HandleObj* sc_obj = ctx->ResolveHandle(scope);
+    if (sc_obj != nullptr && sc_obj->kind == svpp::vpi::HandleKind::kScope &&
         sc_obj->index < ctx->design.scopes.size()) {
       full_name = ctx->design.scopes[sc_obj->index].full_path + "." + full_name;
-    } else if (sc_obj->kind == svpp::vpi::HandleKind::kGenScope &&
+    } else if (sc_obj != nullptr && sc_obj->kind == svpp::vpi::HandleKind::kGenScope &&
                sc_obj->index < ctx->gen_scopes.size()) {
       full_name = ctx->gen_scopes[sc_obj->index].full_path + "." + full_name;
     }
   }
 
   if (const auto git = ctx->gen_by_path.find(full_name); git != ctx->gen_by_path.end()) {
-    const auto* gobj = static_cast<const svpp::vpi::HandleObj*>(git->second);
+    const svpp::vpi::HandleObj* gobj = ctx->ResolveHandle(git->second);
     if (gobj != nullptr && !svpp::vpi::IsHandleVpiAllowed(*ctx, *gobj)) {
       ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                        "VPI generate-scope access denied by IEEE 1735 IP protection rights");
@@ -397,26 +403,30 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
     return git->second;
   }
   if (const auto sid = ctx->design.FindSignal(full_name); sid.has_value()) {
-    if (!ctx->design.IsSignalVpiAllowed(*sid)) {
+    const vpiHandle sh = ctx->signal_handles[static_cast<uint32_t>(sid->Index())];
+    const svpp::vpi::HandleObj* sobj = ctx->ResolveHandle(sh);
+    if (sobj == nullptr || !svpp::vpi::IsHandleVpiAllowed(*ctx, *sobj)) {
       ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                        "VPI access denied by IEEE 1735 IP protection rights");
       return nullptr;
     }
-    return ctx->signal_handles[static_cast<uint32_t>(sid->Index())];
+    return sh;
   }
   if (const auto ait = ctx->design.array_by_path.find(full_name);
       ait != ctx->design.array_by_path.end()) {
-    if (!ctx->design.IsArrayVpiAllowed(ait->second)) {
+    const vpiHandle ah = ctx->array_handles[static_cast<uint32_t>(ait->second.Index())];
+    const svpp::vpi::HandleObj* aobj = ctx->ResolveHandle(ah);
+    if (aobj == nullptr || !svpp::vpi::IsHandleVpiAllowed(*ctx, *aobj)) {
       ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                        "VPI access denied by IEEE 1735 IP protection rights");
       return nullptr;
     }
-    return ctx->array_handles[static_cast<uint32_t>(ait->second.Index())];
+    return ah;
   }
   if (const auto scit = ctx->design.scope_by_path.find(full_name);
       scit != ctx->design.scope_by_path.end()) {
-    const svpp::ir::SimScope& target_sc = ctx->design.scopes[scit->second.Index()];
-    if (target_sc.parent.IsValid() && !ctx->design.IsScopeVpiAllowed(target_sc.parent)) {
+    if (!svpp::vpi::IsScopeHierarchyVpiAllowed(ctx->design, scit->second,
+                                               /*include_self=*/false)) {
       ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                        "VPI internal sub-scope access denied by IEEE 1735 IP protection rights");
       return nullptr;
@@ -424,7 +434,7 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
     return ctx->scope_handles[static_cast<uint32_t>(scit->second.Index())];
   }
   if (const auto pit = ctx->param_by_path.find(full_name); pit != ctx->param_by_path.end()) {
-    const auto* pobj = static_cast<const svpp::vpi::HandleObj*>(pit->second);
+    const svpp::vpi::HandleObj* pobj = ctx->ResolveHandle(pit->second);
     if (pobj != nullptr && !svpp::vpi::IsHandleVpiAllowed(*ctx, *pobj)) {
       ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                        "VPI parameter access denied by IEEE 1735 IP protection rights");
@@ -438,7 +448,9 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
     const std::string parent_path = full_name.substr(0u, dot);
     const std::string_view fld_name(full_name.data() + dot + 1u, full_name.size() - dot - 1u);
     if (const auto sid = ctx->design.FindSignal(parent_path); sid.has_value()) {
-      if (!ctx->design.IsSignalVpiAllowed(*sid)) {
+      const vpiHandle sh = ctx->signal_handles[static_cast<uint32_t>(sid->Index())];
+      const svpp::vpi::HandleObj* sobj = ctx->ResolveHandle(sh);
+      if (sobj == nullptr || !svpp::vpi::IsHandleVpiAllowed(*ctx, *sobj)) {
         ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                          "VPI struct field access denied by IEEE 1735 IP protection rights");
         return nullptr;
@@ -450,7 +462,7 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
           svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kStructMember);
           h->index = sidx;
           h->sub_index = fi;
-          return h;
+          return h->self_handle;
         }
       }
     }
@@ -471,19 +483,21 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
       }
     }
   } else if (refHandle != nullptr) {
-    const auto* ref = static_cast<const svpp::vpi::HandleObj*>(refHandle);
-    if (!ref->in_use) {
+    const svpp::vpi::HandleObj* ref = ctx->ResolveHandle(refHandle);
+    if (ref == nullptr) {
       return nullptr;
     }
-    if (ref->kind != svpp::vpi::HandleKind::kScope && !svpp::vpi::IsHandleVpiAllowed(*ctx, *ref)) {
+    if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *ref)) {
       ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                        "vpi_iterate denied by IEEE 1735 IP protection rights");
       return nullptr;
     }
     if (ref->kind == svpp::vpi::HandleKind::kScope && ref->index < ctx->design.scopes.size()) {
       const svpp::ir::SimScope& sc = ctx->design.scopes[ref->index];
+      const bool scope_vpi_allowed =
+          svpp::vpi::IsScopeHierarchyVpiAllowed(ctx->design, sc.id, /*include_self=*/true);
       if (type == vpiModule || type == vpiInternalScope || type == vpiInstance) {
-        if (ctx->design.IsScopeVpiAllowed(sc.id)) {
+        if (scope_vpi_allowed) {
           for (svpp::ScopeId cid : sc.children) {
             items.push_back(ctx->scope_handles[static_cast<uint32_t>(cid.Index())]);
           }
@@ -494,7 +508,7 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
           }
         }
       } else if (type == vpiGenScopeArray) {
-        if (ctx->design.IsScopeVpiAllowed(sc.id)) {
+        if (scope_vpi_allowed) {
           for (uint32_t aid : ctx->scope_gen_arrays[ref->index]) {
             items.push_back(ctx->gen_array_handles[aid]);
           }
@@ -523,7 +537,7 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
           }
         }
       } else if (type == vpiParameter) {
-        if (ctx->design.IsScopeVpiAllowed(sc.id) && ref->index < ctx->scope_param_handles.size()) {
+        if (scope_vpi_allowed && ref->index < ctx->scope_param_handles.size()) {
           for (vpiHandle ph : ctx->scope_param_handles[ref->index]) {
             items.push_back(ph);
           }
@@ -553,24 +567,24 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
         }
       } else if (type == vpiReg || type == vpiVariables) {
         for (const auto& entry : gs.signals) {
-          const auto* so = static_cast<const svpp::vpi::HandleObj*>(entry.handle);
+          const svpp::vpi::HandleObj* so = ctx->ResolveHandle(entry.handle);
           if (so != nullptr && ctx->design.signals[so->index].net_kind == svpp::NetKind::kVar &&
-              ctx->design.IsSignalVpiAllowed(svpp::SignalId(so->index))) {
+              svpp::vpi::IsHandleVpiAllowed(*ctx, *so)) {
             items.push_back(entry.handle);
           }
         }
       } else if (type == vpiNet) {
         for (const auto& entry : gs.signals) {
-          const auto* so = static_cast<const svpp::vpi::HandleObj*>(entry.handle);
+          const svpp::vpi::HandleObj* so = ctx->ResolveHandle(entry.handle);
           if (so != nullptr && ctx->design.signals[so->index].net_kind != svpp::NetKind::kVar &&
-              ctx->design.IsSignalVpiAllowed(svpp::SignalId(so->index))) {
+              svpp::vpi::IsHandleVpiAllowed(*ctx, *so)) {
             items.push_back(entry.handle);
           }
         }
       } else if (type == vpiRegArray || type == vpiNetArray || type == vpiMemory) {
         for (const auto& entry : gs.arrays) {
-          const auto* ao = static_cast<const svpp::vpi::HandleObj*>(entry.handle);
-          if (ao != nullptr && ctx->design.IsArrayVpiAllowed(svpp::ArrayId(ao->index))) {
+          const svpp::vpi::HandleObj* ao = ctx->ResolveHandle(entry.handle);
+          if (ao != nullptr && svpp::vpi::IsHandleVpiAllowed(*ctx, *ao)) {
             items.push_back(entry.handle);
           }
         }
@@ -583,7 +597,7 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
           svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kStructMember);
           h->index = ref->index;
           h->sub_index = fi;
-          items.push_back(h);
+          items.push_back(h->self_handle);
         }
       }
     }
@@ -594,7 +608,7 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
   svpp::vpi::HandleObj* iter = ctx->AllocTransient(svpp::vpi::HandleKind::kIterator);
   iter->iter_items = std::move(items);
   iter->iter_pos = 0;
-  return iter;
+  return iter->self_handle;
 }
 
 vpiHandle vpi_scan(vpiHandle iterator) {
@@ -602,8 +616,8 @@ vpiHandle vpi_scan(vpiHandle iterator) {
   if (ctx == nullptr || iterator == nullptr) {
     return nullptr;
   }
-  auto* obj = static_cast<svpp::vpi::HandleObj*>(iterator);
-  if (!obj->in_use || obj->kind != svpp::vpi::HandleKind::kIterator) {
+  svpp::vpi::HandleObj* obj = ctx->ResolveHandle(iterator);
+  if (obj == nullptr || obj->kind != svpp::vpi::HandleKind::kIterator) {
     return nullptr;
   }
   if (obj->iter_pos >= obj->iter_items.size()) {

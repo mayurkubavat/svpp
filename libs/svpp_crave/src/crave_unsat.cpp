@@ -214,9 +214,9 @@ void CollectItemVarNames(const ir::ConstraintItem& item,
 
 /// @brief Returns `true` if `item` (or any nested sub-item) emits at least one hard constraint.
 /// Excludes `soft`, `disable soft`, and `solve before` directives.
-[[nodiscard]] bool ItemHasAnyHard(const ir::ConstraintItem& item) noexcept {
+[[nodiscard]] bool ItemHasAnyHard(const ir::ConstraintItem& item) {
   return std::visit(
-      [](const auto& node) noexcept -> bool {
+      [](const auto& node) -> bool {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
           return !node.is_soft && !node.is_disable_soft;

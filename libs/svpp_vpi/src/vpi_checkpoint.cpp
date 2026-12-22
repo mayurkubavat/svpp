@@ -23,7 +23,7 @@ constexpr uint32_t kVpiCkptMagic = 0x56504931u;  // "VPI1"
 
 }  // namespace
 
-Result<std::vector<uint8_t>> VpiSession::Impl::SerializeMetadata() const noexcept {
+Result<std::vector<uint8_t>> VpiSession::Impl::SerializeMetadata() const {
   std::vector<uint8_t> out;
   auto push_u32 = [&](uint32_t v) {
     for (size_t i = 0; i < 4u; ++i) {
@@ -77,58 +77,75 @@ Result<std::vector<uint8_t>> VpiSession::Impl::SerializeMetadata() const noexcep
 }
 
 Status VpiSession::Impl::RestoreMetadata(std::span<const uint8_t> data,
-                                         uint64_t /*restored_time*/) noexcept {
-  size_t pos = 0;
-  auto read_u32 = [&](uint32_t& out) -> bool {
-    if (pos + 4u > data.size()) {
-      return false;
-    }
-    out = 0;
-    for (size_t i = 0; i < 4u; ++i) {
-      out |= static_cast<uint32_t>(data[pos++]) << (i * 8u);
-    }
-    return true;
-  };
-  auto read_u64 = [&](uint64_t& out) -> bool {
-    if (pos + 8u > data.size()) {
-      return false;
-    }
-    out = 0;
-    for (size_t i = 0; i < 8u; ++i) {
-      out |= static_cast<uint64_t>(data[pos++]) << (i * 8u);
-    }
-    return true;
-  };
-  auto read_str = [&](std::string& out) -> bool {
-    uint32_t len = 0;
-    if (!read_u32(len) || pos + len > data.size()) {
-      return false;
-    }
-    out.assign(reinterpret_cast<const char*>(data.data() + pos), len);
-    pos += len;
-    return true;
-  };
+                                         uint64_t /*restored_time*/) {
+  if (!data.empty()) {
+    size_t pos = 0;
+    auto read_u32 = [&](uint32_t& out) -> bool {
+      if (pos + 4u > data.size()) {
+        return false;
+      }
+      out = 0;
+      for (size_t i = 0; i < 4u; ++i) {
+        out |= static_cast<uint32_t>(data[pos++]) << (i * 8u);
+      }
+      return true;
+    };
+    auto read_u64 = [&](uint64_t& out) -> bool {
+      if (pos + 8u > data.size()) {
+        return false;
+      }
+      out = 0;
+      for (size_t i = 0; i < 8u; ++i) {
+        out |= static_cast<uint64_t>(data[pos++]) << (i * 8u);
+      }
+      return true;
+    };
+    auto read_str = [&](std::string& out) -> bool {
+      uint32_t len = 0;
+      if (!read_u32(len) || len > data.size() - pos) {
+        return false;
+      }
+      out.assign(reinterpret_cast<const char*>(data.data() + pos), len);
+      pos += len;
+      return true;
+    };
 
-  uint32_t magic = 0;
-  std::string saved_prod;
-  std::string saved_ver;
-  uint64_t saved_handles = 0;
-  uint64_t saved_cbs = 0;
-  uint32_t nentries = 0;
-  if (!read_u32(magic) || magic != kVpiCkptMagic || !read_str(saved_prod) || !read_str(saved_ver) ||
-      !read_u64(saved_handles) || !read_u64(saved_cbs) || !read_u32(nentries)) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "invalid VPI checkpoint metadata"));
+    uint32_t magic = 0;
+    std::string saved_prod;
+    std::string saved_ver;
+    uint64_t saved_handles = 0;
+    uint64_t saved_cbs = 0;
+    uint32_t nentries = 0;
+    if (!read_u32(magic) || magic != kVpiCkptMagic || !read_str(saved_prod) ||
+        !read_str(saved_ver) || !read_u64(saved_handles) || !read_u64(saved_cbs) ||
+        !read_u32(nentries) || nentries > (data.size() - pos) / 24u) {
+      return std::unexpected(Error::Make(ErrorCode::kIo, "invalid VPI checkpoint metadata"));
+    }
+    for (uint32_t i = 0; i < nentries; ++i) {
+      uint32_t reason = 0;
+      uint32_t vfmt = 0;
+      uint32_t wkind = 0;
+      uint32_t wpri = 0;
+      uint32_t wsec = 0;
+      std::string tpath;
+      if (!read_u32(reason) || !read_u32(vfmt) || !read_u32(wkind) || !read_u32(wpri) ||
+          !read_u32(wsec) || !read_str(tpath)) {
+        return std::unexpected(Error::Make(ErrorCode::kIo, "truncated VPI callback metadata"));
+      }
+    }
   }
-  for (uint32_t i = 0; i < nentries; ++i) {
-    uint32_t reason = 0;
-    uint32_t vfmt = 0;
-    uint32_t wkind = 0;
-    uint32_t wpri = 0;
-    uint32_t wsec = 0;
-    std::string tpath;
-    if (!read_u32(reason) || !read_u32(vfmt) || !read_u32(wkind) || !read_u32(wpri) ||
-        !read_u32(wsec) || !read_str(tpath)) {
-      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated VPI callback metadata"));
+
+  // `LoadCheckpoint()` cleared all pending kernel time-wheel and synch callbacks, so deactivate
+  // any orphaned timed/synch VPI callback slots and reset inertial write generations.
+  inertial_gen.clear();
+  for (uint32_t idx = 0; idx < static_cast<uint32_t>(callbacks.size()); ++idx) {
+    if (!callbacks[idx].active) {
+      continue;
+    }
+    const PLI_INT32 r = callbacks[idx].reason;
+    if (r == cbAfterDelay || r == cbAtStartOfSimTime || r == cbNBASynch || r == cbReadWriteSynch ||
+        r == cbReadOnlySynch || r == cbAtEndOfSimTime || r == cbNextSimTime) {
+      DeactivateCallback(idx, /*recycle_handle=*/true);
     }
   }
 

@@ -443,8 +443,16 @@ Status Kernel::ExternalForce(SignalId sig, const Logic4& val) {
   return impl_->ApplyForce(design_, state_, sig, val, ProcessId::Invalid());
 }
 
+Status Kernel::ExternalForceSlice(SignalId sig, uint32_t lsb, uint32_t width, const Logic4& val) {
+  return impl_->ApplyForceSlice(design_, state_, sig, lsb, width, val, ProcessId::Invalid());
+}
+
 Status Kernel::ExternalRelease(SignalId sig) {
   return impl_->ApplyRelease(design_, state_, sig, ProcessId::Invalid());
+}
+
+Status Kernel::ExternalReleaseSlice(SignalId sig, uint32_t lsb, uint32_t width) {
+  return impl_->ApplyReleaseSlice(design_, state_, sig, lsb, width, ProcessId::Invalid());
 }
 
 Status Kernel::ExternalWriteArrayElem(ArrayId arr, uint32_t linear_idx, const Logic4& val) {

@@ -360,11 +360,16 @@ struct RawCheckpointFile {
   std::vector<uint8_t> payload;
 };
 
+[[nodiscard]] inline bool IsValidEdgeByte(uint8_t e) noexcept {
+  return e <= static_cast<uint8_t>(ir::IrEdge::kEdge);
+}
+
 [[nodiscard]] uint64_t ComputeDesignFingerprint(const ir::SimDesign& design) noexcept;
 [[nodiscard]] Result<RawCheckpointFile> ReadAndVerifyCheckpointFile(
     const std::filesystem::path& path);
 
 void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap);
-[[nodiscard]] Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap);
+[[nodiscard]] Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs,
+                                        size_t nclasses);
 
 }  // namespace svpp::sim::ckpt_detail

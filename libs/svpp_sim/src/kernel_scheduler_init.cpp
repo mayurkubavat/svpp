@@ -180,7 +180,15 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   impl_->SeedTopLevelProcessRngs();
 }
 
-Kernel::~Kernel() = default;
+Kernel::~Kernel() {
+  if (impl_ != nullptr) {
+    impl_->AbortAllDpiFibers();
+  }
+  if (dpi_ != nullptr) {
+    dpi_->OnKernelDestroyed();
+    dpi_ = nullptr;
+  }
+}
 
 const DesignLayoutCertificate& Kernel::LayoutCertificate() const noexcept {
   return impl_->layout_cert;

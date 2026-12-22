@@ -74,6 +74,10 @@ VpiSession::Impl::Impl(const ir::SimDesign& d, sim::Kernel& k) : design(d), kern
 }
 
 VpiSession::Impl::~Impl() {
+  if (alive_token != nullptr) {
+    *alive_token = false;
+    alive_token.reset();
+  }
   if (kernel.GetUvmHdlHook() == this) {
     kernel.SetUvmHdlHook(nullptr);
   }
@@ -89,14 +93,62 @@ VpiSession::Impl::~Impl() {
   }
 }
 
+vpiHandle VpiSession::Impl::EncodeStaticHandle(uint32_t slot) noexcept {
+  // Bit 0 == 0 marks a static structural handle; 1-based slot ensures non-null encoding.
+  const uintptr_t bits = (static_cast<uintptr_t>(slot) + 1u) << 1u;
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  return reinterpret_cast<vpiHandle>(bits);
+}
+
+vpiHandle VpiSession::Impl::EncodeTransientHandle(uint32_t slot, uint32_t gen) noexcept {
+  // Bit 0 == 1 marks a transient handle: bits [1..32] = slot, bits [33..63] = 31-bit ABA gen.
+  static_assert(sizeof(uintptr_t) >= 8u, "64-bit uintptr_t required for tagged VPI ABA handles");
+  const uintptr_t bits = uintptr_t{1u} | (static_cast<uintptr_t>(slot) << 1u) |
+                         (static_cast<uintptr_t>(gen & 0x7FFF'FFFFu) << 33u);
+  // NOLINTNEXTLINE(performance-no-int-to-ptr)
+  return reinterpret_cast<vpiHandle>(bits);
+}
+
+HandleObj* VpiSession::Impl::ResolveHandle(vpiHandle raw) noexcept {
+  if (raw == nullptr) {
+    return nullptr;
+  }
+  const auto bits = reinterpret_cast<uintptr_t>(raw);
+  if ((bits & uintptr_t{1u}) == 0u) {
+    const uintptr_t idx1 = bits >> 1u;
+    if (idx1 == 0u || (idx1 - 1u) >= static_handles.size()) {
+      return nullptr;
+    }
+    HandleObj& obj = static_handles[static_cast<size_t>(idx1 - 1u)];
+    return obj.in_use ? &obj : nullptr;
+  }
+  const auto slot = static_cast<uint32_t>((bits >> 1u) & 0xFFFF'FFFFu);
+  const auto gen = static_cast<uint32_t>((bits >> 33u) & 0x7FFF'FFFFu);
+  if (slot >= transient_pool.size() || gen == 0u) {
+    return nullptr;
+  }
+  HandleObj& obj = transient_pool[slot];
+  if (!obj.in_use || obj.generation != gen) {
+    return nullptr;
+  }
+  return &obj;
+}
+
+const HandleObj* VpiSession::Impl::ResolveHandle(vpiHandle raw) const noexcept {
+  return const_cast<VpiSession::Impl*>(this)->ResolveHandle(raw);
+}
+
 vpiHandle VpiSession::Impl::AllocStatic(HandleKind kind, uint32_t index, uint32_t sub_index) {
+  const auto slot = static_cast<uint32_t>(static_handles.size());
   HandleObj& obj = static_handles.emplace_back();
   obj.kind = kind;
   obj.index = index;
   obj.sub_index = sub_index;
+  obj.pool_slot = slot;
+  obj.self_handle = EncodeStaticHandle(slot);
   obj.is_static = true;
   obj.in_use = true;
-  return &obj;
+  return obj.self_handle;
 }
 
 HandleObj* VpiSession::Impl::AllocTransient(HandleKind kind) {
@@ -105,11 +157,12 @@ HandleObj* VpiSession::Impl::AllocTransient(HandleKind kind) {
     slot = free_transient_slots.back();
     free_transient_slots.pop_back();
     HandleObj& obj = transient_pool[slot];
-    const uint32_t next_gen = obj.generation + 1u;
+    const uint32_t next_gen = (obj.generation >= 0x7FFF'FFFFu) ? 1u : (obj.generation + 1u);
     obj = HandleObj{};
     obj.kind = kind;
     obj.pool_slot = slot;
     obj.generation = next_gen;
+    obj.self_handle = EncodeTransientHandle(slot, next_gen);
     obj.is_static = false;
     obj.in_use = true;
     ++active_transient_handles;
@@ -120,6 +173,7 @@ HandleObj* VpiSession::Impl::AllocTransient(HandleKind kind) {
   obj.kind = kind;
   obj.pool_slot = slot;
   obj.generation = 1u;
+  obj.self_handle = EncodeTransientHandle(slot, 1u);
   obj.is_static = false;
   obj.in_use = true;
   ++active_transient_handles;
@@ -127,11 +181,8 @@ HandleObj* VpiSession::Impl::AllocTransient(HandleKind kind) {
 }
 
 void VpiSession::Impl::FreeTransient(vpiHandle raw) {
-  if (raw == nullptr) {
-    return;
-  }
-  auto* obj = static_cast<HandleObj*>(raw);
-  if (obj->is_static || !obj->in_use) {
+  HandleObj* obj = ResolveHandle(raw);
+  if (obj == nullptr || obj->is_static || !obj->in_use) {
     return;
   }
   if (dispatch_depth > 0u) {
@@ -253,13 +304,14 @@ s_vpi_vecval_vpi* VpiSession::Impl::AllocVecBuf(std::vector<s_vpi_vecval_vpi> ve
   auto& slot = vec_ring[vec_ring_pos];
   vec_ring_pos = (vec_ring_pos + 1u) % kVecRingSize;
   slot = std::move(vec);
+  last_vec_word_count = slot.size();
   return slot.data();
 }
 
 vpiHandle VpiSession::Impl::MakeConstIntHandle(int32_t val) {
   HandleObj* h = AllocTransient(HandleKind::kConstInt);
   h->const_int = val;
-  return h;
+  return h->self_handle;
 }
 
 void VpiSession::Impl::RecordError(PLI_INT32 level, std::string code, std::string msg) {
@@ -291,6 +343,14 @@ void VpiSession::Impl::FireOneCallback(uint32_t idx, uint32_t expected_gen,
   const PLI_INT32 reason = slot.reason;
   auto* rtn = slot.rtn;
   vpiHandle obj = slot.obj;
+  if (obj != nullptr && ResolveHandle(obj) == nullptr) {
+    // Target transient handle was freed after registration; never expose a dead/recycled handle.
+    if (slot.watch_kind == HandleKind::kSignal && signal_handles.contains(slot.watch_primary)) {
+      obj = signal_handles[slot.watch_primary];
+    } else {
+      obj = nullptr;
+    }
+  }
   PLI_BYTE8* udata = slot.user_data;
   const PLI_INT32 fmt_req = slot.value_format;
   const bool is_real_obj =
@@ -356,20 +416,81 @@ void VpiSession::Impl::FireReason(PLI_INT32 reason) {
   }
 }
 
-void VpiSession::Impl::FireSignalReason(PLI_INT32 reason, vpiHandle target,
-                                        const Logic4* val_override) {
-  std::vector<std::pair<uint32_t, uint32_t>> snapshot;
+void VpiSession::Impl::FireSignalReason(PLI_INT32 reason, const HandleObj& target_obj,
+                                        const Logic4* full_sig_val, const Logic4* target_val) {
+  struct PendingFire {
+    uint32_t cb_idx = 0;
+    uint32_t gen = 0;
+    std::optional<Logic4> val;
+  };
+  std::vector<PendingFire> snapshot;
   snapshot.reserve(force_release_cbs.size());
   for (uint32_t cb_idx : force_release_cbs) {
-    if (cb_idx < callbacks.size() && callbacks[cb_idx].active &&
-        callbacks[cb_idx].reason == reason &&
-        (callbacks[cb_idx].obj == nullptr || callbacks[cb_idx].obj == target) &&
-        callbacks[cb_idx].rtn != nullptr) {
-      snapshot.emplace_back(cb_idx, callbacks[cb_idx].generation);
+    if (cb_idx >= callbacks.size()) {
+      continue;
+    }
+    const RegisteredCb& cb = callbacks[cb_idx];
+    if (!cb.active || cb.reason != reason || cb.rtn == nullptr) {
+      continue;
+    }
+    if (!cb.has_watch_obj) {
+      snapshot.push_back(PendingFire{
+          .cb_idx = cb_idx,
+          .gen = cb.generation,
+          .val =
+              target_val != nullptr
+                  ? std::optional<Logic4>(*target_val)
+                  : (full_sig_val != nullptr ? std::optional<Logic4>(*full_sig_val) : std::nullopt),
+      });
+      continue;
+    }
+    // Exact semantic match (independent of transient handle pointer identity).
+    if (cb.watch_kind == target_obj.kind && cb.watch_primary == target_obj.index &&
+        (cb.watch_kind == HandleKind::kSignal || cb.watch_secondary == target_obj.sub_index)) {
+      snapshot.push_back(PendingFire{
+          .cb_idx = cb_idx,
+          .gen = cb.generation,
+          .val = target_val != nullptr ? std::optional<Logic4>(*target_val) : std::nullopt,
+      });
+      continue;
+    }
+    // Parent signal `cbForce`/`cbRelease` fires when a bit-select or struct member is
+    // forced/released.
+    if (cb.watch_kind == HandleKind::kSignal &&
+        (target_obj.kind == HandleKind::kBitSelect ||
+         target_obj.kind == HandleKind::kStructMember) &&
+        cb.watch_primary == target_obj.index) {
+      snapshot.push_back(PendingFire{
+          .cb_idx = cb_idx,
+          .gen = cb.generation,
+          .val = full_sig_val != nullptr ? std::optional<Logic4>(*full_sig_val) : std::nullopt,
+      });
+      continue;
+    }
+    // Child bit-select or struct-member watcher fires when the whole parent signal is
+    // forced/released.
+    if (target_obj.kind == HandleKind::kSignal && cb.watch_primary == target_obj.index &&
+        full_sig_val != nullptr) {
+      if (cb.watch_kind == HandleKind::kBitSelect) {
+        Logic4 bit_lv = Logic4::Zero(1u, false);
+        bit_lv.SetBit(0u, full_sig_val->Bit(cb.watch_secondary));
+        snapshot.push_back(PendingFire{.cb_idx = cb_idx, .gen = cb.generation, .val = bit_lv});
+      } else if (cb.watch_kind == HandleKind::kStructMember &&
+                 cb.watch_primary < design.signals.size()) {
+        const auto& fields = design.signals[cb.watch_primary].struct_fields;
+        if (cb.watch_secondary < fields.size()) {
+          const ir::StructFieldInfo& fld = fields[cb.watch_secondary];
+          snapshot.push_back(PendingFire{
+              .cb_idx = cb_idx,
+              .gen = cb.generation,
+              .val = ExtractBitSlice(*full_sig_val, fld.lsb_offset, fld.width, fld.is_signed),
+          });
+        }
+      }
     }
   }
-  for (const auto& [cb_idx, gen] : snapshot) {
-    FireOneCallback(cb_idx, gen, val_override);
+  for (const PendingFire& pf : snapshot) {
+    FireOneCallback(pf.cb_idx, pf.gen, pf.val.has_value() ? &(*pf.val) : nullptr);
   }
 }
 

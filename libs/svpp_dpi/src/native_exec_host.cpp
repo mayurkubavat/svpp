@@ -98,7 +98,7 @@ std::optional<std::filesystem::path> FindExecutableInPath(std::string_view name)
     const std::string_view dir =
         (pos == std::string_view::npos) ? remaining : remaining.substr(0, pos);
     if (!dir.empty()) {
-      const std::filesystem::path cand = std::filesystem::path(dir) / std::string(name);
+      std::filesystem::path cand = std::filesystem::path(dir) / std::string(name);
       if (std::filesystem::is_regular_file(cand, ec)) {
         return cand;
       }

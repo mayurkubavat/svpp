@@ -115,7 +115,24 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint flags"));
   }
 
-  // 1. Restore signals (driven + force planes).
+  // Decode the entire checkpoint into staged temporaries and validate all IDs / variants before
+  // mutating live kernel state (atomic commit on success, zero partial corruption on error).
+  Impl::StagedCheckpoint staged;
+  staged.state = state_;
+  staged.hvl_heap.SetMemoryCapBytes(impl_->hvl_heap.MemoryCapBytes());
+
+  auto valid_sig = [this](SignalId s) noexcept -> bool {
+    return s.IsValid() && s.Index() < design_.signals.size();
+  };
+  auto valid_opt_sig = [this](SignalId s) noexcept -> bool {
+    return !s.IsValid() || s.Index() < design_.signals.size();
+  };
+  auto valid_arr_elem = [this](ArrayId a, uint32_t lin) noexcept -> bool {
+    return a.IsValid() && a.Index() < design_.arrays.size() &&
+           lin < design_.arrays[a.Index()].total_elems;
+  };
+
+  // 1. Decode signals (driven + force planes).
   for (size_t i = 0; i < design_.signals.size(); ++i) {
     const SignalId sid(static_cast<uint32_t>(i));
     Logic4 driven;
@@ -123,24 +140,24 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
     if (!r.Logic(driven) || !r.Bool(forced)) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint signal state"));
     }
-    const auto rel_st = state_.Release(sid);
+    const auto rel_st = staged.state.Release(sid);
     (void)rel_st;
-    SVPP_RETURN_IF_ERROR(state_.Deposit(sid, driven));
+    SVPP_RETURN_IF_ERROR(staged.state.Deposit(sid, driven));
     if (forced) {
       Logic4 fval;
       if (!r.Logic(fval)) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint force value"));
       }
-      SVPP_RETURN_IF_ERROR(state_.Force(sid, fval));
+      SVPP_RETURN_IF_ERROR(staged.state.Force(sid, fval));
     }
   }
   uint32_t nstr = 0;
   if (!r.U32(nstr) || nstr != design_.signals.size() || !r.NeedElements(nstr, 4u)) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "invalid checkpoint string signals"));
   }
-  impl_->string_signals.resize(nstr);
+  staged.string_signals.resize(nstr);
   for (uint32_t i = 0; i < nstr; ++i) {
-    if (!r.Str(impl_->string_signals[i])) {
+    if (!r.Str(staged.string_signals[i])) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint string signal"));
     }
   }
@@ -148,17 +165,16 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   if (!r.U32(nlpool) || !r.NeedElements(nlpool, 12u)) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint string pool"));
   }
-  impl_->local_string_pool.clear();
   for (uint32_t i = 0; i < nlpool; ++i) {
     uint64_t lid = 0;
     std::string ls;
     if (!r.U64(lid) || !r.Str(ls)) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint string pool entry"));
     }
-    impl_->local_string_pool.emplace(lid, std::move(ls));
+    staged.local_string_pool.emplace(lid, std::move(ls));
   }
 
-  // 2. Restore memory arrays.
+  // 2. Decode memory arrays.
   for (size_t ai = 0; ai < design_.arrays.size(); ++ai) {
     uint32_t ne = 0;
     if (!r.U32(ne) || ne != design_.arrays[ai].total_elems || !r.NeedElements(ne, 9u)) {
@@ -170,38 +186,47 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
       if (!r.Logic(v)) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint array element"));
       }
-      SVPP_RETURN_IF_ERROR(state_.WriteArrayElem(aid, e, v));
+      SVPP_RETURN_IF_ERROR(staged.state.WriteArrayElem(aid, e, v));
     }
   }
 
-  // 3. Restore multi-driver net slots.
+  // 3. Decode multi-driver net slots.
   uint32_t nnets = 0;
   if (!r.U32(nnets) || nnets != design_.nets.size() || !r.NeedElements(nnets, 4u)) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "checkpoint net count mismatch"));
   }
-  impl_->net_drivers.resize(nnets);
+  staged.net_drivers.resize(nnets);
   for (uint32_t ni = 0; ni < nnets; ++ni) {
     uint32_t ndrv = 0;
     if (!r.U32(ndrv) || ndrv != design_.nets[ni].drivers.size() || !r.NeedElements(ndrv, 9u)) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "checkpoint net driver count mismatch"));
     }
-    impl_->net_drivers[ni].resize(ndrv);
+    staged.net_drivers[ni].resize(ndrv);
     for (uint32_t di = 0; di < ndrv; ++di) {
-      if (!r.Logic(impl_->net_drivers[ni][di])) {
+      if (!r.Logic(staged.net_drivers[ni][di])) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint net driver"));
       }
     }
   }
 
-  // 4. Restore process runtimes & ExecFrame stacks.
+  // 4. Decode process runtimes & ExecFrame stacks with strict semantic validation.
   uint32_t nprocs = 0;
   if (!r.U32(nprocs) || nprocs < design_.processes.size() || !r.NeedElements(nprocs, 24u)) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "invalid checkpoint process count"));
   }
-  impl_->procs.clear();
-  impl_->procs.resize(nprocs);
+  auto valid_proc = [nprocs](ProcessId p) noexcept -> bool {
+    return p.IsValid() && p.Index() < nprocs;
+  };
+  auto valid_opt_proc = [nprocs](ProcessId p) noexcept -> bool {
+    return !p.IsValid() || p.Index() < nprocs;
+  };
+
+  staged.procs.resize(nprocs);
   for (uint32_t pi = 0; pi < nprocs; ++pi) {
-    Impl::ProcRuntime& pr = impl_->procs[pi];
+    Impl::ProcRuntime& pr = staged.procs[pi];
+    if (pi < design_.processes.size()) {
+      pr.owner_scope = design_.processes[pi].scope;
+    }
     uint32_t n_aw = 0;
     uint32_t n_loc = 0;
     uint32_t n_fr = 0;
@@ -212,10 +237,18 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
         !r.U32(n_aw) || !r.NeedElements(n_aw, 4u)) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint process metadata"));
     }
+    if (!valid_opt_proc(pr.parent_proc)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "invalid parent_proc ProcessId in checkpoint"));
+    }
     pr.await_waiters.resize(n_aw);
     for (uint32_t k = 0; k < n_aw; ++k) {
       if (!r.U32(pr.await_waiters[k].raw)) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint await waiter"));
+      }
+      if (!valid_proc(pr.await_waiters[k])) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "invalid ProcessId in checkpoint await_waiters"));
       }
     }
     if (!r.U32(n_loc) || !r.NeedElements(n_loc, 9u)) {
@@ -244,6 +277,10 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
           !r.NeedElements(n_sl, 9u)) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint ExecFrame"));
       }
+      if (kind_u8 > static_cast<uint8_t>(Impl::ExecFrame::Kind::kCycleDelay)) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "invalid or non-restorable ExecFrame kind in checkpoint"));
+      }
       if (stmt_id >= stbl.id_to_stmt.size() || lval_id >= stbl.id_to_lvals.size()) {
         return std::unexpected(
             Error::Make(ErrorCode::kIo, "invalid statement index in checkpoint ExecFrame"));
@@ -252,6 +289,41 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
       fr.stmt = stbl.id_to_stmt[stmt_id];
       fr.index = static_cast<size_t>(idx_u64);
       fr.out_lvals = stbl.id_to_lvals[lval_id];
+
+      // Validate that `fr.stmt` and `fr.subprogram_id` satisfy the exact variant required by kind.
+      bool frame_ok = true;
+      switch (fr.kind) {
+        case Impl::ExecFrame::Kind::kBlock:
+          frame_ok = fr.stmt != nullptr && std::holds_alternative<ir::BlockIrStmt>(fr.stmt->node);
+          break;
+        case Impl::ExecFrame::Kind::kFor:
+          frame_ok = fr.stmt != nullptr && std::holds_alternative<ir::ForIrStmt>(fr.stmt->node);
+          break;
+        case Impl::ExecFrame::Kind::kWhile:
+          frame_ok = fr.stmt != nullptr && std::holds_alternative<ir::WhileIrStmt>(fr.stmt->node);
+          break;
+        case Impl::ExecFrame::Kind::kRepeat:
+          frame_ok = fr.stmt != nullptr && std::holds_alternative<ir::RepeatIrStmt>(fr.stmt->node);
+          break;
+        case Impl::ExecFrame::Kind::kForever:
+          frame_ok = fr.stmt != nullptr && std::holds_alternative<ir::ForeverIrStmt>(fr.stmt->node);
+          break;
+        case Impl::ExecFrame::Kind::kTaskCall:
+          frame_ok = fr.subprogram_id < design_.subprograms.size();
+          break;
+        case Impl::ExecFrame::Kind::kStmt:
+        case Impl::ExecFrame::Kind::kAlwaysLoop:
+        case Impl::ExecFrame::Kind::kCycleDelay:
+          break;
+        case Impl::ExecFrame::Kind::kDpiTaskResume:
+          frame_ok = false;
+          break;
+      }
+      if (!frame_ok) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo, "mismatched ExecFrame variant or subprogram_id in checkpoint"));
+      }
+
       fr.saved_locals.resize(n_sl);
       for (uint32_t k = 0; k < n_sl; ++k) {
         if (!r.Logic(fr.saved_locals[k])) {
@@ -261,17 +333,15 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
       if (!r.U32(fr.saved_this.raw) || !r.U32(fr.cycle_clk.raw) || !r.U8(edge_u8)) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint frame tail"));
       }
+      if (!valid_opt_sig(fr.cycle_clk) || !ckpt_detail::IsValidEdgeByte(edge_u8)) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "invalid cycle_clk or cycle_edge in checkpoint ExecFrame"));
+      }
       fr.cycle_edge = static_cast<ir::IrEdge>(edge_u8);
     }
   }
 
-  // 5. Restore event queues & time wheel.
-  impl_->active_queue.clear();
-  impl_->inactive_queue.clear();
-  impl_->nba_signal_queue.clear();
-  impl_->nba_array_queue.clear();
-  impl_->time_wheel.clear();
-
+  // 5. Decode event queues & time wheel.
   uint32_t naq = 0;
   if (!r.U32(naq) || !r.NeedElements(naq, 4u)) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "truncated active queue"));
@@ -281,7 +351,11 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
     if (!r.U32(pid.raw)) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "truncated active queue entry"));
     }
-    impl_->active_queue.push_back(pid);
+    if (!valid_proc(pid)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "invalid ProcessId in checkpoint active queue"));
+    }
+    staged.active_queue.push_back(pid);
   }
   uint32_t niq = 0;
   if (!r.U32(niq) || !r.NeedElements(niq, 4u)) {
@@ -292,7 +366,11 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
     if (!r.U32(pid.raw)) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "truncated inactive queue entry"));
     }
-    impl_->inactive_queue.push_back(pid);
+    if (!valid_proc(pid)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "invalid ProcessId in checkpoint inactive queue"));
+    }
+    staged.inactive_queue.push_back(pid);
   }
   uint32_t nnba_s = 0;
   if (!r.U32(nnba_s) || !r.NeedElements(nnba_s, 30u)) {
@@ -306,10 +384,14 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
         !r.Logic(nw.value) || !r.U32(nw.driver.raw)) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "truncated NBA signal entry"));
     }
+    if (!valid_sig(nw.sig) || !valid_opt_proc(nw.driver)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "invalid SignalId/ProcessId in checkpoint NBA queue"));
+    }
     if (has_slice) {
       nw.slice_lsb = lsb;
     }
-    impl_->nba_signal_queue.push_back(std::move(nw));
+    staged.nba_signal_queue.push_back(std::move(nw));
   }
   uint32_t nnba_a = 0;
   if (!r.U32(nnba_a) || !r.NeedElements(nnba_a, 30u)) {
@@ -323,35 +405,44 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
         !r.U32(na.slice_width) || !r.Logic(na.value)) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "truncated NBA array entry"));
     }
+    if (!valid_arr_elem(na.arr, na.linear_idx)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "invalid ArrayId/element index in checkpoint NBA queue"));
+    }
     if (has_slice) {
       na.slice_lsb = lsb;
     }
-    impl_->nba_array_queue.push_back(std::move(na));
+    staged.nba_array_queue.push_back(std::move(na));
   }
   uint32_t ndw = 0;
   if (!r.U32(ndw) || ndw != design_.signals.size() || !r.NeedElements(ndw, 4u)) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "checkpoint dynamic waiters mismatch"));
   }
-  impl_->dynamic_waiters.assign(ndw, {});
+  staged.dynamic_waiters.assign(ndw, {});
   for (uint32_t i = 0; i < ndw; ++i) {
     uint32_t nw = 0;
     if (!r.U32(nw) || !r.NeedElements(nw, 5u)) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "truncated dynamic waiter list"));
     }
-    impl_->dynamic_waiters[i].resize(nw);
+    staged.dynamic_waiters[i].resize(nw);
     for (uint32_t k = 0; k < nw; ++k) {
       uint8_t edge_u8 = 0;
       uint32_t iff_id = 0;
-      if (!r.U32(impl_->dynamic_waiters[i][k].proc.raw) || !r.U8(edge_u8)) {
+      if (!r.U32(staged.dynamic_waiters[i][k].proc.raw) || !r.U8(edge_u8)) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated dynamic waiter entry"));
+      }
+      if (!valid_proc(staged.dynamic_waiters[i][k].proc) ||
+          !ckpt_detail::IsValidEdgeByte(edge_u8)) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "invalid ProcessId or edge in checkpoint dynamic_waiters"));
       }
       if (f.meta.version >= 2u) {
         if (!r.U32(iff_id) || iff_id >= stbl.id_to_expr.size()) {
           return std::unexpected(Error::Make(ErrorCode::kIo, "invalid dynamic waiter iff expr"));
         }
-        impl_->dynamic_waiters[i][k].iff_expr = stbl.id_to_expr[iff_id];
+        staged.dynamic_waiters[i][k].iff_expr = stbl.id_to_expr[iff_id];
       }
-      impl_->dynamic_waiters[i][k].edge = static_cast<ir::IrEdge>(edge_u8);
+      staged.dynamic_waiters[i][k].edge = static_cast<ir::IrEdge>(edge_u8);
     }
   }
   uint32_t ntw = 0;
@@ -370,8 +461,12 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
       if (!r.U32(slot.wake_procs[k].raw)) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated time wheel wake proc"));
       }
+      if (!valid_proc(slot.wake_procs[k])) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "invalid ProcessId in checkpoint time_wheel"));
+      }
     }
-    impl_->time_wheel.emplace(ts, std::move(slot));
+    staged.time_wheel.emplace(ts, std::move(slot));
   }
 
   // 6. V2 sections: HVL heap, extended threads/queues, UPF, DPI, and VPI metadata.
@@ -379,13 +474,100 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   std::vector<uint8_t> dpi_blob;
   std::vector<uint8_t> vpi_blob;
   if (f.meta.version >= 2u) {
-    SVPP_RETURN_IF_ERROR(ckpt_detail::ReadHvlHeapSection(r, impl_->hvl_heap));
-    SVPP_RETURN_IF_ERROR(impl_->ReadExtendedCheckpointSection(&r, &stbl));
+    SVPP_RETURN_IF_ERROR(
+        ckpt_detail::ReadHvlHeapSection(r, staged.hvl_heap, nprocs, design_.classes.size()));
+    SVPP_RETURN_IF_ERROR(Impl::ReadExtendedCheckpointSectionStaged(&r, &stbl, design_, staged));
     if (!r.Bytes(upf_blob) || !r.Bytes(dpi_blob) || !r.Bytes(vpi_blob)) {
       return std::unexpected(
           Error::Make(ErrorCode::kIo, "truncated checkpoint UPF/DPI/VPI metadata section"));
     }
   }
+
+  // Validate DPI metadata before committing kernel state (refuses untrusted library paths cleanly).
+  if (dpi_ != nullptr && !dpi_blob.empty()) {
+    SVPP_RETURN_IF_ERROR(dpi_->RestoreMetadata(dpi_blob));
+  }
+
+  // Atomic commit: tear down live fibers and replace kernel state cleanly.
+  impl_->AbortAllDpiFibers();
+
+  state_ = std::move(staged.state);
+  impl_->string_signals = std::move(staged.string_signals);
+  impl_->local_string_pool = std::move(staged.local_string_pool);
+  impl_->net_drivers = std::move(staged.net_drivers);
+  impl_->procs = std::move(staged.procs);
+  impl_->active_queue = std::move(staged.active_queue);
+  impl_->inactive_queue = std::move(staged.inactive_queue);
+  impl_->nba_signal_queue = std::move(staged.nba_signal_queue);
+  impl_->nba_array_queue = std::move(staged.nba_array_queue);
+  impl_->dynamic_waiters = std::move(staged.dynamic_waiters);
+  impl_->time_wheel = std::move(staged.time_wheel);
+
+  if (f.meta.version >= 2u) {
+    impl_->hvl_heap = std::move(staged.hvl_heap);
+    impl_->reactive_queue = std::move(staged.reactive_queue);
+    impl_->re_inactive_queue = std::move(staged.re_inactive_queue);
+    impl_->re_nba_signal_queue = std::move(staged.re_nba_signal_queue);
+    impl_->re_nba_array_queue = std::move(staged.re_nba_array_queue);
+    impl_->nba_event_triggers = std::move(staged.nba_event_triggers);
+    impl_->re_nba_event_triggers = std::move(staged.re_nba_event_triggers);
+    impl_->cond_waiters = std::move(staged.cond_waiters);
+    impl_->wait_order_waiters = std::move(staged.wait_order_waiters);
+    impl_->strobe_queue = std::move(staged.strobe_queue);
+    impl_->error_count = staged.error_count;
+    impl_->fatal_count = staged.fatal_count;
+    impl_->xprop_merges = staged.xprop_merges;
+    impl_->xprop_2state_losses = staged.xprop_2state_losses;
+    impl_->pending_implicit_finish = staged.pending_implicit_finish;
+    impl_->program_scope_exited = std::move(staged.program_scope_exited);
+    impl_->pinned_objects = std::move(staged.pinned_objects);
+  } else {
+    impl_->reactive_queue.clear();
+    impl_->re_inactive_queue.clear();
+    impl_->re_nba_signal_queue.clear();
+    impl_->re_nba_array_queue.clear();
+    impl_->nba_event_triggers.clear();
+    impl_->re_nba_event_triggers.clear();
+    impl_->cond_waiters.clear();
+    impl_->wait_order_waiters.clear();
+    impl_->strobe_queue.clear();
+  }
+
+  // Clear stale pre-restore external callbacks, dynamic forces/assigns, deferred asserts,
+  // file strobes, monitors, SVA runtime attempts/history, and clocking state.
+  impl_->start_of_sim_time_callbacks.clear();
+  impl_->next_start_of_sim_time_callbacks.clear();
+  impl_->nba_synch_callbacks.clear();
+  impl_->rw_synch_callbacks.clear();
+  impl_->ro_synch_callbacks.clear();
+  impl_->end_of_sim_time_callbacks.clear();
+  impl_->next_sim_time_callbacks.clear();
+  impl_->proc_assigns.clear();
+  for (auto& fan : impl_->proc_assign_fanout) {
+    fan.clear();
+  }
+  impl_->active_dynamic_forces.clear();
+  for (auto& fan : impl_->force_fanout) {
+    fan.clear();
+  }
+  impl_->observed_deferred_asserts.clear();
+  impl_->final_deferred_asserts.clear();
+  impl_->file_strobe_queue.clear();
+  impl_->active_monitor = Impl::ActiveMonitor{};
+  impl_->pending_sva_ticks.clear();
+  impl_->fired_sva_clocks.clear();
+  impl_->pending_sva_match_calls.clear();
+  impl_->pending_sample_clock_ticks.clear();
+  impl_->clock_sva_history.clear();
+  for (auto& mon : impl_->sva_monitors) {
+    mon.history.clear();
+    mon.prop_attempts.clear();
+    mon.multiclk_attempts.clear();
+    mon.event_attempts.clear();
+    mon.event_waiters.clear();
+    mon.last_event_match_time.reset();
+  }
+  impl_->ResetClockingRuntimeOnRestore();
 
   // Commit scalar kernel state cleanly.
   now_ = saved_now;
@@ -396,6 +578,8 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   impl_->finalized = fin_flag;
   impl_->finished = done_flag;
   impl_->time_slot_settled = settled_flag;
+  impl_->preponed_captured = true;
+  impl_->pre_timestep_ran_at_now = false;
   impl_->stop_requested = stop_flag;
   impl_->next_fork_group_id = next_fg;
   impl_->next_local_str_id = next_ls;
@@ -409,7 +593,7 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   impl_->skip_line_bp_once.reset();
   impl_->debugger.ResetTimeHitState();
 
-  // Restore UPF, DPI, and VPI runtime state/metadata if present and attached.
+  // Restore UPF and VPI runtime state/metadata if present and attached.
   if (lp_ != nullptr) {
     impl_->lp_prev_state.clear();
     impl_->lp_prev_state.reserve(design_.signals.size());
@@ -421,10 +605,7 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
       SVPP_RETURN_IF_ERROR(lp_->DeserializeState(upf_blob, state_));
     }
   }
-  if (dpi_ != nullptr && !dpi_blob.empty()) {
-    SVPP_RETURN_IF_ERROR(dpi_->RestoreMetadata(dpi_blob));
-  }
-  if (vpi_ckpt_hook_ != nullptr && !vpi_blob.empty()) {
+  if (vpi_ckpt_hook_ != nullptr) {
     SVPP_RETURN_IF_ERROR(vpi_ckpt_hook_->RestoreMetadata(vpi_blob, now_));
   }
 

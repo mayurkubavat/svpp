@@ -57,6 +57,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.13.1" date="2026-12-21">
+      <description>
+        <p>Security and runtime hardening across VPI, DPI-C, checkpoints, and HVL GC: default-deny untrusted native dlopen on checkpoint load with explicit allowlist directories, atomic staged validation of checkpoint IDs and ExecFrame variants, UAF-free DpiRuntime/Kernel teardown with fiber abortion and thread-local svScope isolation, 64-bit generation-tagged VPI handles closing ABA hijacking, weak-token VpiSession deferred-callback lifetimes and full checkpoint state resync, GC elem_handle_offsets persistence and memory-cap enforcement, in-place DPI open-array and string[] marshaling, IEEE 1800-2023 §35.5.5 4-state DPI return width and global-precision vpiScaledRealTime conformance, slice-preserving bit-select forces, transitive IEEE 1735 ancestor-scope protection, and LLVM 23 clang-tidy cleanups.</p>
+      </description>
+    </release>
     <release version="1.13.0" date="2026-12-21">
       <description>
         <p>Hardened pure-C++23 simulation control library (SimController, WaveDumpManager) and optional embedded Tcl 8.6/9.x engine (-input, -do, -ucli, -tcl, --tcl-flavor, safe-child sandboxing with command/wall-clock limits, IEEE 1735 IP-protection enforcement, concurrent live FST/VCD multi-database fan-out, and sv++ simulate snapshot support), plus two-tier API documentation, &lt;=800-LOC modularization, and delayed NBA / iff event / SVA $sampled-$past / wide-4-state coverage / UCIS merge / MC/DC / X-prop tmerge / DPI fixes.</p>

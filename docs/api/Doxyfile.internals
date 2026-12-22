@@ -2,7 +2,7 @@
 # Run: doxygen docs/api/Doxyfile.internals
 
 PROJECT_NAME           = "sv++ (SVPP) Internals"
-PROJECT_NUMBER         = 1.13.0
+PROJECT_NUMBER         = 1.13.1
 PROJECT_BRIEF          = "Full C++23 internal architecture, libraries, CLI, and native workbench host"
 OUTPUT_DIRECTORY       = out/docs/doxygen/internals
 INPUT                  = libs/svpp_base \

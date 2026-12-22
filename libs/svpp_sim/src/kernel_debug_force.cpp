@@ -100,6 +100,94 @@ Status Kernel::Impl::ApplyRelease(const ir::SimDesign& design, StateBuffer& stat
   return OkStatus();
 }
 
+Status Kernel::Impl::ApplyForceSlice(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
+                                     uint32_t lsb, uint32_t width, const Logic4& val,
+                                     ProcessId driver) {
+  if (!sig.IsValid() || sig.Index() >= design.signals.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
+  }
+  const ir::SimSignal& meta = design.signals[sig.Index()];
+  if (width == 0u || lsb >= meta.width) {
+    return std::unexpected(Error::Make(ErrorCode::kRuntime, "invalid force slice bounds"));
+  }
+  const uint32_t clamped_w = std::min<uint32_t>(width, meta.width - lsb);
+  const auto prev = state.ReadEffective(sig);
+  Logic4 sized = val.Resize(clamped_w, false);
+  if (!meta.four_state) {
+    sized = sized.ToTwoState();
+  }
+  SVPP_ASSIGN_OR_RETURN(const bool changed, state.ForceSlice(sig, lsb, clamped_w, sized));
+  if (changed && prev.has_value()) {
+    if (const auto cur = state.ReadEffective(sig); cur.has_value()) {
+      OnSignalChanged(sig, *prev, *cur, driver);
+    }
+  }
+  return OkStatus();
+}
+
+Status Kernel::Impl::ApplyReleaseSlice(const ir::SimDesign& design, StateBuffer& state,
+                                       SignalId sig, uint32_t lsb, uint32_t width,
+                                       ProcessId driver) {
+  if (!sig.IsValid() || sig.Index() >= design.signals.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
+  }
+  const ir::SimSignal& meta = design.signals[sig.Index()];
+  if (width == 0u || lsb >= meta.width) {
+    return std::unexpected(Error::Make(ErrorCode::kRuntime, "invalid release slice bounds"));
+  }
+  const uint32_t clamped_w = std::min<uint32_t>(width, meta.width - lsb);
+  const auto prev = state.ReadEffective(sig);
+  SVPP_ASSIGN_OR_RETURN(const bool changed, state.ReleaseSlice(sig, lsb, clamped_w));
+
+  if (meta.backing_net.IsValid() && meta.backing_net.Index() < design.nets.size()) {
+    const ir::SimNet& net = design.nets[meta.backing_net.Index()];
+    const auto& drv_vals = net_drivers[meta.backing_net.Index()];
+    Logic4 resolved;
+    if (net.resolution_fn.has_value()) {
+      const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
+      resolved = ResolveUserNettype(design, state, net, drv_vals, cur_now);
+    } else if (net.is_real && !drv_vals.empty()) {
+      resolved = drv_vals.back().Resize(net.width, false);
+    } else {
+      std::vector<Logic4> full_drivers;
+      full_drivers.reserve(net.drivers.size());
+      for (size_t i = 0; i < net.drivers.size(); ++i) {
+        const ir::NetDriverSlot& ds = net.drivers[i];
+        if (ds.bit_lsb == 0u && ds.width == net.width) {
+          full_drivers.push_back(drv_vals[i]);
+        } else {
+          Logic4 padded = Logic4::AllZ(net.width, false);
+          const Logic4& dv = drv_vals[i];
+          for (uint32_t b = 0; b < ds.width && (ds.bit_lsb + b) < net.width; ++b) {
+            padded.SetBit(ds.bit_lsb + b, dv.Bit(b));
+          }
+          full_drivers.push_back(std::move(padded));
+        }
+      }
+      resolved = Logic4::ResolveTri(full_drivers, net.width, net.kind);
+    }
+    const auto dep_st = state.Deposit(sig, resolved);
+    (void)dep_st;
+  }
+
+  if (sig.Index() < continuous_writers.size()) {
+    for (ProcessId cpid : continuous_writers[sig.Index()]) {
+      EnqueueActive(cpid);
+    }
+  }
+  ReapplyProcAssignOnRelease(design, state, sig,
+                             owner_kernel_ != nullptr ? owner_kernel_->now_ : 0u);
+
+  if (prev.has_value()) {
+    if (const auto cur = state.ReadEffective(sig); cur.has_value()) {
+      if (changed || !detail::EvalCaseEq(*prev, *cur, false).IsTrue()) {
+        OnSignalChanged(sig, *prev, *cur, driver);
+      }
+    }
+  }
+  return OkStatus();
+}
+
 Status Kernel::Impl::ApplySvForce(const ir::SimDesign& design, StateBuffer& state,
                                   const ir::ForceReleaseIrStmt& node,
                                   const std::vector<Logic4>& locals, uint64_t now,

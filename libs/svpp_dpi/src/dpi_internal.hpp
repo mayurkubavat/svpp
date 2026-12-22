@@ -20,6 +20,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -110,6 +111,9 @@ struct OpenArrayBox {
 /// Populates an `OpenArrayBox` from `sim::DpiOpenArrayData` prior to invoking C.
 void MarshalOpenArrayToBox(const sim::DpiOpenArrayData& src, OpenArrayBox& box);
 
+/// Updates an existing `OpenArrayBox`'s element values in-place without clobbering caller metadata.
+void WritebackOpenArrayToBoxInPlace(const sim::DpiOpenArrayData& src, OpenArrayBox& box);
+
 /// Marshals potentially mutated C elements from `OpenArrayBox` back into `sim::DpiOpenArrayData`.
 void MarshalBoxToOpenArray(const OpenArrayBox& box, sim::DpiOpenArrayData& dst);
 
@@ -138,8 +142,8 @@ void RetainOpenArrayAbiSymbols() noexcept;
 /// Anchors export-shim `extern "C"` symbols so dead-stripping never drops them.
 void RetainFiberAbiSymbols() noexcept;
 
-/// Looks up the active scoped export entry for `name` under `svGetScope()`.
-[[nodiscard]] const ExportFullEntry* FindScopedExportForAbi(std::string_view name);
+/// Looks up a thread-safe copy of the active scoped export entry for `name` under `svGetScope()`.
+[[nodiscard]] std::optional<ExportFullEntry> FindScopedExportForAbi(std::string_view name);
 
 /// Allocates/returns a real C function pointer shim slot for `c_name`.
 [[nodiscard]] void* RegisterExportShimSlot(std::string c_name);

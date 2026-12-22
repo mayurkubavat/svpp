@@ -819,3 +819,27 @@ endif()
 add_dependencies(svpp_tcl_control_test svpp)
 svpp_apply_test_cxx(svpp_tcl_control_test)
 gtest_discover_tests(svpp_tcl_control_test)
+
+# Campaign 4: VPI, DPI & Checkpoint Security/Safety Hardening suite
+add_library(svpp_dpi_hardening_lib MODULE dpi/dpi_hardening_lib.c)
+target_include_directories(svpp_dpi_hardening_lib PRIVATE "${CMAKE_SOURCE_DIR}/libs/svpp_dpi/include")
+if(APPLE)
+  target_link_options(svpp_dpi_hardening_lib PRIVATE "-Wl,-undefined,dynamic_lookup")
+endif()
+
+add_library(svpp_dpi_untrusted_ctor_lib MODULE dpi/dpi_untrusted_ctor_lib.c)
+
+add_executable(svpp_cosim_ckpt_hardening_test
+  cosim_ckpt_hardening_test.cpp
+  cosim_vpi_dpi_hardening_test.cpp
+)
+target_link_libraries(svpp_cosim_ckpt_hardening_test PRIVATE
+  svpp::frontend svpp::sim svpp::dpi svpp::vpi GTest::gtest_main)
+set_target_properties(svpp_cosim_ckpt_hardening_test PROPERTIES ENABLE_EXPORTS ON)
+target_compile_definitions(svpp_cosim_ckpt_hardening_test PRIVATE
+  SVPP_DPI_HARDENING_LIB_PATH="$<TARGET_FILE:svpp_dpi_hardening_lib>"
+  SVPP_DPI_UNTRUSTED_CTOR_LIB_PATH="$<TARGET_FILE:svpp_dpi_untrusted_ctor_lib>"
+)
+add_dependencies(svpp_cosim_ckpt_hardening_test svpp_dpi_hardening_lib svpp_dpi_untrusted_ctor_lib)
+svpp_apply_test_cxx(svpp_cosim_ckpt_hardening_test)
+gtest_discover_tests(svpp_cosim_ckpt_hardening_test)

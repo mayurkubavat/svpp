@@ -602,10 +602,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     fb->type_by_name = std::move(saved_types);
     for (size_t rd = ndims; rd > 0u; --rd) {
       const size_t d = rd - 1u;
-      if (!dim_slots[d].has_value()) {
+      const std::optional<uint32_t>& slot_opt = dim_slots[d];
+      if (!slot_opt.has_value()) {
         continue;
       }
-      const uint32_t slot = *dim_slots[d];
+      const uint32_t slot = *slot_opt;
       const ir::ArrayDimInfo& dim = sim_arr.dims[d];
       const bool asc = (dim.left <= dim.right);
       auto mk_lv = [&]() {

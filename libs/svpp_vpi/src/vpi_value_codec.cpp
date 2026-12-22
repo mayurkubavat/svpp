@@ -38,8 +38,8 @@ PLI_INT32 SafeDoubleToInt32(double d) noexcept {
   if (!std::isfinite(d)) {
     return 0;
   }
-  constexpr double kMin = static_cast<double>(std::numeric_limits<PLI_INT32>::min());
-  constexpr double kMax = static_cast<double>(std::numeric_limits<PLI_INT32>::max());
+  constexpr auto kMin = static_cast<double>(std::numeric_limits<PLI_INT32>::min());
+  constexpr auto kMax = static_cast<double>(std::numeric_limits<PLI_INT32>::max());
   if (d <= kMin) {
     return std::numeric_limits<PLI_INT32>::min();
   }
@@ -129,7 +129,7 @@ std::string FormatDecimalLogic4(const Logic4& lv) {
   if (negative) {
     rev_digits.push_back('-');
   }
-  std::reverse(rev_digits.begin(), rev_digits.end());
+  std::ranges::reverse(rev_digits);
   return rev_digits;
 }
 
@@ -166,7 +166,7 @@ Logic4 ParseDecimalStringToLogic4(std::string_view raw, uint32_t width, bool is_
       return Logic4::Zero(width, is_signed);
     }
     any_digit = true;
-    uint64_t carry = static_cast<uint64_t>(c - '0');
+    auto carry = static_cast<uint64_t>(c - '0');
     for (uint32_t& word : limbs) {
       const uint64_t acc = static_cast<uint64_t>(word) * 10u + carry;
       word = static_cast<uint32_t>(acc & 0xFFFF'FFFFu);
@@ -189,11 +189,157 @@ Logic4 ParseDecimalStringToLogic4(std::string_view raw, uint32_t width, bool is_
   return Logic4::FromPlanes(width, is_signed, std::move(limbs), std::move(xz));
 }
 
+double Logic4ToDouble(const Logic4& lv) noexcept {
+  const Logic4 two = lv.ToTwoState();
+  const uint32_t w = two.Width();
+  if (w == 0u) {
+    return 0.0;
+  }
+  const bool negative = two.IsSigned() && two.Bit(w - 1u) == Bit4::kOne;
+  if (w <= 64u) {
+    if (negative) {
+      const uint64_t sext = two.Resize(64u, true).ToU64().value_or(0u);
+      return static_cast<double>(static_cast<int64_t>(sext));
+    }
+    return static_cast<double>(two.ToU64().value_or(0u));
+  }
+  const auto raw_words = two.ValWords();
+  std::vector<uint32_t> limbs(raw_words.begin(), raw_words.end());
+  if (negative) {
+    for (uint32_t& word : limbs) {
+      word = ~word;
+    }
+    const uint32_t rem_bits = w % 32u;
+    if (rem_bits != 0u && !limbs.empty()) {
+      limbs.back() &= (1u << rem_bits) - 1u;
+    }
+    uint64_t carry = 1u;
+    for (uint32_t& word : limbs) {
+      const uint64_t sum = static_cast<uint64_t>(word) + carry;
+      word = static_cast<uint32_t>(sum & 0xFFFF'FFFFu);
+      carry = sum >> 32u;
+    }
+    if (rem_bits != 0u && !limbs.empty()) {
+      limbs.back() &= (1u << rem_bits) - 1u;
+    }
+  }
+  double acc = 0.0;
+  for (size_t i = limbs.size(); i-- > 0u;) {
+    acc = std::ldexp(acc, 32) + static_cast<double>(limbs[i]);
+  }
+  return negative ? -acc : acc;
+}
+
+/// Parses IEEE 1800-2023 §38.30 VPI binary/octal/hex value strings with whitespace trimming and
+/// left-zero-padding (NOT SystemVerilog literal X/Z sign-extension).
+Logic4 ParseRadixStringToLogic4(std::string_view raw, uint32_t bits_per_digit, uint32_t width,
+                                bool is_signed) {
+  const std::string_view sv = base::TrimAscii(raw);
+  Logic4 out = Logic4::Zero(width, is_signed);
+  if (sv.empty()) {
+    return out;
+  }
+  std::string digits;
+  digits.reserve(sv.size());
+  for (char c : sv) {
+    if (c == '_') {
+      continue;
+    }
+    digits.push_back(c);
+  }
+  if (digits.empty()) {
+    return out;
+  }
+
+  // Validate all characters upfront; on invalid character return 0 per legacy fallback.
+  auto decode_digit = [bits_per_digit](char c, bool& is_x, bool& is_z, uint32_t& val) -> bool {
+    is_x = false;
+    is_z = false;
+    val = 0u;
+    if (c == 'x' || c == 'X') {
+      is_x = true;
+      return true;
+    }
+    if (c == 'z' || c == 'Z' || c == '?') {
+      is_z = true;
+      return true;
+    }
+    if (bits_per_digit == 1u) {
+      if (c == '0' || c == '1') {
+        val = static_cast<uint32_t>(c - '0');
+        return true;
+      }
+      return false;
+    }
+    if (bits_per_digit == 3u) {
+      if (c >= '0' && c <= '7') {
+        val = static_cast<uint32_t>(c - '0');
+        return true;
+      }
+      return false;
+    }
+    if (c >= '0' && c <= '9') {
+      val = static_cast<uint32_t>(c - '0');
+      return true;
+    }
+    if (c >= 'a' && c <= 'f') {
+      val = 10u + static_cast<uint32_t>(c - 'a');
+      return true;
+    }
+    if (c >= 'A' && c <= 'F') {
+      val = 10u + static_cast<uint32_t>(c - 'A');
+      return true;
+    }
+    return false;
+  };
+
+  for (size_t di = 0u; di < digits.size(); ++di) {
+    bool is_x = false;
+    bool is_z = false;
+    uint32_t val = 0u;
+    if (!decode_digit(digits[digits.size() - 1u - di], is_x, is_z, val)) {
+      return Logic4::Zero(width, is_signed);
+    }
+    for (uint32_t k = 0u; k < bits_per_digit; ++k) {
+      const uint64_t bit_idx = static_cast<uint64_t>(di) * bits_per_digit + k;
+      if (bit_idx >= width) {
+        break;
+      }
+      if (is_x) {
+        out.SetBit(static_cast<uint32_t>(bit_idx), Bit4::kX);
+      } else if (is_z) {
+        out.SetBit(static_cast<uint32_t>(bit_idx), Bit4::kZ);
+      } else {
+        out.SetBit(static_cast<uint32_t>(bit_idx),
+                   ((val >> k) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
+      }
+    }
+  }
+  return out;
+}
+
 }  // namespace
 
-uint64_t ReadVpiTime(const p_vpi_time tp) noexcept {
-  if (tp == nullptr) {
+uint64_t ReadVpiTime(const p_vpi_time tp, const ir::TimescaleInfo& ts,
+                     int32_t global_precision_exp) noexcept {
+  if (tp == nullptr || tp->type == vpiSuppressTime) {
     return 0u;
+  }
+  if (tp->type == vpiScaledRealTime) {
+    if (!std::isfinite(tp->real) || tp->real <= 0.0) {
+      return 0u;
+    }
+    const int exp_diff = ts.unit_exp - global_precision_exp;
+    const double ticks = tp->real * std::pow(10.0, static_cast<double>(exp_diff));
+    if (!std::isfinite(ticks) || ticks <= 0.0) {
+      return 0u;
+    }
+    const double rounded = std::round(ticks);
+    constexpr double kMaxRepresentableU64 = 18446744073709549568.0;
+    if (rounded >= kMaxRepresentableU64) {
+      return std::numeric_limits<uint64_t>::max();
+    }
+    return static_cast<uint64_t>(rounded);
   }
   return (static_cast<uint64_t>(tp->high) << 32u) | static_cast<uint64_t>(tp->low);
 }
@@ -214,7 +360,7 @@ void FillVpiValue(const Logic4& lv, p_vpi_value value_p, bool is_real, VpiSessio
         value_p->value.integer = SafeDoubleToInt32(d);
       } else {
         value_p->value.integer =
-            static_cast<PLI_INT32>(lv.Resize(32, lv.IsSigned()).ToU64().value_or(0));
+            static_cast<PLI_INT32>(lv.ToTwoState().Resize(32, lv.IsSigned()).ToU64().value_or(0));
       }
       break;
     case vpiScalarVal: {
@@ -364,13 +510,14 @@ void FillVpiValue(const Logic4& lv, p_vpi_value value_p, bool is_real, VpiSessio
       if (is_real) {
         value_p->value.real = std::bit_cast<double>(lv.ToU64().value_or(0u));
       } else {
-        value_p->value.real = static_cast<double>(lv.ToU64().value_or(0));
+        value_p->value.real = Logic4ToDouble(lv);
       }
       break;
     }
     case vpiStringVal: {
       std::string out;
       const uint32_t nbytes = (lv.Width() + 7u) / 8u;
+      bool started = false;
       for (uint32_t b = nbytes; b-- > 0;) {
         uint8_t ch = 0;
         for (uint32_t k = 0; k < 8u; ++k) {
@@ -379,7 +526,8 @@ void FillVpiValue(const Logic4& lv, p_vpi_value value_p, bool is_real, VpiSessio
             ch |= static_cast<uint8_t>(1u << k);
           }
         }
-        if (ch != 0) {
+        if (ch != 0u || started) {
+          started = true;
           out.push_back(static_cast<char>(ch));
         }
       }
@@ -423,19 +571,13 @@ Logic4 DecodeVpiValue(const p_vpi_value value_p, uint32_t width, bool is_signed,
     }
     case vpiBinStrVal: {
       if (value_p->value.str != nullptr) {
-        const std::string lit = fmt::format("{}'b{}", width, value_p->value.str);
-        if (auto parsed = Logic4::ParseSvLiteral(lit); parsed.has_value()) {
-          return parsed->Resize(width, is_signed);
-        }
+        return ParseRadixStringToLogic4(value_p->value.str, 1u, width, is_signed);
       }
       return Logic4::Zero(width, is_signed);
     }
     case vpiOctStrVal: {
       if (value_p->value.str != nullptr) {
-        const std::string lit = fmt::format("{}'o{}", width, value_p->value.str);
-        if (auto parsed = Logic4::ParseSvLiteral(lit); parsed.has_value()) {
-          return parsed->Resize(width, is_signed);
-        }
+        return ParseRadixStringToLogic4(value_p->value.str, 3u, width, is_signed);
       }
       return Logic4::Zero(width, is_signed);
     }
@@ -447,10 +589,7 @@ Logic4 DecodeVpiValue(const p_vpi_value value_p, uint32_t width, bool is_signed,
     }
     case vpiHexStrVal: {
       if (value_p->value.str != nullptr) {
-        const std::string lit = fmt::format("{}'h{}", width, value_p->value.str);
-        if (auto parsed = Logic4::ParseSvLiteral(lit); parsed.has_value()) {
-          return parsed->Resize(width, is_signed);
-        }
+        return ParseRadixStringToLogic4(value_p->value.str, 4u, width, is_signed);
       }
       return Logic4::Zero(width, is_signed);
     }

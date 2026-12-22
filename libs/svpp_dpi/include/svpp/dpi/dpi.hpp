@@ -247,6 +247,12 @@ class DpiRuntime final : public sim::DpiDispatcher {
   /// @return `OkStatus()` on success, or `ErrorCode::kIo` on load failure.
   [[nodiscard]] Status LoadLibrary(const std::filesystem::path& path);
 
+  /// @brief Explicitly allowlists a trusted directory for dynamic DPI library loading during
+  ///        `RestoreMetadata()`. By default, checkpoints may only reference already-loaded
+  ///        libraries and never trigger `dlopen` on arbitrary paths.
+  /// @param dir Trusted directory whose regular shared-library files may be loaded on restore.
+  void AddTrustedCheckpointLibDir(std::filesystem::path dir);
+
   /// @brief Binds all design scopes, registers `export "DPI-C"` callbacks into @p kernel,
   ///        and installs this runtime as `kernel.SetDpiDispatcher(this)`.
   /// @param design Elaborated simulation design metadata.
@@ -283,18 +289,22 @@ class DpiRuntime final : public sim::DpiDispatcher {
 
   /// @brief Serializes loaded library paths, scopes, and built-in handler names for checkpointing.
   /// @return Binary metadata blob.
-  [[nodiscard]] Result<std::vector<uint8_t>> SerializeMetadata() const noexcept override;
+  [[nodiscard]] Result<std::vector<uint8_t>> SerializeMetadata() const override;
 
   /// @brief Restores DPI-C libraries, scopes, and built-in metadata from a checkpoint blob.
   /// @param data Serialized metadata bytes produced by `SerializeMetadata()`.
-  /// @return `OkStatus()` on success, or `ErrorCode::kIo` on malformed data or missing library.
-  [[nodiscard]] Status RestoreMetadata(std::span<const uint8_t> data) noexcept override;
+  /// @return `OkStatus()` on success, or `ErrorCode::kIo` on malformed data or untrusted library.
+  [[nodiscard]] Status RestoreMetadata(std::span<const uint8_t> data) override;
+
+  /// @brief Clears the cached kernel pointer when an attached `Kernel` is destroyed first.
+  void OnKernelDestroyed() noexcept override { kernel_ = nullptr; }
 
  private:
   [[nodiscard]] Result<void*> ResolveImportSymbol(std::string_view c_name) const;
 
   std::vector<DpiLibrary> libs_;
   std::vector<std::string> lib_paths_;
+  std::vector<std::filesystem::path> trusted_ckpt_lib_dirs_;
   std::unordered_map<std::string, BuiltinHandler> builtins_;
   DpiScopeTable scopes_;
   sim::Kernel* kernel_ = nullptr;

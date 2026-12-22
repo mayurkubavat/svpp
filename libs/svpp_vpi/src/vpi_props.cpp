@@ -94,8 +94,8 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object) {
   if (object == nullptr) {
     return 0;
   }
-  const auto* obj = static_cast<const svpp::vpi::HandleObj*>(object);
-  if (!obj->in_use) {
+  const svpp::vpi::HandleObj* obj = ctx->ResolveHandle(object);
+  if (obj == nullptr) {
     return 0;
   }
   if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *obj)) {
@@ -338,8 +338,8 @@ PLI_BYTE8* vpi_get_str(PLI_INT32 property, vpiHandle object) {
   if (ctx == nullptr || object == nullptr) {
     return nullptr;
   }
-  const auto* obj = static_cast<const svpp::vpi::HandleObj*>(object);
-  if (!obj->in_use) {
+  const svpp::vpi::HandleObj* obj = ctx->ResolveHandle(object);
+  if (obj == nullptr) {
     return ctx->InternStr("");
   }
   if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *obj)) {

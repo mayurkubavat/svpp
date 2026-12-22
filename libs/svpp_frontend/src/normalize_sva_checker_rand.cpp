@@ -256,7 +256,7 @@ std::optional<int64_t> ParseSimpleIntTok(const Token& t) noexcept {
     if (ch < '0' || ch > '9') {
       return std::nullopt;
     }
-    const int64_t d = static_cast<int64_t>(ch - '0');
+    const auto d = static_cast<int64_t>(ch - '0');
     if (val > (std::numeric_limits<int64_t>::max() - d) / 10) {
       return std::nullopt;
     }
@@ -288,7 +288,7 @@ std::optional<int64_t> ParseSignedIntAt(const std::vector<Token>& toks, size_t p
   if (neg) {
     return static_cast<int64_t>(0ULL - static_cast<uint64_t>(*mag));
   }
-  return *mag;
+  return mag;
 }
 
 std::optional<int64_t> ParseStaticForStep(const std::vector<Token>& toks, size_t start, size_t end,
@@ -332,7 +332,7 @@ std::optional<int64_t> ParseStaticForStep(const std::vector<Token>& toks, size_t
         }
         return -(*k);
       }
-      return *k;
+      return k;
     }
     // `i = i + k` or `i = i - k`
     if (toks[start + 1u].kind == TokenKind::kAssign && start + 4u < end &&
@@ -349,7 +349,7 @@ std::optional<int64_t> ParseStaticForStep(const std::vector<Token>& toks, size_t
         }
         return -(*k);
       }
-      return *k;
+      return k;
     }
   }
   return std::nullopt;
@@ -425,7 +425,7 @@ std::optional<StaticForInfo> TryParseStaticForHeader(const std::vector<Token>& t
       return std::nullopt;
     }
     const uint64_t span = static_cast<uint64_t>(end_excl) - static_cast<uint64_t>(*lo);
-    const uint64_t ustep = static_cast<uint64_t>(step);
+    const auto ustep = static_cast<uint64_t>(step);
     const uint64_t iters = (span == 0u) ? 0u : ((span - 1u) / ustep + 1u);
     if (iters > 64u) {
       return std::nullopt;

@@ -130,12 +130,20 @@ std::optional<int64_t> EvalGenConstI64(const lang::Expr* e, const IntEnv& env) {
               }
               return (b < 64) ? std::optional<int64_t>(static_cast<int64_t>(ua >> ub))
                               : std::optional<int64_t>(0);
-            case lang::BinaryOp::kAShr:
+            case lang::BinaryOp::kAShr: {
               if (b < 0) {
                 return std::nullopt;
               }
-              return (b < 64) ? std::optional<int64_t>(a >> b)
-                              : std::optional<int64_t>(a < 0 ? -1 : 0);
+              if (b >= 64) {
+                return std::optional<int64_t>(a < 0 ? -1 : 0);
+              }
+              if (ub == 0u) {
+                return std::optional<int64_t>(a);
+              }
+              const uint64_t shifted = ua >> ub;
+              const uint64_t res = (a < 0) ? (shifted | (~uint64_t{0} << (64u - ub))) : shifted;
+              return std::optional<int64_t>(static_cast<int64_t>(res));
+            }
             default:
               return std::nullopt;
           }

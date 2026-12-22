@@ -38,6 +38,8 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
+#include <optional>
 #include <unordered_map>
 
 #include "dpi_internal.hpp"
@@ -47,7 +49,7 @@ namespace svpp::dpi {
 namespace {
 
 struct ActiveDpiState {
-  svScope current_scope = nullptr;
+  std::mutex mu;
   std::unordered_map<std::string, svScope> scope_by_name;
   std::unordered_map<svScope, std::string> name_by_scope;
   std::unordered_map<svScope, std::unordered_map<void*, void*>> user_data;
@@ -57,6 +59,7 @@ struct ActiveDpiState {
 };
 
 thread_local ActiveDpiState* g_fiber_dpi_state = nullptr;
+thread_local svScope g_current_dpi_scope = nullptr;
 
 ActiveDpiState& State() {
   if (g_fiber_dpi_state != nullptr) {
@@ -66,20 +69,22 @@ ActiveDpiState& State() {
   return st;
 }
 
-const ExportFullEntry* FindScopedExport(std::string_view name) {
+std::optional<ExportFullEntry> FindScopedExport(std::string_view name) {
   auto& st = State();
+  std::scoped_lock lk(st.mu);
   const std::string key(name);
-  if (st.current_scope != nullptr) {
-    if (const auto sit = st.scoped_exports.find(st.current_scope); sit != st.scoped_exports.end()) {
+  if (g_current_dpi_scope != nullptr) {
+    if (const auto sit = st.scoped_exports.find(g_current_dpi_scope);
+        sit != st.scoped_exports.end()) {
       if (const auto eit = sit->second.find(key); eit != sit->second.end()) {
-        return &eit->second;
+        return eit->second;
       }
     }
   }
   if (const auto dit = st.default_exports.find(key); dit != st.default_exports.end()) {
-    return &dit->second;
+    return dit->second;
   }
-  return nullptr;
+  return std::nullopt;
 }
 
 }  // namespace
@@ -216,39 +221,50 @@ svScope DpiScopeTable::RegisterScope(std::string full_path) {
   auto entry = std::make_unique<ScopeEntry>();
   entry->name = std::move(full_path);
   svScope handle = entry.get();
-  State().scope_by_name[entry->name] = handle;
-  State().name_by_scope[handle] = entry->name;
+  {
+    auto& st = State();
+    std::scoped_lock lk(st.mu);
+    st.scope_by_name[entry->name] = handle;
+    st.name_by_scope[handle] = entry->name;
+  }
   scopes_.push_back(std::move(entry));
   return handle;
 }
 
 void DpiScopeTable::Activate() {
+  auto& st = State();
+  std::scoped_lock lk(st.mu);
   for (const auto& s : scopes_) {
     svScope h = s.get();
-    State().scope_by_name[s->name] = h;
-    State().name_by_scope[h] = s->name;
+    st.scope_by_name[s->name] = h;
+    st.name_by_scope[h] = s->name;
   }
 }
 
 void DpiScopeTable::Deactivate() {
+  auto& st = State();
+  std::scoped_lock lk(st.mu);
   for (const auto& s : scopes_) {
     svScope h = s.get();
-    State().scope_by_name.erase(s->name);
-    State().name_by_scope.erase(h);
-    State().user_data.erase(h);
-    State().scoped_exports.erase(h);
-    if (State().current_scope == h) {
-      State().current_scope = nullptr;
+    st.scope_by_name.erase(s->name);
+    st.name_by_scope.erase(h);
+    st.user_data.erase(h);
+    st.scoped_exports.erase(h);
+    if (g_current_dpi_scope == h) {
+      g_current_dpi_scope = nullptr;
     }
   }
 }
 
 void RegisterExportCallback(std::string name, ExportCallback cb) {
-  State().exports.insert_or_assign(std::move(name), std::move(cb));
+  auto& st = State();
+  std::scoped_lock lk(st.mu);
+  st.exports.insert_or_assign(std::move(name), std::move(cb));
 }
 
 void RegisterScopedExport(svScope scope, std::string name, ExportFullEntry entry) {
   auto& st = State();
+  std::scoped_lock lk(st.mu);
   if (scope != nullptr) {
     st.scoped_exports[scope].insert_or_assign(name, entry);
   }
@@ -257,27 +273,33 @@ void RegisterScopedExport(svScope scope, std::string name, ExportFullEntry entry
 
 Result<int64_t> InvokeExportCallback(std::string_view name, int64_t arg) {
   detail::ScopedDpiScopeGuard scope_guard;
-  if (const ExportFullEntry* fe = FindScopedExport(name); fe != nullptr && fe->invoke) {
+  if (const auto fe = FindScopedExport(name); fe.has_value() && fe->invoke) {
     std::vector<Logic4> sv_args;
     if (fe->sub != nullptr && !fe->sub->args.empty()) {
       const auto& a0 = fe->sub->args[0];
       sv_args.push_back(Logic4::FromI64(a0.width, arg, a0.is_signed));
     }
     SVPP_ASSIGN_OR_RETURN(Logic4 res, fe->invoke(sv_args));
-    return static_cast<int64_t>(res.Resize(64, res.IsSigned()).ToU64().value_or(0));
+    return static_cast<int64_t>(res.ToTwoState().Resize(64, res.IsSigned()).ToU64().value_or(0));
   }
-  const auto it = State().exports.find(std::string(name));
-  if (it == State().exports.end()) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kRuntime, fmt::format("unknown DPI export '{}'", name)));
+  ExportCallback cb;
+  {
+    auto& st = State();
+    std::scoped_lock lk(st.mu);
+    const auto it = st.exports.find(std::string(name));
+    if (it == st.exports.end()) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kRuntime, fmt::format("unknown DPI export '{}'", name)));
+    }
+    cb = it->second;
   }
-  return it->second(arg);
+  return cb(arg);
 }
 
 Result<Logic4> InvokeExportFull(std::string_view name, std::vector<Logic4>& args) {
   detail::ScopedDpiScopeGuard scope_guard;
-  const ExportFullEntry* fe = FindScopedExport(name);
-  if (fe == nullptr || !fe->invoke) {
+  const auto fe = FindScopedExport(name);
+  if (!fe.has_value() || !fe->invoke) {
     return std::unexpected(
         Error::Make(ErrorCode::kRuntime, fmt::format("unknown DPI export '{}'", name)));
   }
@@ -285,9 +307,11 @@ Result<Logic4> InvokeExportFull(std::string_view name, std::vector<Logic4>& args
 }
 
 void ClearExportCallbacks() {
-  State().exports.clear();
-  State().scoped_exports.clear();
-  State().default_exports.clear();
+  auto& st = State();
+  std::scoped_lock lk(st.mu);
+  st.exports.clear();
+  st.scoped_exports.clear();
+  st.default_exports.clear();
 }
 
 // =============================================================================
@@ -306,116 +330,6 @@ Status DpiRuntime::LoadLibrary(const std::filesystem::path& path) {
   SVPP_ASSIGN_OR_RETURN(DpiLibrary lib, DpiLibrary::Open(path));
   libs_.push_back(std::move(lib));
   lib_paths_.push_back(path.string());
-  return OkStatus();
-}
-
-Result<std::vector<uint8_t>> DpiRuntime::SerializeMetadata() const noexcept {
-  std::vector<uint8_t> out;
-  auto push_u32 = [&](uint32_t v) {
-    for (size_t i = 0; i < 4u; ++i) {
-      out.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
-    }
-  };
-  auto push_str = [&](std::string_view s) {
-    push_u32(static_cast<uint32_t>(s.size()));
-    out.insert(out.end(), s.begin(), s.end());
-  };
-  push_u32(0x44504931u);  // "DPI1"
-  push_u32(static_cast<uint32_t>(lib_paths_.size()));
-  for (const std::string& p : lib_paths_) {
-    push_str(p);
-  }
-  std::vector<std::string> scope_names;
-  scope_names.reserve(scope_handles_.size());
-  for (const auto& [name, sc] : scope_handles_) {
-    (void)sc;
-    scope_names.push_back(name);
-  }
-  std::ranges::sort(scope_names);
-  push_u32(static_cast<uint32_t>(scope_names.size()));
-  for (const std::string& sn : scope_names) {
-    push_str(sn);
-  }
-  std::vector<std::string> builtin_names;
-  builtin_names.reserve(builtins_.size());
-  for (const auto& [name, fn] : builtins_) {
-    (void)fn;
-    builtin_names.push_back(name);
-  }
-  std::ranges::sort(builtin_names);
-  push_u32(static_cast<uint32_t>(builtin_names.size()));
-  for (const std::string& bn : builtin_names) {
-    push_str(bn);
-  }
-  return out;
-}
-
-Status DpiRuntime::RestoreMetadata(std::span<const uint8_t> data) noexcept {
-  size_t pos = 0;
-  auto read_u32 = [&](uint32_t& out) -> bool {
-    if (pos + 4u > data.size()) {
-      return false;
-    }
-    out = 0;
-    for (size_t i = 0; i < 4u; ++i) {
-      out |= static_cast<uint32_t>(data[pos++]) << (i * 8u);
-    }
-    return true;
-  };
-  auto read_str = [&](std::string& out) -> bool {
-    uint32_t len = 0;
-    if (!read_u32(len) || pos + len > data.size()) {
-      return false;
-    }
-    out.assign(reinterpret_cast<const char*>(data.data() + pos), len);
-    pos += len;
-    return true;
-  };
-  uint32_t magic = 0;
-  uint32_t nlibs = 0;
-  if (!read_u32(magic) || magic != 0x44504931u || !read_u32(nlibs)) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "invalid DPI checkpoint metadata"));
-  }
-  for (uint32_t i = 0; i < nlibs; ++i) {
-    std::string lp;
-    if (!read_str(lp)) {
-      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated DPI library path"));
-    }
-    if (std::ranges::find(lib_paths_, lp) == lib_paths_.end()) {
-      std::error_code ec;
-      if (!std::filesystem::exists(lp, ec)) {
-        return std::unexpected(Error::Make(
-            ErrorCode::kIo, fmt::format("DPI library '{}' required by checkpoint not found", lp)));
-      }
-      SVPP_RETURN_IF_ERROR(LoadLibrary(lp));
-    }
-  }
-  uint32_t nscopes = 0;
-  if (!read_u32(nscopes)) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "truncated DPI scope metadata"));
-  }
-  for (uint32_t i = 0; i < nscopes; ++i) {
-    std::string sn;
-    if (!read_str(sn)) {
-      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated DPI scope name"));
-    }
-    if (!scope_handles_.contains(sn)) {
-      scope_handles_.emplace(sn, scopes_.RegisterScope(sn));
-    }
-  }
-  if (pos < data.size()) {
-    uint32_t nbuiltins = 0;
-    if (!read_u32(nbuiltins)) {
-      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated DPI builtin metadata"));
-    }
-    for (uint32_t i = 0; i < nbuiltins; ++i) {
-      std::string bn;
-      if (!read_str(bn)) {
-        return std::unexpected(Error::Make(ErrorCode::kIo, "truncated DPI builtin name"));
-      }
-    }
-  }
-  scopes_.Activate();
   return OkStatus();
 }
 
@@ -464,6 +378,9 @@ void DpiRuntime::Attach(const ir::SimDesign& design, sim::Kernel& kernel) {
 
 void DpiRuntime::Detach() {
   if (kernel_ != nullptr) {
+    // Abort & join any suspended DPI task fibers BEFORE clearing exports, deactivating scopes,
+    // or unloading shared libraries in `~DpiRuntime()`.
+    kernel_->AbortAllDpiFibers();
     kernel_->SetDpiDispatcher(nullptr);
     kernel_ = nullptr;
   }
@@ -530,7 +447,7 @@ void* DpiRuntime::GetExportShim(std::string_view c_name) const noexcept {
 
 namespace detail {
 
-const ExportFullEntry* FindScopedExportForAbi(std::string_view name) {
+std::optional<ExportFullEntry> FindScopedExportForAbi(std::string_view name) {
   return FindScopedExport(name);
 }
 
@@ -579,39 +496,47 @@ const char* svDpiVersion(void) {
 }
 
 svScope svGetScope(void) {
-  return svpp::dpi::State().current_scope;
+  return svpp::dpi::g_current_dpi_scope;
 }
 
 svScope svSetScope(const svScope scope) {
-  svScope prev = svpp::dpi::State().current_scope;
-  svpp::dpi::State().current_scope = scope;
+  svScope prev = svpp::dpi::g_current_dpi_scope;
+  svpp::dpi::g_current_dpi_scope = scope;
   return prev;
 }
 
 const char* svGetNameFromScope(const svScope scope) {
-  const auto it = svpp::dpi::State().name_by_scope.find(scope);
-  return (it != svpp::dpi::State().name_by_scope.end()) ? it->second.c_str() : "";
+  auto& st = svpp::dpi::State();
+  std::scoped_lock lk(st.mu);
+  const auto it = st.name_by_scope.find(scope);
+  return (it != st.name_by_scope.end()) ? it->second.c_str() : "";
 }
 
 svScope svGetScopeFromName(const char* scopeName) {
   if (scopeName == nullptr) {
     return nullptr;
   }
-  const auto it = svpp::dpi::State().scope_by_name.find(scopeName);
-  return (it != svpp::dpi::State().scope_by_name.end()) ? it->second : nullptr;
+  auto& st = svpp::dpi::State();
+  std::scoped_lock lk(st.mu);
+  const auto it = st.scope_by_name.find(scopeName);
+  return (it != st.scope_by_name.end()) ? it->second : nullptr;
 }
 
 int svPutUserData(const svScope scope, void* userKey, void* userData) {
   if (scope == nullptr || userKey == nullptr) {
     return -1;
   }
-  svpp::dpi::State().user_data[scope][userKey] = userData;
+  auto& st = svpp::dpi::State();
+  std::scoped_lock lk(st.mu);
+  st.user_data[scope][userKey] = userData;
   return 0;
 }
 
 void* svGetUserData(const svScope scope, void* userKey) {
-  const auto sit = svpp::dpi::State().user_data.find(scope);
-  if (sit == svpp::dpi::State().user_data.end()) {
+  auto& st = svpp::dpi::State();
+  std::scoped_lock lk(st.mu);
+  const auto sit = st.user_data.find(scope);
+  if (sit == st.user_data.end()) {
     return nullptr;
   }
   const auto kit = sit->second.find(userKey);
@@ -681,8 +606,8 @@ int svpp_dpi_invoke_export_args(const char* name, int nargs, const int64_t* in_a
     return -1;
   }
   svpp::dpi::detail::ScopedDpiScopeGuard scope_guard;
-  const svpp::dpi::ExportFullEntry* fe = svpp::dpi::FindScopedExport(name);
-  if (fe == nullptr || !fe->invoke) {
+  const auto fe = svpp::dpi::FindScopedExport(name);
+  if (!fe.has_value() || !fe->invoke) {
     return -1;
   }
   const auto n = static_cast<size_t>(nargs);
@@ -702,12 +627,13 @@ int svpp_dpi_invoke_export_args(const char* name, int nargs, const int64_t* in_a
   }
   if (out_args != nullptr) {
     for (size_t i = 0; i < n && i < sv_args.size(); ++i) {
-      out_args[i] =
-          static_cast<int64_t>(sv_args[i].Resize(64, sv_args[i].IsSigned()).ToU64().value_or(0));
+      out_args[i] = static_cast<int64_t>(
+          sv_args[i].ToTwoState().Resize(64, sv_args[i].IsSigned()).ToU64().value_or(0));
     }
   }
   if (ret_val != nullptr) {
-    *ret_val = static_cast<int64_t>(res->Resize(64, res->IsSigned()).ToU64().value_or(0));
+    *ret_val =
+        static_cast<int64_t>(res->ToTwoState().Resize(64, res->IsSigned()).ToU64().value_or(0));
   }
   return 0;
 }
@@ -718,8 +644,8 @@ int svpp_dpi_invoke_export_logic(const char* name, int nargs, svLogicVecVal* con
     return -1;
   }
   svpp::dpi::detail::ScopedDpiScopeGuard scope_guard;
-  const svpp::dpi::ExportFullEntry* fe = svpp::dpi::FindScopedExport(name);
-  if (fe == nullptr || !fe->invoke || fe->sub == nullptr) {
+  const auto fe = svpp::dpi::FindScopedExport(name);
+  if (!fe.has_value() || !fe->invoke || fe->sub == nullptr) {
     return -1;
   }
   const auto n = static_cast<size_t>(nargs);
@@ -728,8 +654,12 @@ int svpp_dpi_invoke_export_logic(const char* name, int nargs, svLogicVecVal* con
   for (size_t i = 0; i < n; ++i) {
     const uint32_t w = (i < fe->sub->args.size()) ? fe->sub->args[i].width : 32u;
     const bool sg = (i < fe->sub->args.size()) ? fe->sub->args[i].is_signed : false;
-    const svLogicVecVal* vp = (vec_args != nullptr) ? vec_args[i] : nullptr;
-    sv_args.push_back(svpp::dpi::SvLogicVecToLogic4(vp, w, sg));
+    if (i < fe->sub->args.size() && fe->sub->args[i].dir == svpp::ir::ArgDir::kOutput) {
+      sv_args.push_back(svpp::Logic4::AllX(w, sg));
+    } else {
+      const svLogicVecVal* vp = (vec_args != nullptr) ? vec_args[i] : nullptr;
+      sv_args.push_back(svpp::dpi::SvLogicVecToLogic4(vp, w, sg));
+    }
   }
   auto res = fe->invoke(sv_args);
   if (!res.has_value()) {
@@ -762,8 +692,8 @@ int svpp_dpi_invoke_export_task(const char* name, int nargs, const int64_t* in_a
     return -1;
   }
   svpp::dpi::detail::ScopedDpiScopeGuard scope_guard;
-  const svpp::dpi::ExportFullEntry* fe = svpp::dpi::FindScopedExport(name);
-  if (fe != nullptr && fe->sub != nullptr && fe->sub->is_task) {
+  const auto fe = svpp::dpi::FindScopedExport(name);
+  if (fe.has_value() && fe->sub != nullptr && fe->sub->is_task) {
     const auto n = static_cast<size_t>(nargs);
     std::vector<svpp::sim::DpiArgVal> sv_args;
     sv_args.reserve(n);
@@ -783,8 +713,11 @@ int svpp_dpi_invoke_export_task(const char* name, int nargs, const int64_t* in_a
       }
       if (out_args != nullptr) {
         for (size_t i = 0; i < n && i < sv_args.size(); ++i) {
-          out_args[i] = static_cast<int64_t>(
-              sv_args[i].bits.Resize(64, sv_args[i].bits.IsSigned()).ToU64().value_or(0));
+          out_args[i] = static_cast<int64_t>(sv_args[i]
+                                                 .bits.ToTwoState()
+                                                 .Resize(64, sv_args[i].bits.IsSigned())
+                                                 .ToU64()
+                                                 .value_or(0));
         }
       }
       return 0;

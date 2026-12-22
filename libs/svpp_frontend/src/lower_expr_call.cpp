@@ -146,8 +146,12 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
       ir::IrExprPtr ia;
       if (sf.kind == ir::SysFuncKind::kSformatf &&
           TryLookupUnpackedArrayArg(*a, sidx, fb).has_value()) {
-        auto arr_fmt = TryLowerFormatArgExpr(*a, sidx, fb, pkg_ctx);
-        SVPP_ASSIGN_OR_RETURN(ia, std::move(*arr_fmt));
+        if (auto arr_fmt = TryLowerFormatArgExpr(*a, sidx, fb, pkg_ctx); arr_fmt.has_value()) {
+          SVPP_ASSIGN_OR_RETURN(ia, std::move(*arr_fmt));
+        } else {
+          SVPP_ASSIGN_OR_RETURN(ia, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
+          AttachFormatPrintInfo(*ia, *a, sidx, fb);
+        }
       } else {
         SVPP_ASSIGN_OR_RETURN(ia, LowerExpr(*a, sidx, fb, nullptr, pkg_ctx));
         if (sf.kind == ir::SysFuncKind::kSformatf) {

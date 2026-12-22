@@ -405,7 +405,7 @@ void CodeCoverageCollector::RecordConditionEval(const ir::IrExpr* cond_expr, uin
     }
   }
   // Exact order-independent overflow storage when more than 64 distinct truth rows occur.
-  std::lock_guard<std::mutex> lk(cm.overflow_mu);
+  std::scoped_lock lk(cm.overflow_mu);
   cm.overflow_rows[packed] += 1u;
 }
 

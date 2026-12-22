@@ -2,7 +2,7 @@
 # Run: doxygen docs/api/Doxyfile
 
 PROJECT_NAME           = "sv++ (SVPP)"
-PROJECT_NUMBER         = 1.13.0
+PROJECT_NUMBER         = 1.13.1
 PROJECT_BRIEF          = "C++23 IEEE 1800-2023 SystemVerilog, UVM 1.2/2020, UPF 3.1, SystemC 3.0 & SystemC-AMS Simulator"
 OUTPUT_DIRECTORY       = out/docs/doxygen/public
 INPUT                  = libs/svpp_sdk/include \

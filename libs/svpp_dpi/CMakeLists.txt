@@ -1,5 +1,6 @@
 add_library(svpp_dpi STATIC
   src/dpi.cpp
+  src/dpi_checkpoint.cpp
   src/dpi_open_array.cpp
   src/dpi_open_array_abi.cpp
   src/dpi_fiber_abi.cpp

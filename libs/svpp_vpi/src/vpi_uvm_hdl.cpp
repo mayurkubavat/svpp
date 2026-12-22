@@ -130,8 +130,8 @@ std::optional<ResolvedVpiTarget> ResolveVpiPath(VpiSession::Impl& ctx, std::stri
 
   // Fast path: direct VPI lookup (handles plain signals, generate scopes, struct members).
   if (vpiHandle direct = vpi_handle_by_name(norm.c_str(), nullptr); direct != nullptr) {
-    const auto* obj = static_cast<const HandleObj*>(direct);
-    if (obj->in_use &&
+    const HandleObj* obj = ctx.ResolveHandle(direct);
+    if (obj != nullptr &&
         (obj->kind == HandleKind::kSignal || obj->kind == HandleKind::kArrayWord ||
          obj->kind == HandleKind::kBitSelect || obj->kind == HandleKind::kStructMember ||
          obj->kind == HandleKind::kParameter)) {
@@ -141,7 +141,7 @@ std::optional<ResolvedVpiTarget> ResolveVpiPath(VpiSession::Impl& ctx, std::stri
           .owns_transient = !obj->is_static,
       };
     }
-    if (!obj->is_static) {
+    if (obj != nullptr && !obj->is_static) {
       (void)vpi_release_handle(direct);
     }
   }
@@ -155,7 +155,11 @@ std::optional<ResolvedVpiTarget> ResolveVpiPath(VpiSession::Impl& ctx, std::stri
   if (cur == nullptr) {
     return std::nullopt;
   }
-  bool cur_transient = !static_cast<const HandleObj*>(cur)->is_static;
+  const HandleObj* cur_obj = ctx.ResolveHandle(cur);
+  if (cur_obj == nullptr) {
+    return std::nullopt;
+  }
+  bool cur_transient = !cur_obj->is_static;
 
   for (int32_t idx : ps.trailing_indices) {
     vpiHandle next = vpi_handle_by_index(cur, idx);
@@ -166,12 +170,16 @@ std::optional<ResolvedVpiTarget> ResolveVpiPath(VpiSession::Impl& ctx, std::stri
       return std::nullopt;
     }
     cur = next;
-    cur_transient = !static_cast<const HandleObj*>(cur)->is_static;
+    cur_obj = ctx.ResolveHandle(cur);
+    if (cur_obj == nullptr) {
+      return std::nullopt;
+    }
+    cur_transient = !cur_obj->is_static;
   }
 
   if (ps.has_part_select) {
-    const auto* obj = static_cast<const HandleObj*>(cur);
-    if (!obj->in_use || obj->kind != HandleKind::kSignal ||
+    const HandleObj* obj = ctx.ResolveHandle(cur);
+    if (obj == nullptr || obj->kind != HandleKind::kSignal ||
         obj->index >= ctx.design.signals.size()) {
       if (cur_transient) {
         (void)vpi_release_handle(cur);
@@ -198,8 +206,8 @@ std::optional<ResolvedVpiTarget> ResolveVpiPath(VpiSession::Impl& ctx, std::stri
     };
   }
 
-  const auto* obj = static_cast<const HandleObj*>(cur);
-  if (!obj->in_use ||
+  const HandleObj* obj = ctx.ResolveHandle(cur);
+  if (obj == nullptr ||
       (obj->kind != HandleKind::kSignal && obj->kind != HandleKind::kArrayWord &&
        obj->kind != HandleKind::kBitSelect && obj->kind != HandleKind::kStructMember &&
        obj->kind != HandleKind::kParameter)) {
@@ -215,7 +223,8 @@ std::optional<ResolvedVpiTarget> ResolveVpiPath(VpiSession::Impl& ctx, std::stri
   };
 }
 
-Logic4 ReadHandleAsLogic4(vpiHandle h, uint32_t width) {
+Logic4 ReadHandleAsLogic4(VpiSession::Impl& ctx, vpiHandle h, uint32_t width) {
+  ctx.last_vec_word_count = 0u;
   s_vpi_value vv{};
   vv.format = vpiVectorVal;
   vpi_get_value(h, &vv);
@@ -224,7 +233,8 @@ Logic4 ReadHandleAsLogic4(vpiHandle h, uint32_t width) {
   std::vector<uint32_t> val(nwords, 0u);
   std::vector<uint32_t> xz(nwords, 0u);
   if (vv.value.vector != nullptr) {
-    for (size_t i = 0; i < nwords; ++i) {
+    const size_t avail = std::min(nwords, ctx.last_vec_word_count);
+    for (size_t i = 0; i < avail; ++i) {
       xz[i] = vv.value.vector[i].bval;
       val[i] = vv.value.vector[i].aval ^ vv.value.vector[i].bval;
     }
@@ -291,7 +301,12 @@ std::optional<uint32_t> TargetBitWidth(VpiSession::Impl& impl, std::string_view 
   }
   const uint32_t w = tgt->is_part_select ? tgt->part_width : HandleWidth(tgt->handle);
   ReleaseTarget(*tgt);
-  return std::clamp<uint32_t>(w, 1u, kDefaultUvmHdlMaxWidth);
+  if (w == 0u || w > kDefaultUvmHdlMaxWidth) {
+    impl.RecordError(vpiError, "UVM_HDL_WIDTH_EXCEEDED",
+                     "uvm_hdl target width exceeds UVM_HDL_MAX_WIDTH (1024 bits)");
+    return std::nullopt;
+  }
+  return w;
 }
 
 }  // namespace
@@ -301,7 +316,8 @@ bool VpiSession::Impl::CheckPath(std::string_view path) {
   if (!tgt.has_value()) {
     return false;
   }
-  const bool allowed = IsHandleVpiAllowed(*this, *static_cast<const HandleObj*>(tgt->handle));
+  const HandleObj* obj = ResolveHandle(tgt->handle);
+  const bool allowed = (obj != nullptr) && IsHandleVpiAllowed(*this, *obj);
   ReleaseTarget(*tgt);
   return allowed;
 }
@@ -311,13 +327,13 @@ std::optional<Logic4> VpiSession::Impl::Read(std::string_view path, uint32_t out
   if (!tgt.has_value()) {
     return std::nullopt;
   }
-  const auto* obj = static_cast<const HandleObj*>(tgt->handle);
-  if (!IsHandleVpiAllowed(*this, *obj)) {
+  const HandleObj* obj = ResolveHandle(tgt->handle);
+  if (obj == nullptr || !IsHandleVpiAllowed(*this, *obj)) {
     ReleaseTarget(*tgt);
     return std::nullopt;
   }
   const uint32_t full_w = HandleWidth(tgt->handle);
-  Logic4 val = ReadHandleAsLogic4(tgt->handle, full_w);
+  Logic4 val = ReadHandleAsLogic4(*this, tgt->handle, full_w);
   if (tgt->is_part_select) {
     val = ExtractBitSlice(val, tgt->part_lsb_offset, tgt->part_width, false);
   }
@@ -333,7 +349,7 @@ bool VpiSession::Impl::Deposit(std::string_view path, const Logic4& value) {
   const uint32_t full_w = HandleWidth(tgt->handle);
   bool ok = false;
   if (tgt->is_part_select) {
-    Logic4 cur = ReadHandleAsLogic4(tgt->handle, full_w);
+    Logic4 cur = ReadHandleAsLogic4(*this, tgt->handle, full_w);
     for (uint32_t b = 0; b < tgt->part_width && (tgt->part_lsb_offset + b) < full_w; ++b) {
       cur.SetBit(tgt->part_lsb_offset + b, value.Bit(b));
     }
@@ -353,11 +369,13 @@ bool VpiSession::Impl::Force(std::string_view path, const Logic4& value) {
   const uint32_t full_w = HandleWidth(tgt->handle);
   bool ok = false;
   if (tgt->is_part_select) {
-    Logic4 cur = ReadHandleAsLogic4(tgt->handle, full_w);
-    for (uint32_t b = 0; b < tgt->part_width && (tgt->part_lsb_offset + b) < full_w; ++b) {
-      cur.SetBit(tgt->part_lsb_offset + b, value.Bit(b));
+    const HandleObj* obj = ResolveHandle(tgt->handle);
+    if (obj != nullptr && obj->kind == HandleKind::kSignal && IsHandleVpiAllowed(*this, *obj) &&
+        obj->index < design.signals.size()) {
+      const SignalId sid(obj->index);
+      inertial_gen[sid.raw] += 1u;
+      ok = kernel.ExternalForceSlice(sid, tgt->part_lsb_offset, tgt->part_width, value).has_value();
     }
-    ok = WriteHandleFromLogic4(tgt->handle, cur, vpiForceFlag);
   } else {
     ok = WriteHandleFromLogic4(tgt->handle, value.Resize(full_w, false), vpiForceFlag);
   }
@@ -370,7 +388,18 @@ bool VpiSession::Impl::Release(std::string_view path) {
   if (!tgt.has_value()) {
     return false;
   }
-  const bool ok = vpi_put_value(tgt->handle, nullptr, nullptr, vpiReleaseFlag) != nullptr;
+  bool ok = false;
+  if (tgt->is_part_select) {
+    const HandleObj* obj = ResolveHandle(tgt->handle);
+    if (obj != nullptr && obj->kind == HandleKind::kSignal && IsHandleVpiAllowed(*this, *obj) &&
+        obj->index < design.signals.size()) {
+      const SignalId sid(obj->index);
+      inertial_gen[sid.raw] += 1u;
+      ok = kernel.ExternalReleaseSlice(sid, tgt->part_lsb_offset, tgt->part_width).has_value();
+    }
+  } else {
+    ok = vpi_put_value(tgt->handle, nullptr, nullptr, vpiReleaseFlag) != nullptr;
+  }
   ReleaseTarget(*tgt);
   return ok;
 }

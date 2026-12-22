@@ -62,9 +62,10 @@ Logic4 PackedStringToLogic4(const char* s, uint32_t width) {
   for (size_t i = 0u; i < nbytes; ++i) {
     const auto byte = static_cast<uint8_t>(s[len - 1u - i]);
     for (uint32_t bit = 0u; bit < 8u; ++bit) {
-      const uint32_t idx = static_cast<uint32_t>(i * 8u + bit);
+      const auto idx = static_cast<uint32_t>(i * 8u + bit);
       if (idx < w) {
-        out.SetBit(idx, ((byte >> bit) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
+        out.SetBit(idx,
+                   ((static_cast<uint32_t>(byte) >> bit) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
       }
     }
   }
@@ -111,7 +112,9 @@ void MarshalOpenArrayToBox(const sim::DpiOpenArrayData& src, OpenArrayBox& box) 
   box.elem_signed = src.elem_signed;
   box.elem_four_state = src.elem_four_state;
   box.elem_dpi_type = src.elem_dpi_type;
-  box.total_elems = src.elements.size();
+  box.total_elems = (box.elem_dpi_type == ir::DpiTypeKind::kString && !src.str_elements.empty())
+                        ? src.str_elements.size()
+                        : src.elements.size();
 
   if (box.dims.empty()) {
     const int32_t right_bound =
@@ -176,8 +179,8 @@ void MarshalOpenArrayToBox(const sim::DpiOpenArrayData& src, OpenArrayBox& box) 
       box.elem_stride_bytes = sizeof(int64_t);
       box.buf_i64.resize(box.total_elems, 0);
       for (size_t i = 0; i < box.total_elems; ++i) {
-        box.buf_i64[i] =
-            static_cast<int64_t>(src.elements[i].Resize(64, box.elem_signed).ToU64().value_or(0));
+        box.buf_i64[i] = static_cast<int64_t>(
+            src.elements[i].ToTwoState().Resize(64, box.elem_signed).ToU64().value_or(0));
       }
       break;
     }
@@ -207,7 +210,8 @@ void MarshalOpenArrayToBox(const sim::DpiOpenArrayData& src, OpenArrayBox& box) 
       box.elem_stride_bytes = sizeof(uint32_t);
       box.buf_u32.resize(box.total_elems, 0u);
       for (size_t i = 0; i < box.total_elems; ++i) {
-        box.buf_u32[i] = static_cast<uint32_t>(src.elements[i].ToU64().value_or(0));
+        box.buf_u32[i] = static_cast<uint32_t>(
+            src.elements[i].ToTwoState().Resize(32, false).ToU64().value_or(0));
       }
       break;
     }
@@ -216,7 +220,13 @@ void MarshalOpenArrayToBox(const sim::DpiOpenArrayData& src, OpenArrayBox& box) 
       box.buf_string_storage.resize(box.total_elems);
       box.buf_cstr.resize(box.total_elems, nullptr);
       for (size_t i = 0; i < box.total_elems; ++i) {
-        box.buf_string_storage[i] = Logic4ToPackedString(src.elements[i]);
+        if (i < src.str_elements.size()) {
+          box.buf_string_storage[i] = src.str_elements[i];
+        } else if (i < src.elements.size()) {
+          box.buf_string_storage[i] = Logic4ToPackedString(src.elements[i]);
+        } else {
+          box.buf_string_storage[i].clear();
+        }
         box.buf_cstr[i] = box.buf_string_storage[i].c_str();
       }
       break;
@@ -226,8 +236,113 @@ void MarshalOpenArrayToBox(const sim::DpiOpenArrayData& src, OpenArrayBox& box) 
       box.elem_stride_bytes = sizeof(int32_t);
       box.buf_i32.resize(box.total_elems, 0);
       for (size_t i = 0; i < box.total_elems; ++i) {
-        box.buf_i32[i] =
-            static_cast<int32_t>(src.elements[i].Resize(32, box.elem_signed).ToU64().value_or(0));
+        box.buf_i32[i] = static_cast<int32_t>(
+            src.elements[i].ToTwoState().Resize(32, box.elem_signed).ToU64().value_or(0));
+      }
+      break;
+    }
+  }
+}
+
+void WritebackOpenArrayToBoxInPlace(const sim::DpiOpenArrayData& src, OpenArrayBox& box) {
+  switch (box.elem_dpi_type) {
+    case ir::DpiTypeKind::kLogicVec: {
+      const size_t wpe = box.WordsPerElem();
+      const size_t n = std::min(box.total_elems, src.elements.size());
+      for (size_t i = 0; i < n; ++i) {
+        const auto vec =
+            Logic4ToSvLogicVec(src.elements[i].Resize(box.elem_width, box.elem_signed));
+        const size_t copy_n = std::min(wpe, vec.size());
+        for (size_t w = 0; w < copy_n && (i * wpe + w) < box.buf_logic_vec.size(); ++w) {
+          box.buf_logic_vec[i * wpe + w] = vec[w];
+        }
+      }
+      break;
+    }
+    case ir::DpiTypeKind::kBitVec: {
+      const size_t wpe = box.WordsPerElem();
+      const size_t n = std::min(box.total_elems, src.elements.size());
+      for (size_t i = 0; i < n; ++i) {
+        const auto vec = Logic4ToSvBitVec(src.elements[i].Resize(box.elem_width, box.elem_signed));
+        const size_t copy_n = std::min(wpe, vec.size());
+        for (size_t w = 0; w < copy_n && (i * wpe + w) < box.buf_bit_vec.size(); ++w) {
+          box.buf_bit_vec[i * wpe + w] = vec[w];
+        }
+      }
+      break;
+    }
+    case ir::DpiTypeKind::kLogicScalar: {
+      const size_t n =
+          std::min({box.total_elems, box.buf_logic_scalar.size(), src.elements.size()});
+      for (size_t i = 0; i < n; ++i) {
+        box.buf_logic_scalar[i] = Bit4ToSvLogic(src.elements[i].Bit(0));
+      }
+      break;
+    }
+    case ir::DpiTypeKind::kBitScalar: {
+      const size_t n = std::min({box.total_elems, box.buf_bit_scalar.size(), src.elements.size()});
+      for (size_t i = 0; i < n; ++i) {
+        box.buf_bit_scalar[i] = (src.elements[i].Bit(0) == Bit4::kOne) ? sv_1 : sv_0;
+      }
+      break;
+    }
+    case ir::DpiTypeKind::kInt64:
+    case ir::DpiTypeKind::kChandle: {
+      const size_t n = std::min({box.total_elems, box.buf_i64.size(), src.elements.size()});
+      for (size_t i = 0; i < n; ++i) {
+        box.buf_i64[i] = static_cast<int64_t>(
+            src.elements[i].ToTwoState().Resize(64, box.elem_signed).ToU64().value_or(0));
+      }
+      break;
+    }
+    case ir::DpiTypeKind::kReal: {
+      const size_t n = std::min({box.total_elems, box.buf_real.size(), src.elements.size()});
+      for (size_t i = 0; i < n; ++i) {
+        const uint64_t raw = src.elements[i].Resize(64, false).ToU64().value_or(0);
+        double d = 0.0;
+        std::memcpy(&d, &raw, sizeof(double));
+        box.buf_real[i] = d;
+      }
+      break;
+    }
+    case ir::DpiTypeKind::kShortReal: {
+      const size_t n = std::min({box.total_elems, box.buf_shortreal.size(), src.elements.size()});
+      for (size_t i = 0; i < n; ++i) {
+        const uint64_t raw = src.elements[i].Resize(64, false).ToU64().value_or(0);
+        double d = 0.0;
+        std::memcpy(&d, &raw, sizeof(double));
+        box.buf_shortreal[i] = static_cast<float>(d);
+      }
+      break;
+    }
+    case ir::DpiTypeKind::kUint32: {
+      const size_t n = std::min({box.total_elems, box.buf_u32.size(), src.elements.size()});
+      for (size_t i = 0; i < n; ++i) {
+        box.buf_u32[i] = static_cast<uint32_t>(
+            src.elements[i].ToTwoState().Resize(32, false).ToU64().value_or(0));
+      }
+      break;
+    }
+    case ir::DpiTypeKind::kString: {
+      const size_t n = std::min(box.total_elems, box.buf_string_storage.size());
+      for (size_t i = 0; i < n; ++i) {
+        if (i < src.str_elements.size()) {
+          box.buf_string_storage[i] = src.str_elements[i];
+        } else if (i < src.elements.size()) {
+          box.buf_string_storage[i] = Logic4ToPackedString(src.elements[i]);
+        }
+        if (i < box.buf_cstr.size()) {
+          box.buf_cstr[i] = box.buf_string_storage[i].c_str();
+        }
+      }
+      break;
+    }
+    case ir::DpiTypeKind::kVoid:
+    case ir::DpiTypeKind::kInt32: {
+      const size_t n = std::min({box.total_elems, box.buf_i32.size(), src.elements.size()});
+      for (size_t i = 0; i < n; ++i) {
+        box.buf_i32[i] = static_cast<int32_t>(
+            src.elements[i].ToTwoState().Resize(32, box.elem_signed).ToU64().value_or(0));
       }
       break;
     }
@@ -235,7 +350,13 @@ void MarshalOpenArrayToBox(const sim::DpiOpenArrayData& src, OpenArrayBox& box) 
 }
 
 void MarshalBoxToOpenArray(const OpenArrayBox& box, sim::DpiOpenArrayData& dst) {
+  dst.dims = box.dims;
+  dst.elem_width = box.elem_width;
+  dst.elem_signed = box.elem_signed;
+  dst.elem_four_state = box.elem_four_state;
+  dst.elem_dpi_type = box.elem_dpi_type;
   dst.elements.resize(box.total_elems);
+  dst.str_elements.clear();
   switch (box.elem_dpi_type) {
     case ir::DpiTypeKind::kLogicVec: {
       const size_t wpe = box.WordsPerElem();
@@ -298,7 +419,9 @@ void MarshalBoxToOpenArray(const OpenArrayBox& box, sim::DpiOpenArrayData& dst) 
       break;
     }
     case ir::DpiTypeKind::kString: {
+      dst.str_elements.resize(box.total_elems);
       for (size_t i = 0; i < box.total_elems; ++i) {
+        dst.str_elements[i] = (box.buf_cstr[i] != nullptr) ? std::string(box.buf_cstr[i]) : "";
         dst.elements[i] = PackedStringToLogic4(box.buf_cstr[i], box.elem_width);
       }
       break;
@@ -317,9 +440,9 @@ bool NormalizeDimIndex(const ir::ArrayDimInfo& dim, int idx, size_t& out_norm) n
   if (dim.count == 0u) {
     return false;
   }
-  const int64_t idx64 = static_cast<int64_t>(idx);
-  const int64_t left64 = static_cast<int64_t>(dim.left);
-  const int64_t right64 = static_cast<int64_t>(dim.right);
+  const auto idx64 = static_cast<int64_t>(idx);
+  const auto left64 = static_cast<int64_t>(dim.left);
+  const auto right64 = static_cast<int64_t>(dim.right);
   if (left64 <= right64) {
     if (idx64 < left64 || idx64 > right64) {
       return false;

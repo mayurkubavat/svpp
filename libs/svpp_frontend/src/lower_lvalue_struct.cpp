@@ -290,8 +290,9 @@ const lang::ResolvedType* Lowerer::LookupSubprogramArgType(uint32_t sub_id, size
           walk = design_.classes[walk.Index()].base_class;
         }
       }
-      if (ps.scope_idx.has_value() && scopes_[*ps.scope_idx].elab != nullptr) {
-        const auto& tds = scopes_[*ps.scope_idx].elab->typedefs;
+      if (const auto sidx_opt = ps.scope_idx;
+          sidx_opt.has_value() && scopes_[*sidx_opt].elab != nullptr) {
+        const auto& tds = scopes_[*sidx_opt].elab->typedefs;
         if (const auto it = tds.find(dt.type_name); it != tds.end()) {
           return &it->second;
         }

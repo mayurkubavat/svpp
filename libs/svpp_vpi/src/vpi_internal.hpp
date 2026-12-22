@@ -58,10 +58,11 @@ struct HandleObj {
   uint32_t dim_depth = 0;   ///< For `kArraySlice`/`kArrayWord`: number of dimensions indexed
   int32_t user_index = 0;   ///< SV user index for `vpiIndex` (`kBitSelect`, `kArrayWord`, etc.)
   int32_t const_int = 0;    ///< Value for `kConstInt`
-  uint32_t pool_slot = 0;   ///< Slot index in `transient_pool` (when `!is_static`)
+  uint32_t pool_slot = 0;   ///< Slot index in `static_handles` or `transient_pool`
   uint32_t generation = 0;  ///< ABA guard for recycled transient handles
-  bool is_static = true;    ///< True for permanent structural handles
-  bool in_use = true;       ///< False when sitting in `free_transient_slots`
+  vpiHandle self_handle = nullptr;  ///< Tagged opaque `vpiHandle` encoding `(tag, slot, gen)`
+  bool is_static = true;            ///< True for permanent structural handles
+  bool in_use = true;               ///< False when sitting in `free_transient_slots`
   std::vector<vpiHandle> iter_items;
   size_t iter_pos = 0;
 };
@@ -105,13 +106,15 @@ struct RegisteredCb {
   PLI_INT32 value_format = vpiSuppressVal;
   uint32_t generation = 0;
   // Indexed watcher metadata for O(1) lookup & unregister.
+  bool has_watch_obj = false;
   HandleKind watch_kind = HandleKind::kScope;
   uint32_t watch_primary = 0;    ///< SignalId or ArrayId index
   uint32_t watch_secondary = 0;  ///< Bit offset / field_idx / linear array elem idx
   bool active = false;
 };
 
-uint64_t ReadVpiTime(p_vpi_time tp) noexcept;
+uint64_t ReadVpiTime(p_vpi_time tp, const ir::TimescaleInfo& ts,
+                     int32_t global_precision_exp) noexcept;
 void FillVpiValue(const Logic4& lv, p_vpi_value value_p, bool is_real, VpiSession::Impl& ctx);
 Logic4 DecodeVpiValue(p_vpi_value value_p, uint32_t width, bool is_signed, bool is_real);
 void CollectDelayIterItems(VpiSession::Impl& ctx, PLI_INT32 type, ScopeId scope_id,
@@ -135,9 +138,9 @@ inline constexpr uint64_t MakeArrayWatchKey(uint32_t arr_idx, uint32_t linear_id
   if (sig.width == 0u) {
     return std::nullopt;
   }
-  const int64_t idx64 = static_cast<int64_t>(indx);
-  const int64_t msb64 = static_cast<int64_t>(sig.msb);
-  const int64_t lsb64 = static_cast<int64_t>(sig.lsb);
+  const auto idx64 = static_cast<int64_t>(indx);
+  const auto msb64 = static_cast<int64_t>(sig.msb);
+  const auto lsb64 = static_cast<int64_t>(sig.lsb);
   if (msb64 >= lsb64) {
     if (idx64 < lsb64 || idx64 > msb64) {
       return std::nullopt;
@@ -229,12 +232,14 @@ struct VpiSession::Impl final : public sim::PhaseHook,
   size_t str_ring_pos = 0;
   std::array<std::vector<s_vpi_vecval_vpi>, kVecRingSize> vec_ring;
   size_t vec_ring_pos = 0;
+  size_t last_vec_word_count = 0;
   std::array<s_vpi_strengthval, kStrRingSize> strength_ring{};
   size_t strength_ring_pos = 0;
+  std::shared_ptr<bool> alive_token = std::make_shared<bool>(true);
 
   // Persistent simulator info for `vpi_get_vlog_info` (never evicted by scratch rings).
   std::string product_name = "svpp";
-  std::string product_version = "1.13.0";
+  std::string product_version = "1.13.1";
   std::vector<std::string> vlog_args;
   std::vector<PLI_BYTE8*> vlog_argv_ptrs;
 
@@ -250,6 +255,10 @@ struct VpiSession::Impl final : public sim::PhaseHook,
   ~Impl() override;
 
   void BuildGenScopeHierarchy();
+  [[nodiscard]] static vpiHandle EncodeStaticHandle(uint32_t slot) noexcept;
+  [[nodiscard]] static vpiHandle EncodeTransientHandle(uint32_t slot, uint32_t gen) noexcept;
+  [[nodiscard]] HandleObj* ResolveHandle(vpiHandle raw) noexcept;
+  [[nodiscard]] const HandleObj* ResolveHandle(vpiHandle raw) const noexcept;
   vpiHandle AllocStatic(HandleKind kind, uint32_t index, uint32_t sub_index = 0);
   HandleObj* AllocTransient(HandleKind kind);
   void FreeTransient(vpiHandle raw);
@@ -268,7 +277,8 @@ struct VpiSession::Impl final : public sim::PhaseHook,
   void FireOneCallback(uint32_t idx, uint32_t expected_gen, const Logic4* val_override = nullptr,
                        const std::string* str_override = nullptr);
   void FireReason(PLI_INT32 reason);
-  void FireSignalReason(PLI_INT32 reason, vpiHandle target, const Logic4* val_override);
+  void FireSignalReason(PLI_INT32 reason, const HandleObj& target_obj, const Logic4* full_sig_val,
+                        const Logic4* target_val);
   void OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
                      ProcessId driver) override;
   void OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr, uint32_t linear_idx,
@@ -313,8 +323,8 @@ struct VpiSession::Impl final : public sim::PhaseHook,
       prev_hook->OnPostponed(time, state);
     }
   }
-  Result<std::vector<uint8_t>> SerializeMetadata() const noexcept override;
-  Status RestoreMetadata(std::span<const uint8_t> data, uint64_t restored_time) noexcept override;
+  Result<std::vector<uint8_t>> SerializeMetadata() const override;
+  Status RestoreMetadata(std::span<const uint8_t> data, uint64_t restored_time) override;
 
   // IEEE 1800.2-2020 §21 VPI-backed UVM HDL backdoor overrides (`vpi_uvm_hdl.cpp`).
   bool CheckPath(std::string_view path) override;
@@ -325,28 +335,70 @@ struct VpiSession::Impl final : public sim::PhaseHook,
   std::optional<Logic4> ReleaseAndRead(std::string_view path, uint32_t out_width) override;
 };
 
+/// Walks the full ancestor chain of `sc` to enforce IEEE 1735-2014 IP protection transitively.
+/// When `include_self` is false, checks all strict ancestors of `sc` (so encrypted IP's top module
+/// instance and ports remain visible while all internal sub-scopes are hidden).
+[[nodiscard]] inline bool IsScopeHierarchyVpiAllowed(const ir::SimDesign& design, ScopeId sc,
+                                                     bool include_self) noexcept {
+  if (!sc.IsValid() || sc.Index() >= design.scopes.size()) {
+    return true;
+  }
+  ScopeId cur = include_self ? sc : design.scopes[sc.Index()].parent;
+  size_t steps = 0u;
+  while (cur.IsValid() && cur.Index() < design.scopes.size() && steps <= design.scopes.size()) {
+    if (!design.IsScopeVpiAllowed(cur)) {
+      return false;
+    }
+    cur = design.scopes[cur.Index()].parent;
+    ++steps;
+  }
+  return true;
+}
+
 /// Returns false if IEEE 1735-2014 IP protection rights forbid VPI introspection of `obj`.
 [[nodiscard]] inline bool IsHandleVpiAllowed(const VpiSession::Impl& ctx,
                                              const HandleObj& obj) noexcept {
   switch (obj.kind) {
+    case HandleKind::kScope:
+      return IsScopeHierarchyVpiAllowed(ctx.design, ScopeId(obj.index), /*include_self=*/false);
     case HandleKind::kSignal:
     case HandleKind::kBitSelect:
-    case HandleKind::kStructMember:
-      return ctx.design.IsSignalVpiAllowed(SignalId(obj.index));
+    case HandleKind::kStructMember: {
+      const SignalId sid(obj.index);
+      if (!ctx.design.IsSignalVpiAllowed(sid)) {
+        return false;
+      }
+      if (obj.index < ctx.design.signals.size() && ctx.design.signals[obj.index].scope.IsValid()) {
+        return IsScopeHierarchyVpiAllowed(ctx.design, ctx.design.signals[obj.index].scope,
+                                          /*include_self=*/false);
+      }
+      return true;
+    }
     case HandleKind::kArray:
     case HandleKind::kArraySlice:
-    case HandleKind::kArrayWord:
-      return ctx.design.IsArrayVpiAllowed(ArrayId(obj.index));
+    case HandleKind::kArrayWord: {
+      const ArrayId aid(obj.index);
+      if (!ctx.design.IsArrayVpiAllowed(aid)) {
+        return false;
+      }
+      if (obj.index < ctx.design.arrays.size() && ctx.design.arrays[obj.index].scope.IsValid()) {
+        return IsScopeHierarchyVpiAllowed(ctx.design, ctx.design.arrays[obj.index].scope,
+                                          /*include_self=*/false);
+      }
+      return true;
+    }
     case HandleKind::kParameter:
-      return ctx.design.IsScopeVpiAllowed(ScopeId(obj.index));
+      return IsScopeHierarchyVpiAllowed(ctx.design, ScopeId(obj.index), /*include_self=*/true);
     case HandleKind::kGenScopeArray:
       if (obj.index < ctx.gen_arrays.size() && ctx.gen_arrays[obj.index].owner_scope.IsValid()) {
-        return ctx.design.IsScopeVpiAllowed(ctx.gen_arrays[obj.index].owner_scope);
+        return IsScopeHierarchyVpiAllowed(ctx.design, ctx.gen_arrays[obj.index].owner_scope,
+                                          /*include_self=*/true);
       }
       return true;
     case HandleKind::kGenScope:
       if (obj.index < ctx.gen_scopes.size() && ctx.gen_scopes[obj.index].owner_scope.IsValid()) {
-        return ctx.design.IsScopeVpiAllowed(ctx.gen_scopes[obj.index].owner_scope);
+        return IsScopeHierarchyVpiAllowed(ctx.design, ctx.gen_scopes[obj.index].owner_scope,
+                                          /*include_self=*/true);
       }
       return true;
     case HandleKind::kModPath: {
@@ -354,7 +406,7 @@ struct VpiSession::Impl final : public sim::PhaseHook,
       if (gls != nullptr) {
         if (const auto view = gls->GetSpecifyPathDelay(obj.index);
             view.has_value() && view->scope.IsValid()) {
-          return ctx.design.IsScopeVpiAllowed(view->scope);
+          return IsScopeHierarchyVpiAllowed(ctx.design, view->scope, /*include_self=*/true);
         }
       }
       return true;
@@ -364,7 +416,7 @@ struct VpiSession::Impl final : public sim::PhaseHook,
       if (gls != nullptr) {
         if (const auto view = gls->GetTimingCheckLimits(obj.index);
             view.has_value() && view->scope.IsValid()) {
-          return ctx.design.IsScopeVpiAllowed(view->scope);
+          return IsScopeHierarchyVpiAllowed(ctx.design, view->scope, /*include_self=*/true);
         }
       }
       return true;
@@ -373,7 +425,7 @@ struct VpiSession::Impl final : public sim::PhaseHook,
       ScopeId ps = ScopeId::Invalid();
       if (ctx.kernel.GetGateSwitchPrimitiveDelay(obj.index, &ps, nullptr).has_value() &&
           ps.IsValid()) {
-        return ctx.design.IsScopeVpiAllowed(ps);
+        return IsScopeHierarchyVpiAllowed(ctx.design, ps, /*include_self=*/true);
       }
       return true;
     }

@@ -41,6 +41,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "checkpoint_internal.hpp"
@@ -103,13 +104,13 @@ Result<RawCheckpointFile> ReadAndVerifyCheckpointFile(const std::filesystem::pat
         Error::Make(ErrorCode::kIo, fmt::format("failed to open checkpoint '{}'", path.string())));
   }
   const std::streamoff fsize = in.tellg();
-  if (fsize < static_cast<std::streamoff>(kCkptFramingOverheadBytes)) {
+  if (std::cmp_less(fsize, kCkptFramingOverheadBytes)) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("checkpoint '{}' is truncated", path.string())));
   }
   // Enforce the file size cap before allocating the read buffer so oversized or crafted
   // files cannot cause an unbounded heap allocation.
-  if (static_cast<uint64_t>(fsize) > kMaxCkptFileBytes) {
+  if (std::cmp_greater(fsize, kMaxCkptFileBytes)) {
     return std::unexpected(Error::Make(
         ErrorCode::kIo, fmt::format("checkpoint '{}' exceeds maximum allowed size ({} bytes)",
                                     path.string(), kMaxCkptFileBytes)));

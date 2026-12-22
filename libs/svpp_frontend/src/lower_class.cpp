@@ -388,12 +388,12 @@ Logic4 Lowerer::PackStringLiteralToLogic4(std::string_view text, uint32_t width,
   const size_t n = text.size();
   for (size_t idx = 0; idx < n; ++idx) {
     const auto byte_val = static_cast<uint8_t>(text[n - 1u - idx]);
-    const uint32_t bit_base = static_cast<uint32_t>(idx * 8u);
+    const auto bit_base = static_cast<uint32_t>(idx * 8u);
     if (bit_base >= w) {
       break;
     }
     for (uint32_t b = 0; b < 8u && (bit_base + b) < w; ++b) {
-      if (((byte_val >> b) & 1u) != 0u) {
+      if (((static_cast<uint32_t>(byte_val) >> b) & 1u) != 0u) {
         out.SetBit(bit_base + b, Bit4::kOne);
       }
     }

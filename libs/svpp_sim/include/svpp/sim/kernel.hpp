@@ -325,11 +325,12 @@ struct RunResult {
 /// @brief Unpacked open-array descriptor marshaled across the `svpp_sim` <-> `svpp_dpi` boundary
 ///        for IEEE 1800-2023 §35.5.6.1 `svOpenArrayHandle` arguments.
 struct DpiOpenArrayData {
-  std::vector<Logic4> elements;        ///< Flattened 4-state array elements.
-  std::vector<ir::ArrayDimInfo> dims;  ///< Unpacked dimension bounds (`left`, `right`, `count`).
-  uint32_t elem_width = 32;            ///< Element bit-width.
-  bool elem_signed = true;             ///< Element signedness.
-  bool elem_four_state = false;        ///< True if elements use 4-state `logic` representation.
+  std::vector<Logic4> elements;           ///< Flattened 4-state array elements.
+  std::vector<std::string> str_elements;  ///< String elements when `elem_dpi_type == kString`.
+  std::vector<ir::ArrayDimInfo> dims;     ///< Unpacked dimension bounds (`left`, `right`, `count`).
+  uint32_t elem_width = 32;               ///< Element bit-width.
+  bool elem_signed = true;                ///< Element signedness.
+  bool elem_four_state = false;           ///< True if elements use 4-state `logic` representation.
   ir::DpiTypeKind elem_dpi_type = ir::DpiTypeKind::kInt32;  ///< DPI-C element type category.
 };
 
@@ -466,17 +467,21 @@ class DpiDispatcher {
 
   /// @brief Serializes DPI-C runtime metadata for inclusion in a binary checkpoint.
   /// @return Serialized byte payload, or an error status.
-  [[nodiscard]] virtual Result<std::vector<uint8_t>> SerializeMetadata() const noexcept {
+  [[nodiscard]] virtual Result<std::vector<uint8_t>> SerializeMetadata() const {
     return std::vector<uint8_t>{};
   }
 
   /// @brief Restores DPI-C runtime metadata from a binary checkpoint payload.
   /// @param data Serialized metadata bytes produced by `SerializeMetadata()`.
   /// @return `OkStatus()` on success, or an error status.
-  [[nodiscard]] virtual Status RestoreMetadata(std::span<const uint8_t> data) noexcept {
+  [[nodiscard]] virtual Status RestoreMetadata(std::span<const uint8_t> data) {
     (void)data;
     return OkStatus();
   }
+
+  /// @brief Notifies the attached dispatcher that the owning `Kernel` is being destroyed so
+  ///        the dispatcher clears any back-pointer before its own destructor runs.
+  virtual void OnKernelDestroyed() noexcept {}
 };
 
 /// @brief IEEE 1800-2023 §4.4 simulation kernel owning live `StateBuffer` and event queues.
@@ -510,6 +515,9 @@ class Kernel {
   /// @brief Installs or clears the optional DPI-C dispatcher port.
   /// @param dpi Non-owning pointer to a `DpiDispatcher`, or `nullptr` to detach.
   void SetDpiDispatcher(DpiDispatcher* dpi) noexcept { dpi_ = dpi; }
+
+  /// @brief Aborts and joins all active suspending DPI-C task fiber sessions.
+  void AbortAllDpiFibers() noexcept;
 
   /// @brief Installs or clears the optional IEEE 1800 §18 constraint solver port.
   /// @param solver Non-owning pointer to a `ConstraintSolver`, or `nullptr` to detach.
@@ -657,10 +665,26 @@ class Kernel {
   /// @return `OkStatus()` on success, or an error if @p sig is invalid.
   [[nodiscard]] Status ExternalForce(SignalId sig, const Logic4& val);
 
+  /// @brief Forces bit slice `[lsb, lsb + width)` of signal @p sig without freezing sibling bits.
+  /// @param sig Target signal identifier.
+  /// @param lsb Zero-based least-significant bit offset.
+  /// @param width Number of bits in the forced slice.
+  /// @param val 4-state slice value to force.
+  /// @return `OkStatus()` on success, or an error if @p sig or the slice is invalid.
+  [[nodiscard]] Status ExternalForceSlice(SignalId sig, uint32_t lsb, uint32_t width,
+                                          const Logic4& val);
+
   /// @brief Releases any active force on signal @p sig from an external/VPI caller.
   /// @param sig Target signal identifier.
   /// @return `OkStatus()` on success, or an error if @p sig is invalid.
   [[nodiscard]] Status ExternalRelease(SignalId sig);
+
+  /// @brief Releases any active force on bit slice `[lsb, lsb + width)` of signal @p sig.
+  /// @param sig Target signal identifier.
+  /// @param lsb Zero-based least-significant bit offset.
+  /// @param width Number of bits in the slice to release.
+  /// @return `OkStatus()` on success, or an error if @p sig or the slice is invalid.
+  [[nodiscard]] Status ExternalReleaseSlice(SignalId sig, uint32_t lsb, uint32_t width);
 
   /// @brief Writes @p val to flattened element @p linear_idx of unpacked array @p arr.
   /// @param arr Target array identifier.

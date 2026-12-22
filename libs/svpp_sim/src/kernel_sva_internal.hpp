@@ -94,7 +94,7 @@ inline void PushUniqueSvaLocals(std::vector<std::vector<Logic4>>& out, std::vect
 [[nodiscard]] inline std::vector<Logic4> MergeSiblingSvaLocals(const std::vector<Logic4>& base,
                                                                const std::vector<Logic4>& lhs,
                                                                const std::vector<Logic4>& rhs) {
-  const size_t n = std::max(base.size(), std::max(lhs.size(), rhs.size()));
+  const size_t n = std::max({base.size(), lhs.size(), rhs.size()});
   std::vector<Logic4> merged;
   merged.reserve(n);
   for (size_t i = 0; i < n; ++i) {

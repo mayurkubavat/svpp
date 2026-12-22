@@ -133,7 +133,7 @@ Logic4 DecodeCraveBitsImpl(std::string_view bits, uint32_t width, bool is_signed
   if (shift == 63) {
     return (a == -1) ? std::optional<int64_t>(std::numeric_limits<int64_t>::min()) : std::nullopt;
   }
-  return CheckedMulI64(a, int64_t{1} << static_cast<unsigned>(shift));
+  return CheckedMulI64(a, static_cast<int64_t>(uint64_t{1} << static_cast<unsigned>(shift)));
 }
 
 /// @brief Binds a fresh CRAVE helper variable of `(width, is_signed)` equal to `rhs`.
@@ -360,7 +360,15 @@ std::optional<int64_t> TryEvalConstI64(const ir::ConstraintExpr& expr,
               if (*rv >= 64) {
                 return (*lv < 0) ? -1 : 0;
               }
-              return *lv >> static_cast<unsigned>(*rv);
+              const auto s = static_cast<unsigned>(*rv);
+              if (s == 0u) {
+                return lv;
+              }
+              const uint64_t shifted = static_cast<uint64_t>(*lv) >> s;
+              if (*lv < 0) {
+                return static_cast<int64_t>(shifted | (~uint64_t{0} << (64u - s)));
+              }
+              return static_cast<int64_t>(shifted);
             }
             default:
               return std::nullopt;

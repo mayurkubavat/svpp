@@ -402,7 +402,7 @@ CodeCoverageReport CodeCoverageCollector::BuildReport() const {
       });
     }
     {
-      std::lock_guard<std::mutex> lk(cm.overflow_mu);
+      std::scoped_lock lk(cm.overflow_mu);
       for (const auto& [k, cnt] : cm.overflow_rows) {
         if (k == 0u || cnt == 0u) {
           continue;
