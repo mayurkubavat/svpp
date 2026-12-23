@@ -323,11 +323,10 @@ TEST(CoreFrontendHardeningTest, PartitionPlanGuardsWawAndNonNumericArrays) {
   ir::BlockIrStmt blk;
   for (uint32_t bit = 0; bit < 2; ++bit) {
     ir::AssignIrStmt st;
-    st.lhs = ir::IrLvalue{
-        .target = ir::SignalLval{
-            .signal = SignalId(0),
-            .slice = ir::BitSliceTarget{.const_lsb = bit, .width = 1, .raw_zero_based = true},
-        }};
+    st.lhs = ir::IrLvalue{.target = ir::SignalLval{
+                              .signal = SignalId(0),
+                              .slice = ir::BitSliceTarget{.lsb = bit, .width = 1},
+                          }};
     st.rhs =
         std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::SignalReadExpr{.signal = SignalId(1)}});
     blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(st)}));
@@ -682,6 +681,118 @@ endmodule
     }
   }
   EXPECT_EQ(leaf_scopes, 512u);
+}
+
+TEST(CoreFrontendHardeningTest, TimeLiteralConstEvalAndStructFillPatternSimulation) {
+  const std::string out_ps = RunAndCaptureStdout(R"(
+module top;
+  timeunit 1ps;
+  timeprecision 1ps;
+  localparam realtime SKEW = 2ps;
+  initial $display("ps=%.3f", SKEW);
+endmodule
+)");
+  EXPECT_EQ(out_ps, "ps=2.000\n");
+
+  const std::string out_ns = RunAndCaptureStdout(R"(
+typedef struct packed {
+  logic [15:0] a;
+  logic [7:0]  b;
+  logic [3:0]  c;
+} fill_s;
+
+module top;
+  timeunit 1ns;
+  timeprecision 1ps;
+  localparam realtime SKEW_NS = 2ps;
+  localparam time T = 2ns;
+  localparam fill_s P_FILL = '{a: '1, default: '0};
+  fill_s r_fill;
+  assign r_fill = '{a: '1, c: '1, default: '0};
+  initial begin
+    #1;
+    $display("ns=%.3f t=%0d p=%h_%h_%h r=%h_%h_%h",
+             SKEW_NS, T, P_FILL.a, P_FILL.b, P_FILL.c, r_fill.a, r_fill.b, r_fill.c);
+  end
+endmodule
+)");
+  EXPECT_EQ(out_ns, "ns=0.002 t=2 p=ffff_00_0 r=ffff_00_f\n");
+}
+
+TEST(CoreFrontendHardeningTest, MultiDimPackedIndexedAndRangeSliceSimulation) {
+  const std::string out = RunAndCaptureStdout(R"(
+typedef struct packed {
+  logic [7:0]       hdr;
+  logic [0:3][15:0] lanes;
+  logic [5:2][7:0]  nz;
+  logic [7:0]       trl;
+} pkt_t;
+module sink512(input logic [511:0] din, output logic [31:0] lo_word, output logic [31:0] hi_word);
+  assign lo_word = din[31:0];
+  assign hi_word = din[511:480];
+endmodule
+module top;
+  logic [3:0][255:0]     bus;
+  logic                  half = 1'b0;
+  logic [31:0]           port_lo, port_hi;
+  logic [511:0]          rng_rd, minus_rd;
+  logic [0:3][15:0]      asc_bus;
+  logic [5:2][15:0]      nz_arr;
+  logic [1:0][7:0]       a2;
+  logic [1:0][3:0][7:0]  a3d;
+  logic [1:0][7:4]       nz2d;
+  logic [1:0][0:3]       asc2d;
+  logic [1:0]            sel = 2'b01, ua = 2'd3, ub = 2'd2;
+  logic [7:0]            v8 = 8'b1100_0100;
+  pkt_t                  p;
+  int                    idx, di, dj, k;
+  logic [31:0]           asc_rd;
+  sink512 u_sink(.din(bus[half*2 +: 2]), .lo_word(port_lo), .hi_word(port_hi));
+  initial begin
+    static logic [1:0][1:0][7:0] st3d = 32'h0;
+    bus[0] = {32'h0A00_0001, 192'h0, 32'h0000_010A};
+    bus[1] = {32'h1B00_0002, 192'h0, 32'h0000_021B};
+    bus[2] = {32'h2C00_0003, 192'h0, 32'h0000_032C};
+    bus[3] = {32'h3D00_0004, 192'h0, 32'h0000_043D};
+    half = 1'b0; #1;
+    $display("h0=%h_%h b=%0d_%0d", port_hi, port_lo, $bits(bus[half*2 +: 2]), $bits(bus[3:2]));
+    $display("sd=%h_%h_%h_%h_%b oob=%0d", bus[~sel][15:0], bus[ua+ub][15:0], bus[ub-ua][15:0],
+             bus['1][15:0], v8[~sel -: 2], (^bus[64'h0100_0000_0000_0000] === 1'bx));
+    bus[64'h0100_0000_0000_0000] = 256'hDEAD;
+    half = 1'b1; #1;
+    rng_rd = bus[3:2]; minus_rd = bus[3 -: 2];
+    $display("h1=%h_%h rng=%h_%h eq=%0d",
+             port_hi, port_lo, rng_rd[511:480], rng_rd[31:0], (rng_rd === minus_rd));
+    bus[half*2 +: 2] = {32'hDEAD_BEEF, 448'h0, 32'hCAFE_BABE}; #1;
+    $display("wr=%h_%h keep=%h", port_hi, port_lo, bus[0][31:0]);
+    asc_bus = {16'hA000, 16'hB111, 16'hC222, 16'hD333};
+    idx = 1; asc_rd = asc_bus[idx +: 2]; asc_bus[idx +: 2] = 32'h5566_7788;
+    $display("asc=%h %h_%h_%h_%h", asc_rd, asc_bus[0], asc_bus[1], asc_bus[2], asc_bus[3]);
+    a2 = {8'hAA, 8'h55}; a2[0][20 +: 4] = 4'hF; a2[1][3 -: 8] = 8'hC3;
+    a3d = 64'h1122_3344_5566_7788; a3d[0][4] = 8'hFF; a3d[1][-1] = 8'hFF;
+    di = 0; dj = 4; a3d[di][dj] = 8'hEE; di = 1; dj = -1; a3d[di][dj] = 8'hDD;
+    p = '{hdr: 8'hE1, lanes: 64'h1000_2000_3000_4000, nz: 32'hA5A4_A3A2, trl: 8'h99};
+    idx = 1; k = 4; $display("pf=%h_%h", p.lanes[idx], p.nz[k]);
+    idx = 2; p.lanes[idx] = 16'h7777; k = 3; p.nz[k] = 8'hBB;
+    p.lanes[3 +: 2] = 32'hAABB_CCDD; p.nz[5 +: 2] = 16'h1234;
+    nz_arr = 64'h5555_4444_3333_2222; nz_arr[3] = 16'hCAFE;
+    nz2d = 8'h0; nz2d[0][4] = 1'b1; k = 5; nz2d[0][k] = 1'b1; k = 8; nz2d[0][k] = 1'b1; nz2d[1][7] = 1'b1;
+    asc2d = 8'h0; asc2d[0][1] = 1'b1; k = 2; asc2d[0][k] = 1'b1; k = -1; asc2d[0][k] = 1'b1; asc2d[1][3] = 1'b1;
+    st3d[1][0] = 8'h7E;
+    $display("cl=%h_%0d p=%h_%h_%h_%h_%h_%h nz=%h_%h sb=%h_%h st=%0d_%h",
+             a2, (a3d === 64'h1122_3344_5566_7788), p.hdr, p.lanes[2], p.lanes[3], p.nz[5],
+             p.nz[3], p.trl, nz_arr[5:4], nz_arr[3], nz2d, asc2d, $bits(st3d[1][0]), st3d[1][0]);
+  end
+endmodule
+)");
+  EXPECT_EQ(out,
+            "h0=1b000002_0000010a b=512_512\n"
+            "sd=032c_021b_043d_021b_10 oob=1\n"
+            "h1=3d000004_0000032c rng=3d000004_0000032c eq=1\n"
+            "wr=deadbeef_cafebabe keep=0000010a\n"
+            "asc=b111c222 a000_5566_7788_d333\n"
+            "pf=2000_a4\n"
+            "cl=ac55_1 p=e1_7777_aabb_34_bb_99 nz=55554444_cafe sb=83_16 st=8_7e\n");
 }
 
 }  // namespace

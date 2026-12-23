@@ -523,11 +523,12 @@ void Lowerer::AddDirectContAssign(ScopeId scope, SignalId target_sig, ir::IrExpr
 void Lowerer::AddLvalContAssign(ScopeId scope, ir::IrLvalue lhs, ir::IrExprPtr rhs, SourceLoc loc) {
   if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target); sl != nullptr) {
     const ir::SimSignal& s = design_.signals[sl->signal.Index()];
-    if (s.backing_net.IsValid()) {
+    if (s.backing_net.IsValid() && (!sl->slice.has_value() || (sl->slice->parent == nullptr &&
+                                                               sl->slice->lsb_expr == nullptr))) {
       uint32_t slice_lsb = 0;
       uint32_t width = s.width;
-      if (sl->slice.has_value() && sl->slice->lsb_expr == nullptr) {
-        slice_lsb = sl->slice->const_lsb;
+      if (sl->slice.has_value()) {
+        slice_lsb = sl->slice->lsb;
         width = sl->slice->width;
       }
       ir::SimProcess proc;
@@ -683,11 +684,12 @@ Status Lowerer::LowerGateInst(size_t sidx, const lang::GateInstDecl& gate) {
 
   if (const auto* sl = std::get_if<ir::SignalLval>(&out_lval.target); sl != nullptr) {
     const ir::SimSignal& sig = design_.signals[sl->signal.Index()];
-    if (sig.backing_net.IsValid()) {
+    if (sig.backing_net.IsValid() && (!sl->slice.has_value() || (sl->slice->parent == nullptr &&
+                                                                 sl->slice->lsb_expr == nullptr))) {
       uint32_t lsb = 0;
       uint32_t w = gate_width;
-      if (sl->slice.has_value() && sl->slice->lsb_expr == nullptr) {
-        lsb = sl->slice->const_lsb;
+      if (sl->slice.has_value()) {
+        lsb = sl->slice->lsb;
         w = sl->slice->width;
       }
       spec.net_target = AllocNetDriver(sl->signal, lsb, w, gate.loc);

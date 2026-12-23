@@ -533,7 +533,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           };
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           const std::optional<uint32_t> hint =
-              node.target_width > 0 ? std::optional<uint32_t>(node.target_width) : std::nullopt;
+              (!node.self_determined_operand && node.target_width > 0)
+                  ? std::optional<uint32_t>(node.target_width)
+                  : std::nullopt;
           const EvalVal op = EvalExpr(design, state, *node.operand, locals, now, rec_depth, hint);
           if (node.to_real) {
             const double rv = EvalValAsDouble(op);

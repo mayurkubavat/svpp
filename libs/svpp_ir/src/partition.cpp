@@ -137,6 +137,17 @@ bool IsParallelSafeExpr(const SimDesign& design, const IrExpr& expr, bool allow_
       expr.node);
 }
 
+bool IsParallelSafeSlice(const SimDesign& design, const BitSliceTarget& slice, bool allow_locals,
+                         uint32_t& cost) noexcept {
+  for (const BitSliceTarget* cur = &slice; cur != nullptr; cur = cur->parent.get()) {
+    if (cur->lsb_expr != nullptr &&
+        !IsParallelSafeExpr(design, *cur->lsb_expr, allow_locals, cost)) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool IsParallelSafeLvalue(const SimDesign& design, const IrLvalue& lval, bool allow_locals,
                           uint32_t& cost) noexcept {
   if (lval.hvl_kind != HvlKind::kNone) {
@@ -150,8 +161,8 @@ bool IsParallelSafeLvalue(const SimDesign& design, const IrLvalue& lval, bool al
               target.clocking_block_id.has_value()) {
             return false;
           }
-          return !target.slice.has_value() || target.slice->lsb_expr == nullptr ||
-                 IsParallelSafeExpr(design, *target.slice->lsb_expr, allow_locals, cost);
+          return !target.slice.has_value() ||
+                 IsParallelSafeSlice(design, *target.slice, allow_locals, cost);
         } else if constexpr (std::is_same_v<T, ArrayLval>) {
           if (!IsNumericArray(design, target.array)) {
             return false;
@@ -161,14 +172,14 @@ bool IsParallelSafeLvalue(const SimDesign& design, const IrLvalue& lval, bool al
               return false;
             }
           }
-          return !target.slice.has_value() || target.slice->lsb_expr == nullptr ||
-                 IsParallelSafeExpr(design, *target.slice->lsb_expr, allow_locals, cost);
+          return !target.slice.has_value() ||
+                 IsParallelSafeSlice(design, *target.slice, allow_locals, cost);
         } else if constexpr (std::is_same_v<T, LocalLval>) {
           if (!allow_locals) {
             return false;
           }
-          return !target.slice.has_value() || target.slice->lsb_expr == nullptr ||
-                 IsParallelSafeExpr(design, *target.slice->lsb_expr, allow_locals, cost);
+          return !target.slice.has_value() ||
+                 IsParallelSafeSlice(design, *target.slice, allow_locals, cost);
         } else if constexpr (std::is_same_v<T, ConcatLval>) {
           for (const IrLvalue& part : target.parts) {
             if (!IsParallelSafeLvalue(design, part, allow_locals, cost)) {
@@ -301,14 +312,23 @@ bool IsParallelSafePureStmt(const SimDesign& design, const IrStmt& stmt, bool ff
 void CollectExprReadSignals(const IrExpr& expr, std::unordered_set<uint32_t>& sigs,
                             std::unordered_set<uint32_t>& arrs);
 
+void CollectSliceReadSignals(const BitSliceTarget& slice, std::unordered_set<uint32_t>& sigs,
+                             std::unordered_set<uint32_t>& arrs) {
+  for (const BitSliceTarget* cur = &slice; cur != nullptr; cur = cur->parent.get()) {
+    if (cur->lsb_expr != nullptr) {
+      CollectExprReadSignals(*cur->lsb_expr, sigs, arrs);
+    }
+  }
+}
+
 void CollectLvalReadSignals(const IrLvalue& lval, std::unordered_set<uint32_t>& sigs,
                             std::unordered_set<uint32_t>& arrs) {
   std::visit(
       [&](const auto& target) {
         using T = std::decay_t<decltype(target)>;
         if constexpr (std::is_same_v<T, SignalLval> || std::is_same_v<T, LocalLval>) {
-          if (target.slice.has_value() && target.slice->lsb_expr != nullptr) {
-            CollectExprReadSignals(*target.slice->lsb_expr, sigs, arrs);
+          if (target.slice.has_value()) {
+            CollectSliceReadSignals(*target.slice, sigs, arrs);
           }
         } else if constexpr (std::is_same_v<T, ArrayLval>) {
           for (const IrExprPtr& idx : target.indices) {
@@ -316,8 +336,8 @@ void CollectLvalReadSignals(const IrLvalue& lval, std::unordered_set<uint32_t>& 
               CollectExprReadSignals(*idx, sigs, arrs);
             }
           }
-          if (target.slice.has_value() && target.slice->lsb_expr != nullptr) {
-            CollectExprReadSignals(*target.slice->lsb_expr, sigs, arrs);
+          if (target.slice.has_value()) {
+            CollectSliceReadSignals(*target.slice, sigs, arrs);
           }
         } else if constexpr (std::is_same_v<T, ConcatLval>) {
           for (const IrLvalue& part : target.parts) {
@@ -422,8 +442,8 @@ bool CollectLvalTargets(const IrLvalue& lval, std::unordered_set<uint32_t>& writ
         using T = std::decay_t<decltype(target)>;
         if constexpr (std::is_same_v<T, SignalLval>) {
           write_sigs.insert(target.signal.raw);
-          if (target.slice.has_value() && target.slice->lsb_expr != nullptr) {
-            CollectExprReadSignals(*target.slice->lsb_expr, read_sigs, read_arrs);
+          if (target.slice.has_value()) {
+            CollectSliceReadSignals(*target.slice, read_sigs, read_arrs);
           }
           return true;
         } else if constexpr (std::is_same_v<T, ArrayLval>) {
@@ -433,8 +453,8 @@ bool CollectLvalTargets(const IrLvalue& lval, std::unordered_set<uint32_t>& writ
               CollectExprReadSignals(*idx, read_sigs, read_arrs);
             }
           }
-          if (target.slice.has_value() && target.slice->lsb_expr != nullptr) {
-            CollectExprReadSignals(*target.slice->lsb_expr, read_sigs, read_arrs);
+          if (target.slice.has_value()) {
+            CollectSliceReadSignals(*target.slice, read_sigs, read_arrs);
           }
           return true;
         } else if constexpr (std::is_same_v<T, ConcatLval>) {

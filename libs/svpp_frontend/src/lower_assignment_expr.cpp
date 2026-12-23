@@ -16,12 +16,21 @@ bool IsPackedTarget(const ir::SimDesign& design, const ir::IrLvalue& lhs) {
   if (lhs.is_real || lhs.hvl_kind != ir::HvlKind::kNone) {
     return false;
   }
+  auto is_static_slice = [](const std::optional<ir::BitSliceTarget>& sl) {
+    for (const ir::BitSliceTarget* cur = sl ? &*sl : nullptr; cur != nullptr;
+         cur = cur->parent.get()) {
+      if (cur->lsb_expr != nullptr && !std::holds_alternative<ir::ConstExpr>(cur->lsb_expr->node)) {
+        return false;
+      }
+    }
+    return true;
+  };
   if (const auto* signal = std::get_if<ir::SignalLval>(&lhs.target)) {
     return design.signals[signal->signal.Index()].net_kind == NetKind::kVar &&
-           (!signal->slice || !signal->slice->lsb_expr);
+           is_static_slice(signal->slice);
   }
   if (const auto* local = std::get_if<ir::LocalLval>(&lhs.target)) {
-    return !local->slice || !local->slice->lsb_expr;
+    return is_static_slice(local->slice);
   }
   if (const auto* concat = std::get_if<ir::ConcatLval>(&lhs.target)) {
     return std::ranges::all_of(concat->parts,

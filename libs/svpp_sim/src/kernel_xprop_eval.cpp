@@ -349,13 +349,20 @@ bool Kernel::Impl::TryExecXPropAmbiguousEdge(const ir::SimDesign& design, StateB
 void Kernel::Impl::ApplyXPropUnknownSliceWrite(const ir::SimDesign& design, StateBuffer& state,
                                                SignalId sig, const Logic4& idx_val,
                                                const Logic4& rhs, uint32_t slice_width,
-                                               bool non_blocking, ProcessId driver) {
+                                               bool non_blocking, ProcessId driver,
+                                               uint32_t clip_lo, uint32_t clip_hi,
+                                               int64_t slice_base) {
   const XPropMode mode = ActiveXPropMode(driver);
   if (mode == XPropMode::kOff || slice_width == 0u || !sig.IsValid() ||
       sig.Index() >= design.signals.size()) {
     return;
   }
   const ir::SimSignal& meta = design.signals[sig.Index()];
+  const uint32_t eff_lo = std::min<uint32_t>(clip_lo, meta.width);
+  const uint32_t eff_hi = std::min<uint32_t>(clip_hi, meta.width);
+  if (eff_lo >= eff_hi) {
+    return;
+  }
   const auto ov_cur = ReadXPropOverlaySig(sig);
   const Logic4 cur = ov_cur.has_value()
                          ? *ov_cur
@@ -365,15 +372,15 @@ void Kernel::Impl::ApplyXPropUnknownSliceWrite(const ir::SimDesign& design, Stat
   Logic4 mask = Logic4::Zero(meta.width, false);
   bool any_hit = false;
 
-  const int64_t min_lsb = SubI64Wrap(1, static_cast<int64_t>(slice_width));
-  const int64_t max_lsb = SubI64Wrap(static_cast<int64_t>(meta.width), 1);
-  for (int64_t lsb = min_lsb; lsb <= max_lsb; ++lsb) {
-    if (!MatchesKnownBits(idx_val, lsb)) {
+  const int64_t min_abs = static_cast<int64_t>(eff_lo) - static_cast<int64_t>(slice_width) + 1;
+  const int64_t max_abs = static_cast<int64_t>(eff_hi) - 1;
+  for (int64_t abs_lsb = min_abs; abs_lsb <= max_abs; ++abs_lsb) {
+    if (!MatchesKnownBits(idx_val, SubI64Wrap(abs_lsb, slice_base))) {
       continue;
     }
     for (uint32_t b = 0; b < slice_width; ++b) {
-      const int64_t dst = AddI64Wrap(lsb, static_cast<int64_t>(b));
-      if (dst < 0 || std::cmp_greater_equal(dst, meta.width)) {
+      const int64_t dst = abs_lsb + static_cast<int64_t>(b);
+      if (dst < static_cast<int64_t>(eff_lo) || dst >= static_cast<int64_t>(eff_hi)) {
         continue;
       }
       any_hit = true;
@@ -422,24 +429,30 @@ void Kernel::Impl::ApplyXPropUnknownSliceWrite(const ir::SimDesign& design, Stat
 
 void Kernel::Impl::ApplyXPropUnknownLocalSliceWrite(const ir::LocalLval& lv, const Logic4& idx_val,
                                                     const Logic4& rhs, uint32_t slice_width,
-                                                    std::vector<Logic4>& locals) {
+                                                    std::vector<Logic4>& locals, uint32_t clip_lo,
+                                                    uint32_t clip_hi, int64_t slice_base) {
   const XPropMode mode = ActiveXPropMode(current_proc_);
   if (mode == XPropMode::kOff || slice_width == 0u || lv.slot >= locals.size()) {
     return;
   }
   const Logic4 cur = ReadLocalSlot(lv.slot, locals);
+  const uint32_t eff_lo = std::min<uint32_t>(clip_lo, cur.Width());
+  const uint32_t eff_hi = std::min<uint32_t>(clip_hi, cur.Width());
+  if (eff_lo >= eff_hi) {
+    return;
+  }
   const Logic4 sized_rhs = rhs.Resize(slice_width, false);
   Logic4 updated = cur;
   bool any_hit = false;
-  const int64_t min_lsb = SubI64Wrap(1, static_cast<int64_t>(slice_width));
-  const int64_t max_lsb = SubI64Wrap(static_cast<int64_t>(cur.Width()), 1);
-  for (int64_t lsb = min_lsb; lsb <= max_lsb; ++lsb) {
-    if (!MatchesKnownBits(idx_val, lsb)) {
+  const int64_t min_abs = static_cast<int64_t>(eff_lo) - static_cast<int64_t>(slice_width) + 1;
+  const int64_t max_abs = static_cast<int64_t>(eff_hi) - 1;
+  for (int64_t abs_lsb = min_abs; abs_lsb <= max_abs; ++abs_lsb) {
+    if (!MatchesKnownBits(idx_val, SubI64Wrap(abs_lsb, slice_base))) {
       continue;
     }
     for (uint32_t b = 0; b < slice_width; ++b) {
-      const int64_t dst = AddI64Wrap(lsb, static_cast<int64_t>(b));
-      if (dst < 0 || std::cmp_greater_equal(dst, cur.Width())) {
+      const int64_t dst = abs_lsb + static_cast<int64_t>(b);
+      if (dst < static_cast<int64_t>(eff_lo) || dst >= static_cast<int64_t>(eff_hi)) {
         continue;
       }
       any_hit = true;
@@ -468,13 +481,11 @@ void Kernel::Impl::ApplyXPropUnknownLocalSliceWrite(const ir::LocalLval& lv, con
   }
 }
 
-void Kernel::Impl::ApplyXPropUnknownArrayWrite(const ir::SimDesign& design, StateBuffer& state,
-                                               const ir::ArrayLval& target, const Logic4& rhs,
-                                               std::optional<int64_t> slice_lsb,
-                                               uint32_t slice_width,
-                                               const std::optional<Logic4>& unknown_slice_idx,
-                                               const std::vector<Logic4>& locals, uint64_t now,
-                                               bool non_blocking, ProcessId driver) {
+void Kernel::Impl::ApplyXPropUnknownArrayWrite(
+    const ir::SimDesign& design, StateBuffer& state, const ir::ArrayLval& target, const Logic4& rhs,
+    std::optional<int64_t> slice_lsb, uint32_t slice_width,
+    const std::optional<Logic4>& unknown_slice_idx, const std::vector<Logic4>& locals, uint64_t now,
+    bool non_blocking, ProcessId driver, uint32_t clip_lo, uint32_t clip_hi, int64_t slice_base) {
   const XPropMode mode = ActiveXPropMode(driver);
   if (mode == XPropMode::kOff || !target.array.IsValid() ||
       target.array.Index() >= design.arrays.size()) {
@@ -540,18 +551,21 @@ void Kernel::Impl::ApplyXPropUnknownArrayWrite(const ir::SimDesign& design, Stat
                                : state.ReadArrayElem(target.array, lin)
                                      .value_or(Logic4::AllX(arr.elem_width, arr.elem_signed));
     Logic4 updated = old_val;
+    const uint32_t eff_lo = std::min<uint32_t>(clip_lo, arr.elem_width);
+    const uint32_t eff_hi = std::min<uint32_t>(clip_hi, arr.elem_width);
     if (unknown_slice_idx.has_value()) {
-      if (slice_width > 0u) {
+      if (slice_width > 0u && eff_lo < eff_hi) {
         const Logic4 sized_rhs = rhs.Resize(slice_width, false);
-        const int64_t min_lsb = SubI64Wrap(1, static_cast<int64_t>(slice_width));
-        const int64_t max_lsb = SubI64Wrap(static_cast<int64_t>(arr.elem_width), 1);
-        for (int64_t lsb = min_lsb; lsb <= max_lsb; ++lsb) {
-          if (!MatchesKnownBits(*unknown_slice_idx, lsb)) {
+        const int64_t min_abs =
+            static_cast<int64_t>(eff_lo) - static_cast<int64_t>(slice_width) + 1;
+        const int64_t max_abs = static_cast<int64_t>(eff_hi) - 1;
+        for (int64_t abs_lsb = min_abs; abs_lsb <= max_abs; ++abs_lsb) {
+          if (!MatchesKnownBits(*unknown_slice_idx, SubI64Wrap(abs_lsb, slice_base))) {
             continue;
           }
           for (uint32_t b = 0; b < slice_width; ++b) {
-            const int64_t dst = AddI64Wrap(lsb, static_cast<int64_t>(b));
-            if (dst >= 0 && std::cmp_less(dst, arr.elem_width)) {
+            const int64_t dst = abs_lsb + static_cast<int64_t>(b);
+            if (dst >= static_cast<int64_t>(eff_lo) && dst < static_cast<int64_t>(eff_hi)) {
               const auto db = static_cast<uint32_t>(dst);
               updated.SetBit(db, (mode == XPropMode::kXMerge)
                                      ? Bit4::kX
@@ -561,17 +575,20 @@ void Kernel::Impl::ApplyXPropUnknownArrayWrite(const ir::SimDesign& design, Stat
         }
       }
     } else if (slice_lsb.has_value()) {
-      const Logic4 after = ApplySliceWrite(old_val, rhs, *slice_lsb, slice_width);
-      if (mode == XPropMode::kXMerge) {
-        updated = old_val;
-        for (uint32_t b = 0; b < slice_width; ++b) {
-          const int64_t dst = AddI64Wrap(*slice_lsb, static_cast<int64_t>(b));
-          if (dst >= 0 && std::cmp_less(dst, arr.elem_width)) {
-            updated.SetBit(static_cast<uint32_t>(dst), Bit4::kX);
+      if (const auto cl = ClipSliceWrite(*slice_lsb, slice_width, static_cast<int64_t>(eff_lo),
+                                         static_cast<int64_t>(eff_hi));
+          cl.has_value()) {
+        if (mode == XPropMode::kXMerge) {
+          updated = old_val;
+          for (uint32_t b = 0; b < cl->write_width; ++b) {
+            updated.SetBit(cl->dst_bit_offset + b, Bit4::kX);
           }
+        } else {
+          const Logic4 after =
+              ApplySliceWrite(old_val, rhs, *slice_lsb, slice_width, static_cast<int64_t>(eff_lo),
+                              static_cast<int64_t>(eff_hi));
+          updated = MergeTMergeLogic4(old_val, after);
         }
-      } else {
-        updated = MergeTMergeLogic4(old_val, after);
       }
     } else {
       const Logic4 sized_rhs = ResizeForAssign(rhs, arr.elem_width, arr.elem_signed);

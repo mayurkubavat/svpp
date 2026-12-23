@@ -1,0 +1,530 @@
+/**
+ * @file svpp_packed_slice_clip_test.cpp
+ * @brief Adversarial regression suite for recursive `BitSliceTarget::parent` clip intersection,
+ *        all runtime clipped write paths (procedural, SV function locals, `ref` parameters,
+ *        fallback continuous assigns, `force`/`release`, X-Prop unknown-index sweeps),
+ *        IR cache v5 round-trip, and BTOR2 SEC `CastIrExpr::self_determined_operand` lowering.
+ */
+#include <gtest/gtest.h>
+
+#include <filesystem>
+#include <sstream>
+#include <string>
+#include <string_view>
+
+#include "svpp/frontend/lower.hpp"
+#include "svpp/sim/ir_cache_codegen.hpp"
+#include "svpp/sim/kernel.hpp"
+
+namespace {
+
+using namespace svpp;
+
+std::string RunAndCaptureStdout(std::string_view sv_source, sim::RunOptions opts = {}) {
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("packed_slice_clip.sv", std::string(sv_source));
+  EXPECT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  if (compiled.diagnostics.HasErrors() || !compiled.design.has_value()) {
+    return {};
+  }
+  sim::Kernel kernel(*compiled.design, opts);
+  auto res = kernel.Run();
+  EXPECT_TRUE(res.has_value()) << (res.has_value() ? "" : res.error().message);
+  return res.has_value() ? res->stdout_text : std::string{};
+}
+
+// =============================================================================
+// 1. 3-level nested dynamic clip intersection & single-eval impure index
+// =============================================================================
+
+TEST(PackedSliceClipTest, ThreeLevelNestedDynamicClipAndImpureIndex) {
+  const std::string out = RunAndCaptureStdout(R"(
+module top;
+  typedef struct packed {
+    logic [15:0]      hdr;
+    logic [0:3][15:0] lanes;
+    logic [5:2][7:0]  nz;
+    logic [7:0]       trl;
+  } pkt_t;
+
+  pkt_t p;
+  logic [1:0][1:0][7:0] a3d;
+  int idx, k, di;
+  int calls;
+
+  function automatic int get_idx();
+    calls = calls + 1;
+    return 0;
+  endfunction
+
+  initial begin
+    p = '0;
+    p.hdr = 16'hA55A;
+    p.trl = 8'h5A;
+
+    // Upper partial overlap: [40,104) -> [88,120) -> clip [88,104) -> bit 108 OOB -> EMPTY
+    idx = 0;
+    p.lanes[idx -: 2][20] = 1'b1;
+
+    // Non-zero LSB upper partial overlap: [8,40) -> [32,48) -> clip [32,40) -> bit 42 OOB -> EMPTY
+    k = 5;
+    p.nz[k +: 2][10] = 1'b1;
+
+    // Lower partial overlap: [40,104) -> [24,56) -> clip [40,56) -> bit 44 -> p.lanes[3][4] = 1
+    idx = 3;
+    p.lanes[idx +: 2][20] = 1'b1;
+
+    // 3D packed empty intermediate clip: [0,16) -> [24,40) -> clip [24,16) EMPTY -> a3d[1] safe
+    a3d = 32'h1122_3344;
+    di = 0;
+    a3d[di][3 +: 2][10] = 1'b1;
+
+    // Impure index must be evaluated exactly ONCE and clipped to empty
+    calls = 0;
+    a3d[get_idx()][4] = 8'hFF;
+
+    $display("%h|%h|%h|%h|%h|%h|%0d",
+             p.hdr, p.lanes[0], p.lanes[3], p.nz, p.trl, a3d, calls);
+  end
+endmodule
+)");
+  EXPECT_EQ(out, "a55a|0000|0010|00000000|5a|11223344|1\n");
+}
+
+// =============================================================================
+// 2. SV function local clipped slice (`ExecSyncStmt` -> `WriteLocalLval`)
+// =============================================================================
+
+TEST(PackedSliceClipTest, FunctionLocalClippedSliceWrite) {
+  const std::string out = RunAndCaptureStdout(R"(
+module top;
+  typedef struct packed {
+    logic [15:0]      hdr;
+    logic [0:3][15:0] lanes;
+    logic [7:0]       trl;
+  } pkt_t;
+
+  function automatic logic [15:0] run_local_clip(input int idx);
+    logic [1:0][7:0] loc;
+    pkt_t lp;
+    loc = 16'h55AA;
+    loc[1][3 -: 8] = 8'hC3;
+    lp = '0;
+    lp.hdr = 16'hBEEF;
+    lp.trl = 8'h77;
+    lp.lanes[idx -: 2][20] = 1'b1;
+    lp.lanes[3 +: 2][20] = 1'b1;
+    if (lp.hdr !== 16'hBEEF || lp.lanes[3] !== 16'h0010 || lp.trl !== 8'h77)
+      return 16'hDEAD;
+    return loc;
+  endfunction
+
+  logic [15:0] res;
+  initial begin
+    res = run_local_clip(0);
+    $display("%h", res);
+  end
+endmodule
+)");
+  EXPECT_EQ(out, "5caa\n");
+}
+
+// =============================================================================
+// 3. `ref` parameter clipped slice (`WriteRefBinding`)
+// =============================================================================
+
+TEST(PackedSliceClipTest, RefParamClippedSliceWrite) {
+  const std::string out = RunAndCaptureStdout(R"(
+module top;
+  typedef struct packed {
+    logic [15:0]      hdr;
+    logic [0:3][15:0] lanes;
+    logic [7:0]       trl;
+  } pkt_t;
+
+  task automatic poke_a2(ref logic [1:0][7:0] r);
+    r[1][3 -: 8] = 8'hC3;
+  endtask
+
+  task automatic poke_pkt(ref pkt_t rp, input int idx);
+    rp.lanes[idx -: 2][20] = 1'b1;
+    rp.lanes[3 +: 2][20] = 1'b1;
+  endtask
+
+  logic [1:0][7:0] a2;
+  pkt_t p;
+
+  initial begin
+    a2 = 16'h55AA;
+    poke_a2(a2);
+    p = '0;
+    p.hdr = 16'h1234;
+    p.trl = 8'h99;
+    poke_pkt(p, 0);
+    $display("%h|%h|%h|%h", a2, p.hdr, p.lanes[3], p.trl);
+  end
+endmodule
+)");
+  EXPECT_EQ(out, "5caa|1234|0010|99\n");
+}
+
+// =============================================================================
+// 4. Fallback continuous assign clipped slice (`EvalCombinationalIntoLog`)
+// =============================================================================
+
+TEST(PackedSliceClipTest, FallbackContinuousAssignClippedSlice) {
+  const std::string out = RunAndCaptureStdout(R"(
+module top;
+  logic [1:0][7:0] a2 = 16'h55AA;
+  logic [1:0][7:0] b2 = 16'h55AA;
+  logic [7:0] in_b;
+
+  function automatic logic [7:0] get_byte(input logic [7:0] x);
+    return x;
+  endfunction
+
+  assign a2[1][3 -: 8] = get_byte(in_b);
+  assign b2[1][3 -: 8] = in_b;
+
+  initial begin
+    in_b = 8'hC3;
+    #1;
+    $display("%h|%h", a2, b2);
+    in_b = 8'h96;
+    #1;
+    $display("%h|%h", a2, b2);
+  end
+endmodule
+)");
+  EXPECT_EQ(out, "5caa|5caa\n59aa|59aa\n");
+}
+
+// =============================================================================
+// 5. `force` / `release` clipped slice (`ApplySvForce` / `ApplySvRelease`)
+// =============================================================================
+
+TEST(PackedSliceClipTest, ForceAndReleaseClippedSlice) {
+  const std::string out = RunAndCaptureStdout(R"(
+module top;
+  logic [1:0][7:0] a2;
+  logic [7:0] dyn_b;
+
+  initial begin
+    a2 = 16'h55AA;
+    dyn_b = 8'hE1;
+    force a2[1][3 -: 8] = 8'hC3;
+    #1;
+    $display("F1=%h", a2);
+    a2 = 16'h1122;
+    #1;
+    $display("F2=%h", a2);
+    force a2[0][10 +: 4] = 4'hF;
+    #1;
+    $display("F3=%h", a2);
+    release a2[1][3 -: 8];
+    a2 = 16'h7788;
+    #1;
+    $display("R1=%h", a2);
+    force a2[1][3 -: 8] = dyn_b;
+    #1;
+    $display("DF1=%h", a2);
+    dyn_b = 8'hA5;
+    #1;
+    $display("DF2=%h", a2);
+    release a2[1][3 -: 8];
+  end
+endmodule
+)");
+  EXPECT_EQ(out, "F1=5caa\nF2=1c22\nF3=1c22\nR1=7788\nDF1=7e88\nDF2=7a88\n");
+}
+
+// =============================================================================
+// 6. Clipped X-Prop (`xmerge` & `tmerge`) unknown-index writes
+// =============================================================================
+
+TEST(PackedSliceClipTest, XPropUnknownIndexClippedWrite) {
+  constexpr std::string_view kSv = R"(
+module top;
+  typedef struct packed {
+    logic [15:0]      hdr;
+    logic [0:3][15:0] lanes;
+    logic [5:2][7:0]  nz;
+    logic [7:0]       trl;
+  } pkt_t;
+
+  pkt_t p, pn, p_ones;
+  logic [1:0] x_idx;
+
+  initial begin
+    pkt_t lp;
+    p      = '{hdr: 16'hA55A, lanes: 64'h0,                 nz: 32'h1234_5678, trl: 8'h5A};
+    pn     = '{hdr: 16'hBEEF, lanes: 64'h0,                 nz: 32'h8765_4321, trl: 8'h3C};
+    p_ones = '{hdr: 16'hCAFE, lanes: 64'hFFFF_FFFF_FFFF_FFFF, nz: 32'hCAFE_BABE, trl: 8'hA5};
+    lp     = '{hdr: 16'h1357, lanes: 64'h0,                 nz: 32'h2468_ACE0, trl: 8'h69};
+    x_idx  = 2'bxx;
+
+    p.lanes[x_idx]      = 16'h1234;
+    pn.lanes[x_idx]    <= 16'h1234;
+    p_ones.lanes[x_idx] = 16'hFFFF;
+    lp.lanes[x_idx]     = 16'h1234;
+    #1;
+    $display("B:%h|%h|%h|%h", p.hdr, p.lanes, p.nz, p.trl);
+    $display("N:%h|%h|%h|%h", pn.hdr, pn.lanes, pn.nz, pn.trl);
+    $display("O:%h|%h|%h|%h", p_ones.hdr, p_ones.lanes, p_ones.nz, p_ones.trl);
+    $display("L:%h|%h|%h|%h", lp.hdr, lp.lanes, lp.nz, lp.trl);
+  end
+endmodule
+)";
+
+  sim::RunOptions xm_opts;
+  xm_opts.xprop.mode = sim::XPropMode::kXMerge;
+  const std::string xm_out = RunAndCaptureStdout(kSv, xm_opts);
+  EXPECT_EQ(xm_out,
+            "B:a55a|xxxxxxxxxxxxxxxx|12345678|5a\n"
+            "N:beef|xxxxxxxxxxxxxxxx|87654321|3c\n"
+            "O:cafe|xxxxxxxxxxxxxxxx|cafebabe|a5\n"
+            "L:1357|xxxxxxxxxxxxxxxx|2468ace0|69\n");
+
+  sim::RunOptions tm_opts;
+  tm_opts.xprop.mode = sim::XPropMode::kTMerge;
+  const std::string tm_out = RunAndCaptureStdout(kSv, tm_opts);
+  EXPECT_EQ(tm_out,
+            "B:a55a|xxxxxxxxxxxxxxxx|12345678|5a\n"
+            "N:beef|xxxxxxxxxxxxxxxx|87654321|3c\n"
+            "O:cafe|ffffffffffffffff|cafebabe|a5\n"
+            "L:1357|xxxxxxxxxxxxxxxx|2468ace0|69\n");
+}
+
+// =============================================================================
+// 7. IR cache v5 round-trip (`CastIrExpr::self_determined_operand` + `BitSliceTarget::parent`)
+// =============================================================================
+
+TEST(PackedSliceClipTest, IrCacheV5RoundTripSelfDetCastAndRecursiveSliceParent) {
+  constexpr std::string_view kSv = R"(
+module top;
+  typedef struct packed {
+    logic [15:0]      hdr;
+    logic [0:3][15:0] lanes;
+    logic [5:2][7:0]  nz;
+    logic [7:0]       trl;
+  } pkt_t;
+
+  pkt_t p;
+  logic [1:0][1:0][7:0] a3d;
+  logic [3:0][7:0] bus;
+  logic [1:0] sel;
+  logic [7:0] picked;
+  int idx, di;
+
+  initial begin
+    bus = 32'hD0C1_B2A3;
+    sel = 2'b01;
+    picked = bus[~sel];  // ~2'b01 == 2'b10 (unsigned +2, NOT -2) -> bus[2] == 8'hC1
+
+    p = '0;
+    p.hdr = 16'hA55A;
+    p.trl = 8'h5A;
+    idx = 0;
+    p.lanes[idx -: 2][20] = 1'b1;
+    idx = 3;
+    p.lanes[idx +: 2][20] = 1'b1;
+
+    a3d = 32'h1122_3344;
+    di = 0;
+    a3d[di][3 +: 2][10] = 1'b1;
+
+    $display("%h|%h|%h|%h|%h", picked, p.hdr, p.lanes[3], p.trl, a3d);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("cache_slice_v5.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors());
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel orig_kernel(*compiled.design);
+  auto orig_res = orig_kernel.Run();
+  ASSERT_TRUE(orig_res.has_value()) << orig_res.error().message;
+  EXPECT_EQ(orig_res->stdout_text, "c1|a55a|0010|5a|11223344\n");
+
+  const std::filesystem::path cache_path =
+      std::filesystem::temp_directory_path() / "svpp_packed_slice_clip_v5_test.svir";
+  std::error_code ec;
+  std::filesystem::remove(cache_path, ec);
+
+  auto saved = sim::SaveSimDesignCache(*compiled.design, cache_path, "packed_slice_v5_fp");
+  ASSERT_TRUE(saved.has_value()) << saved.error().message;
+  EXPECT_EQ(saved->schema_version, 5u);
+
+  sim::IrCacheMetadata loaded_meta;
+  auto loaded = sim::LoadSimDesignCache(cache_path, "packed_slice_v5_fp", &loaded_meta);
+  std::filesystem::remove(cache_path, ec);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+  EXPECT_EQ(loaded_meta.schema_version, 5u);
+
+  sim::Kernel cached_kernel(*loaded);
+  auto cached_res = cached_kernel.Run();
+  ASSERT_TRUE(cached_res.has_value()) << cached_res.error().message;
+  EXPECT_EQ(cached_res->stdout_text, orig_res->stdout_text);
+}
+
+// =============================================================================
+// 8. BTOR2 SEC lowering (`CastIrExpr::self_determined_operand = true`)
+// =============================================================================
+
+TEST(PackedSliceClipTest, Btor2SecCastSelfDeterminedNoSignExtend) {
+  constexpr std::string_view kSv = R"(
+module top(
+  input  logic [3:0][7:0] bus,
+  input  logic [1:0]      sel,
+  output logic [7:0]      y,
+  output logic [7:0]      y2
+);
+  assign y  = bus[~sel];
+  assign y2 = bus[~(sel + 2'd1)];
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("btor2_selfdet.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors());
+  ASSERT_TRUE(compiled.design.has_value());
+
+  auto btor = sim::EmitBtor2SecMiter(*compiled.design, /*specialize_two_state=*/false,
+                                     /*inject_mutant=*/false);
+  ASSERT_TRUE(btor.has_value()) << btor.error().message;
+
+  // Verify `~sel` and `~(sel + 2'd1)` are evaluated at their self-determined 2-bit width and
+  // zero-extended (`uext`), never widened to 64 bits before bitwise NOT and never sign-extended.
+  std::string sort2_id;
+  std::string sort64_id;
+  uint32_t count_2bit_not = 0u;
+  bool found_64bit_not = false;
+  bool found_uext = false;
+  bool found_sext = false;
+  std::istringstream iss(*btor);
+  std::string line;
+  while (std::getline(iss, line)) {
+    std::istringstream ls(line);
+    std::string id, op, arg1, arg2;
+    ls >> id >> op >> arg1 >> arg2;
+    if (op == "sort" && arg1 == "bitvec" && arg2 == "2") {
+      sort2_id = id;
+    } else if (op == "sort" && arg1 == "bitvec" && arg2 == "64") {
+      sort64_id = id;
+    } else if (op == "not") {
+      if (!sort2_id.empty() && arg1 == sort2_id) {
+        ++count_2bit_not;
+      } else if (!sort64_id.empty() && arg1 == sort64_id) {
+        found_64bit_not = true;
+      }
+    } else if (op == "uext") {
+      found_uext = true;
+    } else if (op == "sext") {
+      found_sext = true;
+    }
+  }
+  EXPECT_FALSE(sort2_id.empty()) << *btor;
+  EXPECT_GE(count_2bit_not, 2u) << *btor;
+  EXPECT_FALSE(found_64bit_not) << *btor;
+  EXPECT_TRUE(found_uext) << *btor;
+  EXPECT_FALSE(found_sext) << *btor;
+}
+
+TEST(PackedSliceClipTest, Btor2SecWideIndexedPartSelectAndNonZeroBaseLsb) {
+  {
+    constexpr std::string_view kSvWide = R"(
+module top_wide(
+  input  logic [127:0] v,
+  input  logic [6:0]   i,
+  output logic [7:0]   y
+);
+  assign y = v[i -: 8];
+endmodule
+)";
+    auto compiled =
+        frontend::CompileStringWithDiagnostics("btor2_wide_slice.sv", std::string(kSvWide));
+    ASSERT_FALSE(compiled.diagnostics.HasErrors());
+    ASSERT_TRUE(compiled.design.has_value());
+
+    auto btor = sim::EmitBtor2SecMiter(*compiled.design, /*specialize_two_state=*/false,
+                                       /*inject_mutant=*/false);
+    ASSERT_TRUE(btor.has_value()) << btor.error().message;
+
+    std::string sort64_id;
+    std::string sort128_id;
+    std::string neg7_64_id;
+    bool found_sext_neg7_to_128 = false;
+    bool found_bad_pos_128_const = false;
+    std::istringstream iss(*btor);
+    std::string line;
+    while (std::getline(iss, line)) {
+      std::istringstream ls(line);
+      std::string id, op, a1, a2, a3;
+      ls >> id >> op >> a1 >> a2 >> a3;
+      if (op == "sort" && a1 == "bitvec" && a2 == "64") {
+        sort64_id = id;
+      } else if (op == "sort" && a1 == "bitvec" && a2 == "128") {
+        sort128_id = id;
+      } else if (op == "constd" && a2 == "18446744073709551609") {
+        if (!sort64_id.empty() && a1 == sort64_id) {
+          neg7_64_id = id;
+        } else if (!sort128_id.empty() && a1 == sort128_id) {
+          found_bad_pos_128_const = true;
+        }
+      } else if (op == "sext" && !sort128_id.empty() && a1 == sort128_id && !neg7_64_id.empty() &&
+                 a2 == neg7_64_id && a3 == "64") {
+        found_sext_neg7_to_128 = true;
+      }
+    }
+    EXPECT_FALSE(found_bad_pos_128_const) << *btor;
+    EXPECT_TRUE(found_sext_neg7_to_128) << *btor;
+  }
+
+  {
+    constexpr std::string_view kSvNz = R"(
+module top_nz(
+  input  logic [20:17] v,
+  input  logic [3:0]   i,
+  output logic         y
+);
+  assign y = v[i];
+endmodule
+)";
+    auto compiled = frontend::CompileStringWithDiagnostics("btor2_nz_base.sv", std::string(kSvNz));
+    ASSERT_FALSE(compiled.diagnostics.HasErrors());
+    ASSERT_TRUE(compiled.design.has_value());
+
+    auto btor = sim::EmitBtor2SecMiter(*compiled.design, /*specialize_two_state=*/false,
+                                       /*inject_mutant=*/false);
+    ASSERT_TRUE(btor.has_value()) << btor.error().message;
+
+    std::string sort4_id;
+    std::string sort64_id;
+    bool found_64_const_17 = false;
+    bool found_4_const_1 = false;
+    std::istringstream iss(*btor);
+    std::string line;
+    while (std::getline(iss, line)) {
+      std::istringstream ls(line);
+      std::string id, op, a1, a2;
+      ls >> id >> op >> a1 >> a2;
+      if (op == "sort" && a1 == "bitvec" && a2 == "4") {
+        sort4_id = id;
+      } else if (op == "sort" && a1 == "bitvec" && a2 == "64") {
+        sort64_id = id;
+      } else if (op == "constd") {
+        if (!sort64_id.empty() && a1 == sort64_id && a2 == "17") {
+          found_64_const_17 = true;
+        }
+        if (!sort4_id.empty() && a1 == sort4_id && a2 == "1") {
+          found_4_const_1 = true;
+        }
+      }
+    }
+    EXPECT_TRUE(found_64_const_17) << *btor;
+    EXPECT_FALSE(found_4_const_1) << *btor;
+  }
+}
+
+}  // namespace

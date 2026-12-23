@@ -35,12 +35,11 @@ namespace svpp::ir {
 
 /// @brief Bit-select, part-select, or packed struct field target slice on an lvalue.
 struct BitSliceTarget {
-  IrExprPtr lsb_expr;           ///< Dynamic 0-based/raw bit index (null = constant `const_lsb`).
-  uint32_t const_lsb = 0;       ///< Constant bit LSB when `lsb_expr == nullptr`.
-  uint32_t width = 1;           ///< Slice width in bits.
-  int32_t base_lsb = 0;         ///< Target vector's declared LSB bound.
-  bool base_descending = true;  ///< True when target vector range is descending (`[msb:lsb]`).
-  bool raw_zero_based = false;  ///< True when `lsb_expr`/`const_lsb` is already 0-based.
+  /// Enclosing outer slice stage whose bounds clip this inner slice, evaluated outer-to-inner.
+  std::unique_ptr<BitSliceTarget> parent;
+  uint32_t lsb = 0;    ///< Static bit offset relative to `parent` (or base).
+  uint32_t width = 0;  ///< Bit width of this slice stage.
+  IrExprPtr lsb_expr;  ///< Optional dynamic or signed/OOB bit offset relative to `parent`.
 };
 
 /// @brief Assignment target referencing a statically elaborated `SimSignal`.

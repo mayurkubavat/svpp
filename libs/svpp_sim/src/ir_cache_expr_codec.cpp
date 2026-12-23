@@ -15,31 +15,59 @@
 
 namespace svpp::sim::ir_cache_detail {
 
+namespace {
+
+constexpr uint32_t kMaxSliceParentDepth = 64u;
+
+Status WriteSliceStage(BinWriter& w, const ir::BitSliceTarget& sl, uint32_t depth) {
+  if (depth > kMaxSliceParentDepth) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, "BitSliceTarget parent chain exceeds max depth"));
+  }
+  w.Bool(sl.parent != nullptr);
+  if (sl.parent != nullptr) {
+    SVPP_RETURN_IF_ERROR(WriteSliceStage(w, *sl.parent, depth + 1u));
+  }
+  w.U32(sl.lsb);
+  w.U32(sl.width);
+  SVPP_RETURN_IF_ERROR(WriteExpr(w, sl.lsb_expr.get()));
+  return OkStatus();
+}
+
+Result<ir::BitSliceTarget> ReadSliceStage(BinReader& r, uint32_t depth) {
+  if (depth > kMaxSliceParentDepth) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, "BitSliceTarget parent chain exceeds max depth"));
+  }
+  ir::BitSliceTarget sl;
+  if (r.Bool()) {
+    SVPP_ASSIGN_OR_RETURN(auto parent, ReadSliceStage(r, depth + 1u));
+    sl.parent = std::make_unique<ir::BitSliceTarget>(std::move(parent));
+  }
+  sl.lsb = r.U32();
+  sl.width = r.U32();
+  SVPP_ASSIGN_OR_RETURN(sl.lsb_expr, ReadExpr(r));
+  if (!r.ok) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "truncated BitSliceTarget in IR cache"));
+  }
+  return sl;
+}
+
+}  // namespace
+
 Status WriteSliceTarget(BinWriter& w, const std::optional<ir::BitSliceTarget>& sl) {
   w.Bool(sl.has_value());
   if (!sl.has_value()) {
     return OkStatus();
   }
-  SVPP_RETURN_IF_ERROR(WriteExpr(w, sl->lsb_expr.get()));
-  w.U32(sl->const_lsb);
-  w.U32(sl->width);
-  w.I32(sl->base_lsb);
-  w.Bool(sl->base_descending);
-  w.Bool(sl->raw_zero_based);
-  return OkStatus();
+  return WriteSliceStage(w, *sl, 0u);
 }
 
 Result<std::optional<ir::BitSliceTarget>> ReadSliceTarget(BinReader& r) {
   if (!r.Bool()) {
     return std::optional<ir::BitSliceTarget>{};
   }
-  ir::BitSliceTarget sl;
-  SVPP_ASSIGN_OR_RETURN(sl.lsb_expr, ReadExpr(r));
-  sl.const_lsb = r.U32();
-  sl.width = r.U32();
-  sl.base_lsb = r.I32();
-  sl.base_descending = r.Bool();
-  sl.raw_zero_based = r.Bool();
+  SVPP_ASSIGN_OR_RETURN(auto sl, ReadSliceStage(r, 0u));
   return std::optional<ir::BitSliceTarget>(std::move(sl));
 }
 
@@ -250,6 +278,7 @@ Status WriteExpr(BinWriter& w, const ir::IrExpr* expr) {
           w.Bool(n.to_string_id);
           w.Bool(n.from_real_to_int);
           w.Bool(n.to_two_state);
+          w.Bool(n.self_determined_operand);
           SVPP_RETURN_IF_ERROR(WriteExpr(w, n.operand.get()));
         } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
           w.U8(13u);
@@ -440,6 +469,7 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
       c.to_string_id = r.Bool();
       c.from_real_to_int = r.Bool();
       c.to_two_state = r.Bool();
+      c.self_determined_operand = r.Bool();
       SVPP_ASSIGN_OR_RETURN(c.operand, ReadExpr(r));
       e->node = std::move(c);
       break;

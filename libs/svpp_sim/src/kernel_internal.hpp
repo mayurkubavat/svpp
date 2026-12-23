@@ -17,12 +17,15 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -41,7 +44,145 @@
 namespace svpp::sim {
 
 namespace detail {
+/// Maximum magnitude for saturated bit offsets (`2^48`) so adding any `uint32_t` width
+/// never overflows `int64_t`.
+inline constexpr int64_t kMaxSafeBitOffset = int64_t{1} << 48;
+
+/// Portable saturating signed 64-bit addition clamped to `[-kMaxSafeBitOffset,
+/// +kMaxSafeBitOffset]`.
+[[nodiscard]] inline int64_t SaturatingAddI64(int64_t a, int64_t b) noexcept {
+  if (b > 0 && a > kMaxSafeBitOffset - b) {
+    return kMaxSafeBitOffset;
+  }
+  if (b < 0 && a < -kMaxSafeBitOffset - b) {
+    return -kMaxSafeBitOffset;
+  }
+  return std::clamp<int64_t>(a + b, -kMaxSafeBitOffset, kMaxSafeBitOffset);
+}
+
 Logic4 EvalTolRangeLogic4(const Logic4& lhs, const Logic4& val, const Logic4& tol, bool is_pct);
+Logic4 ApplySliceWrite(const Logic4& current, const Logic4& rhs, int64_t lsb, uint32_t width,
+                       int64_t clip_lo, int64_t clip_hi);
+
+struct ClippedSlice {
+  uint32_t dst_bit_offset = 0;
+  uint32_t src_bit_offset = 0;
+  uint32_t write_width = 0;
+};
+
+/// Portable overflow-free intersection of `[lsb, lsb + width)` with `[max(0, clip_lo), clip_hi)`.
+/// `clip_hi < 0` means unclamped upper bound (up to `UINT32_MAX`).
+[[nodiscard]] inline std::optional<ClippedSlice> ClipSliceWrite(int64_t lsb, uint32_t width,
+                                                                int64_t clip_lo,
+                                                                int64_t clip_hi) noexcept {
+  if (width == 0u) {
+    return std::nullopt;
+  }
+  const int64_t eff_lo = std::max<int64_t>(0, clip_lo);
+  const int64_t max_u32 = static_cast<int64_t>(std::numeric_limits<uint32_t>::max());
+  if (eff_lo >= max_u32) {
+    return std::nullopt;
+  }
+  const int64_t eff_hi = (clip_hi < 0) ? max_u32 : std::clamp<int64_t>(clip_hi, 0, max_u32);
+  if (eff_lo >= eff_hi) {
+    return std::nullopt;
+  }
+  const int64_t w64 = static_cast<int64_t>(width);
+  if (lsb >= eff_hi || lsb <= eff_lo - w64) {
+    return std::nullopt;
+  }
+  const int64_t write_lo = std::max<int64_t>(lsb, eff_lo);
+  const int64_t write_hi = std::min<int64_t>(lsb + w64, eff_hi);
+  if (write_lo >= write_hi) {
+    return std::nullopt;
+  }
+  return ClippedSlice{
+      .dst_bit_offset = static_cast<uint32_t>(write_lo),
+      .src_bit_offset = static_cast<uint32_t>(write_lo - lsb),
+      .write_width = static_cast<uint32_t>(write_hi - write_lo),
+  };
+}
+
+/// Extracts `[lsb, lsb + width)` from `base`, treating bits outside `[clip_lo, clip_hi)` as `X`.
+[[nodiscard]] inline Logic4 ExtractClippedSlice(const Logic4& base, int64_t lsb, uint32_t width,
+                                                int64_t clip_lo, int64_t clip_hi,
+                                                bool result_signed) {
+  const int64_t bw = static_cast<int64_t>(base.Width());
+  const int64_t eff_hi = (clip_hi < 0) ? bw : std::min<int64_t>(clip_hi, bw);
+  Logic4 out = Logic4::AllX(width, result_signed);
+  const auto cl = ClipSliceWrite(lsb, width, clip_lo, eff_hi);
+  if (!cl.has_value()) {
+    return out;
+  }
+  for (uint32_t k = 0; k < cl->write_width; ++k) {
+    out.SetBit(cl->src_bit_offset + k, base.Bit(cl->dst_bit_offset + k));
+  }
+  return out;
+}
+
+struct ResolvedBitSlice {
+  bool unknown = false;
+  int64_t lsb = 0;
+  uint32_t width = 0;
+  int64_t clip_lo = 0;
+  int64_t clip_hi = 0;
+  Logic4 unknown_idx;
+};
+
+/// Resolves a recursive `ir::BitSliceTarget` chain outer-to-inner, computing the leaf bit offset
+/// and the intersected enclosing clip window `[clip_lo, clip_hi)`.
+template <typename EvalFn>
+[[nodiscard]] ResolvedBitSlice ResolveBitSliceChain(const ir::BitSliceTarget& leaf,
+                                                    uint32_t target_width, EvalFn&& eval_fn) {
+  std::vector<const ir::BitSliceTarget*> chain;
+  for (const ir::BitSliceTarget* cur = &leaf; cur != nullptr && chain.size() < 65u;
+       cur = cur->parent.get()) {
+    chain.push_back(cur);
+  }
+  std::ranges::reverse(chain);
+
+  int64_t clip_lo = 0;
+  int64_t clip_hi = static_cast<int64_t>(target_width);
+  int64_t base = 0;
+  for (size_t i = 0; i < chain.size(); ++i) {
+    const ir::BitSliceTarget* st = chain[i];
+    int64_t off = static_cast<int64_t>(st->lsb);
+    if (st->lsb_expr != nullptr) {
+      Logic4 iv = eval_fn(*st->lsb_expr);
+      if (!iv.IsKnown()) {
+        const int64_t tw = static_cast<int64_t>(target_width);
+        const int64_t eff_lo = std::clamp<int64_t>(clip_lo, 0, tw);
+        const int64_t eff_hi = std::clamp<int64_t>(clip_hi, 0, tw);
+        const bool is_leaf = (i + 1u == chain.size());
+        return ResolvedBitSlice{
+            .unknown = true,
+            .lsb = base,
+            .width = leaf.width,
+            .clip_lo = eff_lo,
+            .clip_hi = eff_hi,
+            .unknown_idx = is_leaf ? std::move(iv) : Logic4::AllX(64, true),
+        };
+      }
+      off = static_cast<int64_t>(iv.Resize(64, iv.IsSigned()).ToU64().value_or(0));
+    }
+    const int64_t stage_lo = SaturatingAddI64(base, off);
+    const int64_t stage_hi = SaturatingAddI64(stage_lo, static_cast<int64_t>(st->width));
+    if (i + 1u < chain.size()) {
+      clip_lo = std::max<int64_t>(clip_lo, stage_lo);
+      clip_hi = std::min<int64_t>(clip_hi, stage_hi);
+      base = stage_lo;
+    } else {
+      return ResolvedBitSlice{
+          .unknown = false,
+          .lsb = stage_lo,
+          .width = st->width,
+          .clip_lo = clip_lo,
+          .clip_hi = clip_hi,
+      };
+    }
+  }
+  return ResolvedBitSlice{.width = leaf.width, .clip_lo = 0, .clip_hi = 0};
+}
 }  // namespace detail
 
 class GateSwitchEngine;
@@ -348,6 +489,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   struct ActiveForceEntry {
     uint32_t lsb = 0;
     uint32_t width = 0;  ///< 0 means full signal width.
+    uint32_t src_bit_offset = 0;
+    uint32_t full_slice_width = 0;
     const ir::IrExpr* rhs = nullptr;
     std::vector<Logic4> locals_snapshot;
     std::vector<SignalId> rhs_reads;
@@ -978,16 +1121,22 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                  const ir::IrStmt* body, std::vector<Logic4>& locals, uint64_t now);
   void ApplyXPropUnknownSliceWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                    const Logic4& idx_val, const Logic4& rhs, uint32_t slice_width,
-                                   bool non_blocking, ProcessId driver);
+                                   bool non_blocking, ProcessId driver, uint32_t clip_lo = 0u,
+                                   uint32_t clip_hi = std::numeric_limits<uint32_t>::max(),
+                                   int64_t slice_base = 0);
   void ApplyXPropUnknownLocalSliceWrite(const ir::LocalLval& lv, const Logic4& idx_val,
                                         const Logic4& rhs, uint32_t slice_width,
-                                        std::vector<Logic4>& locals);
+                                        std::vector<Logic4>& locals, uint32_t clip_lo = 0u,
+                                        uint32_t clip_hi = std::numeric_limits<uint32_t>::max(),
+                                        int64_t slice_base = 0);
   void ApplyXPropUnknownArrayWrite(const ir::SimDesign& design, StateBuffer& state,
                                    const ir::ArrayLval& target, const Logic4& rhs,
                                    std::optional<int64_t> slice_lsb, uint32_t slice_width,
                                    const std::optional<Logic4>& unknown_slice_idx,
                                    const std::vector<Logic4>& locals, uint64_t now,
-                                   bool non_blocking, ProcessId driver);
+                                   bool non_blocking, ProcessId driver, uint32_t clip_lo = 0u,
+                                   uint32_t clip_hi = std::numeric_limits<uint32_t>::max(),
+                                   int64_t slice_base = 0);
   void EvalXPropSpeculativeStmt(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
                                 const ir::IrStmt* stmt, std::vector<Logic4>& locals, uint64_t now,
                                 uint64_t& loop_iters);

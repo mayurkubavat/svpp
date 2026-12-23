@@ -412,7 +412,9 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
           return ExtractSlice(base, phys_lsb, node.width, node.result_signed);
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           const std::optional<uint32_t> hint =
-              node.target_width > 0 ? std::optional<uint32_t>(node.target_width) : std::nullopt;
+              (!node.self_determined_operand && node.target_width > 0)
+                  ? std::optional<uint32_t>(node.target_width)
+                  : std::nullopt;
           Logic4 op = EvalPureExpr(ctx, *node.operand, hint);
           const uint32_t tw = node.target_width > 0 ? node.target_width : op.Width();
           const bool ts = node.target_signed.value_or(op.IsSigned());

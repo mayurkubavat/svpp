@@ -89,9 +89,9 @@ void CollectProcessLvalDrivers(
           const ir::SimSignal& s = design.signals[target.signal.Index()];
           uint32_t lo = 0u;
           uint32_t hi = (s.width > 0u) ? (s.width - 1u) : 0u;
-          if (target.slice.has_value() && target.slice->lsb_expr == nullptr &&
-              target.slice->const_lsb >= 0 && target.slice->width > 0u) {
-            lo = static_cast<uint32_t>(target.slice->const_lsb);
+          if (target.slice.has_value() && target.slice->parent == nullptr &&
+              target.slice->lsb_expr == nullptr && target.slice->width > 0u) {
+            lo = target.slice->lsb;
             hi = lo + target.slice->width - 1u;
           }
           sig_writes[target.signal.Index()].push_back(

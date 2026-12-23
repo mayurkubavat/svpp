@@ -196,7 +196,8 @@ struct CastIrExpr {
   bool to_string_id = false;          ///< Intern a `string` operand into a 64-bit string pool ID.
   bool from_real_to_int = false;      ///< Round IEEE-754 `real` operand to integral value.
   bool to_two_state = false;          ///< Convert 4-state bits (`X`/`Z`) to 2-state `0`.
-  IrExprPtr operand;                  ///< Source operand expression.
+  bool self_determined_operand = false;  ///< Evaluate `operand` without `target_width` context.
+  IrExprPtr operand;                     ///< Source operand expression.
 };
 
 /// @brief Single element or inclusive/tolerance range inside an `inside` expression (§11.4.13).

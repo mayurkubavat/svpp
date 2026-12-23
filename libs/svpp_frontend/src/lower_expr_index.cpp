@@ -43,13 +43,53 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
     }
   }
   // 2D packed array indexing inside struct/union (`u.bytes[i]` where `bytes` is
-  // `[3:0][7:0]`).
+  // `[3:0][7:0]`, `[0:3][15:0]`, or `[5:2][7:0]`).
   if (auto chain = TryResolveStructMemberChain(*node.base, sidx, fb);
       chain.has_value() && chain->leaf_field != nullptr &&
       chain->leaf_field->packed_elem_width > 0u) {
-    const uint32_t ew = chain->leaf_field->packed_elem_width;
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr root_e,
                           LowerExpr(*chain->root_expr, sidx, fb, nullptr, pkg_ctx));
+    if (chain->leaf_field->unpacked_dims.empty()) {
+      const OuterPackedDim dim = ResolveOuterPackedDim(*node.base, sidx, fb, pkg_ctx);
+      const uint32_t ew = dim.elem_width;
+      ir::IrExprPtr field_e = std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::SliceIrExpr{.base = std::move(root_e),
+                                  .lsb_expr = MakeConstU32(chain->lsb_offset, expr.loc),
+                                  .width = chain->width,
+                                  .result_signed = false,
+                                  .base_lsb = 0,
+                                  .base_descending = true,
+                                  .raw_zero_based = true,
+                                  .tag_check = std::move(chain->tag_check)},
+          .loc = expr.loc,
+      });
+      const size_t eval_sidx = sidx.value_or(scopes_.size());
+      ir::IrExprPtr lsb_e;
+      if (auto cidx = EvalStaticI64(*node.index, eval_sidx, fb); cidx.has_value()) {
+        lsb_e = MakeConstI64(SafePackedConstBitLsb(*cidx, dim.dim_lsb, dim.dim_descending, ew),
+                             expr.loc);
+      } else {
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr idx_e,
+                              LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+        if (IsRealOperand(*idx_e, fb)) {
+          return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                             "real index is illegal in a packed select",
+                                             node.index->loc));
+        }
+        lsb_e = BuildPackedBitLsbExpr(std::move(idx_e), dim, 0, expr.loc);
+      }
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::SliceIrExpr{.base = std::move(field_e),
+                                  .lsb_expr = std::move(lsb_e),
+                                  .width = ew,
+                                  .result_signed = false,
+                                  .base_lsb = dim.dim_lsb,
+                                  .base_descending = dim.dim_descending,
+                                  .raw_zero_based = true},
+          .loc = expr.loc,
+      });
+    }
+    const uint32_t ew = chain->leaf_field->packed_elem_width;
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr idx_e, LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
     idx_e = NormalizeFieldIndex(*chain->leaf_field, std::move(idx_e), expr.loc);
     ir::IrExprPtr scaled = std::make_unique<ir::IrExpr>(ir::IrExpr{

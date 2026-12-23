@@ -27,19 +27,27 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
       [&](const auto& target) {
         using T = std::decay_t<decltype(target)>;
         if constexpr (std::is_same_v<T, ir::SignalLval>) {
+          const ir::SimSignal& meta = ctx.design.signals[target.signal.Index()];
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
+          Logic4 write_rhs = rhs;
           if (target.slice.has_value()) {
-            int64_t lsb = target.slice->const_lsb;
-            if (target.slice->lsb_expr != nullptr) {
-              const Logic4 iv = EvalPureExpr(ctx, *target.slice->lsb_expr);
-              if (!iv.IsKnown()) {
-                return;
-              }
-              lsb = static_cast<int64_t>(iv.Resize(64, iv.IsSigned()).ToU64().value_or(0));
+            const ResolvedBitSlice r =
+                ResolveBitSliceChain(*target.slice, meta.width,
+                                     [&](const ir::IrExpr& e) { return EvalPureExpr(ctx, e); });
+            if (r.unknown) {
+              return;
             }
-            slice_lsb = lsb;
-            slice_w = target.slice->width;
+            const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo, r.clip_hi);
+            if (!cl.has_value()) {
+              return;
+            }
+            if (cl->src_bit_offset > 0u || cl->write_width < r.width) {
+              write_rhs = ExtractSlice(rhs.Resize(r.width, false), cl->src_bit_offset,
+                                       cl->write_width, false);
+            }
+            slice_lsb = static_cast<int64_t>(cl->dst_bit_offset);
+            slice_w = cl->write_width;
           }
           if (non_blocking) {
             ctx.log.nba_sig_writes.push_back(SimWriteLog::NbaSigEntry{
@@ -47,20 +55,19 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
                 .sig = target.signal,
                 .slice_lsb = slice_lsb,
                 .slice_width = slice_w,
-                .value = rhs,
+                .value = std::move(write_rhs),
             });
           } else {
-            const ir::SimSignal& meta = ctx.design.signals[target.signal.Index()];
             Logic4 full_val;
             if (!slice_lsb.has_value()) {
-              full_val = ResizeForPureAssign(rhs, meta.width, meta.is_signed);
+              full_val = ResizeForPureAssign(write_rhs, meta.width, meta.is_signed);
             } else {
               const Logic4* prev_ov = ctx.FindOverlay(target.signal);
               Logic4 base =
                   prev_ov != nullptr
                       ? *prev_ov
                       : ctx.state.ReadDriven(target.signal).value_or(Logic4::AllX(meta.width));
-              full_val = ApplySliceWrite(base, rhs, *slice_lsb, slice_w);
+              full_val = ApplySliceWrite(base, write_rhs, *slice_lsb, slice_w);
             }
             if (!meta.four_state) {
               full_val = full_val.ToTwoState();
@@ -71,7 +78,7 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
                 .sig = target.signal,
                 .slice_lsb = slice_lsb,
                 .slice_width = slice_w,
-                .value = rhs,
+                .value = std::move(write_rhs),
             });
           }
         } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
@@ -82,17 +89,24 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
           }
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
+          Logic4 write_rhs = rhs;
           if (target.slice.has_value()) {
-            int64_t lsb = target.slice->const_lsb;
-            if (target.slice->lsb_expr != nullptr) {
-              const Logic4 iv = EvalPureExpr(ctx, *target.slice->lsb_expr);
-              if (!iv.IsKnown()) {
-                return;
-              }
-              lsb = static_cast<int64_t>(iv.Resize(64, iv.IsSigned()).ToU64().value_or(0));
+            const ResolvedBitSlice r =
+                ResolveBitSliceChain(*target.slice, arr.elem_width,
+                                     [&](const ir::IrExpr& e) { return EvalPureExpr(ctx, e); });
+            if (r.unknown) {
+              return;
             }
-            slice_lsb = lsb;
-            slice_w = target.slice->width;
+            const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo, r.clip_hi);
+            if (!cl.has_value()) {
+              return;
+            }
+            if (cl->src_bit_offset > 0u || cl->write_width < r.width) {
+              write_rhs = ExtractSlice(rhs.Resize(r.width, false), cl->src_bit_offset,
+                                       cl->write_width, false);
+            }
+            slice_lsb = static_cast<int64_t>(cl->dst_bit_offset);
+            slice_w = cl->write_width;
           }
           if (non_blocking) {
             ctx.log.nba_arr_writes.push_back(SimWriteLog::NbaArrEntry{
@@ -101,18 +115,18 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
                 .linear_idx = *lin,
                 .slice_lsb = slice_lsb,
                 .slice_width = slice_w,
-                .value = rhs,
+                .value = std::move(write_rhs),
             });
           } else {
             Logic4 full_val;
             if (!slice_lsb.has_value()) {
-              full_val = ResizeForPureAssign(rhs, arr.elem_width, arr.elem_signed);
+              full_val = ResizeForPureAssign(write_rhs, arr.elem_width, arr.elem_signed);
             } else {
               const Logic4* prev_ov = ctx.FindArrayOverlay(target.array, *lin);
               Logic4 base = prev_ov != nullptr ? *prev_ov
                                                : ctx.state.ReadArrayElem(target.array, *lin)
                                                      .value_or(Logic4::AllX(arr.elem_width));
-              full_val = ApplySliceWrite(base, rhs, *slice_lsb, slice_w);
+              full_val = ApplySliceWrite(base, write_rhs, *slice_lsb, slice_w);
             }
             if (!arr.elem_four_state) {
               full_val = full_val.ToTwoState();
@@ -124,7 +138,7 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
                 .linear_idx = *lin,
                 .slice_lsb = slice_lsb,
                 .slice_width = slice_w,
-                .value = rhs,
+                .value = std::move(write_rhs),
             });
           }
         } else if constexpr (std::is_same_v<T, ir::LocalLval>) {
@@ -138,16 +152,15 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
             }
             (*ctx.locals)[target.slot] = std::move(v);
           } else {
-            int64_t lsb = target.slice->const_lsb;
-            if (target.slice->lsb_expr != nullptr) {
-              const Logic4 iv = EvalPureExpr(ctx, *target.slice->lsb_expr);
-              if (!iv.IsKnown()) {
-                return;
-              }
-              lsb = static_cast<int64_t>(iv.Resize(64, iv.IsSigned()).ToU64().value_or(0));
+            const Logic4& cur = (*ctx.locals)[target.slot];
+            const ResolvedBitSlice r =
+                ResolveBitSliceChain(*target.slice, cur.Width(),
+                                     [&](const ir::IrExpr& e) { return EvalPureExpr(ctx, e); });
+            if (r.unknown) {
+              return;
             }
             (*ctx.locals)[target.slot] =
-                ApplySliceWrite((*ctx.locals)[target.slot], rhs, lsb, target.slice->width);
+                ApplySliceWrite(cur, rhs, r.lsb, r.width, r.clip_lo, r.clip_hi);
             if (!target.four_state) {
               (*ctx.locals)[target.slot] = (*ctx.locals)[target.slot].ToTwoState();
             }

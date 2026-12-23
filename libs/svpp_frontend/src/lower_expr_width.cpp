@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 
 #include "lower_internal.hpp"
@@ -13,11 +14,6 @@
 namespace svpp::frontend::detail {
 
 namespace {
-
-struct PackedBounds {
-  int32_t lsb = 0;
-  bool descending = true;
-};
 
 bool IsDynHvlKind(ir::HvlKind hk) noexcept {
   return hk == ir::HvlKind::kDynArray || hk == ir::HvlKind::kQueue ||
@@ -38,19 +34,50 @@ size_t AggregateUnpackedRank(const lang::AggregateConstValue* agg) noexcept {
   return rank;
 }
 
-PackedBounds BoundsFromResolvedType(const lang::ResolvedType& rt, size_t packed_peeled = 0u) {
-  if (packed_peeled == 0u) {
-    if (rt.packed_dims.size() == 1u) {
-      return PackedBounds{.lsb = rt.packed_dims[0].second,
-                          .descending = (rt.packed_dims[0].first >= rt.packed_dims[0].second)};
+OuterPackedDim OuterPackedDimFromDims(uint32_t width, uint32_t packed_elem_width, int32_t msb,
+                                      int32_t lsb,
+                                      const std::vector<std::pair<int32_t, int32_t>>& packed_dims,
+                                      size_t packed_peeled = 0u) {
+  if (!packed_dims.empty()) {
+    if (packed_peeled >= packed_dims.size()) {
+      return OuterPackedDim{};
     }
-    return PackedBounds{.lsb = rt.lsb, .descending = (rt.msb >= rt.lsb)};
+    uint64_t rem_w = std::max<uint32_t>(1u, width);
+    for (size_t i = 0u; i <= packed_peeled; ++i) {
+      const auto [hi, lo] = packed_dims[i];
+      const uint64_t diff =
+          (hi >= lo) ? static_cast<uint64_t>(static_cast<int64_t>(hi) - static_cast<int64_t>(lo))
+                     : static_cast<uint64_t>(static_cast<int64_t>(lo) - static_cast<int64_t>(hi));
+      const uint64_t span = diff + 1u;
+      if (i == packed_peeled) {
+        const uint32_t ew = static_cast<uint32_t>(std::max<uint64_t>(1u, rem_w / span));
+        return OuterPackedDim{.elem_width = ew, .dim_lsb = lo, .dim_descending = (hi >= lo)};
+      }
+      rem_w = std::max<uint64_t>(1u, rem_w / span);
+    }
   }
-  if (packed_peeled + 1u == rt.packed_dims.size()) {
-    const auto [hi, lo] = rt.packed_dims[packed_peeled];
-    return PackedBounds{.lsb = lo, .descending = (hi >= lo)};
+  if (packed_peeled == 0u) {
+    if (packed_elem_width > 0u) {
+      return OuterPackedDim{.elem_width = packed_elem_width, .dim_lsb = 0, .dim_descending = true};
+    }
+    return OuterPackedDim{.elem_width = 1u, .dim_lsb = lsb, .dim_descending = (msb >= lsb)};
   }
-  return PackedBounds{};
+  return OuterPackedDim{};
+}
+
+OuterPackedDim OuterPackedDimFromType(const lang::ResolvedType& rt, size_t packed_peeled = 0u) {
+  return OuterPackedDimFromDims(rt.width, rt.packed_elem_width, rt.msb, rt.lsb, rt.packed_dims,
+                                packed_peeled);
+}
+
+OuterPackedDim OuterPackedDimFromField(const lang::ResolvedStructField& sf,
+                                       size_t packed_peeled = 0u) {
+  if (!sf.unpacked_dims.empty()) {
+    return OuterPackedDim{};
+  }
+  const int32_t msb = static_cast<int32_t>(std::max<uint32_t>(1u, sf.width) - 1u);
+  return OuterPackedDimFromDims(sf.width, sf.packed_elem_width, msb, 0, sf.packed_dims,
+                                packed_peeled);
 }
 
 const lang::ResolvedStructField* WalkStructMemberFields(
@@ -71,13 +98,6 @@ const lang::ResolvedStructField* WalkStructMemberFields(
     }
   }
   return leaf;
-}
-
-ir::IrExprPtr MakeConstI32(int64_t val, SourceLoc loc) {
-  return std::make_unique<ir::IrExpr>(ir::IrExpr{
-      .node = ir::ConstExpr{.value = Logic4::FromI64(32, val, true)},
-      .loc = loc,
-  });
 }
 
 }  // namespace
@@ -143,24 +163,46 @@ bool Lowerer::IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb)
   return false;
 }
 
-std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
-                                                      std::optional<size_t> sidx,
-                                                      const LocalFrameBuilder* fb,
-                                                      const std::string& pkg_ctx) const {
-  auto lookup_pkg_bounds = [&](const std::string& pname,
-                               const std::string& name) -> std::optional<PackedBounds> {
+OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optional<size_t> sidx,
+                                              const LocalFrameBuilder* fb,
+                                              const std::string& pkg_ctx) const {
+  auto lookup_scope_sig_type = [&](size_t sc_idx,
+                                   const std::string& name) -> const lang::ResolvedType* {
+    const auto& stypes = scopes_[sc_idx].signal_types;
+    if (active_gen_ctx_ != nullptr && !active_gen_ctx_->prefix.empty()) {
+      std::string pref = active_gen_ctx_->prefix;
+      while (!pref.empty()) {
+        if (const auto sit = stypes.find(pref + "." + name); sit != stypes.end()) {
+          return &sit->second;
+        }
+        const size_t dot = pref.rfind('.');
+        if (dot == std::string::npos) {
+          break;
+        }
+        pref.resize(dot);
+      }
+    }
+    if (const auto sit = stypes.find(name); sit != stypes.end()) {
+      return &sit->second;
+    }
+    return nullptr;
+  };
+
+  auto lookup_pkg_dim = [&](const std::string& pname,
+                            const std::string& name) -> std::optional<OuterPackedDim> {
     if (pname == "$unit") {
       if (elab_.unit_scope != nullptr) {
         if (const auto pit = elab_.unit_scope->param_types.find(name);
             pit != elab_.unit_scope->param_types.end()) {
-          return BoundsFromResolvedType(pit->second);
+          return OuterPackedDimFromType(pit->second);
         }
       }
       if (const auto sit = pkg_signals_.find("$unit"); sit != pkg_signals_.end()) {
         if (const auto it = sit->second.find(name);
             it != sit->second.end() && it->second.IsValid()) {
           const ir::SimSignal& meta = design_.signals[it->second.Index()];
-          return PackedBounds{.lsb = meta.lsb, .descending = (meta.msb >= meta.lsb)};
+          return OuterPackedDim{
+              .elem_width = 1u, .dim_lsb = meta.lsb, .dim_descending = (meta.msb >= meta.lsb)};
         }
       }
       return std::nullopt;
@@ -168,13 +210,14 @@ std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
     if (const auto ptit = elab_.package_param_types.find(pname);
         ptit != elab_.package_param_types.end()) {
       if (const auto it = ptit->second.find(name); it != ptit->second.end()) {
-        return BoundsFromResolvedType(it->second);
+        return OuterPackedDimFromType(it->second);
       }
     }
     if (const auto sit = pkg_signals_.find(pname); sit != pkg_signals_.end()) {
       if (const auto it = sit->second.find(name); it != sit->second.end() && it->second.IsValid()) {
         const ir::SimSignal& meta = design_.signals[it->second.Index()];
-        return PackedBounds{.lsb = meta.lsb, .descending = (meta.msb >= meta.lsb)};
+        return OuterPackedDim{
+            .elem_width = 1u, .dim_lsb = meta.lsb, .dim_descending = (meta.msb >= meta.lsb)};
       }
     }
     return std::nullopt;
@@ -182,38 +225,41 @@ std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
 
   if (const auto* bid = std::get_if<lang::IdentExpr>(&base.node); bid != nullptr) {
     if (!bid->package_scope.empty()) {
-      if (const auto pb = lookup_pkg_bounds(bid->package_scope, bid->name); pb.has_value()) {
-        return {pb->lsb, pb->descending};
-      }
-      return {0, true};
+      return lookup_pkg_dim(bid->package_scope, bid->name).value_or(OuterPackedDim{});
     }
     if (bid->scope_chain.empty()) {
       if (fb != nullptr && fb->slot_by_name.contains(bid->name)) {
-        if (const auto tit = fb->type_by_name.find(bid->name); tit != fb->type_by_name.end()) {
-          const PackedBounds pb = BoundsFromResolvedType(tit->second);
-          return {pb.lsb, pb.descending};
+        const ir::LocalSlotMeta& lm = (*fb->slots)[fb->slot_by_name.at(bid->name)];
+        if (lm.fixed_array_size > 0u || IsDynHvlKind(lm.hvl_kind)) {
+          return OuterPackedDim{};
         }
-        return {0, true};
+        if (const auto tit = fb->type_by_name.find(bid->name); tit != fb->type_by_name.end()) {
+          return OuterPackedDimFromType(tit->second);
+        }
+        return OuterPackedDim{};
       }
       if (fb != nullptr && fb->static_signals.contains(bid->name)) {
-        if (const auto stit = fb->static_types.find(bid->name); stit != fb->static_types.end()) {
-          const PackedBounds pb = BoundsFromResolvedType(stit->second);
-          return {pb.lsb, pb.descending};
-        }
         const ir::SimSignal& meta = design_.signals[fb->static_signals.at(bid->name).Index()];
-        return {meta.lsb, meta.msb >= meta.lsb};
+        if (meta.fixed_array_size > 0u || IsDynHvlKind(meta.hvl_kind)) {
+          return OuterPackedDim{};
+        }
+        if (const auto stit = fb->static_types.find(bid->name); stit != fb->static_types.end()) {
+          return OuterPackedDimFromType(stit->second);
+        }
+        return OuterPackedDim{
+            .elem_width = 1u, .dim_lsb = meta.lsb, .dim_descending = (meta.msb >= meta.lsb)};
       }
       if (!pkg_ctx.empty()) {
-        if (const auto pb = lookup_pkg_bounds(pkg_ctx, bid->name); pb.has_value()) {
-          return {pb->lsb, pb->descending};
+        if (const auto pd = lookup_pkg_dim(pkg_ctx, bid->name); pd.has_value()) {
+          return *pd;
         }
         if (const auto pit = elab_.packages.find(pkg_ctx);
             pit != elab_.packages.end() && pit->second != nullptr) {
           for (const lang::ModuleItem& item : pit->second->items) {
             if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
                 imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == bid->name)) {
-              if (const auto pb = lookup_pkg_bounds(imp->package_name, bid->name); pb.has_value()) {
-                return {pb->lsb, pb->descending};
+              if (const auto pd = lookup_pkg_dim(imp->package_name, bid->name); pd.has_value()) {
+                return *pd;
               }
             }
           }
@@ -222,55 +268,55 @@ std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
       if (sidx.has_value() && *sidx < scopes_.size()) {
         if (const auto sig = LookupScopeSignal(*sidx, bid->name); sig.has_value()) {
           const ir::SimSignal& meta = design_.signals[sig->Index()];
-          return {meta.lsb, meta.msb >= meta.lsb};
+          if (meta.fixed_array_size > 0u || IsDynHvlKind(meta.hvl_kind)) {
+            return OuterPackedDim{};
+          }
+          if (const auto* st = lookup_scope_sig_type(*sidx, bid->name); st != nullptr) {
+            return OuterPackedDimFromType(*st);
+          }
+          return OuterPackedDim{
+              .elem_width = 1u, .dim_lsb = meta.lsb, .dim_descending = (meta.msb >= meta.lsb)};
         }
         if (active_gen_ctx_ != nullptr) {
           if (const auto gpit = active_gen_ctx_->param_types.find(bid->name);
               gpit != active_gen_ctx_->param_types.end()) {
-            const PackedBounds pb = BoundsFromResolvedType(gpit->second);
-            return {pb.lsb, pb.descending};
+            return OuterPackedDimFromType(gpit->second);
           }
         }
         if (scopes_[*sidx].elab != nullptr) {
           if (const auto* pt = scopes_[*sidx].elab->FindParamType(bid->name); pt != nullptr) {
-            const PackedBounds pb = BoundsFromResolvedType(*pt);
-            return {pb.lsb, pb.descending};
+            return OuterPackedDimFromType(*pt);
           }
           if (scopes_[*sidx].elab->decl != nullptr) {
             for (const lang::ModuleItem& item : scopes_[*sidx].elab->decl->items) {
               if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
                   imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == bid->name)) {
-                if (const auto pb = lookup_pkg_bounds(imp->package_name, bid->name);
-                    pb.has_value()) {
-                  return {pb->lsb, pb->descending};
+                if (const auto pd = lookup_pkg_dim(imp->package_name, bid->name); pd.has_value()) {
+                  return *pd;
                 }
               }
             }
           }
         }
       }
-      if (const auto pb = lookup_pkg_bounds("$unit", bid->name); pb.has_value()) {
-        return {pb->lsb, pb->descending};
+      if (const auto pd = lookup_pkg_dim("$unit", bid->name); pd.has_value()) {
+        return *pd;
       }
       for (const lang::ImportDecl& imp : elab_.unit_imports) {
         if (imp.symbol_name == "*" || imp.symbol_name == bid->name) {
-          if (const auto pb = lookup_pkg_bounds(imp.package_name, bid->name); pb.has_value()) {
-            return {pb->lsb, pb->descending};
+          if (const auto pd = lookup_pkg_dim(imp.package_name, bid->name); pd.has_value()) {
+            return *pd;
           }
         }
       }
     }
-    return {0, true};
+    return OuterPackedDim{};
   }
 
   if (const auto* mem = std::get_if<lang::MemberExpr>(&base.node); mem != nullptr) {
     if (const auto chain = TryResolveStructMemberChain(base, sidx, fb);
         chain.has_value() && chain->leaf_field != nullptr) {
-      if (chain->leaf_field->packed_dims.size() == 1u) {
-        const auto [hi, lo] = chain->leaf_field->packed_dims[0];
-        return {lo, hi >= lo};
-      }
-      return {0, true};
+      return OuterPackedDimFromField(*chain->leaf_field);
     }
     std::vector<std::string_view> fields;
     const lang::Expr* cur = &base;
@@ -303,10 +349,8 @@ std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
           root_rt = scopes_[*sidx].elab->FindParamType(rid->name);
         }
         if (root_rt != nullptr && !root_rt->struct_fields.empty()) {
-          if (const auto* leaf = WalkStructMemberFields(*root_rt, fields);
-              leaf != nullptr && leaf->packed_dims.size() == 1u) {
-            const auto [hi, lo] = leaf->packed_dims[0];
-            return {lo, hi >= lo};
+          if (const auto* leaf = WalkStructMemberFields(*root_rt, fields); leaf != nullptr) {
+            return OuterPackedDimFromField(*leaf);
           }
         }
       }
@@ -316,11 +360,19 @@ std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
           ts.has_value() && *ts < scopes_.size()) {
         if (const auto sig = LookupScopeSignal(*ts, mem->member); sig.has_value()) {
           const ir::SimSignal& meta = design_.signals[sig->Index()];
-          return {meta.lsb, meta.msb >= meta.lsb};
+          if (meta.fixed_array_size > 0u || IsDynHvlKind(meta.hvl_kind)) {
+            return OuterPackedDim{};
+          }
+          if (const auto sit = scopes_[*ts].signal_types.find(mem->member);
+              sit != scopes_[*ts].signal_types.end()) {
+            return OuterPackedDimFromType(sit->second);
+          }
+          return OuterPackedDim{
+              .elem_width = 1u, .dim_lsb = meta.lsb, .dim_descending = (meta.msb >= meta.lsb)};
         }
       }
     }
-    return {0, true};
+    return OuterPackedDim{};
   }
 
   if (std::holds_alternative<lang::IndexExpr>(base.node)) {
@@ -335,19 +387,24 @@ std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
       cur = cix->base.get();
     }
     if (cur == nullptr) {
-      return {0, true};
+      return OuterPackedDim{};
+    }
+    if (std::holds_alternative<lang::MemberExpr>(cur->node)) {
+      if (const auto chain = TryResolveStructMemberChain(*cur, sidx, fb);
+          chain.has_value() && chain->leaf_field != nullptr) {
+        return OuterPackedDimFromField(*chain->leaf_field, index_depth);
+      }
+      return OuterPackedDim{};
     }
     const auto* rid = std::get_if<lang::IdentExpr>(&cur->node);
     if (rid == nullptr) {
-      return {0, true};
+      return OuterPackedDim{};
     }
-    auto apply_indexed = [&](const lang::ResolvedType& rt,
-                             size_t unpacked_rank) -> std::pair<int32_t, bool> {
+    auto apply_indexed = [&](const lang::ResolvedType& rt, size_t unpacked_rank) -> OuterPackedDim {
       if (index_depth < unpacked_rank) {
-        return {0, true};
+        return OuterPackedDim{};
       }
-      const PackedBounds pb = BoundsFromResolvedType(rt, index_depth - unpacked_rank);
-      return {pb.lsb, pb.descending};
+      return OuterPackedDimFromType(rt, index_depth - unpacked_rank);
     };
     if (rid->package_scope.empty() && rid->scope_chain.empty()) {
       if (fb != nullptr && fb->slot_by_name.contains(rid->name)) {
@@ -359,14 +416,22 @@ std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
         if (const auto tit = fb->type_by_name.find(rid->name); tit != fb->type_by_name.end()) {
           return apply_indexed(tit->second, urank);
         }
-        return {0, true};
+        return OuterPackedDim{};
+      }
+      if (fb != nullptr && fb->static_signals.contains(rid->name)) {
+        const ir::SimSignal& s = design_.signals[fb->static_signals.at(rid->name).Index()];
+        size_t urank = (s.fixed_array_size > 0u || IsDynHvlKind(s.hvl_kind)) ? 1u : 0u;
+        urank += IsDynHvlKind(s.hvl_elem_kind) ? 1u : 0u;
+        const auto stit = fb->static_types.find(rid->name);
+        return (stit != fb->static_types.end()) ? apply_indexed(stit->second, urank)
+                                                : OuterPackedDim{};
       }
       if (fb != nullptr && fb->static_arrays.contains(rid->name)) {
         const size_t urank = design_.arrays[fb->static_arrays.at(rid->name).Index()].dims.size();
         if (const auto stit = fb->static_types.find(rid->name); stit != fb->static_types.end()) {
           return apply_indexed(stit->second, urank);
         }
-        return {0, true};
+        return OuterPackedDim{};
       }
       if (sidx.has_value() && *sidx < scopes_.size()) {
         if (const auto aid = LookupScopeArray(*sidx, rid->name); aid.has_value()) {
@@ -375,7 +440,7 @@ std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
               etit != scopes_[*sidx].array_elem_types.end()) {
             return apply_indexed(etit->second, urank);
           }
-          return {0, true};
+          return OuterPackedDim{};
         }
         if (const auto sig = LookupScopeSignal(*sidx, rid->name); sig.has_value()) {
           const ir::SimSignal& s = design_.signals[sig->Index()];
@@ -383,11 +448,10 @@ std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
           if (IsDynHvlKind(s.hvl_elem_kind)) {
             ++urank;
           }
-          if (const auto stit = scopes_[*sidx].signal_types.find(rid->name);
-              stit != scopes_[*sidx].signal_types.end()) {
-            return apply_indexed(stit->second, urank);
+          if (const auto* st = lookup_scope_sig_type(*sidx, rid->name); st != nullptr) {
+            return apply_indexed(*st, urank);
           }
-          return {0, true};
+          return OuterPackedDim{};
         }
         if (active_gen_ctx_ != nullptr) {
           if (const auto gpit = active_gen_ctx_->param_types.find(rid->name);
@@ -433,7 +497,15 @@ std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
     }
   }
 
-  return {0, true};
+  return OuterPackedDim{};
+}
+
+std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
+                                                      std::optional<size_t> sidx,
+                                                      const LocalFrameBuilder* fb,
+                                                      const std::string& pkg_ctx) const {
+  const OuterPackedDim dim = ResolveOuterPackedDim(base, sidx, fb, pkg_ctx);
+  return {dim.dim_lsb, dim.dim_descending};
 }
 
 Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
@@ -482,8 +554,7 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
                                                     std::optional<size_t> sidx,
                                                     LocalFrameBuilder* fb,
                                                     const std::string& pkg_ctx, SourceLoc loc) {
-  const auto [base_lsb, base_descending] = ResolvePackedBounds(*node.base, sidx, fb, pkg_ctx);
-  const PackedBounds bounds{.lsb = base_lsb, .descending = base_descending};
+  const OuterPackedDim dim = ResolveOuterPackedDim(*node.base, sidx, fb, pkg_ctx);
   const size_t eval_sidx = sidx.value_or(scopes_.size());
 
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr b_e, LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
@@ -578,51 +649,79 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
     }
     const int64_t hi = *hi_res;
     const int64_t lo = *lo_res;
-    const auto w = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+    const uint64_t diff = (hi >= lo) ? (static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo))
+                                     : (static_cast<uint64_t>(lo) - static_cast<uint64_t>(hi));
+    const uint64_t span = diff + 1u;
+    if (diff == std::numeric_limits<uint64_t>::max() ||
+        span > (std::numeric_limits<uint32_t>::max() / dim.elem_width)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "packed part-select width exceeds 32 bits", loc));
+    }
+    const auto total_w = static_cast<uint32_t>(span * dim.elem_width);
     // Normalize constant slice to signed 0-based physical LSB so partial negative OOB (e.g.
-    // `v[1:-2]`) and non-zero/ascending ranges (`[7:4]`, `[0:7]`) produce exact IEEE X padding.
-    const int64_t phys_lsb = bounds.descending
-                                 ? (std::min(hi, lo) - static_cast<int64_t>(bounds.lsb))
-                                 : (static_cast<int64_t>(bounds.lsb) - std::max(hi, lo));
+    // `v[1:-2]`), non-zero/ascending ranges (`[7:4]`, `[0:7]`), and multi-dim packed slices
+    // (`logic [3:0][255:0]`) produce exact bit offsets and IEEE X padding.
+    const int64_t phys_bit_lsb =
+        SafePackedConstBitLsb(dim.dim_descending ? std::min(hi, lo) : std::max(hi, lo), dim.dim_lsb,
+                              dim.dim_descending, dim.elem_width);
     return std::make_unique<ir::IrExpr>(ir::IrExpr{
         .node = ir::SliceIrExpr{.base = std::move(b_e),
-                                .lsb_expr = MakeConstI32(phys_lsb, loc),
-                                .width = w,
+                                .lsb_expr = MakeConstI64(phys_bit_lsb, loc),
+                                .width = total_w,
                                 .result_signed = false,
-                                .base_lsb = bounds.lsb,
-                                .base_descending = bounds.descending,
+                                .base_lsb = dim.dim_lsb,
+                                .base_descending = dim.dim_descending,
                                 .raw_zero_based = true,
                                 .index_offset = 0},
         .loc = loc,
     });
   }
 
-  SVPP_ASSIGN_OR_RETURN(const uint32_t w, IndexedPartWidth(*node.rhs, eval_sidx, fb));
+  SVPP_ASSIGN_OR_RETURN(const uint32_t span, IndexedPartWidth(*node.rhs, eval_sidx, fb));
+  if (static_cast<uint64_t>(span) > (std::numeric_limits<uint32_t>::max() / dim.elem_width)) {
+    return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                       "indexed part-select width exceeds 32 bits", node.rhs->loc));
+  }
+  const auto total_w = static_cast<uint32_t>(static_cast<uint64_t>(span) * dim.elem_width);
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_idx, LowerExpr(*node.lhs, sidx, fb, nullptr, pkg_ctx));
   if (IsRealOperand(*base_idx, fb)) {
     return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                        "real index is illegal in a packed select", node.lhs->loc));
   }
-  // Compute signed `index_offset` so `v[1 -: 4]` never wraps through unsigned subtraction:
-  // - descending `+:` -> phys = raw - base_lsb             (offset = 0)
-  // - descending `-:` -> phys = (raw - (w - 1)) - base_lsb (offset = -(w - 1))
-  // - ascending  `+:` -> phys = base_lsb - (raw + (w - 1)) (offset = +(w - 1))
-  // - ascending  `-:` -> phys = base_lsb - raw             (offset = 0)
-  int32_t idx_off = 0;
-  if (bounds.descending && node.kind == lang::SliceKind::kIndexedMinus) {
-    idx_off = -static_cast<int32_t>(w - 1u);
-  } else if (!bounds.descending && node.kind == lang::SliceKind::kIndexedPlus) {
-    idx_off = static_cast<int32_t>(w - 1u);
+  // Compute signed element offset so `v[1 -: 4]` never wraps through unsigned subtraction:
+  // - descending `+:` -> phys_elem = raw - dim_lsb                (offset = 0)
+  // - descending `-:` -> phys_elem = (raw - (span - 1)) - dim_lsb (offset = -(span - 1))
+  // - ascending  `+:` -> phys_elem = dim_lsb - (raw + (span - 1)) (offset = +(span - 1))
+  // - ascending  `-:` -> phys_elem = dim_lsb - raw                (offset = 0)
+  int64_t elem_off = 0;
+  if (dim.dim_descending && node.kind == lang::SliceKind::kIndexedMinus) {
+    elem_off = -static_cast<int64_t>(span - 1u);
+  } else if (!dim.dim_descending && node.kind == lang::SliceKind::kIndexedPlus) {
+    elem_off = static_cast<int64_t>(span - 1u);
+  }
+  if (dim.elem_width > 1u) {
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::SliceIrExpr{.base = std::move(b_e),
+                                .lsb_expr =
+                                    BuildPackedBitLsbExpr(std::move(base_idx), dim, elem_off, loc),
+                                .width = total_w,
+                                .result_signed = false,
+                                .base_lsb = dim.dim_lsb,
+                                .base_descending = dim.dim_descending,
+                                .raw_zero_based = true,
+                                .index_offset = 0},
+        .loc = loc,
+    });
   }
   return std::make_unique<ir::IrExpr>(ir::IrExpr{
       .node = ir::SliceIrExpr{.base = std::move(b_e),
                               .lsb_expr = std::move(base_idx),
-                              .width = w,
+                              .width = span,
                               .result_signed = false,
-                              .base_lsb = bounds.lsb,
-                              .base_descending = bounds.descending,
+                              .base_lsb = dim.dim_lsb,
+                              .base_descending = dim.dim_descending,
                               .raw_zero_based = false,
-                              .index_offset = idx_off},
+                              .index_offset = static_cast<int32_t>(elem_off)},
       .loc = loc,
   });
 }

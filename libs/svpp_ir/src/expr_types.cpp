@@ -333,14 +333,23 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
   return res;
 }
 
+void CacheSliceExprs(const SimDesign& design, const std::vector<LocalSlotMeta>* local_metas,
+                     BitSliceTarget& slice) {
+  for (BitSliceTarget* cur = &slice; cur != nullptr; cur = cur->parent.get()) {
+    if (cur->lsb_expr != nullptr) {
+      (void)CacheExprType(design, local_metas, *cur->lsb_expr);
+    }
+  }
+}
+
 void CacheLvalExprs(const SimDesign& design, const std::vector<LocalSlotMeta>* local_metas,
                     IrLvalue& lv) {
   std::visit(
       [&](auto& target) {
         using T = std::decay_t<decltype(target)>;
         if constexpr (std::is_same_v<T, SignalLval> || std::is_same_v<T, LocalLval>) {
-          if (target.slice.has_value() && target.slice->lsb_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *target.slice->lsb_expr);
+          if (target.slice.has_value()) {
+            CacheSliceExprs(design, local_metas, *target.slice);
           }
         } else if constexpr (std::is_same_v<T, ArrayLval>) {
           for (IrExprPtr& idx : target.indices) {
@@ -348,8 +357,8 @@ void CacheLvalExprs(const SimDesign& design, const std::vector<LocalSlotMeta>* l
               (void)CacheExprType(design, local_metas, *idx);
             }
           }
-          if (target.slice.has_value() && target.slice->lsb_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *target.slice->lsb_expr);
+          if (target.slice.has_value()) {
+            CacheSliceExprs(design, local_metas, *target.slice);
           }
         } else if constexpr (std::is_same_v<T, ConcatLval>) {
           for (IrLvalue& part : target.parts) {
@@ -362,15 +371,15 @@ void CacheLvalExprs(const SimDesign& design, const std::vector<LocalSlotMeta>* l
           if (target.key_expr != nullptr) {
             (void)CacheExprType(design, local_metas, *target.key_expr);
           }
-          if (target.slice.has_value() && target.slice->lsb_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *target.slice->lsb_expr);
+          if (target.slice.has_value()) {
+            CacheSliceExprs(design, local_metas, *target.slice);
           }
         } else if constexpr (std::is_same_v<T, ObjFieldLval>) {
           if (target.obj_expr != nullptr) {
             (void)CacheExprType(design, local_metas, *target.obj_expr);
           }
-          if (target.slice.has_value() && target.slice->lsb_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *target.slice->lsb_expr);
+          if (target.slice.has_value()) {
+            CacheSliceExprs(design, local_metas, *target.slice);
           }
         } else if constexpr (std::is_same_v<T, StreamLval>) {
           if (target.slice_size_expr != nullptr) {
@@ -409,8 +418,8 @@ void CacheStmtExprs(const SimDesign& design, const std::vector<LocalSlotMeta>* l
             (void)CacheExprType(design, local_metas, *node.intra_cycle_delay);
           }
         } else if constexpr (std::is_same_v<T, ForceReleaseIrStmt>) {
-          if (node.slice.has_value() && node.slice->lsb_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.slice->lsb_expr);
+          if (node.slice.has_value()) {
+            CacheSliceExprs(design, local_metas, *node.slice);
           }
           if (node.rhs != nullptr) {
             (void)CacheExprType(design, local_metas, *node.rhs);

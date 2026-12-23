@@ -41,8 +41,10 @@ void Lowerer::ApplyPackedDims(lang::ResolvedType& rt, const lang::DataType& dt,
         const uint64_t diff = (*hi >= *lo)
                                   ? (static_cast<uint64_t>(*hi) - static_cast<uint64_t>(*lo))
                                   : (static_cast<uint64_t>(*lo) - static_cast<uint64_t>(*hi));
-        const uint32_t span = static_cast<uint32_t>(
-            std::min<uint64_t>(diff + 1u, std::numeric_limits<uint32_t>::max()));
+        const uint32_t span = (diff == std::numeric_limits<uint64_t>::max())
+                                  ? std::numeric_limits<uint32_t>::max()
+                                  : static_cast<uint32_t>(std::min<uint64_t>(
+                                        diff + 1u, std::numeric_limits<uint32_t>::max()));
         packed_mult = std::min<uint64_t>(packed_mult * span, std::numeric_limits<uint32_t>::max());
         new_packed_dims.emplace_back(static_cast<int32_t>(*hi), static_cast<int32_t>(*lo));
         if (i == 0u) {
@@ -656,6 +658,13 @@ uint32_t Lowerer::InferAstExprWidth(const lang::Expr& e, size_t sidx,
     }
   }
   if (const auto* sl = std::get_if<lang::SliceExpr>(&e.node); sl != nullptr) {
+    const std::optional<size_t> opt_sidx =
+        (sidx < scopes_.size()) ? std::optional<size_t>{sidx} : std::nullopt;
+    const uint64_t elem_w =
+        sl->base != nullptr
+            ? static_cast<uint64_t>(
+                  ResolveOuterPackedDim(*sl->base, opt_sidx, fb, current_pkg_ctx_).elem_width)
+            : 1u;
     if (sl->kind == lang::SliceKind::kConstRange) {
       if (sl->lhs != nullptr && sl->rhs != nullptr) {
         const auto a = EvalStaticI64(*sl->lhs, sidx, fb);
@@ -664,20 +673,26 @@ uint32_t Lowerer::InferAstExprWidth(const lang::Expr& e, size_t sidx,
           const uint64_t diff = (*a >= *b)
                                     ? (static_cast<uint64_t>(*a) - static_cast<uint64_t>(*b))
                                     : (static_cast<uint64_t>(*b) - static_cast<uint64_t>(*a));
-          return static_cast<uint32_t>(std::min<uint64_t>(diff + 1u, 1u << 24u));
+          const uint64_t span = (diff == std::numeric_limits<uint64_t>::max())
+                                    ? (1u << 24u)
+                                    : std::min<uint64_t>(diff + 1u, 1u << 24u);
+          return static_cast<uint32_t>(std::min<uint64_t>(span * elem_w, 1u << 24u));
         }
       }
     } else if (sl->rhs != nullptr) {
-      // Dynamic indexed part-select `v[idx +: W]` / `v[idx -: W]`: width is `*sl->rhs`.
+      // Dynamic indexed part-select `v[idx +: W]` / `v[idx -: W]`: width is `W * elem_w`.
       if (const auto b = EvalStaticI64(*sl->rhs, sidx, fb); b.has_value()) {
-        return static_cast<uint32_t>(std::max<int64_t>(1, *b));
+        const uint64_t span =
+            std::min<uint64_t>(static_cast<uint64_t>(std::max<int64_t>(1, *b)), 1u << 24u);
+        return static_cast<uint32_t>(std::min<uint64_t>(span * elem_w, 1u << 24u));
       }
     }
   }
   if (const auto* ix = std::get_if<lang::IndexExpr>(&e.node);
       ix != nullptr && ix->base != nullptr) {
-    const uint32_t ew = LookupPackedElemWidth(*ix->base, sidx, fb);
-    return ew > 0u ? ew : 1u;
+    const std::optional<size_t> opt_sidx =
+        (sidx < scopes_.size()) ? std::optional<size_t>{sidx} : std::nullopt;
+    return ResolveOuterPackedDim(*ix->base, opt_sidx, fb, current_pkg_ctx_).elem_width;
   }
   return 1;
 }

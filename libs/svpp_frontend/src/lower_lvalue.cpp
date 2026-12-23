@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <unordered_set>
 
 #include "lower_internal.hpp"
@@ -37,29 +38,19 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         .target = std::move(cl), .width = total_w, .is_signed = false, .four_state = true};
   }
 
-  // Like LowerPackedSlice, map the declared indices to the stored bit
-  // offset. An existing slice (e.g. a struct member) is already normalized.
-  const auto select_constant = [&](ir::IrLvalue& base, int64_t low, uint32_t width) {
-    int64_t offset = low;
-    if (const auto* sig = std::get_if<ir::SignalLval>(&base.target); sig && !sig->slice) {
-      const auto& meta = design_.signals[sig->signal.Index()];
-      offset = meta.msb >= meta.lsb ? low - meta.lsb
-                                    : meta.lsb - low - (static_cast<int64_t>(width) - 1);
-    }
-    if (offset < 0) {
-      // Keep a signed offset for partial out-of-range writes.
-      auto lsb = std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::ConstExpr{.value = Logic4::FromI64(64, offset, true)}, .loc = expr.loc});
-      ComposeSliceOntoLval(base, 0, width, std::move(lsb));
+  const auto apply_phys_bit_lsb = [&](ir::IrLvalue& base, int64_t phys_bit_lsb, uint32_t width) {
+    if (phys_bit_lsb < 0 || phys_bit_lsb >= static_cast<int64_t>(base.width)) {
+      // Keep signed offset untouched for negative or positive out-of-range writes.
+      ComposeSliceOntoLval(base, 0, width, MakeConstI64(phys_bit_lsb, expr.loc));
     } else {
-      ComposeSliceOntoLval(base, static_cast<uint32_t>(std::min<int64_t>(offset, base.width)),
-                           width, nullptr);
+      ComposeSliceOntoLval(base, static_cast<uint32_t>(phys_bit_lsb), width, nullptr);
     }
   };
 
   // 2. Slice or bit-select on packed struct field or signal/local/array!
   const size_t eval_sidx = sidx.value_or(scopes_.size());
   if (const auto* sl = std::get_if<lang::SliceExpr>(&expr.node); sl != nullptr) {
+    const OuterPackedDim dim = ResolveOuterPackedDim(*sl->base, sidx, fb, current_pkg_ctx_);
     SVPP_ASSIGN_OR_RETURN(ir::IrLvalue base_lv, LowerLvalue(*sl->base, sidx, fb));
     if (base_lv.is_real) {
       return std::unexpected(
@@ -68,31 +59,49 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     if (sl->kind == lang::SliceKind::kConstRange) {
       SVPP_ASSIGN_OR_RETURN(const int64_t b, EvalStaticI64(*sl->rhs, eval_sidx, fb));
       SVPP_ASSIGN_OR_RETURN(const int64_t a, EvalStaticI64(*sl->lhs, eval_sidx, fb));
-      const auto w = static_cast<uint32_t>(std::abs(a - b) + 1);
-      select_constant(base_lv, std::min(a, b), w);
+      const uint64_t diff = (a >= b) ? (static_cast<uint64_t>(a) - static_cast<uint64_t>(b))
+                                     : (static_cast<uint64_t>(b) - static_cast<uint64_t>(a));
+      const uint64_t span = diff + 1u;
+      if (diff == std::numeric_limits<uint64_t>::max() ||
+          span > (std::numeric_limits<uint32_t>::max() / dim.elem_width)) {
+        return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                           "packed part-select width exceeds 32 bits", expr.loc));
+      }
+      const auto total_w = static_cast<uint32_t>(span * dim.elem_width);
+      const int64_t phys_bit_lsb =
+          SafePackedConstBitLsb(dim.dim_descending ? std::min(a, b) : std::max(a, b), dim.dim_lsb,
+                                dim.dim_descending, dim.elem_width);
+      apply_phys_bit_lsb(base_lv, phys_bit_lsb, total_w);
       return base_lv;
     }
-    SVPP_ASSIGN_OR_RETURN(const uint32_t w, IndexedPartWidth(*sl->rhs, eval_sidx, fb));
+    SVPP_ASSIGN_OR_RETURN(const uint32_t span, IndexedPartWidth(*sl->rhs, eval_sidx, fb));
+    if (static_cast<uint64_t>(span) > (std::numeric_limits<uint32_t>::max() / dim.elem_width)) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration, "indexed part-select width exceeds 32 bits", sl->rhs->loc));
+    }
+    const auto total_w = static_cast<uint32_t>(static_cast<uint64_t>(span) * dim.elem_width);
+    int64_t elem_off = 0;
+    if (dim.dim_descending && sl->kind == lang::SliceKind::kIndexedMinus) {
+      elem_off = -static_cast<int64_t>(span - 1u);
+    } else if (!dim.dim_descending && sl->kind == lang::SliceKind::kIndexedPlus) {
+      elem_off = static_cast<int64_t>(span - 1u);
+    }
     if (auto a = EvalStaticI64(*sl->lhs, eval_sidx, fb); a.has_value()) {
-      const int64_t low =
-          sl->kind == lang::SliceKind::kIndexedPlus ? *a : *a - static_cast<int64_t>(w) + 1;
-      select_constant(base_lv, low, w);
+      const int64_t phys_bit_lsb =
+          SafePackedConstBitLsb(*a, dim.dim_lsb, dim.dim_descending, dim.elem_width, elem_off);
+      apply_phys_bit_lsb(base_lv, phys_bit_lsb, total_w);
       return base_lv;
     }
-    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_idx, LowerExpr(*sl->lhs, sidx, fb, nullptr, ""));
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_idx,
+                          LowerExpr(*sl->lhs, sidx, fb, nullptr, current_pkg_ctx_));
     if (IsRealOperand(*base_idx, fb)) {
       return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                          "real index is illegal in a packed select", sl->lhs->loc));
     }
-    if (sl->kind == lang::SliceKind::kIndexedMinus && w > 1u) {
-      base_idx = std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kSub,
-                                   .lhs = std::move(base_idx),
-                                   .rhs = MakeConstU32(w - 1u, expr.loc)},
-          .loc = expr.loc,
-      });
+    if (dim.elem_width > 1u || dim.dim_lsb != 0 || !dim.dim_descending || elem_off != 0) {
+      base_idx = BuildPackedBitLsbExpr(std::move(base_idx), dim, elem_off, expr.loc);
     }
-    ComposeSliceOntoLval(base_lv, 0, w, std::move(base_idx));
+    ComposeSliceOntoLval(base_lv, 0, total_w, std::move(base_idx));
     return base_lv;
   }
 
@@ -232,16 +241,35 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
              hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kFixedArrayRef ||
              hk == ir::HvlKind::kString;
     };
-    // 2D packed array field lvalue (`u.bytes[i] = 8'hAB;`).
+    // 2D packed array field lvalue (`u.bytes[i] = 8'hAB;`, `p.lanes[i] = ...;`).
     if (const auto chain = TryResolveStructMemberChain(*ix->base, sidx, fb);
         chain.has_value() && chain->leaf_field != nullptr &&
         chain->leaf_field->packed_elem_width > 0u) {
-      const uint32_t ew = chain->leaf_field->packed_elem_width;
       SVPP_ASSIGN_OR_RETURN(ir::IrLvalue root_lv, LowerLvalue(*chain->root_expr, sidx, fb));
+      if (chain->leaf_field->unpacked_dims.empty()) {
+        const OuterPackedDim dim = ResolveOuterPackedDim(*ix->base, sidx, fb, current_pkg_ctx_);
+        const uint32_t ew = dim.elem_width;
+        ComposeSliceOntoLval(root_lv, chain->lsb_offset, chain->width, nullptr);
+        if (auto cidx = EvalStaticI64(*ix->index, eval_sidx, fb); cidx.has_value()) {
+          apply_phys_bit_lsb(root_lv,
+                             SafePackedConstBitLsb(*cidx, dim.dim_lsb, dim.dim_descending, ew), ew);
+        } else {
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr idx_e,
+                                LowerExpr(*ix->index, sidx, fb, nullptr, current_pkg_ctx_));
+          if (IsRealOperand(*idx_e, fb)) {
+            return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                               "real index is illegal in a packed select",
+                                               ix->index->loc));
+          }
+          ComposeSliceOntoLval(root_lv, 0, ew,
+                               BuildPackedBitLsbExpr(std::move(idx_e), dim, 0, expr.loc));
+        }
+        return root_lv;
+      }
+      const uint32_t ew = chain->leaf_field->packed_elem_width;
       if (auto cidx = EvalStaticI64(*ix->index, eval_sidx, fb); cidx.has_value()) {
         const int64_t base = FieldIndexBase(*chain->leaf_field);
-        if (!chain->leaf_field->unpacked_dims.empty() &&
-            (*cidx < base || *cidx >= base + chain->leaf_field->unpacked_dims.front().count)) {
+        if (*cidx < base || *cidx >= base + chain->leaf_field->unpacked_dims.front().count) {
           return std::unexpected(
               Error::Make(ErrorCode::kElaboration, "array member index out of range", expr.loc));
         }
@@ -479,21 +507,28 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       return std::move(*p2d);
     }
 
-    // Otherwise it is a single-bit select on a vector/struct field (`p1.u8[7]`, `out_v[2]`).
+    // Otherwise it is a single-bit select on a vector/struct field (`p1.u8[7]`, `out_v[2]`,
+    // `nz2d[0][4]`, `asc2d[0][k]`).
+    const OuterPackedDim dim = ResolveOuterPackedDim(*ix->base, sidx, fb, current_pkg_ctx_);
     SVPP_ASSIGN_OR_RETURN(ir::IrLvalue base_lv, LowerLvalue(*ix->base, sidx, fb));
     if (base_lv.is_real) {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", expr.loc));
     }
     if (auto cidx = EvalStaticI64(*ix->index, eval_sidx, fb); cidx.has_value()) {
-      select_constant(base_lv, *cidx, 1);
+      apply_phys_bit_lsb(base_lv, SafePackedConstBitLsb(*cidx, dim.dim_lsb, dim.dim_descending, 1u),
+                         1u);
     } else {
-      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr dyn_idx, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr dyn_idx,
+                            LowerExpr(*ix->index, sidx, fb, nullptr, current_pkg_ctx_));
       if (IsRealOperand(*dyn_idx, fb)) {
         return std::unexpected(Error::Make(
             ErrorCode::kElaboration, "real index is illegal in a packed select", ix->index->loc));
       }
-      ComposeSliceOntoLval(base_lv, 0, 1, std::move(dyn_idx));
+      if (dim.dim_lsb != 0 || !dim.dim_descending) {
+        dyn_idx = BuildPackedBitLsbExpr(std::move(dyn_idx), dim, 0, expr.loc);
+      }
+      ComposeSliceOntoLval(base_lv, 0, 1u, std::move(dyn_idx));
     }
     return base_lv;
   }
@@ -616,44 +651,6 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
 
   return std::unexpected(
       Error::Make(ErrorCode::kElaboration, "unsupported assignment target", expr.loc));
-}
-
-void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t new_width,
-                                   ir::IrExprPtr dyn_lsb) const {
-  auto apply = [&](std::optional<ir::BitSliceTarget>& sl, int32_t base_lsb, bool desc) {
-    if (!sl.has_value()) {
-      sl = ir::BitSliceTarget{
-          .lsb_expr = std::move(dyn_lsb),
-          .const_lsb = add_lsb,
-          .width = new_width,
-          .base_lsb = base_lsb,
-          .base_descending = desc,
-          .raw_zero_based = true,
-      };
-    } else {
-      if (dyn_lsb == nullptr && sl->lsb_expr == nullptr) {
-        sl->const_lsb += add_lsb;
-      } else if (dyn_lsb != nullptr) {
-        sl->lsb_expr = std::move(dyn_lsb);
-      }
-      sl->width = new_width;
-    }
-  };
-
-  if (auto* s = std::get_if<ir::SignalLval>(&lv.target)) {
-    const ir::SimSignal& sig = design_.signals[s->signal.Index()];
-    apply(s->slice, std::min(sig.msb, sig.lsb), sig.msb >= sig.lsb);
-  } else if (auto* a = std::get_if<ir::ArrayLval>(&lv.target)) {
-    apply(a->slice, 0, true);
-  } else if (auto* l = std::get_if<ir::LocalLval>(&lv.target)) {
-    apply(l->slice, 0, true);
-  } else if (auto* o = std::get_if<ir::ObjFieldLval>(&lv.target)) {
-    apply(o->slice, 0, true);
-  } else if (auto* h = std::get_if<ir::HvlIndexLval>(&lv.target)) {
-    apply(h->slice, 0, true);
-  }
-  lv.width = new_width;
-  lv.is_signed = false;
 }
 
 }  // namespace svpp::frontend::detail

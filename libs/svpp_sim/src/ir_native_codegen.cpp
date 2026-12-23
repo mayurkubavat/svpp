@@ -237,7 +237,8 @@ struct CodegenCtx {
             }
             return acc;
           } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
-            const std::string inner = EmitExpr(*n.operand, n.target_width);
+            const std::string inner =
+                EmitExpr(*n.operand, n.self_determined_operand ? 0u : n.target_width);
             const std::string sg_str =
                 n.target_signed.has_value() ? (*n.target_signed ? "1" : "0") : "-1";
             return fmt::format("v_cast({}, {}u, {})", inner, n.target_width, sg_str);

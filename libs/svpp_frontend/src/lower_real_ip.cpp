@@ -60,43 +60,56 @@ const std::vector<lang::ConstValue>* Lowerer::LookupScopeArrayParam(size_t sidx,
 
 uint32_t Lowerer::LookupPackedElemWidth(const lang::Expr& base, std::optional<size_t> sidx,
                                         const LocalFrameBuilder* fb) const {
-  const auto* id = std::get_if<lang::IdentExpr>(&base.node);
-  if (id == nullptr) {
-    return 0;
+  const uint32_t ew = ResolveOuterPackedDim(base, sidx, fb, current_pkg_ctx_).elem_width;
+  return ew > 1u ? ew : 0u;
+}
+
+ir::IrExprPtr Lowerer::MakeConstI64(int64_t v, SourceLoc loc) {
+  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+      .node = ir::ConstExpr{.value = Logic4::FromI64(64, v, true)},
+      .loc = loc,
+  });
+}
+
+ir::IrExprPtr Lowerer::BuildPackedBitLsbExpr(ir::IrExprPtr base_idx, const OuterPackedDim& dim,
+                                             int64_t elem_off, SourceLoc loc) const {
+  // Widen index to 64-bit signed (preserving unsigned zero-extension and signed sign-extension)
+  // so ascending/offset subtraction never wraps through unsigned 32-bit arithmetic.
+  ir::IrExprPtr phys = std::make_unique<ir::IrExpr>(ir::IrExpr{
+      .node = ir::CastIrExpr{.target_width = 64u,
+                             .target_signed = true,
+                             .self_determined_operand = true,
+                             .operand = std::move(base_idx)},
+      .loc = loc,
+  });
+  if (dim.dim_descending) {
+    const int64_t net_off = elem_off - static_cast<int64_t>(dim.dim_lsb);
+    if (net_off != 0) {
+      phys = std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kAdd,
+                                   .lhs = std::move(phys),
+                                   .rhs = MakeConstI64(net_off, loc)},
+          .loc = loc,
+      });
+    }
+  } else {
+    const int64_t anchor = static_cast<int64_t>(dim.dim_lsb) - elem_off;
+    phys = std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kSub,
+                                 .lhs = MakeConstI64(anchor, loc),
+                                 .rhs = std::move(phys)},
+        .loc = loc,
+    });
   }
-  if (fb != nullptr && id->scope_chain.empty() && id->package_scope.empty()) {
-    if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
-      return tit->second.packed_elem_width;
-    }
-    if (const auto stit = fb->static_types.find(id->name); stit != fb->static_types.end()) {
-      return stit->second.packed_elem_width;
-    }
+  if (dim.elem_width > 1u) {
+    phys = std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kMul,
+                                 .lhs = std::move(phys),
+                                 .rhs = MakeConstI64(static_cast<int64_t>(dim.elem_width), loc)},
+        .loc = loc,
+    });
   }
-  if (sidx.has_value() && *sidx < scopes_.size()) {
-    const auto& stypes = scopes_[*sidx].signal_types;
-    if (active_gen_ctx_ != nullptr && !active_gen_ctx_->prefix.empty()) {
-      std::string pref = active_gen_ctx_->prefix;
-      while (!pref.empty()) {
-        if (const auto sit = stypes.find(pref + "." + id->name); sit != stypes.end()) {
-          return sit->second.packed_elem_width;
-        }
-        const size_t dot = pref.rfind('.');
-        if (dot == std::string::npos) {
-          break;
-        }
-        pref.resize(dot);
-      }
-    }
-    if (const auto sit = stypes.find(id->name); sit != stypes.end()) {
-      return sit->second.packed_elem_width;
-    }
-    if (scopes_[*sidx].elab != nullptr) {
-      if (const auto* pt = scopes_[*sidx].elab->FindParamType(id->name); pt != nullptr) {
-        return pt->packed_elem_width;
-      }
-    }
-  }
-  return 0;
+  return phys;
 }
 
 ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
@@ -670,9 +683,10 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLower2dPackedOrArrayParamRval(
     }
   }
 
-  // 2. 2D packed array signal/port/local read (`index_nodes[Idx0]`, `mem_q[rd_ptr]`, `data_i[k]`).
-  const uint32_t ew = LookupPackedElemWidth(*node.base, sidx, fb);
-  if (ew == 0u) {
+  // 2. Multi-dim packed array signal/port/local read (`index_nodes[Idx0]`, `asc_bus[k]`,
+  // `a3d[i][j]`).
+  const OuterPackedDim dim = ResolveOuterPackedDim(*node.base, sidx, fb, pkg_ctx);
+  if (dim.elem_width <= 1u) {
     return std::nullopt;
   }
   auto base_res = LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx);
@@ -680,31 +694,25 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLower2dPackedOrArrayParamRval(
     return Result<ir::IrExprPtr>(std::unexpected(std::move(base_res).error()));
   }
   ir::IrExprPtr lsb_e;
-  if (sidx.has_value()) {
-    if (auto cidx = EvalStaticI64(*node.index, *sidx, fb); cidx.has_value()) {
-      const uint32_t off = static_cast<uint32_t>(std::max<int64_t>(0, *cidx)) * ew;
-      lsb_e = MakeConstU32(off, loc);
-    }
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
+  if (auto cidx = EvalStaticI64(*node.index, eval_sidx, fb); cidx.has_value()) {
+    lsb_e = MakeConstI64(
+        SafePackedConstBitLsb(*cidx, dim.dim_lsb, dim.dim_descending, dim.elem_width), loc);
   }
   if (lsb_e == nullptr) {
     auto idx_res = LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx);
     if (!idx_res.has_value()) {
       return Result<ir::IrExprPtr>(std::unexpected(std::move(idx_res).error()));
     }
-    lsb_e = std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kMul,
-                                 .lhs = std::move(*idx_res),
-                                 .rhs = MakeConstU32(ew, loc)},
-        .loc = loc,
-    });
+    lsb_e = BuildPackedBitLsbExpr(std::move(*idx_res), dim, 0, loc);
   }
   return Result<ir::IrExprPtr>(std::make_unique<ir::IrExpr>(ir::IrExpr{
       .node = ir::SliceIrExpr{.base = std::move(*base_res),
                               .lsb_expr = std::move(lsb_e),
-                              .width = ew,
+                              .width = dim.elem_width,
                               .result_signed = false,
-                              .base_lsb = 0,
-                              .base_descending = true,
+                              .base_lsb = dim.dim_lsb,
+                              .base_descending = dim.dim_descending,
                               .raw_zero_based = true},
       .loc = loc,
   }));
@@ -714,8 +722,8 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLower2dPackedIndexLval(const lan
                                                                        std::optional<size_t> sidx,
                                                                        LocalFrameBuilder* fb,
                                                                        SourceLoc loc) {
-  const uint32_t ew = LookupPackedElemWidth(*ix.base, sidx, fb);
-  if (ew == 0u) {
+  const OuterPackedDim dim = ResolveOuterPackedDim(*ix.base, sidx, fb, current_pkg_ctx_);
+  if (dim.elem_width <= 1u) {
     return std::nullopt;
   }
   auto root_res = LowerLvalue(*ix.base, sidx, fb);
@@ -723,24 +731,23 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLower2dPackedIndexLval(const lan
     return Result<ir::IrLvalue>(std::unexpected(std::move(root_res).error()));
   }
   ir::IrLvalue root_lv = std::move(*root_res);
-  if (sidx.has_value()) {
-    if (auto cidx = EvalStaticI64(*ix.index, *sidx, fb); cidx.has_value()) {
-      const uint32_t off = static_cast<uint32_t>(std::max<int64_t>(0, *cidx)) * ew;
-      ComposeSliceOntoLval(root_lv, off, ew, nullptr);
-      return Result<ir::IrLvalue>(std::move(root_lv));
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
+  if (auto cidx = EvalStaticI64(*ix.index, eval_sidx, fb); cidx.has_value()) {
+    const int64_t phys_bit =
+        SafePackedConstBitLsb(*cidx, dim.dim_lsb, dim.dim_descending, dim.elem_width);
+    if (phys_bit < 0 || phys_bit >= static_cast<int64_t>(root_lv.width)) {
+      ComposeSliceOntoLval(root_lv, 0, dim.elem_width, MakeConstI64(phys_bit, loc));
+    } else {
+      ComposeSliceOntoLval(root_lv, static_cast<uint32_t>(phys_bit), dim.elem_width, nullptr);
     }
+    return Result<ir::IrLvalue>(std::move(root_lv));
   }
-  auto idx_res = LowerExpr(*ix.index, sidx, fb, nullptr, "");
+  auto idx_res = LowerExpr(*ix.index, sidx, fb, nullptr, current_pkg_ctx_);
   if (!idx_res.has_value()) {
     return Result<ir::IrLvalue>(std::unexpected(std::move(idx_res).error()));
   }
-  ir::IrExprPtr scaled = std::make_unique<ir::IrExpr>(ir::IrExpr{
-      .node =
-          ir::BinaryIrExpr{
-              .op = ir::IrBinaryOp::kMul, .lhs = std::move(*idx_res), .rhs = MakeConstU32(ew, loc)},
-      .loc = loc,
-  });
-  ComposeSliceOntoLval(root_lv, 0, ew, std::move(scaled));
+  ir::IrExprPtr scaled = BuildPackedBitLsbExpr(std::move(*idx_res), dim, 0, loc);
+  ComposeSliceOntoLval(root_lv, 0, dim.elem_width, std::move(scaled));
   return Result<ir::IrLvalue>(std::move(root_lv));
 }
 

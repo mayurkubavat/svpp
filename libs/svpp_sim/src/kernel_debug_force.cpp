@@ -199,24 +199,32 @@ Status Kernel::Impl::ApplySvForce(const ir::SimDesign& design, StateBuffer& stat
   const ir::SimSignal& meta = design.signals[sig.Index()];
   uint32_t slice_lsb = 0u;
   uint32_t slice_w = 0u;
+  uint32_t src_bit_off = 0u;
+  uint32_t full_slice_w = 0u;
   if (node.slice.has_value()) {
-    int64_t lsb = node.slice->const_lsb;
-    if (node.slice->lsb_expr != nullptr) {
-      const EvalVal iv = EvalExpr(design, state, *node.slice->lsb_expr, locals, now, 0);
-      if (!iv.logic.IsKnown()) {
-        return OkStatus();
-      }
-      lsb = static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
-    }
-    if (lsb < 0 || std::cmp_greater_equal(lsb, meta.width)) {
+    const detail::ResolvedBitSlice r = detail::ResolveBitSliceChain(
+        *node.slice, meta.width,
+        [&](const ir::IrExpr& e) { return EvalExpr(design, state, e, locals, now, 0).logic; });
+    if (r.unknown) {
       return OkStatus();
     }
-    slice_lsb = static_cast<uint32_t>(lsb);
-    slice_w = node.slice->width;
+    const auto cl = detail::ClipSliceWrite(r.lsb, r.width, r.clip_lo, r.clip_hi);
+    if (!cl.has_value()) {
+      return OkStatus();
+    }
+    slice_lsb = cl->dst_bit_offset;
+    slice_w = cl->write_width;
+    src_bit_off = cl->src_bit_offset;
+    full_slice_w = r.width;
   }
 
-  const uint32_t target_w = (slice_w > 0u) ? slice_w : meta.width;
+  const uint32_t target_w = (slice_w > 0u) ? full_slice_w : meta.width;
   const EvalVal v = EvalExpr(design, state, *node.rhs, locals, now, 0, target_w);
+  Logic4 force_val = v.logic;
+  if (slice_w > 0u && (src_bit_off > 0u || slice_w < full_slice_w)) {
+    force_val =
+        detail::ExtractSlice(v.logic.Resize(full_slice_w, false), src_bit_off, slice_w, false);
+  }
 
   if (const auto it = active_dynamic_forces.find(sig.raw); it != active_dynamic_forces.end()) {
     auto& entries = it->second;
@@ -241,6 +249,8 @@ Status Kernel::Impl::ApplySvForce(const ir::SimDesign& design, StateBuffer& stat
     active_dynamic_forces[sig.raw].push_back(ActiveForceEntry{
         .lsb = slice_lsb,
         .width = slice_w,
+        .src_bit_offset = src_bit_off,
+        .full_slice_width = full_slice_w,
         .rhs = node.rhs.get(),
         .locals_snapshot = locals,
         .rhs_reads = node.rhs_reads,
@@ -258,13 +268,13 @@ Status Kernel::Impl::ApplySvForce(const ir::SimDesign& design, StateBuffer& stat
   const auto prev = state.ReadEffective(sig);
   bool changed = false;
   if (slice_w == 0u) {
-    Logic4 sized = ResizeForAssign(v.logic, meta.width, meta.is_signed);
+    Logic4 sized = ResizeForAssign(force_val, meta.width, meta.is_signed);
     if (!meta.four_state) {
       sized = sized.ToTwoState();
     }
     SVPP_ASSIGN_OR_RETURN(changed, state.Force(sig, sized));
   } else {
-    SVPP_ASSIGN_OR_RETURN(changed, state.ForceSlice(sig, slice_lsb, slice_w, v.logic));
+    SVPP_ASSIGN_OR_RETURN(changed, state.ForceSlice(sig, slice_lsb, slice_w, force_val));
   }
   if (changed && prev.has_value()) {
     if (const auto cur = state.ReadEffective(sig); cur.has_value()) {
@@ -286,19 +296,18 @@ Status Kernel::Impl::ApplySvRelease(const ir::SimDesign& design, StateBuffer& st
   uint32_t slice_lsb = 0u;
   uint32_t slice_w = 0u;
   if (node.slice.has_value()) {
-    int64_t lsb = node.slice->const_lsb;
-    if (node.slice->lsb_expr != nullptr) {
-      const EvalVal iv = EvalExpr(design, state, *node.slice->lsb_expr, locals, now, 0);
-      if (!iv.logic.IsKnown()) {
-        return OkStatus();
-      }
-      lsb = static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
-    }
-    if (lsb < 0 || std::cmp_greater_equal(lsb, meta.width)) {
+    const detail::ResolvedBitSlice r = detail::ResolveBitSliceChain(
+        *node.slice, meta.width,
+        [&](const ir::IrExpr& e) { return EvalExpr(design, state, e, locals, now, 0).logic; });
+    if (r.unknown) {
       return OkStatus();
     }
-    slice_lsb = static_cast<uint32_t>(lsb);
-    slice_w = node.slice->width;
+    const auto cl = detail::ClipSliceWrite(r.lsb, r.width, r.clip_lo, r.clip_hi);
+    if (!cl.has_value()) {
+      return OkStatus();
+    }
+    slice_lsb = cl->dst_bit_offset;
+    slice_w = cl->write_width;
   }
 
   if (const auto it = active_dynamic_forces.find(sig.raw); it != active_dynamic_forces.end()) {
@@ -439,7 +448,8 @@ void Kernel::Impl::ReevalDynamicForcesOnDepChange(const ir::SimDesign& design, S
       if (std::ranges::find(e.rhs_reads, dep_sig) == e.rhs_reads.end()) {
         continue;
       }
-      const uint32_t target_w = (e.width > 0u) ? e.width : meta.width;
+      const uint32_t target_w =
+          (e.width > 0u) ? (e.full_slice_width > 0u ? e.full_slice_width : e.width) : meta.width;
       const EvalVal v = EvalExpr(design, state, *e.rhs, e.locals_snapshot, now, 0, target_w);
       const auto prev = state.ReadEffective(target);
       Result<bool> ch = false;
@@ -450,7 +460,12 @@ void Kernel::Impl::ReevalDynamicForcesOnDepChange(const ir::SimDesign& design, S
         }
         ch = state.Force(target, sized);
       } else {
-        ch = state.ForceSlice(target, e.lsb, e.width, v.logic);
+        Logic4 fv = v.logic;
+        if (e.full_slice_width > 0u && (e.src_bit_offset > 0u || e.width < e.full_slice_width)) {
+          fv = detail::ExtractSlice(v.logic.Resize(e.full_slice_width, false), e.src_bit_offset,
+                                    e.width, false);
+        }
+        ch = state.ForceSlice(target, e.lsb, e.width, fv);
       }
       if (ch.has_value() && *ch && prev.has_value()) {
         if (const auto cur = state.ReadEffective(target); cur.has_value()) {

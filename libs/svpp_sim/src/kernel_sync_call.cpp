@@ -608,18 +608,27 @@ void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
       locals[lv.slot] = std::move(v);
     }
   } else {
-    int64_t lsb = lv.slice->const_lsb;
-    if (lv.slice->lsb_expr != nullptr) {
-      const EvalVal iv = EvalExpr(design, state, *lv.slice->lsb_expr, locals, now, rec_depth);
-      if (!iv.logic.IsKnown()) {
-        if (IsXPropEnabled(current_proc_)) {
-          ApplyXPropUnknownLocalSliceWrite(lv, iv.logic, rhs, lv.slice->width, locals);
-        }
-        return;
+    const Logic4 cur = ReadLocalSlot(lv.slot, locals);
+    const ResolvedBitSlice r =
+        ResolveBitSliceChain(*lv.slice, cur.Width(), [&](const ir::IrExpr& e) {
+          return EvalExpr(design, state, e, locals, now, rec_depth).logic;
+        });
+    if (r.unknown) {
+      if (IsXPropEnabled(current_proc_)) {
+        const auto tw = static_cast<int64_t>(cur.Width());
+        ApplyXPropUnknownLocalSliceWrite(
+            lv, r.unknown_idx, rhs, r.width, locals,
+            static_cast<uint32_t>(std::clamp<int64_t>(r.clip_lo, 0, tw)),
+            static_cast<uint32_t>(std::clamp<int64_t>(r.clip_hi, 0, tw)), r.lsb);
       }
-      lsb = static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+      return;
     }
-    Logic4 updated = ApplySliceWrite(ReadLocalSlot(lv.slot, locals), rhs, lsb, lv.slice->width);
+    const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo,
+                                   std::min<int64_t>(r.clip_hi, static_cast<int64_t>(cur.Width())));
+    if (!cl.has_value()) {
+      return;
+    }
+    Logic4 updated = ApplySliceWrite(cur, rhs, r.lsb, r.width, r.clip_lo, r.clip_hi);
     if (!lv.four_state) {
       if (!updated.IsKnown()) {
         WarnTwoStateXLoss(design, "local variable", std::nullopt, std::nullopt, updated, now);
@@ -628,7 +637,8 @@ void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
     }
     if (xprop_overlay_ != nullptr) {
       locals[lv.slot] = std::move(updated);
-      RecordXPropOverlayLocalWrite(lv.slot, lv.width, lsb, lv.slice->width);
+      RecordXPropOverlayLocalWrite(lv.slot, lv.width, static_cast<int64_t>(cl->dst_bit_offset),
+                                   cl->write_width);
       return;
     }
     Logic4& dst = MutLocalSlot(lv.slot, locals);

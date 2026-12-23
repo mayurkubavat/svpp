@@ -99,16 +99,33 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
           sl != nullptr) {
         std::optional<int64_t> slice_lsb;
         uint32_t slice_w = 0;
-        if (sl->slice.has_value() && sl->slice->lsb_expr == nullptr) {
-          slice_lsb = sl->slice->const_lsb;
-          slice_w = sl->slice->width;
+        Logic4 write_val = std::move(val);
+        if (sl->slice.has_value()) {
+          const uint32_t sig_w = design.signals[sl->signal.Index()].width;
+          const ResolvedBitSlice r =
+              ResolveBitSliceChain(*sl->slice, sig_w, [&](const ir::IrExpr& e) {
+                return EvalExpr(design, state, e, empty_locals, now, 0).logic;
+              });
+          if (r.unknown) {
+            return;
+          }
+          const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo, r.clip_hi);
+          if (!cl.has_value()) {
+            return;
+          }
+          if (cl->src_bit_offset > 0u || cl->write_width < r.width) {
+            write_val = ExtractSlice(write_val.Resize(r.width, false), cl->src_bit_offset,
+                                     cl->write_width, false);
+          }
+          slice_lsb = static_cast<int64_t>(cl->dst_bit_offset);
+          slice_w = cl->write_width;
         }
         log.direct_writes.push_back(SimWriteLog::DirectWrite{
             .proc = proc.id,
             .sig = sl->signal,
             .slice_lsb = slice_lsb,
             .slice_width = slice_w,
-            .value = std::move(val),
+            .value = std::move(write_val),
         });
       }
     }
@@ -140,26 +157,33 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
         if (const auto* sl = std::get_if<ir::SignalLval>(&asgn->lhs.target); sl != nullptr) {
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
+          Logic4 write_val = std::move(rv.logic);
           if (sl->slice.has_value()) {
-            int64_t lsb = sl->slice->const_lsb;
-            if (sl->slice->lsb_expr != nullptr) {
-              const EvalVal iv =
-                  EvalExpr(design, state, *sl->slice->lsb_expr, empty_locals, now, 0);
-              if (!iv.logic.IsKnown()) {
-                return;
-              }
-              lsb = static_cast<int64_t>(
-                  iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+            const uint32_t sig_w = design.signals[sl->signal.Index()].width;
+            const ResolvedBitSlice r =
+                ResolveBitSliceChain(*sl->slice, sig_w, [&](const ir::IrExpr& e) {
+                  return EvalExpr(design, state, e, empty_locals, now, 0).logic;
+                });
+            if (r.unknown) {
+              return;
             }
-            slice_lsb = lsb;
-            slice_w = sl->slice->width;
+            const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo, r.clip_hi);
+            if (!cl.has_value()) {
+              return;
+            }
+            if (cl->src_bit_offset > 0u || cl->write_width < r.width) {
+              write_val = ExtractSlice(write_val.Resize(r.width, false), cl->src_bit_offset,
+                                       cl->write_width, false);
+            }
+            slice_lsb = static_cast<int64_t>(cl->dst_bit_offset);
+            slice_w = cl->write_width;
           }
           log.direct_writes.push_back(SimWriteLog::DirectWrite{
               .proc = proc.id,
               .sig = sl->signal,
               .slice_lsb = slice_lsb,
               .slice_width = slice_w,
-              .value = std::move(rv.logic),
+              .value = std::move(write_val),
           });
         } else if (const auto* al = std::get_if<ir::ArrayLval>(&asgn->lhs.target); al != nullptr) {
           const ir::SimArray& arr = design.arrays[al->array.Index()];
@@ -168,19 +192,25 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
           if (lin.has_value()) {
             std::optional<int64_t> slice_lsb;
             uint32_t slice_w = 0;
+            Logic4 write_val = std::move(rv.logic);
             if (al->slice.has_value()) {
-              int64_t lsb = al->slice->const_lsb;
-              if (al->slice->lsb_expr != nullptr) {
-                const EvalVal iv =
-                    EvalExpr(design, state, *al->slice->lsb_expr, empty_locals, now, 0);
-                if (!iv.logic.IsKnown()) {
-                  return;
-                }
-                lsb = static_cast<int64_t>(
-                    iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+              const ResolvedBitSlice r =
+                  ResolveBitSliceChain(*al->slice, arr.elem_width, [&](const ir::IrExpr& e) {
+                    return EvalExpr(design, state, e, empty_locals, now, 0).logic;
+                  });
+              if (r.unknown) {
+                return;
               }
-              slice_lsb = lsb;
-              slice_w = al->slice->width;
+              const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo, r.clip_hi);
+              if (!cl.has_value()) {
+                return;
+              }
+              if (cl->src_bit_offset > 0u || cl->write_width < r.width) {
+                write_val = ExtractSlice(write_val.Resize(r.width, false), cl->src_bit_offset,
+                                         cl->write_width, false);
+              }
+              slice_lsb = static_cast<int64_t>(cl->dst_bit_offset);
+              slice_w = cl->write_width;
             }
             log.array_writes.push_back(SimWriteLog::ArrayWrite{
                 .proc = proc.id,
@@ -188,7 +218,7 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
                 .linear_idx = *lin,
                 .slice_lsb = slice_lsb,
                 .slice_width = slice_w,
-                .value = std::move(rv.logic),
+                .value = std::move(write_val),
             });
           }
         }

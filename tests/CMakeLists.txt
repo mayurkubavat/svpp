@@ -792,6 +792,13 @@ target_link_libraries(svpp_nonansi_query_inside_test PRIVATE
 svpp_apply_test_cxx(svpp_nonansi_query_inside_test)
 gtest_discover_tests(svpp_nonansi_query_inside_test)
 
+# Recursive BitSliceTarget::parent clipping, X-Prop, IR cache v5, and BTOR2 SEC lowering
+add_executable(svpp_packed_slice_clip_test svpp_packed_slice_clip_test.cpp)
+target_link_libraries(svpp_packed_slice_clip_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_packed_slice_clip_test)
+gtest_discover_tests(svpp_packed_slice_clip_test)
+
 # Wave 2D simulation kernel & leaf adapter hardening (svpp_sim, svpp_crave, svpp_fc4sc, svpp_lp)
 add_executable(svpp_sim_hardening_regression_test sim_hardening_regression_test.cpp)
 target_link_libraries(svpp_sim_hardening_regression_test PRIVATE

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <unordered_set>
 
 #include "lower_internal.hpp"
@@ -390,6 +391,20 @@ Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatter
                     .target_width = 64u, .to_string_id = true, .operand = std::move(lowered)},
             .loc = loc,
         });
+      } else if (const auto* ce = std::get_if<ir::ConstExpr>(&lowered->node);
+                 ce != nullptr && ce->is_unsized_fill && f.width > 0u) {
+        Logic4 filled = Logic4::Zero(f.width, f.is_signed);
+        if (ce->fill_bit == Bit4::kOne) {
+          filled = filled.BitNot();
+        } else if (ce->fill_bit == Bit4::kX) {
+          filled = Logic4::AllX(f.width, f.is_signed);
+        } else if (ce->fill_bit == Bit4::kZ) {
+          filled = Logic4::AllZ(f.width, f.is_signed);
+        }
+        lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::ConstExpr{.value = std::move(filled)},
+            .loc = loc,
+        });
       } else {
         lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
             .node = ir::CastIrExpr{.target_width = f.width,
@@ -449,6 +464,55 @@ ir::IrExprPtr Lowerer::BuildInoutReadExpr(const std::vector<InoutSlice>& slices,
     cat.parts.push_back(std::move(rd));
   }
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = loc});
+}
+
+void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t new_width,
+                                   ir::IrExprPtr dyn_lsb) const {
+  auto apply = [&](std::optional<ir::BitSliceTarget>& sl) {
+    if (!sl.has_value()) {
+      sl = ir::BitSliceTarget{
+          .parent = nullptr,
+          .lsb = add_lsb,
+          .width = new_width,
+          .lsb_expr = std::move(dyn_lsb),
+      };
+      return;
+    }
+    const uint64_t child_end = static_cast<uint64_t>(add_lsb) + static_cast<uint64_t>(new_width);
+    const uint64_t folded_lsb = static_cast<uint64_t>(sl->lsb) + static_cast<uint64_t>(add_lsb);
+    if (sl->parent == nullptr && sl->lsb_expr == nullptr && dyn_lsb == nullptr &&
+        child_end <= static_cast<uint64_t>(sl->width) &&
+        folded_lsb <= std::numeric_limits<uint32_t>::max()) {
+      sl = ir::BitSliceTarget{
+          .parent = nullptr,
+          .lsb = static_cast<uint32_t>(folded_lsb),
+          .width = new_width,
+          .lsb_expr = nullptr,
+      };
+      return;
+    }
+    auto prev = std::make_unique<ir::BitSliceTarget>(std::move(*sl));
+    sl = ir::BitSliceTarget{
+        .parent = std::move(prev),
+        .lsb = add_lsb,
+        .width = new_width,
+        .lsb_expr = std::move(dyn_lsb),
+    };
+  };
+
+  if (auto* s = std::get_if<ir::SignalLval>(&lv.target)) {
+    apply(s->slice);
+  } else if (auto* a = std::get_if<ir::ArrayLval>(&lv.target)) {
+    apply(a->slice);
+  } else if (auto* l = std::get_if<ir::LocalLval>(&lv.target)) {
+    apply(l->slice);
+  } else if (auto* o = std::get_if<ir::ObjFieldLval>(&lv.target)) {
+    apply(o->slice);
+  } else if (auto* h = std::get_if<ir::HvlIndexLval>(&lv.target)) {
+    apply(h->slice);
+  }
+  lv.width = new_width;
+  lv.is_signed = false;
 }
 
 }  // namespace svpp::frontend::detail

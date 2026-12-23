@@ -179,14 +179,13 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
           }
           Logic4 v = state.ReadEffective(t.signal).value_or(Logic4::AllX(meta.width));
           if (t.slice.has_value()) {
-            int64_t lsb = t.slice->const_lsb;
-            if (t.slice->lsb_expr != nullptr) {
-              const EvalVal iv =
-                  EvalExpr(design, state, *t.slice->lsb_expr, locs, now, rec_depth + 1);
-              lsb = static_cast<int64_t>(
-                  iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
-            }
-            v = ExtractSlice(v, lsb, t.slice->width, rb.lval->is_signed);
+            const ResolvedBitSlice r =
+                ResolveBitSliceChain(*t.slice, v.Width(), [&](const ir::IrExpr& e) {
+                  return EvalExpr(design, state, e, locs, now, rec_depth + 1).logic;
+                });
+            v = r.unknown ? Logic4::AllX(r.width, rb.lval->is_signed)
+                          : ExtractClippedSlice(v, r.lsb, r.width, r.clip_lo, r.clip_hi,
+                                                rb.lval->is_signed);
           }
           return EvalVal{.is_string = false, .logic = std::move(v)};
         } else if constexpr (std::is_same_v<T, ir::LocalLval>) {
@@ -199,14 +198,13 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
             }
             Logic4 v = slot_val;
             if (t.slice.has_value()) {
-              int64_t lsb = t.slice->const_lsb;
-              if (t.slice->lsb_expr != nullptr) {
-                const EvalVal iv =
-                    EvalExpr(design, state, *t.slice->lsb_expr, locs, now, rec_depth + 1);
-                lsb = static_cast<int64_t>(
-                    iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
-              }
-              v = ExtractSlice(v, lsb, t.slice->width, rb.lval->is_signed);
+              const ResolvedBitSlice r =
+                  ResolveBitSliceChain(*t.slice, v.Width(), [&](const ir::IrExpr& e) {
+                    return EvalExpr(design, state, e, locs, now, rec_depth + 1).logic;
+                  });
+              v = r.unknown ? Logic4::AllX(r.width, rb.lval->is_signed)
+                            : ExtractClippedSlice(v, r.lsb, r.width, r.clip_lo, r.clip_hi,
+                                                  rb.lval->is_signed);
             }
             return EvalVal{.is_string = false, .logic = std::move(v)};
           }
@@ -221,7 +219,13 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
           }
           Logic4 v = state.ReadArrayElem(t.array, *lin).value_or(Logic4::AllX(arr.elem_width));
           if (t.slice.has_value()) {
-            v = ExtractSlice(v, t.slice->const_lsb, t.slice->width, rb.lval->is_signed);
+            const ResolvedBitSlice r =
+                ResolveBitSliceChain(*t.slice, v.Width(), [&](const ir::IrExpr& e) {
+                  return EvalExpr(design, state, e, locs, now, rec_depth + 1).logic;
+                });
+            v = r.unknown ? Logic4::AllX(r.width, rb.lval->is_signed)
+                          : ExtractClippedSlice(v, r.lsb, r.width, r.clip_lo, r.clip_hi,
+                                                rb.lval->is_signed);
           }
           return EvalVal{.is_string = false, .logic = std::move(v)};
         } else if constexpr (std::is_same_v<T, ir::ObjFieldLval>) {
@@ -261,15 +265,54 @@ void Kernel::Impl::WriteRefBinding(const ir::SimDesign& design, StateBuffer& sta
   Logic4 final_val = rhs;
   if (slice.has_value()) {
     const EvalVal cur = ReadRefBinding(design, state, rb, now, 0);
-    int64_t lsb = slice->const_lsb;
-    if (slice->lsb_expr != nullptr) {
-      const EvalVal iv = EvalExpr(design, state, *slice->lsb_expr, locals, now, 0);
-      if (!iv.logic.IsKnown()) {
+    const ResolvedBitSlice r = ResolveBitSliceChain(
+        *slice, cur.logic.Width(),
+        [&](const ir::IrExpr& e) { return EvalExpr(design, state, e, locals, now, 0).logic; });
+    if (r.unknown) {
+      const XPropMode mode = ActiveXPropMode(driver);
+      if (mode == XPropMode::kOff || r.width == 0u) {
         return;
       }
-      lsb = static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+      const auto tw = static_cast<int64_t>(cur.logic.Width());
+      const auto eff_lo = static_cast<uint32_t>(std::clamp<int64_t>(r.clip_lo, 0, tw));
+      const auto eff_hi = static_cast<uint32_t>(std::clamp<int64_t>(r.clip_hi, 0, tw));
+      if (eff_lo >= eff_hi) {
+        return;
+      }
+      const Logic4 sized_rhs = rhs.Resize(r.width, false);
+      Logic4 updated = cur.logic;
+      bool any_hit = false;
+      const int64_t min_abs = static_cast<int64_t>(eff_lo) - static_cast<int64_t>(r.width) + 1;
+      const int64_t max_abs = static_cast<int64_t>(eff_hi) - 1;
+      for (int64_t abs_lsb = min_abs; abs_lsb <= max_abs; ++abs_lsb) {
+        if (!MatchesKnownBits(r.unknown_idx, SubI64Wrap(abs_lsb, r.lsb))) {
+          continue;
+        }
+        for (uint32_t b = 0; b < r.width; ++b) {
+          const int64_t dst = abs_lsb + static_cast<int64_t>(b);
+          if (dst >= static_cast<int64_t>(eff_lo) && dst < static_cast<int64_t>(eff_hi)) {
+            any_hit = true;
+            const auto db = static_cast<uint32_t>(dst);
+            updated.SetBit(db, (mode == XPropMode::kXMerge)
+                                   ? Bit4::kX
+                                   : MergeTMergeBit(updated.Bit(db), sized_rhs.Bit(b)));
+          }
+        }
+      }
+      if (!any_hit) {
+        return;
+      }
+      ++xprop_merges;
+      final_val = std::move(updated);
+    } else {
+      const auto cl =
+          ClipSliceWrite(r.lsb, r.width, r.clip_lo,
+                         std::min<int64_t>(r.clip_hi, static_cast<int64_t>(cur.logic.Width())));
+      if (!cl.has_value()) {
+        return;
+      }
+      final_val = ApplySliceWrite(cur.logic, rhs, r.lsb, r.width, r.clip_lo, r.clip_hi);
     }
-    final_val = ApplySliceWrite(cur.logic, rhs, lsb, slice->width);
   }
   if (rb.queue_token) {
     if (auto* q = hvl_heap.GetQueue(rb.queue_handle)) {

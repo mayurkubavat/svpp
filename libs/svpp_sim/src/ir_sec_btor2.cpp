@@ -54,6 +54,13 @@ struct BtorBuilder {
     return id;
   }
 
+  uint32_t SignedConst(uint32_t w, int64_t val) {
+    if (w <= 64u) {
+      return Const(w, static_cast<uint64_t>(val));
+    }
+    return Resize(Const(64u, static_cast<uint64_t>(val)), 64u, w, true);
+  }
+
   uint32_t Resize(uint32_t nid, uint32_t sw, uint32_t dw, bool is_signed) {
     if (sw == dw) {
       return nid;
@@ -183,10 +190,44 @@ struct BtorBuilder {
             const uint32_t id = next_id++;
             os << id << " ite " << sw << " " << c << " " << t << " " << e << "\n";
             return {id, w};
+          } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
+            auto [base_id, bw] = EmitExpr(*n.base);
+            auto [idx_id, iw] =
+                (n.lsb_expr != nullptr) ? EmitExpr(*n.lsb_expr) : std::pair{Const(1u, 0ULL), 1u};
+            const bool has_signed_adj =
+                (n.index_offset != 0) ||
+                (!n.raw_zero_based && (n.base_lsb != 0 || !n.base_descending));
+            const uint32_t shift_w = has_signed_adj ? std::max<uint32_t>({bw, iw, 64u})
+                                                    : std::max<uint32_t>({bw, iw, 1u});
+            const uint32_t base_ext = Resize(base_id, bw, shift_w, false);
+            const bool idx_signed = (n.lsb_expr != nullptr) && n.lsb_expr->cached_signed;
+            uint32_t idx_ext = Resize(idx_id, iw, shift_w, idx_signed);
+            const uint32_t sw = Sort(shift_w);
+            if (n.index_offset != 0) {
+              const uint32_t off_c = SignedConst(shift_w, static_cast<int64_t>(n.index_offset));
+              const uint32_t sum_id = next_id++;
+              os << sum_id << " add " << sw << " " << idx_ext << " " << off_c << "\n";
+              idx_ext = sum_id;
+            }
+            if (!n.raw_zero_based && (n.base_lsb != 0 || !n.base_descending)) {
+              const uint32_t bl_c = SignedConst(shift_w, static_cast<int64_t>(n.base_lsb));
+              const uint32_t norm_id = next_id++;
+              if (n.base_descending) {
+                os << norm_id << " sub " << sw << " " << idx_ext << " " << bl_c << "\n";
+              } else {
+                os << norm_id << " sub " << sw << " " << bl_c << " " << idx_ext << "\n";
+              }
+              idx_ext = norm_id;
+            }
+            const uint32_t shifted = next_id++;
+            os << shifted << " srl " << sw << " " << base_ext << " " << idx_ext << "\n";
+            return {Resize(shifted, shift_w, n.width, false), n.width};
           } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
-            auto [op, ow] = EmitExpr(*n.operand, n.target_width);
+            auto [op, ow] = EmitExpr(*n.operand, n.self_determined_operand ? 0u : n.target_width);
             const uint32_t dw = n.target_width > 0u ? n.target_width : ow;
-            return {Resize(op, ow, dw, n.target_signed.value_or(false)), dw};
+            const bool extend_signed = n.self_determined_operand ? n.operand->cached_signed
+                                                                 : n.target_signed.value_or(false);
+            return {Resize(op, ow, dw, extend_signed), dw};
           } else {
             return {Const(std::max<uint32_t>(1u, ctx_w), 0ULL), std::max<uint32_t>(1u, ctx_w)};
           }

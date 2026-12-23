@@ -32,6 +32,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <set>
 #include <span>
@@ -68,6 +69,65 @@ struct ArrayQueryEvalResult {
   std::vector<DimEntry> static_dims;  ///< Per-dimension descriptors for runtime dim dispatch.
   std::string error_msg;              ///< Non-empty when identifier is unknown or arity invalid.
 };
+
+/// Resolved outermost packed dimension metadata for a packed expression base.
+struct OuterPackedDim {
+  uint32_t elem_width = 1;     ///< Bit width of one element in the outermost packed dimension.
+  int32_t dim_lsb = 0;         ///< Declared right bound (`lsb`) of the outermost packed dimension.
+  bool dim_descending = true;  ///< True when `left >= right` for the outermost packed dimension.
+};
+
+/// Sentinel negative bit LSB guaranteed out-of-bounds for any packed vector.
+inline constexpr int64_t kSafeOobBitLsb = -(int64_t{1} << 40);
+
+/// Portable overflow-checked signed 64-bit addition (`false` on overflow).
+[[nodiscard]] inline bool CheckedAddI64(int64_t a, int64_t b, int64_t& out) noexcept {
+  if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
+      (b < 0 && a < std::numeric_limits<int64_t>::min() - b)) {
+    return false;
+  }
+  out = a + b;
+  return true;
+}
+
+/// Portable overflow-checked signed 64-bit subtraction (`false` on overflow).
+[[nodiscard]] inline bool CheckedSubI64(int64_t a, int64_t b, int64_t& out) noexcept {
+  if ((b < 0 && a > std::numeric_limits<int64_t>::max() + b) ||
+      (b > 0 && a < std::numeric_limits<int64_t>::min() + b)) {
+    return false;
+  }
+  out = a - b;
+  return true;
+}
+
+/// Portable overflow-safe constant packed bit-LSB computation using ISO C++23 64-bit checks.
+/// Clamps extreme out-of-range results to `kSafeOobBitLsb` so constant OOB indices
+/// never trigger signed overflow UB or wrap modulo 2^64 back into range.
+[[nodiscard]] inline int64_t SafePackedConstBitLsb(int64_t elem_idx, int32_t dim_lsb, bool dim_desc,
+                                                   uint32_t elem_w, int64_t elem_off = 0) noexcept {
+  int64_t adj = 0;
+  if (!CheckedAddI64(elem_idx, elem_off, adj)) {
+    return kSafeOobBitLsb;
+  }
+  int64_t phys_elem = 0;
+  const int64_t lsb64 = static_cast<int64_t>(dim_lsb);
+  if (dim_desc ? !CheckedSubI64(adj, lsb64, phys_elem) : !CheckedSubI64(lsb64, adj, phys_elem)) {
+    return kSafeOobBitLsb;
+  }
+  if (elem_w == 0u) {
+    return 0;
+  }
+  constexpr int64_t kMaxSafeBit = int64_t{1} << 40;
+  const int64_t max_elem = kMaxSafeBit / static_cast<int64_t>(elem_w);
+  if (phys_elem < -max_elem || phys_elem > max_elem) {
+    return kSafeOobBitLsb;
+  }
+  const int64_t bit_lsb = phys_elem * static_cast<int64_t>(elem_w);
+  if (bit_lsb < -kMaxSafeBit || bit_lsb > kMaxSafeBit) {
+    return kSafeOobBitLsb;
+  }
+  return bit_lsb;
+}
 
 /// Stateful multi-pass AST-to-`ir::SimDesign` lowerer (split across `lower_*.cpp` TUs).
 class Lowerer {
@@ -485,6 +545,13 @@ class Lowerer {
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                          SourceLoc loc);
   [[nodiscard]] bool IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] OuterPackedDim ResolveOuterPackedDim(const lang::Expr& base,
+                                                     std::optional<size_t> sidx,
+                                                     const LocalFrameBuilder* fb,
+                                                     const std::string& pkg_ctx) const;
+  [[nodiscard]] ir::IrExprPtr BuildPackedBitLsbExpr(ir::IrExprPtr base_idx,
+                                                    const OuterPackedDim& dim, int64_t elem_off,
+                                                    SourceLoc loc) const;
   [[nodiscard]] std::pair<int32_t, bool> ResolvePackedBounds(const lang::Expr& base,
                                                              std::optional<size_t> sidx,
                                                              const LocalFrameBuilder* fb,
@@ -559,6 +626,7 @@ class Lowerer {
                          std::vector<ArrayId>* out_arrays = nullptr) const;
   static std::string FormatAstExpr(const lang::Expr& expr, uint32_t depth = 0);
   static ir::IrExprPtr MakeConstU32(uint32_t v, SourceLoc loc);
+  static ir::IrExprPtr MakeConstI64(int64_t v, SourceLoc loc);
   std::optional<uint32_t> ResolveSubprogram(const std::string& pkg_scope, const std::string& name,
                                             std::optional<size_t> sidx,
                                             const std::string& pkg_ctx) const;

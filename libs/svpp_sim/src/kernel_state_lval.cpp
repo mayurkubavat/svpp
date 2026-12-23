@@ -21,6 +21,11 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                                         std::vector<Logic4>& locals, uint64_t now, ProcessId driver,
                                         std::optional<std::string_view> rhs_str,
                                         ir::HvlKind rhs_hvl_kind) {
+  auto make_slice_rhs = [&]() -> Logic4 {
+    return (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
+               ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
+               : rhs;
+  };
   std::visit(
       [&](const auto& target) {
         using T = std::decay_t<decltype(target)>;
@@ -51,32 +56,40 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             const auto cur = state.ReadDriven(target.signal);
             if (!cur.has_value())
               return;
-            int64_t lsb = target.slice->const_lsb;
-            if (target.slice->lsb_expr != nullptr) {
-              const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-              if (!iv.logic.IsKnown()) {
-                if (IsXPropEnabled(driver)) {
-                  const Logic4 slice_rhs =
-                      (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
-                          ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
-                          : rhs;
-                  ApplyXPropUnknownSliceWrite(design, state, target.signal, iv.logic, slice_rhs,
-                                              target.slice->width, false, driver);
-                }
-                return;
+            const ResolvedBitSlice r =
+                ResolveBitSliceChain(*target.slice, cur->Width(), [&](const ir::IrExpr& e) {
+                  return EvalExpr(design, state, e, locals, now, 0).logic;
+                });
+            if (r.unknown) {
+              if (IsXPropEnabled(driver)) {
+                const auto tw = static_cast<int64_t>(cur->Width());
+                ApplyXPropUnknownSliceWrite(
+                    design, state, target.signal, r.unknown_idx, make_slice_rhs(), r.width, false,
+                    driver, static_cast<uint32_t>(std::clamp<int64_t>(r.clip_lo, 0, tw)),
+                    static_cast<uint32_t>(std::clamp<int64_t>(r.clip_hi, 0, tw)), r.lsb);
               }
-              lsb = static_cast<int64_t>(
-                  iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
-            }
-            const Logic4 slice_rhs = (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
-                                         ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
-                                         : rhs;
-            if (xprop_overlay_ != nullptr) {
-              RecordXPropOverlaySigWrite(design, state, target.signal, slice_rhs, lsb,
-                                         target.slice->width, false);
               return;
             }
-            const Logic4 updated = ApplySliceWrite(*cur, slice_rhs, lsb, target.slice->width);
+            const Logic4 slice_rhs = make_slice_rhs();
+            const auto cl =
+                ClipSliceWrite(r.lsb, r.width, r.clip_lo,
+                               std::min<int64_t>(r.clip_hi, static_cast<int64_t>(cur->Width())));
+            if (!cl.has_value()) {
+              return;
+            }
+            if (xprop_overlay_ != nullptr) {
+              const Logic4 clipped_rhs =
+                  (cl->src_bit_offset > 0u || cl->write_width < r.width)
+                      ? ExtractSlice(slice_rhs.Resize(r.width, false), cl->src_bit_offset,
+                                     cl->write_width, false)
+                      : slice_rhs;
+              RecordXPropOverlaySigWrite(design, state, target.signal, clipped_rhs,
+                                         static_cast<int64_t>(cl->dst_bit_offset), cl->write_width,
+                                         false);
+              return;
+            }
+            const Logic4 updated =
+                ApplySliceWrite(*cur, slice_rhs, r.lsb, r.width, r.clip_lo, r.clip_hi);
             CommitSignalWrite(design, state, target.signal, updated, driver);
           }
         } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
@@ -87,56 +100,73 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               std::optional<int64_t> slice_lsb;
               uint32_t slice_w = 0;
               std::optional<Logic4> unk_slice;
+              uint32_t clip_lo = 0u;
+              uint32_t clip_hi = arr.elem_width;
+              int64_t slice_base = 0;
+              Logic4 write_rhs = make_slice_rhs();
               if (target.slice.has_value()) {
-                int64_t lsb = target.slice->const_lsb;
-                if (target.slice->lsb_expr != nullptr) {
-                  const EvalVal iv =
-                      EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-                  if (!iv.logic.IsKnown()) {
-                    unk_slice = iv.logic;
-                  } else {
-                    lsb = static_cast<int64_t>(
-                        iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
-                    slice_lsb = lsb;
-                  }
-                } else {
-                  slice_lsb = lsb;
+                const ResolvedBitSlice r =
+                    ResolveBitSliceChain(*target.slice, arr.elem_width, [&](const ir::IrExpr& e) {
+                      return EvalExpr(design, state, e, locals, now, 0).logic;
+                    });
+                const auto ew = static_cast<int64_t>(arr.elem_width);
+                clip_lo = static_cast<uint32_t>(std::clamp<int64_t>(r.clip_lo, 0, ew));
+                clip_hi = static_cast<uint32_t>(std::clamp<int64_t>(r.clip_hi, 0, ew));
+                if (clip_lo >= clip_hi) {
+                  return;
                 }
-                slice_w = target.slice->width;
+                if (r.unknown) {
+                  unk_slice = r.unknown_idx;
+                  slice_w = r.width;
+                  slice_base = r.lsb;
+                } else {
+                  const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo, r.clip_hi);
+                  if (!cl.has_value()) {
+                    return;
+                  }
+                  if (cl->src_bit_offset > 0u || cl->write_width < r.width) {
+                    write_rhs = ExtractSlice(write_rhs.Resize(r.width, false), cl->src_bit_offset,
+                                             cl->write_width, false);
+                  }
+                  slice_lsb = static_cast<int64_t>(cl->dst_bit_offset);
+                  slice_w = cl->write_width;
+                }
               }
-              const Logic4 slice_rhs = (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
-                                           ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
-                                           : rhs;
-              ApplyXPropUnknownArrayWrite(design, state, target, slice_rhs, slice_lsb, slice_w,
-                                          unk_slice, locals, now, false, driver);
+              ApplyXPropUnknownArrayWrite(design, state, target, write_rhs, slice_lsb, slice_w,
+                                          unk_slice, locals, now, false, driver, clip_lo, clip_hi,
+                                          slice_base);
             }
             return;  // IEEE 1800 §7.4.6: OOB / X-index array writes are ignored!
           }
           if (!target.slice.has_value()) {
             CommitArrayWrite(state, target.array, *lin, rhs);
           } else {
-            int64_t lsb = target.slice->const_lsb;
-            if (target.slice->lsb_expr != nullptr) {
-              const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-              if (!iv.logic.IsKnown()) {
-                if (IsXPropEnabled(driver)) {
-                  const Logic4 slice_rhs =
-                      (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
-                          ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
-                          : rhs;
-                  ApplyXPropUnknownArrayWrite(design, state, target, slice_rhs, std::nullopt,
-                                              target.slice->width, iv.logic, locals, now, false,
-                                              driver);
-                }
-                return;
+            const ResolvedBitSlice r =
+                ResolveBitSliceChain(*target.slice, arr.elem_width, [&](const ir::IrExpr& e) {
+                  return EvalExpr(design, state, e, locals, now, 0).logic;
+                });
+            if (r.unknown) {
+              if (IsXPropEnabled(driver)) {
+                const auto ew = static_cast<int64_t>(arr.elem_width);
+                ApplyXPropUnknownArrayWrite(
+                    design, state, target, make_slice_rhs(), std::nullopt, r.width, r.unknown_idx,
+                    locals, now, false, driver,
+                    static_cast<uint32_t>(std::clamp<int64_t>(r.clip_lo, 0, ew)),
+                    static_cast<uint32_t>(std::clamp<int64_t>(r.clip_hi, 0, ew)), r.lsb);
               }
-              lsb = static_cast<int64_t>(
-                  iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+              return;
             }
-            const Logic4 slice_rhs = (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
-                                         ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
-                                         : rhs;
-            CommitArrayWrite(state, target.array, *lin, slice_rhs, lsb, target.slice->width);
+            const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo, r.clip_hi);
+            if (!cl.has_value()) {
+              return;
+            }
+            Logic4 write_rhs = make_slice_rhs();
+            if (cl->src_bit_offset > 0u || cl->write_width < r.width) {
+              write_rhs = ExtractSlice(write_rhs.Resize(r.width, false), cl->src_bit_offset,
+                                       cl->write_width, false);
+            }
+            CommitArrayWrite(state, target.array, *lin, write_rhs,
+                             static_cast<int64_t>(cl->dst_bit_offset), cl->write_width);
           }
         } else if constexpr (std::is_same_v<T, ir::LocalLval>) {
           if (active_ref_bindings_ != nullptr && target.slot < active_ref_bindings_->size() &&
@@ -265,18 +295,18 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                   ? EvalQueueIndex(design, state, h, *target.key_expr, locals, now, 0)
                   : EvalExpr(design, state, *target.key_expr, locals, now, 0);
           std::optional<int64_t> slice_lsb;
+          std::pair<int64_t, int64_t> slice_clip{0, -1};
           Logic4 slice_rhs = rhs;
           if (target.slice.has_value()) {
-            int64_t lsb = target.slice->const_lsb;
-            if (target.slice->lsb_expr != nullptr) {
-              const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-              if (!iv.logic.IsKnown()) {
-                return;
-              }
-              lsb = static_cast<int64_t>(
-                  iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+            const ResolvedBitSlice r = ResolveBitSliceChain(
+                *target.slice, std::numeric_limits<uint32_t>::max(), [&](const ir::IrExpr& e) {
+                  return EvalExpr(design, state, e, locals, now, 0).logic;
+                });
+            if (r.unknown) {
+              return;
             }
-            slice_lsb = lsb;
+            slice_clip = {r.clip_lo, r.clip_hi};
+            slice_lsb = r.lsb;
             if (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString) {
               slice_rhs = Logic4::FromU64(64, InternLocalString(*rhs_str), false);
             }
@@ -293,7 +323,8 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 if (slice_lsb.has_value()) {
                   const Logic4 cur = q->elems[*pos].bits.Resize(q->elem_width, q->elem_signed);
                   q->elems[*pos] = HvlValue::FromLogic(
-                      ApplySliceWrite(cur, slice_rhs, *slice_lsb, target.slice->width));
+                      ApplySliceWrite(cur, slice_rhs, *slice_lsb, target.slice->width,
+                                      slice_clip.first, slice_clip.second));
                   return;
                 }
                 if (!hv.is_string) {
@@ -330,7 +361,8 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 if (slice_lsb.has_value()) {
                   const Logic4 cur = da->elems[*pos].bits.Resize(da->elem_width, da->elem_signed);
                   da->elems[*pos] = HvlValue::FromLogic(
-                      ApplySliceWrite(cur, slice_rhs, *slice_lsb, target.slice->width));
+                      ApplySliceWrite(cur, slice_rhs, *slice_lsb, target.slice->width,
+                                      slice_clip.first, slice_clip.second));
                 } else {
                   da->elems[*pos] = hv;
                 }
@@ -344,8 +376,9 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                   const Logic4 cur = (it != aa->str_map.end())
                                          ? it->second.bits.Resize(aa->elem_width, aa->elem_signed)
                                          : Logic4::Zero(aa->elem_width, aa->elem_signed);
-                  hv = HvlValue::FromLogic(
-                      ApplySliceWrite(cur, slice_rhs, *slice_lsb, target.slice->width));
+                  hv = HvlValue::FromLogic(ApplySliceWrite(cur, slice_rhs, *slice_lsb,
+                                                           target.slice->width, slice_clip.first,
+                                                           slice_clip.second));
                 }
                 if (it == aa->str_map.end() &&
                     !CheckHeapBudget(HvlHeap::EstimateValueBytes(hv) + kv.str.size() + 64u)) {
@@ -363,8 +396,9 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                   const Logic4 cur = (it != aa->int_map.end())
                                          ? it->second.bits.Resize(aa->elem_width, aa->elem_signed)
                                          : Logic4::Zero(aa->elem_width, aa->elem_signed);
-                  hv = HvlValue::FromLogic(
-                      ApplySliceWrite(cur, slice_rhs, *slice_lsb, target.slice->width));
+                  hv = HvlValue::FromLogic(ApplySliceWrite(cur, slice_rhs, *slice_lsb,
+                                                           target.slice->width, slice_clip.first,
+                                                           slice_clip.second));
                 }
                 if (it == aa->int_map.end() &&
                     !CheckHeapBudget(HvlHeap::EstimateValueBytes(hv) + 64u)) {
@@ -393,17 +427,15 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                     if (!cur.has_value()) {
                       break;
                     }
-                    int64_t lsb = target.slice->const_lsb;
-                    if (target.slice->lsb_expr != nullptr) {
-                      const EvalVal iv =
-                          EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-                      if (!iv.logic.IsKnown()) {
-                        break;
-                      }
-                      lsb = static_cast<int64_t>(
-                          iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+                    const ResolvedBitSlice r =
+                        ResolveBitSliceChain(*target.slice, cur->Width(), [&](const ir::IrExpr& e) {
+                          return EvalExpr(design, state, e, locals, now, 0).logic;
+                        });
+                    if (r.unknown) {
+                      break;
                     }
-                    const Logic4 updated = ApplySliceWrite(*cur, rhs, lsb, target.slice->width);
+                    const Logic4 updated =
+                        ApplySliceWrite(*cur, rhs, r.lsb, r.width, r.clip_lo, r.clip_hi);
                     CommitSignalWrite(design, state, sid, updated, driver);
                   } else if (target.clocking_skew > 0) {
                     ScheduleClockingSkewWrite(design, state, sid, rhs, target.clocking_skew, now,
@@ -422,15 +454,12 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
               const ir::HvlKind fhk = fm.hvl_kind;
               if (target.slice.has_value()) {
-                int64_t lsb = target.slice->const_lsb;
-                if (target.slice->lsb_expr != nullptr) {
-                  const EvalVal iv =
-                      EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-                  if (!iv.logic.IsKnown()) {
-                    return;
-                  }
-                  lsb = static_cast<int64_t>(
-                      iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+                const ResolvedBitSlice r =
+                    ResolveBitSliceChain(*target.slice, fm.width, [&](const ir::IrExpr& e) {
+                      return EvalExpr(design, state, e, locals, now, 0).logic;
+                    });
+                if (r.unknown) {
+                  return;
                 }
                 const Logic4 slice_rhs =
                     (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
@@ -438,7 +467,8 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                         : rhs;
                 if (auto* obj2 = hvl_heap.GetObject(ObjectId(raw_h)); obj2 != nullptr) {
                   const Logic4 cur = obj2->fields[fit->second].bits.Resize(fm.width, fm.is_signed);
-                  Logic4 updated = ApplySliceWrite(cur, slice_rhs, lsb, target.slice->width);
+                  Logic4 updated =
+                      ApplySliceWrite(cur, slice_rhs, r.lsb, r.width, r.clip_lo, r.clip_hi);
                   if (!fm.four_state) {
                     updated = updated.ToTwoState();
                   }
@@ -508,35 +538,54 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
   }
   auto& sig_q = *sig_q_ptr;
   auto& arr_q = *arr_q_ptr;
+  auto clip_resolved_nba = [&](const ResolvedBitSlice& r, std::optional<int64_t>& out_lsb,
+                               uint32_t& out_w, Logic4& out_val) -> bool {
+    const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo, r.clip_hi);
+    if (!cl.has_value()) {
+      return false;
+    }
+    if (cl->src_bit_offset > 0u || cl->write_width < r.width) {
+      out_val =
+          ExtractSlice(rhs.Resize(r.width, false), cl->src_bit_offset, cl->write_width, false);
+    }
+    out_lsb = static_cast<int64_t>(cl->dst_bit_offset);
+    out_w = cl->write_width;
+    return true;
+  };
   std::visit(
       [&](const auto& target) {
         using T = std::decay_t<decltype(target)>;
         if constexpr (std::is_same_v<T, ir::SignalLval>) {
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
+          Logic4 write_val = rhs;
           if (target.slice.has_value()) {
-            int64_t lsb = target.slice->const_lsb;
-            if (target.slice->lsb_expr != nullptr) {
-              const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-              if (!iv.logic.IsKnown()) {
-                if (IsXPropEnabled(driver) && mut_state_for_calls_ != nullptr) {
-                  ApplyXPropUnknownSliceWrite(design, *mut_state_for_calls_, target.signal,
-                                              iv.logic, rhs, target.slice->width, true, driver);
-                }
-                return;
+            const uint32_t sig_w = design.signals[target.signal.Index()].width;
+            const ResolvedBitSlice r =
+                ResolveBitSliceChain(*target.slice, sig_w, [&](const ir::IrExpr& e) {
+                  return EvalExpr(design, state, e, locals, now, 0).logic;
+                });
+            if (r.unknown) {
+              if (IsXPropEnabled(driver) && mut_state_for_calls_ != nullptr) {
+                const auto tw = static_cast<int64_t>(sig_w);
+                ApplyXPropUnknownSliceWrite(
+                    design, *mut_state_for_calls_, target.signal, r.unknown_idx, rhs, r.width, true,
+                    driver, static_cast<uint32_t>(std::clamp<int64_t>(r.clip_lo, 0, tw)),
+                    static_cast<uint32_t>(std::clamp<int64_t>(r.clip_hi, 0, tw)), r.lsb);
               }
-              lsb = static_cast<int64_t>(
-                  iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+              return;
             }
-            slice_lsb = lsb;
-            slice_w = target.slice->width;
+            if (!clip_resolved_nba(r, slice_lsb, slice_w, write_val)) {
+              return;
+            }
           }
           if (xprop_overlay_ != nullptr) {
-            RecordXPropOverlaySigWrite(design, state, target.signal, rhs, slice_lsb, slice_w, true);
+            RecordXPropOverlaySigWrite(design, state, target.signal, write_val, slice_lsb, slice_w,
+                                       true);
             return;
           }
           if (target.clocking_skew > 0 && mut_state_for_calls_ != nullptr) {
-            ScheduleClockingSkewWrite(design, *mut_state_for_calls_, target.signal, rhs,
+            ScheduleClockingSkewWrite(design, *mut_state_for_calls_, target.signal, write_val,
                                       target.clocking_skew, now, driver);
             return;
           }
@@ -544,7 +593,7 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
               .sig = target.signal,
               .slice_lsb = slice_lsb,
               .slice_width = slice_w,
-              .value = rhs,
+              .value = std::move(write_val),
               .driver = driver,
           });
         } else if constexpr (std::is_same_v<T, ir::ObjFieldLval>) {
@@ -568,25 +617,22 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
                   } else {
                     std::optional<int64_t> slice_lsb;
                     uint32_t slice_w = 0;
+                    Logic4 write_val = rhs;
                     if (target.slice.has_value()) {
-                      int64_t lsb = target.slice->const_lsb;
-                      if (target.slice->lsb_expr != nullptr) {
-                        const EvalVal iv =
-                            EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-                        if (!iv.logic.IsKnown()) {
-                          break;
-                        }
-                        lsb = static_cast<int64_t>(
-                            iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+                      const uint32_t sig_w = design.signals[sid.Index()].width;
+                      const ResolvedBitSlice r =
+                          ResolveBitSliceChain(*target.slice, sig_w, [&](const ir::IrExpr& e) {
+                            return EvalExpr(design, state, e, locals, now, 0).logic;
+                          });
+                      if (r.unknown || !clip_resolved_nba(r, slice_lsb, slice_w, write_val)) {
+                        break;
                       }
-                      slice_lsb = lsb;
-                      slice_w = target.slice->width;
                     }
                     sig_q.push_back(NbaSignalWrite{
                         .sig = sid,
                         .slice_lsb = slice_lsb,
                         .slice_width = slice_w,
-                        .value = rhs,
+                        .value = std::move(write_val),
                         .driver = driver,
                     });
                   }
@@ -603,51 +649,61 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
               std::optional<int64_t> slice_lsb;
               uint32_t slice_w = 0;
               std::optional<Logic4> unk_slice;
+              uint32_t clip_lo = 0u;
+              uint32_t clip_hi = arr.elem_width;
+              int64_t slice_base = 0;
+              Logic4 write_val = rhs;
               if (target.slice.has_value()) {
-                int64_t lsb = target.slice->const_lsb;
-                if (target.slice->lsb_expr != nullptr) {
-                  const EvalVal iv =
-                      EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-                  if (!iv.logic.IsKnown()) {
-                    unk_slice = iv.logic;
-                  } else {
-                    lsb = static_cast<int64_t>(
-                        iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
-                    slice_lsb = lsb;
-                  }
-                } else {
-                  slice_lsb = lsb;
+                const ResolvedBitSlice r =
+                    ResolveBitSliceChain(*target.slice, arr.elem_width, [&](const ir::IrExpr& e) {
+                      return EvalExpr(design, state, e, locals, now, 0).logic;
+                    });
+                const auto ew = static_cast<int64_t>(arr.elem_width);
+                clip_lo = static_cast<uint32_t>(std::clamp<int64_t>(r.clip_lo, 0, ew));
+                clip_hi = static_cast<uint32_t>(std::clamp<int64_t>(r.clip_hi, 0, ew));
+                if (clip_lo >= clip_hi) {
+                  return;
                 }
-                slice_w = target.slice->width;
+                if (r.unknown) {
+                  unk_slice = r.unknown_idx;
+                  slice_w = r.width;
+                  slice_base = r.lsb;
+                } else if (!clip_resolved_nba(r, slice_lsb, slice_w, write_val)) {
+                  return;
+                }
               }
-              ApplyXPropUnknownArrayWrite(design, *mut_state_for_calls_, target, rhs, slice_lsb,
-                                          slice_w, unk_slice, locals, now, true, driver);
+              ApplyXPropUnknownArrayWrite(design, *mut_state_for_calls_, target, write_val,
+                                          slice_lsb, slice_w, unk_slice, locals, now, true, driver,
+                                          clip_lo, clip_hi, slice_base);
             }
             return;
           }
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
+          Logic4 write_val = rhs;
           if (target.slice.has_value()) {
-            int64_t lsb = target.slice->const_lsb;
-            if (target.slice->lsb_expr != nullptr) {
-              const EvalVal iv = EvalExpr(design, state, *target.slice->lsb_expr, locals, now, 0);
-              if (!iv.logic.IsKnown()) {
-                if (IsXPropEnabled(driver) && mut_state_for_calls_ != nullptr) {
-                  ApplyXPropUnknownArrayWrite(design, *mut_state_for_calls_, target, rhs,
-                                              std::nullopt, target.slice->width, iv.logic, locals,
-                                              now, true, driver);
-                }
-                return;
+            const ResolvedBitSlice r =
+                ResolveBitSliceChain(*target.slice, arr.elem_width, [&](const ir::IrExpr& e) {
+                  return EvalExpr(design, state, e, locals, now, 0).logic;
+                });
+            if (r.unknown) {
+              if (IsXPropEnabled(driver) && mut_state_for_calls_ != nullptr) {
+                const auto ew = static_cast<int64_t>(arr.elem_width);
+                ApplyXPropUnknownArrayWrite(
+                    design, *mut_state_for_calls_, target, rhs, std::nullopt, r.width,
+                    r.unknown_idx, locals, now, true, driver,
+                    static_cast<uint32_t>(std::clamp<int64_t>(r.clip_lo, 0, ew)),
+                    static_cast<uint32_t>(std::clamp<int64_t>(r.clip_hi, 0, ew)), r.lsb);
               }
-              lsb = static_cast<int64_t>(
-                  iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+              return;
             }
-            slice_lsb = lsb;
-            slice_w = target.slice->width;
+            if (!clip_resolved_nba(r, slice_lsb, slice_w, write_val)) {
+              return;
+            }
           }
           if (xprop_overlay_ != nullptr) {
-            RecordXPropOverlayArrWrite(design, state, target.array, *lin, rhs, slice_lsb, slice_w,
-                                       true);
+            RecordXPropOverlayArrWrite(design, state, target.array, *lin, write_val, slice_lsb,
+                                       slice_w, true);
             return;
           }
           arr_q.push_back(NbaArrayWrite{
@@ -655,7 +711,7 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
               .linear_idx = *lin,
               .slice_lsb = slice_lsb,
               .slice_width = slice_w,
-              .value = rhs,
+              .value = std::move(write_val),
           });
         } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
           const Logic4 sized = rhs.Resize(lv.width, false);
