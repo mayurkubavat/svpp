@@ -547,10 +547,9 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayQueryCall(const lang:
         } else if (s.hvl_kind == ir::HvlKind::kNone && s.width > 1u && !s.is_real) {
           dims.emplace_back(static_cast<int32_t>(s.width) - 1, 0);
         }
-      } else if (const auto tit = scopes_[*sidx].elab->typedefs.find(id->name);
-                 tit != scopes_[*sidx].elab->typedefs.end()) {
+      } else if (const auto* td = scopes_[*sidx].elab->FindTypedef(id->name); td != nullptr) {
         resolved = true;
-        AppendPackedDimsFromType(tit->second, dims);
+        AppendPackedDimsFromType(*td, dims);
       }
     }
     if (!resolved) {

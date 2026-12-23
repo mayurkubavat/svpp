@@ -167,14 +167,13 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     // $unit
     if (sidx.has_value() && scopes_[*sidx].elab != nullptr) {
       const ScopeContext& sc = scopes_[*sidx];
-      if (const auto pit = sc.elab->params.find(id->name); pit != sc.elab->params.end()) {
-        if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+      if (const auto* pv = sc.elab->FindParam(id->name); pv != nullptr) {
+        if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
           return make_node(ir::CConstExpr{.value = *lv});
         }
       }
-      if (const auto eit = sc.elab->enum_constants.find(id->name);
-          eit != sc.elab->enum_constants.end()) {
-        return make_node(ir::CConstExpr{.value = eit->second});
+      if (const auto* ev = sc.elab->FindEnumConstant(id->name); ev != nullptr) {
+        return make_node(ir::CConstExpr{.value = *ev});
       }
     }
     {

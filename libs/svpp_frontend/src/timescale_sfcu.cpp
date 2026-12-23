@@ -341,7 +341,7 @@ void ValidateSfcuForeignTypedefs(CompileResult& result, const lang::ElaboratedDe
       const auto& foreign = fit->second;
       auto check_sig = [&](const lang::ElaboratedSignal& s) {
         if (s.type.kind == lang::BaseTypeKind::kNamed && foreign.contains(s.type.type_name) &&
-            !inst.typedefs.contains(s.type.type_name) &&
+            inst.FindTypedef(s.type.type_name) == nullptr &&
             !elab.module_decls.contains(s.type.type_name)) {
           auto diag = Diagnostic::MakeError(
               DiagnosticCode::kElabGeneral,
@@ -353,10 +353,10 @@ void ValidateSfcuForeignTypedefs(CompileResult& result, const lang::ElaboratedDe
           result.diagnostics.Emit(std::move(diag));
         }
       };
-      for (const auto& p : inst.ports) {
+      for (const auto& p : inst.Ports()) {
         check_sig(p);
       }
-      for (const auto& s : inst.signals) {
+      for (const auto& s : inst.Signals()) {
         check_sig(s);
       }
     }

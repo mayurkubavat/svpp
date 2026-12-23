@@ -206,11 +206,33 @@ Status Lowerer::BindNettypeResolutionFunctions() {
     }
   }
 
+  // Validate all `$unit`-scoped `nettype ... with <fn>` declarations once per distinct unit scope.
+  std::unordered_set<const lang::UnitScopeTables*> validated_units;
+  auto validate_unit_scope = [&](const lang::UnitScopeTables* us, std::optional<size_t> sidx,
+                                 SourceLoc loc) -> Status {
+    if (us == nullptr || !validated_units.insert(us).second) {
+      return OkStatus();
+    }
+    for (const auto& [tname, trt] : us->typedefs) {
+      if (!trt.is_user_nettype || trt.nettype_resolve_fn.empty()) {
+        continue;
+      }
+      SVPP_ASSIGN_OR_RETURN(const uint32_t ignored_id,
+                            validate_resolution_fn(trt, tname, trt.nettype_resolve_pkg,
+                                                   trt.nettype_resolve_fn, sidx, "", loc));
+      (void)ignored_id;
+    }
+    return OkStatus();
+  };
+  SVPP_RETURN_IF_ERROR(
+      validate_unit_scope(elab_.unit_scope.get(), std::nullopt, SourceLoc::Unknown()));
+
   // Validate all module/scope-scoped `nettype ... with <fn>` declarations and bind nets.
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
     const ScopeContext& ctx = scopes_[sidx];
     if (ctx.elab != nullptr) {
-      for (const auto& [tname, trt] : ctx.elab->typedefs) {
+      SVPP_RETURN_IF_ERROR(validate_unit_scope(ctx.elab->UnitScope(), sidx, ctx.elab->loc));
+      for (const auto& [tname, trt] : ctx.elab->Typedefs()) {
         if (!trt.is_user_nettype || trt.nettype_resolve_fn.empty()) {
           continue;
         }

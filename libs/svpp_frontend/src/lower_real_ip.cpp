@@ -47,10 +47,7 @@ const std::vector<lang::ConstValue>* Lowerer::LookupScopeArrayParam(size_t sidx,
     }
   }
   if (sidx < scopes_.size() && scopes_[sidx].elab != nullptr) {
-    const auto& aparams = scopes_[sidx].elab->array_params;
-    if (const auto it = aparams.find(name); it != aparams.end()) {
-      return &it->second;
-    }
+    return scopes_[sidx].elab->FindArrayParam(name);
   }
   return nullptr;
 }
@@ -88,9 +85,8 @@ uint32_t Lowerer::LookupPackedElemWidth(const lang::Expr& base, std::optional<si
       return sit->second.packed_elem_width;
     }
     if (scopes_[*sidx].elab != nullptr) {
-      const auto& ptypes = scopes_[*sidx].elab->param_types;
-      if (const auto pit = ptypes.find(id->name); pit != ptypes.end()) {
-        return pit->second.packed_elem_width;
+      if (const auto* pt = scopes_[*sidx].elab->FindParamType(id->name); pt != nullptr) {
+        return pt->packed_elem_width;
       }
     }
   }
@@ -475,9 +471,8 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) 
       return inner.Resize(static_cast<uint32_t>(std::max<int64_t>(1, w)), inner.IsSigned());
     }
     if (!cast->target_type.empty() && sidx < scopes_.size() && scopes_[sidx].elab != nullptr) {
-      const auto& tds = scopes_[sidx].elab->typedefs;
-      if (const auto tit = tds.find(cast->target_type); tit != tds.end()) {
-        return inner.Resize(tit->second.width, tit->second.is_signed);
+      if (const auto* td = scopes_[sidx].elab->FindTypedef(cast->target_type); td != nullptr) {
+        return inner.Resize(td->width, td->is_signed);
       }
     }
     return inner;

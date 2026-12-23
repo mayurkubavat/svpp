@@ -86,6 +86,7 @@ Simulation Options:
   --max-deltas-per-time <N> Delta-cycle oscillation cap (default: 100000, 0=off)
   --max-mem-mb <N>        HvlHeap dynamic memory cap in MiB (default: 0=off)
   --max-wave-mb <N>       WaveDb memory cap in MiB with clean truncation (default: 0=off)
+  --max-macro-depth <N>   Preprocessor macro nesting depth limit (default: 512)
   --max-macro-expansions <N>  Preprocessor macro expansion budget (default: 2000000, 0=off)
   --max-expanded-mb <MB>  Preprocessor expanded byte budget in MiB (default: 256, 0=off)
   -vcs-compat             Enable legacy =?= / !?= case-equality operators

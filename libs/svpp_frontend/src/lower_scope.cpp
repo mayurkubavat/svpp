@@ -326,8 +326,8 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
                                           const PortSyntax& port_syntax) {
   const ScopeId sid(static_cast<uint32_t>(design_.scopes.size()));
   std::vector<std::pair<std::string, Logic4>> scope_lparams;
-  scope_lparams.reserve(inst.params.size());
-  for (const auto& [pname, pval] : inst.params) {
+  scope_lparams.reserve(inst.Params().size());
+  for (const auto& [pname, pval] : inst.Params()) {
     if (const auto* lv = std::get_if<Logic4>(&pval); lv != nullptr) {
       scope_lparams.emplace_back(pname, *lv);
     }
@@ -388,15 +388,15 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       const lang::NamedConn& nc = iast.port_conns[i];
       if (nc.is_wildcard) {
         // `.*`: connect every unconnected port to same-named signal in parent.
-        for (const lang::ElaboratedSignal& p : inst.ports) {
+        for (const lang::ElaboratedSignal& p : inst.Ports()) {
           if (!port_conn_map.contains(p.name)) {
             port_conn_map.emplace(p.name, nullptr);  // nullptr sentinel = same-named parent sig.
           }
         }
       } else if (!nc.port_name.empty()) {
         port_conn_map.insert_or_assign(nc.port_name, nc.expr.get());
-      } else if (i < inst.ports.size()) {
-        port_conn_map.insert_or_assign(inst.ports[i].name, nc.expr.get());
+      } else if (i < inst.Ports().size()) {
+        port_conn_map.insert_or_assign(inst.Ports()[i].name, nc.expr.get());
       }
     }
   }
@@ -404,7 +404,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   // Generated signal names already include their enclosing scope. A second
   // declaration with the same elaborated name cannot be silently dropped.
   std::unordered_map<std::string_view, const lang::ElaboratedSignal*> body_signals;
-  for (const auto& sig : inst.signals) {
+  for (const auto& sig : inst.Signals()) {
     if (!body_signals.emplace(sig.name, &sig).second) {
       return std::unexpected(Error::Make(
           ErrorCode::kElaboration,
@@ -429,7 +429,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   // Allocate ports (and bind `inout` & interface ports directly to parent physical nets/scopes).
   {
     const ScopedGenCtx inst_gen_guard(active_gen_ctx_, inst.gen_ctx.get());
-    for (const lang::ElaboratedSignal& port : inst.ports) {
+    for (const lang::ElaboratedSignal& port : inst.Ports()) {
       if (port.port_dir != lang::PortDir::kNone && port.type.kind == lang::BaseTypeKind::kNamed) {
         const size_t ppos = port.type.type_name.find("#(");
         const std::string base_t =
@@ -536,7 +536,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   }
 
   // Allocate internal signals & unpacked arrays.
-  for (const lang::ElaboratedSignal& sig : inst.signals) {
+  for (const lang::ElaboratedSignal& sig : inst.Signals()) {
     if (scopes_[ctx_idx].signals.contains(sig.name) || scopes_[ctx_idx].arrays.contains(sig.name) ||
         scopes_[ctx_idx].inout_aliases.contains(sig.name)) {
       continue;

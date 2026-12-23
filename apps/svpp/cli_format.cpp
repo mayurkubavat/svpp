@@ -92,6 +92,7 @@ void PrintHelp() {
       "  --max-time <T>          Stop simulation at time T\n"
       "  --strict-time-limit     Exit with code 5 if --max-time is reached\n"
       "{}"
+      "  --max-macro-depth <N>   Preprocessor macro nesting depth limit (default: 512)\n"
       "  --max-macro-expansions <N>  Preprocessor macro expansion budget (default: 2000000, "
       "0=off)\n"
       "  --max-expanded-mb <MB>  Preprocessor expanded byte budget in MiB (default: 256, 0=off)\n"

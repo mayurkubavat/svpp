@@ -235,17 +235,32 @@ void CollectInstPathsAndMods(const lang::ElaboratedInstance& inst,
 
 void FillInstanceIntEnv(const lang::ElaboratedInstance& inst, const lang::ElaboratedDesign& elab,
                         IntEnv& env) {
-  for (const auto& [k, v] : elab.unit_enums) {
+  if (const lang::UnitScopeTables* us = inst.UnitScope(); us != nullptr) {
+    for (const auto& [k, v] : us->enum_constants) {
+      if (auto u = v.Resize(64u, v.IsSigned()).ToU64(); u.has_value()) {
+        env.insert_or_assign(k, static_cast<int64_t>(*u));
+      }
+    }
+    for (const auto& [k, cv] : us->params) {
+      if (const auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
+        if (auto u = lv->Resize(64u, lv->IsSigned()).ToU64(); u.has_value()) {
+          env.insert_or_assign(k, static_cast<int64_t>(*u));
+        }
+      }
+    }
+  } else {
+    for (const auto& [k, v] : elab.unit_enums) {
+      if (auto u = v.Resize(64u, v.IsSigned()).ToU64(); u.has_value()) {
+        env.insert_or_assign(k, static_cast<int64_t>(*u));
+      }
+    }
+  }
+  for (const auto& [k, v] : inst.EnumConstants()) {
     if (auto u = v.Resize(64u, v.IsSigned()).ToU64(); u.has_value()) {
       env.insert_or_assign(k, static_cast<int64_t>(*u));
     }
   }
-  for (const auto& [k, v] : inst.enum_constants) {
-    if (auto u = v.Resize(64u, v.IsSigned()).ToU64(); u.has_value()) {
-      env.insert_or_assign(k, static_cast<int64_t>(*u));
-    }
-  }
-  for (const auto& [k, cv] : inst.params) {
+  for (const auto& [k, cv] : inst.Params()) {
     if (const auto* lv = std::get_if<Logic4>(&cv); lv != nullptr) {
       if (auto u = lv->Resize(64u, lv->IsSigned()).ToU64(); u.has_value()) {
         env.insert_or_assign(k, static_cast<int64_t>(*u));
@@ -331,7 +346,7 @@ bool MaterializeGenerateNestedBinds(const lang::ElaboratedDesign& elab,
           // params in param_overrides.
           IntEnv param_subst = cur_env;
           if (const auto tit = inst_by_path.find(resolved_target); tit != inst_by_path.end()) {
-            for (const auto& [tp_name, _] : tit->second->params) {
+            for (const auto& [tp_name, _] : tit->second->Params()) {
               if (!cur_genvars.contains(tp_name)) {
                 param_subst.erase(tp_name);
               }
@@ -491,8 +506,8 @@ bool HoistCrossBranchDefparams(const lang::ElaboratedDesign& elab, lang::Compila
         continue;
       }
       bool already_matches = false;
-      if (const auto pit = tit->second->params.find(param_name); pit != tit->second->params.end()) {
-        if (const auto* cur_lv = std::get_if<Logic4>(&pit->second); cur_lv != nullptr) {
+      if (const lang::ConstValue* pv = tit->second->FindParam(param_name); pv != nullptr) {
+        if (const auto* cur_lv = std::get_if<Logic4>(pv); cur_lv != nullptr) {
           if (const auto cur_u = cur_lv->Resize(64u, cur_lv->IsSigned()).ToU64();
               cur_u.has_value() && *cur_u == *desired_u) {
             already_matches = true;

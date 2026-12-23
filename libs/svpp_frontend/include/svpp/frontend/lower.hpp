@@ -84,7 +84,9 @@ struct CompileOptions {
   /// Unconditional timescale override applied uniformly to all scopes (`-override_timescale`).
   std::optional<ir::TimescaleInfo> override_timescale;
   CompilationUnitMode cu_mode = CompilationUnitMode::kMfcu;  ///< `-mfcu` vs `-sfcu` mode.
-  /// Maximum preprocessor macro expansion depth/count guard.
+  /// Maximum preprocessor macro expansion nesting depth (0 inherits SDK default).
+  uint32_t max_macro_depth = lang::PreprocessOptions{}.max_macro_depth;
+  /// Maximum preprocessor macro expansion count guard.
   uint64_t max_macro_expansions = lang::PreprocessOptions{}.max_macro_expansions;
   /// Maximum preprocessed source buffer size in bytes.
   size_t max_expanded_bytes = lang::PreprocessOptions{}.max_expanded_bytes;

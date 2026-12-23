@@ -23,7 +23,9 @@ using Locations = std::set<std::array<uint32_t, 3>>;
 std::optional<lang::ConstValue> ClassValue(const lang::ClassDecl& cls,
                                            std::span<const lang::ClassParamArg> args,
                                            const std::string& name) {
+  auto body = std::make_shared<lang::CanonicalInstanceBody>();
   lang::ElaboratedInstance scope;
+  scope.canonical_body = body;
   const lang::ElaboratedInstance caller;
   auto bind = [&](const lang::ParamDecl& decl, const lang::Expr* actual) {
     if (decl.is_type_param)
@@ -35,7 +37,7 @@ std::optional<lang::ConstValue> ClassValue(const lang::ClassDecl& cls,
     if (!value)
       return;
     if (auto scalar = lang::ToConstValue(*value)) {
-      scope.params.insert_or_assign(decl.name, std::move(*scalar));
+      body->params.insert_or_assign(decl.name, std::move(*scalar));
     }
   };
   for (size_t i = 0; i < cls.params.size(); ++i) {
@@ -52,9 +54,8 @@ std::optional<lang::ConstValue> ClassValue(const lang::ClassDecl& cls,
   }
   for (const auto& param : cls.local_params)
     bind(param, nullptr);
-  const auto it = scope.params.find(name);
-  if (it != scope.params.end())
-    return it->second;
+  if (const auto* val = scope.FindParam(name); val != nullptr)
+    return *val;
   return std::nullopt;
 }
 

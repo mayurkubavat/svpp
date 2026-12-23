@@ -40,7 +40,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
     }
   }
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
-    for (const lang::SubprogramDecl* sub : scopes_[sidx].elab->subprograms) {
+    for (const lang::SubprogramDecl* sub : scopes_[sidx].elab->Subprograms()) {
       index_out_of_block(sub, sidx, {});
     }
   }
@@ -86,7 +86,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
         const std::string oob_key = cast->name + "::" + m.name;
         const lang::SubprogramDecl* matched_oob = nullptr;
         if (impl_scope.has_value()) {
-          for (const lang::SubprogramDecl* sub : scopes_[*impl_scope].elab->subprograms) {
+          for (const lang::SubprogramDecl* sub : scopes_[*impl_scope].elab->Subprograms()) {
             if (sub != nullptr && sub->name == oob_key) {
               matched_oob = sub;
               break;
@@ -230,7 +230,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       }
     }
     // Register local module functions/tasks (skipping out-of-block `Class::method`).
-    for (const lang::SubprogramDecl* sub : ctx.elab->subprograms) {
+    for (const lang::SubprogramDecl* sub : ctx.elab->Subprograms()) {
       if (sub->name.find("::") != std::string::npos) {
         continue;
       }
@@ -242,7 +242,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
           PendingSubprogram{.id = id, .scope_idx = sidx, .pkg_name = {}, .decl = sub});
     }
     // Register local module DPI-C imports (`import "DPI-C" ...`).
-    for (const lang::DpiImportDecl* dpi : ctx.elab->dpi_decls) {
+    for (const lang::DpiImportDecl* dpi : ctx.elab->DpiDecls()) {
       if (!dpi->is_export) {
         const std::string fpath = ctx.elab->full_path + "." + dpi->sv_name;
         const uint32_t id = RegisterDpiImportStub(fpath, sidx, *dpi);
@@ -270,7 +270,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
 
   // 4. Resolve `export "DPI-C"` declarations to their lowered SV subprogram IDs.
   for (ScopeContext& ctx : scopes_) {
-    for (const lang::DpiImportDecl* dpi : ctx.elab->dpi_decls) {
+    for (const lang::DpiImportDecl* dpi : ctx.elab->DpiDecls()) {
       if (dpi->is_export) {
         if (const auto fit = ctx.subprograms.find(dpi->sv_name); fit != ctx.subprograms.end()) {
           design_.dpi_exports.push_back(ir::SimDpiExport{

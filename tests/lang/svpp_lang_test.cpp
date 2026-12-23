@@ -90,8 +90,8 @@ endmodule
   const auto elab = Elaborate(*cu);
   ASSERT_TRUE(elab.has_value()) << elab.error().Format();
   ASSERT_EQ(elab->roots.size(), 1u);
-  ASSERT_EQ(elab->roots[0].signals.size(), 1u);
-  EXPECT_EQ(elab->roots[0].signals[0].type.width, 16u);
+  ASSERT_EQ(elab->roots[0].Signals().size(), 1u);
+  EXPECT_EQ(elab->roots[0].Signals()[0].type.width, 16u);
 }
 
 TEST(ParserTest, RejectsRandConstraintAndCovergroupAsUnsupported) {
@@ -260,8 +260,8 @@ endmodule
   const auto elab = Elaborate(*cu);
   ASSERT_TRUE(elab.has_value()) << elab.error().Format();
   ASSERT_EQ(elab->roots.size(), 1u);
-  ASSERT_EQ(elab->roots[0].covergroups.size(), 1u);
-  const CovergroupDecl* cg = elab->roots[0].covergroups[0];
+  ASSERT_EQ(elab->roots[0].Covergroups().size(), 1u);
+  const CovergroupDecl* cg = elab->roots[0].Covergroups()[0];
   EXPECT_EQ(cg->name, "cg_bus");
   EXPECT_TRUE(cg->event.has_value());
   ASSERT_EQ(cg->coverpoints.size(), 2u);
@@ -370,17 +370,17 @@ endmodule
   EXPECT_EQ(top.children.size(), 4u);
 
   // Verify generate-if parameter widths across unrolled children.
-  EXPECT_EQ(top.children[0].ports[0].type.width, 16u);
-  EXPECT_EQ(top.children[1].ports[0].type.width, 16u);
-  EXPECT_EQ(top.children[2].ports[0].type.width, 8u);
-  EXPECT_EQ(top.children[3].ports[0].type.width, 8u);
+  EXPECT_EQ(top.children[0].Ports()[0].type.width, 16u);
+  EXPECT_EQ(top.children[1].Ports()[0].type.width, 16u);
+  EXPECT_EQ(top.children[2].Ports()[0].type.width, 8u);
+  EXPECT_EQ(top.children[3].Ports()[0].type.width, 8u);
 
   // Verify `$clog2(4) == 2` and nested packed struct MSB-first bit offsets.
-  const auto* sel_sig = &top.signals[0];
+  const auto* sel_sig = &top.Signals()[0];
   EXPECT_EQ(sel_sig->name, "sel");
   EXPECT_EQ(sel_sig->type.width, 2u);
 
-  const auto* frm_sig = &top.signals[1];
+  const auto* frm_sig = &top.Signals()[1];
   EXPECT_EQ(frm_sig->name, "frm");
   EXPECT_EQ(frm_sig->type.width, 18u);
   ASSERT_EQ(frm_sig->type.struct_fields.size(), 2u);
@@ -481,10 +481,10 @@ endmodule
   EXPECT_EQ(elab->TotalInstances(), 2u);
   ASSERT_EQ(elab->roots[0].children.size(), 1u);
   const auto& child = elab->roots[0].children[0];
-  const auto it = child.params.find("INIT_FILE");
-  ASSERT_NE(it, child.params.end());
-  ASSERT_TRUE(std::holds_alternative<std::string>(it->second));
-  EXPECT_EQ(std::get<std::string>(it->second), "bank0.bin");
+  const auto* init_file = child.FindParam("INIT_FILE");
+  ASSERT_NE(init_file, nullptr);
+  ASSERT_TRUE(std::holds_alternative<std::string>(*init_file));
+  EXPECT_EQ(std::get<std::string>(*init_file), "bank0.bin");
 }
 
 TEST(DiagnosticsRecoveryTest, LexerAndPreprocessorMultiErrorAndMacroBacktrace) {

@@ -581,4 +581,107 @@ TEST(CoreFrontendHardeningTest, ConfigLibMapBlockCommentAdjacentToToken) {
   ASSERT_TRUE(compiled.design.has_value());
 }
 
+TEST(CoreFrontendHardeningTest, BitsOnMultiDimPackedAndStructArraysSimulation) {
+  const std::string out = RunAndCaptureStdout(R"(
+typedef struct packed {
+  logic [3:0]  tag;
+  logic [11:0] payload;
+} inner_t;
+
+typedef struct packed {
+  inner_t     lane;
+  logic [7:0] meta;
+} outer_t;
+
+module top;
+  logic [2:0][4:1][15:0] a3d;
+  outer_t [3:0]          parr;
+  outer_t [1:0][2:0]     parr2d;
+  outer_t                uarr [3:0];
+
+  localparam int W_A3D_0      = $bits(a3d[0]);
+  localparam int W_A3D_0_1    = $bits(a3d[0][1]);
+  localparam int W_A3D_0_1_2  = $bits(a3d[0][1][2]);
+  localparam int W_PARR_PAY   = $bits(parr[0].lane.payload);
+  localparam int W_PARR_SLICE = $bits(parr[2:1]);
+  localparam int W_PARR2D_TAG = $bits(parr2d[1][2].lane.tag);
+  localparam int W_UARR       = $bits(uarr);
+  localparam int W_UARR_PAY   = $bits(uarr[0].lane.payload);
+
+  logic [$bits(parr[0].lane.payload)-1:0] bus = 12'hA5C;
+  initial begin
+    $display("%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d,%h",
+             W_A3D_0, W_A3D_0_1, W_A3D_0_1_2, W_PARR_PAY, W_PARR_SLICE,
+             W_PARR2D_TAG, W_UARR, W_UARR_PAY, $bits(bus), bus);
+  end
+endmodule
+)");
+  EXPECT_EQ(out, "64,16,1,12,48,4,96,12,12,a5c\n");
+}
+
+TEST(CoreFrontendHardeningTest, MaxMacroDepthDefaultAndLimit) {
+  std::string src = "`define M128 77\n";
+  for (int i = 127; i >= 0; --i) {
+    src += "`define M" + std::to_string(i) + " `M" + std::to_string(i + 1) + "\n";
+  }
+  src += "module top; initial $display(\"v=%0d\", `M0); endmodule\n";
+
+  // Default max_macro_depth (512) compiles & runs a 128-deep macro chain cleanly.
+  EXPECT_EQ(RunAndCaptureStdout(src), "v=77\n");
+
+  // Explicitly capping max_macro_depth below 128 rejects cleanly.
+  frontend::CompileOptions tight;
+  tight.max_macro_depth = 32u;
+  auto res = frontend::CompileStringWithDiagnostics("tight_macro.sv", src, tight);
+  EXPECT_TRUE(res.diagnostics.HasErrors());
+}
+
+TEST(CoreFrontendHardeningTest, FlyweightUnitScopeNoPerInstanceParamDuplication) {
+  std::string src;
+  src.reserve(64u * 1024u);
+  for (int i = 0; i < 1000; ++i) {
+    src += "localparam int UP_" + std::to_string(i) + " = " + std::to_string(i + 1) + ";\n";
+  }
+  src += "typedef logic [7:0] u_byte_t;\n";
+  src += R"(
+module leaf #(parameter int K = UP_7) (output logic [7:0] q);
+  localparam int LOCAL_ONLY = UP_999 + K;
+  assign q = LOCAL_ONLY[7:0];
+endmodule
+module grp;
+  logic [7:0] q [0:7];
+  genvar i;
+  generate
+    for (i = 0; i < 8; i = i + 1) begin : g_l
+      leaf u_l(.q(q[i]));
+    end
+  endgenerate
+endmodule
+module top;
+  genvar j;
+  generate
+    for (j = 0; j < 64; j = j + 1) begin : g_g
+      grp u_g();
+    end
+  endgenerate
+  initial #1 $display("done=%0d", UP_999);
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("flyweight_sim.sv", src);
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  // Verify leaf scopes do NOT duplicate the 1,000 `$unit` params into `SimScope::localparams`.
+  size_t leaf_scopes = 0u;
+  for (const ir::SimScope& sc : compiled.design->scopes) {
+    if (sc.module_name == "leaf") {
+      ++leaf_scopes;
+      EXPECT_LE(sc.localparams.size(), 4u);
+    }
+  }
+  EXPECT_EQ(leaf_scopes, 512u);
+}
+
 }  // namespace

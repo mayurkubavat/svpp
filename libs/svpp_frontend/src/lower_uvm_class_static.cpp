@@ -90,9 +90,8 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
     }
     if (!found_cid.has_value() && sidx.has_value() && *sidx < scopes_.size() &&
         scopes_[*sidx].elab != nullptr) {
-      if (const auto stit = scopes_[*sidx].elab->typedefs.find(first_name);
-          stit != scopes_[*sidx].elab->typedefs.end()) {
-        (void)try_resolved_type(stit->second);
+      if (const auto* st = scopes_[*sidx].elab->FindTypedef(first_name); st != nullptr) {
+        (void)try_resolved_type(*st);
       }
     }
   }
@@ -366,10 +365,24 @@ std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocKeyDim(const lang::
     }
   }
   // Check `$unit` / elaborated scope typedefs (e.g. `typedef enum { ... } sev_e;`).
+  if (elab_.unit_scope != nullptr) {
+    if (const auto tit = elab_.unit_scope->typedefs.find(kname);
+        tit != elab_.unit_scope->typedefs.end()) {
+      const lang::ResolvedType& rt = tit->second;
+      ClassId kcid = ClassId::Invalid();
+      if (const auto cit = design_.class_by_name.find(rt.type_name);
+          cit != design_.class_by_name.end()) {
+        kcid = cit->second;
+      }
+      return AssocKeyInfo{.is_string = (rt.kind == lang::BaseTypeKind::kString),
+                          .key_class_id = kcid,
+                          .key_enum_id = RegisterEnumType(rt)};
+    }
+  }
   for (const ScopeContext& sc : scopes_) {
     if (sc.elab != nullptr) {
-      if (const auto tit = sc.elab->typedefs.find(kname); tit != sc.elab->typedefs.end()) {
-        const lang::ResolvedType& rt = tit->second;
+      if (const auto* rt_ptr = sc.elab->FindTypedef(kname); rt_ptr != nullptr) {
+        const lang::ResolvedType& rt = *rt_ptr;
         ClassId kcid = ClassId::Invalid();
         if (const auto cit = design_.class_by_name.find(rt.type_name);
             cit != design_.class_by_name.end()) {

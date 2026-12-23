@@ -271,7 +271,7 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerExpectStmt(const lang::IfS
 
   const ScopeContext& ctx = scopes_[*sidx];
   const lang::ConcurrentAssertDecl* ca = nullptr;
-  for (const lang::ConcurrentAssertDecl* cand : ctx.elab->concurrent_asserts) {
+  for (const lang::ConcurrentAssertDecl* cand : ctx.elab->ConcurrentAsserts()) {
     if (cand != nullptr && cand->label == key_lit->value) {
       ca = cand;
       break;
@@ -284,7 +284,7 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerExpectStmt(const lang::IfS
   }
 
   std::unordered_map<std::string, const lang::SvaNamedDecl*> named_decls;
-  for (const lang::SvaNamedDecl* nd : ctx.elab->sva_decls) {
+  for (const lang::SvaNamedDecl* nd : ctx.elab->SvaDecls()) {
     named_decls.insert_or_assign(nd->name, nd);
   }
 
@@ -375,8 +375,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerExpectStmt(const lang::IfS
   if (dis_expr == nullptr && inferred_disable != nullptr) {
     dis_expr = inferred_disable.get();
   }
-  if (dis_expr == nullptr && ctx.elab->default_disable_iff != nullptr) {
-    dis_expr = ctx.elab->default_disable_iff->cond.get();
+  if (dis_expr == nullptr && ctx.elab->DefaultDisableIff() != nullptr) {
+    dis_expr = ctx.elab->DefaultDisableIff()->cond.get();
   }
   if (dis_expr != nullptr) {
     auto dis_ir = LowerExpr(*dis_expr, sidx, &exp_fb, nullptr, pkg_ctx);

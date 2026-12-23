@@ -182,7 +182,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
   LocalFrameBuilder var_init_fb;
   var_init_fb.assignment_forbidden = true;
   var_init_fb.slots = &var_init_locals;
-  for (const lang::ElaboratedSignal& esig : elab.signals) {
+  for (const lang::ElaboratedSignal& esig : elab.Signals()) {
     if (esig.init_expr == nullptr) {
       continue;
     }
@@ -322,19 +322,19 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
         continue;
       }
       if (nc.is_wildcard) {
-        for (const lang::ElaboratedSignal& p : celab.ports) {
+        for (const lang::ElaboratedSignal& p : celab.Ports()) {
           if (!pmap.contains(p.name)) {
             pmap.emplace(p.name, nullptr);
           }
         }
       } else if (!nc.port_name.empty()) {
         pmap.insert_or_assign(nc.port_name, nc.expr.get());
-      } else if (i < celab.ports.size()) {
-        pmap.insert_or_assign(celab.ports[i].name, nc.expr.get());
+      } else if (i < celab.Ports().size()) {
+        pmap.insert_or_assign(celab.Ports()[i].name, nc.expr.get());
       }
     }
 
-    for (const lang::ElaboratedSignal& port : celab.ports) {
+    for (const lang::ElaboratedSignal& port : celab.Ports()) {
       if (port.port_dir == lang::PortDir::kInout || port.port_dir == lang::PortDir::kRef ||
           scopes_[child_sidx].ref_ports.contains(port.name)) {
         continue;  // Already aliased directly to parent physical nets or variables!
@@ -393,10 +393,12 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
   }
 
   // 3. Lower continuous `assign` declarations.
-  for (size_t ai = 0; ai < elab.assigns.size(); ++ai) {
-    const lang::ContinuousAssignDecl* ca = elab.assigns[ai];
+  const auto& assigns = elab.Assigns();
+  const auto& assign_gen_ctxs = elab.AssignGenCtxs();
+  for (size_t ai = 0; ai < assigns.size(); ++ai) {
+    const lang::ContinuousAssignDecl* ca = assigns[ai];
     const lang::GenerateContext* gctx =
-        ai < elab.assign_gen_ctxs.size() ? elab.assign_gen_ctxs[ai].get() : nullptr;
+        ai < assign_gen_ctxs.size() ? assign_gen_ctxs[ai].get() : nullptr;
     const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
     if (auto st = LowerContinuousAssign(sidx, *ca); !st.has_value()) {
       if (!Recovering()) {
@@ -407,10 +409,12 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
   }
 
   // 4. Lower gate, switch & pull primitives (`bufif1`, `and`, `nmos`, `tran`, `pullup`, ...).
-  for (size_t gi = 0; gi < elab.gates.size(); ++gi) {
-    const lang::GateInstDecl* gate = elab.gates[gi];
+  const auto& gates = elab.Gates();
+  const auto& gate_gen_ctxs = elab.GateGenCtxs();
+  for (size_t gi = 0; gi < gates.size(); ++gi) {
+    const lang::GateInstDecl* gate = gates[gi];
     const lang::GenerateContext* gctx =
-        gi < elab.gate_gen_ctxs.size() ? elab.gate_gen_ctxs[gi].get() : nullptr;
+        gi < gate_gen_ctxs.size() ? gate_gen_ctxs[gi].get() : nullptr;
     const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
     if (auto st = LowerGateInst(sidx, *gate); !st.has_value()) {
       if (!Recovering()) {
@@ -429,10 +433,12 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
   }
 
   // 5. Lower procedural processes (`initial`, `final`, `always`, `always_ff`, `always_comb`).
-  for (size_t pi = 0; pi < elab.processes.size(); ++pi) {
-    const lang::ProcessDecl* p = elab.processes[pi];
+  const auto& processes = elab.Processes();
+  const auto& process_gen_ctxs = elab.ProcessGenCtxs();
+  for (size_t pi = 0; pi < processes.size(); ++pi) {
+    const lang::ProcessDecl* p = processes[pi];
     const lang::GenerateContext* gctx =
-        pi < elab.process_gen_ctxs.size() ? elab.process_gen_ctxs[pi].get() : nullptr;
+        pi < process_gen_ctxs.size() ? process_gen_ctxs[pi].get() : nullptr;
     const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
     ir::SimProcess proc;
     proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));

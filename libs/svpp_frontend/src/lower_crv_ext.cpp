@@ -208,17 +208,15 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerLocalScopeConstraintExpr(
         resolved = true;
       }
       if (!resolved && scopes_[*sidx].elab != nullptr) {
-        if (const auto pit = scopes_[*sidx].elab->params.find(id->name);
-            pit != scopes_[*sidx].elab->params.end()) {
-          if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+        if (const auto* pv = scopes_[*sidx].elab->FindParam(id->name); pv != nullptr) {
+          if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
             return std::make_shared<ir::ConstraintExpr>(
                 ir::ConstraintExpr{.node = ir::CConstExpr{.value = *lv}, .loc = expr.loc});
           }
         }
-        if (const auto eit = scopes_[*sidx].elab->enum_constants.find(id->name);
-            eit != scopes_[*sidx].elab->enum_constants.end()) {
+        if (const auto* ev = scopes_[*sidx].elab->FindEnumConstant(id->name); ev != nullptr) {
           return std::make_shared<ir::ConstraintExpr>(
-              ir::ConstraintExpr{.node = ir::CConstExpr{.value = eit->second}, .loc = expr.loc});
+              ir::ConstraintExpr{.node = ir::CConstExpr{.value = *ev}, .loc = expr.loc});
         }
       }
     }

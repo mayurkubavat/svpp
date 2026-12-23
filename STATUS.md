@@ -4,6 +4,12 @@
 
 ## Current Milestone
 
+**Flyweight Elaboration Migration, `--max-macro-depth`, & `$bits(...)` Multi-Dim/Struct Array Support (`libs/svpp_{frontend,query}/`, `apps/svpp/`, `tests/`):**
+
+- **Zero-copy Flyweight `ElaboratedInstance` & `$unit` delta-scoping (`libs/svpp_frontend/src/`):** Migrated all 35 frontend/test callers to the `svlang/sdk` Flyweight accessors (`Ports()`, `Signals()`, `Params()`, `UnitScope()`, `FindParam()`, `FindTypedef()`, `FindEnumConstant()`, etc.), eliminating per-instance `$unit` parameter duplication in `ir::SimScope::localparams` (`lower_scope.cpp`), deduplicating `-mfcu`/`-sfcu` `$unit` validation in `BindNettypeResolutionFunctions` (`lower_rnm.cpp`) and `CheckEnumDeclarations` (`lower_enum_check.cpp`), and fixing `FillInstanceIntEnv` precedence (`elab_bind_gen_materialize.cpp`).
+- **Preprocessor `--max-macro-depth <N>` CLI flag (`apps/svpp/cli_{args,format,kdb,build_stages}.cpp`, `libs/svpp_frontend/`, `libs/svpp_query/`):** Inherited `svlang/sdk`'s raised `512` default `max_macro_depth`, exposed `--max-macro-depth <N>` / `-max-macro-depth <N>` (rejecting `0`) across direct simulation, separate compile, KDB, and `SourceOutlineOptions`, and refreshed `docs/api/{README,cli-v1,cpp-sdk-v1,mcp-tools-v1,schemas-v1}.md`.
+- **Verification:** Added 3 end-to-end regressions in `tests/core_frontend_hardening_test.cpp` (`BitsOnMultiDimPackedAndStructArraysSimulation`, `MaxMacroDepthDefaultAndLimit`, `FlyweightUnitScopeNoPerInstanceParamDuplication`) + CLI `--max-macro-depth` smoke checks; verified ASan+UBSan (`CoreFrontendHardeningTest` `21/21` + `svpp_lang_test` `14/14`), full Release CTest **1045/1045 PASS**, `scripts/check_docs.py --strict` **8/8 PASS**, `scripts/verify_api_freeze.py` **5/5 PASS**, and `clang-format --dry-run --Werror` clean.
+
 **Multi-Top Elaboration, 2-Step/3-Step Build Stages, Binary IR Snapshot Cache & DPI Auto-Build (`libs/svpp_{frontend,sim}/`, `apps/svpp/`, `tests/`):**
 
 - **Explicit multi-top elaboration (`svlang/sdk`, `libs/svpp_frontend/`, `libs/svpp_sim/src/kernel_gls_sdf_annotate.cpp`, `apps/svpp/`):** Added `CompileOptions::top_modules`, `ElaborateSnapshotOptions::top_modules`, and `ElaboratedSnapshot::top_modules` supporting repeated `-top`/`--top`/`--top-module`, multi-top filelists (`-f`/`-F`), multi-top positional `sv++ elaborate <top1> <top2> ...`, `<lib>.<module>` top qualification, per-top `-G <top>.<param>=<val>` overrides, and multi-root handling across config/celldefine, enum checks, timescale, cross-branch `defparam`, and SDF annotation.

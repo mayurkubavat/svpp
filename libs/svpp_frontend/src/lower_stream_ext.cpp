@@ -54,8 +54,10 @@ Result<uint32_t> Lowerer::StreamSliceSize(const lang::StreamExpr& stream,
         walk = design_.classes[walk.Index()].base_class;
       }
     }
-    if (sidx && scopes_[*sidx].elab->typedefs.contains(name->name)) {
-      return scopes_[*sidx].elab->typedefs.at(name->name).width;
+    if (sidx) {
+      if (const auto* td = scopes_[*sidx].elab->FindTypedef(name->name); td != nullptr) {
+        return td->width;
+      }
     }
   }
   const auto value = EvalStaticI64(size, sidx.value_or(0));
@@ -433,10 +435,9 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBitsCall(const lang::CallE
       }
     }
     if (sidx.has_value()) {
-      if (const auto tit = scopes_[*sidx].elab->typedefs.find(id->name);
-          tit != scopes_[*sidx].elab->typedefs.end()) {
+      if (const auto* td = scopes_[*sidx].elab->FindTypedef(id->name); td != nullptr) {
         return std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = ir::ConstExpr{.value = Logic4::FromU64(32u, tit->second.width, true)},
+            .node = ir::ConstExpr{.value = Logic4::FromU64(32u, td->width, true)},
             .loc = loc,
         });
       }

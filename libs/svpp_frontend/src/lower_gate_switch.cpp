@@ -134,14 +134,13 @@ namespace {
     return sign * (*num);
   }
   if (elab != nullptr && toks[pos].kind == lang::TokenKind::kIdent) {
-    if (const auto pit = elab->params.find(toks[pos].text); pit != elab->params.end()) {
-      if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+    if (const auto* pv = elab->FindParam(toks[pos].text); pv != nullptr) {
+      if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
         if (const auto uv = lv->ToU64(); uv.has_value()) {
           ++pos;
           return sign * static_cast<double>(*uv);
         }
-      } else if (const auto* dv = std::get_if<double>(&pit->second);
-                 dv != nullptr && std::isfinite(*dv)) {
+      } else if (const auto* dv = std::get_if<double>(pv); dv != nullptr && std::isfinite(*dv)) {
         ++pos;
         return sign * (*dv);
       }
@@ -610,7 +609,7 @@ Status Lowerer::LowerSwitchOrPullInst(size_t sidx, const lang::GateInstDecl& gat
 Status Lowerer::LowerScopeAliases(size_t sidx) {
   const ScopeContext& ctx = scopes_[sidx];
   const lang::ElaboratedInstance& elab = *ctx.elab;
-  for (const lang::AliasDecl* al : elab.aliases) {
+  for (const lang::AliasDecl* al : elab.Aliases()) {
     if (al == nullptr || al->nets.size() < 2u) {
       continue;
     }

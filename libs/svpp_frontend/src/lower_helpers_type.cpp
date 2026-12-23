@@ -82,10 +82,9 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       }
       if (!scoped_cid.has_value() && sidx.has_value() && *sidx < scopes_.size() &&
           scopes_[*sidx].elab != nullptr) {
-        if (const auto stit = scopes_[*sidx].elab->typedefs.find(dt.package_name);
-            stit != scopes_[*sidx].elab->typedefs.end() &&
-            stit->second.kind == lang::BaseTypeKind::kNamed && !stit->second.type_name.empty()) {
-          scoped_cid = LookupClassByName(stit->second.type_name, sidx);
+        if (const auto* st = scopes_[*sidx].elab->FindTypedef(dt.package_name);
+            st != nullptr && st->kind == lang::BaseTypeKind::kNamed && !st->type_name.empty()) {
+          scoped_cid = LookupClassByName(st->type_name, sidx);
         }
       }
       if (scoped_cid.has_value()) {
@@ -138,28 +137,33 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       }
     }
     if (sidx.has_value()) {
-      if (const auto tit = scopes_[*sidx].elab->typedefs.find(dt.type_name);
-          tit != scopes_[*sidx].elab->typedefs.end()) {
-        return tit->second;
+      if (const auto* td = scopes_[*sidx].elab->FindTypedef(dt.type_name); td != nullptr) {
+        return *td;
       }
     } else {
       if (current_class_.IsValid() && current_class_.Index() < class_owner_inst_by_id_.size()) {
         if (const lang::ElaboratedInstance* owner = class_owner_inst_by_id_[current_class_.Index()];
             owner != nullptr) {
-          if (const auto tit = owner->typedefs.find(dt.type_name); tit != owner->typedefs.end()) {
-            return tit->second;
+          if (const auto* td = owner->FindTypedef(dt.type_name); td != nullptr) {
+            return *td;
           }
         }
       }
-      for (const ScopeContext& sc : scopes_) {
-        if (const auto tit = sc.elab->typedefs.find(dt.type_name); tit != sc.elab->typedefs.end()) {
+      if (elab_.unit_scope != nullptr) {
+        if (const auto tit = elab_.unit_scope->typedefs.find(dt.type_name);
+            tit != elab_.unit_scope->typedefs.end()) {
           return tit->second;
+        }
+      }
+      for (const ScopeContext& sc : scopes_) {
+        if (const auto* td = sc.elab->FindTypedef(dt.type_name); td != nullptr) {
+          return *td;
         }
       }
       if (scopes_.empty()) {
         for (const lang::ElaboratedInstance& root : elab_.roots) {
-          if (const auto tit = root.typedefs.find(dt.type_name); tit != root.typedefs.end()) {
-            return tit->second;
+          if (const auto* td = root.FindTypedef(dt.type_name); td != nullptr) {
+            return *td;
           }
         }
       }
@@ -428,14 +432,13 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const 
         current_class_.Index() < class_owner_inst_by_id_.size()) {
       if (const lang::ElaboratedInstance* owner = class_owner_inst_by_id_[current_class_.Index()];
           owner != nullptr) {
-        if (const auto pit = owner->params.find(id->name); pit != owner->params.end()) {
-          if (const auto* lv = std::get_if<Logic4>(&pit->second)) {
+        if (const auto* pv = owner->FindParam(id->name); pv != nullptr) {
+          if (const auto* lv = std::get_if<Logic4>(pv)) {
             return *lv;
           }
         }
-        if (const auto eit = owner->enum_constants.find(id->name);
-            eit != owner->enum_constants.end()) {
-          return eit->second;
+        if (const auto* ev = owner->FindEnumConstant(id->name); ev != nullptr) {
+          return *ev;
         }
       }
     }
@@ -483,9 +486,8 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const 
         return *lv;
       }
     }
-    const auto& enums = scopes_[sidx].elab->enum_constants;
-    if (const auto eit = enums.find(id->name); eit != enums.end()) {
-      return eit->second;
+    if (const auto* ev = scopes_[sidx].elab->FindEnumConstant(id->name); ev != nullptr) {
+      return *ev;
     }
   }
   if (const auto* u = std::get_if<lang::UnaryExpr>(&e.node);

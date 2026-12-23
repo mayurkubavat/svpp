@@ -82,6 +82,9 @@ CompileResult RunCompilePipeline(
 
   lang::PreprocessOptions pp_opts;
   pp_opts.initial_defines = options.defines;
+  if (options.max_macro_depth > 0u) {
+    pp_opts.max_macro_depth = options.max_macro_depth;
+  }
   pp_opts.max_macro_expansions = options.max_macro_expansions;
   pp_opts.max_expanded_bytes = options.max_expanded_bytes;
   pp_opts.vcs_compat_ops = options.vcs_compat_ops;

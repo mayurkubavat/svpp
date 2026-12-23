@@ -81,8 +81,22 @@ Status CheckTypedefs(std::span<const lang::ModuleItem> items,
 }  // namespace
 
 Status Lowerer::CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_items) const {
-  for (const lang::ElaboratedInstance& root : elab_.roots) {
-    SVPP_RETURN_IF_ERROR(CheckTypedefs(unit_items, root.typedefs));
+  std::unordered_set<const lang::UnitScopeTables*> checked_units;
+  if (elab_.unit_scope != nullptr && checked_units.insert(elab_.unit_scope.get()).second) {
+    SVPP_RETURN_IF_ERROR(CheckTypedefs(unit_items, elab_.unit_scope->typedefs));
+  }
+  for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
+    const lang::ElaboratedInstance* inst = scopes_[sidx].elab;
+    if (inst == nullptr) {
+      continue;
+    }
+    if (const lang::UnitScopeTables* us = inst->UnitScope(); us != nullptr) {
+      if (checked_units.insert(us).second) {
+        SVPP_RETURN_IF_ERROR(CheckTypedefs(unit_items, us->typedefs));
+      }
+    } else if (elab_.unit_scope == nullptr) {
+      SVPP_RETURN_IF_ERROR(CheckTypedefs(unit_items, inst->Typedefs()));
+    }
   }
   for (const auto& [name, pkg] : elab_.packages) {
     if (const auto types = elab_.package_typedefs.find(name);
@@ -95,19 +109,20 @@ Status Lowerer::CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_ite
     if (!scope.decl) {
       continue;
     }
-    SVPP_RETURN_IF_ERROR(CheckTypedefs(scope.decl->items, scope.typedefs));
+    SVPP_RETURN_IF_ERROR(CheckTypedefs(scope.decl->items, scope.Typedefs()));
+    const auto& scope_signals = scope.Signals();
     for (const auto& item : scope.decl->items) {
       const auto* decl = std::get_if<lang::VarDecl>(&item.node);
       if (!decl || decl->type.kind != lang::BaseTypeKind::kEnum) {
         continue;
       }
       if (const auto it =
-              std::ranges::find(scope.signals, decl->name, &lang::ElaboratedSignal::name);
-          it != scope.signals.end()) {
+              std::ranges::find(scope_signals, decl->name, &lang::ElaboratedSignal::name);
+          it != scope_signals.end()) {
         SVPP_RETURN_IF_ERROR(CheckEnumType(decl->type, it->type));
       }
     }
-    for (const auto& sig : scope.signals) {
+    for (const auto& sig : scope_signals) {
       if (!sig.init_expr || sig.type.enum_members.empty() || !sig.unpacked_dims.empty()) {
         continue;
       }
@@ -195,7 +210,7 @@ Status Lowerer::CheckEnumAssignment(const ir::IrLvalue& lhs, const lang::Expr& r
   }
   if (const auto* id = std::get_if<lang::IdentExpr>(&rhs.node);
       sidx && id && id->package_scope.empty() && id->scope_chain.empty() &&
-      scopes_[*sidx].elab->enum_constants.contains(id->name)) {
+      scopes_[*sidx].elab->FindEnumConstant(id->name) != nullptr) {
     const auto& members = design_.enums[*lhs.enum_id].members;
     return std::ranges::any_of(members, [&](const auto& m) { return m.first == id->name; })
                ? OkStatus()
@@ -223,10 +238,9 @@ Status Lowerer::CheckEnumAssignment(const ir::IrLvalue& lhs, const lang::Expr& r
     }
     if (sidx && cast->package_scope.empty() && cast->scope_chain.empty() &&
         !block_typedefs_.contains(cast->target_type)) {
-      const auto& types = scopes_[*sidx].elab->typedefs;
-      if (const auto it = types.find(cast->target_type); it != types.end()) {
+      if (const auto* td = scopes_[*sidx].elab->FindTypedef(cast->target_type); td != nullptr) {
         const auto& expected = design_.enums[*lhs.enum_id];
-        if (!std::ranges::equal(it->second.enum_members, expected.members,
+        if (!std::ranges::equal(td->enum_members, expected.members,
                                 [](const auto& a, const auto& b) { return a.first == b.first; })) {
           return invalid();
         }

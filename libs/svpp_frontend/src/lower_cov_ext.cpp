@@ -91,14 +91,13 @@ std::optional<int64_t> EvalWithItemExpr(const lang::Expr& expr, int64_t item_val
       return item_val;
     }
     if (elab != nullptr) {
-      if (const auto pit = elab->params.find(id->name); pit != elab->params.end()) {
-        if (const auto* lv = std::get_if<Logic4>(&pit->second); lv != nullptr) {
+      if (const auto* pv = elab->FindParam(id->name); pv != nullptr) {
+        if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
           return static_cast<int64_t>(lv->Resize(64, lv->IsSigned()).ToU64().value_or(0));
         }
       }
-      if (const auto eit = elab->enum_constants.find(id->name); eit != elab->enum_constants.end()) {
-        return static_cast<int64_t>(
-            eit->second.Resize(64, eit->second.IsSigned()).ToU64().value_or(0));
+      if (const auto* ev = elab->FindEnumConstant(id->name); ev != nullptr) {
+        return static_cast<int64_t>(ev->Resize(64, ev->IsSigned()).ToU64().value_or(0));
       }
     }
     return std::nullopt;

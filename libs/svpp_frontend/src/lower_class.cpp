@@ -15,7 +15,7 @@
 namespace svpp::frontend::detail {
 
 void Lowerer::CollectClassesFromInstance(const lang::ElaboratedInstance& inst) {
-  for (const lang::ClassDecl* cls : inst.classes) {
+  for (const lang::ClassDecl* cls : inst.Classes()) {
     class_decls_.push_back(CollectedClass{.decl = cls, .owner_inst = &inst, .pkg_name = {}});
   }
   for (const lang::ElaboratedInstance& child : inst.children) {
@@ -208,9 +208,9 @@ void Lowerer::RegisterAllClassDefinitions() {
         lang::ResolvedType frt = ResolveAstTypeQuick(f.type, std::nullopt);
         if (frt.struct_fields.empty() && f.type.kind == lang::BaseTypeKind::kNamed &&
             ci < class_owner_inst_by_id_.size() && class_owner_inst_by_id_[ci] != nullptr) {
-          if (const auto tit = class_owner_inst_by_id_[ci]->typedefs.find(f.type.type_name);
-              tit != class_owner_inst_by_id_[ci]->typedefs.end()) {
-            frt = tit->second;
+          if (const auto* td = class_owner_inst_by_id_[ci]->FindTypedef(f.type.type_name);
+              td != nullptr) {
+            frt = *td;
           }
         }
         if ((frt.struct_fields.empty() || !frt.is_tagged_union) &&

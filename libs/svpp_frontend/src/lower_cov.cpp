@@ -14,7 +14,7 @@
 namespace svpp::frontend::detail {
 
 void Lowerer::CollectCovergroupsFromInstance(const lang::ElaboratedInstance& inst) {
-  for (const lang::CovergroupDecl* cg : inst.covergroups) {
+  for (const lang::CovergroupDecl* cg : inst.Covergroups()) {
     RegisterCovergroupEntry(cg, &inst, ClassId::Invalid());
   }
   for (const lang::ElaboratedInstance& ch : inst.children) {

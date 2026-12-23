@@ -370,9 +370,8 @@ Result<ir::IrExprPtr> Lowerer::LowerStringLiteralExpr(const lang::StringLiteralE
   if (val.starts_with("__svpp_type__:")) {
     const std::string tname = val.substr(14u);
     if (sidx.has_value()) {
-      if (const auto tit = scopes_[*sidx].elab->typedefs.find(tname);
-          tit != scopes_[*sidx].elab->typedefs.end()) {
-        const lang::ResolvedType& rt = tit->second;
+      if (const auto* td = scopes_[*sidx].elab->FindTypedef(tname); td != nullptr) {
+        const lang::ResolvedType& rt = *td;
         std::string canon;
         switch (rt.kind) {
           case lang::BaseTypeKind::kLogic:

@@ -16,7 +16,7 @@ namespace svpp::frontend::detail {
 
 void Lowerer::CollectOutOfBlockConstraints(const lang::ElaboratedInstance& inst,
                                            std::vector<const lang::ConstraintDecl*>& out) const {
-  for (const lang::ConstraintDecl* c : inst.out_of_block_constraints) {
+  for (const lang::ConstraintDecl* c : inst.OutOfBlockConstraints()) {
     out.push_back(c);
   }
   for (const lang::ElaboratedInstance& ch : inst.children) {

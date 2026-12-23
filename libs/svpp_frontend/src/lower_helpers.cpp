@@ -176,11 +176,19 @@ std::vector<std::string> Lowerer::SuggestIdentifier(std::string_view needle,
       cands.push_back(k);
     }
     if (sc.elab != nullptr) {
-      for (const auto& [k, _] : sc.elab->params) {
+      for (const auto& [k, _] : sc.elab->Params()) {
         cands.push_back(k);
       }
-      for (const auto& [k, _] : sc.elab->enum_constants) {
+      for (const auto& [k, _] : sc.elab->EnumConstants()) {
         cands.push_back(k);
+      }
+      if (const lang::UnitScopeTables* us = sc.elab->UnitScope(); us != nullptr) {
+        for (const auto& [k, _] : us->params) {
+          cands.push_back(k);
+        }
+        for (const auto& [k, _] : us->enum_constants) {
+          cands.push_back(k);
+        }
       }
     }
   }
@@ -367,10 +375,7 @@ const lang::ConstValue* Lowerer::LookupScopeParam(size_t sidx, const std::string
     }
   }
   if (sidx < scopes_.size()) {
-    const auto& params = scopes_[sidx].elab->params;
-    if (const auto pit = params.find(name); pit != params.end()) {
-      return &pit->second;
-    }
+    return scopes_[sidx].elab->FindParam(name);
   }
   return nullptr;
 }
@@ -414,8 +419,8 @@ void Lowerer::AllocateImplicitNets(size_t index, const lang::ElaboratedInstance&
     const auto& name = id->name;
     if (name.empty() || name.front() == '$' || LookupScopeSignal(index, name) ||
         LookupScopeArray(index, name) || LookupScopeParam(index, name) ||
-        scope.inout_aliases.contains(name) || inst.array_params.contains(name) ||
-        inst.aggregate_params.contains(name) || inst.enum_constants.contains(name) ||
+        scope.inout_aliases.contains(name) || inst.FindArrayParam(name) != nullptr ||
+        inst.FindAggregateParam(name) != nullptr || inst.FindEnumConstant(name) != nullptr ||
         elab_.unit_enums.contains(name) || child_names.contains(name) ||
         TryLowerPackageConstIdent(*id, index, {}, expr->loc))
       return;
@@ -438,10 +443,12 @@ void Lowerer::AllocateImplicitNets(size_t index, const lang::ElaboratedInstance&
     net.loc = expr->loc;
     AllocateSignalOrArray(index, net, false);
   };
-  for (size_t i = 0; i < inst.assigns.size(); ++i) {
-    const ScopedGenCtx guard(
-        active_gen_ctx_, i < inst.assign_gen_ctxs.size() ? inst.assign_gen_ctxs[i].get() : nullptr);
-    collect(collect, inst.assigns[i]->lhs.get());
+  const auto& assigns = inst.Assigns();
+  const auto& assign_gen_ctxs = inst.AssignGenCtxs();
+  for (size_t i = 0; i < assigns.size(); ++i) {
+    const ScopedGenCtx guard(active_gen_ctx_,
+                             i < assign_gen_ctxs.size() ? assign_gen_ctxs[i].get() : nullptr);
+    collect(collect, assigns[i]->lhs.get());
   }
   for (const auto& child : inst.children) {
     if (child.inst_ast == nullptr)
@@ -452,13 +459,15 @@ void Lowerer::AllocateImplicitNets(size_t index, const lang::ElaboratedInstance&
         collect(collect, conn.expr.get());
     }
   }
-  for (size_t i = 0; i < inst.gates.size(); ++i) {
+  const auto& gates = inst.Gates();
+  const auto& gate_gen_ctxs = inst.GateGenCtxs();
+  for (size_t i = 0; i < gates.size(); ++i) {
     const ScopedGenCtx guard(active_gen_ctx_,
-                             i < inst.gate_gen_ctxs.size() ? inst.gate_gen_ctxs[i].get() : nullptr);
-    for (const auto& term : inst.gates[i]->terminals)
+                             i < gate_gen_ctxs.size() ? gate_gen_ctxs[i].get() : nullptr);
+    for (const auto& term : gates[i]->terminals)
       collect(collect, term.get());
   }
-  for (const auto* alias : inst.aliases) {
+  for (const auto* alias : inst.Aliases()) {
     for (const auto& net : alias->nets)
       collect(collect, net.get());
   }

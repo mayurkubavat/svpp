@@ -459,6 +459,23 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
     return true;
   }
   std::string_view budget_val;
+  if (MatchBudgetFlag(argc, argv, i, "--max-macro-depth", "-max-macro-depth", budget_val,
+                      err_out)) {
+    if (err_out.has_value()) {
+      auto parsed = ParseCliU32("--max-macro-depth", budget_val);
+      if (!parsed.has_value()) {
+        err_out = std::unexpected(std::move(parsed).error());
+      } else if (*parsed == 0u) {
+        err_out = std::unexpected(svpp::Error::Make(
+            svpp::ErrorCode::kInvalidOption,
+            fmt::format("value '{}' out of range for '--max-macro-depth' (expected >= 1)",
+                        budget_val)));
+      } else {
+        in.comp_opts.max_macro_depth = *parsed;
+      }
+    }
+    return true;
+  }
   if (MatchBudgetFlag(argc, argv, i, "--max-macro-expansions", "-max-macro-expansions", budget_val,
                       err_out)) {
     if (err_out.has_value()) {

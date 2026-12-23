@@ -136,16 +136,16 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
           ir::IrExpr{.node = ir::ArrayReadExpr{.array = arit->second, .indices = {}}, .loc = loc});
     }
     if (rb.gen_tail.empty() && tctx.elab != nullptr) {
-      if (const auto pit = tctx.elab->params.find(node.member); pit != tctx.elab->params.end()) {
-        if (const auto* lv = std::get_if<Logic4>(&pit->second)) {
+      if (const auto* pv = tctx.elab->FindParam(node.member); pv != nullptr) {
+        if (const auto* lv = std::get_if<Logic4>(pv)) {
           return std::make_unique<ir::IrExpr>(
               ir::IrExpr{.node = ir::ConstExpr{.value = *lv}, .loc = loc});
         }
-        if (const auto* sv = std::get_if<std::string>(&pit->second)) {
+        if (const auto* sv = std::get_if<std::string>(pv)) {
           return std::make_unique<ir::IrExpr>(
               ir::IrExpr{.node = ir::StringConstExpr{.value = *sv}, .loc = loc});
         }
-        if (const auto* rv = std::get_if<double>(&pit->second)) {
+        if (const auto* rv = std::get_if<double>(pv)) {
           return std::make_unique<ir::IrExpr>(ir::IrExpr{
               .node =
                   ir::ConstExpr{.value = Logic4::FromU64(64u, std::bit_cast<uint64_t>(*rv), false),

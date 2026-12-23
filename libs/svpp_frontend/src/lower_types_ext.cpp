@@ -277,8 +277,13 @@ Result<ir::IrExprPtr> Lowerer::LowerTaggedExpr(const lang::TaggedExpr& te,
       return static_cast<const lang::ResolvedType*>(nullptr);
     };
     tu = search_map(block_typedefs_);
-    if (tu == nullptr && sidx.has_value()) {
-      tu = search_map(scopes_[*sidx].elab->typedefs);
+    if (tu == nullptr && sidx.has_value() && scopes_[*sidx].elab != nullptr) {
+      tu = search_map(scopes_[*sidx].elab->Typedefs());
+      if (tu == nullptr) {
+        if (const lang::UnitScopeTables* us = scopes_[*sidx].elab->UnitScope(); us != nullptr) {
+          tu = search_map(us->typedefs);
+        }
+      }
     }
   }
   if (tu == nullptr) {

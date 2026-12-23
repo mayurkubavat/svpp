@@ -471,10 +471,10 @@ Result<std::optional<uint32_t>> Lowerer::LowerSequenceEvent(const lang::Expr& ex
     return std::nullopt;
   }
   const ScopeContext& ctx = scopes_[seq_sidx];
-  if (ctx.elab->sva_decls.empty()) {
+  const auto& decls = ctx.elab->SvaDecls();
+  if (decls.empty()) {
     return std::nullopt;
   }
-  const auto& decls = ctx.elab->sva_decls;
   const auto it = std::ranges::find_if(
       decls, [&](const auto* decl) { return decl->is_sequence && decl->name == seq_name; });
   if (it == decls.end()) {
@@ -531,12 +531,14 @@ Result<std::optional<uint32_t>> Lowerer::LowerSequenceEvent(const lang::Expr& ex
 Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
   const ScopeContext& ctx = scopes_[sidx];
   std::unordered_map<std::string, const lang::SvaNamedDecl*> named_decls;
-  for (const lang::SvaNamedDecl* nd : ctx.elab->sva_decls) {
+  for (const lang::SvaNamedDecl* nd : ctx.elab->SvaDecls()) {
     named_decls.insert_or_assign(nd->name, nd);
   }
 
-  for (size_t cai = 0; cai < ctx.elab->concurrent_asserts.size(); ++cai) {
-    const lang::ConcurrentAssertDecl* ca = ctx.elab->concurrent_asserts[cai];
+  const auto& concurrent_asserts = ctx.elab->ConcurrentAsserts();
+  const auto& concurrent_assert_gen_ctxs = ctx.elab->ConcurrentAssertGenCtxs();
+  for (size_t cai = 0; cai < concurrent_asserts.size(); ++cai) {
+    const lang::ConcurrentAssertDecl* ca = concurrent_asserts[cai];
     if (ca->kind == lang::ConcurrentAssertDecl::Kind::kRestrict) {
       // IEEE 1800-2023 §16.14.4: `restrict property` is formal-only and ignored in simulation.
       continue;
@@ -545,9 +547,8 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
       // Lowered on demand by `TryLowerExpectStmt` with the caller's automatic local frame.
       continue;
     }
-    const lang::GenerateContext* gctx = cai < ctx.elab->concurrent_assert_gen_ctxs.size()
-                                            ? ctx.elab->concurrent_assert_gen_ctxs[cai].get()
-                                            : nullptr;
+    const lang::GenerateContext* gctx =
+        cai < concurrent_assert_gen_ctxs.size() ? concurrent_assert_gen_ctxs[cai].get() : nullptr;
     const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
     ir::SimConcurrentAssert ir_a;
     ir_a.id = static_cast<uint32_t>(design_.assertions.size());
@@ -612,9 +613,9 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
     const ir::SvaClockEvent primary_clk{.sig = ir_a.clock_sig, .edge = ir_a.clock_edge};
     CollectPropExtraClocks(ir_a.root_prop.get(), primary_clk, ir_a.extra_clocks);
 
-    if (inferred_disable == nullptr && ctx.elab->default_disable_iff != nullptr &&
-        ctx.elab->default_disable_iff->cond != nullptr) {
-      inferred_disable = CloneAndSubstExpr(*ctx.elab->default_disable_iff->cond, {});
+    if (inferred_disable == nullptr && ctx.elab->DefaultDisableIff() != nullptr &&
+        ctx.elab->DefaultDisableIff()->cond != nullptr) {
+      inferred_disable = CloneAndSubstExpr(*ctx.elab->DefaultDisableIff()->cond, {});
     }
 
     if (inferred_disable != nullptr) {

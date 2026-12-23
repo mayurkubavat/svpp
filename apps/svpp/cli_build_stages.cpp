@@ -737,6 +737,12 @@ svpp::Status EmitKdbSnapshotFile(const ParsedInputs& in, const std::filesystem::
   sv::DiagnosticBag diags;
   sv::syntax::PreprocessOptions pp_opts;
   pp_opts.initial_defines = in.comp_opts.defines;
+  if (in.comp_opts.max_macro_depth > 0u) {
+    pp_opts.max_macro_depth = in.comp_opts.max_macro_depth;
+  }
+  pp_opts.max_macro_expansions = in.comp_opts.max_macro_expansions;
+  pp_opts.max_expanded_bytes = in.comp_opts.max_expanded_bytes;
+  pp_opts.vcs_compat_ops = in.comp_opts.vcs_compat_ops;
   pp_opts.edition_policy = in.comp_opts.edition_policy;
   pp_opts.edition_policy.default_edition = in.comp_opts.lrm_edition;
   pp_opts.diagnostics = &diags;

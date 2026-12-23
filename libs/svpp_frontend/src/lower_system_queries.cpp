@@ -160,10 +160,13 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerSystemQuery(const lang::Ca
       return &it->second;
     if (sidx) {
       const auto& scope = scopes_[*sidx];
-      for (const auto* types :
-           {&scope.signal_types, &scope.elab->param_types, &scope.elab->typedefs}) {
-        if (auto it = types->find(id->name); it != types->end())
-          return &it->second;
+      if (auto it = scope.signal_types.find(id->name); it != scope.signal_types.end())
+        return &it->second;
+      if (scope.elab != nullptr) {
+        if (const auto* pt = scope.elab->FindParamType(id->name))
+          return pt;
+        if (const auto* td = scope.elab->FindTypedef(id->name))
+          return td;
       }
     }
     return nullptr;

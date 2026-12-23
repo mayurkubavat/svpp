@@ -202,10 +202,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                                .loc = expr.loc});
               }
             }
-            if (const auto eit = ctx.elab->enum_constants.find(node.name);
-                eit != ctx.elab->enum_constants.end()) {
+            if (const auto* ev = ctx.elab->FindEnumConstant(node.name); ev != nullptr) {
               return std::make_unique<ir::IrExpr>(
-                  ir::IrExpr{.node = ir::ConstExpr{.value = eit->second}, .loc = expr.loc});
+                  ir::IrExpr{.node = ir::ConstExpr{.value = *ev}, .loc = expr.loc});
             }
           }
           // Package-scoped or imported parameter/enum lookup (e.g. `ibex_pkg::IbexMuBiOff`,

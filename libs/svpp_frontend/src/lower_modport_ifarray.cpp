@@ -61,7 +61,7 @@ bool IsDeclaredModportOnInstance(const lang::ElaboratedInstance* iface_elab,
   if (iface_elab == nullptr || !iface_elab->is_interface || name.empty()) {
     return false;
   }
-  for (const lang::ModportDecl* mp : iface_elab->modports) {
+  for (const lang::ModportDecl* mp : iface_elab->Modports()) {
     if (mp != nullptr && mp->name == name) {
       return true;
     }
@@ -72,7 +72,7 @@ bool IsDeclaredModportOnInstance(const lang::ElaboratedInstance* iface_elab,
 }  // namespace
 
 void Lowerer::PopulateInstanceArrays(size_t ctx_idx, const lang::ElaboratedInstance& inst) {
-  for (const lang::InstanceArrayInfo& arr : inst.instance_arrays) {
+  for (const lang::InstanceArrayInfo& arr : inst.InstanceArrays()) {
     InstanceArrayCtx actx;
     actx.left = arr.left;
     actx.right = arr.right;
@@ -394,9 +394,8 @@ Status Lowerer::ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Ex
         rhs_canon += ',';
       }
       first = false;
-      const auto pit = rhs_inst->params.find(p.name);
-      const std::string vstr =
-          (pit != rhs_inst->params.end()) ? FormatConstValueKey(pit->second) : std::string("0");
+      const auto* pv = rhs_inst->FindParam(p.name);
+      const std::string vstr = (pv != nullptr) ? FormatConstValueKey(*pv) : std::string("0");
       rhs_canon += fmt::format(".{}={}", p.name, vstr);
     }
     rhs_canon += ')';

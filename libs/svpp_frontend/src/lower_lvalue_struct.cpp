@@ -156,9 +156,8 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
         return &sit->second;
       }
       if (scopes_[*sidx].elab != nullptr) {
-        const auto& ptypes = scopes_[*sidx].elab->param_types;
-        if (const auto pit = ptypes.find(id->name); pit != ptypes.end()) {
-          return &pit->second;
+        if (const auto* pt = scopes_[*sidx].elab->FindParamType(id->name); pt != nullptr) {
+          return pt;
         }
       }
     }
@@ -230,10 +229,9 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
           return &sit->second;
         }
         if (scopes_[*sidx].elab != nullptr) {
-          const auto& ptypes = scopes_[*sidx].elab->param_types;
-          if (const auto pit = ptypes.find(aid->name);
-              pit != ptypes.end() && !pit->second.struct_fields.empty()) {
-            return &pit->second;
+          if (const auto* pt = scopes_[*sidx].elab->FindParamType(aid->name);
+              pt != nullptr && !pt->struct_fields.empty()) {
+            return pt;
           }
         }
       }
@@ -292,9 +290,8 @@ const lang::ResolvedType* Lowerer::LookupSubprogramArgType(uint32_t sub_id, size
       }
       if (const auto sidx_opt = ps.scope_idx;
           sidx_opt.has_value() && scopes_[*sidx_opt].elab != nullptr) {
-        const auto& tds = scopes_[*sidx_opt].elab->typedefs;
-        if (const auto it = tds.find(dt.type_name); it != tds.end()) {
-          return &it->second;
+        if (const auto* td = scopes_[*sidx_opt].elab->FindTypedef(dt.type_name); td != nullptr) {
+          return td;
         }
       }
       if (!ps.pkg_name.empty()) {

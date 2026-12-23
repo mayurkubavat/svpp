@@ -155,7 +155,7 @@ std::optional<std::pair<uint32_t, uint32_t>> Lowerer::ResolveInstanceArrayElemSl
   }
   int32_t right = 0;
   bool found = false;
-  for (const lang::InstanceArrayInfo& arr : pctx.elab->instance_arrays) {
+  for (const lang::InstanceArrayInfo& arr : pctx.elab->InstanceArrays()) {
     if (std::ranges::find(arr.elem_inst_names, celab.inst_name) != arr.elem_inst_names.end()) {
       right = arr.right;
       found = true;
@@ -166,7 +166,7 @@ std::optional<std::pair<uint32_t, uint32_t>> Lowerer::ResolveInstanceArrayElemSl
     const size_t br = celab.inst_name.rfind('[');
     if (br != std::string::npos) {
       const std::string_view base = std::string_view(celab.inst_name).substr(0, br);
-      for (const lang::InstanceArrayInfo& arr : pctx.elab->instance_arrays) {
+      for (const lang::InstanceArrayInfo& arr : pctx.elab->InstanceArrays()) {
         if (arr.base_name == base) {
           right = arr.right;
           found = true;
@@ -254,7 +254,7 @@ Status Lowerer::LowerInstanceArrayPortConn(size_t sidx, size_t child_sidx,
         const ir::SimArray& sim_arr = design_.arrays[aid->Index()];
         if (sim_arr.dims.size() == 1u && sim_arr.dims[0].count == celab.array_total_elems) {
           int32_t inst_left = 0;
-          for (const lang::InstanceArrayInfo& a : ctx.elab->instance_arrays) {
+          for (const lang::InstanceArrayInfo& a : ctx.elab->InstanceArrays()) {
             if (std::ranges::find(a.elem_inst_names, celab.inst_name) != a.elem_inst_names.end()) {
               inst_left = a.left;
               break;

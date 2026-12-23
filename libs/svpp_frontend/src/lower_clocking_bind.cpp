@@ -149,7 +149,7 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
     const ScopeContext& ctx = scopes_[sidx];
     const lang::ElaboratedInstance& elab = *ctx.elab;
-    for (const lang::ClockingDecl* cb : elab.clockings) {
+    for (const lang::ClockingDecl* cb : elab.Clockings()) {
       if (cb->is_default_ref) {
         continue;
       }
@@ -226,7 +226,7 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
   // Pass B: Resolve `default clocking cb;` / `default clocking bus.cb;` reference declarations.
   for (ScopeContext& scope : scopes_) {
     const lang::ElaboratedInstance& elab = *scope.elab;
-    for (const lang::ClockingDecl* cb : elab.clockings) {
+    for (const lang::ClockingDecl* cb : elab.Clockings()) {
       if (!cb->is_default_ref) {
         continue;
       }

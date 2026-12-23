@@ -183,6 +183,7 @@ struct SourceOutlineOptions {
   std::unordered_map<std::string, std::string>
       defines;                                ///< Initial preprocessor macro definitions.
   uint64_t max_macro_expansions = 2'000'000;  ///< Maximum macro expansions before aborting.
+  uint32_t max_macro_depth = 512;             ///< Maximum nested macro expansion depth.
   size_t max_expanded_bytes =
       size_t{256} * size_t{1024} * size_t{1024};  ///< Preprocessor output byte cap.
   bool vcs_compat_ops = false;  ///< Enables legacy preprocessor compatibility operators.

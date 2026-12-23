@@ -284,7 +284,7 @@ Status Lowerer::ValidateInterfaceContracts(ClassId cid) const {
     const std::string name = type.type_name;
     if (type.kind != lang::BaseTypeKind::kNamed || !type.package_name.empty() ||
         !members.contains(name) || unit_type_names_.contains(name) ||
-        (owner && owner->typedefs.contains(name))) {
+        (owner && owner->FindTypedef(name) != nullptr)) {
       return OkStatus();
     }
     auto visible = [&](const std::string& pkg) {

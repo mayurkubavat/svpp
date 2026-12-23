@@ -71,9 +71,9 @@ void Lowerer::DiscoverInstanceClassSpecs() {
           sa.string_val = sl->value;
         } else if (pdecl != nullptr && pdecl->is_type_param) {
           if (const auto* id = std::get_if<lang::IdentExpr>(&arg.expr_val->node); id != nullptr) {
-            if (const auto tit = inst.typedefs.find(id->name); tit != inst.typedefs.end()) {
+            if (const auto* td = inst.FindTypedef(id->name); td != nullptr) {
               sa.is_type = true;
-              sa.type_val = tit->second;
+              sa.type_val = *td;
             } else {
               lang::DataType ndt;
               ndt.kind = lang::BaseTypeKind::kNamed;
@@ -260,7 +260,7 @@ void Lowerer::DiscoverInstanceClassSpecs() {
         }
       }
     }
-    for (const lang::ClassDecl* cls : inst.classes) {
+    for (const lang::ClassDecl* cls : inst.Classes()) {
       if (cls == nullptr || !cls->params.empty()) {
         continue;
       }
@@ -282,12 +282,12 @@ void Lowerer::DiscoverInstanceClassSpecs() {
         scan_sub(m, inst);
       }
     }
-    for (const lang::ProcessDecl* p : inst.processes) {
+    for (const lang::ProcessDecl* p : inst.Processes()) {
       if (p != nullptr) {
         scan_stmt(scan_stmt, p->body.get(), inst);
       }
     }
-    for (const lang::SubprogramDecl* sub : inst.subprograms) {
+    for (const lang::SubprogramDecl* sub : inst.Subprograms()) {
       if (sub != nullptr) {
         scan_sub(*sub, inst);
       }

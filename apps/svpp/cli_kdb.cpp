@@ -142,6 +142,9 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
   sv::DiagnosticBag diags(in.comp_opts.diag_filter);
   sv::syntax::PreprocessOptions pp_opts;
   pp_opts.initial_defines = in.comp_opts.defines;
+  if (in.comp_opts.max_macro_depth > 0u) {
+    pp_opts.max_macro_depth = in.comp_opts.max_macro_depth;
+  }
   pp_opts.max_macro_expansions = in.comp_opts.max_macro_expansions;
   pp_opts.max_expanded_bytes = in.comp_opts.max_expanded_bytes;
   pp_opts.vcs_compat_ops = in.comp_opts.vcs_compat_ops;
