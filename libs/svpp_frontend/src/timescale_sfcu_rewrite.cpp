@@ -478,6 +478,7 @@ void RewriteUnitScopeExpr(lang::Expr& expr, std::string_view u) {
           RwType(n.target_data_type, u);
           RwExpr(n.size_expr, u);
           for (auto& it : n.items) {
+            RwExpr(it.key_expr, u);
             RwExpr(it.value, u);
           }
         } else if constexpr (std::is_same_v<T, lang::InsideExpr>) {

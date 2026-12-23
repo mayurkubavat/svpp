@@ -17,9 +17,11 @@ namespace svpp::frontend::detail {
 
 namespace {
 
+template <typename EvalKey>
 Result<std::vector<const lang::Expr*>> BindArrayKeys(const ir::SimArray& arr, size_t dim,
                                                      const lang::AssignPatternExpr& pat,
-                                                     SourceLoc loc, const lang::Expr*& fallback) {
+                                                     SourceLoc loc, const lang::Expr*& fallback,
+                                                     EvalKey eval_key) {
   std::vector<const lang::Expr*> values(arr.dims[dim].count, nullptr);
   bool has_other_key = false;
   for (const auto& item : pat.items) {
@@ -38,7 +40,14 @@ Result<std::vector<const lang::Expr*>> BindArrayKeys(const ir::SimArray& arr, si
     int64_t key = 0;
     const char* end = item.key->data() + item.key->size();
     const auto parsed = std::from_chars(item.key->data(), end, key);
-    if (parsed.ec != std::errc{} || parsed.ptr != end) {
+    bool resolved_key = (parsed.ec == std::errc{} && parsed.ptr == end);
+    if (!resolved_key && item.key_expr != nullptr) {
+      if (auto ev = eval_key(*item.key_expr); ev.has_value()) {
+        key = *ev;
+        resolved_key = true;
+      }
+    }
+    if (!resolved_key) {
       // The SDK also represents type keys and non-literal indices as strings.
       // Don't diagnose missing numeric keys when they could cover more elements.
       has_other_key = true;
@@ -87,7 +96,9 @@ Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayPattern(ArrayId aid,
       // index keys on the parent dimension must not be repeated here.
       values.assign(bounds.count, fallback);
     } else if (!pattern.items.empty() && pattern.items[0].key.has_value()) {
-      SVPP_ASSIGN_OR_RETURN(values, BindArrayKeys(arr, dim, pattern, site, fallback));
+      SVPP_ASSIGN_OR_RETURN(
+          values, BindArrayKeys(arr, dim, pattern, site, fallback,
+                                [&](const lang::Expr& e) { return EvalStaticI64(e, sidx); }));
     } else {
       SVPP_ASSIGN_OR_RETURN(values, BindPositionalPattern(pattern, bounds.count, "array dimension",
                                                           site, [&](const lang::Expr& e) {

@@ -1887,4 +1887,78 @@ endmodule
   EXPECT_NE(res->stdout_text.find("CHK:xidx=11:33:0:0:0"), std::string::npos) << res->stdout_text;
 }
 
+TEST(SvppUvmConformanceFixesTest, ConstEvalAndRuntimeArrayPatternHardening) {
+  constexpr const char* kSrc = R"sv(
+package pat_hard_pkg;
+  localparam int SZW = 9;
+  typedef enum int {
+    M_A = 0,
+    M_B = 1,
+    M_C = 2,
+    M_D = 3
+  } mode_e;
+
+  typedef struct packed {
+    logic       vld;
+    logic [3:0] id;
+  } cmd_t;
+
+  function automatic int first_valid_id(input cmd_t [3:0] q);
+    for (int i = 0; i < 4; i = i + 1) begin
+      if (q[i].vld) begin
+        return int'(q[i].id);
+      end
+    end
+    return -1;
+  endfunction
+
+  function automatic logic [3:0][7:0] make_masks(input int base);
+    for (int g = 0; g < 4; g = g + 1) begin
+      make_masks[g] = 8'(base + g * 16);
+    end
+    make_masks[2][3:0] = 4'hA;
+  endfunction
+
+  localparam logic [SZW-1:0] CONST_REP [0:3] = '{
+    {SZW{1'b1}}, {SZW{1'b0}}, {SZW{1'b1}}, {SZW{1'b0}}
+  };
+  localparam cmd_t [3:0] CONST_Q = '{
+    '{vld: 1'b1, id: 4'd13},
+    '{vld: 1'b1, id: 4'd7},
+    '{vld: 1'b0, id: 4'd5},
+    '{vld: 1'b0, id: 4'd2}
+  };
+  localparam int CONST_VLD = first_valid_id(CONST_Q);
+  localparam logic [3:0][7:0] CONST_MASKS = make_masks(1);
+  localparam int CONST_LUT [0:3] = '{ M_A: 10, M_C: 30, default: 99 };
+  localparam logic [7:0] A2 [0:1] = '{8'h11, 8'h22};
+  localparam logic [7:0] B2 [0:1] = '{8'h33, 8'h44};
+  localparam logic [7:0] AB [0:3] = {A2, B2};
+endpackage
+
+module top;
+  import pat_hard_pkg::*;
+  logic [SZW-1:0] rt_rep [0:3] = '{ {SZW{1'b1}}, {SZW{1'b0}}, {SZW{1'b1}}, {SZW{1'b0}} };
+  int rt_lut [0:3] = '{ M_B: 25, pat_hard_pkg::M_D: 45, default: 7 };
+  initial begin
+    #1;
+    $display("CHK:const=%0h:%0d:%0h:%0d:%0d:%0h:%0h",
+             CONST_REP[0], CONST_VLD, CONST_MASKS[2],
+             CONST_LUT[M_A], CONST_LUT[M_B], AB[0], AB[3]);
+    $display("CHK:rt=%0h:%0h:%0d:%0d:%0d:%0d",
+             rt_rep[0], rt_rep[1], rt_lut[0], rt_lut[1], rt_lut[2], rt_lut[3]);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("const_and_rt_pattern.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:const=1ff:7:2a:10:99:11:44"), std::string::npos)
+      << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("CHK:rt=1ff:0:7:25:7:45"), std::string::npos) << res->stdout_text;
+}
+
 }  // namespace

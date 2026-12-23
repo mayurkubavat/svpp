@@ -46,9 +46,9 @@ Result<std::vector<const lang::Expr*>> BindPositionalPattern(const lang::AssignP
       continue;
     }
     const auto* rep = std::get_if<lang::ReplicateExpr>(&item.value->node);
-    // The SDK anchors a pattern repetition at its count. A packed
-    // replication inside its own braces is a single integral element.
-    if (rep && rep->count && item.value->span.start_offset == rep->count->span.start_offset) {
+    // Pattern replication `'{N{...}}` sets `item.is_replication = true`; a packed
+    // vector replication `{N{...}}` inside `'{...}` is a single integral element.
+    if (item.is_replication && rep && rep->count) {
       SVPP_ASSIGN_OR_RETURN(const int64_t count, eval_count(*rep->count));
       if (pat.items.size() != 1u || count <= 0 || rep->elements.empty() ||
           expected % rep->elements.size() != 0u ||
