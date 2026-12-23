@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 
 #include "lower_internal.hpp"
 
@@ -74,12 +75,17 @@ lang::ResolvedType FieldToResolvedType(const lang::ResolvedStructField& f) {
                       : (f.sub_fields.empty() ? lang::BaseTypeKind::kLogic
                                               : lang::BaseTypeKind::kStructPacked);
   rt.width = std::max<uint32_t>(1u, f.width);
-  rt.msb = static_cast<int32_t>(rt.width - 1u);
-  rt.lsb = 0;
+  rt.msb =
+      !f.packed_dims.empty() ? f.packed_dims.front().first : static_cast<int32_t>(rt.width - 1u);
+  rt.lsb = !f.packed_dims.empty() ? f.packed_dims.front().second : 0;
   rt.is_signed = f.is_signed;
+  rt.is_packed = f.is_packed;
   rt.four_state = f.four_state;
+  rt.is_union = f.is_union;
   rt.packed_elem_width = f.packed_elem_width;
+  rt.packed_dims = f.packed_dims;
   rt.struct_fields = f.sub_fields;
+  rt.unpacked_dims = f.unpacked_dims;
   return rt;
 }
 
@@ -88,27 +94,39 @@ lang::ResolvedType FieldToResolvedType(const lang::ResolvedStructField& f) {
 lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
                                                 std::optional<size_t> sidx) const {
   if (dt.kind == lang::BaseTypeKind::kNamed) {
-    if (const auto bit = block_typedefs_.find(dt.type_name); bit != block_typedefs_.end()) {
-      return bit->second;
-    }
-    if (dt.package_name.empty() && current_class_.IsValid()) {
-      ClassId walk = current_class_;
-      for (uint32_t guard = 0; guard < 32u && walk.IsValid(); ++guard) {
-        if (walk.Index() < class_param_envs_.size()) {
-          const ClassParamEnv& penv = class_param_envs_[walk.Index()];
-          if (const auto tpit = penv.type_params.find(dt.type_name);
-              tpit != penv.type_params.end()) {
-            return tpit->second;
+    auto finalize = [&](lang::ResolvedType resolved) -> lang::ResolvedType {
+      ApplyPackedDims(resolved, dt, sidx);
+      return resolved;
+    };
+    if (dt.package_name.empty()) {
+      if (const auto bit = block_typedefs_.find(dt.type_name); bit != block_typedefs_.end()) {
+        return finalize(bit->second);
+      }
+      if (current_class_.IsValid()) {
+        ClassId walk = current_class_;
+        for (uint32_t guard = 0; guard < 32u && walk.IsValid(); ++guard) {
+          if (walk.Index() < class_param_envs_.size()) {
+            const ClassParamEnv& penv = class_param_envs_[walk.Index()];
+            if (const auto tpit = penv.type_params.find(dt.type_name);
+                tpit != penv.type_params.end()) {
+              return finalize(tpit->second);
+            }
+            if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
+              return finalize(tdit->second);
+            }
           }
-          if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
-            return tdit->second;
-          }
+          walk = design_.classes[walk.Index()].base_class;
         }
-        walk = design_.classes[walk.Index()].base_class;
       }
     }
     const auto lookup_pkg_typedef =
         [&](const std::string& pkg_name) -> std::optional<lang::ResolvedType> {
+      if (const auto ptit = elab_.package_typedefs.find(pkg_name);
+          ptit != elab_.package_typedefs.end()) {
+        if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
+          return tit->second;
+        }
+      }
       const auto pit = elab_.packages.find(pkg_name);
       if (pit == elab_.packages.end() || pit->second == nullptr) {
         return std::nullopt;
@@ -124,12 +142,17 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
     };
     if (!dt.package_name.empty()) {
       if (auto found = lookup_pkg_typedef(dt.package_name); found.has_value()) {
-        return std::move(*found);
+        return finalize(std::move(*found));
       }
     } else {
       if (!current_pkg_ctx_.empty()) {
         if (auto found = lookup_pkg_typedef(current_pkg_ctx_); found.has_value()) {
-          return std::move(*found);
+          return finalize(std::move(*found));
+        }
+      }
+      if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr) {
+        if (const auto* td = scopes_[*sidx].elab->FindTypedef(dt.type_name); td != nullptr) {
+          return finalize(*td);
         }
       }
       for (const auto& [pname, _] : elab_.packages) {
@@ -137,7 +160,7 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
           continue;
         }
         if (auto found = lookup_pkg_typedef(pname); found.has_value()) {
-          return std::move(*found);
+          return finalize(std::move(*found));
         }
       }
     }
@@ -148,25 +171,62 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
     lang::ResolvedType rt;
     rt.kind = dt.kind;
     rt.is_signed = dt.is_signed;
+    rt.is_packed = dt.is_packed;
     std::vector<lang::ResolvedType> ftypes;
+    std::vector<std::vector<lang::ResolvedUnpackedDim>> field_udims;
     ftypes.reserve(dt.struct_fields.size());
+    field_udims.reserve(dt.struct_fields.size());
+    const size_t eval_sidx = sidx.value_or(scopes_.size());
     bool any_4s = false;
     uint32_t max_w = 0;
     uint32_t sum_w = 0;
     for (const lang::StructFieldDecl& f : dt.struct_fields) {
+      std::vector<lang::ResolvedUnpackedDim> udims;
+      for (const lang::RangeDim& d : f.unpacked_dims) {
+        lang::ResolvedUnpackedDim rd;
+        rd.kind = d.kind;
+        rd.assoc_key_type = d.assoc_key_type;
+        if (d.kind == lang::RangeDim::Kind::kRange && d.msb != nullptr && d.lsb != nullptr) {
+          const auto hi = EvalStaticI64(*d.msb, eval_sidx);
+          const auto lo = EvalStaticI64(*d.lsb, eval_sidx);
+          if (hi.has_value() && lo.has_value()) {
+            rd.left = static_cast<int32_t>(*hi);
+            rd.right = static_cast<int32_t>(*lo);
+            const uint64_t diff = (*hi >= *lo)
+                                      ? (static_cast<uint64_t>(*hi) - static_cast<uint64_t>(*lo))
+                                      : (static_cast<uint64_t>(*lo) - static_cast<uint64_t>(*hi));
+            rd.count = (diff >= std::numeric_limits<uint32_t>::max())
+                           ? std::numeric_limits<uint32_t>::max()
+                           : static_cast<uint32_t>(diff + 1u);
+          }
+        } else if (d.kind == lang::RangeDim::Kind::kSize && d.msb != nullptr) {
+          if (const auto sz = EvalStaticI64(*d.msb, eval_sidx); sz.has_value()) {
+            rd.left = 0;
+            rd.right = static_cast<int32_t>(std::max<int64_t>(0, *sz - 1));
+            rd.count = static_cast<uint32_t>(std::max<int64_t>(0, *sz));
+          }
+        }
+        udims.push_back(std::move(rd));
+      }
       if (f.type->kind == lang::BaseTypeKind::kVoid) {
         lang::ResolvedType vt;
         vt.kind = lang::BaseTypeKind::kVoid;
         vt.width = 0;
+        vt.is_packed = false;
         vt.four_state = false;
         ftypes.push_back(std::move(vt));
+        field_udims.push_back(std::move(udims));
         continue;
       }
       lang::ResolvedType ft = ResolveDataTypeFull(*f.type, sidx);
+      for (const lang::ResolvedUnpackedDim& td_ud : ft.unpacked_dims) {
+        udims.push_back(td_ud);
+      }
       any_4s = any_4s || ft.four_state;
       max_w = std::max(max_w, ft.width);
       sum_w += ft.width;
       ftypes.push_back(std::move(ft));
+      field_udims.push_back(std::move(udims));
     }
     if (dt.kind == lang::BaseTypeKind::kStructPacked) {
       uint32_t cursor = sum_w;
@@ -177,12 +237,16 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
             .lsb_offset = cursor,
             .width = ftypes[i].width,
             .is_signed = ftypes[i].is_signed,
+            .is_packed = ftypes[i].is_packed,
             .four_state = ftypes[i].four_state,
             .is_real = (ftypes[i].kind == lang::BaseTypeKind::kReal),
             .is_shortreal = ftypes[i].is_shortreal,
             .is_string = (ftypes[i].kind == lang::BaseTypeKind::kString),
+            .is_union = ftypes[i].is_union,
             .packed_elem_width = ftypes[i].packed_elem_width,
+            .packed_dims = ftypes[i].packed_dims,
             .sub_fields = ftypes[i].struct_fields,
+            .unpacked_dims = std::move(field_udims[i]),
         });
       }
       rt.width = std::max<uint32_t>(1u, sum_w);
@@ -200,14 +264,18 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
             .lsb_offset = 0,
             .width = is_v ? 0u : ftypes[i].width,
             .is_signed = ftypes[i].is_signed,
+            .is_packed = ftypes[i].is_packed,
             .four_state = ftypes[i].four_state,
             .is_real = (ftypes[i].kind == lang::BaseTypeKind::kReal),
             .is_shortreal = ftypes[i].is_shortreal,
             .is_string = (ftypes[i].kind == lang::BaseTypeKind::kString),
             .is_void = is_v,
+            .is_union = ftypes[i].is_union,
             .tag_index = static_cast<uint32_t>(i),
             .packed_elem_width = ftypes[i].packed_elem_width,
+            .packed_dims = ftypes[i].packed_dims,
             .sub_fields = ftypes[i].struct_fields,
+            .unpacked_dims = std::move(field_udims[i]),
         });
       }
       rt.width = std::max<uint32_t>(1u, rt.is_tagged_union ? (rt.tag_width + max_w) : max_w);
@@ -215,43 +283,11 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
     rt.msb = static_cast<int32_t>(rt.width - 1u);
     rt.lsb = 0;
     rt.four_state = any_4s;
+    ApplyPackedDims(rt, dt, sidx);
     return rt;
   }
 
-  lang::ResolvedType rt = ResolveAstTypeQuick(dt, sidx);
-  // Handle multi-dimensional packed dimensions (`logic [3:0][7:0]`).
-  if (dt.packed_dims.size() >= 2u) {
-    uint32_t mult = (dt.kind == lang::BaseTypeKind::kLogic || dt.kind == lang::BaseTypeKind::kBit)
-                        ? 1u
-                        : rt.width;
-    uint32_t first_span = 1u;
-    for (size_t i = 0; i < dt.packed_dims.size(); ++i) {
-      const lang::RangeDim& d = dt.packed_dims[i];
-      uint32_t span = 1u;
-      if (d.kind == lang::RangeDim::Kind::kRange && d.msb != nullptr && d.lsb != nullptr) {
-        const auto hi = EvalStaticI64(*d.msb, sidx.value_or(0));
-        const auto lo = EvalStaticI64(*d.lsb, sidx.value_or(0));
-        if (hi.has_value() && lo.has_value()) {
-          span = static_cast<uint32_t>(std::abs(*hi - *lo) + 1);
-        }
-      } else if (d.kind == lang::RangeDim::Kind::kSize && d.msb != nullptr) {
-        if (const auto sz = EvalStaticI64(*d.msb, sidx.value_or(0)); sz.has_value()) {
-          span = static_cast<uint32_t>(std::max<int64_t>(1, *sz));
-        }
-      }
-      if (i == 0) {
-        first_span = span;
-      }
-      mult *= span;
-    }
-    rt.width = std::max<uint32_t>(1u, mult);
-    rt.msb = static_cast<int32_t>(rt.width - 1u);
-    rt.lsb = 0;
-    if (first_span > 0u) {
-      rt.packed_elem_width = rt.width / first_span;
-    }
-  }
-  return rt;
+  return ResolveAstTypeQuick(dt, sidx);
 }
 
 Result<ir::IrExprPtr> Lowerer::LowerTaggedExpr(const lang::TaggedExpr& te,

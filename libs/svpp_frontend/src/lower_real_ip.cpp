@@ -36,6 +36,12 @@ uint32_t Clog2U64(uint64_t v) noexcept {
   return bits;
 }
 
+bool IsShadowedInFrame(const LocalFrameBuilder* fb, const lang::IdentExpr& id) noexcept {
+  return fb != nullptr && id.scope_chain.empty() && id.package_scope.empty() &&
+         (fb->slot_by_name.contains(id.name) || fb->static_signals.contains(id.name) ||
+          fb->static_arrays.contains(id.name));
+}
+
 }  // namespace
 
 const std::vector<lang::ConstValue>* Lowerer::LookupScopeArrayParam(size_t sidx,
@@ -456,10 +462,11 @@ std::optional<ir::IrLvalue> Lowerer::TryLowerPackageVarLval(const lang::IdentExp
   return std::nullopt;
 }
 
-Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) const {
+Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
+                                              const LocalFrameBuilder* fb) const {
   if (const auto* cast = std::get_if<lang::CastExpr>(&e.node);
       cast != nullptr && cast->operand != nullptr) {
-    SVPP_ASSIGN_OR_RETURN(Logic4 inner, EvalStaticLogic(*cast->operand, sidx));
+    SVPP_ASSIGN_OR_RETURN(Logic4 inner, EvalStaticLogic(*cast->operand, sidx, fb));
     if (cast->target_type == "signed") {
       return inner.Resize(inner.Width(), true);
     }
@@ -467,7 +474,7 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) 
       return inner.Resize(inner.Width(), false);
     }
     if (cast->width_expr != nullptr) {
-      SVPP_ASSIGN_OR_RETURN(const int64_t w, EvalStaticI64(*cast->width_expr, sidx));
+      SVPP_ASSIGN_OR_RETURN(const int64_t w, EvalStaticI64(*cast->width_expr, sidx, fb));
       return inner.Resize(static_cast<uint32_t>(std::max<int64_t>(1, w)), inner.IsSigned());
     }
     if (!cast->target_type.empty() && sidx < scopes_.size() && scopes_[sidx].elab != nullptr) {
@@ -481,7 +488,7 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) 
       call != nullptr && call->callee != nullptr) {
     if (const auto* id = std::get_if<lang::IdentExpr>(&call->callee->node); id != nullptr) {
       if (id->name == "$clog2" && call->args.size() == 1 && call->args[0] != nullptr) {
-        SVPP_ASSIGN_OR_RETURN(const int64_t v, EvalStaticI64(*call->args[0], sidx));
+        SVPP_ASSIGN_OR_RETURN(const int64_t v, EvalStaticI64(*call->args[0], sidx, fb));
         const uint32_t res = (v <= 1) ? 0u : Clog2U64(static_cast<uint64_t>(v));
         return Logic4::FromU64(32, res, true);
       }
@@ -505,13 +512,26 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) 
             return Logic4::FromU64(32, rt.width, true);
           }
         }
-        return Logic4::FromU64(32, InferAstExprWidth(*call->args[0], sidx, nullptr), true);
+        return Logic4::FromU64(32, InferAstExprWidth(*call->args[0], sidx, fb), true);
+      }
+      const std::optional<size_t> opt_sidx =
+          (sidx < scopes_.size()) ? std::optional<size_t>{sidx} : std::nullopt;
+      if (const ArrayQueryEvalResult aq = EvalArrayQuery(*call, opt_sidx, fb, current_pkg_ctx_);
+          aq.is_query_fn) {
+        if (!aq.error_msg.empty()) {
+          return std::unexpected(Error::Make(ErrorCode::kElaboration, aq.error_msg, e.loc));
+        }
+        if (aq.const_value.has_value()) {
+          return *aq.const_value;
+        }
+        return std::unexpected(
+            Error::Make(ErrorCode::kElaboration, "non-constant array query expression", e.loc));
       }
     }
   }
   if (const auto* b = std::get_if<lang::BinaryExpr>(&e.node); b != nullptr) {
-    SVPP_ASSIGN_OR_RETURN(const int64_t l, EvalStaticI64(*b->lhs, sidx));
-    SVPP_ASSIGN_OR_RETURN(const int64_t r, EvalStaticI64(*b->rhs, sidx));
+    SVPP_ASSIGN_OR_RETURN(const int64_t l, EvalStaticI64(*b->lhs, sidx, fb));
+    SVPP_ASSIGN_OR_RETURN(const int64_t r, EvalStaticI64(*b->rhs, sidx, fb));
     switch (b->op) {
       case lang::BinaryOp::kMod:
         return Logic4::FromI64(32, r != 0 ? (l % r) : 0, true);
@@ -565,7 +585,7 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) 
     }
   }
   if (const auto* u = std::get_if<lang::UnaryExpr>(&e.node); u != nullptr) {
-    SVPP_ASSIGN_OR_RETURN(const int64_t v, EvalStaticI64(*u->operand, sidx));
+    SVPP_ASSIGN_OR_RETURN(const int64_t v, EvalStaticI64(*u->operand, sidx, fb));
     if (u->op == lang::UnaryOp::kBitNot) {
       return Logic4::FromI64(32, static_cast<int64_t>(~static_cast<uint64_t>(v)), true);
     }
@@ -574,13 +594,14 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) 
     }
   }
   if (const auto* t = std::get_if<lang::TernaryExpr>(&e.node); t != nullptr) {
-    SVPP_ASSIGN_OR_RETURN(const int64_t c, EvalStaticI64(*t->cond, sidx));
-    return EvalStaticLogic(c != 0 ? *t->then_expr : *t->else_expr, sidx);
+    SVPP_ASSIGN_OR_RETURN(const int64_t c, EvalStaticI64(*t->cond, sidx, fb));
+    return EvalStaticLogic(c != 0 ? *t->then_expr : *t->else_expr, sidx, fb);
   }
   if (const auto* ix = std::get_if<lang::IndexExpr>(&e.node); ix != nullptr) {
-    if (const auto* bid = std::get_if<lang::IdentExpr>(&ix->base->node); bid != nullptr) {
+    if (const auto* bid = std::get_if<lang::IdentExpr>(&ix->base->node);
+        bid != nullptr && !IsShadowedInFrame(fb, *bid)) {
       if (const auto* apar = LookupScopeArrayParam(sidx, bid->name); apar != nullptr) {
-        SVPP_ASSIGN_OR_RETURN(const int64_t idx, EvalStaticI64(*ix->index, sidx));
+        SVPP_ASSIGN_OR_RETURN(const int64_t idx, EvalStaticI64(*ix->index, sidx, fb));
         if (idx >= 0 && static_cast<size_t>(idx) < apar->size()) {
           if (const auto* lv = std::get_if<Logic4>(&(*apar)[static_cast<size_t>(idx)]);
               lv != nullptr) {
@@ -598,10 +619,10 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLower2dPackedOrArrayParamRval(
     const std::string& pkg_ctx, SourceLoc loc) {
   // 1. Unpacked array `parameter`/`localparam` read (`SHUFFLE_MASK_L[i]`).
   if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
-      bid != nullptr && sidx.has_value()) {
+      bid != nullptr && sidx.has_value() && !IsShadowedInFrame(fb, *bid)) {
     if (const auto* apar = LookupScopeArrayParam(*sidx, bid->name);
         apar != nullptr && !apar->empty()) {
-      if (auto cidx = EvalStaticI64(*node.index, *sidx); cidx.has_value()) {
+      if (auto cidx = EvalStaticI64(*node.index, *sidx, fb); cidx.has_value()) {
         const size_t idx = (*cidx >= 0 && static_cast<size_t>(*cidx) < apar->size())
                                ? static_cast<size_t>(*cidx)
                                : 0u;
@@ -660,7 +681,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLower2dPackedOrArrayParamRval(
   }
   ir::IrExprPtr lsb_e;
   if (sidx.has_value()) {
-    if (auto cidx = EvalStaticI64(*node.index, *sidx); cidx.has_value()) {
+    if (auto cidx = EvalStaticI64(*node.index, *sidx, fb); cidx.has_value()) {
       const uint32_t off = static_cast<uint32_t>(std::max<int64_t>(0, *cidx)) * ew;
       lsb_e = MakeConstU32(off, loc);
     }
@@ -703,7 +724,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLower2dPackedIndexLval(const lan
   }
   ir::IrLvalue root_lv = std::move(*root_res);
   if (sidx.has_value()) {
-    if (auto cidx = EvalStaticI64(*ix.index, *sidx); cidx.has_value()) {
+    if (auto cidx = EvalStaticI64(*ix.index, *sidx, fb); cidx.has_value()) {
       const uint32_t off = static_cast<uint32_t>(std::max<int64_t>(0, *cidx)) * ew;
       ComposeSliceOntoLval(root_lv, off, ew, nullptr);
       return Result<ir::IrLvalue>(std::move(root_lv));

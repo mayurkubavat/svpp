@@ -199,10 +199,12 @@ struct CastIrExpr {
   IrExprPtr operand;                  ///< Source operand expression.
 };
 
-/// @brief Single element or inclusive range `[low:high]` inside an `inside` expression (§11.4.13).
+/// @brief Single element or inclusive/tolerance range inside an `inside` expression (§11.4.13).
 struct InsideIrRange {
-  IrExprPtr low;   ///< Single value or inclusive range lower bound.
-  IrExprPtr high;  ///< Null for single value/wildcard; non-null for `[low:high]`.
+  IrExprPtr low;   ///< Single value, inclusive range lower bound, or tolerance center.
+  IrExprPtr high;  ///< Null for single value/wildcard; non-null for range or tolerance bound.
+  bool is_tol_plus_minus = false;  ///< True for `[low +:- high]` absolute tolerance (§11.4.13.1).
+  bool is_tol_plus_pct = false;    ///< True for `[low +:% high]` relative tolerance (§11.4.13.1).
 };
 
 /// @brief IEEE 1800-2023 §11.4.13 set membership expression (`val inside { ... }`).

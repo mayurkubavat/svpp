@@ -40,6 +40,10 @@
 
 namespace svpp::sim {
 
+namespace detail {
+Logic4 EvalTolRangeLogic4(const Logic4& lhs, const Logic4& val, const Logic4& tol, bool is_pct);
+}  // namespace detail
+
 class GateSwitchEngine;
 
 struct Kernel::Impl : detail::SvaRuntimeState,

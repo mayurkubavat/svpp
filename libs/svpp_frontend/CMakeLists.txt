@@ -62,6 +62,7 @@ add_library(
   src/lower_real_ip.cpp
   src/lower_conformance.cpp
   src/lower_conformance_checks.cpp
+  src/lower_array_query.cpp
   src/lower_helpers.cpp
   src/lower_helpers_type.cpp
   src/upf_builtin_pkg.cpp

@@ -19,6 +19,60 @@ struct PackedBounds {
   bool descending = true;
 };
 
+bool IsDynHvlKind(ir::HvlKind hk) noexcept {
+  return hk == ir::HvlKind::kDynArray || hk == ir::HvlKind::kQueue ||
+         hk == ir::HvlKind::kAssocArray;
+}
+
+size_t AggregateUnpackedRank(const lang::AggregateConstValue* agg) noexcept {
+  size_t rank = 0u;
+  const lang::AggregateConstValue* cur = agg;
+  while (cur != nullptr && (cur->IsArray() || cur->IsAssoc())) {
+    ++rank;
+    if (const auto* arr = cur->AsArray()) {
+      cur = arr->elements.empty() ? nullptr : &arr->elements.front();
+    } else if (const auto* assoc = cur->AsAssoc()) {
+      cur = assoc->entries.empty() ? nullptr : &assoc->entries.begin()->second;
+    }
+  }
+  return rank;
+}
+
+PackedBounds BoundsFromResolvedType(const lang::ResolvedType& rt, size_t packed_peeled = 0u) {
+  if (packed_peeled == 0u) {
+    if (rt.packed_dims.size() == 1u) {
+      return PackedBounds{.lsb = rt.packed_dims[0].second,
+                          .descending = (rt.packed_dims[0].first >= rt.packed_dims[0].second)};
+    }
+    return PackedBounds{.lsb = rt.lsb, .descending = (rt.msb >= rt.lsb)};
+  }
+  if (packed_peeled + 1u == rt.packed_dims.size()) {
+    const auto [hi, lo] = rt.packed_dims[packed_peeled];
+    return PackedBounds{.lsb = lo, .descending = (hi >= lo)};
+  }
+  return PackedBounds{};
+}
+
+const lang::ResolvedStructField* WalkStructMemberFields(
+    const lang::ResolvedType& root_rt, const std::vector<std::string_view>& rev_fields) {
+  const std::vector<lang::ResolvedStructField>* cur = &root_rt.struct_fields;
+  const lang::ResolvedStructField* leaf = nullptr;
+  for (auto it = rev_fields.rbegin(); it != rev_fields.rend(); ++it) {
+    leaf = nullptr;
+    for (const lang::ResolvedStructField& sf : *cur) {
+      if (sf.name == *it) {
+        leaf = &sf;
+        cur = &sf.sub_fields;
+        break;
+      }
+    }
+    if (leaf == nullptr) {
+      return nullptr;
+    }
+  }
+  return leaf;
+}
+
 ir::IrExprPtr MakeConstI32(int64_t val, SourceLoc loc) {
   return std::make_unique<ir::IrExpr>(ir::IrExpr{
       .node = ir::ConstExpr{.value = Logic4::FromI64(32, val, true)},
@@ -89,45 +143,304 @@ bool Lowerer::IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb)
   return false;
 }
 
-Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
-                                                    std::optional<size_t> sidx,
-                                                    LocalFrameBuilder* fb,
-                                                    const std::string& pkg_ctx, SourceLoc loc) {
-  PackedBounds bounds;
-  if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
-      bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
-    if (fb != nullptr && fb->slot_by_name.contains(bid->name)) {
-      // Local automatic variable shadows any module-level signal; recover its own packed bounds.
-      if (const auto tit = fb->type_by_name.find(bid->name); tit != fb->type_by_name.end()) {
-        bounds.lsb = tit->second.lsb;
-        bounds.descending = (tit->second.msb >= tit->second.lsb);
+std::pair<int32_t, bool> Lowerer::ResolvePackedBounds(const lang::Expr& base,
+                                                      std::optional<size_t> sidx,
+                                                      const LocalFrameBuilder* fb,
+                                                      const std::string& pkg_ctx) const {
+  auto lookup_pkg_bounds = [&](const std::string& pname,
+                               const std::string& name) -> std::optional<PackedBounds> {
+    if (pname == "$unit") {
+      if (elab_.unit_scope != nullptr) {
+        if (const auto pit = elab_.unit_scope->param_types.find(name);
+            pit != elab_.unit_scope->param_types.end()) {
+          return BoundsFromResolvedType(pit->second);
+        }
       }
-    } else if (fb != nullptr && fb->static_signals.contains(bid->name)) {
-      const ir::SimSignal& meta = design_.signals[fb->static_signals.at(bid->name).Index()];
-      bounds.lsb = meta.lsb;
-      bounds.descending = (meta.msb >= meta.lsb);
-    } else if (sidx.has_value()) {
-      if (const auto sig = LookupScopeSignal(*sidx, bid->name); sig.has_value()) {
-        const ir::SimSignal& meta = design_.signals[sig->Index()];
-        bounds.lsb = meta.lsb;
-        bounds.descending = (meta.msb >= meta.lsb);
+      if (const auto sit = pkg_signals_.find("$unit"); sit != pkg_signals_.end()) {
+        if (const auto it = sit->second.find(name);
+            it != sit->second.end() && it->second.IsValid()) {
+          const ir::SimSignal& meta = design_.signals[it->second.Index()];
+          return PackedBounds{.lsb = meta.lsb, .descending = (meta.msb >= meta.lsb)};
+        }
+      }
+      return std::nullopt;
+    }
+    if (const auto ptit = elab_.package_param_types.find(pname);
+        ptit != elab_.package_param_types.end()) {
+      if (const auto it = ptit->second.find(name); it != ptit->second.end()) {
+        return BoundsFromResolvedType(it->second);
       }
     }
-  } else if (sidx.has_value()) {
-    if (const auto* mem = std::get_if<lang::MemberExpr>(&node.base->node); mem != nullptr) {
-      if (const auto* root = std::get_if<lang::IdentExpr>(&mem->base->node); root != nullptr) {
-        if (const auto cit = scopes_[*sidx].child_scopes.find(root->name);
-            cit != scopes_[*sidx].child_scopes.end()) {
-          const ScopeContext& cctx = scopes_[cit->second];
-          if (const auto sit = cctx.signals.find(mem->member); sit != cctx.signals.end()) {
-            const ir::SimSignal& meta = design_.signals[sit->second.Index()];
-            bounds.lsb = meta.lsb;
-            bounds.descending = (meta.msb >= meta.lsb);
+    if (const auto sit = pkg_signals_.find(pname); sit != pkg_signals_.end()) {
+      if (const auto it = sit->second.find(name); it != sit->second.end() && it->second.IsValid()) {
+        const ir::SimSignal& meta = design_.signals[it->second.Index()];
+        return PackedBounds{.lsb = meta.lsb, .descending = (meta.msb >= meta.lsb)};
+      }
+    }
+    return std::nullopt;
+  };
+
+  if (const auto* bid = std::get_if<lang::IdentExpr>(&base.node); bid != nullptr) {
+    if (!bid->package_scope.empty()) {
+      if (const auto pb = lookup_pkg_bounds(bid->package_scope, bid->name); pb.has_value()) {
+        return {pb->lsb, pb->descending};
+      }
+      return {0, true};
+    }
+    if (bid->scope_chain.empty()) {
+      if (fb != nullptr && fb->slot_by_name.contains(bid->name)) {
+        if (const auto tit = fb->type_by_name.find(bid->name); tit != fb->type_by_name.end()) {
+          const PackedBounds pb = BoundsFromResolvedType(tit->second);
+          return {pb.lsb, pb.descending};
+        }
+        return {0, true};
+      }
+      if (fb != nullptr && fb->static_signals.contains(bid->name)) {
+        if (const auto stit = fb->static_types.find(bid->name); stit != fb->static_types.end()) {
+          const PackedBounds pb = BoundsFromResolvedType(stit->second);
+          return {pb.lsb, pb.descending};
+        }
+        const ir::SimSignal& meta = design_.signals[fb->static_signals.at(bid->name).Index()];
+        return {meta.lsb, meta.msb >= meta.lsb};
+      }
+      if (!pkg_ctx.empty()) {
+        if (const auto pb = lookup_pkg_bounds(pkg_ctx, bid->name); pb.has_value()) {
+          return {pb->lsb, pb->descending};
+        }
+        if (const auto pit = elab_.packages.find(pkg_ctx);
+            pit != elab_.packages.end() && pit->second != nullptr) {
+          for (const lang::ModuleItem& item : pit->second->items) {
+            if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+                imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == bid->name)) {
+              if (const auto pb = lookup_pkg_bounds(imp->package_name, bid->name); pb.has_value()) {
+                return {pb->lsb, pb->descending};
+              }
+            }
+          }
+        }
+      }
+      if (sidx.has_value() && *sidx < scopes_.size()) {
+        if (const auto sig = LookupScopeSignal(*sidx, bid->name); sig.has_value()) {
+          const ir::SimSignal& meta = design_.signals[sig->Index()];
+          return {meta.lsb, meta.msb >= meta.lsb};
+        }
+        if (active_gen_ctx_ != nullptr) {
+          if (const auto gpit = active_gen_ctx_->param_types.find(bid->name);
+              gpit != active_gen_ctx_->param_types.end()) {
+            const PackedBounds pb = BoundsFromResolvedType(gpit->second);
+            return {pb.lsb, pb.descending};
+          }
+        }
+        if (scopes_[*sidx].elab != nullptr) {
+          if (const auto* pt = scopes_[*sidx].elab->FindParamType(bid->name); pt != nullptr) {
+            const PackedBounds pb = BoundsFromResolvedType(*pt);
+            return {pb.lsb, pb.descending};
+          }
+          if (scopes_[*sidx].elab->decl != nullptr) {
+            for (const lang::ModuleItem& item : scopes_[*sidx].elab->decl->items) {
+              if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+                  imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == bid->name)) {
+                if (const auto pb = lookup_pkg_bounds(imp->package_name, bid->name);
+                    pb.has_value()) {
+                  return {pb->lsb, pb->descending};
+                }
+              }
+            }
+          }
+        }
+      }
+      if (const auto pb = lookup_pkg_bounds("$unit", bid->name); pb.has_value()) {
+        return {pb->lsb, pb->descending};
+      }
+      for (const lang::ImportDecl& imp : elab_.unit_imports) {
+        if (imp.symbol_name == "*" || imp.symbol_name == bid->name) {
+          if (const auto pb = lookup_pkg_bounds(imp.package_name, bid->name); pb.has_value()) {
+            return {pb->lsb, pb->descending};
           }
         }
       }
     }
+    return {0, true};
   }
+
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&base.node); mem != nullptr) {
+    if (const auto chain = TryResolveStructMemberChain(base, sidx, fb);
+        chain.has_value() && chain->leaf_field != nullptr) {
+      if (chain->leaf_field->packed_dims.size() == 1u) {
+        const auto [hi, lo] = chain->leaf_field->packed_dims[0];
+        return {lo, hi >= lo};
+      }
+      return {0, true};
+    }
+    std::vector<std::string_view> fields;
+    const lang::Expr* cur = &base;
+    while (cur != nullptr) {
+      const auto* cm = std::get_if<lang::MemberExpr>(&cur->node);
+      if (cm == nullptr) {
+        break;
+      }
+      fields.push_back(cm->member);
+      cur = cm->base.get();
+    }
+    if (cur != nullptr) {
+      if (const auto* rid = std::get_if<lang::IdentExpr>(&cur->node); rid != nullptr) {
+        const lang::ResolvedType* root_rt = nullptr;
+        if (!rid->package_scope.empty()) {
+          if (rid->package_scope == "$unit" && elab_.unit_scope != nullptr) {
+            if (const auto it = elab_.unit_scope->param_types.find(rid->name);
+                it != elab_.unit_scope->param_types.end()) {
+              root_rt = &it->second;
+            }
+          } else if (const auto ptit = elab_.package_param_types.find(rid->package_scope);
+                     ptit != elab_.package_param_types.end()) {
+            if (const auto it = ptit->second.find(rid->name); it != ptit->second.end()) {
+              root_rt = &it->second;
+            }
+          }
+        } else if (active_gen_ctx_ != nullptr && active_gen_ctx_->param_types.contains(rid->name)) {
+          root_rt = &active_gen_ctx_->param_types.at(rid->name);
+        } else if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr) {
+          root_rt = scopes_[*sidx].elab->FindParamType(rid->name);
+        }
+        if (root_rt != nullptr && !root_rt->struct_fields.empty()) {
+          if (const auto* leaf = WalkStructMemberFields(*root_rt, fields);
+              leaf != nullptr && leaf->packed_dims.size() == 1u) {
+            const auto [hi, lo] = leaf->packed_dims[0];
+            return {lo, hi >= lo};
+          }
+        }
+      }
+    }
+    if (sidx.has_value() && *sidx < scopes_.size() && mem->base != nullptr) {
+      if (const auto ts = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
+          ts.has_value() && *ts < scopes_.size()) {
+        if (const auto sig = LookupScopeSignal(*ts, mem->member); sig.has_value()) {
+          const ir::SimSignal& meta = design_.signals[sig->Index()];
+          return {meta.lsb, meta.msb >= meta.lsb};
+        }
+      }
+    }
+    return {0, true};
+  }
+
+  if (std::holds_alternative<lang::IndexExpr>(base.node)) {
+    size_t index_depth = 0u;
+    const lang::Expr* cur = &base;
+    while (cur != nullptr) {
+      const auto* cix = std::get_if<lang::IndexExpr>(&cur->node);
+      if (cix == nullptr) {
+        break;
+      }
+      ++index_depth;
+      cur = cix->base.get();
+    }
+    if (cur == nullptr) {
+      return {0, true};
+    }
+    const auto* rid = std::get_if<lang::IdentExpr>(&cur->node);
+    if (rid == nullptr) {
+      return {0, true};
+    }
+    auto apply_indexed = [&](const lang::ResolvedType& rt,
+                             size_t unpacked_rank) -> std::pair<int32_t, bool> {
+      if (index_depth < unpacked_rank) {
+        return {0, true};
+      }
+      const PackedBounds pb = BoundsFromResolvedType(rt, index_depth - unpacked_rank);
+      return {pb.lsb, pb.descending};
+    };
+    if (rid->package_scope.empty() && rid->scope_chain.empty()) {
+      if (fb != nullptr && fb->slot_by_name.contains(rid->name)) {
+        const ir::LocalSlotMeta& lm = (*fb->slots)[fb->slot_by_name.at(rid->name)];
+        size_t urank = (lm.fixed_array_size > 0u || IsDynHvlKind(lm.hvl_kind)) ? 1u : 0u;
+        if (IsDynHvlKind(lm.hvl_elem_kind)) {
+          ++urank;
+        }
+        if (const auto tit = fb->type_by_name.find(rid->name); tit != fb->type_by_name.end()) {
+          return apply_indexed(tit->second, urank);
+        }
+        return {0, true};
+      }
+      if (fb != nullptr && fb->static_arrays.contains(rid->name)) {
+        const size_t urank = design_.arrays[fb->static_arrays.at(rid->name).Index()].dims.size();
+        if (const auto stit = fb->static_types.find(rid->name); stit != fb->static_types.end()) {
+          return apply_indexed(stit->second, urank);
+        }
+        return {0, true};
+      }
+      if (sidx.has_value() && *sidx < scopes_.size()) {
+        if (const auto aid = LookupScopeArray(*sidx, rid->name); aid.has_value()) {
+          const size_t urank = design_.arrays[aid->Index()].dims.size();
+          if (const auto etit = scopes_[*sidx].array_elem_types.find(rid->name);
+              etit != scopes_[*sidx].array_elem_types.end()) {
+            return apply_indexed(etit->second, urank);
+          }
+          return {0, true};
+        }
+        if (const auto sig = LookupScopeSignal(*sidx, rid->name); sig.has_value()) {
+          const ir::SimSignal& s = design_.signals[sig->Index()];
+          size_t urank = (s.fixed_array_size > 0u || IsDynHvlKind(s.hvl_kind)) ? 1u : 0u;
+          if (IsDynHvlKind(s.hvl_elem_kind)) {
+            ++urank;
+          }
+          if (const auto stit = scopes_[*sidx].signal_types.find(rid->name);
+              stit != scopes_[*sidx].signal_types.end()) {
+            return apply_indexed(stit->second, urank);
+          }
+          return {0, true};
+        }
+        if (active_gen_ctx_ != nullptr) {
+          if (const auto gpit = active_gen_ctx_->param_types.find(rid->name);
+              gpit != active_gen_ctx_->param_types.end()) {
+            size_t urank = 0u;
+            if (const auto ag = active_gen_ctx_->aggregate_params.find(rid->name);
+                ag != active_gen_ctx_->aggregate_params.end() && ag->second != nullptr) {
+              urank = AggregateUnpackedRank(ag->second.get());
+            } else if (active_gen_ctx_->array_params.contains(rid->name)) {
+              urank = 1u;
+            }
+            return apply_indexed(gpit->second, urank);
+          }
+        }
+        if (scopes_[*sidx].elab != nullptr) {
+          if (const auto* pt = scopes_[*sidx].elab->FindParamType(rid->name); pt != nullptr) {
+            size_t urank = 0u;
+            if (const auto* ag = scopes_[*sidx].elab->FindAggregateParam(rid->name);
+                ag != nullptr && *ag != nullptr) {
+              urank = AggregateUnpackedRank(ag->get());
+            } else if (scopes_[*sidx].elab->FindArrayParam(rid->name) != nullptr) {
+              urank = 1u;
+            }
+            return apply_indexed(*pt, urank);
+          }
+        }
+      }
+    } else if (!rid->package_scope.empty()) {
+      if (const auto ptit = elab_.package_param_types.find(rid->package_scope);
+          ptit != elab_.package_param_types.end()) {
+        if (const auto it = ptit->second.find(rid->name); it != ptit->second.end()) {
+          size_t urank = 0u;
+          if (const auto agit = elab_.package_aggregate_params.find(rid->package_scope);
+              agit != elab_.package_aggregate_params.end()) {
+            if (const auto ait = agit->second.find(rid->name);
+                ait != agit->second.end() && ait->second != nullptr) {
+              urank = AggregateUnpackedRank(ait->second.get());
+            }
+          }
+          return apply_indexed(it->second, urank);
+        }
+      }
+    }
+  }
+
+  return {0, true};
+}
+
+Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
+                                                    std::optional<size_t> sidx,
+                                                    LocalFrameBuilder* fb,
+                                                    const std::string& pkg_ctx, SourceLoc loc) {
+  const auto [base_lsb, base_descending] = ResolvePackedBounds(*node.base, sidx, fb, pkg_ctx);
 
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr b_e, LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr i_e, LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
@@ -144,8 +457,8 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
                               .lsb_expr = std::move(i_e),
                               .width = 1,
                               .result_signed = false,
-                              .base_lsb = bounds.lsb,
-                              .base_descending = bounds.descending,
+                              .base_lsb = base_lsb,
+                              .base_descending = base_descending,
                               .raw_zero_based = false,
                               .index_offset = 0},
       .loc = loc,
@@ -154,8 +467,9 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
 
 // IEEE 1800-2023 §7.4.3. Read and write selects require a positive constant
 // width. The IR uses a signed offset to account for part-select direction.
-Result<uint32_t> Lowerer::IndexedPartWidth(const lang::Expr& width, size_t sidx) const {
-  SVPP_ASSIGN_OR_RETURN(const int64_t value, EvalStaticI64(width, sidx));
+Result<uint32_t> Lowerer::IndexedPartWidth(const lang::Expr& width, size_t sidx,
+                                           const LocalFrameBuilder* fb) const {
+  SVPP_ASSIGN_OR_RETURN(const int64_t value, EvalStaticI64(width, sidx, fb));
   if (value <= 0 || !std::in_range<int32_t>(value)) {
     return std::unexpected(
         Error::Make(ErrorCode::kElaboration,
@@ -168,41 +482,9 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
                                                     std::optional<size_t> sidx,
                                                     LocalFrameBuilder* fb,
                                                     const std::string& pkg_ctx, SourceLoc loc) {
-  PackedBounds bounds;
-  if (const auto* bid = std::get_if<lang::IdentExpr>(&node.base->node);
-      bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
-    if (fb != nullptr && fb->slot_by_name.contains(bid->name)) {
-      // Local automatic variable shadows any module-level signal; recover its own packed bounds.
-      if (const auto tit = fb->type_by_name.find(bid->name); tit != fb->type_by_name.end()) {
-        bounds.lsb = tit->second.lsb;
-        bounds.descending = (tit->second.msb >= tit->second.lsb);
-      }
-    } else if (fb != nullptr && fb->static_signals.contains(bid->name)) {
-      const ir::SimSignal& meta = design_.signals[fb->static_signals.at(bid->name).Index()];
-      bounds.lsb = meta.lsb;
-      bounds.descending = (meta.msb >= meta.lsb);
-    } else if (sidx.has_value()) {
-      if (const auto sig = LookupScopeSignal(*sidx, bid->name); sig.has_value()) {
-        const ir::SimSignal& meta = design_.signals[sig->Index()];
-        bounds.lsb = meta.lsb;
-        bounds.descending = (meta.msb >= meta.lsb);
-      }
-    }
-  } else if (sidx.has_value()) {
-    if (const auto* mem = std::get_if<lang::MemberExpr>(&node.base->node); mem != nullptr) {
-      if (const auto* root = std::get_if<lang::IdentExpr>(&mem->base->node); root != nullptr) {
-        if (const auto cit = scopes_[*sidx].child_scopes.find(root->name);
-            cit != scopes_[*sidx].child_scopes.end()) {
-          const ScopeContext& cctx = scopes_[cit->second];
-          if (const auto sit = cctx.signals.find(mem->member); sit != cctx.signals.end()) {
-            const ir::SimSignal& meta = design_.signals[sit->second.Index()];
-            bounds.lsb = meta.lsb;
-            bounds.descending = (meta.msb >= meta.lsb);
-          }
-        }
-      }
-    }
-  }
+  const auto [base_lsb, base_descending] = ResolvePackedBounds(*node.base, sidx, fb, pkg_ctx);
+  const PackedBounds bounds{.lsb = base_lsb, .descending = base_descending};
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
 
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr b_e, LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
   if (IsRealOperand(*b_e, fb)) {
@@ -236,10 +518,10 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
     std::optional<int64_t> hi_res;
     std::optional<int64_t> lo_res;
     if (!base_is_queue) {
-      if (auto hr = EvalStaticI64(*node.lhs, sidx.value_or(0)); hr.has_value()) {
+      if (auto hr = EvalStaticI64(*node.lhs, eval_sidx, fb); hr.has_value()) {
         hi_res = *hr;
       }
-      if (auto lr = EvalStaticI64(*node.rhs, sidx.value_or(0)); lr.has_value()) {
+      if (auto lr = EvalStaticI64(*node.rhs, eval_sidx, fb); lr.has_value()) {
         lo_res = *lr;
       }
     }
@@ -315,7 +597,7 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
     });
   }
 
-  SVPP_ASSIGN_OR_RETURN(const uint32_t w, IndexedPartWidth(*node.rhs, sidx.value_or(0)));
+  SVPP_ASSIGN_OR_RETURN(const uint32_t w, IndexedPartWidth(*node.rhs, eval_sidx, fb));
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_idx, LowerExpr(*node.lhs, sidx, fb, nullptr, pkg_ctx));
   if (IsRealOperand(*base_idx, fb)) {
     return std::unexpected(Error::Make(ErrorCode::kElaboration,
@@ -358,7 +640,12 @@ Result<ir::IrExprPtr> Lowerer::LowerInsideExpr(const lang::InsideExpr& node,
     if (r.high != nullptr) {
       SVPP_ASSIGN_OR_RETURN(hi, LowerExpr(*r.high, sidx, fb, nullptr, pkg_ctx));
     }
-    ie.ranges.push_back(ir::InsideIrRange{.low = std::move(lo), .high = std::move(hi)});
+    ie.ranges.push_back(ir::InsideIrRange{
+        .low = std::move(lo),
+        .high = std::move(hi),
+        .is_tol_plus_minus = r.high != nullptr && r.is_tol_plus_minus,
+        .is_tol_plus_pct = r.high != nullptr && r.is_tol_plus_pct,
+    });
   }
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(ie), .loc = loc});
 }

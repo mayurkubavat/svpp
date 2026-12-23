@@ -785,6 +785,13 @@ target_link_libraries(svpp_core_frontend_hardening_test PRIVATE
 svpp_apply_test_cxx(svpp_core_frontend_hardening_test)
 gtest_discover_tests(svpp_core_frontend_hardening_test)
 
+# IEEE 1800-2023 non-ANSI body decls, §20.7 array queries, and §11.4.13/§12.5.4 inside parity
+add_executable(svpp_nonansi_query_inside_test svpp_nonansi_query_inside_test.cpp)
+target_link_libraries(svpp_nonansi_query_inside_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_nonansi_query_inside_test)
+gtest_discover_tests(svpp_nonansi_query_inside_test)
+
 # Wave 2D simulation kernel & leaf adapter hardening (svpp_sim, svpp_crave, svpp_fc4sc, svpp_lp)
 add_executable(svpp_sim_hardening_regression_test sim_hardening_regression_test.cpp)
 target_link_libraries(svpp_sim_hardening_regression_test PRIVATE

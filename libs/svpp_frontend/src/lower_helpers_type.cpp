@@ -17,6 +17,75 @@
 
 namespace svpp::frontend::detail {
 
+void Lowerer::ApplyPackedDims(lang::ResolvedType& rt, const lang::DataType& dt,
+                              std::optional<size_t> sidx) const {
+  if (dt.packed_dims.empty()) {
+    return;
+  }
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
+  const uint32_t base_w =
+      (dt.kind == lang::BaseTypeKind::kLogic || dt.kind == lang::BaseTypeKind::kBit) ? 1u
+                                                                                     : rt.width;
+  uint64_t packed_mult = base_w;
+  int32_t first_msb = 0;
+  int32_t first_lsb = 0;
+  uint32_t first_span = 1u;
+  std::vector<std::pair<int32_t, int32_t>> new_packed_dims;
+  new_packed_dims.reserve(dt.packed_dims.size() + rt.packed_dims.size());
+  for (size_t i = 0; i < dt.packed_dims.size(); ++i) {
+    const lang::RangeDim& d = dt.packed_dims[i];
+    if (d.kind == lang::RangeDim::Kind::kRange && d.msb != nullptr && d.lsb != nullptr) {
+      const auto hi = EvalStaticI64(*d.msb, eval_sidx);
+      const auto lo = EvalStaticI64(*d.lsb, eval_sidx);
+      if (hi.has_value() && lo.has_value()) {
+        const uint64_t diff = (*hi >= *lo)
+                                  ? (static_cast<uint64_t>(*hi) - static_cast<uint64_t>(*lo))
+                                  : (static_cast<uint64_t>(*lo) - static_cast<uint64_t>(*hi));
+        const uint32_t span = static_cast<uint32_t>(
+            std::min<uint64_t>(diff + 1u, std::numeric_limits<uint32_t>::max()));
+        packed_mult = std::min<uint64_t>(packed_mult * span, std::numeric_limits<uint32_t>::max());
+        new_packed_dims.emplace_back(static_cast<int32_t>(*hi), static_cast<int32_t>(*lo));
+        if (i == 0u) {
+          first_msb = static_cast<int32_t>(*hi);
+          first_lsb = static_cast<int32_t>(*lo);
+          first_span = span;
+        }
+      }
+    } else if (d.kind == lang::RangeDim::Kind::kSize && d.msb != nullptr) {
+      if (const auto sz = EvalStaticI64(*d.msb, eval_sidx); sz.has_value()) {
+        const auto span = static_cast<uint32_t>(std::max<int64_t>(1, *sz));
+        packed_mult = std::min<uint64_t>(packed_mult * span, std::numeric_limits<uint32_t>::max());
+        new_packed_dims.emplace_back(static_cast<int32_t>(span - 1u), 0);
+        if (i == 0u) {
+          first_msb = static_cast<int32_t>(span - 1u);
+          first_lsb = 0;
+          first_span = span;
+        }
+      }
+    }
+  }
+  if (new_packed_dims.empty()) {
+    return;
+  }
+  if (rt.packed_dims.empty() &&
+      (rt.kind == lang::BaseTypeKind::kLogic || rt.kind == lang::BaseTypeKind::kBit) &&
+      (rt.width > 1u || rt.msb != 0 || rt.lsb != 0)) {
+    new_packed_dims.emplace_back(rt.msb, rt.lsb);
+  } else {
+    for (const auto& existing : rt.packed_dims) {
+      new_packed_dims.push_back(existing);
+    }
+  }
+  rt.packed_dims = std::move(new_packed_dims);
+  rt.width = static_cast<uint32_t>(std::max<uint64_t>(1u, packed_mult));
+  const bool multi_packed = (rt.packed_dims.size() >= 2u) || (base_w > 1u);
+  rt.msb = multi_packed ? static_cast<int32_t>(rt.width - 1u) : first_msb;
+  rt.lsb = multi_packed ? 0 : first_lsb;
+  if (multi_packed && first_span > 0u) {
+    rt.packed_elem_width = rt.width / first_span;
+  }
+}
+
 lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
                                                 std::optional<size_t> sidx) const {
   if (dt.kind == lang::BaseTypeKind::kStructPacked || dt.kind == lang::BaseTypeKind::kUnionPacked ||
@@ -24,12 +93,16 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
     return ResolveDataTypeFull(dt, sidx);
   }
   if (dt.kind == lang::BaseTypeKind::kNamed) {
+    auto finalize = [&](lang::ResolvedType resolved) -> lang::ResolvedType {
+      ApplyPackedDims(resolved, dt, sidx);
+      return resolved;
+    };
     // IEEE 1800-2023 §8.23: Class-scoped typedef (`uvm_resource_types::rsrc_q_t`, `C::my_t`).
     if (!dt.package_name.empty()) {
       if (const auto ptit = elab_.package_typedefs.find(dt.package_name);
           ptit != elab_.package_typedefs.end()) {
         if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
-          return tit->second;
+          return finalize(tit->second);
         }
       }
       if (const auto pit = elab_.packages.find(dt.package_name);
@@ -38,7 +111,7 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
           if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
               td != nullptr && td->name == dt.type_name &&
               (td->type.kind != lang::BaseTypeKind::kNamed || td->type.type_name != dt.type_name)) {
-            return ResolveDataTypeFull(td->type, sidx);
+            return finalize(ResolveDataTypeFull(td->type, sidx));
           }
         }
       }
@@ -93,11 +166,11 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
           if (walk.Index() < class_param_envs_.size()) {
             const auto& penv = class_param_envs_[walk.Index()];
             if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
-              return tdit->second;
+              return finalize(tdit->second);
             }
             if (const auto tpit = penv.type_params.find(dt.type_name);
                 tpit != penv.type_params.end()) {
-              return tpit->second;
+              return finalize(tpit->second);
             }
           }
           walk = design_.classes[walk.Index()].base_class;
@@ -105,15 +178,15 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       }
     }
     if (const auto bit = block_typedefs_.find(dt.type_name); bit != block_typedefs_.end()) {
-      return bit->second;
+      return finalize(bit->second);
     }
     if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
       const auto& penv = class_param_envs_[current_class_.Index()];
       if (const auto tpit = penv.type_params.find(dt.type_name); tpit != penv.type_params.end()) {
-        return tpit->second;
+        return finalize(tpit->second);
       }
       if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
-        return tdit->second;
+        return finalize(tdit->second);
       }
     }
     if (dt.package_name.empty() && current_class_.IsValid() &&
@@ -130,7 +203,7 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
                 td != nullptr && td->name == dt.type_name &&
                 (td->type.kind != lang::BaseTypeKind::kNamed ||
                  td->type.type_name != dt.type_name)) {
-              return ResolveDataTypeFull(td->type, sidx);
+              return finalize(ResolveDataTypeFull(td->type, sidx));
             }
           }
         }
@@ -138,32 +211,32 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
     }
     if (sidx.has_value()) {
       if (const auto* td = scopes_[*sidx].elab->FindTypedef(dt.type_name); td != nullptr) {
-        return *td;
+        return finalize(*td);
       }
     } else {
       if (current_class_.IsValid() && current_class_.Index() < class_owner_inst_by_id_.size()) {
         if (const lang::ElaboratedInstance* owner = class_owner_inst_by_id_[current_class_.Index()];
             owner != nullptr) {
           if (const auto* td = owner->FindTypedef(dt.type_name); td != nullptr) {
-            return *td;
+            return finalize(*td);
           }
         }
       }
       if (elab_.unit_scope != nullptr) {
         if (const auto tit = elab_.unit_scope->typedefs.find(dt.type_name);
             tit != elab_.unit_scope->typedefs.end()) {
-          return tit->second;
+          return finalize(tit->second);
         }
       }
       for (const ScopeContext& sc : scopes_) {
         if (const auto* td = sc.elab->FindTypedef(dt.type_name); td != nullptr) {
-          return *td;
+          return finalize(*td);
         }
       }
       if (scopes_.empty()) {
         for (const lang::ElaboratedInstance& root : elab_.roots) {
           if (const auto* td = root.FindTypedef(dt.type_name); td != nullptr) {
-            return *td;
+            return finalize(*td);
           }
         }
       }
@@ -175,14 +248,14 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
         if (const auto ptit = elab_.package_typedefs.find(class_pkg_by_id_[current_class_.Index()]);
             ptit != elab_.package_typedefs.end()) {
           if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
-            return tit->second;
+            return finalize(tit->second);
           }
         }
       }
       for (const auto& [pname, ptds] : elab_.package_typedefs) {
         (void)pname;
         if (const auto tit = ptds.find(dt.type_name); tit != ptds.end()) {
-          return tit->second;
+          return finalize(tit->second);
         }
       }
     }
@@ -200,31 +273,43 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
   switch (dt.kind) {
     case lang::BaseTypeKind::kInt:
       rt.width = 32;
+      rt.msb = 31;
+      rt.lsb = 0;
       rt.is_signed = !dt.explicit_unsigned;
       rt.four_state = false;
       break;
     case lang::BaseTypeKind::kInteger:
       rt.width = 32;
+      rt.msb = 31;
+      rt.lsb = 0;
       rt.is_signed = !dt.explicit_unsigned;
       rt.four_state = true;
       break;
     case lang::BaseTypeKind::kShortint:
       rt.width = 16;
+      rt.msb = 15;
+      rt.lsb = 0;
       rt.is_signed = !dt.explicit_unsigned;
       rt.four_state = false;
       break;
     case lang::BaseTypeKind::kLongint:
       rt.width = 64;
+      rt.msb = 63;
+      rt.lsb = 0;
       rt.is_signed = !dt.explicit_unsigned;
       rt.four_state = false;
       break;
     case lang::BaseTypeKind::kByte:
       rt.width = 8;
+      rt.msb = 7;
+      rt.lsb = 0;
       rt.is_signed = !dt.explicit_unsigned;
       rt.four_state = false;
       break;
     case lang::BaseTypeKind::kTime:
       rt.width = 64;
+      rt.msb = 63;
+      rt.lsb = 0;
       rt.four_state = true;
       break;
     case lang::BaseTypeKind::kBit:
@@ -234,19 +319,24 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
     case lang::BaseTypeKind::kReal:
       rt.width = 64;
       rt.is_signed = true;
+      rt.is_packed = false;
       rt.four_state = false;
       rt.is_shortreal = dt.is_shortreal;
       break;
     case lang::BaseTypeKind::kString:
     case lang::BaseTypeKind::kEvent:
     case lang::BaseTypeKind::kChandle:
+    case lang::BaseTypeKind::kVoid:
     case lang::BaseTypeKind::kVirtualInterface:
     case lang::BaseTypeKind::kNamed:
       rt.width = 64;
+      rt.is_packed = false;
       rt.four_state = false;
       break;
     case lang::BaseTypeKind::kEnum: {
       rt.width = 32;
+      rt.msb = 31;
+      rt.lsb = 0;
       rt.is_signed = true;
       rt.four_state = false;
       if (dt.enum_base != nullptr) {
@@ -256,12 +346,14 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
         rt.four_state = brt.four_state;
         rt.msb = brt.msb;
         rt.lsb = brt.lsb;
+        rt.packed_dims = brt.packed_dims;
       }
       int64_t next_val = 0;
+      const size_t enum_eval_sidx = sidx.value_or(scopes_.size());
       for (const lang::EnumMemberDecl& m : dt.enum_members) {
         Logic4 mv = Logic4::FromI64(rt.width, next_val, rt.is_signed);
         if (m.value != nullptr) {
-          if (auto cv = EvalStaticLogic(*m.value, sidx.value_or(0)); cv.has_value()) {
+          if (auto cv = EvalStaticLogic(*m.value, enum_eval_sidx); cv.has_value()) {
             mv = cv->Resize(rt.width, rt.is_signed);
             next_val = static_cast<int64_t>(mv.Resize(64, rt.is_signed).ToU64().value_or(0));
           }
@@ -276,16 +368,7 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       rt.four_state = true;
       break;
   }
-  if (!dt.packed_dims.empty() && dt.packed_dims[0].msb != nullptr &&
-      dt.packed_dims[0].lsb != nullptr) {
-    const auto hi = EvalStaticI64(*dt.packed_dims[0].msb, sidx.value_or(0));
-    const auto lo = EvalStaticI64(*dt.packed_dims[0].lsb, sidx.value_or(0));
-    if (hi.has_value() && lo.has_value()) {
-      rt.width = static_cast<uint32_t>(std::abs(*hi - *lo) + 1);
-      rt.msb = static_cast<int32_t>(*hi);
-      rt.lsb = static_cast<int32_t>(*lo);
-    }
-  }
+  ApplyPackedDims(rt, dt, sidx);
   return rt;
 }
 
@@ -412,7 +495,8 @@ uint64_t Lowerer::EvalTimeLiteralTicks(std::string_view raw,
   return tl.int_units;
 }
 
-Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const {
+Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx,
+                                        const LocalFrameBuilder* fb) const {
   if (const auto* il = std::get_if<lang::IntLiteralExpr>(&e.node); il != nullptr) {
     if (auto parsed = Logic4::ParseSvLiteral(il->raw); parsed.has_value()) {
       return *parsed;
@@ -422,6 +506,12 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const 
     return Logic4::FromU64(64u, EvalTimeLiteralTicks(tl->raw, sidx), false);
   }
   if (const auto* id = std::get_if<lang::IdentExpr>(&e.node); id != nullptr) {
+    if (fb != nullptr && id->package_scope.empty() && id->scope_chain.empty() &&
+        (fb->slot_by_name.contains(id->name) || fb->static_signals.contains(id->name) ||
+         fb->static_arrays.contains(id->name))) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "non-constant local variable", e.loc));
+    }
     if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
       const auto& vparams = class_param_envs_[current_class_.Index()].val_params;
       if (const auto vpit = vparams.find(id->name); vpit != vparams.end()) {
@@ -492,7 +582,7 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const 
   }
   if (const auto* u = std::get_if<lang::UnaryExpr>(&e.node);
       u != nullptr && u->operand != nullptr) {
-    SVPP_ASSIGN_OR_RETURN(Logic4 lv, EvalStaticLogic(*u->operand, sidx));
+    SVPP_ASSIGN_OR_RETURN(Logic4 lv, EvalStaticLogic(*u->operand, sidx, fb));
     if (const auto uv = lv.Resize(64, lv.IsSigned()).ToU64(); uv.has_value()) {
       const uint32_t out_w = std::max<uint32_t>(32u, std::min<uint32_t>(64u, lv.Width()));
       if (u->op == lang::UnaryOp::kMinus) {
@@ -505,8 +595,8 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const 
   }
   if (const auto* b = std::get_if<lang::BinaryExpr>(&e.node);
       b != nullptr && b->lhs != nullptr && b->rhs != nullptr) {
-    SVPP_ASSIGN_OR_RETURN(Logic4 llv, EvalStaticLogic(*b->lhs, sidx));
-    SVPP_ASSIGN_OR_RETURN(Logic4 rlv, EvalStaticLogic(*b->rhs, sidx));
+    SVPP_ASSIGN_OR_RETURN(Logic4 llv, EvalStaticLogic(*b->lhs, sidx, fb));
+    SVPP_ASSIGN_OR_RETURN(Logic4 rlv, EvalStaticLogic(*b->rhs, sidx, fb));
     const auto lu = llv.Resize(64, llv.IsSigned()).ToU64();
     const auto ru = rlv.Resize(64, rlv.IsSigned()).ToU64();
     if (lu.has_value() && ru.has_value()) {
@@ -531,11 +621,12 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx) const 
       }
     }
   }
-  return EvalStaticLogicRealIp(e, sidx);
+  return EvalStaticLogicRealIp(e, sidx, fb);
 }
 
-Result<int64_t> Lowerer::EvalStaticI64(const lang::Expr& e, size_t sidx) const {
-  SVPP_ASSIGN_OR_RETURN(Logic4 lv, EvalStaticLogic(e, sidx));
+Result<int64_t> Lowerer::EvalStaticI64(const lang::Expr& e, size_t sidx,
+                                       const LocalFrameBuilder* fb) const {
+  SVPP_ASSIGN_OR_RETURN(Logic4 lv, EvalStaticLogic(e, sidx, fb));
   const auto u = lv.Resize(64, lv.IsSigned()).ToU64();
   if (!u.has_value()) {
     return std::unexpected(Error::Make(ErrorCode::kElaboration, "constant has X/Z", e.loc));
@@ -567,8 +658,8 @@ uint32_t Lowerer::InferAstExprWidth(const lang::Expr& e, size_t sidx,
   if (const auto* sl = std::get_if<lang::SliceExpr>(&e.node); sl != nullptr) {
     if (sl->kind == lang::SliceKind::kConstRange) {
       if (sl->lhs != nullptr && sl->rhs != nullptr) {
-        const auto a = EvalStaticI64(*sl->lhs, sidx);
-        const auto b = EvalStaticI64(*sl->rhs, sidx);
+        const auto a = EvalStaticI64(*sl->lhs, sidx, fb);
+        const auto b = EvalStaticI64(*sl->rhs, sidx, fb);
         if (a.has_value() && b.has_value()) {
           const uint64_t diff = (*a >= *b)
                                     ? (static_cast<uint64_t>(*a) - static_cast<uint64_t>(*b))
@@ -578,7 +669,7 @@ uint32_t Lowerer::InferAstExprWidth(const lang::Expr& e, size_t sidx,
       }
     } else if (sl->rhs != nullptr) {
       // Dynamic indexed part-select `v[idx +: W]` / `v[idx -: W]`: width is `*sl->rhs`.
-      if (const auto b = EvalStaticI64(*sl->rhs, sidx); b.has_value()) {
+      if (const auto b = EvalStaticI64(*sl->rhs, sidx, fb); b.has_value()) {
         return static_cast<uint32_t>(std::max<int64_t>(1, *b));
       }
     }

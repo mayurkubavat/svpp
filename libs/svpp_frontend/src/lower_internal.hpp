@@ -46,6 +46,29 @@
 
 namespace svpp::frontend::detail {
 
+/// Discriminated outcome of IEEE 1800-2023 §20.7 array query evaluation.
+struct ArrayQueryEvalResult {
+  /// One resolved packed or unpacked dimension entry for runtime `dim` dispatch.
+  struct DimEntry {
+    int64_t left = 0;
+    int64_t right = 0;
+    bool is_empty = false;
+    bool is_assoc = false;
+    int64_t assoc_size = 0;
+    bool is_dyn = false;
+    ir::HvlKind dyn_kind = ir::HvlKind::kNone;
+  };
+
+  bool is_query_fn = false;           ///< True when callee is one of the 8 §20.7 query functions.
+  bool resolved = false;              ///< True when target dimensions were resolved.
+  std::optional<Logic4> const_value;  ///< Static 32-bit signed result (including 32'bx for OOB).
+  std::optional<ir::HvlKind>
+      dyn_dim1;                    ///< Set when dim 1 requires runtime `.size()`/`.num()`/`.len()`.
+  bool needs_runtime_dim = false;  ///< True when dim arg is a non-constant runtime expression.
+  std::vector<DimEntry> static_dims;  ///< Per-dimension descriptors for runtime dim dispatch.
+  std::string error_msg;              ///< Non-empty when identifier is unknown or arity invalid.
+};
+
 /// Stateful multi-pass AST-to-`ir::SimDesign` lowerer (split across `lower_*.cpp` TUs).
 class Lowerer {
  public:
@@ -462,6 +485,10 @@ class Lowerer {
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                          SourceLoc loc);
   [[nodiscard]] bool IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::pair<int32_t, bool> ResolvePackedBounds(const lang::Expr& base,
+                                                             std::optional<size_t> sidx,
+                                                             const LocalFrameBuilder* fb,
+                                                             const std::string& pkg_ctx) const;
   Result<ir::IrExprPtr> LowerPackedBitSelect(const lang::IndexExpr& node,
                                              std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                              const std::string& pkg_ctx, SourceLoc loc);
@@ -564,21 +591,31 @@ class Lowerer {
                                                            LocalFrameBuilder* fb,
                                                            const std::string& pkg_ctx,
                                                            SourceLoc loc);
+  [[nodiscard]] ArrayQueryEvalResult EvalArrayQuery(const lang::CallExpr& call,
+                                                    std::optional<size_t> sidx,
+                                                    const LocalFrameBuilder* fb,
+                                                    const std::string& pkg_ctx) const;
   std::optional<Result<ir::IrExprPtr>> TryLowerArrayQueryCall(const lang::CallExpr& call,
                                                               std::optional<size_t> sidx,
                                                               LocalFrameBuilder* fb,
                                                               const std::string& pkg_ctx,
                                                               SourceLoc loc);
+  void ApplyPackedDims(lang::ResolvedType& rt, const lang::DataType& dt,
+                       std::optional<size_t> sidx) const;
   lang::ResolvedType ResolveAstTypeQuick(const lang::DataType& dt,
                                          std::optional<size_t> sidx) const;
   [[nodiscard]] ParsedTimeLiteral EvalTimeLiteral(
       std::string_view raw, std::optional<size_t> sidx = std::nullopt) const noexcept;
   [[nodiscard]] uint64_t EvalTimeLiteralTicks(
       std::string_view raw, std::optional<size_t> sidx = std::nullopt) const noexcept;
-  Result<Logic4> EvalStaticLogic(const lang::Expr& e, size_t sidx) const;
-  Result<Logic4> EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx) const;
-  Result<uint32_t> IndexedPartWidth(const lang::Expr& width, size_t sidx) const;
-  Result<int64_t> EvalStaticI64(const lang::Expr& e, size_t sidx) const;
+  Result<Logic4> EvalStaticLogic(const lang::Expr& e, size_t sidx,
+                                 const LocalFrameBuilder* fb = nullptr) const;
+  Result<Logic4> EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
+                                       const LocalFrameBuilder* fb = nullptr) const;
+  Result<uint32_t> IndexedPartWidth(const lang::Expr& width, size_t sidx,
+                                    const LocalFrameBuilder* fb = nullptr) const;
+  Result<int64_t> EvalStaticI64(const lang::Expr& e, size_t sidx,
+                                const LocalFrameBuilder* fb = nullptr) const;
   uint32_t QueueCapacity(std::span<const lang::RangeDim> dims, size_t sidx) const;
   uint32_t InnerQueueCapacity(const lang::DataType& dt,
                               const lang::CompactVector<lang::RangeDim>& var_udims,

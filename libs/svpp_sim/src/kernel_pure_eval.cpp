@@ -440,6 +440,16 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
               if (eq.HasUnknown()) {
                 saw_unknown = true;
               }
+            } else if (r.is_tol_plus_minus || r.is_tol_plus_pct) {
+              const Logic4 val = EvalPureExpr(ctx, *r.low);
+              const Logic4 tol = EvalPureExpr(ctx, *r.high);
+              const Logic4 in_r = EvalTolRangeLogic4(lhs, val, tol, r.is_tol_plus_pct);
+              if (in_r.IsTrue()) {
+                return Bool1(true);
+              }
+              if (in_r.HasUnknown()) {
+                saw_unknown = true;
+              }
             } else {
               const Logic4 lo = EvalPureExpr(ctx, *r.low);
               const Logic4 hi = EvalPureExpr(ctx, *r.high);

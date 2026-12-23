@@ -58,6 +58,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
   };
 
   // 2. Slice or bit-select on packed struct field or signal/local/array!
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
   if (const auto* sl = std::get_if<lang::SliceExpr>(&expr.node); sl != nullptr) {
     SVPP_ASSIGN_OR_RETURN(ir::IrLvalue base_lv, LowerLvalue(*sl->base, sidx, fb));
     if (base_lv.is_real) {
@@ -65,14 +66,14 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", expr.loc));
     }
     if (sl->kind == lang::SliceKind::kConstRange) {
-      SVPP_ASSIGN_OR_RETURN(const int64_t b, EvalStaticI64(*sl->rhs, sidx.value_or(0)));
-      SVPP_ASSIGN_OR_RETURN(const int64_t a, EvalStaticI64(*sl->lhs, sidx.value_or(0)));
+      SVPP_ASSIGN_OR_RETURN(const int64_t b, EvalStaticI64(*sl->rhs, eval_sidx, fb));
+      SVPP_ASSIGN_OR_RETURN(const int64_t a, EvalStaticI64(*sl->lhs, eval_sidx, fb));
       const auto w = static_cast<uint32_t>(std::abs(a - b) + 1);
       select_constant(base_lv, std::min(a, b), w);
       return base_lv;
     }
-    SVPP_ASSIGN_OR_RETURN(const uint32_t w, IndexedPartWidth(*sl->rhs, sidx.value_or(0)));
-    if (auto a = EvalStaticI64(*sl->lhs, sidx.value_or(0)); a.has_value()) {
+    SVPP_ASSIGN_OR_RETURN(const uint32_t w, IndexedPartWidth(*sl->rhs, eval_sidx, fb));
+    if (auto a = EvalStaticI64(*sl->lhs, eval_sidx, fb); a.has_value()) {
       const int64_t low =
           sl->kind == lang::SliceKind::kIndexedPlus ? *a : *a - static_cast<int64_t>(w) + 1;
       select_constant(base_lv, low, w);
@@ -237,7 +238,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         chain->leaf_field->packed_elem_width > 0u) {
       const uint32_t ew = chain->leaf_field->packed_elem_width;
       SVPP_ASSIGN_OR_RETURN(ir::IrLvalue root_lv, LowerLvalue(*chain->root_expr, sidx, fb));
-      if (auto cidx = EvalStaticI64(*ix->index, sidx.value_or(0)); cidx.has_value()) {
+      if (auto cidx = EvalStaticI64(*ix->index, eval_sidx, fb); cidx.has_value()) {
         const int64_t base = FieldIndexBase(*chain->leaf_field);
         if (!chain->leaf_field->unpacked_dims.empty() &&
             (*cidx < base || *cidx >= base + chain->leaf_field->unpacked_dims.front().count)) {
@@ -484,7 +485,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", expr.loc));
     }
-    if (auto cidx = EvalStaticI64(*ix->index, sidx.value_or(0)); cidx.has_value()) {
+    if (auto cidx = EvalStaticI64(*ix->index, eval_sidx, fb); cidx.has_value()) {
       select_constant(base_lv, *cidx, 1);
     } else {
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr dyn_idx, LowerExpr(*ix->index, sidx, fb, nullptr, ""));

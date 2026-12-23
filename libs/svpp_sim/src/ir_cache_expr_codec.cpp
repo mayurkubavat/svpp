@@ -290,6 +290,8 @@ Status WriteExpr(BinWriter& w, const ir::IrExpr* expr) {
           for (const auto& rg : n.ranges) {
             SVPP_RETURN_IF_ERROR(WriteExpr(w, rg.low.get()));
             SVPP_RETURN_IF_ERROR(WriteExpr(w, rg.high.get()));
+            const uint8_t flags = (rg.is_tol_plus_minus ? 1u : 0u) | (rg.is_tol_plus_pct ? 2u : 0u);
+            w.U8(flags);
           }
         } else if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
           w.U8(16u);
@@ -507,7 +509,13 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
       for (uint32_t i = 0; i < nr; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto lo, ReadExpr(r));
         SVPP_ASSIGN_OR_RETURN(auto hi, ReadExpr(r));
-        in.ranges.push_back(ir::InsideIrRange{.low = std::move(lo), .high = std::move(hi)});
+        const uint8_t flags = r.U8();
+        in.ranges.push_back(ir::InsideIrRange{
+            .low = std::move(lo),
+            .high = std::move(hi),
+            .is_tol_plus_minus = (flags & 1u) != 0u,
+            .is_tol_plus_pct = (flags & 2u) != 0u,
+        });
       }
       e->node = std::move(in);
       break;
