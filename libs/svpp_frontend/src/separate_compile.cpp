@@ -229,7 +229,11 @@ Status SaveLibraryManifest(const LibraryDiskData& data) {
 
 Result<LibraryDiskData> LoadLibraryDiskData(const std::filesystem::path& lib_root_dir,
                                             std::string_view library_name) {
-  const std::filesystem::path lib_dir = lib_root_dir / std::string(library_name);
+  return LoadLibraryDiskDataAtDir(lib_root_dir / std::string(library_name), library_name);
+}
+
+Result<LibraryDiskData> LoadLibraryDiskDataAtDir(const std::filesystem::path& lib_dir,
+                                                 std::string_view library_name) {
   const std::filesystem::path manifest_path = lib_dir / "library.json";
   SVPP_ASSIGN_OR_RETURN(std::string raw_json, ReadTextFile(manifest_path));
 
@@ -384,7 +388,9 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
         Error::Make(ErrorCode::kInvalidOption, "analyze requires at least one SystemVerilog file"));
   }
   const std::string lib_name = options.work_library.empty() ? "work" : options.work_library;
-  const std::filesystem::path lib_dir = options.lib_root_dir / lib_name;
+  const auto pit = options.library_paths.find(lib_name);
+  const std::filesystem::path lib_dir =
+      (pit != options.library_paths.end()) ? pit->second : (options.lib_root_dir / lib_name);
 
   // Load existing library manifest if present so incremental `analyze` accumulates units.
   sc_detail::LibraryDiskData disk;
@@ -392,7 +398,7 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
   disk.lib.library_dir = lib_dir;
   std::error_code exists_ec;
   if (std::filesystem::exists(lib_dir / "library.json", exists_ec) && !exists_ec) {
-    auto existing = sc_detail::LoadLibraryDiskData(options.lib_root_dir, lib_name);
+    auto existing = sc_detail::LoadLibraryDiskDataAtDir(lib_dir, lib_name);
     if (existing.has_value()) {
       disk = std::move(*existing);
     }
@@ -449,14 +455,27 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
 
     const uint64_t tok_hash = sc_detail::HashTokenStream(pp_out->tokens);
     const std::string rel_unit_path = fmt::format("units/{}.sv", sc_detail::HexU64(tok_hash));
-    SVPP_RETURN_IF_ERROR(sc_detail::WriteTextFile(lib_dir / rel_unit_path, content));
-    disk.lib.unit_sources.insert_or_assign(rel_unit_path, content);
+    const bool already_cached = disk.lib.unit_sources.contains(rel_unit_path) &&
+                                disk.lib.unit_sources.at(rel_unit_path) == content;
+    if (!already_cached) {
+      SVPP_RETURN_IF_ERROR(sc_detail::WriteTextFile(lib_dir / rel_unit_path, content));
+      disk.lib.unit_sources.insert_or_assign(rel_unit_path, content);
+    }
 
     std::unordered_set<std::string> unit_level_pkgs;
     std::unordered_set<std::string> unit_level_refs;
     sc_detail::CollectDepsInItems(cu->unit_items, unit_level_refs, unit_level_pkgs);
 
     auto upsert_unit = [&](AnalyzedUnitRecord rec) {
+      const bool unchanged = std::ranges::any_of(disk.lib.units, [&](const AnalyzedUnitRecord& u) {
+        return u.name == rec.name && u.kind == rec.kind && u.source_hash == rec.source_hash &&
+               u.interface_sig_hash == rec.interface_sig_hash &&
+               u.referenced_units == rec.referenced_units &&
+               u.imported_packages == rec.imported_packages;
+      });
+      if (unchanged) {
+        ++result.unchanged_units;
+      }
       if (options.overwrite_existing) {
         std::erase_if(disk.lib.units, [&](const AnalyzedUnitRecord& old) {
           return old.name == rec.name && old.kind == rec.kind;

@@ -63,6 +63,13 @@ void PreScanOutputFlags(int argc, char** argv, int start_idx, bool& json_mode, b
 /// Rejects C/C++ source files passed as positional SV inputs with an actionable `-sv_lib` hint.
 [[nodiscard]] svpp::Status CheckPositionalNotCSource(std::string_view raw);
 
+/// Detects a positional C/C++/object file: if it exists on disk, collects it into `c_sources_out`
+/// for automatic DPI compilation; if missing, returns an exit-3 diagnostic referencing `-sv_lib`.
+[[nodiscard]] bool TryConsumeExistingCSourceArg(std::string_view raw,
+                                                const std::optional<std::filesystem::path>& cli_cwd,
+                                                std::vector<std::filesystem::path>& c_sources_out,
+                                                svpp::Status& err_out);
+
 /// Parses `-D` / `+define+` macro entry, rejecting empty keys; bare `FOO` defines empty text `""`.
 [[nodiscard]] svpp::Status ParseValidatedDefine(std::string_view kv,
                                                 std::unordered_map<std::string, std::string>& out);

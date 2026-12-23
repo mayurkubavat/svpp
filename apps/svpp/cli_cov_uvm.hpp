@@ -25,6 +25,7 @@
 #include "svpp/frontend/lower.hpp"
 #include "svpp/sim/code_coverage.hpp"
 #include "svpp/sim/kernel.hpp"
+#include "svpp/sim/ucis_db.hpp"
 #ifdef SVPP_HAS_FC4SC
 #include "svpp/fc4sc/fc4sc_collector.hpp"
 #endif
@@ -358,15 +359,20 @@ inline svpp::Status PrepareUvmCompileInputs(const char* argv0, const CovUvmCliOp
   return svpp::OkStatus();
 }
 
-inline svpp::Status EmitCodeCovAndUcisOutputs(const CovUvmCliOptions& opts,
-                                              const svpp::sim::CodeCoverageCollector* code_cov,
-                                              const svpp::sim::CoverageCollector* func_cov,
-                                              const svpp::sim::Kernel& kernel,
-                                              bool suppress_stdout) {
+inline svpp::Status EmitCodeCovAndUcisOutputs(
+    const CovUvmCliOptions& opts, const svpp::sim::CodeCoverageCollector* code_cov,
+    const svpp::sim::CoverageCollector* func_cov, const svpp::sim::Kernel& kernel,
+    bool suppress_stdout, const svpp::sim::ExclusionSet* cm_hier_exclusions = nullptr) {
   if (!opts.NeedsCodeCoverage() || code_cov == nullptr) {
     return svpp::OkStatus();
   }
   auto rep = code_cov->BuildReport();
+  if (cm_hier_exclusions != nullptr && !cm_hier_exclusions->rules.empty()) {
+    svpp::sim::UnifiedCoverageDb tmp_db;
+    tmp_db.code = std::move(rep);
+    (void)svpp::sim::ApplyExclusions(tmp_db, *cm_hier_exclusions);
+    rep = std::move(tmp_db.code);
+  }
 
   if (opts.code_cov_json_path.has_value()) {
     SVPP_RETURN_IF_ERROR(svpp::base::EnsureParentDir(*opts.code_cov_json_path));

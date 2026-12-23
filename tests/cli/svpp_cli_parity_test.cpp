@@ -520,9 +520,12 @@ endmodule
   const auto lib_dir = dir / "libs";
   const auto snap = dir / "my_top.svppsnap";
   ASSERT_EQ(RunSvppSplit({"analyze", "--lib-dir", lib_dir.string(), sv.string()}).exit_code, 0);
-  EXPECT_EQ(
-      RunSvppSplit({"elaborate", "--lib-dir", lib_dir.string(), "my_top", "extra_bad"}).exit_code,
-      3);
+  // Second positional argument is now parsed as an additional top module; missing top exits 1.
+  const auto r_missing_top =
+      RunSvppSplit({"elaborate", "--lib-dir", lib_dir.string(), "my_top", "extra_bad"});
+  EXPECT_EQ(r_missing_top.exit_code, 1) << r_missing_top.combined();
+  EXPECT_NE(r_missing_top.stderr_text.find("extra_bad"), std::string::npos)
+      << r_missing_top.stderr_text;
   ASSERT_EQ(
       RunSvppSplit({"elaborate", "--lib-dir", lib_dir.string(), "my_top", "-o", snap.string()})
           .exit_code,
@@ -895,6 +898,209 @@ endmodule
   ASSERT_EQ(r_uvm_order.exit_code, 0) << r_uvm_order.combined();
   EXPECT_NE(r_uvm_order.stdout_text.find("REL_TAG=4321"), std::string::npos)
       << r_uvm_order.stdout_text;
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST(SvppCliParityTest, MultiTopDirectFilelistAndThreeStep) {
+  const auto dir = MakeTempDir("multi_top");
+  const auto sv = dir / "multi_top.sv";
+  std::ofstream(sv) << R"(
+module glbl;
+  logic GSR = 1'b1;
+  initial begin
+    #2 GSR = 1'b0;
+  end
+endmodule
+
+module tb_a #(parameter int P = 1);
+  initial begin
+    #1 $display("A_PRE P=%0d GSR=%0b", P, glbl.GSR);
+    #3 $display("A_POST P=%0d GSR=%0b", P, glbl.GSR);
+  end
+endmodule
+
+module tb_b #(parameter int P = 2);
+  initial begin
+    #4 $display("B_VAL P=%0d", P);
+    #1 $finish;
+  end
+endmodule
+
+module unused_top;
+  initial $display("SHOULD_NOT_ELABORATE");
+endmodule
+)";
+
+  // 1. Direct 1-step multi-top via repeated `-top` + per-top `-G` overrides.
+  const auto r1 = RunSvppSplit({"-top", "tb_a", "-top", "tb_b", "-top", "glbl", "-G", "tb_a.P=11",
+                                "-G", "tb_b.P=22", sv.string()});
+  ASSERT_EQ(r1.exit_code, 0) << r1.combined();
+  EXPECT_NE(r1.stdout_text.find("A_PRE P=11 GSR=1"), std::string::npos) << r1.stdout_text;
+  EXPECT_NE(r1.stdout_text.find("A_POST P=11 GSR=0"), std::string::npos) << r1.stdout_text;
+  EXPECT_NE(r1.stdout_text.find("B_VAL P=22"), std::string::npos) << r1.stdout_text;
+  EXPECT_EQ(r1.stdout_text.find("SHOULD_NOT_ELABORATE"), std::string::npos) << r1.stdout_text;
+
+  // 2. Filelist multi-top (`-top` repeated in `.f`).
+  const auto fl = dir / "tops.f";
+  std::ofstream(fl) << "-top tb_a\n-top tb_b\n-top glbl\n" << sv.string() << "\n";
+  const auto r_fl = RunSvppSplit({"-f", fl.string()});
+  ASSERT_EQ(r_fl.exit_code, 0) << r_fl.combined();
+  EXPECT_NE(r_fl.stdout_text.find("A_POST P=1 GSR=0"), std::string::npos) << r_fl.stdout_text;
+  EXPECT_NE(r_fl.stdout_text.find("B_VAL P=2"), std::string::npos) << r_fl.stdout_text;
+  EXPECT_EQ(r_fl.stdout_text.find("SHOULD_NOT_ELABORATE"), std::string::npos) << r_fl.stdout_text;
+
+  // 3. 3-step multi-top (`analyze` -> `elaborate tb_a tb_b glbl` -> `simulate`) + binary cache.
+  const auto lib_dir = dir / "libs";
+  const auto snap = dir / "multi.svppsnap";
+  ASSERT_EQ(RunSvppSplit({"analyze", "--lib-dir", lib_dir.string(), sv.string()}).exit_code, 0);
+  const auto r_elab = RunSvppSplit({"elaborate", "--lib-dir", lib_dir.string(), "--json", "-o",
+                                    snap.string(), "tb_a", "tb_b", "glbl"});
+  ASSERT_EQ(r_elab.exit_code, 0) << r_elab.combined();
+  EXPECT_NE(r_elab.stdout_text.find("\"binary_cache\":true"), std::string::npos)
+      << r_elab.stdout_text;
+  EXPECT_TRUE(std::filesystem::exists(snap));
+  EXPECT_TRUE(std::filesystem::exists(snap.string() + ".ircache"));
+  const auto r_sim = RunSvppSplit({"simulate", snap.string()});
+  ASSERT_EQ(r_sim.exit_code, 0) << r_sim.combined();
+  EXPECT_NE(r_sim.stdout_text.find("A_POST P=1 GSR=0"), std::string::npos) << r_sim.stdout_text;
+  EXPECT_NE(r_sim.stdout_text.find("B_VAL P=2"), std::string::npos) << r_sim.stdout_text;
+  EXPECT_EQ(r_sim.stdout_text.find("SHOULD_NOT_ELABORATE"), std::string::npos) << r_sim.stdout_text;
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST(SvppCliParityTest, TwoStepSimLauncherSetupFileDpiAutoBuildCmHierHtmlAndNativeAot) {
+  const auto dir = MakeTempDir("build_stages");
+
+  // 1. 2-step `-o <simv> -Mdir <mdir> -kdb` builds launcher + binary cache + KDB without running,
+  //    then executing `./simv +TAG=42` runs with runtime plusargs!
+  const auto sim_sv = dir / "sim_top.sv";
+  std::ofstream(sim_sv) << R"(
+module sim_top;
+  int tag = 0;
+  initial begin
+    void'($value$plusargs("TAG=%d", tag));
+    $display("RUN_TAG=%0d", tag);
+    #100 $display("LATE_TICK");
+    $finish;
+  end
+endmodule
+)";
+  const auto mdir = dir / "build_mdir";
+  const auto launcher = dir / "simv_out";
+  const auto r_build =
+      RunSvppSplit({"-Mdir", mdir.string(), "-kdb", "-o", launcher.string(), sim_sv.string()});
+  ASSERT_EQ(r_build.exit_code, 0) << r_build.combined();
+  EXPECT_EQ(r_build.stdout_text.find("RUN_TAG="), std::string::npos) << r_build.stdout_text;
+  EXPECT_TRUE(std::filesystem::exists(launcher));
+  EXPECT_TRUE(std::filesystem::exists(mdir / "simv_out.svppsnap"));
+  EXPECT_TRUE(std::filesystem::exists(mdir / "simv_out.svppsnap.ircache"));
+  EXPECT_TRUE(std::filesystem::exists(mdir / "simv_out.svkdb"));
+
+#ifndef _WIN32
+  {
+    const auto out_log = dir / "launcher_run.log";
+    const std::string cmd =
+        "\"" + launcher.string() + "\" +TAG=42 +vcs+stop+10 > \"" + out_log.string() + "\" 2>&1";
+    const int rc = std::system(cmd.c_str());
+    ASSERT_EQ(rc, 0);
+    const std::string out = ReadFileStr(out_log);
+    EXPECT_NE(out.find("RUN_TAG=42"), std::string::npos) << out;
+    EXPECT_EQ(out.find("LATE_TICK"), std::string::npos) << out;
+  }
+#endif
+
+  // 2. Library setup file (`WORK > tb_lib`, per-library physical dirs) + incremental analyze.
+  const auto setup_file = dir / "synopsys_sim.setup";
+  std::ofstream(setup_file) << "-- Library map\n"
+                            << "WORK > tb_lib\n"
+                            << "rtl_lib : ./phys_rtl\n"
+                            << "tb_lib  : ./phys_tb\n"
+                            << "TIMEBASE = 1ns\n";
+  const auto rtl_sv = dir / "rtl_leaf.sv";
+  std::ofstream(rtl_sv) << "module rtl_leaf(input logic [7:0] a, output logic [7:0] y); "
+                           "assign y = a + 8'd5; endmodule\n";
+  const auto tb_sv = dir / "tb_setup.sv";
+  std::ofstream(tb_sv) << R"(
+module tb_setup;
+  logic [7:0] a = 8'd10, y;
+  rtl_leaf u(.a(a), .y(y));
+  initial begin
+    #1 $display("SETUP_Y=%0d", y);
+    $finish;
+  end
+endmodule
+)";
+  ASSERT_EQ(
+      RunSvppSplit({"analyze", "--setup", setup_file.string(), "-work", "rtl_lib", rtl_sv.string()})
+          .exit_code,
+      0);
+  const auto r_an_tb1 =
+      RunSvppSplit({"analyze", "--setup", setup_file.string(), "--json", tb_sv.string()});
+  ASSERT_EQ(r_an_tb1.exit_code, 0) << r_an_tb1.combined();
+  EXPECT_NE(r_an_tb1.stdout_text.find("\"library\":\"tb_lib\""), std::string::npos)
+      << r_an_tb1.stdout_text;
+  const auto r_an_tb2 =
+      RunSvppSplit({"analyze", "--setup", setup_file.string(), "--json", tb_sv.string()});
+  ASSERT_EQ(r_an_tb2.exit_code, 0) << r_an_tb2.combined();
+  EXPECT_NE(r_an_tb2.stdout_text.find("\"unchanged_units\":1"), std::string::npos)
+      << r_an_tb2.stdout_text;
+
+  const auto setup_snap = dir / "setup_tb.svppsnap";
+  const auto native_dir = dir / "native_out";
+  const auto r_el_setup = RunSvppSplit({"elaborate", "--setup", setup_file.string(), "-L", "tb_lib",
+                                        "-L", "rtl_lib", "--emit-native", native_dir.string(),
+                                        "--json", "-o", setup_snap.string(), "tb_setup"});
+  ASSERT_EQ(r_el_setup.exit_code, 0) << r_el_setup.combined();
+  EXPECT_NE(r_el_setup.stdout_text.find("\"native_lib\":"), std::string::npos)
+      << r_el_setup.stdout_text;
+  const auto r_sim_setup = RunSvppSplit({"simulate", setup_snap.string()});
+  ASSERT_EQ(r_sim_setup.exit_code, 0) << r_sim_setup.combined();
+  EXPECT_NE(r_sim_setup.stdout_text.find("SETUP_Y=15"), std::string::npos)
+      << r_sim_setup.stdout_text;
+
+  // 3. Automatic C DPI compile stage (existing `.c` file) + `-cm_hier` + `cov-report --html`.
+  const auto dpi_c = dir / "user_dpi.c";
+  std::ofstream(dpi_c) << "#include \"svdpi.h\"\nint user_mul(int a, int b) { return a * b; }\n";
+  const auto dpi_sv = dir / "dpi_auto.sv";
+  std::ofstream(dpi_sv) << R"(
+module excluded_sub(input logic en);
+  logic x;
+  always_comb begin
+    if (en) x = 1'b1;
+    else    x = 1'b0;
+  end
+endmodule
+
+module dpi_auto_top;
+  import "DPI-C" function int user_mul(input int a, input int b);
+  logic en = 1'b0;
+  excluded_sub u_ex(.en(en));
+  initial begin
+    $display("AUTO_DPI=%0d", user_mul(6, 7));
+    $finish;
+  end
+endmodule
+)";
+  const auto hier_file = dir / "filter.hier";
+  std::ofstream(hier_file) << "-module excluded_sub\n";
+  const auto cm_dir = dir / "cm_out";
+  const auto r_dpi = RunSvppSplit({"-Mdir", (dir / "dpi_mdir").string(), "-cm", "line+branch",
+                                   "-cm_dir", cm_dir.string(), "-cm_name", "dpi_cov", "-cm_hier",
+                                   hier_file.string(), dpi_c.string(), dpi_sv.string()});
+  ASSERT_EQ(r_dpi.exit_code, 0) << r_dpi.combined();
+  EXPECT_NE(r_dpi.stdout_text.find("AUTO_DPI=42"), std::string::npos) << r_dpi.stdout_text;
+  ASSERT_TRUE(std::filesystem::exists(cm_dir / "dpi_cov.xml"));
+
+  const auto html_out = dir / "cov_report.html";
+  const auto r_html =
+      RunSvppSplit({"cov-report", (cm_dir / "dpi_cov.xml").string(), "--html", html_out.string()});
+  ASSERT_EQ(r_html.exit_code, 0) << r_html.combined();
+  ASSERT_TRUE(std::filesystem::exists(html_out));
+  const std::string html = ReadFileStr(html_out);
+  EXPECT_NE(html.find("SV++ Coverage Report"), std::string::npos);
+  EXPECT_NE(html.find("Line"), std::string::npos);
 
   std::filesystem::remove_all(dir);
 }

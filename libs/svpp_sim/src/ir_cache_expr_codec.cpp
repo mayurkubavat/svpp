@@ -258,6 +258,14 @@ Status WriteExpr(BinWriter& w, const ir::IrExpr* expr) {
           for (const auto& a : n.args) {
             SVPP_RETURN_IF_ERROR(WriteExpr(w, a.get()));
           }
+          w.U32(static_cast<uint32_t>(n.arg_lvals.size()));
+          for (const auto& alv : n.arg_lvals) {
+            w.Bool(alv.has_value());
+            if (alv.has_value()) {
+              SVPP_RETURN_IF_ERROR(WriteLvalue(w, *alv));
+            }
+          }
+          w.U32(n.array_target.raw);
           w.U32(n.clock_sig.raw);
           w.U8(static_cast<uint8_t>(n.clock_edge));
         } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr>) {
@@ -445,6 +453,20 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
         SVPP_ASSIGN_OR_RETURN(auto a, ReadExpr(r));
         sf.args.push_back(std::move(a));
       }
+      const uint32_t nl = r.U32();
+      if (nl > 256u) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "invalid SysFuncIrExpr arg_lvals count"));
+      }
+      for (uint32_t i = 0; i < nl; ++i) {
+        if (r.Bool()) {
+          SVPP_ASSIGN_OR_RETURN(auto lv, ReadLvalue(r));
+          sf.arg_lvals.emplace_back(std::move(lv));
+        } else {
+          sf.arg_lvals.emplace_back(std::nullopt);
+        }
+      }
+      sf.array_target = ArrayId(r.U32());
       sf.clock_sig = SignalId(r.U32());
       sf.clock_edge = static_cast<ir::IrEdge>(r.U8());
       e->node = std::move(sf);

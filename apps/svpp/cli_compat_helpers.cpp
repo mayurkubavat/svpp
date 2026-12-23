@@ -141,11 +141,14 @@ svpp::Status ApplyNtbOptsValue(std::string_view val, ParsedInputs& in) {
 
 svpp::Status ApplyRuntimeFinishPlusarg(std::string_view stripped_pa,
                                        std::optional<uint64_t>& max_time) {
-  constexpr std::string_view kPrefix = "vcs+finish+";
-  if (!stripped_pa.starts_with(kPrefix)) {
+  std::string_view ticks_raw;
+  if (constexpr std::string_view kFin = "vcs+finish+"; stripped_pa.starts_with(kFin)) {
+    ticks_raw = stripped_pa.substr(kFin.size());
+  } else if (constexpr std::string_view kStop = "vcs+stop+"; stripped_pa.starts_with(kStop)) {
+    ticks_raw = stripped_pa.substr(kStop.size());
+  } else {
     return svpp::OkStatus();
   }
-  const std::string_view ticks_raw = stripped_pa.substr(kPrefix.size());
   auto parsed = ParseCliU64("+finish", ticks_raw);
   if (!parsed.has_value()) {
     return std::unexpected(svpp::Error::Make(
@@ -523,6 +526,25 @@ svpp::Status CheckPositionalNotCSource(std::string_view raw) {
                     raw)));
   }
   return svpp::OkStatus();
+}
+
+bool TryConsumeExistingCSourceArg(std::string_view raw,
+                                  const std::optional<std::filesystem::path>& cli_cwd,
+                                  std::vector<std::filesystem::path>& c_sources_out,
+                                  svpp::Status& err_out) {
+  const std::filesystem::path p(raw);
+  const std::string ext = svpp::base::ToLowerAscii(p.extension().string());
+  if (ext != ".c" && ext != ".cc" && ext != ".cpp" && ext != ".cxx" && ext != ".o" && ext != ".a") {
+    return false;
+  }
+  const std::filesystem::path resolved = ResolveCliPath(cli_cwd, raw);
+  std::error_code ec;
+  if (std::filesystem::is_regular_file(resolved, ec) && !ec) {
+    c_sources_out.push_back(resolved);
+    return true;
+  }
+  err_out = CheckPositionalNotCSource(raw);
+  return true;
 }
 
 svpp::Status ParseValidatedDefine(std::string_view kv,

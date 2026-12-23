@@ -81,8 +81,8 @@ Status CheckTypedefs(std::span<const lang::ModuleItem> items,
 }  // namespace
 
 Status Lowerer::CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_items) const {
-  if (!elab_.roots.empty()) {
-    SVPP_RETURN_IF_ERROR(CheckTypedefs(unit_items, elab_.roots.front().typedefs));
+  for (const lang::ElaboratedInstance& root : elab_.roots) {
+    SVPP_RETURN_IF_ERROR(CheckTypedefs(unit_items, root.typedefs));
   }
   for (const auto& [name, pkg] : elab_.packages) {
     if (const auto types = elab_.package_typedefs.find(name);

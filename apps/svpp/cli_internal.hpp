@@ -12,6 +12,7 @@
 
 #include <yyjson.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -75,7 +76,16 @@ struct ParsedInputs {
   std::optional<std::filesystem::path> cli_cwd;
   std::optional<std::filesystem::path> log_path;
   bool compile_only = false;
+  bool run_after_build = false;
+  bool emit_kdb = false;
   bool quiet_mode = false;
+  std::optional<std::filesystem::path> build_out_path;
+  std::optional<std::filesystem::path> build_dir;
+  std::optional<std::filesystem::path> setup_path;
+  std::optional<std::filesystem::path> cm_hier_path;
+  std::vector<std::filesystem::path> c_sources;
+  std::vector<std::string> c_flags;
+  std::vector<std::string> ld_flags;
   bool compat_code_cov = false;
   std::optional<std::string> compat_cm_dir;
   std::optional<std::string> compat_cm_name;
@@ -134,6 +144,19 @@ svpp::Result<svpp::sim::RunResult> RunWithOptionalVpi(svpp::ir::SimDesign& desig
                                                       svpp::sim::Kernel& kernel,
                                                       const ParsedInputs& in, int argc, char** argv,
                                                       std::string& vpi_log_out);
+
+inline void AddTopModule(svpp::frontend::CompileOptions& opts, std::string_view top) {
+  if (top.empty()) {
+    return;
+  }
+  std::string s(top);
+  if (std::ranges::find(opts.top_modules, s) == opts.top_modules.end()) {
+    opts.top_modules.push_back(s);
+  }
+  if (!opts.top_module.has_value()) {
+    opts.top_module = std::move(s);
+  }
+}
 
 void PrintBriefUsage();
 void PrintHelp();

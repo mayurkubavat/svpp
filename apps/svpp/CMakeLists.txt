@@ -1,6 +1,7 @@
 add_executable(svpp
   cli_args.cpp
   cli_batch_junit.cpp
+  cli_build_stages.cpp
   cli_compat.cpp
   cli_compat_helpers.cpp
   cli_cosim_cocotb.cpp
@@ -12,6 +13,7 @@ add_executable(svpp
   cli_kdb.cpp
   cli_log.cpp
   cli_scale.cpp
+  cli_scale_simulate.cpp
   cli_sim_setup.cpp
   cli_studio.cpp
   cli_studio_diagram.cpp

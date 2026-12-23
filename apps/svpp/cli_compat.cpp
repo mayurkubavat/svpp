@@ -48,19 +48,54 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
     in.quiet_mode = true;
     return true;
   }
-  if (arg == "-R" || arg == "-run" || arg == "-batch" || arg == "-exit") {
+  if (arg == "-R" || arg == "-run") {
+    in.run_after_build = true;
     return true;
   }
-  if (arg == "-full64" || arg == "-64bit" || arg == "-lca" || arg == "-kdb" ||
-      arg == "-linedebug" || arg == "-debug_all" || arg.starts_with("-debug_access+") ||
-      arg.starts_with("-access+") || arg == "--timing" || arg == "-Wall" || arg == "-licqueue" ||
-      arg == "-licwait" || arg == "-uvmnoautocompile" || arg == "-covoverwrite") {
+  if (arg == "-batch" || arg == "-exit") {
     return true;
   }
-  if (MatchCliFlagValue(argc, argv, i, {"-access", "-assert", "-Mdir"}, val, err_out)) {
+  if (arg == "-kdb") {
+    in.emit_kdb = true;
+    return true;
+  }
+  if (arg == "-full64" || arg == "-64bit" || arg == "-lca" || arg == "-linedebug" ||
+      arg == "-debug_all" || arg.starts_with("-debug_access+") || arg.starts_with("-access+") ||
+      arg == "--timing" || arg == "-Wall" || arg == "-licqueue" || arg == "-licwait" ||
+      arg == "-uvmnoautocompile" || arg == "-covoverwrite") {
+    return true;
+  }
+  if (MatchCliFlagValue(argc, argv, i, {"-Mdir", "--build-dir"}, val, err_out)) {
+    if (err_out.has_value()) {
+      in.build_dir = ResolveCliPath(in.cli_cwd, val);
+    }
+    return true;
+  }
+  if (MatchCliFlagValue(argc, argv, i, {"--setup", "-setup"}, val, err_out)) {
+    if (err_out.has_value()) {
+      in.setup_path = ResolveCliPath(in.cli_cwd, val);
+    }
+    return true;
+  }
+  if (MatchCliFlagValue(argc, argv, i, {"-CFLAGS", "--cflags"}, val, err_out)) {
+    if (err_out.has_value()) {
+      in.c_flags.emplace_back(val);
+    }
+    return true;
+  }
+  if (MatchCliFlagValue(argc, argv, i, {"-LDFLAGS", "--ldflags"}, val, err_out)) {
+    if (err_out.has_value()) {
+      in.ld_flags.emplace_back(val);
+    }
+    return true;
+  }
+  if (MatchCliFlagValue(argc, argv, i, {"-access", "-assert"}, val, err_out)) {
     return true;
   }
   if (policy.allow_build_out && MatchCliFlagValue(argc, argv, i, {"-o"}, val, err_out)) {
+    if (err_out.has_value()) {
+      in.build_out_path = ResolveCliPath(in.cli_cwd, val);
+    }
     return true;
   }
 
@@ -111,7 +146,7 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
   if (MatchCliFlagValue(argc, argv, i, {"--top", "-top", "--top-module", "-top-module"}, val,
                         err_out)) {
     if (err_out.has_value()) {
-      in.comp_opts.top_module = std::string(val);
+      AddTopModule(in.comp_opts, val);
     }
     return true;
   }
@@ -188,6 +223,12 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
   if (MatchCliFlagValue(argc, argv, i, {"-cm_name"}, val, err_out)) {
     if (err_out.has_value()) {
       in.compat_cm_name = std::string(val);
+    }
+    return true;
+  }
+  if (MatchCliFlagValue(argc, argv, i, {"-cm_hier"}, val, err_out)) {
+    if (err_out.has_value()) {
+      in.cm_hier_path = ResolveCliPath(in.cli_cwd, val);
     }
     return true;
   }
@@ -272,7 +313,7 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
     }
     return true;
   }
-  if (arg.starts_with("+vcs+finish+")) {
+  if (arg.starts_with("+vcs+finish+") || arg.starts_with("+vcs+stop+")) {
     const std::string_view stripped = arg.substr(1u);
     err_out = ApplyRuntimeFinishPlusarg(stripped, max_time);
     if (err_out.has_value()) {
@@ -327,8 +368,8 @@ svpp::Status ApplyFilelistResultToInputs(const sv::query::FilelistResult& fl_res
   for (const auto& [k, v] : fl_res.param_overrides) {
     out.comp_opts.param_overrides.insert_or_assign(k, v);
   }
-  if (!fl_res.top_modules.empty()) {
-    out.comp_opts.top_module = fl_res.top_modules.back();
+  for (const std::string& tm : fl_res.top_modules) {
+    AddTopModule(out.comp_opts, tm);
   }
   if (fl_res.timescale.has_value()) {
     SVPP_ASSIGN_OR_RETURN(out.comp_opts.timescale_override, ParseTimescaleFlag(*fl_res.timescale));

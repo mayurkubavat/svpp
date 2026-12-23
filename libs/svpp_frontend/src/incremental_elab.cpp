@@ -35,6 +35,16 @@ void ElabCache::Clear() noexcept {
   partitions_by_path_.clear();
   partitions_by_hash_.clear();
   unit_source_hashes_.clear();
+  if (sema_cache_ != nullptr) {
+    sema_cache_->Clear();
+  }
+}
+
+lang::PartitionedElabCache* ElabCache::SemaPartitionCache() {
+  if (sema_cache_ == nullptr) {
+    sema_cache_ = std::make_shared<lang::PartitionedElabCache>();
+  }
+  return sema_cache_.get();
 }
 
 bool ElabCache::HasPartition(std::string_view instance_path,
@@ -374,14 +384,37 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
   if (search_order.empty()) {
     search_order.emplace_back("work");
   }
+  // Auto-include any library explicitly referenced via `<lib>.<top>` if present in `library_paths`.
+  auto maybe_add_top_lib = [&](const std::string& spec) {
+    const size_t dot = spec.find('.');
+    if (dot != std::string::npos && dot > 0u && dot + 1u < spec.size()) {
+      const std::string req_lib = spec.substr(0, dot);
+      if (std::ranges::find(search_order, req_lib) == search_order.end()) {
+        search_order.push_back(req_lib);
+      }
+    }
+  };
+  if (options.top_module.has_value()) {
+    maybe_add_top_lib(*options.top_module);
+  }
+  for (const std::string& tm : options.top_modules) {
+    maybe_add_top_lib(tm);
+  }
 
-  // Load requested logical libraries in strict `-L` search order.
+  // Load requested logical libraries in strict `-L` search order, honoring per-library
+  // physical path overrides from setup files when provided.
   std::vector<sc_detail::LibraryDiskData> libs;
   libs.reserve(search_order.size());
   for (const std::string& lib_name : search_order) {
-    SVPP_ASSIGN_OR_RETURN(auto disk,
-                          sc_detail::LoadLibraryDiskData(options.lib_root_dir, lib_name));
-    libs.push_back(std::move(disk));
+    const auto pit = options.library_paths.find(lib_name);
+    if (pit != options.library_paths.end()) {
+      SVPP_ASSIGN_OR_RETURN(auto disk, sc_detail::LoadLibraryDiskDataAtDir(pit->second, lib_name));
+      libs.push_back(std::move(disk));
+    } else {
+      SVPP_ASSIGN_OR_RETURN(auto disk,
+                            sc_detail::LoadLibraryDiskData(options.lib_root_dir, lib_name));
+      libs.push_back(std::move(disk));
+    }
   }
 
   // Optional disk-backed cache when caller passed `cache_dir` instead of in-memory `ElabCache*`.
@@ -410,27 +443,73 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
     }
   }
 
-  // Pick root unit (`top_module` / `config_name`, or first module in first library).
-  std::string root_name;
+  // Pick root unit(s) (`config_name`, explicit `top_module`/`top_modules`, or first module in
+  // first library). Supports `<lib>.<unit>` qualification as well as bare unit names.
+  std::vector<std::string> requested_roots;
+  auto push_req_root = [&](const std::string& name) {
+    if (!name.empty() && std::ranges::find(requested_roots, name) == requested_roots.end()) {
+      requested_roots.push_back(name);
+    }
+  };
   if (options.config_name.has_value() && unit_index.contains(*options.config_name)) {
-    root_name = *options.config_name;
-  } else if (options.top_module.has_value()) {
-    root_name = *options.top_module;
-  } else if (!libs.empty() && !libs[0].lib.units.empty()) {
-    for (const AnalyzedUnitRecord& u : libs[0].lib.units) {
-      if (u.kind == DesignUnitKind::kModule) {
-        root_name = u.name;
-        break;
+    push_req_root(*options.config_name);
+  } else {
+    if (options.top_module.has_value()) {
+      push_req_root(*options.top_module);
+    }
+    for (const std::string& tm : options.top_modules) {
+      push_req_root(tm);
+    }
+    if (requested_roots.empty() && !libs.empty() && !libs[0].lib.units.empty()) {
+      for (const AnalyzedUnitRecord& u : libs[0].lib.units) {
+        if (u.kind == DesignUnitKind::kModule) {
+          push_req_root(u.name);
+          break;
+        }
       }
     }
   }
-  if (root_name.empty() || !unit_index.contains(root_name)) {
+
+  auto resolve_root_unit = [&](std::string_view spec) -> std::optional<ResolvedUnit> {
+    if (const auto it = unit_index.find(std::string(spec)); it != unit_index.end()) {
+      return it->second;
+    }
+    const size_t dot = spec.find('.');
+    if (dot != std::string_view::npos && dot > 0u && dot + 1u < spec.size()) {
+      const std::string_view req_lib = spec.substr(0, dot);
+      const std::string_view req_unit = spec.substr(dot + 1u);
+      for (size_t li = 0; li < libs.size(); ++li) {
+        if (libs[li].lib.name != req_lib) {
+          continue;
+        }
+        if (const AnalyzedUnitRecord* rec = libs[li].lib.FindUnit(req_unit); rec != nullptr) {
+          return ResolvedUnit{.lib_idx = li, .rec = rec};
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
+  std::vector<ResolvedUnit> resolved_roots;
+  std::vector<std::string> resolved_root_names;
+  for (const std::string& rspec : requested_roots) {
+    const auto ru = resolve_root_unit(rspec);
+    if (!ru.has_value()) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration,
+                      fmt::format("top unit '{}' not found across logical libraries", rspec)));
+    }
+    resolved_roots.push_back(*ru);
+    if (std::ranges::find(resolved_root_names, ru->rec->name) == resolved_root_names.end()) {
+      resolved_root_names.push_back(ru->rec->name);
+    }
+  }
+  if (resolved_roots.empty()) {
     return std::unexpected(
-        Error::Make(ErrorCode::kElaboration,
-                    fmt::format("top unit '{}' not found across logical libraries", root_name)));
+        Error::Make(ErrorCode::kElaboration, "no top unit found across logical libraries"));
   }
 
-  // Transitive cross-library dependency closure starting from `root_name`.
+  // Transitive cross-library dependency closure starting from all requested roots.
   std::deque<ResolvedUnit> queue;
   std::unordered_set<std::string> visited_units;
   std::unordered_set<std::string> visited_pkgs;
@@ -445,17 +524,22 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
       }
     }
   };
+  auto enqueue_resolved_unit = [&](const ResolvedUnit& ru) {
+    if (visited_units.insert(ru.rec->name).second) {
+      queue.push_back(ru);
+      ordered_units.push_back(ru);
+    }
+  };
   auto enqueue_unit = [&](const std::string& uname) {
-    if (visited_units.insert(uname).second) {
-      if (const auto it = unit_index.find(uname); it != unit_index.end()) {
-        queue.push_back(it->second);
-        ordered_units.push_back(it->second);
-      }
+    if (const auto it = unit_index.find(uname); it != unit_index.end()) {
+      enqueue_resolved_unit(it->second);
     }
   };
 
-  // Also include all packages in searched libraries that any referenced unit imports.
-  enqueue_unit(root_name);
+  // Seed closure from every root unit and include all transitively referenced units/packages.
+  for (const ResolvedUnit& root_ru : resolved_roots) {
+    enqueue_resolved_unit(root_ru);
+  }
   while (!queue.empty()) {
     const ResolvedUnit cur = queue.front();
     queue.pop_front();
@@ -509,14 +593,18 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
 
   // Assemble deduplicated source entries (packages first, then design units) & track unit cache.
   ElaboratedSnapshot snap;
-  snap.top_module = options.top_module.value_or(root_name);
+  snap.top_modules = resolved_root_names;
+  snap.top_module = resolved_root_names.front();
   snap.library_search_order = search_order;
   snap.effective_compile_opts = options.compile_opts;
-  if (!snap.effective_compile_opts.top_module.has_value()) {
-    snap.effective_compile_opts.top_module = snap.top_module;
-  }
+  snap.effective_compile_opts.top_module = snap.top_module;
+  snap.effective_compile_opts.top_modules = snap.top_modules;
+  snap.runtime_defaults = options.runtime_defaults;
   if (options.config_name.has_value()) {
     snap.effective_compile_opts.config_name = options.config_name;
+  }
+  if (active_cache != nullptr) {
+    snap.effective_compile_opts.partition_cache = active_cache->SemaPartitionCache();
   }
 
   std::unordered_map<std::string, uint64_t> unit_source_hashes;
@@ -589,6 +677,8 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
   if (!comp.design.has_value() || comp.diagnostics.HasErrors()) {
     return std::unexpected(comp.diagnostics.FirstError());
   }
+  snap.cache_stats.sema_cache_hits = static_cast<uint32_t>(comp.sema_partition_cache_hits);
+  snap.cache_stats.sema_cache_misses = static_cast<uint32_t>(comp.sema_partition_cache_misses);
   snap.design = std::move(*comp.design);
   snap.design_hash = ComputeSimDesignHash(snap.design);
 

@@ -41,6 +41,7 @@ extern char** environ;
 #include <string_view>
 #include <vector>
 
+#include "cli_build_stages.hpp"
 #include "cli_compat.hpp"
 #include "cli_cov_uvm.hpp"
 #include "cli_internal.hpp"
@@ -457,9 +458,13 @@ int main(int argc, char** argv) {
         return static_cast<int>(svpp::ExitCode::kUsage);
       }
     }
-    if (auto cst = CheckPositionalNotCSource(arg); !cst.has_value()) {
-      PrintCliError(cst.error(), in.diag_opts, json_mode || stats_json);
-      return static_cast<int>(cst.error().CliExitCode());
+    svpp::Status c_err = svpp::OkStatus();
+    if (TryConsumeExistingCSourceArg(arg, in.cli_cwd, in.c_sources, c_err)) {
+      if (!c_err.has_value()) {
+        PrintCliError(c_err.error(), in.diag_opts, json_mode || stats_json);
+        return static_cast<int>(c_err.error().CliExitCode());
+      }
+      continue;
     }
     in.files.push_back(ResolveCliPath(in.cli_cwd, arg));
   }
@@ -526,6 +531,32 @@ int main(int argc, char** argv) {
 #endif
   }
 
+  if (auto setup = DiscoverLibrarySetup(in.cli_cwd, in.setup_path); !setup.has_value()) {
+    PrintCliError(setup.error(), in.diag_opts, json_mode || stats_json);
+    return static_cast<int>(setup.error().CliExitCode());
+  } else if (setup->has_value() && !in.comp_opts.timescale_override.has_value() &&
+             (*setup)->timebase_exp.has_value()) {
+    in.comp_opts.timescale_override = svpp::ir::TimescaleInfo{
+        .unit_exp = *(*setup)->timebase_exp,
+        .precision_exp = (*setup)->time_resolution_exp.value_or(*(*setup)->timebase_exp),
+    };
+  }
+
+  const std::filesystem::path eff_build_dir =
+      in.build_dir.value_or(in.build_out_path.has_value()
+                                ? std::filesystem::path(in.build_out_path->string() + ".svpp_build")
+                                : ResolveCliPath(in.cli_cwd, ".svpp_build"));
+
+  if (!in.c_sources.empty()) {
+    auto compiled_dpi =
+        CompileUserDpiSources(in.c_sources, in.c_flags, in.ld_flags, eff_build_dir, argv[0]);
+    if (!compiled_dpi.has_value()) {
+      PrintCliError(compiled_dpi.error(), in.diag_opts, json_mode || stats_json);
+      return static_cast<int>(compiled_dpi.error().CliExitCode());
+    }
+    in.sv_libs.push_back(std::move(*compiled_dpi));
+  }
+
   svpp::frontend::CompileResult comp =
       svpp::frontend::CompileFilesWithDiagnostics(in.files, in.comp_opts);
   if (!comp.design.has_value() || comp.diagnostics.HasErrors()) {
@@ -535,6 +566,35 @@ int main(int argc, char** argv) {
   }
   if (!comp.diagnostics.Empty()) {
     PrintDiagnostics(comp.diagnostics, comp.sources.get(), in.diag_opts, false, false);
+  }
+  if (in.emit_kdb && (in.build_out_path.has_value() || in.build_dir.has_value())) {
+    const std::string stem =
+        in.build_out_path.has_value() ? in.build_out_path->stem().string() : "design";
+    (void)EmitKdbSnapshotFile(in, eff_build_dir / (stem + ".svkdb"));
+  }
+  if (in.build_out_path.has_value()) {
+    auto snap = BuildSnapshotFromDirectCompile(in, cov_uvm_opts, *comp.design);
+    if (!snap.has_value()) {
+      PrintCliError(snap.error(), in.diag_opts, json_mode || stats_json);
+      return static_cast<int>(snap.error().CliExitCode());
+    }
+    const std::filesystem::path snap_path =
+        eff_build_dir / (in.build_out_path->filename().string() + ".svppsnap");
+    // Save snapshot + binary IR cache sidecar (move design temporarily to avoid deep copy).
+    snap->design = std::move(*comp.design);
+    if (auto sst = SaveSnapshotWithBinaryCache(*snap, snap_path); !sst.has_value()) {
+      PrintCliError(sst.error(), in.diag_opts, json_mode || stats_json);
+      return static_cast<int>(sst.error().CliExitCode());
+    }
+    comp.design = std::move(snap->design);
+    if (auto lst = EmitExecutableSimLauncher(*in.build_out_path, argv[0], snap_path);
+        !lst.has_value()) {
+      PrintCliError(lst.error(), in.diag_opts, json_mode || stats_json);
+      return static_cast<int>(lst.error().CliExitCode());
+    }
+    if (!in.run_after_build) {
+      return static_cast<int>(svpp::ExitCode::kOk);
+    }
   }
   if (in.compile_only) {
     return static_cast<int>(svpp::ExitCode::kOk);
@@ -645,9 +705,18 @@ int main(int argc, char** argv) {
       }
     }
 
-    if (auto cst =
-            EmitCodeCovAndUcisOutputs(cov_uvm_opts, sess.code_cov.get(), sess.cov_collector.get(),
-                                      *sess.kernel, json_mode || stats_json);
+    std::optional<svpp::sim::ExclusionSet> cm_hier_excl;
+    if (in.cm_hier_path.has_value()) {
+      auto parsed = ParseCmHierFile(*in.cm_hier_path, design);
+      if (!parsed.has_value()) {
+        PrintCliError(parsed.error(), in.diag_opts, json_mode || stats_json);
+        return static_cast<int>(parsed.error().CliExitCode());
+      }
+      cm_hier_excl = std::move(*parsed);
+    }
+    if (auto cst = EmitCodeCovAndUcisOutputs(
+            cov_uvm_opts, sess.code_cov.get(), sess.cov_collector.get(), *sess.kernel,
+            json_mode || stats_json, cm_hier_excl.has_value() ? &*cm_hier_excl : nullptr);
         !cst.has_value()) {
       PrintCliError(cst.error(), in.diag_opts, json_mode || stats_json);
       return static_cast<int>(cst.error().CliExitCode());

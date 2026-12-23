@@ -584,7 +584,7 @@ endmodule
   const std::filesystem::path cache_path = tmp.dir / "design.svir";
   auto meta = SaveSimDesignCache(*orig_design, cache_path, src_fp);
   ASSERT_TRUE(meta.has_value()) << meta.error().Format();
-  EXPECT_EQ(meta->schema_version, 2u);
+  EXPECT_EQ(meta->schema_version, 3u);
   EXPECT_EQ(meta->content_sha256.size(), 64u);
   EXPECT_EQ(meta->source_fingerprint, src_fp);
 

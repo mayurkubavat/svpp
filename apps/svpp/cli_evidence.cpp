@@ -6,14 +6,17 @@
 #include <fmt/format.h>
 #include <yyjson.h>
 
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "cli_build_stages.hpp"
 #include "cli_internal.hpp"
 #include "svpp/ai/ollama.hpp"
+#include "svpp/base/fs_util.hpp"
 #include "svpp/query/query.hpp"
 #include "svpp/sim/ucis_db.hpp"
 #ifdef SVPP_HAS_FC4SC
@@ -400,6 +403,7 @@ int HandleCovMergeSubcommand(int argc, char** argv) {
 int HandleCovReportSubcommand(int argc, char** argv) {
   std::vector<std::string> inputs;
   std::string exclude_path;
+  std::string html_out;
   bool json_out = false;
   bool rank_mode = false;
   for (int i = 2; i < argc; ++i) {
@@ -408,6 +412,12 @@ int HandleCovReportSubcommand(int argc, char** argv) {
       json_out = true;
     } else if (arg == "--rank") {
       rank_mode = true;
+    } else if (arg == "--html") {
+      if (i + 1 >= argc) {
+        fmt::print(stderr, "error: missing argument for option '--html'\n");
+        return static_cast<int>(svpp::ExitCode::kUsage);
+      }
+      html_out = argv[++i];
     } else if (arg == "--exclude") {
       if (i + 1 >= argc) {
         fmt::print(stderr, "error: missing argument for option '--exclude'\n");
@@ -423,8 +433,8 @@ int HandleCovReportSubcommand(int argc, char** argv) {
   }
   if (inputs.empty()) {
     fmt::print(stderr,
-               "usage: sv++ cov-report <db.xml> [db2.xml ...] [--json] [--exclude <file>] "
-               "[--rank]\n");
+               "usage: sv++ cov-report <db.xml> [db2.xml ...] [--json] [--html <out.html>] "
+               "[--exclude <file>] [--rank]\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
   std::optional<svpp::sim::ExclusionSet> excl;
@@ -435,6 +445,31 @@ int HandleCovReportSubcommand(int argc, char** argv) {
       return static_cast<int>(loaded.error().CliExitCode());
     }
     excl = std::move(*loaded);
+  }
+  if (!html_out.empty()) {
+    auto db = svpp::sim::ReadUnifiedUcisXml(inputs[0]);
+    if (!db.has_value()) {
+      fmt::print(stderr, "{}\n", db.error().Format());
+      return static_cast<int>(db.error().CliExitCode());
+    }
+    if (excl.has_value()) {
+      (void)svpp::sim::ApplyExclusions(*db, *excl);
+    }
+    const std::filesystem::path hp(html_out);
+    if (auto est = svpp::base::EnsureParentDir(hp); !est.has_value()) {
+      fmt::print(stderr, "{}\n", est.error().Format());
+      return static_cast<int>(est.error().CliExitCode());
+    }
+    std::ofstream ofs(hp, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      const auto err = svpp::Error::Make(svpp::ErrorCode::kIo,
+                                         fmt::format("failed to open HTML report '{}'", html_out));
+      fmt::print(stderr, "{}\n", err.Format());
+      return static_cast<int>(err.CliExitCode());
+    }
+    ofs << FormatCoverageReportHtml(*db);
+    ofs.flush();
+    return ofs.good() ? 0 : static_cast<int>(svpp::ExitCode::kCompile);
   }
   if (rank_mode) {
     auto ranked = svpp::sim::RankUcisFilesByCoverage(inputs, svpp::sim::RankingScope::kCombined,

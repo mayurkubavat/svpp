@@ -259,8 +259,9 @@ int HandleCheckSubcommand(int argc, char** argv) {
                                                        : svpp::ExitCode::kOk);
   }
 
-  in.comp_opts.allow_no_modules =
-      !in.comp_opts.top_module.has_value() && !in.comp_opts.config_name.has_value();
+  in.comp_opts.allow_no_modules = !in.comp_opts.top_module.has_value() &&
+                                  in.comp_opts.top_modules.empty() &&
+                                  !in.comp_opts.config_name.has_value();
   const auto comp = svpp::frontend::CompileFilesWithDiagnostics(in.files, in.comp_opts);
   report(comp);
   if (!comp.Ok()) {

@@ -24,6 +24,15 @@ Status SaveElaboratedSnapshot(const ElaboratedSnapshot& snapshot,
   yyjson_mut_obj_add_str(doc, root, "schema", "svpp.snapshot/1");
   yyjson_mut_obj_add_strncpy(doc, root, "top_module", snapshot.top_module.data(),
                              snapshot.top_module.size());
+  yyjson_mut_val* tms = yyjson_mut_arr(doc);
+  if (!snapshot.top_modules.empty()) {
+    for (const std::string& tm : snapshot.top_modules) {
+      yyjson_mut_arr_add_strncpy(doc, tms, tm.data(), tm.size());
+    }
+  } else if (!snapshot.top_module.empty()) {
+    yyjson_mut_arr_add_strncpy(doc, tms, snapshot.top_module.data(), snapshot.top_module.size());
+  }
+  yyjson_mut_obj_add_val(doc, root, "top_modules", tms);
   yyjson_mut_obj_add_uint(doc, root, "design_hash", snapshot.design_hash);
   yyjson_mut_obj_add_sint(doc, root, "timescale_unit_exp", snapshot.design.timescale.unit_exp);
   yyjson_mut_obj_add_sint(doc, root, "timescale_precision_exp",
@@ -121,6 +130,64 @@ Status SaveElaboratedSnapshot(const ElaboratedSnapshot& snapshot,
   }
   yyjson_mut_obj_add_val(doc, root, "resolved_sources", srcs);
 
+  // Build-time runtime defaults (UPF, SDF, DPI libs/roots, X-prop, coverage, KDB).
+  {
+    const auto& rd = snapshot.runtime_defaults;
+    yyjson_mut_val* rdo = yyjson_mut_obj(doc);
+    if (rd.upf_path.has_value()) {
+      const std::string s = rd.upf_path->string();
+      yyjson_mut_obj_add_strncpy(doc, rdo, "upf_path", s.data(), s.size());
+    }
+    if (!rd.sdf_specs.empty()) {
+      yyjson_mut_val* sa = yyjson_mut_arr(doc);
+      for (const auto& se : rd.sdf_specs) {
+        yyjson_mut_val* so = yyjson_mut_obj(doc);
+        const std::string p = se.path.string();
+        yyjson_mut_obj_add_strncpy(doc, so, "path", p.data(), p.size());
+        yyjson_mut_obj_add_strncpy(doc, so, "scope", se.scope_path.data(), se.scope_path.size());
+        yyjson_mut_obj_add_strncpy(doc, so, "corner", se.corner.data(), se.corner.size());
+        yyjson_mut_arr_append(sa, so);
+      }
+      yyjson_mut_obj_add_val(doc, rdo, "sdf_specs", sa);
+    }
+    if (!rd.sv_libs.empty()) {
+      yyjson_mut_val* la = yyjson_mut_arr(doc);
+      for (const auto& lp : rd.sv_libs) {
+        const std::string s = lp.string();
+        yyjson_mut_arr_add_strncpy(doc, la, s.data(), s.size());
+      }
+      yyjson_mut_obj_add_val(doc, rdo, "sv_libs", la);
+    }
+    if (!rd.sv_roots.empty()) {
+      yyjson_mut_val* ra = yyjson_mut_arr(doc);
+      for (const auto& rp : rd.sv_roots) {
+        const std::string s = rp.string();
+        yyjson_mut_arr_add_strncpy(doc, ra, s.data(), s.size());
+      }
+      yyjson_mut_obj_add_val(doc, rdo, "sv_roots", ra);
+    }
+    if (!rd.xprop_mode.empty()) {
+      yyjson_mut_obj_add_strncpy(doc, rdo, "xprop_mode", rd.xprop_mode.data(),
+                                 rd.xprop_mode.size());
+    }
+    yyjson_mut_obj_add_bool(doc, rdo, "enable_code_cov", rd.enable_code_cov);
+    if (rd.cm_dir.has_value()) {
+      yyjson_mut_obj_add_strncpy(doc, rdo, "cm_dir", rd.cm_dir->data(), rd.cm_dir->size());
+    }
+    if (rd.cm_name.has_value()) {
+      yyjson_mut_obj_add_strncpy(doc, rdo, "cm_name", rd.cm_name->data(), rd.cm_name->size());
+    }
+    if (rd.cm_hier_path.has_value()) {
+      const std::string s = rd.cm_hier_path->string();
+      yyjson_mut_obj_add_strncpy(doc, rdo, "cm_hier_path", s.data(), s.size());
+    }
+    if (rd.kdb_path.has_value()) {
+      const std::string s = rd.kdb_path->string();
+      yyjson_mut_obj_add_strncpy(doc, rdo, "kdb_path", s.data(), s.size());
+    }
+    yyjson_mut_obj_add_val(doc, root, "runtime_defaults", rdo);
+  }
+
   const std::string body_json = sc_detail::WriteMutJson(doc);
   const uint64_t checksum = sc_detail::Fnv1a64(std::span<const uint8_t>(
       reinterpret_cast<const uint8_t*>(body_json.data()), body_json.size()));
@@ -130,7 +197,7 @@ Status SaveElaboratedSnapshot(const ElaboratedSnapshot& snapshot,
   return sc_detail::WriteTextFile(path, framed);
 }
 
-Result<ElaboratedSnapshot> LoadElaboratedSnapshot(const std::filesystem::path& path) {
+Result<ElaboratedSnapshot> LoadElaboratedSnapshotMetaOnly(const std::filesystem::path& path) {
   SVPP_ASSIGN_OR_RETURN(std::string raw, sc_detail::ReadTextFile(path));
   constexpr std::string_view kPrefix = "SVPP_SNAP_V1:";
   const size_t nl = raw.find('\n');
@@ -159,6 +226,29 @@ Result<ElaboratedSnapshot> LoadElaboratedSnapshot(const std::filesystem::path& p
     if (!snap.top_module.empty()) {
       snap.effective_compile_opts.top_module = snap.top_module;
     }
+  }
+  if (yyjson_val* tms = yyjson_obj_get(root, "top_modules"); tms != nullptr && yyjson_is_arr(tms)) {
+    size_t idx = 0;
+    size_t max = 0;
+    yyjson_val* item = nullptr;
+    yyjson_arr_foreach(tms, idx, max, item) {
+      if (yyjson_is_str(item)) {
+        const std::string s = yyjson_get_str(item);
+        if (!s.empty() && std::ranges::find(snap.top_modules, s) == snap.top_modules.end()) {
+          snap.top_modules.push_back(s);
+        }
+      }
+    }
+  }
+  if (snap.top_modules.empty() && !snap.top_module.empty()) {
+    snap.top_modules.push_back(snap.top_module);
+  }
+  if (!snap.top_modules.empty()) {
+    if (snap.top_module.empty()) {
+      snap.top_module = snap.top_modules.front();
+    }
+    snap.effective_compile_opts.top_module = snap.top_module;
+    snap.effective_compile_opts.top_modules = snap.top_modules;
   }
   if (yyjson_val* dh = yyjson_obj_get(root, "design_hash"); dh != nullptr && yyjson_is_uint(dh)) {
     snap.design_hash = yyjson_get_uint(dh);
@@ -334,7 +424,80 @@ Result<ElaboratedSnapshot> LoadElaboratedSnapshot(const std::filesystem::path& p
       snap.resolved_sources.push_back(std::move(se));
     }
   }
+  if (yyjson_val* rdo = yyjson_obj_get(root, "runtime_defaults");
+      rdo != nullptr && yyjson_is_obj(rdo)) {
+    auto& rd = snap.runtime_defaults;
+    if (auto* v = yyjson_obj_get(rdo, "upf_path"); v && yyjson_is_str(v)) {
+      rd.upf_path = std::filesystem::path(yyjson_get_str(v));
+    }
+    if (auto* sa = yyjson_obj_get(rdo, "sdf_specs"); sa && yyjson_is_arr(sa)) {
+      size_t idx = 0;
+      size_t max = 0;
+      yyjson_val* so = nullptr;
+      yyjson_arr_foreach(sa, idx, max, so) {
+        if (!yyjson_is_obj(so)) {
+          continue;
+        }
+        SnapshotRuntimeDefaults::SdfEntry entry;
+        if (auto* v = yyjson_obj_get(so, "path"); v && yyjson_is_str(v)) {
+          entry.path = std::filesystem::path(yyjson_get_str(v));
+        }
+        if (auto* v = yyjson_obj_get(so, "scope"); v && yyjson_is_str(v)) {
+          entry.scope_path = yyjson_get_str(v);
+        }
+        if (auto* v = yyjson_obj_get(so, "corner"); v && yyjson_is_str(v)) {
+          entry.corner = yyjson_get_str(v);
+        }
+        if (!entry.path.empty()) {
+          rd.sdf_specs.push_back(std::move(entry));
+        }
+      }
+    }
+    if (auto* la = yyjson_obj_get(rdo, "sv_libs"); la && yyjson_is_arr(la)) {
+      size_t idx = 0;
+      size_t max = 0;
+      yyjson_val* v = nullptr;
+      yyjson_arr_foreach(la, idx, max, v) {
+        if (yyjson_is_str(v)) {
+          rd.sv_libs.emplace_back(yyjson_get_str(v));
+        }
+      }
+    }
+    if (auto* ra = yyjson_obj_get(rdo, "sv_roots"); ra && yyjson_is_arr(ra)) {
+      size_t idx = 0;
+      size_t max = 0;
+      yyjson_val* v = nullptr;
+      yyjson_arr_foreach(ra, idx, max, v) {
+        if (yyjson_is_str(v)) {
+          rd.sv_roots.emplace_back(yyjson_get_str(v));
+        }
+      }
+    }
+    if (auto* v = yyjson_obj_get(rdo, "xprop_mode"); v && yyjson_is_str(v)) {
+      rd.xprop_mode = yyjson_get_str(v);
+    }
+    if (auto* v = yyjson_obj_get(rdo, "enable_code_cov"); v && yyjson_is_bool(v)) {
+      rd.enable_code_cov = yyjson_get_bool(v);
+    }
+    if (auto* v = yyjson_obj_get(rdo, "cm_dir"); v && yyjson_is_str(v)) {
+      rd.cm_dir = yyjson_get_str(v);
+    }
+    if (auto* v = yyjson_obj_get(rdo, "cm_name"); v && yyjson_is_str(v)) {
+      rd.cm_name = yyjson_get_str(v);
+    }
+    if (auto* v = yyjson_obj_get(rdo, "cm_hier_path"); v && yyjson_is_str(v)) {
+      rd.cm_hier_path = std::filesystem::path(yyjson_get_str(v));
+    }
+    if (auto* v = yyjson_obj_get(rdo, "kdb_path"); v && yyjson_is_str(v)) {
+      rd.kdb_path = std::filesystem::path(yyjson_get_str(v));
+    }
+  }
   yyjson_doc_free(doc);
+  return snap;
+}
+
+Result<ElaboratedSnapshot> LoadElaboratedSnapshot(const std::filesystem::path& path) {
+  SVPP_ASSIGN_OR_RETURN(ElaboratedSnapshot snap, LoadElaboratedSnapshotMetaOnly(path));
 
   // Reconstruct the exact `SimDesign` from the snapshot's resolved source closure, preserving
   // per-file virtual paths and `-sfcu` compilation-unit boundaries.

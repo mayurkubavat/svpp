@@ -241,21 +241,39 @@ std::optional<size_t> SelectActiveConfigIndex(const lang::CompilationUnit& cu,
     }
     return std::nullopt;
   }
-  if (options.top_module.has_value()) {
-    const bool top_is_mod = state.primary_modules.contains(*options.top_module) ||
-                            state.logical_to_canonical.contains(*options.top_module);
-    if (!top_is_mod) {
-      for (size_t i = 0u; i < cu.configs.size(); ++i) {
-        if (cu.configs[i].name == *options.top_module) {
-          return i;
+  std::vector<std::string> tops;
+  if (options.top_module.has_value() && !options.top_module->empty()) {
+    tops.push_back(*options.top_module);
+  }
+  for (const std::string& tm : options.top_modules) {
+    if (!tm.empty() && std::ranges::find(tops, tm) == tops.end()) {
+      tops.push_back(tm);
+    }
+  }
+  if (!tops.empty()) {
+    if (tops.size() == 1u) {
+      const bool top_is_mod = state.primary_modules.contains(tops.front()) ||
+                              state.logical_to_canonical.contains(tops.front());
+      if (!top_is_mod) {
+        for (size_t i = 0u; i < cu.configs.size(); ++i) {
+          if (cu.configs[i].name == tops.front()) {
+            return i;
+          }
         }
       }
-    } else if (cu.configs.size() == 1u) {
-      for (const auto& [lib, cell] : cu.configs.front().design_cells) {
-        (void)lib;
-        if (cell == *options.top_module) {
-          return 0u;
-        }
+    }
+    if (cu.configs.size() == 1u) {
+      const auto& dcells = cu.configs.front().design_cells;
+      const bool all_match =
+          !dcells.empty() && std::ranges::all_of(tops, [&](const std::string& t) {
+            std::string_view cell = t;
+            if (const size_t dot = cell.rfind('.'); dot != std::string_view::npos) {
+              cell = cell.substr(dot + 1u);
+            }
+            return std::ranges::any_of(dcells, [&](const auto& lc) { return lc.second == cell; });
+          });
+      if (all_match) {
+        return 0u;
       }
     }
   } else if (cu.configs.size() == 1u) {
@@ -531,7 +549,7 @@ Status PrepareConfigAndLibraries(
   // 7. Prune unreferenced `` `celldefine `` cells when a non-cell root module exists so
   //    auto-inferred top selection never treats unused library cells as spurious roots.
   if (!state.celldefine_modules.empty() && !options.top_module.has_value() &&
-      !state.active_config_idx.has_value()) {
+      options.top_modules.empty() && !state.active_config_idx.has_value()) {
     std::vector<std::string> refs;
     std::unordered_set<std::string> ref_set;
     CollectReferencedModules(cu, refs, ref_set);

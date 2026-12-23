@@ -531,18 +531,32 @@ bool HoistCrossBranchDefparams(const lang::ElaboratedDesign& elab, lang::Compila
   if (to_hoist.empty()) {
     return false;
   }
-  const std::string& first_root_name = elab.roots.front().module_name;
-  for (lang::ModuleDecl& mod : cu.modules) {
-    if (mod.name == first_root_name) {
-      lang::DefparamDecl decl;
-      decl.loc = to_hoist.front().loc;
-      decl.overrides = std::move(to_hoist);
-      const SourceLoc loc = decl.loc;
-      mod.items.push_back(lang::ModuleItem{.node = std::move(decl), .loc = loc});
-      return true;
+  bool hoisted_any = false;
+  for (auto& ov : to_hoist) {
+    std::string target_root = elab.roots.front().module_name;
+    const size_t dot = ov.target_path.find('.');
+    if (dot != std::string::npos && dot > 0u) {
+      const std::string_view first = std::string_view(ov.target_path).substr(0, dot);
+      for (const lang::ElaboratedInstance& root : elab.roots) {
+        if (root.inst_name == first || root.module_name == first) {
+          target_root = root.module_name;
+          break;
+        }
+      }
+    }
+    for (lang::ModuleDecl& mod : cu.modules) {
+      if (mod.name == target_root) {
+        lang::DefparamDecl decl;
+        decl.loc = ov.loc;
+        const SourceLoc loc = decl.loc;
+        decl.overrides.push_back(std::move(ov));
+        mod.items.push_back(lang::ModuleItem{.node = std::move(decl), .loc = loc});
+        hoisted_any = true;
+        break;
+      }
     }
   }
-  return false;
+  return hoisted_any;
 }
 
 }  // namespace svpp::frontend::detail

@@ -105,12 +105,35 @@ struct LogicalLibrary {
   [[nodiscard]] const AnalyzedUnitRecord* FindUnit(std::string_view unit_name) const noexcept;
 };
 
+/// @brief Build-time simulation defaults persisted inside an `ElaboratedSnapshot`.
+struct SnapshotRuntimeDefaults {
+  /// @brief One SDF annotation bound at elaboration time.
+  struct SdfEntry {
+    std::filesystem::path path;  ///< SDF file path.
+    std::string scope_path;      ///< Optional target instance scope path.
+    std::string corner;          ///< Optional delay corner (`"min"`, `"typ"`, `"max"`, or empty).
+  };
+
+  std::optional<std::filesystem::path> upf_path;  ///< Bound UPF power-intent file.
+  std::vector<SdfEntry> sdf_specs;                ///< Bound SDF delay annotations.
+  std::vector<std::filesystem::path> sv_libs;     ///< Bound DPI shared libraries.
+  std::vector<std::filesystem::path> sv_roots;    ///< Bound DPI/VPI library search roots.
+  std::string xprop_mode;                         ///< Optional X-prop mode (`off|tmerge|xmerge`).
+  bool enable_code_cov = false;                   ///< True when code coverage was enabled at build.
+  std::optional<std::string> cm_dir;              ///< Default coverage output directory.
+  std::optional<std::string> cm_name;             ///< Default coverage output stem.
+  std::optional<std::filesystem::path> cm_hier_path;  ///< Optional hierarchy coverage filter file.
+  std::optional<std::filesystem::path> kdb_path;      ///< Optional emitted KDB snapshot path.
+};
+
 /// @brief Options for Step 1 (`AnalyzeToLibrary` / `sv++ analyze`).
 struct AnalyzeOptions {
   std::string work_library = "work";                  ///< Target logical library name (`-work`).
   std::filesystem::path lib_root_dir = ".svpp_libs";  ///< Root directory holding all libraries.
-  CompileOptions compile_opts;                        ///< Preprocessor & parser options.
-  bool overwrite_existing = true;                     ///< Replace prior units of same name/path.
+  /// Optional per-library physical directory overrides (`library_name -> dir`).
+  std::unordered_map<std::string, std::filesystem::path> library_paths;
+  CompileOptions compile_opts;     ///< Preprocessor & parser options.
+  bool overwrite_existing = true;  ///< Replace prior units of same name/path.
 };
 
 /// @brief Output of Step 1 (`AnalyzeToLibrary`).
@@ -118,6 +141,7 @@ struct AnalyzeResult {
   std::string library_name;                        ///< Populated logical library name.
   std::filesystem::path library_manifest_path;     ///< Path to persisted `library.json`.
   std::vector<AnalyzedUnitRecord> analyzed_units;  ///< Units analyzed during this invocation.
+  uint32_t unchanged_units = 0;                    ///< Units skipped because source hash matched.
   DiagnosticBag diagnostics;                       ///< Diagnostics emitted during analysis.
   std::shared_ptr<lang::SourceManager> sources;    ///< Source buffers for diagnostic rendering.
 
@@ -147,6 +171,8 @@ struct ElabCacheStats {
   uint32_t cache_misses = 0;                        ///< Partitions missed in `ElabCache`.
   uint32_t unit_cache_hits = 0;                     ///< Units whose source digest matched cache.
   uint32_t unit_cache_misses = 0;                   ///< Units newly analyzed or changed.
+  uint32_t sema_cache_hits = 0;                     ///< `sv::sema::PartitionedElabCache` hits.
+  uint32_t sema_cache_misses = 0;                   ///< `sv::sema::PartitionedElabCache` misses.
   uint64_t elab_wall_us = 0;                        ///< Wall-clock elaboration duration (us).
   std::vector<std::string> hit_partitions;          ///< Instance paths that hit the cache.
   std::vector<std::string> missed_partitions;       ///< Instance paths newly elaborated.
@@ -213,20 +239,29 @@ class ElabCache {
   /// @return Reference to `cache_dir_`.
   [[nodiscard]] const std::filesystem::path& CacheDir() const noexcept { return cache_dir_; }
 
+  /// @brief Returns the persistent `sv::sema::PartitionedElabCache` owned by this cache.
+  /// @return Non-null pointer to the semantic partition cache.
+  [[nodiscard]] lang::PartitionedElabCache* SemaPartitionCache();
+
  private:
   std::filesystem::path cache_dir_;
   std::unordered_map<std::string, PartitionFingerprint> partitions_by_path_;
   std::unordered_map<uint64_t, PartitionFingerprint> partitions_by_hash_;
   std::unordered_map<std::string, uint64_t> unit_source_hashes_;
+  std::shared_ptr<lang::PartitionedElabCache> sema_cache_;
 };
 
 /// @brief Options for Step 2 (`ElaborateFromLibraries` / `sv++ elaborate`).
 struct ElaborateSnapshotOptions {
   std::filesystem::path lib_root_dir = ".svpp_libs";  ///< Root directory of logical libraries.
+  /// Optional per-library physical directory overrides (`library_name -> dir`).
+  std::unordered_map<std::string, std::filesystem::path> library_paths;
   std::vector<std::string> library_search_order;      ///< Ordered `-L` libraries (default `work`).
-  std::optional<std::string> top_module;              ///< Explicit top module name.
+  std::optional<std::string> top_module;              ///< Explicit single top module name.
+  std::vector<std::string> top_modules;               ///< Explicit multi-top module names.
   std::optional<std::string> config_name;             ///< Explicit IEEE §33 `config` name.
   CompileOptions compile_opts;                        ///< Compilation/elaboration options.
+  SnapshotRuntimeDefaults runtime_defaults;           ///< Build-time UPF/SDF/DPI/cov defaults.
   ElabCache* elab_cache = nullptr;                    ///< Optional in-memory incremental cache.
   std::optional<std::filesystem::path> cache_dir;     ///< Optional disk-backed incremental cache.
   std::optional<std::filesystem::path> snapshot_out;  ///< Optional `.svppsnap` output path.
@@ -242,7 +277,8 @@ struct ElaboratedSnapshot {
     std::string content;       ///< Preprocessed/captured source text.
   };
 
-  std::string top_module;                                        ///< Elaborated top module name.
+  std::string top_module;                                        ///< Primary elaborated top name.
+  std::vector<std::string> top_modules;                          ///< All elaborated top names.
   uint64_t design_hash = 0;                                      ///< `ComputeSimDesignHash` value.
   std::vector<std::string> library_search_order;                 ///< Effective `-L` search order.
   std::unordered_map<std::string, std::string> unit_provenance;  ///< `unit_name -> library`.
@@ -251,6 +287,7 @@ struct ElaboratedSnapshot {
   ir::SimDesign design;                                          ///< Ready-to-run `SimDesign`.
   std::vector<ResolvedSourceEntry> resolved_sources;  ///< Ordered resolved source bundle.
   CompileOptions effective_compile_opts;              ///< Effective compile options.
+  SnapshotRuntimeDefaults runtime_defaults;           ///< Persisted build-time runtime defaults.
   std::filesystem::path snapshot_path;                ///< Disk path if saved/loaded.
 };
 
@@ -301,5 +338,12 @@ struct ElaboratedSnapshot {
 /// @param path Path to the `.svppsnap` file.
 /// @return Verified `ElaboratedSnapshot`, or an error on I/O, checksum, or compile failure.
 [[nodiscard]] Result<ElaboratedSnapshot> LoadElaboratedSnapshot(const std::filesystem::path& path);
+
+/// @brief Loads and checksum-verifies `.svppsnap` metadata & sources without recompiling
+///        `SimDesign` (enabling zero-recompile binary IR cache hydration).
+/// @param path Path to the `.svppsnap` file.
+/// @return Snapshot with empty `design` and populated metadata/options/sources, or an error.
+[[nodiscard]] Result<ElaboratedSnapshot> LoadElaboratedSnapshotMetaOnly(
+    const std::filesystem::path& path);
 
 }  // namespace svpp::frontend

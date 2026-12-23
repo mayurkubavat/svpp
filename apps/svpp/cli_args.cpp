@@ -225,7 +225,7 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   };
   if (arg == "--top" || arg == "-top") {
     if (require_arg(arg)) {
-      in.comp_opts.top_module = argv[++i];
+      AddTopModule(in.comp_opts, argv[++i]);
     }
     return true;
   }

@@ -139,10 +139,26 @@ CompileResult RunCompilePipeline(
 
   lang::ElaborateOptions elab_opts;
   elab_opts.top_module = options.top_module;
+  elab_opts.top_modules = options.top_modules;
   elab_opts.config_name = options.config_name;
   elab_opts.param_overrides = options.param_overrides;
   elab_opts.allow_no_modules = options.allow_no_modules;
   elab_opts.sources = res.sources.get();
+
+  struct AstLifetimePin {
+    std::shared_ptr<lang::CompilationUnit> cu;
+    std::shared_ptr<lang::SourceManager> sources;
+  };
+  std::shared_ptr<lang::CompilationUnit> shared_cu;
+  if (options.partition_cache != nullptr) {
+    shared_cu = std::make_shared<lang::CompilationUnit>(std::move(*cu));
+    cu = shared_cu.get();
+    elab_opts.partition_cache = options.partition_cache;
+    elab_opts.ast_owner = std::make_shared<AstLifetimePin>(AstLifetimePin{
+        .cu = shared_cu,
+        .sources = res.sources,
+    });
+  }
 
   std::optional<lang::ElaboratedDesign> elab_opt;
   DiagnosticBag final_elab_diags(options.diag_filter);
@@ -197,6 +213,8 @@ CompileResult RunCompilePipeline(
   if (!elab.has_value()) {
     return res;
   }
+  res.sema_partition_cache_hits = elab->partition_cache_hits;
+  res.sema_partition_cache_misses = elab->partition_cache_misses;
 
   detail::ValidateSfcuForeignTypedefs(res, *elab, prepared.directives);
   if (res.diagnostics.HasErrors()) {

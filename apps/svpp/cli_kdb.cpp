@@ -167,6 +167,7 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
 
   sv::sema::ElaborateOptions elab_opts;
   elab_opts.top_module = in.comp_opts.top_module;
+  elab_opts.top_modules = in.comp_opts.top_modules;
   elab_opts.param_overrides = in.comp_opts.param_overrides;
   elab_opts.sources = &sources;
   elab_opts.diagnostics = &diags;

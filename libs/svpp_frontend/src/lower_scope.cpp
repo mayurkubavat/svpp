@@ -110,8 +110,11 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
   if (forced_override_timescale_.has_value()) {
     design_.timescale = *forced_override_timescale_;
   } else {
-    if (!design_.scopes.empty() && design_.scopes[0].has_timescale) {
-      design_.timescale.unit_exp = design_.scopes[0].timescale.unit_exp;
+    for (const ir::SimScope& sc : design_.scopes) {
+      if (!sc.parent.IsValid() && sc.has_timescale) {
+        design_.timescale.unit_exp = sc.timescale.unit_exp;
+        break;
+      }
     }
     std::optional<int32_t> min_scope_prec;
     for (const ir::SimScope& sc : design_.scopes) {

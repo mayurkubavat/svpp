@@ -65,7 +65,8 @@ enum class CompilationUnitMode : uint8_t {
 struct CompileOptions {
   std::vector<std::filesystem::path> include_dirs;       ///< `+incdir+` / `-I` search paths.
   std::unordered_map<std::string, std::string> defines;  ///< `+define+` / `-D` macros.
-  std::optional<std::string> top_module;                 ///< Explicit top module name.
+  std::optional<std::string> top_module;                 ///< Explicit single top module name.
+  std::vector<std::string> top_modules;                  ///< Explicit multi-top module names.
   std::optional<std::string> config_name;                ///< Explicit IEEE §33 `config`.
   std::vector<std::filesystem::path> libmap_files;       ///< `-libmap` library map files.
   std::vector<std::string> lib_search_order;             ///< `-L` logical library order.
@@ -90,6 +91,8 @@ struct CompileOptions {
   bool vcs_compat_ops = false;    ///< Enable compatibility relaxation for legacy syntax idioms.
   bool allow_no_modules = false;  ///< Permit compilation of package-only inputs without top module.
   IpKeyResolver ip_key_resolver;  ///< Optional IEEE 1735-2014 key-store callback.
+  /// Optional persistent `sv::sema` partitioned elaboration cache reused across builds.
+  lang::PartitionedElabCache* partition_cache = nullptr;
 };
 
 /// @brief Multi-diagnostic compilation output retaining `SourceManager` for snippet/caret
@@ -98,6 +101,8 @@ struct CompileResult {
   std::optional<ir::SimDesign> design;           ///< Lowered design when compilation succeeded.
   DiagnosticBag diagnostics;                     ///< Collected compiler/elaboration diagnostics.
   std::shared_ptr<lang::SourceManager> sources;  ///< Source buffers for diagnostic rendering.
+  size_t sema_partition_cache_hits = 0;          ///< `PartitionedElabCache` hits during elab.
+  size_t sema_partition_cache_misses = 0;        ///< `PartitionedElabCache` misses during elab.
 
   /// @brief Returns true when a lowered design was produced without any error diagnostics.
   /// @return True iff `design.has_value() && !diagnostics.HasErrors()`.

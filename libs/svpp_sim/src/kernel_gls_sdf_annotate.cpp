@@ -163,12 +163,17 @@ std::vector<ScopeId> GlsTimingEngine::ResolveSdfInstanceScopes(std::string_view 
     }
   }
 
-  // 3. Fallback: absolute from root scope `design_.scopes[0]` when `base` differs.
-  if (result.empty() && base != design_.scopes[0].id && segs[0] == design_.scopes[0].name) {
-    if (segs.size() == 1u) {
-      result.push_back(design_.scopes[0].id);
-    } else {
-      walk_from(design_.scopes[0].id, 1u);
+  // 3. Fallback: absolute from any root scope (`!parent.IsValid()`) when `base` differs.
+  if (result.empty()) {
+    for (const ir::SimScope& sc : design_.scopes) {
+      if (sc.parent.IsValid() || sc.id == base || segs[0] != sc.name) {
+        continue;
+      }
+      if (segs.size() == 1u) {
+        result.push_back(sc.id);
+      } else {
+        walk_from(sc.id, 1u);
+      }
     }
   }
 

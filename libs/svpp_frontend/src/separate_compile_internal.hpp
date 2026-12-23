@@ -65,6 +65,8 @@ struct LibraryDiskData {
 
 [[nodiscard]] Result<LibraryDiskData> LoadLibraryDiskData(const std::filesystem::path& lib_root_dir,
                                                           std::string_view library_name);
+[[nodiscard]] Result<LibraryDiskData> LoadLibraryDiskDataAtDir(const std::filesystem::path& lib_dir,
+                                                               std::string_view library_name);
 
 /// Computes bottom-up `PartitionFingerprint`s over a lowered `SimDesign` and updates `ElabCache`.
 void ComputeAndUpdatePartitionCache(
