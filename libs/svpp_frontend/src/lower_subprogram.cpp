@@ -57,6 +57,8 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
     ir::SimClassDef& cdef = design_.classes[ci];
     const lang::ClassDecl* cast = class_ast_by_id_[ci];
     current_class_ = cdef.id;
+    const std::string saved_pkg = current_pkg_ctx_;
+    current_pkg_ctx_ = (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{};
     for (const lang::SubprogramDecl& m : cast->methods) {
       const ir::ClassMemberAccess macc{
           .is_local = m.is_local, .is_protected = m.is_protected, .owner_class = cdef.id};
@@ -102,7 +104,9 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
           }
           impl_decl = oit->second.decl;
           impl_scope = oit->second.scope_idx;
-          impl_pkg = oit->second.pkg_name;
+          if (!oit->second.pkg_name.empty()) {
+            impl_pkg = oit->second.pkg_name;
+          }
         }
       }
       if (m.name == "new" && m.has_default_ctor_arg && m.body.empty()) {
@@ -125,6 +129,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
           .decl = impl_decl,
       });
     }
+    current_pkg_ctx_ = saved_pkg;
     current_class_ = ClassId::Invalid();
   }
   for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
@@ -448,23 +453,37 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
 Status Lowerer::LowerAllSubprogramBodies() {
   for (const PendingSubprogram& ps : pending_subprograms_) {
     ir::SimSubprogram& ir_sub = design_.subprograms[ps.id];
-    AssignSubprogramTimescale(ir_sub, ps.scope_idx, ps.pkg_name);
+    const std::string eff_pkg =
+        !ps.pkg_name.empty()
+            ? ps.pkg_name
+            : ((ps.owner_class.IsValid() && ps.owner_class.Index() < class_pkg_by_id_.size())
+                   ? class_pkg_by_id_[ps.owner_class.Index()]
+                   : std::string{});
+    AssignSubprogramTimescale(ir_sub, ps.scope_idx, eff_pkg);
     const lang::SubprogramDecl& sub = *ps.decl;
     ir_sub.args.clear();
 
     LocalFrameBuilder fb;
     fb.slots = &ir_sub.locals;
     fb.subprogram = &sub;
-    current_class_ = ps.owner_class;
-    struct ScopedPkgGuard {
-      std::string& dst;
-      std::string prev;
-      ScopedPkgGuard(std::string& d, std::string next) : dst(d), prev(std::move(d)) {
-        dst = std::move(next);
+    struct ScopedSubCtxGuard {
+      ClassId& cls_dst;
+      ClassId prev_cls;
+      std::string& pkg_dst;
+      std::string prev_pkg;
+      ScopedSubCtxGuard(ClassId& c, ClassId next_c, std::string& p, std::string next_p)
+          : cls_dst(c), prev_cls(c), pkg_dst(p), prev_pkg(std::move(p)) {
+        cls_dst = next_c;
+        pkg_dst = std::move(next_p);
       }
-      ~ScopedPkgGuard() { dst = std::move(prev); }
+      ~ScopedSubCtxGuard() {
+        cls_dst = prev_cls;
+        pkg_dst = std::move(prev_pkg);
+      }
     };
-    const ScopedPkgGuard pkg_guard(current_pkg_ctx_, ps.pkg_name);
+    const ScopedSubCtxGuard sub_ctx_guard(current_class_, ps.owner_class, current_pkg_ctx_,
+                                          eff_pkg);
+    const size_t eval_sidx = ps.scope_idx.value_or(scopes_.size());
     auto saved_typedefs = block_typedefs_;
     for (const lang::TypedefDecl& td : sub.local_typedefs) {
       if (!td.name.empty()) {
@@ -508,8 +527,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
         } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&arg.default_value->node);
                    rl != nullptr) {
           arg_init = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
-        } else if (auto cv = EvalStaticLogic(*arg.default_value, ps.scope_idx.value_or(0));
-                   cv.has_value()) {
+        } else if (auto cv = EvalStaticLogic(*arg.default_value, eval_sidx); cv.has_value()) {
           arg_init = cv->Resize(art.width, art.is_signed);
         }
       }
@@ -564,7 +582,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
     for (const lang::VarDecl& lv : sub.local_vars) {
       const lang::ResolvedType lrt = ResolveAstTypeQuick(lv.type, ps.scope_idx);
       const bool has_const_init =
-          (lv.init != nullptr) && EvalStaticLogic(*lv.init, ps.scope_idx.value_or(0)).has_value();
+          (lv.init != nullptr) && EvalStaticLogic(*lv.init, eval_sidx).has_value();
       const bool is_static_task_scalar =
           !method_is_automatic && !lv.is_automatic && sub.is_task && lv.init == nullptr &&
           lv.unpacked_dims.empty() && ClassifyHvlKind(lrt, {}, ps.scope_idx) == ir::HvlKind::kNone;
@@ -599,7 +617,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
           if (!folded_const && !is_unspecialized_template) {
             global_inits_.push_back({.decl = &lv,
                                      .signal = ssid,
-                                     .pkg_name = ps.pkg_name,
+                                     .pkg_name = eff_pkg,
                                      .owner_class = ps.owner_class,
                                      .scope_idx = ps.scope_idx});
           }
@@ -628,13 +646,12 @@ Status Lowerer::LowerAllSubprogramBodies() {
           };
           Result<ir::IrExprPtr> init_res;
           if (const auto* ne = std::get_if<lang::NewExpr>(&lv.init->node)) {
-            init_res =
-                LowerNewExpr(*ne, init_lhs, *lv.init, ps.scope_idx, &fb, ps.pkg_name, lv.loc);
+            init_res = LowerNewExpr(*ne, init_lhs, *lv.init, ps.scope_idx, &fb, eff_pkg, lv.loc);
           } else if (IsCollectionLiteral(*lv.init, init_lhs.hvl_kind)) {
             init_res =
-                LowerCollectionLiteral(*lv.init, init_lhs, ps.scope_idx, &fb, ps.pkg_name, lv.loc);
+                LowerCollectionLiteral(*lv.init, init_lhs, ps.scope_idx, &fb, eff_pkg, lv.loc);
           } else {
-            init_res = LowerExpr(*lv.init, ps.scope_idx, &fb, &lrt, ps.pkg_name);
+            init_res = LowerExpr(*lv.init, ps.scope_idx, &fb, &lrt, eff_pkg);
           }
           if (!init_res.has_value()) {
             if (!Recovering()) {
@@ -661,7 +678,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
     } else {
       for (const lang::StmtPtr& st : sub.body) {
         current_class_ = ps.owner_class;
-        auto st_res = LowerStmt(*st, ps.scope_idx, &fb, ps.pkg_name);
+        auto st_res = LowerStmt(*st, ps.scope_idx, &fb, eff_pkg);
         if (!st_res.has_value()) {
           if (!Recovering()) {
             return std::unexpected(std::move(st_res).error());
@@ -672,7 +689,6 @@ Status Lowerer::LowerAllSubprogramBodies() {
         ir_sub.body.push_back(std::move(*st_res));
       }
     }
-    current_class_ = ClassId::Invalid();
     current_return_type_.reset();
     block_typedefs_ = std::move(saved_typedefs);
   }

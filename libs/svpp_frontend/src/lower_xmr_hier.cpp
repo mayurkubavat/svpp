@@ -42,7 +42,7 @@ bool Lowerer::CollectHierarchicalPath(const lang::Expr& expr, std::optional<size
     if (!CollectHierarchicalPath(*ix->base, sidx, segs, is_rooted) || segs.empty()) {
       return false;
     }
-    const auto idx_val = EvalStaticI64(*ix->index, sidx.value_or(0));
+    const auto idx_val = EvalStaticI64(*ix->index, sidx.value_or(scopes_.size()));
     if (!idx_val.has_value()) {
       return false;
     }
@@ -93,13 +93,53 @@ std::optional<ResolvedHierBase> WalkDownHierarchical(const std::vector<ScopeCont
         tail += hsegs[k];
       }
       const std::string qname = tail + "." + std::string(member_name);
-      if (scopes[cur_s].signals.contains(qname) || scopes[cur_s].arrays.contains(qname)) {
+      if (scopes[cur_s].signals.contains(qname) || scopes[cur_s].arrays.contains(qname) ||
+          scopes[cur_s].inout_aliases.contains(qname)) {
         return ResolvedHierBase{.scope_idx = cur_s, .gen_tail = std::move(tail)};
       }
       return std::nullopt;
     }
   }
   return ResolvedHierBase{.scope_idx = cur_s, .gen_tail = {}};
+}
+
+std::string_view GenPrefixOfInstName(std::string_view inst_name) noexcept {
+  const size_t dot = inst_name.rfind('.');
+  return (dot == std::string_view::npos) ? std::string_view{} : inst_name.substr(0u, dot);
+}
+
+template <typename ResolveFn>
+auto TryWalkFromGenPrefix(const std::vector<ScopeContext>& scopes, size_t start_sidx,
+                          std::string_view active_prefix, const std::vector<std::string>& hsegs,
+                          std::string_view member_name, ResolveFn&& resolve_fn)
+    -> decltype(resolve_fn(std::declval<const ResolvedHierBase&>())) {
+  if (!active_prefix.empty()) {
+    std::string_view pfx = active_prefix;
+    while (!pfx.empty()) {
+      std::vector<std::string> prefixed;
+      prefixed.reserve(hsegs.size() + 1u);
+      prefixed.emplace_back(pfx);
+      prefixed.insert(prefixed.end(), hsegs.begin(), hsegs.end());
+      if (const auto rb = WalkDownHierarchical(scopes, start_sidx, prefixed, 0u, member_name);
+          rb.has_value()) {
+        if (auto found = resolve_fn(*rb); found.has_value()) {
+          return found;
+        }
+      }
+      const size_t dot = pfx.rfind('.');
+      if (dot == std::string_view::npos) {
+        break;
+      }
+      pfx = pfx.substr(0u, dot);
+    }
+  }
+  if (const auto rb = WalkDownHierarchical(scopes, start_sidx, hsegs, 0u, member_name);
+      rb.has_value()) {
+    if (auto found = resolve_fn(*rb); found.has_value()) {
+      return found;
+    }
+  }
+  return std::nullopt;
 }
 
 bool MatchesScopeName(const lang::ElaboratedInstance& elab, std::string_view seg) noexcept {
@@ -171,12 +211,13 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
     return std::nullopt;
   }
 
-  // 1. Direct downward lookup from current scope.
-  if (const auto rb = WalkDownHierarchical(scopes_, *sidx, hsegs, 0u, node.member);
-      rb.has_value()) {
-    if (auto found = resolve_in_base(*rb); found.has_value()) {
-      return std::move(*found);
-    }
+  // 1. Direct downward lookup from current scope (honoring active generate block prefix).
+  const std::string_view active_pfx =
+      (active_gen_ctx_ != nullptr) ? std::string_view(active_gen_ctx_->prefix) : std::string_view{};
+  if (auto found =
+          TryWalkFromGenPrefix(scopes_, *sidx, active_pfx, hsegs, node.member, resolve_in_base);
+      found.has_value()) {
+    return std::move(*found);
   }
 
   // Avoid hijacking local/signal/class-field object member reads (`obj.field`, `vif.sig`).
@@ -191,12 +232,14 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
     }
   }
   if (scopes_[*sidx].signals.contains(head) || scopes_[*sidx].arrays.contains(head) ||
-      scopes_[*sidx].inout_aliases.contains(head)) {
+      scopes_[*sidx].inout_aliases.contains(head) || LookupScopeSignal(*sidx, head).has_value() ||
+      LookupScopeArray(*sidx, head).has_value()) {
     return std::nullopt;
   }
 
   // 2. IEEE 1800-2023 §23.8 upward hierarchical search through enclosing scopes.
   std::optional<size_t> walk = sidx;
+  std::string_view prev_gen_pfx;
   for (uint32_t guard = 0u; guard < 128u && walk.has_value(); ++guard) {
     const ScopeContext& sc = scopes_[*walk];
     if (sc.elab != nullptr && MatchesScopeName(*sc.elab, head)) {
@@ -208,13 +251,14 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
       }
     }
     if (*walk != *sidx) {
-      if (const auto rb = WalkDownHierarchical(scopes_, *walk, hsegs, 0u, node.member);
-          rb.has_value()) {
-        if (auto found = resolve_in_base(*rb); found.has_value()) {
-          return std::move(*found);
-        }
+      if (auto found = TryWalkFromGenPrefix(scopes_, *walk, prev_gen_pfx, hsegs, node.member,
+                                            resolve_in_base);
+          found.has_value()) {
+        return std::move(*found);
       }
     }
+    prev_gen_pfx =
+        (sc.elab != nullptr) ? GenPrefixOfInstName(sc.elab->inst_name) : std::string_view{};
     walk = sc.parent_ctx_idx;
   }
 
@@ -248,6 +292,56 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
   auto resolve_lval = [&](const ResolvedHierBase& rb) -> std::optional<ir::IrLvalue> {
     const ScopeContext& tctx = scopes_[rb.scope_idx];
     const std::string key = rb.gen_tail.empty() ? node.member : (rb.gen_tail + "." + node.member);
+    if (const auto ait = tctx.inout_aliases.find(key);
+        ait != tctx.inout_aliases.end() && !ait->second.empty()) {
+      if (ait->second.size() == 1u) {
+        const InoutSlice& sl = ait->second[0];
+        if (sl.phys_sig.IsValid() && sl.phys_sig.Index() < design_.signals.size()) {
+          const ir::SimSignal& ps = design_.signals[sl.phys_sig.Index()];
+          std::optional<ir::BitSliceTarget> slice;
+          if (sl.phys_lsb != 0u || sl.width != ps.width) {
+            slice = ir::BitSliceTarget{.lsb = sl.phys_lsb, .width = sl.width};
+          }
+          return ir::IrLvalue{
+              .target = ir::SignalLval{.signal = sl.phys_sig, .slice = std::move(slice)},
+              .width = sl.width,
+              .is_signed = ps.is_signed,
+              .four_state = ps.four_state,
+              .is_real = ps.is_real,
+              .hvl_kind = ps.hvl_kind,
+              .class_id = ps.class_id,
+              .enum_id = ps.enum_id,
+          };
+        }
+      } else {
+        // Sort MSB-first by `child_lsb` descending for `ConcatLval` (matching BuildInoutReadExpr).
+        std::vector<InoutSlice> sorted = ait->second;
+        std::ranges::sort(sorted, [](const InoutSlice& a, const InoutSlice& b) {
+          return a.child_lsb > b.child_lsb;
+        });
+        ir::ConcatLval cl;
+        uint32_t total_w = 0u;
+        for (const InoutSlice& sl : sorted) {
+          if (!sl.phys_sig.IsValid() || sl.phys_sig.Index() >= design_.signals.size()) {
+            return std::nullopt;
+          }
+          const ir::SimSignal& ps = design_.signals[sl.phys_sig.Index()];
+          std::optional<ir::BitSliceTarget> slice;
+          if (sl.phys_lsb != 0u || sl.width != ps.width) {
+            slice = ir::BitSliceTarget{.lsb = sl.phys_lsb, .width = sl.width};
+          }
+          cl.parts.push_back(ir::IrLvalue{
+              .target = ir::SignalLval{.signal = sl.phys_sig, .slice = std::move(slice)},
+              .width = sl.width,
+              .is_signed = false,
+              .four_state = ps.four_state,
+          });
+          total_w += sl.width;
+        }
+        return ir::IrLvalue{
+            .target = std::move(cl), .width = total_w, .is_signed = false, .four_state = true};
+      }
+    }
     if (const auto sit = tctx.signals.find(key); sit != tctx.signals.end()) {
       const ir::SimSignal& s = design_.signals[sit->second.Index()];
       return ir::IrLvalue{
@@ -287,11 +381,12 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
     return std::nullopt;
   }
 
-  if (const auto rb = WalkDownHierarchical(scopes_, *sidx, hsegs, 0u, node.member);
-      rb.has_value()) {
-    if (auto found = resolve_lval(*rb); found.has_value()) {
-      return std::move(*found);
-    }
+  const std::string_view active_pfx =
+      (active_gen_ctx_ != nullptr) ? std::string_view(active_gen_ctx_->prefix) : std::string_view{};
+  if (auto found =
+          TryWalkFromGenPrefix(scopes_, *sidx, active_pfx, hsegs, node.member, resolve_lval);
+      found.has_value()) {
+    return std::move(*found);
   }
 
   const std::string& head = hsegs[0];
@@ -305,11 +400,13 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
     }
   }
   if (scopes_[*sidx].signals.contains(head) || scopes_[*sidx].arrays.contains(head) ||
-      scopes_[*sidx].inout_aliases.contains(head)) {
+      scopes_[*sidx].inout_aliases.contains(head) || LookupScopeSignal(*sidx, head).has_value() ||
+      LookupScopeArray(*sidx, head).has_value()) {
     return std::nullopt;
   }
 
   std::optional<size_t> walk = sidx;
+  std::string_view prev_gen_pfx;
   for (uint32_t guard = 0u; guard < 128u && walk.has_value(); ++guard) {
     const ScopeContext& sc = scopes_[*walk];
     if (sc.elab != nullptr && MatchesScopeName(*sc.elab, head)) {
@@ -321,13 +418,14 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
       }
     }
     if (*walk != *sidx) {
-      if (const auto rb = WalkDownHierarchical(scopes_, *walk, hsegs, 0u, node.member);
-          rb.has_value()) {
-        if (auto found = resolve_lval(*rb); found.has_value()) {
-          return std::move(*found);
-        }
+      if (auto found =
+              TryWalkFromGenPrefix(scopes_, *walk, prev_gen_pfx, hsegs, node.member, resolve_lval);
+          found.has_value()) {
+        return std::move(*found);
       }
     }
+    prev_gen_pfx =
+        (sc.elab != nullptr) ? GenPrefixOfInstName(sc.elab->inst_name) : std::string_view{};
     walk = sc.parent_ctx_idx;
   }
 

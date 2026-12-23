@@ -407,8 +407,14 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
               return svit->second.node;
             }
           }
-          const size_t sz =
-              lc.array_sizes.contains(node.array_name) ? lc.array_sizes.at(node.array_name) : 0u;
+          size_t sz = 0u;
+          if (const auto asit = lc.array_sizes.find(node.array_name);
+              asit != lc.array_sizes.end()) {
+            sz = asit->second;
+          } else if (const auto avit = lc.req.array_values.find(node.array_name);
+                     avit != lc.req.array_values.end()) {
+            sz = avit->second.size();
+          }
           return crave::NodePtr(new crave::Constant(static_cast<uint64_t>(sz), 32u, true));
         } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
           const uint32_t ew = std::max<uint32_t>(1u, node.elem_width);
@@ -687,6 +693,44 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr val, LowerConstraintExpr(lc, *node.value));
           crave::NodePtr acc;
           for (const ir::CInsideRange& r : node.ranges) {
+            if (r.high == nullptr) {
+              if (const auto* vr = std::get_if<ir::CVarRefExpr>(&r.low->node); vr != nullptr) {
+                if (lc.array_size_vars != nullptr) {
+                  if (const auto svit = lc.array_size_vars->find(vr->name);
+                      svit != lc.array_size_vars->end()) {
+                    // Phase-1 abstraction of `val inside {dyn_arr}`: false iff size == 0,
+                    // unconstrained boolean when size > 0 (sound under both polarities).
+                    const int tmp_id = lc.AllocLocalVarId();
+                    crave::NodePtr bvar = lc.ctx.new_var(static_cast<unsigned>(tmp_id), 1u, false);
+                    crave::NodePtr bcond(
+                        new crave::NotEqualOpr(bvar, new crave::Constant(0u, 1u, false)));
+                    crave::NodePtr non_empty(new crave::GreaterOpr(
+                        svit->second.node, new crave::Constant(0u, 32u, true)));
+                    crave::NodePtr term(new crave::LogicalAndOpr(non_empty, bcond));
+                    acc = acc ? crave::NodePtr(new crave::LogicalOrOpr(acc, term)) : term;
+                    continue;
+                  }
+                }
+                if (const auto aeit = lc.array_elem_names.find(vr->name);
+                    aeit != lc.array_elem_names.end()) {
+                  for (const std::string& ename : aeit->second) {
+                    if (const auto vit = lc.vars.find(ename); vit != lc.vars.end()) {
+                      crave::NodePtr term(new crave::EqualOpr(val, vit->second.node));
+                      acc = acc ? crave::NodePtr(new crave::LogicalOrOpr(acc, term)) : term;
+                    }
+                  }
+                  continue;
+                }
+                if (const auto avit = lc.req.array_values.find(vr->name);
+                    avit != lc.req.array_values.end()) {
+                  for (const Logic4& ev : avit->second) {
+                    crave::NodePtr term(new crave::EqualOpr(val, MakeCraveConstant(ev)));
+                    acc = acc ? crave::NodePtr(new crave::LogicalOrOpr(acc, term)) : term;
+                  }
+                  continue;
+                }
+              }
+            }
             SVPP_ASSIGN_OR_RETURN(crave::NodePtr lo, LowerConstraintExpr(lc, *r.low));
             crave::NodePtr term;
             if (r.high == nullptr) {

@@ -297,34 +297,61 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       }
       return root_lv;
     }
-    // Check for class collection field `obj.arr[i]` / `obj.q[i]` / `obj.map[k]`.
+    auto make_idx_lv = [](ir::HvlIndexLval tgt, uint32_t ew, bool esg, bool e4, bool estr,
+                          ClassId cid, ir::HvlKind inner_hk = ir::HvlKind::kNone,
+                          bool ereal = false) -> ir::IrLvalue {
+      const bool is_str = (tgt.kind == ir::HvlKind::kString);
+      const bool has_inner = !is_str && (inner_hk != ir::HvlKind::kNone);
+      tgt.elem_is_real = !is_str && !has_inner && ereal;
+      return ir::IrLvalue{
+          .target = std::move(tgt),
+          .width = is_str ? 8u : ((has_inner || cid.IsValid()) ? 64u : ew),
+          .is_signed = is_str ? false : ((has_inner || cid.IsValid()) ? false : esg),
+          .four_state = is_str ? false : ((has_inner || cid.IsValid()) ? false : e4),
+          .is_real = !is_str && !has_inner && ereal,
+          .hvl_kind = is_str ? ir::HvlKind::kNone
+                             : (has_inner ? inner_hk
+                                          : (estr ? ir::HvlKind::kString
+                                                  : (cid.IsValid() ? ir::HvlKind::kClassObject
+                                                                   : ir::HvlKind::kNone))),
+          .class_id = (is_str || has_inner) ? ClassId::Invalid() : cid,
+      };
+    };
+    // Check for class collection field `obj.arr[i]` / `obj.q[i]` / `obj.map[k]` or XMR HVL signal.
     if (const auto* mem = std::get_if<lang::MemberExpr>(&ix->base->node); mem != nullptr) {
-      if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
-          cdef != nullptr) {
+      const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+      if (cdef == nullptr) {
+        cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
+      }
+      if (cdef != nullptr) {
         if (const auto fit = cdef->field_index.find(mem->member);
             fit != cdef->field_index.end() && (cdef->fields[fit->second].is_array ||
                                                is_hvl_coll(cdef->fields[fit->second].hvl_kind))) {
           const ir::ClassFieldMeta& fm = cdef->fields[fit->second];
           const ir::HvlKind hk = is_hvl_coll(fm.hvl_kind) ? fm.hvl_kind : ir::HvlKind::kDynArray;
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he, LowerExpr(*ix->base, sidx, fb, nullptr, ""));
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
-          const bool has_inner = (fm.hvl_elem_kind != ir::HvlKind::kNone);
-          return ir::IrLvalue{
-              .target = ir::HvlIndexLval{.handle_sig = SignalId::Invalid(),
-                                         .local_slot = std::nullopt,
-                                         .handle_expr = std::move(he),
-                                         .kind = hk,
-                                         .key_expr = std::move(ke)},
-              .width = (has_inner || fm.class_id.IsValid()) ? 64u : fm.elem_width,
-              .is_signed = (has_inner || fm.class_id.IsValid()) ? false : fm.elem_signed,
-              .four_state = (has_inner || fm.class_id.IsValid()) ? false : fm.four_state,
-              .hvl_kind = has_inner ? fm.hvl_elem_kind
-                                    : (fm.hvl_elem_is_string
-                                           ? ir::HvlKind::kString
-                                           : (fm.class_id.IsValid() ? ir::HvlKind::kClassObject
-                                                                    : ir::HvlKind::kNone)),
-              .class_id = has_inner ? ClassId::Invalid() : fm.class_id,
-          };
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he,
+                                LowerExpr(*ix->base, sidx, fb, nullptr, current_pkg_ctx_));
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                LowerExpr(*ix->index, sidx, fb, nullptr, current_pkg_ctx_));
+          return make_idx_lv(
+              ir::HvlIndexLval{.handle_expr = std::move(he), .kind = hk, .key_expr = std::move(ke)},
+              fm.elem_width, fm.elem_signed, fm.four_state, fm.hvl_elem_is_string, fm.class_id,
+              fm.hvl_elem_kind, fm.hvl_elem_is_real);
+        }
+      }
+      if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*mem, sidx, fb, ix->base->loc);
+          xmr_lv.has_value()) {
+        SVPP_ASSIGN_OR_RETURN(ir::IrLvalue xlv, std::move(*xmr_lv));
+        if (const auto* sl = std::get_if<ir::SignalLval>(&xlv.target);
+            sl != nullptr && is_hvl_coll(design_.signals[sl->signal.Index()].hvl_kind)) {
+          const ir::SimSignal& sig = design_.signals[sl->signal.Index()];
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                LowerExpr(*ix->index, sidx, fb, nullptr, current_pkg_ctx_));
+          return make_idx_lv(
+              ir::HvlIndexLval{
+                  .handle_sig = sl->signal, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
+              sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id,
+              sig.hvl_elem_kind, sig.hvl_elem_is_real);
         }
       }
     }
@@ -336,42 +363,16 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           if (const auto* sl = std::get_if<ir::SignalLval>(&slv->target);
               sl != nullptr && is_hvl_coll(design_.signals[sl->signal.Index()].hvl_kind)) {
             const ir::SimSignal& sig = design_.signals[sl->signal.Index()];
-            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
-            return ir::IrLvalue{
-                .target = ir::HvlIndexLval{.handle_sig = sl->signal,
-                                           .local_slot = std::nullopt,
-                                           .kind = sig.hvl_kind,
-                                           .key_expr = std::move(ke)},
-                .width = sig.class_id.IsValid() ? 64u : sig.hvl_elem_width,
-                .is_signed = sig.class_id.IsValid() ? false : sig.hvl_elem_signed,
-                .four_state = false,
-                .hvl_kind =
-                    sig.hvl_elem_is_string
-                        ? ir::HvlKind::kString
-                        : (sig.class_id.IsValid() ? ir::HvlKind::kClassObject : ir::HvlKind::kNone),
-                .class_id = sig.class_id,
-            };
+            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                  LowerExpr(*ix->index, sidx, fb, nullptr, current_pkg_ctx_));
+            return make_idx_lv(
+                ir::HvlIndexLval{
+                    .handle_sig = sl->signal, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
+                sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string,
+                sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real);
           }
         }
       }
-      auto make_idx_lv = [](ir::HvlIndexLval tgt, uint32_t ew, bool esg, bool e4, bool estr,
-                            ClassId cid,
-                            ir::HvlKind inner_hk = ir::HvlKind::kNone) -> ir::IrLvalue {
-        const bool is_str = (tgt.kind == ir::HvlKind::kString);
-        const bool has_inner = !is_str && (inner_hk != ir::HvlKind::kNone);
-        return ir::IrLvalue{
-            .target = std::move(tgt),
-            .width = is_str ? 8u : ((has_inner || cid.IsValid()) ? 64u : ew),
-            .is_signed = is_str ? false : ((has_inner || cid.IsValid()) ? false : esg),
-            .four_state = is_str ? false : ((has_inner || cid.IsValid()) ? false : e4),
-            .hvl_kind = is_str ? ir::HvlKind::kNone
-                               : (has_inner ? inner_hk
-                                            : (estr ? ir::HvlKind::kString
-                                                    : (cid.IsValid() ? ir::HvlKind::kClassObject
-                                                                     : ir::HvlKind::kNone))),
-            .class_id = (is_str || has_inner) ? ClassId::Invalid() : cid,
-        };
-      };
       if (fb != nullptr && hid->scope_chain.empty() && hid->package_scope.empty()) {
         if (const auto lit = fb->slot_by_name.find(hid->name); lit != fb->slot_by_name.end()) {
           const ir::LocalSlotMeta& lm = (*fb->slots)[lit->second];
@@ -449,7 +450,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         }
       }
     }
-    // Collect chained indices `grid[r][c]`.
+    // Collect chained indices (`lane_hold[io][d][l][n]`, `grid[r][c]`, `sib_inst.rd_valid0[x]`).
     std::vector<const lang::Expr*> idx_exprs;
     const lang::Expr* base = &expr;
     while (const auto* inner = std::get_if<lang::IndexExpr>(&base->node)) {
@@ -458,47 +459,156 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     }
     std::ranges::reverse(idx_exprs);
 
-    // Check if `base` is an unpacked array!
-    if (const auto* bid = std::get_if<lang::IdentExpr>(&base->node);
-        bid != nullptr && sidx.has_value()) {
-      if (const auto arr_id = LookupFrameArray(*sidx, bid->name, fb); arr_id.has_value()) {
-        const ir::SimArray& arr = design_.arrays[arr_id->Index()];
-        const size_t ndims = arr.dims.size();
-        if (idx_exprs.size() >= ndims) {
-          std::vector<ir::IrExprPtr> ir_indices;
-          for (size_t d = 0; d < ndims; ++d) {
-            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ie,
-                                  LowerExpr(*idx_exprs[d], sidx, fb, nullptr, ""));
-            ir_indices.push_back(std::move(ie));
-          }
-          const auto& types = scopes_[arr.scope.Index()].array_elem_types;
-          const auto elem = types.find(arr.name);
-          ir::IrLvalue lv{
-              .target =
-                  ir::ArrayLval{
-                      .array = *arr_id, .indices = std::move(ir_indices), .slice = std::nullopt},
-              .width = arr.elem_width,
-              .is_signed = arr.elem_signed,
-              .four_state = arr.elem_four_state,
-              .is_real = elem != types.end() && elem->second.kind == lang::BaseTypeKind::kReal,
-          };
-          if (idx_exprs.size() > ndims) {
-            if (lv.is_real) {
-              return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                                 "packed select on a real is illegal", expr.loc));
+    // Multi-dimensional unpacked class field lvalue (`lane_hold[io][d][l][n] = v`,
+    // `obj.lane_hold[io][d][l][n] = v`, with optional trailing packed bit-select).
+    if (idx_exprs.size() >= 2u) {
+      const ir::ClassFieldMeta* fm = nullptr;
+      if (const auto* bid = std::get_if<lang::IdentExpr>(&base->node);
+          bid != nullptr && bid->scope_chain.empty() && bid->package_scope.empty()) {
+        const bool shadowed = fb != nullptr && (fb->slot_by_name.contains(bid->name) ||
+                                                fb->static_signals.contains(bid->name) ||
+                                                fb->static_arrays.contains(bid->name));
+        if (!shadowed && current_class_.IsValid() &&
+            current_class_.Index() < design_.classes.size()) {
+          const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+          if (!cdef.static_fields.contains(bid->name)) {
+            if (const auto fit = cdef.field_index.find(bid->name); fit != cdef.field_index.end()) {
+              fm = &cdef.fields[fit->second];
             }
-            // Extra trailing bit-select on array element `arr[i][bit]`.
-            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr bit_e,
-                                  LowerExpr(*idx_exprs[ndims], sidx, fb, nullptr, ""));
+          }
+        }
+      } else if (const auto* bmem = std::get_if<lang::MemberExpr>(&base->node);
+                 bmem != nullptr && bmem->base != nullptr) {
+        const ir::SimClassDef* cdef = ResolveExprClassDef(*bmem->base, sidx, fb);
+        if (cdef == nullptr) {
+          cdef = InferClassDefOfExpr(*bmem->base, sidx, fb);
+        }
+        if (cdef != nullptr) {
+          if (const auto fit = cdef->field_index.find(bmem->member);
+              fit != cdef->field_index.end()) {
+            fm = &cdef->fields[fit->second];
+          }
+        }
+      }
+      if (fm != nullptr && fm->unpacked_dims.size() >= 2u) {
+        const size_t n_unpacked = fm->unpacked_dims.size();
+        const size_t n_hvl = std::min(idx_exprs.size(), n_unpacked);
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr cur,
+                              LowerExpr(*base, sidx, fb, nullptr, current_pkg_ctx_));
+        for (size_t d = 0u; d + 1u < n_hvl; ++d) {
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                LowerExpr(*idx_exprs[d], sidx, fb, nullptr, current_pkg_ctx_));
+          cur = std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node = ir::HvlIndexReadIrExpr{.handle_expr = std::move(cur),
+                                             .kind = fm->unpacked_dims[d].kind,
+                                             .elem_kind = fm->unpacked_dims[d + 1u].kind,
+                                             .key_expr = std::move(ke)},
+              .loc = expr.loc,
+          });
+        }
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr last_ke, LowerExpr(*idx_exprs[n_hvl - 1u], sidx, fb,
+                                                               nullptr, current_pkg_ctx_));
+        const bool is_leaf = (n_hvl == n_unpacked);
+        const bool is_cls = is_leaf && fm->class_id.IsValid();
+        const bool is_str = is_leaf && fm->hvl_elem_is_string;
+        const bool is_hdl = !is_leaf || is_cls || is_str || fm->hvl_elem_is_handle;
+        ir::IrLvalue lv{
+            .target = ir::HvlIndexLval{.handle_expr = std::move(cur),
+                                       .kind = fm->unpacked_dims[n_hvl - 1u].kind,
+                                       .elem_is_real = is_leaf && fm->hvl_elem_is_real,
+                                       .key_expr = std::move(last_ke)},
+            .width = is_hdl ? 64u : fm->elem_width,
+            .is_signed = is_hdl ? false : fm->elem_signed,
+            .four_state = is_hdl ? false : fm->four_state,
+            .is_real = is_leaf && fm->hvl_elem_is_real,
+            .hvl_kind = !is_leaf
+                            ? fm->unpacked_dims[n_hvl].kind
+                            : (is_str ? ir::HvlKind::kString
+                                      : (is_cls ? ir::HvlKind::kClassObject : ir::HvlKind::kNone)),
+            .class_id = is_cls ? fm->class_id : ClassId::Invalid(),
+        };
+        if (idx_exprs.size() > n_unpacked) {
+          if (lv.is_real) {
+            return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                               "packed select on a real is illegal", expr.loc));
+          }
+          const OuterPackedDim pdim{.elem_width = 1u,
+                                    .dim_lsb = fm->elem_lsb,
+                                    .dim_descending = (fm->elem_msb >= fm->elem_lsb)};
+          if (auto cidx = EvalStaticI64(*idx_exprs[n_unpacked], eval_sidx, fb); cidx.has_value()) {
+            apply_phys_bit_lsb(
+                lv, SafePackedConstBitLsb(*cidx, pdim.dim_lsb, pdim.dim_descending, 1u), 1u);
+          } else {
+            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr bit_e, LowerExpr(*idx_exprs[n_unpacked], sidx, fb,
+                                                                 nullptr, current_pkg_ctx_));
             if (IsRealOperand(*bit_e, fb)) {
               return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                                  "real index is illegal in a packed select",
-                                                 idx_exprs[ndims]->loc));
+                                                 idx_exprs[n_unpacked]->loc));
             }
-            ComposeSliceOntoLval(lv, 0, 1, std::move(bit_e));
+            if (pdim.dim_lsb != 0 || !pdim.dim_descending) {
+              bit_e = BuildPackedBitLsbExpr(std::move(bit_e), pdim, 0, expr.loc);
+            }
+            ComposeSliceOntoLval(lv, 0, 1u, std::move(bit_e));
           }
-          return lv;
         }
+        return lv;
+      }
+    }
+
+    // Check if `base` is an unpacked array (local/scope or hierarchical XMR `sib_inst.arr[x]`).
+    std::optional<ArrayId> arr_id;
+    if (const auto* bid = std::get_if<lang::IdentExpr>(&base->node);
+        bid != nullptr && sidx.has_value()) {
+      arr_id = LookupFrameArray(*sidx, bid->name, fb);
+    } else if (const auto* bmem = std::get_if<lang::MemberExpr>(&base->node); bmem != nullptr) {
+      if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*bmem, sidx, fb, base->loc);
+          xmr_lv.has_value()) {
+        SVPP_ASSIGN_OR_RETURN(ir::IrLvalue xlv, std::move(*xmr_lv));
+        if (const auto* al = std::get_if<ir::ArrayLval>(&xlv.target);
+            al != nullptr && al->indices.empty() && al->array.IsValid() &&
+            al->array.Index() < design_.arrays.size()) {
+          arr_id = al->array;
+        }
+      }
+    }
+    if (arr_id.has_value()) {
+      const ir::SimArray& arr = design_.arrays[arr_id->Index()];
+      const size_t ndims = arr.dims.size();
+      if (idx_exprs.size() >= ndims) {
+        std::vector<ir::IrExprPtr> ir_indices;
+        for (size_t d = 0; d < ndims; ++d) {
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ie,
+                                LowerExpr(*idx_exprs[d], sidx, fb, nullptr, current_pkg_ctx_));
+          ir_indices.push_back(std::move(ie));
+        }
+        const auto& types = scopes_[arr.scope.Index()].array_elem_types;
+        const auto elem = types.find(arr.name);
+        ir::IrLvalue lv{
+            .target =
+                ir::ArrayLval{
+                    .array = *arr_id, .indices = std::move(ir_indices), .slice = std::nullopt},
+            .width = arr.elem_width,
+            .is_signed = arr.elem_signed,
+            .four_state = arr.elem_four_state,
+            .is_real = elem != types.end() && elem->second.kind == lang::BaseTypeKind::kReal,
+        };
+        if (idx_exprs.size() > ndims) {
+          if (lv.is_real) {
+            return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                               "packed select on a real is illegal", expr.loc));
+          }
+          // Extra trailing bit-select on array element `arr[i][bit]`.
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr bit_e,
+                                LowerExpr(*idx_exprs[ndims], sidx, fb, nullptr, current_pkg_ctx_));
+          if (IsRealOperand(*bit_e, fb)) {
+            return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                               "real index is illegal in a packed select",
+                                               idx_exprs[ndims]->loc));
+          }
+          ComposeSliceOntoLval(lv, 0, 1, std::move(bit_e));
+        }
+        return lv;
       }
     }
 

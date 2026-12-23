@@ -138,33 +138,16 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalStringBuiltinMethod(
     }
     return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = {}};
   }
-  if (mc.method == "atoi") {
+  if (mc.method == "atoi" || mc.method == "atohex" || mc.method == "atobin" ||
+      mc.method == "atooct") {
     const std::string clean = StripUnderscores(recv.str);
-    return EvalVal{
-        .is_string = false,
-        .logic = Logic4::FromI64(32, std::strtoll(clean.c_str(), nullptr, 10), true),
-    };
-  }
-  if (mc.method == "atohex") {
-    const std::string clean = StripUnderscores(recv.str);
-    return EvalVal{
-        .is_string = false,
-        .logic = Logic4::FromU64(32, std::strtoull(clean.c_str(), nullptr, 16), true),
-    };
-  }
-  if (mc.method == "atobin") {
-    const std::string clean = StripUnderscores(recv.str);
-    return EvalVal{
-        .is_string = false,
-        .logic = Logic4::FromU64(32, std::strtoull(clean.c_str(), nullptr, 2), true),
-    };
-  }
-  if (mc.method == "atooct") {
-    const std::string clean = StripUnderscores(recv.str);
-    return EvalVal{
-        .is_string = false,
-        .logic = Logic4::FromU64(32, std::strtoull(clean.c_str(), nullptr, 8), true),
-    };
+    if (mc.method == "atoi") {
+      return EvalVal{.is_string = false,
+                     .logic = Logic4::FromI64(32, std::strtoll(clean.c_str(), nullptr, 10), true)};
+    }
+    const int base = (mc.method == "atohex") ? 16 : ((mc.method == "atobin") ? 2 : 8);
+    return EvalVal{.is_string = false,
+                   .logic = Logic4::FromU64(32, std::strtoull(clean.c_str(), nullptr, base), true)};
   }
   if (mc.method == "atoreal") {
     const std::string clean = StripUnderscores(recv.str);
@@ -542,38 +525,71 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
                                     ObjectId oid, const ir::SimClassDef& cdef,
                                     const std::vector<Logic4>& locals, uint64_t now,
                                     uint32_t rec_depth) {
-  for (size_t i = 0; i < cdef.fields.size(); ++i) {
-    const ir::ClassFieldMeta& fm = cdef.fields[i];
-    if (fm.is_array) {
-      const bool outer_4s = (fm.hvl_elem_kind != ir::HvlKind::kNone) ? false : fm.four_state;
+  const auto alloc_dim = [&](auto&& self, const ir::ClassFieldMeta& fm,
+                             const ir::ClassFieldDim& dim, size_t dim_idx,
+                             size_t ndims) -> uint32_t {
+    const bool is_leaf = (dim_idx + 1u == ndims);
+    const uint32_t ew = is_leaf ? fm.elem_width : 64u;
+    const bool esg = is_leaf ? fm.elem_signed : false;
+    const bool estr = is_leaf && fm.hvl_elem_is_string;
+    const bool ehandle = !is_leaf || fm.class_id.IsValid() || fm.hvl_elem_is_handle ||
+                         (ndims == 1u && fm.hvl_elem_kind != ir::HvlKind::kNone);
+    const uint32_t nqcap = (!is_leaf && fm.unpacked_dims[dim_idx + 1u].kind == ir::HvlKind::kQueue)
+                               ? fm.unpacked_dims[dim_idx + 1u].queue_capacity
+                               : (is_leaf ? fm.elem_queue_capacity : 0u);
+    static const std::vector<uint32_t> kNoOffs;
+    const auto& offs = is_leaf ? fm.embedded_handle_offsets : kNoOffs;
+    if (dim.kind == ir::HvlKind::kDynArray) {
       const uint32_t dh = hvl_heap.AllocDynArray(
-          fm.elem_width, fm.elem_signed, fm.hvl_elem_is_string, fm.fixed_array_size, outer_4s,
-          fm.fixed_array_lo, fm.fixed_array_descending,
-          fm.class_id.IsValid() || fm.hvl_elem_kind != ir::HvlKind::kNone,
-          fm.embedded_handle_offsets, fm.elem_queue_capacity);
+          ew, esg, estr, dim.fixed_size, (is_leaf && !ehandle) ? fm.four_state : false,
+          dim.fixed_lo, dim.fixed_descending, ehandle, offs, nqcap);
       if (dh == 0u) {
         ReportHeapLimitIfExceeded();
+        return 0u;
+      }
+      if (!is_leaf && dim.fixed_size > 0u) {
+        for (uint32_t k = 0u; k < dim.fixed_size; ++k) {
+          const uint32_t ch = self(self, fm, fm.unpacked_dims[dim_idx + 1u], dim_idx + 1u, ndims);
+          if (ch == 0u) {
+            return 0u;
+          }
+          if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr && k < da->elems.size()) {
+            da->elems[k] = HvlValue::FromHandle(ch);
+          }
+        }
+      }
+      return dh;
+    }
+    const uint32_t h =
+        (dim.kind == ir::HvlKind::kQueue)
+            ? hvl_heap.AllocQueue(ew, esg, estr, dim.queue_capacity, ehandle, offs, nqcap)
+            : hvl_heap.AllocAssocArray(ew, esg, dim.key_is_string, ehandle,
+                                       dim.key_class_id.IsValid(), offs, estr, nqcap);
+    if (h == 0u) {
+      ReportHeapLimitIfExceeded();
+    }
+    return h;
+  };
+  for (size_t i = 0; i < cdef.fields.size(); ++i) {
+    const ir::ClassFieldMeta& fm = cdef.fields[i];
+    if (!fm.unpacked_dims.empty() || fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
+        fm.hvl_kind == ir::HvlKind::kAssocArray) {
+      const ir::ClassFieldDim fallback{.kind = fm.is_array ? ir::HvlKind::kDynArray : fm.hvl_kind,
+                                       .fixed_size = fm.fixed_array_size,
+                                       .fixed_lo = fm.fixed_array_lo,
+                                       .fixed_descending = fm.fixed_array_descending,
+                                       .queue_capacity = fm.queue_capacity,
+                                       .key_is_string = fm.hvl_key_is_string,
+                                       .key_class_id = fm.hvl_key_class_id,
+                                       .key_enum_id = fm.hvl_key_enum_id};
+      const size_t nd = fm.unpacked_dims.empty() ? 1u : fm.unpacked_dims.size();
+      const uint32_t h = alloc_dim(
+          alloc_dim, fm, fm.unpacked_dims.empty() ? fallback : fm.unpacked_dims[0], 0u, nd);
+      if (h == 0u) {
         return false;
       }
       if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
-        obj->fields[i] = HvlValue::FromHandle(dh);
-      }
-    } else if (fm.hvl_kind == ir::HvlKind::kQueue) {
-      const uint32_t qh = hvl_heap.AllocQueue(
-          fm.elem_width, fm.elem_signed, fm.hvl_elem_is_string, fm.queue_capacity,
-          fm.class_id.IsValid() || fm.hvl_elem_kind != ir::HvlKind::kNone,
-          fm.embedded_handle_offsets, fm.elem_queue_capacity);
-      if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
-        obj->fields[i] = HvlValue::FromHandle(qh);
-      }
-    } else if (fm.hvl_kind == ir::HvlKind::kAssocArray) {
-      const uint32_t ah =
-          hvl_heap.AllocAssocArray(fm.elem_width, fm.elem_signed, fm.hvl_key_is_string,
-                                   fm.class_id.IsValid() || fm.hvl_elem_kind != ir::HvlKind::kNone,
-                                   fm.hvl_key_class_id.IsValid(), fm.embedded_handle_offsets,
-                                   fm.hvl_elem_is_string, fm.elem_queue_capacity);
-      if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
-        obj->fields[i] = HvlValue::FromHandle(ah);
+        obj->fields[i] = HvlValue::FromHandle(h);
       }
     } else if (fm.hvl_kind == ir::HvlKind::kEvent) {
       const uint32_t eh = hvl_heap.AllocEvent();
@@ -746,11 +762,11 @@ std::optional<Logic4> Kernel::Impl::EvalContainerEquality(ir::IrBinaryOp op, ir:
     if (ln == 0u) {
       return Bool1(!is_neg);
     }
-    bool saw_unknown = false;
-    if (la->key_is_string) {
-      for (const auto& [k, v] : la->str_map) {
-        const auto it = ra->str_map.find(k);
-        if (it == ra->str_map.end()) {
+    auto cmp_map = [&](const auto& lm, const auto& rm) -> Logic4 {
+      bool saw_unknown = false;
+      for (const auto& [k, v] : lm) {
+        const auto it = rm.find(k);
+        if (it == rm.end()) {
           return Bool1(is_neg);
         }
         const Logic4 eq = elem_eq(v, it->second);
@@ -760,24 +776,10 @@ std::optional<Logic4> Kernel::Impl::EvalContainerEquality(ir::IrBinaryOp op, ir:
           return Bool1(is_neg);
         }
       }
-    } else {
-      for (const auto& [k, v] : la->int_map) {
-        const auto it = ra->int_map.find(k);
-        if (it == ra->int_map.end()) {
-          return Bool1(is_neg);
-        }
-        const Logic4 eq = elem_eq(v, it->second);
-        if (!eq.IsKnown()) {
-          saw_unknown = true;
-        } else if (!eq.IsTrue()) {
-          return Bool1(is_neg);
-        }
-      }
-    }
-    if (saw_unknown) {
-      return Logic4::AllX(1);
-    }
-    return Bool1(!is_neg);
+      return saw_unknown ? Logic4::AllX(1) : Bool1(!is_neg);
+    };
+    return la->key_is_string ? cmp_map(la->str_map, ra->str_map)
+                             : cmp_map(la->int_map, ra->int_map);
   }
   return std::nullopt;
 }

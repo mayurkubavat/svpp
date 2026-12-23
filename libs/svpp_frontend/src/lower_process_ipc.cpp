@@ -99,6 +99,14 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
         mc.method = id->name;
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
       }
+      // IEEE 1800-2023 §18.6.1: built-in `pre_randomize` / `post_randomize` paren-less call.
+      if (id->name == "pre_randomize" || id->name == "post_randomize") {
+        ir::HvlMethodCallIrStmt mc;
+        mc.receiver =
+            std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
+        mc.method = id->name;
+        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
+      }
     }
     if (const auto sub_id = ResolveSubprogram(id->package_scope, id->name, sidx, pkg_ctx);
         sub_id.has_value()) {
@@ -136,7 +144,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
         target_sub = mit->second;
       }
       if (!target_sub.has_value()) {
-        if (mem->member == "new") {
+        if (mem->member == "new" || mem->member == "pre_randomize" ||
+            mem->member == "post_randomize") {
           return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = expr.loc});
         }
         return std::unexpected(Error::Make(

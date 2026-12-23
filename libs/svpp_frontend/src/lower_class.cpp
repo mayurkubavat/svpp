@@ -233,26 +233,49 @@ void Lowerer::RegisterAllClassDefinitions() {
         uint32_t fixed_arr_sz = 0;
         int64_t fixed_arr_lo = 0;
         bool fixed_arr_desc = false;
-        const auto& f_udims = *EffectiveUnpackedDims(f.type, &f.unpacked_dims, std::nullopt);
-        if (!f_udims.empty()) {
-          const lang::RangeDim& ud = f_udims[0];
+        std::vector<const lang::RangeDim*> all_udims;
+        for (const lang::RangeDim& ud : f.unpacked_dims) {
+          all_udims.push_back(&ud);
+        }
+        if (const auto* td_udims = LookupTypedefUnpackedDims(f.type, std::nullopt);
+            td_udims != nullptr) {
+          for (const lang::RangeDim& ud : *td_udims) {
+            all_udims.push_back(&ud);
+          }
+        }
+        std::vector<ir::ClassFieldDim> fm_udims;
+        fm_udims.reserve(all_udims.size());
+        for (size_t d = 0u; d < all_udims.size(); ++d) {
+          const lang::RangeDim& ud = *all_udims[d];
+          ir::ClassFieldDim cfd;
           if (ud.kind == lang::RangeDim::Kind::kDynamic) {
-            hk = ir::HvlKind::kDynArray;
-            is_array = true;
-            is_dyn_array = true;
+            cfd.kind = ir::HvlKind::kDynArray;
+            if (d == 0u) {
+              hk = ir::HvlKind::kDynArray;
+              is_array = true;
+              is_dyn_array = true;
+            }
           } else if (ud.kind == lang::RangeDim::Kind::kQueue) {
-            hk = ir::HvlKind::kQueue;
+            cfd.kind = ir::HvlKind::kQueue;
+            cfd.queue_capacity = QueueCapacity(std::span<const lang::RangeDim>(&ud, 1u), 0);
+            if (d == 0u) {
+              hk = ir::HvlKind::kQueue;
+            }
           } else if (const auto aki = TryResolveAssocKeyDim(ud); aki.has_value()) {
-            hk = ir::HvlKind::kAssocArray;
-            key_is_str = aki->is_string;
-            key_cid = aki->key_class_id;
-            key_eid = aki->key_enum_id;
+            cfd.kind = ir::HvlKind::kAssocArray;
+            cfd.key_is_string = aki->is_string;
+            cfd.key_class_id = aki->key_class_id;
+            cfd.key_enum_id = aki->key_enum_id;
+            if (d == 0u) {
+              hk = ir::HvlKind::kAssocArray;
+              key_is_str = aki->is_string;
+              key_cid = aki->key_class_id;
+              key_eid = aki->key_enum_id;
+            }
           } else {
-            hk = ir::HvlKind::kDynArray;
-            is_array = true;
-            is_dyn_array = false;
+            cfd.kind = ir::HvlKind::kDynArray;
             if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
-              fixed_arr_sz = static_cast<uint32_t>(
+              cfd.fixed_size = static_cast<uint32_t>(
                   EvalStaticLogic(*ud.msb, 0).value_or(Logic4::FromU64(32, 1)).ToU64().value_or(1));
             } else if (ud.msb != nullptr && ud.lsb != nullptr) {
               const auto hi = static_cast<int64_t>(EvalStaticLogic(*ud.msb, 0)
@@ -265,11 +288,20 @@ void Lowerer::RegisterAllClassDefinitions() {
                                                        .Resize(64, true)
                                                        .ToU64()
                                                        .value_or(0));
-              fixed_arr_sz = static_cast<uint32_t>(std::abs(hi - lo) + 1);
-              fixed_arr_lo = std::min(hi, lo);
-              fixed_arr_desc = (hi > lo);
+              cfd.fixed_size = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+              cfd.fixed_lo = std::min(hi, lo);
+              cfd.fixed_descending = (hi > lo);
+            }
+            if (d == 0u) {
+              hk = ir::HvlKind::kDynArray;
+              is_array = true;
+              is_dyn_array = false;
+              fixed_arr_sz = cfd.fixed_size;
+              fixed_arr_lo = cfd.fixed_lo;
+              fixed_arr_desc = cfd.fixed_descending;
             }
           }
+          fm_udims.push_back(std::move(cfd));
         }
         ClassId fcid = ClassId::Invalid();
         if (hk == ir::HvlKind::kClassObject ||
@@ -328,12 +360,39 @@ void Lowerer::RegisterAllClassDefinitions() {
             embedded_offs.push_back(sf.lsb_offset);
           }
         }
+        const ir::HvlKind leaf_hk = ClassifyHvlKind(frt, {});
         auto elem_kind = LookupInnerElemHvlKind(f.type, f.unpacked_dims, std::nullopt);
+        if (elem_kind == ir::HvlKind::kNone && fm_udims.size() >= 2u) {
+          elem_kind = fm_udims[1].kind;
+        }
         // Other object arrays keep their concrete class_id for typed element assignments.
-        if (elem_kind == ir::HvlKind::kNone && f_udims.size() == 1u &&
-            ClassifyHvlKind(frt, {}) == ir::HvlKind::kProcess) {
+        if (elem_kind == ir::HvlKind::kNone && fm_udims.size() == 1u &&
+            leaf_hk == ir::HvlKind::kProcess) {
           elem_kind = ir::HvlKind::kProcess;
         }
+        uint32_t packed_dim_count = 0u;
+        if (!frt.packed_dims.empty()) {
+          packed_dim_count = static_cast<uint32_t>(frt.packed_dims.size());
+        } else if (frt.kind != lang::BaseTypeKind::kByte &&
+                   frt.kind != lang::BaseTypeKind::kShortint &&
+                   frt.kind != lang::BaseTypeKind::kInt &&
+                   frt.kind != lang::BaseTypeKind::kLongint &&
+                   frt.kind != lang::BaseTypeKind::kInteger &&
+                   frt.kind != lang::BaseTypeKind::kTime && frt.kind != lang::BaseTypeKind::kReal &&
+                   frt.kind != lang::BaseTypeKind::kString &&
+                   frt.kind != lang::BaseTypeKind::kChandle &&
+                   frt.kind != lang::BaseTypeKind::kEvent &&
+                   frt.kind != lang::BaseTypeKind::kVoid &&
+                   (frt.width > 1u || frt.msb != 0 || frt.lsb != 0)) {
+          packed_dim_count = 1u;
+        }
+        const uint32_t q_cap = !fm_udims.empty() ? fm_udims[0].queue_capacity : 0u;
+        const uint32_t inner_q_cap =
+            (fm_udims.size() >= 2u) ? fm_udims[1].queue_capacity
+                                    : InnerQueueCapacity(f.type, f.unpacked_dims, std::nullopt);
+        const bool elem_is_real = (frt.kind == lang::BaseTypeKind::kReal) && !fm_udims.empty();
+        const bool elem_is_handle =
+            !fm_udims.empty() && leaf_hk != ir::HvlKind::kNone && leaf_hk != ir::HvlKind::kString;
         def.fields.push_back(ir::ClassFieldMeta{
             .name = f.name,
             .field_index = fidx,
@@ -348,8 +407,8 @@ void Lowerer::RegisterAllClassDefinitions() {
             .rand_qual = rqual,
             .is_array = is_array,
             .is_dynamic_array = is_dyn_array,
-            .queue_capacity = QueueCapacity(f_udims, 0),
-            .elem_queue_capacity = InnerQueueCapacity(f.type, f.unpacked_dims, std::nullopt),
+            .queue_capacity = q_cap,
+            .elem_queue_capacity = inner_q_cap,
             .fixed_array_size = fixed_arr_sz,
             .fixed_array_lo = fixed_arr_lo,
             .fixed_array_descending = fixed_arr_desc,
@@ -369,6 +428,12 @@ void Lowerer::RegisterAllClassDefinitions() {
             .init_str = std::move(f_init_str),
             .init_new = f_init_new,
             .embedded_handle_offsets = std::move(embedded_offs),
+            .unpacked_dims = std::move(fm_udims),
+            .packed_dim_count = packed_dim_count,
+            .elem_msb = frt.msb,
+            .elem_lsb = frt.lsb,
+            .hvl_elem_is_real = elem_is_real,
+            .hvl_elem_is_handle = elem_is_handle,
         });
       }
     }

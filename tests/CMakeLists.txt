@@ -799,6 +799,24 @@ target_link_libraries(svpp_packed_slice_clip_test PRIVATE
 svpp_apply_test_cxx(svpp_packed_slice_clip_test)
 gtest_discover_tests(svpp_packed_slice_clip_test)
 
+# UVM/TB lowering regressions: pkg/class localparams, multi-dim class foreach, gen XMR, inout struct, cov order, CRV queue inside
+add_executable(svpp_uvm_tb_lowering_test svpp_uvm_tb_lowering_test.cpp)
+target_link_libraries(svpp_uvm_tb_lowering_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+if(SVPP_HAS_CRAVE)
+  target_link_libraries(svpp_uvm_tb_lowering_test PRIVATE svpp::crave)
+  target_compile_definitions(svpp_uvm_tb_lowering_test PRIVATE SVPP_HAS_CRAVE=1)
+  if(SVPP_CRAVE_RPATH_DIRS)
+    set_target_properties(svpp_uvm_tb_lowering_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
+  endif()
+endif()
+if(SVPP_HAS_FC4SC)
+  target_link_libraries(svpp_uvm_tb_lowering_test PRIVATE svpp::fc4sc)
+  target_compile_definitions(svpp_uvm_tb_lowering_test PRIVATE SVPP_HAS_FC4SC=1)
+endif()
+svpp_apply_test_cxx(svpp_uvm_tb_lowering_test)
+gtest_discover_tests(svpp_uvm_tb_lowering_test)
+
 # Wave 2D simulation kernel & leaf adapter hardening (svpp_sim, svpp_crave, svpp_fc4sc, svpp_lp)
 add_executable(svpp_sim_hardening_regression_test sim_hardening_regression_test.cpp)
 target_link_libraries(svpp_sim_hardening_regression_test PRIVATE

@@ -158,17 +158,18 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
     RecordLowerError(st.error());
   }
 
-  // Pass 1c: Lower all `covergroup` bodies (now that scopes & signals are allocated).
-  if (auto st = LowerAllCovergroupBodies(); !st.has_value()) {
+  // Pass 2: Pre-register all package, class & instance subprogram signatures so
+  // mutually recursive, cross-instance, and coverpoint calls resolve cleanly.
+  if (auto st = RegisterAllSubprogramSignatures(); !st.has_value()) {
     if (!Recovering()) {
       return std::unexpected(std::move(st).error());
     }
     RecordLowerError(st.error());
   }
 
-  // Pass 2: Pre-register all package, class & instance subprogram signatures so
-  // mutually recursive and cross-instance calls resolve cleanly.
-  if (auto st = RegisterAllSubprogramSignatures(); !st.has_value()) {
+  // Pass 2a: Lower all `covergroup` bodies (now that scopes, signals, and subprogram signatures
+  // are registered so coverpoint expressions calling package/class functions resolve cleanly).
+  if (auto st = LowerAllCovergroupBodies(); !st.has_value()) {
     if (!Recovering()) {
       return std::unexpected(std::move(st).error());
     }

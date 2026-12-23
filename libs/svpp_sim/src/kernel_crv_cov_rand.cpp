@@ -48,7 +48,47 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
   }
   for (const auto& [cap_name, cap_expr] : re.captured_state) {
     const EvalVal cv = EvalExpr(design, state, *cap_expr, locals, now, rec_depth + 1);
-    req.state_values.insert_or_assign(cap_name, cv.logic);
+    if (cap_name.starts_with("__cap_arr_")) {
+      const uint32_t dh = static_cast<uint32_t>(cv.logic.ToU64().value_or(0));
+      const ir::HvlKind kind =
+          cap_name.starts_with("__cap_arr_q_")
+              ? ir::HvlKind::kQueue
+              : (cap_name.starts_with("__cap_arr_d_") ? ir::HvlKind::kDynArray
+                                                      : InferReceiverHvlKind(design, *cap_expr));
+      std::vector<Logic4> elems;
+      auto copy_queue = [&]() {
+        if (const auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
+          const uint32_t ew = std::max<uint32_t>(1u, q->elem_width);
+          elems.reserve(q->elems.size());
+          for (const HvlValue& ev : q->elems) {
+            elems.push_back(ev.bits.Resize(ew, q->elem_signed));
+          }
+          return true;
+        }
+        return false;
+      };
+      auto copy_dyn = [&]() {
+        if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
+          const uint32_t ew = std::max<uint32_t>(1u, da->elem_width);
+          elems.reserve(da->elems.size());
+          for (const HvlValue& ev : da->elems) {
+            elems.push_back(ev.bits.Resize(ew, da->elem_signed));
+          }
+          return true;
+        }
+        return false;
+      };
+      if (kind == ir::HvlKind::kQueue) {
+        (void)copy_queue();
+      } else if (kind == ir::HvlKind::kDynArray) {
+        (void)copy_dyn();
+      } else if (!copy_queue()) {
+        (void)copy_dyn();
+      }
+      req.array_values.insert_or_assign(cap_name, std::move(elems));
+    } else {
+      req.state_values.insert_or_assign(cap_name, cv.logic);
+    }
   }
 
   // Scope-level `std::randomize(...)` (IEEE 1800-2023 §18.12).

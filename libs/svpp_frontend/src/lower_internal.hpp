@@ -6,14 +6,14 @@
  * `svpp::ir::SimDesign` via six ordered passes (with sub-passes):
  *  - **Pass 0**: Index delay tokens & class syntax; pre-register all OOP `class` definitions and
  *    `covergroup` types so handles resolve during scope allocation.
- *  - **Pass 1 (+ 1a, 1b, 1c)**: Allocate the instance scope tree, signals, arrays, and backing
- *    nets top-down (`AllocateScopeTree`); compute global finest timescale precision; validate
- *    enum declarations; allocate `$unit`/package globals (`RegisterGlobalVars`, 1a); register
- *    all `clocking` blocks (`RegisterAllClockingBlocksEnhanced`, 1b); lower `covergroup` bodies
- *    (`LowerAllCovergroupBodies`, 1c).
- *  - **Pass 2 (+ 2b)**: Pre-register all package, class, and instance subprogram signatures so
- *    mutual recursion and cross-instance calls resolve cleanly (`RegisterAllSubprogramSignatures`),
- *    then bind IEEE 1800-2023 §6.6.7 user-defined `nettype` resolution functions (2b).
+ *  - **Pass 1 (+ 1a, 1b)**: Allocate the instance scope tree, signals, arrays, and backing nets
+ *    top-down (`AllocateScopeTree`); compute global finest timescale precision; validate enum
+ *    declarations; allocate `$unit`/package globals (`RegisterGlobalVars`, 1a); register all
+ *    `clocking` blocks (`RegisterAllClockingBlocksEnhanced`, 1b).
+ *  - **Pass 2 (+ 2a, 2b)**: Pre-register all package, class, and instance subprogram signatures so
+ *    mutual recursion, cross-instance calls, and coverpoint calls resolve cleanly
+ *    (`RegisterAllSubprogramSignatures`); lower `covergroup` bodies (`LowerAllCovergroupBodies`,
+ *    2a); bind IEEE 1800-2023 §6.6.7 user-defined `nettype` resolution functions (2b).
  *  - **Pass 3 (+ 3b, 3c)**: Lower all subprogram bodies (`LowerAllSubprogramBodies`); emit class
  *    static property initializers (3b) and scope variable declaration initializers (3c) ahead of
  *    user `initial`/`always` processes.

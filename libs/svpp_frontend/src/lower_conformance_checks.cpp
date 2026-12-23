@@ -334,10 +334,25 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
   const size_t nvars = node.loop_vars.size();
   std::optional<size_t> max_dims;
 
-  if (const auto assoc = TryResolveAssocArrayExpr(*node.array_expr, sidx, fb, pkg_ctx);
-      assoc.has_value()) {
-    max_dims = (assoc->elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
-  } else if (const auto* id = std::get_if<lang::IdentExpr>(&node.array_expr->node); id != nullptr) {
+  auto field_max_dims = [](const ir::ClassFieldMeta& fm) -> std::optional<size_t> {
+    if (!fm.unpacked_dims.empty()) {
+      return fm.unpacked_dims.size() + fm.packed_dim_count;
+    }
+    if (fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
+        fm.hvl_kind == ir::HvlKind::kDynArray || fm.hvl_kind == ir::HvlKind::kAssocArray ||
+        fm.hvl_kind == ir::HvlKind::kString) {
+      return ((fm.hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u) + fm.packed_dim_count;
+    }
+    if (fm.packed_dim_count > 0u) {
+      return fm.packed_dim_count;
+    }
+    if (fm.hvl_kind != ir::HvlKind::kNone || fm.is_real || fm.width <= 1u) {
+      return 0u;
+    }
+    return std::nullopt;
+  };
+
+  if (const auto* id = std::get_if<lang::IdentExpr>(&node.array_expr->node); id != nullptr) {
     if (fb != nullptr) {
       if (const auto lit = fb->slot_by_name.find(id->name);
           lit != fb->slot_by_name.end() && lit->second < fb->slots->size()) {
@@ -367,14 +382,7 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
         current_class_.Index() < design_.classes.size()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
-        const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
-        if (fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
-            fm.hvl_kind == ir::HvlKind::kDynArray || fm.hvl_kind == ir::HvlKind::kAssocArray ||
-            fm.hvl_kind == ir::HvlKind::kString) {
-          max_dims = (fm.hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
-        } else if (fm.hvl_kind != ir::HvlKind::kNone || fm.is_real || fm.width <= 1u) {
-          max_dims = 0u;
-        }
+        max_dims = field_max_dims(cdef.fields[fit->second]);
       }
     }
     if (!max_dims.has_value() && sidx.has_value()) {
@@ -412,6 +420,23 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
           max_dims = 1u;
         }
       }
+    }
+  } else if (const auto* mem = std::get_if<lang::MemberExpr>(&node.array_expr->node);
+             mem != nullptr && mem->base != nullptr) {
+    const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+    if (cdef == nullptr) {
+      cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
+    }
+    if (cdef != nullptr) {
+      if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
+        max_dims = field_max_dims(cdef->fields[fit->second]);
+      }
+    }
+  }
+  if (!max_dims.has_value()) {
+    if (const auto assoc = TryResolveAssocArrayExpr(*node.array_expr, sidx, fb, pkg_ctx);
+        assoc.has_value()) {
+      max_dims = (assoc->elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
     }
   }
 

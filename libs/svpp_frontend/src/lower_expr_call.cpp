@@ -200,6 +200,12 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
     const ir::SimClassDef& base_def = design_.classes[base_cid.Index()];
     const auto mit = base_def.vtable.find(mem->member);
     if (mit == base_def.vtable.end()) {
+      // IEEE 1800-2023 §18.6.1: built-in empty `pre_randomize()` / `post_randomize()`.
+      if ((mem->member == "pre_randomize" || mem->member == "post_randomize") &&
+          node.args.empty()) {
+        return std::make_unique<ir::IrExpr>(
+            ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(1, false)}, .loc = loc});
+      }
       return std::unexpected(Error::Make(
           ErrorCode::kElaboration,
           fmt::format("base class '{}' has no method '{}'", base_def.name, mem->member), loc));
@@ -310,6 +316,12 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
       mc.method = cid->name;
       SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(node.args, sidx, fb, pkg_ctx, nullptr, false, loc,
                                             mc.args, mc.arg_lvals, vit->second));
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
+    }
+    if ((cid->name == "pre_randomize" || cid->name == "post_randomize") && node.args.empty()) {
+      ir::HvlMethodCallIrExpr mc;
+      mc.receiver = std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = loc});
+      mc.method = cid->name;
       return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
     }
   }

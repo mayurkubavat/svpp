@@ -1,6 +1,6 @@
 /**
  * @file lower_cov.cpp
- * @brief Pass 0/1c covergroup pre-registration, option lowering, and bin-range expression lowering.
+ * @brief Pass 0/2a covergroup pre-registration, option lowering, and bin-range expression lowering.
  */
 #include <fmt/format.h>
 
@@ -96,7 +96,7 @@ void Lowerer::ApplyCovOptions(const std::vector<lang::AstCovOptionAssign>& ast_o
       }
       continue;
     }
-    const auto cv = EvalStaticLogic(*a.value, sidx.value_or(0));
+    const auto cv = EvalStaticLogic(*a.value, sidx.value_or(scopes_.size()));
     if (!cv.has_value()) {
       continue;
     }
@@ -125,14 +125,16 @@ ir::BinRangeIR Lowerer::LowerBinRange(const lang::AstBinRange& r, std::optional<
   out.is_open_low = r.is_open_low;
   out.is_open_high = r.is_open_high;
   if (r.low != nullptr) {
-    const Logic4 lv = EvalStaticLogic(*r.low, sidx.value_or(0)).value_or(Logic4::Zero(32, true));
+    const Logic4 lv =
+        EvalStaticLogic(*r.low, sidx.value_or(scopes_.size())).value_or(Logic4::Zero(32, true));
     out.low = static_cast<int64_t>(lv.Resize(64, lv.IsSigned()).ToU64().value_or(0));
     if (lv.Width() > 64u || !lv.IsKnown()) {
       out.low_logic = lv;
     }
   }
   if (r.high != nullptr) {
-    const Logic4 hv = EvalStaticLogic(*r.high, sidx.value_or(0)).value_or(Logic4::Zero(32, true));
+    const Logic4 hv =
+        EvalStaticLogic(*r.high, sidx.value_or(scopes_.size())).value_or(Logic4::Zero(32, true));
     out.high = static_cast<int64_t>(hv.Resize(64, hv.IsSigned()).ToU64().value_or(0));
     if (hv.Width() > 64u || !hv.IsKnown()) {
       out.high_logic = hv;
@@ -174,6 +176,18 @@ ir::CrossSelectExprPtr Lowerer::LowerCrossSelect(const lang::AstCrossSelectExpr&
 }
 
 Status Lowerer::LowerAllCovergroupBodies() {
+  std::unordered_map<const lang::CovergroupDecl*, std::string> pkg_by_cg;
+  for (const auto& [pname, pdecl] : elab_.packages) {
+    if (pdecl == nullptr) {
+      continue;
+    }
+    for (const lang::ModuleItem& item : pdecl->items) {
+      if (const auto* cg = std::get_if<lang::CovergroupDecl>(&item.node); cg != nullptr) {
+        pkg_by_cg.emplace(cg, pname);
+      }
+    }
+  }
+
   for (const PendingCovergroup& pcg : pending_covergroups_) {
     ir::SimCovergroup& scg = design_.covergroups[pcg.id];
     const lang::CovergroupDecl& decl = *pcg.decl;
@@ -184,7 +198,40 @@ Status Lowerer::LowerAllCovergroupBodies() {
         sidx = it->second;
         scg.owner_scope = scopes_[it->second].scope_id;
       }
+    } else if (pcg.owner_class.IsValid() &&
+               pcg.owner_class.Index() < class_owner_inst_by_id_.size() &&
+               class_owner_inst_by_id_[pcg.owner_class.Index()] != nullptr) {
+      if (const auto it = scope_by_elab_.find(class_owner_inst_by_id_[pcg.owner_class.Index()]);
+          it != scope_by_elab_.end()) {
+        sidx = it->second;
+      }
     }
+
+    std::string cg_pkg;
+    if (pcg.owner_class.IsValid() && pcg.owner_class.Index() < class_pkg_by_id_.size() &&
+        !class_pkg_by_id_[pcg.owner_class.Index()].empty()) {
+      cg_pkg = class_pkg_by_id_[pcg.owner_class.Index()];
+    } else if (const auto pit = pkg_by_cg.find(pcg.decl); pit != pkg_by_cg.end()) {
+      cg_pkg = pit->second;
+    }
+
+    struct ScopedCovCtxGuard {
+      ClassId& cls_dst;
+      ClassId prev_cls;
+      std::string& pkg_dst;
+      std::string prev_pkg;
+      ScopedCovCtxGuard(ClassId& c, ClassId next_c, std::string& p, std::string next_p)
+          : cls_dst(c), prev_cls(c), pkg_dst(p), prev_pkg(std::move(p)) {
+        cls_dst = next_c;
+        pkg_dst = std::move(next_p);
+      }
+      ~ScopedCovCtxGuard() {
+        cls_dst = prev_cls;
+        pkg_dst = std::move(prev_pkg);
+      }
+    };
+    const ScopedCovCtxGuard cov_ctx_guard(current_class_, pcg.owner_class, current_pkg_ctx_,
+                                          cg_pkg);
 
     ApplyCovOptions(decl.options, sidx, scg.spec.options, scg.spec.type_options);
 
@@ -214,7 +261,8 @@ Status Lowerer::LowerAllCovergroupBodies() {
           }
           std::shared_ptr<ir::IrExpr> term_iff;
           if (term.iff_expr != nullptr) {
-            if (auto ie = LowerExpr(*term.iff_expr, sidx, nullptr, nullptr, ""); ie.has_value()) {
+            if (auto ie = LowerExpr(*term.iff_expr, sidx, nullptr, nullptr, cg_pkg);
+                ie.has_value()) {
               term_iff = std::shared_ptr<ir::IrExpr>(std::move(*ie));
             }
           }
@@ -233,14 +281,12 @@ Status Lowerer::LowerAllCovergroupBodies() {
       (void)AddLocalSlot(fb, arg.name, art, DefaultInitForType(art));
     }
 
-    const ClassId saved_cls = current_class_;
-    current_class_ = pcg.owner_class;
-
+    const size_t eval_sidx = sidx.value_or(scopes_.size());
     for (const lang::AstCoverpointDecl& cp : decl.coverpoints) {
-      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr cp_expr, LowerExpr(*cp.expr, sidx, &fb, nullptr, ""));
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr cp_expr, LowerExpr(*cp.expr, sidx, &fb, nullptr, cg_pkg));
       ir::IrExprPtr iff_ir;
       if (cp.iff_expr != nullptr) {
-        SVPP_ASSIGN_OR_RETURN(iff_ir, LowerExpr(*cp.iff_expr, sidx, &fb, nullptr, ""));
+        SVPP_ASSIGN_OR_RETURN(iff_ir, LowerExpr(*cp.iff_expr, sidx, &fb, nullptr, cg_pkg));
       }
 
       // Infer coverpoint bitwidth & signedness from expression target.
@@ -263,6 +309,35 @@ Status Lowerer::LowerAllCovergroupBodies() {
             cp_signed = design_.signals[sit->second.Index()].is_signed;
           }
         }
+      } else if (const auto* fc = std::get_if<ir::FuncCallIrExpr>(&cp_expr->node);
+                 fc != nullptr && fc->subprogram_id < design_.subprograms.size() &&
+                 !design_.subprograms[fc->subprogram_id].returns_void) {
+        cp_w = std::max<uint32_t>(1u, design_.subprograms[fc->subprogram_id].return_width);
+        cp_signed = design_.subprograms[fc->subprogram_id].return_signed;
+      } else if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&cp_expr->node);
+                 mc != nullptr) {
+        const ir::SimClassDef* cdef = nullptr;
+        if (mc->receiver != nullptr && std::holds_alternative<ir::ThisIrExpr>(mc->receiver->node) &&
+            current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+          cdef = &design_.classes[current_class_.Index()];
+        } else if (const auto* ce = std::get_if<lang::CallExpr>(&cp.expr->node);
+                   ce != nullptr && ce->callee != nullptr) {
+          if (const auto* mem = std::get_if<lang::MemberExpr>(&ce->callee->node);
+              mem != nullptr && mem->base != nullptr) {
+            cdef = ResolveExprClassDef(*mem->base, sidx, &fb);
+          }
+        } else if (const auto* mem = std::get_if<lang::MemberExpr>(&cp.expr->node);
+                   mem != nullptr && mem->base != nullptr) {
+          cdef = ResolveExprClassDef(*mem->base, sidx, &fb);
+        }
+        if (cdef != nullptr) {
+          if (const auto mit = cdef->vtable.find(mc->method);
+              mit != cdef->vtable.end() && mit->second < design_.subprograms.size() &&
+              !design_.subprograms[mit->second].returns_void) {
+            cp_w = std::max<uint32_t>(1u, design_.subprograms[mit->second].return_width);
+            cp_signed = design_.subprograms[mit->second].return_signed;
+          }
+        }
       }
 
       ir::CoverpointIR cpir;
@@ -281,11 +356,10 @@ Status Lowerer::LowerAllCovergroupBodies() {
         bspec.kind = static_cast<ir::BinKind>(b.kind);
         bspec.loc = b.loc;
         if (b.fixed_count != nullptr) {
-          bspec.fixed_count =
-              static_cast<uint32_t>(EvalStaticLogic(*b.fixed_count, sidx.value_or(0))
-                                        .value_or(Logic4::FromU64(32, 1))
-                                        .ToU64()
-                                        .value_or(1));
+          bspec.fixed_count = static_cast<uint32_t>(EvalStaticLogic(*b.fixed_count, eval_sidx)
+                                                        .value_or(Logic4::FromU64(32, 1))
+                                                        .ToU64()
+                                                        .value_or(1));
         }
         if (b.is_wildcard) {
           ExpandWildcardBin(b, cp_w, cp_signed, sidx, bspec);
@@ -299,7 +373,7 @@ Status Lowerer::LowerAllCovergroupBodies() {
         }
         ir::IrExprPtr bin_iff_ir;
         if (b.iff_expr != nullptr) {
-          SVPP_ASSIGN_OR_RETURN(bin_iff_ir, LowerExpr(*b.iff_expr, sidx, &fb, nullptr, ""));
+          SVPP_ASSIGN_OR_RETURN(bin_iff_ir, LowerExpr(*b.iff_expr, sidx, &fb, nullptr, cg_pkg));
           bspec.has_iff = true;
         }
         bin_iffs.push_back(std::move(bin_iff_ir));
@@ -312,14 +386,14 @@ Status Lowerer::LowerAllCovergroupBodies() {
               irst.values.push_back(LowerBinRange(vr, sidx));
             }
             if (st.min_rep != nullptr) {
-              irst.min_rep = static_cast<uint32_t>(EvalStaticLogic(*st.min_rep, sidx.value_or(0))
+              irst.min_rep = static_cast<uint32_t>(EvalStaticLogic(*st.min_rep, eval_sidx)
                                                        .value_or(Logic4::FromU64(32, 1))
                                                        .ToU64()
                                                        .value_or(1));
               irst.max_rep = irst.min_rep;
             }
             if (st.max_rep != nullptr) {
-              irst.max_rep = static_cast<uint32_t>(EvalStaticLogic(*st.max_rep, sidx.value_or(0))
+              irst.max_rep = static_cast<uint32_t>(EvalStaticLogic(*st.max_rep, eval_sidx)
                                                        .value_or(Logic4::FromU64(32, irst.min_rep))
                                                        .ToU64()
                                                        .value_or(irst.min_rep));
@@ -351,7 +425,7 @@ Status Lowerer::LowerAllCovergroupBodies() {
       ir::SimCrossRuntime cx_rt;
       cx_rt.name = cx.name;
       if (cx.iff_expr != nullptr) {
-        SVPP_ASSIGN_OR_RETURN(cx_rt.iff_expr, LowerExpr(*cx.iff_expr, sidx, &fb, nullptr, ""));
+        SVPP_ASSIGN_OR_RETURN(cx_rt.iff_expr, LowerExpr(*cx.iff_expr, sidx, &fb, nullptr, cg_pkg));
         cxir.has_iff = true;
       }
       cx_rt.bin_iff_exprs.reserve(cx.bins.size());
@@ -365,7 +439,7 @@ Status Lowerer::LowerAllCovergroupBodies() {
         }
         ir::IrExprPtr cb_iff_ir;
         if (cb.iff_expr != nullptr) {
-          SVPP_ASSIGN_OR_RETURN(cb_iff_ir, LowerExpr(*cb.iff_expr, sidx, &fb, nullptr, ""));
+          SVPP_ASSIGN_OR_RETURN(cb_iff_ir, LowerExpr(*cb.iff_expr, sidx, &fb, nullptr, cg_pkg));
           cbspec.has_iff = true;
         }
         cx_rt.bin_iff_exprs.push_back(std::move(cb_iff_ir));
@@ -374,8 +448,6 @@ Status Lowerer::LowerAllCovergroupBodies() {
       scg.spec.crosses.push_back(std::move(cxir));
       scg.runtime_crosses.push_back(std::move(cx_rt));
     }
-
-    current_class_ = saved_cls;
   }
   return OkStatus();
 }

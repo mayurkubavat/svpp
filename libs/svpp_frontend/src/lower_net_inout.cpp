@@ -6,7 +6,9 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdlib>
+#include <limits>
 #include <utility>
 
 #include "lower_internal.hpp"
@@ -80,6 +82,25 @@ Status ProceduralNetError(const std::string& name, SourceLoc loc) {
       ErrorCode::kElaboration,
       fmt::format("procedural assignment to net '{}' is illegal (IEEE 1800-2023 §6.5)", name),
       loc));
+}
+
+std::optional<std::pair<uint32_t, uint32_t>> ExtractStaticBitSlice(
+    const std::optional<ir::BitSliceTarget>& slice, uint32_t default_w) noexcept {
+  if (!slice.has_value()) {
+    return std::pair<uint32_t, uint32_t>{0u, default_w};
+  }
+  uint32_t acc_lsb = 0u;
+  for (const ir::BitSliceTarget* cur = &*slice; cur != nullptr; cur = cur->parent.get()) {
+    if (cur->lsb_expr != nullptr) {
+      return std::nullopt;
+    }
+    acc_lsb += cur->lsb;
+  }
+  return std::pair<uint32_t, uint32_t>{acc_lsb, slice->width};
+}
+
+std::array<uint32_t, 5> LocationKey(SourceLoc loc) {
+  return {loc.file, loc.line, loc.column, loc.expansion_file, loc.expansion_line};
 }
 
 }  // namespace
@@ -186,23 +207,297 @@ Status Lowerer::ResolveParentInoutByName(size_t parent_idx, const std::string& n
 Status Lowerer::ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr,
                                        uint32_t child_lsb, uint32_t expected_width,
                                        std::vector<InoutSlice>& out) {
+  auto parent_ident_width = [&](const std::string& name) -> std::optional<uint32_t> {
+    const ScopeContext& pctx = scopes_[parent_idx];
+    if (const auto ait = pctx.inout_aliases.find(name); ait != pctx.inout_aliases.end()) {
+      uint32_t max_end = 0u;
+      for (const InoutSlice& psl : ait->second) {
+        max_end = std::max(max_end, psl.child_lsb + psl.width);
+      }
+      if (const auto tit = pctx.signal_types.find(name); tit != pctx.signal_types.end()) {
+        return std::max(max_end, tit->second.width);
+      }
+      return max_end;
+    }
+    if (const auto sig = LookupScopeSignal(parent_idx, name); sig.has_value()) {
+      return design_.signals[sig->Index()].width;
+    }
+    return std::nullopt;
+  };
+
+  auto emit_parent_ident_phys_slice = [&](const std::string& name, uint32_t rel_lsb, uint32_t width,
+                                          SourceLoc loc) -> Status {
+    const ScopeContext& pctx = scopes_[parent_idx];
+    if (const auto ait = pctx.inout_aliases.find(name); ait != pctx.inout_aliases.end()) {
+      const uint32_t req_hi = rel_lsb + width;
+      for (const InoutSlice& psl : ait->second) {
+        const uint32_t ov_lo = std::max(rel_lsb, psl.child_lsb);
+        const uint32_t ov_hi = std::min(req_hi, psl.child_lsb + psl.width);
+        if (ov_lo < ov_hi) {
+          out.push_back(InoutSlice{
+              .phys_sig = psl.phys_sig,
+              .phys_lsb = psl.phys_lsb + (ov_lo - psl.child_lsb),
+              .child_lsb = child_lsb + (ov_lo - rel_lsb),
+              .width = ov_hi - ov_lo,
+          });
+        }
+      }
+      return OkStatus();
+    }
+    if (const auto sig = LookupScopeSignal(parent_idx, name); sig.has_value()) {
+      out.push_back(InoutSlice{
+          .phys_sig = *sig,
+          .phys_lsb = rel_lsb,
+          .child_lsb = child_lsb,
+          .width = width,
+      });
+      return OkStatus();
+    }
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration,
+                    fmt::format("inout port connection '{}' not found in parent scope", name), loc)
+            .WithSuggestions(SuggestParentSignal(name, parent_idx)));
+  };
+
+  auto emit_struct_chain_slice = [&](const StructFieldChain& chain, uint32_t rel_off,
+                                     uint32_t width, SourceLoc loc) -> std::optional<Status> {
+    if (chain.root_expr == nullptr) {
+      return std::nullopt;
+    }
+    if (const auto* root_id = std::get_if<lang::IdentExpr>(&chain.root_expr->node);
+        root_id != nullptr) {
+      return emit_parent_ident_phys_slice(root_id->name, chain.lsb_offset + rel_off, width, loc);
+    }
+    if (const auto* root_mem = std::get_if<lang::MemberExpr>(&chain.root_expr->node);
+        root_mem != nullptr) {
+      if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*root_mem, parent_idx, nullptr, loc);
+          xmr_lv.has_value()) {
+        if (!xmr_lv->has_value()) {
+          return std::unexpected(std::move(*xmr_lv).error());
+        }
+        if (const auto* sig_lv = std::get_if<ir::SignalLval>(&(*xmr_lv)->target);
+            sig_lv != nullptr) {
+          const auto sl_info =
+              ExtractStaticBitSlice(sig_lv->slice, design_.signals[sig_lv->signal.Index()].width);
+          if (sl_info.has_value()) {
+            out.push_back(InoutSlice{
+                .phys_sig = sig_lv->signal,
+                .phys_lsb = sl_info->first + chain.lsb_offset + rel_off,
+                .child_lsb = child_lsb,
+                .width = width,
+            });
+            return OkStatus();
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  };
+
+  auto compute_slice_in_dim = [&](const lang::SliceExpr& sl, const OuterPackedDim& dim,
+                                  uint32_t max_width) -> Result<std::pair<uint32_t, uint32_t>> {
+    if (sl.lhs == nullptr || sl.rhs == nullptr) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "invalid slice on inout port connection", expr.loc));
+    }
+    int64_t rel_lsb = 0;
+    uint32_t slice_w = 1u;
+    if (sl.kind == lang::SliceKind::kConstRange) {
+      SVPP_ASSIGN_OR_RETURN(const int64_t hi, EvalStaticI64(*sl.lhs, parent_idx));
+      SVPP_ASSIGN_OR_RETURN(const int64_t lo, EvalStaticI64(*sl.rhs, parent_idx));
+      const uint64_t diff = (hi >= lo) ? (static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo))
+                                       : (static_cast<uint64_t>(lo) - static_cast<uint64_t>(hi));
+      if (diff == std::numeric_limits<uint64_t>::max()) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration, "out-of-range slice on inout port connection", sl.base->loc));
+      }
+      const uint64_t span = diff + 1u;
+      if (dim.elem_width == 0u ||
+          span > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) / dim.elem_width) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration, "out-of-range slice on inout port connection", sl.base->loc));
+      }
+      const int64_t lsb_elem = dim.dim_descending ? std::min(hi, lo) : std::max(hi, lo);
+      rel_lsb = SafePackedConstBitLsb(lsb_elem, dim.dim_lsb, dim.dim_descending, dim.elem_width);
+      slice_w = static_cast<uint32_t>(span * dim.elem_width);
+    } else {
+      SVPP_ASSIGN_OR_RETURN(const int64_t base_i, EvalStaticI64(*sl.lhs, parent_idx));
+      SVPP_ASSIGN_OR_RETURN(const uint32_t w_elems, IndexedPartWidth(*sl.rhs, parent_idx));
+      if (dim.elem_width == 0u || w_elems > std::numeric_limits<uint32_t>::max() / dim.elem_width) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration, "out-of-range slice on inout port connection", sl.base->loc));
+      }
+      const int64_t elem_off =
+          (sl.kind == lang::SliceKind::kIndexedPlus)
+              ? (dim.dim_descending ? 0 : static_cast<int64_t>(w_elems) - 1)
+              : (dim.dim_descending ? -(static_cast<int64_t>(w_elems) - 1) : 0);
+      rel_lsb =
+          SafePackedConstBitLsb(base_i, dim.dim_lsb, dim.dim_descending, dim.elem_width, elem_off);
+      slice_w = w_elems * dim.elem_width;
+    }
+    if (rel_lsb < 0 || static_cast<uint64_t>(rel_lsb) + static_cast<uint64_t>(slice_w) >
+                           static_cast<uint64_t>(max_width)) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration, "out-of-range slice on inout port connection", sl.base->loc));
+    }
+    return std::pair<uint32_t, uint32_t>{static_cast<uint32_t>(rel_lsb), slice_w};
+  };
+
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
     return ResolveParentInoutByName(parent_idx, id->name, child_lsb, expected_width, expr.loc, out);
   }
-  if (const auto* sl = std::get_if<lang::SliceExpr>(&expr.node); sl != nullptr) {
-    if (const auto* bid = std::get_if<lang::IdentExpr>(&sl->base->node); bid != nullptr) {
-      SVPP_ASSIGN_OR_RETURN(const int64_t hi, EvalStaticI64(*sl->lhs, parent_idx));
-      SVPP_ASSIGN_OR_RETURN(const int64_t lo, EvalStaticI64(*sl->rhs, parent_idx));
-      const auto w = static_cast<uint32_t>(std::abs(hi - lo) + 1);
-      const auto bit_lo = static_cast<uint32_t>(std::min(hi, lo));
-      return ResolveParentInoutSlice(parent_idx, bid->name, bit_lo, w, child_lsb, expr.loc, out);
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node); mem != nullptr) {
+    if (auto chain = TryResolveStructMemberChain(expr, parent_idx, nullptr); chain.has_value()) {
+      if (auto st = emit_struct_chain_slice(*chain, 0u, chain->width, expr.loc); st.has_value()) {
+        return std::move(*st);
+      }
+    }
+    if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*mem, parent_idx, nullptr, expr.loc);
+        xmr_lv.has_value()) {
+      if (!xmr_lv->has_value()) {
+        return std::unexpected(std::move(*xmr_lv).error());
+      }
+      if (const auto* sig_lv = std::get_if<ir::SignalLval>(&(*xmr_lv)->target); sig_lv != nullptr) {
+        const auto sl_info =
+            ExtractStaticBitSlice(sig_lv->slice, design_.signals[sig_lv->signal.Index()].width);
+        if (sl_info.has_value()) {
+          out.push_back(InoutSlice{
+              .phys_sig = sig_lv->signal,
+              .phys_lsb = sl_info->first,
+              .child_lsb = child_lsb,
+              .width = std::min(expected_width, sl_info->second),
+          });
+          return OkStatus();
+        }
+      }
     }
   }
-  if (const auto* idx = std::get_if<lang::IndexExpr>(&expr.node); idx != nullptr) {
+  if (const auto* sl = std::get_if<lang::SliceExpr>(&expr.node);
+      sl != nullptr && sl->base != nullptr && sl->lhs != nullptr && sl->rhs != nullptr) {
+    if (const auto* bid = std::get_if<lang::IdentExpr>(&sl->base->node); bid != nullptr) {
+      const auto max_w = parent_ident_width(bid->name);
+      if (!max_w.has_value()) {
+        return std::unexpected(
+            Error::Make(
+                ErrorCode::kElaboration,
+                fmt::format("inout port connection '{}' not found in parent scope", bid->name),
+                expr.loc)
+                .WithSuggestions(SuggestParentSignal(bid->name, parent_idx)));
+      }
+      const OuterPackedDim dim = ResolveOuterPackedDim(*sl->base, parent_idx, nullptr, "");
+      SVPP_ASSIGN_OR_RETURN(const auto rel_sl, compute_slice_in_dim(*sl, dim, *max_w));
+      return emit_parent_ident_phys_slice(bid->name, rel_sl.first, rel_sl.second, expr.loc);
+    }
+    if (const auto* bmem = std::get_if<lang::MemberExpr>(&sl->base->node); bmem != nullptr) {
+      if (auto chain = TryResolveStructMemberChain(*sl->base, parent_idx, nullptr);
+          chain.has_value()) {
+        const OuterPackedDim dim = ResolveOuterPackedDim(*sl->base, parent_idx, nullptr, "");
+        SVPP_ASSIGN_OR_RETURN(const auto rel_sl, compute_slice_in_dim(*sl, dim, chain->width));
+        if (auto st = emit_struct_chain_slice(*chain, rel_sl.first, rel_sl.second, expr.loc);
+            st.has_value()) {
+          return std::move(*st);
+        }
+      }
+      if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*bmem, parent_idx, nullptr, expr.loc);
+          xmr_lv.has_value()) {
+        if (!xmr_lv->has_value()) {
+          return std::unexpected(std::move(*xmr_lv).error());
+        }
+        if (const auto* sig_lv = std::get_if<ir::SignalLval>(&(*xmr_lv)->target);
+            sig_lv != nullptr) {
+          const auto sl_info =
+              ExtractStaticBitSlice(sig_lv->slice, design_.signals[sig_lv->signal.Index()].width);
+          if (sl_info.has_value()) {
+            const OuterPackedDim dim = ResolveOuterPackedDim(*sl->base, parent_idx, nullptr, "");
+            SVPP_ASSIGN_OR_RETURN(const auto rel_sl,
+                                  compute_slice_in_dim(*sl, dim, sl_info->second));
+            out.push_back(InoutSlice{
+                .phys_sig = sig_lv->signal,
+                .phys_lsb = sl_info->first + rel_sl.first,
+                .child_lsb = child_lsb,
+                .width = rel_sl.second,
+            });
+            return OkStatus();
+          }
+        }
+      }
+    }
+  }
+  if (const auto* idx = std::get_if<lang::IndexExpr>(&expr.node);
+      idx != nullptr && idx->base != nullptr && idx->index != nullptr) {
     if (const auto* bid = std::get_if<lang::IdentExpr>(&idx->base->node); bid != nullptr) {
+      const auto max_w = parent_ident_width(bid->name);
+      if (!max_w.has_value()) {
+        return std::unexpected(
+            Error::Make(
+                ErrorCode::kElaboration,
+                fmt::format("inout port connection '{}' not found in parent scope", bid->name),
+                expr.loc)
+                .WithSuggestions(SuggestParentSignal(bid->name, parent_idx)));
+      }
       SVPP_ASSIGN_OR_RETURN(const int64_t bit, EvalStaticI64(*idx->index, parent_idx));
-      return ResolveParentInoutSlice(parent_idx, bid->name, static_cast<uint32_t>(bit), 1u,
-                                     child_lsb, expr.loc, out);
+      const OuterPackedDim dim = ResolveOuterPackedDim(*idx->base, parent_idx, nullptr, "");
+      const int64_t rel_lsb =
+          SafePackedConstBitLsb(bit, dim.dim_lsb, dim.dim_descending, dim.elem_width);
+      const uint32_t elem_w = std::max<uint32_t>(1u, dim.elem_width);
+      if (rel_lsb < 0 || static_cast<uint64_t>(rel_lsb) + static_cast<uint64_t>(elem_w) >
+                             static_cast<uint64_t>(*max_w)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration, "out-of-range index on inout port connection", expr.loc));
+      }
+      return emit_parent_ident_phys_slice(bid->name, static_cast<uint32_t>(rel_lsb), elem_w,
+                                          expr.loc);
+    }
+    if (const auto* bmem = std::get_if<lang::MemberExpr>(&idx->base->node); bmem != nullptr) {
+      if (auto chain = TryResolveStructMemberChain(*idx->base, parent_idx, nullptr);
+          chain.has_value()) {
+        SVPP_ASSIGN_OR_RETURN(const int64_t bit, EvalStaticI64(*idx->index, parent_idx));
+        const OuterPackedDim dim = ResolveOuterPackedDim(*idx->base, parent_idx, nullptr, "");
+        const int64_t rel_lsb =
+            SafePackedConstBitLsb(bit, dim.dim_lsb, dim.dim_descending, dim.elem_width);
+        const uint32_t elem_w = std::max<uint32_t>(1u, dim.elem_width);
+        if (rel_lsb < 0 || static_cast<uint64_t>(rel_lsb) + static_cast<uint64_t>(elem_w) >
+                               static_cast<uint64_t>(chain->width)) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kElaboration, "out-of-range index on inout port connection", expr.loc));
+        }
+        if (auto st =
+                emit_struct_chain_slice(*chain, static_cast<uint32_t>(rel_lsb), elem_w, expr.loc);
+            st.has_value()) {
+          return std::move(*st);
+        }
+      }
+      if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*bmem, parent_idx, nullptr, expr.loc);
+          xmr_lv.has_value()) {
+        if (!xmr_lv->has_value()) {
+          return std::unexpected(std::move(*xmr_lv).error());
+        }
+        if (const auto* sig_lv = std::get_if<ir::SignalLval>(&(*xmr_lv)->target);
+            sig_lv != nullptr) {
+          const auto sl_info =
+              ExtractStaticBitSlice(sig_lv->slice, design_.signals[sig_lv->signal.Index()].width);
+          if (sl_info.has_value()) {
+            SVPP_ASSIGN_OR_RETURN(const int64_t bit, EvalStaticI64(*idx->index, parent_idx));
+            const OuterPackedDim dim = ResolveOuterPackedDim(*idx->base, parent_idx, nullptr, "");
+            const int64_t rel_lsb =
+                SafePackedConstBitLsb(bit, dim.dim_lsb, dim.dim_descending, dim.elem_width);
+            const uint32_t elem_w = std::max<uint32_t>(1u, dim.elem_width);
+            if (rel_lsb < 0 || static_cast<uint64_t>(rel_lsb) + static_cast<uint64_t>(elem_w) >
+                                   static_cast<uint64_t>(sl_info->second)) {
+              return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                                 "out-of-range index on inout port connection",
+                                                 expr.loc));
+            }
+            out.push_back(InoutSlice{
+                .phys_sig = sig_lv->signal,
+                .phys_lsb = sl_info->first + static_cast<uint32_t>(rel_lsb),
+                .child_lsb = child_lsb,
+                .width = elem_w,
+            });
+            return OkStatus();
+          }
+        }
+      }
     }
   }
   if (const auto* cat = std::get_if<lang::ConcatExpr>(&expr.node); cat != nullptr) {
@@ -224,6 +519,194 @@ Status Lowerer::ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr
   }
   return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                      "unsupported inout port connection expression", expr.loc));
+}
+
+// IEEE 1800-2023 §3.12.1, §26.2. Only an unqualified name outside a package may
+// fall back to $unit, after locals, class members and enclosing scopes.
+std::optional<SignalId> Lowerer::LookupUnitVariable(const lang::IdentExpr& id,
+                                                    SourceLoc use) const {
+  if (!id.package_scope.empty() || !id.scope_chain.empty() || !current_pkg_ctx_.empty() ||
+      (current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size() &&
+       !class_pkg_by_id_[current_class_.Index()].empty())) {
+    return std::nullopt;
+  }
+  const auto unit = pkg_signals_.find("$unit");
+  if (unit == pkg_signals_.end()) {
+    return std::nullopt;
+  }
+  const auto it = unit->second.find(id.name);
+  if (it == unit->second.end()) {
+    return std::nullopt;
+  }
+  if (early_unit_uses_.contains(LocationKey(use))) {
+    return std::nullopt;
+  }
+  return it->second;
+}
+
+void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
+                                 std::span<const lang::Token> tokens) {
+  const ScopeId root_scope = design_.scopes.empty() ? ScopeId::Invalid() : design_.scopes[0].id;
+  auto register_vars = [&](const std::string& pname, std::span<const lang::ModuleItem> items) {
+    const bool is_unit = pname == "$unit";
+    auto& pmap = pkg_signals_[pname];
+    for (const lang::ModuleItem& item : items) {
+      const auto* vd = std::get_if<lang::VarDecl>(&item.node);
+      if (vd == nullptr) {
+        continue;
+      }
+      if (pmap.contains(vd->name)) {
+        if (is_unit) {
+          RecordLowerError(Error::Make(
+              ErrorCode::kElaboration,
+              fmt::format("duplicate compilation-unit variable '{}'", vd->name), vd->loc));
+        }
+        continue;
+      }
+      const lang::ResolvedType rt = ResolveAstTypeQuick(vd->type, std::nullopt);
+      ir::HvlKind hk = ir::HvlKind::kNone;
+      ClassId cid = ClassId::Invalid();
+      if (rt.kind == lang::BaseTypeKind::kString) {
+        hk = ir::HvlKind::kString;
+      } else if (rt.kind == lang::BaseTypeKind::kNamed) {
+        if (const auto cit = design_.class_by_name.find(rt.type_name);
+            cit != design_.class_by_name.end()) {
+          hk = ir::HvlKind::kClassObject;
+          cid = cit->second;
+        }
+      }
+      bool key_is_str = false;
+      ClassId key_cid = ClassId::Invalid();
+      std::optional<uint32_t> key_eid;
+      if (!vd->unpacked_dims.empty()) {
+        const lang::RangeDim& ud = vd->unpacked_dims[0];
+        if (ud.kind == lang::RangeDim::Kind::kQueue) {
+          hk = ir::HvlKind::kQueue;
+        } else if (ud.kind == lang::RangeDim::Kind::kDynamic) {
+          hk = ir::HvlKind::kDynArray;
+        } else if (const auto aki = TryResolveAssocKeyDim(ud); aki.has_value()) {
+          hk = ir::HvlKind::kAssocArray;
+          key_is_str = aki->is_string;
+          key_cid = aki->key_class_id;
+          key_eid = aki->key_enum_id;
+        }
+        if (is_unit && (vd->unpacked_dims.size() != 1 ||
+                        (hk != ir::HvlKind::kQueue && hk != ir::HvlKind::kDynArray &&
+                         hk != ir::HvlKind::kAssocArray))) {
+          RecordLowerError(
+              Error::Make(
+                  ErrorCode::kUnsupportedConstruct,
+                  fmt::format(
+                      "fixed or multidimensional compilation-unit array '{}' is unsupported",
+                      vd->name),
+                  vd->loc),
+              DiagnosticCode::kParseUnsupportedConstruct);
+          continue;
+        }
+      }
+      const bool is_real = rt.kind == lang::BaseTypeKind::kReal;
+      Logic4 init_val =
+          (hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false) : DefaultInitForType(rt);
+      bool needs_init = vd->init != nullptr;
+      if (needs_init && hk == ir::HvlKind::kNone && !is_real) {
+        // Never fold a $unit initializer against the first module's parameters.
+        const size_t eval_scope = is_unit ? scopes_.size() : 0;
+        if (auto cv = EvalStaticLogic(*vd->init, eval_scope); cv.has_value()) {
+          init_val = cv->Resize(rt.width, rt.is_signed);
+          needs_init = false;
+        }
+      }
+      const SignalId sid(static_cast<uint32_t>(design_.signals.size()));
+      design_.signals.push_back(ir::SimSignal{
+          .id = sid,
+          .scope = root_scope,
+          .name = pname + "::" + vd->name,
+          .full_path = pname + "::" + vd->name,
+          .width = (hk != ir::HvlKind::kNone) ? 64u : rt.width,
+          .msb = rt.msb,
+          .lsb = rt.lsb,
+          .is_signed = rt.is_signed,
+          .four_state = (hk != ir::HvlKind::kNone) ? false : rt.four_state,
+          .net_kind = NetKind::kVar,
+          .hvl_kind = hk,
+          .class_id = cid,
+          .enum_id = (hk == ir::HvlKind::kNone) ? RegisterEnumType(rt) : std::nullopt,
+          .hvl_key_is_string = key_is_str,
+          .hvl_key_class_id = key_cid,
+          .hvl_key_enum_id = key_eid,
+          .hvl_elem_is_string = (rt.kind == lang::BaseTypeKind::kString),
+          .hvl_elem_is_real = is_real && hk != ir::HvlKind::kNone,
+          .hvl_elem_kind =
+              vd->unpacked_dims.size() == 1u && ClassifyHvlKind(rt, {}) == ir::HvlKind::kProcess
+                  ? ir::HvlKind::kProcess
+                  : LookupInnerElemHvlKind(vd->type, vd->unpacked_dims, std::nullopt),
+          .hvl_elem_width = rt.width,
+          .hvl_elem_signed = rt.is_signed,
+          .queue_capacity = QueueCapacity(
+              *EffectiveUnpackedDims(vd->type, &vd->unpacked_dims, std::nullopt), scopes_.size()),
+          .elem_queue_capacity = InnerQueueCapacity(vd->type, vd->unpacked_dims, std::nullopt),
+          .is_port = false,
+          .is_inout = false,
+          .init_val = std::move(init_val),
+          .backing_net = NetId::Invalid(),
+          .loc = vd->loc,
+          .is_real = is_real && hk == ir::HvlKind::kNone,
+          .is_shortreal = rt.is_shortreal,
+      });
+      if (vd->unpacked_dims.size() == 1u) {
+        BindStaticProcessArray(design_.signals.back(), vd->unpacked_dims[0], scopes_.size());
+      }
+      pmap.emplace(vd->name, sid);
+      if (needs_init) {
+        global_inits_.push_back({.decl = vd, .signal = sid, .pkg_name = is_unit ? "" : pname});
+      }
+    }
+  };
+  for (const auto& [pname, pdecl] : elab_.packages) {
+    if (pdecl != nullptr) {
+      register_vars(pname, pdecl->items);
+    }
+  }
+  for (const lang::ModuleItem& item : unit_items) {
+    const auto* pd = std::get_if<lang::ParamDecl>(&item.node);
+    if (pd == nullptr || pd->default_value == nullptr) {
+      continue;
+    }
+    if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&pd->default_value->node);
+        sl != nullptr) {
+      unit_params_.insert_or_assign(pd->name, sl->value);
+    } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&pd->default_value->node);
+               rl != nullptr) {
+      unit_params_.insert_or_assign(pd->name, rl->value);
+    } else if (auto cv = EvalStaticLogic(*pd->default_value, scopes_.size()); cv.has_value()) {
+      const lang::ResolvedType rt = ResolveAstTypeQuick(pd->type, std::nullopt);
+      unit_params_.insert_or_assign(pd->name,
+                                    rt.width > 0u ? cv->Resize(rt.width, rt.is_signed) : *cv);
+    }
+  }
+  register_vars("$unit", unit_items);
+
+  // The preprocessor has already flattened files, includes and macro expansions.
+  // Record only uses preceding their declaration. Physical file IDs and macro
+  // definition lines alone cannot establish compilation-unit order.
+  auto pending = pkg_signals_.at("$unit");
+  for (const auto& token : tokens) {
+    if (pending.empty()) {
+      break;
+    }
+    if (token.kind != lang::TokenKind::kIdent) {
+      continue;
+    }
+    const auto it = pending.find(token.text);
+    if (it == pending.end()) {
+      continue;
+    }
+    if (token.loc == design_.signals[it->second.Index()].loc) {
+      pending.erase(it);
+    } else {
+      early_unit_uses_.insert(LocationKey(token.loc));
+    }
+  }
 }
 
 }  // namespace svpp::frontend::detail

@@ -358,6 +358,18 @@ struct ClassMemberAccess {
   ClassId owner_class = ClassId::Invalid();  ///< Declaring class that owns access visibility.
 };
 
+/// @brief Declared dimension descriptor for one unpacked dimension of a `ClassFieldMeta`.
+struct ClassFieldDim {
+  HvlKind kind = HvlKind::kNone;  ///< Container kind for this unpacked dimension.
+  uint32_t fixed_size = 0;        ///< Element count for fixed-size dimensions (`0`=dyn).
+  int64_t fixed_lo = 0;           ///< Lowest declared index for fixed-size dimensions.
+  bool fixed_descending = false;  ///< True when fixed-size range is descending.
+  uint32_t queue_capacity = 0;    ///< Bounded queue capacity (`bound + 1`, `0`=inf).
+  bool key_is_string = false;     ///< For `kAssocArray`: true if keyed by `string`.
+  ClassId key_class_id = ClassId::Invalid();  ///< For `kAssocArray`: class key type.
+  std::optional<uint32_t> key_enum_id;        ///< For `kAssocArray`: enum key type.
+};
+
 /// @brief Instance property layout and type metadata inside a `SimClassDef`.
 struct ClassFieldMeta {
   std::string name;                                ///< Member field name.
@@ -394,6 +406,12 @@ struct ClassFieldMeta {
   std::string init_str;                           ///< Default string initializer for `kString`.
   bool init_new = false;                          ///< True for inline `= new(...)` field init.
   std::vector<uint32_t> embedded_handle_offsets;  ///< Bit LSBs of 64-bit string/handle fields.
+  std::vector<ClassFieldDim> unpacked_dims;       ///< Unpacked dimension descriptors (outer first).
+  uint32_t packed_dim_count = 0;                  ///< Explicit packed dims of leaf element type.
+  int32_t elem_msb = 0;                           ///< Declared left/MSB bound of packed element.
+  int32_t elem_lsb = 0;                           ///< Declared right/LSB bound of packed element.
+  bool hvl_elem_is_real = false;                  ///< True when container leaf elements are `real`.
+  bool hvl_elem_is_handle = false;  ///< True when container leaf elements are handles.
 };
 
 /// @brief Elaborated SystemVerilog OOP `class` / `interface class` descriptor.

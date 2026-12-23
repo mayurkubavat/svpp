@@ -44,6 +44,60 @@ const lang::DataType* FindVarAstInItems(const std::vector<lang::ModuleItem>& ite
   return nullptr;
 }
 
+std::optional<size_t> WalkDownScopePath(const std::vector<ScopeContext>& scopes, size_t start_sidx,
+                                        const std::vector<std::string>& segs, size_t start_idx) {
+  size_t cur = start_sidx;
+  for (size_t i = start_idx; i < segs.size(); ++i) {
+    bool matched = false;
+    std::string acc;
+    for (size_t j = i; j < segs.size(); ++j) {
+      if (!acc.empty()) {
+        acc.push_back('.');
+      }
+      acc += segs[j];
+      if (const auto cit = scopes[cur].child_scopes.find(acc);
+          cit != scopes[cur].child_scopes.end()) {
+        cur = cit->second;
+        i = j;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return std::nullopt;
+    }
+  }
+  return cur;
+}
+
+std::optional<size_t> TryWalkScopeFromGenPrefix(const std::vector<ScopeContext>& scopes,
+                                                size_t start_sidx, std::string_view active_prefix,
+                                                const std::vector<std::string>& segs) {
+  if (!active_prefix.empty()) {
+    std::string_view pfx = active_prefix;
+    while (!pfx.empty()) {
+      std::vector<std::string> prefixed;
+      prefixed.reserve(segs.size() + 1u);
+      prefixed.emplace_back(pfx);
+      prefixed.insert(prefixed.end(), segs.begin(), segs.end());
+      if (const auto res = WalkDownScopePath(scopes, start_sidx, prefixed, 0u); res.has_value()) {
+        return res;
+      }
+      const size_t dot = pfx.rfind('.');
+      if (dot == std::string_view::npos) {
+        break;
+      }
+      pfx = pfx.substr(0u, dot);
+    }
+  }
+  return WalkDownScopePath(scopes, start_sidx, segs, 0u);
+}
+
+std::string_view GenPrefixOfInst(std::string_view inst_name) noexcept {
+  const size_t dot = inst_name.rfind('.');
+  return (dot == std::string_view::npos) ? std::string_view{} : inst_name.substr(0u, dot);
+}
+
 }  // namespace
 
 std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& expr,
@@ -59,98 +113,79 @@ std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& 
     return e.inst_name == n || e.module_name == n || LogicalModuleName(e.module_name) == n;
   };
 
-  std::optional<size_t> cur;
   if (is_rooted) {
     for (const size_t r : root_scope_indices_) {
       if (scopes_[r].elab != nullptr && matches_scope(*scopes_[r].elab, head)) {
-        cur = r;
-        break;
-      }
-    }
-  } else {
-    // If `head` resolves to a direct child instance of current scope, start there.
-    if (sidx.has_value() && *sidx < scopes_.size()) {
-      if (const auto cit = scopes_[*sidx].child_scopes.find(head);
-          cit != scopes_[*sidx].child_scopes.end()) {
-        cur = cit->second;
-      }
-    }
-
-    // Otherwise check if `head` is shadowed by a local/signal/class-field variable before doing
-    // upward/root hierarchical scope search (IEEE 1800-2023 §23.7 / §23.8).
-    if (!cur.has_value()) {
-      if (fb != nullptr && (fb->slot_by_name.contains(head) || fb->static_signals.contains(head))) {
-        return std::nullopt;
-      }
-      if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
-        const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-        if (cdef.field_index.contains(head) || cdef.static_fields.contains(head)) {
-          return std::nullopt;
-        }
-      }
-      if (sidx.has_value() && *sidx < scopes_.size()) {
-        const ScopeContext& sc = scopes_[*sidx];
-        if (sc.signals.contains(head) || sc.arrays.contains(head) ||
-            sc.inout_aliases.contains(head)) {
-          return std::nullopt;
-        }
-      }
-
-      // 1. Upward search through enclosing instance chain (IEEE 1800-2023 §23.8).
-      if (sidx.has_value()) {
-        std::optional<size_t> walk = sidx;
-        for (uint32_t guard = 0; guard < 128u && walk.has_value(); ++guard) {
-          const ScopeContext& sc = scopes_[*walk];
-          if (sc.elab != nullptr && matches_scope(*sc.elab, head)) {
-            cur = walk;
-            break;
-          }
-          if (const auto cit = sc.child_scopes.find(head); cit != sc.child_scopes.end()) {
-            cur = cit->second;
-            break;
-          }
-          walk = sc.parent_ctx_idx;
-        }
-      }
-
-      // 2. Top-level root module/instance name (IEEE 1800-2023 §23.6).
-      if (!cur.has_value()) {
-        for (const size_t r : root_scope_indices_) {
-          if (scopes_[r].elab != nullptr && matches_scope(*scopes_[r].elab, head)) {
-            cur = r;
-            break;
-          }
+        if (const auto res = WalkDownScopePath(scopes_, r, segs, 1u); res.has_value()) {
+          return res;
         }
       }
     }
-  }
-
-  if (!cur.has_value()) {
     return std::nullopt;
   }
 
-  // Walk remaining downward path segments (supporting generate-prefixed child keys).
-  for (size_t i = 1u; i < segs.size(); ++i) {
-    bool matched = false;
-    std::string acc;
-    for (size_t j = i; j < segs.size(); ++j) {
-      if (!acc.empty()) {
-        acc.push_back('.');
-      }
-      acc += segs[j];
-      if (const auto cit = scopes_[*cur].child_scopes.find(acc);
-          cit != scopes_[*cur].child_scopes.end()) {
-        cur = cit->second;
-        i = j;
-        matched = true;
-        break;
-      }
+  // 1. Direct downward lookup from current scope (honoring active generate block prefix).
+  if (sidx.has_value() && *sidx < scopes_.size()) {
+    const std::string_view active_pfx = (active_gen_ctx_ != nullptr)
+                                            ? std::string_view(active_gen_ctx_->prefix)
+                                            : std::string_view{};
+    if (const auto res = TryWalkScopeFromGenPrefix(scopes_, *sidx, active_pfx, segs);
+        res.has_value()) {
+      return res;
     }
-    if (!matched) {
+  }
+
+  // Check if `head` is shadowed by a local/signal/class-field variable before doing
+  // upward/root hierarchical scope search (IEEE 1800-2023 §23.7 / §23.8).
+  if (fb != nullptr && (fb->slot_by_name.contains(head) || fb->static_signals.contains(head))) {
+    return std::nullopt;
+  }
+  if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+    const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+    if (cdef.field_index.contains(head) || cdef.static_fields.contains(head)) {
       return std::nullopt;
     }
   }
-  return cur;
+  if (sidx.has_value() && *sidx < scopes_.size()) {
+    const ScopeContext& sc = scopes_[*sidx];
+    if (sc.signals.contains(head) || sc.arrays.contains(head) || sc.inout_aliases.contains(head) ||
+        LookupScopeSignal(*sidx, head).has_value() || LookupScopeArray(*sidx, head).has_value()) {
+      return std::nullopt;
+    }
+  }
+
+  // 2. Upward search through enclosing instance chain (IEEE 1800-2023 §23.8).
+  if (sidx.has_value()) {
+    std::optional<size_t> walk = sidx;
+    std::string_view prev_gen_pfx;
+    for (uint32_t guard = 0; guard < 128u && walk.has_value(); ++guard) {
+      const ScopeContext& sc = scopes_[*walk];
+      if (sc.elab != nullptr && matches_scope(*sc.elab, head)) {
+        if (const auto res = WalkDownScopePath(scopes_, *walk, segs, 1u); res.has_value()) {
+          return res;
+        }
+      }
+      if (*walk != *sidx) {
+        if (const auto res = TryWalkScopeFromGenPrefix(scopes_, *walk, prev_gen_pfx, segs);
+            res.has_value()) {
+          return res;
+        }
+      }
+      prev_gen_pfx =
+          (sc.elab != nullptr) ? GenPrefixOfInst(sc.elab->inst_name) : std::string_view{};
+      walk = sc.parent_ctx_idx;
+    }
+  }
+
+  // 3. Top-level root module/instance name (IEEE 1800-2023 §23.6).
+  for (const size_t r : root_scope_indices_) {
+    if (scopes_[r].elab != nullptr && matches_scope(*scopes_[r].elab, head)) {
+      if (const auto res = WalkDownScopePath(scopes_, r, segs, 1u); res.has_value()) {
+        return res;
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 const lang::DataType* Lowerer::FindStructAstDataType(const lang::DataType* ast_dt,

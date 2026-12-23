@@ -368,8 +368,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         target_sub = mit->second;
       }
       if (!target_sub.has_value()) {
-        // Base class has implicit default constructor -> no-op.
-        if (mem->member == "new") {
+        // Base class has implicit default constructor or built-in pre/post_randomize (§18.6.1) ->
+        // no-op.
+        if (mem->member == "new" ||
+            ((mem->member == "pre_randomize" || mem->member == "post_randomize") &&
+             call->args.empty())) {
           return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = expr.loc});
         }
         return std::unexpected(Error::Make(
@@ -484,6 +487,15 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         mc.method = cid->name;
         SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(call->args, sidx, fb, pkg_ctx, nullptr, false,
                                               expr.loc, mc.args, mc.arg_lvals, vit->second));
+        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
+      }
+      // IEEE 1800-2023 §18.6.1: every class implicitly has built-in `pre_randomize()` /
+      // `post_randomize()`. Dispatch via `this` so runtime overrides run and base classes no-op.
+      if ((cid->name == "pre_randomize" || cid->name == "post_randomize") && call->args.empty()) {
+        ir::HvlMethodCallIrStmt mc;
+        mc.receiver =
+            std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
+        mc.method = cid->name;
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
       }
     }

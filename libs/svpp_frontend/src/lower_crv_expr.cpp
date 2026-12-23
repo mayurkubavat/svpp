@@ -16,6 +16,44 @@ namespace svpp::frontend::detail {
 
 namespace {
 
+bool IsArrayLikeField(const ir::ClassFieldMeta& fm) noexcept {
+  return fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray;
+}
+
+struct OuterArrayCapture {
+  ir::HvlKind kind = ir::HvlKind::kNone;
+  uint32_t elem_width = 32;
+  bool elem_signed = true;
+  std::string hint;
+  std::optional<lang::Expr> stripped_expr;
+};
+
+/// Clones a `local::`-rooted identifier or member chain with the leading `local::` stripped.
+std::optional<lang::Expr> StripLocalMemberChain(const lang::Expr& expr) {
+  if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
+    if (id->package_scope != "local" || !id->scope_chain.empty()) {
+      return std::nullopt;
+    }
+    if (id->name == "this") {
+      return lang::Expr{.node = lang::ThisExpr{}, .loc = expr.loc};
+    }
+    return lang::Expr{.node = lang::IdentExpr{.name = id->name}, .loc = expr.loc};
+  }
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node);
+      mem != nullptr && mem->base != nullptr) {
+    auto base = StripLocalMemberChain(*mem->base);
+    if (!base.has_value()) {
+      return std::nullopt;
+    }
+    return lang::Expr{
+        .node = lang::MemberExpr{.base = std::make_unique<lang::Expr>(std::move(*base)),
+                                 .member = mem->member},
+        .loc = expr.loc,
+    };
+  }
+  return std::nullopt;
+}
+
 struct NestedFieldChain {
   std::string dotted_name;
   const ir::ClassFieldMeta* leaf = nullptr;
@@ -97,6 +135,125 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         fmt::format("__cap_{}_{}", captures.size(), hint_name.empty() ? "v" : hint_name);
     captures.emplace_back(cap_key, std::move(lowered_outer));
     return make_node(ir::CVarRefExpr{.name = cap_key, .width = width, .is_signed = is_signed});
+  };
+  auto is_target_ident_array = [&](const lang::IdentExpr& aid) -> bool {
+    if (!aid.package_scope.empty() || !aid.scope_chain.empty()) {
+      return false;
+    }
+    if (target_cls != nullptr) {
+      if (const auto fit = target_cls->field_index.find(aid.name);
+          fit != target_cls->field_index.end()) {
+        return IsArrayLikeField(target_cls->fields[fit->second]);
+      }
+    }
+    if (adhoc_fields != nullptr) {
+      if (const auto ait = adhoc_fields->find(aid.name); ait != adhoc_fields->end()) {
+        return ait->second.is_array;
+      }
+    }
+    return false;
+  };
+  auto capture_from_signal = [&](const ir::SimSignal& s,
+                                 const std::string& hint) -> std::optional<OuterArrayCapture> {
+    if (s.hvl_kind != ir::HvlKind::kQueue && s.hvl_kind != ir::HvlKind::kDynArray) {
+      return std::nullopt;
+    }
+    return OuterArrayCapture{
+        .kind = s.hvl_kind,
+        .elem_width = std::max<uint32_t>(1u, s.hvl_elem_width),
+        .elem_signed = s.hvl_elem_signed,
+        .hint = hint,
+    };
+  };
+  auto capture_from_field = [&](const ir::ClassFieldMeta& fm,
+                                const std::string& hint) -> std::optional<OuterArrayCapture> {
+    if (!IsArrayLikeField(fm)) {
+      return std::nullopt;
+    }
+    return OuterArrayCapture{
+        .kind = (fm.hvl_kind == ir::HvlKind::kQueue) ? ir::HvlKind::kQueue : ir::HvlKind::kDynArray,
+        .elem_width = std::max<uint32_t>(1u, fm.elem_width),
+        .elem_signed = fm.elem_signed,
+        .hint = hint,
+    };
+  };
+  auto detect_outer_array = [&](const lang::Expr& orig_e) -> std::optional<OuterArrayCapture> {
+    if (!sidx.has_value() && fb == nullptr) {
+      return std::nullopt;
+    }
+    std::optional<lang::Expr> stripped = StripLocalMemberChain(orig_e);
+    const lang::Expr& e = stripped.has_value() ? *stripped : orig_e;
+    auto attach = [&](std::optional<OuterArrayCapture> cap) -> std::optional<OuterArrayCapture> {
+      if (cap.has_value() && stripped.has_value()) {
+        cap->stripped_expr = std::move(*stripped);
+      }
+      return cap;
+    };
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node); mem != nullptr) {
+      const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+      if (cdef == nullptr) {
+        cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
+      }
+      if (cdef != nullptr) {
+        if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
+          return attach(capture_from_field(cdef->fields[fit->second], mem->member));
+        }
+        if (const auto sfit = cdef->static_fields.find(mem->member);
+            sfit != cdef->static_fields.end()) {
+          return attach(capture_from_signal(design_.signals[sfit->second.Index()], mem->member));
+        }
+      }
+      return std::nullopt;
+    }
+    if (const auto* aid = std::get_if<lang::IdentExpr>(&e.node); aid != nullptr) {
+      if (!aid->scope_chain.empty() || !aid->package_scope.empty()) {
+        if (const auto cid = ResolveScopedClassTarget(*aid, sidx); cid.has_value()) {
+          ClassId walk = *cid;
+          for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
+            const ir::SimClassDef& cdef = design_.classes[walk.Index()];
+            if (const auto sfit = cdef.static_fields.find(aid->name);
+                sfit != cdef.static_fields.end()) {
+              return capture_from_signal(design_.signals[sfit->second.Index()], aid->name);
+            }
+            walk = cdef.base_class;
+          }
+        }
+        return std::nullopt;
+      }
+      if (fb != nullptr) {
+        if (const auto it = fb->slot_by_name.find(aid->name); it != fb->slot_by_name.end()) {
+          const ir::LocalSlotMeta& lm = (*fb->slots)[it->second];
+          if (lm.hvl_kind == ir::HvlKind::kQueue || lm.hvl_kind == ir::HvlKind::kDynArray) {
+            return attach(OuterArrayCapture{
+                .kind = lm.hvl_kind,
+                .elem_width = std::max<uint32_t>(1u, lm.hvl_elem_width),
+                .elem_signed = lm.hvl_elem_signed,
+                .hint = aid->name,
+            });
+          }
+          return std::nullopt;
+        }
+        if (const auto sit = fb->static_signals.find(aid->name); sit != fb->static_signals.end()) {
+          return attach(capture_from_signal(design_.signals[sit->second.Index()], aid->name));
+        }
+      }
+      if (current_class_.IsValid()) {
+        const ir::SimClassDef& cur = design_.classes[current_class_.Index()];
+        if (const auto fit = cur.field_index.find(aid->name); fit != cur.field_index.end()) {
+          return attach(capture_from_field(cur.fields[fit->second], aid->name));
+        }
+        if (const auto sfit = cur.static_fields.find(aid->name); sfit != cur.static_fields.end()) {
+          return attach(capture_from_signal(design_.signals[sfit->second.Index()], aid->name));
+        }
+      }
+      if (sidx.has_value()) {
+        if (const auto sit = scopes_[*sidx].signals.find(aid->name);
+            sit != scopes_[*sidx].signals.end()) {
+          return attach(capture_from_signal(design_.signals[sit->second.Index()], aid->name));
+        }
+      }
+    }
+    return std::nullopt;
   };
 
   if (HasLocalScopeRoot(expr)) {
@@ -212,13 +369,12 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
   }
   if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node); mem != nullptr) {
     if (mem->member == "size") {
-      if (const auto* aid = std::get_if<lang::IdentExpr>(&mem->base->node); aid != nullptr) {
+      if (const auto* aid = std::get_if<lang::IdentExpr>(&mem->base->node);
+          aid != nullptr && is_target_ident_array(*aid)) {
         return make_node(ir::CArraySizeExpr{.array_name = aid->name});
       }
       if (const auto chain = ResolveNestedFieldChain(*mem->base, target_cls, design_.classes);
-          chain.has_value() &&
-          (chain->leaf->is_array || chain->leaf->hvl_kind == ir::HvlKind::kQueue ||
-           chain->leaf->hvl_kind == ir::HvlKind::kDynArray)) {
+          chain.has_value() && IsArrayLikeField(*chain->leaf)) {
         return make_node(ir::CArraySizeExpr{.array_name = chain->dotted_name});
       }
     }
@@ -460,6 +616,66 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     ir::CInsideExpr out;
     out.value = std::move(val);
     for (const lang::InsideRange& r : ie->ranges) {
+      if (r.high == nullptr) {
+        ir::ConstraintExprPtr arr_lo;
+        bool matched_target_field = false;
+        if (const auto* aid = std::get_if<lang::IdentExpr>(&r.low->node);
+            aid != nullptr && aid->package_scope.empty() && aid->scope_chain.empty()) {
+          if (target_cls != nullptr) {
+            if (const auto fit = target_cls->field_index.find(aid->name);
+                fit != target_cls->field_index.end()) {
+              matched_target_field = true;
+              const ir::ClassFieldMeta& fm = target_cls->fields[fit->second];
+              if (IsArrayLikeField(fm)) {
+                arr_lo = make_node(ir::CVarRefExpr{
+                    .name = fm.name,
+                    .width = std::max<uint32_t>(1u, fm.elem_width),
+                    .is_signed = fm.elem_signed,
+                });
+              }
+            }
+          }
+          if (!matched_target_field &&
+              (iter_vars.contains(aid->name) ||
+               (adhoc_fields != nullptr && adhoc_fields->contains(aid->name)))) {
+            matched_target_field = true;
+          }
+        } else if (const auto chain = ResolveNestedFieldChain(*r.low, target_cls, design_.classes);
+                   chain.has_value()) {
+          matched_target_field = true;
+          if (IsArrayLikeField(*chain->leaf)) {
+            arr_lo = make_node(ir::CVarRefExpr{
+                .name = chain->dotted_name,
+                .width = std::max<uint32_t>(1u, chain->leaf->elem_width),
+                .is_signed = chain->leaf->elem_signed,
+            });
+          }
+        }
+        if (!arr_lo && !matched_target_field) {
+          if (const auto cap = detect_outer_array(*r.low); cap.has_value()) {
+            const lang::Expr& cap_expr =
+                cap->stripped_expr.has_value() ? *cap->stripped_expr : *r.low;
+            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lowered_outer,
+                                  LowerExpr(cap_expr, sidx, fb, nullptr, pkg_ctx));
+            const std::string_view kind_tag = (cap->kind == ir::HvlKind::kQueue) ? "q" : "d";
+            const std::string cap_key = fmt::format("__cap_arr_{}_{}_{}", kind_tag, captures.size(),
+                                                    cap->hint.empty() ? "v" : cap->hint);
+            captures.emplace_back(cap_key, std::move(lowered_outer));
+            arr_lo = make_node(ir::CVarRefExpr{
+                .name = cap_key,
+                .width = cap->elem_width,
+                .is_signed = cap->elem_signed,
+            });
+          }
+        }
+        if (arr_lo) {
+          out.ranges.push_back(ir::CInsideRange{.low = std::move(arr_lo),
+                                                .high = nullptr,
+                                                .is_tol_plus_minus = r.is_tol_plus_minus,
+                                                .is_tol_plus_pct = r.is_tol_plus_pct});
+          continue;
+        }
+      }
       SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr lo,
                             LowerConstraintExpr(*r.low, target_cls, adhoc_fields, sidx, fb, pkg_ctx,
                                                 iter_vars, captures));
@@ -511,15 +727,29 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
   }
   if (const auto* call = std::get_if<lang::CallExpr>(&expr.node); call != nullptr) {
     if (const auto* mem = std::get_if<lang::MemberExpr>(&call->callee->node); mem != nullptr) {
-      if (mem->member == "size") {
-        if (const auto* aid = std::get_if<lang::IdentExpr>(&mem->base->node); aid != nullptr) {
+      if (mem->member == "size" && call->args.empty()) {
+        if (const auto* aid = std::get_if<lang::IdentExpr>(&mem->base->node);
+            aid != nullptr && is_target_ident_array(*aid)) {
           return make_node(ir::CArraySizeExpr{.array_name = aid->name});
         }
         if (const auto chain = ResolveNestedFieldChain(*mem->base, target_cls, design_.classes);
-            chain.has_value() &&
-            (chain->leaf->is_array || chain->leaf->hvl_kind == ir::HvlKind::kQueue ||
-             chain->leaf->hvl_kind == ir::HvlKind::kDynArray)) {
+            chain.has_value() && IsArrayLikeField(*chain->leaf)) {
           return make_node(ir::CArraySizeExpr{.array_name = chain->dotted_name});
+        }
+        if (sidx.has_value() || fb != nullptr) {
+          if (auto stripped_base = StripLocalMemberChain(*mem->base); stripped_base.has_value()) {
+            lang::Expr stripped_call{
+                .node =
+                    lang::CallExpr{
+                        .callee = std::make_unique<lang::Expr>(lang::Expr{
+                            .node = lang::MemberExpr{.base = std::make_unique<lang::Expr>(
+                                                         std::move(*stripped_base)),
+                                                     .member = mem->member},
+                            .loc = call->callee->loc})},
+                .loc = expr.loc};
+            return capture_outer(stripped_call, "size", 32, true);
+          }
+          return capture_outer(expr, "size", 32, true);
         }
       }
       if (auto red =
