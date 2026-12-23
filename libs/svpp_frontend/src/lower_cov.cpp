@@ -180,12 +180,9 @@ Status Lowerer::LowerAllCovergroupBodies() {
 
     std::optional<size_t> sidx;
     if (pcg.owner_inst != nullptr) {
-      for (size_t i = 0; i < scopes_.size(); ++i) {
-        if (scopes_[i].elab == pcg.owner_inst) {
-          sidx = i;
-          scg.owner_scope = scopes_[i].scope_id;
-          break;
-        }
+      if (const auto it = scope_by_elab_.find(pcg.owner_inst); it != scope_by_elab_.end()) {
+        sidx = it->second;
+        scg.owner_scope = scopes_[it->second].scope_id;
       }
     }
 

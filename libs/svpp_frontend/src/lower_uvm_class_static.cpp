@@ -120,28 +120,27 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
     bool found_td = false;
     if (current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size() &&
         !class_pkg_by_id_[current_class_.Index()].empty()) {
-      if (const auto pit = elab_.packages.find(class_pkg_by_id_[current_class_.Index()]);
-          pit != elab_.packages.end()) {
-        for (const lang::ModuleItem& pitem : pit->second->items) {
-          if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
-              td != nullptr && try_typedef(*td)) {
-            found_td = true;
-            break;
-          }
+      if (const auto pit = pkg_typedef_asts_by_pkg_.find(class_pkg_by_id_[current_class_.Index()]);
+          pit != pkg_typedef_asts_by_pkg_.end()) {
+        if (const auto tdit = pit->second.find(first_name);
+            tdit != pit->second.end() && tdit->second != nullptr && try_typedef(*tdit->second)) {
+          found_td = true;
         }
       }
     }
     if (!found_td) {
-      for (const auto& [_, pkg_ptr] : elab_.packages) {
-        for (const lang::ModuleItem& pitem : pkg_ptr->items) {
-          if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
-              td != nullptr && try_typedef(*td)) {
-            found_td = true;
-            break;
+      if (const auto git = pkg_typedef_ast_by_name_.find(first_name);
+          git != pkg_typedef_ast_by_name_.end()) {
+        if (git->second != nullptr && try_typedef(*git->second)) {
+          found_td = true;
+        } else {
+          for (const auto& [_, td_map] : pkg_typedef_asts_by_pkg_) {
+            if (const auto tdit = td_map.find(first_name);
+                tdit != td_map.end() && tdit->second != nullptr && try_typedef(*tdit->second)) {
+              found_td = true;
+              break;
+            }
           }
-        }
-        if (found_td) {
-          break;
         }
       }
     }
@@ -329,18 +328,18 @@ std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocKeyDim(const lang::
   if (const auto cit = design_.class_by_name.find(kname); cit != design_.class_by_name.end()) {
     return AssocKeyInfo{.is_string = false, .key_class_id = cit->second};
   }
+  const auto resolve_rt = [&](const lang::ResolvedType& rt) -> AssocKeyInfo {
+    ClassId kcid = ClassId::Invalid();
+    if (const auto cit = design_.class_by_name.find(rt.type_name);
+        cit != design_.class_by_name.end()) {
+      kcid = cit->second;
+    }
+    return AssocKeyInfo{.is_string = (rt.kind == lang::BaseTypeKind::kString),
+                        .key_class_id = kcid,
+                        .key_enum_id = RegisterEnumType(rt)};
+  };
   if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
     const ClassParamEnv& penv = class_param_envs_[current_class_.Index()];
-    const auto resolve_rt = [&](const lang::ResolvedType& rt) -> AssocKeyInfo {
-      ClassId kcid = ClassId::Invalid();
-      if (const auto cit = design_.class_by_name.find(rt.type_name);
-          cit != design_.class_by_name.end()) {
-        kcid = cit->second;
-      }
-      return AssocKeyInfo{.is_string = (rt.kind == lang::BaseTypeKind::kString),
-                          .key_class_id = kcid,
-                          .key_enum_id = RegisterEnumType(rt)};
-    };
     if (const auto tpit = penv.type_params.find(kname); tpit != penv.type_params.end()) {
       return resolve_rt(tpit->second);
     }
@@ -348,51 +347,23 @@ std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocKeyDim(const lang::
       return resolve_rt(tdit->second);
     }
   }
-  for (const auto& [_, pkg_ptr] : elab_.packages) {
-    for (const lang::ModuleItem& pitem : pkg_ptr->items) {
-      if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
-          td != nullptr && td->name == kname) {
-        const lang::ResolvedType rt = ResolveAstTypeQuick(td->type, std::nullopt);
-        ClassId kcid = ClassId::Invalid();
-        if (const auto cit = design_.class_by_name.find(rt.type_name);
-            cit != design_.class_by_name.end()) {
-          kcid = cit->second;
-        }
-        return AssocKeyInfo{.is_string = (rt.kind == lang::BaseTypeKind::kString),
-                            .key_class_id = kcid,
-                            .key_enum_id = RegisterEnumType(rt)};
-      }
-    }
+  if (const auto ptit = all_package_typedefs_.find(kname); ptit != all_package_typedefs_.end()) {
+    return resolve_rt(*ptit->second);
+  }
+  if (const auto pait = pkg_typedef_ast_by_name_.find(kname);
+      pait != pkg_typedef_ast_by_name_.end() && pait->second != nullptr) {
+    return resolve_rt(ResolveAstTypeQuick(pait->second->type, std::nullopt));
   }
   // Check `$unit` / elaborated scope typedefs (e.g. `typedef enum { ... } sev_e;`).
   if (elab_.unit_scope != nullptr) {
     if (const auto tit = elab_.unit_scope->typedefs.find(kname);
         tit != elab_.unit_scope->typedefs.end()) {
-      const lang::ResolvedType& rt = tit->second;
-      ClassId kcid = ClassId::Invalid();
-      if (const auto cit = design_.class_by_name.find(rt.type_name);
-          cit != design_.class_by_name.end()) {
-        kcid = cit->second;
-      }
-      return AssocKeyInfo{.is_string = (rt.kind == lang::BaseTypeKind::kString),
-                          .key_class_id = kcid,
-                          .key_enum_id = RegisterEnumType(rt)};
+      return resolve_rt(tit->second);
     }
   }
-  for (const ScopeContext& sc : scopes_) {
-    if (sc.elab != nullptr) {
-      if (const auto* rt_ptr = sc.elab->FindTypedef(kname); rt_ptr != nullptr) {
-        const lang::ResolvedType& rt = *rt_ptr;
-        ClassId kcid = ClassId::Invalid();
-        if (const auto cit = design_.class_by_name.find(rt.type_name);
-            cit != design_.class_by_name.end()) {
-          kcid = cit->second;
-        }
-        return AssocKeyInfo{.is_string = (rt.kind == lang::BaseTypeKind::kString),
-                            .key_class_id = kcid,
-                            .key_enum_id = RegisterEnumType(rt)};
-      }
-    }
+  if (const auto ftit = fallback_scope_typedefs_.find(kname);
+      ftit != fallback_scope_typedefs_.end()) {
+    return resolve_rt(*ftit->second);
   }
   return std::nullopt;
 }

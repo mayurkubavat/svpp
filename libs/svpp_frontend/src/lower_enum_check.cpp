@@ -82,6 +82,7 @@ Status CheckTypedefs(std::span<const lang::ModuleItem> items,
 
 Status Lowerer::CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_items) const {
   std::unordered_set<const lang::UnitScopeTables*> checked_units;
+  std::unordered_set<const lang::CanonicalInstanceBody*> checked_fallback_bodies;
   if (elab_.unit_scope != nullptr && checked_units.insert(elab_.unit_scope.get()).second) {
     SVPP_RETURN_IF_ERROR(CheckTypedefs(unit_items, elab_.unit_scope->typedefs));
   }
@@ -94,7 +95,8 @@ Status Lowerer::CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_ite
       if (checked_units.insert(us).second) {
         SVPP_RETURN_IF_ERROR(CheckTypedefs(unit_items, us->typedefs));
       }
-    } else if (elab_.unit_scope == nullptr) {
+    } else if (elab_.unit_scope == nullptr &&
+               checked_fallback_bodies.insert(&inst->Body()).second) {
       SVPP_RETURN_IF_ERROR(CheckTypedefs(unit_items, inst->Typedefs()));
     }
   }
@@ -104,23 +106,37 @@ Status Lowerer::CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_ite
       SVPP_RETURN_IF_ERROR(CheckTypedefs(pkg->items, types->second));
     }
   }
+  std::unordered_map<const lang::CanonicalInstanceBody*, bool> body_has_enum_init;
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
     const auto& scope = *scopes_[sidx].elab;
     if (!scope.decl) {
       continue;
     }
-    SVPP_RETURN_IF_ERROR(CheckTypedefs(scope.decl->items, scope.Typedefs()));
+    const lang::CanonicalInstanceBody* body = &scope.Body();
     const auto& scope_signals = scope.Signals();
-    for (const auto& item : scope.decl->items) {
-      const auto* decl = std::get_if<lang::VarDecl>(&item.node);
-      if (!decl || decl->type.kind != lang::BaseTypeKind::kEnum) {
-        continue;
+    auto [bit, first_body] = body_has_enum_init.emplace(body, false);
+    if (first_body) {
+      SVPP_RETURN_IF_ERROR(CheckTypedefs(scope.decl->items, scope.Typedefs()));
+      for (const auto& item : scope.decl->items) {
+        const auto* decl = std::get_if<lang::VarDecl>(&item.node);
+        if (!decl || decl->type.kind != lang::BaseTypeKind::kEnum) {
+          continue;
+        }
+        if (const auto it =
+                std::ranges::find(scope_signals, decl->name, &lang::ElaboratedSignal::name);
+            it != scope_signals.end()) {
+          SVPP_RETURN_IF_ERROR(CheckEnumType(decl->type, it->type));
+        }
       }
-      if (const auto it =
-              std::ranges::find(scope_signals, decl->name, &lang::ElaboratedSignal::name);
-          it != scope_signals.end()) {
-        SVPP_RETURN_IF_ERROR(CheckEnumType(decl->type, it->type));
+      for (const auto& sig : scope_signals) {
+        if (sig.init_expr && !sig.type.enum_members.empty() && sig.unpacked_dims.empty()) {
+          bit->second = true;
+          break;
+        }
       }
+    }
+    if (!bit->second) {
+      continue;
     }
     for (const auto& sig : scope_signals) {
       if (!sig.init_expr || sig.type.enum_members.empty() || !sig.unpacked_dims.empty()) {

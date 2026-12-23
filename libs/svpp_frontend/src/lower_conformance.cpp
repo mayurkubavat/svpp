@@ -61,9 +61,8 @@ std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& 
 
   std::optional<size_t> cur;
   if (is_rooted) {
-    for (size_t r = 0; r < scopes_.size(); ++r) {
-      if (!scopes_[r].parent_ctx_idx.has_value() && scopes_[r].elab != nullptr &&
-          matches_scope(*scopes_[r].elab, head)) {
+    for (const size_t r : root_scope_indices_) {
+      if (scopes_[r].elab != nullptr && matches_scope(*scopes_[r].elab, head)) {
         cur = r;
         break;
       }
@@ -116,9 +115,8 @@ std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& 
 
       // 2. Top-level root module/instance name (IEEE 1800-2023 §23.6).
       if (!cur.has_value()) {
-        for (size_t r = 0; r < scopes_.size(); ++r) {
-          if (!scopes_[r].parent_ctx_idx.has_value() && scopes_[r].elab != nullptr &&
-              matches_scope(*scopes_[r].elab, head)) {
+        for (const size_t r : root_scope_indices_) {
+          if (scopes_[r].elab != nullptr && matches_scope(*scopes_[r].elab, head)) {
             cur = r;
             break;
           }

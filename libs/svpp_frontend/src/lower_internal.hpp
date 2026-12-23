@@ -185,6 +185,8 @@ class Lowerer {
 
   [[nodiscard]] ir::IrExprPtr ClassParameter(ClassId cid, const std::string& name,
                                              SourceLoc loc) const;
+  void BuildPackageTypedefIndices();
+  void BuildPostPass1Indices();
   void CollectClassesFromInstance(const lang::ElaboratedInstance& inst);
   void RegisterAllClassDefinitions();
   [[nodiscard]] std::optional<ClassId> LookupClassByName(std::string_view name,
@@ -753,6 +755,13 @@ class Lowerer {
   ir::SimDesign design_;
   std::vector<ScopeContext> scopes_;
   std::unordered_map<const lang::ElaboratedInstance*, size_t> scope_by_elab_;
+  std::vector<size_t> root_scope_indices_;
+  std::unordered_map<std::string, size_t> iface_scope_by_module_;
+  std::unordered_map<std::string, const lang::ResolvedType*> fallback_scope_typedefs_;
+  std::unordered_map<std::string, const lang::ResolvedType*> all_package_typedefs_;
+  std::unordered_map<std::string, const lang::TypedefDecl*> pkg_typedef_ast_by_name_;
+  std::unordered_map<std::string, std::unordered_map<std::string, const lang::TypedefDecl*>>
+      pkg_typedef_asts_by_pkg_;
   std::set<std::array<uint32_t, 3>> bare_class_scopes_;
   std::vector<SourceLoc> class_decl_order_;
   std::unordered_set<std::string> unit_type_names_;

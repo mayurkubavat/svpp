@@ -7,6 +7,7 @@
  */
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <filesystem>
 #include <sstream>
 #include <string>
@@ -525,6 +526,267 @@ endmodule
     EXPECT_TRUE(found_64_const_17) << *btor;
     EXPECT_FALSE(found_4_const_1) << *btor;
   }
+}
+
+// =============================================================================
+// 9. Scale regression: O(1) lowerer indices across 1,024 leaf scopes + 32 classes
+// =============================================================================
+
+TEST(PackedSliceClipTest, LowererScaleIndexesAvoidQuadraticScopeScans) {
+  std::string sv = R"(
+interface scale_if;
+  logic [15:0] bus_data;
+endinterface
+
+package scale_pkg;
+  typedef string key_t;
+  typedef logic [15:0] word_t;
+
+  interface class i_worker;
+    pure virtual function int compute(int x);
+  endclass
+
+  class worker_impl implements i_worker;
+    int bias;
+    int lut[key_t];
+    virtual scale_if vif;
+    logic [1:0] mode_v;
+    covergroup cg_worker;
+      cp_mode : coverpoint mode_v {
+        bins b0 = {2'd0};
+        bins b1 = {2'd1};
+        bins b2 = {2'd2};
+        bins b3 = {2'd3};
+      }
+    endgroup
+
+    function new(int b, virtual scale_if v);
+      bias = b;
+      vif = v;
+      mode_v = 2'd0;
+      cg_worker = new();
+    endfunction
+
+    static function int tag();
+      return 77;
+    endfunction
+
+    virtual function int compute(int x);
+      return x + bias;
+    endfunction
+
+    function void put_key(key_t k, int val);
+      lut[k] = val;
+    endfunction
+
+    function int get_key(key_t k);
+      return lut[k];
+    endfunction
+
+    function void drive_if(word_t w);
+      vif.bus_data = w;
+    endfunction
+
+    function word_t read_if();
+      return vif.bus_data;
+    endfunction
+  endclass
+
+  typedef worker_impl worker_alias_t;
+)";
+
+  for (int i = 0; i < 30; ++i) {
+    const std::string cname = "cls_" + std::to_string(i);
+    sv += "  class " + cname + ";\n";
+    sv += "    int id;\n";
+    sv += "    worker_impl w;\n";
+    sv += "    int tbl[key_t];\n";
+    sv += "    function new(int v, worker_impl wi);\n";
+    sv += "      id = v;\n";
+    sv += "      w = wi;\n";
+    sv += "    endfunction\n";
+    sv += "    function " + cname + " combine(" + cname + " other, word_t addend);\n";
+    sv += "      " + cname + " r;\n";
+    sv += "      r = new(id + other.id + addend, w);\n";
+    sv += "      return r;\n";
+    sv += "    endfunction\n";
+    sv += "  endclass\n";
+  }
+
+  sv += R"(
+endpackage
+
+module leaf_cell(
+  input  logic [15:0] in_v,
+  output logic [15:0] out_v
+);
+  typedef logic [15:0] leaf_word_t;
+  leaf_word_t tmp;
+  assign tmp = in_v ^ 16'h005A;
+  assign out_v = tmp;
+endmodule
+
+module aux_root;
+  logic [15:0] aux_cfg = 16'h002A;
+  logic [15:0] aux_ack = 16'h0000;
+endmodule
+
+module xmr_probe;
+  logic [15:0] seen;
+  initial begin
+    #1;
+    seen = top_main.top_bias + $root.aux_root.aux_cfg;
+    $root.aux_root.aux_ack = seen;
+    aux_root.aux_cfg = seen + 16'd1;
+  end
+endmodule
+
+module top_main;
+  import scale_pkg::*;
+
+  scale_if u_if();
+  logic [15:0] top_bias = 16'd7;
+  logic [15:0] bus_in = 16'h1200;
+  logic [15:0] leaf_out [0:1023];
+
+  generate
+    for (genvar g = 0; g < 1024; g = g + 1) begin : gen_leaf
+      leaf_cell u_leaf(.in_v(bus_in), .out_v(leaf_out[g]));
+    end
+  endgenerate
+
+  xmr_probe u_probe();
+
+  logic [1:0] top_ev_v = 2'd0;
+  covergroup cg_top;
+    cp_t : coverpoint top_ev_v {
+      bins low = {2'd0, 2'd1};
+      bins high = {2'd2, 2'd3};
+    }
+  endgroup
+  cg_top u_cg;
+
+  initial begin
+    worker_impl w;
+    i_worker iw;
+    cls_0 c0a, c0b, c0c;
+    cls_29 c29a, c29b, c29c;
+    int sum_out;
+
+    u_cg = new();
+    top_ev_v = 2'd1;
+    u_cg.sample();
+    top_ev_v = 2'd3;
+    u_cg.sample();
+
+    w = new(10, u_if);
+    iw = w;
+    w.put_key("alpha", 123);
+    w.drive_if(16'hBEEF);
+    w.mode_v = 2'd2;
+    w.cg_worker.sample();
+
+    c0a = new(3, w);
+    c0b = new(4, w);
+    c0c = c0a.combine(c0b, 16'd5);
+    c29a = new(20, w);
+    c29b = new(22, w);
+    c29c = c29a.combine(c29b, 16'd8);
+
+    #2;
+    sum_out = leaf_out[0] + leaf_out[511] + leaf_out[1023];
+    $display("%0d|%0d|%0d|%0d|%h|%0d|%0d|%h|%0d|%0d",
+             iw.compute(5),
+             w.get_key("alpha"),
+             worker_alias_t::tag(),
+             c0c.id,
+             w.read_if(),
+             c29c.id,
+             sum_out,
+             leaf_out[1023],
+             $root.aux_root.aux_ack,
+             aux_root.aux_cfg);
+  end
+endmodule
+)";
+
+  const auto t0 = std::chrono::steady_clock::now();
+  frontend::CompileOptions opts;
+  opts.features.enable_coverage = true;
+  auto compiled = frontend::CompileStringWithDiagnostics("lower_scale_1024.sv", sv, opts);
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+  EXPECT_GE(compiled.design->scopes.size(), 1028u);
+
+  struct StubCov final : sim::CoverageCollector {
+    uint32_t next_id = 1u;
+    uint32_t samples = 0u;
+    Status RegisterCovergroup(const ir::CovergroupIR&) noexcept override { return OkStatus(); }
+    Result<uint32_t> Instantiate(std::string_view, std::string_view) noexcept override {
+      return next_id++;
+    }
+    Result<std::vector<sim::IllegalBinHit>> Sample(
+        uint32_t, uint64_t, std::span<const sim::SamplePointValue>) noexcept override {
+      ++samples;
+      return std::vector<sim::IllegalBinHit>{};
+    }
+    void Start(uint32_t) noexcept override {}
+    void Stop(uint32_t) noexcept override {}
+    double GetInstCoverage(uint32_t) const noexcept override { return 0.0; }
+    double GetTypeCoverage(std::string_view) const noexcept override { return 0.0; }
+    double GetTotalCoverage() const noexcept override { return 0.0; }
+    Status SetDbName(std::string_view) noexcept override { return OkStatus(); }
+    Status SaveUcis(std::string_view) const noexcept override { return OkStatus(); }
+    Result<uint64_t> LoadUcis(std::string_view) noexcept override { return 0u; }
+    sim::CoverageReport BuildReport() const noexcept override { return {}; }
+    std::shared_ptr<const sim::CoverageSnapshotData> CaptureSnapshot() const noexcept override {
+      return nullptr;
+    }
+    void RestoreSnapshot(
+        const std::shared_ptr<const sim::CoverageSnapshotData>&) noexcept override {}
+  };
+  StubCov cov;
+  sim::Kernel kernel(*compiled.design);
+  kernel.SetCoverageCollector(&cov);
+  auto res = kernel.Run();
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "15|123|77|12|beef|50|14094|125a|49|50\n");
+  EXPECT_GE(cov.samples, 1u);
+  EXPECT_LT(elapsed_ms, 15000);
+}
+
+TEST(PackedSliceClipTest, NettypeResolutionFnValidatedPerParentScope) {
+  constexpr std::string_view kSv = R"(
+module leaf;
+  nettype real wreal_nt with resolve_fn;
+endmodule
+
+module good_parent;
+  function automatic real resolve_fn(input real drivers[]);
+    return 0.0;
+  endfunction
+  leaf u_ok();
+endmodule
+
+module bad_parent;
+  leaf u_bad();
+endmodule
+
+module top;
+  good_parent g();
+  bad_parent  b();
+endmodule
+)";
+  auto compiled = frontend::CompileStringWithDiagnostics("nettype_parent_val.sv", std::string(kSv));
+  ASSERT_TRUE(compiled.diagnostics.HasErrors());
+  ASSERT_FALSE(compiled.diagnostics.Empty());
+  EXPECT_NE(compiled.diagnostics.Diagnostics().front().message.find("resolve_fn"),
+            std::string::npos)
+      << compiled.diagnostics.Diagnostics().front().message;
 }
 
 }  // namespace

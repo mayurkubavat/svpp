@@ -304,11 +304,9 @@ const lang::ResolvedType* Lowerer::LookupSubprogramArgType(uint32_t sub_id, size
         }
       }
       if (dt.package_name.empty()) {
-        for (const auto& [pname, ptds] : elab_.package_typedefs) {
-          (void)pname;
-          if (const auto it = ptds.find(dt.type_name); it != ptds.end()) {
-            return &it->second;
-          }
+        if (const auto it = all_package_typedefs_.find(dt.type_name);
+            it != all_package_typedefs_.end()) {
+          return it->second;
         }
       }
       return nullptr;

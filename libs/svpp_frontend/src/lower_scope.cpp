@@ -90,6 +90,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
   // Pass 1.
   IndexDelayTokens(tokens);
   IndexClassSyntax(tokens, unit_items);
+  BuildPackageTypedefIndices();
   RegisterAllClassDefinitions();
   PreRegisterAllCovergroups();
 
@@ -105,6 +106,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
       RecordLowerError(st.error());
     }
   }
+  BuildPostPass1Indices();
 
   // Compute finest global precision across all elaborated scopes and packages (IEEE §3.14.2.3).
   if (forced_override_timescale_.has_value()) {
@@ -378,6 +380,11 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   }
   if (parent_ctx_idx.has_value()) {
     scopes_[*parent_ctx_idx].child_scopes.emplace(inst.inst_name, ctx_idx);
+  } else {
+    root_scope_indices_.push_back(ctx_idx);
+  }
+  if (inst.is_interface) {
+    iface_scope_by_module_.try_emplace(inst.module_name, ctx_idx);
   }
 
   // Resolve `inout` port bindings against parent scope BEFORE creating local signals.

@@ -223,6 +223,19 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
     }
   }
 
+  if (design_.clockings.empty()) {
+    return OkStatus();
+  }
+
+  std::unordered_map<uint32_t, uint32_t> first_clocking_by_scope;
+  std::unordered_map<uint32_t, std::unordered_map<std::string, uint32_t>> clocking_by_scope_name;
+  first_clocking_by_scope.reserve(design_.clockings.size());
+  for (uint32_t i = 0; i < design_.clockings.size(); ++i) {
+    const uint32_t owner_raw = design_.clockings[i].owner_scope.raw;
+    first_clocking_by_scope.try_emplace(owner_raw, i);
+    clocking_by_scope_name[owner_raw].try_emplace(design_.clockings[i].name, i);
+  }
+
   // Pass B: Resolve `default clocking cb;` / `default clocking bus.cb;` reference declarations.
   for (ScopeContext& scope : scopes_) {
     const lang::ElaboratedInstance& elab = *scope.elab;
@@ -237,9 +250,10 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
           target_scope = scopes_[cit->second].scope_id;
         }
       }
-      for (uint32_t i = 0; i < design_.clockings.size(); ++i) {
-        if (design_.clockings[i].owner_scope == target_scope &&
-            design_.clockings[i].name == cb->name) {
+      if (const auto sit = clocking_by_scope_name.find(target_scope.raw);
+          sit != clocking_by_scope_name.end()) {
+        if (const auto nit = sit->second.find(cb->name); nit != sit->second.end()) {
+          const uint32_t i = nit->second;
           if (scope.default_clocking_idx.has_value()) {
             const Error err = Error::Make(ErrorCode::kElaboration,
                                           "duplicate 'default clocking' declaration in the same "
@@ -253,7 +267,6 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
             scope.default_clocking_idx = i;
             design_.clockings[i].is_default = true;
           }
-          break;
         }
       }
     }
@@ -264,25 +277,17 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
     if (scope.default_clocking_idx.has_value()) {
       continue;
     }
-    for (uint32_t i = 0; i < design_.clockings.size(); ++i) {
-      if (design_.clockings[i].owner_scope == scope.scope_id) {
-        scope.default_clocking_idx = i;
-        break;
-      }
-    }
-    if (scope.default_clocking_idx.has_value()) {
+    if (const auto it = first_clocking_by_scope.find(scope.scope_id.raw);
+        it != first_clocking_by_scope.end()) {
+      scope.default_clocking_idx = it->second;
       continue;
     }
     for (const auto& [cname, ch_sidx] : scope.child_scopes) {
       (void)cname;
       const ScopeId ch_sid = scopes_[ch_sidx].scope_id;
-      for (uint32_t i = 0; i < design_.clockings.size(); ++i) {
-        if (design_.clockings[i].owner_scope == ch_sid) {
-          scope.default_clocking_idx = i;
-          break;
-        }
-      }
-      if (scope.default_clocking_idx.has_value()) {
+      if (const auto it = first_clocking_by_scope.find(ch_sid.raw);
+          it != first_clocking_by_scope.end()) {
+        scope.default_clocking_idx = it->second;
         break;
       }
     }

@@ -70,12 +70,9 @@ Status Lowerer::ValidateInterfaceContracts(ClassId cid) const {
   }
   const auto* owner = class_owner_inst_by_id_[cid.Index()];
   std::optional<size_t> scope;
-  if (owner) {
-    for (size_t i = 0; i < scopes_.size(); ++i) {
-      if (scopes_[i].elab == owner) {
-        scope = i;
-        break;
-      }
+  if (owner != nullptr) {
+    if (const auto it = scope_by_elab_.find(owner); it != scope_by_elab_.end()) {
+      scope = it->second;
     }
   }
   auto resolve_type = [&](const lang::DataType& type, const Bindings& env, ClassId context) {

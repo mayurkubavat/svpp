@@ -228,19 +228,36 @@ Status Lowerer::BindNettypeResolutionFunctions() {
       validate_unit_scope(elab_.unit_scope.get(), std::nullopt, SourceLoc::Unknown()));
 
   // Validate all module/scope-scoped `nettype ... with <fn>` declarations and bind nets.
+  // Cache whether each CanonicalInstanceBody declares any nettype typedef with a resolution
+  // function so non-nettype RTL arrays skip in O(1), while bodies that do declare one are still
+  // validated per instance (resolution functions can resolve upward via `parent_ctx_idx`).
+  std::unordered_map<const lang::CanonicalInstanceBody*, bool> body_has_nettype_td;
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
     const ScopeContext& ctx = scopes_[sidx];
     if (ctx.elab != nullptr) {
       SVPP_RETURN_IF_ERROR(validate_unit_scope(ctx.elab->UnitScope(), sidx, ctx.elab->loc));
-      for (const auto& [tname, trt] : ctx.elab->Typedefs()) {
-        if (!trt.is_user_nettype || trt.nettype_resolve_fn.empty()) {
-          continue;
+      const lang::CanonicalInstanceBody* body = &ctx.elab->Body();
+      auto [bit, inserted] = body_has_nettype_td.emplace(body, false);
+      if (inserted) {
+        for (const auto& [tname, trt] : body->typedefs) {
+          (void)tname;
+          if (trt.is_user_nettype && !trt.nettype_resolve_fn.empty()) {
+            bit->second = true;
+            break;
+          }
         }
-        SVPP_ASSIGN_OR_RETURN(
-            const uint32_t ignored_id,
-            validate_resolution_fn(trt, tname, trt.nettype_resolve_pkg, trt.nettype_resolve_fn,
-                                   sidx, "", ctx.elab->loc));
-        (void)ignored_id;
+      }
+      if (bit->second) {
+        for (const auto& [tname, trt] : body->typedefs) {
+          if (!trt.is_user_nettype || trt.nettype_resolve_fn.empty()) {
+            continue;
+          }
+          SVPP_ASSIGN_OR_RETURN(
+              const uint32_t ignored_id,
+              validate_resolution_fn(trt, tname, trt.nettype_resolve_pkg, trt.nettype_resolve_fn,
+                                     sidx, "", ctx.elab->loc));
+          (void)ignored_id;
+        }
       }
     }
     for (const auto& [sname, rt] : ctx.signal_types) {

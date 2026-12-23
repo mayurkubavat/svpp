@@ -485,11 +485,9 @@ std::optional<size_t> Lowerer::FindInterfaceScopeForExpr(const lang::Expr& base_
       return std::nullopt;
     }
     const std::string base_name = StripIfaceParams(raw_name);
-    for (size_t i = 0; i < scopes_.size(); ++i) {
-      if (scopes_[i].elab != nullptr && scopes_[i].elab->is_interface &&
-          scopes_[i].elab->module_name == base_name) {
-        return i;
-      }
+    if (const auto it = iface_scope_by_module_.find(base_name);
+        it != iface_scope_by_module_.end()) {
+      return it->second;
     }
     return std::nullopt;
   };

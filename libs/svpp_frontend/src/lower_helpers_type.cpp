@@ -17,6 +17,52 @@
 
 namespace svpp::frontend::detail {
 
+void Lowerer::BuildPackageTypedefIndices() {
+  for (const auto& [pname, ptds] : elab_.package_typedefs) {
+    (void)pname;
+    for (const auto& [tname, trt] : ptds) {
+      all_package_typedefs_.try_emplace(tname, &trt);
+    }
+  }
+  for (const auto& [pname, pdecl] : elab_.packages) {
+    if (pdecl == nullptr) {
+      continue;
+    }
+    auto& by_pkg = pkg_typedef_asts_by_pkg_[pname];
+    for (const lang::ModuleItem& pitem : pdecl->items) {
+      if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node); td != nullptr) {
+        if (td->type.kind == lang::BaseTypeKind::kNamed && td->type.package_name.empty() &&
+            td->type.type_name == td->name && td->type.class_param_args.empty()) {
+          continue;
+        }
+        by_pkg.try_emplace(td->name, td);
+        pkg_typedef_ast_by_name_.try_emplace(td->name, td);
+      }
+    }
+  }
+}
+
+void Lowerer::BuildPostPass1Indices() {
+  std::unordered_set<const lang::CanonicalInstanceBody*> seen_bodies;
+  std::unordered_set<const lang::UnitScopeTables*> seen_units;
+  for (const ScopeContext& sc : scopes_) {
+    if (sc.elab == nullptr) {
+      continue;
+    }
+    const lang::CanonicalInstanceBody* body = &sc.elab->Body();
+    if (seen_bodies.insert(body).second) {
+      for (const auto& [tname, trt] : body->typedefs) {
+        fallback_scope_typedefs_.try_emplace(tname, &trt);
+      }
+      if (body->unit_scope != nullptr && seen_units.insert(body->unit_scope.get()).second) {
+        for (const auto& [tname, trt] : body->unit_scope->typedefs) {
+          fallback_scope_typedefs_.try_emplace(tname, &trt);
+        }
+      }
+    }
+  }
+}
+
 void Lowerer::ApplyPackedDims(lang::ResolvedType& rt, const lang::DataType& dt,
                               std::optional<size_t> sidx) const {
   if (dt.packed_dims.empty()) {
@@ -107,11 +153,11 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
           return finalize(tit->second);
         }
       }
-      if (const auto pit = elab_.packages.find(dt.package_name);
-          pit != elab_.packages.end() && pit->second != nullptr) {
-        for (const lang::ModuleItem& pitem : pit->second->items) {
-          if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
-              td != nullptr && td->name == dt.type_name &&
+      if (const auto pit = pkg_typedef_asts_by_pkg_.find(dt.package_name);
+          pit != pkg_typedef_asts_by_pkg_.end()) {
+        if (const auto tdit = pit->second.find(dt.type_name); tdit != pit->second.end()) {
+          const lang::TypedefDecl* td = tdit->second;
+          if (td != nullptr &&
               (td->type.kind != lang::BaseTypeKind::kNamed || td->type.type_name != dt.type_name)) {
             return finalize(ResolveDataTypeFull(td->type, sidx));
           }
@@ -198,22 +244,43 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
         if (imp.symbol_name != "*" && imp.symbol_name != dt.type_name) {
           continue;
         }
-        if (const auto pit = elab_.packages.find(imp.package_name);
-            pit != elab_.packages.end() && pit->second != nullptr) {
-          for (const lang::ModuleItem& pitem : pit->second->items) {
-            if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
-                td != nullptr && td->name == dt.type_name &&
-                (td->type.kind != lang::BaseTypeKind::kNamed ||
-                 td->type.type_name != dt.type_name)) {
+        if (const auto pit = pkg_typedef_asts_by_pkg_.find(imp.package_name);
+            pit != pkg_typedef_asts_by_pkg_.end()) {
+          if (const auto tdit = pit->second.find(dt.type_name); tdit != pit->second.end()) {
+            const lang::TypedefDecl* td = tdit->second;
+            if (td != nullptr && (td->type.kind != lang::BaseTypeKind::kNamed ||
+                                  td->type.type_name != dt.type_name)) {
               return finalize(ResolveDataTypeFull(td->type, sidx));
             }
           }
         }
       }
     }
+    auto lookup_owning_pkg_typedef = [&]() -> const lang::ResolvedType* {
+      if (current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size() &&
+          !class_pkg_by_id_[current_class_.Index()].empty()) {
+        if (const auto ptit = elab_.package_typedefs.find(class_pkg_by_id_[current_class_.Index()]);
+            ptit != elab_.package_typedefs.end()) {
+          if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
+            return &tit->second;
+          }
+        }
+      }
+      return nullptr;
+    };
     if (sidx.has_value()) {
       if (const auto* td = scopes_[*sidx].elab->FindTypedef(dt.type_name); td != nullptr) {
         return finalize(*td);
+      }
+      if (dt.package_name.empty() && dt.class_param_args.empty() &&
+          !design_.class_by_name.contains(dt.type_name)) {
+        if (const auto* own_td = lookup_owning_pkg_typedef(); own_td != nullptr) {
+          return finalize(*own_td);
+        }
+        if (const auto tit = all_package_typedefs_.find(dt.type_name);
+            tit != all_package_typedefs_.end()) {
+          return finalize(*tit->second);
+        }
       }
     } else {
       if (current_class_.IsValid() && current_class_.Index() < class_owner_inst_by_id_.size()) {
@@ -230,34 +297,31 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
           return finalize(tit->second);
         }
       }
-      for (const ScopeContext& sc : scopes_) {
-        if (const auto* td = sc.elab->FindTypedef(dt.type_name); td != nullptr) {
-          return finalize(*td);
-        }
-      }
-      if (scopes_.empty()) {
-        for (const lang::ElaboratedInstance& root : elab_.roots) {
-          if (const auto* td = root.FindTypedef(dt.type_name); td != nullptr) {
-            return finalize(*td);
+      const bool is_known_class_or_spec =
+          dt.package_name.empty() &&
+          (!dt.class_param_args.empty() || design_.class_by_name.contains(dt.type_name));
+      if (!is_known_class_or_spec) {
+        if (dt.package_name.empty()) {
+          if (const auto* own_td = lookup_owning_pkg_typedef(); own_td != nullptr) {
+            return finalize(*own_td);
           }
         }
-      }
-    }
-    if (dt.package_name.empty() && dt.class_param_args.empty() &&
-        !design_.class_by_name.contains(dt.type_name)) {
-      if (current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size() &&
-          !class_pkg_by_id_[current_class_.Index()].empty()) {
-        if (const auto ptit = elab_.package_typedefs.find(class_pkg_by_id_[current_class_.Index()]);
-            ptit != elab_.package_typedefs.end()) {
-          if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
-            return finalize(tit->second);
+        if (const auto ftit = fallback_scope_typedefs_.find(dt.type_name);
+            ftit != fallback_scope_typedefs_.end()) {
+          return finalize(*ftit->second);
+        }
+        if (scopes_.empty()) {
+          for (const lang::ElaboratedInstance& root : elab_.roots) {
+            if (const auto* td = root.FindTypedef(dt.type_name); td != nullptr) {
+              return finalize(*td);
+            }
           }
         }
-      }
-      for (const auto& [pname, ptds] : elab_.package_typedefs) {
-        (void)pname;
-        if (const auto tit = ptds.find(dt.type_name); tit != ptds.end()) {
-          return finalize(tit->second);
+        if (dt.package_name.empty()) {
+          if (const auto tit = all_package_typedefs_.find(dt.type_name);
+              tit != all_package_typedefs_.end()) {
+            return finalize(*tit->second);
+          }
         }
       }
     }

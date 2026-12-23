@@ -158,9 +158,8 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
   };
 
   if (is_rooted) {
-    for (size_t r = 0u; r < scopes_.size(); ++r) {
-      if (!scopes_[r].parent_ctx_idx.has_value() && scopes_[r].elab != nullptr &&
-          MatchesScopeName(*scopes_[r].elab, hsegs[0])) {
+    for (const size_t r : root_scope_indices_) {
+      if (scopes_[r].elab != nullptr && MatchesScopeName(*scopes_[r].elab, hsegs[0])) {
         if (const auto rb = WalkDownHierarchical(scopes_, r, hsegs, 1u, node.member);
             rb.has_value()) {
           if (auto found = resolve_in_base(*rb); found.has_value()) {
@@ -220,9 +219,8 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
   }
 
   // 3. IEEE 1800-2023 §23.6 rooted top-level module/instance lookup.
-  for (size_t r = 0u; r < scopes_.size(); ++r) {
-    if (!scopes_[r].parent_ctx_idx.has_value() && scopes_[r].elab != nullptr &&
-        MatchesScopeName(*scopes_[r].elab, head)) {
+  for (const size_t r : root_scope_indices_) {
+    if (scopes_[r].elab != nullptr && MatchesScopeName(*scopes_[r].elab, head)) {
       if (const auto rb = WalkDownHierarchical(scopes_, r, hsegs, 1u, node.member);
           rb.has_value()) {
         if (auto found = resolve_in_base(*rb); found.has_value()) {
@@ -276,9 +274,8 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
   };
 
   if (is_rooted) {
-    for (size_t r = 0u; r < scopes_.size(); ++r) {
-      if (!scopes_[r].parent_ctx_idx.has_value() && scopes_[r].elab != nullptr &&
-          MatchesScopeName(*scopes_[r].elab, hsegs[0])) {
+    for (const size_t r : root_scope_indices_) {
+      if (scopes_[r].elab != nullptr && MatchesScopeName(*scopes_[r].elab, hsegs[0])) {
         if (const auto rb = WalkDownHierarchical(scopes_, r, hsegs, 1u, node.member);
             rb.has_value()) {
           if (auto found = resolve_lval(*rb); found.has_value()) {
@@ -334,9 +331,8 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
     walk = sc.parent_ctx_idx;
   }
 
-  for (size_t r = 0u; r < scopes_.size(); ++r) {
-    if (!scopes_[r].parent_ctx_idx.has_value() && scopes_[r].elab != nullptr &&
-        MatchesScopeName(*scopes_[r].elab, head)) {
+  for (const size_t r : root_scope_indices_) {
+    if (scopes_[r].elab != nullptr && MatchesScopeName(*scopes_[r].elab, head)) {
       if (const auto rb = WalkDownHierarchical(scopes_, r, hsegs, 1u, node.member);
           rb.has_value()) {
         if (auto found = resolve_lval(*rb); found.has_value()) {
