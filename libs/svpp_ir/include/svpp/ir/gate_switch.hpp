@@ -384,12 +384,23 @@ struct DriverStrengthDelayIR {
   bool has_delay = false;     ///< True when `#delay` is attached to this driver.
 };
 
+/// @brief Bidirectional synchronization bridge between a `SimArray` element and a proxy `SimNet`.
+struct ArrayElemNetBridgeIR {
+  ArrayId array = ArrayId::Invalid();           ///< Target unpacked `SimArray`.
+  uint32_t linear_index = 0;                    ///< Flattened zero-based element index in `array`.
+  SignalId proxy_signal = SignalId::Invalid();  ///< Synthetic net-backed proxy `SimSignal`.
+  NetId proxy_net = NetId::Invalid();           ///< Backing `SimNet` for alias/switch resolution.
+  DriverId array_driver = DriverId::Invalid();  ///< Dedicated driver slot fed by `SimArray` writes.
+};
+
 /// @brief Immutable gate/switch/strength/trireg/alias IR payload attached to `SimDesign`.
 struct GateSwitchIR {
-  std::vector<SwitchPrimitiveIR> switches;   ///< Elaborated MOS and bidirectional switches.
-  std::vector<PullPrimitiveIR> pulls;        ///< Elaborated `pullup` and `pulldown` instances.
-  std::vector<NetAliasIR> aliases;           ///< Elaborated §10.11 `alias` groups.
-  std::vector<NetStrengthDelayIR> net_meta;  ///< Net delay and `trireg` metadata table.
+  std::vector<SwitchPrimitiveIR> switches;  ///< Elaborated MOS and bidirectional switches.
+  std::vector<PullPrimitiveIR> pulls;       ///< Elaborated `pullup` and `pulldown` instances.
+  std::vector<NetAliasIR> aliases;          ///< Elaborated §10.11 `alias` groups.
+  std::vector<ArrayElemNetBridgeIR>
+      array_bridges;                               ///< Unpacked array element to proxy net bridges.
+  std::vector<NetStrengthDelayIR> net_meta;        ///< Net delay and `trireg` metadata table.
   std::vector<DriverStrengthDelayIR> driver_meta;  ///< Driver strength and delay metadata table.
   std::unordered_map<uint32_t, size_t> net_meta_by_net;      ///< `NetId.raw` -> `net_meta` index.
   std::unordered_map<uint64_t, size_t> driver_meta_by_key;   ///< `MakeDriverKey` -> index.
@@ -403,11 +414,12 @@ struct GateSwitchIR {
     return (static_cast<uint64_t>(n.raw) << 32u) | static_cast<uint64_t>(d.raw);
   }
 
-  /// @brief Returns true if any switch, pull, alias, net metadata, or driver metadata is present.
+  /// @brief Returns true if any switch, pull, alias, net metadata, driver metadata, or array
+  ///        element net bridge is present.
   /// @return True when gate/switch/strength simulation features are active.
   [[nodiscard]] bool HasActiveFeatures() const noexcept {
     return !switches.empty() || !pulls.empty() || !aliases.empty() || !net_meta.empty() ||
-           !driver_meta.empty();
+           !driver_meta.empty() || !array_bridges.empty();
   }
 };
 

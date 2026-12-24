@@ -467,8 +467,12 @@ void Lowerer::AllocateImplicitNets(size_t index, const lang::ElaboratedInstance&
     for (const auto& term : gates[i]->terminals)
       collect(collect, term.get());
   }
-  for (const auto* alias : inst.Aliases()) {
-    for (const auto& net : alias->nets)
+  const auto& aliases = inst.Aliases();
+  const auto& alias_gen_ctxs = inst.AliasGenCtxs();
+  for (size_t i = 0; i < aliases.size(); ++i) {
+    const ScopedGenCtx guard(active_gen_ctx_,
+                             i < alias_gen_ctxs.size() ? alias_gen_ctxs[i].get() : nullptr);
+    for (const auto& net : aliases[i]->nets)
       collect(collect, net.get());
   }
 }

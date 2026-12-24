@@ -6,6 +6,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <unordered_set>
 
 #include "lower_internal.hpp"
 #include "sv/sema/type_format.hpp"
@@ -300,12 +301,52 @@ void Lowerer::DiscoverInstanceClassSpecs() {
   for (const lang::ElaboratedInstance& root : elab_.roots) {
     walk_inst(walk_inst, root);
   }
+  // Discover parameterized class specializations introduced by package and `$unit` typedefs
+  // (e.g. `typedef base_seq#(cfg_t, reg_t) base_cfg_seq_t;`).
+  auto strip_pkg_pfx = [&](std::string_view raw) -> std::string_view {
+    if (const size_t sep = raw.rfind("::"); sep != std::string_view::npos) {
+      const std::string_view pfx = raw.substr(0u, sep);
+      if (pfx == "$unit" || elab_.packages.contains(std::string(pfx))) {
+        return raw.substr(sep + 2u);
+      }
+    }
+    return raw;
+  };
+  for (const auto& [pname, pdecl] : elab_.packages) {
+    if (pdecl == nullptr) {
+      continue;
+    }
+    const ScopedPkgCtx pkg_guard(current_pkg_ctx_, pname);
+    for (const lang::ModuleItem& item : pdecl->items) {
+      if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
+          td != nullptr && td->type.kind == lang::BaseTypeKind::kNamed &&
+          !td->type.class_param_args.empty()) {
+        InstantiateNestedClassSpec(strip_pkg_pfx(td->type.type_name), td->type.class_param_args);
+      }
+    }
+  }
+  {
+    const ScopedPkgCtx pkg_guard(current_pkg_ctx_, std::string{});
+    for (const lang::ModuleItem& item : unit_items_) {
+      if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
+          td != nullptr && td->type.kind == lang::BaseTypeKind::kNamed &&
+          !td->type.class_param_args.empty()) {
+        InstantiateNestedClassSpec(strip_pkg_pfx(td->type.type_name), td->type.class_param_args);
+      }
+    }
+  }
 }
 
 void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
                                          const std::vector<lang::ClassParamArg>& ast_args) {
   if (ast_args.empty() || design_.classes.size() >= 4096u) {
     return;
+  }
+  if (const size_t sep = base_name.rfind("::"); sep != std::string_view::npos) {
+    const std::string_view pfx = base_name.substr(0u, sep);
+    if (pfx == "$unit" || elab_.packages.contains(std::string(pfx))) {
+      base_name = base_name.substr(sep + 2u);
+    }
   }
   const auto bit = design_.class_by_name.find(std::string(base_name));
   if (bit == design_.class_by_name.end() || bit->second.Index() >= class_ast_by_id_.size()) {
@@ -386,9 +427,13 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
           const bool looks_type = (pdecl != nullptr && pdecl->is_type_param) ||
                                   design_.class_by_name.contains(id->name);
           if (!looks_type) {
-            if (auto iv = EvalStaticI64(*arg.expr_val, 0); iv.has_value()) {
+            if (auto iv = EvalStaticI64(*arg.expr_val, scopes_.size()); iv.has_value()) {
               sa.value_val = Logic4::FromI64(32, *iv, true);
               handled = true;
+            } else if (pdecl != nullptr && !pdecl->is_type_param &&
+                       (pdecl->type.kind != lang::BaseTypeKind::kLogic ||
+                        !pdecl->type.packed_dims.empty() || !id->scope_chain.empty())) {
+              return;
             }
           }
           if (!handled) {
@@ -406,8 +451,10 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
             }
           }
         }
-      } else if (auto iv = EvalStaticI64(*arg.expr_val, 0); iv.has_value()) {
+      } else if (auto iv = EvalStaticI64(*arg.expr_val, scopes_.size()); iv.has_value()) {
         sa.value_val = Logic4::FromI64(32, *iv, true);
+      } else if (pdecl != nullptr && !pdecl->is_type_param) {
+        return;
       }
     }
     spec.args.push_back(std::move(sa));
@@ -450,6 +497,299 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
       }
     }
   }
+}
+
+ResolvedBaseTypedef Lowerer::ResolveTypedefChainForBase(ClassId cid, std::string_view raw_name,
+                                                        std::optional<size_t> sidx) const {
+  auto strip_pkg_prefix = [&](std::string_view name, std::string& out_pkg, std::string& out_bare) {
+    if (const size_t sep = name.rfind("::"); sep != std::string_view::npos) {
+      const std::string_view pfx = name.substr(0u, sep);
+      if (pfx == "$unit" || elab_.packages.contains(std::string(pfx))) {
+        out_pkg = std::string(pfx);
+        out_bare = std::string(name.substr(sep + 2u));
+        return;
+      }
+    }
+    out_pkg.clear();
+    out_bare = std::string(name);
+  };
+
+  std::string cur_name(raw_name);
+  std::string cur_pkg;
+  if (cid.IsValid() && cid.Index() < class_ast_by_id_.size() &&
+      class_ast_by_id_[cid.Index()] != nullptr && cur_name.find("::") == std::string::npos &&
+      raw_name == class_ast_by_id_[cid.Index()]->base_name) {
+    const SourceLoc cloc = class_ast_by_id_[cid.Index()]->loc;
+    if (const auto bpit = class_base_pkg_by_loc_.find({cloc.file, cloc.line, cloc.column});
+        bpit != class_base_pkg_by_loc_.end()) {
+      cur_pkg = bpit->second;
+    }
+  }
+  std::string search_pkg = !current_pkg_ctx_.empty()
+                               ? current_pkg_ctx_
+                               : ((cid.IsValid() && cid.Index() < class_pkg_by_id_.size())
+                                      ? class_pkg_by_id_[cid.Index()]
+                                      : std::string{});
+
+  if (cid.IsValid() && cid.Index() < class_param_envs_.size() && cur_pkg.empty() &&
+      cur_name.find("::") == std::string::npos) {
+    const ClassParamEnv& penv = class_param_envs_[cid.Index()];
+    if (const auto tit = penv.type_params.find(cur_name);
+        tit != penv.type_params.end() && !tit->second.type_name.empty()) {
+      cur_name = tit->second.type_name;
+    } else if (const auto tdit = penv.typedefs.find(cur_name);
+               tdit != penv.typedefs.end() && !tdit->second.type_name.empty()) {
+      cur_name = tdit->second.type_name;
+    }
+  }
+
+  std::unordered_set<std::string> visited_typedefs;
+  for (uint32_t hop = 0u; hop < 16u; ++hop) {
+    std::string explicit_pkg;
+    std::string bare;
+    strip_pkg_prefix(cur_name, explicit_pkg, bare);
+    if (explicit_pkg.empty() && !cur_pkg.empty()) {
+      explicit_pkg = cur_pkg;
+    }
+    const std::string& scope_key = !explicit_pkg.empty() ? explicit_pkg : search_pkg;
+    if (!visited_typedefs.insert(scope_key + "::" + bare).second) {
+      return {.base_name = bare, .def_pkg = search_pkg, .param_args = nullptr};
+    }
+    if (bare.find("#(") != std::string::npos) {
+      return {.base_name = bare, .def_pkg = search_pkg, .param_args = nullptr};
+    }
+
+    const lang::TypedefDecl* found_td = nullptr;
+    std::string td_pkg;
+    auto probe_pkg_ast = [&](auto& self, const std::string& pname, uint32_t depth, bool allow_unexp,
+                             std::unordered_set<std::string>& visited) -> bool {
+      if (pname.empty() || depth > 8u || !visited.insert(pname).second) {
+        return false;
+      }
+      if (const auto pit = pkg_typedef_asts_by_pkg_.find(pname);
+          pit != pkg_typedef_asts_by_pkg_.end()) {
+        if (const auto tdit = pit->second.find(bare);
+            tdit != pit->second.end() && tdit->second != nullptr) {
+          found_td = tdit->second;
+          td_pkg = (pname == "$unit") ? std::string{} : pname;
+          return true;
+        }
+      }
+      const auto pdit = elab_.packages.find(pname);
+      if (pdit == elab_.packages.end() || pdit->second == nullptr) {
+        return false;
+      }
+      const auto& items = pdit->second->items;
+      bool follow_imports = allow_unexp;
+      for (const lang::ModuleItem& item : items) {
+        if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
+            exp != nullptr && exp->package_name == "*" &&
+            (exp->symbol_name == "*" || exp->symbol_name == bare)) {
+          follow_imports = true;
+        }
+      }
+      for (const lang::ModuleItem& item : items) {
+        if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+            follow_imports && imp != nullptr &&
+            (imp->symbol_name == "*" || imp->symbol_name == bare)) {
+          if (self(self, imp->package_name, depth + 1u, false, visited)) {
+            return true;
+          }
+        } else if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
+                   exp != nullptr && exp->package_name != "*" &&
+                   (exp->symbol_name == "*" || exp->symbol_name == bare)) {
+          if (self(self, exp->package_name, depth + 1u, false, visited)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    auto search_pkg_ast = [&](const std::string& pname, bool allow_unexp) {
+      std::unordered_set<std::string> visited;
+      return probe_pkg_ast(probe_pkg_ast, pname, 0u, allow_unexp, visited);
+    };
+
+    if (!explicit_pkg.empty()) {
+      (void)search_pkg_ast(explicit_pkg, false);
+    } else {
+      if (!search_pkg.empty()) {
+        (void)search_pkg_ast(search_pkg, true);
+      }
+      if (found_td == nullptr && cid.IsValid() && cid.Index() < class_ast_by_id_.size() &&
+          class_ast_by_id_[cid.Index()] != nullptr) {
+        for (const lang::ImportDecl& imp : class_ast_by_id_[cid.Index()]->imports) {
+          if ((imp.symbol_name == "*" || imp.symbol_name == bare) &&
+              search_pkg_ast(imp.package_name, false)) {
+            break;
+          }
+        }
+      }
+      auto search_inst_items = [&](const lang::ElaboratedInstance* inst) {
+        if (inst == nullptr || inst->decl == nullptr) {
+          return;
+        }
+        for (const lang::ModuleItem& item : inst->decl->items) {
+          if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
+              td != nullptr && td->name == bare) {
+            found_td = td;
+            td_pkg.clear();
+            return;
+          }
+        }
+        for (const lang::ModuleItem& item : inst->decl->items) {
+          if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+              imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == bare) &&
+              search_pkg_ast(imp->package_name, false)) {
+            return;
+          }
+        }
+      };
+      if (found_td == nullptr && cid.IsValid() && cid.Index() < class_owner_inst_by_id_.size()) {
+        search_inst_items(class_owner_inst_by_id_[cid.Index()]);
+      }
+      if (found_td == nullptr && sidx.has_value() && *sidx < scopes_.size()) {
+        search_inst_items(scopes_[*sidx].elab);
+      }
+      if (found_td == nullptr) {
+        (void)search_pkg_ast("$unit", false);
+      }
+      if (found_td == nullptr) {
+        for (const lang::ImportDecl& imp : elab_.unit_imports) {
+          if ((imp.symbol_name == "*" || imp.symbol_name == bare) &&
+              search_pkg_ast(imp.package_name, false)) {
+            break;
+          }
+        }
+      }
+    }
+
+    if (found_td != nullptr && found_td->type.kind == lang::BaseTypeKind::kNamed &&
+        !found_td->type.type_name.empty()) {
+      if (found_td->type.type_name == bare && found_td->type.package_name.empty() &&
+          found_td->type.class_param_args.empty()) {
+        return {.base_name = bare, .def_pkg = search_pkg, .param_args = nullptr};
+      }
+      if (!found_td->type.class_param_args.empty()) {
+        std::string target_pkg;
+        std::string target_bare;
+        strip_pkg_prefix(found_td->type.type_name, target_pkg, target_bare);
+        return {.base_name = target_bare,
+                .def_pkg = td_pkg,
+                .param_args = &found_td->type.class_param_args};
+      }
+      cur_name = found_td->type.type_name;
+      cur_pkg = found_td->type.package_name;
+      search_pkg = td_pkg;
+      continue;
+    }
+
+    const lang::ResolvedType* found_rt = nullptr;
+    if (!explicit_pkg.empty()) {
+      if (explicit_pkg == "$unit" && elab_.unit_scope != nullptr) {
+        if (const auto it = elab_.unit_scope->typedefs.find(bare);
+            it != elab_.unit_scope->typedefs.end()) {
+          found_rt = &it->second;
+        }
+      } else if (const auto pit = elab_.package_typedefs.find(explicit_pkg);
+                 pit != elab_.package_typedefs.end()) {
+        if (const auto it = pit->second.find(bare); it != pit->second.end()) {
+          found_rt = &it->second;
+        }
+      }
+    } else {
+      if (!search_pkg.empty()) {
+        if (const auto pit = elab_.package_typedefs.find(search_pkg);
+            pit != elab_.package_typedefs.end()) {
+          if (const auto it = pit->second.find(bare); it != pit->second.end()) {
+            found_rt = &it->second;
+          }
+        }
+      }
+      if (found_rt == nullptr && cid.IsValid() && cid.Index() < class_owner_inst_by_id_.size() &&
+          class_owner_inst_by_id_[cid.Index()] != nullptr) {
+        found_rt = class_owner_inst_by_id_[cid.Index()]->FindTypedef(bare);
+      }
+      if (found_rt == nullptr && sidx.has_value() && *sidx < scopes_.size() &&
+          scopes_[*sidx].elab != nullptr) {
+        found_rt = scopes_[*sidx].elab->FindTypedef(bare);
+      }
+      if (found_rt == nullptr && elab_.unit_scope != nullptr) {
+        if (const auto it = elab_.unit_scope->typedefs.find(bare);
+            it != elab_.unit_scope->typedefs.end()) {
+          found_rt = &it->second;
+        }
+      }
+    }
+    if (found_rt != nullptr && found_rt->kind == lang::BaseTypeKind::kNamed &&
+        !found_rt->type_name.empty() && found_rt->type_name != bare) {
+      cur_name = found_rt->type_name;
+      cur_pkg.clear();
+      continue;
+    }
+
+    return {.base_name = bare, .def_pkg = search_pkg, .param_args = nullptr};
+  }
+  std::string out_pkg;
+  std::string out_bare;
+  strip_pkg_prefix(cur_name, out_pkg, out_bare);
+  return {.base_name = out_bare, .def_pkg = search_pkg, .param_args = nullptr};
+}
+
+ClassId Lowerer::ResolveOrInstantiateClassSpec(std::string_view base_name,
+                                               const std::vector<lang::ClassParamArg>& args,
+                                               std::optional<size_t> sidx, bool allow_instantiate) {
+  std::string mangled = ResolveClassSpecMangledName(base_name, args, sidx);
+  if (const auto bit = design_.class_by_name.find(mangled); bit != design_.class_by_name.end()) {
+    return bit->second;
+  }
+  if (!allow_instantiate) {
+    return ClassId::Invalid();
+  }
+  const size_t prev_n = design_.classes.size();
+  InstantiateNestedClassSpec(base_name, args);
+  for (size_t ni = prev_n; ni < design_.classes.size(); ++ni) {
+    PopulateClassLocalParamsAndTypedefs(design_.classes[ni].id, *class_ast_by_id_[ni]);
+  }
+  mangled = ResolveClassSpecMangledName(base_name, args, sidx);
+  if (const auto bit = design_.class_by_name.find(mangled); bit != design_.class_by_name.end()) {
+    return bit->second;
+  }
+  return ClassId::Invalid();
+}
+
+ClassId Lowerer::ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) {
+  if (cls.base_name.empty()) {
+    return ClassId::Invalid();
+  }
+  const bool is_concrete = cls.params.empty() || design_.classes[cid.Index()].name != cls.name;
+  // IEEE 1800-2023 §8.25: Base class may be a class type parameter, class-local typedef, or
+  // package/`$unit`/scope typedef of a (possibly parameterized) class.
+  const ResolvedBaseTypedef resolved = ResolveTypedefChainForBase(cid, cls.base_name, std::nullopt);
+  if (!cls.base_param_args.empty()) {
+    if (const ClassId spec_id = ResolveOrInstantiateClassSpec(
+            resolved.base_name, cls.base_param_args, std::nullopt, is_concrete);
+        spec_id.IsValid()) {
+      return spec_id;
+    }
+  } else if (resolved.param_args != nullptr && !resolved.param_args->empty()) {
+    const ScopedPkgCtx td_pkg_guard(current_pkg_ctx_, resolved.def_pkg);
+    if (const ClassId spec_id = ResolveOrInstantiateClassSpec(
+            resolved.base_name, *resolved.param_args, std::nullopt, is_concrete);
+        spec_id.IsValid()) {
+      return spec_id;
+    }
+  }
+  if (const auto bit = LookupClassByName(resolved.base_name, std::nullopt); bit.has_value()) {
+    return *bit;
+  }
+  if (const size_t hash_pos = resolved.base_name.find("#("); hash_pos != std::string::npos) {
+    const std::string tmpl = resolved.base_name.substr(0, hash_pos);
+    if (const auto bit = design_.class_by_name.find(tmpl); bit != design_.class_by_name.end()) {
+      return bit->second;
+    }
+  }
+  return ClassId::Invalid();
 }
 
 }  // namespace svpp::frontend::detail

@@ -6,262 +6,18 @@
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <cmath>
-#include <cstdlib>
+#include <array>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include "lower_gate_switch_util.hpp"
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
-
-namespace {
-
-[[nodiscard]] ir::StrengthLevel ConvertDriveStrength(lang::DriveStrength ds,
-                                                     ir::StrengthLevel fallback) noexcept {
-  switch (ds) {
-    case lang::DriveStrength::kNone:
-      return fallback;
-    case lang::DriveStrength::kSupply0:
-    case lang::DriveStrength::kSupply1:
-      return ir::StrengthLevel::kSupply;
-    case lang::DriveStrength::kStrong0:
-    case lang::DriveStrength::kStrong1:
-      return ir::StrengthLevel::kStrong;
-    case lang::DriveStrength::kPull0:
-    case lang::DriveStrength::kPull1:
-      return ir::StrengthLevel::kPull;
-    case lang::DriveStrength::kWeak0:
-    case lang::DriveStrength::kWeak1:
-      return ir::StrengthLevel::kWeak;
-    case lang::DriveStrength::kHighz0:
-    case lang::DriveStrength::kHighz1:
-      return ir::StrengthLevel::kHighZ;
-  }
-  return fallback;
-}
-
-[[nodiscard]] ir::DriveStrengthPair ConvertDriveStrengthPair(
-    const lang::DriveStrengthSpec& spec) noexcept {
-  return ir::DriveStrengthPair{
-      .s0 = ConvertDriveStrength(spec.strength0, ir::StrengthLevel::kStrong),
-      .s1 = ConvertDriveStrength(spec.strength1, ir::StrengthLevel::kStrong),
-  };
-}
-
-[[nodiscard]] ir::StrengthLevel ConvertChargeStrength(lang::ChargeStrength cs) noexcept {
-  switch (cs) {
-    case lang::ChargeStrength::kSmall:
-      return ir::StrengthLevel::kSmall;
-    case lang::ChargeStrength::kMedium:
-    case lang::ChargeStrength::kNone:
-      return ir::StrengthLevel::kMedium;
-    case lang::ChargeStrength::kLarge:
-      return ir::StrengthLevel::kLarge;
-  }
-  return ir::StrengthLevel::kMedium;
-}
-
-[[nodiscard]] std::optional<ir::SwitchPrimKind> ParseSwitchPrimKind(std::string_view kw) noexcept {
-  static constexpr std::array<std::pair<std::string_view, ir::SwitchPrimKind>, 12> kTable = {{
-      {"nmos", ir::SwitchPrimKind::kNmos},
-      {"pmos", ir::SwitchPrimKind::kPmos},
-      {"cmos", ir::SwitchPrimKind::kCmos},
-      {"rnmos", ir::SwitchPrimKind::kRnmos},
-      {"rpmos", ir::SwitchPrimKind::kRpmos},
-      {"rcmos", ir::SwitchPrimKind::kRcmos},
-      {"tran", ir::SwitchPrimKind::kTran},
-      {"rtran", ir::SwitchPrimKind::kRtran},
-      {"tranif0", ir::SwitchPrimKind::kTranif0},
-      {"tranif1", ir::SwitchPrimKind::kTranif1},
-      {"rtranif0", ir::SwitchPrimKind::kRtranif0},
-      {"rtranif1", ir::SwitchPrimKind::kRtranif1},
-  }};
-  for (const auto& [name, kind] : kTable) {
-    if (name == kw) {
-      return kind;
-    }
-  }
-  return std::nullopt;
-}
-
-[[nodiscard]] std::optional<double> ParseTokenNumber(std::string_view text) noexcept {
-  if (text.empty()) {
-    return std::nullopt;
-  }
-  std::string tmp;
-  tmp.reserve(text.size());
-  for (char c : text) {
-    if (c != '_') {
-      tmp.push_back(c);
-    }
-  }
-  char* end = nullptr;
-  const double v = std::strtod(tmp.c_str(), &end);
-  if (end == tmp.c_str() || *end != '\0' || !std::isfinite(v)) {
-    return std::nullopt;
-  }
-  return v;
-}
-
-[[nodiscard]] uint64_t PackLocKey(SourceLoc loc) noexcept {
-  return (static_cast<uint64_t>(loc.file & 0xFFFFFu) << 44u) |
-         (static_cast<uint64_t>(loc.line & 0xFFFFFFu) << 20u) |
-         static_cast<uint64_t>(loc.column & 0xFFFFFu);
-}
-
-[[nodiscard]] std::optional<double> ParseDelayScalar(std::span<const lang::Token> toks, size_t& pos,
-                                                     size_t limit,
-                                                     const lang::ElaboratedInstance* elab) {
-  if (pos >= limit) {
-    return std::nullopt;
-  }
-  double sign = 1.0;
-  if (toks[pos].text == "-") {
-    sign = -1.0;
-    ++pos;
-  } else if (toks[pos].text == "+") {
-    ++pos;
-  }
-  if (pos >= limit) {
-    return std::nullopt;
-  }
-  if (const auto num = ParseTokenNumber(toks[pos].text); num.has_value()) {
-    ++pos;
-    return sign * (*num);
-  }
-  if (elab != nullptr && toks[pos].kind == lang::TokenKind::kIdent) {
-    if (const auto* pv = elab->FindParam(toks[pos].text); pv != nullptr) {
-      if (const auto* lv = std::get_if<Logic4>(pv); lv != nullptr) {
-        if (const auto uv = lv->ToU64(); uv.has_value()) {
-          ++pos;
-          return sign * static_cast<double>(*uv);
-        }
-      } else if (const auto* dv = std::get_if<double>(pv); dv != nullptr && std::isfinite(*dv)) {
-        ++pos;
-        return sign * (*dv);
-      }
-    }
-  }
-  return std::nullopt;
-}
-
-[[nodiscard]] ir::DelayTriplet ParseDelayTripletTokens(std::span<const lang::Token> toks,
-                                                       size_t& pos, size_t limit,
-                                                       const lang::ElaboratedInstance* elab) {
-  const auto v0 = ParseDelayScalar(toks, pos, limit, elab);
-  if (!v0.has_value()) {
-    return ir::DelayTriplet{};
-  }
-  if (pos < limit && toks[pos].text == ":") {
-    ++pos;
-    const auto v1 = ParseDelayScalar(toks, pos, limit, elab);
-    std::optional<double> v2;
-    if (pos < limit && toks[pos].text == ":") {
-      ++pos;
-      v2 = ParseDelayScalar(toks, pos, limit, elab);
-    }
-    return ir::DelayTriplet{.min_val = v0, .typ_val = v1, .max_val = v2};
-  }
-  return ir::DelayTriplet::Single(*v0);
-}
-
-[[nodiscard]] ir::DelayTuple ParseHashDelayAt(std::span<const lang::Token> toks, size_t hash_idx,
-                                              const lang::ElaboratedInstance* elab) {
-  ir::DelayTuple tup;
-  size_t pos = hash_idx + 1u;
-  if (pos >= toks.size()) {
-    return tup;
-  }
-  if (toks[pos].text == "(") {
-    ++pos;
-    size_t depth = 1;
-    size_t end = pos;
-    while (end < toks.size() && depth > 0u) {
-      if (toks[end].text == "(") {
-        ++depth;
-      } else if (toks[end].text == ")") {
-        --depth;
-        if (depth == 0u) {
-          break;
-        }
-      }
-      ++end;
-    }
-    while (pos < end) {
-      if (toks[pos].text == "(") {
-        ++pos;
-        ir::DelayTriplet tri = ParseDelayTripletTokens(toks, pos, end, elab);
-        if (tri.HasAny()) {
-          tup.values.push_back(tri);
-        }
-        while (pos < end && toks[pos].text != ")") {
-          ++pos;
-        }
-        if (pos < end && toks[pos].text == ")") {
-          ++pos;
-        }
-      } else {
-        ir::DelayTriplet tri = ParseDelayTripletTokens(toks, pos, end, elab);
-        if (tri.HasAny()) {
-          tup.values.push_back(tri);
-        } else {
-          ++pos;
-        }
-      }
-      if (pos < end && toks[pos].text == ",") {
-        ++pos;
-      }
-    }
-    return tup;
-  }
-  ir::DelayTriplet tri = ParseDelayTripletTokens(toks, pos, toks.size(), elab);
-  if (tri.HasAny()) {
-    tup.values.push_back(tri);
-  }
-  return tup;
-}
-
-[[nodiscard]] bool IsStrengthKw(std::string_view s) noexcept {
-  static constexpr std::array<std::string_view, 13> kKws = {
-      "supply0", "supply1", "strong0", "strong1", "pull0",  "pull1", "weak0",
-      "weak1",   "highz0",  "highz1",  "small",   "medium", "large"};
-  return std::ranges::find(kKws, s) != kKws.end();
-}
-
-[[nodiscard]] bool IsNetDeclKw(std::string_view s) noexcept {
-  static constexpr std::array<std::string_view, 13> kKws = {
-      "wire",  "tri",    "tri0",    "tri1",    "wand",  "wor",         "triand",
-      "trior", "trireg", "supply0", "supply1", "uwire", "interconnect"};
-  return std::ranges::find(kKws, s) != kKws.end();
-}
-
-void SkipBalanced(std::span<const lang::Token> toks, size_t& pos, size_t limit,
-                  std::string_view open_ch, std::string_view close_ch) noexcept {
-  int depth = 1;
-  ++pos;
-  while (pos < limit && depth > 0) {
-    if (toks[pos].text == open_ch) {
-      ++depth;
-    } else if (toks[pos].text == close_ch) {
-      --depth;
-    }
-    ++pos;
-  }
-}
-
-[[nodiscard]] double ScopeUnitToPrecisionScale(const ir::SimDesign& design,
-                                               ScopeId scope_id) noexcept {
-  const ir::SimScope& sc = design.scopes[scope_id.Index()];
-  const int32_t scope_unit = sc.has_timescale ? sc.timescale.unit_exp : design.timescale.unit_exp;
-  const int32_t exp_diff = scope_unit - design.timescale.precision_exp;
-  return std::pow(10.0, static_cast<double>(exp_diff));
-}
-
-}  // namespace
 
 NetKind ConvertNetKind(lang::NetKind nk) noexcept {
   switch (nk) {
@@ -373,72 +129,173 @@ Status Lowerer::ResolveSignalBitRef(size_t sidx, const lang::Expr& expr, bool en
     }
   };
 
-  if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
-    if (const auto ait = ctx.inout_aliases.find(id->name);
-        ait != ctx.inout_aliases.end() && !ait->second.empty()) {
-      const InoutSlice& sl = ait->second[0];
-      bind_signal(sl.phys_sig, sl.phys_lsb, sl.width);
-      return OkStatus();
-    }
-    if (const auto sit = ctx.signals.find(id->name); sit != ctx.signals.end()) {
-      const ir::SimSignal& sig = design_.signals[sit->second.Index()];
-      bind_signal(sit->second, 0u, sig.width);
-      return OkStatus();
-    }
-    return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                       fmt::format("unknown terminal/alias signal '{}'", id->name),
-                                       expr.loc));
-  }
+  auto eval_i64 = [&](const lang::Expr& e) { return EvalStaticI64(e, sidx); };
+  auto eval_indexed_w = [&](const lang::Expr& e) { return IndexedPartWidth(e, sidx); };
 
-  if (const auto* ix = std::get_if<lang::IndexExpr>(&expr.node); ix != nullptr) {
-    const auto* bid = std::get_if<lang::IdentExpr>(&ix->base->node);
-    if (bid == nullptr) {
-      return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                         "unsupported indexed terminal expression", expr.loc));
-    }
-    SVPP_ASSIGN_OR_RETURN(const int64_t bit, EvalStaticI64(*ix->index, sidx));
-    if (const auto ait = ctx.inout_aliases.find(bid->name);
-        ait != ctx.inout_aliases.end() && !ait->second.empty()) {
-      int32_t base_min = 0;
-      if (const auto tit = ctx.signal_types.find(bid->name); tit != ctx.signal_types.end()) {
-        base_min = std::min(tit->second.msb, tit->second.lsb);
-      }
-      const auto rel = static_cast<uint32_t>(std::abs(bit - base_min));
-      for (const InoutSlice& sl : ait->second) {
-        if (rel >= sl.child_lsb && rel < sl.child_lsb + sl.width) {
-          bind_signal(sl.phys_sig, sl.phys_lsb + (rel - sl.child_lsb), 1u);
-          return OkStatus();
-        }
-      }
-    }
-    if (const auto sit = ctx.signals.find(bid->name); sit != ctx.signals.end()) {
-      const ir::SimSignal& sig = design_.signals[sit->second.Index()];
-      const auto rel =
-          static_cast<uint32_t>(std::abs(bit - static_cast<int64_t>(std::min(sig.msb, sig.lsb))));
-      bind_signal(sit->second, rel, 1u);
-      return OkStatus();
+  // Unwrap an optional outermost `SliceExpr` and any chain of `IndexExpr`s down to the root ident.
+  const lang::Expr* cur = &expr;
+  const lang::SliceExpr* outer_slice = nullptr;
+  if (const auto* sl = std::get_if<lang::SliceExpr>(&cur->node); sl != nullptr) {
+    outer_slice = sl;
+    cur = sl->base.get();
+  }
+  std::vector<const lang::Expr*> indices_rev;
+  while (cur != nullptr) {
+    if (const auto* ix = std::get_if<lang::IndexExpr>(&cur->node); ix != nullptr) {
+      indices_rev.push_back(ix->index.get());
+      cur = ix->base.get();
+    } else {
+      break;
     }
   }
+  const auto* root_id = (cur != nullptr) ? std::get_if<lang::IdentExpr>(&cur->node) : nullptr;
+  if (root_id == nullptr) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration, "unsupported switch or alias terminal", expr.loc));
+  }
+  std::vector<const lang::Expr*> indices(indices_rev.rbegin(), indices_rev.rend());
 
-  if (const auto* sl = std::get_if<lang::SliceExpr>(&expr.node); sl != nullptr) {
-    const auto* bid = std::get_if<lang::IdentExpr>(&sl->base->node);
-    if (bid != nullptr && sl->lhs != nullptr && sl->rhs != nullptr) {
-      SVPP_ASSIGN_OR_RETURN(const int64_t hi, EvalStaticI64(*sl->lhs, sidx));
-      SVPP_ASSIGN_OR_RETURN(const int64_t lo, EvalStaticI64(*sl->rhs, sidx));
-      const auto w = static_cast<uint32_t>(std::abs(hi - lo) + 1);
-      const int64_t min_idx = std::min(hi, lo);
-      if (const auto sit = ctx.signals.find(bid->name); sit != ctx.signals.end()) {
-        const ir::SimSignal& sig = design_.signals[sit->second.Index()];
-        const auto rel = static_cast<uint32_t>(
-            std::abs(min_idx - static_cast<int64_t>(std::min(sig.msb, sig.lsb))));
-        bind_signal(sit->second, rel, w);
+  // Case A: Unpacked `SimArray` element (with optional trailing packed index/slice selects).
+  if (const auto arr_opt = LookupScopeArray(sidx, root_id->name); arr_opt.has_value()) {
+    const ArrayId aid = *arr_opt;
+    const ir::SimArray& arr = design_.arrays[aid.Index()];
+    const size_t n_unpacked = arr.dims.size();
+    if (indices.size() < n_unpacked) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration,
+          fmt::format("unpacked array '{}' requires {} index(es) in switch/alias terminal",
+                      root_id->name, n_unpacked),
+          expr.loc));
+    }
+    uint32_t linear_idx = 0u;
+    for (size_t d = 0u; d < n_unpacked; ++d) {
+      SVPP_ASSIGN_OR_RETURN(const int64_t idx_val, eval_i64(*indices[d]));
+      const auto norm = arr.NormalizeIndex(d, idx_val);
+      if (!norm.has_value()) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration,
+            fmt::format("array index {} out of bounds for '{}' dimension {}", idx_val, arr.name, d),
+            indices[d]->loc));
+      }
+      linear_idx = linear_idx * arr.dims[d].count + *norm;
+    }
+
+    const lang::ResolvedType* elem_rt = nullptr;
+    if (const auto eit = ctx.array_elem_types.find(arr.name); eit != ctx.array_elem_types.end()) {
+      elem_rt = &eit->second;
+    }
+    const int32_t fallback_msb =
+        (arr.elem_width > 0u) ? static_cast<int32_t>(arr.elem_width - 1u) : 0;
+    const std::span<const lang::Expr* const> packed_indices(indices.data() + n_unpacked,
+                                                            indices.size() - n_unpacked);
+    SVPP_ASSIGN_OR_RETURN(
+        const auto bit_range,
+        ResolvePackedSelectRange(elem_rt, arr.elem_width, fallback_msb, 0, packed_indices,
+                                 outer_slice, eval_i64, eval_indexed_w, expr.loc));
+
+    SignalId proxy_sig = SignalId::Invalid();
+    NetId proxy_net = NetId::Invalid();
+    for (const ir::ArrayElemNetBridgeIR& existing : design_.gate_switch.array_bridges) {
+      if (existing.array == aid && existing.linear_index == linear_idx) {
+        proxy_sig = existing.proxy_signal;
+        proxy_net = existing.proxy_net;
+        break;
+      }
+    }
+    if (!proxy_sig.IsValid()) {
+      NetKind elem_nk = (elem_rt != nullptr) ? ConvertNetKind(elem_rt->net_kind) : NetKind::kWire;
+      if (elem_nk == NetKind::kVar) {
+        elem_nk = NetKind::kWire;
+      }
+      const ScopeId arr_scope = arr.scope;
+      const uint32_t elem_w = arr.elem_width;
+      const bool elem_signed = arr.elem_signed;
+      const bool elem_4s = arr.elem_four_state;
+      const Logic4 elem_init = arr.elem_init;
+      proxy_sig = SignalId(static_cast<uint32_t>(design_.signals.size()));
+      const std::string proxy_name = fmt::format("__arr_alias_{}_{}", aid.raw, linear_idx);
+      design_.signals.push_back(ir::SimSignal{
+          .id = proxy_sig,
+          .scope = arr_scope,
+          .name = proxy_name,
+          .full_path =
+              fmt::format("{}.{}", design_.scopes[arr_scope.Index()].full_path, proxy_name),
+          .width = elem_w,
+          .msb = fallback_msb,
+          .lsb = 0,
+          .is_signed = elem_signed,
+          .four_state = elem_4s,
+          .net_kind = elem_nk,
+          .init_val = elem_init,
+          .backing_net = NetId::Invalid(),
+          .loc = expr.loc,
+      });
+      proxy_net = EnsureBackingNet(proxy_sig);
+      const ir::NetDriverTarget ndt = AllocNetDriver(proxy_sig, 0u, elem_w, expr.loc);
+      design_.gate_switch.array_bridges.push_back(ir::ArrayElemNetBridgeIR{
+          .array = aid,
+          .linear_index = linear_idx,
+          .proxy_signal = proxy_sig,
+          .proxy_net = proxy_net,
+          .array_driver = ndt.driver,
+      });
+    }
+    out.signal = proxy_sig;
+    out.net = proxy_net;
+    out.lsb = bit_range.first;
+    out.width = bit_range.second;
+    return OkStatus();
+  }
+
+  // Case B1: `inout` port aliased directly to parent physical net slices.
+  if (const auto ait = ctx.inout_aliases.find(root_id->name);
+      ait != ctx.inout_aliases.end() && !ait->second.empty()) {
+    const lang::ResolvedType* rt = nullptr;
+    if (const auto tit = ctx.signal_types.find(root_id->name); tit != ctx.signal_types.end()) {
+      rt = &tit->second;
+    }
+    uint32_t total_w = 0u;
+    for (const InoutSlice& sl : ait->second) {
+      total_w = std::max(total_w, sl.child_lsb + sl.width);
+    }
+    if (rt != nullptr && rt->width > 0u) {
+      total_w = rt->width;
+    }
+    const int32_t fallback_msb = (total_w > 0u) ? static_cast<int32_t>(total_w - 1u) : 0;
+    SVPP_ASSIGN_OR_RETURN(
+        const auto bit_range,
+        ResolvePackedSelectRange(rt, total_w, fallback_msb, 0, indices, outer_slice, eval_i64,
+                                 eval_indexed_w, expr.loc));
+    for (const InoutSlice& sl : ait->second) {
+      if (bit_range.first >= sl.child_lsb &&
+          bit_range.first + bit_range.second <= sl.child_lsb + sl.width) {
+        bind_signal(sl.phys_sig, sl.phys_lsb + (bit_range.first - sl.child_lsb), bit_range.second);
         return OkStatus();
       }
     }
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration, "unsupported split inout alias terminal", expr.loc));
+  }
+
+  // Case B2: Packed `SimSignal` (scalar, 1D vector, or multi-dimensional packed array).
+  if (const auto sig_opt = LookupScopeSignal(sidx, root_id->name); sig_opt.has_value()) {
+    const SignalId sid = *sig_opt;
+    const ir::SimSignal& sig = design_.signals[sid.Index()];
+    const lang::ResolvedType* rt = nullptr;
+    if (const auto tit = ctx.signal_types.find(sig.name); tit != ctx.signal_types.end()) {
+      rt = &tit->second;
+    }
+    SVPP_ASSIGN_OR_RETURN(
+        const auto bit_range,
+        ResolvePackedSelectRange(rt, sig.width, sig.msb, sig.lsb, indices, outer_slice, eval_i64,
+                                 eval_indexed_w, expr.loc));
+    bind_signal(sid, bit_range.first, bit_range.second);
+    return OkStatus();
   }
 
   return std::unexpected(
-      Error::Make(ErrorCode::kElaboration, "unsupported switch or alias terminal", expr.loc));
+      Error::Make(ErrorCode::kElaboration,
+                  fmt::format("unknown terminal/alias signal '{}'", root_id->name), expr.loc));
 }
 
 void Lowerer::RegisterDriverStrengthDelay(NetId net, DriverId driver, SignalId direct_sig,
@@ -609,10 +466,16 @@ Status Lowerer::LowerSwitchOrPullInst(size_t sidx, const lang::GateInstDecl& gat
 Status Lowerer::LowerScopeAliases(size_t sidx) {
   const ScopeContext& ctx = scopes_[sidx];
   const lang::ElaboratedInstance& elab = *ctx.elab;
-  for (const lang::AliasDecl* al : elab.Aliases()) {
+  const auto& aliases = elab.Aliases();
+  const auto& alias_gen_ctxs = elab.AliasGenCtxs();
+  for (size_t ai = 0; ai < aliases.size(); ++ai) {
+    const lang::AliasDecl* al = aliases[ai];
     if (al == nullptr || al->nets.size() < 2u) {
       continue;
     }
+    const lang::GenerateContext* gctx =
+        (ai < alias_gen_ctxs.size()) ? alias_gen_ctxs[ai].get() : nullptr;
+    const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
 
     // Flatten each alias operand into ordered bit-slice segments (LSB-first).
     auto flatten_operand = [&](const lang::Expr& expr,

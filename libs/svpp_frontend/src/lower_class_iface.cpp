@@ -63,11 +63,14 @@ bool SameInterfaceFormals(const InterfaceMethod& a, const InterfaceMethod& b) {
 }
 }  // namespace
 
-Status Lowerer::ValidateInterfaceContracts(ClassId cid) const {
+Status Lowerer::ValidateInterfaceContracts(ClassId cid) {
   const auto& root = *class_ast_by_id_[cid.Index()];
   if (root.implements_list.empty() && (!root.is_interface_class || root.base_name.empty())) {
     return OkStatus();
   }
+  const ScopedPkgCtx root_pkg_guard(current_pkg_ctx_, (cid.Index() < class_pkg_by_id_.size())
+                                                          ? class_pkg_by_id_[cid.Index()]
+                                                          : std::string{});
   const auto* owner = class_owner_inst_by_id_[cid.Index()];
   std::optional<size_t> scope;
   if (owner != nullptr) {
@@ -126,7 +129,8 @@ Status Lowerer::ValidateInterfaceContracts(ClassId cid) const {
         } else if (const auto* str = std::get_if<lang::StringLiteralExpr>(&expr->node)) {
           arg.is_string = true;
           arg.string_val = str->value;
-        } else if (auto value = EvalStaticLogic(*expr, scope.value_or(0)); value.has_value()) {
+        } else if (auto value = EvalStaticLogic(*expr, scope.value_or(scopes_.size()));
+                   value.has_value()) {
           arg.value_val = *value;
         }
       } else if (formal.is_type_param) {
@@ -181,6 +185,9 @@ Status Lowerer::ValidateInterfaceContracts(ClassId cid) const {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration, "circular interface class inheritance", cls.loc));
     }
+    const ScopedPkgCtx cur_pkg_guard(current_pkg_ctx_, (current.Index() < class_pkg_by_id_.size())
+                                                           ? class_pkg_by_id_[current.Index()]
+                                                           : std::string{});
     Names names;
     for (const auto& param : cls.params)
       names.emplace(param.name, key);
@@ -198,12 +205,13 @@ Status Lowerer::ValidateInterfaceContracts(ClassId cid) const {
                 name),
             where));
       }
-      const size_t sep = name.rfind("::");
-      const auto parent =
-          LookupClassByName(sep == std::string::npos ? name : name.substr(sep + 2u), scope);
+      const ResolvedBaseTypedef resolved = ResolveTypedefChainForBase(current, name, scope);
+      const auto parent = LookupClassByName(resolved.base_name, scope);
       if (!parent || !design_.classes[parent->Index()].is_interface_class) {
         return OkStatus();
       }
+      const bool use_td_args = args.empty() && resolved.param_args != nullptr;
+      const auto& eff_args = use_td_args ? *resolved.param_args : args;
       const auto base_loc = class_ast_by_id_[parent->Index()]->loc;
       const auto before = std::ranges::find(class_decl_order_, cls.loc);
       const auto after = std::ranges::find(class_decl_order_, base_loc);
@@ -216,7 +224,13 @@ Status Lowerer::ValidateInterfaceContracts(ClassId cid) const {
             where));
       }
       Bindings next;
-      const auto identity = specialize(*parent, args, env, current, next);
+      std::string identity;
+      {
+        const ScopedPkgCtx td_pkg_guard(current_pkg_ctx_, (use_td_args || !resolved.def_pkg.empty())
+                                                              ? resolved.def_pkg
+                                                              : current_pkg_ctx_);
+        identity = specialize(*parent, eff_args, env, current, next);
+      }
       SVPP_ASSIGN_OR_RETURN(Names inherited, self(self, *parent, next, identity));
       for (const auto& [symbol, origin] : inherited) {
         const auto [it, inserted] = names.emplace(symbol, origin);

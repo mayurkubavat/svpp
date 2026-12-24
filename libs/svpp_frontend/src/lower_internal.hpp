@@ -33,6 +33,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <span>
@@ -232,7 +233,7 @@ class Lowerer {
                         std::span<const lang::ModuleItem> unit_items);
   Status CheckClassScope(const lang::IdentExpr& id, std::optional<size_t> sidx,
                          SourceLoc loc) const;
-  Status ValidateInterfaceContracts(ClassId cid) const;
+  Status ValidateInterfaceContracts(ClassId cid);
   Status ValidateClassHierarchy();
   Result<ir::RandomizeIrExpr> LowerRandomizeCall(const lang::CallExpr& call,
                                                  std::optional<size_t> sidx, LocalFrameBuilder* fb,
@@ -269,6 +270,7 @@ class Lowerer {
                                                            const std::string& pkg_ctx,
                                                            SourceLoc loc);
   void BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls);
+  [[nodiscard]] Logic4 CoerceClassParamLogic(const lang::DataType& dt, const Logic4& val) const;
   static Logic4 PackStringLiteralToLogic4(std::string_view text, uint32_t width, bool is_signed);
   std::string FormatCanonicalClassSpecName(std::string_view base_name, const lang::ClassDecl& cls,
                                            const ClassParamEnv& penv) const;
@@ -287,8 +289,14 @@ class Lowerer {
       const lang::CallExpr& call, const lang::MemberExpr& mem, std::optional<size_t> sidx,
       LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc);
   void PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::ClassDecl& cls);
-  ClassId ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) const;
-  ClassId ResolveClassBaseRef(const lang::ClassBaseRef& ref, std::optional<size_t> sidx) const;
+  [[nodiscard]] ResolvedBaseTypedef ResolveTypedefChainForBase(ClassId cid,
+                                                               std::string_view raw_name,
+                                                               std::optional<size_t> sidx) const;
+  ClassId ResolveOrInstantiateClassSpec(std::string_view base_name,
+                                        const std::vector<lang::ClassParamArg>& args,
+                                        std::optional<size_t> sidx, bool allow_instantiate);
+  ClassId ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls);
+  ClassId ResolveClassBaseRef(const lang::ClassBaseRef& ref, std::optional<size_t> sidx);
   void RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl& f);
   SignalId RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
                                      std::string name, std::string full_path,
@@ -682,6 +690,19 @@ class Lowerer {
                                  const LocalFrameBuilder* fb = nullptr) const;
   Result<Logic4> EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
                                        const LocalFrameBuilder* fb = nullptr) const;
+  void LookupParamPackedBounds(const lang::IdentExpr& id, size_t sidx, int32_t& out_lsb,
+                               bool& out_desc) const;
+  [[nodiscard]] std::optional<Result<Logic4>> TryEvalConstArrayElem(
+      const lang::IdentExpr& bid, const lang::Expr& idx_expr, size_t sidx,
+      const LocalFrameBuilder* fb) const;
+  [[nodiscard]] const ClassConstArrayParam* LookupClassConstArrayParam(
+      const lang::IdentExpr& id, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] bool TryResolveConstArrayForeachBounds(const lang::IdentExpr& id,
+                                                       std::optional<size_t> sidx,
+                                                       const LocalFrameBuilder* fb,
+                                                       const std::string& pkg_ctx, int64_t& left,
+                                                       int64_t& right) const;
   Result<uint32_t> IndexedPartWidth(const lang::Expr& width, size_t sidx,
                                     const LocalFrameBuilder* fb = nullptr) const;
   Result<int64_t> EvalStaticI64(const lang::Expr& e, size_t sidx,
@@ -763,6 +784,7 @@ class Lowerer {
   std::unordered_map<std::string, std::unordered_map<std::string, const lang::TypedefDecl*>>
       pkg_typedef_asts_by_pkg_;
   std::set<std::array<uint32_t, 3>> bare_class_scopes_;
+  std::map<std::array<uint32_t, 3>, std::string> class_base_pkg_by_loc_;
   std::vector<SourceLoc> class_decl_order_;
   std::unordered_set<std::string> unit_type_names_;
   std::vector<CollectedClass> class_decls_;

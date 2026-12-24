@@ -169,12 +169,8 @@ std::optional<std::filesystem::path> FindSvDpiIncludeDir(std::string_view svpp_a
 
 bool CanUseBinaryIrCache(const svpp::ir::SimDesign& design) noexcept {
   if (!design.classes.empty() || !design.constraint_classes.empty() ||
-      !design.covergroups.empty() || !design.clockings.empty() || !design.assertions.empty()) {
-    return false;
-  }
-  if (!design.gls.Empty() || !design.gate_switch.switches.empty() ||
-      !design.gate_switch.pulls.empty() || !design.gate_switch.aliases.empty() ||
-      !design.gate_switch.net_meta.empty() || !design.gate_switch.driver_meta.empty()) {
+      !design.covergroups.empty() || !design.clockings.empty() || !design.assertions.empty() ||
+      !design.gls.Empty() || design.gate_switch.HasActiveFeatures()) {
     return false;
   }
   for (const auto& sc : design.scopes) {

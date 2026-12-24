@@ -212,6 +212,11 @@ struct QueryDimState {
     else if (cur && cur->AsString())
       PushConstValue(lang::ConstValue{*cur->AsString()});
   }
+  void AppendClassArrayParam(const ClassConstArrayParam& ca) {
+    ++unpacked_count;
+    dims.push_back(DimEntry{.left = ca.left, .right = ca.right});
+    AppendResolvedType(ca.elem_type, false);
+  }
   void AppendArrayParam(const std::vector<lang::ConstValue>& av, const lang::ResolvedType* pt) {
     unpacked_count = 1u;
     dims.push_back(av.empty() ? DimEntry{.left = 0, .right = -1, .is_empty = true}
@@ -462,10 +467,9 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
       if (found)
         return found;
     }
-    if (active_gen_ctx_) {
+    if (active_gen_ctx_)
       if (const auto* pt = FindPtr(active_gen_ctx_->param_types, rid.name))
         return *pt;
-    }
     if (sidx && *sidx < scopes_.size() && scopes_[*sidx].elab) {
       if (const auto* pt = scopes_[*sidx].elab->FindParamType(rid.name))
         return *pt;
@@ -486,11 +490,16 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
                                                                                 std::nullopt;
     }
     if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node)) {
-      if (!id->package_scope.empty()) {
-        if (!resolve_pkg_ident(id->package_scope, id->name, st, is_type_only))
-          return fmt::format("unknown identifier '{}::{}' in {}",
-                             std::string_view(id->package_scope), id->name, fn);
-        return std::nullopt;
+      if (!id->package_scope.empty() || !id->scope_chain.empty()) {
+        if (!id->package_scope.empty() && id->scope_chain.size() <= 1u &&
+            resolve_pkg_ident(id->package_scope, id->name, st, is_type_only))
+          return std::nullopt;
+        if (const auto* ca = LookupClassConstArrayParam(*id, sidx, fb))
+          return st.AppendClassArrayParam(*ca), std::nullopt;
+        const std::string_view scope_lbl = !id->package_scope.empty()
+                                               ? std::string_view(id->package_scope)
+                                               : std::string_view(id->scope_chain.back().name);
+        return fmt::format("unknown identifier '{}::{}' in {}", scope_lbl, id->name, fn);
       }
       bool resolved = false;
       if (fb) {
@@ -513,16 +522,18 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
           resolved = true;
         }
       }
-      if (!resolved) {
+      if (!resolved)
         if (const auto* td = FindPtr(block_typedefs_, id->name))
           st.AppendResolvedType(*td, true), is_type_only = true, resolved = true;
-      }
       if (!resolved && current_class_.IsValid() &&
           current_class_.Index() < design_.classes.size()) {
-        const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-        if (const auto* fidx = FindPtr(cdef.field_index, id->name);
-            fidx && *fidx < cdef.fields.size()) {
-          const ir::ClassFieldMeta& fm = cdef.fields[*fidx];
+        if (const auto* ca = LookupClassConstArrayParam(*id, sidx, fb)) {
+          st.AppendClassArrayParam(*ca);
+          resolved = true;
+        } else if (const auto* fidx =
+                       FindPtr(design_.classes[current_class_.Index()].field_index, id->name);
+                   fidx && *fidx < design_.classes[current_class_.Index()].fields.size()) {
+          const ir::ClassFieldMeta& fm = design_.classes[current_class_.Index()].fields[*fidx];
           resolved = true;
           const bool emitted = st.PushFixedAndDyn(0u, 0, false, fm.hvl_kind, fm.hvl_elem_kind);
           if (current_class_.Index() < class_field_types_.size())

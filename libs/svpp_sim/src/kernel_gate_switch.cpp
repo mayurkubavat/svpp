@@ -210,8 +210,13 @@ void GateSwitchEngine::BuildTopology() {
 
   // 2. Build net-level undirected adjacency for passive switches & `alias` statements.
   std::vector<std::vector<uint32_t>> net_adj(n_nets);
+  std::vector<uint8_t> self_linked(n_nets, 0u);
   auto link_nets = [&](NetId a, NetId b) {
-    if (!a.IsValid() || !b.IsValid() || a == b || a.Index() >= n_nets || b.Index() >= n_nets) {
+    if (!a.IsValid() || !b.IsValid() || a.Index() >= n_nets || b.Index() >= n_nets) {
+      return;
+    }
+    if (a == b) {
+      self_linked[a.Index()] = 1u;
       return;
     }
     net_adj[a.Index()].push_back(static_cast<uint32_t>(b.Index()));
@@ -230,7 +235,7 @@ void GateSwitchEngine::BuildTopology() {
 
   // 3. Connected components BFS -> construct bit-level `SwitchComponent` graphs.
   for (uint32_t start = 0; start < n_nets; ++start) {
-    if (net_adj[start].empty() || net_to_comp_[start] != UINT32_MAX) {
+    if ((net_adj[start].empty() && self_linked[start] == 0u) || net_to_comp_[start] != UINT32_MAX) {
       continue;
     }
     const auto comp_id = static_cast<uint32_t>(components_.size());

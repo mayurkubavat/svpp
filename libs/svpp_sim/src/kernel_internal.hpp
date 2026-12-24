@@ -1171,6 +1171,14 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   // Gate/Switch/Strength/Trireg/Alias Engine (`kernel_gate_switch*.cpp`)
   std::unique_ptr<GateSwitchEngine> gate_switch;
   bool in_gate_switch_commit_ = false;
+  std::unordered_map<uint64_t, size_t> array_bridge_by_elem_;
+  std::unordered_map<uint32_t, size_t> array_bridge_by_proxy_sig_;
+  std::vector<Logic4> array_bridge_local_drive_;
+  bool in_array_bridge_commit_ = false;
+  [[nodiscard]] static constexpr uint64_t MakeArrayBridgeKey(ArrayId arr,
+                                                             uint32_t linear_idx) noexcept {
+    return (static_cast<uint64_t>(arr.raw) << 32u) | static_cast<uint64_t>(linear_idx);
+  }
   void InitGateSwitch(const ir::SimDesign& design);
   GateSwitchEngine& EnsureGateSwitchEngine(const ir::SimDesign& design);
   void InitGateSwitchAtZero(StateBuffer& state);

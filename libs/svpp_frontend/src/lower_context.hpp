@@ -161,14 +161,31 @@ struct StructFieldChain {
   std::unique_ptr<ir::TaggedMemberCheck> tag_check;
 };
 
-/// Type/value/string parameter bindings and local typedefs for a specialized class.
+/// Constant unpacked array localparam stored in a class specialization environment.
+struct ClassConstArrayParam {
+  std::vector<lang::ConstValue> elems;
+  int64_t left = 0;
+  int64_t right = 0;
+  bool is_four_state = false;
+  lang::ResolvedType elem_type;
+};
+
+/// Type/value/string/array parameter bindings and local typedefs for a specialized class.
 struct ClassParamEnv {
   std::unordered_map<std::string, lang::ResolvedType> type_params;
   std::unordered_map<std::string, const lang::CompactVector<lang::RangeDim>*>
       type_param_unpacked_dims;
   std::unordered_map<std::string, Logic4> val_params;
   std::unordered_map<std::string, std::string> str_params;
+  std::unordered_map<std::string, ClassConstArrayParam> array_params;
   std::unordered_map<std::string, lang::ResolvedType> typedefs;
+};
+
+/// Resolved base-class target after dereferencing class/package/`$unit`/scope typedef chains.
+struct ResolvedBaseTypedef {
+  std::string base_name;
+  std::string def_pkg;
+  const lang::CompactVector<lang::ClassParamArg>* param_args = nullptr;
 };
 
 /// Raw class declaration collected from packages or elaborated module/interface instances.
@@ -239,6 +256,18 @@ struct ScopedGenCtx {
   ~ScopedGenCtx() noexcept { slot = prev; }
   ScopedGenCtx(const ScopedGenCtx&) = delete;
   ScopedGenCtx& operator=(const ScopedGenCtx&) = delete;
+};
+
+/// RAII guard pushing and restoring `Lowerer::current_pkg_ctx_`.
+struct ScopedPkgCtx {
+  std::string& slot;
+  std::string prev;
+  ScopedPkgCtx(std::string& s, std::string next) : slot(s), prev(std::move(s)) {
+    slot = std::move(next);
+  }
+  ~ScopedPkgCtx() { slot = std::move(prev); }
+  ScopedPkgCtx(const ScopedPkgCtx&) = delete;
+  ScopedPkgCtx& operator=(const ScopedPkgCtx&) = delete;
 };
 
 }  // namespace svpp::frontend::detail

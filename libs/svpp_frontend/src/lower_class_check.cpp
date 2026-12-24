@@ -45,23 +45,39 @@ bool Lowerer::IsSubclassOrSame(ClassId derived, ClassId base) const noexcept {
   return false;
 }
 
-ClassId Lowerer::ResolveClassBaseRef(const lang::ClassBaseRef& ref,
-                                     std::optional<size_t> sidx) const {
+ClassId Lowerer::ResolveClassBaseRef(const lang::ClassBaseRef& ref, std::optional<size_t> sidx) {
   if (ref.name.empty()) {
     return ClassId::Invalid();
   }
-  std::string lookup_name = ref.name;
-  if (const size_t sep = lookup_name.rfind("::"); sep != std::string::npos) {
-    lookup_name = lookup_name.substr(sep + 2u);
-  }
+  const bool is_concrete =
+      !current_class_.IsValid() || (current_class_.Index() < class_ast_by_id_.size() &&
+                                    class_ast_by_id_[current_class_.Index()] != nullptr &&
+                                    (class_ast_by_id_[current_class_.Index()]->params.empty() ||
+                                     design_.classes[current_class_.Index()].name !=
+                                         class_ast_by_id_[current_class_.Index()]->name));
+  const ResolvedBaseTypedef resolved = ResolveTypedefChainForBase(current_class_, ref.name, sidx);
   if (!ref.param_args.empty()) {
-    const std::string mangled = ResolveClassSpecMangledName(lookup_name, ref.param_args, sidx);
-    if (const auto bit = design_.class_by_name.find(mangled); bit != design_.class_by_name.end()) {
-      return bit->second;
+    if (const ClassId spec_id =
+            ResolveOrInstantiateClassSpec(resolved.base_name, ref.param_args, sidx, is_concrete);
+        spec_id.IsValid()) {
+      return spec_id;
+    }
+  } else if (resolved.param_args != nullptr && !resolved.param_args->empty()) {
+    const ScopedPkgCtx td_pkg_guard(current_pkg_ctx_, resolved.def_pkg);
+    if (const ClassId spec_id = ResolveOrInstantiateClassSpec(
+            resolved.base_name, *resolved.param_args, sidx, is_concrete);
+        spec_id.IsValid()) {
+      return spec_id;
     }
   }
-  if (const auto bit = LookupClassByName(lookup_name, sidx); bit.has_value()) {
+  if (const auto bit = LookupClassByName(resolved.base_name, sidx); bit.has_value()) {
     return *bit;
+  }
+  if (const size_t hash_pos = resolved.base_name.find("#("); hash_pos != std::string::npos) {
+    const std::string tmpl = resolved.base_name.substr(0, hash_pos);
+    if (const auto bit = design_.class_by_name.find(tmpl); bit != design_.class_by_name.end()) {
+      return bit->second;
+    }
   }
   return ClassId::Invalid();
 }
@@ -318,6 +334,36 @@ void Lowerer::IndexClassSyntax(std::span<const lang::Token> tokens,
     const auto& token = tokens[i];
     if (token.Is(K::kKwClass) || token.Is(K::kKwInterface) || token.Is(K::kKwVirtual)) {
       class_decl_order_.push_back(token.loc);
+      const bool is_cls_hdr =
+          (token.Is(K::kKwClass) && (i == 0u || (!tokens[i - 1u].Is(K::kKwVirtual) &&
+                                                 !tokens[i - 1u].Is(K::kKwInterface)))) ||
+          ((token.Is(K::kKwVirtual) || token.Is(K::kKwInterface)) && i + 1u < tokens.size() &&
+           tokens[i + 1u].Is(K::kKwClass));
+      if (is_cls_hdr) {
+        size_t j = token.Is(K::kKwClass) ? (i + 1u) : (i + 2u);
+        uint32_t paren_depth = 0u;
+        for (; j < tokens.size(); ++j) {
+          if (tokens[j].Is(K::kLParen)) {
+            ++paren_depth;
+          } else if (tokens[j].Is(K::kRParen) && paren_depth > 0u) {
+            --paren_depth;
+          } else if (paren_depth == 0u) {
+            if (tokens[j].Is(K::kSemicolon) || tokens[j].Is(K::kKwEndclass)) {
+              break;
+            }
+            if (tokens[j].Is(K::kKwExtends) && (j == 0u || !tokens[j - 1u].Is(K::kColon))) {
+              if (j + 2u < tokens.size() && tokens[j + 2u].Is(K::kDoubleColon) &&
+                  (tokens[j + 1u].text == "$unit" ||
+                   elab_.packages.contains(tokens[j + 1u].text))) {
+                class_base_pkg_by_loc_.emplace(
+                    std::array<uint32_t, 3>{token.loc.file, token.loc.line, token.loc.column},
+                    tokens[j + 1u].text);
+              }
+              break;
+            }
+          }
+        }
+      }
     }
     if (token.Is(K::kIdent) && i + 1u < tokens.size() && tokens[i + 1u].Is(K::kDoubleColon)) {
       if (elab_.packages.contains(token.text) &&

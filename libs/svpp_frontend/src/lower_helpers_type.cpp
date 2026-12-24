@@ -40,6 +40,17 @@ void Lowerer::BuildPackageTypedefIndices() {
       }
     }
   }
+  auto& unit_tds = pkg_typedef_asts_by_pkg_["$unit"];
+  for (const lang::ModuleItem& uitem : unit_items_) {
+    if (const auto* td = std::get_if<lang::TypedefDecl>(&uitem.node); td != nullptr) {
+      if (td->type.kind == lang::BaseTypeKind::kNamed && td->type.package_name.empty() &&
+          td->type.type_name == td->name && td->type.class_param_args.empty()) {
+        continue;
+      }
+      unit_tds.try_emplace(td->name, td);
+      pkg_typedef_ast_by_name_.try_emplace(td->name, td);
+    }
+  }
 }
 
 void Lowerer::BuildPostPass1Indices() {
@@ -257,9 +268,14 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       }
     }
     auto lookup_owning_pkg_typedef = [&]() -> const lang::ResolvedType* {
-      if (current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size() &&
-          !class_pkg_by_id_[current_class_.Index()].empty()) {
-        if (const auto ptit = elab_.package_typedefs.find(class_pkg_by_id_[current_class_.Index()]);
+      const std::string eff_pkg =
+          !current_pkg_ctx_.empty()
+              ? current_pkg_ctx_
+              : ((current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size())
+                     ? class_pkg_by_id_[current_class_.Index()]
+                     : std::string{});
+      if (!eff_pkg.empty()) {
+        if (const auto ptit = elab_.package_typedefs.find(eff_pkg);
             ptit != elab_.package_typedefs.end()) {
           if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
             return &tit->second;
@@ -545,251 +561,6 @@ uint64_t Lowerer::EvalTimeLiteralTicks(std::string_view raw,
                                        std::optional<size_t> sidx) const noexcept {
   const ParsedTimeLiteral tl = EvalTimeLiteral(raw, sidx);
   return tl.int_units;
-}
-
-Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx,
-                                        const LocalFrameBuilder* fb) const {
-  if (const auto* il = std::get_if<lang::IntLiteralExpr>(&e.node); il != nullptr) {
-    if (auto parsed = Logic4::ParseSvLiteral(il->raw); parsed.has_value()) {
-      return *parsed;
-    }
-  }
-  if (const auto* tl = std::get_if<lang::TimeLiteralExpr>(&e.node); tl != nullptr) {
-    return Logic4::FromU64(64u, EvalTimeLiteralTicks(tl->raw, sidx), false);
-  }
-  if (const auto* id = std::get_if<lang::IdentExpr>(&e.node); id != nullptr) {
-    if (fb != nullptr && id->package_scope.empty() && id->scope_chain.empty() &&
-        (fb->slot_by_name.contains(id->name) || fb->static_signals.contains(id->name) ||
-         fb->static_arrays.contains(id->name))) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kElaboration, "non-constant local variable", e.loc));
-    }
-    if (id->package_scope.empty() && id->scope_chain.empty() && current_class_.IsValid()) {
-      ClassId walk = current_class_;
-      for (uint32_t d = 0u; d < 32u && walk.IsValid(); ++d) {
-        if (walk.Index() < class_param_envs_.size()) {
-          const auto& vparams = class_param_envs_[walk.Index()].val_params;
-          if (const auto vpit = vparams.find(id->name); vpit != vparams.end()) {
-            return vpit->second;
-          }
-        }
-        if (walk.Index() >= design_.classes.size()) {
-          break;
-        }
-        const ir::SimClassDef& cls = design_.classes[walk.Index()];
-        if (cls.field_index.contains(id->name) || cls.static_fields.contains(id->name)) {
-          return std::unexpected(
-              Error::Make(ErrorCode::kElaboration, "non-constant class field", e.loc));
-        }
-        walk = cls.base_class;
-      }
-    }
-    auto find_logic = [&](const auto& m) -> std::optional<Logic4> {
-      if (const auto it = m.find(id->name); it != m.end()) {
-        if (const auto* lv = std::get_if<Logic4>(&it->second))
-          return *lv;
-      }
-      return std::nullopt;
-    };
-    if (id->package_scope.empty() && current_class_.IsValid() &&
-        current_class_.Index() < class_owner_inst_by_id_.size()) {
-      if (const lang::ElaboratedInstance* owner = class_owner_inst_by_id_[current_class_.Index()];
-          owner != nullptr) {
-        const auto& ob = owner->Body();
-        if (auto lv = find_logic(ob.params); lv.has_value())
-          return *lv;
-        if (const auto eit = ob.enum_constants.find(id->name); eit != ob.enum_constants.end())
-          return eit->second;
-      }
-    }
-    auto lookup_unit = [&]() -> std::optional<Logic4> {
-      if (auto lv = find_logic(unit_params_); lv.has_value())
-        return *lv;
-      if (elab_.unit_scope != nullptr) {
-        if (auto lv = find_logic(elab_.unit_scope->params); lv.has_value())
-          return *lv;
-        if (const auto it = elab_.unit_scope->enum_constants.find(id->name);
-            it != elab_.unit_scope->enum_constants.end())
-          return it->second;
-      }
-      if (const auto it = elab_.unit_enums.find(id->name); it != elab_.unit_enums.end())
-        return it->second;
-      return std::nullopt;
-    };
-    std::unordered_set<std::string> visited_pkgs;
-    auto lookup_pkg_with_imports = [&](auto& self, const std::string& pname, uint32_t depth,
-                                       bool allow_unexported_imports) -> std::optional<Logic4> {
-      if (pname.empty() || depth > 8u || !visited_pkgs.insert(pname).second)
-        return std::nullopt;
-      if (pname == "$unit")
-        return lookup_unit();
-      if (const auto pit = elab_.package_params.find(pname); pit != elab_.package_params.end()) {
-        if (auto lv = find_logic(pit->second); lv.has_value())
-          return *lv;
-      }
-      if (const auto eit = elab_.package_enums.find(pname); eit != elab_.package_enums.end()) {
-        if (const auto vit = eit->second.find(id->name); vit != eit->second.end())
-          return vit->second;
-      }
-      if (const auto pdit = elab_.packages.find(pname);
-          pdit != elab_.packages.end() && pdit->second != nullptr) {
-        const auto& items = pdit->second->items;
-        bool follow_imports = allow_unexported_imports;
-        for (const lang::ModuleItem& item : items) {
-          if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
-              exp != nullptr && exp->package_name == "*" &&
-              (exp->symbol_name == "*" || exp->symbol_name == id->name)) {
-            follow_imports = true;
-          }
-        }
-        for (const lang::ModuleItem& item : items) {
-          if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-              follow_imports && imp != nullptr &&
-              (imp->symbol_name == "*" || imp->symbol_name == id->name)) {
-            if (auto pv = self(self, imp->package_name, depth + 1u, false); pv.has_value())
-              return pv;
-          } else if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
-                     exp != nullptr && exp->package_name != "*" &&
-                     (exp->symbol_name == "*" || exp->symbol_name == id->name)) {
-            if (auto pv = self(self, exp->package_name, depth + 1u, false); pv.has_value())
-              return pv;
-          }
-        }
-      }
-      return std::nullopt;
-    };
-    auto lookup_pkg = [&](const std::string& pname, bool allow_unexp) {
-      return lookup_pkg_with_imports(lookup_pkg_with_imports, pname, 0u, allow_unexp);
-    };
-    if (!id->package_scope.empty()) {
-      if (auto pv = lookup_pkg(id->package_scope, false); pv.has_value())
-        return *pv;
-    } else {
-      const std::string eff_pkg =
-          !current_pkg_ctx_.empty()
-              ? current_pkg_ctx_
-              : ((current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size())
-                     ? class_pkg_by_id_[current_class_.Index()]
-                     : std::string{});
-      if (auto pv = lookup_pkg(eff_pkg, true); pv.has_value())
-        return *pv;
-      if (current_class_.IsValid()) {
-        ClassId walk = current_class_;
-        for (uint32_t d = 0u; d < 32u && walk.IsValid(); ++d) {
-          if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
-            for (const lang::ImportDecl& imp : class_ast_by_id_[walk.Index()]->imports) {
-              if (imp.symbol_name != "*" && imp.symbol_name != id->name)
-                continue;
-              if (auto pv = lookup_pkg(imp.package_name, false); pv.has_value())
-                return *pv;
-            }
-          }
-          if (walk.Index() < class_pkg_by_id_.size() && !class_pkg_by_id_[walk.Index()].empty()) {
-            if (auto pv = lookup_pkg(class_pkg_by_id_[walk.Index()], false); pv.has_value())
-              return *pv;
-          }
-          if (walk.Index() >= design_.classes.size())
-            break;
-          walk = design_.classes[walk.Index()].base_class;
-        }
-      }
-      const bool allow_scope =
-          sidx < scopes_.size() && eff_pkg.empty() &&
-          (!current_class_.IsValid() ||
-           (current_class_.Index() < class_owner_inst_by_id_.size() &&
-            class_owner_inst_by_id_[current_class_.Index()] == scopes_[sidx].elab));
-      if (allow_scope) {
-        if (active_gen_ctx_ != nullptr) {
-          if (auto lv = find_logic(active_gen_ctx_->params); lv.has_value())
-            return *lv;
-        }
-        if (LookupScopeSignal(sidx, id->name).has_value() ||
-            LookupScopeArray(sidx, id->name).has_value() ||
-            scopes_[sidx].inout_aliases.contains(id->name)) {
-          return std::unexpected(
-              Error::Make(ErrorCode::kElaboration, "non-constant signal", e.loc));
-        }
-        if (scopes_[sidx].elab != nullptr) {
-          const auto& sb = scopes_[sidx].elab->Body();
-          if (auto lv = find_logic(sb.params); lv.has_value())
-            return *lv;
-          if (const auto eit = sb.enum_constants.find(id->name); eit != sb.enum_constants.end())
-            return eit->second;
-        }
-        if (scopes_[sidx].elab != nullptr && scopes_[sidx].elab->decl != nullptr) {
-          for (const lang::ModuleItem& item : scopes_[sidx].elab->decl->items) {
-            if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-                imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == id->name)) {
-              if (auto pv = lookup_pkg(imp->package_name, false); pv.has_value())
-                return *pv;
-            }
-          }
-        }
-      }
-      if (eff_pkg.empty()) {
-        if (auto uv = lookup_unit(); uv.has_value())
-          return *uv;
-        for (const lang::ImportDecl& imp : elab_.unit_imports) {
-          if (imp.symbol_name != "*" && imp.symbol_name != id->name)
-            continue;
-          if (auto pv = lookup_pkg(imp.package_name, false); pv.has_value())
-            return *pv;
-        }
-      }
-    }
-  }
-  if (const auto* u = std::get_if<lang::UnaryExpr>(&e.node);
-      u != nullptr && u->operand != nullptr) {
-    SVPP_ASSIGN_OR_RETURN(Logic4 lv, EvalStaticLogic(*u->operand, sidx, fb));
-    if (const auto uv = lv.Resize(64, lv.IsSigned()).ToU64(); uv.has_value()) {
-      const uint32_t out_w = std::max<uint32_t>(32u, std::min<uint32_t>(64u, lv.Width()));
-      if (u->op == lang::UnaryOp::kMinus) {
-        return Logic4::FromU64(out_w, 0ULL - *uv, true);
-      }
-      if (u->op == lang::UnaryOp::kPlus) {
-        return Logic4::FromU64(out_w, *uv, lv.IsSigned());
-      }
-    }
-  }
-  if (const auto* b = std::get_if<lang::BinaryExpr>(&e.node);
-      b != nullptr && b->lhs != nullptr && b->rhs != nullptr) {
-    SVPP_ASSIGN_OR_RETURN(Logic4 llv, EvalStaticLogic(*b->lhs, sidx, fb));
-    SVPP_ASSIGN_OR_RETURN(Logic4 rlv, EvalStaticLogic(*b->rhs, sidx, fb));
-    const auto lu = llv.Resize(64, llv.IsSigned()).ToU64();
-    const auto ru = rlv.Resize(64, rlv.IsSigned()).ToU64();
-    if (lu.has_value() && ru.has_value()) {
-      const uint32_t out_w =
-          std::max<uint32_t>(32u, std::min<uint32_t>(64u, std::max(llv.Width(), rlv.Width())));
-      const auto l = static_cast<int64_t>(*lu);
-      const auto r = static_cast<int64_t>(*ru);
-      if (b->op == lang::BinaryOp::kAdd) {
-        return Logic4::FromU64(out_w, *lu + *ru, true);
-      }
-      if (b->op == lang::BinaryOp::kSub) {
-        return Logic4::FromU64(out_w, *lu - *ru, true);
-      }
-      if (b->op == lang::BinaryOp::kMul) {
-        return Logic4::FromU64(out_w, *lu * *ru, true);
-      }
-      if (b->op == lang::BinaryOp::kDiv && r != 0) {
-        const uint64_t q = (l == std::numeric_limits<int64_t>::min() && r == -1)
-                               ? static_cast<uint64_t>(l)
-                               : static_cast<uint64_t>(l / r);
-        return Logic4::FromU64(out_w, q, true);
-      }
-    }
-  }
-  return EvalStaticLogicRealIp(e, sidx, fb);
-}
-
-Result<int64_t> Lowerer::EvalStaticI64(const lang::Expr& e, size_t sidx,
-                                       const LocalFrameBuilder* fb) const {
-  SVPP_ASSIGN_OR_RETURN(Logic4 lv, EvalStaticLogic(e, sidx, fb));
-  const auto u = lv.Resize(64, lv.IsSigned()).ToU64();
-  if (!u.has_value()) {
-    return std::unexpected(Error::Make(ErrorCode::kElaboration, "constant has X/Z", e.loc));
-  }
-  return static_cast<int64_t>(*u);
 }
 
 }  // namespace svpp::frontend::detail

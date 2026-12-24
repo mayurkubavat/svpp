@@ -461,6 +461,25 @@ bool GateSwitchEngine::PutNetDelay(SignalId sig, const ir::DelayTuple& delays, d
 // =============================================================================
 
 void Kernel::Impl::InitGateSwitch(const ir::SimDesign& design) {
+  array_bridge_by_elem_.clear();
+  array_bridge_by_proxy_sig_.clear();
+  array_bridge_local_drive_.clear();
+  if (!design.gate_switch.array_bridges.empty()) {
+    array_bridge_by_elem_.reserve(design.gate_switch.array_bridges.size());
+    array_bridge_by_proxy_sig_.reserve(design.gate_switch.array_bridges.size());
+    array_bridge_local_drive_.reserve(design.gate_switch.array_bridges.size());
+    for (size_t i = 0; i < design.gate_switch.array_bridges.size(); ++i) {
+      const ir::ArrayElemNetBridgeIR& b = design.gate_switch.array_bridges[i];
+      array_bridge_by_elem_.emplace(MakeArrayBridgeKey(b.array, b.linear_index), i);
+      if (b.proxy_signal.IsValid()) {
+        array_bridge_by_proxy_sig_.emplace(b.proxy_signal.raw, i);
+      }
+      const uint32_t w = (b.array.IsValid() && b.array.Index() < design.arrays.size())
+                             ? design.arrays[b.array.Index()].elem_width
+                             : 1u;
+      array_bridge_local_drive_.push_back(Logic4::AllZ(w, false));
+    }
+  }
   bool has_trireg = false;
   for (const ir::SimNet& n : design.nets) {
     if (n.kind == NetKind::kTrireg) {
@@ -487,6 +506,15 @@ GateSwitchEngine& Kernel::Impl::EnsureGateSwitchEngine(const ir::SimDesign& desi
           in_gate_switch_commit_ = true;
           CommitSignalWrite(design, owner_kernel_->state_, sig, val, drv);
           in_gate_switch_commit_ = prev;
+          if (const auto bit = array_bridge_by_proxy_sig_.find(sig.raw);
+              bit != array_bridge_by_proxy_sig_.end() &&
+              bit->second < design.gate_switch.array_bridges.size()) {
+            const ir::ArrayElemNetBridgeIR& b = design.gate_switch.array_bridges[bit->second];
+            const bool prev_arr = in_array_bridge_commit_;
+            in_array_bridge_commit_ = true;
+            CommitArrayWrite(owner_kernel_->state_, b.array, b.linear_index, val, std::nullopt, 0u);
+            in_array_bridge_commit_ = prev_arr;
+          }
         },
         [this](uint64_t target_time) { (void)time_wheel[target_time]; });
   }
@@ -494,8 +522,51 @@ GateSwitchEngine& Kernel::Impl::EnsureGateSwitchEngine(const ir::SimDesign& desi
 }
 
 void Kernel::Impl::InitGateSwitchAtZero(StateBuffer& state) {
-  if (gate_switch != nullptr) {
-    gate_switch->InitializeAtZero(state);
+  if (gate_switch == nullptr) {
+    return;
+  }
+  const ir::SimDesign& design = owner_kernel_->design_;
+  for (size_t i = 0; i < design.gate_switch.array_bridges.size(); ++i) {
+    const ir::ArrayElemNetBridgeIR& b = design.gate_switch.array_bridges[i];
+    if (!b.proxy_net.IsValid() || b.proxy_net.Index() >= design.nets.size()) {
+      continue;
+    }
+    const NetKind nk = design.nets[b.proxy_net.Index()].kind;
+    if (nk == NetKind::kTri0 || nk == NetKind::kTri1 || nk == NetKind::kSupply0 ||
+        nk == NetKind::kSupply1 || nk == NetKind::kTrireg) {
+      continue;
+    }
+    if (const auto cur = state.ReadArrayElem(b.array, b.linear_index); cur.has_value()) {
+      bool any_non_z = false;
+      for (uint32_t bit = 0; bit < cur->Width(); ++bit) {
+        if (cur->Bit(bit) != Bit4::kZ) {
+          any_non_z = true;
+          break;
+        }
+      }
+      if (any_non_z) {
+        if (i < array_bridge_local_drive_.size()) {
+          array_bridge_local_drive_[i] =
+              ResizeForAssign(*cur, array_bridge_local_drive_[i].Width(), false);
+          gate_switch->OnNetDriverWrite(state, b.proxy_net, b.array_driver,
+                                        array_bridge_local_drive_[i], ProcessId::Invalid(), 0u);
+        } else {
+          gate_switch->OnNetDriverWrite(state, b.proxy_net, b.array_driver, *cur,
+                                        ProcessId::Invalid(), 0u);
+        }
+      }
+    }
+  }
+  gate_switch->InitializeAtZero(state);
+  for (const ir::ArrayElemNetBridgeIR& b : design.gate_switch.array_bridges) {
+    const auto resolved = state.ReadEffective(b.proxy_signal);
+    const auto cur = state.ReadArrayElem(b.array, b.linear_index);
+    if (resolved.has_value() && cur.has_value() && *resolved != *cur) {
+      const bool prev_arr = in_array_bridge_commit_;
+      in_array_bridge_commit_ = true;
+      CommitArrayWrite(state, b.array, b.linear_index, *resolved, std::nullopt, 0u);
+      in_array_bridge_commit_ = prev_arr;
+    }
   }
 }
 

@@ -800,7 +800,8 @@ svpp_apply_test_cxx(svpp_packed_slice_clip_test)
 gtest_discover_tests(svpp_packed_slice_clip_test)
 
 # UVM/TB lowering regressions: pkg/class localparams, multi-dim class foreach, gen XMR, inout struct, cov order, CRV queue inside
-add_executable(svpp_uvm_tb_lowering_test svpp_uvm_tb_lowering_test.cpp)
+add_executable(svpp_uvm_tb_lowering_test svpp_uvm_tb_lowering_test.cpp
+                                         svpp_uvm_tb_lowering_ext_test.cpp)
 target_link_libraries(svpp_uvm_tb_lowering_test PRIVATE
   svpp::frontend svpp::sim GTest::gtest_main)
 if(SVPP_HAS_CRAVE)

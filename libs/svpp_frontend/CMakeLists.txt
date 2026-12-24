@@ -10,6 +10,7 @@ add_library(
   src/lower_xmr_ports.cpp
   src/lower_xmr_hier.cpp
   src/lower_array.cpp
+  src/lower_array_foreach.cpp
   src/lower_system_queries.cpp
   src/lower_clocking_bind.cpp
   src/lower_clocking_expr.cpp
@@ -60,6 +61,7 @@ add_library(
   src/normalize_sva_checker.cpp
   src/normalize_sva_checker_rand.cpp
   src/lower_real_ip.cpp
+  src/lower_real_ip_eval.cpp
   src/lower_conformance.cpp
   src/lower_conformance_checks.cpp
   src/lower_array_query.cpp

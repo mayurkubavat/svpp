@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "lower_internal.hpp"
+#include "lower_port_conn_util.hpp"
 #include "svpp/ir/partition.hpp"
 #include "timescale_unit.hpp"
 
@@ -391,22 +392,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   // Resolve `inout` port bindings against parent scope BEFORE creating local signals.
   std::unordered_map<std::string, const lang::Expr*> port_conn_map;
   if (inst.inst_ast != nullptr && parent_ctx_idx.has_value()) {
-    const lang::ModuleInstDecl& iast = *inst.inst_ast;
-    for (size_t i = 0; i < iast.port_conns.size(); ++i) {
-      const lang::NamedConn& nc = iast.port_conns[i];
-      if (nc.is_wildcard) {
-        // `.*`: connect every unconnected port to same-named signal in parent.
-        for (const lang::ElaboratedSignal& p : inst.Ports()) {
-          if (!port_conn_map.contains(p.name)) {
-            port_conn_map.emplace(p.name, nullptr);  // nullptr sentinel = same-named parent sig.
-          }
-        }
-      } else if (!nc.port_name.empty()) {
-        port_conn_map.insert_or_assign(nc.port_name, nc.expr.get());
-      } else if (i < inst.Ports().size()) {
-        port_conn_map.insert_or_assign(inst.Ports()[i].name, nc.expr.get());
-      }
-    }
+    port_conn_map = BuildPortConnMap(*inst.inst_ast, inst.Ports());
   }
 
   // Generated signal names already include their enclosing scope. A second

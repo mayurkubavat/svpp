@@ -6,6 +6,9 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <charconv>
+#include <cstdlib>
+#include <unordered_set>
 
 #include "lower_internal.hpp"
 
@@ -74,7 +77,8 @@ std::string Lowerer::ResolveClassSpecMangledName(std::string_view base_name,
           const bool looks_type = (pdecl != nullptr && pdecl->is_type_param) ||
                                   design_.class_by_name.contains(id->name);
           if (!looks_type) {
-            if (auto iv = EvalStaticI64(*arg.expr_val, sidx.value_or(0)); iv.has_value()) {
+            if (auto iv = EvalStaticI64(*arg.expr_val, sidx.value_or(scopes_.size()));
+                iv.has_value()) {
               sa.value_val = Logic4::FromI64(32, *iv, true);
               handled = true;
             }
@@ -88,7 +92,8 @@ std::string Lowerer::ResolveClassSpecMangledName(std::string_view base_name,
             sa.type_val = ResolveAstTypeQuick(ndt, sidx);
           }
         }
-      } else if (auto iv = EvalStaticI64(*arg.expr_val, sidx.value_or(0)); iv.has_value()) {
+      } else if (auto iv = EvalStaticI64(*arg.expr_val, sidx.value_or(scopes_.size()));
+                 iv.has_value()) {
         sa.value_val = Logic4::FromI64(32, *iv, true);
       }
     }
@@ -155,7 +160,8 @@ std::string Lowerer::ResolveClassSpecMangledName(std::string_view base_name,
                  id2 != nullptr && local_penv.str_params.contains(id2->name)) {
         sa.is_string = true;
         sa.string_val = local_penv.str_params.at(id2->name);
-      } else if (auto cv = EvalStaticLogic(*p.default_value, sidx.value_or(0)); cv.has_value()) {
+      } else if (auto cv = EvalStaticLogic(*p.default_value, sidx.value_or(scopes_.size()));
+                 cv.has_value()) {
         sa.value_val = *cv;
       }
     }
@@ -186,8 +192,13 @@ std::string Lowerer::ResolveClassSpecMangledName(std::string_view base_name,
 
 void Lowerer::ApplyClassSpecOverrides(ClassId cid, const lang::ClassDecl& cls,
                                       const lang::ClassSpecialization& spec) {
+  const ClassId saved = current_class_;
+  current_class_ = cid;
+  const ScopedPkgCtx pkg_guard(current_pkg_ctx_, (cid.Index() < class_pkg_by_id_.size())
+                                                     ? class_pkg_by_id_[cid.Index()]
+                                                     : std::string{});
   ClassParamEnv& penv = class_param_envs_[cid.Index()];
-  std::vector<bool> overridden(cls.params.size(), false);
+  std::vector<const lang::ClassSpecArg*> override_by_param(cls.params.size(), nullptr);
   for (size_t ai = 0; ai < spec.args.size(); ++ai) {
     const lang::ClassSpecArg& a = spec.args[ai];
     size_t target_idx = cls.params.size();
@@ -201,34 +212,31 @@ void Lowerer::ApplyClassSpecOverrides(ClassId cid, const lang::ClassDecl& cls,
     } else if (ai < cls.params.size()) {
       target_idx = ai;
     }
-    if (target_idx >= cls.params.size()) {
-      continue;
-    }
-    overridden[target_idx] = true;
-    const lang::ParamDecl& target_param = cls.params[target_idx];
-    if (target_param.is_type_param || a.is_type) {
-      lang::ResolvedType tv = a.type_val;
-      if (!tv.type_name.empty()) {
-        if (const auto cit = design_.class_by_name.find(tv.type_name);
-            cit != design_.class_by_name.end() && cit->second.Index() < design_.classes.size()) {
-          tv.type_name = design_.classes[cit->second.Index()].name;
-        }
-      }
-      penv.type_params.insert_or_assign(target_param.name, std::move(tv));
-    } else if (a.is_string) {
-      penv.str_params.insert_or_assign(target_param.name, a.string_val);
-    } else {
-      penv.val_params.insert_or_assign(target_param.name, a.value_val);
+    if (target_idx < cls.params.size()) {
+      override_by_param[target_idx] = &a;
     }
   }
-  // Re-resolve any omitted defaulted parameters (e.g. `type RSP = REQ`, `int B = A`).
-  const ClassId saved = current_class_;
-  current_class_ = cid;
+  // Apply overrides and defaulted parameters in declaration order so dependent widths
+  // (e.g. `class C #(int W = 8, logic [W-1:0] MASK = 0)`) coerce against the final `W`.
   for (size_t i = 0; i < cls.params.size(); ++i) {
-    if (overridden[i]) {
+    const lang::ParamDecl& p = cls.params[i];
+    if (const lang::ClassSpecArg* a = override_by_param[i]; a != nullptr) {
+      if (p.is_type_param || a->is_type) {
+        lang::ResolvedType tv = a->type_val;
+        if (!tv.type_name.empty()) {
+          if (const auto cit = design_.class_by_name.find(tv.type_name);
+              cit != design_.class_by_name.end() && cit->second.Index() < design_.classes.size()) {
+            tv.type_name = design_.classes[cit->second.Index()].name;
+          }
+        }
+        penv.type_params.insert_or_assign(p.name, std::move(tv));
+      } else if (a->is_string) {
+        penv.str_params.insert_or_assign(p.name, a->string_val);
+      } else {
+        penv.val_params.insert_or_assign(p.name, CoerceClassParamLogic(p.type, a->value_val));
+      }
       continue;
     }
-    const lang::ParamDecl& p = cls.params[i];
     if (p.is_type_param) {
       penv.type_params.insert_or_assign(p.name, ResolveAstTypeQuick(p.type, std::nullopt));
     } else if (p.default_value != nullptr) {
@@ -248,8 +256,8 @@ void Lowerer::ApplyClassSpecOverrides(ClassId cid, const lang::ClassDecl& cls,
         } else {
           penv.str_params.insert_or_assign(p.name, sl->value);
         }
-      } else if (auto cv = EvalStaticLogic(*p.default_value, 0); cv.has_value()) {
-        penv.val_params.insert_or_assign(p.name, *cv);
+      } else if (auto cv = EvalStaticLogic(*p.default_value, scopes_.size()); cv.has_value()) {
+        penv.val_params.insert_or_assign(p.name, CoerceClassParamLogic(p.type, *cv));
       }
     }
   }
@@ -259,6 +267,10 @@ void Lowerer::ApplyClassSpecOverrides(ClassId cid, const lang::ClassDecl& cls,
 void Lowerer::PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::ClassDecl& cls) {
   const ClassId saved = current_class_;
   current_class_ = cid;
+  const ScopedPkgCtx pkg_guard(current_pkg_ctx_, (cid.Index() < class_pkg_by_id_.size())
+                                                     ? class_pkg_by_id_[cid.Index()]
+                                                     : std::string{});
+  const size_t eval_sidx = scopes_.size();
   auto register_enum_members = [&](const lang::DataType& dt) {
     if (dt.kind != lang::BaseTypeKind::kEnum) {
       return;
@@ -275,7 +287,7 @@ void Lowerer::PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::Class
     }
     for (const lang::EnumMemberDecl& em : dt.enum_members) {
       if (em.value != nullptr) {
-        if (auto cv = EvalStaticLogic(*em.value, 0); cv.has_value()) {
+        if (auto cv = EvalStaticLogic(*em.value, eval_sidx); cv.has_value()) {
           if (auto u = cv->Resize(64, cv->IsSigned()).ToU64(); u.has_value()) {
             next_v = static_cast<int64_t>(*u);
           }
@@ -286,12 +298,237 @@ void Lowerer::PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::Class
       ++next_v;
     }
   };
+  auto eval_array_local_param = [&](const lang::ParamDecl& lp) {
+    const lang::RangeDim& dim = lp.unpacked_dims[0];
+    int64_t left = 0;
+    int64_t right = -1;
+    if (dim.kind == lang::RangeDim::Kind::kSize && dim.msb != nullptr) {
+      auto sz = EvalStaticI64(*dim.msb, eval_sidx);
+      if (!sz.has_value() || *sz <= 0 || *sz > 4096) {
+        return;
+      }
+      left = 0;
+      right = *sz - 1;
+    } else if (dim.kind == lang::RangeDim::Kind::kRange && dim.msb != nullptr &&
+               dim.lsb != nullptr) {
+      auto hi = EvalStaticI64(*dim.msb, eval_sidx);
+      auto lo = EvalStaticI64(*dim.lsb, eval_sidx);
+      if (!hi.has_value() || !lo.has_value()) {
+        return;
+      }
+      const uint64_t dist = (*hi >= *lo)
+                                ? (static_cast<uint64_t>(*hi) - static_cast<uint64_t>(*lo))
+                                : (static_cast<uint64_t>(*lo) - static_cast<uint64_t>(*hi));
+      if (dist >= 4096u) {
+        return;
+      }
+      left = *hi;
+      right = *lo;
+    } else {
+      return;
+    }
+    const uint64_t span = (right >= left)
+                              ? (static_cast<uint64_t>(right) - static_cast<uint64_t>(left))
+                              : (static_cast<uint64_t>(left) - static_cast<uint64_t>(right));
+    const auto count = static_cast<size_t>(span + 1u);
+    const lang::ResolvedType ert = ResolveAstTypeQuick(lp.type, std::nullopt);
+    const bool is_str = (ert.kind == lang::BaseTypeKind::kString);
+    const uint32_t elem_w = (ert.width > 0u) ? ert.width : 32u;
+    auto eval_elem = [&](const lang::Expr& ex) -> std::optional<lang::ConstValue> {
+      if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&ex.node); sl != nullptr) {
+        if (is_str) {
+          return lang::ConstValue(sl->value);
+        }
+        return lang::ConstValue(PackStringLiteralToLogic4(sl->value, elem_w, ert.is_signed));
+      }
+      if (is_str) {
+        return std::nullopt;
+      }
+      if (auto cv = EvalStaticLogic(ex, eval_sidx); cv.has_value()) {
+        Logic4 elem = cv->Resize(elem_w, cv->IsSigned());
+        if (elem.IsSigned() != ert.is_signed) {
+          elem = elem.Resize(elem_w, ert.is_signed);
+        }
+        if (!ert.four_state) {
+          elem = elem.ToTwoState();
+        }
+        return lang::ConstValue(std::move(elem));
+      }
+      return std::nullopt;
+    };
+    const lang::ConstValue def_val =
+        is_str ? lang::ConstValue(std::string{}) : lang::ConstValue(DefaultInitForType(ert));
+    std::vector<lang::ConstValue> elems(count, def_val);
+    bool ok = true;
+    if (const auto* pat = std::get_if<lang::AssignPatternExpr>(&lp.default_value->node);
+        pat != nullptr) {
+      const bool keyed = !pat->items.empty() && pat->items[0].key.has_value();
+      if (keyed) {
+        for (const lang::PatternItem& item : pat->items) {
+          if (item.key.has_value() && *item.key == "default" && item.value != nullptr) {
+            if (auto dv = eval_elem(*item.value); dv.has_value()) {
+              std::ranges::fill(elems, *dv);
+            } else {
+              ok = false;
+            }
+          }
+        }
+        const bool asc = left <= right;
+        for (const lang::PatternItem& item : pat->items) {
+          if (!item.key.has_value() || *item.key == "default" || item.value == nullptr) {
+            continue;
+          }
+          int64_t key = 0;
+          const char* end = item.key->data() + item.key->size();
+          const auto parsed = std::from_chars(item.key->data(), end, key);
+          bool resolved_key = (parsed.ec == std::errc{} && parsed.ptr == end);
+          if (!resolved_key && item.key_expr != nullptr) {
+            if (auto kv = EvalStaticI64(*item.key_expr, eval_sidx); kv.has_value()) {
+              key = *kv;
+              resolved_key = true;
+            }
+          }
+          if (!resolved_key) {
+            continue;
+          }
+          if (asc ? (key < left || key > right) : (key > left || key < right)) {
+            continue;
+          }
+          const auto slot = static_cast<size_t>(asc ? (key - left) : (left - key));
+          if (auto ev = eval_elem(*item.value); ev.has_value() && slot < elems.size()) {
+            elems[slot] = std::move(*ev);
+          } else {
+            ok = false;
+          }
+        }
+      } else {
+        size_t pos = 0u;
+        for (const lang::PatternItem& item : pat->items) {
+          if (item.value == nullptr) {
+            continue;
+          }
+          if (const auto* rep = std::get_if<lang::ReplicateExpr>(&item.value->node);
+              item.is_replication && rep != nullptr && rep->count != nullptr) {
+            auto rcnt = EvalStaticI64(*rep->count, eval_sidx);
+            if (!rcnt.has_value() || *rcnt < 0) {
+              ok = false;
+              break;
+            }
+            for (int64_t r = 0; r < *rcnt && pos < count; ++r) {
+              for (const lang::ExprPtr& re : rep->elements) {
+                if (re == nullptr || pos >= count) {
+                  break;
+                }
+                if (auto ev = eval_elem(*re); ev.has_value()) {
+                  elems[pos++] = std::move(*ev);
+                } else {
+                  ok = false;
+                }
+              }
+            }
+          } else if (pos < count) {
+            if (auto ev = eval_elem(*item.value); ev.has_value()) {
+              elems[pos++] = std::move(*ev);
+            } else {
+              ok = false;
+            }
+          }
+        }
+        if (pos == 0u && !pat->items.empty()) {
+          ok = false;
+        }
+      }
+    } else if (const auto* cat = std::get_if<lang::ConcatExpr>(&lp.default_value->node);
+               cat != nullptr) {
+      size_t pos = 0u;
+      for (const lang::ExprPtr& ce : cat->elements) {
+        if (ce == nullptr || pos >= count) {
+          break;
+        }
+        if (auto ev = eval_elem(*ce); ev.has_value()) {
+          elems[pos++] = std::move(*ev);
+        } else {
+          ok = false;
+        }
+      }
+    } else {
+      ok = false;
+    }
+    if (ok) {
+      class_param_envs_[cid.Index()].array_params.insert_or_assign(
+          lp.name, ClassConstArrayParam{.elems = std::move(elems),
+                                        .left = left,
+                                        .right = right,
+                                        .is_four_state = ert.four_state,
+                                        .elem_type = ert});
+    }
+  };
   const bool is_concrete = cls.params.empty() || design_.classes[cid.Index()].name != cls.name;
+  auto instantiate_expr_specs = [&](auto&& self, const lang::Expr* ex) -> void {
+    if (!is_concrete || ex == nullptr) {
+      return;
+    }
+    std::visit(
+        [&](const auto& node) {
+          using T = std::decay_t<decltype(node)>;
+          if constexpr (std::is_same_v<T, lang::IdentExpr>) {
+            for (const lang::ScopeSegment& seg : node.scope_chain) {
+              if (!seg.param_args.empty()) {
+                InstantiateNestedClassSpec(seg.name, seg.param_args);
+              }
+            }
+          } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
+            self(self, node.lhs.get());
+            self(self, node.rhs.get());
+          } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
+            self(self, node.operand.get());
+          } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
+            self(self, node.cond.get());
+            self(self, node.then_expr.get());
+            self(self, node.else_expr.get());
+          } else if constexpr (std::is_same_v<T, lang::CastExpr>) {
+            self(self, node.operand.get());
+            self(self, node.width_expr.get());
+          } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
+            self(self, node.base.get());
+            self(self, node.index.get());
+          } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
+            self(self, node.base.get());
+            self(self, node.lhs.get());
+            self(self, node.rhs.get());
+          } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
+            self(self, node.callee.get());
+            for (const auto& a : node.args) {
+              self(self, a.get());
+            }
+          } else if constexpr (std::is_same_v<T, lang::AssignPatternExpr>) {
+            for (const auto& item : node.items) {
+              self(self, item.key_expr.get());
+              self(self, item.value.get());
+            }
+          } else if constexpr (std::is_same_v<T, lang::ConcatExpr> ||
+                               std::is_same_v<T, lang::ReplicateExpr>) {
+            for (const auto& el : node.elements) {
+              self(self, el.get());
+            }
+          }
+        },
+        ex->node);
+  };
   auto eval_local_params = [&]() {
     for (const lang::ParamDecl& lp : cls.local_params) {
+      if (lp.default_value != nullptr) {
+        instantiate_expr_specs(instantiate_expr_specs, lp.default_value.get());
+      }
+      for (const lang::RangeDim& ud : lp.unpacked_dims) {
+        instantiate_expr_specs(instantiate_expr_specs, ud.msb.get());
+        instantiate_expr_specs(instantiate_expr_specs, ud.lsb.get());
+      }
       if (lp.is_type_param) {
         class_param_envs_[cid.Index()].type_params.insert_or_assign(
             lp.name, ResolveAstTypeQuick(lp.type, std::nullopt));
+      } else if (!lp.unpacked_dims.empty() && lp.default_value != nullptr) {
+        eval_array_local_param(lp);
       } else if (lp.default_value != nullptr) {
         if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&lp.default_value->node);
             sl != nullptr) {
@@ -310,8 +547,9 @@ void Lowerer::PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::Class
           } else {
             class_param_envs_[cid.Index()].str_params.insert_or_assign(lp.name, sl->value);
           }
-        } else if (auto cv = EvalStaticLogic(*lp.default_value, 0); cv.has_value()) {
-          class_param_envs_[cid.Index()].val_params.insert_or_assign(lp.name, *cv);
+        } else if (auto cv = EvalStaticLogic(*lp.default_value, eval_sidx); cv.has_value()) {
+          class_param_envs_[cid.Index()].val_params.insert_or_assign(
+              lp.name, CoerceClassParamLogic(lp.type, *cv));
         }
       }
     }
@@ -342,50 +580,27 @@ void Lowerer::PopulateClassLocalParamsAndTypedefs(ClassId cid, const lang::Class
     }
     register_enum_members(f.type);
   }
-  if (is_concrete && !cls.base_param_args.empty()) {
-    InstantiateNestedClassSpec(cls.base_name, cls.base_param_args);
+  auto instantiate_base_ref = [&](std::string_view raw_base,
+                                  const lang::CompactVector<lang::ClassParamArg>& explicit_args) {
+    if (!is_concrete || raw_base.empty()) {
+      return;
+    }
+    const ResolvedBaseTypedef resolved = ResolveTypedefChainForBase(cid, raw_base, std::nullopt);
+    if (!explicit_args.empty()) {
+      InstantiateNestedClassSpec(resolved.base_name, explicit_args);
+    } else if (resolved.param_args != nullptr && !resolved.param_args->empty()) {
+      const ScopedPkgCtx td_pkg_guard(current_pkg_ctx_, resolved.def_pkg);
+      InstantiateNestedClassSpec(resolved.base_name, *resolved.param_args);
+    }
+  };
+  instantiate_base_ref(cls.base_name, cls.base_param_args);
+  for (const lang::ClassBaseRef& extra : cls.extra_bases) {
+    instantiate_base_ref(extra.name, extra.param_args);
+  }
+  for (const lang::ClassBaseRef& iface : cls.implements_list) {
+    instantiate_base_ref(iface.name, iface.param_args);
   }
   current_class_ = saved;
-}
-
-ClassId Lowerer::ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) const {
-  if (cls.base_name.empty()) {
-    return ClassId::Invalid();
-  }
-  // IEEE 1800-2023 §8.25: Base class may be a class type parameter (`extends BASE`)
-  // or a class-local typedef (e.g. `uvm_reg_sequence #(type BASE = uvm_sequence #(uvm_reg_item))`).
-  std::string resolved_base = cls.base_name;
-  if (cid.IsValid() && cid.Index() < class_param_envs_.size()) {
-    const ClassParamEnv& penv = class_param_envs_[cid.Index()];
-    if (const auto tit = penv.type_params.find(cls.base_name); tit != penv.type_params.end()) {
-      if (!tit->second.type_name.empty()) {
-        resolved_base = tit->second.type_name;
-      }
-    } else if (const auto tdit = penv.typedefs.find(cls.base_name); tdit != penv.typedefs.end()) {
-      if (!tdit->second.type_name.empty()) {
-        resolved_base = tdit->second.type_name;
-      }
-    }
-  }
-  if (!cls.base_param_args.empty()) {
-    const std::string mangled =
-        ResolveClassSpecMangledName(resolved_base, cls.base_param_args, std::nullopt);
-    if (const auto bit = design_.class_by_name.find(mangled); bit != design_.class_by_name.end()) {
-      return bit->second;
-    }
-  }
-  if (const auto bit = LookupClassByName(resolved_base, std::nullopt); bit.has_value()) {
-    return *bit;
-  }
-  // If `resolved_base` is a parameterized mangled name (`uvm_sequence#(...)`) not instantiated
-  // verbatim, fall back to its template class (`uvm_sequence`) so inheritance stays intact.
-  if (const size_t hash_pos = resolved_base.find("#("); hash_pos != std::string::npos) {
-    const std::string tmpl = resolved_base.substr(0, hash_pos);
-    if (const auto bit = design_.class_by_name.find(tmpl); bit != design_.class_by_name.end()) {
-      return bit->second;
-    }
-  }
-  return ClassId::Invalid();
 }
 
 void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl& f) {

@@ -439,6 +439,15 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
       max_dims = (assoc->elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
     }
   }
+  if (!max_dims.has_value()) {
+    if (const auto* id = std::get_if<lang::IdentExpr>(&node.array_expr->node); id != nullptr) {
+      int64_t left = 0;
+      int64_t right = 0;
+      if (TryResolveConstArrayForeachBounds(*id, sidx, fb, pkg_ctx, left, right)) {
+        max_dims = 1u;
+      }
+    }
+  }
 
   if (max_dims.has_value()) {
     if (*max_dims == 0u) {

@@ -322,6 +322,31 @@ void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t li
     WarnTwoStateXLoss(owner_kernel_->design_, owner_kernel_->design_.arrays[arr.Index()].full_path,
                       std::nullopt, arr, val, owner_kernel_->now_);
   }
+  if (gate_switch != nullptr && !in_array_bridge_commit_ && owner_kernel_ != nullptr) {
+    if (const auto bit = array_bridge_by_elem_.find(MakeArrayBridgeKey(arr, linear_idx));
+        bit != array_bridge_by_elem_.end() &&
+        bit->second < owner_kernel_->design_.gate_switch.array_bridges.size()) {
+      const size_t bidx = bit->second;
+      const ir::ArrayElemNetBridgeIR& b = owner_kernel_->design_.gate_switch.array_bridges[bidx];
+      Logic4& local_drv = array_bridge_local_drive_[bidx];
+      if (slice_lsb.has_value()) {
+        local_drv = ApplySliceWrite(local_drv, val, *slice_lsb, slice_width);
+      } else {
+        local_drv = ResizeForAssign(val, local_drv.Width(), false);
+      }
+      OnGateSwitchNetDriverWrite(state, b.proxy_net, b.array_driver, local_drv,
+                                 ProcessId::Invalid(), owner_kernel_->now_);
+      const auto resolved = state.ReadEffective(b.proxy_signal);
+      const auto cur = state.ReadArrayElem(arr, linear_idx);
+      if (resolved.has_value() && cur.has_value() && *resolved != *cur) {
+        const bool prev_arr = in_array_bridge_commit_;
+        in_array_bridge_commit_ = true;
+        CommitArrayWrite(state, arr, linear_idx, *resolved, std::nullopt, 0u);
+        in_array_bridge_commit_ = prev_arr;
+      }
+      return;
+    }
+  }
   const auto old_val = state.ReadArrayElem(arr, linear_idx);
   if (!old_val.has_value()) {
     return;

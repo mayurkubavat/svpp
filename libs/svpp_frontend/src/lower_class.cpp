@@ -127,31 +127,77 @@ void Lowerer::RegisterAllClassDefinitions() {
   }
   DiscoverInstanceClassSpecs();
 
-  // 1c. Populate class-local parameters and class-body typedefs (e.g. `type_id`).
-  //     Run two passes so cross-class typedef chains (`typedef ref_c#(T, D) ref_t;
-  //     typedef ref_t::step_res_t step_res_t;`) resolve regardless of class ordering.
-  for (int pass = 0; pass < 2; ++pass) {
+  // 1c. Populate class-local parameters and class-body typedefs (e.g. `type_id`) to a fixpoint
+  //     (up to 4 passes) so multi-hop cross-class localparam/typedef dependencies resolve in any
+  //     declaration order.
+  auto class_env_fingerprint = [&]() -> std::pair<size_t, size_t> {
+    size_t total_entries = design_.classes.size();
+    size_t hash = design_.classes.size();
+    for (const ClassParamEnv& env : class_param_envs_) {
+      total_entries += env.val_params.size() + env.str_params.size() + env.array_params.size() +
+                       env.typedefs.size();
+      hash = hash * 1315423911u + env.val_params.size() + env.str_params.size() +
+             env.array_params.size() + env.typedefs.size();
+      for (const auto& [k, v] : env.val_params) {
+        (void)k;
+        hash ^= (static_cast<size_t>(v.Width()) * 2654435761u) ^
+                v.Resize(64, v.IsSigned()).ToU64().value_or(0u);
+      }
+      for (const auto& [k, rt] : env.typedefs) {
+        (void)k;
+        hash ^= (static_cast<size_t>(rt.width) * 2246822519u) ^ static_cast<size_t>(rt.kind);
+      }
+    }
+    return {total_entries, hash};
+  };
+  for (int pass = 0; pass < 4; ++pass) {
+    const auto before = class_env_fingerprint();
     for (size_t i = 0; i < design_.classes.size(); ++i) {
       PopulateClassLocalParamsAndTypedefs(design_.classes[i].id, *class_ast_by_id_[i]);
+    }
+    if (class_env_fingerprint() == before) {
+      break;
     }
   }
 
   // 2. Link base classes (including parameterized base classes) & flatten inherited fields.
-  for (size_t i = 0; i < design_.classes.size(); ++i) {
-    const lang::ClassDecl* cls = class_ast_by_id_[i];
-    current_class_ = design_.classes[i].id;
-    design_.classes[i].base_class = ResolveBaseClassId(design_.classes[i].id, *cls);
-    for (const lang::ClassBaseRef& extra : cls->extra_bases) {
-      if (const ClassId eid = ResolveClassBaseRef(extra, std::nullopt); eid.IsValid()) {
-        design_.classes[i].implemented_interfaces.push_back(eid);
+  auto link_base_classes = [&](size_t start_idx) {
+    for (size_t i = start_idx; i < design_.classes.size(); ++i) {
+      const lang::ClassDecl* cls = class_ast_by_id_[i];
+      current_class_ = design_.classes[i].id;
+      const ScopedPkgCtx pkg_guard(
+          current_pkg_ctx_, (i < class_pkg_by_id_.size()) ? class_pkg_by_id_[i] : std::string{});
+      const ClassId base_id = ResolveBaseClassId(design_.classes[i].id, *cls);
+      design_.classes[i].base_class = base_id;
+      for (const lang::ClassBaseRef& extra : cls->extra_bases) {
+        if (const ClassId eid = ResolveClassBaseRef(extra, std::nullopt); eid.IsValid()) {
+          design_.classes[i].implemented_interfaces.push_back(eid);
+        }
       }
-    }
-    for (const lang::ClassBaseRef& iface : cls->implements_list) {
-      if (const ClassId iid = ResolveClassBaseRef(iface, std::nullopt); iid.IsValid()) {
-        design_.classes[i].implemented_interfaces.push_back(iid);
+      for (const lang::ClassBaseRef& iface : cls->implements_list) {
+        if (const ClassId iid = ResolveClassBaseRef(iface, std::nullopt); iid.IsValid()) {
+          design_.classes[i].implemented_interfaces.push_back(iid);
+        }
       }
+      current_class_ = ClassId::Invalid();
     }
-    current_class_ = ClassId::Invalid();
+  };
+  link_base_classes(0u);
+  // 2b. Re-run class localparam/typedef fixpoint now that `base_class` links are established so
+  //     inherited localparams (`Derived::BASE_PARAM` or `localparam Y = BASE_PARAM + 1`) resolve
+  //     before static fields and instance field flattening.
+  for (int pass = 0; pass < 4; ++pass) {
+    const auto before = class_env_fingerprint();
+    const size_t prev_classes = design_.classes.size();
+    for (size_t i = 0; i < design_.classes.size(); ++i) {
+      PopulateClassLocalParamsAndTypedefs(design_.classes[i].id, *class_ast_by_id_[i]);
+    }
+    if (design_.classes.size() > prev_classes) {
+      link_base_classes(prev_classes);
+    }
+    if (class_env_fingerprint() == before) {
+      break;
+    }
   }
   // 2a. Pre-register every class's own static fields first so base-class SignalIds are
   // order-independent regardless of class registration order (IEEE 1800-2023 §8.9 / §8.14).
@@ -466,9 +512,34 @@ Logic4 Lowerer::PackStringLiteralToLogic4(std::string_view text, uint32_t width,
   return out;
 }
 
+Logic4 Lowerer::CoerceClassParamLogic(const lang::DataType& dt, const Logic4& val) const {
+  if (dt.kind == lang::BaseTypeKind::kLogic && dt.packed_dims.empty() && !dt.is_signed &&
+      dt.type_name.empty()) {
+    return val;
+  }
+  const lang::ResolvedType prt = ResolveAstTypeQuick(dt, std::nullopt);
+  if (prt.width == 0u || prt.kind == lang::BaseTypeKind::kString ||
+      prt.kind == lang::BaseTypeKind::kReal || prt.kind == lang::BaseTypeKind::kNamed ||
+      prt.kind == lang::BaseTypeKind::kEvent || prt.kind == lang::BaseTypeKind::kChandle ||
+      prt.kind == lang::BaseTypeKind::kVoid || prt.kind == lang::BaseTypeKind::kVirtualInterface) {
+    return val;
+  }
+  Logic4 coerced = val.Resize(prt.width, val.IsSigned());
+  if (coerced.IsSigned() != prt.is_signed) {
+    coerced = coerced.Resize(prt.width, prt.is_signed);
+  }
+  if (!prt.four_state) {
+    coerced = coerced.ToTwoState();
+  }
+  return coerced;
+}
+
 void Lowerer::BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls) {
   const ClassId saved = current_class_;
   current_class_ = cid;
+  const ScopedPkgCtx pkg_guard(current_pkg_ctx_, (cid.Index() < class_pkg_by_id_.size())
+                                                     ? class_pkg_by_id_[cid.Index()]
+                                                     : std::string{});
   ClassParamEnv& penv = class_param_envs_[cid.Index()];
   for (const lang::ParamDecl& p : cls.params) {
     if (p.is_type_param) {
@@ -490,8 +561,8 @@ void Lowerer::BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls) {
         } else {
           penv.str_params.insert_or_assign(p.name, sl->value);
         }
-      } else if (auto cv = EvalStaticLogic(*p.default_value, 0); cv.has_value()) {
-        penv.val_params.insert_or_assign(p.name, *cv);
+      } else if (auto cv = EvalStaticLogic(*p.default_value, scopes_.size()); cv.has_value()) {
+        penv.val_params.insert_or_assign(p.name, CoerceClassParamLogic(p.type, *cv));
       }
     }
   }

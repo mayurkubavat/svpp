@@ -339,5 +339,258 @@ TEST(SimKernelTest, ParallelWavePoolVaryingActiveWorkersStress) {
   }
 }
 
+TEST(SimKernelTest, ExplicitUnconnectedPortsWithWildcardInoutRefAndPositional) {
+  const auto design = frontend::CompileString("unconn_ports.sv", R"(
+interface plain_bus_if;
+  logic [7:0] data;
+endinterface
+
+module leaf_ports (
+  input  logic [7:0] a,
+  output logic [7:0] b,
+  inout  wire  [7:0] io,
+  ref    int         r
+);
+  assign b = a + 8'h01;
+  assign io = 8'h55;
+  initial begin
+    #1;
+    r = 99;
+  end
+endmodule
+
+module pos_leaf (
+  input  logic [7:0] p0,
+  input  logic [7:0] p1,
+  output logic [7:0] p2,
+  output logic [7:0] p3
+);
+  assign p2 = p0;
+  assign p3 = p1 + 8'h10;
+endmodule
+
+module iface_leaf (
+  plain_bus_if bus,
+  input  logic [7:0] d,
+  output logic [7:0] q
+);
+  assign q = d ^ 8'h0F;
+endmodule
+
+module parent_nomatch;
+  // No parent signals match `a`, `b`, `io`, `r`, or `bus`; explicit `.port()` must not act as `.port`.
+  leaf_ports u_unconn (.a(), .b(), .io(), .r());
+  iface_leaf u_if_unconn (.bus(), .d(8'h33), .q());
+endmodule
+
+module top;
+  logic [7:0] a = 8'h20;
+  logic [7:0] b_before, b_after, pos_out;
+  wire  [7:0] io;
+  int         r = 7;
+
+  assign io = 8'hAA;
+
+  // `.port()` combined with `.*` in both orders: `io` and `r` remain unconnected.
+  leaf_ports u_before (.io(), .r(), .b(b_before), .*);
+  leaf_ports u_after  (.*, .io(), .r(), .b(b_after));
+  pos_leaf   u_pos    (, a, , pos_out);
+  parent_nomatch u_nm ();
+
+  initial begin
+    #5;
+    $display("PORT_OK bb=%02h ba=%02h io=%02h r=%0d pos=%02h",
+             b_before, b_after, io, r, pos_out);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel k(*design);
+  const auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "PORT_OK bb=21 ba=21 io=aa r=7 pos=30\n");
+
+  // IEEE §23.3.2.4: `.*` without an explicit `.a()` must still fail when parent lacks `a`.
+  const auto bad = frontend::CompileString(
+      "wildcard_missing.sv", "module leaf(input a); endmodule module top; leaf u(.*); endmodule");
+  EXPECT_FALSE(bad.has_value());
+}
+
+TEST(SimKernelTest, AliasOnMultiDimUnpackedArraysAndPackedSlices) {
+  const auto design = frontend::CompileString("alias_md_array.sv", R"(
+module top;
+  wire [7:0] arr_a [2][2][3];
+  wire [7:0] arr_b [4][2];
+  wire [7:0] scalar_w;
+
+  // Generate-loop alias on 3D/2D unpacked array elements.
+  for (genvar gr = 0; gr < 1; ++gr) begin : g_row
+    for (genvar gc = 2; gc < 3; ++gc) begin : g_col
+      alias arr_a[1][gr][gc] = arr_b[3][1];
+    end
+  end
+
+  // Partial bit-slice alias between distinct unpacked array elements.
+  alias arr_a[0][1][0][3:0] = arr_b[0][0][7:4];
+
+  // Chained 3-way alias across two unpacked arrays and a scalar net.
+  alias arr_a[0][0][0] = arr_b[1][0] = scalar_w;
+
+  // Multi-dimensional packed signal slices (const range & indexed part-select).
+  wire [3:0][7:0] p_desc;
+  wire [7:0] q_vec;
+  alias p_desc[1][3:0]    = q_vec[3:0];
+  alias p_desc[2][4 +: 4] = q_vec[7:4];
+
+  logic       en_a = 1'b1, en_b = 1'b0;
+  logic [7:0] val_a = 8'hA5, val_b = 8'h3C;
+  assign arr_a[1][0][2] = en_a ? val_a : 8'hZZ;
+  assign arr_b[3][1]    = en_b ? val_b : 8'hZZ;
+
+  logic [7:0] obs_b, obs_a;
+  always_comb obs_b = arr_b[3][1];
+  always_comb obs_a = arr_a[1][0][2];
+
+  logic [3:0] slice_drv = 4'hA;
+  assign arr_a[0][1][0][7:4] = 4'h5;
+  assign arr_b[0][0][7:4]    = slice_drv;
+  assign arr_b[0][0][3:0]    = 4'h3;
+
+  logic       en_s = 1'b1, en_c0 = 1'b0;
+  assign scalar_w       = en_s  ? 8'h77 : 8'hZZ;
+  assign arr_a[0][0][0] = en_c0 ? 8'h42 : 8'hZZ;
+
+  logic [3:0] pd1_drv = 4'h9;
+  logic [3:0] qhi_drv = 4'hE;
+  assign p_desc[1][3:0] = pd1_drv;
+  assign q_vec[7:4]     = qhi_drv;
+
+  // Narrow signed RHS driven onto wider aliased unpacked array element (IEEE §10.7).
+  wire [15:0] wide_s_arr [2];
+  wire [15:0] wide_s_alias;
+  alias wide_s_arr[0] = wide_s_alias;
+  logic signed [7:0] narrow_neg = 8'shFF;
+  assign wide_s_arr[0] = narrow_neg;
+
+  // Narrow unsigned RHS driven onto wider aliased unpacked array element.
+  wire [15:0] wide_u_arr [2];
+  wire [15:0] wide_u_alias;
+  alias wide_u_arr[0] = wide_u_alias;
+  logic [7:0] narrow_u = 8'hFF;
+  assign wide_u_arr[0] = narrow_u;
+
+  initial begin
+    #1;
+    $display("S1 a=%02h b=%02h oa=%02h ob=%02h", arr_a[1][0][2], arr_b[3][1], obs_a, obs_b);
+    $display("SL1 a=%02h b=%02h", arr_a[0][1][0], arr_b[0][0]);
+    $display("CH1 a=%02h b=%02h s=%02h", arr_a[0][0][0], arr_b[1][0], scalar_w);
+    $display("PK1 q=%02h p2=%02h", q_vec, p_desc[2]);
+    $display("SX1 sa=%04h sn=%04h ua=%04h un=%04h",
+             wide_s_arr[0], wide_s_alias, wide_u_arr[0], wide_u_alias);
+
+    // Reverse direction: arr_a -> Z, arr_b -> 8'h3C.
+    en_a = 1'b0; en_b = 1'b1; val_b = 8'h3C;
+    // Update partial-slice driver (must not latch old feedback value).
+    slice_drv = 4'hC;
+    // Flip 3-way alias driver from scalar_w to arr_a[0][0][0].
+    en_s = 1'b0; en_c0 = 1'b1;
+    #1;
+    $display("S2 a=%02h b=%02h oa=%02h ob=%02h", arr_a[1][0][2], arr_b[3][1], obs_a, obs_b);
+    $display("SL2 a=%02h b=%02h", arr_a[0][1][0], arr_b[0][0]);
+    $display("CH2 a=%02h b=%02h s=%02h", arr_a[0][0][0], arr_b[1][0], scalar_w);
+
+    // Contention: arr_a -> 8'hF0, arr_b -> 8'h0F -> both 8'hXX.
+    en_a = 1'b1; val_a = 8'hF0; en_b = 1'b1; val_b = 8'h0F;
+    #1;
+    $display("S3 a=%02h b=%02h", arr_a[1][0][2], arr_b[3][1]);
+
+    // Release: arr_a -> 8'hZZ while arr_b holds 8'h0F -> both 8'h0F.
+    en_a = 1'b0;
+    #1;
+    $display("S4 a=%02h b=%02h", arr_a[1][0][2], arr_b[3][1]);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel k(*design);
+  const auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  const std::string& out = res->stdout_text;
+  EXPECT_NE(out.find("S1 a=a5 b=a5 oa=a5 ob=a5\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("SL1 a=5a b=a3\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("CH1 a=77 b=77 s=77\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("PK1 q=e9 p2=ez\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("SX1 sa=ffff sn=ffff ua=00ff un=00ff\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("S2 a=3c b=3c oa=3c ob=3c\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("SL2 a=5c b=c3\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("CH2 a=42 b=42 s=42\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("S3 a=xx b=xx\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("S4 a=0f b=0f\n"), std::string::npos) << out;
+}
+
+TEST(SimKernelTest, StaticConstEvalOobSelectAndMixedSignedOps) {
+  const auto design = frontend::CompileString("const_eval_oob_mixed.sv", R"(
+module top;
+  localparam int NEG = -1;
+  localparam logic signed [7:0] S8 = 8'shFF;
+  localparam logic [15:0] U16 = 16'h0000;
+  localparam logic signed [15:0] S16 = 16'sh0000;
+  localparam logic [63:0] BIG_U = 64'hFFFF_FFFF_FFFF_FFFF;
+
+  // Signal initializers are lowered via Lowerer::EvalStaticLogic.
+  // IEEE §11.5.1: OOB bit/part-selects must never sign-extend.
+  logic [3:0] oob_slice = NEG[35:32];
+  logic       oob_bit   = NEG[32];
+  logic [7:0] part_oob  = NEG[35:28];
+  logic [3:0] oob_lo    = NEG[-1:-4];
+  logic [3:0] oob_plus  = NEG[32 +: 4];
+
+  // IEEE §11.8.1: mixed signed/unsigned bitwise ops must zero-extend BOTH operands.
+  logic [15:0] or_mix    = S8 | U16;
+  logic [15:0] and_mix   = S8 & 16'hFFFF;
+  logic [15:0] xor_mix   = S8 ^ U16;
+  logic [15:0] xnor_mix  = S8 ~^ U16;
+  logic [15:0] or_both_s = S8 | S16;
+
+  // IEEE §11.8.1: unsigned & mixed-signedness arithmetic/div/mod/rel ops.
+  logic [63:0] udiv      = BIG_U / 64'd2;
+  logic [63:0] umod      = BIG_U % 64'd10;
+  logic [15:0] add_mix   = S8 + 16'd1;
+  logic [15:0] sub_mix   = 16'd256 - S8;
+  logic [15:0] mul_mix   = S8 * 16'd2;
+  int          sdiv_neg  = (-32'sd7) / 32'sd2;
+  logic        u_lt      = (BIG_U < 64'd1);
+  logic        s_lt      = (-32'sd1 < 32'sd1);
+
+  initial begin
+    $display("OOB s=%01h b=%01b p=%02h lo=%01h pl=%01h",
+             oob_slice, oob_bit, part_oob, oob_lo, oob_plus);
+    $display("BIT or=%04h and=%04h xor=%04h xnor=%04h bs=%04h",
+             or_mix, and_mix, xor_mix, xnor_mix, or_both_s);
+    $display("AR1 udiv=%016h umod=%0d", udiv, umod);
+    $display("AR2 add=%04h sub=%04h mul=%04h sdiv=%0d ult=%01b slt=%01b",
+             add_mix, sub_mix, mul_mix, sdiv_neg, u_lt, s_lt);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel k(*design);
+  const auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  const std::string& out = res->stdout_text;
+  EXPECT_NE(out.find("OOB s=0 b=0 p=0f lo=0 pl=0\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("BIT or=00ff and=00ff xor=00ff xnor=ff00 bs=ffff\n"), std::string::npos)
+      << out;
+  EXPECT_NE(out.find("AR1 udiv=7fffffffffffffff umod=5\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("AR2 add=0100 sub=0001 mul=01fe sdiv=-3 ult=0 slt=1\n"), std::string::npos)
+      << out;
+}
+
 }  // namespace
 }  // namespace svpp::sim

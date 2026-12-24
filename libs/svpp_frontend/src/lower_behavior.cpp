@@ -12,6 +12,7 @@
 
 #include "lower_internal.hpp"
 #include "lower_pattern.hpp"
+#include "lower_port_conn_util.hpp"
 
 namespace svpp::frontend::detail {
 
@@ -315,24 +316,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     }
     const ScopedGenCtx child_gen_guard(active_gen_ctx_, celab.gen_ctx.get());
     const lang::ModuleInstDecl& iast = *celab.inst_ast;
-    std::unordered_map<std::string, const lang::Expr*> pmap;
-    for (size_t i = 0; i < iast.port_conns.size(); ++i) {
-      const lang::NamedConn& nc = iast.port_conns[i];
-      if (nc.is_unconnected) {
-        continue;
-      }
-      if (nc.is_wildcard) {
-        for (const lang::ElaboratedSignal& p : celab.Ports()) {
-          if (!pmap.contains(p.name)) {
-            pmap.emplace(p.name, nullptr);
-          }
-        }
-      } else if (!nc.port_name.empty()) {
-        pmap.insert_or_assign(nc.port_name, nc.expr.get());
-      } else if (i < celab.Ports().size()) {
-        pmap.insert_or_assign(celab.Ports()[i].name, nc.expr.get());
-      }
-    }
+    const auto pmap = BuildPortConnMap(iast, celab.Ports());
 
     for (const lang::ElaboratedSignal& port : celab.Ports()) {
       if (port.port_dir == lang::PortDir::kInout || port.port_dir == lang::PortDir::kRef ||
