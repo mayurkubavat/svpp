@@ -21,6 +21,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <charconv>
 #include <crave/ir/visitor/FixWidthVisitor.hpp>
 #include <memory>
 #include <sstream>
@@ -433,11 +434,10 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
           }
           return OkStatus();
         } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
-          const size_t sz =
-              lc.array_sizes.contains(node.array_name) ? lc.array_sizes.at(node.array_name) : 0u;
+          const ForeachIterRange rng = ResolveForeachRange(node.array_name, lc.array_sizes);
           const auto saved = lc.iter_env;
-          for (size_t i = 0; i < sz; ++i) {
-            lc.iter_env[node.iter_var] = static_cast<int64_t>(i);
+          for (size_t i = 0; i < rng.count; ++i) {
+            lc.iter_env[node.iter_var] = rng.start + static_cast<int64_t>(i) * rng.step;
             for (const ir::ConstraintItem& sub : node.body) {
               SVPP_RETURN_IF_ERROR(EmitConstraintItem(lc, bname, sub, guard, block_soft));
             }
@@ -447,6 +447,39 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
         }
       },
       item.node);
+}
+
+ForeachIterRange ResolveForeachRange(std::string_view array_name,
+                                     const std::unordered_map<std::string, size_t>& array_sizes) {
+  constexpr std::string_view kFixedPfx = "__fixed:";
+  if (array_name.starts_with(kFixedPfx)) {
+    std::string_view rest = array_name.substr(kFixedPfx.size());
+    const size_t c1 = rest.find(':');
+    const size_t c2 = (c1 != std::string_view::npos) ? rest.find(':', c1 + 1u) : c1;
+    if (c1 != std::string_view::npos && c2 != std::string_view::npos) {
+      int64_t lo = 0;
+      uint64_t sz = 0u;
+      int desc = 0;
+      const auto p1 = rest.substr(0u, c1);
+      const auto p2 = rest.substr(c1 + 1u, c2 - c1 - 1u);
+      const auto p3 = rest.substr(c2 + 1u);
+      auto r1 = std::from_chars(p1.data(), p1.data() + p1.size(), lo);
+      auto r2 = std::from_chars(p2.data(), p2.data() + p2.size(), sz);
+      auto r3 = std::from_chars(p3.data(), p3.data() + p3.size(), desc);
+      if (r1.ec == std::errc{} && r2.ec == std::errc{} && r3.ec == std::errc{}) {
+        const size_t cnt = static_cast<size_t>(std::min<uint64_t>(sz, 65536u));
+        if (desc != 0 && cnt > 0u) {
+          return ForeachIterRange{
+              .start = lo + static_cast<int64_t>(cnt - 1u), .step = -1, .count = cnt};
+        }
+        return ForeachIterRange{.start = lo, .step = 1, .count = cnt};
+      }
+    }
+    return {};
+  }
+  const size_t sz =
+      array_sizes.contains(std::string(array_name)) ? array_sizes.at(std::string(array_name)) : 0u;
+  return ForeachIterRange{.start = 0, .step = 1, .count = sz};
 }
 
 }  // namespace svpp::crave_adapter::detail

@@ -220,6 +220,54 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
       }
     }
   }
+  auto flat_fixed_size = [](const ir::ClassFieldMeta& fm) noexcept -> uint32_t {
+    uint32_t sz = fm.fixed_array_size;
+    if (fm.unpacked_dims.size() >= 2u && !fm.is_dynamic_array) {
+      uint64_t prod = 1u;
+      bool all_fixed = true;
+      for (const auto& ud : fm.unpacked_dims) {
+        all_fixed &= (ud.kind == ir::HvlKind::kDynArray && ud.fixed_size > 0u);
+        prod = all_fixed ? std::min<uint64_t>(prod * ud.fixed_size, 65536u) : 0u;
+      }
+      if (all_fixed && prod > 0u)
+        sz = static_cast<uint32_t>(prod);
+    }
+    return sz;
+  };
+  auto snapshot_array_field = [&](uint32_t dh,
+                                  const ir::ClassFieldMeta& fm) -> std::vector<Logic4> {
+    std::vector<Logic4> elems;
+    const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
+    const bool multi_fixed =
+        fm.unpacked_dims.size() >= 2u && std::ranges::all_of(fm.unpacked_dims, [](const auto& d) {
+          return d.kind == ir::HvlKind::kDynArray && d.fixed_size > 0u;
+        });
+    if (multi_fixed) {
+      auto read_nested = [&](auto& self, uint32_t cur_h, size_t dim_idx) -> void {
+        const auto* da = hvl_heap.GetDynArray(cur_h);
+        if (da == nullptr)
+          return;
+        if (dim_idx + 1u == fm.unpacked_dims.size()) {
+          for (const HvlValue& ev : da->elems)
+            elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
+        } else {
+          for (const HvlValue& ev : da->elems)
+            self(self, ev.AsHandle(), dim_idx + 1u);
+        }
+      };
+      read_nested(read_nested, dh, 0u);
+    } else if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
+      elems.reserve(da->elems.size());
+      for (const HvlValue& ev : da->elems)
+        elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
+    } else if (const auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
+      elems.reserve(q->elems.size());
+      for (const HvlValue& ev : q->elems)
+        elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
+    }
+    return elems;
+  };
+
   const bool needs_adhoc_root =
       (root_ccir == nullptr && (!only_set.empty() || re.inline_constraint.has_value())) ||
       (root_ccir != nullptr && promotes_non_rand);
@@ -248,7 +296,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
           .is_dynamic_array =
               fm.is_dynamic_array || (fm.hvl_kind == ir::HvlKind::kQueue && !is_handle_elem &&
                                       eff_qual != ir::RandQualifier::kNone),
-          .fixed_array_size = fm.fixed_array_size,
+          .fixed_array_size = flat_fixed_size(fm),
           .elem_width = ew,
           .elem_signed = fm.elem_signed,
           .loc = SourceLoc::Unknown(),
@@ -444,26 +492,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
               .is_dynamic_array = sfm.is_dynamic_array ||
                                   (sfm.hvl_kind == ir::HvlKind::kQueue && !sfm_handle_elem &&
                                    sfm.rand_qual != ir::RandQualifier::kNone),
-              .fixed_array_size = sfm.fixed_array_size,
+              .fixed_array_size = flat_fixed_size(sfm),
               .elem_width = ew,
               .elem_signed = sfm.elem_signed,
               .loc = SourceLoc::Unknown(),
           });
           if (sfm_arr) {
-            const uint32_t dh = sobj->fields[i].AsHandle();
-            std::vector<Logic4> elems;
-            if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
-              elems.reserve(da->elems.size());
-              for (const HvlValue& ev : da->elems) {
-                elems.push_back(ev.bits.Resize(ew, sfm.elem_signed));
-              }
-            } else if (const auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
-              elems.reserve(q->elems.size());
-              for (const HvlValue& ev : q->elems) {
-                elems.push_back(ev.bits.Resize(ew, sfm.elem_signed));
-              }
-            }
-            req.array_values.insert_or_assign(pfx_name, std::move(elems));
+            req.array_values.insert_or_assign(
+                pfx_name, snapshot_array_field(sobj->fields[i].AsHandle(), sfm));
           } else {
             req.state_values.insert_or_assign(
                 pfx_name, sobj->fields[i].bits.Resize(sfm.width, sfm.is_signed));
@@ -507,21 +543,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     }
     if (fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
         fm.hvl_kind == ir::HvlKind::kDynArray) {
-      const uint32_t dh = obj->fields[i].AsHandle();
-      std::vector<Logic4> elems;
-      const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
-      if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
-        elems.reserve(da->elems.size());
-        for (const HvlValue& ev : da->elems) {
-          elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
-        }
-      } else if (const auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
-        elems.reserve(q->elems.size());
-        for (const HvlValue& ev : q->elems) {
-          elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
-        }
-      }
-      req.array_values.insert_or_assign(fm.name, std::move(elems));
+      req.array_values.insert_or_assign(fm.name,
+                                        snapshot_array_field(obj->fields[i].AsHandle(), fm));
     } else {
       req.state_values.insert_or_assign(fm.name,
                                         obj->fields[i].bits.Resize(fm.width, fm.is_signed));
@@ -556,6 +579,31 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     }
     const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
     uint32_t dh = target_obj->fields[field_idx].AsHandle();
+    const bool multi_fixed =
+        fm.unpacked_dims.size() >= 2u && std::ranges::all_of(fm.unpacked_dims, [](const auto& d) {
+          return d.kind == ir::HvlKind::kDynArray && d.fixed_size > 0u;
+        });
+    if (multi_fixed) {
+      size_t cursor = 0u;
+      auto write_nested = [&](auto& self, uint32_t cur_h, size_t dim_idx) -> void {
+        auto* da = hvl_heap.GetDynArray(cur_h);
+        if (da == nullptr)
+          return;
+        if (dim_idx + 1u == fm.unpacked_dims.size()) {
+          for (HvlValue& ev : da->elems) {
+            if (cursor >= vals.size())
+              return;
+            ev = HvlValue::FromLogic(vals[cursor++].Resize(ew, fm.elem_signed).ToTwoState());
+          }
+        } else {
+          for (const HvlValue& ev : da->elems) {
+            self(self, ev.AsHandle(), dim_idx + 1u);
+          }
+        }
+      };
+      write_nested(write_nested, dh, 0u);
+      return;
+    }
     if (fm.hvl_kind == ir::HvlKind::kQueue) {
       if (dh == 0u) {
         dh = hvl_heap.AllocQueue(ew, fm.elem_signed, false, fm.queue_capacity);

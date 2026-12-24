@@ -213,7 +213,8 @@ ir::ConstraintItem CloneConstraintItemWithPrefix(
           return uq;
         } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
           ir::ForeachConstraintItem fe;
-          fe.array_name = prefix_name(node.array_name);
+          fe.array_name = node.array_name.starts_with("__fixed:") ? node.array_name
+                                                                  : prefix_name(node.array_name);
           fe.iter_var = node.iter_var;
           auto next_iters = bound_iters;
           next_iters.insert(node.iter_var);

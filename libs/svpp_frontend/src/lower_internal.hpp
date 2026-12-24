@@ -133,6 +133,56 @@ inline constexpr int64_t kSafeOobBitLsb = -(int64_t{1} << 40);
 /// Returns the currently active `LocalFrameBuilder` on the thread-local stack (or `nullptr`).
 const LocalFrameBuilder* GetActiveLocalFrame() noexcept;
 
+/// Unpacks an integral 4-state bit vector into an ASCII string (MSB-first non-zero bytes).
+std::string UnpackLogicToString(const Logic4& lv);
+
+/// RAII guard pushing and restoring `Lowerer::current_class_`.
+struct ScopedClassCtx {
+  ClassId& slot;
+  ClassId prev;
+  ScopedClassCtx(ClassId& s, ClassId next) noexcept : slot(s), prev(s) { slot = next; }
+  ~ScopedClassCtx() noexcept { slot = prev; }
+  ScopedClassCtx(const ScopedClassCtx&) = delete;
+  ScopedClassCtx& operator=(const ScopedClassCtx&) = delete;
+};
+
+/// RAII guard providing a valid `ScopeContext` index for an elaborated instance even in Pass 0.
+struct ScopedTempInstScope {
+  std::vector<ScopeContext>& scopes;
+  bool pushed = false;
+  std::optional<size_t> sidx;
+  ScopedTempInstScope(
+      std::vector<ScopeContext>& sc,
+      const std::unordered_map<const lang::ElaboratedInstance*, size_t>& by_elab,
+      const std::unordered_map<const lang::ElaboratedInstance*,
+                               std::unordered_map<std::string, ClassId>>& inst_classes,
+      const lang::ElaboratedInstance* inst)
+      : scopes(sc) {
+    if (inst == nullptr) {
+      return;
+    }
+    if (const auto it = by_elab.find(inst); it != by_elab.end()) {
+      sidx = it->second;
+      return;
+    }
+    ScopeContext tmp;
+    tmp.elab = inst;
+    if (const auto cit = inst_classes.find(inst); cit != inst_classes.end()) {
+      tmp.local_classes = cit->second;
+    }
+    sidx = scopes.size();
+    scopes.push_back(std::move(tmp));
+    pushed = true;
+  }
+  ~ScopedTempInstScope() {
+    if (pushed && !scopes.empty()) {
+      scopes.pop_back();
+    }
+  }
+  ScopedTempInstScope(const ScopedTempInstScope&) = delete;
+  ScopedTempInstScope& operator=(const ScopedTempInstScope&) = delete;
+};
+
 /// Returns true if `expr` or any nested sub-expression carries a `local::` scope prefix.
 [[nodiscard]] bool ExprContainsLocalPrefix(const lang::Expr& expr) noexcept;
 
@@ -352,6 +402,8 @@ class Lowerer {
                                                            const std::string& pkg_ctx,
                                                            SourceLoc loc);
   void BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls);
+  [[nodiscard]] bool IsExplicitIntegralParamType(const lang::DataType& dt,
+                                                 std::optional<size_t> sidx = std::nullopt) const;
   [[nodiscard]] Logic4 CoerceClassParamLogic(const lang::DataType& dt, const Logic4& val) const;
   static Logic4 PackStringLiteralToLogic4(std::string_view text, uint32_t width, bool is_signed);
   std::string FormatCanonicalClassSpecName(std::string_view base_name, const lang::ClassDecl& cls,
@@ -810,6 +862,22 @@ class Lowerer {
                                                                SourceLoc loc) const;
   Result<Logic4> EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
                                        const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] std::optional<Result<Logic4>> EvalStaticLogicExt(
+      const lang::Expr& e, size_t sidx, const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] std::optional<Result<Logic4>> EvalStaticConcatOrRep(
+      const lang::Expr& e, size_t sidx, const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] std::optional<Result<Logic4>> EvalStaticBitVecSysFunc(
+      const lang::CallExpr& call, const lang::IdentExpr& cid, size_t sidx,
+      const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] std::optional<Result<Logic4>> EvalPureConstFuncCall(
+      const lang::CallExpr& call, const lang::IdentExpr& cid, size_t sidx,
+      const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] std::optional<Result<Logic4>> EvalStaticAssignPattern(
+      const lang::AssignPatternExpr& pat, const lang::ResolvedType* type_hint, size_t sidx,
+      const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] std::optional<ClassConstArrayParam> EvalConstArrayLocalParam(
+      const lang::ResolvedType& ert, const lang::RangeDim& dim, const lang::Expr& init_expr,
+      size_t eval_sidx, const LocalFrameBuilder* fb = nullptr) const;
   void LookupParamPackedBounds(const lang::IdentExpr& id, size_t sidx, int32_t& out_lsb,
                                bool& out_desc) const;
   [[nodiscard]] std::optional<Result<Logic4>> TryEvalConstArrayElem(
@@ -893,13 +961,13 @@ class Lowerer {
   const lang::SourceManager& sources_;
   const lang::ElaboratedDesign& elab_;
   DiagnosticBag* diags_ = nullptr;
-  const lang::GenerateContext* active_gen_ctx_ = nullptr;
+  mutable const lang::GenerateContext* active_gen_ctx_ = nullptr;
   ir::SimDesign design_;
   std::vector<ScopeContext> scopes_;
   std::unordered_map<const lang::ElaboratedInstance*, size_t> scope_by_elab_;
   std::vector<size_t> root_scope_indices_;
   /// Active function/task/block-local `import pkg::*;` list (set via RAII guard).
-  const std::vector<lang::ImportDecl>* active_local_imports_ = nullptr;
+  mutable const std::vector<lang::ImportDecl>* active_local_imports_ = nullptr;
   std::unordered_map<std::string, size_t> iface_scope_by_module_;
   std::unordered_map<std::string, const lang::ResolvedType*> fallback_scope_typedefs_;
   std::unordered_map<std::string, const lang::ResolvedType*> all_package_typedefs_;
@@ -920,8 +988,8 @@ class Lowerer {
   std::vector<PendingCovergroup> pending_covergroups_;
   std::vector<ClassParamEnv> class_param_envs_;
   std::unordered_map<std::string, uint32_t> enum_by_key_;
-  ClassId current_class_ = ClassId::Invalid();
-  std::string current_pkg_ctx_;
+  mutable ClassId current_class_ = ClassId::Invalid();
+  mutable std::string current_pkg_ctx_;
   std::optional<std::pair<SignalId, ir::IrEdge>> current_proc_clock_;
   std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> pkg_subprograms_;
   std::unordered_map<std::string, lang::ConstValue> unit_params_;
@@ -931,7 +999,7 @@ class Lowerer {
   std::unordered_map<std::string, uint32_t> unit_subprograms_;
   std::vector<PendingSubprogram> pending_subprograms_;
   std::vector<SynthesizedCtor> synthesized_ctors_;
-  std::unordered_map<std::string, lang::ResolvedType> block_typedefs_;
+  mutable std::unordered_map<std::string, lang::ResolvedType> block_typedefs_;
   std::span<const lang::ModuleItem> unit_items_;
   std::optional<lang::ResolvedType> current_return_type_;
   std::unordered_set<uint32_t> var_init_proc_ids_;

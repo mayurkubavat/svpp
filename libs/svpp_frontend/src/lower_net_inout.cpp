@@ -549,6 +549,7 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
   const ScopeId root_scope = design_.scopes.empty() ? ScopeId::Invalid() : design_.scopes[0].id;
   auto register_vars = [&](const std::string& pname, std::span<const lang::ModuleItem> items) {
     const bool is_unit = pname == "$unit";
+    const ScopedPkgCtx pkg_guard(current_pkg_ctx_, is_unit ? std::string{} : pname);
     auto& pmap = pkg_signals_[pname];
     for (const lang::ModuleItem& item : items) {
       const auto* vd = std::get_if<lang::VarDecl>(&item.node);
@@ -578,6 +579,9 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
       bool key_is_str = false;
       ClassId key_cid = ClassId::Invalid();
       std::optional<uint32_t> key_eid;
+      uint32_t fixed_arr_sz = 0u;
+      int64_t fixed_arr_lo = 0;
+      bool fixed_arr_desc = false;
       if (!vd->unpacked_dims.empty()) {
         const lang::RangeDim& ud = vd->unpacked_dims[0];
         if (ud.kind == lang::RangeDim::Kind::kQueue) {
@@ -589,6 +593,20 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
           key_is_str = aki->is_string;
           key_cid = aki->key_class_id;
           key_eid = aki->key_enum_id;
+        } else if (!is_unit && ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
+          hk = ir::HvlKind::kDynArray;
+          const auto n = EvalStaticI64(*ud.msb, scopes_.size()).value_or(0);
+          fixed_arr_sz = static_cast<uint32_t>(std::clamp<int64_t>(n, 0, 1'048'576));
+        } else if (!is_unit && ud.kind == lang::RangeDim::Kind::kRange && ud.msb != nullptr &&
+                   ud.lsb != nullptr) {
+          hk = ir::HvlKind::kDynArray;
+          const int64_t l = EvalStaticI64(*ud.msb, scopes_.size()).value_or(0);
+          const int64_t r = EvalStaticI64(*ud.lsb, scopes_.size()).value_or(0);
+          const uint64_t diff = (l >= r) ? (static_cast<uint64_t>(l) - static_cast<uint64_t>(r))
+                                         : (static_cast<uint64_t>(r) - static_cast<uint64_t>(l));
+          fixed_arr_sz = static_cast<uint32_t>(std::min<uint64_t>(diff, 1'048'575u) + 1u);
+          fixed_arr_lo = std::min(l, r);
+          fixed_arr_desc = (l > r);
         }
         if (is_unit && (vd->unpacked_dims.size() != 1 ||
                         (hk != ir::HvlKind::kQueue && hk != ir::HvlKind::kDynArray &&
@@ -642,9 +660,13 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
                   : LookupInnerElemHvlKind(vd->type, vd->unpacked_dims, std::nullopt),
           .hvl_elem_width = rt.width,
           .hvl_elem_signed = rt.is_signed,
+          .hvl_elem_four_state = rt.four_state,
           .queue_capacity = QueueCapacity(
               *EffectiveUnpackedDims(vd->type, &vd->unpacked_dims, std::nullopt), scopes_.size()),
           .elem_queue_capacity = InnerQueueCapacity(vd->type, vd->unpacked_dims, std::nullopt),
+          .fixed_array_size = fixed_arr_sz,
+          .fixed_array_lo = fixed_arr_lo,
+          .fixed_array_descending = fixed_arr_desc,
           .is_port = false,
           .is_inout = false,
           .init_val = std::move(init_val),

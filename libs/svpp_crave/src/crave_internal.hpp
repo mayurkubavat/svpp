@@ -215,6 +215,17 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
 // Dynamic array two-phase helpers (`crave_dynarray.cpp`)
 // -----------------------------------------------------------------------------
 
+/// @brief Resolved `foreach` iteration range (`start + k * step` for `0 <= k < count`).
+struct ForeachIterRange {
+  int64_t start = 0;
+  int64_t step = 1;
+  size_t count = 0;
+};
+
+/// @brief Resolves `foreach` bounds from either `"__fixed:<lo>:<size>:<desc>"` or `array_sizes`.
+[[nodiscard]] ForeachIterRange ResolveForeachRange(
+    std::string_view array_name, const std::unordered_map<std::string, size_t>& array_sizes);
+
 /// @brief Finds all active random dynamic/queue arrays whose `.size()` is referenced in
 /// constraints.
 [[nodiscard]] std::unordered_set<std::string> CollectSizeConstrainedDynArrays(

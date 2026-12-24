@@ -33,6 +33,17 @@ ir::ConstraintExprPtr TryLowerTargetFieldQuery(std::string_view fn, const lang::
                                                const ir::SimClassDef* target_cls,
                                                const std::vector<ir::SimClassDef>& classes,
                                                int64_t dim, SourceLoc loc);
+ir::ConstraintExprPtr BuildFlattenedMultiDimIndexExpr(
+    std::span<const ir::ClassFieldDim> udims, std::vector<ir::ConstraintExprPtr> lowered_idxs,
+    SourceLoc loc);
+ir::ConstraintExprPtr CrvPureBuildConstArrayMux(std::span<const Logic4> celems,
+                                                const ir::ConstraintExprPtr& ie, SourceLoc loc);
+std::pair<const lang::Expr*, std::vector<const lang::Expr*>> UnwindIndexExprChain(
+    const lang::Expr& expr);
+bool IsAllFixedMultiDim(std::span<const ir::ClassFieldDim> udims) noexcept;
+bool IsAllFixedDims(std::span<const ir::ClassFieldDim> udims) noexcept;
+std::pair<uint32_t, uint32_t> ResolveCrvSliceBounds(lang::SliceKind kind, uint32_t lhs_v,
+                                                    uint32_t rhs_v) noexcept;
 const lang::Expr*& ActiveRandReceiverSlot() noexcept;
 ir::CUnaryOp MapConstraintUnaryOp(lang::UnaryOp op) noexcept;
 ir::CBinaryOp MapConstraintBinaryOp(lang::BinaryOp op) noexcept;
@@ -100,19 +111,51 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
   };
   auto lookup_class_val_param = [&](ClassId start,
                                     const std::string& name) -> std::optional<Logic4> {
-    for (ClassId walk = start; walk.IsValid() && walk.Index() < class_param_envs_.size();
-         walk = design_.classes[walk.Index()].base_class) {
+    ClassId walk = start;
+    for (uint32_t g = 0u; g < 32u && walk.IsValid() && walk.Index() < class_param_envs_.size();
+         ++g, walk = design_.classes[walk.Index()].base_class) {
       const auto& vmap = class_param_envs_[walk.Index()].val_params;
       if (const auto pit = vmap.find(name); pit != vmap.end())
         return pit->second;
     }
     return std::nullopt;
   };
+  auto lookup_target_static_sig = [&](const std::string& name) -> std::optional<SignalId> {
+    if (!target_cls)
+      return std::nullopt;
+    ClassId w = target_cls->id;
+    for (uint32_t g = 0u; g < 32u && w.IsValid() && w.Index() < design_.classes.size();
+         ++g, w = design_.classes[w.Index()].base_class) {
+      const auto& sf = design_.classes[w.Index()].static_fields;
+      if (const auto it = sf.find(name); it != sf.end())
+        return it->second;
+    }
+    return std::nullopt;
+  };
+  auto lookup_const_arr = [&](const lang::IdentExpr& aid, bool allow_target) {
+    if (allow_target && target_cls && aid.package_scope.empty() && aid.scope_chain.empty()) {
+      ClassId w = target_cls->id;
+      for (uint32_t g = 0u; g < 32u && w.IsValid() && w.Index() < design_.classes.size();
+           ++g, w = design_.classes[w.Index()].base_class) {
+        if (w.Index() >= class_param_envs_.size())
+          continue;
+        const auto& am = class_param_envs_[w.Index()].array_params;
+        if (const auto it = am.find(aid.name); it != am.end()) {
+          std::vector<Logic4> out;
+          for (const auto& cv : it->second.elems)
+            if (const auto* lv = std::get_if<Logic4>(&cv))
+              out.push_back(*lv);
+          if (!out.empty())
+            return out;
+        }
+      }
+    }
+    return LookupConstraintConstArray(aid, sidx, fb, pkg_ctx);
+  };
   auto cap_from_hvl = [](ir::HvlKind k, uint32_t ew, bool es,
                          const std::string& hint) -> std::optional<OuterArrayCapture> {
-    if (k != ir::HvlKind::kQueue && k != ir::HvlKind::kDynArray && k != ir::HvlKind::kAssocArray) {
+    if (k != ir::HvlKind::kQueue && k != ir::HvlKind::kDynArray && k != ir::HvlKind::kAssocArray)
       return std::nullopt;
-    }
     return OuterArrayCapture{k, std::max<uint32_t>(1u, ew), es, hint, std::nullopt};
   };
   auto cap_from_sig = [&](const ir::SimSignal& s, const std::string& hint) {
@@ -126,69 +169,60 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     return cap_from_hvl(k, fm.elem_width, fm.elem_signed, hint);
   };
   auto detect_outer_array = [&](const lang::Expr& orig_e) -> std::optional<OuterArrayCapture> {
-    if (!sidx.has_value() && fb == nullptr)
+    if (!sidx && !fb)
       return std::nullopt;
     std::optional<lang::Expr> stripped;
-    if (HasLocalScopeRoot(orig_e)) {
+    if (HasLocalScopeRoot(orig_e))
       if (auto cl = CloneWithoutLocalPrefix(orig_e); cl.has_value())
         stripped = std::move(*cl);
-    }
-    const lang::Expr& e = stripped.has_value() ? *stripped : orig_e;
+    const lang::Expr& e = stripped ? *stripped : orig_e;
     auto attach = [&](std::optional<OuterArrayCapture> cap) {
-      if (cap.has_value() && stripped.has_value())
+      if (cap && stripped)
         cap->stripped_expr = std::move(*stripped);
       return cap;
     };
-    if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node); mem != nullptr) {
-      if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb)) {
-        if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node)) {
+      if (const auto* cdef = InferClassDefOfExpr(*mem->base, sidx, fb)) {
+        if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end())
           return attach(cap_from_fld(cdef->fields[fit->second], mem->member));
-        }
         if (const auto sfit = cdef->static_fields.find(mem->member);
-            sfit != cdef->static_fields.end()) {
+            sfit != cdef->static_fields.end())
           return attach(cap_from_sig(design_.signals[sfit->second.Index()], mem->member));
-        }
       }
       return std::nullopt;
     }
-    if (const auto* aid = std::get_if<lang::IdentExpr>(&e.node); aid != nullptr) {
+    if (const auto* aid = std::get_if<lang::IdentExpr>(&e.node)) {
       if (!aid->scope_chain.empty() || !aid->package_scope.empty()) {
-        if (const auto cid = ResolveScopedClassTarget(*aid, sidx); cid.has_value()) {
-          for (ClassId w = *cid; w.IsValid(); w = design_.classes[w.Index()].base_class) {
-            const auto& cdef = design_.classes[w.Index()];
-            if (const auto it = cdef.static_fields.find(aid->name);
-                it != cdef.static_fields.end()) {
+        if (const auto cid = ResolveScopedClassTarget(*aid, sidx)) {
+          ClassId w = *cid;
+          for (uint32_t g = 0u; g < 32u && w.IsValid();
+               ++g, w = design_.classes[w.Index()].base_class)
+            if (const auto it = design_.classes[w.Index()].static_fields.find(aid->name);
+                it != design_.classes[w.Index()].static_fields.end())
               return cap_from_sig(design_.signals[it->second.Index()], aid->name);
-            }
-          }
         }
         return std::nullopt;
       }
-      if (fb != nullptr) {
+      if (fb) {
         if (const auto it = fb->slot_by_name.find(aid->name); it != fb->slot_by_name.end()) {
-          const ir::LocalSlotMeta& lm = (*fb->slots)[it->second];
+          const auto& lm = (*fb->slots)[it->second];
           return attach(
               cap_from_hvl(lm.hvl_kind, lm.hvl_elem_width, lm.hvl_elem_signed, aid->name));
         }
-        if (const auto it = fb->static_signals.find(aid->name); it != fb->static_signals.end()) {
+        if (const auto it = fb->static_signals.find(aid->name); it != fb->static_signals.end())
           return attach(cap_from_sig(design_.signals[it->second.Index()], aid->name));
-        }
       }
       if (current_class_.IsValid()) {
         const auto& cur = design_.classes[current_class_.Index()];
-        if (const auto fit = cur.field_index.find(aid->name); fit != cur.field_index.end()) {
+        if (const auto fit = cur.field_index.find(aid->name); fit != cur.field_index.end())
           return attach(cap_from_fld(cur.fields[fit->second], aid->name));
-        }
-        if (const auto sfit = cur.static_fields.find(aid->name); sfit != cur.static_fields.end()) {
+        if (const auto sfit = cur.static_fields.find(aid->name); sfit != cur.static_fields.end())
           return attach(cap_from_sig(design_.signals[sfit->second.Index()], aid->name));
-        }
       }
-      if (sidx.has_value()) {
+      if (sidx)
         if (const auto sit = scopes_[*sidx].signals.find(aid->name);
-            sit != scopes_[*sidx].signals.end()) {
+            sit != scopes_[*sidx].signals.end())
           return attach(cap_from_sig(design_.signals[sit->second.Index()], aid->name));
-        }
-      }
     }
     return std::nullopt;
   };
@@ -222,11 +256,22 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
       if (auto pv = lookup_class_val_param(target_cls->id, id->name)) {
         return make_node(ir::CConstExpr{.value = std::move(*pv)});
       }
+      if (const auto sid = lookup_target_static_sig(id->name); sid.has_value()) {
+        const ir::SimSignal& sig = design_.signals[sid->Index()];
+        const uint32_t w = std::max<uint32_t>(1u, sig.width);
+        if (sidx.has_value() || fb != nullptr) {
+          const std::string ck = fmt::format("__cap_{}_{}", captures.size(), id->name);
+          captures.emplace_back(
+              ck, std::make_unique<ir::IrExpr>(
+                      ir::IrExpr{.node = ir::SignalReadExpr{.signal = *sid}, .loc = expr.loc}));
+          return make_node(ir::CVarRefExpr{.name = ck, .width = w, .is_signed = sig.is_signed});
+        }
+        return make_node(ir::CVarRefExpr{.name = id->name, .width = w, .is_signed = sig.is_signed});
+      }
     }
-    if (!id->package_scope.empty()) {
-      if (const auto cit = design_.class_by_name.find(id->package_scope);
-          cit != design_.class_by_name.end()) {
-        if (auto pv = lookup_class_val_param(cit->second, id->name)) {
+    if (!id->scope_chain.empty() || !id->package_scope.empty()) {
+      if (const auto cid = ResolveScopedClassTarget(*id, sidx); cid.has_value()) {
+        if (auto pv = lookup_class_val_param(*cid, id->name)) {
           return make_node(ir::CConstExpr{.value = std::move(*pv)});
         }
       }
@@ -387,41 +432,56 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     return make_node(ir::CVarRefExpr{.name = mem->member, .width = 32, .is_signed = true});
   }
   if (const auto* ix = std::get_if<lang::IndexExpr>(&expr.node); ix != nullptr) {
-    if (const auto chain = ResolveCrvFieldChain(*ix->base, target_cls, design_.classes);
+    auto [cur_base, idxs] = UnwindIndexExprChain(expr);
+    if (const auto chain = ResolveCrvFieldChain(*cur_base, target_cls, design_.classes);
         chain.has_value() && IsArrayLikeField(*chain->leaf)) {
+      const auto& udims = chain->leaf->unpacked_dims;
+      if (idxs.size() == 1u || (idxs.size() == udims.size() && IsAllFixedMultiDim(udims))) {
+        std::vector<ir::ConstraintExprPtr> lowered_idxs;
+        for (const lang::Expr* idx_ast : idxs) {
+          SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr ie, lower_sub(*idx_ast));
+          lowered_idxs.push_back(std::move(ie));
+        }
+        return make_node(ir::CArrayIndexExpr{
+            chain->dotted_name,
+            (idxs.size() == udims.size() && IsAllFixedDims(udims))
+                ? BuildFlattenedMultiDimIndexExpr(udims, std::move(lowered_idxs), expr.loc)
+                : std::move(lowered_idxs[0]),
+            chain->leaf->elem_width,
+            chain->leaf->elem_signed,
+            {}});
+      }
+    }
+    auto lower_const_arr_idx = [&](const std::vector<Logic4>& celems,
+                                   bool try_const_idx) -> Result<ir::ConstraintExprPtr> {
+      if (try_const_idx && !refs_target(*ix->index))
+        if (auto ci = EvalStaticI64(*ix->index, eval_sidx, fb);
+            ci.has_value() && *ci >= 0 && static_cast<size_t>(*ci) < celems.size())
+          return make_node(ir::CConstExpr{celems[static_cast<size_t>(*ci)]});
       SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr ie, lower_sub(*ix->index));
-      return make_node(ir::CArrayIndexExpr{chain->dotted_name,
-                                           std::move(ie),
-                                           chain->leaf->elem_width,
-                                           chain->leaf->elem_signed,
-                                           {}});
+      if (auto mux = CrvPureBuildConstArrayMux(celems, ie, expr.loc))
+        return mux;
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "constant array too large", expr.loc));
+    };
+    if (const auto* bid = std::get_if<lang::IdentExpr>(&ix->base->node);
+        bid && !HasLocalScopeRoot(*ix->base)) {
+      if (const auto celems = lookup_const_arr(*bid, true);
+          !celems.empty() && celems.size() <= 256u)
+        return lower_const_arr_idx(celems, true);
     }
     if (!refs_target(expr)) {
-      if (auto cv = EvalStaticLogic(expr, eval_sidx, fb); cv.has_value() && cv->IsKnown()) {
+      if (auto cv = EvalStaticLogic(expr, eval_sidx, fb); cv.has_value() && cv->IsKnown())
         return make_node(ir::CConstExpr{.value = std::move(*cv)});
-      }
       if (sidx.has_value() || fb != nullptr)
         return capture_outer(expr, "idx");
     }
     if (std::holds_alternative<lang::IdentExpr>(ix->base->node)) {
-      if (auto stripped_base = CloneWithoutLocalPrefix(*ix->base); stripped_base.has_value()) {
-        if (const auto* clean_id = std::get_if<lang::IdentExpr>(&stripped_base->node);
-            clean_id != nullptr) {
-          const std::vector<Logic4> celems =
-              LookupConstraintConstArray(*clean_id, sidx, fb, pkg_ctx);
-          if (!celems.empty() && celems.size() <= 256u) {
-            SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr ie, lower_sub(*ix->index));
-            ir::ConstraintExprPtr acc =
-                make_node(ir::CConstExpr{Logic4::Zero(celems[0].Width(), celems[0].IsSigned())});
-            for (size_t k = celems.size(); k-- > 0u;) {
-              auto cond = make_node(
-                  ir::CBinaryExpr{ir::CBinaryOp::kEq, ie,
-                                  make_node(ir::CConstExpr{Logic4::FromU64(32u, k, true)})});
-              acc = make_node(ir::CTernaryExpr{
-                  std::move(cond), make_node(ir::CConstExpr{celems[k]}), std::move(acc)});
-            }
-            return acc;
-          }
+      if (auto sb = CloneWithoutLocalPrefix(*ix->base); sb.has_value()) {
+        if (const auto* cid = std::get_if<lang::IdentExpr>(&sb->node)) {
+          if (const auto celems = lookup_const_arr(*cid, false);
+              !celems.empty() && celems.size() <= 256u)
+            return lower_const_arr_idx(celems, false);
         }
       }
     }
@@ -442,25 +502,13 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         static_cast<uint32_t>(lhs_r.value_or(Logic4::Zero(32)).ToU64().value_or(0));
     const uint32_t rhs_v =
         static_cast<uint32_t>(rhs_r.value_or(Logic4::Zero(32)).ToU64().value_or(0));
-    uint32_t msb = lhs_v;
-    uint32_t lsb = rhs_v;
-    if (sl->kind == lang::SliceKind::kIndexedPlus) {
-      lsb = lhs_v;
-      msb = lhs_v + (rhs_v > 0 ? rhs_v - 1u : 0u);
-    } else if (sl->kind == lang::SliceKind::kIndexedMinus) {
-      msb = lhs_v;
-      lsb = (lhs_v + 1u >= rhs_v) ? (lhs_v + 1u - rhs_v) : 0u;
-    } else if (msb < lsb) {
-      std::swap(msb, lsb);
-    }
+    const auto [msb, lsb] = ResolveCrvSliceBounds(sl->kind, lhs_v, rhs_v);
     return make_node(ir::CSliceExpr{.base = std::move(base_e), .msb = msb, .lsb = lsb});
   }
-  if (const auto* cat = std::get_if<lang::ConcatExpr>(&expr.node); cat != nullptr) {
-    if (!refs_target(expr)) {
-      if (auto cv = EvalStaticLogic(expr, eval_sidx, fb); cv.has_value() && cv->IsKnown()) {
+  if (const auto* cat = std::get_if<lang::ConcatExpr>(&expr.node)) {
+    if (!refs_target(expr))
+      if (auto cv = EvalStaticLogic(expr, eval_sidx, fb); cv && cv->IsKnown())
         return make_node(ir::CConstExpr{std::move(*cv)});
-      }
-    }
     std::vector<ir::ConstraintExprPtr> elems;
     elems.reserve(cat->elements.size());
     for (const lang::ExprPtr& el : cat->elements) {
@@ -469,17 +517,14 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     }
     return BuildConstraintConcat(elems, expr.loc);
   }
-  if (const auto* rep = std::get_if<lang::ReplicateExpr>(&expr.node); rep != nullptr) {
-    if (!refs_target(expr)) {
-      if (auto cv = EvalStaticLogic(expr, eval_sidx, fb); cv.has_value() && cv->IsKnown()) {
+  if (const auto* rep = std::get_if<lang::ReplicateExpr>(&expr.node)) {
+    if (!refs_target(expr))
+      if (auto cv = EvalStaticLogic(expr, eval_sidx, fb); cv && cv->IsKnown())
         return make_node(ir::CConstExpr{std::move(*cv)});
-      }
-    }
     const auto cnt_r = EvalStaticI64(*rep->count, eval_sidx, fb);
-    if (!cnt_r.has_value() || *cnt_r < 0 || *cnt_r > 64) {
+    if (!cnt_r || *cnt_r < 0 || *cnt_r > 64)
       return std::unexpected(Error::Make(
           ErrorCode::kElaboration, "replication count in constraint must be in [0, 64]", expr.loc));
-    }
     std::vector<ir::ConstraintExprPtr> unit_elems, expanded;
     unit_elems.reserve(rep->elements.size());
     for (const lang::ExprPtr& el : rep->elements) {
@@ -487,9 +532,8 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
       unit_elems.push_back(std::move(ce));
     }
     expanded.reserve(static_cast<size_t>(*cnt_r) * unit_elems.size());
-    for (int64_t c = 0; c < *cnt_r; ++c) {
+    for (int64_t c = 0; c < *cnt_r; ++c)
       expanded.insert(expanded.end(), unit_elems.begin(), unit_elems.end());
-    }
     return BuildConstraintConcat(expanded, expr.loc);
   }
   if (const auto* u = std::get_if<lang::UnaryExpr>(&expr.node); u != nullptr) {
@@ -510,6 +554,15 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
   if (const auto* ie = std::get_if<lang::InsideExpr>(&expr.node); ie != nullptr) {
     SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr val, lower_sub(*ie->value));
     ir::CInsideExpr out{.value = std::move(val), .ranges = {}};
+    auto cap_hvl_arr = [&](const OuterArrayCapture& cap, ir::IrExprPtr lowered) {
+      const std::string_view tag = (cap.kind == ir::HvlKind::kQueue)
+                                       ? "q"
+                                       : (cap.kind == ir::HvlKind::kAssocArray ? "a" : "d");
+      const std::string ck = fmt::format("__cap_arr_{}_{}_{}", tag, captures.size(),
+                                         cap.hint.empty() ? "v" : cap.hint);
+      captures.emplace_back(ck, std::move(lowered));
+      return make_node(ir::CVarRefExpr{ck, cap.elem_width, cap.elem_signed});
+    };
     for (const lang::InsideRange& r : ie->ranges) {
       auto push_r = [&](ir::ConstraintExprPtr lo, ir::ConstraintExprPtr hi) {
         out.ranges.push_back(
@@ -521,33 +574,42 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         if (const auto chain = ResolveCrvFieldChain(*r.low, target_cls, design_.classes);
             chain.has_value()) {
           matched_target = true;
-          if (IsArrayLikeField(*chain->leaf)) {
+          if (IsArrayLikeField(*chain->leaf))
             arr_lo = make_node(ir::CVarRefExpr{chain->dotted_name,
                                                std::max<uint32_t>(1u, chain->leaf->elem_width),
                                                chain->leaf->elem_signed});
-          }
         } else if (const auto* aid = std::get_if<lang::IdentExpr>(&r.low->node);
-                   aid != nullptr && aid->package_scope.empty() && aid->scope_chain.empty() &&
+                   aid && aid->package_scope.empty() && aid->scope_chain.empty() &&
                    (iter_vars.contains(aid->name) ||
-                    (adhoc_fields != nullptr && adhoc_fields->contains(aid->name)))) {
+                    (adhoc_fields && adhoc_fields->contains(aid->name)))) {
           matched_target = true;
         }
         if (!arr_lo && !matched_target) {
           std::optional<lang::Expr> stripped;
-          if (HasLocalScopeRoot(*r.low)) {
+          if (HasLocalScopeRoot(*r.low))
             if (auto cl = CloneWithoutLocalPrefix(*r.low); cl.has_value())
               stripped = std::move(*cl);
-          }
           const lang::Expr& probe = stripped.has_value() ? *stripped : *r.low;
-          if (const auto* aid = std::get_if<lang::IdentExpr>(&probe.node); aid != nullptr) {
-            const std::vector<Logic4> celems = LookupConstraintConstArray(*aid, sidx, fb, pkg_ctx);
-            if (!celems.empty()) {
+          if (const auto* aid = std::get_if<lang::IdentExpr>(&probe.node)) {
+            if (const auto celems = lookup_const_arr(*aid, !stripped.has_value());
+                !celems.empty()) {
               for (const Logic4& lv : celems)
                 push_r(make_node(ir::CConstExpr{lv}), nullptr);
               continue;
             }
-            if (aid->package_scope.empty() && aid->scope_chain.empty() && sidx.has_value()) {
-              if (const auto arr_id = LookupFrameArray(*sidx, aid->name, fb); arr_id.has_value()) {
+            if (!stripped.has_value() && aid->package_scope.empty() && aid->scope_chain.empty() &&
+                (sidx || fb)) {
+              if (const auto tsid = lookup_target_static_sig(aid->name))
+                if (const auto cap = cap_from_sig(design_.signals[tsid->Index()], aid->name)) {
+                  push_r(
+                      cap_hvl_arr(*cap, std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                            .node = ir::SignalReadExpr{*tsid}, .loc = expr.loc})),
+                      nullptr);
+                  continue;
+                }
+            }
+            if (aid->package_scope.empty() && aid->scope_chain.empty() && sidx) {
+              if (const auto arr_id = LookupFrameArray(*sidx, aid->name, fb)) {
                 const ir::SimArray& sa = design_.arrays[arr_id->Index()];
                 if (sa.dims.size() == 1u && sa.total_elems > 0u && sa.total_elems <= 256u) {
                   const int32_t step = (sa.dims[0].left <= sa.dims[0].right) ? 1 : -1;
@@ -571,18 +633,11 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
               }
             }
           }
-          if (const auto cap = detect_outer_array(*r.low); cap.has_value()) {
-            const lang::Expr& cap_expr =
-                cap->stripped_expr.has_value() ? *cap->stripped_expr : *r.low;
+          if (const auto cap = detect_outer_array(*r.low)) {
+            const lang::Expr& cap_expr = cap->stripped_expr ? *cap->stripped_expr : *r.low;
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lowered_outer,
                                   LowerExpr(cap_expr, sidx, fb, nullptr, pkg_ctx));
-            const std::string_view tag = (cap->kind == ir::HvlKind::kQueue)
-                                             ? "q"
-                                             : (cap->kind == ir::HvlKind::kAssocArray ? "a" : "d");
-            const std::string ck = fmt::format("__cap_arr_{}_{}_{}", tag, captures.size(),
-                                               cap->hint.empty() ? "v" : cap->hint);
-            captures.emplace_back(ck, std::move(lowered_outer));
-            arr_lo = make_node(ir::CVarRefExpr{ck, cap->elem_width, cap->elem_signed});
+            arr_lo = cap_hvl_arr(*cap, std::move(lowered_outer));
           }
         }
         if (arr_lo) {
@@ -599,27 +654,26 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     }
     return make_node(std::move(out));
   }
-  if (const auto* cast = std::get_if<lang::CastExpr>(&expr.node); cast != nullptr) {
+  if (const auto* cast = std::get_if<lang::CastExpr>(&expr.node)) {
     SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr op, lower_sub(*cast->operand));
     ir::CCastExpr cc{.operand = std::move(op)};
     static constexpr std::pair<std::string_view, std::pair<uint32_t, bool>> kCasts[] = {
         {"signed", {0u, true}}, {"unsigned", {0u, false}}, {"int", {32u, true}},
         {"byte", {8u, true}},   {"shortint", {16u, true}}, {"longint", {64u, true}},
     };
-    bool matched_cast = false;
-    for (const auto& [name, ws] : kCasts) {
+    bool matched = false;
+    for (const auto& [name, ws] : kCasts)
       if (cast->target_type == name) {
         cc.target_width = ws.first;
         cc.target_signed = ws.second;
-        matched_cast = true;
+        matched = true;
         break;
       }
-    }
-    if (!matched_cast && cast->target_data_type != nullptr) {
-      const lang::ResolvedType rt = ResolveAstTypeQuick(*cast->target_data_type, sidx);
+    if (!matched && cast->target_data_type) {
+      const auto rt = ResolveAstTypeQuick(*cast->target_data_type, sidx);
       cc.target_width = std::max<uint32_t>(1u, rt.width);
       cc.target_signed = rt.is_signed;
-    } else if (!matched_cast && cast->width_expr != nullptr) {
+    } else if (!matched && cast->width_expr) {
       cc.target_width = static_cast<uint32_t>(EvalStaticLogic(*cast->width_expr, eval_sidx, fb)
                                                   .value_or(Logic4::FromU64(32, 32))
                                                   .ToU64()
@@ -627,48 +681,41 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     }
     return make_node(std::move(cc));
   }
-  if (const auto* call = std::get_if<lang::CallExpr>(&expr.node); call != nullptr) {
-    if (const auto* mem = std::get_if<lang::MemberExpr>(&call->callee->node); mem != nullptr) {
+  if (const auto* call = std::get_if<lang::CallExpr>(&expr.node)) {
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&call->callee->node)) {
       if (mem->member == "size" && call->args.empty()) {
-        if (auto aname = resolve_target_array_name(*mem->base); aname.has_value()) {
-          return make_node(ir::CArraySizeExpr{.array_name = std::move(*aname)});
-        }
-        if (sidx.has_value() || fb != nullptr) {
+        if (auto aname = resolve_target_array_name(*mem->base))
+          return make_node(ir::CArraySizeExpr{std::move(*aname)});
+        if (sidx || fb)
           return capture_outer(expr, "size");
-        }
       }
       if (auto red =
               TryLowerConstraintArrayReduce(*mem->base, mem->member, call, target_cls, adhoc_fields,
-                                            sidx, fb, pkg_ctx, iter_vars, captures, expr.loc)) {
+                                            sidx, fb, pkg_ctx, iter_vars, captures, expr.loc))
         return std::move(*red);
-      }
     }
     if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
-        cid != nullptr && cid->package_scope.empty() && cid->scope_chain.empty() &&
-        !call->args.empty()) {
+        cid && cid->package_scope.empty() && cid->scope_chain.empty() && !call->args.empty()) {
       static constexpr std::pair<std::string_view, ir::CSysFunc> kSysFns[] = {
           {"$onehot", ir::CSysFunc::kOneHot},       {"$onehot0", ir::CSysFunc::kOneHot0},
           {"$countones", ir::CSysFunc::kCountOnes}, {"$clog2", ir::CSysFunc::kClog2},
           {"$signed", ir::CSysFunc::kSigned},       {"$unsigned", ir::CSysFunc::kUnsigned},
       };
-      for (const auto& [fn, kind] : kSysFns) {
+      for (const auto& [fn, kind] : kSysFns)
         if (cid->name == fn) {
           SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr arg, lower_sub(*call->args[0]));
-          return make_node(ir::CSysFuncExpr{.kind = kind, .arg = std::move(arg)});
+          return make_node(ir::CSysFuncExpr{kind, std::move(arg)});
         }
-      }
-      if (cid->name == "$bits" && call->args.size() == 1u && call->args[0] != nullptr) {
+      if (cid->name == "$bits" && call->args.size() == 1u && call->args[0]) {
         const lang::Expr& arg = *call->args[0];
         if (auto tq =
-                TryLowerTargetFieldQuery("$bits", arg, target_cls, design_.classes, 1, expr.loc)) {
+                TryLowerTargetFieldQuery("$bits", arg, target_cls, design_.classes, 1, expr.loc))
           return tq;
-        }
         if (const auto* aid = std::get_if<lang::IdentExpr>(&arg.node);
-            aid != nullptr && aid->package_scope.empty() && aid->scope_chain.empty()) {
-          if (const auto iit = iter_vars.find(aid->name); iit != iter_vars.end()) {
+            aid && aid->package_scope.empty() && aid->scope_chain.empty()) {
+          if (const auto iit = iter_vars.find(aid->name); iit != iter_vars.end())
             return make_node(ir::CConstExpr{Logic4::FromU64(32u, iit->second.first, true)});
-          }
-          if (adhoc_fields != nullptr && adhoc_fields->contains(aid->name)) {
+          if (adhoc_fields && adhoc_fields->contains(aid->name)) {
             const auto& af = adhoc_fields->at(aid->name);
             const uint64_t bw = (af.is_array && !af.is_dynamic_array && af.fixed_array_size > 0u)
                                     ? static_cast<uint64_t>(af.fixed_array_size) *
@@ -677,45 +724,35 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
             return make_node(ir::CConstExpr{Logic4::FromU64(32u, bw, true)});
           }
         }
-        if (auto bits_e = TryLowerBitsCall(*call, sidx, fb, pkg_ctx, expr.loc);
-            bits_e.has_value() && bits_e->has_value()) {
-          if (const auto* ce = std::get_if<ir::ConstExpr>(&(**bits_e)->node)) {
+        if (auto bits_e = TryLowerBitsCall(*call, sidx, fb, pkg_ctx, expr.loc); bits_e && *bits_e)
+          if (const auto* ce = std::get_if<ir::ConstExpr>(&(**bits_e)->node))
             return make_node(ir::CConstExpr{ce->value});
-          }
-        }
-        if (auto ev = EvalStaticLogic(expr, eval_sidx, fb); ev.has_value() && ev->IsKnown()) {
+        if (auto ev = EvalStaticLogic(expr, eval_sidx, fb); ev && ev->IsKnown())
           return make_node(ir::CConstExpr{std::move(*ev)});
-        }
         if (refs_target(arg)) {
           std::vector<std::pair<std::string, ir::IrExprPtr>> tmp_caps;
           if (auto a_ir = LowerConstraintExpr(arg, target_cls, adhoc_fields, sidx, fb, pkg_ctx,
-                                              iter_vars, tmp_caps);
-              a_ir.has_value()) {
+                                              iter_vars, tmp_caps))
             return make_node(
                 ir::CConstExpr{Logic4::FromU64(32u, InferConstraintExprWidth(**a_ir), true)});
-          }
         }
-        const uint32_t w = std::max<uint32_t>(1u, InferAstExprWidth(arg, eval_sidx, fb));
-        return make_node(ir::CConstExpr{Logic4::FromU64(32u, w, true)});
+        return make_node(ir::CConstExpr{Logic4::FromU64(
+            32u, std::max<uint32_t>(1u, InferAstExprWidth(arg, eval_sidx, fb)), true)});
       }
-      if (IsArrayQueryFuncName(cid->name) && call->args[0] != nullptr) {
-        const int64_t dim = (call->args.size() >= 2u && call->args[1] != nullptr)
+      if (IsArrayQueryFuncName(cid->name) && call->args[0]) {
+        const int64_t dim = (call->args.size() >= 2u && call->args[1])
                                 ? EvalStaticI64(*call->args[1], eval_sidx, fb).value_or(1)
                                 : 1;
         if (auto tq = TryLowerTargetFieldQuery(cid->name, *call->args[0], target_cls,
-                                               design_.classes, dim, expr.loc)) {
+                                               design_.classes, dim, expr.loc))
           return tq;
-        }
         SVPP_ASSIGN_OR_RETURN(lang::Expr stripped_call, CloneWithoutLocalPrefix(expr));
         const auto* scall = std::get_if<lang::CallExpr>(&stripped_call.node);
-        const ArrayQueryEvalResult aq =
-            EvalArrayQuery(scall != nullptr ? *scall : *call, sidx, fb, pkg_ctx);
-        if (aq.const_value.has_value())
+        const auto aq = EvalArrayQuery(scall ? *scall : *call, sidx, fb, pkg_ctx);
+        if (aq.const_value)
           return make_node(ir::CConstExpr{*aq.const_value});
-        if ((aq.dyn_dim1.has_value() || aq.needs_runtime_dim) &&
-            (sidx.has_value() || fb != nullptr)) {
+        if ((aq.dyn_dim1 || aq.needs_runtime_dim) && (sidx || fb))
           return capture_outer(stripped_call, "arrq");
-        }
       }
     }
     if (!refs_target(expr)) {

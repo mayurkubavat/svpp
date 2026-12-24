@@ -17,329 +17,366 @@ void Lowerer::DiscoverInstanceClassSpecs() {
   // Walk elaborated module/interface instances at Pass 0 for parameterized class references
   // that depend on per-instance module parameters (e.g., `C#(W)::cnt` or `C#(W) h` inside
   // `sub #(16) u2()`).
-  auto eval_inst_i64 = [](const lang::Expr& expr,
-                          const lang::ElaboratedInstance& inst) -> std::optional<int64_t> {
-    if (const auto cv = lang::EvalAggregateConstExpr(expr, inst); cv.has_value()) {
-      if (const auto scalar = lang::ToConstValue(*cv); scalar.has_value()) {
-        if (const auto* lv = std::get_if<Logic4>(&*scalar); lv != nullptr) {
-          if (const auto u = lv->Resize(64, lv->IsSigned()).ToU64(); u.has_value()) {
-            return static_cast<int64_t>(*u);
-          }
-        }
-      }
+  auto strip_pkg_pfx = [&](std::string_view raw) -> std::string_view {
+    if (const size_t sep = raw.rfind("::"); sep != std::string_view::npos) {
+      const std::string_view pfx = raw.substr(0u, sep);
+      if (pfx == "$unit" || elab_.packages.contains(std::string(pfx)))
+        return raw.substr(sep + 2u);
     }
-    return std::nullopt;
+    return raw;
   };
+  struct InstScanner {
+    Lowerer& self;
+    const lang::ElaboratedInstance& inst;
+    std::optional<size_t> sidx;
 
-  auto register_spec_for_inst = [&](const std::string& base_name,
-                                    const std::vector<lang::ClassParamArg>& ast_args,
-                                    const lang::ElaboratedInstance& inst) {
-    if (ast_args.empty()) {
-      return;
-    }
-    const auto bit = design_.class_by_name.find(base_name);
-    if (bit == design_.class_by_name.end() || bit->second.Index() >= class_ast_by_id_.size()) {
-      return;
-    }
-    const lang::ClassDecl* cls = class_ast_by_id_[bit->second.Index()];
-    if (cls == nullptr || cls->params.empty()) {
-      return;
-    }
-    lang::ClassSpecialization spec;
-    spec.base_class_name = base_name;
-    for (size_t ai = 0; ai < ast_args.size(); ++ai) {
-      const lang::ClassParamArg& arg = ast_args[ai];
-      lang::ClassSpecArg sa;
-      sa.param_name = arg.param_name;
-      const lang::ParamDecl* pdecl = nullptr;
-      if (!arg.param_name.empty()) {
-        for (const lang::ParamDecl& p : cls->params) {
-          if (p.name == arg.param_name) {
-            pdecl = &p;
-            break;
-          }
-        }
-      } else if (ai < cls->params.size()) {
-        pdecl = &cls->params[ai];
+    std::string_view StripPkg(std::string_view raw) const {
+      if (const size_t sep = raw.rfind("::"); sep != std::string_view::npos) {
+        const std::string_view pfx = raw.substr(0u, sep);
+        if (pfx == "$unit" || self.elab_.packages.contains(std::string(pfx)))
+          return raw.substr(sep + 2u);
       }
-      if (arg.is_type && arg.type_val != nullptr) {
-        sa.is_type = true;
-        sa.type_val = ResolveAstTypeQuick(*arg.type_val, std::nullopt);
-      } else if (arg.expr_val != nullptr) {
-        if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&arg.expr_val->node);
-            sl != nullptr) {
-          sa.is_string = true;
-          sa.string_val = sl->value;
-        } else if (pdecl != nullptr && pdecl->is_type_param) {
-          if (const auto* id = std::get_if<lang::IdentExpr>(&arg.expr_val->node); id != nullptr) {
-            if (const auto* td = inst.FindTypedef(id->name); td != nullptr) {
+      return raw;
+    }
+    std::optional<int64_t> EvalI64(const lang::Expr& expr) const {
+      if (sidx)
+        if (auto iv = self.EvalStaticI64(expr, *sidx))
+          return *iv;
+      if (const auto cv = lang::EvalAggregateConstExpr(expr, inst))
+        if (const auto scalar = lang::ToConstValue(*cv))
+          if (const auto* lv = std::get_if<Logic4>(&*scalar))
+            if (const auto u = lv->Resize(64, lv->IsSigned()).ToU64())
+              return static_cast<int64_t>(*u);
+      return std::nullopt;
+    }
+    void RegSpec(std::string_view raw_base, const std::vector<lang::ClassParamArg>& ast_args) {
+      if (ast_args.empty() || self.design_.classes.size() >= 32768u)
+        return;
+      const std::string base_name(StripPkg(raw_base));
+      const auto bit = self.design_.class_by_name.find(base_name);
+      if (bit == self.design_.class_by_name.end() ||
+          bit->second.Index() >= self.class_ast_by_id_.size())
+        return;
+      const lang::ClassDecl* cls = self.class_ast_by_id_[bit->second.Index()];
+      if (!cls || cls->params.empty())
+        return;
+      lang::ClassSpecialization spec;
+      spec.base_class_name = base_name;
+      for (size_t ai = 0u; ai < ast_args.size(); ++ai) {
+        const auto& arg = ast_args[ai];
+        lang::ClassSpecArg sa;
+        sa.param_name = arg.param_name;
+        const lang::ParamDecl* pdecl = nullptr;
+        if (!arg.param_name.empty()) {
+          for (const auto& p : cls->params)
+            if (p.name == arg.param_name) {
+              pdecl = &p;
+              break;
+            }
+        } else if (ai < cls->params.size()) {
+          pdecl = &cls->params[ai];
+        }
+        if (arg.is_type && arg.type_val) {
+          if (!arg.type_val->class_param_args.empty())
+            RegSpec(arg.type_val->type_name, arg.type_val->class_param_args);
+          sa.is_type = true;
+          sa.type_val = self.ResolveAstTypeQuick(*arg.type_val, sidx);
+        } else if (arg.expr_val) {
+          if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&arg.expr_val->node)) {
+            sa.is_string = true, sa.string_val = sl->value;
+          } else if (pdecl && pdecl->is_type_param) {
+            if (const auto* id = std::get_if<lang::IdentExpr>(&arg.expr_val->node)) {
               sa.is_type = true;
-              sa.type_val = *td;
-            } else {
-              lang::DataType ndt;
-              ndt.kind = lang::BaseTypeKind::kNamed;
-              ndt.type_name = id->name;
-              ndt.package_name = id->package_scope;
-              sa.is_type = true;
-              sa.type_val = ResolveAstTypeQuick(ndt, std::nullopt);
-              if (sa.type_val.kind == lang::BaseTypeKind::kNamed &&
-                  !design_.class_by_name.contains(sa.type_val.type_name)) {
-                return;
+              if (const auto btit = self.block_typedefs_.find(id->name);
+                  id->package_scope.empty() && btit != self.block_typedefs_.end())
+                sa.type_val = btit->second;
+              else if (const auto* td = inst.FindTypedef(id->name); id->package_scope.empty() && td)
+                sa.type_val = *td;
+              else {
+                lang::DataType ndt;
+                ndt.kind = lang::BaseTypeKind::kNamed;
+                ndt.type_name = id->name;
+                ndt.package_name = id->package_scope;
+                sa.type_val = self.ResolveAstTypeQuick(ndt, sidx);
+                if (sa.type_val.kind == lang::BaseTypeKind::kNamed &&
+                    !self.design_.class_by_name.contains(sa.type_val.type_name))
+                  return;
               }
             }
+          } else if (auto sv =
+                         self.EvalStaticString(*arg.expr_val, sidx.value_or(self.scopes_.size()))) {
+            sa.is_string = true, sa.string_val = std::move(*sv);
+          } else if (auto iv = EvalI64(*arg.expr_val)) {
+            sa.value_val = Logic4::FromI64(32, *iv, true);
+          } else {
+            return;
           }
-        } else if (auto iv = eval_inst_i64(*arg.expr_val, inst); iv.has_value()) {
-          sa.value_val = Logic4::FromI64(32, *iv, true);
-        } else {
-          return;
         }
+        spec.args.push_back(std::move(sa));
       }
-      spec.args.push_back(std::move(sa));
+      self.InstantiateClassSpecialization(
+          self.ResolveClassSpecMangledName(base_name, ast_args, sidx), spec);
     }
-    const std::string mangled = lang::FormatClassSpecMangledName(base_name, spec.args);
-    InstantiateClassSpecialization(mangled, spec);
-  };
-
-  auto scan_expr = [&](auto&& self, const lang::Expr* e,
-                       const lang::ElaboratedInstance& inst) -> void {
-    if (e == nullptr) {
-      return;
+    void Args(const lang::CompactVector<lang::ClassParamArg>& pa) {
+      for (const auto& a : pa)
+        if (a.is_type && a.type_val)
+          Type(*a.type_val);
+        else
+          Expr(a.expr_val.get());
     }
-    std::visit(
-        [&](const auto& node) {
-          using T = std::decay_t<decltype(node)>;
-          if constexpr (std::is_same_v<T, lang::IdentExpr>) {
-            for (const lang::ScopeSegment& seg : node.scope_chain) {
-              if (!seg.param_args.empty()) {
-                register_spec_for_inst(seg.name, seg.param_args, inst);
-              }
-            }
-          } else if constexpr (std::is_same_v<T, lang::NewExpr>) {
-            for (const lang::ScopeSegment& seg : node.scope_chain) {
-              if (!seg.param_args.empty()) {
-                register_spec_for_inst(seg.name, seg.param_args, inst);
-              }
-            }
-            self(self, node.array_size.get(), inst);
-            for (const auto& a : node.args) {
-              self(self, a.get(), inst);
-            }
-          } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
-            self(self, node.base.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
-            self(self, node.base.get(), inst);
-            self(self, node.index.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
-            self(self, node.base.get(), inst);
-            self(self, node.lhs.get(), inst);
-            self(self, node.rhs.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
-            self(self, node.operand.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
-            self(self, node.lhs.get(), inst);
-            self(self, node.rhs.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
-            self(self, node.cond.get(), inst);
-            self(self, node.then_expr.get(), inst);
-            self(self, node.else_expr.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
-            self(self, node.callee.get(), inst);
-            for (const auto& a : node.args) {
-              self(self, a.get(), inst);
-            }
-            self(self, node.array_with_expr.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::AssignExpr>) {
-            self(self, node.lhs.get(), inst);
-            self(self, node.rhs.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::CastExpr>) {
-            self(self, node.operand.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::ConcatExpr> ||
-                               std::is_same_v<T, lang::ReplicateExpr> ||
-                               std::is_same_v<T, lang::StreamExpr>) {
-            for (const auto& el : node.elements) {
-              self(self, el.get(), inst);
-            }
-          }
-        },
-        e->node);
-  };
-
-  auto scan_stmt = [&](auto&& self, const lang::Stmt* st,
-                       const lang::ElaboratedInstance& inst) -> void {
-    if (st == nullptr) {
-      return;
+    void Chain(const lang::CompactVector<lang::ScopeSegment>& chain) {
+      for (const auto& seg : chain)
+        if (!seg.param_args.empty())
+          Args(seg.param_args), RegSpec(seg.name, seg.param_args);
     }
-    std::visit(
-        [&](const auto& node) {
-          using T = std::decay_t<decltype(node)>;
-          if constexpr (std::is_same_v<T, lang::BlockStmt>) {
-            for (const lang::VarDecl& lv : node.local_vars) {
-              if (!lv.type.class_param_args.empty()) {
-                register_spec_for_inst(lv.type.type_name, lv.type.class_param_args, inst);
+    void Type(const lang::DataType& dt) {
+      if (!dt.class_param_args.empty())
+        Args(dt.class_param_args), RegSpec(dt.type_name, dt.class_param_args);
+      for (const auto& rd : dt.packed_dims)
+        Expr(rd.msb.get()), Expr(rd.lsb.get());
+      for (const auto& sf : dt.struct_fields) {
+        if (sf.type)
+          Type(*sf.type);
+        Expr(sf.default_init.get());
+      }
+      if (dt.enum_base)
+        Type(*dt.enum_base);
+      Expr(dt.type_op_expr.get());
+    }
+    void Expr(const lang::Expr* e) {
+      if (!e)
+        return;
+      std::visit(
+          [&](const auto& n) {
+            using T = std::decay_t<decltype(n)>;
+            if constexpr (std::is_same_v<T, lang::IdentExpr>)
+              Chain(n.scope_chain);
+            else if constexpr (std::is_same_v<T, lang::NewExpr>) {
+              Chain(n.scope_chain), Expr(n.array_size.get());
+              for (const auto& a : n.args)
+                Expr(a.get());
+            } else if constexpr (std::is_same_v<T, lang::CastExpr>) {
+              Chain(n.scope_chain);
+              if (n.target_data_type)
+                Type(*n.target_data_type);
+              Expr(n.width_expr.get()), Expr(n.operand.get());
+            } else if constexpr (std::is_same_v<T, lang::AssignPatternExpr>) {
+              Chain(n.scope_chain);
+              if (n.target_data_type)
+                Type(*n.target_data_type);
+              Expr(n.size_expr.get());
+              for (const auto& it : n.items)
+                Expr(it.key_expr.get()), Expr(it.value.get());
+            } else if constexpr (std::is_same_v<T, lang::TypeArgExpr>) {
+              if (n.type)
+                Type(*n.type);
+            } else if constexpr (std::is_same_v<T, lang::TypeOpExpr>) {
+              if (n.data_type)
+                Type(*n.data_type);
+              Expr(n.expr.get());
+            } else if constexpr (std::is_same_v<T, lang::InsideExpr>) {
+              Expr(n.value.get());
+              for (const auto& r : n.ranges)
+                Expr(r.low.get()), Expr(r.high.get());
+            } else if constexpr (std::is_same_v<T, lang::MemberExpr>)
+              Expr(n.base.get());
+            else if constexpr (std::is_same_v<T, lang::IndexExpr>)
+              Expr(n.base.get()), Expr(n.index.get());
+            else if constexpr (std::is_same_v<T, lang::SliceExpr>)
+              Expr(n.base.get()), Expr(n.lhs.get()), Expr(n.rhs.get());
+            else if constexpr (std::is_same_v<T, lang::UnaryExpr>)
+              Expr(n.operand.get());
+            else if constexpr (std::is_same_v<T, lang::BinaryExpr> ||
+                               std::is_same_v<T, lang::AssignExpr>)
+              Expr(n.lhs.get()), Expr(n.rhs.get());
+            else if constexpr (std::is_same_v<T, lang::TernaryExpr>)
+              Expr(n.cond.get()), Expr(n.then_expr.get()), Expr(n.else_expr.get());
+            else if constexpr (std::is_same_v<T, lang::CallExpr>) {
+              Expr(n.callee.get()), Expr(n.array_with_expr.get());
+              for (const auto& a : n.args)
+                Expr(a.get());
+            } else if constexpr (std::is_same_v<T, lang::ConcatExpr>) {
+              for (const auto& el : n.elements)
+                Expr(el.get());
+            } else if constexpr (std::is_same_v<T, lang::ReplicateExpr>) {
+              Expr(n.count.get());
+              for (const auto& el : n.elements)
+                Expr(el.get());
+            } else if constexpr (std::is_same_v<T, lang::StreamExpr>) {
+              if (n.slice_type)
+                Type(*n.slice_type);
+              Expr(n.slice_expr.get());
+              for (const auto& el : n.elements)
+                Expr(el.get());
+            }
+          },
+          e->node);
+    }
+    void Vars(std::span<const lang::VarDecl> v) {
+      for (const auto& lv : v)
+        Type(lv.type), Expr(lv.init.get());
+    }
+    void Stmt(const lang::Stmt* st) {
+      if (!st)
+        return;
+      std::visit(
+          [&](const auto& n) {
+            using T = std::decay_t<decltype(n)>;
+            if constexpr (std::is_same_v<T, lang::BlockStmt>) {
+              auto sv_tds = self.block_typedefs_;
+              const auto* sv_imps = self.active_local_imports_;
+              std::vector<lang::ImportDecl> merged;
+              if (!n.local_imports.empty()) {
+                if (sv_imps)
+                  merged = *sv_imps;
+                merged.insert(merged.end(), n.local_imports.begin(), n.local_imports.end());
+                self.active_local_imports_ = &merged;
               }
-              scan_expr(scan_expr, lv.init.get(), inst);
-            }
-            for (const auto& s : node.stmts) {
-              self(self, s.get(), inst);
-            }
-          } else if constexpr (std::is_same_v<T, lang::AssignStmt>) {
-            scan_expr(scan_expr, node.lhs.get(), inst);
-            scan_expr(scan_expr, node.rhs.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::ExprStmt>) {
-            scan_expr(scan_expr, node.expr.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::IfStmt>) {
-            scan_expr(scan_expr, node.cond.get(), inst);
-            self(self, node.then_branch.get(), inst);
-            self(self, node.else_branch.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::ForStmt>) {
-            for (const auto& iv : node.init_vars) {
-              scan_expr(scan_expr, iv.init.get(), inst);
-            }
-            for (const auto& is : node.init_stmts) {
-              self(self, is.get(), inst);
-            }
-            scan_expr(scan_expr, node.cond.get(), inst);
-            for (const auto& ss : node.step_stmts) {
-              self(self, ss.get(), inst);
-            }
-            self(self, node.body.get(), inst);
-          } else if constexpr (std::is_same_v<T, lang::ForkStmt>) {
-            for (const auto& br : node.branches) {
-              self(self, br.get(), inst);
-            }
-          } else if constexpr (std::is_same_v<T, lang::CaseStmt>) {
-            scan_expr(scan_expr, node.selector.get(), inst);
-            for (const auto& ci : node.items) {
-              self(self, ci.body.get(), inst);
-            }
-          } else if constexpr (std::is_same_v<T, lang::WhileStmt> ||
-                               std::is_same_v<T, lang::RepeatStmt> ||
-                               std::is_same_v<T, lang::ForeverStmt> ||
+              for (const auto& td : n.local_typedefs)
+                if (td) {
+                  Type(td->type);
+                  if (!td->name.empty())
+                    self.block_typedefs_.insert_or_assign(td->name,
+                                                          self.ResolveDataTypeFull(td->type, sidx));
+                }
+              Vars(n.local_vars);
+              for (const auto& s : n.stmts)
+                Stmt(s.get());
+              self.active_local_imports_ = sv_imps;
+              self.block_typedefs_ = std::move(sv_tds);
+            } else if constexpr (std::is_same_v<T, lang::AssignStmt>)
+              Expr(n.lhs.get()), Expr(n.rhs.get());
+            else if constexpr (std::is_same_v<T, lang::ExprStmt>)
+              Expr(n.expr.get());
+            else if constexpr (std::is_same_v<T, lang::ReturnStmt>)
+              Expr(n.value.get());
+            else if constexpr (std::is_same_v<T, lang::IfStmt>)
+              Expr(n.cond.get()), Stmt(n.then_branch.get()), Stmt(n.else_branch.get());
+            else if constexpr (std::is_same_v<T, lang::ForStmt>) {
+              Vars(n.init_vars);
+              for (const auto& s : n.init_stmts)
+                Stmt(s.get());
+              Expr(n.cond.get());
+              for (const auto& s : n.step_stmts)
+                Stmt(s.get());
+              Stmt(n.body.get());
+            } else if constexpr (std::is_same_v<T, lang::ForeachStmt>)
+              Expr(n.array_expr.get()), Stmt(n.body.get());
+            else if constexpr (std::is_same_v<T, lang::ForkStmt>) {
+              Vars(n.locals);
+              for (const auto& br : n.branches)
+                Stmt(br.get());
+            } else if constexpr (std::is_same_v<T, lang::CaseStmt>) {
+              Expr(n.selector.get());
+              for (const auto& ci : n.items) {
+                for (const auto& p : ci.patterns)
+                  Expr(p.get());
+                Stmt(ci.body.get());
+              }
+            } else if constexpr (std::is_same_v<T, lang::WhileStmt> ||
+                                 std::is_same_v<T, lang::WaitStmt>)
+              Expr(n.cond.get()), Stmt(n.body.get());
+            else if constexpr (std::is_same_v<T, lang::RepeatStmt>)
+              Expr(n.count.get()), Stmt(n.body.get());
+            else if constexpr (std::is_same_v<T, lang::ForeverStmt> ||
                                std::is_same_v<T, lang::DelayStmt> ||
-                               std::is_same_v<T, lang::EventCtrlStmt>) {
-            self(self, node.body.get(), inst);
-          }
-        },
-        st->node);
-  };
-
-  auto scan_sub = [&](const lang::SubprogramDecl& sub, const lang::ElaboratedInstance& inst) {
-    if (!sub.return_type.class_param_args.empty()) {
-      register_spec_for_inst(sub.return_type.type_name, sub.return_type.class_param_args, inst);
+                               std::is_same_v<T, lang::EventCtrlStmt>)
+              Stmt(n.body.get());
+          },
+          st->node);
     }
-    for (const lang::SubprogramArg& arg : sub.args) {
-      if (!arg.type.class_param_args.empty()) {
-        register_spec_for_inst(arg.type.type_name, arg.type.class_param_args, inst);
+    void Sub(const lang::SubprogramDecl& sub) {
+      auto sv_tds = self.block_typedefs_;
+      const auto* sv_imps = self.active_local_imports_;
+      std::vector<lang::ImportDecl> merged;
+      if (!sub.local_imports.empty()) {
+        if (sv_imps)
+          merged = *sv_imps;
+        merged.insert(merged.end(), sub.local_imports.begin(), sub.local_imports.end());
+        self.active_local_imports_ = &merged;
       }
-      scan_expr(scan_expr, arg.default_value.get(), inst);
-    }
-    for (const lang::TypedefDecl& td : sub.local_typedefs) {
-      if (!td.type.class_param_args.empty()) {
-        register_spec_for_inst(td.type.type_name, td.type.class_param_args, inst);
+      for (const auto& td : sub.local_typedefs) {
+        Type(td.type);
+        if (!td.name.empty())
+          self.block_typedefs_.insert_or_assign(td.name, self.ResolveDataTypeFull(td.type, sidx));
       }
+      Type(sub.return_type);
+      for (const auto& arg : sub.args)
+        Type(arg.type), Expr(arg.default_value.get());
+      Vars(sub.local_vars);
+      for (const auto& st : sub.body)
+        Stmt(st.get());
+      self.active_local_imports_ = sv_imps;
+      self.block_typedefs_ = std::move(sv_tds);
     }
-    for (const lang::VarDecl& lv : sub.local_vars) {
-      if (!lv.type.class_param_args.empty()) {
-        register_spec_for_inst(lv.type.type_name, lv.type.class_param_args, inst);
+    void Items(std::span<const lang::ModuleItem> items) {
+      for (const auto& item : items) {
+        if (const auto* vd = std::get_if<lang::VarDecl>(&item.node))
+          Type(vd->type), Expr(vd->init.get());
+        else if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node))
+          Type(td->type);
+        else if (const auto* gif = std::get_if<lang::GenerateIfDecl>(&item.node))
+          Items(gif->then_items), Items(gif->else_items);
+        else if (const auto* gfor = std::get_if<lang::GenerateForDecl>(&item.node))
+          Items(gfor->body_items);
       }
-      scan_expr(scan_expr, lv.init.get(), inst);
-    }
-    for (const auto& st : sub.body) {
-      scan_stmt(scan_stmt, st.get(), inst);
     }
   };
 
   auto walk_inst = [&](auto&& self, const lang::ElaboratedInstance& inst) -> void {
-    if (inst.decl != nullptr) {
-      for (const lang::ModuleItem& item : inst.decl->items) {
-        if (const auto* vd = std::get_if<lang::VarDecl>(&item.node);
-            vd != nullptr && !vd->type.class_param_args.empty()) {
-          register_spec_for_inst(vd->type.type_name, vd->type.class_param_args, inst);
-        } else if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
-                   td != nullptr && !td->type.class_param_args.empty()) {
-          register_spec_for_inst(td->type.type_name, td->type.class_param_args, inst);
-        }
-      }
-    }
+    const ScopedTempInstScope inst_guard(scopes_, scope_by_elab_, inst_local_classes_, &inst);
+    InstScanner sc{*this, inst, inst_guard.sidx};
+    if (inst.decl)
+      sc.Items(inst.decl->items);
     for (const lang::ClassDecl* cls : inst.Classes()) {
-      if (cls == nullptr || !cls->params.empty()) {
+      if (!cls || !cls->params.empty())
         continue;
-      }
-      if (!cls->base_name.empty() && !cls->base_param_args.empty()) {
-        register_spec_for_inst(cls->base_name, cls->base_param_args, inst);
-      }
-      for (const lang::TypedefDecl& td : cls->typedefs) {
-        if (!td.type.class_param_args.empty()) {
-          register_spec_for_inst(td.type.type_name, td.type.class_param_args, inst);
-        }
-      }
-      for (const lang::VarDecl& f : cls->fields) {
-        if (!f.type.class_param_args.empty()) {
-          register_spec_for_inst(f.type.type_name, f.type.class_param_args, inst);
-        }
-        scan_expr(scan_expr, f.init.get(), inst);
-      }
-      for (const lang::SubprogramDecl& m : cls->methods) {
-        scan_sub(m, inst);
-      }
+      if (!cls->base_name.empty() && !cls->base_param_args.empty())
+        sc.RegSpec(cls->base_name, cls->base_param_args);
+      for (const auto& td : cls->typedefs)
+        sc.Type(td.type);
+      sc.Vars(cls->fields);
+      for (const auto& m : cls->methods)
+        sc.Sub(m);
     }
-    for (const lang::ProcessDecl* p : inst.Processes()) {
-      if (p != nullptr) {
-        scan_stmt(scan_stmt, p->body.get(), inst);
-      }
+    const auto& procs = inst.Processes();
+    const auto& proc_gen_ctxs = inst.ProcessGenCtxs();
+    for (size_t pi = 0u; pi < procs.size(); ++pi) {
+      if (!procs[pi])
+        continue;
+      const lang::GenerateContext* gctx =
+          pi < proc_gen_ctxs.size() ? proc_gen_ctxs[pi].get() : nullptr;
+      const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
+      sc.Stmt(procs[pi]->body.get());
     }
-    for (const lang::SubprogramDecl* sub : inst.Subprograms()) {
-      if (sub != nullptr) {
-        scan_sub(*sub, inst);
-      }
-    }
-    for (const lang::ElaboratedInstance& child : inst.children) {
+    for (const lang::SubprogramDecl* sub : inst.Subprograms())
+      if (sub)
+        sc.Sub(*sub);
+    for (const lang::ElaboratedInstance& child : inst.children)
       self(self, child);
-    }
   };
 
-  for (const lang::ElaboratedInstance& root : elab_.roots) {
+  for (const lang::ElaboratedInstance& root : elab_.roots)
     walk_inst(walk_inst, root);
-  }
-  // Discover parameterized class specializations introduced by package and `$unit` typedefs
-  // (e.g. `typedef base_seq#(cfg_t, reg_t) base_cfg_seq_t;`).
-  auto strip_pkg_pfx = [&](std::string_view raw) -> std::string_view {
-    if (const size_t sep = raw.rfind("::"); sep != std::string_view::npos) {
-      const std::string_view pfx = raw.substr(0u, sep);
-      if (pfx == "$unit" || elab_.packages.contains(std::string(pfx))) {
-        return raw.substr(sep + 2u);
-      }
-    }
-    return raw;
-  };
   for (const auto& [pname, pdecl] : elab_.packages) {
-    if (pdecl == nullptr) {
+    if (!pdecl)
       continue;
-    }
     const ScopedPkgCtx pkg_guard(current_pkg_ctx_, pname);
-    for (const lang::ModuleItem& item : pdecl->items) {
+    for (const auto& item : pdecl->items)
       if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
-          td != nullptr && td->type.kind == lang::BaseTypeKind::kNamed &&
-          !td->type.class_param_args.empty()) {
+          td && td->type.kind == lang::BaseTypeKind::kNamed && !td->type.class_param_args.empty())
         InstantiateNestedClassSpec(strip_pkg_pfx(td->type.type_name), td->type.class_param_args);
-      }
-    }
   }
-  {
-    const ScopedPkgCtx pkg_guard(current_pkg_ctx_, std::string{});
-    for (const lang::ModuleItem& item : unit_items_) {
-      if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
-          td != nullptr && td->type.kind == lang::BaseTypeKind::kNamed &&
-          !td->type.class_param_args.empty()) {
-        InstantiateNestedClassSpec(strip_pkg_pfx(td->type.type_name), td->type.class_param_args);
-      }
-    }
-  }
+  const ScopedPkgCtx pkg_guard(current_pkg_ctx_, std::string{});
+  for (const auto& item : unit_items_)
+    if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
+        td && td->type.kind == lang::BaseTypeKind::kNamed && !td->type.class_param_args.empty())
+      InstantiateNestedClassSpec(strip_pkg_pfx(td->type.type_name), td->type.class_param_args);
 }
 
 void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
                                          const std::vector<lang::ClassParamArg>& ast_args) {
-  if (ast_args.empty() || design_.classes.size() >= 4096u) {
+  if (ast_args.empty() || design_.classes.size() >= 32768u) {
     return;
   }
   if (const size_t sep = base_name.rfind("::"); sep != std::string_view::npos) {
@@ -718,62 +755,6 @@ ResolvedBaseTypedef Lowerer::ResolveTypedefChainForBase(ClassId cid, std::string
   std::string out_bare;
   strip_pkg_prefix(cur_name, out_pkg, out_bare);
   return {.base_name = out_bare, .def_pkg = search_pkg, .param_args = nullptr};
-}
-
-ClassId Lowerer::ResolveOrInstantiateClassSpec(std::string_view base_name,
-                                               const std::vector<lang::ClassParamArg>& args,
-                                               std::optional<size_t> sidx, bool allow_instantiate) {
-  std::string mangled = ResolveClassSpecMangledName(base_name, args, sidx);
-  if (const auto bit = design_.class_by_name.find(mangled); bit != design_.class_by_name.end()) {
-    return bit->second;
-  }
-  if (!allow_instantiate) {
-    return ClassId::Invalid();
-  }
-  const size_t prev_n = design_.classes.size();
-  InstantiateNestedClassSpec(base_name, args);
-  for (size_t ni = prev_n; ni < design_.classes.size(); ++ni) {
-    PopulateClassLocalParamsAndTypedefs(design_.classes[ni].id, *class_ast_by_id_[ni]);
-  }
-  mangled = ResolveClassSpecMangledName(base_name, args, sidx);
-  if (const auto bit = design_.class_by_name.find(mangled); bit != design_.class_by_name.end()) {
-    return bit->second;
-  }
-  return ClassId::Invalid();
-}
-
-ClassId Lowerer::ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) {
-  if (cls.base_name.empty()) {
-    return ClassId::Invalid();
-  }
-  const bool is_concrete = cls.params.empty() || design_.classes[cid.Index()].name != cls.name;
-  // IEEE 1800-2023 §8.25: Base class may be a class type parameter, class-local typedef, or
-  // package/`$unit`/scope typedef of a (possibly parameterized) class.
-  const ResolvedBaseTypedef resolved = ResolveTypedefChainForBase(cid, cls.base_name, std::nullopt);
-  if (!cls.base_param_args.empty()) {
-    if (const ClassId spec_id = ResolveOrInstantiateClassSpec(
-            resolved.base_name, cls.base_param_args, std::nullopt, is_concrete);
-        spec_id.IsValid()) {
-      return spec_id;
-    }
-  } else if (resolved.param_args != nullptr && !resolved.param_args->empty()) {
-    const ScopedPkgCtx td_pkg_guard(current_pkg_ctx_, resolved.def_pkg);
-    if (const ClassId spec_id = ResolveOrInstantiateClassSpec(
-            resolved.base_name, *resolved.param_args, std::nullopt, is_concrete);
-        spec_id.IsValid()) {
-      return spec_id;
-    }
-  }
-  if (const auto bit = LookupClassByName(resolved.base_name, std::nullopt); bit.has_value()) {
-    return *bit;
-  }
-  if (const size_t hash_pos = resolved.base_name.find("#("); hash_pos != std::string::npos) {
-    const std::string tmpl = resolved.base_name.substr(0, hash_pos);
-    if (const auto bit = design_.class_by_name.find(tmpl); bit != design_.class_by_name.end()) {
-      return bit->second;
-    }
-  }
-  return ClassId::Invalid();
 }
 
 }  // namespace svpp::frontend::detail

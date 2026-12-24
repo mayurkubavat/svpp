@@ -238,14 +238,15 @@ struct QueryDimState {
       PushWidth(arr.elem_width);
   }
   void AppendSimSignal(const ir::SimSignal& s, const lang::ResolvedType* sig_type) {
+    if (sig_type && sig_type->unpacked_dims.size() >= 2u && s.fixed_array_size > 0u)
+      return AppendResolvedType(*sig_type, true);
     const bool emitted = PushFixedAndDyn(s.fixed_array_size, s.fixed_array_lo,
                                          s.fixed_array_descending, s.hvl_kind, s.hvl_elem_kind);
     if (sig_type)
       AppendResolvedType(*sig_type, !emitted);
     else if (s.hvl_kind == ir::HvlKind::kString || (emitted && s.hvl_elem_is_string))
       PushStringDim();
-    else if (s.hvl_kind == ir::HvlKind::kNone && !s.is_real &&
-             (s.width > 1u || s.msb != 0 || s.lsb != 0))
+    else if (s.hvl_kind == ir::HvlKind::kNone && !s.is_real && (s.width > 1u || s.msb || s.lsb))
       PushPacked(s.msb, s.lsb);
     else if (emitted && !s.hvl_elem_is_real)
       PushWidth(s.hvl_elem_width);
@@ -256,14 +257,12 @@ struct QueryDimState {
       return AppendAggregate(**ag, pt), true;
     if (const auto* av = FindPtr(tbl.array_params, name))
       return AppendArrayParam(*av, pt), true;
-    if (pt) {
-      if (pt->kind == lang::BaseTypeKind::kString && pt->unpacked_dims.empty())
-        if (const auto* pv = FindPtr(tbl.params, name))
-          return PushConstValue(*pv), true;
+    if (pt && !(pt->kind == lang::BaseTypeKind::kString && pt->unpacked_dims.empty()))
       return AppendResolvedType(*pt, true), true;
-    }
     if (const auto* pv = FindPtr(tbl.params, name))
       return PushConstValue(*pv), true;
+    if (pt)
+      return AppendResolvedType(*pt, true), true;
     return false;
   }
 };

@@ -738,18 +738,20 @@ Result<ir::IrExprPtr> Lowerer::LowerCastExprExt(const lang::CastExpr& node,
   } else if (node.target_type == "string") {
     cast.to_string = true;
   } else if (!node.target_type.empty() && !TryApplyBuiltinCast(node.target_type, cast)) {
-    lang::DataType named_dt;
-    named_dt.kind = lang::BaseTypeKind::kNamed;
-    named_dt.type_name = node.target_type;
+    lang::DataType named_dt{.kind = lang::BaseTypeKind::kNamed,
+                            .type_name = lang::CompactString(node.target_type),
+                            .package_name = lang::CompactString(node.package_scope)};
     lang::ResolvedType rt = ResolveDataTypeFull(named_dt, sidx);
+    if (rt.kind == lang::BaseTypeKind::kNamed && rt.struct_fields.empty() &&
+        rt.enum_members.empty() &&
+        (LookupClassByName(rt.type_name, sidx) || LookupClassByName(node.target_type, sidx)))
+      return LowerExpr(*node.operand, sidx, fb, nullptr, pkg_ctx);
     if (rt.kind == lang::BaseTypeKind::kString) {
       cast.to_string = true;
     } else if (rt.kind == lang::BaseTypeKind::kReal) {
-      cast.target_width = 64;
-      cast.to_real = true;
+      cast.target_width = 64, cast.to_real = true;
     } else {
-      cast.target_width = rt.width;
-      cast.target_signed = rt.is_signed;
+      cast.target_width = rt.width, cast.target_signed = rt.is_signed,
       cast.to_two_state = !rt.four_state;
     }
     type_hint = std::move(rt);

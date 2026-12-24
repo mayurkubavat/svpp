@@ -327,11 +327,10 @@ Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
           if (dyn_arrays.contains(node.array_name)) {
             return OkStatus();
           }
-          const size_t sz =
-              lc.array_sizes.contains(node.array_name) ? lc.array_sizes.at(node.array_name) : 0u;
+          const ForeachIterRange rng = ResolveForeachRange(node.array_name, lc.array_sizes);
           const auto saved = lc.iter_env;
-          for (size_t i = 0; i < sz; ++i) {
-            lc.iter_env[node.iter_var] = static_cast<int64_t>(i);
+          for (size_t i = 0; i < rng.count; ++i) {
+            lc.iter_env[node.iter_var] = rng.start + static_cast<int64_t>(i) * rng.step;
             for (const ir::ConstraintItem& sub : node.body) {
               SVPP_RETURN_IF_ERROR(
                   EmitPhase1ConstraintItem(lc, bname, sub, guard, block_soft, dyn_arrays));

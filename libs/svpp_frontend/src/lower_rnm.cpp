@@ -5,6 +5,9 @@
  */
 #include <fmt/format.h>
 
+#include <array>
+#include <cmath>
+
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
@@ -156,11 +159,13 @@ Status Lowerer::BindNettypeResolutionFunctions() {
                         nt_name, resolve_fn, arg0.name),
             loc));
       }
-      const std::string saved_pkg = current_pkg_ctx_;
-      current_pkg_ctx_ = ps_found->pkg_name;
-      const lang::ResolvedType ret_rt = ResolveDataTypeFull(decl.return_type, ps_found->scope_idx);
-      const lang::ResolvedType arg_rt = ResolveDataTypeFull(arg0.type, ps_found->scope_idx);
-      current_pkg_ctx_ = saved_pkg;
+      lang::ResolvedType ret_rt;
+      lang::ResolvedType arg_rt;
+      {
+        const ScopedPkgCtx pkg_guard(current_pkg_ctx_, ps_found->pkg_name);
+        ret_rt = ResolveDataTypeFull(decl.return_type, ps_found->scope_idx);
+        arg_rt = ResolveDataTypeFull(arg0.type, ps_found->scope_idx);
+      }
 
       const bool nt_is_real = (rt.kind == lang::BaseTypeKind::kReal);
       const bool ret_is_real = (ret_rt.kind == lang::BaseTypeKind::kReal);
@@ -193,10 +198,11 @@ Status Lowerer::BindNettypeResolutionFunctions() {
     for (const lang::ModuleItem& item : pdecl->items) {
       if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
           td != nullptr && td->is_nettype && !td->nettype_resolve_fn.empty()) {
-        const std::string saved_pkg = current_pkg_ctx_;
-        current_pkg_ctx_ = pname;
-        const lang::ResolvedType rt = ResolveDataTypeFull(td->type, std::nullopt);
-        current_pkg_ctx_ = saved_pkg;
+        lang::ResolvedType rt;
+        {
+          const ScopedPkgCtx pkg_guard(current_pkg_ctx_, pname);
+          rt = ResolveDataTypeFull(td->type, std::nullopt);
+        }
         const std::string rpkg = td->nettype_resolve_pkg.empty() ? pname : td->nettype_resolve_pkg;
         SVPP_ASSIGN_OR_RETURN(const uint32_t ignored_id,
                               validate_resolution_fn(rt, td->name, rpkg, td->nettype_resolve_fn,
@@ -283,6 +289,110 @@ Status Lowerer::BindNettypeResolutionFunctions() {
     }
   }
   return OkStatus();
+}
+
+std::string UnpackLogicToString(const Logic4& lv) {
+  std::string out;
+  const uint32_t w = lv.Width();
+  for (uint32_t bi = (w + 7u) / 8u; bi > 0u; --bi) {
+    uint8_t ch = 0u;
+    for (uint32_t b = 0u, lo = (bi - 1u) * 8u; b < 8u && lo + b < w; ++b)
+      if (lv.Bit(lo + b) == Bit4::kOne)
+        ch |= static_cast<uint8_t>(1u << b);
+    if (ch != 0u)
+      out.push_back(static_cast<char>(ch));
+  }
+  return out;
+}
+
+std::optional<Result<Logic4>> Lowerer::EvalStaticStringCmpOrLen(const lang::Expr& e, size_t sidx,
+                                                                const LocalFrameBuilder* fb) const {
+  if (const auto* b = std::get_if<lang::BinaryExpr>(&e.node); b && b->lhs && b->rhs) {
+    using Op = lang::BinaryOp;
+    if (b->op == Op::kEq || b->op == Op::kNeq || b->op == Op::kCaseEq || b->op == Op::kCaseNeq ||
+        b->op == Op::kLt || b->op == Op::kLe || b->op == Op::kGt || b->op == Op::kGe) {
+      const bool is_rel =
+          (b->op == Op::kLt || b->op == Op::kLe || b->op == Op::kGt || b->op == Op::kGe);
+      if (is_rel && std::holds_alternative<lang::StringLiteralExpr>(b->lhs->node) &&
+          std::holds_alternative<lang::StringLiteralExpr>(b->rhs->node))
+        return std::nullopt;
+      if (auto ls = EvalStaticString(*b->lhs, sidx, fb)) {
+        if (auto rs = EvalStaticString(*b->rhs, sidx, fb)) {
+          const bool cmp = (b->op == Op::kEq || b->op == Op::kCaseEq)     ? (*ls == *rs)
+                           : (b->op == Op::kNeq || b->op == Op::kCaseNeq) ? (*ls != *rs)
+                           : (b->op == Op::kLt)                           ? (*ls < *rs)
+                           : (b->op == Op::kLe)                           ? (*ls <= *rs)
+                           : (b->op == Op::kGt)                           ? (*ls > *rs)
+                                                                          : (*ls >= *rs);
+          return Result<Logic4>(Logic4::FromU64(1u, cmp ? 1u : 0u, false));
+        }
+      }
+    }
+  }
+  const lang::MemberExpr* len_mem = nullptr;
+  if (const auto* call = std::get_if<lang::CallExpr>(&e.node);
+      call && call->callee && call->args.empty())
+    len_mem = std::get_if<lang::MemberExpr>(&call->callee->node);
+  else
+    len_mem = std::get_if<lang::MemberExpr>(&e.node);
+  if (len_mem && len_mem->base && len_mem->member == "len")
+    if (auto sv = EvalStaticString(*len_mem->base, sidx, fb))
+      return Result<Logic4>(Logic4::FromU64(32u, static_cast<uint64_t>(sv->size()), true));
+  return std::nullopt;
+}
+
+std::optional<Result<Logic4>> Lowerer::EvalStaticBitVecSysFunc(const lang::CallExpr& call,
+                                                               const lang::IdentExpr& cid,
+                                                               size_t sidx,
+                                                               const LocalFrameBuilder* fb) const {
+  if (!cid.package_scope.empty() || !cid.scope_chain.empty())
+    return std::nullopt;
+  if (cid.name == "$signed" && call.args.size() == 1u && call.args[0]) {
+    SVPP_ASSIGN_OR_RETURN(Logic4 v, EvalStaticLogic(*call.args[0], sidx, fb));
+    return v.Resize(v.Width(), true);
+  }
+  if (cid.name == "$unsigned" && call.args.size() == 1u && call.args[0]) {
+    SVPP_ASSIGN_OR_RETURN(Logic4 v, EvalStaticLogic(*call.args[0], sidx, fb));
+    return v.Resize(v.Width(), false);
+  }
+  if ((cid.name == "$onehot" || cid.name == "$onehot0" || cid.name == "$countones") &&
+      call.args.size() == 1u && call.args[0]) {
+    SVPP_ASSIGN_OR_RETURN(Logic4 v, EvalStaticLogic(*call.args[0], sidx, fb));
+    uint32_t ones = 0u;
+    for (uint32_t b = 0u; b < v.Width(); ++b)
+      if (v.Bit(b) == Bit4::kOne)
+        ++ones;
+    if (cid.name == "$countones")
+      return Logic4::FromU64(32u, ones, true);
+    return Logic4::FromU64(1u, (cid.name == "$onehot" ? ones == 1u : ones <= 1u) ? 1u : 0u, false);
+  }
+  if (cid.name == "$countbits" && call.args.size() >= 2u && call.args[0]) {
+    SVPP_ASSIGN_OR_RETURN(Logic4 v, EvalStaticLogic(*call.args[0], sidx, fb));
+    std::array<bool, 4> match{false, false, false, false};
+    for (size_t ci = 1u; ci < call.args.size(); ++ci) {
+      if (!call.args[ci])
+        return std::nullopt;
+      SVPP_ASSIGN_OR_RETURN(Logic4 cb, EvalStaticLogic(*call.args[ci], sidx, fb));
+      match[static_cast<size_t>(cb.Bit(0u))] = true;
+    }
+    uint32_t cnt = 0u;
+    for (uint32_t b = 0u; b < v.Width(); ++b)
+      if (match[static_cast<size_t>(v.Bit(b))])
+        ++cnt;
+    return Logic4::FromU64(32u, cnt, true);
+  }
+  if (cid.name == "$isunknown" && call.args.size() == 1u && call.args[0]) {
+    SVPP_ASSIGN_OR_RETURN(Logic4 v, EvalStaticLogic(*call.args[0], sidx, fb));
+    return Logic4::FromU64(1u, v.HasUnknown() ? 1u : 0u, false);
+  }
+  if (cid.name == "$rtoi" && call.args.size() == 1u && call.args[0]) {
+    SVPP_ASSIGN_OR_RETURN(const double dv, EvalStaticReal(*call.args[0], sidx, fb));
+    int64_t iv = 0;
+    if (std::isfinite(dv) && dv >= -9.0e18 && dv <= 9.0e18)
+      iv = static_cast<int64_t>(dv);
+    return Logic4::FromI64(32u, iv, true);
+  }
+  return std::nullopt;
 }
 
 }  // namespace svpp::frontend::detail

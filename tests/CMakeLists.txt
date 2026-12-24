@@ -803,7 +803,8 @@ gtest_discover_tests(svpp_packed_slice_clip_test)
 add_executable(svpp_uvm_tb_lowering_test svpp_uvm_tb_lowering_test.cpp
                                          svpp_uvm_tb_lowering_ext_test.cpp
                                          svpp_uvm_verif_lowering_test.cpp
-                                         svpp_uvm_tb_patterns_test.cpp)
+                                         svpp_uvm_tb_patterns_test.cpp
+                                         svpp_uvm_spec_localparam_crv_test.cpp)
 target_link_libraries(svpp_uvm_tb_lowering_test PRIVATE
   svpp::frontend svpp::sim GTest::gtest_main)
 if(SVPP_HAS_CRAVE)

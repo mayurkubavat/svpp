@@ -58,9 +58,9 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
   for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
     ir::SimClassDef& cdef = design_.classes[ci];
     const lang::ClassDecl* cast = class_ast_by_id_[ci];
-    current_class_ = cdef.id;
-    const std::string saved_pkg = current_pkg_ctx_;
-    current_pkg_ctx_ = (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{};
+    const ScopedClassCtx cls_guard(current_class_, cdef.id);
+    const ScopedPkgCtx pkg_guard(
+        current_pkg_ctx_, (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{});
     for (const lang::SubprogramDecl& m : cast->methods) {
       const ir::ClassMemberAccess macc{
           .is_local = m.is_local, .is_protected = m.is_protected, .owner_class = cdef.id};
@@ -131,8 +131,6 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
           .decl = impl_decl,
       });
     }
-    current_pkg_ctx_ = saved_pkg;
-    current_class_ = ClassId::Invalid();
   }
   for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
     std::vector<size_t> chain;
@@ -178,7 +176,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
 
   // 1. Package subprograms (skipping out-of-block `Class::method` already bound above).
   for (const auto& [pname, pdecl] : elab_.packages) {
-    current_pkg_ctx_ = pname;
+    const ScopedPkgCtx pkg_guard(current_pkg_ctx_, pname);
     for (const lang::ModuleItem& item : pdecl->items) {
       if (const auto* sub = std::get_if<lang::SubprogramDecl>(&item.node); sub != nullptr) {
         if (sub->name.find("::") != std::string::npos) {
@@ -191,7 +189,6 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       }
     }
   }
-  current_pkg_ctx_.clear();
 
   // 1b. Import `$unit`-level `import pkg::*;` subprograms into `unit_subprograms_`.
   for (const lang::ImportDecl& imp : elab_.unit_imports) {
@@ -745,7 +742,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
       SVPP_RETURN_IF_ERROR(LowerConstructorBody(ps, fb, ir_sub));
     } else {
       for (const lang::StmtPtr& st : sub.body) {
-        current_class_ = ps.owner_class;
+        const ScopedClassCtx cls_guard(current_class_, ps.owner_class);
         auto st_res = LowerStmt(*st, ps.scope_idx, &fb, eff_pkg);
         if (!st_res.has_value()) {
           if (!Recovering()) {

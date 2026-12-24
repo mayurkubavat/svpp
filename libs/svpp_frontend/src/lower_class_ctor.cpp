@@ -259,7 +259,7 @@ Status Lowerer::LowerConstructorBody(const PendingSubprogram& ps, LocalFrameBuil
 
   //   3. Execute the remaining statements of the constructor body.
   for (size_t i = body_start; i < sub.body.size(); ++i) {
-    current_class_ = ps.owner_class;
+    const ScopedClassCtx cls_guard(current_class_, ps.owner_class);
     auto st_res = LowerStmt(*sub.body[i], ps.scope_idx, &fb, ps.pkg_name);
     if (!st_res.has_value()) {
       if (!Recovering()) {
@@ -279,9 +279,8 @@ Status Lowerer::LowerSynthesizedConstructors() {
     const ir::SimClassDef& cdef = design_.classes[sc.class_id.Index()];
     LocalFrameBuilder fb;
     fb.slots = &ir_sub.locals;
-    current_class_ = sc.class_id;
-    const std::string saved_pkg = current_pkg_ctx_;
-    current_pkg_ctx_ = sc.pkg_name;
+    const ScopedClassCtx cls_guard(current_class_, sc.class_id);
+    const ScopedPkgCtx pkg_guard(current_pkg_ctx_, sc.pkg_name);
 
     if (cdef.base_class.IsValid()) {
       const ir::SimClassDef& base_def = design_.classes[cdef.base_class.Index()];
@@ -293,11 +292,8 @@ Status Lowerer::LowerSynthesizedConstructors() {
             ir::IrStmt{.node = std::move(implicit_sup), .loc = ir_sub.loc}));
       }
     }
-    const Status st =
-        EmitOwnClassFieldInits(sc.class_id, sc.scope_idx, &fb, sc.pkg_name, ir_sub.body);
-    current_class_ = ClassId::Invalid();
-    current_pkg_ctx_ = saved_pkg;
-    SVPP_RETURN_IF_ERROR(st);
+    SVPP_RETURN_IF_ERROR(
+        EmitOwnClassFieldInits(sc.class_id, sc.scope_idx, &fb, sc.pkg_name, ir_sub.body));
   }
   return OkStatus();
 }
@@ -421,6 +417,37 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
       if (const auto tit = scopes_[*sidx].signal_types.find(sname);
           tit != scopes_[*sidx].signal_types.end()) {
         lhs_type_name = tit->second.type_name;
+      }
+    } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lhs.target); ofl != nullptr) {
+      const ir::SimClassDef* owner_def = nullptr;
+      if (const auto* mem = std::get_if<lang::MemberExpr>(&lhs_ast.node); mem != nullptr) {
+        owner_def = ResolveExprClassDef(*mem->base, sidx, fb);
+      }
+      if (owner_def == nullptr && current_class_.IsValid() &&
+          current_class_.Index() < design_.classes.size()) {
+        owner_def = &design_.classes[current_class_.Index()];
+      }
+      if (owner_def != nullptr && owner_def->id.Index() < class_field_types_.size()) {
+        if (const auto cfit = class_field_types_[owner_def->id.Index()].find(ofl->field_name);
+            cfit != class_field_types_[owner_def->id.Index()].end()) {
+          lhs_type_name = cfit->second.type_name;
+        }
+      }
+      if (lhs_type_name.empty() && owner_def != nullptr) {
+        if (const auto fit = owner_def->field_index.find(ofl->field_name);
+            fit != owner_def->field_index.end()) {
+          const ClassId fowner = owner_def->fields[fit->second].owner_class;
+          if (fowner.IsValid() && fowner.Index() < class_ast_by_id_.size() &&
+              class_ast_by_id_[fowner.Index()] != nullptr) {
+            for (const lang::VarDecl& fld : class_ast_by_id_[fowner.Index()]->fields) {
+              if (fld.name == ofl->field_name) {
+                const ScopedClassCtx fcls_guard(current_class_, fowner);
+                lhs_type_name = ResolveAstTypeQuick(fld.type, sidx).type_name;
+                break;
+              }
+            }
+          }
+        }
       }
     }
     const bool is_unresolved_spec =

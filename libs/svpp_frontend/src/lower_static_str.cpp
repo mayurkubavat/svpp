@@ -28,20 +28,6 @@ struct DepthGuard {
   DepthGuard& operator=(const DepthGuard&) = delete;
 };
 
-std::string UnpackLogicToString(const Logic4& lv) {
-  std::string out;
-  const uint32_t w = lv.Width();
-  for (uint32_t bi = (w + 7u) / 8u; bi > 0u; --bi) {
-    uint8_t ch = 0u;
-    for (uint32_t b = 0u, lo = (bi - 1u) * 8u; b < 8u && lo + b < w; ++b)
-      if (lv.Bit(lo + b) == Bit4::kOne)
-        ch |= static_cast<uint8_t>(1u << b);
-    if (ch != 0u)
-      out.push_back(static_cast<char>(ch));
-  }
-  return out;
-}
-
 std::string StripZeroPrefix(std::string s, bool zero_w) {
   if (!zero_w)
     return s;
@@ -370,21 +356,67 @@ Result<std::string> Lowerer::EvalStaticString(const lang::Expr& e, size_t sidx,
         const auto pit = elab_.package_aggregate_params.find(p);
         return pit != elab_.package_aggregate_params.end() ? idx_agg(pit->second) : std::nullopt;
       };
+      std::unordered_set<std::string> visited_arr_pkgs;
+      auto search_pkg_str_agg = [&](const std::string& p,
+                                    bool unexp) -> std::optional<std::string> {
+        if (unexp)
+          visited_arr_pkgs.clear();
+        std::optional<std::string> found;
+        (void)VisitPackageGraph(
+            elab_, p, bid->name, visited_arr_pkgs, 0u, unexp,
+            [&](const std::string& pkg) { return (found = idx_pkg_agg(pkg)).has_value(); });
+        return found;
+      };
+      auto search_imp_list = [&](const auto& imps) -> std::optional<std::string> {
+        for (const lang::ImportDecl& imp : imps)
+          if (imp.symbol_name == "*" || imp.symbol_name == bid->name)
+            if (auto sv = search_pkg_str_agg(imp.package_name, false))
+              return sv;
+        return std::nullopt;
+      };
       if (!bid->package_scope.empty() && bid->scope_chain.size() <= 1u) {
-        if (auto sv = idx_pkg_agg(bid->package_scope))
+        if (auto sv = search_pkg_str_agg(bid->package_scope, false))
           return std::move(*sv);
       } else if (unqual) {
+        std::optional<std::string> imp_sv;
+        if (ForEachLocalImportPkg(
+                bid->name,
+                [&](const std::string& p) {
+                  return (imp_sv = search_pkg_str_agg(p, false)).has_value();
+                },
+                eff_fb))
+          return std::move(*imp_sv);
         if (!eff_pkg.empty())
-          if (auto sv = idx_pkg_agg(eff_pkg))
+          if (auto sv = search_pkg_str_agg(eff_pkg, true))
             return std::move(*sv);
-        if (active_gen_ctx_)
+        ClassId w = current_class_;
+        for (uint32_t d = 0u; d < 32u && w.IsValid(); ++d) {
+          if (w.Index() < class_ast_by_id_.size() && class_ast_by_id_[w.Index()])
+            if (auto sv = search_imp_list(class_ast_by_id_[w.Index()]->imports))
+              return std::move(*sv);
+          if (w.Index() < class_pkg_by_id_.size() && !class_pkg_by_id_[w.Index()].empty())
+            if (auto sv = search_pkg_str_agg(class_pkg_by_id_[w.Index()], false))
+              return std::move(*sv);
+          w = (w.Index() < design_.classes.size()) ? design_.classes[w.Index()].base_class
+                                                   : ClassId::Invalid();
+        }
+        if (eff_pkg.empty() && active_gen_ctx_)
           if (auto sv = idx_agg(active_gen_ctx_->aggregate_params))
             return std::move(*sv);
-        if (opt_sidx && scopes_[*opt_sidx].elab)
+        if (eff_pkg.empty() && opt_sidx && scopes_[*opt_sidx].elab) {
           if (const auto* ap = scopes_[*opt_sidx].elab->FindAggregateParam(bid->name); ap && *ap)
             if (const auto* el = lang::IndexAggregate(**ap, idx); el && el->IsString())
               return *el->AsString();
+          if (scopes_[*opt_sidx].elab->decl)
+            for (const auto& item : scopes_[*opt_sidx].elab->decl->items)
+              if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+                  imp && (imp->symbol_name == "*" || imp->symbol_name == bid->name))
+                if (auto sv = search_pkg_str_agg(imp->package_name, false))
+                  return std::move(*sv);
+        }
         if (auto sv = idx_pkg_agg("$unit"))
+          return std::move(*sv);
+        if (auto sv = search_imp_list(elab_.unit_imports))
           return std::move(*sv);
       }
     }
@@ -499,45 +531,9 @@ Result<std::string> Lowerer::EvalStaticString(const lang::Expr& e, size_t sidx,
   return err("non-constant string expression");
 }
 
-std::optional<Result<Logic4>> Lowerer::EvalStaticStringCmpOrLen(const lang::Expr& e, size_t sidx,
-                                                                const LocalFrameBuilder* fb) const {
-  if (const auto* b = std::get_if<lang::BinaryExpr>(&e.node); b && b->lhs && b->rhs) {
-    using Op = lang::BinaryOp;
-    if (b->op == Op::kEq || b->op == Op::kNeq || b->op == Op::kCaseEq || b->op == Op::kCaseNeq ||
-        b->op == Op::kLt || b->op == Op::kLe || b->op == Op::kGt || b->op == Op::kGe) {
-      const bool is_rel =
-          (b->op == Op::kLt || b->op == Op::kLe || b->op == Op::kGt || b->op == Op::kGe);
-      if (is_rel && std::holds_alternative<lang::StringLiteralExpr>(b->lhs->node) &&
-          std::holds_alternative<lang::StringLiteralExpr>(b->rhs->node))
-        return std::nullopt;
-      if (auto ls = EvalStaticString(*b->lhs, sidx, fb)) {
-        if (auto rs = EvalStaticString(*b->rhs, sidx, fb)) {
-          const bool cmp = (b->op == Op::kEq || b->op == Op::kCaseEq)     ? (*ls == *rs)
-                           : (b->op == Op::kNeq || b->op == Op::kCaseNeq) ? (*ls != *rs)
-                           : (b->op == Op::kLt)                           ? (*ls < *rs)
-                           : (b->op == Op::kLe)                           ? (*ls <= *rs)
-                           : (b->op == Op::kGt)                           ? (*ls > *rs)
-                                                                          : (*ls >= *rs);
-          return Result<Logic4>(Logic4::FromU64(1u, cmp ? 1u : 0u, false));
-        }
-      }
-    }
-  }
-  const lang::MemberExpr* len_mem = nullptr;
-  if (const auto* call = std::get_if<lang::CallExpr>(&e.node);
-      call && call->callee && call->args.empty())
-    len_mem = std::get_if<lang::MemberExpr>(&call->callee->node);
-  else
-    len_mem = std::get_if<lang::MemberExpr>(&e.node);
-  if (len_mem && len_mem->base && len_mem->member == "len")
-    if (auto sv = EvalStaticString(*len_mem->base, sidx, fb))
-      return Result<Logic4>(Logic4::FromU64(32u, static_cast<uint64_t>(sv->size()), true));
-  return std::nullopt;
-}
-
 void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& cls,
                                            std::optional<size_t> owner_sidx) {
-  if (!cid.IsValid() || design_.classes.size() >= 4096u)
+  if (!cid.IsValid() || design_.classes.size() >= 32768u)
     return;
   static thread_local std::unordered_set<uint32_t> active_cids;
   const uint32_t cid_idx = static_cast<uint32_t>(cid.Index());
@@ -548,15 +544,44 @@ void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& c
     ~ActiveCidGuard() { active_cids.erase(id); }
   } active_guard{cid_idx};
 
-  const ClassId saved_cls = current_class_;
-  current_class_ = cid;
+  const ScopedClassCtx cls_guard(current_class_, cid);
   const ScopedPkgCtx pkg_guard(current_pkg_ctx_, (cid.Index() < class_pkg_by_id_.size())
                                                      ? class_pkg_by_id_[cid.Index()]
                                                      : std::string{});
 
+  struct ScopedTdImp {
+    Lowerer& s;
+    std::unordered_map<std::string, lang::ResolvedType> prev_td;
+    const std::vector<lang::ImportDecl>* prev_imp;
+    std::vector<lang::ImportDecl> merged;
+    ScopedTdImp(Lowerer& self_ref, const lang::CompactVector<lang::ImportDecl>& add)
+        : s(self_ref), prev_td(self_ref.block_typedefs_), prev_imp(self_ref.active_local_imports_) {
+      if (!add.empty()) {
+        if (prev_imp)
+          merged = *prev_imp;
+        merged.insert(merged.end(), add.begin(), add.end());
+        s.active_local_imports_ = &merged;
+      }
+    }
+    ~ScopedTdImp() { s.block_typedefs_ = std::move(prev_td), s.active_local_imports_ = prev_imp; }
+  };
+
   struct Scanner {
     Lowerer& self;
-    bool Cap() const noexcept { return self.design_.classes.size() >= 4096u; }
+    std::optional<size_t> sidx;
+    bool Cap() const noexcept { return self.design_.classes.size() >= 32768u; }
+    void BindTd(const lang::TypedefDecl& td) {
+      Type(td.type);
+      if (td.name.empty())
+        return;
+      auto rt = self.ResolveDataTypeFull(td.type, sidx);
+      for (const lang::RangeDim& ud : td.unpacked_dims)
+        if (ud.kind == lang::RangeDim::Kind::kQueue || ud.kind == lang::RangeDim::Kind::kDynamic ||
+            ud.kind == lang::RangeDim::Kind::kAssociative)
+          rt.unpacked_dims.push_back(
+              lang::ResolvedUnpackedDim{.kind = ud.kind, .assoc_key_type = ud.assoc_key_type});
+      self.block_typedefs_.insert_or_assign(td.name, std::move(rt));
+    }
     void Args(const lang::CompactVector<lang::ClassParamArg>& pa) {
       for (const lang::ClassParamArg& a : pa)
         if (a.is_type && a.type_val)
@@ -670,9 +695,10 @@ void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& c
           [&](const auto& n) {
             using T = std::decay_t<decltype(n)>;
             if constexpr (std::is_same_v<T, lang::BlockStmt>) {
+              const ScopedTdImp td_guard(self, n.local_imports);
               for (const auto& td : n.local_typedefs)
                 if (td)
-                  Type(td->type);
+                  BindTd(*td);
               Vars(n.local_vars), Stmts(n.stmts);
             } else if constexpr (std::is_same_v<T, lang::ForkStmt>)
               Vars(n.locals), Stmts(n.branches);
@@ -726,14 +752,15 @@ void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& c
           s->node);
     }
     void Sub(const lang::SubprogramDecl& sub) {
+      const ScopedTdImp td_guard(self, sub.local_imports);
+      for (const auto& td : sub.local_typedefs)
+        BindTd(td);
       Type(sub.return_type);
       for (const auto& arg : sub.args)
         Type(arg.type), Expr(arg.default_value.get());
-      for (const auto& td : sub.local_typedefs)
-        Type(td.type);
       Vars(sub.local_vars), Stmts(sub.body);
     }
-  } sc{*this};
+  } sc{*this, owner_sidx};
 
   for (const lang::VarDecl& f : cls.fields)
     sc.Type(f.type), sc.Expr(f.init.get());
@@ -765,7 +792,6 @@ void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& c
         if (sub && sub->name.starts_with(oob_prefix))
           sc.Sub(*sub);
   }
-  current_class_ = saved_cls;
 }
 
 }  // namespace svpp::frontend::detail

@@ -160,13 +160,18 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
   }
 
   // Pass 2: Pre-register all package, class & instance subprogram signatures so
-  // mutually recursive, cross-instance, and coverpoint calls resolve cleanly.
+  // mutually recursive, cross-instance, constraint, and coverpoint calls resolve cleanly.
   if (auto st = RegisterAllSubprogramSignatures(); !st.has_value()) {
     if (!Recovering()) {
       return std::unexpected(std::move(st).error());
     }
     RecordLowerError(st.error());
   }
+
+  // Pass 2a-0: Build all CRV `ConstraintClassIR` blocks (now that scopes, package variables,
+  // class vtables/static methods, and subprogram signatures are registered so class-body
+  // constraints calling pure package/class functions inline cleanly).
+  BuildAllConstraintClassIrs();
 
   // Pass 2a: Lower all `covergroup` bodies (now that scopes, signals, and subprogram signatures
   // are registered so coverpoint expressions calling package/class functions resolve cleanly).

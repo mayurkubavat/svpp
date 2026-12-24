@@ -30,6 +30,7 @@ add_library(
   src/lower_crv_expr.cpp
   src/lower_crv_ext.cpp
   src/lower_crv_func.cpp
+  src/lower_crv_helpers.cpp
   src/lower_static_str.cpp
   src/lower_cov.cpp
   src/lower_cov_ext.cpp
@@ -64,6 +65,8 @@ add_library(
   src/normalize_sva_checker_rand.cpp
   src/lower_real_ip.cpp
   src/lower_real_ip_eval.cpp
+  src/lower_const_eval_ext.cpp
+  src/lower_const_func_eval.cpp
   src/lower_conformance.cpp
   src/lower_conformance_checks.cpp
   src/lower_array_query.cpp

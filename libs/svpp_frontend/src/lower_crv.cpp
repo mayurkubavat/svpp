@@ -24,157 +24,14 @@ std::optional<ResolvedCrvFieldChain> ResolveCrvFieldChain(
     const lang::Expr& expr, const ir::SimClassDef* root_cls,
     const std::vector<ir::SimClassDef>& classes);
 
+uint32_t ComputeFlattenedFixedArraySize(const ir::ClassFieldMeta& fm) noexcept;
+const ir::ClassFieldMeta* ResolveForeachTargetField(
+    std::string_view dotted_name, const ir::SimClassDef* root_cls,
+    const std::vector<ir::SimClassDef>& classes) noexcept;
+
 const lang::Expr*& ActiveRandReceiverSlot() noexcept {
   thread_local const lang::Expr* receiver = nullptr;
   return receiver;
-}
-
-ir::CUnaryOp MapConstraintUnaryOp(lang::UnaryOp op) noexcept {
-  using L = lang::UnaryOp;
-  using C = ir::CUnaryOp;
-  static constexpr std::pair<L, C> kMap[] = {
-      {L::kMinus, C::kMinus},   {L::kBitNot, C::kBitNot},   {L::kLogNot, C::kLogNot},
-      {L::kRedAnd, C::kRedAnd}, {L::kRedNand, C::kRedNand}, {L::kRedOr, C::kRedOr},
-      {L::kRedNor, C::kRedNor}, {L::kRedXor, C::kRedXor},   {L::kRedXnor, C::kRedXnor},
-  };
-  for (const auto& [l, c] : kMap) {
-    if (l == op)
-      return c;
-  }
-  return C::kPlus;
-}
-
-ir::CBinaryOp MapConstraintBinaryOp(lang::BinaryOp op) noexcept {
-  using L = lang::BinaryOp;
-  using C = ir::CBinaryOp;
-  static constexpr std::pair<L, C> kMap[] = {
-      {L::kSub, C::kSub},       {L::kMul, C::kMul},         {L::kDiv, C::kDiv},
-      {L::kMod, C::kMod},       {L::kBitAnd, C::kBitAnd},   {L::kBitOr, C::kBitOr},
-      {L::kBitXor, C::kBitXor}, {L::kBitXnor, C::kBitXnor}, {L::kLogAnd, C::kLogAnd},
-      {L::kLogOr, C::kLogOr},   {L::kImplies, C::kImplies}, {L::kIff, C::kIff},
-      {L::kEq, C::kEq},         {L::kCaseEq, C::kEq},       {L::kWildEq, C::kEq},
-      {L::kNeq, C::kNeq},       {L::kCaseNeq, C::kNeq},     {L::kWildNeq, C::kNeq},
-      {L::kLt, C::kLt},         {L::kLe, C::kLe},           {L::kGt, C::kGt},
-      {L::kGe, C::kGe},         {L::kShl, C::kShl},         {L::kShr, C::kShr},
-      {L::kAShl, C::kAShl},     {L::kAShr, C::kAShr},
-  };
-  for (const auto& [l, c] : kMap) {
-    if (l == op)
-      return c;
-  }
-  return C::kAdd;
-}
-
-uint32_t InferConstraintExprWidth(const ir::ConstraintExpr& ce) noexcept {
-  return std::visit(
-      [](const auto& n) -> uint32_t {
-        using T = std::decay_t<decltype(n)>;
-        if constexpr (std::is_same_v<T, ir::CConstExpr>) {
-          return std::max<uint32_t>(1u, n.value.Width());
-        } else if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
-          return std::max<uint32_t>(1u, n.width);
-        } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
-          return std::max<uint32_t>(1u, n.elem_width);
-        } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
-          return 32u;
-        } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
-          return n.with_expr ? InferConstraintExprWidth(*n.with_expr)
-                             : std::max<uint32_t>(1u, n.elem_width);
-        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
-          return (n.msb >= n.lsb) ? (n.msb - n.lsb + 1u) : 1u;
-        } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
-          return n.target_width > 0u ? n.target_width
-                                     : (n.operand ? InferConstraintExprWidth(*n.operand) : 32u);
-        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
-          return (n.op <= ir::CUnaryOp::kBitNot)
-                     ? (n.operand ? InferConstraintExprWidth(*n.operand) : 32u)
-                     : 1u;
-        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
-          if (n.op >= ir::CBinaryOp::kLogAnd && n.op <= ir::CBinaryOp::kGe)
-            return 1u;
-          if (n.op >= ir::CBinaryOp::kShl)
-            return n.lhs ? InferConstraintExprWidth(*n.lhs) : 32u;
-          return std::max(n.lhs ? InferConstraintExprWidth(*n.lhs) : 1u,
-                          n.rhs ? InferConstraintExprWidth(*n.rhs) : 1u);
-        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
-          return std::max(n.then_expr ? InferConstraintExprWidth(*n.then_expr) : 1u,
-                          n.else_expr ? InferConstraintExprWidth(*n.else_expr) : 1u);
-        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
-          if (n.kind == ir::CSysFunc::kOneHot || n.kind == ir::CSysFunc::kOneHot0)
-            return 1u;
-          if (n.kind == ir::CSysFunc::kSigned || n.kind == ir::CSysFunc::kUnsigned) {
-            return n.arg ? InferConstraintExprWidth(*n.arg) : 32u;
-          }
-          return 32u;
-        } else {
-          return 1u;
-        }
-      },
-      ce.node);
-}
-
-Result<ir::ConstraintExprPtr> BuildConstraintConcat(const std::vector<ir::ConstraintExprPtr>& elems,
-                                                    SourceLoc loc) {
-  auto make_node = [&](ir::ConstraintExprVariant v) -> ir::ConstraintExprPtr {
-    return std::make_shared<ir::ConstraintExpr>(
-        ir::ConstraintExpr{.node = std::move(v), .loc = loc});
-  };
-  if (elems.empty()) {
-    return make_node(ir::CConstExpr{.value = Logic4::Zero(1u, false)});
-  }
-  std::vector<uint32_t> widths;
-  widths.reserve(elems.size());
-  uint64_t total_w64 = 0u;
-  bool all_const = true;
-  for (const ir::ConstraintExprPtr& e : elems) {
-    const uint32_t w = std::max<uint32_t>(1u, InferConstraintExprWidth(*e));
-    widths.push_back(w);
-    total_w64 += w;
-    if (!std::holds_alternative<ir::CConstExpr>(e->node)) {
-      all_const = false;
-    }
-  }
-  if (total_w64 == 0u || total_w64 > 4096u) {
-    return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                       "concatenation width out of range in constraint", loc));
-  }
-  const auto total_w = static_cast<uint32_t>(total_w64);
-  if (all_const) {
-    Logic4 acc = Logic4::Zero(total_w, false);
-    uint32_t shift = 0u;
-    for (size_t k = elems.size(); k-- > 0u;) {
-      const Logic4& cv = std::get<ir::CConstExpr>(elems[k]->node).value;
-      for (uint32_t b = 0u; b < widths[k]; ++b) {
-        acc.SetBit(shift + b, cv.Bit(b));
-      }
-      shift += widths[k];
-    }
-    return make_node(ir::CConstExpr{.value = std::move(acc)});
-  }
-  if (elems.size() == 1u) {
-    return make_node(
-        ir::CCastExpr{.target_width = widths[0], .target_signed = false, .operand = elems[0]});
-  }
-  ir::ConstraintExprPtr acc;
-  uint32_t shift = 0u;
-  for (size_t k = elems.size(); k-- > 0u;) {
-    ir::ConstraintExprPtr part = make_node(
-        ir::CCastExpr{.target_width = widths[k], .target_signed = false, .operand = elems[k]});
-    if (total_w > widths[k]) {
-      part = make_node(ir::CCastExpr{
-          .target_width = total_w, .target_signed = false, .operand = std::move(part)});
-    }
-    if (shift > 0u) {
-      auto sh_amt = make_node(ir::CConstExpr{.value = Logic4::FromU64(32u, shift, false)});
-      part = make_node(ir::CBinaryExpr{
-          .op = ir::CBinaryOp::kShl, .lhs = std::move(part), .rhs = std::move(sh_amt)});
-    }
-    acc = acc ? make_node(ir::CBinaryExpr{
-                    .op = ir::CBinaryOp::kBitOr, .lhs = std::move(acc), .rhs = std::move(part)})
-              : std::move(part);
-    shift += widths[k];
-  }
-  return acc;
 }
 
 void Lowerer::CollectOutOfBlockConstraints(const lang::ElaboratedInstance& inst,
@@ -279,14 +136,19 @@ void Lowerer::BuildAllConstraintClassIrs() {
           .is_dynamic_array =
               fm.is_dynamic_array || (fm.hvl_kind == ir::HvlKind::kQueue && !is_handle_elem &&
                                       fm.rand_qual != ir::RandQualifier::kNone),
-          .fixed_array_size = fm.fixed_array_size,
+          .fixed_array_size = ComputeFlattenedFixedArraySize(fm),
           .elem_width = ew,
           .elem_signed = fm.elem_signed,
           .loc = SourceLoc::Unknown(),
       });
     }
 
-    current_class_ = def.id;
+    struct ScopedCurrentClass {
+      ClassId& slot;
+      ClassId prev;
+      ScopedCurrentClass(ClassId& s, ClassId next) noexcept : slot(s), prev(s) { slot = next; }
+      ~ScopedCurrentClass() noexcept { slot = prev; }
+    } cls_guard(current_class_, def.id);
     const std::string cls_pkg = (i < class_pkg_by_id_.size()) ? class_pkg_by_id_[i] : std::string{};
     std::vector<std::pair<std::string, ir::IrExprPtr>> unused_captures;
     for (const std::string& bname : block_order) {
@@ -368,7 +230,6 @@ void Lowerer::BuildAllConstraintClassIrs() {
     if (!enum_blk.items.empty()) {
       ccir.constraints.push_back(std::move(enum_blk));
     }
-    current_class_ = ClassId::Invalid();
     design_.constraint_classes.push_back(std::move(ccir));
   }
 }
@@ -468,22 +329,61 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
           }
           return ir::ConstraintItem{.node = std::move(uq), .loc = item.loc};
         } else if constexpr (std::is_same_v<T, lang::AstForeachConstraint>) {
-          ir::ForeachConstraintItem fe;
-          fe.array_name = node.array_name;
-          if (fe.array_name.starts_with("this.")) {
-            fe.array_name.erase(0, 5u);
+          std::string arr_name = node.array_name;
+          if (arr_name.starts_with("this.")) {
+            arr_name.erase(0, 5u);
           }
-          fe.iter_var = node.iter_var;
-          const auto prev = iter_vars;
-          iter_vars.insert_or_assign(node.iter_var, std::make_pair(32u, true));
+          std::vector<std::pair<size_t, std::string>> vars;
+          for (size_t d = 0u; d < node.iter_vars.size(); ++d) {
+            if (!node.iter_vars[d].empty())
+              vars.emplace_back(d, node.iter_vars[d]);
+          }
+          if (vars.empty() && !node.iter_var.empty())
+            vars.emplace_back(0u, node.iter_var);
+          struct RestoreIters {
+            std::unordered_map<std::string, std::pair<uint32_t, bool>>& dst;
+            std::unordered_map<std::string, std::pair<uint32_t, bool>> prev;
+            ~RestoreIters() { dst = std::move(prev); }
+          } iter_guard{iter_vars, iter_vars};
+          for (const auto& [d, v] : vars) {
+            (void)d;
+            iter_vars.insert_or_assign(v, std::make_pair(32u, true));
+          }
+          std::vector<ir::ConstraintItem> body;
+          body.reserve(node.body.size());
           for (const lang::AstConstraintItem& sub : node.body) {
             SVPP_ASSIGN_OR_RETURN(ir::ConstraintItem sub_ir,
                                   LowerConstraintItem(sub, target_cls, adhoc_fields, sidx, fb,
                                                       pkg_ctx, iter_vars, captures));
-            fe.body.push_back(std::move(sub_ir));
+            body.push_back(std::move(sub_ir));
           }
-          iter_vars = prev;
-          return ir::ConstraintItem{.node = std::move(fe), .loc = item.loc};
+          if (vars.empty())
+            return ir::ConstraintItem{
+                .node = ir::ForeachConstraintItem{.array_name = arr_name, .body = std::move(body)},
+                .loc = item.loc};
+          const ir::ClassFieldMeta* fe_fm =
+              ResolveForeachTargetField(arr_name, target_cls, design_.classes);
+          ir::ConstraintItem cur;
+          for (size_t k = vars.size(); k-- > 0u;) {
+            const auto& [dim_idx, var_name] = vars[k];
+            ir::ForeachConstraintItem fe;
+            if (fe_fm != nullptr && dim_idx < fe_fm->unpacked_dims.size() &&
+                fe_fm->unpacked_dims[dim_idx].kind == ir::HvlKind::kDynArray &&
+                fe_fm->unpacked_dims[dim_idx].fixed_size > 0u) {
+              const auto& ud = fe_fm->unpacked_dims[dim_idx];
+              fe.array_name = fmt::format("__fixed:{}:{}:{}", ud.fixed_lo, ud.fixed_size,
+                                          ud.fixed_descending ? 1 : 0);
+            } else {
+              fe.array_name = arr_name;
+            }
+            fe.iter_var = var_name;
+            if (k + 1u == vars.size())
+              fe.body = std::move(body);
+            else
+              fe.body.push_back(std::move(cur));
+            cur = ir::ConstraintItem{.node = std::move(fe), .loc = item.loc};
+          }
+          return cur;
         }
       },
       item.node);
@@ -521,7 +421,21 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
     }
     return nullptr;
   };
+  auto resolve_td_ast = [&](const lang::TypedefDecl* td) -> const ir::SimClassDef* {
+    if (!td || td->type.kind != lang::BaseTypeKind::kNamed)
+      return nullptr;
+    if (!td->type.class_param_args.empty()) {
+      if (const auto* r = lookup_plain(
+              ResolveClassSpecMangledName(td->type.type_name, td->type.class_param_args, sidx)))
+        return r;
+    }
+    return lookup_plain(td->type.type_name);
+  };
   auto lookup_pkg_td = [&](const std::string& p, const std::string& k) -> const ir::SimClassDef* {
+    if (const auto pit = pkg_typedef_asts_by_pkg_.find(p); pit != pkg_typedef_asts_by_pkg_.end())
+      if (const auto tdit = pit->second.find(k); tdit != pit->second.end())
+        if (const auto* r = resolve_td_ast(tdit->second))
+          return r;
     const auto pit = elab_.package_typedefs.find(p);
     if (pit == elab_.package_typedefs.end())
       return nullptr;
@@ -549,8 +463,43 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
     if (ForEachLocalImportPkg(
             tn, [&](const std::string& p) { return (imp_r = lookup_pkg_td(p, k)) != nullptr; }, fb))
       return imp_r;
+    if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr &&
+        scopes_[*sidx].elab->decl != nullptr) {
+      for (const lang::ModuleItem& item : scopes_[*sidx].elab->decl->items) {
+        if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node); td && td->name == k)
+          if (const auto* r = resolve_td_ast(td))
+            return r;
+      }
+      for (const lang::ModuleItem& item : scopes_[*sidx].elab->decl->items) {
+        if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+            imp && (imp->symbol_name == "*" || imp->symbol_name == k))
+          if (const auto* r = lookup_pkg_td(imp->package_name, k))
+            return r;
+      }
+    }
+    if (const auto* r = lookup_pkg_td("$unit", k))
+      return r;
+    if (ForEachImportPkg(&elab_.unit_imports, tn, [&](const std::string& p) {
+          return (imp_r = lookup_pkg_td(p, k)) != nullptr;
+        }))
+      return imp_r;
+    if (const auto git = pkg_typedef_ast_by_name_.find(k); git != pkg_typedef_ast_by_name_.end())
+      if (const auto* r = resolve_td_ast(git->second))
+        return r;
     const auto ait = all_package_typedefs_.find(k);
     return (ait != all_package_typedefs_.end()) ? lookup_plain(ait->second->type_name) : nullptr;
+  };
+  auto class_static_member = [&](const ir::SimClassDef* cls,
+                                 const std::string& nm) -> const ir::SimClassDef* {
+    if (!cls)
+      return nullptr;
+    ClassId w = cls->id;
+    for (uint32_t g = 0u; g < 32u && w.IsValid() && w.Index() < design_.classes.size();
+         ++g, w = design_.classes[w.Index()].base_class)
+      if (const auto sf = design_.classes[w.Index()].static_fields.find(nm);
+          sf != design_.classes[w.Index()].static_fields.end())
+        return by_id(design_.signals[sf->second.Index()].class_id);
+    return nullptr;
   };
   auto class_member = [&](const ir::SimClassDef* cls,
                           const std::string& nm) -> const ir::SimClassDef* {
@@ -565,15 +514,15 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
           if (const auto* r = by_name(tit->second.type_name))
             return r;
     }
-    for (ClassId w = cls->id; w.IsValid() && w.Index() < design_.classes.size();
-         w = design_.classes[w.Index()].base_class)
-      if (const auto sf = design_.classes[w.Index()].static_fields.find(nm);
-          sf != design_.classes[w.Index()].static_fields.end())
-        return by_id(design_.signals[sf->second.Index()].class_id);
-    return nullptr;
+    return class_static_member(cls, nm);
   };
   if (const auto* id = std::get_if<lang::IdentExpr>(&e.node); id != nullptr) {
-    if (fb != nullptr) {
+    if (!id->scope_chain.empty() || !id->package_scope.empty()) {
+      if (const auto cid = ResolveScopedClassTarget(*id, sidx); cid.has_value())
+        if (const auto* r = class_static_member(by_id(*cid), id->name))
+          return r;
+    }
+    if (fb != nullptr && id->scope_chain.empty() && id->package_scope.empty()) {
       if (const auto it = fb->slot_by_name.find(id->name); it != fb->slot_by_name.end())
         if (const auto* r = by_id((*fb->slots)[it->second].class_id))
           return r;
@@ -587,10 +536,10 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
         if (const auto* r = by_name(stit->second.type_name))
           return r;
     }
-    if (current_class_.IsValid())
+    if (current_class_.IsValid() && id->scope_chain.empty() && id->package_scope.empty())
       if (const auto* r = class_member(&design_.classes[current_class_.Index()], id->name))
         return r;
-    if (sidx.has_value()) {
+    if (sidx.has_value() && id->scope_chain.empty() && id->package_scope.empty()) {
       const ScopeContext& sc = scopes_[*sidx];
       if (const auto it = sc.signals.find(id->name); it != sc.signals.end())
         if (const auto* r = by_id(design_.signals[it->second.Index()].class_id))
@@ -602,16 +551,73 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
         if (const auto* r = by_name(atit->second.type_name))
           return r;
     }
-    for (const std::string& pname :
-         {std::string(id->package_scope), current_pkg_ctx_, std::string("$unit")}) {
+    auto lookup_pkg_sig = [&](const std::string& pname) -> const ir::SimClassDef* {
       if (pname.empty())
-        continue;
+        return nullptr;
       if (const auto pit = pkg_signals_.find(pname); pit != pkg_signals_.end())
         if (const auto sit = pit->second.find(id->name); sit != pit->second.end())
-          if (const auto* r = by_id(design_.signals[sit->second.Index()].class_id))
-            return r;
+          return by_id(design_.signals[sit->second.Index()].class_id);
+      return nullptr;
+    };
+    if (!id->package_scope.empty()) {
+      return lookup_pkg_sig(id->package_scope);
+    }
+    if (id->scope_chain.empty()) {
+      if (const auto* r = lookup_pkg_sig(current_pkg_ctx_))
+        return r;
+      const ir::SimClassDef* imp_r = nullptr;
+      if (ForEachLocalImportPkg(
+              id->name,
+              [&](const std::string& p) { return (imp_r = lookup_pkg_sig(p)) != nullptr; }, fb))
+        return imp_r;
+      if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr &&
+          scopes_[*sidx].elab->decl != nullptr) {
+        for (const lang::ModuleItem& item : scopes_[*sidx].elab->decl->items) {
+          if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+              imp && (imp->symbol_name == "*" || imp->symbol_name == id->name))
+            if (const auto* r = lookup_pkg_sig(imp->package_name))
+              return r;
+        }
+      }
+      if (const auto* r = lookup_pkg_sig("$unit"))
+        return r;
+      if (ForEachImportPkg(&elab_.unit_imports, id->name, [&](const std::string& p) {
+            return (imp_r = lookup_pkg_sig(p)) != nullptr;
+          }))
+        return imp_r;
     }
     return nullptr;
+  }
+  if (const auto* cast = std::get_if<lang::CastExpr>(&e.node); cast != nullptr) {
+    if (cast->target_data_type != nullptr) {
+      const auto& dt = *cast->target_data_type;
+      if (!dt.class_param_args.empty()) {
+        if (const auto* r =
+                lookup_plain(ResolveClassSpecMangledName(dt.type_name, dt.class_param_args, sidx)))
+          return r;
+      }
+      if (const auto* r = by_name(ResolveAstTypeQuick(dt, sidx).type_name))
+        return r;
+      if (!dt.package_name.empty())
+        if (const auto* r = lookup_pkg_td(dt.package_name, dt.type_name))
+          return r;
+      if (const auto* r = by_name(dt.type_name))
+        return r;
+    }
+    if (!cast->scope_chain.empty()) {
+      if (const auto cid = ResolveScopedClassChain(cast->scope_chain, cast->package_scope, sidx)) {
+        if (!cast->target_type.empty()) {
+          if (const auto* r = lookup_cls_env(*cid, cast->target_type))
+            return r;
+        } else {
+          return by_id(*cid);
+        }
+      }
+    }
+    if (!cast->package_scope.empty() && !cast->target_type.empty())
+      if (const auto* r = lookup_pkg_td(cast->package_scope, cast->target_type))
+        return r;
+    return !cast->target_type.empty() ? by_name(cast->target_type) : nullptr;
   }
   if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node);
       mem != nullptr && mem->base != nullptr) {
@@ -635,6 +641,11 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
       for (const PendingSubprogram& ps : pending_subprograms_) {
         if (ps.id == sub_id && ps.decl != nullptr) {
           const auto& rt = ps.decl->return_type;
+          if (!rt.class_param_args.empty()) {
+            if (const auto* r = lookup_plain(
+                    ResolveClassSpecMangledName(rt.type_name, rt.class_param_args, sidx)))
+              return r;
+          }
           if (const auto* r = lookup_cls_env(ps.owner_class, rt.type_name))
             return r;
           if (!rt.package_name.empty())

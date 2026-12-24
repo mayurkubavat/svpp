@@ -3,20 +3,6 @@
  * @brief Extended type resolution, tagged-union constructors, `const ref` checks, and ordered
  * call-argument binding.
  */
-// =============================================================================
-// libs/svpp_frontend/src/lower_types_ext.cpp — IEEE 1800 §7.3/§11.4.14/§11.9/
-//                                              §13.5.2 & UVM 1.2 Lowering
-// =============================================================================
-// Modular frontend lowering extensions:
-//   - Tagged union construction (`tagged Valid 42`, `tagged Invalid`) &
-//     pattern matching (`u matches tagged Valid .v`, `case (u) matches`)
-//   - Streaming operators pack (`StreamIrExpr`) & unpack (`StreamLval`)
-//   - Type-argument `$bits(type)` & enhanced type/size casts
-//   - Named call/constructor argument reordering & default filling
-//   - `const ref` compile-time write-rejection checking
-//   - Queue / dynamic-array `'{...}` assignment pattern literals
-// =============================================================================
-
 #include <fmt/format.h>
 
 #include <algorithm>
@@ -32,40 +18,23 @@ namespace svpp::frontend::detail {
 namespace {
 
 uint32_t Clog2Local(size_t n) noexcept {
-  if (n <= 1u) {
-    return 0u;
-  }
-  size_t x = n - 1u;
-  uint32_t bits = 0;
-  while (x > 0u) {
-    x >>= 1u;
-    ++bits;
-  }
-  return bits;
+  return (n <= 1u) ? 0u : static_cast<uint32_t>(std::bit_width(n - 1u));
 }
 
 std::optional<std::string_view> RootIdentName(const lang::Expr& expr) noexcept {
-  const lang::Expr* cur = &expr;
-  while (cur != nullptr) {
-    if (const auto* id = std::get_if<lang::IdentExpr>(&cur->node); id != nullptr) {
-      if (id->package_scope.empty() && id->scope_chain.empty()) {
-        return id->name;
-      }
-      return std::nullopt;
-    }
-    if (const auto* ix = std::get_if<lang::IndexExpr>(&cur->node); ix != nullptr) {
+  for (const lang::Expr* cur = &expr; cur != nullptr;) {
+    if (const auto* id = std::get_if<lang::IdentExpr>(&cur->node))
+      return (id->package_scope.empty() && id->scope_chain.empty())
+                 ? std::optional<std::string_view>(id->name)
+                 : std::nullopt;
+    if (const auto* ix = std::get_if<lang::IndexExpr>(&cur->node))
       cur = ix->base.get();
-      continue;
-    }
-    if (const auto* sl = std::get_if<lang::SliceExpr>(&cur->node); sl != nullptr) {
+    else if (const auto* sl = std::get_if<lang::SliceExpr>(&cur->node))
       cur = sl->base.get();
-      continue;
-    }
-    if (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node); mem != nullptr) {
+    else if (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node))
       cur = mem->base.get();
-      continue;
-    }
-    return std::nullopt;
+    else
+      return std::nullopt;
   }
   return std::nullopt;
 }
@@ -236,26 +205,31 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
       ftypes.push_back(std::move(ft));
       field_udims.push_back(std::move(udims));
     }
+    auto make_sf = [&](size_t i, uint32_t lsb_off, bool is_v, uint32_t tag_i) {
+      return lang::ResolvedStructField{
+          .name = dt.struct_fields[i].name,
+          .lsb_offset = lsb_off,
+          .width = is_v ? 0u : ftypes[i].width,
+          .is_signed = ftypes[i].is_signed,
+          .is_packed = ftypes[i].is_packed,
+          .four_state = ftypes[i].four_state,
+          .is_real = (ftypes[i].kind == lang::BaseTypeKind::kReal),
+          .is_shortreal = ftypes[i].is_shortreal,
+          .is_string = (ftypes[i].kind == lang::BaseTypeKind::kString),
+          .is_void = is_v,
+          .is_union = ftypes[i].is_union,
+          .tag_index = tag_i,
+          .packed_elem_width = ftypes[i].packed_elem_width,
+          .packed_dims = ftypes[i].packed_dims,
+          .sub_fields = ftypes[i].struct_fields,
+          .unpacked_dims = std::move(field_udims[i]),
+      };
+    };
     if (dt.kind == lang::BaseTypeKind::kStructPacked) {
       uint32_t cursor = sum_w;
       for (size_t i = 0; i < dt.struct_fields.size(); ++i) {
         cursor -= ftypes[i].width;
-        rt.struct_fields.push_back(lang::ResolvedStructField{
-            .name = dt.struct_fields[i].name,
-            .lsb_offset = cursor,
-            .width = ftypes[i].width,
-            .is_signed = ftypes[i].is_signed,
-            .is_packed = ftypes[i].is_packed,
-            .four_state = ftypes[i].four_state,
-            .is_real = (ftypes[i].kind == lang::BaseTypeKind::kReal),
-            .is_shortreal = ftypes[i].is_shortreal,
-            .is_string = (ftypes[i].kind == lang::BaseTypeKind::kString),
-            .is_union = ftypes[i].is_union,
-            .packed_elem_width = ftypes[i].packed_elem_width,
-            .packed_dims = ftypes[i].packed_dims,
-            .sub_fields = ftypes[i].struct_fields,
-            .unpacked_dims = std::move(field_udims[i]),
-        });
+        rt.struct_fields.push_back(make_sf(i, cursor, false, 0u));
       }
       rt.width = std::max<uint32_t>(1u, sum_w);
     } else {
@@ -265,27 +239,9 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
         rt.tag_width = std::max<uint32_t>(1u, Clog2Local(dt.struct_fields.size()));
         rt.tag_lsb = max_w;
       }
-      for (size_t i = 0; i < dt.struct_fields.size(); ++i) {
-        const bool is_v = (ftypes[i].kind == lang::BaseTypeKind::kVoid);
-        rt.struct_fields.push_back(lang::ResolvedStructField{
-            .name = dt.struct_fields[i].name,
-            .lsb_offset = 0,
-            .width = is_v ? 0u : ftypes[i].width,
-            .is_signed = ftypes[i].is_signed,
-            .is_packed = ftypes[i].is_packed,
-            .four_state = ftypes[i].four_state,
-            .is_real = (ftypes[i].kind == lang::BaseTypeKind::kReal),
-            .is_shortreal = ftypes[i].is_shortreal,
-            .is_string = (ftypes[i].kind == lang::BaseTypeKind::kString),
-            .is_void = is_v,
-            .is_union = ftypes[i].is_union,
-            .tag_index = static_cast<uint32_t>(i),
-            .packed_elem_width = ftypes[i].packed_elem_width,
-            .packed_dims = ftypes[i].packed_dims,
-            .sub_fields = ftypes[i].struct_fields,
-            .unpacked_dims = std::move(field_udims[i]),
-        });
-      }
+      for (size_t i = 0; i < dt.struct_fields.size(); ++i)
+        rt.struct_fields.push_back(
+            make_sf(i, 0u, ftypes[i].kind == lang::BaseTypeKind::kVoid, static_cast<uint32_t>(i)));
       rt.width = std::max<uint32_t>(1u, rt.is_tagged_union ? (rt.tag_width + max_w) : max_w);
     }
     rt.msb = static_cast<int32_t>(rt.width - 1u);
@@ -714,6 +670,129 @@ std::vector<Logic4> Lowerer::LookupConstraintConstArray(const lang::IdentExpr& a
     }
   }
   return out;
+}
+
+ir::ConstraintExprPtr CrvPureFoldSlice(ir::ConstraintExprPtr base, uint32_t msb, uint32_t lsb,
+                                       SourceLoc loc);
+ir::ConstraintExprPtr CrvPureCastFor(ir::ConstraintExprPtr val, uint32_t w, bool sgn);
+
+uint32_t InferConstraintExprWidth(const ir::ConstraintExpr& ce) noexcept {
+  return std::visit(
+      [](const auto& n) -> uint32_t {
+        using T = std::decay_t<decltype(n)>;
+        if constexpr (std::is_same_v<T, ir::CConstExpr>)
+          return std::max<uint32_t>(1u, n.value.Width());
+        else if constexpr (std::is_same_v<T, ir::CVarRefExpr>)
+          return std::max<uint32_t>(1u, n.width);
+        else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>)
+          return std::max<uint32_t>(1u, n.elem_width);
+        else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>)
+          return 32u;
+        else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>)
+          return n.with_expr ? InferConstraintExprWidth(*n.with_expr)
+                             : std::max<uint32_t>(1u, n.elem_width);
+        else if constexpr (std::is_same_v<T, ir::CSliceExpr>)
+          return (n.msb >= n.lsb) ? (n.msb - n.lsb + 1u) : 1u;
+        else if constexpr (std::is_same_v<T, ir::CCastExpr>)
+          return n.target_width > 0u ? n.target_width
+                                     : (n.operand ? InferConstraintExprWidth(*n.operand) : 32u);
+        else if constexpr (std::is_same_v<T, ir::CUnaryExpr>)
+          return (n.op <= ir::CUnaryOp::kBitNot)
+                     ? (n.operand ? InferConstraintExprWidth(*n.operand) : 32u)
+                     : 1u;
+        else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
+          if (n.op >= ir::CBinaryOp::kLogAnd && n.op <= ir::CBinaryOp::kGe)
+            return 1u;
+          if (n.op >= ir::CBinaryOp::kShl)
+            return n.lhs ? InferConstraintExprWidth(*n.lhs) : 32u;
+          return std::max(n.lhs ? InferConstraintExprWidth(*n.lhs) : 1u,
+                          n.rhs ? InferConstraintExprWidth(*n.rhs) : 1u);
+        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>)
+          return std::max(n.then_expr ? InferConstraintExprWidth(*n.then_expr) : 1u,
+                          n.else_expr ? InferConstraintExprWidth(*n.else_expr) : 1u);
+        else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
+          if (n.kind == ir::CSysFunc::kOneHot || n.kind == ir::CSysFunc::kOneHot0)
+            return 1u;
+          if (n.kind == ir::CSysFunc::kSigned || n.kind == ir::CSysFunc::kUnsigned)
+            return n.arg ? InferConstraintExprWidth(*n.arg) : 32u;
+          return 32u;
+        } else
+          return 1u;
+      },
+      ce.node);
+}
+
+ir::ConstraintExprPtr CrvPureResolveStructMember(const lang::ResolvedType& rt,
+                                                 const std::vector<std::string>& tail,
+                                                 ir::ConstraintExprPtr base_val, SourceLoc loc) {
+  const auto* sfs = &rt.struct_fields;
+  const lang::ResolvedStructField* leaf = nullptr;
+  uint32_t acc_lsb = 0u;
+  for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
+    leaf = nullptr;
+    for (const auto& sf : *sfs) {
+      if (sf.name == *it) {
+        leaf = &sf;
+        acc_lsb += sf.lsb_offset;
+        sfs = &sf.sub_fields;
+        break;
+      }
+    }
+    if (!leaf)
+      return nullptr;
+  }
+  if (!leaf || leaf->width == 0u)
+    return nullptr;
+  auto sl = CrvPureFoldSlice(std::move(base_val), acc_lsb + leaf->width - 1u, acc_lsb, loc);
+  return leaf->is_signed ? CrvPureCastFor(std::move(sl), leaf->width, true) : sl;
+}
+
+Result<ir::ConstraintExprPtr> BuildConstraintConcat(const std::vector<ir::ConstraintExprPtr>& elems,
+                                                    SourceLoc loc) {
+  auto mk = [&](ir::ConstraintExprVariant v) {
+    return std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{std::move(v), loc});
+  };
+  if (elems.empty())
+    return mk(ir::CConstExpr{Logic4::Zero(1u, false)});
+  std::vector<uint32_t> widths;
+  widths.reserve(elems.size());
+  uint64_t total_w64 = 0u;
+  bool all_const = true;
+  for (const auto& e : elems) {
+    const uint32_t w = std::max<uint32_t>(1u, InferConstraintExprWidth(*e));
+    widths.push_back(w);
+    total_w64 += w;
+    all_const = all_const && std::holds_alternative<ir::CConstExpr>(e->node);
+  }
+  if (total_w64 == 0u || total_w64 > 4096u)
+    return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                       "concatenation width out of range in constraint", loc));
+  const auto total_w = static_cast<uint32_t>(total_w64);
+  if (all_const) {
+    Logic4 acc = Logic4::Zero(total_w, false);
+    uint32_t shift = 0u;
+    for (size_t k = elems.size(); k-- > 0u; shift += widths[k]) {
+      const Logic4& cv = std::get<ir::CConstExpr>(elems[k]->node).value;
+      for (uint32_t b = 0u; b < widths[k]; ++b)
+        acc.SetBit(shift + b, cv.Bit(b));
+    }
+    return mk(ir::CConstExpr{std::move(acc)});
+  }
+  if (elems.size() == 1u)
+    return mk(ir::CCastExpr{widths[0], false, elems[0]});
+  ir::ConstraintExprPtr acc;
+  uint32_t shift = 0u;
+  for (size_t k = elems.size(); k-- > 0u; shift += widths[k]) {
+    auto part = mk(ir::CCastExpr{widths[k], false, elems[k]});
+    if (total_w > widths[k])
+      part = mk(ir::CCastExpr{total_w, false, std::move(part)});
+    if (shift > 0u)
+      part = mk(ir::CBinaryExpr{ir::CBinaryOp::kShl, std::move(part),
+                                mk(ir::CConstExpr{Logic4::FromU64(32u, shift, false)})});
+    acc = acc ? mk(ir::CBinaryExpr{ir::CBinaryOp::kBitOr, std::move(acc), std::move(part)})
+              : std::move(part);
+  }
+  return acc;
 }
 
 }  // namespace svpp::frontend::detail

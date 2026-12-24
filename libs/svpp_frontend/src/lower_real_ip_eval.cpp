@@ -53,14 +53,20 @@ void Lowerer::LookupParamPackedBounds(const lang::IdentExpr& id, size_t sidx, in
     for (uint32_t d = 0u; d < 32u && walk.IsValid(); ++d) {
       if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
         const lang::ClassDecl* cls = class_ast_by_id_[walk.Index()];
+        const ScopedClassCtx cls_guard(current_class_, walk);
+        const ScopedPkgCtx pkg_guard(current_pkg_ctx_, (walk.Index() < class_pkg_by_id_.size())
+                                                           ? class_pkg_by_id_[walk.Index()]
+                                                           : std::string{});
         for (const lang::ParamDecl& lp : cls->local_params) {
           if (!lp.is_type_param && lp.name == id.name) {
-            return apply_rt(ResolveAstTypeQuick(lp.type, opt_sidx));
+            (void)apply_rt(ResolveAstTypeQuick(lp.type, opt_sidx));
+            return true;
           }
         }
         for (const lang::ParamDecl& p : cls->params) {
           if (!p.is_type_param && p.name == id.name) {
-            return apply_rt(ResolveAstTypeQuick(p.type, opt_sidx));
+            (void)apply_rt(ResolveAstTypeQuick(p.type, opt_sidx));
+            return true;
           }
         }
       }
@@ -499,27 +505,6 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
         const uint32_t res = (v <= 1) ? 0u : Clog2U64(static_cast<uint64_t>(v));
         return Logic4::FromU64(32, res, true);
       }
-      if (id->name == "$bits" && call->args.size() == 1 && call->args[0] != nullptr) {
-        const std::optional<size_t> opt_sidx =
-            (sidx < scopes_.size()) ? std::optional<size_t>{sidx} : std::nullopt;
-        if (const auto* ta = std::get_if<lang::TypeArgExpr>(&call->args[0]->node);
-            ta != nullptr && ta->type != nullptr) {
-          const lang::ResolvedType rt = ResolveDataTypeFull(*ta->type, opt_sidx);
-          return Logic4::FromU64(32, rt.width, true);
-        }
-        if (const auto* aid = std::get_if<lang::IdentExpr>(&call->args[0]->node); aid != nullptr) {
-          lang::DataType named_dt;
-          named_dt.kind = lang::BaseTypeKind::kNamed;
-          named_dt.type_name = aid->name;
-          named_dt.package_name = aid->package_scope;
-          const lang::ResolvedType rt = ResolveDataTypeFull(named_dt, opt_sidx);
-          if (rt.kind != lang::BaseTypeKind::kNamed || !rt.struct_fields.empty() ||
-              !rt.enum_members.empty()) {
-            return Logic4::FromU64(32, rt.width, true);
-          }
-        }
-        return Logic4::FromU64(32, InferAstExprWidth(*call->args[0], sidx, fb), true);
-      }
       const std::optional<size_t> opt_sidx =
           (sidx < scopes_.size()) ? std::optional<size_t>{sidx} : std::nullopt;
       if (const ArrayQueryEvalResult aq = EvalArrayQuery(*call, opt_sidx, fb, current_pkg_ctx_);
@@ -787,6 +772,9 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
         return res;
       }
     }
+  }
+  if (auto ext = EvalStaticLogicExt(e, sidx, fb); ext.has_value()) {
+    return std::move(*ext);
   }
   return std::unexpected(Error::Make(ErrorCode::kElaboration, "non-constant expression", e.loc));
 }

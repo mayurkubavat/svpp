@@ -8,6 +8,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -214,109 +215,79 @@ Status Lowerer::ValidateAlwaysFfMultiDrivers() const {
   std::unordered_map<size_t, std::vector<BitRangeWrite>> sig_writes;
   std::unordered_map<size_t, std::vector<ArrayElemWrite>> arr_writes;
 
+  auto add_net_target = [&](const std::optional<ir::NetDriverTarget>& nt, uint32_t pidx,
+                            ir::SimProcessKind kind, SourceLoc loc) {
+    if (!nt || !nt->net.IsValid() || nt->net.Index() >= design_.nets.size())
+      return;
+    const SignalId sid = design_.nets[nt->net.Index()].signal;
+    if (!sid.IsValid() || sid.Index() >= design_.signals.size())
+      return;
+    const uint32_t lo = nt->slice_lsb;
+    sig_writes[sid.Index()].push_back(
+        BitRangeWrite{pidx, kind, lo, lo + std::max<uint32_t>(1u, nt->width) - 1u, loc});
+  };
   for (size_t pi = 0; pi < design_.processes.size(); ++pi) {
-    if (var_init_proc_ids_.contains(static_cast<uint32_t>(pi))) {
+    if (var_init_proc_ids_.contains(static_cast<uint32_t>(pi)))
       continue;
-    }
     const ir::SimProcess& proc = design_.processes[pi];
     const auto pidx = static_cast<uint32_t>(pi);
     std::unordered_set<uint32_t> visited_subs;
-    if (proc.body != nullptr) {
+    if (proc.body != nullptr)
       CollectProcessStmtDrivers(design_, *proc.body, pidx, proc.kind, visited_subs, sig_writes,
                                 arr_writes);
-    }
-    if (proc.cont_net_target.has_value() && proc.cont_net_target->net.IsValid() &&
-        proc.cont_net_target->net.Index() < design_.nets.size()) {
-      const SignalId sid = design_.nets[proc.cont_net_target->net.Index()].signal;
-      if (sid.IsValid() && sid.Index() < design_.signals.size()) {
-        const uint32_t lo = proc.cont_net_target->slice_lsb;
-        const uint32_t hi = lo + std::max<uint32_t>(1u, proc.cont_net_target->width) - 1u;
-        sig_writes[sid.Index()].push_back(BitRangeWrite{
-            .proc_idx = pidx, .kind = proc.kind, .lo = lo, .hi = hi, .loc = proc.loc});
-      }
-    }
+    add_net_target(proc.cont_net_target, pidx, proc.kind, proc.loc);
     if (proc.gate_spec.has_value()) {
-      if (proc.gate_spec->net_target.has_value() && proc.gate_spec->net_target->net.IsValid() &&
-          proc.gate_spec->net_target->net.Index() < design_.nets.size()) {
-        const SignalId sid = design_.nets[proc.gate_spec->net_target->net.Index()].signal;
-        if (sid.IsValid() && sid.Index() < design_.signals.size()) {
-          const uint32_t lo = proc.gate_spec->net_target->slice_lsb;
-          const uint32_t hi = lo + std::max<uint32_t>(1u, proc.gate_spec->net_target->width) - 1u;
-          sig_writes[sid.Index()].push_back(BitRangeWrite{
-              .proc_idx = pidx, .kind = proc.kind, .lo = lo, .hi = hi, .loc = proc.loc});
-        }
-      }
-      if (proc.gate_spec->direct_target.has_value()) {
+      add_net_target(proc.gate_spec->net_target, pidx, proc.kind, proc.loc);
+      if (proc.gate_spec->direct_target.has_value())
         CollectProcessLvalDrivers(design_, *proc.gate_spec->direct_target, pidx, proc.kind,
                                   proc.loc, sig_writes, arr_writes);
-      }
     }
   }
-
+  auto report_multi = [&](std::string_view kind_str, std::string_view name,
+                          SourceLoc loc) -> Status {
+    const Error err =
+        Error::Make(ErrorCode::kElaboration,
+                    fmt::format("{} '{}' driven by always_ff cannot be driven by another process "
+                                "(IEEE 1800-2023 §9.2.2.4)",
+                                kind_str, name),
+                    loc);
+    if (!Recovering())
+      return std::unexpected(err);
+    RecordLowerError(err);
+    return OkStatus();
+  };
   for (const auto& [sig_idx, writes] : sig_writes) {
-    if (sig_idx >= design_.signals.size() || writes.size() < 2u) {
+    if (sig_idx >= design_.signals.size() || writes.size() < 2u)
       continue;
-    }
     bool reported = false;
     for (size_t i = 0; i < writes.size() && !reported; ++i) {
-      if (writes[i].kind != ir::SimProcessKind::kAlwaysFf) {
+      if (writes[i].kind != ir::SimProcessKind::kAlwaysFf)
         continue;
-      }
       for (size_t j = 0; j < writes.size(); ++j) {
-        if (writes[i].proc_idx == writes[j].proc_idx) {
+        if (writes[i].proc_idx == writes[j].proc_idx || writes[i].lo > writes[j].hi ||
+            writes[j].lo > writes[i].hi)
           continue;
-        }
-        const bool overlaps = (writes[i].lo <= writes[j].hi) && (writes[j].lo <= writes[i].hi);
-        if (!overlaps) {
-          continue;
-        }
-        const ir::SimSignal& s = design_.signals[sig_idx];
-        const Error err = Error::Make(
-            ErrorCode::kElaboration,
-            fmt::format("variable '{}' driven by always_ff cannot be driven by another process "
-                        "(IEEE 1800-2023 §9.2.2.4)",
-                        s.name),
-            writes[j].loc.IsKnown() ? writes[j].loc : writes[i].loc);
-        if (!Recovering()) {
-          return std::unexpected(err);
-        }
-        RecordLowerError(err);
+        SVPP_RETURN_IF_ERROR(report_multi("variable", design_.signals[sig_idx].name,
+                                          writes[j].loc.IsKnown() ? writes[j].loc : writes[i].loc));
         reported = true;
         break;
       }
     }
   }
-
   for (const auto& [arr_idx, writes] : arr_writes) {
-    if (arr_idx >= design_.arrays.size() || writes.size() < 2u) {
+    if (arr_idx >= design_.arrays.size() || writes.size() < 2u)
       continue;
-    }
     bool reported = false;
     for (size_t i = 0; i < writes.size() && !reported; ++i) {
-      if (writes[i].kind != ir::SimProcessKind::kAlwaysFf) {
+      if (writes[i].kind != ir::SimProcessKind::kAlwaysFf)
         continue;
-      }
       for (size_t j = 0; j < writes.size(); ++j) {
-        if (writes[i].proc_idx == writes[j].proc_idx) {
+        if (writes[i].proc_idx == writes[j].proc_idx ||
+            (writes[i].const_elem && writes[j].const_elem &&
+             *writes[i].const_elem != *writes[j].const_elem))
           continue;
-        }
-        const bool overlaps = !writes[i].const_elem.has_value() ||
-                              !writes[j].const_elem.has_value() ||
-                              (*writes[i].const_elem == *writes[j].const_elem);
-        if (!overlaps) {
-          continue;
-        }
-        const ir::SimArray& a = design_.arrays[arr_idx];
-        const Error err = Error::Make(
-            ErrorCode::kElaboration,
-            fmt::format("array '{}' driven by always_ff cannot be driven by another process "
-                        "(IEEE 1800-2023 §9.2.2.4)",
-                        a.name),
-            writes[j].loc.IsKnown() ? writes[j].loc : writes[i].loc);
-        if (!Recovering()) {
-          return std::unexpected(err);
-        }
-        RecordLowerError(err);
+        SVPP_RETURN_IF_ERROR(report_multi("array", design_.arrays[arr_idx].name,
+                                          writes[j].loc.IsKnown() ? writes[j].loc : writes[i].loc));
         reported = true;
         break;
       }
@@ -361,73 +332,66 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
     return std::nullopt;
   };
 
+  auto is_iter_hvl = [](ir::HvlKind k) noexcept {
+    return k == ir::HvlKind::kQueue || k == ir::HvlKind::kDynArray ||
+           k == ir::HvlKind::kAssocArray || k == ir::HvlKind::kString ||
+           k == ir::HvlKind::kFixedArrayRef;
+  };
+  auto is_non_iter_hvl = [](ir::HvlKind k) noexcept {
+    return k == ir::HvlKind::kClassObject || k == ir::HvlKind::kSemaphore ||
+           k == ir::HvlKind::kMailbox || k == ir::HvlKind::kEvent;
+  };
+  auto eval_hvl_or_type_dims = [&](ir::HvlKind hk, ir::HvlKind ek, size_t explicit_udims,
+                                   const lang::ResolvedType* rt) -> std::optional<size_t> {
+    if (is_iter_hvl(hk)) {
+      const size_t udims =
+          explicit_udims > 0u ? explicit_udims : (ek != ir::HvlKind::kNone ? 2u : 1u);
+      return udims + (rt ? CountExplicitPackedDims(*rt) : 0u);
+    }
+    if (is_non_iter_hvl(hk))
+      return 0u;
+    if (rt != nullptr) {
+      const uint32_t pd = CountExplicitPackedDims(*rt);
+      if (pd > 0u || IsKnownNonArrayType(*rt))
+        return pd;
+    }
+    return std::nullopt;
+  };
+
   if (const auto* id = std::get_if<lang::IdentExpr>(&target_e->node); id != nullptr) {
     if (fb != nullptr) {
       if (const auto lit = fb->slot_by_name.find(id->name);
           lit != fb->slot_by_name.end() && lit->second < fb->slots->size()) {
         const ir::LocalSlotMeta& lm = (*fb->slots)[lit->second];
-        if (lm.hvl_kind == ir::HvlKind::kQueue || lm.hvl_kind == ir::HvlKind::kDynArray ||
-            lm.hvl_kind == ir::HvlKind::kAssocArray || lm.hvl_kind == ir::HvlKind::kString ||
-            lm.hvl_kind == ir::HvlKind::kFixedArrayRef) {
-          size_t udims = (lm.hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
-          if (const auto dit = fb->slot_unpacked_dims.find(lit->second);
-              dit != fb->slot_unpacked_dims.end() && dit->second > 0u) {
-            udims = dit->second;
-          }
-          max_dims = udims;
-          if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
-            max_dims = udims + CountExplicitPackedDims(tit->second);
-          }
-        } else if (lm.hvl_kind == ir::HvlKind::kClassObject ||
-                   lm.hvl_kind == ir::HvlKind::kSemaphore || lm.hvl_kind == ir::HvlKind::kMailbox ||
-                   lm.hvl_kind == ir::HvlKind::kEvent) {
-          max_dims = 0u;
-        } else if (const auto tit = fb->type_by_name.find(id->name);
-                   tit != fb->type_by_name.end()) {
-          const uint32_t pd = CountExplicitPackedDims(tit->second);
-          if (pd > 0u || IsKnownNonArrayType(tit->second)) {
-            max_dims = pd;
-          }
-        }
+        const auto dit = fb->slot_unpacked_dims.find(lit->second);
+        const auto tit = fb->type_by_name.find(id->name);
+        max_dims = eval_hvl_or_type_dims(lm.hvl_kind, lm.hvl_elem_kind,
+                                         dit != fb->slot_unpacked_dims.end() ? dit->second : 0u,
+                                         tit != fb->type_by_name.end() ? &tit->second : nullptr);
       } else if (const auto stit = fb->static_signals.find(id->name);
                  stit != fb->static_signals.end() &&
                  stit->second.Index() < design_.signals.size()) {
         const ir::SimSignal& s = design_.signals[stit->second.Index()];
-        if (s.hvl_kind == ir::HvlKind::kQueue || s.hvl_kind == ir::HvlKind::kDynArray ||
-            s.hvl_kind == ir::HvlKind::kAssocArray || s.hvl_kind == ir::HvlKind::kString) {
-          size_t udims = (s.hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
-          if (const auto dit = fb->static_sig_unpacked_dims.find(stit->second.raw);
-              dit != fb->static_sig_unpacked_dims.end() && dit->second > 0u) {
-            udims = dit->second;
-          }
-          max_dims = udims;
-          if (const auto tit = fb->static_types.find(id->name); tit != fb->static_types.end()) {
-            max_dims = udims + CountExplicitPackedDims(tit->second);
-          }
-        } else if (const auto tit = fb->static_types.find(id->name);
-                   tit != fb->static_types.end()) {
-          const uint32_t pd = CountExplicitPackedDims(tit->second);
-          if (pd > 0u || IsKnownNonArrayType(tit->second)) {
-            max_dims = pd;
-          }
-        }
+        const auto dit = fb->static_sig_unpacked_dims.find(stit->second.raw);
+        const auto tit = fb->static_types.find(id->name);
+        max_dims =
+            eval_hvl_or_type_dims(s.hvl_kind, s.hvl_elem_kind,
+                                  dit != fb->static_sig_unpacked_dims.end() ? dit->second : 0u,
+                                  tit != fb->static_types.end() ? &tit->second : nullptr);
       }
     }
     if (!max_dims.has_value() && current_class_.IsValid() &&
         current_class_.Index() < design_.classes.size()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-      if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+      if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end())
         max_dims = field_max_dims(cdef.fields[fit->second]);
-      }
     }
     if (!max_dims.has_value() && sidx.has_value()) {
       if (const auto aid = LookupFrameArray(*sidx, id->name, fb); aid.has_value()) {
-        const ir::SimArray& arr = design_.arrays[aid->Index()];
-        size_t total = arr.dims.size();
+        size_t total = design_.arrays[aid->Index()].dims.size();
         if (fb != nullptr && fb->static_arrays.contains(id->name)) {
-          if (const auto tit = fb->static_types.find(id->name); tit != fb->static_types.end()) {
+          if (const auto tit = fb->static_types.find(id->name); tit != fb->static_types.end())
             total += CountExplicitPackedDims(tit->second);
-          }
         } else if (const auto etit = scopes_[*sidx].array_elem_types.find(id->name);
                    etit != scopes_[*sidx].array_elem_types.end()) {
           total += CountExplicitPackedDims(etit->second);
@@ -435,37 +399,20 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
         max_dims = total;
       } else if (const auto sig = LookupScopeSignal(*sidx, id->name); sig.has_value()) {
         const ir::SimSignal& s = design_.signals[sig->Index()];
-        if (s.hvl_kind == ir::HvlKind::kQueue || s.hvl_kind == ir::HvlKind::kDynArray ||
-            s.hvl_kind == ir::HvlKind::kAssocArray || s.hvl_kind == ir::HvlKind::kString) {
-          size_t udims = (s.hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
-          if (scopes_[*sidx].elab != nullptr) {
-            for (const lang::ElaboratedSignal& es : scopes_[*sidx].elab->Signals()) {
-              if (es.name == id->name && !es.unpacked_dims.empty()) {
-                udims = es.unpacked_dims.size();
-                break;
-              }
+        size_t udims = 0u;
+        if (is_iter_hvl(s.hvl_kind) && scopes_[*sidx].elab != nullptr) {
+          for (const lang::ElaboratedSignal& es : scopes_[*sidx].elab->Signals())
+            if (es.name == id->name && !es.unpacked_dims.empty()) {
+              udims = es.unpacked_dims.size();
+              break;
             }
-          }
-          max_dims = udims;
-          if (const auto stit = scopes_[*sidx].signal_types.find(id->name);
-              stit != scopes_[*sidx].signal_types.end()) {
-            max_dims = udims + CountExplicitPackedDims(stit->second);
-          }
-        } else if (s.hvl_kind == ir::HvlKind::kClassObject ||
-                   s.hvl_kind == ir::HvlKind::kSemaphore || s.hvl_kind == ir::HvlKind::kMailbox ||
-                   s.hvl_kind == ir::HvlKind::kEvent) {
-          max_dims = 0u;
-        } else if (const auto stit = scopes_[*sidx].signal_types.find(id->name);
-                   stit != scopes_[*sidx].signal_types.end()) {
-          const uint32_t pd = CountExplicitPackedDims(stit->second);
-          if (pd > 0u || IsKnownNonArrayType(stit->second)) {
-            max_dims = pd;
-          }
-        } else if (s.width <= 1u || s.is_real) {
-          max_dims = 0u;
-        } else {
-          max_dims = 1u;
         }
+        const auto stit = scopes_[*sidx].signal_types.find(id->name);
+        max_dims = eval_hvl_or_type_dims(
+            s.hvl_kind, s.hvl_elem_kind, udims,
+            stit != scopes_[*sidx].signal_types.end() ? &stit->second : nullptr);
+        if (!max_dims.has_value())
+          max_dims = (s.width <= 1u || s.is_real) ? 0u : 1u;
       }
     }
   } else if (const auto* mem = std::get_if<lang::MemberExpr>(&target_e->node);
@@ -661,6 +608,165 @@ ir::ConstraintExprPtr CloneConstraintExpr(const ir::ConstraintExpr& ce) {
         }
       },
       ce.node);
+}
+
+uint32_t InferConstraintExprWidth(const ir::ConstraintExpr& ce) noexcept;
+
+namespace {
+ir::ConstraintExprPtr MkCrv(ir::ConstraintExprVariant v, SourceLoc loc) {
+  return std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{.node = std::move(v), .loc = loc});
+}
+}  // namespace
+
+std::optional<int64_t> CrvPureConstI64(const ir::ConstraintExprPtr& e) noexcept {
+  const auto* ce = e ? std::get_if<ir::CConstExpr>(&e->node) : nullptr;
+  const auto u = (ce && ce->value.IsKnown()) ? ce->value.Resize(64u, ce->value.IsSigned()).ToU64()
+                                             : std::nullopt;
+  return u ? std::optional<int64_t>(static_cast<int64_t>(*u)) : std::nullopt;
+}
+
+ir::ConstraintExprPtr CrvPureFoldU(ir::CUnaryOp op, ir::ConstraintExprPtr opnd, SourceLoc loc) {
+  const auto* ce = std::get_if<ir::CConstExpr>(&opnd->node);
+  if (ce && ce->value.IsKnown() && ce->value.Width() <= 64u) {
+    if (op == ir::CUnaryOp::kPlus)
+      return opnd;
+    if (const auto u = ce->value.Resize(64u, ce->value.IsSigned()).ToU64()) {
+      const uint32_t w = std::max<uint32_t>(1u, ce->value.Width());
+      const uint64_t m = (w >= 64u) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1u), r = *u & m;
+      using U = ir::CUnaryOp;
+      if (op == U::kMinus || op == U::kBitNot)
+        return MkCrv(ir::CConstExpr{Logic4::FromU64(w, ((op == U::kMinus) ? (~r + 1u) : ~r) & m,
+                                                    ce->value.IsSigned())},
+                     loc);
+      const bool b = (op == U::kLogNot || op == U::kRedNor) ? !r
+                     : (op == U::kRedAnd)                   ? (r == m)
+                     : (op == U::kRedNand)                  ? (r != m)
+                     : (op == U::kRedOr)                    ? (r != 0u)
+                     : (op == U::kRedXor)                   ? ((std::popcount(r) & 1) != 0)
+                                                            : ((std::popcount(r) & 1) == 0);
+      return MkCrv(ir::CConstExpr{Logic4::FromU64(1u, b, false)}, loc);
+    }
+  }
+  return MkCrv(ir::CUnaryExpr{op, std::move(opnd)}, loc);
+}
+
+ir::ConstraintExprPtr CrvPureFoldB(ir::CBinaryOp op, ir::ConstraintExprPtr lhs,
+                                   ir::ConstraintExprPtr rhs, SourceLoc loc) {
+  const auto* lc = std::get_if<ir::CConstExpr>(&lhs->node);
+  const auto* rc = std::get_if<ir::CConstExpr>(&rhs->node);
+  if (lc && rc && lc->value.IsKnown() && rc->value.IsKnown() && lc->value.Width() <= 64u &&
+      rc->value.Width() <= 64u) {
+    const uint32_t w = std::max(lc->value.Width(), rc->value.Width()), lw = lc->value.Width();
+    const bool sgn = lc->value.IsSigned() && rc->value.IsSigned();
+    const auto lu = lc->value.Resize(64u, sgn).ToU64(), ru = rc->value.Resize(64u, sgn).ToU64();
+    if (lu && ru) {
+      const uint64_t a = *lu, b = *ru, lm = (lw >= 64u) ? ~uint64_t{0} : ((uint64_t{1} << lw) - 1u);
+      const auto sa = static_cast<int64_t>(a), sb = static_cast<int64_t>(b);
+      using O = ir::CBinaryOp;
+      if (op >= O::kLogAnd && op <= O::kGe) {
+        const bool v = (op == O::kLogAnd)    ? (a && b)
+                       : (op == O::kLogOr)   ? (a || b)
+                       : (op == O::kImplies) ? (!a || b)
+                       : (op == O::kIff)     ? ((a != 0u) == (b != 0u))
+                       : (op == O::kEq)      ? (a == b)
+                       : (op == O::kNeq)     ? (a != b)
+                       : (op == O::kLt)      ? (sgn ? sa < sb : a < b)
+                       : (op == O::kLe)      ? (sgn ? sa <= sb : a <= b)
+                       : (op == O::kGt)      ? (sgn ? sa > sb : a > b)
+                                             : (sgn ? sa >= sb : a >= b);
+        return MkCrv(ir::CConstExpr{Logic4::FromU64(1u, v, false)}, loc);
+      }
+      if (op >= O::kShl) {
+        const auto sl = lc->value.Resize(64u, lc->value.IsSigned()).ToU64();
+        const auto sr = rc->value.Resize(64u, false).ToU64();
+        if (!sl || !sr)
+          return MkCrv(ir::CBinaryExpr{op, std::move(lhs), std::move(rhs)}, loc);
+        const uint64_t sh = *sr;
+        const auto ssa = static_cast<int64_t>(*sl);
+        const uint64_t v = (op == O::kShl || op == O::kAShl) ? (sh >= 64u ? 0u : (*sl << sh))
+                           : (op == O::kAShr && lc->value.IsSigned())
+                               ? static_cast<uint64_t>(sh >= 64u ? (ssa < 0 ? -1 : 0) : (ssa >> sh))
+                               : (sh >= 64u ? 0u : ((*sl & lm) >> sh));
+        return MkCrv(ir::CConstExpr{Logic4::FromU64(lw, v, lc->value.IsSigned())}, loc);
+      }
+      if ((op != O::kDiv && op != O::kMod) || b != 0u) {
+        const bool md = (sgn && sa == std::numeric_limits<int64_t>::min() && sb == -1);
+        const uint64_t v =
+            (op == O::kAdd)   ? (a + b)
+            : (op == O::kSub) ? (a - b)
+            : (op == O::kMul) ? (a * b)
+            : (op == O::kDiv)
+                ? (md ? static_cast<uint64_t>(sa) : (sgn ? static_cast<uint64_t>(sa / sb) : a / b))
+            : (op == O::kMod)    ? (md ? 0u : (sgn ? static_cast<uint64_t>(sa % sb) : a % b))
+            : (op == O::kBitAnd) ? (a & b)
+            : (op == O::kBitOr)  ? (a | b)
+            : (op == O::kBitXor) ? (a ^ b)
+                                 : ~(a ^ b);
+        return MkCrv(ir::CConstExpr{Logic4::FromU64(w, v, sgn)}, loc);
+      }
+    }
+  }
+  return MkCrv(ir::CBinaryExpr{op, std::move(lhs), std::move(rhs)}, loc);
+}
+
+ir::ConstraintExprPtr CrvPureFoldT(ir::ConstraintExprPtr c, ir::ConstraintExprPtr t,
+                                   ir::ConstraintExprPtr e, SourceLoc loc) {
+  if (const auto cv = CrvPureConstI64(c))
+    return *cv ? std::move(t) : std::move(e);
+  return MkCrv(ir::CTernaryExpr{std::move(c), std::move(t), std::move(e)}, loc);
+}
+
+ir::ConstraintExprPtr CrvPureFoldSlice(ir::ConstraintExprPtr base, uint32_t msb, uint32_t lsb,
+                                       SourceLoc loc) {
+  if (msb < lsb)
+    std::swap(msb, lsb);
+  const uint32_t sw = msb - lsb + 1u;
+  if (const auto* ce = std::get_if<ir::CConstExpr>(&base->node); ce && ce->value.IsKnown()) {
+    Logic4 out = Logic4::Zero(sw, false);
+    for (uint32_t b = 0u; b < sw; ++b)
+      out.SetBit(b, (lsb + b < ce->value.Width()) ? ce->value.Bit(lsb + b) : Bit4::kZero);
+    return MkCrv(ir::CConstExpr{std::move(out)}, loc);
+  }
+  return MkCrv(ir::CSliceExpr{std::move(base), msb, lsb}, loc);
+}
+
+ir::ConstraintExprPtr CrvPureCastFor(ir::ConstraintExprPtr val, uint32_t w, bool sgn) {
+  if (!val || w == 0u || w > 128u)
+    return val;
+  if (const auto* ce = std::get_if<ir::CConstExpr>(&val->node); ce && ce->value.IsKnown())
+    return MkCrv(ir::CConstExpr{ce->value.Resize(w, ce->value.IsSigned()).Resize(w, sgn)},
+                 val->loc);
+  if (const auto* cc = std::get_if<ir::CCastExpr>(&val->node);
+      cc && cc->target_width == w && cc->target_signed == sgn)
+    return val;
+  const SourceLoc vloc = val->loc;
+  return MkCrv(ir::CCastExpr{w, sgn, std::move(val)}, vloc);
+}
+
+ir::ConstraintExprPtr CrvPureMatchCasezLit(const ir::ConstraintExprPtr& sel, const lang::Expr& pat,
+                                           bool allow_x) {
+  const auto* lit = std::get_if<lang::IntLiteralExpr>(&pat.node);
+  auto lv = lit ? Logic4::ParseSvLiteral(lit->raw) : std::nullopt;
+  if (!lv || lv->IsKnown())
+    return nullptr;
+  const uint32_t pw = std::max<uint32_t>({1u, lv->Width(), InferConstraintExprWidth(*sel)});
+  Logic4 msk = Logic4::Zero(pw, false), val = Logic4::Zero(pw, false);
+  for (uint32_t b = 0u; b < pw; ++b) {
+    const Bit4 bit = (b < lv->Width()) ? lv->Bit(b) : Bit4::kZero;
+    if (bit == Bit4::kX) {
+      if (!allow_x)
+        return MkCrv(ir::CConstExpr{Logic4::Zero(1u, false)}, pat.loc);
+      continue;
+    }
+    if (bit != Bit4::kZ) {
+      msk.SetBit(b, Bit4::kOne);
+      val.SetBit(b, bit);
+    }
+  }
+  return CrvPureFoldB(ir::CBinaryOp::kEq,
+                      CrvPureFoldB(ir::CBinaryOp::kBitAnd, CloneConstraintExpr(*sel),
+                                   MkCrv(ir::CConstExpr{msk}, pat.loc), pat.loc),
+                      MkCrv(ir::CConstExpr{val}, pat.loc), pat.loc);
 }
 
 }  // namespace svpp::frontend::detail
