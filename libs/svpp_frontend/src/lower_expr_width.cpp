@@ -726,29 +726,6 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
   });
 }
 
-Result<ir::IrExprPtr> Lowerer::LowerInsideExpr(const lang::InsideExpr& node,
-                                               std::optional<size_t> sidx, LocalFrameBuilder* fb,
-                                               const std::string& pkg_ctx, SourceLoc loc) {
-  ir::InsideIrExpr ie;
-  if (node.value != nullptr) {
-    SVPP_ASSIGN_OR_RETURN(ie.value, LowerExpr(*node.value, sidx, fb, nullptr, pkg_ctx));
-  }
-  for (const lang::InsideRange& r : node.ranges) {
-    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lo, LowerExpr(*r.low, sidx, fb, nullptr, pkg_ctx));
-    ir::IrExprPtr hi;
-    if (r.high != nullptr) {
-      SVPP_ASSIGN_OR_RETURN(hi, LowerExpr(*r.high, sidx, fb, nullptr, pkg_ctx));
-    }
-    ie.ranges.push_back(ir::InsideIrRange{
-        .low = std::move(lo),
-        .high = std::move(hi),
-        .is_tol_plus_minus = r.high != nullptr && r.is_tol_plus_minus,
-        .is_tol_plus_pct = r.high != nullptr && r.is_tol_plus_pct,
-    });
-  }
-  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(ie), .loc = loc});
-}
-
 Result<ir::IrExprPtr> Lowerer::LowerStringLiteralExpr(const lang::StringLiteralExpr& node,
                                                       std::optional<size_t> sidx,
                                                       SourceLoc loc) const {

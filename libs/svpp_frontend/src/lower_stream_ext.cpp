@@ -473,12 +473,37 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::Expr& expr,
   clit.kind = lhs.hvl_kind;
   clit.elem_width = 32;
   clit.elem_signed = true;
+  const lang::ResolvedType* raw_elem_type = nullptr;
+  auto resolve_owner = [&](const ir::IrExpr& obj_e) -> ClassId {
+    if (std::holds_alternative<ir::ThisIrExpr>(obj_e.node))
+      return current_class_;
+    if (const auto* sig = std::get_if<ir::SignalReadExpr>(&obj_e.node))
+      return design_.signals[sig->signal.Index()].class_id;
+    if (const auto* local = std::get_if<ir::LocalReadExpr>(&obj_e.node);
+        local != nullptr && fb != nullptr && local->slot < fb->slots->size())
+      return (*fb->slots)[local->slot].class_id;
+    return ClassId::Invalid();
+  };
+  auto lookup_sig_type = [&](const ir::SimSignal& s) -> const lang::ResolvedType* {
+    if (sidx.has_value() && *sidx < scopes_.size()) {
+      if (const auto it = scopes_[*sidx].signal_types.find(s.name);
+          it != scopes_[*sidx].signal_types.end())
+        return &it->second;
+    }
+    if (fb != nullptr) {
+      if (const auto it = fb->static_types.find(s.name); it != fb->static_types.end())
+        return &it->second;
+    }
+    return nullptr;
+  };
   if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target); sl != nullptr) {
     const ir::SimSignal& s = design_.signals[sl->signal.Index()];
     clit.elem_width = s.hvl_elem_width;
     clit.elem_signed = s.hvl_elem_signed;
     clit.elem_is_string = s.hvl_elem_is_string;
     clit.key_is_string = s.hvl_key_is_string;
+    if (s.hvl_elem_kind == ir::HvlKind::kNone)
+      raw_elem_type = lookup_sig_type(s);
   } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
              ll != nullptr && fb != nullptr && ll->slot < fb->slots->size()) {
     const ir::LocalSlotMeta& lm = (*fb->slots)[ll->slot];
@@ -486,34 +511,30 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::Expr& expr,
     clit.elem_signed = lm.hvl_elem_signed;
     clit.elem_is_string = lm.hvl_elem_is_string;
     clit.key_is_string = lm.hvl_key_is_string;
-  } else if (const auto* field = std::get_if<ir::ObjFieldLval>(&lhs.target)) {
-    // Field handles are always 64 bits. Use the declaring class's element
-    // type, including when a method assigns a bare field through this.
-    ClassId owner = ClassId::Invalid();
-    const auto& object = field->obj_expr->node;
-    if (std::holds_alternative<ir::ThisIrExpr>(object)) {
-      owner = current_class_;
-    } else if (const auto* sig = std::get_if<ir::SignalReadExpr>(&object)) {
-      owner = design_.signals[sig->signal.Index()].class_id;
-    } else if (const auto* local = std::get_if<ir::LocalReadExpr>(&object);
-               local != nullptr && fb != nullptr && local->slot < fb->slots->size()) {
-      owner = (*fb->slots)[local->slot].class_id;
+    if (lm.hvl_elem_kind == ir::HvlKind::kNone) {
+      if (const auto it = fb->type_by_name.find(lm.name); it != fb->type_by_name.end())
+        raw_elem_type = &it->second;
     }
+  } else if (const auto* field = std::get_if<ir::ObjFieldLval>(&lhs.target)) {
+    const ClassId owner = resolve_owner(*field->obj_expr);
     const ir::ClassFieldMeta* meta = nullptr;
     if (owner.IsValid() && owner.Index() < design_.classes.size()) {
       const auto& cls = design_.classes[owner.Index()];
-      if (const auto it = cls.field_index.find(field->field_name); it != cls.field_index.end()) {
+      if (const auto it = cls.field_index.find(field->field_name); it != cls.field_index.end())
         meta = &cls.fields[it->second];
-      }
     }
     if (meta != nullptr) {
       clit.elem_width = meta->elem_width;
       clit.elem_signed = meta->elem_signed;
       clit.elem_is_string = meta->hvl_elem_is_string;
       clit.key_is_string = meta->hvl_key_is_string;
+      if (meta->hvl_elem_kind == ir::HvlKind::kNone && owner.Index() < class_field_types_.size()) {
+        if (const auto it = class_field_types_[owner.Index()].find(field->field_name);
+            it != class_field_types_[owner.Index()].end())
+          raw_elem_type = &it->second;
+      }
     } else if (lhs.hvl_kind == ir::HvlKind::kQueue &&
                std::holds_alternative<lang::ConcatExpr>(expr.node)) {
-      // Keep the runtime queue-concatenation path for late-bound receivers.
       return LowerExpr(expr, sidx, fb, nullptr, pkg_ctx);
     }
   } else if (const auto* hidx = std::get_if<ir::HvlIndexLval>(&lhs.target); hidx != nullptr) {
@@ -522,25 +543,18 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::Expr& expr,
       clit.elem_width = s.hvl_elem_width;
       clit.elem_signed = s.hvl_elem_signed;
       clit.elem_is_string = s.hvl_elem_is_string;
+      raw_elem_type = lookup_sig_type(s);
     } else if (hidx->local_slot.has_value() && fb != nullptr &&
                *hidx->local_slot < fb->slots->size()) {
       const ir::LocalSlotMeta& lm = (*fb->slots)[*hidx->local_slot];
       clit.elem_width = lm.hvl_elem_width;
       clit.elem_signed = lm.hvl_elem_signed;
       clit.elem_is_string = lm.hvl_elem_is_string;
+      if (const auto it = fb->type_by_name.find(lm.name); it != fb->type_by_name.end())
+        raw_elem_type = &it->second;
     } else if (hidx->handle_expr != nullptr) {
-      if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&hidx->handle_expr->node);
-          of != nullptr) {
-        ClassId owner = ClassId::Invalid();
-        const auto& object = of->obj_expr->node;
-        if (std::holds_alternative<ir::ThisIrExpr>(object)) {
-          owner = current_class_;
-        } else if (const auto* sig = std::get_if<ir::SignalReadExpr>(&object)) {
-          owner = design_.signals[sig->signal.Index()].class_id;
-        } else if (const auto* local = std::get_if<ir::LocalReadExpr>(&object);
-                   local != nullptr && fb != nullptr && local->slot < fb->slots->size()) {
-          owner = (*fb->slots)[local->slot].class_id;
-        }
+      if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&hidx->handle_expr->node)) {
+        const ClassId owner = resolve_owner(*of->obj_expr);
         if (owner.IsValid() && owner.Index() < design_.classes.size()) {
           const auto& cls = design_.classes[owner.Index()];
           if (const auto it = cls.field_index.find(of->field_name); it != cls.field_index.end()) {
@@ -548,13 +562,27 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::Expr& expr,
             clit.elem_width = meta.elem_width;
             clit.elem_signed = meta.elem_signed;
             clit.elem_is_string = meta.hvl_elem_is_string;
+            if (owner.Index() < class_field_types_.size()) {
+              if (const auto ft = class_field_types_[owner.Index()].find(of->field_name);
+                  ft != class_field_types_[owner.Index()].end())
+                raw_elem_type = &ft->second;
+            }
           }
         }
       }
     }
   }
+  lang::ResolvedType elem_hint_storage;
+  const lang::ResolvedType* elem_hint = nullptr;
+  if (raw_elem_type != nullptr && !raw_elem_type->struct_fields.empty()) {
+    elem_hint_storage = *raw_elem_type;
+    elem_hint_storage.unpacked_dims.clear();
+    elem_hint = &elem_hint_storage;
+  }
   auto append = [&](const lang::Expr& element) -> Status {
-    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev, LowerExpr(element, sidx, fb, nullptr, pkg_ctx));
+    const auto* ep = std::get_if<lang::AssignPatternExpr>(&element.node);
+    const lang::ResolvedType* eh = (ep != nullptr && !ep->items.empty()) ? elem_hint : nullptr;
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev, LowerExpr(element, sidx, fb, eh, pkg_ctx));
     clit.elems.push_back(std::move(ev));
     return OkStatus();
   };
@@ -589,77 +617,6 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::Expr& expr,
     }
   }
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(clit), .loc = loc});
-}
-
-Result<ir::IrExprPtr> Lowerer::LowerCastExprExt(const lang::CastExpr& node,
-                                                std::optional<size_t> sidx, LocalFrameBuilder* fb,
-                                                const std::string& pkg_ctx, SourceLoc loc) {
-  std::optional<lang::ResolvedType> type_hint;
-  ir::CastIrExpr cast;
-  if (node.target_type == "signed") {
-    cast.target_signed = true;
-  } else if (node.target_type == "unsigned") {
-    cast.target_signed = false;
-  } else if (node.target_type == "real" || node.target_type == "shortreal" ||
-             node.target_type == "realtime") {
-    cast.target_width = 64;
-    cast.to_real = true;
-  } else if (node.target_type == "string") {
-    cast.to_string = true;
-  } else if (node.target_type == "int") {
-    cast.target_width = 32;
-    cast.target_signed = true;
-    cast.from_real_to_int = true;
-    cast.to_two_state = true;
-  } else if (node.target_type == "integer") {
-    cast.target_width = 32;
-    cast.target_signed = true;
-  } else if (node.target_type == "shortint") {
-    cast.target_width = 16;
-    cast.target_signed = true;
-    cast.to_two_state = true;
-  } else if (node.target_type == "longint") {
-    cast.target_width = 64;
-    cast.target_signed = true;
-    cast.to_two_state = true;
-  } else if (node.target_type == "byte") {
-    cast.target_width = 8;
-    cast.target_signed = true;
-    cast.to_two_state = true;
-  } else if (node.target_type == "time") {
-    cast.target_width = 64;
-    cast.target_signed = false;
-  } else if (node.target_type == "bit") {
-    cast.target_width = 1;
-    cast.target_signed = false;
-    cast.to_two_state = true;
-  } else if (node.target_type == "logic" || node.target_type == "reg") {
-    cast.target_width = 1;
-    cast.target_signed = false;
-  } else if (!node.target_type.empty()) {
-    lang::DataType named_dt;
-    named_dt.kind = lang::BaseTypeKind::kNamed;
-    named_dt.type_name = node.target_type;
-    lang::ResolvedType rt = ResolveDataTypeFull(named_dt, sidx);
-    if (rt.kind == lang::BaseTypeKind::kString) {
-      cast.to_string = true;
-    } else if (rt.kind == lang::BaseTypeKind::kReal) {
-      cast.target_width = 64;
-      cast.to_real = true;
-    } else {
-      cast.target_width = rt.width;
-      cast.target_signed = rt.is_signed;
-      cast.to_two_state = !rt.four_state;
-    }
-    type_hint = std::move(rt);
-  } else if (node.width_expr != nullptr) {
-    SVPP_ASSIGN_OR_RETURN(const int64_t w, EvalStaticI64(*node.width_expr, sidx.value_or(0)));
-    cast.target_width = static_cast<uint32_t>(std::max<int64_t>(1, w));
-  }
-  SVPP_ASSIGN_OR_RETURN(
-      cast.operand,
-      LowerExpr(*node.operand, sidx, fb, type_hint.has_value() ? &(*type_hint) : nullptr, pkg_ctx));
-  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cast), .loc = loc});
 }
 
 void NormalizeMatchesCaseGuardTokens(lang::PreprocessOutput& pp_out) {

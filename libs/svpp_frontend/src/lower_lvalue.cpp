@@ -17,8 +17,10 @@
 namespace svpp::frontend::detail {
 
 Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<size_t> sidx,
-                                          LocalFrameBuilder* fb) {
-  SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(expr, fb, expr.loc));
+                                          LocalFrameBuilder* fb, bool allow_const_ref) {
+  if (!allow_const_ref) {
+    SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(expr, fb, expr.loc));
+  }
 
   // 0. Streaming unpack LHS `{>>{...}}` / `{<<8{...}}` (IEEE 1800-2023 §11.4.14).
   if (const auto* se = std::get_if<lang::StreamExpr>(&expr.node); se != nullptr) {
@@ -30,7 +32,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     ir::ConcatLval cl;
     uint32_t total_w = 0;
     for (const lang::ExprPtr& el : cat->elements) {
-      SVPP_ASSIGN_OR_RETURN(ir::IrLvalue part, LowerLvalue(*el, sidx, fb));
+      SVPP_ASSIGN_OR_RETURN(ir::IrLvalue part, LowerLvalue(*el, sidx, fb, allow_const_ref));
       total_w += part.width;
       cl.parts.push_back(std::move(part));
     }
@@ -51,7 +53,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
   const size_t eval_sidx = sidx.value_or(scopes_.size());
   if (const auto* sl = std::get_if<lang::SliceExpr>(&expr.node); sl != nullptr) {
     const OuterPackedDim dim = ResolveOuterPackedDim(*sl->base, sidx, fb, current_pkg_ctx_);
-    SVPP_ASSIGN_OR_RETURN(ir::IrLvalue base_lv, LowerLvalue(*sl->base, sidx, fb));
+    SVPP_ASSIGN_OR_RETURN(ir::IrLvalue base_lv, LowerLvalue(*sl->base, sidx, fb, allow_const_ref));
     if (base_lv.is_real) {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", expr.loc));
@@ -107,7 +109,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
 
   // 3. Packed struct member access `p1.u8` / `o2.inner.tag` / `tbl[2].data`!
   if (const auto chain = TryResolveStructMemberChain(expr, sidx, fb); chain.has_value()) {
-    SVPP_ASSIGN_OR_RETURN(ir::IrLvalue root_lv, LowerLvalue(*chain->root_expr, sidx, fb));
+    SVPP_ASSIGN_OR_RETURN(ir::IrLvalue root_lv,
+                          LowerLvalue(*chain->root_expr, sidx, fb, allow_const_ref));
     ComposeSliceOntoLval(root_lv, chain->lsb_offset, chain->width, nullptr);
     root_lv.is_signed = chain->is_signed;
     root_lv.four_state = chain->four_state;
@@ -245,7 +248,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     if (const auto chain = TryResolveStructMemberChain(*ix->base, sidx, fb);
         chain.has_value() && chain->leaf_field != nullptr &&
         chain->leaf_field->packed_elem_width > 0u) {
-      SVPP_ASSIGN_OR_RETURN(ir::IrLvalue root_lv, LowerLvalue(*chain->root_expr, sidx, fb));
+      SVPP_ASSIGN_OR_RETURN(ir::IrLvalue root_lv,
+                            LowerLvalue(*chain->root_expr, sidx, fb, allow_const_ref));
       if (chain->leaf_field->unpacked_dims.empty()) {
         const OuterPackedDim dim = ResolveOuterPackedDim(*ix->base, sidx, fb, current_pkg_ctx_);
         const uint32_t ew = dim.elem_width;
@@ -373,7 +377,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           }
         }
       }
-      if (fb != nullptr && hid->scope_chain.empty() && hid->package_scope.empty()) {
+      const bool unqualified = hid->scope_chain.empty() && hid->package_scope.empty();
+      if (unqualified && fb != nullptr) {
         if (const auto lit = fb->slot_by_name.find(hid->name); lit != fb->slot_by_name.end()) {
           const ir::LocalSlotMeta& lm = (*fb->slots)[lit->second];
           if (is_hvl_coll(lm.hvl_kind)) {
@@ -397,7 +402,18 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
               sig.hvl_elem_kind);
         }
       }
-      if (current_class_.IsValid()) {
+      if (unqualified) {
+        if (const auto lsid = LookupLocalImportHvlSignal(hid->name, fb); lsid.has_value()) {
+          const ir::SimSignal& sig = design_.signals[lsid->Index()];
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
+          return make_idx_lv(
+              ir::HvlIndexLval{
+                  .handle_sig = *lsid, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
+              sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id,
+              sig.hvl_elem_kind);
+        }
+      }
+      if (unqualified && current_class_.IsValid()) {
         const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
         if (const auto sfit = cdef.static_fields.find(hid->name);
             sfit != cdef.static_fields.end() &&
@@ -423,7 +439,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
               fm.hvl_elem_kind);
         }
       }
-      if (sidx.has_value()) {
+      if (unqualified && sidx.has_value()) {
         if (const auto sit = scopes_[*sidx].signals.find(hid->name);
             sit != scopes_[*sidx].signals.end()) {
           const ir::SimSignal& sig = design_.signals[sit->second.Index()];
@@ -613,14 +629,15 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     }
 
     // 2D packed array signal/port/local lvalue (`mem_n[wr_ptr] = data_i`, `index_lut[j] = ...`).
-    if (auto p2d = TryLower2dPackedIndexLval(*ix, sidx, fb, expr.loc); p2d.has_value()) {
+    if (auto p2d = TryLower2dPackedIndexLval(*ix, sidx, fb, expr.loc, allow_const_ref);
+        p2d.has_value()) {
       return std::move(*p2d);
     }
 
     // Otherwise it is a single-bit select on a vector/struct field (`p1.u8[7]`, `out_v[2]`,
     // `nz2d[0][4]`, `asc2d[0][k]`).
     const OuterPackedDim dim = ResolveOuterPackedDim(*ix->base, sidx, fb, current_pkg_ctx_);
-    SVPP_ASSIGN_OR_RETURN(ir::IrLvalue base_lv, LowerLvalue(*ix->base, sidx, fb));
+    SVPP_ASSIGN_OR_RETURN(ir::IrLvalue base_lv, LowerLvalue(*ix->base, sidx, fb, allow_const_ref));
     if (base_lv.is_real) {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", expr.loc));
@@ -686,6 +703,20 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .class_id = s.class_id,
             .enum_id = s.enum_id,
         };
+      }
+    }
+    if (id->package_scope.empty() && id->scope_chain.empty()) {
+      std::optional<ir::IrLvalue> local_plv;
+      if (ForEachLocalImportPkg(
+              id->name,
+              [&](const std::string& p) {
+                local_plv = TryLowerPackageVarLval(
+                    lang::IdentExpr{.package_scope = lang::CompactString(p), .name = id->name},
+                    sidx, expr.loc);
+                return local_plv.has_value();
+              },
+              fb)) {
+        return std::move(*local_plv);
       }
     }
     // Bare static field or instance field inside a class method (`x = 5;` -> `this.x = 5;`).

@@ -13,7 +13,29 @@
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
+
+void* PushBlockFrameGuard(LocalFrameBuilder* fb, const lang::CompactVector<lang::ImportDecl>& imps,
+                          const std::vector<lang::ImportDecl>*& active_imps,
+                          std::unordered_map<std::string, lang::ResolvedType>* block_tds);
+void PopBlockFrameGuard(void* state) noexcept;
+bool TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
+                       LocalFrameBuilder& fb, const void* ctx,
+                       Result<Logic4> (*eval_logic)(const void*, const lang::Expr&),
+                       Result<double> (*eval_real)(const void*, const lang::Expr&),
+                       Logic4 (*pack_str)(std::string_view, uint32_t, bool));
+
 namespace {
+
+struct ScopedBlockFrameGuard {
+  void* state = nullptr;
+  ScopedBlockFrameGuard(LocalFrameBuilder* fb, const lang::CompactVector<lang::ImportDecl>& imps,
+                        const std::vector<lang::ImportDecl>*& active_imps,
+                        std::unordered_map<std::string, lang::ResolvedType>* block_tds = nullptr)
+      : state(PushBlockFrameGuard(fb, imps, active_imps, block_tds)) {}
+  ~ScopedBlockFrameGuard() { PopBlockFrameGuard(state); }
+  ScopedBlockFrameGuard(const ScopedBlockFrameGuard&) = delete;
+  ScopedBlockFrameGuard& operator=(const ScopedBlockFrameGuard&) = delete;
+};
 
 // §11.3.6 excludes assignments in all nested expressions of an event control
 // or procedural continuous assignment, including indices in the target.
@@ -34,6 +56,49 @@ struct ForbidAssignmentExpr {
 
 Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<size_t> sidx,
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx) {
+  auto try_bind_lp = [&](const lang::VarDecl& lv, const lang::ResolvedType& lrt) -> bool {
+    if (fb == nullptr || !lv.is_localparam || lv.init == nullptr) {
+      return false;
+    }
+    struct Ctx {
+      const Lowerer* self;
+      size_t eval_sidx;
+      const LocalFrameBuilder* fb;
+    };
+    const Ctx ctx{this, sidx.value_or(scopes_.size()), fb};
+    return TryBindLocalParam(
+        lv, lrt, *fb, &ctx,
+        +[](const void* p, const lang::Expr& ex) {
+          const auto* c = static_cast<const Ctx*>(p);
+          return c->self->EvalStaticLogic(ex, c->eval_sidx, c->fb);
+        },
+        +[](const void* p, const lang::Expr& ex) {
+          const auto* c = static_cast<const Ctx*>(p);
+          return c->self->EvalStaticReal(ex, c->eval_sidx, c->fb);
+        },
+        &Lowerer::PackStringLiteralToLogic4);
+  };
+  auto total_udims = [&](const lang::DataType& dt, const lang::CompactVector<lang::RangeDim>& vdims,
+                         const lang::ResolvedType& rt) -> uint32_t {
+    size_t td_n = rt.unpacked_dims.size();
+    if (td_n == 0u) {
+      if (const auto* u = LookupTypedefUnpackedDims(dt, sidx); u != nullptr) {
+        td_n = u->size();
+      }
+    }
+    return static_cast<uint32_t>(vdims.size() + td_n);
+  };
+  auto resolve_local_td = [&](const lang::TypedefDecl& td) -> lang::ResolvedType {
+    auto type = ResolveDataTypeFull(td.type, sidx);
+    for (const lang::RangeDim& ud : td.unpacked_dims) {
+      if (ud.kind == lang::RangeDim::Kind::kQueue || ud.kind == lang::RangeDim::Kind::kDynamic ||
+          ud.kind == lang::RangeDim::Kind::kAssociative) {
+        type.unpacked_dims.push_back(
+            lang::ResolvedUnpackedDim{.kind = ud.kind, .assoc_key_type = ud.assoc_key_type});
+      }
+    }
+    return type;
+  };
   return std::visit(
       [&](const auto& node) -> Result<ir::IrStmtPtr> {
         using T = std::decay_t<decltype(node)>;
@@ -42,22 +107,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
         } else if constexpr (std::is_same_v<T, lang::BlockStmt>) {
           ir::BlockIrStmt blk;
           blk.label = node.label;
-          // Save/restore local scope name shadows & block-local typedefs on block exit.
-          auto saved_slots =
-              (fb != nullptr) ? fb->slot_by_name : std::unordered_map<std::string, uint32_t>{};
-          auto saved_types = (fb != nullptr)
-                                 ? fb->type_by_name
-                                 : std::unordered_map<std::string, lang::ResolvedType>{};
-          auto saved_statics =
-              (fb != nullptr) ? fb->static_signals : std::unordered_map<std::string, SignalId>{};
-          auto saved_static_types = (fb != nullptr)
-                                        ? fb->static_types
-                                        : std::unordered_map<std::string, lang::ResolvedType>{};
-          auto saved_arrays = fb ? fb->static_arrays : std::unordered_map<std::string, ArrayId>{};
-          auto saved_typedefs = block_typedefs_;
+          ScopedBlockFrameGuard block_guard(fb, node.local_imports, active_local_imports_,
+                                            &block_typedefs_);
           for (const auto& td : node.local_typedefs) {
             if (td != nullptr && !td->name.empty()) {
-              auto type = ResolveDataTypeFull(td->type, sidx);
+              auto type = resolve_local_td(*td);
               SVPP_RETURN_IF_ERROR(CheckLocalEnum(td->type, type, nullptr, sidx, fb));
               block_typedefs_.insert_or_assign(td->name, std::move(type));
             }
@@ -65,11 +119,20 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           if (fb != nullptr) {
             for (const lang::VarDecl& lv : node.local_vars) {
               const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
+              if (try_bind_lp(lv, lrt)) {
+                for (const auto& td : node.local_typedefs) {
+                  if (td != nullptr && !td->name.empty()) {
+                    block_typedefs_.insert_or_assign(td->name, resolve_local_td(*td));
+                  }
+                }
+                continue;
+              }
               fb->static_arrays.erase(lv.name);
               if (sidx && !lv.unpacked_dims.empty() && !lrt.struct_fields.empty() &&
                   !lv.is_automatic && !fb->subprogram) {
                 SVPP_ASSIGN_OR_RETURN(bool bound, BindBlockArray(lv, lrt, *sidx, *fb, blk));
                 if (bound) {
+                  fb->EraseLocalParam(lv.name);
                   continue;
                 }
               }
@@ -86,7 +149,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                         rl != nullptr) {
                       init_val = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
                     }
-                  } else if (auto cv = EvalStaticLogic(*lv.init, sidx.value_or(0));
+                  } else if (auto cv = EvalStaticLogic(*lv.init, sidx.value_or(scopes_.size()), fb);
                              cv.has_value()) {
                     init_val = cv->Resize(lrt.width, lrt.is_signed);
                     if (!lrt.four_state) {
@@ -116,6 +179,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                     .loc = lv.loc,
                     .is_real = (lrt.kind == lang::BaseTypeKind::kReal),
                 });
+                fb->EraseLocalParam(lv.name);
                 fb->slot_by_name.erase(lv.name);
                 fb->type_by_name.erase(lv.name);
                 fb->static_signals.insert_or_assign(lv.name, ssid);
@@ -128,6 +192,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               const uint32_t slot = AddLocalSlot(
                   *fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name),
                   *EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, sidx), sidx);
+              fb->slot_unpacked_dims[slot] = total_udims(lv.type, lv.unpacked_dims, lrt);
               (*fb->slots)[slot].hvl_elem_kind =
                   LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, sidx);
               (*fb->slots)[slot].elem_queue_capacity =
@@ -183,14 +248,6 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             }
             blk.stmts.push_back(std::move(*ir_s));
           }
-          if (fb != nullptr) {
-            fb->slot_by_name = std::move(saved_slots);
-            fb->type_by_name = std::move(saved_types);
-            fb->static_signals = std::move(saved_statics);
-            fb->static_types = std::move(saved_static_types);
-            fb->static_arrays = std::move(saved_arrays);
-          }
-          block_typedefs_ = std::move(saved_typedefs);
           return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
         } else if constexpr (std::is_same_v<T, lang::AssignStmt>) {
           SVPP_RETURN_IF_ERROR(ValidateVifAssignment(*node.lhs, *node.rhs, sidx, fb, stmt.loc));
@@ -325,18 +382,18 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(cs), .loc = stmt.loc});
         } else if constexpr (std::is_same_v<T, lang::ForStmt>) {
           ir::ForIrStmt fs;
-          auto saved_slots =
-              (fb != nullptr) ? fb->slot_by_name : std::unordered_map<std::string, uint32_t>{};
-          auto saved_types = (fb != nullptr)
-                                 ? fb->type_by_name
-                                 : std::unordered_map<std::string, lang::ResolvedType>{};
+          const lang::CompactVector<lang::ImportDecl> empty_imports;
+          ScopedBlockFrameGuard for_guard(fb, empty_imports, active_local_imports_);
           if (fb != nullptr) {
             for (const lang::VarDecl& iv : node.init_vars) {
               const lang::ResolvedType lrt = ResolveAstTypeQuick(iv.type, sidx);
-              const uint32_t slot = fb->AddSlot(iv.name, lrt, DefaultInitForType(lrt));
+              ir::IrExprPtr ie;
               if (iv.init != nullptr) {
-                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ie,
-                                      LowerExpr(*iv.init, sidx, fb, &lrt, pkg_ctx));
+                SVPP_ASSIGN_OR_RETURN(ie, LowerExpr(*iv.init, sidx, fb, &lrt, pkg_ctx));
+              }
+              fb->static_arrays.erase(iv.name);
+              const uint32_t slot = fb->AddSlot(iv.name, lrt, DefaultInitForType(lrt));
+              if (ie != nullptr) {
                 fs.init.push_back(
                     std::make_unique<ir::IrStmt>(
                         ir::IrStmt{
@@ -374,10 +431,6 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             fs.step.push_back(std::move(ir_ss));
           }
           SVPP_ASSIGN_OR_RETURN(fs.body, LowerStmt(*node.body, sidx, fb, pkg_ctx));
-          if (fb != nullptr) {
-            fb->slot_by_name = std::move(saved_slots);
-            fb->type_by_name = std::move(saved_types);
-          }
           return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(fs), .loc = stmt.loc});
         } else if constexpr (std::is_same_v<T, lang::ForeachStmt>) {
           return LowerForeachStmt(node, sidx, fb, pkg_ctx, stmt.loc);
@@ -429,27 +482,21 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           // IEEE 1800-2023 §9.3.2: `fork automatic T v = init; ... join*` initializes
           // fork-scoped variables in the enclosing frame before spawning child branches.
           ir::BlockIrStmt pre_blk;
-          std::vector<std::pair<std::string, std::optional<uint32_t>>> saved_slots;
-          std::vector<std::pair<std::string, std::optional<lang::ResolvedType>>> saved_types;
+          ScopedBlockFrameGuard fork_guard(fb, node.local_imports, active_local_imports_);
           if (fb != nullptr && !node.locals.empty()) {
             for (const lang::VarDecl& lv : node.locals) {
-              if (const auto pit = fb->slot_by_name.find(lv.name); pit != fb->slot_by_name.end()) {
-                saved_slots.emplace_back(lv.name, pit->second);
-              } else {
-                saved_slots.emplace_back(lv.name, std::nullopt);
-              }
-              if (const auto tit = fb->type_by_name.find(lv.name); tit != fb->type_by_name.end()) {
-                saved_types.emplace_back(lv.name, tit->second);
-              } else {
-                saved_types.emplace_back(lv.name, std::nullopt);
-              }
               const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
+              if (try_bind_lp(lv, lrt)) {
+                continue;
+              }
               if (lv.unpacked_dims.empty()) {
                 SVPP_RETURN_IF_ERROR(CheckLocalEnum(lv.type, lrt, lv.init.get(), sidx, fb));
               }
+              fb->static_arrays.erase(lv.name);
               const uint32_t slot = AddLocalSlot(
                   *fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name),
                   *EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, sidx), sidx);
+              fb->slot_unpacked_dims[slot] = total_udims(lv.type, lv.unpacked_dims, lrt);
               (*fb->slots)[slot].hvl_elem_kind =
                   LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, sidx);
               (*fb->slots)[slot].elem_queue_capacity =
@@ -507,22 +554,6 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               return std::unexpected(std::move(child).error());
             }
             fk.branches.push_back(std::move(*child));
-          }
-          if (fb != nullptr && !saved_slots.empty()) {
-            for (const auto& [name, prev] : saved_slots) {
-              if (prev.has_value()) {
-                fb->slot_by_name.insert_or_assign(name, *prev);
-              } else {
-                fb->slot_by_name.erase(name);
-              }
-            }
-            for (const auto& [name, prev] : saved_types) {
-              if (prev.has_value()) {
-                fb->type_by_name.insert_or_assign(name, *prev);
-              } else {
-                fb->type_by_name.erase(name);
-              }
-            }
           }
           auto fk_stmt =
               std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(fk), .loc = stmt.loc});

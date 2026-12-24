@@ -13,6 +13,13 @@
 
 namespace svpp::frontend::detail {
 
+const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexcept;
+bool TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
+                       LocalFrameBuilder& fb, const void* ctx,
+                       Result<Logic4> (*eval_logic)(const void*, const lang::Expr&),
+                       Result<double> (*eval_real)(const void*, const lang::Expr&),
+                       Logic4 (*pack_str)(std::string_view, uint32_t, bool));
+
 Status Lowerer::RegisterAllSubprogramSignatures() {
   // Index out-of-block `ClassName::method` definitions across `$unit`, packages, and modules.
   struct OutOfBlockDef {
@@ -466,31 +473,80 @@ Status Lowerer::LowerAllSubprogramBodies() {
     LocalFrameBuilder fb;
     fb.slots = &ir_sub.locals;
     fb.subprogram = &sub;
+    fb.local_imports.assign(sub.local_imports.begin(), sub.local_imports.end());
     struct ScopedSubCtxGuard {
       ClassId& cls_dst;
       ClassId prev_cls;
       std::string& pkg_dst;
       std::string prev_pkg;
-      ScopedSubCtxGuard(ClassId& c, ClassId next_c, std::string& p, std::string next_p)
-          : cls_dst(c), prev_cls(c), pkg_dst(p), prev_pkg(std::move(p)) {
+      const std::vector<lang::ImportDecl>*& imp_dst;
+      const std::vector<lang::ImportDecl>* prev_imp;
+      std::unordered_map<std::string, lang::ResolvedType>& td_dst;
+      std::unordered_map<std::string, lang::ResolvedType> prev_td;
+      std::optional<lang::ResolvedType>& ret_dst;
+      std::optional<lang::ResolvedType> prev_ret;
+      const LocalFrameBuilder* prev_fb;
+      ScopedSubCtxGuard(ClassId& c, ClassId next_c, std::string& p, std::string next_p,
+                        const std::vector<lang::ImportDecl>*& i,
+                        const std::vector<lang::ImportDecl>* next_i,
+                        std::unordered_map<std::string, lang::ResolvedType>& td,
+                        std::optional<lang::ResolvedType>& ret, const LocalFrameBuilder* cur_fb)
+          : cls_dst(c),
+            prev_cls(c),
+            pkg_dst(p),
+            prev_pkg(std::move(p)),
+            imp_dst(i),
+            prev_imp(i),
+            td_dst(td),
+            prev_td(td),
+            ret_dst(ret),
+            prev_ret(std::move(ret)),
+            prev_fb(SetActiveLocalFrame(cur_fb)) {
         cls_dst = next_c;
         pkg_dst = std::move(next_p);
+        imp_dst = next_i;
+        ret_dst.reset();
       }
       ~ScopedSubCtxGuard() {
+        SetActiveLocalFrame(prev_fb);
+        ret_dst = std::move(prev_ret);
+        td_dst = std::move(prev_td);
+        imp_dst = prev_imp;
         cls_dst = prev_cls;
         pkg_dst = std::move(prev_pkg);
       }
     };
-    const ScopedSubCtxGuard sub_ctx_guard(current_class_, ps.owner_class, current_pkg_ctx_,
-                                          eff_pkg);
+    const ScopedSubCtxGuard sub_ctx_guard(current_class_, ps.owner_class, current_pkg_ctx_, eff_pkg,
+                                          active_local_imports_, &fb.local_imports, block_typedefs_,
+                                          current_return_type_, &fb);
     const size_t eval_sidx = ps.scope_idx.value_or(scopes_.size());
-    auto saved_typedefs = block_typedefs_;
+    auto total_udims = [&](const lang::DataType& dt,
+                           const lang::CompactVector<lang::RangeDim>& vdims,
+                           const lang::ResolvedType& rt) -> uint32_t {
+      size_t td_n = rt.unpacked_dims.size();
+      if (td_n == 0u) {
+        if (const auto* u = LookupTypedefUnpackedDims(dt, ps.scope_idx); u != nullptr) {
+          td_n = u->size();
+        }
+      }
+      return static_cast<uint32_t>(vdims.size() + td_n);
+    };
+    auto resolve_local_td = [&](const lang::TypedefDecl& td) -> lang::ResolvedType {
+      auto type = ResolveDataTypeFull(td.type, ps.scope_idx);
+      for (const lang::RangeDim& ud : td.unpacked_dims) {
+        if (ud.kind == lang::RangeDim::Kind::kQueue || ud.kind == lang::RangeDim::Kind::kDynamic ||
+            ud.kind == lang::RangeDim::Kind::kAssociative) {
+          type.unpacked_dims.push_back(
+              lang::ResolvedUnpackedDim{.kind = ud.kind, .assoc_key_type = ud.assoc_key_type});
+        }
+      }
+      return type;
+    };
     for (const lang::TypedefDecl& td : sub.local_typedefs) {
       if (!td.name.empty()) {
-        block_typedefs_.insert_or_assign(td.name, ResolveDataTypeFull(td.type, ps.scope_idx));
+        block_typedefs_.insert_or_assign(td.name, resolve_local_td(td));
       }
     }
-    current_return_type_.reset();
 
     // Slot 0: implicit function-name return variable (IEEE 1800 §13.4.1).
     if (!ir_sub.returns_void) {
@@ -534,6 +590,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
       const auto& eff_udims = *EffectiveUnpackedDims(arg.type, &arg.unpacked_dims, ps.scope_idx);
       const uint32_t slot =
           AddLocalSlot(fb, arg.name, art, std::move(arg_init), eff_udims, ps.scope_idx);
+      fb.slot_unpacked_dims[slot] = total_udims(arg.type, arg.unpacked_dims, art);
       (*fb.slots)[slot].hvl_elem_kind =
           LookupInnerElemHvlKind(arg.type, arg.unpacked_dims, ps.scope_idx);
       if (arg.dir == lang::PortDir::kRef && arg.is_const) {
@@ -576,13 +633,41 @@ Status Lowerer::LowerAllSubprogramBodies() {
       });
     }
 
-    // Local variable declarations (distinguishing `static` persistent vars from automatic).
+    // Local variable declarations (distinguishing `localparam`, `static`, and automatic vars).
     // IEEE 1800-2023 §6.21 & §8.6: Class methods always have automatic local lifetime by default.
     const bool method_is_automatic = sub.is_automatic || ps.owner_class.IsValid();
+    struct LocalParamEvalCtx {
+      const Lowerer* self;
+      size_t eval_sidx;
+      const LocalFrameBuilder* fb;
+    };
+    const LocalParamEvalCtx lp_ctx{this, eval_sidx, &fb};
     for (const lang::VarDecl& lv : sub.local_vars) {
+      if (lv.is_localparam && lv.init != nullptr) {
+        const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, ps.scope_idx);
+        const bool bound = TryBindLocalParam(
+            lv, lrt, fb, &lp_ctx,
+            +[](const void* p, const lang::Expr& ex) {
+              const auto* c = static_cast<const LocalParamEvalCtx*>(p);
+              return c->self->EvalStaticLogic(ex, c->eval_sidx, c->fb);
+            },
+            +[](const void* p, const lang::Expr& ex) {
+              const auto* c = static_cast<const LocalParamEvalCtx*>(p);
+              return c->self->EvalStaticReal(ex, c->eval_sidx, c->fb);
+            },
+            &Lowerer::PackStringLiteralToLogic4);
+        if (bound) {
+          for (const lang::TypedefDecl& td : sub.local_typedefs) {
+            if (!td.name.empty()) {
+              block_typedefs_.insert_or_assign(td.name, resolve_local_td(td));
+            }
+          }
+          continue;
+        }
+      }
       const lang::ResolvedType lrt = ResolveAstTypeQuick(lv.type, ps.scope_idx);
       const bool has_const_init =
-          (lv.init != nullptr) && EvalStaticLogic(*lv.init, eval_sidx).has_value();
+          (lv.init != nullptr) && EvalStaticLogic(*lv.init, eval_sidx, &fb).has_value();
       const bool is_static_task_scalar =
           !method_is_automatic && !lv.is_automatic && sub.is_task && lv.init == nullptr &&
           lv.unpacked_dims.empty() && ClassifyHvlKind(lrt, {}, ps.scope_idx) == ir::HvlKind::kNone;
@@ -591,8 +676,13 @@ Status Lowerer::LowerAllSubprogramBodies() {
         // Persistent static variable backed by a hidden `SimSignal` in `StateBuffer`!
         const SignalId ssid = RegisterStaticLocalSignal(
             lv, lrt, sub.name + "." + lv.name, ir_sub.full_path + "." + lv.name, ps.scope_idx);
-        fb.static_signals.emplace(lv.name, ssid);
-        fb.static_types.emplace(lv.name, lrt);
+        fb.EraseLocalParam(lv.name);
+        fb.slot_by_name.erase(lv.name);
+        fb.type_by_name.erase(lv.name);
+        fb.static_arrays.erase(lv.name);
+        fb.static_signals.insert_or_assign(lv.name, ssid);
+        fb.static_types.insert_or_assign(lv.name, lrt);
+        fb.static_sig_unpacked_dims[ssid.raw] = total_udims(lv.type, lv.unpacked_dims, lrt);
         if (ps.owner_class.IsValid() && ps.owner_class.Index() < design_.classes.size()) {
           design_.classes[ps.owner_class.Index()].static_fields.emplace(sub.name + "." + lv.name,
                                                                         ssid);
@@ -626,6 +716,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
         const uint32_t slot = AddLocalSlot(
             fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, ps.scope_idx, lv.name),
             *EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, ps.scope_idx), ps.scope_idx);
+        fb.slot_unpacked_dims[slot] = total_udims(lv.type, lv.unpacked_dims, lrt);
         (*fb.slots)[slot].hvl_elem_kind =
             LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, ps.scope_idx);
         const ir::LocalSlotMeta& lmeta = (*fb.slots)[slot];
@@ -689,8 +780,6 @@ Status Lowerer::LowerAllSubprogramBodies() {
         ir_sub.body.push_back(std::move(*st_res));
       }
     }
-    current_return_type_.reset();
-    block_typedefs_ = std::move(saved_typedefs);
   }
   SVPP_RETURN_IF_ERROR(LowerSynthesizedConstructors());
   return OkStatus();

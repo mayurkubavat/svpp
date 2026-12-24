@@ -6,6 +6,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
@@ -23,7 +24,8 @@ namespace {
 bool IsShadowedInFrame(const LocalFrameBuilder* fb, const lang::IdentExpr& id) noexcept {
   return fb != nullptr && id.scope_chain.empty() && id.package_scope.empty() &&
          (fb->slot_by_name.contains(id.name) || fb->static_signals.contains(id.name) ||
-          fb->static_arrays.contains(id.name));
+          fb->static_arrays.contains(id.name) || fb->local_val_params.contains(id.name) ||
+          fb->local_real_params.contains(id.name) || fb->local_str_params.contains(id.name));
 }
 
 bool IsShadowedInClass(ClassId cur_cls, const std::vector<ir::SimClassDef>& classes,
@@ -39,46 +41,6 @@ bool IsShadowedInClass(ClassId cur_cls, const std::vector<ir::SimClassDef>& clas
   return false;
 }
 
-template <typename Fn>
-bool VisitPackageGraph(const lang::ElaboratedDesign& elab, const std::string& start_pkg,
-                       const std::string& sym, std::unordered_set<std::string>& visited,
-                       uint32_t depth, bool allow_unexported_imports, Fn&& fn) {
-  if (start_pkg.empty() || depth > 8u || !visited.insert(start_pkg).second) {
-    return false;
-  }
-  if (fn(start_pkg)) {
-    return true;
-  }
-  const auto pit = elab.packages.find(start_pkg);
-  if (pit == elab.packages.end() || pit->second == nullptr) {
-    return false;
-  }
-  const auto& items = pit->second->items;
-  bool follow_imports = allow_unexported_imports;
-  for (const lang::ModuleItem& item : items) {
-    if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
-        exp != nullptr && exp->package_name == "*" &&
-        (exp->symbol_name == "*" || exp->symbol_name == sym)) {
-      follow_imports = true;
-    }
-  }
-  for (const lang::ModuleItem& item : items) {
-    if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-        follow_imports && imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == sym)) {
-      if (VisitPackageGraph(elab, imp->package_name, sym, visited, depth + 1u, false, fn)) {
-        return true;
-      }
-    } else if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
-               exp != nullptr && exp->package_name != "*" &&
-               (exp->symbol_name == "*" || exp->symbol_name == sym)) {
-      if (VisitPackageGraph(elab, exp->package_name, sym, visited, depth + 1u, false, fn)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
 struct PkgSearchCtx {
   const lang::ElaboratedDesign& elab;
   const std::vector<ScopeContext>& scopes;
@@ -86,6 +48,7 @@ struct PkgSearchCtx {
   const std::vector<const lang::ClassDecl*>& class_asts;
   const std::vector<std::string>& class_pkgs;
   const std::vector<ir::SimClassDef>& classes;
+  const std::vector<lang::ImportDecl>* local_imports = nullptr;
 
   [[nodiscard]] std::string EffPkg(const std::string& pkg_ctx, const std::string& cur_pkg) const {
     if (!pkg_ctx.empty()) {
@@ -105,10 +68,17 @@ struct PkgSearchCtx {
               bool check_unit, bool check_unit_imports, Fn&& probe) const {
     std::unordered_set<std::string> visited;
     auto visit = [&](const std::string& p, bool allow_unexported) {
+      if (allow_unexported) {
+        visited.clear();
+      }
       return VisitPackageGraph(elab, p, id.name, visited, 0u, allow_unexported, probe);
     };
     if (!id.package_scope.empty()) {
       return visit(id.package_scope, false);
+    }
+    if (ForEachImportPkg(local_imports, id.name,
+                         [&](const std::string& p) { return visit(p, false); })) {
+      return true;
     }
     if (!eff_pkg.empty() && visit(eff_pkg, true)) {
       return true;
@@ -164,79 +134,60 @@ struct ConstArrayRef {
   bool is_four_state = false;
 
   [[nodiscard]] bool Empty() const noexcept {
-    if (cls_arr != nullptr) {
-      return cls_arr->elems.empty();
-    }
-    return (flat != nullptr) ? flat->empty() : (agg == nullptr || agg->elements.empty());
+    return cls_arr ? cls_arr->elems.empty()
+                   : (flat ? flat->empty() : (!agg || agg->elements.empty()));
   }
   [[nodiscard]] size_t Size() const noexcept {
-    if (cls_arr != nullptr) {
-      return cls_arr->elems.size();
-    }
-    return (flat != nullptr) ? flat->size() : (agg != nullptr ? agg->elements.size() : 0u);
+    return cls_arr ? cls_arr->elems.size()
+                   : (flat ? flat->size() : (agg ? agg->elements.size() : 0u));
   }
   [[nodiscard]] int64_t LeftBound() const noexcept {
-    if (cls_arr != nullptr) {
-      return cls_arr->left;
-    }
-    if (agg != nullptr) {
-      return agg->left_bound;
-    }
-    return 0;
+    return cls_arr ? cls_arr->left : (agg ? agg->left_bound : 0);
   }
   [[nodiscard]] int64_t RightBound() const noexcept {
-    if (cls_arr != nullptr) {
-      return cls_arr->right;
-    }
-    if (agg != nullptr) {
-      return agg->EffectiveRightBound();
-    }
-    return (flat != nullptr && !flat->empty()) ? static_cast<int64_t>(flat->size()) - 1 : -1;
+    return cls_arr ? cls_arr->right
+                   : (agg ? agg->EffectiveRightBound()
+                          : (flat && !flat->empty() ? static_cast<int64_t>(flat->size()) - 1 : -1));
   }
   [[nodiscard]] std::optional<size_t> SlotOf(int64_t idx) const noexcept {
     if (cls_arr != nullptr) {
       const bool asc = cls_arr->left <= cls_arr->right;
       if (asc ? (idx < cls_arr->left || idx > cls_arr->right)
-              : (idx > cls_arr->left || idx < cls_arr->right)) {
+              : (idx > cls_arr->left || idx < cls_arr->right))
         return std::nullopt;
-      }
       const auto slot = static_cast<size_t>(asc ? (idx - cls_arr->left) : (cls_arr->left - idx));
       return (slot < cls_arr->elems.size()) ? std::optional<size_t>{slot} : std::nullopt;
     }
-    if (flat != nullptr) {
+    if (flat != nullptr)
       return (idx >= 0 && static_cast<size_t>(idx) < flat->size())
                  ? std::optional<size_t>{static_cast<size_t>(idx)}
                  : std::nullopt;
-    }
     return agg != nullptr ? agg->ResolveIndex(idx) : std::nullopt;
   }
   [[nodiscard]] const Logic4* LogicAt(size_t i) const noexcept {
-    if (cls_arr != nullptr) {
-      return (i < cls_arr->elems.size()) ? std::get_if<Logic4>(&cls_arr->elems[i]) : nullptr;
-    }
-    if (flat != nullptr) {
-      return (i < flat->size()) ? std::get_if<Logic4>(&(*flat)[i]) : nullptr;
-    }
-    return (agg != nullptr && i < agg->elements.size()) ? agg->elements[i].AsLogic() : nullptr;
+    return cls_arr
+               ? (i < cls_arr->elems.size() ? std::get_if<Logic4>(&cls_arr->elems[i]) : nullptr)
+               : (flat ? (i < flat->size() ? std::get_if<Logic4>(&(*flat)[i]) : nullptr)
+                       : (agg && i < agg->elements.size() ? agg->elements[i].AsLogic() : nullptr));
   }
   [[nodiscard]] const std::string* StrAt(size_t i) const noexcept {
-    if (cls_arr != nullptr) {
-      return (i < cls_arr->elems.size()) ? std::get_if<std::string>(&cls_arr->elems[i]) : nullptr;
-    }
-    if (flat != nullptr) {
-      return (i < flat->size()) ? std::get_if<std::string>(&(*flat)[i]) : nullptr;
-    }
-    return (agg != nullptr && i < agg->elements.size()) ? agg->elements[i].AsString() : nullptr;
+    return cls_arr
+               ? (i < cls_arr->elems.size() ? std::get_if<std::string>(&cls_arr->elems[i])
+                                            : nullptr)
+               : (flat ? (i < flat->size() ? std::get_if<std::string>(&(*flat)[i]) : nullptr)
+                       : (agg && i < agg->elements.size() ? agg->elements[i].AsString() : nullptr));
+  }
+  [[nodiscard]] const double* RealAt(size_t i) const noexcept {
+    return cls_arr
+               ? (i < cls_arr->elems.size() ? std::get_if<double>(&cls_arr->elems[i]) : nullptr)
+               : (flat ? (i < flat->size() ? std::get_if<double>(&(*flat)[i]) : nullptr) : nullptr);
   }
   [[nodiscard]] int64_t SvIndexForSlot(size_t i) const noexcept {
-    if (cls_arr != nullptr) {
-      const int64_t step = (cls_arr->left <= cls_arr->right) ? 1 : -1;
-      return cls_arr->left + static_cast<int64_t>(i) * step;
-    }
-    if (agg != nullptr) {
-      const int64_t step = (agg->left_bound <= agg->EffectiveRightBound()) ? 1 : -1;
-      return static_cast<int64_t>(agg->left_bound) + static_cast<int64_t>(i) * step;
-    }
+    if (cls_arr != nullptr)
+      return cls_arr->left + static_cast<int64_t>(i) * (cls_arr->left <= cls_arr->right ? 1 : -1);
+    if (agg != nullptr)
+      return static_cast<int64_t>(agg->left_bound) +
+             static_cast<int64_t>(i) * (agg->left_bound <= agg->EffectiveRightBound() ? 1 : -1);
     return static_cast<int64_t>(i);
   }
 };
@@ -279,20 +230,6 @@ ConstArrayRef FindConstArrayParam(const PkgSearchCtx& ctx,
       return {};
     }
   }
-  const bool unqualified = bid.package_scope.empty() && bid.scope_chain.empty();
-  if (unqualified) {
-    if (IsShadowedInFrame(fb, bid)) {
-      return {};
-    }
-    if (ctx.cur_cls.IsValid()) {
-      if (ConstArrayRef r = lookup_in_class_chain(ctx.cur_cls, true); !r.Empty()) {
-        return r;
-      }
-      if (IsShadowedInClass(ctx.cur_cls, ctx.classes, bid.name)) {
-        return {};
-      }
-    }
-  }
   auto is_4s = [&](const std::unordered_map<std::string, lang::ResolvedType>& ptypes) {
     const auto it = ptypes.find(bid.name);
     return it != ptypes.end() && it->second.four_state;
@@ -308,21 +245,8 @@ ConstArrayRef FindConstArrayParam(const PkgSearchCtx& ctx,
     }
     return {};
   };
-  if (unqualified && eff_pkg.empty() && sidx.has_value() && *sidx < ctx.scopes.size()) {
-    if (gen_ctx != nullptr) {
-      if (ConstArrayRef r = from_tbl(*gen_ctx); !r.Empty())
-        return r;
-    }
-    if (scope_shadowed) {
-      return {};
-    }
-    if (ctx.scopes[*sidx].elab != nullptr) {
-      if (ConstArrayRef r = from_tbl(ctx.scopes[*sidx].elab->Body()); !r.Empty())
-        return r;
-    }
-  }
   ConstArrayRef found;
-  ctx.Search(bid, sidx, eff_pkg, true, true, [&](const std::string& pname) -> bool {
+  auto probe_pkg = [&](const std::string& pname) -> bool {
     if (pname == "$unit" && ctx.elab.unit_scope != nullptr) {
       found = from_tbl(*ctx.elab.unit_scope);
       return !found.Empty();
@@ -338,7 +262,49 @@ ConstArrayRef FindConstArrayParam(const PkgSearchCtx& ctx,
       }
     }
     return false;
-  });
+  };
+  const bool unqualified = bid.package_scope.empty() && bid.scope_chain.empty();
+  if (unqualified) {
+    if (fb != nullptr) {
+      if (const auto lit = fb->local_array_params.find(bid.name);
+          lit != fb->local_array_params.end()) {
+        return {.cls_arr = &lit->second, .is_four_state = lit->second.is_four_state};
+      }
+    }
+    if (IsShadowedInFrame(fb, bid)) {
+      return {};
+    }
+    if (ctx.local_imports != nullptr && !ctx.local_imports->empty()) {
+      std::unordered_set<std::string> visited;
+      if (ForEachImportPkg(ctx.local_imports, bid.name, [&](const std::string& p) {
+            return VisitPackageGraph(ctx.elab, p, bid.name, visited, 0u, false, probe_pkg);
+          })) {
+        return found;
+      }
+    }
+    if (ctx.cur_cls.IsValid()) {
+      if (ConstArrayRef r = lookup_in_class_chain(ctx.cur_cls, true); !r.Empty()) {
+        return r;
+      }
+      if (IsShadowedInClass(ctx.cur_cls, ctx.classes, bid.name)) {
+        return {};
+      }
+    }
+  }
+  if (unqualified && eff_pkg.empty() && sidx.has_value() && *sidx < ctx.scopes.size()) {
+    if (gen_ctx != nullptr) {
+      if (ConstArrayRef r = from_tbl(*gen_ctx); !r.Empty())
+        return r;
+    }
+    if (scope_shadowed) {
+      return {};
+    }
+    if (ctx.scopes[*sidx].elab != nullptr) {
+      if (ConstArrayRef r = from_tbl(ctx.scopes[*sidx].elab->Body()); !r.Empty())
+        return r;
+    }
+  }
+  ctx.Search(bid, sidx, eff_pkg, true, true, probe_pkg);
   return found;
 }
 
@@ -403,8 +369,13 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
     }
     return nullptr;
   };
-  const PkgSearchCtx ctx{
-      elab_, scopes_, current_class_, class_ast_by_id_, class_pkg_by_id_, design_.classes};
+  const PkgSearchCtx ctx{elab_,
+                         scopes_,
+                         current_class_,
+                         class_ast_by_id_,
+                         class_pkg_by_id_,
+                         design_.classes,
+                         active_local_imports_};
   const std::string eff_pkg = ctx.EffPkg(pkg_ctx, current_pkg_ctx_);
   ir::IrExprPtr found;
   ctx.Search(node, sidx, eff_pkg, eff_pkg.empty(), true, [&](const std::string& pname) -> bool {
@@ -506,8 +477,13 @@ std::optional<ir::IrLvalue> Lowerer::TryLowerPackageVarLval(const lang::IdentExp
         .enum_id = s.enum_id,
     };
   };
-  const PkgSearchCtx ctx{
-      elab_, scopes_, current_class_, class_ast_by_id_, class_pkg_by_id_, design_.classes};
+  const PkgSearchCtx ctx{elab_,
+                         scopes_,
+                         current_class_,
+                         class_ast_by_id_,
+                         class_pkg_by_id_,
+                         design_.classes,
+                         active_local_imports_};
   SignalId found_sid = SignalId::Invalid();
   const bool hit = ctx.Search(
       id, sidx, ctx.EffPkg("", current_pkg_ctx_), false, false, [&](const std::string& pname) {
@@ -538,8 +514,13 @@ std::optional<Result<Logic4>> Lowerer::TryEvalConstArrayElem(const lang::IdentEx
       opt_sidx.has_value() && (LookupScopeSignal(*opt_sidx, bid.name).has_value() ||
                                LookupScopeArray(*opt_sidx, bid.name).has_value() ||
                                scopes_[*opt_sidx].inout_aliases.contains(bid.name));
-  const PkgSearchCtx ctx{
-      elab_, scopes_, current_class_, class_ast_by_id_, class_pkg_by_id_, design_.classes};
+  const PkgSearchCtx ctx{elab_,
+                         scopes_,
+                         current_class_,
+                         class_ast_by_id_,
+                         class_pkg_by_id_,
+                         design_.classes,
+                         active_local_imports_};
   const std::optional<ClassId> scoped_cid = (!bid.package_scope.empty() || !bid.scope_chain.empty())
                                                 ? ResolveScopedClassTarget(bid, opt_sidx)
                                                 : std::nullopt;
@@ -595,6 +576,12 @@ const ClassConstArrayParam* Lowerer::LookupClassConstArrayParam(const lang::Iden
     }
     return nullptr;
   }
+  if (fb != nullptr) {
+    if (const auto lit = fb->local_array_params.find(id.name);
+        lit != fb->local_array_params.end()) {
+      return &lit->second;
+    }
+  }
   if (IsShadowedInFrame(fb, id)) {
     return nullptr;
   }
@@ -613,8 +600,13 @@ bool Lowerer::TryResolveConstArrayForeachBounds(const lang::IdentExpr& id,
                               (LookupScopeSignal(*sidx, id.name).has_value() ||
                                LookupScopeArray(*sidx, id.name).has_value() ||
                                scopes_[*sidx].inout_aliases.contains(id.name));
-  const PkgSearchCtx ctx{
-      elab_, scopes_, current_class_, class_ast_by_id_, class_pkg_by_id_, design_.classes};
+  const PkgSearchCtx ctx{elab_,
+                         scopes_,
+                         current_class_,
+                         class_ast_by_id_,
+                         class_pkg_by_id_,
+                         design_.classes,
+                         active_local_imports_};
   const std::optional<ClassId> scoped_cid = (!id.package_scope.empty() || !id.scope_chain.empty())
                                                 ? ResolveScopedClassTarget(id, sidx)
                                                 : std::nullopt;
@@ -639,8 +631,13 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLower2dPackedOrArrayParamRval(
                                 (LookupScopeSignal(*sidx, bid->name).has_value() ||
                                  LookupScopeArray(*sidx, bid->name).has_value() ||
                                  scopes_[*sidx].inout_aliases.contains(bid->name));
-    const PkgSearchCtx ctx{
-        elab_, scopes_, current_class_, class_ast_by_id_, class_pkg_by_id_, design_.classes};
+    const PkgSearchCtx ctx{elab_,
+                           scopes_,
+                           current_class_,
+                           class_ast_by_id_,
+                           class_pkg_by_id_,
+                           design_.classes,
+                           active_local_imports_};
     const std::optional<ClassId> scoped_cid =
         (!bid->package_scope.empty() || !bid->scope_chain.empty())
             ? ResolveScopedClassTarget(*bid, sidx)
@@ -658,9 +655,17 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLower2dPackedOrArrayParamRval(
           return std::make_unique<ir::IrExpr>(
               ir::IrExpr{.node = ir::StringConstExpr{.value = *sv}, .loc = loc});
         }
+        if (const double* rv = arr.RealAt(slot); rv != nullptr) {
+          return std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node =
+                  ir::ConstExpr{.value = Logic4::FromU64(64u, std::bit_cast<uint64_t>(*rv), false),
+                                .is_real = true},
+              .loc = loc});
+        }
         return nullptr;
       };
       const bool is_str_arr = (arr.LogicAt(0u) == nullptr && arr.StrAt(0u) != nullptr);
+      const bool is_real_arr = (arr.LogicAt(0u) == nullptr && arr.RealAt(0u) != nullptr);
       const Logic4* first_lv = arr.LogicAt(0u);
       const uint32_t elem_w = first_lv != nullptr ? first_lv->Width() : 32u;
       const bool elem_signed = first_lv != nullptr && first_lv->IsSigned();
@@ -668,6 +673,11 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLower2dPackedOrArrayParamRval(
         if (is_str_arr) {
           return std::make_unique<ir::IrExpr>(
               ir::IrExpr{.node = ir::StringConstExpr{}, .loc = loc});
+        }
+        if (is_real_arr) {
+          return std::make_unique<ir::IrExpr>(
+              ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(64u, false), .is_real = true},
+                         .loc = loc});
         }
         const Logic4 def_val = arr.is_four_state ? Logic4::AllX(elem_w, elem_signed)
                                                  : Logic4::Zero(elem_w, elem_signed);
@@ -742,39 +752,6 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLower2dPackedOrArrayParamRval(
                               .raw_zero_based = true},
       .loc = loc,
   }));
-}
-
-std::optional<Result<ir::IrLvalue>> Lowerer::TryLower2dPackedIndexLval(const lang::IndexExpr& ix,
-                                                                       std::optional<size_t> sidx,
-                                                                       LocalFrameBuilder* fb,
-                                                                       SourceLoc loc) {
-  const OuterPackedDim dim = ResolveOuterPackedDim(*ix.base, sidx, fb, current_pkg_ctx_);
-  if (dim.elem_width <= 1u) {
-    return std::nullopt;
-  }
-  auto root_res = LowerLvalue(*ix.base, sidx, fb);
-  if (!root_res.has_value()) {
-    return Result<ir::IrLvalue>(std::unexpected(std::move(root_res).error()));
-  }
-  ir::IrLvalue root_lv = std::move(*root_res);
-  const size_t eval_sidx = sidx.value_or(scopes_.size());
-  if (auto cidx = EvalStaticI64(*ix.index, eval_sidx, fb); cidx.has_value()) {
-    const int64_t phys_bit =
-        SafePackedConstBitLsb(*cidx, dim.dim_lsb, dim.dim_descending, dim.elem_width);
-    if (phys_bit < 0 || phys_bit >= static_cast<int64_t>(root_lv.width)) {
-      ComposeSliceOntoLval(root_lv, 0, dim.elem_width, MakeConstI64(phys_bit, loc));
-    } else {
-      ComposeSliceOntoLval(root_lv, static_cast<uint32_t>(phys_bit), dim.elem_width, nullptr);
-    }
-    return Result<ir::IrLvalue>(std::move(root_lv));
-  }
-  auto idx_res = LowerExpr(*ix.index, sidx, fb, nullptr, current_pkg_ctx_);
-  if (!idx_res.has_value()) {
-    return Result<ir::IrLvalue>(std::unexpected(std::move(idx_res).error()));
-  }
-  ir::IrExprPtr scaled = BuildPackedBitLsbExpr(std::move(*idx_res), dim, 0, loc);
-  ComposeSliceOntoLval(root_lv, 0, dim.elem_width, std::move(scaled));
-  return Result<ir::IrLvalue>(std::move(root_lv));
 }
 
 }  // namespace svpp::frontend::detail

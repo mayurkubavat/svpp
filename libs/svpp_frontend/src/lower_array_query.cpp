@@ -7,12 +7,10 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <utility>
 #include <vector>
 
 #include "lower_internal.hpp"
@@ -77,11 +75,11 @@ struct QueryDimState {
       PushPacked(static_cast<int64_t>(w) - 1, 0);
   }
   void PushStringDim() {
-    dims.push_back(DimEntry{.left = 0,
-                            .right = -1,
-                            .is_empty = true,
-                            .is_dyn = true,
-                            .dyn_kind = ir::HvlKind::kString});
+    dims.push_back({.left = 0,
+                    .right = -1,
+                    .is_empty = true,
+                    .is_dyn = true,
+                    .dyn_kind = ir::HvlKind::kString});
   }
   void PushDyn(ir::HvlKind hk) {
     ++unpacked_count;
@@ -90,6 +88,12 @@ struct QueryDimState {
             ? DimEntry{.is_assoc = true, .is_dyn = true, .dyn_kind = hk}
             : DimEntry{.left = 0, .right = -1, .is_empty = true, .is_dyn = true, .dyn_kind = hk});
   }
+  void PushDynKind(lang::RangeDim::Kind k) {
+    using K = lang::RangeDim::Kind;
+    PushDyn(k == K::kQueue
+                ? ir::HvlKind::kQueue
+                : (k == K::kAssociative ? ir::HvlKind::kAssocArray : ir::HvlKind::kDynArray));
+  }
   bool PushFixedAndDyn(uint32_t fixed_sz, int64_t fixed_lo, bool fixed_desc, ir::HvlKind hk,
                        ir::HvlKind elem_hk) {
     bool emitted = false;
@@ -97,26 +101,20 @@ struct QueryDimState {
       ++unpacked_count;
       emitted = true;
       const int64_t hi = fixed_lo + static_cast<int64_t>(fixed_sz) - 1;
-      dims.push_back(
-          DimEntry{.left = fixed_desc ? hi : fixed_lo, .right = fixed_desc ? fixed_lo : hi});
-    } else if (IsDynHvl(hk)) {
-      PushDyn(hk);
-      emitted = true;
-    }
-    if (IsDynHvl(elem_hk)) {
-      PushDyn(elem_hk);
-      emitted = true;
-    }
+      dims.push_back({.left = fixed_desc ? hi : fixed_lo, .right = fixed_desc ? fixed_lo : hi});
+    } else if (IsDynHvl(hk))
+      PushDyn(hk), emitted = true;
+    if (IsDynHvl(elem_hk))
+      PushDyn(elem_hk), emitted = true;
     return emitted;
   }
   void PushConstValue(const lang::ConstValue& cv) {
-    if (const auto* lv = std::get_if<Logic4>(&cv)) {
+    if (const auto* lv = std::get_if<Logic4>(&cv))
       PushWidth(lv->Width());
-    } else if (const auto* sv = std::get_if<std::string>(&cv)) {
-      dims.push_back(DimEntry{.left = 0,
-                              .right = sv->empty() ? -1 : static_cast<int64_t>(sv->size()) - 1,
-                              .is_empty = sv->empty()});
-    }
+    else if (const auto* sv = std::get_if<std::string>(&cv))
+      dims.push_back({.left = 0,
+                      .right = sv->empty() ? -1 : static_cast<int64_t>(sv->size()) - 1,
+                      .is_empty = sv->empty()});
   }
   void AppendExplicitPackedDims(const std::vector<std::pair<int32_t, int32_t>>& pdims,
                                 bool is_packed, uint32_t width, bool has_struct_fields) {
@@ -143,18 +141,14 @@ struct QueryDimState {
   void AppendUnpackedDims(const std::vector<lang::ResolvedUnpackedDim>& udims) {
     using K = lang::RangeDim::Kind;
     for (const lang::ResolvedUnpackedDim& ud : udims) {
-      if (ud.kind == K::kDynamic || ud.kind == K::kQueue || ud.kind == K::kAssociative) {
-        PushDyn(ud.kind == K::kQueue ? ir::HvlKind::kQueue
-                                     : (ud.kind == K::kAssociative ? ir::HvlKind::kAssocArray
-                                                                   : ir::HvlKind::kDynArray));
-      } else if (ud.kind == K::kSize) {
+      if (ud.kind == K::kDynamic || ud.kind == K::kQueue || ud.kind == K::kAssociative)
+        PushDynKind(ud.kind);
+      else if (ud.kind == K::kSize) {
         ++unpacked_count;
         const auto sz = static_cast<int64_t>(ud.count);
-        dims.push_back(DimEntry{.left = 0, .right = (sz > 0) ? (sz - 1) : -1, .is_empty = sz <= 0});
-      } else {
-        ++unpacked_count;
-        dims.push_back(DimEntry{.left = ud.left, .right = ud.right});
-      }
+        dims.push_back({.left = 0, .right = (sz > 0) ? (sz - 1) : -1, .is_empty = sz <= 0});
+      } else
+        ++unpacked_count, dims.push_back({.left = ud.left, .right = ud.right});
     }
   }
   void AppendResolvedType(const lang::ResolvedType& rt, bool include_unpacked) {
@@ -459,6 +453,10 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
       SearchImports(items, rid.name,
                     [&](const std::string& ipkg) { return (found = in_pkg(ipkg)).has_value(); });
     };
+    if (ForEachLocalImportPkg(
+            rid.name, [&](const std::string& ipkg) { return (found = in_pkg(ipkg)).has_value(); },
+            fb))
+      return found;
     if (!pkg_ctx.empty()) {
       if ((found = in_pkg(pkg_ctx)))
         return found;
@@ -503,8 +501,16 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
       }
       bool resolved = false;
       if (fb) {
-        if (const auto* slot = FindPtr(fb->slot_by_name, id->name);
-            slot && fb->slots && *slot < fb->slots->size()) {
+        if (const auto* ca = FindPtr(fb->local_array_params, id->name))
+          st.AppendClassArrayParam(*ca), resolved = true;
+        else if (const auto* lv = FindPtr(fb->local_val_params, id->name))
+          st.PushWidth(lv->Width()), resolved = true;
+        else if (const auto* sv = FindPtr(fb->local_str_params, id->name))
+          st.PushConstValue(lang::ConstValue{*sv}), resolved = true;
+        else if (fb->local_real_params.contains(id->name))
+          resolved = true;
+        else if (const auto* slot = FindPtr(fb->slot_by_name, id->name);
+                 slot && fb->slots && *slot < fb->slots->size()) {
           const ir::LocalSlotMeta& lm = (*fb->slots)[*slot];
           resolved = true;
           const bool emitted =
@@ -514,25 +520,28 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
             st.AppendResolvedType(*rt, !emitted);
           else if (lm.hvl_kind == ir::HvlKind::kString)
             st.PushStringDim();
-        } else if (const auto* aid = FindPtr(fb->static_arrays, id->name); aid && aid->IsValid()) {
-          st.AppendSimArray(design_.arrays[aid->Index()], FindPtr(fb->static_types, id->name));
-          resolved = true;
-        } else if (const auto* sid = FindPtr(fb->static_signals, id->name); sid && sid->IsValid()) {
-          st.AppendSimSignal(design_.signals[sid->Index()], FindPtr(fb->static_types, id->name));
-          resolved = true;
-        }
+        } else if (const auto* aid = FindPtr(fb->static_arrays, id->name); aid && aid->IsValid())
+          st.AppendSimArray(design_.arrays[aid->Index()], FindPtr(fb->static_types, id->name)),
+              resolved = true;
+        else if (const auto* sid = FindPtr(fb->static_signals, id->name); sid && sid->IsValid())
+          st.AppendSimSignal(design_.signals[sid->Index()], FindPtr(fb->static_types, id->name)),
+              resolved = true;
       }
       if (!resolved)
         if (const auto* td = FindPtr(block_typedefs_, id->name))
           st.AppendResolvedType(*td, true), is_type_only = true, resolved = true;
+      auto pkg_cb = [&](const std::string& p) {
+        return resolve_pkg_ident(p, id->name, st, is_type_only);
+      };
+      if (!resolved)
+        resolved = ForEachLocalImportPkg(id->name, pkg_cb, fb);
       if (!resolved && current_class_.IsValid() &&
           current_class_.Index() < design_.classes.size()) {
-        if (const auto* ca = LookupClassConstArrayParam(*id, sidx, fb)) {
-          st.AppendClassArrayParam(*ca);
-          resolved = true;
-        } else if (const auto* fidx =
-                       FindPtr(design_.classes[current_class_.Index()].field_index, id->name);
-                   fidx && *fidx < design_.classes[current_class_.Index()].fields.size()) {
+        if (const auto* ca = LookupClassConstArrayParam(*id, sidx, fb))
+          st.AppendClassArrayParam(*ca), resolved = true;
+        else if (const auto* fidx =
+                     FindPtr(design_.classes[current_class_.Index()].field_index, id->name);
+                 fidx && *fidx < design_.classes[current_class_.Index()].fields.size()) {
           const ir::ClassFieldMeta& fm = design_.classes[current_class_.Index()].fields[*fidx];
           resolved = true;
           const bool emitted = st.PushFixedAndDyn(0u, 0, false, fm.hvl_kind, fm.hvl_elem_kind);
@@ -547,14 +556,8 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
         resolved = resolve_scope_ident(*sidx, id->name, st, is_type_only);
       if (!resolved)
         resolved = resolve_pkg_ident("$unit", id->name, st, is_type_only);
-      if (!resolved) {
-        for (const lang::ImportDecl& imp : elab_.unit_imports)
-          if ((imp.symbol_name == "*" || imp.symbol_name == id->name) &&
-              resolve_pkg_ident(imp.package_name, id->name, st, is_type_only)) {
-            resolved = true;
-            break;
-          }
-      }
+      if (!resolved)
+        resolved = ForEachImportPkg(&elab_.unit_imports, id->name, pkg_cb);
       if (!resolved && design_.class_by_name.contains(id->name))
         is_type_only = true, resolved = true;
       return resolved ? std::nullopt
@@ -567,11 +570,8 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
       if (auto err = self(self, *ix->base))
         return err;
       is_type_only = false;
-      if (!st.dims.empty()) {
-        st.dims.erase(st.dims.begin());
-        if (st.unpacked_count > 0u)
-          --st.unpacked_count;
-      }
+      if (!st.dims.empty())
+        st.dims.erase(st.dims.begin()), st.unpacked_count -= (st.unpacked_count > 0u ? 1u : 0u);
       return std::nullopt;
     }
     if (const auto* sl = std::get_if<lang::SliceExpr>(&expr.node)) {
@@ -582,22 +582,19 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
       is_type_only = false;
       int64_t span = 1;
       if (sl->kind == lang::SliceKind::kConstRange && sl->lhs && sl->rhs) {
-        const auto hi = EvalStaticI64(*sl->lhs, eval_sidx, fb);
-        const auto lo = EvalStaticI64(*sl->rhs, eval_sidx, fb);
-        if (hi && lo)
+        if (const auto hi = EvalStaticI64(*sl->lhs, eval_sidx, fb),
+            lo = EvalStaticI64(*sl->rhs, eval_sidx, fb);
+            hi && lo)
           span = (*hi >= *lo) ? (*hi - *lo + 1) : (*lo - *hi + 1);
-      } else if (sl->rhs) {
+      } else if (sl->rhs)
         if (const auto rw = EvalStaticI64(*sl->rhs, eval_sidx, fb); rw && *rw > 0)
           span = *rw;
-      }
-      if (!st.dims.empty()) {
-        if (st.dims.size() == 1u && st.unpacked_count == 0u && span <= 1)
-          st.dims.clear();
-        else
-          st.dims.front() = DimEntry{.left = span - 1, .right = 0};
-      } else if (span > 1) {
+      if (!st.dims.empty())
+        (st.dims.size() == 1u && st.unpacked_count == 0u && span <= 1)
+            ? st.dims.clear()
+            : void(st.dims.front() = DimEntry{.left = span - 1, .right = 0});
+      else if (span > 1)
         st.PushPacked(span - 1, 0);
-      }
       return std::nullopt;
     }
     if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node)) {
@@ -606,40 +603,32 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
         return st.AppendStructField(*chain->leaf_field), std::nullopt;
       std::vector<std::string_view> fields;
       const lang::Expr* cur_e = &expr;
-      while (cur_e != nullptr) {
-        const auto* cm = std::get_if<lang::MemberExpr>(&cur_e->node);
-        if (!cm)
-          break;
+      for (const lang::MemberExpr* cm = nullptr;
+           cur_e && (cm = std::get_if<lang::MemberExpr>(&cur_e->node)); cur_e = cm->base.get())
         fields.push_back(cm->member);
-        cur_e = cm->base.get();
-      }
       if (cur_e != nullptr) {
         const lang::Expr* root_e = cur_e;
-        while (const auto* rix = std::get_if<lang::IndexExpr>(&root_e->node)) {
-          if (!rix->base)
-            break;
+        for (const lang::IndexExpr* rix = nullptr;
+             (rix = std::get_if<lang::IndexExpr>(&root_e->node)) && rix->base;)
           root_e = rix->base.get();
-        }
         if (const auto* rid = std::get_if<lang::IdentExpr>(&root_e->node)) {
-          if (const auto rrt = lookup_root_struct_type(*rid); rrt && !rrt->struct_fields.empty()) {
+          if (const auto rrt = lookup_root_struct_type(*rid); rrt && !rrt->struct_fields.empty())
             if (const auto* leaf = WalkStructFields(*rrt, fields))
               return st.AppendStructField(*leaf), std::nullopt;
-          }
           if (root_e == cur_e) {
             const std::shared_ptr<const lang::AggregateConstValue>* ap = nullptr;
-            if (!rid->package_scope.empty()) {
+            if (!rid->package_scope.empty())
               ap = (rid->package_scope == "$unit")
                        ? (elab_.unit_scope ? FindPtr(elab_.unit_scope->aggregate_params, rid->name)
                                            : nullptr)
                        : FindNestedPtr(elab_.package_aggregate_params, rid->package_scope,
                                        rid->name);
-            } else if (!pkg_ctx.empty()) {
+            else if (!pkg_ctx.empty())
               ap = FindNestedPtr(elab_.package_aggregate_params, pkg_ctx, rid->name);
-            } else if (active_gen_ctx_ && active_gen_ctx_->aggregate_params.contains(rid->name)) {
+            else if (active_gen_ctx_ && active_gen_ctx_->aggregate_params.contains(rid->name))
               ap = FindPtr(active_gen_ctx_->aggregate_params, rid->name);
-            } else if (sidx && *sidx < scopes_.size() && scopes_[*sidx].elab) {
+            else if (sidx && *sidx < scopes_.size() && scopes_[*sidx].elab)
               ap = scopes_[*sidx].elab->FindAggregateParam(rid->name);
-            }
             const lang::AggregateConstValue* agg = ap ? ap->get() : nullptr;
             for (auto it = fields.rbegin(); it != fields.rend() && agg; ++it)
               agg = lang::LookupAggregateField(*agg, *it);
@@ -652,6 +641,91 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
         if (const auto ts = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
             ts && *ts < scopes_.size() && resolve_scope_ident(*ts, mem->member, st, is_type_only))
           return std::nullopt;
+        const lang::Expr* vbase = mem->base.get();
+        for (const lang::IndexExpr* vix = nullptr;
+             (vix = std::get_if<lang::IndexExpr>(&vbase->node)) && vix->base;)
+          vbase = vix->base.get();
+        auto vif_of = [](const lang::ResolvedType* rt) -> std::string {
+          return (rt && rt->kind == lang::BaseTypeKind::kVirtualInterface) ? rt->type_name : "";
+        };
+        auto cls_vif = [&](ClassId c, std::string_view fname) -> std::string {
+          for (uint32_t g = 0u; g < 32u && c.IsValid(); ++g) {
+            if (c.Index() < class_field_types_.size())
+              if (auto vn = vif_of(FindPtr(class_field_types_[c.Index()], std::string(fname)));
+                  !vn.empty())
+                return vn;
+            if (c.Index() < class_ast_by_id_.size() && class_ast_by_id_[c.Index()])
+              for (const lang::VarDecl& f : class_ast_by_id_[c.Index()]->fields)
+                if (f.name == fname) {
+                  if (f.type.kind == lang::BaseTypeKind::kVirtualInterface)
+                    return f.type.type_name;
+                  if (f.type.kind == lang::BaseTypeKind::kNamed)
+                    if (const auto frt = ResolveAstTypeQuick(f.type, sidx);
+                        frt.kind == lang::BaseTypeKind::kVirtualInterface)
+                      return frt.type_name;
+                }
+            c = (c.Index() < design_.classes.size()) ? design_.classes[c.Index()].base_class
+                                                     : ClassId::Invalid();
+          }
+          return {};
+        };
+        std::string iface_name;
+        if (const auto* bid = std::get_if<lang::IdentExpr>(&vbase->node);
+            bid && bid->package_scope.empty() && bid->scope_chain.empty()) {
+          if (fb && (iface_name = vif_of(FindPtr(fb->type_by_name, bid->name))).empty())
+            iface_name = vif_of(FindPtr(fb->static_types, bid->name));
+          if (iface_name.empty() && current_class_.IsValid())
+            iface_name = cls_vif(current_class_, bid->name);
+          if (iface_name.empty() && sidx && *sidx < scopes_.size())
+            iface_name = vif_of(FindPtr(scopes_[*sidx].signal_types, bid->name));
+        } else if (const auto* bm = std::get_if<lang::MemberExpr>(&vbase->node); bm && bm->base) {
+          if (const ir::SimClassDef* cdef = ResolveExprClassDef(*bm->base, sidx, fb))
+            iface_name = cls_vif(cdef->id, bm->member);
+          else if (const auto ts = ResolveHierarchicalScopeTarget(*bm->base, sidx, fb);
+                   ts && *ts < scopes_.size())
+            iface_name = vif_of(FindPtr(scopes_[*ts].signal_types, bm->member));
+        }
+        if (!iface_name.empty()) {
+          std::string base_iface = iface_name;
+          if (const size_t p = base_iface.find_first_of("#."); p != std::string::npos)
+            base_iface.resize(p);
+          for (const std::string& k : {iface_name, base_iface})
+            if (const auto* is = FindPtr(iface_scope_by_module_, k);
+                is && *is < scopes_.size() &&
+                resolve_scope_ident(*is, mem->member, st, is_type_only))
+              return std::nullopt;
+          if (const auto* mp = FindPtr(elab_.module_decls, base_iface); mp && *mp) {
+            auto append_decl = [&](const lang::DataType& dt, const auto& udims) {
+              using K = lang::RangeDim::Kind;
+              for (const lang::RangeDim& ud : udims) {
+                if (ud.kind == K::kDynamic || ud.kind == K::kQueue || ud.kind == K::kAssociative)
+                  st.PushDynKind(ud.kind);
+                else if (ud.kind == K::kSize && ud.msb) {
+                  const int64_t sz = EvalStaticI64(*ud.msb, eval_sidx, fb).value_or(0);
+                  ++st.unpacked_count;
+                  st.dims.push_back(
+                      {.left = 0, .right = (sz > 0) ? (sz - 1) : -1, .is_empty = sz <= 0});
+                } else if (ud.msb && ud.lsb)
+                  ++st.unpacked_count,
+                      st.dims.push_back(
+                          {.left = EvalStaticI64(*ud.msb, eval_sidx, fb).value_or(0),
+                           .right = EvalStaticI64(*ud.lsb, eval_sidx, fb).value_or(0)});
+              }
+              st.AppendResolvedType(ResolveDataTypeFull(dt, sidx), true);
+            };
+            for (const lang::PortDecl& p : (*mp)->ports)
+              if (p.name == mem->member)
+                return append_decl(p.type, p.unpacked_dims), std::nullopt;
+            for (const lang::ModuleItem& item : (*mp)->items) {
+              if (const auto* vd = std::get_if<lang::VarDecl>(&item.node);
+                  vd && vd->name == mem->member)
+                return append_decl(vd->type, vd->unpacked_dims), std::nullopt;
+              if (const auto* pd = std::get_if<lang::ParamDecl>(&item.node);
+                  pd && pd->name == mem->member)
+                return append_decl(pd->type, pd->unpacked_dims), std::nullopt;
+            }
+          }
+        }
       }
       return fmt::format("unknown member '{}' in {}", mem->member, fn);
     }
@@ -660,57 +734,43 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
     return st.PushWidth(InferAstExprWidth(expr, eval_sidx, fb)), std::nullopt;
   };
 
-  if (auto err = resolve_expr_dims(resolve_expr_dims, *call.args[0])) {
-    out.error_msg = std::move(*err);
-    return out;
-  }
+  if (auto err = resolve_expr_dims(resolve_expr_dims, *call.args[0]))
+    return out.error_msg = std::move(*err), out;
   out.resolved = true;
-  if (is_dim_count) {
-    out.const_value = Logic4::FromI64(
-        32u, static_cast<int64_t>(fn == "$dimensions" ? st.dims.size() : st.unpacked_count), true);
-    return out;
-  }
+  if (is_dim_count)
+    return out.const_value = Logic4::FromI64(
+               32u, static_cast<int64_t>(fn == "$dimensions" ? st.dims.size() : st.unpacked_count),
+               true),
+           out;
 
   std::optional<int64_t> dim_arg = 1;
   bool dim_unknown = false;
   bool dim_runtime = false;
   if (call.args.size() == 2u) {
-    if (ExprReferencesLocal(*call.args[1], fb)) {
+    dim_arg = std::nullopt;
+    if (ExprReferencesLocal(*call.args[1], fb))
       dim_runtime = true;
-      dim_arg = std::nullopt;
-    } else if (auto dv = EvalStaticLogic(*call.args[1], eval_sidx, fb)) {
-      if (!dv->IsKnown()) {
+    else if (auto dv = EvalStaticLogic(*call.args[1], eval_sidx, fb)) {
+      if (!dv->IsKnown())
         dim_unknown = true;
-        dim_arg = std::nullopt;
-      } else {
-        const auto u = dv->Resize(64u, dv->IsSigned()).ToU64();
-        dim_arg = u ? std::optional<int64_t>{static_cast<int64_t>(*u)} : std::nullopt;
-      }
-    } else {
+      else if (const auto u = dv->Resize(64u, dv->IsSigned()).ToU64())
+        dim_arg = static_cast<int64_t>(*u);
+    } else
       dim_runtime = true;
-      dim_arg = std::nullopt;
-    }
   }
   if (dim_runtime) {
-    if (is_type_only) {
+    if (is_type_only)
       for (DimEntry& d : st.dims)
         d.is_dyn = false;
-    }
-    out.needs_runtime_dim = true;
-    out.static_dims = std::move(st.dims);
-    return out;
+    return out.needs_runtime_dim = true, out.static_dims = std::move(st.dims), out;
   }
-  if (dim_unknown || !dim_arg || *dim_arg < 1 || static_cast<size_t>(*dim_arg) > st.dims.size()) {
-    out.const_value = Logic4::AllX(32u, true);
-    return out;
-  }
+  if (dim_unknown || !dim_arg || *dim_arg < 1 || static_cast<size_t>(*dim_arg) > st.dims.size())
+    return out.const_value = Logic4::AllX(32u, true), out;
   const DimEntry& d = st.dims[static_cast<size_t>(*dim_arg - 1)];
   if (d.is_dyn && !is_type_only) {
-    if (d.dyn_kind == ir::HvlKind::kAssocArray) {
-      if (fn == "$size" && *dim_arg == 1)
-        return out.dyn_dim1 = ir::HvlKind::kAssocArray, out;
-      return out.const_value = Logic4::AllX(32u, true), out;
-    }
+    if (d.dyn_kind == ir::HvlKind::kAssocArray)
+      return (fn == "$size" && *dim_arg == 1) ? (out.dyn_dim1 = ir::HvlKind::kAssocArray, out)
+                                              : (out.const_value = Logic4::AllX(32u, true), out);
     if (fn == "$left" || fn == "$low")
       return out.const_value = Logic4::FromI64(32u, 0, true), out;
     if (fn == "$increment")
@@ -720,79 +780,6 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
   }
   out.const_value = EvalQueryDimLogic(fn, d);
   return out;
-}
-
-std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayQueryCall(const lang::CallExpr& call,
-                                                                     std::optional<size_t> sidx,
-                                                                     LocalFrameBuilder* fb,
-                                                                     const std::string& pkg_ctx,
-                                                                     SourceLoc loc) {
-  const ArrayQueryEvalResult aq = EvalArrayQuery(call, sidx, fb, pkg_ctx);
-  if (!aq.is_query_fn)
-    return std::nullopt;
-  if (!aq.error_msg.empty())
-    return std::unexpected(Error::Make(ErrorCode::kElaboration, aq.error_msg, loc));
-
-  auto make_const = [&](Logic4 v) -> ir::IrExprPtr {
-    return std::make_unique<ir::IrExpr>(
-        ir::IrExpr{.node = ir::ConstExpr{.value = std::move(v)}, .loc = loc});
-  };
-  auto make_i32 = [&](int64_t v) { return make_const(Logic4::FromI64(32u, v, true)); };
-  auto make_x32 = [&]() { return make_const(Logic4::AllX(32u, true)); };
-  if (aq.const_value)
-    return make_const(*aq.const_value);
-
-  const auto* cid = std::get_if<lang::IdentExpr>(&call.callee->node);
-  const std::string_view fn = cid ? std::string_view(cid->name) : std::string_view{};
-  auto lower_dyn_dim = [&](ir::HvlKind hk) -> Result<ir::IrExprPtr> {
-    if (hk == ir::HvlKind::kAssocArray && fn != "$size")
-      return make_x32();
-    if (fn == "$left" || fn == "$low")
-      return make_i32(0);
-    if (fn == "$increment")
-      return make_i32(-1);
-    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr recv, LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx));
-    const char* method =
-        (hk == ir::HvlKind::kAssocArray) ? "num" : (hk == ir::HvlKind::kString ? "len" : "size");
-    auto sz = std::make_unique<ir::IrExpr>(
-        ir::IrExpr{.node = ir::HvlMethodCallIrExpr{.receiver = std::move(recv), .method = method},
-                   .loc = loc});
-    if (fn == "$size")
-      return sz;
-    return std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node =
-            ir::BinaryIrExpr{.op = ir::IrBinaryOp::kSub, .lhs = std::move(sz), .rhs = make_i32(1)},
-        .loc = loc});
-  };
-
-  if (aq.needs_runtime_dim) {
-    ir::IrExprPtr acc = make_x32();
-    for (size_t i = aq.static_dims.size(); i-- > 0;) {
-      const DimEntry& d = aq.static_dims[i];
-      ir::IrExprPtr val_e;
-      if (d.is_dyn && i == 0u) {
-        SVPP_ASSIGN_OR_RETURN(val_e, lower_dyn_dim(d.dyn_kind));
-      } else {
-        val_e = make_const(EvalQueryDimLogic(fn, d));
-      }
-      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr dim_e,
-                            LowerExpr(*call.args[1], sidx, fb, nullptr, pkg_ctx));
-      auto cmp = std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kCaseEq,
-                                              .lhs = std::move(dim_e),
-                                              .rhs = make_i32(static_cast<int64_t>(i + 1u))},
-                     .loc = loc});
-      acc = std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::TernaryIrExpr{.cond = std::move(cmp),
-                                               .then_expr = std::move(val_e),
-                                               .else_expr = std::move(acc)},
-                     .loc = loc});
-    }
-    return acc;
-  }
-  if (aq.dyn_dim1)
-    return lower_dyn_dim(*aq.dyn_dim1);
-  return make_x32();
 }
 
 }  // namespace svpp::frontend::detail

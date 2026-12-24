@@ -261,6 +261,9 @@ const lang::ResolvedType* Lowerer::InferLhsStructType(const lang::Expr& lhs,
 const lang::ResolvedType* Lowerer::LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) const {
   for (const PendingSubprogram& ps : pending_subprograms_) {
     if (ps.id == sub_id && ps.decl != nullptr && arg_idx < ps.decl->args.size()) {
+      if (!ps.decl->args[arg_idx].unpacked_dims.empty()) {
+        return nullptr;
+      }
       const lang::DataType& dt = ps.decl->args[arg_idx].type;
       if (dt.kind != lang::BaseTypeKind::kNamed) {
         return nullptr;
@@ -511,6 +514,138 @@ void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t 
   }
   lv.width = new_width;
   lv.is_signed = false;
+}
+
+std::optional<Result<ir::IrLvalue>> Lowerer::TryLower2dPackedIndexLval(const lang::IndexExpr& ix,
+                                                                       std::optional<size_t> sidx,
+                                                                       LocalFrameBuilder* fb,
+                                                                       SourceLoc loc,
+                                                                       bool allow_const_ref) {
+  const OuterPackedDim dim = ResolveOuterPackedDim(*ix.base, sidx, fb, current_pkg_ctx_);
+  if (dim.elem_width <= 1u) {
+    return std::nullopt;
+  }
+  auto root_res = LowerLvalue(*ix.base, sidx, fb, allow_const_ref);
+  if (!root_res.has_value()) {
+    return Result<ir::IrLvalue>(std::unexpected(std::move(root_res).error()));
+  }
+  ir::IrLvalue root_lv = std::move(*root_res);
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
+  if (auto cidx = EvalStaticI64(*ix.index, eval_sidx, fb); cidx.has_value()) {
+    const int64_t phys_bit =
+        SafePackedConstBitLsb(*cidx, dim.dim_lsb, dim.dim_descending, dim.elem_width);
+    if (phys_bit < 0 || phys_bit >= static_cast<int64_t>(root_lv.width)) {
+      ComposeSliceOntoLval(root_lv, 0, dim.elem_width, MakeConstI64(phys_bit, loc));
+    } else {
+      ComposeSliceOntoLval(root_lv, static_cast<uint32_t>(phys_bit), dim.elem_width, nullptr);
+    }
+    return Result<ir::IrLvalue>(std::move(root_lv));
+  }
+  auto idx_res = LowerExpr(*ix.index, sidx, fb, nullptr, current_pkg_ctx_);
+  if (!idx_res.has_value()) {
+    return Result<ir::IrLvalue>(std::unexpected(std::move(idx_res).error()));
+  }
+  ir::IrExprPtr scaled = BuildPackedBitLsbExpr(std::move(*idx_res), dim, 0, loc);
+  ComposeSliceOntoLval(root_lv, 0, dim.elem_width, std::move(scaled));
+  return Result<ir::IrLvalue>(std::move(root_lv));
+}
+
+std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayQueryCall(const lang::CallExpr& call,
+                                                                     std::optional<size_t> sidx,
+                                                                     LocalFrameBuilder* fb,
+                                                                     const std::string& pkg_ctx,
+                                                                     SourceLoc loc) {
+  const ArrayQueryEvalResult aq = EvalArrayQuery(call, sidx, fb, pkg_ctx);
+  if (!aq.is_query_fn) {
+    return std::nullopt;
+  }
+  if (!aq.error_msg.empty()) {
+    return std::unexpected(Error::Make(ErrorCode::kElaboration, aq.error_msg, loc));
+  }
+
+  auto make_const = [&](Logic4 v) -> ir::IrExprPtr {
+    return std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = ir::ConstExpr{.value = std::move(v)}, .loc = loc});
+  };
+  auto make_i32 = [&](int64_t v) { return make_const(Logic4::FromI64(32u, v, true)); };
+  auto make_x32 = [&]() { return make_const(Logic4::AllX(32u, true)); };
+  if (aq.const_value) {
+    return make_const(*aq.const_value);
+  }
+
+  const auto* cid = std::get_if<lang::IdentExpr>(&call.callee->node);
+  const std::string_view fn = cid ? std::string_view(cid->name) : std::string_view{};
+  auto eval_dim_logic = [&](const ArrayQueryEvalResult::DimEntry& d) -> Logic4 {
+    if (d.is_assoc) {
+      return (fn == "$size") ? Logic4::FromI64(32u, d.assoc_size, true) : Logic4::AllX(32u, true);
+    }
+    if (d.is_empty) {
+      return Logic4::FromI64(32u, (fn == "$size" || fn == "$left" || fn == "$low") ? 0 : -1, true);
+    }
+    const int64_t ans =
+        (fn == "$left")    ? d.left
+        : (fn == "$right") ? d.right
+        : (fn == "$low")   ? std::min(d.left, d.right)
+        : (fn == "$high")  ? std::max(d.left, d.right)
+        : (fn == "$size")  ? ((d.left >= d.right) ? (d.left - d.right + 1) : (d.right - d.left + 1))
+        : (fn == "$increment") ? ((d.left >= d.right) ? 1 : -1)
+                               : 0;
+    return Logic4::FromI64(32u, ans, true);
+  };
+  auto lower_dyn_dim = [&](ir::HvlKind hk) -> Result<ir::IrExprPtr> {
+    if (hk == ir::HvlKind::kAssocArray && fn != "$size") {
+      return make_x32();
+    }
+    if (fn == "$left" || fn == "$low") {
+      return make_i32(0);
+    }
+    if (fn == "$increment") {
+      return make_i32(-1);
+    }
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr recv, LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx));
+    const char* method =
+        (hk == ir::HvlKind::kAssocArray) ? "num" : (hk == ir::HvlKind::kString ? "len" : "size");
+    auto sz = std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = ir::HvlMethodCallIrExpr{.receiver = std::move(recv), .method = method},
+                   .loc = loc});
+    if (fn == "$size") {
+      return sz;
+    }
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node =
+            ir::BinaryIrExpr{.op = ir::IrBinaryOp::kSub, .lhs = std::move(sz), .rhs = make_i32(1)},
+        .loc = loc});
+  };
+
+  if (aq.needs_runtime_dim) {
+    ir::IrExprPtr acc = make_x32();
+    for (size_t i = aq.static_dims.size(); i-- > 0;) {
+      const ArrayQueryEvalResult::DimEntry& d = aq.static_dims[i];
+      ir::IrExprPtr val_e;
+      if (d.is_dyn && i == 0u) {
+        SVPP_ASSIGN_OR_RETURN(val_e, lower_dyn_dim(d.dyn_kind));
+      } else {
+        val_e = make_const(eval_dim_logic(d));
+      }
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr dim_e,
+                            LowerExpr(*call.args[1], sidx, fb, nullptr, pkg_ctx));
+      auto cmp = std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kCaseEq,
+                                              .lhs = std::move(dim_e),
+                                              .rhs = make_i32(static_cast<int64_t>(i + 1u))},
+                     .loc = loc});
+      acc = std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::TernaryIrExpr{.cond = std::move(cmp),
+                                               .then_expr = std::move(val_e),
+                                               .else_expr = std::move(acc)},
+                     .loc = loc});
+    }
+    return acc;
+  }
+  if (aq.dyn_dim1) {
+    return lower_dyn_dim(*aq.dyn_dim1);
+  }
+  return make_x32();
 }
 
 }  // namespace svpp::frontend::detail

@@ -93,6 +93,15 @@ struct ScopeContext {
   std::unordered_set<std::string> ref_ports;
 };
 
+/// Constant unpacked array localparam stored in a class or local frame environment.
+struct ClassConstArrayParam {
+  std::vector<lang::ConstValue> elems;
+  int64_t left = 0;
+  int64_t right = 0;
+  bool is_four_state = false;
+  lang::ResolvedType elem_type;
+};
+
 /// Active procedural/subprogram local-slot builder for stack frames and static locals.
 struct LocalFrameBuilder {
   const lang::SubprogramDecl* subprogram = nullptr;
@@ -105,10 +114,30 @@ struct LocalFrameBuilder {
   std::unordered_map<std::string, SignalId> static_signals;
   std::unordered_map<std::string, ArrayId> static_arrays;
   std::unordered_map<std::string, lang::ResolvedType> static_types;
+  /// Compile-time `localparam` / `parameter` bindings declared inside a function/task/block.
+  std::unordered_map<std::string, Logic4> local_val_params;
+  std::unordered_map<std::string, double> local_real_params;
+  std::unordered_map<std::string, std::string> local_str_params;
+  std::unordered_map<std::string, ClassConstArrayParam> local_array_params;
+  /// Active `import pkg::*;` / `import pkg::sym;` declarations inside this function/task/block.
+  std::vector<lang::ImportDecl> local_imports;
   /// `const ref` formal argument names rejected as write targets (IEEE 1800 §13.5.2).
   std::unordered_set<std::string> const_ref_names;
   /// Active §7.12 `with (...)` iterator name -> local slot holding `item.index`.
   std::unordered_map<std::string, uint32_t> array_with_index_slots;
+  /// Total unpacked dimension count per local slot index (including typedef unpacked dims).
+  std::unordered_map<uint32_t, uint32_t> slot_unpacked_dims;
+  /// Total unpacked dimension count per static local `SignalId::raw`.
+  std::unordered_map<uint32_t, uint32_t> static_sig_unpacked_dims;
+
+  /// Removes any shadowed `localparam` binding for @p name from this frame.
+  void EraseLocalParam(std::string_view name) {
+    const std::string key(name);
+    local_val_params.erase(key);
+    local_real_params.erase(key);
+    local_str_params.erase(key);
+    local_array_params.erase(key);
+  }
 
   /// Appends a local slot to `slots` and records its name/type bindings.
   uint32_t AddSlot(std::string name, const lang::ResolvedType& rt, Logic4 init,
@@ -127,6 +156,7 @@ struct LocalFrameBuilder {
         .enum_id = enum_id,
         .init_val = (hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false) : std::move(init),
     });
+    EraseLocalParam(name);
     slot_by_name.insert_or_assign(name, idx);
     type_by_name.insert_or_assign(std::move(name), rt);
     return idx;
@@ -162,20 +192,13 @@ struct StructFieldChain {
 };
 
 /// Constant unpacked array localparam stored in a class specialization environment.
-struct ClassConstArrayParam {
-  std::vector<lang::ConstValue> elems;
-  int64_t left = 0;
-  int64_t right = 0;
-  bool is_four_state = false;
-  lang::ResolvedType elem_type;
-};
-
-/// Type/value/string/array parameter bindings and local typedefs for a specialized class.
+/// Type/value/real/string/array parameter bindings and local typedefs for a specialized class.
 struct ClassParamEnv {
   std::unordered_map<std::string, lang::ResolvedType> type_params;
   std::unordered_map<std::string, const lang::CompactVector<lang::RangeDim>*>
       type_param_unpacked_dims;
   std::unordered_map<std::string, Logic4> val_params;
+  std::unordered_map<std::string, double> real_params;
   std::unordered_map<std::string, std::string> str_params;
   std::unordered_map<std::string, ClassConstArrayParam> array_params;
   std::unordered_map<std::string, lang::ResolvedType> typedefs;

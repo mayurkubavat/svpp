@@ -50,11 +50,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     const EvalVal cv = EvalExpr(design, state, *cap_expr, locals, now, rec_depth + 1);
     if (cap_name.starts_with("__cap_arr_")) {
       const uint32_t dh = static_cast<uint32_t>(cv.logic.ToU64().value_or(0));
-      const ir::HvlKind kind =
-          cap_name.starts_with("__cap_arr_q_")
-              ? ir::HvlKind::kQueue
-              : (cap_name.starts_with("__cap_arr_d_") ? ir::HvlKind::kDynArray
-                                                      : InferReceiverHvlKind(design, *cap_expr));
+      const ir::HvlKind kind = cap_name.starts_with("__cap_arr_q_")
+                                   ? ir::HvlKind::kQueue
+                                   : (cap_name.starts_with("__cap_arr_d_")
+                                          ? ir::HvlKind::kDynArray
+                                          : (cap_name.starts_with("__cap_arr_a_")
+                                                 ? ir::HvlKind::kAssocArray
+                                                 : InferReceiverHvlKind(design, *cap_expr)));
       std::vector<Logic4> elems;
       auto copy_queue = [&]() {
         if (const auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
@@ -78,12 +80,34 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
         }
         return false;
       };
+      auto copy_assoc = [&]() {
+        if (const auto* aa = hvl_heap.GetAssocArray(dh); aa != nullptr) {
+          const uint32_t ew = std::max<uint32_t>(1u, aa->elem_width);
+          if (aa->key_is_string) {
+            elems.reserve(aa->str_map.size());
+            for (const auto& [k, ev] : aa->str_map) {
+              (void)k;
+              elems.push_back(ev.bits.Resize(ew, aa->elem_signed));
+            }
+          } else {
+            elems.reserve(aa->int_map.size());
+            for (const auto& [k, ev] : aa->int_map) {
+              (void)k;
+              elems.push_back(ev.bits.Resize(ew, aa->elem_signed));
+            }
+          }
+          return true;
+        }
+        return false;
+      };
       if (kind == ir::HvlKind::kQueue) {
         (void)copy_queue();
       } else if (kind == ir::HvlKind::kDynArray) {
         (void)copy_dyn();
-      } else if (!copy_queue()) {
-        (void)copy_dyn();
+      } else if (kind == ir::HvlKind::kAssocArray) {
+        (void)copy_assoc();
+      } else if (!copy_queue() && !copy_dyn()) {
+        (void)copy_assoc();
       }
       req.array_values.insert_or_assign(cap_name, std::move(elems));
     } else {
@@ -174,6 +198,77 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     only_set.insert(re.only_fields.begin(), re.only_fields.end());
     for (const ir::ClassFieldMeta& fm : cdef.fields) {
       req.field_rand_mode.insert_or_assign(fm.name, only_set.contains(fm.name));
+    }
+  }
+
+  // IEEE 1800-2023 §18.11: support inline `randomize(field_list)` on non-`rand` fields and
+  // `randomize() with { ... }` on classes with no `rand` fields (unregistered in
+  // `design.constraint_classes`) by synthesizing root `adhoc_fields` + active class constraints.
+  const ir::ConstraintClassIR* root_ccir = nullptr;
+  for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
+    if (cc.class_id == cid) {
+      root_ccir = &cc;
+      break;
+    }
+  }
+  bool promotes_non_rand = false;
+  if (!only_set.empty()) {
+    for (const ir::ClassFieldMeta& fm : cdef.fields) {
+      if (only_set.contains(fm.name) && fm.rand_qual == ir::RandQualifier::kNone) {
+        promotes_non_rand = true;
+        break;
+      }
+    }
+  }
+  const bool needs_adhoc_root =
+      (root_ccir == nullptr && (!only_set.empty() || re.inline_constraint.has_value())) ||
+      (root_ccir != nullptr && promotes_non_rand);
+  if (needs_adhoc_root) {
+    req.class_id = ClassId::Invalid();
+    for (const ir::ClassFieldMeta& fm : cdef.fields) {
+      if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid()) {
+        continue;
+      }
+      const bool is_arr_or_q = fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
+                               fm.hvl_kind == ir::HvlKind::kDynArray;
+      const uint32_t ew = is_arr_or_q ? std::max<uint32_t>(1u, fm.elem_width) : fm.width;
+      const bool is_handle_elem = fm.class_id.IsValid();
+      ir::RandQualifier eff_qual = ir::RandQualifier::kNone;
+      if (!is_handle_elem && !re.check_only && only_set.contains(fm.name)) {
+        eff_qual = (fm.rand_qual == ir::RandQualifier::kRandc) ? ir::RandQualifier::kRandc
+                                                               : ir::RandQualifier::kRand;
+      }
+      req.adhoc_fields.push_back(ir::RandFieldDecl{
+          .name = fm.name,
+          .field_index = fm.field_index,
+          .width = ew,
+          .is_signed = is_arr_or_q ? fm.elem_signed : fm.is_signed,
+          .qual = eff_qual,
+          .is_array = is_arr_or_q,
+          .is_dynamic_array =
+              fm.is_dynamic_array || (fm.hvl_kind == ir::HvlKind::kQueue && !is_handle_elem &&
+                                      eff_qual != ir::RandQualifier::kNone),
+          .fixed_array_size = fm.fixed_array_size,
+          .elem_width = ew,
+          .elem_signed = fm.elem_signed,
+          .loc = SourceLoc::Unknown(),
+      });
+    }
+    if (root_ccir != nullptr) {
+      std::vector<ir::ConstraintBlockIR> enabled_class_blks;
+      for (const ir::ConstraintBlockIR& blk : root_ccir->constraints) {
+        bool enabled = blk.enabled_by_default;
+        if (const auto mit = obj->constraint_mode.find(blk.name);
+            mit != obj->constraint_mode.end()) {
+          enabled = mit->second;
+        }
+        if (enabled) {
+          enabled_class_blks.push_back(blk);
+        }
+      }
+      req.inline_constraints.insert(req.inline_constraints.begin(),
+                                    std::make_move_iterator(enabled_class_blks.begin()),
+                                    std::make_move_iterator(enabled_class_blks.end()));
     }
   }
 

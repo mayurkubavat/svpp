@@ -20,6 +20,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -98,27 +99,6 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
       ApplyPackedDims(resolved, dt, sidx);
       return resolved;
     };
-    if (dt.package_name.empty()) {
-      if (const auto bit = block_typedefs_.find(dt.type_name); bit != block_typedefs_.end()) {
-        return finalize(bit->second);
-      }
-      if (current_class_.IsValid()) {
-        ClassId walk = current_class_;
-        for (uint32_t guard = 0; guard < 32u && walk.IsValid(); ++guard) {
-          if (walk.Index() < class_param_envs_.size()) {
-            const ClassParamEnv& penv = class_param_envs_[walk.Index()];
-            if (const auto tpit = penv.type_params.find(dt.type_name);
-                tpit != penv.type_params.end()) {
-              return finalize(tpit->second);
-            }
-            if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
-              return finalize(tdit->second);
-            }
-          }
-          walk = design_.classes[walk.Index()].base_class;
-        }
-      }
-    }
     const auto lookup_pkg_typedef =
         [&](const std::string& pkg_name) -> std::optional<lang::ResolvedType> {
       if (const auto ptit = elab_.package_typedefs.find(pkg_name);
@@ -140,6 +120,34 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
       }
       return std::nullopt;
     };
+    if (dt.package_name.empty()) {
+      if (const auto bit = block_typedefs_.find(dt.type_name); bit != block_typedefs_.end()) {
+        return finalize(bit->second);
+      }
+      std::optional<lang::ResolvedType> local_found;
+      if (ForEachLocalImportPkg(dt.type_name, [&](const std::string& pname) {
+            local_found = lookup_pkg_typedef(pname);
+            return local_found.has_value();
+          })) {
+        return finalize(std::move(*local_found));
+      }
+      if (current_class_.IsValid()) {
+        ClassId walk = current_class_;
+        for (uint32_t guard = 0; guard < 32u && walk.IsValid(); ++guard) {
+          if (walk.Index() < class_param_envs_.size()) {
+            const ClassParamEnv& penv = class_param_envs_[walk.Index()];
+            if (const auto tpit = penv.type_params.find(dt.type_name);
+                tpit != penv.type_params.end()) {
+              return finalize(tpit->second);
+            }
+            if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
+              return finalize(tdit->second);
+            }
+          }
+          walk = design_.classes[walk.Index()].base_class;
+        }
+      }
+    }
     if (!dt.package_name.empty()) {
       if (auto found = lookup_pkg_typedef(dt.package_name); found.has_value()) {
         return finalize(std::move(*found));
@@ -501,13 +509,13 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
     out_args.push_back(std::move(ae));
     if (i < n_formal && callee_sub.args[i].dir != ir::ArgDir::kInput) {
       if (is_const_ref) {
-        if (auto lv = LowerLvalue(*aexpr, sidx, fb); lv.has_value()) {
+        if (auto lv = LowerLvalue(*aexpr, sidx, fb, /*allow_const_ref=*/true); lv.has_value()) {
           out_lvals.emplace_back(std::move(*lv));
         } else {
           out_lvals.emplace_back(std::nullopt);
         }
       } else {
-        SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lv, LowerLvalue(*aexpr, sidx, fb));
+        SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lv, LowerLvalue(*aexpr, sidx, fb, false));
         out_lvals.emplace_back(std::move(lv));
       }
     } else {
@@ -515,6 +523,46 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
     }
   }
   return OkStatus();
+}
+
+ir::IrExprPtr Lowerer::LowerClassConstArrayToCollection(const ClassConstArrayParam& arr,
+                                                        SourceLoc loc) const {
+  ir::CollectionLitIrExpr clit;
+  clit.kind = ir::HvlKind::kDynArray;
+  const bool is_str = (arr.elem_type.kind == lang::BaseTypeKind::kString) ||
+                      (arr.elem_type.width == 0u && !arr.elems.empty() &&
+                       std::holds_alternative<std::string>(arr.elems[0]));
+  if (is_str) {
+    clit.elem_width = 64u;
+    clit.elem_is_string = true;
+  } else if (arr.elem_type.kind == lang::BaseTypeKind::kReal) {
+    clit.elem_width = 64u;
+  } else if (arr.elem_type.width > 0u) {
+    clit.elem_width = arr.elem_type.width;
+    clit.elem_signed = arr.elem_type.is_signed;
+  } else if (!arr.elems.empty()) {
+    if (const auto* lv = std::get_if<Logic4>(&arr.elems[0])) {
+      clit.elem_width = lv->Width();
+      clit.elem_signed = lv->IsSigned();
+    } else if (std::holds_alternative<double>(arr.elems[0])) {
+      clit.elem_width = 64u;
+    }
+  }
+  clit.elems.reserve(arr.elems.size());
+  for (const lang::ConstValue& el : arr.elems) {
+    if (const auto* lv = std::get_if<Logic4>(&el))
+      clit.elems.push_back(std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ConstExpr{.value = *lv}, .loc = loc}));
+    else if (const auto* sv = std::get_if<std::string>(&el))
+      clit.elems.push_back(std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::StringConstExpr{.value = *sv}, .loc = loc}));
+    else if (const auto* rv = std::get_if<double>(&el))
+      clit.elems.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ConstExpr{.value = Logic4::FromU64(64u, std::bit_cast<uint64_t>(*rv), false),
+                                .is_real = true},
+          .loc = loc}));
+  }
+  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(clit), .loc = loc});
 }
 
 }  // namespace svpp::frontend::detail

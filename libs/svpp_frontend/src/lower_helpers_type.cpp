@@ -239,6 +239,40 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
     if (const auto bit = block_typedefs_.find(dt.type_name); bit != block_typedefs_.end()) {
       return finalize(bit->second);
     }
+    if (dt.package_name.empty() && active_local_imports_ != nullptr &&
+        !active_local_imports_->empty()) {
+      auto lookup_local_imp_td = [&](bool wildcard) -> std::optional<lang::ResolvedType> {
+        for (auto it = active_local_imports_->rbegin(); it != active_local_imports_->rend(); ++it) {
+          const lang::ImportDecl& imp = *it;
+          if (wildcard ? (imp.symbol_name != "*") : (imp.symbol_name != dt.type_name)) {
+            continue;
+          }
+          if (const auto ptit = elab_.package_typedefs.find(imp.package_name);
+              ptit != elab_.package_typedefs.end()) {
+            if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
+              return tit->second;
+            }
+          }
+          if (const auto pit = pkg_typedef_asts_by_pkg_.find(imp.package_name);
+              pit != pkg_typedef_asts_by_pkg_.end()) {
+            if (const auto tdit = pit->second.find(dt.type_name); tdit != pit->second.end()) {
+              const lang::TypedefDecl* td = tdit->second;
+              if (td != nullptr && (td->type.kind != lang::BaseTypeKind::kNamed ||
+                                    td->type.type_name != dt.type_name)) {
+                return ResolveDataTypeFull(td->type, sidx);
+              }
+            }
+          }
+        }
+        return std::nullopt;
+      };
+      if (auto r = lookup_local_imp_td(false); r.has_value()) {
+        return finalize(std::move(*r));
+      }
+      if (auto r = lookup_local_imp_td(true); r.has_value()) {
+        return finalize(std::move(*r));
+      }
+    }
     if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
       const auto& penv = class_param_envs_[current_class_.Index()];
       if (const auto tpit = penv.type_params.find(dt.type_name); tpit != penv.type_params.end()) {
@@ -561,6 +595,160 @@ uint64_t Lowerer::EvalTimeLiteralTicks(std::string_view raw,
                                        std::optional<size_t> sidx) const noexcept {
   const ParsedTimeLiteral tl = EvalTimeLiteral(raw, sidx);
   return tl.int_units;
+}
+
+namespace {
+
+thread_local const LocalFrameBuilder* g_active_local_frame = nullptr;
+
+struct SavedBlockFrameState {
+  LocalFrameBuilder* fb = nullptr;
+  const std::vector<lang::ImportDecl>** imp_slot = nullptr;
+  const std::vector<lang::ImportDecl>* prev_imp = nullptr;
+  const LocalFrameBuilder* prev_fb = nullptr;
+  std::unordered_map<std::string, lang::ResolvedType>* td_slot = nullptr;
+  std::unordered_map<std::string, lang::ResolvedType> saved_typedefs;
+  std::unordered_map<std::string, uint32_t> saved_slots;
+  std::unordered_map<std::string, lang::ResolvedType> saved_types;
+  std::unordered_map<std::string, SignalId> saved_statics;
+  std::unordered_map<std::string, lang::ResolvedType> saved_static_types;
+  std::unordered_map<std::string, ArrayId> saved_arrays;
+  std::unordered_map<std::string, Logic4> saved_val_params;
+  std::unordered_map<std::string, double> saved_real_params;
+  std::unordered_map<std::string, std::string> saved_str_params;
+  std::unordered_map<std::string, ClassConstArrayParam> saved_array_params;
+  size_t saved_import_count = 0;
+  std::vector<lang::ImportDecl> fallback_imports;
+};
+
+}  // namespace
+
+const LocalFrameBuilder* GetActiveLocalFrame() noexcept;
+const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexcept;
+void* PushBlockFrameGuard(LocalFrameBuilder* fb, const lang::CompactVector<lang::ImportDecl>& imps,
+                          const std::vector<lang::ImportDecl>*& active_imps,
+                          std::unordered_map<std::string, lang::ResolvedType>* block_tds);
+void PopBlockFrameGuard(void* state) noexcept;
+std::optional<Result<Logic4>> TryEvalLocalArrayParamElem(
+    const LocalFrameBuilder* fb, const lang::IdentExpr& bid, const lang::Expr& idx_expr,
+    const void* ctx, Result<int64_t> (*eval_i64)(const void*, const lang::Expr&));
+
+const LocalFrameBuilder* GetActiveLocalFrame() noexcept {
+  return g_active_local_frame;
+}
+
+const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexcept {
+  const LocalFrameBuilder* prev = g_active_local_frame;
+  g_active_local_frame = fb;
+  return prev;
+}
+
+void* PushBlockFrameGuard(LocalFrameBuilder* fb, const lang::CompactVector<lang::ImportDecl>& imps,
+                          const std::vector<lang::ImportDecl>*& active_imps,
+                          std::unordered_map<std::string, lang::ResolvedType>* block_tds) {
+  auto* st = new SavedBlockFrameState();
+  st->fb = fb;
+  st->imp_slot = &active_imps;
+  st->prev_imp = active_imps;
+  st->td_slot = block_tds;
+  if (block_tds != nullptr) {
+    st->saved_typedefs = *block_tds;
+  }
+  if (fb != nullptr) {
+    st->prev_fb = SetActiveLocalFrame(fb);
+    st->saved_slots = fb->slot_by_name;
+    st->saved_types = fb->type_by_name;
+    st->saved_statics = fb->static_signals;
+    st->saved_static_types = fb->static_types;
+    st->saved_arrays = fb->static_arrays;
+    st->saved_val_params = fb->local_val_params;
+    st->saved_real_params = fb->local_real_params;
+    st->saved_str_params = fb->local_str_params;
+    st->saved_array_params = fb->local_array_params;
+    st->saved_import_count = fb->local_imports.size();
+    fb->local_imports.insert(fb->local_imports.end(), imps.begin(), imps.end());
+    active_imps = &fb->local_imports;
+  } else if (!imps.empty()) {
+    if (st->prev_imp != nullptr) {
+      st->fallback_imports = *st->prev_imp;
+    }
+    st->fallback_imports.insert(st->fallback_imports.end(), imps.begin(), imps.end());
+    active_imps = &st->fallback_imports;
+  }
+  return st;
+}
+
+void PopBlockFrameGuard(void* raw) noexcept {
+  auto* st = static_cast<SavedBlockFrameState*>(raw);
+  if (st == nullptr) {
+    return;
+  }
+  if (st->fb != nullptr) {
+    SetActiveLocalFrame(st->prev_fb);
+    st->fb->local_imports.resize(st->saved_import_count);
+    st->fb->slot_by_name = std::move(st->saved_slots);
+    st->fb->type_by_name = std::move(st->saved_types);
+    st->fb->static_signals = std::move(st->saved_statics);
+    st->fb->static_types = std::move(st->saved_static_types);
+    st->fb->static_arrays = std::move(st->saved_arrays);
+    st->fb->local_val_params = std::move(st->saved_val_params);
+    st->fb->local_real_params = std::move(st->saved_real_params);
+    st->fb->local_str_params = std::move(st->saved_str_params);
+    st->fb->local_array_params = std::move(st->saved_array_params);
+  }
+  if (st->imp_slot != nullptr) {
+    *st->imp_slot = st->prev_imp;
+  }
+  if (st->td_slot != nullptr) {
+    *st->td_slot = std::move(st->saved_typedefs);
+  }
+  delete st;
+}
+
+std::optional<Result<Logic4>> TryEvalLocalArrayParamElem(
+    const LocalFrameBuilder* fb, const lang::IdentExpr& bid, const lang::Expr& idx_expr,
+    const void* ctx, Result<int64_t> (*eval_i64)(const void*, const lang::Expr&)) {
+  const LocalFrameBuilder* eff_fb = (fb != nullptr) ? fb : GetActiveLocalFrame();
+  if (eff_fb == nullptr || !bid.package_scope.empty() || !bid.scope_chain.empty()) {
+    return std::nullopt;
+  }
+  const auto ait = eff_fb->local_array_params.find(bid.name);
+  if (ait == eff_fb->local_array_params.end()) {
+    return std::nullopt;
+  }
+  auto idx_res = eval_i64(ctx, idx_expr);
+  if (!idx_res.has_value()) {
+    return Result<Logic4>(std::unexpected(std::move(idx_res).error()));
+  }
+  const ClassConstArrayParam& ca = ait->second;
+  const bool asc = ca.left <= ca.right;
+  if (asc ? (*idx_res >= ca.left && *idx_res <= ca.right)
+          : (*idx_res <= ca.left && *idx_res >= ca.right)) {
+    const auto sl = static_cast<size_t>(asc ? (*idx_res - ca.left) : (ca.left - *idx_res));
+    if (sl < ca.elems.size()) {
+      if (const auto* lv = std::get_if<Logic4>(&ca.elems[sl]); lv != nullptr) {
+        return Result<Logic4>(*lv);
+      }
+    }
+    return std::nullopt;
+  }
+  if (!ca.elems.empty()) {
+    if (const auto* lv0 = std::get_if<Logic4>(&ca.elems[0]); lv0 != nullptr) {
+      return Result<Logic4>(ca.is_four_state ? Logic4::AllX(lv0->Width(), lv0->IsSigned())
+                                             : Logic4::Zero(lv0->Width(), lv0->IsSigned()));
+    }
+  }
+  return std::nullopt;
+}
+
+Result<int64_t> Lowerer::EvalStaticI64(const lang::Expr& e, size_t sidx,
+                                       const LocalFrameBuilder* fb) const {
+  SVPP_ASSIGN_OR_RETURN(Logic4 lv, EvalStaticLogic(e, sidx, fb));
+  const auto u = lv.Resize(64, lv.IsSigned()).ToU64();
+  if (!u.has_value()) {
+    return std::unexpected(Error::Make(ErrorCode::kElaboration, "constant has X/Z", e.loc));
+  }
+  return static_cast<int64_t>(*u);
 }
 
 }  // namespace svpp::frontend::detail

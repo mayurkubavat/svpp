@@ -6,6 +6,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <unordered_set>
@@ -134,14 +135,18 @@ void Lowerer::RegisterAllClassDefinitions() {
     size_t total_entries = design_.classes.size();
     size_t hash = design_.classes.size();
     for (const ClassParamEnv& env : class_param_envs_) {
-      total_entries += env.val_params.size() + env.str_params.size() + env.array_params.size() +
-                       env.typedefs.size();
-      hash = hash * 1315423911u + env.val_params.size() + env.str_params.size() +
-             env.array_params.size() + env.typedefs.size();
+      total_entries += env.val_params.size() + env.real_params.size() + env.str_params.size() +
+                       env.array_params.size() + env.typedefs.size();
+      hash = hash * 1315423911u + env.val_params.size() + env.real_params.size() +
+             env.str_params.size() + env.array_params.size() + env.typedefs.size();
       for (const auto& [k, v] : env.val_params) {
         (void)k;
         hash ^= (static_cast<size_t>(v.Width()) * 2654435761u) ^
                 v.Resize(64, v.IsSigned()).ToU64().value_or(0u);
+      }
+      for (const auto& [k, rv] : env.real_params) {
+        (void)k;
+        hash ^= std::bit_cast<uint64_t>(rv) * 11400714819323198485ULL;
       }
       for (const auto& [k, rt] : env.typedefs) {
         (void)k;
@@ -545,8 +550,16 @@ void Lowerer::BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls) {
     if (p.is_type_param) {
       penv.type_params.insert_or_assign(p.name, ResolveAstTypeQuick(p.type, std::nullopt));
     } else if (p.default_value != nullptr) {
-      if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&p.default_value->node);
-          sl != nullptr) {
+      const bool is_real_t =
+          p.type.kind == lang::BaseTypeKind::kReal ||
+          (p.type.kind == lang::BaseTypeKind::kNamed &&
+           ResolveAstTypeQuick(p.type, std::nullopt).kind == lang::BaseTypeKind::kReal);
+      if (is_real_t) {
+        if (auto rv = EvalStaticReal(*p.default_value, scopes_.size()); rv.has_value()) {
+          penv.real_params.insert_or_assign(p.name, *rv);
+        }
+      } else if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&p.default_value->node);
+                 sl != nullptr) {
         const bool is_explicit_integral =
             p.type.kind == lang::BaseTypeKind::kByte || p.type.kind == lang::BaseTypeKind::kBit ||
             p.type.kind == lang::BaseTypeKind::kInt ||
@@ -563,6 +576,8 @@ void Lowerer::BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls) {
         }
       } else if (auto cv = EvalStaticLogic(*p.default_value, scopes_.size()); cv.has_value()) {
         penv.val_params.insert_or_assign(p.name, CoerceClassParamLogic(p.type, *cv));
+      } else if (auto rv = EvalStaticReal(*p.default_value, scopes_.size()); rv.has_value()) {
+        penv.real_params.insert_or_assign(p.name, *rv);
       }
     }
   }
@@ -700,6 +715,70 @@ ir::HvlKind Lowerer::ClassifyHvlKind(const lang::ResolvedType& rt,
       return ir::HvlKind::kCovergroup;
   }
   return ir::HvlKind::kNone;
+}
+
+Status Lowerer::EmitClassStaticInitProcess() {
+  ir::BlockIrStmt init_blk;
+  LocalFrameBuilder fb;
+  std::vector<ir::LocalSlotMeta> init_locals;
+  fb.slots = &init_locals;
+
+  // IEEE 1800-2023 §6.21. Only pending initializers need execution. Re-evaluating
+  // constants here would incorrectly consult parameters from the first module.
+  // Package classes precede package globals. Initialize compilation-unit variables
+  // before class properties that may read them.
+  if (!pkg_signals_.at("$unit").empty()) {
+    std::ranges::stable_partition(global_inits_, [&](const auto& init) {
+      return !init.owner_class.IsValid() || !class_pkg_by_id_[init.owner_class.Index()].empty();
+    });
+  }
+  const std::string prev_pkg = current_pkg_ctx_;
+  for (const auto& [vd, sid, pname, owner, sidx] : global_inits_) {
+    current_class_ = owner;
+    current_pkg_ctx_ = pname;
+    const ir::SimSignal& s = design_.signals[sid.Index()];
+    ir::IrLvalue lhs{
+        .target = ir::SignalLval{.signal = sid, .slice = std::nullopt},
+        .width = s.width,
+        .is_signed = s.is_signed,
+        .four_state = s.four_state,
+        .is_real = s.is_real,
+        .hvl_kind = s.hvl_kind,
+        .class_id = s.class_id,
+        .enum_id = s.enum_id,
+    };
+    ir::IrExprPtr rhs;
+    if (const auto* ne = std::get_if<lang::NewExpr>(&vd->init->node); ne != nullptr) {
+      SVPP_ASSIGN_OR_RETURN(rhs, LowerNewExpr(*ne, lhs, *vd->init, sidx, &fb, pname, vd->loc));
+    } else if (IsCollectionLiteral(*vd->init, lhs.hvl_kind)) {
+      SVPP_ASSIGN_OR_RETURN(rhs, LowerCollectionLiteral(*vd->init, lhs, sidx, &fb, pname, vd->loc));
+    } else {
+      SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*vd->init, sidx, &fb, nullptr, pname));
+    }
+    init_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+        .node = ir::AssignIrStmt{.non_blocking = false,
+                                 .lhs = std::move(lhs),
+                                 .rhs = std::move(rhs),
+                                 .intra_delay = nullptr},
+        .loc = vd->loc,
+    }));
+  }
+  current_class_ = ClassId::Invalid();
+  current_pkg_ctx_ = prev_pkg;
+
+  if (!init_blk.stmts.empty()) {
+    const ProcessId pid(static_cast<uint32_t>(design_.processes.size()));
+    design_.processes.push_back(ir::SimProcess{
+        .id = pid,
+        .scope = design_.scopes.empty() ? ScopeId::Invalid() : design_.scopes[0].id,
+        .kind = ir::SimProcessKind::kInitial,
+        .locals = std::move(init_locals),
+        .body = std::make_unique<ir::IrStmt>(
+            ir::IrStmt{.node = std::move(init_blk), .loc = SourceLoc::Unknown()}),
+        .loc = SourceLoc::Unknown(),
+    });
+  }
+  return OkStatus();
 }
 
 }  // namespace svpp::frontend::detail

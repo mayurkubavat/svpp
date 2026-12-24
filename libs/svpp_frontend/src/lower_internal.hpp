@@ -130,6 +130,76 @@ inline constexpr int64_t kSafeOobBitLsb = -(int64_t{1} << 40);
   return bit_lsb;
 }
 
+/// Returns the currently active `LocalFrameBuilder` on the thread-local stack (or `nullptr`).
+const LocalFrameBuilder* GetActiveLocalFrame() noexcept;
+
+/// Returns true if `expr` or any nested sub-expression carries a `local::` scope prefix.
+[[nodiscard]] bool ExprContainsLocalPrefix(const lang::Expr& expr) noexcept;
+
+/// Visits candidate package names in `imps` matching `sym` in IEEE 1800-2023 §26.3 order:
+/// explicit imports (`imp.symbol_name == sym`) before wildcard imports (`imp.symbol_name == "*"`),
+/// scanning innermost-first (`rbegin()` -> `rend()`) within each pass.
+template <typename Container, typename Fn>
+[[nodiscard]] bool ForEachImportPkg(const Container* imps, std::string_view sym, Fn&& fn) {
+  if (imps == nullptr || imps->empty()) {
+    return false;
+  }
+  for (const bool wild : {false, true}) {
+    for (size_t i = imps->size(); i-- > 0u;) {
+      const lang::ImportDecl& imp = (*imps)[i];
+      if (wild ? (imp.symbol_name != "*") : (imp.symbol_name != sym)) {
+        continue;
+      }
+      if (fn(imp.package_name)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/// Traverses package imports/exports (IEEE 1800-2023 §26.6) up to depth 8, invoking `fn(pkg)`.
+template <typename Fn>
+[[nodiscard]] bool VisitPackageGraph(const lang::ElaboratedDesign& elab,
+                                     const std::string& start_pkg, const std::string& sym,
+                                     std::unordered_set<std::string>& visited, uint32_t depth,
+                                     bool allow_unexported_imports, Fn&& fn) {
+  if (start_pkg.empty() || depth > 8u || !visited.insert(start_pkg).second) {
+    return false;
+  }
+  if (fn(start_pkg)) {
+    return true;
+  }
+  const auto pit = elab.packages.find(start_pkg);
+  if (pit == elab.packages.end() || pit->second == nullptr) {
+    return false;
+  }
+  const auto& items = pit->second->items;
+  bool follow_imports = allow_unexported_imports;
+  for (const lang::ModuleItem& item : items) {
+    if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
+        exp != nullptr && exp->package_name == "*" &&
+        (exp->symbol_name == "*" || exp->symbol_name == sym)) {
+      follow_imports = true;
+    }
+  }
+  for (const lang::ModuleItem& item : items) {
+    if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+        follow_imports && imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == sym)) {
+      if (VisitPackageGraph(elab, imp->package_name, sym, visited, depth + 1u, false, fn)) {
+        return true;
+      }
+    } else if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
+               exp != nullptr && exp->package_name != "*" &&
+               (exp->symbol_name == "*" || exp->symbol_name == sym)) {
+      if (VisitPackageGraph(elab, exp->package_name, sym, visited, depth + 1u, false, fn)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 /// Stateful multi-pass AST-to-`ir::SimDesign` lowerer (split across `lower_*.cpp` TUs).
 class Lowerer {
  public:
@@ -201,6 +271,10 @@ class Lowerer {
       std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
       const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
       std::vector<std::pair<std::string, ir::IrExprPtr>>& captures);
+  Result<ir::ConstraintExprPtr> CaptureOuterConstraintExpr(
+      const lang::Expr& cap_expr, const std::string& hint_name, std::optional<size_t> sidx,
+      LocalFrameBuilder* fb, const std::string& pkg_ctx,
+      std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc);
   Result<ir::ConstraintItem> LowerConstraintItem(
       const lang::AstConstraintItem& item, const ir::SimClassDef* target_cls,
       const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
@@ -496,7 +570,7 @@ class Lowerer {
                                                const LocalFrameBuilder* fb) const;
   const lang::ResolvedType* LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) const;
   Result<ir::IrLvalue> LowerLvalue(const lang::Expr& expr, std::optional<size_t> sidx,
-                                   LocalFrameBuilder* fb);
+                                   LocalFrameBuilder* fb, bool allow_const_ref = false);
   void ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t new_width,
                             ir::IrExprPtr dyn_lsb) const;
   Result<ir::IrExprPtr> LowerAssignmentExpr(const lang::AssignExpr& node,
@@ -513,6 +587,18 @@ class Lowerer {
                                       SourceLoc loc);
   Result<ir::IrExprPtr> LowerStringLiteralExpr(const lang::StringLiteralExpr& node,
                                                std::optional<size_t> sidx, SourceLoc loc) const;
+  std::optional<Result<ir::IrExprPtr>> TryLowerBareClassMethodIdent(std::string_view name,
+                                                                    const LocalFrameBuilder* fb,
+                                                                    SourceLoc loc) const;
+  [[nodiscard]] ir::IrExprPtr TryLowerLocalImportIdent(const lang::IdentExpr& node,
+                                                       std::optional<size_t> sidx,
+                                                       const LocalFrameBuilder* fb,
+                                                       const std::string& pkg_ctx,
+                                                       SourceLoc loc) const;
+  [[nodiscard]] std::optional<uint32_t> TryResolveLocalImportSubprogram(
+      std::string_view name, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<SignalId> LookupLocalImportHvlSignal(
+      std::string_view name, const LocalFrameBuilder* fb) const;
   Result<ir::IrExprPtr> LowerNewExpr(const lang::NewExpr& ne, const ir::IrLvalue& lhs,
                                      const lang::Expr& lhs_ast, std::optional<size_t> sidx,
                                      LocalFrameBuilder* fb, const std::string& pkg_ctx,
@@ -637,6 +723,15 @@ class Lowerer {
   static std::string FormatAstExpr(const lang::Expr& expr, uint32_t depth = 0);
   static ir::IrExprPtr MakeConstU32(uint32_t v, SourceLoc loc);
   static ir::IrExprPtr MakeConstI64(int64_t v, SourceLoc loc);
+  template <typename Fn>
+  [[nodiscard]] bool ForEachLocalImportPkg(std::string_view sym, Fn&& fn,
+                                           const LocalFrameBuilder* fb = nullptr) const {
+    const std::vector<lang::ImportDecl>* imps =
+        (active_local_imports_ != nullptr && !active_local_imports_->empty())
+            ? active_local_imports_
+            : ((fb != nullptr && !fb->local_imports.empty()) ? &fb->local_imports : nullptr);
+    return ForEachImportPkg(imps, sym, std::forward<Fn>(fn));
+  }
   std::optional<uint32_t> ResolveSubprogram(const std::string& pkg_scope, const std::string& name,
                                             std::optional<size_t> sidx,
                                             const std::string& pkg_ctx) const;
@@ -688,6 +783,10 @@ class Lowerer {
       std::string_view raw, std::optional<size_t> sidx = std::nullopt) const noexcept;
   Result<Logic4> EvalStaticLogic(const lang::Expr& e, size_t sidx,
                                  const LocalFrameBuilder* fb = nullptr) const;
+  Result<double> EvalStaticReal(const lang::Expr& e, size_t sidx,
+                                const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] ir::IrExprPtr LowerClassConstArrayToCollection(const ClassConstArrayParam& arr,
+                                                               SourceLoc loc) const;
   Result<Logic4> EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
                                        const LocalFrameBuilder* fb = nullptr) const;
   void LookupParamPackedBounds(const lang::IdentExpr& id, size_t sidx, int32_t& out_lsb,
@@ -718,7 +817,8 @@ class Lowerer {
       const lang::IndexExpr& node, std::optional<size_t> sidx, LocalFrameBuilder* fb,
       const std::string& pkg_ctx, SourceLoc loc);
   [[nodiscard]] std::optional<Result<ir::IrLvalue>> TryLower2dPackedIndexLval(
-      const lang::IndexExpr& ix, std::optional<size_t> sidx, LocalFrameBuilder* fb, SourceLoc loc);
+      const lang::IndexExpr& ix, std::optional<size_t> sidx, LocalFrameBuilder* fb, SourceLoc loc,
+      bool allow_const_ref = false);
   [[nodiscard]] const std::vector<lang::ConstValue>* LookupScopeArrayParam(
       size_t sidx, const std::string& name) const;
   [[nodiscard]] ir::IrExprPtr TryLowerPackageConstIdent(const lang::IdentExpr& node,
@@ -777,6 +877,8 @@ class Lowerer {
   std::vector<ScopeContext> scopes_;
   std::unordered_map<const lang::ElaboratedInstance*, size_t> scope_by_elab_;
   std::vector<size_t> root_scope_indices_;
+  /// Active function/task/block-local `import pkg::*;` list (set via RAII guard).
+  const std::vector<lang::ImportDecl>* active_local_imports_ = nullptr;
   std::unordered_map<std::string, size_t> iface_scope_by_module_;
   std::unordered_map<std::string, const lang::ResolvedType*> fallback_scope_typedefs_;
   std::unordered_map<std::string, const lang::ResolvedType*> all_package_typedefs_;

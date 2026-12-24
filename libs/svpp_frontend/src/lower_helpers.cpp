@@ -20,6 +20,232 @@
 
 namespace svpp::frontend::detail {
 
+Result<lang::Expr> CloneWithoutLocalPrefix(const lang::Expr& expr);
+std::pair<uint32_t, bool> InferCapturedIrExprWS(const ir::IrExpr& e, const ir::SimDesign& design,
+                                                const LocalFrameBuilder* fb, ClassId cur_cls,
+                                                uint32_t fallback_w);
+
+bool ExprContainsLocalPrefix(const lang::Expr& expr) noexcept {
+  auto rec = [](auto& self, const lang::Expr* p) noexcept -> bool {
+    if (p == nullptr) {
+      return false;
+    }
+    return std::visit(
+        [&](const auto& n) noexcept -> bool {
+          using T = std::decay_t<decltype(n)>;
+          if constexpr (std::is_same_v<T, lang::IdentExpr>) {
+            return n.package_scope == "local";
+          } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
+            return self(self, n.base.get());
+          } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
+            return self(self, n.base.get()) || self(self, n.index.get());
+          } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
+            return self(self, n.base.get()) || self(self, n.lhs.get()) || self(self, n.rhs.get());
+          } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
+            return self(self, n.operand.get());
+          } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
+            return self(self, n.lhs.get()) || self(self, n.rhs.get());
+          } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
+            return self(self, n.cond.get()) || self(self, n.then_expr.get()) ||
+                   self(self, n.else_expr.get());
+          } else if constexpr (std::is_same_v<T, lang::ConcatExpr>) {
+            for (const auto& el : n.elements) {
+              if (self(self, el.get())) {
+                return true;
+              }
+            }
+            return false;
+          } else if constexpr (std::is_same_v<T, lang::ReplicateExpr>) {
+            if (self(self, n.count.get())) {
+              return true;
+            }
+            for (const auto& el : n.elements) {
+              if (self(self, el.get())) {
+                return true;
+              }
+            }
+            return false;
+          } else if constexpr (std::is_same_v<T, lang::CastExpr>) {
+            return self(self, n.operand.get()) || self(self, n.width_expr.get());
+          } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
+            if (self(self, n.callee.get()) || self(self, n.array_with_expr.get())) {
+              return true;
+            }
+            for (const auto& a : n.args) {
+              if (self(self, a.get())) {
+                return true;
+              }
+            }
+            return false;
+          } else {
+            return false;
+          }
+        },
+        p->node);
+  };
+  return rec(rec, &expr);
+}
+
+Result<ir::ConstraintExprPtr> Lowerer::CaptureOuterConstraintExpr(
+    const lang::Expr& cap_expr, const std::string& hint_name, std::optional<size_t> sidx,
+    LocalFrameBuilder* fb, const std::string& pkg_ctx,
+    std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc) {
+  std::optional<lang::Expr> stripped;
+  if (ExprContainsLocalPrefix(cap_expr)) {
+    SVPP_ASSIGN_OR_RETURN(stripped, CloneWithoutLocalPrefix(cap_expr));
+  }
+  const lang::Expr& eff_expr = stripped.has_value() ? *stripped : cap_expr;
+  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lowered_outer,
+                        LowerExpr(eff_expr, sidx, fb, nullptr, pkg_ctx));
+  if (const auto* ce = std::get_if<ir::ConstExpr>(&lowered_outer->node); ce != nullptr) {
+    return std::make_shared<ir::ConstraintExpr>(
+        ir::ConstraintExpr{.node = ir::CConstExpr{.value = ce->value}, .loc = loc});
+  }
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
+  const uint32_t fw = InferAstExprWidth(eff_expr, eval_sidx, fb);
+  const auto [w, is_s] = InferCapturedIrExprWS(*lowered_outer, design_, fb, current_class_, fw);
+  const std::string cap_key =
+      fmt::format("__cap_{}_{}", captures.size(), hint_name.empty() ? "v" : hint_name);
+  captures.emplace_back(cap_key, std::move(lowered_outer));
+  return std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{
+      .node = ir::CVarRefExpr{.name = cap_key, .width = w, .is_signed = is_s}, .loc = loc});
+}
+
+std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBareClassMethodIdent(
+    std::string_view name, const LocalFrameBuilder* fb, SourceLoc loc) const {
+  if (!current_class_.IsValid() || current_class_.Index() >= design_.classes.size()) {
+    return std::nullopt;
+  }
+  const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+  const std::string key(name);
+  bool is_static = false;
+  std::optional<uint32_t> sub_id;
+  if (const auto smit = cdef.static_methods.find(key); smit != cdef.static_methods.end()) {
+    is_static = true;
+    sub_id = smit->second;
+  } else if (const auto vit = cdef.vtable.find(key); vit != cdef.vtable.end()) {
+    sub_id = vit->second;
+  }
+  if (!sub_id.has_value() || *sub_id >= design_.subprograms.size()) {
+    return std::nullopt;
+  }
+  const ir::SimSubprogram& sub = design_.subprograms[*sub_id];
+  if (sub.is_task || sub.returns_void) {
+    return std::nullopt;
+  }
+  const lang::SubprogramDecl* sub_decl = nullptr;
+  for (const PendingSubprogram& ps : pending_subprograms_) {
+    if (ps.id == *sub_id) {
+      sub_decl = ps.decl;
+      break;
+    }
+  }
+  if (sub_decl != nullptr) {
+    for (const lang::SubprogramArg& arg : sub_decl->args) {
+      if (arg.default_value == nullptr) {
+        return std::nullopt;
+      }
+    }
+  } else if (!sub.args.empty()) {
+    return std::nullopt;
+  }
+  if (!is_static) {
+    const auto is_caller_static = [&]() -> bool {
+      if (fb == nullptr) {
+        return true;
+      }
+      if (fb->subprogram == nullptr) {
+        return false;
+      }
+      if (fb->subprogram->is_static) {
+        return true;
+      }
+      const std::string& sname = fb->subprogram->name;
+      if (cdef.static_methods.contains(sname)) {
+        return true;
+      }
+      const size_t sep = sname.rfind("::");
+      return sep != std::string::npos && cdef.static_methods.contains(sname.substr(sep + 2u));
+    };
+    if (is_caller_static()) {
+      return std::nullopt;
+    }
+  }
+  if (auto acc = CheckMethodAccess(cdef, key, loc); !acc.has_value()) {
+    return Result<ir::IrExprPtr>(std::unexpected(std::move(acc).error()));
+  }
+  if (is_static) {
+    return Result<ir::IrExprPtr>(std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = ir::FuncCallIrExpr{.subprogram_id = *sub_id}, .loc = loc}));
+  }
+  return Result<ir::IrExprPtr>(std::make_unique<ir::IrExpr>(ir::IrExpr{
+      .node = ir::HvlMethodCallIrExpr{.receiver = std::make_unique<ir::IrExpr>(
+                                          ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = loc}),
+                                      .method = key},
+      .loc = loc}));
+}
+
+ir::IrExprPtr Lowerer::TryLowerLocalImportIdent(const lang::IdentExpr& node,
+                                                std::optional<size_t> sidx,
+                                                const LocalFrameBuilder* fb,
+                                                const std::string& pkg_ctx, SourceLoc loc) const {
+  if (!node.package_scope.empty() || !node.scope_chain.empty()) {
+    return nullptr;
+  }
+  ir::IrExprPtr found;
+  (void)ForEachLocalImportPkg(
+      node.name,
+      [&](const std::string& p) {
+        lang::IdentExpr q{.package_scope = lang::CompactString(p), .name = node.name};
+        found = TryLowerPackageConstIdent(q, sidx, pkg_ctx, loc);
+        return found != nullptr;
+      },
+      fb);
+  return found;
+}
+
+std::optional<uint32_t> Lowerer::TryResolveLocalImportSubprogram(
+    std::string_view name, const LocalFrameBuilder* fb) const {
+  std::optional<uint32_t> found;
+  const std::string key(name);
+  (void)ForEachLocalImportPkg(
+      name,
+      [&](const std::string& p) {
+        if (const auto pit = pkg_subprograms_.find(p); pit != pkg_subprograms_.end()) {
+          if (const auto fit = pit->second.find(key); fit != pit->second.end()) {
+            found = fit->second;
+            return true;
+          }
+        }
+        return false;
+      },
+      fb);
+  return found;
+}
+
+std::optional<SignalId> Lowerer::LookupLocalImportHvlSignal(std::string_view name,
+                                                            const LocalFrameBuilder* fb) const {
+  std::optional<SignalId> found;
+  const std::string key(name);
+  (void)ForEachLocalImportPkg(
+      name,
+      [&](const std::string& p) {
+        if (const auto pit = pkg_signals_.find(p); pit != pkg_signals_.end()) {
+          if (const auto sit = pit->second.find(key); sit != pit->second.end()) {
+            const ir::HvlKind hk = design_.signals[sit->second.Index()].hvl_kind;
+            if (hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
+                hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kString) {
+              found = sit->second;
+              return true;
+            }
+          }
+        }
+        return false;
+      },
+      fb);
+  return found;
+}
+
 std::string Lowerer::FormatAstExpr(const lang::Expr& expr, uint32_t depth) {
   (void)depth;
   return sv::sema::FormatExpr(expr);
@@ -43,6 +269,18 @@ std::optional<uint32_t> Lowerer::ResolveSubprogram(const std::string& pkg_scope,
       }
     }
     return std::nullopt;
+  }
+  std::optional<uint32_t> local_imp_sub;
+  if (ForEachLocalImportPkg(name, [&](const std::string& pname) {
+        if (const auto pit = pkg_subprograms_.find(pname); pit != pkg_subprograms_.end()) {
+          if (const auto fit = pit->second.find(name); fit != pit->second.end()) {
+            local_imp_sub = fit->second;
+            return true;
+          }
+        }
+        return false;
+      })) {
+    return local_imp_sub;
   }
   const std::string& active_pkg = !pkg_ctx.empty() ? pkg_ctx : current_pkg_ctx_;
   if (!active_pkg.empty()) {

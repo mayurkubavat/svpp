@@ -5,6 +5,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -19,6 +20,31 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                                          LocalFrameBuilder* fb,
                                          const lang::ResolvedType* struct_hint,
                                          const std::string& pkg_ctx) {
+  auto lookup_class_param = [&](ClassId cid, const std::string& name,
+                                SourceLoc loc) -> ir::IrExprPtr {
+    if (auto param = ClassParameter(cid, name, loc)) {
+      return param;
+    }
+    for (size_t depth = 0; cid.IsValid() && depth < class_param_envs_.size(); ++depth) {
+      const ClassParamEnv& env = class_param_envs_[cid.Index()];
+      if (const auto rit = env.real_params.find(name); rit != env.real_params.end()) {
+        return std::make_unique<ir::IrExpr>(
+            ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::FromU64(
+                                                 64u, std::bit_cast<uint64_t>(rit->second), false),
+                                             .is_real = true},
+                       .loc = loc});
+      }
+      if (const auto ait = env.array_params.find(name); ait != env.array_params.end()) {
+        return LowerClassConstArrayToCollection(ait->second, loc);
+      }
+      const ir::SimClassDef& cls = design_.classes[cid.Index()];
+      if (cls.field_index.contains(name) || cls.static_fields.contains(name)) {
+        break;
+      }
+      cid = cls.base_class;
+    }
+    return nullptr;
+  };
   return std::visit(
       [&](const auto& node) -> Result<ir::IrExprPtr> {
         using T = std::decay_t<decltype(node)>;
@@ -111,8 +137,30 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               return std::move(*se);
             }
           }
-          // Local variable / argument / static local in function/task/block.
-          if (fb != nullptr && node.package_scope.empty()) {
+          // Local `localparam`s, variables, arguments, and static locals in function/task/block.
+          if (fb != nullptr && node.package_scope.empty() && node.scope_chain.empty()) {
+            if (const auto pit = fb->local_val_params.find(node.name);
+                pit != fb->local_val_params.end()) {
+              return std::make_unique<ir::IrExpr>(
+                  ir::IrExpr{.node = ir::ConstExpr{.value = pit->second}, .loc = expr.loc});
+            }
+            if (const auto rit = fb->local_real_params.find(node.name);
+                rit != fb->local_real_params.end()) {
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node = ir::ConstExpr{.value = Logic4::FromU64(
+                                            64u, std::bit_cast<uint64_t>(rit->second), false),
+                                        .is_real = true},
+                  .loc = expr.loc});
+            }
+            if (const auto sit = fb->local_str_params.find(node.name);
+                sit != fb->local_str_params.end()) {
+              return std::make_unique<ir::IrExpr>(
+                  ir::IrExpr{.node = ir::StringConstExpr{.value = sit->second}, .loc = expr.loc});
+            }
+            if (const auto ait = fb->local_array_params.find(node.name);
+                ait != fb->local_array_params.end()) {
+              return LowerClassConstArrayToCollection(ait->second, expr.loc);
+            }
             if (const auto lit = fb->slot_by_name.find(node.name); lit != fb->slot_by_name.end()) {
               const ir::LocalSlotMeta& meta = (*fb->slots)[lit->second];
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
@@ -131,11 +179,14 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               });
             }
           }
+          if (auto le = TryLowerLocalImportIdent(node, sidx, fb, pkg_ctx, expr.loc)) {
+            return le;
+          }
           // IEEE 1800-2023 §8.14 / §23.9: Bare field, static field, or class value/string
           // parameter read inside a class method MUST shadow enclosing interface/module/package
           // declarations (while method locals/args above still shadow class properties).
           if (current_class_.IsValid() && node.package_scope.empty() && node.scope_chain.empty()) {
-            if (auto param = ClassParameter(current_class_, node.name, expr.loc)) {
+            if (auto param = lookup_class_param(current_class_, node.name, expr.loc)) {
               return param;
             }
             const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
@@ -157,6 +208,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                                              .preponed_sample = false},
                   .loc = expr.loc,
               });
+            }
+            if (auto bare_m = TryLowerBareClassMethodIdent(node.name, fb, expr.loc)) {
+              return std::move(*bare_m);
             }
           }
           if (sidx.has_value() && node.package_scope.empty()) {
@@ -425,7 +479,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           if (const ir::SimClassDef* cdef = ResolveExprClassDef(*node.base, sidx, fb);
               cdef != nullptr) {
             SVPP_RETURN_IF_ERROR(CheckFieldAccess(*cdef, node.member, expr.loc));
-            if (auto param = ClassParameter(cdef->id, node.member, expr.loc)) {
+            if (auto param = lookup_class_param(cdef->id, node.member, expr.loc)) {
               return param;
             }
             // IEEE 1800-2023 §8.9: Static property read via an object handle (`obj.static_prop`).
@@ -470,11 +524,12 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             pdt.type_name = node.target_type;
             pdt.package_name = node.package_scope;
             resolved_pat_rt = ResolveDataTypeFull(pdt, sidx);
-            if (!resolved_pat_rt.struct_fields.empty()) {
+            if (!resolved_pat_rt.struct_fields.empty() || !resolved_pat_rt.unpacked_dims.empty()) {
               target_rt = &resolved_pat_rt;
             }
           }
-          if (target_rt == nullptr || target_rt->struct_fields.empty()) {
+          if (target_rt == nullptr || target_rt->struct_fields.empty() ||
+              !target_rt->unpacked_dims.empty()) {
             // Queue, dynamic array, or unpacked struct assignment pattern (`'{}`, `'{a, b}`).
             ir::CollectionLitIrExpr clit;
             clit.kind = ir::HvlKind::kQueue;
@@ -483,10 +538,19 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             clit.elem_signed = (target_rt != nullptr) ? target_rt->is_signed : false;
             clit.elem_is_string =
                 (target_rt != nullptr && target_rt->kind == lang::BaseTypeKind::kString);
+            lang::ResolvedType elem_hint_storage;
+            const lang::ResolvedType* item_hint = nullptr;
+            if (target_rt != nullptr && !target_rt->struct_fields.empty()) {
+              elem_hint_storage = *target_rt;
+              if (!elem_hint_storage.unpacked_dims.empty()) {
+                elem_hint_storage.unpacked_dims.erase(elem_hint_storage.unpacked_dims.begin());
+              }
+              item_hint = &elem_hint_storage;
+            }
             for (const lang::PatternItem& it : node.items) {
               if (it.value != nullptr) {
                 SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev,
-                                      LowerExpr(*it.value, sidx, fb, nullptr, pkg_ctx));
+                                      LowerExpr(*it.value, sidx, fb, item_hint, pkg_ctx));
                 clit.elems.push_back(std::move(ev));
               }
             }
@@ -725,36 +789,6 @@ ir::IrExprPtr Lowerer::BuildPackedBitLsbExpr(ir::IrExprPtr base_idx, const Outer
     });
   }
   return phys;
-}
-
-Status Lowerer::LowerHvlCallArgs(const std::vector<lang::ExprPtr>& ast_args,
-                                 std::optional<size_t> sidx, LocalFrameBuilder* fb,
-                                 const std::string& pkg_ctx, const lang::ResolvedType* elem_hint,
-                                 bool insert_shift, SourceLoc loc,
-                                 std::vector<ir::IrExprPtr>& out_args,
-                                 std::vector<std::optional<ir::IrLvalue>>& out_lvals,
-                                 std::optional<uint32_t> callee_sub_id) {
-  for (size_t ai = 0; ai < ast_args.size(); ++ai) {
-    const lang::ExprPtr& a = ast_args[ai];
-    if (a == nullptr) {
-      out_args.push_back(MakeConstU32(0u, loc));
-      out_lvals.emplace_back(std::nullopt);
-      continue;
-    }
-    const lang::ResolvedType* ah =
-        callee_sub_id.has_value() ? LookupSubprogramArgType(*callee_sub_id, ai) : nullptr;
-    if (ah == nullptr) {
-      ah = insert_shift ? (ai == 1u ? elem_hint : nullptr) : elem_hint;
-    }
-    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, ah, pkg_ctx));
-    out_args.push_back(std::move(ae));
-    if (auto lv = LowerLvalue(*a, sidx, fb); lv.has_value()) {
-      out_lvals.emplace_back(std::move(*lv));
-    } else {
-      out_lvals.emplace_back(std::nullopt);
-    }
-  }
-  return OkStatus();
 }
 
 }  // namespace svpp::frontend::detail

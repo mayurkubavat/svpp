@@ -230,7 +230,22 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
         });
       }
     }
-    if (current_class_.IsValid()) {
+    if (aid->package_scope.empty() && aid->scope_chain.empty()) {
+      if (const auto lsid = LookupLocalImportHvlSignal(aid->name, fb); lsid.has_value()) {
+        const ir::SimSignal& sig = design_.signals[lsid->Index()];
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+        return std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::HvlIndexReadIrExpr{.handle_sig = *lsid,
+                                           .local_slot = std::nullopt,
+                                           .kind = sig.hvl_kind,
+                                           .elem_kind = sig.hvl_elem_kind,
+                                           .elem_is_real = sig.hvl_elem_is_real,
+                                           .key_expr = std::move(ke)},
+            .loc = expr.loc,
+        });
+      }
+    }
+    if (aid->package_scope.empty() && aid->scope_chain.empty() && current_class_.IsValid()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto sfit = cdef.static_fields.find(aid->name);
           sfit != cdef.static_fields.end() &&
@@ -407,46 +422,89 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
       return cur;
     }
   }
-  // Nested HVL collection read (`all[aa_iter][q_iter]` or `obj.m_q[key][i]`).
-  if (const auto* inner_idx = std::get_if<lang::IndexExpr>(&node.base->node);
-      inner_idx != nullptr) {
+  // Nested HVL collection read (`all[aa_iter][q_iter]`, `q3[i][j][k]`, `obj.m_q[key][i]`).
+  if (std::holds_alternative<lang::IndexExpr>(node.base->node)) {
+    size_t idx_depth = 1u;
+    const lang::Expr* root_e = node.base.get();
+    while (const auto* nix = root_e ? std::get_if<lang::IndexExpr>(&root_e->node) : nullptr) {
+      if (!nix->base) {
+        break;
+      }
+      ++idx_depth;
+      root_e = nix->base.get();
+    }
     ir::HvlKind nested_hk = ir::HvlKind::kNone;
-    if (const auto* outer_id = std::get_if<lang::IdentExpr>(&inner_idx->base->node);
+    size_t total_udims = 0u;
+    bool elem_is_real = false;
+    auto inspect_class_field = [&](const ir::SimClassDef& cdef, const std::string& nm) {
+      if (const auto fit = cdef.field_index.find(nm); fit != cdef.field_index.end()) {
+        const auto& fm = cdef.fields[fit->second];
+        nested_hk = fm.hvl_elem_kind;
+        total_udims = fm.unpacked_dims.size();
+        elem_is_real = fm.hvl_elem_is_real;
+      }
+    };
+    if (const auto* outer_id = root_e ? std::get_if<lang::IdentExpr>(&root_e->node) : nullptr;
         outer_id != nullptr && outer_id->scope_chain.empty() && outer_id->package_scope.empty()) {
       if (fb != nullptr) {
         if (const auto lit = fb->slot_by_name.find(outer_id->name); lit != fb->slot_by_name.end()) {
-          nested_hk = (*fb->slots)[lit->second].hvl_elem_kind;
+          const auto& lm = (*fb->slots)[lit->second];
+          nested_hk = lm.hvl_elem_kind;
+          elem_is_real = lm.hvl_elem_is_real;
+          if (const auto dit = fb->slot_unpacked_dims.find(lit->second);
+              dit != fb->slot_unpacked_dims.end()) {
+            total_udims = dit->second;
+          }
+        } else if (const auto stit = fb->static_signals.find(outer_id->name);
+                   stit != fb->static_signals.end()) {
+          const auto& sig = design_.signals[stit->second.Index()];
+          nested_hk = sig.hvl_elem_kind;
+          elem_is_real = sig.hvl_elem_is_real;
+          if (const auto dit = fb->static_sig_unpacked_dims.find(stit->second.raw);
+              dit != fb->static_sig_unpacked_dims.end()) {
+            total_udims = dit->second;
+          }
         }
       }
       if (nested_hk == ir::HvlKind::kNone && current_class_.IsValid()) {
-        const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-        if (const auto fit = cdef.field_index.find(outer_id->name); fit != cdef.field_index.end()) {
-          nested_hk = cdef.fields[fit->second].hvl_elem_kind;
-        }
+        inspect_class_field(design_.classes[current_class_.Index()], outer_id->name);
       }
       if (nested_hk == ir::HvlKind::kNone && sidx.has_value()) {
         if (const auto sit = scopes_[*sidx].signals.find(outer_id->name);
             sit != scopes_[*sidx].signals.end()) {
-          nested_hk = design_.signals[sit->second.Index()].hvl_elem_kind;
+          const auto& sig = design_.signals[sit->second.Index()];
+          nested_hk = sig.hvl_elem_kind;
+          elem_is_real = sig.hvl_elem_is_real;
+          if (scopes_[*sidx].elab != nullptr) {
+            for (const lang::ElaboratedSignal& es : scopes_[*sidx].elab->Signals()) {
+              if (es.name == sig.name) {
+                total_udims = es.unpacked_dims.size();
+                break;
+              }
+            }
+          }
         }
       }
-    } else if (const auto* omem = std::get_if<lang::MemberExpr>(&inner_idx->base->node);
-               omem != nullptr) {
+    } else if (const auto* omem = root_e ? std::get_if<lang::MemberExpr>(&root_e->node) : nullptr;
+               omem != nullptr && omem->base != nullptr) {
       if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*omem->base, sidx, fb);
           cdef != nullptr) {
-        if (const auto fit = cdef->field_index.find(omem->member); fit != cdef->field_index.end()) {
-          nested_hk = cdef->fields[fit->second].hvl_elem_kind;
-        }
+        inspect_class_field(*cdef, omem->member);
       }
     }
-    if (nested_hk != ir::HvlKind::kNone) {
+    const bool depth_in_bounds =
+        (total_udims > 0u) ? (idx_depth <= total_udims) : (idx_depth == 2u);
+    if (nested_hk != ir::HvlKind::kNone && depth_in_bounds) {
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he, LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+      const bool more_nested = (total_udims > idx_depth);
       return std::make_unique<ir::IrExpr>(ir::IrExpr{
           .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
                                          .local_slot = std::nullopt,
                                          .handle_expr = std::move(he),
                                          .kind = nested_hk,
+                                         .elem_kind = more_nested ? nested_hk : ir::HvlKind::kNone,
+                                         .elem_is_real = !more_nested && elem_is_real,
                                          .key_expr = std::move(ke)},
           .loc = expr.loc,
       });

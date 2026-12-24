@@ -10,9 +10,172 @@
 #include <cstdlib>
 #include <unordered_set>
 
+#include "elab_bind_gen.hpp"
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
+
+struct ResolvedCrvFieldChain {
+  std::string dotted_name;
+  const ir::ClassFieldMeta* leaf = nullptr;
+};
+
+std::optional<ResolvedCrvFieldChain> ResolveCrvFieldChain(
+    const lang::Expr& expr, const ir::SimClassDef* root_cls,
+    const std::vector<ir::SimClassDef>& classes);
+
+const lang::Expr*& ActiveRandReceiverSlot() noexcept {
+  thread_local const lang::Expr* receiver = nullptr;
+  return receiver;
+}
+
+ir::CUnaryOp MapConstraintUnaryOp(lang::UnaryOp op) noexcept {
+  using L = lang::UnaryOp;
+  using C = ir::CUnaryOp;
+  static constexpr std::pair<L, C> kMap[] = {
+      {L::kMinus, C::kMinus},   {L::kBitNot, C::kBitNot},   {L::kLogNot, C::kLogNot},
+      {L::kRedAnd, C::kRedAnd}, {L::kRedNand, C::kRedNand}, {L::kRedOr, C::kRedOr},
+      {L::kRedNor, C::kRedNor}, {L::kRedXor, C::kRedXor},   {L::kRedXnor, C::kRedXnor},
+  };
+  for (const auto& [l, c] : kMap) {
+    if (l == op)
+      return c;
+  }
+  return C::kPlus;
+}
+
+ir::CBinaryOp MapConstraintBinaryOp(lang::BinaryOp op) noexcept {
+  using L = lang::BinaryOp;
+  using C = ir::CBinaryOp;
+  static constexpr std::pair<L, C> kMap[] = {
+      {L::kSub, C::kSub},       {L::kMul, C::kMul},         {L::kDiv, C::kDiv},
+      {L::kMod, C::kMod},       {L::kBitAnd, C::kBitAnd},   {L::kBitOr, C::kBitOr},
+      {L::kBitXor, C::kBitXor}, {L::kBitXnor, C::kBitXnor}, {L::kLogAnd, C::kLogAnd},
+      {L::kLogOr, C::kLogOr},   {L::kImplies, C::kImplies}, {L::kIff, C::kIff},
+      {L::kEq, C::kEq},         {L::kCaseEq, C::kEq},       {L::kWildEq, C::kEq},
+      {L::kNeq, C::kNeq},       {L::kCaseNeq, C::kNeq},     {L::kWildNeq, C::kNeq},
+      {L::kLt, C::kLt},         {L::kLe, C::kLe},           {L::kGt, C::kGt},
+      {L::kGe, C::kGe},         {L::kShl, C::kShl},         {L::kShr, C::kShr},
+      {L::kAShl, C::kAShl},     {L::kAShr, C::kAShr},
+  };
+  for (const auto& [l, c] : kMap) {
+    if (l == op)
+      return c;
+  }
+  return C::kAdd;
+}
+
+uint32_t InferConstraintExprWidth(const ir::ConstraintExpr& ce) noexcept {
+  return std::visit(
+      [](const auto& n) -> uint32_t {
+        using T = std::decay_t<decltype(n)>;
+        if constexpr (std::is_same_v<T, ir::CConstExpr>) {
+          return std::max<uint32_t>(1u, n.value.Width());
+        } else if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
+          return std::max<uint32_t>(1u, n.width);
+        } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
+          return std::max<uint32_t>(1u, n.elem_width);
+        } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
+          return 32u;
+        } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
+          return n.with_expr ? InferConstraintExprWidth(*n.with_expr)
+                             : std::max<uint32_t>(1u, n.elem_width);
+        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
+          return (n.msb >= n.lsb) ? (n.msb - n.lsb + 1u) : 1u;
+        } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
+          return n.target_width > 0u ? n.target_width
+                                     : (n.operand ? InferConstraintExprWidth(*n.operand) : 32u);
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
+          return (n.op <= ir::CUnaryOp::kBitNot)
+                     ? (n.operand ? InferConstraintExprWidth(*n.operand) : 32u)
+                     : 1u;
+        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
+          if (n.op >= ir::CBinaryOp::kLogAnd && n.op <= ir::CBinaryOp::kGe)
+            return 1u;
+          if (n.op >= ir::CBinaryOp::kShl)
+            return n.lhs ? InferConstraintExprWidth(*n.lhs) : 32u;
+          return std::max(n.lhs ? InferConstraintExprWidth(*n.lhs) : 1u,
+                          n.rhs ? InferConstraintExprWidth(*n.rhs) : 1u);
+        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
+          return std::max(n.then_expr ? InferConstraintExprWidth(*n.then_expr) : 1u,
+                          n.else_expr ? InferConstraintExprWidth(*n.else_expr) : 1u);
+        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
+          if (n.kind == ir::CSysFunc::kOneHot || n.kind == ir::CSysFunc::kOneHot0)
+            return 1u;
+          if (n.kind == ir::CSysFunc::kSigned || n.kind == ir::CSysFunc::kUnsigned) {
+            return n.arg ? InferConstraintExprWidth(*n.arg) : 32u;
+          }
+          return 32u;
+        } else {
+          return 1u;
+        }
+      },
+      ce.node);
+}
+
+Result<ir::ConstraintExprPtr> BuildConstraintConcat(const std::vector<ir::ConstraintExprPtr>& elems,
+                                                    SourceLoc loc) {
+  auto make_node = [&](ir::ConstraintExprVariant v) -> ir::ConstraintExprPtr {
+    return std::make_shared<ir::ConstraintExpr>(
+        ir::ConstraintExpr{.node = std::move(v), .loc = loc});
+  };
+  if (elems.empty()) {
+    return make_node(ir::CConstExpr{.value = Logic4::Zero(1u, false)});
+  }
+  std::vector<uint32_t> widths;
+  widths.reserve(elems.size());
+  uint64_t total_w64 = 0u;
+  bool all_const = true;
+  for (const ir::ConstraintExprPtr& e : elems) {
+    const uint32_t w = std::max<uint32_t>(1u, InferConstraintExprWidth(*e));
+    widths.push_back(w);
+    total_w64 += w;
+    if (!std::holds_alternative<ir::CConstExpr>(e->node)) {
+      all_const = false;
+    }
+  }
+  if (total_w64 == 0u || total_w64 > 4096u) {
+    return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                       "concatenation width out of range in constraint", loc));
+  }
+  const auto total_w = static_cast<uint32_t>(total_w64);
+  if (all_const) {
+    Logic4 acc = Logic4::Zero(total_w, false);
+    uint32_t shift = 0u;
+    for (size_t k = elems.size(); k-- > 0u;) {
+      const Logic4& cv = std::get<ir::CConstExpr>(elems[k]->node).value;
+      for (uint32_t b = 0u; b < widths[k]; ++b) {
+        acc.SetBit(shift + b, cv.Bit(b));
+      }
+      shift += widths[k];
+    }
+    return make_node(ir::CConstExpr{.value = std::move(acc)});
+  }
+  if (elems.size() == 1u) {
+    return make_node(
+        ir::CCastExpr{.target_width = widths[0], .target_signed = false, .operand = elems[0]});
+  }
+  ir::ConstraintExprPtr acc;
+  uint32_t shift = 0u;
+  for (size_t k = elems.size(); k-- > 0u;) {
+    ir::ConstraintExprPtr part = make_node(
+        ir::CCastExpr{.target_width = widths[k], .target_signed = false, .operand = elems[k]});
+    if (total_w > widths[k]) {
+      part = make_node(ir::CCastExpr{
+          .target_width = total_w, .target_signed = false, .operand = std::move(part)});
+    }
+    if (shift > 0u) {
+      auto sh_amt = make_node(ir::CConstExpr{.value = Logic4::FromU64(32u, shift, false)});
+      part = make_node(ir::CBinaryExpr{
+          .op = ir::CBinaryOp::kShl, .lhs = std::move(part), .rhs = std::move(sh_amt)});
+    }
+    acc = acc ? make_node(ir::CBinaryExpr{
+                    .op = ir::CBinaryOp::kBitOr, .lhs = std::move(acc), .rhs = std::move(part)})
+              : std::move(part);
+    shift += widths[k];
+  }
+  return acc;
+}
 
 void Lowerer::CollectOutOfBlockConstraints(const lang::ElaboratedInstance& inst,
                                            std::vector<const lang::ConstraintDecl*>& out) const {
@@ -328,52 +491,194 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
 
 const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::optional<size_t> sidx,
                                                     const LocalFrameBuilder* fb) const {
-  if (std::holds_alternative<lang::ThisExpr>(e.node) && current_class_.IsValid()) {
-    return &design_.classes[current_class_.Index()];
+  if (const ir::SimClassDef* r = ResolveExprClassDef(e, sidx, fb); r != nullptr) {
+    return r;
   }
-  if (const auto* id = std::get_if<lang::IdentExpr>(&e.node); id != nullptr) {
-    if (fb != nullptr) {
-      if (const auto it = fb->slot_by_name.find(id->name); it != fb->slot_by_name.end()) {
-        const ClassId cid = (*fb->slots)[it->second].class_id;
-        if (cid.IsValid()) {
-          return &design_.classes[cid.Index()];
+  auto by_id = [&](ClassId cid) -> const ir::SimClassDef* {
+    return (cid.IsValid() && cid.Index() < design_.classes.size()) ? &design_.classes[cid.Index()]
+                                                                   : nullptr;
+  };
+  auto by_name = [&](std::string_view tname) -> const ir::SimClassDef* {
+    if (tname.empty()) {
+      return nullptr;
+    }
+    if (const auto cid = LookupClassByName(tname, sidx); cid.has_value()) {
+      return by_id(*cid);
+    }
+    if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
+      const auto& penv = class_param_envs_[current_class_.Index()];
+      if (const auto it = penv.type_params.find(std::string(tname)); it != penv.type_params.end()) {
+        if (const auto cid = LookupClassByName(it->second.type_name, sidx); cid.has_value()) {
+          return by_id(*cid);
+        }
+      }
+      if (const auto it = penv.typedefs.find(std::string(tname)); it != penv.typedefs.end()) {
+        if (const auto cid = LookupClassByName(it->second.type_name, sidx); cid.has_value()) {
+          return by_id(*cid);
         }
       }
     }
-    if (sidx.has_value()) {
-      if (const auto it = scopes_[*sidx].signals.find(id->name);
-          it != scopes_[*sidx].signals.end()) {
-        const ClassId cid = design_.signals[it->second.Index()].class_id;
-        if (cid.IsValid()) {
-          return &design_.classes[cid.Index()];
+    return nullptr;
+  };
+  auto class_member = [&](const ir::SimClassDef* cls,
+                          const std::string& name) -> const ir::SimClassDef* {
+    if (cls == nullptr) {
+      return nullptr;
+    }
+    if (const auto fit = cls->field_index.find(name); fit != cls->field_index.end()) {
+      if (const auto* r = by_id(cls->fields[fit->second].class_id); r != nullptr) {
+        return r;
+      }
+      if (cls->id.Index() < class_field_types_.size()) {
+        if (const auto tit = class_field_types_[cls->id.Index()].find(name);
+            tit != class_field_types_[cls->id.Index()].end()) {
+          if (const auto* r = by_name(tit->second.type_name); r != nullptr) {
+            return r;
+          }
+        }
+      }
+    }
+    ClassId walk = cls->id;
+    for (uint32_t g = 0u; g < 32u && walk.IsValid() && walk.Index() < design_.classes.size(); ++g) {
+      const ir::SimClassDef& cdef = design_.classes[walk.Index()];
+      if (const auto sfit = cdef.static_fields.find(name); sfit != cdef.static_fields.end()) {
+        return by_id(design_.signals[sfit->second.Index()].class_id);
+      }
+      walk = cdef.base_class;
+    }
+    return nullptr;
+  };
+  if (const auto* id = std::get_if<lang::IdentExpr>(&e.node); id != nullptr) {
+    if (fb != nullptr) {
+      if (const auto it = fb->slot_by_name.find(id->name); it != fb->slot_by_name.end()) {
+        if (const auto* r = by_id((*fb->slots)[it->second].class_id); r != nullptr) {
+          return r;
+        }
+      }
+      if (const auto sit = fb->static_signals.find(id->name); sit != fb->static_signals.end()) {
+        if (const auto* r = by_id(design_.signals[sit->second.Index()].class_id); r != nullptr) {
+          return r;
+        }
+      }
+      if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
+        if (const auto* r = by_name(tit->second.type_name); r != nullptr) {
+          return r;
+        }
+      }
+      if (const auto stit = fb->static_types.find(id->name); stit != fb->static_types.end()) {
+        if (const auto* r = by_name(stit->second.type_name); r != nullptr) {
+          return r;
         }
       }
     }
     if (current_class_.IsValid()) {
-      const ir::SimClassDef& cur = design_.classes[current_class_.Index()];
-      if (const auto fit = cur.field_index.find(id->name); fit != cur.field_index.end()) {
-        const ClassId cid = cur.fields[fit->second].class_id;
-        if (cid.IsValid()) {
-          return &design_.classes[cid.Index()];
+      if (const auto* r = class_member(&design_.classes[current_class_.Index()], id->name);
+          r != nullptr) {
+        return r;
+      }
+    }
+    if (sidx.has_value()) {
+      const ScopeContext& sc = scopes_[*sidx];
+      if (const auto it = sc.signals.find(id->name); it != sc.signals.end()) {
+        if (const auto* r = by_id(design_.signals[it->second.Index()].class_id); r != nullptr) {
+          return r;
+        }
+      }
+      if (const auto tit = sc.signal_types.find(id->name); tit != sc.signal_types.end()) {
+        if (const auto* r = by_name(tit->second.type_name); r != nullptr) {
+          return r;
+        }
+      }
+      if (const auto atit = sc.array_elem_types.find(id->name); atit != sc.array_elem_types.end()) {
+        if (const auto* r = by_name(atit->second.type_name); r != nullptr) {
+          return r;
         }
       }
     }
+    for (const std::string& pname :
+         {std::string(id->package_scope), current_pkg_ctx_, std::string("$unit")}) {
+      if (pname.empty()) {
+        continue;
+      }
+      if (const auto pit = pkg_signals_.find(pname); pit != pkg_signals_.end()) {
+        if (const auto sit = pit->second.find(id->name); sit != pit->second.end()) {
+          if (const auto* r = by_id(design_.signals[sit->second.Index()].class_id); r != nullptr) {
+            return r;
+          }
+        }
+      }
+    }
+    return nullptr;
   }
-  if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node); mem != nullptr) {
-    if (const ir::SimClassDef* base_cls = InferClassDefOfExpr(*mem->base, sidx, fb);
-        base_cls != nullptr) {
-      if (const auto fit = base_cls->field_index.find(mem->member);
-          fit != base_cls->field_index.end()) {
-        const ClassId cid = base_cls->fields[fit->second].class_id;
-        if (cid.IsValid()) {
-          return &design_.classes[cid.Index()];
-        }
-      }
-    }
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node);
+      mem != nullptr && mem->base != nullptr) {
+    return class_member(InferClassDefOfExpr(*mem->base, sidx, fb), mem->member);
   }
   if (const auto* ix = std::get_if<lang::IndexExpr>(&e.node);
       ix != nullptr && ix->base != nullptr) {
     return InferClassDefOfExpr(*ix->base, sidx, fb);
+  }
+  if (const auto* call = std::get_if<lang::CallExpr>(&e.node);
+      call != nullptr && call->callee != nullptr) {
+    auto ret_cls_of_sub = [&](uint32_t sub_id) -> const ir::SimClassDef* {
+      if (sub_id < design_.subprograms.size()) {
+        const ir::SimSubprogram& sub = design_.subprograms[sub_id];
+        if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
+          if (const auto* r = by_id(sub.locals[sub.return_slot].class_id); r != nullptr) {
+            return r;
+          }
+        }
+      }
+      for (const PendingSubprogram& ps : pending_subprograms_) {
+        if (ps.id == sub_id && ps.decl != nullptr) {
+          return by_name(ps.decl->return_type.type_name);
+        }
+      }
+      return nullptr;
+    };
+    if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node); cid != nullptr) {
+      if (cid->name == "create" && cid->scope_chain.size() >= 2u &&
+          cid->scope_chain.back().name == "type_id") {
+        if (auto cloned = CloneAstExpr(call->callee.get()); cloned != nullptr) {
+          if (auto* clid = std::get_if<lang::IdentExpr>(&cloned->node); clid != nullptr) {
+            std::vector<lang::ScopeSegment> prefix;
+            prefix.reserve(clid->scope_chain.size() - 1u);
+            for (size_t i = 0; i + 1u < clid->scope_chain.size(); ++i) {
+              prefix.push_back(std::move(clid->scope_chain[i]));
+            }
+            if (const auto scid = ResolveScopedClassChain(prefix, clid->package_scope, sidx);
+                scid.has_value()) {
+              return by_id(*scid);
+            }
+          }
+        }
+      }
+      if (const auto sub_id = TryResolveScopedClassMethod(*cid, sidx); sub_id.has_value()) {
+        return ret_cls_of_sub(*sub_id);
+      }
+      if (const auto sub_id =
+              ResolveSubprogram(cid->package_scope, cid->name, sidx, current_pkg_ctx_);
+          sub_id.has_value()) {
+        return ret_cls_of_sub(*sub_id);
+      }
+      if (cid->package_scope.empty() && cid->scope_chain.empty() && current_class_.IsValid()) {
+        const ir::SimClassDef& cur = design_.classes[current_class_.Index()];
+        if (const auto mit = cur.vtable.find(cid->name); mit != cur.vtable.end()) {
+          return ret_cls_of_sub(mit->second);
+        }
+      }
+    } else if (const auto* mem = std::get_if<lang::MemberExpr>(&call->callee->node);
+               mem != nullptr && mem->base != nullptr) {
+      if (const ir::SimClassDef* bcls = InferClassDefOfExpr(*mem->base, sidx, fb);
+          bcls != nullptr) {
+        if (const auto mit = bcls->vtable.find(mem->member); mit != bcls->vtable.end()) {
+          return ret_cls_of_sub(mit->second);
+        }
+        if (mem->member == "pop_front" || mem->member == "pop_back") {
+          return bcls;
+        }
+      }
+    }
   }
   return nullptr;
 }
@@ -384,6 +689,7 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
                                                         const std::string& pkg_ctx) {
   ir::RandomizeIrExpr re;
   const ir::SimClassDef* target_cls = nullptr;
+  const lang::Expr* receiver_ast = nullptr;
   std::unordered_map<std::string, ir::RandFieldDecl> adhoc_map;
 
   if (const auto* id = std::get_if<lang::IdentExpr>(&call.callee->node);
@@ -421,6 +727,7 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
   } else if (const auto* mem = std::get_if<lang::MemberExpr>(&call.callee->node);
              mem != nullptr && mem->member == "randomize") {
     re.is_std_randomize = false;
+    receiver_ast = mem->base.get();
     target_cls = InferClassDefOfExpr(*mem->base, sidx, fb);
     SVPP_ASSIGN_OR_RETURN(re.receiver, LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx));
   }
@@ -440,6 +747,15 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
   }
 
   if (call.has_with_clause) {
+    struct ScopedRandReceiver {
+      const lang::Expr*& slot;
+      const lang::Expr* prev;
+      ScopedRandReceiver(const lang::Expr*& s, const lang::Expr* next) noexcept : slot(s), prev(s) {
+        slot = next;
+      }
+      ~ScopedRandReceiver() noexcept { slot = prev; }
+    } recv_guard(ActiveRandReceiverSlot(), receiver_ast);
+
     ir::ConstraintBlockIR blk;
     blk.name = "__inline_with";
     blk.enabled_by_default = true;
