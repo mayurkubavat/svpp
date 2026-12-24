@@ -192,54 +192,6 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     }
     return std::nullopt;
   };
-  auto lookup_const_array = [&](const lang::IdentExpr& aid) -> std::vector<Logic4> {
-    std::vector<Logic4> out;
-    auto push_cvs = [&](const std::vector<lang::ConstValue>& cvs) {
-      for (const auto& cv : cvs) {
-        if (const auto* lv = std::get_if<Logic4>(&cv))
-          out.push_back(*lv);
-      }
-    };
-    auto push_agg = [&](const lang::AggregateConstValue* agg) {
-      if (agg != nullptr) {
-        if (const auto* arr = agg->AsArray()) {
-          for (const auto& el : arr->elements) {
-            if (const Logic4* lv = el.AsLogic())
-              out.push_back(*lv);
-          }
-        }
-      }
-    };
-    if (aid.package_scope.empty() && aid.scope_chain.empty() && fb != nullptr) {
-      if (const auto it = fb->local_array_params.find(aid.name);
-          it != fb->local_array_params.end()) {
-        return push_cvs(it->second.elems), out;
-      }
-    }
-    if (const auto* ca = LookupClassConstArrayParam(aid, sidx, fb)) {
-      return push_cvs(ca->elems), out;
-    }
-    if (aid.package_scope.empty() && aid.scope_chain.empty() && sidx.has_value()) {
-      if (const auto* sa = LookupScopeArrayParam(*sidx, aid.name))
-        return push_cvs(*sa), out;
-    }
-    const std::string eff_pkg = !aid.package_scope.empty() ? aid.package_scope : pkg_ctx;
-    if (!eff_pkg.empty()) {
-      if (const auto pit = elab_.package_aggregate_params.find(eff_pkg);
-          pit != elab_.package_aggregate_params.end()) {
-        if (const auto ait = pit->second.find(aid.name); ait != pit->second.end()) {
-          return push_agg(ait->second.get()), out;
-        }
-      }
-    }
-    if (aid.package_scope.empty() && elab_.unit_scope != nullptr) {
-      if (const auto ait = elab_.unit_scope->aggregate_params.find(aid.name);
-          ait != elab_.unit_scope->aggregate_params.end()) {
-        push_agg(ait->second.get());
-      }
-    }
-    return out;
-  };
 
   if (HasLocalScopeRoot(expr) && !refs_target(expr)) {
     return LowerLocalScopeConstraintExpr(expr, sidx, fb, pkg_ctx, captures);
@@ -286,28 +238,48 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
                                          .is_signed = ait->second.is_signed});
       }
     }
-    if (id->package_scope.empty() && id->scope_chain.empty()) {
+    const bool unqualified = id->package_scope.empty() && id->scope_chain.empty();
+    if (unqualified) {
       if (fb != nullptr) {
         if (const auto pit = fb->local_val_params.find(id->name);
             pit != fb->local_val_params.end()) {
           return make_node(ir::CConstExpr{.value = pit->second});
         }
+        if (fb->slot_by_name.contains(id->name) || fb->static_signals.contains(id->name)) {
+          return capture_outer(expr, id->name);
+        }
       }
-      if (current_class_.IsValid() && (fb == nullptr || (!fb->slot_by_name.contains(id->name) &&
-                                                         !fb->static_signals.contains(id->name)))) {
+      if (auto le = TryLowerLocalImportIdent(*id, sidx, fb, pkg_ctx, expr.loc); le != nullptr) {
+        if (const auto* ce = std::get_if<ir::ConstExpr>(&le->node)) {
+          return make_node(ir::CConstExpr{.value = ce->value});
+        }
+        return capture_outer(expr, id->name);
+      }
+      if (current_class_.IsValid()) {
+        const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+        if ((sidx.has_value() || fb != nullptr) &&
+            (cdef.field_index.contains(id->name) || cdef.static_fields.contains(id->name))) {
+          return capture_outer(expr, id->name);
+        }
         if (auto pv = lookup_class_val_param(current_class_, id->name)) {
           return make_node(ir::CConstExpr{.value = std::move(*pv)});
         }
       }
-    }
-    if (sidx.has_value() && scopes_[*sidx].elab != nullptr) {
-      const auto* el = scopes_[*sidx].elab;
-      if (const auto* pv = el->FindParam(id->name)) {
-        if (const auto* lv = std::get_if<Logic4>(pv))
-          return make_node(ir::CConstExpr{*lv});
+      if (sidx.has_value()) {
+        if (LookupScopeSignal(*sidx, id->name).has_value() ||
+            scopes_[*sidx].inout_aliases.contains(id->name)) {
+          return capture_outer(expr, id->name);
+        }
+        if (scopes_[*sidx].elab != nullptr) {
+          const auto& sb = scopes_[*sidx].elab->Body();
+          if (const auto pit = sb.params.find(id->name); pit != sb.params.end()) {
+            if (const auto* lv = std::get_if<Logic4>(&pit->second))
+              return make_node(ir::CConstExpr{*lv});
+          }
+          if (const auto eit = sb.enum_constants.find(id->name); eit != sb.enum_constants.end())
+            return make_node(ir::CConstExpr{eit->second});
+        }
       }
-      if (const auto* ev = el->FindEnumConstant(id->name))
-        return make_node(ir::CConstExpr{*ev});
     }
     const std::string eff_pkg = !pkg_ctx.empty()
                                     ? pkg_ctx
@@ -435,7 +407,8 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
       if (auto stripped_base = CloneWithoutLocalPrefix(*ix->base); stripped_base.has_value()) {
         if (const auto* clean_id = std::get_if<lang::IdentExpr>(&stripped_base->node);
             clean_id != nullptr) {
-          const std::vector<Logic4> celems = lookup_const_array(*clean_id);
+          const std::vector<Logic4> celems =
+              LookupConstraintConstArray(*clean_id, sidx, fb, pkg_ctx);
           if (!celems.empty() && celems.size() <= 256u) {
             SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr ie, lower_sub(*ix->index));
             ir::ConstraintExprPtr acc =
@@ -567,7 +540,7 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
           }
           const lang::Expr& probe = stripped.has_value() ? *stripped : *r.low;
           if (const auto* aid = std::get_if<lang::IdentExpr>(&probe.node); aid != nullptr) {
-            const std::vector<Logic4> celems = lookup_const_array(*aid);
+            const std::vector<Logic4> celems = LookupConstraintConstArray(*aid, sidx, fb, pkg_ctx);
             if (!celems.empty()) {
               for (const Logic4& lv : celems)
                 push_r(make_node(ir::CConstExpr{lv}), nullptr);

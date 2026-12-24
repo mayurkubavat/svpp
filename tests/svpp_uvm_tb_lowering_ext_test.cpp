@@ -12,6 +12,9 @@
 
 #include "svpp/frontend/lower.hpp"
 #include "svpp/sim/kernel.hpp"
+#ifdef SVPP_HAS_CRAVE
+#include "svpp/crave/crave_solver.hpp"
+#endif
 
 namespace {
 
@@ -664,5 +667,116 @@ endmodule
   ASSERT_TRUE(res.has_value()) << res.error().message;
   EXPECT_EQ(res->stdout_text, "POS=f NAMED=f PKG=ff\n");
 }
+
+TEST(UvmTbLoweringTest, EvalStaticRealRejectsNonRealStringAndArrayShadowing) {
+  constexpr std::pair<const char*, std::string_view> kCases[] = {
+      {"real_local_str_shadow.sv", R"(
+module top;
+  localparam real P = 3.5;
+  function automatic int f();
+    localparam string P = "not_a_real";
+    localparam real Q = P + 1.0;
+    logic [7:0] x = 8'hFF; return x[0 +: int'(Q)];
+  endfunction
+  initial $display("%0d", f());
+endmodule)"},
+      {"real_class_arr_shadow.sv", R"(
+package real_shadow_outer_pkg; localparam real P = 3.5; endpackage
+module top;
+  import real_shadow_outer_pkg::*;
+  class holder_c; localparam int P[2] = '{1, 2}; localparam real Q = P + 1.0; endclass
+  initial $display("%0d", int'(holder_c::Q * 10.0));
+endmodule)"},
+      {"real_local_imp_str_shadow.sv", R"(
+package str_imp_pkg; localparam string P = "text"; endpackage
+module top;
+  localparam real P = 3.5;
+  function automatic int f();
+    import str_imp_pkg::*;
+    localparam real Q = P + 1.0;
+    logic [7:0] x = 8'hFF; return x[0 +: int'(Q)];
+  endfunction
+  initial $display("%0d", f());
+endmodule)"},
+      {"real_unit_mod_arr_shadow.sv", R"(
+localparam real P = 3.5;
+module top;
+  localparam int P[2] = '{1, 2};
+  function automatic int f();
+    localparam real Q = P + 1.0;
+    logic [7:0] x = 8'hFF; return x[0 +: int'(Q)];
+  endfunction
+  initial $display("%0d", f());
+endmodule)"},
+  };
+  for (const auto& [name, sv] : kCases) {
+    EXPECT_TRUE(
+        frontend::CompileStringWithDiagnostics(name, std::string(sv)).diagnostics.HasErrors())
+        << name;
+  }
+}
+
+#ifdef SVPP_HAS_CRAVE
+TEST(UvmTbLoweringTest, InlineRandomizeLocalVarLocalImportAndInsideLocalPrefix) {
+  constexpr std::string_view kSv = R"(
+package crv_prec_pkg;
+  localparam int M = 13;
+  localparam int ALLOWED[2] = '{8'h41, 8'h42};
+endpackage
+module top;
+  localparam int K = 99;
+  localparam int M = 88;
+  localparam int ALLOWED[2] = '{8'h01, 8'h02};
+  localparam int SCAL_OR_ARR[2] = '{8'h01, 8'h02};
+  class pkt_c;
+    rand logic [7:0] a, b, opc, sc, tag;
+    rand int j;
+  endclass
+  class drv_c;
+    localparam int M = 77;
+    localparam int ALLOWED[2] = '{8'h03, 8'h04};
+    localparam int SCAL_OR_ARR = 8'h77;
+    logic [7:0] lut[2];
+    function void run();
+      import crv_prec_pkg::*;
+      pkt_c tx = new();
+      int K = 7, ok = 1;
+      logic [7:0] tags[3];
+      lut[0] = 8'h55;
+      lut[1] = 8'hAA;
+      for (int j = 0; j < 3; j++) begin
+        ok &= tx.randomize() with {
+          j == 0;
+          a == K;
+          b == M;
+          opc inside {ALLOWED};
+          sc inside {SCAL_OR_ARR};
+          tag == lut[local::j inside {1, 2}];
+        };
+        tags[j] = tx.tag;
+        if (tx.a != 8'd7 || tx.b != 8'd13 || tx.sc != 8'h77 || !(tx.opc inside {8'h41, 8'h42}))
+          ok = 0;
+      end
+      $display("OK=%0d T=%02h,%02h,%02h", ok, tags[0], tags[1], tags[2]);
+    endfunction
+  endclass
+  initial begin automatic drv_c d = new(); d.run(); end
+endmodule
+)";
+  frontend::CompileOptions copts;
+  copts.features.enable_crv = true;
+  auto compiled = frontend::CompileStringWithDiagnostics("crv_prec_and_inside_local.sv",
+                                                         std::string(kSv), copts);
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+  sim::Kernel kernel(*compiled.design);
+  auto solver = crave_adapter::CreateCraveSolver();
+  kernel.SetConstraintSolver(solver.get());
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "OK=1 T=55,aa,aa\n");
+}
+#endif
 
 }  // namespace

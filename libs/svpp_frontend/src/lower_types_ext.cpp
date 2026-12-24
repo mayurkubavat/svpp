@@ -565,4 +565,155 @@ ir::IrExprPtr Lowerer::LowerClassConstArrayToCollection(const ClassConstArrayPar
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(clit), .loc = loc});
 }
 
+std::vector<Logic4> Lowerer::LookupConstraintConstArray(const lang::IdentExpr& aid,
+                                                        std::optional<size_t> sidx,
+                                                        const LocalFrameBuilder* fb,
+                                                        const std::string& pkg_ctx) const {
+  std::vector<Logic4> out;
+  auto push_cvs = [&](const std::vector<lang::ConstValue>& cvs) {
+    for (const auto& cv : cvs) {
+      if (const auto* lv = std::get_if<Logic4>(&cv))
+        out.push_back(*lv);
+    }
+  };
+  auto push_agg = [&](const lang::AggregateConstValue* agg) -> bool {
+    if (agg == nullptr)
+      return false;
+    const auto* arr = agg->AsArray();
+    if (arr == nullptr)
+      return false;
+    for (const auto& el : arr->elements) {
+      if (const Logic4* lv = el.AsLogic())
+        out.push_back(*lv);
+    }
+    return !out.empty();
+  };
+  bool non_array_shadow = false;
+  auto probe_pkg_agg = [&](const std::string& p) -> bool {
+    if (p == "$unit") {
+      if (elab_.unit_scope != nullptr) {
+        if (const auto it = elab_.unit_scope->aggregate_params.find(aid.name);
+            it != elab_.unit_scope->aggregate_params.end())
+          return push_agg(it->second.get());
+        if (const auto it = elab_.unit_scope->array_params.find(aid.name);
+            it != elab_.unit_scope->array_params.end())
+          return push_cvs(it->second), !out.empty();
+      }
+      return false;
+    }
+    if (const auto pit = elab_.package_aggregate_params.find(p);
+        pit != elab_.package_aggregate_params.end()) {
+      if (const auto ait = pit->second.find(aid.name); ait != pit->second.end()) {
+        if (push_agg(ait->second.get()))
+          return true;
+        non_array_shadow = true;
+        return true;
+      }
+    }
+    if (const auto pit = elab_.package_params.find(p);
+        pit != elab_.package_params.end() && pit->second.contains(aid.name)) {
+      non_array_shadow = true;
+      return true;
+    }
+    if (const auto eit = elab_.package_enums.find(p);
+        eit != elab_.package_enums.end() && eit->second.contains(aid.name)) {
+      non_array_shadow = true;
+      return true;
+    }
+    if (const auto sit = pkg_signals_.find(p);
+        sit != pkg_signals_.end() && sit->second.contains(aid.name)) {
+      non_array_shadow = true;
+      return true;
+    }
+    return false;
+  };
+  const bool unqualified = aid.package_scope.empty() && aid.scope_chain.empty();
+  if (unqualified) {
+    if (fb != nullptr) {
+      if (const auto it = fb->local_array_params.find(aid.name);
+          it != fb->local_array_params.end()) {
+        return push_cvs(it->second.elems), out;
+      }
+      if (fb->slot_by_name.contains(aid.name) || fb->static_signals.contains(aid.name) ||
+          fb->static_arrays.contains(aid.name) || fb->local_val_params.contains(aid.name) ||
+          fb->local_real_params.contains(aid.name) || fb->local_str_params.contains(aid.name)) {
+        return out;
+      }
+    }
+    std::unordered_set<std::string> visited;
+    if (ForEachLocalImportPkg(
+            aid.name,
+            [&](const std::string& p) {
+              return VisitPackageGraph(elab_, p, aid.name, visited, 0u, false, probe_pkg_agg);
+            },
+            fb)) {
+      return non_array_shadow ? std::vector<Logic4>{} : out;
+    }
+  }
+  if (const auto* ca = LookupClassConstArrayParam(aid, sidx, fb)) {
+    return push_cvs(ca->elems), out;
+  }
+  if (unqualified && current_class_.IsValid()) {
+    ClassId walk = current_class_;
+    for (uint32_t d = 0u; d < 32u && walk.IsValid() && walk.Index() < design_.classes.size(); ++d) {
+      if (walk.Index() < class_param_envs_.size()) {
+        const ClassParamEnv& penv = class_param_envs_[walk.Index()];
+        if (penv.val_params.contains(aid.name) || penv.real_params.contains(aid.name) ||
+            penv.str_params.contains(aid.name))
+          return out;
+      }
+      const ir::SimClassDef& cls = design_.classes[walk.Index()];
+      if (cls.field_index.contains(aid.name) || cls.static_fields.contains(aid.name))
+        return out;
+      walk = cls.base_class;
+    }
+  }
+  if (unqualified && sidx.has_value()) {
+    if (active_gen_ctx_ != nullptr) {
+      if (const auto it = active_gen_ctx_->aggregate_params.find(aid.name);
+          it != active_gen_ctx_->aggregate_params.end())
+        return push_agg(it->second.get()), out;
+      if (const auto it = active_gen_ctx_->array_params.find(aid.name);
+          it != active_gen_ctx_->array_params.end())
+        return push_cvs(it->second), out;
+      if (active_gen_ctx_->params.contains(aid.name))
+        return out;
+    }
+    if (LookupScopeSignal(*sidx, aid.name).has_value() ||
+        LookupScopeArray(*sidx, aid.name).has_value() ||
+        scopes_[*sidx].inout_aliases.contains(aid.name)) {
+      return out;
+    }
+    if (scopes_[*sidx].elab != nullptr) {
+      const auto& sb = scopes_[*sidx].elab->Body();
+      if (const auto it = sb.aggregate_params.find(aid.name); it != sb.aggregate_params.end())
+        return push_agg(it->second.get()), out;
+      if (const auto it = sb.array_params.find(aid.name); it != sb.array_params.end())
+        return push_cvs(it->second), out;
+      if (sb.params.contains(aid.name) || sb.enum_constants.contains(aid.name))
+        return out;
+    }
+  }
+  const std::string eff_pkg = !aid.package_scope.empty() ? aid.package_scope : pkg_ctx;
+  if (!eff_pkg.empty()) {
+    std::unordered_set<std::string> visited;
+    if (VisitPackageGraph(elab_, eff_pkg, aid.name, visited, 0u, aid.package_scope.empty(),
+                          probe_pkg_agg)) {
+      return non_array_shadow ? std::vector<Logic4>{} : out;
+    }
+  }
+  if (unqualified) {
+    (void)probe_pkg_agg("$unit");
+    if (out.empty()) {
+      std::unordered_set<std::string> visited;
+      (void)ForEachImportPkg(&elab_.unit_imports, aid.name, [&](const std::string& p) {
+        return VisitPackageGraph(elab_, p, aid.name, visited, 0u, false, probe_pkg_agg);
+      });
+      if (non_array_shadow)
+        return {};
+    }
+  }
+  return out;
+}
+
 }  // namespace svpp::frontend::detail

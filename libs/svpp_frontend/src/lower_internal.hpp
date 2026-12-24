@@ -599,6 +599,10 @@ class Lowerer {
       std::string_view name, const LocalFrameBuilder* fb) const;
   [[nodiscard]] std::optional<SignalId> LookupLocalImportHvlSignal(
       std::string_view name, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::vector<Logic4> LookupConstraintConstArray(const lang::IdentExpr& aid,
+                                                               std::optional<size_t> sidx,
+                                                               const LocalFrameBuilder* fb,
+                                                               const std::string& pkg_ctx) const;
   Result<ir::IrExprPtr> LowerNewExpr(const lang::NewExpr& ne, const ir::IrLvalue& lhs,
                                      const lang::Expr& lhs_ast, std::optional<size_t> sidx,
                                      LocalFrameBuilder* fb, const std::string& pkg_ctx,

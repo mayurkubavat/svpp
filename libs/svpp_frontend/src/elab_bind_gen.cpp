@@ -282,6 +282,18 @@ lang::ExprPtr CloneAstExpr(const lang::Expr* expr, const IntEnv* subst_ints) {
           copy.width_expr = CloneAstExpr(node.width_expr.get(), subst_ints);
           copy.operand = CloneAstExpr(node.operand.get(), subst_ints);
           return wrap(std::move(copy));
+        } else if constexpr (std::is_same_v<T, lang::InsideExpr>) {
+          lang::InsideExpr copy;
+          copy.value = CloneAstExpr(node.value.get(), subst_ints);
+          for (const lang::InsideRange& r : node.ranges) {
+            copy.ranges.push_back(lang::InsideRange{
+                .low = CloneAstExpr(r.low.get(), subst_ints),
+                .high = CloneAstExpr(r.high.get(), subst_ints),
+                .is_tol_plus_minus = r.is_tol_plus_minus,
+                .is_tol_plus_pct = r.is_tol_plus_pct,
+            });
+          }
+          return wrap(std::move(copy));
         } else {
           return wrap(lang::IntLiteralExpr{.raw = "0"});
         }

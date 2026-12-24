@@ -90,6 +90,12 @@ void StripLocalPrefixesInPlace(lang::Expr& expr) {
           rec(n.callee);
           rec_vec(n.args);
           rec(n.array_with_expr);
+        } else if constexpr (std::is_same_v<T, lang::InsideExpr>) {
+          rec(n.value);
+          for (auto& r : n.ranges) {
+            rec(r.low);
+            rec(r.high);
+          }
         }
       },
       expr.node);

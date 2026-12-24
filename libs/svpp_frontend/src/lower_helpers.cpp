@@ -77,6 +77,16 @@ bool ExprContainsLocalPrefix(const lang::Expr& expr) noexcept {
               }
             }
             return false;
+          } else if constexpr (std::is_same_v<T, lang::InsideExpr>) {
+            if (self(self, n.value.get())) {
+              return true;
+            }
+            for (const auto& r : n.ranges) {
+              if (self(self, r.low.get()) || self(self, r.high.get())) {
+                return true;
+              }
+            }
+            return false;
           } else {
             return false;
           }

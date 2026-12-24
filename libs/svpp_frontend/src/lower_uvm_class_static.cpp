@@ -499,14 +499,23 @@ Result<double> Lowerer::EvalStaticReal(const lang::Expr& e, size_t sidx,
   if (const auto* id = std::get_if<lang::IdentExpr>(&e.node)) {
     const bool unqualified = id->package_scope.empty() && id->scope_chain.empty();
     const LocalFrameBuilder* eff_fb = (fb != nullptr) ? fb : GetActiveLocalFrame();
+    bool non_real_hit = false;
+    auto non_real_err = [&]() {
+      return std::unexpected(Error::Make(ErrorCode::kElaboration, "non-real parameter", e.loc));
+    };
     if (unqualified && eff_fb != nullptr) {
       if (const auto rit = eff_fb->local_real_params.find(id->name);
           rit != eff_fb->local_real_params.end())
         return rit->second;
       if (const auto vit = eff_fb->local_val_params.find(id->name);
-          vit != eff_fb->local_val_params.end())
+          vit != eff_fb->local_val_params.end()) {
         if (auto dv = logic_to_double(vit->second))
           return *dv;
+        return non_real_err();
+      }
+      if (eff_fb->local_str_params.contains(id->name) ||
+          eff_fb->local_array_params.contains(id->name))
+        return non_real_err();
       if (eff_fb->slot_by_name.contains(id->name) || eff_fb->static_signals.contains(id->name) ||
           eff_fb->static_arrays.contains(id->name))
         return std::unexpected(
@@ -518,9 +527,13 @@ Result<double> Lowerer::EvalStaticReal(const lang::Expr& e, size_t sidx,
           const ClassParamEnv& penv = class_param_envs_[start.Index()];
           if (const auto rit = penv.real_params.find(id->name); rit != penv.real_params.end())
             return std::optional<double>{rit->second};
-          if (const auto vit = penv.val_params.find(id->name); vit != penv.val_params.end())
+          if (const auto vit = penv.val_params.find(id->name); vit != penv.val_params.end()) {
             if (auto dv = logic_to_double(vit->second))
               return dv;
+            return non_real_err();
+          }
+          if (penv.str_params.contains(id->name) || penv.array_params.contains(id->name))
+            return non_real_err();
         }
         if (start.Index() >= design_.classes.size())
           break;
@@ -535,65 +548,60 @@ Result<double> Lowerer::EvalStaticReal(const lang::Expr& e, size_t sidx,
     };
     auto find_in = [&](const auto& m) -> std::optional<double> {
       const auto it = m.find(id->name);
-      return (it != m.end()) ? cv_to_double(it->second) : std::nullopt;
-    };
-    std::unordered_set<std::string> visited_pkgs;
-    auto visit_pkg = [&](auto&& self, const std::string& p, uint32_t depth,
-                         bool allow_unexp) -> std::optional<double> {
-      if (p.empty() || depth > 8u || !visited_pkgs.insert(p).second)
+      if (it == m.end())
         return std::nullopt;
-      if (p == "$unit") {
-        if (auto dv = find_in(unit_params_))
-          return dv;
-        if (elab_.unit_scope != nullptr) {
-          if (auto dv = find_in(elab_.unit_scope->params))
-            return dv;
-          if (const auto it = elab_.unit_scope->enum_constants.find(id->name);
-              it != elab_.unit_scope->enum_constants.end())
-            return logic_to_double(it->second);
-        }
-        const auto it = elab_.unit_enums.find(id->name);
-        return (it != elab_.unit_enums.end()) ? logic_to_double(it->second) : std::nullopt;
-      }
-      if (const auto pit = elab_.package_params.find(p); pit != elab_.package_params.end())
-        if (auto dv = find_in(pit->second))
-          return dv;
-      if (const auto eit = elab_.package_enums.find(p); eit != elab_.package_enums.end())
-        if (const auto vit = eit->second.find(id->name); vit != eit->second.end())
-          if (auto dv = logic_to_double(vit->second))
-            return dv;
-      const auto pdit = elab_.packages.find(p);
-      if (pdit == elab_.packages.end() || pdit->second == nullptr)
-        return std::nullopt;
-      bool follow = allow_unexp;
-      for (const lang::ModuleItem& item : pdit->second->items)
-        if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
-            exp && exp->package_name == "*" &&
-            (exp->symbol_name == "*" || exp->symbol_name == id->name))
-          follow = true;
-      for (const lang::ModuleItem& item : pdit->second->items) {
-        if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-            follow && imp && (imp->symbol_name == "*" || imp->symbol_name == id->name)) {
-          if (auto dv = self(self, imp->package_name, depth + 1u, false))
-            return dv;
-        } else if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
-                   exp && exp->package_name != "*" &&
-                   (exp->symbol_name == "*" || exp->symbol_name == id->name)) {
-          if (auto dv = self(self, exp->package_name, depth + 1u, false))
-            return dv;
-        }
-      }
+      if (auto dv = cv_to_double(it->second))
+        return dv;
+      non_real_hit = true;
       return std::nullopt;
     };
-    auto lookup_pkg = [&](const std::string& p, bool allow_unexp) {
+    std::unordered_set<std::string> visited_pkgs;
+    auto lookup_pkg = [&](const std::string& pname, bool allow_unexp) -> std::optional<double> {
       if (allow_unexp)
         visited_pkgs.clear();
-      return visit_pkg(visit_pkg, p, 0u, allow_unexp);
+      std::optional<double> found;
+      (void)VisitPackageGraph(
+          elab_, pname, id->name, visited_pkgs, 0u, allow_unexp, [&](const std::string& p) {
+            if (p == "$unit") {
+              if ((found = find_in(unit_params_)).has_value() || non_real_hit)
+                return true;
+              if (elab_.unit_scope != nullptr) {
+                if ((found = find_in(elab_.unit_scope->params)).has_value() || non_real_hit)
+                  return true;
+                if (elab_.unit_scope->aggregate_params.contains(id->name) ||
+                    elab_.unit_scope->array_params.contains(id->name)) {
+                  non_real_hit = true;
+                  return true;
+                }
+                if (const auto it = elab_.unit_scope->enum_constants.find(id->name);
+                    it != elab_.unit_scope->enum_constants.end())
+                  return (found = logic_to_double(it->second)).has_value();
+              }
+              if (const auto it = elab_.unit_enums.find(id->name); it != elab_.unit_enums.end())
+                return (found = logic_to_double(it->second)).has_value();
+              return false;
+            }
+            if (const auto pit = elab_.package_params.find(p); pit != elab_.package_params.end()) {
+              if ((found = find_in(pit->second)).has_value() || non_real_hit)
+                return true;
+            }
+            if (const auto apit = elab_.package_aggregate_params.find(p);
+                apit != elab_.package_aggregate_params.end() && apit->second.contains(id->name)) {
+              non_real_hit = true;
+              return true;
+            }
+            if (const auto eit = elab_.package_enums.find(p); eit != elab_.package_enums.end()) {
+              if (const auto vit = eit->second.find(id->name); vit != eit->second.end())
+                return (found = logic_to_double(vit->second)).has_value();
+            }
+            return false;
+          });
+      return found;
     };
     auto lookup_imports = [&](const auto& imps) -> std::optional<double> {
       std::optional<double> found;
       (void)ForEachImportPkg(&imps, id->name, [&](const std::string& p) {
-        return (found = lookup_pkg(p, false)).has_value();
+        return (found = lookup_pkg(p, false)).has_value() || non_real_hit;
       });
       return found;
     };
@@ -604,28 +612,34 @@ Result<double> Lowerer::EvalStaticReal(const lang::Expr& e, size_t sidx,
         if (cr)
           return *cr;
       }
-      if (!id->package_scope.empty())
+      if (!id->package_scope.empty()) {
         if (auto dv = lookup_pkg(id->package_scope, false))
           return *dv;
+        if (non_real_hit)
+          return non_real_err();
+      }
     } else {
       std::optional<double> local_imp_dv;
       if (ForEachLocalImportPkg(
               id->name,
               [&](const std::string& p) {
-                return (local_imp_dv = lookup_pkg(p, false)).has_value();
+                return (local_imp_dv = lookup_pkg(p, false)).has_value() || non_real_hit;
               },
               eff_fb))
-        return *local_imp_dv;
+        return non_real_hit ? non_real_err() : Result<double>(*local_imp_dv);
       if (current_class_.IsValid()) {
         SVPP_ASSIGN_OR_RETURN(auto cr, lookup_cls(current_class_, true));
         if (cr)
           return *cr;
         if (current_class_.Index() < class_owner_inst_by_id_.size()) {
           if (const auto* owner = class_owner_inst_by_id_[current_class_.Index()]) {
-            if (auto dv = find_in(owner->Body().params))
+            const auto& ob = owner->Body();
+            if (auto dv = find_in(ob.params))
               return *dv;
-            if (const auto eit = owner->Body().enum_constants.find(id->name);
-                eit != owner->Body().enum_constants.end())
+            if (non_real_hit || ob.aggregate_params.contains(id->name) ||
+                ob.array_params.contains(id->name))
+              return non_real_err();
+            if (const auto eit = ob.enum_constants.find(id->name); eit != ob.enum_constants.end())
               if (auto dv = logic_to_double(eit->second))
                 return *dv;
           }
@@ -639,14 +653,22 @@ Result<double> Lowerer::EvalStaticReal(const lang::Expr& e, size_t sidx,
                      : std::string{});
       if (auto dv = lookup_pkg(eff_pkg, true))
         return *dv;
+      if (non_real_hit)
+        return non_real_err();
       ClassId walk = current_class_;
       for (uint32_t d = 0u; d < 32u && walk.IsValid(); ++d) {
-        if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr)
+        if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
           if (auto dv = lookup_imports(class_ast_by_id_[walk.Index()]->imports))
             return *dv;
-        if (walk.Index() < class_pkg_by_id_.size() && !class_pkg_by_id_[walk.Index()].empty())
+          if (non_real_hit)
+            return non_real_err();
+        }
+        if (walk.Index() < class_pkg_by_id_.size() && !class_pkg_by_id_[walk.Index()].empty()) {
           if (auto dv = lookup_pkg(class_pkg_by_id_[walk.Index()], false))
             return *dv;
+          if (non_real_hit)
+            return non_real_err();
+        }
         if (walk.Index() >= design_.classes.size())
           break;
         walk = design_.classes[walk.Index()].base_class;
@@ -657,35 +679,48 @@ Result<double> Lowerer::EvalStaticReal(const lang::Expr& e, size_t sidx,
            (current_class_.Index() < class_owner_inst_by_id_.size() &&
             class_owner_inst_by_id_[current_class_.Index()] == scopes_[sidx].elab));
       if (allow_scope) {
-        if (active_gen_ctx_ != nullptr)
+        if (active_gen_ctx_ != nullptr) {
           if (auto dv = find_in(active_gen_ctx_->params))
             return *dv;
+          if (non_real_hit || active_gen_ctx_->aggregate_params.contains(id->name) ||
+              active_gen_ctx_->array_params.contains(id->name))
+            return non_real_err();
+        }
         if (LookupScopeSignal(sidx, id->name).has_value() ||
             LookupScopeArray(sidx, id->name).has_value() ||
             scopes_[sidx].inout_aliases.contains(id->name))
           return std::unexpected(
               Error::Make(ErrorCode::kElaboration, "non-constant signal", e.loc));
         if (const auto* se = scopes_[sidx].elab) {
-          if (const lang::ConstValue* pv = se->FindParam(id->name))
-            if (auto dv = cv_to_double(*pv))
-              return *dv;
-          if (const auto eit = se->Body().enum_constants.find(id->name);
-              eit != se->Body().enum_constants.end())
+          const auto& sb = se->Body();
+          if (auto dv = find_in(sb.params))
+            return *dv;
+          if (non_real_hit || sb.aggregate_params.contains(id->name) ||
+              sb.array_params.contains(id->name))
+            return non_real_err();
+          if (const auto eit = sb.enum_constants.find(id->name); eit != sb.enum_constants.end())
             if (auto dv = logic_to_double(eit->second))
               return *dv;
           if (se->decl != nullptr)
             for (const lang::ModuleItem& item : se->decl->items)
               if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-                  imp && (imp->symbol_name == "*" || imp->symbol_name == id->name))
+                  imp && (imp->symbol_name == "*" || imp->symbol_name == id->name)) {
                 if (auto dv = lookup_pkg(imp->package_name, false))
                   return *dv;
+                if (non_real_hit)
+                  return non_real_err();
+              }
         }
       }
       if (eff_pkg.empty()) {
         if (auto uv = lookup_pkg("$unit", true))
           return *uv;
+        if (non_real_hit)
+          return non_real_err();
         if (auto dv = lookup_imports(elab_.unit_imports))
           return *dv;
+        if (non_real_hit)
+          return non_real_err();
       }
     }
   }
