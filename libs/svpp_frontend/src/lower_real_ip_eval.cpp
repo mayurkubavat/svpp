@@ -437,6 +437,9 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx,
 
 Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
                                               const LocalFrameBuilder* fb) const {
+  if (auto sr = EvalStaticStringCmpOrLen(e, sidx, fb); sr.has_value()) {
+    return std::move(*sr);
+  }
   if (const auto* cast = std::get_if<lang::CastExpr>(&e.node);
       cast != nullptr && cast->operand != nullptr) {
     auto non_int_real = [&]() -> Result<Logic4> {
@@ -673,18 +676,14 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
       return std::unexpected(Error::Make(ErrorCode::kElaboration, "constant has X/Z", e.loc));
     }
     const uint32_t out_w = std::max<uint32_t>(32u, std::min<uint32_t>(64u, lv.Width()));
-    if (u->op == lang::UnaryOp::kMinus) {
+    if (u->op == lang::UnaryOp::kMinus)
       return Logic4::FromU64(out_w, 0ULL - *uv, true);
-    }
-    if (u->op == lang::UnaryOp::kPlus) {
+    if (u->op == lang::UnaryOp::kPlus)
       return Logic4::FromU64(out_w, *uv, lv.IsSigned());
-    }
-    if (u->op == lang::UnaryOp::kBitNot) {
+    if (u->op == lang::UnaryOp::kBitNot)
       return Logic4::FromU64(out_w, ~(*uv), lv.IsSigned());
-    }
-    if (u->op == lang::UnaryOp::kLogNot) {
+    if (u->op == lang::UnaryOp::kLogNot)
       return Logic4::FromU64(1, *uv == 0u ? 1u : 0u);
-    }
   }
   if (const auto* t = std::get_if<lang::TernaryExpr>(&e.node);
       t != nullptr && t->cond != nullptr && t->then_expr != nullptr && t->else_expr != nullptr) {
@@ -762,18 +761,14 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
         const LocalFrameBuilder* fb;
       };
       const IdxCtx ictx{this, sidx, fb};
-      if (auto lelem = TryEvalLocalArrayParamElem(
-              fb, *bid, *ix->index, &ictx,
-              +[](const void* p, const lang::Expr& ex) {
-                const auto* c = static_cast<const IdxCtx*>(p);
-                return c->self->EvalStaticI64(ex, c->sidx, c->fb);
-              });
-          lelem.has_value()) {
+      auto cb = +[](const void* p, const lang::Expr& ex) {
+        const auto* c = static_cast<const IdxCtx*>(p);
+        return c->self->EvalStaticI64(ex, c->sidx, c->fb);
+      };
+      if (auto lelem = TryEvalLocalArrayParamElem(fb, *bid, *ix->index, &ictx, cb))
         return std::move(*lelem);
-      }
-      if (auto elem = TryEvalConstArrayElem(*bid, *ix->index, sidx, fb); elem.has_value()) {
+      if (auto elem = TryEvalConstArrayElem(*bid, *ix->index, sidx, fb))
         return std::move(*elem);
-      }
     }
     if (auto base_lv = EvalStaticLogic(*ix->base, sidx, fb); base_lv.has_value()) {
       if (auto idx_v = EvalStaticI64(*ix->index, sidx, fb); idx_v.has_value()) {

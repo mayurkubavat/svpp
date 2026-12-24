@@ -466,6 +466,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         }
       }
     }
+    if (auto nhvl = TryLowerNestedHvlIndexLval(*ix, sidx, fb, expr.loc); nhvl.has_value()) {
+      return std::move(*nhvl);
+    }
     // Collect chained indices (`lane_hold[io][d][l][n]`, `grid[r][c]`, `sib_inst.rd_valid0[x]`).
     std::vector<const lang::Expr*> idx_exprs;
     const lang::Expr* base = &expr;

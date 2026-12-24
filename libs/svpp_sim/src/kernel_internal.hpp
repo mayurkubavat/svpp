@@ -684,7 +684,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void EnforceQueueBound(QueueSlot& q);
   EvalVal EvalHvlIndexRead(const ir::SimDesign& design, const StateBuffer& state,
                            const ir::HvlIndexReadIrExpr& rd, const std::vector<Logic4>& locals,
-                           uint64_t now, uint32_t rec_depth, bool create_queue = false);
+                           uint64_t now, uint32_t rec_depth, bool create_queue = false,
+                           bool create_assoc_key_str = false);
   EvalVal EvalObjFieldRead(const ir::SimDesign& design, const StateBuffer& state,
                            const ir::ObjFieldReadIrExpr& rd, const std::vector<Logic4>& locals,
                            uint64_t now, uint32_t rec_depth);

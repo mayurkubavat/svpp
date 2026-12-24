@@ -273,9 +273,26 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             return;
           }
           uint32_t h = 0u;
+          std::optional<EvalVal> pre_kv;
           if (target.handle_expr != nullptr) {
-            const EvalVal hv = EvalExpr(design, state, *target.handle_expr, locals, now, 0);
-            h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+            if (const auto* rd = std::get_if<ir::HvlIndexReadIrExpr>(&target.handle_expr->node);
+                rd != nullptr && (rd->elem_kind == ir::HvlKind::kQueue ||
+                                  rd->elem_kind == ir::HvlKind::kAssocArray)) {
+              bool assoc_key_str = false;
+              if (rd->elem_kind == ir::HvlKind::kAssocArray) {
+                pre_kv = EvalExpr(design, state, *target.key_expr, locals, now, 0);
+                if (!pre_kv->is_string && !pre_kv->logic.IsKnown()) {
+                  return;
+                }
+                assoc_key_str = pre_kv->is_string;
+              }
+              const EvalVal hv =
+                  EvalHvlIndexRead(design, state, *rd, locals, now, 0, true, assoc_key_str);
+              h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+            } else {
+              const EvalVal hv = EvalExpr(design, state, *target.handle_expr, locals, now, 0);
+              h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+            }
           } else if (target.handle_sig.IsValid()) {
             h = static_cast<uint32_t>(state.ReadEffective(target.handle_sig)
                                           .value_or(Logic4::Zero(64))
@@ -291,9 +308,11 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             h = static_cast<uint32_t>(locals[*target.local_slot].ToU64().value_or(0));
           }
           const EvalVal kv =
-              target.kind == ir::HvlKind::kQueue
-                  ? EvalQueueIndex(design, state, h, *target.key_expr, locals, now, 0)
-                  : EvalExpr(design, state, *target.key_expr, locals, now, 0);
+              pre_kv.has_value()
+                  ? std::move(*pre_kv)
+                  : (target.kind == ir::HvlKind::kQueue
+                         ? EvalQueueIndex(design, state, h, *target.key_expr, locals, now, 0)
+                         : EvalExpr(design, state, *target.key_expr, locals, now, 0));
           std::optional<int64_t> slice_lsb;
           std::pair<int64_t, int64_t> slice_clip{0, -1};
           Logic4 slice_rhs = rhs;

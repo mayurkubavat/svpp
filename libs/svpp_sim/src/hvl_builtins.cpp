@@ -459,7 +459,7 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalAssocArrayBuiltinMethod(
     bool found = false;
     if (aa->key_is_string) {
       found = aa->str_map.contains(kv.str);
-    } else {
+    } else if (kv.logic.IsKnown()) {
       found = aa->int_map.contains(EvalAsSignedI64(kv.logic));
     }
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, found ? 1u : 0u, true)};
@@ -510,7 +510,7 @@ void Kernel::Impl::ExecAssocArrayBuiltinStmt(const ir::SimDesign& design, StateB
           hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(it->second) + it->first.size() + 64u);
           aa->str_map.erase(it);
         }
-      } else {
+      } else if (kv.logic.IsKnown()) {
         const int64_t key = EvalAsSignedI64(kv.logic);
         if (const auto it = aa->int_map.find(key); it != aa->int_map.end()) {
           hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(it->second) + 64u);

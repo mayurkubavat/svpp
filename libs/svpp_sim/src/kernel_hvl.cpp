@@ -400,9 +400,12 @@ std::optional<uint32_t> Kernel::Impl::InferReceiverEnumId(const ir::SimDesign& d
 // 4. Container, String & Fixed-Array-Ref Indexed Reads
 // =============================================================================
 
-Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(
-    const ir::SimDesign& design, const StateBuffer& state, const ir::HvlIndexReadIrExpr& rd,
-    const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth, bool create_queue) {
+Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design,
+                                                     const StateBuffer& state,
+                                                     const ir::HvlIndexReadIrExpr& rd,
+                                                     const std::vector<Logic4>& locals,
+                                                     uint64_t now, uint32_t rec_depth,
+                                                     bool create_queue, bool create_assoc_key_str) {
   if (rd.kind == ir::HvlKind::kString) {
     std::string sv;
     if (rd.handle_expr != nullptr) {
@@ -487,8 +490,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(
     return EvalVal{.is_string = false, .logic = Logic4::Zero(64)};
   }
   const auto create = [&](const auto& outer, bool elem_string, auto store) {
-    const uint32_t qh = hvl_heap.AllocQueue(outer.elem_width, outer.elem_signed, elem_string,
-                                            outer.elem_max_bound, outer.elem_is_handle);
+    const uint32_t qh =
+        (rd.elem_kind == ir::HvlKind::kAssocArray)
+            ? hvl_heap.AllocAssocArray(outer.elem_width, outer.elem_signed, create_assoc_key_str,
+                                       false, false, {}, elem_string, outer.elem_max_bound)
+            : hvl_heap.AllocQueue(outer.elem_width, outer.elem_signed, elem_string,
+                                  outer.elem_max_bound, outer.elem_is_handle);
     if (qh == 0u) {
       ReportHeapLimitIfExceeded();
     } else {
@@ -555,8 +562,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(
                                 : aa->default_value ? &*aa->default_value
                                                     : nullptr;
         if (create_queue && (value == nullptr || value->AsHandle() == 0u)) {
-          return create(*aa, aa->elem_string,
-                        [&](HvlValue handle) { entries.insert_or_assign(key, std::move(handle)); });
+          const auto key_copy = key;
+          return create(*aa, aa->elem_string, [&](HvlValue handle) {
+            if (auto* aa2 = hvl_heap.GetAssocArray(h); aa2 != nullptr) {
+              if constexpr (std::is_same_v<std::decay_t<decltype(key_copy)>, std::string>) {
+                aa2->str_map.insert_or_assign(key_copy, std::move(handle));
+              } else {
+                aa2->int_map.insert_or_assign(key_copy, std::move(handle));
+              }
+            }
+          });
         }
         if (value != nullptr) {
           return EvalVal{.is_string = value->is_string, .logic = value->bits, .str = value->str};

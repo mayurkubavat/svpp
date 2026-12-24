@@ -18,11 +18,6 @@ void* PushBlockFrameGuard(LocalFrameBuilder* fb, const lang::CompactVector<lang:
                           const std::vector<lang::ImportDecl>*& active_imps,
                           std::unordered_map<std::string, lang::ResolvedType>* block_tds);
 void PopBlockFrameGuard(void* state) noexcept;
-bool TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
-                       LocalFrameBuilder& fb, const void* ctx,
-                       Result<Logic4> (*eval_logic)(const void*, const lang::Expr&),
-                       Result<double> (*eval_real)(const void*, const lang::Expr&),
-                       Logic4 (*pack_str)(std::string_view, uint32_t, bool));
 
 namespace {
 
@@ -56,28 +51,6 @@ struct ForbidAssignmentExpr {
 
 Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<size_t> sidx,
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx) {
-  auto try_bind_lp = [&](const lang::VarDecl& lv, const lang::ResolvedType& lrt) -> bool {
-    if (fb == nullptr || !lv.is_localparam || lv.init == nullptr) {
-      return false;
-    }
-    struct Ctx {
-      const Lowerer* self;
-      size_t eval_sidx;
-      const LocalFrameBuilder* fb;
-    };
-    const Ctx ctx{this, sidx.value_or(scopes_.size()), fb};
-    return TryBindLocalParam(
-        lv, lrt, *fb, &ctx,
-        +[](const void* p, const lang::Expr& ex) {
-          const auto* c = static_cast<const Ctx*>(p);
-          return c->self->EvalStaticLogic(ex, c->eval_sidx, c->fb);
-        },
-        +[](const void* p, const lang::Expr& ex) {
-          const auto* c = static_cast<const Ctx*>(p);
-          return c->self->EvalStaticReal(ex, c->eval_sidx, c->fb);
-        },
-        &Lowerer::PackStringLiteralToLogic4);
-  };
   auto total_udims = [&](const lang::DataType& dt, const lang::CompactVector<lang::RangeDim>& vdims,
                          const lang::ResolvedType& rt) -> uint32_t {
     size_t td_n = rt.unpacked_dims.size();
@@ -119,7 +92,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           if (fb != nullptr) {
             for (const lang::VarDecl& lv : node.local_vars) {
               const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
-              if (try_bind_lp(lv, lrt)) {
+              if (TryBindLocalParam(lv, lrt, *fb, sidx.value_or(scopes_.size()))) {
                 for (const auto& td : node.local_typedefs) {
                   if (td != nullptr && !td->name.empty()) {
                     block_typedefs_.insert_or_assign(td->name, resolve_local_td(*td));
@@ -135,9 +108,6 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                   fb->EraseLocalParam(lv.name);
                   continue;
                 }
-              }
-              if (lv.unpacked_dims.empty()) {
-                SVPP_RETURN_IF_ERROR(CheckLocalEnum(lv.type, lrt, lv.init.get(), sidx, fb));
               }
               if (lv.is_static && lv.unpacked_dims.empty() &&
                   ClassifyHvlKind(lrt, {}, sidx) == ir::HvlKind::kNone) {
@@ -184,6 +154,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 fb->type_by_name.erase(lv.name);
                 fb->static_signals.insert_or_assign(lv.name, ssid);
                 fb->static_types.insert_or_assign(lv.name, lrt);
+                SVPP_RETURN_IF_ERROR(CheckLocalEnum(lv.type, lrt, lv.init.get(), sidx, fb));
                 if (lv.init && std::holds_alternative<lang::StreamExpr>(lv.init->node)) {
                   SVPP_RETURN_IF_ERROR(LowerStaticStreamInit(lv, lrt, ssid, sidx, *fb, pkg_ctx));
                 }
@@ -199,6 +170,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                   InnerQueueCapacity(lv.type, lv.unpacked_dims, sidx);
               if (lv.is_automatic || (fb->subprogram != nullptr && !lv.is_static)) {
                 blk.auto_local_slots.push_back(slot);
+              }
+              if (lv.unpacked_dims.empty()) {
+                SVPP_RETURN_IF_ERROR(CheckLocalEnum(lv.type, lrt, lv.init.get(), sidx, fb));
               }
               const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
               if (lv.init != nullptr) {
@@ -386,36 +360,45 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           ScopedBlockFrameGuard for_guard(fb, empty_imports, active_local_imports_);
           if (fb != nullptr) {
             for (const lang::VarDecl& iv : node.init_vars) {
-              const lang::ResolvedType lrt = ResolveAstTypeQuick(iv.type, sidx);
-              ir::IrExprPtr ie;
-              if (iv.init != nullptr) {
-                SVPP_ASSIGN_OR_RETURN(ie, LowerExpr(*iv.init, sidx, fb, &lrt, pkg_ctx));
-              }
+              const lang::ResolvedType lrt = ResolveDataTypeFull(iv.type, sidx);
               fb->static_arrays.erase(iv.name);
-              const uint32_t slot = fb->AddSlot(iv.name, lrt, DefaultInitForType(lrt));
-              if (ie != nullptr) {
-                fs.init.push_back(
-                    std::make_unique<ir::IrStmt>(
-                        ir::IrStmt{
-                            .node =
-                                ir::AssignIrStmt{
-                                    .non_blocking = false,
-                                    .lhs =
-                                        ir::IrLvalue{
-                                            .target = ir::LocalLval{.slot = slot,
-                                                                    .width = lrt.width,
-                                                                    .is_signed = lrt.is_signed,
-                                                                    .four_state = lrt.four_state,
-                                                                    .slice = std::nullopt},
-                                            .width = lrt.width,
-                                            .is_signed = lrt.is_signed,
-                                            .four_state = lrt.four_state,
-                                        },
-                                    .rhs = std::move(ie),
-                                    .intra_delay = nullptr,
-                                },
-                            .loc = iv.loc,
-                        }));
+              const uint32_t slot = AddLocalSlot(
+                  *fb, iv.name, lrt, ComputeStructDefaultInit(&iv.type, lrt, sidx, iv.name),
+                  *EffectiveUnpackedDims(iv.type, &iv.unpacked_dims, sidx), sidx);
+              if (const uint32_t udims = total_udims(iv.type, iv.unpacked_dims, lrt); udims > 0u) {
+                fb->slot_unpacked_dims[slot] = udims;
+              }
+              if (iv.unpacked_dims.empty()) {
+                SVPP_RETURN_IF_ERROR(CheckLocalEnum(iv.type, lrt, iv.init.get(), sidx, fb));
+              }
+              if (iv.init != nullptr) {
+                const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
+                ir::IrLvalue lhs{
+                    .target = ir::LocalLval{.slot = slot,
+                                            .width = lmeta.width,
+                                            .is_signed = lmeta.is_signed,
+                                            .four_state = lmeta.four_state,
+                                            .slice = std::nullopt},
+                    .width = lmeta.width,
+                    .is_signed = lmeta.is_signed,
+                    .four_state = lmeta.four_state,
+                    .is_real = lmeta.is_real,
+                    .hvl_kind = lmeta.hvl_kind,
+                    .class_id = lmeta.class_id,
+                    .enum_id = lmeta.enum_id,
+                };
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ie,
+                                      LowerExpr(*iv.init, sidx, fb, &lrt, pkg_ctx));
+                fs.init.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+                    .node =
+                        ir::AssignIrStmt{
+                            .non_blocking = false,
+                            .lhs = std::move(lhs),
+                            .rhs = std::move(ie),
+                            .intra_delay = nullptr,
+                        },
+                    .loc = iv.loc,
+                }));
               }
             }
           }
@@ -486,17 +469,17 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           if (fb != nullptr && !node.locals.empty()) {
             for (const lang::VarDecl& lv : node.locals) {
               const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
-              if (try_bind_lp(lv, lrt)) {
+              if (TryBindLocalParam(lv, lrt, *fb, sidx.value_or(scopes_.size()))) {
                 continue;
-              }
-              if (lv.unpacked_dims.empty()) {
-                SVPP_RETURN_IF_ERROR(CheckLocalEnum(lv.type, lrt, lv.init.get(), sidx, fb));
               }
               fb->static_arrays.erase(lv.name);
               const uint32_t slot = AddLocalSlot(
                   *fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name),
                   *EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, sidx), sidx);
               fb->slot_unpacked_dims[slot] = total_udims(lv.type, lv.unpacked_dims, lrt);
+              if (lv.unpacked_dims.empty()) {
+                SVPP_RETURN_IF_ERROR(CheckLocalEnum(lv.type, lrt, lv.init.get(), sidx, fb));
+              }
               (*fb->slots)[slot].hvl_elem_kind =
                   LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, sidx);
               (*fb->slots)[slot].elem_queue_capacity =

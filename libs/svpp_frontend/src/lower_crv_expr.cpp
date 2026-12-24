@@ -750,6 +750,11 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         return capture_outer(cap_expr, "call");
       }
     }
+    if (auto inlined = TryInlinePureConstraintCall(*call, target_cls, adhoc_fields, sidx, fb,
+                                                   pkg_ctx, iter_vars, captures, expr.loc);
+        inlined.has_value()) {
+      return std::move(*inlined);
+    }
   }
   return std::unexpected(
       Error::Make(ErrorCode::kElaboration, "unsupported expression inside constraint", expr.loc));

@@ -333,6 +333,15 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
   }
   const size_t nvars = node.loop_vars.size();
   std::optional<size_t> max_dims;
+  size_t prefix_depth = 0u;
+  const lang::Expr* target_e = node.array_expr.get();
+  while (const auto* ix = std::get_if<lang::IndexExpr>(&target_e->node)) {
+    if (ix->base == nullptr) {
+      break;
+    }
+    ++prefix_depth;
+    target_e = ix->base.get();
+  }
 
   auto field_max_dims = [](const ir::ClassFieldMeta& fm) -> std::optional<size_t> {
     if (!fm.unpacked_dims.empty()) {
@@ -352,7 +361,7 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
     return std::nullopt;
   };
 
-  if (const auto* id = std::get_if<lang::IdentExpr>(&node.array_expr->node); id != nullptr) {
+  if (const auto* id = std::get_if<lang::IdentExpr>(&target_e->node); id != nullptr) {
     if (fb != nullptr) {
       if (const auto lit = fb->slot_by_name.find(id->name);
           lit != fb->slot_by_name.end() && lit->second < fb->slots->size()) {
@@ -360,10 +369,14 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
         if (lm.hvl_kind == ir::HvlKind::kQueue || lm.hvl_kind == ir::HvlKind::kDynArray ||
             lm.hvl_kind == ir::HvlKind::kAssocArray || lm.hvl_kind == ir::HvlKind::kString ||
             lm.hvl_kind == ir::HvlKind::kFixedArrayRef) {
-          const size_t nested = (lm.hvl_elem_kind != ir::HvlKind::kNone) ? 1u : 0u;
-          max_dims = 1u + nested;
+          size_t udims = (lm.hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
+          if (const auto dit = fb->slot_unpacked_dims.find(lit->second);
+              dit != fb->slot_unpacked_dims.end() && dit->second > 0u) {
+            udims = dit->second;
+          }
+          max_dims = udims;
           if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
-            max_dims = 1u + nested + CountExplicitPackedDims(tit->second);
+            max_dims = udims + CountExplicitPackedDims(tit->second);
           }
         } else if (lm.hvl_kind == ir::HvlKind::kClassObject ||
                    lm.hvl_kind == ir::HvlKind::kSemaphore || lm.hvl_kind == ir::HvlKind::kMailbox ||
@@ -371,6 +384,28 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
           max_dims = 0u;
         } else if (const auto tit = fb->type_by_name.find(id->name);
                    tit != fb->type_by_name.end()) {
+          const uint32_t pd = CountExplicitPackedDims(tit->second);
+          if (pd > 0u || IsKnownNonArrayType(tit->second)) {
+            max_dims = pd;
+          }
+        }
+      } else if (const auto stit = fb->static_signals.find(id->name);
+                 stit != fb->static_signals.end() &&
+                 stit->second.Index() < design_.signals.size()) {
+        const ir::SimSignal& s = design_.signals[stit->second.Index()];
+        if (s.hvl_kind == ir::HvlKind::kQueue || s.hvl_kind == ir::HvlKind::kDynArray ||
+            s.hvl_kind == ir::HvlKind::kAssocArray || s.hvl_kind == ir::HvlKind::kString) {
+          size_t udims = (s.hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
+          if (const auto dit = fb->static_sig_unpacked_dims.find(stit->second.raw);
+              dit != fb->static_sig_unpacked_dims.end() && dit->second > 0u) {
+            udims = dit->second;
+          }
+          max_dims = udims;
+          if (const auto tit = fb->static_types.find(id->name); tit != fb->static_types.end()) {
+            max_dims = udims + CountExplicitPackedDims(tit->second);
+          }
+        } else if (const auto tit = fb->static_types.find(id->name);
+                   tit != fb->static_types.end()) {
           const uint32_t pd = CountExplicitPackedDims(tit->second);
           if (pd > 0u || IsKnownNonArrayType(tit->second)) {
             max_dims = pd;
@@ -386,11 +421,15 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
       }
     }
     if (!max_dims.has_value() && sidx.has_value()) {
-      if (const auto aid = LookupScopeArray(*sidx, id->name); aid.has_value()) {
+      if (const auto aid = LookupFrameArray(*sidx, id->name, fb); aid.has_value()) {
         const ir::SimArray& arr = design_.arrays[aid->Index()];
         size_t total = arr.dims.size();
-        if (const auto etit = scopes_[*sidx].array_elem_types.find(id->name);
-            etit != scopes_[*sidx].array_elem_types.end()) {
+        if (fb != nullptr && fb->static_arrays.contains(id->name)) {
+          if (const auto tit = fb->static_types.find(id->name); tit != fb->static_types.end()) {
+            total += CountExplicitPackedDims(tit->second);
+          }
+        } else if (const auto etit = scopes_[*sidx].array_elem_types.find(id->name);
+                   etit != scopes_[*sidx].array_elem_types.end()) {
           total += CountExplicitPackedDims(etit->second);
         }
         max_dims = total;
@@ -398,11 +437,19 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
         const ir::SimSignal& s = design_.signals[sig->Index()];
         if (s.hvl_kind == ir::HvlKind::kQueue || s.hvl_kind == ir::HvlKind::kDynArray ||
             s.hvl_kind == ir::HvlKind::kAssocArray || s.hvl_kind == ir::HvlKind::kString) {
-          const size_t nested = (s.hvl_elem_kind != ir::HvlKind::kNone) ? 1u : 0u;
-          max_dims = 1u + nested;
+          size_t udims = (s.hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
+          if (scopes_[*sidx].elab != nullptr) {
+            for (const lang::ElaboratedSignal& es : scopes_[*sidx].elab->Signals()) {
+              if (es.name == id->name && !es.unpacked_dims.empty()) {
+                udims = es.unpacked_dims.size();
+                break;
+              }
+            }
+          }
+          max_dims = udims;
           if (const auto stit = scopes_[*sidx].signal_types.find(id->name);
               stit != scopes_[*sidx].signal_types.end()) {
-            max_dims = 1u + nested + CountExplicitPackedDims(stit->second);
+            max_dims = udims + CountExplicitPackedDims(stit->second);
           }
         } else if (s.hvl_kind == ir::HvlKind::kClassObject ||
                    s.hvl_kind == ir::HvlKind::kSemaphore || s.hvl_kind == ir::HvlKind::kMailbox ||
@@ -421,7 +468,7 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
         }
       }
     }
-  } else if (const auto* mem = std::get_if<lang::MemberExpr>(&node.array_expr->node);
+  } else if (const auto* mem = std::get_if<lang::MemberExpr>(&target_e->node);
              mem != nullptr && mem->base != nullptr) {
     const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
     if (cdef == nullptr) {
@@ -434,13 +481,13 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
     }
   }
   if (!max_dims.has_value()) {
-    if (const auto assoc = TryResolveAssocArrayExpr(*node.array_expr, sidx, fb, pkg_ctx);
+    if (const auto assoc = TryResolveAssocArrayExpr(*target_e, sidx, fb, pkg_ctx);
         assoc.has_value()) {
       max_dims = (assoc->elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
     }
   }
   if (!max_dims.has_value()) {
-    if (const auto* id = std::get_if<lang::IdentExpr>(&node.array_expr->node); id != nullptr) {
+    if (const auto* id = std::get_if<lang::IdentExpr>(&target_e->node); id != nullptr) {
       int64_t left = 0;
       int64_t right = 0;
       if (TryResolveConstArrayForeachBounds(*id, sidx, fb, pkg_ctx, left, right)) {
@@ -450,21 +497,170 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
   }
 
   if (max_dims.has_value()) {
-    if (*max_dims == 0u) {
+    const size_t avail = (*max_dims > prefix_depth) ? (*max_dims - prefix_depth) : 0u;
+    if (avail == 0u) {
       return std::unexpected(Error::Make(
           ErrorCode::kElaboration,
           "foreach target is not an array or iterable type (IEEE 1800-2023 §12.7.3)", loc));
     }
-    if (nvars > *max_dims) {
+    if (nvars > avail) {
       return std::unexpected(Error::Make(
           ErrorCode::kElaboration,
           fmt::format("foreach specifies {} loop variables, exceeding array's {} dimension(s) "
                       "(IEEE 1800-2023 §12.7.3)",
-                      nvars, *max_dims),
+                      nvars, avail),
           loc));
     }
   }
   return OkStatus();
+}
+
+std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerNestedHvlIndexLval(const lang::IndexExpr& ix,
+                                                                        std::optional<size_t> sidx,
+                                                                        LocalFrameBuilder* fb,
+                                                                        SourceLoc loc) {
+  if (!ix.base || !std::holds_alternative<lang::IndexExpr>(ix.base->node))
+    return std::nullopt;
+  auto dim_to_hvl = [](lang::RangeDim::Kind k) noexcept {
+    return (k == lang::RangeDim::Kind::kQueue)         ? ir::HvlKind::kQueue
+           : (k == lang::RangeDim::Kind::kAssociative) ? ir::HvlKind::kAssocArray
+                                                       : ir::HvlKind::kDynArray;
+  };
+  size_t depth = 1u;
+  const lang::Expr* root_e = ix.base.get();
+  while (const auto* nix = root_e ? std::get_if<lang::IndexExpr>(&root_e->node) : nullptr) {
+    if (!nix->base)
+      break;
+    ++depth;
+    root_e = nix->base.get();
+  }
+  const auto* oid = root_e ? std::get_if<lang::IdentExpr>(&root_e->node) : nullptr;
+  if (!oid || !oid->scope_chain.empty() || !oid->package_scope.empty())
+    return std::nullopt;
+  ir::HvlKind nested_hk = ir::HvlKind::kNone, next_hk = ir::HvlKind::kNone;
+  size_t total_udims = 0u;
+  uint32_t ew = 32u;
+  bool esg = true, e4 = false, estr = false, ereal = false, found = false;
+  ClassId cid = ClassId::Invalid();
+  auto from_meta = [&](const auto& m) {
+    nested_hk = next_hk = m.hvl_elem_kind;
+    ew = m.hvl_elem_width;
+    esg = m.hvl_elem_signed;
+    e4 = m.hvl_elem_four_state;
+    estr = m.hvl_elem_is_string;
+    ereal = m.hvl_elem_is_real;
+    cid = m.class_id;
+    found = true;
+  };
+  if (fb) {
+    if (const auto lit = fb->slot_by_name.find(oid->name); lit != fb->slot_by_name.end()) {
+      from_meta((*fb->slots)[lit->second]);
+      if (const auto d = fb->slot_unpacked_dims.find(lit->second);
+          d != fb->slot_unpacked_dims.end())
+        total_udims = d->second;
+    } else if (const auto stit = fb->static_signals.find(oid->name);
+               stit != fb->static_signals.end()) {
+      from_meta(design_.signals[stit->second.Index()]);
+      if (const auto d = fb->static_sig_unpacked_dims.find(stit->second.raw);
+          d != fb->static_sig_unpacked_dims.end())
+        total_udims = d->second;
+    }
+  }
+  if (!found && current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+    const auto& cdef = design_.classes[current_class_.Index()];
+    if (cdef.field_index.contains(oid->name))
+      return std::nullopt;
+    if (const auto sf = cdef.static_fields.find(oid->name); sf != cdef.static_fields.end())
+      from_meta(design_.signals[sf->second.Index()]);
+  }
+  if (!found && sidx) {
+    if (const auto sit = scopes_[*sidx].signals.find(oid->name);
+        sit != scopes_[*sidx].signals.end()) {
+      const auto& sig = design_.signals[sit->second.Index()];
+      from_meta(sig);
+      if (scopes_[*sidx].elab)
+        for (const auto& es : scopes_[*sidx].elab->Signals())
+          if (es.name == sig.name) {
+            total_udims = es.unpacked_dims.size();
+            if (depth <= total_udims)
+              nested_hk = dim_to_hvl(es.unpacked_dims[depth - 1u].kind);
+            if (depth < total_udims)
+              next_hk = dim_to_hvl(es.unpacked_dims[depth].kind);
+            break;
+          }
+    }
+  }
+  if (!found || nested_hk == ir::HvlKind::kNone ||
+      !((total_udims > 0u) ? (depth <= total_udims) : (depth == 2u)))
+    return std::nullopt;
+  auto he = LowerExpr(*ix.base, sidx, fb, nullptr, current_pkg_ctx_);
+  if (!he)
+    return Result<ir::IrLvalue>(std::unexpected(std::move(he).error()));
+  auto ke = LowerExpr(*ix.index, sidx, fb, nullptr, current_pkg_ctx_);
+  if (!ke)
+    return Result<ir::IrLvalue>(std::unexpected(std::move(ke).error()));
+  const bool more = (total_udims > depth), is_str = (nested_hk == ir::HvlKind::kString);
+  const bool is_cls = !more && !is_str && cid.IsValid(), is_estr = !more && !is_str && estr;
+  const bool is_hdl = more || is_cls || is_estr;
+  (void)loc;
+  return Result<ir::IrLvalue>(ir::IrLvalue{
+      .target = ir::HvlIndexLval{.handle_expr = std::move(*he),
+                                 .kind = nested_hk,
+                                 .elem_is_real = !is_str && !more && ereal,
+                                 .key_expr = std::move(*ke)},
+      .width = is_str ? 8u : (is_hdl ? 64u : ew),
+      .is_signed = (is_str || is_hdl) ? false : esg,
+      .four_state = (is_str || is_hdl) ? false : e4,
+      .is_real = !is_str && !more && ereal,
+      .hvl_kind =
+          is_str ? ir::HvlKind::kNone
+                 : (more ? next_hk
+                         : (is_estr ? ir::HvlKind::kString
+                                    : (is_cls ? ir::HvlKind::kClassObject : ir::HvlKind::kNone))),
+      .class_id = is_cls ? cid : ClassId::Invalid(),
+  });
+}
+
+ir::ConstraintExprPtr CloneConstraintExpr(const ir::ConstraintExpr& ce) {
+  auto mk = [&](ir::ConstraintExprVariant v) {
+    return std::make_shared<ir::ConstraintExpr>(
+        ir::ConstraintExpr{.node = std::move(v), .loc = ce.loc});
+  };
+  auto c = [](const ir::ConstraintExprPtr& p) -> ir::ConstraintExprPtr {
+    return p ? CloneConstraintExpr(*p) : nullptr;
+  };
+  return std::visit(
+      [&](const auto& n) -> ir::ConstraintExprPtr {
+        using T = std::decay_t<decltype(n)>;
+        if constexpr (std::is_same_v<T, ir::CConstExpr> || std::is_same_v<T, ir::CVarRefExpr> ||
+                      std::is_same_v<T, ir::CArraySizeExpr>)
+          return mk(n);
+        else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>)
+          return mk(ir::CArrayIndexExpr{n.array_name, c(n.index), n.elem_width, n.elem_signed,
+                                        n.field_suffix});
+        else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>)
+          return mk(ir::CArrayReduceExpr{n.array_name, n.op, c(n.with_expr), n.item_var,
+                                         n.index_var, n.elem_width, n.elem_signed, n.is_obj_array});
+        else if constexpr (std::is_same_v<T, ir::CUnaryExpr>)
+          return mk(ir::CUnaryExpr{n.op, c(n.operand)});
+        else if constexpr (std::is_same_v<T, ir::CBinaryExpr>)
+          return mk(ir::CBinaryExpr{n.op, c(n.lhs), c(n.rhs)});
+        else if constexpr (std::is_same_v<T, ir::CTernaryExpr>)
+          return mk(ir::CTernaryExpr{c(n.cond), c(n.then_expr), c(n.else_expr)});
+        else if constexpr (std::is_same_v<T, ir::CSliceExpr>)
+          return mk(ir::CSliceExpr{c(n.base), n.msb, n.lsb});
+        else if constexpr (std::is_same_v<T, ir::CCastExpr>)
+          return mk(ir::CCastExpr{n.target_width, n.target_signed, c(n.operand)});
+        else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>)
+          return mk(ir::CSysFuncExpr{n.kind, c(n.arg)});
+        else {
+          ir::CInsideExpr out{.value = c(n.value), .ranges = {}};
+          for (const auto& r : n.ranges)
+            out.ranges.push_back({c(r.low), c(r.high), r.is_tol_plus_minus, r.is_tol_plus_pct});
+          return mk(std::move(out));
+        }
+      },
+      ce.node);
 }
 
 }  // namespace svpp::frontend::detail

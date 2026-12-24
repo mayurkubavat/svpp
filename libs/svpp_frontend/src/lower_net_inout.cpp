@@ -672,9 +672,25 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
     if (pd == nullptr || pd->default_value == nullptr) {
       continue;
     }
-    if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&pd->default_value->node);
-        sl != nullptr) {
-      unit_params_.insert_or_assign(pd->name, sl->value);
+    if (pd->type.kind == lang::BaseTypeKind::kString) {
+      if (auto sv = EvalStaticString(*pd->default_value, scopes_.size()); sv.has_value()) {
+        unit_params_.insert_or_assign(pd->name, std::move(*sv));
+      }
+    } else if (auto sv = EvalStaticString(*pd->default_value, scopes_.size()); sv.has_value()) {
+      const bool is_explicit_integral =
+          pd->type.kind == lang::BaseTypeKind::kByte || pd->type.kind == lang::BaseTypeKind::kBit ||
+          pd->type.kind == lang::BaseTypeKind::kInt ||
+          pd->type.kind == lang::BaseTypeKind::kInteger ||
+          pd->type.kind == lang::BaseTypeKind::kShortint ||
+          pd->type.kind == lang::BaseTypeKind::kLongint ||
+          (pd->type.kind == lang::BaseTypeKind::kLogic && !pd->type.packed_dims.empty());
+      if (is_explicit_integral) {
+        const lang::ResolvedType rt = ResolveAstTypeQuick(pd->type, std::nullopt);
+        unit_params_.insert_or_assign(pd->name,
+                                      PackStringLiteralToLogic4(*sv, rt.width, rt.is_signed));
+      } else {
+        unit_params_.insert_or_assign(pd->name, std::move(*sv));
+      }
     } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&pd->default_value->node);
                rl != nullptr) {
       unit_params_.insert_or_assign(pd->name, rl->value);

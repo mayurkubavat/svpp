@@ -265,6 +265,16 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
           }
         }
       }
+      if (bid->package_scope.empty() && bid->scope_chain.empty() && current_class_.IsValid()) {
+        for (ClassId w = current_class_; w.IsValid() && w.Index() < class_field_types_.size();
+             w = (w.Index() < design_.classes.size()) ? design_.classes[w.Index()].base_class
+                                                      : ClassId::Invalid()) {
+          if (const auto cit = class_field_types_[w.Index()].find(bid->name);
+              cit != class_field_types_[w.Index()].end()) {
+            return OuterPackedDimFromType(cit->second);
+          }
+        }
+      }
       if (sidx.has_value() && *sidx < scopes_.size()) {
         if (const auto sig = LookupScopeSignal(*sidx, bid->name); sig.has_value()) {
           const ir::SimSignal& meta = design_.signals[sig->Index()];
@@ -317,6 +327,19 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
     if (const auto chain = TryResolveStructMemberChain(base, sidx, fb);
         chain.has_value() && chain->leaf_field != nullptr) {
       return OuterPackedDimFromField(*chain->leaf_field);
+    }
+    if (mem->base != nullptr) {
+      if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+          cdef != nullptr) {
+        for (ClassId w = cdef->id; w.IsValid() && w.Index() < class_field_types_.size();
+             w = (w.Index() < design_.classes.size()) ? design_.classes[w.Index()].base_class
+                                                      : ClassId::Invalid()) {
+          if (const auto cit = class_field_types_[w.Index()].find(mem->member);
+              cit != class_field_types_[w.Index()].end()) {
+            return OuterPackedDimFromType(cit->second);
+          }
+        }
+      }
     }
     std::vector<std::string_view> fields;
     const lang::Expr* cur = &base;

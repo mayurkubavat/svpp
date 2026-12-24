@@ -683,14 +683,18 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   } else if (hvl_kind == ir::HvlKind::kCovergroup) {
     cgid = LookupCovergroupByName(esig.type.type_name, ctx_idx);
   }
-  const bool key_is_str =
-      !esig.unpacked_dims.empty() && esig.unpacked_dims[0].assoc_key_type == "string";
+  bool key_is_str = false;
   ClassId key_cid = ClassId::Invalid();
+  std::optional<uint32_t> key_eid;
   if (!esig.unpacked_dims.empty() &&
       esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kAssociative) {
-    if (const auto kcit = design_.class_by_name.find(esig.unpacked_dims[0].assoc_key_type);
-        kcit != design_.class_by_name.end()) {
-      key_cid = kcit->second;
+    lang::RangeDim assoc_ud;
+    assoc_ud.kind = lang::RangeDim::Kind::kAssociative;
+    assoc_ud.assoc_key_type = esig.unpacked_dims[0].assoc_key_type;
+    if (const auto aki = TryResolveAssocKeyDim(assoc_ud, ctx_idx); aki.has_value()) {
+      key_is_str = aki->is_string;
+      key_cid = aki->key_class_id;
+      key_eid = aki->key_enum_id;
     }
   }
   const std::optional<uint32_t> enum_id = RegisterEnumType(esig.type);
@@ -711,6 +715,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .enum_id = enum_id,
       .hvl_key_is_string = key_is_str,
       .hvl_key_class_id = key_cid,
+      .hvl_key_enum_id = key_eid,
       .hvl_elem_is_string = (esig.type.kind == lang::BaseTypeKind::kString),
       .hvl_elem_is_real =
           (esig.type.kind == lang::BaseTypeKind::kReal && hvl_kind != ir::HvlKind::kNone),

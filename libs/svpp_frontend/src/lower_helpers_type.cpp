@@ -273,13 +273,23 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
         return finalize(std::move(*r));
       }
     }
-    if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
-      const auto& penv = class_param_envs_[current_class_.Index()];
-      if (const auto tpit = penv.type_params.find(dt.type_name); tpit != penv.type_params.end()) {
-        return finalize(tpit->second);
-      }
-      if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
-        return finalize(tdit->second);
+    if (current_class_.IsValid()) {
+      ClassId walk = current_class_;
+      for (uint32_t g = 0u; g < 32u && walk.IsValid(); ++g) {
+        if (walk.Index() < class_param_envs_.size()) {
+          const auto& penv = class_param_envs_[walk.Index()];
+          if (const auto tpit = penv.type_params.find(dt.type_name);
+              tpit != penv.type_params.end()) {
+            return finalize(tpit->second);
+          }
+          if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
+            return finalize(tdit->second);
+          }
+        }
+        if (walk.Index() >= design_.classes.size()) {
+          break;
+        }
+        walk = design_.classes[walk.Index()].base_class;
       }
     }
     if (dt.package_name.empty() && current_class_.IsValid() &&

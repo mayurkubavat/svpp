@@ -173,6 +173,40 @@ Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayPattern(ArrayId aid,
 Status Lowerer::LowerScopeVarInits(size_t sidx) {
   const ScopeContext& ctx = scopes_[sidx];
   const lang::ElaboratedInstance& elab = *ctx.elab;
+  const ir::SimScope& sc = design_.scopes[ctx.scope_id.Index()];
+  const int32_t scope_unit = sc.has_timescale ? sc.timescale.unit_exp : design_.timescale.unit_exp;
+  const double scale =
+      std::pow(10.0, static_cast<double>(scope_unit - design_.timescale.precision_exp));
+  auto register_net_strength = [&](size_t proc_start, const lang::DriveStrengthSpec& drive_str) {
+    if (drive_str.Empty()) {
+      return;
+    }
+    for (size_t pi = proc_start; pi < design_.processes.size(); ++pi) {
+      if (const auto& p = design_.processes[pi]; p.cont_net_target.has_value()) {
+        RegisterDriverStrengthDelay(p.cont_net_target->net, p.cont_net_target->driver,
+                                    SignalId::Invalid(), p.id, ctx.scope_id, "assign", drive_str,
+                                    ir::DelayTuple{}, scale);
+      }
+    }
+  };
+  auto struct_hint_of = [&](const lang::ElaboratedSignal& esig) -> const lang::ResolvedType* {
+    if (!esig.type.struct_fields.empty()) {
+      return &esig.type;
+    }
+    const auto tit = ctx.signal_types.find(esig.name);
+    return tit != ctx.signal_types.end() ? &tit->second : &esig.type;
+  };
+  auto make_sig_lval = [&](SignalId sid, const ir::SimSignal& s) -> ir::IrLvalue {
+    return ir::IrLvalue{.target = ir::SignalLval{.signal = sid, .slice = std::nullopt},
+                        .width = s.width,
+                        .is_signed = s.is_signed,
+                        .four_state = s.four_state,
+                        .is_real = s.is_real,
+                        .hvl_kind = s.hvl_kind,
+                        .class_id = s.class_id,
+                        .covergroup_id = s.covergroup_id,
+                        .enum_id = s.enum_id};
+  };
 
   // 1. Evaluate constant signal initializers (`logic clk = 0;`), lower net declaration
   //    assignments (`wire [7:0] y = a + b;`, IEEE 1800-2023 §10.3.1) into continuous assigns,
@@ -187,6 +221,8 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
     if (esig.init_expr == nullptr) {
       continue;
     }
+    const bool is_net_decl =
+        esig.type.net_kind != lang::NetKind::kNone || esig.type.is_user_nettype;
     // Dynamic arrays and queues have unpacked dimensions but use signal-backed handles.
     const auto sit = ctx.signals.find(esig.name);
     const auto hk = sit == ctx.signals.end() ? ir::HvlKind::kNone
@@ -199,8 +235,8 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
         continue;
       }
       const ScopedGenCtx gen_guard(active_gen_ctx_, esig.gen_ctx.get());
-      auto block =
-          LowerFixedArrayPattern(*aid, *pat, sidx, &var_init_fb, "", false, esig.init_expr->loc);
+      auto block = LowerFixedArrayPattern(*aid, *pat, sidx, is_net_decl ? nullptr : &var_init_fb,
+                                          "", false, esig.init_expr->loc);
       if (!block.has_value()) {
         if (!Recovering()) {
           return std::unexpected(std::move(block).error());
@@ -208,18 +244,65 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
         RecordLowerError(block.error());
         continue;
       }
+      const size_t proc_start = design_.processes.size();
       for (auto& stmt : block->stmts) {
-        var_init_blk.stmts.push_back(std::move(stmt));
+        if (is_net_decl) {
+          if (auto* as = std::get_if<ir::AssignIrStmt>(&stmt->node); as != nullptr) {
+            AddLvalContAssign(ctx.scope_id, std::move(as->lhs), std::move(as->rhs), stmt->loc);
+          }
+        } else {
+          var_init_blk.stmts.push_back(std::move(stmt));
+        }
+      }
+      if (is_net_decl) {
+        register_net_strength(proc_start, esig.type.drive_strength);
       }
       continue;
     }
     if (sit == ctx.signals.end()) {
+      const auto ait = ctx.inout_aliases.find(esig.name);
+      if (!is_net_decl || ait == ctx.inout_aliases.end()) {
+        continue;
+      }
+      const ScopedGenCtx gen_guard(active_gen_ctx_, esig.gen_ctx.get());
+      const lang::ResolvedType* struct_hint = struct_hint_of(esig);
+      const size_t proc_start = design_.processes.size();
+      for (const InoutSlice& sl : ait->second) {
+        auto rhs_full = LowerExpr(*esig.init_expr, sidx, nullptr, struct_hint, "");
+        if (!rhs_full.has_value()) {
+          if (!Recovering()) {
+            return std::unexpected(std::move(rhs_full).error());
+          }
+          RecordLowerError(rhs_full.error());
+          break;
+        }
+        ir::IrExprPtr piece = std::move(*rhs_full);
+        if (sl.child_lsb != 0u || ait->second.size() > 1u) {
+          piece = std::make_unique<ir::IrExpr>(
+              ir::IrExpr{.node = ir::SliceIrExpr{.base = std::move(piece),
+                                                 .lsb_expr = MakeConstU32(sl.child_lsb, esig.loc),
+                                                 .width = sl.width,
+                                                 .result_signed = false,
+                                                 .base_lsb = 0,
+                                                 .base_descending = true,
+                                                 .raw_zero_based = true},
+                         .loc = esig.loc});
+        }
+        design_.processes.push_back(ir::SimProcess{
+            .id = ProcessId(static_cast<uint32_t>(design_.processes.size())),
+            .scope = ctx.scope_id,
+            .kind = ir::SimProcessKind::kContinuousAssign,
+            .cont_rhs = std::move(piece),
+            .cont_net_target = AllocNetDriver(sl.phys_sig, sl.phys_lsb, sl.width, esig.loc),
+            .loc = esig.loc});
+      }
+      register_net_strength(proc_start, esig.type.drive_strength);
       continue;
     }
     const ScopedGenCtx gen_guard(active_gen_ctx_, esig.gen_ctx.get());
     const ir::SimSignal& sig_ref = design_.signals[sit->second.Index()];
-    if (esig.type.net_kind != lang::NetKind::kNone) {
-      auto rhs = LowerExpr(*esig.init_expr, sidx, nullptr, &esig.type, "");
+    if (is_net_decl || sig_ref.net_kind != NetKind::kVar) {
+      auto rhs = LowerExpr(*esig.init_expr, sidx, nullptr, struct_hint_of(esig), "");
       if (!rhs.has_value()) {
         if (!Recovering()) {
           return std::unexpected(std::move(rhs).error());
@@ -227,7 +310,10 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
         RecordLowerError(rhs.error());
         continue;
       }
+      SVPP_RETURN_IF_ERROR(CheckStreamAssignment(make_sig_lval(sit->second, sig_ref), **rhs));
+      const size_t proc_start = design_.processes.size();
       AddDirectContAssign(ctx.scope_id, sit->second, std::move(*rhs), esig.loc);
+      register_net_strength(proc_start, esig.type.drive_strength);
     } else if (sig_ref.hvl_kind == ir::HvlKind::kNone &&
                EvalStaticLogic(*esig.init_expr, sidx).has_value()) {
       const auto cv = EvalStaticLogic(*esig.init_expr, sidx);
@@ -239,17 +325,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
     } else if (sig_ref.hvl_kind != ir::HvlKind::kNone ||
                !std::holds_alternative<lang::AssignPatternExpr>(esig.init_expr->node) ||
                !esig.type.struct_fields.empty()) {
-      ir::IrLvalue lhs{
-          .target = ir::SignalLval{.signal = sit->second, .slice = std::nullopt},
-          .width = sig_ref.width,
-          .is_signed = sig_ref.is_signed,
-          .four_state = sig_ref.four_state,
-          .is_real = sig_ref.is_real,
-          .hvl_kind = sig_ref.hvl_kind,
-          .class_id = sig_ref.class_id,
-          .covergroup_id = sig_ref.covergroup_id,
-          .enum_id = sig_ref.enum_id,
-      };
+      ir::IrLvalue lhs = make_sig_lval(sit->second, sig_ref);
       Result<ir::IrExprPtr> rhs =
           std::unexpected(Error::Make(ErrorCode::kInternal, "unreachable", esig.loc));
       if (const auto* ne = std::get_if<lang::NewExpr>(&esig.init_expr->node); ne != nullptr) {

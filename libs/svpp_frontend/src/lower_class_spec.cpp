@@ -375,6 +375,9 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
       pdecl = &base_cls->params[ai];
     }
     if (arg.is_type && arg.type_val != nullptr) {
+      if (!arg.type_val->class_param_args.empty()) {
+        InstantiateNestedClassSpec(arg.type_val->type_name, arg.type_val->class_param_args);
+      }
       sa.is_type = true;
       sa.type_val = ResolveAstTypeQuick(*arg.type_val, std::nullopt);
       if (pdecl != nullptr) {
@@ -384,33 +387,39 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
         }
       }
     } else if (arg.expr_val != nullptr) {
-      if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&arg.expr_val->node);
-          sl != nullptr) {
-        sa.is_string = true;
-        sa.string_val = sl->value;
-      } else if (const auto* id = std::get_if<lang::IdentExpr>(&arg.expr_val->node);
-                 id != nullptr) {
+      if (const auto* id = std::get_if<lang::IdentExpr>(&arg.expr_val->node); id != nullptr) {
         bool handled = false;
-        if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
-          const ClassParamEnv& cpenv = class_param_envs_[current_class_.Index()];
-          if (const auto sit = cpenv.str_params.find(id->name); sit != cpenv.str_params.end()) {
-            sa.is_string = true;
-            sa.string_val = sit->second;
-            handled = true;
-          } else if (const auto vit = cpenv.val_params.find(id->name);
-                     vit != cpenv.val_params.end()) {
-            sa.value_val = vit->second;
-            handled = true;
-          } else if (const auto tit = cpenv.type_params.find(id->name);
-                     tit != cpenv.type_params.end()) {
-            sa.is_type = true;
-            sa.type_val = tit->second;
-            handled = true;
-          } else if (const auto tdit = cpenv.typedefs.find(id->name);
-                     tdit != cpenv.typedefs.end()) {
-            sa.is_type = true;
-            sa.type_val = tdit->second;
-            handled = true;
+        if (id->package_scope.empty() && id->scope_chain.empty()) {
+          ClassId walk = current_class_;
+          for (uint32_t d = 0u;
+               d < 32u && walk.IsValid() && walk.Index() < class_param_envs_.size(); ++d) {
+            const ClassParamEnv& cpenv = class_param_envs_[walk.Index()];
+            if (const auto sit = cpenv.str_params.find(id->name); sit != cpenv.str_params.end()) {
+              sa.is_string = true;
+              sa.string_val = sit->second;
+              handled = true;
+              break;
+            }
+            if (const auto vit = cpenv.val_params.find(id->name); vit != cpenv.val_params.end()) {
+              sa.value_val = vit->second;
+              handled = true;
+              break;
+            }
+            if (const auto tit = cpenv.type_params.find(id->name); tit != cpenv.type_params.end()) {
+              sa.is_type = true;
+              sa.type_val = tit->second;
+              handled = true;
+              break;
+            }
+            if (const auto tdit = cpenv.typedefs.find(id->name); tdit != cpenv.typedefs.end()) {
+              sa.is_type = true;
+              sa.type_val = tdit->second;
+              handled = true;
+              break;
+            }
+            walk = (walk.Index() < design_.classes.size())
+                       ? design_.classes[walk.Index()].base_class
+                       : ClassId::Invalid();
           }
           if (pdecl != nullptr) {
             lang::DataType ndt;
@@ -427,7 +436,11 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
           const bool looks_type = (pdecl != nullptr && pdecl->is_type_param) ||
                                   design_.class_by_name.contains(id->name);
           if (!looks_type) {
-            if (auto iv = EvalStaticI64(*arg.expr_val, scopes_.size()); iv.has_value()) {
+            if (auto sv = EvalStaticString(*arg.expr_val, scopes_.size()); sv.has_value()) {
+              sa.is_string = true;
+              sa.string_val = std::move(*sv);
+              handled = true;
+            } else if (auto iv = EvalStaticI64(*arg.expr_val, scopes_.size()); iv.has_value()) {
               sa.value_val = Logic4::FromI64(32, *iv, true);
               handled = true;
             } else if (pdecl != nullptr && !pdecl->is_type_param &&
@@ -451,6 +464,9 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
             }
           }
         }
+      } else if (auto sv = EvalStaticString(*arg.expr_val, scopes_.size()); sv.has_value()) {
+        sa.is_string = true;
+        sa.string_val = std::move(*sv);
       } else if (auto iv = EvalStaticI64(*arg.expr_val, scopes_.size()); iv.has_value()) {
         sa.value_val = Logic4::FromI64(32, *iv, true);
       } else if (pdecl != nullptr && !pdecl->is_type_param) {
@@ -561,53 +577,21 @@ ResolvedBaseTypedef Lowerer::ResolveTypedefChainForBase(ClassId cid, std::string
 
     const lang::TypedefDecl* found_td = nullptr;
     std::string td_pkg;
-    auto probe_pkg_ast = [&](auto& self, const std::string& pname, uint32_t depth, bool allow_unexp,
-                             std::unordered_set<std::string>& visited) -> bool {
-      if (pname.empty() || depth > 8u || !visited.insert(pname).second) {
-        return false;
-      }
-      if (const auto pit = pkg_typedef_asts_by_pkg_.find(pname);
-          pit != pkg_typedef_asts_by_pkg_.end()) {
-        if (const auto tdit = pit->second.find(bare);
-            tdit != pit->second.end() && tdit->second != nullptr) {
-          found_td = tdit->second;
-          td_pkg = (pname == "$unit") ? std::string{} : pname;
-          return true;
-        }
-      }
-      const auto pdit = elab_.packages.find(pname);
-      if (pdit == elab_.packages.end() || pdit->second == nullptr) {
-        return false;
-      }
-      const auto& items = pdit->second->items;
-      bool follow_imports = allow_unexp;
-      for (const lang::ModuleItem& item : items) {
-        if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
-            exp != nullptr && exp->package_name == "*" &&
-            (exp->symbol_name == "*" || exp->symbol_name == bare)) {
-          follow_imports = true;
-        }
-      }
-      for (const lang::ModuleItem& item : items) {
-        if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-            follow_imports && imp != nullptr &&
-            (imp->symbol_name == "*" || imp->symbol_name == bare)) {
-          if (self(self, imp->package_name, depth + 1u, false, visited)) {
-            return true;
-          }
-        } else if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
-                   exp != nullptr && exp->package_name != "*" &&
-                   (exp->symbol_name == "*" || exp->symbol_name == bare)) {
-          if (self(self, exp->package_name, depth + 1u, false, visited)) {
-            return true;
-          }
-        }
-      }
-      return false;
-    };
     auto search_pkg_ast = [&](const std::string& pname, bool allow_unexp) {
       std::unordered_set<std::string> visited;
-      return probe_pkg_ast(probe_pkg_ast, pname, 0u, allow_unexp, visited);
+      return VisitPackageGraph(elab_, pname, bare, visited, 0u, allow_unexp,
+                               [&](const std::string& p) {
+                                 if (const auto pit = pkg_typedef_asts_by_pkg_.find(p);
+                                     pit != pkg_typedef_asts_by_pkg_.end()) {
+                                   if (const auto tdit = pit->second.find(bare);
+                                       tdit != pit->second.end() && tdit->second != nullptr) {
+                                     found_td = tdit->second;
+                                     td_pkg = (p == "$unit") ? std::string{} : p;
+                                     return true;
+                                   }
+                                 }
+                                 return false;
+                               });
     };
 
     if (!explicit_pkg.empty()) {

@@ -14,11 +14,6 @@
 namespace svpp::frontend::detail {
 
 const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexcept;
-bool TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
-                       LocalFrameBuilder& fb, const void* ctx,
-                       Result<Logic4> (*eval_logic)(const void*, const lang::Expr&),
-                       Result<double> (*eval_real)(const void*, const lang::Expr&),
-                       Logic4 (*pack_str)(std::string_view, uint32_t, bool));
 
 Status Lowerer::RegisterAllSubprogramSignatures() {
   // Index out-of-block `ClassName::method` definitions across `$unit`, packages, and modules.
@@ -571,19 +566,18 @@ Status Lowerer::LowerAllSubprogramBodies() {
       Logic4 arg_init = DefaultInitForType(art);
       std::string arg_init_str;
       if (arg.default_value != nullptr) {
-        if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&arg.default_value->node);
-            sl != nullptr) {
-          if (art.kind == lang::BaseTypeKind::kString) {
-            arg_init_str = sl->value;
-          } else {
-            // IEEE 1800-2023 §5.9 / §13.5.3: Integral default argument initialized from a string
-            // literal (e.g., `byte separator = "."`) packs MSB-first ASCII bytes into `arg_init`.
-            arg_init = PackStringLiteralToLogic4(sl->value, art.width, art.is_signed);
+        if (art.kind == lang::BaseTypeKind::kString) {
+          if (auto sv = EvalStaticString(*arg.default_value, eval_sidx, &fb); sv.has_value()) {
+            arg_init_str = std::move(*sv);
           }
+        } else if (auto sv = EvalStaticString(*arg.default_value, eval_sidx, &fb); sv.has_value()) {
+          // IEEE 1800-2023 §5.9 / §13.5.3: Integral default argument initialized from a string
+          // literal/constant (e.g., `byte separator = "."`) packs MSB-first ASCII bytes.
+          arg_init = PackStringLiteralToLogic4(*sv, art.width, art.is_signed);
         } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&arg.default_value->node);
                    rl != nullptr) {
           arg_init = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
-        } else if (auto cv = EvalStaticLogic(*arg.default_value, eval_sidx); cv.has_value()) {
+        } else if (auto cv = EvalStaticLogic(*arg.default_value, eval_sidx, &fb); cv.has_value()) {
           arg_init = cv->Resize(art.width, art.is_signed);
         }
       }
@@ -636,27 +630,10 @@ Status Lowerer::LowerAllSubprogramBodies() {
     // Local variable declarations (distinguishing `localparam`, `static`, and automatic vars).
     // IEEE 1800-2023 §6.21 & §8.6: Class methods always have automatic local lifetime by default.
     const bool method_is_automatic = sub.is_automatic || ps.owner_class.IsValid();
-    struct LocalParamEvalCtx {
-      const Lowerer* self;
-      size_t eval_sidx;
-      const LocalFrameBuilder* fb;
-    };
-    const LocalParamEvalCtx lp_ctx{this, eval_sidx, &fb};
     for (const lang::VarDecl& lv : sub.local_vars) {
       if (lv.is_localparam && lv.init != nullptr) {
         const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, ps.scope_idx);
-        const bool bound = TryBindLocalParam(
-            lv, lrt, fb, &lp_ctx,
-            +[](const void* p, const lang::Expr& ex) {
-              const auto* c = static_cast<const LocalParamEvalCtx*>(p);
-              return c->self->EvalStaticLogic(ex, c->eval_sidx, c->fb);
-            },
-            +[](const void* p, const lang::Expr& ex) {
-              const auto* c = static_cast<const LocalParamEvalCtx*>(p);
-              return c->self->EvalStaticReal(ex, c->eval_sidx, c->fb);
-            },
-            &Lowerer::PackStringLiteralToLogic4);
-        if (bound) {
+        if (TryBindLocalParam(lv, lrt, fb, eval_sidx)) {
           for (const lang::TypedefDecl& td : sub.local_typedefs) {
             if (!td.name.empty()) {
               block_typedefs_.insert_or_assign(td.name, resolve_local_td(td));

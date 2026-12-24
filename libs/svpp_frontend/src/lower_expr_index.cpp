@@ -229,6 +229,20 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
             .loc = expr.loc,
         });
       }
+      if (const auto lsp = fb->local_str_params.find(aid->name);
+          lsp != fb->local_str_params.end()) {
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+        return std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
+                                           .local_slot = std::nullopt,
+                                           .handle_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                               .node = ir::StringConstExpr{.value = lsp->second},
+                                               .loc = node.base->loc}),
+                                           .kind = ir::HvlKind::kString,
+                                           .key_expr = std::move(ke)},
+            .loc = expr.loc,
+        });
+      }
     }
     if (aid->package_scope.empty() && aid->scope_chain.empty()) {
       if (const auto lsid = LookupLocalImportHvlSignal(aid->name, fb); lsid.has_value()) {
@@ -318,6 +332,19 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
             .loc = expr.loc,
         });
       }
+    }
+    if (auto sv = EvalStaticString(*node.base, sidx.value_or(scopes_.size()), fb); sv.has_value()) {
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::HvlIndexReadIrExpr{.handle_sig = SignalId::Invalid(),
+                                         .local_slot = std::nullopt,
+                                         .handle_expr = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                             .node = ir::StringConstExpr{.value = std::move(*sv)},
+                                             .loc = node.base->loc}),
+                                         .kind = ir::HvlKind::kString,
+                                         .key_expr = std::move(ke)},
+          .loc = expr.loc,
+      });
     }
   }
   // Collect chained indices (`lane_hold[io][d][l][n]`, `grid[r][c]`, `sib_inst.arr[x][y]`).

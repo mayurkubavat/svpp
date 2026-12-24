@@ -315,6 +315,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             if (node.op == ir::IrBinaryOp::kNeq || node.op == ir::IrBinaryOp::kCaseNeq) {
               return EvalVal{.is_string = false, .logic = Bool1(l.str != r.str)};
             }
+            if (node.op == ir::IrBinaryOp::kLt) {
+              return EvalVal{.is_string = false, .logic = Bool1(l.str < r.str)};
+            }
+            if (node.op == ir::IrBinaryOp::kLe) {
+              return EvalVal{.is_string = false, .logic = Bool1(l.str <= r.str)};
+            }
+            if (node.op == ir::IrBinaryOp::kGt) {
+              return EvalVal{.is_string = false, .logic = Bool1(l.str > r.str)};
+            }
+            if (node.op == ir::IrBinaryOp::kGe) {
+              return EvalVal{.is_string = false, .logic = Bool1(l.str >= r.str)};
+            }
           }
           if (node.op == ir::IrBinaryOp::kEq || node.op == ir::IrBinaryOp::kNeq ||
               node.op == ir::IrBinaryOp::kCaseEq || node.op == ir::IrBinaryOp::kCaseNeq) {

@@ -275,6 +275,12 @@ class Lowerer {
       const lang::Expr& cap_expr, const std::string& hint_name, std::optional<size_t> sidx,
       LocalFrameBuilder* fb, const std::string& pkg_ctx,
       std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc);
+  std::optional<Result<ir::ConstraintExprPtr>> TryInlinePureConstraintCall(
+      const lang::CallExpr& call, const ir::SimClassDef* target_cls,
+      const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
+      std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
+      const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
+      std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc);
   Result<ir::ConstraintItem> LowerConstraintItem(
       const lang::AstConstraintItem& item, const ir::SimClassDef* target_cls,
       const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
@@ -297,6 +303,8 @@ class Lowerer {
   void DiscoverInstanceClassSpecs();
   void InstantiateNestedClassSpec(std::string_view base_name,
                                   const std::vector<lang::ClassParamArg>& ast_args);
+  void ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& cls,
+                                    std::optional<size_t> owner_sidx);
   void SynthesizeDefaultConstructors();
   Status EmitOwnClassFieldInits(ClassId cid, std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                 const std::string& pkg_ctx, std::vector<ir::IrStmtPtr>& out_stmts);
@@ -388,7 +396,8 @@ class Lowerer {
                                                        std::optional<size_t> sidx) const;
   std::optional<uint32_t> TryResolveScopedClassMethod(const lang::IdentExpr& id,
                                                       std::optional<size_t> sidx) const;
-  [[nodiscard]] std::optional<AssocKeyInfo> TryResolveAssocKeyDim(const lang::RangeDim& ud);
+  [[nodiscard]] std::optional<AssocKeyInfo> TryResolveAssocKeyDim(
+      const lang::RangeDim& ud, std::optional<size_t> sidx = std::nullopt);
   [[nodiscard]] std::optional<AssocKeyInfo> TryResolveAssocArrayExpr(
       const lang::Expr& expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
       const std::string& pkg_ctx) const;
@@ -789,6 +798,14 @@ class Lowerer {
                                  const LocalFrameBuilder* fb = nullptr) const;
   Result<double> EvalStaticReal(const lang::Expr& e, size_t sidx,
                                 const LocalFrameBuilder* fb = nullptr) const;
+  Result<std::string> EvalStaticString(const lang::Expr& e, size_t sidx,
+                                       const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] std::optional<Result<Logic4>> EvalStaticStringCmpOrLen(
+      const lang::Expr& e, size_t sidx, const LocalFrameBuilder* fb = nullptr) const;
+  bool TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
+                         LocalFrameBuilder& fb, size_t eval_sidx) const;
+  [[nodiscard]] std::optional<Result<ir::IrLvalue>> TryLowerNestedHvlIndexLval(
+      const lang::IndexExpr& ix, std::optional<size_t> sidx, LocalFrameBuilder* fb, SourceLoc loc);
   [[nodiscard]] ir::IrExprPtr LowerClassConstArrayToCollection(const ClassConstArrayParam& arr,
                                                                SourceLoc loc) const;
   Result<Logic4> EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,

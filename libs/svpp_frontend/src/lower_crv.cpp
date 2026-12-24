@@ -498,115 +498,118 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
     return (cid.IsValid() && cid.Index() < design_.classes.size()) ? &design_.classes[cid.Index()]
                                                                    : nullptr;
   };
-  auto by_name = [&](std::string_view tname) -> const ir::SimClassDef* {
-    if (tname.empty()) {
+  auto lookup_plain = [&](std::string_view n) -> const ir::SimClassDef* {
+    if (n.empty())
       return nullptr;
-    }
-    if (const auto cid = LookupClassByName(tname, sidx); cid.has_value()) {
+    if (const auto cid = LookupClassByName(n, sidx))
       return by_id(*cid);
-    }
-    if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
-      const auto& penv = class_param_envs_[current_class_.Index()];
-      if (const auto it = penv.type_params.find(std::string(tname)); it != penv.type_params.end()) {
-        if (const auto cid = LookupClassByName(it->second.type_name, sidx); cid.has_value()) {
-          return by_id(*cid);
-        }
-      }
-      if (const auto it = penv.typedefs.find(std::string(tname)); it != penv.typedefs.end()) {
-        if (const auto cid = LookupClassByName(it->second.type_name, sidx); cid.has_value()) {
-          return by_id(*cid);
-        }
-      }
+    const size_t sep = n.rfind("::");
+    return (sep != std::string_view::npos && LookupClassByName(n.substr(sep + 2u), sidx))
+               ? by_id(*LookupClassByName(n.substr(sep + 2u), sidx))
+               : nullptr;
+  };
+  auto lookup_cls_env = [&](ClassId st, const std::string& k) -> const ir::SimClassDef* {
+    for (uint32_t g = 0u; g < 32u && st.IsValid() && st.Index() < design_.classes.size();
+         ++g, st = design_.classes[st.Index()].base_class) {
+      if (st.Index() >= class_param_envs_.size())
+        continue;
+      const auto& pe = class_param_envs_[st.Index()];
+      for (const auto* m : {&pe.type_params, &pe.typedefs})
+        if (const auto it = m->find(k); it != m->end())
+          if (const auto* r = lookup_plain(it->second.type_name))
+            return r;
     }
     return nullptr;
   };
-  auto class_member = [&](const ir::SimClassDef* cls,
-                          const std::string& name) -> const ir::SimClassDef* {
-    if (cls == nullptr) {
+  auto lookup_pkg_td = [&](const std::string& p, const std::string& k) -> const ir::SimClassDef* {
+    const auto pit = elab_.package_typedefs.find(p);
+    if (pit == elab_.package_typedefs.end())
       return nullptr;
-    }
-    if (const auto fit = cls->field_index.find(name); fit != cls->field_index.end()) {
-      if (const auto* r = by_id(cls->fields[fit->second].class_id); r != nullptr) {
+    const auto tit = pit->second.find(k);
+    return (tit != pit->second.end()) ? lookup_plain(tit->second.type_name) : nullptr;
+  };
+  auto by_name = [&](std::string_view tn) -> const ir::SimClassDef* {
+    if (const auto* r = lookup_plain(tn))
+      return r;
+    if (tn.empty())
+      return nullptr;
+    const std::string k(tn);
+    if (const size_t sep = tn.rfind("::"); sep != std::string_view::npos)
+      if (const auto* r = lookup_pkg_td(std::string(tn.substr(0, sep)), k.substr(sep + 2u)))
         return r;
-      }
-      if (cls->id.Index() < class_field_types_.size()) {
-        if (const auto tit = class_field_types_[cls->id.Index()].find(name);
-            tit != class_field_types_[cls->id.Index()].end()) {
-          if (const auto* r = by_name(tit->second.type_name); r != nullptr) {
+    if (const auto* r = lookup_cls_env(current_class_, k))
+      return r;
+    if (const auto bit = block_typedefs_.find(k); bit != block_typedefs_.end())
+      if (const auto* r = lookup_plain(bit->second.type_name))
+        return r;
+    if (!current_pkg_ctx_.empty())
+      if (const auto* r = lookup_pkg_td(current_pkg_ctx_, k))
+        return r;
+    const ir::SimClassDef* imp_r = nullptr;
+    if (ForEachLocalImportPkg(
+            tn, [&](const std::string& p) { return (imp_r = lookup_pkg_td(p, k)) != nullptr; }, fb))
+      return imp_r;
+    const auto ait = all_package_typedefs_.find(k);
+    return (ait != all_package_typedefs_.end()) ? lookup_plain(ait->second->type_name) : nullptr;
+  };
+  auto class_member = [&](const ir::SimClassDef* cls,
+                          const std::string& nm) -> const ir::SimClassDef* {
+    if (!cls)
+      return nullptr;
+    if (const auto fit = cls->field_index.find(nm); fit != cls->field_index.end()) {
+      if (const auto* r = by_id(cls->fields[fit->second].class_id))
+        return r;
+      if (cls->id.Index() < class_field_types_.size())
+        if (const auto tit = class_field_types_[cls->id.Index()].find(nm);
+            tit != class_field_types_[cls->id.Index()].end())
+          if (const auto* r = by_name(tit->second.type_name))
             return r;
-          }
-        }
-      }
     }
-    ClassId walk = cls->id;
-    for (uint32_t g = 0u; g < 32u && walk.IsValid() && walk.Index() < design_.classes.size(); ++g) {
-      const ir::SimClassDef& cdef = design_.classes[walk.Index()];
-      if (const auto sfit = cdef.static_fields.find(name); sfit != cdef.static_fields.end()) {
-        return by_id(design_.signals[sfit->second.Index()].class_id);
-      }
-      walk = cdef.base_class;
-    }
+    for (ClassId w = cls->id; w.IsValid() && w.Index() < design_.classes.size();
+         w = design_.classes[w.Index()].base_class)
+      if (const auto sf = design_.classes[w.Index()].static_fields.find(nm);
+          sf != design_.classes[w.Index()].static_fields.end())
+        return by_id(design_.signals[sf->second.Index()].class_id);
     return nullptr;
   };
   if (const auto* id = std::get_if<lang::IdentExpr>(&e.node); id != nullptr) {
     if (fb != nullptr) {
-      if (const auto it = fb->slot_by_name.find(id->name); it != fb->slot_by_name.end()) {
-        if (const auto* r = by_id((*fb->slots)[it->second].class_id); r != nullptr) {
+      if (const auto it = fb->slot_by_name.find(id->name); it != fb->slot_by_name.end())
+        if (const auto* r = by_id((*fb->slots)[it->second].class_id))
           return r;
-        }
-      }
-      if (const auto sit = fb->static_signals.find(id->name); sit != fb->static_signals.end()) {
-        if (const auto* r = by_id(design_.signals[sit->second.Index()].class_id); r != nullptr) {
+      if (const auto sit = fb->static_signals.find(id->name); sit != fb->static_signals.end())
+        if (const auto* r = by_id(design_.signals[sit->second.Index()].class_id))
           return r;
-        }
-      }
-      if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
-        if (const auto* r = by_name(tit->second.type_name); r != nullptr) {
+      if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end())
+        if (const auto* r = by_name(tit->second.type_name))
           return r;
-        }
-      }
-      if (const auto stit = fb->static_types.find(id->name); stit != fb->static_types.end()) {
-        if (const auto* r = by_name(stit->second.type_name); r != nullptr) {
+      if (const auto stit = fb->static_types.find(id->name); stit != fb->static_types.end())
+        if (const auto* r = by_name(stit->second.type_name))
           return r;
-        }
-      }
     }
-    if (current_class_.IsValid()) {
-      if (const auto* r = class_member(&design_.classes[current_class_.Index()], id->name);
-          r != nullptr) {
+    if (current_class_.IsValid())
+      if (const auto* r = class_member(&design_.classes[current_class_.Index()], id->name))
         return r;
-      }
-    }
     if (sidx.has_value()) {
       const ScopeContext& sc = scopes_[*sidx];
-      if (const auto it = sc.signals.find(id->name); it != sc.signals.end()) {
-        if (const auto* r = by_id(design_.signals[it->second.Index()].class_id); r != nullptr) {
+      if (const auto it = sc.signals.find(id->name); it != sc.signals.end())
+        if (const auto* r = by_id(design_.signals[it->second.Index()].class_id))
           return r;
-        }
-      }
-      if (const auto tit = sc.signal_types.find(id->name); tit != sc.signal_types.end()) {
-        if (const auto* r = by_name(tit->second.type_name); r != nullptr) {
+      if (const auto tit = sc.signal_types.find(id->name); tit != sc.signal_types.end())
+        if (const auto* r = by_name(tit->second.type_name))
           return r;
-        }
-      }
-      if (const auto atit = sc.array_elem_types.find(id->name); atit != sc.array_elem_types.end()) {
-        if (const auto* r = by_name(atit->second.type_name); r != nullptr) {
+      if (const auto atit = sc.array_elem_types.find(id->name); atit != sc.array_elem_types.end())
+        if (const auto* r = by_name(atit->second.type_name))
           return r;
-        }
-      }
     }
     for (const std::string& pname :
          {std::string(id->package_scope), current_pkg_ctx_, std::string("$unit")}) {
-      if (pname.empty()) {
+      if (pname.empty())
         continue;
-      }
-      if (const auto pit = pkg_signals_.find(pname); pit != pkg_signals_.end()) {
-        if (const auto sit = pit->second.find(id->name); sit != pit->second.end()) {
-          if (const auto* r = by_id(design_.signals[sit->second.Index()].class_id); r != nullptr) {
+      if (const auto pit = pkg_signals_.find(pname); pit != pkg_signals_.end())
+        if (const auto sit = pit->second.find(id->name); sit != pit->second.end())
+          if (const auto* r = by_id(design_.signals[sit->second.Index()].class_id))
             return r;
-          }
-        }
-      }
     }
     return nullptr;
   }
@@ -631,7 +634,16 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
       }
       for (const PendingSubprogram& ps : pending_subprograms_) {
         if (ps.id == sub_id && ps.decl != nullptr) {
-          return by_name(ps.decl->return_type.type_name);
+          const auto& rt = ps.decl->return_type;
+          if (const auto* r = lookup_cls_env(ps.owner_class, rt.type_name))
+            return r;
+          if (!rt.package_name.empty())
+            if (const auto* r = lookup_pkg_td(rt.package_name, rt.type_name))
+              return r;
+          if (!ps.pkg_name.empty())
+            if (const auto* r = lookup_pkg_td(ps.pkg_name, rt.type_name))
+              return r;
+          return by_name(rt.type_name);
         }
       }
       return nullptr;

@@ -365,27 +365,14 @@ void EraseLocalNameConflicts(LocalFrameBuilder& fb, const std::string& name) {
 
 }  // namespace
 
-bool TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
-                       LocalFrameBuilder& fb, const void* ctx,
-                       Result<Logic4> (*eval_logic)(const void*, const lang::Expr&),
-                       Result<double> (*eval_real)(const void*, const lang::Expr&),
-                       Logic4 (*pack_str)(std::string_view, uint32_t, bool));
-
-bool TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
-                       LocalFrameBuilder& fb, const void* ctx,
-                       Result<Logic4> (*eval_logic)(const void*, const lang::Expr&),
-                       Result<double> (*eval_real)(const void*, const lang::Expr&),
-                       Logic4 (*pack_str)(std::string_view, uint32_t, bool)) {
+bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
+                                LocalFrameBuilder& fb, size_t eval_sidx) const {
   if (!lv.is_localparam || lv.init == nullptr) {
     return false;
   }
   auto eval_i64 = [&](const lang::Expr& ex) -> std::optional<int64_t> {
-    auto r = eval_logic(ctx, ex);
-    if (!r.has_value()) {
-      return std::nullopt;
-    }
-    const auto u = r->Resize(64, r->IsSigned()).ToU64();
-    return u.has_value() ? std::optional<int64_t>{static_cast<int64_t>(*u)} : std::nullopt;
+    auto r = EvalStaticI64(ex, eval_sidx, &fb);
+    return r.has_value() ? std::optional<int64_t>{*r} : std::nullopt;
   };
 
   // Case 1: Unpacked array localparam (`localparam T arr [L:R] = '{...};`).
@@ -429,22 +416,22 @@ bool TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
     const bool is_real = (lrt.kind == lang::BaseTypeKind::kReal);
     const uint32_t elem_w = (lrt.width > 0u) ? lrt.width : 32u;
     auto eval_elem = [&](const lang::Expr& ex) -> std::optional<lang::ConstValue> {
-      if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&ex.node); sl != nullptr) {
-        if (is_str) {
-          return lang::ConstValue(sl->value);
-        }
-        return is_real
-                   ? std::nullopt
-                   : std::optional<lang::ConstValue>(pack_str(sl->value, elem_w, lrt.is_signed));
-      }
       if (is_str) {
+        if (auto sv = EvalStaticString(ex, eval_sidx, &fb); sv.has_value()) {
+          return lang::ConstValue(std::move(*sv));
+        }
         return std::nullopt;
       }
+      if (auto sv = EvalStaticString(ex, eval_sidx, &fb); sv.has_value()) {
+        return is_real ? std::nullopt
+                       : std::optional<lang::ConstValue>(
+                             PackStringLiteralToLogic4(*sv, elem_w, lrt.is_signed));
+      }
       if (is_real) {
-        auto rv = eval_real(ctx, ex);
+        auto rv = EvalStaticReal(ex, eval_sidx, &fb);
         return rv.has_value() ? std::optional<lang::ConstValue>(*rv) : std::nullopt;
       }
-      if (auto cv = eval_logic(ctx, ex); cv.has_value()) {
+      if (auto cv = EvalStaticLogic(ex, eval_sidx, &fb); cv.has_value()) {
         Logic4 elem = cv->Resize(elem_w, cv->IsSigned());
         if (elem.IsSigned() != lrt.is_signed) {
           elem = elem.Resize(elem_w, lrt.is_signed);
@@ -565,7 +552,7 @@ bool TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
 
   // Case 2: Scalar real localparam.
   if (lrt.kind == lang::BaseTypeKind::kReal) {
-    if (auto rv = eval_real(ctx, *lv.init); rv.has_value()) {
+    if (auto rv = EvalStaticReal(*lv.init, eval_sidx, &fb); rv.has_value()) {
       EraseLocalNameConflicts(fb, lv.name);
       fb.local_real_params.insert_or_assign(lv.name, *rv);
       return true;
@@ -573,8 +560,16 @@ bool TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
     return false;
   }
 
-  // Case 3: String literal initializer (or string localparam referencing another string param).
-  if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&lv.init->node); sl != nullptr) {
+  // Case 3: String localparam or constant string expression initializer.
+  if (lrt.kind == lang::BaseTypeKind::kString) {
+    if (auto sv = EvalStaticString(*lv.init, eval_sidx, &fb); sv.has_value()) {
+      EraseLocalNameConflicts(fb, lv.name);
+      fb.local_str_params.insert_or_assign(lv.name, std::move(*sv));
+      return true;
+    }
+    return false;
+  }
+  if (auto sv = EvalStaticString(*lv.init, eval_sidx, &fb); sv.has_value()) {
     const bool is_explicit_integral =
         lv.type.kind == lang::BaseTypeKind::kByte || lv.type.kind == lang::BaseTypeKind::kBit ||
         lv.type.kind == lang::BaseTypeKind::kInt || lv.type.kind == lang::BaseTypeKind::kInteger ||
@@ -586,30 +581,19 @@ bool TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
          lrt.width > 0u);
     EraseLocalNameConflicts(fb, lv.name);
     if (is_explicit_integral) {
-      fb.local_val_params.insert_or_assign(lv.name, pack_str(sl->value, lrt.width, lrt.is_signed));
+      fb.local_val_params.insert_or_assign(
+          lv.name, PackStringLiteralToLogic4(*sv, lrt.width, lrt.is_signed));
     } else {
-      fb.local_str_params.insert_or_assign(lv.name, sl->value);
+      fb.local_str_params.insert_or_assign(lv.name, std::move(*sv));
     }
     return true;
-  }
-  if (lrt.kind == lang::BaseTypeKind::kString) {
-    if (const auto* id = std::get_if<lang::IdentExpr>(&lv.init->node);
-        id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
-      if (const auto sit = fb.local_str_params.find(id->name); sit != fb.local_str_params.end()) {
-        std::string s = sit->second;
-        EraseLocalNameConflicts(fb, lv.name);
-        fb.local_str_params.insert_or_assign(lv.name, std::move(s));
-        return true;
-      }
-    }
-    return false;
   }
 
   // Case 4: Scalar integral / untyped localparam.
   const bool is_untyped =
       (lv.type.kind == lang::BaseTypeKind::kLogic && lv.type.packed_dims.empty() &&
        !lv.type.is_signed && lv.type.type_name.empty());
-  if (auto cv = eval_logic(ctx, *lv.init); cv.has_value()) {
+  if (auto cv = EvalStaticLogic(*lv.init, eval_sidx, &fb); cv.has_value()) {
     Logic4 coerced = *cv;
     if (!is_untyped && lrt.width > 0u && lrt.kind != lang::BaseTypeKind::kString &&
         lrt.kind != lang::BaseTypeKind::kReal && lrt.kind != lang::BaseTypeKind::kNamed &&
@@ -629,7 +613,7 @@ bool TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
     return true;
   }
   if (is_untyped) {
-    if (auto rv = eval_real(ctx, *lv.init); rv.has_value()) {
+    if (auto rv = EvalStaticReal(*lv.init, eval_sidx, &fb); rv.has_value()) {
       EraseLocalNameConflicts(fb, lv.name);
       fb.local_real_params.insert_or_assign(lv.name, *rv);
       return true;
