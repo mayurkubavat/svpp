@@ -25,6 +25,11 @@ target_link_libraries(svpp_sim_test PRIVATE svpp::frontend svpp::sim GTest::gtes
 svpp_apply_test_cxx(svpp_sim_test)
 gtest_discover_tests(svpp_sim_test)
 
+add_executable(svpp_inside_runtime_test sim/svpp_inside_runtime_test.cpp)
+target_link_libraries(svpp_inside_runtime_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_inside_runtime_test)
+gtest_discover_tests(svpp_inside_runtime_test)
+
 add_executable(svpp_hvl_test sim/svpp_hvl_test.cpp)
 target_link_libraries(svpp_hvl_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
 svpp_apply_test_cxx(svpp_hvl_test)

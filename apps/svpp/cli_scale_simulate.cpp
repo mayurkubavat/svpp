@@ -299,7 +299,8 @@ int HandleSimulateSubcommand(int argc, char** argv) {
   }
   MergeSnapshotRuntimeDefaults(snap->runtime_defaults, in, cov_uvm_opts);
   SyncParsedInputsToCovUvm(in, cov_uvm_opts);
-  svpp::ir::SimDesign& design = snap->design;
+  svpp::ir::SimDesign design = std::move(snap->design);
+  *snap = {};
   const uint32_t crv_seed = in.seed.value_or(1u);
 
   ScopedSignalStopGuard sig_guard;

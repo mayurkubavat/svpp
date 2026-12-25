@@ -98,6 +98,7 @@ struct ResolvedArrayReceiver {
   bool elem_signed = true;
   bool elem_four_state = false;
   bool elem_is_string = false;
+  bool elem_is_real = false;
   bool index_is_string = false;
   ClassId elem_class_id = ClassId::Invalid();
   lang::ResolvedType elem_rt;
@@ -134,6 +135,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
           rec.elem_width = lm.hvl_elem_width;
           rec.elem_signed = lm.hvl_elem_signed;
           rec.elem_is_string = lm.hvl_elem_is_string;
+          rec.elem_is_real = lm.hvl_elem_is_real;
           rec.index_is_string = (lm.hvl_kind == ir::HvlKind::kAssocArray) && lm.hvl_key_is_string;
           rec.elem_class_id = lm.class_id;
           if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
@@ -164,6 +166,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
           rec.elem_width = s.hvl_elem_width;
           rec.elem_signed = s.hvl_elem_signed;
           rec.elem_is_string = s.hvl_elem_is_string;
+          rec.elem_is_real = s.hvl_elem_is_real;
           rec.index_is_string = (s.hvl_kind == ir::HvlKind::kAssocArray) && s.hvl_key_is_string;
           rec.elem_class_id = s.class_id;
           if (const auto stit = scopes_[*sidx].signal_types.find(id->name);
@@ -187,6 +190,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
           rec.elem_signed = fm.elem_signed;
           rec.elem_four_state = fm.four_state;
           rec.elem_is_string = fm.hvl_elem_is_string;
+          rec.elem_is_real = fm.hvl_elem_is_real;
           rec.index_is_string = (fm.hvl_kind == ir::HvlKind::kAssocArray) && fm.hvl_key_is_string;
           rec.elem_class_id = fm.class_id;
           if (cdef.id.Index() < class_field_types_.size()) {
@@ -206,6 +210,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
           rec.elem_width = s.hvl_elem_width;
           rec.elem_signed = s.hvl_elem_signed;
           rec.elem_is_string = s.hvl_elem_is_string;
+          rec.elem_is_real = s.hvl_elem_is_real;
           rec.index_is_string = (s.hvl_kind == ir::HvlKind::kAssocArray) && s.hvl_key_is_string;
           rec.elem_class_id = s.class_id;
         }
@@ -228,6 +233,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
             rec.elem_signed = fm.elem_signed;
             rec.elem_four_state = fm.four_state;
             rec.elem_is_string = fm.hvl_elem_is_string;
+            rec.elem_is_real = fm.hvl_elem_is_real;
             rec.index_is_string = (fm.hvl_kind == ir::HvlKind::kAssocArray) && fm.hvl_key_is_string;
             rec.elem_class_id = fm.class_id;
             if (cdef->id.Index() < class_field_types_.size()) {
@@ -295,6 +301,9 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
             : (rec.elem_class_id.IsValid() ? ir::HvlKind::kClassObject : ir::HvlKind::kNone);
     am.item_slot = fb->AddSlot(iter, item_rt, Logic4::Zero(rec.elem_width, rec.elem_signed),
                                item_hk, rec.elem_class_id);
+    if (rec.elem_is_real || item_rt.kind == lang::BaseTypeKind::kReal) {
+      (*fb->slots)[am.item_slot].is_real = true;
+    }
 
     lang::ResolvedType idx_rt;
     if (rec.index_is_string) {

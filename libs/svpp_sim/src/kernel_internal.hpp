@@ -955,9 +955,24 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     int32_t matched_item_idx = -1;
     const ir::IrStmt* chosen_body = nullptr;
   };
+  static Logic4 MatchInsideScalar(const EvalVal& lhs, const EvalVal& pat);
+  [[nodiscard]] bool IsUnpackedInsidePattern(const ir::SimDesign& design,
+                                             const ir::IrExpr& expr) const;
+  [[nodiscard]] std::optional<bool> TryMatchInsideUnpackedItem(
+      const ir::SimDesign& design, const StateBuffer& state, const EvalVal& lhs,
+      const ir::IrExpr& item_expr, const std::vector<Logic4>& locals, uint64_t now,
+      uint32_t rec_depth, bool& saw_unknown);
   EvalVal EvalInsideExpr(const ir::SimDesign& design, const StateBuffer& state,
                          const ir::InsideIrExpr& ie, const std::vector<Logic4>& locals,
                          uint64_t now, uint32_t rec_depth);
+  void ComputeCaseContextType(const ir::SimDesign& design, const ir::CaseIrStmt& stmt,
+                              const std::vector<Logic4>& locals, uint32_t& ctx_w,
+                              bool& all_signed) const;
+  bool EvalCaseInsidePatternMatch(const ir::SimDesign& design, const StateBuffer& state,
+                                  const EvalVal& sel_raw, const EvalVal& sel_cmp,
+                                  const ir::IrExpr& pat, const std::vector<Logic4>& locals,
+                                  uint64_t now, uint32_t rec_depth, uint32_t ctx_w,
+                                  bool all_signed);
   CaseSelectResult EvalCaseSelect(const ir::SimDesign& design, const StateBuffer& state,
                                   const ir::CaseIrStmt& stmt, const std::vector<Logic4>& locals,
                                   uint64_t now, uint32_t rec_depth);
@@ -1012,6 +1027,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                      const ir::HvlNewIrExpr& ne, const std::vector<Logic4>& locals, uint64_t now,
                      uint32_t rec_depth);
   ir::HvlKind InferReceiverHvlKind(const ir::SimDesign& design, const ir::IrExpr& recv) const;
+  ClassId InferReceiverClassId(const ir::SimDesign& design, const ir::IrExpr& recv,
+                               uint32_t depth = 0u) const;
   EvalVal EvalHvlStmtReceiver(const ir::SimDesign& design, const StateBuffer& state,
                               const ir::HvlMethodCallIrStmt& node,
                               const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth);

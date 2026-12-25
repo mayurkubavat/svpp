@@ -608,6 +608,7 @@ int main(int argc, char** argv) {
   }
 
   svpp::ir::SimDesign design = std::move(*comp.design);
+  comp = {};
   const uint32_t crv_seed = in.seed.value_or(1u);
 
   ScopedSignalStopGuard sig_guard;

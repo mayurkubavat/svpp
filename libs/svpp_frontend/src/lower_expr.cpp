@@ -178,6 +178,13 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                   .loc = expr.loc,
               });
             }
+            if (const auto sait = fb->static_arrays.find(node.name);
+                sait != fb->static_arrays.end()) {
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node = ir::ArrayReadExpr{.array = sait->second, .indices = {}},
+                  .loc = expr.loc,
+              });
+            }
           }
           if (auto le = TryLowerLocalImportIdent(node, sidx, fb, pkg_ctx, expr.loc)) {
             return le;

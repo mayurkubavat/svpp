@@ -589,6 +589,18 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
       }
       return arr_e;
     }
+    if (!idxs.empty()) {
+      std::vector<ir::IrExprPtr> ir_idxs;
+      ir_idxs.reserve(idxs.size());
+      for (const lang::Expr* ix : idxs) {
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ie, LowerExpr(*ix, sidx, fb, nullptr, pkg_ctx));
+        ir_idxs.push_back(std::move(ie));
+      }
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ArrayReadExpr{.array = *arr_id, .indices = std::move(ir_idxs)},
+          .loc = expr.loc,
+      });
+    }
   }
   if (auto p2d = TryLower2dPackedOrArrayParamRval(node, sidx, fb, pkg_ctx, expr.loc);
       p2d.has_value()) {

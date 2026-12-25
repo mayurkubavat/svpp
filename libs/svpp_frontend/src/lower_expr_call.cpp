@@ -491,25 +491,30 @@ Result<ir::IrExprPtr> Lowerer::LowerInsideExpr(const lang::InsideExpr& node,
   if (node.value != nullptr) {
     SVPP_ASSIGN_OR_RETURN(ie.value, LowerExpr(*node.value, sidx, fb, nullptr, pkg_ctx));
   }
+  auto append_flattened = [&](auto&& self, ir::IrExprPtr item) -> void {
+    if (item == nullptr) {
+      return;
+    }
+    if (auto* cl = std::get_if<ir::CollectionLitIrExpr>(&item->node); cl != nullptr) {
+      for (auto& el : cl->elems) {
+        self(self, std::move(el));
+      }
+      return;
+    }
+    ie.ranges.push_back(ir::InsideIrRange{.low = std::move(item)});
+  };
   for (const lang::InsideRange& r : node.ranges) {
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lo, LowerExpr(*r.low, sidx, fb, nullptr, pkg_ctx));
     if (r.high == nullptr) {
-      if (auto* cl = std::get_if<ir::CollectionLitIrExpr>(&lo->node); cl != nullptr) {
-        for (auto& el : cl->elems) {
-          ie.ranges.push_back(ir::InsideIrRange{.low = std::move(el)});
-        }
-        continue;
-      }
+      append_flattened(append_flattened, std::move(lo));
+      continue;
     }
-    ir::IrExprPtr hi;
-    if (r.high != nullptr) {
-      SVPP_ASSIGN_OR_RETURN(hi, LowerExpr(*r.high, sidx, fb, nullptr, pkg_ctx));
-    }
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr hi, LowerExpr(*r.high, sidx, fb, nullptr, pkg_ctx));
     ie.ranges.push_back(ir::InsideIrRange{
         .low = std::move(lo),
         .high = std::move(hi),
-        .is_tol_plus_minus = r.high != nullptr && r.is_tol_plus_minus,
-        .is_tol_plus_pct = r.high != nullptr && r.is_tol_plus_pct,
+        .is_tol_plus_minus = r.is_tol_plus_minus,
+        .is_tol_plus_pct = r.is_tol_plus_pct,
     });
   }
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(ie), .loc = loc});

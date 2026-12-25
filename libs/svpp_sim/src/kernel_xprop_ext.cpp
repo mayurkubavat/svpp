@@ -208,38 +208,9 @@ void Kernel::Impl::CheckCaseQualifierViolations(const ir::SimDesign& design,
   if (node.qualifier == ir::IrBranchQualifier::kNone || xprop_overlay_ != nullptr) {
     return;
   }
-  const ExprTypeInfo sel_info = InferExprTypeInfo(design, *node.selector, locals);
-  uint32_t ctx_w = sel_info.width;
-  bool all_signed = sel_info.is_signed;
-  for (const ir::CaseIrItem& item : node.items) {
-    if (item.is_default) {
-      continue;
-    }
-    for (const ir::IrExprPtr& pat : item.patterns) {
-      if (const auto* rp = std::get_if<ir::InsideIrExpr>(&pat->node);
-          rp != nullptr && rp->value == nullptr) {
-        for (const ir::InsideIrRange& r : rp->ranges) {
-          if (r.is_tol_plus_minus || r.is_tol_plus_pct) {
-            continue;
-          }
-          if (r.low != nullptr) {
-            const ExprTypeInfo li = InferExprTypeInfo(design, *r.low, locals);
-            ctx_w = std::max(ctx_w, li.width);
-            all_signed = all_signed && li.is_signed;
-          }
-          if (r.high != nullptr) {
-            const ExprTypeInfo hi = InferExprTypeInfo(design, *r.high, locals);
-            ctx_w = std::max(ctx_w, hi.width);
-            all_signed = all_signed && hi.is_signed;
-          }
-        }
-        continue;
-      }
-      const ExprTypeInfo pi = InferExprTypeInfo(design, *pat, locals);
-      ctx_w = std::max(ctx_w, pi.width);
-      all_signed = all_signed && pi.is_signed;
-    }
-  }
+  uint32_t ctx_w = 1;
+  bool all_signed = false;
+  ComputeCaseContextType(design, node, locals, ctx_w, all_signed);
   const EvalVal sel_raw =
       (node.kind == ir::IrCaseKind::kCaseInside)
           ? EvalExpr(design, state, *node.selector, locals, now, 0)
@@ -263,53 +234,8 @@ void Kernel::Impl::CheckCaseQualifierViolations(const ir::SimDesign& design,
     bool item_matched = false;
     for (const ir::IrExprPtr& pat : item.patterns) {
       if (node.kind == ir::IrCaseKind::kCaseInside) {
-        if (const auto* rp = std::get_if<ir::InsideIrExpr>(&pat->node);
-            rp != nullptr && rp->value == nullptr) {
-          for (const ir::InsideIrRange& r : rp->ranges) {
-            if (r.low == nullptr || r.high == nullptr) {
-              continue;
-            }
-            if (r.is_tol_plus_minus || r.is_tol_plus_pct) {
-              const EvalVal val = EvalExpr(design, state, *r.low, locals, now, 0);
-              const EvalVal tol = EvalExpr(design, state, *r.high, locals, now, 0);
-              bool tol_hit = false;
-              if (sel_raw.is_real || val.is_real || tol.is_real) {
-                if ((sel_raw.is_real || sel_raw.logic.IsKnown()) &&
-                    (val.is_real || val.logic.IsKnown()) && (tol.is_real || tol.logic.IsKnown())) {
-                  const double xd = EvalValAsDouble(sel_raw);
-                  const double vd = EvalValAsDouble(val);
-                  const double td = EvalValAsDouble(tol);
-                  const double delta = r.is_tol_plus_pct ? (std::abs(vd) * td / 100.0) : td;
-                  tol_hit = (xd >= vd - delta && xd <= vd + delta);
-                }
-              } else {
-                tol_hit = detail::EvalTolRangeLogic4(sel_raw.logic, val.logic, tol.logic,
-                                                     r.is_tol_plus_pct)
-                              .IsTrue();
-              }
-              if (tol_hit) {
-                item_matched = true;
-                break;
-              }
-              continue;
-            }
-            const EvalVal lo = EvalExpr(design, state, *r.low, locals, now, 0, ctx_w, all_signed);
-            const EvalVal hi = EvalExpr(design, state, *r.high, locals, now, 0, ctx_w, all_signed);
-            const uint32_t w = std::max({sel.logic.Width(), lo.logic.Width(), hi.logic.Width()});
-            const Logic4 ge = EvalBinary(ir::IrBinaryOp::kGe, sel.logic.Resize(w, all_signed),
-                                         lo.logic.Resize(w, all_signed));
-            const Logic4 le = EvalBinary(ir::IrBinaryOp::kLe, sel.logic.Resize(w, all_signed),
-                                         hi.logic.Resize(w, all_signed));
-            if (EvalBinary(ir::IrBinaryOp::kLogAnd, ge, le).IsTrue()) {
-              item_matched = true;
-              break;
-            }
-          }
-        } else {
-          EvalVal pv = EvalExpr(design, state, *pat, locals, now, 0, ctx_w, all_signed);
-          pv.logic = pv.logic.Resize(std::max(ctx_w, pv.logic.Width()), all_signed);
-          item_matched = EvalWildEq(sel.logic, pv.logic, false).IsTrue();
-        }
+        item_matched = EvalCaseInsidePatternMatch(design, state, sel_raw, sel, *pat, locals, now,
+                                                  0u, ctx_w, all_signed);
       } else {
         EvalVal pv = EvalExpr(design, state, *pat, locals, now, 0, ctx_w, all_signed);
         if (!pv.is_string && !pv.is_real) {

@@ -273,6 +273,110 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
 // 3. Receiver Kind & Enum Type Inference
 // =============================================================================
 
+ClassId Kernel::Impl::InferReceiverClassId(const ir::SimDesign& design, const ir::IrExpr& recv,
+                                           uint32_t depth) const {
+  if (depth >= 16u) {
+    return ClassId::Invalid();
+  }
+  if (std::holds_alternative<ir::ThisIrExpr>(recv.node)) {
+    if (current_this_.IsValid()) {
+      if (const auto* obj = hvl_heap.GetObject(current_this_); obj != nullptr) {
+        return obj->class_id;
+      }
+    }
+    return ClassId::Invalid();
+  }
+  if (const auto* lr = std::get_if<ir::LocalReadExpr>(&recv.node); lr != nullptr) {
+    if (current_local_metas_ != nullptr && lr->slot < current_local_metas_->size()) {
+      return (*current_local_metas_)[lr->slot].class_id;
+    }
+    return ClassId::Invalid();
+  }
+  if (const auto* sr = std::get_if<ir::SignalReadExpr>(&recv.node); sr != nullptr) {
+    if (sr->signal.Index() < design.signals.size()) {
+      return design.signals[sr->signal.Index()].class_id;
+    }
+    return ClassId::Invalid();
+  }
+  if (const auto* ne = std::get_if<ir::HvlNewIrExpr>(&recv.node); ne != nullptr) {
+    return ne->class_id;
+  }
+  if (const auto* fc = std::get_if<ir::FuncCallIrExpr>(&recv.node);
+      fc != nullptr && fc->subprogram_id < design.subprograms.size()) {
+    const ir::SimSubprogram& sub = design.subprograms[fc->subprogram_id];
+    if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
+      return sub.locals[sub.return_slot].class_id;
+    }
+    return ClassId::Invalid();
+  }
+  if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&recv.node);
+      of != nullptr && of->obj_expr != nullptr) {
+    const ClassId base_cid = InferReceiverClassId(design, *of->obj_expr, depth + 1u);
+    if (base_cid.IsValid() && base_cid.Index() < design.classes.size()) {
+      const ir::SimClassDef& cdef = design.classes[base_cid.Index()];
+      if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
+        return cdef.fields[fit->second].class_id;
+      }
+      if (const auto sfit = cdef.static_fields.find(of->field_name);
+          sfit != cdef.static_fields.end() && sfit->second.Index() < design.signals.size()) {
+        return design.signals[sfit->second.Index()].class_id;
+      }
+      if (const auto mit = cdef.vtable.find(of->field_name);
+          mit != cdef.vtable.end() && mit->second < design.subprograms.size()) {
+        const ir::SimSubprogram& sub = design.subprograms[mit->second];
+        if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
+          return sub.locals[sub.return_slot].class_id;
+        }
+      }
+    }
+    return ClassId::Invalid();
+  }
+  if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&recv.node);
+      mc != nullptr && mc->receiver != nullptr) {
+    const ClassId base_cid = InferReceiverClassId(design, *mc->receiver, depth + 1u);
+    if (base_cid.IsValid() && base_cid.Index() < design.classes.size()) {
+      const ir::SimClassDef& cdef = design.classes[base_cid.Index()];
+      if (const auto mit = cdef.vtable.find(mc->method);
+          mit != cdef.vtable.end() && mit->second < design.subprograms.size()) {
+        const ir::SimSubprogram& sub = design.subprograms[mit->second];
+        if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
+          return sub.locals[sub.return_slot].class_id;
+        }
+      }
+    }
+    return ClassId::Invalid();
+  }
+  if (const auto* rd = std::get_if<ir::HvlIndexReadIrExpr>(&recv.node); rd != nullptr) {
+    if (rd->elem_kind != ir::HvlKind::kNone && rd->elem_kind != ir::HvlKind::kClassObject) {
+      return ClassId::Invalid();
+    }
+    if (rd->handle_expr != nullptr) {
+      return InferReceiverClassId(design, *rd->handle_expr, depth + 1u);
+    }
+    if (rd->handle_sig.IsValid() && rd->handle_sig.Index() < design.signals.size()) {
+      return design.signals[rd->handle_sig.Index()].class_id;
+    }
+    if (rd->local_slot.has_value() && current_local_metas_ != nullptr &&
+        *rd->local_slot < current_local_metas_->size()) {
+      return (*current_local_metas_)[*rd->local_slot].class_id;
+    }
+    return ClassId::Invalid();
+  }
+  if (const auto* te = std::get_if<ir::TernaryIrExpr>(&recv.node); te != nullptr) {
+    if (te->then_expr != nullptr) {
+      if (const ClassId tc = InferReceiverClassId(design, *te->then_expr, depth + 1u);
+          tc.IsValid()) {
+        return tc;
+      }
+    }
+    if (te->else_expr != nullptr) {
+      return InferReceiverClassId(design, *te->else_expr, depth + 1u);
+    }
+    return ClassId::Invalid();
+  }
+  return ClassId::Invalid();
+}
+
 ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
                                                const ir::IrExpr& recv) const {
   if (const auto* cl = std::get_if<ir::CollectionLitIrExpr>(&recv.node); cl != nullptr) {
@@ -307,34 +411,69 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
   if (const auto* sl = std::get_if<ir::SliceIrExpr>(&recv.node); sl != nullptr && sl->is_string) {
     return ir::HvlKind::kString;
   }
-  if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&recv.node);
-      mc != nullptr && mc->method == "__slice") {
-    return ir::HvlKind::kQueue;
+  if (const auto* ne = std::get_if<ir::HvlNewIrExpr>(&recv.node); ne != nullptr) {
+    return ne->kind;
+  }
+  if (const auto* fc = std::get_if<ir::FuncCallIrExpr>(&recv.node);
+      fc != nullptr && fc->subprogram_id < design.subprograms.size()) {
+    const ir::SimSubprogram& sub = design.subprograms[fc->subprogram_id];
+    if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
+      return sub.locals[sub.return_slot].hvl_kind;
+    }
+  }
+  if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&recv.node); mc != nullptr) {
+    if (mc->method == "__slice") {
+      return ir::HvlKind::kQueue;
+    }
+    if (mc->receiver != nullptr) {
+      const ClassId cid = InferReceiverClassId(design, *mc->receiver);
+      if (cid.IsValid() && cid.Index() < design.classes.size()) {
+        const ir::SimClassDef& cdef = design.classes[cid.Index()];
+        if (const auto mit = cdef.vtable.find(mc->method);
+            mit != cdef.vtable.end() && mit->second < design.subprograms.size()) {
+          const ir::SimSubprogram& sub = design.subprograms[mit->second];
+          if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
+            return sub.locals[sub.return_slot].hvl_kind;
+          }
+        }
+      }
+    }
   }
   if (const auto* rd = std::get_if<ir::HvlIndexReadIrExpr>(&recv.node);
       rd != nullptr && rd->elem_kind != ir::HvlKind::kNone) {
     return rd->elem_kind;
   }
-  if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&recv.node); of != nullptr) {
-    if (std::holds_alternative<ir::ThisIrExpr>(of->obj_expr->node) && current_this_.IsValid()) {
-      if (const auto* obj = hvl_heap.GetObject(current_this_);
-          obj != nullptr && obj->class_id.Index() < design.classes.size()) {
-        const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
-        if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
-          return cdef.fields[fit->second].hvl_kind;
-        }
+  if (const auto* te = std::get_if<ir::TernaryIrExpr>(&recv.node); te != nullptr) {
+    if (te->then_expr != nullptr) {
+      if (const ir::HvlKind tk = InferReceiverHvlKind(design, *te->then_expr);
+          tk != ir::HvlKind::kNone) {
+        return tk;
       }
     }
-    if (const auto* lr = std::get_if<ir::LocalReadExpr>(&of->obj_expr->node);
-        lr != nullptr && current_local_metas_ != nullptr &&
-        lr->slot < current_local_metas_->size()) {
-      const ClassId cid = (*current_local_metas_)[lr->slot].class_id;
-      if (cid.IsValid() && cid.Index() < design.classes.size()) {
-        const ir::SimClassDef& cdef = design.classes[cid.Index()];
-        if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
-          return cdef.fields[fit->second].hvl_kind;
+    if (te->else_expr != nullptr) {
+      return InferReceiverHvlKind(design, *te->else_expr);
+    }
+  }
+  if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&recv.node);
+      of != nullptr && of->obj_expr != nullptr) {
+    const ClassId cid = InferReceiverClassId(design, *of->obj_expr);
+    if (cid.IsValid() && cid.Index() < design.classes.size()) {
+      const ir::SimClassDef& cdef = design.classes[cid.Index()];
+      if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
+        return cdef.fields[fit->second].hvl_kind;
+      }
+      if (const auto sfit = cdef.static_fields.find(of->field_name);
+          sfit != cdef.static_fields.end() && sfit->second.Index() < design.signals.size()) {
+        return design.signals[sfit->second.Index()].hvl_kind;
+      }
+      if (const auto mit = cdef.vtable.find(of->field_name);
+          mit != cdef.vtable.end() && mit->second < design.subprograms.size()) {
+        const ir::SimSubprogram& sub = design.subprograms[mit->second];
+        if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
+          return sub.locals[sub.return_slot].hvl_kind;
         }
       }
+      return ir::HvlKind::kNone;
     }
     for (const ir::SimClassDef& cdef : design.classes) {
       if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {

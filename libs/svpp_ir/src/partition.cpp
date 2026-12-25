@@ -51,7 +51,8 @@ bool IsParallelSafeExpr(const SimDesign& design, const IrExpr& expr, bool allow_
         } else if constexpr (std::is_same_v<T, LocalReadExpr>) {
           return allow_locals;
         } else if constexpr (std::is_same_v<T, ArrayReadExpr>) {
-          if (!IsNumericArray(design, node.array)) {
+          if (!IsNumericArray(design, node.array) ||
+              node.indices.size() != design.arrays[node.array.Index()].dims.size()) {
             return false;
           }
           for (const IrExprPtr& idx : node.indices) {

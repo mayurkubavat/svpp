@@ -24,6 +24,7 @@ add_library(
   src/clocking_runtime.cpp
   src/kernel_expr.cpp
   src/kernel_expr_4state.cpp
+  src/kernel_expr_inside_container.cpp
   src/kernel_expr_sysfunc.cpp
   src/kernel_rnm.cpp
   src/kernel_types_ext.cpp

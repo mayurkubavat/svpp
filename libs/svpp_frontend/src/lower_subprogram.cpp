@@ -427,11 +427,15 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
   if (!sub.is_task && sub.return_type.kind != lang::BaseTypeKind::kVoid) {
     ir_sub.returns_void = false;
     const lang::ResolvedType rt = ResolveAstTypeQuick(sub.return_type, scope_idx);
-    ir_sub.return_width = rt.width;
-    ir_sub.return_signed = rt.is_signed;
-    ir_sub.return_four_state = rt.four_state;
-    ir_sub.return_is_real = (rt.kind == lang::BaseTypeKind::kReal);
-    ir_sub.return_is_shortreal = (sub.return_type.is_shortreal || rt.is_shortreal);
+    const lang::CompactVector<lang::RangeDim> no_ret_dims;
+    const auto* ret_udims = EffectiveUnpackedDims(sub.return_type, &no_ret_dims, scope_idx);
+    const bool ret_is_unpacked = ret_udims != nullptr && !ret_udims->empty();
+    ir_sub.return_width = ret_is_unpacked ? 64u : rt.width;
+    ir_sub.return_signed = !ret_is_unpacked && rt.is_signed;
+    ir_sub.return_four_state = !ret_is_unpacked && rt.four_state;
+    ir_sub.return_is_real = !ret_is_unpacked && (rt.kind == lang::BaseTypeKind::kReal);
+    ir_sub.return_is_shortreal =
+        !ret_is_unpacked && (sub.return_type.is_shortreal || rt.is_shortreal);
     ir_sub.return_dpi_type = ClassifyDpiType(sub.return_type, rt);
   } else {
     ir_sub.returns_void = true;
@@ -527,11 +531,25 @@ Status Lowerer::LowerAllSubprogramBodies() {
         const size_t pos = sub.name.rfind("::");
         return (pos != std::string::npos) ? sub.name.substr(pos + 2u) : sub.name;
       }();
-      ir_sub.return_is_shortreal = (sub.return_type.is_shortreal || ret_rt.is_shortreal);
+      const lang::CompactVector<lang::RangeDim> no_ret_dims;
+      const auto* ret_udims = EffectiveUnpackedDims(sub.return_type, &no_ret_dims, ps.scope_idx);
+      const bool ret_is_unpacked = ret_udims != nullptr && !ret_udims->empty();
+      if (ret_is_unpacked) {
+        ir_sub.return_width = 64u;
+        ir_sub.return_signed = false;
+        ir_sub.return_four_state = false;
+        ir_sub.return_is_real = false;
+        ir_sub.return_is_shortreal = false;
+      } else {
+        ir_sub.return_is_shortreal = (sub.return_type.is_shortreal || ret_rt.is_shortreal);
+      }
       ir_sub.return_dpi_type = ClassifyDpiType(sub.return_type, ret_rt);
-      ir_sub.return_slot =
-          AddLocalSlot(fb, ret_name, ret_rt, DefaultInitForType(ret_rt), {}, ps.scope_idx);
-      if (ret_rt.kind == lang::BaseTypeKind::kReal) {
+      ir_sub.return_slot = AddLocalSlot(fb, ret_name, ret_rt, DefaultInitForType(ret_rt),
+                                        ret_is_unpacked ? *ret_udims : no_ret_dims, ps.scope_idx);
+      if (ret_is_unpacked) {
+        (*fb.slots)[ir_sub.return_slot].hvl_elem_kind =
+            LookupInnerElemHvlKind(sub.return_type, no_ret_dims, ps.scope_idx);
+      } else if (ret_rt.kind == lang::BaseTypeKind::kReal) {
         (*fb.slots)[ir_sub.return_slot].is_real = true;
       }
     }
