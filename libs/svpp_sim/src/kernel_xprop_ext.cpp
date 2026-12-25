@@ -150,9 +150,9 @@ void Kernel::Impl::WarnTwoStateXLoss(const ir::SimDesign& design, std::string_vi
     xprop_warned_2state_arrs[arr->Index()] = 1u;
   }
   if (!already_warned) {
-    stdout_buf += fmt::format(
+    EmitStdout(fmt::format(
         "Warning: [XPROP-2STATE] 4-state value '{}' truncated to 2-state on '{}' at t={}\n",
-        raw_val.FormatCompactSv(), target_name, now);
+        raw_val.FormatCompactSv(), target_name, now));
   }
 }
 
@@ -189,14 +189,14 @@ void Kernel::Impl::CheckIfQualifierViolations(const ir::SimDesign& design, const
   if ((node.qualifier == ir::IrBranchQualifier::kUnique ||
        node.qualifier == ir::IrBranchQualifier::kUnique0) &&
       true_count > 1u) {
-    stdout_buf +=
+    EmitStdout(
         fmt::format("Warning: {} if overlap violation ({} conditions true) at line {} t={}\n",
-                    qname, true_count, line, now);
+                    qname, true_count, line, now));
   } else if ((node.qualifier == ir::IrBranchQualifier::kUnique ||
               node.qualifier == ir::IrBranchQualifier::kPriority) &&
              true_count == 0u && !has_final_else && !any_unknown) {
-    stdout_buf +=
-        fmt::format("Warning: {} if no-match violation at line {} t={}\n", qname, line, now);
+    EmitStdout(
+        fmt::format("Warning: {} if no-match violation at line {} t={}\n", qname, line, now));
   }
 }
 
@@ -339,14 +339,14 @@ void Kernel::Impl::CheckCaseQualifierViolations(const ir::SimDesign& design,
   if ((node.qualifier == ir::IrBranchQualifier::kUnique ||
        node.qualifier == ir::IrBranchQualifier::kUnique0) &&
       match_count > 1u) {
-    stdout_buf +=
+    EmitStdout(
         fmt::format("Warning: {} case overlap violation ({} items matched) at line {} t={}\n",
-                    qname, match_count, line, now);
+                    qname, match_count, line, now));
   } else if ((node.qualifier == ir::IrBranchQualifier::kUnique ||
               node.qualifier == ir::IrBranchQualifier::kPriority) &&
              match_count == 0u && !has_default) {
-    stdout_buf +=
-        fmt::format("Warning: {} case no-match violation at line {} t={}\n", qname, line, now);
+    EmitStdout(
+        fmt::format("Warning: {} case no-match violation at line {} t={}\n", qname, line, now));
   }
 }
 

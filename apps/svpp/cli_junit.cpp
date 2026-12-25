@@ -128,9 +128,12 @@ void EmitRunVerdictStderr(const svpp::sim::RunResult& res, const RunOutcome& out
   }
 }
 
-RunOutcome ClassifyRun(const svpp::ir::SimDesign& design, const svpp::sim::RunResult& res) {
-  RunOutcome out{.verdict = RunVerdict::kFail,
-                 .uvm_report_errors = HasUvmReportErrors(res.stdout_text)};
+RunOutcome ClassifyRun(const svpp::ir::SimDesign& design, const svpp::sim::RunResult& res,
+                       std::optional<bool> uvm_report_errors_override) {
+  RunOutcome out{
+      .verdict = RunVerdict::kFail,
+      .uvm_report_errors = uvm_report_errors_override.value_or(HasUvmReportErrors(res.stdout_text)),
+  };
   // An observed failure remains actionable even if the run later times out.
   if (res.assertions_failed > 0u) {
     out.detail = fmt::format("{} assertion(s) failed", res.assertions_failed);

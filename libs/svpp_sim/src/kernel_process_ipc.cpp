@@ -427,7 +427,7 @@ void Kernel::Impl::TriggerEventHandle(uint32_t handle, uint64_t now) {
             ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = w.fail_stmt});
       } else {
         ++error_count;
-        stdout_buf += "Error: wait_order events triggered out of order (IEEE 1800 §15.5.4)\n";
+        EmitStdout("Error: wait_order events triggered out of order (IEEE 1800 §15.5.4)\n");
       }
       (void)WakeBlockedProcess(w.proc, ProcWaitKind::kWaitOrder);
       continue;

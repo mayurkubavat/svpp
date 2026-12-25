@@ -94,9 +94,9 @@ void Kernel::Impl::ExecSvaActionStmtMut(const ir::SimDesign& design, StateBuffer
   }
   if (const auto* disp = std::get_if<ir::DisplayIrStmt>(&stmt->node); disp != nullptr) {
     if (sampled_display != nullptr) {
-      stdout_buf += *sampled_display;
+      EmitStdout(*sampled_display);
     } else {
-      stdout_buf += FormatDisplay(design, state, *disp, locs, now);
+      EmitStdout(FormatDisplay(design, state, *disp, locs, now));
     }
     if (disp->kind == ir::DisplayKind::kError) {
       ++error_count;

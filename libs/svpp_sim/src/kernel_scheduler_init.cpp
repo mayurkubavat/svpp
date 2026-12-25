@@ -29,6 +29,9 @@ Kernel::Impl::~Impl() {
 Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     : design_(design), options_(std::move(options)), impl_(std::make_unique<Impl>()) {
   impl_->owner_kernel_ = this;
+  impl_->capture_stdout = options_.capture_stdout;
+  impl_->stdout_sink = options_.stdout_sink;
+  impl_->stdout_flush_sink = options_.stdout_flush_sink;
   impl_->prng_state = (options_.prng_seed != 0u) ? options_.prng_seed : 0x9E3779B97F4A7C15ULL;
   if (options_.max_mem_bytes_override.has_value()) {
     impl_->hvl_heap.SetMemoryCapBytes(*options_.max_mem_bytes_override);
@@ -42,6 +45,17 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   }
 
   // 1. Populate `StateBuffer` with all signals & unpacked arrays, and pre-allocate HVL handles.
+  const uint64_t max_state_words = std::min<uint64_t>(
+      std::numeric_limits<uint32_t>::max(), std::numeric_limits<size_t>::max() / sizeof(uint32_t));
+  uint64_t total_sig_words = 0u;
+  for (const ir::SimSignal& s : design_.signals) {
+    const uint64_t wc = WordCount(s.width == 0u ? 1u : s.width);
+    if (wc <= max_state_words && wc <= max_state_words - total_sig_words) {
+      total_sig_words += wc;
+    }
+  }
+  state_.ReserveSignals(design_.signals.size(), static_cast<size_t>(total_sig_words));
+
   impl_->string_signals.resize(design_.signals.size());
   for (const ir::SimSignal& s : design_.signals) {
     Logic4 init = s.init_val;
@@ -84,6 +98,21 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     }
     (void)state_.AddSignal(s.width, s.is_signed, s.four_state, init);
   }
+  uint64_t total_arr_words = 0u;
+  for (const ir::SimArray& a : design_.arrays) {
+    const uint64_t ewc = WordCount(a.elem_width == 0u ? 1u : a.elem_width);
+    if (ewc == 0u || ewc > max_state_words) {
+      continue;
+    }
+    if (a.total_elems > 0u && ewc > max_state_words / a.total_elems) {
+      continue;
+    }
+    const uint64_t words = ewc * static_cast<uint64_t>(a.total_elems);
+    if (words <= max_state_words - total_arr_words) {
+      total_arr_words += words;
+    }
+  }
+  state_.ReserveArrays(design_.arrays.size(), static_cast<size_t>(total_arr_words));
   for (const ir::SimArray& a : design_.arrays) {
     (void)state_.AddArray(a.elem_width, a.total_elems, a.elem_signed, a.elem_four_state,
                           a.elem_init);

@@ -347,7 +347,7 @@ GlsTimingEngine& Kernel::Impl::EnsureGlsTimingEngine(const ir::SimDesign& design
           // Ensure the time wheel visits `target_time` so `FlushGlsEventsAtTime` runs.
           (void)time_wheel[target_time];
         },
-        [this](std::string_view msg) { stdout_buf.append(msg); },
+        [this](std::string_view msg) { EmitStdout(msg); },
         [this, &design](const ir::UdpInstanceIR& inst, const Logic4& val) {
           const bool prev = in_gls_commit_;
           in_gls_commit_ = false;
@@ -431,7 +431,7 @@ void Kernel::Impl::ExecSdfAnnotate(const ir::SimDesign& design, StateBuffer& sta
 
   auto st = eng.AnnotateSdfFile(sdf_path, scope, mtm_override, sf, scale_type, state, now);
   if (!st.has_value()) {
-    stdout_buf += fmt::format("[GLS-SDF] $sdf_annotate error: {}\n", st.error().message);
+    EmitStdout(fmt::format("[GLS-SDF] $sdf_annotate error: {}\n", st.error().message));
   }
 }
 

@@ -88,8 +88,8 @@ void Kernel::Impl::FlushMonitorPostponed(const ir::SimDesign& design, const Stat
   }
   const bool changed = active_monitor.force_next || cur_vals != active_monitor.last_arg_vals;
   if (changed) {
-    stdout_buf +=
-        FormatDisplay(design, state, *active_monitor.stmt, active_monitor.locals_snapshot, now);
+    EmitStdout(
+        FormatDisplay(design, state, *active_monitor.stmt, active_monitor.locals_snapshot, now));
     active_monitor.last_arg_vals = std::move(cur_vals);
     active_monitor.force_next = false;
   }

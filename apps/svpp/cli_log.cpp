@@ -48,6 +48,16 @@ void CliLogTee::Append(std::string_view text) noexcept {
   }
 }
 
+void CliLogTee::Flush() noexcept {
+  if (!file_.is_open()) {
+    return;
+  }
+  file_.flush();
+  if (!file_.good()) {
+    write_failed_ = true;
+  }
+}
+
 svpp::Status CliLogTee::Close() {
   if (active_installed_) {
     if (g_active_log == this) {
@@ -126,6 +136,12 @@ void CliPrintStderr(std::string_view text) {
 void CliLogAppend(std::string_view text) noexcept {
   if (CliLogTee* log = CliLogTee::Active(); log != nullptr) {
     log->Append(text);
+  }
+}
+
+void CliLogFlush() noexcept {
+  if (CliLogTee* log = CliLogTee::Active(); log != nullptr) {
+    log->Flush();
   }
 }
 

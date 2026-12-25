@@ -138,9 +138,9 @@ void Kernel::Impl::ExecFileWrite(int32_t desc, std::string_view text, bool newli
   }
   if ((u & kFdFlag) != 0u) {
     if (u == kFdStdout || u == kFdStderr) {
-      stdout_buf += text;
+      EmitStdout(text);
       if (newline) {
-        stdout_buf.push_back('\n');
+        EmitStdout("\n");
       }
       return;
     }
@@ -165,9 +165,9 @@ void Kernel::Impl::ExecFileWrite(int32_t desc, std::string_view text, bool newli
     return;
   }
   if ((u & 1u) != 0u) {
-    stdout_buf += text;
+    EmitStdout(text);
     if (newline) {
-      stdout_buf.push_back('\n');
+      EmitStdout("\n");
     }
   }
   for (uint32_t k = 1u; k <= 30u; ++k) {
@@ -184,6 +184,7 @@ void Kernel::Impl::ExecFileWrite(int32_t desc, std::string_view text, bool newli
 
 void Kernel::Impl::ExecFileFlush(std::optional<int32_t> desc) {
   if (!desc.has_value()) {
+    FlushStdout();
     for (uint32_t k = 1u; k <= 30u; ++k) {
       if (mcd_channels[k] != nullptr && mcd_channels[k]->stream.is_open()) {
         mcd_channels[k]->stream.flush();
@@ -198,11 +199,18 @@ void Kernel::Impl::ExecFileFlush(std::optional<int32_t> desc) {
   }
   const auto u = static_cast<uint32_t>(*desc);
   if ((u & kFdFlag) != 0u) {
+    if (u == kFdStdout || u == kFdStderr) {
+      FlushStdout();
+      return;
+    }
     if (const auto fit = open_files.find(u);
         fit != open_files.end() && fit->second->stream.is_open()) {
       fit->second->stream.flush();
     }
     return;
+  }
+  if ((u & 1u) != 0u) {
+    FlushStdout();
   }
   for (uint32_t k = 1u; k <= 30u; ++k) {
     if ((u & (uint32_t{1u} << k)) != 0u && mcd_channels[k] != nullptr &&

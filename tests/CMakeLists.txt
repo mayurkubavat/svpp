@@ -979,3 +979,18 @@ if(SVPP_HAS_CRAVE)
 endif()
 svpp_apply_test_cxx(svpp_final2_crv_test)
 gtest_discover_tests(svpp_final2_crv_test)
+
+# Architecture 1 streaming runtime logs & incremental UVM report tracker suite
+add_executable(svpp_log_stream_test
+  sim/svpp_log_stream_test.cpp
+  ${CMAKE_SOURCE_DIR}/apps/svpp/cli_log.cpp
+  ${CMAKE_SOURCE_DIR}/apps/svpp/cli_log_stream.cpp)
+target_include_directories(svpp_log_stream_test PRIVATE "${CMAKE_SOURCE_DIR}/apps/svpp")
+target_link_libraries(svpp_log_stream_test PRIVATE
+  svpp::frontend svpp::sim svpp::dpi svpp::vpi svpp::wavedb yyjson::yyjson GTest::gtest_main)
+target_compile_definitions(svpp_log_stream_test PRIVATE
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_log_stream_test svpp)
+svpp_apply_test_cxx(svpp_log_stream_test)
+gtest_discover_tests(svpp_log_stream_test)

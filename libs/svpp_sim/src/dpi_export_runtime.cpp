@@ -640,6 +640,7 @@ Status Kernel::Impl::StartOrResumeDpiTaskFiber(
       BuildDpiCallArgs(design, state, sub, args, procs[pid.Index()].locals, now, 0);
   const std::string_view scope_path = ResolveDpiCallScope(design, sub);
 
+  FlushStdout();
   DpiFiberYield first_yield;
   auto session = owner_kernel_->dpi_->StartImportTaskFiber(sub, scope_path, dpi_args, first_yield);
   if (session == nullptr) {
@@ -684,6 +685,7 @@ Status Kernel::Impl::StepDpiTaskResumeFrame(const ir::SimDesign& design, StateBu
     return OkStatus();
   }
   TaskCallPayload& rp = *rf.payload;
+  FlushStdout();
   const DpiFiberYield next_yield =
       rp.dpi_fiber->ResumeFromExport(rp.dpi_export_result_args, rp.dpi_export_result_ret, false);
   rp.dpi_export_result_args.clear();

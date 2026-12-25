@@ -557,8 +557,8 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
         dst->elems.push_back(elems[i]);
       }
       if (count != elems.size()) {
-        stdout_buf +=
-            "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n";
+        EmitStdout(
+            "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
       }
       return Logic4::FromU64(64u, dst_h, false);
     };

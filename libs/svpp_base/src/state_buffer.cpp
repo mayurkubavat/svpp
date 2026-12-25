@@ -6,12 +6,28 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <limits>
 #include <utility>
 
 namespace svpp {
+
+void StateBuffer::ReserveSignals(size_t signal_count, size_t total_words) {
+  signals_.reserve(signal_count);
+  val_words_.reserve(total_words);
+  xz_words_.reserve(total_words);
+  force_mask_.reserve(total_words);
+  force_val_.reserve(total_words);
+  force_xz_.reserve(total_words);
+}
+
+void StateBuffer::ReserveArrays(size_t array_count, size_t total_words) {
+  arrays_.reserve(array_count);
+  array_val_words_.reserve(total_words);
+  array_xz_words_.reserve(total_words);
+}
 
 SignalId StateBuffer::AddSignal(uint32_t width, bool is_signed, bool four_state,
                                 const Logic4& init) {
@@ -75,12 +91,37 @@ ArrayId StateBuffer::AddArray(uint32_t elem_width, uint32_t elem_count, bool is_
     sized = sized.ToTwoState();
   }
 
-  array_val_words_.reserve(array_val_words_.size() + total_words);
-  array_xz_words_.reserve(array_xz_words_.size() + total_words);
-  for (uint32_t elem = 0; elem < elem_count; ++elem) {
-    array_val_words_.insert(array_val_words_.end(), sized.ValWords().begin(),
-                            sized.ValWords().end());
-    array_xz_words_.insert(array_xz_words_.end(), sized.XzWords().begin(), sized.XzWords().end());
+  const size_t old_size = array_val_words_.size();
+  const size_t new_size = old_size + total_words;
+  if (new_size > array_val_words_.capacity() || new_size > array_xz_words_.capacity()) {
+    const size_t cap = std::max(array_val_words_.capacity(), array_xz_words_.capacity());
+    const size_t max_cap = std::min(array_val_words_.max_size(), array_xz_words_.max_size()) / 2u;
+    const size_t grown = (cap > max_cap) ? new_size : std::max(new_size, cap * 2u);
+    array_val_words_.reserve(grown);
+    array_xz_words_.reserve(grown);
+  }
+  array_val_words_.resize(new_size);
+  array_xz_words_.resize(new_size);
+  if (total_words > 0u) {
+    uint32_t* const val_dst = array_val_words_.data() + old_size;
+    uint32_t* const xz_dst = array_xz_words_.data() + old_size;
+    const auto init_val = sized.ValWords();
+    const auto init_xz = sized.XzWords();
+    if (ewc == 1u) {
+      std::fill_n(val_dst, elem_count, init_val[0]);
+      std::fill_n(xz_dst, elem_count, init_xz[0]);
+    } else {
+      const size_t ewc_bytes = static_cast<size_t>(ewc) * sizeof(uint32_t);
+      std::memcpy(val_dst, init_val.data(), ewc_bytes);
+      std::memcpy(xz_dst, init_xz.data(), ewc_bytes);
+      for (size_t filled = ewc; filled < total_words;) {
+        const size_t chunk = std::min(filled, total_words - filled);
+        const size_t chunk_bytes = chunk * sizeof(uint32_t);
+        std::memcpy(val_dst + filled, val_dst, chunk_bytes);
+        std::memcpy(xz_dst + filled, xz_dst, chunk_bytes);
+        filled += chunk;
+      }
+    }
   }
 
   const ArrayId id(static_cast<uint32_t>(arrays_.size()));

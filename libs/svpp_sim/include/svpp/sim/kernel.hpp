@@ -164,6 +164,15 @@ struct RunOptions {
   XPropOptions xprop;               ///< Runtime X-propagation configuration.
   GlsTimingOptions gls;             ///< Gate-level timing, SDF, and waiver configuration.
   ProfileOptions profile;           ///< Profiler configuration (also via `+svpp_profile`).
+  /// @brief Optional live output callback invoked on every `$display`, `$write`, `$strobe`,
+  ///        `$monitor`, UVM, SVA, or runtime diagnostic chunk emitted to simulation stdout.
+  std::function<void(std::string_view)> stdout_sink;
+  /// @brief Optional flush hook invoked on `$fflush` (stdout/all), before native DPI-C calls,
+  ///        and when simulation outputs are flushed at completion.
+  std::function<void()> stdout_flush_sink;
+  /// @brief Accumulate simulation stdout in `RunResult::stdout_text` (default: `true`).
+  ///        Set to `false` alongside `stdout_sink` to stream logs with bounded memory overhead.
+  bool capture_stdout = true;
 };
 
 /// @brief Convenience alias for `RunOptions`.

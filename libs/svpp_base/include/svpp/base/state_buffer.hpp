@@ -152,6 +152,16 @@ class StateBuffer {
   /// @brief Constructs an empty `StateBuffer` with zero signals and arrays.
   StateBuffer() = default;
 
+  /// @brief Pre-reserves capacity for packed signal layouts and planar word buffers.
+  /// @param signal_count Expected number of packed signals to register.
+  /// @param total_words Expected total number of 32-bit words across all packed signals.
+  void ReserveSignals(size_t signal_count, size_t total_words);
+
+  /// @brief Pre-reserves capacity for unpacked array layouts and planar element word buffers.
+  /// @param array_count Expected number of unpacked arrays to register.
+  /// @param total_words Expected total number of 32-bit words across all unpacked arrays.
+  void ReserveArrays(size_t array_count, size_t total_words);
+
   /// @brief Registers a packed signal and allocates its planar words initialized to @p init.
   /// @param width Bit width of the packed signal (0 is normalized to 1).
   /// @param is_signed True for signed packed vectors.

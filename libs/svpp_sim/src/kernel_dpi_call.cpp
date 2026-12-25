@@ -108,6 +108,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
     }
   }
 
+  FlushStdout();
   auto res = owner_kernel_->dpi_->CallImport(sub, scope_path, dpi_args);
   if (!res.has_value()) {
     runtime_error = res.error();

@@ -31,6 +31,9 @@ class CliLogTee {
   /// Appends raw bytes to the logfile if open.
   void Append(std::string_view text) noexcept;
 
+  /// Flushes buffered bytes to the logfile if open.
+  void Flush() noexcept;
+
   /// Flushes and closes the logfile, returning any write error.
   [[nodiscard]] svpp::Status Close();
 
@@ -90,5 +93,8 @@ void CliPrintStderr(std::string_view text);
 
 /// Appends `text` only to the active `CliLogTee` (no console output).
 void CliLogAppend(std::string_view text) noexcept;
+
+/// Flushes the active `CliLogTee` (if any) to disk.
+void CliLogFlush() noexcept;
 
 }  // namespace svpp::cli

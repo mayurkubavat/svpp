@@ -1232,6 +1232,69 @@ TEST(SvppSimCrvPerfTest, StateBufferCopySignalPlanesFromReusesCapacityAndSkipsAr
   EXPECT_EQ(full.ReadArrayElem(a0, 77)->ToU64().value_or(0), 0xCAFEBABEu);
 }
 
+TEST(SvppSimCrvPerfTest, KernelPreReservesSignalsAndLargeArraysFast) {
+  SimDesign d;
+  d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+  d.scope_by_path.emplace("top", ScopeId(0));
+
+  for (uint32_t i = 0; i < 256u; ++i) {
+    (void)AddSig(d, ScopeId(0), "sig_" + std::to_string(i), (i % 2u == 0u) ? 32u : 64u, i);
+  }
+
+  const Logic4 big_init = Logic4::FromU64(64, 0xDEAD'BEEF'CAFE'1234ULL, false);
+  constexpr uint32_t kBigElems = 1'000'000u;
+  d.arrays.push_back(SimArray{
+      .id = ArrayId(0),
+      .scope = ScopeId(0),
+      .name = "big_mem",
+      .full_path = "top.big_mem",
+      .elem_width = 64,
+      .elem_signed = false,
+      .elem_four_state = true,
+      .total_elems = kBigElems,
+      .elem_init = big_init,
+  });
+
+  const Logic4 wide_init =
+      Logic4::FromPlanes(96, false, {0x1111'0001u, 0x2222'0002u, 0x3333'0003u}, {0u, 0u, 0u});
+  for (uint32_t i = 1u; i <= 2000u; ++i) {
+    const bool wide = (i % 3u == 0u);
+    d.arrays.push_back(SimArray{
+        .id = ArrayId(i),
+        .scope = ScopeId(0),
+        .name = "arr_" + std::to_string(i),
+        .full_path = "top.arr_" + std::to_string(i),
+        .elem_width = wide ? 96u : 32u,
+        .elem_signed = false,
+        .elem_four_state = (i % 2u == 0u),
+        .total_elems = 16u,
+        .elem_init = wide ? wide_init : Logic4::FromU64(32, 0xA500'0000u + i, false),
+    });
+  }
+
+  const auto t0 = std::chrono::steady_clock::now();
+  Kernel kernel(d);
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+
+  EXPECT_TRUE(kernel.LayoutCertificate().valid);
+  EXPECT_EQ(kernel.State().SignalCount(), 256u);
+  EXPECT_EQ(kernel.State().ArrayCount(), 2001u);
+  EXPECT_EQ(kernel.State().ReadArrayElem(ArrayId(0), 0u).value(), big_init);
+  EXPECT_EQ(kernel.State().ReadArrayElem(ArrayId(0), kBigElems / 2u).value(), big_init);
+  EXPECT_EQ(kernel.State().ReadArrayElem(ArrayId(0), kBigElems - 1u).value(), big_init);
+  EXPECT_EQ(kernel.State().ReadArrayElem(ArrayId(3), 15u).value(), wide_init);
+  EXPECT_EQ(kernel.State().ReadArrayElem(ArrayId(2000), 15u).value().ToU64().value_or(0),
+            0xA500'0000u + 2000u);
+#ifdef NDEBUG
+  EXPECT_LT(elapsed_ms, 1000) << "Kernel construction with 1M-elem + 2k arrays took " << elapsed_ms
+                              << " ms";
+#else
+  (void)elapsed_ms;
+#endif
+}
+
 TEST(SvppSimCrvPerfTest, SimDesignTransparentStringViewLookups) {
   SimDesign d;
   d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});

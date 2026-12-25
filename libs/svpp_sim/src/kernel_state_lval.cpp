@@ -345,7 +345,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             if (auto* q = hvl_heap.GetQueue(h)) {
               const auto pos = kv.logic.ToU64();
               if (!pos || *pos > q->elems.size()) {
-                stdout_buf += "Warning: invalid queue write index\n";
+                EmitStdout("Warning: invalid queue write index\n");
               } else if (*pos < q->elems.size()) {
                 if (slice_lsb.has_value()) {
                   const Logic4 cur = q->elems[*pos].bits.Resize(q->elem_width, q->elem_signed);
@@ -367,9 +367,9 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 }
                 q->elems[*pos] = std::move(hv);
               } else if (q->max_bound && *pos >= q->max_bound) {
-                stdout_buf +=
+                EmitStdout(
                     "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 "
-                    "§7.10.5)\n";
+                    "§7.10.5)\n");
               } else if (CheckHeapBudget(HvlHeap::EstimateValueBytes(hv))) {
                 if (!hv.is_string) {
                   hv.bits = ResizeForAssign(rhs, q->elem_width, q->elem_signed);

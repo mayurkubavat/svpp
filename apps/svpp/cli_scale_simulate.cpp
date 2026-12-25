@@ -14,6 +14,7 @@
 #include "cli_cov_uvm.hpp"
 #include "cli_internal.hpp"
 #include "cli_log.hpp"
+#include "cli_log_stream.hpp"
 
 namespace svpp::cli {
 
@@ -326,6 +327,12 @@ int HandleSimulateSubcommand(int argc, char** argv) {
     run_opts.strict_time_limit = false;
   }
 
+  StreamingLogWriter stream_writer;
+  stream_writer.Attach(run_opts,
+                       !scripted_or_interactive && !json_mode && !stats_json &&
+                           in.diag_opts.format == svpp::DiagnosticFormat::kHuman,
+                       junit_path.has_value());
+
   CliSimSession sess;
   CliSimBootstrapOptions bopts;
   bopts.sim_only = sim_only;
@@ -366,6 +373,7 @@ int HandleSimulateSubcommand(int argc, char** argv) {
 
   std::string vpi_log;
   auto res = RunWithOptionalVpi(design, *sess.kernel, in, argc, argv, vpi_log);
+  stream_writer.Finish();
   sess.kernel->SetPhaseHook(nullptr);
   if (fst_path.has_value()) {
     if (auto fst_st = sess.fst_writer.Close(); !fst_st.has_value()) {
@@ -415,7 +423,7 @@ int HandleSimulateSubcommand(int argc, char** argv) {
     }
   }
 
-  const RunOutcome outcome = ClassifyRun(design, *res);
+  const RunOutcome outcome = ClassifyRun(design, *res, stream_writer.UvmErrorOverride());
   if (junit_path.has_value()) {
     const std::string tname = ResolveJunitTestName(in, snapshot_path);
     const std::vector<JunitTestCase> cases = {JunitTestCase{
@@ -439,7 +447,7 @@ int HandleSimulateSubcommand(int argc, char** argv) {
       CliPrintStdout(FormatRunJson(*res, backend_name, outcome, &err) + "\n");
     } else {
       if (!json_mode && !stats_json && in.diag_opts.format == svpp::DiagnosticFormat::kHuman) {
-        CliPrintStdout(res->stdout_text);
+        stream_writer.PrintFallbackStdout(res->stdout_text);
         if (!vpi_log.empty()) {
           CliPrintStdout(vpi_log);
         }
@@ -457,7 +465,7 @@ int HandleSimulateSubcommand(int argc, char** argv) {
   } else if (stats_json) {
     CliPrintStdout(FormatStatsJson(design, *res, backend_name, outcome) + "\n");
   } else {
-    CliPrintStdout(res->stdout_text);
+    stream_writer.PrintFallbackStdout(res->stdout_text);
     if (!vpi_log.empty()) {
       CliPrintStdout(vpi_log);
     }

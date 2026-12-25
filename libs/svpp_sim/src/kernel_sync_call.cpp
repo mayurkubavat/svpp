@@ -470,7 +470,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             }
           }
         } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
-          stdout_buf += FormatDisplay(design, state, node, locals, now);
+          EmitStdout(FormatDisplay(design, state, node, locals, now));
           if (node.kind == ir::DisplayKind::kError) {
             ++error_count;
           } else if (node.kind == ir::DisplayKind::kFatal) {

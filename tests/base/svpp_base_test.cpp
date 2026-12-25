@@ -155,6 +155,105 @@ TEST(StateBufferTest, OrthogonalForceReleaseAndArrayArenas) {
   EXPECT_TRUE(state.ReadArrayElem(mem, 99).value().HasX());
 }
 
+TEST(StateBufferTest, AddArrayGeometricFallbackAndPreReserveFastFill) {
+  // 1. Geometric fallback (no ReserveArrays call): multi-MB array followed by 2,000 varied arrays.
+  {
+    StateBuffer state;
+    const Logic4 init64 =
+        Logic4::FromPlanes(64, false, {0x1234'5678u, 0x9ABC'DEF0u}, {0x0000'00FFu, 0x0F00'0000u});
+    constexpr uint32_t kBigElems = 1'000'000u;
+    const ArrayId big = state.AddArray(64, kBigElems, false, true, init64);
+    ASSERT_TRUE(big.IsValid());
+
+    std::vector<ArrayId> small_ids;
+    small_ids.reserve(2000u);
+    const Logic4 init1w_4s = Logic4::FromWordPair(24, false, 0x00A5'5A3Cu, 0x000F'0000u);
+    const Logic4 init1w_2s = Logic4::FromU64(32, 0xCAFE'BABEu, false);
+    const Logic4 init3w = Logic4::FromPlanes(80, false, {0x1111'2222u, 0x3333'4444u, 0x0000'5555u},
+                                             {0x0000'0001u, 0x0000'0002u, 0x0000'0004u});
+    const Logic4 init4w = Logic4::FromPlanes(
+        128, false, {0xAAAA'0001u, 0xBBBB'0002u, 0xCCCC'0003u, 0xDDDD'0004u}, {0u, 0u, 0u, 0u});
+
+    for (uint32_t i = 0; i < 2000u; ++i) {
+      ArrayId id;
+      switch (i % 5u) {
+        case 0u:
+          id = state.AddArray(24, 17u, false, true, init1w_4s);
+          break;
+        case 1u:
+          id = state.AddArray(32, 1u, false, false, init1w_2s);
+          break;
+        case 2u:
+          id = state.AddArray(80, 37u, false, true, init3w);
+          break;
+        case 3u:
+          id = state.AddArray(128, 5u, false, false, init4w);
+          break;
+        default:
+          id = state.AddArray(16, 0u, false, true, Logic4::AllX(16));
+          break;
+      }
+      ASSERT_TRUE(id.IsValid()) << "failed at array index " << i;
+      small_ids.push_back(id);
+    }
+
+    auto cert = state.BuildLayoutCertificate();
+    ASSERT_TRUE(cert.has_value()) << cert.error().Format();
+    EXPECT_TRUE(cert->Covers(state));
+
+    // Verify first, middle, and last elements of the 1M-element array.
+    for (uint32_t idx : {0u, 1u, kBigElems / 2u, kBigElems - 2u, kBigElems - 1u}) {
+      auto elem = state.ReadArrayElem(big, idx);
+      ASSERT_TRUE(elem.has_value());
+      EXPECT_EQ(*elem, init64) << "mismatch at big[" << idx << "]";
+    }
+
+    // Verify representative small/multi-word arrays across first/middle/last elements.
+    for (uint32_t idx : {0u, 8u, 16u}) {
+      EXPECT_EQ(state.ReadArrayElem(small_ids[0], idx).value(), init1w_4s);
+      EXPECT_EQ(state.ReadArrayElem(small_ids[1995], idx).value(), init1w_4s);
+    }
+    EXPECT_EQ(state.ReadArrayElem(small_ids[1], 0u).value(), init1w_2s);
+    for (uint32_t idx : {0u, 18u, 36u}) {
+      EXPECT_EQ(state.ReadArrayElem(small_ids[2], idx).value(), init3w);
+      EXPECT_EQ(state.ReadArrayElem(small_ids[1997], idx).value(), init3w);
+    }
+    for (uint32_t idx : {0u, 2u, 4u}) {
+      EXPECT_EQ(state.ReadArrayElem(small_ids[3], idx).value(), init4w);
+      EXPECT_EQ(state.ReadArrayElem(small_ids[1998], idx).value(), init4w);
+    }
+    // Zero-element array returns AllX on OOB read.
+    EXPECT_TRUE(state.ReadArrayElem(small_ids[4], 0u).value().HasX());
+  }
+
+  // 2. Explicit ReserveSignals + ReserveArrays eliminates reallocations completely.
+  {
+    StateBuffer state;
+    state.ReserveSignals(64u, 128u);
+    state.ReserveArrays(100u, 100u * 3u * 64u);
+
+    const SignalId s0 = state.AddSignal(64, false, true, Logic4::FromU64(64, 0x11223344ULL));
+    const ArrayId a0 = state.AddArray(96, 64, false, true,
+                                      Logic4::FromPlanes(96, false, {1u, 2u, 3u}, {0u, 0u, 0u}));
+    ASSERT_TRUE(s0.IsValid() && a0.IsValid());
+    const uint32_t* sig_ptr = state.ValWords().data();
+    const uint32_t* arr_ptr = state.ArrayValWords().data();
+
+    for (uint32_t i = 1u; i < 64u; ++i) {
+      ASSERT_TRUE(state.AddSignal(64, false, true, Logic4::FromU64(64, i)).IsValid());
+    }
+    for (uint32_t i = 1u; i < 100u; ++i) {
+      const Logic4 init96 = Logic4::FromPlanes(96, false, {i, i + 1u, i + 2u}, {0u, 0u, 0u});
+      ASSERT_TRUE(state.AddArray(96, 64, false, true, init96).IsValid());
+    }
+    EXPECT_EQ(state.ValWords().data(), sig_ptr);
+    EXPECT_EQ(state.ArrayValWords().data(), arr_ptr);
+    EXPECT_EQ(state.ReadEffective(s0).value().ToU64(), 0x11223344ULL);
+    const Logic4 expect_last = Logic4::FromPlanes(96, false, {99u, 100u, 101u}, {0u, 0u, 0u});
+    EXPECT_EQ(state.ReadArrayElem(ArrayId(99u), 63u).value(), expect_last);
+  }
+}
+
 #ifdef SVPP_HAS_TASKFLOW
 TEST(ParallelLogTest, TaskflowDisjointPartitionLogsAreRaceFree) {
   constexpr size_t kPartitions = 8;

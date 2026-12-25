@@ -42,6 +42,11 @@ Result<RunResult> Kernel::Run() {
 
 Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
   const auto wall_start = std::chrono::steady_clock::now();
+  struct StdoutFlushGuard {
+    Kernel::Impl* self;
+    ~StdoutFlushGuard() { self->FlushStdout(); }
+  };
+  const StdoutFlushGuard stdout_flush_guard{this};
   const ir::SimDesign& design = owner_kernel_->design_;
   const RunOptions& options = owner_kernel_->options_;
   StateBuffer& state = owner_kernel_->state_;
@@ -397,7 +402,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         std::vector<StrobeEntry> strobes = std::move(strobe_queue);
         strobe_queue.clear();
         for (const auto& entry : strobes) {
-          stdout_buf += FormatDisplay(design, state, *entry.stmt, entry.locals_snapshot, now);
+          EmitStdout(FormatDisplay(design, state, *entry.stmt, entry.locals_snapshot, now));
         }
       }
       if (!file_strobe_queue.empty()) {

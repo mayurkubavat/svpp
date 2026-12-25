@@ -584,6 +584,28 @@ struct Kernel::Impl : detail::SvaRuntimeState,
 
   VcdWriter vcd;
   std::string stdout_buf;
+  bool capture_stdout = true;
+  std::function<void(std::string_view)> stdout_sink;
+  std::function<void()> stdout_flush_sink;
+
+  void EmitStdout(std::string_view text) {
+    if (text.empty()) {
+      return;
+    }
+    if (capture_stdout) {
+      stdout_buf.append(text);
+    }
+    if (stdout_sink) {
+      stdout_sink(text);
+    }
+  }
+
+  void FlushStdout() noexcept {
+    if (stdout_flush_sink) {
+      stdout_flush_sink();
+    }
+  }
+
   bool initialized = false;
   SimTermState term_state = SimTermState::kRunning;
   SimRegion current_region = SimRegion::kPreponed;

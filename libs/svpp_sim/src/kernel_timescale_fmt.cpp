@@ -228,9 +228,9 @@ void Kernel::Impl::ExecTimeSysTask(const ir::SimDesign& design, const StateBuffe
     const std::string scope_name = (sid.IsValid() && sid.Index() < design.scopes.size())
                                        ? design.scopes[sid.Index()].full_path
                                        : "$root";
-    stdout_buf +=
-        fmt::format("Time scale of ({}) is {} / {}\n", scope_name,
-                    FormatTimescaleUnitStr(ts.unit_exp), FormatTimescaleUnitStr(ts.precision_exp));
+    EmitStdout(fmt::format("Time scale of ({}) is {} / {}\n", scope_name,
+                           FormatTimescaleUnitStr(ts.unit_exp),
+                           FormatTimescaleUnitStr(ts.precision_exp)));
     return;
   }
 

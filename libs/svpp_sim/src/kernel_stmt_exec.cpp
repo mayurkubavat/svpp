@@ -36,12 +36,12 @@ void Kernel::Impl::ExecFinishOrStop(const ir::SimDesign& design, const StateBuff
     const int64_t diag_lvl = static_cast<int64_t>(lv.logic.Resize(64, true).ToU64().value_or(1u));
     const std::string_view task_name = node.is_stop ? "$stop" : "$finish";
     if (diag_lvl == 1) {
-      stdout_buf += fmt::format("{} called at time {}{}\n", task_name, now,
-                                loc_str.empty() ? std::string{} : fmt::format(" ({})", loc_str));
+      EmitStdout(fmt::format("{} called at time {}{}\n", task_name, now,
+                             loc_str.empty() ? std::string{} : fmt::format(" ({})", loc_str)));
     } else if (diag_lvl >= 2) {
-      stdout_buf +=
-          fmt::format("{} called at time {}{}, deltas={}\n", task_name, now,
-                      loc_str.empty() ? std::string{} : fmt::format(" ({})", loc_str), delta_count);
+      EmitStdout(fmt::format("{} called at time {}{}, deltas={}\n", task_name, now,
+                             loc_str.empty() ? std::string{} : fmt::format(" ({})", loc_str),
+                             delta_count));
     }
   }
   if (node.is_stop) {
@@ -489,7 +489,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                      node.kind == ir::DisplayKind::kMonitorOff) {
             HandleMonitorStmt(node, pid);
           } else {
-            stdout_buf += FormatDisplay(design, state, node, procs[pid.Index()].locals, now);
+            EmitStdout(FormatDisplay(design, state, node, procs[pid.Index()].locals, now));
             if (node.kind == ir::DisplayKind::kError) {
               ++error_count;
             } else if (node.kind == ir::DisplayKind::kFatal) {

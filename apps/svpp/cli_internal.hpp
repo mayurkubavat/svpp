@@ -176,7 +176,8 @@ struct RunOutcome {
   uint32_t failure_line = 0;
 };
 
-RunOutcome ClassifyRun(const svpp::ir::SimDesign& design, const svpp::sim::RunResult& res);
+RunOutcome ClassifyRun(const svpp::ir::SimDesign& design, const svpp::sim::RunResult& res,
+                       std::optional<bool> uvm_report_errors_override = std::nullopt);
 const char* VerdictName(RunVerdict verdict);
 [[nodiscard]] int ExitCodeForRun(const RunOutcome& outcome, bool strict_time_limit_hit) noexcept;
 void EmitRunVerdictStderr(const svpp::sim::RunResult& res, const RunOutcome& outcome,

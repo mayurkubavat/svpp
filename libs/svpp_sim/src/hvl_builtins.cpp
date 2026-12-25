@@ -298,7 +298,7 @@ void Kernel::Impl::EnforceQueueBound(QueueSlot& q) {
   if (!q.max_bound || q.elems.size() <= q.max_bound) {
     return;
   }
-  stdout_buf += "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n";
+  EmitStdout("Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
   q.BeforeErase(q.max_bound, q.elems.size() - q.max_bound);
   while (q.elems.size() > q.max_bound) {
     hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(q.elems.back()));
@@ -328,13 +328,13 @@ Status Kernel::Impl::ExecQueueBuiltinStmt(const ir::SimDesign& design, const Sta
     // Evaluating an argument may have allocated another queue.
     q = hvl_heap.GetQueue(handle);
     if (insert && (!index || *index > q->elems.size())) {
-      stdout_buf += "Warning: invalid queue insertion index\n";
+      EmitStdout("Warning: invalid queue insertion index\n");
       return OkStatus();
     }
     const size_t pos = index.value_or(node.method == "push_front" ? 0u : q->elems.size());
     if (q->max_bound && pos >= q->max_bound) {
-      stdout_buf +=
-          "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n";
+      EmitStdout(
+          "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
       return OkStatus();
     }
     HvlValue hv =
