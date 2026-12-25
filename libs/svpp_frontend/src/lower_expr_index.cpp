@@ -598,4 +598,43 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
   return LowerPackedBitSelect(node, sidx, fb, pkg_ctx, expr.loc);
 }
 
+ir::IrExprPtr Lowerer::BuildPackedBitLsbExpr(ir::IrExprPtr base_idx, const OuterPackedDim& dim,
+                                             int64_t elem_off, SourceLoc loc) const {
+  ir::IrExprPtr phys = std::make_unique<ir::IrExpr>(ir::IrExpr{
+      .node = ir::CastIrExpr{.target_width = 64u,
+                             .target_signed = true,
+                             .self_determined_operand = true,
+                             .operand = std::move(base_idx)},
+      .loc = loc,
+  });
+  if (dim.dim_descending) {
+    const int64_t net_off = elem_off - static_cast<int64_t>(dim.dim_lsb);
+    if (net_off != 0) {
+      phys = std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kAdd,
+                                   .lhs = std::move(phys),
+                                   .rhs = MakeConstI64(net_off, loc)},
+          .loc = loc,
+      });
+    }
+  } else {
+    const int64_t anchor = static_cast<int64_t>(dim.dim_lsb) - elem_off;
+    phys = std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kSub,
+                                 .lhs = MakeConstI64(anchor, loc),
+                                 .rhs = std::move(phys)},
+        .loc = loc,
+    });
+  }
+  if (dim.elem_width > 1u) {
+    phys = std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kMul,
+                                 .lhs = std::move(phys),
+                                 .rhs = MakeConstI64(static_cast<int64_t>(dim.elem_width), loc)},
+        .loc = loc,
+    });
+  }
+  return phys;
+}
+
 }  // namespace svpp::frontend::detail

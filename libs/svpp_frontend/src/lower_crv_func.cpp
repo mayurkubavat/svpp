@@ -48,36 +48,6 @@ struct ScopedPureDepth {
   ScopedPureDepth() noexcept { ++g_crv_pure_inline_depth; }
   ~ScopedPureDepth() noexcept { --g_crv_pure_inline_depth; }
 };
-struct RestoreCls {
-  ClassId &s, p;
-  ~RestoreCls() noexcept { s = p; }
-};
-struct ScopedPureFnCtx {
-  const std::vector<lang::ImportDecl>*& imp_slot;
-  const std::vector<lang::ImportDecl>* prev_imp;
-  std::vector<lang::ImportDecl> owned_imps;
-  std::unordered_map<std::string, lang::ResolvedType>& td_slot;
-  std::unordered_map<std::string, lang::ResolvedType> prev_tds;
-  ScopedPureFnCtx(const std::vector<lang::ImportDecl>*& is,
-                  const lang::CompactVector<lang::ImportDecl>& add,
-                  std::unordered_map<std::string, lang::ResolvedType>& tds, bool reset_outer)
-      : imp_slot(is), prev_imp(is), td_slot(tds), prev_tds(tds) {
-    if (reset_outer) {
-      td_slot.clear();
-      owned_imps.assign(add.begin(), add.end());
-      imp_slot = owned_imps.empty() ? nullptr : &owned_imps;
-    } else if (!add.empty()) {
-      if (prev_imp)
-        owned_imps = *prev_imp;
-      owned_imps.insert(owned_imps.end(), add.begin(), add.end());
-      imp_slot = &owned_imps;
-    }
-  }
-  ~ScopedPureFnCtx() {
-    imp_slot = prev_imp;
-    td_slot = std::move(prev_tds);
-  }
-};
 using CEPtr = ir::ConstraintExprPtr;
 using PureEnv = std::unordered_map<std::string, CEPtr>;
 using PureVT = std::unordered_map<std::string, lang::ResolvedType>;
@@ -328,8 +298,8 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
     const size_t sep = decl.name.rfind("::");
     const std::string fn_bare = (sep != std::string::npos) ? decl.name.substr(sep + 2u) : decl.name;
     const ScopedPkgCtx pkg_guard(current_pkg_ctx_, ps.pkg_name);
-    const RestoreCls cls_guard{current_class_, std::exchange(current_class_, ps.owner_class)};
-    ScopedPureFnCtx fn_ctx(active_local_imports_, decl.local_imports, block_typedefs_, true);
+    const ScopedClassCtx cls_guard(current_class_, ps.owner_class);
+    const ScopedScopeState fn_ctx(active_local_imports_, decl.local_imports, block_typedefs_, true);
     for (const lang::TypedefDecl& td : decl.local_typedefs)
       if (!td.name.empty())
         block_typedefs_.insert_or_assign(td.name, ResolveDataTypeFull(td.type, ps.scope_idx));
@@ -606,8 +576,8 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
             if constexpr (std::is_same_v<T, lang::EmptyStmt>)
               return true;
             else if constexpr (std::is_same_v<T, lang::BlockStmt>) {
-              ScopedPureFnCtx blk_ctx(active_local_imports_, n.local_imports, block_typedefs_,
-                                      false);
+              const ScopedScopeState blk_ctx(active_local_imports_, n.local_imports,
+                                             block_typedefs_, false);
               for (const auto& td : n.local_typedefs)
                 if (td && !td->name.empty())
                   block_typedefs_.insert_or_assign(td->name,

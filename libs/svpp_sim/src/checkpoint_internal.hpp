@@ -368,6 +368,10 @@ struct RawCheckpointFile {
 [[nodiscard]] Result<RawCheckpointFile> ReadAndVerifyCheckpointFile(
     const std::filesystem::path& path);
 
+void WriteStateBufferSection(BinWriter& w, const ir::SimDesign& design, const StateBuffer& state);
+[[nodiscard]] Status ReadStateBufferSection(BinReader& r, const ir::SimDesign& design,
+                                            StateBuffer& state);
+
 void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap);
 [[nodiscard]] Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs,
                                         size_t nclasses);

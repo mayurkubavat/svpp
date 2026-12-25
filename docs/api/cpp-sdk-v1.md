@@ -54,7 +54,7 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | `svpp_ai` | 2 | `ToolExecutionResult`, `ToolCallEvent`, `ToolDoneEvent`, `ChatUiToolRecord`, `ChatUiMessage`, `ChatThread`, `AgentTurnCallbacks`, `AgentTurnResult` ... |
 | `svpp_ams` | 1 | `ScaCosimAdapter` |
 | `svpp_base` | 9 | `SignalLayout`, `ArrayLayout`, `BranchKind`, `StagedBranch`, `StagedWrite`, `StagedArrayWrite`, `PartitionWriteLog`, `DesignLayoutCertificate` ... |
-| `svpp_control` | 1 | `DumpFormat`, `SignalRadix`, `DumpDatabaseInfo`, `WaveDumpManager`, `ControlPolicy`, `ForceMode`, `StopAction`, `SignalReadResult` ... |
+| `svpp_control` | 1 | `DumpFormat`, `SignalRadix`, `DbState`, `DumpDatabaseInfo`, `WaveDumpManager`, `ControlPolicy`, `ForceMode`, `StopAction` ... |
 | `svpp_crave` | 1 | `CraveBackend`, `CraveOptions` |
 | `svpp_dpi` | 1 | `ScopedOpenArrayHandle`, `BoxDeleter`, `DpiLibrary`, `DpiScopeTable`, `ScopeEntry`, `ExportFullEntry`, `DpiRuntime` |
 | `svpp_fc4sc` | 1 | — |

@@ -131,6 +131,22 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
         if (const auto* td = scopes_[*sidx].elab->FindTypedef(dt.type_name); td != nullptr) {
           return finalize(*td);
         }
+      } else if (!sidx.has_value()) {
+        if (current_class_.IsValid() && current_class_.Index() < class_owner_inst_by_id_.size()) {
+          if (const lang::ElaboratedInstance* owner =
+                  class_owner_inst_by_id_[current_class_.Index()];
+              owner != nullptr) {
+            if (const auto* td = owner->FindTypedef(dt.type_name); td != nullptr) {
+              return finalize(*td);
+            }
+          }
+        }
+        if (elab_.unit_scope != nullptr) {
+          if (const auto tit = elab_.unit_scope->typedefs.find(dt.type_name);
+              tit != elab_.unit_scope->typedefs.end()) {
+            return finalize(tit->second);
+          }
+        }
       }
       for (const auto& [pname, _] : elab_.packages) {
         if (pname == current_pkg_ctx_) {
@@ -479,46 +495,6 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
     }
   }
   return OkStatus();
-}
-
-ir::IrExprPtr Lowerer::LowerClassConstArrayToCollection(const ClassConstArrayParam& arr,
-                                                        SourceLoc loc) const {
-  ir::CollectionLitIrExpr clit;
-  clit.kind = ir::HvlKind::kDynArray;
-  const bool is_str = (arr.elem_type.kind == lang::BaseTypeKind::kString) ||
-                      (arr.elem_type.width == 0u && !arr.elems.empty() &&
-                       std::holds_alternative<std::string>(arr.elems[0]));
-  if (is_str) {
-    clit.elem_width = 64u;
-    clit.elem_is_string = true;
-  } else if (arr.elem_type.kind == lang::BaseTypeKind::kReal) {
-    clit.elem_width = 64u;
-  } else if (arr.elem_type.width > 0u) {
-    clit.elem_width = arr.elem_type.width;
-    clit.elem_signed = arr.elem_type.is_signed;
-  } else if (!arr.elems.empty()) {
-    if (const auto* lv = std::get_if<Logic4>(&arr.elems[0])) {
-      clit.elem_width = lv->Width();
-      clit.elem_signed = lv->IsSigned();
-    } else if (std::holds_alternative<double>(arr.elems[0])) {
-      clit.elem_width = 64u;
-    }
-  }
-  clit.elems.reserve(arr.elems.size());
-  for (const lang::ConstValue& el : arr.elems) {
-    if (const auto* lv = std::get_if<Logic4>(&el))
-      clit.elems.push_back(std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::ConstExpr{.value = *lv}, .loc = loc}));
-    else if (const auto* sv = std::get_if<std::string>(&el))
-      clit.elems.push_back(std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::StringConstExpr{.value = *sv}, .loc = loc}));
-    else if (const auto* rv = std::get_if<double>(&el))
-      clit.elems.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::ConstExpr{.value = Logic4::FromU64(64u, std::bit_cast<uint64_t>(*rv), false),
-                                .is_real = true},
-          .loc = loc}));
-  }
-  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(clit), .loc = loc});
 }
 
 std::vector<Logic4> Lowerer::LookupConstraintConstArray(const lang::IdentExpr& aid,

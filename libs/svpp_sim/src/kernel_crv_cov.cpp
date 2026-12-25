@@ -371,7 +371,6 @@ void Kernel::Impl::SampleCovergroupInstance(const ir::SimDesign& design, const S
   auto res = owner_kernel_->coverage_->Sample(slot->collector_handle, now, vals);
   if (!res.has_value()) {
     runtime_error = std::move(res).error();
-    stop_requested = true;
     return;
   }
   for (IllegalBinHit& hit : *res) {
@@ -392,7 +391,6 @@ void Kernel::Impl::ExecCovDbStmt(const ir::SimDesign& design, const StateBuffer&
   if (!owner_kernel_->options_.allow_sv_file_io) {
     runtime_error =
         Error::Make(ErrorCode::kIo, "Simulator file I/O disabled for coverage database");
-    stop_requested = true;
     return;
   }
   const EvalVal pv = EvalExpr(design, state, *stmt.path_expr, locals, now, rec_depth + 1);
@@ -405,13 +403,11 @@ void Kernel::Impl::ExecCovDbStmt(const ir::SimDesign& design, const StateBuffer&
     auto res = owner_kernel_->coverage_->LoadUcis(path);
     if (!res.has_value()) {
       runtime_error = std::move(res).error();
-      stop_requested = true;
     }
   } else {
     auto st = owner_kernel_->coverage_->SetDbName(path);
     if (!st.has_value()) {
       runtime_error = std::move(st).error();
-      stop_requested = true;
     }
   }
 }

@@ -18,6 +18,7 @@
 #pragma once
 
 #include <algorithm>
+#include <cassert>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -222,6 +223,33 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     std::shared_ptr<const uint8_t> queue_token;
   };
 
+  /// IEEE 1800-2023 §4.4 scheduling regions matching `EDA-Lean/Spec/IEEE1800/SchedulerSem.lean`.
+  enum class SimRegion : uint8_t {
+    kPreponed = 0,
+    kActive = 1,
+    kInactive = 2,
+    kNba = 3,
+    kObserved = 4,
+    kReactive = 5,
+    kReInactive = 6,
+    kReNba = 7,
+    kPostponed = 8,
+  };
+
+  /// Cold out-of-line payload owned by `ExecFrame` only for `kTaskCall` and `kDpiTaskResume`.
+  struct TaskCallPayload {
+    const std::vector<std::optional<ir::IrLvalue>>* out_lvals = nullptr;
+    std::vector<std::optional<RefBinding>> ref_bindings;  ///< Live `ref` arg bindings.
+    std::vector<Logic4> saved_locals;                     ///< Caller locals restored on return.
+    std::vector<uint32_t> saved_shared_local_cells;       ///< Caller shared-cell table restored.
+    std::shared_ptr<DpiTaskFiberSession> dpi_fiber;
+    std::vector<DpiArgVal> dpi_export_result_args;
+    DpiArgVal dpi_export_result_ret;
+    ObjectId saved_this = ObjectId::Invalid();  ///< Caller `this` handle restored.
+    uint32_t dpi_export_sub_id = 0;
+    int32_t prev_task_frame_idx = -1;  ///< Previous enclosing `kTaskCall` frame index.
+  };
+
   /// Procedural execution stack frame (supports arbitrary suspension inside tasks & loops).
   struct ExecFrame {
     enum class Kind : uint8_t {
@@ -237,56 +265,152 @@ struct Kernel::Impl : detail::SvaRuntimeState,
       kDpiTaskResume,
     };
     Kind kind = Kind::kStmt;
-    const ir::IrStmt* stmt = nullptr;
-    size_t index = 0;            ///< Next statement index in block/task, or phase in `For`/`While`.
-    int64_t remaining = 0;       ///< Remaining count for `Repeat` or `CycleDelay` (`##N`).
     uint32_t subprogram_id = 0;  ///< For `kTaskCall` or `kDpiTaskResume` (import subprogram ID).
-    const std::vector<std::optional<ir::IrLvalue>>* out_lvals = nullptr;
-    std::vector<std::optional<RefBinding>> ref_bindings;  ///< Live `ref` arg bindings.
-    std::vector<Logic4> saved_locals;                ///< Caller locals restored on task return.
-    std::vector<uint32_t> saved_shared_local_cells;  ///< Caller shared-cell table restored.
-    ObjectId saved_this = ObjectId::Invalid();       ///< Caller `this` handle restored.
+    const ir::IrStmt* stmt = nullptr;
+    size_t index = 0;       ///< Next statement index in block/task, or phase in `For`/`While`.
+    int64_t remaining = 0;  ///< Remaining count for `Repeat` or `CycleDelay` (`##N`).
+    std::unique_ptr<TaskCallPayload> payload;  ///< Cold payload for `kTaskCall`/`kDpiTaskResume`.
     SignalId cycle_clk = SignalId::Invalid();
     ir::IrEdge cycle_edge = ir::IrEdge::kPosedge;
-    std::shared_ptr<DpiTaskFiberSession> dpi_fiber;
-    uint32_t dpi_export_sub_id = 0;
-    std::vector<DpiArgVal> dpi_export_result_args;
-    DpiArgVal dpi_export_result_ret;
+
+    [[nodiscard]] TaskCallPayload& EnsurePayload() {
+      if (payload == nullptr) {
+        payload = std::make_unique<TaskCallPayload>();
+      }
+      return *payload;
+    }
+    [[nodiscard]] const TaskCallPayload* Payload() const noexcept { return payload.get(); }
+  };
+  static_assert(sizeof(ExecFrame) <= 64, "ExecFrame must remain compact (<= 64 B)");
+
+  enum class ProcLifecycle : uint8_t {
+    kReady = 0,
+    kRunning = 1,
+    kBlocked = 2,
+    kFinished = 3,
+    kKilled = 4,
   };
 
+  enum class ProcWaitKind : uint8_t {
+    kNone = 0,
+    kEvent = 1,
+    kDelay = 2,
+    kInactiveZero = 3,
+    kFork = 4,
+    kSemaphore = 5,
+    kMailbox = 6,
+    kCondWait = 7,
+    kAwait = 8,
+    kExpect = 9,
+    kCycleDelay = 10,
+    kWaitOrder = 11,
+  };
+
+  enum class SimTermState : uint8_t {
+    kRunning = 0,
+    kFinishedBySysTask = 1,
+    kStoppedBySvStop = 2,
+    kStoppedExternally = 3,
+    kEventExhausted = 4,
+  };
+
+  // Alignment-packed (8-byte -> 4-byte -> 1-byte) to minimize padding holes.
   struct ProcRuntime {
     std::vector<ExecFrame> frames;
     std::vector<Logic4> locals;
     std::vector<uint32_t>
         shared_local_cells;  ///< Parallel to `locals`: >0 => `HvlHeap::local_cells_`.
+    std::vector<ProcessId> await_waiters;
+    std::unique_ptr<std::vector<ProcessId>> child_procs;  ///< Live forked children (lazy alloc).
+    uint64_t last_deferred_assert_time = UINT64_MAX;
+    uint64_t rng_state = 0;  ///< Per-process RNG state (IEEE §9.7 / §18.14).
     std::optional<uint32_t>
-        origin_subprogram_id;  ///< Enclosing subprogram for `fork` inside task/func.
-    bool active = false;
-    bool finished = false;
-    bool suspended = false;
-    bool resume_pending =
-        false;  ///< Ready event/delay fired while `suspended == true` (IEEE §9.7).
-    bool killed = false;
-    bool waiting_event = false;
-    bool pending_ambiguous_edge = false;
-    bool pending_definite_edge = false;
-    bool waiting_delay = false;
-    bool queued_active = false;
-    bool is_reactive = false;
+        origin_subprogram_id;            ///< Enclosing subprogram for `fork` inside task/func.
+    int32_t active_task_frame_idx = -1;  ///< Cached index of topmost `kTaskCall` frame, or -1.
     ScopeId owner_scope = ScopeId::Invalid();
     ScopeId program_scope = ScopeId::Invalid();
     SignalId last_clock_sig = SignalId::Invalid();
-    ir::IrEdge last_clock_edge = ir::IrEdge::kPosedge;
-    uint64_t last_deferred_assert_time = UINT64_MAX;
     ProcessId parent_proc = ProcessId::Invalid();
     uint32_t fork_group_id = 0;
-    bool waiting_fork = false;
     uint32_t waiting_fork_group = 0;  ///< 0 = any group (`wait fork`), >0 = specific `fork..join`.
-    bool wait_any_mode = false;
     ObjectId current_this = ObjectId::Invalid();
-    std::vector<ProcessId> await_waiters;
-    uint64_t rng_state = 0;  ///< Per-process RNG state (IEEE §9.7 / §18.14).
+    ProcLifecycle lifecycle = ProcLifecycle::kReady;
+    ProcWaitKind wait_kind = ProcWaitKind::kNone;
+    ir::IrEdge last_clock_edge = ir::IrEdge::kPosedge;
+    bool suspended = false;
+    bool resume_pending =
+        false;  ///< Ready event/delay fired while `suspended == true` (IEEE §9.7).
+    bool pending_ambiguous_edge = false;
+    bool pending_definite_edge = false;
+    bool queued_active = false;
+    bool is_reactive = false;
+    bool wait_any_mode = false;
     bool rng_initialized = false;
+
+    void PushTaskCallFrame(ExecFrame&& f) {
+      assert(f.kind == ExecFrame::Kind::kTaskCall);
+      f.EnsurePayload().prev_task_frame_idx = active_task_frame_idx;
+      active_task_frame_idx = static_cast<int32_t>(frames.size());
+      frames.push_back(std::move(f));
+    }
+
+    void PopFrame() noexcept {
+      assert(!frames.empty());
+      const int32_t top_idx = static_cast<int32_t>(frames.size() - 1u);
+      if (top_idx == active_task_frame_idx) {
+        active_task_frame_idx =
+            (frames.back().payload != nullptr) ? frames.back().payload->prev_task_frame_idx : -1;
+      }
+      frames.pop_back();
+    }
+
+    void RecomputeActiveTaskFrameIdx() noexcept {
+      int32_t prev = -1;
+      for (size_t i = 0; i < frames.size(); ++i) {
+        if (frames[i].kind == ExecFrame::Kind::kTaskCall) {
+          if (frames[i].payload != nullptr) {
+            frames[i].payload->prev_task_frame_idx = prev;
+          }
+          prev = static_cast<int32_t>(i);
+        }
+      }
+      active_task_frame_idx = prev;
+    }
+
+    [[nodiscard]] bool VerifyActiveTaskFrameIdx() const noexcept {
+      int32_t expected = -1;
+      for (size_t i = frames.size(); i-- > 0;) {
+        if (frames[i].kind == ExecFrame::Kind::kTaskCall) {
+          expected = static_cast<int32_t>(i);
+          break;
+        }
+      }
+      return expected == active_task_frame_idx;
+    }
+
+    void AddChildProc(ProcessId child) {
+      if (child_procs == nullptr) {
+        child_procs = std::make_unique<std::vector<ProcessId>>();
+      }
+      child_procs->push_back(child);
+    }
+
+    [[nodiscard]] bool IsTerminal() const noexcept {
+      return lifecycle == ProcLifecycle::kFinished || lifecycle == ProcLifecycle::kKilled;
+    }
+    [[nodiscard]] bool IsFinished() const noexcept { return lifecycle == ProcLifecycle::kFinished; }
+    [[nodiscard]] bool IsKilled() const noexcept { return lifecycle == ProcLifecycle::kKilled; }
+    [[nodiscard]] bool IsBlocked() const noexcept { return lifecycle == ProcLifecycle::kBlocked; }
+    [[nodiscard]] bool IsBlockedOn(ProcWaitKind kind) const noexcept {
+      return lifecycle == ProcLifecycle::kBlocked && wait_kind == kind;
+    }
+    [[nodiscard]] bool IsReady() const noexcept { return lifecycle == ProcLifecycle::kReady; }
+    [[nodiscard]] bool CheckInvariant() const noexcept {
+      if (lifecycle == ProcLifecycle::kBlocked) {
+        return wait_kind != ProcWaitKind::kNone;
+      }
+      return wait_kind == ProcWaitKind::kNone;
+    }
   };
 
   std::vector<ProcRuntime> procs;
@@ -327,8 +451,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     ScopeId owner_scope = ScopeId::Invalid();
   };
 
-  struct TimeSlot {
-    std::vector<ProcessId> wake_procs;
+  /// Cold out-of-line queues owned lazily by `TimeSlot` only when non-delay events are scheduled.
+  struct TimeSlotExtras {
     std::vector<std::pair<uint32_t, bool>>
         delayed_event_triggers;  ///< `{event_handle, is_reactive}`.
     std::vector<NbaSignalWrite> delayed_nba_signals;
@@ -342,6 +466,19 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     std::vector<Kernel::ExternalCallback> ro_synch_callbacks;
     std::vector<Kernel::ExternalCallback> end_of_sim_time_callbacks;
   };
+
+  struct TimeSlot {
+    std::vector<ProcessId> wake_procs;
+    std::unique_ptr<TimeSlotExtras> extras;
+
+    [[nodiscard]] TimeSlotExtras& EnsureExtras() {
+      if (extras == nullptr) {
+        extras = std::make_unique<TimeSlotExtras>();
+      }
+      return *extras;
+    }
+  };
+  static_assert(sizeof(TimeSlot) <= 32, "TimeSlot must remain compact (<= 32 B)");
 
   struct WaitOrderWaiter {
     ProcessId proc = ProcessId::Invalid();
@@ -420,15 +557,167 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   VcdWriter vcd;
   std::string stdout_buf;
   bool initialized = false;
-  bool finalized = false;
-  bool finished = false;
+  SimTermState term_state = SimTermState::kRunning;
+  SimRegion current_region = SimRegion::kPreponed;
+  bool final_blocks_ran = false;
+  bool running_final_blocks = false;
+  bool final_stop_requested = false;
   bool time_slot_settled = false;
   bool preponed_captured = false;
+  bool needs_preponed_signals = false;
+  bool needs_preponed_arrays = false;
   bool pre_timestep_ran_at_now = false;
-  bool stop_requested = false;
-  bool stopped_by_sv_stop = false;
-  bool stopped_externally = false;
   bool active_slice_interactive = false;
+
+  void CapturePreponedState(const StateBuffer& state) {
+    if (!needs_preponed_signals && !needs_preponed_arrays) {
+      preponed_captured = false;
+      return;
+    }
+    if (needs_preponed_arrays) {
+      preponed_state.CopyAllPlanesFrom(state);
+    } else {
+      preponed_state.CopySignalPlanesFrom(state);
+    }
+    preponed_captured = true;
+  }
+
+  /// @brief Statement-boundary GC safe point (inline fast-path check).
+  void MaybeRunAutoGc() {
+    if (owner_kernel_ == nullptr || sync_call_depth > 0u) {
+      return;
+    }
+    const RunOptions& opts = owner_kernel_->options_;
+    if (!opts.enable_hvl_gc || opts.hvl_gc_threshold == 0u) {
+      return;
+    }
+    if (hvl_heap.AllocsSinceGc() >= opts.hvl_gc_threshold) [[unlikely]] {
+      (void)CollectGarbageNow();
+    }
+  }
+
+  [[nodiscard]] bool ShouldHaltExecution() const noexcept {
+    if (runtime_error.has_value()) {
+      return true;
+    }
+    if (running_final_blocks) {
+      return final_stop_requested;
+    }
+    return term_state != SimTermState::kRunning;
+  }
+
+  void RequestSystemFinish() noexcept {
+    if (running_final_blocks) {
+      final_stop_requested = true;
+      return;
+    }
+    if (term_state == SimTermState::kRunning) {
+      term_state = SimTermState::kFinishedBySysTask;
+    }
+  }
+
+  void RequestSvStop() noexcept {
+    if (running_final_blocks) {
+      final_stop_requested = true;
+      return;
+    }
+    if (term_state == SimTermState::kRunning) {
+      term_state = SimTermState::kStoppedBySvStop;
+    }
+  }
+
+  void RequestExternalStop() noexcept {
+    if (running_final_blocks) {
+      final_stop_requested = true;
+      return;
+    }
+    term_state = SimTermState::kStoppedExternally;
+  }
+
+  void AdvanceNowTo(uint64_t t, bool settled = false) noexcept {
+    owner_kernel_->now_ = t;
+    current_delta = 0;
+    current_region = SimRegion::kPreponed;
+    time_slot_settled = settled;
+    preponed_captured = false;
+    pre_timestep_ran_at_now = false;
+  }
+
+  void BlockProcess(ProcessId pid, ProcWaitKind kind) noexcept {
+    assert(pid.IsValid() && pid.Index() < procs.size());
+    assert(kind != ProcWaitKind::kNone);
+    ProcRuntime& pr = procs[pid.Index()];
+    assert(!pr.IsTerminal());
+    pr.lifecycle = ProcLifecycle::kBlocked;
+    pr.wait_kind = kind;
+    assert(pr.CheckInvariant());
+  }
+
+  bool WakeBlockedProcess(ProcessId pid, std::optional<ProcWaitKind> expected_kind = std::nullopt,
+                          bool enqueue_reactive_only = false) {
+    if (!pid.IsValid() || pid.Index() >= procs.size()) {
+      return false;
+    }
+    ProcRuntime& pr = procs[pid.Index()];
+    if (pr.IsTerminal() || !pr.IsBlocked()) {
+      return false;
+    }
+    if (expected_kind.has_value() && pr.wait_kind != *expected_kind) {
+      return false;
+    }
+    pr.lifecycle = ProcLifecycle::kReady;
+    pr.wait_kind = ProcWaitKind::kNone;
+    assert(pr.CheckInvariant());
+    if (pr.suspended) {
+      pr.resume_pending = true;
+    } else if (enqueue_reactive_only) {
+      if (!pr.queued_active) {
+        pr.queued_active = true;
+        reactive_queue.push_back(pid);
+      }
+    } else {
+      EnqueueActive(pid);
+    }
+    return true;
+  }
+
+  void MarkProcessFinished(ProcessId pid) noexcept {
+    assert(pid.IsValid() && pid.Index() < procs.size());
+    ProcRuntime& pr = procs[pid.Index()];
+    pr.lifecycle = ProcLifecycle::kFinished;
+    pr.wait_kind = ProcWaitKind::kNone;
+    pr.suspended = false;
+    pr.resume_pending = false;
+    assert(pr.CheckInvariant());
+  }
+
+  void SuspendProcess(ProcessId target_pid, bool is_self) noexcept {
+    if (!target_pid.IsValid() || target_pid.Index() >= procs.size()) {
+      return;
+    }
+    ProcRuntime& pr = procs[target_pid.Index()];
+    if (!pr.IsTerminal()) {
+      pr.suspended = true;
+      if (is_self) {
+        pr.resume_pending = true;
+      }
+    }
+  }
+
+  void ResumeProcess(ProcessId target_pid) {
+    if (!target_pid.IsValid() || target_pid.Index() >= procs.size()) {
+      return;
+    }
+    ProcRuntime& target = procs[target_pid.Index()];
+    if (target.suspended && !target.IsTerminal()) {
+      target.suspended = false;
+      const bool should_run = target.resume_pending || target.lifecycle == ProcLifecycle::kReady;
+      target.resume_pending = false;
+      if (should_run) {
+        EnqueueActive(target_pid);
+      }
+    }
+  }
   uint64_t delta_count = 0;
   uint32_t current_delta = 0;
   uint32_t sync_call_depth = 0;
@@ -1043,7 +1332,6 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void ReportHeapLimitIfExceeded(SourceLoc loc = SourceLoc::Unknown());
   void FlushAndCloseOutputs() noexcept;
   HvlGcStats CollectGarbageNow();
-  void MaybeRunAutoGc();
   struct StagedCheckpoint {
     StateBuffer state;
     std::vector<std::string> string_signals;
@@ -1058,7 +1346,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     std::map<uint64_t, TimeSlot> time_wheel;
     HvlHeap hvl_heap;
 
-    // Extended V2 state.
+    // Extended V2/V3 state.
+    StateBuffer preponed_state;
+    bool preponed_captured = false;
     std::deque<ProcessId> reactive_queue;
     std::deque<ProcessId> re_inactive_queue;
     std::vector<NbaSignalWrite> re_nba_signal_queue;
@@ -1082,6 +1372,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                                                   const void* stbl_ptr,
                                                                   const ir::SimDesign& design,
                                                                   StagedCheckpoint& staged);
+  static void ReconstructLegacyWaitKinds(StagedCheckpoint& staged) noexcept;
 
   // X-Propagation engine (`kernel_xprop*.cpp`)
   void InitXPropRuntime(const ir::SimDesign& design);

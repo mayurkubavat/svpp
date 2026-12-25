@@ -40,7 +40,6 @@ int32_t Kernel::Impl::ExecFopenMcd(std::string_view path_str) {
     if (!runtime_error) {
       runtime_error = Error::Make(ErrorCode::kIo, "Simulator file I/O disabled for $fopen");
     }
-    stop_requested = true;
     return 0;
   }
   uint32_t free_slot = 0u;
@@ -74,7 +73,6 @@ int32_t Kernel::Impl::ExecFopenFd(std::string_view path_str, std::string_view mo
     if (!runtime_error) {
       runtime_error = Error::Make(ErrorCode::kIo, "Simulator file I/O disabled for $fopen");
     }
-    stop_requested = true;
     return 0;
   }
   std::filesystem::path p(path_str);

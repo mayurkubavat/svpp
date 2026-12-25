@@ -551,9 +551,9 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
     const uint64_t target_time = (delay_ticks > std::numeric_limits<uint64_t>::max() - now)
                                      ? std::numeric_limits<uint64_t>::max()
                                      : (now + delay_ticks);
-    TimeSlot& slot = time_wheel[target_time];
-    sig_q_ptr = is_reactive_driver ? &slot.delayed_re_nba_signals : &slot.delayed_nba_signals;
-    arr_q_ptr = is_reactive_driver ? &slot.delayed_re_nba_arrays : &slot.delayed_nba_arrays;
+    TimeSlotExtras& ex = time_wheel[target_time].EnsureExtras();
+    sig_q_ptr = is_reactive_driver ? &ex.delayed_re_nba_signals : &ex.delayed_nba_signals;
+    arr_q_ptr = is_reactive_driver ? &ex.delayed_re_nba_arrays : &ex.delayed_nba_arrays;
   }
   auto& sig_q = *sig_q_ptr;
   auto& arr_q = *arr_q_ptr;

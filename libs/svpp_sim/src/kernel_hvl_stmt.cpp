@@ -35,7 +35,6 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
         if (auto st = owner_kernel_->coverage_->SetInstName(cg_slot->collector_handle, nv.str);
             !st.has_value()) {
           runtime_error = std::move(st).error();
-          stop_requested = true;
         }
       }
     }
@@ -51,28 +50,19 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
           suspended = true;
         }
       } else if (node.method == "suspend") {
-        if (!procs[target_pid.Index()].finished && !procs[target_pid.Index()].killed) {
-          procs[target_pid.Index()].suspended = true;
-          if (target_pid == pid) {
-            procs[target_pid.Index()].resume_pending = true;
-            suspended = true;
-          }
+        SuspendProcess(target_pid, target_pid == pid);
+        if (target_pid == pid && !procs[target_pid.Index()].IsTerminal()) {
+          suspended = true;
         }
       } else if (node.method == "resume") {
-        ProcRuntime& target = procs[target_pid.Index()];
-        if (target.suspended && !target.finished && !target.killed) {
-          target.suspended = false;
-          const bool should_run =
-              target.resume_pending ||
-              (!target.waiting_event && !target.waiting_delay && !target.waiting_fork);
-          target.resume_pending = false;
-          if (should_run) {
-            EnqueueActive(target_pid);
-          }
-        }
+        ResumeProcess(target_pid);
       } else if (node.method == "await") {
-        if (!procs[target_pid.Index()].finished && target_pid != pid) {
-          procs[target_pid.Index()].await_waiters.push_back(pid);
+        if (!procs[target_pid.Index()].IsTerminal() && target_pid != pid) {
+          auto& aw = procs[target_pid.Index()].await_waiters;
+          if (std::ranges::find(aw, pid) == aw.end()) {
+            aw.push_back(pid);
+          }
+          BlockProcess(pid, ProcWaitKind::kAwait);
           suspended = true;
         }
       } else if (node.method == "srandom" && !node.args.empty()) {
@@ -100,16 +90,21 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
         n = static_cast<int64_t>(nv.logic.Resize(64, nv.logic.IsSigned()).ToU64().value_or(1));
       }
       if (node.method == "get") {
-        while (!sem->waiters.empty() && (!sem->waiters.front().proc.IsValid() ||
-                                         sem->waiters.front().proc.Index() >= procs.size() ||
-                                         procs[sem->waiters.front().proc.Index()].finished ||
-                                         procs[sem->waiters.front().proc.Index()].killed)) {
+        while (!sem->waiters.empty() &&
+               (!sem->waiters.front().proc.IsValid() ||
+                sem->waiters.front().proc.Index() >= procs.size() ||
+                !procs[sem->waiters.front().proc.Index()].IsBlockedOn(ProcWaitKind::kSemaphore))) {
           sem->waiters.pop_front();
         }
         if (sem->keys >= n && sem->waiters.empty()) {
           sem->keys -= n;
         } else {
-          sem->waiters.push_back(SemaphoreSlot::Waiter{.proc = pid, .requested = n});
+          const bool already_queued = std::ranges::any_of(
+              sem->waiters, [pid](const SemaphoreSlot::Waiter& w) { return w.proc == pid; });
+          if (!already_queued) {
+            sem->waiters.push_back(SemaphoreSlot::Waiter{.proc = pid, .requested = n});
+          }
+          BlockProcess(pid, ProcWaitKind::kSemaphore);
           suspended = true;
         }
       } else if (node.method == "try_get") {
@@ -140,9 +135,12 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
           mb->queue.push_back(std::move(hv));
           WakeNextMailboxGetter(*mb);
         } else if (node.method == "put") {
-          mb->put_waiters.push_back(pid);
+          if (std::ranges::find(mb->put_waiters, pid) == mb->put_waiters.end()) {
+            mb->put_waiters.push_back(pid);
+          }
           procs[pid.Index()].frames.push_back(
               ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = cur_stmt});
+          BlockProcess(pid, ProcWaitKind::kMailbox);
           suspended = true;
         }
       } else if ((node.method == "get" || node.method == "peek") && !node.arg_lvals.empty()) {
@@ -162,9 +160,12 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
                 val.is_string ? std::optional<std::string_view>(val.str) : std::nullopt);
           }
         } else {
-          mb->get_waiters.push_back(pid);
+          if (std::ranges::find(mb->get_waiters, pid) == mb->get_waiters.end()) {
+            mb->get_waiters.push_back(pid);
+          }
           procs[pid.Index()].frames.push_back(
               ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = cur_stmt});
+          BlockProcess(pid, ProcWaitKind::kMailbox);
           suspended = true;
         }
       }
@@ -265,16 +266,17 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
     tf.kind = ExecFrame::Kind::kTaskCall;
     tf.subprogram_id = *target_sub_id;
     tf.index = 0;
-    tf.out_lvals = &node.arg_lvals;
-    tf.ref_bindings = BuildRefBindings(sub, node.arg_lvals, nullptr,
+    TaskCallPayload& tp = tf.EnsurePayload();
+    tp.out_lvals = &node.arg_lvals;
+    tp.ref_bindings = BuildRefBindings(sub, node.arg_lvals, nullptr,
                                        procs[pid.Index()].frames.size(), design, state, now);
-    tf.saved_locals = std::move(procs[pid.Index()].locals);
-    tf.saved_shared_local_cells = std::move(procs[pid.Index()].shared_local_cells);
-    tf.saved_this = procs[pid.Index()].current_this;
+    tp.saved_locals = std::move(procs[pid.Index()].locals);
+    tp.saved_shared_local_cells = std::move(procs[pid.Index()].shared_local_cells);
+    tp.saved_this = procs[pid.Index()].current_this;
     procs[pid.Index()].locals = std::move(callee_locals);
     procs[pid.Index()].shared_local_cells.clear();
     procs[pid.Index()].current_this = target_this;
-    procs[pid.Index()].frames.push_back(std::move(tf));
+    procs[pid.Index()].PushTaskCallFrame(std::move(tf));
   }
   return OkStatus();
 }
@@ -303,7 +305,6 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUpfDpiBridge(
     if (auto st = lp.OnPostDelta(now, current_delta, *mut_state_for_calls_, changed);
         !st.has_value()) {
       runtime_error = st.error();
-      stop_requested = true;
       return;
     }
     auto pevs = lp.DrainPendingEvents();

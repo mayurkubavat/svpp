@@ -525,8 +525,8 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
         proc.kind = ir::SimProcessKind::kAlwaysLatch;
         break;
     }
-    const auto prev_proc_clock = current_proc_clock_;
-    current_proc_clock_.reset();
+    const ScopedValue proc_clock_guard(current_proc_clock_,
+                                       std::optional<std::pair<SignalId, ir::IrEdge>>{});
     if (p->body != nullptr) {
       if (const auto* evc = std::get_if<lang::EventCtrlStmt>(&p->body->node); evc != nullptr) {
         current_proc_clock_ = ResolveSampledFuncClock(&evc->control, sidx);
@@ -535,7 +535,6 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     LocalFrameBuilder fb;
     fb.slots = &proc.locals;
     auto body = LowerStmt(*p->body, sidx, &fb, "");
-    current_proc_clock_ = prev_proc_clock;
     if (!body.has_value()) {
       if (!Recovering()) {
         return std::unexpected(std::move(body).error());

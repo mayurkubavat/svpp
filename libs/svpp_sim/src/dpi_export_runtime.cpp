@@ -263,7 +263,7 @@ Result<Logic4> Kernel::InvokeSubprogramFull(uint32_t subprogram_id, std::vector<
   for (const ir::IrStmtPtr& st : sub.body) {
     impl_->ExecSyncStmt(design_, state_, *st, sub, flocs, now_, impl_->sync_call_depth, returned,
                         broke, continued);
-    if (returned || impl_->runtime_error.has_value() || impl_->stop_requested) {
+    if (returned || impl_->ShouldHaltExecution()) {
       break;
     }
   }
@@ -414,7 +414,7 @@ Result<DpiArgVal> Kernel::InvokeSubprogramDpi(uint32_t subprogram_id,
   for (const ir::IrStmtPtr& st : sub.body) {
     impl_->ExecSyncStmt(design_, state_, *st, sub, flocs, now_, impl_->sync_call_depth, returned,
                         broke, continued);
-    if (returned || impl_->runtime_error.has_value() || impl_->stop_requested) {
+    if (returned || impl_->ShouldHaltExecution()) {
       break;
     }
   }
@@ -616,13 +616,14 @@ void PushExportTaskFrame(ImplT& impl, const ir::SimDesign& design, ProcessId pid
   tf.kind = ImplT::ExecFrame::Kind::kTaskCall;
   tf.subprogram_id = export_sub_id;
   tf.index = 0;
-  tf.out_lvals = nullptr;
-  tf.saved_locals = std::move(impl.procs[pid.Index()].locals);
-  tf.saved_shared_local_cells = std::move(impl.procs[pid.Index()].shared_local_cells);
-  tf.saved_this = impl.procs[pid.Index()].current_this;
+  auto& tp = tf.EnsurePayload();
+  tp.out_lvals = nullptr;
+  tp.saved_locals = std::move(impl.procs[pid.Index()].locals);
+  tp.saved_shared_local_cells = std::move(impl.procs[pid.Index()].shared_local_cells);
+  tp.saved_this = impl.procs[pid.Index()].current_this;
   impl.procs[pid.Index()].locals = std::move(callee_locals);
   impl.procs[pid.Index()].shared_local_cells.clear();
-  impl.procs[pid.Index()].frames.push_back(std::move(tf));
+  impl.procs[pid.Index()].PushTaskCallFrame(std::move(tf));
 }
 
 }  // namespace
@@ -654,23 +655,22 @@ Status Kernel::Impl::StartOrResumeDpiTaskFiber(
   }
   if (first_yield.kind == DpiFiberYield::Kind::kError) {
     runtime_error = first_yield.error.value_or(Error::Make(ErrorCode::kRuntime, "DPI task error"));
-    stop_requested = true;
     return std::unexpected(*runtime_error);
   }
 
   if (first_yield.export_sub_id >= design.subprograms.size()) {
     session->Abort();
     runtime_error = Error::Make(ErrorCode::kRuntime, "invalid DPI export task subprogram ID");
-    stop_requested = true;
     return std::unexpected(*runtime_error);
   }
 
   ExecFrame rf;
   rf.kind = ExecFrame::Kind::kDpiTaskResume;
   rf.subprogram_id = sub.id;
-  rf.out_lvals = &arg_lvals;
-  rf.dpi_fiber = std::shared_ptr<DpiTaskFiberSession>(std::move(session));
-  rf.dpi_export_sub_id = first_yield.export_sub_id;
+  TaskCallPayload& rp = rf.EnsurePayload();
+  rp.out_lvals = &arg_lvals;
+  rp.dpi_fiber = std::shared_ptr<DpiTaskFiberSession>(std::move(session));
+  rp.dpi_export_sub_id = first_yield.export_sub_id;
   procs[pid.Index()].frames.push_back(std::move(rf));
   PushExportTaskFrame(*this, design, pid, first_yield.export_sub_id, first_yield.export_args);
   return OkStatus();
@@ -679,20 +679,21 @@ Status Kernel::Impl::StartOrResumeDpiTaskFiber(
 Status Kernel::Impl::StepDpiTaskResumeFrame(const ir::SimDesign& design, StateBuffer& state,
                                             ProcessId pid, uint64_t now) {
   ExecFrame& rf = procs[pid.Index()].frames.back();
-  if (rf.dpi_fiber == nullptr) {
-    procs[pid.Index()].frames.pop_back();
+  if (rf.payload == nullptr || rf.payload->dpi_fiber == nullptr) {
+    procs[pid.Index()].PopFrame();
     return OkStatus();
   }
+  TaskCallPayload& rp = *rf.payload;
   const DpiFiberYield next_yield =
-      rf.dpi_fiber->ResumeFromExport(rf.dpi_export_result_args, rf.dpi_export_result_ret, false);
-  rf.dpi_export_result_args.clear();
-  rf.dpi_export_result_ret = DpiArgVal{};
+      rp.dpi_fiber->ResumeFromExport(rp.dpi_export_result_args, rp.dpi_export_result_ret, false);
+  rp.dpi_export_result_args.clear();
+  rp.dpi_export_result_ret = DpiArgVal{};
 
   if (next_yield.kind == DpiFiberYield::Kind::kCompleted) {
     const ir::SimSubprogram& imp_sub = design.subprograms[rf.subprogram_id];
-    const auto* out_lvals = rf.out_lvals;
-    std::shared_ptr<DpiTaskFiberSession> fib = std::move(rf.dpi_fiber);
-    procs[pid.Index()].frames.pop_back();
+    const auto* out_lvals = rp.out_lvals;
+    std::shared_ptr<DpiTaskFiberSession> fib = std::move(rp.dpi_fiber);
+    procs[pid.Index()].PopFrame();
     if (out_lvals != nullptr) {
       WritebackDpiCallOutputs(design, state, imp_sub, *out_lvals, procs[pid.Index()].locals,
                               fib->ImportArgs(), now);
@@ -700,20 +701,18 @@ Status Kernel::Impl::StepDpiTaskResumeFrame(const ir::SimDesign& design, StateBu
     return OkStatus();
   }
   if (next_yield.kind == DpiFiberYield::Kind::kError) {
-    rf.dpi_fiber->Abort();
-    procs[pid.Index()].frames.pop_back();
+    rp.dpi_fiber->Abort();
+    procs[pid.Index()].PopFrame();
     runtime_error = next_yield.error.value_or(Error::Make(ErrorCode::kRuntime, "DPI task error"));
-    stop_requested = true;
     return std::unexpected(*runtime_error);
   }
   if (next_yield.export_sub_id >= design.subprograms.size()) {
-    rf.dpi_fiber->Abort();
-    procs[pid.Index()].frames.pop_back();
+    rp.dpi_fiber->Abort();
+    procs[pid.Index()].PopFrame();
     runtime_error = Error::Make(ErrorCode::kRuntime, "invalid DPI export task subprogram ID");
-    stop_requested = true;
     return std::unexpected(*runtime_error);
   }
-  rf.dpi_export_sub_id = next_yield.export_sub_id;
+  rp.dpi_export_sub_id = next_yield.export_sub_id;
   PushExportTaskFrame(*this, design, pid, next_yield.export_sub_id, next_yield.export_args);
   return OkStatus();
 }
@@ -721,9 +720,9 @@ Status Kernel::Impl::StepDpiTaskResumeFrame(const ir::SimDesign& design, StateBu
 void Kernel::Impl::AbortAllDpiFibers() noexcept {
   for (ProcRuntime& pr : procs) {
     for (ExecFrame& f : pr.frames) {
-      if (f.dpi_fiber != nullptr) {
-        f.dpi_fiber->Abort();
-        f.dpi_fiber.reset();
+      if (f.payload != nullptr && f.payload->dpi_fiber != nullptr) {
+        f.payload->dpi_fiber->Abort();
+        f.payload->dpi_fiber.reset();
       }
     }
   }

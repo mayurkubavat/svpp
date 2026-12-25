@@ -7,6 +7,7 @@
 #include <fmt/format.h>
 
 #include <array>
+#include <cstring>
 #include <limits>
 #include <utility>
 
@@ -598,6 +599,54 @@ Result<DesignLayoutCertificate> StateBuffer::BuildLayoutCertificate() const {
       .total_array_words = total_arr_words,
       .valid = true,
   };
+}
+
+void StateBuffer::CopySignalPlanesFrom(const StateBuffer& src) {
+  if (this == &src) {
+    return;
+  }
+  if (signals_.size() != src.signals_.size() || val_words_.size() != src.val_words_.size()) {
+    signals_ = src.signals_;
+    val_words_ = src.val_words_;
+    xz_words_ = src.xz_words_;
+    force_mask_ = src.force_mask_;
+    force_val_ = src.force_val_;
+    force_xz_ = src.force_xz_;
+    active_force_words_ = src.active_force_words_;
+    return;
+  }
+  const size_t n = src.val_words_.size();
+  if (n > 0u) {
+    const size_t bytes = n * sizeof(uint32_t);
+    std::memcpy(val_words_.data(), src.val_words_.data(), bytes);
+    std::memcpy(xz_words_.data(), src.xz_words_.data(), bytes);
+    if (active_force_words_ != 0u || src.active_force_words_ != 0u) {
+      std::memcpy(force_mask_.data(), src.force_mask_.data(), bytes);
+      std::memcpy(force_val_.data(), src.force_val_.data(), bytes);
+      std::memcpy(force_xz_.data(), src.force_xz_.data(), bytes);
+    }
+  }
+  active_force_words_ = src.active_force_words_;
+}
+
+void StateBuffer::CopyAllPlanesFrom(const StateBuffer& src) {
+  if (this == &src) {
+    return;
+  }
+  CopySignalPlanesFrom(src);
+  if (arrays_.size() != src.arrays_.size() ||
+      array_val_words_.size() != src.array_val_words_.size()) {
+    arrays_ = src.arrays_;
+    array_val_words_ = src.array_val_words_;
+    array_xz_words_ = src.array_xz_words_;
+    return;
+  }
+  const size_t n = src.array_val_words_.size();
+  if (n > 0u) {
+    const size_t bytes = n * sizeof(uint32_t);
+    std::memcpy(array_val_words_.data(), src.array_val_words_.data(), bytes);
+    std::memcpy(array_xz_words_.data(), src.array_xz_words_.data(), bytes);
+  }
 }
 
 }  // namespace svpp

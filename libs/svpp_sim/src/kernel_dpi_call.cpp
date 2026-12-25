@@ -92,7 +92,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
         ErrorCode::kRuntime,
         fmt::format("DPI-C import '{}' invoked without loaded library (-sv_lib)", sub.dpi_c_name),
         sub.loc);
-    stop_requested = true;
     return EvalVal{.is_string = false, .logic = Logic4::AllX(sub.return_width, sub.return_signed)};
   }
 
@@ -112,7 +111,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
   auto res = owner_kernel_->dpi_->CallImport(sub, scope_path, dpi_args);
   if (!res.has_value()) {
     runtime_error = res.error();
-    stop_requested = true;
     return EvalVal{.is_string = false, .logic = Logic4::AllX(sub.return_width, sub.return_signed)};
   }
 

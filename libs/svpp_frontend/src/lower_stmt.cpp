@@ -259,6 +259,19 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                   ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
             }
           }
+          if (const auto* rid = std::get_if<lang::IdentExpr>(&node.rhs->node); rid != nullptr) {
+            if (const auto* arr = std::get_if<ir::ArrayLval>(&lhs.target);
+                arr && arr->indices.empty() && !arr->slice) {
+              if (const auto* ca = LookupClassConstArrayParam(*rid, sidx, fb); ca != nullptr) {
+                SVPP_ASSIGN_OR_RETURN(
+                    auto blk, LowerFixedArrayFromConstParam(
+                                  arr->array, *ca, node.kind == lang::AssignKind::kNonBlocking,
+                                  node.rhs->loc));
+                return std::make_unique<ir::IrStmt>(
+                    ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
+              }
+            }
+          }
           SVPP_RETURN_IF_ERROR(
               CheckEnumAssignment(lhs, *node.rhs, node.compound_op.has_value(), sidx, fb));
           // Special case: `lhs = new(...)`, `lhs = new[n]`, or `q = '{1, 2, 3}`!
@@ -271,6 +284,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 rhs, LowerCollectionLiteral(*node.rhs, lhs, sidx, fb, pkg_ctx, node.rhs->loc));
           } else {
             SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*node.rhs, sidx, fb, hint, pkg_ctx));
+            if (lhs.hvl_kind == ir::HvlKind::kQueue && rhs != nullptr) {
+              if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&rhs->node); clit != nullptr) {
+                clit->kind = ir::HvlKind::kQueue;
+              }
+            }
           }
           SVPP_RETURN_IF_ERROR(CheckStreamAssignment(lhs, *rhs));
           if (node.compound_op.has_value()) {

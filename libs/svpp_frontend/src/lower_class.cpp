@@ -15,9 +15,30 @@
 
 namespace svpp::frontend::detail {
 
+void Lowerer::CollectNestedClasses(const lang::ClassDecl& cls, std::string_view prefix,
+                                   const lang::ElaboratedInstance* owner_inst,
+                                   const std::string& pkg_name, uint32_t depth) {
+  if (depth >= 32u) {
+    return;
+  }
+  const std::string cur_pfx = prefix.empty() ? cls.name : (std::string(prefix) + "::" + cls.name);
+  for (const lang::ClassDecl& nested : cls.nested_classes) {
+    const std::string qname = cur_pfx + "::" + nested.name;
+    class_decls_.push_back(CollectedClass{
+        .decl = &nested, .owner_inst = owner_inst, .pkg_name = pkg_name, .qualified_name = qname});
+    if (!pkg_name.empty()) {
+      class_decl_pkg_.emplace(&nested, pkg_name);
+    }
+    CollectNestedClasses(nested, cur_pfx, owner_inst, pkg_name, depth + 1u);
+  }
+}
+
 void Lowerer::CollectClassesFromInstance(const lang::ElaboratedInstance& inst) {
   for (const lang::ClassDecl* cls : inst.Classes()) {
     class_decls_.push_back(CollectedClass{.decl = cls, .owner_inst = &inst, .pkg_name = {}});
+    if (cls != nullptr) {
+      CollectNestedClasses(*cls, {}, &inst, {});
+    }
   }
   for (const lang::ElaboratedInstance& child : inst.children) {
     CollectClassesFromInstance(child);
@@ -53,6 +74,9 @@ void Lowerer::RegisterAllClassDefinitions() {
   for (const auto& [cname, cls] : elab_.unit_classes) {
     (void)cname;
     class_decls_.push_back(CollectedClass{.decl = cls, .owner_inst = nullptr, .pkg_name = {}});
+    if (cls != nullptr) {
+      CollectNestedClasses(*cls, {}, nullptr, {});
+    }
   }
   for (const auto& [pname, pdecl] : elab_.packages) {
     for (const lang::ModuleItem& item : pdecl->items) {
@@ -60,6 +84,7 @@ void Lowerer::RegisterAllClassDefinitions() {
         class_decls_.push_back(
             CollectedClass{.decl = cls, .owner_inst = nullptr, .pkg_name = pname});
         class_decl_pkg_.emplace(cls, pname);
+        CollectNestedClasses(*cls, {}, nullptr, pname);
       }
     }
   }
@@ -68,12 +93,16 @@ void Lowerer::RegisterAllClassDefinitions() {
   }
 
   // 1. Allocate dense ClassId for every base class and parameterized specialization.
+  //    Pass 1 registers canonical names and non-nested names first so nested bare aliases
+  //    (Pass 2) can never drop or shadow a later top-level class with the same bare name.
   //    IEEE 1800-2023 §6.22 / Annex A.1.6: classes declared inside a module/interface instance
   //    get distinct per-instance identities (`<full_path>::<name>`).
+  std::vector<std::pair<const CollectedClass*, ClassId>> nested_aliases;
   for (const CollectedClass& cc : class_decls_) {
     const lang::ClassDecl* cls = cc.decl;
+    const std::string& local_name = cc.qualified_name.empty() ? cls->name : cc.qualified_name;
     const std::string canonical =
-        (cc.owner_inst != nullptr) ? (cc.owner_inst->full_path + "::" + cls->name) : cls->name;
+        (cc.owner_inst != nullptr) ? (cc.owner_inst->full_path + "::" + local_name) : local_name;
     if (design_.class_by_name.contains(canonical)) {
       continue;
     }
@@ -91,16 +120,23 @@ void Lowerer::RegisterAllClassDefinitions() {
     });
     design_.class_by_name.emplace(canonical, cid);
     if (cc.owner_inst != nullptr) {
-      inst_local_classes_[cc.owner_inst].emplace(cls->name, cid);
-      if (!design_.class_by_name.contains(cls->name)) {
-        design_.class_by_name.emplace(cls->name, cid);
-      }
+      inst_local_classes_[cc.owner_inst].emplace(local_name, cid);
+      design_.class_by_name.try_emplace(local_name, cid);
+    }
+    if (!cc.qualified_name.empty()) {
+      nested_aliases.emplace_back(&cc, cid);
     }
     class_ast_by_id_.push_back(cls);
     class_pkg_by_id_.push_back(cc.pkg_name);
     class_owner_inst_by_id_.push_back(cc.owner_inst);
     class_param_envs_.emplace_back();
     BindDefaultClassParams(cid, *cls);
+  }
+  for (const auto& [cc, cid] : nested_aliases) {
+    if (cc->owner_inst != nullptr) {
+      inst_local_classes_[cc->owner_inst].try_emplace(cc->decl->name, cid);
+    }
+    design_.class_by_name.try_emplace(cc->decl->name, cid);
   }
 
   // 1b. Instantiate all parameterized class specializations (`Box #(int, 8)`), sorted by
@@ -137,14 +173,23 @@ void Lowerer::RegisterAllClassDefinitions() {
     const std::hash<std::string> str_hash;
     for (const ClassParamEnv& env : class_param_envs_) {
       total_entries += env.val_params.size() + env.real_params.size() + env.str_params.size() +
-                       env.array_params.size() + env.typedefs.size() + env.type_params.size();
+                       env.array_params.size() + env.aggregate_params.size() + env.typedefs.size() +
+                       env.type_params.size();
       hash = hash * 1315423911u + env.val_params.size() + env.real_params.size() +
-             env.str_params.size() + env.array_params.size() + env.typedefs.size() +
-             env.type_params.size();
+             env.str_params.size() + env.array_params.size() + env.aggregate_params.size() +
+             env.typedefs.size() + env.type_params.size();
       for (const auto& [k, v] : env.val_params) {
         (void)k;
-        hash ^= (static_cast<size_t>(v.Width()) * 2654435761u) ^
-                v.Resize(64, v.IsSigned()).ToU64().value_or(0u);
+        const size_t vh =
+            (v.Width() > 64u)
+                ? str_hash(v.FormatCompactSv())
+                : static_cast<size_t>(v.Resize(64, v.IsSigned()).ToU64().value_or(0u));
+        hash ^= (static_cast<size_t>(v.Width()) * 2654435761u) ^ vh;
+      }
+      for (const auto& [k, av] : env.aggregate_params) {
+        if (av != nullptr) {
+          hash ^= (str_hash(k) * 2654435761u) ^ str_hash(lang::FormatAggregateMangled(*av));
+        }
       }
       for (const auto& [k, rv] : env.real_params) {
         (void)k;
@@ -720,50 +765,6 @@ Status Lowerer::EmitClassStaticInitProcess() {
     });
   }
   return OkStatus();
-}
-
-ClassId Lowerer::ResolveOrInstantiateClassSpec(std::string_view base_name,
-                                               const std::vector<lang::ClassParamArg>& args,
-                                               std::optional<size_t> sidx, bool allow_instantiate) {
-  std::string mangled = ResolveClassSpecMangledName(base_name, args, sidx);
-  if (const auto bit = design_.class_by_name.find(mangled); bit != design_.class_by_name.end())
-    return bit->second;
-  if (!allow_instantiate)
-    return ClassId::Invalid();
-  const size_t prev_n = design_.classes.size();
-  InstantiateNestedClassSpec(base_name, args);
-  for (size_t ni = prev_n; ni < design_.classes.size(); ++ni)
-    PopulateClassLocalParamsAndTypedefs(design_.classes[ni].id, *class_ast_by_id_[ni]);
-  mangled = ResolveClassSpecMangledName(base_name, args, sidx);
-  const auto bit = design_.class_by_name.find(mangled);
-  return (bit != design_.class_by_name.end()) ? bit->second : ClassId::Invalid();
-}
-
-ClassId Lowerer::ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) {
-  if (cls.base_name.empty())
-    return ClassId::Invalid();
-  const bool is_concrete = cls.params.empty() || design_.classes[cid.Index()].name != cls.name;
-  const ResolvedBaseTypedef resolved = ResolveTypedefChainForBase(cid, cls.base_name, std::nullopt);
-  if (!cls.base_param_args.empty()) {
-    if (const ClassId spec_id = ResolveOrInstantiateClassSpec(
-            resolved.base_name, cls.base_param_args, std::nullopt, is_concrete);
-        spec_id.IsValid())
-      return spec_id;
-  } else if (resolved.param_args != nullptr && !resolved.param_args->empty()) {
-    const ScopedPkgCtx td_pkg_guard(current_pkg_ctx_, resolved.def_pkg);
-    if (const ClassId spec_id = ResolveOrInstantiateClassSpec(
-            resolved.base_name, *resolved.param_args, std::nullopt, is_concrete);
-        spec_id.IsValid())
-      return spec_id;
-  }
-  if (const auto bit = LookupClassByName(resolved.base_name, std::nullopt); bit.has_value())
-    return *bit;
-  if (const size_t hash_pos = resolved.base_name.find("#("); hash_pos != std::string::npos) {
-    const std::string tmpl = resolved.base_name.substr(0, hash_pos);
-    if (const auto bit = design_.class_by_name.find(tmpl); bit != design_.class_by_name.end())
-      return bit->second;
-  }
-  return ClassId::Invalid();
 }
 
 }  // namespace svpp::frontend::detail

@@ -220,6 +220,20 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
     const std::vector<const ir::ConstraintBlockIR*>& blocks,
     const std::map<std::string, size_t>& size_overrides, std::mt19937& active_rng,
     bool record_unsat, bool refine_unsat, bool consume_randc) {
+  // Fast path: reuse a cached lowered/partitioned CRAVE template when the request is a
+  // standard class `randomize()` with no inline/adhoc constraints or dynamic size overrides.
+  if (consume_randc && req.class_id.IsValid() && req.adhoc_fields.empty() &&
+      req.inline_constraints.empty() && size_overrides.empty()) {
+    if (const auto cit = classes_.find(req.class_id.raw); cit != classes_.end()) {
+      SVPP_ASSIGN_OR_RETURN(auto cached,
+                            TrySolveWithTemplateCache(req, cit->second, fields, blocks, active_rng,
+                                                      record_unsat, refine_unsat));
+      if (cached.has_value()) {
+        return std::move(*cached);
+      }
+    }
+  }
+
   // Build an isolated per-solve VariableContainer + Context + ConstraintManager.
   crave::VariableContainer vcon;
   crave::Context ctx(&vcon);

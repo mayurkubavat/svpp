@@ -585,15 +585,7 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
         if (matched) {
           mon.last_event_match_time = now;
           for (ProcessId pid : mon.event_waiters) {
-            if (pid.Index() < procs.size() && !procs[pid.Index()].finished &&
-                !procs[pid.Index()].killed && procs[pid.Index()].waiting_event) {
-              procs[pid.Index()].waiting_event = false;
-              if (procs[pid.Index()].suspended) {
-                procs[pid.Index()].resume_pending = true;
-              } else {
-                EnqueueActive(pid);
-              }
-            }
+            (void)WakeBlockedProcess(pid, ProcWaitKind::kEvent);
           }
           mon.event_waiters.clear();
         }

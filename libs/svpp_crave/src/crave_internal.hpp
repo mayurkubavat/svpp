@@ -25,9 +25,11 @@
 #include <crave/frontend/Variable.hpp>
 #include <crave/ir/ConstraintManager.hpp>
 #include <crave/ir/ConstraintPartition.hpp>
+#include <crave/ir/ConstraintPartitioner.hpp>
 #include <crave/ir/Context.hpp>
 #include <crave/ir/DistReferenceExpr.hpp>
 #include <crave/ir/Node.hpp>
+#include <crave/ir/ReferenceExpression.hpp>
 #include <crave/ir/VariableContainer.hpp>
 #include <cstddef>
 #include <cstdint>
@@ -64,6 +66,86 @@ struct VarInfo {
   crave::NodePtr node;     ///< CRAVE IR `VariableExpr` handle.
 };
 
+/// @brief Mutable CRAVE `ReferenceExpression` binding a non-rand scalar state variable (`<= 64b`).
+/// Allows cached lowered constraint templates to rebind fresh state values before each solve
+/// without rebuilding CRAVE IR, partitions, or Z3 solver instances.
+class StateVarRefExpr final : public crave::ReferenceExpression {
+ public:
+  StateVarRefExpr(crave::NodePtr var_node, uint32_t width, bool is_signed)
+      : var_node_(std::move(var_node)),
+        width_(std::max<uint32_t>(1u, width)),
+        is_signed_(is_signed),
+        val_(Logic4::Zero(width_, is_signed_)) {}
+
+  void SetValue(const Logic4& v) { val_ = v.Resize(width_, is_signed_); }
+
+  crave::ReferenceExpression::result_type expr() const override {
+    const uint64_t raw = val_.ToU64().value_or(0u);
+    return new crave::EqualOpr(var_node_, new crave::Constant(raw, width_, is_signed_));
+  }
+
+  crave::Constant constantValue() const override {
+    const uint64_t raw = val_.ToU64().value_or(0u);
+    return crave::Constant(raw, width_, is_signed_);
+  }
+
+ private:
+  crave::NodePtr var_node_;
+  uint32_t width_ = 32;
+  bool is_signed_ = false;
+  Logic4 val_;
+};
+
+/// @brief Binding between a SystemVerilog state variable name and its CRAVE `StateVarRefExpr`.
+struct StateVarBinding {
+  std::string name;
+  uint32_t width = 32;
+  bool is_signed = false;
+  int vid = -1;
+  crave::NodePtr node;
+  std::shared_ptr<StateVarRefExpr> ref_expr;
+};
+
+/// @brief Collector active during template lowering to capture symbolic state variable references.
+struct StateRefRegistry {
+  std::unordered_map<std::string, size_t> by_name;
+  std::vector<StateVarBinding> bindings;
+  bool unsupported = false;  ///< Set true if an item cannot be safely represented in a template.
+
+  crave::NodePtr GetOrCreate(crave::VariableContainer& vcon, crave::Context& ctx,
+                             const std::string& name, uint32_t width, bool is_signed) {
+    const uint32_t w = std::max<uint32_t>(1u, width);
+    if (w > 64u) {
+      unsupported = true;
+      return crave::NodePtr(new crave::Constant(0u, 1u, false));
+    }
+    if (const auto it = by_name.find(name); it != by_name.end()) {
+      const StateVarBinding& existing = bindings[it->second];
+      if (existing.width == w && existing.is_signed == is_signed) {
+        return existing.node;
+      }
+      // Same state variable referenced with conflicting width/signedness -> fall back safely.
+      unsupported = true;
+      return existing.node;
+    }
+    const int vid = crave::new_var_id();
+    crave::NodePtr node = ctx.new_var(static_cast<unsigned>(vid), w, is_signed);
+    auto ref = std::make_shared<StateVarRefExpr>(node, w, is_signed);
+    vcon.read_references.emplace_back(vid, ref);
+    const size_t idx = bindings.size();
+    by_name.emplace(name, idx);
+    bindings.push_back(StateVarBinding{
+        .name = name,
+        .width = w,
+        .is_signed = is_signed,
+        .vid = vid,
+        .node = node,
+        .ref_expr = std::move(ref),
+    });
+    return node;
+  }
+};
+
 /// @brief Per-solve lowering state passed across expression and constraint-item emitters.
 struct LowerContext {
   const sim::SolveRequest& req;                          ///< Immutable solve request inputs.
@@ -77,6 +159,8 @@ struct LowerContext {
       array_elem_names;  ///< Per-array lowered element variable keys.
   const std::map<std::string, VarInfo>* array_size_vars =
       nullptr;  ///< Phase-1 symbolic `.size()` variables (non-null only in Phase 1).
+  StateRefRegistry* state_refs =
+      nullptr;  ///< Non-null while building a reusable `ClassSolveTemplate`.
   std::unordered_map<std::string, int64_t>
       iter_env;  ///< Active `foreach`/reduction index bindings.
   std::unordered_map<std::string, std::vector<std::string>>
@@ -89,6 +173,58 @@ struct LowerContext {
 
   /// @brief Allocates a per-solve unique constraint ID.
   [[nodiscard]] int AllocLocalConstraintId() noexcept { return next_local_cid++; }
+};
+
+/// @brief Cache key uniquely identifying a structural CRAVE constraint template.
+struct TemplateCacheKey {
+  uint32_t class_id_raw = 0;
+  uint32_t object_id_raw = 0;              ///< Valid only when `has_randc` is true.
+  bool has_randc = false;                  ///< Disambiguates `ObjectId(0)` from no-randc sentinel.
+  std::vector<bool> field_rand_mask;       ///< Per-field effective `rand_mode`.
+  std::vector<bool> constraint_mode_mask;  ///< Per-block effective `constraint_mode`.
+  std::vector<size_t> array_sizes;         ///< Concrete lengths of all array fields.
+
+  bool operator==(const TemplateCacheKey&) const = default;
+};
+
+/// @brief Hash functor for `TemplateCacheKey`.
+struct TemplateCacheKeyHash {
+  size_t operator()(const TemplateCacheKey& k) const noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    auto mix = [&](uint64_t v) noexcept {
+      h ^= v;
+      h *= 1099511628211ULL;
+    };
+    mix(k.class_id_raw);
+    mix(k.has_randc ? 1u : 0u);
+    mix(k.object_id_raw);
+    mix(k.field_rand_mask.size());
+    for (bool b : k.field_rand_mask) {
+      mix(b ? 1u : 0u);
+    }
+    mix(k.constraint_mode_mask.size());
+    for (bool b : k.constraint_mode_mask) {
+      mix(b ? 1u : 0u);
+    }
+    mix(k.array_sizes.size());
+    for (size_t sz : k.array_sizes) {
+      mix(static_cast<uint64_t>(sz));
+    }
+    return static_cast<size_t>(h);
+  }
+};
+
+/// @brief Reusable lowered & partitioned CRAVE constraint template with live state rebinding.
+struct ClassSolveTemplate {
+  std::unique_ptr<crave::VariableContainer> vcon;
+  std::unique_ptr<crave::Context> ctx;
+  std::unique_ptr<crave::ConstraintManager> cm;
+  crave::SolveOrder solve_order;
+  std::unique_ptr<crave::ConstraintPartitioner> partitioner;
+  std::unique_ptr<crave::VariableGenerator> var_gen;
+  std::vector<std::pair<std::string, VarInfo>> active_rand_scalars;
+  std::vector<std::pair<std::string, std::vector<VarInfo>>> active_rand_arrays;
+  std::vector<StateVarBinding> state_bindings;
 };
 
 /// @brief Stable map key identifying a per-object `randc` field across `randomize()` calls.
@@ -158,6 +294,18 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
                                             std::mt19937& active_rng, bool record_unsat,
                                             bool refine_unsat, bool consume_randc);
 
+  /// @brief Attempts to solve via the per-`class_id` lowered CRAVE template cache.
+  /// Returns `std::nullopt` when the request is ineligible and must fall back to uncached solving.
+  Result<std::optional<sim::SolveOutcome>> TrySolveWithTemplateCache(
+      const sim::SolveRequest& req, const ir::ConstraintClassIR& cls,
+      const std::vector<ir::RandFieldDecl>& fields,
+      const std::vector<const ir::ConstraintBlockIR*>& blocks, std::mt19937& active_rng,
+      bool record_unsat, bool refine_unsat);
+
+  void InvalidateClassTemplates(uint32_t class_id_raw);
+  void InvalidateObjectTemplates(uint32_t object_id_raw);
+  void ClearAllTemplates();
+
   CraveBackend backend_ = CraveBackend::kZ3;
   std::string backend_name_;
   uint32_t seed_ = 1u;
@@ -165,6 +313,9 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
   std::unordered_map<uint32_t, ir::ConstraintClassIR> classes_;
   std::map<ObjectRandcKey, int> randc_var_ids_;
   std::vector<sim::SolveOutcome> unsat_history_;
+  std::unordered_map<TemplateCacheKey, std::unique_ptr<ClassSolveTemplate>, TemplateCacheKeyHash>
+      template_cache_;
+  std::unordered_set<TemplateCacheKey, TemplateCacheKeyHash> uncacheable_keys_;
 };
 
 // -----------------------------------------------------------------------------

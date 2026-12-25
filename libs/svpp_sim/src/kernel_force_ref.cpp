@@ -36,11 +36,12 @@ const std::vector<std::optional<Kernel::Impl::RefBinding>>* Kernel::Impl::Active
   if (!pid.IsValid() || pid.Index() >= procs.size()) {
     return nullptr;
   }
-  const auto& frames = procs[pid.Index()].frames;
-  for (const auto& f : std::views::reverse(frames)) {
-    if (f.kind == ExecFrame::Kind::kTaskCall) {
-      return f.ref_bindings.empty() ? nullptr : &f.ref_bindings;
-    }
+  const ProcRuntime& pr = procs[pid.Index()];
+  assert(pr.VerifyActiveTaskFrameIdx());
+  if (pr.active_task_frame_idx >= 0) {
+    const ExecFrame& f = pr.frames[static_cast<size_t>(pr.active_task_frame_idx)];
+    return (f.payload != nullptr && !f.payload->ref_bindings.empty()) ? &f.payload->ref_bindings
+                                                                      : nullptr;
   }
   return nullptr;
 }
@@ -52,8 +53,8 @@ std::vector<Logic4>* Kernel::Impl::ResolveRefLocals(const RefBinding& rb) {
   if (rb.proc_frame_owner.has_value() && current_proc_.IsValid() &&
       current_proc_.Index() < procs.size()) {
     auto& frames = procs[current_proc_.Index()].frames;
-    if (*rb.proc_frame_owner < frames.size()) {
-      return &frames[*rb.proc_frame_owner].saved_locals;
+    if (*rb.proc_frame_owner < frames.size() && frames[*rb.proc_frame_owner].payload != nullptr) {
+      return &frames[*rb.proc_frame_owner].payload->saved_locals;
     }
   }
   return nullptr;

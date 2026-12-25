@@ -747,7 +747,7 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
     const ir::SimProcess& proc = design.processes[pid.Index()];
     const auto& ew = std::get<ir::EventWaitIrStmt>(proc.body->node);
     ProcRuntime& pr = procs[pid.Index()];
-    pr.waiting_event = true;
+    BlockProcess(pid, ProcWaitKind::kEvent);
     pr.pending_ambiguous_edge = false;
     pr.pending_definite_edge = false;
     for (const ir::Sensitivity& ev : ew.events) {

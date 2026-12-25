@@ -478,7 +478,7 @@ HungProcessReport Kernel::InspectHungProcesses() const {
 
   for (size_t i = 0; i < impl_->procs.size(); ++i) {
     const Impl::ProcRuntime& pr = impl_->procs[i];
-    if (pr.finished || pr.killed) {
+    if (pr.IsTerminal()) {
       continue;
     }
     const ProcessId pid(static_cast<uint32_t>(i));
@@ -498,17 +498,21 @@ HungProcessReport Kernel::InspectHungProcesses() const {
       info.state = "suspended";
       info.wait_reason = "process.suspend()";
       info.is_hung_candidate = true;
-    } else if (pr.waiting_fork) {
+    } else if (pr.IsBlockedOn(Impl::ProcWaitKind::kFork)) {
       info.state = "waiting_fork";
       info.wait_reason = pr.waiting_fork_group == 0u
                              ? "wait fork"
                              : fmt::format("fork..join(group #{})", pr.waiting_fork_group);
       info.is_hung_candidate = true;
-    } else if (pr.waiting_delay) {
+    } else if (pr.IsBlockedOn(Impl::ProcWaitKind::kDelay)) {
       info.state = "waiting_delay";
       info.wait_reason = wait_desc.contains(pid.raw) ? wait_desc[pid.raw] : "#delay";
       info.is_hung_candidate = false;
-    } else if (pr.waiting_event || wait_desc.contains(pid.raw)) {
+    } else if (pr.IsBlockedOn(Impl::ProcWaitKind::kInactiveZero)) {
+      info.state = "waiting_inactive";
+      info.wait_reason = "#0";
+      info.is_hung_candidate = false;
+    } else if (pr.IsBlocked() || wait_desc.contains(pid.raw)) {
       info.state = "waiting";
       info.wait_reason = wait_desc.contains(pid.raw) ? wait_desc[pid.raw] : "waiting_event";
       info.is_hung_candidate = true;

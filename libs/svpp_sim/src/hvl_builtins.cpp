@@ -634,7 +634,6 @@ void Kernel::Impl::ReportNullHandleDeref(std::string_view op, std::string_view m
         fmt::format("null class handle dereference {} '{}' (IEEE 1800-2023 §8.4)", op, member),
         loc);
   }
-  stop_requested = true;
 }
 
 Kernel::Impl::EvalVal Kernel::Impl::EvalShallowCopyObject(const ir::SimDesign& design,
@@ -654,7 +653,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalShallowCopyObject(const ir::SimDesign& d
           ErrorCode::kRuntime,
           "cannot shallow-copy null class object handle (IEEE 1800-2023 §8.12)", ne.args[0]->loc);
     }
-    stop_requested = true;
     return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
   }
   const ClassId src_cid = src_obj->class_id;

@@ -299,7 +299,7 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx,
             return vpit->second;
           }
           if (penv.real_params.contains(id->name) || penv.str_params.contains(id->name) ||
-              penv.array_params.contains(id->name)) {
+              penv.array_params.contains(id->name) || penv.aggregate_params.contains(id->name)) {
             return std::unexpected(
                 Error::Make(ErrorCode::kElaboration, "non-integral class parameter", e.loc));
           }
@@ -341,7 +341,7 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx,
               return vpit->second;
             }
             if (penv.real_params.contains(id->name) || penv.str_params.contains(id->name) ||
-                penv.array_params.contains(id->name)) {
+                penv.array_params.contains(id->name) || penv.aggregate_params.contains(id->name)) {
               return std::unexpected(
                   Error::Make(ErrorCode::kElaboration, "non-integral class parameter", e.loc));
             }
@@ -426,15 +426,13 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx,
           }
         }
       }
-      if (eff_pkg.empty()) {
-        if (auto uv = lookup_unit(); uv.has_value())
-          return *uv;
-        for (const lang::ImportDecl& imp : elab_.unit_imports) {
-          if (imp.symbol_name != "*" && imp.symbol_name != id->name)
-            continue;
-          if (auto pv = lookup_pkg(imp.package_name, false); pv.has_value())
-            return *pv;
-        }
+      if (auto uv = lookup_unit(); uv.has_value())
+        return *uv;
+      for (const lang::ImportDecl& imp : elab_.unit_imports) {
+        if (imp.symbol_name != "*" && imp.symbol_name != id->name)
+          continue;
+        if (auto pv = lookup_pkg(imp.package_name, false); pv.has_value())
+          return *pv;
       }
     }
   }

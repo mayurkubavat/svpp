@@ -55,14 +55,18 @@ struct WaveDumpManager::DatabaseEntry {
   std::string normalized_path;
   DumpFormat format = DumpFormat::kFst;
   uint64_t limit_bytes = 0;
-  bool opened = false;
-  bool closed = false;
-  bool enabled = true;
-  bool include_memories = false;
-  bool effective_include_arrays = false;
+  DbState state = DbState::kPending;
+  bool include_memories = false;  ///< Orthogonal probe config flag (`-memories`).
   std::vector<sim::VcdDumpRule> rules;
   wavedb::FstWriter fst_writer;
   sim::VcdWriter vcd_writer;
+
+  [[nodiscard]] bool IsWriterOpen() const noexcept {
+    return (format == DumpFormat::kFst) ? fst_writer.IsOpen() : vcd_writer.IsOpen();
+  }
+  [[nodiscard]] bool EffectiveIncludeArrays() const noexcept {
+    return include_memories || rules.empty();
+  }
 };
 
 WaveDumpManager::WaveDumpManager(const ir::SimDesign& design, sim::PhaseHook* chained)
@@ -121,7 +125,7 @@ bool WaveDumpManager::HasActivePath(const std::filesystem::path& path) const {
     }
   }
   for (const auto& entry : entries_) {
-    if (!entry->closed && entry->normalized_path == norm) {
+    if (entry->state != DbState::kClosed && entry->normalized_path == norm) {
       return true;
     }
   }
@@ -164,7 +168,7 @@ Result<std::string> WaveDumpManager::OpenDatabase(std::string name, std::filesys
       name = fmt::format("db{}", next_auto_id_++);
       collision = false;
       for (const auto& existing : entries_) {
-        if (!existing->closed && existing->name == name) {
+        if (existing->state != DbState::kClosed && existing->name == name) {
           collision = true;
           break;
         }
@@ -172,7 +176,7 @@ Result<std::string> WaveDumpManager::OpenDatabase(std::string name, std::filesys
     }
   } else {
     for (const auto& existing : entries_) {
-      if (existing->name == name && !existing->closed) {
+      if (existing->name == name && existing->state != DbState::kClosed) {
         return std::unexpected(
             Error::Make(ErrorCode::kInvalidOption,
                         fmt::format("waveform database '{}' is already open", name)));
@@ -181,7 +185,7 @@ Result<std::string> WaveDumpManager::OpenDatabase(std::string name, std::filesys
   }
   // Remove any previously closed entry with the same logical name so reopen works cleanly.
   std::erase_if(entries_, [&](const std::unique_ptr<DatabaseEntry>& e) {
-    return e->name == name && e->closed;
+    return e->name == name && e->state == DbState::kClosed;
   });
 
   auto entry = std::make_unique<DatabaseEntry>();
@@ -206,11 +210,11 @@ Status WaveDumpManager::AddProbe(std::string_view db_name, std::string target, u
                                        ? "no default waveform database open"
                                        : fmt::format("unknown waveform database '{}'", db_name)));
   }
-  if (entry->closed) {
+  if (entry->state == DbState::kClosed) {
     return std::unexpected(Error::Make(
         ErrorCode::kInvalidOption, fmt::format("waveform database '{}' is closed", entry->name)));
   }
-  if (entry->opened) {
+  if (entry->IsWriterOpen()) {
     return std::unexpected(Error::Make(
         ErrorCode::kInvalidOption,
         fmt::format("cannot add probe to waveform database '{}' after dumping has started",
@@ -226,16 +230,18 @@ Status WaveDumpManager::AddProbe(std::string_view db_name, std::string target, u
 Status WaveDumpManager::OpenEntryNow(DatabaseEntry& entry, uint64_t current_time,
                                      const StateBuffer& state,
                                      const std::vector<Logic4>& init_vals) {
-  if (entry.opened || entry.closed) {
+  if (entry.state == DbState::kClosed || entry.state == DbState::kStreaming ||
+      entry.IsWriterOpen()) {
     return OkStatus();
   }
+  const bool start_paused = (entry.state == DbState::kPaused);
   SVPP_RETURN_IF_ERROR(base::EnsureParentDir(entry.path));
-  entry.effective_include_arrays = entry.include_memories || entry.rules.empty();
+  const bool include_arrays = entry.EffectiveIncludeArrays();
   if (entry.format == DumpFormat::kFst) {
     wavedb::FstDumpFilter filter;
     filter.timescale_exp = static_cast<int8_t>(design_.timescale.precision_exp);
     filter.dump_limit_bytes = entry.limit_bytes;
-    filter.include_arrays = entry.effective_include_arrays;
+    filter.include_arrays = include_arrays;
     if (!entry.rules.empty()) {
       filter.depth = entry.rules[0].depth;
       filter.scope = entry.rules[0].target;
@@ -245,21 +251,21 @@ Status WaveDumpManager::OpenEntryNow(DatabaseEntry& entry, uint64_t current_time
     }
     SVPP_RETURN_IF_ERROR(entry.fst_writer.Open(entry.path, design_, filter));
     entry.fst_writer.WriteInitial(current_time, init_vals);
-    if (entry.effective_include_arrays) {
+    if (include_arrays) {
       entry.fst_writer.WriteInitialArrays(current_time, design_, state);
     }
-    if (!entry.enabled) {
+    if (start_paused) {
       entry.fst_writer.SetDumpingEnabled(false);
     }
   } else {
-    entry.vcd_writer.SetIncludeMemories(entry.effective_include_arrays);
+    entry.vcd_writer.SetIncludeMemories(include_arrays);
     entry.vcd_writer.SetDumpLimitBytes(entry.limit_bytes);
     SVPP_RETURN_IF_ERROR(entry.vcd_writer.Open(entry.path, design_, entry.rules));
     entry.vcd_writer.WriteInitial(current_time, init_vals);
-    if (entry.effective_include_arrays) {
+    if (include_arrays) {
       entry.vcd_writer.WriteInitialArrays(design_, state);
     }
-    if (!entry.enabled) {
+    if (start_paused) {
       entry.vcd_writer.SetDumpEnabled(false, current_time, &state);
     }
     if (entry.vcd_writer.HasError()) {
@@ -268,7 +274,7 @@ Status WaveDumpManager::OpenEntryNow(DatabaseEntry& entry, uint64_t current_time
           ErrorCode::kIo, fmt::format("VCD write error initializing '{}'", entry.path.string())));
     }
   }
-  entry.opened = true;
+  entry.state = start_paused ? DbState::kPaused : DbState::kStreaming;
   return OkStatus();
 }
 
@@ -280,7 +286,7 @@ void WaveDumpManager::ResyncFstEntry(DatabaseEntry& entry, uint64_t current_time
       entry.fst_writer.RecordChange(current_time, sid, *v);
     }
   }
-  if (entry.effective_include_arrays) {
+  if (entry.EffectiveIncludeArrays()) {
     for (uint32_t ai = 0; ai < design_.arrays.size(); ++ai) {
       const ArrayId aid(ai);
       const uint32_t total = design_.arrays[ai].total_elems;
@@ -296,38 +302,66 @@ void WaveDumpManager::ResyncFstEntry(DatabaseEntry& entry, uint64_t current_time
 Status WaveDumpManager::MaterializePending(uint64_t current_time, const StateBuffer& state) {
   std::optional<std::vector<Logic4>> snapshot;
   for (auto& entry : entries_) {
-    if (!entry->opened && !entry->closed) {
-      if (!snapshot.has_value()) {
-        snapshot = SnapshotAllSignals(design_, state);
-      }
-      SVPP_RETURN_IF_ERROR(OpenEntryNow(*entry, current_time, state, *snapshot));
+    if (entry->state == DbState::kClosed || entry->state == DbState::kStreaming ||
+        entry->IsWriterOpen()) {
+      continue;
     }
+    if (!snapshot.has_value()) {
+      snapshot = SnapshotAllSignals(design_, state);
+    }
+    SVPP_RETURN_IF_ERROR(OpenEntryNow(*entry, current_time, state, *snapshot));
   }
   return OkStatus();
 }
 
+void WaveDumpManager::ApplyEnabled(DatabaseEntry& entry, bool enabled, uint64_t current_time,
+                                   const StateBuffer* state) {
+  switch (entry.state) {
+    case DbState::kClosed:
+      return;
+    case DbState::kPending:
+      if (!enabled) {
+        entry.state = DbState::kPaused;
+      }
+      return;
+    case DbState::kPaused:
+      if (!enabled) {
+        return;
+      }
+      if (!entry.IsWriterOpen()) {
+        entry.state = DbState::kPending;
+        return;
+      }
+      if (entry.format == DumpFormat::kFst) {
+        entry.fst_writer.SetDumpingEnabled(true);
+        if (state != nullptr) {
+          ResyncFstEntry(entry, current_time, *state);
+        }
+      } else {
+        entry.vcd_writer.SetDumpEnabled(true, current_time, state);
+      }
+      entry.state = DbState::kStreaming;
+      return;
+    case DbState::kStreaming:
+      if (enabled) {
+        return;
+      }
+      if (entry.format == DumpFormat::kFst) {
+        entry.fst_writer.SetDumpingEnabled(false);
+      } else {
+        entry.vcd_writer.SetDumpEnabled(false, current_time, state);
+      }
+      entry.state = DbState::kPaused;
+      return;
+  }
+}
+
 Status WaveDumpManager::SetEnabled(std::string_view db_name, bool enabled, uint64_t current_time,
                                    const StateBuffer* state) {
-  auto apply = [&](DatabaseEntry& entry) {
-    const bool was_enabled = entry.enabled;
-    entry.enabled = enabled;
-    if (!entry.opened) {
-      return;
-    }
-    if (entry.format == DumpFormat::kFst) {
-      entry.fst_writer.SetDumpingEnabled(enabled);
-      if (!was_enabled && enabled && state != nullptr) {
-        ResyncFstEntry(entry, current_time, *state);
-      }
-    } else {
-      entry.vcd_writer.SetDumpEnabled(enabled, current_time, state);
-    }
-  };
-
   if (db_name == "*") {
     for (auto& entry : entries_) {
-      if (!entry->closed) {
-        apply(*entry);
+      if (entry->state != DbState::kClosed) {
+        ApplyEnabled(*entry, enabled, current_time, state);
       }
     }
     return OkStatus();
@@ -339,17 +373,17 @@ Status WaveDumpManager::SetEnabled(std::string_view db_name, bool enabled, uint6
                                        ? "no default waveform database open"
                                        : fmt::format("unknown waveform database '{}'", db_name)));
   }
-  if (entry->closed) {
+  if (entry->state == DbState::kClosed) {
     return std::unexpected(Error::Make(
         ErrorCode::kInvalidOption, fmt::format("waveform database '{}' is closed", entry->name)));
   }
-  apply(*entry);
+  ApplyEnabled(*entry, enabled, current_time, state);
   return OkStatus();
 }
 
 Status WaveDumpManager::FlushDatabase(std::string_view db_name) {
   auto flush_one = [](DatabaseEntry& entry) -> Status {
-    if (!entry.opened || entry.closed) {
+    if (entry.state == DbState::kClosed || !entry.IsWriterOpen()) {
       return OkStatus();
     }
     if (entry.format == DumpFormat::kFst) {
@@ -376,6 +410,10 @@ Status WaveDumpManager::FlushDatabase(std::string_view db_name) {
                                        ? "no default waveform database open"
                                        : fmt::format("unknown waveform database '{}'", db_name)));
   }
+  if (entry->state == DbState::kClosed) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kInvalidOption, fmt::format("waveform database '{}' is closed", entry->name)));
+  }
   return flush_one(*entry);
 }
 
@@ -387,11 +425,11 @@ Status WaveDumpManager::CloseDatabase(std::string_view db_name) {
                                        ? "no default waveform database open"
                                        : fmt::format("unknown waveform database '{}'", db_name)));
   }
-  if (entry->closed) {
+  if (entry->state == DbState::kClosed) {
     return OkStatus();
   }
   Status st = OkStatus();
-  if (entry->opened) {
+  if (entry->IsWriterOpen()) {
     if (entry->format == DumpFormat::kFst) {
       st = entry->fst_writer.Close();
     } else {
@@ -402,11 +440,11 @@ Status WaveDumpManager::CloseDatabase(std::string_view db_name) {
       }
     }
   }
-  entry->closed = true;
+  entry->state = DbState::kClosed;
   if (default_db_ == entry->name) {
     default_db_.clear();
     for (const auto& other : entries_) {
-      if (!other->closed) {
+      if (other->state != DbState::kClosed) {
         default_db_ = other->name;
         break;
       }
@@ -418,10 +456,10 @@ Status WaveDumpManager::CloseDatabase(std::string_view db_name) {
 Status WaveDumpManager::CloseAll() {
   Status first_err = OkStatus();
   for (auto& entry : entries_) {
-    if (entry->closed) {
+    if (entry->state == DbState::kClosed) {
       continue;
     }
-    if (entry->opened) {
+    if (entry->IsWriterOpen()) {
       if (entry->format == DumpFormat::kFst) {
         if (Status st = entry->fst_writer.Close(); !st.has_value() && first_err.has_value()) {
           first_err = std::move(st);
@@ -434,7 +472,7 @@ Status WaveDumpManager::CloseAll() {
         }
       }
     }
-    entry->closed = true;
+    entry->state = DbState::kClosed;
   }
   default_db_.clear();
   return first_err;
@@ -444,18 +482,19 @@ std::vector<DumpDatabaseInfo> WaveDumpManager::ListDatabases() const {
   std::vector<DumpDatabaseInfo> out;
   out.reserve(entries_.size());
   for (const auto& e : entries_) {
-    if (e->closed) {
+    if (e->state == DbState::kClosed) {
       continue;
     }
     DumpDatabaseInfo info;
     info.name = e->name;
     info.path = e->path;
     info.format = e->format;
+    info.state = e->state;
     info.is_default = (e->name == default_db_);
-    info.opened = e->opened;
-    info.enabled = e->enabled;
+    info.opened = e->IsWriterOpen();
+    info.enabled = (e->state == DbState::kPending || e->state == DbState::kStreaming);
     info.probe_count = e->rules.size();
-    if (e->opened) {
+    if (info.opened) {
       info.bytes_written = (e->format == DumpFormat::kFst) ? e->fst_writer.BytesWritten()
                                                            : e->vcd_writer.BytesWritten();
     }
@@ -471,7 +510,7 @@ std::string WaveDumpManager::DefaultDatabaseName() const {
 void WaveDumpManager::OnValueChange(uint64_t time, uint32_t delta, SignalId sig,
                                     const Logic4& value, ProcessId driver) {
   for (auto& entry : entries_) {
-    if (!entry->opened || entry->closed || !entry->enabled) {
+    if (entry->state != DbState::kStreaming) {
       continue;
     }
     if (entry->format == DumpFormat::kFst) {
@@ -489,7 +528,7 @@ void WaveDumpManager::OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId 
                                          uint32_t linear_idx, const Logic4& value,
                                          ProcessId driver) {
   for (auto& entry : entries_) {
-    if (!entry->opened || entry->closed || !entry->enabled || !entry->effective_include_arrays) {
+    if (entry->state != DbState::kStreaming || !entry->EffectiveIncludeArrays()) {
       continue;
     }
     if (entry->format == DumpFormat::kFst) {
@@ -535,39 +574,21 @@ void WaveDumpManager::OnPstTransitionEvent(const sim::PstTransitionEvent& event)
 
 void WaveDumpManager::OnDumpControl(const sim::DumpControlEvent& event) {
   for (auto& entry : entries_) {
-    if (entry->closed) {
+    if (entry->state == DbState::kClosed) {
       continue;
     }
     switch (event.kind) {
       case sim::DumpControlEvent::Kind::kDumpOff:
-        entry->enabled = false;
-        if (entry->opened) {
-          if (entry->format == DumpFormat::kFst) {
-            entry->fst_writer.SetDumpingEnabled(false);
-          } else {
-            entry->vcd_writer.SetDumpEnabled(false, event.time);
-          }
-        }
+        ApplyEnabled(*entry, false, event.time, nullptr);
         break;
       case sim::DumpControlEvent::Kind::kDumpOn: {
-        const bool was_enabled = entry->enabled;
-        entry->enabled = true;
-        if (entry->opened) {
-          const StateBuffer* st = (kernel_ != nullptr) ? &kernel_->State() : nullptr;
-          if (entry->format == DumpFormat::kFst) {
-            entry->fst_writer.SetDumpingEnabled(true);
-            if (!was_enabled && st != nullptr) {
-              ResyncFstEntry(*entry, event.time, *st);
-            }
-          } else {
-            entry->vcd_writer.SetDumpEnabled(true, event.time, st);
-          }
-        }
+        const StateBuffer* st = (kernel_ != nullptr) ? &kernel_->State() : nullptr;
+        ApplyEnabled(*entry, true, event.time, st);
         break;
       }
       case sim::DumpControlEvent::Kind::kDumpLimit:
         entry->limit_bytes = event.limit_bytes;
-        if (entry->opened) {
+        if (entry->IsWriterOpen()) {
           if (entry->format == DumpFormat::kFst) {
             entry->fst_writer.SetDumpLimitBytes(event.limit_bytes);
           } else {
@@ -576,7 +597,7 @@ void WaveDumpManager::OnDumpControl(const sim::DumpControlEvent& event) {
         }
         break;
       case sim::DumpControlEvent::Kind::kDumpFlush:
-        if (entry->opened) {
+        if (entry->IsWriterOpen()) {
           if (entry->format == DumpFormat::kFst) {
             const Status st = entry->fst_writer.Flush();
             (void)st;

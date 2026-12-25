@@ -119,7 +119,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
                                                const StateBuffer& state, const ir::HvlNewIrExpr& ne,
                                                const std::vector<Logic4>& locals, uint64_t now,
                                                uint32_t rec_depth) {
-  if (runtime_error.has_value() || stop_requested) {
+  if (ShouldHaltExecution()) {
     return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
   }
   if (ne.kind == ir::HvlKind::kSemaphore) {
@@ -246,7 +246,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
           "covergroup instantiation requires a CoverageCollector (disabled in --sim-only mode "
           "or built with SVPP_ENABLE_FC4SC=OFF)",
           SourceLoc::Unknown());
-      stop_requested = true;
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
     }
     const ir::SimCovergroup& scg = design.covergroups[*ne.covergroup_id];
@@ -254,7 +253,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     auto inst_res = owner_kernel_->coverage_->Instantiate(scg.name, iname);
     if (!inst_res.has_value()) {
       runtime_error = std::move(inst_res).error();
-      stop_requested = true;
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
     }
     const uint32_t cg_h =

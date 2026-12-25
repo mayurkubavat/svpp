@@ -10,7 +10,7 @@
 //
 // Binary file layout:
 //   [0..15]                  16-byte magic (`"SVPP_CKPT_V1\0\0\0\0"`)
-//   [16..19]                 uint32_t format version (1 or 2)
+//   [16..19]                 uint32_t format version (1, 2, or 3)
 //   [20..23]                 uint32_t JSON metadata header length (<= 1 MiB)
 //   [24..24+json_len-1]      UTF-8 JSON metadata summary
 //   [+0..+7]                 uint64_t binary payload length (<= 512 MiB)
@@ -55,7 +55,7 @@ namespace {
 constexpr std::array<uint8_t, 16> kCkptMagic = {
     'S', 'V', 'P', 'P', '_', 'C', 'K', 'P', 'T', '_', 'V', '1', 0, 0, 0, 0,
 };
-constexpr uint32_t kCkptVersion = 2u;
+constexpr uint32_t kCkptVersion = 3u;
 constexpr uint64_t kMaxCkptHeaderJsonBytes = 1024ULL * 1024ULL;
 constexpr uint64_t kMaxCkptPayloadBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kCkptFramingOverheadBytes = 16ULL + 4ULL + 4ULL + 8ULL + 8ULL;
@@ -145,7 +145,7 @@ Result<RawCheckpointFile> ReadAndVerifyCheckpointFile(const std::filesystem::pat
   BinReader hdr{.buf = std::span<const uint8_t>(raw).subspan(16u, body_len - 16u)};
   uint32_t ver = 0;
   uint32_t json_len = 0;
-  if (!hdr.U32(ver) || (ver != 1u && ver != kCkptVersion) || !hdr.U32(json_len) ||
+  if (!hdr.U32(ver) || ver < 1u || ver > kCkptVersion || !hdr.U32(json_len) ||
       static_cast<uint64_t>(json_len) > kMaxCkptHeaderJsonBytes || !hdr.Need(json_len)) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "invalid or unsupported checkpoint header"));
   }
@@ -184,6 +184,30 @@ Result<RawCheckpointFile> ReadAndVerifyCheckpointFile(const std::filesystem::pat
   return RawCheckpointFile{.meta = std::move(meta), .payload = std::move(payload)};
 }
 
+void WriteStateBufferSection(BinWriter& w, const ir::SimDesign& design, const StateBuffer& state) {
+  for (size_t i = 0; i < design.signals.size(); ++i) {
+    const SignalId sid(static_cast<uint32_t>(i));
+    const Logic4 driven = state.ReadDriven(sid).value_or(
+        Logic4::AllX(design.signals[i].width, design.signals[i].is_signed));
+    w.Logic(driven);
+    const bool forced = state.IsForced(sid);
+    w.Bool(forced);
+    if (forced) {
+      const Logic4 eff = state.ReadEffective(sid).value_or(driven);
+      w.Logic(eff);
+    }
+  }
+  for (size_t ai = 0; ai < design.arrays.size(); ++ai) {
+    const ir::SimArray& arr = design.arrays[ai];
+    const ArrayId aid(static_cast<uint32_t>(ai));
+    w.U32(arr.total_elems);
+    for (uint32_t e = 0; e < arr.total_elems; ++e) {
+      const Logic4 v = state.ReadArrayElem(aid, e).value_or(arr.elem_init);
+      w.Logic(v);
+    }
+  }
+}
+
 }  // namespace ckpt_detail
 
 Result<CheckpointMetadata> InspectCheckpoint(const std::filesystem::path& path) {
@@ -193,6 +217,35 @@ Result<CheckpointMetadata> InspectCheckpoint(const std::filesystem::path& path) 
 }
 
 Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
+  // Reject non-checkpointable live states upfront instead of writing an unloadable or wedged file.
+  for (const Impl::ProcRuntime& pr : impl_->procs) {
+    if (pr.IsTerminal()) {
+      continue;
+    }
+    for (const Impl::ExecFrame& fr : pr.frames) {
+      if (fr.kind == Impl::ExecFrame::Kind::kDpiTaskResume) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo,
+            "cannot save checkpoint while an import \"DPI-C\" context task fiber is active"));
+      }
+    }
+    if (pr.IsBlockedOn(Impl::ProcWaitKind::kExpect)) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kIo,
+          "cannot save checkpoint while a process is blocked in an SVA expect statement"));
+    }
+  }
+  for (const auto& mon : impl_->sva_monitors) {
+    for (ProcessId wpid : mon.event_waiters) {
+      if (wpid.IsValid() && wpid.Index() < impl_->procs.size() &&
+          impl_->procs[wpid.Index()].IsBlockedOn(Impl::ProcWaitKind::kEvent)) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo,
+            "cannot save checkpoint while a process is waiting on an SVA sequence event"));
+      }
+    }
+  }
+
   const uint64_t design_hash = ckpt_detail::ComputeDesignFingerprint(design_);
   const ckpt_detail::StmtPointerTable stbl = ckpt_detail::StmtPointerTable::Build(design_);
   const auto forced_count = static_cast<uint64_t>(state_.ForcedSignalCount());
@@ -213,7 +266,7 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
 
   uint64_t active_procs = 0u;
   for (const Impl::ProcRuntime& pr : impl_->procs) {
-    if (!pr.finished && !pr.killed) {
+    if (!pr.IsTerminal()) {
       ++active_procs;
     }
   }
@@ -231,7 +284,7 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
   w.U64(static_cast<uint64_t>(design_.signals.size()));
   w.U64(static_cast<uint64_t>(design_.arrays.size()));
   w.U64(forced_count);
-  // V2 summary prefix.
+  // V2+ summary prefix.
   w.U64(gcs.live_objects);
   w.U64(gcs.live_containers);
   w.U64(active_procs);
@@ -239,12 +292,12 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
   w.Bool(has_dpi);
   w.Bool(has_vpi);
 
-  // Flags & counters.
+  // V3 lifecycle flags & counters.
   w.Bool(impl_->initialized);
-  w.Bool(impl_->finalized);
-  w.Bool(impl_->finished);
+  w.Bool(impl_->final_blocks_ran);
+  w.U8(static_cast<uint8_t>(impl_->term_state));
   w.Bool(impl_->time_slot_settled);
-  w.Bool(impl_->stop_requested);
+  w.Bool(impl_->preponed_captured);
   w.U32(impl_->next_fork_group_id);
   w.U64(impl_->next_local_str_id);
   w.U64(impl_->assertions_passed);
@@ -295,19 +348,15 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
     }
   }
 
-  // 4. Process runtimes & deterministic ExecFrame stacks.
+  // 4. Process runtimes & deterministic ExecFrame stacks (V3 typestate).
   w.U32(static_cast<uint32_t>(impl_->procs.size()));
   for (const Impl::ProcRuntime& pr : impl_->procs) {
-    w.Bool(pr.active);
-    w.Bool(pr.finished);
+    w.U8(static_cast<uint8_t>(pr.lifecycle));
+    w.U8(static_cast<uint8_t>(pr.wait_kind));
     w.Bool(pr.suspended);
-    w.Bool(pr.killed);
-    w.Bool(pr.waiting_event);
-    w.Bool(pr.waiting_delay);
     w.Bool(pr.queued_active);
     w.U32(pr.parent_proc.raw);
     w.U32(pr.fork_group_id);
-    w.Bool(pr.waiting_fork);
     w.U32(pr.waiting_fork_group);
     w.Bool(pr.wait_any_mode);
     w.U32(pr.current_this.raw);
@@ -326,12 +375,18 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
       w.U64(static_cast<uint64_t>(fr.index));
       w.I64(fr.remaining);
       w.U32(fr.subprogram_id);
-      w.U32(stbl.EncodeLvals(fr.out_lvals));
-      w.U32(static_cast<uint32_t>(fr.saved_locals.size()));
-      for (const Logic4& sl : fr.saved_locals) {
-        w.Logic(sl);
+      if (const Impl::TaskCallPayload* tp = fr.Payload(); tp != nullptr) {
+        w.U32(stbl.EncodeLvals(tp->out_lvals));
+        w.U32(static_cast<uint32_t>(tp->saved_locals.size()));
+        for (const Logic4& sl : tp->saved_locals) {
+          w.Logic(sl);
+        }
+        w.U32(tp->saved_this.raw);
+      } else {
+        w.U32(0u);
+        w.U32(0u);
+        w.U32(ObjectId::Invalid().raw);
       }
-      w.U32(fr.saved_this.raw);
       w.U32(fr.cycle_clk.raw);
       w.U8(static_cast<uint8_t>(fr.cycle_edge));
     }
@@ -382,9 +437,15 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
     }
   }
 
-  // 6. V2 Full-state HVL heap + extended threads/queues + UPF/DPI/VPI blobs.
+  // 6. V2/V3 Full-state HVL heap + extended threads/queues + Preponed state + UPF/DPI/VPI blobs.
   ckpt_detail::WriteHvlHeapSection(w, impl_->hvl_heap);
   impl_->WriteExtendedCheckpointSection(&w, &stbl);
+  if (impl_->preponed_captured) {
+    const StateBuffer& preponed_src =
+        (impl_->preponed_state.SignalCount() == design_.signals.size()) ? impl_->preponed_state
+                                                                        : state_;
+    ckpt_detail::WriteStateBufferSection(w, design_, preponed_src);
+  }
   w.Bytes(upf_blob);
   w.Bytes(dpi_blob);
   w.Bytes(vpi_blob);

@@ -133,17 +133,32 @@ inline constexpr int64_t kSafeOobBitLsb = -(int64_t{1} << 40);
 /// Returns the currently active `LocalFrameBuilder` on the thread-local stack (or `nullptr`).
 const LocalFrameBuilder* GetActiveLocalFrame() noexcept;
 
+/// Sets the thread-local active `LocalFrameBuilder` and returns the previous pointer.
+const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexcept;
+
+/// Safe IEEE 1800-2023 §6.12.2 real-to-int64 rounding (guards NaN/Inf/out-of-range).
+[[nodiscard]] std::optional<int64_t> SafeRoundDoubleToI64(double d) noexcept;
+
+/// Converts a `ClassConstArrayParam` into a canonical `AggregateConstValue::MakeArray`.
+[[nodiscard]] std::shared_ptr<const lang::AggregateConstValue> ClassConstArrayToAggregate(
+    const ClassConstArrayParam& ca);
+
 /// Unpacks an integral 4-state bit vector into an ASCII string (MSB-first non-zero bytes).
 std::string UnpackLogicToString(const Logic4& lv);
 
-/// RAII guard pushing and restoring `Lowerer::current_class_`.
-struct ScopedClassCtx {
-  ClassId& slot;
-  ClassId prev;
-  ScopedClassCtx(ClassId& s, ClassId next) noexcept : slot(s), prev(s) { slot = next; }
-  ~ScopedClassCtx() noexcept { slot = prev; }
-  ScopedClassCtx(const ScopedClassCtx&) = delete;
-  ScopedClassCtx& operator=(const ScopedClassCtx&) = delete;
+/// RAII guard pushing and restoring the thread-local active `LocalFrameBuilder`.
+class ScopedActiveLocalFrame {
+ public:
+  explicit ScopedActiveLocalFrame(const LocalFrameBuilder* next) noexcept
+      : prev_(SetActiveLocalFrame(next)) {}
+  ~ScopedActiveLocalFrame() noexcept { SetActiveLocalFrame(prev_); }
+  ScopedActiveLocalFrame(const ScopedActiveLocalFrame&) = delete;
+  ScopedActiveLocalFrame& operator=(const ScopedActiveLocalFrame&) = delete;
+  ScopedActiveLocalFrame(ScopedActiveLocalFrame&&) = delete;
+  ScopedActiveLocalFrame& operator=(ScopedActiveLocalFrame&&) = delete;
+
+ private:
+  const LocalFrameBuilder* prev_;
 };
 
 /// RAII guard providing a valid `ScopeContext` index for an elaborated instance even in Pass 0.
@@ -308,8 +323,39 @@ class Lowerer {
                                              SourceLoc loc) const;
   void BuildPackageTypedefIndices();
   void BuildPostPass1Indices();
+  void CollectNestedClasses(const lang::ClassDecl& cls, std::string_view prefix,
+                            const lang::ElaboratedInstance* owner_inst, const std::string& pkg_name,
+                            uint32_t depth = 0u);
   void CollectClassesFromInstance(const lang::ElaboratedInstance& inst);
   void RegisterAllClassDefinitions();
+  [[nodiscard]] bool IsUnspecializedTemplate(ClassId cid) const noexcept;
+  [[nodiscard]] std::string_view StripPkgPrefix(std::string_view raw) const;
+  [[nodiscard]] std::shared_ptr<const lang::AggregateConstValue> LookupAggregateParam(
+      const lang::IdentExpr& id, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] std::shared_ptr<const lang::AggregateConstValue> EvalStaticAggregateAssignPattern(
+      const lang::AssignPatternExpr& pat, const lang::ResolvedType& rt, size_t sidx,
+      const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] std::shared_ptr<const lang::AggregateConstValue> EvalStaticAggregateParam(
+      const lang::Expr& expr, const lang::ResolvedType& rt, size_t sidx,
+      const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] std::optional<lang::AggregateConstValue> TryEvalAggregateMember(
+      const lang::Expr& expr, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] ir::IrExprPtr TryLowerAggregateParamMember(const lang::Expr& expr,
+                                                           std::optional<size_t> sidx,
+                                                           const LocalFrameBuilder* fb,
+                                                           SourceLoc loc) const;
+  void PopulateClassArrayParamFromAggregate(ClassParamEnv& penv, const std::string& name,
+                                            const lang::ResolvedType& elem_rt,
+                                            const lang::AggregateConstValue& agg) const;
+  [[nodiscard]] bool ResolveSingleClassSpecArg(
+      const lang::ClassParamArg& arg, const lang::ParamDecl* pdecl, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb, lang::ClassSpecArg& sa,
+      const lang::CompactVector<lang::RangeDim>** out_udims = nullptr,
+      const std::string& param_owner_pkg = {}) const;
+  [[nodiscard]] Result<ir::BlockIrStmt> LowerFixedArrayFromConstParam(
+      ArrayId aid, const ClassConstArrayParam& ca, bool non_blocking, SourceLoc loc) const;
   [[nodiscard]] std::optional<ClassId> LookupClassByName(std::string_view name,
                                                          std::optional<size_t> sidx) const;
   void CollectOutOfBlockConstraints(const lang::ElaboratedInstance& inst,
@@ -401,6 +447,7 @@ class Lowerer {
                                                            LocalFrameBuilder* fb,
                                                            const std::string& pkg_ctx,
                                                            SourceLoc loc);
+  void BindDefaultClassParam(ClassParamEnv& penv, const lang::ParamDecl& p) const;
   void BindDefaultClassParams(ClassId cid, const lang::ClassDecl& cls);
   [[nodiscard]] bool IsExplicitIntegralParamType(const lang::DataType& dt,
                                                  std::optional<size_t> sidx = std::nullopt) const;

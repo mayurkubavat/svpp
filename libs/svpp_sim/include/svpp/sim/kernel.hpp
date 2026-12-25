@@ -73,7 +73,9 @@ struct KernelSnapshot {
   std::shared_ptr<const SolverSnapshotData>
       solver_snapshot;  ///< Opaque constraint solver snapshot.
   std::shared_ptr<const CoverageSnapshotData>
-      coverage_snapshot;  ///< Opaque functional coverage snapshot.
+      coverage_snapshot;           ///< Opaque functional coverage snapshot.
+  StateBuffer preponed_state;      ///< Copy of Preponed-region state for `$sampled()` integrity.
+  bool preponed_captured = false;  ///< True if `preponed_state` was captured for `time`.
 };
 
 /// @brief Execution backend selection for `Kernel`.

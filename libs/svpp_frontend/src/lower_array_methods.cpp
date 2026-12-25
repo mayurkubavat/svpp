@@ -277,9 +277,9 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
   if (call.has_array_with && call.array_with_expr != nullptr && fb != nullptr) {
     const std::string iter =
         call.array_with_iter.empty() ? std::string("item") : std::string(call.array_with_iter);
-    auto saved_slots = fb->slot_by_name;
-    auto saved_types = fb->type_by_name;
-    auto saved_idx_slots = fb->array_with_index_slots;
+    const ScopedValue slots_guard(fb->slot_by_name);
+    const ScopedValue types_guard(fb->type_by_name);
+    const ScopedValue idx_slots_guard(fb->array_with_index_slots);
 
     lang::ResolvedType item_rt = rec.elem_rt;
     if (item_rt.struct_fields.empty() && !rec.elem_is_string && !rec.elem_class_id.IsValid()) {
@@ -315,14 +315,8 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
     }
     fb->array_with_index_slots.insert_or_assign(iter, am.index_slot);
 
-    auto we = LowerExpr(*call.array_with_expr, sidx, fb, nullptr, pkg_ctx);
-    fb->slot_by_name = std::move(saved_slots);
-    fb->type_by_name = std::move(saved_types);
-    fb->array_with_index_slots = std::move(saved_idx_slots);
-    if (!we.has_value()) {
-      return std::unexpected(std::move(we).error());
-    }
-    am.with_expr = std::move(*we);
+    SVPP_ASSIGN_OR_RETURN(am.with_expr,
+                          LowerExpr(*call.array_with_expr, sidx, fb, nullptr, pkg_ctx));
   }
 
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(am), .loc = loc});
@@ -626,9 +620,9 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
   }
 
   if (has_with && with_expr != nullptr && fb != nullptr) {
-    auto saved_slots = fb->slot_by_name;
-    auto saved_types = fb->type_by_name;
-    auto saved_idx_slots = fb->array_with_index_slots;
+    const ScopedValue slots_guard(fb->slot_by_name);
+    const ScopedValue types_guard(fb->type_by_name);
+    const ScopedValue idx_slots_guard(fb->array_with_index_slots);
 
     lang::ResolvedType item_rt = rec.elem_rt;
     if (item_rt.struct_fields.empty() && !rec.elem_is_string && !rec.elem_class_id.IsValid()) {
@@ -654,14 +648,7 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
     am.index_slot = fb->AddSlot(iter_name + ".__index", idx_rt, Logic4::Zero(32, true));
     fb->array_with_index_slots.insert_or_assign(iter_name, am.index_slot);
 
-    auto we = LowerExpr(*with_expr, sidx, fb, nullptr, pkg_ctx);
-    fb->slot_by_name = std::move(saved_slots);
-    fb->type_by_name = std::move(saved_types);
-    fb->array_with_index_slots = std::move(saved_idx_slots);
-    if (!we.has_value()) {
-      return std::unexpected(std::move(we).error());
-    }
-    am.with_expr = std::move(*we);
+    SVPP_ASSIGN_OR_RETURN(am.with_expr, LowerExpr(*with_expr, sidx, fb, nullptr, pkg_ctx));
   }
 
   return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(am), .loc = loc});

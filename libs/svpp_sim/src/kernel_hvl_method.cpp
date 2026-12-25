@@ -83,13 +83,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
     int64_t st_code = 0;  // FINISHED
     if (raw_handle > 0u && (raw_handle - 1u) < procs.size()) {
       const ProcRuntime& target = procs[raw_handle - 1u];
-      if (target.killed) {
+      if (target.IsKilled()) {
         st_code = 4;  // KILLED
-      } else if (target.finished) {
+      } else if (target.IsFinished()) {
         st_code = 0;  // FINISHED
       } else if (target.suspended) {
         st_code = 3;  // SUSPENDED
-      } else if (ProcessId(raw_handle - 1u) == current_proc_) {
+      } else if (target.lifecycle == ProcLifecycle::kRunning ||
+                 ProcessId(raw_handle - 1u) == current_proc_) {
         st_code = 1;  // RUNNING
       } else {
         st_code = 2;  // WAITING
@@ -299,7 +300,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
         if (auto st = owner_kernel_->coverage_->SetInstName(cg_slot->collector_handle, nv.str);
             !st.has_value()) {
           runtime_error = std::move(st).error();
-          stop_requested = true;
         }
         return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
       }

@@ -126,7 +126,7 @@ std::optional<KernelHdlTarget> ResolveKernelHdlTarget(const ir::SimDesign& desig
 
   // Try unpacked array match first when trailing indices exist.
   if (!indices.empty() && !has_part) {
-    const auto ait = design.array_by_path.find(std::string(cur));
+    const auto ait = design.array_by_path.find(cur);
     if (ait != design.array_by_path.end() && ait->second.Index() < design.arrays.size()) {
       const ArrayId aid = ait->second;
       if (!design.IsArrayVpiAllowed(aid)) {
@@ -290,24 +290,9 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
       if (node.method == "kill") {
         KillProcess(target_pid);
       } else if (node.method == "suspend") {
-        if (!procs[target_pid.Index()].finished && !procs[target_pid.Index()].killed) {
-          procs[target_pid.Index()].suspended = true;
-          if (target_pid == current_proc_) {
-            procs[target_pid.Index()].resume_pending = true;
-          }
-        }
+        SuspendProcess(target_pid, target_pid == current_proc_);
       } else if (node.method == "resume") {
-        ProcRuntime& target = procs[target_pid.Index()];
-        if (target.suspended && !target.finished && !target.killed) {
-          target.suspended = false;
-          const bool should_run =
-              target.resume_pending ||
-              (!target.waiting_event && !target.waiting_delay && !target.waiting_fork);
-          target.resume_pending = false;
-          if (should_run) {
-            EnqueueActive(target_pid);
-          }
-        }
+        ResumeProcess(target_pid);
       } else if (node.method == "srandom" && !node.args.empty()) {
         const EvalVal sv = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
         const auto seed =
@@ -335,7 +320,6 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
         if (auto st = owner_kernel_->coverage_->SetInstName(cg_slot->collector_handle, nv.str);
             !st.has_value()) {
           runtime_error = std::move(st).error();
-          stop_requested = true;
         }
       }
     }
@@ -355,7 +339,6 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
                                        rec_depth);
         !st.has_value()) {
       runtime_error = st.error();
-      stop_requested = true;
     }
     return;
   }

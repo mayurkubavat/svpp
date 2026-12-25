@@ -289,22 +289,22 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
           }
         }
         // Register sequence-local variables into `fb` (restoring prior bindings on exit).
-        const auto saved_slots = fb->slot_by_name;
-        const auto saved_types = fb->type_by_name;
-        for (const lang::VarDecl& lv : sdecl->local_vars) {
-          const lang::ResolvedType rt = ResolveAstTypeQuick(lv.type, sidx);
-          Logic4 init_v = DefaultInitForType(rt);
-          if (lv.init != nullptr) {
-            if (auto sv = EvalStaticLogic(*lv.init, sidx); sv.has_value()) {
-              init_v = sv->Resize(rt.width, rt.is_signed);
+        auto res = [&] {
+          const ScopedValue slots_guard(fb->slot_by_name);
+          const ScopedValue types_guard(fb->type_by_name);
+          for (const lang::VarDecl& lv : sdecl->local_vars) {
+            const lang::ResolvedType rt = ResolveAstTypeQuick(lv.type, sidx);
+            Logic4 init_v = DefaultInitForType(rt);
+            if (lv.init != nullptr) {
+              if (auto sv = EvalStaticLogic(*lv.init, sidx); sv.has_value()) {
+                init_v = sv->Resize(rt.width, rt.is_signed);
+              }
             }
+            (void)AddLocalSlot(*fb, lv.name, rt, std::move(init_v), lv.unpacked_dims);
           }
-          (void)AddLocalSlot(*fb, lv.name, rt, std::move(init_v), lv.unpacked_dims);
-        }
-        auto res = LowerSvaSeqNode(*sdecl->body.root_seq, sidx, fb, named_decls, sub_map,
-                                   inferred_clk, depth + 1);
-        fb->slot_by_name = saved_slots;
-        fb->type_by_name = saved_types;
+          return LowerSvaSeqNode(*sdecl->body.root_seq, sidx, fb, named_decls, sub_map,
+                                 inferred_clk, depth + 1);
+        }();
         if (!res.has_value()) {
           return res;
         }

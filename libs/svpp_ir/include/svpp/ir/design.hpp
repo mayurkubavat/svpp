@@ -32,6 +32,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -201,6 +202,36 @@ struct SimCovergroup {
   std::vector<SimCrossRuntime> runtime_crosses;           ///< Cross `iff` expression bindings.
 };
 
+/// @brief Transparent hash functor enabling zero-allocation `std::string_view` lookups.
+struct TransparentStringHash {
+  using is_transparent = void;  ///< Enables C++20 heterogeneous unordered lookup.
+
+  /// @brief Hashes any string-like key convertible to `std::string_view` without allocation.
+  /// @param sv Key string view.
+  /// @return Hash value.
+  [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
+    return std::hash<std::string_view>{}(sv);
+  }
+};
+
+/// @brief Transparent equality functor for heterogeneous `std::string_view` map lookups.
+struct TransparentStringEqual {
+  using is_transparent = void;  ///< Enables C++20 heterogeneous unordered lookup.
+
+  /// @brief Compares two string-like keys without allocation.
+  /// @param lhs Left-hand key view.
+  /// @param rhs Right-hand key view.
+  /// @return True iff both keys are identical.
+  [[nodiscard]] bool operator()(std::string_view lhs, std::string_view rhs) const noexcept {
+    return lhs == rhs;
+  }
+};
+
+/// @brief String-keyed unordered map supporting zero-allocation `std::string_view` lookup.
+/// @tparam V Value type stored in the map.
+template <typename V>
+using StringMap = std::unordered_map<std::string, V, TransparentStringHash, TransparentStringEqual>;
+
 /// @brief Immutable, dense-indexed design representation consumed by `svpp_sim` & `svpp_wavedb`.
 struct SimDesign {
   TimescaleInfo timescale{};                          ///< Global finest simulation timescale.
@@ -221,18 +252,34 @@ struct SimDesign {
   GlsTimingIR gls;                                    ///< GLS UDP, specify, and timing IR.
   GateSwitchIR gate_switch;                           ///< Switch, strength, and alias IR.
 
-  std::unordered_map<std::string, SignalId> signal_by_path;      ///< Full path -> `SignalId`.
-  std::unordered_map<std::string, ArrayId> array_by_path;        ///< Full path -> `ArrayId`.
-  std::unordered_map<std::string, ScopeId> scope_by_path;        ///< Full path -> `ScopeId`.
-  std::unordered_map<std::string, ClassId> class_by_name;        ///< Class name -> `ClassId`.
-  std::unordered_map<std::string, uint32_t> covergroup_by_name;  ///< Covergroup name -> index.
+  StringMap<SignalId> signal_by_path;      ///< Full path -> `SignalId`.
+  StringMap<ArrayId> array_by_path;        ///< Full path -> `ArrayId`.
+  StringMap<ScopeId> scope_by_path;        ///< Full path -> `ScopeId`.
+  StringMap<ClassId> class_by_name;        ///< Class name -> `ClassId`.
+  StringMap<uint32_t> covergroup_by_name;  ///< Covergroup name -> index.
 
-  /// @brief Looks up a signal by its dot-delimited hierarchical path.
+  /// @brief Looks up a signal by its dot-delimited hierarchical path without heap allocation.
   /// @param path Full hierarchical signal path (e.g. `"top.u_dut.clk"`).
   /// @return Matching `SignalId`, or `std::nullopt` if not found.
   [[nodiscard]] std::optional<SignalId> FindSignal(std::string_view path) const {
-    const auto it = signal_by_path.find(std::string(path));
+    const auto it = signal_by_path.find(path);
     return it != signal_by_path.end() ? std::optional<SignalId>(it->second) : std::nullopt;
+  }
+
+  /// @brief Looks up an unpacked array by its dot-delimited hierarchical path without allocation.
+  /// @param path Full hierarchical array path.
+  /// @return Matching `ArrayId`, or `std::nullopt` if not found.
+  [[nodiscard]] std::optional<ArrayId> FindArray(std::string_view path) const {
+    const auto it = array_by_path.find(path);
+    return it != array_by_path.end() ? std::optional<ArrayId>(it->second) : std::nullopt;
+  }
+
+  /// @brief Looks up a hierarchical scope by its dot-delimited full path without allocation.
+  /// @param path Full hierarchical scope path.
+  /// @return Matching `ScopeId`, or `std::nullopt` if not found.
+  [[nodiscard]] std::optional<ScopeId> FindScope(std::string_view path) const {
+    const auto it = scope_by_path.find(path);
+    return it != scope_by_path.end() ? std::optional<ScopeId>(it->second) : std::nullopt;
   }
 
   /// @brief Returns true if @p sc is a valid IEEE 1735-2014 protected scope.

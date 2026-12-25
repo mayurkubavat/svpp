@@ -10,8 +10,7 @@ namespace svpp::sim {
 
 bool Kernel::Impl::CheckExternalStop() noexcept {
   if (owner_kernel_ != nullptr && owner_kernel_->IsStopRequested()) {
-    stopped_externally = true;
-    stop_requested = true;
+    RequestExternalStop();
     return true;
   }
   return false;
@@ -31,7 +30,6 @@ bool Kernel::Impl::CheckLoopBudget(uint64_t& iter_count, SourceLoc loc) {
           fmt::format("procedural loop iteration limit ({}) exceeded at time {}", limit, cur_time),
           loc);
     }
-    stop_requested = true;
     return false;
   }
   return true;
@@ -64,7 +62,6 @@ bool Kernel::Impl::CheckRecursionDepth(std::string_view sub_name, SourceLoc loc)
           fmt::format("call-stack recursion depth limit ({}) exceeded in '{}'", limit, sub_name),
           loc);
     }
-    stop_requested = true;
     return false;
   }
   return true;
@@ -82,7 +79,6 @@ bool Kernel::Impl::CheckHeapBudget(uint64_t extra_bytes, SourceLoc loc) {
                                 hvl_heap.MemoryCapBytes(), hvl_heap.EstimatedBytes(), extra_bytes),
                     loc);
   }
-  stop_requested = true;
   return false;
 }
 
@@ -97,7 +93,6 @@ void Kernel::Impl::ReportHeapLimitIfExceeded(SourceLoc loc) {
                                 hvl_heap.MemoryCapBytes(), hvl_heap.EstimatedBytes()),
                     loc);
   }
-  stop_requested = true;
 }
 
 void Kernel::Impl::FlushAndCloseOutputs() noexcept {

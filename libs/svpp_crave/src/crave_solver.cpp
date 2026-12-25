@@ -66,6 +66,7 @@ SvppCraveSolver::SvppCraveSolver(CraveOptions opts)
 SvppCraveSolver::~SvppCraveSolver() {
   try {
     std::scoped_lock lock(CraveGlobalMutex());
+    ClearAllTemplates();
     for (const auto& [key, vid] : randc_var_ids_) {
       (void)key;
       crave::set_randc(vid, false);
@@ -83,6 +84,7 @@ std::string_view SvppCraveSolver::BackendName() const noexcept {
 Status SvppCraveSolver::RegisterClass(const ir::ConstraintClassIR& cls) noexcept {
   try {
     std::scoped_lock lock(CraveGlobalMutex());
+    InvalidateClassTemplates(cls.class_id.raw);
     classes_[cls.class_id.raw] = cls;
     return OkStatus();
   } catch (const std::exception& e) {
@@ -114,6 +116,7 @@ uint32_t SvppCraveSolver::Seed() const noexcept {
 void SvppCraveSolver::ResetObjectState(ObjectId object_id) noexcept {
   try {
     std::scoped_lock lock(CraveGlobalMutex());
+    InvalidateObjectTemplates(object_id.raw);
     for (auto it = randc_var_ids_.begin(); it != randc_var_ids_.end();) {
       if (it->first.obj_raw == object_id.raw) {
         crave::set_randc(it->second, false);
@@ -159,6 +162,7 @@ void SvppCraveSolver::RestoreSnapshot(
       return;
     }
     std::scoped_lock lock(CraveGlobalMutex());
+    ClearAllTemplates();
     seed_ = (csnap->seed == 0u) ? 1u : csnap->seed;
     if (!csnap->rng_state.empty()) {
       std::istringstream is(csnap->rng_state);

@@ -452,14 +452,7 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     }
     const bool is_unresolved_spec =
         (hn.kind == ir::HvlKind::kClassObject) || (lhs_type_name.find("#(") != std::string::npos);
-    bool is_unspecialized_template = false;
-    if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size()) {
-      const lang::ClassDecl* cur_cls = class_ast_by_id_[current_class_.Index()];
-      if (cur_cls != nullptr && !cur_cls->params.empty() &&
-          design_.classes[current_class_.Index()].name == cur_cls->name) {
-        is_unspecialized_template = true;
-      }
-    }
+    const bool is_unspecialized_template = IsUnspecializedTemplate(current_class_);
     if (is_unresolved_spec && !is_unspecialized_template) {
       return std::unexpected(
           Error::Make(ErrorCode::kCompile,
@@ -484,24 +477,19 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
       hn.class_id.Index() < design_.classes.size()) {
     const ir::SimClassDef& cdef = design_.classes[hn.class_id.Index()];
     bool is_template_type_param_default = false;
-    if (cdef.is_virtual && current_class_.IsValid() &&
-        current_class_.Index() < class_ast_by_id_.size() &&
+    if (cdef.is_virtual && IsUnspecializedTemplate(current_class_) &&
         current_class_.Index() < class_param_envs_.size()) {
-      const lang::ClassDecl* cur_cls = class_ast_by_id_[current_class_.Index()];
-      if (cur_cls != nullptr && !cur_cls->params.empty() &&
-          design_.classes[current_class_.Index()].name == cur_cls->name) {
-        ClassId walk = current_class_;
-        for (uint32_t g = 0; g < 16u && walk.IsValid() && !is_template_type_param_default; ++g) {
-          if (walk.Index() < class_param_envs_.size()) {
-            for (const auto& [_, tp_rt] : class_param_envs_[walk.Index()].type_params) {
-              if (tp_rt.type_name == cdef.name) {
-                is_template_type_param_default = true;
-                break;
-              }
+      ClassId walk = current_class_;
+      for (uint32_t g = 0; g < 16u && walk.IsValid() && !is_template_type_param_default; ++g) {
+        if (walk.Index() < class_param_envs_.size()) {
+          for (const auto& [_, tp_rt] : class_param_envs_[walk.Index()].type_params) {
+            if (tp_rt.type_name == cdef.name) {
+              is_template_type_param_default = true;
+              break;
             }
           }
-          walk = design_.classes[walk.Index()].base_class;
         }
+        walk = design_.classes[walk.Index()].base_class;
       }
     }
     if ((cdef.is_virtual || cdef.is_interface_class) && !is_template_type_param_default) {

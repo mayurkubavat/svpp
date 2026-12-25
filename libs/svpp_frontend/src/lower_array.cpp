@@ -374,7 +374,13 @@ Result<bool> Lowerer::BindBlockArray(const lang::VarDecl& var, lang::ResolvedTyp
   fb.static_types.insert_or_assign(var.name, std::move(type));
   if (var.init) {
     const auto* pat = std::get_if<lang::AssignPatternExpr>(&var.init->node);
+    const ClassConstArrayParam* ca = nullptr;
     if (!pat) {
+      if (const auto* rid = std::get_if<lang::IdentExpr>(&var.init->node); rid != nullptr) {
+        ca = LookupClassConstArrayParam(*rid, sidx, &fb);
+      }
+    }
+    if (!pat && !ca) {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration, "expected array initializer pattern", var.loc));
     }
@@ -389,12 +395,14 @@ Result<bool> Lowerer::BindBlockArray(const lang::VarDecl& var, lang::ResolvedTyp
                               .static_arrays = fb.static_arrays,
                               .static_types = fb.static_types};
       SVPP_ASSIGN_OR_RETURN(auto body,
-                            LowerFixedArrayPattern(id, *pat, sidx, &frame, "", false, var.loc));
+                            pat ? LowerFixedArrayPattern(id, *pat, sidx, &frame, "", false, var.loc)
+                                : LowerFixedArrayFromConstParam(id, *ca, false, var.loc));
       init.body = std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(body), .loc = var.loc});
       static_stream_inits_.push_back(std::move(init));
     } else {
       SVPP_ASSIGN_OR_RETURN(auto init,
-                            LowerFixedArrayPattern(id, *pat, sidx, &fb, "", false, var.loc));
+                            pat ? LowerFixedArrayPattern(id, *pat, sidx, &fb, "", false, var.loc)
+                                : LowerFixedArrayFromConstParam(id, *ca, false, var.loc));
       block.stmts.push_back(
           std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(init), .loc = var.loc}));
     }

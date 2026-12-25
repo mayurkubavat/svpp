@@ -18,54 +18,30 @@ void Lowerer::DiscoverInstanceClassSpecs() {
   // that depend on per-instance module parameters (e.g., `C#(W)::cnt` or `C#(W) h` inside
   // `sub #(16) u2()`).
   auto strip_pkg_pfx = [&](std::string_view raw) -> std::string_view {
-    if (const size_t sep = raw.rfind("::"); sep != std::string_view::npos) {
-      const std::string_view pfx = raw.substr(0u, sep);
-      if (pfx == "$unit" || elab_.packages.contains(std::string(pfx)))
-        return raw.substr(sep + 2u);
-    }
-    return raw;
+    return StripPkgPrefix(raw);
   };
   struct InstScanner {
     Lowerer& self;
     const lang::ElaboratedInstance& inst;
     std::optional<size_t> sidx;
 
-    std::string_view StripPkg(std::string_view raw) const {
-      if (const size_t sep = raw.rfind("::"); sep != std::string_view::npos) {
-        const std::string_view pfx = raw.substr(0u, sep);
-        if (pfx == "$unit" || self.elab_.packages.contains(std::string(pfx)))
-          return raw.substr(sep + 2u);
-      }
-      return raw;
-    }
-    std::optional<int64_t> EvalI64(const lang::Expr& expr) const {
-      if (sidx)
-        if (auto iv = self.EvalStaticI64(expr, *sidx))
-          return *iv;
-      if (const auto cv = lang::EvalAggregateConstExpr(expr, inst))
-        if (const auto scalar = lang::ToConstValue(*cv))
-          if (const auto* lv = std::get_if<Logic4>(&*scalar))
-            if (const auto u = lv->Resize(64, lv->IsSigned()).ToU64())
-              return static_cast<int64_t>(*u);
-      return std::nullopt;
-    }
     void RegSpec(std::string_view raw_base, const std::vector<lang::ClassParamArg>& ast_args) {
       if (ast_args.empty() || self.design_.classes.size() >= 32768u)
         return;
-      const std::string base_name(StripPkg(raw_base));
-      const auto bit = self.design_.class_by_name.find(base_name);
-      if (bit == self.design_.class_by_name.end() ||
-          bit->second.Index() >= self.class_ast_by_id_.size())
+      const std::string base_name(self.StripPkgPrefix(raw_base));
+      const auto bit = self.LookupClassByName(base_name, sidx);
+      if (!bit.has_value() || bit->Index() >= self.class_ast_by_id_.size())
         return;
-      const lang::ClassDecl* cls = self.class_ast_by_id_[bit->second.Index()];
+      const lang::ClassDecl* cls = self.class_ast_by_id_[bit->Index()];
       if (!cls || cls->params.empty())
         return;
+      const std::string owner_pkg = (bit->Index() < self.class_pkg_by_id_.size())
+                                        ? self.class_pkg_by_id_[bit->Index()]
+                                        : std::string{};
       lang::ClassSpecialization spec;
       spec.base_class_name = base_name;
       for (size_t ai = 0u; ai < ast_args.size(); ++ai) {
         const auto& arg = ast_args[ai];
-        lang::ClassSpecArg sa;
-        sa.param_name = arg.param_name;
         const lang::ParamDecl* pdecl = nullptr;
         if (!arg.param_name.empty()) {
           for (const auto& p : cls->params)
@@ -76,41 +52,22 @@ void Lowerer::DiscoverInstanceClassSpecs() {
         } else if (ai < cls->params.size()) {
           pdecl = &cls->params[ai];
         }
-        if (arg.is_type && arg.type_val) {
-          if (!arg.type_val->class_param_args.empty())
-            RegSpec(arg.type_val->type_name, arg.type_val->class_param_args);
-          sa.is_type = true;
-          sa.type_val = self.ResolveAstTypeQuick(*arg.type_val, sidx);
-        } else if (arg.expr_val) {
-          if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&arg.expr_val->node)) {
-            sa.is_string = true, sa.string_val = sl->value;
-          } else if (pdecl && pdecl->is_type_param) {
-            if (const auto* id = std::get_if<lang::IdentExpr>(&arg.expr_val->node)) {
-              sa.is_type = true;
-              if (const auto btit = self.block_typedefs_.find(id->name);
-                  id->package_scope.empty() && btit != self.block_typedefs_.end())
-                sa.type_val = btit->second;
-              else if (const auto* td = inst.FindTypedef(id->name); id->package_scope.empty() && td)
-                sa.type_val = *td;
-              else {
-                lang::DataType ndt;
-                ndt.kind = lang::BaseTypeKind::kNamed;
-                ndt.type_name = id->name;
-                ndt.package_name = id->package_scope;
-                sa.type_val = self.ResolveAstTypeQuick(ndt, sidx);
-                if (sa.type_val.kind == lang::BaseTypeKind::kNamed &&
-                    !self.design_.class_by_name.contains(sa.type_val.type_name))
-                  return;
-              }
-            }
-          } else if (auto sv =
-                         self.EvalStaticString(*arg.expr_val, sidx.value_or(self.scopes_.size()))) {
-            sa.is_string = true, sa.string_val = std::move(*sv);
-          } else if (auto iv = EvalI64(*arg.expr_val)) {
-            sa.value_val = Logic4::FromI64(32, *iv, true);
-          } else {
-            return;
+        if (arg.is_type && arg.type_val && !arg.type_val->class_param_args.empty()) {
+          std::string nested_base = arg.type_val->type_name;
+          if (!arg.type_val->package_name.empty() && arg.type_val->package_name != "$unit" &&
+              !self.elab_.packages.contains(arg.type_val->package_name)) {
+            nested_base = arg.type_val->package_name + "::" + arg.type_val->type_name;
           }
+          RegSpec(nested_base, arg.type_val->class_param_args);
+        }
+        lang::ClassSpecArg sa;
+        if (!self.ResolveSingleClassSpecArg(arg, pdecl, sidx, nullptr, sa, nullptr, owner_pkg)) {
+          return;
+        }
+        if (sa.is_type && sa.type_val.kind == lang::BaseTypeKind::kNamed &&
+            !self.LookupClassByName(sa.type_val.type_name, sidx).has_value() &&
+            !self.design_.class_by_name.contains(sa.type_val.type_name)) {
+          return;
         }
         spec.args.push_back(std::move(sa));
       }
@@ -130,8 +87,14 @@ void Lowerer::DiscoverInstanceClassSpecs() {
           Args(seg.param_args), RegSpec(seg.name, seg.param_args);
     }
     void Type(const lang::DataType& dt) {
-      if (!dt.class_param_args.empty())
-        Args(dt.class_param_args), RegSpec(dt.type_name, dt.class_param_args);
+      if (!dt.class_param_args.empty()) {
+        std::string bname = dt.type_name;
+        if (!dt.package_name.empty() && dt.package_name != "$unit" &&
+            !self.elab_.packages.contains(dt.package_name)) {
+          bname = dt.package_name + "::" + dt.type_name;
+        }
+        Args(dt.class_param_args), RegSpec(bname, dt.class_param_args);
+      }
       for (const auto& rd : dt.packed_dims)
         Expr(rd.msb.get()), Expr(rd.lsb.get());
       for (const auto& sf : dt.struct_fields) {
@@ -223,15 +186,8 @@ void Lowerer::DiscoverInstanceClassSpecs() {
           [&](const auto& n) {
             using T = std::decay_t<decltype(n)>;
             if constexpr (std::is_same_v<T, lang::BlockStmt>) {
-              auto sv_tds = self.block_typedefs_;
-              const auto* sv_imps = self.active_local_imports_;
-              std::vector<lang::ImportDecl> merged;
-              if (!n.local_imports.empty()) {
-                if (sv_imps)
-                  merged = *sv_imps;
-                merged.insert(merged.end(), n.local_imports.begin(), n.local_imports.end());
-                self.active_local_imports_ = &merged;
-              }
+              const ScopedScopeState scope_guard(self.active_local_imports_, n.local_imports,
+                                                 self.block_typedefs_);
               for (const auto& td : n.local_typedefs)
                 if (td) {
                   Type(td->type);
@@ -242,8 +198,6 @@ void Lowerer::DiscoverInstanceClassSpecs() {
               Vars(n.local_vars);
               for (const auto& s : n.stmts)
                 Stmt(s.get());
-              self.active_local_imports_ = sv_imps;
-              self.block_typedefs_ = std::move(sv_tds);
             } else if constexpr (std::is_same_v<T, lang::AssignStmt>)
               Expr(n.lhs.get()), Expr(n.rhs.get());
             else if constexpr (std::is_same_v<T, lang::ExprStmt>)
@@ -286,15 +240,8 @@ void Lowerer::DiscoverInstanceClassSpecs() {
           st->node);
     }
     void Sub(const lang::SubprogramDecl& sub) {
-      auto sv_tds = self.block_typedefs_;
-      const auto* sv_imps = self.active_local_imports_;
-      std::vector<lang::ImportDecl> merged;
-      if (!sub.local_imports.empty()) {
-        if (sv_imps)
-          merged = *sv_imps;
-        merged.insert(merged.end(), sub.local_imports.begin(), sub.local_imports.end());
-        self.active_local_imports_ = &merged;
-      }
+      const ScopedScopeState scope_guard(self.active_local_imports_, sub.local_imports,
+                                         self.block_typedefs_);
       for (const auto& td : sub.local_typedefs) {
         Type(td.type);
         if (!td.name.empty())
@@ -306,8 +253,6 @@ void Lowerer::DiscoverInstanceClassSpecs() {
       Vars(sub.local_vars);
       for (const auto& st : sub.body)
         Stmt(st.get());
-      self.active_local_imports_ = sv_imps;
-      self.block_typedefs_ = std::move(sv_tds);
     }
     void Items(std::span<const lang::ModuleItem> items) {
       for (const auto& item : items) {
@@ -379,27 +324,22 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
   if (ast_args.empty() || design_.classes.size() >= 32768u) {
     return;
   }
-  if (const size_t sep = base_name.rfind("::"); sep != std::string_view::npos) {
-    const std::string_view pfx = base_name.substr(0u, sep);
-    if (pfx == "$unit" || elab_.packages.contains(std::string(pfx))) {
-      base_name = base_name.substr(sep + 2u);
-    }
-  }
-  const auto bit = design_.class_by_name.find(std::string(base_name));
-  if (bit == design_.class_by_name.end() || bit->second.Index() >= class_ast_by_id_.size()) {
+  base_name = StripPkgPrefix(base_name);
+  const auto bit = LookupClassByName(base_name, std::nullopt);
+  if (!bit.has_value() || bit->Index() >= class_ast_by_id_.size()) {
     return;
   }
-  const lang::ClassDecl* base_cls = class_ast_by_id_[bit->second.Index()];
+  const lang::ClassDecl* base_cls = class_ast_by_id_[bit->Index()];
   if (base_cls == nullptr || base_cls->params.empty()) {
     return;
   }
+  const std::string owner_pkg =
+      (bit->Index() < class_pkg_by_id_.size()) ? class_pkg_by_id_[bit->Index()] : std::string{};
   lang::ClassSpecialization spec;
   spec.base_class_name = std::string(base_name);
   std::vector<std::pair<std::string, const lang::CompactVector<lang::RangeDim>*>> arg_udims;
   for (size_t ai = 0; ai < ast_args.size(); ++ai) {
     const lang::ClassParamArg& arg = ast_args[ai];
-    lang::ClassSpecArg sa;
-    sa.param_name = arg.param_name;
     const lang::ParamDecl* pdecl = nullptr;
     if (!arg.param_name.empty()) {
       for (const lang::ParamDecl& p : base_cls->params) {
@@ -411,104 +351,21 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
     } else if (ai < base_cls->params.size()) {
       pdecl = &base_cls->params[ai];
     }
-    if (arg.is_type && arg.type_val != nullptr) {
-      if (!arg.type_val->class_param_args.empty()) {
-        InstantiateNestedClassSpec(arg.type_val->type_name, arg.type_val->class_param_args);
+    if (arg.is_type && arg.type_val != nullptr && !arg.type_val->class_param_args.empty()) {
+      std::string nested_base = arg.type_val->type_name;
+      if (!arg.type_val->package_name.empty() && arg.type_val->package_name != "$unit" &&
+          !elab_.packages.contains(arg.type_val->package_name)) {
+        nested_base = arg.type_val->package_name + "::" + arg.type_val->type_name;
       }
-      sa.is_type = true;
-      sa.type_val = ResolveAstTypeQuick(*arg.type_val, std::nullopt);
-      if (pdecl != nullptr) {
-        if (const auto* u = LookupTypedefUnpackedDims(*arg.type_val, std::nullopt);
-            u != nullptr && !u->empty()) {
-          arg_udims.emplace_back(pdecl->name, u);
-        }
-      }
-    } else if (arg.expr_val != nullptr) {
-      if (const auto* id = std::get_if<lang::IdentExpr>(&arg.expr_val->node); id != nullptr) {
-        bool handled = false;
-        if (id->package_scope.empty() && id->scope_chain.empty()) {
-          ClassId walk = current_class_;
-          for (uint32_t d = 0u;
-               d < 32u && walk.IsValid() && walk.Index() < class_param_envs_.size(); ++d) {
-            const ClassParamEnv& cpenv = class_param_envs_[walk.Index()];
-            if (const auto sit = cpenv.str_params.find(id->name); sit != cpenv.str_params.end()) {
-              sa.is_string = true;
-              sa.string_val = sit->second;
-              handled = true;
-              break;
-            }
-            if (const auto vit = cpenv.val_params.find(id->name); vit != cpenv.val_params.end()) {
-              sa.value_val = vit->second;
-              handled = true;
-              break;
-            }
-            if (const auto tit = cpenv.type_params.find(id->name); tit != cpenv.type_params.end()) {
-              sa.is_type = true;
-              sa.type_val = tit->second;
-              handled = true;
-              break;
-            }
-            if (const auto tdit = cpenv.typedefs.find(id->name); tdit != cpenv.typedefs.end()) {
-              sa.is_type = true;
-              sa.type_val = tdit->second;
-              handled = true;
-              break;
-            }
-            walk = (walk.Index() < design_.classes.size())
-                       ? design_.classes[walk.Index()].base_class
-                       : ClassId::Invalid();
-          }
-          if (pdecl != nullptr) {
-            lang::DataType ndt;
-            ndt.kind = lang::BaseTypeKind::kNamed;
-            ndt.type_name = id->name;
-            ndt.package_name = id->package_scope;
-            if (const auto* u = LookupTypedefUnpackedDims(ndt, std::nullopt);
-                u != nullptr && !u->empty()) {
-              arg_udims.emplace_back(pdecl->name, u);
-            }
-          }
-        }
-        if (!handled) {
-          const bool looks_type = (pdecl != nullptr && pdecl->is_type_param) ||
-                                  design_.class_by_name.contains(id->name);
-          if (!looks_type) {
-            if (auto sv = EvalStaticString(*arg.expr_val, scopes_.size()); sv.has_value()) {
-              sa.is_string = true;
-              sa.string_val = std::move(*sv);
-              handled = true;
-            } else if (auto iv = EvalStaticI64(*arg.expr_val, scopes_.size()); iv.has_value()) {
-              sa.value_val = Logic4::FromI64(32, *iv, true);
-              handled = true;
-            } else if (pdecl != nullptr && !pdecl->is_type_param &&
-                       (pdecl->type.kind != lang::BaseTypeKind::kLogic ||
-                        !pdecl->type.packed_dims.empty() || !id->scope_chain.empty())) {
-              return;
-            }
-          }
-          if (!handled) {
-            lang::DataType ndt;
-            ndt.kind = lang::BaseTypeKind::kNamed;
-            ndt.type_name = id->name;
-            ndt.package_name = id->package_scope;
-            sa.is_type = true;
-            sa.type_val = ResolveAstTypeQuick(ndt, std::nullopt);
-            if (pdecl != nullptr) {
-              if (const auto* u = LookupTypedefUnpackedDims(ndt, std::nullopt);
-                  u != nullptr && !u->empty()) {
-                arg_udims.emplace_back(pdecl->name, u);
-              }
-            }
-          }
-        }
-      } else if (auto sv = EvalStaticString(*arg.expr_val, scopes_.size()); sv.has_value()) {
-        sa.is_string = true;
-        sa.string_val = std::move(*sv);
-      } else if (auto iv = EvalStaticI64(*arg.expr_val, scopes_.size()); iv.has_value()) {
-        sa.value_val = Logic4::FromI64(32, *iv, true);
-      } else if (pdecl != nullptr && !pdecl->is_type_param) {
-        return;
-      }
+      InstantiateNestedClassSpec(nested_base, arg.type_val->class_param_args);
+    }
+    lang::ClassSpecArg sa;
+    const lang::CompactVector<lang::RangeDim>* udims = nullptr;
+    if (!ResolveSingleClassSpecArg(arg, pdecl, std::nullopt, nullptr, sa, &udims, owner_pkg)) {
+      return;
+    }
+    if (udims != nullptr && pdecl != nullptr) {
+      arg_udims.emplace_back(pdecl->name, udims);
     }
     spec.args.push_back(std::move(sa));
   }
@@ -755,6 +612,96 @@ ResolvedBaseTypedef Lowerer::ResolveTypedefChainForBase(ClassId cid, std::string
   std::string out_bare;
   strip_pkg_prefix(cur_name, out_pkg, out_bare);
   return {.base_name = out_bare, .def_pkg = search_pkg, .param_args = nullptr};
+}
+
+ClassId Lowerer::ResolveOrInstantiateClassSpec(std::string_view base_name,
+                                               const std::vector<lang::ClassParamArg>& args,
+                                               std::optional<size_t> sidx, bool allow_instantiate) {
+  std::string mangled = ResolveClassSpecMangledName(base_name, args, sidx);
+  if (const auto bit = design_.class_by_name.find(mangled); bit != design_.class_by_name.end())
+    return bit->second;
+  if (!allow_instantiate)
+    return ClassId::Invalid();
+  const size_t prev_n = design_.classes.size();
+  InstantiateNestedClassSpec(base_name, args);
+  for (size_t ni = prev_n; ni < design_.classes.size(); ++ni)
+    PopulateClassLocalParamsAndTypedefs(design_.classes[ni].id, *class_ast_by_id_[ni]);
+  mangled = ResolveClassSpecMangledName(base_name, args, sidx);
+  const auto bit = design_.class_by_name.find(mangled);
+  return (bit != design_.class_by_name.end()) ? bit->second : ClassId::Invalid();
+}
+
+ClassId Lowerer::ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) {
+  if (cls.base_name.empty())
+    return ClassId::Invalid();
+  const bool is_concrete = !IsUnspecializedTemplate(cid);
+  const ResolvedBaseTypedef resolved = ResolveTypedefChainForBase(cid, cls.base_name, std::nullopt);
+  if (!cls.base_param_args.empty()) {
+    if (const ClassId spec_id = ResolveOrInstantiateClassSpec(
+            resolved.base_name, cls.base_param_args, std::nullopt, is_concrete);
+        spec_id.IsValid())
+      return spec_id;
+  } else if (resolved.param_args != nullptr && !resolved.param_args->empty()) {
+    const ScopedPkgCtx td_pkg_guard(current_pkg_ctx_, resolved.def_pkg);
+    if (const ClassId spec_id = ResolveOrInstantiateClassSpec(
+            resolved.base_name, *resolved.param_args, std::nullopt, is_concrete);
+        spec_id.IsValid())
+      return spec_id;
+  }
+  if (const auto bit = LookupClassByName(resolved.base_name, std::nullopt); bit.has_value())
+    return *bit;
+  if (const size_t hash_pos = resolved.base_name.find("#("); hash_pos != std::string::npos) {
+    const std::string tmpl = resolved.base_name.substr(0, hash_pos);
+    if (const auto bit = design_.class_by_name.find(tmpl); bit != design_.class_by_name.end())
+      return bit->second;
+  }
+  return ClassId::Invalid();
+}
+
+std::optional<ir::IrLvalue> Lowerer::TryLowerScopedStaticLval(const lang::IdentExpr& id,
+                                                              std::optional<size_t> sidx) const {
+  const auto cid = ResolveScopedClassTarget(id, sidx);
+  if (!cid.has_value()) {
+    return std::nullopt;
+  }
+  ClassId cur = *cid;
+  for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
+    const ir::SimClassDef& cdef = design_.classes[cur.Index()];
+    if (const auto fit = cdef.static_fields.find(id.name); fit != cdef.static_fields.end()) {
+      const ir::SimSignal& s = design_.signals[fit->second.Index()];
+      return ir::IrLvalue{
+          .target = ir::SignalLval{.signal = fit->second, .slice = std::nullopt},
+          .width = s.width,
+          .is_signed = s.is_signed,
+          .four_state = s.four_state,
+          .hvl_kind = s.hvl_kind,
+          .class_id = s.class_id,
+          .enum_id = s.enum_id,
+      };
+    }
+    cur = cdef.base_class;
+  }
+  return std::nullopt;
+}
+
+std::optional<uint32_t> Lowerer::TryResolveScopedClassMethod(const lang::IdentExpr& id,
+                                                             std::optional<size_t> sidx) const {
+  const auto cid = ResolveScopedClassTarget(id, sidx);
+  if (!cid.has_value()) {
+    return std::nullopt;
+  }
+  ClassId cur = *cid;
+  for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
+    const ir::SimClassDef& cdef = design_.classes[cur.Index()];
+    if (const auto sit = cdef.static_methods.find(id.name); sit != cdef.static_methods.end()) {
+      return sit->second;
+    }
+    if (const auto vit = cdef.vtable.find(id.name); vit != cdef.vtable.end()) {
+      return vit->second;
+    }
+    cur = cdef.base_class;
+  }
+  return std::nullopt;
 }
 
 }  // namespace svpp::frontend::detail

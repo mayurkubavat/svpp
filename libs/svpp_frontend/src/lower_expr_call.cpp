@@ -331,11 +331,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
         cid != nullptr && current_class_.IsValid() &&
         current_class_.Index() < class_ast_by_id_.size() &&
         current_class_.Index() < class_param_envs_.size()) {
-      const lang::ClassDecl* cls = class_ast_by_id_[current_class_.Index()];
       const std::string& head =
           !cid->scope_chain.empty() ? cid->scope_chain[0].name : cid->package_scope;
-      if (cls != nullptr && design_.classes[current_class_.Index()].name == cls->name &&
-          !head.empty() && class_param_envs_[current_class_.Index()].type_params.contains(head)) {
+      if (IsUnspecializedTemplate(current_class_) && !head.empty() &&
+          class_param_envs_[current_class_.Index()].type_params.contains(head)) {
         return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::NullIrExpr{}, .loc = loc});
       }
     }
@@ -363,325 +362,7 @@ void EraseLocalNameConflicts(LocalFrameBuilder& fb, const std::string& name) {
   fb.local_array_params.erase(name);
 }
 
-lang::Expr MakeKeyIdentExpr(std::string_view key, SourceLoc loc) {
-  lang::IdentExpr id;
-  std::vector<std::string> parts;
-  for (size_t pos = 0u; pos <= key.size();) {
-    const size_t sep = key.find("::", pos);
-    if (sep == std::string_view::npos) {
-      parts.emplace_back(key.substr(pos));
-      break;
-    }
-    parts.emplace_back(key.substr(pos, sep - pos));
-    pos = sep + 2u;
-  }
-  if (parts.size() <= 1u) {
-    id.name = parts.empty() ? std::string(key) : std::move(parts[0]);
-  } else {
-    id.name = std::move(parts.back());
-    parts.pop_back();
-    if (parts.size() == 1u)
-      id.package_scope = parts[0];
-    for (std::string& seg : parts)
-      id.scope_chain.push_back(lang::ScopeSegment{.name = std::move(seg)});
-  }
-  return lang::Expr{.node = std::move(id), .loc = loc};
-}
-
 }  // namespace
-
-std::optional<ClassConstArrayParam> Lowerer::EvalConstArrayLocalParam(
-    const lang::ResolvedType& ert, const lang::RangeDim& dim, const lang::Expr& init_expr,
-    size_t eval_sidx, const LocalFrameBuilder* fb) const {
-  auto eval_i64 = [&](const lang::Expr& ex) -> std::optional<int64_t> {
-    auto r = EvalStaticI64(ex, eval_sidx, fb);
-    return r.has_value() ? std::optional<int64_t>{*r} : std::nullopt;
-  };
-  int64_t left = 0;
-  int64_t right = -1;
-  if (dim.kind == lang::RangeDim::Kind::kSize && dim.msb != nullptr) {
-    const auto sz = eval_i64(*dim.msb);
-    if (!sz || *sz <= 0 || *sz > 4096)
-      return std::nullopt;
-    left = 0, right = *sz - 1;
-  } else if (dim.kind == lang::RangeDim::Kind::kRange && dim.msb && dim.lsb) {
-    const auto hi = eval_i64(*dim.msb);
-    const auto lo = eval_i64(*dim.lsb);
-    if (!hi || !lo)
-      return std::nullopt;
-    const uint64_t dist = (*hi >= *lo) ? (static_cast<uint64_t>(*hi) - static_cast<uint64_t>(*lo))
-                                       : (static_cast<uint64_t>(*lo) - static_cast<uint64_t>(*hi));
-    if (dist >= 4096u)
-      return std::nullopt;
-    left = *hi, right = *lo;
-  } else {
-    return std::nullopt;
-  }
-  const uint64_t span = (right >= left)
-                            ? (static_cast<uint64_t>(right) - static_cast<uint64_t>(left))
-                            : (static_cast<uint64_t>(left) - static_cast<uint64_t>(right));
-  const auto count = static_cast<size_t>(span + 1u);
-  const bool is_str = (ert.kind == lang::BaseTypeKind::kString);
-  const bool is_real = (ert.kind == lang::BaseTypeKind::kReal);
-  const uint32_t elem_w = (ert.width > 0u) ? ert.width : 32u;
-  auto coerce_logic = [&](const Logic4& lv) {
-    Logic4 out = lv.Resize(elem_w, lv.IsSigned());
-    if (out.IsSigned() != ert.is_signed)
-      out = out.Resize(elem_w, ert.is_signed);
-    return ert.four_state ? out : out.ToTwoState();
-  };
-  auto coerce_cv = [&](const lang::ConstValue& src) -> std::optional<lang::ConstValue> {
-    if (is_str) {
-      if (const auto* sv = std::get_if<std::string>(&src))
-        return lang::ConstValue(*sv);
-      if (const auto* lv = std::get_if<Logic4>(&src))
-        return lang::ConstValue(UnpackLogicToString(*lv));
-      return std::nullopt;
-    }
-    if (is_real) {
-      if (const auto* rv = std::get_if<double>(&src))
-        return lang::ConstValue(*rv);
-      if (const auto* lv = std::get_if<Logic4>(&src); lv && lv->IsKnown())
-        if (const auto u = lv->Resize(64u, lv->IsSigned()).ToU64())
-          return lang::ConstValue(lv->IsSigned() ? static_cast<double>(static_cast<int64_t>(*u))
-                                                 : static_cast<double>(*u));
-      return std::nullopt;
-    }
-    if (const auto* lv = std::get_if<Logic4>(&src))
-      return lang::ConstValue(coerce_logic(*lv));
-    if (const auto* sv = std::get_if<std::string>(&src))
-      return lang::ConstValue(PackStringLiteralToLogic4(*sv, elem_w, ert.is_signed));
-    return std::nullopt;
-  };
-  auto eval_elem = [&](const lang::Expr& ex) -> std::optional<lang::ConstValue> {
-    if (is_str) {
-      if (auto sv = EvalStaticString(ex, eval_sidx, fb))
-        return lang::ConstValue(std::move(*sv));
-      if (auto lv = EvalStaticLogic(ex, eval_sidx, fb))
-        return lang::ConstValue(UnpackLogicToString(*lv));
-      return std::nullopt;
-    }
-    if (!is_real)
-      if (const auto* sp = std::get_if<lang::AssignPatternExpr>(&ex.node))
-        if (auto pr = EvalStaticAssignPattern(*sp, &ert, eval_sidx, fb); pr && pr->has_value())
-          return lang::ConstValue(coerce_logic(**pr));
-    if (auto sv = EvalStaticString(ex, eval_sidx, fb))
-      return is_real ? std::nullopt
-                     : std::optional<lang::ConstValue>(
-                           PackStringLiteralToLogic4(*sv, elem_w, ert.is_signed));
-    if (is_real) {
-      auto rv = EvalStaticReal(ex, eval_sidx, fb);
-      return rv ? std::optional<lang::ConstValue>(*rv) : std::nullopt;
-    }
-    if (auto cv = EvalStaticLogic(ex, eval_sidx, fb))
-      return lang::ConstValue(coerce_logic(*cv));
-    return std::nullopt;
-  };
-
-  const lang::ConstValue def_val =
-      is_str ? lang::ConstValue(std::string{})
-             : (is_real ? lang::ConstValue(0.0) : lang::ConstValue(DefaultInitForType(ert)));
-  std::vector<lang::ConstValue> elems(count, def_val);
-  bool ok = true;
-
-  // (a) Copy from another constant array localparam (`A`, `pkg::A`, `C::A`).
-  if (const auto* id = std::get_if<lang::IdentExpr>(&init_expr.node)) {
-    const auto opt_sidx =
-        (eval_sidx < scopes_.size()) ? std::optional<size_t>{eval_sidx} : std::nullopt;
-    std::vector<lang::ConstValue> src;
-    if (const auto* ca = LookupClassConstArrayParam(*id, opt_sidx, fb))
-      src = ca->elems;
-    auto copy_agg = [&](const lang::AggregateConstValue& agg) {
-      if (const auto* arr = agg.AsArray())
-        for (const auto& el : arr->elements)
-          if (auto cv = lang::ToConstValue(el))
-            src.push_back(std::move(*cv));
-    };
-    auto probe_pkg = [&](const std::string& p) -> bool {
-      if (p == "$unit" && elab_.unit_scope) {
-        if (const auto it = elab_.unit_scope->aggregate_params.find(id->name);
-            it != elab_.unit_scope->aggregate_params.end() && it->second)
-          return copy_agg(*it->second), !src.empty();
-        if (const auto it = elab_.unit_scope->array_params.find(id->name);
-            it != elab_.unit_scope->array_params.end())
-          return src = it->second, !src.empty();
-      } else if (const auto pit = elab_.package_aggregate_params.find(p);
-                 pit != elab_.package_aggregate_params.end()) {
-        if (const auto it = pit->second.find(id->name); it != pit->second.end() && it->second)
-          return copy_agg(*it->second), !src.empty();
-      }
-      return false;
-    };
-    std::unordered_set<std::string> visited;
-    auto search_pkg = [&](const std::string& p, bool unexp) {
-      if (unexp)
-        visited.clear();
-      return VisitPackageGraph(elab_, p, id->name, visited, 0u, unexp, probe_pkg);
-    };
-    const bool unqual = id->package_scope.empty() && id->scope_chain.empty();
-    if (src.empty() && !id->package_scope.empty() && id->scope_chain.size() <= 1u) {
-      (void)search_pkg(id->package_scope, false);
-    } else if (src.empty() && unqual) {
-      const std::string eff_pkg =
-          !current_pkg_ctx_.empty()
-              ? current_pkg_ctx_
-              : ((current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size())
-                     ? class_pkg_by_id_[current_class_.Index()]
-                     : std::string{});
-      bool found = ForEachLocalImportPkg(
-          id->name, [&](const std::string& p) { return search_pkg(p, false); }, fb);
-      if (!found && !eff_pkg.empty())
-        found = search_pkg(eff_pkg, true);
-      if (!found && current_class_.IsValid()) {
-        ClassId w = current_class_;
-        for (uint32_t d = 0u; d < 32u && w.IsValid() && !found; ++d) {
-          if (w.Index() < class_ast_by_id_.size() && class_ast_by_id_[w.Index()])
-            for (const auto& imp : class_ast_by_id_[w.Index()]->imports)
-              if ((imp.symbol_name == "*" || imp.symbol_name == id->name) &&
-                  (found = search_pkg(imp.package_name, false)))
-                break;
-          if (!found && w.Index() < class_pkg_by_id_.size() && !class_pkg_by_id_[w.Index()].empty())
-            found = search_pkg(class_pkg_by_id_[w.Index()], false);
-          w = (w.Index() < design_.classes.size()) ? design_.classes[w.Index()].base_class
-                                                   : ClassId::Invalid();
-        }
-      }
-      if (!found && opt_sidx && eff_pkg.empty()) {
-        if (const auto* av = LookupScopeArrayParam(*opt_sidx, id->name))
-          src = *av, found = !src.empty();
-        if (!found && active_gen_ctx_)
-          if (const auto it = active_gen_ctx_->aggregate_params.find(id->name);
-              it != active_gen_ctx_->aggregate_params.end() && it->second)
-            copy_agg(*it->second), found = !src.empty();
-        if (!found && scopes_[*opt_sidx].elab) {
-          if (const auto* ap = scopes_[*opt_sidx].elab->FindAggregateParam(id->name); ap && *ap)
-            copy_agg(**ap), found = !src.empty();
-          if (!found && scopes_[*opt_sidx].elab->decl)
-            for (const auto& item : scopes_[*opt_sidx].elab->decl->items)
-              if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-                  imp && (imp->symbol_name == "*" || imp->symbol_name == id->name) &&
-                  (found = search_pkg(imp->package_name, false)))
-                break;
-        }
-      }
-      if (!found && !probe_pkg("$unit"))
-        for (const auto& imp : elab_.unit_imports)
-          if ((imp.symbol_name == "*" || imp.symbol_name == id->name) &&
-              search_pkg(imp.package_name, false))
-            break;
-    }
-    if (src.empty())
-      return std::nullopt;
-    for (size_t i = 0u; i < std::min(count, src.size()); ++i) {
-      if (auto cv = coerce_cv(src[i]))
-        elems[i] = std::move(*cv);
-      else
-        return std::nullopt;
-    }
-    return ClassConstArrayParam{.elems = std::move(elems),
-                                .left = left,
-                                .right = right,
-                                .is_four_state = ert.four_state,
-                                .elem_type = ert};
-  }
-
-  // (b) & (c) Assignment pattern `'{...}`, `ReplicateExpr`, `ConcatExpr`.
-  auto fill_rep = [&](const lang::ReplicateExpr& rep, size_t& pos) -> bool {
-    const auto rcnt = rep.count ? eval_i64(*rep.count) : std::nullopt;
-    if (!rcnt || *rcnt < 0 || *rcnt > 4096)
-      return false;
-    for (int64_t r = 0; r < *rcnt && pos < count; ++r)
-      for (const lang::ExprPtr& re : rep.elements) {
-        if (!re || pos >= count)
-          break;
-        if (auto ev = eval_elem(*re))
-          elems[pos++] = std::move(*ev);
-        else
-          return false;
-      }
-    return true;
-  };
-  if (const auto* pat = std::get_if<lang::AssignPatternExpr>(&init_expr.node)) {
-    if (!pat->items.empty() && pat->items[0].key.has_value()) {
-      for (const lang::PatternItem& item : pat->items)
-        if (item.key && *item.key == "default" && item.value) {
-          if (auto dv = eval_elem(*item.value))
-            std::ranges::fill(elems, *dv);
-          else
-            ok = false;
-        }
-      const bool asc = left <= right;
-      for (const lang::PatternItem& item : pat->items) {
-        if (!item.key || *item.key == "default" || !item.value)
-          continue;
-        int64_t key = 0;
-        const char* end = item.key->data() + item.key->size();
-        const auto parsed = std::from_chars(item.key->data(), end, key);
-        bool resolved = (parsed.ec == std::errc{} && parsed.ptr == end);
-        if (!resolved && item.key_expr)
-          if (auto kv = eval_i64(*item.key_expr))
-            key = *kv, resolved = true;
-        if (!resolved)
-          if (auto lit = Logic4::ParseSvLiteral(*item.key); lit && lit->IsKnown())
-            if (auto u = lit->Resize(64u, lit->IsSigned()).ToU64())
-              key = static_cast<int64_t>(*u), resolved = true;
-        if (!resolved)
-          if (auto kv = eval_i64(MakeKeyIdentExpr(*item.key, item.value->loc)))
-            key = *kv, resolved = true;
-        if (!resolved || (asc ? (key < left || key > right) : (key > left || key < right)))
-          continue;
-        const auto slot = static_cast<size_t>(asc ? (key - left) : (left - key));
-        if (auto ev = eval_elem(*item.value); ev && slot < elems.size())
-          elems[slot] = std::move(*ev);
-        else
-          ok = false;
-      }
-    } else {
-      size_t pos = 0u;
-      for (const lang::PatternItem& item : pat->items) {
-        if (!item.value)
-          continue;
-        if (const auto* rep = std::get_if<lang::ReplicateExpr>(&item.value->node);
-            item.is_replication && rep) {
-          if (!fill_rep(*rep, pos)) {
-            ok = false;
-            break;
-          }
-        } else if (pos < count) {
-          if (auto ev = eval_elem(*item.value))
-            elems[pos++] = std::move(*ev);
-          else
-            ok = false;
-        }
-      }
-      if (pos == 0u && !pat->items.empty())
-        ok = false;
-    }
-  } else if (const auto* rep = std::get_if<lang::ReplicateExpr>(&init_expr.node)) {
-    size_t pos = 0u;
-    if (!fill_rep(*rep, pos) || (pos == 0u && !rep->elements.empty()))
-      ok = false;
-  } else if (const auto* cat = std::get_if<lang::ConcatExpr>(&init_expr.node)) {
-    size_t pos = 0u;
-    for (const lang::ExprPtr& ce : cat->elements) {
-      if (!ce || pos >= count)
-        break;
-      if (auto ev = eval_elem(*ce))
-        elems[pos++] = std::move(*ev);
-      else
-        ok = false;
-    }
-  } else {
-    ok = false;
-  }
-  if (!ok)
-    return std::nullopt;
-  return ClassConstArrayParam{.elems = std::move(elems),
-                              .left = left,
-                              .right = right,
-                              .is_four_state = ert.four_state,
-                              .elem_type = ert};
-}
 
 bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedType& lrt,
                                 LocalFrameBuilder& fb, size_t eval_sidx) const {
@@ -689,12 +370,16 @@ bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedTyp
     return false;
   }
 
-  // Case 1: Unpacked array localparam (`localparam T arr [L:R] = '{...};`).
-  if (!lv.unpacked_dims.empty()) {
-    if (lv.unpacked_dims.size() != 1u) {
+  const std::optional<size_t> opt_sidx =
+      (eval_sidx < scopes_.size()) ? std::optional<size_t>{eval_sidx} : std::nullopt;
+
+  // Case 1: Unpacked array localparam (`localparam T arr [L:R] = '{...};` or typedef-carried dim).
+  const auto* eff_udims = EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, opt_sidx);
+  if (eff_udims != nullptr && !eff_udims->empty()) {
+    if (eff_udims->size() != 1u) {
       return false;
     }
-    auto arr = EvalConstArrayLocalParam(lrt, lv.unpacked_dims[0], *lv.init, eval_sidx, &fb);
+    auto arr = EvalConstArrayLocalParam(lrt, (*eff_udims)[0], *lv.init, eval_sidx, &fb);
     if (!arr.has_value()) {
       return false;
     }
@@ -727,8 +412,6 @@ bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedTyp
     }
     return false;
   }
-  const std::optional<size_t> opt_sidx =
-      (eval_sidx < scopes_.size()) ? std::optional<size_t>{eval_sidx} : std::nullopt;
   if (auto sv = EvalStaticString(*lv.init, eval_sidx, &fb); sv.has_value()) {
     EraseLocalNameConflicts(fb, lv.name);
     if (IsExplicitIntegralParamType(lv.type, opt_sidx)) {

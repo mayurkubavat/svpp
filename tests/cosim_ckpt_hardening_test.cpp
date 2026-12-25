@@ -376,7 +376,7 @@ TEST(CosimCkptHardeningTest,
   size_t task_frame_off = 0;
   const uint32_t nprocs = rd_u32();
   for (uint32_t pi = 0; pi < nprocs; ++pi) {
-    pos += 25u;  // 7 bools + parent + fork_group + waiting_fork + waiting_fg + wait_any + this
+    pos += 21u;  // V3: lifecycle + wait_kind + suspended + queued + parent + fg + wfg + any + this
     const uint32_t n_aw = rd_u32();
     pos += static_cast<size_t>(n_aw) * 4u;
     const uint32_t n_loc = rd_u32();

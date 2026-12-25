@@ -391,8 +391,17 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
   rt.is_signed = dt.is_signed;
   rt.type_name = dt.type_name;
   rt.modport_name = dt.modport_name;
-  if (dt.kind == lang::BaseTypeKind::kNamed && !dt.class_param_args.empty()) {
-    rt.type_name = ResolveClassSpecMangledName(dt.type_name, dt.class_param_args, sidx);
+  if (dt.kind == lang::BaseTypeKind::kNamed) {
+    if (!dt.package_name.empty() && dt.package_name != "$unit" &&
+        !elab_.packages.contains(dt.package_name)) {
+      const std::string qual = dt.package_name + "::" + dt.type_name;
+      if (const auto qcid = LookupClassByName(qual, sidx); qcid.has_value()) {
+        rt.type_name = design_.classes[qcid->Index()].name;
+      }
+    }
+    if (!dt.class_param_args.empty()) {
+      rt.type_name = ResolveClassSpecMangledName(rt.type_name, dt.class_param_args, sidx);
+    }
   } else if (dt.kind == lang::BaseTypeKind::kVirtualInterface && !dt.class_param_args.empty()) {
     rt.type_name = FormatVirtualInterfaceTypeQuick(dt, sidx);
   }

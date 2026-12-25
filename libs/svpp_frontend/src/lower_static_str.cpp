@@ -549,23 +549,6 @@ void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& c
                                                      ? class_pkg_by_id_[cid.Index()]
                                                      : std::string{});
 
-  struct ScopedTdImp {
-    Lowerer& s;
-    std::unordered_map<std::string, lang::ResolvedType> prev_td;
-    const std::vector<lang::ImportDecl>* prev_imp;
-    std::vector<lang::ImportDecl> merged;
-    ScopedTdImp(Lowerer& self_ref, const lang::CompactVector<lang::ImportDecl>& add)
-        : s(self_ref), prev_td(self_ref.block_typedefs_), prev_imp(self_ref.active_local_imports_) {
-      if (!add.empty()) {
-        if (prev_imp)
-          merged = *prev_imp;
-        merged.insert(merged.end(), add.begin(), add.end());
-        s.active_local_imports_ = &merged;
-      }
-    }
-    ~ScopedTdImp() { s.block_typedefs_ = std::move(prev_td), s.active_local_imports_ = prev_imp; }
-  };
-
   struct Scanner {
     Lowerer& self;
     std::optional<size_t> sidx;
@@ -609,9 +592,14 @@ void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& c
     void Type(const lang::DataType& dt) {
       if (Cap())
         return;
-      if (!dt.class_param_args.empty())
-        Args(dt.class_param_args),
-            self.InstantiateNestedClassSpec(dt.type_name, dt.class_param_args);
+      if (!dt.class_param_args.empty()) {
+        std::string bname = dt.type_name;
+        if (!dt.package_name.empty() && dt.package_name != "$unit" &&
+            !self.elab_.packages.contains(dt.package_name)) {
+          bname = dt.package_name + "::" + dt.type_name;
+        }
+        Args(dt.class_param_args), self.InstantiateNestedClassSpec(bname, dt.class_param_args);
+      }
       for (const lang::RangeDim& rd : dt.packed_dims)
         Expr(rd.msb.get()), Expr(rd.lsb.get());
       for (const lang::StructFieldDecl& sf : dt.struct_fields) {
@@ -695,7 +683,8 @@ void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& c
           [&](const auto& n) {
             using T = std::decay_t<decltype(n)>;
             if constexpr (std::is_same_v<T, lang::BlockStmt>) {
-              const ScopedTdImp td_guard(self, n.local_imports);
+              const ScopedScopeState td_guard(self.active_local_imports_, n.local_imports,
+                                              self.block_typedefs_);
               for (const auto& td : n.local_typedefs)
                 if (td)
                   BindTd(*td);
@@ -752,7 +741,8 @@ void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& c
           s->node);
     }
     void Sub(const lang::SubprogramDecl& sub) {
-      const ScopedTdImp td_guard(self, sub.local_imports);
+      const ScopedScopeState td_guard(self.active_local_imports_, sub.local_imports,
+                                      self.block_typedefs_);
       for (const auto& td : sub.local_typedefs)
         BindTd(td);
       Type(sub.return_type);

@@ -61,9 +61,13 @@ void Kernel::Impl::WriteExtendedCheckpointSection(void* writer_ptr, const void* 
     }
     w.U32(static_cast<uint32_t>(pr.frames.size()));
     for (const auto& fr : pr.frames) {
-      w.U32(static_cast<uint32_t>(fr.saved_shared_local_cells.size()));
-      for (uint32_t sch : fr.saved_shared_local_cells) {
-        w.U32(sch);
+      if (const TaskCallPayload* tp = fr.Payload(); tp != nullptr) {
+        w.U32(static_cast<uint32_t>(tp->saved_shared_local_cells.size()));
+        for (uint32_t sch : tp->saved_shared_local_cells) {
+          w.U32(sch);
+        }
+      } else {
+        w.U32(0u);
       }
     }
   }
@@ -133,8 +137,17 @@ void Kernel::Impl::WriteExtendedCheckpointSection(void* writer_ptr, const void* 
   w.U32(static_cast<uint32_t>(impl.time_wheel.size()));
   for (const auto& [ts, slot] : impl.time_wheel) {
     w.U64(ts);
-    w.U32(static_cast<uint32_t>(slot.delayed_event_triggers.size()));
-    for (const auto& [eh, is_re] : slot.delayed_event_triggers) {
+    if (slot.extras == nullptr) {
+      w.U32(0u);
+      w.U32(0u);
+      w.U32(0u);
+      w.U32(0u);
+      w.U32(0u);
+      continue;
+    }
+    const TimeSlotExtras& ex = *slot.extras;
+    w.U32(static_cast<uint32_t>(ex.delayed_event_triggers.size()));
+    for (const auto& [eh, is_re] : ex.delayed_event_triggers) {
       w.U32(eh);
       w.Bool(is_re);
     }
@@ -160,10 +173,10 @@ void Kernel::Impl::WriteExtendedCheckpointSection(void* writer_ptr, const void* 
         w.Logic(na.value);
       }
     };
-    write_nba_sigs(slot.delayed_nba_signals);
-    write_nba_arrs(slot.delayed_nba_arrays);
-    write_nba_sigs(slot.delayed_re_nba_signals);
-    write_nba_arrs(slot.delayed_re_nba_arrays);
+    write_nba_sigs(ex.delayed_nba_signals);
+    write_nba_arrs(ex.delayed_nba_arrays);
+    write_nba_sigs(ex.delayed_re_nba_signals);
+    write_nba_arrs(ex.delayed_re_nba_arrays);
   }
 
   // 5. Counters, program exit state, pinned GC objects.
@@ -256,10 +269,13 @@ Status Kernel::Impl::ReadExtendedCheckpointSectionStaged(void* reader_ptr, const
       if (!r.U32(nssc) || !r.NeedElements(nssc, 4u)) {
         return fail("truncated checkpoint frame saved_shared_local_cells count");
       }
-      pr.frames[fi].saved_shared_local_cells.resize(nssc);
-      for (uint32_t k = 0; k < nssc; ++k) {
-        if (!r.U32(pr.frames[fi].saved_shared_local_cells[k])) {
-          return fail("truncated checkpoint frame saved_shared_local_cell");
+      if (nssc > 0u) {
+        auto& ssc = pr.frames[fi].EnsurePayload().saved_shared_local_cells;
+        ssc.resize(nssc);
+        for (uint32_t k = 0; k < nssc; ++k) {
+          if (!r.U32(ssc[k])) {
+            return fail("truncated checkpoint frame saved_shared_local_cell");
+          }
         }
       }
     }
@@ -449,20 +465,32 @@ Status Kernel::Impl::ReadExtendedCheckpointSectionStaged(void* reader_ptr, const
       return fail("truncated delayed event slot");
     }
     auto& slot = staged.time_wheel[ts];
+    std::vector<std::pair<uint32_t, bool>> dev_tmp;
+    dev_tmp.reserve(ndev);
     for (uint32_t k = 0; k < ndev; ++k) {
       uint32_t eh = 0;
       bool is_re = false;
       if (!r.U32(eh) || !r.Bool(is_re)) {
         return fail("truncated delayed event entry");
       }
-      slot.delayed_event_triggers.emplace_back(eh, is_re);
+      dev_tmp.emplace_back(eh, is_re);
     }
-    SVPP_RETURN_IF_ERROR(read_nba_sig_vec(slot.delayed_nba_signals, "truncated delayed_nba_sig"));
-    SVPP_RETURN_IF_ERROR(read_nba_arr_vec(slot.delayed_nba_arrays, "truncated delayed_nba_arr"));
-    SVPP_RETURN_IF_ERROR(
-        read_nba_sig_vec(slot.delayed_re_nba_signals, "truncated delayed_re_nba_sig"));
-    SVPP_RETURN_IF_ERROR(
-        read_nba_arr_vec(slot.delayed_re_nba_arrays, "truncated delayed_re_nba_arr"));
+    std::vector<NbaSignalWrite> dn_s;
+    std::vector<NbaArrayWrite> dn_a;
+    std::vector<NbaSignalWrite> drn_s;
+    std::vector<NbaArrayWrite> drn_a;
+    SVPP_RETURN_IF_ERROR(read_nba_sig_vec(dn_s, "truncated delayed_nba_sig"));
+    SVPP_RETURN_IF_ERROR(read_nba_arr_vec(dn_a, "truncated delayed_nba_arr"));
+    SVPP_RETURN_IF_ERROR(read_nba_sig_vec(drn_s, "truncated delayed_re_nba_sig"));
+    SVPP_RETURN_IF_ERROR(read_nba_arr_vec(drn_a, "truncated delayed_re_nba_arr"));
+    if (!dev_tmp.empty() || !dn_s.empty() || !dn_a.empty() || !drn_s.empty() || !drn_a.empty()) {
+      TimeSlotExtras& ex = slot.EnsureExtras();
+      ex.delayed_event_triggers = std::move(dev_tmp);
+      ex.delayed_nba_signals = std::move(dn_s);
+      ex.delayed_nba_arrays = std::move(dn_a);
+      ex.delayed_re_nba_signals = std::move(drn_s);
+      ex.delayed_re_nba_arrays = std::move(drn_a);
+    }
   }
 
   // 5. Counters, program exits, pinned objects.
@@ -492,5 +520,97 @@ Status Kernel::Impl::ReadExtendedCheckpointSectionStaged(void* reader_ptr, const
   }
   return OkStatus();
 }
+
+void Kernel::Impl::ReconstructLegacyWaitKinds(StagedCheckpoint& staged) noexcept {
+  auto mark_wait = [&](ProcessId pid, ProcWaitKind kind) noexcept {
+    if (!pid.IsValid() || pid.Index() >= staged.procs.size()) {
+      return;
+    }
+    ProcRuntime& pr = staged.procs[pid.Index()];
+    if (!pr.IsTerminal()) {
+      pr.lifecycle = ProcLifecycle::kBlocked;
+      pr.wait_kind = kind;
+    }
+  };
+  for (ProcessId pid : staged.inactive_queue) {
+    mark_wait(pid, ProcWaitKind::kInactiveZero);
+  }
+  for (ProcessId pid : staged.re_inactive_queue) {
+    mark_wait(pid, ProcWaitKind::kInactiveZero);
+  }
+  for (const SemaphoreSlot& sem : staged.hvl_heap.Semaphores()) {
+    for (const auto& w : sem.waiters) {
+      mark_wait(w.proc, ProcWaitKind::kSemaphore);
+    }
+  }
+  for (const MailboxSlot& mb : staged.hvl_heap.Mailboxes()) {
+    for (ProcessId pid : mb.get_waiters) {
+      mark_wait(pid, ProcWaitKind::kMailbox);
+    }
+    for (ProcessId pid : mb.put_waiters) {
+      mark_wait(pid, ProcWaitKind::kMailbox);
+    }
+  }
+  for (ProcessId pid : staged.cond_waiters) {
+    mark_wait(pid, ProcWaitKind::kCondWait);
+  }
+  for (const ProcRuntime& pr : staged.procs) {
+    for (ProcessId pid : pr.await_waiters) {
+      mark_wait(pid, ProcWaitKind::kAwait);
+    }
+  }
+  for (const auto& wo : staged.wait_order_waiters) {
+    mark_wait(wo.proc, ProcWaitKind::kWaitOrder);
+  }
+  for (ProcRuntime& pr : staged.procs) {
+    if (pr.IsBlockedOn(ProcWaitKind::kEvent) && !pr.frames.empty() &&
+        pr.frames.back().kind == ExecFrame::Kind::kCycleDelay) {
+      pr.wait_kind = ProcWaitKind::kCycleDelay;
+    }
+  }
+}
+
+namespace ckpt_detail {
+
+Status ReadStateBufferSection(BinReader& r, const ir::SimDesign& design, StateBuffer& state) {
+  for (size_t i = 0; i < design.signals.size(); ++i) {
+    const SignalId sid(static_cast<uint32_t>(i));
+    Logic4 driven;
+    bool forced = false;
+    if (!r.Logic(driven) || !r.Bool(forced)) {
+      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint preponed signal"));
+    }
+    const auto rel_st = state.Release(sid);
+    (void)rel_st;
+    SVPP_RETURN_IF_ERROR(state.Deposit(sid, driven));
+    if (forced) {
+      Logic4 fval;
+      if (!r.Logic(fval)) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "truncated checkpoint preponed force value"));
+      }
+      SVPP_RETURN_IF_ERROR(state.Force(sid, fval));
+    }
+  }
+  for (size_t ai = 0; ai < design.arrays.size(); ++ai) {
+    uint32_t ne = 0;
+    if (!r.U32(ne) || ne != design.arrays[ai].total_elems || !r.NeedElements(ne, 9u)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "checkpoint preponed array size mismatch"));
+    }
+    const ArrayId aid(static_cast<uint32_t>(ai));
+    for (uint32_t e = 0; e < ne; ++e) {
+      Logic4 v;
+      if (!r.Logic(v)) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "truncated checkpoint preponed array element"));
+      }
+      SVPP_RETURN_IF_ERROR(state.WriteArrayElem(aid, e, v));
+    }
+  }
+  return OkStatus();
+}
+
+}  // namespace ckpt_detail
 
 }  // namespace svpp::sim

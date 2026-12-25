@@ -102,7 +102,7 @@ void Kernel::Impl::ExecSvaActionStmtMut(const ir::SimDesign& design, StateBuffer
       ++error_count;
     } else if (disp->kind == ir::DisplayKind::kFatal) {
       ++fatal_count;
-      stop_requested = true;
+      RequestSystemFinish();
     }
   } else if (const auto* blk = std::get_if<ir::BlockIrStmt>(&stmt->node); blk != nullptr) {
     for (const ir::IrStmtPtr& s : blk->stmts) {

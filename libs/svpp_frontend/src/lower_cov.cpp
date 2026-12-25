@@ -215,23 +215,8 @@ Status Lowerer::LowerAllCovergroupBodies() {
       cg_pkg = pit->second;
     }
 
-    struct ScopedCovCtxGuard {
-      ClassId& cls_dst;
-      ClassId prev_cls;
-      std::string& pkg_dst;
-      std::string prev_pkg;
-      ScopedCovCtxGuard(ClassId& c, ClassId next_c, std::string& p, std::string next_p)
-          : cls_dst(c), prev_cls(c), pkg_dst(p), prev_pkg(std::move(p)) {
-        cls_dst = next_c;
-        pkg_dst = std::move(next_p);
-      }
-      ~ScopedCovCtxGuard() {
-        cls_dst = prev_cls;
-        pkg_dst = std::move(prev_pkg);
-      }
-    };
-    const ScopedCovCtxGuard cov_ctx_guard(current_class_, pcg.owner_class, current_pkg_ctx_,
-                                          cg_pkg);
+    const ScopedClassCtx cov_cls_guard(current_class_, pcg.owner_class);
+    const ScopedPkgCtx cov_pkg_guard(current_pkg_ctx_, cg_pkg);
 
     ApplyCovOptions(decl.options, sidx, scg.spec.options, scg.spec.type_options);
 

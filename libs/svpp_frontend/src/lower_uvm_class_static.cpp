@@ -37,8 +37,11 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
   }
 
   size_t idx = 0;
-  // Skip optional leading package qualifier (`uvm_pkg::uvm_factory::get`).
-  if (segs.size() >= 2u && elab_.packages.contains(segs[0]->name) && segs[0]->param_args.empty()) {
+  std::string explicit_pkg;
+  // Skip optional leading package qualifier (`uvm_pkg::uvm_factory::get`, `pkg::MyAlias::LCL`).
+  if (segs.size() >= 2u && (segs[0]->name == "$unit" || elab_.packages.contains(segs[0]->name)) &&
+      segs[0]->param_args.empty()) {
+    explicit_pkg = segs[0]->name;
     idx = 1;
   }
 
@@ -48,7 +51,7 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
   if (!segs[idx]->param_args.empty()) {
     fallback_base = segs[idx]->name;
     first_name = ResolveClassSpecMangledName(segs[idx]->name, segs[idx]->param_args, sidx);
-  } else if (current_class_.IsValid()) {
+  } else if (explicit_pkg.empty() && current_class_.IsValid()) {
     ClassId probe = current_class_;
     for (uint32_t guard = 0; guard < 32u && probe.IsValid(); ++guard) {
       if (probe.Index() < class_param_envs_.size()) {
@@ -72,10 +75,19 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
     }
   }
   std::optional<ClassId> found_cid = LookupClassByName(first_name, sidx);
+  if (found_cid.has_value() && !explicit_pkg.empty() && segs[idx]->param_args.empty()) {
+    const std::string_view owner_p = (found_cid->Index() < class_pkg_by_id_.size())
+                                         ? std::string_view(class_pkg_by_id_[found_cid->Index()])
+                                         : std::string_view{};
+    const bool matches = (explicit_pkg == "$unit") ? owner_p.empty() : (owner_p == explicit_pkg);
+    if (!matches) {
+      found_cid.reset();
+    }
+  }
   if (!found_cid.has_value() && !fallback_base.empty()) {
     found_cid = LookupClassByName(fallback_base, sidx);
   }
-  if (!found_cid.has_value()) {
+  if (!found_cid.has_value() && explicit_pkg.empty()) {
     // Resolve block-local and scope-local typedef aliases (e.g. `typedef D#(8) alias_t;
     // alias_t::new()`).
     auto try_resolved_type = [&](const lang::ResolvedType& rt) -> bool {
@@ -99,53 +111,109 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
     }
   }
   if (!found_cid.has_value()) {
-    // Resolve package-scope or unit-scope typedef aliases (e.g.
-    // `typedef uvm_config_db#(uvm_object) m_uvm_config_obj_misc;`).
-    auto try_typedef = [&](const lang::TypedefDecl& td) -> bool {
-      if (td.name != first_name || td.type.kind != lang::BaseTypeKind::kNamed ||
-          td.type.type_name.empty()) {
-        return false;
+    // Resolve package-scope or unit-scope typedef aliases (including multi-hop chains up to 16
+    // hops, e.g. `typedef bus_seq_item#(my_cfg) base_t; typedef base_t my_t; pkg::my_t::LCL_BASE`).
+    std::string cur_name = first_name;
+    std::string cur_pkg = explicit_pkg;
+    std::unordered_set<std::string> visited_td;
+    for (uint32_t hop = 0u; hop < 16u && !found_cid.has_value(); ++hop) {
+      if (!visited_td.insert(cur_pkg + "::" + cur_name).second) {
+        break;
       }
-      if (!td.type.class_param_args.empty()) {
-        const std::string mangled =
-            ResolveClassSpecMangledName(td.type.type_name, td.type.class_param_args, sidx);
-        if (const auto mit = LookupClassByName(mangled, sidx); mit.has_value()) {
-          found_cid = mit;
-          return true;
+      const lang::TypedefDecl* matched_td = nullptr;
+      std::string td_pkg;
+      auto find_in_pkg = [&](const std::string& p, bool allow_unexp) -> bool {
+        std::unordered_set<std::string> pvis;
+        return VisitPackageGraph(elab_, p, cur_name, pvis, 0u, allow_unexp,
+                                 [&](const std::string& pkg) {
+                                   if (const auto pit = pkg_typedef_asts_by_pkg_.find(pkg);
+                                       pit != pkg_typedef_asts_by_pkg_.end()) {
+                                     if (const auto tdit = pit->second.find(cur_name);
+                                         tdit != pit->second.end() && tdit->second != nullptr) {
+                                       matched_td = tdit->second;
+                                       td_pkg = (pkg == "$unit") ? std::string{} : pkg;
+                                       return true;
+                                     }
+                                   }
+                                   return false;
+                                 });
+      };
+      if (!cur_pkg.empty()) {
+        (void)find_in_pkg(cur_pkg, false);
+      } else {
+        if (!current_pkg_ctx_.empty()) {
+          (void)find_in_pkg(current_pkg_ctx_, true);
         }
-      }
-      if (const auto bit = LookupClassByName(td.type.type_name, sidx); bit.has_value()) {
-        found_cid = bit;
-        return true;
-      }
-      return false;
-    };
-    bool found_td = false;
-    if (current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size() &&
-        !class_pkg_by_id_[current_class_.Index()].empty()) {
-      if (const auto pit = pkg_typedef_asts_by_pkg_.find(class_pkg_by_id_[current_class_.Index()]);
-          pit != pkg_typedef_asts_by_pkg_.end()) {
-        if (const auto tdit = pit->second.find(first_name);
-            tdit != pit->second.end() && tdit->second != nullptr && try_typedef(*tdit->second)) {
-          found_td = true;
+        if (matched_td == nullptr && current_class_.IsValid() &&
+            current_class_.Index() < class_pkg_by_id_.size() &&
+            !class_pkg_by_id_[current_class_.Index()].empty()) {
+          (void)find_in_pkg(class_pkg_by_id_[current_class_.Index()], true);
         }
-      }
-    }
-    if (!found_td) {
-      if (const auto git = pkg_typedef_ast_by_name_.find(first_name);
-          git != pkg_typedef_ast_by_name_.end()) {
-        if (git->second != nullptr && try_typedef(*git->second)) {
-          found_td = true;
-        } else {
-          for (const auto& [_, td_map] : pkg_typedef_asts_by_pkg_) {
-            if (const auto tdit = td_map.find(first_name);
-                tdit != td_map.end() && tdit->second != nullptr && try_typedef(*tdit->second)) {
-              found_td = true;
-              break;
+        if (matched_td == nullptr) {
+          if (const auto git = pkg_typedef_ast_by_name_.find(cur_name);
+              git != pkg_typedef_ast_by_name_.end() && git->second != nullptr) {
+            matched_td = git->second;
+            for (const auto& [pname, td_map] : pkg_typedef_asts_by_pkg_) {
+              if (const auto tdit = td_map.find(cur_name);
+                  tdit != td_map.end() && tdit->second == matched_td) {
+                td_pkg = (pname == "$unit") ? std::string{} : pname;
+                break;
+              }
             }
           }
         }
       }
+      if (matched_td != nullptr && matched_td->type.kind == lang::BaseTypeKind::kNamed &&
+          !matched_td->type.type_name.empty()) {
+        if (!matched_td->type.class_param_args.empty()) {
+          const ScopedPkgCtx pg(current_pkg_ctx_, !td_pkg.empty() ? td_pkg : current_pkg_ctx_);
+          const std::string mangled = ResolveClassSpecMangledName(
+              matched_td->type.type_name, matched_td->type.class_param_args, sidx);
+          if (const auto mit = LookupClassByName(mangled, sidx); mit.has_value()) {
+            found_cid = mit;
+            break;
+          }
+        }
+        if (const auto bit = LookupClassByName(matched_td->type.type_name, sidx); bit.has_value()) {
+          found_cid = bit;
+          break;
+        }
+        cur_name = std::string(StripPkgPrefix(matched_td->type.type_name));
+        cur_pkg = !matched_td->type.package_name.empty() ? matched_td->type.package_name : td_pkg;
+        continue;
+      }
+      const lang::ResolvedType* found_rt = nullptr;
+      if (!cur_pkg.empty()) {
+        if (cur_pkg == "$unit" && elab_.unit_scope != nullptr) {
+          if (const auto it = elab_.unit_scope->typedefs.find(cur_name);
+              it != elab_.unit_scope->typedefs.end()) {
+            found_rt = &it->second;
+          }
+        } else if (const auto pit = elab_.package_typedefs.find(cur_pkg);
+                   pit != elab_.package_typedefs.end()) {
+          if (const auto it = pit->second.find(cur_name); it != pit->second.end()) {
+            found_rt = &it->second;
+          }
+        }
+      } else if (const auto ait = all_package_typedefs_.find(cur_name);
+                 ait != all_package_typedefs_.end()) {
+        found_rt = ait->second;
+      }
+      if (found_rt != nullptr && found_rt->kind == lang::BaseTypeKind::kNamed &&
+          !found_rt->type_name.empty() && found_rt->type_name != cur_name) {
+        if (const auto cid_opt = LookupClassByName(found_rt->type_name, sidx);
+            cid_opt.has_value()) {
+          found_cid = cid_opt;
+          break;
+        }
+        cur_name = found_rt->type_name;
+        cur_pkg.clear();
+        continue;
+      }
+      break;
+    }
+    if (!found_cid.has_value() && !explicit_pkg.empty()) {
+      found_cid = LookupClassByName(first_name, sidx);
     }
   }
   if (!found_cid.has_value()) {
@@ -186,6 +254,17 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
           }
         }
       }
+      if (probe.Index() < design_.classes.size()) {
+        const std::string nested_base = design_.classes[probe.Index()].name + "::" + mem;
+        const std::string nested_key =
+            segs[idx]->param_args.empty()
+                ? nested_base
+                : ResolveClassSpecMangledName(nested_base, segs[idx]->param_args, sidx);
+        if (const auto ncid = LookupClassByName(nested_key, sidx); ncid.has_value()) {
+          next = ncid;
+          break;
+        }
+      }
       probe = design_.classes[probe.Index()].base_class;
     }
     if (!next.has_value()) {
@@ -205,8 +284,7 @@ std::optional<ir::IrExprPtr> Lowerer::TryLowerScopedStaticExpr(const lang::Ident
         current_class_.Index() >= class_param_envs_.size()) {
       return std::nullopt;
     }
-    const lang::ClassDecl* cls = class_ast_by_id_[current_class_.Index()];
-    if (cls == nullptr || design_.classes[current_class_.Index()].name != cls->name) {
+    if (!IsUnspecializedTemplate(current_class_)) {
       return std::nullopt;
     }
     const std::string& head = !id.scope_chain.empty() ? id.scope_chain[0].name : id.package_scope;
@@ -268,52 +346,6 @@ std::optional<ir::IrExprPtr> Lowerer::TryLowerScopedStaticExpr(const lang::Ident
     cur = cdef.base_class;
   }
   return try_dependent_template_member();
-}
-
-std::optional<ir::IrLvalue> Lowerer::TryLowerScopedStaticLval(const lang::IdentExpr& id,
-                                                              std::optional<size_t> sidx) const {
-  const auto cid = ResolveScopedClassTarget(id, sidx);
-  if (!cid.has_value()) {
-    return std::nullopt;
-  }
-  ClassId cur = *cid;
-  for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
-    const ir::SimClassDef& cdef = design_.classes[cur.Index()];
-    if (const auto fit = cdef.static_fields.find(id.name); fit != cdef.static_fields.end()) {
-      const ir::SimSignal& s = design_.signals[fit->second.Index()];
-      return ir::IrLvalue{
-          .target = ir::SignalLval{.signal = fit->second, .slice = std::nullopt},
-          .width = s.width,
-          .is_signed = s.is_signed,
-          .four_state = s.four_state,
-          .hvl_kind = s.hvl_kind,
-          .class_id = s.class_id,
-          .enum_id = s.enum_id,
-      };
-    }
-    cur = cdef.base_class;
-  }
-  return std::nullopt;
-}
-
-std::optional<uint32_t> Lowerer::TryResolveScopedClassMethod(const lang::IdentExpr& id,
-                                                             std::optional<size_t> sidx) const {
-  const auto cid = ResolveScopedClassTarget(id, sidx);
-  if (!cid.has_value()) {
-    return std::nullopt;
-  }
-  ClassId cur = *cid;
-  for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
-    const ir::SimClassDef& cdef = design_.classes[cur.Index()];
-    if (const auto sit = cdef.static_methods.find(id.name); sit != cdef.static_methods.end()) {
-      return sit->second;
-    }
-    if (const auto vit = cdef.vtable.find(id.name); vit != cdef.vtable.end()) {
-      return vit->second;
-    }
-    cur = cdef.base_class;
-  }
-  return std::nullopt;
 }
 
 std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocArrayExpr(

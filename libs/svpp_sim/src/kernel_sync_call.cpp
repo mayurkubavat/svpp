@@ -25,8 +25,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
     const ir::SimDesign& design, const StateBuffer& state, const ir::FuncCallIrExpr& call,
     const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth,
     const std::vector<std::optional<ir::IrLvalue>>* override_arg_lvals) {
-  if (runtime_error.has_value() || stop_requested ||
-      call.subprogram_id >= design.subprograms.size()) {
+  if (ShouldHaltExecution() || call.subprogram_id >= design.subprograms.size()) {
     return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
   }
   const ir::SimSubprogram& sub = design.subprograms[call.subprogram_id];
@@ -57,7 +56,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
     if (NeedsArgumentValue(sub.args[i].dir, *call.args[i])) {
       const EvalVal av = EvalExpr(design, state, *call.args[i], caller_locals, now, rec_depth + 1,
                                   sub.args[i].width);
-      if (runtime_error.has_value() || stop_requested) {
+      if (ShouldHaltExecution()) {
         return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
       }
       const uint32_t slot = sub.args[i].local_slot;
@@ -108,7 +107,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
   active_ref_bindings_ = ref_bindings.empty() ? nullptr : &ref_bindings;
   for (const ir::IrStmtPtr& st : sub.body) {
     ExecSyncStmt(design, state, *st, sub, flocs, now, rec_depth + 1, returned, broke, continued);
-    if (returned || runtime_error.has_value() || stop_requested) {
+    if (returned || ShouldHaltExecution()) {
       break;
     }
   }
@@ -123,7 +122,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
   current_locals_base_ = saved_locals_base;
   caller_locals_for_calls_ = saved_caller_locs;
   current_local_metas_ = saved_local_metas;
-  if (runtime_error.has_value() || stop_requested) {
+  if (ShouldHaltExecution()) {
     return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
   }
 
@@ -168,7 +167,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                                 const ir::IrStmt& stmt, const ir::SimSubprogram& sub,
                                 std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth,
                                 bool& returned, bool& broke, bool& continued) {
-  if (returned || broke || continued || stop_requested || runtime_error.has_value()) {
+  if (returned || broke || continued || ShouldHaltExecution()) {
     return;
   }
   std::visit(
@@ -263,7 +262,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             ExecSyncStmt(design, state, *is, sub, locals, now, rec_depth, returned, broke,
                          continued);
           }
-          while (!returned && !stop_requested && !runtime_error.has_value()) {
+          while (!returned && !ShouldHaltExecution()) {
             if (node.cond != nullptr) {
               const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, rec_depth);
               if (runtime_error.has_value() || !c.logic.IsTrue()) {
@@ -275,7 +274,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             }
             ExecSyncStmt(design, state, *node.body, sub, locals, now, rec_depth, returned, broke,
                          continued);
-            if (returned || broke || stop_requested || runtime_error.has_value()) {
+            if (returned || broke || ShouldHaltExecution()) {
               broke = false;
               break;
             }
@@ -286,7 +285,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             }
           }
         } else if constexpr (std::is_same_v<T, ir::WhileIrStmt>) {
-          while (!returned && !stop_requested && !runtime_error.has_value()) {
+          while (!returned && !ShouldHaltExecution()) {
             if (!node.is_do_while) {
               const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, rec_depth);
               if (runtime_error.has_value() || !c.logic.IsTrue()) {
@@ -298,7 +297,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             }
             ExecSyncStmt(design, state, *node.body, sub, locals, now, rec_depth, returned, broke,
                          continued);
-            if (returned || broke || stop_requested || runtime_error.has_value()) {
+            if (returned || broke || ShouldHaltExecution()) {
               broke = false;
               break;
             }
@@ -314,27 +313,26 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
           const EvalVal cnt = EvalExpr(design, state, *node.count, locals, now, rec_depth);
           const auto n =
               static_cast<int64_t>(cnt.logic.Resize(64, cnt.logic.IsSigned()).ToU64().value_or(0));
-          for (int64_t i = 0; i < n && !returned && !stop_requested && !runtime_error.has_value();
-               ++i) {
+          for (int64_t i = 0; i < n && !returned && !ShouldHaltExecution(); ++i) {
             if (!CheckLoopBudget(sync_loop_iters, stmt.loc)) {
               break;
             }
             ExecSyncStmt(design, state, *node.body, sub, locals, now, rec_depth, returned, broke,
                          continued);
-            if (broke || stop_requested || runtime_error.has_value()) {
+            if (broke || ShouldHaltExecution()) {
               broke = false;
               break;
             }
             continued = false;
           }
         } else if constexpr (std::is_same_v<T, ir::ForeverIrStmt>) {
-          while (!returned && !stop_requested && !runtime_error.has_value()) {
+          while (!returned && !ShouldHaltExecution()) {
             if (!CheckLoopBudget(sync_loop_iters, stmt.loc)) {
               break;
             }
             ExecSyncStmt(design, state, *node.body, sub, locals, now, rec_depth, returned, broke,
                          continued);
-            if (broke || stop_requested || runtime_error.has_value()) {
+            if (broke || ShouldHaltExecution()) {
               broke = false;
               break;
             }
@@ -387,7 +385,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
               if (NeedsArgumentValue(nested.args[i].dir, *node.args[i])) {
                 const EvalVal av = EvalExpr(design, state, *node.args[i], locals, now,
                                             rec_depth + 1, nested.args[i].width);
-                if (runtime_error.has_value() || stop_requested) {
+                if (ShouldHaltExecution()) {
                   return;
                 }
                 const uint32_t slot = nested.args[i].local_slot;
@@ -431,7 +429,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             active_ref_bindings_ = nrefs.empty() ? nullptr : &nrefs;
             for (const ir::IrStmtPtr& st : nested.body) {
               ExecSyncStmt(design, state, *st, nested, nlocs, now, rec_depth + 1, nr, nb, nc);
-              if (nr || runtime_error.has_value() || stop_requested) {
+              if (nr || ShouldHaltExecution()) {
                 break;
               }
             }
@@ -471,7 +469,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             ++error_count;
           } else if (node.kind == ir::DisplayKind::kFatal) {
             ++fatal_count;
-            stop_requested = true;
+            RequestSystemFinish();
           }
         } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
           std::optional<uint32_t> origin_sub;
@@ -525,7 +523,6 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
               runtime_error =
                   Error::Make(ErrorCode::kRuntime,
                               "$cast failed: incompatible runtime type or enum value", stmt.loc);
-              stop_requested = true;
             }
           }
         } else if constexpr (std::is_same_v<T, ir::RandomizeIrStmt>) {
@@ -554,7 +551,6 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                     ExecReadMem(design, *mut_state_for_calls_, node, locals, now, active_work_dir);
                 !rm_st.has_value()) {
               runtime_error = rm_st.error();
-              stop_requested = true;
             }
           }
         } else if constexpr (std::is_same_v<T, ir::TimeSysTaskIrStmt>) {

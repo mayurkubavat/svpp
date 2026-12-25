@@ -220,6 +220,11 @@ target_link_libraries(svpp_checkpoint_test PRIVATE svpp::frontend svpp::sim GTes
 svpp_apply_test_cxx(svpp_checkpoint_test)
 gtest_discover_tests(svpp_checkpoint_test)
 
+add_executable(svpp_ism_lifecycle_test sim/svpp_ism_lifecycle_test.cpp)
+target_link_libraries(svpp_ism_lifecycle_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_ism_lifecycle_test)
+gtest_discover_tests(svpp_ism_lifecycle_test)
+
 add_executable(svpp_code_cov_test sim/svpp_code_cov_test.cpp)
 target_link_libraries(svpp_code_cov_test PRIVATE svpp::frontend svpp::sim yyjson::yyjson GTest::gtest_main)
 target_compile_definitions(svpp_code_cov_test PRIVATE SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>")
@@ -804,7 +809,8 @@ add_executable(svpp_uvm_tb_lowering_test svpp_uvm_tb_lowering_test.cpp
                                          svpp_uvm_tb_lowering_ext_test.cpp
                                          svpp_uvm_verif_lowering_test.cpp
                                          svpp_uvm_tb_patterns_test.cpp
-                                         svpp_uvm_spec_localparam_crv_test.cpp)
+                                         svpp_uvm_spec_localparam_crv_test.cpp
+                                         svpp_uvm_tb_track2_test.cpp)
 target_link_libraries(svpp_uvm_tb_lowering_test PRIVATE
   svpp::frontend svpp::sim GTest::gtest_main)
 if(SVPP_HAS_CRAVE)
@@ -903,3 +909,16 @@ target_compile_definitions(svpp_cosim_ckpt_hardening_test PRIVATE
 add_dependencies(svpp_cosim_ckpt_hardening_test svpp_dpi_hardening_lib svpp_dpi_untrusted_ctor_lib)
 svpp_apply_test_cxx(svpp_cosim_ckpt_hardening_test)
 gtest_discover_tests(svpp_cosim_ckpt_hardening_test)
+
+# Pure-IR/Sim/CRAVE performance, cache & scheduler regression suite (zero svpp_frontend dep)
+add_executable(svpp_sim_crv_perf_test sim/svpp_sim_crv_perf_test.cpp)
+target_link_libraries(svpp_sim_crv_perf_test PRIVATE svpp::base svpp::ir svpp::sim GTest::gtest_main)
+if(SVPP_HAS_CRAVE)
+  target_link_libraries(svpp_sim_crv_perf_test PRIVATE svpp::crave)
+  target_compile_definitions(svpp_sim_crv_perf_test PRIVATE SVPP_HAS_CRAVE=1)
+  if(SVPP_CRAVE_RPATH_DIRS)
+    set_target_properties(svpp_sim_crv_perf_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
+  endif()
+endif()
+svpp_apply_test_cxx(svpp_sim_crv_perf_test)
+gtest_discover_tests(svpp_sim_crv_perf_test)

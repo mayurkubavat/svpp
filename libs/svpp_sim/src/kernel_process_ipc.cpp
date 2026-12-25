@@ -138,13 +138,16 @@ void Kernel::Impl::SpawnForkChildren(const ir::ForkIrStmt& node, ProcessId paren
     child.rng_initialized = true;
     child.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = br.get()});
     procs.push_back(std::move(child));
+    if (parent_pid.IsValid() && parent_pid.Index() < procs.size()) {
+      procs[parent_pid.Index()].AddChildProc(child_pid);
+    }
     EnqueueActive(child_pid);
   }
   // Re-establish pointers if `procs.push_back` reallocated the vector.
   if (parent_pid.IsValid() && parent_pid.Index() < procs.size()) {
     if (node.join_kind == ir::IrForkJoinKind::kJoin ||
         node.join_kind == ir::IrForkJoinKind::kJoinAny) {
-      procs[parent_pid.Index()].waiting_fork = true;
+      BlockProcess(parent_pid, ProcWaitKind::kFork);
       procs[parent_pid.Index()].waiting_fork_group = gid;
       procs[parent_pid.Index()].wait_any_mode = (node.join_kind == ir::IrForkJoinKind::kJoinAny);
       suspended = true;
@@ -157,29 +160,71 @@ void Kernel::Impl::CancelAllProcessWaits(ProcessId pid) {
     return;
   }
   ProcRuntime& pr = procs[pid.Index()];
-  pr.waiting_event = false;
-  pr.waiting_delay = false;
-  pr.waiting_fork = false;
-  hvl_heap.CancelWaiter(pid);
-  std::erase(cond_waiters, pid);
-  std::erase_if(wait_order_waiters, [pid](const WaitOrderWaiter& w) { return w.proc == pid; });
-  for (auto& dw_list : dynamic_waiters) {
-    std::erase_if(dw_list, [pid](const DynamicWaiter& dw) { return dw.proc == pid; });
+  switch (pr.wait_kind) {
+    case ProcWaitKind::kNone:
+      break;
+    case ProcWaitKind::kEvent:
+      hvl_heap.CancelWaiter(pid);
+      for (auto& dw_list : dynamic_waiters) {
+        std::erase_if(dw_list, [pid](const DynamicWaiter& dw) { return dw.proc == pid; });
+      }
+      for (auto& mon : sva_monitors) {
+        std::erase(mon.event_waiters, pid);
+      }
+      break;
+    case ProcWaitKind::kCycleDelay:
+      for (auto& dw_list : dynamic_waiters) {
+        std::erase_if(dw_list, [pid](const DynamicWaiter& dw) { return dw.proc == pid; });
+      }
+      break;
+    case ProcWaitKind::kDelay:
+      for (auto& [t, slot] : time_wheel) {
+        (void)t;
+        std::erase(slot.wake_procs, pid);
+      }
+      break;
+    case ProcWaitKind::kInactiveZero:
+      std::erase(inactive_queue, pid);
+      std::erase(re_inactive_queue, pid);
+      break;
+    case ProcWaitKind::kFork:
+      pr.waiting_fork_group = 0u;
+      pr.wait_any_mode = false;
+      break;
+    case ProcWaitKind::kSemaphore:
+    case ProcWaitKind::kMailbox:
+      hvl_heap.CancelWaiter(pid);
+      break;
+    case ProcWaitKind::kCondWait:
+      std::erase(cond_waiters, pid);
+      break;
+    case ProcWaitKind::kAwait:
+      for (ProcRuntime& other : procs) {
+        std::erase(other.await_waiters, pid);
+      }
+      break;
+    case ProcWaitKind::kExpect:
+      for (auto& mon : sva_monitors) {
+        std::erase_if(mon.prop_attempts,
+                      [pid](const SvaPropAttempt& att) { return att.expect_waiter == pid; });
+      }
+      break;
+    case ProcWaitKind::kWaitOrder:
+      std::erase_if(wait_order_waiters, [pid](const WaitOrderWaiter& w) { return w.proc == pid; });
+      break;
   }
-  for (auto& [t, slot] : time_wheel) {
-    (void)t;
-    std::erase(slot.wake_procs, pid);
+  pr.wait_kind = ProcWaitKind::kNone;
+  if (pr.lifecycle == ProcLifecycle::kBlocked) {
+    pr.lifecycle = ProcLifecycle::kReady;
   }
-  for (ProcRuntime& other : procs) {
-    std::erase(other.await_waiters, pid);
-  }
+  assert(pr.CheckInvariant());
 }
 
 void Kernel::Impl::DrainSemaphoreWaiters(SemaphoreSlot& sem) {
   while (!sem.waiters.empty()) {
     const SemaphoreSlot::Waiter& front = sem.waiters.front();
     if (!front.proc.IsValid() || front.proc.Index() >= procs.size() ||
-        procs[front.proc.Index()].finished || procs[front.proc.Index()].killed) {
+        !procs[front.proc.Index()].IsBlockedOn(ProcWaitKind::kSemaphore)) {
       sem.waiters.pop_front();
       continue;
     }
@@ -187,11 +232,7 @@ void Kernel::Impl::DrainSemaphoreWaiters(SemaphoreSlot& sem) {
       const ProcessId w = front.proc;
       sem.keys -= front.requested;
       sem.waiters.pop_front();
-      if (procs[w.Index()].suspended) {
-        procs[w.Index()].resume_pending = true;
-      } else {
-        EnqueueActive(w);
-      }
+      (void)WakeBlockedProcess(w, ProcWaitKind::kSemaphore);
     } else {
       break;  // IEEE §15.3.2 strict FIFO fairness.
     }
@@ -210,13 +251,7 @@ void Kernel::Impl::WakeNextMailboxGetter(MailboxSlot& mb) {
   while (!mb.get_waiters.empty()) {
     const ProcessId w = mb.get_waiters.front();
     mb.get_waiters.pop_front();
-    if (w.IsValid() && w.Index() < procs.size() && !procs[w.Index()].finished &&
-        !procs[w.Index()].killed) {
-      if (procs[w.Index()].suspended) {
-        procs[w.Index()].resume_pending = true;
-      } else {
-        EnqueueActive(w);
-      }
+    if (WakeBlockedProcess(w, ProcWaitKind::kMailbox)) {
       return;
     }
   }
@@ -226,22 +261,25 @@ void Kernel::Impl::WakeNextMailboxPutter(MailboxSlot& mb) {
   while (!mb.put_waiters.empty()) {
     const ProcessId w = mb.put_waiters.front();
     mb.put_waiters.pop_front();
-    if (w.IsValid() && w.Index() < procs.size() && !procs[w.Index()].finished &&
-        !procs[w.Index()].killed) {
-      if (procs[w.Index()].suspended) {
-        procs[w.Index()].resume_pending = true;
-      } else {
-        EnqueueActive(w);
-      }
+    if (WakeBlockedProcess(w, ProcWaitKind::kMailbox)) {
       return;
     }
   }
 }
 
 void Kernel::Impl::DisableDescendants(ProcessId parent_id) {
-  for (size_t i = 0; i < procs.size(); ++i) {
-    if (procs[i].parent_proc == parent_id && !procs[i].finished) {
-      KillProcess(ProcessId(static_cast<uint32_t>(i)));
+  if (!parent_id.IsValid() || parent_id.Index() >= procs.size()) {
+    return;
+  }
+  auto& cp = procs[parent_id.Index()].child_procs;
+  if (cp == nullptr || cp->empty()) {
+    return;
+  }
+  std::vector<ProcessId> children = std::move(*cp);
+  cp->clear();
+  for (ProcessId cid : children) {
+    if (cid.IsValid() && cid.Index() < procs.size() && !procs[cid.Index()].IsTerminal()) {
+      KillProcess(cid);
     }
   }
 }
@@ -251,21 +289,23 @@ void Kernel::Impl::KillProcess(ProcessId target) {
     return;
   }
   ProcRuntime& pr = procs[target.Index()];
-  if (pr.finished) {
+  if (pr.IsTerminal()) {
     return;
   }
-  pr.killed = true;
-  pr.finished = true;
+  CancelAllProcessWaits(target);
+  pr.lifecycle = ProcLifecycle::kKilled;
+  pr.wait_kind = ProcWaitKind::kNone;
   pr.suspended = false;
   pr.resume_pending = false;
+  assert(pr.CheckInvariant());
   for (ExecFrame& f : pr.frames) {
-    if (f.dpi_fiber != nullptr) {
-      f.dpi_fiber->Abort();
-      f.dpi_fiber.reset();
+    if (f.payload != nullptr && f.payload->dpi_fiber != nullptr) {
+      f.payload->dpi_fiber->Abort();
+      f.payload->dpi_fiber.reset();
     }
   }
   pr.frames.clear();
-  CancelAllProcessWaits(target);
+  pr.active_task_frame_idx = -1;
   DrainAllSemaphores();
   // IEEE 1800-2023 §9.7: `kill()` terminates the target process and all its subprocesses.
   DisableDescendants(target);
@@ -277,7 +317,7 @@ void Kernel::Impl::DisableNamedBlock(const ir::SimDesign& design, ProcessId call
   (void)design;
   // IEEE 1800-2023 §9.6.2: terminate all active executions of the named block across processes.
   for (size_t pi = 0; pi < procs.size(); ++pi) {
-    if (procs[pi].finished || procs[pi].killed) {
+    if (procs[pi].IsTerminal()) {
       continue;
     }
     auto& fstack = procs[pi].frames;
@@ -295,30 +335,39 @@ void Kernel::Impl::DisableNamedBlock(const ir::SimDesign& design, ProcessId call
       continue;
     }
     const ProcessId target_pid(static_cast<uint32_t>(pi));
-    const bool was_waiting_fork = procs[pi].waiting_fork;
+    const bool was_waiting_fork = procs[pi].IsBlockedOn(ProcWaitKind::kFork);
     const uint32_t wait_group = procs[pi].waiting_fork_group;
     while (fstack.size() > *match_idx) {
       ExecFrame popped = std::move(fstack.back());
       fstack.pop_back();
-      if (popped.kind == ExecFrame::Kind::kTaskCall) {
-        procs[pi].locals = std::move(popped.saved_locals);
-        procs[pi].shared_local_cells = std::move(popped.saved_shared_local_cells);
-        procs[pi].current_this = popped.saved_this;
+      if (popped.payload != nullptr && popped.payload->dpi_fiber != nullptr) {
+        popped.payload->dpi_fiber->Abort();
+        popped.payload->dpi_fiber.reset();
+      }
+      if (popped.kind == ExecFrame::Kind::kTaskCall && popped.payload != nullptr) {
+        procs[pi].locals = std::move(popped.payload->saved_locals);
+        procs[pi].shared_local_cells = std::move(popped.payload->saved_shared_local_cells);
+        procs[pi].current_this = popped.payload->saved_this;
       }
     }
+    procs[pi].RecomputeActiveTaskFrameIdx();
     CancelAllProcessWaits(target_pid);
     DrainAllSemaphores();
-    if (was_waiting_fork) {
-      for (size_t ci = 0; ci < procs.size(); ++ci) {
-        if (procs[ci].parent_proc == target_pid && !procs[ci].finished &&
-            (wait_group == 0u || procs[ci].fork_group_id == wait_group)) {
-          KillProcess(ProcessId(static_cast<uint32_t>(ci)));
+    if (was_waiting_fork && procs[pi].child_procs != nullptr && !procs[pi].child_procs->empty()) {
+      std::vector<ProcessId> to_kill;
+      for (ProcessId cid : *procs[pi].child_procs) {
+        if (cid.IsValid() && cid.Index() < procs.size() && !procs[cid.Index()].IsTerminal() &&
+            (wait_group == 0u || procs[cid.Index()].fork_group_id == wait_group)) {
+          to_kill.push_back(cid);
         }
+      }
+      for (ProcessId cid : to_kill) {
+        KillProcess(cid);
       }
     }
     if (target_pid != caller_pid) {
       if (procs[pi].frames.empty()) {
-        procs[pi].finished = true;
+        MarkProcessFinished(target_pid);
         NotifyProcessFinished(target_pid);
       } else if (procs[pi].suspended) {
         procs[pi].resume_pending = true;
@@ -335,14 +384,7 @@ void Kernel::Impl::TriggerEventHandle(uint32_t handle, uint64_t now) {
     std::vector<ProcessId> waiters = std::move(ev->waiters);
     ev->waiters.clear();
     for (ProcessId w : waiters) {
-      if (w.Index() < procs.size() && !procs[w.Index()].finished && !procs[w.Index()].killed) {
-        procs[w.Index()].waiting_event = false;
-        if (procs[w.Index()].suspended) {
-          procs[w.Index()].resume_pending = true;
-        } else {
-          EnqueueActive(w);
-        }
-      }
+      (void)WakeBlockedProcess(w, ProcWaitKind::kEvent);
     }
   }
 
@@ -355,23 +397,18 @@ void Kernel::Impl::TriggerEventHandle(uint32_t handle, uint64_t now) {
   std::vector<WaitOrderWaiter> snap = std::move(wait_order_waiters);
   wait_order_waiters.clear();
   for (WaitOrderWaiter& w : snap) {
-    if (!w.proc.IsValid() || w.proc.Index() >= procs.size() || procs[w.proc.Index()].finished ||
-        procs[w.proc.Index()].killed) {
+    if (!w.proc.IsValid() || w.proc.Index() >= procs.size() ||
+        !procs[w.proc.Index()].IsBlockedOn(ProcWaitKind::kWaitOrder)) {
       continue;
     }
     if (w.next_idx < w.event_handles.size() && w.event_handles[w.next_idx] == handle) {
       ++w.next_idx;
       if (w.next_idx >= w.event_handles.size()) {
-        procs[w.proc.Index()].waiting_event = false;
         if (w.pass_stmt != nullptr) {
           procs[w.proc.Index()].frames.push_back(
               ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = w.pass_stmt});
         }
-        if (procs[w.proc.Index()].suspended) {
-          procs[w.proc.Index()].resume_pending = true;
-        } else {
-          EnqueueActive(w.proc);
-        }
+        (void)WakeBlockedProcess(w.proc, ProcWaitKind::kWaitOrder);
         continue;
       }
       remaining.push_back(std::move(w));
@@ -385,7 +422,6 @@ void Kernel::Impl::TriggerEventHandle(uint32_t handle, uint64_t now) {
       }
     }
     if (out_of_order) {
-      procs[w.proc.Index()].waiting_event = false;
       if (w.fail_stmt != nullptr) {
         procs[w.proc.Index()].frames.push_back(
             ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = w.fail_stmt});
@@ -393,11 +429,7 @@ void Kernel::Impl::TriggerEventHandle(uint32_t handle, uint64_t now) {
         ++error_count;
         stdout_buf += "Error: wait_order events triggered out of order (IEEE 1800 §15.5.4)\n";
       }
-      if (procs[w.proc.Index()].suspended) {
-        procs[w.proc.Index()].resume_pending = true;
-      } else {
-        EnqueueActive(w.proc);
-      }
+      (void)WakeBlockedProcess(w.proc, ProcWaitKind::kWaitOrder);
       continue;
     }
     remaining.push_back(std::move(w));
@@ -443,7 +475,7 @@ void Kernel::Impl::ExecWaitOrderStmt(const ir::SimDesign& design, const StateBuf
       .fail_stmt = node.fail_stmt.get(),
       .loc = loc,
   });
-  procs[pid.Index()].waiting_event = true;
+  BlockProcess(pid, ProcWaitKind::kWaitOrder);
   suspended = true;
 }
 
@@ -628,13 +660,13 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalProcessMethodExpr(
     int64_t st_code = 0;  // FINISHED
     if (tpid.IsValid()) {
       const ProcRuntime& target = procs[tpid.Index()];
-      if (target.killed) {
+      if (target.IsKilled()) {
         st_code = 4;  // KILLED
-      } else if (target.finished) {
+      } else if (target.IsFinished()) {
         st_code = 0;  // FINISHED
       } else if (target.suspended) {
         st_code = 3;  // SUSPENDED
-      } else if (tpid == current_proc_) {
+      } else if (target.lifecycle == ProcLifecycle::kRunning || tpid == current_proc_) {
         st_code = 1;  // RUNNING
       } else {
         st_code = 2;  // WAITING
@@ -667,8 +699,8 @@ std::vector<uint32_t>* Kernel::Impl::ResolveRefSharedCells(const RefBinding& rb)
   if (rb.proc_frame_owner.has_value() && current_proc_.IsValid() &&
       current_proc_.Index() < procs.size()) {
     auto& frames = procs[current_proc_.Index()].frames;
-    if (*rb.proc_frame_owner < frames.size()) {
-      return &frames[*rb.proc_frame_owner].saved_shared_local_cells;
+    if (*rb.proc_frame_owner < frames.size() && frames[*rb.proc_frame_owner].payload != nullptr) {
+      return &frames[*rb.proc_frame_owner].payload->saved_shared_local_cells;
     }
   }
   return nullptr;
@@ -680,35 +712,38 @@ void Kernel::Impl::NotifyForkChildFinished(ProcessId child_id) {
     return;
   }
   ProcRuntime& parent = procs[parent_id.Index()];
-  if (!parent.waiting_fork || parent.finished) {
+  if (parent.child_procs != nullptr) {
+    auto& children = *parent.child_procs;
+    for (size_t i = 0; i < children.size(); ++i) {
+      if (children[i] == child_id) {
+        children[i] = children.back();
+        children.pop_back();
+        break;
+      }
+    }
+  }
+  if (!parent.IsBlockedOn(ProcWaitKind::kFork)) {
     return;
   }
   const uint32_t group = parent.waiting_fork_group;
   if (parent.wait_any_mode) {
     if (group == 0u || procs[child_id.Index()].fork_group_id == group) {
-      parent.waiting_fork = false;
-      if (parent.suspended) {
-        parent.resume_pending = true;
-      } else {
-        EnqueueActive(parent_id);
-      }
+      (void)WakeBlockedProcess(parent_id, ProcWaitKind::kFork);
     }
     return;
   }
   bool any_running = false;
-  for (const ProcRuntime& c : procs) {
-    if (c.parent_proc == parent_id && !c.finished && (group == 0u || c.fork_group_id == group)) {
-      any_running = true;
-      break;
+  if (parent.child_procs != nullptr) {
+    for (ProcessId cid : *parent.child_procs) {
+      if (cid.IsValid() && cid.Index() < procs.size() && !procs[cid.Index()].IsTerminal() &&
+          (group == 0u || procs[cid.Index()].fork_group_id == group)) {
+        any_running = true;
+        break;
+      }
     }
   }
   if (!any_running) {
-    parent.waiting_fork = false;
-    if (parent.suspended) {
-      parent.resume_pending = true;
-    } else {
-      EnqueueActive(parent_id);
-    }
+    (void)WakeBlockedProcess(parent_id, ProcWaitKind::kFork);
   }
 }
 
@@ -717,13 +752,7 @@ void Kernel::Impl::NotifyProcessFinished(ProcessId pid) {
     std::vector<ProcessId> waiters = std::move(procs[pid.Index()].await_waiters);
     procs[pid.Index()].await_waiters.clear();
     for (ProcessId w : waiters) {
-      if (w.Index() < procs.size() && !procs[w.Index()].finished && !procs[w.Index()].killed) {
-        if (procs[w.Index()].suspended) {
-          procs[w.Index()].resume_pending = true;
-        } else {
-          EnqueueActive(w);
-        }
-      }
+      (void)WakeBlockedProcess(w, ProcWaitKind::kAwait);
     }
   }
   NotifyForkChildFinished(pid);

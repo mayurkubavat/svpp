@@ -174,93 +174,95 @@ Result<ir::IrStmtPtr> Lowerer::LowerMatchesIfStmt(const lang::IfStmt& node,
 
   // Bind `.v` or struct pattern `'{.x, .y}` into scoped local slot(s) for `then_branch`
   // (and `extra_guard` if present).
-  auto saved_slots = fb->slot_by_name;
-  auto saved_types = fb->type_by_name;
   ir::BlockIrStmt then_blk;
-  const bool destructure_struct =
-      !member_copy.sub_fields.empty() && (me->is_wildcard || !me->extra_bind_vars.empty());
-  if (destructure_struct) {
-    std::vector<std::string> bvars;
-    bvars.push_back(me->bind_var);
-    for (const std::string& ev : me->extra_bind_vars) {
-      bvars.push_back(ev);
-    }
-    const size_t nbind = std::min(bvars.size(), member_copy.sub_fields.size());
-    for (size_t bi = 0; bi < nbind; ++bi) {
-      const lang::ResolvedStructField& sf = member_copy.sub_fields[bi];
-      const lang::ResolvedType sf_rt = FieldToResolvedType(sf);
-      const uint32_t sf_slot = AddLocalSlot(*fb, bvars[bi], sf_rt, DefaultInitForType(sf_rt));
-      const ir::LocalSlotMeta& sf_meta = (*fb->slots)[sf_slot];
+  ir::IrStmtPtr tb;
+  ir::IrExprPtr guard_e;
+  {
+    const ScopedValue slots_guard(fb->slot_by_name);
+    const ScopedValue types_guard(fb->type_by_name);
+    const bool destructure_struct =
+        !member_copy.sub_fields.empty() && (me->is_wildcard || !me->extra_bind_vars.empty());
+    if (destructure_struct) {
+      std::vector<std::string> bvars;
+      bvars.push_back(me->bind_var);
+      for (const std::string& ev : me->extra_bind_vars) {
+        bvars.push_back(ev);
+      }
+      const size_t nbind = std::min(bvars.size(), member_copy.sub_fields.size());
+      for (size_t bi = 0; bi < nbind; ++bi) {
+        const lang::ResolvedStructField& sf = member_copy.sub_fields[bi];
+        const lang::ResolvedType sf_rt = FieldToResolvedType(sf);
+        const uint32_t sf_slot = AddLocalSlot(*fb, bvars[bi], sf_rt, DefaultInitForType(sf_rt));
+        const ir::LocalSlotMeta& sf_meta = (*fb->slots)[sf_slot];
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_e,
+                              LowerExpr(*me->expr, sidx, fb, nullptr, pkg_ctx));
+        ir::IrExprPtr sf_slice = std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::SliceIrExpr{.base = std::move(base_e),
+                                    .lsb_expr = MakeConstU32(sf.lsb_offset, loc),
+                                    .width = std::max<uint32_t>(1u, sf.width),
+                                    .result_signed = sf.is_signed,
+                                    .base_lsb = 0,
+                                    .base_descending = true,
+                                    .raw_zero_based = true},
+            .loc = loc,
+        });
+        then_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+            .node = ir::AssignIrStmt{.non_blocking = false,
+                                     .lhs = ir::IrLvalue{.target =
+                                                             ir::LocalLval{
+                                                                 .slot = sf_slot,
+                                                                 .width = sf_meta.width,
+                                                                 .is_signed = sf_meta.is_signed,
+                                                                 .four_state = sf_meta.four_state,
+                                                                 .slice = std::nullopt},
+                                                         .width = sf_meta.width,
+                                                         .is_signed = sf_meta.is_signed,
+                                                         .four_state = sf_meta.four_state},
+                                     .rhs = std::move(sf_slice),
+                                     .intra_delay = nullptr},
+            .loc = loc,
+        }));
+      }
+    } else {
+      const lang::ResolvedType bind_rt = FieldToResolvedType(member_copy);
+      const uint32_t bind_slot =
+          AddLocalSlot(*fb, me->bind_var, bind_rt, DefaultInitForType(bind_rt));
+      const ir::LocalSlotMeta& lmeta = (*fb->slots)[bind_slot];
+
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_e, LowerExpr(*me->expr, sidx, fb, nullptr, pkg_ctx));
-      ir::IrExprPtr sf_slice = std::make_unique<ir::IrExpr>(ir::IrExpr{
+      ir::IrExprPtr pay_slice = std::make_unique<ir::IrExpr>(ir::IrExpr{
           .node = ir::SliceIrExpr{.base = std::move(base_e),
-                                  .lsb_expr = MakeConstU32(sf.lsb_offset, loc),
-                                  .width = std::max<uint32_t>(1u, sf.width),
-                                  .result_signed = sf.is_signed,
+                                  .lsb_expr = MakeConstU32(0u, loc),
+                                  .width = std::max<uint32_t>(1u, member_copy.width),
+                                  .result_signed = member_copy.is_signed,
                                   .base_lsb = 0,
                                   .base_descending = true,
                                   .raw_zero_based = true},
           .loc = loc,
       });
       then_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
-          .node = ir::AssignIrStmt{.non_blocking = false,
-                                   .lhs = ir::IrLvalue{.target =
-                                                           ir::LocalLval{
-                                                               .slot = sf_slot,
-                                                               .width = sf_meta.width,
-                                                               .is_signed = sf_meta.is_signed,
-                                                               .four_state = sf_meta.four_state,
-                                                               .slice = std::nullopt},
-                                                       .width = sf_meta.width,
-                                                       .is_signed = sf_meta.is_signed,
-                                                       .four_state = sf_meta.four_state},
-                                   .rhs = std::move(sf_slice),
-                                   .intra_delay = nullptr},
+          .node =
+              ir::AssignIrStmt{.non_blocking = false,
+                               .lhs = ir::IrLvalue{.target =
+                                                       ir::LocalLval{.slot = bind_slot,
+                                                                     .width = lmeta.width,
+                                                                     .is_signed = lmeta.is_signed,
+                                                                     .four_state = lmeta.four_state,
+                                                                     .slice = std::nullopt},
+                                                   .width = lmeta.width,
+                                                   .is_signed = lmeta.is_signed,
+                                                   .four_state = lmeta.four_state},
+                               .rhs = std::move(pay_slice),
+                               .intra_delay = nullptr},
           .loc = loc,
       }));
     }
-  } else {
-    const lang::ResolvedType bind_rt = FieldToResolvedType(member_copy);
-    const uint32_t bind_slot =
-        AddLocalSlot(*fb, me->bind_var, bind_rt, DefaultInitForType(bind_rt));
-    const ir::LocalSlotMeta& lmeta = (*fb->slots)[bind_slot];
 
-    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_e, LowerExpr(*me->expr, sidx, fb, nullptr, pkg_ctx));
-    ir::IrExprPtr pay_slice = std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node = ir::SliceIrExpr{.base = std::move(base_e),
-                                .lsb_expr = MakeConstU32(0u, loc),
-                                .width = std::max<uint32_t>(1u, member_copy.width),
-                                .result_signed = member_copy.is_signed,
-                                .base_lsb = 0,
-                                .base_descending = true,
-                                .raw_zero_based = true},
-        .loc = loc,
-    });
-    then_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
-        .node =
-            ir::AssignIrStmt{.non_blocking = false,
-                             .lhs = ir::IrLvalue{.target =
-                                                     ir::LocalLval{.slot = bind_slot,
-                                                                   .width = lmeta.width,
-                                                                   .is_signed = lmeta.is_signed,
-                                                                   .four_state = lmeta.four_state,
-                                                                   .slice = std::nullopt},
-                                                 .width = lmeta.width,
-                                                 .is_signed = lmeta.is_signed,
-                                                 .four_state = lmeta.four_state},
-                             .rhs = std::move(pay_slice),
-                             .intra_delay = nullptr},
-        .loc = loc,
-    }));
+    SVPP_ASSIGN_OR_RETURN(tb, LowerStmt(*node.then_branch, sidx, fb, pkg_ctx));
+    if (extra_guard != nullptr) {
+      SVPP_ASSIGN_OR_RETURN(guard_e, LowerExpr(*extra_guard, sidx, fb, nullptr, pkg_ctx));
+    }
   }
-
-  SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr tb, LowerStmt(*node.then_branch, sidx, fb, pkg_ctx));
-  ir::IrExprPtr guard_e;
-  if (extra_guard != nullptr) {
-    SVPP_ASSIGN_OR_RETURN(guard_e, LowerExpr(*extra_guard, sidx, fb, nullptr, pkg_ctx));
-  }
-  fb->slot_by_name = std::move(saved_slots);
-  fb->type_by_name = std::move(saved_types);
 
   ir::IrStmtPtr eb;
   if (node.else_branch != nullptr) {
@@ -466,8 +468,12 @@ Result<ir::IrStmtPtr> Lowerer::LowerMatchesCaseStmt(const lang::CaseStmt& node,
     }
 
     ir::BlockIrStmt arm_blk;
-    auto saved_slots = (fb != nullptr) ? fb->slot_by_name : decltype(fb->slot_by_name){};
-    auto saved_types = (fb != nullptr) ? fb->type_by_name : decltype(fb->type_by_name){};
+    std::optional<ScopedValue<decltype(fb->slot_by_name)>> slots_guard;
+    std::optional<ScopedValue<decltype(fb->type_by_name)>> types_guard;
+    if (fb != nullptr) {
+      slots_guard.emplace(fb->slot_by_name);
+      types_guard.emplace(fb->type_by_name);
+    }
     if (!pat->bind_var.empty() && fb != nullptr && !member->is_void) {
       const bool destructure =
           !member->sub_fields.empty() && (pat->is_wildcard || !pat->extra_bind_vars.empty());
@@ -575,10 +581,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerMatchesCaseStmt(const lang::CaseStmt& node,
       SVPP_ASSIGN_OR_RETURN(guard_ir, LowerExpr(*arm_guard, sidx, fb, nullptr, pkg_ctx));
     }
     SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr inner, LowerStmt(*ci.body, sidx, fb, pkg_ctx));
-    if (fb != nullptr) {
-      fb->slot_by_name = std::move(saved_slots);
-      fb->type_by_name = std::move(saved_types);
-    }
+    types_guard.reset();
+    slots_guard.reset();
 
     ir::BlockIrStmt exec_blk;
     if (fb != nullptr) {

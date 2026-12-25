@@ -68,12 +68,11 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticLogicExt(const lang::Expr& e, s
             imp && (imp->symbol_name == "*" || imp->symbol_name == sym) &&
             visit(imp->package_name, false))
           return true;
-    if (eff_pkg.empty() && probe("$unit"))
+    if (probe("$unit"))
       return true;
-    if (eff_pkg.empty())
-      for (const auto& imp : elab_.unit_imports)
-        if ((imp.symbol_name == "*" || imp.symbol_name == sym) && visit(imp.package_name, false))
-          return true;
+    for (const auto& imp : elab_.unit_imports)
+      if ((imp.symbol_name == "*" || imp.symbol_name == sym) && visit(imp.package_name, false))
+        return true;
     return false;
   };
 
@@ -150,8 +149,16 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticLogicExt(const lang::Expr& e, s
     return search_pkgs(id.name, {}, probe_pt) ? found : std::nullopt;
   };
 
-  // 4. MemberExpr struct-field access on constant packed structs (`pkg::CFG.field`, `CLS::CFG.f`).
+  // 4. MemberExpr struct-field access on constant unpacked/packed structs (`cfg.address`,
+  //    `pkg::CFG.field`, `CLS::CFG.f`).
   if (std::holds_alternative<lang::MemberExpr>(e.node)) {
+    if (auto leaf_agg = TryEvalAggregateMember(e, opt_sidx, eff_fb); leaf_agg.has_value()) {
+      if (const auto* lv = leaf_agg->AsLogic(); lv != nullptr)
+        return *lv;
+      if (const auto* dv = leaf_agg->AsDouble(); dv != nullptr)
+        if (auto rounded = SafeRoundDoubleToI64(*dv); rounded.has_value())
+          return Logic4::FromI64(32u, *rounded, true);
+    }
     std::vector<std::string_view> rev_fields;
     const lang::Expr* root = &e;
     while (const auto* mem = std::get_if<lang::MemberExpr>(&root->node)) {
@@ -179,7 +186,7 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticLogicExt(const lang::Expr& e, s
                                                        .package_name = rc->package_scope},
                                         opt_sidx);
       }
-      if (root_rt && root_rt->is_packed && !root_rt->struct_fields.empty()) {
+      if (root_rt && !root_rt->struct_fields.empty()) {
         const auto* cur = &root_rt->struct_fields;
         const lang::ResolvedStructField* leaf = nullptr;
         uint32_t total_lsb = 0u;

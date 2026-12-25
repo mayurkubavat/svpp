@@ -401,7 +401,7 @@ TEST(SvppSeparateCompileCkptTest, CheckpointHvlHeapThreadsUvmLongRegression) {
 
   auto meta = InspectCheckpoint(ckpt);
   ASSERT_TRUE(meta.has_value()) << meta.error().Format();
-  EXPECT_EQ(meta->version, 2u);
+  EXPECT_EQ(meta->version, 3u);
   EXPECT_GT(meta->hvl_object_count, 0u);
   EXPECT_GT(meta->hvl_container_count, 0u);
   EXPECT_GT(meta->active_proc_count, 0u);

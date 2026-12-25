@@ -119,7 +119,8 @@ void FixSliceRange(crave::metaSMTVisitor& solver, const VarInfo& vi, const Logic
 }
 
 /// @brief Re-solves one Z3 partition with pinned `randc`/ordered vars and randomized free vars.
-void CanonicalizeOnePartition(const crave::ConstraintPartition& cp,
+void CanonicalizeOnePartition(const crave::VariableContainer& vcon,
+                              const crave::ConstraintPartition& cp,
                               const std::unordered_set<std::string>& inactive_softs,
                               const std::vector<VarInfo>& pinned_vars,
                               const std::vector<VarInfo>& free_vars,
@@ -139,6 +140,16 @@ void CanonicalizeOnePartition(const crave::ConstraintPartition& cp,
       continue;
     }
     solver->makeAssertion(*c->expr());
+  }
+
+  // Assert current values of any live state-variable `read_references` used in this partition.
+  for (const auto& [ref_vid, ref_expr] : vcon.read_references) {
+    if (ref_expr && cp.supportSet().contains(ref_vid)) {
+      crave::NodePtr re = ref_expr->expr();
+      crave::FixWidthVisitor fwv;
+      crave::NodePtr fixed(fwv.fixWidth(*re));
+      solver->makeAssertion(*fixed);
+    }
   }
 
   // Pin randc / solve-before variables to the values already chosen by VariableGenerator.
@@ -261,7 +272,7 @@ std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
         continue;
       }
     }
-    CanonicalizeOnePartition(cp, inactive_softs, pinned_vars, free_vars, var_gen, active_rng,
+    CanonicalizeOnePartition(vcon, cp, inactive_softs, pinned_vars, free_vars, var_gen, active_rng,
                              overrides);
   }
   return overrides;

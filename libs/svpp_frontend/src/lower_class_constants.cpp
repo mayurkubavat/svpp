@@ -463,6 +463,11 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticAssignPattern(const lang::Assig
         return sr->has_value() ? Result<Logic4>(CoerceFieldVal(**sr, w, sg, fs)) : std::move(*sr);
     if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&ex.node))
       return PackStringLiteralToLogic4(sl->value, w, sg);
+    if (auto lv = EvalStaticLogic(ex, sidx, fb); lv.has_value())
+      return CoerceFieldVal(*lv, w, sg, fs);
+    if (auto rv = EvalStaticReal(ex, sidx, fb); rv.has_value())
+      if (auto rounded = SafeRoundDoubleToI64(*rv); rounded.has_value())
+        return CoerceFieldVal(Logic4::FromI64(std::max<uint32_t>(1u, w), *rounded, sg), w, sg, fs);
     SVPP_ASSIGN_OR_RETURN(Logic4 v, EvalStaticLogic(ex, sidx, fb));
     return CoerceFieldVal(v, w, sg, fs);
   };

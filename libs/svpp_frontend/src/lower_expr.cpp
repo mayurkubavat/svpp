@@ -407,6 +407,12 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               bare_am.has_value()) {
             return std::move(*bare_am);
           }
+          // Constant unpacked-struct/aggregate parameter member read (`cfg.address`,
+          // `my_cfg.limit`).
+          if (auto agg_e = TryLowerAggregateParamMember(expr, sidx, fb, expr.loc);
+              agg_e != nullptr) {
+            return agg_e;
+          }
           // Packed struct / union member read (`p1.s8`, `o2.inner.tag`, `tbl[2].data`)!
           if (auto chain = TryResolveStructMemberChain(expr, sidx, fb); chain.has_value()) {
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_e,
@@ -750,45 +756,6 @@ ir::IrExprPtr Lowerer::MakeConstI64(int64_t v, SourceLoc loc) {
       .node = ir::ConstExpr{.value = Logic4::FromI64(64, v, true)},
       .loc = loc,
   });
-}
-
-ir::IrExprPtr Lowerer::BuildPackedBitLsbExpr(ir::IrExprPtr base_idx, const OuterPackedDim& dim,
-                                             int64_t elem_off, SourceLoc loc) const {
-  ir::IrExprPtr phys = std::make_unique<ir::IrExpr>(ir::IrExpr{
-      .node = ir::CastIrExpr{.target_width = 64u,
-                             .target_signed = true,
-                             .self_determined_operand = true,
-                             .operand = std::move(base_idx)},
-      .loc = loc,
-  });
-  if (dim.dim_descending) {
-    const int64_t net_off = elem_off - static_cast<int64_t>(dim.dim_lsb);
-    if (net_off != 0) {
-      phys = std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kAdd,
-                                   .lhs = std::move(phys),
-                                   .rhs = MakeConstI64(net_off, loc)},
-          .loc = loc,
-      });
-    }
-  } else {
-    const int64_t anchor = static_cast<int64_t>(dim.dim_lsb) - elem_off;
-    phys = std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kSub,
-                                 .lhs = MakeConstI64(anchor, loc),
-                                 .rhs = std::move(phys)},
-        .loc = loc,
-    });
-  }
-  if (dim.elem_width > 1u) {
-    phys = std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kMul,
-                                 .lhs = std::move(phys),
-                                 .rhs = MakeConstI64(static_cast<int64_t>(dim.elem_width), loc)},
-        .loc = loc,
-    });
-  }
-  return phys;
 }
 
 }  // namespace svpp::frontend::detail

@@ -200,6 +200,8 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
              lc.array_size_vars->contains(szref->array_name)) {
     target_vi = &lc.array_size_vars->at(szref->array_name);
   }
+  static const std::unordered_map<std::string, Logic4> kEmptyStateVals;
+  const auto& dist_fold_state = (lc.state_refs != nullptr) ? kEmptyStateVals : lc.req.state_values;
   if (target_vi == nullptr || guard) {
     // Fallback when target is a state var or under a conditional guard:
     // enforce membership in the non-zero-weight ranges.
@@ -209,10 +211,16 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
       if (!di.low) {
         continue;
       }
-      const int64_t wval =
-          di.weight ? TryEvalConstI64(*di.weight, lc.req.state_values, lc.iter_env, lc.array_sizes)
-                          .value_or(1)
-                    : 1;
+      int64_t wval = 1;
+      if (di.weight != nullptr) {
+        const auto w_opt =
+            TryEvalConstI64(*di.weight, dist_fold_state, lc.iter_env, lc.array_sizes);
+        if (!w_opt.has_value() && lc.state_refs != nullptr) {
+          lc.state_refs->unsupported = true;
+          return OkStatus();
+        }
+        wval = w_opt.value_or(1);
+      }
       if (wval <= 0) {
         continue;
       }
@@ -248,13 +256,16 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
       return std::unexpected(
           Error::Make(ErrorCode::kRuntime, "malformed dist item missing bound or weight", loc));
     }
-    const auto lo_opt = TryEvalConstI64(*di.low, lc.req.state_values, lc.iter_env, lc.array_sizes);
-    const auto hi_opt = di.high != nullptr ? TryEvalConstI64(*di.high, lc.req.state_values,
-                                                             lc.iter_env, lc.array_sizes)
-                                           : lo_opt;
-    const auto w_opt =
-        TryEvalConstI64(*di.weight, lc.req.state_values, lc.iter_env, lc.array_sizes);
+    const auto lo_opt = TryEvalConstI64(*di.low, dist_fold_state, lc.iter_env, lc.array_sizes);
+    const auto hi_opt =
+        di.high != nullptr ? TryEvalConstI64(*di.high, dist_fold_state, lc.iter_env, lc.array_sizes)
+                           : lo_opt;
+    const auto w_opt = TryEvalConstI64(*di.weight, dist_fold_state, lc.iter_env, lc.array_sizes);
     if (!lo_opt.has_value() || !hi_opt.has_value() || !w_opt.has_value()) {
+      if (lc.state_refs != nullptr) {
+        lc.state_refs->unsupported = true;
+        return OkStatus();
+      }
       return std::unexpected(Error::Make(
           ErrorCode::kRuntime,
           "dist range bounds and weights must evaluate to compile/state constants", loc));

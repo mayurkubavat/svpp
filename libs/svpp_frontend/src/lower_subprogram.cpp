@@ -13,8 +13,6 @@
 
 namespace svpp::frontend::detail {
 
-const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexcept;
-
 Status Lowerer::RegisterAllSubprogramSignatures() {
   // Index out-of-block `ClassName::method` definitions across `$unit`, packages, and modules.
   struct OutOfBlockDef {
@@ -466,51 +464,14 @@ Status Lowerer::LowerAllSubprogramBodies() {
     fb.slots = &ir_sub.locals;
     fb.subprogram = &sub;
     fb.local_imports.assign(sub.local_imports.begin(), sub.local_imports.end());
-    struct ScopedSubCtxGuard {
-      ClassId& cls_dst;
-      ClassId prev_cls;
-      std::string& pkg_dst;
-      std::string prev_pkg;
-      const std::vector<lang::ImportDecl>*& imp_dst;
-      const std::vector<lang::ImportDecl>* prev_imp;
-      std::unordered_map<std::string, lang::ResolvedType>& td_dst;
-      std::unordered_map<std::string, lang::ResolvedType> prev_td;
-      std::optional<lang::ResolvedType>& ret_dst;
-      std::optional<lang::ResolvedType> prev_ret;
-      const LocalFrameBuilder* prev_fb;
-      ScopedSubCtxGuard(ClassId& c, ClassId next_c, std::string& p, std::string next_p,
-                        const std::vector<lang::ImportDecl>*& i,
-                        const std::vector<lang::ImportDecl>* next_i,
-                        std::unordered_map<std::string, lang::ResolvedType>& td,
-                        std::optional<lang::ResolvedType>& ret, const LocalFrameBuilder* cur_fb)
-          : cls_dst(c),
-            prev_cls(c),
-            pkg_dst(p),
-            prev_pkg(std::move(p)),
-            imp_dst(i),
-            prev_imp(i),
-            td_dst(td),
-            prev_td(td),
-            ret_dst(ret),
-            prev_ret(std::move(ret)),
-            prev_fb(SetActiveLocalFrame(cur_fb)) {
-        cls_dst = next_c;
-        pkg_dst = std::move(next_p);
-        imp_dst = next_i;
-        ret_dst.reset();
-      }
-      ~ScopedSubCtxGuard() {
-        SetActiveLocalFrame(prev_fb);
-        ret_dst = std::move(prev_ret);
-        td_dst = std::move(prev_td);
-        imp_dst = prev_imp;
-        cls_dst = prev_cls;
-        pkg_dst = std::move(prev_pkg);
-      }
-    };
-    const ScopedSubCtxGuard sub_ctx_guard(current_class_, ps.owner_class, current_pkg_ctx_, eff_pkg,
-                                          active_local_imports_, &fb.local_imports, block_typedefs_,
-                                          current_return_type_, &fb);
+    const ScopedClassCtx sub_cls_guard(current_class_, ps.owner_class);
+    const ScopedPkgCtx sub_pkg_guard(current_pkg_ctx_, eff_pkg);
+    const ScopedValue sub_imp_guard(
+        active_local_imports_,
+        static_cast<const std::vector<lang::ImportDecl>*>(&fb.local_imports));
+    const ScopedValue sub_td_guard(block_typedefs_);
+    const ScopedValue sub_ret_guard(current_return_type_, std::optional<lang::ResolvedType>{});
+    const ScopedActiveLocalFrame sub_fb_guard(&fb);
     const size_t eval_sidx = ps.scope_idx.value_or(scopes_.size());
     auto total_udims = [&](const lang::DataType& dt,
                            const lang::CompactVector<lang::RangeDim>& vdims,
@@ -671,13 +632,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
               ((lrt.kind == lang::BaseTypeKind::kReal &&
                 std::holds_alternative<lang::RealLiteralExpr>(lv.init->node)) ||
                (lrt.kind != lang::BaseTypeKind::kReal && has_const_init));
-          bool is_unspecialized_template = false;
-          if (ps.owner_class.IsValid() && ps.owner_class.Index() < class_ast_by_id_.size()) {
-            const lang::ClassDecl* ocls = class_ast_by_id_[ps.owner_class.Index()];
-            const ir::SimClassDef& odef = design_.classes[ps.owner_class.Index()];
-            is_unspecialized_template =
-                (ocls != nullptr) && !ocls->params.empty() && (odef.name == ocls->name);
-          }
+          const bool is_unspecialized_template = IsUnspecializedTemplate(ps.owner_class);
           if (!folded_const && !is_unspecialized_template) {
             global_inits_.push_back({.decl = &lv,
                                      .signal = ssid,

@@ -406,6 +406,158 @@ TEST(SvppTclControlTest, WaveDumpManagerDumpOffOnResyncsBothVcdAndFst) {
   std::filesystem::remove_all(tmp, ec);
 }
 
+TEST(SvppTclControlTest, WaveDumpManagerStateTransitions) {
+  auto design = CompileCounterDut();
+  svpp::sim::Kernel kernel(design);
+  svpp::control::WaveDumpManager dumps(design);
+  dumps.Attach(kernel);
+
+  const auto tmp = MakeTempDir("wavedump_fsm");
+  const auto paused_fst = tmp / "paused_first.fst";
+  const auto toggled_vcd = tmp / "toggled_pending.vcd";
+
+  auto find_info = [&](std::string_view name) -> std::optional<svpp::control::DumpDatabaseInfo> {
+    for (const auto& info : dumps.ListDatabases()) {
+      if (info.name == name) {
+        return info;
+      }
+    }
+    return std::nullopt;
+  };
+
+  // 1. Open -> kPending (not materialized yet, enabled=true).
+  ASSERT_TRUE(
+      dumps.OpenDatabase("p1", paused_fst, svpp::control::DumpFormat::kFst, true).has_value());
+  {
+    const auto info = find_info("p1");
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info->state, svpp::control::DbState::kPending);
+    EXPECT_FALSE(info->opened);
+    EXPECT_TRUE(info->enabled);
+  }
+
+  // 2. Pause BEFORE first delta: kPending -> kPaused (still unmaterialized; probes still allowed).
+  ASSERT_TRUE(dumps.SetEnabled("p1", false, 0u, nullptr).has_value());
+  ASSERT_TRUE(dumps.SetEnabled("p1", false, 0u, nullptr).has_value());  // Idempotent pause.
+  ASSERT_TRUE(dumps.AddProbe("p1", "tb", 0u, false).has_value());
+  {
+    const auto info = find_info("p1");
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info->state, svpp::control::DbState::kPaused);
+    EXPECT_FALSE(info->opened);
+    EXPECT_FALSE(info->enabled);
+  }
+
+  // 3. Second DB: kPending -> kPaused -> kPending before materialization, then -> kStreaming.
+  ASSERT_TRUE(
+      dumps.OpenDatabase("v1", toggled_vcd, svpp::control::DumpFormat::kVcd, false).has_value());
+  ASSERT_TRUE(dumps.SetEnabled("v1", false, 0u, nullptr).has_value());
+  ASSERT_TRUE(dumps.SetEnabled("v1", true, 0u, nullptr).has_value());
+  ASSERT_TRUE(dumps.AddProbe("v1", "tb", 0u, false).has_value());
+  {
+    const auto info = find_info("v1");
+    ASSERT_TRUE(info.has_value());
+    EXPECT_EQ(info->state, svpp::control::DbState::kPending);
+    EXPECT_FALSE(info->opened);
+    EXPECT_TRUE(info->enabled);
+  }
+
+  // 4. First run materializes p1 (still kPaused) and v1 (now kStreaming).
+  svpp::control::SimController ctrl(design, kernel, dumps);
+  ASSERT_TRUE(ctrl.RunWithActions(25000u, false).has_value());
+  // Repeated MaterializePending must be a no-op (no double header).
+  ASSERT_TRUE(dumps.MaterializePending(kernel.CurrentTime(), kernel.State()).has_value());
+  {
+    const auto p1 = find_info("p1");
+    ASSERT_TRUE(p1.has_value());
+    EXPECT_EQ(p1->state, svpp::control::DbState::kPaused);
+    EXPECT_TRUE(p1->opened);
+    EXPECT_FALSE(p1->enabled);
+    EXPECT_FALSE(dumps.AddProbe("p1", "tb.cnt", 0u, false).has_value());
+
+    const auto v1 = find_info("v1");
+    ASSERT_TRUE(v1.has_value());
+    EXPECT_EQ(v1->state, svpp::control::DbState::kStreaming);
+    EXPECT_TRUE(v1->opened);
+    EXPECT_TRUE(v1->enabled);
+  }
+
+  // 5. Resume p1: kPaused -> kStreaming, resyncs current value and records subsequent toggles.
+  const uint64_t resume_time = kernel.CurrentTime();
+  const auto cnt_at_resume = ctrl.GetSignal("tb.cnt", svpp::control::SignalRadix::kDec);
+  ASSERT_TRUE(cnt_at_resume.has_value());
+  ASSERT_TRUE(dumps.SetEnabled("p1", true, resume_time, &kernel.State()).has_value());
+  ASSERT_TRUE(dumps.SetEnabled("p1", true, resume_time, &kernel.State()).has_value());
+  {
+    const auto p1 = find_info("p1");
+    ASSERT_TRUE(p1.has_value());
+    EXPECT_EQ(p1->state, svpp::control::DbState::kStreaming);
+    EXPECT_TRUE(p1->opened);
+    EXPECT_TRUE(p1->enabled);
+  }
+  ASSERT_TRUE(ctrl.RunWithActions(20000u, false).has_value());
+  const uint64_t close_time = kernel.CurrentTime();
+  const auto cnt_at_close = ctrl.GetSignal("tb.cnt", svpp::control::SignalRadix::kDec);
+  ASSERT_TRUE(cnt_at_close.has_value());
+
+  // 6. Close p1 -> kClosed: idempotent close, rejects enable/probe/flush, ignores writes.
+  ASSERT_TRUE(dumps.CloseDatabase("p1").has_value());
+  EXPECT_FALSE(find_info("p1").has_value());
+  EXPECT_FALSE(dumps.HasActivePath(paused_fst));
+  ASSERT_TRUE(dumps.CloseDatabase("p1").has_value());  // Idempotent second close.
+  EXPECT_FALSE(dumps.SetEnabled("p1", true, close_time, &kernel.State()).has_value());
+  EXPECT_FALSE(dumps.SetEnabled("p1", false, close_time, &kernel.State()).has_value());
+  EXPECT_FALSE(dumps.AddProbe("p1", "tb", 0u, false).has_value());
+  EXPECT_FALSE(dumps.FlushDatabase("p1").has_value());
+  // Wildcard ops and phase hooks must ignore closed p1 cleanly.
+  ASSERT_TRUE(dumps.SetEnabled("*", true, close_time, &kernel.State()).has_value());
+  ASSERT_TRUE(dumps.FlushDatabase("*").has_value());
+  ASSERT_TRUE(dumps.MaterializePending(close_time, kernel.State()).has_value());
+  dumps.OnValueChange(close_time + 1000u, 0u, svpp::SignalId(0), svpp::Logic4::FromU64(1, 1, false),
+                      svpp::ProcessId(0));
+  dumps.OnDumpControl(svpp::sim::DumpControlEvent{
+      .kind = svpp::sim::DumpControlEvent::Kind::kDumpOn, .time = close_time + 1000u});
+
+  // Continuing simulation must not alter closed p1, while v1 still streams.
+  ASSERT_TRUE(ctrl.RunWithActions(20000u, false).has_value());
+  dumps.Detach();
+  ASSERT_TRUE(dumps.CloseAll().has_value());
+
+  // Verify p1 has no transitions between t=0 and resume_time, resyncs at resume_time, and stops
+  // cleanly at close_time.
+  auto loaded_fst = svpp::wavedb::WaveDb::LoadFst(paused_fst);
+  ASSERT_TRUE(loaded_fst.has_value()) << loaded_fst.error().Format();
+  const auto fst_cnt = loaded_fst->FindSignal("tb.cnt");
+  ASSERT_TRUE(fst_cnt.has_value());
+  const auto val_mid_pause = loaded_fst->ValueAt(*fst_cnt, 15000u);
+  ASSERT_TRUE(val_mid_pause.has_value());
+  EXPECT_EQ(
+      svpp::control::FormatLogic4Radix(val_mid_pause->value, svpp::control::SignalRadix::kDec),
+      "0");
+  const auto val_at_resume = loaded_fst->ValueAt(*fst_cnt, resume_time);
+  ASSERT_TRUE(val_at_resume.has_value());
+  EXPECT_EQ(
+      svpp::control::FormatLogic4Radix(val_at_resume->value, svpp::control::SignalRadix::kDec),
+      cnt_at_resume->formatted);
+  const auto val_after_close = loaded_fst->ValueAt(*fst_cnt, close_time + 15000u);
+  ASSERT_TRUE(val_after_close.has_value());
+  EXPECT_EQ(
+      svpp::control::FormatLogic4Radix(val_after_close->value, svpp::control::SignalRadix::kDec),
+      cnt_at_close->formatted);
+
+  auto loaded_vcd = svpp::wavedb::WaveDb::LoadVcd(toggled_vcd);
+  ASSERT_TRUE(loaded_vcd.has_value()) << loaded_vcd.error().Format();
+  const auto vcd_cnt = loaded_vcd->FindSignal("tb.cnt");
+  ASSERT_TRUE(vcd_cnt.has_value());
+  const auto vcd_end = loaded_vcd->ValueAt(*vcd_cnt, kernel.CurrentTime());
+  ASSERT_TRUE(vcd_end.has_value());
+  EXPECT_NE(svpp::control::FormatLogic4Radix(vcd_end->value, svpp::control::SignalRadix::kDec),
+            cnt_at_close->formatted);
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp, ec);
+}
+
 TEST(SvppTclControlTest, PolicyDanglingSymlinkEscapeAndForceScheduleValidation) {
   auto design = CompileCounterDut();
   svpp::sim::Kernel kernel(design);

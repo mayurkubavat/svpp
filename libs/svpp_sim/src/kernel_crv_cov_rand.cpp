@@ -37,7 +37,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
         "randomize() invoked without a ConstraintSolver attached (disabled in --sim-only mode "
         "or built with SVPP_ENABLE_CRAVE=OFF)",
         re.receiver != nullptr ? re.receiver->loc : SourceLoc::Unknown());
-    stop_requested = true;
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
   ConstraintSolver& solver = *owner_kernel_->solver_;
@@ -133,7 +132,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     }
     if (!res.has_value()) {
       runtime_error = std::move(res).error();
-      stop_requested = true;
       return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
     }
     if (!res->sat) {
@@ -163,7 +161,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
       obj->class_id.Index() >= design.classes.size()) {
     runtime_error = Error::Make(ErrorCode::kRuntime, "null object dereference in randomize()",
                                 re.receiver->loc);
-    stop_requested = true;
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
   const ClassId cid = obj->class_id;
@@ -564,7 +561,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
   }
   if (!res.has_value()) {
     runtime_error = std::move(res).error();
-    stop_requested = true;
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
   if (!res->sat) {

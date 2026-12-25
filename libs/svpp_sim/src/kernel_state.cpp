@@ -242,8 +242,14 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
     std::vector<DynamicWaiter> remaining;
     remaining.reserve(snapshot.size());
     for (const DynamicWaiter& w : snapshot) {
-      if (!w.proc.IsValid() || w.proc.Index() >= procs.size() ||
-          !procs[w.proc.Index()].waiting_event) {
+      if (!w.proc.IsValid() || w.proc.Index() >= procs.size()) {
+        continue;
+      }
+      const auto is_waiting_dyn = [&](ProcessId p) noexcept {
+        return procs[p.Index()].IsBlockedOn(ProcWaitKind::kEvent) ||
+               procs[p.Index()].IsBlockedOn(ProcWaitKind::kCycleDelay);
+      };
+      if (!is_waiting_dyn(w.proc)) {
         continue;
       }
       const bool edge_ok = MatchesEdge(w.edge, old_lsb, new_lsb);
@@ -252,8 +258,7 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
                                             w.iff_expr, owner_kernel_->now_, w.proc);
       if (edge_ok && iff_ok) {
         const bool is_ambig = IsAmbiguousEdge(w.edge, old_lsb, new_lsb);
-        if (procs[w.proc.Index()].waiting_event) {
-          procs[w.proc.Index()].waiting_event = false;
+        if (is_waiting_dyn(w.proc)) {
           if (is_ambig) {
             procs[w.proc.Index()].pending_ambiguous_edge = true;
           } else {
@@ -268,9 +273,9 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
               FlushDeferredAssertionsForProcess(w.proc);
             }
           }
-          EnqueueActive(w.proc);
+          (void)WakeBlockedProcess(w.proc);
         }
-      } else if (procs[w.proc.Index()].waiting_event) {
+      } else if (is_waiting_dyn(w.proc)) {
         remaining.push_back(w);
       }
     }
@@ -299,7 +304,7 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
 
 void Kernel::Impl::EnqueueActive(ProcessId pid) {
   ProcRuntime& pr = procs[pid.Index()];
-  if (!pr.queued_active && !pr.finished && !pr.suspended && !pr.killed) {
+  if (!pr.queued_active && !pr.IsTerminal() && !pr.IsBlocked() && !pr.suspended) {
     pr.queued_active = true;
     if (pr.is_reactive) {
       reactive_queue.push_back(pid);
@@ -380,7 +385,7 @@ void Kernel::Impl::ScheduleClockingSkewWrite(const ir::SimDesign& design, StateB
   const uint64_t target_time = (delay > std::numeric_limits<uint64_t>::max() - now)
                                    ? std::numeric_limits<uint64_t>::max()
                                    : (now + delay);
-  time_wheel[target_time].ext_callbacks.emplace_back(
+  time_wheel[target_time].EnsureExtras().ext_callbacks.emplace_back(
       [this, &design, &state, sig, v = std::move(val), driver]() {
         CommitSignalWrite(design, state, sig, v, driver);
       });

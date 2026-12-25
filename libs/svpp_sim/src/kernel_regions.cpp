@@ -111,7 +111,7 @@ void Kernel::Impl::ExecProgramExit(const ir::SimDesign& design, ProcessId pid) {
         if (i < design.processes.size() && design.processes[i].kind == ir::SimProcessKind::kFinal) {
           continue;
         }
-        if (procs[i].program_scope == prog_scope && !procs[i].finished) {
+        if (procs[i].program_scope == prog_scope && !procs[i].IsTerminal()) {
           KillProcess(ProcessId(static_cast<uint32_t>(i)));
         }
       }
@@ -134,8 +134,7 @@ void Kernel::Impl::ExecProgramExit(const ir::SimDesign& design, ProcessId pid) {
   bool any_design_initial_alive = false;
   for (size_t i = 0; i < design.processes.size() && i < procs.size(); ++i) {
     if (!design.processes[i].is_reactive &&
-        design.processes[i].kind == ir::SimProcessKind::kInitial && !procs[i].finished &&
-        !procs[i].killed) {
+        design.processes[i].kind == ir::SimProcessKind::kInitial && !procs[i].IsTerminal()) {
       any_design_initial_alive = true;
       break;
     }
@@ -154,8 +153,7 @@ void Kernel::Impl::CheckProgramAutoExit(const ir::SimDesign& design, ProcessId f
       !program_scope_exited[prog_scope.Index()]) {
     for (size_t i = 0; i < design.processes.size() && i < procs.size(); ++i) {
       if (procs[i].program_scope == prog_scope &&
-          design.processes[i].kind == ir::SimProcessKind::kInitial && !procs[i].finished &&
-          !procs[i].killed) {
+          design.processes[i].kind == ir::SimProcessKind::kInitial && !procs[i].IsTerminal()) {
         return;
       }
     }
@@ -171,8 +169,7 @@ void Kernel::Impl::CheckProgramAutoExit(const ir::SimDesign& design, ProcessId f
   }
   for (size_t i = 0; i < design.processes.size() && i < procs.size(); ++i) {
     if (!design.processes[i].is_reactive &&
-        design.processes[i].kind == ir::SimProcessKind::kInitial && !procs[i].finished &&
-        !procs[i].killed) {
+        design.processes[i].kind == ir::SimProcessKind::kInitial && !procs[i].IsTerminal()) {
       return;
     }
   }
@@ -190,7 +187,8 @@ bool Kernel::Impl::PollCondWaiters(const ir::SimDesign& design, const StateBuffe
   const std::vector<ProcessId> snap_waiters = std::move(cond_waiters);
   cond_waiters.clear();
   for (const ProcessId wpid : snap_waiters) {
-    if (wpid.Index() >= procs.size() || procs[wpid.Index()].killed ||
+    if (!wpid.IsValid() || wpid.Index() >= procs.size() ||
+        !procs[wpid.Index()].IsBlockedOn(ProcWaitKind::kCondWait) ||
         procs[wpid.Index()].frames.empty()) {
       continue;
     }
@@ -219,10 +217,7 @@ bool Kernel::Impl::PollCondWaiters(const ir::SimDesign& design, const StateBuffe
     current_this_ = saved_this;
     current_proc_ = saved_proc;
     if (cv.logic.IsTrue()) {
-      if (procs[wpid.Index()].suspended) {
-        procs[wpid.Index()].resume_pending = true;
-      } else {
-        EnqueueActive(wpid);
+      if (WakeBlockedProcess(wpid, ProcWaitKind::kCondWait) && !procs[wpid.Index()].suspended) {
         any_woke = true;
       }
     } else {
@@ -245,6 +240,7 @@ Result<bool> Kernel::Impl::StepReactiveRegionSet(const ir::SimDesign& design, St
                                                  bool& paused_by_step) {
   // 1. REACTIVE REGION (IEEE 1800-2023 §4.4.2.6 — program block processes)
   if (!reactive_queue.empty()) {
+    current_region = SimRegion::kReactive;
     time_slot_settled = false;
     ++delta_count;
     ++current_delta;
@@ -277,7 +273,7 @@ Result<bool> Kernel::Impl::StepReactiveRegionSet(const ir::SimDesign& design, St
         }
         break;
       }
-      if (stop_requested) {
+      if (ShouldHaltExecution()) {
         break;
       }
     }
@@ -290,9 +286,11 @@ Result<bool> Kernel::Impl::StepReactiveRegionSet(const ir::SimDesign& design, St
 
   // 2. RE-INACTIVE REGION (IEEE 1800-2023 §4.4.2.7 — program `#0` resumptions)
   if (!re_inactive_queue.empty()) {
+    current_region = SimRegion::kReInactive;
     while (!re_inactive_queue.empty()) {
-      EnqueueActive(re_inactive_queue.front());
+      const ProcessId ipid = re_inactive_queue.front();
       re_inactive_queue.pop_front();
+      (void)WakeBlockedProcess(ipid, ProcWaitKind::kInactiveZero);
     }
     return true;
   }
@@ -300,6 +298,7 @@ Result<bool> Kernel::Impl::StepReactiveRegionSet(const ir::SimDesign& design, St
   // 3. RE-NBA REGION (IEEE 1800-2023 §4.4.2.8 — program `<=` updates & `->>` triggers)
   if (!re_nba_signal_queue.empty() || !re_nba_array_queue.empty() ||
       !re_nba_event_triggers.empty()) {
+    current_region = SimRegion::kReNba;
     time_slot_settled = false;
     std::vector<NbaSignalWrite> sig_writes = std::move(re_nba_signal_queue);
     std::vector<NbaArrayWrite> arr_writes = std::move(re_nba_array_queue);
@@ -343,7 +342,7 @@ void Kernel::ScheduleAfterDelay(uint64_t delay, ExternalCallback cb) {
     impl_->rw_synch_callbacks.push_back(std::move(cb));
   } else {
     const uint64_t target = SaturatingAddTime(now_, delay);
-    impl_->time_wheel[target].ext_callbacks.push_back(std::move(cb));
+    impl_->time_wheel[target].EnsureExtras().ext_callbacks.push_back(std::move(cb));
   }
 }
 
@@ -358,7 +357,8 @@ void Kernel::ScheduleAtStartOfSimTime(std::optional<uint64_t> abs_time, External
   if (*abs_time <= now_) {
     impl_->start_of_sim_time_callbacks.push_back(std::move(cb));
   } else {
-    impl_->time_wheel[*abs_time].start_of_sim_time_callbacks.push_back(std::move(cb));
+    impl_->time_wheel[*abs_time].EnsureExtras().start_of_sim_time_callbacks.push_back(
+        std::move(cb));
   }
 }
 
@@ -370,7 +370,7 @@ void Kernel::ScheduleNbaSynch(uint64_t delay, ExternalCallback cb) {
     impl_->nba_synch_callbacks.push_back(std::move(cb));
   } else {
     const uint64_t target = SaturatingAddTime(now_, delay);
-    impl_->time_wheel[target].nba_synch_callbacks.push_back(std::move(cb));
+    impl_->time_wheel[target].EnsureExtras().nba_synch_callbacks.push_back(std::move(cb));
   }
 }
 
@@ -388,13 +388,14 @@ void Kernel::ScheduleReadWriteSynchAfterDelay(uint64_t delay, ExternalCallback c
     impl_->rw_synch_callbacks.push_back(std::move(cb));
   } else {
     const uint64_t target = SaturatingAddTime(now_, delay);
-    impl_->time_wheel[target].rw_synch_callbacks.push_back(std::move(cb));
+    impl_->time_wheel[target].EnsureExtras().rw_synch_callbacks.push_back(std::move(cb));
   }
 }
 
 void Kernel::ScheduleReadOnlySynch(ExternalCallback cb) {
   if (cb) {
     impl_->ro_synch_callbacks.push_back(std::move(cb));
+    impl_->time_slot_settled = false;
   }
 }
 
@@ -404,9 +405,10 @@ void Kernel::ScheduleReadOnlySynchAfterDelay(uint64_t delay, ExternalCallback cb
   }
   if (delay == 0u) {
     impl_->ro_synch_callbacks.push_back(std::move(cb));
+    impl_->time_slot_settled = false;
   } else {
     const uint64_t target = SaturatingAddTime(now_, delay);
-    impl_->time_wheel[target].ro_synch_callbacks.push_back(std::move(cb));
+    impl_->time_wheel[target].EnsureExtras().ro_synch_callbacks.push_back(std::move(cb));
   }
 }
 
@@ -416,8 +418,9 @@ void Kernel::ScheduleAtEndOfSimTime(std::optional<uint64_t> abs_time, ExternalCa
   }
   if (!abs_time.has_value() || *abs_time <= now_) {
     impl_->end_of_sim_time_callbacks.push_back(std::move(cb));
+    impl_->time_slot_settled = false;
   } else {
-    impl_->time_wheel[*abs_time].end_of_sim_time_callbacks.push_back(std::move(cb));
+    impl_->time_wheel[*abs_time].EnsureExtras().end_of_sim_time_callbacks.push_back(std::move(cb));
   }
 }
 
@@ -428,22 +431,21 @@ void Kernel::ScheduleNextSimTime(ExternalCallback cb) {
 }
 
 void Kernel::RequestFinish() {
-  impl_->stopped_by_sv_stop = false;
-  impl_->stop_requested = true;
+  impl_->RequestSystemFinish();
 }
 
 Status Kernel::FinishSession() {
   SVPP_RETURN_IF_ERROR(impl_->EnsureInitialized());
-  impl_->stopped_by_sv_stop = false;
-  impl_->stop_requested = true;
-  impl_->finished = true;
+  if (impl_->term_state != Impl::SimTermState::kStoppedExternally) {
+    impl_->term_state = Impl::SimTermState::kFinishedBySysTask;
+  }
   return impl_->RunFinalBlocksIfNeeded();
 }
 
 void Kernel::SyncRunResultSummary(RunResult& out) const {
   out.end_time = now_;
   out.delta_count = impl_->delta_count;
-  out.stopped_externally = impl_->stopped_externally;
+  out.stopped_externally = (impl_->term_state == Impl::SimTermState::kStoppedExternally);
   out.stdout_text = impl_->stdout_buf;
   out.assertions_passed = impl_->assertions_passed;
   out.assertions_failed = impl_->assertions_failed;
@@ -471,23 +473,34 @@ Status Kernel::ExternalDeposit(SignalId sig, const Logic4& val) {
     return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid SignalId"));
   }
   impl_->CommitSignalWrite(design_, state_, sig, val, ProcessId::Invalid());
+  impl_->time_slot_settled = false;
   return OkStatus();
 }
 
 Status Kernel::ExternalForce(SignalId sig, const Logic4& val) {
-  return impl_->ApplyForce(design_, state_, sig, val, ProcessId::Invalid());
+  SVPP_RETURN_IF_ERROR(impl_->ApplyForce(design_, state_, sig, val, ProcessId::Invalid()));
+  impl_->time_slot_settled = false;
+  return OkStatus();
 }
 
 Status Kernel::ExternalForceSlice(SignalId sig, uint32_t lsb, uint32_t width, const Logic4& val) {
-  return impl_->ApplyForceSlice(design_, state_, sig, lsb, width, val, ProcessId::Invalid());
+  SVPP_RETURN_IF_ERROR(
+      impl_->ApplyForceSlice(design_, state_, sig, lsb, width, val, ProcessId::Invalid()));
+  impl_->time_slot_settled = false;
+  return OkStatus();
 }
 
 Status Kernel::ExternalRelease(SignalId sig) {
-  return impl_->ApplyRelease(design_, state_, sig, ProcessId::Invalid());
+  SVPP_RETURN_IF_ERROR(impl_->ApplyRelease(design_, state_, sig, ProcessId::Invalid()));
+  impl_->time_slot_settled = false;
+  return OkStatus();
 }
 
 Status Kernel::ExternalReleaseSlice(SignalId sig, uint32_t lsb, uint32_t width) {
-  return impl_->ApplyReleaseSlice(design_, state_, sig, lsb, width, ProcessId::Invalid());
+  SVPP_RETURN_IF_ERROR(
+      impl_->ApplyReleaseSlice(design_, state_, sig, lsb, width, ProcessId::Invalid()));
+  impl_->time_slot_settled = false;
+  return OkStatus();
 }
 
 Status Kernel::ExternalWriteArrayElem(ArrayId arr, uint32_t linear_idx, const Logic4& val) {
@@ -498,6 +511,7 @@ Status Kernel::ExternalWriteArrayElem(ArrayId arr, uint32_t linear_idx, const Lo
     return std::unexpected(Error::Make(ErrorCode::kRuntime, "array element index out of bounds"));
   }
   impl_->CommitArrayWrite(state_, arr, linear_idx, val, std::nullopt, 0u);
+  impl_->time_slot_settled = false;
   return OkStatus();
 }
 

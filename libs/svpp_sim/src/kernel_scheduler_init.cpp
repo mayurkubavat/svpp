@@ -292,22 +292,34 @@ Status Kernel::Impl::EnsureInitialized() {
 }
 
 Status Kernel::Impl::RunFinalBlocksIfNeeded() {
-  if (finalized) {
+  if (final_blocks_ran) {
     return OkStatus();
   }
-  finalized = true;
+  final_blocks_ran = true;
   const ir::SimDesign& design = owner_kernel_->design_;
   StateBuffer& state = owner_kernel_->state_;
 
-  if (!stopped_externally) {
+  if (term_state != SimTermState::kStoppedExternally) {
+    struct FinalBlockGuard {
+      bool& running;
+      bool& stop_flag;
+      ~FinalBlockGuard() {
+        running = false;
+        stop_flag = false;
+      }
+    };
+    running_final_blocks = true;
+    final_stop_requested = false;
+    const FinalBlockGuard guard{running_final_blocks, final_stop_requested};
+
     FinalizePendingSvaAtEndOfSim(design, state, owner_kernel_->now_);
     for (const ir::SimProcess& proc : design.processes) {
       if (proc.kind == ir::SimProcessKind::kFinal && proc.body != nullptr) {
-        stop_requested = false;
+        final_stop_requested = false;
         pending_stop.reset();
         ProcRuntime& pr = procs[proc.id.Index()];
-        pr.finished = false;
-        pr.killed = false;
+        pr.lifecycle = ProcLifecycle::kReady;
+        pr.wait_kind = ProcWaitKind::kNone;
         pr.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
         SVPP_RETURN_IF_ERROR(RunProceduralProcess(design, state, proc.id, owner_kernel_->now_,
                                                   owner_kernel_->options_.work_dir));
@@ -353,6 +365,8 @@ KernelSnapshot Kernel::CaptureSnapshot() const {
       .net_drivers = impl_->net_drivers,
       .solver_snapshot = solver_ != nullptr ? solver_->CaptureSnapshot() : nullptr,
       .coverage_snapshot = coverage_ != nullptr ? coverage_->CaptureSnapshot() : nullptr,
+      .preponed_state = impl_->preponed_state,
+      .preponed_captured = impl_->preponed_captured,
   };
 }
 
@@ -364,8 +378,16 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
   impl_->local_string_pool = snap.local_string_pool;
   impl_->next_local_str_id = snap.next_local_str_id;
   impl_->net_drivers = snap.net_drivers;
-  impl_->preponed_state = snap.state;
-  impl_->preponed_captured = true;
+  if (snap.preponed_captured && snap.preponed_state.SignalCount() == snap.state.SignalCount()) {
+    impl_->preponed_state = snap.preponed_state;
+    impl_->preponed_captured = true;
+  } else if (snap.preponed_captured) {
+    impl_->preponed_state = snap.state;
+    impl_->preponed_captured = true;
+  } else {
+    impl_->preponed_state = StateBuffer{};
+    impl_->preponed_captured = false;
+  }
   impl_->pre_timestep_ran_at_now = false;
   impl_->ResetClockingRuntimeOnRestore();
   if (solver_ != nullptr && snap.solver_snapshot != nullptr) {
@@ -428,7 +450,8 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
       if (!has_bp && (now > 0u || current_delta > 1u) && kind == ir::SimProcessKind::kAlwaysComb &&
           !IsXPropEnabled(pid) && pid.Index() < plan.parallel_comb_eligible.size() &&
           plan.parallel_comb_eligible[pid.Index()] && procs[pid.Index()].frames.empty() &&
-          !procs[pid.Index()].suspended && !procs[pid.Index()].killed) {
+          !procs[pid.Index()].suspended && !procs[pid.Index()].IsTerminal() &&
+          !procs[pid.Index()].IsBlocked()) {
         comb_wave.push_back(pid);
         continue;
       }
@@ -453,7 +476,7 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
     if (runtime_error.has_value()) {
       return std::unexpected(*runtime_error);
     }
-    if (stop_requested || pending_stop.has_value()) {
+    if (ShouldHaltExecution() || pending_stop.has_value()) {
       for (ProcessId rem : fallback_comb_wave) {
         EnqueueActive(rem);
       }
@@ -479,7 +502,7 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
                                            std::chrono::steady_clock::now() - t0)
                                            .count()));
       }
-      if (runtime_error.has_value() || stop_requested) {
+      if (ShouldHaltExecution()) {
         break;
       }
     }
@@ -490,7 +513,7 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
     if (runtime_error.has_value()) {
       return std::unexpected(*runtime_error);
     }
-    if (stop_requested || pending_stop.has_value()) {
+    if (ShouldHaltExecution() || pending_stop.has_value()) {
       for (ProcessId rem : serial_wave) {
         EnqueueActive(rem);
       }
@@ -509,7 +532,7 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
       return false;
     }
     const ProcRuntime& pr = procs[pid.Index()];
-    if (pr.suspended || pr.killed || pr.finished || pr.frames.size() != 2u) {
+    if (pr.suspended || !pr.IsReady() || pr.frames.size() != 2u) {
       return false;
     }
     if (pr.frames[0].kind != ExecFrame::Kind::kAlwaysLoop ||
@@ -533,11 +556,11 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
       ProcRuntime& lpr = procs[lpid.Index()];
       const ir::SimProcess& lproc = design.processes[lpid.Index()];
       const auto* ew = std::get_if<ir::EventWaitIrStmt>(&lproc.body->node);
-      if (ew != nullptr && !lpr.suspended && !lpr.killed && !lpr.finished &&
-          lpr.frames.size() == 2u && lpr.frames[0].kind == ExecFrame::Kind::kAlwaysLoop &&
+      if (ew != nullptr && !lpr.suspended && lpr.IsReady() && lpr.frames.size() == 2u &&
+          lpr.frames[0].kind == ExecFrame::Kind::kAlwaysLoop &&
           lpr.frames[1].kind == ExecFrame::Kind::kStmt && lpr.frames[1].stmt == ew->body.get()) {
         SVPP_RETURN_IF_ERROR(RunSplittableCombBlock(design, state, lpid, now));
-        lpr.waiting_event = true;
+        BlockProcess(lpid, ProcWaitKind::kEvent);
         for (const ir::Sensitivity& ev : ew->events) {
           if (ev.signal.IsValid() && ev.signal.Index() < dynamic_waiters.size()) {
             dynamic_waiters[ev.signal.Index()].push_back(
@@ -568,9 +591,10 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
       if (proc.kind == ir::SimProcessKind::kAlwaysComb ||
           proc.kind == ir::SimProcessKind::kAlwaysLatch) {
         ProcRuntime& pr = procs[pid.Index()];
-        if (pr.frames.empty()) {
+        if (pr.frames.empty() && !pr.IsKilled()) {
           FlushDeferredAssertionsForProcess(pid);
-          pr.finished = false;
+          pr.lifecycle = ProcLifecycle::kReady;
+          pr.wait_kind = ProcWaitKind::kNone;
           pr.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
         }
       }
@@ -593,7 +617,7 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
       }
       return OkStatus();
     }
-    if (stop_requested) {
+    if (ShouldHaltExecution()) {
       return OkStatus();
     }
   }

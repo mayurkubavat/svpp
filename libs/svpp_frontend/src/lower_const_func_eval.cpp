@@ -15,8 +15,6 @@
 
 namespace svpp::frontend::detail {
 
-const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexcept;
-
 namespace {
 
 constexpr uint32_t kMaxConstFnDepth = 16u;
@@ -26,15 +24,6 @@ struct DepthGuard {
   uint32_t& slot;
   explicit DepthGuard(uint32_t& s) noexcept : slot(s) { ++slot; }
   ~DepthGuard() noexcept { --slot; }
-};
-
-struct ScopedFramePtr {
-  const LocalFrameBuilder* prev;
-  explicit ScopedFramePtr(const LocalFrameBuilder* next) noexcept
-      : prev(SetActiveLocalFrame(next)) {}
-  ~ScopedFramePtr() noexcept { SetActiveLocalFrame(prev); }
-  ScopedFramePtr(const ScopedFramePtr&) = delete;
-  ScopedFramePtr& operator=(const ScopedFramePtr&) = delete;
 };
 
 Logic4 CoerceToField(const Logic4& v, uint32_t w, bool sg, bool fs) {
@@ -279,29 +268,15 @@ std::optional<Result<Logic4>> Lowerer::EvalPureConstFuncCall(const lang::CallExp
   const std::optional<size_t> fn_opt_sidx = fn_is_inst_local ? opt_sidx : std::nullopt;
   const ScopedClassCtx fn_cls_guard(current_class_, fn_cls);
   const ScopedPkgCtx fn_pkg_guard(current_pkg_ctx_, fn_pkg);
+  const ScopedGenCtx fn_gen_guard(active_gen_ctx_, fn_is_inst_local ? active_gen_ctx_ : nullptr);
   LocalFrameBuilder fn_fb;
-  struct FnCtxRestore {
-    const std::vector<lang::ImportDecl>*& imp_s;
-    const std::vector<lang::ImportDecl>* prev_i;
-    std::unordered_map<std::string, lang::ResolvedType>& td_s;
-    std::unordered_map<std::string, lang::ResolvedType> prev_t;
-    const lang::GenerateContext*& gen_s;
-    const lang::GenerateContext* prev_g;
-    ~FnCtxRestore() {
-      imp_s = prev_i;
-      td_s = std::move(prev_t);
-      gen_s = prev_g;
-    }
-  } fn_restore{active_local_imports_, active_local_imports_, block_typedefs_,
-               block_typedefs_,       active_gen_ctx_,       active_gen_ctx_};
-  block_typedefs_.clear();
-  if (!fn_is_inst_local) {
-    active_gen_ctx_ = nullptr;
-  }
-
   fn_fb.local_imports.assign(fn_decl->local_imports.begin(), fn_decl->local_imports.end());
-  active_local_imports_ = fn_fb.local_imports.empty() ? nullptr : &fn_fb.local_imports;
-  const ScopedFramePtr fp_guard(&fn_fb);
+  const ScopedValue fn_imp_guard(active_local_imports_,
+                                 static_cast<const std::vector<lang::ImportDecl>*>(
+                                     fn_fb.local_imports.empty() ? nullptr : &fn_fb.local_imports));
+  const ScopedValue fn_td_guard(block_typedefs_,
+                                std::unordered_map<std::string, lang::ResolvedType>{});
+  const ScopedActiveLocalFrame fp_guard(&fn_fb);
   for (const auto& td : fn_decl->local_typedefs) {
     if (!td.name.empty()) {
       lang::ResolvedType trt = ResolveDataTypeFull(td.type, fn_opt_sidx);

@@ -57,7 +57,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         .wall_us = wall_us,
         .finished_by_system_task = finished_by_sys,
         .hit_time_limit = hit_limit,
-        .stopped_externally = stopped_externally,
+        .stopped_externally = (term_state == SimTermState::kStoppedExternally),
         .stdout_text = stdout_buf,
         .assertions_passed = assertions_passed,
         .assertions_failed = assertions_failed,
@@ -80,10 +80,19 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
 
   pending_stop.reset();
   active_slice_interactive = slice.stop_on_time_limit_pauses || options.interactive_stop;
-  if (finished) {
-    const StopReason done_reason =
-        stopped_by_sv_stop ? StopReason::kStopped : StopReason::kFinished;
-    return make_run_result(0u, stop_requested && !stopped_externally && !stopped_by_sv_stop, false,
+  if (term_state == SimTermState::kFinishedBySysTask ||
+      term_state == SimTermState::kStoppedBySvStop || term_state == SimTermState::kEventExhausted) {
+    if (slice.run_final_on_done && term_state != SimTermState::kStoppedBySvStop &&
+        !final_blocks_ran) {
+      SVPP_RETURN_IF_ERROR(RunFinalBlocksIfNeeded());
+    }
+    StopReason done_reason = StopReason::kFinished;
+    if (term_state == SimTermState::kStoppedBySvStop) {
+      done_reason = StopReason::kStopped;
+    } else if (term_state == SimTermState::kEventExhausted) {
+      done_reason = StopReason::kEventExhausted;
+    }
+    return make_run_result(0u, term_state == SimTermState::kFinishedBySysTask, false,
                            StopEvent{.reason = done_reason, .time = now, .delta = current_delta});
   }
 
@@ -146,7 +155,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
   uint64_t deltas_this_slice = 0;
   uint64_t time_steps_this_slice = 0;
 
-  while (!stop_requested && !CheckExternalStop() && !pending_stop.has_value()) {
+  while (!ShouldHaltExecution() && !CheckExternalStop() && !pending_stop.has_value()) {
     // Check time breakpoint at current timestamp before executing work at `now`.
     if (debugger.HasActiveBreakpoints()) {
       if (auto thit = debugger.CheckTimeHit(now, current_delta); thit.has_value()) {
@@ -159,23 +168,24 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     // only if not already captured before time-wheel-advance mutations, and execute
     // Pre-Active `cbAtStartOfSimTime` callbacks before Active processes.
     if (current_delta == 0u) {
+      current_region = SimRegion::kPreponed;
       if (!preponed_captured) {
-        preponed_state = state;
-        preponed_captured = true;
+        CapturePreponedState(state);
       }
-      while (!start_of_sim_time_callbacks.empty() && !stop_requested && !pending_stop.has_value()) {
+      while (!start_of_sim_time_callbacks.empty() && !ShouldHaltExecution() &&
+             !pending_stop.has_value()) {
         std::vector<Kernel::ExternalCallback> cbs = std::move(start_of_sim_time_callbacks);
         start_of_sim_time_callbacks.clear();
         for (auto& cb : cbs) {
           if (cb) {
             cb();
           }
-          if (stop_requested || pending_stop.has_value()) {
+          if (ShouldHaltExecution() || pending_stop.has_value()) {
             break;
           }
         }
       }
-      if (stop_requested || pending_stop.has_value()) {
+      if (ShouldHaltExecution() || pending_stop.has_value()) {
         break;
       }
     }
@@ -183,9 +193,10 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     // -------------------------------------------------------------------------
     // Delta-cycle convergence loop at current timestamp `now`
     // -------------------------------------------------------------------------
-    while (!stop_requested && !CheckExternalStop() && !pending_stop.has_value()) {
+    while (!ShouldHaltExecution() && !CheckExternalStop() && !pending_stop.has_value()) {
       // 1. ACTIVE REGION
       if (!active_queue.empty()) {
+        current_region = SimRegion::kActive;
         time_slot_settled = false;
         ++delta_count;
         ++current_delta;
@@ -216,26 +227,29 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
 
       // 2. INACTIVE REGION (`#0` resumptions)
       if (!inactive_queue.empty()) {
+        current_region = SimRegion::kInactive;
         while (!inactive_queue.empty()) {
-          EnqueueActive(inactive_queue.front());
+          const ProcessId ipid = inactive_queue.front();
           inactive_queue.pop_front();
+          (void)WakeBlockedProcess(ipid, ProcWaitKind::kInactiveZero);
         }
         continue;
       }
 
       // 2b. PRE-NBA REGION (IEEE 1800-2023 §4.4.2.4 / VPI `cbNBASynch`)
       if (!nba_synch_callbacks.empty()) {
+        current_region = SimRegion::kNba;
         std::vector<Kernel::ExternalCallback> cbs = std::move(nba_synch_callbacks);
         nba_synch_callbacks.clear();
         for (auto& cb : cbs) {
           if (cb) {
             cb();
           }
-          if (stop_requested || pending_stop.has_value()) {
+          if (ShouldHaltExecution() || pending_stop.has_value()) {
             break;
           }
         }
-        if (stop_requested || pending_stop.has_value()) {
+        if (ShouldHaltExecution() || pending_stop.has_value()) {
           break;
         }
         if (!active_queue.empty() || !inactive_queue.empty()) {
@@ -245,6 +259,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
 
       // 3. NBA REGION (non-blocking `<=` updates & `->>` non-blocking event triggers)
       if (!nba_signal_queue.empty() || !nba_array_queue.empty() || !nba_event_triggers.empty()) {
+        current_region = SimRegion::kNba;
         std::vector<NbaSignalWrite> sig_writes = std::move(nba_signal_queue);
         std::vector<NbaArrayWrite> arr_writes = std::move(nba_array_queue);
         std::vector<uint32_t> ev_triggers = std::move(nba_event_triggers);
@@ -276,6 +291,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
 
       // 3a. OBSERVED REGION (IEEE 1800-2023 §4.4.2.5 — SVA, `#0` deferred asserts & clocking)
+      current_region = SimRegion::kObserved;
       FlushObservedClockingSamples(design, state);
       if (!observed_deferred_asserts.empty()) {
         FlushObservedDeferredAsserts(design, state, now);
@@ -291,7 +307,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         const std::vector<Logic4> empty_locals;
         for (uint32_t ch : cov_handles) {
           SampleCovergroupInstance(design, state, ch, empty_args, empty_locals, now, 0);
-          if (stop_requested) {
+          if (ShouldHaltExecution()) {
             break;
           }
         }
@@ -316,13 +332,14 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
 
       // 3c. READ-WRITE SYNCH REGION (IEEE 1800 §38.4.2 / VPI `cbReadWriteSynch`)
       if (!rw_synch_callbacks.empty()) {
+        current_region = SimRegion::kReNba;
         std::vector<Kernel::ExternalCallback> cbs = std::move(rw_synch_callbacks);
         rw_synch_callbacks.clear();
         for (auto& cb : cbs) {
           if (cb) {
             cb();
           }
-          if (stop_requested || pending_stop.has_value()) {
+          if (ShouldHaltExecution() || pending_stop.has_value()) {
             break;
           }
         }
@@ -346,7 +363,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
 
       // 3e. QUIESCENT UPF PRE-TIMESTEP CHECKS (once per time slot; re-enter Active if mutated)
-      if (owner_kernel_->lp_ != nullptr && !stop_requested && !time_slot_settled &&
+      if (owner_kernel_->lp_ != nullptr && !ShouldHaltExecution() && !time_slot_settled &&
           !pre_timestep_ran_at_now) {
         pre_timestep_ran_at_now = true;
         std::vector<SignalId> lp_changed;
@@ -374,6 +391,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     // 4. POSTPONED / READ-ONLY SYNCH REGION (`assert final`, `$strobe`, `$monitor`, VPI)
     bool settled_this_iter = false;
     if (!time_slot_settled) {
+      current_region = SimRegion::kPostponed;
       FlushFinalDeferredAsserts(design, state, now);
       if (!strobe_queue.empty()) {
         std::vector<StrobeEntry> strobes = std::move(strobe_queue);
@@ -393,31 +411,31 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
       FlushMonitorPostponed(design, state, now);
       CommitPendingSampledClockHistory(design, now);
-      while (!ro_synch_callbacks.empty() && !stop_requested) {
+      while (!ro_synch_callbacks.empty() && !ShouldHaltExecution()) {
         std::vector<Kernel::ExternalCallback> cbs = std::move(ro_synch_callbacks);
         ro_synch_callbacks.clear();
         for (auto& cb : cbs) {
           if (cb) {
             cb();
           }
-          if (stop_requested) {
+          if (ShouldHaltExecution()) {
             break;
           }
         }
       }
       RecordClockingHistory(now, state);
-      if (!stop_requested && owner_kernel_->hook_ != nullptr) {
+      if (!ShouldHaltExecution() && owner_kernel_->hook_ != nullptr) {
         owner_kernel_->hook_->OnPostponed(now, state);
       }
       // 4b. END-OF-SIM-TIME REGION (IEEE 1800-2023 §38.4 / VPI `cbAtEndOfSimTime`)
-      while (!end_of_sim_time_callbacks.empty() && !stop_requested) {
+      while (!end_of_sim_time_callbacks.empty() && !ShouldHaltExecution()) {
         std::vector<Kernel::ExternalCallback> cbs = std::move(end_of_sim_time_callbacks);
         end_of_sim_time_callbacks.clear();
         for (auto& cb : cbs) {
           if (cb) {
             cb();
           }
-          if (stop_requested) {
+          if (ShouldHaltExecution()) {
             break;
           }
         }
@@ -428,9 +446,9 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     }
 
     if (pending_implicit_finish) {
-      stop_requested = true;
+      RequestSystemFinish();
     }
-    if (stop_requested) {
+    if (ShouldHaltExecution()) {
       break;
     }
 
@@ -454,11 +472,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     // Respect enabled time breakpoints even if they fall between scheduled time-wheel slots.
     if (const auto bp_t = debugger.NextTimeBreakpoint(now); bp_t.has_value() && *bp_t < next_time) {
       if (!slice.max_time.has_value() || *bp_t <= *slice.max_time) {
-        now = *bp_t;
-        current_delta = 0;
-        time_slot_settled = false;
-        preponed_captured = false;
-        pre_timestep_ran_at_now = false;
+        AdvanceNowTo(*bp_t);
         if (auto thit = debugger.CheckTimeHit(now, 0); thit.has_value()) {
           pending_stop = std::move(*thit);
           break;
@@ -468,21 +482,20 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
 
     if (slice.max_time.has_value() && next_time > *slice.max_time) {
       hit_time_limit = true;
-      now = *slice.max_time;
-      current_delta = 0;
-      preponed_captured = false;
-      pre_timestep_ran_at_now = false;
+      if (*slice.max_time > now) {
+        // No scheduled events exist at `*slice.max_time`; mark the idle target slot settled so
+        // a subsequent `StepTime(1)` advances to the next active event rather than burning a
+        // step on an empty slot. Any subsequent `ExternalDeposit`/`ExternalForce`/callback
+        // injection at `now` clears `time_slot_settled` so Postponed runs when settled.
+        AdvanceNowTo(*slice.max_time, /*settled=*/true);
+      }
       break;
     }
-    now = next_time;
-    current_delta = 0;
-    time_slot_settled = false;
-    pre_timestep_ran_at_now = false;
+    AdvanceNowTo(next_time);
 
     // Capture Preponed state (IEEE 1800-2023 §4.4.2.1) BEFORE GLS, gate/switch,
     // or external callbacks mutate `state` at the start of the new time slot.
-    preponed_state = state;
-    preponed_captured = true;
+    CapturePreponedState(state);
 
     if (!use_time_wheel) {
       continue;
@@ -493,34 +506,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     FlushGlsEventsAtTime(design, state, now);
     FlushGateSwitchEventsAtTime(state, now);
     for (ProcessId pid : slot.wake_procs) {
-      if (pid.Index() >= procs.size() || procs[pid.Index()].finished || procs[pid.Index()].killed) {
-        continue;
-      }
-      procs[pid.Index()].waiting_delay = false;
-      if (procs[pid.Index()].suspended) {
-        procs[pid.Index()].resume_pending = true;
-      } else {
-        EnqueueActive(pid);
-      }
-    }
-    for (const auto& [ev_h, is_re] : slot.delayed_event_triggers) {
-      if (is_re) {
-        re_nba_event_triggers.push_back(ev_h);
-      } else {
-        nba_event_triggers.push_back(ev_h);
-      }
-    }
-    for (auto& nw : slot.delayed_nba_signals) {
-      nba_signal_queue.push_back(std::move(nw));
-    }
-    for (auto& na : slot.delayed_nba_arrays) {
-      nba_array_queue.push_back(std::move(na));
-    }
-    for (auto& nw : slot.delayed_re_nba_signals) {
-      re_nba_signal_queue.push_back(std::move(nw));
-    }
-    for (auto& na : slot.delayed_re_nba_arrays) {
-      re_nba_array_queue.push_back(std::move(na));
+      (void)WakeBlockedProcess(pid, ProcWaitKind::kDelay);
     }
     if (!next_start_of_sim_time_callbacks.empty()) {
       for (auto& cb : next_start_of_sim_time_callbacks) {
@@ -528,20 +514,42 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
       next_start_of_sim_time_callbacks.clear();
     }
-    for (auto& cb : slot.start_of_sim_time_callbacks) {
-      start_of_sim_time_callbacks.push_back(std::move(cb));
-    }
-    for (auto& cb : slot.nba_synch_callbacks) {
-      nba_synch_callbacks.push_back(std::move(cb));
-    }
-    for (auto& cb : slot.rw_synch_callbacks) {
-      rw_synch_callbacks.push_back(std::move(cb));
-    }
-    for (auto& cb : slot.ro_synch_callbacks) {
-      ro_synch_callbacks.push_back(std::move(cb));
-    }
-    for (auto& cb : slot.end_of_sim_time_callbacks) {
-      end_of_sim_time_callbacks.push_back(std::move(cb));
+    if (slot.extras != nullptr) {
+      TimeSlotExtras& ex = *slot.extras;
+      for (const auto& [ev_h, is_re] : ex.delayed_event_triggers) {
+        if (is_re) {
+          re_nba_event_triggers.push_back(ev_h);
+        } else {
+          nba_event_triggers.push_back(ev_h);
+        }
+      }
+      for (auto& nw : ex.delayed_nba_signals) {
+        nba_signal_queue.push_back(std::move(nw));
+      }
+      for (auto& na : ex.delayed_nba_arrays) {
+        nba_array_queue.push_back(std::move(na));
+      }
+      for (auto& nw : ex.delayed_re_nba_signals) {
+        re_nba_signal_queue.push_back(std::move(nw));
+      }
+      for (auto& na : ex.delayed_re_nba_arrays) {
+        re_nba_array_queue.push_back(std::move(na));
+      }
+      for (auto& cb : ex.start_of_sim_time_callbacks) {
+        start_of_sim_time_callbacks.push_back(std::move(cb));
+      }
+      for (auto& cb : ex.nba_synch_callbacks) {
+        nba_synch_callbacks.push_back(std::move(cb));
+      }
+      for (auto& cb : ex.rw_synch_callbacks) {
+        rw_synch_callbacks.push_back(std::move(cb));
+      }
+      for (auto& cb : ex.ro_synch_callbacks) {
+        ro_synch_callbacks.push_back(std::move(cb));
+      }
+      for (auto& cb : ex.end_of_sim_time_callbacks) {
+        end_of_sim_time_callbacks.push_back(std::move(cb));
+      }
     }
     if (!next_sim_time_callbacks.empty()) {
       std::vector<Kernel::ExternalCallback> cbs = std::move(next_sim_time_callbacks);
@@ -550,32 +558,33 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         if (cb) {
           cb();
         }
-        if (stop_requested) {
+        if (ShouldHaltExecution()) {
           break;
         }
       }
     }
-    for (auto& cb : slot.ext_callbacks) {
-      if (cb) {
-        cb();
-      }
-      if (stop_requested) {
-        break;
+    if (slot.extras != nullptr) {
+      for (auto& cb : slot.extras->ext_callbacks) {
+        if (cb) {
+          cb();
+        }
+        if (ShouldHaltExecution()) {
+          break;
+        }
       }
     }
   }
 
-  const bool stopped_by_sys = stopped_by_sv_stop && !stopped_externally;
-  const bool finished_by_sys = stop_requested && !stopped_externally && !stopped_by_sys;
   const bool paused_debug = pending_stop.has_value() || paused_by_step ||
                             (hit_time_limit && slice.stop_on_time_limit_pauses);
-  if (!paused_debug && !stopped_externally) {
-    if (finished_by_sys || stopped_by_sys ||
-        (!hit_time_limit && time_wheel.empty() && !next_lp_wakeup().has_value() &&
-         !has_pending_work_at_now())) {
-      finished = true;
-    }
+  if (!paused_debug && term_state == SimTermState::kRunning && !hit_time_limit &&
+      time_wheel.empty() && !next_lp_wakeup().has_value() && !has_pending_work_at_now()) {
+    term_state = SimTermState::kEventExhausted;
   }
+
+  const bool stopped_ext = (term_state == SimTermState::kStoppedExternally);
+  const bool stopped_by_sys = (term_state == SimTermState::kStoppedBySvStop);
+  const bool finished_by_sys = (term_state == SimTermState::kFinishedBySysTask);
 
   if (slice.run_final_on_done && !paused_debug) {
     if (stopped_by_sys) {
@@ -601,7 +610,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         .delta = current_delta,
         .detail = fmt::format("step complete at t={} delta={}", now, current_delta),
     };
-  } else if (stopped_externally) {
+  } else if (stopped_ext) {
     stop_ev = StopEvent{
         .reason = StopReason::kExternalStop,
         .time = now,

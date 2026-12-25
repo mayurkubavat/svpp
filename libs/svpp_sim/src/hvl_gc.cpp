@@ -341,7 +341,7 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
 
   for (size_t pi = 0; pi < procs.size(); ++pi) {
     const ProcRuntime& pr = procs[pi];
-    if (pr.finished || pr.killed) {
+    if (pr.IsTerminal()) {
       continue;
     }
     if (pr.current_this.IsValid()) {
@@ -374,19 +374,22 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       }
     }
     for (const ExecFrame& fr : pr.frames) {
-      if (fr.saved_this.IsValid()) {
-        mark_object(fr.saved_this.raw);
-      }
-      if (!fr.saved_locals.empty()) {
-        trace_locals_with_metas(fr.saved_locals, fr.saved_shared_local_cells, prev_frame_metas);
+      if (fr.payload != nullptr) {
+        const TaskCallPayload& tp = *fr.payload;
+        if (tp.saved_this.IsValid()) {
+          mark_object(tp.saved_this.raw);
+        }
+        if (!tp.saved_locals.empty()) {
+          trace_locals_with_metas(tp.saved_locals, tp.saved_shared_local_cells, prev_frame_metas);
+        }
+        for (const auto& rb_opt : tp.ref_bindings) {
+          if (rb_opt.has_value() && rb_opt->queue_handle > 0u) {
+            mark_queue(rb_opt->queue_handle, true);
+          }
+        }
       }
       if (fr.kind == ExecFrame::Kind::kTaskCall && fr.subprogram_id < design.subprograms.size()) {
         prev_frame_metas = &design.subprograms[fr.subprogram_id].locals;
-      }
-      for (const auto& rb_opt : fr.ref_bindings) {
-        if (rb_opt.has_value() && rb_opt->queue_handle > 0u) {
-          mark_queue(rb_opt->queue_handle, true);
-        }
       }
     }
   }
@@ -408,8 +411,10 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
   trace_nba_queue(re_nba_signal_queue);
   for (const auto& [ts, slot] : time_wheel) {
     (void)ts;
-    trace_nba_queue(slot.delayed_nba_signals);
-    trace_nba_queue(slot.delayed_re_nba_signals);
+    if (slot.extras != nullptr) {
+      trace_nba_queue(slot.extras->delayed_nba_signals);
+      trace_nba_queue(slot.extras->delayed_re_nba_signals);
+    }
   }
 
   auto trace_snapshot_locals = [&](const std::vector<Logic4>& snap) {
@@ -631,19 +636,6 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     hvl_heap.RecordReclaimedStrings(reclaimed_strs);
   }
   return hvl_heap.GcStats();
-}
-
-void Kernel::Impl::MaybeRunAutoGc() {
-  if (owner_kernel_ == nullptr || sync_call_depth > 0u) {
-    return;
-  }
-  const RunOptions& opts = owner_kernel_->options_;
-  if (!opts.enable_hvl_gc || opts.hvl_gc_threshold == 0u) {
-    return;
-  }
-  if (hvl_heap.AllocsSinceGc() >= opts.hvl_gc_threshold) {
-    (void)CollectGarbageNow();
-  }
 }
 
 HvlGcStats Kernel::CollectGarbage() {

@@ -107,11 +107,20 @@ enum class SignalRadix : uint8_t {
 /// @return Resized `Logic4` value, or `ErrorCode::kInvalidOption` on parse failure.
 [[nodiscard]] Result<Logic4> ParseSignalValue(std::string_view raw, uint32_t width, bool is_signed);
 
+/// @brief Explicit lifecycle state of a managed waveform dump database.
+enum class DbState : uint8_t {
+  kPending = 0,    ///< Registered; file header not yet materialized on disk.
+  kStreaming = 1,  ///< Materialized on disk and actively recording transitions.
+  kPaused = 2,     ///< Transition recording paused (before or after materialization).
+  kClosed = 3,     ///< Terminal state; writer closed and rejects further operations.
+};
+
 /// @brief Summary descriptor for one active waveform dump database.
 struct DumpDatabaseInfo {
   std::string name;                      ///< Logical database handle name.
   std::filesystem::path path;            ///< Destination `.fst` or `.vcd` file path.
   DumpFormat format = DumpFormat::kFst;  ///< Active output file format.
+  DbState state = DbState::kPending;     ///< Current database lifecycle state.
   bool is_default = false;               ///< True when this database is the default probe target.
   bool opened = false;                   ///< True once file headers have been written to disk.
   bool enabled = true;                   ///< True when transition recording is currently enabled.
@@ -286,6 +295,8 @@ class WaveDumpManager final : public sim::PhaseHook {
   [[nodiscard]] Status OpenEntryNow(DatabaseEntry& entry, uint64_t current_time,
                                     const StateBuffer& state, const std::vector<Logic4>& init_vals);
   [[nodiscard]] DatabaseEntry* ResolveEntry(std::string_view db_name);
+  void ApplyEnabled(DatabaseEntry& entry, bool enabled, uint64_t current_time,
+                    const StateBuffer* state);
   void ResyncFstEntry(DatabaseEntry& entry, uint64_t current_time, const StateBuffer& state);
 
   const ir::SimDesign& design_;

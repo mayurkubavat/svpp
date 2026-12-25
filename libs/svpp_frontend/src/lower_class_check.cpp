@@ -466,6 +466,10 @@ std::string Lowerer::FormatCanonicalClassSpecName(std::string_view base_name,
           }
         }
       }
+    } else if (const auto ait = penv.aggregate_params.find(p.name);
+               ait != penv.aggregate_params.end() && ait->second != nullptr) {
+      sa.is_aggregate = true;
+      sa.aggregate_val = ait->second;
     } else if (const auto sit = penv.str_params.find(p.name); sit != penv.str_params.end()) {
       sa.is_string = true;
       sa.string_val = sit->second;
@@ -482,7 +486,8 @@ void Lowerer::InstantiateClassSpecialization(const std::string& mangled,
   if (design_.class_by_name.contains(mangled)) {
     return;
   }
-  const auto base_it = design_.class_by_name.find(spec.base_class_name);
+  const std::string base_key(StripPkgPrefix(spec.base_class_name));
+  const auto base_it = design_.class_by_name.find(base_key);
   if (base_it == design_.class_by_name.end()) {
     return;
   }
@@ -511,8 +516,13 @@ void Lowerer::InstantiateClassSpecialization(const std::string& mangled,
   BindDefaultClassParams(cid, *cls);
   ApplyClassSpecOverrides(cid, *cls, spec);
 
+  const std::string& canon_base = design_.classes[base_it->second.Index()].name;
   const std::string canonical =
-      FormatCanonicalClassSpecName(spec.base_class_name, *cls, class_param_envs_[cid.Index()]);
+      FormatCanonicalClassSpecName(canon_base, *cls, class_param_envs_[cid.Index()]);
+  const std::string alt_alias =
+      (base_key != canon_base)
+          ? FormatCanonicalClassSpecName(base_key, *cls, class_param_envs_[cid.Index()])
+          : std::string{};
   if (const auto existing = design_.class_by_name.find(canonical);
       existing != design_.class_by_name.end()) {
     design_.classes.pop_back();
@@ -521,6 +531,9 @@ void Lowerer::InstantiateClassSpecialization(const std::string& mangled,
     class_owner_inst_by_id_.pop_back();
     class_param_envs_.pop_back();
     design_.class_by_name.emplace(mangled, existing->second);
+    if (!alt_alias.empty()) {
+      design_.class_by_name.emplace(alt_alias, existing->second);
+    }
     return;
   }
 
@@ -528,6 +541,9 @@ void Lowerer::InstantiateClassSpecialization(const std::string& mangled,
   design_.class_by_name.emplace(mangled, cid);
   if (canonical != mangled) {
     design_.class_by_name.emplace(canonical, cid);
+  }
+  if (!alt_alias.empty() && alt_alias != mangled && alt_alias != canonical) {
+    design_.class_by_name.emplace(alt_alias, cid);
   }
 }
 

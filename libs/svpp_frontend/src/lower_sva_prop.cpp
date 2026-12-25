@@ -163,23 +163,22 @@ Result<ir::SvaPropNodePtr> Lowerer::LowerSvaPropNode(
           if (inferred_disable == nullptr && pdecl->body.disable_iff != nullptr) {
             inferred_disable = CloneAndSubstExpr(*pdecl->body.disable_iff, sub_map);
           }
-          const auto saved_slots = fb->slot_by_name;
-          const auto saved_types = fb->type_by_name;
-          for (const lang::VarDecl& lv : pdecl->local_vars) {
-            const lang::ResolvedType rt = ResolveAstTypeQuick(lv.type, sidx);
-            Logic4 init_v = DefaultInitForType(rt);
-            if (lv.init != nullptr) {
-              if (auto sv = EvalStaticLogic(*lv.init, sidx); sv.has_value()) {
-                init_v = sv->Resize(rt.width, rt.is_signed);
+          auto res = [&] {
+            const ScopedValue slots_guard(fb->slot_by_name);
+            const ScopedValue types_guard(fb->type_by_name);
+            for (const lang::VarDecl& lv : pdecl->local_vars) {
+              const lang::ResolvedType rt = ResolveAstTypeQuick(lv.type, sidx);
+              Logic4 init_v = DefaultInitForType(rt);
+              if (lv.init != nullptr) {
+                if (auto sv = EvalStaticLogic(*lv.init, sidx); sv.has_value()) {
+                  init_v = sv->Resize(rt.width, rt.is_signed);
+                }
               }
+              (void)AddLocalSlot(*fb, lv.name, rt, std::move(init_v), lv.unpacked_dims);
             }
-            (void)AddLocalSlot(*fb, lv.name, rt, std::move(init_v), lv.unpacked_dims);
-          }
-          auto res =
-              LowerSvaPropNode(*pdecl->body.root_prop, sidx, fb, named_decls, sub_map, inferred_clk,
-                               inferred_disable, async_abort_signals, depth + 1);
-          fb->slot_by_name = saved_slots;
-          fb->type_by_name = saved_types;
+            return LowerSvaPropNode(*pdecl->body.root_prop, sidx, fb, named_decls, sub_map,
+                                    inferred_clk, inferred_disable, async_abort_signals, depth + 1);
+          }();
           if (!res.has_value()) {
             return res;
           }

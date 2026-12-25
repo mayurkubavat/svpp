@@ -274,21 +274,13 @@ void Kernel::Impl::ResumeExpectWaiter(ProcessId pid, const ir::IrStmt* action_st
     return;
   }
   ProcRuntime& pr = procs[pid.Index()];
-  if (pr.finished || pr.killed) {
+  if (!pr.IsBlockedOn(ProcWaitKind::kExpect)) {
     return;
   }
-  pr.waiting_event = false;
   if (action_stmt != nullptr) {
     pr.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = action_stmt});
   }
-  if (pr.suspended) {
-    pr.resume_pending = true;
-    return;
-  }
-  if (!pr.queued_active) {
-    pr.queued_active = true;
-    reactive_queue.push_back(pid);
-  }
+  (void)WakeBlockedProcess(pid, ProcWaitKind::kExpect, /*enqueue_reactive_only=*/true);
 }
 
 void Kernel::Impl::ExecAssertControlStmt(const ir::SimDesign& design, StateBuffer& state,
@@ -500,7 +492,7 @@ void Kernel::Impl::ExecExpectStmt(const ir::SimDesign& design, StateBuffer& stat
   mon.prop_attempts.push_back(std::move(att));
   ++EnsureAssertionStats(a.label, "expect", true).attempts;
 
-  procs[pid.Index()].waiting_event = true;
+  BlockProcess(pid, ProcWaitKind::kExpect);
   suspended = true;
 }
 

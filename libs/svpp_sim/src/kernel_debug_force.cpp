@@ -482,7 +482,7 @@ void Kernel::Impl::RequeueActiveFront(ProcessId pid) {
     return;
   }
   ProcRuntime& pr = procs[pid.Index()];
-  if (!pr.queued_active && !pr.finished && !pr.suspended && !pr.killed) {
+  if (!pr.queued_active && !pr.IsTerminal() && !pr.IsBlocked() && !pr.suspended) {
     pr.queued_active = true;
     if (pr.is_reactive) {
       reactive_queue.push_front(pid);
@@ -615,7 +615,9 @@ uint64_t Kernel::NextPrng() noexcept {
 }
 
 bool Kernel::IsFinished() const noexcept {
-  return impl_->finished;
+  return impl_->term_state == Impl::SimTermState::kFinishedBySysTask ||
+         impl_->term_state == Impl::SimTermState::kStoppedBySvStop ||
+         impl_->term_state == Impl::SimTermState::kEventExhausted;
 }
 
 uint32_t Kernel::CurrentDelta() const noexcept {

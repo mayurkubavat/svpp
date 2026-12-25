@@ -99,20 +99,44 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   }
 
   bool init_flag = false;
-  bool fin_flag = false;
-  bool done_flag = false;
+  bool final_blocks_flag = false;
+  Impl::SimTermState saved_term_state = Impl::SimTermState::kRunning;
   bool settled_flag = false;
-  bool stop_flag = false;
+  bool preponed_cap_flag = true;
   uint32_t next_fg = 1;
   uint64_t next_ls = 1;
   uint64_t ap = 0;
   uint64_t af = 0;
   uint64_t av = 0;
   uint64_t ac = 0;
-  if (!r.Bool(init_flag) || !r.Bool(fin_flag) || !r.Bool(done_flag) || !r.Bool(settled_flag) ||
-      !r.Bool(stop_flag) || !r.U32(next_fg) || !r.U64(next_ls) || !r.U64(ap) || !r.U64(af) ||
-      !r.U64(av) || !r.U64(ac)) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint flags"));
+  if (f.meta.version >= 3u) {
+    uint8_t term_u8 = 0;
+    if (!r.Bool(init_flag) || !r.Bool(final_blocks_flag) || !r.U8(term_u8) ||
+        !r.Bool(settled_flag) || !r.Bool(preponed_cap_flag) || !r.U32(next_fg) || !r.U64(next_ls) ||
+        !r.U64(ap) || !r.U64(af) || !r.U64(av) || !r.U64(ac)) {
+      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated v3 checkpoint flags"));
+    }
+    if (term_u8 > static_cast<uint8_t>(Impl::SimTermState::kEventExhausted)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "invalid termination state in v3 checkpoint"));
+    }
+    saved_term_state = static_cast<Impl::SimTermState>(term_u8);
+  } else {
+    bool done_flag = false;
+    bool stop_flag = false;
+    if (!r.Bool(init_flag) || !r.Bool(final_blocks_flag) || !r.Bool(done_flag) ||
+        !r.Bool(settled_flag) || !r.Bool(stop_flag) || !r.U32(next_fg) || !r.U64(next_ls) ||
+        !r.U64(ap) || !r.U64(af) || !r.U64(av) || !r.U64(ac)) {
+      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint flags"));
+    }
+    if (stop_flag) {
+      saved_term_state = Impl::SimTermState::kFinishedBySysTask;
+    } else if (done_flag) {
+      saved_term_state = Impl::SimTermState::kEventExhausted;
+    } else {
+      saved_term_state = Impl::SimTermState::kRunning;
+    }
+    preponed_cap_flag = true;
   }
 
   // Decode the entire checkpoint into staged temporaries and validate all IDs / variants before
@@ -230,12 +254,68 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
     uint32_t n_aw = 0;
     uint32_t n_loc = 0;
     uint32_t n_fr = 0;
-    if (!r.Bool(pr.active) || !r.Bool(pr.finished) || !r.Bool(pr.suspended) || !r.Bool(pr.killed) ||
-        !r.Bool(pr.waiting_event) || !r.Bool(pr.waiting_delay) || !r.Bool(pr.queued_active) ||
-        !r.U32(pr.parent_proc.raw) || !r.U32(pr.fork_group_id) || !r.Bool(pr.waiting_fork) ||
-        !r.U32(pr.waiting_fork_group) || !r.Bool(pr.wait_any_mode) || !r.U32(pr.current_this.raw) ||
-        !r.U32(n_aw) || !r.NeedElements(n_aw, 4u)) {
-      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint process metadata"));
+    if (f.meta.version >= 3u) {
+      uint8_t lc_u8 = 0;
+      uint8_t wk_u8 = 0;
+      if (!r.U8(lc_u8) || !r.U8(wk_u8) || !r.Bool(pr.suspended) || !r.Bool(pr.queued_active) ||
+          !r.U32(pr.parent_proc.raw) || !r.U32(pr.fork_group_id) || !r.U32(pr.waiting_fork_group) ||
+          !r.Bool(pr.wait_any_mode) || !r.U32(pr.current_this.raw) || !r.U32(n_aw) ||
+          !r.NeedElements(n_aw, 4u)) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "truncated v3 checkpoint process metadata"));
+      }
+      if (lc_u8 > static_cast<uint8_t>(Impl::ProcLifecycle::kKilled) ||
+          wk_u8 > static_cast<uint8_t>(Impl::ProcWaitKind::kWaitOrder)) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "invalid process lifecycle/wait kind in v3 checkpoint"));
+      }
+      pr.lifecycle = static_cast<Impl::ProcLifecycle>(lc_u8);
+      pr.wait_kind = static_cast<Impl::ProcWaitKind>(wk_u8);
+      if (!pr.CheckInvariant()) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo, "inconsistent process lifecycle/wait kind in v3 checkpoint"));
+      }
+      if (pr.lifecycle == Impl::ProcLifecycle::kRunning ||
+          pr.wait_kind == Impl::ProcWaitKind::kExpect) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kIo, "non-restorable process lifecycle/wait kind in v3 checkpoint"));
+      }
+    } else {
+      bool legacy_active = false;
+      bool legacy_finished = false;
+      bool legacy_killed = false;
+      bool legacy_waiting_event = false;
+      bool legacy_waiting_delay = false;
+      bool legacy_waiting_fork = false;
+      if (!r.Bool(legacy_active) || !r.Bool(legacy_finished) || !r.Bool(pr.suspended) ||
+          !r.Bool(legacy_killed) || !r.Bool(legacy_waiting_event) ||
+          !r.Bool(legacy_waiting_delay) || !r.Bool(pr.queued_active) ||
+          !r.U32(pr.parent_proc.raw) || !r.U32(pr.fork_group_id) || !r.Bool(legacy_waiting_fork) ||
+          !r.U32(pr.waiting_fork_group) || !r.Bool(pr.wait_any_mode) ||
+          !r.U32(pr.current_this.raw) || !r.U32(n_aw) || !r.NeedElements(n_aw, 4u)) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "truncated checkpoint process metadata"));
+      }
+      (void)legacy_active;
+      if (legacy_killed) {
+        pr.lifecycle = Impl::ProcLifecycle::kKilled;
+        pr.wait_kind = Impl::ProcWaitKind::kNone;
+      } else if (legacy_finished) {
+        pr.lifecycle = Impl::ProcLifecycle::kFinished;
+        pr.wait_kind = Impl::ProcWaitKind::kNone;
+      } else if (legacy_waiting_fork) {
+        pr.lifecycle = Impl::ProcLifecycle::kBlocked;
+        pr.wait_kind = Impl::ProcWaitKind::kFork;
+      } else if (legacy_waiting_delay) {
+        pr.lifecycle = Impl::ProcLifecycle::kBlocked;
+        pr.wait_kind = Impl::ProcWaitKind::kDelay;
+      } else if (legacy_waiting_event) {
+        pr.lifecycle = Impl::ProcLifecycle::kBlocked;
+        pr.wait_kind = Impl::ProcWaitKind::kEvent;
+      } else {
+        pr.lifecycle = Impl::ProcLifecycle::kReady;
+        pr.wait_kind = Impl::ProcWaitKind::kNone;
+      }
     }
     if (!valid_opt_proc(pr.parent_proc)) {
       return std::unexpected(
@@ -288,7 +368,7 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
       fr.kind = static_cast<Impl::ExecFrame::Kind>(kind_u8);
       fr.stmt = stbl.id_to_stmt[stmt_id];
       fr.index = static_cast<size_t>(idx_u64);
-      fr.out_lvals = stbl.id_to_lvals[lval_id];
+      const auto* decoded_lvals = stbl.id_to_lvals[lval_id];
 
       // Validate that `fr.stmt` and `fr.subprogram_id` satisfy the exact variant required by kind.
       bool frame_ok = true;
@@ -324,20 +404,37 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
             ErrorCode::kIo, "mismatched ExecFrame variant or subprogram_id in checkpoint"));
       }
 
-      fr.saved_locals.resize(n_sl);
+      std::vector<Logic4> sl_tmp(n_sl);
       for (uint32_t k = 0; k < n_sl; ++k) {
-        if (!r.Logic(fr.saved_locals[k])) {
+        if (!r.Logic(sl_tmp[k])) {
           return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint saved_local"));
         }
       }
-      if (!r.U32(fr.saved_this.raw) || !r.U32(fr.cycle_clk.raw) || !r.U8(edge_u8)) {
+      ObjectId saved_this_tmp = ObjectId::Invalid();
+      if (!r.U32(saved_this_tmp.raw) || !r.U32(fr.cycle_clk.raw) || !r.U8(edge_u8)) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint frame tail"));
       }
       if (!valid_opt_sig(fr.cycle_clk) || !ckpt_detail::IsValidEdgeByte(edge_u8)) {
         return std::unexpected(
             Error::Make(ErrorCode::kIo, "invalid cycle_clk or cycle_edge in checkpoint ExecFrame"));
       }
+      if (fr.kind == Impl::ExecFrame::Kind::kTaskCall || decoded_lvals != nullptr ||
+          !sl_tmp.empty() || saved_this_tmp.IsValid()) {
+        Impl::TaskCallPayload& tp = fr.EnsurePayload();
+        tp.out_lvals = decoded_lvals;
+        tp.saved_locals = std::move(sl_tmp);
+        tp.saved_this = saved_this_tmp;
+      }
       fr.cycle_edge = static_cast<ir::IrEdge>(edge_u8);
+    }
+    pr.RecomputeActiveTaskFrameIdx();
+  }
+  for (size_t pi = 0; pi < staged.procs.size(); ++pi) {
+    if (!staged.procs[pi].IsTerminal()) {
+      const ProcessId par = staged.procs[pi].parent_proc;
+      if (par.IsValid() && par.Index() < staged.procs.size()) {
+        staged.procs[par.Index()].AddChildProc(ProcessId(static_cast<uint32_t>(pi)));
+      }
     }
   }
 
@@ -469,18 +566,27 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
     staged.time_wheel.emplace(ts, std::move(slot));
   }
 
-  // 6. V2 sections: HVL heap, extended threads/queues, UPF, DPI, and VPI metadata.
+  // 6. V2/V3 sections: HVL heap, extended threads/queues, Preponed state, UPF, DPI, and VPI.
   std::vector<uint8_t> upf_blob;
   std::vector<uint8_t> dpi_blob;
   std::vector<uint8_t> vpi_blob;
+  staged.preponed_captured = preponed_cap_flag;
   if (f.meta.version >= 2u) {
     SVPP_RETURN_IF_ERROR(
         ckpt_detail::ReadHvlHeapSection(r, staged.hvl_heap, nprocs, design_.classes.size()));
     SVPP_RETURN_IF_ERROR(Impl::ReadExtendedCheckpointSectionStaged(&r, &stbl, design_, staged));
+    if (f.meta.version >= 3u && preponed_cap_flag) {
+      staged.preponed_state = state_;
+      SVPP_RETURN_IF_ERROR(ckpt_detail::ReadStateBufferSection(r, design_, staged.preponed_state));
+    }
     if (!r.Bytes(upf_blob) || !r.Bytes(dpi_blob) || !r.Bytes(vpi_blob)) {
       return std::unexpected(
           Error::Make(ErrorCode::kIo, "truncated checkpoint UPF/DPI/VPI metadata section"));
     }
+  }
+  if (f.meta.version < 3u) {
+    Impl::ReconstructLegacyWaitKinds(staged);
+    staged.preponed_state = staged.state;
   }
 
   // Validate DPI metadata before committing kernel state (refuses untrusted library paths cleanly).
@@ -569,26 +675,33 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   }
   impl_->ResetClockingRuntimeOnRestore();
 
-  // Commit scalar kernel state cleanly.
+  // Commit scalar kernel state cleanly (overwriting any pre-load $stop or termination flags).
   now_ = saved_now;
   impl_->current_delta = saved_cur_delta;
   impl_->delta_count = saved_delta_count;
   impl_->prng_state = saved_prng;
   impl_->initialized = init_flag;
-  impl_->finalized = fin_flag;
-  impl_->finished = done_flag;
+  impl_->final_blocks_ran = final_blocks_flag;
+  impl_->running_final_blocks = false;
+  impl_->final_stop_requested = false;
+  impl_->term_state = saved_term_state;
+  impl_->current_region = Impl::SimRegion::kPreponed;
   impl_->time_slot_settled = settled_flag;
-  impl_->preponed_captured = true;
+  impl_->preponed_captured = staged.preponed_captured;
   impl_->pre_timestep_ran_at_now = false;
-  impl_->stop_requested = stop_flag;
   impl_->next_fork_group_id = next_fg;
   impl_->next_local_str_id = next_ls;
   impl_->assertions_passed = ap;
   impl_->assertions_failed = af;
   impl_->assertions_vacuous = av;
   impl_->assertions_covered = ac;
-  impl_->preponed_state = state_;
+  if (staged.preponed_captured) {
+    impl_->preponed_state = std::move(staged.preponed_state);
+  } else {
+    impl_->preponed_state = StateBuffer{};
+  }
   impl_->stdout_buf.clear();
+  impl_->runtime_error.reset();
   impl_->pending_stop.reset();
   impl_->skip_line_bp_once.reset();
   impl_->debugger.ResetTimeHitState();

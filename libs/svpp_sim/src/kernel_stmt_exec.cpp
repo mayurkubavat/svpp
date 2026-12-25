@@ -54,12 +54,10 @@ void Kernel::Impl::ExecFinishOrStop(const ir::SimDesign& design, const StateBuff
           .detail = fmt::format("$stop at t={}", now),
       };
     } else {
-      stopped_by_sv_stop = true;
-      stop_requested = true;
+      RequestSvStop();
     }
   } else {
-    stopped_by_sv_stop = false;
-    stop_requested = true;
+    RequestSystemFinish();
   }
 }
 
@@ -281,13 +279,14 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                 ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.body.get()});
           }
           if (ticks == 0u) {
+            BlockProcess(pid, ProcWaitKind::kInactiveZero);
             if (procs[pid.Index()].is_reactive) {
               re_inactive_queue.push_back(pid);
             } else {
               inactive_queue.push_back(pid);
             }
           } else {
-            procs[pid.Index()].waiting_delay = true;
+            BlockProcess(pid, ProcWaitKind::kDelay);
             const uint64_t wake_t = (ticks > std::numeric_limits<uint64_t>::max() - now)
                                         ? std::numeric_limits<uint64_t>::max()
                                         : (now + ticks);
@@ -299,7 +298,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             procs[pid.Index()].frames.push_back(
                 ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.body.get()});
           }
-          procs[pid.Index()].waiting_event = true;
+          BlockProcess(pid, ProcWaitKind::kEvent);
           procs[pid.Index()].pending_ambiguous_edge = false;
           procs[pid.Index()].pending_definite_edge = false;
           if (node.sequence_monitor.has_value()) {
@@ -368,6 +367,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             if (std::ranges::find(cond_waiters, pid) == cond_waiters.end()) {
               cond_waiters.push_back(pid);
             }
+            BlockProcess(pid, ProcWaitKind::kCondWait);
             suspended = true;
           }
         } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
@@ -420,22 +420,23 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               tf.kind = ExecFrame::Kind::kTaskCall;
               tf.subprogram_id = node.subprogram_id;
               tf.index = 0;
-              tf.out_lvals = &node.arg_lvals;
-              tf.ref_bindings =
+              TaskCallPayload& tp = tf.EnsurePayload();
+              tp.out_lvals = &node.arg_lvals;
+              tp.ref_bindings =
                   BuildRefBindings(sub, node.arg_lvals, nullptr, procs[pid.Index()].frames.size(),
                                    design, state, now);
-              tf.saved_locals = std::move(procs[pid.Index()].locals);
-              tf.saved_shared_local_cells = std::move(procs[pid.Index()].shared_local_cells);
-              tf.saved_this = procs[pid.Index()].current_this;
+              tp.saved_locals = std::move(procs[pid.Index()].locals);
+              tp.saved_shared_local_cells = std::move(procs[pid.Index()].shared_local_cells);
+              tp.saved_this = procs[pid.Index()].current_this;
               procs[pid.Index()].locals = std::move(callee_locals);
               procs[pid.Index()].shared_local_cells.clear();
-              procs[pid.Index()].frames.push_back(std::move(tf));
+              procs[pid.Index()].PushTaskCallFrame(std::move(tf));
             }
           }
         } else if constexpr (std::is_same_v<T, ir::ReturnIrStmt>) {
           while (!procs[pid.Index()].frames.empty() &&
                  procs[pid.Index()].frames.back().kind != ExecFrame::Kind::kTaskCall) {
-            procs[pid.Index()].frames.pop_back();
+            procs[pid.Index()].PopFrame();
           }
           if (!procs[pid.Index()].frames.empty() &&
               procs[pid.Index()].frames.back().kind == ExecFrame::Kind::kTaskCall) {
@@ -459,7 +460,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
         } else if constexpr (std::is_same_v<T, ir::BreakIrStmt>) {
           while (!procs[pid.Index()].frames.empty()) {
             const auto k = procs[pid.Index()].frames.back().kind;
-            procs[pid.Index()].frames.pop_back();
+            procs[pid.Index()].PopFrame();
             if (k == ExecFrame::Kind::kFor || k == ExecFrame::Kind::kWhile ||
                 k == ExecFrame::Kind::kRepeat || k == ExecFrame::Kind::kForever) {
               break;
@@ -472,7 +473,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                 k == ExecFrame::Kind::kRepeat || k == ExecFrame::Kind::kForever) {
               break;
             }
-            procs[pid.Index()].frames.pop_back();
+            procs[pid.Index()].PopFrame();
           }
         } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
           if (node.kind == ir::DisplayKind::kStrobe) {
@@ -491,7 +492,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               ++error_count;
             } else if (node.kind == ir::DisplayKind::kFatal) {
               ++fatal_count;
-              stop_requested = true;
+              RequestSystemFinish();
             }
           }
         } else if constexpr (std::is_same_v<T, ir::ReadMemIrStmt>) {
@@ -506,29 +507,30 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
         } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
           ExecImmediateOrDeferredAssert(design, state, pid, cur_stmt, node, now);
         } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
-          std::optional<uint32_t> origin_sub = procs[pid.Index()].origin_subprogram_id;
-          for (const auto& fr : std::views::reverse(procs[pid.Index()].frames)) {
-            if (fr.kind == ExecFrame::Kind::kTaskCall) {
-              origin_sub = fr.subprogram_id;
-              break;
-            }
+          const ProcRuntime& cur_pr = procs[pid.Index()];
+          std::optional<uint32_t> origin_sub = cur_pr.origin_subprogram_id;
+          if (cur_pr.active_task_frame_idx >= 0) {
+            origin_sub =
+                cur_pr.frames[static_cast<size_t>(cur_pr.active_task_frame_idx)].subprogram_id;
           }
-          const ObjectId parent_this = procs[pid.Index()].current_this;
-          const bool parent_reactive = procs[pid.Index()].is_reactive;
-          const ScopeId parent_prog = procs[pid.Index()].program_scope;
+          const ObjectId parent_this = cur_pr.current_this;
+          const bool parent_reactive = cur_pr.is_reactive;
+          const ScopeId parent_prog = cur_pr.program_scope;
           SpawnForkChildren(node, pid, procs[pid.Index()].locals,
                             procs[pid.Index()].shared_local_cells, origin_sub, parent_this,
                             parent_reactive, parent_prog, suspended);
         } else if constexpr (std::is_same_v<T, ir::WaitForkIrStmt>) {
           bool any_running = false;
-          for (const ProcRuntime& c : procs) {
-            if (c.parent_proc == pid && !c.finished) {
-              any_running = true;
-              break;
+          if (const auto& cp = procs[pid.Index()].child_procs; cp != nullptr) {
+            for (ProcessId cid : *cp) {
+              if (cid.IsValid() && cid.Index() < procs.size() && !procs[cid.Index()].IsTerminal()) {
+                any_running = true;
+                break;
+              }
             }
           }
           if (any_running) {
-            procs[pid.Index()].waiting_fork = true;
+            BlockProcess(pid, ProcWaitKind::kFork);
             procs[pid.Index()].waiting_fork_group = 0u;
             procs[pid.Index()].wait_any_mode = false;
             suspended = true;
@@ -548,7 +550,6 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             runtime_error =
                 Error::Make(ErrorCode::kRuntime,
                             "$cast failed: incompatible runtime type or enum value", cur_stmt->loc);
-            stop_requested = true;
             st = std::unexpected(*runtime_error);
           }
         } else if constexpr (std::is_same_v<T, ir::FileIoIrStmt>) {
@@ -582,7 +583,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               const uint64_t target_t = (ticks > std::numeric_limits<uint64_t>::max() - now)
                                             ? std::numeric_limits<uint64_t>::max()
                                             : (now + ticks);
-              time_wheel[target_t].delayed_event_triggers.emplace_back(
+              time_wheel[target_t].EnsureExtras().delayed_event_triggers.emplace_back(
                   h, procs[pid.Index()].is_reactive);
             } else if (procs[pid.Index()].is_reactive) {
               re_nba_event_triggers.push_back(h);
@@ -608,7 +609,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
           }
           if (auto* ev = hvl_heap.GetEvent(h); ev != nullptr) {
             ev->waiters.push_back(pid);
-            procs[pid.Index()].waiting_event = true;
+            BlockProcess(pid, ProcWaitKind::kEvent);
             procs[pid.Index()].pending_ambiguous_edge = false;
             procs[pid.Index()].pending_definite_edge = false;
             suspended = true;

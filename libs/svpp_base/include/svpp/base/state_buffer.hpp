@@ -379,6 +379,17 @@ class StateBuffer {
     return prev_v != masked_v || prev_x != 0u;
   }
 
+  /// @brief Copies only packed signal value and force planes from @p src, reusing existing
+  ///        vector capacity and skipping unpacked array planes and immutable signal metadata
+  ///        whenever the signal layouts already match.
+  /// @param src Source `StateBuffer` whose packed signal planes are copied.
+  void CopySignalPlanesFrom(const StateBuffer& src);
+
+  /// @brief Copies packed signal and unpacked array value/force planes from @p src, reusing
+  ///        existing vector capacity whenever layouts already match.
+  /// @param src Source `StateBuffer` whose signal and array planes are copied.
+  void CopyAllPlanesFrom(const StateBuffer& src);
+
   /// @brief Member-wise equality comparison across all planar arenas and layouts.
   /// @param rhs Other `StateBuffer` to compare against.
   /// @return True iff both buffers have identical layouts and planar state.

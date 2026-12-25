@@ -15,6 +15,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -201,6 +202,8 @@ struct ClassParamEnv {
   std::unordered_map<std::string, double> real_params;
   std::unordered_map<std::string, std::string> str_params;
   std::unordered_map<std::string, ClassConstArrayParam> array_params;
+  std::unordered_map<std::string, std::shared_ptr<const sv::sema::AggregateConstValue>>
+      aggregate_params;
   std::unordered_map<std::string, lang::ResolvedType> typedefs;
 };
 
@@ -216,6 +219,7 @@ struct CollectedClass {
   const lang::ClassDecl* decl = nullptr;
   const lang::ElaboratedInstance* owner_inst = nullptr;
   std::string pkg_name;
+  std::string qualified_name;  ///< Non-empty for nested classes (`Outer::Nested`).
 };
 
 /// Active array-reduction iterator context inside a CRV constraint expression.
@@ -268,29 +272,78 @@ struct SynthesizedCtor {
   std::string pkg_name;
 };
 
-/// RAII guard pushing and restoring `Lowerer::active_gen_ctx_` while lowering generate items.
-struct ScopedGenCtx {
-  const lang::GenerateContext*& slot;
-  const lang::GenerateContext* prev;
-  ScopedGenCtx(const lang::GenerateContext*& s, const lang::GenerateContext* next) noexcept
-      : slot(s), prev(s) {
-    slot = next;
+/// Generic non-copyable, non-movable RAII guard that saves a slot and restores it on exit.
+template <typename T>
+class ScopedValue {
+ public:
+  /// Saves `slot` by move, assigns `next`, and restores the previous value on destruction.
+  ScopedValue(T& slot, T next) noexcept(std::is_nothrow_move_constructible_v<T> &&
+                                        std::is_nothrow_move_assignable_v<T>)
+      : slot_(slot), prev_(std::move(slot)) {
+    slot_ = std::move(next);
   }
-  ~ScopedGenCtx() noexcept { slot = prev; }
-  ScopedGenCtx(const ScopedGenCtx&) = delete;
-  ScopedGenCtx& operator=(const ScopedGenCtx&) = delete;
+  /// Saves a copy of `slot` without modifying it, restoring the snapshot on destruction.
+  explicit ScopedValue(T& slot) noexcept(std::is_nothrow_copy_constructible_v<T>)
+      : slot_(slot), prev_(slot) {}
+  ~ScopedValue() noexcept(std::is_nothrow_move_assignable_v<T>) { slot_ = std::move(prev_); }
+  ScopedValue(const ScopedValue&) = delete;
+  ScopedValue& operator=(const ScopedValue&) = delete;
+  ScopedValue(ScopedValue&&) = delete;
+  ScopedValue& operator=(ScopedValue&&) = delete;
+
+ private:
+  T& slot_;
+  T prev_;
 };
 
+/// RAII guard pushing and restoring `Lowerer::active_gen_ctx_` while lowering generate items.
+using ScopedGenCtx = ScopedValue<const lang::GenerateContext*>;
+
 /// RAII guard pushing and restoring `Lowerer::current_pkg_ctx_`.
-struct ScopedPkgCtx {
-  std::string& slot;
-  std::string prev;
-  ScopedPkgCtx(std::string& s, std::string next) : slot(s), prev(std::move(s)) {
-    slot = std::move(next);
+using ScopedPkgCtx = ScopedValue<std::string>;
+
+/// RAII guard pushing and restoring `Lowerer::current_class_`.
+using ScopedClassCtx = ScopedValue<ClassId>;
+
+/// RAII guard saving/restoring `block_typedefs_` and merging or resetting
+/// `active_local_imports_` across lexical blocks, subprograms, and pure-function inlining.
+class ScopedScopeState {
+ public:
+  ScopedScopeState(const std::vector<lang::ImportDecl>*& imp_slot,
+                   const lang::CompactVector<lang::ImportDecl>& add_imports,
+                   std::unordered_map<std::string, lang::ResolvedType>& td_slot,
+                   bool reset_outer = false)
+      : imp_slot_(imp_slot),
+        prev_imp_(imp_slot),
+        td_slot_(td_slot),
+        prev_tds_(reset_outer ? std::move(td_slot) : td_slot) {
+    if (reset_outer) {
+      td_slot_.clear();
+      owned_imps_.assign(add_imports.begin(), add_imports.end());
+      imp_slot_ = owned_imps_.empty() ? nullptr : &owned_imps_;
+    } else if (!add_imports.empty()) {
+      if (prev_imp_ != nullptr) {
+        owned_imps_ = *prev_imp_;
+      }
+      owned_imps_.insert(owned_imps_.end(), add_imports.begin(), add_imports.end());
+      imp_slot_ = &owned_imps_;
+    }
   }
-  ~ScopedPkgCtx() { slot = std::move(prev); }
-  ScopedPkgCtx(const ScopedPkgCtx&) = delete;
-  ScopedPkgCtx& operator=(const ScopedPkgCtx&) = delete;
+  ~ScopedScopeState() {
+    imp_slot_ = prev_imp_;
+    td_slot_ = std::move(prev_tds_);
+  }
+  ScopedScopeState(const ScopedScopeState&) = delete;
+  ScopedScopeState& operator=(const ScopedScopeState&) = delete;
+  ScopedScopeState(ScopedScopeState&&) = delete;
+  ScopedScopeState& operator=(ScopedScopeState&&) = delete;
+
+ private:
+  const std::vector<lang::ImportDecl>*& imp_slot_;
+  const std::vector<lang::ImportDecl>* prev_imp_;
+  std::vector<lang::ImportDecl> owned_imps_;
+  std::unordered_map<std::string, lang::ResolvedType>& td_slot_;
+  std::unordered_map<std::string, lang::ResolvedType> prev_tds_;
 };
 
 }  // namespace svpp::frontend::detail
