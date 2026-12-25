@@ -395,7 +395,39 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
           });
         } else {
           const uint32_t ah = pobj->fields[i].AsHandle();
-          if (const auto* da = hvl_heap.GetDynArray(ah); da != nullptr) {
+          const bool multi_fixed = fm.unpacked_dims.size() >= 2u &&
+                                   std::ranges::all_of(fm.unpacked_dims, [](const auto& d) {
+                                     return d.kind == ir::HvlKind::kDynArray && d.fixed_size > 0u;
+                                   });
+          if (multi_fixed) {
+            auto walk_objs = [&](auto& self_w, uint32_t cur_h, size_t dim_idx,
+                                 size_t base_idx) -> void {
+              const auto* da = hvl_heap.GetDynArray(cur_h);
+              if (da == nullptr || dim_idx >= fm.unpacked_dims.size()) {
+                return;
+              }
+              const size_t dim_sz = fm.unpacked_dims[dim_idx].fixed_size;
+              const size_t limit = std::min<size_t>(da->elems.size(), dim_sz);
+              if (dim_idx + 1u == fm.unpacked_dims.size()) {
+                for (size_t k = 0u; k < limit; ++k) {
+                  const uint32_t sub_raw = da->elems[k].AsHandle();
+                  if (sub_raw != 0u) {
+                    children.push_back(ChildHandle{
+                        .sub_oid = ObjectId(sub_raw),
+                        .sub_prefix =
+                            fmt::format("{}__elem_{}", field_prefix, base_idx * dim_sz + k),
+                        .active_rand = handle_active_rand,
+                    });
+                  }
+                }
+              } else {
+                for (size_t k = 0u; k < limit; ++k) {
+                  self_w(self_w, da->elems[k].AsHandle(), dim_idx + 1u, base_idx * dim_sz + k);
+                }
+              }
+            };
+            walk_objs(walk_objs, ah, 0u, 0u);
+          } else if (const auto* da = hvl_heap.GetDynArray(ah); da != nullptr) {
             for (size_t idx = 0; idx < da->elems.size(); ++idx) {
               const uint32_t sub_raw = da->elems[idx].AsHandle();
               if (sub_raw == 0u) {

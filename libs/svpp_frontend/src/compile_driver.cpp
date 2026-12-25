@@ -244,7 +244,7 @@ CompileResult RunCompilePipeline(
   }
   // ElaboratedDesign retains $unit classes and subprograms but omits variable declarations.
   // Borrow the parsed items for lowering while the compilation unit is still alive.
-  detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics, options.relax_svbind);
+  detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics);
   auto design = lowerer.Run(cu->unit_items, prepared.tokens, net_types, &prepared.directives);
   if (!design.has_value() || res.diagnostics.HasErrors()) {
     if (!res.diagnostics.HasErrors() && !design.has_value()) {

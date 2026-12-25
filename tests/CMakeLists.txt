@@ -941,7 +941,7 @@ endif()
 svpp_apply_test_cxx(svpp_sim_crv_perf_test)
 gtest_discover_tests(svpp_sim_crv_perf_test)
 
-# Unified diagnostic waivability, Option A E3023, Layer 2 TOML waivers & Layer 3 inline pragmas
+# Unified diagnostic waivability, W3023 strict-IEEE warning, Layer 2 TOML & Layer 3 inline pragmas
 add_executable(svpp_diag_waiver_test svpp_diag_waiver_test.cpp)
 target_link_libraries(svpp_diag_waiver_test PRIVATE
   svpp::base svpp::frontend svpp::sim yyjson::yyjson GTest::gtest_main)
@@ -951,3 +951,17 @@ target_compile_definitions(svpp_diag_waiver_test PRIVATE
 add_dependencies(svpp_diag_waiver_test svpp)
 svpp_apply_test_cxx(svpp_diag_waiver_test)
 gtest_discover_tests(svpp_diag_waiver_test)
+
+# Final 4 UVM/CRV edge cases end-to-end regression suite
+add_executable(svpp_final4_edge_cases_test svpp_final4_edge_cases_test.cpp)
+target_link_libraries(svpp_final4_edge_cases_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+if(SVPP_HAS_CRAVE)
+  target_link_libraries(svpp_final4_edge_cases_test PRIVATE svpp::crave)
+  target_compile_definitions(svpp_final4_edge_cases_test PRIVATE SVPP_HAS_CRAVE=1)
+  if(SVPP_CRAVE_RPATH_DIRS)
+    set_target_properties(svpp_final4_edge_cases_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
+  endif()
+endif()
+svpp_apply_test_cxx(svpp_final4_edge_cases_test)
+gtest_discover_tests(svpp_final4_edge_cases_test)

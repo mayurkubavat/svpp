@@ -303,6 +303,12 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = ir::ConstExpr{.value = *ev}, .loc = expr.loc});
             }
+            if (node.scope_chain.empty()) {
+              if (auto mod_ca = LookupModuleScopeConstArrayParam(*sidx, node.name);
+                  mod_ca.has_value()) {
+                return LowerClassConstArrayToCollection(*mod_ca, expr.loc);
+              }
+            }
           }
           // Package-scoped or imported parameter/enum lookup (e.g. `ibex_pkg::IbexMuBiOff`,
           // `UVM_LOW`).

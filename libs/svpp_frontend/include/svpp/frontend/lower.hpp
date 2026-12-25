@@ -95,8 +95,6 @@ struct CompileOptions {
   size_t max_expanded_bytes = lang::PreprocessOptions{}.max_expanded_bytes;
   bool vcs_compat_ops = false;    ///< Enable compatibility relaxation for legacy syntax idioms.
   bool allow_no_modules = false;  ///< Permit compilation of package-only inputs without top module.
-  bool relax_svbind =
-      false;  ///< Allow unmatched `.*` ports on `bind` instances to remain unconnected.
   IpKeyResolver ip_key_resolver;  ///< Optional IEEE 1735-2014 key-store callback.
   /// Optional persistent `sv::sema` partitioned elaboration cache reused across builds.
   lang::PartitionedElabCache* partition_cache = nullptr;

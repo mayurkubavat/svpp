@@ -59,11 +59,6 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
     in.emit_kdb = true;
     return true;
   }
-  if (arg == "-relax_svbind" || arg == "--relax_svbind" || arg == "--relax-svbind") {
-    in.comp_opts.relax_svbind = true;
-    in.comp_opts.diag_filter.AddDemoteToWarning("bind-unmatched-wildcard");
-    return true;
-  }
   if (arg == "-full64" || arg == "-64bit" || arg == "-lca" || arg == "-linedebug" ||
       arg == "-debug_all" || arg.starts_with("-debug_access+") || arg.starts_with("-access+") ||
       arg == "--timing" || arg == "-licqueue" || arg == "-licwait" || arg == "-uvmnoautocompile" ||
@@ -482,9 +477,6 @@ svpp::Status ApplyFilelistResultToInputs(const sv::query::FilelistResult& fl_res
   }
   if (fl_res.compat_ops) {
     out.comp_opts.vcs_compat_ops = true;
-  }
-  if (fl_res.relax_svbind) {
-    out.comp_opts.relax_svbind = true;
   }
   if (fl_res.log_file.has_value()) {
     out.log_path = std::filesystem::path(*fl_res.log_file);

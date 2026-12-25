@@ -1,7 +1,8 @@
 // =============================================================================
 // svpp_remaining7_patterns_test.cpp — End-to-End Compile + Simulate Regressions
 // covering all 7 Track B frontend/CLI patterns:
-//   1. `bind` unmatched `.*` ports (`-relax_svbind`) + strict default & regular inst check.
+//   1. `bind` unmatched `.*` ports default warning `W3023` (`kStrictIeeeWarning`),
+//      strict promotion, waiver, regular-inst check, and removal of `-relax_svbind`.
 //   2. Nested class access to enclosing class enums, localparams, typedefs,
 //      static fields, and local/protected static methods.
 //   3. Collision-aware per-package class registration & lookup (`pkg_a::shared_item`
@@ -41,11 +42,9 @@ std::string CollectDiagMessages(const frontend::CompileResult& compiled) {
   return errs;
 }
 
-std::string RunSv(std::string_view sv, const char* filename, bool enable_crv = false,
-                  bool relax_svbind = false) {
+std::string RunSv(std::string_view sv, const char* filename, bool enable_crv = false) {
   frontend::CompileOptions copts;
   copts.features.enable_crv = enable_crv;
-  copts.relax_svbind = relax_svbind;
   auto compiled = frontend::CompileStringWithDiagnostics(filename, std::string(sv), copts);
   if (compiled.diagnostics.HasErrors()) {
     ADD_FAILURE() << "Compile failed for " << filename << ":\n" << CollectDiagMessages(compiled);
@@ -72,10 +71,10 @@ std::string RunSv(std::string_view sv, const char* filename, bool enable_crv = f
 }
 
 // =============================================================================
-// Item 1: `bind` unmatched `.*` ports (`-relax_svbind`)
+// Item 1: `bind` unmatched `.*` ports default warning `W3023` (`kStrictIeeeWarning`)
 // =============================================================================
 
-TEST(Remaining7PatternsTest, Item1BindUnmatchedWildcardPortsRelaxAndStrict) {
+TEST(Remaining7PatternsTest, Item1BindUnmatchedWildcardPortsDefaultWarningAndStrict) {
   constexpr std::string_view kBindSv = R"(
 interface mon_if(
   input logic       clk,
@@ -105,43 +104,27 @@ module top;
 endmodule
 )";
 
-  // 1a. Default strict mode MUST fail with E3023 and an actionable `-relax_svbind` note.
+  // 1a. Default mode compiles and simulates cleanly while emitting warning[W3023];
+  //     unmatched input stays default X.
   {
-    frontend::CompileOptions strict_opts;
-    auto compiled = frontend::CompileStringWithDiagnostics("item1_strict.sv", std::string(kBindSv),
-                                                           strict_opts);
-    EXPECT_TRUE(compiled.diagnostics.HasErrors());
-    ASSERT_EQ(compiled.diagnostics.ErrorCount(), 1u);
-    EXPECT_EQ(compiled.diagnostics.Diagnostics()[0].code,
-              DiagnosticCode::kElabBindUnmatchedWildcard);
-    const std::string msgs = CollectDiagMessages(compiled);
-    EXPECT_NE(msgs.find("relax_svbind"), std::string::npos) << msgs;
-  }
-
-  // 1b. With `relax_svbind = true` (Option A), compiles and simulates cleanly while emitting an
-  // E3023 warning (`demoted_from_error == true`); unmatched input stays default X.
-  {
-    frontend::CompileOptions relax_opts;
-    relax_opts.relax_svbind = true;
-    auto compiled =
-        frontend::CompileStringWithDiagnostics("item1_relax.sv", std::string(kBindSv), relax_opts);
+    frontend::CompileOptions default_opts;
+    auto compiled = frontend::CompileStringWithDiagnostics("item1_default.sv", std::string(kBindSv),
+                                                           default_opts);
     EXPECT_TRUE(compiled.Ok()) << CollectDiagMessages(compiled);
     EXPECT_EQ(compiled.diagnostics.ErrorCount(), 0u);
     ASSERT_EQ(compiled.diagnostics.WarningCount(), 1u);
     EXPECT_EQ(compiled.diagnostics.Diagnostics()[0].code,
               DiagnosticCode::kElabBindUnmatchedWildcard);
-    EXPECT_TRUE(compiled.diagnostics.Diagnostics()[0].demoted_from_error);
+    EXPECT_FALSE(compiled.diagnostics.Diagnostics()[0].demoted_from_error);
 
-    const std::string out = RunSv(kBindSv, "item1_relax_run.sv", false, /*relax_svbind=*/true);
+    const std::string out = RunSv(kBindSv, "item1_default_run.sv", false);
     EXPECT_NE(out.find("MON clk=1 data=a5 missing=1"), std::string::npos) << out;
   }
 
-  // 1b-2. `-relax_svbind` + `-Wno-bind-unmatched-wildcard` yields 0 warnings, `-Werror` promotes
-  // back to error, and `--strict-ieee` rejects demotion.
+  // 1b. `-Wno-bind-unmatched-wildcard` yields 0 warnings, `-Werror` / `-Werror=ports` promotes to
+  //     error, and `--strict-ieee` promotes to a non-waivable error (even with `-Wno-all`).
   {
     frontend::CompileOptions quiet_opts;
-    quiet_opts.relax_svbind = true;
-    quiet_opts.diag_filter.AddDemoteToWarning("bind-unmatched-wildcard");
     quiet_opts.diag_filter.AddSuppress("bind-unmatched-wildcard");
     auto quiet_res =
         frontend::CompileStringWithDiagnostics("item1_quiet.sv", std::string(kBindSv), quiet_opts);
@@ -149,28 +132,27 @@ endmodule
     EXPECT_EQ(quiet_res.diagnostics.WarningCount(), 0u);
 
     frontend::CompileOptions werror_opts;
-    werror_opts.relax_svbind = true;
-    werror_opts.diag_filter.AddDemoteToWarning("bind-unmatched-wildcard");
     werror_opts.diag_filter.warnings_as_errors = true;
     werror_opts.diag_filter.AddPromoteToError("all");
     auto werror_res = frontend::CompileStringWithDiagnostics("item1_werror.sv",
                                                              std::string(kBindSv), werror_opts);
     EXPECT_TRUE(werror_res.diagnostics.HasErrors());
+    ASSERT_EQ(werror_res.diagnostics.ErrorCount(), 1u);
     EXPECT_EQ(werror_res.diagnostics.Diagnostics()[0].code,
               DiagnosticCode::kElabBindUnmatchedWildcard);
 
     frontend::CompileOptions strict_ieee_opts;
-    strict_ieee_opts.relax_svbind = true;
-    strict_ieee_opts.diag_filter.AddDemoteToWarning("bind-unmatched-wildcard");
     strict_ieee_opts.diag_filter.SetStrictIeee(true);
+    strict_ieee_opts.diag_filter.AddSuppress("all");
     auto strict_res = frontend::CompileStringWithDiagnostics(
         "item1_strict_ieee.sv", std::string(kBindSv), strict_ieee_opts);
     EXPECT_TRUE(strict_res.diagnostics.HasErrors());
+    ASSERT_EQ(strict_res.diagnostics.ErrorCount(), 1u);
     EXPECT_EQ(strict_res.diagnostics.Diagnostics()[0].code,
               DiagnosticCode::kElabBindUnmatchedWildcard);
   }
 
-  // 1c. Regular module instantiation `.*` MUST STILL fail even with `relax_svbind = true`!
+  // 1c. Regular module instantiation `.*` MUST STILL fail as a hard error!
   constexpr std::string_view kRegInstSv = R"(
 module child_m(input logic clk, input logic missing_port);
 endmodule
@@ -180,41 +162,36 @@ module top;
 endmodule
 )";
   {
-    frontend::CompileOptions relax_opts;
-    relax_opts.relax_svbind = true;
+    frontend::CompileOptions opts;
     auto compiled = frontend::CompileStringWithDiagnostics("item1_reg_strict.sv",
-                                                           std::string(kRegInstSv), relax_opts);
+                                                           std::string(kRegInstSv), opts);
     EXPECT_TRUE(compiled.diagnostics.HasErrors());
   }
 
-  // 1d. CLI `-relax_svbind` smoke test.
+  // 1d. CLI smoke test: default succeeds, `-Werror`/`--strict-ieee` fail, and removed
+  //     `-relax_svbind` / `--relax-svbind` are rejected as unknown options (exit 3).
 #ifdef SVPP_CLI_BIN_PATH
   {
     const auto tmp_dir = std::filesystem::temp_directory_path() / "svpp_remaining7_item1_cli_smoke";
     std::filesystem::create_directories(tmp_dir);
-    const auto sv_path = tmp_dir / "bind_relax_cli.sv";
+    const auto sv_path = tmp_dir / "bind_w3023_cli.sv";
     {
       std::ofstream ofs(sv_path);
       ofs << kBindSv;
     }
-    const std::string strict_cmd =
+    const std::string default_cmd =
         std::string("\"") + SVPP_CLI_BIN_PATH + "\" \"" + sv_path.string() + "\" >/dev/null 2>&1";
+    EXPECT_EQ(std::system(default_cmd.c_str()), 0);
+    const std::string werror_cmd = std::string("\"") + SVPP_CLI_BIN_PATH +
+                                   "\" -Werror=bind-unmatched-wildcard \"" + sv_path.string() +
+                                   "\" >/dev/null 2>&1";
+    EXPECT_NE(std::system(werror_cmd.c_str()), 0);
+    const std::string strict_cmd = std::string("\"") + SVPP_CLI_BIN_PATH + "\" --strict-ieee \"" +
+                                   sv_path.string() + "\" >/dev/null 2>&1";
     EXPECT_NE(std::system(strict_cmd.c_str()), 0);
-    const std::string relax_cmd = std::string("\"") + SVPP_CLI_BIN_PATH + "\" -relax_svbind \"" +
-                                  sv_path.string() + "\" >/dev/null 2>&1";
-    EXPECT_EQ(std::system(relax_cmd.c_str()), 0);
-    const std::string relax_long_cmd = std::string("\"") + SVPP_CLI_BIN_PATH +
-                                       "\" --relax-svbind \"" + sv_path.string() +
-                                       "\" >/dev/null 2>&1";
-    EXPECT_EQ(std::system(relax_long_cmd.c_str()), 0);
-    const auto fl_path = tmp_dir / "bind_relax.f";
-    {
-      std::ofstream ofs(fl_path);
-      ofs << "-relax_svbind\n" << sv_path.string() << "\n";
-    }
-    const std::string fl_cmd = std::string("\"") + SVPP_CLI_BIN_PATH + "\" -f \"" +
-                               fl_path.string() + "\" >/dev/null 2>&1";
-    EXPECT_EQ(std::system(fl_cmd.c_str()), 0);
+    const std::string removed_cmd = std::string("\"") + SVPP_CLI_BIN_PATH + "\" -relax_svbind \"" +
+                                    sv_path.string() + "\" >/dev/null 2>&1";
+    EXPECT_NE(std::system(removed_cmd.c_str()), 0);
     std::error_code ec;
     std::filesystem::remove_all(tmp_dir, ec);
   }
@@ -768,8 +745,8 @@ endmodule
   const std::string out = RunSv(kSv, "item7_chained_pure_fn.sv", /*enable_crv=*/true);
   EXPECT_NE(out.find("CHAIN ok=1 row=24 col=35 locals=999,888"), std::string::npos) << out;
 
-  // Guard check 1: multi-dimensional packed array element LHS (`arr[1] = 4'hB`) in a pure CRV
-  // helper MUST NOT silently perform a 1-bit update (returning wrong 8'h02 instead of 8'hB0).
+  // Check 1: multi-dimensional packed array element LHS (`arr[1] = 4'hB`) in a pure CRV
+  // helper now computes exact `MD ok=1 out=b0`!
   constexpr std::string_view kMultiDimPackedLhsSv = R"(
 package md_pkg;
   function automatic bit [7:0] md_update(bit [3:0] v);
@@ -797,21 +774,8 @@ module top;
 endmodule
 )";
   {
-    frontend::CompileOptions copts;
-    copts.features.enable_crv = true;
-    auto compiled = frontend::CompileStringWithDiagnostics(
-        "item7_md_packed_lhs.sv", std::string(kMultiDimPackedLhsSv), copts);
-    if (!compiled.diagnostics.HasErrors() && compiled.design.has_value()) {
-      // Must NOT silently lower to a 1-bit update (out=2) or drop the write (out=0).
-      sim::Kernel kernel(*compiled.design);
-#ifdef SVPP_HAS_CRAVE
-      auto solver = crave_adapter::CreateCraveSolver();
-      kernel.SetConstraintSolver(solver.get());
-#endif
-      auto res = kernel.Run();
-      ASSERT_TRUE(res.has_value());
-      EXPECT_NE(res->stdout_text.find("MD ok=1 out=b0"), std::string::npos) << res->stdout_text;
-    }
+    const std::string md_out = RunSv(kMultiDimPackedLhsSv, "item7_md_packed_lhs.sv", true);
+    EXPECT_NE(md_out.find("MD ok=1 out=b0"), std::string::npos) << md_out;
   }
 
   // Guard check 2: ascending slice `tmp[0:3] = 4'h5` on descending `bit [7:0] tmp` in a pure CRV

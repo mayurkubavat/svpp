@@ -269,8 +269,8 @@ template <typename Fn>
 class Lowerer {
  public:
   Lowerer(const lang::SourceManager& sources, const lang::ElaboratedDesign& elab,
-          DiagnosticBag* diags = nullptr, bool relax_svbind = false)
-      : sources_(sources), elab_(elab), diags_(diags), relax_svbind_(relax_svbind) {}
+          DiagnosticBag* diags = nullptr)
+      : sources_(sources), elab_(elab), diags_(diags) {}
 
   /// Executes the full 6-pass lowering pipeline and returns the immutable simulation IR.
   Result<ir::SimDesign> Run(std::span<const lang::ModuleItem> unit_items = {},
@@ -368,6 +368,13 @@ class Lowerer {
   [[nodiscard]] std::optional<ClassConstArrayParam> LookupConstArrayParamForExpr(
       const lang::Expr& rhs, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
       const std::string& pkg_ctx) const;
+  [[nodiscard]] std::optional<ClassConstArrayParam> LookupModuleScopeConstArrayParam(
+      size_t sidx, const std::string& name) const;
+  [[nodiscard]] std::optional<ClassConstArrayParam> EvalParamDeclConstArray(
+      const lang::ParamDecl& pd, std::optional<size_t> sidx, const std::string& pkg_scope) const;
+  [[nodiscard]] bool IsConstArrayIdentShadowedInLocalOrClass(const std::string& name,
+                                                             const LocalFrameBuilder* fb) const;
+  [[nodiscard]] bool IsConstArrayIdentShadowedInModule(size_t sidx, const std::string& name) const;
   [[nodiscard]] bool ParentHasWildcardPortMatch(size_t parent_sidx, const std::string& name) const;
   [[nodiscard]] Status HandleBindUnmatchedWildcard(const lang::ElaboratedInstance& celab,
                                                    std::string_view port_name, SourceLoc loc) const;
@@ -484,6 +491,12 @@ class Lowerer {
       std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc);
   std::optional<Result<ir::ConstraintExprPtr>> TryLowerConstraintObjArrayMember(
       const lang::MemberExpr& mem, const ir::SimClassDef* target_cls,
+      const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
+      std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
+      const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
+      std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc);
+  std::optional<Result<ir::ConstraintExprPtr>> TryLowerConstraintPackedStructMember(
+      const lang::Expr& expr, const ir::SimClassDef* target_cls,
       const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
       std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
       const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
@@ -1059,7 +1072,6 @@ class Lowerer {
   const lang::SourceManager& sources_;
   const lang::ElaboratedDesign& elab_;
   DiagnosticBag* diags_ = nullptr;
-  bool relax_svbind_ = false;
   mutable const lang::GenerateContext* active_gen_ctx_ = nullptr;
   ir::SimDesign design_;
   std::vector<ScopeContext> scopes_;

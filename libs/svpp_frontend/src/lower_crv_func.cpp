@@ -3,6 +3,7 @@
  * @brief Pure package/class function symbolic inlining in CRV constraints.
  */
 #include <bit>
+#include <functional>
 
 #include "lower_internal.hpp"
 
@@ -30,29 +31,51 @@ ir::ConstraintExprPtr CrvPureBuildConstArrayMux(std::span<const Logic4> celems,
 ir::ConstraintExprPtr CrvPureResolveStructMember(const lang::ResolvedType& rt,
                                                  const std::vector<std::string>& tail,
                                                  ir::ConstraintExprPtr base_val, SourceLoc loc);
-ir::ConstraintExprPtr CrvPureUpdateStructMember(const lang::ResolvedType& st,
-                                                std::string_view member,
-                                                const ir::ConstraintExprPtr& cur_val,
-                                                std::optional<lang::BinaryOp> comp,
-                                                ir::ConstraintExprPtr rhs, SourceLoc loc);
-std::pair<uint32_t, uint32_t> ResolveCrvSliceBounds(lang::SliceKind kind, uint32_t lhs_v,
-                                                    uint32_t rhs_v) noexcept;
-std::optional<std::pair<uint32_t, uint32_t>> CrvPureCheckedBitIndex(
-    std::optional<int64_t> bi) noexcept;
-std::optional<std::pair<uint32_t, uint32_t>> CrvPureCheckedSliceBounds(
-    lang::SliceKind kind, std::optional<int64_t> lv, std::optional<int64_t> rv) noexcept;
 std::optional<uint32_t> CrvPureValidateConcatLhs(
     const lang::ConcatExpr& cat,
     const std::unordered_map<std::string, lang::ResolvedType>& vtypes) noexcept;
-ir::ConstraintExprPtr CrvPureUpdateBitSlice(const lang::ResolvedType& vt, uint32_t msb,
-                                            uint32_t lsb, const ir::ConstraintExprPtr& cur_val,
-                                            std::optional<lang::BinaryOp> comp,
-                                            ir::ConstraintExprPtr rhs, SourceLoc loc);
 ir::ConstraintExprPtr CrvPureBuildCastNode(uint32_t tw, std::optional<bool> ts,
                                            ir::ConstraintExprPtr op, SourceLoc loc);
 std::optional<std::pair<uint32_t, bool>> CrvPureBuiltinCastSpec(std::string_view tname) noexcept;
 ir::ConstraintExprPtr CrvPureEvalSysFunc(std::string_view fn, ir::ConstraintExprPtr arg,
                                          SourceLoc loc);
+struct CrvPureRet {
+  ir::ConstraintExprPtr val, guard;
+  bool definite = false;
+};
+void CrvPureMergeBranch(const ir::ConstraintExprPtr& c,
+                        const std::unordered_map<std::string, ir::ConstraintExprPtr>& base,
+                        std::unordered_map<std::string, ir::ConstraintExprPtr>& te,
+                        std::unordered_map<std::string, ir::ConstraintExprPtr>& ee,
+                        std::unordered_map<std::string, ir::ConstraintExprPtr>& dst, CrvPureRet& tr,
+                        CrvPureRet& er, CrvPureRet& out_r, const std::string& fn, uint32_t rw,
+                        bool rsgn, SourceLoc loc);
+void CrvPureCombineRet(CrvPureRet& out, CrvPureRet& in, SourceLoc loc);
+struct PureLhsUpdateResult {
+  std::string root_name;
+  ir::ConstraintExprPtr new_val;
+};
+ir::ConstraintExprPtr CrvPureEvalIndexExpr(
+    const lang::Expr& base_ast, ir::ConstraintExprPtr be, ir::ConstraintExprPtr ie,
+    const std::unordered_map<std::string, lang::ResolvedType>& vtypes, SourceLoc loc);
+ir::ConstraintExprPtr CrvPureEvalSliceExpr(
+    const lang::Expr& base_ast, lang::SliceKind kind, ir::ConstraintExprPtr be,
+    ir::ConstraintExprPtr le, ir::ConstraintExprPtr re,
+    const std::unordered_map<std::string, lang::ResolvedType>& vtypes, SourceLoc loc);
+std::optional<PureLhsUpdateResult> CrvPureApplyMemberLhs(
+    const lang::MemberExpr& mem, const std::unordered_map<std::string, lang::ResolvedType>& vtypes,
+    const std::function<ir::ConstraintExprPtr(const std::string&)>& get_cur,
+    std::optional<lang::BinaryOp> comp, ir::ConstraintExprPtr rhs, SourceLoc loc);
+std::optional<PureLhsUpdateResult> CrvPureApplyIndexLhs(
+    const lang::IndexExpr& ix, const std::unordered_map<std::string, lang::ResolvedType>& vtypes,
+    const std::function<ir::ConstraintExprPtr(const lang::Expr&)>& eval_e,
+    const std::function<ir::ConstraintExprPtr(const std::string&)>& get_cur,
+    std::optional<lang::BinaryOp> comp, ir::ConstraintExprPtr rhs, SourceLoc loc);
+std::optional<PureLhsUpdateResult> CrvPureApplySliceLhs(
+    const lang::SliceExpr& sl, const std::unordered_map<std::string, lang::ResolvedType>& vtypes,
+    const std::function<ir::ConstraintExprPtr(const lang::Expr&)>& eval_e,
+    const std::function<ir::ConstraintExprPtr(const std::string&)>& get_cur,
+    std::optional<lang::BinaryOp> comp, ir::ConstraintExprPtr rhs, SourceLoc loc);
 
 namespace {
 
@@ -65,10 +88,7 @@ using CEPtr = ir::ConstraintExprPtr;
 using PureEnv = std::unordered_map<std::string, CEPtr>;
 using PureVT = std::unordered_map<std::string, lang::ResolvedType>;
 using PureLP = std::unordered_map<std::string, Logic4>;
-struct PureRet {
-  CEPtr val, guard;
-  bool definite = false;
-};
+using PureRet = CrvPureRet;
 struct ScopeVarGuard {
   PureEnv& env;
   PureVT& vtypes;
@@ -131,44 +151,6 @@ CEPtr EvalPureCaseInsideItem(const CEPtr& sel, const lang::InsideExpr& ie, EvalF
     pm = pm ? FB(ir::CBinaryOp::kLogOr, std::move(pm), std::move(rm), loc) : std::move(rm);
   }
   return pm;
-}
-
-void MergeBranch(const CEPtr& c, const PureEnv& base, PureEnv& te, PureEnv& ee, PureEnv& dst,
-                 PureRet& tr, PureRet& er, PureRet& out_r, const std::string& fn, uint32_t rw,
-                 bool rsgn, SourceLoc loc) {
-  for (const auto& [k, _] : base)
-    if (te[k] != ee[k])
-      dst[k] = FT(Cl(c), Cl(te[k]), Cl(ee[k]), loc);
-  if (!base.contains(fn) && (te.contains(fn) || ee.contains(fn))) {
-    auto z = Mk(ir::CConstExpr{Logic4::Zero(rw, rsgn)}, loc);
-    dst[fn] = FT(Cl(c), te.contains(fn) ? te[fn] : z, ee.contains(fn) ? ee[fn] : z, loc);
-  }
-  out_r.definite = tr.definite && er.definite;
-  out_r.val = (tr.val && er.val) ? FT(Cl(c), std::move(tr.val), std::move(er.val), loc)
-                                 : (tr.val ? std::move(tr.val) : std::move(er.val));
-  if (!out_r.definite && (tr.definite || tr.guard || er.definite || er.guard)) {
-    auto tg = tr.definite ? Cl(c)
-                          : (tr.guard ? FB(ir::CBinaryOp::kLogAnd, Cl(c), tr.guard, loc) : nullptr);
-    auto nc = CrvPureFoldU(ir::CUnaryOp::kLogNot, Cl(c), loc);
-    auto eg = er.definite
-                  ? std::move(nc)
-                  : (er.guard ? FB(ir::CBinaryOp::kLogAnd, std::move(nc), er.guard, loc) : nullptr);
-    out_r.guard = (tg && eg) ? FB(ir::CBinaryOp::kLogOr, std::move(tg), std::move(eg), loc)
-                             : (tg ? std::move(tg) : std::move(eg));
-  }
-}
-
-void CombineRet(PureRet& out, PureRet& in, SourceLoc loc) {
-  if (in.val)
-    out.val = out.guard ? FT(Cl(out.guard), out.val, std::move(in.val), loc) : std::move(in.val);
-  if (in.definite) {
-    out.guard = nullptr;
-    out.definite = true;
-  } else if (in.guard) {
-    out.guard = out.guard
-                    ? FB(ir::CBinaryOp::kLogOr, std::move(out.guard), std::move(in.guard), loc)
-                    : std::move(in.guard);
-  }
 }
 
 template <typename EvalFn, typename ResDtFn, typename TryBitsFn>
@@ -410,22 +392,12 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
           if (const auto cel = LookupConstraintConstArray(*bid, ps.scope_idx, nullptr, ps.pkg_name);
               !cel.empty())
             return CrvPureBuildConstArrayMux(cel, e1(*ix->index), e.loc);
-        auto be = e1(*ix->base), ie = e1(*ix->index);
-        if (!be || !ie)
-          return nullptr;
-        if (const auto bi = CI64(ie); bi && *bi >= 0)
-          return FS(std::move(be), static_cast<uint32_t>(*bi), static_cast<uint32_t>(*bi), e.loc);
-        return FS(FB(ir::CBinaryOp::kShr, std::move(be), std::move(ie), e.loc), 0u, 0u, e.loc);
+        return CrvPureEvalIndexExpr(*ix->base, e1(*ix->base), e1(*ix->index), vtypes, e.loc);
       }
       if (const auto* sl = std::get_if<lang::SliceExpr>(&e.node);
           sl && sl->base && sl->lhs && sl->rhs) {
-        auto be = e1(*sl->base);
-        const auto lv = CI64(e1(*sl->lhs)), rv = CI64(e1(*sl->rhs));
-        if (!be || !lv || !rv || *lv < 0 || *rv < 0)
-          return nullptr;
-        const auto lu = static_cast<uint32_t>(*lv), ru = static_cast<uint32_t>(*rv);
-        const auto [msb, lsb] = ResolveCrvSliceBounds(sl->kind, lu, ru);
-        return FS(std::move(be), msb, lsb, e.loc);
+        return CrvPureEvalSliceExpr(*sl->base, sl->kind, e1(*sl->base), e1(*sl->lhs), e1(*sl->rhs),
+                                    vtypes, e.loc);
       }
       if (const auto* cat = std::get_if<lang::ConcatExpr>(&e.node)) {
         std::vector<CEPtr> els;
@@ -511,6 +483,13 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
       env[nm] = std::move(rhs);
       return true;
     };
+    auto ensure_cur = [&](const std::string& nm, SourceLoc aloc) -> CEPtr {
+      if (const auto eit = env.find(nm); eit != env.end() && eit->second)
+        return eit->second;
+      if (nm == fn_bare)
+        return (env[fn_bare] = Mk(ir::CConstExpr{Logic4::Zero(rw, ret_rt.is_signed)}, aloc));
+      return nullptr;
+    };
     auto assign_lhs = [&](auto&& self_asgn, const lang::Expr* lhs,
                           std::optional<lang::BinaryOp> comp, CEPtr rhs, SourceLoc aloc) -> bool {
       if (!lhs || !rhs)
@@ -518,35 +497,22 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
       if (const auto* lid = std::get_if<lang::IdentExpr>(&lhs->node))
         return lid->package_scope.empty() && lid->scope_chain.empty() &&
                apply_assign(lid->name, comp, std::move(rhs), aloc);
-      if (const auto* mem = std::get_if<lang::MemberExpr>(&lhs->node); mem && mem->base)
-        if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
-            bid && bid->package_scope.empty() && bid->scope_chain.empty())
-          if (const auto vit = vtypes.find(bid->name); vit != vtypes.end())
-            if (const auto eit = env.find(bid->name); eit != env.end())
-              if (auto upd = CrvPureUpdateStructMember(vit->second, mem->member, eit->second, comp,
-                                                       std::move(rhs), aloc))
-                return (env[bid->name] = std::move(upd), true);
-      auto update_var_bits = [&](const lang::Expr* base, uint32_t msb, uint32_t lsb) -> bool {
-        const auto* bid = base ? std::get_if<lang::IdentExpr>(&base->node) : nullptr;
-        if (!bid || !bid->package_scope.empty() || !bid->scope_chain.empty())
-          return false;
-        const auto vit = vtypes.find(bid->name);
-        const auto eit = env.find(bid->name);
-        if (vit == vtypes.end() || eit == env.end())
-          return false;
-        if (auto upd = CrvPureUpdateBitSlice(vit->second, msb, lsb, eit->second, comp,
-                                             std::move(rhs), aloc))
-          return (env[bid->name] = std::move(upd), true);
+      auto get_cur = [&](const std::string& nm) { return ensure_cur(nm, aloc); };
+      if (const auto* mem = std::get_if<lang::MemberExpr>(&lhs->node)) {
+        if (auto upd = CrvPureApplyMemberLhs(*mem, vtypes, get_cur, comp, std::move(rhs), aloc))
+          return (env[upd->root_name] = std::move(upd->new_val), true);
         return false;
-      };
-      if (const auto* ix = std::get_if<lang::IndexExpr>(&lhs->node); ix && ix->base && ix->index)
-        if (const auto b = CrvPureCheckedBitIndex(CI64(ev_e(*ix->index))))
-          return update_var_bits(ix->base.get(), b->first, b->second);
-      if (const auto* sl = std::get_if<lang::SliceExpr>(&lhs->node);
-          sl && sl->base && sl->lhs && sl->rhs)
-        if (const auto b =
-                CrvPureCheckedSliceBounds(sl->kind, CI64(ev_e(*sl->lhs)), CI64(ev_e(*sl->rhs))))
-          return update_var_bits(sl->base.get(), b->first, b->second);
+      }
+      if (const auto* ix = std::get_if<lang::IndexExpr>(&lhs->node)) {
+        if (auto upd = CrvPureApplyIndexLhs(*ix, vtypes, ev_e, get_cur, comp, std::move(rhs), aloc))
+          return (env[upd->root_name] = std::move(upd->new_val), true);
+        return false;
+      }
+      if (const auto* sl = std::get_if<lang::SliceExpr>(&lhs->node)) {
+        if (auto upd = CrvPureApplySliceLhs(*sl, vtypes, ev_e, get_cur, comp, std::move(rhs), aloc))
+          return (env[upd->root_name] = std::move(upd->new_val), true);
+        return false;
+      }
       if (const auto* cat = std::get_if<lang::ConcatExpr>(&lhs->node); cat && !comp) {
         const auto total_w = CrvPureValidateConcatLhs(*cat, vtypes);
         if (!total_w)
@@ -591,8 +557,16 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
           vtypes.erase(lv.name);
         return (lparams[lv.name] = std::move(*val), true);
       }
-      if (lv.is_static || (!is_for_init && !decl.is_automatic && !ps.owner_class.IsValid() &&
-                           !lv.is_automatic && lv.init))
+      bool fn_auto = decl.is_automatic || ps.owner_class.IsValid();
+      if (!fn_auto && !ps.pkg_name.empty())
+        if (const auto pit = elab_.packages.find(ps.pkg_name);
+            pit != elab_.packages.end() && pit->second && pit->second->is_automatic)
+          fn_auto = true;
+      if (!fn_auto && ps.scope_idx && *ps.scope_idx < scopes_.size() &&
+          scopes_[*ps.scope_idx].elab && scopes_[*ps.scope_idx].elab->decl &&
+          scopes_[*ps.scope_idx].elab->decl->is_automatic)
+        fn_auto = true;
+      if (lv.is_static || (!is_for_init && !fn_auto && !lv.is_automatic && lv.init))
         return false;
       vtypes[lv.name] = lrt;
       CEPtr iv = lv.init ? ev_e(*lv.init)
@@ -649,7 +623,7 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
               if (ret_rt.is_packed && ret_rt.width > 0u)
                 rv = FC(std::move(rv), rw, ret_rt.is_signed);
               PureRet hit{std::move(rv), nullptr, true};
-              return CombineRet(rs, hit, st.loc), true;
+              return CrvPureCombineRet(rs, hit, st.loc), true;
             } else if constexpr (std::is_same_v<T, lang::IfStmt>) {
               auto c = n.cond ? ev_e(*n.cond) : nullptr;
               if (!c)
@@ -668,8 +642,9 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
                 return false;
               PureEnv ee = std::move(env);
               env = base;
-              MergeBranch(c, base, te, ee, env, tr, er, m, fn_bare, rw, ret_rt.is_signed, st.loc);
-              return CombineRet(rs, m, st.loc), true;
+              CrvPureMergeBranch(c, base, te, ee, env, tr, er, m, fn_bare, rw, ret_rt.is_signed,
+                                 st.loc);
+              return CrvPureCombineRet(rs, m, st.loc), true;
             } else if constexpr (std::is_same_v<T, lang::CaseStmt>) {
               const bool is_in = (n.kind == lang::CaseKind::kCaseInside);
               if ((n.kind != lang::CaseKind::kCase && n.kind != lang::CaseKind::kCasez && !is_in) ||
@@ -723,13 +698,13 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
               for (size_t i = conds.size(); i-- > 0u;) {
                 PureEnv nxt = base;
                 PureRet m;
-                MergeBranch(conds[i], base, aenvs[i], cur_env, nxt, ars[i], cur_rs, m, fn_bare, rw,
-                            ret_rt.is_signed, st.loc);
+                CrvPureMergeBranch(conds[i], base, aenvs[i], cur_env, nxt, ars[i], cur_rs, m,
+                                   fn_bare, rw, ret_rt.is_signed, st.loc);
                 cur_env = std::move(nxt);
                 cur_rs = std::move(m);
               }
               env = std::move(cur_env);
-              return CombineRet(rs, cur_rs, st.loc), true;
+              return CrvPureCombineRet(rs, cur_rs, st.loc), true;
             } else if constexpr (std::is_same_v<T, lang::ForStmt>) {
               if (!n.cond)
                 return false;

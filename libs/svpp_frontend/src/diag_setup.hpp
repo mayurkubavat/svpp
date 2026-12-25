@@ -42,28 +42,9 @@ struct InlineWaiverScannerState {
   }
 };
 
-/// Builds the effective `DiagnosticFilter`, preserving ordered CLI rules while ensuring
-/// programmatic `options.relax_svbind = true` demotes `E3023` unless `--strict-ieee` is set.
+/// Builds the effective `DiagnosticFilter`, preserving ordered CLI rules.
 [[nodiscard]] inline DiagnosticFilter BuildEffectiveDiagFilter(const CompileOptions& options) {
-  DiagnosticFilter filter = options.diag_filter;
-  if (options.relax_svbind && !filter.strict_ieee) {
-    bool has_bind_demote = false;
-    for (const DiagnosticFilter::Rule& rule : filter.rules) {
-      if (rule.action == DiagnosticFilter::RuleAction::kDemoteToWarning &&
-          DiagnosticMatchesTarget(DiagnosticCode::kElabBindUnmatchedWildcard, rule.target)) {
-        has_bind_demote = true;
-        break;
-      }
-    }
-    if (!has_bind_demote) {
-      filter.rules.insert(filter.rules.begin(),
-                          DiagnosticFilter::Rule{
-                              .target = "bind-unmatched-wildcard",
-                              .action = DiagnosticFilter::RuleAction::kDemoteToWarning,
-                          });
-    }
-  }
-  return filter;
+  return options.diag_filter;
 }
 
 /// Configures `diags` with effective filter, max errors, `SourceLookup`, Layer 2 TOML waivers,

@@ -14,6 +14,12 @@
 
 namespace svpp::frontend::detail {
 
+struct ResolvedCrvFieldChain {
+  std::string dotted_name;
+  const ir::ClassFieldMeta* leaf = nullptr;
+};
+
+const lang::Expr*& ActiveRandReceiverSlot() noexcept;
 ir::CBinaryOp MapConstraintBinaryOp(lang::BinaryOp op) noexcept;
 ir::ConstraintExprPtr CloneConstraintExpr(const ir::ConstraintExpr& ce);
 ir::ConstraintExprPtr CrvPureFoldB(ir::CBinaryOp op, ir::ConstraintExprPtr lhs,
@@ -80,46 +86,6 @@ ir::ConstraintExprPtr BuildFlattenedMultiDimIndexExpr(
     }
   }
   return flat;
-}
-
-ir::ConstraintExprPtr CrvPureUpdateStructMember(const lang::ResolvedType& st,
-                                                std::string_view member,
-                                                const ir::ConstraintExprPtr& cur_val,
-                                                std::optional<lang::BinaryOp> comp,
-                                                ir::ConstraintExprPtr rhs, SourceLoc loc) {
-  if (!cur_val || !rhs || !st.is_packed || st.is_tagged_union || st.width == 0u ||
-      st.width > 128u) {
-    return nullptr;
-  }
-  for (const auto& sf : st.struct_fields) {
-    if (sf.name != member || sf.width == 0u || sf.lsb_offset + sf.width > st.width) {
-      continue;
-    }
-    const uint32_t sw = st.width;
-    if (comp.has_value()) {
-      auto cur_f = CrvPureFoldSlice(CloneConstraintExpr(*cur_val), sf.lsb_offset + sf.width - 1u,
-                                    sf.lsb_offset, loc);
-      if (sf.is_signed) {
-        cur_f = CrvPureCastFor(std::move(cur_f), sf.width, true);
-      }
-      rhs = CrvPureFoldB(MapConstraintBinaryOp(*comp), std::move(cur_f), std::move(rhs), loc);
-    }
-    Logic4 keep = Logic4::Zero(sw, false);
-    for (uint32_t b = 0u; b < sw; ++b) {
-      const bool in_field = (b >= sf.lsb_offset && b < sf.lsb_offset + sf.width);
-      keep.SetBit(b, in_field ? Bit4::kZero : Bit4::kOne);
-    }
-    auto ins = CrvPureCastFor(CrvPureCastFor(std::move(rhs), sf.width, false), sw, false);
-    if (sf.lsb_offset > 0u) {
-      ins = CrvPureFoldB(ir::CBinaryOp::kShl, std::move(ins),
-                         MkNode(ir::CConstExpr{Logic4::FromU64(32u, sf.lsb_offset, false)}, loc),
-                         loc);
-    }
-    auto cleared = CrvPureFoldB(ir::CBinaryOp::kBitAnd, CloneConstraintExpr(*cur_val),
-                                MkNode(ir::CConstExpr{std::move(keep)}, loc), loc);
-    return CrvPureFoldB(ir::CBinaryOp::kBitOr, std::move(cleared), std::move(ins), loc);
-  }
-  return nullptr;
 }
 
 std::pair<const lang::Expr*, std::vector<const lang::Expr*>> UnwindIndexExprChain(
@@ -271,34 +237,6 @@ ir::ConstraintExprPtr CrvPureBuildConstArrayMux(std::span<const Logic4> celems,
                       build(build, 0u, celems.size()), mk_zero(), loc);
 }
 
-std::optional<std::pair<uint32_t, uint32_t>> CrvPureCheckedBitIndex(
-    std::optional<int64_t> bi) noexcept {
-  if (!bi.has_value() || *bi < 0 || *bi > 128) {
-    return std::nullopt;
-  }
-  const auto u = static_cast<uint32_t>(*bi);
-  return std::make_pair(u, u);
-}
-
-std::optional<std::pair<uint32_t, uint32_t>> CrvPureCheckedSliceBounds(
-    lang::SliceKind kind, std::optional<int64_t> lv, std::optional<int64_t> rv) noexcept {
-  if (!lv.has_value() || !rv.has_value() || *lv < 0 || *lv > 128 || *rv < 0 || *rv > 128) {
-    return std::nullopt;
-  }
-  if (kind == lang::SliceKind::kIndexedPlus) {
-    if (*rv <= 0 || (*lv + *rv - 1) > 128) {
-      return std::nullopt;
-    }
-  } else if (kind == lang::SliceKind::kIndexedMinus) {
-    if (*rv <= 0 || (*lv + 1) < *rv) {
-      return std::nullopt;
-    }
-  } else if (*lv < *rv) {
-    return std::nullopt;
-  }
-  return ResolveCrvSliceBounds(kind, static_cast<uint32_t>(*lv), static_cast<uint32_t>(*rv));
-}
-
 std::optional<uint32_t> CrvPureValidateConcatLhs(
     const lang::ConcatExpr& cat,
     const std::unordered_map<std::string, lang::ResolvedType>& vtypes) noexcept {
@@ -313,45 +251,12 @@ std::optional<uint32_t> CrvPureValidateConcatLhs(
     }
     const auto vit = vtypes.find(eid->name);
     if (vit == vtypes.end() || !vit->second.is_packed || vit->second.width == 0u ||
-        vit->second.width > 128u || total_w > 128u - vit->second.width) {
+        vit->second.width > 4096u || total_w > 4096u - vit->second.width) {
       return std::nullopt;
     }
     total_w += vit->second.width;
   }
   return total_w;
-}
-
-ir::ConstraintExprPtr CrvPureUpdateBitSlice(const lang::ResolvedType& vt, uint32_t msb,
-                                            uint32_t lsb, const ir::ConstraintExprPtr& cur_val,
-                                            std::optional<lang::BinaryOp> comp,
-                                            ir::ConstraintExprPtr rhs, SourceLoc loc) {
-  if (!cur_val || !rhs || !vt.is_packed || vt.width == 0u || vt.width > 128u || vt.lsb != 0 ||
-      vt.msb < vt.lsb || vt.packed_elem_width != 0u || vt.packed_dims.size() > 1u) {
-    return nullptr;
-  }
-  if (msb < lsb || msb >= vt.width) {
-    return nullptr;
-  }
-  const uint32_t sw = vt.width;
-  const uint32_t fw = msb - lsb + 1u;
-  if (comp.has_value()) {
-    auto cur_f = CrvPureFoldSlice(CloneConstraintExpr(*cur_val), msb, lsb, loc);
-    rhs = CrvPureFoldB(MapConstraintBinaryOp(*comp), std::move(cur_f), std::move(rhs), loc);
-  }
-  Logic4 keep = Logic4::Zero(sw, false);
-  for (uint32_t b = 0u; b < sw; ++b) {
-    const bool in_slice = (b >= lsb && b <= msb);
-    keep.SetBit(b, in_slice ? Bit4::kZero : Bit4::kOne);
-  }
-  auto ins = CrvPureCastFor(CrvPureCastFor(std::move(rhs), fw, false), sw, false);
-  if (lsb > 0u) {
-    ins = CrvPureFoldB(ir::CBinaryOp::kShl, std::move(ins),
-                       MkNode(ir::CConstExpr{Logic4::FromU64(32u, lsb, false)}, loc), loc);
-  }
-  auto cleared = CrvPureFoldB(ir::CBinaryOp::kBitAnd, CloneConstraintExpr(*cur_val),
-                              MkNode(ir::CConstExpr{std::move(keep)}, loc), loc);
-  auto res = CrvPureFoldB(ir::CBinaryOp::kBitOr, std::move(cleared), std::move(ins), loc);
-  return vt.is_signed ? CrvPureCastFor(std::move(res), sw, true) : std::move(res);
 }
 
 std::optional<uint32_t> Lowerer::ResolvePureConstraintCallee(const lang::Expr& ce,
@@ -420,6 +325,394 @@ std::optional<uint32_t> Lowerer::ResolvePureConstraintCallee(const lang::Expr& c
       if (auto r = ResolveCallee(*eff_ce, cs, cls_pkg); r.has_value()) {
         return *r;
       }
+    }
+  }
+  return std::nullopt;
+}
+
+namespace {
+
+bool IsCrvArrayFieldMeta(const ir::ClassFieldMeta& fm) noexcept {
+  return fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray;
+}
+
+bool MatchesRandReceiverImpl(const lang::Expr& a, const lang::Expr* b, uint32_t depth) noexcept {
+  if (b == nullptr || depth > 16u) {
+    return false;
+  }
+  if (const auto* aid = std::get_if<lang::IdentExpr>(&a.node)) {
+    const auto* bid = std::get_if<lang::IdentExpr>(&b->node);
+    if (bid == nullptr || aid->package_scope == "local" || bid->package_scope == "local") {
+      return false;
+    }
+    if (aid->name != bid->name || aid->package_scope != bid->package_scope ||
+        aid->scope_chain.size() != bid->scope_chain.size()) {
+      return false;
+    }
+    for (size_t i = 0u; i < aid->scope_chain.size(); ++i) {
+      if (aid->scope_chain[i].name != bid->scope_chain[i].name) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (std::holds_alternative<lang::ThisExpr>(a.node)) {
+    return std::holds_alternative<lang::ThisExpr>(b->node);
+  }
+  if (const auto* alit = std::get_if<lang::IntLiteralExpr>(&a.node)) {
+    const auto* blit = std::get_if<lang::IntLiteralExpr>(&b->node);
+    return blit != nullptr && alit->raw == blit->raw;
+  }
+  if (const auto* am = std::get_if<lang::MemberExpr>(&a.node)) {
+    const auto* bm = std::get_if<lang::MemberExpr>(&b->node);
+    return bm != nullptr && am->member == bm->member && am->base != nullptr &&
+           MatchesRandReceiverImpl(*am->base, bm->base.get(), depth + 1u);
+  }
+  if (const auto* aix = std::get_if<lang::IndexExpr>(&a.node)) {
+    const auto* bix = std::get_if<lang::IndexExpr>(&b->node);
+    return bix != nullptr && aix->base != nullptr && aix->index != nullptr &&
+           MatchesRandReceiverImpl(*aix->base, bix->base.get(), depth + 1u) &&
+           MatchesRandReceiverImpl(*aix->index, bix->index.get(), depth + 1u);
+  }
+  return false;
+}
+
+bool ExprFirstTargetSegShadowsField(const lang::Expr& e, const ir::SimClassDef& root_cls) noexcept {
+  const lang::Expr* cur = &e;
+  const lang::MemberExpr* above_this = nullptr;
+  for (uint32_t d = 0u; d < 32u && cur != nullptr; ++d) {
+    if (const auto* m = std::get_if<lang::MemberExpr>(&cur->node)) {
+      above_this = m;
+      cur = m->base.get();
+    } else if (const auto* ix = std::get_if<lang::IndexExpr>(&cur->node)) {
+      above_this = nullptr;
+      cur = ix->base.get();
+    } else if (const auto* id = std::get_if<lang::IdentExpr>(&cur->node)) {
+      if (id->package_scope == "local") {
+        return true;
+      }
+      return id->package_scope.empty() && id->scope_chain.empty() &&
+             root_cls.field_index.contains(id->name);
+    } else if (std::holds_alternative<lang::ThisExpr>(cur->node)) {
+      return above_this != nullptr && root_cls.field_index.contains(above_this->member);
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
+std::optional<std::string> FormatDottedReceiverExpr(const lang::Expr* e, uint32_t depth = 0u) {
+  if (e == nullptr || depth > 16u) {
+    return std::nullopt;
+  }
+  if (const auto* id = std::get_if<lang::IdentExpr>(&e->node)) {
+    if (id->package_scope.empty() && id->scope_chain.empty()) {
+      return id->name;
+    }
+    return std::nullopt;
+  }
+  if (std::holds_alternative<lang::ThisExpr>(e->node)) {
+    return std::string("this");
+  }
+  if (const auto* m = std::get_if<lang::MemberExpr>(&e->node)) {
+    if (auto base = FormatDottedReceiverExpr(m->base.get(), depth + 1u)) {
+      return *base + "." + m->member;
+    }
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+std::optional<ResolvedCrvFieldChain> WalkClassFieldSegs(
+    const ir::SimClassDef* cls, const std::vector<std::string>& segs,
+    const std::vector<ir::SimClassDef>& classes) {
+  if (cls == nullptr || segs.empty()) {
+    return std::nullopt;
+  }
+  std::string dotted;
+  for (size_t i = 0; i < segs.size(); ++i) {
+    const auto fit = cls->field_index.find(segs[i]);
+    if (fit == cls->field_index.end()) {
+      return std::nullopt;
+    }
+    const ir::ClassFieldMeta& fm = cls->fields[fit->second];
+    if (!dotted.empty()) {
+      dotted.push_back('.');
+    }
+    dotted.append(fm.name);
+    if (i + 1u < segs.size()) {
+      if (fm.hvl_kind != ir::HvlKind::kClassObject || !fm.class_id.IsValid() ||
+          fm.class_id.Index() >= classes.size()) {
+        return std::nullopt;
+      }
+      cls = &classes[fm.class_id.Index()];
+    } else {
+      return ResolvedCrvFieldChain{.dotted_name = std::move(dotted), .leaf = &fm};
+    }
+  }
+  return std::nullopt;
+}
+
+bool MatchesRandReceiver(const lang::Expr& e, const lang::Expr* recv,
+                         const ir::SimClassDef* root_cls) noexcept {
+  if (recv == nullptr || root_cls == nullptr) {
+    return false;
+  }
+  if (ExprFirstTargetSegShadowsField(e, *root_cls)) {
+    return false;
+  }
+  return MatchesRandReceiverImpl(e, recv, 0u);
+}
+
+std::string StripActiveRandReceiverPrefix(std::string_view arr_name,
+                                          const ir::SimClassDef* root_cls) {
+  const lang::Expr* recv = ActiveRandReceiverSlot();
+  if (recv != nullptr && root_cls != nullptr && !ExprFirstTargetSegShadowsField(*recv, *root_cls)) {
+    if (auto pfx = FormatDottedReceiverExpr(recv); pfx.has_value() && !pfx->empty()) {
+      const std::string dot_pfx = *pfx + ".";
+      if (arr_name.starts_with(dot_pfx)) {
+        return std::string(arr_name.substr(dot_pfx.size()));
+      }
+    }
+  }
+  return std::string(arr_name);
+}
+
+std::optional<ResolvedCrvFieldChain> ResolveCrvFieldChain(
+    const lang::Expr& expr, const ir::SimClassDef* root_cls,
+    const std::vector<ir::SimClassDef>& classes) {
+  if (root_cls == nullptr) {
+    return std::nullopt;
+  }
+  const lang::Expr* recv = ActiveRandReceiverSlot();
+  std::vector<std::string> segs;
+  const lang::Expr* cur = &expr;
+  bool rooted = false;
+  for (size_t d = 0; d < 32u && cur != nullptr; ++d) {
+    if (!segs.empty() && MatchesRandReceiver(*cur, recv, root_cls)) {
+      rooted = true;
+      break;
+    }
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node); mem != nullptr) {
+      segs.push_back(mem->member);
+      cur = mem->base.get();
+    } else if (std::holds_alternative<lang::ThisExpr>(cur->node)) {
+      rooted = true;
+      break;
+    } else if (const auto* id = std::get_if<lang::IdentExpr>(&cur->node);
+               id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
+      segs.push_back(id->name);
+      rooted = true;
+      break;
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (!rooted || segs.empty()) {
+    return std::nullopt;
+  }
+  std::ranges::reverse(segs);
+  return WalkClassFieldSegs(root_cls, segs, classes);
+}
+
+std::optional<std::pair<const lang::ResolvedStructField*, uint32_t>> LookupPackedStructTail(
+    const lang::ResolvedType& rt, const std::vector<std::string>& rev_tail) noexcept {
+  if (!rt.is_packed || rt.is_tagged_union || rt.struct_fields.empty() || rev_tail.empty()) {
+    return std::nullopt;
+  }
+  const auto* sfs = &rt.struct_fields;
+  const lang::ResolvedStructField* leaf_sf = nullptr;
+  uint32_t acc_lsb = 0u;
+  for (auto it = rev_tail.rbegin(); it != rev_tail.rend(); ++it) {
+    leaf_sf = nullptr;
+    for (const auto& sf : *sfs) {
+      if (sf.name == *it) {
+        if (!sf.is_packed || sf.is_string || sf.is_real || sf.is_void ||
+            !sf.unpacked_dims.empty()) {
+          return std::nullopt;
+        }
+        if (sf.lsb_offset > rt.width || acc_lsb > rt.width - sf.lsb_offset) {
+          return std::nullopt;
+        }
+        leaf_sf = &sf;
+        acc_lsb += sf.lsb_offset;
+        sfs = &sf.sub_fields;
+        break;
+      }
+    }
+    if (leaf_sf == nullptr) {
+      return std::nullopt;
+    }
+  }
+  if (leaf_sf == nullptr || leaf_sf->width == 0u || leaf_sf->width > rt.width ||
+      acc_lsb > rt.width - leaf_sf->width) {
+    return std::nullopt;
+  }
+  return std::make_pair(leaf_sf, acc_lsb);
+}
+
+std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryLowerConstraintObjArrayMember(
+    const lang::MemberExpr& mem, const ir::SimClassDef* target_cls,
+    const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
+    std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
+    const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
+    std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc) {
+  if (target_cls == nullptr) {
+    return std::nullopt;
+  }
+  std::vector<std::string> suffix_segs;
+  suffix_segs.push_back(mem.member);
+  const lang::Expr* cur = mem.base.get();
+  for (size_t d = 0; d < 32u && cur != nullptr; ++d) {
+    if (const auto* m = std::get_if<lang::MemberExpr>(&cur->node); m != nullptr) {
+      suffix_segs.push_back(m->member);
+      cur = m->base.get();
+    } else if (std::holds_alternative<lang::IndexExpr>(cur->node)) {
+      break;
+    } else {
+      return std::nullopt;
+    }
+  }
+  if (cur == nullptr || !std::holds_alternative<lang::IndexExpr>(cur->node) ||
+      suffix_segs.empty()) {
+    return std::nullopt;
+  }
+  auto [arr_base, idxs] = UnwindIndexExprChain(*cur);
+  if (arr_base == nullptr || idxs.empty()) {
+    return std::nullopt;
+  }
+  const auto arr_chain = ResolveCrvFieldChain(*arr_base, target_cls, design_.classes);
+  if (!arr_chain.has_value() || !IsCrvArrayFieldMeta(*arr_chain->leaf) ||
+      !arr_chain->leaf->class_id.IsValid() ||
+      arr_chain->leaf->class_id.Index() >= design_.classes.size()) {
+    return std::nullopt;
+  }
+  const auto& udims = arr_chain->leaf->unpacked_dims;
+  if (idxs.size() != 1u && !(idxs.size() == udims.size() && IsAllFixedMultiDim(udims))) {
+    return std::nullopt;
+  }
+  std::ranges::reverse(suffix_segs);
+  auto walked = WalkClassFieldSegs(&design_.classes[arr_chain->leaf->class_id.Index()], suffix_segs,
+                                   design_.classes);
+  if (!walked.has_value()) {
+    return std::nullopt;
+  }
+  std::vector<ir::ConstraintExprPtr> lowered_idxs;
+  lowered_idxs.reserve(idxs.size());
+  for (const lang::Expr* idx_ast : idxs) {
+    auto idx_res = LowerConstraintExpr(*idx_ast, target_cls, adhoc_fields, sidx, fb, pkg_ctx,
+                                       iter_vars, captures);
+    if (!idx_res.has_value()) {
+      return std::unexpected(std::move(idx_res).error());
+    }
+    lowered_idxs.push_back(std::move(*idx_res));
+  }
+  ir::ConstraintExprPtr idx_expr =
+      (idxs.size() == udims.size() && IsAllFixedDims(udims))
+          ? BuildFlattenedMultiDimIndexExpr(udims, std::move(lowered_idxs), loc)
+          : std::move(lowered_idxs[0]);
+  return std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{
+      .node = ir::CArrayIndexExpr{.array_name = arr_chain->dotted_name,
+                                  .index = std::move(idx_expr),
+                                  .elem_width = walked->leaf->width,
+                                  .elem_signed = walked->leaf->is_signed,
+                                  .field_suffix = std::move(walked->dotted_name)},
+      .loc = loc,
+  });
+}
+
+std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryLowerConstraintPackedStructMember(
+    const lang::Expr& expr, const ir::SimClassDef* target_cls,
+    const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
+    std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
+    const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
+    std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc) {
+  if (target_cls == nullptr) {
+    return std::nullopt;
+  }
+  auto resolve_owner = [&](const lang::Expr& base_e,
+                           const ResolvedCrvFieldChain& base_ch) -> const ir::SimClassDef* {
+    if (base_ch.dotted_name.find('.') != std::string::npos) {
+      if (const auto* pm = std::get_if<lang::MemberExpr>(&base_e.node); pm && pm->base) {
+        if (const auto pc = ResolveCrvFieldChain(*pm->base, target_cls, design_.classes);
+            pc.has_value() && pc->leaf->class_id.IsValid()) {
+          return &design_.classes[pc->leaf->class_id.Index()];
+        }
+      }
+    }
+    return target_cls;
+  };
+  auto wrap_sf = [&](ir::ConstraintExprPtr base_ref, const lang::ResolvedStructField& sf,
+                     uint32_t acc_lsb) {
+    auto sl = MkNode(ir::CSliceExpr{std::move(base_ref), acc_lsb + sf.width - 1u, acc_lsb}, loc);
+    return sf.is_signed ? MkNode(ir::CCastExpr{0u, true, std::move(sl)}, loc) : sl;
+  };
+  std::vector<std::string> tail;
+  const lang::Expr* cur = &expr;
+  while (const auto* m = cur ? std::get_if<lang::MemberExpr>(&cur->node) : nullptr) {
+    tail.push_back(m->member);
+    cur = m->base.get();
+    if (cur && std::holds_alternative<lang::IndexExpr>(cur->node)) {
+      auto [arr_base, idxs] = UnwindIndexExprChain(*cur);
+      if (const auto base_ch = arr_base
+                                   ? ResolveCrvFieldChain(*arr_base, target_cls, design_.classes)
+                                   : std::nullopt;
+          base_ch.has_value() && !base_ch->leaf->class_id.IsValid() &&
+          IsCrvArrayFieldMeta(*base_ch->leaf)) {
+        const ir::SimClassDef* owner = resolve_owner(*arr_base, *base_ch);
+        if (owner->id.Index() < class_field_types_.size()) {
+          const auto tit = class_field_types_[owner->id.Index()].find(base_ch->leaf->name);
+          if (tit != class_field_types_[owner->id.Index()].end()) {
+            if (const auto sf = LookupPackedStructTail(tit->second, tail); sf.has_value()) {
+              const auto& udims = base_ch->leaf->unpacked_dims;
+              if (idxs.size() == 1u || (idxs.size() == udims.size() && IsAllFixedMultiDim(udims))) {
+                std::vector<ir::ConstraintExprPtr> lowered_idxs;
+                for (const lang::Expr* idx_ast : idxs) {
+                  auto ie = LowerConstraintExpr(*idx_ast, target_cls, adhoc_fields, sidx, fb,
+                                                pkg_ctx, iter_vars, captures);
+                  if (!ie.has_value()) {
+                    return std::unexpected(std::move(ie).error());
+                  }
+                  lowered_idxs.push_back(std::move(*ie));
+                }
+                auto elem_ref = MkNode(
+                    ir::CArrayIndexExpr{
+                        base_ch->dotted_name,
+                        (idxs.size() == udims.size() && IsAllFixedDims(udims))
+                            ? BuildFlattenedMultiDimIndexExpr(udims, std::move(lowered_idxs), loc)
+                            : std::move(lowered_idxs[0]),
+                        base_ch->leaf->elem_width,
+                        base_ch->leaf->elem_signed,
+                        {}},
+                    loc);
+                return Result<ir::ConstraintExprPtr>(
+                    wrap_sf(std::move(elem_ref), *sf->first, sf->second));
+              }
+            }
+          }
+        }
+      }
+      break;
+    }
+    if (const auto base_ch =
+            cur ? ResolveCrvFieldChain(*cur, target_cls, design_.classes) : std::nullopt;
+        base_ch.has_value() && !base_ch->leaf->class_id.IsValid()) {
+      const ir::SimClassDef* owner = resolve_owner(*cur, *base_ch);
+      if (owner->id.Index() < class_field_types_.size()) {
+        const auto tit = class_field_types_[owner->id.Index()].find(base_ch->leaf->name);
+        if (tit != class_field_types_[owner->id.Index()].end()) {
+          if (const auto sf = LookupPackedStructTail(tit->second, tail); sf.has_value()) {
+            auto base_ref = MkNode(ir::CVarRefExpr{base_ch->dotted_name, base_ch->leaf->width,
+                                                   base_ch->leaf->is_signed},
+                                   loc);
+            return Result<ir::ConstraintExprPtr>(
+                wrap_sf(std::move(base_ref), *sf->first, sf->second));
+          }
+        }
+      }
+      break;
     }
   }
   return std::nullopt;

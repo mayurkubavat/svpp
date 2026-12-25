@@ -519,19 +519,15 @@ bool Lowerer::ParentHasWildcardPortMatch(size_t parent_sidx, const std::string& 
 
 Status Lowerer::HandleBindUnmatchedWildcard(const lang::ElaboratedInstance& celab,
                                             std::string_view port_name, SourceLoc loc) const {
-  std::string msg = fmt::format(
-      "unmatched '.*' port '{}' on bind instance '{}' (target '{}'); "
-      "use -relax_svbind or -Wwarn=bind-unmatched-wildcard to leave unconnected",
-      port_name, celab.inst_name, celab.module_name);
   if (diags_ == nullptr) {
-    if (relax_svbind_) {
-      return OkStatus();
-    }
-    return std::unexpected(Error::Make(ErrorCode::kElaboration, std::move(msg), loc));
+    return OkStatus();
   }
+  std::string msg = fmt::format(
+      "unmatched '.*' port '{}' on bind instance '{}' (target '{}'); leaving unconnected",
+      port_name, celab.inst_name, celab.module_name);
   const uint32_t span_len = static_cast<uint32_t>(std::max<size_t>(1u, port_name.size()));
-  Diagnostic d = Diagnostic::MakeError(DiagnosticCode::kElabBindUnmatchedWildcard, std::move(msg),
-                                       sources_.MakeSpan(loc, span_len));
+  Diagnostic d = Diagnostic::MakeWarning(DiagnosticCode::kElabBindUnmatchedWildcard, std::move(msg),
+                                         sources_.MakeSpan(loc, span_len));
   sources_.EnrichDiagnostic(d, loc, 0);
   diags_->Emit(std::move(d));
   return OkStatus();

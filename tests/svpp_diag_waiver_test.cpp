@@ -1,6 +1,7 @@
 // =============================================================================
 // svpp_diag_waiver_test.cpp — End-to-End Tests for Unified Diagnostic
-// Waivability, Option A `E3023`, Layer 2 TOML Waivers & Layer 3 Inline Pragmas
+// Waivability, Default `W3023` (`kStrictIeeeWarning`), `kRelaxableError`
+// (`E3018`), Layer 2 TOML Waivers & Layer 3 Inline Pragmas
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -136,6 +137,17 @@ module top;
 endmodule
 )";
 
+constexpr std::string_view kDefaultNettypeNoneSv = R"(`default_nettype none
+module top;
+  assign implicit_w = 1'b1;
+  initial begin
+    #1 $display("IMP=%0b", implicit_w);
+    $finish;
+  end
+endmodule
+`default_nettype wire
+)";
+
 constexpr std::string_view kMacroRedefSv = R"(`define FOO 1
 `define FOO 2
 module top;
@@ -148,70 +160,95 @@ endmodule
 
 TEST(SvppDiagWaiverTest, BaseReExportsWorkCleanly) {
   EXPECT_EQ(DiagnosticWaivabilityName(DiagnosticWaivability::kRelaxableError), "relaxable-error");
+  EXPECT_EQ(DiagnosticWaivabilityName(DiagnosticWaivability::kStrictIeeeWarning),
+            "strict-ieee-warning");
   EXPECT_EQ(DiagnosticCodeWaivability(DiagnosticCode::kElabBindUnmatchedWildcard),
+            DiagnosticWaivability::kStrictIeeeWarning);
+  EXPECT_EQ(DiagnosticCodeWaivability(DiagnosticCode::kElabDefaultNettypeNone),
             DiagnosticWaivability::kRelaxableError);
-  EXPECT_TRUE(IsKnownDiagnosticTarget("E3023"));
+  EXPECT_TRUE(IsKnownDiagnosticTarget("W3023"));
   EXPECT_TRUE(IsKnownDiagnosticTarget("bind-unmatched-wildcard"));
-  EXPECT_TRUE(TargetMatchesAnyRelaxableError("E3023"));
+  EXPECT_FALSE(TargetMatchesAnyRelaxableError("W3023"));
+  EXPECT_TRUE(TargetMatchesAnyRelaxableError("E3018"));
   EXPECT_TRUE(TargetMatchesOnlyHardError("E2001"));
   EXPECT_FALSE(AllDiagnosticCodes().empty());
   EXPECT_EQ(WaiverActionName(WaiverAction::kWaive), "waive");
   EXPECT_TRUE(GlobMatchPath("rtl/**/*.sv", "rtl/sub/dut.sv"));
 }
 
-TEST(SvppDiagWaiverTest, OptionABindUnmatchedWildcardCliAndProgrammatic) {
-  const auto dir = MakeTempDir("option_a");
+TEST(SvppDiagWaiverTest, StrictIeeeWarningW3023AndRelaxableErrorE3018Matrix) {
+  const auto dir = MakeTempDir("w3023_e3018");
   const auto sv_path = dir / "bind_unmatched.sv";
   WriteFile(sv_path, kBindUnmatchedSv);
 
-  // 1. Default strict mode fails with single E3023 diagnostic.
+  // 1. Default mode emits warning[W3023] and simulates cleanly with no flags!
   {
     const auto r = RunSvppSplit({sv_path.string()});
+    EXPECT_EQ(r.exit_code, 0) << r.out << r.err;
+    EXPECT_NE(r.err.find("warning[W3023]"), std::string::npos) << r.err;
+    EXPECT_EQ(r.err.find("E3099"), std::string::npos) << r.err;
+    EXPECT_NE(r.out.find("MON clk=1 data=a5 missing=1"), std::string::npos) << r.out;
+  }
+
+  // 2. Suppression via `-Wno-bind-unmatched-wildcard`, `-Wno-W3023`, `-Wno-ports`: quiet pass.
+  for (const std::string& flag : {"-Wno-bind-unmatched-wildcard", "-Wno-W3023", "-Wno-ports"}) {
+    const auto r = RunSvppSplit({flag, sv_path.string()});
+    EXPECT_EQ(r.exit_code, 0) << flag << ": " << r.out << r.err;
+    EXPECT_EQ(r.err.find("W3023"), std::string::npos) << flag << ": " << r.err;
+    EXPECT_NE(r.out.find("MON clk=1 data=a5 missing=1"), std::string::npos) << r.out;
+  }
+
+  // 3. Promotion via `-Werror`, `-Werror=bind-unmatched-wildcard`, `-Werror=ports`: fails cleanly.
+  for (const std::string& flag : {"-Werror", "-Werror=bind-unmatched-wildcard", "-Werror=ports"}) {
+    const auto r = RunSvppSplit({flag, sv_path.string()});
+    EXPECT_EQ(r.exit_code, 1) << flag << ": " << r.out << r.err;
+    EXPECT_NE(r.err.find("error[W3023]"), std::string::npos) << flag << ": " << r.err;
+    EXPECT_EQ(r.err.find("E3099"), std::string::npos) << flag << ": " << r.err;
+  }
+
+  // 4. `--strict-ieee`: promotes W3023 to a non-waivable error (even with `-Wno-all`).
+  {
+    const auto r = RunSvppSplit({"--strict-ieee", "-Wno-all", sv_path.string()});
     EXPECT_EQ(r.exit_code, 1) << r.out << r.err;
-    EXPECT_NE(r.err.find("error[E3023]"), std::string::npos) << r.err;
+    EXPECT_NE(r.err.find("error[W3023]"), std::string::npos) << r.err;
     EXPECT_EQ(r.err.find("E3099"), std::string::npos) << r.err;
   }
 
-  // 2. `-relax_svbind`: Option A emits warning[E3023] and simulates cleanly.
-  {
-    const auto r = RunSvppSplit({"-relax_svbind", sv_path.string()});
-    EXPECT_EQ(r.exit_code, 0) << r.out << r.err;
-    EXPECT_NE(r.err.find("warning[E3023]"), std::string::npos) << r.err;
-    EXPECT_NE(r.out.find("MON clk=1 data=a5 missing=1"), std::string::npos) << r.out;
+  // 5. Removed `-relax_svbind` / `--relax_svbind` / `--relax-svbind` are rejected with exit 3.
+  for (const std::string& removed_flag : {"-relax_svbind", "--relax_svbind", "--relax-svbind"}) {
+    const auto r = RunSvppSplit({removed_flag, sv_path.string()});
+    EXPECT_EQ(r.exit_code, 3) << removed_flag << ": " << r.out << r.err;
   }
 
-  // 3. `-relax_svbind -Wno-bind-unmatched-wildcard`: quiet pass (0 warnings).
+  // 6. `-Wwarn=W3023` is rejected (W3023 is already a warning, not a relaxable error).
   {
-    const auto r =
-        RunSvppSplit({"-relax_svbind", "-Wno-bind-unmatched-wildcard", sv_path.string()});
-    EXPECT_EQ(r.exit_code, 0) << r.out << r.err;
-    EXPECT_EQ(r.err.find("warning[E3023]"), std::string::npos) << r.err;
-    EXPECT_NE(r.out.find("MON clk=1 data=a5 missing=1"), std::string::npos) << r.out;
+    const auto r = RunSvppSplit({"-Wwarn=W3023", sv_path.string()});
+    EXPECT_EQ(r.exit_code, 3) << r.out << r.err;
+    EXPECT_NE(r.err.find("not a relaxable error"), std::string::npos) << r.err;
   }
 
-  // 4. `-relax_svbind -Werror`: demoted warning promoted back to error.
+  // 7. `kRelaxableError` coverage via `E3018` (`default-nettype-none`): default fails with
+  //    error[E3018], `-Wwarn=E3018` demotes to warning[E3018] and simulates cleanly, and
+  //    `--strict-ieee` forbids demotion.
   {
-    const auto r = RunSvppSplit({"-relax_svbind", "-Werror", sv_path.string()});
-    EXPECT_EQ(r.exit_code, 1) << r.out << r.err;
-    EXPECT_NE(r.err.find("error[E3023]"), std::string::npos) << r.err;
+    const auto dnt_path = dir / "default_nettype_none.sv";
+    WriteFile(dnt_path, kDefaultNettypeNoneSv);
+
+    const auto r_err = RunSvppSplit({dnt_path.string()});
+    EXPECT_EQ(r_err.exit_code, 1) << r_err.out << r_err.err;
+    EXPECT_NE(r_err.err.find("error[E3018]"), std::string::npos) << r_err.err;
+
+    const auto r_warn = RunSvppSplit({"-Wwarn=E3018", dnt_path.string()});
+    EXPECT_EQ(r_warn.exit_code, 0) << r_warn.out << r_warn.err;
+    EXPECT_NE(r_warn.err.find("warning[E3018]"), std::string::npos) << r_warn.err;
+    EXPECT_NE(r_warn.out.find("IMP=1"), std::string::npos) << r_warn.out;
+
+    const auto r_strict = RunSvppSplit({"-Wwarn=E3018", "--strict-ieee", dnt_path.string()});
+    EXPECT_EQ(r_strict.exit_code, 1) << r_strict.out << r_strict.err;
+    EXPECT_NE(r_strict.err.find("error[E3018]"), std::string::npos) << r_strict.err;
   }
 
-  // 5. `-relax_svbind --strict-ieee`: strict IEEE forbids demotion.
-  {
-    const auto r = RunSvppSplit({"-relax_svbind", "--strict-ieee", sv_path.string()});
-    EXPECT_EQ(r.exit_code, 1) << r.out << r.err;
-    EXPECT_NE(r.err.find("error[E3023]"), std::string::npos) << r.err;
-  }
-
-  // 6. `-Wwarn=E3023`: explicit relaxable-error demotion succeeds and simulates.
-  {
-    const auto r = RunSvppSplit({"-Wwarn=E3023", sv_path.string()});
-    EXPECT_EQ(r.exit_code, 0) << r.out << r.err;
-    EXPECT_NE(r.err.find("warning[E3023]"), std::string::npos) << r.err;
-    EXPECT_NE(r.out.find("MON clk=1 data=a5 missing=1"), std::string::npos) << r.out;
-  }
-
-  // 7. `-Wwarn=E2001` (hard error): rejected cleanly with exit 3.
+  // 8. `-Wwarn=E2001` (hard error): rejected cleanly with exit 3.
   {
     const auto r = RunSvppSplit({"-Wwarn=E2001", sv_path.string()});
     EXPECT_EQ(r.exit_code, 3) << r.out << r.err;
@@ -232,7 +269,7 @@ TEST(SvppDiagWaiverTest, Layer2TomlWaiversAndWaiverReport) {
   // bind line is line 23 (`combo_sv` prepends 2 macro lines to line 21 of `kBindUnmatchedSv`).
   const auto waiver_path = dir / "waivers.toml";
   WriteFile(waiver_path, R"([[waiver]]
-code = "E3023"
+code = "W3023"
 file = "**/combo_design.sv"
 lines = "20-26"
 action = "waive"
@@ -255,12 +292,12 @@ owner = "dv-team"
 reason = "unused placeholder"
 )");
 
-  // 1. Human waiver report: both E3023 and W1501 waived, unused rule reported.
+  // 1. Human waiver report: both W3023 and W1501 waived, unused rule reported.
   {
     const auto r =
         RunSvppSplit({"--waivers", waiver_path.string(), "--waiver-report", sv_path.string()});
     EXPECT_EQ(r.exit_code, 0) << r.out << r.err;
-    EXPECT_EQ(r.err.find("warning[E3023]"), std::string::npos) << r.err;
+    EXPECT_EQ(r.err.find("warning[W3023]"), std::string::npos) << r.err;
     EXPECT_EQ(r.err.find("warning[W1501]"), std::string::npos) << r.err;
     EXPECT_NE(r.err.find("Waiver report: 3 rules (2 matched, 1 unused"), std::string::npos)
         << r.err;
@@ -275,7 +312,6 @@ reason = "unused placeholder"
     EXPECT_EQ(r.exit_code, 0) << r.out << r.err;
     const size_t pos = r.out.find("\"sv.waiver_report/1\"");
     ASSERT_NE(pos, std::string::npos) << r.out;
-    // Extract the JSON line containing the waiver report and validate fields via yyjson.
     const size_t line_start = r.out.rfind('\n', pos);
     const size_t start = (line_start == std::string::npos) ? 0u : (line_start + 1u);
     const size_t line_end = r.out.find('\n', pos);
@@ -304,12 +340,12 @@ reason = "cannot waive parse errors"
     EXPECT_NE(r.err.find("hard error"), std::string::npos) << r.err;
   }
 
-  // 4. `--strict-ieee` overrides TOML waiver on E3023 while still allowing warning waiver on W1501.
+  // 4. `--strict-ieee` overrides TOML waiver on W3023 while still allowing warning waiver on W1501.
   {
     const auto r = RunSvppSplit(
         {"check", "--strict-ieee", "--waivers", waiver_path.string(), sv_path.string()});
     EXPECT_EQ(r.exit_code, 1) << r.out << r.err;
-    EXPECT_NE(r.err.find("error[E3023]"), std::string::npos) << r.err;
+    EXPECT_NE(r.err.find("error[W3023]"), std::string::npos) << r.err;
     EXPECT_EQ(r.err.find("W1501"), std::string::npos) << r.err;
   }
 
@@ -335,7 +371,7 @@ action = "waive"
 TEST(SvppDiagWaiverTest, Layer3InlinePragmaWaivers) {
   const auto dir = MakeTempDir("layer3_inline");
 
-  // 1. Inline `// svlang:waive E3023`, `// svlang:waive-next-line macro-redefined`, and
+  // 1. Inline `// svlang:waive W3023`, `// svlang:waive-next-line macro-redefined`, and
   //    `// svlang:off` / `// svlang:on`.
   constexpr std::string_view kInlineSv = R"(`define M1 1
 // svlang:waive-next-line macro-redefined
@@ -354,7 +390,7 @@ endmodule
 module top;
   logic clk = 0;
   dut u_dut(.clk(clk));
-  bind dut mon_if u_mon (.clk(clk), .*); // svlang:waive E3023
+  bind dut mon_if u_mon (.clk(clk), .*); // svlang:waive W3023
   initial begin
     #1 clk = 1;
     #5 $finish;
@@ -368,21 +404,19 @@ endmodule
     const auto r = RunSvppSplit({inline_path.string()});
     EXPECT_EQ(r.exit_code, 0) << r.out << r.err;
     EXPECT_EQ(r.err.find("W1501"), std::string::npos) << r.err;
-    EXPECT_EQ(r.err.find("E3023"), std::string::npos) << r.err;
+    EXPECT_EQ(r.err.find("W3023"), std::string::npos) << r.err;
     EXPECT_NE(r.out.find("INLINE_OK clk=1"), std::string::npos) << r.out;
   }
 
-  // 2. `--strict-ieee` overrides inline waiver on relaxable error `E3023`, while keeping W1501
-  //    inline waivers active.
+  // 2. `--strict-ieee` overrides inline waiver on `W3023`, while keeping W1501 inline waivers.
   {
     const auto r = RunSvppSplit({"check", "--strict-ieee", inline_path.string()});
     EXPECT_EQ(r.exit_code, 1) << r.out << r.err;
-    EXPECT_NE(r.err.find("error[E3023]"), std::string::npos) << r.err;
+    EXPECT_NE(r.err.find("error[W3023]"), std::string::npos) << r.err;
     EXPECT_EQ(r.err.find("W1501"), std::string::npos) << r.err;
   }
 
-  // 3. Hard-error immunity: inline `// svlang:waive all` or `// svlang:waive E2001` cannot
-  //    suppress parse errors.
+  // 3. Hard-error immunity: inline `// svlang:waive all` cannot suppress parse errors.
   {
     const auto bad_sv = dir / "hard_inline.sv";
     WriteFile(bad_sv, R"(module top;
@@ -437,8 +471,9 @@ endmodule
   {
     const auto r_human = RunSvppSplit({"--list-diagnostics"});
     EXPECT_EQ(r_human.exit_code, 0) << r_human.out << r_human.err;
-    EXPECT_NE(r_human.out.find("E3023"), std::string::npos) << r_human.out;
+    EXPECT_NE(r_human.out.find("W3023"), std::string::npos) << r_human.out;
     EXPECT_NE(r_human.out.find("bind-unmatched-wildcard"), std::string::npos) << r_human.out;
+    EXPECT_NE(r_human.out.find("strict-ieee-warning"), std::string::npos) << r_human.out;
     EXPECT_NE(r_human.out.find("relaxable-error"), std::string::npos) << r_human.out;
 
     const auto r_json = RunSvppSplit({"--diag-format=json", "--list-diagnostics"});
@@ -451,34 +486,43 @@ endmodule
     yyjson_doc_free(doc);
   }
 
-  // 4. Filelist `-f` carrying `--waivers`, `-Wwarn=bind-unmatched-wildcard`, and `--strict-ieee`.
+  // 4. Filelist `-f` carrying `--waivers`, `-Werror=bind-unmatched-wildcard`, `--strict-ieee`,
+  //    and `-Wwarn=E3018`.
   {
     const auto bind_sv = dir / "fl_bind.sv";
     WriteFile(bind_sv, kBindUnmatchedSv);
     const auto fl_waiver = dir / "fl_waivers.toml";
     WriteFile(fl_waiver, R"([[waiver]]
-code = "E3023"
+code = "W3023"
 action = "waive"
 )");
 
-    const auto fl_wwarn = dir / "wwarn.f";
-    WriteFile(fl_wwarn, "-Wwarn=bind-unmatched-wildcard\n" + bind_sv.string() + "\n");
-    const auto r_wwarn = RunSvppSplit({"-f", fl_wwarn.string()});
-    EXPECT_EQ(r_wwarn.exit_code, 0) << r_wwarn.out << r_wwarn.err;
-    EXPECT_NE(r_wwarn.err.find("warning[E3023]"), std::string::npos) << r_wwarn.err;
+    const auto fl_werr = dir / "werr.f";
+    WriteFile(fl_werr, "-Werror=bind-unmatched-wildcard\n" + bind_sv.string() + "\n");
+    const auto r_werr = RunSvppSplit({"-f", fl_werr.string()});
+    EXPECT_EQ(r_werr.exit_code, 1) << r_werr.out << r_werr.err;
+    EXPECT_NE(r_werr.err.find("error[W3023]"), std::string::npos) << r_werr.err;
 
     const auto fl_waive = dir / "waive.f";
     WriteFile(fl_waive, "--waivers " + fl_waiver.string() + "\n" + bind_sv.string() + "\n");
     const auto r_waive = RunSvppSplit({"-f", fl_waive.string()});
     EXPECT_EQ(r_waive.exit_code, 0) << r_waive.out << r_waive.err;
-    EXPECT_EQ(r_waive.err.find("E3023"), std::string::npos) << r_waive.err;
+    EXPECT_EQ(r_waive.err.find("W3023"), std::string::npos) << r_waive.err;
 
     const auto fl_strict = dir / "strict.f";
     WriteFile(fl_strict,
               "--waivers " + fl_waiver.string() + "\n--strict-ieee\n" + bind_sv.string() + "\n");
     const auto r_strict = RunSvppSplit({"check", "-f", fl_strict.string()});
     EXPECT_EQ(r_strict.exit_code, 1) << r_strict.out << r_strict.err;
-    EXPECT_NE(r_strict.err.find("error[E3023]"), std::string::npos) << r_strict.err;
+    EXPECT_NE(r_strict.err.find("error[W3023]"), std::string::npos) << r_strict.err;
+
+    const auto dnt_sv = dir / "fl_dnt.sv";
+    WriteFile(dnt_sv, kDefaultNettypeNoneSv);
+    const auto fl_wwarn = dir / "wwarn_e3018.f";
+    WriteFile(fl_wwarn, "-Wwarn=E3018\n" + dnt_sv.string() + "\n");
+    const auto r_wwarn = RunSvppSplit({"-f", fl_wwarn.string()});
+    EXPECT_EQ(r_wwarn.exit_code, 0) << r_wwarn.out << r_wwarn.err;
+    EXPECT_NE(r_wwarn.err.find("warning[E3018]"), std::string::npos) << r_wwarn.err;
   }
 
   std::error_code ec;
@@ -509,7 +553,6 @@ endmodule
     EXPECT_EQ(r.err.find("W1501"), std::string::npos) << r.err;
     EXPECT_NE(r.out.find("INC_VAL=2"), std::string::npos) << r.out;
   }
-  // Verify `sv++ analyze` also honors inline waivers inside `` `include ``d `.svh` files.
   {
     const auto lib_dir = dir / "inc_libs";
     const auto r = RunSvppSplit(
@@ -564,12 +607,12 @@ TEST(SvppDiagWaiverTest, ElaborateCatalogWarningsAndWaiverReport) {
   {
     const auto r = RunSvppSplit({"elaborate", "--list-diagnostics"});
     EXPECT_EQ(r.exit_code, 0) << r.out << r.err;
-    EXPECT_NE(r.out.find("E3023"), std::string::npos) << r.out;
+    EXPECT_NE(r.out.find("W3023"), std::string::npos) << r.out;
     EXPECT_NE(r.out.find("bind-unmatched-wildcard"), std::string::npos) << r.out;
   }
 
-  // 2. 3-step `analyze` -> `elaborate` surfaces `warning[E3023]` under `-Wwarn=E3023`,
-  //    prints `--waiver-report` under `--waivers`, and fails cleanly in strict mode.
+  // 2. 3-step `analyze` -> `elaborate` surfaces `warning[W3023]` by default,
+  //    prints `--waiver-report` under `--waivers`, and fails under `--strict-ieee`.
   const auto lib_dir = dir / "work_libs";
   const auto sv_path = dir / "elab_bind.sv";
   WriteFile(sv_path, kBindUnmatchedSv);
@@ -579,21 +622,22 @@ TEST(SvppDiagWaiverTest, ElaborateCatalogWarningsAndWaiverReport) {
     EXPECT_EQ(r_an.exit_code, 0) << r_an.out << r_an.err;
   }
   {
-    const auto r_strict = RunSvppSplit({"elaborate", "--lib-dir", lib_dir.string(), "-top", "top"});
+    const auto r_strict =
+        RunSvppSplit({"elaborate", "--lib-dir", lib_dir.string(), "-top", "top", "--strict-ieee"});
     EXPECT_EQ(r_strict.exit_code, 1) << r_strict.out << r_strict.err;
-    EXPECT_NE(r_strict.err.find("error[E3023]"), std::string::npos) << r_strict.err;
+    EXPECT_NE(r_strict.err.find("error[W3023]"), std::string::npos) << r_strict.err;
   }
   {
     const auto snap_path = dir / "warn.svppsnap";
-    const auto r_warn = RunSvppSplit({"elaborate", "--lib-dir", lib_dir.string(), "-top", "top",
-                                      "-Wwarn=E3023", "-o", snap_path.string()});
+    const auto r_warn = RunSvppSplit(
+        {"elaborate", "--lib-dir", lib_dir.string(), "-top", "top", "-o", snap_path.string()});
     EXPECT_EQ(r_warn.exit_code, 0) << r_warn.out << r_warn.err;
-    EXPECT_NE(r_warn.err.find("warning[E3023]"), std::string::npos) << r_warn.err;
+    EXPECT_NE(r_warn.err.find("warning[W3023]"), std::string::npos) << r_warn.err;
   }
   {
     const auto waiver_path = dir / "elab_waivers.toml";
     WriteFile(waiver_path, R"([[waiver]]
-code = "E3023"
+code = "W3023"
 action = "waive"
 owner = "dv"
 reason = "optional port in elaborate test"
@@ -603,7 +647,7 @@ reason = "optional port in elaborate test"
         RunSvppSplit({"elaborate", "--lib-dir", lib_dir.string(), "-top", "top", "--waivers",
                       waiver_path.string(), "--waiver-report", "-o", snap_path.string()});
     EXPECT_EQ(r_waive.exit_code, 0) << r_waive.out << r_waive.err;
-    EXPECT_EQ(r_waive.err.find("warning[E3023]"), std::string::npos) << r_waive.err;
+    EXPECT_EQ(r_waive.err.find("warning[W3023]"), std::string::npos) << r_waive.err;
     EXPECT_NE(r_waive.err.find("Waiver report: 1 rules (1 matched, 0 unused"), std::string::npos)
         << r_waive.err;
   }
@@ -612,16 +656,16 @@ reason = "optional port in elaborate test"
     const auto bad_cache_dir = dir / "not_a_dir";
     WriteFile(bad_cache_dir, "blocker");
     const auto r_fail = RunSvppSplit({"elaborate", "--lib-dir", lib_dir.string(), "-top", "top",
-                                      "-Wwarn=E3023", "--cache-dir", bad_cache_dir.string()});
+                                      "--cache-dir", bad_cache_dir.string()});
     EXPECT_NE(r_fail.exit_code, 0) << r_fail.out << r_fail.err;
-    EXPECT_NE(r_fail.err.find("warning[E3023]"), std::string::npos) << r_fail.err;
+    EXPECT_NE(r_fail.err.find("warning[W3023]"), std::string::npos) << r_fail.err;
   }
 
   std::error_code ec;
   std::filesystem::remove_all(dir, ec);
 }
 
-TEST(SvppDiagWaiverTest, WaiverLoadFailureNoEmptyReportRelaxAliasAndErrormaxZero) {
+TEST(SvppDiagWaiverTest, WaiverLoadFailureNoEmptyReportRemovedFlagAndErrormaxZero) {
   const auto dir = MakeTempDir("polish_checks");
   const auto ok_sv = dir / "ok.sv";
   WriteFile(ok_sv, "module top; initial $finish; endmodule\n");
@@ -636,14 +680,10 @@ TEST(SvppDiagWaiverTest, WaiverLoadFailureNoEmptyReportRelaxAliasAndErrormaxZero
     EXPECT_EQ(r.err.find("Waiver report:"), std::string::npos) << r.err;
   }
 
-  // 2. `--relax_svbind` alias matches `-relax_svbind` and `--relax-svbind`.
-  {
-    const auto bind_sv = dir / "alias_bind.sv";
-    WriteFile(bind_sv, kBindUnmatchedSv);
-    const auto r = RunSvppSplit({"--relax_svbind", bind_sv.string()});
-    EXPECT_EQ(r.exit_code, 0) << r.out << r.err;
-    EXPECT_NE(r.err.find("warning[E3023]"), std::string::npos) << r.err;
-    EXPECT_NE(r.out.find("MON clk=1 data=a5 missing=1"), std::string::npos) << r.out;
+  // 2. Removed `-relax_svbind` / `--relax_svbind` / `--relax-svbind` all fail with exit 3.
+  for (const std::string& removed : {"-relax_svbind", "--relax_svbind", "--relax-svbind"}) {
+    const auto r = RunSvppSplit({removed, ok_sv.string()});
+    EXPECT_EQ(r.exit_code, 3) << removed << ": " << r.out << r.err;
   }
 
   // 3. `-errormax 0` disables error truncation (emits all errors with no truncation note).

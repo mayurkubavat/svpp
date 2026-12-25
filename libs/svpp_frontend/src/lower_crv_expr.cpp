@@ -345,57 +345,11 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
                                        .width = chain->leaf->width,
                                        .is_signed = chain->leaf->is_signed});
     }
-    // Packed struct sub-field on a target class field (`hdr.addr`, `sub.hdr.addr`).
-    if (target_cls != nullptr) {
-      std::vector<std::string> tail;
-      const lang::Expr* cur = &expr;
-      while (const auto* m = cur ? std::get_if<lang::MemberExpr>(&cur->node) : nullptr) {
-        tail.push_back(m->member);
-        cur = m->base.get();
-        if (const auto base_ch =
-                cur ? ResolveCrvFieldChain(*cur, target_cls, design_.classes) : std::nullopt;
-            base_ch.has_value() && !base_ch->leaf->class_id.IsValid()) {
-          const ir::SimClassDef* owner = target_cls;
-          if (base_ch->dotted_name.find('.') != std::string::npos) {
-            if (const auto* pm = std::get_if<lang::MemberExpr>(&cur->node); pm && pm->base) {
-              if (const auto pc = ResolveCrvFieldChain(*pm->base, target_cls, design_.classes);
-                  pc.has_value() && pc->leaf->class_id.IsValid()) {
-                owner = &design_.classes[pc->leaf->class_id.Index()];
-              }
-            }
-          }
-          if (owner->id.Index() < class_field_types_.size()) {
-            const auto tit = class_field_types_[owner->id.Index()].find(base_ch->leaf->name);
-            if (tit != class_field_types_[owner->id.Index()].end() &&
-                !tit->second.struct_fields.empty()) {
-              const auto* sfs = &tit->second.struct_fields;
-              const lang::ResolvedStructField* leaf_sf = nullptr;
-              uint32_t acc_lsb = 0u;
-              for (auto it = tail.rbegin(); it != tail.rend(); ++it) {
-                leaf_sf = nullptr;
-                for (const auto& sf : *sfs) {
-                  if (sf.name == *it) {
-                    leaf_sf = &sf;
-                    acc_lsb += sf.lsb_offset;
-                    sfs = &sf.sub_fields;
-                    break;
-                  }
-                }
-                if (leaf_sf == nullptr)
-                  break;
-              }
-              if (leaf_sf != nullptr && leaf_sf->width > 0u) {
-                auto base_ref = make_node(ir::CVarRefExpr{
-                    base_ch->dotted_name, base_ch->leaf->width, base_ch->leaf->is_signed});
-                auto sl = make_node(
-                    ir::CSliceExpr{std::move(base_ref), acc_lsb + leaf_sf->width - 1u, acc_lsb});
-                return leaf_sf->is_signed ? make_node(ir::CCastExpr{0u, true, std::move(sl)}) : sl;
-              }
-            }
-          }
-          break;
-        }
-      }
+    // Packed struct sub-field on a target class field (`hdr.addr`, `sub.hdr.addr`) or
+    // packed-struct array element (`nd[i].z`, `req.nd[i].z`, `nd[r][c].z`).
+    if (auto psm = TryLowerConstraintPackedStructMember(expr, target_cls, adhoc_fields, sidx, fb,
+                                                        pkg_ctx, iter_vars, captures, expr.loc)) {
+      return std::move(*psm);
     }
     if (adhoc_fields != nullptr) {
       if (const auto sc = TryResolveStructMemberChain(expr, sidx, fb);

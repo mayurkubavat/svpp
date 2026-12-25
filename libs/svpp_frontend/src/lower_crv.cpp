@@ -23,6 +23,8 @@ struct ResolvedCrvFieldChain {
 std::optional<ResolvedCrvFieldChain> ResolveCrvFieldChain(
     const lang::Expr& expr, const ir::SimClassDef* root_cls,
     const std::vector<ir::SimClassDef>& classes);
+std::string StripActiveRandReceiverPrefix(std::string_view arr_name,
+                                          const ir::SimClassDef* root_cls);
 
 uint32_t ComputeFlattenedFixedArraySize(const ir::ClassFieldMeta& fm) noexcept;
 const ir::ClassFieldMeta* ResolveForeachTargetField(
@@ -350,8 +352,20 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
           return ir::ConstraintItem{.node = std::move(uq), .loc = item.loc};
         } else if constexpr (std::is_same_v<T, lang::AstForeachConstraint>) {
           std::string arr_name = node.array_name;
-          if (arr_name.starts_with("this.")) {
-            arr_name.erase(0, 5u);
+          bool resolved_from_expr = false;
+          if (node.array_expr != nullptr) {
+            if (const auto ch = ResolveCrvFieldChain(*node.array_expr, target_cls, design_.classes);
+                ch.has_value()) {
+              arr_name = ch->dotted_name;
+              resolved_from_expr = true;
+            }
+          }
+          if (!resolved_from_expr) {
+            if (arr_name.starts_with("this.")) {
+              arr_name.erase(0, 5u);
+            } else {
+              arr_name = StripActiveRandReceiverPrefix(arr_name, target_cls);
+            }
           }
           std::vector<std::pair<size_t, std::string>> vars;
           for (size_t d = 0u; d < node.iter_vars.size(); ++d) {

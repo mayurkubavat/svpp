@@ -731,7 +731,7 @@ ir::ConstraintExprPtr CrvPureFoldSlice(ir::ConstraintExprPtr base, uint32_t msb,
 }
 
 ir::ConstraintExprPtr CrvPureCastFor(ir::ConstraintExprPtr val, uint32_t w, bool sgn) {
-  if (!val || w == 0u || w > 128u)
+  if (!val || w == 0u || w > 4096u)
     return val;
   if (const auto* ce = std::get_if<ir::CConstExpr>(&val->node); ce && ce->value.IsKnown())
     return MkCrv(ir::CConstExpr{ce->value.Resize(w, ce->value.IsSigned()).Resize(w, sgn)},

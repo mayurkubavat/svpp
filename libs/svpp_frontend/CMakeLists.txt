@@ -27,6 +27,7 @@ add_library(
   src/lower_class_spec.cpp
   src/lower_class_param_agg.cpp
   src/lower_const_array_param.cpp
+  src/lower_const_array_param_lookup.cpp
   src/lower_uvm_class.cpp
   src/lower_uvm_class_static.cpp
   src/lower_crv.cpp
@@ -34,6 +35,7 @@ add_library(
   src/lower_crv_expr.cpp
   src/lower_crv_ext.cpp
   src/lower_crv_func.cpp
+  src/lower_crv_func_lhs.cpp
   src/lower_crv_helpers.cpp
   src/lower_static_str.cpp
   src/lower_cov.cpp

@@ -19,6 +19,13 @@ struct ResolvedCrvFieldChain {
   const ir::ClassFieldMeta* leaf = nullptr;
 };
 
+std::optional<ResolvedCrvFieldChain> WalkClassFieldSegs(
+    const ir::SimClassDef* cls, const std::vector<std::string>& segs,
+    const std::vector<ir::SimClassDef>& classes);
+std::optional<ResolvedCrvFieldChain> ResolveCrvFieldChain(
+    const lang::Expr& expr, const ir::SimClassDef* root_cls,
+    const std::vector<ir::SimClassDef>& classes);
+
 namespace {
 
 bool IsCrvArrayField(const ir::ClassFieldMeta& fm) noexcept {
@@ -120,69 +127,7 @@ bool HasLocalRootExpr(const lang::Expr& expr) noexcept {
   return false;
 }
 
-std::optional<ResolvedCrvFieldChain> WalkClassFieldSegs(
-    const ir::SimClassDef* cls, const std::vector<std::string>& segs,
-    const std::vector<ir::SimClassDef>& classes) {
-  if (cls == nullptr || segs.empty()) {
-    return std::nullopt;
-  }
-  std::string dotted;
-  for (size_t i = 0; i < segs.size(); ++i) {
-    const auto fit = cls->field_index.find(segs[i]);
-    if (fit == cls->field_index.end()) {
-      return std::nullopt;
-    }
-    const ir::ClassFieldMeta& fm = cls->fields[fit->second];
-    if (!dotted.empty()) {
-      dotted.push_back('.');
-    }
-    dotted.append(fm.name);
-    if (i + 1u < segs.size()) {
-      if (fm.hvl_kind != ir::HvlKind::kClassObject || !fm.class_id.IsValid() ||
-          fm.class_id.Index() >= classes.size()) {
-        return std::nullopt;
-      }
-      cls = &classes[fm.class_id.Index()];
-    } else {
-      return ResolvedCrvFieldChain{.dotted_name = std::move(dotted), .leaf = &fm};
-    }
-  }
-  return std::nullopt;
-}
-
 }  // namespace
-
-std::optional<ResolvedCrvFieldChain> ResolveCrvFieldChain(
-    const lang::Expr& expr, const ir::SimClassDef* root_cls,
-    const std::vector<ir::SimClassDef>& classes) {
-  if (root_cls == nullptr) {
-    return std::nullopt;
-  }
-  std::vector<std::string> segs;
-  const lang::Expr* cur = &expr;
-  bool rooted = false;
-  for (size_t d = 0; d < 32u && cur != nullptr; ++d) {
-    if (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node); mem != nullptr) {
-      segs.push_back(mem->member);
-      cur = mem->base.get();
-    } else if (std::holds_alternative<lang::ThisExpr>(cur->node)) {
-      rooted = true;
-      break;
-    } else if (const auto* id = std::get_if<lang::IdentExpr>(&cur->node);
-               id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
-      segs.push_back(id->name);
-      rooted = true;
-      break;
-    } else {
-      return std::nullopt;
-    }
-  }
-  if (!rooted || segs.empty()) {
-    return std::nullopt;
-  }
-  std::ranges::reverse(segs);
-  return WalkClassFieldSegs(root_cls, segs, classes);
-}
 
 /// Deep-clones an expression with every `local::` scope prefix stripped so it lowers cleanly
 /// in the caller's scope (supports identifiers, members, general index expressions, slices, calls).
@@ -737,60 +682,6 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryLowerConstraintArrayRed
   }
   return std::make_shared<ir::ConstraintExpr>(
       ir::ConstraintExpr{.node = std::move(red), .loc = loc});
-}
-
-std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryLowerConstraintObjArrayMember(
-    const lang::MemberExpr& mem, const ir::SimClassDef* target_cls,
-    const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
-    std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
-    const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
-    std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc) {
-  if (target_cls == nullptr) {
-    return std::nullopt;
-  }
-  std::vector<std::string> suffix_segs;
-  suffix_segs.push_back(mem.member);
-  const lang::Expr* cur = mem.base.get();
-  const lang::IndexExpr* arr_ix = nullptr;
-  for (size_t d = 0; d < 32u && cur != nullptr; ++d) {
-    if (const auto* m = std::get_if<lang::MemberExpr>(&cur->node); m != nullptr) {
-      suffix_segs.push_back(m->member);
-      cur = m->base.get();
-    } else if (const auto* ix = std::get_if<lang::IndexExpr>(&cur->node); ix != nullptr) {
-      arr_ix = ix;
-      break;
-    } else {
-      return std::nullopt;
-    }
-  }
-  if (arr_ix == nullptr || suffix_segs.empty()) {
-    return std::nullopt;
-  }
-  const auto arr_chain = ResolveCrvFieldChain(*arr_ix->base, target_cls, design_.classes);
-  if (!arr_chain.has_value() || !IsCrvArrayField(*arr_chain->leaf) ||
-      !arr_chain->leaf->class_id.IsValid() ||
-      arr_chain->leaf->class_id.Index() >= design_.classes.size()) {
-    return std::nullopt;
-  }
-  std::ranges::reverse(suffix_segs);
-  auto walked = WalkClassFieldSegs(&design_.classes[arr_chain->leaf->class_id.Index()], suffix_segs,
-                                   design_.classes);
-  if (!walked.has_value()) {
-    return std::nullopt;
-  }
-  auto idx_res = LowerConstraintExpr(*arr_ix->index, target_cls, adhoc_fields, sidx, fb, pkg_ctx,
-                                     iter_vars, captures);
-  if (!idx_res.has_value()) {
-    return std::unexpected(std::move(idx_res).error());
-  }
-  return std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{
-      .node = ir::CArrayIndexExpr{.array_name = arr_chain->dotted_name,
-                                  .index = std::move(*idx_res),
-                                  .elem_width = walked->leaf->width,
-                                  .elem_signed = walked->leaf->is_signed,
-                                  .field_suffix = std::move(walked->dotted_name)},
-      .loc = loc,
-  });
 }
 
 }  // namespace svpp::frontend::detail
