@@ -339,6 +339,72 @@ struct OracleEval {
               }
             }
             return Logic4::FromU64(1, 0u, false);
+          } else if constexpr (std::is_same_v<T, svpp::ir::CLoopFoldExpr>) {
+            auto mask_w = [](uint32_t w) -> uint64_t {
+              const uint32_t ew = std::clamp(w, 1u, 64u);
+              return (ew >= 64u) ? ~uint64_t{0} : ((uint64_t{1} << ew) - 1u);
+            };
+            auto wrap_bits = [&](uint64_t raw, uint32_t w, bool sgn) -> int64_t {
+              const uint32_t ew = std::clamp(w, 1u, 64u);
+              const uint64_t m = mask_w(ew);
+              uint64_t v = raw & m;
+              if (sgn && ew < 64u && (v & (uint64_t{1} << (ew - 1u))) != 0u)
+                v |= ~m;
+              return static_cast<int64_t>(v);
+            };
+            const uint64_t init_u =
+                Eval(*node.init_expr).Resize(64, node.iter_signed).ToU64().value_or(0);
+            const Logic4 lim_val = Eval(*node.limit_expr);
+            const uint32_t lim_w = std::clamp(lim_val.Width(), 1u, 64u);
+            const uint64_t lim_u = lim_val.Resize(64, lim_val.IsSigned()).ToU64().value_or(0);
+            const uint64_t step_u = Eval(*node.step_expr).Resize(64, true).ToU64().value_or(0);
+            std::vector<int64_t> iters;
+            int64_t cur = wrap_bits(init_u, node.iter_width, node.iter_signed);
+            const uint32_t cw = std::clamp(node.cmp_width, 1u, 64u);
+            auto cond_ok = [&](int64_t k) -> bool {
+              if (node.cond_signed) {
+                const int64_t a = wrap_bits(static_cast<uint64_t>(k), cw, true);
+                const int64_t b = wrap_bits(lim_u, cw, true);
+                if (node.cond_op == svpp::ir::CBinaryOp::kLt)
+                  return a < b;
+                if (node.cond_op == svpp::ir::CBinaryOp::kLe)
+                  return a <= b;
+                if (node.cond_op == svpp::ir::CBinaryOp::kGt)
+                  return a > b;
+                if (node.cond_op == svpp::ir::CBinaryOp::kGe)
+                  return a >= b;
+                return a != b;
+              }
+              const uint64_t m = mask_w(cw);
+              const uint64_t a = (static_cast<uint64_t>(k) & mask_w(node.iter_width)) & m;
+              const uint64_t b = (lim_u & mask_w(lim_w)) & m;
+              if (node.cond_op == svpp::ir::CBinaryOp::kLt)
+                return a < b;
+              if (node.cond_op == svpp::ir::CBinaryOp::kLe)
+                return a <= b;
+              if (node.cond_op == svpp::ir::CBinaryOp::kGt)
+                return a > b;
+              if (node.cond_op == svpp::ir::CBinaryOp::kGe)
+                return a >= b;
+              return a != b;
+            };
+            while (step_u != 0u && cond_ok(cur) && iters.size() < node.max_iters) {
+              iters.push_back(cur);
+              cur =
+                  wrap_bits(static_cast<uint64_t>(cur) + step_u, node.iter_width, node.iter_signed);
+            }
+            Logic4 acc = Eval(*node.init_acc);
+            auto sub_env = env;
+            const size_t n_it = iters.size();
+            for (size_t idx = 0u; idx < n_it; ++idx) {
+              const int64_t k = node.reverse_fold ? iters[n_it - 1u - idx] : iters[idx];
+              sub_env[node.iter_var] = Logic4::FromI64(node.iter_width, k, node.iter_signed);
+              sub_env[node.acc_var] = acc;
+              acc = OracleEval{sub_env}.Eval(*node.body_expr);
+            }
+            const uint32_t rw = std::max(acc.Width(), context_width);
+            const bool rs = context_signed.value_or(acc.IsSigned());
+            return acc.Resize(rw, rs);
           } else {
             return Logic4::FromU64(1, 1u, false);
           }

@@ -29,10 +29,11 @@ bool ExprReferencesConstraintTarget(
     const std::vector<ir::SimClassDef>& classes,
     const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
     const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars);
-ir::ConstraintExprPtr TryLowerTargetFieldQuery(std::string_view fn, const lang::Expr& arg,
-                                               const ir::SimClassDef* target_cls,
-                                               const std::vector<ir::SimClassDef>& classes,
-                                               int64_t dim, SourceLoc loc);
+ir::ConstraintExprPtr TryLowerTargetFieldQuery(
+    std::string_view fn, const lang::Expr& arg, const ir::SimClassDef* target_cls,
+    const std::vector<ir::SimClassDef>& classes,
+    const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields, int64_t dim,
+    SourceLoc loc);
 ir::ConstraintExprPtr BuildFlattenedMultiDimIndexExpr(
     std::span<const ir::ClassFieldDim> udims, std::vector<ir::ConstraintExprPtr> lowered_idxs,
     SourceLoc loc);
@@ -95,6 +96,21 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
   auto capture_outer = [&](const lang::Expr& cap_expr,
                            const std::string& hint_name) -> Result<ir::ConstraintExprPtr> {
     return CaptureOuterConstraintExpr(cap_expr, hint_name, sidx, fb, pkg_ctx, captures, expr.loc);
+  };
+  auto normalize_adhoc_idx = [&](const ir::RandFieldDecl& af,
+                                 ir::ConstraintExprPtr ie) -> ir::ConstraintExprPtr {
+    if (!af.is_dynamic_array && af.fixed_array_size > 0u) {
+      if (af.fixed_array_descending) {
+        auto hi = make_node(ir::CConstExpr{Logic4::FromI64(
+            32u, af.fixed_array_lo + static_cast<int64_t>(af.fixed_array_size) - 1, true)});
+        return make_node(ir::CBinaryExpr{ir::CBinaryOp::kSub, std::move(hi), std::move(ie)});
+      }
+      if (af.fixed_array_lo != 0) {
+        auto lo = make_node(ir::CConstExpr{Logic4::FromI64(32u, af.fixed_array_lo, true)});
+        return make_node(ir::CBinaryExpr{ir::CBinaryOp::kSub, std::move(ie), std::move(lo)});
+      }
+    }
+    return ie;
   };
   auto resolve_target_array_name = [&](const lang::Expr& base) -> std::optional<std::string> {
     if (const auto ch = ResolveCrvFieldChain(base, target_cls, design_.classes);
@@ -362,6 +378,26 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
                                        sc->lsb_offset + sc->width - 1u, sc->lsb_offset});
           return sc->is_signed ? make_node(ir::CCastExpr{0u, true, std::move(sl)}) : sl;
         }
+        if (std::holds_alternative<lang::IndexExpr>(sc->root_expr->node)) {
+          auto [arr_base, idxs] = UnwindIndexExprChain(*sc->root_expr);
+          if (const auto* aid = arr_base ? std::get_if<lang::IdentExpr>(&arr_base->node) : nullptr;
+              aid != nullptr && aid->package_scope.empty() && aid->scope_chain.empty() &&
+              idxs.size() == 1u && adhoc_fields->contains(aid->name)) {
+            const auto& af = adhoc_fields->at(aid->name);
+            const uint32_t ew = std::max<uint32_t>(1u, af.elem_width);
+            const auto* rrt = InferBaseStructType(*sc->root_expr, sidx, fb);
+            if (af.is_array && rrt != nullptr && rrt->is_packed && !rrt->is_tagged_union &&
+                sc->lsb_offset <= ew && sc->width <= ew - sc->lsb_offset) {
+              SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr ie, lower_sub(*idxs[0]));
+              ie = normalize_adhoc_idx(af, std::move(ie));
+              auto elem =
+                  make_node(ir::CArrayIndexExpr{af.name, std::move(ie), ew, af.elem_signed, {}});
+              auto sl = make_node(
+                  ir::CSliceExpr{std::move(elem), sc->lsb_offset + sc->width - 1u, sc->lsb_offset});
+              return sc->is_signed ? make_node(ir::CCastExpr{0u, true, std::move(sl)}) : sl;
+            }
+          }
+        }
       }
     }
     if (sidx.has_value() || fb != nullptr)
@@ -387,6 +423,21 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
             chain->leaf->elem_width,
             chain->leaf->elem_signed,
             {}});
+      }
+    }
+    if (adhoc_fields != nullptr && idxs.size() == 1u) {
+      if (const auto* aid = cur_base ? std::get_if<lang::IdentExpr>(&cur_base->node) : nullptr;
+          aid != nullptr && aid->package_scope.empty() && aid->scope_chain.empty()) {
+        if (const auto ait = adhoc_fields->find(aid->name);
+            ait != adhoc_fields->end() && ait->second.is_array) {
+          SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr ie, lower_sub(*idxs[0]));
+          ie = normalize_adhoc_idx(ait->second, std::move(ie));
+          return make_node(ir::CArrayIndexExpr{ait->second.name,
+                                               std::move(ie),
+                                               std::max<uint32_t>(1u, ait->second.elem_width),
+                                               ait->second.elem_signed,
+                                               {}});
+        }
       }
     }
     auto lower_const_arr_idx = [&](const std::vector<Logic4>& celems,
@@ -645,8 +696,8 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         }
       if (cid->name == "$bits" && call->args.size() == 1u && call->args[0]) {
         const lang::Expr& arg = *call->args[0];
-        if (auto tq =
-                TryLowerTargetFieldQuery("$bits", arg, target_cls, design_.classes, 1, expr.loc))
+        if (auto tq = TryLowerTargetFieldQuery("$bits", arg, target_cls, design_.classes,
+                                               adhoc_fields, 1, expr.loc))
           return tq;
         if (const auto* aid = std::get_if<lang::IdentExpr>(&arg.node);
             aid && aid->package_scope.empty() && aid->scope_chain.empty()) {
@@ -654,11 +705,8 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
             return make_node(ir::CConstExpr{Logic4::FromU64(32u, iit->second.first, true)});
           if (adhoc_fields && adhoc_fields->contains(aid->name)) {
             const auto& af = adhoc_fields->at(aid->name);
-            const uint64_t bw = (af.is_array && !af.is_dynamic_array && af.fixed_array_size > 0u)
-                                    ? static_cast<uint64_t>(af.fixed_array_size) *
-                                          std::max<uint32_t>(1u, af.elem_width)
-                                    : std::max<uint32_t>(1u, af.width);
-            return make_node(ir::CConstExpr{Logic4::FromU64(32u, bw, true)});
+            return make_node(
+                ir::CConstExpr{Logic4::FromU64(32u, std::max<uint32_t>(1u, af.width), true)});
           }
         }
         if (auto bits_e = TryLowerBitsCall(*call, sidx, fb, pkg_ctx, expr.loc); bits_e && *bits_e)
@@ -681,7 +729,7 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
                                 ? EvalStaticI64(*call->args[1], eval_sidx, fb).value_or(1)
                                 : 1;
         if (auto tq = TryLowerTargetFieldQuery(cid->name, *call->args[0], target_cls,
-                                               design_.classes, dim, expr.loc))
+                                               design_.classes, adhoc_fields, dim, expr.loc))
           return tq;
         SVPP_ASSIGN_OR_RETURN(lang::Expr stripped_call, CloneWithoutLocalPrefix(expr));
         const auto* scall = std::get_if<lang::CallExpr>(&stripped_call.node);

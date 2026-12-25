@@ -327,6 +327,20 @@ std::optional<uint32_t> Lowerer::ResolvePureConstraintCallee(const lang::Expr& c
       }
     }
   }
+  if (!cs.has_value() && eff_cls != nullptr && eff_cls->id.IsValid() &&
+      eff_cls->id.Index() < class_owner_inst_by_id_.size()) {
+    if (const lang::ElaboratedInstance* owner_inst = class_owner_inst_by_id_[eff_cls->id.Index()];
+        owner_inst != nullptr) {
+      for (size_t si = 0u; si < scopes_.size(); ++si) {
+        if (scopes_[si].elab == owner_inst) {
+          if (auto r = ResolveCallee(*eff_ce, si, eff_cp); r.has_value()) {
+            return *r;
+          }
+          break;
+        }
+      }
+    }
+  }
   return std::nullopt;
 }
 

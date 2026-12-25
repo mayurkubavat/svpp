@@ -397,6 +397,13 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
                 .loc = item.loc};
           const ir::ClassFieldMeta* fe_fm =
               ResolveForeachTargetField(arr_name, target_cls, design_.classes);
+          const ir::RandFieldDecl* fe_adhoc = nullptr;
+          if (fe_fm == nullptr && adhoc_fields != nullptr) {
+            if (const auto ait = adhoc_fields->find(arr_name);
+                ait != adhoc_fields->end() && ait->second.is_array) {
+              fe_adhoc = &ait->second;
+            }
+          }
           ir::ConstraintItem cur;
           for (size_t k = vars.size(); k-- > 0u;) {
             const auto& [dim_idx, var_name] = vars[k];
@@ -407,6 +414,11 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
               const auto& ud = fe_fm->unpacked_dims[dim_idx];
               fe.array_name = fmt::format("__fixed:{}:{}:{}", ud.fixed_lo, ud.fixed_size,
                                           ud.fixed_descending ? 1 : 0);
+            } else if (fe_adhoc != nullptr && dim_idx == 0u && !fe_adhoc->is_dynamic_array &&
+                       fe_adhoc->fixed_array_size > 0u) {
+              fe.array_name =
+                  fmt::format("__fixed:{}:{}:{}", fe_adhoc->fixed_array_lo,
+                              fe_adhoc->fixed_array_size, fe_adhoc->fixed_array_descending ? 1 : 0);
             } else {
               fe.array_name = arr_name;
             }
@@ -450,6 +462,176 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
             .qual = ir::RandQualifier::kRand,
             .loc = call.args[i]->loc,
         };
+        auto is_rand_packable_elem_type = [&](const lang::ResolvedType& rt) -> bool {
+          if (!rt.is_packed || rt.is_tagged_union) {
+            return false;
+          }
+          if (rt.kind == lang::BaseTypeKind::kReal || rt.kind == lang::BaseTypeKind::kString ||
+              rt.kind == lang::BaseTypeKind::kChandle || rt.kind == lang::BaseTypeKind::kEvent ||
+              rt.kind == lang::BaseTypeKind::kVoid ||
+              rt.kind == lang::BaseTypeKind::kVirtualInterface ||
+              rt.kind == lang::BaseTypeKind::kUnionTagged) {
+            return false;
+          }
+          return ClassifyHvlKind(rt, {}, sidx) == ir::HvlKind::kNone;
+        };
+        auto set_hvl_array_meta = [&](ir::HvlKind hk, ClassId cid, ir::HvlKind ek, bool estr,
+                                      bool ereal, uint32_t fsz, int64_t flo, bool fdesc,
+                                      uint32_t ew, bool esgn, bool elem_type_ok) {
+          const bool supported_hk = (hk == ir::HvlKind::kDynArray || hk == ir::HvlKind::kQueue ||
+                                     (hk == ir::HvlKind::kFixedArrayRef && fsz > 0u));
+          if (elem_type_ok && supported_hk && !cid.IsValid() && ek == ir::HvlKind::kNone && !estr &&
+              !ereal) {
+            const uint32_t elem_w = std::max<uint32_t>(1u, ew);
+            decl.is_array = true;
+            decl.is_dynamic_array = (fsz == 0u);
+            decl.fixed_array_size = fsz;
+            decl.fixed_array_lo = flo;
+            decl.fixed_array_descending = fdesc;
+            decl.elem_width = elem_w;
+            decl.elem_signed = esgn;
+            decl.width = elem_w;
+            decl.is_signed = esgn;
+          }
+        };
+        bool is_array_target = false;
+        if (const auto* ll = std::get_if<ir::LocalLval>(&lv.target);
+            ll != nullptr && !ll->slice.has_value() && fb != nullptr && fb->slots != nullptr &&
+            ll->slot < fb->slots->size()) {
+          const ir::LocalSlotMeta& lm = (*fb->slots)[ll->slot];
+          is_array_target =
+              (lm.hvl_kind == ir::HvlKind::kDynArray || lm.hvl_kind == ir::HvlKind::kQueue ||
+               lm.hvl_kind == ir::HvlKind::kFixedArrayRef ||
+               lm.hvl_kind == ir::HvlKind::kAssocArray);
+          bool ok_elem = lm.embedded_handle_offsets.empty();
+          if (const auto dit = fb->slot_unpacked_dims.find(ll->slot);
+              dit != fb->slot_unpacked_dims.end() && dit->second > 1u) {
+            ok_elem = false;
+          }
+          if (ok_elem) {
+            if (const auto tit = fb->type_by_name.find(lm.name); tit != fb->type_by_name.end()) {
+              ok_elem = is_rand_packable_elem_type(tit->second);
+            }
+          }
+          set_hvl_array_meta(lm.hvl_kind, lm.class_id, lm.hvl_elem_kind, lm.hvl_elem_is_string,
+                             lm.hvl_elem_is_real, lm.fixed_array_size, lm.fixed_array_lo,
+                             lm.fixed_array_descending, lm.hvl_elem_width, lm.hvl_elem_signed,
+                             ok_elem);
+        } else if (const auto* sl = std::get_if<ir::SignalLval>(&lv.target);
+                   sl != nullptr && !sl->slice.has_value() && sl->signal.IsValid() &&
+                   sl->signal.Index() < design_.signals.size()) {
+          const ir::SimSignal& sig = design_.signals[sl->signal.Index()];
+          is_array_target =
+              (sig.hvl_kind == ir::HvlKind::kDynArray || sig.hvl_kind == ir::HvlKind::kQueue ||
+               sig.hvl_kind == ir::HvlKind::kAssocArray);
+          bool ok_elem = true;
+          if (fb != nullptr) {
+            if (const auto dit = fb->static_sig_unpacked_dims.find(sl->signal.raw);
+                dit != fb->static_sig_unpacked_dims.end() && dit->second > 1u) {
+              ok_elem = false;
+            }
+            if (ok_elem) {
+              if (const auto tit = fb->static_types.find(sig.name); tit != fb->static_types.end()) {
+                ok_elem = is_rand_packable_elem_type(tit->second);
+              }
+            }
+          }
+          if (ok_elem && sidx.has_value() && *sidx < scopes_.size()) {
+            if (const auto tit = scopes_[*sidx].signal_types.find(sig.name);
+                tit != scopes_[*sidx].signal_types.end()) {
+              ok_elem = is_rand_packable_elem_type(tit->second);
+            }
+          }
+          if (ok_elem && sig.scope.IsValid() && sig.scope.Index() < scopes_.size()) {
+            if (const auto tit = scopes_[sig.scope.Index()].signal_types.find(sig.name);
+                tit != scopes_[sig.scope.Index()].signal_types.end()) {
+              ok_elem = is_rand_packable_elem_type(tit->second);
+            }
+          }
+          set_hvl_array_meta(sig.hvl_kind, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_string,
+                             sig.hvl_elem_is_real, sig.fixed_array_size, sig.fixed_array_lo,
+                             sig.fixed_array_descending, sig.hvl_elem_width, sig.hvl_elem_signed,
+                             ok_elem);
+        } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lv.target);
+                   ofl != nullptr && !ofl->slice.has_value()) {
+          const ir::SimClassDef* ocdef = nullptr;
+          if (const auto* mem = std::get_if<lang::MemberExpr>(&call.args[i]->node);
+              mem != nullptr && mem->base != nullptr) {
+            ocdef = InferClassDefOfExpr(*mem->base, sidx, fb);
+          } else if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+            ocdef = &design_.classes[current_class_.Index()];
+          }
+          if (ocdef != nullptr) {
+            if (const auto fit = ocdef->field_index.find(ofl->field_name);
+                fit != ocdef->field_index.end()) {
+              const ir::ClassFieldMeta& fm = ocdef->fields[fit->second];
+              const bool is_arr_q = fm.is_array || fm.hvl_kind == ir::HvlKind::kDynArray ||
+                                    fm.hvl_kind == ir::HvlKind::kQueue;
+              is_array_target = is_arr_q || fm.hvl_kind == ir::HvlKind::kAssocArray;
+              bool ok_elem = !fm.hvl_elem_is_handle && !fm.hvl_elem_is_real &&
+                             fm.embedded_handle_offsets.empty() && fm.unpacked_dims.size() <= 1u;
+              if (ok_elem && ocdef->id.Index() < class_field_types_.size()) {
+                if (const auto tit = class_field_types_[ocdef->id.Index()].find(fm.name);
+                    tit != class_field_types_[ocdef->id.Index()].end()) {
+                  ok_elem = is_rand_packable_elem_type(tit->second);
+                }
+              }
+              if (ok_elem && is_arr_q && !fm.class_id.IsValid() &&
+                  fm.hvl_elem_kind == ir::HvlKind::kNone && !fm.hvl_elem_is_string) {
+                const uint32_t elem_w = std::max<uint32_t>(1u, fm.elem_width);
+                const uint32_t flat_sz = ComputeFlattenedFixedArraySize(fm);
+                decl.is_array = true;
+                decl.is_dynamic_array = fm.is_dynamic_array || (fm.hvl_kind == ir::HvlKind::kQueue);
+                decl.fixed_array_size = flat_sz;
+                decl.fixed_array_lo = fm.fixed_array_lo;
+                decl.fixed_array_descending = fm.fixed_array_descending;
+                decl.elem_width = elem_w;
+                decl.elem_signed = fm.elem_signed;
+                decl.width = elem_w;
+                decl.is_signed = fm.elem_signed;
+              }
+            }
+          }
+        } else if (const auto* al = std::get_if<ir::ArrayLval>(&lv.target);
+                   al != nullptr && al->indices.empty() && !al->slice.has_value() &&
+                   al->array.IsValid() && al->array.Index() < design_.arrays.size()) {
+          const ir::SimArray& sa = design_.arrays[al->array.Index()];
+          is_array_target = true;
+          bool ok_elem = true;
+          if (sa.scope.IsValid() && sa.scope.Index() < scopes_.size()) {
+            if (const auto tit = scopes_[sa.scope.Index()].array_elem_types.find(sa.name);
+                tit != scopes_[sa.scope.Index()].array_elem_types.end()) {
+              ok_elem = is_rand_packable_elem_type(tit->second);
+            }
+          }
+          if (ok_elem && sidx.has_value() && *sidx < scopes_.size()) {
+            if (const auto tit = scopes_[*sidx].array_elem_types.find(sa.name);
+                tit != scopes_[*sidx].array_elem_types.end()) {
+              ok_elem = is_rand_packable_elem_type(tit->second);
+            }
+          }
+          if (ok_elem && sa.hvl_elem_kind == ir::HvlKind::kNone && sa.dims.size() == 1u &&
+              sa.total_elems > 0u) {
+            const uint32_t elem_w = std::max<uint32_t>(1u, sa.elem_width);
+            decl.is_array = true;
+            decl.is_dynamic_array = false;
+            decl.fixed_array_size = sa.total_elems;
+            decl.fixed_array_lo = std::min(sa.dims[0].left, sa.dims[0].right);
+            decl.fixed_array_descending = (sa.dims[0].left > sa.dims[0].right);
+            decl.elem_width = elem_w;
+            decl.elem_signed = sa.elem_signed;
+            decl.width = elem_w;
+            decl.is_signed = sa.elem_signed;
+          }
+        }
+        if (is_array_target && !decl.is_array) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kUnsupportedConstruct,
+              fmt::format("unsupported array target '{}' in std::randomize() (only 1-D packed "
+                          "integral/struct arrays are supported)",
+                          tname),
+              call.args[i]->loc));
+        }
         adhoc_map.emplace(tname, decl);
         re.std_targets.push_back(std::move(lv));
         re.std_target_names.push_back(tname);

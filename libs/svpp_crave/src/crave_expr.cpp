@@ -67,75 +67,6 @@ Logic4 DecodeCraveBitsImpl(std::string_view bits, uint32_t width, bool is_signed
   return out;
 }
 
-/// @brief Checked signed 64-bit addition returning `std::nullopt` on overflow.
-[[nodiscard]] std::optional<int64_t> CheckedAddI64(int64_t a, int64_t b) noexcept {
-  if ((b > 0 && a > std::numeric_limits<int64_t>::max() - b) ||
-      (b < 0 && a < std::numeric_limits<int64_t>::min() - b)) {
-    return std::nullopt;
-  }
-  return a + b;
-}
-
-/// @brief Checked signed 64-bit subtraction returning `std::nullopt` on overflow.
-[[nodiscard]] std::optional<int64_t> CheckedSubI64(int64_t a, int64_t b) noexcept {
-  if ((b < 0 && a > std::numeric_limits<int64_t>::max() + b) ||
-      (b > 0 && a < std::numeric_limits<int64_t>::min() + b)) {
-    return std::nullopt;
-  }
-  return a - b;
-}
-
-/// @brief Checked signed 64-bit multiplication returning `std::nullopt` on overflow.
-[[nodiscard]] std::optional<int64_t> CheckedMulI64(int64_t a, int64_t b) noexcept {
-  if (a == 0 || b == 0) {
-    return int64_t{0};
-  }
-  constexpr int64_t kMax = std::numeric_limits<int64_t>::max();
-  constexpr int64_t kMin = std::numeric_limits<int64_t>::min();
-  if (a == -1) {
-    return (b == kMin) ? std::nullopt : std::optional<int64_t>(-b);
-  }
-  if (b == -1) {
-    return (a == kMin) ? std::nullopt : std::optional<int64_t>(-a);
-  }
-  if (a > 0) {
-    if (b > 0) {
-      if (a > kMax / b) {
-        return std::nullopt;
-      }
-    } else {
-      if (b < kMin / a) {
-        return std::nullopt;
-      }
-    }
-  } else {
-    if (b > 0) {
-      if (a < kMin / b) {
-        return std::nullopt;
-      }
-    } else {
-      if (a < kMax / b) {
-        return std::nullopt;
-      }
-    }
-  }
-  return a * b;
-}
-
-/// @brief Checked signed 64-bit left shift returning `std::nullopt` on negative/oversized/overflow.
-[[nodiscard]] std::optional<int64_t> CheckedShlI64(int64_t a, int64_t shift) noexcept {
-  if (shift < 0 || shift >= 64) {
-    return std::nullopt;
-  }
-  if (a == 0 || shift == 0) {
-    return a;
-  }
-  if (shift == 63) {
-    return (a == -1) ? std::optional<int64_t>(std::numeric_limits<int64_t>::min()) : std::nullopt;
-  }
-  return CheckedMulI64(a, static_cast<int64_t>(uint64_t{1} << static_cast<unsigned>(shift)));
-}
-
 /// @brief Binds a fresh CRAVE helper variable of `(width, is_signed)` equal to `rhs`.
 /// Emits a definitional `__cast_<tag>_<id>` hard constraint so CRAVE's `FixWidthVisitor`
 /// propagates the exact target width and signedness without altering satisfiability.
@@ -265,121 +196,6 @@ std::string ArrayElemKey(std::string_view arr_name, size_t idx) {
   return fmt::format("{}__elem_{}", arr_name, idx);
 }
 
-std::optional<int64_t> TryEvalConstI64(const ir::ConstraintExpr& expr,
-                                       const std::unordered_map<std::string, Logic4>& state_values,
-                                       const std::unordered_map<std::string, int64_t>& iter_env,
-                                       const std::unordered_map<std::string, size_t>& array_sizes) {
-  return std::visit(
-      [&](const auto& node) -> std::optional<int64_t> {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ir::CConstExpr>) {
-          return static_cast<int64_t>(
-              node.value.Resize(64, node.value.IsSigned()).ToU64().value_or(0));
-        } else if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
-          if (const auto iit = iter_env.find(node.name); iit != iter_env.end()) {
-            return iit->second;
-          }
-          if (const auto sit = state_values.find(node.name); sit != state_values.end()) {
-            return static_cast<int64_t>(
-                sit->second.Resize(64, sit->second.IsSigned()).ToU64().value_or(0));
-          }
-          return std::nullopt;
-        } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
-          if (const auto it = array_sizes.find(node.array_name); it != array_sizes.end()) {
-            if (it->second > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
-              return std::nullopt;
-            }
-            return static_cast<int64_t>(it->second);
-          }
-          return std::nullopt;
-        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
-          if (!node.operand) {
-            return std::nullopt;
-          }
-          const auto v = TryEvalConstI64(*node.operand, state_values, iter_env, array_sizes);
-          if (!v.has_value()) {
-            return std::nullopt;
-          }
-          switch (node.op) {
-            case ir::CUnaryOp::kPlus:
-              return v;
-            case ir::CUnaryOp::kMinus:
-              if (*v == std::numeric_limits<int64_t>::min()) {
-                return std::nullopt;
-              }
-              return -*v;
-            case ir::CUnaryOp::kBitNot:
-              return static_cast<int64_t>(~static_cast<uint64_t>(*v));
-            case ir::CUnaryOp::kLogNot:
-              return (*v == 0) ? 1 : 0;
-            default:
-              return std::nullopt;
-          }
-        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
-          if (!node.lhs || !node.rhs) {
-            return std::nullopt;
-          }
-          const auto lv = TryEvalConstI64(*node.lhs, state_values, iter_env, array_sizes);
-          const auto rv = TryEvalConstI64(*node.rhs, state_values, iter_env, array_sizes);
-          if (!lv.has_value() || !rv.has_value()) {
-            return std::nullopt;
-          }
-          switch (node.op) {
-            case ir::CBinaryOp::kAdd:
-              return CheckedAddI64(*lv, *rv);
-            case ir::CBinaryOp::kSub:
-              return CheckedSubI64(*lv, *rv);
-            case ir::CBinaryOp::kMul:
-              return CheckedMulI64(*lv, *rv);
-            case ir::CBinaryOp::kDiv:
-              if (*rv == 0 || (*lv == std::numeric_limits<int64_t>::min() && *rv == -1)) {
-                return std::nullopt;
-              }
-              return *lv / *rv;
-            case ir::CBinaryOp::kMod:
-              if (*rv == 0 || (*lv == std::numeric_limits<int64_t>::min() && *rv == -1)) {
-                return std::nullopt;
-              }
-              return *lv % *rv;
-            case ir::CBinaryOp::kShl:
-            case ir::CBinaryOp::kAShl:
-              return CheckedShlI64(*lv, *rv);
-            case ir::CBinaryOp::kShr: {
-              if (*rv < 0) {
-                return std::nullopt;
-              }
-              if (*rv >= 64) {
-                return 0;
-              }
-              return static_cast<int64_t>(static_cast<uint64_t>(*lv) >> static_cast<unsigned>(*rv));
-            }
-            case ir::CBinaryOp::kAShr: {
-              if (*rv < 0) {
-                return std::nullopt;
-              }
-              if (*rv >= 64) {
-                return (*lv < 0) ? -1 : 0;
-              }
-              const auto s = static_cast<unsigned>(*rv);
-              if (s == 0u) {
-                return lv;
-              }
-              const uint64_t shifted = static_cast<uint64_t>(*lv) >> s;
-              if (*lv < 0) {
-                return static_cast<int64_t>(shifted | (~uint64_t{0} << (64u - s)));
-              }
-              return static_cast<int64_t>(shifted);
-            }
-            default:
-              return std::nullopt;
-          }
-        } else {
-          return std::nullopt;
-        }
-      },
-      expr.node);
-}
-
 Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::ConstraintExpr& expr) {
   return std::visit(
       [&](const auto& node) -> Result<crave::NodePtr> {
@@ -387,9 +203,16 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
         if constexpr (std::is_same_v<T, ir::CConstExpr>) {
           return MakeCraveConstant(node.value);
         } else if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
+          if (const auto eit = lc.expr_env.find(node.name); eit != lc.expr_env.end()) {
+            return eit->second;
+          }
           if (const auto iit = lc.iter_env.find(node.name); iit != lc.iter_env.end()) {
-            return crave::NodePtr(
-                new crave::Constant(static_cast<uint64_t>(iit->second), 32u, true));
+            const uint32_t w = std::max<uint32_t>(1u, node.width);
+            if (w <= 64u) {
+              return crave::NodePtr(new crave::Constant(
+                  static_cast<uint64_t>(iit->second) & MaskForWidth(w), w, node.is_signed));
+            }
+            return MakeCraveConstant(Logic4::FromI64(w, iit->second, node.is_signed));
           }
           if (const auto vit = lc.vars.find(node.name); vit != lc.vars.end()) {
             return vit->second.node;
@@ -770,6 +593,8 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
             return crave::NodePtr(new crave::Constant(false));
           }
           return crave::NodePtr(new crave::SelfDeterminedExpr(acc));
+        } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
+          return LowerLoopFoldExpr(lc, node, expr.loc);
         }
       },
       expr.node);

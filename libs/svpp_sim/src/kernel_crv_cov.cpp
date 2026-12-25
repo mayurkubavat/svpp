@@ -135,6 +135,32 @@ ir::ConstraintExprPtr CloneConstraintExprWithPrefix(
             });
           }
           return out;
+        } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
+          auto next_iters = bound_iters;
+          if (!node.iter_var.empty()) {
+            next_iters.insert(node.iter_var);
+          }
+          if (!node.acc_var.empty()) {
+            next_iters.insert(node.acc_var);
+          }
+          return ir::CLoopFoldExpr{
+              .iter_var = node.iter_var,
+              .iter_width = node.iter_width,
+              .iter_signed = node.iter_signed,
+              .init_expr = CloneConstraintExprWithPrefix(node.init_expr, prefix, bound_iters),
+              .limit_expr = CloneConstraintExprWithPrefix(node.limit_expr, prefix, bound_iters),
+              .cond_op = node.cond_op,
+              .cond_signed = node.cond_signed,
+              .cmp_width = node.cmp_width,
+              .step_expr = CloneConstraintExprWithPrefix(node.step_expr, prefix, bound_iters),
+              .acc_var = node.acc_var,
+              .result_width = node.result_width,
+              .result_signed = node.result_signed,
+              .reverse_fold = node.reverse_fold,
+              .init_acc = CloneConstraintExprWithPrefix(node.init_acc, prefix, bound_iters),
+              .body_expr = CloneConstraintExprWithPrefix(node.body_expr, prefix, next_iters),
+              .max_iters = node.max_iters,
+          };
         }
       },
       expr->node);
@@ -488,6 +514,216 @@ void Kernel::Impl::ExecCrvModeStmt(const ir::SimDesign& design, const StateBuffe
       }
     } else {
       obj->field_rand_mode.insert_or_assign(ms.target_name, enable);
+    }
+  }
+}
+
+void Kernel::Impl::SnapshotStdRandArrays(const ir::SimDesign& design, const StateBuffer& state,
+                                         const ir::RandomizeIrExpr& re,
+                                         const std::vector<Logic4>& locals, uint64_t now,
+                                         uint32_t rec_depth, SolveRequest& req) {
+  const size_t n =
+      std::min({re.std_targets.size(), re.std_target_names.size(), re.std_target_decls.size()});
+  for (size_t i = 0; i < n; ++i) {
+    const ir::RandFieldDecl& decl = re.std_target_decls[i];
+    if (!decl.is_array) {
+      continue;
+    }
+    const ir::IrLvalue& lv = re.std_targets[i];
+    const uint32_t ew = std::max<uint32_t>(1u, decl.elem_width);
+    std::vector<Logic4> elems;
+    if (const auto* al = std::get_if<ir::ArrayLval>(&lv.target);
+        al != nullptr && al->indices.empty() && al->array.IsValid() &&
+        al->array.Index() < design.arrays.size()) {
+      const ir::SimArray& sa = design.arrays[al->array.Index()];
+      elems.reserve(sa.total_elems);
+      for (uint32_t k = 0u; k < sa.total_elems; ++k) {
+        elems.push_back(
+            state.ReadArrayElem(al->array, k).value_or(sa.elem_init).Resize(ew, decl.elem_signed));
+      }
+      req.array_values.insert_or_assign(re.std_target_names[i], std::move(elems));
+      continue;
+    }
+    uint32_t dh = 0u;
+    if (const auto* ll = std::get_if<ir::LocalLval>(&lv.target); ll != nullptr) {
+      if (active_ref_bindings_ != nullptr && ll->slot < active_ref_bindings_->size() &&
+          (*active_ref_bindings_)[ll->slot].has_value()) {
+        const RefBinding& rb = *(*active_ref_bindings_)[ll->slot];
+        if (rb.fixed_array.IsValid() && rb.fixed_array.Index() < design.arrays.size()) {
+          const ir::SimArray& sa = design.arrays[rb.fixed_array.Index()];
+          elems.reserve(sa.total_elems);
+          for (uint32_t k = 0u; k < sa.total_elems; ++k) {
+            elems.push_back(state.ReadArrayElem(rb.fixed_array, k)
+                                .value_or(sa.elem_init)
+                                .Resize(ew, decl.elem_signed));
+          }
+          req.array_values.insert_or_assign(re.std_target_names[i], std::move(elems));
+          continue;
+        }
+        const EvalVal rv = ReadRefBinding(design, state, rb, now, rec_depth + 1);
+        dh = static_cast<uint32_t>(rv.logic.ToU64().value_or(0));
+      } else if (ll->slot < locals.size()) {
+        dh = static_cast<uint32_t>(locals[ll->slot].ToU64().value_or(0));
+      }
+    } else if (const auto* sl = std::get_if<ir::SignalLval>(&lv.target);
+               sl != nullptr && sl->signal.IsValid()) {
+      if (const auto sv = state.ReadEffective(sl->signal); sv.has_value()) {
+        dh = static_cast<uint32_t>(sv->ToU64().value_or(0));
+      }
+    } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lv.target);
+               ofl != nullptr && ofl->obj_expr != nullptr) {
+      const EvalVal ov = EvalExpr(design, state, *ofl->obj_expr, locals, now, rec_depth + 1);
+      const ObjectId oid(static_cast<uint32_t>(ov.logic.ToU64().value_or(0)));
+      if (const auto* obj = hvl_heap.GetObject(oid);
+          obj != nullptr && obj->class_id.IsValid() &&
+          obj->class_id.Index() < design.classes.size()) {
+        const auto& cdef = design.classes[obj->class_id.Index()];
+        if (const auto fit = cdef.field_index.find(ofl->field_name);
+            fit != cdef.field_index.end() && fit->second < obj->fields.size()) {
+          dh = obj->fields[fit->second].AsHandle();
+        }
+      }
+    }
+    if (lv.hvl_kind == ir::HvlKind::kQueue) {
+      if (const auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
+        elems.reserve(q->elems.size());
+        for (const HvlValue& ev : q->elems) {
+          elems.push_back(ev.bits.Resize(ew, decl.elem_signed));
+        }
+      }
+    } else if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
+      elems.reserve(da->elems.size());
+      for (const HvlValue& ev : da->elems) {
+        elems.push_back(ev.bits.Resize(ew, decl.elem_signed));
+      }
+    }
+    req.array_values.insert_or_assign(re.std_target_names[i], std::move(elems));
+  }
+}
+
+void Kernel::Impl::WritebackStdRandTargets(const ir::SimDesign& design, StateBuffer& state,
+                                           const ir::RandomizeIrExpr& re,
+                                           const SolveOutcome& outcome,
+                                           std::vector<Logic4>& target_locs, uint64_t now,
+                                           uint32_t rec_depth) {
+  const size_t n = std::min(re.std_targets.size(), re.std_target_names.size());
+  for (size_t i = 0; i < n; ++i) {
+    const bool is_arr = (i < re.std_target_decls.size() && re.std_target_decls[i].is_array);
+    if (!is_arr) {
+      const ir::IrLvalue& lv = re.std_targets[i];
+      const bool is_whole_arr = std::holds_alternative<ir::ArrayLval>(lv.target) &&
+                                std::get<ir::ArrayLval>(lv.target).indices.empty();
+      if (lv.hvl_kind != ir::HvlKind::kNone || lv.is_real || is_whole_arr) {
+        continue;
+      }
+      if (const auto ait = outcome.assignments.find(re.std_target_names[i]);
+          ait != outcome.assignments.end()) {
+        CommitBlockingLvalue(design, state, lv, ait->second, target_locs, now, current_proc_);
+      }
+      continue;
+    }
+    const auto ait = outcome.array_assignments.find(re.std_target_names[i]);
+    if (ait == outcome.array_assignments.end()) {
+      continue;
+    }
+    const ir::RandFieldDecl& decl = re.std_target_decls[i];
+    const ir::IrLvalue& lv = re.std_targets[i];
+    const uint32_t ew = std::max<uint32_t>(1u, decl.elem_width);
+    const std::vector<Logic4>& vals = ait->second;
+    if (const auto* al = std::get_if<ir::ArrayLval>(&lv.target);
+        al != nullptr && al->indices.empty() && al->array.IsValid() &&
+        al->array.Index() < design.arrays.size()) {
+      const ir::SimArray& sa = design.arrays[al->array.Index()];
+      const size_t cnt = std::min<size_t>(vals.size(), sa.total_elems);
+      for (size_t k = 0u; k < cnt; ++k) {
+        CommitArrayWrite(state, al->array, static_cast<uint32_t>(k),
+                         vals[k].Resize(ew, decl.elem_signed).ToTwoState(), std::nullopt, 0u);
+      }
+      continue;
+    }
+    uint32_t dh = 0u;
+    uint32_t qcap = 0u;
+    if (const auto* ll = std::get_if<ir::LocalLval>(&lv.target); ll != nullptr) {
+      if (active_ref_bindings_ != nullptr && ll->slot < active_ref_bindings_->size() &&
+          (*active_ref_bindings_)[ll->slot].has_value()) {
+        const RefBinding& rb = *(*active_ref_bindings_)[ll->slot];
+        if (rb.fixed_array.IsValid() && rb.fixed_array.Index() < design.arrays.size()) {
+          const ir::SimArray& sa = design.arrays[rb.fixed_array.Index()];
+          const size_t cnt = std::min<size_t>(vals.size(), sa.total_elems);
+          for (size_t k = 0u; k < cnt; ++k) {
+            CommitArrayWrite(state, rb.fixed_array, static_cast<uint32_t>(k),
+                             vals[k].Resize(ew, decl.elem_signed).ToTwoState(), std::nullopt, 0u);
+          }
+          continue;
+        }
+        const EvalVal rv = ReadRefBinding(design, state, rb, now, rec_depth + 1);
+        dh = static_cast<uint32_t>(rv.logic.ToU64().value_or(0));
+      } else if (ll->slot < target_locs.size()) {
+        dh = static_cast<uint32_t>(target_locs[ll->slot].ToU64().value_or(0));
+      }
+      if (current_local_metas_ != nullptr && ll->slot < current_local_metas_->size()) {
+        qcap = (*current_local_metas_)[ll->slot].queue_capacity;
+      }
+    } else if (const auto* sl = std::get_if<ir::SignalLval>(&lv.target);
+               sl != nullptr && sl->signal.IsValid()) {
+      if (const auto sv = state.ReadEffective(sl->signal); sv.has_value()) {
+        dh = static_cast<uint32_t>(sv->ToU64().value_or(0));
+      }
+      if (sl->signal.Index() < design.signals.size()) {
+        qcap = design.signals[sl->signal.Index()].queue_capacity;
+      }
+    } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lv.target);
+               ofl != nullptr && ofl->obj_expr != nullptr) {
+      const EvalVal ov = EvalExpr(design, state, *ofl->obj_expr, target_locs, now, rec_depth + 1);
+      const ObjectId oid(static_cast<uint32_t>(ov.logic.ToU64().value_or(0)));
+      const auto* obj = hvl_heap.GetObject(oid);
+      if (obj == nullptr || !obj->class_id.IsValid() ||
+          obj->class_id.Index() >= design.classes.size()) {
+        ReportNullHandleDeref("in std::randomize() for field", ofl->field_name, ofl->obj_expr->loc);
+        continue;
+      }
+      const auto& cdef = design.classes[obj->class_id.Index()];
+      if (const auto fit = cdef.field_index.find(ofl->field_name);
+          fit != cdef.field_index.end() && fit->second < obj->fields.size()) {
+        dh = obj->fields[fit->second].AsHandle();
+        qcap = cdef.fields[fit->second].queue_capacity;
+      } else {
+        continue;
+      }
+    }
+    if (lv.hvl_kind == ir::HvlKind::kQueue) {
+      if (dh == 0u) {
+        dh = hvl_heap.AllocQueue(ew, decl.elem_signed, false, qcap);
+        CommitBlockingLvalue(design, state, lv, Logic4::FromU64(64u, dh, false), target_locs, now,
+                             current_proc_);
+      }
+      if (auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
+        q->elems.clear();
+        const size_t lim =
+            (q->max_bound > 0u) ? std::min<size_t>(vals.size(), q->max_bound) : vals.size();
+        for (size_t k = 0u; k < lim; ++k) {
+          q->elems.push_back(
+              HvlValue::FromLogic(vals[k].Resize(ew, decl.elem_signed).ToTwoState()));
+        }
+      }
+    } else {
+      if (dh == 0u) {
+        dh = hvl_heap.AllocDynArray(ew, decl.elem_signed, false, 0u, false, decl.fixed_array_lo,
+                                    decl.fixed_array_descending);
+        CommitBlockingLvalue(design, state, lv, Logic4::FromU64(64u, dh, false), target_locs, now,
+                             current_proc_);
+      }
+      if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
+        const size_t lim = (!decl.is_dynamic_array && decl.fixed_array_size > 0u)
+                               ? std::min<size_t>(vals.size(), decl.fixed_array_size)
+                               : vals.size();
+        da->elems.clear();
+        da->elems.reserve(lim);
+        for (size_t k = 0u; k < lim; ++k) {
+          da->elems.push_back(
+              HvlValue::FromLogic(vals[k].Resize(ew, decl.elem_signed).ToTwoState()));
+        }
+      }
     }
   }
 }

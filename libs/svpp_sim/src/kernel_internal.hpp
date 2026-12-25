@@ -1056,6 +1056,12 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   EvalVal EvalRandomizeExpr(const ir::SimDesign& design, const StateBuffer& state,
                             const ir::RandomizeIrExpr& re, const std::vector<Logic4>& locals,
                             uint64_t now, uint32_t rec_depth);
+  void SnapshotStdRandArrays(const ir::SimDesign& design, const StateBuffer& state,
+                             const ir::RandomizeIrExpr& re, const std::vector<Logic4>& locals,
+                             uint64_t now, uint32_t rec_depth, SolveRequest& req);
+  void WritebackStdRandTargets(const ir::SimDesign& design, StateBuffer& state,
+                               const ir::RandomizeIrExpr& re, const SolveOutcome& outcome,
+                               std::vector<Logic4>& target_locs, uint64_t now, uint32_t rec_depth);
   EvalVal EvalCrvModeExpr(const ir::SimDesign& design, const StateBuffer& state,
                           const ir::CrvModeIrExpr& mq, const std::vector<Logic4>& locals,
                           uint64_t now, uint32_t rec_depth);

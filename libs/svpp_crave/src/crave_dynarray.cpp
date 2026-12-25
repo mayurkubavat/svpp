@@ -99,6 +99,22 @@ void CollectSizeRefsExpr(const ir::ConstraintExpr& expr, std::unordered_set<std:
               CollectSizeRefsExpr(*r.high, out_names, max_const);
             }
           }
+        } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
+          if (node.init_expr) {
+            CollectSizeRefsExpr(*node.init_expr, out_names, max_const);
+          }
+          if (node.limit_expr) {
+            CollectSizeRefsExpr(*node.limit_expr, out_names, max_const);
+          }
+          if (node.step_expr) {
+            CollectSizeRefsExpr(*node.step_expr, out_names, max_const);
+          }
+          if (node.init_acc) {
+            CollectSizeRefsExpr(*node.init_acc, out_names, max_const);
+          }
+          if (node.body_expr) {
+            CollectSizeRefsExpr(*node.body_expr, out_names, max_const);
+          }
         }
       },
       expr.node);
@@ -215,6 +231,59 @@ void CollectSizeRefsItem(const ir::ConstraintItem& item, std::unordered_set<std:
             }
           }
           return false;
+        } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
+          auto refs_dyn_size = [&](auto&& self, const ir::ConstraintExpr* e) -> bool {
+            if (e == nullptr) {
+              return false;
+            }
+            return std::visit(
+                [&](const auto& sn) -> bool {
+                  using ST = std::decay_t<decltype(sn)>;
+                  if constexpr (std::is_same_v<ST, ir::CArraySizeExpr>) {
+                    return dyn_arrays.contains(sn.array_name);
+                  } else if constexpr (std::is_same_v<ST, ir::CUnaryExpr>) {
+                    return self(self, sn.operand.get());
+                  } else if constexpr (std::is_same_v<ST, ir::CBinaryExpr>) {
+                    return self(self, sn.lhs.get()) || self(self, sn.rhs.get());
+                  } else if constexpr (std::is_same_v<ST, ir::CTernaryExpr>) {
+                    return self(self, sn.cond.get()) || self(self, sn.then_expr.get()) ||
+                           self(self, sn.else_expr.get());
+                  } else if constexpr (std::is_same_v<ST, ir::CSliceExpr>) {
+                    return self(self, sn.base.get());
+                  } else if constexpr (std::is_same_v<ST, ir::CCastExpr>) {
+                    return self(self, sn.operand.get());
+                  } else if constexpr (std::is_same_v<ST, ir::CSysFuncExpr>) {
+                    return self(self, sn.arg.get());
+                  } else if constexpr (std::is_same_v<ST, ir::CInsideExpr>) {
+                    if (self(self, sn.value.get())) {
+                      return true;
+                    }
+                    for (const ir::CInsideRange& r : sn.ranges) {
+                      if (self(self, r.low.get()) || self(self, r.high.get())) {
+                        return true;
+                      }
+                    }
+                    return false;
+                  } else if constexpr (std::is_same_v<ST, ir::CLoopFoldExpr>) {
+                    return self(self, sn.init_expr.get()) || self(self, sn.limit_expr.get()) ||
+                           self(self, sn.step_expr.get()) || self(self, sn.init_acc.get()) ||
+                           self(self, sn.body_expr.get());
+                  } else {
+                    return false;
+                  }
+                },
+                e->node);
+          };
+          if (refs_dyn_size(refs_dyn_size, node.init_expr.get()) ||
+              refs_dyn_size(refs_dyn_size, node.limit_expr.get()) ||
+              refs_dyn_size(refs_dyn_size, node.step_expr.get())) {
+            return true;
+          }
+          return (node.init_expr && ExprRefsDynArrayElem(*node.init_expr, dyn_arrays)) ||
+                 (node.limit_expr && ExprRefsDynArrayElem(*node.limit_expr, dyn_arrays)) ||
+                 (node.step_expr && ExprRefsDynArrayElem(*node.step_expr, dyn_arrays)) ||
+                 (node.init_acc && ExprRefsDynArrayElem(*node.init_acc, dyn_arrays)) ||
+                 (node.body_expr && ExprRefsDynArrayElem(*node.body_expr, dyn_arrays));
         } else {
           return false;
         }

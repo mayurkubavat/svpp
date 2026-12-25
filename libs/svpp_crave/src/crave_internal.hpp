@@ -162,7 +162,9 @@ struct LowerContext {
   StateRefRegistry* state_refs =
       nullptr;  ///< Non-null while building a reusable `ClassSolveTemplate`.
   std::unordered_map<std::string, int64_t>
-      iter_env;  ///< Active `foreach`/reduction index bindings.
+      iter_env;  ///< Active `foreach`/reduction/loop index bindings.
+  std::unordered_map<std::string, crave::NodePtr>
+      expr_env;  ///< Active synthetic accumulator expression bindings (`CLoopFoldExpr`).
   std::unordered_map<std::string, std::vector<std::string>>
       soft_constraints_by_var;  ///< Soft constraint names indexed by referenced variable name.
   size_t item_seq = 0;          ///< Per-block item counter for unique `#N` constraint names.
@@ -352,6 +354,11 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
 /// @brief Lowers a format-neutral `ir::ConstraintExpr` into a CRAVE IR `NodePtr`.
 [[nodiscard]] Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc,
                                                          const ir::ConstraintExpr& expr);
+
+/// @brief Unrolls a runtime-bounded `ir::CLoopFoldExpr` into a CRAVE IR expression.
+[[nodiscard]] Result<crave::NodePtr> LowerLoopFoldExpr(LowerContext& lc,
+                                                       const ir::CLoopFoldExpr& node,
+                                                       SourceLoc loc);
 
 // -----------------------------------------------------------------------------
 // Constraint item lowering (`crave_lower.cpp`)

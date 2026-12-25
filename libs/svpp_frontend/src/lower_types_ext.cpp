@@ -696,7 +696,9 @@ uint32_t InferConstraintExprWidth(const ir::ConstraintExpr& ce) noexcept {
           if (n.kind == ir::CSysFunc::kSigned || n.kind == ir::CSysFunc::kUnsigned)
             return n.arg ? InferConstraintExprWidth(*n.arg) : 32u;
           return 32u;
-        } else
+        } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>)
+          return std::max<uint32_t>(1u, n.result_width);
+        else
           return 1u;
       },
       ce.node);

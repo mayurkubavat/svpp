@@ -326,13 +326,11 @@ std::pair<uint32_t, bool> InferCapturedIrExprWS(const ir::IrExpr& e, const ir::S
       e.node);
 }
 
-ir::ConstraintExprPtr TryLowerTargetFieldQuery(std::string_view fn, const lang::Expr& arg,
-                                               const ir::SimClassDef* target_cls,
-                                               const std::vector<ir::SimClassDef>& classes,
-                                               int64_t dim, SourceLoc loc) {
-  const auto chain = ResolveCrvFieldChain(arg, target_cls, classes);
-  if (!chain.has_value())
-    return nullptr;
+ir::ConstraintExprPtr TryLowerTargetFieldQuery(
+    std::string_view fn, const lang::Expr& arg, const ir::SimClassDef* target_cls,
+    const std::vector<ir::SimClassDef>& classes,
+    const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields, int64_t dim,
+    SourceLoc loc) {
   auto mk = [&](ir::ConstraintExprVariant v) {
     return std::make_shared<ir::ConstraintExpr>(
         ir::ConstraintExpr{.node = std::move(v), .loc = loc});
@@ -344,48 +342,93 @@ ir::ConstraintExprPtr TryLowerTargetFieldQuery(std::string_view fn, const lang::
                   : (fn == "$increment")             ? 1
                                                      : 0);
   };
-  const ir::ClassFieldMeta& fm = *chain->leaf;
-  const bool is_arr = IsCrvArrayField(fm);
-  if (fn == "$bits") {
-    if (!is_arr)
-      return mk_i32(std::max<uint32_t>(1u, fm.width));
-    const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
-    if (!fm.is_dynamic_array && fm.hvl_kind != ir::HvlKind::kQueue && fm.fixed_array_size > 0u) {
-      return mk_i32(static_cast<int64_t>(fm.fixed_array_size) * ew);
-    }
-    return mk(ir::CBinaryExpr{ir::CBinaryOp::kMul, mk(ir::CArraySizeExpr{chain->dotted_name}),
-                              mk_i32(ew)});
-  }
-  if (is_arr) {
-    const bool is_dyn = fm.is_dynamic_array || fm.hvl_kind == ir::HvlKind::kQueue;
-    const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
-    if (fn == "$unpacked_dimensions")
-      return mk_i32(1);
-    if (fn == "$dimensions")
-      return mk_i32(ew > 1u ? 2 : 1);
-    if (dim == 1) {
-      if (fn == "$size")
-        return mk(ir::CArraySizeExpr{chain->dotted_name});
-      if (fn == "$left" || fn == "$low")
-        return mk_i32(0);
-      if (fn == "$increment")
-        return mk_i32(-1);
-      if (fn == "$right" || fn == "$high") {
-        return is_dyn ? mk(ir::CBinaryExpr{ir::CBinaryOp::kSub,
-                                           mk(ir::CArraySizeExpr{chain->dotted_name}), mk_i32(1)})
-                      : mk_i32(static_cast<int64_t>(fm.fixed_array_size) - 1);
+  if (const auto chain = ResolveCrvFieldChain(arg, target_cls, classes); chain.has_value()) {
+    const ir::ClassFieldMeta& fm = *chain->leaf;
+    const bool is_arr = IsCrvArrayField(fm);
+    if (fn == "$bits") {
+      if (!is_arr)
+        return mk_i32(std::max<uint32_t>(1u, fm.width));
+      const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
+      if (!fm.is_dynamic_array && fm.hvl_kind != ir::HvlKind::kQueue && fm.fixed_array_size > 0u) {
+        return mk_i32(static_cast<int64_t>(fm.fixed_array_size) * ew);
       }
-    } else if (dim == 2 && ew > 1u) {
-      return packed_q(static_cast<int64_t>(ew));
+      return mk(ir::CBinaryExpr{ir::CBinaryOp::kMul, mk(ir::CArraySizeExpr{chain->dotted_name}),
+                                mk_i32(ew)});
     }
-    return nullptr;
+    if (is_arr) {
+      const bool is_dyn = fm.is_dynamic_array || fm.hvl_kind == ir::HvlKind::kQueue;
+      const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
+      if (fn == "$unpacked_dimensions")
+        return mk_i32(1);
+      if (fn == "$dimensions")
+        return mk_i32(ew > 1u ? 2 : 1);
+      if (dim == 1) {
+        if (fn == "$size")
+          return mk(ir::CArraySizeExpr{chain->dotted_name});
+        if (fn == "$left" || fn == "$low")
+          return mk_i32(0);
+        if (fn == "$increment")
+          return mk_i32(-1);
+        if (fn == "$right" || fn == "$high") {
+          return is_dyn ? mk(ir::CBinaryExpr{ir::CBinaryOp::kSub,
+                                             mk(ir::CArraySizeExpr{chain->dotted_name}), mk_i32(1)})
+                        : mk_i32(static_cast<int64_t>(fm.fixed_array_size) - 1);
+        }
+      } else if (dim == 2 && ew > 1u) {
+        return packed_q(static_cast<int64_t>(ew));
+      }
+      return nullptr;
+    }
+    const int64_t w = static_cast<int64_t>(std::max<uint32_t>(1u, fm.width));
+    if (fn == "$unpacked_dimensions")
+      return mk_i32(0);
+    if (fn == "$dimensions")
+      return mk_i32(w > 1 ? 1 : 0);
+    return (dim == 1 && w > 1) ? packed_q(w) : nullptr;
   }
-  const int64_t w = static_cast<int64_t>(std::max<uint32_t>(1u, fm.width));
-  if (fn == "$unpacked_dimensions")
-    return mk_i32(0);
-  if (fn == "$dimensions")
-    return mk_i32(w > 1 ? 1 : 0);
-  return (dim == 1 && w > 1) ? packed_q(w) : nullptr;
+  if (adhoc_fields != nullptr) {
+    if (const auto* aid = std::get_if<lang::IdentExpr>(&arg.node);
+        aid != nullptr && aid->package_scope.empty() && aid->scope_chain.empty()) {
+      if (const auto ait = adhoc_fields->find(aid->name);
+          ait != adhoc_fields->end() && ait->second.is_array) {
+        const ir::RandFieldDecl& af = ait->second;
+        const uint32_t ew = std::max<uint32_t>(1u, af.elem_width);
+        const bool is_fixed = (!af.is_dynamic_array && af.fixed_array_size > 0u);
+        const int64_t lo = is_fixed ? af.fixed_array_lo : 0;
+        const int64_t hi = is_fixed ? (lo + static_cast<int64_t>(af.fixed_array_size) - 1) : -1;
+        if (fn == "$bits") {
+          return is_fixed ? mk_i32(static_cast<int64_t>(af.fixed_array_size) * ew)
+                          : mk(ir::CBinaryExpr{ir::CBinaryOp::kMul, mk(ir::CArraySizeExpr{af.name}),
+                                               mk_i32(ew)});
+        }
+        if (fn == "$unpacked_dimensions")
+          return mk_i32(1);
+        if (fn == "$dimensions")
+          return mk_i32(ew > 1u ? 2 : 1);
+        if (dim == 1) {
+          if (fn == "$size")
+            return is_fixed ? mk_i32(af.fixed_array_size) : mk(ir::CArraySizeExpr{af.name});
+          if (fn == "$low")
+            return mk_i32(lo);
+          if (fn == "$left")
+            return mk_i32(is_fixed ? (af.fixed_array_descending ? hi : lo) : 0);
+          if (fn == "$high")
+            return is_fixed ? mk_i32(hi)
+                            : mk(ir::CBinaryExpr{ir::CBinaryOp::kSub,
+                                                 mk(ir::CArraySizeExpr{af.name}), mk_i32(1)});
+          if (fn == "$right")
+            return is_fixed ? mk_i32(af.fixed_array_descending ? lo : hi)
+                            : mk(ir::CBinaryExpr{ir::CBinaryOp::kSub,
+                                                 mk(ir::CArraySizeExpr{af.name}), mk_i32(1)});
+          if (fn == "$increment")
+            return mk_i32(is_fixed && af.fixed_array_descending ? 1 : -1);
+        } else if (dim == 2 && ew > 1u) {
+          return packed_q(static_cast<int64_t>(ew));
+        }
+      }
+    }
+  }
+  return nullptr;
 }
 
 Result<ir::ConstraintExprPtr> Lowerer::LowerLocalScopeConstraintExpr(

@@ -36,6 +36,7 @@ add_library(
   src/lower_crv_ext.cpp
   src/lower_crv_func.cpp
   src/lower_crv_func_lhs.cpp
+  src/lower_crv_func_loop.cpp
   src/lower_crv_helpers.cpp
   src/lower_static_str.cpp
   src/lower_cov.cpp

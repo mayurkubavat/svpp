@@ -965,3 +965,17 @@ if(SVPP_HAS_CRAVE)
 endif()
 svpp_apply_test_cxx(svpp_final4_edge_cases_test)
 gtest_discover_tests(svpp_final4_edge_cases_test)
+
+# Final 2 UVM/CRV fixes end-to-end regression suite
+add_executable(svpp_final2_crv_test svpp_final2_crv_test.cpp)
+target_link_libraries(svpp_final2_crv_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+if(SVPP_HAS_CRAVE)
+  target_link_libraries(svpp_final2_crv_test PRIVATE svpp::crave)
+  target_compile_definitions(svpp_final2_crv_test PRIVATE SVPP_HAS_CRAVE=1)
+  if(SVPP_CRAVE_RPATH_DIRS)
+    set_target_properties(svpp_final2_crv_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
+  endif()
+endif()
+svpp_apply_test_cxx(svpp_final2_crv_test)
+gtest_discover_tests(svpp_final2_crv_test)

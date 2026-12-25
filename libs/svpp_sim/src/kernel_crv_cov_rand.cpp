@@ -120,6 +120,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     req.object_id = ObjectId::Invalid();
     req.adhoc_fields = re.std_target_decls;
     req.rng_seed = NextProcessSolveSeed(current_proc_);
+    SnapshotStdRandArrays(design, state, re, locals, now, rec_depth, req);
     const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
     auto res = solver.Solve(req);
@@ -141,13 +142,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
       std::vector<Logic4> tmp_locs = locals;
       std::vector<Logic4>& target_locs =
           (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : tmp_locs;
-      for (size_t i = 0; i < re.std_targets.size() && i < re.std_target_names.size(); ++i) {
-        if (const auto ait = res->assignments.find(re.std_target_names[i]);
-            ait != res->assignments.end()) {
-          CommitBlockingLvalue(design, *mut_state_for_calls_, re.std_targets[i], ait->second,
-                               target_locs, now, current_proc_);
-        }
-      }
+      WritebackStdRandTargets(design, *mut_state_for_calls_, re, *res, target_locs, now, rec_depth);
     }
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1u, true)};
   }

@@ -600,6 +600,11 @@ ir::ConstraintExprPtr CloneConstraintExpr(const ir::ConstraintExpr& ce) {
           return mk(ir::CCastExpr{n.target_width, n.target_signed, c(n.operand)});
         else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>)
           return mk(ir::CSysFuncExpr{n.kind, c(n.arg)});
+        else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>)
+          return mk(ir::CLoopFoldExpr{n.iter_var, n.iter_width, n.iter_signed, c(n.init_expr),
+                                      c(n.limit_expr), n.cond_op, n.cond_signed, n.cmp_width,
+                                      c(n.step_expr), n.acc_var, n.result_width, n.result_signed,
+                                      n.reverse_fold, c(n.init_acc), c(n.body_expr), n.max_iters});
         else {
           ir::CInsideExpr out{.value = c(n.value), .ranges = {}};
           for (const auto& r : n.ranges)

@@ -1120,6 +1120,7 @@ class Lowerer {
   std::vector<ir::SimProcess> static_stream_inits_;
   std::vector<std::unordered_map<std::string, lang::ResolvedType>> class_field_types_;
   std::vector<ConstraintReduceCtx> reduce_ctx_stack_;
+  uint32_t crv_loop_fold_seq_ = 0u;
   std::unordered_map<std::string, uint32_t> seq_event_monitors_;
   std::unordered_map<std::string, ir::TimescaleInfo> element_timescales_;
   std::optional<ir::TimescaleInfo> unit_timescale_;

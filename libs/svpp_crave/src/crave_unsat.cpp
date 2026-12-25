@@ -143,6 +143,29 @@ void CollectExprVarNames(const ir::ConstraintExpr& expr,
               CollectExprVarNames(*r.high, rand_names, bound_iters, out_vars);
             }
           }
+        } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
+          if (node.init_expr) {
+            CollectExprVarNames(*node.init_expr, rand_names, bound_iters, out_vars);
+          }
+          if (node.limit_expr) {
+            CollectExprVarNames(*node.limit_expr, rand_names, bound_iters, out_vars);
+          }
+          if (node.step_expr) {
+            CollectExprVarNames(*node.step_expr, rand_names, bound_iters, out_vars);
+          }
+          if (node.init_acc) {
+            CollectExprVarNames(*node.init_acc, rand_names, bound_iters, out_vars);
+          }
+          if (node.body_expr) {
+            auto next_iters = bound_iters;
+            if (!node.iter_var.empty()) {
+              next_iters.insert(node.iter_var);
+            }
+            if (!node.acc_var.empty()) {
+              next_iters.insert(node.acc_var);
+            }
+            CollectExprVarNames(*node.body_expr, rand_names, next_iters, out_vars);
+          }
         }
       },
       expr.node);

@@ -51,6 +51,14 @@ void CrvPureMergeBranch(const ir::ConstraintExprPtr& c,
                         CrvPureRet& er, CrvPureRet& out_r, const std::string& fn, uint32_t rw,
                         bool rsgn, SourceLoc loc);
 void CrvPureCombineRet(CrvPureRet& out, CrvPureRet& in, SourceLoc loc);
+bool TryLowerRuntimeBoundedCrvForLoop(
+    const lang::ForStmt& n, SourceLoc loc,
+    std::unordered_map<std::string, ir::ConstraintExprPtr>& env,
+    const std::unordered_map<std::string, lang::ResolvedType>& vtypes,
+    const lang::ResolvedType& ret_rt,
+    const std::function<ir::ConstraintExprPtr(const lang::Expr&)>& eval_e,
+    const std::function<bool(const lang::Stmt&, CrvPureRet&)>& exec_stmt, CrvPureRet& rs,
+    uint32_t& loop_seq);
 struct PureLhsUpdateResult {
   std::string root_name;
   ir::ConstraintExprPtr new_val;
@@ -717,8 +725,15 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
                   return false;
               for (uint32_t it = 0u; it < 256u; ++it) {
                 const auto cv = CI64(ev_e(*n.cond));
-                if (!cv)
+                if (!cv) {
+                  if (it == 0u) {
+                    return TryLowerRuntimeBoundedCrvForLoop(
+                        n, st.loc, env, vtypes, ret_rt, ev_e,
+                        [&](const lang::Stmt& s, PureRet& r) { return ex(ex, s, r); }, rs,
+                        crv_loop_fold_seq_);
+                  }
                   return false;
+                }
                 if (*cv == 0)
                   return true;
                 if (n.body && !ex(ex, *n.body, rs))

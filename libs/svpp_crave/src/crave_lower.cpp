@@ -158,6 +158,22 @@ void CollectConstraintVarNames(const ir::ConstraintExpr& expr,
               CollectConstraintVarNames(*r.high, out);
             }
           }
+        } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
+          if (node.init_expr) {
+            CollectConstraintVarNames(*node.init_expr, out);
+          }
+          if (node.limit_expr) {
+            CollectConstraintVarNames(*node.limit_expr, out);
+          }
+          if (node.step_expr) {
+            CollectConstraintVarNames(*node.step_expr, out);
+          }
+          if (node.init_acc) {
+            CollectConstraintVarNames(*node.init_acc, out);
+          }
+          if (node.body_expr) {
+            CollectConstraintVarNames(*node.body_expr, out);
+          }
         }
       },
       expr.node);

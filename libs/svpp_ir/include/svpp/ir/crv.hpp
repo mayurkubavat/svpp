@@ -56,6 +56,8 @@ struct RandFieldDecl {
   bool is_array = false;                      ///< True for fixed/dynamic/queue array fields.
   bool is_dynamic_array = false;              ///< True for dynamic/queue array fields.
   uint32_t fixed_array_size = 0;         ///< Element count when `is_array && !is_dynamic_array`.
+  int64_t fixed_array_lo = 0;            ///< Lowest declared index for fixed array fields.
+  bool fixed_array_descending = false;   ///< True when fixed array range is descending.
   uint32_t elem_width = 32;              ///< Element bit width for array fields.
   bool elem_signed = true;               ///< Element signedness for array fields.
   SourceLoc loc = SourceLoc::Unknown();  ///< Declaration source location.
@@ -224,10 +226,32 @@ struct CInsideExpr {
   std::vector<CInsideRange> ranges;  ///< Allowed values and ranges.
 };
 
+/// @brief Runtime-bounded pure-function `for`-loop fold lowered for solver unrolling.
+struct CLoopFoldExpr {
+  std::string iter_var;          ///< Synthetic loop iterator variable name.
+  uint32_t iter_width = 32;      ///< Bit width of the loop iterator variable.
+  bool iter_signed = true;       ///< Signedness of the loop iterator variable.
+  ConstraintExprPtr init_expr;   ///< Loop initializer expression.
+  ConstraintExprPtr limit_expr;  ///< Loop termination bound expression.
+  CBinaryOp cond_op =
+      CBinaryOp::kLt;           ///< Canonical comparison (`kLt`, `kLe`, `kGt`, `kGe`, `kNeq`).
+  bool cond_signed = true;      ///< Signedness of the loop termination comparison.
+  uint32_t cmp_width = 32;      ///< Bit width of the loop termination comparison.
+  ConstraintExprPtr step_expr;  ///< Signed additive step expression per iteration.
+  std::string acc_var;          ///< Synthetic accumulator variable name for `body_expr`.
+  uint32_t result_width = 32;   ///< Bit width of the folded accumulator result.
+  bool result_signed = false;   ///< Signedness of the folded accumulator result.
+  bool reverse_fold = false;    ///< True to fold right-to-left (first-match semantics).
+  ConstraintExprPtr init_acc;   ///< Initial accumulator expression (0-iteration value).
+  ConstraintExprPtr body_expr;  ///< Per-iteration expression referencing `iter_var`/`acc_var`.
+  uint32_t max_iters = 1024;    ///< Maximum iteration count guard.
+};
+
 /// @brief Discriminated union of all constraint expression payloads.
-using ConstraintExprVariant = std::variant<CConstExpr, CVarRefExpr, CArrayIndexExpr, CArraySizeExpr,
-                                           CArrayReduceExpr, CUnaryExpr, CBinaryExpr, CTernaryExpr,
-                                           CSliceExpr, CCastExpr, CSysFuncExpr, CInsideExpr>;
+using ConstraintExprVariant =
+    std::variant<CConstExpr, CVarRefExpr, CArrayIndexExpr, CArraySizeExpr, CArrayReduceExpr,
+                 CUnaryExpr, CBinaryExpr, CTernaryExpr, CSliceExpr, CCastExpr, CSysFuncExpr,
+                 CInsideExpr, CLoopFoldExpr>;
 
 /// @brief Immutable constraint expression node with source location.
 struct ConstraintExpr {
