@@ -827,6 +827,24 @@ endif()
 svpp_apply_test_cxx(svpp_uvm_tb_lowering_test)
 gtest_discover_tests(svpp_uvm_tb_lowering_test)
 
+# Track B end-to-end regressions for remaining 7 chip/TB patterns
+add_executable(svpp_remaining7_patterns_test svpp_remaining7_patterns_test.cpp)
+target_link_libraries(svpp_remaining7_patterns_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+target_compile_definitions(svpp_remaining7_patterns_test PRIVATE
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+if(SVPP_HAS_CRAVE)
+  target_link_libraries(svpp_remaining7_patterns_test PRIVATE svpp::crave)
+  target_compile_definitions(svpp_remaining7_patterns_test PRIVATE SVPP_HAS_CRAVE=1)
+  if(SVPP_CRAVE_RPATH_DIRS)
+    set_target_properties(svpp_remaining7_patterns_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
+  endif()
+endif()
+add_dependencies(svpp_remaining7_patterns_test svpp)
+svpp_apply_test_cxx(svpp_remaining7_patterns_test)
+gtest_discover_tests(svpp_remaining7_patterns_test)
+
 # Wave 2D simulation kernel & leaf adapter hardening (svpp_sim, svpp_crave, svpp_fc4sc, svpp_lp)
 add_executable(svpp_sim_hardening_regression_test sim_hardening_regression_test.cpp)
 target_link_libraries(svpp_sim_hardening_regression_test PRIVATE
@@ -922,3 +940,14 @@ if(SVPP_HAS_CRAVE)
 endif()
 svpp_apply_test_cxx(svpp_sim_crv_perf_test)
 gtest_discover_tests(svpp_sim_crv_perf_test)
+
+# Unified diagnostic waivability, Option A E3023, Layer 2 TOML waivers & Layer 3 inline pragmas
+add_executable(svpp_diag_waiver_test svpp_diag_waiver_test.cpp)
+target_link_libraries(svpp_diag_waiver_test PRIVATE
+  svpp::base svpp::frontend svpp::sim yyjson::yyjson GTest::gtest_main)
+target_compile_definitions(svpp_diag_waiver_test PRIVATE
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_diag_waiver_test svpp)
+svpp_apply_test_cxx(svpp_diag_waiver_test)
+gtest_discover_tests(svpp_diag_waiver_test)

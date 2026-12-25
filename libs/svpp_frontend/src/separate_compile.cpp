@@ -15,6 +15,7 @@
 #include <set>
 #include <unordered_set>
 
+#include "diag_setup.hpp"
 #include "separate_compile_internal.hpp"
 
 namespace svpp::frontend {
@@ -417,7 +418,12 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
   result.library_name = lib_name;
   result.library_manifest_path = lib_dir / "library.json";
   result.sources = std::make_shared<lang::SourceManager>();
-  result.diagnostics = DiagnosticBag(options.compile_opts.diag_filter);
+  detail::InlineWaiverScannerState inline_scanner;
+  detail::ConfigureDiagnosticBag(result.diagnostics, options.compile_opts, result.sources.get(),
+                                 &inline_scanner);
+  if (result.diagnostics.HasErrors()) {
+    return std::unexpected(result.diagnostics.FirstError());
+  }
   for (const auto& dir : options.compile_opts.include_dirs) {
     result.sources->AddIncludeDir(dir);
   }
@@ -440,8 +446,16 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
 
   for (const auto& [vpath, content] : buffers) {
     const uint32_t fid = result.sources->AddBuffer(vpath, content);
-    lang::Preprocessor pp(*result.sources, pp_opts);
+    inline_scanner.Sync(*result.sources, result.diagnostics);
+    DiagnosticBag pp_diags;
+    pp_diags.SetMaxErrors(0u);
+    pp_diags.SetSourceLookup(result.sources->MakeSourceLookup());
+    lang::PreprocessOptions file_pp_opts = pp_opts;
+    file_pp_opts.diagnostics = &pp_diags;
+    lang::Preprocessor pp(*result.sources, file_pp_opts);
     auto pp_out = pp.PreprocessFiles({fid});
+    inline_scanner.Sync(*result.sources, result.diagnostics);
+    result.diagnostics.MergeFrom(pp_diags);
     if (!pp_out.has_value() || result.diagnostics.HasErrors()) {
       if (!result.diagnostics.HasErrors() && !pp_out.has_value()) {
         result.diagnostics.Emit(Diagnostic::FromError(pp_out.error()));

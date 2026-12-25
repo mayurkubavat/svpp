@@ -15,6 +15,8 @@ namespace {
 // §6.19 needs both the written literal (sizing before conversion) and the
 // elaborated constant (parameters, concatenations and replications included).
 Status CheckEnumType(const lang::DataType& type, const lang::ResolvedType& resolved) {
+  const uint32_t elem_w =
+      (resolved.packed_elem_width != 0u) ? resolved.packed_elem_width : resolved.width;
   bool previous_unknown = false;
   size_t index = 0;
   for (const auto& member : type.enum_members) {
@@ -24,12 +26,12 @@ Status CheckEnumType(const lang::DataType& type, const lang::ResolvedType& resol
         const auto tick = lit->raw.find('\'');
         if (tick != std::string::npos && tick != 0) {
           if (const auto value = Logic4::ParseSvLiteral(lit->raw);
-              value && value->Width() != resolved.width) {
+              value && value->Width() != elem_w) {
             return std::unexpected(Error::Make(
                 ErrorCode::kElaboration,
                 fmt::format("enum member '{}' has a {}-bit literal but its base type is {} bits "
                             "(IEEE 1800 §6.19)",
-                            member.name, value->Width(), resolved.width),
+                            member.name, value->Width(), elem_w),
                 member.value->loc));
           }
         }
@@ -129,7 +131,9 @@ Status Lowerer::CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_ite
         }
       }
       for (const auto& sig : scope_signals) {
-        if (sig.init_expr && !sig.type.enum_members.empty() && sig.unpacked_dims.empty()) {
+        if (sig.init_expr && sig.type.kind == lang::BaseTypeKind::kEnum &&
+            !sig.type.enum_members.empty() && sig.type.packed_elem_width == 0u &&
+            sig.unpacked_dims.empty()) {
           bit->second = true;
           break;
         }
@@ -139,7 +143,9 @@ Status Lowerer::CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_ite
       continue;
     }
     for (const auto& sig : scope_signals) {
-      if (!sig.init_expr || sig.type.enum_members.empty() || !sig.unpacked_dims.empty()) {
+      if (!sig.init_expr || sig.type.kind != lang::BaseTypeKind::kEnum ||
+          sig.type.enum_members.empty() || sig.type.packed_elem_width != 0u ||
+          !sig.unpacked_dims.empty()) {
         continue;
       }
       if (const auto id = LookupScopeSignal(sidx, sig.name)) {
@@ -155,10 +161,16 @@ Status Lowerer::CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_ite
 Status Lowerer::CheckLocalEnum(const lang::DataType& type, const lang::ResolvedType& resolved,
                                const lang::Expr* init, std::optional<size_t> sidx,
                                const LocalFrameBuilder* fb) {
-  if (resolved.enum_members.empty()) {
+  if (type.kind == lang::BaseTypeKind::kEnum) {
+    SVPP_RETURN_IF_ERROR(CheckEnumType(type, resolved));
+  }
+  if (resolved.kind != lang::BaseTypeKind::kEnum || resolved.enum_members.empty() ||
+      resolved.packed_elem_width != 0u) {
     return OkStatus();
   }
-  SVPP_RETURN_IF_ERROR(CheckEnumType(type, resolved));
+  if (type.kind != lang::BaseTypeKind::kEnum) {
+    SVPP_RETURN_IF_ERROR(CheckEnumType(type, resolved));
+  }
   if (init) {
     const ir::IrLvalue target{.target = ir::LocalLval{}, .enum_id = RegisterEnumType(resolved)};
     return CheckEnumAssignment(target, *init, false, sidx, fb);

@@ -395,7 +395,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   }
 
   // Resolve `inout` port bindings against parent scope BEFORE creating local signals.
-  std::unordered_map<std::string, const lang::Expr*> port_conn_map;
+  std::unordered_map<std::string, PortConnEntry> port_conn_map;
   if (inst.inst_ast != nullptr && parent_ctx_idx.has_value()) {
     port_conn_map = BuildPortConnMap(*inst.inst_ast, inst.Ports());
   }
@@ -448,29 +448,36 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       if (parent_ctx_idx.has_value()) {
         const auto cit = port_conn_map.find(port.name);
         if (cit != port_conn_map.end() &&
-            TryBindInterfacePort(ctx_idx, *parent_ctx_idx, port, cit->second)) {
+            TryBindInterfacePort(ctx_idx, *parent_ctx_idx, port, cit->second.expr)) {
           continue;
         }
         if (port.port_dir == lang::PortDir::kRef && cit != port_conn_map.end() &&
-            TryBindRefPort(ctx_idx, *parent_ctx_idx, port, cit->second, port.loc)) {
+            TryBindRefPort(ctx_idx, *parent_ctx_idx, port, cit->second.expr, port.loc)) {
           continue;
         }
       }
       if (port.port_dir == lang::PortDir::kInout && parent_ctx_idx.has_value()) {
         const auto cit = port_conn_map.find(port.name);
         if (cit != port_conn_map.end()) {
+          if (cit->second.expr == nullptr && inst.is_bind && cit->second.from_wildcard &&
+              !ParentHasWildcardPortMatch(*parent_ctx_idx, port.name)) {
+            const SourceLoc bind_loc = (inst.inst_ast != nullptr) ? inst.inst_ast->loc : inst.loc;
+            SVPP_RETURN_IF_ERROR(HandleBindUnmatchedWildcard(inst, port.name, bind_loc));
+            AllocateSignalOrArray(ctx_idx, port, /*is_port=*/true);
+            continue;
+          }
           std::vector<InoutSlice> slices;
           const uint32_t expected_w =
               (inst.array_elem_index.has_value() && inst.array_total_elems > 1u)
                   ? (port.type.width * inst.array_total_elems)
                   : port.type.width;
-          if (cit->second == nullptr) {
+          if (cit->second.expr == nullptr) {
             // Implicit `.name` or `.*` connection.
             SVPP_RETURN_IF_ERROR(ResolveParentInoutByName(*parent_ctx_idx, port.name, 0, expected_w,
                                                           port.loc, slices));
           } else {
             SVPP_RETURN_IF_ERROR(
-                ResolveParentInoutExpr(*parent_ctx_idx, *cit->second, 0, expected_w, slices));
+                ResolveParentInoutExpr(*parent_ctx_idx, *cit->second.expr, 0, expected_w, slices));
           }
           SVPP_RETURN_IF_ERROR(
               SliceInoutForInstanceArray(*parent_ctx_idx, inst, port.type.width, slices));
@@ -501,7 +508,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       }
       if (port.is_untyped && parent_ctx_idx.has_value()) {
         const auto cit = port_conn_map.find(port.name);
-        const lang::Expr* conn_e = (cit != port_conn_map.end()) ? cit->second : nullptr;
+        const lang::Expr* conn_e = (cit != port_conn_map.end()) ? cit->second.expr : nullptr;
         const lang::ElaboratedSignal resolved_port =
             ResolveCheckerUntypedPort(port, *parent_ctx_idx, conn_e);
         AllocateSignalOrArray(ctx_idx, resolved_port, /*is_port=*/true);

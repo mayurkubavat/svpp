@@ -670,8 +670,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalShallowCopyObject(const ir::SimDesign& d
     if (fm.is_array || fm.hvl_kind == ir::HvlKind::kDynArray ||
         fm.hvl_kind == ir::HvlKind::kQueue) {
       const ir::HvlKind hk = fm.is_array ? ir::HvlKind::kDynArray : fm.hvl_kind;
-      const Logic4 cloned =
-          CloneContainerIfNeeded(hk, hk, copied_fields[i].bits, fm.queue_capacity);
+      const Logic4 cloned = CloneContainerIfNeeded(hk, hk, copied_fields[i].bits, fm.queue_capacity,
+                                                   detail::FixedArrayBoundsOf(fm));
       copied_fields[i] = HvlValue::FromLogic(cloned);
     } else if (fm.hvl_kind == ir::HvlKind::kAssocArray) {
       const auto ah = static_cast<uint32_t>(copied_fields[i].bits.ToU64().value_or(0));

@@ -45,21 +45,24 @@ void Lowerer::CollectOutOfBlockConstraints(const lang::ElaboratedInstance& inst,
 }
 
 void Lowerer::BuildAllConstraintClassIrs() {
-  std::vector<const lang::ConstraintDecl*> out_of_block;
+  std::vector<std::pair<const lang::ConstraintDecl*, std::string>> out_of_block;
   out_of_block.reserve(elab_.unit_constraints.size());
   for (const lang::ConstraintDecl* c : elab_.unit_constraints) {
-    out_of_block.push_back(c);
+    out_of_block.emplace_back(c, std::string{});
   }
   for (const auto& [pname, pdecl] : elab_.packages) {
-    (void)pname;
     for (const lang::ModuleItem& item : pdecl->items) {
       if (const auto* c = std::get_if<lang::ConstraintDecl>(&item.node); c != nullptr) {
-        out_of_block.push_back(c);
+        out_of_block.emplace_back(c, pname);
       }
     }
   }
+  std::vector<const lang::ConstraintDecl*> inst_oob;
   for (const lang::ElaboratedInstance& root : elab_.roots) {
-    CollectOutOfBlockConstraints(root, out_of_block);
+    CollectOutOfBlockConstraints(root, inst_oob);
+  }
+  for (const lang::ConstraintDecl* c : inst_oob) {
+    out_of_block.emplace_back(c, std::string{});
   }
 
   for (size_t i = 0; i < design_.classes.size(); ++i) {
@@ -98,8 +101,10 @@ void Lowerer::BuildAllConstraintClassIrs() {
         block_by_name[cd.name] = &cd;
         has_crv = true;
       }
-      for (const lang::ConstraintDecl* oob : out_of_block) {
-        if (oob->class_scope == cls_decl->name) {
+      const std::string ci_pkg =
+          (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{};
+      for (const auto& [oob, oob_pkg] : out_of_block) {
+        if (oob->class_scope == cls_decl->name && oob_pkg == ci_pkg) {
           if (!block_by_name.contains(oob->name)) {
             block_order.push_back(oob->name);
           }
@@ -278,10 +283,30 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
           }
           return ir::ConstraintItem{.node = std::move(dc), .loc = item.loc};
         } else if constexpr (std::is_same_v<T, lang::AstSolveOrder>) {
-          return ir::ConstraintItem{
-              .node = ir::SolveOrderItem{.before = node.before, .after = node.after},
-              .loc = item.loc,
-          };
+          ir::SolveOrderItem so;
+          so.before = node.before;
+          so.after = node.after;
+          so.before_exprs.reserve(node.before_exprs.size());
+          for (const lang::ExprPtr& be : node.before_exprs) {
+            if (be == nullptr) {
+              continue;
+            }
+            SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr lowered_be,
+                                  LowerConstraintExpr(*be, target_cls, adhoc_fields, sidx, fb,
+                                                      pkg_ctx, iter_vars, captures));
+            so.before_exprs.push_back(std::move(lowered_be));
+          }
+          so.after_exprs.reserve(node.after_exprs.size());
+          for (const lang::ExprPtr& ae : node.after_exprs) {
+            if (ae == nullptr) {
+              continue;
+            }
+            SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr lowered_ae,
+                                  LowerConstraintExpr(*ae, target_cls, adhoc_fields, sidx, fb,
+                                                      pkg_ctx, iter_vars, captures));
+            so.after_exprs.push_back(std::move(lowered_ae));
+          }
+          return ir::ConstraintItem{.node = std::move(so), .loc = item.loc};
         } else if constexpr (std::is_same_v<T, lang::AstImplicationConstraint>) {
           SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr c,
                                 LowerConstraintExpr(*node.cond, target_cls, adhoc_fields, sidx, fb,

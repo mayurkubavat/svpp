@@ -121,9 +121,10 @@ Result<LibraryFileParseOutput> ParseSingleFileIntoCu(
     CompileResult& result, const std::filesystem::path& file_path, const CompileOptions& options,
     const lang::PreprocessOptions& pp_opts, const lang::FeatureFlags& parse_features,
     std::vector<ProtectedEnvelopeMeta>* ip_envelopes,
-    std::vector<std::pair<std::string, std::string>>* redacted_buffers) {
+    std::vector<std::pair<std::string, std::string>>* redacted_buffers,
+    InlineWaiverScannerState* inline_scanner) {
   return ParseSingleLibraryFile(result, file_path, options, pp_opts, parse_features, ip_envelopes,
-                                redacted_buffers);
+                                redacted_buffers, inline_scanner);
 }
 
 void AppendNonEofTokens(std::vector<lang::Token>& dst, const std::vector<lang::Token>& src) {
@@ -309,12 +310,13 @@ std::string NormalizeLibExt(std::string_view ext) {
 
 }  // namespace
 
-Status PrepareConfigAndLibraries(
-    CompileResult& result, const std::vector<uint32_t>& primary_fids,
-    PreparedCompilationUnits& prepared, const CompileOptions& options,
-    const lang::PreprocessOptions& pp_opts, const lang::FeatureFlags& parse_features,
-    ConfigLibState& state, std::vector<ProtectedEnvelopeMeta>* ip_envelopes,
-    std::vector<std::pair<std::string, std::string>>* redacted_buffers) {
+Status PrepareConfigAndLibraries(CompileResult& result, const std::vector<uint32_t>& primary_fids,
+                                 PreparedCompilationUnits& prepared, const CompileOptions& options,
+                                 const lang::PreprocessOptions& pp_opts,
+                                 const lang::FeatureFlags& parse_features, ConfigLibState& state,
+                                 std::vector<ProtectedEnvelopeMeta>* ip_envelopes,
+                                 std::vector<std::pair<std::string, std::string>>* redacted_buffers,
+                                 InlineWaiverScannerState* inline_scanner) {
   lang::SourceManager& sources = *result.sources;
   lang::CompilationUnit& cu = prepared.cu;
   const std::string work_lib =
@@ -345,9 +347,9 @@ Status PrepareConfigAndLibraries(
         sources.AddIncludeDir(inc);
       }
       for (const auto& fpath : entry.files) {
-        SVPP_ASSIGN_OR_RETURN(auto lib_parsed,
-                              ParseSingleFileIntoCu(result, fpath, options, pp_opts, parse_features,
-                                                    ip_envelopes, redacted_buffers));
+        SVPP_ASSIGN_OR_RETURN(
+            auto lib_parsed, ParseSingleFileIntoCu(result, fpath, options, pp_opts, parse_features,
+                                                   ip_envelopes, redacted_buffers, inline_scanner));
         std::unordered_set<std::string> lib_cells;
         if (const auto* sf = sources.GetFile(lib_parsed.file_id); sf != nullptr) {
           ScanCelldefineModulesInText(sf->content, lib_cells);
@@ -507,8 +509,9 @@ Status PrepareConfigAndLibraries(
       bool resolved = false;
       for (size_t vi = 0u; vi < options.lib_files.size() && !resolved; ++vi) {
         if (!vfile_cache[vi].has_value()) {
-          auto parsed = ParseSingleFileIntoCu(result, options.lib_files[vi], options, pp_opts,
-                                              parse_features, ip_envelopes, redacted_buffers);
+          auto parsed =
+              ParseSingleFileIntoCu(result, options.lib_files[vi], options, pp_opts, parse_features,
+                                    ip_envelopes, redacted_buffers, inline_scanner);
           if (!parsed.has_value()) {
             return std::unexpected(std::move(parsed).error());
           }
@@ -529,7 +532,7 @@ Status PrepareConfigAndLibraries(
               continue;
             }
             auto parsed = ParseSingleFileIntoCu(result, cand, options, pp_opts, parse_features,
-                                                ip_envelopes, redacted_buffers);
+                                                ip_envelopes, redacted_buffers, inline_scanner);
             if (!parsed.has_value()) {
               return std::unexpected(std::move(parsed).error());
             }

@@ -35,6 +35,19 @@ ir::ConstraintExprPtr CrvPureUpdateStructMember(const lang::ResolvedType& st,
                                                 const ir::ConstraintExprPtr& cur_val,
                                                 std::optional<lang::BinaryOp> comp,
                                                 ir::ConstraintExprPtr rhs, SourceLoc loc);
+std::pair<uint32_t, uint32_t> ResolveCrvSliceBounds(lang::SliceKind kind, uint32_t lhs_v,
+                                                    uint32_t rhs_v) noexcept;
+std::optional<std::pair<uint32_t, uint32_t>> CrvPureCheckedBitIndex(
+    std::optional<int64_t> bi) noexcept;
+std::optional<std::pair<uint32_t, uint32_t>> CrvPureCheckedSliceBounds(
+    lang::SliceKind kind, std::optional<int64_t> lv, std::optional<int64_t> rv) noexcept;
+std::optional<uint32_t> CrvPureValidateConcatLhs(
+    const lang::ConcatExpr& cat,
+    const std::unordered_map<std::string, lang::ResolvedType>& vtypes) noexcept;
+ir::ConstraintExprPtr CrvPureUpdateBitSlice(const lang::ResolvedType& vt, uint32_t msb,
+                                            uint32_t lsb, const ir::ConstraintExprPtr& cur_val,
+                                            std::optional<lang::BinaryOp> comp,
+                                            ir::ConstraintExprPtr rhs, SourceLoc loc);
 ir::ConstraintExprPtr CrvPureBuildCastNode(uint32_t tw, std::optional<bool> ts,
                                            ir::ConstraintExprPtr op, SourceLoc loc);
 std::optional<std::pair<uint32_t, bool>> CrvPureBuiltinCastSpec(std::string_view tname) noexcept;
@@ -222,25 +235,8 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
                                                       ? class_pkg_by_id_[target_cls->id.Index()]
                                                       : current_pkg_ctx_);
   auto resolve_sub = [&](const lang::Expr& ce, std::optional<size_t> cs, const std::string& cp,
-                         const LocalFrameBuilder* cfb,
-                         const ir::SimClassDef* ccls) -> std::optional<uint32_t> {
-    if (const auto* cid = std::get_if<lang::IdentExpr>(&ce.node)) {
-      if (!cid->name.empty() && cid->name[0] == '$')
-        return std::nullopt;
-      if (!cid->scope_chain.empty() || !cid->package_scope.empty()) {
-        if (auto s = TryResolveScopedClassMethod(*cid, cs))
-          return *s;
-      } else {
-        if (ccls)
-          if (const auto it = ccls->static_methods.find(cid->name);
-              it != ccls->static_methods.end())
-            return it->second;
-        if (auto s = TryResolveLocalImportSubprogram(cid->name, cfb))
-          return *s;
-      }
-    }
-    auto r = ResolveCallee(ce, cs, cp);
-    return r ? std::optional<uint32_t>(*r) : std::nullopt;
+                         const LocalFrameBuilder* cfb, const ir::SimClassDef* ccls) {
+    return ResolvePureConstraintCallee(ce, cs, cp, cfb, ccls);
   };
   auto find_pure = [&](uint32_t sid) -> const PendingSubprogram* {
     for (const auto& ps : pending_subprograms_) {
@@ -275,6 +271,7 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
         continue;
       if (!fa[k].default_value)
         return std::nullopt;
+      const ScopedActiveLocalFrame clear_fb(nullptr);
       const ScopedPkgCtx dpkg(current_pkg_ctx_, ps.pkg_name);
       auto dv =
           EvalStaticLogic(*fa[k].default_value, ps.scope_idx.value_or(scopes_.size()), nullptr);
@@ -297,6 +294,7 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
     const lang::SubprogramDecl& decl = *ps.decl;
     const size_t sep = decl.name.rfind("::");
     const std::string fn_bare = (sep != std::string::npos) ? decl.name.substr(sep + 2u) : decl.name;
+    const ScopedActiveLocalFrame clear_fb(nullptr);
     const ScopedPkgCtx pkg_guard(current_pkg_ctx_, ps.pkg_name);
     const ScopedClassCtx cls_guard(current_class_, ps.owner_class);
     const ScopedScopeState fn_ctx(active_local_imports_, decl.local_imports, block_typedefs_, true);
@@ -426,12 +424,7 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
         if (!be || !lv || !rv || *lv < 0 || *rv < 0)
           return nullptr;
         const auto lu = static_cast<uint32_t>(*lv), ru = static_cast<uint32_t>(*rv);
-        const uint32_t msb =
-            (sl->kind == lang::SliceKind::kIndexedPlus) ? (lu + (ru ? ru - 1u : 0u)) : lu;
-        const uint32_t lsb = (sl->kind == lang::SliceKind::kIndexedPlus) ? lu
-                             : (sl->kind == lang::SliceKind::kIndexedMinus)
-                                 ? (lu + 1u >= ru ? lu + 1u - ru : 0u)
-                                 : ru;
+        const auto [msb, lsb] = ResolveCrvSliceBounds(sl->kind, lu, ru);
         return FS(std::move(be), msb, lsb, e.loc);
       }
       if (const auto* cat = std::get_if<lang::ConcatExpr>(&e.node)) {
@@ -518,8 +511,8 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
       env[nm] = std::move(rhs);
       return true;
     };
-    auto assign_lhs = [&](const lang::Expr* lhs, std::optional<lang::BinaryOp> comp, CEPtr rhs,
-                          SourceLoc aloc) -> bool {
+    auto assign_lhs = [&](auto&& self_asgn, const lang::Expr* lhs,
+                          std::optional<lang::BinaryOp> comp, CEPtr rhs, SourceLoc aloc) -> bool {
       if (!lhs || !rhs)
         return false;
       if (const auto* lid = std::get_if<lang::IdentExpr>(&lhs->node))
@@ -528,12 +521,52 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
       if (const auto* mem = std::get_if<lang::MemberExpr>(&lhs->node); mem && mem->base)
         if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
             bid && bid->package_scope.empty() && bid->scope_chain.empty())
-          if (const auto vit = vtypes.find(bid->name), eit_end = vtypes.end(); vit != eit_end)
+          if (const auto vit = vtypes.find(bid->name); vit != vtypes.end())
             if (const auto eit = env.find(bid->name); eit != env.end())
               if (auto upd = CrvPureUpdateStructMember(vit->second, mem->member, eit->second, comp,
                                                        std::move(rhs), aloc))
                 return (env[bid->name] = std::move(upd), true);
+      auto update_var_bits = [&](const lang::Expr* base, uint32_t msb, uint32_t lsb) -> bool {
+        const auto* bid = base ? std::get_if<lang::IdentExpr>(&base->node) : nullptr;
+        if (!bid || !bid->package_scope.empty() || !bid->scope_chain.empty())
+          return false;
+        const auto vit = vtypes.find(bid->name);
+        const auto eit = env.find(bid->name);
+        if (vit == vtypes.end() || eit == env.end())
+          return false;
+        if (auto upd = CrvPureUpdateBitSlice(vit->second, msb, lsb, eit->second, comp,
+                                             std::move(rhs), aloc))
+          return (env[bid->name] = std::move(upd), true);
+        return false;
+      };
+      if (const auto* ix = std::get_if<lang::IndexExpr>(&lhs->node); ix && ix->base && ix->index)
+        if (const auto b = CrvPureCheckedBitIndex(CI64(ev_e(*ix->index))))
+          return update_var_bits(ix->base.get(), b->first, b->second);
+      if (const auto* sl = std::get_if<lang::SliceExpr>(&lhs->node);
+          sl && sl->base && sl->lhs && sl->rhs)
+        if (const auto b =
+                CrvPureCheckedSliceBounds(sl->kind, CI64(ev_e(*sl->lhs)), CI64(ev_e(*sl->rhs))))
+          return update_var_bits(sl->base.get(), b->first, b->second);
+      if (const auto* cat = std::get_if<lang::ConcatExpr>(&lhs->node); cat && !comp) {
+        const auto total_w = CrvPureValidateConcatLhs(*cat, vtypes);
+        if (!total_w)
+          return false;
+        rhs = FC(std::move(rhs), *total_w, false);
+        uint32_t off = 0u;
+        for (size_t i = cat->elements.size(); i-- > 0u;) {
+          const lang::Expr* el = cat->elements[i].get();
+          const uint32_t ew = vtypes.at(std::get<lang::IdentExpr>(el->node).name).width;
+          if (!self_asgn(self_asgn, el, std::nullopt, FS(Cl(rhs), off + ew - 1u, off, aloc), aloc))
+            return false;
+          off += ew;
+        }
+        return true;
+      }
       return false;
+    };
+    auto do_assign = [&](const lang::Expr* lhs, std::optional<lang::BinaryOp> comp, CEPtr rhs,
+                         SourceLoc aloc) {
+      return assign_lhs(assign_lhs, lhs, comp, std::move(rhs), aloc);
     };
     auto bind_var = [&](const lang::VarDecl& lv, bool is_for_init = false) -> bool {
       if (!lv.unpacked_dims.empty())
@@ -594,15 +627,15 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
               }
               return true;
             } else if constexpr (std::is_same_v<T, lang::AssignStmt>) {
-              return n.rhs && assign_lhs(n.lhs.get(), n.compound_op, ev_e(*n.rhs), st.loc);
+              return n.rhs && do_assign(n.lhs.get(), n.compound_op, ev_e(*n.rhs), st.loc);
             } else if constexpr (std::is_same_v<T, lang::ExprStmt>) {
               if (!n.expr)
                 return true;
               if (const auto* ae = std::get_if<lang::AssignExpr>(&n.expr->node); ae && ae->rhs)
-                return assign_lhs(ae->lhs.get(), ae->compound_op, ev_e(*ae->rhs), st.loc);
+                return do_assign(ae->lhs.get(), ae->compound_op, ev_e(*ae->rhs), st.loc);
               if (const auto* ue = std::get_if<lang::UnaryExpr>(&n.expr->node);
                   ue && ue->operand && ue->op >= lang::UnaryOp::kPreInc)
-                return assign_lhs(
+                return do_assign(
                     ue->operand.get(),
                     (ue->op == lang::UnaryOp::kPreInc || ue->op == lang::UnaryOp::kPostInc)
                         ? lang::BinaryOp::kAdd

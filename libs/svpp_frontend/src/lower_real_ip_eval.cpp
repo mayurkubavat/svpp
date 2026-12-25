@@ -119,8 +119,14 @@ void Lowerer::LookupParamPackedBounds(const lang::IdentExpr& id, size_t sidx, in
   if (ForEachLocalImportPkg(id.name, [&](const std::string& p) { return search_pkg(p, false); })) {
     return;
   }
-  if (current_class_.IsValid() && lookup_in_class_chain(current_class_)) {
-    return;
+  if (current_class_.IsValid()) {
+    if (lookup_in_class_chain(current_class_)) {
+      return;
+    }
+    if (ForEachEnclosingClass(current_class_,
+                              [&](ClassId enc) { return lookup_in_class_chain(enc); })) {
+      return;
+    }
   }
   const std::string eff_pkg =
       !current_pkg_ctx_.empty()
@@ -314,6 +320,9 @@ Result<Logic4> Lowerer::EvalStaticLogic(const lang::Expr& e, size_t sidx,
         }
         walk = cls.base_class;
       }
+      if (auto enc_v = LookupEnclosingValParam(current_class_, id->name); enc_v.has_value()) {
+        return *enc_v;
+      }
     }
     if (id->package_scope.empty() && id->scope_chain.empty() && current_class_.IsValid() &&
         current_class_.Index() < class_owner_inst_by_id_.size()) {
@@ -464,7 +473,7 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
       return inner.Resize(static_cast<uint32_t>(std::max<int64_t>(1, w)), inner.IsSigned());
     }
     if (!cast->target_type.empty()) {
-      if (sidx < scopes_.size() && scopes_[sidx].elab != nullptr) {
+      if (cast->package_scope.empty() && sidx < scopes_.size() && scopes_[sidx].elab != nullptr) {
         if (const auto* td = scopes_[sidx].elab->FindTypedef(cast->target_type); td != nullptr)
           return td->kind == lang::BaseTypeKind::kReal
                      ? non_int_real()
@@ -479,6 +488,7 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
         named_dt.package_name = std::string(tt.substr(0u, sep));
         named_dt.type_name = std::string(tt.substr(sep + 2u));
       } else {
+        named_dt.package_name = cast->package_scope;
         named_dt.type_name = cast->target_type;
       }
       const lang::ResolvedType rt = ResolveAstTypeQuick(named_dt, opt_sidx);

@@ -250,10 +250,12 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
         if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
           callee_locals[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
         } else if (slot < sub.locals.size() && sub.args[i].dir != ir::ArgDir::kRef &&
-                   sub.locals[slot].hvl_kind == ir::HvlKind::kQueue) {
-          callee_locals[slot] = CloneContainerIfNeeded(ir::HvlKind::kQueue,
-                                                       InferReceiverHvlKind(design, *node.args[i]),
-                                                       av.logic, sub.locals[slot].queue_capacity);
+                   (sub.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
+                    sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
+                    sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
+          callee_locals[slot] = CloneContainerIfNeeded(
+              sub.locals[slot].hvl_kind, InferReceiverHvlKind(design, *node.args[i]), av.logic,
+              sub.locals[slot].queue_capacity, detail::FixedArrayBoundsOf(sub.locals[slot]));
         } else if (sub.args[i].is_real) {
           const double rv = EvalValAsDouble(av);
           callee_locals[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);

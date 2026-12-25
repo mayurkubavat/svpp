@@ -59,10 +59,15 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
     in.emit_kdb = true;
     return true;
   }
+  if (arg == "-relax_svbind" || arg == "--relax_svbind" || arg == "--relax-svbind") {
+    in.comp_opts.relax_svbind = true;
+    in.comp_opts.diag_filter.AddDemoteToWarning("bind-unmatched-wildcard");
+    return true;
+  }
   if (arg == "-full64" || arg == "-64bit" || arg == "-lca" || arg == "-linedebug" ||
       arg == "-debug_all" || arg.starts_with("-debug_access+") || arg.starts_with("-access+") ||
-      arg == "--timing" || arg == "-Wall" || arg == "-licqueue" || arg == "-licwait" ||
-      arg == "-uvmnoautocompile" || arg == "-covoverwrite") {
+      arg == "--timing" || arg == "-licqueue" || arg == "-licwait" || arg == "-uvmnoautocompile" ||
+      arg == "-covoverwrite") {
     return true;
   }
   if (MatchCliFlagValue(argc, argv, i, {"-Mdir", "--build-dir"}, val, err_out)) {
@@ -309,6 +314,8 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
       auto parsed = ParseCliU32("-errormax", val);
       if (!parsed.has_value()) {
         err_out = std::unexpected(std::move(parsed).error());
+      } else {
+        in.comp_opts.max_errors = *parsed;
       }
     }
     return true;
@@ -454,14 +461,30 @@ svpp::Status ApplyFilelistResultToInputs(const sv::query::FilelistResult& fl_res
     SVPP_ASSIGN_OR_RETURN(CliSdfSpec parsed, ParseSdfCliSpec(spec, std::nullopt, fl_base));
     out.sdf_specs.push_back(std::move(parsed));
   }
-  for (const std::string& id : fl_res.suppress_warnings) {
-    out.comp_opts.diag_filter.AddSuppress(id);
+  if (!fl_res.warning_flags.empty()) {
+    for (const std::string& wf : fl_res.warning_flags) {
+      SVPP_RETURN_IF_ERROR(ApplyOrderedDiagFlag(wf, out.comp_opts));
+    }
+  } else {
+    for (const std::string& id : fl_res.suppress_warnings) {
+      out.comp_opts.diag_filter.AddSuppress(id);
+    }
+    if (fl_res.warnings_as_errors) {
+      out.comp_opts.diag_filter.warnings_as_errors = true;
+      out.comp_opts.diag_filter.AddPromoteToError("all");
+    }
   }
-  if (fl_res.warnings_as_errors) {
-    out.comp_opts.diag_filter.warnings_as_errors = true;
+  if (fl_res.strict_ieee) {
+    out.comp_opts.diag_filter.SetStrictIeee(true);
+  }
+  for (const std::string& wf : fl_res.waiver_files) {
+    out.comp_opts.waiver_files.push_back(wf);
   }
   if (fl_res.compat_ops) {
     out.comp_opts.vcs_compat_ops = true;
+  }
+  if (fl_res.relax_svbind) {
+    out.comp_opts.relax_svbind = true;
   }
   if (fl_res.log_file.has_value()) {
     out.log_path = std::filesystem::path(*fl_res.log_file);

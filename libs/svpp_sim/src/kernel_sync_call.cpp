@@ -69,9 +69,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
                  (sub.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
                   sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
                   sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
-        flocs[slot] = CloneContainerIfNeeded(sub.locals[slot].hvl_kind,
-                                             InferReceiverHvlKind(design, *call.args[i]), av.logic,
-                                             sub.locals[slot].queue_capacity);
+        flocs[slot] = CloneContainerIfNeeded(
+            sub.locals[slot].hvl_kind, InferReceiverHvlKind(design, *call.args[i]), av.logic,
+            sub.locals[slot].queue_capacity, detail::FixedArrayBoundsOf(sub.locals[slot]));
       } else {
         flocs[slot] = ResizeForAssign(av.logic, sub.args[i].width, sub.args[i].is_signed);
       }
@@ -231,9 +231,12 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                                design, state, now, rec_depth);
               } else {
                 const ir::HvlKind lhk = ResolveLvalHvlKind(design, node.lhs);
-                const auto capacity =
-                    lv->slot < sub.locals.size() ? sub.locals[lv->slot].queue_capacity : 0u;
-                WriteLocalLval(*lv, CloneContainerIfNeeded(lhk, rhs_hk, rhs.logic, capacity),
+                const bool has_slot = lv->slot < sub.locals.size();
+                const auto capacity = has_slot ? sub.locals[lv->slot].queue_capacity : 0u;
+                const auto l_bounds =
+                    has_slot ? detail::FixedArrayBoundsOf(sub.locals[lv->slot]) : std::nullopt;
+                WriteLocalLval(*lv,
+                               CloneContainerIfNeeded(lhk, rhs_hk, rhs.logic, capacity, l_bounds),
                                locals, design, state, now, rec_depth);
               }
             } else if (mut_state_for_calls_ != nullptr) {
@@ -395,10 +398,13 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                 if (nested.locals[slot].hvl_kind == ir::HvlKind::kString) {
                   nlocs[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
                 } else if (nested.args[i].dir != ir::ArgDir::kRef &&
-                           nested.locals[slot].hvl_kind == ir::HvlKind::kQueue) {
+                           (nested.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
+                            nested.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
+                            nested.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
                   nlocs[slot] = CloneContainerIfNeeded(
-                      ir::HvlKind::kQueue, InferReceiverHvlKind(design, *node.args[i]), av.logic,
-                      nested.locals[slot].queue_capacity);
+                      nested.locals[slot].hvl_kind, InferReceiverHvlKind(design, *node.args[i]),
+                      av.logic, nested.locals[slot].queue_capacity,
+                      detail::FixedArrayBoundsOf(nested.locals[slot]));
                 } else if (nested.args[i].is_real) {
                   const double dv = EvalValAsDouble(av);
                   nlocs[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);

@@ -261,8 +261,12 @@ struct DistConstraintItem {
 
 /// @brief Solve-ordering directive `solve before... before after...;` (§18.5.10).
 struct SolveOrderItem {
-  std::vector<std::string> before;  ///< Variables solved first.
-  std::vector<std::string> after;   ///< Variables solved after `before`.
+  std::vector<std::string> before;  ///< Legacy variable names solved first.
+  std::vector<std::string> after;   ///< Legacy variable names solved after `before`.
+  std::vector<ConstraintExprPtr>
+      before_exprs;  ///< Expression-bearing targets solved first (preferred when non-empty).
+  std::vector<ConstraintExprPtr>
+      after_exprs;  ///< Expression-bearing targets solved after `before_exprs`.
 };
 
 /// @brief Implication constraint block `cond -> { body... }` (§18.5.6).

@@ -134,9 +134,14 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticLogicExt(const lang::Expr& e, s
     if (eff_fb)
       if (const auto it = eff_fb->type_by_name.find(id.name); it != eff_fb->type_by_name.end())
         return it->second;
-    if (current_class_.IsValid())
+    if (current_class_.IsValid()) {
       if (auto rt = in_cls(current_class_))
         return rt;
+      std::optional<lang::ResolvedType> enc_rt;
+      if (ForEachEnclosingClass(current_class_,
+                                [&](ClassId enc) { return (enc_rt = in_cls(enc)).has_value(); }))
+        return enc_rt;
+    }
     if (opt_sidx && eff_pkg.empty()) {
       if (active_gen_ctx_)
         if (const auto it = active_gen_ctx_->param_types.find(id.name);
@@ -276,7 +281,9 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticLogicExt(const lang::Expr& e, s
               return static_cast<uint64_t>(it->second.elems.size()) *
                      std::max<uint32_t>(1u, it->second.elem_type.width);
           }
-          if (w.Index() < class_field_types_.size())
+          if (w.Index() < class_field_types_.size() &&
+              (inst_fields || (w.Index() < design_.classes.size() &&
+                               design_.classes[w.Index()].static_fields.contains(name))))
             if (const auto ft = class_field_types_[w.Index()].find(name);
                 ft != class_field_types_[w.Index()].end())
               return total_bits(ft->second, nullptr);
@@ -292,9 +299,9 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticLogicExt(const lang::Expr& e, s
             if (const auto sit = cdef.static_fields.find(name); sit != cdef.static_fields.end())
               return design_.signals[sit->second.Index()].width;
           }
-          if (inst_fields && w.Index() < class_ast_by_id_.size() && class_ast_by_id_[w.Index()])
+          if (w.Index() < class_ast_by_id_.size() && class_ast_by_id_[w.Index()])
             for (const lang::VarDecl& f : class_ast_by_id_[w.Index()]->fields)
-              if (f.name == name) {
+              if (f.name == name && (inst_fields || f.is_static)) {
                 const ScopedClassCtx cg(current_class_, w);
                 const ScopedPkgCtx pg(current_pkg_ctx_, (w.Index() < class_pkg_by_id_.size())
                                                             ? class_pkg_by_id_[w.Index()]
@@ -351,9 +358,15 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticLogicExt(const lang::Expr& e, s
           }
           if (const auto bit = block_typedefs_.find(aid->name); bit != block_typedefs_.end())
             return Logic4::FromU64(32u, total_bits(bit->second, nullptr), true);
-          if (current_class_.IsValid())
+          if (current_class_.IsValid()) {
             if (auto b = cls_member_bits(current_class_, aid->name, true))
               return Logic4::FromU64(32u, *b, true);
+            std::optional<uint64_t> enc_b;
+            if (ForEachEnclosingClass(current_class_, [&](ClassId enc) {
+                  return (enc_b = cls_member_bits(enc, aid->name, false)).has_value();
+                }))
+              return Logic4::FromU64(32u, *enc_b, true);
+          }
           lang::DataType ndt;
           ndt.kind = lang::BaseTypeKind::kNamed;
           ndt.type_name = aid->name;

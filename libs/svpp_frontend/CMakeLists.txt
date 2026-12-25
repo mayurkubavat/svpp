@@ -18,6 +18,7 @@ add_library(
   src/lower_behavior.cpp
   src/lower_behavior_sens.cpp
   src/lower_class.cpp
+  src/lower_class_lookup.cpp
   src/lower_subprogram.cpp
   src/lower_class_constants.cpp
   src/lower_class_check.cpp

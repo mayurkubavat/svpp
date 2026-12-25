@@ -24,6 +24,7 @@ std::optional<int64_t> CrvPureConstI64(const ir::ConstraintExprPtr& e) noexcept;
 ir::ConstraintExprPtr CrvPureFoldSlice(ir::ConstraintExprPtr base, uint32_t msb, uint32_t lsb,
                                        SourceLoc loc);
 ir::ConstraintExprPtr CrvPureCastFor(ir::ConstraintExprPtr val, uint32_t w, bool sgn);
+Result<lang::Expr> CloneWithoutLocalPrefix(const lang::Expr& expr);
 
 namespace {
 
@@ -268,6 +269,160 @@ ir::ConstraintExprPtr CrvPureBuildConstArrayMux(std::span<const Logic4> celems,
                    MkNode(ir::CConstExpr{Logic4::FromU64(32u, celems.size(), true)}, loc), loc);
   return CrvPureFoldT(CrvPureFoldB(ir::CBinaryOp::kLogAnd, std::move(ge0), std::move(ltn), loc),
                       build(build, 0u, celems.size()), mk_zero(), loc);
+}
+
+std::optional<std::pair<uint32_t, uint32_t>> CrvPureCheckedBitIndex(
+    std::optional<int64_t> bi) noexcept {
+  if (!bi.has_value() || *bi < 0 || *bi > 128) {
+    return std::nullopt;
+  }
+  const auto u = static_cast<uint32_t>(*bi);
+  return std::make_pair(u, u);
+}
+
+std::optional<std::pair<uint32_t, uint32_t>> CrvPureCheckedSliceBounds(
+    lang::SliceKind kind, std::optional<int64_t> lv, std::optional<int64_t> rv) noexcept {
+  if (!lv.has_value() || !rv.has_value() || *lv < 0 || *lv > 128 || *rv < 0 || *rv > 128) {
+    return std::nullopt;
+  }
+  if (kind == lang::SliceKind::kIndexedPlus) {
+    if (*rv <= 0 || (*lv + *rv - 1) > 128) {
+      return std::nullopt;
+    }
+  } else if (kind == lang::SliceKind::kIndexedMinus) {
+    if (*rv <= 0 || (*lv + 1) < *rv) {
+      return std::nullopt;
+    }
+  } else if (*lv < *rv) {
+    return std::nullopt;
+  }
+  return ResolveCrvSliceBounds(kind, static_cast<uint32_t>(*lv), static_cast<uint32_t>(*rv));
+}
+
+std::optional<uint32_t> CrvPureValidateConcatLhs(
+    const lang::ConcatExpr& cat,
+    const std::unordered_map<std::string, lang::ResolvedType>& vtypes) noexcept {
+  if (cat.elements.empty()) {
+    return std::nullopt;
+  }
+  uint32_t total_w = 0u;
+  for (const lang::ExprPtr& el : cat.elements) {
+    const auto* eid = el ? std::get_if<lang::IdentExpr>(&el->node) : nullptr;
+    if (!eid || !eid->package_scope.empty() || !eid->scope_chain.empty()) {
+      return std::nullopt;
+    }
+    const auto vit = vtypes.find(eid->name);
+    if (vit == vtypes.end() || !vit->second.is_packed || vit->second.width == 0u ||
+        vit->second.width > 128u || total_w > 128u - vit->second.width) {
+      return std::nullopt;
+    }
+    total_w += vit->second.width;
+  }
+  return total_w;
+}
+
+ir::ConstraintExprPtr CrvPureUpdateBitSlice(const lang::ResolvedType& vt, uint32_t msb,
+                                            uint32_t lsb, const ir::ConstraintExprPtr& cur_val,
+                                            std::optional<lang::BinaryOp> comp,
+                                            ir::ConstraintExprPtr rhs, SourceLoc loc) {
+  if (!cur_val || !rhs || !vt.is_packed || vt.width == 0u || vt.width > 128u || vt.lsb != 0 ||
+      vt.msb < vt.lsb || vt.packed_elem_width != 0u || vt.packed_dims.size() > 1u) {
+    return nullptr;
+  }
+  if (msb < lsb || msb >= vt.width) {
+    return nullptr;
+  }
+  const uint32_t sw = vt.width;
+  const uint32_t fw = msb - lsb + 1u;
+  if (comp.has_value()) {
+    auto cur_f = CrvPureFoldSlice(CloneConstraintExpr(*cur_val), msb, lsb, loc);
+    rhs = CrvPureFoldB(MapConstraintBinaryOp(*comp), std::move(cur_f), std::move(rhs), loc);
+  }
+  Logic4 keep = Logic4::Zero(sw, false);
+  for (uint32_t b = 0u; b < sw; ++b) {
+    const bool in_slice = (b >= lsb && b <= msb);
+    keep.SetBit(b, in_slice ? Bit4::kZero : Bit4::kOne);
+  }
+  auto ins = CrvPureCastFor(CrvPureCastFor(std::move(rhs), fw, false), sw, false);
+  if (lsb > 0u) {
+    ins = CrvPureFoldB(ir::CBinaryOp::kShl, std::move(ins),
+                       MkNode(ir::CConstExpr{Logic4::FromU64(32u, lsb, false)}, loc), loc);
+  }
+  auto cleared = CrvPureFoldB(ir::CBinaryOp::kBitAnd, CloneConstraintExpr(*cur_val),
+                              MkNode(ir::CConstExpr{std::move(keep)}, loc), loc);
+  auto res = CrvPureFoldB(ir::CBinaryOp::kBitOr, std::move(cleared), std::move(ins), loc);
+  return vt.is_signed ? CrvPureCastFor(std::move(res), sw, true) : std::move(res);
+}
+
+std::optional<uint32_t> Lowerer::ResolvePureConstraintCallee(const lang::Expr& ce,
+                                                             std::optional<size_t> cs,
+                                                             const std::string& cp,
+                                                             const LocalFrameBuilder* cfb,
+                                                             const ir::SimClassDef* ccls) const {
+  const lang::Expr* eff_ce = &ce;
+  std::optional<lang::Expr> local_stripped;
+  std::string eff_cp = cp;
+  const ir::SimClassDef* eff_cls = ccls;
+  if (const auto* cid = std::get_if<lang::IdentExpr>(&ce.node)) {
+    if (!cid->name.empty() && cid->name[0] == '$') {
+      return std::nullopt;
+    }
+    if (cid->package_scope == "local") {
+      auto cloned = CloneWithoutLocalPrefix(ce);
+      if (!cloned.has_value()) {
+        return std::nullopt;
+      }
+      local_stripped = std::move(*cloned);
+      eff_ce = &(*local_stripped);
+      eff_cp = current_pkg_ctx_;
+      eff_cls = (current_class_.IsValid() && current_class_.Index() < design_.classes.size())
+                    ? &design_.classes[current_class_.Index()]
+                    : nullptr;
+    }
+  }
+  if (const auto* cid = std::get_if<lang::IdentExpr>(&eff_ce->node)) {
+    if (!cid->scope_chain.empty() || !cid->package_scope.empty()) {
+      if (auto s = TryResolveScopedClassMethod(*cid, cs)) {
+        return *s;
+      }
+    } else {
+      if (eff_cls != nullptr) {
+        if (const auto it = eff_cls->static_methods.find(cid->name);
+            it != eff_cls->static_methods.end()) {
+          return it->second;
+        }
+        if (const auto it = eff_cls->vtable.find(cid->name); it != eff_cls->vtable.end()) {
+          return it->second;
+        }
+      }
+      if (current_class_.IsValid() && current_class_.Index() < design_.classes.size() &&
+          (eff_cls == nullptr || eff_cls->id != current_class_)) {
+        const auto& cur = design_.classes[current_class_.Index()];
+        if (const auto it = cur.static_methods.find(cid->name); it != cur.static_methods.end()) {
+          return it->second;
+        }
+        if (const auto it = cur.vtable.find(cid->name); it != cur.vtable.end()) {
+          return it->second;
+        }
+      }
+      if (auto s = TryResolveLocalImportSubprogram(cid->name, cfb)) {
+        return *s;
+      }
+    }
+  }
+  if (auto r = ResolveCallee(*eff_ce, cs, eff_cp); r.has_value()) {
+    return *r;
+  }
+  if (eff_cls != nullptr && eff_cls->id.IsValid() &&
+      eff_cls->id.Index() < class_pkg_by_id_.size()) {
+    const std::string& cls_pkg = class_pkg_by_id_[eff_cls->id.Index()];
+    if (!cls_pkg.empty() && cls_pkg != eff_cp) {
+      if (auto r = ResolveCallee(*eff_ce, cs, cls_pkg); r.has_value()) {
+        return *r;
+      }
+    }
+  }
+  return std::nullopt;
 }
 
 }  // namespace svpp::frontend::detail

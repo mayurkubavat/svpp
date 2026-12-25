@@ -16,16 +16,23 @@
 
 namespace svpp::frontend::detail {
 
-/// @brief Builds the effective `port_name -> actual_expr` map for a module, interface, or checker
+/// @brief Resolved port connection entry recording whether it originated from wildcard `.*`.
+struct PortConnEntry {
+  const lang::Expr* expr = nullptr;
+  bool from_wildcard = false;
+};
+
+/// @brief Builds the effective `port_name -> PortConnEntry` map for a module, interface, or checker
 ///        instance, honoring explicit unconnected `.port()` and empty positional `, ,` entries
 ///        even when combined with `.*` in either order (IEEE 1800-2023 §23.3.2).
 ///
-/// A mapped value of `nullptr` represents an implicit named (`.port`) or wildcard (`.*`)
-/// connection to a same-named signal in the enclosing scope. Explicitly unconnected ports
-/// (`.port()` or empty positional slots) are omitted from the returned map and excluded from `.*`.
-[[nodiscard]] inline std::unordered_map<std::string, const lang::Expr*> BuildPortConnMap(
+/// An entry with `expr == nullptr` represents an implicit named (`.port`, `from_wildcard = false`)
+/// or wildcard (`.*`, `from_wildcard = true`) connection to a same-named signal in the enclosing
+/// scope. Explicitly unconnected ports (`.port()` or empty positional slots) are omitted from the
+/// returned map and excluded from `.*`.
+[[nodiscard]] inline std::unordered_map<std::string, PortConnEntry> BuildPortConnMap(
     const lang::ModuleInstDecl& iast, const std::vector<lang::ElaboratedSignal>& ports) {
-  std::unordered_map<std::string, const lang::Expr*> result;
+  std::unordered_map<std::string, PortConnEntry> result;
   std::unordered_set<std::string> explicitly_unconnected;
   bool has_wildcard = false;
   size_t pos_idx = 0;
@@ -53,7 +60,8 @@ namespace svpp::frontend::detail {
       result.erase(pname);
     } else {
       explicitly_unconnected.erase(pname);
-      result.insert_or_assign(std::move(pname), nc.expr.get());
+      result.insert_or_assign(std::move(pname),
+                              PortConnEntry{.expr = nc.expr.get(), .from_wildcard = false});
     }
   }
 
@@ -61,7 +69,7 @@ namespace svpp::frontend::detail {
   if (has_wildcard) {
     for (const lang::ElaboratedSignal& p : ports) {
       if (!explicitly_unconnected.contains(p.name) && !result.contains(p.name)) {
-        result.emplace(p.name, nullptr);
+        result.emplace(p.name, PortConnEntry{.expr = nullptr, .from_wildcard = true});
       }
     }
   }

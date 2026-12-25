@@ -220,6 +220,7 @@ struct CollectedClass {
   const lang::ElaboratedInstance* owner_inst = nullptr;
   std::string pkg_name;
   std::string qualified_name;  ///< Non-empty for nested classes (`Outer::Nested`).
+  const lang::ClassDecl* enclosing_decl = nullptr;  ///< Enclosing class AST for nested classes.
 };
 
 /// Active array-reduction iterator context inside a CRV constraint expression.

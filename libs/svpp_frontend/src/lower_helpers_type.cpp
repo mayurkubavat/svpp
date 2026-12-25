@@ -143,6 +143,10 @@ void Lowerer::ApplyPackedDims(lang::ResolvedType& rt, const lang::DataType& dt,
   if (multi_packed && first_span > 0u) {
     rt.packed_elem_width = rt.width / first_span;
   }
+  if (rt.kind == lang::BaseTypeKind::kEnum) {
+    rt.kind = rt.four_state ? lang::BaseTypeKind::kLogic : lang::BaseTypeKind::kBit;
+    rt.enum_members.clear();
+  }
 }
 
 lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
@@ -203,6 +207,13 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
             }
           }
           walk = design_.classes[walk.Index()].base_class;
+        }
+      }
+      if (!scoped_cid.has_value() && current_class_.IsValid()) {
+        if (auto enc_rt = LookupEnclosingClassType(current_class_, dt.package_name);
+            enc_rt.has_value() && enc_rt->kind == lang::BaseTypeKind::kNamed &&
+            !enc_rt->type_name.empty()) {
+          scoped_cid = LookupClassByName(enc_rt->type_name, sidx);
         }
       }
       if (!scoped_cid.has_value()) {
@@ -291,6 +302,10 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
         }
         walk = design_.classes[walk.Index()].base_class;
       }
+      if (auto enc_rt = LookupEnclosingClassType(current_class_, dt.type_name);
+          enc_rt.has_value()) {
+        return finalize(std::move(*enc_rt));
+      }
     }
     if (dt.package_name.empty() && current_class_.IsValid() &&
         current_class_.Index() < class_ast_by_id_.size() &&
@@ -333,7 +348,7 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
         return finalize(*td);
       }
       if (dt.package_name.empty() && dt.class_param_args.empty() &&
-          !design_.class_by_name.contains(dt.type_name)) {
+          !LookupClassByName(dt.type_name, sidx).has_value()) {
         if (const auto* own_td = lookup_owning_pkg_typedef(); own_td != nullptr) {
           return finalize(*own_td);
         }
@@ -359,7 +374,7 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       }
       const bool is_known_class_or_spec =
           dt.package_name.empty() &&
-          (!dt.class_param_args.empty() || design_.class_by_name.contains(dt.type_name));
+          (!dt.class_param_args.empty() || LookupClassByName(dt.type_name, sidx).has_value());
       if (!is_known_class_or_spec) {
         if (dt.package_name.empty()) {
           if (const auto* own_td = lookup_owning_pkg_typedef(); own_td != nullptr) {
@@ -397,7 +412,14 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       const std::string qual = dt.package_name + "::" + dt.type_name;
       if (const auto qcid = LookupClassByName(qual, sidx); qcid.has_value()) {
         rt.type_name = design_.classes[qcid->Index()].name;
+      } else {
+        rt.type_name = qual;
       }
+    } else if (const auto cid = LookupClassByName(dt.type_name, sidx, dt.package_name);
+               cid.has_value()) {
+      rt.type_name = design_.classes[cid->Index()].name;
+    } else if (!dt.package_name.empty()) {
+      rt.type_name = dt.package_name + "::" + dt.type_name;
     }
     if (!dt.class_param_args.empty()) {
       rt.type_name = ResolveClassSpecMangledName(rt.type_name, dt.class_param_args, sidx);

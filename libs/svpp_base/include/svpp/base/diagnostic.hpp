@@ -16,24 +16,36 @@
 
 namespace svpp {
 
+using sv::AllDiagnosticCodes;
 using sv::Diagnostic;
 using sv::DiagnosticBag;
+using sv::DiagnosticClause;
 using sv::DiagnosticCode;
 using sv::DiagnosticCodeId;
 using sv::DiagnosticCodeSlug;
 using sv::DiagnosticCodeToErrorCode;
+using sv::DiagnosticCodeWaivability;
 using sv::DiagnosticFilter;
 using sv::DiagnosticFormat;
+using sv::DiagnosticGroup;
+using sv::DiagnosticMatchesTarget;
 using sv::DiagnosticNote;
 using sv::DiagnosticSeverity;
 using sv::DiagnosticSeverityName;
 using sv::DiagnosticSpan;
+using sv::DiagnosticWaivability;
+using sv::DiagnosticWaivabilityName;
 using sv::ErrorCodeToDiagnosticCode;
+using sv::FormatDiagnosticCatalogHuman;
+using sv::FormatDiagnosticCatalogJson;
+using sv::IsKnownDiagnosticTarget;
 using sv::MacroExpansionFrame;
 using sv::ParseDiagnosticFormat;
 using sv::RenderHuman;
 using sv::SourceLookup;
 using sv::SourceSpan;
+using sv::TargetMatchesAnyRelaxableError;
+using sv::TargetMatchesOnlyHardError;
 
 /// @brief Renders diagnostics as structured JSON (`svpp.diagnostics/1` frozen schema).
 /// @param bag Collection of diagnostics to serialize.

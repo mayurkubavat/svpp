@@ -487,6 +487,10 @@ int main(int argc, char** argv) {
     return static_cast<int>(tst.error().CliExitCode());
   }
 
+  if (in.diag_opts.list_diagnostics) {
+    PrintDiagnosticCatalog(in.diag_opts, json_mode || stats_json);
+    return static_cast<int>(svpp::ExitCode::kOk);
+  }
   if (in.files.empty() && in.comp_opts.libmap_files.empty()) {
     PrintBriefUsage();
     return static_cast<int>(svpp::ExitCode::kUsage);
@@ -562,11 +566,13 @@ int main(int argc, char** argv) {
   if (!comp.design.has_value() || comp.diagnostics.HasErrors()) {
     PrintDiagnostics(comp.diagnostics, comp.sources.get(), in.diag_opts, json_mode || stats_json,
                      true);
+    PrintWaiverReportIfRequested(comp.diagnostics, in.diag_opts);
     return static_cast<int>(comp.CliExitCode());
   }
   if (!comp.diagnostics.Empty()) {
     PrintDiagnostics(comp.diagnostics, comp.sources.get(), in.diag_opts, false, false);
   }
+  PrintWaiverReportIfRequested(comp.diagnostics, in.diag_opts);
   if (in.emit_kdb && (in.build_out_path.has_value() || in.build_dir.has_value())) {
     const std::string stem =
         in.build_out_path.has_value() ? in.build_out_path->stem().string() : "design";

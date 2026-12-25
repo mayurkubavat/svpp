@@ -85,7 +85,8 @@ struct ConfigLibState {
     PreparedCompilationUnits& prepared, const CompileOptions& options,
     const lang::PreprocessOptions& pp_opts, const lang::FeatureFlags& parse_features,
     ConfigLibState& state, std::vector<ProtectedEnvelopeMeta>* ip_envelopes = nullptr,
-    std::vector<std::pair<std::string, std::string>>* redacted_buffers = nullptr);
+    std::vector<std::pair<std::string, std::string>>* redacted_buffers = nullptr,
+    InlineWaiverScannerState* inline_scanner = nullptr);
 
 /// Runs IEEE §33.4.1 hierarchical config resolution (`instance`/`cell` `liblist`/`use`,
 /// including generate-scope prefixes) against `elab`. Returns `true` if `cu` was updated

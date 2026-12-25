@@ -320,6 +320,16 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
       mc.method = cid->name;
       return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
     }
+    if (const auto enc_sm = LookupEnclosingStaticMethod(current_class_, cid->name);
+        enc_sm.has_value()) {
+      SVPP_RETURN_IF_ERROR(
+          CheckMethodAccess(design_.classes[enc_sm->first.Index()], cid->name, loc));
+      ir::FuncCallIrExpr fc;
+      fc.subprogram_id = enc_sm->second;
+      SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(enc_sm->second, node.args, node.arg_names, sidx, fb,
+                                                pkg_ctx, loc, fc.args, fc.arg_lvals));
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(fc), .loc = loc});
+    }
   }
 
   auto sub_res = ResolveCallee(*node.callee, sidx, pkg_ctx);
@@ -472,6 +482,37 @@ bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedTyp
     }
   }
   return false;
+}
+
+Result<ir::IrExprPtr> Lowerer::LowerInsideExpr(const lang::InsideExpr& node,
+                                               std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                               const std::string& pkg_ctx, SourceLoc loc) {
+  ir::InsideIrExpr ie;
+  if (node.value != nullptr) {
+    SVPP_ASSIGN_OR_RETURN(ie.value, LowerExpr(*node.value, sidx, fb, nullptr, pkg_ctx));
+  }
+  for (const lang::InsideRange& r : node.ranges) {
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lo, LowerExpr(*r.low, sidx, fb, nullptr, pkg_ctx));
+    if (r.high == nullptr) {
+      if (auto* cl = std::get_if<ir::CollectionLitIrExpr>(&lo->node); cl != nullptr) {
+        for (auto& el : cl->elems) {
+          ie.ranges.push_back(ir::InsideIrRange{.low = std::move(el)});
+        }
+        continue;
+      }
+    }
+    ir::IrExprPtr hi;
+    if (r.high != nullptr) {
+      SVPP_ASSIGN_OR_RETURN(hi, LowerExpr(*r.high, sidx, fb, nullptr, pkg_ctx));
+    }
+    ie.ranges.push_back(ir::InsideIrRange{
+        .low = std::move(lo),
+        .high = std::move(hi),
+        .is_tol_plus_minus = r.high != nullptr && r.is_tol_plus_minus,
+        .is_tol_plus_pct = r.high != nullptr && r.is_tol_plus_pct,
+    });
+  }
+  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(ie), .loc = loc});
 }
 
 }  // namespace svpp::frontend::detail

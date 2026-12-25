@@ -336,6 +336,84 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
   return OkStatus();
 }
 
+/// @brief Resolves a `solve ... before ...` target expression into active random CRAVE var IDs.
+void ResolveSolveOrderExprVars(const ir::ConstraintExpr& expr, LowerContext& lc,
+                               std::vector<int>& out) {
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::CCastExpr>) {
+          if (node.operand) {
+            ResolveSolveOrderExprVars(*node.operand, lc, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
+          if (node.base) {
+            ResolveSolveOrderExprVars(*node.base, lc, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
+          if (const auto vit = lc.vars.find(node.name);
+              vit != lc.vars.end() && vit->second.is_rand && !vit->second.is_randc) {
+            out.push_back(vit->second.id);
+          } else if (const auto ait = lc.array_elem_names.find(node.name);
+                     ait != lc.array_elem_names.end()) {
+            for (const std::string& ename : ait->second) {
+              if (const auto eit = lc.vars.find(ename);
+                  eit != lc.vars.end() && eit->second.is_rand && !eit->second.is_randc) {
+                out.push_back(eit->second.id);
+              }
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
+          if (lc.array_size_vars != nullptr) {
+            if (const auto svit = lc.array_size_vars->find(node.array_name);
+                svit != lc.array_size_vars->end() && svit->second.is_rand &&
+                !svit->second.is_randc) {
+              out.push_back(svit->second.id);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
+          if (!node.index) {
+            return;
+          }
+          static const std::unordered_map<std::string, Logic4> kEmptyStateVals;
+          const auto& fold_state =
+              (lc.state_refs != nullptr) ? kEmptyStateVals : lc.req.state_values;
+          const auto cidx = TryEvalConstI64(*node.index, fold_state, lc.iter_env, lc.array_sizes);
+          if (!cidx.has_value()) {
+            if (lc.state_refs != nullptr) {
+              lc.state_refs->unsupported = true;
+            }
+            return;
+          }
+          if (*cidx < 0) {
+            return;
+          }
+          if (const auto sz_it = lc.array_sizes.find(node.array_name);
+              sz_it != lc.array_sizes.end() && static_cast<size_t>(*cidx) >= sz_it->second) {
+            return;
+          }
+          std::string ename = ArrayElemKey(node.array_name, static_cast<size_t>(*cidx));
+          if (!node.field_suffix.empty()) {
+            ename.push_back('.');
+            ename.append(node.field_suffix);
+          }
+          if (const auto vit = lc.vars.find(ename);
+              vit != lc.vars.end() && vit->second.is_rand && !vit->second.is_randc) {
+            out.push_back(vit->second.id);
+          } else if (const auto ait = lc.array_elem_names.find(ename);
+                     ait != lc.array_elem_names.end()) {
+            for (const std::string& sub_ename : ait->second) {
+              if (const auto eit = lc.vars.find(sub_ename);
+                  eit != lc.vars.end() && eit->second.is_rand && !eit->second.is_randc) {
+                out.push_back(eit->second.id);
+              }
+            }
+          }
+        }
+      },
+      expr.node);
+}
+
 }  // namespace
 
 Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
@@ -375,18 +453,40 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
         } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
           return EmitDistConstraint(lc, bname, node, item.loc, guard, block_soft);
         } else if constexpr (std::is_same_v<T, ir::SolveOrderItem>) {
-          for (const std::string& bname_var : node.before) {
-            const auto bit = lc.vars.find(bname_var);
-            if (bit == lc.vars.end() || !bit->second.is_rand) {
-              continue;
-            }
-            for (const std::string& aname_var : node.after) {
-              const auto ait = lc.vars.find(aname_var);
-              if (ait == lc.vars.end() || !ait->second.is_rand) {
-                continue;
+          auto collect_side = [&](const std::vector<ir::ConstraintExprPtr>& exprs,
+                                  const std::vector<std::string>& legacy_names,
+                                  std::vector<int>& out) {
+            if (!exprs.empty()) {
+              for (const ir::ConstraintExprPtr& e : exprs) {
+                if (e) {
+                  ResolveSolveOrderExprVars(*e, lc, out);
+                }
               }
-              if (bit->second.id != ait->second.id) {
-                lc.solve_order.add(bit->second.id, ait->second.id);
+              return;
+            }
+            for (const std::string& vname : legacy_names) {
+              if (const auto it = lc.vars.find(vname);
+                  it != lc.vars.end() && it->second.is_rand && !it->second.is_randc) {
+                out.push_back(it->second.id);
+              } else if (const auto ait = lc.array_elem_names.find(vname);
+                         ait != lc.array_elem_names.end()) {
+                for (const std::string& ename : ait->second) {
+                  if (const auto eit = lc.vars.find(ename);
+                      eit != lc.vars.end() && eit->second.is_rand && !eit->second.is_randc) {
+                    out.push_back(eit->second.id);
+                  }
+                }
+              }
+            }
+          };
+          std::vector<int> before_ids;
+          std::vector<int> after_ids;
+          collect_side(node.before_exprs, node.before, before_ids);
+          collect_side(node.after_exprs, node.after, after_ids);
+          for (int bid : before_ids) {
+            for (int aid : after_ids) {
+              if (bid != aid) {
+                lc.solve_order.add(bid, aid);
               }
             }
           }

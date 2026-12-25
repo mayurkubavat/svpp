@@ -19,6 +19,8 @@
 
 namespace svpp::frontend::detail {
 
+struct InlineWaiverScannerState;
+
 struct UnitDirectiveInfo {
   std::unordered_map<std::string, lang::NetKind> net_types;
   std::unordered_map<std::string, ir::TimescaleInfo> element_timescales;
@@ -53,7 +55,8 @@ void CollectUnitTimescales(CompileResult& result, const std::vector<uint32_t>& i
 bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>& fids,
                              const CompileOptions& options, const lang::PreprocessOptions& pp_opts,
                              const lang::FeatureFlags& parse_features, bool preprocess_only,
-                             PreparedCompilationUnits& out);
+                             PreparedCompilationUnits& out,
+                             InlineWaiverScannerState* inline_scanner = nullptr);
 
 /// Under `-sfcu`, rejects references to `$unit` typedefs defined only in another file.
 void ValidateSfcuForeignTypedefs(CompileResult& result, const lang::ElaboratedDesign& elab,
@@ -90,7 +93,8 @@ struct LibraryFileParseOutput {
     CompileResult& result, const std::filesystem::path& file_path, const CompileOptions& options,
     const lang::PreprocessOptions& pp_opts, const lang::FeatureFlags& parse_features,
     std::vector<ProtectedEnvelopeMeta>* ip_envelopes,
-    std::vector<std::pair<std::string, std::string>>* redacted_buffers);
+    std::vector<std::pair<std::string, std::string>>* redacted_buffers,
+    InlineWaiverScannerState* inline_scanner = nullptr);
 
 /// Compiles multiple in-memory `(virtual_path, content)` buffers as distinct `SourceManager`
 /// files, preserving per-file `` `__FILE__ `` / `` `__LINE__ ``, IEEE 1735 envelopes, and `-sfcu`.

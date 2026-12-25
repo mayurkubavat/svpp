@@ -456,6 +456,40 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
           return true;
       }
     }
+    // Fallback for package/`$unit` unpacked-array localparams whose initializer used expressions
+    // (e.g., package casts or inline enums) evaluated via `EvalConstArrayLocalParam`.
+    auto eval_decl_array = [&](std::span<const lang::ModuleItem> items,
+                               const std::string& pscope) -> bool {
+      for (const lang::ModuleItem& item : items) {
+        const auto* pd = std::get_if<lang::ParamDecl>(&item.node);
+        if (pd == nullptr || pd->is_type_param || pd->name != node.name ||
+            pd->default_value == nullptr) {
+          continue;
+        }
+        const ScopedActiveLocalFrame clear_fb(nullptr);
+        const ScopedPkgCtx pg(current_pkg_ctx_, pscope);
+        const auto* udims = EffectiveUnpackedDims(pd->type, &pd->unpacked_dims, sidx);
+        if (udims == nullptr || udims->size() != 1u) {
+          continue;
+        }
+        const lang::ResolvedType ert = ResolveDataTypeFull(pd->type, sidx);
+        if (auto arr = EvalConstArrayLocalParam(ert, (*udims)[0], *pd->default_value,
+                                                sidx.value_or(scopes_.size()), nullptr);
+            arr.has_value()) {
+          found = LowerClassConstArrayToCollection(*arr, loc);
+          return true;
+        }
+      }
+      return false;
+    };
+    if (pname == "$unit") {
+      if (eval_decl_array(unit_items_, {}))
+        return true;
+    } else if (const auto pdit = elab_.packages.find(pname);
+               pdit != elab_.packages.end() && pdit->second != nullptr) {
+      if (eval_decl_array(pdit->second->items, pname))
+        return true;
+    }
     return false;
   });
   return found;
@@ -547,49 +581,7 @@ std::optional<Result<Logic4>> Lowerer::TryEvalConstArrayElem(const lang::IdentEx
   return std::nullopt;
 }
 
-const ClassConstArrayParam* Lowerer::LookupClassConstArrayParam(const lang::IdentExpr& id,
-                                                                std::optional<size_t> sidx,
-                                                                const LocalFrameBuilder* fb) const {
-  auto walk_chain = [&](ClassId start) -> const ClassConstArrayParam* {
-    ClassId walk = start;
-    for (uint32_t d = 0u; d < 32u && walk.IsValid(); ++d) {
-      if (walk.Index() < class_param_envs_.size()) {
-        const auto& aparams = class_param_envs_[walk.Index()].array_params;
-        if (const auto it = aparams.find(id.name); it != aparams.end()) {
-          return &it->second;
-        }
-      }
-      if (walk.Index() >= design_.classes.size()) {
-        break;
-      }
-      const ir::SimClassDef& cls = design_.classes[walk.Index()];
-      if (cls.field_index.contains(id.name) || cls.static_fields.contains(id.name)) {
-        return nullptr;
-      }
-      walk = cls.base_class;
-    }
-    return nullptr;
-  };
-  if (!id.package_scope.empty() || !id.scope_chain.empty()) {
-    if (const auto scoped_cid = ResolveScopedClassTarget(id, sidx); scoped_cid.has_value()) {
-      return walk_chain(*scoped_cid);
-    }
-    return nullptr;
-  }
-  if (fb != nullptr) {
-    if (const auto lit = fb->local_array_params.find(id.name);
-        lit != fb->local_array_params.end()) {
-      return &lit->second;
-    }
-  }
-  if (IsShadowedInFrame(fb, id)) {
-    return nullptr;
-  }
-  if (current_class_.IsValid()) {
-    return walk_chain(current_class_);
-  }
-  return nullptr;
-}
+// `LookupClassConstArrayParam` is implemented in `lower_class_lookup.cpp`.
 
 bool Lowerer::TryResolveConstArrayForeachBounds(const lang::IdentExpr& id,
                                                 std::optional<size_t> sidx,

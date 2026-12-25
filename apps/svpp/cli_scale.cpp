@@ -119,6 +119,10 @@ int HandleAnalyzeSubcommand(int argc, char** argv) {
     }
   }
 
+  if (in.diag_opts.list_diagnostics) {
+    PrintDiagnosticCatalog(in.diag_opts, json_mode);
+    return static_cast<int>(svpp::ExitCode::kOk);
+  }
   if (in.files.empty()) {
     CliPrintStderr("usage: sv++ analyze [-work <lib>] [--lib-dir <dir>] [options] <file.sv>...\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
@@ -159,6 +163,7 @@ int HandleAnalyzeSubcommand(int argc, char** argv) {
   if (!res->diagnostics.Empty()) {
     PrintDiagnostics(res->diagnostics, res->sources.get(), in.diag_opts, false, false);
   }
+  PrintWaiverReportIfRequested(res->diagnostics, in.diag_opts);
 
   if (json_mode) {
     yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
@@ -292,6 +297,10 @@ int HandleElaborateSubcommand(int argc, char** argv) {
     }
   }
 
+  if (in.diag_opts.list_diagnostics) {
+    PrintDiagnosticCatalog(in.diag_opts, json_mode);
+    return static_cast<int>(svpp::ExitCode::kOk);
+  }
   if (!in.comp_opts.top_module.has_value() && in.comp_opts.top_modules.empty() &&
       !in.comp_opts.config_name.has_value()) {
     CliPrintStderr(
@@ -346,11 +355,29 @@ int HandleElaborateSubcommand(int argc, char** argv) {
   eopts.library_search_order = in.comp_opts.lib_search_order;
   eopts.compile_opts = in.comp_opts;
 
+  svpp::DiagnosticBag elab_diags;
+  std::shared_ptr<svpp::lang::SourceManager> elab_sources;
+  eopts.diagnostics_out = &elab_diags;
+  eopts.sources_out = &elab_sources;
+
   auto snap = svpp::frontend::ElaborateFromLibraries(eopts);
   if (!snap.has_value()) {
+    if (elab_diags.HasErrors()) {
+      PrintDiagnostics(elab_diags, elab_sources.get(), in.diag_opts, json_mode, true);
+      PrintWaiverReportIfRequested(elab_diags, in.diag_opts);
+      return static_cast<int>(elab_diags.DetermineExitCode());
+    }
+    if (!elab_diags.Empty()) {
+      PrintDiagnostics(elab_diags, elab_sources.get(), in.diag_opts, false, false);
+    }
+    PrintWaiverReportIfRequested(elab_diags, in.diag_opts);
     PrintCliError(snap.error(), in.diag_opts, json_mode);
     return static_cast<int>(snap.error().CliExitCode());
   }
+  if (!snap->diagnostics.Empty()) {
+    PrintDiagnostics(snap->diagnostics, snap->sources.get(), in.diag_opts, false, false);
+  }
+  PrintWaiverReportIfRequested(snap->diagnostics, in.diag_opts);
   bool wrote_binary_cache = false;
   if (requested_snap_out.has_value()) {
     snap->snapshot_path = *requested_snap_out;

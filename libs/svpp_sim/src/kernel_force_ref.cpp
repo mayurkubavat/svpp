@@ -259,7 +259,7 @@ void Kernel::Impl::WriteRefBinding(const ir::SimDesign& design, StateBuffer& sta
                                    const std::optional<ir::BitSliceTarget>& slice,
                                    const Logic4& rhs, std::optional<std::string_view> rhs_str,
                                    const std::vector<Logic4>& locals, uint64_t now,
-                                   ProcessId driver) {
+                                   ProcessId driver, ir::HvlKind rhs_hvl_kind) {
   if (rb.lval == nullptr) {
     return;
   }
@@ -336,7 +336,8 @@ void Kernel::Impl::WriteRefBinding(const ir::SimDesign& design, StateBuffer& sta
   active_ref_bindings_ = nullptr;
   current_locals_base_ = ref_locs;
   current_shared_cells_ = ref_shared;
-  CommitBlockingLvalue(design, state, *rb.lval, final_val, target_locs, now, driver, rhs_str);
+  CommitBlockingLvalue(design, state, *rb.lval, final_val, target_locs, now, driver, rhs_str,
+                       rhs_hvl_kind);
   current_shared_cells_ = saved_shared;
   current_locals_base_ = saved_base;
   active_ref_bindings_ = saved_refs;

@@ -129,6 +129,17 @@ void CollectSizeRefsItem(const ir::ConstraintItem& item, std::unordered_set<std:
               CollectSizeRefsExpr(*di.weight, out_names, max_const);
             }
           }
+        } else if constexpr (std::is_same_v<T, ir::SolveOrderItem>) {
+          for (const ir::ConstraintExprPtr& e : node.before_exprs) {
+            if (e) {
+              CollectSizeRefsExpr(*e, out_names, max_const);
+            }
+          }
+          for (const ir::ConstraintExprPtr& e : node.after_exprs) {
+            if (e) {
+              CollectSizeRefsExpr(*e, out_names, max_const);
+            }
+          }
         } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
           if (node.cond) {
             CollectSizeRefsExpr(*node.cond, out_names, max_const);
@@ -278,6 +289,16 @@ Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
           }
           return EmitConstraintItem(lc, bname, item, guard, block_soft);
         } else if constexpr (std::is_same_v<T, ir::SolveOrderItem>) {
+          for (const ir::ConstraintExprPtr& e : node.before_exprs) {
+            if (e && ExprRefsDynArrayElem(*e, dyn_arrays)) {
+              return OkStatus();
+            }
+          }
+          for (const ir::ConstraintExprPtr& e : node.after_exprs) {
+            if (e && ExprRefsDynArrayElem(*e, dyn_arrays)) {
+              return OkStatus();
+            }
+          }
           return EmitConstraintItem(lc, bname, item, guard, block_soft);
         } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
           if (!node.cond || ExprRefsDynArrayElem(*node.cond, dyn_arrays)) {

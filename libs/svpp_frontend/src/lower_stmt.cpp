@@ -171,10 +171,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               if (lv.is_automatic || (fb->subprogram != nullptr && !lv.is_static)) {
                 blk.auto_local_slots.push_back(slot);
               }
-              if (lv.unpacked_dims.empty()) {
+              const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
+              if (lv.unpacked_dims.empty() && lmeta.hvl_kind == ir::HvlKind::kNone) {
                 SVPP_RETURN_IF_ERROR(CheckLocalEnum(lv.type, lrt, lv.init.get(), sidx, fb));
               }
-              const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
               if (lv.init != nullptr) {
                 ir::IrLvalue init_lhs{
                     .target = ir::LocalLval{.slot = slot,
@@ -199,6 +199,12 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                                                                        pkg_ctx, lv.loc));
                 } else {
                   SVPP_ASSIGN_OR_RETURN(init_e, LowerExpr(*lv.init, sidx, fb, &lrt, pkg_ctx));
+                  if (init_lhs.hvl_kind == ir::HvlKind::kQueue && init_e != nullptr) {
+                    if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&init_e->node);
+                        clit != nullptr) {
+                      clit->kind = ir::HvlKind::kQueue;
+                    }
+                  }
                 }
                 SVPP_RETURN_IF_ERROR(CheckStreamAssignment(init_lhs, *init_e));
                 blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
@@ -259,17 +265,16 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                   ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
             }
           }
-          if (const auto* rid = std::get_if<lang::IdentExpr>(&node.rhs->node); rid != nullptr) {
-            if (const auto* arr = std::get_if<ir::ArrayLval>(&lhs.target);
-                arr && arr->indices.empty() && !arr->slice) {
-              if (const auto* ca = LookupClassConstArrayParam(*rid, sidx, fb); ca != nullptr) {
-                SVPP_ASSIGN_OR_RETURN(
-                    auto blk, LowerFixedArrayFromConstParam(
-                                  arr->array, *ca, node.kind == lang::AssignKind::kNonBlocking,
-                                  node.rhs->loc));
-                return std::make_unique<ir::IrStmt>(
-                    ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
-              }
+          if (const auto* arr = std::get_if<ir::ArrayLval>(&lhs.target);
+              arr && arr->indices.empty() && !arr->slice) {
+            if (const auto ca = LookupConstArrayParamForExpr(*node.rhs, sidx, fb, pkg_ctx);
+                ca.has_value()) {
+              SVPP_ASSIGN_OR_RETURN(
+                  auto blk,
+                  LowerFixedArrayFromConstParam(
+                      arr->array, *ca, node.kind == lang::AssignKind::kNonBlocking, node.rhs->loc));
+              return std::make_unique<ir::IrStmt>(
+                  ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
             }
           }
           SVPP_RETURN_IF_ERROR(

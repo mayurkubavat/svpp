@@ -109,28 +109,11 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     }
     return std::nullopt;
   };
-  auto lookup_class_val_param = [&](ClassId start,
-                                    const std::string& name) -> std::optional<Logic4> {
-    ClassId walk = start;
-    for (uint32_t g = 0u; g < 32u && walk.IsValid() && walk.Index() < class_param_envs_.size();
-         ++g, walk = design_.classes[walk.Index()].base_class) {
-      const auto& vmap = class_param_envs_[walk.Index()].val_params;
-      if (const auto pit = vmap.find(name); pit != vmap.end())
-        return pit->second;
-    }
-    return std::nullopt;
+  auto lookup_class_val_param = [&](ClassId start, const std::string& name) {
+    return LookupClassOrEnclosingValParam(start, name);
   };
-  auto lookup_target_static_sig = [&](const std::string& name) -> std::optional<SignalId> {
-    if (!target_cls)
-      return std::nullopt;
-    ClassId w = target_cls->id;
-    for (uint32_t g = 0u; g < 32u && w.IsValid() && w.Index() < design_.classes.size();
-         ++g, w = design_.classes[w.Index()].base_class) {
-      const auto& sf = design_.classes[w.Index()].static_fields;
-      if (const auto it = sf.find(name); it != sf.end())
-        return it->second;
-    }
-    return std::nullopt;
+  auto lookup_target_static_sig = [&](const std::string& name) {
+    return LookupClassOrEnclosingStaticField(target_cls, name);
   };
   auto lookup_const_arr = [&](const lang::IdentExpr& aid, bool allow_target) {
     if (allow_target && target_cls && aid.package_scope.empty() && aid.scope_chain.empty()) {

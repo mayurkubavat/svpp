@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "config_libmap.hpp"
+#include "diag_setup.hpp"
 #include "directive_check.hpp"
 #include "elab_bind_gen.hpp"
 #include "lower_internal.hpp"
@@ -64,6 +65,8 @@ CompileResult RunCompilePipeline(
   CompileResult res;
   res.sources = std::move(sm);
   res.diagnostics = std::move(diags);
+  detail::InlineWaiverScannerState inline_scanner;
+  detail::ConfigureDiagnosticBag(res.diagnostics, options, res.sources.get(), &inline_scanner);
   if (res.diagnostics.HasErrors()) {
     return res;
   }
@@ -97,7 +100,7 @@ CompileResult RunCompilePipeline(
 
   detail::PreparedCompilationUnits prepared;
   if (!detail::PrepareCompilationUnits(res, fids, options, pp_opts, parse_features, preprocess_only,
-                                       prepared)) {
+                                       prepared, &inline_scanner)) {
     return res;
   }
   auto& cu_ref = prepared.cu;
@@ -111,9 +114,9 @@ CompileResult RunCompilePipeline(
   }
   detail::NormalizeSequenceEvents(*cu);
   detail::ConfigLibState cfg_state;
-  if (auto st =
-          detail::PrepareConfigAndLibraries(res, fids, prepared, options, pp_opts, parse_features,
-                                            cfg_state, ip_envelopes, redacted_buffers);
+  if (auto st = detail::PrepareConfigAndLibraries(res, fids, prepared, options, pp_opts,
+                                                  parse_features, cfg_state, ip_envelopes,
+                                                  redacted_buffers, &inline_scanner);
       !st.has_value() || res.diagnostics.HasErrors()) {
     if (!res.diagnostics.HasErrors() && !st.has_value()) {
       Diagnostic d = Diagnostic::FromError(st.error());
@@ -126,6 +129,7 @@ CompileResult RunCompilePipeline(
                           [](const auto& entry) { return entry.second != lang::NetKind::kNone; })) {
     cu->default_nettype = "wire";
   }
+  inline_scanner.Sync(*res.sources, res.diagnostics);
   detail::NormalizeUnnamedGenerateBlocks(*cu);
   detail::StashedGenerateBinds stashed_gen_binds;
   detail::ExtractGenerateNestedBinds(*cu, stashed_gen_binds);
@@ -164,15 +168,13 @@ CompileResult RunCompilePipeline(
   }
 
   std::optional<lang::ElaboratedDesign> elab_opt;
-  DiagnosticBag final_elab_diags(options.diag_filter);
+  const DiagnosticBag pre_elab_diags = res.diagnostics;
   for (uint32_t pass = 0u; pass < 6u; ++pass) {
-    DiagnosticBag pass_diags(options.diag_filter);
+    DiagnosticBag pass_diags = pre_elab_diags;
     elab_opts.diagnostics = &pass_diags;
     auto elab = lang::Elaborate(*cu, elab_opts);
     if (!elab.has_value() || pass_diags.HasErrors()) {
-      for (const Diagnostic& d : pass_diags.Diagnostics()) {
-        res.diagnostics.Emit(d);
-      }
+      res.diagnostics = std::move(pass_diags);
       if (!res.diagnostics.HasErrors() && !elab.has_value()) {
         Diagnostic d = Diagnostic::FromError(elab.error());
         res.sources->EnrichDiagnostic(d, elab.error().loc);
@@ -204,12 +206,9 @@ CompileResult RunCompilePipeline(
             DiagnosticSpan{}));
       }
       elab_opt = std::move(*elab);
-      final_elab_diags = std::move(pass_diags);
+      res.diagnostics = std::move(pass_diags);
       break;
     }
-  }
-  for (const Diagnostic& d : final_elab_diags.Diagnostics()) {
-    res.diagnostics.Emit(d);
   }
   auto& elab = elab_opt;
 
@@ -245,7 +244,7 @@ CompileResult RunCompilePipeline(
   }
   // ElaboratedDesign retains $unit classes and subprograms but omits variable declarations.
   // Borrow the parsed items for lowering while the compilation unit is still alive.
-  detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics);
+  detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics, options.relax_svbind);
   auto design = lowerer.Run(cu->unit_items, prepared.tokens, net_types, &prepared.directives);
   if (!design.has_value() || res.diagnostics.HasErrors()) {
     if (!res.diagnostics.HasErrors() && !design.has_value()) {
@@ -266,7 +265,10 @@ CompileResult RunFilePipeline(const std::vector<std::filesystem::path>& files,
   for (const auto& dir : options.include_dirs) {
     sm->AddIncludeDir(dir);
   }
-  DiagnosticBag diags(options.diag_filter);
+  DiagnosticBag diags(detail::BuildEffectiveDiagFilter(options));
+  if (options.max_errors.has_value()) {
+    diags.SetMaxErrors(*options.max_errors);
+  }
   std::vector<uint32_t> fids;
   fids.reserve(files.size());
   std::vector<ProtectedEnvelopeMeta> ip_envelopes;
@@ -304,7 +306,8 @@ Result<LibraryFileParseOutput> ParseSingleLibraryFile(
     CompileResult& result, const std::filesystem::path& file_path, const CompileOptions& options,
     const lang::PreprocessOptions& pp_opts, const lang::FeatureFlags& parse_features,
     std::vector<ProtectedEnvelopeMeta>* ip_envelopes,
-    std::vector<std::pair<std::string, std::string>>* redacted_buffers) {
+    std::vector<std::pair<std::string, std::string>>* redacted_buffers,
+    InlineWaiverScannerState* inline_scanner) {
   std::ifstream ifs(file_path, std::ios::binary);
   if (!ifs.is_open()) {
     return std::unexpected(
@@ -315,11 +318,17 @@ Result<LibraryFileParseOutput> ParseSingleLibraryFile(
   SVPP_ASSIGN_OR_RETURN(const uint32_t fid,
                         AddSourceBufferWith1735(*result.sources, file_path.string(), ss.str(),
                                                 options, ip_envelopes, redacted_buffers));
+  if (inline_scanner != nullptr) {
+    inline_scanner->Sync(*result.sources, result.diagnostics);
+  } else if (options.enable_inline_waivers) {
+    InlineWaiverScannerState fallback;
+    fallback.Sync(*result.sources, result.diagnostics);
+  }
   lang::PreprocessOptions local_pp = pp_opts;
   local_pp.diagnostics = &result.diagnostics;
   PreparedCompilationUnits sub_prepared;
   if (!PrepareCompilationUnits(result, {fid}, options, local_pp, parse_features,
-                               /*preprocess_only=*/false, sub_prepared)) {
+                               /*preprocess_only=*/false, sub_prepared, inline_scanner)) {
     return std::unexpected(result.diagnostics.FirstError());
   }
   NormalizeSequenceEvents(sub_prepared.cu);
@@ -338,7 +347,10 @@ CompileResult CompileVirtualFilesWithDiagnostics(
   for (const auto& dir : options.include_dirs) {
     sm->AddIncludeDir(dir);
   }
-  DiagnosticBag diags(options.diag_filter);
+  DiagnosticBag diags(detail::BuildEffectiveDiagFilter(options));
+  if (options.max_errors.has_value()) {
+    diags.SetMaxErrors(*options.max_errors);
+  }
   std::vector<uint32_t> fids;
   fids.reserve(virtual_files.size());
   std::vector<ProtectedEnvelopeMeta> ip_envelopes;

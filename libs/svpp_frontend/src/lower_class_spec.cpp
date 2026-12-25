@@ -17,9 +17,6 @@ void Lowerer::DiscoverInstanceClassSpecs() {
   // Walk elaborated module/interface instances at Pass 0 for parameterized class references
   // that depend on per-instance module parameters (e.g., `C#(W)::cnt` or `C#(W) h` inside
   // `sub #(16) u2()`).
-  auto strip_pkg_pfx = [&](std::string_view raw) -> std::string_view {
-    return StripPkgPrefix(raw);
-  };
   struct InstScanner {
     Lowerer& self;
     const lang::ElaboratedInstance& inst;
@@ -28,10 +25,10 @@ void Lowerer::DiscoverInstanceClassSpecs() {
     void RegSpec(std::string_view raw_base, const std::vector<lang::ClassParamArg>& ast_args) {
       if (ast_args.empty() || self.design_.classes.size() >= 32768u)
         return;
-      const std::string base_name(self.StripPkgPrefix(raw_base));
-      const auto bit = self.LookupClassByName(base_name, sidx);
+      const auto bit = self.LookupClassByName(raw_base, sidx);
       if (!bit.has_value() || bit->Index() >= self.class_ast_by_id_.size())
         return;
+      const std::string& base_name = self.design_.classes[bit->Index()].name;
       const lang::ClassDecl* cls = self.class_ast_by_id_[bit->Index()];
       if (!cls || cls->params.empty())
         return;
@@ -54,8 +51,7 @@ void Lowerer::DiscoverInstanceClassSpecs() {
         }
         if (arg.is_type && arg.type_val && !arg.type_val->class_param_args.empty()) {
           std::string nested_base = arg.type_val->type_name;
-          if (!arg.type_val->package_name.empty() && arg.type_val->package_name != "$unit" &&
-              !self.elab_.packages.contains(arg.type_val->package_name)) {
+          if (!arg.type_val->package_name.empty()) {
             nested_base = arg.type_val->package_name + "::" + arg.type_val->type_name;
           }
           RegSpec(nested_base, arg.type_val->class_param_args);
@@ -89,8 +85,7 @@ void Lowerer::DiscoverInstanceClassSpecs() {
     void Type(const lang::DataType& dt) {
       if (!dt.class_param_args.empty()) {
         std::string bname = dt.type_name;
-        if (!dt.package_name.empty() && dt.package_name != "$unit" &&
-            !self.elab_.packages.contains(dt.package_name)) {
+        if (!dt.package_name.empty()) {
           bname = dt.package_name + "::" + dt.type_name;
         }
         Args(dt.class_param_args), RegSpec(bname, dt.class_param_args);
@@ -309,14 +304,22 @@ void Lowerer::DiscoverInstanceClassSpecs() {
     const ScopedPkgCtx pkg_guard(current_pkg_ctx_, pname);
     for (const auto& item : pdecl->items)
       if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
-          td && td->type.kind == lang::BaseTypeKind::kNamed && !td->type.class_param_args.empty())
-        InstantiateNestedClassSpec(strip_pkg_pfx(td->type.type_name), td->type.class_param_args);
+          td && td->type.kind == lang::BaseTypeKind::kNamed && !td->type.class_param_args.empty()) {
+        const std::string bname = td->type.package_name.empty()
+                                      ? std::string(td->type.type_name)
+                                      : (td->type.package_name + "::" + td->type.type_name);
+        InstantiateNestedClassSpec(bname, td->type.class_param_args);
+      }
   }
   const ScopedPkgCtx pkg_guard(current_pkg_ctx_, std::string{});
   for (const auto& item : unit_items_)
     if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
-        td && td->type.kind == lang::BaseTypeKind::kNamed && !td->type.class_param_args.empty())
-      InstantiateNestedClassSpec(strip_pkg_pfx(td->type.type_name), td->type.class_param_args);
+        td && td->type.kind == lang::BaseTypeKind::kNamed && !td->type.class_param_args.empty()) {
+      const std::string bname = td->type.package_name.empty()
+                                    ? std::string(td->type.type_name)
+                                    : (td->type.package_name + "::" + td->type.type_name);
+      InstantiateNestedClassSpec(bname, td->type.class_param_args);
+    }
 }
 
 void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
@@ -324,11 +327,11 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
   if (ast_args.empty() || design_.classes.size() >= 32768u) {
     return;
   }
-  base_name = StripPkgPrefix(base_name);
   const auto bit = LookupClassByName(base_name, std::nullopt);
   if (!bit.has_value() || bit->Index() >= class_ast_by_id_.size()) {
     return;
   }
+  const std::string& canon_base = design_.classes[bit->Index()].name;
   const lang::ClassDecl* base_cls = class_ast_by_id_[bit->Index()];
   if (base_cls == nullptr || base_cls->params.empty()) {
     return;
@@ -336,7 +339,7 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
   const std::string owner_pkg =
       (bit->Index() < class_pkg_by_id_.size()) ? class_pkg_by_id_[bit->Index()] : std::string{};
   lang::ClassSpecialization spec;
-  spec.base_class_name = std::string(base_name);
+  spec.base_class_name = canon_base;
   std::vector<std::pair<std::string, const lang::CompactVector<lang::RangeDim>*>> arg_udims;
   for (size_t ai = 0; ai < ast_args.size(); ++ai) {
     const lang::ClassParamArg& arg = ast_args[ai];
@@ -353,8 +356,7 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
     }
     if (arg.is_type && arg.type_val != nullptr && !arg.type_val->class_param_args.empty()) {
       std::string nested_base = arg.type_val->type_name;
-      if (!arg.type_val->package_name.empty() && arg.type_val->package_name != "$unit" &&
-          !elab_.packages.contains(arg.type_val->package_name)) {
+      if (!arg.type_val->package_name.empty()) {
         nested_base = arg.type_val->package_name + "::" + arg.type_val->type_name;
       }
       InstantiateNestedClassSpec(nested_base, arg.type_val->class_param_args);
@@ -369,7 +371,7 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
     }
     spec.args.push_back(std::move(sa));
   }
-  const std::string mangled = ResolveClassSpecMangledName(base_name, ast_args, std::nullopt);
+  const std::string mangled = ResolveClassSpecMangledName(canon_base, ast_args, std::nullopt);
   // Measure true parenthesis nesting depth (not total `#(` occurrences, which double-counts
   // sibling args such as `uvm_tlm_if_base#(T, T)` and `uvm_registry_common#(reg#(T), ..., T)`).
   size_t cur_depth = 0u;
@@ -606,12 +608,16 @@ ResolvedBaseTypedef Lowerer::ResolveTypedefChainForBase(ClassId cid, std::string
       continue;
     }
 
-    return {.base_name = bare, .def_pkg = search_pkg, .param_args = nullptr};
+    return {.base_name = explicit_pkg.empty() ? bare : (explicit_pkg + "::" + bare),
+            .def_pkg = search_pkg,
+            .param_args = nullptr};
   }
   std::string out_pkg;
   std::string out_bare;
   strip_pkg_prefix(cur_name, out_pkg, out_bare);
-  return {.base_name = out_bare, .def_pkg = search_pkg, .param_args = nullptr};
+  return {.base_name = out_pkg.empty() ? out_bare : (out_pkg + "::" + out_bare),
+          .def_pkg = search_pkg,
+          .param_args = nullptr};
 }
 
 ClassId Lowerer::ResolveOrInstantiateClassSpec(std::string_view base_name,

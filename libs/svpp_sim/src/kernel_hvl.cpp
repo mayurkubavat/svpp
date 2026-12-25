@@ -275,6 +275,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
 
 ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
                                                const ir::IrExpr& recv) const {
+  if (const auto* cl = std::get_if<ir::CollectionLitIrExpr>(&recv.node); cl != nullptr) {
+    return cl->kind;
+  }
   if (const auto* sr = std::get_if<ir::SignalReadExpr>(&recv.node); sr != nullptr) {
     return design.signals[sr->signal.Index()].hvl_kind;
   }

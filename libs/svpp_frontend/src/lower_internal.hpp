@@ -269,8 +269,8 @@ template <typename Fn>
 class Lowerer {
  public:
   Lowerer(const lang::SourceManager& sources, const lang::ElaboratedDesign& elab,
-          DiagnosticBag* diags = nullptr)
-      : sources_(sources), elab_(elab), diags_(diags) {}
+          DiagnosticBag* diags = nullptr, bool relax_svbind = false)
+      : sources_(sources), elab_(elab), diags_(diags), relax_svbind_(relax_svbind) {}
 
   /// Executes the full 6-pass lowering pipeline and returns the immutable simulation IR.
   Result<ir::SimDesign> Run(std::span<const lang::ModuleItem> unit_items = {},
@@ -319,8 +319,58 @@ class Lowerer {
   [[nodiscard]] std::vector<std::string> SuggestParentSignal(std::string_view needle,
                                                              size_t parent_idx) const;
 
-  [[nodiscard]] ir::IrExprPtr ClassParameter(ClassId cid, const std::string& name,
-                                             SourceLoc loc) const;
+  [[nodiscard]] ir::IrExprPtr ClassParameter(ClassId cid, const std::string& name, SourceLoc loc,
+                                             bool search_enclosing = false) const;
+  template <typename Fn>
+  [[nodiscard]] bool ForEachEnclosingClass(ClassId start, Fn&& fn) const {
+    if (!start.IsValid()) {
+      return false;
+    }
+    ClassId enc = (start.Index() < enclosing_class_by_id_.size())
+                      ? enclosing_class_by_id_[start.Index()]
+                      : ClassId::Invalid();
+    for (uint32_t depth = 0u; depth < 32u && enc.IsValid() && enc.Index() < design_.classes.size();
+         ++depth) {
+      ClassId base_walk = enc;
+      for (uint32_t bdepth = 0u;
+           bdepth < 32u && base_walk.IsValid() && base_walk.Index() < design_.classes.size();
+           ++bdepth) {
+        if (fn(base_walk)) {
+          return true;
+        }
+        base_walk = design_.classes[base_walk.Index()].base_class;
+      }
+      enc = (enc.Index() < enclosing_class_by_id_.size()) ? enclosing_class_by_id_[enc.Index()]
+                                                          : ClassId::Invalid();
+    }
+    return false;
+  }
+  [[nodiscard]] bool IsEnclosedByClass(ClassId inner, ClassId outer) const noexcept;
+  [[nodiscard]] std::optional<lang::ResolvedType> LookupEnclosingClassType(
+      ClassId start, const std::string& name) const;
+  [[nodiscard]] std::optional<std::pair<ClassId, SignalId>> LookupEnclosingStaticField(
+      ClassId start, const std::string& name) const;
+  [[nodiscard]] std::optional<std::pair<ClassId, uint32_t>> LookupEnclosingStaticMethod(
+      ClassId start, const std::string& name) const;
+  [[nodiscard]] std::optional<Logic4> LookupEnclosingValParam(ClassId start,
+                                                              const std::string& name) const;
+  [[nodiscard]] std::optional<Logic4> LookupClassOrEnclosingValParam(ClassId start,
+                                                                     const std::string& name) const;
+  [[nodiscard]] std::optional<SignalId> LookupClassOrEnclosingStaticField(
+      const ir::SimClassDef* target_cls, const std::string& name) const;
+  [[nodiscard]] std::optional<uint32_t> ResolvePureConstraintCallee(
+      const lang::Expr& ce, std::optional<size_t> cs, const std::string& cp,
+      const LocalFrameBuilder* cfb, const ir::SimClassDef* ccls) const;
+  [[nodiscard]] std::optional<double> LookupEnclosingRealParam(ClassId start,
+                                                               const std::string& name) const;
+  [[nodiscard]] ir::IrExprPtr LookupEnclosingClassParamExpr(ClassId start, const std::string& name,
+                                                            SourceLoc loc) const;
+  [[nodiscard]] std::optional<ClassConstArrayParam> LookupConstArrayParamForExpr(
+      const lang::Expr& rhs, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+      const std::string& pkg_ctx) const;
+  [[nodiscard]] bool ParentHasWildcardPortMatch(size_t parent_sidx, const std::string& name) const;
+  [[nodiscard]] Status HandleBindUnmatchedWildcard(const lang::ElaboratedInstance& celab,
+                                                   std::string_view port_name, SourceLoc loc) const;
   void BuildPackageTypedefIndices();
   void BuildPostPass1Indices();
   void CollectNestedClasses(const lang::ClassDecl& cls, std::string_view prefix,
@@ -357,7 +407,8 @@ class Lowerer {
   [[nodiscard]] Result<ir::BlockIrStmt> LowerFixedArrayFromConstParam(
       ArrayId aid, const ClassConstArrayParam& ca, bool non_blocking, SourceLoc loc) const;
   [[nodiscard]] std::optional<ClassId> LookupClassByName(std::string_view name,
-                                                         std::optional<size_t> sidx) const;
+                                                         std::optional<size_t> sidx,
+                                                         std::string_view explicit_pkg = {}) const;
   void CollectOutOfBlockConstraints(const lang::ElaboratedInstance& inst,
                                     std::vector<const lang::ConstraintDecl*>& out) const;
   void BuildAllConstraintClassIrs();
@@ -1008,6 +1059,7 @@ class Lowerer {
   const lang::SourceManager& sources_;
   const lang::ElaboratedDesign& elab_;
   DiagnosticBag* diags_ = nullptr;
+  bool relax_svbind_ = false;
   mutable const lang::GenerateContext* active_gen_ctx_ = nullptr;
   ir::SimDesign design_;
   std::vector<ScopeContext> scopes_;
@@ -1029,6 +1081,9 @@ class Lowerer {
   std::vector<const lang::ClassDecl*> class_ast_by_id_;
   std::vector<std::string> class_pkg_by_id_;
   std::vector<const lang::ElaboratedInstance*> class_owner_inst_by_id_;
+  std::vector<ClassId> enclosing_class_by_id_;
+  std::unordered_map<std::string, std::unordered_map<std::string, ClassId>> pkg_classes_;
+  std::unordered_map<std::string, ClassId> unit_classes_by_name_;
   std::unordered_map<const lang::ElaboratedInstance*, std::unordered_map<std::string, ClassId>>
       inst_local_classes_;
   std::unordered_map<const lang::ClassDecl*, std::string> class_decl_pkg_;

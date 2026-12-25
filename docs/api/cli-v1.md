@@ -115,6 +115,11 @@ Simulation Options:
   --diag-format=FMT       Diagnostic format: human|json|sarif (default: human)
   -Werror                 Promote all compiler warnings to errors
   -Wno-<id>               Suppress warning by code or slug (e.g. -Wno-W1501)
+  -Wwarn=<id>             Demote a relaxable IEEE error to a warning (e.g. -Wwarn=E3023)
+  --strict-ieee           Forbid demoting or waiving relaxable IEEE errors
+  --waivers <file>        Load Layer 2 TOML diagnostic waiver file
+  --waiver-report         Print waiver rule hit/unused summary after compilation
+  --list-diagnostics      Print full diagnostic code/waivability catalog and exit
   --json                  Emit structured JSON result (`svpp.run/1`)
   --stats-json            Emit structured design/run stats (`svpp.stats/1`)
   --junit <path>          Write JUnit XML test report to <path>

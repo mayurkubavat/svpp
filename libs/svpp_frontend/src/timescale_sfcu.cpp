@@ -11,6 +11,7 @@
 #include <span>
 #include <string_view>
 
+#include "diag_setup.hpp"
 #include "directive_check.hpp"
 #include "lower_internal.hpp"
 #include "sv/base/vfs.hpp"
@@ -67,8 +68,30 @@ Result<lang::PreprocessOutput> PreprocessFilesWithMacroEscapes(
   }
   auto norm_opts = pp_opts;
   norm_opts.vfs = overlay.Freeze(0);
+  if (norm_opts.diagnostics != nullptr) {
+    norm_opts.diagnostics->Clear();
+  }
   lang::Preprocessor norm_pp(norm_sm, std::move(norm_opts));
   return norm_pp.PreprocessFiles(fids);
+}
+
+Result<lang::PreprocessOutput> PreprocessAndSyncInlineWaivers(
+    CompileResult& result, const std::vector<uint32_t>& fids, const CompileOptions& options,
+    const lang::PreprocessOptions& pp_opts, InlineWaiverScannerState* inline_scanner) {
+  DiagnosticBag pp_diags;
+  pp_diags.SetMaxErrors(0u);
+  pp_diags.SetSourceLookup(result.sources->MakeSourceLookup());
+  lang::PreprocessOptions local_pp = pp_opts;
+  local_pp.diagnostics = &pp_diags;
+  auto pp_out = PreprocessFilesWithMacroEscapes(*result.sources, fids, options, local_pp);
+  if (inline_scanner != nullptr) {
+    inline_scanner->Sync(*result.sources, result.diagnostics);
+  } else if (options.enable_inline_waivers) {
+    InlineWaiverScannerState fallback;
+    fallback.Sync(*result.sources, result.diagnostics);
+  }
+  result.diagnostics.MergeFrom(pp_diags);
+  return pp_out;
 }
 
 void NormalizeUnitScopeTokens(lang::PreprocessOutput& pp_out) {
@@ -86,7 +109,8 @@ void NormalizeUnitScopeTokens(lang::PreprocessOutput& pp_out) {
 bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>& fids,
                              const CompileOptions& options, const lang::PreprocessOptions& pp_opts,
                              const lang::FeatureFlags& parse_features, bool preprocess_only,
-                             PreparedCompilationUnits& out) {
+                             PreparedCompilationUnits& out,
+                             InlineWaiverScannerState* inline_scanner) {
   auto emit_err = [&](const Error& err) {
     if (!result.diagnostics.HasErrors()) {
       Diagnostic d = Diagnostic::FromError(err);
@@ -96,7 +120,7 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
   };
 
   if (options.cu_mode == CompilationUnitMode::kMfcu || fids.size() <= 1u) {
-    auto pp_out = PreprocessFilesWithMacroEscapes(*result.sources, fids, options, pp_opts);
+    auto pp_out = PreprocessAndSyncInlineWaivers(result, fids, options, pp_opts, inline_scanner);
     if (!pp_out.has_value()) {
       emit_err(pp_out.error());
       return false;
@@ -151,7 +175,8 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
 
   for (size_t fi = 0; fi < fids.size(); ++fi) {
     const std::vector<uint32_t> single_fid{fids[fi]};
-    auto pp_out = PreprocessFilesWithMacroEscapes(*result.sources, single_fid, options, pp_opts);
+    auto pp_out =
+        PreprocessAndSyncInlineWaivers(result, single_fid, options, pp_opts, inline_scanner);
     if (!pp_out.has_value()) {
       emit_err(pp_out.error());
       return false;

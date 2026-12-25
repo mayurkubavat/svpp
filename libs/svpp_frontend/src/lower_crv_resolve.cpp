@@ -28,9 +28,9 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
     }
     const std::string_view stripped = StripPkgPrefix(n);
     if (stripped != n) {
-      if (const auto cid = LookupClassByName(stripped, sidx)) {
-        return by_id(*cid);
-      }
+      // `n` carried a known package qualifier (`pkg::X` or `$unit::X`) that missed; never
+      // silently fall back to an unrelated package.
+      return nullptr;
     }
     if (const size_t sep = stripped.rfind("::"); sep != std::string_view::npos) {
       if (const auto cid = LookupClassByName(stripped.substr(sep + 2u), sidx)) {

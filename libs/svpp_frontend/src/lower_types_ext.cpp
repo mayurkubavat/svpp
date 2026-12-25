@@ -115,6 +115,10 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
           }
           walk = design_.classes[walk.Index()].base_class;
         }
+        if (auto enc_rt = LookupEnclosingClassType(current_class_, dt.type_name);
+            enc_rt.has_value()) {
+          return finalize(std::move(*enc_rt));
+        }
       }
     }
     if (!dt.package_name.empty()) {

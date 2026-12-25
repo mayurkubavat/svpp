@@ -265,6 +265,10 @@ struct ElaborateSnapshotOptions {
   ElabCache* elab_cache = nullptr;                    ///< Optional in-memory incremental cache.
   std::optional<std::filesystem::path> cache_dir;     ///< Optional disk-backed incremental cache.
   std::optional<std::filesystem::path> snapshot_out;  ///< Optional `.svppsnap` output path.
+  /// Optional output receiving collected diagnostics on both success and failure.
+  DiagnosticBag* diagnostics_out = nullptr;
+  /// Optional output receiving source buffers for diagnostic snippet rendering.
+  std::shared_ptr<lang::SourceManager>* sources_out = nullptr;
 };
 
 /// @brief Result of Step 2 (`ElaborateFromLibraries`) and Step 3 (`LoadElaboratedSnapshot`).
@@ -289,6 +293,8 @@ struct ElaboratedSnapshot {
   CompileOptions effective_compile_opts;              ///< Effective compile options.
   SnapshotRuntimeDefaults runtime_defaults;           ///< Persisted build-time runtime defaults.
   std::filesystem::path snapshot_path;                ///< Disk path if saved/loaded.
+  DiagnosticBag diagnostics;                          ///< Diagnostics emitted during elaboration.
+  std::shared_ptr<lang::SourceManager> sources;       ///< Source buffers for diagnostic rendering.
 };
 
 /// @brief Computes a deterministic structural fingerprint of a lowered `SimDesign`.

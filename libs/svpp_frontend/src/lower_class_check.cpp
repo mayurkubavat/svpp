@@ -49,12 +49,7 @@ ClassId Lowerer::ResolveClassBaseRef(const lang::ClassBaseRef& ref, std::optiona
   if (ref.name.empty()) {
     return ClassId::Invalid();
   }
-  const bool is_concrete =
-      !current_class_.IsValid() || (current_class_.Index() < class_ast_by_id_.size() &&
-                                    class_ast_by_id_[current_class_.Index()] != nullptr &&
-                                    (class_ast_by_id_[current_class_.Index()]->params.empty() ||
-                                     design_.classes[current_class_.Index()].name !=
-                                         class_ast_by_id_[current_class_.Index()]->name));
+  const bool is_concrete = !IsUnspecializedTemplate(current_class_);
   const ResolvedBaseTypedef resolved = ResolveTypedefChainForBase(current_class_, ref.name, sidx);
   if (!ref.param_args.empty()) {
     if (const ClassId spec_id =
@@ -286,6 +281,7 @@ Status Lowerer::CheckMemberVisibility(std::string_view member_name,
 
   if (access.is_local) {
     if (current_class_.IsValid() && (current_class_ == access.owner_class ||
+                                     IsEnclosedByClass(current_class_, access.owner_class) ||
                                      (current_class_.Index() < class_ast_by_id_.size() &&
                                       access.owner_class.Index() < class_ast_by_id_.size() &&
                                       class_ast_by_id_[current_class_.Index()] ==
@@ -298,7 +294,11 @@ Status Lowerer::CheckMemberVisibility(std::string_view member_name,
                                        loc));
   }
   if (access.is_protected) {
-    if (current_class_.IsValid() && IsSubclassOrSame(current_class_, access.owner_class)) {
+    if (current_class_.IsValid() && (IsSubclassOrSame(current_class_, access.owner_class) ||
+                                     IsEnclosedByClass(current_class_, access.owner_class) ||
+                                     ForEachEnclosingClass(current_class_, [&](ClassId enc) {
+                                       return IsSubclassOrSame(enc, access.owner_class);
+                                     }))) {
       return OkStatus();
     }
     return std::unexpected(
@@ -310,27 +310,7 @@ Status Lowerer::CheckMemberVisibility(std::string_view member_name,
   return OkStatus();
 }
 
-// §8.25. A value parameter denotes the same constant whether referenced by
-// a method or through a handle of that specialization, including null handles.
-ir::IrExprPtr Lowerer::ClassParameter(ClassId cid, const std::string& name, SourceLoc loc) const {
-  for (size_t depth = 0; cid.IsValid() && depth < class_param_envs_.size(); ++depth) {
-    const auto& env = class_param_envs_[cid.Index()];
-    if (const auto it = env.val_params.find(name); it != env.val_params.end()) {
-      return std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::ConstExpr{.value = it->second}, .loc = loc});
-    }
-    if (const auto it = env.str_params.find(name); it != env.str_params.end()) {
-      return std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::StringConstExpr{.value = it->second}, .loc = loc});
-    }
-    const auto& cls = design_.classes[cid.Index()];
-    if (cls.field_index.contains(name) || cls.static_fields.contains(name)) {
-      break;
-    }
-    cid = cls.base_class;
-  }
-  return nullptr;
-}
+// §8.25 `ClassParameter` is implemented in `lower_class_lookup.cpp`.
 
 Status Lowerer::CheckFieldAccess(const ir::SimClassDef& cdef, std::string_view field_name,
                                  SourceLoc loc) const {
@@ -486,12 +466,11 @@ void Lowerer::InstantiateClassSpecialization(const std::string& mangled,
   if (design_.class_by_name.contains(mangled)) {
     return;
   }
-  const std::string base_key(StripPkgPrefix(spec.base_class_name));
-  const auto base_it = design_.class_by_name.find(base_key);
-  if (base_it == design_.class_by_name.end()) {
+  const std::optional<ClassId> base_cid = LookupClassByName(spec.base_class_name, std::nullopt);
+  if (!base_cid.has_value()) {
     return;
   }
-  const lang::ClassDecl* cls = class_ast_by_id_[base_it->second.Index()];
+  const lang::ClassDecl* cls = class_ast_by_id_[base_cid->Index()];
   const ClassId cid(static_cast<uint32_t>(design_.classes.size()));
   design_.classes.push_back(ir::SimClassDef{
       .id = cid,
@@ -506,31 +485,42 @@ void Lowerer::InstantiateClassSpecialization(const std::string& mangled,
   });
   class_ast_by_id_.push_back(cls);
   const auto pkg_it = class_decl_pkg_.find(cls);
-  class_pkg_by_id_.push_back(pkg_it != class_decl_pkg_.end() ? pkg_it->second : std::string{});
-  const lang::ElaboratedInstance* base_owner =
-      (base_it->second.Index() < class_owner_inst_by_id_.size())
-          ? class_owner_inst_by_id_[base_it->second.Index()]
-          : nullptr;
+  const std::string owner_pkg = (pkg_it != class_decl_pkg_.end()) ? pkg_it->second : std::string{};
+  class_pkg_by_id_.push_back(owner_pkg);
+  const lang::ElaboratedInstance* base_owner = (base_cid->Index() < class_owner_inst_by_id_.size())
+                                                   ? class_owner_inst_by_id_[base_cid->Index()]
+                                                   : nullptr;
   class_owner_inst_by_id_.push_back(base_owner);
+  const ClassId base_enc = (base_cid->Index() < enclosing_class_by_id_.size())
+                               ? enclosing_class_by_id_[base_cid->Index()]
+                               : ClassId::Invalid();
+  enclosing_class_by_id_.push_back(base_enc);
   class_param_envs_.emplace_back();
   BindDefaultClassParams(cid, *cls);
   ApplyClassSpecOverrides(cid, *cls, spec);
 
-  const std::string& canon_base = design_.classes[base_it->second.Index()].name;
+  const std::string& canon_base = design_.classes[base_cid->Index()].name;
   const std::string canonical =
       FormatCanonicalClassSpecName(canon_base, *cls, class_param_envs_[cid.Index()]);
+  const bool pkg_colliding_base =
+      (base_owner == nullptr) && (StripPkgPrefix(canon_base) != canon_base);
+  const std::string base_key(StripPkgPrefix(spec.base_class_name));
   const std::string alt_alias =
-      (base_key != canon_base)
+      (!pkg_colliding_base && base_key != canon_base)
           ? FormatCanonicalClassSpecName(base_key, *cls, class_param_envs_[cid.Index()])
           : std::string{};
+  const bool alias_mangled = !pkg_colliding_base || (StripPkgPrefix(mangled) != mangled);
   if (const auto existing = design_.class_by_name.find(canonical);
       existing != design_.class_by_name.end()) {
     design_.classes.pop_back();
     class_ast_by_id_.pop_back();
     class_pkg_by_id_.pop_back();
     class_owner_inst_by_id_.pop_back();
+    enclosing_class_by_id_.pop_back();
     class_param_envs_.pop_back();
-    design_.class_by_name.emplace(mangled, existing->second);
+    if (alias_mangled) {
+      design_.class_by_name.emplace(mangled, existing->second);
+    }
     if (!alt_alias.empty()) {
       design_.class_by_name.emplace(alt_alias, existing->second);
     }
@@ -538,8 +528,10 @@ void Lowerer::InstantiateClassSpecialization(const std::string& mangled,
   }
 
   design_.classes[cid.Index()].name = canonical;
-  design_.class_by_name.emplace(mangled, cid);
-  if (canonical != mangled) {
+  if (alias_mangled) {
+    design_.class_by_name.emplace(mangled, cid);
+  }
+  if (canonical != mangled || !alias_mangled) {
     design_.class_by_name.emplace(canonical, cid);
   }
   if (!alt_alias.empty() && alt_alias != mangled && alt_alias != canonical) {

@@ -45,6 +45,34 @@
 namespace svpp::sim {
 
 namespace detail {
+
+/// Returns declared `(index_lo, index_descending)` bounds for fixed-size unpacked arrays.
+template <typename Meta>
+[[nodiscard]] inline std::optional<std::pair<int64_t, bool>> FixedArrayBoundsOf(
+    const Meta& m) noexcept {
+  if (m.fixed_array_size > 0u || m.fixed_array_lo != 0 || m.fixed_array_descending) {
+    return std::pair{m.fixed_array_lo, m.fixed_array_descending};
+  }
+  return std::nullopt;
+}
+
+/// Overload for `ClassFieldMeta` honoring `unpacked_dims[0]` when present.
+[[nodiscard]] inline std::optional<std::pair<int64_t, bool>> FixedArrayBoundsOf(
+    const ir::ClassFieldMeta& fm) noexcept {
+  if (!fm.unpacked_dims.empty()) {
+    const ir::ClassFieldDim& d = fm.unpacked_dims[0];
+    if (d.kind == ir::HvlKind::kDynArray &&
+        (d.fixed_size > 0u || d.fixed_lo != 0 || d.fixed_descending)) {
+      return std::pair{d.fixed_lo, d.fixed_descending};
+    }
+    return std::nullopt;
+  }
+  if (fm.fixed_array_size > 0u || fm.fixed_array_lo != 0 || fm.fixed_array_descending) {
+    return std::pair{fm.fixed_array_lo, fm.fixed_array_descending};
+  }
+  return std::nullopt;
+}
+
 /// Maximum magnitude for saturated bit offsets (`2^48`) so adding any `uint32_t` width
 /// never overflows `int64_t`.
 inline constexpr int64_t kMaxSafeBitOffset = int64_t{1} << 48;
@@ -924,7 +952,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void WriteRefBinding(const ir::SimDesign& design, StateBuffer& state, const RefBinding& rb,
                        const std::optional<ir::BitSliceTarget>& slice, const Logic4& rhs,
                        std::optional<std::string_view> rhs_str, const std::vector<Logic4>& locals,
-                       uint64_t now, ProcessId driver);
+                       uint64_t now, ProcessId driver,
+                       ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone);
   static bool NeedsArgumentValue(ir::ArgDir dir, const ir::IrExpr& actual) {
     const auto* read = std::get_if<ir::HvlIndexReadIrExpr>(&actual.node);
     return dir != ir::ArgDir::kOutput &&
@@ -1113,8 +1142,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void EnqueueActive(ProcessId pid);
   void ScheduleClockingSkewWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                  Logic4 val, uint64_t delay, uint64_t now, ProcessId driver);
-  [[nodiscard]] Logic4 CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_hk,
-                                              const Logic4& rhs, uint32_t capacity = 0);
+  [[nodiscard]] Logic4 CloneContainerIfNeeded(
+      ir::HvlKind dst_hk, ir::HvlKind src_hk, const Logic4& rhs, uint32_t capacity = 0,
+      std::optional<std::pair<int64_t, bool>> dst_fixed_bounds = std::nullopt);
   [[nodiscard]] Logic4 EvalQueueConcatToHandle(const ir::SimDesign& design,
                                                const StateBuffer& state,
                                                const ir::ConcatIrExpr& cat,
@@ -1130,7 +1160,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuffer& state,
                          const ir::IrLvalue& lv, const Logic4& rhs,
                          const std::vector<Logic4>& locals, uint64_t now, ProcessId driver,
-                         uint64_t delay_ticks = 0u);
+                         uint64_t delay_ticks = 0u, ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone);
   Logic4 EvalGateOutput(const ir::SimDesign& design, const StateBuffer& state,
                         const ir::GateEvalSpec& spec, uint64_t now);
   void EvalCombinationalIntoLog(const ir::SimDesign& design, const StateBuffer& state,

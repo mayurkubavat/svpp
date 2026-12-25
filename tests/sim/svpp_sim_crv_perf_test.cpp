@@ -876,6 +876,311 @@ TEST(SvppSimCrvPerfTest, CraveTemplateCacheExternalArrayValuesAndObjectZeroRandc
     ASSERT_TRUE(out_after.has_value() && out_after->sat);
   }
 }
+
+TEST(SvppSimCrvPerfTest, CraveSolveOrderExprInForeachAndWholeArray) {
+  auto make_idx = [](std::string arr, std::string iter, uint32_t ew) {
+    return std::make_shared<ConstraintExpr>(ConstraintExpr{
+        .node = CArrayIndexExpr{.array_name = std::move(arr),
+                                .index = MakeCVar(std::move(iter), 32, true),
+                                .elem_width = ew,
+                                .elem_signed = false},
+    });
+  };
+
+  // 1. `foreach (a[j]) { (a[j] == 0) -> (b[j] == 0); solve a[j] before b[j]; }`
+  //    Without solve-order, P(a[j] == 0) = 1/17 (~5.9%); with solve-order, P(a[j] == 0) = 50%.
+  {
+    ConstraintClassIR cls;
+    cls.class_id = ClassId(21);
+    cls.name = "ForeachSolveOrderClass";
+    cls.fields.push_back(RandFieldDecl{.name = "a",
+                                       .field_index = 0,
+                                       .width = 1,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand,
+                                       .is_array = true,
+                                       .fixed_array_size = 4,
+                                       .elem_width = 1,
+                                       .elem_signed = false});
+    cls.fields.push_back(RandFieldDecl{.name = "b",
+                                       .field_index = 1,
+                                       .width = 4,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand,
+                                       .is_array = true,
+                                       .fixed_array_size = 4,
+                                       .elem_width = 4,
+                                       .elem_signed = false});
+
+    ForeachConstraintItem fe;
+    fe.array_name = "a";
+    fe.iter_var = "j";
+    fe.body.push_back(ConstraintItem{
+        .node = ConstraintExprItem{
+            .expr = MakeCBin(CBinaryOp::kImplies,
+                             MakeCBin(CBinaryOp::kEq, make_idx("a", "j", 1), MakeCConst(0, 1)),
+                             MakeCBin(CBinaryOp::kEq, make_idx("b", "j", 4), MakeCConst(0, 4))),
+        }});
+    fe.body.push_back(ConstraintItem{.node = SolveOrderItem{
+                                         .before_exprs = {make_idx("a", "j", 1)},
+                                         .after_exprs = {make_idx("b", "j", 4)},
+                                     }});
+    ConstraintBlockIR cb;
+    cb.name = "c_foreach_so";
+    cb.items.push_back(ConstraintItem{.node = std::move(fe)});
+    cls.constraints.push_back(std::move(cb));
+
+    auto solver = crave_adapter::CreateCraveSolver(
+        crave_adapter::CraveOptions{.backend = crave_adapter::CraveBackend::kZ3, .seed = 9001u});
+    ASSERT_TRUE(solver->RegisterClass(cls).has_value());
+
+    SolveRequest req;
+    req.class_id = ClassId(21);
+    req.object_id = ObjectId(1);
+    size_t zero_count = 0;
+    constexpr size_t kTrials = 160;
+    for (size_t t = 0; t < kTrials; ++t) {
+      auto out = solver->Solve(req);
+      ASSERT_TRUE(out.has_value() && out->sat);
+      const auto& av = out->array_assignments.at("a");
+      const auto& bv = out->array_assignments.at("b");
+      ASSERT_EQ(av.size(), 4u);
+      ASSERT_EQ(bv.size(), 4u);
+      for (size_t j = 0; j < 4u; ++j) {
+        const uint64_t a_val = av[j].ToU64().value_or(99);
+        const uint64_t b_val = bv[j].ToU64().value_or(99);
+        if (a_val == 0u) {
+          EXPECT_EQ(b_val, 0u);
+          ++zero_count;
+        }
+      }
+    }
+    EXPECT_GE(zero_count, 240u);
+    EXPECT_LE(zero_count, 400u);
+
+    // Seeded fresh-vs-warm determinism (verifies template cache honors expression solve_order).
+    SolveRequest seeded = req;
+    seeded.rng_seed = 123456u;
+    auto warm_out = solver->Solve(seeded);
+    ASSERT_TRUE(warm_out.has_value() && warm_out->sat);
+    auto fresh_solver = crave_adapter::CreateCraveSolver(
+        crave_adapter::CraveOptions{.backend = crave_adapter::CraveBackend::kZ3, .seed = 9001u});
+    ASSERT_TRUE(fresh_solver->RegisterClass(cls).has_value());
+    auto fresh_out = fresh_solver->Solve(seeded);
+    ASSERT_TRUE(fresh_out.has_value() && fresh_out->sat);
+    EXPECT_EQ(warm_out->array_assignments.at("a"), fresh_out->array_assignments.at("a"));
+    EXPECT_EQ(warm_out->array_assignments.at("b"), fresh_out->array_assignments.at("b"));
+  }
+
+  // 2. Whole-array `CVarRefExpr` (wrapped in `CCastExpr`) `solve a before b;`
+  {
+    ConstraintClassIR cls;
+    cls.class_id = ClassId(22);
+    cls.name = "WholeArraySolveOrderClass";
+    cls.fields.push_back(RandFieldDecl{.name = "a",
+                                       .field_index = 0,
+                                       .width = 1,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand,
+                                       .is_array = true,
+                                       .fixed_array_size = 4,
+                                       .elem_width = 1,
+                                       .elem_signed = false});
+    cls.fields.push_back(RandFieldDecl{.name = "b",
+                                       .field_index = 1,
+                                       .width = 4,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand,
+                                       .is_array = true,
+                                       .fixed_array_size = 4,
+                                       .elem_width = 4,
+                                       .elem_signed = false});
+
+    ForeachConstraintItem fe;
+    fe.array_name = "a";
+    fe.iter_var = "j";
+    fe.body.push_back(ConstraintItem{
+        .node = ConstraintExprItem{
+            .expr = MakeCBin(CBinaryOp::kImplies,
+                             MakeCBin(CBinaryOp::kEq, make_idx("a", "j", 1), MakeCConst(0, 1)),
+                             MakeCBin(CBinaryOp::kEq, make_idx("b", "j", 4), MakeCConst(0, 4))),
+        }});
+
+    auto cast_a = std::make_shared<ConstraintExpr>(ConstraintExpr{
+        .node = CCastExpr{.target_width = 0, .operand = MakeCVar("a", 1)},
+    });
+    ConstraintBlockIR cb;
+    cb.name = "c_whole_so";
+    cb.items.push_back(ConstraintItem{.node = std::move(fe)});
+    cb.items.push_back(ConstraintItem{.node = SolveOrderItem{
+                                          .before_exprs = {std::move(cast_a)},
+                                          .after_exprs = {MakeCVar("b", 4)},
+                                      }});
+    cls.constraints.push_back(std::move(cb));
+
+    auto solver = crave_adapter::CreateCraveSolver(
+        crave_adapter::CraveOptions{.backend = crave_adapter::CraveBackend::kZ3, .seed = 9002u});
+    ASSERT_TRUE(solver->RegisterClass(cls).has_value());
+
+    SolveRequest req;
+    req.class_id = ClassId(22);
+    req.object_id = ObjectId(2);
+    size_t zero_count = 0;
+    for (size_t t = 0; t < 160; ++t) {
+      auto out = solver->Solve(req);
+      ASSERT_TRUE(out.has_value() && out->sat);
+      const auto& av = out->array_assignments.at("a");
+      const auto& bv = out->array_assignments.at("b");
+      ASSERT_EQ(av.size(), 4u);
+      ASSERT_EQ(bv.size(), 4u);
+      for (size_t j = 0; j < 4u; ++j) {
+        if (av[j].ToU64().value_or(99) == 0u) {
+          EXPECT_EQ(bv[j].ToU64().value_or(99), 0u);
+          ++zero_count;
+        }
+      }
+    }
+    EXPECT_GE(zero_count, 240u);
+    EXPECT_LE(zero_count, 400u);
+  }
+
+  // 3. Phase-1 dynamic array `.size()` solve ordering: `solve x before dyn.size();`
+  //    Without solve-order, P(x == 0) = 1/9 (~11%); with solve-order, P(x == 0) = 50%.
+  {
+    ConstraintClassIR cls;
+    cls.class_id = ClassId(23);
+    cls.name = "DynSizeSolveOrderClass";
+    cls.fields.push_back(RandFieldDecl{.name = "x",
+                                       .field_index = 0,
+                                       .width = 1,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand});
+    cls.fields.push_back(RandFieldDecl{.name = "dyn",
+                                       .field_index = 1,
+                                       .width = 8,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand,
+                                       .is_array = true,
+                                       .is_dynamic_array = true,
+                                       .elem_width = 8,
+                                       .elem_signed = false});
+
+    auto dyn_sz = std::make_shared<ConstraintExpr>(
+        ConstraintExpr{.node = CArraySizeExpr{.array_name = "dyn"}});
+    ConstraintBlockIR cb;
+    cb.name = "c_sz_so";
+    cb.items.push_back(
+        ConstraintItem{.node = ConstraintExprItem{
+                           .expr = MakeCBin(CBinaryOp::kGe, dyn_sz, MakeCConst(1, 32, true)),
+                       }});
+    cb.items.push_back(
+        ConstraintItem{.node = ConstraintExprItem{
+                           .expr = MakeCBin(CBinaryOp::kLe, dyn_sz, MakeCConst(8, 32, true)),
+                       }});
+    cb.items.push_back(ConstraintItem{
+        .node = ConstraintExprItem{
+            .expr = MakeCBin(CBinaryOp::kIff,
+                             MakeCBin(CBinaryOp::kEq, MakeCVar("x", 1), MakeCConst(0, 1)),
+                             MakeCBin(CBinaryOp::kEq, dyn_sz, MakeCConst(1, 32, true))),
+        }});
+    cb.items.push_back(ConstraintItem{.node = SolveOrderItem{
+                                          .before_exprs = {MakeCVar("x", 1)},
+                                          .after_exprs = {dyn_sz},
+                                      }});
+    cls.constraints.push_back(std::move(cb));
+
+    auto solver = crave_adapter::CreateCraveSolver(
+        crave_adapter::CraveOptions{.backend = crave_adapter::CraveBackend::kZ3, .seed = 9003u});
+    ASSERT_TRUE(solver->RegisterClass(cls).has_value());
+
+    SolveRequest req;
+    req.class_id = ClassId(23);
+    req.object_id = ObjectId(3);
+    size_t x_zero_count = 0;
+    for (size_t t = 0; t < 160; ++t) {
+      auto out = solver->Solve(req);
+      ASSERT_TRUE(out.has_value() && out->sat);
+      const uint64_t xv = out->assignments.at("x").ToU64().value_or(99);
+      const size_t sz = out->array_assignments.at("dyn").size();
+      EXPECT_GE(sz, 1u);
+      EXPECT_LE(sz, 8u);
+      EXPECT_EQ(xv == 0u, sz == 1u);
+      if (xv == 0u) {
+        ++x_zero_count;
+      }
+    }
+    EXPECT_GE(x_zero_count, 55u);
+    EXPECT_LE(x_zero_count, 105u);
+  }
+
+  // 4. `randc` exclusion (IEEE 1800-2023 §18.5.10) and independent `before_exprs` / legacy `after`.
+  {
+    ConstraintClassIR cls;
+    cls.class_id = ClassId(24);
+    cls.name = "RandcAndMixedSolveOrderClass";
+    cls.fields.push_back(RandFieldDecl{.name = "rc",
+                                       .field_index = 0,
+                                       .width = 2,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRandc});
+    cls.fields.push_back(RandFieldDecl{.name = "a",
+                                       .field_index = 1,
+                                       .width = 1,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand});
+    cls.fields.push_back(RandFieldDecl{.name = "b",
+                                       .field_index = 2,
+                                       .width = 4,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand});
+
+    ConstraintBlockIR cb;
+    cb.name = "c_randc_mixed";
+    cb.items.push_back(ConstraintItem{
+        .node = ConstraintExprItem{
+            .expr = MakeCBin(CBinaryOp::kImplies,
+                             MakeCBin(CBinaryOp::kEq, MakeCVar("a", 1), MakeCConst(0, 1)),
+                             MakeCBin(CBinaryOp::kEq, MakeCVar("b", 4), MakeCConst(0, 4))),
+        }});
+    // `solve b before rc;` must ignore `rc` (`randc` is excluded from solve-before).
+    cb.items.push_back(ConstraintItem{.node = SolveOrderItem{
+                                          .before_exprs = {MakeCVar("b", 4)},
+                                          .after_exprs = {MakeCVar("rc", 2)},
+                                      }});
+    // Mixed: expression-bearing `before_exprs` with legacy string `after`.
+    cb.items.push_back(ConstraintItem{.node = SolveOrderItem{
+                                          .after = {"b"},
+                                          .before_exprs = {MakeCVar("a", 1)},
+                                      }});
+    cls.constraints.push_back(std::move(cb));
+
+    auto solver = crave_adapter::CreateCraveSolver(
+        crave_adapter::CraveOptions{.backend = crave_adapter::CraveBackend::kZ3, .seed = 9004u});
+    ASSERT_TRUE(solver->RegisterClass(cls).has_value());
+
+    SolveRequest req;
+    req.class_id = ClassId(24);
+    req.object_id = ObjectId(4);
+    std::set<uint64_t> seen_rc;
+    size_t a_zero_count = 0;
+    for (size_t t = 0; t < 160; ++t) {
+      auto out = solver->Solve(req);
+      ASSERT_TRUE(out.has_value() && out->sat);
+      if (t < 4u) {
+        seen_rc.insert(out->assignments.at("rc").ToU64().value_or(99));
+      }
+      const uint64_t av = out->assignments.at("a").ToU64().value_or(99);
+      const uint64_t bv = out->assignments.at("b").ToU64().value_or(99);
+      if (av == 0u) {
+        EXPECT_EQ(bv, 0u);
+        ++a_zero_count;
+      }
+    }
+    EXPECT_EQ(seen_rc.size(), 4u);
+    EXPECT_GE(a_zero_count, 55u);
+    EXPECT_LE(a_zero_count, 105u);
+  }
+}
 #endif
 
 TEST(SvppSimCrvPerfTest, StateBufferCopySignalPlanesFromReusesCapacityAndSkipsArrays) {
@@ -1486,6 +1791,481 @@ TEST(SvppSimCrvPerfTest, PreponedScanDetectsSampledInAssignLhsAndArrayStream) {
     ASSERT_TRUE(r.has_value()) << r.error().Format();
     EXPECT_EQ(k.State().ReadEffective(out_obs)->ToU64().value_or(0), 0x34u);
   }
+}
+
+TEST(SvppSimCrvPerfTest, CollectionLitDynArrayToQueueAndFixedArrayBoundsPreservation) {
+  SimDesign d;
+  d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+  d.scope_by_path.emplace("top", ScopeId(0));
+
+  // Output observation signals.
+  const SignalId out_qloc_sz = AddSig(d, ScopeId(0), "out_qloc_sz", 32, 0);
+  const SignalId out_qloc_0 = AddSig(d, ScopeId(0), "out_qloc_0", 32, 0);
+  const SignalId out_qloc_3 = AddSig(d, ScopeId(0), "out_qloc_3", 32, 0);
+  const SignalId out_qfld_sz = AddSig(d, ScopeId(0), "out_qfld_sz", 32, 0);
+  const SignalId out_qfld_1 = AddSig(d, ScopeId(0), "out_qfld_1", 32, 0);
+  const SignalId out_afld_4 = AddSig(d, ScopeId(0), "out_afld_4", 32, 0);
+  const SignalId out_afld_1 = AddSig(d, ScopeId(0), "out_afld_1", 32, 0);
+  const SignalId out_afld_0 = AddSig(d, ScopeId(0), "out_afld_0", 32, 99);
+  const SignalId out_aloc_4 = AddSig(d, ScopeId(0), "out_aloc_4", 32, 0);
+  const SignalId out_aloc_1 = AddSig(d, ScopeId(0), "out_aloc_1", 32, 0);
+  const SignalId out_asig_4 = AddSig(d, ScopeId(0), "out_asig_4", 32, 0);
+  const SignalId out_asig_1 = AddSig(d, ScopeId(0), "out_asig_1", 32, 0);
+  const SignalId out_qref_sz = AddSig(d, ScopeId(0), "out_qref_sz", 32, 0);
+  const SignalId out_qref_2 = AddSig(d, ScopeId(0), "out_qref_2", 32, 0);
+  const SignalId out_meth_4 = AddSig(d, ScopeId(0), "out_meth_4", 32, 0);
+  const SignalId out_meth_1 = AddSig(d, ScopeId(0), "out_meth_1", 32, 0);
+  const SignalId out_qnba_sz = AddSig(d, ScopeId(0), "out_qnba_sz", 32, 0);
+  const SignalId out_qnba_3 = AddSig(d, ScopeId(0), "out_qnba_3", 32, 0);
+
+  // Signal fixed descending array: `int unsigned arr_sig [4:1];`
+  const SignalId arr_sig(static_cast<uint32_t>(d.signals.size()));
+  d.signals.push_back(SimSignal{
+      .id = arr_sig,
+      .scope = ScopeId(0),
+      .name = "arr_sig",
+      .full_path = "top.arr_sig",
+      .width = 64,
+      .is_signed = false,
+      .four_state = false,
+      .hvl_kind = HvlKind::kDynArray,
+      .hvl_elem_width = 32,
+      .hvl_elem_signed = false,
+      .fixed_array_size = 4,
+      .fixed_array_lo = 1,
+      .fixed_array_descending = true,
+      .init_val = Logic4::Zero(64, false),
+  });
+  d.signal_by_path.emplace("top.arr_sig", arr_sig);
+
+  // Signal queues for `ref int unsigned q[$]` and NBA `q_nba_sig <= '{...}` tests.
+  const SignalId q_ref_sig(static_cast<uint32_t>(d.signals.size()));
+  d.signals.push_back(SimSignal{
+      .id = q_ref_sig,
+      .scope = ScopeId(0),
+      .name = "q_ref_sig",
+      .full_path = "top.q_ref_sig",
+      .width = 64,
+      .is_signed = false,
+      .four_state = false,
+      .hvl_kind = HvlKind::kQueue,
+      .hvl_elem_width = 32,
+      .hvl_elem_signed = false,
+      .init_val = Logic4::Zero(64, false),
+  });
+  d.signal_by_path.emplace("top.q_ref_sig", q_ref_sig);
+
+  const SignalId q_nba_sig(static_cast<uint32_t>(d.signals.size()));
+  d.signals.push_back(SimSignal{
+      .id = q_nba_sig,
+      .scope = ScopeId(0),
+      .name = "q_nba_sig",
+      .full_path = "top.q_nba_sig",
+      .width = 64,
+      .is_signed = false,
+      .four_state = false,
+      .hvl_kind = HvlKind::kQueue,
+      .hvl_elem_width = 32,
+      .hvl_elem_signed = false,
+      .init_val = Logic4::Zero(64, false),
+  });
+  d.signal_by_path.emplace("top.q_nba_sig", q_nba_sig);
+
+  // Class with `int unsigned q_field[$]`, `int unsigned arr_field[4:1]`, and `task check_arr`.
+  SimClassDef cdef;
+  cdef.id = ClassId(0);
+  cdef.name = "Holder";
+  cdef.fields.push_back(ClassFieldMeta{
+      .name = "q_field",
+      .field_index = 0,
+      .width = 64,
+      .is_signed = false,
+      .hvl_kind = HvlKind::kQueue,
+      .elem_width = 32,
+      .elem_signed = false,
+  });
+  cdef.field_index.emplace("q_field", 0u);
+  cdef.fields.push_back(ClassFieldMeta{
+      .name = "arr_field",
+      .field_index = 1,
+      .width = 64,
+      .is_signed = false,
+      .hvl_kind = HvlKind::kDynArray,
+      .is_array = true,
+      .fixed_array_size = 4,
+      .fixed_array_lo = 1,
+      .fixed_array_descending = true,
+      .elem_width = 32,
+      .elem_signed = false,
+  });
+  cdef.field_index.emplace("arr_field", 1u);
+  cdef.vtable.emplace("check_arr", 1u);
+  d.classes.push_back(std::move(cdef));
+
+  auto make_dyn_lit = []() -> IrExprPtr {
+    std::vector<IrExprPtr> elems;
+    elems.push_back(MakeConst(10, 32));
+    elems.push_back(MakeConst(20, 32));
+    elems.push_back(MakeConst(30, 32));
+    elems.push_back(MakeConst(40, 32));
+    return std::make_unique<IrExpr>(IrExpr{
+        .node = CollectionLitIrExpr{.kind = HvlKind::kDynArray,
+                                    .elem_width = 32,
+                                    .elem_signed = false,
+                                    .elems = std::move(elems)},
+        .loc = SourceLoc::Unknown(),
+    });
+  };
+
+  // Subprogram 0: `task fill_q(ref int unsigned q[$]); q = '{10, 20, 30, 40}; endtask`
+  {
+    SimSubprogram sub;
+    sub.id = 0;
+    sub.full_path = "top.fill_q";
+    sub.is_task = true;
+    sub.returns_void = true;
+    sub.owner_scope = ScopeId(0);
+    sub.args.push_back(SubprogramArgMeta{
+        .name = "q",
+        .dir = ArgDir::kRef,
+        .local_slot = 0,
+        .width = 64,
+    });
+    sub.locals.push_back(LocalSlotMeta{
+        .name = "q",
+        .width = 64,
+        .is_signed = false,
+        .hvl_kind = HvlKind::kQueue,
+        .hvl_elem_width = 32,
+        .hvl_elem_signed = false,
+    });
+    sub.body.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = AssignIrStmt{.non_blocking = false,
+                             .lhs = IrLvalue{.target = LocalLval{.slot = 0, .width = 64},
+                                             .width = 64,
+                                             .hvl_kind = HvlKind::kQueue},
+                             .rhs = make_dyn_lit()},
+        .loc = SourceLoc::Unknown(),
+    }));
+    d.subprograms.push_back(std::move(sub));
+  }
+
+  // Subprogram 1: `task Holder::check_arr(input int unsigned a[4:1]); out_meth_4 = a[4]; ...`
+  {
+    SimSubprogram sub;
+    sub.id = 1;
+    sub.full_path = "Holder::check_arr";
+    sub.is_task = true;
+    sub.returns_void = true;
+    sub.owner_scope = ScopeId(0);
+    sub.args.push_back(SubprogramArgMeta{
+        .name = "a",
+        .dir = ArgDir::kInput,
+        .local_slot = 0,
+        .width = 64,
+    });
+    sub.locals.push_back(LocalSlotMeta{
+        .name = "a",
+        .width = 64,
+        .is_signed = false,
+        .hvl_kind = HvlKind::kDynArray,
+        .hvl_elem_width = 32,
+        .hvl_elem_signed = false,
+        .fixed_array_size = 4,
+        .fixed_array_lo = 1,
+        .fixed_array_descending = true,
+    });
+    sub.body.push_back(MakeSigAssign(out_meth_4, 32,
+                                     std::make_unique<IrExpr>(IrExpr{
+                                         .node = HvlIndexReadIrExpr{.local_slot = 0u,
+                                                                    .kind = HvlKind::kDynArray,
+                                                                    .key_expr = MakeConst(4, 32)},
+                                         .loc = SourceLoc::Unknown(),
+                                     })));
+    sub.body.push_back(MakeSigAssign(out_meth_1, 32,
+                                     std::make_unique<IrExpr>(IrExpr{
+                                         .node = HvlIndexReadIrExpr{.local_slot = 0u,
+                                                                    .kind = HvlKind::kDynArray,
+                                                                    .key_expr = MakeConst(1, 32)},
+                                         .loc = SourceLoc::Unknown(),
+                                     })));
+    d.subprograms.push_back(std::move(sub));
+  }
+  auto make_field_read = [](uint32_t obj_slot, std::string fname) -> IrExprPtr {
+    return std::make_unique<IrExpr>(IrExpr{
+        .node = ObjFieldReadIrExpr{.obj_expr = MakeLocalRead(obj_slot, 64, false),
+                                   .field_name = std::move(fname)},
+        .loc = SourceLoc::Unknown(),
+    });
+  };
+  auto make_size_call = [](IrExprPtr recv) -> IrExprPtr {
+    return std::make_unique<IrExpr>(IrExpr{
+        .node = HvlMethodCallIrExpr{.receiver = std::move(recv), .method = "size"},
+        .loc = SourceLoc::Unknown(),
+    });
+  };
+
+  // Process locals: 0 = obj (kClassObject), 1 = q_loc (kQueue), 2 = arr_loc (kDynArray [4:1]).
+  std::vector<LocalSlotMeta> proc_locals;
+  proc_locals.push_back(LocalSlotMeta{
+      .name = "obj",
+      .width = 64,
+      .is_signed = false,
+      .hvl_kind = HvlKind::kClassObject,
+      .class_id = ClassId(0),
+      .init_val = Logic4::Zero(64, false),
+  });
+  proc_locals.push_back(LocalSlotMeta{
+      .name = "q_loc",
+      .width = 64,
+      .is_signed = false,
+      .hvl_kind = HvlKind::kQueue,
+      .hvl_elem_width = 32,
+      .hvl_elem_signed = false,
+      .init_val = Logic4::Zero(64, false),
+  });
+  proc_locals.push_back(LocalSlotMeta{
+      .name = "arr_loc",
+      .width = 64,
+      .is_signed = false,
+      .hvl_kind = HvlKind::kDynArray,
+      .hvl_elem_width = 32,
+      .hvl_elem_signed = false,
+      .fixed_array_size = 4,
+      .fixed_array_lo = 1,
+      .fixed_array_descending = true,
+      .init_val = Logic4::Zero(64, false),
+  });
+
+  std::vector<IrStmtPtr> stmts;
+  // obj = new();
+  stmts.push_back(MakeLocalAssign(
+      0, 64, false,
+      std::make_unique<IrExpr>(IrExpr{
+          .node = HvlNewIrExpr{.kind = HvlKind::kClassObject, .class_id = ClassId(0)},
+          .loc = SourceLoc::Unknown(),
+      })));
+  // q_loc = '{10, 20, 30, 40}; (CollectionLitIrExpr{kDynArray} -> kQueue local)
+  stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+      .node = AssignIrStmt{.non_blocking = false,
+                           .lhs = IrLvalue{.target = LocalLval{.slot = 1, .width = 64},
+                                           .width = 64,
+                                           .hvl_kind = HvlKind::kQueue},
+                           .rhs = make_dyn_lit()},
+      .loc = SourceLoc::Unknown(),
+  }));
+  // obj.q_field = '{10, 20, 30, 40}; (CollectionLitIrExpr{kDynArray} -> kQueue field)
+  stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+      .node = AssignIrStmt{.non_blocking = false,
+                           .lhs = IrLvalue{.target =
+                                               ObjFieldLval{.obj_expr = MakeLocalRead(0, 64, false),
+                                                            .field_name = "q_field"},
+                                           .width = 64,
+                                           .hvl_kind = HvlKind::kQueue},
+                           .rhs = make_dyn_lit()},
+      .loc = SourceLoc::Unknown(),
+  }));
+  // obj.arr_field = '{10, 20, 30, 40}; (descending [4:1] class field)
+  stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+      .node = AssignIrStmt{.non_blocking = false,
+                           .lhs = IrLvalue{.target =
+                                               ObjFieldLval{.obj_expr = MakeLocalRead(0, 64, false),
+                                                            .field_name = "arr_field"},
+                                           .width = 64,
+                                           .hvl_kind = HvlKind::kDynArray},
+                           .rhs = make_dyn_lit()},
+      .loc = SourceLoc::Unknown(),
+  }));
+  // arr_loc = '{10, 20, 30, 40}; (descending [4:1] local)
+  stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+      .node = AssignIrStmt{.non_blocking = false,
+                           .lhs = IrLvalue{.target = LocalLval{.slot = 2, .width = 64},
+                                           .width = 64,
+                                           .hvl_kind = HvlKind::kDynArray},
+                           .rhs = make_dyn_lit()},
+      .loc = SourceLoc::Unknown(),
+  }));
+  // arr_sig = '{10, 20, 30, 40}; (descending [4:1] signal)
+  stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+      .node = AssignIrStmt{.non_blocking = false,
+                           .lhs = IrLvalue{.target = SignalLval{.signal = arr_sig},
+                                           .width = 64,
+                                           .hvl_kind = HvlKind::kDynArray},
+                           .rhs = make_dyn_lit()},
+      .loc = SourceLoc::Unknown(),
+  }));
+
+  // Observe queue local & field sizes and elements.
+  stmts.push_back(MakeSigAssign(out_qloc_sz, 32, make_size_call(MakeLocalRead(1, 64, false))));
+  stmts.push_back(MakeSigAssign(out_qloc_0, 32,
+                                std::make_unique<IrExpr>(IrExpr{
+                                    .node = HvlIndexReadIrExpr{.local_slot = 1u,
+                                                               .kind = HvlKind::kQueue,
+                                                               .key_expr = MakeConst(0, 32)},
+                                    .loc = SourceLoc::Unknown(),
+                                })));
+  stmts.push_back(MakeSigAssign(out_qloc_3, 32,
+                                std::make_unique<IrExpr>(IrExpr{
+                                    .node = HvlIndexReadIrExpr{.local_slot = 1u,
+                                                               .kind = HvlKind::kQueue,
+                                                               .key_expr = MakeConst(3, 32)},
+                                    .loc = SourceLoc::Unknown(),
+                                })));
+  stmts.push_back(MakeSigAssign(out_qfld_sz, 32, make_size_call(make_field_read(0, "q_field"))));
+  stmts.push_back(
+      MakeSigAssign(out_qfld_1, 32,
+                    std::make_unique<IrExpr>(IrExpr{
+                        .node = HvlIndexReadIrExpr{.handle_expr = make_field_read(0, "q_field"),
+                                                   .kind = HvlKind::kQueue,
+                                                   .key_expr = MakeConst(1, 32)},
+                        .loc = SourceLoc::Unknown(),
+                    })));
+
+  // Observe descending [4:1] field, local, and signal indices (`[4] == 10`, `[1] == 40`, `[0] ==
+  // OOB`).
+  stmts.push_back(
+      MakeSigAssign(out_afld_4, 32,
+                    std::make_unique<IrExpr>(IrExpr{
+                        .node = HvlIndexReadIrExpr{.handle_expr = make_field_read(0, "arr_field"),
+                                                   .kind = HvlKind::kDynArray,
+                                                   .key_expr = MakeConst(4, 32)},
+                        .loc = SourceLoc::Unknown(),
+                    })));
+  stmts.push_back(
+      MakeSigAssign(out_afld_1, 32,
+                    std::make_unique<IrExpr>(IrExpr{
+                        .node = HvlIndexReadIrExpr{.handle_expr = make_field_read(0, "arr_field"),
+                                                   .kind = HvlKind::kDynArray,
+                                                   .key_expr = MakeConst(1, 32)},
+                        .loc = SourceLoc::Unknown(),
+                    })));
+  stmts.push_back(
+      MakeSigAssign(out_afld_0, 32,
+                    std::make_unique<IrExpr>(IrExpr{
+                        .node = HvlIndexReadIrExpr{.handle_expr = make_field_read(0, "arr_field"),
+                                                   .kind = HvlKind::kDynArray,
+                                                   .key_expr = MakeConst(0, 32)},
+                        .loc = SourceLoc::Unknown(),
+                    })));
+  stmts.push_back(MakeSigAssign(out_aloc_4, 32,
+                                std::make_unique<IrExpr>(IrExpr{
+                                    .node = HvlIndexReadIrExpr{.local_slot = 2u,
+                                                               .kind = HvlKind::kDynArray,
+                                                               .key_expr = MakeConst(4, 32)},
+                                    .loc = SourceLoc::Unknown(),
+                                })));
+  stmts.push_back(MakeSigAssign(out_aloc_1, 32,
+                                std::make_unique<IrExpr>(IrExpr{
+                                    .node = HvlIndexReadIrExpr{.local_slot = 2u,
+                                                               .kind = HvlKind::kDynArray,
+                                                               .key_expr = MakeConst(1, 32)},
+                                    .loc = SourceLoc::Unknown(),
+                                })));
+  stmts.push_back(MakeSigAssign(out_asig_4, 32,
+                                std::make_unique<IrExpr>(IrExpr{
+                                    .node = HvlIndexReadIrExpr{.handle_sig = arr_sig,
+                                                               .kind = HvlKind::kDynArray,
+                                                               .key_expr = MakeConst(4, 32)},
+                                    .loc = SourceLoc::Unknown(),
+                                })));
+  stmts.push_back(MakeSigAssign(out_asig_1, 32,
+                                std::make_unique<IrExpr>(IrExpr{
+                                    .node = HvlIndexReadIrExpr{.handle_sig = arr_sig,
+                                                               .kind = HvlKind::kDynArray,
+                                                               .key_expr = MakeConst(1, 32)},
+                                    .loc = SourceLoc::Unknown(),
+                                })));
+  // Call `fill_q(q_ref_sig)` -> verifies `WriteRefBinding` forwards `rhs_hvl_kind = kDynArray`.
+  {
+    std::vector<IrExprPtr> cargs;
+    cargs.push_back(MakeSigRead(q_ref_sig));
+    std::vector<std::optional<IrLvalue>> clvals;
+    clvals.push_back(IrLvalue{
+        .target = SignalLval{.signal = q_ref_sig}, .width = 64, .hvl_kind = HvlKind::kQueue});
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node =
+            TaskCallIrStmt{
+                .subprogram_id = 0, .args = std::move(cargs), .arg_lvals = std::move(clvals)},
+        .loc = SourceLoc::Unknown(),
+    }));
+  }
+  stmts.push_back(MakeSigAssign(out_qref_sz, 32, make_size_call(MakeSigRead(q_ref_sig))));
+  stmts.push_back(MakeSigAssign(out_qref_2, 32,
+                                std::make_unique<IrExpr>(IrExpr{
+                                    .node = HvlIndexReadIrExpr{.handle_sig = q_ref_sig,
+                                                               .kind = HvlKind::kQueue,
+                                                               .key_expr = MakeConst(2, 32)},
+                                    .loc = SourceLoc::Unknown(),
+                                })));
+  // Call `obj.check_arr('{10, 20, 30, 40})` -> verifies HVL method call clones fixed bounds.
+  {
+    std::vector<IrExprPtr> margs;
+    margs.push_back(make_dyn_lit());
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = HvlMethodCallIrStmt{.receiver = MakeLocalRead(0, 64, false),
+                                    .method = "check_arr",
+                                    .args = std::move(margs)},
+        .loc = SourceLoc::Unknown(),
+    }));
+  }
+  // NBA `q_nba_sig <= '{10, 20, 30, 40}` then `#1` read -> verifies `ScheduleNbaLvalue` conversion.
+  stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+      .node = AssignIrStmt{.non_blocking = true,
+                           .lhs = IrLvalue{.target = SignalLval{.signal = q_nba_sig},
+                                           .width = 64,
+                                           .hvl_kind = HvlKind::kQueue},
+                           .rhs = make_dyn_lit()},
+      .loc = SourceLoc::Unknown(),
+  }));
+  {
+    std::vector<IrStmtPtr> post_nba;
+    post_nba.push_back(MakeSigAssign(out_qnba_sz, 32, make_size_call(MakeSigRead(q_nba_sig))));
+    post_nba.push_back(MakeSigAssign(out_qnba_3, 32,
+                                     std::make_unique<IrExpr>(IrExpr{
+                                         .node = HvlIndexReadIrExpr{.handle_sig = q_nba_sig,
+                                                                    .kind = HvlKind::kQueue,
+                                                                    .key_expr = MakeConst(3, 32)},
+                                         .loc = SourceLoc::Unknown(),
+                                     })));
+    post_nba.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = FinishIrStmt{.is_stop = false},
+        .loc = SourceLoc::Unknown(),
+    }));
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(1, 64), .body = MakeBlock(std::move(post_nba))},
+        .loc = SourceLoc::Unknown(),
+    }));
+  }
+
+  d.processes.push_back(SimProcess{
+      .id = ProcessId(0),
+      .scope = ScopeId(0),
+      .kind = SimProcessKind::kInitial,
+      .locals = std::move(proc_locals),
+      .body = MakeBlock(std::move(stmts)),
+  });
+
+  Kernel k(d);
+  auto r = k.Run();
+  ASSERT_TRUE(r.has_value()) << r.error().Format();
+  EXPECT_EQ(k.State().ReadEffective(out_qloc_sz)->ToU64().value_or(0), 4u);
+  EXPECT_EQ(k.State().ReadEffective(out_qloc_0)->ToU64().value_or(0), 10u);
+  EXPECT_EQ(k.State().ReadEffective(out_qloc_3)->ToU64().value_or(0), 40u);
+  EXPECT_EQ(k.State().ReadEffective(out_qfld_sz)->ToU64().value_or(0), 4u);
+  EXPECT_EQ(k.State().ReadEffective(out_qfld_1)->ToU64().value_or(0), 20u);
+  EXPECT_EQ(k.State().ReadEffective(out_afld_4)->ToU64().value_or(0), 10u);
+  EXPECT_EQ(k.State().ReadEffective(out_afld_1)->ToU64().value_or(0), 40u);
+  EXPECT_EQ(k.State().ReadEffective(out_afld_0)->ToU64().value_or(99), 0u);
+  EXPECT_EQ(k.State().ReadEffective(out_aloc_4)->ToU64().value_or(0), 10u);
+  EXPECT_EQ(k.State().ReadEffective(out_aloc_1)->ToU64().value_or(0), 40u);
+  EXPECT_EQ(k.State().ReadEffective(out_asig_4)->ToU64().value_or(0), 10u);
+  EXPECT_EQ(k.State().ReadEffective(out_asig_1)->ToU64().value_or(0), 40u);
+  EXPECT_EQ(k.State().ReadEffective(out_qref_sz)->ToU64().value_or(0), 4u);
+  EXPECT_EQ(k.State().ReadEffective(out_qref_2)->ToU64().value_or(0), 30u);
+  EXPECT_EQ(k.State().ReadEffective(out_meth_4)->ToU64().value_or(0), 10u);
+  EXPECT_EQ(k.State().ReadEffective(out_meth_1)->ToU64().value_or(0), 40u);
+  EXPECT_EQ(k.State().ReadEffective(out_qnba_sz)->ToU64().value_or(0), 4u);
+  EXPECT_EQ(k.State().ReadEffective(out_qnba_3)->ToU64().value_or(0), 40u);
 }
 
 }  // namespace

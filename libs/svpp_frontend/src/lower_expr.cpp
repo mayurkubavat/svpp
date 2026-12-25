@@ -212,6 +212,19 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             if (auto bare_m = TryLowerBareClassMethodIdent(node.name, fb, expr.loc)) {
               return std::move(*bare_m);
             }
+            if (auto enc_param =
+                    LookupEnclosingClassParamExpr(current_class_, node.name, expr.loc)) {
+              return enc_param;
+            }
+            if (const auto enc_sf = LookupEnclosingStaticField(current_class_, node.name);
+                enc_sf.has_value()) {
+              SVPP_RETURN_IF_ERROR(
+                  CheckFieldAccess(design_.classes[enc_sf->first.Index()], node.name, expr.loc));
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node = ir::SignalReadExpr{.signal = enc_sf->second},
+                  .loc = expr.loc,
+              });
+            }
           }
           if (sidx.has_value() && node.package_scope.empty()) {
             const ScopeContext& ctx = scopes_[*sidx];

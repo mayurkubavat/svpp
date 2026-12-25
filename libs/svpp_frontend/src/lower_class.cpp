@@ -24,8 +24,11 @@ void Lowerer::CollectNestedClasses(const lang::ClassDecl& cls, std::string_view 
   const std::string cur_pfx = prefix.empty() ? cls.name : (std::string(prefix) + "::" + cls.name);
   for (const lang::ClassDecl& nested : cls.nested_classes) {
     const std::string qname = cur_pfx + "::" + nested.name;
-    class_decls_.push_back(CollectedClass{
-        .decl = &nested, .owner_inst = owner_inst, .pkg_name = pkg_name, .qualified_name = qname});
+    class_decls_.push_back(CollectedClass{.decl = &nested,
+                                          .owner_inst = owner_inst,
+                                          .pkg_name = pkg_name,
+                                          .qualified_name = qname,
+                                          .enclosing_decl = &cls});
     if (!pkg_name.empty()) {
       class_decl_pkg_.emplace(&nested, pkg_name);
     }
@@ -43,31 +46,6 @@ void Lowerer::CollectClassesFromInstance(const lang::ElaboratedInstance& inst) {
   for (const lang::ElaboratedInstance& child : inst.children) {
     CollectClassesFromInstance(child);
   }
-}
-
-std::optional<ClassId> Lowerer::LookupClassByName(std::string_view name,
-                                                  std::optional<size_t> sidx) const {
-  const std::string key(name);
-  if (sidx.has_value() && *sidx < scopes_.size()) {
-    if (const auto lit = scopes_[*sidx].local_classes.find(key);
-        lit != scopes_[*sidx].local_classes.end()) {
-      return lit->second;
-    }
-  }
-  if (current_class_.IsValid() && current_class_.Index() < class_owner_inst_by_id_.size()) {
-    if (const lang::ElaboratedInstance* owner = class_owner_inst_by_id_[current_class_.Index()];
-        owner != nullptr) {
-      if (const auto oit = inst_local_classes_.find(owner); oit != inst_local_classes_.end()) {
-        if (const auto lit = oit->second.find(key); lit != oit->second.end()) {
-          return lit->second;
-        }
-      }
-    }
-  }
-  if (const auto cit = design_.class_by_name.find(key); cit != design_.class_by_name.end()) {
-    return cit->second;
-  }
-  return std::nullopt;
 }
 
 void Lowerer::RegisterAllClassDefinitions() {
@@ -93,16 +71,28 @@ void Lowerer::RegisterAllClassDefinitions() {
   }
 
   // 1. Allocate dense ClassId for every base class and parameterized specialization.
-  //    Pass 1 registers canonical names and non-nested names first so nested bare aliases
-  //    (Pass 2) can never drop or shadow a later top-level class with the same bare name.
-  //    IEEE 1800-2023 §6.22 / Annex A.1.6: classes declared inside a module/interface instance
-  //    get distinct per-instance identities (`<full_path>::<name>`).
+  //    Pre-count non-instance local names so classes colliding across packages get qualified
+  //    canonical names (`pkg::Name` / `$unit::Name`) without overwriting each other, while
+  //    unique classes retain bare canonical names for 100% backward compatibility.
+  std::unordered_map<std::string, uint32_t> non_inst_name_counts;
+  for (const CollectedClass& cc : class_decls_) {
+    if (cc.owner_inst == nullptr && cc.decl != nullptr) {
+      const std::string& local_name = cc.qualified_name.empty() ? cc.decl->name : cc.qualified_name;
+      ++non_inst_name_counts[local_name];
+    }
+  }
   std::vector<std::pair<const CollectedClass*, ClassId>> nested_aliases;
+  std::vector<std::pair<ClassId, const CollectedClass*>> registered_cc;
   for (const CollectedClass& cc : class_decls_) {
     const lang::ClassDecl* cls = cc.decl;
     const std::string& local_name = cc.qualified_name.empty() ? cls->name : cc.qualified_name;
+    const bool collides = (cc.owner_inst == nullptr) && (non_inst_name_counts[local_name] > 1u);
     const std::string canonical =
-        (cc.owner_inst != nullptr) ? (cc.owner_inst->full_path + "::" + local_name) : local_name;
+        (cc.owner_inst != nullptr)
+            ? (cc.owner_inst->full_path + "::" + local_name)
+            : (collides ? (!cc.pkg_name.empty() ? (cc.pkg_name + "::" + local_name)
+                                                : ("$unit::" + local_name))
+                        : local_name);
     if (design_.class_by_name.contains(canonical)) {
       continue;
     }
@@ -121,7 +111,15 @@ void Lowerer::RegisterAllClassDefinitions() {
     design_.class_by_name.emplace(canonical, cid);
     if (cc.owner_inst != nullptr) {
       inst_local_classes_[cc.owner_inst].emplace(local_name, cid);
-      design_.class_by_name.try_emplace(local_name, cid);
+      if (!non_inst_name_counts.contains(local_name)) {
+        design_.class_by_name.try_emplace(local_name, cid);
+      }
+    } else if (!cc.pkg_name.empty()) {
+      pkg_classes_[cc.pkg_name].emplace(local_name, cid);
+      design_.class_by_name.emplace(cc.pkg_name + "::" + local_name, cid);
+    } else {
+      unit_classes_by_name_.emplace(local_name, cid);
+      design_.class_by_name.emplace("$unit::" + local_name, cid);
     }
     if (!cc.qualified_name.empty()) {
       nested_aliases.emplace_back(&cc, cid);
@@ -129,14 +127,43 @@ void Lowerer::RegisterAllClassDefinitions() {
     class_ast_by_id_.push_back(cls);
     class_pkg_by_id_.push_back(cc.pkg_name);
     class_owner_inst_by_id_.push_back(cc.owner_inst);
+    enclosing_class_by_id_.push_back(ClassId::Invalid());
     class_param_envs_.emplace_back();
+    registered_cc.emplace_back(cid, &cc);
     BindDefaultClassParams(cid, *cls);
+  }
+  for (const auto& [cid, cc] : registered_cc) {
+    if (cc->enclosing_decl == nullptr) {
+      continue;
+    }
+    for (const auto& [cand_id, cand_cc] : registered_cc) {
+      if (cand_cc->decl == cc->enclosing_decl && cand_cc->owner_inst == cc->owner_inst &&
+          cand_cc->pkg_name == cc->pkg_name) {
+        enclosing_class_by_id_[cid.Index()] = cand_id;
+        break;
+      }
+    }
+  }
+  std::unordered_map<std::string, uint32_t> nested_bare_counts;
+  for (const auto& [cc, cid] : nested_aliases) {
+    (void)cid;
+    if (cc->owner_inst == nullptr) {
+      ++nested_bare_counts[cc->decl->name];
+    }
   }
   for (const auto& [cc, cid] : nested_aliases) {
     if (cc->owner_inst != nullptr) {
       inst_local_classes_[cc->owner_inst].try_emplace(cc->decl->name, cid);
+    } else if (!cc->pkg_name.empty()) {
+      pkg_classes_[cc->pkg_name].try_emplace(cc->decl->name, cid);
+    } else {
+      unit_classes_by_name_.try_emplace(cc->decl->name, cid);
     }
-    design_.class_by_name.try_emplace(cc->decl->name, cid);
+    const bool bare_ambiguous =
+        non_inst_name_counts.contains(cc->decl->name) || nested_bare_counts[cc->decl->name] > 1u;
+    if (!bare_ambiguous) {
+      design_.class_by_name.try_emplace(cc->decl->name, cid);
+    }
   }
 
   // 1b. Instantiate all parameterized class specializations (`Box #(int, 8)`), sorted by
@@ -566,28 +593,7 @@ void Lowerer::RegisterAllClassDefinitions() {
   }
 }
 
-std::optional<uint32_t> Lowerer::RegisterEnumType(const lang::ResolvedType& rt) {
-  if (rt.enum_members.empty()) {
-    return std::nullopt;
-  }
-  std::string key = rt.type_name + "|";
-  for (const auto& [mname, mval] : rt.enum_members) {
-    key += mname + "=" + mval.FormatCompactSv() + ";";
-  }
-  if (const auto it = enum_by_key_.find(key); it != enum_by_key_.end()) {
-    return it->second;
-  }
-  const auto eid = static_cast<uint32_t>(design_.enums.size());
-  design_.enums.push_back(ir::SimEnumDef{
-      .id = eid,
-      .name = rt.type_name,
-      .width = rt.width,
-      .is_signed = rt.is_signed,
-      .members = rt.enum_members,
-  });
-  enum_by_key_.emplace(std::move(key), eid);
-  return eid;
-}
+// `RegisterEnumType` and `ClassifyHvlKind` are implemented in `lower_class_lookup.cpp`.
 
 uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
                                const lang::ResolvedType& rt, Logic4 init,
@@ -666,39 +672,6 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   return slot;
 }
 
-ir::HvlKind Lowerer::ClassifyHvlKind(const lang::ResolvedType& rt,
-                                     const std::vector<lang::ResolvedUnpackedDim>& udims,
-                                     std::optional<size_t> sidx) const {
-  if (!udims.empty()) {
-    if (udims[0].kind == lang::RangeDim::Kind::kQueue)
-      return ir::HvlKind::kQueue;
-    if (udims[0].kind == lang::RangeDim::Kind::kDynamic)
-      return ir::HvlKind::kDynArray;
-    if (udims[0].kind == lang::RangeDim::Kind::kAssociative)
-      return ir::HvlKind::kAssocArray;
-  }
-  if (rt.kind == lang::BaseTypeKind::kEvent)
-    return ir::HvlKind::kEvent;
-  if (rt.kind == lang::BaseTypeKind::kString)
-    return ir::HvlKind::kString;
-  if (rt.kind == lang::BaseTypeKind::kVirtualInterface)
-    return ir::HvlKind::kVirtualInterface;
-  if (rt.kind == lang::BaseTypeKind::kNamed) {
-    if (rt.type_name == "semaphore" || rt.type_name == "std::semaphore")
-      return ir::HvlKind::kSemaphore;
-    if (rt.type_name == "mailbox" || rt.type_name == "std::mailbox" ||
-        rt.type_name.starts_with("mailbox#(") || rt.type_name.starts_with("std::mailbox#("))
-      return ir::HvlKind::kMailbox;
-    if (rt.type_name == "process" || rt.type_name == "std::process")
-      return ir::HvlKind::kProcess;
-    if (LookupClassByName(rt.type_name, sidx).has_value())
-      return ir::HvlKind::kClassObject;
-    if (design_.covergroup_by_name.contains(rt.type_name))
-      return ir::HvlKind::kCovergroup;
-  }
-  return ir::HvlKind::kNone;
-}
-
 Status Lowerer::EmitClassStaticInitProcess() {
   ir::BlockIrStmt init_blk;
   LocalFrameBuilder fb;
@@ -735,6 +708,11 @@ Status Lowerer::EmitClassStaticInitProcess() {
       rhs_res = LowerCollectionLiteral(*vd->init, lhs, sidx, &fb, pname, vd->loc);
     } else {
       rhs_res = LowerExpr(*vd->init, sidx, &fb, nullptr, pname);
+      if (rhs_res.has_value() && lhs.hvl_kind == ir::HvlKind::kQueue && *rhs_res != nullptr) {
+        if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&(*rhs_res)->node); clit != nullptr) {
+          clit->kind = ir::HvlKind::kQueue;
+        }
+      }
     }
     if (!rhs_res.has_value()) {
       if (!Recovering()) {

@@ -508,8 +508,9 @@ Logic4 Kernel::Impl::EvalQueueConcatToHandle(const ir::SimDesign& design, const 
   return Logic4::FromU64(64u, qh, false);
 }
 
-Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_hk,
-                                            const Logic4& rhs, uint32_t capacity) {
+Logic4 Kernel::Impl::CloneContainerIfNeeded(
+    ir::HvlKind dst_hk, ir::HvlKind src_hk, const Logic4& rhs, uint32_t capacity,
+    std::optional<std::pair<int64_t, bool>> dst_fixed_bounds) {
   if (dst_hk != ir::HvlKind::kAssocArray && dst_hk != ir::HvlKind::kQueue &&
       dst_hk != ir::HvlKind::kDynArray) {
     return rhs;
@@ -571,8 +572,10 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_
   } else if (dst_hk == ir::HvlKind::kDynArray) {
     if (eff_src == ir::HvlKind::kQueue) {
       if (const auto* src = hvl_heap.GetQueue(src_h); src != nullptr) {
+        const int64_t dst_lo = dst_fixed_bounds ? dst_fixed_bounds->first : 0;
+        const bool dst_desc = dst_fixed_bounds ? dst_fixed_bounds->second : false;
         const uint32_t dst_h = hvl_heap.AllocDynArray(
-            src->elem_width, src->elem_signed, src->elem_string, 0u, false, 0, false,
+            src->elem_width, src->elem_signed, src->elem_string, 0u, false, dst_lo, dst_desc,
             src->elem_is_handle, src->elem_handle_offsets, src->elem_max_bound);
         const auto* src2 = hvl_heap.GetQueue(src_h);
         auto* dst = hvl_heap.GetDynArray(dst_h);
@@ -582,10 +585,11 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(ir::HvlKind dst_hk, ir::HvlKind src_
         return Logic4::FromU64(64u, dst_h, false);
       }
     } else if (const auto* src = hvl_heap.GetDynArray(src_h); src != nullptr) {
-      const uint32_t dst_h =
-          hvl_heap.AllocDynArray(src->elem_width, src->elem_signed, src->elem_string, 0u, false,
-                                 src->index_lo, src->index_descending, src->elem_is_handle,
-                                 src->elem_handle_offsets, src->elem_max_bound);
+      const int64_t dst_lo = dst_fixed_bounds ? dst_fixed_bounds->first : src->index_lo;
+      const bool dst_desc = dst_fixed_bounds ? dst_fixed_bounds->second : src->index_descending;
+      const uint32_t dst_h = hvl_heap.AllocDynArray(
+          src->elem_width, src->elem_signed, src->elem_string, 0u, false, dst_lo, dst_desc,
+          src->elem_is_handle, src->elem_handle_offsets, src->elem_max_bound);
       const auto* src2 = hvl_heap.GetDynArray(src_h);
       auto* dst = hvl_heap.GetDynArray(dst_h);
       if (src2 != nullptr && dst != nullptr) {

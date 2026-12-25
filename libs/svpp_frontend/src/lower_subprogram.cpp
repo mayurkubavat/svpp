@@ -21,11 +21,17 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
     std::string pkg_name;
   };
   std::unordered_map<std::string, OutOfBlockDef> extern_defs;
+  std::unordered_map<std::string, std::unordered_map<std::string, OutOfBlockDef>> pkg_extern_defs;
   auto index_out_of_block = [&](const lang::SubprogramDecl* sub, std::optional<size_t> sidx,
                                 const std::string& pname) {
     if (sub != nullptr && sub->name.find("::") != std::string::npos) {
-      extern_defs.insert_or_assign(
-          sub->name, OutOfBlockDef{.decl = sub, .scope_idx = sidx, .pkg_name = pname});
+      OutOfBlockDef def{.decl = sub, .scope_idx = sidx, .pkg_name = pname};
+      if (!pname.empty()) {
+        pkg_extern_defs[pname].insert_or_assign(sub->name, def);
+      } else if (!sidx.has_value()) {
+        pkg_extern_defs["$unit"].insert_or_assign(sub->name, def);
+      }
+      extern_defs.try_emplace(sub->name, std::move(def));
     }
   };
   for (const auto& [uname, usub] : elab_.unit_subprograms) {
@@ -98,14 +104,26 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
         if (matched_oob != nullptr) {
           impl_decl = matched_oob;
         } else {
-          const auto oit = extern_defs.find(oob_key);
-          if (oit == extern_defs.end()) {
+          const OutOfBlockDef* matched_pkg_oob = nullptr;
+          const std::string pkg_key = impl_pkg.empty() ? std::string("$unit") : impl_pkg;
+          if (const auto pit = pkg_extern_defs.find(pkg_key); pit != pkg_extern_defs.end()) {
+            if (const auto oit = pit->second.find(oob_key); oit != pit->second.end()) {
+              matched_pkg_oob = &oit->second;
+            }
+          }
+          if (matched_pkg_oob == nullptr) {
+            if (const auto oit = extern_defs.find(oob_key);
+                oit != extern_defs.end() && oit->second.pkg_name == impl_pkg) {
+              matched_pkg_oob = &oit->second;
+            }
+          }
+          if (matched_pkg_oob == nullptr) {
             continue;
           }
-          impl_decl = oit->second.decl;
-          impl_scope = oit->second.scope_idx;
-          if (!oit->second.pkg_name.empty()) {
-            impl_pkg = oit->second.pkg_name;
+          impl_decl = matched_pkg_oob->decl;
+          impl_scope = matched_pkg_oob->scope_idx;
+          if (!matched_pkg_oob->pkg_name.empty()) {
+            impl_pkg = matched_pkg_oob->pkg_name;
           }
         }
       }
@@ -672,6 +690,13 @@ Status Lowerer::LowerAllSubprogramBodies() {
                 LowerCollectionLiteral(*lv.init, init_lhs, ps.scope_idx, &fb, eff_pkg, lv.loc);
           } else {
             init_res = LowerExpr(*lv.init, ps.scope_idx, &fb, &lrt, eff_pkg);
+            if (init_res.has_value() && init_lhs.hvl_kind == ir::HvlKind::kQueue &&
+                *init_res != nullptr) {
+              if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&(*init_res)->node);
+                  clit != nullptr) {
+                clit->kind = ir::HvlKind::kQueue;
+              }
+            }
           }
           if (!init_res.has_value()) {
             if (!Recovering()) {

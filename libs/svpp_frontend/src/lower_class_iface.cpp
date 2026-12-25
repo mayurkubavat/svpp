@@ -377,7 +377,7 @@ Status Lowerer::ValidateClassHierarchy() {
     }
 
     // Skip unspecialized parameterized class templates for subclass completeness checks.
-    if (!cast->params.empty() && cdef.name == cast->name) {
+    if (IsUnspecializedTemplate(cdef.id)) {
       continue;
     }
 

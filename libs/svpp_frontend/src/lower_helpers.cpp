@@ -126,7 +126,8 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBareClassMethodIdent(
   if (!current_class_.IsValid() || current_class_.Index() >= design_.classes.size()) {
     return std::nullopt;
   }
-  const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+  const ir::SimClassDef* acc_cdef = &design_.classes[current_class_.Index()];
+  const ir::SimClassDef& cdef = *acc_cdef;
   const std::string key(name);
   bool is_static = false;
   std::optional<uint32_t> sub_id;
@@ -135,6 +136,11 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBareClassMethodIdent(
     sub_id = smit->second;
   } else if (const auto vit = cdef.vtable.find(key); vit != cdef.vtable.end()) {
     sub_id = vit->second;
+  } else if (const auto enc_sm = LookupEnclosingStaticMethod(current_class_, key);
+             enc_sm.has_value()) {
+    is_static = true;
+    sub_id = enc_sm->second;
+    acc_cdef = &design_.classes[enc_sm->first.Index()];
   }
   if (!sub_id.has_value() || *sub_id >= design_.subprograms.size()) {
     return std::nullopt;
@@ -181,7 +187,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBareClassMethodIdent(
       return std::nullopt;
     }
   }
-  if (auto acc = CheckMethodAccess(cdef, key, loc); !acc.has_value()) {
+  if (auto acc = CheckMethodAccess(*acc_cdef, key, loc); !acc.has_value()) {
     return Result<ir::IrExprPtr>(std::unexpected(std::move(acc).error()));
   }
   if (is_static) {
@@ -221,13 +227,16 @@ std::optional<uint32_t> Lowerer::TryResolveLocalImportSubprogram(
   (void)ForEachLocalImportPkg(
       name,
       [&](const std::string& p) {
-        if (const auto pit = pkg_subprograms_.find(p); pit != pkg_subprograms_.end()) {
-          if (const auto fit = pit->second.find(key); fit != pit->second.end()) {
-            found = fit->second;
-            return true;
+        std::unordered_set<std::string> visited;
+        return VisitPackageGraph(elab_, p, key, visited, 0u, false, [&](const std::string& pkg) {
+          if (const auto pit = pkg_subprograms_.find(pkg); pit != pkg_subprograms_.end()) {
+            if (const auto fit = pit->second.find(key); fit != pit->second.end()) {
+              found = fit->second;
+              return true;
+            }
           }
-        }
-        return false;
+          return false;
+        });
       },
       fb);
   return found;
@@ -272,49 +281,39 @@ std::optional<uint32_t> Lowerer::ResolveSubprogram(const std::string& pkg_scope,
                                                    const std::string& name,
                                                    std::optional<size_t> sidx,
                                                    const std::string& pkg_ctx) const {
-  if (!pkg_scope.empty()) {
-    if (const auto pit = pkg_subprograms_.find(pkg_scope); pit != pkg_subprograms_.end()) {
-      if (const auto fit = pit->second.find(name); fit != pit->second.end()) {
-        return fit->second;
-      }
+  auto search_pkg_sub = [&](const std::string& start_pkg,
+                            bool allow_unexported) -> std::optional<uint32_t> {
+    if (start_pkg.empty()) {
+      return std::nullopt;
     }
-    return std::nullopt;
+    std::optional<uint32_t> found;
+    std::unordered_set<std::string> visited;
+    (void)VisitPackageGraph(
+        elab_, start_pkg, name, visited, 0u, allow_unexported, [&](const std::string& p) {
+          if (const auto pit = pkg_subprograms_.find(p); pit != pkg_subprograms_.end()) {
+            if (const auto fit = pit->second.find(name); fit != pit->second.end()) {
+              found = fit->second;
+              return true;
+            }
+          }
+          return false;
+        });
+    return found;
+  };
+  if (!pkg_scope.empty()) {
+    return search_pkg_sub(pkg_scope, false);
   }
   std::optional<uint32_t> local_imp_sub;
   if (ForEachLocalImportPkg(name, [&](const std::string& pname) {
-        if (const auto pit = pkg_subprograms_.find(pname); pit != pkg_subprograms_.end()) {
-          if (const auto fit = pit->second.find(name); fit != pit->second.end()) {
-            local_imp_sub = fit->second;
-            return true;
-          }
-        }
-        return false;
+        local_imp_sub = search_pkg_sub(pname, false);
+        return local_imp_sub.has_value();
       })) {
     return local_imp_sub;
   }
   const std::string& active_pkg = !pkg_ctx.empty() ? pkg_ctx : current_pkg_ctx_;
   if (!active_pkg.empty()) {
-    if (const auto pit = pkg_subprograms_.find(active_pkg); pit != pkg_subprograms_.end()) {
-      if (const auto fit = pit->second.find(name); fit != pit->second.end()) {
-        return fit->second;
-      }
-    }
-    // IEEE 1800-2023 §26.3: Package-level `import other_pkg::*;` / `import other_pkg::fn;`
-    // makes imported functions/tasks visible unqualified in package functions and classes.
-    if (const auto pdit = elab_.packages.find(active_pkg);
-        pdit != elab_.packages.end() && pdit->second != nullptr) {
-      for (const lang::ModuleItem& item : pdit->second->items) {
-        const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-        if (imp == nullptr || (imp->symbol_name != "*" && imp->symbol_name != name)) {
-          continue;
-        }
-        if (const auto ipit = pkg_subprograms_.find(imp->package_name);
-            ipit != pkg_subprograms_.end()) {
-          if (const auto fit = ipit->second.find(name); fit != ipit->second.end()) {
-            return fit->second;
-          }
-        }
-      }
+    if (const auto found = search_pkg_sub(active_pkg, true); found.has_value()) {
+      return found;
     }
   }
   if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size() &&
@@ -323,10 +322,8 @@ std::optional<uint32_t> Lowerer::ResolveSubprogram(const std::string& pkg_scope,
       if (imp.symbol_name != "*" && imp.symbol_name != name) {
         continue;
       }
-      if (const auto pit = pkg_subprograms_.find(imp.package_name); pit != pkg_subprograms_.end()) {
-        if (const auto fit = pit->second.find(name); fit != pit->second.end()) {
-          return fit->second;
-        }
+      if (const auto found = search_pkg_sub(imp.package_name, false); found.has_value()) {
+        return found;
       }
     }
   }
@@ -341,17 +338,22 @@ std::optional<uint32_t> Lowerer::ResolveSubprogram(const std::string& pkg_scope,
         if (imp == nullptr || (imp->symbol_name != "*" && imp->symbol_name != name)) {
           continue;
         }
-        if (const auto pit = pkg_subprograms_.find(imp->package_name);
-            pit != pkg_subprograms_.end()) {
-          if (const auto fit = pit->second.find(name); fit != pit->second.end()) {
-            return fit->second;
-          }
+        if (const auto found = search_pkg_sub(imp->package_name, false); found.has_value()) {
+          return found;
         }
       }
     }
   }
   if (const auto uit = unit_subprograms_.find(name); uit != unit_subprograms_.end()) {
     return uit->second;
+  }
+  for (const lang::ImportDecl& imp : elab_.unit_imports) {
+    if (imp.symbol_name != "*" && imp.symbol_name != name) {
+      continue;
+    }
+    if (const auto found = search_pkg_sub(imp.package_name, false); found.has_value()) {
+      return found;
+    }
   }
   // IEEE 1800-2023 §23.8 / Verilog-AMS §6.8: Upward lexical/instance name referencing.
   if (sidx.has_value() && *sidx < scopes_.size()) {

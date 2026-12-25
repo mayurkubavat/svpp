@@ -39,13 +39,17 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             return;
           }
           if (!target.slice.has_value()) {
-            const ir::HvlKind shk = (target.signal.Index() < design.signals.size())
-                                        ? design.signals[target.signal.Index()].hvl_kind
-                                        : ir::HvlKind::kNone;
+            const bool valid_sig = target.signal.Index() < design.signals.size();
+            const ir::HvlKind shk =
+                valid_sig ? design.signals[target.signal.Index()].hvl_kind : ir::HvlKind::kNone;
+            const auto s_bounds = valid_sig
+                                      ? FixedArrayBoundsOf(design.signals[target.signal.Index()])
+                                      : std::nullopt;
             const Logic4 val_to_write = CloneContainerIfNeeded(
                 shk, rhs_hvl_kind, rhs,
                 shk == ir::HvlKind::kQueue ? design.signals[target.signal.Index()].queue_capacity
-                                           : 0u);
+                                           : 0u,
+                s_bounds);
             if (target.clocking_skew > 0) {
               ScheduleClockingSkewWrite(design, state, target.signal, val_to_write,
                                         target.clocking_skew, now, driver);
@@ -172,7 +176,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
           if (active_ref_bindings_ != nullptr && target.slot < active_ref_bindings_->size() &&
               (*active_ref_bindings_)[target.slot].has_value()) {
             WriteRefBinding(design, state, *(*active_ref_bindings_)[target.slot], target.slice, rhs,
-                            rhs_str, locals, now, driver);
+                            rhs_str, locals, now, driver, rhs_hvl_kind);
             return;
           }
           if (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString) {
@@ -184,11 +188,15 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 target.slot < current_local_metas_->size()) {
               lhk = (*current_local_metas_)[target.slot].hvl_kind;
             }
-            const auto capacity = current_local_metas_ && target.slot < current_local_metas_->size()
-                                      ? (*current_local_metas_)[target.slot].queue_capacity
-                                      : 0u;
-            WriteLocalLval(target, CloneContainerIfNeeded(lhk, rhs_hvl_kind, rhs, capacity), locals,
-                           design, state, now, 0);
+            const bool has_meta =
+                current_local_metas_ != nullptr && target.slot < current_local_metas_->size();
+            const auto capacity =
+                has_meta ? (*current_local_metas_)[target.slot].queue_capacity : 0u;
+            const auto l_bounds =
+                has_meta ? FixedArrayBoundsOf((*current_local_metas_)[target.slot]) : std::nullopt;
+            WriteLocalLval(target,
+                           CloneContainerIfNeeded(lhk, rhs_hvl_kind, rhs, capacity, l_bounds),
+                           locals, design, state, now, 0);
           }
         } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
           const Logic4 sized = rhs.Resize(lv.width, false);
@@ -456,11 +464,17 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                     const Logic4 updated =
                         ApplySliceWrite(*cur, rhs, r.lsb, r.width, r.clip_lo, r.clip_hi);
                     CommitSignalWrite(design, state, sid, updated, driver);
-                  } else if (target.clocking_skew > 0) {
-                    ScheduleClockingSkewWrite(design, state, sid, rhs, target.clocking_skew, now,
-                                              driver);
                   } else {
-                    CommitSignalWrite(design, state, sid, rhs, driver);
+                    const ir::SimSignal& ssig = design.signals[sid.Index()];
+                    const Logic4 val_to_write =
+                        CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs,
+                                               ssig.queue_capacity, FixedArrayBoundsOf(ssig));
+                    if (target.clocking_skew > 0) {
+                      ScheduleClockingSkewWrite(design, state, sid, val_to_write,
+                                                target.clocking_skew, now, driver);
+                    } else {
+                      CommitSignalWrite(design, state, sid, val_to_write, driver);
+                    }
                   }
                   break;
                 }
@@ -471,7 +485,9 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             if (const auto fit = cdef.field_index.find(target.field_name);
                 fit != cdef.field_index.end()) {
               const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
-              const ir::HvlKind fhk = fm.hvl_kind;
+              const ir::HvlKind fhk = (fm.hvl_kind == ir::HvlKind::kNone && fm.is_array)
+                                          ? ir::HvlKind::kDynArray
+                                          : fm.hvl_kind;
               if (target.slice.has_value()) {
                 const ResolvedBitSlice r =
                     ResolveBitSliceChain(*target.slice, fm.width, [&](const ir::IrExpr& e) {
@@ -500,7 +516,8 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                         : (fhk == ir::HvlKind::kNone
                                ? (fm.four_state ? rhs.Resize(fm.width, fm.is_signed)
                                                 : rhs.Resize(fm.width, fm.is_signed).ToTwoState())
-                               : CloneContainerIfNeeded(fhk, rhs_hvl_kind, rhs, fm.queue_capacity));
+                               : CloneContainerIfNeeded(fhk, rhs_hvl_kind, rhs, fm.queue_capacity,
+                                                        FixedArrayBoundsOf(fm)));
                 // Re-fetch obj after CloneContainerIfNeeded (safe: only touches container arenas).
                 if (auto* obj2 = hvl_heap.GetObject(ObjectId(raw_h)); obj2 != nullptr) {
                   obj2->fields[fit->second] = rhs_str.has_value()
@@ -518,11 +535,11 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 }
                 string_signals[ssid.Index()] = std::string(*rhs_str);
               } else {
-                const ir::HvlKind shk = design.signals[ssid.Index()].hvl_kind;
+                const ir::SimSignal& ssig = design.signals[ssid.Index()];
                 CommitSignalWrite(
                     design, state, ssid,
-                    CloneContainerIfNeeded(shk, rhs_hvl_kind, rhs,
-                                           design.signals[ssid.Index()].queue_capacity),
+                    CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs, ssig.queue_capacity,
+                                           FixedArrayBoundsOf(ssig)),
                     driver);
               }
             }
@@ -542,7 +559,8 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
 void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuffer& state,
                                      const ir::IrLvalue& lv, const Logic4& rhs,
                                      const std::vector<Logic4>& locals, uint64_t now,
-                                     ProcessId driver, uint64_t delay_ticks) {
+                                     ProcessId driver, uint64_t delay_ticks,
+                                     ir::HvlKind rhs_hvl_kind) {
   const bool is_reactive_driver =
       driver.IsValid() && driver.Index() < procs.size() && procs[driver.Index()].is_reactive;
   auto* sig_q_ptr = is_reactive_driver ? &re_nba_signal_queue : &nba_signal_queue;
@@ -578,7 +596,11 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
           Logic4 write_val = rhs;
-          if (target.slice.has_value()) {
+          if (!target.slice.has_value() && target.signal.Index() < design.signals.size()) {
+            const ir::SimSignal& ssig = design.signals[target.signal.Index()];
+            write_val = CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs,
+                                               ssig.queue_capacity, FixedArrayBoundsOf(ssig));
+          } else if (target.slice.has_value()) {
             const uint32_t sig_w = design.signals[target.signal.Index()].width;
             const ResolvedBitSlice r =
                 ResolveBitSliceChain(*target.slice, sig_w, [&](const ir::IrExpr& e) {
@@ -630,15 +652,21 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
               const ir::SimScope& sc = design.scopes[raw_h - 1u];
               for (SignalId sid : sc.signals) {
                 if (design.signals[sid.Index()].name == target.field_name) {
+                  const ir::SimSignal& ssig = design.signals[sid.Index()];
+                  const Logic4 base_val =
+                      target.slice.has_value()
+                          ? rhs
+                          : CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs,
+                                                   ssig.queue_capacity, FixedArrayBoundsOf(ssig));
                   if (target.clocking_skew > 0 && mut_state_for_calls_ != nullptr) {
-                    ScheduleClockingSkewWrite(design, *mut_state_for_calls_, sid, rhs,
+                    ScheduleClockingSkewWrite(design, *mut_state_for_calls_, sid, base_val,
                                               target.clocking_skew, now, driver);
                   } else {
                     std::optional<int64_t> slice_lsb;
                     uint32_t slice_w = 0;
-                    Logic4 write_val = rhs;
+                    Logic4 write_val = base_val;
                     if (target.slice.has_value()) {
-                      const uint32_t sig_w = design.signals[sid.Index()].width;
+                      const uint32_t sig_w = ssig.width;
                       const ResolvedBitSlice r =
                           ResolveBitSliceChain(*target.slice, sig_w, [&](const ir::IrExpr& e) {
                             return EvalExpr(design, state, e, locals, now, 0).logic;

@@ -674,9 +674,17 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
   }
   CompileResult comp =
       detail::CompileVirtualFilesWithDiagnostics(virtual_files, snap.effective_compile_opts);
+  if (options.diagnostics_out != nullptr) {
+    *options.diagnostics_out = comp.diagnostics;
+  }
+  if (options.sources_out != nullptr) {
+    *options.sources_out = comp.sources;
+  }
   if (!comp.design.has_value() || comp.diagnostics.HasErrors()) {
     return std::unexpected(comp.diagnostics.FirstError());
   }
+  snap.diagnostics = std::move(comp.diagnostics);
+  snap.sources = std::move(comp.sources);
   snap.cache_stats.sema_cache_hits = static_cast<uint32_t>(comp.sema_partition_cache_hits);
   snap.cache_stats.sema_cache_misses = static_cast<uint32_t>(comp.sema_partition_cache_misses);
   snap.design = std::move(*comp.design);

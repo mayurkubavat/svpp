@@ -141,8 +141,9 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                       EvalExpr(design, state, *node.intra_delay, procs[pid.Index()].locals, now, 0);
                   nba_delay_ticks = ScaleDelayToTicks(design, dv, false);
                 }
+                const ir::HvlKind rhs_hk = InferReceiverHvlKind(design, *node.rhs);
                 ScheduleNbaLvalue(design, state, node.lhs, rhs.logic, procs[pid.Index()].locals,
-                                  now, pid, nba_delay_ticks);
+                                  now, pid, nba_delay_ticks, rhs_hk);
               } else {
                 const ir::HvlKind rhs_hk = InferReceiverHvlKind(design, *node.rhs);
                 CommitBlockingLvalue(
@@ -410,7 +411,8 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                               sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
                     callee_locals[slot] = CloneContainerIfNeeded(
                         sub.locals[slot].hvl_kind, InferReceiverHvlKind(design, *node.args[i]),
-                        av.logic, sub.locals[slot].queue_capacity);
+                        av.logic, sub.locals[slot].queue_capacity,
+                        detail::FixedArrayBoundsOf(sub.locals[slot]));
                   } else {
                     callee_locals[slot] = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
                   }

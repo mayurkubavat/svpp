@@ -621,4 +621,167 @@ void Lowerer::PopulateClassArrayParamFromAggregate(ClassParamEnv& penv, const st
   }
 }
 
+std::optional<ClassConstArrayParam> Lowerer::LookupConstArrayParamForExpr(
+    const lang::Expr& rhs, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+    const std::string& pkg_ctx) const {
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&rhs.node);
+      mem != nullptr && mem->base != nullptr) {
+    if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
+      ClassId walk = cdef->id;
+      for (uint32_t d = 0u; d < 32u && walk.IsValid(); ++d) {
+        if (walk.Index() < class_param_envs_.size()) {
+          const auto& aparams = class_param_envs_[walk.Index()].array_params;
+          if (const auto it = aparams.find(mem->member); it != aparams.end()) {
+            return it->second;
+          }
+        }
+        if (walk.Index() >= design_.classes.size()) {
+          break;
+        }
+        const ir::SimClassDef& cls = design_.classes[walk.Index()];
+        if (cls.field_index.contains(mem->member) || cls.static_fields.contains(mem->member)) {
+          return std::nullopt;
+        }
+        walk = cls.base_class;
+      }
+    }
+    return std::nullopt;
+  }
+  const auto* rid = std::get_if<lang::IdentExpr>(&rhs.node);
+  if (rid == nullptr) {
+    return std::nullopt;
+  }
+  if (const auto* ca = LookupClassConstArrayParam(*rid, sidx, fb); ca != nullptr) {
+    return *ca;
+  }
+  auto from_agg = [&](const lang::AggregateConstValue& agg,
+                      const lang::ResolvedType* ert) -> std::optional<ClassConstArrayParam> {
+    const auto* av = agg.AsArray();
+    if (av == nullptr) {
+      return std::nullopt;
+    }
+    ClassConstArrayParam out;
+    out.left = av->left_bound;
+    out.right = av->EffectiveRightBound();
+    if (ert != nullptr) {
+      out.is_four_state = ert->four_state;
+      out.elem_type = *ert;
+    }
+    out.elems.reserve(av->elements.size());
+    for (const auto& el : av->elements) {
+      if (auto cv = lang::ToConstValue(el); cv.has_value()) {
+        out.elems.push_back(std::move(*cv));
+      }
+    }
+    return out;
+  };
+  std::optional<ClassConstArrayParam> found;
+  auto probe_pkg = [&](const std::string& p) -> bool {
+    if (p == "$unit" && elab_.unit_scope != nullptr) {
+      if (const auto it = elab_.unit_scope->aggregate_params.find(rid->name);
+          it != elab_.unit_scope->aggregate_params.end() && it->second != nullptr) {
+        const auto tit = elab_.unit_scope->param_types.find(rid->name);
+        const lang::ResolvedType* ert =
+            (tit != elab_.unit_scope->param_types.end()) ? &tit->second : nullptr;
+        found = from_agg(*it->second, ert);
+        return found.has_value();
+      }
+      if (const auto it = elab_.unit_scope->array_params.find(rid->name);
+          it != elab_.unit_scope->array_params.end() && !it->second.empty()) {
+        found = ClassConstArrayParam{
+            .elems = it->second, .left = 0, .right = static_cast<int64_t>(it->second.size()) - 1};
+        return true;
+      }
+      return false;
+    }
+    if (const auto pit = elab_.package_aggregate_params.find(p);
+        pit != elab_.package_aggregate_params.end()) {
+      if (const auto it = pit->second.find(rid->name);
+          it != pit->second.end() && it->second != nullptr) {
+        const lang::ResolvedType* ert = nullptr;
+        if (const auto ptit = elab_.package_param_types.find(p);
+            ptit != elab_.package_param_types.end()) {
+          if (const auto tit = ptit->second.find(rid->name); tit != ptit->second.end()) {
+            ert = &tit->second;
+          }
+        }
+        found = from_agg(*it->second, ert);
+        return found.has_value();
+      }
+    }
+    if (const auto pdit = elab_.packages.find(p);
+        pdit != elab_.packages.end() && pdit->second != nullptr) {
+      for (const lang::ModuleItem& item : pdit->second->items) {
+        const auto* pd = std::get_if<lang::ParamDecl>(&item.node);
+        if (pd == nullptr || pd->is_type_param || pd->name != rid->name ||
+            pd->default_value == nullptr) {
+          continue;
+        }
+        const ScopedActiveLocalFrame clear_fb(nullptr);
+        const ScopedPkgCtx pg(current_pkg_ctx_, p);
+        const auto* udims = EffectiveUnpackedDims(pd->type, &pd->unpacked_dims, sidx);
+        if (udims == nullptr || udims->size() != 1u) {
+          continue;
+        }
+        const lang::ResolvedType ert = ResolveDataTypeFull(pd->type, sidx);
+        if (found = EvalConstArrayLocalParam(ert, (*udims)[0], *pd->default_value,
+                                             sidx.value_or(scopes_.size()), nullptr);
+            found.has_value()) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  std::unordered_set<std::string> visited;
+  auto search_pkg = [&](const std::string& p, bool unexp) {
+    if (unexp) {
+      visited.clear();
+    }
+    return VisitPackageGraph(elab_, p, rid->name, visited, 0u, unexp, probe_pkg);
+  };
+  if (!rid->package_scope.empty() && rid->scope_chain.size() <= 1u) {
+    (void)search_pkg(rid->package_scope, false);
+    return found;
+  }
+  if (!rid->package_scope.empty() || !rid->scope_chain.empty()) {
+    return std::nullopt;
+  }
+  const std::string eff_pkg =
+      !pkg_ctx.empty()
+          ? pkg_ctx
+          : (!current_pkg_ctx_.empty()
+                 ? current_pkg_ctx_
+                 : ((current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size())
+                        ? class_pkg_by_id_[current_class_.Index()]
+                        : std::string{}));
+  if (ForEachLocalImportPkg(
+          rid->name, [&](const std::string& p) { return search_pkg(p, false); }, fb)) {
+    return found;
+  }
+  if (!eff_pkg.empty() && search_pkg(eff_pkg, true)) {
+    return found;
+  }
+  if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr &&
+      scopes_[*sidx].elab->decl != nullptr) {
+    for (const lang::ModuleItem& item : scopes_[*sidx].elab->decl->items) {
+      if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+          imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == rid->name) &&
+          search_pkg(imp->package_name, false)) {
+        return found;
+      }
+    }
+  }
+  if (probe_pkg("$unit")) {
+    return found;
+  }
+  for (const lang::ImportDecl& imp : elab_.unit_imports) {
+    if ((imp.symbol_name == "*" || imp.symbol_name == rid->name) &&
+        search_pkg(imp.package_name, false)) {
+      return found;
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace svpp::frontend::detail

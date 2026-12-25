@@ -50,8 +50,11 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
   std::string fallback_base;
   if (!segs[idx]->param_args.empty()) {
     fallback_base = segs[idx]->name;
-    first_name = ResolveClassSpecMangledName(segs[idx]->name, segs[idx]->param_args, sidx);
+    const std::string spec_base =
+        explicit_pkg.empty() ? segs[idx]->name : (explicit_pkg + "::" + segs[idx]->name);
+    first_name = ResolveClassSpecMangledName(spec_base, segs[idx]->param_args, sidx);
   } else if (explicit_pkg.empty() && current_class_.IsValid()) {
+    bool resolved_in_cls = false;
     ClassId probe = current_class_;
     for (uint32_t guard = 0; guard < 32u && probe.IsValid(); ++guard) {
       if (probe.Index() < class_param_envs_.size()) {
@@ -61,6 +64,7 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
           if (const size_t hash_pos = first_name.find('#'); hash_pos != std::string::npos) {
             fallback_base = first_name.substr(0, hash_pos);
           }
+          resolved_in_cls = true;
           break;
         }
         if (const auto tpit = penv.type_params.find(first_name); tpit != penv.type_params.end()) {
@@ -68,24 +72,25 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
           if (const size_t hash_pos = first_name.find('#'); hash_pos != std::string::npos) {
             fallback_base = first_name.substr(0, hash_pos);
           }
+          resolved_in_cls = true;
           break;
         }
       }
       probe = design_.classes[probe.Index()].base_class;
     }
-  }
-  std::optional<ClassId> found_cid = LookupClassByName(first_name, sidx);
-  if (found_cid.has_value() && !explicit_pkg.empty() && segs[idx]->param_args.empty()) {
-    const std::string_view owner_p = (found_cid->Index() < class_pkg_by_id_.size())
-                                         ? std::string_view(class_pkg_by_id_[found_cid->Index()])
-                                         : std::string_view{};
-    const bool matches = (explicit_pkg == "$unit") ? owner_p.empty() : (owner_p == explicit_pkg);
-    if (!matches) {
-      found_cid.reset();
+    if (!resolved_in_cls) {
+      if (auto enc_rt = LookupEnclosingClassType(current_class_, first_name);
+          enc_rt.has_value() && !enc_rt->type_name.empty()) {
+        first_name = enc_rt->type_name;
+        if (const size_t hash_pos = first_name.find('#'); hash_pos != std::string::npos) {
+          fallback_base = first_name.substr(0, hash_pos);
+        }
+      }
     }
   }
+  std::optional<ClassId> found_cid = LookupClassByName(first_name, sidx, explicit_pkg);
   if (!found_cid.has_value() && !fallback_base.empty()) {
-    found_cid = LookupClassByName(fallback_base, sidx);
+    found_cid = LookupClassByName(fallback_base, sidx, explicit_pkg);
   }
   if (!found_cid.has_value() && explicit_pkg.empty()) {
     // Resolve block-local and scope-local typedef aliases (e.g. `typedef D#(8) alias_t;
@@ -167,16 +172,31 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
           !matched_td->type.type_name.empty()) {
         if (!matched_td->type.class_param_args.empty()) {
           const ScopedPkgCtx pg(current_pkg_ctx_, !td_pkg.empty() ? td_pkg : current_pkg_ctx_);
-          const std::string mangled = ResolveClassSpecMangledName(
-              matched_td->type.type_name, matched_td->type.class_param_args, sidx);
+          const std::string spec_base =
+              matched_td->type.package_name.empty()
+                  ? std::string(matched_td->type.type_name)
+                  : (matched_td->type.package_name + "::" + matched_td->type.type_name);
+          const std::string mangled =
+              ResolveClassSpecMangledName(spec_base, matched_td->type.class_param_args, sidx);
           if (const auto mit = LookupClassByName(mangled, sidx); mit.has_value()) {
             found_cid = mit;
             break;
           }
         }
-        if (const auto bit = LookupClassByName(matched_td->type.type_name, sidx); bit.has_value()) {
-          found_cid = bit;
-          break;
+        if (!matched_td->type.package_name.empty()) {
+          if (const auto bit = LookupClassByName(matched_td->type.type_name, sidx,
+                                                 matched_td->type.package_name);
+              bit.has_value()) {
+            found_cid = bit;
+            break;
+          }
+        } else {
+          const ScopedPkgCtx pg(current_pkg_ctx_, !td_pkg.empty() ? td_pkg : current_pkg_ctx_);
+          if (const auto bit = LookupClassByName(matched_td->type.type_name, sidx);
+              bit.has_value()) {
+            found_cid = bit;
+            break;
+          }
         }
         cur_name = std::string(StripPkgPrefix(matched_td->type.type_name));
         cur_pkg = !matched_td->type.package_name.empty() ? matched_td->type.package_name : td_pkg;
@@ -201,7 +221,7 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
       }
       if (found_rt != nullptr && found_rt->kind == lang::BaseTypeKind::kNamed &&
           !found_rt->type_name.empty() && found_rt->type_name != cur_name) {
-        if (const auto cid_opt = LookupClassByName(found_rt->type_name, sidx);
+        if (const auto cid_opt = LookupClassByName(found_rt->type_name, sidx, cur_pkg);
             cid_opt.has_value()) {
           found_cid = cid_opt;
           break;
@@ -211,9 +231,6 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
         continue;
       }
       break;
-    }
-    if (!found_cid.has_value() && !explicit_pkg.empty()) {
-      found_cid = LookupClassByName(first_name, sidx);
     }
   }
   if (!found_cid.has_value()) {
@@ -597,6 +614,8 @@ Result<double> Lowerer::EvalStaticReal(const lang::Expr& e, size_t sidx,
         SVPP_ASSIGN_OR_RETURN(auto cr, lookup_cls(current_class_, true));
         if (cr)
           return *cr;
+        if (auto enc_r = LookupEnclosingRealParam(current_class_, id->name); enc_r.has_value())
+          return *enc_r;
         if (current_class_.Index() < class_owner_inst_by_id_.size()) {
           if (const auto* owner = class_owner_inst_by_id_[current_class_.Index()]) {
             const auto& ob = owner->Body();

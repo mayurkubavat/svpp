@@ -334,6 +334,11 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
         rhs = LowerCollectionLiteral(*esig.init_expr, lhs, sidx, &var_init_fb, "", esig.loc);
       } else {
         rhs = LowerExpr(*esig.init_expr, sidx, &var_init_fb, &esig.type, "");
+        if (rhs.has_value() && lhs.hvl_kind == ir::HvlKind::kQueue && *rhs != nullptr) {
+          if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&(*rhs)->node); clit != nullptr) {
+            clit->kind = ir::HvlKind::kQueue;
+          }
+        }
       }
       if (!rhs.has_value()) {
         if (!Recovering()) {
@@ -407,11 +412,16 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
       if (csig_it == scopes_[child_sidx].signals.end()) {
         continue;
       }
+      const PortConnEntry& entry = pit->second;
+      if (entry.expr == nullptr && celab.is_bind && entry.from_wildcard &&
+          !ParentHasWildcardPortMatch(sidx, port.name)) {
+        SVPP_RETURN_IF_ERROR(HandleBindUnmatchedWildcard(celab, port.name, iast.loc));
+        continue;
+      }
       const SignalId child_sig = csig_it->second;
       lang::IdentExpr implicit_parent_id{.package_scope = {}, .name = port.name};
       lang::Expr implicit_parent_expr{.node = std::move(implicit_parent_id), .loc = iast.loc};
-      const lang::Expr& parent_expr =
-          (pit->second != nullptr) ? *pit->second : implicit_parent_expr;
+      const lang::Expr& parent_expr = (entry.expr != nullptr) ? *entry.expr : implicit_parent_expr;
 
       if (celab.array_elem_index.has_value()) {
         if (auto st = LowerInstanceArrayPortConn(sidx, child_sidx, port, parent_expr, iast.loc);

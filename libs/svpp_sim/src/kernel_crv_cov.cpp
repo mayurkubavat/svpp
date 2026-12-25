@@ -183,6 +183,14 @@ ir::ConstraintItem CloneConstraintItemWithPrefix(
           for (const std::string& a : node.after) {
             so.after.push_back(prefix_name(a));
           }
+          so.before_exprs.reserve(node.before_exprs.size());
+          for (const ir::ConstraintExprPtr& e : node.before_exprs) {
+            so.before_exprs.push_back(CloneConstraintExprWithPrefix(e, prefix, bound_iters));
+          }
+          so.after_exprs.reserve(node.after_exprs.size());
+          for (const ir::ConstraintExprPtr& e : node.after_exprs) {
+            so.after_exprs.push_back(CloneConstraintExprWithPrefix(e, prefix, bound_iters));
+          }
           return so;
         } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
           ir::ImplicationConstraintItem imp;

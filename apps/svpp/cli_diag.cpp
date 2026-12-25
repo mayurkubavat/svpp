@@ -15,11 +15,28 @@
 #include "cli_internal.hpp"
 #include "cli_log.hpp"
 #include "svpp/base/diagnostic.hpp"
+#include "svpp/base/waiver.hpp"
 #include "svpp/frontend/lower.hpp"
 
 namespace svpp::cli {
 
 namespace {
+
+bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
+  if (a.size() != b.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < a.size(); ++i) {
+    const auto ca = static_cast<unsigned char>(a[i]);
+    const auto cb = static_cast<unsigned char>(b[i]);
+    const unsigned char la = (ca >= 'A' && ca <= 'Z') ? static_cast<unsigned char>(ca + 32u) : ca;
+    const unsigned char lb = (cb >= 'A' && cb <= 'Z') ? static_cast<unsigned char>(cb + 32u) : cb;
+    if (la != lb) {
+      return false;
+    }
+  }
+  return true;
+}
 
 std::string FormatCheckPassJson(size_t warning_count) {
   yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
@@ -33,6 +50,91 @@ std::string FormatCheckPassJson(size_t warning_count) {
 }
 
 }  // namespace
+
+svpp::Status ApplyOrderedDiagFlag(std::string_view flag,
+                                  svpp::frontend::CompileOptions& comp_opts) {
+  if (flag == "--strict-ieee") {
+    comp_opts.diag_filter.SetStrictIeee(true);
+    return svpp::OkStatus();
+  }
+  if (flag == "-Werror") {
+    comp_opts.diag_filter.warnings_as_errors = true;
+    comp_opts.diag_filter.AddPromoteToError("all");
+    return svpp::OkStatus();
+  }
+  if (flag == "-Wno-error") {
+    comp_opts.diag_filter.warnings_as_errors = false;
+    comp_opts.diag_filter.AddDemoteFromError("all");
+    return svpp::OkStatus();
+  }
+  if (flag.starts_with("-Werror=")) {
+    const std::string_view target = flag.substr(8u);
+    if (target.empty() || !svpp::IsKnownDiagnosticTarget(target)) {
+      return std::unexpected(
+          svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                            fmt::format("unknown diagnostic target '{}' for '-Werror='", target)));
+    }
+    if (EqualsIgnoreCaseAscii(target, "all")) {
+      comp_opts.diag_filter.warnings_as_errors = true;
+    }
+    comp_opts.diag_filter.AddPromoteToError(std::string(target));
+    return svpp::OkStatus();
+  }
+  if (flag.starts_with("-Wno-error=")) {
+    const std::string_view target = flag.substr(11u);
+    if (target.empty() || !svpp::IsKnownDiagnosticTarget(target)) {
+      return std::unexpected(svpp::Error::Make(
+          svpp::ErrorCode::kInvalidOption,
+          fmt::format("unknown diagnostic target '{}' for '-Wno-error='", target)));
+    }
+    if (EqualsIgnoreCaseAscii(target, "all")) {
+      comp_opts.diag_filter.warnings_as_errors = false;
+    }
+    comp_opts.diag_filter.AddDemoteFromError(std::string(target));
+    return svpp::OkStatus();
+  }
+  if (flag.starts_with("-Wwarn=")) {
+    const std::string_view target = flag.substr(7u);
+    if (target.empty() || !svpp::IsKnownDiagnosticTarget(target)) {
+      return std::unexpected(
+          svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                            fmt::format("unknown diagnostic target '{}' for '-Wwarn='", target)));
+    }
+    if (!svpp::TargetMatchesAnyRelaxableError(target)) {
+      return std::unexpected(svpp::Error::Make(
+          svpp::ErrorCode::kInvalidOption,
+          fmt::format("diagnostic target '{}' is not a relaxable error and cannot be demoted "
+                      "with '-Wwarn='",
+                      target)));
+    }
+    comp_opts.diag_filter.AddDemoteToWarning(std::string(target));
+    return svpp::OkStatus();
+  }
+  if (flag.starts_with("-Wno-")) {
+    const std::string_view id = flag.substr(5u);
+    if (id.empty()) {
+      return std::unexpected(svpp::Error::Make(
+          svpp::ErrorCode::kInvalidOption, "expected warning ID after '-Wno-' (e.g. -Wno-W1501)"));
+    }
+    comp_opts.diag_filter.AddSuppress(std::string(id));
+    return svpp::OkStatus();
+  }
+  if (flag == "-Wall") {
+    comp_opts.diag_filter.AddEnable("all");
+    return svpp::OkStatus();
+  }
+  if (flag.starts_with("-W") && flag.size() > 2u) {
+    const std::string_view target = flag.substr(2u);
+    if (!svpp::IsKnownDiagnosticTarget(target)) {
+      return std::unexpected(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                               fmt::format("unknown warning option '{}'", flag)));
+    }
+    comp_opts.diag_filter.AddEnable(std::string(target));
+    return svpp::OkStatus();
+  }
+  return std::unexpected(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                           fmt::format("unknown diagnostic flag '{}'", flag)));
+}
 
 bool TryConsumeDiagOption(int argc, char** argv, int& i, ParsedInputs& in, svpp::Status& err_out) {
   const std::string_view arg(argv[i]);
@@ -71,23 +173,50 @@ bool TryConsumeDiagOption(int argc, char** argv, int& i, ParsedInputs& in, svpp:
     return true;
   }
 
-  if (arg == "-Werror") {
-    in.comp_opts.diag_filter.warnings_as_errors = true;
+  if (arg == "--list-diagnostics") {
+    in.diag_opts.list_diagnostics = true;
     return true;
   }
 
-  if (arg.starts_with("-Wno-")) {
-    const std::string_view id = arg.substr(5u);
-    if (id.empty()) {
-      err_out = std::unexpected(svpp::Error::Make(
-          svpp::ErrorCode::kInvalidOption, "expected warning ID after '-Wno-' (e.g. -Wno-W1501)"));
-      return true;
+  if (arg == "--waiver-report") {
+    in.diag_opts.waiver_report = true;
+    return true;
+  }
+
+  std::string_view val;
+  if (MatchCliFlagValue(argc, argv, i, {"--waivers"}, val, err_out)) {
+    if (err_out.has_value()) {
+      in.comp_opts.waiver_files.push_back(ResolveCliPath(in.cli_cwd, val).string());
     }
-    in.comp_opts.diag_filter.AddSuppress(std::string(id));
+    return true;
+  }
+
+  if (arg == "--strict-ieee" || arg == "-Werror" || arg == "-Wno-error" || arg == "-Wall" ||
+      (arg.starts_with("-W") && arg.size() > 2u)) {
+    err_out = ApplyOrderedDiagFlag(arg, in.comp_opts);
     return true;
   }
 
   return false;
+}
+
+void PrintDiagnosticCatalog(const DiagCliOptions& opts, bool legacy_json_mode) {
+  if (opts.format == svpp::DiagnosticFormat::kJson || (legacy_json_mode && !opts.explicit_format)) {
+    CliPrintStdout(svpp::FormatDiagnosticCatalogJson() + "\n");
+  } else {
+    CliPrintStdout(svpp::FormatDiagnosticCatalogHuman());
+  }
+}
+
+void PrintWaiverReportIfRequested(const svpp::DiagnosticBag& bag, const DiagCliOptions& opts) {
+  if (!opts.waiver_report || bag.GetWaiverSet() == nullptr) {
+    return;
+  }
+  if (opts.format == svpp::DiagnosticFormat::kJson) {
+    CliPrintStdout(svpp::FormatWaiverReportJson(*bag.GetWaiverSet(), bag.WaiverHitCounts()) + "\n");
+  } else {
+    CliPrintStderr(svpp::FormatWaiverReportHuman(*bag.GetWaiverSet(), bag.WaiverHitCounts()));
+  }
 }
 
 void PrintDiagnostics(const svpp::DiagnosticBag& bag, const svpp::lang::SourceManager* sources,
@@ -221,6 +350,11 @@ int HandleCheckSubcommand(int argc, char** argv) {
     }
   }
 
+  if (in.diag_opts.list_diagnostics) {
+    PrintDiagnosticCatalog(in.diag_opts, json_mode);
+    return static_cast<int>(svpp::ExitCode::kOk);
+  }
+
   if (in.files.empty() && in.comp_opts.libmap_files.empty()) {
     const svpp::Error err = svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
                                               "'sv++ check' requires at least one input file");
@@ -252,6 +386,7 @@ int HandleCheckSubcommand(int argc, char** argv) {
   if (preprocess_only) {
     const auto pp = svpp::frontend::PreprocessFilesWithDiagnostics(in.files, in.comp_opts);
     report(pp);
+    PrintWaiverReportIfRequested(pp.diagnostics, in.diag_opts);
     if (!pp.diagnostics.HasErrors() && json_mode && !in.diag_opts.explicit_format) {
       CliPrintStdout(FormatCheckPassJson(pp.diagnostics.WarningCount()) + "\n");
     }
@@ -264,6 +399,7 @@ int HandleCheckSubcommand(int argc, char** argv) {
                                   !in.comp_opts.config_name.has_value();
   const auto comp = svpp::frontend::CompileFilesWithDiagnostics(in.files, in.comp_opts);
   report(comp);
+  PrintWaiverReportIfRequested(comp.diagnostics, in.diag_opts);
   if (!comp.Ok()) {
     return static_cast<int>(comp.CliExitCode());
   }

@@ -78,7 +78,10 @@ struct CompileOptions {
   lang::FeatureFlags features{};                                    ///< Language feature toggles.
   lang::LrmEdition lrm_edition = lang::LrmEdition::kSv2023;         ///< IEEE 1800 target edition.
   lang::EditionPolicy edition_policy = lang::EditionPolicy::All();  ///< Edition enforcement policy.
-  DiagnosticFilter diag_filter{};  ///< Warning/error severity filter.
+  DiagnosticFilter diag_filter{};         ///< Warning/error severity filter.
+  std::optional<uint32_t> max_errors;     ///< Error limit (`std::nullopt` = 100, `0` = unlimited).
+  std::vector<std::string> waiver_files;  ///< Layer 2 TOML waiver files (`--waivers`).
+  bool enable_inline_waivers = true;      ///< Enable Layer 3 inline comment pragma waivers.
   /// Default timescale applied only to scopes lacking explicit `` `timescale `` or `timeunit`.
   std::optional<ir::TimescaleInfo> timescale_override;
   /// Unconditional timescale override applied uniformly to all scopes (`-override_timescale`).
@@ -92,6 +95,8 @@ struct CompileOptions {
   size_t max_expanded_bytes = lang::PreprocessOptions{}.max_expanded_bytes;
   bool vcs_compat_ops = false;    ///< Enable compatibility relaxation for legacy syntax idioms.
   bool allow_no_modules = false;  ///< Permit compilation of package-only inputs without top module.
+  bool relax_svbind =
+      false;  ///< Allow unmatched `.*` ports on `bind` instances to remain unconnected.
   IpKeyResolver ip_key_resolver;  ///< Optional IEEE 1735-2014 key-store callback.
   /// Optional persistent `sv::sema` partitioned elaboration cache reused across builds.
   lang::PartitionedElabCache* partition_cache = nullptr;

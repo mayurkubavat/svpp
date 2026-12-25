@@ -217,6 +217,11 @@ Status Lowerer::EmitOwnClassFieldInits(ClassId cid, std::optional<size_t> sidx,
     if (!rhs_res.has_value()) {
       return std::unexpected(std::move(rhs_res).error());
     }
+    if (lhs.hvl_kind == ir::HvlKind::kQueue && *rhs_res != nullptr) {
+      if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&(*rhs_res)->node); clit != nullptr) {
+        clit->kind = ir::HvlKind::kQueue;
+      }
+    }
     out_stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
         .node = ir::AssignIrStmt{.non_blocking = false,
                                  .lhs = std::move(lhs),

@@ -666,6 +666,17 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
   // 5. Simple identifier (scoped static field, local slot, static local, scope signal, or class
   // field).
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
+    auto make_sig_lv = [&](SignalId ssid) {
+      const ir::SimSignal& s = design_.signals[ssid.Index()];
+      return ir::IrLvalue{.target = ir::SignalLval{.signal = ssid, .slice = std::nullopt},
+                          .width = s.width,
+                          .is_signed = s.is_signed,
+                          .four_state = s.four_state,
+                          .is_real = s.is_real,
+                          .hvl_kind = s.hvl_kind,
+                          .class_id = s.class_id,
+                          .enum_id = s.enum_id};
+    };
     if (!id->scope_chain.empty() || !id->package_scope.empty()) {
       SVPP_RETURN_IF_ERROR(CheckClassScope(*id, sidx, expr.loc));
       if (auto slv = TryLowerScopedStaticLval(*id, sidx); slv.has_value()) {
@@ -695,17 +706,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         };
       }
       if (const auto stit = fb->static_signals.find(id->name); stit != fb->static_signals.end()) {
-        const ir::SimSignal& s = design_.signals[stit->second.Index()];
-        return ir::IrLvalue{
-            .target = ir::SignalLval{.signal = stit->second, .slice = std::nullopt},
-            .width = s.width,
-            .is_signed = s.is_signed,
-            .four_state = s.four_state,
-            .is_real = s.is_real,
-            .hvl_kind = s.hvl_kind,
-            .class_id = s.class_id,
-            .enum_id = s.enum_id,
-        };
+        return make_sig_lv(stit->second);
       }
     }
     if (id->package_scope.empty() && id->scope_chain.empty()) {
@@ -724,21 +725,11 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     }
     // Bare static field or instance field inside a class method (`x = 5;` -> `this.x = 5;`).
     // IEEE 1800-2023 §8.14 / §23.9: Class properties shadow enclosing module/interface signals.
-    if (current_class_.IsValid()) {
+    if (current_class_.IsValid() && id->package_scope.empty() && id->scope_chain.empty()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto sfit = cdef.static_fields.find(id->name); sfit != cdef.static_fields.end()) {
         SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(cdef, id->name, true, fb, expr.loc));
-        const ir::SimSignal& s = design_.signals[sfit->second.Index()];
-        return ir::IrLvalue{
-            .target = ir::SignalLval{.signal = sfit->second, .slice = std::nullopt},
-            .width = s.width,
-            .is_signed = s.is_signed,
-            .four_state = s.four_state,
-            .is_real = s.is_real,
-            .hvl_kind = s.hvl_kind,
-            .class_id = s.class_id,
-            .enum_id = s.enum_id,
-        };
+        return make_sig_lv(sfit->second);
       }
       if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
         SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(cdef, id->name, true, fb, expr.loc));
@@ -757,21 +748,17 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .covergroup_id = fm.covergroup_id,
         };
       }
+      if (const auto enc_sf = LookupEnclosingStaticField(current_class_, id->name);
+          enc_sf.has_value()) {
+        SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(design_.classes[enc_sf->first.Index()], id->name,
+                                                   false, fb, expr.loc));
+        return make_sig_lv(enc_sf->second);
+      }
     }
     if (sidx.has_value()) {
       if (const auto sig = LookupScopeSignal(*sidx, id->name);
           sig.has_value() && (!fb || !fb->static_arrays.contains(id->name))) {
-        const ir::SimSignal& s = design_.signals[sig->Index()];
-        return ir::IrLvalue{
-            .target = ir::SignalLval{.signal = *sig, .slice = std::nullopt},
-            .width = s.width,
-            .is_signed = s.is_signed,
-            .four_state = s.four_state,
-            .is_real = s.is_real,
-            .hvl_kind = s.hvl_kind,
-            .class_id = s.class_id,
-            .enum_id = s.enum_id,
-        };
+        return make_sig_lv(*sig);
       }
       // Whole unpacked array lvalue (e.g., whole-array assign or DPI-C open array actual).
       if (const auto aid = LookupFrameArray(*sidx, id->name, fb); aid.has_value()) {

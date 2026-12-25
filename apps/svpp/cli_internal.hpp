@@ -44,6 +44,8 @@ inline constexpr std::string_view kSvppVersion = "1.13.1";
 struct DiagCliOptions {
   svpp::DiagnosticFormat format = svpp::DiagnosticFormat::kHuman;
   bool explicit_format = false;
+  bool list_diagnostics = false;
+  bool waiver_report = false;
 };
 
 /// Parsed command-line or filelist SDF annotation specification (`-sdf`, `-sdfmin`, `-sdfmax`,
@@ -210,7 +212,10 @@ svpp::Result<svpp::wavedb::WaveDb> LoadWaveDbFromPath(const std::filesystem::pat
                                                       const svpp::frontend::CompileOptions& copts,
                                                       std::optional<uint64_t> max_time,
                                                       const RuntimeLimitOptions& limits = {});
+svpp::Status ApplyOrderedDiagFlag(std::string_view flag, svpp::frontend::CompileOptions& comp_opts);
 bool TryConsumeDiagOption(int argc, char** argv, int& i, ParsedInputs& in, svpp::Status& err_out);
+void PrintDiagnosticCatalog(const DiagCliOptions& opts, bool legacy_json_mode);
+void PrintWaiverReportIfRequested(const svpp::DiagnosticBag& bag, const DiagCliOptions& opts);
 void PrintDiagnostics(const svpp::DiagnosticBag& bag, const svpp::lang::SourceManager* sources,
                       const DiagCliOptions& opts, bool legacy_json_mode,
                       bool to_stdout_on_structured);
