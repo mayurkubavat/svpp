@@ -625,4 +625,223 @@ endmodule
   EXPECT_EQ(ReadSig(*design, kernel, "cycle_guard_ok"), 1u);
 }
 
+TEST(SvppCrvIeeeTest, PackedSliceRangesOobBoolCastsShadowingAndNameCollisions) {
+  const std::string sv = R"sv(
+package crv_hardening_pkg;
+  typedef bit [63:10] addr_hi_t;
+  typedef bit [3:0] nib_t;
+  typedef struct packed {
+    bit [15:8] hi;
+    bit [7:0]  lo;
+  } pkt_s;
+
+  function automatic bit [7:0] oob_sum_slice(bit [7:0] a, bit [7:0] b);
+    return (a + b)[15:8];
+  endfunction
+
+  function automatic bit gt_bit0(bit [7:0] a, bit [7:0] b);
+    return (a > b)[0];
+  endfunction
+
+  class PackedSliceCfg;
+    rand addr_hi_t addr;
+    rand addr_hi_t arr[4];
+    rand pkt_s pkt;
+    rand bit [0:15] asc;
+    rand bit [3:0][7:0] mat2d;
+    rand bit [7:0] dyn_v;
+    rand bit [15:0] dyn_s;
+    rand bit [7:0] wide_dyn;
+    rand bit [3:0] k;
+    rand bit [7:0] oob_v;
+    rand bit [7:0] neg_p;
+    rand bit [7:0] fe_bits;
+    constraint c_all {
+      addr[63:54] == 10'h123;
+      addr[19:10] == 10'h0ab;
+      foreach (arr[i]) arr[i][63:54] == 10'(i + 1);
+      pkt.hi[15:12] == 4'ha;
+      pkt.hi[11:8] == 4'h5;
+      pkt.lo == 8'h3c;
+      asc[0:7] == 8'h5a;
+      asc[8:15] == 8'hc3;
+      mat2d[2][3] == 1'b1;
+      mat2d[2][7:4] == 4'h9;
+      mat2d[2][2:0] == 3'b010;
+      k == 4'd4;
+      dyn_v[k] == 1'b1;
+      dyn_v[3:0] == 4'h0;
+      dyn_v[7:5] == 3'h0;
+      dyn_s[k +: 4] == 4'hd;
+      dyn_s[3:0] == 4'h1;
+      wide_dyn == 8'h5a;
+      wide_dyn[k +: 12] == 12'h005;
+      oob_v[-1] == 1'b0;
+      oob_v[11:4] == 8'h05;
+      oob_v[3:0] == 4'h7;
+      neg_p[-1 +: 4] == 4'b1010;
+      foreach (fe_bits[i]) fe_bits[i] == 1'b1;
+    }
+  endclass
+
+  class BoolCastAndPureCfg;
+    rand bit signed b1;
+    rand byte w8;
+    rand bit [7:0] u1_val;
+    rand bit [7:0] x, y;
+    rand bit [7:0] arr[4];
+    rand bit [35:0] packed_out;
+    constraint c_all {
+      b1 dist { [-1:0] := 1 };
+      b1[0] == 1'b1;
+      w8 == 8'(b1);
+      u1_val == unsigned'(b1);
+      x == 8'h1f;
+      y == 8'h05;
+      nib_t'(x) == 4'hf;
+      (x > y)[0] == 1'b1;
+      (x inside {8'h1f, 8'h20})[0] == 1'b1;
+      oob_sum_slice(x, y) == 8'h00;
+      gt_bit0(x, y) == 1'b1;
+      foreach (arr[i]) arr[i] == 8'h10;
+      packed_out == {4'ha, arr.sum() with (item > 8'h05)};
+    }
+  endclass
+
+  class BaseShadow;
+    rand bit [7:0] v;
+  endclass
+
+  class DerivedShadow extends BaseShadow;
+    rand bit [15:0] v;
+    constraint c_v { v == 16'h1234; }
+    function bit [7:0] get_super_v(); return super.v; endfunction
+  endclass
+
+  class CollisionAndOrderCfg;
+    rand bit [127:0] wide_a;
+    rand bit [7:0] x, y;
+    rand bit [7:0] tbl[4];
+    rand bit [1:0] idx;
+    constraint __var_x { x > 8'd10; }
+    constraint __inline_with { x < 8'd20; }
+    constraint c_ord {
+      wide_a[7:0] == x;
+      y == x;
+      solve wide_a before x;
+      solve x before y;
+      solve y before x;
+    }
+  endclass
+
+  class SoftSub;
+    rand bit [7:0] x;
+    constraint c_soft { soft x == 8'd10; }
+    constraint c_dis { disable soft x; x == 8'd0; }
+  endclass
+
+  class SoftTop;
+    rand SoftSub s;
+    function new(); s = new(); endfunction
+  endclass
+endpackage
+
+module top;
+  import crv_hardening_pkg::*;
+  localparam int i = 0;
+  localparam int k = 0;
+  logic packed_ok = 0;
+  logic std_rand_ok = 0;
+  logic bool_cast_ok = 0;
+  logic shadow_ok = 0;
+  logic collision_idx_ok = 0;
+  logic disable_soft_ok = 0;
+
+  initial begin
+    automatic PackedSliceCfg p = new();
+    if (p.randomize() &&
+        p.addr[63:54] == 10'h123 && p.addr[19:10] == 10'h0ab &&
+        ((p.arr[0] >> 44) & 64'h3ff) == 64'd1 &&
+        ((p.arr[3] >> 44) & 64'h3ff) == 64'd4 &&
+        p.pkt.hi == 8'ha5 && p.pkt.lo == 8'h3c &&
+        p.asc == 16'h5ac3 && p.mat2d[2] == 8'h9a &&
+        p.dyn_v == 8'h10 && p.dyn_s[7:4] == 4'hd && p.dyn_s[3:0] == 4'h1 &&
+        p.oob_v == 8'h57 && p.neg_p[2:0] == 3'b101 && p.fe_bits == 8'hff) begin
+      packed_ok = 1;
+    end
+
+    automatic bit [63:10] local_hi;
+    if (std::randomize(local_hi) with { local_hi[63:54] == 10'h055; } &&
+        local_hi[63:54] == 10'h055) begin
+      std_rand_ok = 1;
+    end
+
+    automatic BoolCastAndPureCfg bc = new();
+    if (bc.randomize() && bc.w8 == -8'sd1 && bc.u1_val == 8'd1 && bc.x == 8'h1f &&
+        bc.packed_out == 36'ha00000004) begin
+      bool_cast_ok = 1;
+    end
+
+    automatic DerivedShadow ds = new();
+    if (ds.randomize() && ds.v == 16'h1234 && ds.get_super_v() == 8'h00) begin
+      shadow_ok = 1;
+    end
+
+    automatic CollisionAndOrderCfg co = new();
+    co.idx = 2'd1;
+    if (co.randomize() with {
+          x == 8'd15;
+          tbl[0] == 8'h11; tbl[1] == 8'h22; tbl[2] == 8'h33; tbl[3] == 8'h44;
+          idx == 2'd2;
+          tbl[idx] == 8'h33;
+        } && co.x == 8'd15 && co.y == 8'd15 && co.wide_a[7:0] == 8'd15 &&
+        co.idx == 2'd2 && co.tbl[2] == 8'h33) begin
+      collision_idx_ok = 1;
+    end
+
+    automatic SoftTop st = new();
+    if (st.randomize() && st.s.x == 8'd0) begin
+      disable_soft_ok = 1;
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("crv_hardening.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 2026});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "packed_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "std_rand_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "bool_cast_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "shadow_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "collision_idx_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "disable_soft_ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, NegativeAndOversizedCastWidthsRejectedAtElaboration) {
+  const std::string sv_neg = R"sv(
+module top;
+  class C; rand bit [7:0] x; endclass
+  initial begin automatic C c = new(); void'(c.randomize() with { (0 - 1)'(x) == 0; }); end
+endmodule
+)sv";
+  auto r1 = CompileString("neg_cast.sv", sv_neg, CrvOpts());
+  EXPECT_FALSE(r1.has_value());
+
+  const std::string sv_huge = R"sv(
+module top;
+  class C; rand bit [7:0] x; endclass
+  initial begin automatic C c = new(); void'(c.randomize() with { (1000000 + 0)'(x) == 0; }); end
+endmodule
+)sv";
+  auto r2 = CompileString("huge_cast.sv", sv_huge, CrvOpts());
+  EXPECT_FALSE(r2.has_value());
+}
+
 }  // namespace

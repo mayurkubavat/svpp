@@ -11,7 +11,7 @@
 //     §7.5.2 / §7.10.2.1 and Phase-2 `CArraySizeExpr` lowering identically.
 //   * Every variable ID (both persistent `randc` and per-solve variables) is
 //     allocated via `crave::new_var_id()` to preclude ID collisions.
-//   * Every active random variable is anchored with a `__var_*` tautology so
+//   * Every active random variable is anchored with a `$var_*` tautology so
 //     CRAVE's partitioner always includes unconstrained fields, and Z3 models
 //     are canonicalized via `CanonicalizeMultiVarZ3Partitions()`.
 // =============================================================================
@@ -46,6 +46,28 @@
 
 namespace svpp::crave_adapter::detail {
 
+namespace {
+
+/// @brief Deduplicates fields by name (last/derived declaration wins, matching `field_index`).
+[[nodiscard]] std::vector<const ir::RandFieldDecl*> DeduplicateFields(
+    const std::vector<ir::RandFieldDecl>& fields) {
+  std::unordered_map<std::string_view, size_t> last_idx;
+  last_idx.reserve(fields.size());
+  for (size_t i = 0u; i < fields.size(); ++i) {
+    last_idx[fields[i].name] = i;
+  }
+  std::vector<const ir::RandFieldDecl*> out;
+  out.reserve(last_idx.size());
+  for (size_t i = 0u; i < fields.size(); ++i) {
+    if (last_idx[fields[i].name] == i) {
+      out.push_back(&fields[i]);
+    }
+  }
+  return out;
+}
+
+}  // namespace
+
 Result<std::pair<std::map<std::string, size_t>, sim::SolveOutcome>>
 SvppCraveSolver::SolvePhase1Sizes(
     const sim::SolveRequest& req, const std::vector<ir::RandFieldDecl>& fields,
@@ -78,7 +100,10 @@ SvppCraveSolver::SolvePhase1Sizes(
     };
   };
 
-  for (const ir::RandFieldDecl& f : fields) {
+  const std::vector<const ir::RandFieldDecl*> dedup_fields = DeduplicateFields(fields);
+  std::unordered_set<std::string> emitted_names;
+  for (const ir::RandFieldDecl* fp : dedup_fields) {
+    const ir::RandFieldDecl& f = *fp;
     bool effective_rand = (f.qual != ir::RandQualifier::kNone);
     if (const auto mit = req.field_rand_mode.find(f.name); mit != req.field_rand_mode.end()) {
       effective_rand = effective_rand && mit->second;
@@ -95,8 +120,9 @@ SvppCraveSolver::SolvePhase1Sizes(
             svi.node, new crave::Constant(static_cast<uint64_t>(size_cap), 32u, true)));
         crave::NodePtr bounds(new crave::LogicalAndOpr(non_neg, cap_c));
         const int cid = next_local_cid++;
-        cm.makeConstraint(fmt::format("__size_cap_{}", f.name), cid, fwv.fixWidth(*bounds), &ctx,
-                          false, false);
+        const std::string cname = fmt::format("$size_cap_{}", f.name);
+        emitted_names.insert(cname);
+        cm.makeConstraint(cname, cid, fwv.fixWidth(*bounds), &ctx, false, false);
         size_vars.emplace(f.name, std::move(svi));
       } else {
         size_t arr_len = f.fixed_array_size;
@@ -119,14 +145,16 @@ SvppCraveSolver::SolvePhase1Sizes(
             crave::FixWidthVisitor fwv;
             crave::NodePtr pin(new crave::EqualOpr(evi.node, MakeCraveConstant(cur)));
             const int cid = next_local_cid++;
-            cm.makeConstraint(fmt::format("__p1_pin_{}", ename), cid, fwv.fixWidth(*pin), &ctx,
-                              false, false);
+            const std::string cname = fmt::format("$p1_pin_{}", ename);
+            emitted_names.insert(cname);
+            cm.makeConstraint(cname, cid, fwv.fixWidth(*pin), &ctx, false, false);
           } else {
             crave::FixWidthVisitor fwv;
             crave::NodePtr taut(new crave::EqualOpr(evi.node, evi.node));
             const int cid = next_local_cid++;
-            cm.makeConstraint(fmt::format("__p1_var_{}", ename), cid, fwv.fixWidth(*taut), &ctx,
-                              false, false);
+            const std::string cname = fmt::format("$p1_var_{}", ename);
+            emitted_names.insert(cname);
+            cm.makeConstraint(cname, cid, fwv.fixWidth(*taut), &ctx, false, false);
           }
           vars.emplace(ename, evi);
         }
@@ -138,8 +166,9 @@ SvppCraveSolver::SolvePhase1Sizes(
       crave::FixWidthVisitor fwv;
       crave::NodePtr taut(new crave::EqualOpr(vi.node, vi.node));
       const int cid = next_local_cid++;
-      cm.makeConstraint(fmt::format("__p1_var_{}", f.name), cid, fwv.fixWidth(*taut), &ctx, false,
-                        false);
+      const std::string cname = fmt::format("$p1_var_{}", f.name);
+      emitted_names.insert(cname);
+      cm.makeConstraint(cname, cid, fwv.fixWidth(*taut), &ctx, false, false);
       vars.emplace(f.name, std::move(vi));
     }
   }
@@ -154,6 +183,7 @@ SvppCraveSolver::SolvePhase1Sizes(
       .array_sizes = fixed_sizes,
       .array_elem_names = array_elem_names,
       .array_size_vars = &size_vars,
+      .emitted_constraint_names = std::move(emitted_names),
       .next_local_cid = next_local_cid,
   };
 
@@ -180,8 +210,8 @@ SvppCraveSolver::SolvePhase1Sizes(
     if (clause) {
       crave::FixWidthVisitor fwv;
       const int cid = lc.AllocLocalConstraintId();
-      cm.makeConstraint(fmt::format("__p1_block_{}", bi), cid, fwv.fixWidth(*clause), &ctx, false,
-                        false);
+      const std::string cname = lc.AllocUniqueConstraintName(fmt::format("$p1_block_{}", bi));
+      cm.makeConstraint(cname, cid, fwv.fixWidth(*clause), &ctx, false, false);
     }
   }
 
@@ -283,8 +313,11 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
     return vi;
   };
 
-  // Register declared fields (scalars and arrays).
-  for (const ir::RandFieldDecl& f : fields) {
+  // Register declared fields (scalars and arrays), deduplicating derived-shadowed fields.
+  const std::vector<const ir::RandFieldDecl*> dedup_fields = DeduplicateFields(fields);
+  std::unordered_set<std::string> emitted_names;
+  for (const ir::RandFieldDecl* fp : dedup_fields) {
+    const ir::RandFieldDecl& f = *fp;
     bool effective_rand = (f.qual != ir::RandQualifier::kNone);
     if (const auto mit = req.field_rand_mode.find(f.name); mit != req.field_rand_mode.end()) {
       effective_rand = effective_rand && mit->second;
@@ -317,15 +350,17 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
           crave::FixWidthVisitor fwv;
           crave::NodePtr pin(new crave::EqualOpr(evi.node, MakeCraveConstant(cur)));
           const int cid = next_local_cid++;
-          cm.makeConstraint(fmt::format("__pin_{}", ename), cid, fwv.fixWidth(*pin), &ctx, false,
-                            false);
+          const std::string cname = fmt::format("$pin_{}", ename);
+          emitted_names.insert(cname);
+          cm.makeConstraint(cname, cid, fwv.fixWidth(*pin), &ctx, false, false);
         } else {
           // Ensure unconstrained random array elements appear in a partition.
           crave::FixWidthVisitor fwv;
           crave::NodePtr taut(new crave::EqualOpr(evi.node, evi.node));
           const int cid = next_local_cid++;
-          cm.makeConstraint(fmt::format("__var_{}", ename), cid, fwv.fixWidth(*taut), &ctx, false,
-                            false);
+          const std::string cname = fmt::format("$var_{}", ename);
+          emitted_names.insert(cname);
+          cm.makeConstraint(cname, cid, fwv.fixWidth(*taut), &ctx, false, false);
         }
         elem_vars.push_back(std::move(evi));
       }
@@ -340,8 +375,9 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
       crave::FixWidthVisitor fwv;
       crave::NodePtr taut(new crave::EqualOpr(vi.node, vi.node));
       const int cid = next_local_cid++;
-      cm.makeConstraint(fmt::format("__var_{}", f.name), cid, fwv.fixWidth(*taut), &ctx, false,
-                        false);
+      const std::string cname = fmt::format("$var_{}", f.name);
+      emitted_names.insert(cname);
+      cm.makeConstraint(cname, cid, fwv.fixWidth(*taut), &ctx, false, false);
       active_rand_scalars.emplace_back(f.name, std::move(vi));
     }
   }
@@ -355,6 +391,7 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
       .vars = vars,
       .array_sizes = array_sizes,
       .array_elem_names = array_elem_names,
+      .emitted_constraint_names = std::move(emitted_names),
       .next_local_cid = next_local_cid,
   };
 

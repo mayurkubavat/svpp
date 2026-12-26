@@ -203,9 +203,12 @@ CEPtr EvalPureCast(const lang::CastExpr& cast, EvalFn&& ev, ResDtFn&& res_dt, So
   else if (cast.target_data_type) {
     const auto rt = res_dt(*cast.target_data_type);
     tw = std::max<uint32_t>(1u, rt.width), ts = rt.is_signed;
-  } else if (cast.width_expr)
-    if (const auto wv = CI64(ev(*cast.width_expr)); wv && *wv > 0)
-      tw = static_cast<uint32_t>(*wv);
+  } else if (cast.width_expr) {
+    const auto wv = CI64(ev(*cast.width_expr));
+    if (!wv || *wv <= 0 || *wv > 4096)
+      return nullptr;
+    tw = static_cast<uint32_t>(*wv);
+  }
   return CrvPureBuildCastNode(tw, ts, std::move(op), loc);
 }
 

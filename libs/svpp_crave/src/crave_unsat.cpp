@@ -3,8 +3,8 @@
 // =============================================================================
 //
 // Architectural invariants:
-//   * Strips synthetic internal constraint names (`__var_*`, `__pin_*`,
-//     `__p1_*`, `__size_cap_*`, `__cast_*`) and item `#N` suffixes so user
+//   * Strips synthetic internal constraint names (`$var_*`, `$pin_*`,
+//     `$p1_*`, `$size_cap_*`, `$cast_*`) and item `#N` suffixes so user
 //     diagnostics only report real constraint block names.
 //   * Excludes soft-only, `disable soft`-only, and `solve before`-only blocks
 //     from hard contradiction candidates via recursive `ItemHasAnyHard()`.
@@ -37,10 +37,9 @@ namespace {
 
 /// @brief Returns `true` for synthetic adapter-internal constraint names hidden from diagnostics.
 [[nodiscard]] bool IsInternalConstraintName(std::string_view name) noexcept {
-  return name.starts_with("__var_") || name.starts_with("__pin_") ||
-         name.starts_with("__p1_var_") || name.starts_with("__p1_pin_") ||
-         name.starts_with("__p1_block_") || name.starts_with("__size_cap_") ||
-         name.starts_with("__cast_");
+  return name.starts_with("$var_") || name.starts_with("$pin_") || name.starts_with("$p1_var_") ||
+         name.starts_with("$p1_pin_") || name.starts_with("$p1_block_") ||
+         name.starts_with("$size_cap_") || name.starts_with("$cast_");
 }
 
 /// @brief Strips the per-item `#N` disambiguation suffix to recover the owning block name.

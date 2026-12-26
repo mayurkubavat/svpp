@@ -3,12 +3,45 @@
  * @brief Class-type inference for CRV expressions (`InferClassDefOfExpr`), with transitive typedef
  * resolution, `#(...)` base fallback, and package-signal type-name lookup.
  */
+#include <algorithm>
 #include <unordered_set>
 
 #include "elab_bind_gen.hpp"
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
+
+struct ResolvedCrvFieldChain {
+  std::string dotted_name;
+  const ir::ClassFieldMeta* leaf = nullptr;
+};
+std::optional<ResolvedCrvFieldChain> ResolveCrvFieldChain(
+    const lang::Expr& expr, const ir::SimClassDef* root_cls,
+    const std::vector<ir::SimClassDef>& classes);
+std::pair<const lang::Expr*, std::vector<const lang::Expr*>> UnwindIndexExprChain(
+    const lang::Expr& expr);
+std::optional<std::pair<const lang::ResolvedStructField*, uint32_t>> LookupPackedStructTail(
+    const lang::ResolvedType& rt, const std::vector<std::string>& rev_tail) noexcept;
+std::pair<int64_t, int64_t> EffectivePackedBounds(const lang::ResolvedType& vt) noexcept;
+lang::ResolvedType ResolvedTypeFromStructField(const lang::ResolvedStructField& sf);
+std::optional<std::pair<uint32_t, uint32_t>> MapPackedBitIndex(const lang::ResolvedType& vt,
+                                                               int64_t sv_idx) noexcept;
+std::optional<std::pair<uint32_t, uint32_t>> MapPackedSliceBounds(const lang::ResolvedType& vt,
+                                                                  lang::SliceKind kind, int64_t lv,
+                                                                  int64_t rv) noexcept;
+std::optional<std::pair<ir::ConstraintExprPtr, uint32_t>> BuildDynamicShift(
+    const lang::ResolvedType& vt, ir::ConstraintExprPtr idx_e,
+    std::optional<std::pair<lang::SliceKind, uint32_t>> slice_spec, SourceLoc loc);
+std::optional<int64_t> CrvPureConstI64(const ir::ConstraintExprPtr& e) noexcept;
+ir::ConstraintExprPtr CrvPureFoldB(ir::CBinaryOp op, ir::ConstraintExprPtr lhs,
+                                   ir::ConstraintExprPtr rhs, SourceLoc loc);
+ir::ConstraintExprPtr CrvPureFoldSlice(ir::ConstraintExprPtr base, uint32_t msb, uint32_t lsb,
+                                       SourceLoc loc);
+ir::ConstraintExprPtr CrvFoldSafeOobSlice(ir::ConstraintExprPtr be, uint32_t base_w, int64_t emsb,
+                                          int64_t elsb, lang::SliceKind kind, int64_t lv,
+                                          int64_t rv, SourceLoc loc);
+ir::ConstraintExprPtr CrvPureCastFor(ir::ConstraintExprPtr val, uint32_t w, bool sgn);
+uint32_t InferConstraintExprWidth(const ir::ConstraintExpr& ce) noexcept;
 
 const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::optional<size_t> sidx,
                                                     const LocalFrameBuilder* fb) const {
@@ -506,6 +539,226 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
     }
   }
   return nullptr;
+}
+
+std::optional<lang::ResolvedType> Lowerer::ResolveCrvBasePackedType(
+    const lang::Expr& base_ast, const ir::SimClassDef* target_cls, std::optional<size_t> sidx,
+    const LocalFrameBuilder* fb) const {
+  constexpr uint32_t kMaxCrvPackedWidth = 4096u;
+  auto valid_packed = [&](const lang::ResolvedType& rt) -> std::optional<lang::ResolvedType> {
+    if (!rt.is_packed || rt.width == 0u || rt.width > kMaxCrvPackedWidth) {
+      return std::nullopt;
+    }
+    return rt;
+  };
+  auto resolve_field_rt =
+      [&](const lang::Expr& e,
+          const ResolvedCrvFieldChain& ch) -> std::optional<lang::ResolvedType> {
+    const ir::SimClassDef* owner = target_cls;
+    if (ch.dotted_name.find('.') != std::string::npos) {
+      if (const auto* pm = std::get_if<lang::MemberExpr>(&e.node); pm && pm->base) {
+        if (const auto pc = ResolveCrvFieldChain(*pm->base, target_cls, design_.classes);
+            pc.has_value() && pc->leaf->class_id.IsValid() &&
+            pc->leaf->class_id.Index() < design_.classes.size()) {
+          owner = &design_.classes[pc->leaf->class_id.Index()];
+        }
+      }
+    }
+    if (owner != nullptr && owner->id.Index() < class_field_types_.size()) {
+      if (const auto it = class_field_types_[owner->id.Index()].find(ch.leaf->name);
+          it != class_field_types_[owner->id.Index()].end()) {
+        return valid_packed(it->second);
+      }
+    }
+    return std::nullopt;
+  };
+
+  // 1. Class field / nested sub-object field.
+  if (const auto ch = ResolveCrvFieldChain(base_ast, target_cls, design_.classes);
+      ch.has_value() && !ch->leaf->class_id.IsValid())
+    if (auto rt = resolve_field_rt(base_ast, *ch))
+      return rt;
+  // 2. IndexExpr: unpacked array element (`arr[i]`) or 2D packed array outer element (`p[i]`).
+  if (const auto* ix = std::get_if<lang::IndexExpr>(&base_ast.node); ix && ix->base) {
+    auto [arr_base, idxs] = UnwindIndexExprChain(base_ast);
+    if (arr_base != nullptr && !idxs.empty())
+      if (const auto ch = ResolveCrvFieldChain(*arr_base, target_cls, design_.classes);
+          ch.has_value() && !ch->leaf->class_id.IsValid() &&
+          (ch->leaf->is_array || ch->leaf->hvl_kind == ir::HvlKind::kQueue ||
+           ch->leaf->hvl_kind == ir::HvlKind::kDynArray) &&
+          idxs.size() == std::max<size_t>(1u, ch->leaf->unpacked_dims.size()))
+        if (auto rt = resolve_field_rt(*arr_base, *ch))
+          return rt;
+    if (auto outer_rt = ResolveCrvBasePackedType(*ix->base, target_cls, sidx, fb);
+        outer_rt && outer_rt->packed_elem_width > 0u && outer_rt->packed_dims.size() == 2u) {
+      lang::ResolvedType inner_rt;
+      inner_rt.is_packed = true;
+      inner_rt.width = outer_rt->packed_elem_width;
+      inner_rt.msb = outer_rt->packed_dims[1].first;
+      inner_rt.lsb = outer_rt->packed_dims[1].second;
+      inner_rt.is_signed = outer_rt->is_signed;
+      return valid_packed(inner_rt);
+    }
+  }
+  // 3. Packed struct member chain (`pkt.hi` / `arr[i].hi`) and object-array member (`objs[i].f`).
+  if (std::holds_alternative<lang::MemberExpr>(base_ast.node)) {
+    std::vector<std::string> tail;
+    const lang::Expr* cur = &base_ast;
+    while (const auto* m = cur ? std::get_if<lang::MemberExpr>(&cur->node) : nullptr) {
+      tail.push_back(m->member);
+      cur = m->base.get();
+      if (!cur)
+        continue;
+      if (auto root_rt = ResolveCrvBasePackedType(*cur, target_cls, sidx, fb))
+        if (const auto sf = LookupPackedStructTail(*root_rt, tail); sf.has_value())
+          return valid_packed(ResolvedTypeFromStructField(*sf->first));
+      if (std::holds_alternative<lang::IndexExpr>(cur->node)) {
+        auto [arr_base, idxs] = UnwindIndexExprChain(*cur);
+        if (const auto ch = (arr_base && !idxs.empty())
+                                ? ResolveCrvFieldChain(*arr_base, target_cls, design_.classes)
+                                : std::nullopt;
+            ch && ch->leaf->class_id.IsValid() &&
+            ch->leaf->class_id.Index() < design_.classes.size()) {
+          const ir::SimClassDef* ec = &design_.classes[ch->leaf->class_id.Index()];
+          for (auto it = tail.rbegin(); it != tail.rend() && ec != nullptr; ++it) {
+            const auto fit = ec->field_index.find(*it);
+            if (fit == ec->field_index.end())
+              break;
+            const ir::ClassFieldMeta& fm = ec->fields[fit->second];
+            if (std::next(it) == tail.rend()) {
+              if (!fm.class_id.IsValid() && ec->id.Index() < class_field_types_.size())
+                if (const auto tit = class_field_types_[ec->id.Index()].find(fm.name);
+                    tit != class_field_types_[ec->id.Index()].end())
+                  return valid_packed(tit->second);
+            } else {
+              ec = (fm.class_id.IsValid() && fm.class_id.Index() < design_.classes.size())
+                       ? &design_.classes[fm.class_id.Index()]
+                       : nullptr;
+            }
+          }
+        }
+      }
+    }
+  }
+  // 4. Procedural local / static variable (`std::randomize(x) with { x[hi:lo] ... }`).
+  if (const auto* id = std::get_if<lang::IdentExpr>(&base_ast.node);
+      id && id->package_scope.empty() && id->scope_chain.empty()) {
+    if (fb != nullptr) {
+      if (const auto it = fb->type_by_name.find(id->name); it != fb->type_by_name.end())
+        return valid_packed(it->second);
+      if (const auto it = fb->static_types.find(id->name); it != fb->static_types.end())
+        return valid_packed(it->second);
+    }
+    if (sidx.has_value())
+      if (const auto sid = LookupScopeSignal(*sidx, id->name);
+          sid.has_value() && sid->Index() < design_.signals.size()) {
+        const ir::SimSignal& sig = design_.signals[sid->Index()];
+        if (sig.hvl_kind == ir::HvlKind::kNone && sig.width > 0u) {
+          lang::ResolvedType rt;
+          rt.is_packed = true;
+          rt.width = sig.width;
+          rt.msb = sig.msb;
+          rt.lsb = sig.lsb;
+          rt.is_signed = sig.is_signed;
+          return valid_packed(rt);
+        }
+      }
+  }
+  return std::nullopt;
+}
+
+Result<ir::ConstraintExprPtr> Lowerer::LowerCrvPackedBitOrSlice(
+    const lang::Expr& base_ast, ir::ConstraintExprPtr base_e,
+    std::optional<lang::SliceKind> slice_kind, ir::ConstraintExprPtr idx_or_lhs,
+    ir::ConstraintExprPtr rhs_opt, const ir::SimClassDef* target_cls, std::optional<size_t> sidx,
+    const LocalFrameBuilder* fb, SourceLoc loc) const {
+  constexpr int64_t kMaxSliceW = 4096;
+  auto mk = [&](ir::ConstraintExprVariant v) {
+    return std::make_shared<ir::ConstraintExpr>(
+        ir::ConstraintExpr{.node = std::move(v), .loc = loc});
+  };
+  const std::optional<lang::ResolvedType> rt_opt =
+      ResolveCrvBasePackedType(base_ast, target_cls, sidx, fb);
+  const uint32_t base_w = rt_opt.has_value()
+                              ? rt_opt->width
+                              : std::max<uint32_t>(1u, InferConstraintExprWidth(*base_e));
+
+  // Case 1: Bit-select (`base[idx]`).
+  if (!slice_kind.has_value()) {
+    if (const auto ci = CrvPureConstI64(idx_or_lhs); ci.has_value()) {
+      if (rt_opt.has_value()) {
+        if (const auto mapped = MapPackedBitIndex(*rt_opt, *ci)) {
+          return CrvPureFoldSlice(std::move(base_e), mapped->first, mapped->second, loc);
+        }
+        const uint32_t oob_w = (rt_opt->packed_elem_width > 0u && rt_opt->packed_dims.size() == 2u)
+                                   ? rt_opt->packed_elem_width
+                                   : 1u;
+        return mk(ir::CConstExpr{Logic4::Zero(oob_w, false)});
+      }
+      if (*ci < 0 || *ci >= static_cast<int64_t>(base_w)) {
+        return mk(ir::CConstExpr{Logic4::Zero(1u, false)});
+      }
+      const auto bit = static_cast<uint32_t>(*ci);
+      return CrvPureFoldSlice(std::move(base_e), bit, bit, loc);
+    }
+    // Dynamic bit-select (`foreach` iterator or `rand` variable). Pass `idx_or_lhs` by copy so a
+    // `std::nullopt` fallback never dereferences a moved-from pointer.
+    if (rt_opt.has_value()) {
+      if (auto dyn = BuildDynamicShift(*rt_opt, idx_or_lhs, std::nullopt, loc)) {
+        return CrvPureFoldSlice(
+            CrvPureFoldB(ir::CBinaryOp::kShr, std::move(base_e), std::move(dyn->first), loc),
+            dyn->second - 1u, 0u, loc);
+      }
+    }
+    return CrvPureFoldSlice(
+        CrvPureFoldB(ir::CBinaryOp::kShr, std::move(base_e), std::move(idx_or_lhs), loc), 0u, 0u,
+        loc);
+  }
+
+  // Case 2: Part-select / indexed part-select (`base[lhs:rhs]`, `base[lhs +: rhs]`, `base[lhs -:
+  // rhs]`).
+  const lang::SliceKind kind = *slice_kind;
+  const auto lv = CrvPureConstI64(idx_or_lhs);
+  const auto rv = CrvPureConstI64(rhs_opt);
+  if (lv.has_value() && rv.has_value()) {
+    if (rt_opt.has_value()) {
+      if (const auto mapped = MapPackedSliceBounds(*rt_opt, kind, *lv, *rv)) {
+        return CrvPureFoldSlice(std::move(base_e), mapped->first, mapped->second, loc);
+      }
+    }
+    const auto [emsb, elsb] = rt_opt.has_value()
+                                  ? EffectivePackedBounds(*rt_opt)
+                                  : std::make_pair(static_cast<int64_t>(base_w) - 1, int64_t{0});
+    if (auto res = CrvFoldSafeOobSlice(std::move(base_e), base_w, emsb, elsb, kind, *lv, *rv, loc))
+      return res;
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration, "part-select width out of range in constraint", loc));
+  }
+
+  // Dynamic indexed part-select (`base[k +: w]` / `base[k -: w]`). Pass `idx_or_lhs` by copy so a
+  // `std::nullopt` fallback (e.g. `w > base_w`) never dereferences a moved-from pointer.
+  if ((kind == lang::SliceKind::kIndexedPlus || kind == lang::SliceKind::kIndexedMinus) &&
+      rv.has_value() && *rv > 0 && *rv <= kMaxSliceW) {
+    const auto w = static_cast<uint32_t>(*rv);
+    if (rt_opt.has_value()) {
+      if (auto dyn = BuildDynamicShift(*rt_opt, idx_or_lhs, std::make_pair(kind, w), loc)) {
+        return CrvPureFoldSlice(
+            CrvPureFoldB(ir::CBinaryOp::kShr, std::move(base_e), std::move(dyn->first), loc),
+            dyn->second - 1u, 0u, loc);
+      }
+    }
+    ir::ConstraintExprPtr sh =
+        (kind == lang::SliceKind::kIndexedPlus)
+            ? std::move(idx_or_lhs)
+            : CrvPureFoldB(
+                  ir::CBinaryOp::kSub, std::move(idx_or_lhs),
+                  mk(ir::CConstExpr{Logic4::FromI64(32u, static_cast<int64_t>(w - 1u), true)}),
+                  loc);
+    return CrvPureFoldSlice(
+        CrvPureFoldB(ir::CBinaryOp::kShr, std::move(base_e), std::move(sh), loc), w - 1u, 0u, loc);
+  }
+  return std::unexpected(
+      Error::Make(ErrorCode::kElaboration, "non-constant part-select bounds in constraint", loc));
 }
 
 }  // namespace svpp::frontend::detail

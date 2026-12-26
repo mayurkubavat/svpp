@@ -183,14 +183,18 @@ void CollectConstraintVarNames(const ir::ConstraintExpr& expr,
 void EmitConstraintNode(LowerContext& lc, const std::string& block_name, const crave::NodePtr& body,
                         const crave::NodePtr& guard, bool is_soft,
                         const std::unordered_set<std::string>* soft_vars = nullptr) {
+  if (lc.state_refs != nullptr && lc.state_refs->unsupported) {
+    return;
+  }
   crave::NodePtr full =
       guard ? crave::NodePtr(new crave::LogicalOrOpr(new crave::NotOpr(guard), body)) : body;
   crave::FixWidthVisitor fwv;
   crave::NodePtr fixed(fwv.fixWidth(*full));
   const int cid = lc.AllocLocalConstraintId();
-  const std::string cname =
+  const std::string raw_name =
       (lc.item_seq == 0u) ? block_name : fmt::format("{}#{}", block_name, lc.item_seq);
   ++lc.item_seq;
+  const std::string cname = lc.AllocUniqueConstraintName(raw_name);
   lc.cm.makeConstraint(cname, cid, fixed, &lc.ctx, is_soft, false);
   if (is_soft && soft_vars != nullptr) {
     for (const std::string& vname : *soft_vars) {
@@ -230,7 +234,7 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
       int64_t wval = 1;
       if (di.weight != nullptr) {
         const auto w_opt =
-            TryEvalConstI64(*di.weight, dist_fold_state, lc.iter_env, lc.array_sizes);
+            TryEvalConstI64(*di.weight, dist_fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
         if (!w_opt.has_value() && lc.state_refs != nullptr) {
           lc.state_refs->unsupported = true;
           return OkStatus();
@@ -272,11 +276,13 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
       return std::unexpected(
           Error::Make(ErrorCode::kRuntime, "malformed dist item missing bound or weight", loc));
     }
-    const auto lo_opt = TryEvalConstI64(*di.low, dist_fold_state, lc.iter_env, lc.array_sizes);
-    const auto hi_opt =
-        di.high != nullptr ? TryEvalConstI64(*di.high, dist_fold_state, lc.iter_env, lc.array_sizes)
-                           : lo_opt;
-    const auto w_opt = TryEvalConstI64(*di.weight, dist_fold_state, lc.iter_env, lc.array_sizes);
+    const auto lo_opt =
+        TryEvalConstI64(*di.low, dist_fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
+    const auto hi_opt = di.high != nullptr ? TryEvalConstI64(*di.high, dist_fold_state, lc.iter_env,
+                                                             lc.array_sizes, &lc.vars)
+                                           : lo_opt;
+    const auto w_opt =
+        TryEvalConstI64(*di.weight, dist_fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
     if (!lo_opt.has_value() || !hi_opt.has_value() || !w_opt.has_value()) {
       if (lc.state_refs != nullptr) {
         lc.state_refs->unsupported = true;
@@ -296,7 +302,21 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
                                            : crave::dist_weight_kind::per_value;
     if (w_u64 > 0u) {
       has_nonzero = true;
-      if (vi.is_signed) {
+      if (vi.width == 1u && vi.is_signed) {
+        // CRAVE represents 1-bit signed terminals as Z3 Bool (`false`==0, `true`==-1).
+        const int64_t lo = std::min(*lo_opt, *hi_opt);
+        const int64_t hi = std::max(*lo_opt, *hi_opt);
+        const bool inc_neg1 = (lo <= -1 && -1 <= hi);
+        const bool inc_zero = (lo <= 0 && 0 <= hi);
+        if (inc_neg1) {
+          crave::NodePtr rn(new crave::EqualOpr(vi.node, new crave::Constant(true)));
+          in_ranges = in_ranges ? crave::NodePtr(new crave::LogicalOrOpr(in_ranges, rn)) : rn;
+        }
+        if (inc_zero) {
+          crave::NodePtr rn(new crave::EqualOpr(vi.node, new crave::Constant(false)));
+          in_ranges = in_ranges ? crave::NodePtr(new crave::LogicalOrOpr(in_ranges, rn)) : rn;
+        }
+      } else if (vi.is_signed) {
         const int64_t lo = std::min(*lo_opt, *hi_opt);
         const int64_t hi = std::max(*lo_opt, *hi_opt);
         sdist(crave::weighted_range<int64_t>(lo, hi, w_u64, wk));
@@ -332,6 +352,19 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
   }
 
   // Register `DynamicDistRefExpr` into `vcon` using CRAVE's Context protocol.
+  const bool is_bool_1s = (vi.width == 1u && vi.is_signed);
+  if (is_bool_1s) {
+    // 1-bit signed terminals are Z3 Bool in CRAVE; emit the exact membership constraint directly.
+    const bool soft = block_soft || node.is_soft;
+    std::unordered_set<std::string> svars;
+    if (soft) {
+      CollectConstraintVarNames(*node.target, svars);
+    }
+    EmitConstraintNode(lc, bname,
+                       in_ranges ? in_ranges : crave::NodePtr(new crave::Constant(false)), guard,
+                       soft, soft ? &svars : nullptr);
+    return OkStatus();
+  }
   const int tmp_id = lc.AllocLocalVarId();
   crave::NodePtr tmp_var = lc.ctx.new_var(static_cast<unsigned>(tmp_id), vi.width, vi.is_signed);
   auto ref_expr = std::make_shared<DynamicDistRefExpr>(std::move(sdist), std::move(udist), vi.width,
@@ -394,7 +427,8 @@ void ResolveSolveOrderExprVars(const ir::ConstraintExpr& expr, LowerContext& lc,
           static const std::unordered_map<std::string, Logic4> kEmptyStateVals;
           const auto& fold_state =
               (lc.state_refs != nullptr) ? kEmptyStateVals : lc.req.state_values;
-          const auto cidx = TryEvalConstI64(*node.index, fold_state, lc.iter_env, lc.array_sizes);
+          const auto cidx =
+              TryEvalConstI64(*node.index, fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
           if (!cidx.has_value()) {
             if (lc.state_refs != nullptr) {
               lc.state_refs->unsupported = true;
@@ -499,9 +533,45 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
           std::vector<int> after_ids;
           collect_side(node.before_exprs, node.before, before_ids);
           collect_side(node.after_exprs, node.after, after_ids);
+          // CRAVE's `SolveOrder` only supports `<= 64`-bit `before` variables and rejects cycles.
+          auto before_width_ok = [&](int bid) -> bool {
+            for (const auto& [vname, vi] : lc.vars) {
+              (void)vname;
+              if (vi.id == bid) {
+                return vi.width <= 64u;
+              }
+            }
+            return true;
+          };
+          auto would_create_cycle = [&](int src, int dst) -> bool {
+            if (src == dst) {
+              return true;
+            }
+            std::unordered_set<int> visited;
+            std::vector<int> worklist{dst};
+            visited.insert(dst);
+            while (!worklist.empty()) {
+              const int cur = worklist.back();
+              worklist.pop_back();
+              for (const auto& [u, v] : lc.solve_order.pairs()) {
+                if (u == cur) {
+                  if (v == src) {
+                    return true;
+                  }
+                  if (visited.insert(v).second) {
+                    worklist.push_back(v);
+                  }
+                }
+              }
+            }
+            return false;
+          };
           for (int bid : before_ids) {
+            if (!before_width_ok(bid)) {
+              continue;
+            }
             for (int aid : after_ids) {
-              if (bid != aid) {
+              if (bid != aid && !would_create_cycle(bid, aid)) {
                 lc.solve_order.add(bid, aid);
               }
             }

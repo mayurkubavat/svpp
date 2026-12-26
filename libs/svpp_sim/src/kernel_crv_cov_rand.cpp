@@ -263,9 +263,17 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
   const bool needs_adhoc_root =
       (root_ccir == nullptr && (!only_set.empty() || re.inline_constraint.has_value())) ||
       (root_ccir != nullptr && promotes_non_rand);
+  auto is_shadowed_field = [](const ir::SimClassDef& def, const ir::ClassFieldMeta& fm,
+                              size_t idx) noexcept {
+    const auto fit = def.field_index.find(fm.name);
+    return fit != def.field_index.end() && fit->second != idx;
+  };
   if (needs_adhoc_root) {
     req.class_id = ClassId::Invalid();
-    for (const ir::ClassFieldMeta& fm : cdef.fields) {
+    for (size_t fi = 0u; fi < cdef.fields.size(); ++fi) {
+      const ir::ClassFieldMeta& fm = cdef.fields[fi];
+      if (is_shadowed_field(cdef, fm, fi))
+        continue;
       if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid()) {
         continue;
       }
@@ -331,6 +339,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
   bool has_non_null_handle = false;
   for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
     const ir::ClassFieldMeta& fm = cdef.fields[i];
+    if (is_shadowed_field(cdef, fm, i))
+      continue;
     if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid() &&
         obj->fields[i].AsHandle() != 0u) {
       has_non_null_handle = true;
@@ -361,6 +371,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
       std::vector<ChildHandle> children;
       for (size_t i = 0; i < pcdef.fields.size() && i < pobj->fields.size(); ++i) {
         const ir::ClassFieldMeta& fm = pcdef.fields[i];
+        if (is_shadowed_field(pcdef, fm, i))
+          continue;
         const bool scalar_obj = (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid());
         const bool array_obj = is_obj_array_field(fm);
         if (!scalar_obj && !array_obj) {
@@ -487,6 +499,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
 
         for (size_t i = 0; i < scdef.fields.size() && i < sobj->fields.size(); ++i) {
           const ir::ClassFieldMeta& sfm = scdef.fields[i];
+          if (is_shadowed_field(scdef, sfm, i))
+            continue;
           if (sfm.class_id.IsValid() && sfm.hvl_kind == ir::HvlKind::kClassObject) {
             continue;
           }
@@ -562,7 +576,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
 
   for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
     const ir::ClassFieldMeta& fm = cdef.fields[i];
-    if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid()) {
+    if (is_shadowed_field(cdef, fm, i) ||
+        (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid())) {
       continue;
     }
     if (fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
@@ -666,8 +681,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
   if (obj != nullptr && !re.check_only) {
     for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
       const ir::ClassFieldMeta& fm = cdef.fields[i];
-      if (fm.class_id.IsValid()) {
-        // IEEE 1800-2023 §18.4: Randomization shall never overwrite an object handle.
+      if (is_shadowed_field(cdef, fm, i) || fm.class_id.IsValid()) {
+        // IEEE 1800-2023 §18.4: Randomization shall never overwrite an object handle or shadowed
+        // base field.
         continue;
       }
       if (!only_set.empty()) {
@@ -713,7 +729,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
       const ir::SimClassDef& scdef = design.classes[nested.cid.Index()];
       for (size_t i = 0; i < scdef.fields.size() && i < sobj->fields.size(); ++i) {
         const ir::ClassFieldMeta& sfm = scdef.fields[i];
-        if (sfm.class_id.IsValid() || sfm.rand_qual == ir::RandQualifier::kNone) {
+        if (is_shadowed_field(scdef, sfm, i) || sfm.class_id.IsValid() ||
+            sfm.rand_qual == ir::RandQualifier::kNone) {
           continue;
         }
         if (const auto mit = sobj->field_rand_mode.find(sfm.name);

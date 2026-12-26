@@ -238,4 +238,68 @@ TEST(SvppCraveTest, SimOnlyStillRejectsCrvConstructs) {
   EXPECT_EQ(res.error().CliExitCode(), svpp::ExitCode::kUnsupported);
 }
 
+TEST(SvppCraveTest, DirectIrOutOfBoundsAndInvalidSliceAndCastGuards) {
+  using namespace svpp::ir;
+  using svpp::sim::SolveRequest;
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 77});
+
+  auto mk = [](ConstraintExprVariant v) {
+    return std::make_shared<ConstraintExpr>(
+        ConstraintExpr{.node = std::move(v), .loc = svpp::SourceLoc::Unknown()});
+  };
+
+  // 1. Partial OOB slice (`x[11:4] == 8'h05` on 8-bit `x`) zero-extends cleanly instead of
+  // throwing `z3::exception("invalid extract application")`.
+  {
+    SolveRequest req;
+    req.adhoc_fields.push_back(
+        RandFieldDecl{.name = "x", .width = 8, .is_signed = false, .qual = RandQualifier::kRand});
+    ConstraintBlockIR blk;
+    blk.name = "oob_slice";
+    auto sl = mk(CSliceExpr{.base = mk(CVarRefExpr{"x", 8, false}), .msb = 11, .lsb = 4});
+    auto eq = mk(CBinaryExpr{CBinaryOp::kEq, sl, mk(CConstExpr{svpp::Logic4::FromU64(8, 0x05)})});
+    blk.items.push_back(ConstraintItem{.node = ConstraintExprItem{.expr = eq}});
+    req.inline_constraints.push_back(std::move(blk));
+    auto res = solver->Solve(req);
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    ASSERT_TRUE(res->sat);
+    EXPECT_EQ((res->assignments.at("x").ToU64().value_or(0) >> 4u) & 0xFu, 0x5u);
+  }
+
+  // 2. Inverted slice (`msb < lsb`) returns clean runtime error instead of crashing Z3.
+  {
+    SolveRequest req;
+    req.adhoc_fields.push_back(
+        RandFieldDecl{.name = "x", .width = 8, .is_signed = false, .qual = RandQualifier::kRand});
+    ConstraintBlockIR blk;
+    blk.name = "bad_slice";
+    auto sl = mk(CSliceExpr{.base = mk(CVarRefExpr{"x", 8, false}), .msb = 2, .lsb = 5});
+    auto eq = mk(CBinaryExpr{CBinaryOp::kEq, sl, mk(CConstExpr{svpp::Logic4::FromU64(4, 0)})});
+    blk.items.push_back(ConstraintItem{.node = ConstraintExprItem{.expr = eq}});
+    req.inline_constraints.push_back(std::move(blk));
+    auto res = solver->Solve(req);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, svpp::ErrorCode::kRuntime);
+  }
+
+  // 3. Oversized cast width (`target_width > 4096`) returns clean runtime error instead of
+  // triggering Z3 vector overflow / SIGBUS.
+  {
+    SolveRequest req;
+    req.adhoc_fields.push_back(
+        RandFieldDecl{.name = "x", .width = 8, .is_signed = false, .qual = RandQualifier::kRand});
+    ConstraintBlockIR blk;
+    blk.name = "bad_cast";
+    auto cs = mk(CCastExpr{.target_width = 1'000'000u,
+                           .target_signed = false,
+                           .operand = mk(CVarRefExpr{"x", 8, false})});
+    auto eq = mk(CBinaryExpr{CBinaryOp::kEq, cs, mk(CConstExpr{svpp::Logic4::FromU64(32, 0)})});
+    blk.items.push_back(ConstraintItem{.node = ConstraintExprItem{.expr = eq}});
+    req.inline_constraints.push_back(std::move(blk));
+    auto res = solver->Solve(req);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, svpp::ErrorCode::kRuntime);
+  }
+}
+
 }  // namespace

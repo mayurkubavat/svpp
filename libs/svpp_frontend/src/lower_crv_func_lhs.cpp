@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -28,16 +29,7 @@ ir::ConstraintExprPtr CrvPureFoldT(ir::ConstraintExprPtr c, ir::ConstraintExprPt
 ir::ConstraintExprPtr CrvPureFoldSlice(ir::ConstraintExprPtr base, uint32_t msb, uint32_t lsb,
                                        SourceLoc loc);
 ir::ConstraintExprPtr CrvPureCastFor(ir::ConstraintExprPtr val, uint32_t w, bool sgn);
-
-namespace {
-
-constexpr uint32_t kMaxCrvPureWidth = 4096u;
-using CEPtr = ir::ConstraintExprPtr;
-using PureVT = std::unordered_map<std::string, lang::ResolvedType>;
-
-CEPtr Mk(ir::ConstraintExprVariant v, SourceLoc loc) {
-  return std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{.node = std::move(v), .loc = loc});
-}
+uint32_t InferConstraintExprWidth(const ir::ConstraintExpr& ce) noexcept;
 
 std::pair<int64_t, int64_t> EffectivePackedBounds(const lang::ResolvedType& vt) noexcept {
   const int64_t hi = std::max<int64_t>(vt.msb, vt.lsb);
@@ -66,6 +58,18 @@ lang::ResolvedType ResolvedTypeFromStructField(const lang::ResolvedStructField& 
   }
   return rt;
 }
+
+namespace {
+
+constexpr uint32_t kMaxCrvPureWidth = 4096u;
+using CEPtr = ir::ConstraintExprPtr;
+using PureVT = std::unordered_map<std::string, lang::ResolvedType>;
+
+CEPtr Mk(ir::ConstraintExprVariant v, SourceLoc loc) {
+  return std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{.node = std::move(v), .loc = loc});
+}
+
+}  // namespace
 
 std::optional<std::pair<uint32_t, uint32_t>> MapPackedBitIndex(const lang::ResolvedType& vt,
                                                                int64_t sv_idx) noexcept {
@@ -154,6 +158,8 @@ std::optional<std::pair<uint32_t, uint32_t>> MapPackedSliceBounds(const lang::Re
   return std::nullopt;
 }
 
+namespace {
+
 CEPtr MakeSubI64(CEPtr a, int64_t c, SourceLoc loc) {
   if (c == 0) {
     return a;
@@ -166,6 +172,8 @@ CEPtr MakeConstSubExpr(int64_t c, CEPtr b, SourceLoc loc) {
   return CrvPureFoldB(ir::CBinaryOp::kSub, Mk(ir::CConstExpr{Logic4::FromI64(32u, c, true)}, loc),
                       std::move(b), loc);
 }
+
+}  // namespace
 
 std::optional<std::pair<CEPtr, uint32_t>> BuildDynamicShift(
     const lang::ResolvedType& vt, CEPtr idx_e,
@@ -211,6 +219,8 @@ std::optional<std::pair<CEPtr, uint32_t>> BuildDynamicShift(
   }
   return std::make_pair(CrvPureCastFor(std::move(sh), 32u, false), w);
 }
+
+namespace {
 
 struct ResolvedPureTargetBase {
   std::string root_name;
@@ -393,12 +403,83 @@ CEPtr CrvPureEvalIndexExpr(const lang::Expr& base_ast, CEPtr be, CEPtr ie, const
       }
     }
   }
-  if (const auto bi = CrvPureConstI64(ie); bi && *bi >= 0 && *bi < kMaxCrvPureWidth) {
+  const uint32_t bw = std::max<uint32_t>(1u, InferConstraintExprWidth(*be));
+  if (const auto bi = CrvPureConstI64(ie)) {
+    if (*bi < 0 || *bi >= static_cast<int64_t>(bw)) {
+      return Mk(ir::CConstExpr{Logic4::Zero(1u, false)}, loc);
+    }
     const auto u = static_cast<uint32_t>(*bi);
     return CrvPureFoldSlice(std::move(be), u, u, loc);
   }
   return CrvPureFoldSlice(CrvPureFoldB(ir::CBinaryOp::kShr, std::move(be), std::move(ie), loc), 0u,
                           0u, loc);
+}
+
+/// @brief Overflow-safe static slice over a packed base of `(base_w, emsb, elsb)`, zero-padding
+/// any out-of-bounds bits per IEEE 1800-2023 §11.5.1. Returns `nullptr` only if slice width is
+/// outside `[1, 4096]`.
+ir::ConstraintExprPtr CrvFoldSafeOobSlice(ir::ConstraintExprPtr be, uint32_t base_w, int64_t emsb,
+                                          int64_t elsb, lang::SliceKind kind, int64_t lv,
+                                          int64_t rv, SourceLoc loc) {
+  const bool asc = (emsb < elsb);
+  const int64_t d_lo = std::min(emsb, elsb);
+  const int64_t d_hi = std::max(emsb, elsb);
+  uint32_t sw = 0u;
+  int64_t sv_lo = 0;
+  int64_t sv_hi = 0;
+  if (kind == lang::SliceKind::kConstRange) {
+    sv_lo = std::min(lv, rv);
+    sv_hi = std::max(lv, rv);
+    const uint64_t span = static_cast<uint64_t>(sv_hi) - static_cast<uint64_t>(sv_lo);
+    if (span >= kMaxCrvPureWidth) {
+      return nullptr;
+    }
+    sw = static_cast<uint32_t>(span + 1u);
+  } else {
+    if (rv <= 0 || rv > static_cast<int64_t>(kMaxCrvPureWidth)) {
+      return nullptr;
+    }
+    sw = static_cast<uint32_t>(rv);
+    const int64_t wm1 = rv - 1;
+    if (kind == lang::SliceKind::kIndexedPlus) {
+      if (lv > std::numeric_limits<int64_t>::max() - wm1) {
+        return Mk(ir::CConstExpr{Logic4::Zero(sw, false)}, loc);
+      }
+      sv_lo = lv;
+      sv_hi = lv + wm1;
+    } else {
+      if (lv < std::numeric_limits<int64_t>::min() + wm1) {
+        return Mk(ir::CConstExpr{Logic4::Zero(sw, false)}, loc);
+      }
+      sv_hi = lv;
+      sv_lo = lv - wm1;
+    }
+  }
+  // Short-circuit completely out-of-bounds ranges before subtracting `elsb` (prevents overflow).
+  if (sv_hi < d_lo || sv_lo > d_hi) {
+    return Mk(ir::CConstExpr{Logic4::Zero(sw, false)}, loc);
+  }
+  const int64_t ov_sv_lo = std::max(d_lo, sv_lo);
+  const int64_t ov_sv_hi = std::min(d_hi, sv_hi);
+  const int64_t ov_lo = !asc ? (ov_sv_lo - elsb) : (elsb - ov_sv_hi);
+  const int64_t ov_hi = !asc ? (ov_sv_hi - elsb) : (elsb - ov_sv_lo);
+  if (ov_lo < 0 || ov_hi < ov_lo || ov_hi >= static_cast<int64_t>(base_w)) {
+    return Mk(ir::CConstExpr{Logic4::Zero(sw, false)}, loc);
+  }
+  auto part = CrvPureFoldSlice(std::move(be), static_cast<uint32_t>(ov_hi),
+                               static_cast<uint32_t>(ov_lo), loc);
+  const uint32_t ov_w = static_cast<uint32_t>(ov_hi - ov_lo + 1);
+  if (ov_w == sw) {
+    return part;
+  }
+  part = CrvPureCastFor(std::move(part), sw, false);
+  const uint64_t shift_lo = !asc ? (static_cast<uint64_t>(ov_sv_lo) - static_cast<uint64_t>(sv_lo))
+                                 : (static_cast<uint64_t>(sv_hi) - static_cast<uint64_t>(ov_sv_hi));
+  if (shift_lo > 0u) {
+    part = CrvPureFoldB(ir::CBinaryOp::kShl, std::move(part),
+                        Mk(ir::CConstExpr{Logic4::FromU64(32u, shift_lo, false)}, loc), loc);
+  }
+  return part;
 }
 
 CEPtr CrvPureEvalSliceExpr(const lang::Expr& base_ast, lang::SliceKind kind, CEPtr be, CEPtr le,
@@ -448,14 +529,10 @@ CEPtr CrvPureEvalSliceExpr(const lang::Expr& base_ast, lang::SliceKind kind, CEP
       }
     }
   }
+  const uint32_t bw = std::max<uint32_t>(1u, InferConstraintExprWidth(*be));
   if (lv.has_value() && rv.has_value()) {
-    lang::ResolvedType synth;
-    synth.is_packed = true;
-    synth.width = kMaxCrvPureWidth;
-    synth.msb = static_cast<int32_t>(kMaxCrvPureWidth - 1u);
-    synth.lsb = 0;
-    const auto mapped = MapPackedSliceBounds(synth, kind, *lv, *rv);
-    return mapped ? CrvPureFoldSlice(std::move(be), mapped->first, mapped->second, loc) : nullptr;
+    return CrvFoldSafeOobSlice(std::move(be), bw, static_cast<int64_t>(bw) - 1, 0, kind, *lv, *rv,
+                               loc);
   }
   if ((kind == lang::SliceKind::kIndexedPlus || kind == lang::SliceKind::kIndexedMinus) &&
       rv.has_value() && *rv > 0 && *rv <= static_cast<int64_t>(kMaxCrvPureWidth)) {

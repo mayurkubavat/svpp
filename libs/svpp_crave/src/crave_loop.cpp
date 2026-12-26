@@ -257,10 +257,11 @@ namespace {
 
 }  // namespace
 
-std::optional<int64_t> TryEvalConstI64(const ir::ConstraintExpr& expr,
-                                       const std::unordered_map<std::string, Logic4>& state_values,
-                                       const std::unordered_map<std::string, int64_t>& iter_env,
-                                       const std::unordered_map<std::string, size_t>& array_sizes) {
+std::optional<int64_t> TryEvalConstI64(
+    const ir::ConstraintExpr& expr, const std::unordered_map<std::string, Logic4>& state_values,
+    const std::unordered_map<std::string, int64_t>& iter_env,
+    const std::unordered_map<std::string, size_t>& array_sizes,
+    const std::unordered_map<std::string, VarInfo>* active_vars) {
   return std::visit(
       [&](const auto& node) -> std::optional<int64_t> {
         using T = std::decay_t<decltype(node)>;
@@ -270,6 +271,12 @@ std::optional<int64_t> TryEvalConstI64(const ir::ConstraintExpr& expr,
         } else if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
           if (const auto iit = iter_env.find(node.name); iit != iter_env.end()) {
             return WrapBitsI64(static_cast<uint64_t>(iit->second), node.width, node.is_signed);
+          }
+          if (active_vars != nullptr) {
+            if (const auto vit = active_vars->find(node.name);
+                vit != active_vars->end() && vit->second.is_rand) {
+              return std::nullopt;
+            }
           }
           if (const auto sit = state_values.find(node.name); sit != state_values.end()) {
             return static_cast<int64_t>(
@@ -288,7 +295,8 @@ std::optional<int64_t> TryEvalConstI64(const ir::ConstraintExpr& expr,
           if (!node.operand) {
             return std::nullopt;
           }
-          const auto v = TryEvalConstI64(*node.operand, state_values, iter_env, array_sizes);
+          const auto v =
+              TryEvalConstI64(*node.operand, state_values, iter_env, array_sizes, active_vars);
           if (!v.has_value()) {
             return std::nullopt;
           }
@@ -317,8 +325,10 @@ std::optional<int64_t> TryEvalConstI64(const ir::ConstraintExpr& expr,
           if (!node.lhs || !node.rhs) {
             return std::nullopt;
           }
-          const auto lv = TryEvalConstI64(*node.lhs, state_values, iter_env, array_sizes);
-          const auto rv = TryEvalConstI64(*node.rhs, state_values, iter_env, array_sizes);
+          const auto lv =
+              TryEvalConstI64(*node.lhs, state_values, iter_env, array_sizes, active_vars);
+          const auto rv =
+              TryEvalConstI64(*node.rhs, state_values, iter_env, array_sizes, active_vars);
           if (!lv.has_value() || !rv.has_value()) {
             return std::nullopt;
           }
@@ -422,18 +432,20 @@ std::optional<int64_t> TryEvalConstI64(const ir::ConstraintExpr& expr,
           if (!node.cond || !node.then_expr || !node.else_expr) {
             return std::nullopt;
           }
-          const auto cv = TryEvalConstI64(*node.cond, state_values, iter_env, array_sizes);
+          const auto cv =
+              TryEvalConstI64(*node.cond, state_values, iter_env, array_sizes, active_vars);
           if (!cv.has_value()) {
             return std::nullopt;
           }
           return TryEvalConstI64(*cv != 0 ? *node.then_expr : *node.else_expr, state_values,
-                                 iter_env, array_sizes);
+                                 iter_env, array_sizes, active_vars);
         } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
           if (!node.base || node.msb < node.lsb || node.msb >= 64u) {
             return std::nullopt;
           }
           const uint32_t sw = node.msb - node.lsb + 1u;
-          const auto bv = TryEvalConstI64(*node.base, state_values, iter_env, array_sizes);
+          const auto bv =
+              TryEvalConstI64(*node.base, state_values, iter_env, array_sizes, active_vars);
           if (!bv.has_value()) {
             return std::nullopt;
           }
@@ -442,7 +454,8 @@ std::optional<int64_t> TryEvalConstI64(const ir::ConstraintExpr& expr,
           if (!node.operand) {
             return std::nullopt;
           }
-          const auto ov = TryEvalConstI64(*node.operand, state_values, iter_env, array_sizes);
+          const auto ov =
+              TryEvalConstI64(*node.operand, state_values, iter_env, array_sizes, active_vars);
           if (!ov.has_value()) {
             return std::nullopt;
           }
@@ -456,7 +469,8 @@ std::optional<int64_t> TryEvalConstI64(const ir::ConstraintExpr& expr,
           if (!node.arg) {
             return std::nullopt;
           }
-          const auto av = TryEvalConstI64(*node.arg, state_values, iter_env, array_sizes);
+          const auto av =
+              TryEvalConstI64(*node.arg, state_values, iter_env, array_sizes, active_vars);
           if (!av.has_value()) {
             return std::nullopt;
           }
@@ -498,9 +512,12 @@ Result<crave::NodePtr> LowerLoopFoldExpr(LowerContext& lc, const ir::CLoopFoldEx
   static const std::unordered_map<std::string, Logic4> kEmptyStateVals;
   const auto& fold_state = (lc.state_refs != nullptr) ? kEmptyStateVals : lc.req.state_values;
 
-  const auto init_opt = TryEvalConstI64(*node.init_expr, fold_state, lc.iter_env, lc.array_sizes);
-  const auto limit_opt = TryEvalConstI64(*node.limit_expr, fold_state, lc.iter_env, lc.array_sizes);
-  const auto step_opt = TryEvalConstI64(*node.step_expr, fold_state, lc.iter_env, lc.array_sizes);
+  const auto init_opt =
+      TryEvalConstI64(*node.init_expr, fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
+  const auto limit_opt =
+      TryEvalConstI64(*node.limit_expr, fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
+  const auto step_opt =
+      TryEvalConstI64(*node.step_expr, fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
   if (!init_opt.has_value() || !limit_opt.has_value() || !step_opt.has_value()) {
     if (lc.state_refs != nullptr) {
       lc.state_refs->unsupported = true;

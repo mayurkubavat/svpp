@@ -474,24 +474,46 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
       }
     }
     SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr base_e, lower_sub(*ix->base));
-    const uint32_t bit_idx = static_cast<uint32_t>(
-        EvalStaticLogic(*ix->index, eval_sidx, fb).value_or(Logic4::Zero(32)).ToU64().value_or(0));
-    return make_node(ir::CSliceExpr{.base = std::move(base_e), .msb = bit_idx, .lsb = bit_idx});
+    ir::ConstraintExprPtr idx_e;
+    if (!refs_target(*ix->index)) {
+      if (auto iv = EvalStaticLogic(*ix->index, eval_sidx, fb); iv.has_value() && iv->IsKnown()) {
+        idx_e = make_node(ir::CConstExpr{.value = std::move(*iv)});
+      }
+    }
+    if (!idx_e) {
+      SVPP_ASSIGN_OR_RETURN(idx_e, lower_sub(*ix->index));
+    }
+    return LowerCrvPackedBitOrSlice(*ix->base, std::move(base_e), std::nullopt, std::move(idx_e),
+                                    nullptr, target_cls, sidx, fb, expr.loc);
   }
   if (const auto* sl = std::get_if<lang::SliceExpr>(&expr.node); sl != nullptr) {
-    const auto lhs_r = EvalStaticLogic(*sl->lhs, eval_sidx, fb);
-    const auto rhs_r = EvalStaticLogic(*sl->rhs, eval_sidx, fb);
+    const bool lhs_refs = refs_target(*sl->lhs);
+    const bool rhs_refs = refs_target(*sl->rhs);
+    const auto lhs_r =
+        lhs_refs ? Result<Logic4>(std::unexpected(Error::Make(ErrorCode::kElaboration, "")))
+                 : EvalStaticLogic(*sl->lhs, eval_sidx, fb);
+    const auto rhs_r =
+        rhs_refs ? Result<Logic4>(std::unexpected(Error::Make(ErrorCode::kElaboration, "")))
+                 : EvalStaticLogic(*sl->rhs, eval_sidx, fb);
     if ((!lhs_r.has_value() || !rhs_r.has_value()) && !refs_target(expr) &&
         (sidx.has_value() || fb != nullptr)) {
       return capture_outer(expr, "slice");
     }
     SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr base_e, lower_sub(*sl->base));
-    const uint32_t lhs_v =
-        static_cast<uint32_t>(lhs_r.value_or(Logic4::Zero(32)).ToU64().value_or(0));
-    const uint32_t rhs_v =
-        static_cast<uint32_t>(rhs_r.value_or(Logic4::Zero(32)).ToU64().value_or(0));
-    const auto [msb, lsb] = ResolveCrvSliceBounds(sl->kind, lhs_v, rhs_v);
-    return make_node(ir::CSliceExpr{.base = std::move(base_e), .msb = msb, .lsb = lsb});
+    ir::ConstraintExprPtr lhs_e;
+    if (!lhs_refs && lhs_r.has_value() && lhs_r->IsKnown()) {
+      lhs_e = make_node(ir::CConstExpr{.value = *lhs_r});
+    } else {
+      SVPP_ASSIGN_OR_RETURN(lhs_e, lower_sub(*sl->lhs));
+    }
+    ir::ConstraintExprPtr rhs_e;
+    if (!rhs_refs && rhs_r.has_value() && rhs_r->IsKnown()) {
+      rhs_e = make_node(ir::CConstExpr{.value = *rhs_r});
+    } else {
+      SVPP_ASSIGN_OR_RETURN(rhs_e, lower_sub(*sl->rhs));
+    }
+    return LowerCrvPackedBitOrSlice(*sl->base, std::move(base_e), sl->kind, std::move(lhs_e),
+                                    std::move(rhs_e), target_cls, sidx, fb, expr.loc);
   }
   if (const auto* cat = std::get_if<lang::ConcatExpr>(&expr.node)) {
     if (!refs_target(expr))
@@ -644,29 +666,8 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
   }
   if (const auto* cast = std::get_if<lang::CastExpr>(&expr.node)) {
     SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr op, lower_sub(*cast->operand));
-    ir::CCastExpr cc{.operand = std::move(op)};
-    static constexpr std::pair<std::string_view, std::pair<uint32_t, bool>> kCasts[] = {
-        {"signed", {0u, true}}, {"unsigned", {0u, false}}, {"int", {32u, true}},
-        {"byte", {8u, true}},   {"shortint", {16u, true}}, {"longint", {64u, true}},
-    };
-    bool matched = false;
-    for (const auto& [name, ws] : kCasts)
-      if (cast->target_type == name) {
-        cc.target_width = ws.first;
-        cc.target_signed = ws.second;
-        matched = true;
-        break;
-      }
-    if (!matched && cast->target_data_type) {
-      const auto rt = ResolveAstTypeQuick(*cast->target_data_type, sidx);
-      cc.target_width = std::max<uint32_t>(1u, rt.width);
-      cc.target_signed = rt.is_signed;
-    } else if (!matched && cast->width_expr) {
-      cc.target_width = static_cast<uint32_t>(EvalStaticLogic(*cast->width_expr, eval_sidx, fb)
-                                                  .value_or(Logic4::FromU64(32, 32))
-                                                  .ToU64()
-                                                  .value_or(32));
-    }
+    SVPP_ASSIGN_OR_RETURN(ir::CCastExpr cc,
+                          ResolveCrvCastExpr(*cast, std::move(op), sidx, eval_sidx, fb, expr.loc));
     return make_node(std::move(cc));
   }
   if (const auto* call = std::get_if<lang::CallExpr>(&expr.node)) {

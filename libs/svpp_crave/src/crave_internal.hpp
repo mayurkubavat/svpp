@@ -167,14 +167,30 @@ struct LowerContext {
       expr_env;  ///< Active synthetic accumulator expression bindings (`CLoopFoldExpr`).
   std::unordered_map<std::string, std::vector<std::string>>
       soft_constraints_by_var;  ///< Soft constraint names indexed by referenced variable name.
-  size_t item_seq = 0;          ///< Per-block item counter for unique `#N` constraint names.
-  int next_local_cid = 1;       ///< Per-solve monotonic constraint ID counter.
+  std::unordered_set<std::string>
+      emitted_constraint_names;  ///< Tracks all constraint names registered in `cm` to prevent
+                                 ///< collisions.
+  size_t item_seq = 0;           ///< Per-block item counter for unique `#N` constraint names.
+  int next_local_cid = 1;        ///< Per-solve monotonic constraint ID counter.
 
   /// @brief Allocates a globally unique variable ID via `crave::new_var_id()`.
   [[nodiscard]] int AllocLocalVarId() { return crave::new_var_id(); }
 
   /// @brief Allocates a per-solve unique constraint ID.
   [[nodiscard]] int AllocLocalConstraintId() noexcept { return next_local_cid++; }
+
+  /// @brief Returns `base` if unused in `cm`, otherwise disambiguates with `#N`.
+  [[nodiscard]] std::string AllocUniqueConstraintName(std::string base) {
+    if (emitted_constraint_names.insert(base).second) {
+      return base;
+    }
+    for (size_t suffix = 1u;; ++suffix) {
+      std::string cand = base + "#" + std::to_string(suffix);
+      if (emitted_constraint_names.insert(cand).second) {
+        return cand;
+      }
+    }
+  }
 };
 
 /// @brief Cache key uniquely identifying a structural CRAVE constraint template.
@@ -345,11 +361,12 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
 [[nodiscard]] crave::NodePtr MakeCraveConstant(const Logic4& v);
 
 /// @brief Constant-folds a `ConstraintExpr` to `int64_t`, returning `std::nullopt` on
-/// overflow/div0.
+/// overflow/div0 or when referencing an active `rand` variable in `active_vars`.
 [[nodiscard]] std::optional<int64_t> TryEvalConstI64(
     const ir::ConstraintExpr& expr, const std::unordered_map<std::string, Logic4>& state_values,
     const std::unordered_map<std::string, int64_t>& iter_env,
-    const std::unordered_map<std::string, size_t>& array_sizes);
+    const std::unordered_map<std::string, size_t>& array_sizes,
+    const std::unordered_map<std::string, VarInfo>* active_vars = nullptr);
 
 /// @brief Lowers a format-neutral `ir::ConstraintExpr` into a CRAVE IR `NodePtr`.
 [[nodiscard]] Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc,

@@ -668,10 +668,27 @@ uint32_t InferConstraintExprWidth(const ir::ConstraintExpr& ce) noexcept {
           return std::max<uint32_t>(1u, n.elem_width);
         else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>)
           return 32u;
-        else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>)
+        else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
+          if (n.op == ir::CArrayReduceOp::kSum && n.with_expr &&
+              std::visit(
+                  [](const auto& w) -> bool {
+                    using WT = std::decay_t<decltype(w)>;
+                    if constexpr (std::is_same_v<WT, ir::CBinaryExpr>)
+                      return w.op >= ir::CBinaryOp::kLogAnd && w.op <= ir::CBinaryOp::kGe;
+                    else if constexpr (std::is_same_v<WT, ir::CUnaryExpr>)
+                      return w.op >= ir::CUnaryOp::kLogNot;
+                    else if constexpr (std::is_same_v<WT, ir::CInsideExpr>)
+                      return true;
+                    else if constexpr (std::is_same_v<WT, ir::CSysFuncExpr>)
+                      return w.kind == ir::CSysFunc::kOneHot || w.kind == ir::CSysFunc::kOneHot0;
+                    else
+                      return false;
+                  },
+                  n.with_expr->node))
+            return 32u;
           return n.with_expr ? InferConstraintExprWidth(*n.with_expr)
                              : std::max<uint32_t>(1u, n.elem_width);
-        else if constexpr (std::is_same_v<T, ir::CSliceExpr>)
+        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>)
           return (n.msb >= n.lsb) ? (n.msb - n.lsb + 1u) : 1u;
         else if constexpr (std::is_same_v<T, ir::CCastExpr>)
           return n.target_width > 0u ? n.target_width

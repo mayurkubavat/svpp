@@ -123,7 +123,13 @@ void Lowerer::BuildAllConstraintClassIrs() {
     ir::ConstraintClassIR ccir;
     ccir.class_id = def.id;
     ccir.name = def.name;
-    for (const ir::ClassFieldMeta& fm : def.fields) {
+    for (size_t fi = 0u; fi < def.fields.size(); ++fi) {
+      const ir::ClassFieldMeta& fm = def.fields[fi];
+      // Skip shadowed base-class fields (derived declaration owns `def.field_index[fm.name]`).
+      if (const auto fit = def.field_index.find(fm.name);
+          fit != def.field_index.end() && fit->second != fi) {
+        continue;
+      }
       if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid()) {
         // IEEE 1800-2023 §18.4: randomization never modifies class handles; reachable non-null
         // `rand` sub-objects are flattened dynamically by dynamic runtime class_id at solve time.
@@ -176,7 +182,12 @@ void Lowerer::BuildAllConstraintClassIrs() {
     enum_blk.name = "__svpp_enum_domains";
     enum_blk.is_soft = false;
     enum_blk.enabled_by_default = true;
-    for (const ir::ClassFieldMeta& fm : def.fields) {
+    for (size_t fi = 0u; fi < def.fields.size(); ++fi) {
+      const ir::ClassFieldMeta& fm = def.fields[fi];
+      if (const auto fit = def.field_index.find(fm.name);
+          fit != def.field_index.end() && fit->second != fi) {
+        continue;
+      }
       if (fm.rand_qual == ir::RandQualifier::kNone || fm.class_id.IsValid()) {
         continue;
       }
@@ -404,6 +415,38 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
               fe_adhoc = &ait->second;
             }
           }
+          const auto fmt_packed_fe = [&](const lang::ResolvedType& rt,
+                                         size_t pdim) -> std::optional<std::string> {
+            if (!rt.is_packed || rt.width == 0u || rt.width > 4096u) {
+              return std::nullopt;
+            }
+            int64_t pmsb = 0;
+            int64_t plsb = 0;
+            if (pdim < rt.packed_dims.size()) {
+              pmsb = rt.packed_dims[pdim].first;
+              plsb = rt.packed_dims[pdim].second;
+            } else if (pdim == 0u) {
+              const int64_t hi = std::max<int64_t>(rt.msb, rt.lsb);
+              const int64_t lo = std::min<int64_t>(rt.msb, rt.lsb);
+              pmsb = (hi - lo + 1 == static_cast<int64_t>(rt.width))
+                         ? rt.msb
+                         : static_cast<int64_t>(rt.width) - 1;
+              plsb = (hi - lo + 1 == static_cast<int64_t>(rt.width)) ? rt.lsb : 0;
+            } else {
+              return std::nullopt;
+            }
+            const int64_t lo = std::min(pmsb, plsb);
+            const uint64_t sz = static_cast<uint64_t>(std::max(pmsb, plsb) - lo + 1);
+            return fmt::format("__fixed:{}:{}:{}", lo, sz, pmsb >= plsb ? 1 : 0);
+          };
+          std::optional<lang::ResolvedType> fe_packed_rt;
+          if (fe_fm != nullptr && fe_fm->owner_class.IsValid() &&
+              fe_fm->owner_class.Index() < class_field_types_.size()) {
+            if (const auto tit = class_field_types_[fe_fm->owner_class.Index()].find(fe_fm->name);
+                tit != class_field_types_[fe_fm->owner_class.Index()].end()) {
+              fe_packed_rt = tit->second;
+            }
+          }
           ir::ConstraintItem cur;
           for (size_t k = vars.size(); k-- > 0u;) {
             const auto& [dim_idx, var_name] = vars[k];
@@ -414,6 +457,13 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
               const auto& ud = fe_fm->unpacked_dims[dim_idx];
               fe.array_name = fmt::format("__fixed:{}:{}:{}", ud.fixed_lo, ud.fixed_size,
                                           ud.fixed_descending ? 1 : 0);
+            } else if (fe_fm != nullptr && dim_idx >= fe_fm->unpacked_dims.size() &&
+                       fe_packed_rt.has_value()) {
+              if (auto pstr = fmt_packed_fe(*fe_packed_rt, dim_idx - fe_fm->unpacked_dims.size())) {
+                fe.array_name = std::move(*pstr);
+              } else {
+                fe.array_name = arr_name;
+              }
             } else if (fe_adhoc != nullptr && dim_idx == 0u && !fe_adhoc->is_dynamic_array &&
                        fe_adhoc->fixed_array_size > 0u) {
               fe.array_name =

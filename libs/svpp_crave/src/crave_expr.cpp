@@ -15,7 +15,7 @@
 //     `SelfDeterminedExpr`, avoiding signed `bvsint` chunk corruption under
 //     CRAVE's IEEE 1800 `FixWidthVisitor` rules.
 //   * Signedness casts (`$signed` / `signed'(...)`) and widening casts bind a
-//     definitional helper variable (`__cast_*`) so CRAVE's `ir_node_signed` and
+//     definitional helper variable (`$cast_*`) so CRAVE's `ir_node_signed` and
 //     `FixWidthVisitor` propagate exact IEEE 1800 signedness and width.
 // =============================================================================
 
@@ -68,19 +68,23 @@ Logic4 DecodeCraveBitsImpl(std::string_view bits, uint32_t width, bool is_signed
 }
 
 /// @brief Binds a fresh CRAVE helper variable of `(width, is_signed)` equal to `rhs`.
-/// Emits a definitional `__cast_<tag>_<id>` hard constraint so CRAVE's `FixWidthVisitor`
+/// Emits a definitional `$cast_<tag>_<id>` hard constraint so CRAVE's `FixWidthVisitor`
 /// propagates the exact target width and signedness without altering satisfiability.
 [[nodiscard]] crave::NodePtr BindCastHelperVar(LowerContext& lc, const crave::NodePtr& rhs,
                                                uint32_t width, bool is_signed,
                                                std::string_view tag) {
+  const uint32_t eff_w = std::clamp(width, 1u, 4096u);
+  if (lc.state_refs != nullptr && lc.state_refs->unsupported) {
+    return {new crave::Constant(0u, eff_w, false)};
+  }
   const int tmp_id = lc.AllocLocalVarId();
-  crave::NodePtr var = lc.ctx.new_var(static_cast<unsigned>(tmp_id), width, is_signed);
+  crave::NodePtr var = lc.ctx.new_var(static_cast<unsigned>(tmp_id), eff_w, is_signed);
   crave::NodePtr eq(new crave::EqualOpr(var, new crave::SelfDeterminedExpr(rhs)));
   crave::FixWidthVisitor fwv;
   crave::NodePtr fixed(fwv.fixWidth(*eq));
   const int cid = lc.AllocLocalConstraintId();
-  lc.cm.makeConstraint(fmt::format("__cast_{}_{}", tag, tmp_id), cid, fixed, &lc.ctx,
-                       /*is_soft=*/false, /*is_cover=*/false);
+  const std::string cname = lc.AllocUniqueConstraintName(fmt::format("$cast_{}_{}", tag, tmp_id));
+  lc.cm.makeConstraint(cname, cid, fixed, &lc.ctx, /*is_soft=*/false, /*is_cover=*/false);
   return var;
 }
 
@@ -253,7 +257,7 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
           const size_t sz =
               lc.array_sizes.contains(node.array_name) ? lc.array_sizes.at(node.array_name) : 0u;
           if (sz == 0u) {
-            return crave::NodePtr(new crave::Constant(0u, ew, node.elem_signed));
+            return crave::NodePtr(new crave::Constant(0u, ew, (ew > 1u) && node.elem_signed));
           }
           auto lookup_elem = [&](size_t idx) -> crave::NodePtr {
             std::string ename = ArrayElemKey(node.array_name, idx);
@@ -277,7 +281,7 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
           const auto& fold_state =
               (lc.state_refs != nullptr) ? kEmptyStateVals : lc.req.state_values;
           if (const auto cidx =
-                  TryEvalConstI64(*node.index, fold_state, lc.iter_env, lc.array_sizes);
+                  TryEvalConstI64(*node.index, fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
               cidx.has_value()) {
             if (*cidx >= 0 && static_cast<size_t>(*cidx) < sz) {
               return lookup_elem(static_cast<size_t>(*cidx));
@@ -301,7 +305,7 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
               lc.array_sizes.contains(node.array_name) ? lc.array_sizes.at(node.array_name) : 0u;
           const uint32_t ew = std::max<uint32_t>(1u, node.elem_width);
           if (sz == 0u) {
-            return crave::NodePtr(new crave::Constant(0u, ew, node.elem_signed));
+            return crave::NodePtr(new crave::Constant(0u, ew, (ew > 1u) && node.elem_signed));
           }
           std::vector<crave::NodePtr> terms;
           terms.reserve(sz);
@@ -474,17 +478,69 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
           return crave::NodePtr(new crave::IfThenElse(c, t, e));
         } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr base, LowerConstraintExpr(lc, *node.base));
+          if (lc.state_refs != nullptr && lc.state_refs->unsupported) {
+            return crave::NodePtr(new crave::Constant(0u, 1u, false));
+          }
+          if (node.msb < node.lsb || (node.msb - node.lsb) >= 4096u) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kRuntime,
+                fmt::format("invalid bit-slice range [{}:{}] in constraint", node.msb, node.lsb),
+                expr.loc));
+          }
+          if (crave::is_boolean_ir_node(*base)) {
+            base = crave::NodePtr(new crave::IfThenElse(base, new crave::Constant(1u, 1u, false),
+                                                        new crave::Constant(0u, 1u, false)));
+          }
+          const uint32_t base_w = std::max<uint32_t>(1u, crave::expr_width_ir_node(*base, true));
+          const uint32_t slice_w = node.msb - node.lsb + 1u;
+          if (node.lsb >= base_w) {
+            // IEEE 1800-2023 §11.5.1: out-of-bounds bit-slice reads as 0 in 2-state CRV.
+            return crave::NodePtr(new crave::Constant(0u, slice_w, false));
+          }
+          if (node.msb >= base_w) {
+            // Partial out-of-bounds slice: extract in-bounds bits and zero-extend to `slice_w`.
+            crave::NodePtr in_part =
+                (node.lsb == 0u && !crave::expr_signed_ir_node(*base, true))
+                    ? base
+                    : crave::NodePtr(new crave::Bitslice(base, static_cast<int>(base_w - 1u),
+                                                         static_cast<int>(node.lsb)));
+            return BindCastHelperVar(lc, in_part, slice_w, /*is_signed=*/false, "slice");
+          }
           return crave::NodePtr(
               new crave::Bitslice(base, static_cast<int>(node.msb), static_cast<int>(node.lsb)));
         } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr op, LowerConstraintExpr(lc, *node.operand));
-          const bool orig_signed = crave::expr_signed_ir_node(*op, true);
+          if (lc.state_refs != nullptr && lc.state_refs->unsupported) {
+            return crave::NodePtr(new crave::Constant(0u, 1u, false));
+          }
+          if (node.target_width > 4096u) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kRuntime,
+                fmt::format("cast width {} exceeds supported CRV limit (4096)", node.target_width),
+                expr.loc));
+          }
+          bool orig_signed = crave::expr_signed_ir_node(*op, true);
+          bool orig_1bit_signed = false;
+          if (const auto* vr = std::get_if<ir::CVarRefExpr>(&node.operand->node);
+              vr != nullptr && vr->width == 1u && vr->is_signed) {
+            orig_1bit_signed = true;
+          } else if (const auto* ce = std::get_if<ir::CConstExpr>(&node.operand->node);
+                     ce != nullptr && ce->value.Width() == 1u && ce->value.IsSigned()) {
+            orig_1bit_signed = true;
+          }
+          if (orig_1bit_signed) {
+            orig_signed = true;
+          }
+          const bool want_signed = node.target_signed.value_or(orig_signed);
           if (crave::is_boolean_ir_node(*op)) {
-            op = crave::NodePtr(new crave::IfThenElse(op, new crave::Constant(1u, 1u, false),
-                                                      new crave::Constant(0u, 1u, false)));
+            op = (orig_1bit_signed && (want_signed || node.target_width > 1u))
+                     ? crave::NodePtr(
+                           new crave::IfThenElse(op, new crave::Constant(~uint64_t{0}, 2u, true),
+                                                 new crave::Constant(0u, 2u, true)))
+                     : crave::NodePtr(new crave::IfThenElse(op, new crave::Constant(1u, 1u, false),
+                                                            new crave::Constant(0u, 1u, false)));
           }
           const unsigned ow = std::max(1u, crave::expr_width_ir_node(*op, true));
-          const bool want_signed = node.target_signed.value_or(orig_signed);
           if (node.target_width > 0u) {
             if (node.target_width < ow) {
               op = crave::NodePtr(

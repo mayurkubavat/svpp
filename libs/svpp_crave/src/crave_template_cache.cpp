@@ -84,14 +84,28 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
     const std::vector<ir::RandFieldDecl>& fields,
     const std::vector<const ir::ConstraintBlockIR*>& blocks, std::mt19937& active_rng,
     bool record_unsat, bool refine_unsat) {
-  // 1. Build structural cache key and check quick eligibility.
+  // 1. Deduplicate fields (derived overrides base) and build structural cache key.
+  std::unordered_map<std::string_view, size_t> last_field_idx;
+  last_field_idx.reserve(fields.size());
+  for (size_t i = 0u; i < fields.size(); ++i) {
+    last_field_idx[fields[i].name] = i;
+  }
+  std::vector<const ir::RandFieldDecl*> dedup_fields;
+  dedup_fields.reserve(last_field_idx.size());
+  for (size_t i = 0u; i < fields.size(); ++i) {
+    if (last_field_idx[fields[i].name] == i) {
+      dedup_fields.push_back(&fields[i]);
+    }
+  }
+
   TemplateCacheKey key;
   key.class_id_raw = cls.class_id.raw;
-  key.field_rand_mask.reserve(fields.size());
+  key.field_rand_mask.reserve(dedup_fields.size());
   bool has_active_randc = false;
   std::unordered_set<std::string_view> active_rand_array_names;
 
-  for (const ir::RandFieldDecl& f : fields) {
+  for (const ir::RandFieldDecl* fp : dedup_fields) {
+    const ir::RandFieldDecl& f = *fp;
     bool effective_rand = (f.qual != ir::RandQualifier::kNone);
     if (const auto mit = req.field_rand_mode.find(f.name); mit != req.field_rand_mode.end()) {
       effective_rand = effective_rand && mit->second;
@@ -187,8 +201,9 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
     };
 
     size_t arr_cursor = 0u;
-    for (size_t fi = 0; fi < fields.size(); ++fi) {
-      const ir::RandFieldDecl& f = fields[fi];
+    std::unordered_set<std::string> emitted_names;
+    for (size_t fi = 0; fi < dedup_fields.size(); ++fi) {
+      const ir::RandFieldDecl& f = *dedup_fields[fi];
       const bool effective_rand = key.field_rand_mask[fi];
       const bool is_randc = effective_rand && (f.qual == ir::RandQualifier::kRandc);
       if (f.is_array) {
@@ -206,8 +221,10 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
           crave::FixWidthVisitor fwv;
           crave::NodePtr taut(new crave::EqualOpr(evi.node, evi.node));
           const int cid = next_local_cid++;
-          built->cm->makeConstraint(fmt::format("__var_{}", ename), cid, fwv.fixWidth(*taut),
-                                    built->ctx.get(), false, false);
+          const std::string cname = fmt::format("$var_{}", ename);
+          emitted_names.insert(cname);
+          built->cm->makeConstraint(cname, cid, fwv.fixWidth(*taut), built->ctx.get(), false,
+                                    false);
           elem_vars.push_back(std::move(evi));
         }
         array_elem_names.emplace(f.name, std::move(elem_names));
@@ -218,8 +235,9 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
         crave::FixWidthVisitor fwv;
         crave::NodePtr taut(new crave::EqualOpr(vi.node, vi.node));
         const int cid = next_local_cid++;
-        built->cm->makeConstraint(fmt::format("__var_{}", f.name), cid, fwv.fixWidth(*taut),
-                                  built->ctx.get(), false, false);
+        const std::string cname = fmt::format("$var_{}", f.name);
+        emitted_names.insert(cname);
+        built->cm->makeConstraint(cname, cid, fwv.fixWidth(*taut), built->ctx.get(), false, false);
         built->active_rand_scalars.emplace_back(f.name, std::move(vi));
       }
     }
@@ -236,6 +254,7 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
         .array_elem_names = array_elem_names,
         .array_size_vars = nullptr,
         .state_refs = &state_refs,
+        .emitted_constraint_names = std::move(emitted_names),
         .next_local_cid = next_local_cid,
     };
 

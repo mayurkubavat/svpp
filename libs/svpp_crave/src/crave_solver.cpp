@@ -42,9 +42,24 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#if __has_include(<z3++.h>)
+#include <z3++.h>
+#define SVPP_CRAVE_HAS_Z3_HEADER 1
+#else
+#define SVPP_CRAVE_HAS_Z3_HEADER 0
+#endif
+
+#if __has_include(<boost/exception/diagnostic_information.hpp>)
+#include <boost/exception/diagnostic_information.hpp>
+#define SVPP_CRAVE_HAS_BOOST_EXCEPTION_HEADER 1
+#else
+#define SVPP_CRAVE_HAS_BOOST_EXCEPTION_HEADER 0
+#endif
 
 #include "crave_internal.hpp"
 
@@ -81,17 +96,66 @@ std::string_view SvppCraveSolver::BackendName() const noexcept {
   return backend_name_;
 }
 
-Status SvppCraveSolver::RegisterClass(const ir::ConstraintClassIR& cls) noexcept {
+namespace {
+
+/// @brief Catches `std::exception`, non-`std::exception` `z3::exception` (Z3 4.6.x),
+/// `boost::exception`, `std::string`, `const char*`, and unknown exceptions without `-Wexceptions`
+/// warnings or ABI mismatches across Z3 versions.
+template <typename ReturnT, typename MakeErrFn, typename BodyFn>
+ReturnT RunCraveExceptionBoundary(MakeErrFn&& make_err, BodyFn&& body) noexcept {
+  auto run_inner = [&]() -> ReturnT {
+    try {
+      return body();
+    } catch (const std::exception& e) {
+      return make_err("CRAVE solver error: ", e.what() != nullptr ? e.what() : "");
+    } catch (const std::string& s) {
+      return make_err("CRAVE solver error: ", s);
+    } catch (const char* s) {
+      return make_err("CRAVE solver error: ", s != nullptr ? s : "");
+    }
+  };
   try {
-    std::scoped_lock lock(CraveGlobalMutex());
-    InvalidateClassTemplates(cls.class_id.raw);
-    classes_[cls.class_id.raw] = cls;
-    return OkStatus();
-  } catch (const std::exception& e) {
-    return MakeSafeError(ErrorCode::kInternal, "crave RegisterClass failed: ", e.what());
-  } catch (...) {
-    return MakeSafeError(ErrorCode::kInternal, "crave RegisterClass failed", "");
+#if SVPP_CRAVE_HAS_Z3_HEADER
+    if constexpr (!std::is_base_of_v<std::exception, z3::exception>) {
+      try {
+        return run_inner();
+      } catch (const z3::exception& e) {
+        return make_err("CRAVE/Z3 solver error: ", e.msg() != nullptr ? e.msg() : "");
+      }
+    } else {
+      return run_inner();
+    }
+#else
+    return run_inner();
+#endif
   }
+#if SVPP_CRAVE_HAS_BOOST_EXCEPTION_HEADER
+  catch (const boost::exception& e) {
+    try {
+      return make_err("CRAVE/Boost solver error: ", boost::diagnostic_information(e));
+    } catch (...) {
+      return make_err("CRAVE/Boost solver error", "");
+    }
+  }
+#endif
+  catch (...) {
+    return make_err("CRAVE solver threw unknown exception", "");
+  }
+}
+
+}  // namespace
+
+Status SvppCraveSolver::RegisterClass(const ir::ConstraintClassIR& cls) noexcept {
+  return RunCraveExceptionBoundary<Status>(
+      [](std::string_view pfx, std::string_view detail) {
+        return MakeSafeError(ErrorCode::kInternal, pfx, detail);
+      },
+      [&]() -> Status {
+        std::scoped_lock lock(CraveGlobalMutex());
+        InvalidateClassTemplates(cls.class_id.raw);
+        classes_[cls.class_id.raw] = cls;
+        return OkStatus();
+      });
 }
 
 void SvppCraveSolver::SetSeed(uint32_t seed) noexcept {
@@ -196,19 +260,11 @@ const std::vector<sim::SolveOutcome>& SvppCraveSolver::RecentUnsatDiagnostics() 
 }
 
 Result<sim::SolveOutcome> SvppCraveSolver::Solve(const sim::SolveRequest& req) noexcept {
-  try {
-    return SolveImpl(req);
-  } catch (const std::exception& e) {
-    return std::unexpected(MakeSafeErrorObj(ErrorCode::kRuntime, "CRAVE solver error: ", e.what()));
-  } catch (const std::string& s) {
-    return std::unexpected(MakeSafeErrorObj(ErrorCode::kRuntime, "CRAVE solver error: ", s));
-  } catch (const char* s) {
-    return std::unexpected(
-        MakeSafeErrorObj(ErrorCode::kRuntime, "CRAVE solver error: ", s != nullptr ? s : ""));
-  } catch (...) {
-    return std::unexpected(
-        MakeSafeErrorObj(ErrorCode::kRuntime, "CRAVE solver threw unknown exception", ""));
-  }
+  return RunCraveExceptionBoundary<Result<sim::SolveOutcome>>(
+      [](std::string_view pfx, std::string_view detail) -> Result<sim::SolveOutcome> {
+        return std::unexpected(MakeSafeErrorObj(ErrorCode::kRuntime, pfx, detail));
+      },
+      [&]() { return SolveImpl(req); });
 }
 
 Error SvppCraveSolver::MakeSafeErrorObj(ErrorCode code, std::string_view prefix,

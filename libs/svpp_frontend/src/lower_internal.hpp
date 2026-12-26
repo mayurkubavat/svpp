@@ -443,6 +443,18 @@ class Lowerer {
       std::vector<std::pair<std::string, ir::IrExprPtr>>& captures);
   const ir::SimClassDef* InferClassDefOfExpr(const lang::Expr& e, std::optional<size_t> sidx,
                                              const LocalFrameBuilder* fb) const;
+  std::optional<lang::ResolvedType> ResolveCrvBasePackedType(const lang::Expr& base_ast,
+                                                             const ir::SimClassDef* target_cls,
+                                                             std::optional<size_t> sidx,
+                                                             const LocalFrameBuilder* fb) const;
+  Result<ir::ConstraintExprPtr> LowerCrvPackedBitOrSlice(
+      const lang::Expr& base_ast, ir::ConstraintExprPtr base_e,
+      std::optional<lang::SliceKind> slice_kind, ir::ConstraintExprPtr idx_or_lhs,
+      ir::ConstraintExprPtr rhs_opt, const ir::SimClassDef* target_cls, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb, SourceLoc loc) const;
+  Result<ir::CCastExpr> ResolveCrvCastExpr(const lang::CastExpr& cast, ir::ConstraintExprPtr op,
+                                           std::optional<size_t> sidx, size_t eval_sidx,
+                                           const LocalFrameBuilder* fb, SourceLoc loc) const;
   const ir::SimClassDef* ResolveExprClassDef(const lang::Expr& e, std::optional<size_t> sidx,
                                              const LocalFrameBuilder* fb) const;
   [[nodiscard]] bool IsSubclassOrSame(ClassId derived, ClassId base) const noexcept;

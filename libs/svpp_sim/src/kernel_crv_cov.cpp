@@ -184,6 +184,7 @@ ir::ConstraintItem CloneConstraintItemWithPrefix(
           return ir::ConstraintExprItem{
               .expr = CloneConstraintExprWithPrefix(node.expr, prefix, bound_iters),
               .is_soft = node.is_soft,
+              .is_disable_soft = node.is_disable_soft,
           };
         } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
           ir::DistConstraintItem dc;

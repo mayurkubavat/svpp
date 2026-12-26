@@ -727,4 +727,65 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryLowerConstraintArrayRed
       ir::ConstraintExpr{.node = std::move(red), .loc = loc});
 }
 
+Result<ir::CCastExpr> Lowerer::ResolveCrvCastExpr(const lang::CastExpr& cast,
+                                                  ir::ConstraintExprPtr op,
+                                                  std::optional<size_t> sidx, size_t eval_sidx,
+                                                  const LocalFrameBuilder* fb,
+                                                  SourceLoc loc) const {
+  ir::CCastExpr cc{.operand = std::move(op)};
+  static constexpr std::pair<std::string_view, std::pair<uint32_t, bool>> kCasts[] = {
+      {"signed", {0u, true}},   {"unsigned", {0u, false}}, {"int", {32u, true}},
+      {"integer", {32u, true}}, {"byte", {8u, true}},      {"shortint", {16u, true}},
+      {"longint", {64u, true}}, {"bit", {1u, false}},      {"logic", {1u, false}},
+      {"reg", {1u, false}},     {"time", {64u, false}},
+  };
+  bool matched = false;
+  for (const auto& [name, ws] : kCasts) {
+    if (cast.target_type == name) {
+      cc.target_width = ws.first;
+      cc.target_signed = ws.second;
+      matched = true;
+      break;
+    }
+  }
+  if (!matched && cast.target_data_type) {
+    const auto rt = ResolveAstTypeQuick(*cast.target_data_type, sidx);
+    cc.target_width = std::max<uint32_t>(1u, rt.width);
+    cc.target_signed = rt.is_signed;
+  } else if (!matched && cast.width_expr) {
+    const auto lv = EvalStaticLogic(*cast.width_expr, eval_sidx, fb);
+    if (!lv.has_value() || !lv->IsKnown()) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "cast width must be a known constant", loc));
+    }
+    const int64_t wv = static_cast<int64_t>(lv->Resize(64u, lv->IsSigned()).ToU64().value_or(0u));
+    if (wv <= 0 || wv > 4096) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "cast width out of supported range (1..4096)", loc));
+    }
+    cc.target_width = static_cast<uint32_t>(wv);
+  } else if (!matched && !cast.target_type.empty()) {
+    lang::DataType named_dt;
+    named_dt.kind = lang::BaseTypeKind::kNamed;
+    const std::string_view tt = cast.target_type;
+    if (const size_t sep = tt.rfind("::"); sep != std::string_view::npos) {
+      named_dt.package_name = lang::CompactString(tt.substr(0u, sep));
+      named_dt.type_name = lang::CompactString(tt.substr(sep + 2u));
+    } else {
+      named_dt.package_name = lang::CompactString(cast.package_scope);
+      named_dt.type_name = lang::CompactString(tt);
+    }
+    const auto rt = ResolveAstTypeQuick(named_dt, sidx);
+    if (rt.kind != lang::BaseTypeKind::kNamed && rt.width > 0u) {
+      if (rt.width > 4096u) {
+        return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                           "cast width out of supported range (1..4096)", loc));
+      }
+      cc.target_width = rt.width;
+      cc.target_signed = rt.is_signed;
+    }
+  }
+  return cc;
+}
+
 }  // namespace svpp::frontend::detail

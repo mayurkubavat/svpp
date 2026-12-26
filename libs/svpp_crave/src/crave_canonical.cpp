@@ -9,7 +9,7 @@
 //   * `randc` and `solve-before` variables are pinned to their `VariableGenerator`
 //     assignments so cyclic permutations and solve-ordering distributions remain
 //     exact.
-//   * Truly unconstrained single-variable partitions (containing only `__var_*`)
+//   * Truly unconstrained single-variable partitions (containing only `$var_*`)
 //     take an O(1) fast path drawing directly from `DrawRandomLogic4()`.
 //   * Bit decoding and PRNG draws delegate to shared helpers in `crave_expr.cpp`.
 // =============================================================================
@@ -254,14 +254,14 @@ std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
       continue;
     }
     // Fast-path: truly unconstrained single-variable partition containing only the synthetic
-    // `__var_*` tautology anchor -> draw uniformly from `active_rng` without invoking Z3.
+    // `$var_*` tautology anchor -> draw uniformly from `active_rng` without invoking Z3.
     if (free_vars.size() == 1u && pinned_vars.empty()) {
       bool only_var_taut = true;
       for (const crave::ConstraintPtr& c : cp) {
         if (!c) {
           continue;
         }
-        if (!c->name().starts_with("__var_")) {
+        if (!c->name().starts_with("$var_")) {
           only_var_taut = false;
           break;
         }
