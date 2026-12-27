@@ -181,6 +181,22 @@ std::optional<ClassConstArrayParam> Lowerer::LookupModuleScopeConstArrayParam(
       ert = &tit->second;
     }
   }
+  if (active_gen_ctx_ != nullptr) {
+    if (const auto it = active_gen_ctx_->aggregate_params.find(name);
+        it != active_gen_ctx_->aggregate_params.end() && it->second != nullptr) {
+      if (auto ca = ClassConstArrayFromAggregate(*it->second, ert); ca.has_value()) {
+        return ca;
+      }
+    }
+  }
+  if (ctx.elab != nullptr) {
+    const auto& agg_map = ctx.elab->Body().aggregate_params;
+    if (const auto it = agg_map.find(name); it != agg_map.end() && it->second != nullptr) {
+      if (auto ca = ClassConstArrayFromAggregate(*it->second, ert); ca.has_value()) {
+        return ca;
+      }
+    }
+  }
   const std::vector<lang::ConstValue>* av = nullptr;
   if (active_gen_ctx_ != nullptr) {
     if (const auto it = active_gen_ctx_->array_params.find(name);
@@ -205,21 +221,7 @@ std::optional<ClassConstArrayParam> Lowerer::LookupModuleScopeConstArrayParam(
     }
     return out;
   }
-  if (active_gen_ctx_ != nullptr) {
-    if (const auto it = active_gen_ctx_->aggregate_params.find(name);
-        it != active_gen_ctx_->aggregate_params.end() && it->second != nullptr) {
-      if (auto ca = ClassConstArrayFromAggregate(*it->second, ert); ca.has_value()) {
-        return ca;
-      }
-    }
-  }
   if (ctx.elab != nullptr) {
-    const auto& agg_map = ctx.elab->Body().aggregate_params;
-    if (const auto it = agg_map.find(name); it != agg_map.end() && it->second != nullptr) {
-      if (auto ca = ClassConstArrayFromAggregate(*it->second, ert); ca.has_value()) {
-        return ca;
-      }
-    }
     if (ctx.elab->decl != nullptr) {
       for (const lang::ModuleItem& item : ctx.elab->decl->items) {
         const auto* pd = std::get_if<lang::ParamDecl>(&item.node);

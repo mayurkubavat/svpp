@@ -30,6 +30,10 @@ std::optional<int64_t> CrvPureConstI64(const ir::ConstraintExprPtr& e) noexcept;
 ir::ConstraintExprPtr CrvPureFoldSlice(ir::ConstraintExprPtr base, uint32_t msb, uint32_t lsb,
                                        SourceLoc loc);
 ir::ConstraintExprPtr CrvPureCastFor(ir::ConstraintExprPtr val, uint32_t w, bool sgn);
+uint32_t InferConstraintExprWidth(const ir::ConstraintExpr& ce) noexcept;
+bool InferConstraintExprSigned(const ir::ConstraintExpr& ce) noexcept;
+ir::ConstraintExprPtr CrvPureBuildConstArrayMux(std::span<const Logic4> celems,
+                                                const ir::ConstraintExprPtr& ie, SourceLoc loc);
 Result<lang::Expr> CloneWithoutLocalPrefix(const lang::Expr& expr);
 
 namespace {
@@ -138,125 +142,6 @@ const ir::ClassFieldMeta* ResolveForeachTargetField(
     pos = dot + 1u;
   }
   return nullptr;
-}
-
-ir::ConstraintExprPtr CrvPureBuildCastNode(uint32_t tw, std::optional<bool> ts,
-                                           ir::ConstraintExprPtr op, SourceLoc loc) {
-  if (!op) {
-    return nullptr;
-  }
-  if (const auto* ce = std::get_if<ir::CConstExpr>(&op->node); ce && ce->value.IsKnown()) {
-    const uint32_t rw = tw ? tw : ce->value.Width();
-    return MkNode(ir::CConstExpr{ce->value.Resize(rw, ce->value.IsSigned())
-                                     .Resize(rw, ts.value_or(ce->value.IsSigned()))},
-                  loc);
-  }
-  return MkNode(ir::CCastExpr{tw, ts, std::move(op)}, loc);
-}
-
-std::optional<std::pair<uint32_t, bool>> CrvPureBuiltinCastSpec(std::string_view tname) noexcept {
-  if (tname == "byte")
-    return std::make_pair(8u, true);
-  if (tname == "shortint")
-    return std::make_pair(16u, true);
-  if (tname == "int")
-    return std::make_pair(32u, true);
-  if (tname == "longint")
-    return std::make_pair(64u, true);
-  return std::nullopt;
-}
-
-std::pair<uint32_t, uint32_t> ResolveCrvSliceBounds(lang::SliceKind kind, uint32_t lhs_v,
-                                                    uint32_t rhs_v) noexcept {
-  uint32_t msb = lhs_v;
-  uint32_t lsb = rhs_v;
-  if (kind == lang::SliceKind::kIndexedPlus) {
-    lsb = lhs_v;
-    msb = lhs_v + (rhs_v > 0u ? rhs_v - 1u : 0u);
-  } else if (kind == lang::SliceKind::kIndexedMinus) {
-    msb = lhs_v;
-    lsb = (lhs_v + 1u >= rhs_v) ? (lhs_v + 1u - rhs_v) : 0u;
-  } else if (msb < lsb) {
-    std::swap(msb, lsb);
-  }
-  return {msb, lsb};
-}
-
-ir::ConstraintExprPtr CrvPureEvalSysFunc(std::string_view fn, ir::ConstraintExprPtr arg,
-                                         SourceLoc loc) {
-  static constexpr std::pair<std::string_view, ir::CSysFunc> kSys[] = {
-      {"$onehot", ir::CSysFunc::kOneHot},       {"$onehot0", ir::CSysFunc::kOneHot0},
-      {"$countones", ir::CSysFunc::kCountOnes}, {"$clog2", ir::CSysFunc::kClog2},
-      {"$signed", ir::CSysFunc::kSigned},       {"$unsigned", ir::CSysFunc::kUnsigned},
-  };
-  for (const auto& [name, k] : kSys) {
-    if (fn != name) {
-      continue;
-    }
-    if (k == ir::CSysFunc::kClog2) {
-      if (const auto* ce = std::get_if<ir::CConstExpr>(&arg->node);
-          ce && ce->value.IsKnown() && ce->value.Width() <= 64u) {
-        if (const auto u = ce->value.ToU64()) {
-          const uint32_t lg = (*u <= 1u) ? 0u : static_cast<uint32_t>(std::bit_width(*u - 1u));
-          return MkNode(ir::CConstExpr{Logic4::FromU64(32u, lg, true)}, loc);
-        }
-      }
-    }
-    return MkNode(ir::CSysFuncExpr{k, std::move(arg)}, loc);
-  }
-  return nullptr;
-}
-
-ir::ConstraintExprPtr CrvPureBuildConstArrayMux(std::span<const Logic4> celems,
-                                                const ir::ConstraintExprPtr& ie, SourceLoc loc) {
-  if (celems.empty() || !ie)
-    return nullptr;
-  auto mk_zero = [&]() {
-    return MkNode(ir::CConstExpr{Logic4::Zero(celems[0].Width(), celems[0].IsSigned())}, loc);
-  };
-  if (const auto bi = CrvPureConstI64(ie))
-    return (*bi >= 0 && static_cast<size_t>(*bi) < celems.size())
-               ? MkNode(ir::CConstExpr{celems[static_cast<size_t>(*bi)]}, loc)
-               : mk_zero();
-  if (celems.size() > 256u)
-    return nullptr;
-  auto build = [&](auto&& self, size_t lo, size_t hi) -> ir::ConstraintExprPtr {
-    if (lo + 1u >= hi)
-      return MkNode(ir::CConstExpr{celems[lo]}, loc);
-    const size_t mid = lo + (hi - lo) / 2u;
-    auto cond = CrvPureFoldB(ir::CBinaryOp::kLt, CloneConstraintExpr(*ie),
-                             MkNode(ir::CConstExpr{Logic4::FromU64(32u, mid, true)}, loc), loc);
-    return CrvPureFoldT(std::move(cond), self(self, lo, mid), self(self, mid, hi), loc);
-  };
-  auto ge0 = CrvPureFoldB(ir::CBinaryOp::kGe, CloneConstraintExpr(*ie),
-                          MkNode(ir::CConstExpr{Logic4::Zero(32u, true)}, loc), loc);
-  auto ltn =
-      CrvPureFoldB(ir::CBinaryOp::kLt, CloneConstraintExpr(*ie),
-                   MkNode(ir::CConstExpr{Logic4::FromU64(32u, celems.size(), true)}, loc), loc);
-  return CrvPureFoldT(CrvPureFoldB(ir::CBinaryOp::kLogAnd, std::move(ge0), std::move(ltn), loc),
-                      build(build, 0u, celems.size()), mk_zero(), loc);
-}
-
-std::optional<uint32_t> CrvPureValidateConcatLhs(
-    const lang::ConcatExpr& cat,
-    const std::unordered_map<std::string, lang::ResolvedType>& vtypes) noexcept {
-  if (cat.elements.empty()) {
-    return std::nullopt;
-  }
-  uint32_t total_w = 0u;
-  for (const lang::ExprPtr& el : cat.elements) {
-    const auto* eid = el ? std::get_if<lang::IdentExpr>(&el->node) : nullptr;
-    if (!eid || !eid->package_scope.empty() || !eid->scope_chain.empty()) {
-      return std::nullopt;
-    }
-    const auto vit = vtypes.find(eid->name);
-    if (vit == vtypes.end() || !vit->second.is_packed || vit->second.width == 0u ||
-        vit->second.width > 4096u || total_w > 4096u - vit->second.width) {
-      return std::nullopt;
-    }
-    total_w += vit->second.width;
-  }
-  return total_w;
 }
 
 std::optional<uint32_t> Lowerer::ResolvePureConstraintCallee(const lang::Expr& ce,
@@ -643,12 +528,9 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryLowerConstraintPackedSt
     std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
     const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
     std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc) {
-  if (target_cls == nullptr) {
-    return std::nullopt;
-  }
   auto resolve_owner = [&](const lang::Expr& base_e,
                            const ResolvedCrvFieldChain& base_ch) -> const ir::SimClassDef* {
-    if (base_ch.dotted_name.find('.') != std::string::npos) {
+    if (target_cls != nullptr && base_ch.dotted_name.find('.') != std::string::npos) {
       if (const auto* pm = std::get_if<lang::MemberExpr>(&base_e.node); pm && pm->base) {
         if (const auto pc = ResolveCrvFieldChain(*pm->base, target_cls, design_.classes);
             pc.has_value() && pc->leaf->class_id.IsValid()) {
@@ -663,6 +545,97 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryLowerConstraintPackedSt
     auto sl = MkNode(ir::CSliceExpr{std::move(base_ref), acc_lsb + sf.width - 1u, acc_lsb}, loc);
     return sf.is_signed ? MkNode(ir::CCastExpr{0u, true, std::move(sl)}, loc) : sl;
   };
+  auto lookup_const_arr_param =
+      [&](const lang::Expr& arr_expr) -> std::optional<ClassConstArrayParam> {
+    const lang::Expr* eff_arr = &arr_expr;
+    std::optional<lang::Expr> stripped_arr;
+    std::string eff_pkg = pkg_ctx;
+    bool is_local_ref = false;
+    if (const auto* aid = std::get_if<lang::IdentExpr>(&arr_expr.node);
+        aid && aid->package_scope == "local") {
+      if (auto cloned = CloneWithoutLocalPrefix(arr_expr); cloned.has_value()) {
+        stripped_arr = std::move(*cloned);
+        eff_arr = &(*stripped_arr);
+        eff_pkg = current_pkg_ctx_;
+        is_local_ref = true;
+      }
+    }
+    if (const auto* aid = std::get_if<lang::IdentExpr>(&eff_arr->node);
+        aid && aid->package_scope.empty() && aid->scope_chain.empty()) {
+      if (!is_local_ref && target_cls != nullptr) {
+        for (ClassId w = target_cls->id; w.IsValid() && w.Index() < design_.classes.size();
+             w = design_.classes[w.Index()].base_class) {
+          if (w.Index() >= class_param_envs_.size()) {
+            continue;
+          }
+          if (const auto it = class_param_envs_[w.Index()].array_params.find(aid->name);
+              it != class_param_envs_[w.Index()].array_params.end()) {
+            return it->second;
+          }
+        }
+      }
+      if (fb != nullptr) {
+        if (const auto it = fb->local_array_params.find(aid->name);
+            it != fb->local_array_params.end()) {
+          return it->second;
+        }
+      }
+    }
+    return LookupConstArrayParamForExpr(*eff_arr, sidx, fb, eff_pkg);
+  };
+  auto lower_const_struct_arr = [&](const lang::Expr& arr_expr, const lang::Expr& idx_expr,
+                                    const std::vector<std::string>& rev_tail)
+      -> std::optional<Result<ir::ConstraintExprPtr>> {
+    const auto ca = lookup_const_arr_param(arr_expr);
+    if (!ca.has_value() || ca->elems.empty() || !ca->elem_type.is_packed ||
+        ca->elem_type.struct_fields.empty()) {
+      return std::nullopt;
+    }
+    const auto sf = LookupPackedStructTail(ca->elem_type, rev_tail);
+    if (!sf.has_value()) {
+      return std::nullopt;
+    }
+    auto ie = LowerConstraintExpr(idx_expr, target_cls, adhoc_fields, sidx, fb, pkg_ctx, iter_vars,
+                                  captures);
+    if (!ie.has_value()) {
+      return std::unexpected(std::move(ie).error());
+    }
+    const bool was_signed = InferConstraintExprSigned(**ie);
+    const uint32_t raw_w = InferConstraintExprWidth(**ie);
+    const uint32_t cmp_w = std::min<uint32_t>(4096u, std::max<uint32_t>(raw_w, 64u) + 2u);
+    ir::ConstraintExprPtr ext = CrvPureCastFor(std::move(*ie), cmp_w, was_signed);
+    ir::ConstraintExprPtr norm_idx;
+    if (ca->left == 0 && ca->left <= ca->right && !was_signed) {
+      norm_idx = std::move(ext);
+    } else {
+      if (!was_signed) {
+        ext = MkNode(ir::CCastExpr{cmp_w, true, std::move(ext)}, loc);
+      }
+      auto left_c = MkNode(ir::CConstExpr{Logic4::FromI64(cmp_w, ca->left, true)}, loc);
+      norm_idx = (ca->left <= ca->right)
+                     ? (ca->left != 0 ? CrvPureFoldB(ir::CBinaryOp::kSub, std::move(ext),
+                                                     std::move(left_c), loc)
+                                      : std::move(ext))
+                     : CrvPureFoldB(ir::CBinaryOp::kSub, std::move(left_c), std::move(ext), loc);
+    }
+    std::vector<Logic4> sliced;
+    sliced.reserve(ca->elems.size());
+    for (const lang::ConstValue& cv : ca->elems) {
+      const auto* lv = std::get_if<Logic4>(&cv);
+      if (lv == nullptr) {
+        return std::nullopt;
+      }
+      Logic4 out = Logic4::Zero(sf->first->width, sf->first->is_signed);
+      for (uint32_t b = 0u; b < sf->first->width; ++b) {
+        out.SetBit(b, (sf->second + b < lv->Width()) ? lv->Bit(sf->second + b) : Bit4::kZero);
+      }
+      sliced.push_back(std::move(out));
+    }
+    if (auto mux = CrvPureBuildConstArrayMux(sliced, norm_idx, loc)) {
+      return Result<ir::ConstraintExprPtr>(std::move(mux));
+    }
+    return std::nullopt;
+  };
   std::vector<std::string> tail;
   const lang::Expr* cur = &expr;
   while (const auto* m = cur ? std::get_if<lang::MemberExpr>(&cur->node) : nullptr) {
@@ -670,63 +643,73 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryLowerConstraintPackedSt
     cur = m->base.get();
     if (cur && std::holds_alternative<lang::IndexExpr>(cur->node)) {
       auto [arr_base, idxs] = UnwindIndexExprChain(*cur);
-      if (const auto base_ch = arr_base
-                                   ? ResolveCrvFieldChain(*arr_base, target_cls, design_.classes)
-                                   : std::nullopt;
-          base_ch.has_value() && !base_ch->leaf->class_id.IsValid() &&
-          IsCrvArrayFieldMeta(*base_ch->leaf)) {
-        const ir::SimClassDef* owner = resolve_owner(*arr_base, *base_ch);
-        if (owner->id.Index() < class_field_types_.size()) {
-          const auto tit = class_field_types_[owner->id.Index()].find(base_ch->leaf->name);
-          if (tit != class_field_types_[owner->id.Index()].end()) {
-            if (const auto sf = LookupPackedStructTail(tit->second, tail); sf.has_value()) {
-              const auto& udims = base_ch->leaf->unpacked_dims;
-              if (idxs.size() == 1u || (idxs.size() == udims.size() && IsAllFixedMultiDim(udims))) {
-                std::vector<ir::ConstraintExprPtr> lowered_idxs;
-                for (const lang::Expr* idx_ast : idxs) {
-                  auto ie = LowerConstraintExpr(*idx_ast, target_cls, adhoc_fields, sidx, fb,
-                                                pkg_ctx, iter_vars, captures);
-                  if (!ie.has_value()) {
-                    return std::unexpected(std::move(ie).error());
+      if (target_cls != nullptr) {
+        if (const auto base_ch = arr_base
+                                     ? ResolveCrvFieldChain(*arr_base, target_cls, design_.classes)
+                                     : std::nullopt;
+            base_ch.has_value() && !base_ch->leaf->class_id.IsValid() &&
+            IsCrvArrayFieldMeta(*base_ch->leaf)) {
+          const ir::SimClassDef* owner = resolve_owner(*arr_base, *base_ch);
+          if (owner != nullptr && owner->id.Index() < class_field_types_.size()) {
+            const auto tit = class_field_types_[owner->id.Index()].find(base_ch->leaf->name);
+            if (tit != class_field_types_[owner->id.Index()].end()) {
+              if (const auto sf = LookupPackedStructTail(tit->second, tail); sf.has_value()) {
+                const auto& udims = base_ch->leaf->unpacked_dims;
+                if (idxs.size() == 1u ||
+                    (idxs.size() == udims.size() && IsAllFixedMultiDim(udims))) {
+                  std::vector<ir::ConstraintExprPtr> lowered_idxs;
+                  for (const lang::Expr* idx_ast : idxs) {
+                    auto ie = LowerConstraintExpr(*idx_ast, target_cls, adhoc_fields, sidx, fb,
+                                                  pkg_ctx, iter_vars, captures);
+                    if (!ie.has_value()) {
+                      return std::unexpected(std::move(ie).error());
+                    }
+                    lowered_idxs.push_back(std::move(*ie));
                   }
-                  lowered_idxs.push_back(std::move(*ie));
+                  auto elem_ref = MkNode(
+                      ir::CArrayIndexExpr{
+                          base_ch->dotted_name,
+                          (idxs.size() == udims.size() && IsAllFixedDims(udims))
+                              ? BuildFlattenedMultiDimIndexExpr(udims, std::move(lowered_idxs), loc)
+                              : std::move(lowered_idxs[0]),
+                          base_ch->leaf->elem_width,
+                          base_ch->leaf->elem_signed,
+                          {}},
+                      loc);
+                  return Result<ir::ConstraintExprPtr>(
+                      wrap_sf(std::move(elem_ref), *sf->first, sf->second));
                 }
-                auto elem_ref = MkNode(
-                    ir::CArrayIndexExpr{
-                        base_ch->dotted_name,
-                        (idxs.size() == udims.size() && IsAllFixedDims(udims))
-                            ? BuildFlattenedMultiDimIndexExpr(udims, std::move(lowered_idxs), loc)
-                            : std::move(lowered_idxs[0]),
-                        base_ch->leaf->elem_width,
-                        base_ch->leaf->elem_signed,
-                        {}},
-                    loc);
-                return Result<ir::ConstraintExprPtr>(
-                    wrap_sf(std::move(elem_ref), *sf->first, sf->second));
               }
             }
           }
         }
       }
-      break;
-    }
-    if (const auto base_ch =
-            cur ? ResolveCrvFieldChain(*cur, target_cls, design_.classes) : std::nullopt;
-        base_ch.has_value() && !base_ch->leaf->class_id.IsValid()) {
-      const ir::SimClassDef* owner = resolve_owner(*cur, *base_ch);
-      if (owner->id.Index() < class_field_types_.size()) {
-        const auto tit = class_field_types_[owner->id.Index()].find(base_ch->leaf->name);
-        if (tit != class_field_types_[owner->id.Index()].end()) {
-          if (const auto sf = LookupPackedStructTail(tit->second, tail); sf.has_value()) {
-            auto base_ref = MkNode(ir::CVarRefExpr{base_ch->dotted_name, base_ch->leaf->width,
-                                                   base_ch->leaf->is_signed},
-                                   loc);
-            return Result<ir::ConstraintExprPtr>(
-                wrap_sf(std::move(base_ref), *sf->first, sf->second));
-          }
+      if (arr_base != nullptr && idxs.size() == 1u) {
+        if (auto res = lower_const_struct_arr(*arr_base, *idxs[0], tail); res.has_value()) {
+          return res;
         }
       }
       break;
+    }
+    if (target_cls != nullptr) {
+      if (const auto base_ch =
+              cur ? ResolveCrvFieldChain(*cur, target_cls, design_.classes) : std::nullopt;
+          base_ch.has_value() && !base_ch->leaf->class_id.IsValid()) {
+        const ir::SimClassDef* owner = resolve_owner(*cur, *base_ch);
+        if (owner != nullptr && owner->id.Index() < class_field_types_.size()) {
+          const auto tit = class_field_types_[owner->id.Index()].find(base_ch->leaf->name);
+          if (tit != class_field_types_[owner->id.Index()].end()) {
+            if (const auto sf = LookupPackedStructTail(tit->second, tail); sf.has_value()) {
+              auto base_ref = MkNode(ir::CVarRefExpr{base_ch->dotted_name, base_ch->leaf->width,
+                                                     base_ch->leaf->is_signed},
+                                     loc);
+              return Result<ir::ConstraintExprPtr>(
+                  wrap_sf(std::move(base_ref), *sf->first, sf->second));
+            }
+          }
+        }
+        break;
+      }
     }
   }
   return std::nullopt;

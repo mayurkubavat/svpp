@@ -393,7 +393,7 @@ TEST(LogStreamTest, StreamingLogWriterBufferingModesAndLogTee) {
     EXPECT_EQ(ReadTextFile(log_path), "line1\npart_done\n");
   }
 
-  // 2. Piped mode: coalesces small lines, flushes at 4 KiB newline / 64 KiB block / Finish.
+  // 2. Piped mode: also flushes on every newline (with 64 KiB cap for newline-less lines).
   {
     svpp::cli::CliLogTee log_tee;
     ASSERT_TRUE(log_tee.Open(log_path).has_value());
@@ -404,29 +404,43 @@ TEST(LogStreamTest, StreamingLogWriterBufferingModesAndLogTee) {
       svpp::cli::StreamingLogWriter writer(/*to_stdout=*/true, /*tee_to_log=*/true, fp,
                                            /*interactive_override=*/false);
       writer.Write("small_a\n");
-      writer.Write("small_b\n");
-      expected += "small_a\nsmall_b\n";
-      EXPECT_EQ(writer.FlushCount(), 0u);  // Coalesced in piped mode!
+      EXPECT_EQ(writer.FlushCount(), 1u);
+      EXPECT_EQ(ReadTextFile(log_path), "small_a\n");
 
-      const std::string big_line(5000u, 'A');
-      writer.Write(big_line + "\n");
-      expected += big_line + "\n";
-      EXPECT_EQ(writer.FlushCount(), 1u);  // Flushed at >= 4 KiB newline!
+      writer.Write("partial_chunk");
+      EXPECT_EQ(writer.FlushCount(), 1u);
+      writer.Write("_done\n");
+      EXPECT_EQ(writer.FlushCount(), 2u);
+      expected += "small_a\npartial_chunk_done\n";
+      EXPECT_EQ(ReadTextFile(log_path), expected);
 
       const std::string huge_no_nl(70000u, 'B');
       writer.Write(huge_no_nl);
       expected += huge_no_nl;
-      EXPECT_EQ(writer.FlushCount(), 2u);  // Flushed at >= 64 KiB block!
+      EXPECT_EQ(writer.FlushCount(), 3u);  // Flushed at >= 64 KiB block cap!
 
-      writer.Write("tail_line\n");
-      expected += "tail_line\n";
-      writer.Finish();
+      writer.Write("tail_no_nl");
+      expected += "tail_no_nl";
       EXPECT_EQ(writer.FlushCount(), 3u);
+      writer.Finish();
+      EXPECT_EQ(writer.FlushCount(), 4u);
     }
     std::fclose(fp);
     ASSERT_TRUE(log_tee.Close().has_value());
     EXPECT_EQ(ReadTextFile(out_path), expected);
     EXPECT_EQ(ReadTextFile(log_path), expected);
+  }
+
+  // 3. Direct CliLogTee::Append flushes immediately on newline before Close().
+  {
+    const auto tee_direct = tmp_dir / "direct.log";
+    svpp::cli::CliLogTee log_tee;
+    ASSERT_TRUE(log_tee.Open(tee_direct).has_value());
+    log_tee.Append("direct_line_1\n");
+    EXPECT_EQ(ReadTextFile(tee_direct), "direct_line_1\n");
+    log_tee.Append("direct_line_2\n");
+    EXPECT_EQ(ReadTextFile(tee_direct), "direct_line_1\ndirect_line_2\n");
+    ASSERT_TRUE(log_tee.Close().has_value());
   }
 
   std::error_code ec;

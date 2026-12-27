@@ -318,6 +318,7 @@ void Kernel::Impl::SampleCovergroupInstance(const ir::SimDesign& design, const S
   // eval.
   const ObjectId saved_this = current_this_;
   const auto* saved_lmeta = current_local_metas_;
+  const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &cg_locals);
   if (slot->owner_obj.IsValid()) {
     current_this_ = slot->owner_obj;
   }
@@ -470,6 +471,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCrvModeExpr(const ir::SimDesign& design,
     }
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, 1u, true)};
   }
+  if (mq.target_name.empty()) {
+    return EvalVal{.is_string = false,
+                   .logic = Logic4::FromU64(32, obj->rand_mode_disabled ? 0u : 1u, true)};
+  }
   if (const auto it = obj->field_rand_mode.find(mq.target_name); it != obj->field_rand_mode.end()) {
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, it->second ? 1u : 0u, true)};
   }
@@ -508,12 +513,16 @@ void Kernel::Impl::ExecCrvModeStmt(const ir::SimDesign& design, const StateBuffe
     }
   } else {
     if (ms.target_name.empty()) {
+      obj->rand_mode_disabled = !enable;
       for (const ir::ClassFieldMeta& fm : cdef.fields) {
         if (fm.rand_qual != ir::RandQualifier::kNone) {
           obj->field_rand_mode.insert_or_assign(fm.name, enable);
         }
       }
     } else {
+      if (enable) {
+        obj->rand_mode_disabled = false;
+      }
       obj->field_rand_mode.insert_or_assign(ms.target_name, enable);
     }
   }

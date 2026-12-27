@@ -72,6 +72,23 @@ foreach(_sv_tgt sv::base sv::syntax sv::sema sv::query sv::ir_rtl sv::ir_power s
   endif()
 endforeach()
 
+# Helper: promote a target's public include dirs to SYSTEM so strict
+# -Werror and clang-tidy never fail on warnings inside third-party headers.
+function(_svpp_mark_target_system tgt)
+  if(TARGET "${tgt}")
+    get_target_property(_aliased "${tgt}" ALIASED_TARGET)
+    if(_aliased)
+      set(_real_tgt "${_aliased}")
+    else()
+      set(_real_tgt "${tgt}")
+    endif()
+    get_target_property(_inc "${_real_tgt}" INTERFACE_INCLUDE_DIRECTORIES)
+    if(_inc)
+      set_target_properties("${_real_tgt}" PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_inc}")
+    endif()
+  endif()
+endfunction()
+
 # 1. {fmt} — fast, type-safe text formatting.
 option(SVPP_USE_STATIC_FMT
        "Build and statically link {fmt} (avoids host dylib minos mismatches in macOS releases)" OFF)
@@ -89,6 +106,9 @@ if(NOT fmt_FOUND)
     GIT_SHALLOW TRUE)
   FetchContent_MakeAvailable(fmt)
 endif()
+foreach(_fmt_tgt fmt::fmt fmt fmt::fmt-header-only)
+  _svpp_mark_target_system("${_fmt_tgt}")
+endforeach()
 
 # 2. yyjson — zero-exception C99 DOM JSON parser/serializer.
 find_package(yyjson CONFIG QUIET)
@@ -174,17 +194,6 @@ if(SVPP_BUILD_TESTS)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   FetchContent_MakeAvailable(googletest)
 endif()
-
-# Helper: promote an imported target's public include dirs to SYSTEM so strict
-# -Werror and clang-tidy never fail on warnings inside third-party headers.
-function(_svpp_mark_target_system tgt)
-  if(TARGET "${tgt}")
-    get_target_property(_inc "${tgt}" INTERFACE_INCLUDE_DIRECTORIES)
-    if(_inc)
-      set_target_properties("${tgt}" PROPERTIES INTERFACE_SYSTEM_INCLUDE_DIRECTORIES "${_inc}")
-    endif()
-  endif()
-endfunction()
 
 # 5. Optional Accellera CRAVE (Z3 + CUDD via metaSMT) — leaf adapter svpp_crave only.
 set(SVPP_HAS_CRAVE FALSE)

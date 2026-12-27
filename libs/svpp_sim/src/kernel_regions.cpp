@@ -72,6 +72,8 @@ void Kernel::Impl::FlushMonitorPostponed(const ir::SimDesign& design, const Stat
   if (active_monitor.stmt == nullptr || !active_monitor.enabled) {
     return;
   }
+  std::vector<Logic4> scratch_locals = active_monitor.locals_snapshot;
+  const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &scratch_locals);
   std::vector<std::string> cur_vals;
   cur_vals.reserve(active_monitor.stmt->args.size());
   for (const ir::IrExprPtr& arg : active_monitor.stmt->args) {
@@ -79,7 +81,7 @@ void Kernel::Impl::FlushMonitorPostponed(const ir::SimDesign& design, const Stat
       cur_vals.emplace_back();
       continue;
     }
-    const EvalVal v = EvalExpr(design, state, *arg, active_monitor.locals_snapshot, now, 0);
+    const EvalVal v = EvalExpr(design, state, *arg, scratch_locals, now, 0);
     if (v.is_string) {
       cur_vals.push_back(v.str);
     } else {
@@ -88,8 +90,7 @@ void Kernel::Impl::FlushMonitorPostponed(const ir::SimDesign& design, const Stat
   }
   const bool changed = active_monitor.force_next || cur_vals != active_monitor.last_arg_vals;
   if (changed) {
-    EmitStdout(
-        FormatDisplay(design, state, *active_monitor.stmt, active_monitor.locals_snapshot, now));
+    EmitStdout(FormatDisplay(design, state, *active_monitor.stmt, scratch_locals, now));
     active_monitor.last_arg_vals = std::move(cur_vals);
     active_monitor.force_next = false;
   }
@@ -210,7 +211,11 @@ bool Kernel::Impl::PollCondWaiters(const ir::SimDesign& design, const StateBuffe
     current_local_metas_ = ActiveLocalMetasForProc(design, wpid);
     current_locals_base_ = &procs[wpid.Index()].locals;
     current_shared_cells_ = &procs[wpid.Index()].shared_local_cells;
-    const EvalVal cv = EvalExpr(design, state, *wc->cond, procs[wpid.Index()].locals, now, 0);
+    EvalVal cv;
+    {
+      const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &procs[wpid.Index()].locals);
+      cv = EvalExpr(design, state, *wc->cond, procs[wpid.Index()].locals, now, 0);
+    }
     current_shared_cells_ = saved_shared;
     current_locals_base_ = saved_base;
     current_local_metas_ = saved_metas;

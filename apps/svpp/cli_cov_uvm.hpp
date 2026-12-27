@@ -277,10 +277,9 @@ inline svpp::Status PrepareUvmCompileInputs(const char* argv0, const CovUvmCliOp
     }
   }
 
-  // Accellera UVM: use pure-SV HDL backdoor and sv++'s built-in DPI-C cmdline + POSIX regex
-  // bridges, and enable CRV syntax parsing (rand/constraint/randomize) even without CRAVE.
+  // Accellera UVM: use sv++'s built-in DPI-C HDL backdoor, cmdline, and POSIX regex bridges,
+  // and enable CRV syntax parsing (rand/constraint/randomize) even without CRAVE.
   comp_opts.features.enable_crv = true;
-  comp_opts.defines.emplace("UVM_HDL_NO_DPI", "1");
 
   std::optional<std::filesystem::path> uvm_dir;
   if (opts.uvm_home.has_value()) {

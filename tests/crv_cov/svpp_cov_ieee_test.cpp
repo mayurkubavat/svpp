@@ -490,4 +490,59 @@ endmodule
   EXPECT_EQ(run->illegal_bin_hits[0].bin_name, "il_11");
 }
 
+TEST(SvppCovIeeeTest, CoverpointStructArrayDoesNotClobberCallerLocals) {
+  const std::string sv = R"sv(
+typedef struct {
+  int arr[4];
+} box_t;
+
+module top;
+  box_t s;
+  int cov_out;
+  int bystander_out;
+
+  covergroup cg_t with function sample(int i);
+    cp: coverpoint s.arr[i] {
+      bins b20 = {20};
+    }
+  endgroup
+
+  initial begin
+    automatic int bystander = 999;
+    automatic cg_t cg = new();
+    s.arr[0] = 10;
+    s.arr[1] = 20;
+    s.arr[2] = 30;
+    s.arr[3] = 40;
+    cg.sample(1);
+    cov_out = int'(cg.get_coverage());
+    bystander_out = bystander;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("cov_struct_arr_sample.sv", sv, CovOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto collector = CreateFc4scCollector();
+  Kernel kernel(*design, RunOptions{.max_time = 50});
+  kernel.SetCoverageCollector(collector.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  auto read_u32 = [&](std::string_view name) -> uint64_t {
+    const auto sid = design->FindSignal(std::string("top.") + std::string(name));
+    EXPECT_TRUE(sid.has_value()) << name;
+    return sid.has_value() ? kernel.State().ReadEffective(*sid)->ToU64().value_or(0) : 0;
+  };
+  EXPECT_EQ(read_u32("cov_out"), 100u);
+  EXPECT_EQ(read_u32("bystander_out"), 999u);
+
+  const auto rep = collector->BuildReport();
+  ASSERT_EQ(rep.covergroups.size(), 1u);
+  ASSERT_EQ(rep.covergroups[0].coverpoints.size(), 1u);
+  EXPECT_DOUBLE_EQ(rep.covergroups[0].coverpoints[0].coverage_pct, 100.0);
+}
+
 }  // namespace

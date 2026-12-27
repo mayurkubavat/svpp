@@ -402,15 +402,19 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         std::vector<StrobeEntry> strobes = std::move(strobe_queue);
         strobe_queue.clear();
         for (const auto& entry : strobes) {
-          EmitStdout(FormatDisplay(design, state, *entry.stmt, entry.locals_snapshot, now));
+          std::vector<Logic4> scratch_locals = entry.locals_snapshot;
+          const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &scratch_locals);
+          EmitStdout(FormatDisplay(design, state, *entry.stmt, scratch_locals, now));
         }
       }
       if (!file_strobe_queue.empty()) {
         std::vector<FileStrobeEntry> fstrobes = std::move(file_strobe_queue);
         file_strobe_queue.clear();
         for (const auto& entry : fstrobes) {
+          std::vector<Logic4> scratch_locals = entry.locals_snapshot;
+          const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &scratch_locals);
           const std::string formatted =
-              FormatDisplayArgs(design, state, entry.stmt->args, entry.locals_snapshot, now);
+              FormatDisplayArgs(design, state, entry.stmt->args, scratch_locals, now);
           ExecFileWrite(entry.fd, formatted, true);
         }
       }

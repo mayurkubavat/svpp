@@ -805,7 +805,6 @@ Status StudioController::LoadFromFilesUnlocked(
       files, [](const std::filesystem::path& f) { return f.filename() == "uvm_pkg.sv"; });
   if (uses_uvm_pkg) {
     copts.features.enable_crv = true;
-    copts.defines.emplace("UVM_HDL_NO_DPI", "1");
   }
   return InstallDesignUnlocked(frontend::CompileFilesWithDiagnostics(files, copts),
                                std::move(title), std::nullopt, files.back().string(),

@@ -685,6 +685,10 @@ class Lowerer {
                                         const lang::ResolvedStructField& field,
                                         std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                         const std::string& pkg_ctx, SourceLoc loc);
+  Result<ir::IrExprPtr> LowerArrayFieldDim(const lang::AssignPatternExpr& pattern,
+                                           const lang::ResolvedStructField& field, size_t dim_idx,
+                                           std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                           const std::string& pkg_ctx, SourceLoc loc);
   Result<ir::BlockIrStmt> LowerFixedArrayPattern(ArrayId aid, const lang::AssignPatternExpr& pat,
                                                  size_t sidx, LocalFrameBuilder* fb,
                                                  const std::string& pkg_ctx, bool non_blocking,
@@ -726,6 +730,30 @@ class Lowerer {
   std::optional<StructFieldChain> TryResolveStructMemberChain(const lang::Expr& expr,
                                                               std::optional<size_t> sidx,
                                                               const LocalFrameBuilder* fb) const;
+  Result<FlattenedStructOffset> FlattenStructIndexHops(uint32_t base_lsb,
+                                                       std::span<const StructArrayIndexHop> hops,
+                                                       std::optional<size_t> sidx,
+                                                       LocalFrameBuilder* fb,
+                                                       const std::string& pkg_ctx, SourceLoc loc);
+  Result<ir::IrExprPtr> LowerStructMemberChainRead(StructFieldChain chain,
+                                                   std::optional<size_t> sidx,
+                                                   LocalFrameBuilder* fb,
+                                                   const std::string& pkg_ctx, SourceLoc loc);
+  Result<ir::IrLvalue> LowerStructMemberChainLval(const StructFieldChain& chain,
+                                                  std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                                  SourceLoc loc, bool allow_const_ref);
+  std::optional<Result<ir::IrExprPtr>> TryLowerStructFieldIndexRead(const lang::Expr& expr,
+                                                                    std::optional<size_t> sidx,
+                                                                    LocalFrameBuilder* fb,
+                                                                    const std::string& pkg_ctx);
+  std::optional<Result<ir::IrLvalue>> TryLowerStructFieldIndexLval(const lang::Expr& expr,
+                                                                   std::optional<size_t> sidx,
+                                                                   LocalFrameBuilder* fb,
+                                                                   SourceLoc loc,
+                                                                   bool allow_const_ref);
+  std::optional<lang::ResolvedType> InferLhsStructTypeOwned(const lang::Expr& lhs,
+                                                            std::optional<size_t> sidx,
+                                                            const LocalFrameBuilder* fb) const;
   const lang::ResolvedType* InferBaseStructType(const lang::Expr& expr, std::optional<size_t> sidx,
                                                 const LocalFrameBuilder* fb) const;
   void AttachFormatPrintInfo(ir::IrExpr& arg, const lang::Expr& source, std::optional<size_t> sidx,

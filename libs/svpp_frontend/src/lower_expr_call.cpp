@@ -520,4 +520,108 @@ Result<ir::IrExprPtr> Lowerer::LowerInsideExpr(const lang::InsideExpr& node,
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(ie), .loc = loc});
 }
 
+Result<ir::IrExprPtr> Lowerer::LowerStringLiteralExpr(const lang::StringLiteralExpr& node,
+                                                      std::optional<size_t> sidx,
+                                                      SourceLoc loc) const {
+  std::string val = node.value;
+  if (val.starts_with("__svpp_type__:")) {
+    const std::string tname = val.substr(14u);
+    if (sidx.has_value()) {
+      if (const auto* td = scopes_[*sidx].elab->FindTypedef(tname); td != nullptr) {
+        const lang::ResolvedType& rt = *td;
+        std::string canon;
+        switch (rt.kind) {
+          case lang::BaseTypeKind::kLogic:
+            canon = "logic";
+            break;
+          case lang::BaseTypeKind::kBit:
+            canon = "bit";
+            break;
+          case lang::BaseTypeKind::kInt:
+            canon = "int";
+            break;
+          case lang::BaseTypeKind::kReal:
+            canon = "real";
+            break;
+          case lang::BaseTypeKind::kString:
+            canon = "string";
+            break;
+          default:
+            canon = rt.type_name.empty() ? tname : rt.type_name;
+            break;
+        }
+        if (rt.kind == lang::BaseTypeKind::kLogic || rt.kind == lang::BaseTypeKind::kBit) {
+          if (rt.width > 1u || rt.msb != 0 || rt.lsb != 0) {
+            canon += fmt::format("[{}:{}]", rt.msb, rt.lsb);
+          }
+        }
+        val = "__svpp_type__:" + canon;
+      }
+    }
+  }
+  return std::make_unique<ir::IrExpr>(
+      ir::IrExpr{.node = ir::StringConstExpr{.value = std::move(val)}, .loc = loc});
+}
+
+// IEEE 1800-2023 §6.12. Width alone cannot distinguish a real from a packed 64-bit value.
+bool Lowerer::IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb) const {
+  if (const auto* c = std::get_if<ir::ConstExpr>(&expr.node)) {
+    return c->is_real;
+  }
+  if (const auto* sig = std::get_if<ir::SignalReadExpr>(&expr.node)) {
+    return sig->signal.IsValid() && sig->signal.Index() < design_.signals.size() &&
+           design_.signals[sig->signal.Index()].is_real;
+  }
+  if (const auto* read = std::get_if<ir::ArrayReadExpr>(&expr.node);
+      read != nullptr && !read->indices.empty() && read->array.IsValid() &&
+      read->array.Index() < design_.arrays.size()) {
+    const auto& arr = design_.arrays[read->array.Index()];
+    if (!arr.scope.IsValid() || arr.scope.Index() >= scopes_.size()) {
+      return false;
+    }
+    const auto& types = scopes_[arr.scope.Index()].array_elem_types;
+    const auto elem = types.find(arr.name);
+    return elem != types.end() && elem->second.kind == lang::BaseTypeKind::kReal;
+  }
+  if (const auto* local = std::get_if<ir::LocalReadExpr>(&expr.node)) {
+    return fb != nullptr && fb->slots != nullptr && local->slot < fb->slots->size() &&
+           (*fb->slots)[local->slot].is_real;
+  }
+  if (const auto* slice = std::get_if<ir::SliceIrExpr>(&expr.node)) {
+    return slice->is_real;
+  }
+  if (const auto* elem = std::get_if<ir::HvlIndexReadIrExpr>(&expr.node)) {
+    return elem->elem_is_real;
+  }
+  if (const auto* cast = std::get_if<ir::CastIrExpr>(&expr.node)) {
+    return cast->to_real;
+  }
+  if (const auto* call = std::get_if<ir::FuncCallIrExpr>(&expr.node)) {
+    return call->subprogram_id < design_.subprograms.size() &&
+           design_.subprograms[call->subprogram_id].return_is_real;
+  }
+  if (const auto* sys = std::get_if<ir::SysFuncIrExpr>(&expr.node)) {
+    using Kind = ir::SysFuncKind;
+    return sys->kind == Kind::kRealtime || sys->kind == Kind::kItor ||
+           sys->kind == Kind::kBitsToReal || sys->kind == Kind::kBitsToShortReal ||
+           (sys->kind >= Kind::kSin && sys->kind <= Kind::kHypot);
+  }
+  if (const auto* op = std::get_if<ir::UnaryIrExpr>(&expr.node)) {
+    return (op->op == ir::IrUnaryOp::kPlus || op->op == ir::IrUnaryOp::kMinus) &&
+           op->operand != nullptr && IsRealOperand(*op->operand, fb);
+  }
+  if (const auto* op = std::get_if<ir::BinaryIrExpr>(&expr.node)) {
+    using Op = ir::IrBinaryOp;
+    const bool arithmetic = op->op == Op::kAdd || op->op == Op::kSub || op->op == Op::kMul ||
+                            op->op == Op::kDiv || op->op == Op::kPow;
+    return arithmetic && ((op->lhs != nullptr && IsRealOperand(*op->lhs, fb)) ||
+                          (op->rhs != nullptr && IsRealOperand(*op->rhs, fb)));
+  }
+  if (const auto* op = std::get_if<ir::TernaryIrExpr>(&expr.node)) {
+    return (op->then_expr != nullptr && IsRealOperand(*op->then_expr, fb)) ||
+           (op->else_expr != nullptr && IsRealOperand(*op->else_expr, fb));
+  }
+  return false;
+}
+
 }  // namespace svpp::frontend::detail

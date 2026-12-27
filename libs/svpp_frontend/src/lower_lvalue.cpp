@@ -107,18 +107,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     return base_lv;
   }
 
-  // 3. Packed struct member access `p1.u8` / `o2.inner.tag` / `tbl[2].data`!
+  // 3. Packed/unpacked struct member access `p1.u8` / `o2.inner.tag` / `s.attr[i][j].x`!
   if (const auto chain = TryResolveStructMemberChain(expr, sidx, fb); chain.has_value()) {
-    SVPP_ASSIGN_OR_RETURN(ir::IrLvalue root_lv,
-                          LowerLvalue(*chain->root_expr, sidx, fb, allow_const_ref));
-    ComposeSliceOntoLval(root_lv, chain->lsb_offset, chain->width, nullptr);
-    root_lv.is_signed = chain->is_signed;
-    root_lv.four_state = chain->four_state;
-    root_lv.is_real = (chain->leaf_field != nullptr && chain->leaf_field->is_real);
-    if (chain->leaf_field != nullptr && chain->leaf_field->is_string) {
-      root_lv.hvl_kind = ir::HvlKind::kString;
-    }
-    return root_lv;
+    return LowerStructMemberChainLval(*chain, sidx, fb, expr.loc, allow_const_ref);
   }
 
   // 3b. Interface / virtual-interface / clocking / class object field lvalue (`this.x`, `obj.x`,
@@ -244,62 +235,11 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
              hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kFixedArrayRef ||
              hk == ir::HvlKind::kString;
     };
-    // 2D packed array field lvalue (`u.bytes[i] = 8'hAB;`, `p.lanes[i] = ...;`).
-    if (const auto chain = TryResolveStructMemberChain(*ix->base, sidx, fb);
-        chain.has_value() && chain->leaf_field != nullptr &&
-        chain->leaf_field->packed_elem_width > 0u) {
-      SVPP_ASSIGN_OR_RETURN(ir::IrLvalue root_lv,
-                            LowerLvalue(*chain->root_expr, sidx, fb, allow_const_ref));
-      if (chain->leaf_field->unpacked_dims.empty()) {
-        const OuterPackedDim dim = ResolveOuterPackedDim(*ix->base, sidx, fb, current_pkg_ctx_);
-        const uint32_t ew = dim.elem_width;
-        ComposeSliceOntoLval(root_lv, chain->lsb_offset, chain->width, nullptr);
-        if (auto cidx = EvalStaticI64(*ix->index, eval_sidx, fb); cidx.has_value()) {
-          apply_phys_bit_lsb(root_lv,
-                             SafePackedConstBitLsb(*cidx, dim.dim_lsb, dim.dim_descending, ew), ew);
-        } else {
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr idx_e,
-                                LowerExpr(*ix->index, sidx, fb, nullptr, current_pkg_ctx_));
-          if (IsRealOperand(*idx_e, fb)) {
-            return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                               "real index is illegal in a packed select",
-                                               ix->index->loc));
-          }
-          ComposeSliceOntoLval(root_lv, 0, ew,
-                               BuildPackedBitLsbExpr(std::move(idx_e), dim, 0, expr.loc));
-        }
-        return root_lv;
-      }
-      const uint32_t ew = chain->leaf_field->packed_elem_width;
-      if (auto cidx = EvalStaticI64(*ix->index, eval_sidx, fb); cidx.has_value()) {
-        const int64_t base = FieldIndexBase(*chain->leaf_field);
-        if (*cidx < base || *cidx >= base + chain->leaf_field->unpacked_dims.front().count) {
-          return std::unexpected(
-              Error::Make(ErrorCode::kElaboration, "array member index out of range", expr.loc));
-        }
-        const uint32_t off =
-            chain->lsb_offset + static_cast<uint32_t>(std::max<int64_t>(0, *cidx - base)) * ew;
-        ComposeSliceOntoLval(root_lv, off, ew, nullptr);
-      } else {
-        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr idx_e, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
-        idx_e = NormalizeFieldIndex(*chain->leaf_field, std::move(idx_e), expr.loc);
-        ir::IrExprPtr scaled = std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kMul,
-                                     .lhs = std::move(idx_e),
-                                     .rhs = MakeConstU32(ew, expr.loc)},
-            .loc = expr.loc,
-        });
-        if (chain->lsb_offset > 0u) {
-          scaled = std::make_unique<ir::IrExpr>(ir::IrExpr{
-              .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kAdd,
-                                       .lhs = std::move(scaled),
-                                       .rhs = MakeConstU32(chain->lsb_offset, expr.loc)},
-              .loc = expr.loc,
-          });
-        }
-        ComposeSliceOntoLval(root_lv, 0, ew, std::move(scaled));
-      }
-      return root_lv;
+    // 2D packed or multi-dim unpacked array field lvalue (`u.bytes[i] = ...`, `s.present[i][j] =
+    // ...`, `obj.topo.present[r][c] = ...`).
+    if (auto sf_lv = TryLowerStructFieldIndexLval(expr, sidx, fb, expr.loc, allow_const_ref);
+        sf_lv.has_value()) {
+      return std::move(*sf_lv);
     }
     auto make_idx_lv = [](ir::HvlIndexLval tgt, uint32_t ew, bool esg, bool e4, bool estr,
                           ClassId cid, ir::HvlKind inner_hk = ir::HvlKind::kNone,
@@ -341,6 +281,19 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
               ir::HvlIndexLval{.handle_expr = std::move(he), .kind = hk, .key_expr = std::move(ke)},
               fm.elem_width, fm.elem_signed, fm.four_state, fm.hvl_elem_is_string, fm.class_id,
               fm.hvl_elem_kind, fm.hvl_elem_is_real);
+        }
+        if (const auto sfit = cdef->static_fields.find(mem->member);
+            sfit != cdef->static_fields.end() && sfit->second.IsValid() &&
+            sfit->second.Index() < design_.signals.size() &&
+            is_hvl_coll(design_.signals[sfit->second.Index()].hvl_kind)) {
+          const ir::SimSignal& sig = design_.signals[sfit->second.Index()];
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                                LowerExpr(*ix->index, sidx, fb, nullptr, current_pkg_ctx_));
+          return make_idx_lv(
+              ir::HvlIndexLval{
+                  .handle_sig = sfit->second, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
+              sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id,
+              sig.hvl_elem_kind, sig.hvl_elem_is_real);
         }
       }
       if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*mem, sidx, fb, ix->base->loc);
@@ -646,8 +599,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", expr.loc));
     }
     if (auto cidx = EvalStaticI64(*ix->index, eval_sidx, fb); cidx.has_value()) {
-      apply_phys_bit_lsb(base_lv, SafePackedConstBitLsb(*cidx, dim.dim_lsb, dim.dim_descending, 1u),
-                         1u);
+      apply_phys_bit_lsb(
+          base_lv, SafePackedConstBitLsb(*cidx, dim.dim_lsb, dim.dim_descending, dim.elem_width),
+          dim.elem_width);
     } else {
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr dyn_idx,
                             LowerExpr(*ix->index, sidx, fb, nullptr, current_pkg_ctx_));
@@ -655,10 +609,10 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         return std::unexpected(Error::Make(
             ErrorCode::kElaboration, "real index is illegal in a packed select", ix->index->loc));
       }
-      if (dim.dim_lsb != 0 || !dim.dim_descending) {
+      if (dim.elem_width > 1u || dim.dim_lsb != 0 || !dim.dim_descending) {
         dyn_idx = BuildPackedBitLsbExpr(std::move(dyn_idx), dim, 0, expr.loc);
       }
-      ComposeSliceOntoLval(base_lv, 0, 1u, std::move(dyn_idx));
+      ComposeSliceOntoLval(base_lv, 0, dim.elem_width, std::move(dyn_idx));
     }
     return base_lv;
   }

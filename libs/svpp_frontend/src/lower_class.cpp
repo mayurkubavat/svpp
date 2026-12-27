@@ -371,6 +371,7 @@ void Lowerer::RegisterAllClassDefinitions() {
             frt = full_rt;
           }
         }
+        NormalizeUnpackedStructLayout(frt);
         ir::HvlKind hk = ClassifyHvlKind(frt, {}, owner_sidx);
         bool is_array = false;
         bool is_dyn_array = false;

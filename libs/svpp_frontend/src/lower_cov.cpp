@@ -260,6 +260,7 @@ Status Lowerer::LowerAllCovergroupBodies() {
     // Bind `with function sample(args...)` or constructor formal args into local frame.
     LocalFrameBuilder fb;
     fb.slots = &scg.sample_arg_slots;
+    fb.assignment_forbidden = true;
     const auto& formal_list = !decl.sample_args.empty() ? decl.sample_args : decl.args;
     for (const lang::SubprogramArg& arg : formal_list) {
       const lang::ResolvedType art = ResolveAstTypeQuick(arg.type, sidx);

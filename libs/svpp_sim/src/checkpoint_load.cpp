@@ -572,8 +572,8 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   std::vector<uint8_t> vpi_blob;
   staged.preponed_captured = preponed_cap_flag;
   if (f.meta.version >= 2u) {
-    SVPP_RETURN_IF_ERROR(
-        ckpt_detail::ReadHvlHeapSection(r, staged.hvl_heap, nprocs, design_.classes.size()));
+    SVPP_RETURN_IF_ERROR(ckpt_detail::ReadHvlHeapSection(r, staged.hvl_heap, nprocs,
+                                                         design_.classes.size(), f.meta.version));
     SVPP_RETURN_IF_ERROR(Impl::ReadExtendedCheckpointSectionStaged(&r, &stbl, design_, staged));
     if (f.meta.version >= 3u && preponed_cap_flag) {
       staged.preponed_state = state_;

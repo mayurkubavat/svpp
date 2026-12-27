@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -842,6 +843,582 @@ endmodule
 )sv";
   auto r2 = CompileString("huge_cast.sv", sv_huge, CrvOpts());
   EXPECT_FALSE(r2.has_value());
+}
+
+TEST(SvppCrvIeeeTest, ProceduralNonZeroLsbPackedSlicesOnClassArrays) {
+  const std::string sv = R"sv(
+module top;
+  typedef bit [63:10] hi_addr_t;
+  typedef bit [10:63] asc_addr_t;
+  typedef bit [3:0][7:0] mat32_t;
+
+  class PackedArrBox;
+    rand hi_addr_t arr[4];
+    rand asc_addr_t asc_arr[4];
+    rand mat32_t mat_arr[2];
+    static hi_addr_t sarr[2];
+
+    constraint c_init {
+      arr[0][63:54] == 10'h15a;
+      arr[1][19:10] == 10'h2bc;
+      asc_arr[1][10:19] == 10'h30f;
+    }
+
+    function bit check_bare_method();
+      bit ok = 1;
+      int w_bare = $bits(arr[0][63:54]);
+      if (w_bare != 10) ok = 0;
+      if (arr[0][63:54] !== 10'h15a) ok = 0;
+      arr[2][63:54] = 10'h2d5;
+      if (arr[2][63:54] !== 10'h2d5) ok = 0;
+      sarr[1][63:54] = 10'h1ef;
+      if (sarr[1][63:54] !== 10'h1ef) ok = 0;
+      return ok;
+    endfunction
+
+    function bit check_local_shadow();
+      bit [31:0] arr[2];
+      arr[0] = 32'hdead_beef;
+      return (arr[0][31:24] === 8'hde);
+    endfunction
+  endclass
+
+  logic read_ok = 0;
+  logic write_ok = 0;
+  logic bits_ok = 0;
+  logic asc_ok = 0;
+  logic method_ok = 0;
+  logic shadow_ok = 0;
+  logic mat_ok = 0;
+
+  initial begin
+    automatic PackedArrBox b = new();
+    b.sarr[0] = '0;
+    if (b.randomize()) begin
+      b.mat_arr[1] = 32'h1234_5678;
+      if (b.arr[0][63:54] === 10'h15a && b.arr[1][19:10] === 10'h2bc) begin
+        read_ok = 1;
+      end
+      b.arr[3][63:54] = 10'h3aa;
+      b.arr[3][19:10] = 10'h055;
+      b.sarr[0][63:54] = 10'h123;
+      if (b.arr[3][63:54] === 10'h3aa && b.arr[3][19:10] === 10'h055 &&
+          b.sarr[0][63:54] === 10'h123) begin
+        write_ok = 1;
+      end
+      if ($bits(b.arr[0][63:54]) == 10 && $bits(b.asc_arr[1][10:19]) == 10 &&
+          $bits(b.mat_arr[1][2][7:4]) == 4) begin
+        bits_ok = 1;
+      end
+      if (b.asc_arr[1][10:19] === 10'h30f) begin
+        b.asc_arr[2][10:19] = 10'h246;
+        if (b.asc_arr[2][10:19] === 10'h246) begin
+          asc_ok = 1;
+        end
+      end
+      if (b.mat_arr[1][2][7:4] === 4'h3) begin
+        b.mat_arr[1][2][7:4] = 4'ha;
+        if (b.mat_arr[1][2] === 8'ha4) begin
+          mat_ok = 1;
+        end
+      end
+      method_ok = b.check_bare_method();
+      shadow_ok = b.check_local_shadow();
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("proc_packed_class_arr.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 101});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "read_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "write_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "bits_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "asc_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "method_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "shadow_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "mat_ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, CravePruningUnreferencedAndUnconstrainedRand) {
+  const std::string sv = R"sv(
+module top;
+  class PrunedCfg;
+    bit [31:0] huge_unused_lut[128];
+    bit [7:0] used_lut[4];
+    rand bit [15:0] free_arr[64];
+    rand bit [31:0] free_scalar;
+    randc bit [2:0] cyc;
+    rand bit [1:0] idx;
+    rand bit [7:0] picked;
+
+    constraint c_pick {
+      picked == used_lut[idx];
+    }
+
+    function new();
+      used_lut[0] = 8'h11;
+      used_lut[1] = 8'h22;
+      used_lut[2] = 8'h33;
+      used_lut[3] = 8'h44;
+    endfunction
+  endclass
+
+  class PureFreeCfg;
+    bit [31:0] scratch[64];
+    rand bit [15:0] a;
+    rand bit [7:0] arr[16];
+  endclass
+
+  logic pick_ok = 1;
+  logic randc_ok = 0;
+  logic free_varied_ok = 0;
+  logic pure_free_ok = 0;
+  logic [31:0] det_hash = 0;
+
+  initial begin
+    automatic PrunedCfg cfg = new();
+    automatic bit [7:0] seen_cyc = 8'h00;
+    automatic bit [31:0] first_free = 0;
+    automatic bit [15:0] first_arr0 = 0;
+    for (int k = 0; k < 8; ++k) begin
+      if (!cfg.randomize()) pick_ok = 0;
+      if (cfg.picked !== cfg.used_lut[cfg.idx]) pick_ok = 0;
+      seen_cyc[cfg.cyc] = 1'b1;
+      if (k == 0) begin
+        first_free = cfg.free_scalar;
+        first_arr0 = cfg.free_arr[0];
+      end else if (cfg.free_scalar != first_free || cfg.free_arr[0] != first_arr0) begin
+        free_varied_ok = 1;
+      end
+      det_hash ^= cfg.free_scalar ^ {16'h0, cfg.free_arr[k]};
+    end
+    randc_ok = (seen_cyc == 8'hff);
+
+    automatic PureFreeCfg pf = new();
+    automatic bit [15:0] pf0 = 0;
+    automatic bit varied = 0;
+    for (int k = 0; k < 8; ++k) begin
+      if (!pf.randomize()) varied = 0;
+      if (k == 0) pf0 = pf.a;
+      else if (pf.a != pf0) varied = 1;
+      det_hash ^= {16'h0, pf.a} ^ {24'h0, pf.arr[k]};
+    end
+    pure_free_ok = varied;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("crave_pruning.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto run_once = [&]() {
+    auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 777});
+    Kernel kernel(*design);
+    kernel.SetConstraintSolver(solver.get());
+    auto run = kernel.Run();
+    EXPECT_TRUE(run.has_value()) << (run.has_value() ? "" : run.error().Format());
+    EXPECT_EQ(ReadSig(*design, kernel, "pick_ok"), 1u);
+    EXPECT_EQ(ReadSig(*design, kernel, "randc_ok"), 1u);
+    EXPECT_EQ(ReadSig(*design, kernel, "free_varied_ok"), 1u);
+    EXPECT_EQ(ReadSig(*design, kernel, "pure_free_ok"), 1u);
+    return ReadSig(*design, kernel, "det_hash");
+  };
+  const uint64_t h1 = run_once();
+  const uint64_t h2 = run_once();
+  EXPECT_EQ(h1, h2);
+  EXPECT_NE(h1, 0u);
+}
+
+TEST(SvppCrvIeeeTest, NestedObjArrayRandModeZeroAndSolveBeforeFallback) {
+  const std::string sv = R"sv(
+module top;
+  class Leaf;
+    rand int val;
+    int pre_cnt = 0;
+    int post_cnt = 0;
+    constraint c_range { val inside {[100:110]}; }
+    function void pre_randomize(); pre_cnt++; endfunction
+    function void post_randomize(); post_cnt++; endfunction
+  endclass
+
+  class Parent;
+    rand Leaf items[4];
+    function new();
+      for (int i = 0; i < 4; ++i) items[i] = new();
+    endfunction
+  endclass
+
+  class RootModeItem;
+    rand int addr;
+    rand int len;
+    constraint c_addr { addr inside {[16:31]}; }
+    constraint c_len  { len inside {[1:4]}; }
+  endclass
+
+  class SolveBeforeSafe;
+    rand bit [7:0] a;
+    rand bit [7:0] b;
+    randc bit [1:0] cyc;
+    constraint c_ord {
+      solve a before b;
+      a < 8'd100;
+      b < 8'd100;
+      a + b == 8'd150;
+    }
+  endclass
+
+  logic disabled_ok = 0;
+  logic reenabled_ok = 0;
+  logic root_mode_ok = 0;
+  logic solve_before_ok = 0;
+
+  initial begin
+    automatic Parent p = new();
+    p.items[1].val = 999;
+    p.items[1].rand_mode(0);
+    if (p.items[1].rand_mode() == 0 && p.items[0].rand_mode() == 1 && p.randomize()) begin
+      if (p.items[1].val == 999 && p.items[1].pre_cnt == 0 && p.items[1].post_cnt == 0 &&
+          p.items[0].val >= 100 && p.items[0].val <= 110 && p.items[0].pre_cnt == 1 &&
+          p.items[2].val >= 100 && p.items[2].val <= 110 && p.items[2].post_cnt == 1 &&
+          p.items[3].val >= 100 && p.items[3].val <= 110) begin
+        disabled_ok = 1;
+      end
+    end
+    p.items[1].rand_mode(1);
+    if (p.items[1].rand_mode() == 1 && p.randomize() &&
+        p.items[1].val >= 100 && p.items[1].val <= 110 &&
+        p.items[1].pre_cnt == 1 && p.items[1].post_cnt == 1) begin
+      reenabled_ok = 1;
+    end
+
+    automatic RootModeItem rm = new();
+    rm.len = 3;
+    rm.rand_mode(0);
+    rm.addr.rand_mode(1);
+    if (rm.randomize() && rm.len == 3 && rm.addr >= 16 && rm.addr <= 31) begin
+      root_mode_ok = 1;
+    end
+
+    automatic SolveBeforeSafe sb = new();
+    automatic bit [3:0] seen = 4'b0;
+    automatic bit sb_all = 1;
+    for (int k = 0; k < 20; ++k) begin
+      if (!sb.randomize() || sb.a >= 8'd100 || sb.b >= 8'd100 || (sb.a + sb.b) != 8'd150) begin
+        sb_all = 0;
+      end
+      if (k < 4) seen[sb.cyc] = 1'b1;
+    end
+    solve_before_ok = sb_all && (seen == 4'hf);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("nested_rm_and_sb.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 303});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "disabled_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "reenabled_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "root_mode_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "solve_before_ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, LocalparamPackedStructArrayIndexedByRandAndInheritedBasePkg) {
+  const std::string sv = R"sv(
+package base_const_pkg;
+  typedef struct packed {
+    logic [7:0] tag;
+    logic signed [7:0] delta;
+  } entry_t;
+
+  localparam int BASE_MAGIC = 42;
+  localparam int OOB_DELTA = 7;
+
+  class BaseItem;
+    localparam entry_t CLS_TBL[4] = '{
+      '{tag: 8'h10, delta: -8'sd4},
+      '{tag: 8'h20, delta:  8'sd5},
+      '{tag: 8'h30, delta: -8'sd2},
+      '{tag: 8'h40, delta:  8'sd9}
+    };
+    rand bit [1:0] idx;
+    rand logic [7:0] tag_out;
+    rand logic signed [7:0] delta_out;
+    rand int base_val;
+    rand int oob_val;
+
+    constraint c_base {
+      base_val == BASE_MAGIC;
+      tag_out == CLS_TBL[idx].tag;
+      delta_out == CLS_TBL[idx].delta;
+    }
+    extern constraint c_oob;
+  endclass
+
+  constraint BaseItem::c_oob {
+    oob_val == base_val + OOB_DELTA;
+  }
+endpackage
+
+package derived_const_pkg;
+  import base_const_pkg::BaseItem;
+  class DerivedItem extends BaseItem;
+    rand int derived_val;
+    rand logic [7:0] ext_tag;
+    rand logic signed [7:0] ext_delta;
+    constraint c_der { derived_val == oob_val + 1; }
+  endclass
+endpackage
+
+module top;
+  import base_const_pkg::entry_t;
+  import derived_const_pkg::DerivedItem;
+
+  localparam entry_t ASC_TBL[2:5] = '{
+    '{tag: 8'ha1, delta: -8'sd3},
+    '{tag: 8'hb2, delta:  8'sd6},
+    '{tag: 8'hc3, delta: -8'sd1},
+    '{tag: 8'hd4, delta:  8'sd8}
+  };
+  localparam entry_t DESC_TBL[5:2] = '{
+    '{tag: 8'h51, delta:  8'sd1},
+    '{tag: 8'h42, delta: -8'sd2},
+    '{tag: 8'h33, delta:  8'sd3},
+    '{tag: 8'h24, delta: -8'sd4}
+  };
+
+  logic cls_and_pkg_ok = 0;
+  logic inline_local_ok = 0;
+  logic std_rand_ok = 0;
+
+  initial begin
+    automatic DerivedItem d = new();
+    if (d.randomize() with { idx == 2'd2; } &&
+        d.base_val == 42 && d.oob_val == 49 && d.derived_val == 50 &&
+        d.tag_out == 8'h30 && d.delta_out == -8'sd2) begin
+      cls_and_pkg_ok = 1;
+    end
+
+    if (d.randomize() with {
+          idx == 2'd1;
+          ext_tag == local::ASC_TBL[idx + 2].tag;
+          ext_delta == local::DESC_TBL[5 - idx].delta;
+        } && d.ext_tag == 8'hb2 && d.ext_delta == -8'sd2 &&
+        d.tag_out == 8'h20 && d.delta_out == 8'sd5) begin
+      inline_local_ok = 1;
+    end
+
+    automatic int r_idx = 0;
+    automatic logic [7:0] r_tag = 0;
+    automatic logic signed [7:0] r_delta = 0;
+    if (std::randomize(r_idx, r_tag, r_delta) with {
+          r_idx inside {[2:5]};
+          r_idx == 4;
+          r_tag == ASC_TBL[r_idx].tag;
+          r_delta == ASC_TBL[r_idx].delta;
+        } && r_tag == 8'hc3 && r_delta == -8'sd1) begin
+      std_rand_ok = 1;
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("const_struct_arr_and_pkg.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 404});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "cls_and_pkg_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "inline_local_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "std_rand_ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, PreservesObjectRandModeDisabledAcrossCheckpointRestore) {
+  constexpr const char* kSrc = R"sv(
+    class Item;
+      rand bit [7:0] val;
+      constraint c_range { val inside {[8'hA0:8'hAF]}; }
+    endclass
+
+    class Holder;
+      rand Item single;
+      rand Item children[2];
+      function new();
+        single = new();
+        children[0] = new();
+        children[1] = new();
+      endfunction
+    endclass
+
+    module top;
+      initial begin
+        automatic Item solo = new();
+        automatic Holder h = new();
+        solo.val = 8'h22;
+        solo.rand_mode(0);
+        h.single.val = 8'h33;
+        h.single.rand_mode(0);
+        h.children[0].val = 8'h44;
+        h.children[0].rand_mode(0);
+        h.children[1].val = 8'h55;
+        #10;
+        begin
+          automatic int rm_solo = solo.rand_mode();
+          automatic int rm_c0 = h.children[0].rand_mode();
+          automatic int rm_c1 = h.children[1].rand_mode();
+          automatic int rm_s = h.single.rand_mode();
+          automatic int ok1 = h.randomize();
+          automatic int ok2 = solo.randomize();
+          $display("rm=%0d,%0d,%0d,%0d ok=%0d,%0d vals=%h,%h,%h,%0d",
+                   rm_solo, rm_c0, rm_c1, rm_s, ok1, ok2,
+                   solo.val, h.single.val, h.children[0].val,
+                   (h.children[1].val >= 8'hA0 && h.children[1].val <= 8'hAF));
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "svpp_ckpt_rand_mode_disabled_test";
+  std::filesystem::create_directories(tmp_dir);
+  struct Cleanup {
+    std::filesystem::path p;
+    ~Cleanup() {
+      std::error_code ec;
+      std::filesystem::remove_all(p, ec);
+    }
+  } cleanup{tmp_dir};
+
+  auto design = CompileString("ckpt_rand_mode.sv", kSrc, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const auto ckpt = tmp_dir / "rand_mode.ckpt";
+  svpp::sim::RunOptions opts;
+  opts.prng_seed = 0x1234ULL;
+  auto solver1 = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 505});
+  Kernel k1(*design, opts);
+  k1.SetConstraintSolver(solver1.get());
+  ASSERT_TRUE(k1.RunUntil(5).has_value());
+  ASSERT_TRUE(k1.SaveCheckpoint(ckpt).has_value());
+
+  auto solver2 = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 505});
+  Kernel k2(*design);
+  k2.SetConstraintSolver(solver2.get());
+  ASSERT_TRUE(k2.LoadCheckpoint(ckpt).has_value());
+  auto res = k2.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // `solo.val` stays frozen at 0x22 (`rand_mode(0)`), so `solo.randomize()` checks `c_range`
+  // against 0x22 and returns 0 (UNSAT), while `h.randomize()` returns 1 skipping `h.single` and
+  // `h.children[0]` and randomizing `h.children[1]` into [0xA0:0xAF].
+  EXPECT_EQ(res->stdout_text, "rm=0,0,1,0 ok=1,0 vals=22,33,44,1\n");
+}
+
+TEST(SvppCrvIeeeTest, ConstStructArrayWideUnsignedAnd64BitIndicesDoNotAlias) {
+  constexpr const char* kSrc = R"sv(
+    typedef struct packed {
+      logic [7:0] tag;
+    } entry_t;
+
+    class WideIdxItem;
+      localparam entry_t NEG_TBL[-2:1] = '{
+        '{tag: 8'hA1},
+        '{tag: 8'hB2},
+        '{tag: 8'hC3},
+        '{tag: 8'hD4}
+      };
+      localparam entry_t ZERO_TBL[0:3] = '{
+        '{tag: 8'h11},
+        '{tag: 8'h22},
+        '{tag: 8'h33},
+        '{tag: 8'h44}
+      };
+      localparam entry_t DESC_TBL[2:-1] = '{
+        '{tag: 8'h51},
+        '{tag: 8'h62},
+        '{tag: 8'h73},
+        '{tag: 8'h84}
+      };
+
+      rand bit [31:0] u32_idx;
+      rand int s32_idx;
+      rand longint s64_idx;
+      rand bit [63:0] u64_idx;
+      rand bit [127:0] u128_idx;
+      rand bit [7:0] neg_u32_tag;
+      rand bit [7:0] neg_s32_tag;
+      rand bit [7:0] zero_s64_tag;
+      rand bit [7:0] neg_u64_tag;
+      rand bit [7:0] desc_u64_tag;
+      rand bit [7:0] zero_u128_tag;
+      rand bit [7:0] const_u128_tag;
+
+      constraint c_lookup {
+        neg_u32_tag == NEG_TBL[u32_idx].tag;
+        neg_s32_tag == NEG_TBL[s32_idx].tag;
+        zero_s64_tag == ZERO_TBL[s64_idx].tag;
+        neg_u64_tag == NEG_TBL[u64_idx].tag;
+        desc_u64_tag == DESC_TBL[u64_idx].tag;
+        zero_u128_tag == ZERO_TBL[u128_idx].tag;
+        const_u128_tag == ZERO_TBL[128'h0000_0000_0000_0001_0000_0000_0000_0000].tag;
+      }
+    endclass
+
+    module top;
+      logic wide_ok = 0;
+      initial begin
+        automatic WideIdxItem it = new();
+        // `32'hFFFF_FFFF` (unsigned) must NOT alias `-1` (`8'hB2`), must return OOB `8'h00`.
+        // `-1` (signed `int`) MUST hit `NEG_TBL[-1].tag == 8'hB2`.
+        // `64'h1_0000_0000` (64-bit) must NOT truncate/alias `0` (`8'h11`), must return `8'h00`.
+        // `64'hFFFF_FFFF_FFFF_FFFF` (unsigned 64-bit) must NOT wrap to `-1` on `NEG_TBL` or `DESC_TBL`.
+        // `128'h1_0000_0000_0000_0001` and constant `128'h1_0000_0000_0000_0000` must return `8'h00`.
+        if (it.randomize() with {
+              u32_idx == 32'hFFFF_FFFF;
+              s32_idx == -1;
+              s64_idx == 64'h0000_0001_0000_0000;
+              u64_idx == 64'hFFFF_FFFF_FFFF_FFFF;
+              u128_idx == 128'h0000_0000_0000_0001_0000_0000_0000_0001;
+            } &&
+            it.neg_u32_tag == 8'h00 &&
+            it.neg_s32_tag == 8'hB2 &&
+            it.zero_s64_tag == 8'h00 &&
+            it.neg_u64_tag == 8'h00 &&
+            it.desc_u64_tag == 8'h00 &&
+            it.zero_u128_tag == 8'h00 &&
+            it.const_u128_tag == 8'h00) begin
+          wide_ok = 1;
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("const_struct_arr_wide_idx.sv", kSrc, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 606});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "wide_ok"), 1u);
 }
 
 }  // namespace

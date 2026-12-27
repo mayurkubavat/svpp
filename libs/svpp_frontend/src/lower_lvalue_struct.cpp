@@ -35,6 +35,11 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
 
   const lang::Expr* root_expr = cur;
   size_t chain_start = 0u;
+  uint32_t acc_lsb = 0u;
+  bool init_static_oob = false;
+  std::vector<StructArrayIndexHop> init_hops;
+  std::unique_ptr<ir::TaggedMemberCheck> tag_check;
+  const std::vector<lang::ResolvedStructField>* fields = nullptr;
   const lang::ResolvedType* root_rt = InferBaseStructType(*cur, sidx, fb);
   if (root_rt == nullptr || root_rt->struct_fields.empty()) {
     // Also support struct fields inside class objects (`obj.cfg.a` or `this.cfg.a`).
@@ -79,14 +84,52 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
       }
     }
   }
-  if (root_rt == nullptr || root_rt->struct_fields.empty()) {
-    return std::nullopt;
+  if ((root_rt == nullptr || root_rt->struct_fields.empty()) &&
+      std::holds_alternative<lang::IndexExpr>(cur->node)) {
+    // Member select after multi-dim unpacked struct-array indexing (`s.attr[i][j].x`,
+    // `obj.topo.attr[r][c].sub.y`).
+    std::vector<const lang::Expr*> idxs;
+    const lang::Expr* idx_base = cur;
+    while (const auto* inner = std::get_if<lang::IndexExpr>(&idx_base->node)) {
+      idxs.push_back(inner->index.get());
+      idx_base = inner->base.get();
+    }
+    std::ranges::reverse(idxs);
+    if (auto inner_chain = TryResolveStructMemberChain(*idx_base, sidx, fb);
+        inner_chain.has_value() && inner_chain->leaf_field != nullptr &&
+        !inner_chain->leaf_field->unpacked_dims.empty() &&
+        inner_chain->leaf_field->packed_elem_width > 0u &&
+        !inner_chain->leaf_field->sub_fields.empty() &&
+        idxs.size() == inner_chain->leaf_field->unpacked_dims.size()) {
+      bool all_fixed = true;
+      for (const lang::ResolvedUnpackedDim& ud : inner_chain->leaf_field->unpacked_dims) {
+        if ((ud.kind != lang::RangeDim::Kind::kRange && ud.kind != lang::RangeDim::Kind::kSize) ||
+            ud.count == 0u) {
+          all_fixed = false;
+          break;
+        }
+      }
+      if (all_fixed) {
+        root_expr = inner_chain->root_expr;
+        acc_lsb = inner_chain->lsb_offset;
+        init_static_oob = inner_chain->static_oob;
+        init_hops = std::move(inner_chain->index_hops);
+        init_hops.push_back(
+            StructArrayIndexHop{.field = inner_chain->leaf_field, .indices = std::move(idxs)});
+        tag_check = std::move(inner_chain->tag_check);
+        fields = &inner_chain->leaf_field->sub_fields;
+        chain_start = 0u;
+      }
+    }
+  }
+  if (fields == nullptr) {
+    if (root_rt == nullptr || root_rt->struct_fields.empty()) {
+      return std::nullopt;
+    }
+    fields = &root_rt->struct_fields;
   }
 
-  const std::vector<lang::ResolvedStructField>* fields = &root_rt->struct_fields;
-  uint32_t acc_lsb = 0;
   const lang::ResolvedStructField* found = nullptr;
-  std::unique_ptr<ir::TaggedMemberCheck> tag_check;
   for (size_t ci = chain_start; ci < chain.size(); ++ci) {
     const std::string_view fname = chain[ci];
     found = nullptr;
@@ -101,7 +144,7 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
     }
     // Preserve the selected union member even when the final field is
     // deeper in its payload (e.g. instruction.Add.reg1).
-    if (ci == chain_start && root_rt->is_tagged_union) {
+    if (ci == chain_start && root_rt != nullptr && root_rt->is_tagged_union) {
       tag_check = std::make_unique<ir::TaggedMemberCheck>(ir::TaggedMemberCheck{
           .tag_lsb = root_rt->tag_lsb,
           .tag_width = root_rt->tag_width,
@@ -121,6 +164,8 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
       .width = found->width,
       .is_signed = found->is_signed,
       .four_state = found->four_state,
+      .static_oob = init_static_oob,
+      .index_hops = std::move(init_hops),
       .leaf_field = found,
       .tag_check = std::move(tag_check),
   };
@@ -238,9 +283,20 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
       }
     }
   }
-  // Hierarchical packed struct signal (`u_dut.u_sub.pkt`).
+  // Class struct field (`obj.topo`) or hierarchical packed struct signal (`u_dut.u_sub.pkt`).
   if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node);
       mem != nullptr && mem->base != nullptr) {
+    const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+    if (cdef == nullptr) {
+      cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
+    }
+    if (cdef != nullptr && cdef->id.Index() < class_field_types_.size()) {
+      if (const auto cfit = class_field_types_[cdef->id.Index()].find(mem->member);
+          cfit != class_field_types_[cdef->id.Index()].end() &&
+          !cfit->second.struct_fields.empty()) {
+        return &cfit->second;
+      }
+    }
     if (const auto target_sidx = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
         target_sidx.has_value() && *target_sidx < scopes_.size()) {
       const auto& stypes = scopes_[*target_sidx].signal_types;

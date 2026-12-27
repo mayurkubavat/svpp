@@ -321,6 +321,7 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerExpectStmt(const lang::IfS
     }
   }
   exp_fb.slots = &ir_a.local_vars;
+  exp_fb.assignment_forbidden = true;
 
   std::optional<lang::EventControl> inferred_clk;
   lang::ExprPtr inferred_disable;

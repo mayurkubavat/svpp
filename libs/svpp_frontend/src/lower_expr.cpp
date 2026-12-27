@@ -439,25 +439,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               agg_e != nullptr) {
             return agg_e;
           }
-          // Packed struct / union member read (`p1.s8`, `o2.inner.tag`, `tbl[2].data`)!
+          // Packed/unpacked struct / union member read (`p1.s8`, `o2.inner.tag`, `s.attr[i][j].x`).
           if (auto chain = TryResolveStructMemberChain(expr, sidx, fb); chain.has_value()) {
-            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr base_e,
-                                  LowerExpr(*chain->root_expr, sidx, fb, nullptr, pkg_ctx));
-            return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                .node =
-                    ir::SliceIrExpr{
-                        .base = std::move(base_e),
-                        .lsb_expr = MakeConstU32(chain->lsb_offset, expr.loc),
-                        .width = chain->width,
-                        .result_signed = chain->is_signed,
-                        .base_lsb = 0,
-                        .base_descending = true,
-                        .raw_zero_based = true,
-                        .is_real = (chain->leaf_field != nullptr && chain->leaf_field->is_real),
-                        .is_string = (chain->leaf_field != nullptr && chain->leaf_field->is_string),
-                        .tag_check = std::move(chain->tag_check)},
-                .loc = expr.loc,
-            });
+            return LowerStructMemberChainRead(std::move(*chain), sidx, fb, pkg_ctx, expr.loc);
           }
           // Sequence `.triggered` endpoint (IEEE 1800-2023 §16.9.11 / §9.4.2.4) or named event
           // `.triggered`!

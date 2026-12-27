@@ -373,7 +373,7 @@ void WriteStateBufferSection(BinWriter& w, const ir::SimDesign& design, const St
                                             StateBuffer& state);
 
 void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap);
-[[nodiscard]] Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs,
-                                        size_t nclasses);
+[[nodiscard]] Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t nclasses,
+                                        uint32_t version = 4u);
 
 }  // namespace svpp::sim::ckpt_detail

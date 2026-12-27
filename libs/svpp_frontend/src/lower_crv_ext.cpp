@@ -169,9 +169,9 @@ bool ExprReferencesConstraintTarget(
                    (target_cls != nullptr && target_cls->field_index.contains(n.name)) ||
                    (adhoc_fields != nullptr && adhoc_fields->contains(n.name));
           } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
-            return !HasLocalRootExpr(*p) &&
-                   (ResolveCrvFieldChain(*p, target_cls, classes).has_value() ||
-                    self(self, n.base.get()));
+            return (!HasLocalRootExpr(*p) &&
+                    ResolveCrvFieldChain(*p, target_cls, classes).has_value()) ||
+                   self(self, n.base.get());
           } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
             return (n.base && !HasLocalRootExpr(*n.base) && self(self, n.base.get())) ||
                    self(self, n.index.get());

@@ -66,7 +66,9 @@ void Kernel::Impl::ExecImmediateOrDeferredAssert(const ir::SimDesign& design, St
     const ir::IrStmt* action = ok ? node.pass_stmt.get() : node.fail_stmt.get();
     if (action != nullptr) {
       if (const auto* display = std::get_if<ir::DisplayIrStmt>(&action->node)) {
-        entry.sampled_display = FormatDisplay(design, state, *display, entry.locals_snapshot, now);
+        std::vector<Logic4> scratch_locals = entry.locals_snapshot;
+        const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &scratch_locals);
+        entry.sampled_display = FormatDisplay(design, state, *display, scratch_locals, now);
       }
     }
     procs[pid.Index()].last_deferred_assert_time = now;

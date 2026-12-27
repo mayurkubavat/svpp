@@ -369,7 +369,7 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     }
     if (adhoc_fields != nullptr) {
       if (const auto sc = TryResolveStructMemberChain(expr, sidx, fb);
-          sc.has_value() && sc->root_expr != nullptr && sc->width > 0u) {
+          sc.has_value() && sc->root_expr != nullptr && sc->width > 0u && sc->index_hops.empty()) {
         if (const auto* rid = std::get_if<lang::IdentExpr>(&sc->root_expr->node);
             rid != nullptr && adhoc_fields->contains(rid->name)) {
           const auto& af = adhoc_fields->at(rid->name);

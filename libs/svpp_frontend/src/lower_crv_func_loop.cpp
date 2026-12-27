@@ -6,9 +6,11 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
@@ -29,6 +31,7 @@ ir::ConstraintExprPtr CrvPureFoldB(ir::CBinaryOp op, ir::ConstraintExprPtr lhs,
                                    ir::ConstraintExprPtr rhs, SourceLoc loc);
 ir::ConstraintExprPtr CrvPureFoldT(ir::ConstraintExprPtr c, ir::ConstraintExprPtr t,
                                    ir::ConstraintExprPtr e, SourceLoc loc);
+std::optional<int64_t> CrvPureConstI64(const ir::ConstraintExprPtr& e) noexcept;
 ir::ConstraintExprPtr CrvPureCastFor(ir::ConstraintExprPtr val, uint32_t w, bool sgn);
 
 struct CrvPureRet {
@@ -513,6 +516,144 @@ bool TryLowerRuntimeBoundedCrvForLoop(
         make_fold(iv_acc, iv_rt.width, iv_rt.is_signed, false, Cl(init_expr), std::move(iv_step));
   }
   return true;
+}
+
+ir::ConstraintExprPtr CrvPureBuildCastNode(uint32_t tw, std::optional<bool> ts,
+                                           ir::ConstraintExprPtr op, SourceLoc loc) {
+  if (!op) {
+    return nullptr;
+  }
+  if (const auto* ce = std::get_if<ir::CConstExpr>(&op->node); ce && ce->value.IsKnown()) {
+    const uint32_t rw = tw ? tw : ce->value.Width();
+    return Mk(ir::CConstExpr{ce->value.Resize(rw, ce->value.IsSigned())
+                                 .Resize(rw, ts.value_or(ce->value.IsSigned()))},
+              loc);
+  }
+  return Mk(ir::CCastExpr{tw, ts, std::move(op)}, loc);
+}
+
+std::optional<std::pair<uint32_t, bool>> CrvPureBuiltinCastSpec(std::string_view tname) noexcept {
+  if (tname == "byte")
+    return std::make_pair(8u, true);
+  if (tname == "shortint")
+    return std::make_pair(16u, true);
+  if (tname == "int")
+    return std::make_pair(32u, true);
+  if (tname == "longint")
+    return std::make_pair(64u, true);
+  return std::nullopt;
+}
+
+std::pair<uint32_t, uint32_t> ResolveCrvSliceBounds(lang::SliceKind kind, uint32_t lhs_v,
+                                                    uint32_t rhs_v) noexcept {
+  uint32_t msb = lhs_v;
+  uint32_t lsb = rhs_v;
+  if (kind == lang::SliceKind::kIndexedPlus) {
+    lsb = lhs_v;
+    msb = lhs_v + (rhs_v > 0u ? rhs_v - 1u : 0u);
+  } else if (kind == lang::SliceKind::kIndexedMinus) {
+    msb = lhs_v;
+    lsb = (lhs_v + 1u >= rhs_v) ? (lhs_v + 1u - rhs_v) : 0u;
+  } else if (msb < lsb) {
+    std::swap(msb, lsb);
+  }
+  return {msb, lsb};
+}
+
+ir::ConstraintExprPtr CrvPureEvalSysFunc(std::string_view fn, ir::ConstraintExprPtr arg,
+                                         SourceLoc loc) {
+  static constexpr std::pair<std::string_view, ir::CSysFunc> kSys[] = {
+      {"$onehot", ir::CSysFunc::kOneHot},       {"$onehot0", ir::CSysFunc::kOneHot0},
+      {"$countones", ir::CSysFunc::kCountOnes}, {"$clog2", ir::CSysFunc::kClog2},
+      {"$signed", ir::CSysFunc::kSigned},       {"$unsigned", ir::CSysFunc::kUnsigned},
+  };
+  for (const auto& [name, k] : kSys) {
+    if (fn != name) {
+      continue;
+    }
+    if (k == ir::CSysFunc::kClog2) {
+      if (const auto* ce = std::get_if<ir::CConstExpr>(&arg->node);
+          ce && ce->value.IsKnown() && ce->value.Width() <= 64u) {
+        if (const auto u = ce->value.ToU64()) {
+          const uint32_t lg = (*u <= 1u) ? 0u : static_cast<uint32_t>(std::bit_width(*u - 1u));
+          return Mk(ir::CConstExpr{Logic4::FromU64(32u, lg, true)}, loc);
+        }
+      }
+    }
+    return Mk(ir::CSysFuncExpr{k, std::move(arg)}, loc);
+  }
+  return nullptr;
+}
+
+ir::ConstraintExprPtr CrvPureBuildConstArrayMux(std::span<const Logic4> celems,
+                                                const ir::ConstraintExprPtr& ie, SourceLoc loc) {
+  if (celems.empty() || !ie)
+    return nullptr;
+  auto mk_zero = [&]() {
+    return Mk(ir::CConstExpr{Logic4::Zero(celems[0].Width(), celems[0].IsSigned())}, loc);
+  };
+  if (const auto* cc = std::get_if<ir::CConstExpr>(&ie->node);
+      cc != nullptr && cc->value.IsKnown()) {
+    const Logic4& v = cc->value;
+    if (v.IsSigned() && v.Width() > 0u && v.Bit(v.Width() - 1u) == Bit4::kOne) {
+      return mk_zero();
+    }
+    for (uint32_t b = 64u; b < v.Width(); ++b) {
+      if (v.Bit(b) != Bit4::kZero) {
+        return mk_zero();
+      }
+    }
+    const std::optional<uint64_t> bi = v.Resize(64u, false).ToU64();
+    return (bi.has_value() && *bi < celems.size())
+               ? Mk(ir::CConstExpr{celems[static_cast<size_t>(*bi)]}, loc)
+               : mk_zero();
+  }
+  if (celems.size() > 256u)
+    return nullptr;
+  const bool ie_signed = InferConstraintExprSigned(*ie);
+  const uint32_t cmp_w =
+      std::min<uint32_t>(4096u, std::max<uint32_t>(64u, InferConstraintExprWidth(*ie)));
+  const ir::ConstraintExprPtr idx = CrvPureCastFor(CloneConstraintExpr(*ie), cmp_w, ie_signed);
+  auto build = [&](auto&& self, size_t lo, size_t hi) -> ir::ConstraintExprPtr {
+    if (lo + 1u >= hi)
+      return Mk(ir::CConstExpr{celems[lo]}, loc);
+    const size_t mid = lo + (hi - lo) / 2u;
+    auto cond = CrvPureFoldB(ir::CBinaryOp::kLt, CloneConstraintExpr(*idx),
+                             Mk(ir::CConstExpr{Logic4::FromU64(cmp_w, mid, ie_signed)}, loc), loc);
+    return CrvPureFoldT(std::move(cond), self(self, lo, mid), self(self, mid, hi), loc);
+  };
+  auto ltn =
+      CrvPureFoldB(ir::CBinaryOp::kLt, CloneConstraintExpr(*idx),
+                   Mk(ir::CConstExpr{Logic4::FromU64(cmp_w, celems.size(), ie_signed)}, loc), loc);
+  ir::ConstraintExprPtr in_bounds = std::move(ltn);
+  if (ie_signed) {
+    auto ge0 = CrvPureFoldB(ir::CBinaryOp::kGe, CloneConstraintExpr(*idx),
+                            Mk(ir::CConstExpr{Logic4::Zero(cmp_w, true)}, loc), loc);
+    in_bounds = CrvPureFoldB(ir::CBinaryOp::kLogAnd, std::move(ge0), std::move(in_bounds), loc);
+  }
+  return CrvPureFoldT(std::move(in_bounds), build(build, 0u, celems.size()), mk_zero(), loc);
+}
+
+std::optional<uint32_t> CrvPureValidateConcatLhs(
+    const lang::ConcatExpr& cat,
+    const std::unordered_map<std::string, lang::ResolvedType>& vtypes) noexcept {
+  if (cat.elements.empty()) {
+    return std::nullopt;
+  }
+  uint32_t total_w = 0u;
+  for (const lang::ExprPtr& el : cat.elements) {
+    const auto* eid = el ? std::get_if<lang::IdentExpr>(&el->node) : nullptr;
+    if (!eid || !eid->package_scope.empty() || !eid->scope_chain.empty()) {
+      return std::nullopt;
+    }
+    const auto vit = vtypes.find(eid->name);
+    if (vit == vtypes.end() || !vit->second.is_packed || vit->second.width == 0u ||
+        vit->second.width > 4096u || total_w > 4096u - vit->second.width) {
+      return std::nullopt;
+    }
+    total_w += vit->second.width;
+  }
+  return total_w;
 }
 
 }  // namespace svpp::frontend::detail

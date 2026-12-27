@@ -98,6 +98,9 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
     }
   }
 
+  const std::unordered_set<std::string> referenced_names =
+      CollectReferencedFieldNames(blocks, fields);
+
   TemplateCacheKey key;
   key.class_id_raw = cls.class_id.raw;
   key.field_rand_mask.reserve(dedup_fields.size());
@@ -113,8 +116,11 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
     key.field_rand_mask.push_back(effective_rand);
     if (f.is_array) {
       if (!effective_rand) {
-        // Non-rand arrays pin per-element state values -> fall back to uncached solver.
-        return std::optional<sim::SolveOutcome>{};
+        if (referenced_names.contains(f.name)) {
+          // Referenced non-rand arrays pin per-element state values -> fall back to uncached.
+          return std::optional<sim::SolveOutcome>{};
+        }
+        continue;
       }
       active_rand_array_names.insert(f.name);
       size_t arr_len = f.fixed_array_size;
@@ -128,8 +134,8 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
     }
   }
   for (const auto& [arr_name, _] : req.array_values) {
-    if (!active_rand_array_names.contains(arr_name)) {
-      // External / non-field array values can vary in size across calls -> bypass template cache.
+    if (!active_rand_array_names.contains(arr_name) && referenced_names.contains(arr_name)) {
+      // Referenced external / non-field array values can vary across calls -> bypass cache.
       return std::optional<sim::SolveOutcome>{};
     }
   }
@@ -206,8 +212,21 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
       const ir::RandFieldDecl& f = *dedup_fields[fi];
       const bool effective_rand = key.field_rand_mask[fi];
       const bool is_randc = effective_rand && (f.qual == ir::RandQualifier::kRandc);
+      const bool is_referenced = referenced_names.contains(f.name);
       if (f.is_array) {
+        if (!effective_rand) {
+          continue;
+        }
         const size_t arr_len = key.array_sizes[arr_cursor++];
+        if (!is_referenced) {
+          built->unconstrained_rand_arrays.push_back(UnconstrainedRandArray{
+              .name = f.name,
+              .length = arr_len,
+              .elem_width = std::max<uint32_t>(1u, f.elem_width),
+              .elem_signed = f.elem_signed,
+          });
+          continue;
+        }
         array_sizes[f.name] = arr_len;
         std::vector<VarInfo> elem_vars;
         std::vector<std::string> elem_names;
@@ -230,6 +249,14 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
         array_elem_names.emplace(f.name, std::move(elem_names));
         built->active_rand_arrays.emplace_back(f.name, std::move(elem_vars));
       } else if (effective_rand) {
+        if (!is_randc && !is_referenced) {
+          built->unconstrained_rand_scalars.push_back(UnconstrainedRandScalar{
+              .name = f.name,
+              .width = std::max<uint32_t>(1u, f.width),
+              .is_signed = f.is_signed,
+          });
+          continue;
+        }
         SVPP_ASSIGN_OR_RETURN(VarInfo vi,
                               allocate_var(f.name, f.width, f.is_signed, true, is_randc));
         crave::FixWidthVisitor fwv;
@@ -242,51 +269,80 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
       }
     }
 
-    StateRefRegistry state_refs;
-    LowerContext lc{
-        .req = req,
-        .vcon = *built->vcon,
-        .ctx = *built->ctx,
-        .cm = *built->cm,
-        .solve_order = built->solve_order,
-        .vars = vars,
-        .array_sizes = array_sizes,
-        .array_elem_names = array_elem_names,
-        .array_size_vars = nullptr,
-        .state_refs = &state_refs,
-        .emitted_constraint_names = std::move(emitted_names),
-        .next_local_cid = next_local_cid,
-    };
+    const bool has_any_constraint_items = std::ranges::any_of(
+        blocks,
+        [](const ir::ConstraintBlockIR* blk) { return blk != nullptr && !blk->items.empty(); });
+    if (built->active_rand_scalars.empty() && built->active_rand_arrays.empty() &&
+        !has_any_constraint_items) {
+      built->trivially_sat = true;
+    } else {
+      StateRefRegistry state_refs;
+      LowerContext lc{
+          .req = req,
+          .vcon = *built->vcon,
+          .ctx = *built->ctx,
+          .cm = *built->cm,
+          .solve_order = built->solve_order,
+          .vars = vars,
+          .array_sizes = array_sizes,
+          .array_elem_names = array_elem_names,
+          .array_size_vars = nullptr,
+          .state_refs = &state_refs,
+          .emitted_constraint_names = std::move(emitted_names),
+          .next_local_cid = next_local_cid,
+      };
 
-    for (const ir::ConstraintBlockIR* blk : blocks) {
-      lc.item_seq = 0;
-      for (const ir::ConstraintItem& item : blk->items) {
-        SVPP_RETURN_IF_ERROR(
-            EmitConstraintItem(lc, blk->name, item, crave::NodePtr(), blk->is_soft));
-        if (state_refs.unsupported) {
-          uncacheable_keys_.insert(key);
-          return std::optional<sim::SolveOutcome>{};
+      for (const ir::ConstraintBlockIR* blk : blocks) {
+        lc.item_seq = 0;
+        for (const ir::ConstraintItem& item : blk->items) {
+          SVPP_RETURN_IF_ERROR(
+              EmitConstraintItem(lc, blk->name, item, crave::NodePtr(), blk->is_soft));
+          if (state_refs.unsupported) {
+            uncacheable_keys_.insert(key);
+            return std::optional<sim::SolveOutcome>{};
+          }
         }
       }
+
+      if (!built->solve_order.empty()) {
+        // CRAVE's `VariableDefaultSolver::solveLevel(0)` caches `first_level_values_` across
+        // calls on a reused `VariableGenerator`, which would diverge from fresh/restored RNG draws.
+        uncacheable_keys_.insert(key);
+        return std::optional<sim::SolveOutcome>{};
+      }
+
+      built->state_bindings = std::move(state_refs.bindings);
+      built->partitioner = std::make_unique<crave::ConstraintPartitioner>();
+      built->partitioner->mergeConstraints(*built->cm);
+      built->partitioner->partition(built->vcon.get());
+
+      built->var_gen = std::make_unique<crave::VariableGenerator>(*built->vcon);
+      built->var_gen->reset(built->partitioner->getPartitions());
     }
-
-    if (!built->solve_order.empty()) {
-      // CRAVE's `VariableDefaultSolver::solveLevel(0)` caches `first_level_values_` across
-      // calls on a reused `VariableGenerator`, which would diverge from fresh/restored RNG draws.
-      uncacheable_keys_.insert(key);
-      return std::optional<sim::SolveOutcome>{};
-    }
-
-    built->state_bindings = std::move(state_refs.bindings);
-    built->partitioner = std::make_unique<crave::ConstraintPartitioner>();
-    built->partitioner->mergeConstraints(*built->cm);
-    built->partitioner->partition(built->vcon.get());
-
-    built->var_gen = std::make_unique<crave::VariableGenerator>(*built->vcon);
-    built->var_gen->reset(built->partitioner->getPartitions());
 
     tmpl = built.get();
     template_cache_.emplace(std::move(key), std::move(built));
+  }
+
+  auto draw_unconstrained = [&](sim::SolveOutcome& out) {
+    for (const UnconstrainedRandScalar& us : tmpl->unconstrained_rand_scalars) {
+      out.assignments.emplace(us.name, DrawRandomLogic4(us.width, us.is_signed, active_rng));
+    }
+    for (const UnconstrainedRandArray& ua : tmpl->unconstrained_rand_arrays) {
+      std::vector<Logic4> elems;
+      elems.reserve(ua.length);
+      for (size_t idx = 0u; idx < ua.length; ++idx) {
+        elems.push_back(DrawRandomLogic4(ua.elem_width, ua.elem_signed, active_rng));
+      }
+      out.array_assignments.emplace(ua.name, std::move(elems));
+    }
+  };
+
+  if (tmpl->trivially_sat) {
+    sim::SolveOutcome outcome;
+    outcome.sat = true;
+    draw_unconstrained(outcome);
+    return std::optional<sim::SolveOutcome>{std::move(outcome)};
   }
 
   // 3. Rebind fresh non-rand state variable values before EVERY solve.
@@ -367,6 +423,7 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
     }
     outcome.array_assignments.emplace(aname, std::move(solved_elems));
   }
+  draw_unconstrained(outcome);
 
   return std::optional<sim::SolveOutcome>{std::move(outcome)};
 }

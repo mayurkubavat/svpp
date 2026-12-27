@@ -49,8 +49,8 @@ class StreamingUvmReportTracker {
 };
 
 /// Buffered simulation stdout writer that streams runtime logs live to `stdout` (and the active
-/// `CliLogTee` logfile when configured) using line buffering for interactive TTYs and block+time
-/// buffering for piped/batch logs, while tracking UVM report errors incrementally.
+/// `CliLogTee` logfile when configured), flushing on every newline in both interactive and piped
+/// modes (with a 64 KiB safety cap for newline-less lines), while tracking UVM report errors.
 class StreamingLogWriter {
  public:
   /// Block flush threshold in bytes (64 KiB).

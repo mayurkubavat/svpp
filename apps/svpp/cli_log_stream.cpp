@@ -284,24 +284,7 @@ void StreamingLogWriter::Write(std::string_view chunk) {
   }
   uvm_tracker_.Feed(chunk);
   buf_.append(chunk);
-  if (buf_.size() >= kBlockFlushBytes) {
-    Flush();
-    return;
-  }
-  const bool has_nl = (chunk.find('\n') != std::string_view::npos);
-  if (!has_nl) {
-    return;
-  }
-  if (interactive_) {
-    Flush();
-    return;
-  }
-  if (buf_.size() >= kPipeLineFlushBytes) {
-    Flush();
-    return;
-  }
-  const auto now = std::chrono::steady_clock::now();
-  if (now - last_flush_ >= kPipeFlushInterval) {
+  if (buf_.size() >= kBlockFlushBytes || chunk.find('\n') != std::string_view::npos) {
     Flush();
   }
 }

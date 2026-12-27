@@ -499,6 +499,7 @@ Result<std::optional<uint32_t>> Lowerer::LowerSequenceEvent(const lang::Expr& ex
   monitor.loc = expr.loc;
   LocalFrameBuilder frame;
   frame.slots = &monitor.local_vars;
+  frame.assignment_forbidden = true;
   std::optional<lang::EventControl> inferred_clk;
   lang::SvaSeqExpr instance;
   SvaExprClone cloner{.event_caller = caller, .event_frame = &frame};
@@ -568,6 +569,7 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
 
     LocalFrameBuilder fb;
     fb.slots = &ir_a.local_vars;
+    fb.assignment_forbidden = true;
     std::optional<lang::EventControl> inferred_clk;
     lang::ExprPtr inferred_disable;
     std::unordered_map<std::string, const lang::Expr*> top_subst;
@@ -626,6 +628,7 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
       }
     }
 
+    fb.assignment_forbidden = false;
     if (ca->pass_stmt != nullptr) {
       SVPP_ASSIGN_OR_RETURN(ir_a.pass_stmt, LowerStmt(*ca->pass_stmt, sidx, &fb, {}));
     }

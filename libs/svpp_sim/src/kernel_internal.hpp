@@ -803,6 +803,18 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     std::string str;
   };
 
+  struct ScopedCallerLocals {
+    std::vector<Logic4>*& slot;
+    std::vector<Logic4>* prev;
+    ScopedCallerLocals(std::vector<Logic4>*& s, std::vector<Logic4>* next) noexcept
+        : slot(s), prev(s) {
+      slot = next;
+    }
+    ~ScopedCallerLocals() noexcept { slot = prev; }
+    ScopedCallerLocals(const ScopedCallerLocals&) = delete;
+    ScopedCallerLocals& operator=(const ScopedCallerLocals&) = delete;
+  };
+
   StateBuffer* mut_state_for_calls_ = nullptr;
   std::vector<Logic4>* caller_locals_for_calls_ = nullptr;
   const std::vector<std::optional<RefBinding>>* active_ref_bindings_ = nullptr;

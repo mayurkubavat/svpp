@@ -35,8 +35,10 @@
 #include <crave/ir/visitor/FixWidthVisitor.hpp>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <random>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -101,6 +103,8 @@ SvppCraveSolver::SolvePhase1Sizes(
   };
 
   const std::vector<const ir::RandFieldDecl*> dedup_fields = DeduplicateFields(fields);
+  const std::unordered_set<std::string> referenced_names =
+      CollectReferencedFieldNames(blocks, fields);
   std::unordered_set<std::string> emitted_names;
   for (const ir::RandFieldDecl* fp : dedup_fields) {
     const ir::RandFieldDecl& f = *fp;
@@ -124,7 +128,7 @@ SvppCraveSolver::SolvePhase1Sizes(
         emitted_names.insert(cname);
         cm.makeConstraint(cname, cid, fwv.fixWidth(*bounds), &ctx, false, false);
         size_vars.emplace(f.name, std::move(svi));
-      } else {
+      } else if (referenced_names.contains(f.name)) {
         size_t arr_len = f.fixed_array_size;
         const auto ait = req.array_values.find(f.name);
         if (ait != req.array_values.end() && !ait->second.empty()) {
@@ -160,7 +164,7 @@ SvppCraveSolver::SolvePhase1Sizes(
         }
         array_elem_names.emplace(f.name, std::move(elem_names));
       }
-    } else if (effective_rand) {
+    } else if (effective_rand && referenced_names.contains(f.name)) {
       // Treat randc as regular rand in Phase 1 so randc cycle state isn't consumed twice.
       VarInfo vi = alloc_tmp_var(f.width, f.is_signed, true);
       crave::FixWidthVisitor fwv;
@@ -224,10 +228,24 @@ SvppCraveSolver::SolvePhase1Sizes(
   }
   var_gen.reset(partitioner.getPartitions());
 
+  std::optional<crave::VariableGenerator> fallback_gen;
+  crave::VariableGenerator* active_gen = &var_gen;
+  bool ok = var_gen.solve();
+  if (!ok && !solve_order.empty()) {
+    // IEEE 1800-2023 §18.5.10: `solve ... before` must never turn a SAT constraint system UNSAT.
+    fallback_gen.emplace(vcon);
+    fallback_gen->reset(partitioner.getPartitions());
+    ok = fallback_gen->solve();
+    if (ok) {
+      active_gen = &*fallback_gen;
+    }
+  }
+
   sim::SolveOutcome p1_out;
-  p1_out.sat = var_gen.solve();
+  p1_out.sat = ok;
   if (!p1_out.sat) {
-    p1_out.unsat_cores = var_gen.analyseContradiction();
+    p1_out.unsat_cores =
+        fallback_gen ? fallback_gen->analyseContradiction() : var_gen.analyseContradiction();
     p1_out.diagnostic = fmt::format("UNSAT in dynamic array size phase under {}", backend_name_);
     return std::make_pair(std::map<std::string, size_t>{}, std::move(p1_out));
   }
@@ -235,7 +253,7 @@ SvppCraveSolver::SolvePhase1Sizes(
   std::map<std::string, size_t> solved_sizes;
   for (const auto& [aname, svi] : size_vars) {
     std::string bits;
-    if (var_gen.read(svi.id, bits)) {
+    if (active_gen->read(svi.id, bits)) {
       const Logic4 lv = DecodeCraveBits(bits, 32u, true, active_rng);
       solved_sizes[aname] = static_cast<size_t>(lv.ToU64().value_or(0u));
     } else {
@@ -315,6 +333,10 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
 
   // Register declared fields (scalars and arrays), deduplicating derived-shadowed fields.
   const std::vector<const ir::RandFieldDecl*> dedup_fields = DeduplicateFields(fields);
+  const std::unordered_set<std::string> referenced_names =
+      CollectReferencedFieldNames(blocks, fields);
+  std::vector<UnconstrainedRandScalar> unconstrained_rand_scalars;
+  std::vector<UnconstrainedRandArray> unconstrained_rand_arrays;
   std::unordered_set<std::string> emitted_names;
   for (const ir::RandFieldDecl* fp : dedup_fields) {
     const ir::RandFieldDecl& f = *fp;
@@ -323,6 +345,7 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
       effective_rand = effective_rand && mit->second;
     }
     const bool is_randc = consume_randc && effective_rand && (f.qual == ir::RandQualifier::kRandc);
+    const bool is_referenced = referenced_names.contains(f.name);
 
     if (f.is_array) {
       size_t arr_len = f.fixed_array_size;
@@ -331,6 +354,17 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
         arr_len = soit->second;
       } else if (ait != req.array_values.end() && !ait->second.empty()) {
         arr_len = ait->second.size();
+      }
+      if (!is_referenced) {
+        if (effective_rand) {
+          unconstrained_rand_arrays.push_back(UnconstrainedRandArray{
+              .name = f.name,
+              .length = arr_len,
+              .elem_width = std::max<uint32_t>(1u, f.elem_width),
+              .elem_signed = f.elem_signed,
+          });
+        }
+        continue;
       }
       array_sizes[f.name] = arr_len;
       std::vector<VarInfo> elem_vars;
@@ -369,9 +403,16 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
         active_rand_arrays.emplace_back(f.name, std::move(elem_vars));
       }
     } else if (effective_rand) {
+      if (!is_referenced && f.qual != ir::RandQualifier::kRandc) {
+        unconstrained_rand_scalars.push_back(UnconstrainedRandScalar{
+            .name = f.name,
+            .width = std::max<uint32_t>(1u, f.width),
+            .is_signed = f.is_signed,
+        });
+        continue;
+      }
       SVPP_ASSIGN_OR_RETURN(VarInfo vi, allocate_var(f.name, f.width, f.is_signed, true, is_randc));
-      // Always anchor every active rand/randc var with `v == v` so unconstrained
-      // variables still get randomized by CRAVE's partitioner.
+      // Anchor constrained/randc vars with `v == v` so CRAVE's partitioner always includes them.
       crave::FixWidthVisitor fwv;
       crave::NodePtr taut(new crave::EqualOpr(vi.node, vi.node));
       const int cid = next_local_cid++;
@@ -380,6 +421,30 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
       cm.makeConstraint(cname, cid, fwv.fixWidth(*taut), &ctx, false, false);
       active_rand_scalars.emplace_back(f.name, std::move(vi));
     }
+  }
+
+  auto draw_unconstrained = [&](sim::SolveOutcome& out) {
+    for (const UnconstrainedRandScalar& us : unconstrained_rand_scalars) {
+      out.assignments.emplace(us.name, DrawRandomLogic4(us.width, us.is_signed, active_rng));
+    }
+    for (const UnconstrainedRandArray& ua : unconstrained_rand_arrays) {
+      std::vector<Logic4> elems;
+      elems.reserve(ua.length);
+      for (size_t idx = 0u; idx < ua.length; ++idx) {
+        elems.push_back(DrawRandomLogic4(ua.elem_width, ua.elem_signed, active_rng));
+      }
+      out.array_assignments.emplace(ua.name, std::move(elems));
+    }
+  };
+
+  const bool has_any_constraint_items = std::ranges::any_of(
+      blocks,
+      [](const ir::ConstraintBlockIR* blk) { return blk != nullptr && !blk->items.empty(); });
+  if (active_rand_scalars.empty() && active_rand_arrays.empty() && !has_any_constraint_items) {
+    sim::SolveOutcome outcome;
+    outcome.sat = true;
+    draw_unconstrained(outcome);
+    return outcome;
   }
 
   LowerContext lc{
@@ -413,11 +478,46 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
   }
   var_gen.reset(partitioner.getPartitions());
 
+  std::vector<std::tuple<int, bool, crave::RandcState>> saved_randc;
+  if (!solve_order.empty()) {
+    for (const auto& [fname, vi] : active_rand_scalars) {
+      (void)fname;
+      if (vi.is_randc) {
+        crave::RandcState st;
+        const bool active = crave::snapshot_randc_state(vi.id, st);
+        saved_randc.emplace_back(vi.id, active, std::move(st));
+      }
+    }
+  }
+
   sim::SolveOutcome outcome;
-  const bool ok = var_gen.solve();
+  std::optional<crave::VariableGenerator> fallback_gen;
+  crave::VariableGenerator* active_gen = &var_gen;
+  bool used_solve_order = !solve_order.empty();
+  bool ok = var_gen.solve();
+  if (!ok && !solve_order.empty()) {
+    // IEEE 1800-2023 §18.5.10: `solve ... before` must never turn a SAT constraint system UNSAT.
+    var_gen.undoRandc();
+    for (const auto& [vid, active, st] : saved_randc) {
+      crave::restore_randc_state(vid, active, st);
+    }
+    fallback_gen.emplace(vcon);
+    fallback_gen->reset(partitioner.getPartitions());
+    ok = fallback_gen->solve();
+    if (ok) {
+      active_gen = &*fallback_gen;
+      used_solve_order = false;
+    } else {
+      fallback_gen->undoRandc();
+      for (const auto& [vid, active, st] : saved_randc) {
+        crave::restore_randc_state(vid, active, st);
+      }
+    }
+  }
   outcome.sat = ok;
   if (!ok) {
-    outcome.unsat_cores = var_gen.analyseContradiction();
+    outcome.unsat_cores =
+        fallback_gen ? fallback_gen->analyseContradiction() : var_gen.analyseContradiction();
     if (refine_unsat) {
       auto check_fixed_sat = [&](const std::unordered_set<std::string>& active_names) -> bool {
         std::vector<const ir::ConstraintBlockIR*> sub;
@@ -444,16 +544,17 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
     return outcome;
   }
 
-  outcome.inactive_softs = var_gen.getInactiveSofts();
+  outcome.inactive_softs = active_gen->getInactiveSofts();
 
   // Canonicalize Z3 partitions deterministically from `active_rng` so both unconstrained
   // single-variable fields and constrained partitions produce uniform seeded draws independent
   // of Z3's fixed minimal model or metaSMT's monotonic symbol counter.
   std::unordered_map<int, Logic4> canonical_overrides;
   if (backend_ == CraveBackend::kZ3) {
+    const crave::SolveOrder empty_order;
     canonical_overrides = CanonicalizeMultiVarZ3Partitions(
-        vcon, partitioner.getPartitions(), solve_order, outcome.inactive_softs, active_rand_scalars,
-        active_rand_arrays, var_gen, active_rng);
+        vcon, partitioner.getPartitions(), used_solve_order ? solve_order : empty_order,
+        outcome.inactive_softs, active_rand_scalars, active_rand_arrays, *active_gen, active_rng);
   }
 
   // Read solved values back from CRAVE via type-erased bitstring read.
@@ -463,7 +564,7 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
       continue;
     }
     std::string bits;
-    if (var_gen.read(vi.id, bits)) {
+    if (active_gen->read(vi.id, bits)) {
       outcome.assignments.emplace(fname, DecodeCraveBits(bits, vi.width, vi.is_signed, active_rng));
     } else {
       outcome.assignments.emplace(fname, DrawRandomLogic4(vi.width, vi.is_signed, active_rng));
@@ -478,7 +579,7 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
         continue;
       }
       std::string bits;
-      if (var_gen.read(evi.id, bits)) {
+      if (active_gen->read(evi.id, bits)) {
         solved_elems.push_back(DecodeCraveBits(bits, evi.width, evi.is_signed, active_rng));
       } else {
         solved_elems.push_back(DrawRandomLogic4(evi.width, evi.is_signed, active_rng));
@@ -486,6 +587,7 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
     }
     outcome.array_assignments.emplace(aname, std::move(solved_elems));
   }
+  draw_unconstrained(outcome);
 
   return outcome;
 }

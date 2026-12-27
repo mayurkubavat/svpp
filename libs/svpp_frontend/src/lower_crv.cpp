@@ -89,10 +89,16 @@ void Lowerer::BuildAllConstraintClassIrs() {
     }
 
     // Collect constraints in inheritance order (derived name overrides base name).
+    struct InheritedConstraintEntry {
+      const lang::ConstraintDecl* decl = nullptr;
+      std::string decl_pkg;
+    };
     std::vector<std::string> block_order;
-    std::unordered_map<std::string, const lang::ConstraintDecl*> block_by_name;
+    std::unordered_map<std::string, InheritedConstraintEntry> block_by_name;
     for (size_t ci : chain) {
       const lang::ClassDecl* cls_decl = class_ast_by_id_[ci];
+      const std::string ci_pkg =
+          (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{};
       for (const lang::ConstraintDecl& cd : cls_decl->constraints) {
         if (cd.is_extern && cd.items.empty()) {
           continue;
@@ -100,17 +106,15 @@ void Lowerer::BuildAllConstraintClassIrs() {
         if (!block_by_name.contains(cd.name)) {
           block_order.push_back(cd.name);
         }
-        block_by_name[cd.name] = &cd;
+        block_by_name[cd.name] = InheritedConstraintEntry{.decl = &cd, .decl_pkg = ci_pkg};
         has_crv = true;
       }
-      const std::string ci_pkg =
-          (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{};
       for (const auto& [oob, oob_pkg] : out_of_block) {
         if (oob->class_scope == cls_decl->name && oob_pkg == ci_pkg) {
           if (!block_by_name.contains(oob->name)) {
             block_order.push_back(oob->name);
           }
-          block_by_name[oob->name] = oob;
+          block_by_name[oob->name] = InheritedConstraintEntry{.decl = oob, .decl_pkg = ci_pkg};
           has_crv = true;
         }
       }
@@ -157,10 +161,11 @@ void Lowerer::BuildAllConstraintClassIrs() {
     }
 
     const ScopedClassCtx cls_guard(current_class_, def.id);
-    const std::string cls_pkg = (i < class_pkg_by_id_.size()) ? class_pkg_by_id_[i] : std::string{};
     std::vector<std::pair<std::string, ir::IrExprPtr>> unused_captures;
     for (const std::string& bname : block_order) {
-      const lang::ConstraintDecl* cd = block_by_name[bname];
+      const InheritedConstraintEntry& entry = block_by_name[bname];
+      const lang::ConstraintDecl* cd = entry.decl;
+      const ScopedPkgCtx pkg_guard(current_pkg_ctx_, entry.decl_pkg);
       ir::ConstraintBlockIR blk;
       blk.name = cd->name;
       blk.is_soft = cd->is_soft;
@@ -168,8 +173,8 @@ void Lowerer::BuildAllConstraintClassIrs() {
       blk.loc = cd->loc;
       std::unordered_map<std::string, std::pair<uint32_t, bool>> iter_vars;
       for (const lang::AstConstraintItem& item : cd->items) {
-        if (auto lowered = LowerConstraintItem(item, &def, nullptr, std::nullopt, nullptr, cls_pkg,
-                                               iter_vars, unused_captures);
+        if (auto lowered = LowerConstraintItem(item, &def, nullptr, std::nullopt, nullptr,
+                                               entry.decl_pkg, iter_vars, unused_captures);
             lowered.has_value()) {
           blk.items.push_back(std::move(*lowered));
         }

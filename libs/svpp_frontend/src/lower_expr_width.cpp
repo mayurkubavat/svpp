@@ -73,7 +73,12 @@ OuterPackedDim OuterPackedDimFromType(const lang::ResolvedType& rt, size_t packe
 OuterPackedDim OuterPackedDimFromField(const lang::ResolvedStructField& sf,
                                        size_t packed_peeled = 0u) {
   if (!sf.unpacked_dims.empty()) {
-    return OuterPackedDim{};
+    if (packed_peeled < sf.unpacked_dims.size() || sf.packed_elem_width == 0u) {
+      return OuterPackedDim{};
+    }
+    const int32_t msb = static_cast<int32_t>(std::max<uint32_t>(1u, sf.packed_elem_width) - 1u);
+    return OuterPackedDimFromDims(sf.packed_elem_width, 0u, msb, 0, sf.packed_dims,
+                                  packed_peeled - sf.unpacked_dims.size());
   }
   const int32_t msb = static_cast<int32_t>(std::max<uint32_t>(1u, sf.width) - 1u);
   return OuterPackedDimFromDims(sf.width, sf.packed_elem_width, msb, 0, sf.packed_dims,
@@ -101,67 +106,6 @@ const lang::ResolvedStructField* WalkStructMemberFields(
 }
 
 }  // namespace
-
-// IEEE 1800-2023 §6.12. Width alone cannot distinguish a real from a packed 64-bit value.
-bool Lowerer::IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb) const {
-  if (const auto* c = std::get_if<ir::ConstExpr>(&expr.node)) {
-    return c->is_real;
-  }
-  if (const auto* sig = std::get_if<ir::SignalReadExpr>(&expr.node)) {
-    return sig->signal.IsValid() && sig->signal.Index() < design_.signals.size() &&
-           design_.signals[sig->signal.Index()].is_real;
-  }
-  if (const auto* read = std::get_if<ir::ArrayReadExpr>(&expr.node);
-      read != nullptr && !read->indices.empty() && read->array.IsValid() &&
-      read->array.Index() < design_.arrays.size()) {
-    const auto& arr = design_.arrays[read->array.Index()];
-    if (!arr.scope.IsValid() || arr.scope.Index() >= scopes_.size()) {
-      return false;
-    }
-    const auto& types = scopes_[arr.scope.Index()].array_elem_types;
-    const auto elem = types.find(arr.name);
-    return elem != types.end() && elem->second.kind == lang::BaseTypeKind::kReal;
-  }
-  if (const auto* local = std::get_if<ir::LocalReadExpr>(&expr.node)) {
-    return fb != nullptr && fb->slots != nullptr && local->slot < fb->slots->size() &&
-           (*fb->slots)[local->slot].is_real;
-  }
-  if (const auto* slice = std::get_if<ir::SliceIrExpr>(&expr.node)) {
-    return slice->is_real;
-  }
-  if (const auto* elem = std::get_if<ir::HvlIndexReadIrExpr>(&expr.node)) {
-    return elem->elem_is_real;
-  }
-  if (const auto* cast = std::get_if<ir::CastIrExpr>(&expr.node)) {
-    return cast->to_real;
-  }
-  if (const auto* call = std::get_if<ir::FuncCallIrExpr>(&expr.node)) {
-    return call->subprogram_id < design_.subprograms.size() &&
-           design_.subprograms[call->subprogram_id].return_is_real;
-  }
-  if (const auto* sys = std::get_if<ir::SysFuncIrExpr>(&expr.node)) {
-    using Kind = ir::SysFuncKind;
-    return sys->kind == Kind::kRealtime || sys->kind == Kind::kItor ||
-           sys->kind == Kind::kBitsToReal || sys->kind == Kind::kBitsToShortReal ||
-           (sys->kind >= Kind::kSin && sys->kind <= Kind::kHypot);
-  }
-  if (const auto* op = std::get_if<ir::UnaryIrExpr>(&expr.node)) {
-    return (op->op == ir::IrUnaryOp::kPlus || op->op == ir::IrUnaryOp::kMinus) &&
-           op->operand != nullptr && IsRealOperand(*op->operand, fb);
-  }
-  if (const auto* op = std::get_if<ir::BinaryIrExpr>(&expr.node)) {
-    using Op = ir::IrBinaryOp;
-    const bool arithmetic = op->op == Op::kAdd || op->op == Op::kSub || op->op == Op::kMul ||
-                            op->op == Op::kDiv || op->op == Op::kPow;
-    return arithmetic && ((op->lhs != nullptr && IsRealOperand(*op->lhs, fb)) ||
-                          (op->rhs != nullptr && IsRealOperand(*op->rhs, fb)));
-  }
-  if (const auto* op = std::get_if<ir::TernaryIrExpr>(&expr.node)) {
-    return (op->then_expr != nullptr && IsRealOperand(*op->then_expr, fb)) ||
-           (op->else_expr != nullptr && IsRealOperand(*op->else_expr, fb));
-  }
-  return false;
-}
 
 OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optional<size_t> sidx,
                                               const LocalFrameBuilder* fb,
@@ -412,10 +356,82 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
     if (cur == nullptr) {
       return OuterPackedDim{};
     }
-    if (std::holds_alternative<lang::MemberExpr>(cur->node)) {
+    auto apply_indexed = [&](const lang::ResolvedType& rt, size_t unpacked_rank) -> OuterPackedDim {
+      if (index_depth < unpacked_rank) {
+        return OuterPackedDim{};
+      }
+      return OuterPackedDimFromType(rt, index_depth - unpacked_rank);
+    };
+    auto resolve_class_member = [&](const ir::SimClassDef* cdef,
+                                    const std::string& mname) -> std::optional<OuterPackedDim> {
+      if (cdef == nullptr) {
+        return std::nullopt;
+      }
+      auto find_rt = [&]() -> const lang::ResolvedType* {
+        for (ClassId w = cdef->id; w.IsValid() && w.Index() < class_field_types_.size();
+             w = (w.Index() < design_.classes.size()) ? design_.classes[w.Index()].base_class
+                                                      : ClassId::Invalid()) {
+          if (const auto cit = class_field_types_[w.Index()].find(mname);
+              cit != class_field_types_[w.Index()].end()) {
+            return &cit->second;
+          }
+        }
+        return nullptr;
+      };
+      if (const auto fit = cdef->field_index.find(mname);
+          fit != cdef->field_index.end() && fit->second < cdef->fields.size()) {
+        const ir::ClassFieldMeta& fm = cdef->fields[fit->second];
+        size_t urank = !fm.unpacked_dims.empty()
+                           ? fm.unpacked_dims.size()
+                           : ((fm.is_array || fm.fixed_array_size > 0u || IsDynHvlKind(fm.hvl_kind))
+                                  ? (1u + (IsDynHvlKind(fm.hvl_elem_kind) ? 1u : 0u))
+                                  : 0u);
+        if (index_depth < urank) {
+          return OuterPackedDim{};
+        }
+        if (const lang::ResolvedType* rt = find_rt(); rt != nullptr) {
+          return OuterPackedDimFromType(*rt, index_depth - urank);
+        }
+        if (index_depth == urank && (fm.elem_width > 0u || fm.elem_msb != 0 || fm.elem_lsb != 0)) {
+          return OuterPackedDim{.elem_width = 1u,
+                                .dim_lsb = fm.elem_lsb,
+                                .dim_descending = (fm.elem_msb >= fm.elem_lsb)};
+        }
+        return OuterPackedDim{};
+      }
+      if (const auto sit = cdef->static_fields.find(mname);
+          sit != cdef->static_fields.end() && sit->second.IsValid() &&
+          sit->second.Index() < design_.signals.size()) {
+        const ir::SimSignal& s = design_.signals[sit->second.Index()];
+        size_t urank = (s.fixed_array_size > 0u || IsDynHvlKind(s.hvl_kind)) ? 1u : 0u;
+        urank += IsDynHvlKind(s.hvl_elem_kind) ? 1u : 0u;
+        if (index_depth < urank) {
+          return OuterPackedDim{};
+        }
+        if (const lang::ResolvedType* rt = find_rt(); rt != nullptr) {
+          return OuterPackedDimFromType(*rt, index_depth - urank);
+        }
+        if (index_depth == urank) {
+          return OuterPackedDim{
+              .elem_width = 1u, .dim_lsb = s.lsb, .dim_descending = (s.msb >= s.lsb)};
+        }
+        return OuterPackedDim{};
+      }
+      return std::nullopt;
+    };
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node); mem != nullptr) {
       if (const auto chain = TryResolveStructMemberChain(*cur, sidx, fb);
           chain.has_value() && chain->leaf_field != nullptr) {
         return OuterPackedDimFromField(*chain->leaf_field, index_depth);
+      }
+      if (mem->base != nullptr) {
+        const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+        if (cdef == nullptr) {
+          cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
+        }
+        if (auto dim = resolve_class_member(cdef, mem->member); dim.has_value()) {
+          return *dim;
+        }
       }
       return OuterPackedDim{};
     }
@@ -423,12 +439,6 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
     if (rid == nullptr) {
       return OuterPackedDim{};
     }
-    auto apply_indexed = [&](const lang::ResolvedType& rt, size_t unpacked_rank) -> OuterPackedDim {
-      if (index_depth < unpacked_rank) {
-        return OuterPackedDim{};
-      }
-      return OuterPackedDimFromType(rt, index_depth - unpacked_rank);
-    };
     if (rid->package_scope.empty() && rid->scope_chain.empty()) {
       if (fb != nullptr && fb->slot_by_name.contains(rid->name)) {
         const ir::LocalSlotMeta& lm = (*fb->slots)[fb->slot_by_name.at(rid->name)];
@@ -455,6 +465,12 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
           return apply_indexed(stit->second, urank);
         }
         return OuterPackedDim{};
+      }
+      if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+        if (auto dim = resolve_class_member(&design_.classes[current_class_.Index()], rid->name);
+            dim.has_value()) {
+          return *dim;
+        }
       }
       if (sidx.has_value() && *sidx < scopes_.size()) {
         if (const auto aid = LookupScopeArray(*sidx, rid->name); aid.has_value()) {
@@ -535,7 +551,7 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
                                                     std::optional<size_t> sidx,
                                                     LocalFrameBuilder* fb,
                                                     const std::string& pkg_ctx, SourceLoc loc) {
-  const auto [base_lsb, base_descending] = ResolvePackedBounds(*node.base, sidx, fb, pkg_ctx);
+  const OuterPackedDim dim = ResolveOuterPackedDim(*node.base, sidx, fb, pkg_ctx);
 
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr b_e, LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr i_e, LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
@@ -547,13 +563,26 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
     return std::unexpected(Error::Make(
         ErrorCode::kElaboration, "real index is illegal in a packed select", node.index->loc));
   }
+  if (dim.elem_width > 1u) {
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::SliceIrExpr{.base = std::move(b_e),
+                                .lsb_expr = BuildPackedBitLsbExpr(std::move(i_e), dim, 0, loc),
+                                .width = dim.elem_width,
+                                .result_signed = false,
+                                .base_lsb = dim.dim_lsb,
+                                .base_descending = dim.dim_descending,
+                                .raw_zero_based = true,
+                                .index_offset = 0},
+        .loc = loc,
+    });
+  }
   return std::make_unique<ir::IrExpr>(ir::IrExpr{
       .node = ir::SliceIrExpr{.base = std::move(b_e),
                               .lsb_expr = std::move(i_e),
                               .width = 1,
                               .result_signed = false,
-                              .base_lsb = base_lsb,
-                              .base_descending = base_descending,
+                              .base_lsb = dim.dim_lsb,
+                              .base_descending = dim.dim_descending,
                               .raw_zero_based = false,
                               .index_offset = 0},
       .loc = loc,
@@ -747,49 +776,6 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
                               .index_offset = static_cast<int32_t>(elem_off)},
       .loc = loc,
   });
-}
-
-Result<ir::IrExprPtr> Lowerer::LowerStringLiteralExpr(const lang::StringLiteralExpr& node,
-                                                      std::optional<size_t> sidx,
-                                                      SourceLoc loc) const {
-  std::string val = node.value;
-  if (val.starts_with("__svpp_type__:")) {
-    const std::string tname = val.substr(14u);
-    if (sidx.has_value()) {
-      if (const auto* td = scopes_[*sidx].elab->FindTypedef(tname); td != nullptr) {
-        const lang::ResolvedType& rt = *td;
-        std::string canon;
-        switch (rt.kind) {
-          case lang::BaseTypeKind::kLogic:
-            canon = "logic";
-            break;
-          case lang::BaseTypeKind::kBit:
-            canon = "bit";
-            break;
-          case lang::BaseTypeKind::kInt:
-            canon = "int";
-            break;
-          case lang::BaseTypeKind::kReal:
-            canon = "real";
-            break;
-          case lang::BaseTypeKind::kString:
-            canon = "string";
-            break;
-          default:
-            canon = rt.type_name.empty() ? tname : rt.type_name;
-            break;
-        }
-        if (rt.kind == lang::BaseTypeKind::kLogic || rt.kind == lang::BaseTypeKind::kBit) {
-          if (rt.width > 1u || rt.msb != 0 || rt.lsb != 0) {
-            canon += fmt::format("[{}:{}]", rt.msb, rt.lsb);
-          }
-        }
-        val = "__svpp_type__:" + canon;
-      }
-    }
-  }
-  return std::make_unique<ir::IrExpr>(
-      ir::IrExpr{.node = ir::StringConstExpr{.value = std::move(val)}, .loc = loc});
 }
 
 }  // namespace svpp::frontend::detail

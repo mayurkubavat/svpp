@@ -232,6 +232,21 @@ struct TemplateCacheKeyHash {
   }
 };
 
+/// @brief Metadata for an unconstrained non-`randc` `rand` scalar drawn directly from PRNG.
+struct UnconstrainedRandScalar {
+  std::string name;
+  uint32_t width = 32;
+  bool is_signed = false;
+};
+
+/// @brief Metadata for an unconstrained `rand` array drawn directly from PRNG.
+struct UnconstrainedRandArray {
+  std::string name;
+  size_t length = 0;
+  uint32_t elem_width = 32;
+  bool elem_signed = false;
+};
+
 /// @brief Reusable lowered & partitioned CRAVE constraint template with live state rebinding.
 struct ClassSolveTemplate {
   std::unique_ptr<crave::VariableContainer> vcon;
@@ -242,7 +257,10 @@ struct ClassSolveTemplate {
   std::unique_ptr<crave::VariableGenerator> var_gen;
   std::vector<std::pair<std::string, VarInfo>> active_rand_scalars;
   std::vector<std::pair<std::string, std::vector<VarInfo>>> active_rand_arrays;
+  std::vector<UnconstrainedRandScalar> unconstrained_rand_scalars;
+  std::vector<UnconstrainedRandArray> unconstrained_rand_arrays;
   std::vector<StateVarBinding> state_bindings;
+  bool trivially_sat = false;
 };
 
 /// @brief Stable map key identifying a per-object `randc` field across `randomize()` calls.
@@ -421,6 +439,11 @@ struct ForeachIterRange {
 // -----------------------------------------------------------------------------
 // UNSAT core minimization & diagnostics (`crave_unsat.cpp`)
 // -----------------------------------------------------------------------------
+
+/// @brief Collects all field/array names referenced anywhere in active constraint `blocks`.
+[[nodiscard]] std::unordered_set<std::string> CollectReferencedFieldNames(
+    const std::vector<const ir::ConstraintBlockIR*>& blocks,
+    const std::vector<ir::RandFieldDecl>& fields);
 
 /// @brief Callback testing whether a named subset of constraint blocks is satisfiable.
 using SatSubsetCheckFn = std::function<bool(const std::unordered_set<std::string>& active_blocks)>;

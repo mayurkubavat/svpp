@@ -598,7 +598,9 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
                                     bool is_port) {
   ScopeContext& ctx = scopes_[ctx_idx];
   const std::string full_path = design_.scopes[ctx.scope_id.Index()].full_path + "." + esig.name;
-  ir::HvlKind hvl_kind = ClassifyHvlKind(esig.type, esig.unpacked_dims, ctx_idx);
+  lang::ResolvedType sig_type = esig.type;
+  NormalizeUnpackedStructLayout(sig_type);
+  ir::HvlKind hvl_kind = ClassifyHvlKind(sig_type, esig.unpacked_dims, ctx_idx);
   ir::HvlKind inner_hvl_kind = ir::HvlKind::kNone;
   if (esig.unpacked_dims.size() >= 2u) {
     const lang::RangeDim::Kind dk = esig.unpacked_dims[1].kind;
@@ -650,28 +652,27 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
         .scope = ctx.scope_id,
         .name = esig.name,
         .full_path = full_path,
-        .elem_width = process_elem ? 64u : esig.type.width,
-        .elem_signed = !process_elem && esig.type.is_signed,
-        .elem_four_state = !process_elem && esig.type.four_state,
+        .elem_width = process_elem ? 64u : sig_type.width,
+        .elem_signed = !process_elem && sig_type.is_signed,
+        .elem_four_state = !process_elem && sig_type.four_state,
         .hvl_elem_kind = hvl_kind,
         .dims = std::move(dims),
         .total_elems = total,
-        .elem_init = process_elem
-                         ? Logic4::Zero(64, false)
-                         : ComputeStructDefaultInit(nullptr, esig.type, ctx_idx, esig.name),
+        .elem_init = process_elem ? Logic4::Zero(64, false)
+                                  : ComputeStructDefaultInit(nullptr, sig_type, ctx_idx, esig.name),
         .loc = esig.loc,
     });
     design_.scopes[ctx.scope_id.Index()].arrays.push_back(aid);
     design_.array_by_path.emplace(full_path, aid);
     ctx.arrays.emplace(esig.name, aid);
-    ctx.array_elem_types.emplace(esig.name, esig.type);
+    ctx.array_elem_types.emplace(esig.name, std::move(sig_type));
     return;
   }
 
   const SignalId sid(static_cast<uint32_t>(design_.signals.size()));
   std::vector<ir::StructFieldInfo> sfields;
-  sfields.reserve(esig.type.struct_fields.size());
-  for (const lang::ResolvedStructField& f : esig.type.struct_fields) {
+  sfields.reserve(sig_type.struct_fields.size());
+  for (const lang::ResolvedStructField& f : sig_type.struct_fields) {
     sfields.push_back(ir::StructFieldInfo{
         .name = f.name,
         .lsb_offset = f.lsb_offset,
@@ -681,20 +682,20 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
         .is_real = f.is_real,
     });
   }
-  const NetKind nk = (esig.type.is_user_nettype && esig.type.net_kind == lang::NetKind::kNone)
+  const NetKind nk = (sig_type.is_user_nettype && sig_type.net_kind == lang::NetKind::kNone)
                          ? NetKind::kWire
-                         : ConvertNetKind(esig.type.net_kind);
+                         : ConvertNetKind(sig_type.net_kind);
   ClassId cid = ClassId::Invalid();
   std::optional<uint32_t> cgid;
   if (hvl_kind == ir::HvlKind::kClassObject ||
       ((hvl_kind == ir::HvlKind::kQueue || hvl_kind == ir::HvlKind::kDynArray ||
         hvl_kind == ir::HvlKind::kAssocArray) &&
-       esig.type.kind == lang::BaseTypeKind::kNamed)) {
-    if (const auto cit = LookupClassByName(esig.type.type_name, ctx_idx); cit.has_value()) {
+       sig_type.kind == lang::BaseTypeKind::kNamed)) {
+    if (const auto cit = LookupClassByName(sig_type.type_name, ctx_idx); cit.has_value()) {
       cid = *cit;
     }
   } else if (hvl_kind == ir::HvlKind::kCovergroup) {
-    cgid = LookupCovergroupByName(esig.type.type_name, ctx_idx);
+    cgid = LookupCovergroupByName(sig_type.type_name, ctx_idx);
   }
   bool key_is_str = false;
   ClassId key_cid = ClassId::Invalid();
@@ -710,17 +711,17 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       key_eid = aki->key_enum_id;
     }
   }
-  const std::optional<uint32_t> enum_id = RegisterEnumType(esig.type);
+  const std::optional<uint32_t> enum_id = RegisterEnumType(sig_type);
   design_.signals.push_back(ir::SimSignal{
       .id = sid,
       .scope = ctx.scope_id,
       .name = esig.name,
       .full_path = full_path,
-      .width = (hvl_kind != ir::HvlKind::kNone) ? 64u : esig.type.width,
-      .msb = esig.type.msb,
-      .lsb = esig.type.lsb,
-      .is_signed = esig.type.is_signed,
-      .four_state = (hvl_kind != ir::HvlKind::kNone) ? false : esig.type.four_state,
+      .width = (hvl_kind != ir::HvlKind::kNone) ? 64u : sig_type.width,
+      .msb = sig_type.msb,
+      .lsb = sig_type.lsb,
+      .is_signed = sig_type.is_signed,
+      .four_state = (hvl_kind != ir::HvlKind::kNone) ? false : sig_type.four_state,
       .net_kind = nk,
       .hvl_kind = hvl_kind,
       .class_id = cid,
@@ -729,16 +730,16 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .hvl_key_is_string = key_is_str,
       .hvl_key_class_id = key_cid,
       .hvl_key_enum_id = key_eid,
-      .hvl_elem_is_string = (esig.type.kind == lang::BaseTypeKind::kString),
+      .hvl_elem_is_string = (sig_type.kind == lang::BaseTypeKind::kString),
       .hvl_elem_is_real =
-          (esig.type.kind == lang::BaseTypeKind::kReal && hvl_kind != ir::HvlKind::kNone),
+          (sig_type.kind == lang::BaseTypeKind::kReal && hvl_kind != ir::HvlKind::kNone),
       .hvl_elem_kind = esig.unpacked_dims.size() == 1u &&
-                               ClassifyHvlKind(esig.type, {}, ctx_idx) == ir::HvlKind::kProcess
+                               ClassifyHvlKind(sig_type, {}, ctx_idx) == ir::HvlKind::kProcess
                            ? ir::HvlKind::kProcess
                            : inner_hvl_kind,
-      .hvl_elem_width = esig.type.width,
-      .hvl_elem_signed = esig.type.is_signed,
-      .hvl_elem_four_state = esig.type.four_state,
+      .hvl_elem_width = sig_type.width,
+      .hvl_elem_signed = sig_type.is_signed,
+      .hvl_elem_four_state = sig_type.four_state,
       .fixed_array_size = fixed_arr_sz,
       .fixed_array_lo = fixed_arr_lo,
       .fixed_array_descending = fixed_arr_desc,
@@ -747,13 +748,13 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .is_inout = (esig.port_dir == lang::PortDir::kInout),
       .init_val = (hvl_kind != ir::HvlKind::kNone)
                       ? Logic4::Zero(64, false)
-                      : ComputeStructDefaultInit(nullptr, esig.type, ctx_idx, esig.name),
+                      : ComputeStructDefaultInit(nullptr, sig_type, ctx_idx, esig.name),
       .backing_net = NetId::Invalid(),
       .struct_fields = std::move(sfields),
       .loc = esig.loc,
-      .is_real = (esig.type.kind == lang::BaseTypeKind::kReal && hvl_kind == ir::HvlKind::kNone),
-      .is_shortreal = esig.type.is_shortreal,
-      .is_user_nettype = esig.type.is_user_nettype,
+      .is_real = (sig_type.kind == lang::BaseTypeKind::kReal && hvl_kind == ir::HvlKind::kNone),
+      .is_shortreal = sig_type.is_shortreal,
+      .is_user_nettype = sig_type.is_user_nettype,
   });
   if (nk != NetKind::kVar) {
     (void)EnsureBackingNet(sid);
@@ -761,7 +762,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   design_.scopes[ctx.scope_id.Index()].signals.push_back(sid);
   design_.signal_by_path.emplace(full_path, sid);
   ctx.signals.emplace(esig.name, sid);
-  ctx.signal_types.emplace(esig.name, esig.type);
+  ctx.signal_types.emplace(esig.name, std::move(sig_type));
 }
 
 }  // namespace svpp::frontend::detail

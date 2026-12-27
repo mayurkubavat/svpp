@@ -1069,4 +1069,578 @@ TEST(SvppTypesExprIeeeTest, Uvm12BlockLocalTypedefNamedArgsAndStickyTypeParams) 
             "named=21 omitted=4\n");
 }
 
+// =============================================================================
+// 8. Multi-Dimensional Unpacked Array Fields Inside Unpacked Structs
+// =============================================================================
+
+TEST(SvppTypesExprIeeeTest, MultiDimUnpackedArrayFieldsInUnpackedStructs) {
+  constexpr const char* kSrc = R"sv(
+    typedef struct {
+      bit [7:0] y;
+    } leaf_s;
+
+    typedef struct {
+      bit [7:0] id;
+      bit flag;
+      leaf_s sub;
+    } node_s;
+
+    typedef struct {
+      bit present[2][2];
+      node_s attr[2][2];
+    } topo_s;
+
+    typedef struct {
+      bit [7:0] grid[1:0][3:2];
+      logic [3:0] status[2][2];
+    } bounds_s;
+
+    typedef struct {
+      bit mask[2][2];
+      bit [7:0] tag;
+    } inner_s;
+
+    typedef struct {
+      inner_s nested;
+      inner_s lanes[2];
+    } outer_s;
+
+    class TopoHolder;
+      topo_s topo;
+
+      function void set_attr(int r, int c, bit [7:0] id_v, bit fl_v, bit [7:0] y_v);
+        topo.attr[r][c].id = id_v;
+        topo.attr[r][c].flag = fl_v;
+        topo.attr[r][c].sub.y = y_v;
+      endfunction
+
+      function bit [7:0] get_sub_y(int r, int c);
+        return topo.attr[r][c].sub.y;
+      endfunction
+    endclass
+
+    module top;
+      topo_s mod_topo;
+      bounds_s mod_b;
+
+      initial begin
+        TopoHolder cfg;
+        topo_s loc_topo;
+        outer_s loc_outer;
+        int r, c;
+        int sum_id, sum_y, cnt_p;
+        bit oob2;
+        logic [3:0] oob4;
+
+        // 1. Class field: constant & dynamic reads/writes on 2D scalar + nested struct arrays.
+        cfg = new();
+        cfg.topo.present[0][0] = 1'b1;
+        cfg.topo.present[0][1] = 1'b0;
+        cfg.topo.present[1][0] = 1'b0;
+        cfg.topo.present[1][1] = 1'b1;
+        for (r = 0; r < 2; r = r + 1) begin
+          for (c = 0; c < 2; c = c + 1) begin
+            cfg.set_attr(r, c, 8'h10 + r * 8'h10 + c, (r == c), 8'hA0 + r * 4 + c);
+          end
+        end
+        cfg.topo.attr[0][1].flag = 1'b1;
+        cfg.topo.attr[1][0].sub.y = 8'hEE;
+        $display("cls_p=%0d,%0d,%0d,%0d",
+                 cfg.topo.present[0][0], cfg.topo.present[0][1],
+                 cfg.topo.present[1][0], cfg.topo.present[1][1]);
+        sum_id = 0;
+        sum_y = 0;
+        for (r = 0; r < 2; r = r + 1) begin
+          for (c = 0; c < 2; c = c + 1) begin
+            sum_id = sum_id + cfg.topo.attr[r][c].id;
+            sum_y = sum_y + cfg.get_sub_y(r, c);
+          end
+        end
+        $display("cls_a=%h,%0d,%h,%h sum=%0d,%0d",
+                 cfg.topo.attr[0][1].id, cfg.topo.attr[0][1].flag,
+                 cfg.topo.attr[1][0].sub.y, cfg.topo.attr[1][1].id,
+                 sum_id, sum_y);
+
+        // 2. Procedural local variable: nested assignment patterns + dynamic loops.
+        loc_topo = '{
+          present: '{ '{1'b1, 1'b0}, '{1'b0, 1'b1} },
+          attr: '{
+            '{ '{id: 8'h01, flag: 1'b1, sub: '{y: 8'h11}},
+               '{id: 8'h02, flag: 1'b0, sub: '{y: 8'h12}} },
+            '{ '{id: 8'h03, flag: 1'b0, sub: '{y: 8'h21}},
+               '{id: 8'h04, flag: 1'b1, sub: '{y: 8'h22}} }
+          }
+        };
+        cnt_p = 0;
+        for (r = 0; r < 2; r = r + 1) begin
+          for (c = 0; c < 2; c = c + 1) begin
+            cnt_p = cnt_p + loc_topo.present[r][c];
+            loc_topo.attr[r][c].id = loc_topo.attr[r][c].id + 8'h10;
+          end
+        end
+        $display("loc=%0d,%h,%0d,%h,%h",
+                 cnt_p, loc_topo.attr[0][0].id, loc_topo.attr[0][1].flag,
+                 loc_topo.attr[1][0].sub.y, loc_topo.attr[1][1].id);
+
+        // 3. Module-level signal: default fills, descending/non-zero bounds [1:0][3:2], and OOB.
+        mod_topo = '{
+          present: '{default: 1'b1},
+          attr: '{default: '{id: 8'h5A, flag: 1'b1, sub: '{y: 8'h3C}}}
+        };
+        mod_topo.present[1][0] = 1'b0;
+        mod_topo.attr[1][1].sub.y = 8'h99;
+        $display("mod=%0d,%0d,%h,%h",
+                 mod_topo.present[0][0], mod_topo.present[1][0],
+                 mod_topo.attr[0][1].id, mod_topo.attr[1][1].sub.y);
+
+        mod_b = '{
+          grid: '{ '{8'hA0, 8'hA1}, '{8'hB0, 8'hB1} },
+          status: '{ '{4'h1, 4'h2}, '{4'h3, 4'h4} }
+        };
+        $display("bnd_init=%h,%h,%h,%h",
+                 mod_b.grid[1][3], mod_b.grid[1][2],
+                 mod_b.grid[0][3], mod_b.grid[0][2]);
+        for (r = 1; r >= 0; r = r - 1) begin
+          for (c = 3; c >= 2; c = c - 1) begin
+            mod_b.grid[r][c] = mod_b.grid[r][c] + 8'h01;
+          end
+        end
+        $display("bnd_dyn=%h,%h,%h,%h",
+                 mod_b.grid[1][3], mod_b.grid[1][2],
+                 mod_b.grid[0][3], mod_b.grid[0][2]);
+
+        // 4. OOB read/write guards (including aliasing OOB [0][2] on [2][2]!).
+        r = 0;
+        c = 2;
+        oob2 = mod_topo.present[r][c];
+        oob4 = mod_b.status[r][c];
+        mod_topo.present[r][c] = 1'b1;
+        mod_topo.present[0][2] = 1'b1;
+        mod_b.status[r][c] = 4'hF;
+        $display("oob=%0d,%b,%0d,%h",
+                 oob2, oob4, mod_topo.present[1][0], mod_b.status[1][0]);
+
+        // 5. Recursive nested unpacked structs + block-static struct array with 2D array field.
+        loc_outer.nested.mask[0][1] = 1'b1;
+        loc_outer.nested.tag = 8'h77;
+        loc_outer.lanes[1].mask[1][0] = 1'b1;
+        loc_outer.lanes[1].tag = 8'h88;
+        $display("nest=%0d,%0d,%h,%0d,%h",
+                 loc_outer.nested.mask[0][0], loc_outer.nested.mask[0][1],
+                 loc_outer.nested.tag, loc_outer.lanes[1].mask[1][0],
+                 loc_outer.lanes[1].tag);
+
+        begin
+          static inner_s blk_arr[2];
+          blk_arr[0].mask[1][1] = 1'b1;
+          blk_arr[1].mask[0][1] = 1'b1;
+          blk_arr[1].tag = 8'hC3;
+          $display("blk=%0d,%0d,%0d,%h",
+                   blk_arr[0].mask[1][1], blk_arr[0].mask[0][0],
+                   blk_arr[1].mask[0][1], blk_arr[1].tag);
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "cls_p=1,0,0,1\n"
+            "cls_a=11,1,ee,21 sum=98,724\n"
+            "loc=2,11,0,21,14\n"
+            "mod=1,0,5a,99\n"
+            "bnd_init=a0,a1,b0,b1\n"
+            "bnd_dyn=a1,a2,b1,b2\n"
+            "oob=0,xxxx,0,3\n"
+            "nest=0,1,77,1,88\n"
+            "blk=1,0,1,c3\n");
+}
+
+TEST(SvppTypesExprIeeeTest, UnpackedStructWith1dPackedMultiBitArraysAndDefaultPatterns) {
+  constexpr const char* kSrc = R"sv(
+    typedef struct {
+      int [3:0] arr[4];
+      int tail;
+    } s1_t;
+
+    typedef struct packed {
+      logic [7:0] a;
+    } p_t;
+
+    typedef struct {
+      p_t [3:0] arr[4];
+      logic [7:0] tail;
+    } s2_t;
+
+    typedef struct {
+      int a;
+      int b;
+    } sub_t;
+
+    typedef struct {
+      sub_t attr[2][3];
+    } pat23_t;
+
+    typedef struct {
+      sub_t attr[2][2];
+    } pat22_t;
+
+    module top;
+      s1_t mod_s1;
+      s2_t mod_s2;
+
+      initial begin
+        s1_t loc_s1;
+        s2_t loc_s2;
+        pat23_t p23_keyed, p23_pos;
+        pat22_t p22_pos;
+        int i, j;
+        int sum1, sum2, ok_p;
+
+        // 1. `int [3:0] arr[4]` + `tail` (1D packed array of multi-bit type inside unpacked array).
+        mod_s1.tail = 32'h5A5A_1234;
+        loc_s1.tail = 32'h00FF_EE01;
+        for (i = 0; i < 4; i = i + 1) begin
+          for (j = 0; j < 4; j = j + 1) begin
+            mod_s1.arr[i][j] = i * 100 + j;
+            loc_s1.arr[i][j] = 1000 + i * 10 + j;
+          end
+        end
+        sum1 = 0;
+        for (i = 0; i < 4; i = i + 1) begin
+          for (j = 0; j < 4; j = j + 1) begin
+            sum1 = sum1 + mod_s1.arr[i][j];
+          end
+        end
+        $display("s1=%0d,%0d,%h,%0d,%h",
+                 sum1, mod_s1.arr[3][2], mod_s1.tail, loc_s1.arr[2][3], loc_s1.tail);
+
+        // 2. `p_t [3:0] arr[4]` + `tail` (1D packed array of packed struct inside unpacked array).
+        mod_s2.tail = 8'hC7;
+        loc_s2.tail = 8'h3B;
+        for (i = 0; i < 4; i = i + 1) begin
+          for (j = 0; j < 4; j = j + 1) begin
+            mod_s2.arr[i][j] = i * 16 + j;
+            loc_s2.arr[i][j] = 8'h80 + i * 4 + j;
+          end
+        end
+        sum2 = 0;
+        for (i = 0; i < 4; i = i + 1) begin
+          for (j = 0; j < 4; j = j + 1) begin
+            sum2 = sum2 + mod_s2.arr[i][j];
+          end
+        end
+        $display("s2=%0d,%h,%h,%h,%h",
+                 sum2, mod_s2.arr[3][2], mod_s2.tail, loc_s2.arr[2][1], loc_s2.tail);
+
+        // 3. `default:` nested struct patterns on `sub_t attr[2][3]` and `sub_t attr[2][2]`.
+        p23_keyed = '{attr: '{default: '{default: 0, a: 5}}};
+        p23_pos   = '{attr: '{default: '{10, 20}}};
+        p22_pos   = '{attr: '{default: '{10, 20}}};
+        ok_p = 1;
+        for (i = 0; i < 2; i = i + 1) begin
+          for (j = 0; j < 3; j = j + 1) begin
+            if (p23_keyed.attr[i][j].a != 5 || p23_keyed.attr[i][j].b != 0) ok_p = 0;
+            if (p23_pos.attr[i][j].a != 10 || p23_pos.attr[i][j].b != 20) ok_p = 0;
+          end
+          for (j = 0; j < 2; j = j + 1) begin
+            if (p22_pos.attr[i][j].a != 10 || p22_pos.attr[i][j].b != 20) ok_p = 0;
+          end
+        end
+        // 4. Non-zero scalar `default:` distribution to every struct field (`'{default: 5}` and
+        //    `'{default: '{default: 5}}`).
+        begin
+          automatic pat23_t p23_s1 = '{attr: '{default: 5}};
+          automatic pat23_t p23_s2 = '{attr: '{default: '{default: 5}}};
+          for (i = 0; i < 2; i = i + 1) begin
+            for (j = 0; j < 3; j = j + 1) begin
+              if (p23_s1.attr[i][j].a != 5 || p23_s1.attr[i][j].b != 5) ok_p = 0;
+              if (p23_s2.attr[i][j].a != 5 || p23_s2.attr[i][j].b != 5) ok_p = 0;
+            end
+          end
+        end
+        $display("pats=%0d,%0d,%0d,%0d,%0d",
+                 ok_p, p23_keyed.attr[1][2].a, p23_keyed.attr[1][2].b,
+                 p23_pos.attr[1][2].b, p22_pos.attr[1][1].a);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "s1=2424,302,5a5a1234,1023,00ffee01\n"
+            "s2=408,32,c7,89,3b\n"
+            "pats=1,5,0,20,10\n");
+}
+
+TEST(SvppTypesExprIeeeTest, StructArrayDynamicIndexEvaluatesStrictlyOnce) {
+  constexpr const char* kSrc = R"sv(
+    typedef struct {
+      int arr[4];
+      logic [7:0] arr4[4];
+    } idx_s;
+
+    module top;
+      idx_s s;
+      int calls;
+      int oob_calls;
+
+      function automatic int next_idx();
+        int cur = calls;
+        calls = calls + 1;
+        return cur;
+      endfunction
+
+      function automatic int oob_idx();
+        oob_calls = oob_calls + 1;
+        return 7;
+      endfunction
+
+      initial begin
+        int i, v0, v1, v2, voob;
+        logic [7:0] voob4;
+        calls = 0;
+        oob_calls = 0;
+
+        // 1. Side-effecting write (`i++` and `next_idx()`): must execute strictly once each.
+        i = 0;
+        s.arr[i++] = 10;
+        s.arr[i++] = 20;
+        s.arr[i++] = 30;
+        s.arr[i++] = 40;
+        $display("wr_i=%0d elems=%0d,%0d,%0d,%0d", i, s.arr[0], s.arr[1], s.arr[2], s.arr[3]);
+
+        // 2. Side-effecting read (`next_idx()`): counter increments strictly once per read.
+        v0 = s.arr[next_idx()];
+        v1 = s.arr[next_idx()];
+        $display("rd_calls=%0d vals=%0d,%0d", calls, v0, v1);
+
+        // 3. Nested dynamic index (`s.arr[s.arr[s.arr[i]]]`) without exponential blowup.
+        s.arr[0] = 2;
+        s.arr[1] = 3;
+        s.arr[2] = 1;
+        s.arr[3] = 99;
+        i = 0;
+        v2 = s.arr[s.arr[s.arr[i]]];
+        $display("nested=%0d,%0d", v2, s.arr[s.arr[s.arr[s.arr[i]]]]);
+
+        // 4. Out-of-bounds side-effecting read & write: side effect runs once, OOB preserved.
+        s.arr4[0] = 8'hAA;
+        s.arr4[1] = 8'hBB;
+        s.arr4[2] = 8'hCC;
+        s.arr4[3] = 8'hDD;
+        voob = s.arr[oob_idx()];
+        voob4 = s.arr4[oob_idx()];
+        s.arr[oob_idx()] = 777;
+        s.arr4[oob_idx()] = 8'hFF;
+        $display("oob_calls=%0d voob=%0d voob4=%b intact=%0d,%h",
+                 oob_calls, voob, voob4, s.arr[3], s.arr4[3]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "wr_i=4 elems=10,20,30,40\n"
+            "rd_calls=2 vals=10,20\n"
+            "nested=3,99\n"
+            "oob_calls=4 voob=0 voob4=xxxxxxxx intact=99,dd\n");
+}
+
+TEST(SvppTypesExprIeeeTest, StructArrayDynamicIndexInWaitStrobeMonitorWithForceAssign) {
+  constexpr const char* kSrc = R"sv(
+    typedef struct {
+      int arr[4];
+    } box_s;
+
+    module top;
+      box_s s;
+      int idx;
+      int q_asgn;
+      int q_force;
+
+      initial begin
+        s.arr[0] = 10;
+        s.arr[1] = 20;
+        s.arr[2] = 30;
+        s.arr[3] = 40;
+        idx = 1;
+
+        // 1. Array `with` locator clause reading dynamic `s.arr[item]`.
+        begin
+          automatic int q[$] = '{0, 1, 2, 3};
+          automatic int found[$];
+          found = q.find(x) with (s.arr[x] == 30);
+          $display("with=%0d,%0d", found.size(), found[0]);
+        end
+
+        // 2. Procedural `assign` and `force` driven by dynamic `s.arr[idx]`.
+        assign q_asgn = s.arr[idx];
+        force q_force = s.arr[idx];
+        $display("fa0=%0d,%0d", q_asgn, q_force);
+        idx = 2;
+        #1;
+        $display("fa1=%0d,%0d", q_asgn, q_force);
+        release q_force;
+        deassign q_asgn;
+
+        // 3. Deferred `assert #0` with dynamic `s.arr[idx]` in condition and action display.
+        assert #0 (s.arr[idx] == 30) $display("def=%0d", s.arr[idx]);
+
+        // 4. `$strobe` and `$monitor` reading dynamic `s.arr[idx]`.
+        $monitor("mon=%0d", s.arr[idx]);
+        $strobe("str=%0d", s.arr[idx]);
+
+        // 5. `wait(s.arr[idx] == 40)` woken from a concurrent thread.
+        fork
+          begin
+            #5;
+            idx = 3;
+          end
+          begin
+            wait (s.arr[idx] == 40);
+            $display("woke=%0d", s.arr[idx]);
+          end
+        join
+        #1;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "with=1,2\n"
+            "fa0=20,20\n"
+            "fa1=30,30\n"
+            "def=30\n"
+            "str=30\n"
+            "mon=30\n"
+            "woke=40\n"
+            "mon=40\n");
+}
+
+TEST(SvppTypesExprIeeeTest, PackedStructAndNestedStructTypedDefaultsInUnpackedStructArrays) {
+  constexpr const char* kSrc = R"sv(
+    typedef struct packed {
+      logic [7:0] hi;
+      logic [7:0] lo;
+    } pkt_t;
+
+    typedef struct {
+      pkt_t arr[2];
+    } box_t;
+
+    typedef struct {
+      pkt_t p;
+      int k;
+    } wrap_t;
+
+    typedef struct {
+      wrap_t arr[2];
+    } wbox_t;
+
+    typedef struct {
+      logic [7:0] x;
+      logic [7:0] y;
+    } inner_t;
+
+    typedef struct {
+      inner_t a;
+      inner_t b;
+    } outer_t;
+
+    typedef struct {
+      outer_t arr[2];
+    } obox_t;
+
+    module top;
+      initial begin
+        automatic box_t bx = '{arr: '{default: 16'h1234}};
+        automatic wbox_t wb = '{arr: '{default: 16'h1234}};
+        automatic inner_t sub_var = '{8'h12, 8'h34};
+        automatic outer_t o;
+        automatic obox_t ob1, ob2;
+
+        o.a = '{8'h56, 8'h78};
+        o.b = '{8'h9A, 8'hBC};
+        ob1 = '{arr: '{default: sub_var}};
+        ob2 = '{arr: '{default: o.a}};
+
+        $display("pkt=%h,%h", bx.arr[0], bx.arr[1]);
+        $display("wrap=%h,%h,%h,%h", wb.arr[0].p, wb.arr[0].k, wb.arr[1].p, wb.arr[1].k);
+        $display("sub=%h,%h,%h,%h",
+                 ob1.arr[0].a.x, ob1.arr[0].a.y, ob1.arr[1].b.x, ob1.arr[1].b.y);
+        $display("mem=%h,%h,%h,%h",
+                 ob2.arr[0].a.x, ob2.arr[0].a.y, ob2.arr[1].b.x, ob2.arr[1].b.y);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "pkt=1234,1234\n"
+            "wrap=1234,00001234,1234,00001234\n"
+            "sub=12,34,12,34\n"
+            "mem=56,78,56,78\n");
+}
+
+TEST(SvppTypesExprIeeeTest, ConcurrentSvaAndMatchItemWithStructArrayIndex) {
+  static constexpr const char* kSrc = R"sv(
+    typedef struct {
+      int arr[4];
+    } s_t;
+
+    module top;
+      bit clk = 0;
+      s_t s;
+      int idx;
+      int logged = 0;
+      int log_calls = 0;
+
+      function automatic void log_val(int v);
+        logged = v;
+        log_calls = log_calls + 1;
+      endfunction
+
+      assert property (@(posedge clk) disable iff (s.arr[idx] == 0) s.arr[idx] == 20);
+      assert property (@(posedge clk) disable iff (s.arr[idx] == 0) (1, log_val(s.arr[idx])));
+
+      initial begin
+        s.arr[0] = 0;
+        s.arr[1] = 20;
+        s.arr[2] = 99;
+        s.arr[3] = 0;
+
+        // Cycle 1: disabled via `disable iff (s.arr[0] == 0)`.
+        idx = 0;
+        #5 clk = 1;
+        #5 clk = 0;
+
+        // Cycle 2: active with `s.arr[1] == 20` -> assertion passes and `log_val(20)` runs.
+        idx = 1;
+        #5 clk = 1;
+        #5 clk = 0;
+
+        $display("logged=%0d,calls=%0d", logged, log_calls);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->assertions_failed, 0u);
+  EXPECT_EQ(res->stdout_text, "logged=20,calls=1\n");
+}
+
 }  // namespace

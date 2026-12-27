@@ -130,6 +130,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
     eval_locals[am.index_slot] = am.index_is_string
                                      ? Logic4::FromU64(64u, InternLocalString(e.str_key), false)
                                      : Logic4::FromI64(32u, e.sv_index, true);
+    const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &eval_locals);
     return EvalExpr(design, state, *am.with_expr, eval_locals, now, rec_depth + 1);
   };
 

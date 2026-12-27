@@ -436,13 +436,36 @@ Logic4 Lowerer::ComputeStructDefaultInit(const lang::DataType* ast_dt, const lan
         }
       }
     } else if (!f.sub_fields.empty()) {
+      uint32_t unit_w = f.width;
+      if (!f.packed_dims.empty()) {
+        uint32_t sub_end = 0u;
+        for (const lang::ResolvedStructField& sf : f.sub_fields) {
+          sub_end = std::max(sub_end, sf.lsb_offset + sf.width);
+        }
+        if (sub_end > 0u && sub_end <= f.width) {
+          unit_w = sub_end;
+        }
+      } else if (!f.unpacked_dims.empty() && f.packed_elem_width > 0u &&
+                 f.packed_elem_width <= f.width) {
+        unit_w = f.packed_elem_width;
+      }
       lang::ResolvedType sub_rt;
-      sub_rt.width = f.width;
+      sub_rt.width = unit_w;
       sub_rt.is_signed = f.is_signed;
       sub_rt.four_state = f.four_state;
       sub_rt.struct_fields = f.sub_fields;
-      fv = ComputeStructDefaultInit((ast_f != nullptr) ? ast_f->type.get() : nullptr, sub_rt, sidx,
-                                    "");
+      Logic4 elem_fv = ComputeStructDefaultInit((ast_f != nullptr) ? ast_f->type.get() : nullptr,
+                                                sub_rt, sidx, "");
+      if (unit_w < f.width && unit_w > 0u) {
+        fv = Logic4::Zero(f.width, f.is_signed);
+        for (uint32_t off = 0u; off + unit_w <= f.width; off += unit_w) {
+          for (uint32_t b = 0u; b < unit_w; ++b) {
+            fv.SetBit(off + b, elem_fv.Bit(b));
+          }
+        }
+      } else {
+        fv = std::move(elem_fv);
+      }
     }
     for (uint32_t b = 0; b < f.width && (f.lsb_offset + b) < out.Width(); ++b) {
       out.SetBit(f.lsb_offset + b, fv.Bit(b));

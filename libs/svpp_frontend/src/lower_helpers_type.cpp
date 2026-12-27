@@ -158,6 +158,7 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
   if (dt.kind == lang::BaseTypeKind::kNamed) {
     auto finalize = [&](lang::ResolvedType resolved) -> lang::ResolvedType {
       ApplyPackedDims(resolved, dt, sidx);
+      NormalizeUnpackedStructLayout(resolved);
       return resolved;
     };
     // IEEE 1800-2023 §8.23: Class-scoped typedef (`uvm_resource_types::rsrc_q_t`, `C::my_t`).

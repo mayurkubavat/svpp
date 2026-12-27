@@ -66,6 +66,7 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
   if (dt.kind == lang::BaseTypeKind::kNamed) {
     auto finalize = [&](lang::ResolvedType resolved) -> lang::ResolvedType {
       ApplyPackedDims(resolved, dt, sidx);
+      NormalizeUnpackedStructLayout(resolved);
       return resolved;
     };
     const auto lookup_pkg_typedef =
@@ -268,6 +269,7 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
     rt.lsb = 0;
     rt.four_state = any_4s;
     ApplyPackedDims(rt, dt, sidx);
+    NormalizeUnpackedStructLayout(rt);
     return rt;
   }
 

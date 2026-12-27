@@ -51,6 +51,14 @@ NetKind MergeNetKind(NetKind a, NetKind b) noexcept;
 /// Returns the default IEEE 1800 initial value for a resolved data type.
 Logic4 DefaultInitForType(const lang::ResolvedType& rt);
 
+/// Idempotently normalizes unpacked-struct storage layout (recursive nested structs + multi-dim
+/// fixed unpacked array field widths and reverse field LSB offsets).
+void NormalizeUnpackedStructLayout(lang::ResolvedType& rt) noexcept;
+
+/// Returns true when two resolved struct field lists have identical structure, types, and dims.
+[[nodiscard]] bool StructFieldsMatch(const std::vector<lang::ResolvedStructField>& a,
+                                     const std::vector<lang::ResolvedStructField>& b) noexcept;
+
 /// One physical slice backing a child `inout` port (ordered MSB-first).
 struct InoutSlice {
   SignalId phys_sig = SignalId::Invalid();
@@ -181,13 +189,31 @@ struct PendingSubprogram {
   const lang::SubprogramDecl* decl = nullptr;
 };
 
-/// Resolved packed struct/union member chain from root expression down to a leaf field.
+/// One unpacked array-field index hop along a struct member chain (`s.attr[i][j].x`).
+struct StructArrayIndexHop {
+  const lang::ResolvedStructField* field = nullptr;
+  std::vector<const lang::Expr*> indices;
+};
+
+/// Result of flattening one or more `StructArrayIndexHop` steps into a bit offset.
+struct FlattenedStructOffset {
+  bool static_oob = false;
+  uint32_t static_lsb = 0;       ///< Valid when `dyn_lsb == nullptr && !static_oob`.
+  ir::IrExprPtr dyn_lsb;         ///< Non-null when any index is dynamic (64-bit signed offset).
+  ir::IrExprPtr in_bounds_cond;  ///< Known 1-bit (`=== 1'b1`) guard when any index is dynamic.
+};
+
+/// Resolved packed/unpacked struct/union member chain from root expression down to a leaf field.
 struct StructFieldChain {
   const lang::Expr* root_expr = nullptr;
   uint32_t lsb_offset = 0;
   uint32_t width = 1;
   bool is_signed = false;
   bool four_state = true;
+  bool static_oob = false;
+  std::vector<StructArrayIndexHop> index_hops;
+  ir::IrExprPtr dyn_lsb_offset;
+  ir::IrExprPtr in_bounds_cond;
   const lang::ResolvedStructField* leaf_field = nullptr;
   std::unique_ptr<ir::TaggedMemberCheck> tag_check;
 };

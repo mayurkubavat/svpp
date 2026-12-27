@@ -668,7 +668,7 @@ TEST(IsmLifecycleTest, V3CheckpointRoundTripPreservesBlockedIpcAndWaitStates) {
 
   auto meta = InspectCheckpoint(ckpt_path);
   ASSERT_TRUE(meta.has_value()) << meta.error().Format();
-  EXPECT_EQ(meta->version, 3u);
+  EXPECT_EQ(meta->version, 4u);
 
   Kernel k2(*design);
   ASSERT_TRUE(k2.LoadCheckpoint(ckpt_path).has_value());

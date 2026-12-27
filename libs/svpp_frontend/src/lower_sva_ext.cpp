@@ -464,7 +464,12 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
               call_e = subst_call.get();
             }
           }
-          SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr call_stmt, LowerExprAsStmt(*call_e, sidx, fb, {}));
+          const bool prev_af = (fb != nullptr) && std::exchange(fb->assignment_forbidden, false);
+          auto call_stmt_res = LowerExprAsStmt(*call_e, sidx, fb, {});
+          if (fb != nullptr) {
+            fb->assignment_forbidden = prev_af;
+          }
+          SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr call_stmt, std::move(call_stmt_res));
           ir::SvaLocalAssignIr item;
           item.call_stmt = std::move(call_stmt);
           n->match_items.push_back(std::move(item));

@@ -43,6 +43,9 @@ void CliLogTee::Append(std::string_view text) noexcept {
     return;
   }
   file_.write(text.data(), static_cast<std::streamsize>(text.size()));
+  if (text.find('\n') != std::string_view::npos) {
+    file_.flush();
+  }
   if (!file_.good()) {
     write_failed_ = true;
   }
@@ -114,12 +117,18 @@ int CliTeeStreamBuf::sync() {
   if (primary_ != nullptr) {
     primary_->flush();
   }
+  if (tee_to_log_) {
+    CliLogFlush();
+  }
   return 0;
 }
 
 void CliPrintStdout(std::string_view text, bool tee_to_log) {
   if (!text.empty()) {
     (void)std::fwrite(text.data(), 1u, text.size(), stdout);
+    if (text.find('\n') != std::string_view::npos) {
+      (void)std::fflush(stdout);
+    }
     if (tee_to_log) {
       CliLogAppend(text);
     }
@@ -129,6 +138,9 @@ void CliPrintStdout(std::string_view text, bool tee_to_log) {
 void CliPrintStderr(std::string_view text) {
   if (!text.empty()) {
     (void)std::fwrite(text.data(), 1u, text.size(), stderr);
+    if (text.find('\n') != std::string_view::npos) {
+      (void)std::fflush(stderr);
+    }
     CliLogAppend(text);
   }
 }

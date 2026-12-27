@@ -190,11 +190,10 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
     }
   };
   auto struct_hint_of = [&](const lang::ElaboratedSignal& esig) -> const lang::ResolvedType* {
-    if (!esig.type.struct_fields.empty()) {
-      return &esig.type;
+    if (const auto tit = ctx.signal_types.find(esig.name); tit != ctx.signal_types.end()) {
+      return &tit->second;
     }
-    const auto tit = ctx.signal_types.find(esig.name);
-    return tit != ctx.signal_types.end() ? &tit->second : &esig.type;
+    return &esig.type;
   };
   auto make_sig_lval = [&](SignalId sid, const ir::SimSignal& s) -> ir::IrLvalue {
     return ir::IrLvalue{.target = ir::SignalLval{.signal = sid, .slice = std::nullopt},

@@ -403,8 +403,9 @@ void Kernel::Impl::ReevalProcAssignsOnDepChange(const ir::SimDesign& design, Sta
       continue;
     }
     const ir::SimSignal& meta = design.signals[target.Index()];
-    const EvalVal v =
-        EvalExpr(design, state, *it->second.rhs, it->second.locals_snapshot, now, 0, meta.width);
+    std::vector<Logic4> scratch_locals = it->second.locals_snapshot;
+    const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &scratch_locals);
+    const EvalVal v = EvalExpr(design, state, *it->second.rhs, scratch_locals, now, 0, meta.width);
     in_proc_assign_commit_ = true;
     CommitSignalWrite(design, state, target, v.logic, ProcessId::Invalid());
     in_proc_assign_commit_ = false;
@@ -418,8 +419,9 @@ void Kernel::Impl::ReapplyProcAssignOnRelease(const ir::SimDesign& design, State
     return;
   }
   const ir::SimSignal& meta = design.signals[sig.Index()];
-  const EvalVal v =
-      EvalExpr(design, state, *it->second.rhs, it->second.locals_snapshot, now, 0, meta.width);
+  std::vector<Logic4> scratch_locals = it->second.locals_snapshot;
+  const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &scratch_locals);
+  const EvalVal v = EvalExpr(design, state, *it->second.rhs, scratch_locals, now, 0, meta.width);
   Logic4 sized = ResizeForAssign(v.logic, meta.width, meta.is_signed);
   if (!meta.four_state) {
     sized = sized.ToTwoState();

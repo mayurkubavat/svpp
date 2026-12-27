@@ -91,7 +91,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           }
           if (fb != nullptr) {
             for (const lang::VarDecl& lv : node.local_vars) {
-              const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
+              lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
+              NormalizeUnpackedStructLayout(lrt);
               if (TryBindLocalParam(lv, lrt, *fb, sidx.value_or(scopes_.size()))) {
                 for (const auto& td : node.local_typedefs) {
                   if (td != nullptr && !td->name.empty()) {
@@ -249,6 +250,13 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             }
           }
           const lang::ResolvedType* hint = InferLhsStructType(*node.lhs, sidx, fb);
+          std::optional<lang::ResolvedType> owned_hint;
+          if (hint == nullptr) {
+            owned_hint = InferLhsStructTypeOwned(*node.lhs, sidx, fb);
+            if (owned_hint.has_value()) {
+              hint = &(*owned_hint);
+            }
+          }
           SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*node.lhs, sidx, fb));
           SVPP_RETURN_IF_ERROR(CheckProceduralTarget(lhs, node.lhs->loc));
           // Resolve the target before handling whole-array patterns so a local

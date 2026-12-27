@@ -450,7 +450,9 @@ void Kernel::Impl::ReevalDynamicForcesOnDepChange(const ir::SimDesign& design, S
       }
       const uint32_t target_w =
           (e.width > 0u) ? (e.full_slice_width > 0u ? e.full_slice_width : e.width) : meta.width;
-      const EvalVal v = EvalExpr(design, state, *e.rhs, e.locals_snapshot, now, 0, target_w);
+      std::vector<Logic4> scratch_locals = e.locals_snapshot;
+      const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &scratch_locals);
+      const EvalVal v = EvalExpr(design, state, *e.rhs, scratch_locals, now, 0, target_w);
       const auto prev = state.ReadEffective(target);
       Result<bool> ch = false;
       if (e.width == 0u) {

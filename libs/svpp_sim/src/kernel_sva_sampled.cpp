@@ -182,6 +182,7 @@ void Kernel::Impl::ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& s
   }
   std::vector<Logic4> locs =
       (locals_override != nullptr) ? *locals_override : std::vector<Logic4>{};
+  const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &locs);
   ExecSvaActionStmtMut(design, state, stmt, now, locs, sampled_display);
 }
 
@@ -192,6 +193,7 @@ void Kernel::Impl::ExecSvaMatchCallStmt(const ir::SimDesign& design, StateBuffer
     return;
   }
   std::vector<Logic4> mut_locs = locals;
+  const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &mut_locs);
   ExecSvaMatchCallStmtMut(design, state, stmt, mut_locs, now);
 }
 

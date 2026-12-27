@@ -5,6 +5,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
 #include <ranges>
 #include <utility>
@@ -28,7 +29,118 @@ ir::IrExprPtr IndexLiteral(int64_t index, SourceLoc loc) {
   return std::make_unique<ir::IrExpr>(
       ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::FromI64(32, index, true)}, .loc = loc});
 }
+
+constexpr uint64_t kMaxUnpackedStructBits = 1'048'576u;
+// Non-union struct fields never use `tag_index` (reserved exclusively for `union tagged`).
+// Tag scaled fixed unpacked-array fields explicitly so `NormalizeUnpackedStructLayout` is
+// strictly idempotent without width/dimension heuristics (e.g. `int [3:0] arr[4]`).
+constexpr uint32_t kUnpackedArrayNormalizedTag = 0x554E504Bu;
+
+bool NormalizeUnpackedStructFields(std::vector<lang::ResolvedStructField>& fields,
+                                   uint32_t& out_width) noexcept {
+  for (lang::ResolvedStructField& sf : fields) {
+    uint32_t nested_sub_w = 0u;
+    const bool normalized_nested = !sf.sub_fields.empty() && !sf.is_packed && !sf.is_union &&
+                                   NormalizeUnpackedStructFields(sf.sub_fields, nested_sub_w);
+    if (normalized_nested && sf.unpacked_dims.empty()) {
+      sf.width = nested_sub_w;
+    }
+    if (sf.unpacked_dims.empty()) {
+      continue;
+    }
+    bool all_fixed = true;
+    uint64_t total_elems = 1u;
+    for (const lang::ResolvedUnpackedDim& d : sf.unpacked_dims) {
+      if ((d.kind != lang::RangeDim::Kind::kRange && d.kind != lang::RangeDim::Kind::kSize) ||
+          d.count == 0u) {
+        all_fixed = false;
+        break;
+      }
+      if (total_elems > kMaxUnpackedStructBits / d.count) {
+        all_fixed = false;
+        break;
+      }
+      total_elems *= d.count;
+    }
+    if (!all_fixed) {
+      continue;
+    }
+    uint32_t elem_w = sf.width;
+    if (normalized_nested) {
+      elem_w = nested_sub_w;
+    } else if (sf.tag_index == kUnpackedArrayNormalizedTag && sf.packed_elem_width > 0u) {
+      elem_w = sf.packed_elem_width;
+    }
+    if (elem_w == 0u || static_cast<uint64_t>(elem_w) > kMaxUnpackedStructBits / total_elems) {
+      continue;
+    }
+    sf.packed_elem_width = elem_w;
+    sf.width = static_cast<uint32_t>(static_cast<uint64_t>(elem_w) * total_elems);
+    sf.tag_index = kUnpackedArrayNormalizedTag;
+  }
+
+  uint64_t total_offset = 0u;
+  for (lang::ResolvedStructField& sf : std::views::reverse(fields)) {
+    if (total_offset > kMaxUnpackedStructBits || sf.width > kMaxUnpackedStructBits - total_offset) {
+      return false;
+    }
+    sf.lsb_offset = static_cast<uint32_t>(total_offset);
+    total_offset += sf.width;
+  }
+  out_width = static_cast<uint32_t>(total_offset);
+  return true;
+}
+
+bool ItemIsNestedPattern(const lang::PatternItem& item) noexcept {
+  if (item.value == nullptr) {
+    return false;
+  }
+  if (std::holds_alternative<lang::AssignPatternExpr>(item.value->node)) {
+    return true;
+  }
+  if (item.is_replication) {
+    if (const auto* rep = std::get_if<lang::ReplicateExpr>(&item.value->node);
+        rep != nullptr && !rep->elements.empty()) {
+      return std::ranges::all_of(rep->elements, [](const lang::ExprPtr& e) {
+        return e != nullptr && std::holds_alternative<lang::AssignPatternExpr>(e->node);
+      });
+    }
+  }
+  return false;
+}
+
+bool PatternHasStructFieldKey(const lang::AssignPatternExpr& pat,
+                              const std::vector<lang::ResolvedStructField>& sub_fields) {
+  if (sub_fields.empty() || pat.items.empty()) {
+    return false;
+  }
+  for (const lang::PatternItem& item : pat.items) {
+    if (!item.key.has_value() || *item.key == "default") {
+      continue;
+    }
+    for (const lang::ResolvedStructField& sf : sub_fields) {
+      if (sf.name == *item.key) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 }  // namespace
+
+void NormalizeUnpackedStructLayout(lang::ResolvedType& rt) noexcept {
+  if (rt.is_packed || rt.is_union || rt.struct_fields.empty()) {
+    return;
+  }
+  uint32_t total_w = 0u;
+  if (!NormalizeUnpackedStructFields(rt.struct_fields, total_w)) {
+    return;
+  }
+  rt.width = (total_w > 0u) ? total_w : 1u;
+  rt.msb = (rt.width > 0u) ? static_cast<int32_t>(rt.width - 1u) : 0;
+  rt.lsb = 0;
+}
 
 ir::IrExprPtr NormalizeFieldIndex(const lang::ResolvedStructField& field, ir::IrExprPtr index,
                                   SourceLoc loc) {
@@ -335,28 +447,15 @@ Result<bool> Lowerer::BindBlockArray(const lang::VarDecl& var, lang::ResolvedTyp
   // The SDK reports field widths per element. Give each unpacked member
   // its own storage before calculating the enclosing structure offsets.
   if (!type.is_union && !type.is_packed) {
-    uint32_t offset = 0;
-    for (auto& field : std::views::reverse(type.struct_fields)) {
-      field.lsb_offset = offset;
-      if (!field.unpacked_dims.empty()) {
-        if (field.unpacked_dims.size() != 1 || !field.unpacked_dims.front().count) {
+    for (const auto& field : type.struct_fields) {
+      for (const auto& ud : field.unpacked_dims) {
+        if ((ud.kind != lang::RangeDim::Kind::kRange && ud.kind != lang::RangeDim::Kind::kSize) ||
+            ud.count == 0u) {
           return false;
         }
-        const auto count = field.unpacked_dims.front().count;
-        if (field.width > (std::numeric_limits<uint32_t>::max() - offset) / count) {
-          return std::unexpected(
-              Error::Make(ErrorCode::kElaboration, "structure field width overflow", var.loc));
-        }
-        field.packed_elem_width = field.width;
-        field.width *= count;
       }
-      if (field.width > std::numeric_limits<uint32_t>::max() - offset) {
-        return std::unexpected(
-            Error::Make(ErrorCode::kElaboration, "structure width overflow", var.loc));
-      }
-      offset += field.width;
     }
-    type.width = offset;
+    NormalizeUnpackedStructLayout(type);
   }
   signal.name = fmt::format("__blk_static_{}_{}", design_.arrays.size(), var.name);
   signal.type = type;
@@ -414,23 +513,265 @@ Result<ir::IrExprPtr> Lowerer::LowerArrayField(const lang::AssignPatternExpr& pa
                                                const lang::ResolvedStructField& field,
                                                std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                                const std::string& pkg_ctx, SourceLoc loc) {
-  const auto& dim = field.unpacked_dims.front();
-  SVPP_ASSIGN_OR_RETURN(
-      auto values,
-      BindPositionalPattern(pattern, dim.count, "array member", loc, [&](const lang::Expr& e) {
-        return EvalStaticI64(e, sidx.value_or(0));
-      }));
-  if (dim.left < dim.right) {
-    std::ranges::reverse(values);
+  return LowerArrayFieldDim(pattern, field, 0u, sidx, fb, pkg_ctx, loc);
+}
+
+Result<ir::IrExprPtr> Lowerer::LowerArrayFieldDim(const lang::AssignPatternExpr& pattern,
+                                                  const lang::ResolvedStructField& field,
+                                                  size_t dim_idx, std::optional<size_t> sidx,
+                                                  LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                                  SourceLoc loc) {
+  const auto& dim = field.unpacked_dims[dim_idx];
+  const uint32_t count = dim.count;
+  const size_t nd = field.unpacked_dims.size();
+  const bool is_leaf_dim = (dim_idx + 1u == nd);
+
+  uint64_t sub_elems64 = 1u;
+  for (size_t m = dim_idx + 1u; m < nd; ++m) {
+    const uint64_t cnt = std::max<uint32_t>(1u, field.unpacked_dims[m].count);
+    if (sub_elems64 > kMaxUnpackedStructBits / cnt) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "array member width overflow", loc));
+    }
+    sub_elems64 *= cnt;
   }
+  if (field.packed_elem_width > 0u &&
+      sub_elems64 > kMaxUnpackedStructBits / field.packed_elem_width) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration, "array member width overflow", loc));
+  }
+  const auto sub_elems = static_cast<uint32_t>(sub_elems64);
+  const auto sub_width = static_cast<uint32_t>(sub_elems64 * field.packed_elem_width);
+
+  std::vector<const lang::Expr*> values(count, nullptr);
+  const lang::Expr* default_expr = nullptr;
+  const bool is_keyed = !pattern.items.empty() && pattern.items[0].key.has_value();
+  if (is_keyed) {
+    for (const lang::PatternItem& item : pattern.items) {
+      if (!item.key.has_value()) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration, "assignment pattern mixes positional and keyed items", loc));
+      }
+      if (*item.key == "default") {
+        default_expr = item.value.get();
+      } else {
+        int64_t key_idx = 0;
+        const char* kb = item.key->data();
+        const char* ke = kb + item.key->size();
+        const auto [ptr, ec] = std::from_chars(kb, ke, key_idx);
+        if (ec == std::errc() && ptr == ke) {
+          const int64_t norm = (dim.left > dim.right) ? (dim.left - key_idx) : (key_idx - dim.left);
+          if (norm >= 0 && static_cast<uint64_t>(norm) < count) {
+            values[static_cast<size_t>(norm)] = item.value.get();
+          }
+        }
+      }
+    }
+  } else {
+    SVPP_ASSIGN_OR_RETURN(
+        values,
+        BindPositionalPattern(pattern, count, "array member", loc, [&](const lang::Expr& e) {
+          return EvalStaticI64(e, sidx.value_or(0), fb);
+        }));
+  }
+
+  auto lower_scalar_to_field = [&](const lang::Expr& vexpr, uint32_t target_w, bool target_signed,
+                                   bool is_real, bool is_string) -> Result<ir::IrExprPtr> {
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lowered, LowerExpr(vexpr, sidx, fb, nullptr, pkg_ctx));
+    if (is_real) {
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::CastIrExpr{.to_real = true, .operand = std::move(lowered)}, .loc = loc});
+    }
+    if (is_string) {
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node =
+              ir::CastIrExpr{
+                  .target_width = 64u, .to_string_id = true, .operand = std::move(lowered)},
+          .loc = loc,
+      });
+    }
+    if (const auto* ce = std::get_if<ir::ConstExpr>(&lowered->node);
+        ce != nullptr && ce->is_unsized_fill && target_w > 0u) {
+      Logic4 filled = Logic4::Zero(target_w, target_signed);
+      if (ce->fill_bit == Bit4::kOne) {
+        filled = filled.BitNot();
+      } else if (ce->fill_bit == Bit4::kX) {
+        filled = Logic4::AllX(target_w, target_signed);
+      } else if (ce->fill_bit == Bit4::kZ) {
+        filled = Logic4::AllZ(target_w, target_signed);
+      }
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ConstExpr{.value = std::move(filled)}, .loc = loc});
+    }
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::CastIrExpr{.target_width = target_w,
+                               .target_signed = target_signed,
+                               .operand = std::move(lowered)},
+        .loc = loc,
+    });
+  };
+
+  auto resolve_expr_struct =
+      [&](const lang::Expr& vexpr,
+          std::optional<lang::ResolvedType>& storage) -> const lang::ResolvedType* {
+    if (const lang::ResolvedType* rt = InferBaseStructType(vexpr, sidx, fb);
+        rt != nullptr && !rt->struct_fields.empty()) {
+      return rt;
+    }
+    storage = InferLhsStructTypeOwned(vexpr, sidx, fb);
+    return (storage.has_value() && !storage->struct_fields.empty()) ? &*storage : nullptr;
+  };
+
+  auto fill_struct_scalar =
+      [&](auto&& self, const lang::Expr& vexpr, const lang::ResolvedType* vrt,
+          const std::vector<lang::ResolvedStructField>& sfields) -> Result<ir::IrExprPtr> {
+    ir::ConcatIrExpr scat;
+    for (const lang::ResolvedStructField& sf : sfields) {
+      const bool match_v = vrt != nullptr && !sf.sub_fields.empty() &&
+                           vrt->is_packed == sf.is_packed && vrt->is_union == sf.is_union &&
+                           StructFieldsMatch(vrt->struct_fields, sf.sub_fields);
+      const bool can_recurse = !sf.sub_fields.empty() && !sf.is_packed && !sf.is_union && !match_v;
+      if (!sf.unpacked_dims.empty() && sf.packed_elem_width > 0u) {
+        uint64_t n = 1u;
+        for (const auto& ud : sf.unpacked_dims) {
+          n *= std::max<uint32_t>(1u, ud.count);
+        }
+        SVPP_ASSIGN_OR_RETURN(
+            auto one, can_recurse ? self(self, vexpr, vrt, sf.sub_fields)
+                                  : lower_scalar_to_field(vexpr, sf.packed_elem_width, sf.is_signed,
+                                                          sf.is_real, sf.is_string));
+        ir::ReplicateIrExpr rep;
+        rep.count = static_cast<uint32_t>(std::min<uint64_t>(n, kMaxUnpackedStructBits));
+        rep.parts.push_back(std::move(one));
+        scat.parts.push_back(
+            std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(rep), .loc = loc}));
+      } else if (can_recurse) {
+        SVPP_ASSIGN_OR_RETURN(auto sub, self(self, vexpr, vrt, sf.sub_fields));
+        scat.parts.push_back(std::move(sub));
+      } else {
+        SVPP_ASSIGN_OR_RETURN(auto leaf, lower_scalar_to_field(vexpr, sf.width, sf.is_signed,
+                                                               sf.is_real, sf.is_string));
+        scat.parts.push_back(std::move(leaf));
+      }
+    }
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(scat), .loc = loc});
+  };
+
+  auto lower_leaf_elem = [&](const lang::Expr& vexpr, bool from_default) -> Result<ir::IrExprPtr> {
+    if (!field.sub_fields.empty()) {
+      lang::ResolvedType elem_rt;
+      elem_rt.kind = lang::BaseTypeKind::kStructPacked;
+      elem_rt.width = field.packed_elem_width;
+      elem_rt.is_signed = field.is_signed;
+      elem_rt.is_packed = field.is_packed;
+      elem_rt.four_state = field.four_state;
+      elem_rt.is_union = field.is_union;
+      elem_rt.struct_fields = field.sub_fields;
+      if (const auto* sub_pat = std::get_if<lang::AssignPatternExpr>(&vexpr.node)) {
+        return LowerStructAssignPattern(*sub_pat, elem_rt, sidx, fb, pkg_ctx, loc);
+      }
+      if (from_default && !field.is_packed && !field.is_union) {
+        std::optional<lang::ResolvedType> vrt_own;
+        const lang::ResolvedType* vrt = resolve_expr_struct(vexpr, vrt_own);
+        const bool same_struct = vrt != nullptr && vrt->is_packed == field.is_packed &&
+                                 vrt->is_union == field.is_union &&
+                                 StructFieldsMatch(vrt->struct_fields, field.sub_fields);
+        if (!same_struct) {
+          return fill_struct_scalar(fill_struct_scalar, vexpr, vrt, field.sub_fields);
+        }
+      }
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lowered, LowerExpr(vexpr, sidx, fb, &elem_rt, pkg_ctx));
+      if (const auto* ce = std::get_if<ir::ConstExpr>(&lowered->node);
+          ce != nullptr && ce->is_unsized_fill && field.packed_elem_width > 0u) {
+        Logic4 filled = Logic4::Zero(field.packed_elem_width, false);
+        if (ce->fill_bit == Bit4::kOne) {
+          filled = filled.BitNot();
+        } else if (ce->fill_bit == Bit4::kX) {
+          filled = Logic4::AllX(field.packed_elem_width, false);
+        } else if (ce->fill_bit == Bit4::kZ) {
+          filled = Logic4::AllZ(field.packed_elem_width, false);
+        }
+        return std::make_unique<ir::IrExpr>(
+            ir::IrExpr{.node = ir::ConstExpr{.value = std::move(filled)}, .loc = loc});
+      }
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::CastIrExpr{.target_width = field.packed_elem_width,
+                                 .target_signed = field.is_signed,
+                                 .operand = std::move(lowered)},
+          .loc = loc,
+      });
+    }
+    return lower_scalar_to_field(vexpr, field.packed_elem_width, field.is_signed, field.is_real,
+                                 field.is_string);
+  };
+
+  auto is_leaf_struct_default_pat = [&](const lang::AssignPatternExpr& sub_pat) -> bool {
+    if (field.sub_fields.empty()) {
+      return false;
+    }
+    if (!sub_pat.target_type.empty()) {
+      return true;
+    }
+    const bool sub_keyed = !sub_pat.items.empty() && sub_pat.items[0].key.has_value();
+    if (sub_keyed) {
+      return PatternHasStructFieldKey(sub_pat, field.sub_fields);
+    }
+    if (sub_pat.items.empty()) {
+      return false;
+    }
+    for (const lang::PatternItem& it : sub_pat.items) {
+      if (it.value != nullptr) {
+        std::optional<lang::ResolvedType> irt_own;
+        if (const lang::ResolvedType* irt = resolve_expr_struct(*it.value, irt_own);
+            irt != nullptr && irt->is_packed == field.is_packed &&
+            irt->is_union == field.is_union &&
+            StructFieldsMatch(irt->struct_fields, field.sub_fields)) {
+          return false;
+        }
+      }
+    }
+    const bool all_fields_agg =
+        std::ranges::all_of(field.sub_fields, [](const lang::ResolvedStructField& sf) {
+          return !sf.sub_fields.empty() || !sf.unpacked_dims.empty();
+        });
+    if (!all_fields_agg) {
+      return !std::ranges::all_of(sub_pat.items, ItemIsNestedPattern);
+    }
+    const uint32_t next_cnt = field.unpacked_dims[dim_idx + 1u].count;
+    return sub_pat.items.size() != next_cnt && sub_pat.items.size() == field.sub_fields.size();
+  };
+
+  // Place `values[0]` (norm 0, index `dim.left`) at bit offset 0 (LSB = last concat part) and
+  // `values[count - 1]` (norm count-1, index `dim.right`) at MSB (first concat part).
   ir::ConcatIrExpr cat;
-  for (const auto* value : values) {
-    SVPP_ASSIGN_OR_RETURN(auto expr, LowerExpr(*value, sidx, fb, nullptr, pkg_ctx));
-    cat.parts.push_back(std::make_unique<ir::IrExpr>(
-        ir::IrExpr{.node = ir::CastIrExpr{.target_width = field.packed_elem_width,
-                                          .target_signed = field.is_signed,
-                                          .operand = std::move(expr)},
-                   .loc = loc}));
+  for (size_t i = count; i-- > 0u;) {
+    const bool from_default = (values[i] == nullptr);
+    const lang::Expr* vexpr = from_default ? default_expr : values[i];
+    if (vexpr == nullptr) {
+      cat.parts.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ConstExpr{.value = Logic4::Zero(std::max<uint32_t>(1u, sub_width), false)},
+          .loc = loc,
+      }));
+      continue;
+    }
+    if (!is_leaf_dim) {
+      if (const auto* sub_pat = std::get_if<lang::AssignPatternExpr>(&vexpr->node);
+          sub_pat != nullptr && !(from_default && is_leaf_struct_default_pat(*sub_pat))) {
+        SVPP_ASSIGN_OR_RETURN(
+            auto sub_e, LowerArrayFieldDim(*sub_pat, field, dim_idx + 1u, sidx, fb, pkg_ctx, loc));
+        cat.parts.push_back(std::move(sub_e));
+        continue;
+      }
+      SVPP_ASSIGN_OR_RETURN(auto elem_e, lower_leaf_elem(*vexpr, from_default));
+      ir::ReplicateIrExpr rep;
+      rep.count = sub_elems;
+      rep.parts.push_back(std::move(elem_e));
+      cat.parts.push_back(
+          std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(rep), .loc = loc}));
+      continue;
+    }
+    SVPP_ASSIGN_OR_RETURN(auto elem_e, lower_leaf_elem(*vexpr, from_default));
+    cat.parts.push_back(std::move(elem_e));
   }
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = loc});
 }

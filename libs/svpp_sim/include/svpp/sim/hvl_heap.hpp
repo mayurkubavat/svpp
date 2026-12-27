@@ -192,9 +192,10 @@ struct ClassObjectSlot {
   std::vector<HvlValue> fields;                           ///< Dense per-field runtime values.
   std::unordered_map<std::string, bool> field_rand_mode;  ///< Per-field `rand_mode()` overrides.
   std::unordered_map<std::string, bool>
-      constraint_mode;           ///< Per-constraint `constraint_mode()` overrides.
-  uint64_t rng_state = 0;        ///< Per-object RNG state (IEEE 1800-2023 §18.14).
-  bool rng_initialized = false;  ///< True once seeded from the creating thread's RNG.
+      constraint_mode;              ///< Per-constraint `constraint_mode()` overrides.
+  uint64_t rng_state = 0;           ///< Per-object RNG state (IEEE 1800-2023 §18.14).
+  bool rng_initialized = false;     ///< True once seeded from the creating thread's RNG.
+  bool rand_mode_disabled = false;  ///< True when object-level `rand_mode(0)` is active.
 };
 
 /// @brief Runtime binding for an instantiated SystemVerilog `covergroup` handle (IEEE 1800 §19).

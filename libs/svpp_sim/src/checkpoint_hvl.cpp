@@ -183,6 +183,7 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     w.U32(objs[i].class_id.raw);
     w.U64(objs[i].rng_state);
     w.Bool(objs[i].rng_initialized);
+    w.Bool(objs[i].rand_mode_disabled);
     w.U32(static_cast<uint32_t>(objs[i].fields.size()));
     for (const HvlValue& fv : objs[i].fields) {
       w.Value(fv);
@@ -217,7 +218,8 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
   }
 }
 
-Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t nclasses) {
+Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t nclasses,
+                          uint32_t version) {
   auto fail = [](std::string_view msg) -> Status {
     return std::unexpected(Error::Make(ErrorCode::kIo, std::string(msg)));
   };
@@ -522,8 +524,18 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
     }
     uint32_t nf = 0;
     if (!r.U32(objs[i].class_id.raw) || !r.U64(objs[i].rng_state) ||
-        !r.Bool(objs[i].rng_initialized) || !r.U32(nf) || !r.NeedElements(nf, 5u)) {
+        !r.Bool(objs[i].rng_initialized)) {
       return fail("truncated checkpoint HVL object header");
+    }
+    if (version >= 4u) {
+      if (!r.Bool(objs[i].rand_mode_disabled)) {
+        return fail("truncated checkpoint HVL object rand_mode_disabled flag");
+      }
+    } else {
+      objs[i].rand_mode_disabled = false;
+    }
+    if (!r.U32(nf) || !r.NeedElements(nf, 5u)) {
+      return fail("truncated checkpoint HVL object field count");
     }
     if (!objs[i].class_id.IsValid() || objs[i].class_id.Index() >= nclasses) {
       return fail("invalid ClassId in checkpoint HVL object");

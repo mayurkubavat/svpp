@@ -471,11 +471,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
             sobj->class_id.Index() >= design.classes.size()) {
           continue;
         }
+        const bool child_active_rand = ch.active_rand && !sobj->rand_mode_disabled;
         const ClassId sub_cid = sobj->class_id;
         const ir::SimClassDef& scdef = design.classes[sub_cid.Index()];
 
         // IEEE 1800-2023 §18.6.1: invoke `pre_randomize()` on active nested rand sub-objects.
-        if (ch.active_rand) {
+        if (child_active_rand) {
           if (const auto mit = scdef.vtable.find("pre_randomize"); mit != scdef.vtable.end()) {
             const ObjectId saved = current_this_;
             current_this_ = ch.sub_oid;
@@ -494,7 +495,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
             .oid = ch.sub_oid,
             .cid = sub_cid,
             .prefix = ch.sub_prefix,
-            .active_rand = ch.active_rand,
+            .active_rand = child_active_rand,
         });
 
         for (size_t i = 0; i < scdef.fields.size() && i < sobj->fields.size(); ++i) {
@@ -508,7 +509,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
           const bool sfm_handle_elem = sfm.class_id.IsValid();
           const std::string pfx_name = fmt::format("{}.{}", ch.sub_prefix, sfm.name);
           bool sfm_rand = false;
-          if (!sfm_handle_elem && ch.active_rand && !re.check_only &&
+          if (!sfm_handle_elem && child_active_rand && !re.check_only &&
               sfm.rand_qual != ir::RandQualifier::kNone) {
             sfm_rand = true;
             if (const auto mit = sobj->field_rand_mode.find(sfm.name);
@@ -523,7 +524,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
               .field_index = sfm.field_index,
               .width = ew,
               .is_signed = sfm_arr ? sfm.elem_signed : sfm.is_signed,
-              .qual = (!sfm_handle_elem && ch.active_rand && !re.check_only)
+              .qual = (!sfm_handle_elem && child_active_rand && !re.check_only)
                           ? sfm.rand_qual
                           : ir::RandQualifier::kNone,
               .is_array = sfm_arr,
@@ -544,7 +545,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
           }
         }
 
-        if (ch.active_rand) {
+        if (child_active_rand) {
           for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
             if (cc.class_id != sub_cid) {
               continue;
@@ -564,7 +565,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
           }
         }
 
-        self(self, ch.sub_oid, ch.sub_prefix, ch.active_rand, /*is_root=*/false);
+        self(self, ch.sub_oid, ch.sub_prefix, child_active_rand, /*is_root=*/false);
       }
     };
     collect_nested(collect_nested, oid, "", /*parent_active_rand=*/true, /*is_root=*/true);

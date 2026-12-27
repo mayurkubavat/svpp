@@ -268,7 +268,229 @@ void CollectItemVarNames(const ir::ConstraintItem& item,
   return std::ranges::any_of(blk.items, ItemHasAnyHard);
 }
 
+void CollectAllExprFieldRefs(const ir::ConstraintExpr& expr,
+                             const std::vector<ir::RandFieldDecl>& fields,
+                             const std::unordered_set<std::string>& bound_iters,
+                             std::unordered_set<std::string>& out_names) {
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::CConstExpr>) {
+          return;
+        } else if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
+          if (!bound_iters.contains(node.name)) {
+            out_names.insert(node.name);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
+          if (!bound_iters.contains(node.array_name)) {
+            out_names.insert(node.array_name);
+          }
+          if (!node.field_suffix.empty()) {
+            const std::string pfx = fmt::format("{}__elem_", node.array_name);
+            const std::string sfx = fmt::format(".{}", node.field_suffix);
+            for (const ir::RandFieldDecl& f : fields) {
+              if (f.name.starts_with(pfx) && f.name.ends_with(sfx)) {
+                out_names.insert(f.name);
+              }
+            }
+          }
+          if (node.index) {
+            CollectAllExprFieldRefs(*node.index, fields, bound_iters, out_names);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
+          if (!bound_iters.contains(node.array_name)) {
+            out_names.insert(node.array_name);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
+          if (!bound_iters.contains(node.array_name)) {
+            out_names.insert(node.array_name);
+          }
+          if (node.with_expr) {
+            auto next_iters = bound_iters;
+            if (!node.item_var.empty()) {
+              next_iters.insert(node.item_var);
+            }
+            if (!node.index_var.empty()) {
+              next_iters.insert(node.index_var);
+            }
+            CollectAllExprFieldRefs(*node.with_expr, fields, next_iters, out_names);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
+          if (node.operand) {
+            CollectAllExprFieldRefs(*node.operand, fields, bound_iters, out_names);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
+          if (node.lhs) {
+            CollectAllExprFieldRefs(*node.lhs, fields, bound_iters, out_names);
+          }
+          if (node.rhs) {
+            CollectAllExprFieldRefs(*node.rhs, fields, bound_iters, out_names);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
+          if (node.cond) {
+            CollectAllExprFieldRefs(*node.cond, fields, bound_iters, out_names);
+          }
+          if (node.then_expr) {
+            CollectAllExprFieldRefs(*node.then_expr, fields, bound_iters, out_names);
+          }
+          if (node.else_expr) {
+            CollectAllExprFieldRefs(*node.else_expr, fields, bound_iters, out_names);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
+          if (node.base) {
+            CollectAllExprFieldRefs(*node.base, fields, bound_iters, out_names);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
+          if (node.operand) {
+            CollectAllExprFieldRefs(*node.operand, fields, bound_iters, out_names);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
+          if (node.arg) {
+            CollectAllExprFieldRefs(*node.arg, fields, bound_iters, out_names);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
+          if (node.value) {
+            CollectAllExprFieldRefs(*node.value, fields, bound_iters, out_names);
+          }
+          for (const ir::CInsideRange& r : node.ranges) {
+            if (r.low) {
+              CollectAllExprFieldRefs(*r.low, fields, bound_iters, out_names);
+            }
+            if (r.high) {
+              CollectAllExprFieldRefs(*r.high, fields, bound_iters, out_names);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
+          if (node.init_expr) {
+            CollectAllExprFieldRefs(*node.init_expr, fields, bound_iters, out_names);
+          }
+          if (node.limit_expr) {
+            CollectAllExprFieldRefs(*node.limit_expr, fields, bound_iters, out_names);
+          }
+          if (node.step_expr) {
+            CollectAllExprFieldRefs(*node.step_expr, fields, bound_iters, out_names);
+          }
+          if (node.init_acc) {
+            CollectAllExprFieldRefs(*node.init_acc, fields, bound_iters, out_names);
+          }
+          if (node.body_expr) {
+            auto next_iters = bound_iters;
+            if (!node.iter_var.empty()) {
+              next_iters.insert(node.iter_var);
+            }
+            if (!node.acc_var.empty()) {
+              next_iters.insert(node.acc_var);
+            }
+            CollectAllExprFieldRefs(*node.body_expr, fields, next_iters, out_names);
+          }
+        }
+      },
+      expr.node);
+}
+
+void CollectAllItemFieldRefs(const ir::ConstraintItem& item,
+                             const std::vector<ir::RandFieldDecl>& fields,
+                             const std::unordered_set<std::string>& bound_iters,
+                             std::unordered_set<std::string>& out_names) {
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
+          if (node.expr) {
+            CollectAllExprFieldRefs(*node.expr, fields, bound_iters, out_names);
+          }
+        } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
+          if (node.target) {
+            CollectAllExprFieldRefs(*node.target, fields, bound_iters, out_names);
+          }
+          for (const ir::DistItemIR& di : node.items) {
+            if (di.low) {
+              CollectAllExprFieldRefs(*di.low, fields, bound_iters, out_names);
+            }
+            if (di.high) {
+              CollectAllExprFieldRefs(*di.high, fields, bound_iters, out_names);
+            }
+            if (di.weight) {
+              CollectAllExprFieldRefs(*di.weight, fields, bound_iters, out_names);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::SolveOrderItem>) {
+          for (const std::string& b : node.before) {
+            if (!bound_iters.contains(b)) {
+              out_names.insert(b);
+            }
+          }
+          for (const std::string& a : node.after) {
+            if (!bound_iters.contains(a)) {
+              out_names.insert(a);
+            }
+          }
+          for (const ir::ConstraintExprPtr& e : node.before_exprs) {
+            if (e) {
+              CollectAllExprFieldRefs(*e, fields, bound_iters, out_names);
+            }
+          }
+          for (const ir::ConstraintExprPtr& e : node.after_exprs) {
+            if (e) {
+              CollectAllExprFieldRefs(*e, fields, bound_iters, out_names);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
+          if (node.cond) {
+            CollectAllExprFieldRefs(*node.cond, fields, bound_iters, out_names);
+          }
+          for (const ir::ConstraintItem& sub : node.body) {
+            CollectAllItemFieldRefs(sub, fields, bound_iters, out_names);
+          }
+        } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
+          if (node.cond) {
+            CollectAllExprFieldRefs(*node.cond, fields, bound_iters, out_names);
+          }
+          for (const ir::ConstraintItem& sub : node.then_body) {
+            CollectAllItemFieldRefs(sub, fields, bound_iters, out_names);
+          }
+          for (const ir::ConstraintItem& sub : node.else_body) {
+            CollectAllItemFieldRefs(sub, fields, bound_iters, out_names);
+          }
+        } else if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
+          for (const ir::ConstraintExprPtr& t : node.targets) {
+            if (t) {
+              CollectAllExprFieldRefs(*t, fields, bound_iters, out_names);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
+          if (!node.array_name.starts_with("__fixed:") && !bound_iters.contains(node.array_name)) {
+            out_names.insert(node.array_name);
+          }
+          auto next_iters = bound_iters;
+          if (!node.iter_var.empty()) {
+            next_iters.insert(node.iter_var);
+          }
+          for (const ir::ConstraintItem& sub : node.body) {
+            CollectAllItemFieldRefs(sub, fields, next_iters, out_names);
+          }
+        }
+      },
+      item.node);
+}
+
 }  // namespace
+
+std::unordered_set<std::string> CollectReferencedFieldNames(
+    const std::vector<const ir::ConstraintBlockIR*>& blocks,
+    const std::vector<ir::RandFieldDecl>& fields) {
+  std::unordered_set<std::string> referenced;
+  const std::unordered_set<std::string> empty_iters;
+  for (const ir::ConstraintBlockIR* blk : blocks) {
+    if (blk == nullptr) {
+      continue;
+    }
+    for (const ir::ConstraintItem& item : blk->items) {
+      CollectAllItemFieldRefs(item, fields, empty_iters, referenced);
+    }
+  }
+  return referenced;
+}
 
 void RefineUnsatOutcome(sim::SolveOutcome& outcome, std::string_view backend_name,
                         const std::vector<ir::RandFieldDecl>& fields,
