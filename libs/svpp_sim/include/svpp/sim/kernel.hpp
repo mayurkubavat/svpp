@@ -74,6 +74,9 @@ struct RuntimeHistoryStats {
   size_t sva_history_max_signals = 0;          ///< Max sparse signals in any retained snapshot.
   size_t sva_history_max_arrays = 0;           ///< Max sparse arrays in any retained snapshot.
   bool sva_history_any_full_fallback = false;  ///< True if any retained snapshot used fallback.
+  size_t dynamic_waiter_entries = 0;  ///< Total queued entries across all `dynamic_waiters` lists.
+  size_t static_edge_waiter_entries =
+      0;  ///< Total registered entries across all `static_edge_fanout_` lists.
 };
 
 /// @brief Complete copyable simulation state snapshot supporting speculative rollback.
@@ -154,6 +157,9 @@ struct XPropOptions {
   std::vector<std::string> exclude;  ///< Exclude instance path or module name globs.
 };
 
+/// @brief Default automatic HVL garbage-collection allocation threshold.
+inline constexpr uint32_t kDefaultHvlGcThreshold = 8192u;
+
 /// @brief Complete runtime configuration bundle for instantiating and running a `Kernel`.
 struct RunOptions {
   BackendKind backend =
@@ -180,11 +186,12 @@ struct RunOptions {
   /// @brief Allow simulated `$fopen` and `$readmemh`/`$readmemb`. Does not restrict compiler
   ///        includes or host I/O.
   bool allow_sv_file_io = true;
-  bool enable_hvl_gc = true;        ///< Enable automatic mark-and-sweep HVL heap GC.
-  uint32_t hvl_gc_threshold = 512;  ///< Trigger GC after N allocations (`0` = manual only).
-  XPropOptions xprop;               ///< Runtime X-propagation configuration.
-  GlsTimingOptions gls;             ///< Gate-level timing, SDF, and waiver configuration.
-  ProfileOptions profile;           ///< Profiler configuration (also via `+svpp_profile`).
+  bool enable_hvl_gc = true;  ///< Enable automatic mark-and-sweep HVL heap GC.
+  uint32_t hvl_gc_threshold =
+      kDefaultHvlGcThreshold;  ///< Trigger GC after N allocations (`0` = manual only).
+  XPropOptions xprop;          ///< Runtime X-propagation configuration.
+  GlsTimingOptions gls;        ///< Gate-level timing, SDF, and waiver configuration.
+  ProfileOptions profile;      ///< Profiler configuration (also via `+svpp_profile`).
   /// @brief Optional live output callback invoked on every `$display`, `$write`, `$strobe`,
   ///        `$monitor`, UVM, SVA, or runtime diagnostic chunk emitted to simulation stdout.
   std::function<void(std::string_view)> stdout_sink;
@@ -277,6 +284,16 @@ class PhaseHook {
     (void)value;
     (void)driver;
   }
+
+  /// @brief Returns true iff this hook consumes `OnBranchDecision` callbacks.
+  ///
+  /// Defaults to `false` so waveform-only hooks avoid branch string formatting
+  /// and keep pure RTL processes on the 2-state fastpath. Hooks that record
+  /// branch provenance override this to return `true`; forwarding adapters
+  /// delegate to their chained hook.
+  ///
+  /// @return True when `Kernel` should emit `OnBranchDecision` events to this hook.
+  [[nodiscard]] virtual bool WantsBranchDecisions() const noexcept { return false; }
 
   /// @brief Called when an instrumented procedural branch decision is recorded.
   /// @param decision Structured branch decision metadata.

@@ -135,7 +135,34 @@ struct SignalConnectivityReport {
 struct ProfileOptions {
   bool enabled = false;  ///< Enable runtime CPU, solver, and heap profiling.
   std::optional<std::filesystem::path>
-      json_output_path;  ///< Optional destination path for automatic JSON export.
+      json_output_path;        ///< Optional destination path for automatic JSON export.
+  bool phase_profile = false;  ///< Enable live scheduler phase wall-time profiling.
+  double phase_heartbeat_sec =
+      0.0;  ///< Optional live heartbeat interval in seconds (`0.0` disables periodic printing).
+};
+
+/// @brief Nanosecond wall-time breakdown across scheduler phases and throughput counters.
+struct PhaseProfileStats {
+  bool enabled = false;              ///< True when live scheduler phase profiling ran.
+  uint64_t preponed_sync_ns = 0;     ///< Cumulative Preponed state sync wall time (ns).
+  uint64_t preponed_sync_calls = 0;  ///< Total Preponed state sync invocations.
+  uint64_t active_eval_ns = 0;       ///< Cumulative Active region evaluation wall time (ns).
+  uint64_t active_eval_calls = 0;    ///< Total Active region wave evaluations.
+  uint64_t nba_commit_ns = 0;        ///< Cumulative NBA queue commit wall time (ns).
+  uint64_t nba_commit_calls = 0;     ///< Total NBA region drain executions.
+  uint64_t signal_fanout_ns = 0;     ///< Cumulative `OnSignalChanged` fanout wall time (ns).
+  uint64_t signal_fanout_calls = 0;  ///< Total `OnSignalChanged` invocations.
+  uint64_t sva_eval_ns = 0;          ///< Cumulative concurrent SVA tick wall time (ns).
+  uint64_t sva_eval_calls = 0;       ///< Total `EvaluatePendingSvaTicks` invocations.
+  uint64_t hvl_gc_ns = 0;            ///< Cumulative HVL mark-and-sweep GC wall time (ns).
+  uint64_t hvl_gc_calls = 0;         ///< Total timed GC invocations.
+  uint64_t event_cov_ns = 0;         ///< Cumulative event covergroup sampling wall time (ns).
+  uint64_t event_cov_calls = 0;      ///< Total event covergroup sample batches.
+  uint64_t wave_dump_ns = 0;         ///< Cumulative VCD/hook waveform dump wall time (ns).
+  uint64_t wave_dump_calls = 0;      ///< Total timed waveform dump callbacks.
+  uint64_t total_timesteps = 0;      ///< Total settled simulation timesteps.
+  uint64_t total_dirty_signals_synced = 0;  ///< Total dirty packed signals copied on Preponed sync.
+  uint64_t total_gc_runs = 0;               ///< Total HVL GC collections executed.
 };
 
 /// @brief Per-process CPU execution profile entry.
@@ -192,8 +219,9 @@ struct ProfileReport {
   uint64_t total_live_heap_bytes = 0;               ///< Estimated total live `HvlHeap` bytes.
   uint64_t queue_count = 0;                         ///< Count of live queues in `HvlHeap`.
   uint64_t dyn_array_count = 0;                     ///< Count of live dynamic arrays in `HvlHeap`.
-  uint64_t assoc_array_count = 0;  ///< Count of live associative arrays in `HvlHeap`.
-  HvlGcStats gc_stats{};           ///< Snapshot of HVL mark-and-sweep GC counters.
+  uint64_t assoc_array_count = 0;   ///< Count of live associative arrays in `HvlHeap`.
+  HvlGcStats gc_stats{};            ///< Snapshot of HVL mark-and-sweep GC counters.
+  PhaseProfileStats phase_stats{};  ///< Live scheduler phase wall-time breakdown.
 
   /// @brief Serializes this profile report to deterministic JSON text.
   /// @return JSON-formatted string.
@@ -202,6 +230,11 @@ struct ProfileReport {
   /// @brief Formats this profile report as a human-readable summary table.
   /// @return Multi-line text summary.
   [[nodiscard]] std::string ToText() const;
+
+  /// @brief Formats this profile report (including scheduler phase timings when enabled) as a
+  ///        human-readable summary.
+  /// @return Multi-line text summary.
+  [[nodiscard]] std::string FormatSummary() const;
 
   /// @brief Writes the JSON representation of this report to @p path.
   /// @param path Destination filesystem path.

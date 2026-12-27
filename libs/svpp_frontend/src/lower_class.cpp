@@ -359,6 +359,7 @@ void Lowerer::RegisterAllClassDefinitions() {
             owner_inst != nullptr) {
           if (const auto* td = owner_inst->FindTypedef(f.type.type_name); td != nullptr) {
             frt = *td;
+            ApplyPackedDims(frt, f.type, owner_sidx);
           }
         }
         if ((frt.struct_fields.empty() || !frt.is_tagged_union) &&

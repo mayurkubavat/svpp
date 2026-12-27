@@ -159,9 +159,9 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerSystemQuery(const lang::Ca
     if (auto it = block_typedefs_.find(id->name); it != block_typedefs_.end())
       return &it->second;
     if (sidx) {
+      if (const auto* st = LookupScopeSignalType(*sidx, id->name))
+        return st;
       const auto& scope = scopes_[*sidx];
-      if (auto it = scope.signal_types.find(id->name); it != scope.signal_types.end())
-        return &it->second;
       if (scope.elab != nullptr) {
         if (const auto* pt = scope.elab->FindParamType(id->name))
           return pt;

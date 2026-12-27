@@ -429,8 +429,9 @@ Result<std::string> Lowerer::EvalStaticString(const lang::Expr& e, size_t sidx,
   }
   if (const auto* call = std::get_if<lang::CallExpr>(&e.node); call && call->callee) {
     if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
-        cid && cid->package_scope.empty() && cid->scope_chain.empty() && cid->name == "$sformatf" &&
-        !call->args.empty() && call->args[0]) {
+        cid && cid->package_scope.empty() && cid->scope_chain.empty() &&
+        (cid->name == "$sformatf" || cid->name == "$psprintf") && !call->args.empty() &&
+        call->args[0]) {
       SVPP_ASSIGN_OR_RETURN(const std::string fmt_str, EvalStaticString(*call->args[0], sidx, fb));
       std::string out;
       size_t arg_idx = 1u;

@@ -71,6 +71,8 @@ ir::IrExprPtr MakeStructFieldOobDefault(uint32_t width, bool is_signed, bool fou
 }
 
 OuterPackedDim ElementPackedDimAt(const lang::ResolvedStructField& field, size_t packed_level) {
+  const bool elem_signed =
+      (packed_level < 64u) && (((field.packed_elem_signed_mask >> packed_level) & 1ULL) != 0u);
   if (!field.packed_dims.empty()) {
     if (packed_level >= field.packed_dims.size()) {
       return OuterPackedDim{};
@@ -84,12 +86,16 @@ OuterPackedDim ElementPackedDimAt(const lang::ResolvedStructField& field, size_t
       const uint64_t span = diff + 1u;
       if (i == packed_level) {
         const uint32_t ew = static_cast<uint32_t>(std::max<uint64_t>(1u, rem_w / span));
-        return OuterPackedDim{.elem_width = ew, .dim_lsb = lo, .dim_descending = (hi >= lo)};
+        return OuterPackedDim{.elem_width = ew,
+                              .dim_lsb = lo,
+                              .dim_descending = (hi >= lo),
+                              .elem_signed = elem_signed};
       }
       rem_w = std::max<uint64_t>(1u, rem_w / span);
     }
   }
-  return OuterPackedDim{.elem_width = 1u, .dim_lsb = 0, .dim_descending = true};
+  return OuterPackedDim{
+      .elem_width = 1u, .dim_lsb = 0, .dim_descending = true, .elem_signed = elem_signed};
 }
 
 }  // namespace
@@ -414,7 +420,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerStructFieldIndexRead(
         .node = ir::SliceIrExpr{.base = std::move(*field_res),
                                 .lsb_expr = std::move(lsb_e),
                                 .width = ew,
-                                .result_signed = false,
+                                .result_signed = dim.elem_signed,
                                 .base_lsb = dim.dim_lsb,
                                 .base_descending = dim.dim_descending,
                                 .raw_zero_based = true},
@@ -536,7 +542,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerStructFieldIndexRead(
           .node = ir::SliceIrExpr{.base = std::move(cur),
                                   .lsb_expr = std::move(bit_lsb),
                                   .width = pdim.elem_width,
-                                  .result_signed = false,
+                                  .result_signed = pdim.elem_signed,
                                   .base_lsb = pdim.dim_lsb,
                                   .base_descending = pdim.dim_descending,
                                   .raw_zero_based = true},
@@ -600,6 +606,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerStructFieldIndexLval(
       ComposeSliceOntoLval(field_lv, 0, dim.elem_width,
                            BuildPackedBitLsbExpr(std::move(*idx_res), dim, 0, loc));
     }
+    field_lv.is_signed = dim.elem_signed;
     return Result<ir::IrLvalue>(std::move(field_lv));
   }
 
@@ -661,6 +668,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerStructFieldIndexLval(
         ComposeSliceOntoLval(lv, 0, pdim.elem_width,
                              BuildPackedBitLsbExpr(std::move(*bit_res), pdim, 0, loc));
       }
+      lv.is_signed = pdim.elem_signed;
     }
   }
   return Result<ir::IrLvalue>(std::move(lv));

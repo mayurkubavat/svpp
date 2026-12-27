@@ -184,6 +184,12 @@ class FstRecorder final : public sim::PhaseHook {
   void OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr, uint32_t linear_idx,
                           const Logic4& value, ProcessId driver) override;
 
+  /// @brief Reports whether the optional chained hook requests procedural branch decisions.
+  /// @return True iff `chained_` is attached and wants branch decisions; `false` otherwise.
+  [[nodiscard]] bool WantsBranchDecisions() const noexcept override {
+    return chained_ != nullptr && chained_->WantsBranchDecisions();
+  }
+
   /// @brief Forwards a branch decision event to `chained_`.
   /// @param decision Branch decision metadata.
   void OnBranchDecision(const sim::BranchDecision& decision) override;

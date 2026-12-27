@@ -26,6 +26,7 @@ lang::ResolvedType FieldToResolvedType(const lang::ResolvedStructField& f) {
   rt.is_signed = f.is_signed;
   rt.four_state = f.four_state;
   rt.packed_elem_width = f.packed_elem_width;
+  rt.packed_elem_signed_mask = f.packed_elem_signed_mask;
   rt.struct_fields = f.sub_fields;
   return rt;
 }

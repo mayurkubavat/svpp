@@ -475,7 +475,7 @@ Status Lowerer::LowerScopeAliases(size_t sidx) {
     }
     const lang::GenerateContext* gctx =
         (ai < alias_gen_ctxs.size()) ? alias_gen_ctxs[ai].get() : nullptr;
-    const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
+    const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, gctx, sidx);
 
     // Flatten each alias operand into ordered bit-slice segments (LSB-first).
     auto flatten_operand = [&](const lang::Expr& expr,

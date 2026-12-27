@@ -219,9 +219,8 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
           return attach(cap_from_sig(design_.signals[sfit->second.Index()], aid->name));
       }
       if (sidx)
-        if (const auto sit = scopes_[*sidx].signals.find(aid->name);
-            sit != scopes_[*sidx].signals.end())
-          return attach(cap_from_sig(design_.signals[sit->second.Index()], aid->name));
+        if (const auto sid = LookupScopeSignal(*sidx, aid->name); sid.has_value())
+          return attach(cap_from_sig(design_.signals[sid->Index()], aid->name));
     }
     return std::nullopt;
   };

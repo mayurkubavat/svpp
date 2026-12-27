@@ -631,6 +631,10 @@ class WaveDbRecorder final : public sim::PhaseHook {
   void OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr, uint32_t linear_idx,
                           const Logic4& value, ProcessId driver) override;
 
+  /// @brief Indicates that `WaveDbRecorder` records procedural branch decisions into `WaveDb`.
+  /// @return Always `true`.
+  [[nodiscard]] bool WantsBranchDecisions() const noexcept override { return true; }
+
   /// @brief Records a procedural branch decision into `WaveDb`.
   /// @param decision Branch decision metadata.
   void OnBranchDecision(const sim::BranchDecision& decision) override;

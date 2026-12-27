@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -16,6 +17,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include "svpp/sim/profiler_debug.hpp"
 #include "svpp/sim/vcd.hpp"
 
 namespace svpp::sim::detail {
@@ -37,6 +39,10 @@ struct ProfilerRuntimeState {
   };
 
   bool profiler_enabled = false;
+  bool phase_profile_enabled_ = false;
+  double phase_heartbeat_sec_ = 0.0;
+  std::chrono::steady_clock::time_point phase_last_heartbeat_{};
+  PhaseProfileStats phase_stats_{};
   std::optional<std::filesystem::path> profile_json_path;
   std::vector<ProcProfileCounter> proc_profile;
   std::unordered_map<std::string, ConstraintProfileCounter> constraint_profile;

@@ -67,6 +67,7 @@ add_library(
   src/debug_control.cpp
   src/kernel_debug_force.cpp
   src/kernel_profiler_debug.cpp
+  src/kernel_phase_profile.cpp
   src/kernel_dump_tr.cpp
   src/checkpoint.cpp
   src/checkpoint_load.cpp

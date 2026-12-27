@@ -63,6 +63,13 @@ SignalId StateBuffer::AddSignal(uint32_t width, bool is_signed, bool four_state,
       .is_signed = is_signed,
       .four_state = four_state,
   });
+  if (dirty_tracking_enabled_) {
+    const size_t need_words = (signals_.size() + 63u) / 64u;
+    if (dirty_sig_bits_.size() < need_words) {
+      dirty_sig_bits_.resize(need_words, 0ULL);
+    }
+    MarkSignalDirty(id);
+  }
   return id;
 }
 
@@ -133,6 +140,9 @@ ArrayId StateBuffer::AddArray(uint32_t elem_width, uint32_t elem_count, bool is_
       .is_signed = is_signed,
       .four_state = four_state,
   });
+  if (dirty_tracking_enabled_) {
+    dirty_arrays_overflow_ = true;
+  }
   return id;
 }
 
@@ -266,6 +276,7 @@ Result<bool> StateBuffer::Deposit(SignalId id, const Logic4& value) {
     src = &tmp;
   }
   bool changed = false;
+  bool driven_mutated = false;
   const auto new_v = src->ValWords();
   const auto new_x = src->XzWords();
   for (uint32_t i = 0; i < lay.word_count; ++i) {
@@ -273,6 +284,9 @@ Result<bool> StateBuffer::Deposit(SignalId id, const Logic4& value) {
     const uint32_t fm = force_mask_[idx];
     const uint32_t old_eff_v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
     const uint32_t old_eff_x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+    if (val_words_[idx] != new_v[i] || xz_words_[idx] != new_x[i]) {
+      driven_mutated = true;
+    }
     val_words_[idx] = new_v[i];
     xz_words_[idx] = new_x[i];
     const uint32_t new_eff_v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
@@ -280,6 +294,9 @@ Result<bool> StateBuffer::Deposit(SignalId id, const Logic4& value) {
     if (old_eff_v != new_eff_v || old_eff_x != new_eff_x) {
       changed = true;
     }
+  }
+  if (dirty_tracking_enabled_ && (changed || driven_mutated)) {
+    MarkSignalDirty(id);
   }
   return changed;
 }
@@ -307,10 +324,15 @@ Result<bool> StateBuffer::DepositWithChange(SignalId id, const Logic4& value, Lo
   if (lay.word_count == 1u) {
     const size_t idx = lay.word_offset;
     const uint32_t fm = force_mask_[idx];
-    const uint32_t old_eff_v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
-    const uint32_t old_eff_x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+    const uint32_t prev_v = val_words_[idx];
+    const uint32_t prev_x = xz_words_[idx];
+    const uint32_t old_eff_v = (prev_v & ~fm) | (force_val_[idx] & fm);
+    const uint32_t old_eff_x = (prev_x & ~fm) | (force_xz_[idx] & fm);
     val_words_[idx] = new_v[0];
     xz_words_[idx] = new_x[0];
+    if (dirty_tracking_enabled_ && (prev_v != new_v[0] || prev_x != new_x[0])) {
+      MarkSignalDirty(id);
+    }
     const uint32_t cur_eff_v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
     const uint32_t cur_eff_x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
     if (old_eff_v == cur_eff_v && old_eff_x == cur_eff_x) {
@@ -344,11 +366,15 @@ Result<bool> StateBuffer::DepositWithChange(SignalId id, const Logic4& value, Lo
     nx = nx_heap.data();
   }
   bool changed = false;
+  bool driven_mutated = false;
   for (uint32_t i = 0; i < lay.word_count; ++i) {
     const size_t idx = static_cast<size_t>(lay.word_offset) + i;
     const uint32_t fm = force_mask_[idx];
     ov[i] = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
     ox[i] = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+    if (val_words_[idx] != new_v[i] || xz_words_[idx] != new_x[i]) {
+      driven_mutated = true;
+    }
     val_words_[idx] = new_v[i];
     xz_words_[idx] = new_x[i];
     nv[i] = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
@@ -356,6 +382,9 @@ Result<bool> StateBuffer::DepositWithChange(SignalId id, const Logic4& value, Lo
     if (ov[i] != nv[i] || ox[i] != nx[i]) {
       changed = true;
     }
+  }
+  if (dirty_tracking_enabled_ && (changed || driven_mutated)) {
+    MarkSignalDirty(id);
   }
   if (!changed) {
     return false;
@@ -399,6 +428,9 @@ Result<bool> StateBuffer::Force(SignalId id, const Logic4& value) {
     if (old_eff_v != new_eff_v || old_eff_x != new_eff_x) {
       changed = true;
     }
+  }
+  if (dirty_tracking_enabled_) {
+    MarkSignalDirty(id);
   }
   return changed;
 }
@@ -453,6 +485,9 @@ Result<bool> StateBuffer::ForceSlice(SignalId id, uint32_t lsb, uint32_t width,
       changed = true;
     }
   }
+  if (dirty_tracking_enabled_) {
+    MarkSignalDirty(id);
+  }
   return changed;
 }
 
@@ -463,12 +498,14 @@ Result<bool> StateBuffer::Release(SignalId id, bool hold_forced_value) {
   }
   const SignalLayout& lay = signals_[id.Index()];
   bool changed = false;
+  bool any_released = false;
   for (uint32_t i = 0; i < lay.word_count; ++i) {
     const size_t idx = static_cast<size_t>(lay.word_offset) + i;
     const uint32_t old_fm = force_mask_[idx];
     if (old_fm == 0u) {
       continue;
     }
+    any_released = true;
     const uint32_t old_eff_v = (val_words_[idx] & ~old_fm) | (force_val_[idx] & old_fm);
     const uint32_t old_eff_x = (xz_words_[idx] & ~old_fm) | (force_xz_[idx] & old_fm);
     if (hold_forced_value) {
@@ -482,6 +519,9 @@ Result<bool> StateBuffer::Release(SignalId id, bool hold_forced_value) {
     if (old_eff_v != val_words_[idx] || old_eff_x != xz_words_[idx]) {
       changed = true;
     }
+  }
+  if (dirty_tracking_enabled_ && any_released) {
+    MarkSignalDirty(id);
   }
   return changed;
 }
@@ -498,6 +538,7 @@ Result<bool> StateBuffer::ReleaseSlice(SignalId id, uint32_t lsb, uint32_t width
   }
   const uint32_t eff_w = std::min(width, lay.width - lsb);
   bool changed = false;
+  bool any_released = false;
   for (uint32_t b = 0u; b < eff_w; ++b) {
     const uint32_t dst_bit = lsb + b;
     const size_t idx = static_cast<size_t>(lay.word_offset) + (dst_bit / 32u);
@@ -506,6 +547,7 @@ Result<bool> StateBuffer::ReleaseSlice(SignalId id, uint32_t lsb, uint32_t width
     if ((old_fm & bit_mask) == 0u) {
       continue;
     }
+    any_released = true;
     const uint32_t old_eff_v = force_val_[idx] & bit_mask;
     const uint32_t old_eff_x = force_xz_[idx] & bit_mask;
     if (hold_forced_value) {
@@ -523,6 +565,9 @@ Result<bool> StateBuffer::ReleaseSlice(SignalId id, uint32_t lsb, uint32_t width
     if (old_eff_v != new_eff_v || old_eff_x != new_eff_x) {
       changed = true;
     }
+  }
+  if (dirty_tracking_enabled_ && any_released) {
+    MarkSignalDirty(id);
   }
   return changed;
 }
@@ -572,6 +617,9 @@ Result<bool> StateBuffer::WriteArrayElem(ArrayId id, uint32_t flat_index, const 
       array_xz_words_[base + i] = new_x[i];
       changed = true;
     }
+  }
+  if (dirty_tracking_enabled_ && changed) {
+    MarkArrayElemDirty(id, flat_index);
   }
   return changed;
 }
@@ -654,6 +702,11 @@ void StateBuffer::CopySignalPlanesFrom(const StateBuffer& src) {
     force_val_ = src.force_val_;
     force_xz_ = src.force_xz_;
     active_force_words_ = src.active_force_words_;
+    if (dirty_tracking_enabled_) {
+      dirty_sig_bits_.assign((signals_.size() + 63u) / 64u, 0ULL);
+      dirty_sigs_.clear();
+      dirty_sigs_overflow_ = true;
+    }
     return;
   }
   const size_t n = src.val_words_.size();
@@ -668,6 +721,9 @@ void StateBuffer::CopySignalPlanesFrom(const StateBuffer& src) {
     }
   }
   active_force_words_ = src.active_force_words_;
+  if (dirty_tracking_enabled_) {
+    dirty_sigs_overflow_ = true;
+  }
 }
 
 void StateBuffer::CopyAllPlanesFrom(const StateBuffer& src) {
@@ -680,6 +736,9 @@ void StateBuffer::CopyAllPlanesFrom(const StateBuffer& src) {
     arrays_ = src.arrays_;
     array_val_words_ = src.array_val_words_;
     array_xz_words_ = src.array_xz_words_;
+    if (dirty_tracking_enabled_) {
+      dirty_arrays_overflow_ = true;
+    }
     return;
   }
   const size_t n = src.array_val_words_.size();
@@ -687,6 +746,9 @@ void StateBuffer::CopyAllPlanesFrom(const StateBuffer& src) {
     const size_t bytes = n * sizeof(uint32_t);
     std::memcpy(array_val_words_.data(), src.array_val_words_.data(), bytes);
     std::memcpy(array_xz_words_.data(), src.array_xz_words_.data(), bytes);
+  }
+  if (dirty_tracking_enabled_) {
+    dirty_arrays_overflow_ = true;
   }
 }
 

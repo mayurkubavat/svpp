@@ -392,9 +392,8 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
         if (fb != nullptr && fb->static_arrays.contains(id->name)) {
           if (const auto tit = fb->static_types.find(id->name); tit != fb->static_types.end())
             total += CountExplicitPackedDims(tit->second);
-        } else if (const auto etit = scopes_[*sidx].array_elem_types.find(id->name);
-                   etit != scopes_[*sidx].array_elem_types.end()) {
-          total += CountExplicitPackedDims(etit->second);
+        } else if (const auto* art = LookupScopeArrayElemType(*sidx, id->name)) {
+          total += CountExplicitPackedDims(*art);
         }
         max_dims = total;
       } else if (const auto sig = LookupScopeSignal(*sidx, id->name); sig.has_value()) {
@@ -402,15 +401,13 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
         size_t udims = 0u;
         if (is_iter_hvl(s.hvl_kind) && scopes_[*sidx].elab != nullptr) {
           for (const lang::ElaboratedSignal& es : scopes_[*sidx].elab->Signals())
-            if (es.name == id->name && !es.unpacked_dims.empty()) {
+            if (es.name == s.name && !es.unpacked_dims.empty()) {
               udims = es.unpacked_dims.size();
               break;
             }
         }
-        const auto stit = scopes_[*sidx].signal_types.find(id->name);
-        max_dims = eval_hvl_or_type_dims(
-            s.hvl_kind, s.hvl_elem_kind, udims,
-            stit != scopes_[*sidx].signal_types.end() ? &stit->second : nullptr);
+        max_dims = eval_hvl_or_type_dims(s.hvl_kind, s.hvl_elem_kind, udims,
+                                         LookupScopeSignalType(*sidx, id->name));
         if (!max_dims.has_value())
           max_dims = (s.width <= 1u || s.is_real) ? 0u : 1u;
       }
@@ -521,9 +518,8 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerNestedHvlIndexLval(const la
       from_meta(design_.signals[sf->second.Index()]);
   }
   if (!found && sidx) {
-    if (const auto sit = scopes_[*sidx].signals.find(oid->name);
-        sit != scopes_[*sidx].signals.end()) {
-      const auto& sig = design_.signals[sit->second.Index()];
+    if (const auto sid = LookupScopeSignal(*sidx, oid->name); sid.has_value()) {
+      const auto& sig = design_.signals[sid->Index()];
       from_meta(sig);
       if (scopes_[*sidx].elab)
         for (const auto& es : scopes_[*sidx].elab->Signals())

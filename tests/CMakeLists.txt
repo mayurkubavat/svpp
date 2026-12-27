@@ -999,3 +999,24 @@ target_compile_definitions(svpp_log_stream_test PRIVATE
 add_dependencies(svpp_log_stream_test svpp)
 svpp_apply_test_cxx(svpp_log_stream_test)
 gtest_discover_tests(svpp_log_stream_test)
+
+# Generate-prefixed type lookup, signed packed-array elements, SVA scope binding, $psprintf
+add_executable(svpp_packed_gen_sva_compat_test svpp_packed_gen_sva_compat_test.cpp)
+target_link_libraries(svpp_packed_gen_sva_compat_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+if(SVPP_HAS_CRAVE)
+  target_link_libraries(svpp_packed_gen_sva_compat_test PRIVATE svpp::crave)
+  target_compile_definitions(svpp_packed_gen_sva_compat_test PRIVATE SVPP_HAS_CRAVE=1)
+  if(SVPP_CRAVE_RPATH_DIRS)
+    set_target_properties(svpp_packed_gen_sva_compat_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
+  endif()
+endif()
+svpp_apply_test_cxx(svpp_packed_gen_sva_compat_test)
+gtest_discover_tests(svpp_packed_gen_sva_compat_test)
+
+# Wave 2 throughput optimizations & live scheduler phase profiler suite
+add_executable(svpp_throughput_phase_profile_test sim/svpp_throughput_phase_profile_test.cpp)
+target_link_libraries(svpp_throughput_phase_profile_test PRIVATE
+  svpp::base svpp::frontend svpp::sim svpp::wavedb svpp::control yyjson::yyjson GTest::gtest_main)
+svpp_apply_test_cxx(svpp_throughput_phase_profile_test)
+gtest_discover_tests(svpp_throughput_phase_profile_test)

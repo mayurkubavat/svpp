@@ -485,15 +485,34 @@ void Kernel::Impl::ExecExpectStmt(const ir::SimDesign& design, StateBuffer& stat
   // IEEE 1800-2023 §16.17: evaluation starts on the FIRST clocking event AFTER `expect` is reached.
   // If the clock edge in the current time slot already fired (`aid` is already in pending ticks),
   // skip this time slot's Observed tick and start on the next edge.
-  if (std::ranges::find(pending_sva_ticks, node.assertion_id) != pending_sva_ticks.end()) {
+  if (IsSvaTickPending(node.assertion_id)) {
     att.skip_tick_time = now;
   }
   att.root = MakeSvaPropState(a.root_prop.get(), std::move(init_locs));
   mon.prop_attempts.push_back(std::move(att));
-  ++EnsureAssertionStats(a.label, "expect", true).attempts;
+  ++MonitorAssertionStats(node.assertion_id, a, "expect").attempts;
 
+  procs[pid.Index()].waiting_sva_mon = node.assertion_id;
   BlockProcess(pid, ProcWaitKind::kExpect);
   suspended = true;
+}
+
+AssertionStats& Kernel::Impl::MonitorAssertionStats(uint32_t aid, const ir::SimConcurrentAssert& a,
+                                                    std::string_view kind_override) {
+  if (aid < sva_monitors.size()) {
+    SvaMonitorState& mon = sva_monitors[aid];
+    if (mon.stats_idx < assertion_stats.size()) {
+      return assertion_stats[mon.stats_idx];
+    }
+    const std::string_view kstr =
+        kind_override.empty() ? std::string_view(SvaAssertKindStr(a.kind)) : kind_override;
+    AssertionStats& st = EnsureAssertionStats(a.label, kstr, true);
+    mon.stats_idx = static_cast<size_t>(&st - assertion_stats.data());
+    return st;
+  }
+  const std::string_view kstr =
+      kind_override.empty() ? std::string_view(SvaAssertKindStr(a.kind)) : kind_override;
+  return EnsureAssertionStats(a.label, kstr, true);
 }
 
 }  // namespace svpp::sim

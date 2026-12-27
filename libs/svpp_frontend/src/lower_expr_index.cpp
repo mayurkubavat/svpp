@@ -244,14 +244,13 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
   // HVL collection read (`q[i]`, `q[$]`, `dyn[i]`, `map[k]`).
   if (const auto* hid = std::get_if<lang::IdentExpr>(&node.base->node); hid != nullptr) {
     if (sidx.has_value() && hid->package_scope.empty() && hid->scope_chain.empty()) {
-      if (const auto sit = scopes_[*sidx].signals.find(hid->name);
-          sit != scopes_[*sidx].signals.end()) {
-        const ir::SimSignal& sig = design_.signals[sit->second.Index()];
+      if (const ScopeBinding b = LookupScopeBinding(*sidx, hid->name); b.signal.has_value()) {
+        const ir::SimSignal& sig = design_.signals[b.signal->Index()];
         if (is_hvl_coll(sig.hvl_kind)) {
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
                                 LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
           return std::make_unique<ir::IrExpr>(ir::IrExpr{
-              .node = ir::HvlIndexReadIrExpr{.handle_sig = sit->second,
+              .node = ir::HvlIndexReadIrExpr{.handle_sig = *b.signal,
                                              .local_slot = std::nullopt,
                                              .kind = sig.hvl_kind,
                                              .elem_kind = sig.hvl_elem_kind,
@@ -442,9 +441,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
         inspect_class_field(design_.classes[current_class_.Index()], outer_id->name);
       }
       if (nested_hk == ir::HvlKind::kNone && sidx.has_value()) {
-        if (const auto sit = scopes_[*sidx].signals.find(outer_id->name);
-            sit != scopes_[*sidx].signals.end()) {
-          const auto& sig = design_.signals[sit->second.Index()];
+        if (const auto sid = LookupScopeSignal(*sidx, outer_id->name); sid.has_value()) {
+          const auto& sig = design_.signals[sid->Index()];
           nested_hk = sig.hvl_elem_kind;
           elem_is_real = sig.hvl_elem_is_real;
           if (scopes_[*sidx].elab != nullptr) {
@@ -499,42 +497,18 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
   if (arr_id.has_value()) {
     const ir::SimArray& arr = design_.arrays[arr_id->Index()];
     const size_t ndims = arr.dims.size();
-    if (idxs.size() >= ndims) {
+    if (idxs.size() == ndims) {
       std::vector<ir::IrExprPtr> ir_idxs;
       for (size_t d = 0; d < ndims; ++d) {
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ie, LowerExpr(*idxs[d], sidx, fb, nullptr, pkg_ctx));
         ir_idxs.push_back(std::move(ie));
       }
-      ir::IrExprPtr arr_e = std::make_unique<ir::IrExpr>(ir::IrExpr{
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
           .node = ir::ArrayReadExpr{.array = *arr_id, .indices = std::move(ir_idxs)},
           .loc = expr.loc,
       });
-      if (idxs.size() > ndims) {
-        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr bit_e,
-                              LowerExpr(*idxs[ndims], sidx, fb, nullptr, pkg_ctx));
-        if (IsRealOperand(*arr_e, fb)) {
-          return std::unexpected(
-              Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", expr.loc));
-        }
-        if (IsRealOperand(*bit_e, fb)) {
-          return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                             "real index is illegal in a packed select",
-                                             idxs[ndims]->loc));
-        }
-        arr_e = std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = ir::SliceIrExpr{.base = std::move(arr_e),
-                                    .lsb_expr = std::move(bit_e),
-                                    .width = 1,
-                                    .result_signed = false,
-                                    .base_lsb = 0,
-                                    .base_descending = true,
-                                    .raw_zero_based = true},
-            .loc = expr.loc,
-        });
-      }
-      return arr_e;
     }
-    if (!idxs.empty()) {
+    if (!idxs.empty() && idxs.size() < ndims) {
       std::vector<ir::IrExprPtr> ir_idxs;
       ir_idxs.reserve(idxs.size());
       for (const lang::Expr* ix : idxs) {

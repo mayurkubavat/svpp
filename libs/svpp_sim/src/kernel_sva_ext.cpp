@@ -313,7 +313,12 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
                                       uint64_t now, bool is_async,
                                       std::vector<QueuedSvaMatchCall>& queued_actions) {
   const char* kstr = SvaAssertKindStr(a.kind);
-  AssertionStats& stats = EnsureAssertionStats(a.label, kstr, true);
+  AssertionStats& stats = (mon.stats_idx < assertion_stats.size()) ? assertion_stats[mon.stats_idx]
+                                                                   : [&]() -> AssertionStats& {
+    AssertionStats& st = EnsureAssertionStats(a.label, kstr, true);
+    mon.stats_idx = static_cast<size_t>(&st - assertion_stats.data());
+    return st;
+  }();
   const ExpectActionPair exp_acts = GetExpectActions(att.expect_stmt);
   const ir::IrStmt* pass_s = att.expect_waiter.IsValid() ? exp_acts.pass_stmt : a.pass_stmt.get();
   const ir::IrStmt* fail_s = att.expect_waiter.IsValid() ? exp_acts.fail_stmt : a.fail_stmt.get();
@@ -357,7 +362,8 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
     if (att.expect_waiter.IsValid()) {
       ResumeExpectWaiter(att.expect_waiter, run_pass ? pass_s : nullptr);
     } else if (run_pass) {
-      queued_actions.push_back(QueuedSvaMatchCall{.stmt = pass_s, .locals = att.root->locals});
+      queued_actions.push_back(
+          QueuedSvaMatchCall{.stmt = pass_s, .locals = att.root->locals, .scope = a.scope});
     }
     return true;
   }
@@ -366,16 +372,18 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
     if (a.kind != ir::AssertKind::kCover) {
       ++assertions_vacuous;
       ++stats.vacuous_pass_count;
-      RecordAssertionEvent(AssertionEvent{
-          .time = now,
-          .cycle = mon.cycle,
-          .label = a.label,
-          .kind = kstr,
-          .outcome = AssertionOutcome::kVacuous,
-          .is_concurrent = true,
-          .loc = a.loc,
-          .message = is_async ? "vacuous pass" : "vacuous pass (antecedent false)",
-      });
+      if (trace_vacuous_asserts_) {
+        RecordAssertionEvent(AssertionEvent{
+            .time = now,
+            .cycle = mon.cycle,
+            .label = a.label,
+            .kind = kstr,
+            .outcome = AssertionOutcome::kVacuous,
+            .is_concurrent = true,
+            .loc = a.loc,
+            .message = is_async ? "vacuous pass" : "vacuous pass (antecedent false)",
+        });
+      }
       const bool run_pass = mon.ctl.pass_vacuous_enabled && (pass_s != nullptr);
       if (run_pass) {
         ++stats.pass_action_count;
@@ -383,7 +391,8 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
       if (att.expect_waiter.IsValid()) {
         ResumeExpectWaiter(att.expect_waiter, run_pass ? pass_s : nullptr);
       } else if (run_pass) {
-        queued_actions.push_back(QueuedSvaMatchCall{.stmt = pass_s, .locals = att.root->locals});
+        queued_actions.push_back(
+            QueuedSvaMatchCall{.stmt = pass_s, .locals = att.root->locals, .scope = a.scope});
       }
     }
     return true;
@@ -415,7 +424,8 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
       if (att.expect_waiter.IsValid()) {
         ResumeExpectWaiter(att.expect_waiter, run_fail ? fail_s : nullptr);
       } else if (run_fail) {
-        queued_actions.push_back(QueuedSvaMatchCall{.stmt = fail_s, .locals = att.root->locals});
+        queued_actions.push_back(
+            QueuedSvaMatchCall{.stmt = fail_s, .locals = att.root->locals, .scope = a.scope});
       }
     }
     return true;
@@ -453,7 +463,7 @@ void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, Sta
       std::vector<SvaPropAttempt> aborted = std::move(mon.prop_attempts);
       mon.prop_attempts.clear();
       ++assertions_disabled;
-      ++EnsureAssertionStats(a.label, kstr, true).disabled_count;
+      ++MonitorAssertionStats(aid, a).disabled_count;
       RecordAssertionEvent(AssertionEvent{
           .time = now,
           .cycle = mon.cycle,
@@ -490,7 +500,7 @@ void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, Sta
     active_sva_history_ = prev_hist;
     FlushPendingSvaMatchCalls(design, state, now);
     for (const QueuedSvaMatchCall& act : queued_actions) {
-      ExecSvaActionStmt(design, state, act.stmt, now, &act.locals);
+      ExecSvaActionStmt(design, state, act.stmt, now, &act.locals, nullptr, act.scope);
     }
   }
 }
@@ -502,6 +512,11 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
   }
   std::vector<uint32_t> ticks = std::move(pending_sva_ticks);
   pending_sva_ticks.clear();
+  for (uint32_t aid : ticks) {
+    if (aid < pending_sva_tick_queued_.size()) {
+      pending_sva_tick_queued_[aid] = 0u;
+    }
+  }
   const std::vector<Logic4> empty_locs;
 
   for (uint32_t aid : ticks) {
@@ -541,7 +556,7 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
         mon.prop_attempts = std::move(skipped);
         if (!aborted.empty()) {
           ++assertions_disabled;
-          ++EnsureAssertionStats(a.label, kstr, true).disabled_count;
+          ++MonitorAssertionStats(aid, a).disabled_count;
           RecordAssertionEvent(AssertionEvent{
               .time = now,
               .cycle = mon.cycle,
@@ -563,56 +578,130 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
       continue;
     }
 
-    if (a.event_sequence != nullptr ||
-        (a.root_prop != nullptr && !a.is_expect && mon.ctl.enabled)) {
+    if (a.event_sequence != nullptr) {
       std::vector<Logic4> init_locs;
       init_locs.reserve(a.local_vars.size());
       for (const ir::LocalSlotMeta& lm : a.local_vars) {
         init_locs.push_back(lm.init_val);
       }
-      if (a.event_sequence != nullptr) {
-        mon.event_attempts.push_back(MakeSvaSeqState(a.event_sequence.get(), std::move(init_locs)));
-        bool matched = false;
-        std::erase_if(mon.event_attempts, [&](const auto& attempt) {
-          const auto step = StepSvaSeq(design, preponed_state, a, *attempt, now);
-          matched |= !step.matches.empty();
-          return !step.alive;
-        });
-        if (matched) {
-          mon.last_event_match_time = now;
-          for (ProcessId pid : mon.event_waiters) {
-            (void)WakeBlockedProcess(pid, ProcWaitKind::kEvent);
-          }
-          mon.event_waiters.clear();
+      mon.event_attempts.push_back(MakeSvaSeqState(a.event_sequence.get(), std::move(init_locs)));
+      bool matched = false;
+      std::erase_if(mon.event_attempts, [&](const auto& attempt) {
+        const auto step = StepSvaSeq(design, preponed_state, a, *attempt, now);
+        matched |= !step.matches.empty();
+        return !step.alive;
+      });
+      if (matched) {
+        mon.last_event_match_time = now;
+        for (ProcessId pid : mon.event_waiters) {
+          (void)WakeBlockedProcess(pid, ProcWaitKind::kEvent);
         }
-        active_sva_history_ = prev_hist;
-        continue;
+        mon.event_waiters.clear();
       }
-      SvaPropAttempt fresh;
-      fresh.start_cycle = mon.cycle;
-      fresh.start_time = now;
-      fresh.root = MakeSvaPropState(a.root_prop.get(), std::move(init_locs));
-      mon.prop_attempts.push_back(std::move(fresh));
-      ++EnsureAssertionStats(a.label, kstr, true).attempts;
+      active_sva_history_ = prev_hist;
+      continue;
     }
 
-    std::vector<SvaPropAttempt> attempts = std::move(mon.prop_attempts);
-    mon.prop_attempts.clear();
-    std::vector<SvaPropAttempt> surviving;
+    // 1. Step all existing (older) attempts first to preserve exact FIFO evaluation & action order.
     std::vector<QueuedSvaMatchCall> queued_actions;
-    for (SvaPropAttempt& att : attempts) {
-      if (att.root == nullptr) {
-        continue;
+    std::vector<SvaPropAttempt> surviving;
+    if (!mon.prop_attempts.empty()) {
+      std::vector<SvaPropAttempt> attempts = std::move(mon.prop_attempts);
+      mon.prop_attempts.clear();
+      surviving.reserve(attempts.size() + 1u);
+      for (SvaPropAttempt& att : attempts) {
+        if (att.root == nullptr) {
+          continue;
+        }
+        if (att.skip_tick_time.has_value() && *att.skip_tick_time == now) {
+          att.skip_tick_time.reset();
+          surviving.push_back(std::move(att));
+          continue;
+        }
+        const SvaPropEvalStatus status =
+            StepSvaProp(design, preponed_state, state, a, *att.root, now);
+        if (!DispatchSvaOutcome(a, mon, att, status, now, false, queued_actions)) {
+          surviving.push_back(std::move(att));
+        }
       }
-      if (att.skip_tick_time.has_value() && *att.skip_tick_time == now) {
-        att.skip_tick_time.reset();
-        surviving.push_back(std::move(att));
-        continue;
-      }
-      const SvaPropEvalStatus status =
-          StepSvaProp(design, preponed_state, state, a, *att.root, now);
-      if (!DispatchSvaOutcome(a, mon, att, status, now, false, queued_actions)) {
-        surviving.push_back(std::move(att));
+    }
+
+    // 2. Spawn and evaluate the fresh attempt for this clock tick.
+    if (a.root_prop != nullptr && !a.is_expect && mon.ctl.enabled) {
+      const bool simple_impl =
+          a.local_vars.empty() &&
+          (a.root_prop->kind == ir::SvaPropNode::Kind::kOverlapImpl ||
+           a.root_prop->kind == ir::SvaPropNode::Kind::kNonOverlapImpl) &&
+          a.root_prop->seq != nullptr && a.root_prop->seq->kind == ir::SvaSeqNode::Kind::kBool &&
+          a.root_prop->seq->expr != nullptr && a.root_prop->seq->match_items.empty();
+      if (simple_impl) {
+        // Evaluate boolean antecedent ONCE: zero heap allocations when false, and pre-consumed
+        // `SvaPropRuntimeState` when true so side-effecting antecedents never evaluate twice.
+        const EvalVal ante_v =
+            EvalExpr(design, preponed_state, *a.root_prop->seq->expr, empty_locs, now, 0);
+        AssertionStats& stats = MonitorAssertionStats(aid, a);
+        ++stats.attempts;
+        if (!ante_v.logic.IsTrue()) {
+          if (a.kind != ir::AssertKind::kCover) {
+            ++assertions_vacuous;
+            ++stats.vacuous_pass_count;
+            if (trace_vacuous_asserts_) {
+              RecordAssertionEvent(AssertionEvent{
+                  .time = now,
+                  .cycle = mon.cycle,
+                  .label = a.label,
+                  .kind = kstr,
+                  .outcome = AssertionOutcome::kVacuous,
+                  .is_concurrent = true,
+                  .loc = a.loc,
+                  .message = "vacuous pass (antecedent false)",
+              });
+            }
+            if (mon.ctl.pass_vacuous_enabled && a.pass_stmt != nullptr) {
+              ++stats.pass_action_count;
+              queued_actions.push_back(
+                  QueuedSvaMatchCall{.stmt = a.pass_stmt.get(), .locals = {}, .scope = a.scope});
+            }
+          }
+        } else {
+          auto root = std::make_unique<SvaPropRuntimeState>();
+          root->node = a.root_prop.get();
+          root->ante_ever_matched = true;
+          SvaPropAttempt fresh;
+          fresh.start_cycle = mon.cycle;
+          fresh.start_time = now;
+          if (a.root_prop->kind == ir::SvaPropNode::Kind::kOverlapImpl) {
+            root->subs.push_back(std::unique_ptr<SvaPropRuntimeState>(
+                MakeSvaPropState(a.root_prop->rhs.get(), {}).release()));
+            fresh.root = SvaPropRuntimePtr(root.release());
+            const SvaPropEvalStatus status =
+                StepSvaProp(design, preponed_state, state, a, *fresh.root, now);
+            if (!DispatchSvaOutcome(a, mon, fresh, status, now, false, queued_actions)) {
+              surviving.push_back(std::move(fresh));
+            }
+          } else {
+            // `|=>` defers consequent evaluation until the NEXT clock tick.
+            root->pending_next_conseq.emplace_back();
+            fresh.root = SvaPropRuntimePtr(root.release());
+            surviving.push_back(std::move(fresh));
+          }
+        }
+      } else {
+        std::vector<Logic4> init_locs;
+        init_locs.reserve(a.local_vars.size());
+        for (const ir::LocalSlotMeta& lm : a.local_vars) {
+          init_locs.push_back(lm.init_val);
+        }
+        SvaPropAttempt fresh;
+        fresh.start_cycle = mon.cycle;
+        fresh.start_time = now;
+        fresh.root = MakeSvaPropState(a.root_prop.get(), std::move(init_locs));
+        ++MonitorAssertionStats(aid, a).attempts;
+        const SvaPropEvalStatus status =
+            StepSvaProp(design, preponed_state, state, a, *fresh.root, now);
+        if (!DispatchSvaOutcome(a, mon, fresh, status, now, false, queued_actions)) {
+          surviving.push_back(std::move(fresh));
+        }
       }
     }
     mon.prop_attempts = std::move(surviving);
@@ -620,7 +709,7 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
     active_sva_history_ = prev_hist;
     FlushPendingSvaMatchCalls(design, state, now);
     for (const QueuedSvaMatchCall& act : queued_actions) {
-      ExecSvaActionStmt(design, state, act.stmt, now, &act.locals);
+      ExecSvaActionStmt(design, state, act.stmt, now, &act.locals, nullptr, act.scope);
     }
   }
   fired_sva_clocks.clear();
@@ -644,7 +733,7 @@ void Kernel::Impl::FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, Sta
       }
       if (FinalizeSvaPropEndOfSim(*att.root) == SvaPropEvalStatus::kFail) {
         ++assertions_failed;
-        AssertionStats& stats = EnsureAssertionStats(a.label, kstr, true);
+        AssertionStats& stats = MonitorAssertionStats(static_cast<uint32_t>(aid), a);
         ++stats.fail_count;
         RecordAssertionEvent(AssertionEvent{
             .time = now,
@@ -660,13 +749,13 @@ void Kernel::Impl::FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, Sta
         });
         if (mon.ctl.fail_enabled && a.fail_stmt != nullptr) {
           ++stats.fail_action_count;
-          queued_actions.push_back(
-              QueuedSvaMatchCall{.stmt = a.fail_stmt.get(), .locals = att.root->locals});
+          queued_actions.push_back(QueuedSvaMatchCall{
+              .stmt = a.fail_stmt.get(), .locals = att.root->locals, .scope = a.scope});
         }
       }
     }
     for (const QueuedSvaMatchCall& act : queued_actions) {
-      ExecSvaActionStmt(design, state, act.stmt, now, &act.locals);
+      ExecSvaActionStmt(design, state, act.stmt, now, &act.locals, nullptr, act.scope);
     }
   }
 }

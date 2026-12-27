@@ -53,6 +53,7 @@ lang::ResolvedType FieldToResolvedType(const lang::ResolvedStructField& f) {
   rt.four_state = f.four_state;
   rt.is_union = f.is_union;
   rt.packed_elem_width = f.packed_elem_width;
+  rt.packed_elem_signed_mask = f.packed_elem_signed_mask;
   rt.packed_dims = f.packed_dims;
   rt.struct_fields = f.sub_fields;
   rt.unpacked_dims = f.unpacked_dims;
@@ -72,22 +73,17 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
     const auto lookup_pkg_typedef =
         [&](const std::string& pkg_name) -> std::optional<lang::ResolvedType> {
       if (const auto ptit = elab_.package_typedefs.find(pkg_name);
-          ptit != elab_.package_typedefs.end()) {
-        if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
+          ptit != elab_.package_typedefs.end())
+        if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end())
           return tit->second;
-        }
-      }
       const auto pit = elab_.packages.find(pkg_name);
-      if (pit == elab_.packages.end() || pit->second == nullptr) {
+      if (pit == elab_.packages.end() || pit->second == nullptr)
         return std::nullopt;
-      }
-      for (const lang::ModuleItem& pitem : pit->second->items) {
+      for (const lang::ModuleItem& pitem : pit->second->items)
         if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
             td != nullptr && td->name == dt.type_name &&
-            (td->type.kind != lang::BaseTypeKind::kNamed || td->type.type_name != dt.type_name)) {
+            (td->type.kind != lang::BaseTypeKind::kNamed || td->type.type_name != dt.type_name))
           return ResolveDataTypeFull(td->type, sidx);
-        }
-      }
       return std::nullopt;
     };
     if (dt.package_name.empty()) {
@@ -241,6 +237,7 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
           .is_union = ftypes[i].is_union,
           .tag_index = tag_i,
           .packed_elem_width = ftypes[i].packed_elem_width,
+          .packed_elem_signed_mask = ftypes[i].packed_elem_signed_mask,
           .packed_dims = ftypes[i].packed_dims,
           .sub_fields = ftypes[i].struct_fields,
           .unpacked_dims = std::move(field_udims[i]),

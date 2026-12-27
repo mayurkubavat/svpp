@@ -272,10 +272,9 @@ Status Lowerer::ValidateModportExprAccess(const lang::Expr& base_expr, std::stri
                                        member_name, is_write, loc);
         }
       }
-      if (const auto stit = ctx.signal_types.find(id->name);
-          stit != ctx.signal_types.end() && !stit->second.modport_name.empty()) {
-        return ValidateModportAccess(stit->second.type_name, stit->second.modport_name, member_name,
-                                     is_write, loc);
+      if (const auto* st = LookupScopeSignalType(*sidx, id->name);
+          st != nullptr && !st->modport_name.empty()) {
+        return ValidateModportAccess(st->type_name, st->modport_name, member_name, is_write, loc);
       }
     }
     if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size() &&
@@ -323,10 +322,9 @@ Status Lowerer::ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Ex
       }
     }
     if (lhs_vif_type.empty() && sidx.has_value()) {
-      if (const auto sit = scopes_[*sidx].signal_types.find(lid->name);
-          sit != scopes_[*sidx].signal_types.end() &&
-          sit->second.kind == lang::BaseTypeKind::kVirtualInterface) {
-        lhs_vif_type = sit->second.type_name;
+      if (const auto* st = LookupScopeSignalType(*sidx, lid->name);
+          st != nullptr && st->kind == lang::BaseTypeKind::kVirtualInterface) {
+        lhs_vif_type = st->type_name;
       }
     }
   } else if (const auto* lmem = std::get_if<lang::MemberExpr>(&lhs_expr.node); lmem != nullptr) {
@@ -522,11 +520,9 @@ std::optional<size_t> Lowerer::FindInterfaceScopeForExpr(const lang::Expr& base_
       }
     }
     if (sidx.has_value()) {
-      const ScopeContext& ctx = scopes_[*sidx];
-      if (const auto stit = ctx.signal_types.find(id->name);
-          stit != ctx.signal_types.end() &&
-          stit->second.kind == lang::BaseTypeKind::kVirtualInterface) {
-        return find_scope_by_iface_name(stit->second.type_name);
+      if (const auto* st = LookupScopeSignalType(*sidx, id->name);
+          st != nullptr && st->kind == lang::BaseTypeKind::kVirtualInterface) {
+        return find_scope_by_iface_name(st->type_name);
       }
     }
     return std::nullopt;

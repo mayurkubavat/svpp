@@ -4,6 +4,19 @@
 
 ## Current Milestone
 
+**Wave 1 Correctness/Compat & Wave 2 Full-SoC Cycle-Throughput + Live Phase Profiler (`libs/svpp_{base,frontend,sim,wavedb,control,vpi}/`, `tests/`):**
+
+- **Wave 1 correctness & compatibility (`libs/svpp_frontend/`, `libs/svpp_sim/`, `tests/svpp_packed_gen_sva_compat_test.cpp`):**
+  - **Generate-prefix-aware lookup:** Added `active_gen_scope_`-gated `ScopedGenCtx` and unified `LookupScopeBinding` (`lower_helpers.cpp`), eliminating cross-scope generate-prefix leaks and cross-map `signals`/`arrays` generate shadowing across all frontend callers.
+  - **Signed typedef element of packed arrays (IEEE 1800-2023 §7.4.1):** Propagated `packed_elem_signed_mask` & `OuterPackedDim::elem_signed` through `ApplyPackedDims`, rvalue/lvalue packed indexing, unpacked arrays of packed arrays (`s8_t [3:0] mem [0:7]; mem[0][1]`), static `EvalStaticLogic`, class field typedef fallback, and CRV constraints.
+  - **SVA action block `%m`/`%t` hierarchy scoping:** Added `current_scope_override_` + RAII `ScopedSvaExecScope` + `DeferredAssertEntry::{scope, subprogram_full_path}` routed through `ActiveScopeId`.
+  - **`$psprintf` legacy alias:** Mapped `$psprintf` to `kSformatf` in runtime and compile-time static string evaluation.
+- **Wave 2 full-SoC throughput & live phase profiler (`libs/svpp_base/`, `libs/svpp_sim/`, `libs/svpp_{wavedb,control,vpi}/`, `tests/sim/svpp_throughput_phase_profile_test.cpp`):**
+  - Added opt-in dirty-signal/dirty-array tracking (`EnableDirtyTracking`, `SyncSignalPlanesFrom`, `SyncAllPlanesFrom`, `state_buffer_dirty.cpp`) eliminating full-design `CapturePreponedState` copies.
+  - Replaced `O(A²)` `pending_sva_ticks` dedup with `O(1)` `pending_sva_tick_queued_`, precomputed HVL GC roots (`gc_known_embedded_offsets_`, `gc_root_hvl_signals_`, `gc_hvl_procs_`, `gc_sva_monitors_with_locals_`) with adaptive `8192`/2x threshold, indexed `event_cov_by_signal_`, refactored `CancelAllProcessWaits` to `O(1)`, and added persistent `static_edge_fanout_` + `wait_gen` sibling cleanup eliminating `dynamic_waiters` memory leaks.
+  - Added cycle-guarded transitive SVA callee dependency scanning (`hist_off`-preserving), flat `SvaSampledSnapshot` ring, cached `stats_idx`, single-eval zero-alloc antecedent pre-check, `PhaseHook::WantsBranchDecisions()`, and zero-overhead-when-off Live Scheduler Phase Profiler (`+svpp_phase_profile[=sec]` / `SVPP_PHASE_PROFILE`, `kernel_phase_profile.cpp`).
+- **Verification:** Dev & ASan+UBSan PASS (`svpp_packed_gen_sva_compat_test` 10/10, `svpp_throughput_phase_profile_test` 7/7), full Release CTest **1,260/1,260 PASS** (`7.37s`), `scripts/check_docs.py --strict` **8/8 PASS**, `scripts/verify_api_freeze.py` **5/5 PASS**, `SVPP_ENABLE_TCL=OFF` build clean, all `.cpp` files under `libs/` and `apps/svpp/` strictly `<= 800` LOC.
+
 **Virtual Interface Sub-Interface Access, Sparse Sliding-Window Clocking History, & Zero-Array-Copy Sparse SVA Sampled History (`libs/svpp_{sim,frontend}/`, `tests/sim/`):**
 
 - **Child sub-interface access via virtual interface handles (`libs/svpp_sim/src/{kernel_internal.hpp,kernel_hvl.cpp,kernel_hvl_method.cpp,kernel_hvl_stmt.cpp,clocking_runtime.cpp,uvm_runtime.cpp,kernel_state_lval.cpp,kernel_stmt_exec.cpp,kernel_expr.cpp,kernel_expr_inside_container.cpp}`, `libs/svpp_frontend/src/lower_modport_ifarray.cpp`):** Added `detail::ResolveScopeChildHandle` scanning `sc.children` in `EvalObjFieldRead` and `EvalClockingOrVifFieldRead`, single-pass `EvalVal::runtime_hvl_kind` propagation across leaf/field/ternary/scope-handle evaluations (eliminating cross-scope misdispatch and double side-effect execution), `kVirtualInterface` dispatch in `ExecSyncHvlMethodStmt`, and recursive `FindInterfaceScopeForExpr` for nested sub-interface wide lvalues.

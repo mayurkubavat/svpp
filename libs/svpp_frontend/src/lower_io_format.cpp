@@ -184,8 +184,8 @@ std::optional<ArrayId> Lowerer::TryLookupUnpackedArrayArg(const lang::Expr& expr
     }
   }
   if (sidx.has_value() && *sidx < scopes_.size()) {
-    if (const auto ait = scopes_[*sidx].arrays.find(id->name); ait != scopes_[*sidx].arrays.end()) {
-      return ait->second;
+    if (const auto aid = LookupScopeArray(*sidx, id->name); aid.has_value()) {
+      return *aid;
     }
   }
   return std::nullopt;
@@ -214,22 +214,20 @@ void Lowerer::AttachFormatPrintInfo(ir::IrExpr& arg, const lang::Expr& source,
     auto info = std::make_unique<ir::FormatPrintInfo>();
     info->kind = ir::FormatPrintInfo::Kind::kFixedArray;
     info->array_id = *aid;
-    if (sidx.has_value() && *sidx < scopes_.size()) {
-      const auto* id = std::get_if<lang::IdentExpr>(&source.node);
-      if (id != nullptr) {
-        if (const auto eit = scopes_[*sidx].array_elem_types.find(id->name);
-            eit != scopes_[*sidx].array_elem_types.end()) {
-          const lang::ResolvedType& et = eit->second;
-          info->elem_is_string = (et.kind == lang::BaseTypeKind::kString);
-          info->elem_is_real = (et.kind == lang::BaseTypeKind::kReal);
-          if (!et.enum_members.empty()) {
-            info->elem_enum_id = LookupEnumIdByMembers(et.enum_members);
-          }
-          if (!et.struct_fields.empty() && !et.is_tagged_union) {
-            info->members.reserve(et.struct_fields.size());
-            for (const auto& f : et.struct_fields) {
-              info->members.push_back(ConvertPrintField(f, std::nullopt));
-            }
+    const ir::SimArray& arr = design_.arrays[aid->Index()];
+    if (arr.scope.IsValid() && arr.scope.Index() < scopes_.size()) {
+      if (const auto eit = scopes_[arr.scope.Index()].array_elem_types.find(arr.name);
+          eit != scopes_[arr.scope.Index()].array_elem_types.end()) {
+        const lang::ResolvedType& et = eit->second;
+        info->elem_is_string = (et.kind == lang::BaseTypeKind::kString);
+        info->elem_is_real = (et.kind == lang::BaseTypeKind::kReal);
+        if (!et.enum_members.empty()) {
+          info->elem_enum_id = LookupEnumIdByMembers(et.enum_members);
+        }
+        if (!et.struct_fields.empty() && !et.is_tagged_union) {
+          info->members.reserve(et.struct_fields.size());
+          for (const auto& f : et.struct_fields) {
+            info->members.push_back(ConvertPrintField(f, std::nullopt));
           }
         }
       }

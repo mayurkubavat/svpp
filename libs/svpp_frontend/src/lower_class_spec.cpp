@@ -286,7 +286,7 @@ void Lowerer::DiscoverInstanceClassSpecs() {
         continue;
       const lang::GenerateContext* gctx =
           pi < proc_gen_ctxs.size() ? proc_gen_ctxs[pi].get() : nullptr;
-      const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
+      const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, gctx, inst_guard.sidx);
       sc.Stmt(procs[pi]->body.get());
     }
     for (const lang::SubprogramDecl* sub : inst.Subprograms())

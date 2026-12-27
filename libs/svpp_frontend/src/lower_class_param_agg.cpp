@@ -30,6 +30,7 @@ lang::ResolvedType StructFieldToRt(const lang::ResolvedStructField& sf) {
   rt.is_shortreal = sf.is_shortreal;
   rt.is_union = sf.is_union;
   rt.packed_elem_width = sf.packed_elem_width;
+  rt.packed_elem_signed_mask = sf.packed_elem_signed_mask;
   rt.packed_dims = sf.packed_dims;
   rt.struct_fields = sf.sub_fields;
   rt.unpacked_dims = sf.unpacked_dims;

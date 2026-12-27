@@ -10,6 +10,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <ranges>
 
@@ -134,17 +135,30 @@ void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer
 
 void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Logic4& new_val,
                                    ProcessId driver) {
+  const auto fan_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
   if (sig.Index() < lp_prev_state.size()) {
     lp_prev_state[sig.Index()] = new_val;
   }
-  if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
-    owner_kernel_->hook_->OnValueChange(owner_kernel_->now_, current_delta, sig, new_val, driver);
+  if (owner_kernel_ != nullptr && (owner_kernel_->hook_ != nullptr || vcd.IsOpen())) {
+    const auto wv_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point{};
+    if (owner_kernel_->hook_ != nullptr) {
+      owner_kernel_->hook_->OnValueChange(owner_kernel_->now_, current_delta, sig, new_val, driver);
+    }
+    if (vcd.IsOpen()) {
+      vcd.RecordChange(owner_kernel_->now_, sig, new_val);
+    }
+    if (phase_profile_enabled_) [[unlikely]] {
+      phase_stats_.wave_dump_ns +=
+          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - wv_t0)
+                                    .count());
+      ++phase_stats_.wave_dump_calls;
+    }
   }
   if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
     owner_kernel_->code_cov_->RecordSignalChange(sig, old_val, new_val);
-  }
-  if (vcd.IsOpen() && owner_kernel_ != nullptr) {
-    vcd.RecordChange(owner_kernel_->now_, sig, new_val);
   }
 
   // Wake static fanout (continuous assigns, gates, always_comb).
@@ -191,27 +205,31 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
         }
       }
       if (matched_any) {
-        if (std::ranges::find(pending_sva_ticks, aid) == pending_sva_ticks.end()) {
-          pending_sva_ticks.push_back(aid);
-        }
+        QueuePendingSvaTick(aid);
       }
     }
   }
 
-  // Schedule event-triggered `covergroup @(event)` instances (sampled in Observed region).
-  if (!event_cov_triggers.empty() && owner_kernel_ != nullptr) {
+  // Schedule event-triggered `covergroup @(event)` instances indexed by signal (Observed region).
+  if (sig.Index() < event_cov_by_signal_.size() && !event_cov_by_signal_[sig.Index()].empty() &&
+      owner_kernel_ != nullptr) {
     const Bit4 old_lsb = old_val.Bit(0);
     const Bit4 new_lsb = new_val.Bit(0);
-    for (const EventCovTrigger& trig : event_cov_triggers) {
+    const size_t initial_count = event_cov_by_signal_[sig.Index()].size();
+    for (size_t ti = 0; ti < initial_count && ti < event_cov_by_signal_[sig.Index()].size(); ++ti) {
+      const EventCovTrigger trig = event_cov_by_signal_[sig.Index()][ti];
       if (trig.cg_id >= owner_kernel_->design_.covergroups.size()) {
         continue;
       }
       const ir::SimCovergroup& scg = owner_kernel_->design_.covergroups[trig.cg_id];
       for (const ir::Sensitivity& sens : scg.event_sensitivity) {
+        if (sens.signal != sig || !MatchesEdge(sens.edge, old_lsb, new_lsb)) {
+          continue;
+        }
         const bool iff_ok = sens.iff_expr == nullptr ||
                             EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
                                               sens.iff_expr.get(), owner_kernel_->now_);
-        if (sens.signal == sig && MatchesEdge(sens.edge, old_lsb, new_lsb) && iff_ok) {
+        if (iff_ok) {
           if (std::ranges::find(pending_cov_samples, trig.cg_handle) == pending_cov_samples.end()) {
             pending_cov_samples.push_back(trig.cg_handle);
           }
@@ -231,6 +249,44 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
                                    owner_kernel_->now_);
   }
 
+  // Wake persistent static edge-sensitive processes (`always`/`always_ff` top-level event waits).
+  if (sig.Index() < static_edge_fanout_.size() && !static_edge_fanout_[sig.Index()].empty()) {
+    const Bit4 old_lsb = old_val.Bit(0);
+    const Bit4 new_lsb = new_val.Bit(0);
+    for (const StaticEdgeWaiter& sw : static_edge_fanout_[sig.Index()]) {
+      if (!sw.proc.IsValid() || sw.proc.Index() >= procs.size()) {
+        continue;
+      }
+      ProcRuntime& pr = procs[sw.proc.Index()];
+      if (pr.IsTerminal() || !pr.waiting_on_static_event || !pr.IsBlockedOn(ProcWaitKind::kEvent)) {
+        continue;
+      }
+      if (!MatchesEdge(sw.edge, old_lsb, new_lsb)) {
+        continue;
+      }
+      const bool iff_ok = sw.iff_expr == nullptr || owner_kernel_ == nullptr ||
+                          EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
+                                            sw.iff_expr, owner_kernel_->now_, sw.proc);
+      if (!iff_ok) {
+        continue;
+      }
+      ProcRuntime& pr_after = procs[sw.proc.Index()];
+      if (pr_after.IsTerminal() || !pr_after.waiting_on_static_event ||
+          !pr_after.IsBlockedOn(ProcWaitKind::kEvent)) {
+        continue;
+      }
+      if (IsAmbiguousEdge(sw.edge, old_lsb, new_lsb)) {
+        pr_after.pending_ambiguous_edge = true;
+      } else {
+        pr_after.pending_definite_edge = true;
+      }
+      if (owner_kernel_ != nullptr && pr_after.last_deferred_assert_time == owner_kernel_->now_) {
+        FlushDeferredAssertionsForProcess(sw.proc);
+      }
+      (void)WakeBlockedProcess(sw.proc);
+    }
+  }
+
   // Wake dynamic event waiters (`@(posedge clk)`, `@(negedge rst)`, `@(*)`).
   // Snapshot waiters out of `dynamic_waiters[sig]` first so side effects inside
   // `EvalEventIffGuard` cannot invalidate iterators on vector reallocation.
@@ -246,8 +302,9 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
         continue;
       }
       const auto is_waiting_dyn = [&](ProcessId p) noexcept {
-        return procs[p.Index()].IsBlockedOn(ProcWaitKind::kEvent) ||
-               procs[p.Index()].IsBlockedOn(ProcWaitKind::kCycleDelay);
+        return procs[p.Index()].wait_gen == w.wait_gen &&
+               (procs[p.Index()].IsBlockedOn(ProcWaitKind::kEvent) ||
+                procs[p.Index()].IsBlockedOn(ProcWaitKind::kCycleDelay));
       };
       if (!is_waiting_dyn(w.proc)) {
         continue;
@@ -299,6 +356,13 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
         hit.has_value()) {
       pending_stop = std::move(*hit);
     }
+  }
+  if (phase_profile_enabled_) [[unlikely]] {
+    phase_stats_.signal_fanout_ns +=
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - fan_t0)
+                                  .count());
+    ++phase_stats_.signal_fanout_calls;
   }
 }
 
@@ -364,12 +428,23 @@ void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t li
   }
   const auto after_val = state.ReadArrayElem(arr, linear_idx);
   if (after_val.has_value() && *after_val != *old_val) {
-    if (vcd.IsOpen() && owner_kernel_ != nullptr) {
-      vcd.RecordArrayChange(owner_kernel_->now_, arr, linear_idx, *after_val);
-    }
-    if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
-      owner_kernel_->hook_->OnArrayValueChange(owner_kernel_->now_, current_delta, arr, linear_idx,
-                                               *after_val, ProcessId::Invalid());
+    if (owner_kernel_ != nullptr && (vcd.IsOpen() || owner_kernel_->hook_ != nullptr)) {
+      const auto wv_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
+      if (vcd.IsOpen()) {
+        vcd.RecordArrayChange(owner_kernel_->now_, arr, linear_idx, *after_val);
+      }
+      if (owner_kernel_->hook_ != nullptr) {
+        owner_kernel_->hook_->OnArrayValueChange(owner_kernel_->now_, current_delta, arr,
+                                                 linear_idx, *after_val, ProcessId::Invalid());
+      }
+      if (phase_profile_enabled_) [[unlikely]] {
+        phase_stats_.wave_dump_ns +=
+            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() - wv_t0)
+                                      .count());
+        ++phase_stats_.wave_dump_calls;
+      }
     }
     if (arr.Index() < array_fanout.size()) {
       for (ProcessId pid : array_fanout[arr.Index()]) {

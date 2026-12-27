@@ -560,21 +560,41 @@ Result<uint32_t> Lowerer::ResolveCallee(const lang::Expr& callee, std::optional<
       Error::Make(ErrorCode::kElaboration, "unsupported callee expression", callee.loc));
 }
 
-std::optional<SignalId> Lowerer::LookupScopeSignal(size_t sidx, const std::string& name) const {
+const lang::GenerateContext* Lowerer::ActiveGenCtxForScope(size_t sidx) const noexcept {
+  return (active_gen_ctx_ != nullptr && active_gen_scope_.has_value() && *active_gen_scope_ == sidx)
+             ? active_gen_ctx_
+             : nullptr;
+}
+
+ScopeBinding Lowerer::LookupScopeBinding(size_t sidx, const std::string& name) const {
   if (sidx >= scopes_.size()) {
-    return std::nullopt;
+    return {};
   }
   const ScopeContext& ctx = scopes_[sidx];
-  if (active_gen_ctx_ != nullptr && !active_gen_ctx_->prefix.empty()) {
-    std::string_view pfx = active_gen_ctx_->prefix;
+  auto probe = [&](const std::string& key) -> std::optional<ScopeBinding> {
+    if (const auto sit = ctx.signals.find(key); sit != ctx.signals.end()) {
+      const auto tit = ctx.signal_types.find(key);
+      return ScopeBinding{.signal = sit->second,
+                          .type = (tit != ctx.signal_types.end()) ? &tit->second : nullptr};
+    }
+    if (const auto ait = ctx.arrays.find(key); ait != ctx.arrays.end()) {
+      const auto tit = ctx.array_elem_types.find(key);
+      return ScopeBinding{.array = ait->second,
+                          .type = (tit != ctx.array_elem_types.end()) ? &tit->second : nullptr};
+    }
+    return std::nullopt;
+  };
+  const lang::GenerateContext* gen_ctx = ActiveGenCtxForScope(sidx);
+  if (gen_ctx != nullptr && !gen_ctx->prefix.empty()) {
+    std::string_view pfx = gen_ctx->prefix;
     while (!pfx.empty()) {
       std::string qualified;
-      qualified.reserve(pfx.size() + 1 + name.size());
+      qualified.reserve(pfx.size() + 1u + name.size());
       qualified.append(pfx);
       qualified.push_back('.');
       qualified.append(name);
-      if (const auto sit = ctx.signals.find(qualified); sit != ctx.signals.end()) {
-        return sit->second;
+      if (auto hit = probe(qualified); hit.has_value()) {
+        return *hit;
       }
       const size_t dot = pfx.rfind('.');
       if (dot == std::string_view::npos) {
@@ -583,44 +603,44 @@ std::optional<SignalId> Lowerer::LookupScopeSignal(size_t sidx, const std::strin
       pfx = pfx.substr(0, dot);
     }
   }
-  if (const auto sit = ctx.signals.find(name); sit != ctx.signals.end()) {
-    return sit->second;
-  }
-  return std::nullopt;
+  return probe(name).value_or(ScopeBinding{});
+}
+
+std::optional<SignalId> Lowerer::LookupScopeSignal(size_t sidx, const std::string& name) const {
+  return LookupScopeBinding(sidx, name).signal;
 }
 
 std::optional<ArrayId> Lowerer::LookupScopeArray(size_t sidx, const std::string& name) const {
+  return LookupScopeBinding(sidx, name).array;
+}
+
+const lang::ResolvedType* Lowerer::LookupScopeSignalType(size_t sidx,
+                                                         const std::string& name) const {
   if (sidx >= scopes_.size()) {
-    return std::nullopt;
+    return nullptr;
   }
-  const ScopeContext& ctx = scopes_[sidx];
-  if (active_gen_ctx_ != nullptr && !active_gen_ctx_->prefix.empty()) {
-    std::string_view pfx = active_gen_ctx_->prefix;
-    while (!pfx.empty()) {
-      std::string qualified;
-      qualified.reserve(pfx.size() + 1 + name.size());
-      qualified.append(pfx);
-      qualified.push_back('.');
-      qualified.append(name);
-      if (const auto ait = ctx.arrays.find(qualified); ait != ctx.arrays.end()) {
-        return ait->second;
-      }
-      const size_t dot = pfx.rfind('.');
-      if (dot == std::string_view::npos) {
-        break;
-      }
-      pfx = pfx.substr(0, dot);
+  const ScopeBinding b = LookupScopeBinding(sidx, name);
+  if (b.signal.has_value()) {
+    return b.type;
+  }
+  if (!b.array.has_value()) {
+    if (const auto tit = scopes_[sidx].signal_types.find(name);
+        tit != scopes_[sidx].signal_types.end()) {
+      return &tit->second;
     }
   }
-  if (const auto ait = ctx.arrays.find(name); ait != ctx.arrays.end()) {
-    return ait->second;
-  }
-  return std::nullopt;
+  return nullptr;
+}
+
+const lang::ResolvedType* Lowerer::LookupScopeArrayElemType(size_t sidx,
+                                                            const std::string& name) const {
+  const ScopeBinding b = LookupScopeBinding(sidx, name);
+  return b.array.has_value() ? b.type : nullptr;
 }
 
 const lang::ConstValue* Lowerer::LookupScopeParam(size_t sidx, const std::string& name) const {
-  if (active_gen_ctx_ != nullptr) {
-    if (const auto pit = active_gen_ctx_->params.find(name); pit != active_gen_ctx_->params.end()) {
+  if (const lang::GenerateContext* gen_ctx = ActiveGenCtxForScope(sidx); gen_ctx != nullptr) {
+    if (const auto pit = gen_ctx->params.find(name); pit != gen_ctx->params.end()) {
       return &pit->second;
     }
   }
@@ -696,14 +716,15 @@ void Lowerer::AllocateImplicitNets(size_t index, const lang::ElaboratedInstance&
   const auto& assigns = inst.Assigns();
   const auto& assign_gen_ctxs = inst.AssignGenCtxs();
   for (size_t i = 0; i < assigns.size(); ++i) {
-    const ScopedGenCtx guard(active_gen_ctx_,
-                             i < assign_gen_ctxs.size() ? assign_gen_ctxs[i].get() : nullptr);
+    const ScopedGenCtx guard(active_gen_ctx_, active_gen_scope_,
+                             i < assign_gen_ctxs.size() ? assign_gen_ctxs[i].get() : nullptr,
+                             index);
     collect(collect, assigns[i]->lhs.get());
   }
   for (const auto& child : inst.children) {
     if (child.inst_ast == nullptr)
       continue;
-    const ScopedGenCtx guard(active_gen_ctx_, child.gen_ctx.get());
+    const ScopedGenCtx guard(active_gen_ctx_, active_gen_scope_, child.gen_ctx.get(), index);
     for (const auto& conn : child.inst_ast->port_conns) {
       if (!conn.is_wildcard && !conn.is_unconnected)
         collect(collect, conn.expr.get());
@@ -712,16 +733,16 @@ void Lowerer::AllocateImplicitNets(size_t index, const lang::ElaboratedInstance&
   const auto& gates = inst.Gates();
   const auto& gate_gen_ctxs = inst.GateGenCtxs();
   for (size_t i = 0; i < gates.size(); ++i) {
-    const ScopedGenCtx guard(active_gen_ctx_,
-                             i < gate_gen_ctxs.size() ? gate_gen_ctxs[i].get() : nullptr);
+    const ScopedGenCtx guard(active_gen_ctx_, active_gen_scope_,
+                             i < gate_gen_ctxs.size() ? gate_gen_ctxs[i].get() : nullptr, index);
     for (const auto& term : gates[i]->terminals)
       collect(collect, term.get());
   }
   const auto& aliases = inst.Aliases();
   const auto& alias_gen_ctxs = inst.AliasGenCtxs();
   for (size_t i = 0; i < aliases.size(); ++i) {
-    const ScopedGenCtx guard(active_gen_ctx_,
-                             i < alias_gen_ctxs.size() ? alias_gen_ctxs[i].get() : nullptr);
+    const ScopedGenCtx guard(active_gen_ctx_, active_gen_scope_,
+                             i < alias_gen_ctxs.size() ? alias_gen_ctxs[i].get() : nullptr, index);
     for (const auto& net : aliases[i]->nets)
       collect(collect, net.get());
   }

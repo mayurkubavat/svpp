@@ -197,9 +197,8 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
       }
     }
     if (sidx.has_value()) {
-      if (const auto sit = scopes_[*sidx].signal_types.find(id->name);
-          sit != scopes_[*sidx].signal_types.end()) {
-        return &sit->second;
+      if (const auto* st = LookupScopeSignalType(*sidx, id->name); st != nullptr) {
+        return st;
       }
       if (scopes_[*sidx].elab != nullptr) {
         if (const auto* pt = scopes_[*sidx].elab->FindParamType(id->name); pt != nullptr) {
@@ -261,18 +260,18 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
         }
       }
       if (sidx.has_value()) {
-        if (const auto sit = scopes_[*sidx].signals.find(aid->name);
-            sit != scopes_[*sidx].signals.end() && index_depth == 1u &&
-            design_.signals[sit->second.Index()].hvl_elem_kind != ir::HvlKind::kNone) {
-          return nullptr;
-        }
-        if (const auto ait = scopes_[*sidx].array_elem_types.find(aid->name);
-            ait != scopes_[*sidx].array_elem_types.end()) {
-          return &ait->second;
-        }
-        if (const auto sit = scopes_[*sidx].signal_types.find(aid->name);
-            sit != scopes_[*sidx].signal_types.end() && !sit->second.struct_fields.empty()) {
-          return &sit->second;
+        if (const ScopeBinding b = LookupScopeBinding(*sidx, aid->name); b.signal.has_value()) {
+          if (index_depth == 1u &&
+              design_.signals[b.signal->Index()].hvl_elem_kind != ir::HvlKind::kNone) {
+            return nullptr;
+          }
+          if (b.type != nullptr && !b.type->struct_fields.empty()) {
+            return b.type;
+          }
+        } else if (b.array.has_value()) {
+          if (b.type != nullptr) {
+            return b.type;
+          }
         }
         if (scopes_[*sidx].elab != nullptr) {
           if (const auto* pt = scopes_[*sidx].elab->FindParamType(aid->name);
@@ -595,6 +594,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLower2dPackedIndexLval(const lan
     } else {
       ComposeSliceOntoLval(root_lv, static_cast<uint32_t>(phys_bit), dim.elem_width, nullptr);
     }
+    root_lv.is_signed = dim.elem_signed;
     return Result<ir::IrLvalue>(std::move(root_lv));
   }
   auto idx_res = LowerExpr(*ix.index, sidx, fb, nullptr, current_pkg_ctx_);
@@ -603,6 +603,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLower2dPackedIndexLval(const lan
   }
   ir::IrExprPtr scaled = BuildPackedBitLsbExpr(std::move(*idx_res), dim, 0, loc);
   ComposeSliceOntoLval(root_lv, 0, dim.elem_width, std::move(scaled));
+  root_lv.is_signed = dim.elem_signed;
   return Result<ir::IrLvalue>(std::move(root_lv));
 }
 

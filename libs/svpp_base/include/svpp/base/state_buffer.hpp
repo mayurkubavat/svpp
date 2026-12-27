@@ -365,10 +365,15 @@ class StateBuffer {
     const uint32_t masked_x = lay.four_state ? (xz & mask) : 0u;
     const uint32_t idx = lay.word_offset;
     const uint32_t fm = force_mask_[idx];
-    const uint32_t old_eff_v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
-    const uint32_t old_eff_x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
+    const uint32_t prev_v = val_words_[idx];
+    const uint32_t prev_x = xz_words_[idx];
+    const uint32_t old_eff_v = (prev_v & ~fm) | (force_val_[idx] & fm);
+    const uint32_t old_eff_x = (prev_x & ~fm) | (force_xz_[idx] & fm);
     val_words_[idx] = masked_v;
     xz_words_[idx] = masked_x;
+    if (dirty_tracking_enabled_ && (prev_v != masked_v || prev_x != masked_x)) {
+      MarkSignalDirty(id);
+    }
     const uint32_t new_eff_v = (masked_v & ~fm) | (force_val_[idx] & fm);
     const uint32_t new_eff_x = (masked_x & ~fm) | (force_xz_[idx] & fm);
     return old_eff_v != new_eff_v || old_eff_x != new_eff_x;
@@ -386,7 +391,40 @@ class StateBuffer {
     const uint32_t prev_x = xz_words_[idx];
     val_words_[idx] = masked_v;
     xz_words_[idx] = 0u;
-    return prev_v != masked_v || prev_x != 0u;
+    const bool changed = (prev_v != masked_v || prev_x != 0u);
+    if (dirty_tracking_enabled_ && changed) {
+      MarkSignalDirty(id);
+    }
+    return changed;
+  }
+
+  /// @brief Enables or disables incremental dirty-signal and dirty-array tracking.
+  /// @param enable True to allocate dirty bitsets and record subsequent mutations; false to
+  ///        disable and clear tracking buffers.
+  void EnableDirtyTracking(bool enable);
+
+  /// @brief Clears all accumulated dirty signal and array element records while keeping tracking
+  ///        enabled if active.
+  void ResetDirtyTracking() const noexcept;
+
+  /// @brief Returns true if incremental dirty tracking is currently enabled on this buffer.
+  /// @return True when dirty tracking is active.
+  [[nodiscard]] bool HasDirtyTracking() const noexcept { return dirty_tracking_enabled_; }
+
+  /// @brief Marks packed signal @p id as modified since the last incremental sync.
+  /// @param id Modified signal identifier.
+  void MarkSignalDirty(SignalId id) noexcept;
+
+  /// @brief Marks unpacked array element `(id, flat_index)` as modified since the last sync.
+  /// @param id Modified unpacked array identifier.
+  /// @param flat_index Flattened element index within @p id.
+  void MarkArrayElemDirty(ArrayId id, uint32_t flat_index) noexcept;
+
+  /// @brief Returns the number of dirty packed signals recorded since the last sync (or total
+  ///        signal count if the dirty high-water threshold overflowed).
+  /// @return Count of dirty packed signals pending sync.
+  [[nodiscard]] size_t DirtySignalCount() const noexcept {
+    return dirty_sigs_overflow_ ? signals_.size() : dirty_sigs_.size();
   }
 
   /// @brief Copies only packed signal value and force planes from @p src, reusing existing
@@ -400,10 +438,32 @@ class StateBuffer {
   /// @param src Source `StateBuffer` whose signal and array planes are copied.
   void CopyAllPlanesFrom(const StateBuffer& src);
 
-  /// @brief Member-wise equality comparison across all planar arenas and layouts.
+  /// @brief Incrementally synchronizes only dirty packed signals from @p src when dirty tracking
+  ///        is active and layouts match, falling back to a full plane copy otherwise, then clears
+  ///        @p src's dirty signal tracking state.
+  /// @param src Source `StateBuffer` whose modified packed signal planes are synchronized.
+  /// @return Number of packed signals synchronized (full signal count on fallback).
+  size_t SyncSignalPlanesFrom(const StateBuffer& src);
+
+  /// @brief Incrementally synchronizes dirty packed signals and (optionally) dirty unpacked array
+  ///        elements from @p src, falling back to full plane copies on layout mismatch, disabled
+  ///        tracking, or dirty high-water overflow, then clears @p src's dirty tracking state.
+  /// @param src Source `StateBuffer` whose modified planes are synchronized.
+  /// @param include_arrays True to synchronize unpacked array planes in addition to signal planes.
+  /// @return Number of packed signals synchronized (full signal count on fallback).
+  size_t SyncAllPlanesFrom(const StateBuffer& src, bool include_arrays);
+
+  /// @brief Member-wise equality comparison across all logical planar arenas and layouts
+  ///        (ignoring transient dirty-tracking bookkeeping).
   /// @param rhs Other `StateBuffer` to compare against.
   /// @return True iff both buffers have identical layouts and planar state.
-  bool operator==(const StateBuffer& rhs) const noexcept = default;
+  bool operator==(const StateBuffer& rhs) const noexcept {
+    return signals_ == rhs.signals_ && val_words_ == rhs.val_words_ && xz_words_ == rhs.xz_words_ &&
+           force_mask_ == rhs.force_mask_ && force_val_ == rhs.force_val_ &&
+           force_xz_ == rhs.force_xz_ && active_force_words_ == rhs.active_force_words_ &&
+           arrays_ == rhs.arrays_ && array_val_words_ == rhs.array_val_words_ &&
+           array_xz_words_ == rhs.array_xz_words_;
+  }
 
  private:
   std::vector<SignalLayout> signals_;
@@ -417,6 +477,13 @@ class StateBuffer {
   std::vector<ArrayLayout> arrays_;
   std::vector<uint32_t> array_val_words_;
   std::vector<uint32_t> array_xz_words_;
+
+  bool dirty_tracking_enabled_ = false;
+  mutable bool dirty_sigs_overflow_ = false;
+  mutable bool dirty_arrays_overflow_ = false;
+  mutable std::vector<uint64_t> dirty_sig_bits_;
+  mutable std::vector<uint32_t> dirty_sigs_;
+  mutable std::vector<std::pair<uint32_t, uint32_t>> dirty_array_elems_;
 };
 
 }  // namespace svpp

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -49,6 +50,8 @@ struct SampleClockScanCtx {
   std::unordered_map<const ir::SysFuncIrExpr*, size_t>& gated_by_node;
   std::unordered_set<uint32_t> history_sig_set;
   std::unordered_set<uint32_t> history_arr_set;
+  std::unordered_set<uint32_t> in_progress_hist_subs;
+  std::map<std::pair<uint32_t, uint64_t>, size_t> hist_sub_max_off;
   std::unordered_set<std::string_view> vtable_method_names;
   std::unordered_set<std::string_view> array_reading_vtable_methods;
   std::vector<bool> sub_reads_array;
@@ -107,5 +110,6 @@ void ScanOptLvalsSampleClocks(const std::vector<std::optional<ir::IrLvalue>>& lv
                               SampleClockScanCtx& ctx, SampleClockScanState st);
 void ScanRandomizePayloadSampleClocks(const ir::RandomizeIrExpr& node, SampleClockScanCtx& ctx,
                                       SampleClockScanState st);
+void ScanSubprogramHistoryBody(uint32_t sub_id, SampleClockScanCtx& ctx, SampleClockScanState st);
 
 }  // namespace svpp::sim::detail

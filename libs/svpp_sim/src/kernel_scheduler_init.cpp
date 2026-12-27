@@ -135,11 +135,14 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   impl_->active_work_dir = options_.work_dir;
   impl_->InitClockingRuntime(design_);
   impl_->static_fanout.resize(design_.signals.size());
+  impl_->static_edge_fanout_.resize(design_.signals.size());
   impl_->array_fanout.resize(design_.arrays.size());
   impl_->continuous_writers.resize(design_.signals.size());
   impl_->dynamic_waiters.resize(design_.signals.size());
+  impl_->event_cov_by_signal_.resize(design_.signals.size());
   impl_->procs.resize(design_.processes.size());
   impl_->sva_monitors.resize(design_.assertions.size());
+  impl_->pending_sva_tick_queued_.assign(design_.assertions.size(), 0u);
   impl_->sva_by_clock.resize(design_.signals.size());
   for (uint32_t i = 0; i < design_.assertions.size(); ++i) {
     const auto reg_sva_clk = [&](SignalId c) {
@@ -157,6 +160,9 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   }
 
   impl_->InitProgramAndSvaRuntime(design_);
+  if (impl_->needs_preponed_signals || impl_->needs_preponed_arrays) {
+    state_.EnableDirtyTracking(true);
+  }
   impl_->InitXPropRuntime(design_);
   impl_->InitGlsTiming(design_);
   impl_->InitGateSwitch(design_);
@@ -201,11 +207,29 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
       impl_->EnqueueActive(proc.id);
     } else if (proc.kind == ir::SimProcessKind::kAlways ||
                proc.kind == ir::SimProcessKind::kAlwaysFf) {
+      if (proc.body != nullptr) {
+        if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+            ew != nullptr && !ew->events.empty() && ew->dynamic_events.empty() &&
+            !ew->sequence_monitor.has_value()) {
+          pr.uses_static_edge_fanout = true;
+          pr.static_event_wait_stmt = proc.body.get();
+          for (const ir::Sensitivity& ev : ew->events) {
+            if (ev.signal.IsValid() && ev.signal.Index() < impl_->static_edge_fanout_.size()) {
+              impl_->static_edge_fanout_[ev.signal.Index()].push_back(Impl::StaticEdgeWaiter{
+                  .proc = proc.id,
+                  .edge = ev.edge,
+                  .iff_expr = ev.iff_expr.get(),
+              });
+            }
+          }
+        }
+      }
       pr.frames.push_back(
           Impl::ExecFrame{.kind = Impl::ExecFrame::Kind::kAlwaysLoop, .stmt = proc.body.get()});
       impl_->EnqueueActive(proc.id);
     }
   }
+  impl_->InitGcRoots(design_, options_);
   impl_->SeedTopLevelProcessRngs();
 }
 
@@ -400,7 +424,7 @@ RuntimeHistoryStats Kernel::HistoryStats() const noexcept {
   st.needs_sampled_history = impl_->needs_sampled_history_;
   if (impl_->sva_initial_snapshot != nullptr) {
     st.sva_initial_snapshot_allocated = true;
-    st.sva_initial_snapshot_signals = impl_->sva_initial_snapshot->signals.size();
+    st.sva_initial_snapshot_signals = impl_->sva_initial_snapshot->signal_vals.size();
     st.sva_initial_snapshot_arrays = impl_->sva_initial_snapshot->arrays.size();
     st.sva_initial_snapshot_full_fallback = (impl_->sva_initial_snapshot->fallback_full != nullptr);
   }
@@ -410,13 +434,19 @@ RuntimeHistoryStats Kernel::HistoryStats() const noexcept {
     st.sva_history_total_snapshots += ring.size();
     for (const auto& snap : ring) {
       if (snap != nullptr) {
-        st.sva_history_max_signals = std::max(st.sva_history_max_signals, snap->signals.size());
+        st.sva_history_max_signals = std::max(st.sva_history_max_signals, snap->signal_vals.size());
         st.sva_history_max_arrays = std::max(st.sva_history_max_arrays, snap->arrays.size());
         if (snap->fallback_full != nullptr) {
           st.sva_history_any_full_fallback = true;
         }
       }
     }
+  }
+  for (const auto& wlist : impl_->dynamic_waiters) {
+    st.dynamic_waiter_entries += wlist.size();
+  }
+  for (const auto& slist : impl_->static_edge_fanout_) {
+    st.static_edge_waiter_entries += slist.size();
   }
   return st;
 }
@@ -456,11 +486,15 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
     impl_->preponed_captured = false;
   }
   impl_->pre_timestep_ran_at_now = false;
+  impl_->preponed_synced_once_ = false;
+  state_.EnableDirtyTracking(impl_->needs_preponed_signals || impl_->needs_preponed_arrays);
   impl_->pending_sample_clock_ticks.clear();
   impl_->clock_sva_history.clear();
   for (auto& site : impl_->gated_past_sites) {
     site.values.clear();
   }
+  impl_->RebuildEventCovBySignal(design_);
+  impl_->RebuildGcHvlProcs(design_);
   impl_->ResetClockingRuntimeOnRestore();
   impl_->RecordClockingHistory(now_, state_);
   if (solver_ != nullptr && snap.solver_snapshot != nullptr) {
@@ -634,10 +668,11 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
           lpr.frames[1].kind == ExecFrame::Kind::kStmt && lpr.frames[1].stmt == ew->body.get()) {
         SVPP_RETURN_IF_ERROR(RunSplittableCombBlock(design, state, lpid, now));
         BlockProcess(lpid, ProcWaitKind::kEvent);
-        for (const ir::Sensitivity& ev : ew->events) {
-          if (ev.signal.IsValid() && ev.signal.Index() < dynamic_waiters.size()) {
-            dynamic_waiters[ev.signal.Index()].push_back(
-                DynamicWaiter{.proc = lpid, .edge = ev.edge, .iff_expr = ev.iff_expr.get()});
+        if (lpr.uses_static_edge_fanout) {
+          lpr.waiting_on_static_event = true;
+        } else {
+          for (const ir::Sensitivity& ev : ew->events) {
+            RegisterDynamicWaiter(lpid, ev.signal, ev.edge, ev.iff_expr.get());
           }
         }
         continue;

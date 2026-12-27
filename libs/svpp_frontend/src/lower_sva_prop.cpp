@@ -549,7 +549,7 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
     }
     const lang::GenerateContext* gctx =
         cai < concurrent_assert_gen_ctxs.size() ? concurrent_assert_gen_ctxs[cai].get() : nullptr;
-    const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
+    const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, gctx, sidx);
     ir::SimConcurrentAssert ir_a;
     ir_a.id = static_cast<uint32_t>(design_.assertions.size());
     ir_a.scope = ctx.scope_id;

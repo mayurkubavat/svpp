@@ -1,0 +1,346 @@
+// =============================================================================
+// kernel_phase_profile.cpp — Live Scheduler Phase Profiler, Event-Cov Index &
+//                            Checkpoint Restore Index Synchronization
+// =============================================================================
+
+/// @file kernel_phase_profile.cpp
+/// @brief Implements live scheduler phase wall-time profiling (`InitPhaseProfiler`,
+///        `MaybeEmitPhaseHeartbeat`, `ProfileReport::FormatSummary`), O(1)
+///        signal-indexed event covergroup registration (`RegisterEventCovTrigger`,
+///        `RebuildEventCovBySignal`), and post-restore runtime index rebuild
+///        (`SyncRuntimeIndicesAfterRestore`).
+
+#include <fmt/format.h>
+#include <yyjson.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <string_view>
+
+#include "kernel_internal.hpp"
+
+namespace svpp::sim {
+
+namespace {
+
+[[nodiscard]] std::optional<double> ParsePositiveDouble(std::string_view sv) noexcept {
+  if (sv.empty()) {
+    return std::nullopt;
+  }
+  const std::string buf(sv);
+  char* end = nullptr;
+  const double v = std::strtod(buf.c_str(), &end);
+  if (end == buf.c_str() || *end != '\0' || !(v > 0.0)) {
+    return std::nullopt;
+  }
+  return v;
+}
+
+}  // namespace
+
+void Kernel::Impl::InitPhaseProfiler(const RunOptions& opts) {
+  phase_profile_enabled_ = opts.profile.phase_profile;
+  phase_heartbeat_sec_ =
+      (opts.profile.phase_heartbeat_sec > 0.0) ? opts.profile.phase_heartbeat_sec : 0.0;
+  phase_stats_ = PhaseProfileStats{};
+  trace_vacuous_asserts_ = MatchTestPlusarg(opts.plusargs, "svpp_trace_vacuous_asserts");
+
+  for (const std::string& arg : opts.plusargs) {
+    if (arg == "svpp_phase_profile") {
+      phase_profile_enabled_ = true;
+    } else if (arg.starts_with("svpp_phase_profile=")) {
+      phase_profile_enabled_ = true;
+      if (const auto sec = ParsePositiveDouble(std::string_view(arg).substr(19u));
+          sec.has_value()) {
+        phase_heartbeat_sec_ = *sec;
+      }
+    }
+  }
+
+  if (const char* env = std::getenv("SVPP_PHASE_PROFILE"); env != nullptr && *env != '\0') {
+    const std::string_view sv(env);
+    if (sv != "0" && sv != "false" && sv != "FALSE" && sv != "off" && sv != "OFF") {
+      phase_profile_enabled_ = true;
+      if (sv != "1" && sv != "true" && sv != "TRUE" && sv != "on" && sv != "ON") {
+        if (const auto sec = ParsePositiveDouble(sv); sec.has_value()) {
+          phase_heartbeat_sec_ = *sec;
+        }
+      }
+    }
+  }
+
+  phase_stats_.enabled = phase_profile_enabled_;
+  if (phase_profile_enabled_) {
+    phase_last_heartbeat_ = std::chrono::steady_clock::now();
+  }
+}
+
+void Kernel::Impl::MaybeEmitPhaseHeartbeat(uint64_t sim_now) {
+  if (!phase_profile_enabled_ || !(phase_heartbeat_sec_ > 0.0)) {
+    return;
+  }
+  if ((phase_stats_.total_timesteps & 255u) != 0u) {
+    return;
+  }
+  const auto cur = std::chrono::steady_clock::now();
+  const double elapsed_sec = std::chrono::duration<double>(cur - phase_last_heartbeat_).count();
+  if (elapsed_sec < phase_heartbeat_sec_) {
+    return;
+  }
+  phase_last_heartbeat_ = cur;
+  const double to_ms = 1e-6;
+  const std::string line = fmt::format(
+      "[svpp phase] t={} steps={} preponed={:.2f}ms(dirty={}) active={:.2f}ms nba={:.2f}ms "
+      "fanout={:.2f}ms sva={:.2f}ms gc={:.2f}ms(runs={}) cov={:.2f}ms wave={:.2f}ms\n",
+      sim_now, phase_stats_.total_timesteps,
+      static_cast<double>(phase_stats_.preponed_sync_ns) * to_ms,
+      phase_stats_.total_dirty_signals_synced,
+      static_cast<double>(phase_stats_.active_eval_ns) * to_ms,
+      static_cast<double>(phase_stats_.nba_commit_ns) * to_ms,
+      static_cast<double>(phase_stats_.signal_fanout_ns) * to_ms,
+      static_cast<double>(phase_stats_.sva_eval_ns) * to_ms,
+      static_cast<double>(phase_stats_.hvl_gc_ns) * to_ms, phase_stats_.total_gc_runs,
+      static_cast<double>(phase_stats_.event_cov_ns) * to_ms,
+      static_cast<double>(phase_stats_.wave_dump_ns) * to_ms);
+  std::fwrite(line.data(), 1u, line.size(), stderr);
+  std::fflush(stderr);
+}
+
+void Kernel::Impl::RegisterDynamicWaiter(ProcessId pid, SignalId sig, ir::IrEdge edge,
+                                         const ir::IrExpr* iff_expr) {
+  if (!pid.IsValid() || pid.Index() >= procs.size() || !sig.IsValid() ||
+      sig.Index() >= dynamic_waiters.size()) {
+    return;
+  }
+  ProcRuntime& pr = procs[pid.Index()];
+  if (std::ranges::find(pr.waiting_signals, sig) == pr.waiting_signals.end()) {
+    pr.waiting_signals.push_back(sig);
+  }
+  auto& wlist = dynamic_waiters[sig.Index()];
+  // Amortized O(1) compaction: purge stale `wait_gen` entries before vector growth so
+  // multi-signal dynamic waits (`@(posedge clk or negedge rst_n)`) never leak on idle signals.
+  if (wlist.size() >= 8u && wlist.size() == wlist.capacity()) {
+    std::erase_if(wlist, [&](const DynamicWaiter& dw) {
+      return !dw.proc.IsValid() || dw.proc.Index() >= procs.size() ||
+             procs[dw.proc.Index()].wait_gen != dw.wait_gen ||
+             (!procs[dw.proc.Index()].IsBlockedOn(ProcWaitKind::kEvent) &&
+              !procs[dw.proc.Index()].IsBlockedOn(ProcWaitKind::kCycleDelay));
+    });
+  }
+  wlist.push_back(DynamicWaiter{
+      .proc = pid,
+      .wait_gen = pr.wait_gen,
+      .edge = edge,
+      .iff_expr = iff_expr,
+  });
+}
+
+void Kernel::Impl::ClearProcessDynamicWaitsAfterWake(ProcessId pid) {
+  if (!pid.IsValid() || pid.Index() >= procs.size()) {
+    return;
+  }
+  ProcRuntime& pr = procs[pid.Index()];
+  if (pr.waiting_signals.size() > 1u) {
+    for (SignalId sig : pr.waiting_signals) {
+      if (sig.IsValid() && sig.Index() < dynamic_waiters.size()) {
+        auto& wlist = dynamic_waiters[sig.Index()];
+        if (!wlist.empty() && wlist.size() <= 16u) {
+          std::erase_if(wlist, [pid](const DynamicWaiter& dw) { return dw.proc == pid; });
+        }
+      }
+    }
+  }
+  pr.waiting_signals.clear();
+}
+
+void Kernel::Impl::RegisterEventCovTrigger(const ir::SimDesign& design, uint32_t cg_handle,
+                                           uint32_t cg_id) {
+  const EventCovTrigger trig{.cg_handle = cg_handle, .cg_id = cg_id};
+  event_cov_triggers.push_back(trig);
+  if (cg_id >= design.covergroups.size()) {
+    return;
+  }
+  if (event_cov_by_signal_.size() < design.signals.size()) {
+    event_cov_by_signal_.resize(design.signals.size());
+  }
+  const ir::SimCovergroup& scg = design.covergroups[cg_id];
+  for (const ir::Sensitivity& sens : scg.event_sensitivity) {
+    if (!sens.signal.IsValid() || sens.signal.Index() >= event_cov_by_signal_.size()) {
+      continue;
+    }
+    auto& bucket = event_cov_by_signal_[sens.signal.Index()];
+    const bool dup = std::ranges::any_of(
+        bucket, [&](const EventCovTrigger& e) { return e.cg_handle == cg_handle; });
+    if (!dup) {
+      bucket.push_back(trig);
+    }
+  }
+}
+
+void Kernel::Impl::RebuildEventCovBySignal(const ir::SimDesign& design) {
+  event_cov_triggers.clear();
+  event_cov_by_signal_.assign(design.signals.size(), {});
+  const auto& cgs = hvl_heap.Covergroups();
+  for (uint32_t h = 1u; h < cgs.size(); ++h) {
+    const uint32_t cg_id = cgs[h].covergroup_id;
+    if (cg_id < design.covergroups.size() && !design.covergroups[cg_id].event_sensitivity.empty()) {
+      RegisterEventCovTrigger(design, h, cg_id);
+    }
+  }
+}
+
+void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, StateBuffer& state) {
+  // 2.1: Re-enable dirty tracking and invalidate incremental Preponed sync baseline.
+  state.EnableDirtyTracking(needs_preponed_signals || needs_preponed_arrays);
+  preponed_synced_once_ = false;
+
+  // 2.2: Reset O(1) SVA pending tick bitmap.
+  pending_sva_tick_queued_.assign(design.assertions.size(), 0u);
+  for (uint32_t aid : pending_sva_ticks) {
+    if (aid < pending_sva_tick_queued_.size()) {
+      pending_sva_tick_queued_[aid] = 1u;
+    }
+  }
+
+  // 2.7b: Invalidate cached stats indices so next tick resolves cleanly.
+  for (SvaMonitorState& mon : sva_monitors) {
+    mon.stats_idx = std::numeric_limits<size_t>::max();
+  }
+
+  // 2.4: Rebuild event covergroup signal index from restored HVL covergroups.
+  RebuildEventCovBySignal(design);
+
+  // 2.5 / 2.6: Rebuild per-process wait tracking, static edge fanout flags, and wait_gen match.
+  for (size_t i = 0; i < procs.size(); ++i) {
+    ProcRuntime& pr = procs[i];
+    pr.waiting_signals.clear();
+    pr.waiting_delay_time = UINT64_MAX;
+    pr.waiting_sva_mon = UINT32_MAX;
+    pr.await_target = ProcessId::Invalid();
+    pr.uses_static_edge_fanout = false;
+    pr.static_event_wait_stmt = nullptr;
+    pr.waiting_on_static_event = false;
+    if (i < design.processes.size()) {
+      const ir::SimProcess& proc = design.processes[i];
+      if ((proc.kind == ir::SimProcessKind::kAlways ||
+           proc.kind == ir::SimProcessKind::kAlwaysFf) &&
+          proc.body != nullptr) {
+        if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+            ew != nullptr && !ew->events.empty() && ew->dynamic_events.empty() &&
+            !ew->sequence_monitor.has_value()) {
+          pr.uses_static_edge_fanout = true;
+          pr.static_event_wait_stmt = proc.body.get();
+          const bool at_top_wait = pr.IsBlockedOn(ProcWaitKind::kEvent) &&
+                                   ((ew->body != nullptr && pr.frames.size() == 2u &&
+                                     pr.frames[0].kind == ExecFrame::Kind::kAlwaysLoop &&
+                                     pr.frames[1].kind == ExecFrame::Kind::kStmt &&
+                                     pr.frames[1].stmt == ew->body.get()) ||
+                                    (ew->body == nullptr && pr.frames.size() == 1u &&
+                                     pr.frames[0].kind == ExecFrame::Kind::kAlwaysLoop));
+          if (at_top_wait) {
+            pr.waiting_on_static_event = true;
+          }
+        }
+      }
+    }
+  }
+
+  for (size_t si = 0; si < dynamic_waiters.size(); ++si) {
+    auto& wlist = dynamic_waiters[si];
+    std::erase_if(wlist, [&](const DynamicWaiter& dw) {
+      return !dw.proc.IsValid() || dw.proc.Index() >= procs.size() ||
+             procs[dw.proc.Index()].waiting_on_static_event;
+    });
+    for (DynamicWaiter& dw : wlist) {
+      ProcRuntime& pr = procs[dw.proc.Index()];
+      dw.wait_gen = pr.wait_gen;
+      const SignalId sid(static_cast<uint32_t>(si));
+      if (std::ranges::find(pr.waiting_signals, sid) == pr.waiting_signals.end()) {
+        pr.waiting_signals.push_back(sid);
+      }
+    }
+  }
+
+  for (const auto& [ts, slot] : time_wheel) {
+    for (ProcessId pid : slot.wake_procs) {
+      if (pid.IsValid() && pid.Index() < procs.size()) {
+        procs[pid.Index()].waiting_delay_time = ts;
+      }
+    }
+  }
+
+  for (size_t ti = 0; ti < procs.size(); ++ti) {
+    const ProcessId target(static_cast<uint32_t>(ti));
+    for (ProcessId waiter : procs[ti].await_waiters) {
+      if (waiter.IsValid() && waiter.Index() < procs.size()) {
+        procs[waiter.Index()].await_target = target;
+      }
+    }
+  }
+
+  // 2.3: Rebuild HVL-capable process list and adaptive GC threshold.
+  RebuildGcHvlProcs(design);
+}
+
+namespace detail {
+
+void AppendPhaseStatsToJson(yyjson_mut_doc* doc, yyjson_mut_val* root,
+                            const PhaseProfileStats& ps) {
+  if (!ps.enabled) {
+    return;
+  }
+  yyjson_mut_val* obj = yyjson_mut_obj(doc);
+  yyjson_mut_obj_add_bool(doc, obj, "enabled", ps.enabled);
+  yyjson_mut_obj_add_uint(doc, obj, "preponed_sync_ns", ps.preponed_sync_ns);
+  yyjson_mut_obj_add_uint(doc, obj, "preponed_sync_calls", ps.preponed_sync_calls);
+  yyjson_mut_obj_add_uint(doc, obj, "active_eval_ns", ps.active_eval_ns);
+  yyjson_mut_obj_add_uint(doc, obj, "active_eval_calls", ps.active_eval_calls);
+  yyjson_mut_obj_add_uint(doc, obj, "nba_commit_ns", ps.nba_commit_ns);
+  yyjson_mut_obj_add_uint(doc, obj, "nba_commit_calls", ps.nba_commit_calls);
+  yyjson_mut_obj_add_uint(doc, obj, "signal_fanout_ns", ps.signal_fanout_ns);
+  yyjson_mut_obj_add_uint(doc, obj, "signal_fanout_calls", ps.signal_fanout_calls);
+  yyjson_mut_obj_add_uint(doc, obj, "sva_eval_ns", ps.sva_eval_ns);
+  yyjson_mut_obj_add_uint(doc, obj, "sva_eval_calls", ps.sva_eval_calls);
+  yyjson_mut_obj_add_uint(doc, obj, "hvl_gc_ns", ps.hvl_gc_ns);
+  yyjson_mut_obj_add_uint(doc, obj, "hvl_gc_calls", ps.hvl_gc_calls);
+  yyjson_mut_obj_add_uint(doc, obj, "event_cov_ns", ps.event_cov_ns);
+  yyjson_mut_obj_add_uint(doc, obj, "event_cov_calls", ps.event_cov_calls);
+  yyjson_mut_obj_add_uint(doc, obj, "wave_dump_ns", ps.wave_dump_ns);
+  yyjson_mut_obj_add_uint(doc, obj, "wave_dump_calls", ps.wave_dump_calls);
+  yyjson_mut_obj_add_uint(doc, obj, "total_timesteps", ps.total_timesteps);
+  yyjson_mut_obj_add_uint(doc, obj, "total_dirty_signals_synced", ps.total_dirty_signals_synced);
+  yyjson_mut_obj_add_uint(doc, obj, "total_gc_runs", ps.total_gc_runs);
+  yyjson_mut_obj_add_val(doc, root, "phase_stats", obj);
+}
+
+void AppendPhaseStatsText(std::string& out, const PhaseProfileStats& ps) {
+  if (!ps.enabled) {
+    return;
+  }
+  out += fmt::format(
+      "Phase Profile (timesteps={}, dirty_signals_synced={}, gc_runs={}):\n"
+      "  preponed_sync: calls={} total_ns={}\n"
+      "  active_eval:   calls={} total_ns={}\n"
+      "  nba_commit:    calls={} total_ns={}\n"
+      "  signal_fanout: calls={} total_ns={}\n"
+      "  sva_eval:      calls={} total_ns={}\n"
+      "  hvl_gc:        calls={} total_ns={}\n"
+      "  event_cov:     calls={} total_ns={}\n"
+      "  wave_dump:     calls={} total_ns={}\n",
+      ps.total_timesteps, ps.total_dirty_signals_synced, ps.total_gc_runs, ps.preponed_sync_calls,
+      ps.preponed_sync_ns, ps.active_eval_calls, ps.active_eval_ns, ps.nba_commit_calls,
+      ps.nba_commit_ns, ps.signal_fanout_calls, ps.signal_fanout_ns, ps.sva_eval_calls,
+      ps.sva_eval_ns, ps.hvl_gc_calls, ps.hvl_gc_ns, ps.event_cov_calls, ps.event_cov_ns,
+      ps.wave_dump_calls, ps.wave_dump_ns);
+}
+
+}  // namespace detail
+
+std::string ProfileReport::FormatSummary() const {
+  return ToText();
+}
+
+}  // namespace svpp::sim

@@ -268,7 +268,9 @@ std::optional<Result<Logic4>> Lowerer::EvalPureConstFuncCall(const lang::CallExp
   const std::optional<size_t> fn_opt_sidx = fn_is_inst_local ? opt_sidx : std::nullopt;
   const ScopedClassCtx fn_cls_guard(current_class_, fn_cls);
   const ScopedPkgCtx fn_pkg_guard(current_pkg_ctx_, fn_pkg);
-  const ScopedGenCtx fn_gen_guard(active_gen_ctx_, fn_is_inst_local ? active_gen_ctx_ : nullptr);
+  const ScopedGenCtx fn_gen_guard(active_gen_ctx_, active_gen_scope_,
+                                  fn_is_inst_local ? active_gen_ctx_ : nullptr,
+                                  fn_is_inst_local ? active_gen_scope_ : std::nullopt);
   LocalFrameBuilder fn_fb;
   fn_fb.local_imports.assign(fn_decl->local_imports.begin(), fn_decl->local_imports.end());
   const ScopedValue fn_imp_guard(active_local_imports_,

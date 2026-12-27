@@ -126,9 +126,8 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
         }
       }
       if (sidx.has_value()) {
-        if (const auto it = scopes_[*sidx].signals.find(id->name);
-            it != scopes_[*sidx].signals.end()) {
-          const ir::SimSignal& s = design_.signals[it->second.Index()];
+        if (const auto sid = LookupScopeSignal(*sidx, id->name); sid.has_value()) {
+          const ir::SimSignal& s = design_.signals[sid->Index()];
           if (const auto* c = resolve_elem(s.hvl_kind, s.class_id); c != nullptr) {
             return c;
           }
@@ -230,9 +229,8 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
       }
     }
     if (unqualified && sidx.has_value()) {
-      if (const auto it = scopes_[*sidx].signals.find(id->name);
-          it != scopes_[*sidx].signals.end()) {
-        if (const auto* c = cls_of_sig(it->second); c != nullptr) {
+      if (const auto sid = LookupScopeSignal(*sidx, id->name); sid.has_value()) {
+        if (const auto* c = cls_of_sig(*sid); c != nullptr) {
           return c;
         }
       }

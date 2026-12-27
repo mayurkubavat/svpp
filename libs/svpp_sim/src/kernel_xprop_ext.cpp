@@ -682,7 +682,7 @@ bool Kernel::Impl::TryExecXPropCase(const ir::SimDesign& design, StateBuffer& st
   }
 
   ++xprop_merges;
-  if (saved_ov == nullptr && owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
+  if (saved_ov == nullptr && WantsBranchDecisions()) {
     owner_kernel_->hook_->OnBranchDecision(BranchDecision{
         .time = now,
         .delta = current_delta,

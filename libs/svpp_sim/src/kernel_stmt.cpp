@@ -298,8 +298,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
         --top.remaining;
         if (top.cycle_clk.IsValid() && top.cycle_clk.Index() < dynamic_waiters.size()) {
           BlockProcess(pid, ProcWaitKind::kCycleDelay);
-          dynamic_waiters[top.cycle_clk.Index()].push_back(
-              DynamicWaiter{.proc = pid, .edge = top.cycle_edge});
+          RegisterDynamicWaiter(pid, top.cycle_clk, top.cycle_edge);
           break;
         }
         pr.frames.pop_back();

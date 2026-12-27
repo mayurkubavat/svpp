@@ -289,10 +289,9 @@ Status Lowerer::LowerAllCovergroupBodies() {
             cp_signed = cdef.fields[fit->second].is_signed;
           }
         } else if (sidx.has_value()) {
-          if (const auto sit = scopes_[*sidx].signals.find(id->name);
-              sit != scopes_[*sidx].signals.end()) {
-            cp_w = design_.signals[sit->second.Index()].width;
-            cp_signed = design_.signals[sit->second.Index()].is_signed;
+          if (const auto sid = LookupScopeSignal(*sidx, id->name); sid.has_value()) {
+            cp_w = design_.signals[sid->Index()].width;
+            cp_signed = design_.signals[sid->Index()].is_signed;
           }
         }
       } else if (const auto* fc = std::get_if<ir::FuncCallIrExpr>(&cp_expr->node);

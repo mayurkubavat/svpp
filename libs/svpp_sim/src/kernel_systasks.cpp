@@ -332,11 +332,11 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
       if (spec == 'm') {
         if (!current_subprogram_full_path_.empty()) {
           out += current_subprogram_full_path_;
-        } else if (current_proc_.IsValid() && current_proc_.Index() < design.processes.size() &&
-                   design.processes[current_proc_.Index()].scope.Index() < design.scopes.size()) {
-          out += design.scopes[design.processes[current_proc_.Index()].scope.Index()].full_path;
-        } else if (!design.scopes.empty()) {
-          out += design.scopes[0].full_path;
+        } else {
+          const ScopeId sid = ActiveScopeId(design);
+          if (sid.IsValid() && sid.Index() < design.scopes.size()) {
+            out += design.scopes[sid.Index()].full_path;
+          }
         }
         continue;
       }

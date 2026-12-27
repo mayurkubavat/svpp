@@ -421,11 +421,21 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
   }
   w.U32(static_cast<uint32_t>(impl_->dynamic_waiters.size()));
   for (const auto& wlist : impl_->dynamic_waiters) {
-    w.U32(static_cast<uint32_t>(wlist.size()));
+    std::vector<const Impl::DynamicWaiter*> live_waiters;
+    live_waiters.reserve(wlist.size());
     for (const Impl::DynamicWaiter& dw : wlist) {
-      w.U32(dw.proc.raw);
-      w.U8(static_cast<uint8_t>(dw.edge));
-      w.U32(stbl.EncodeExpr(dw.iff_expr));
+      if (dw.proc.IsValid() && dw.proc.Index() < impl_->procs.size() &&
+          impl_->procs[dw.proc.Index()].wait_gen == dw.wait_gen &&
+          (impl_->procs[dw.proc.Index()].IsBlockedOn(Impl::ProcWaitKind::kEvent) ||
+           impl_->procs[dw.proc.Index()].IsBlockedOn(Impl::ProcWaitKind::kCycleDelay))) {
+        live_waiters.push_back(&dw);
+      }
+    }
+    w.U32(static_cast<uint32_t>(live_waiters.size()));
+    for (const Impl::DynamicWaiter* dw : live_waiters) {
+      w.U32(dw->proc.raw);
+      w.U8(static_cast<uint8_t>(dw->edge));
+      w.U32(stbl.EncodeExpr(dw->iff_expr));
     }
   }
   w.U32(static_cast<uint32_t>(impl_->time_wheel.size()));

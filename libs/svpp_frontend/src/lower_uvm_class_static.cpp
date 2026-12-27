@@ -421,9 +421,8 @@ std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocArrayExpr(
       }
     }
     if (sidx.has_value()) {
-      if (const auto it = scopes_[*sidx].signals.find(id->name);
-          it != scopes_[*sidx].signals.end()) {
-        return from_sig(design_.signals[it->second.Index()]);
+      if (const auto sid = LookupScopeSignal(*sidx, id->name); sid.has_value()) {
+        return from_sig(design_.signals[sid->Index()]);
       }
     }
     if (!pkg_ctx.empty()) {

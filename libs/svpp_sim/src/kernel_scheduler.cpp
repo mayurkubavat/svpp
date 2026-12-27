@@ -214,7 +214,16 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
                   options.max_deltas_per_time, now)));
         }
 
+        const auto act_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
         SVPP_RETURN_IF_ERROR(RunActiveRegionWave(design, state, now, options));
+        if (phase_profile_enabled_) [[unlikely]] {
+          phase_stats_.active_eval_ns +=
+              static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - act_t0)
+                                        .count());
+          ++phase_stats_.active_eval_calls;
+        }
         if (pending_stop.has_value()) {
           break;
         }
@@ -265,6 +274,8 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       // 3. NBA REGION (non-blocking `<=` updates & `->>` non-blocking event triggers)
       if (!nba_signal_queue.empty() || !nba_array_queue.empty() || !nba_event_triggers.empty()) {
         current_region = SimRegion::kNba;
+        const auto nba_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
         std::vector<NbaSignalWrite> sig_writes = std::move(nba_signal_queue);
         std::vector<NbaArrayWrite> arr_writes = std::move(nba_array_queue);
         std::vector<uint32_t> ev_triggers = std::move(nba_event_triggers);
@@ -289,6 +300,13 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         for (uint32_t eh : ev_triggers) {
           TriggerEventHandle(eh, now);
         }
+        if (phase_profile_enabled_) [[unlikely]] {
+          phase_stats_.nba_commit_ns +=
+              static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - nba_t0)
+                                        .count());
+          ++phase_stats_.nba_commit_calls;
+        }
         if (pending_stop.has_value()) {
           break;
         }
@@ -302,10 +320,21 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         FlushObservedDeferredAsserts(design, state, now);
       }
       if (!pending_sva_ticks.empty()) {
+        const auto sva_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
         EvaluatePendingSvaTicks(design, state, now);
+        if (phase_profile_enabled_) [[unlikely]] {
+          phase_stats_.sva_eval_ns +=
+              static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - sva_t0)
+                                        .count());
+          ++phase_stats_.sva_eval_calls;
+        }
         (void)PollCondWaiters(design, state, now);
       }
       if (!pending_cov_samples.empty()) {
+        const auto cov_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                                   : std::chrono::steady_clock::time_point{};
         std::vector<uint32_t> cov_handles = std::move(pending_cov_samples);
         pending_cov_samples.clear();
         const std::vector<ir::IrExprPtr> empty_args;
@@ -315,6 +344,13 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
           if (ShouldHaltExecution()) {
             break;
           }
+        }
+        if (phase_profile_enabled_) [[unlikely]] {
+          phase_stats_.event_cov_ns +=
+              static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - cov_t0)
+                                        .count());
+          ++phase_stats_.event_cov_calls;
         }
       }
       if (!active_queue.empty() || !inactive_queue.empty() || !nba_signal_queue.empty() ||
@@ -434,7 +470,16 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
       RecordClockingHistory(now, state);
       if (!ShouldHaltExecution() && owner_kernel_->hook_ != nullptr) {
+        const auto wv_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
         owner_kernel_->hook_->OnPostponed(now, state);
+        if (phase_profile_enabled_) [[unlikely]] {
+          phase_stats_.wave_dump_ns +=
+              static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                        std::chrono::steady_clock::now() - wv_t0)
+                                        .count());
+          ++phase_stats_.wave_dump_calls;
+        }
       }
       // 4b. END-OF-SIM-TIME REGION (IEEE 1800-2023 §38.4 / VPI `cbAtEndOfSimTime`)
       while (!end_of_sim_time_callbacks.empty() && !ShouldHaltExecution()) {
@@ -452,6 +497,10 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       MaybeRunAutoGc();
       time_slot_settled = true;
       settled_this_iter = true;
+      if (phase_profile_enabled_) [[unlikely]] {
+        ++phase_stats_.total_timesteps;
+        MaybeEmitPhaseHeartbeat(now);
+      }
     }
 
     if (pending_implicit_finish) {

@@ -356,8 +356,7 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
               ctx.needs_preponed_arrays = true;
             }
             if (st.hist) {
-              ctx.needs_full_history_signals = true;
-              ctx.needs_full_history_arrays = ctx.needs_full_history_arrays || reads_arr;
+              ScanSubprogramHistoryBody(node.subprogram_id, ctx, st);
             }
           }
           for (const ir::IrExprPtr& a : node.args) {

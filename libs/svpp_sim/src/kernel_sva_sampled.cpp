@@ -173,13 +173,53 @@ void Kernel::Impl::RecordAssertionEvent(AssertionEvent ev) {
   assertion_events.push_back(std::move(ev));
 }
 
+namespace {
+
+struct ScopedSvaExecScope {
+  ScopeId& scope_slot;
+  std::string_view& sub_path_slot;
+  std::optional<uint32_t>& sub_id_slot;
+  ScopeId prev_scope;
+  std::string_view prev_sub_path;
+  std::optional<uint32_t> prev_sub_id;
+
+  ScopedSvaExecScope(ScopeId& ss, std::string_view& sps, std::optional<uint32_t>& sis,
+                     ScopeId next_scope, std::string_view next_sub_path) noexcept
+      : scope_slot(ss),
+        sub_path_slot(sps),
+        sub_id_slot(sis),
+        prev_scope(ss),
+        prev_sub_path(sps),
+        prev_sub_id(sis) {
+    if (next_scope.IsValid()) {
+      scope_slot = next_scope;
+    }
+    sub_path_slot = next_sub_path;
+    sub_id_slot = std::nullopt;
+  }
+
+  ~ScopedSvaExecScope() noexcept {
+    scope_slot = prev_scope;
+    sub_path_slot = prev_sub_path;
+    sub_id_slot = prev_sub_id;
+  }
+
+  ScopedSvaExecScope(const ScopedSvaExecScope&) = delete;
+  ScopedSvaExecScope& operator=(const ScopedSvaExecScope&) = delete;
+};
+
+}  // namespace
+
 void Kernel::Impl::ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& state,
                                      const ir::IrStmt* stmt, uint64_t now,
                                      const std::vector<Logic4>* locals_override,
-                                     const std::string* sampled_display) {
+                                     const std::string* sampled_display, ScopeId scope,
+                                     std::string_view sub_path) {
   if (stmt == nullptr || fatal_count != 0) {
     return;
   }
+  const ScopedSvaExecScope scope_guard(current_scope_override_, current_subprogram_full_path_,
+                                       current_subprogram_id_, scope, sub_path);
   std::vector<Logic4> locs =
       (locals_override != nullptr) ? *locals_override : std::vector<Logic4>{};
   const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &locs);
@@ -188,10 +228,12 @@ void Kernel::Impl::ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& s
 
 void Kernel::Impl::ExecSvaMatchCallStmt(const ir::SimDesign& design, StateBuffer& state,
                                         const ir::IrStmt* stmt, const std::vector<Logic4>& locals,
-                                        uint64_t now) {
+                                        uint64_t now, ScopeId scope) {
   if (stmt == nullptr || fatal_count != 0) {
     return;
   }
+  const ScopedSvaExecScope scope_guard(current_scope_override_, current_subprogram_full_path_,
+                                       current_subprogram_id_, scope, {});
   std::vector<Logic4> mut_locs = locals;
   const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &mut_locs);
   ExecSvaMatchCallStmtMut(design, state, stmt, mut_locs, now);
@@ -205,7 +247,7 @@ void Kernel::Impl::FlushPendingSvaMatchCalls(const ir::SimDesign& design, StateB
   std::vector<QueuedSvaMatchCall> calls = std::move(pending_sva_match_calls);
   pending_sva_match_calls.clear();
   for (const QueuedSvaMatchCall& c : calls) {
-    ExecSvaMatchCallStmt(design, state, c.stmt, c.locals, now);
+    ExecSvaMatchCallStmt(design, state, c.stmt, c.locals, now, c.scope);
   }
 }
 
@@ -235,11 +277,9 @@ std::shared_ptr<const detail::SvaSampledSnapshot> Kernel::Impl::CaptureSvaSample
     full->CopySignalPlanesFrom(src);
     snap->fallback_full = std::move(full);
   } else {
-    snap->signals.reserve(sva_history_signals_.size());
+    snap->signal_vals.reserve(sva_history_signals_.size());
     for (SignalId sid : sva_history_signals_) {
-      if (const auto v = src.ReadEffective(sid); v.has_value()) {
-        snap->signals.emplace(sid.raw, *v);
-      }
+      snap->signal_vals.push_back(src.ReadEffective(sid).value_or(Logic4::AllX(1)));
     }
   }
   for (ArrayId aid : sva_history_arrays_) {
@@ -385,7 +425,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& de
     }
     const StateBuffer& eval_st = (snap->fallback_full != nullptr) ? *snap->fallback_full : *cur_st;
     const SvaSampledSnapshot* ov =
-        (!snap->signals.empty() || !snap->arrays.empty()) ? snap.get() : nullptr;
+        (!snap->signal_vals.empty() || !snap->arrays.empty()) ? snap.get() : nullptr;
     const SvaReadOverlayGuard guard(sva_read_overlay_, ov, sva_history_shift_, next_shift);
     return EvalExpr(design, eval_st, target_expr, locals, now, rec_depth + 1);
   };

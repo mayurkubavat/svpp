@@ -262,8 +262,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
           return std::unexpected(Error::Make(
               ErrorCode::kElaboration, "$readmem target must be an unpacked array", expr.loc));
         }
-        const auto ait = scopes_[*sidx].arrays.find(aid_expr->name);
-        if (ait == scopes_[*sidx].arrays.end()) {
+        const auto aid = LookupScopeArray(*sidx, aid_expr->name);
+        if (!aid.has_value()) {
           return std::unexpected(Error::Make(
               ErrorCode::kElaboration,
               fmt::format("unknown unpacked array '{}' in {}", aid_expr->name, cid->name),
@@ -272,7 +272,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         ir::ReadMemIrStmt rm;
         rm.is_hex = (cid->name == "$readmemh");
         rm.filename_expr = std::move(fname);
-        rm.array = ait->second;
+        rm.array = *aid;
         if (call->args.size() >= 3 && call->args[2] != nullptr) {
           SVPP_ASSIGN_OR_RETURN(rm.start_expr,
                                 LowerExpr(*call->args[2], sidx, fb, nullptr, pkg_ctx));
@@ -530,14 +530,13 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
           };
           auto res_scope = [&](size_t ts, const std::string& nm) {
             const ScopeContext& sc = scopes_[ts];
-            std::string key = nm;
-            if (!sc.signal_types.contains(key))
-              if (const auto sig = LookupScopeSignal(ts, nm))
-                key = design_.signals[sig->Index()].name;
-            if (sc.signal_types.contains(key)) {
+            const ScopeBinding b = LookupScopeBinding(ts, nm);
+            if (b.signal.has_value()) {
               resolved = true;
-              if ((struct_rt = FindStructType(sc.signal_types, key)) == nullptr)
+              if (b.type == nullptr || b.type->struct_fields.empty())
                 return;
+              struct_rt = b.type;
+              const std::string& key = design_.signals[b.signal->Index()].name;
               auto scan = [&](const auto& list) {
                 for (const lang::ElaboratedSignal& es : list)
                   if (es.name == key) {
@@ -548,7 +547,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
               if (sc.elab) {
                 scan(sc.elab->Signals());
                 scan(sc.elab->Ports());
-                if (sc.elab->decl) {
+                if (key == nm && sc.elab->decl) {
                   for (const lang::ModuleItem& it : sc.elab->decl->items)
                     if (const auto* vd = std::get_if<lang::VarDecl>(&it.node); vd && vd->name == nm)
                       total_udims = std::max(total_udims,
@@ -559,16 +558,17 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
                           std::max(total_udims, d_udims(pd.type, pd.unpacked_dims, *struct_rt, ts));
                 }
               }
-              if (total_udims == 0u)
-                if (const auto sig = LookupScopeSignal(ts, nm)) {
-                  const auto& sg = design_.signals[sig->Index()];
-                  total_udims = FallbackHvlDims(sg.hvl_kind, sg.hvl_elem_kind);
-                }
-            } else if (const auto* art = FindStructType(sc.array_elem_types, nm)) {
+              if (total_udims == 0u) {
+                const auto& sg = design_.signals[b.signal->Index()];
+                total_udims = FallbackHvlDims(sg.hvl_kind, sg.hvl_elem_kind);
+              }
+            } else if (b.array.has_value()) {
               resolved = true;
-              struct_rt = art;
-              if (const auto aid = LookupScopeArray(ts, nm))
-                total_udims = design_.arrays[aid->Index()].dims.size() + art->unpacked_dims.size();
+              if (b.type != nullptr && !b.type->struct_fields.empty()) {
+                struct_rt = b.type;
+                total_udims =
+                    design_.arrays[b.array->Index()].dims.size() + b.type->unpacked_dims.size();
+              }
             }
           };
           if (const auto* rid = root_e ? std::get_if<lang::IdentExpr>(&root_e->node) : nullptr;

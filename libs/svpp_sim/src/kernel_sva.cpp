@@ -175,6 +175,7 @@ void Kernel::Impl::ApplySvaMatchItems(const ir::SimDesign& design, const StateBu
       pending_sva_match_calls.push_back(QueuedSvaMatchCall{
           .stmt = ma.call_stmt.get(),
           .locals = locs,
+          .scope = a.scope,
       });
       continue;
     }

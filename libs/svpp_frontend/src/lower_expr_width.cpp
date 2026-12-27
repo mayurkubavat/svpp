@@ -37,7 +37,10 @@ size_t AggregateUnpackedRank(const lang::AggregateConstValue* agg) noexcept {
 OuterPackedDim OuterPackedDimFromDims(uint32_t width, uint32_t packed_elem_width, int32_t msb,
                                       int32_t lsb,
                                       const std::vector<std::pair<int32_t, int32_t>>& packed_dims,
+                                      uint64_t packed_elem_signed_mask = 0u,
                                       size_t packed_peeled = 0u) {
+  const bool elem_signed =
+      (packed_peeled < 64u) && (((packed_elem_signed_mask >> packed_peeled) & 1ULL) != 0u);
   if (!packed_dims.empty()) {
     if (packed_peeled >= packed_dims.size()) {
       return OuterPackedDim{};
@@ -51,23 +54,32 @@ OuterPackedDim OuterPackedDimFromDims(uint32_t width, uint32_t packed_elem_width
       const uint64_t span = diff + 1u;
       if (i == packed_peeled) {
         const uint32_t ew = static_cast<uint32_t>(std::max<uint64_t>(1u, rem_w / span));
-        return OuterPackedDim{.elem_width = ew, .dim_lsb = lo, .dim_descending = (hi >= lo)};
+        return OuterPackedDim{.elem_width = ew,
+                              .dim_lsb = lo,
+                              .dim_descending = (hi >= lo),
+                              .elem_signed = elem_signed};
       }
       rem_w = std::max<uint64_t>(1u, rem_w / span);
     }
   }
   if (packed_peeled == 0u) {
     if (packed_elem_width > 0u) {
-      return OuterPackedDim{.elem_width = packed_elem_width, .dim_lsb = 0, .dim_descending = true};
+      return OuterPackedDim{.elem_width = packed_elem_width,
+                            .dim_lsb = 0,
+                            .dim_descending = true,
+                            .elem_signed = elem_signed};
     }
-    return OuterPackedDim{.elem_width = 1u, .dim_lsb = lsb, .dim_descending = (msb >= lsb)};
+    return OuterPackedDim{.elem_width = 1u,
+                          .dim_lsb = lsb,
+                          .dim_descending = (msb >= lsb),
+                          .elem_signed = elem_signed};
   }
   return OuterPackedDim{};
 }
 
 OuterPackedDim OuterPackedDimFromType(const lang::ResolvedType& rt, size_t packed_peeled = 0u) {
   return OuterPackedDimFromDims(rt.width, rt.packed_elem_width, rt.msb, rt.lsb, rt.packed_dims,
-                                packed_peeled);
+                                rt.packed_elem_signed_mask, packed_peeled);
 }
 
 OuterPackedDim OuterPackedDimFromField(const lang::ResolvedStructField& sf,
@@ -78,11 +90,12 @@ OuterPackedDim OuterPackedDimFromField(const lang::ResolvedStructField& sf,
     }
     const int32_t msb = static_cast<int32_t>(std::max<uint32_t>(1u, sf.packed_elem_width) - 1u);
     return OuterPackedDimFromDims(sf.packed_elem_width, 0u, msb, 0, sf.packed_dims,
+                                  sf.packed_elem_signed_mask,
                                   packed_peeled - sf.unpacked_dims.size());
   }
   const int32_t msb = static_cast<int32_t>(std::max<uint32_t>(1u, sf.width) - 1u);
   return OuterPackedDimFromDims(sf.width, sf.packed_elem_width, msb, 0, sf.packed_dims,
-                                packed_peeled);
+                                sf.packed_elem_signed_mask, packed_peeled);
 }
 
 const lang::ResolvedStructField* WalkStructMemberFields(
@@ -110,28 +123,6 @@ const lang::ResolvedStructField* WalkStructMemberFields(
 OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optional<size_t> sidx,
                                               const LocalFrameBuilder* fb,
                                               const std::string& pkg_ctx) const {
-  auto lookup_scope_sig_type = [&](size_t sc_idx,
-                                   const std::string& name) -> const lang::ResolvedType* {
-    const auto& stypes = scopes_[sc_idx].signal_types;
-    if (active_gen_ctx_ != nullptr && !active_gen_ctx_->prefix.empty()) {
-      std::string pref = active_gen_ctx_->prefix;
-      while (!pref.empty()) {
-        if (const auto sit = stypes.find(pref + "." + name); sit != stypes.end()) {
-          return &sit->second;
-        }
-        const size_t dot = pref.rfind('.');
-        if (dot == std::string::npos) {
-          break;
-        }
-        pref.resize(dot);
-      }
-    }
-    if (const auto sit = stypes.find(name); sit != stypes.end()) {
-      return &sit->second;
-    }
-    return nullptr;
-  };
-
   auto lookup_pkg_dim = [&](const std::string& pname,
                             const std::string& name) -> std::optional<OuterPackedDim> {
     if (pname == "$unit") {
@@ -210,12 +201,28 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
         }
       }
       if (bid->package_scope.empty() && bid->scope_chain.empty() && current_class_.IsValid()) {
-        for (ClassId w = current_class_; w.IsValid() && w.Index() < class_field_types_.size();
-             w = (w.Index() < design_.classes.size()) ? design_.classes[w.Index()].base_class
-                                                      : ClassId::Invalid()) {
-          if (const auto cit = class_field_types_[w.Index()].find(bid->name);
-              cit != class_field_types_[w.Index()].end()) {
-            return OuterPackedDimFromType(cit->second);
+        for (ClassId w = current_class_; w.IsValid() && w.Index() < design_.classes.size();
+             w = design_.classes[w.Index()].base_class) {
+          if (w.Index() < class_field_types_.size()) {
+            if (const auto cit = class_field_types_[w.Index()].find(bid->name);
+                cit != class_field_types_[w.Index()].end()) {
+              return OuterPackedDimFromType(cit->second);
+            }
+          }
+          if (w.Index() < class_ast_by_id_.size() && class_ast_by_id_[w.Index()] != nullptr) {
+            for (const lang::ImportDecl& imp : class_ast_by_id_[w.Index()]->imports) {
+              if (imp.symbol_name == "*" || imp.symbol_name == bid->name) {
+                if (const auto pd = lookup_pkg_dim(imp.package_name, bid->name); pd.has_value()) {
+                  return *pd;
+                }
+              }
+            }
+          }
+          if (w.Index() < class_pkg_by_id_.size() && !class_pkg_by_id_[w.Index()].empty()) {
+            if (const auto pd = lookup_pkg_dim(class_pkg_by_id_[w.Index()], bid->name);
+                pd.has_value()) {
+              return *pd;
+            }
           }
         }
       }
@@ -225,15 +232,15 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
           if (meta.fixed_array_size > 0u || IsDynHvlKind(meta.hvl_kind)) {
             return OuterPackedDim{};
           }
-          if (const auto* st = lookup_scope_sig_type(*sidx, bid->name); st != nullptr) {
+          if (const auto* st = LookupScopeSignalType(*sidx, bid->name); st != nullptr) {
             return OuterPackedDimFromType(*st);
           }
           return OuterPackedDim{
               .elem_width = 1u, .dim_lsb = meta.lsb, .dim_descending = (meta.msb >= meta.lsb)};
         }
-        if (active_gen_ctx_ != nullptr) {
-          if (const auto gpit = active_gen_ctx_->param_types.find(bid->name);
-              gpit != active_gen_ctx_->param_types.end()) {
+        if (const lang::GenerateContext* gctx = ActiveGenCtxForScope(*sidx); gctx != nullptr) {
+          if (const auto gpit = gctx->param_types.find(bid->name);
+              gpit != gctx->param_types.end()) {
             return OuterPackedDimFromType(gpit->second);
           }
         }
@@ -330,7 +337,7 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
           if (meta.fixed_array_size > 0u || IsDynHvlKind(meta.hvl_kind)) {
             return OuterPackedDim{};
           }
-          if (const auto sit = scopes_[*ts].signal_types.find(mem->member);
+          if (const auto sit = scopes_[*ts].signal_types.find(meta.name);
               sit != scopes_[*ts].signal_types.end()) {
             return OuterPackedDimFromType(sit->second);
           }
@@ -473,33 +480,25 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
         }
       }
       if (sidx.has_value() && *sidx < scopes_.size()) {
-        if (const auto aid = LookupScopeArray(*sidx, rid->name); aid.has_value()) {
-          const size_t urank = design_.arrays[aid->Index()].dims.size();
-          if (const auto etit = scopes_[*sidx].array_elem_types.find(rid->name);
-              etit != scopes_[*sidx].array_elem_types.end()) {
-            return apply_indexed(etit->second, urank);
-          }
-          return OuterPackedDim{};
-        }
-        if (const auto sig = LookupScopeSignal(*sidx, rid->name); sig.has_value()) {
-          const ir::SimSignal& s = design_.signals[sig->Index()];
+        if (const ScopeBinding b = LookupScopeBinding(*sidx, rid->name); b.array.has_value()) {
+          const size_t urank = design_.arrays[b.array->Index()].dims.size();
+          return (b.type != nullptr) ? apply_indexed(*b.type, urank) : OuterPackedDim{};
+        } else if (b.signal.has_value()) {
+          const ir::SimSignal& s = design_.signals[b.signal->Index()];
           size_t urank = (s.fixed_array_size > 0u || IsDynHvlKind(s.hvl_kind)) ? 1u : 0u;
           if (IsDynHvlKind(s.hvl_elem_kind)) {
             ++urank;
           }
-          if (const auto* st = lookup_scope_sig_type(*sidx, rid->name); st != nullptr) {
-            return apply_indexed(*st, urank);
-          }
-          return OuterPackedDim{};
+          return (b.type != nullptr) ? apply_indexed(*b.type, urank) : OuterPackedDim{};
         }
-        if (active_gen_ctx_ != nullptr) {
-          if (const auto gpit = active_gen_ctx_->param_types.find(rid->name);
-              gpit != active_gen_ctx_->param_types.end()) {
+        if (const lang::GenerateContext* gctx = ActiveGenCtxForScope(*sidx); gctx != nullptr) {
+          if (const auto gpit = gctx->param_types.find(rid->name);
+              gpit != gctx->param_types.end()) {
             size_t urank = 0u;
-            if (const auto ag = active_gen_ctx_->aggregate_params.find(rid->name);
-                ag != active_gen_ctx_->aggregate_params.end() && ag->second != nullptr) {
+            if (const auto ag = gctx->aggregate_params.find(rid->name);
+                ag != gctx->aggregate_params.end() && ag->second != nullptr) {
               urank = AggregateUnpackedRank(ag->second.get());
-            } else if (active_gen_ctx_->array_params.contains(rid->name)) {
+            } else if (gctx->array_params.contains(rid->name)) {
               urank = 1u;
             }
             return apply_indexed(gpit->second, urank);
@@ -568,7 +567,7 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
         .node = ir::SliceIrExpr{.base = std::move(b_e),
                                 .lsb_expr = BuildPackedBitLsbExpr(std::move(i_e), dim, 0, loc),
                                 .width = dim.elem_width,
-                                .result_signed = false,
+                                .result_signed = dim.elem_signed,
                                 .base_lsb = dim.dim_lsb,
                                 .base_descending = dim.dim_descending,
                                 .raw_zero_based = true,
@@ -580,7 +579,7 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
       .node = ir::SliceIrExpr{.base = std::move(b_e),
                               .lsb_expr = std::move(i_e),
                               .width = 1,
-                              .result_signed = false,
+                              .result_signed = dim.elem_signed,
                               .base_lsb = dim.dim_lsb,
                               .base_descending = dim.dim_descending,
                               .raw_zero_based = false,

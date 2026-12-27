@@ -20,6 +20,11 @@
 
 namespace svpp::sim {
 
+namespace detail {
+void AppendPhaseStatsToJson(yyjson_mut_doc* doc, yyjson_mut_val* root, const PhaseProfileStats& ps);
+void AppendPhaseStatsText(std::string& out, const PhaseProfileStats& ps);
+}  // namespace detail
+
 namespace {
 
 std::string_view ProcessKindName(ir::SimProcessKind kind) noexcept {
@@ -96,6 +101,7 @@ void Kernel::Impl::InitProfiler(const ir::SimDesign& design, const RunOptions& o
   proc_profile.assign(design.processes.size(), ProcProfileCounter{});
   constraint_profile.clear();
   class_alloc_counts.assign(design.classes.size(), 0u);
+  InitPhaseProfiler(opts);
 }
 
 void Kernel::Impl::RecordProcessProfile(ProcessId pid, uint64_t elapsed_ns) noexcept {
@@ -152,10 +158,12 @@ void Kernel::Impl::FlushProfilerOutputIfConfigured() const {
 
 ProfileReport Kernel::CaptureProfileReport() const {
   ProfileReport rep;
-  rep.enabled = impl_->profiler_enabled;
+  rep.enabled = impl_->profiler_enabled || impl_->phase_profile_enabled_;
   rep.sim_end_time = now_;
   rep.total_deltas = impl_->delta_count;
   rep.gc_stats = impl_->hvl_heap.GcStats();
+  rep.phase_stats = impl_->phase_stats_;
+  rep.phase_stats.enabled = impl_->phase_profile_enabled_;
 
   std::unordered_map<std::string, size_t> mod_idx;
   for (size_t i = 0; i < design_.processes.size(); ++i) {
@@ -370,6 +378,7 @@ std::string ProfileReport::ToJson() const {
   }
   yyjson_mut_obj_add_val(doc, heap_obj, "classes", cls_arr);
   yyjson_mut_obj_add_val(doc, root, "heap", heap_obj);
+  detail::AppendPhaseStatsToJson(doc, root, phase_stats);
 
   size_t len = 0;
   char* raw = yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, &len);
@@ -401,6 +410,7 @@ std::string ProfileReport::ToText() const {
     out += fmt::format("  {}: live={} alloc={} bytes={}\n", ch.class_name, ch.live_objects,
                        ch.total_allocated, ch.live_bytes);
   }
+  detail::AppendPhaseStatsText(out, phase_stats);
   return out;
 }
 
@@ -431,8 +441,26 @@ HungProcessReport Kernel::InspectHungProcesses() const {
   // Build reverse maps for wait reasons: dynamic signal waiters, delays, events, semaphores,
   // mailboxes, cond waiters, and wait_order waiters.
   std::unordered_map<uint32_t, std::string> wait_desc;
+  for (size_t si = 0; si < impl_->static_edge_fanout_.size() && si < design_.signals.size(); ++si) {
+    for (const auto& w : impl_->static_edge_fanout_[si]) {
+      if (w.proc.IsValid() && w.proc.Index() < impl_->procs.size() &&
+          impl_->procs[w.proc.Index()].waiting_on_static_event) {
+        const std::string item =
+            fmt::format("@({}{})", EdgeName(w.edge), design_.signals[si].full_path);
+        auto& s = wait_desc[w.proc.raw];
+        if (!s.empty()) {
+          s += ", ";
+        }
+        s += item;
+      }
+    }
+  }
   for (size_t si = 0; si < impl_->dynamic_waiters.size() && si < design_.signals.size(); ++si) {
     for (const auto& w : impl_->dynamic_waiters[si]) {
+      if (!w.proc.IsValid() || w.proc.Index() >= impl_->procs.size() ||
+          w.wait_gen != impl_->procs[w.proc.Index()].wait_gen) {
+        continue;
+      }
       const std::string item =
           fmt::format("@({}{})", EdgeName(w.edge), design_.signals[si].full_path);
       auto& s = wait_desc[w.proc.raw];

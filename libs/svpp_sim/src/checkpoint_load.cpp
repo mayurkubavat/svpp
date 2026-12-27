@@ -660,7 +660,7 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   impl_->final_deferred_asserts.clear();
   impl_->file_strobe_queue.clear();
   impl_->active_monitor = Impl::ActiveMonitor{};
-  impl_->pending_sva_ticks.clear();
+  impl_->ClearPendingSvaTicks();
   impl_->fired_sva_clocks.clear();
   impl_->pending_sva_match_calls.clear();
   impl_->pending_sample_clock_ticks.clear();
@@ -705,6 +705,7 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   if (impl_->needs_sampled_history_ && impl_->sva_initial_snapshot == nullptr) {
     impl_->sva_initial_snapshot = impl_->CaptureSvaSampledSnapshot(design_, state_);
   }
+  impl_->SyncRuntimeIndicesAfterRestore(design_, state_);
   impl_->RecordClockingHistory(now_, state_);
   impl_->stdout_buf.clear();
   impl_->runtime_error.reset();

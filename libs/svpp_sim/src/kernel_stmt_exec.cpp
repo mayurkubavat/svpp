@@ -177,7 +177,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             return;
           }
           const bool taken = c.logic.IsTrue();
-          if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
+          if (WantsBranchDecisions()) {
             owner_kernel_->hook_->OnBranchDecision(BranchDecision{
                 .time = now,
                 .delta = current_delta,
@@ -222,7 +222,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             owner_kernel_->code_cov_->RecordBranchHit(cur_stmt,
                                                       static_cast<uint32_t>(cs.matched_item_idx));
           }
-          if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
+          if (WantsBranchDecisions()) {
             const char* ckind = "case";
             if (node.kind == ir::IrCaseKind::kCasex) {
               ckind = "casex";
@@ -291,6 +291,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             const uint64_t wake_t = (ticks > std::numeric_limits<uint64_t>::max() - now)
                                         ? std::numeric_limits<uint64_t>::max()
                                         : (now + ticks);
+            procs[pid.Index()].waiting_delay_time = wake_t;
             time_wheel[wake_t].wake_procs.push_back(pid);
           }
           suspended = true;
@@ -302,7 +303,21 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
           BlockProcess(pid, ProcWaitKind::kEvent);
           procs[pid.Index()].pending_ambiguous_edge = false;
           procs[pid.Index()].pending_definite_edge = false;
+          if (procs[pid.Index()].uses_static_edge_fanout &&
+              cur_stmt == procs[pid.Index()].static_event_wait_stmt) {
+            for (const ir::Sensitivity& ev : node.events) {
+              if (ev.edge == ir::IrEdge::kPosedge || ev.edge == ir::IrEdge::kNegedge ||
+                  ev.edge == ir::IrEdge::kEdge) {
+                procs[pid.Index()].last_clock_sig = ev.signal;
+                procs[pid.Index()].last_clock_edge = ev.edge;
+              }
+            }
+            procs[pid.Index()].waiting_on_static_event = true;
+            suspended = true;
+            return;
+          }
           if (node.sequence_monitor.has_value()) {
+            procs[pid.Index()].waiting_sva_mon = *node.sequence_monitor;
             sva_monitors[*node.sequence_monitor].event_waiters.push_back(pid);
           }
           for (const ir::Sensitivity& ev : node.events) {
@@ -311,8 +326,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               procs[pid.Index()].last_clock_sig = ev.signal;
               procs[pid.Index()].last_clock_edge = ev.edge;
             }
-            dynamic_waiters[ev.signal.Index()].push_back(
-                DynamicWaiter{.proc = pid, .edge = ev.edge, .iff_expr = ev.iff_expr.get()});
+            RegisterDynamicWaiter(pid, ev.signal, ev.edge, ev.iff_expr.get());
           }
           for (const ir::DynamicSensitivity& dev : node.dynamic_events) {
             if (dev.target_expr == nullptr) {
@@ -335,8 +349,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                   const ir::SimScope& sc = design.scopes[raw_h - 1u];
                   for (SignalId sid : sc.signals) {
                     if (design.signals[sid.Index()].name == ofr->field_name) {
-                      dynamic_waiters[sid.Index()].push_back(DynamicWaiter{
-                          .proc = pid, .edge = dev.edge, .iff_expr = dev.iff_expr.get()});
+                      RegisterDynamicWaiter(pid, sid, dev.edge, dev.iff_expr.get());
                       break;
                     }
                   }
@@ -434,6 +447,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               procs[pid.Index()].locals = std::move(callee_locals);
               procs[pid.Index()].shared_local_cells.clear();
               procs[pid.Index()].PushTaskCallFrame(std::move(tf));
+              RegisterGcHvlProc(pid);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::ReturnIrStmt>) {

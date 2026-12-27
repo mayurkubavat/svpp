@@ -207,7 +207,7 @@ bool Kernel::Impl::TryExecXPropIf(const ir::SimDesign& design, StateBuffer& stat
   }
 
   ++xprop_merges;
-  if (saved_ov == nullptr && owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
+  if (saved_ov == nullptr && WantsBranchDecisions()) {
     owner_kernel_->hook_->OnBranchDecision(BranchDecision{
         .time = now,
         .delta = current_delta,
@@ -275,7 +275,7 @@ bool Kernel::Impl::TryExecXPropLoop(const ir::SimDesign& design, StateBuffer& st
   }
 
   ++xprop_merges;
-  if (saved_ov == nullptr && owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
+  if (saved_ov == nullptr && WantsBranchDecisions()) {
     owner_kernel_->hook_->OnBranchDecision(BranchDecision{
         .time = now,
         .delta = current_delta,
@@ -327,7 +327,7 @@ bool Kernel::Impl::TryExecXPropAmbiguousEdge(const ir::SimDesign& design, StateB
   }
 
   ++xprop_merges;
-  if (saved_ov == nullptr && owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
+  if (saved_ov == nullptr && WantsBranchDecisions()) {
     owner_kernel_->hook_->OnBranchDecision(BranchDecision{
         .time = now,
         .delta = current_delta,

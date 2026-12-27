@@ -151,7 +151,7 @@ void Kernel::Impl::McEvalCtx::ApplyMatchItems(const std::vector<ir::SvaLocalAssi
   for (const ir::SvaLocalAssignIr& ma : items) {
     if (ma.call_stmt != nullptr) {
       impl.pending_sva_match_calls.push_back(
-          QueuedSvaMatchCall{.stmt = ma.call_stmt.get(), .locals = locs});
+          QueuedSvaMatchCall{.stmt = ma.call_stmt.get(), .locals = locs, .scope = a.scope});
       continue;
     }
     if (ma.local_slot >= locs.size() || ma.rhs == nullptr) {

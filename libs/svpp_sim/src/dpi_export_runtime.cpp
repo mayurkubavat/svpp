@@ -624,6 +624,7 @@ void PushExportTaskFrame(ImplT& impl, const ir::SimDesign& design, ProcessId pid
   impl.procs[pid.Index()].locals = std::move(callee_locals);
   impl.procs[pid.Index()].shared_local_cells.clear();
   impl.procs[pid.Index()].PushTaskCallFrame(std::move(tf));
+  impl.RegisterGcHvlProc(pid);
 }
 
 }  // namespace

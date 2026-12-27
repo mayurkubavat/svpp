@@ -347,7 +347,7 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
     if (!mon.multiclk_attempts.empty()) {
       mon.multiclk_attempts.clear();
       ++assertions_disabled;
-      ++EnsureAssertionStats(a.label, kstr, true).disabled_count;
+      ++MonitorAssertionStats(aid, a).disabled_count;
       record_event(AssertionOutcome::kDisabled, "disabled via disable iff");
     }
     active_sva_history_ = prev_hist;
@@ -365,7 +365,7 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
         .start_time = now,
         .root = MakeMcPropState(a.root_prop.get(), lead_clk, std::move(init_locs)),
     }));
-    ++EnsureAssertionStats(a.label, kstr, true).attempts;
+    ++MonitorAssertionStats(aid, a).attempts;
   }
 
   struct QueuedAction {
@@ -382,7 +382,7 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
       continue;
     }
     const SvaPropEvalStatus st_res = ctx.StepProp(*att->root);
-    AssertionStats& stats = EnsureAssertionStats(a.label, kstr, true);
+    AssertionStats& stats = MonitorAssertionStats(aid, a);
     if (st_res == SvaPropEvalStatus::kPass) {
       const bool is_cov = (a.kind == ir::AssertKind::kCover);
       ++(is_cov ? assertions_covered : assertions_passed);
@@ -399,11 +399,13 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
         const bool is_fail = IsSvaPropFail(st_res);
         ++(is_fail ? assertions_failed : assertions_vacuous);
         ++(is_fail ? stats.fail_count : stats.vacuous_pass_count);
-        record_event(is_fail ? AssertionOutcome::kFail : AssertionOutcome::kVacuous,
-                     is_fail ? fmt::format("multi-clock assertion '{}' failed at t={} "
-                                           "(started cycle {})",
-                                           a.label, now, att->start_cycle)
-                             : "multi-clock vacuous pass");
+        if (is_fail || trace_vacuous_asserts_) {
+          record_event(is_fail ? AssertionOutcome::kFail : AssertionOutcome::kVacuous,
+                       is_fail ? fmt::format("multi-clock assertion '{}' failed at t={} "
+                                             "(started cycle {})",
+                                             a.label, now, att->start_cycle)
+                               : "multi-clock vacuous pass");
+        }
         const bool act_en = is_fail ? mon.ctl.fail_enabled : mon.ctl.pass_vacuous_enabled;
         const ir::IrStmt* act_st = is_fail ? a.fail_stmt.get() : a.pass_stmt.get();
         if (act_en && act_st != nullptr) {
@@ -420,7 +422,7 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
 
   FlushPendingSvaMatchCalls(design, state, now);
   for (const QueuedAction& act : queued_actions) {
-    ExecSvaActionStmt(design, state, act.stmt, now, &act.locals);
+    ExecSvaActionStmt(design, state, act.stmt, now, &act.locals, nullptr, a.scope);
   }
 }
 

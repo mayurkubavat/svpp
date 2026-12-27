@@ -55,6 +55,8 @@ void Kernel::Impl::ExecImmediateOrDeferredAssert(const ir::SimDesign& design, St
   if (node.defer_kind != ir::AssertDeferKind::kImmediate) {
     DeferredAssertEntry entry{
         .owner_proc = pid,
+        .scope = ActiveScopeId(design),
+        .subprogram_full_path = std::string(current_subprogram_full_path_),
         .time = now,
         .stmt = cur_stmt,
         .passed = ok,
@@ -192,7 +194,8 @@ void Kernel::Impl::FlushObservedDeferredAsserts(const ir::SimDesign& design, Sta
       } else {
         ++stats.fail_action_count;
       }
-      ExecSvaActionStmt(design, state, act, now, &e.locals_snapshot, &e.sampled_display);
+      ExecSvaActionStmt(design, state, act, now, &e.locals_snapshot, &e.sampled_display, e.scope,
+                        e.subprogram_full_path);
     }
   }
 }
@@ -260,7 +263,8 @@ void Kernel::Impl::FlushFinalDeferredAsserts(const ir::SimDesign& design, StateB
       } else {
         ++stats.fail_action_count;
       }
-      ExecSvaActionStmt(design, state, act, now, &e.locals_snapshot, &e.sampled_display);
+      ExecSvaActionStmt(design, state, act, now, &e.locals_snapshot, &e.sampled_display, e.scope,
+                        e.subprogram_full_path);
     }
   }
 }

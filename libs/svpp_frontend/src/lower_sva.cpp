@@ -57,7 +57,6 @@ lang::ElaboratedSignal Lowerer::ResolveCheckerUntypedPort(const lang::Elaborated
                                                           size_t parent_ctx_idx,
                                                           const lang::Expr* conn_expr) const {
   lang::ElaboratedSignal out = port;
-  const ScopeContext& pctx = scopes_[parent_ctx_idx];
   const std::string lookup_name = [&]() -> std::string {
     if (conn_expr == nullptr) {
       return port.name;
@@ -70,8 +69,8 @@ lang::ElaboratedSignal Lowerer::ResolveCheckerUntypedPort(const lang::Elaborated
   }();
 
   if (!lookup_name.empty()) {
-    if (const auto tit = pctx.signal_types.find(lookup_name); tit != pctx.signal_types.end()) {
-      out.type = tit->second;
+    if (const auto* st = LookupScopeSignalType(parent_ctx_idx, lookup_name); st != nullptr) {
+      out.type = *st;
       out.type.net_kind = lang::NetKind::kNone;
       return out;
     }

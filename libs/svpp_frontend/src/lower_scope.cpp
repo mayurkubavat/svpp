@@ -427,7 +427,8 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
 
   // Allocate ports (and bind `inout` & interface ports directly to parent physical nets/scopes).
   {
-    const ScopedGenCtx inst_gen_guard(active_gen_ctx_, inst.gen_ctx.get());
+    const ScopedGenCtx inst_gen_guard(active_gen_ctx_, active_gen_scope_, inst.gen_ctx.get(),
+                                      parent_ctx_idx);
     for (const lang::ElaboratedSignal& port : inst.Ports()) {
       if (port.port_dir != lang::PortDir::kNone && port.type.kind == lang::BaseTypeKind::kNamed) {
         const size_t ppos = port.type.type_name.find("#(");

@@ -407,12 +407,10 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
   auto resolve_scope_ident = [&](size_t ts, const std::string& name, QueryDimState& st,
                                  bool& is_type_only) -> bool {
     const ScopeContext& sc = scopes_[ts];
-    if (const auto aid = LookupScopeArray(ts, name))
-      return st.AppendSimArray(design_.arrays[aid->Index()], FindPtr(sc.array_elem_types, name)),
-             true;
-    if (const auto sig = LookupScopeSignal(ts, name))
-      return st.AppendSimSignal(design_.signals[sig->Index()], FindPtr(sc.signal_types, name)),
-             true;
+    if (const ScopeBinding b = LookupScopeBinding(ts, name); b.array.has_value())
+      return st.AppendSimArray(design_.arrays[b.array->Index()], b.type), true;
+    else if (b.signal.has_value())
+      return st.AppendSimSignal(design_.signals[b.signal->Index()], b.type), true;
     if (sidx && ts == *sidx && active_gen_ctx_ &&
         st.AppendParamMaps(*active_gen_ctx_, name, FindPtr(active_gen_ctx_->param_types, name)))
       return true;
@@ -700,7 +698,7 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
           if (iface_name.empty() && current_class_.IsValid())
             iface_name = cls_vif(current_class_, bid->name);
           if (iface_name.empty() && sidx && *sidx < scopes_.size())
-            iface_name = vif_of(FindPtr(scopes_[*sidx].signal_types, bid->name));
+            iface_name = vif_of(LookupScopeSignalType(*sidx, bid->name));
         } else if (const auto* bm = std::get_if<lang::MemberExpr>(&vbase->node); bm && bm->base) {
           if (const ir::SimClassDef* cdef = ResolveExprClassDef(*bm->base, sidx, fb))
             iface_name = cls_vif(cdef->id, bm->member);
@@ -755,11 +753,10 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
   if (auto err = resolve_expr_dims(resolve_expr_dims, *call.args[0]))
     return out.error_msg = std::move(*err), out;
   out.resolved = true;
-  if (is_dim_count)
-    return out.const_value = Logic4::FromI64(
-               32u, static_cast<int64_t>(fn == "$dimensions" ? st.dims.size() : st.unpacked_count),
-               true),
-           out;
+  if (is_dim_count) {
+    const auto cnt = static_cast<int64_t>(fn == "$dimensions" ? st.dims.size() : st.unpacked_count);
+    return out.const_value = Logic4::FromI64(32u, cnt, true), out;
+  }
 
   std::optional<int64_t> dim_arg = 1;
   bool dim_unknown = false, dim_runtime = false;
@@ -776,9 +773,8 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
       dim_runtime = true;
   }
   if (dim_runtime) {
-    if (is_type_only)
-      for (DimEntry& d : st.dims)
-        d.is_dyn = false;
+    for (DimEntry& d : st.dims)
+      d.is_dyn = d.is_dyn && !is_type_only;
     return out.needs_runtime_dim = true, out.static_dims = std::move(st.dims), out;
   }
   if (dim_unknown || !dim_arg || *dim_arg < 1 || static_cast<size_t>(*dim_arg) > st.dims.size())

@@ -233,7 +233,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
       if (!aid.has_value() || pat == nullptr) {
         continue;
       }
-      const ScopedGenCtx gen_guard(active_gen_ctx_, esig.gen_ctx.get());
+      const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, esig.gen_ctx.get(), sidx);
       auto block = LowerFixedArrayPattern(*aid, *pat, sidx, is_net_decl ? nullptr : &var_init_fb,
                                           "", false, esig.init_expr->loc);
       if (!block.has_value()) {
@@ -263,7 +263,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
       if (!is_net_decl || ait == ctx.inout_aliases.end()) {
         continue;
       }
-      const ScopedGenCtx gen_guard(active_gen_ctx_, esig.gen_ctx.get());
+      const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, esig.gen_ctx.get(), sidx);
       const lang::ResolvedType* struct_hint = struct_hint_of(esig);
       const size_t proc_start = design_.processes.size();
       for (const InoutSlice& sl : ait->second) {
@@ -298,7 +298,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
       register_net_strength(proc_start, esig.type.drive_strength);
       continue;
     }
-    const ScopedGenCtx gen_guard(active_gen_ctx_, esig.gen_ctx.get());
+    const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, esig.gen_ctx.get(), sidx);
     const ir::SimSignal& sig_ref = design_.signals[sit->second.Index()];
     if (is_net_decl || sig_ref.net_kind != NetKind::kVar) {
       auto rhs = LowerExpr(*esig.init_expr, sidx, nullptr, struct_hint_of(esig), "");
@@ -394,7 +394,8 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
       }
       continue;
     }
-    const ScopedGenCtx child_gen_guard(active_gen_ctx_, celab.gen_ctx.get());
+    const ScopedGenCtx child_gen_guard(active_gen_ctx_, active_gen_scope_, celab.gen_ctx.get(),
+                                       sidx);
     const lang::ModuleInstDecl& iast = *celab.inst_ast;
     const auto pmap = BuildPortConnMap(iast, celab.Ports());
 
@@ -468,7 +469,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     const lang::ContinuousAssignDecl* ca = assigns[ai];
     const lang::GenerateContext* gctx =
         ai < assign_gen_ctxs.size() ? assign_gen_ctxs[ai].get() : nullptr;
-    const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
+    const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, gctx, sidx);
     if (auto st = LowerContinuousAssign(sidx, *ca); !st.has_value()) {
       if (!Recovering()) {
         return std::unexpected(std::move(st).error());
@@ -484,7 +485,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     const lang::GateInstDecl* gate = gates[gi];
     const lang::GenerateContext* gctx =
         gi < gate_gen_ctxs.size() ? gate_gen_ctxs[gi].get() : nullptr;
-    const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
+    const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, gctx, sidx);
     if (auto st = LowerGateInst(sidx, *gate); !st.has_value()) {
       if (!Recovering()) {
         return std::unexpected(std::move(st).error());
@@ -508,7 +509,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     const lang::ProcessDecl* p = processes[pi];
     const lang::GenerateContext* gctx =
         pi < process_gen_ctxs.size() ? process_gen_ctxs[pi].get() : nullptr;
-    const ScopedGenCtx gen_guard(active_gen_ctx_, gctx);
+    const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, gctx, sidx);
     ir::SimProcess proc;
     proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
     proc.scope = ctx.scope_id;

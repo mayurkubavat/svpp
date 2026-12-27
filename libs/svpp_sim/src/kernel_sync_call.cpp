@@ -449,22 +449,28 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             current_locals_base_ = saved_nested_base;
             caller_locals_for_calls_ = saved_nested_caller;
             current_local_metas_ = saved_nested_metas;
-            if (!runtime_error.has_value() && mut_state_for_calls_ != nullptr) {
+            if (!runtime_error.has_value()) {
               for (size_t i = 0; i < nested.args.size() && i < node.arg_lvals.size(); ++i) {
                 if ((nested.args[i].dir == ir::ArgDir::kOutput ||
                      nested.args[i].dir == ir::ArgDir::kInout) &&
                     node.arg_lvals[i].has_value()) {
                   const uint32_t slot = nested.args[i].local_slot;
-                  std::optional<std::string> str_opt;
-                  if (slot < nested.locals.size() &&
-                      nested.locals[slot].hvl_kind == ir::HvlKind::kString) {
-                    str_opt = LookupLocalString(nlocs[slot].ToU64().value_or(0));
+                  if (mut_state_for_calls_ != nullptr) {
+                    std::optional<std::string> str_opt;
+                    if (slot < nested.locals.size() &&
+                        nested.locals[slot].hvl_kind == ir::HvlKind::kString) {
+                      str_opt = LookupLocalString(nlocs[slot].ToU64().value_or(0));
+                    }
+                    CommitBlockingLvalue(design, *mut_state_for_calls_, *node.arg_lvals[i],
+                                         nlocs[slot], locals, now, current_proc_,
+                                         str_opt.has_value()
+                                             ? std::optional<std::string_view>(*str_opt)
+                                             : std::nullopt);
+                  } else if (const auto* ll =
+                                 std::get_if<ir::LocalLval>(&node.arg_lvals[i]->target);
+                             ll != nullptr) {
+                    WriteLocalLval(*ll, nlocs[slot], locals, design, state, now, rec_depth + 1);
                   }
-                  CommitBlockingLvalue(design, *mut_state_for_calls_, *node.arg_lvals[i],
-                                       nlocs[slot], locals, now, current_proc_,
-                                       str_opt.has_value()
-                                           ? std::optional<std::string_view>(*str_opt)
-                                           : std::nullopt);
                 }
               }
             }

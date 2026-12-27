@@ -187,7 +187,7 @@ void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs,
       }
     }
   }
-  if (owner_kernel_->hook_ != nullptr) {
+  if (WantsBranchDecisions()) {
     if (!k_way_merge_branches) {
       for (uint32_t p = 0; p < active_logs; ++p) {
         for (const auto& sb : parallel_logs[p].branch_decisions) {
@@ -367,7 +367,7 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
       .pid = pid,
       .now = now,
       .nparts = nparts,
-      .record_branches = (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr),
+      .record_branches = WantsBranchDecisions(),
       .record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr),
   };
 
@@ -451,7 +451,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
     total_cost += plan.process_cost[pid.Index()];
   }
 
-  const bool record_branches = (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr);
+  const bool record_branches = WantsBranchDecisions();
   const bool record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr);
 
   // Always sort `comb_wave` by ascending ProcessId so scalar and N-worker parallel runs evaluate
@@ -660,7 +660,7 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
       .design = &design,
       .state = &state,
       .now = now,
-      .record_branches = (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr),
+      .record_branches = WantsBranchDecisions(),
       .record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr),
   };
 
@@ -750,10 +750,11 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
     BlockProcess(pid, ProcWaitKind::kEvent);
     pr.pending_ambiguous_edge = false;
     pr.pending_definite_edge = false;
-    for (const ir::Sensitivity& ev : ew.events) {
-      if (ev.signal.IsValid() && ev.signal.Index() < dynamic_waiters.size()) {
-        dynamic_waiters[ev.signal.Index()].push_back(
-            DynamicWaiter{.proc = pid, .edge = ev.edge, .iff_expr = ev.iff_expr.get()});
+    if (pr.uses_static_edge_fanout) {
+      pr.waiting_on_static_event = true;
+    } else {
+      for (const ir::Sensitivity& ev : ew.events) {
+        RegisterDynamicWaiter(pid, ev.signal, ev.edge, ev.iff_expr.get());
       }
     }
   }

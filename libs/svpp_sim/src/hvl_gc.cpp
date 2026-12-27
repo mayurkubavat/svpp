@@ -14,6 +14,7 @@
 /// recycled `ObjectId` state on any attached `ConstraintSolver`.
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <unordered_set>
 #include <utility>
@@ -39,12 +40,116 @@ struct WorkItem {
   bool trace_key_handles = false;
 };
 
+[[nodiscard]] bool LocalMetasMayHoldHvl(const std::vector<ir::LocalSlotMeta>& metas) noexcept {
+  for (const ir::LocalSlotMeta& lm : metas) {
+    if (lm.hvl_kind != ir::HvlKind::kNone || !lm.embedded_handle_offsets.empty() ||
+        (lm.width == 64u && !lm.is_signed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
+
+void Kernel::Impl::InitGcRoots(const ir::SimDesign& design, const RunOptions& opts) {
+  gc_known_embedded_offsets_.clear();
+  std::unordered_set<uint32_t> off_set;
+  auto add_offs = [&](const std::vector<uint32_t>& offs) {
+    for (uint32_t off : offs) {
+      if (off_set.insert(off).second) {
+        gc_known_embedded_offsets_.push_back(off);
+      }
+    }
+  };
+
+  gc_root_hvl_signals_.clear();
+  for (size_t i = 0; i < design.signals.size(); ++i) {
+    const ir::SimSignal& s = design.signals[i];
+    if (s.hvl_kind != ir::HvlKind::kNone) {
+      gc_root_hvl_signals_.push_back(
+          GcRootSignal{.sig_idx = static_cast<uint32_t>(i), .is_struct_str = false});
+    } else if (!s.struct_fields.empty()) {
+      bool has_str_field = false;
+      for (const ir::StructFieldInfo& sf : s.struct_fields) {
+        if (sf.width == 64u && !sf.is_real) {
+          has_str_field = true;
+          if (off_set.insert(sf.lsb_offset).second) {
+            gc_known_embedded_offsets_.push_back(sf.lsb_offset);
+          }
+        }
+      }
+      if (has_str_field) {
+        gc_root_hvl_signals_.push_back(
+            GcRootSignal{.sig_idx = static_cast<uint32_t>(i), .is_struct_str = true});
+      }
+    }
+  }
+
+  for (const ir::SimProcess& p : design.processes) {
+    for (const ir::LocalSlotMeta& lm : p.locals) {
+      add_offs(lm.embedded_handle_offsets);
+    }
+  }
+  for (const ir::SimSubprogram& sp : design.subprograms) {
+    for (const ir::LocalSlotMeta& lm : sp.locals) {
+      add_offs(lm.embedded_handle_offsets);
+    }
+  }
+  for (const ir::SimClassDef& cd : design.classes) {
+    for (const ir::ClassFieldMeta& fm : cd.fields) {
+      add_offs(fm.embedded_handle_offsets);
+    }
+  }
+
+  gc_sva_monitors_with_locals_.clear();
+  for (size_t aid = 0; aid < design.assertions.size(); ++aid) {
+    if (!design.assertions[aid].local_vars.empty()) {
+      gc_sva_monitors_with_locals_.push_back(static_cast<uint32_t>(aid));
+    }
+  }
+
+  gc_next_threshold_ = opts.hvl_gc_threshold;
+  RebuildGcHvlProcs(design);
+}
+
+void Kernel::Impl::RebuildGcHvlProcs(const ir::SimDesign& design) {
+  if (owner_kernel_ != nullptr) {
+    gc_next_threshold_ = owner_kernel_->options_.hvl_gc_threshold;
+  }
+  gc_hvl_procs_.clear();
+  for (size_t pi = 0; pi < procs.size(); ++pi) {
+    ProcRuntime& pr = procs[pi];
+    pr.gc_registered = false;
+    if (pr.IsTerminal()) {
+      continue;
+    }
+    bool has_hvl = (pi >= design.processes.size()) || pr.current_this.IsValid() ||
+                   !pr.shared_local_cells.empty() || pr.active_task_frame_idx >= 0;
+    if (!has_hvl && pi < design.processes.size()) {
+      has_hvl = LocalMetasMayHoldHvl(design.processes[pi].locals);
+    }
+    if (!has_hvl) {
+      for (const ExecFrame& fr : pr.frames) {
+        if (fr.kind == ExecFrame::Kind::kTaskCall || fr.payload != nullptr) {
+          has_hvl = true;
+          break;
+        }
+      }
+    }
+    if (has_hvl) {
+      pr.gc_registered = true;
+      gc_hvl_procs_.push_back(static_cast<uint32_t>(pi));
+    }
+  }
+}
 
 HvlGcStats Kernel::Impl::CollectGarbageNow() {
   if (owner_kernel_ == nullptr || sync_call_depth > 0u) {
     return hvl_heap.GcStats();
   }
+  const auto gc_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
   const ir::SimDesign& design = owner_kernel_->design_;
   const StateBuffer& state = owner_kernel_->state_;
 
@@ -228,41 +333,7 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     }
   };
 
-  // Collect all embedded handle bit offsets declared anywhere in the design so
-  // untyped wide structs (e.g. mailbox payloads or untyped snapshots) are traced.
-  std::vector<uint32_t> known_embedded_offsets;
-  auto add_known_offsets = [&](const std::vector<uint32_t>& offs) {
-    for (uint32_t off : offs) {
-      if (std::ranges::find(known_embedded_offsets, off) == known_embedded_offsets.end()) {
-        known_embedded_offsets.push_back(off);
-      }
-    }
-  };
-  for (const ir::SimSignal& s : design.signals) {
-    for (const ir::StructFieldInfo& sf : s.struct_fields) {
-      if (sf.width == 64u && !sf.is_real) {
-        if (std::ranges::find(known_embedded_offsets, sf.lsb_offset) ==
-            known_embedded_offsets.end()) {
-          known_embedded_offsets.push_back(sf.lsb_offset);
-        }
-      }
-    }
-  }
-  for (const ir::SimProcess& p : design.processes) {
-    for (const ir::LocalSlotMeta& lm : p.locals) {
-      add_known_offsets(lm.embedded_handle_offsets);
-    }
-  }
-  for (const ir::SimSubprogram& sp : design.subprograms) {
-    for (const ir::LocalSlotMeta& lm : sp.locals) {
-      add_known_offsets(lm.embedded_handle_offsets);
-    }
-  }
-  for (const ir::SimClassDef& cd : design.classes) {
-    for (const ir::ClassFieldMeta& fm : cd.fields) {
-      add_known_offsets(fm.embedded_handle_offsets);
-    }
-  }
+  const std::vector<uint32_t>& known_embedded_offsets = gc_known_embedded_offsets_;
 
   auto mark_wide_or_conservative = [&](const Logic4& val) {
     if (val.Width() == 64u && !val.IsSigned()) {
@@ -272,11 +343,13 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     }
   };
 
-  // 1. Roots: all design signals (modules, interfaces, packages, class static fields, UVM DBs).
-  for (size_t i = 0; i < design.signals.size(); ++i) {
-    const ir::SimSignal& s = design.signals[i];
-    const SignalId sid(static_cast<uint32_t>(i));
-    if (s.hvl_kind != ir::HvlKind::kNone) {
+  // 1. Roots: precomputed HVL / string-struct design signals (O(HVL signals), not O(all signals)).
+  const bool trace_preponed =
+      preponed_captured && preponed_state.SignalCount() == state.SignalCount();
+  for (const GcRootSignal& rs : gc_root_hvl_signals_) {
+    const ir::SimSignal& s = design.signals[rs.sig_idx];
+    const SignalId sid(rs.sig_idx);
+    if (!rs.is_struct_str) {
       const bool trace_elems = s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone;
       if (const auto eff = state.ReadEffective(sid); eff.has_value()) {
         mark_typed_handle(s.hvl_kind, *eff, trace_elems, s.hvl_key_class_id.IsValid());
@@ -286,23 +359,26 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
           mark_typed_handle(s.hvl_kind, *drv, trace_elems, s.hvl_key_class_id.IsValid());
         }
       }
-    } else if (!s.struct_fields.empty()) {
-      // Unpacked/packed structs may embed interned string IDs in 64-bit string fields.
-      bool has_str_field = false;
-      for (const ir::StructFieldInfo& sf : s.struct_fields) {
-        if (sf.width == 64u && !sf.is_real) {
-          has_str_field = true;
-          break;
+      if (trace_preponed) {
+        if (const auto peff = preponed_state.ReadEffective(sid); peff.has_value()) {
+          mark_typed_handle(s.hvl_kind, *peff, trace_elems, s.hvl_key_class_id.IsValid());
         }
       }
-      if (has_str_field) {
-        if (const auto eff = state.ReadEffective(sid); eff.has_value()) {
-          for (const ir::StructFieldInfo& sf : s.struct_fields) {
-            if (sf.width == 64u && !sf.is_real) {
-              const Logic4 sl = detail::ExtractSlice(*eff, sf.lsb_offset, sf.width, false);
-              mark_conservative_val(sl);
-            }
+    } else {
+      auto trace_struct_str = [&](const Logic4& val) {
+        for (const ir::StructFieldInfo& sf : s.struct_fields) {
+          if (sf.width == 64u && !sf.is_real) {
+            const Logic4 sl = detail::ExtractSlice(val, sf.lsb_offset, sf.width, false);
+            mark_conservative_val(sl);
           }
+        }
+      };
+      if (const auto eff = state.ReadEffective(sid); eff.has_value()) {
+        trace_struct_str(*eff);
+      }
+      if (trace_preponed) {
+        if (const auto peff = preponed_state.ReadEffective(sid); peff.has_value()) {
+          trace_struct_str(*peff);
         }
       }
     }
@@ -339,15 +415,22 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     }
   };
 
-  for (size_t pi = 0; pi < procs.size(); ++pi) {
-    const ProcRuntime& pr = procs[pi];
-    if (pr.IsTerminal()) {
+  size_t live_write = 0u;
+  for (size_t idx = 0u; idx < gc_hvl_procs_.size(); ++idx) {
+    const uint32_t pi = gc_hvl_procs_[idx];
+    if (pi >= procs.size()) {
       continue;
     }
+    ProcRuntime& pr = procs[pi];
+    if (pr.IsTerminal()) {
+      pr.gc_registered = false;
+      continue;
+    }
+    gc_hvl_procs_[live_write++] = pi;
     if (pr.current_this.IsValid()) {
       mark_object(pr.current_this.raw);
     }
-    const ProcessId pid(static_cast<uint32_t>(pi));
+    const ProcessId pid(pi);
     const auto* active_metas = ActiveLocalMetasForProc(design, pid);
     trace_locals_with_metas(pr.locals, pr.shared_local_cells, active_metas);
 
@@ -393,6 +476,7 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       }
     }
   }
+  gc_hvl_procs_.resize(live_write);
 
   // 3. Roots: pending NBA signal writes, deferred asserts, strobes, monitors, proc assigns, forces.
   auto trace_nba_queue = [&](const std::vector<NbaSignalWrite>& q) {
@@ -431,9 +515,13 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
   for (const QueuedSvaMatchCall& mc : pending_sva_match_calls) {
     trace_snapshot_locals(mc.locals);
   }
-  {
+  if (!gc_sva_monitors_with_locals_.empty()) {
     std::vector<const std::vector<Logic4>*> sva_locals;
-    for (const SvaMonitorState& mon : sva_monitors) {
+    for (uint32_t aid : gc_sva_monitors_with_locals_) {
+      if (aid >= sva_monitors.size()) {
+        continue;
+      }
+      const SvaMonitorState& mon = sva_monitors[aid];
       for (const SvaPropAttempt& pa : mon.prop_attempts) {
         detail::CollectSvaPropLocalsForGc(pa.root.get(), sva_locals);
       }
@@ -635,7 +723,26 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
   if (reclaimed_strs > 0u) {
     hvl_heap.RecordReclaimedStrings(reclaimed_strs);
   }
-  return hvl_heap.GcStats();
+  const HvlGcStats stats = hvl_heap.GcStats();
+  const RunOptions& opts = owner_kernel_->options_;
+  if (opts.hvl_gc_threshold == kDefaultHvlGcThreshold) {
+    const uint64_t live_slots = stats.live_objects + stats.live_containers;
+    const uint64_t cap = hvl_heap.MemoryCapBytes();
+    const bool near_cap = (cap > 0u && hvl_heap.EstimatedBytes() * 2u >= cap);
+    gc_next_threshold_ = near_cap ? static_cast<uint64_t>(opts.hvl_gc_threshold)
+                                  : std::max<uint64_t>(opts.hvl_gc_threshold, live_slots * 2u);
+  } else {
+    gc_next_threshold_ = opts.hvl_gc_threshold;
+  }
+  if (phase_profile_enabled_) [[unlikely]] {
+    const auto dt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                              std::chrono::steady_clock::now() - gc_t0)
+                                              .count());
+    phase_stats_.hvl_gc_ns += dt;
+    ++phase_stats_.hvl_gc_calls;
+    ++phase_stats_.total_gc_runs;
+  }
+  return stats;
 }
 
 HvlGcStats Kernel::CollectGarbage() {

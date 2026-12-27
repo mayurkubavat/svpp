@@ -214,6 +214,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
     }
     RecordClassAlloc(ne.class_id);
+    RegisterGcHvlProc(current_proc_);
     SeedNewObjectRng(oid);
     if (!InitObjectFields(design, state, oid, cdef, locals, now, rec_depth)) {
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
@@ -262,7 +263,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
     }
     if (!scg.event_sensitivity.empty()) {
-      event_cov_triggers.push_back(EventCovTrigger{.cg_handle = cg_h, .cg_id = *ne.covergroup_id});
+      RegisterEventCovTrigger(design, cg_h, *ne.covergroup_id);
     }
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, cg_h, false)};
   }

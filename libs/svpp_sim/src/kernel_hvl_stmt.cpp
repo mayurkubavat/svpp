@@ -63,6 +63,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
           if (std::ranges::find(aw, pid) == aw.end()) {
             aw.push_back(pid);
           }
+          procs[pid.Index()].await_target = target_pid;
           BlockProcess(pid, ProcWaitKind::kAwait);
           suspended = true;
         }
@@ -280,6 +281,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
     procs[pid.Index()].shared_local_cells.clear();
     procs[pid.Index()].current_this = target_this;
     procs[pid.Index()].PushTaskCallFrame(std::move(tf));
+    RegisterGcHvlProc(pid);
   }
   return OkStatus();
 }

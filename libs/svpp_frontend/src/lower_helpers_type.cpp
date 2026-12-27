@@ -126,14 +126,13 @@ void Lowerer::ApplyPackedDims(lang::ResolvedType& rt, const lang::DataType& dt,
   if (new_packed_dims.empty()) {
     return;
   }
+  const size_t added_dims = new_packed_dims.size();
   if (rt.packed_dims.empty() &&
       (rt.kind == lang::BaseTypeKind::kLogic || rt.kind == lang::BaseTypeKind::kBit) &&
       (rt.width > 1u || rt.msb != 0 || rt.lsb != 0)) {
     new_packed_dims.emplace_back(rt.msb, rt.lsb);
   } else {
-    for (const auto& existing : rt.packed_dims) {
-      new_packed_dims.push_back(existing);
-    }
+    new_packed_dims.insert(new_packed_dims.end(), rt.packed_dims.begin(), rt.packed_dims.end());
   }
   rt.packed_dims = std::move(new_packed_dims);
   rt.width = static_cast<uint32_t>(std::max<uint64_t>(1u, packed_mult));
@@ -142,6 +141,16 @@ void Lowerer::ApplyPackedDims(lang::ResolvedType& rt, const lang::DataType& dt,
   rt.lsb = multi_packed ? 0 : first_lsb;
   if (multi_packed && first_span > 0u) {
     rt.packed_elem_width = rt.width / first_span;
+  }
+  if (dt.kind == lang::BaseTypeKind::kLogic || dt.kind == lang::BaseTypeKind::kBit) {
+    rt.packed_elem_signed_mask = 0;
+  } else {
+    const bool elem_was_signed = rt.is_signed;
+    uint64_t next_mask = (added_dims < 64u) ? (rt.packed_elem_signed_mask << added_dims) : 0u;
+    if (elem_was_signed && added_dims <= 64u)
+      next_mask |= (uint64_t{1} << (added_dims - 1u));
+    rt.packed_elem_signed_mask = next_mask;
+    rt.is_signed = (dt.kind == lang::BaseTypeKind::kNamed) ? dt.is_signed : false;
   }
   if (rt.kind == lang::BaseTypeKind::kEnum) {
     rt.kind = rt.four_state ? lang::BaseTypeKind::kLogic : lang::BaseTypeKind::kBit;
@@ -586,20 +595,8 @@ Lowerer::ParsedTimeLiteral Lowerer::EvalTimeLiteral(std::string_view raw,
       };
     }
   }
-  double val = 0.0;
-  if (!num_str.empty()) {
-    val = std::strtod(num_str.c_str(), nullptr);
-  }
-  double scaled_units = val;
-  if (exp_diff > 0) {
-    for (int32_t i = 0; i < exp_diff; ++i) {
-      scaled_units *= 10.0;
-    }
-  } else if (exp_diff < 0) {
-    for (int32_t i = 0; i < -exp_diff; ++i) {
-      scaled_units *= 0.1;
-    }
-  }
+  double val = !num_str.empty() ? std::strtod(num_str.c_str(), nullptr) : 0.0;
+  double scaled_units = val * std::pow(10.0, static_cast<double>(exp_diff));
   if (scaled_units <= 0.0 || !std::isfinite(scaled_units)) {
     return ParsedTimeLiteral{};
   }

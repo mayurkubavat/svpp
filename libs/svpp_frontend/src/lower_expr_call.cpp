@@ -87,7 +87,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
       sf.kind = ir::SysFuncKind::kIsUnknown;
     else if (cid->name == "$stime")
       sf.kind = ir::SysFuncKind::kStime;
-    else if (cid->name == "$sformatf")
+    else if (cid->name == "$sformatf" || cid->name == "$psprintf")
       sf.kind = ir::SysFuncKind::kSformatf;
     else if (cid->name == "$cast")
       sf.kind = ir::SysFuncKind::kCast;

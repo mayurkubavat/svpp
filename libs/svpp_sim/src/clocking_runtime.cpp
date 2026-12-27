@@ -590,10 +590,7 @@ bool Kernel::Impl::RegisterDynamicClockingWaiter(const ir::SimDesign& design,
   const ScopeId target_scope(raw_h - 1u);
   for (const ir::SimClockingBlock& cb : design.clockings) {
     if (cb.owner_scope == target_scope && cb.name == dev.clocking_name) {
-      if (cb.clock_sig.IsValid() && cb.clock_sig.Index() < dynamic_waiters.size()) {
-        dynamic_waiters[cb.clock_sig.Index()].push_back(
-            DynamicWaiter{.proc = pid, .edge = cb.clock_edge});
-      }
+      RegisterDynamicWaiter(pid, cb.clock_sig, cb.clock_edge, dev.iff_expr.get());
       break;
     }
   }

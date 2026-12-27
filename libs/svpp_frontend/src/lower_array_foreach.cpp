@@ -289,9 +289,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
           if (const auto tit = fb->static_types.find(rid->name); tit != fb->static_types.end()) {
             elem_rt = &tit->second;
           }
-        } else if (const auto etit = scopes_[*sidx].array_elem_types.find(rid->name);
-                   etit != scopes_[*sidx].array_elem_types.end()) {
-          elem_rt = &etit->second;
+        } else if (const auto* art = LookupScopeArrayElemType(*sidx, rid->name)) {
+          elem_rt = art;
         }
         return lower_sim_array(*aid, prefix_depth, elem_rt);
       }
@@ -590,22 +589,19 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
       push_sig_dims(design_.signals[stit->second.Index()],
                     (tit != fb->static_types.end()) ? &tit->second : nullptr, id->name);
     } else if (sidx.has_value()) {
-      if (const auto sit = scopes_[*sidx].signals.find(id->name);
-          sit != scopes_[*sidx].signals.end()) {
+      if (const auto sig = LookupScopeSignal(*sidx, id->name); sig.has_value()) {
         resolved_dims = true;
-        const ir::SimSignal& s = design_.signals[sit->second.Index()];
+        const ir::SimSignal& s = design_.signals[sig->Index()];
         const lang::ElaboratedSignal* es_ptr = nullptr;
         if (scopes_[*sidx].elab != nullptr) {
           for (const auto& es : scopes_[*sidx].elab->Signals())
-            if (es.name == id->name) {
+            if (es.name == s.name) {
               es_ptr = &es;
               break;
             }
         }
-        const auto tit = scopes_[*sidx].signal_types.find(id->name);
         const lang::ResolvedType* srt =
-            es_ptr ? &es_ptr->type
-                   : ((tit != scopes_[*sidx].signal_types.end()) ? &tit->second : nullptr);
+            es_ptr ? &es_ptr->type : LookupScopeSignalType(*sidx, id->name);
         if (es_ptr != nullptr && !es_ptr->unpacked_dims.empty()) {
           for (size_t d = prefix_depth; d < es_ptr->unpacked_dims.size(); ++d)
             push_resolved_udim(es_ptr->unpacked_dims[d]);

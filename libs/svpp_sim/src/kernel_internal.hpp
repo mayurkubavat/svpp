@@ -245,8 +245,18 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   std::vector<std::vector<ProcessId>> array_fanout;
   std::vector<std::vector<ProcessId>> continuous_writers;
 
+  struct StaticEdgeWaiter {
+    ProcessId proc = ProcessId::Invalid();
+    ir::IrEdge edge = ir::IrEdge::kLevel;
+    const ir::IrExpr* iff_expr = nullptr;
+  };
+  /// Persistent edge-sensitive fanout for static `always`/`always_ff` top-level event waits
+  /// (registered once at Kernel construction; zero per-edge push/pop churn).
+  std::vector<std::vector<StaticEdgeWaiter>> static_edge_fanout_;
+
   struct DynamicWaiter {
     ProcessId proc = ProcessId::Invalid();
+    uint64_t wait_gen = 0;
     ir::IrEdge edge = ir::IrEdge::kLevel;
     const ir::IrExpr* iff_expr = nullptr;
   };
@@ -362,7 +372,11 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     std::vector<uint32_t>
         shared_local_cells;  ///< Parallel to `locals`: >0 => `HvlHeap::local_cells_`.
     std::vector<ProcessId> await_waiters;
+    std::vector<SignalId> waiting_signals;
     std::unique_ptr<std::vector<ProcessId>> child_procs;  ///< Live forked children (lazy alloc).
+    const ir::IrStmt* static_event_wait_stmt = nullptr;   ///< Static top-level EventWaitIrStmt.
+    uint64_t wait_gen = 0;                                ///< Monotonic wait generation counter.
+    uint64_t waiting_delay_time = UINT64_MAX;             ///< Exact `time_wheel` key when delayed.
     uint64_t last_deferred_assert_time = UINT64_MAX;
     uint64_t rng_state = 0;  ///< Per-process RNG state (IEEE §9.7 / §18.14).
     std::optional<uint32_t>
@@ -372,6 +386,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     ScopeId program_scope = ScopeId::Invalid();
     SignalId last_clock_sig = SignalId::Invalid();
     ProcessId parent_proc = ProcessId::Invalid();
+    ProcessId await_target = ProcessId::Invalid();
+    uint32_t waiting_sva_mon = UINT32_MAX;
     uint32_t fork_group_id = 0;
     uint32_t waiting_fork_group = 0;  ///< 0 = any group (`wait fork`), >0 = specific `fork..join`.
     ObjectId current_this = ObjectId::Invalid();
@@ -387,6 +403,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     bool is_reactive = false;
     bool wait_any_mode = false;
     bool rng_initialized = false;
+    bool uses_static_edge_fanout = false;
+    bool waiting_on_static_event = false;
+    bool gc_registered = false;
 
     void PushTaskCallFrame(ExecFrame&& f) {
       assert(f.kind == ExecFrame::Kind::kTaskCall);
@@ -532,6 +551,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
 
   struct DeferredAssertEntry {
     ProcessId owner_proc = ProcessId::Invalid();
+    ScopeId scope = ScopeId::Invalid();
+    std::string subprogram_full_path;
     uint64_t time = 0;
     const ir::IrStmt* stmt = nullptr;
     bool passed = false;
@@ -592,7 +613,19 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     uint32_t cg_id = 0;
   };
   std::vector<EventCovTrigger> event_cov_triggers;
+  std::vector<std::vector<EventCovTrigger>> event_cov_by_signal_;
   std::vector<uint32_t> pending_cov_samples;
+
+  // Precomputed GC root tables (populated once in `InitGcRoots`).
+  struct GcRootSignal {
+    uint32_t sig_idx = 0;
+    bool is_struct_str = false;
+  };
+  std::vector<uint32_t> gc_known_embedded_offsets_;
+  std::vector<GcRootSignal> gc_root_hvl_signals_;
+  std::vector<uint32_t> gc_sva_monitors_with_locals_;
+  std::vector<uint32_t> gc_hvl_procs_;
+  uint64_t gc_next_threshold_ = kDefaultHvlGcThreshold;
 
   VcdWriter vcd;
   std::string stdout_buf;
@@ -626,22 +659,61 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   bool final_stop_requested = false;
   bool time_slot_settled = false;
   bool preponed_captured = false;
+  bool preponed_synced_once_ = false;
   bool needs_preponed_signals = false;
   bool needs_preponed_arrays = false;
   bool pre_timestep_ran_at_now = false;
   bool active_slice_interactive = false;
+
+  [[nodiscard]] bool WantsBranchDecisions() const noexcept {
+    return owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr &&
+           owner_kernel_->hook_->WantsBranchDecisions();
+  }
+
+  void RegisterGcHvlProc(ProcessId pid) {
+    if (!pid.IsValid() || pid.Index() >= procs.size()) {
+      return;
+    }
+    ProcRuntime& pr = procs[pid.Index()];
+    if (!pr.gc_registered) {
+      pr.gc_registered = true;
+      gc_hvl_procs_.push_back(pid.raw);
+    }
+  }
 
   void CapturePreponedState(const StateBuffer& state) {
     if (!needs_preponed_signals && !needs_preponed_arrays) {
       preponed_captured = false;
       return;
     }
-    if (needs_preponed_arrays) {
-      preponed_state.CopyAllPlanesFrom(state);
+    const auto t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                           : std::chrono::steady_clock::time_point{};
+    size_t synced_sigs = 0u;
+    if (!preponed_synced_once_) {
+      if (needs_preponed_arrays) {
+        preponed_state.CopyAllPlanesFrom(state);
+      } else {
+        preponed_state.CopySignalPlanesFrom(state);
+      }
+      if (state.HasDirtyTracking()) {
+        state.ResetDirtyTracking();
+      }
+      preponed_synced_once_ = true;
+      synced_sigs = state.SignalCount();
+    } else if (needs_preponed_arrays) {
+      synced_sigs = preponed_state.SyncAllPlanesFrom(state, true);
     } else {
-      preponed_state.CopySignalPlanesFrom(state);
+      synced_sigs = preponed_state.SyncSignalPlanesFrom(state);
     }
     preponed_captured = true;
+    if (phase_profile_enabled_) [[unlikely]] {
+      const auto dt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::steady_clock::now() - t0)
+                                                .count());
+      phase_stats_.preponed_sync_ns += dt;
+      ++phase_stats_.preponed_sync_calls;
+      phase_stats_.total_dirty_signals_synced += synced_sigs;
+    }
   }
 
   /// @brief Statement-boundary GC safe point (inline fast-path check).
@@ -653,7 +725,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     if (!opts.enable_hvl_gc || opts.hvl_gc_threshold == 0u) {
       return;
     }
-    if (hvl_heap.AllocsSinceGc() >= opts.hvl_gc_threshold) [[unlikely]] {
+    if (hvl_heap.AllocsSinceGc() >= gc_next_threshold_) [[unlikely]] {
       (void)CollectGarbageNow();
     }
   }
@@ -726,6 +798,14 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     }
     if (expected_kind.has_value() && pr.wait_kind != *expected_kind) {
       return false;
+    }
+    ++pr.wait_gen;
+    pr.waiting_on_static_event = false;
+    pr.waiting_delay_time = UINT64_MAX;
+    pr.waiting_sva_mon = UINT32_MAX;
+    pr.await_target = ProcessId::Invalid();
+    if (!pr.waiting_signals.empty()) {
+      ClearProcessDynamicWaitsAfterWake(pid);
     }
     pr.lifecycle = ProcLifecycle::kReady;
     pr.wait_kind = ProcWaitKind::kNone;
@@ -834,6 +914,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   Kernel* owner_kernel_ = nullptr;
   ProcessId current_proc_ = ProcessId::Invalid();
   ScopeId current_exec_scope_ = ScopeId::Invalid();
+  ScopeId current_scope_override_ = ScopeId::Invalid();
   ObjectId current_this_ = ObjectId::Invalid();
   size_t uvm_dpi_arg_idx_ = 0;
   std::vector<std::string> uvm_dpi_regex_patterns_;
@@ -1283,6 +1364,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                          bool parent_reactive, ScopeId parent_prog, bool& suspended);
   void DisableNamedBlock(const ir::SimDesign& design, ProcessId caller_pid,
                          std::string_view target_block);
+  void RegisterDynamicWaiter(ProcessId pid, SignalId sig, ir::IrEdge edge,
+                             const ir::IrExpr* iff_expr = nullptr);
+  void ClearProcessDynamicWaitsAfterWake(ProcessId pid);
   void CancelAllProcessWaits(ProcessId pid);
   void DrainSemaphoreWaiters(SemaphoreSlot& sem);
   void DrainAllSemaphores();
@@ -1338,7 +1422,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                const ir::IrStmt* stmt, std::vector<Logic4>& locs, uint64_t now);
   void ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,
                          uint64_t now, const std::vector<Logic4>* locals_override = nullptr,
-                         const std::string* sampled_display = nullptr);
+                         const std::string* sampled_display = nullptr,
+                         ScopeId scope = ScopeId::Invalid(), std::string_view sub_path = {});
   void ApplySvaMatchItems(const ir::SimDesign& design, const StateBuffer& st,
                           const ir::SimConcurrentAssert& a,
                           const std::vector<ir::SvaLocalAssignIr>& items, std::vector<Logic4>& locs,
@@ -1367,7 +1452,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuffer& state, uint32_t aid,
                                uint64_t now);
   void ExecSvaMatchCallStmt(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,
-                            const std::vector<Logic4>& locals, uint64_t now);
+                            const std::vector<Logic4>& locals, uint64_t now,
+                            ScopeId scope = ScopeId::Invalid());
   void FlushPendingSvaMatchCalls(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
   void CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                     uint64_t now);
@@ -1383,11 +1469,14 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                                     const std::string& resolved_label) const;
   AssertionStats& EnsureAssertionStats(std::string_view label, std::string_view kind,
                                        bool is_concurrent);
+  AssertionStats& MonitorAssertionStats(uint32_t aid, const ir::SimConcurrentAssert& a,
+                                        std::string_view kind_override = {});
   [[nodiscard]] Result<Logic4> ReadEffectiveSignal(const StateBuffer& state, SignalId sig) const {
-    if (sva_read_overlay_ != nullptr) {
-      if (const auto it = sva_read_overlay_->signals.find(sig.raw);
-          it != sva_read_overlay_->signals.end()) {
-        return it->second;
+    if (sva_read_overlay_ != nullptr && !sva_read_overlay_->signal_vals.empty()) {
+      if (const auto it = sva_tracked_sig_to_slot_.find(sig.raw);
+          it != sva_tracked_sig_to_slot_.end() &&
+          it->second < sva_read_overlay_->signal_vals.size()) {
+        return sva_read_overlay_->signal_vals[it->second];
       }
     }
     return state.ReadEffective(sig);
@@ -1611,6 +1700,13 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   // Profiler, dump control, and transaction streams (`kernel_profiler_debug.cpp`,
   // `kernel_dump_tr.cpp`)
   void InitProfiler(const ir::SimDesign& design, const RunOptions& opts);
+  void InitPhaseProfiler(const RunOptions& opts);
+  void MaybeEmitPhaseHeartbeat(uint64_t sim_now);
+  void InitGcRoots(const ir::SimDesign& design, const RunOptions& opts);
+  void RebuildGcHvlProcs(const ir::SimDesign& design);
+  void RegisterEventCovTrigger(const ir::SimDesign& design, uint32_t cg_handle, uint32_t cg_id);
+  void RebuildEventCovBySignal(const ir::SimDesign& design);
+  void SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, StateBuffer& state);
   void RecordProcessProfile(ProcessId pid, uint64_t elapsed_ns) noexcept;
   void RecordConstraintProfile(std::string_view class_name, bool sat, uint64_t elapsed_ns);
   void RecordClassAlloc(ClassId cid) noexcept;

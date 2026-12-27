@@ -765,17 +765,17 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
     }
     if (auto base_lv = EvalStaticLogic(*ix->base, sidx, fb); base_lv.has_value()) {
       if (auto idx_v = EvalStaticI64(*ix->index, sidx, fb); idx_v.has_value()) {
-        int32_t base_lsb = 0;
-        bool base_desc = true;
-        if (const auto* bid = std::get_if<lang::IdentExpr>(&ix->base->node); bid != nullptr) {
-          LookupParamPackedBounds(*bid, sidx, base_lsb, base_desc);
-        }
-        int64_t pos = 0;
-        const bool pos_ok =
-            base_desc ? CheckedSubI64(*idx_v, base_lsb, pos) : CheckedSubI64(base_lsb, *idx_v, pos);
-        Logic4 res = Logic4::Zero(1u, false);
-        if (pos_ok && pos >= 0 && static_cast<uint64_t>(pos) < base_lv->Width()) {
-          res.SetBit(0u, base_lv->Bit(static_cast<uint32_t>(pos)));
+        const std::optional<size_t> opt_sidx =
+            (sidx < scopes_.size()) ? std::optional<size_t>{sidx} : std::nullopt;
+        const OuterPackedDim dim = ResolveOuterPackedDim(*ix->base, opt_sidx, fb, current_pkg_ctx_);
+        const int64_t pos =
+            SafePackedConstBitLsb(*idx_v, dim.dim_lsb, dim.dim_descending, dim.elem_width);
+        const uint32_t ew = std::max<uint32_t>(1u, dim.elem_width);
+        Logic4 res = Logic4::Zero(ew, dim.elem_signed);
+        for (uint32_t b = 0u; b < ew; ++b) {
+          const int64_t bit_pos = pos + static_cast<int64_t>(b);
+          if (bit_pos >= 0 && static_cast<uint64_t>(bit_pos) < base_lv->Width())
+            res.SetBit(b, base_lv->Bit(static_cast<uint32_t>(bit_pos)));
         }
         return res;
       }

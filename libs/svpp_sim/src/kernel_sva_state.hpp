@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -66,7 +67,7 @@ struct GatedPastSite {
 /// Sparse historical snapshot captured at sampled clock ticks (and at `t = 0`)
 /// for `$past`/`$rose`/`$fell`/`$stable`/`$changed` evaluation.
 struct SvaSampledSnapshot {
-  std::unordered_map<uint32_t, Logic4> signals;
+  std::vector<Logic4> signal_vals;  ///< Flat values indexed by `sva_tracked_sig_to_slot_`.
   std::unordered_map<uint32_t, std::vector<Logic4>> arrays;
   std::shared_ptr<const StateBuffer> fallback_full;
 };
@@ -101,6 +102,7 @@ struct SvaRuntimeState {
     SvaMonitorState& operator=(SvaMonitorState&&) = default;
 
     uint32_t cycle = 0;
+    size_t stats_idx = std::numeric_limits<size_t>::max();
     SvaControlState ctl;
     std::vector<SvaPropAttempt> prop_attempts;
     std::vector<SvaMultiClkAttemptPtr> multiclk_attempts;
@@ -112,6 +114,7 @@ struct SvaRuntimeState {
   struct QueuedSvaMatchCall {
     const ir::IrStmt* stmt = nullptr;
     std::vector<Logic4> locals;
+    ScopeId scope = ScopeId::Invalid();
   };
 
   std::vector<SvaMonitorState> sva_monitors;
@@ -122,6 +125,7 @@ struct SvaRuntimeState {
   std::vector<std::vector<uint32_t>> sva_by_clock;
   std::vector<std::vector<uint32_t>> sva_by_async_abort;
   std::vector<uint32_t> pending_sva_ticks;
+  std::vector<uint8_t> pending_sva_tick_queued_;
   std::vector<ir::SvaClockEvent> fired_sva_clocks;
   std::vector<QueuedSvaMatchCall> pending_sva_match_calls;
   const SvaHistoryRing* active_sva_history_ = nullptr;
@@ -133,8 +137,33 @@ struct SvaRuntimeState {
   bool needs_sampled_history_ = false;
   bool sva_history_needs_full_signals_ = false;
   bool sva_history_needs_full_arrays_ = false;
+  bool trace_vacuous_asserts_ = false;
   std::vector<SignalId> sva_history_signals_;
+  std::unordered_map<uint32_t, uint32_t> sva_tracked_sig_to_slot_;
   std::vector<ArrayId> sva_history_arrays_;
+
+  void QueuePendingSvaTick(uint32_t aid) {
+    if (aid >= pending_sva_tick_queued_.size()) {
+      pending_sva_tick_queued_.resize(static_cast<size_t>(aid) + 1u, 0u);
+    }
+    if (pending_sva_tick_queued_[aid] == 0u) {
+      pending_sva_tick_queued_[aid] = 1u;
+      pending_sva_ticks.push_back(aid);
+    }
+  }
+
+  [[nodiscard]] bool IsSvaTickPending(uint32_t aid) const noexcept {
+    return aid < pending_sva_tick_queued_.size() && pending_sva_tick_queued_[aid] != 0u;
+  }
+
+  void ClearPendingSvaTicks() noexcept {
+    for (uint32_t aid : pending_sva_ticks) {
+      if (aid < pending_sva_tick_queued_.size()) {
+        pending_sva_tick_queued_[aid] = 0u;
+      }
+    }
+    pending_sva_ticks.clear();
+  }
   std::vector<GatedPastSite> gated_past_sites;
   std::unordered_map<uint64_t, std::vector<size_t>> gated_past_by_clock;
   std::unordered_map<const ir::SysFuncIrExpr*, size_t> gated_past_by_node;

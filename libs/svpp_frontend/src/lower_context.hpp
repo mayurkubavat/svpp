@@ -323,8 +323,35 @@ class ScopedValue {
   T prev_;
 };
 
-/// RAII guard pushing and restoring `Lowerer::active_gen_ctx_` while lowering generate items.
-using ScopedGenCtx = ScopedValue<const lang::GenerateContext*>;
+/// RAII guard pushing and restoring `Lowerer::active_gen_ctx_` and `Lowerer::active_gen_scope_`.
+class ScopedGenCtx {
+ public:
+  ScopedGenCtx(const lang::GenerateContext*& ctx_slot, std::optional<size_t>& scope_slot,
+               const lang::GenerateContext* next_ctx, std::optional<size_t> next_scope) noexcept
+      : ctx_slot_(ctx_slot), scope_slot_(scope_slot), prev_ctx_(ctx_slot), prev_scope_(scope_slot) {
+    ctx_slot_ = next_ctx;
+    scope_slot_ = (next_ctx != nullptr) ? next_scope : std::nullopt;
+  }
+  ~ScopedGenCtx() noexcept {
+    ctx_slot_ = prev_ctx_;
+    scope_slot_ = prev_scope_;
+  }
+  ScopedGenCtx(const ScopedGenCtx&) = delete;
+  ScopedGenCtx& operator=(const ScopedGenCtx&) = delete;
+
+ private:
+  const lang::GenerateContext*& ctx_slot_;
+  std::optional<size_t>& scope_slot_;
+  const lang::GenerateContext* prev_ctx_;
+  std::optional<size_t> prev_scope_;
+};
+
+/// Result of innermost-first generate-scoped signal/array binding lookup.
+struct ScopeBinding {
+  std::optional<SignalId> signal;
+  std::optional<ArrayId> array;
+  const lang::ResolvedType* type = nullptr;
+};
 
 /// RAII guard pushing and restoring `Lowerer::current_pkg_ctx_`.
 using ScopedPkgCtx = ScopedValue<std::string>;

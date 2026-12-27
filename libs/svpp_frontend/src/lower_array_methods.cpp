@@ -146,19 +146,19 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
       }
     }
     if (!matched && sidx.has_value()) {
-      if (const auto aid = LookupScopeArray(*sidx, id->name); aid.has_value()) {
-        const ir::SimArray& arr = design_.arrays[aid->Index()];
+      const ScopeBinding b = LookupScopeBinding(*sidx, id->name);
+      if (b.array.has_value()) {
+        const ir::SimArray& arr = design_.arrays[b.array->Index()];
         matched = true;
-        rec.fixed_array = *aid;
+        rec.fixed_array = *b.array;
         rec.elem_width = arr.elem_width;
         rec.elem_signed = arr.elem_signed;
         rec.elem_four_state = arr.elem_four_state;
-        if (const auto atit = scopes_[*sidx].array_elem_types.find(id->name);
-            atit != scopes_[*sidx].array_elem_types.end()) {
-          rec.elem_rt = atit->second;
+        if (b.type != nullptr) {
+          rec.elem_rt = *b.type;
         }
-      } else if (const auto sig = LookupScopeSignal(*sidx, id->name); sig.has_value()) {
-        const ir::SimSignal& s = design_.signals[sig->Index()];
+      } else if (b.signal.has_value()) {
+        const ir::SimSignal& s = design_.signals[b.signal->Index()];
         if (s.hvl_kind == ir::HvlKind::kQueue || s.hvl_kind == ir::HvlKind::kDynArray ||
             s.hvl_kind == ir::HvlKind::kAssocArray) {
           matched = true;
@@ -169,10 +169,9 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
           rec.elem_is_real = s.hvl_elem_is_real;
           rec.index_is_string = (s.hvl_kind == ir::HvlKind::kAssocArray) && s.hvl_key_is_string;
           rec.elem_class_id = s.class_id;
-          if (const auto stit = scopes_[*sidx].signal_types.find(id->name);
-              stit != scopes_[*sidx].signal_types.end()) {
-            rec.elem_rt = stit->second;
-            rec.elem_four_state = stit->second.four_state;
+          if (b.type != nullptr) {
+            rec.elem_rt = *b.type;
+            rec.elem_four_state = b.type->four_state;
           }
         }
       }
@@ -506,19 +505,19 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
       }
     }
     if (!matched && !is_assoc && sidx.has_value()) {
-      if (const auto aid = LookupScopeArray(*sidx, id->name); aid.has_value()) {
-        const ir::SimArray& arr = design_.arrays[aid->Index()];
+      const ScopeBinding b = LookupScopeBinding(*sidx, id->name);
+      if (b.array.has_value()) {
+        const ir::SimArray& arr = design_.arrays[b.array->Index()];
         matched = true;
-        rec.fixed_array = *aid;
+        rec.fixed_array = *b.array;
         rec.elem_width = arr.elem_width;
         rec.elem_signed = arr.elem_signed;
         rec.elem_four_state = arr.elem_four_state;
-        if (const auto atit = scopes_[*sidx].array_elem_types.find(id->name);
-            atit != scopes_[*sidx].array_elem_types.end()) {
-          rec.elem_rt = atit->second;
+        if (b.type != nullptr) {
+          rec.elem_rt = *b.type;
         }
-      } else if (const auto sig = LookupScopeSignal(*sidx, id->name); sig.has_value()) {
-        const ir::SimSignal& s = design_.signals[sig->Index()];
+      } else if (b.signal.has_value()) {
+        const ir::SimSignal& s = design_.signals[b.signal->Index()];
         if (s.hvl_kind == ir::HvlKind::kAssocArray) {
           is_assoc = true;
         } else if (s.hvl_kind == ir::HvlKind::kQueue || s.hvl_kind == ir::HvlKind::kDynArray) {
@@ -528,10 +527,9 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
           rec.elem_signed = s.hvl_elem_signed;
           rec.elem_is_string = s.hvl_elem_is_string;
           rec.elem_class_id = s.class_id;
-          if (const auto stit = scopes_[*sidx].signal_types.find(id->name);
-              stit != scopes_[*sidx].signal_types.end()) {
-            rec.elem_rt = stit->second;
-            rec.elem_four_state = stit->second.four_state;
+          if (b.type != nullptr) {
+            rec.elem_rt = *b.type;
+            rec.elem_four_state = b.type->four_state;
           }
         }
       }

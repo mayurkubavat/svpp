@@ -313,19 +313,18 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
       }
     }
     if (sidx.has_value() && id->scope_chain.empty() && id->package_scope.empty()) {
-      const ScopeContext& sc = scopes_[*sidx];
-      if (const auto it = sc.signals.find(id->name); it != sc.signals.end()) {
-        if (const auto* r = by_id(design_.signals[it->second.Index()].class_id)) {
+      if (const auto sig = LookupScopeSignal(*sidx, id->name); sig.has_value()) {
+        if (const auto* r = by_id(design_.signals[sig->Index()].class_id)) {
           return r;
         }
       }
-      if (const auto tit = sc.signal_types.find(id->name); tit != sc.signal_types.end()) {
-        if (const auto* r = by_name(tit->second.type_name)) {
+      if (const auto* st = LookupScopeSignalType(*sidx, id->name); st != nullptr) {
+        if (const auto* r = by_name(st->type_name)) {
           return r;
         }
       }
-      if (const auto atit = sc.array_elem_types.find(id->name); atit != sc.array_elem_types.end()) {
-        if (const auto* r = by_name(atit->second.type_name)) {
+      if (const auto* art = LookupScopeArrayElemType(*sidx, id->name); art != nullptr) {
+        if (const auto* r = by_name(art->type_name)) {
           return r;
         }
       }
@@ -596,7 +595,8 @@ std::optional<lang::ResolvedType> Lowerer::ResolveCrvBasePackedType(
       inner_rt.width = outer_rt->packed_elem_width;
       inner_rt.msb = outer_rt->packed_dims[1].first;
       inner_rt.lsb = outer_rt->packed_dims[1].second;
-      inner_rt.is_signed = outer_rt->is_signed;
+      inner_rt.is_signed = (outer_rt->packed_elem_signed_mask & 1ULL) != 0u;
+      inner_rt.packed_elem_signed_mask = outer_rt->packed_elem_signed_mask >> 1u;
       return valid_packed(inner_rt);
     }
   }
@@ -649,20 +649,25 @@ std::optional<lang::ResolvedType> Lowerer::ResolveCrvBasePackedType(
       if (const auto it = fb->static_types.find(id->name); it != fb->static_types.end())
         return valid_packed(it->second);
     }
-    if (sidx.has_value())
-      if (const auto sid = LookupScopeSignal(*sidx, id->name);
-          sid.has_value() && sid->Index() < design_.signals.size()) {
-        const ir::SimSignal& sig = design_.signals[sid->Index()];
-        if (sig.hvl_kind == ir::HvlKind::kNone && sig.width > 0u) {
-          lang::ResolvedType rt;
-          rt.is_packed = true;
-          rt.width = sig.width;
-          rt.msb = sig.msb;
-          rt.lsb = sig.lsb;
-          rt.is_signed = sig.is_signed;
-          return valid_packed(rt);
+    if (sidx.has_value()) {
+      if (const ScopeBinding b = LookupScopeBinding(*sidx, id->name);
+          b.signal.has_value() && b.signal->Index() < design_.signals.size()) {
+        const ir::SimSignal& sig = design_.signals[b.signal->Index()];
+        if (sig.hvl_kind == ir::HvlKind::kNone) {
+          if (b.type != nullptr)
+            return valid_packed(*b.type);
+          if (sig.width > 0u) {
+            lang::ResolvedType rt;
+            rt.is_packed = true;
+            rt.width = sig.width;
+            rt.msb = sig.msb;
+            rt.lsb = sig.lsb;
+            rt.is_signed = sig.is_signed;
+            return valid_packed(rt);
+          }
         }
       }
+    }
   }
   return std::nullopt;
 }
@@ -685,15 +690,21 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerCrvPackedBitOrSlice(
 
   // Case 1: Bit-select (`base[idx]`).
   if (!slice_kind.has_value()) {
+    const bool elem_signed = rt_opt.has_value() && ((rt_opt->packed_elem_signed_mask & 1ULL) != 0u);
+    auto wrap_signed = [&](ir::ConstraintExprPtr e, uint32_t w) {
+      return elem_signed ? CrvPureCastFor(std::move(e), w, true) : std::move(e);
+    };
     if (const auto ci = CrvPureConstI64(idx_or_lhs); ci.has_value()) {
       if (rt_opt.has_value()) {
         if (const auto mapped = MapPackedBitIndex(*rt_opt, *ci)) {
-          return CrvPureFoldSlice(std::move(base_e), mapped->first, mapped->second, loc);
+          const uint32_t sw = mapped->first - mapped->second + 1u;
+          return wrap_signed(
+              CrvPureFoldSlice(std::move(base_e), mapped->first, mapped->second, loc), sw);
         }
         const uint32_t oob_w = (rt_opt->packed_elem_width > 0u && rt_opt->packed_dims.size() == 2u)
                                    ? rt_opt->packed_elem_width
                                    : 1u;
-        return mk(ir::CConstExpr{Logic4::Zero(oob_w, false)});
+        return mk(ir::CConstExpr{Logic4::Zero(oob_w, elem_signed)});
       }
       if (*ci < 0 || *ci >= static_cast<int64_t>(base_w)) {
         return mk(ir::CConstExpr{Logic4::Zero(1u, false)});
@@ -705,9 +716,10 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerCrvPackedBitOrSlice(
     // `std::nullopt` fallback never dereferences a moved-from pointer.
     if (rt_opt.has_value()) {
       if (auto dyn = BuildDynamicShift(*rt_opt, idx_or_lhs, std::nullopt, loc)) {
-        return CrvPureFoldSlice(
-            CrvPureFoldB(ir::CBinaryOp::kShr, std::move(base_e), std::move(dyn->first), loc),
-            dyn->second - 1u, 0u, loc);
+        return wrap_signed(CrvPureFoldSlice(CrvPureFoldB(ir::CBinaryOp::kShr, std::move(base_e),
+                                                         std::move(dyn->first), loc),
+                                            dyn->second - 1u, 0u, loc),
+                           dyn->second);
       }
     }
     return CrvPureFoldSlice(

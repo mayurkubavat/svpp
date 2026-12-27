@@ -393,14 +393,13 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         }
       }
       if (unqualified && sidx.has_value()) {
-        if (const auto sit = scopes_[*sidx].signals.find(hid->name);
-            sit != scopes_[*sidx].signals.end()) {
-          const ir::SimSignal& sig = design_.signals[sit->second.Index()];
+        if (const ScopeBinding b = LookupScopeBinding(*sidx, hid->name); b.signal.has_value()) {
+          const ir::SimSignal& sig = design_.signals[b.signal->Index()];
           if (is_hvl_coll(sig.hvl_kind)) {
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
             return make_idx_lv(
                 ir::HvlIndexLval{
-                    .handle_sig = sit->second, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
+                    .handle_sig = *b.signal, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
                 sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string,
                 sig.class_id, sig.hvl_elem_kind);
           }
@@ -547,7 +546,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     if (arr_id.has_value()) {
       const ir::SimArray& arr = design_.arrays[arr_id->Index()];
       const size_t ndims = arr.dims.size();
-      if (idx_exprs.size() >= ndims) {
+      if (idx_exprs.size() == ndims) {
         std::vector<ir::IrExprPtr> ir_indices;
         for (size_t d = 0; d < ndims; ++d) {
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ie,
@@ -556,7 +555,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         }
         const auto& types = scopes_[arr.scope.Index()].array_elem_types;
         const auto elem = types.find(arr.name);
-        ir::IrLvalue lv{
+        return ir::IrLvalue{
             .target =
                 ir::ArrayLval{
                     .array = *arr_id, .indices = std::move(ir_indices), .slice = std::nullopt},
@@ -565,22 +564,6 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .four_state = arr.elem_four_state,
             .is_real = elem != types.end() && elem->second.kind == lang::BaseTypeKind::kReal,
         };
-        if (idx_exprs.size() > ndims) {
-          if (lv.is_real) {
-            return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                               "packed select on a real is illegal", expr.loc));
-          }
-          // Extra trailing bit-select on array element `arr[i][bit]`.
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr bit_e,
-                                LowerExpr(*idx_exprs[ndims], sidx, fb, nullptr, current_pkg_ctx_));
-          if (IsRealOperand(*bit_e, fb)) {
-            return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                               "real index is illegal in a packed select",
-                                               idx_exprs[ndims]->loc));
-          }
-          ComposeSliceOntoLval(lv, 0, 1, std::move(bit_e));
-        }
-        return lv;
       }
     }
 
@@ -614,6 +597,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       }
       ComposeSliceOntoLval(base_lv, 0, dim.elem_width, std::move(dyn_idx));
     }
+    base_lv.is_signed = dim.elem_signed;
     return base_lv;
   }
 

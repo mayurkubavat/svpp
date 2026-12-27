@@ -47,6 +47,7 @@ lang::ResolvedType ResolvedTypeFromStructField(const lang::ResolvedStructField& 
   rt.is_signed = sf.is_signed;
   rt.four_state = sf.four_state;
   rt.packed_elem_width = sf.packed_elem_width;
+  rt.packed_elem_signed_mask = sf.packed_elem_signed_mask;
   rt.packed_dims = sf.packed_dims;
   rt.struct_fields = sf.sub_fields;
   if (sf.packed_dims.size() == 1u) {
@@ -361,15 +362,21 @@ CEPtr CrvPureEvalIndexExpr(const lang::Expr& base_ast, CEPtr be, CEPtr ie, const
     return nullptr;
   }
   if (auto tb = ResolveTypedBase(base_ast, vtypes); tb.has_value()) {
+    const bool es = (tb->field_rt.packed_elem_signed_mask & 1ULL) != 0u;
+    auto wrap = [&](CEPtr e, uint32_t w) {
+      return (e && es) ? CrvPureCastFor(std::move(e), w, true) : std::move(e);
+    };
     if (const auto bi = CrvPureConstI64(ie)) {
       const auto mapped = MapPackedBitIndex(tb->field_rt, *bi);
-      return mapped ? CrvPureFoldSlice(std::move(be), mapped->first, mapped->second, loc) : nullptr;
+      return mapped ? wrap(CrvPureFoldSlice(std::move(be), mapped->first, mapped->second, loc),
+                           mapped->first - mapped->second + 1u)
+                    : nullptr;
     }
-    if (auto dyn = BuildDynamicShift(tb->field_rt, std::move(ie), std::nullopt, loc)) {
-      return CrvPureFoldSlice(
-          CrvPureFoldB(ir::CBinaryOp::kShr, std::move(be), std::move(dyn->first), loc),
-          dyn->second - 1u, 0u, loc);
-    }
+    if (auto dyn = BuildDynamicShift(tb->field_rt, std::move(ie), std::nullopt, loc))
+      return wrap(CrvPureFoldSlice(
+                      CrvPureFoldB(ir::CBinaryOp::kShr, std::move(be), std::move(dyn->first), loc),
+                      dyn->second - 1u, 0u, loc),
+                  dyn->second);
     return nullptr;
   }
   if (const auto* bix = std::get_if<lang::IndexExpr>(&base_ast.node); bix && bix->base) {

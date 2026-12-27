@@ -76,6 +76,7 @@ struct OuterPackedDim {
   uint32_t elem_width = 1;     ///< Bit width of one element in the outermost packed dimension.
   int32_t dim_lsb = 0;         ///< Declared right bound (`lsb`) of the outermost packed dimension.
   bool dim_descending = true;  ///< True when `left >= right` for the outermost packed dimension.
+  bool elem_signed = false;    ///< True when indexing this outer dim yields a signed element.
 };
 
 /// Sentinel negative bit LSB guaranteed out-of-bounds for any packed vector.
@@ -1078,9 +1079,15 @@ class Lowerer {
                           std::vector<ir::IrExprPtr>& out_args,
                           std::vector<std::optional<ir::IrLvalue>>& out_lvals,
                           std::optional<uint32_t> callee_sub_id = std::nullopt);
+  [[nodiscard]] const lang::GenerateContext* ActiveGenCtxForScope(size_t sidx) const noexcept;
+  [[nodiscard]] ScopeBinding LookupScopeBinding(size_t sidx, const std::string& name) const;
   [[nodiscard]] std::optional<SignalId> LookupScopeSignal(size_t sidx,
                                                           const std::string& name) const;
   [[nodiscard]] std::optional<ArrayId> LookupScopeArray(size_t sidx, const std::string& name) const;
+  [[nodiscard]] const lang::ResolvedType* LookupScopeSignalType(size_t sidx,
+                                                                const std::string& name) const;
+  [[nodiscard]] const lang::ResolvedType* LookupScopeArrayElemType(size_t sidx,
+                                                                   const std::string& name) const;
   [[nodiscard]] const lang::ConstValue* LookupScopeParam(size_t sidx,
                                                          const std::string& name) const;
   [[nodiscard]] static std::string_view LogicalModuleName(std::string_view raw) noexcept;
@@ -1113,6 +1120,7 @@ class Lowerer {
   const lang::ElaboratedDesign& elab_;
   DiagnosticBag* diags_ = nullptr;
   mutable const lang::GenerateContext* active_gen_ctx_ = nullptr;
+  mutable std::optional<size_t> active_gen_scope_;
   ir::SimDesign design_;
   std::vector<ScopeContext> scopes_;
   std::unordered_map<const lang::ElaboratedInstance*, size_t> scope_by_elab_;

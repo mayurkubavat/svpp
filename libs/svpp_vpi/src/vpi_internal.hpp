@@ -284,6 +284,9 @@ struct VpiSession::Impl final : public sim::PhaseHook,
                      ProcessId driver) override;
   void OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr, uint32_t linear_idx,
                           const Logic4& value, ProcessId driver) override;
+  [[nodiscard]] bool WantsBranchDecisions() const noexcept override {
+    return prev_hook != nullptr && prev_hook->WantsBranchDecisions();
+  }
   void OnBranchDecision(const sim::BranchDecision& decision) override {
     if (prev_hook != nullptr) {
       prev_hook->OnBranchDecision(decision);

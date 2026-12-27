@@ -138,7 +138,9 @@ void Kernel::Impl::SpawnForkChildren(const ir::ForkIrStmt& node, ProcessId paren
     child.rng_initialized = true;
     child.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = br.get()});
     procs.push_back(std::move(child));
+    RegisterGcHvlProc(child_pid);
     if (parent_pid.IsValid() && parent_pid.Index() < procs.size()) {
+      RegisterGcHvlProc(parent_pid);
       procs[parent_pid.Index()].AddChildProc(child_pid);
     }
     EnqueueActive(child_pid);
@@ -160,32 +162,49 @@ void Kernel::Impl::CancelAllProcessWaits(ProcessId pid) {
     return;
   }
   ProcRuntime& pr = procs[pid.Index()];
+  ++pr.wait_gen;
+  pr.waiting_on_static_event = false;
   switch (pr.wait_kind) {
     case ProcWaitKind::kNone:
       break;
     case ProcWaitKind::kEvent:
       hvl_heap.CancelWaiter(pid);
-      for (auto& dw_list : dynamic_waiters) {
-        std::erase_if(dw_list, [pid](const DynamicWaiter& dw) { return dw.proc == pid; });
+      for (SignalId sig : pr.waiting_signals) {
+        if (sig.IsValid() && sig.Index() < dynamic_waiters.size()) {
+          std::erase_if(dynamic_waiters[sig.Index()],
+                        [pid](const DynamicWaiter& dw) { return dw.proc == pid; });
+        }
       }
-      for (auto& mon : sva_monitors) {
-        std::erase(mon.event_waiters, pid);
+      pr.waiting_signals.clear();
+      if (pr.waiting_sva_mon < sva_monitors.size()) {
+        std::erase(sva_monitors[pr.waiting_sva_mon].event_waiters, pid);
       }
+      pr.waiting_sva_mon = UINT32_MAX;
       break;
     case ProcWaitKind::kCycleDelay:
-      for (auto& dw_list : dynamic_waiters) {
-        std::erase_if(dw_list, [pid](const DynamicWaiter& dw) { return dw.proc == pid; });
+      for (SignalId sig : pr.waiting_signals) {
+        if (sig.IsValid() && sig.Index() < dynamic_waiters.size()) {
+          std::erase_if(dynamic_waiters[sig.Index()],
+                        [pid](const DynamicWaiter& dw) { return dw.proc == pid; });
+        }
       }
+      pr.waiting_signals.clear();
       break;
     case ProcWaitKind::kDelay:
-      for (auto& [t, slot] : time_wheel) {
-        (void)t;
-        std::erase(slot.wake_procs, pid);
+      if (pr.waiting_delay_time != UINT64_MAX) {
+        if (auto it = time_wheel.find(pr.waiting_delay_time); it != time_wheel.end()) {
+          std::erase(it->second.wake_procs, pid);
+        }
+        pr.waiting_delay_time = UINT64_MAX;
+      } else {
+        for (auto& [t, slot] : time_wheel) {
+          (void)t;
+          std::erase(slot.wake_procs, pid);
+        }
       }
       break;
     case ProcWaitKind::kInactiveZero:
-      std::erase(inactive_queue, pid);
-      std::erase(re_inactive_queue, pid);
+      std::erase(pr.is_reactive ? re_inactive_queue : inactive_queue, pid);
       break;
     case ProcWaitKind::kFork:
       pr.waiting_fork_group = 0u;
@@ -199,15 +218,17 @@ void Kernel::Impl::CancelAllProcessWaits(ProcessId pid) {
       std::erase(cond_waiters, pid);
       break;
     case ProcWaitKind::kAwait:
-      for (ProcRuntime& other : procs) {
-        std::erase(other.await_waiters, pid);
+      if (pr.await_target.IsValid() && pr.await_target.Index() < procs.size()) {
+        std::erase(procs[pr.await_target.Index()].await_waiters, pid);
       }
+      pr.await_target = ProcessId::Invalid();
       break;
     case ProcWaitKind::kExpect:
-      for (auto& mon : sva_monitors) {
-        std::erase_if(mon.prop_attempts,
+      if (pr.waiting_sva_mon < sva_monitors.size()) {
+        std::erase_if(sva_monitors[pr.waiting_sva_mon].prop_attempts,
                       [pid](const SvaPropAttempt& att) { return att.expect_waiter == pid; });
       }
+      pr.waiting_sva_mon = UINT32_MAX;
       break;
     case ProcWaitKind::kWaitOrder:
       std::erase_if(wait_order_waiters, [pid](const WaitOrderWaiter& w) { return w.proc == pid; });

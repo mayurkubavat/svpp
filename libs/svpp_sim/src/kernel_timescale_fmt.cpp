@@ -113,6 +113,9 @@ std::string Kernel::Impl::FormatStructFields(const ir::SimDesign& design, const 
 }
 
 ScopeId Kernel::Impl::ActiveScopeId(const ir::SimDesign& design) const noexcept {
+  if (current_scope_override_.IsValid()) {
+    return current_scope_override_;
+  }
   if (current_proc_.IsValid()) {
     if (current_proc_.Index() < procs.size() &&
         procs[current_proc_.Index()].owner_scope.IsValid()) {

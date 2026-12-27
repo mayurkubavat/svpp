@@ -738,7 +738,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLower2dPackedOrArrayParamRval(
       .node = ir::SliceIrExpr{.base = std::move(*base_res),
                               .lsb_expr = std::move(lsb_e),
                               .width = dim.elem_width,
-                              .result_signed = false,
+                              .result_signed = dim.elem_signed,
                               .base_lsb = dim.dim_lsb,
                               .base_descending = dim.dim_descending,
                               .raw_zero_based = true},
