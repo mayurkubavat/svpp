@@ -461,13 +461,8 @@ std::vector<std::string> Lowerer::SuggestSubprogram(std::string_view needle,
         cands.push_back(k);
       }
     }
-    if (const auto pdit = elab_.packages.find(active_pkg);
-        pdit != elab_.packages.end() && pdit->second != nullptr) {
-      for (const lang::ModuleItem& item : pdit->second->items) {
-        const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-        if (imp == nullptr) {
-          continue;
-        }
+    if (const auto iit = pkg_imports_by_pkg_.find(active_pkg); iit != pkg_imports_by_pkg_.end()) {
+      for (const lang::ImportDecl* imp : iit->second.imports) {
         if (const auto ipit = pkg_subprograms_.find(imp->package_name);
             ipit != pkg_subprograms_.end()) {
           for (const auto& [k, _] : ipit->second) {

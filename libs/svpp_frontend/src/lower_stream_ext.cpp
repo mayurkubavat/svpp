@@ -357,16 +357,15 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBitsCall(const lang::CallE
           });
         }
       }
-      if (const auto pit = elab_.packages.find(pname); pit != elab_.packages.end()) {
-        for (const lang::ModuleItem& pitem : pit->second->items) {
-          if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
-              td != nullptr && td->name == id->name) {
-            const lang::ResolvedType rt = ResolveDataTypeFull(td->type, sidx);
-            return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                .node = ir::ConstExpr{.value = Logic4::FromU64(32u, rt.width, true)},
-                .loc = loc,
-            });
-          }
+      if (const auto pit = pkg_typedef_asts_by_pkg_.find(pname);
+          pit != pkg_typedef_asts_by_pkg_.end()) {
+        if (const auto tdit = pit->second.find(id->name);
+            tdit != pit->second.end() && tdit->second != nullptr) {
+          const lang::ResolvedType rt = ResolveDataTypeFull(tdit->second->type, sidx);
+          return std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node = ir::ConstExpr{.value = Logic4::FromU64(32u, rt.width, true)},
+              .loc = loc,
+          });
         }
       }
       return std::nullopt;
@@ -375,11 +374,9 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBitsCall(const lang::CallE
       if (auto found = search_pkg_typedef(target_pkg); found.has_value()) {
         return found;
       }
-      if (const auto pit = elab_.packages.find(target_pkg);
-          pit != elab_.packages.end() && pit->second != nullptr) {
-        for (const lang::ModuleItem& pitem : pit->second->items) {
-          if (const auto* imp = std::get_if<lang::ImportDecl>(&pitem.node);
-              imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == id->name)) {
+      if (const auto iit = pkg_imports_by_pkg_.find(target_pkg); iit != pkg_imports_by_pkg_.end()) {
+        for (const lang::ImportDecl* imp : iit->second.imports) {
+          if (imp->symbol_name == "*" || imp->symbol_name == id->name) {
             if (auto found = search_pkg_typedef(imp->package_name); found.has_value()) {
               return found;
             }

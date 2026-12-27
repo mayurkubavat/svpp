@@ -59,6 +59,8 @@ Status SaveElaboratedSnapshot(const ElaboratedSnapshot& snapshot,
                           snapshot.effective_compile_opts.features.enable_crv);
   yyjson_mut_obj_add_bool(doc, root, "enable_coverage",
                           snapshot.effective_compile_opts.features.enable_coverage);
+  yyjson_mut_obj_add_bool(doc, root, "vcs_compat_ops",
+                          snapshot.effective_compile_opts.vcs_compat_ops);
 
   yyjson_mut_val* lso = yyjson_mut_arr(doc);
   for (const std::string& lib : snapshot.library_search_order) {
@@ -298,6 +300,10 @@ Result<ElaboratedSnapshot> LoadElaboratedSnapshotMetaOnly(const std::filesystem:
   if (yyjson_val* ev = yyjson_obj_get(root, "enable_coverage");
       ev != nullptr && yyjson_is_bool(ev)) {
     snap.effective_compile_opts.features.enable_coverage = yyjson_get_bool(ev);
+  }
+  if (yyjson_val* vc = yyjson_obj_get(root, "vcs_compat_ops");
+      vc != nullptr && yyjson_is_bool(vc)) {
+    snap.effective_compile_opts.vcs_compat_ops = yyjson_get_bool(vc);
   }
   if (yyjson_val* lso = yyjson_obj_get(root, "library_search_order");
       lso != nullptr && yyjson_is_arr(lso)) {

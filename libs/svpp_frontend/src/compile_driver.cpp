@@ -150,6 +150,7 @@ CompileResult RunCompilePipeline(
   elab_opts.config_name = options.config_name;
   elab_opts.param_overrides = options.param_overrides;
   elab_opts.allow_no_modules = options.allow_no_modules;
+  elab_opts.vcs_compat = options.vcs_compat_ops;
   elab_opts.sources = res.sources.get();
 
   struct AstLifetimePin {
@@ -244,7 +245,7 @@ CompileResult RunCompilePipeline(
   }
   // ElaboratedDesign retains $unit classes and subprograms but omits variable declarations.
   // Borrow the parsed items for lowering while the compilation unit is still alive.
-  detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics);
+  detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics, options.vcs_compat_ops);
   auto design = lowerer.Run(cu->unit_items, prepared.tokens, net_types, &prepared.directives);
   if (!design.has_value() || res.diagnostics.HasErrors()) {
     if (!res.diagnostics.HasErrors() && !design.has_value()) {

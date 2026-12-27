@@ -574,9 +574,15 @@ void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& c
           Expr(a.expr_val.get());
     }
     void Chain(const lang::CompactVector<lang::ScopeSegment>& chain) {
-      for (const lang::ScopeSegment& seg : chain)
-        if (!seg.param_args.empty())
-          Args(seg.param_args), self.InstantiateNestedClassSpec(seg.name, seg.param_args);
+      for (size_t ci = 0u; ci < chain.size(); ++ci) {
+        const auto& seg = chain[ci];
+        if (!seg.param_args.empty()) {
+          Args(seg.param_args);
+          self.InstantiateNestedClassSpec(seg.name, seg.param_args);
+        } else {
+          self.InstantiateBareDefaultClassSpec(chain, ci, std::nullopt);
+        }
+      }
     }
     void Exprs(std::span<const lang::ExprPtr> v) {
       for (const auto& e : v)
@@ -762,12 +768,12 @@ void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& c
   const std::string owner_pkg =
       (cid.Index() < class_pkg_by_id_.size()) ? class_pkg_by_id_[cid.Index()] : current_pkg_ctx_;
   if (!owner_pkg.empty()) {
-    if (const auto pit = elab_.packages.find(owner_pkg);
-        pit != elab_.packages.end() && pit->second) {
-      for (const lang::ModuleItem& item : pit->second->items)
-        if (const auto* sub = std::get_if<lang::SubprogramDecl>(&item.node);
-            sub && sub->name.starts_with(oob_prefix))
+    if (const auto pit = pkg_oob_methods_by_class_.find(owner_pkg);
+        pit != pkg_oob_methods_by_class_.end()) {
+      if (const auto cit = pit->second.find(cls.name); cit != pit->second.end()) {
+        for (const lang::SubprogramDecl* sub : cit->second)
           sc.Sub(*sub);
+      }
     }
   } else {
     for (const auto& [uname, usub] : elab_.unit_subprograms)

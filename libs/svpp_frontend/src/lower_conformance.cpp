@@ -100,6 +100,84 @@ std::string_view GenPrefixOfInst(std::string_view inst_name) noexcept {
 
 }  // namespace
 
+void Lowerer::BuildPackageTypedefIndices() {
+  for (const auto& [pname, ptds] : elab_.package_typedefs) {
+    (void)pname;
+    for (const auto& [tname, trt] : ptds) {
+      all_package_typedefs_.try_emplace(tname, &trt);
+    }
+  }
+  for (const auto& [pname, pdecl] : elab_.packages) {
+    if (pdecl == nullptr) {
+      continue;
+    }
+    auto& by_pkg = pkg_typedef_asts_by_pkg_[pname];
+    auto& imp_idx = pkg_imports_by_pkg_[pname];
+    auto& oob_by_cls = pkg_oob_methods_by_class_[pname];
+    for (const lang::ModuleItem& pitem : pdecl->items) {
+      if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node); td != nullptr) {
+        if (td->type.kind == lang::BaseTypeKind::kNamed && td->type.package_name.empty() &&
+            td->type.type_name == td->name && td->type.class_param_args.empty()) {
+          continue;
+        }
+        by_pkg.try_emplace(td->name, td);
+        pkg_typedef_ast_by_name_.try_emplace(td->name, td);
+        if (!td->unpacked_dims.empty()) {
+          pkg_typedef_udims_by_name_.try_emplace(td->name, td);
+        }
+      } else if (const auto* imp = std::get_if<lang::ImportDecl>(&pitem.node); imp != nullptr) {
+        imp_idx.imports.push_back(imp);
+      } else if (const auto* exp = std::get_if<lang::PackageExportDecl>(&pitem.node);
+                 exp != nullptr) {
+        imp_idx.exports.push_back(exp);
+      } else if (const auto* sub = std::get_if<lang::SubprogramDecl>(&pitem.node); sub != nullptr) {
+        if (const size_t sep = sub->name.find("::"); sep != std::string::npos) {
+          oob_by_cls[sub->name.substr(0u, sep)].push_back(sub);
+        }
+      }
+    }
+  }
+  auto& unit_tds = pkg_typedef_asts_by_pkg_["$unit"];
+  for (const lang::ModuleItem& uitem : unit_items_) {
+    if (const auto* td = std::get_if<lang::TypedefDecl>(&uitem.node); td != nullptr) {
+      if (td->type.kind == lang::BaseTypeKind::kNamed && td->type.package_name.empty() &&
+          td->type.type_name == td->name && td->type.class_param_args.empty()) {
+        continue;
+      }
+      unit_tds.try_emplace(td->name, td);
+      pkg_typedef_ast_by_name_.try_emplace(td->name, td);
+      if (!td->unpacked_dims.empty()) {
+        pkg_typedef_udims_by_name_.try_emplace(td->name, td);
+      }
+    }
+  }
+}
+
+Result<ir::IrExprPtr> Lowerer::LowerCalleeDefaultArg(const PendingSubprogram& ps,
+                                                     const lang::Expr& expr,
+                                                     const lang::ResolvedType* arg_hint) {
+  const std::string callee_pkg =
+      !ps.pkg_name.empty()
+          ? ps.pkg_name
+          : ((ps.owner_class.IsValid() && ps.owner_class.Index() < class_pkg_by_id_.size())
+                 ? class_pkg_by_id_[ps.owner_class.Index()]
+                 : std::string{});
+  const ScopedPkgCtx pkg_guard(current_pkg_ctx_, callee_pkg);
+  const ScopedClassCtx cls_guard(current_class_, ps.owner_class);
+  const ScopedActiveLocalFrame fb_guard(nullptr);
+  const ScopedValue td_guard(block_typedefs_,
+                             std::unordered_map<std::string, lang::ResolvedType>{});
+  std::vector<lang::ImportDecl> callee_imps;
+  if (ps.decl != nullptr && !ps.decl->local_imports.empty()) {
+    callee_imps.assign(ps.decl->local_imports.begin(), ps.decl->local_imports.end());
+  }
+  const ScopedValue imp_guard(active_local_imports_,
+                              callee_imps.empty()
+                                  ? static_cast<const std::vector<lang::ImportDecl>*>(nullptr)
+                                  : &callee_imps);
+  return LowerExpr(expr, ps.scope_idx, nullptr, arg_hint, callee_pkg);
+}
+
 std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& expr,
                                                               std::optional<size_t> sidx,
                                                               const LocalFrameBuilder* fb) const {
@@ -197,11 +275,13 @@ const lang::DataType* Lowerer::FindStructAstDataType(const lang::DataType* ast_d
     if (tname.empty()) {
       return nullptr;
     }
+    const std::string tkey(tname);
     if (!pkg_name.empty()) {
-      if (const auto pit = elab_.packages.find(std::string(pkg_name));
-          pit != elab_.packages.end() && pit->second != nullptr) {
-        if (const auto* d = FindTypedefAstInItems(pit->second->items, tname); d != nullptr) {
-          return d;
+      if (const auto pit = pkg_typedef_asts_by_pkg_.find(std::string(pkg_name));
+          pit != pkg_typedef_asts_by_pkg_.end()) {
+        if (const auto tdit = pit->second.find(tkey);
+            tdit != pit->second.end() && tdit->second != nullptr) {
+          return &tdit->second->type;
         }
       }
     }
@@ -230,20 +310,17 @@ const lang::DataType* Lowerer::FindStructAstDataType(const lang::DataType* ast_d
       }
     }
     if (!current_pkg_ctx_.empty()) {
-      if (const auto pit = elab_.packages.find(current_pkg_ctx_);
-          pit != elab_.packages.end() && pit->second != nullptr) {
-        if (const auto* d = FindTypedefAstInItems(pit->second->items, tname); d != nullptr) {
-          return d;
+      if (const auto pit = pkg_typedef_asts_by_pkg_.find(current_pkg_ctx_);
+          pit != pkg_typedef_asts_by_pkg_.end()) {
+        if (const auto tdit = pit->second.find(tkey);
+            tdit != pit->second.end() && tdit->second != nullptr) {
+          return &tdit->second->type;
         }
       }
     }
-    for (const auto& [pname, pdecl] : elab_.packages) {
-      (void)pname;
-      if (pdecl != nullptr) {
-        if (const auto* d = FindTypedefAstInItems(pdecl->items, tname); d != nullptr) {
-          return d;
-        }
-      }
+    if (const auto tdit = pkg_typedef_ast_by_name_.find(tkey);
+        tdit != pkg_typedef_ast_by_name_.end() && tdit->second != nullptr) {
+      return &tdit->second->type;
     }
     return nullptr;
   };
@@ -305,12 +382,21 @@ const lang::CompactVector<lang::RangeDim>* Lowerer::LookupTypedefUnpackedDims(
                                                      : ClassId::Invalid();
     }
   }
-  if (!dt.package_name.empty()) {
-    if (const auto pit = elab_.packages.find(dt.package_name);
-        pit != elab_.packages.end() && pit->second != nullptr) {
-      if (const auto* u = check_items(pit->second->items); u != nullptr) {
-        return u;
+  auto lookup_indexed_pkg_udims =
+      [&](const std::string& pname) -> const lang::CompactVector<lang::RangeDim>* {
+    if (const auto pit = pkg_typedef_asts_by_pkg_.find(pname);
+        pit != pkg_typedef_asts_by_pkg_.end()) {
+      if (const auto tdit = pit->second.find(dt.type_name); tdit != pit->second.end() &&
+                                                            tdit->second != nullptr &&
+                                                            !tdit->second->unpacked_dims.empty()) {
+        return &tdit->second->unpacked_dims;
       }
+    }
+    return nullptr;
+  };
+  if (!dt.package_name.empty()) {
+    if (const auto* u = lookup_indexed_pkg_udims(dt.package_name); u != nullptr) {
+      return u;
     }
     if (const auto cit = LookupClassByName(dt.package_name, sidx); cit.has_value()) {
       ClassId walk = *cit;
@@ -334,26 +420,20 @@ const lang::CompactVector<lang::RangeDim>* Lowerer::LookupTypedefUnpackedDims(
     }
   }
   if (!current_pkg_ctx_.empty()) {
-    if (const auto pit = elab_.packages.find(current_pkg_ctx_);
-        pit != elab_.packages.end() && pit->second != nullptr) {
-      if (const auto* u = check_items(pit->second->items); u != nullptr) {
-        return u;
-      }
+    if (const auto* u = lookup_indexed_pkg_udims(current_pkg_ctx_); u != nullptr) {
+      return u;
     }
   }
   if (!unit_items_.empty()) {
-    if (const auto* u = check_items(unit_items_); u != nullptr) {
+    if (const auto* u = lookup_indexed_pkg_udims("$unit"); u != nullptr) {
       return u;
     }
   }
   if (dt.package_name.empty()) {
-    for (const auto& [pname, pdecl] : elab_.packages) {
-      (void)pname;
-      if (pdecl != nullptr) {
-        if (const auto* u = check_items(pdecl->items); u != nullptr) {
-          return u;
-        }
-      }
+    if (const auto uit = pkg_typedef_udims_by_name_.find(dt.type_name);
+        uit != pkg_typedef_udims_by_name_.end() && uit->second != nullptr &&
+        !uit->second->unpacked_dims.empty()) {
+      return &uit->second->unpacked_dims;
     }
   }
   return nullptr;
@@ -472,6 +552,55 @@ Logic4 Lowerer::ComputeStructDefaultInit(const lang::DataType* ast_dt, const lan
     }
   }
   return out;
+}
+
+namespace {
+
+std::optional<std::string_view> RootIdentName(const lang::Expr& expr) noexcept {
+  for (const lang::Expr* cur = &expr; cur != nullptr;) {
+    if (const auto* id = std::get_if<lang::IdentExpr>(&cur->node))
+      return (id->package_scope.empty() && id->scope_chain.empty())
+                 ? std::optional<std::string_view>(id->name)
+                 : std::nullopt;
+    if (const auto* ix = std::get_if<lang::IndexExpr>(&cur->node))
+      cur = ix->base.get();
+    else if (const auto* sl = std::get_if<lang::SliceExpr>(&cur->node))
+      cur = sl->base.get();
+    else if (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node))
+      cur = mem->base.get();
+    else
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+Status Lowerer::CheckNotConstRefWrite(const lang::Expr& expr, const LocalFrameBuilder* fb,
+                                      SourceLoc loc) const {
+  if (fb == nullptr || fb->const_ref_names.empty()) {
+    return OkStatus();
+  }
+  if (const auto* cat = std::get_if<lang::ConcatExpr>(&expr.node); cat != nullptr) {
+    for (const lang::ExprPtr& el : cat->elements) {
+      SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*el, fb, loc));
+    }
+    return OkStatus();
+  }
+  if (const auto* se = std::get_if<lang::StreamExpr>(&expr.node); se != nullptr) {
+    for (const lang::ExprPtr& el : se->elements) {
+      SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*el, fb, loc));
+    }
+    return OkStatus();
+  }
+  if (const auto root = RootIdentName(expr); root.has_value()) {
+    if (fb->const_ref_names.contains(std::string(*root))) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration,
+                      fmt::format("cannot modify 'const ref' argument '{}'", *root), loc));
+    }
+  }
+  return OkStatus();
 }
 
 }  // namespace svpp::frontend::detail

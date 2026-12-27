@@ -562,7 +562,8 @@ TEST(SvppIeeeEditionsTest, ClassParametersThroughHandlesAndConstantExpressions) 
   const auto run = kernel.Run();
   ASSERT_TRUE(run.has_value()) << run.error().Format();
   EXPECT_EQ(run->stdout_text, "34 7 7 13 5 17\n");
-  CheckClassExample("class Box #(int N=7); endclass localparam int v=Box::N;",
+  CheckClassExample("class Box #(int N=7); endclass localparam int v=Box::N;");
+  CheckClassExample("class BoxReq #(int N); endclass localparam int v=BoxReq::N;",
                     "explicit specialization");
 }
 
@@ -633,9 +634,11 @@ TEST(SvppIeeeEditionsTest, ParameterizedClassScopeResolution) {
       static function int size(); return Box::N; endfunction
     endclass
   )sv";
-  CheckClassExample(cls + "initial $display(Box::N);", "explicit specialization");
-  CheckClassExample(cls + "initial Box /* #() */ ::data = 2;", "explicit specialization");
-  CheckClassExample(cls + "initial $display(Box::size());", "explicit specialization");
+  // When all non-localparam parameters have defaults, bare `Box::member` resolves to the
+  // canonical default specialization.
+  CheckClassExample(cls + "initial $display(Box::N);");
+  CheckClassExample(cls + "initial Box /* #() */ ::data = 2;");
+  CheckClassExample(cls + "initial $display(Box::size());");
   CheckClassExample(cls + R"sv(
     typedef Box Alias;
     initial begin
@@ -643,6 +646,18 @@ TEST(SvppIeeeEditionsTest, ParameterizedClassScopeResolution) {
       $display(Box#(2)::N, Alias::N, Box#()::size());
     end
   )sv");
+
+  // When a non-localparam parameter lacks a default, bare `Req::member` still requires explicit
+  // specialization.
+  const std::string req_cls = R"sv(
+    class Req #(int N);
+      static int data;
+      static function int size(); return Req::N; endfunction
+    endclass
+  )sv";
+  CheckClassExample(req_cls + "initial $display(Req::N);", "explicit specialization");
+  CheckClassExample(req_cls + "initial Req /* #() */ ::data = 2;", "explicit specialization");
+  CheckClassExample(req_cls + "initial $display(Req::size());", "explicit specialization");
 }
 
 TEST(SvppIeeeEditionsTest, InterfaceClassTypeScopeAndOrder) {

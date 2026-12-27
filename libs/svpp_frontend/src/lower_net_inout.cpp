@@ -206,7 +206,7 @@ Status Lowerer::ResolveParentInoutByName(size_t parent_idx, const std::string& n
 
 Status Lowerer::ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr,
                                        uint32_t child_lsb, uint32_t expected_width,
-                                       std::vector<InoutSlice>& out) {
+                                       std::vector<InoutSlice>& out, bool* non_lvalue_fallback) {
   auto parent_ident_width = [&](const std::string& name) -> std::optional<uint32_t> {
     const ScopeContext& pctx = scopes_[parent_idx];
     if (const auto ait = pctx.inout_aliases.find(name); ait != pctx.inout_aliases.end()) {
@@ -344,6 +344,18 @@ Status Lowerer::ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr
   };
 
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
+    const ScopeContext& pctx = scopes_[parent_idx];
+    const bool is_scoped_const = !id->package_scope.empty() || !id->scope_chain.empty();
+    const bool is_parent_sig =
+        !is_scoped_const && (pctx.inout_aliases.contains(id->name) ||
+                             LookupScopeSignal(parent_idx, id->name).has_value());
+    if (!is_parent_sig && non_lvalue_fallback != nullptr &&
+        (is_scoped_const || LookupScopeParam(parent_idx, id->name) != nullptr ||
+         (pctx.elab != nullptr && pctx.elab->FindEnumConstant(id->name) != nullptr))) {
+      *non_lvalue_fallback = true;
+      out.clear();
+      return OkStatus();
+    }
     return ResolveParentInoutByName(parent_idx, id->name, child_lsb, expected_width, expr.loc, out);
   }
   if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node); mem != nullptr) {
@@ -512,9 +524,18 @@ Status Lowerer::ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr
     uint32_t cur_lsb = child_lsb + total;
     for (size_t i = 0; i < cat->elements.size(); ++i) {
       cur_lsb -= elem_widths[i];
-      SVPP_RETURN_IF_ERROR(
-          ResolveParentInoutExpr(parent_idx, *cat->elements[i], cur_lsb, elem_widths[i], out));
+      SVPP_RETURN_IF_ERROR(ResolveParentInoutExpr(parent_idx, *cat->elements[i], cur_lsb,
+                                                  elem_widths[i], out, non_lvalue_fallback));
+      if (non_lvalue_fallback != nullptr && *non_lvalue_fallback) {
+        out.clear();
+        return OkStatus();
+      }
     }
+    return OkStatus();
+  }
+  if (non_lvalue_fallback != nullptr) {
+    *non_lvalue_fallback = true;
+    out.clear();
     return OkStatus();
   }
   return std::unexpected(Error::Make(ErrorCode::kElaboration,

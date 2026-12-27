@@ -120,7 +120,8 @@ Status ResolveReference(lang::Expr& expr, const ClassMap& classes, const Locatio
   const auto* alias = it->second.alias;
   const auto loc = expr.loc;
   if (!alias && !cls.params.empty() && ref.param_args.empty() &&
-      !explicit_refs.contains({loc.file, loc.line, loc.column})) {
+      !explicit_refs.contains({loc.file, loc.line, loc.column}) &&
+      !AllClassParamsHaveDefaults(cls)) {
     return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                        fmt::format("parameterized class '{}' requires explicit "
                                                    "specialization before '::' (IEEE 1800 §8.25.1)",

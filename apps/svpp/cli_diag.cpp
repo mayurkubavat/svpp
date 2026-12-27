@@ -355,18 +355,18 @@ int HandleCheckSubcommand(int argc, char** argv) {
     return static_cast<int>(svpp::ExitCode::kOk);
   }
 
+  SyncParsedInputsToCovUvm(in, cov_uvm_opts);
+  if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files, sim_only);
+      !ust.has_value()) {
+    PrintCliError(ust.error(), in.diag_opts, json_mode);
+    return static_cast<int>(ust.error().CliExitCode());
+  }
+
   if (in.files.empty() && in.comp_opts.libmap_files.empty()) {
     const svpp::Error err = svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
                                               "'sv++ check' requires at least one input file");
     PrintCliError(err, in.diag_opts, json_mode);
     return static_cast<int>(svpp::ExitCode::kUsage);
-  }
-
-  SyncParsedInputsToCovUvm(in, cov_uvm_opts);
-  if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files);
-      !ust.has_value()) {
-    PrintCliError(ust.error(), in.diag_opts, json_mode);
-    return static_cast<int>(ust.error().CliExitCode());
   }
 
   if (!sim_only) {

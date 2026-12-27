@@ -519,7 +519,9 @@ Status Lowerer::LowerAllSubprogramBodies() {
     };
     for (const lang::TypedefDecl& td : sub.local_typedefs) {
       if (!td.name.empty()) {
-        block_typedefs_.insert_or_assign(td.name, resolve_local_td(td));
+        auto type = resolve_local_td(td);
+        BindLocalEnumLiterals(type, &fb);
+        block_typedefs_.insert_or_assign(td.name, std::move(type));
       }
     }
 
@@ -630,13 +632,18 @@ Status Lowerer::LowerAllSubprogramBodies() {
         if (TryBindLocalParam(lv, lrt, fb, eval_sidx)) {
           for (const lang::TypedefDecl& td : sub.local_typedefs) {
             if (!td.name.empty()) {
-              block_typedefs_.insert_or_assign(td.name, resolve_local_td(td));
+              auto td_rt = resolve_local_td(td);
+              BindLocalEnumLiterals(td_rt, &fb);
+              block_typedefs_.insert_or_assign(td.name, std::move(td_rt));
             }
           }
           continue;
         }
       }
       const lang::ResolvedType lrt = ResolveAstTypeQuick(lv.type, ps.scope_idx);
+      if (lv.type.kind == lang::BaseTypeKind::kEnum) {
+        BindLocalEnumLiterals(lrt, &fb);
+      }
       const bool has_const_init =
           (lv.init != nullptr) && EvalStaticLogic(*lv.init, eval_sidx, &fb).has_value();
       const bool is_static_task_scalar =

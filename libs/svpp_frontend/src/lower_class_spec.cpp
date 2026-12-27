@@ -13,6 +13,33 @@
 
 namespace svpp::frontend::detail {
 
+void Lowerer::InstantiateBareDefaultClassSpec(const lang::CompactVector<lang::ScopeSegment>& chain,
+                                              size_t ci, std::optional<size_t> sidx) {
+  if (ci >= chain.size() || design_.classes.size() >= 32768u) {
+    return;
+  }
+  const std::string_view pkg =
+      (ci == 1u && (chain[0].name == "$unit" || elab_.packages.contains(chain[0].name)))
+          ? std::string_view(chain[0].name)
+          : std::string_view{};
+  const auto bit = LookupClassByName(chain[ci].name, sidx, pkg);
+  if (!bit.has_value() || bit->Index() >= class_ast_by_id_.size() ||
+      bit->Index() >= class_param_envs_.size()) {
+    return;
+  }
+  const lang::ClassDecl* cls = class_ast_by_id_[bit->Index()];
+  if (cls == nullptr || cls->params.empty() || !IsUnspecializedTemplate(*bit) ||
+      !AllClassParamsHaveDefaults(*cls)) {
+    return;
+  }
+  const std::string& base_name = design_.classes[bit->Index()].name;
+  const std::string canon =
+      FormatCanonicalClassSpecName(base_name, *cls, class_param_envs_[bit->Index()]);
+  lang::ClassSpecialization spec;
+  spec.base_class_name = base_name;
+  InstantiateClassSpecialization(canon, spec);
+}
+
 void Lowerer::DiscoverInstanceClassSpecs() {
   // Walk elaborated module/interface instances at Pass 0 for parameterized class references
   // that depend on per-instance module parameters (e.g., `C#(W)::cnt` or `C#(W) h` inside
@@ -78,9 +105,15 @@ void Lowerer::DiscoverInstanceClassSpecs() {
           Expr(a.expr_val.get());
     }
     void Chain(const lang::CompactVector<lang::ScopeSegment>& chain) {
-      for (const auto& seg : chain)
-        if (!seg.param_args.empty())
-          Args(seg.param_args), RegSpec(seg.name, seg.param_args);
+      for (size_t ci = 0u; ci < chain.size(); ++ci) {
+        const auto& seg = chain[ci];
+        if (!seg.param_args.empty()) {
+          Args(seg.param_args);
+          RegSpec(seg.name, seg.param_args);
+        } else {
+          self.InstantiateBareDefaultClassSpec(chain, ci, sidx);
+        }
+      }
     }
     void Type(const lang::DataType& dt) {
       if (!dt.class_param_args.empty()) {

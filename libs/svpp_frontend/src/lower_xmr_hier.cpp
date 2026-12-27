@@ -273,11 +273,9 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
       return true;
     }
     if (!eff_pkg.empty()) {
-      if (const auto pkgit = elab_.packages.find(eff_pkg);
-          pkgit != elab_.packages.end() && pkgit->second != nullptr) {
-        for (const lang::ModuleItem& item : pkgit->second->items) {
-          if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-              imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == head) &&
+      if (const auto iit = pkg_imports_by_pkg_.find(eff_pkg); iit != pkg_imports_by_pkg_.end()) {
+        for (const lang::ImportDecl* imp : iit->second.imports) {
+          if ((imp->symbol_name == "*" || imp->symbol_name == head) &&
               pkg_has_var(imp->package_name)) {
             return true;
           }
@@ -495,11 +493,9 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
       return true;
     }
     if (!eff_pkg.empty()) {
-      if (const auto pkgit = elab_.packages.find(eff_pkg);
-          pkgit != elab_.packages.end() && pkgit->second != nullptr) {
-        for (const lang::ModuleItem& item : pkgit->second->items) {
-          if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-              imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == head) &&
+      if (const auto iit = pkg_imports_by_pkg_.find(eff_pkg); iit != pkg_imports_by_pkg_.end()) {
+        for (const lang::ImportDecl* imp : iit->second.imports) {
+          if ((imp->symbol_name == "*" || imp->symbol_name == head) &&
               pkg_has_var(imp->package_name)) {
             return true;
           }

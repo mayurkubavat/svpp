@@ -82,6 +82,50 @@ Status CheckTypedefs(std::span<const lang::ModuleItem> items,
 
 }  // namespace
 
+void Lowerer::BindLocalEnumLiterals(const lang::ResolvedType& type, LocalFrameBuilder* fb) {
+  if (fb == nullptr || type.kind != lang::BaseTypeKind::kEnum || type.enum_members.empty()) {
+    return;
+  }
+  (void)RegisterEnumType(type);
+  for (const auto& [mname, mval] : type.enum_members) {
+    fb->EraseLocalParam(mname);
+    fb->slot_by_name.erase(mname);
+    fb->type_by_name.erase(mname);
+    fb->static_signals.erase(mname);
+    fb->static_types.erase(mname);
+    fb->static_arrays.erase(mname);
+    Logic4 val = mval.Resize(std::max<uint32_t>(1u, type.width), type.is_signed);
+    if (!type.four_state) {
+      val = val.ToTwoState();
+    }
+    fb->local_val_params.insert_or_assign(mname, std::move(val));
+  }
+}
+
+Status Lowerer::BindBlockLocalTypedefs(std::span<const std::unique_ptr<lang::TypedefDecl>> tds,
+                                       std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                       bool check_enum) {
+  for (const auto& td : tds) {
+    if (td == nullptr || td->name.empty()) {
+      continue;
+    }
+    auto type = ResolveDataTypeFull(td->type, sidx);
+    for (const lang::RangeDim& ud : td->unpacked_dims) {
+      if (ud.kind == lang::RangeDim::Kind::kQueue || ud.kind == lang::RangeDim::Kind::kDynamic ||
+          ud.kind == lang::RangeDim::Kind::kAssociative) {
+        type.unpacked_dims.push_back(
+            lang::ResolvedUnpackedDim{.kind = ud.kind, .assoc_key_type = ud.assoc_key_type});
+      }
+    }
+    if (check_enum) {
+      SVPP_RETURN_IF_ERROR(CheckLocalEnum(td->type, type, nullptr, sidx, fb));
+    }
+    BindLocalEnumLiterals(type, fb);
+    block_typedefs_.insert_or_assign(td->name, std::move(type));
+  }
+  return OkStatus();
+}
+
 Status Lowerer::CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_items) const {
   std::unordered_set<const lang::UnitScopeTables*> checked_units;
   std::unordered_set<const lang::CanonicalInstanceBody*> checked_fallback_bodies;

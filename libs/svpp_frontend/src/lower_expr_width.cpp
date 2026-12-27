@@ -188,11 +188,9 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
         if (const auto pd = lookup_pkg_dim(pkg_ctx, bid->name); pd.has_value()) {
           return *pd;
         }
-        if (const auto pit = elab_.packages.find(pkg_ctx);
-            pit != elab_.packages.end() && pit->second != nullptr) {
-          for (const lang::ModuleItem& item : pit->second->items) {
-            if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-                imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == bid->name)) {
+        if (const auto iit = pkg_imports_by_pkg_.find(pkg_ctx); iit != pkg_imports_by_pkg_.end()) {
+          for (const lang::ImportDecl* imp : iit->second.imports) {
+            if (imp->symbol_name == "*" || imp->symbol_name == bid->name) {
               if (const auto pd = lookup_pkg_dim(imp->package_name, bid->name); pd.has_value()) {
                 return *pd;
               }

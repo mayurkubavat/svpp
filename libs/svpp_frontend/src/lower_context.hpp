@@ -59,6 +59,26 @@ void NormalizeUnpackedStructLayout(lang::ResolvedType& rt) noexcept;
 [[nodiscard]] bool StructFieldsMatch(const std::vector<lang::ResolvedStructField>& a,
                                      const std::vector<lang::ResolvedStructField>& b) noexcept;
 
+/// Returns true when every non-localparam parameter of `cls` declares a default type or value.
+[[nodiscard]] inline bool AllClassParamsHaveDefaults(const lang::ClassDecl& cls) noexcept {
+  for (const lang::ParamDecl& p : cls.params) {
+    if (p.is_localparam) {
+      continue;
+    }
+    const bool has_default = p.is_type_param ? p.has_default_type : (p.default_value != nullptr);
+    if (!has_default) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/// Pre-indexed package `import` and `export` declarations for O(1) graph traversal.
+struct PkgImportExportIndex {
+  std::vector<const lang::ImportDecl*> imports;
+  std::vector<const lang::PackageExportDecl*> exports;
+};
+
 /// One physical slice backing a child `inout` port (ordered MSB-first).
 struct InoutSlice {
   SignalId phys_sig = SignalId::Invalid();

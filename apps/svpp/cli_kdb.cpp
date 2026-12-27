@@ -172,6 +172,7 @@ int HandleKdbDumpSubcommand(int argc, char** argv) {
   elab_opts.top_module = in.comp_opts.top_module;
   elab_opts.top_modules = in.comp_opts.top_modules;
   elab_opts.param_overrides = in.comp_opts.param_overrides;
+  elab_opts.vcs_compat = in.comp_opts.vcs_compat_ops;
   elab_opts.sources = &sources;
   elab_opts.diagnostics = &diags;
   auto design = sv::sema::Elaborate(*unit, elab_opts);

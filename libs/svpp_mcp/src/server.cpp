@@ -411,7 +411,8 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
         copts.top_module = *top;
       }
       if (!sim_only) {
-        copts.features.enable_crv = static_cast<bool>(factories_.create_solver);
+        copts.features.enable_crv =
+            static_cast<bool>(factories_.create_solver) || GetOptBool(args, "uvm").value_or(false);
         copts.features.enable_coverage = static_cast<bool>(factories_.create_coverage);
       }
       Result<ir::SimDesign> compiled =
@@ -425,6 +426,9 @@ std::optional<std::string> McpServer::HandleLine(std::string_view line) {
           fpaths.reserve(files_str.size());
           for (const std::string& f : files_str) {
             fpaths.emplace_back(f);
+            if (!sim_only && fpaths.back().filename() == "uvm_pkg.sv") {
+              copts.features.enable_crv = true;
+            }
           }
           compiled = frontend::CompileFiles(fpaths, copts);
         }

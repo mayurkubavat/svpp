@@ -472,39 +472,43 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
               (inst.array_elem_index.has_value() && inst.array_total_elems > 1u)
                   ? (port.type.width * inst.array_total_elems)
                   : port.type.width;
+          bool non_lvalue = false;
           if (cit->second.expr == nullptr) {
             // Implicit `.name` or `.*` connection.
             SVPP_RETURN_IF_ERROR(ResolveParentInoutByName(*parent_ctx_idx, port.name, 0, expected_w,
                                                           port.loc, slices));
           } else {
+            SVPP_RETURN_IF_ERROR(ResolveParentInoutExpr(*parent_ctx_idx, *cit->second.expr, 0,
+                                                        expected_w, slices,
+                                                        vcs_compat_ops_ ? &non_lvalue : nullptr));
+          }
+          if (!non_lvalue) {
             SVPP_RETURN_IF_ERROR(
-                ResolveParentInoutExpr(*parent_ctx_idx, *cit->second.expr, 0, expected_w, slices));
-          }
-          SVPP_RETURN_IF_ERROR(
-              SliceInoutForInstanceArray(*parent_ctx_idx, inst, port.type.width, slices));
-          // Merge child port pull kind (`tri0`/`tri1`) onto every backing parent SimNet!
-          const NetKind child_nk = ConvertNetKind(port.type.net_kind);
-          for (const InoutSlice& sl : slices) {
-            ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
-            const NetKind merged = MergeNetKind(psig.net_kind, child_nk);
-            psig.net_kind = merged;
-            const NetId nid = EnsureBackingNet(sl.phys_sig);
-            design_.nets[nid.Index()].kind = merged;
-            if (merged == NetKind::kTri0 || merged == NetKind::kSupply0) {
-              psig.init_val = Logic4::Zero(psig.width, psig.is_signed);
-            } else if (merged == NetKind::kTri1 || merged == NetKind::kSupply1) {
-              Logic4 ones = Logic4::Zero(psig.width, psig.is_signed);
-              for (uint32_t b = 0; b < psig.width; ++b) {
-                ones.SetBit(b, Bit4::kOne);
+                SliceInoutForInstanceArray(*parent_ctx_idx, inst, port.type.width, slices));
+            // Merge child port pull kind (`tri0`/`tri1`) onto every backing parent SimNet!
+            const NetKind child_nk = ConvertNetKind(port.type.net_kind);
+            for (const InoutSlice& sl : slices) {
+              ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
+              const NetKind merged = MergeNetKind(psig.net_kind, child_nk);
+              psig.net_kind = merged;
+              const NetId nid = EnsureBackingNet(sl.phys_sig);
+              design_.nets[nid.Index()].kind = merged;
+              if (merged == NetKind::kTri0 || merged == NetKind::kSupply0) {
+                psig.init_val = Logic4::Zero(psig.width, psig.is_signed);
+              } else if (merged == NetKind::kTri1 || merged == NetKind::kSupply1) {
+                Logic4 ones = Logic4::Zero(psig.width, psig.is_signed);
+                for (uint32_t b = 0; b < psig.width; ++b) {
+                  ones.SetBit(b, Bit4::kOne);
+                }
+                psig.init_val = std::move(ones);
+              } else if (merged == NetKind::kTrireg) {
+                psig.init_val = Logic4::AllX(psig.width, psig.is_signed);
               }
-              psig.init_val = std::move(ones);
-            } else if (merged == NetKind::kTrireg) {
-              psig.init_val = Logic4::AllX(psig.width, psig.is_signed);
             }
+            scopes_[ctx_idx].inout_aliases.emplace(port.name, std::move(slices));
+            scopes_[ctx_idx].signal_types.emplace(port.name, port.type);
+            continue;
           }
-          scopes_[ctx_idx].inout_aliases.emplace(port.name, std::move(slices));
-          scopes_[ctx_idx].signal_types.emplace(port.name, port.type);
-          continue;
         }
       }
       if (port.is_untyped && parent_ctx_idx.has_value()) {

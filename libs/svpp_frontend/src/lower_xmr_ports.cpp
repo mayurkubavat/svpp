@@ -267,7 +267,7 @@ Status Lowerer::LowerInstanceArrayPortConn(size_t sidx, size_t child_sidx,
           std::vector<ir::IrExprPtr> indices;
           indices.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
               .node = ir::ConstExpr{.value = Logic4::FromI64(32u, arr_idx, true)}, .loc = loc}));
-          if (port.port_dir == lang::PortDir::kInput) {
+          if (port.port_dir == lang::PortDir::kInput || port.port_dir == lang::PortDir::kInout) {
             auto rhs = std::make_unique<ir::IrExpr>(
                 ir::IrExpr{.node = ir::ArrayReadExpr{.array = *aid, .indices = std::move(indices)},
                            .loc = loc});
@@ -293,7 +293,7 @@ Status Lowerer::LowerInstanceArrayPortConn(size_t sidx, size_t child_sidx,
     }
   }
 
-  if (port.port_dir == lang::PortDir::kInput) {
+  if (port.port_dir == lang::PortDir::kInput || port.port_dir == lang::PortDir::kInout) {
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs, LowerExpr(parent_expr, sidx, nullptr, &port.type, ""));
     if (arr_slice.has_value()) {
       const auto [pos_from_right, total_elems] = *arr_slice;

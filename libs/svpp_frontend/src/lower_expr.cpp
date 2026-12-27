@@ -379,12 +379,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 if (auto found = search_pkg_enums(eff_pkg); found != nullptr) {
                   return found;
                 }
-                if (const auto pit = elab_.packages.find(eff_pkg);
-                    pit != elab_.packages.end() && pit->second != nullptr) {
-                  for (const lang::ModuleItem& pitem : pit->second->items) {
-                    if (const auto* imp = std::get_if<lang::ImportDecl>(&pitem.node);
-                        imp != nullptr &&
-                        (imp->symbol_name == "*" || imp->symbol_name == node.name)) {
+                if (const auto iit = pkg_imports_by_pkg_.find(eff_pkg);
+                    iit != pkg_imports_by_pkg_.end()) {
+                  for (const lang::ImportDecl* imp : iit->second.imports) {
+                    if (imp->symbol_name == "*" || imp->symbol_name == node.name) {
                       if (auto found = search_pkg_enums(imp->package_name); found != nullptr) {
                         return found;
                       }

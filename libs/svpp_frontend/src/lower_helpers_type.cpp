@@ -17,42 +17,6 @@
 
 namespace svpp::frontend::detail {
 
-void Lowerer::BuildPackageTypedefIndices() {
-  for (const auto& [pname, ptds] : elab_.package_typedefs) {
-    (void)pname;
-    for (const auto& [tname, trt] : ptds) {
-      all_package_typedefs_.try_emplace(tname, &trt);
-    }
-  }
-  for (const auto& [pname, pdecl] : elab_.packages) {
-    if (pdecl == nullptr) {
-      continue;
-    }
-    auto& by_pkg = pkg_typedef_asts_by_pkg_[pname];
-    for (const lang::ModuleItem& pitem : pdecl->items) {
-      if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node); td != nullptr) {
-        if (td->type.kind == lang::BaseTypeKind::kNamed && td->type.package_name.empty() &&
-            td->type.type_name == td->name && td->type.class_param_args.empty()) {
-          continue;
-        }
-        by_pkg.try_emplace(td->name, td);
-        pkg_typedef_ast_by_name_.try_emplace(td->name, td);
-      }
-    }
-  }
-  auto& unit_tds = pkg_typedef_asts_by_pkg_["$unit"];
-  for (const lang::ModuleItem& uitem : unit_items_) {
-    if (const auto* td = std::get_if<lang::TypedefDecl>(&uitem.node); td != nullptr) {
-      if (td->type.kind == lang::BaseTypeKind::kNamed && td->type.package_name.empty() &&
-          td->type.type_name == td->name && td->type.class_param_args.empty()) {
-        continue;
-      }
-      unit_tds.try_emplace(td->name, td);
-      pkg_typedef_ast_by_name_.try_emplace(td->name, td);
-    }
-  }
-}
-
 void Lowerer::BuildPostPass1Indices() {
   std::unordered_set<const lang::CanonicalInstanceBody*> seen_bodies;
   std::unordered_set<const lang::UnitScopeTables*> seen_units;

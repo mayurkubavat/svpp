@@ -501,7 +501,7 @@ int HandleBatchSubcommand(int argc, char** argv) {
       std::vector<std::filesystem::path> files = in.files;
       files.push_back(s.file);
       svpp::frontend::CompileOptions suite_comp = in.comp_opts;
-      if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, suite_comp, files);
+      if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, suite_comp, files, sim_only);
           !ust.has_value()) {
         push_fail(s.name, ust.error().Format(), ct0);
         continue;
@@ -515,7 +515,7 @@ int HandleBatchSubcommand(int argc, char** argv) {
     }
   } else {
     // Elaborate once, instantiate a fresh `Kernel` per `--run` case (zero re-parse/re-elab).
-    if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files);
+    if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files, sim_only);
         !ust.has_value()) {
       PrintCliError(ust.error(), in.diag_opts, json_mode);
       return static_cast<int>(ust.error().CliExitCode());

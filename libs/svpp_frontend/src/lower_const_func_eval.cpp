@@ -135,10 +135,9 @@ std::optional<Result<Logic4>> Lowerer::EvalPureConstFuncCall(const lang::CallExp
         return true;
       }
       if (follow_imports) {
-        if (const auto pit = elab_.packages.find(p); pit != elab_.packages.end() && pit->second) {
-          for (const auto& item : pit->second->items) {
-            if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-                imp && (imp->symbol_name == "*" || imp->symbol_name == cid.name) &&
+        if (const auto iit = pkg_imports_by_pkg_.find(p); iit != pkg_imports_by_pkg_.end()) {
+          for (const lang::ImportDecl* imp : iit->second.imports) {
+            if ((imp->symbol_name == "*" || imp->symbol_name == cid.name) &&
                 seen.insert(imp->package_name).second && probe_pkg_fn(imp->package_name)) {
               return true;
             }

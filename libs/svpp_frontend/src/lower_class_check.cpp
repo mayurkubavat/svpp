@@ -407,8 +407,13 @@ Status Lowerer::CheckClassScope(const lang::IdentExpr& id, std::optional<size_t>
     return OkStatus();
   }
   const auto& name = id.scope_chain[index].name;
-  const auto target = LookupClassByName(name, sidx);
+  const std::string_view explicit_pkg =
+      (index == 1u) ? std::string_view(id.scope_chain[0].name) : std::string_view{};
+  const auto target = LookupClassByName(name, sidx, explicit_pkg);
   if (!target || class_ast_by_id_[target->Index()]->params.empty()) {
+    return OkStatus();
+  }
+  if (AllClassParamsHaveDefaults(*class_ast_by_id_[target->Index()])) {
     return OkStatus();
   }
   if (current_class_.IsValid() &&

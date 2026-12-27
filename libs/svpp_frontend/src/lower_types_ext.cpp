@@ -21,24 +21,6 @@ uint32_t Clog2Local(size_t n) noexcept {
   return (n <= 1u) ? 0u : static_cast<uint32_t>(std::bit_width(n - 1u));
 }
 
-std::optional<std::string_view> RootIdentName(const lang::Expr& expr) noexcept {
-  for (const lang::Expr* cur = &expr; cur != nullptr;) {
-    if (const auto* id = std::get_if<lang::IdentExpr>(&cur->node))
-      return (id->package_scope.empty() && id->scope_chain.empty())
-                 ? std::optional<std::string_view>(id->name)
-                 : std::nullopt;
-    if (const auto* ix = std::get_if<lang::IndexExpr>(&cur->node))
-      cur = ix->base.get();
-    else if (const auto* sl = std::get_if<lang::SliceExpr>(&cur->node))
-      cur = sl->base.get();
-    else if (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node))
-      cur = mem->base.get();
-    else
-      return std::nullopt;
-  }
-  return std::nullopt;
-}
-
 lang::ResolvedType FieldToResolvedType(const lang::ResolvedStructField& f) {
   lang::ResolvedType rt;
   rt.kind = f.is_void ? lang::BaseTypeKind::kVoid
@@ -76,14 +58,13 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
           ptit != elab_.package_typedefs.end())
         if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end())
           return tit->second;
-      const auto pit = elab_.packages.find(pkg_name);
-      if (pit == elab_.packages.end() || pit->second == nullptr)
-        return std::nullopt;
-      for (const lang::ModuleItem& pitem : pit->second->items)
-        if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node);
-            td != nullptr && td->name == dt.type_name &&
-            (td->type.kind != lang::BaseTypeKind::kNamed || td->type.type_name != dt.type_name))
-          return ResolveDataTypeFull(td->type, sidx);
+      if (const auto pit = pkg_typedef_asts_by_pkg_.find(pkg_name);
+          pit != pkg_typedef_asts_by_pkg_.end())
+        if (const auto tdit = pit->second.find(dt.type_name);
+            tdit != pit->second.end() && tdit->second != nullptr &&
+            (tdit->second->type.kind != lang::BaseTypeKind::kNamed ||
+             tdit->second->type.type_name != dt.type_name))
+          return ResolveDataTypeFull(tdit->second->type, sidx);
       return std::nullopt;
     };
     if (dt.package_name.empty()) {
@@ -149,13 +130,15 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
           }
         }
       }
-      for (const auto& [pname, _] : elab_.packages) {
-        if (pname == current_pkg_ctx_) {
-          continue;
-        }
-        if (auto found = lookup_pkg_typedef(pname); found.has_value()) {
-          return finalize(std::move(*found));
-        }
+      if (const auto ait = all_package_typedefs_.find(dt.type_name);
+          ait != all_package_typedefs_.end()) {
+        return finalize(*ait->second);
+      }
+      if (const auto tdit = pkg_typedef_ast_by_name_.find(dt.type_name);
+          tdit != pkg_typedef_ast_by_name_.end() && tdit->second != nullptr &&
+          (tdit->second->type.kind != lang::BaseTypeKind::kNamed ||
+           tdit->second->type.type_name != dt.type_name)) {
+        return finalize(ResolveDataTypeFull(tdit->second->type, sidx));
       }
     }
   }
@@ -357,33 +340,6 @@ Result<ir::IrExprPtr> Lowerer::LowerTaggedExpr(const lang::TaggedExpr& te,
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = loc});
 }
 
-Status Lowerer::CheckNotConstRefWrite(const lang::Expr& expr, const LocalFrameBuilder* fb,
-                                      SourceLoc loc) const {
-  if (fb == nullptr || fb->const_ref_names.empty()) {
-    return OkStatus();
-  }
-  if (const auto* cat = std::get_if<lang::ConcatExpr>(&expr.node); cat != nullptr) {
-    for (const lang::ExprPtr& el : cat->elements) {
-      SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*el, fb, loc));
-    }
-    return OkStatus();
-  }
-  if (const auto* se = std::get_if<lang::StreamExpr>(&expr.node); se != nullptr) {
-    for (const lang::ExprPtr& el : se->elements) {
-      SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*el, fb, loc));
-    }
-    return OkStatus();
-  }
-  if (const auto root = RootIdentName(expr); root.has_value()) {
-    if (fb->const_ref_names.contains(std::string(*root))) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kElaboration,
-                      fmt::format("cannot modify 'const ref' argument '{}'", *root), loc));
-    }
-  }
-  return OkStatus();
-}
-
 Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::ExprPtr>& ast_args,
                                      const std::vector<std::string>& arg_names,
                                      std::optional<size_t> sidx, LocalFrameBuilder* fb,
@@ -391,13 +347,14 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
                                      std::vector<ir::IrExprPtr>& out_args,
                                      std::vector<std::optional<ir::IrLvalue>>& out_lvals) {
   const ir::SimSubprogram& callee_sub = design_.subprograms[sub_id];
-  const lang::SubprogramDecl* sub_decl = nullptr;
+  const PendingSubprogram* callee_ps = nullptr;
   for (const PendingSubprogram& ps : pending_subprograms_) {
     if (ps.id == sub_id) {
-      sub_decl = ps.decl;
+      callee_ps = &ps;
       break;
     }
   }
+  const lang::SubprogramDecl* sub_decl = (callee_ps != nullptr) ? callee_ps->decl : nullptr;
 
   const size_t n_formal = callee_sub.args.size();
   const size_t total = std::max(n_formal, ast_args.size());
@@ -437,13 +394,25 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
       emit_count = std::max(emit_count, i + 1u);
     }
   }
+  if (sub_decl != nullptr) {
+    for (size_t i = emit_count; i < std::min(n_formal, sub_decl->args.size()); ++i) {
+      if (sub_decl->args[i].default_value != nullptr &&
+          callee_sub.args[i].dir == ir::ArgDir::kInput) {
+        emit_count = i + 1u;
+      } else {
+        break;
+      }
+    }
+  }
   emit_count = std::min(emit_count, ordered.size());
 
   for (size_t i = 0; i < emit_count; ++i) {
     const lang::Expr* aexpr = ordered[i];
+    bool is_default = false;
     if (aexpr == nullptr && sub_decl != nullptr && i < sub_decl->args.size() &&
         sub_decl->args[i].default_value != nullptr) {
       aexpr = sub_decl->args[i].default_value.get();
+      is_default = true;
     }
     if (aexpr == nullptr) {
       out_args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
@@ -459,7 +428,7 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
     const bool is_ref = (i < n_formal && callee_sub.args[i].dir == ir::ArgDir::kRef);
     const bool is_const_ref = (is_ref && callee_sub.args[i].is_const);
     // Whole fixed-size unpacked array passed to a `ref` / `const ref` parameter!
-    if (is_ref && sidx.has_value()) {
+    if (!is_default && is_ref && sidx.has_value()) {
       if (const auto* aid_expr = std::get_if<lang::IdentExpr>(&aexpr->node);
           aid_expr != nullptr && aid_expr->package_scope.empty() && aid_expr->scope_chain.empty()) {
         if (const auto aid = LookupScopeArray(*sidx, aid_expr->name); aid.has_value()) {
@@ -480,9 +449,12 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
     }
 
     const lang::ResolvedType* arg_hint = LookupSubprogramArgType(sub_id, i);
-    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*aexpr, sidx, fb, arg_hint, pkg_ctx));
+    Result<ir::IrExprPtr> ae_res = (is_default && callee_ps != nullptr)
+                                       ? LowerCalleeDefaultArg(*callee_ps, *aexpr, arg_hint)
+                                       : LowerExpr(*aexpr, sidx, fb, arg_hint, pkg_ctx);
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, std::move(ae_res));
     out_args.push_back(std::move(ae));
-    if (i < n_formal && callee_sub.args[i].dir != ir::ArgDir::kInput) {
+    if (!is_default && i < n_formal && callee_sub.args[i].dir != ir::ArgDir::kInput) {
       if (is_const_ref) {
         if (auto lv = LowerLvalue(*aexpr, sidx, fb, /*allow_const_ref=*/true); lv.has_value()) {
           out_lvals.emplace_back(std::move(*lv));

@@ -236,6 +236,21 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
   if (!found_cid.has_value()) {
     return std::nullopt;
   }
+  if (segs[idx]->param_args.empty() && found_cid->Index() < class_ast_by_id_.size() &&
+      found_cid->Index() < class_param_envs_.size()) {
+    const lang::ClassDecl* fcls = class_ast_by_id_[found_cid->Index()];
+    const bool in_own_cls = current_class_.IsValid() &&
+                            current_class_.Index() < class_ast_by_id_.size() &&
+                            class_ast_by_id_[current_class_.Index()] == fcls;
+    if (fcls != nullptr && !fcls->params.empty() && !in_own_cls &&
+        AllClassParamsHaveDefaults(*fcls) && IsUnspecializedTemplate(*found_cid)) {
+      const std::string canon = FormatCanonicalClassSpecName(
+          design_.classes[found_cid->Index()].name, *fcls, class_param_envs_[found_cid->Index()]);
+      if (const auto sit = design_.class_by_name.find(canon); sit != design_.class_by_name.end()) {
+        found_cid = sit->second;
+      }
+    }
+  }
   ClassId cur = *found_cid;
   ++idx;
 

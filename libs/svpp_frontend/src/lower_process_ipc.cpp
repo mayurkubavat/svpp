@@ -234,8 +234,28 @@ Result<ir::IrStmtPtr> Lowerer::LowerForceReleaseStmt(const lang::ForceReleaseStm
   }
   auto* sl = std::get_if<ir::SignalLval>(&lhs.target);
   if (sl == nullptr) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kElaboration, "force/release/assign/deassign target must be a signal", loc));
+    if (node.kind == lang::ForceReleaseStmt::Kind::kAssign) {
+      if (node.rhs == nullptr) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration, "procedural assign requires a right-hand expression", loc));
+      }
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs, LowerExpr(*node.rhs, sidx, fb, nullptr, pkg_ctx));
+      return std::make_unique<ir::IrStmt>(ir::IrStmt{
+          .node =
+              ir::AssignIrStmt{
+                  .non_blocking = false,
+                  .lhs = std::move(lhs),
+                  .rhs = std::move(rhs),
+                  .intra_delay = nullptr,
+              },
+          .loc = loc,
+      });
+    }
+    if (node.kind == lang::ForceReleaseStmt::Kind::kDeassign) {
+      return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = loc});
+    }
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration, "force/release target must be a signal", loc));
   }
   ir::IrExprPtr rhs;
   std::vector<SignalId> rhs_reads;

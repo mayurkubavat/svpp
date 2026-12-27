@@ -492,14 +492,20 @@ int main(int argc, char** argv) {
     PrintDiagnosticCatalog(in.diag_opts, json_mode || stats_json);
     return static_cast<int>(svpp::ExitCode::kOk);
   }
+  // Capture first user-supplied file BEFORE UVM auto-prepend so JUnit names are never `"uvm_pkg"`.
+  const std::optional<std::filesystem::path> first_user_file =
+      in.files.empty() ? std::nullopt : std::optional<std::filesystem::path>(in.files.front());
+
+  SyncParsedInputsToCovUvm(in, cov_uvm_opts);
+  if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files, sim_only);
+      !ust.has_value()) {
+    PrintCliError(ust.error(), in.diag_opts, json_mode || stats_json);
+    return static_cast<int>(ust.error().CliExitCode());
+  }
   if (in.files.empty() && in.comp_opts.libmap_files.empty()) {
     PrintBriefUsage();
     return static_cast<int>(svpp::ExitCode::kUsage);
   }
-
-  // Capture first user-supplied file BEFORE UVM auto-prepend so JUnit names are never `"uvm_pkg"`.
-  const std::optional<std::filesystem::path> first_user_file =
-      in.files.empty() ? std::nullopt : std::optional<std::filesystem::path>(in.files.front());
 
   if (cov_out_path.has_value()) {
     cov_out_path = ResolveCliPath(in.cli_cwd, cov_out_path->string());
@@ -518,13 +524,6 @@ int main(int argc, char** argv) {
   }
   if (restart_ckpt_path.has_value()) {
     restart_ckpt_path = ResolveCliPath(in.cli_cwd, restart_ckpt_path->string());
-  }
-
-  SyncParsedInputsToCovUvm(in, cov_uvm_opts);
-  if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files);
-      !ust.has_value()) {
-    PrintCliError(ust.error(), in.diag_opts, json_mode || stats_json);
-    return static_cast<int>(ust.error().CliExitCode());
   }
 
   if (!sim_only) {

@@ -1961,4 +1961,232 @@ endmodule
   EXPECT_NE(res->stdout_text.find("CHK:rt=1ff:0:7:25:7:45"), std::string::npos) << res->stdout_text;
 }
 
+TEST(SvppUvmConformanceFixesTest, CompatImplicitStaticInitAndNonLvalueInoutFallback) {
+  constexpr const char* kSrc = R"sv(
+module leaf(inout wire io, output logic seen);
+  assign seen = io;
+endmodule
+
+module sub(inout wire io, output logic seen);
+  leaf u_leaf(.io(io), .seen(seen));
+endmodule
+
+module top;
+  logic clk = 1'b0;
+  logic s1, s2;
+  sub u_sub(.io(~clk), .seen(s1));
+  leaf u_const(.io(1'b1), .seen(s2));
+
+  task automatic check_all();
+    int count = 5;
+    $display("CHK:cnt=%0d", count);
+  endtask
+
+  initial begin
+    int implicit_static_v = 11;
+    #1;
+    $display("CHK:io0=%0b:%0b:%0d", s1, s2, implicit_static_v);
+    clk = 1'b1;
+    #1;
+    $display("CHK:io1=%0b:%0b", s1, s2);
+    check_all();
+    $finish;
+  end
+endmodule
+)sv";
+  svpp::frontend::CompileOptions copts;
+  copts.vcs_compat_ops = true;
+  auto comp =
+      svpp::frontend::CompileStringWithDiagnostics("compat_nonlvalue_inout.sv", kSrc, copts);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:io0=1:1:11"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("CHK:io1=0:1"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("CHK:cnt=5"), std::string::npos) << res->stdout_text;
+
+  // Genuine out-of-range slice on an inout port must still be rejected.
+  constexpr const char* kOobSrc = R"sv(
+module child(inout wire [1:0] p);
+endmodule
+module top;
+  wire [3:0] bus;
+  child u(.p(bus[9:8]));
+endmodule
+)sv";
+  auto oob_comp = svpp::frontend::CompileStringWithDiagnostics("oob_inout.sv", kOobSrc, copts);
+  EXPECT_FALSE(oob_comp.Ok());
+}
+
+TEST(SvppUvmConformanceFixesTest, ProceduralAssignDeassignOnTaskLocalVariable) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  task automatic run_local(output int out_v);
+    int lv;
+    lv = 3;
+    assign lv = 19;
+    out_v = lv;
+    deassign lv;
+    lv = lv + 1;
+    out_v = out_v * 100 + lv;
+  endtask
+
+  int res_v;
+  initial begin
+    run_local(res_v);
+    $display("CHK:local_assign=%0d", res_v);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("proc_assign_local.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:local_assign=1920"), std::string::npos) << res->stdout_text;
+
+  // `force` on a local variable must still be rejected.
+  constexpr const char* kForceLocalSrc = R"sv(
+module top;
+  task automatic bad_force();
+    int lv;
+    force lv = 1;
+  endtask
+  initial bad_force();
+endmodule
+)sv";
+  auto bad_comp =
+      svpp::frontend::CompileStringWithDiagnostics("force_local_err.sv", kForceLocalSrc);
+  EXPECT_FALSE(bad_comp.Ok());
+}
+
+TEST(SvppUvmConformanceFixesTest, DefaultArgLoweredInCalleePackageScope) {
+  constexpr const char* kSrc = R"sv(
+package def_callee_pkg;
+  localparam int K_BASE = 40;
+  int pkg_bias = 7;
+  function int compute(int a = K_BASE, int b = pkg_bias);
+    return a + b;
+  endfunction
+endpackage
+
+package def_caller_pkg;
+  // Does NOT import def_callee_pkg; shadows names locally to verify callee-scope binding.
+  localparam int K_BASE = 999;
+  int pkg_bias = 888;
+  function automatic int call_both();
+    int r1 = def_callee_pkg::compute();
+    int r2 = def_callee_pkg::compute(.b(5));
+    int r3 = def_callee_pkg::compute(10);
+    return r1 * 10000 + r2 * 100 + r3;
+  endfunction
+endpackage
+
+module top;
+  initial begin
+    automatic int v = def_caller_pkg::call_both();
+    automatic int v2;
+    def_callee_pkg::pkg_bias = 2;
+    v2 = def_callee_pkg::compute();
+    $display("CHK:defarg=%0d:%0d", v, v2);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("default_arg_callee_scope.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  // r1=47, r2=45, r3=17 -> 474517; after pkg_bias=2 -> v2=42.
+  EXPECT_NE(res->stdout_text.find("CHK:defarg=474517:42"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, LocalTypedefEnumLiteralsAndNestedBlockShadowing) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  function automatic int sub_enum_fn();
+    localparam int BASE = 10;
+    typedef enum int { K0 = BASE, K1 = BASE + 15 } e_t;
+    e_t v = K1;
+    enum int { A0 = 3, A1 = 4 } a = A1;
+    return int'(v) + int'(a);
+  endfunction
+
+  initial begin
+    typedef enum int { K0 = 100, K1 = 200 } outer_e_t;
+    automatic outer_e_t ov = K1;
+    automatic int inner_v = 0;
+    begin
+      typedef enum int { K0 = 1, K1 = 2 } inner_e_t;
+      automatic inner_e_t iv = K1;
+      inner_v = int'(iv) * 10 + int'(K0);
+    end
+    $display("CHK:local_enum=%0d:%0d:%0d:%0d", sub_enum_fn(), int'(ov), inner_v, int'(K0));
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("local_typedef_enum.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:local_enum=29:200:21:100"), std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, BareParamClassMemberWithAllDefaultsAndMissingDefaultError) {
+  constexpr const char* kSrc = R"sv(
+class RegProxy #(type T = int);
+  static function T make_val(int x);
+    return T'(x + 1);
+  endfunction
+endclass
+
+class ParamItem #(int W = 8, type U = int);
+  localparam int N = W * 2;
+  typedef RegProxy#(U) type_id;
+  static int cnt = 3;
+  static int q[$] = '{10, 20};
+endclass
+
+module top;
+  localparam int LP_N = ParamItem::N;
+  initial begin
+    automatic int made = ParamItem::type_id::make_val(40);
+    ParamItem::cnt = ParamItem::cnt + 4;
+    ParamItem#(8, int)::cnt = ParamItem#(8, int)::cnt + 10;
+    $display("CHK:pcls=%0d:%0d:%0d:%0d:%0d",
+             LP_N, made, ParamItem::cnt, ParamItem#(8, int)::cnt, ParamItem::q.size());
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("bare_param_class_defaults.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:pcls=16:41:17:17:2"), std::string::npos) << res->stdout_text;
+
+  // Missing default on any non-localparam parameter must still fail with explicit specialization.
+  constexpr const char* kNegSrc = R"sv(
+class MissingDef #(int W, int H = 4);
+  localparam int N = W + H;
+  static int cnt = 0;
+endclass
+module top;
+  localparam int X = MissingDef::N;
+endmodule
+)sv";
+  auto neg_comp =
+      svpp::frontend::CompileStringWithDiagnostics("bare_param_missing_def.sv", kNegSrc);
+  EXPECT_FALSE(neg_comp.Ok());
+  EXPECT_NE(FormatErrors(neg_comp).find("explicit specialization"), std::string::npos)
+      << FormatErrors(neg_comp);
+}
+
 }  // namespace

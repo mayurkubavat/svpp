@@ -61,17 +61,6 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
     }
     return static_cast<uint32_t>(vdims.size() + td_n);
   };
-  auto resolve_local_td = [&](const lang::TypedefDecl& td) -> lang::ResolvedType {
-    auto type = ResolveDataTypeFull(td.type, sidx);
-    for (const lang::RangeDim& ud : td.unpacked_dims) {
-      if (ud.kind == lang::RangeDim::Kind::kQueue || ud.kind == lang::RangeDim::Kind::kDynamic ||
-          ud.kind == lang::RangeDim::Kind::kAssociative) {
-        type.unpacked_dims.push_back(
-            lang::ResolvedUnpackedDim{.kind = ud.kind, .assoc_key_type = ud.assoc_key_type});
-      }
-    }
-    return type;
-  };
   return std::visit(
       [&](const auto& node) -> Result<ir::IrStmtPtr> {
         using T = std::decay_t<decltype(node)>;
@@ -82,24 +71,17 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           blk.label = node.label;
           ScopedBlockFrameGuard block_guard(fb, node.local_imports, active_local_imports_,
                                             &block_typedefs_);
-          for (const auto& td : node.local_typedefs) {
-            if (td != nullptr && !td->name.empty()) {
-              auto type = resolve_local_td(*td);
-              SVPP_RETURN_IF_ERROR(CheckLocalEnum(td->type, type, nullptr, sidx, fb));
-              block_typedefs_.insert_or_assign(td->name, std::move(type));
-            }
-          }
+          SVPP_RETURN_IF_ERROR(BindBlockLocalTypedefs(node.local_typedefs, sidx, fb, true));
           if (fb != nullptr) {
             for (const lang::VarDecl& lv : node.local_vars) {
               lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
               NormalizeUnpackedStructLayout(lrt);
               if (TryBindLocalParam(lv, lrt, *fb, sidx.value_or(scopes_.size()))) {
-                for (const auto& td : node.local_typedefs) {
-                  if (td != nullptr && !td->name.empty()) {
-                    block_typedefs_.insert_or_assign(td->name, resolve_local_td(*td));
-                  }
-                }
+                SVPP_RETURN_IF_ERROR(BindBlockLocalTypedefs(node.local_typedefs, sidx, fb, false));
                 continue;
+              }
+              if (lv.type.kind == lang::BaseTypeKind::kEnum) {
+                BindLocalEnumLiterals(lrt, fb);
               }
               fb->static_arrays.erase(lv.name);
               if (sidx && !lv.unpacked_dims.empty() && !lrt.struct_fields.empty() &&
@@ -502,6 +484,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
               if (TryBindLocalParam(lv, lrt, *fb, sidx.value_or(scopes_.size()))) {
                 continue;
+              }
+              if (lv.type.kind == lang::BaseTypeKind::kEnum) {
+                BindLocalEnumLiterals(lrt, fb);
               }
               fb->static_arrays.erase(lv.name);
               const uint32_t slot = AddLocalSlot(

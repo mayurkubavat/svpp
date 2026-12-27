@@ -463,18 +463,39 @@ endmodule
 }
 
 TEST(SvppRnmOopTypesTest, ParamClassStaticSpecErrorNegSafety) {
-  // 1. Bare unspecialized `C::cnt` outside parameterized class scope is illegal (§8.25.1).
-  EXPECT_FALSE(svpp::frontend::CompileString("bare_param_static.sv", R"sv(
+  // 1. Bare `C::cnt` outside parameterized class scope resolves to the canonical default
+  // specialization when every non-localparam parameter has a default, sharing storage with
+  // `C#(8)::cnt`.
+  const auto ok_def = CompileAndRun(R"sv(
 class C #(int W = 8);
   static int cnt = 0;
 endclass
 module top;
-  initial C::cnt = 1;
+  initial begin
+    C::cnt = 5;
+    C#(8)::cnt = C#(8)::cnt + 2;
+    $display("DEF_SPEC=%0d:%0d", C::cnt, C#(8)::cnt);
+    $finish;
+  end
 endmodule
-)sv")
-                   .has_value());
+)sv");
+  ASSERT_TRUE(ok_def.has_value()) << ok_def.error().Format();
+  EXPECT_EQ(ok_def->stdout_text, "DEF_SPEC=7:7\n");
 
-  // 2. Writing a `static const` property is illegal (§8.19).
+  // 2. Bare `NoDef::cnt` is still illegal when any non-localparam parameter lacks a default.
+  const auto missing_def = svpp::frontend::CompileString("bare_param_static_nodef.sv", R"sv(
+class NoDef #(int W);
+  static int cnt = 0;
+endclass
+module top;
+  initial NoDef::cnt = 1;
+endmodule
+)sv");
+  ASSERT_FALSE(missing_def.has_value());
+  EXPECT_NE(missing_def.error().message.find("explicit specialization"), std::string::npos)
+      << missing_def.error().message;
+
+  // 3. Writing a `static const` property is illegal (§8.19).
   EXPECT_FALSE(svpp::frontend::CompileString("write_static_const.sv", R"sv(
 class C #(int W = 8);
   static const int LIMIT = 42;

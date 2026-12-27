@@ -399,7 +399,9 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     const auto pmap = BuildPortConnMap(iast, celab.Ports());
 
     for (const lang::ElaboratedSignal& port : celab.Ports()) {
-      if (port.port_dir == lang::PortDir::kInout || port.port_dir == lang::PortDir::kRef ||
+      if ((port.port_dir == lang::PortDir::kInout &&
+           scopes_[child_sidx].inout_aliases.contains(port.name)) ||
+          port.port_dir == lang::PortDir::kRef ||
           scopes_[child_sidx].ref_ports.contains(port.name)) {
         continue;  // Already aliased directly to parent physical nets or variables!
       }
@@ -433,8 +435,8 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
         continue;
       }
 
-      if (port.port_dir == lang::PortDir::kInput) {
-        // `child.port = parent_expr;`
+      if (port.port_dir == lang::PortDir::kInput || port.port_dir == lang::PortDir::kInout) {
+        // `child.port = parent_expr;` (also drives unaliased non-lvalue `inout` ports)
         auto rhs = LowerExpr(parent_expr, sidx, nullptr, &port.type, "");
         if (!rhs.has_value()) {
           if (!Recovering()) {

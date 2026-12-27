@@ -1,6 +1,8 @@
 # Native C++ dependencies: prefer system/Homebrew packages, fall back to pinned FetchContent.
 
 include(FetchContent)
+include(CheckCXXSourceCompiles)
+include(CMakePushCheckState)
 
 if(APPLE AND EXISTS "/opt/homebrew")
   list(PREPEND CMAKE_PREFIX_PATH "/opt/homebrew")
@@ -216,21 +218,66 @@ if(NOT _svpp_crave_mode MATCHES "^(OFF|0|FALSE|NO)$")
   find_package(crave CONFIG QUIET)
   set(CMAKE_PREFIX_PATH "${_saved_prefix_path}")
   if(crave_FOUND AND TARGET crave::crave)
-    set(SVPP_HAS_CRAVE TRUE)
     foreach(_t crave::crave metaSMT::metaSMT Boost::filesystem Boost::headers SystemC::systemc)
       _svpp_mark_target_system("${_t}")
     endforeach()
-    foreach(_rdir
-        "$ENV{CRAVE_HOME}/lib"
-        "$ENV{HOME}/.local/opt/accellera/crave/lib"
-        "$ENV{SYSTEMC_HOME}/lib"
-        "$ENV{HOME}/.local/opt/accellera/systemc/lib")
-      if(EXISTS "${_rdir}")
-        list(APPEND SVPP_CRAVE_RPATH_DIRS "${_rdir}")
-      endif()
-    endforeach()
-    list(REMOVE_DUPLICATES SVPP_CRAVE_RPATH_DIRS)
-    message(STATUS "svpp: Found Accellera CRAVE at ${crave_DIR} (SVPP_HAS_CRAVE=ON)")
+    file(REAL_PATH "${crave_DIR}" _svpp_crave_real_dir)
+    if(NOT DEFINED _SVPP_CRAVE_PROBED_DIR OR NOT "${_SVPP_CRAVE_PROBED_DIR}" STREQUAL "${_svpp_crave_real_dir}")
+      unset(SVPP_CRAVE_HAS_REQUIRED_APIS CACHE)
+      set(_SVPP_CRAVE_PROBED_DIR "${_svpp_crave_real_dir}" CACHE INTERNAL "Last probed CRAVE directory")
+    endif()
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_LIBRARIES crave::crave)
+    if(NOT MSVC)
+      set(CMAKE_REQUIRED_FLAGS "-std=c++23")
+    endif()
+    check_cxx_source_compiles("
+      #include <crave/ConstrainedRandom.hpp>
+      #include <crave/RandomSeedManager.hpp>
+      #include <crave/backend/FactoryMetaSMT.hpp>
+      #include <crave/backend/Randc.hpp>
+      #include <random>
+      int main() {
+        crave::ScopedSolverBackendGuard bg(crave::Z3);
+        (void)bg;
+        std::mt19937 rng(1u);
+        crave::ScopedRngGuard rg(&rng);
+        (void)rg;
+        crave::set_sv_signedness(true);
+        crave::RandcState st;
+        const bool active = crave::snapshot_randc_state(0, st);
+        crave::restore_randc_state(0, active, st);
+        return 0;
+      }
+    " SVPP_CRAVE_HAS_REQUIRED_APIS)
+    cmake_pop_check_state()
+    if(SVPP_CRAVE_HAS_REQUIRED_APIS)
+      set(SVPP_HAS_CRAVE TRUE)
+      foreach(_rdir
+          "$ENV{CRAVE_HOME}/lib"
+          "$ENV{HOME}/.local/opt/accellera/crave/lib"
+          "$ENV{SYSTEMC_HOME}/lib"
+          "$ENV{HOME}/.local/opt/accellera/systemc/lib")
+        if(EXISTS "${_rdir}")
+          list(APPEND SVPP_CRAVE_RPATH_DIRS "${_rdir}")
+        endif()
+      endforeach()
+      list(REMOVE_DUPLICATES SVPP_CRAVE_RPATH_DIRS)
+      message(STATUS "svpp: Found Accellera CRAVE at ${crave_DIR} (SVPP_HAS_CRAVE=ON)")
+    elseif(_svpp_crave_mode MATCHES "^(ON|1|TRUE|YES)$")
+      message(FATAL_ERROR
+        "SVPP_ENABLE_CRAVE=ON requested, but Accellera CRAVE at ${crave_DIR} is missing required "
+        "extensions (ScopedSolverBackendGuard, ScopedRngGuard, set_sv_signedness, RandcState, "
+        "snapshot_randc_state/restore_randc_state). Update your CRAVE installation or configure "
+        "with -DSVPP_ENABLE_CRAVE=OFF.")
+    else()
+      message(WARNING
+        "svpp: Accellera CRAVE at ${crave_DIR} is missing required extensions "
+        "(ScopedSolverBackendGuard, ScopedRngGuard, set_sv_signedness, RandcState, "
+        "snapshot_randc_state/restore_randc_state); disabling CRAVE (SVPP_HAS_CRAVE=OFF). "
+        "Update CRAVE or pass -DSVPP_ENABLE_CRAVE=OFF to silence this warning.")
+      set(SVPP_HAS_CRAVE FALSE)
+    endif()
   elseif(_svpp_crave_mode MATCHES "^(ON|1|TRUE|YES)$")
     message(FATAL_ERROR "SVPP_ENABLE_CRAVE=ON requested, but Accellera CRAVE package was not found.")
   else()
@@ -255,9 +302,64 @@ if(NOT _svpp_fc4sc_mode MATCHES "^(OFF|0|FALSE|NO)$")
   find_package(FC4SC CONFIG QUIET)
   set(CMAKE_PREFIX_PATH "${_saved_prefix_path}")
   if(FC4SC_FOUND AND TARGET FC4SC::fc4sc)
-    set(SVPP_HAS_FC4SC TRUE)
     _svpp_mark_target_system(FC4SC::fc4sc)
-    message(STATUS "svpp: Found Accellera FC4SC at ${FC4SC_DIR} (SVPP_HAS_FC4SC=ON)")
+    file(REAL_PATH "${FC4SC_DIR}" _svpp_fc4sc_real_dir)
+    if(NOT DEFINED _SVPP_FC4SC_PROBED_DIR OR NOT "${_SVPP_FC4SC_PROBED_DIR}" STREQUAL "${_svpp_fc4sc_real_dir}")
+      unset(SVPP_FC4SC_HAS_REQUIRED_APIS CACHE)
+      set(_SVPP_FC4SC_PROBED_DIR "${_svpp_fc4sc_real_dir}" CACHE INTERNAL "Last probed FC4SC directory")
+    endif()
+    cmake_push_check_state(RESET)
+    set(CMAKE_REQUIRED_LIBRARIES FC4SC::fc4sc)
+    set(CMAKE_REQUIRED_DEFINITIONS -DFC4SC_NO_GLOBAL_USING)
+    if(NOT MSVC)
+      set(CMAKE_REQUIRED_FLAGS "-std=c++23")
+    endif()
+    check_cxx_source_compiles("
+      #include <cstdint>
+      #include <fc4sc.hpp>
+      #include <string>
+      #include <vector>
+      int main() {
+        using snap_t = fc4sc::coverpoint<int64_t>::trans_state_snapshot;
+        fc4sc::coverpoint<int64_t>* cp = nullptr;
+        if (cp != nullptr) {
+          snap_t s = cp->snapshot_trans_state();
+          cp->restore_trans_state(s);
+          std::vector<fc4sc::trans<int64_t>> ts;
+          fc4sc::transition_bin<int64_t> tb(\"t\", ts);
+          tb.add_to_cvp(*cp);
+        }
+        fc4sc::covergroup* cg = nullptr;
+        if (cg != nullptr) {
+          std::vector<fc4sc::illegal_bin_sample_exception> excs;
+          cg->sample_collect_illegal(excs);
+          if (!excs.empty()) {
+            const std::string& cvp = excs.front().get_cvp_name();
+            (void)cvp;
+          }
+        }
+        return 0;
+      }
+    " SVPP_FC4SC_HAS_REQUIRED_APIS)
+    cmake_pop_check_state()
+    if(SVPP_FC4SC_HAS_REQUIRED_APIS)
+      set(SVPP_HAS_FC4SC TRUE)
+      message(STATUS "svpp: Found Accellera FC4SC at ${FC4SC_DIR} (SVPP_HAS_FC4SC=ON)")
+    elseif(_svpp_fc4sc_mode MATCHES "^(ON|1|TRUE|YES)$")
+      message(FATAL_ERROR
+        "SVPP_ENABLE_FC4SC=ON requested, but Accellera FC4SC at ${FC4SC_DIR} is missing required "
+        "extensions (coverpoint::trans_state_snapshot/snapshot_trans_state/restore_trans_state, "
+        "illegal_bin_sample_exception::get_cvp_name, covergroup::sample_collect_illegal, vector "
+        "transition_bin). Update your FC4SC installation or configure with -DSVPP_ENABLE_FC4SC=OFF.")
+    else()
+      message(WARNING
+        "svpp: Accellera FC4SC at ${FC4SC_DIR} is missing required extensions "
+        "(coverpoint::trans_state_snapshot/snapshot_trans_state/restore_trans_state, "
+        "illegal_bin_sample_exception::get_cvp_name, covergroup::sample_collect_illegal, vector "
+        "transition_bin); disabling FC4SC (SVPP_HAS_FC4SC=OFF). Update FC4SC or pass "
+        "-DSVPP_ENABLE_FC4SC=OFF to silence this warning.")
+      set(SVPP_HAS_FC4SC FALSE)
+    endif()
   elseif(_svpp_fc4sc_mode MATCHES "^(ON|1|TRUE|YES)$")
     message(FATAL_ERROR "SVPP_ENABLE_FC4SC=ON requested, but Accellera FC4SC package was not found.")
   else()

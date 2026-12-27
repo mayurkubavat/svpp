@@ -265,10 +265,8 @@ inline bool TryConsumeCovUvmOption(int argc, char** argv, int& i, CovUvmCliOptio
 
 inline svpp::Status PrepareUvmCompileInputs(const char* argv0, const CovUvmCliOptions& opts,
                                             svpp::frontend::CompileOptions& comp_opts,
-                                            std::vector<std::filesystem::path>& files) {
-  if (!opts.enable_uvm && !opts.uvm_home.has_value()) {
-    return svpp::OkStatus();
-  }
+                                            std::vector<std::filesystem::path>& files,
+                                            bool sim_only = false) {
   bool already_listed = false;
   for (const auto& f : files) {
     if (f.filename() == "uvm_pkg.sv") {
@@ -276,10 +274,15 @@ inline svpp::Status PrepareUvmCompileInputs(const char* argv0, const CovUvmCliOp
       break;
     }
   }
-
-  // Accellera UVM: use sv++'s built-in DPI-C HDL backdoor, cmdline, and POSIX regex bridges,
-  // and enable CRV syntax parsing (rand/constraint/randomize) even without CRAVE.
-  comp_opts.features.enable_crv = true;
+  const bool uses_uvm = opts.enable_uvm || opts.uvm_home.has_value() || already_listed;
+  if (uses_uvm && !sim_only) {
+    // Accellera UVM: use sv++'s built-in DPI-C HDL backdoor, cmdline, and POSIX regex bridges,
+    // and enable CRV syntax parsing (rand/constraint/randomize) even without CRAVE.
+    comp_opts.features.enable_crv = true;
+  }
+  if (!opts.enable_uvm && !opts.uvm_home.has_value()) {
+    return svpp::OkStatus();
+  }
 
   std::optional<std::filesystem::path> uvm_dir;
   if (opts.uvm_home.has_value()) {

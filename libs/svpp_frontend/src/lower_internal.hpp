@@ -226,15 +226,46 @@ template <typename Container, typename Fn>
 
 /// Traverses package imports/exports (IEEE 1800-2023 §26.6) up to depth 8, invoking `fn(pkg)`.
 template <typename Fn>
-[[nodiscard]] bool VisitPackageGraph(const lang::ElaboratedDesign& elab,
-                                     const std::string& start_pkg, const std::string& sym,
-                                     std::unordered_set<std::string>& visited, uint32_t depth,
-                                     bool allow_unexported_imports, Fn&& fn) {
+[[nodiscard]] bool VisitPackageGraphIndexed(
+    const lang::ElaboratedDesign& elab,
+    const std::unordered_map<std::string, PkgImportExportIndex>* pkg_imp_idx,
+    const std::string& start_pkg, const std::string& sym, std::unordered_set<std::string>& visited,
+    uint32_t depth, bool allow_unexported_imports, Fn&& fn) {
   if (start_pkg.empty() || depth > 8u || !visited.insert(start_pkg).second) {
     return false;
   }
   if (fn(start_pkg)) {
     return true;
+  }
+  if (pkg_imp_idx != nullptr) {
+    const auto iit = pkg_imp_idx->find(start_pkg);
+    if (iit == pkg_imp_idx->end()) {
+      return false;
+    }
+    const PkgImportExportIndex& ie = iit->second;
+    bool follow_imports = allow_unexported_imports;
+    for (const lang::PackageExportDecl* exp : ie.exports) {
+      if (exp->package_name == "*" && (exp->symbol_name == "*" || exp->symbol_name == sym)) {
+        follow_imports = true;
+      }
+    }
+    if (follow_imports) {
+      for (const lang::ImportDecl* imp : ie.imports) {
+        if ((imp->symbol_name == "*" || imp->symbol_name == sym) &&
+            VisitPackageGraphIndexed(elab, pkg_imp_idx, imp->package_name, sym, visited, depth + 1u,
+                                     false, fn)) {
+          return true;
+        }
+      }
+    }
+    for (const lang::PackageExportDecl* exp : ie.exports) {
+      if (exp->package_name != "*" && (exp->symbol_name == "*" || exp->symbol_name == sym) &&
+          VisitPackageGraphIndexed(elab, pkg_imp_idx, exp->package_name, sym, visited, depth + 1u,
+                                   false, fn)) {
+        return true;
+      }
+    }
+    return false;
   }
   const auto pit = elab.packages.find(start_pkg);
   if (pit == elab.packages.end() || pit->second == nullptr) {
@@ -252,13 +283,15 @@ template <typename Fn>
   for (const lang::ModuleItem& item : items) {
     if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
         follow_imports && imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == sym)) {
-      if (VisitPackageGraph(elab, imp->package_name, sym, visited, depth + 1u, false, fn)) {
+      if (VisitPackageGraphIndexed(elab, nullptr, imp->package_name, sym, visited, depth + 1u,
+                                   false, fn)) {
         return true;
       }
     } else if (const auto* exp = std::get_if<lang::PackageExportDecl>(&item.node);
                exp != nullptr && exp->package_name != "*" &&
                (exp->symbol_name == "*" || exp->symbol_name == sym)) {
-      if (VisitPackageGraph(elab, exp->package_name, sym, visited, depth + 1u, false, fn)) {
+      if (VisitPackageGraphIndexed(elab, nullptr, exp->package_name, sym, visited, depth + 1u,
+                                   false, fn)) {
         return true;
       }
     }
@@ -266,12 +299,21 @@ template <typename Fn>
   return false;
 }
 
+template <typename Fn>
+[[nodiscard]] bool VisitPackageGraph(const lang::ElaboratedDesign& elab,
+                                     const std::string& start_pkg, const std::string& sym,
+                                     std::unordered_set<std::string>& visited, uint32_t depth,
+                                     bool allow_unexported_imports, Fn&& fn) {
+  return VisitPackageGraphIndexed(elab, nullptr, start_pkg, sym, visited, depth,
+                                  allow_unexported_imports, std::forward<Fn>(fn));
+}
+
 /// Stateful multi-pass AST-to-`ir::SimDesign` lowerer (split across `lower_*.cpp` TUs).
 class Lowerer {
  public:
   Lowerer(const lang::SourceManager& sources, const lang::ElaboratedDesign& elab,
-          DiagnosticBag* diags = nullptr)
-      : sources_(sources), elab_(elab), diags_(diags) {}
+          DiagnosticBag* diags = nullptr, bool vcs_compat_ops = false)
+      : sources_(sources), elab_(elab), diags_(diags), vcs_compat_ops_(vcs_compat_ops) {}
 
   /// Executes the full 6-pass lowering pipeline and returns the immutable simulation IR.
   Result<ir::SimDesign> Run(std::span<const lang::ModuleItem> unit_items = {},
@@ -379,6 +421,14 @@ class Lowerer {
   [[nodiscard]] bool ParentHasWildcardPortMatch(size_t parent_sidx, const std::string& name) const;
   [[nodiscard]] Status HandleBindUnmatchedWildcard(const lang::ElaboratedInstance& celab,
                                                    std::string_view port_name, SourceLoc loc) const;
+  template <typename Fn>
+  [[nodiscard]] bool VisitPackageGraph(const lang::ElaboratedDesign& elab,
+                                       const std::string& start_pkg, const std::string& sym,
+                                       std::unordered_set<std::string>& visited, uint32_t depth,
+                                       bool allow_unexported_imports, Fn&& fn) const {
+    return detail::VisitPackageGraphIndexed(elab, &pkg_imports_by_pkg_, start_pkg, sym, visited,
+                                            depth, allow_unexported_imports, std::forward<Fn>(fn));
+  }
   void BuildPackageTypedefIndices();
   void BuildPostPass1Indices();
   void CollectNestedClasses(const lang::ClassDecl& cls, std::string_view prefix,
@@ -468,6 +518,8 @@ class Lowerer {
   Status CheckMethodAccess(const ir::SimClassDef& cdef, std::string_view method_name,
                            SourceLoc loc) const;
   void DiscoverInstanceClassSpecs();
+  void InstantiateBareDefaultClassSpec(const lang::CompactVector<lang::ScopeSegment>& chain,
+                                       size_t ci, std::optional<size_t> sidx);
   void InstantiateNestedClassSpec(std::string_view base_name,
                                   const std::vector<lang::ClassParamArg>& ast_args);
   void ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& cls,
@@ -581,6 +633,9 @@ class Lowerer {
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                          SourceLoc loc);
   std::optional<uint32_t> RegisterEnumType(const lang::ResolvedType& rt);
+  void BindLocalEnumLiterals(const lang::ResolvedType& type, LocalFrameBuilder* fb);
+  Status BindBlockLocalTypedefs(std::span<const std::unique_ptr<lang::TypedefDecl>> tds,
+                                std::optional<size_t> sidx, LocalFrameBuilder* fb, bool check_enum);
   Status CheckEnumDeclarations(std::span<const lang::ModuleItem> unit_items) const;
   Status CheckLocalEnum(const lang::DataType& type, const lang::ResolvedType& resolved,
                         const lang::Expr* init, std::optional<size_t> sidx,
@@ -624,7 +679,8 @@ class Lowerer {
   Status ResolveParentInoutByName(size_t parent_idx, const std::string& name, uint32_t child_lsb,
                                   uint32_t width, SourceLoc loc, std::vector<InoutSlice>& out);
   Status ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr, uint32_t child_lsb,
-                                uint32_t expected_width, std::vector<InoutSlice>& out);
+                                uint32_t expected_width, std::vector<InoutSlice>& out,
+                                bool* non_lvalue_fallback = nullptr);
   Status RegisterAllClockingBlocksEnhanced();
   void PopulateInstanceArrays(size_t ctx_idx, const lang::ElaboratedInstance& inst);
   bool TryBindInterfacePort(size_t ctx_idx, size_t parent_ctx_idx,
@@ -880,6 +936,8 @@ class Lowerer {
                                         SourceLoc loc);
   Status CheckNotConstRefWrite(const lang::Expr& expr, const LocalFrameBuilder* fb,
                                SourceLoc loc) const;
+  Result<ir::IrExprPtr> LowerCalleeDefaultArg(const PendingSubprogram& ps, const lang::Expr& expr,
+                                              const lang::ResolvedType* arg_hint);
   Status LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::ExprPtr>& ast_args,
                               const std::vector<std::string>& arg_names, std::optional<size_t> sidx,
                               LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc,
@@ -1121,6 +1179,7 @@ class Lowerer {
   const lang::SourceManager& sources_;
   const lang::ElaboratedDesign& elab_;
   DiagnosticBag* diags_ = nullptr;
+  bool vcs_compat_ops_ = false;
   mutable const lang::GenerateContext* active_gen_ctx_ = nullptr;
   mutable std::optional<size_t> active_gen_scope_;
   ir::SimDesign design_;
@@ -1133,8 +1192,13 @@ class Lowerer {
   std::unordered_map<std::string, const lang::ResolvedType*> fallback_scope_typedefs_;
   std::unordered_map<std::string, const lang::ResolvedType*> all_package_typedefs_;
   std::unordered_map<std::string, const lang::TypedefDecl*> pkg_typedef_ast_by_name_;
+  std::unordered_map<std::string, const lang::TypedefDecl*> pkg_typedef_udims_by_name_;
   std::unordered_map<std::string, std::unordered_map<std::string, const lang::TypedefDecl*>>
       pkg_typedef_asts_by_pkg_;
+  std::unordered_map<std::string, PkgImportExportIndex> pkg_imports_by_pkg_;
+  std::unordered_map<std::string,
+                     std::unordered_map<std::string, std::vector<const lang::SubprogramDecl*>>>
+      pkg_oob_methods_by_class_;
   std::set<std::array<uint32_t, 3>> bare_class_scopes_;
   std::map<std::array<uint32_t, 3>, std::string> class_base_pkg_by_loc_;
   std::vector<SourceLoc> class_decl_order_;

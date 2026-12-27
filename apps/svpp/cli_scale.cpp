@@ -123,6 +123,12 @@ int HandleAnalyzeSubcommand(int argc, char** argv) {
     PrintDiagnosticCatalog(in.diag_opts, json_mode);
     return static_cast<int>(svpp::ExitCode::kOk);
   }
+  SyncParsedInputsToCovUvm(in, cov_uvm_opts);
+  if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files, sim_only);
+      !ust.has_value()) {
+    PrintCliError(ust.error(), in.diag_opts, json_mode);
+    return static_cast<int>(ust.error().CliExitCode());
+  }
   if (in.files.empty()) {
     CliPrintStderr("usage: sv++ analyze [-work <lib>] [--lib-dir <dir>] [options] <file.sv>...\n");
     return static_cast<int>(svpp::ExitCode::kUsage);
@@ -136,13 +142,6 @@ int HandleAnalyzeSubcommand(int argc, char** argv) {
     if (!explicit_work && (*setup)->work_library.has_value()) {
       aopts.work_library = *(*setup)->work_library;
     }
-  }
-
-  SyncParsedInputsToCovUvm(in, cov_uvm_opts);
-  if (auto ust = PrepareUvmCompileInputs(argv[0], cov_uvm_opts, in.comp_opts, in.files);
-      !ust.has_value()) {
-    PrintCliError(ust.error(), in.diag_opts, json_mode);
-    return static_cast<int>(ust.error().CliExitCode());
   }
 
   if (!sim_only) {
@@ -260,6 +259,14 @@ int HandleElaborateSubcommand(int argc, char** argv) {
         sim_only = true;
         continue;
       }
+      svpp::Status cov_st = svpp::OkStatus();
+      if (TryConsumeCovUvmOption(argc, argv, i, cov_uvm_opts, cov_st)) {
+        if (!cov_st.has_value()) {
+          PrintCliError(cov_st.error(), in.diag_opts, json_mode);
+          return static_cast<int>(cov_st.error().CliExitCode());
+        }
+        continue;
+      }
       svpp::Status st = svpp::OkStatus();
       if (TryConsumeCommonOption(argc, argv, i, in, max_time, st,
                                  CompatOptionPolicy{.allow_quiet = true})) {
@@ -316,6 +323,7 @@ int HandleElaborateSubcommand(int argc, char** argv) {
     eopts.snapshot_out = ResolveCliPath(in.cli_cwd, eopts.snapshot_out->string());
   }
 
+  SyncParsedInputsToCovUvm(in, cov_uvm_opts);
   if (!sim_only) {
 #ifdef SVPP_HAS_CRAVE
     in.comp_opts.features.enable_crv = true;
@@ -323,6 +331,9 @@ int HandleElaborateSubcommand(int argc, char** argv) {
 #ifdef SVPP_HAS_FC4SC
     in.comp_opts.features.enable_coverage = true;
 #endif
+    if (cov_uvm_opts.enable_uvm || cov_uvm_opts.uvm_home.has_value()) {
+      in.comp_opts.features.enable_crv = true;
+    }
   }
 
   if (auto setup = DiscoverLibrarySetup(in.cli_cwd, in.setup_path); !setup.has_value()) {
@@ -344,7 +355,6 @@ int HandleElaborateSubcommand(int argc, char** argv) {
     }
     in.sv_libs.push_back(std::move(*dpi_lib));
   }
-  SyncParsedInputsToCovUvm(in, cov_uvm_opts);
   PopulateSnapshotRuntimeDefaults(in, cov_uvm_opts, eopts.runtime_defaults);
 
   const std::optional<std::filesystem::path> requested_snap_out = eopts.snapshot_out;
