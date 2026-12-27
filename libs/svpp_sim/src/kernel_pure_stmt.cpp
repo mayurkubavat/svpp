@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -20,6 +21,20 @@
 namespace svpp::sim::detail {
 
 namespace {
+
+std::string_view PureQualifierName(ir::IrBranchQualifier q) noexcept {
+  switch (q) {
+    case ir::IrBranchQualifier::kUnique:
+      return "unique";
+    case ir::IrBranchQualifier::kUnique0:
+      return "unique0";
+    case ir::IrBranchQualifier::kPriority:
+      return "priority";
+    case ir::IrBranchQualifier::kNone:
+      return "";
+  }
+  return "";
+}
 
 void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4& rhs,
                           bool non_blocking) {
@@ -181,7 +196,8 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
 }  // namespace
 
 void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
-  if (ctx.log.worker_error.has_value()) {
+  if (ctx.log.worker_error.has_value() || ctx.func_returned || ctx.loop_broke ||
+      ctx.loop_continued) {
     return;
   }
   if (ctx.record_cov && stmt.loc.IsKnown() && !std::holds_alternative<ir::NopStmt>(stmt.node) &&
@@ -200,7 +216,8 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
           for (const ir::IrStmtPtr& s : node.stmts) {
             if (s != nullptr) {
               EvalPureStmt(ctx, *s);
-              if (ctx.log.worker_error.has_value()) {
+              if (ctx.log.worker_error.has_value() || ctx.func_returned || ctx.loop_broke ||
+                  ctx.loop_continued) {
                 return;
               }
             }
@@ -211,6 +228,52 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
           const Logic4 c = EvalPureExpr(ctx, *node.cond);
           const bool taken = c.IsTrue();
+          if (node.qualifier != ir::IrBranchQualifier::kNone && !ctx.in_pure_func) {
+            const bool saved_cov = ctx.record_cov;
+            const bool saved_branches = ctx.record_branches;
+            ctx.record_cov = false;
+            ctx.record_branches = false;
+            uint32_t true_count = taken ? 1u : 0u;
+            bool any_unknown = (!taken && !c.IsKnown());
+            bool has_final_else = false;
+            const ir::IrStmt* next_else = node.else_branch.get();
+            while (next_else != nullptr) {
+              if (const auto* next_if = std::get_if<ir::IfIrStmt>(&next_else->node);
+                  next_if != nullptr) {
+                const Logic4 cv = EvalPureExpr(ctx, *next_if->cond);
+                if (cv.IsTrue()) {
+                  ++true_count;
+                } else if (!cv.IsKnown()) {
+                  any_unknown = true;
+                }
+                next_else = next_if->else_branch.get();
+              } else {
+                has_final_else = true;
+                break;
+              }
+            }
+            ctx.record_cov = saved_cov;
+            ctx.record_branches = saved_branches;
+            const std::string_view qname = PureQualifierName(node.qualifier);
+            if ((node.qualifier == ir::IrBranchQualifier::kUnique ||
+                 node.qualifier == ir::IrBranchQualifier::kUnique0) &&
+                true_count > 1u) {
+              ctx.log.qualifier_warnings.push_back(SimWriteLog::StagedWarning{
+                  .proc = ctx.pid,
+                  .text = fmt::format(
+                      "Warning: {} if overlap violation ({} conditions true) at line {} t={}\n",
+                      qname, true_count, stmt.loc.line, ctx.now),
+              });
+            } else if ((node.qualifier == ir::IrBranchQualifier::kUnique ||
+                        node.qualifier == ir::IrBranchQualifier::kPriority) &&
+                       true_count == 0u && !has_final_else && !any_unknown) {
+              ctx.log.qualifier_warnings.push_back(SimWriteLog::StagedWarning{
+                  .proc = ctx.pid,
+                  .text = fmt::format("Warning: {} if no-match violation at line {} t={}\n", qname,
+                                      stmt.loc.line, ctx.now),
+              });
+            }
+          }
           if (ctx.record_branches) {
             ctx.log.branch_decisions.push_back(SimWriteLog::StagedBranch{
                 .proc = ctx.pid,
@@ -280,20 +343,25 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
                                      : EvalPureExpr(ctx, *node.selector, ctx_w, all_signed);
           const Logic4 sel_cmp = sel_raw.Resize(std::max(ctx_w, sel_raw.Width()), all_signed);
 
+          const bool check_qual =
+              (node.qualifier != ir::IrBranchQualifier::kNone && !ctx.in_pure_func);
+          bool has_match = false;
           const ir::IrStmt* chosen = nullptr;
           int32_t matched_arm = -1;
           int32_t matched_item_idx = -1;
           const ir::CaseIrItem* def_item = nullptr;
           int32_t def_item_idx = -1;
           int32_t arm_idx = 0;
+          uint32_t match_count = 0;
 
-          for (size_t ii = 0; ii < node.items.size() && chosen == nullptr; ++ii) {
+          for (size_t ii = 0; ii < node.items.size() && (!has_match || check_qual); ++ii) {
             const ir::CaseIrItem& item = node.items[ii];
             if (item.is_default) {
               def_item = &item;
               def_item_idx = static_cast<int32_t>(ii);
               continue;
             }
+            bool item_matched = false;
             for (const ir::IrExprPtr& pat : item.patterns) {
               bool eq = false;
               if (node.kind == ir::IrCaseKind::kCaseInside) {
@@ -341,15 +409,44 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
                 }
               }
               if (eq) {
+                item_matched = true;
+                break;
+              }
+            }
+            if (item_matched) {
+              ++match_count;
+              if (!has_match) {
+                has_match = true;
                 chosen = item.body.get();
                 matched_arm = arm_idx;
                 matched_item_idx = static_cast<int32_t>(ii);
-                break;
               }
             }
             ++arm_idx;
           }
-          if (chosen == nullptr && def_item != nullptr) {
+          if (check_qual && (sel_cmp.IsKnown() || ctx.xprop_mode == XPropMode::kOff)) {
+            const std::string_view qname = PureQualifierName(node.qualifier);
+            if ((node.qualifier == ir::IrBranchQualifier::kUnique ||
+                 node.qualifier == ir::IrBranchQualifier::kUnique0) &&
+                match_count > 1u) {
+              ctx.log.qualifier_warnings.push_back(SimWriteLog::StagedWarning{
+                  .proc = ctx.pid,
+                  .text = fmt::format(
+                      "Warning: {} case overlap violation ({} items matched) at line {} t={}\n",
+                      qname, match_count, stmt.loc.line, ctx.now),
+              });
+            } else if ((node.qualifier == ir::IrBranchQualifier::kUnique ||
+                        node.qualifier == ir::IrBranchQualifier::kPriority) &&
+                       match_count == 0u && def_item == nullptr) {
+              ctx.log.qualifier_warnings.push_back(SimWriteLog::StagedWarning{
+                  .proc = ctx.pid,
+                  .text = fmt::format("Warning: {} case no-match violation at line {} t={}\n",
+                                      qname, stmt.loc.line, ctx.now),
+              });
+            }
+          }
+          if (!has_match && def_item != nullptr) {
+            has_match = true;
             chosen = def_item->body.get();
             matched_arm = -1;
             matched_item_idx = def_item_idx;
@@ -378,7 +475,7 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
                         .kind = ckind,
                         .condition = node.selector_text,
                         .evaluated = sel_cmp.FormatCompactSv(),
-                        .taken = chosen != nullptr,
+                        .taken = has_match,
                         .arm_index = matched_arm,
                     },
             });
@@ -390,12 +487,13 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
           for (const ir::IrStmtPtr& init : node.init) {
             if (init != nullptr) {
               EvalPureStmt(ctx, *init);
-              if (ctx.log.worker_error.has_value()) {
+              if (ctx.log.worker_error.has_value() || ctx.func_returned || ctx.loop_broke ||
+                  ctx.loop_continued) {
                 return;
               }
             }
           }
-          while (!ctx.log.worker_error.has_value()) {
+          while (!ctx.log.worker_error.has_value() && !ctx.func_returned) {
             if (node.cond != nullptr) {
               const Logic4 fc = EvalPureExpr(ctx, *node.cond);
               const bool ftrue = fc.IsTrue();
@@ -426,12 +524,35 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
             if (node.body != nullptr) {
               EvalPureStmt(ctx, *node.body);
             }
+            if (ctx.log.worker_error.has_value() || ctx.func_returned) {
+              return;
+            }
+            if (ctx.loop_broke) {
+              ctx.loop_broke = false;
+              break;
+            }
+            ctx.loop_continued = false;
             for (const ir::IrStmtPtr& st : node.step) {
-              if (st != nullptr && !ctx.log.worker_error.has_value()) {
+              if (st != nullptr && !ctx.log.worker_error.has_value() && !ctx.func_returned) {
                 EvalPureStmt(ctx, *st);
               }
             }
           }
+        } else if constexpr (std::is_same_v<T, ir::ReturnIrStmt>) {
+          if (node.value != nullptr && ctx.locals != nullptr &&
+              ctx.return_slot < ctx.locals->size()) {
+            Logic4 rv = EvalPureExpr(ctx, *node.value, ctx.return_width);
+            rv = rv.Resize(ctx.return_width, ctx.return_signed);
+            if (!ctx.return_4s) {
+              rv = rv.ToTwoState();
+            }
+            (*ctx.locals)[ctx.return_slot] = std::move(rv);
+          }
+          ctx.func_returned = true;
+        } else if constexpr (std::is_same_v<T, ir::BreakIrStmt>) {
+          ctx.loop_broke = true;
+        } else if constexpr (std::is_same_v<T, ir::ContinueIrStmt>) {
+          ctx.loop_continued = true;
         }
       },
       stmt.node);

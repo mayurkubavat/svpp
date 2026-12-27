@@ -558,4 +558,170 @@ endmodule
   EXPECT_NE(out.find("RT3=arr='{100, 200}"), std::string::npos) << out;
 }
 
+// =============================================================================
+// 5. Structural lock-down regressions (generate UDP, cross-scope types, SVA overlay)
+// =============================================================================
+
+TEST(GeneratePrefixedTypeLookupTest, UdpInstanceInsideGenerateBlockUsesLocalWires) {
+  const std::string out = RunAndCaptureStdout(R"(
+primitive lane_and2(output y, input a, input b);
+  table
+    0 0 : 0;
+    0 1 : 0;
+    1 0 : 0;
+    1 1 : 1;
+  endtable
+endprimitive
+
+module top;
+  logic [1:0] in_a, in_b;
+  logic [1:0] out_y;
+  genvar g;
+  generate
+    for (g = 0; g < 2; g = g + 1) begin : gen_lane
+      wire la, lb, ly;
+      assign la = in_a[g];
+      assign lb = in_b[g];
+      lane_and2 u_and(ly, la, lb);
+      assign out_y[g] = ly;
+    end
+  endgenerate
+
+  initial begin
+    in_a = 2'b11;
+    in_b = 2'b01;
+    #5;
+    $display("UDP_GEN_0=%b", out_y);
+    in_b = 2'b10;
+    #5;
+    $display("UDP_GEN_1=%b", out_y);
+    in_b = 2'b11;
+    #5;
+    $display("UDP_GEN_2=%b", out_y);
+  end
+endmodule
+)");
+  EXPECT_NE(out.find("UDP_GEN_0=01"), std::string::npos) << out;
+  EXPECT_NE(out.find("UDP_GEN_1=10"), std::string::npos) << out;
+  EXPECT_NE(out.find("UDP_GEN_2=11"), std::string::npos) << out;
+}
+
+TEST(GeneratePrefixedTypeLookupTest, CrossScopeSignalTypeLookupForQueueLiteralAndPackedArray) {
+  const std::string out = RunAndCaptureStdout(R"(
+module holder;
+  typedef struct packed {
+    logic [7:0] hi;
+    logic [7:0] lo;
+  } item_t;
+  item_t q[$];
+  logic [3:0][7:0] lanes;
+
+  task automatic dump();
+    $display("XMR_Q=%0d_%02h_%02h_%02h_%02h",
+             q.size(), q[0].hi, q[0].lo, q[1].hi, q[1].lo);
+  endtask
+endmodule
+
+module top;
+  holder u_h();
+
+  initial begin
+    u_h.q = '{ '{hi: 8'h12, lo: 8'h34}, '{hi: 8'hAB, lo: 8'hCD} };
+    u_h.lanes = '0;
+    u_h.lanes[2] = 8'h5A;
+    u_h.lanes[1] = 8'hC3;
+    #1;
+    u_h.dump();
+    $display("XMR_LANES=%02h_%02h", u_h.lanes[2], u_h.lanes[1]);
+  end
+endmodule
+)");
+  EXPECT_NE(out.find("XMR_Q=2_12_34_ab_cd"), std::string::npos) << out;
+  EXPECT_NE(out.find("XMR_LANES=5a_c3"), std::string::npos) << out;
+}
+
+TEST(SvaScopeBindingTest, PastBitSliceAndUvmHdlReadHonorSvaOverlay) {
+  // Part A: Sparse SVA overlay (`sva_read_overlay_ != nullptr`, no full fallback) reading 1-bit
+  // slices via `ReadEffectiveBitWithOverlay` (including distinct current vs `$past` values and
+  // out-of-bounds bit select returning `1'bx`).
+  const std::string out_bit = RunAndCaptureStdout(R"(
+module top;
+  logic clk = 0;
+  logic en = 0;
+  logic [7:0] bus = 8'b0000_0100;
+  logic [3:0] oob_idx = 4'd9;
+
+  a_past_bit: assert property (@(posedge clk) en |-> (bus[2] === 1'b0 &&
+                                                      $past(bus[2]) === 1'b1 &&
+                                                      $past(bus[0]) === 1'b0 &&
+                                                      $past(bus[oob_idx]) === 1'bx)) begin
+    if (en) $display("PAST_BIT_PASS=1");
+  end else
+    $display("PAST_BIT_PASS=0");
+
+  initial begin
+    #5 clk = 1;
+    #5 clk = 0;
+    en = 1;
+    bus = 8'b0000_0001;
+    #5 clk = 1;
+    #5 clk = 0;
+    en = 0;
+    #5 $finish;
+  end
+endmodule
+)");
+  EXPECT_NE(out_bit.find("PAST_BIT_PASS=1"), std::string::npos) << out_bit;
+  EXPECT_EQ(out_bit.find("PAST_BIT_PASS=0"), std::string::npos) << out_bit;
+
+  // Part B: `uvm_hdl_read` (both signal and unpacked array element) inside `$past(...)` sees the
+  // prior-cycle SVA snapshot instead of post-Active mutated state.
+  const std::string out_hdl = RunAndCaptureStdout(R"(
+module top;
+  import "DPI-C" function int uvm_hdl_read(string path, output logic [31:0] value);
+
+  logic clk = 0;
+  logic en = 0;
+  logic [7:0] reg_val = 8'h11;
+  logic [7:0] mem [0:1];
+
+  function automatic bit check_hdl_sampled();
+    logic [31:0] rv, mv;
+    int ok1, ok2;
+    ok1 = uvm_hdl_read("top.reg_val", rv);
+    ok2 = uvm_hdl_read("top.mem[0]", mv);
+    return (ok1 != 0) && (ok2 != 0) && (rv[7:0] == 8'h11) && (mv[7:0] == 8'h22);
+  endfunction
+
+  always @(posedge clk) begin
+    if (en) begin
+      reg_val = 8'h99;
+      mem[0] = 8'h88;
+    end
+  end
+
+  a_hdl_overlay: assert property (@(posedge clk) en |-> $past(check_hdl_sampled())) begin
+    if (en) $display("HDL_OVERLAY_PASS=1");
+  end else
+    $display("HDL_OVERLAY_PASS=0");
+
+  initial begin
+    mem[0] = 8'h22;
+    mem[1] = 8'h33;
+    #5 clk = 1;
+    #5 clk = 0;
+    reg_val = 8'h55;
+    mem[0] = 8'h66;
+    en = 1;
+    #5 clk = 1;
+    #5 clk = 0;
+    en = 0;
+    #5 $finish;
+  end
+endmodule
+)");
+  EXPECT_NE(out_hdl.find("HDL_OVERLAY_PASS=1"), std::string::npos) << out_hdl;
+  EXPECT_EQ(out_hdl.find("HDL_OVERLAY_PASS=0"), std::string::npos) << out_hdl;
+}
+
 }  // namespace

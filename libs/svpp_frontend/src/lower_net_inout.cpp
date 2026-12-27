@@ -214,8 +214,8 @@ Status Lowerer::ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr
       for (const InoutSlice& psl : ait->second) {
         max_end = std::max(max_end, psl.child_lsb + psl.width);
       }
-      if (const auto tit = pctx.signal_types.find(name); tit != pctx.signal_types.end()) {
-        return std::max(max_end, tit->second.width);
+      if (const auto* rt = pctx.FindDirectSignalType(name); rt != nullptr) {
+        return std::max(max_end, rt->width);
       }
       return max_end;
     }

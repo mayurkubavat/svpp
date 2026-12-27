@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -49,7 +50,11 @@ struct ClockingRuntimeState {
   std::vector<bool> clocking_has_sampled;
   std::vector<uint64_t> clocking_last_event_time;
   std::vector<uint32_t> pending_clocking_zero_samples;
-  std::vector<PendingCycleDrive> pending_cycle_drives;
+  std::vector<uint8_t> has_pending_cycle_drive;
+  std::unordered_map<uint32_t, std::vector<PendingCycleDrive>> pending_cycle_drives_by_clk;
+  std::vector<std::unordered_map<std::string_view, SignalId>> scope_signal_by_name;
+  std::vector<std::unordered_map<std::string_view, ScopeId>> scope_child_by_name;
+  std::vector<std::unordered_map<std::string_view, uint32_t>> scope_clocking_by_name;
 };
 
 }  // namespace svpp::sim::detail

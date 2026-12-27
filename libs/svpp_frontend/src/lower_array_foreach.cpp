@@ -247,11 +247,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     for (const ir::ArrayDimInfo& d : sim_arr.dims) {
       bounds.emplace_back(d.left, d.right);
     }
-    if (elem_rt == nullptr && sim_arr.scope.Index() < scopes_.size()) {
-      if (const auto etit = scopes_[sim_arr.scope.Index()].array_elem_types.find(sim_arr.name);
-          etit != scopes_[sim_arr.scope.Index()].array_elem_types.end()) {
-        elem_rt = &etit->second;
-      }
+    if (elem_rt == nullptr) {
+      elem_rt = FindArrayElemType(aid);
     }
     AppendExplicitPackedBounds(elem_rt, bounds);
     const size_t avail = (bounds.size() > start_dim) ? (bounds.size() - start_dim) : 0u;

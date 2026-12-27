@@ -270,11 +270,11 @@ Status Lowerer::BindNettypeResolutionFunctions() {
       if (!rt.is_user_nettype) {
         continue;
       }
-      const auto sit = ctx.signals.find(sname);
-      if (sit == ctx.signals.end()) {
+      const auto sid_opt = ctx.FindDirectSignal(sname);
+      if (!sid_opt.has_value()) {
         continue;
       }
-      const SignalId sid = sit->second;
+      const SignalId sid = *sid_opt;
       const NetId nid = EnsureBackingNet(sid);
       ir::SimNet& net = design_.nets[nid.Index()];
       net.is_real = (rt.kind == lang::BaseTypeKind::kReal);

@@ -88,8 +88,8 @@ void Lowerer::LowerGlsSpecifyAndUdps(std::span<const lang::Token> tokens) {
           ait != ctx.inout_aliases.end() && !ait->second.empty()) {
         return ait->second[0].phys_sig;
       }
-      if (const auto it = ctx.signals.find(name); it != ctx.signals.end()) {
-        return it->second;
+      if (const auto sid = ctx.FindDirectSignal(name); sid.has_value()) {
+        return *sid;
       }
       return SignalId::Invalid();
     };

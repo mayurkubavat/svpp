@@ -416,12 +416,9 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
       if (const auto tit = fb->type_by_name.find(lname); tit != fb->type_by_name.end()) {
         lhs_type_name = tit->second.type_name;
       }
-    } else if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target);
-               sl != nullptr && sidx.has_value() && *sidx < scopes_.size()) {
-      const std::string& sname = design_.signals[sl->signal.Index()].name;
-      if (const auto tit = scopes_[*sidx].signal_types.find(sname);
-          tit != scopes_[*sidx].signal_types.end()) {
-        lhs_type_name = tit->second.type_name;
+    } else if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target); sl != nullptr) {
+      if (const auto* rt = FindSignalType(sl->signal); rt != nullptr) {
+        lhs_type_name = rt->type_name;
       }
     } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lhs.target); ofl != nullptr) {
       const ir::SimClassDef* owner_def = nullptr;

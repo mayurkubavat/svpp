@@ -4,6 +4,18 @@
 
 ## Current Milestone
 
+**Wave 4: Loop D Structural Lock-Downs (Stage 4 `gate.sh` Guardrails + 7 Live Bug Fixes) & Wave P1 Full-SoC Scalar/Parallel Throughput Multipliers (`libs/svpp_{ir,frontend,sim}/`, `scripts/gate.sh`, `tests/`):**
+
+- **Loop D structural lock-downs & live bug fixes (`libs/svpp_sim/`, `libs/svpp_frontend/`, `scripts/gate.sh`, `tests/svpp_packed_gen_sva_compat_test.cpp`):**
+  - Added `ReadEffectiveBitWithOverlay` and `ReadLiveEffectiveSignal`, migrated all 11 expression/SVA-reachable `svpp_sim` TUs off raw `StateBuffer::Read*` (fixing live SVA overlay bypasses in `dpi_export_runtime.cpp`, `uvm_runtime.cpp`/`kernel_dpi_call.cpp`, and `needs_preponed_arrays`), and added a permanent POSIX-ERE Stage 4 `scripts/gate.sh` guardrail banning raw `StateBuffer::Read*` outside the explicit raw-buffer infrastructure allowlist.
+  - Added `ScopeContext::FindDirect*` / `HasDirectBinding` and `Lowerer::FindSignalType` / `FindArrayElemType`, fixing UDP-in-`generate` silent drops (`gls_udp_lower.cpp`) and wrong-scope type lookups (`lower_class_ctor.cpp`, `lower_stream_ext.cpp`, `lower_gate_switch.cpp`), and added a permanent Stage 4 `scripts/gate.sh` guardrail banning direct `ScopeContext` map lookups outside `lower_context.hpp` / `lower_helpers.cpp`.
+- **Wave P1 scalar & `--backend parallel` throughput multipliers (`libs/svpp_ir/`, `libs/svpp_sim/`, `tests/sim/svpp_wave_p1_parallel_test.cpp`):**
+  - Added `unique`/`unique0`/`priority` `if`/`case` qualifier parity in `EvalPureStmt` (`SimWriteLog::qualifier_warnings`, deterministic `ForEachKWayMerged` flush, `IsTwoStateFastStmt` guard).
+  - Enabled `EvalPureStmt` + 2-state fast-path for `parallel_ff_eligible` flops in BOTH `--backend scalar` and `--backend parallel`, coalescing all ready FFs into a single `ff_wave` with `stable_partition` on `static_edge_fanout_` and adaptive scalar cutoff in `RunParallelFfWave`.
+  - Bucketed `pending_cycle_drives_by_clk` (O(1) `has_pending_cycle_drive` guard), replaced 17 linear scope/signal/clocking scans with immutable O(1) `string_view` lookup maps, and added `wait_gen`-validated static `wait(cond)` sensitivity subscriptions (`cond_waiters_by_sig_`/`_arr_`, clean checkpoint rebuild & `CancelAllProcessWaits` invalidation).
+  - Enabled pure combinational helper `FuncCallIrExpr` (and `Return`/`Break`/`Continue`) in parallel & pure RTL waves via cycle-rejecting 3-state DFS `BuildPureSubprogramMask` (`PartitionPlan::pure_subprogram_eligible`) and `EvalPureExpr(FuncCallIrExpr)` with `in_pure_func`/`record_branches`/`record_cov` isolation.
+- **Verification:** Dev targeted **167/167 PASS**, ASan+UBSan **8/8 PASS**, TSan **6/6 PASS** (0 data races), full Release CTest **1,269/1,269 PASS** (`7.35s`), `scripts/check_docs.py --strict` **8/8 PASS**, `scripts/verify_api_freeze.py` **5/5 PASS**, `shellcheck scripts/gate.sh` & both Stage 4 guardrails CLEAN, all `.cpp` files under `libs/` strictly `<= 800` LOC (max 790).
+
 **Wave 1 Correctness/Compat & Wave 2 Full-SoC Cycle-Throughput + Live Phase Profiler (`libs/svpp_{base,frontend,sim,wavedb,control,vpi}/`, `tests/`):**
 
 - **Wave 1 correctness & compatibility (`libs/svpp_frontend/`, `libs/svpp_sim/`, `tests/svpp_packed_gen_sva_compat_test.cpp`):**

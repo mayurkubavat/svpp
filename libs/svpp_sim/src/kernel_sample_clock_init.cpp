@@ -292,6 +292,10 @@ void PrecomputeSubprogramArrayReads(const ir::SimDesign& design, SampleClockScan
   std::vector<bool> has_dyn(nsubs, false);
   ctx.probe_array_mode = true;
   for (size_t i = 0; i < nsubs; ++i) {
+    if (design.subprograms[i].is_dpi_import) {
+      ctx.sub_reads_array[i] = true;
+      continue;
+    }
     ctx.cur_sub = &design.subprograms[i];
     ctx.probe_saw_array = false;
     ctx.probe_saw_dynamic_call = false;
@@ -529,7 +533,8 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
   needs_sampled_history_ = !clock_history_depth_.empty() || !gated_past_sites.empty() ||
                            scan_ctx.unclocked_history_depth > 0u;
   needs_preponed_signals = scan_ctx.needs_preponed_signals;
-  needs_preponed_arrays = scan_ctx.needs_preponed_arrays;
+  needs_preponed_arrays = scan_ctx.needs_preponed_arrays || scan_ctx.needs_full_history_arrays ||
+                          !sva_history_arrays_.empty();
 }
 
 }  // namespace svpp::sim

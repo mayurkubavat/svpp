@@ -149,8 +149,10 @@ void Kernel::Impl::ExecSvaActionStmtMut(const ir::SimDesign& design, StateBuffer
   } else if (const auto* trig = std::get_if<ir::TriggerEventIrStmt>(&stmt->node); trig != nullptr) {
     uint32_t h = 0u;
     if (trig->event_sig.IsValid()) {
-      h = static_cast<uint32_t>(
-          state.ReadEffective(trig->event_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
+      h = static_cast<uint32_t>(ReadEffectiveSignal(state, trig->event_sig)
+                                    .value_or(Logic4::Zero(64))
+                                    .ToU64()
+                                    .value_or(0));
     } else if (trig->event_expr != nullptr) {
       const EvalVal ev_v = EvalExpr(design, state, *trig->event_expr, locs, now, 0);
       h = static_cast<uint32_t>(ev_v.logic.ToU64().value_or(0));

@@ -204,8 +204,8 @@ Status Lowerer::ResolveParentInoutSlice(size_t parent_idx, const std::string& na
   const ScopeContext& pctx = scopes_[parent_idx];
   if (const auto ait = pctx.inout_aliases.find(name); ait != pctx.inout_aliases.end()) {
     int32_t base_min = 0;
-    if (const auto tit = pctx.signal_types.find(name); tit != pctx.signal_types.end()) {
-      base_min = std::min(tit->second.msb, tit->second.lsb);
+    if (const auto* rt = pctx.FindDirectSignalType(name); rt != nullptr) {
+      base_min = std::min(rt->msb, rt->lsb);
     }
     const auto rel_lo = static_cast<uint32_t>(std::abs(static_cast<int64_t>(bit_lo) - base_min));
     auto clipped = ClipInoutSlices(ait->second, rel_lo, width, child_lsb);
@@ -237,13 +237,13 @@ Status Lowerer::LowerInstanceArrayPortConn(size_t sidx, size_t child_sidx,
                                            const lang::Expr& parent_expr, SourceLoc loc) {
   const ScopeContext& ctx = scopes_[sidx];
   const lang::ElaboratedInstance& celab = *scopes_[child_sidx].elab;
-  const auto child_sig_it = scopes_[child_sidx].signals.find(port.name);
-  if (child_sig_it == scopes_[child_sidx].signals.end()) {
+  const auto child_sig_opt = scopes_[child_sidx].FindDirectSignal(port.name);
+  if (!child_sig_opt.has_value()) {
     return std::unexpected(Error::Make(
         ErrorCode::kElaboration,
         fmt::format("port '{}' not found in child scope '{}'", port.name, celab.full_path), loc));
   }
-  const SignalId child_sig = child_sig_it->second;
+  const SignalId child_sig = *child_sig_opt;
   const auto arr_slice = ResolveInstanceArrayElemSlice(sidx, celab);
 
   // Unpacked array port expression matching instance array length (`logic [7:0] d_arr [0:3]`).
@@ -364,8 +364,8 @@ std::optional<Status> Lowerer::TryLowerInoutAssign(size_t sidx,
     const auto w = static_cast<uint32_t>(std::abs(*hi - *lo) + 1);
     const int64_t bit_lo = std::min(*hi, *lo);
     int32_t base_min = 0;
-    if (const auto tit = ctx.signal_types.find(bid->name); tit != ctx.signal_types.end()) {
-      base_min = std::min(tit->second.msb, tit->second.lsb);
+    if (const auto* rt = ctx.FindDirectSignalType(bid->name); rt != nullptr) {
+      base_min = std::min(rt->msb, rt->lsb);
     }
     const auto rel_lo = static_cast<uint32_t>(std::abs(bit_lo - base_min));
     target_slices = ClipInoutSlices(ait->second, rel_lo, w, 0u);
@@ -385,8 +385,8 @@ std::optional<Status> Lowerer::TryLowerInoutAssign(size_t sidx,
                                          ca.loc));
     }
     int32_t base_min = 0;
-    if (const auto tit = ctx.signal_types.find(bid->name); tit != ctx.signal_types.end()) {
-      base_min = std::min(tit->second.msb, tit->second.lsb);
+    if (const auto* rt = ctx.FindDirectSignalType(bid->name); rt != nullptr) {
+      base_min = std::min(rt->msb, rt->lsb);
     }
     const auto rel_lo = static_cast<uint32_t>(std::abs(*bit - base_min));
     target_slices = ClipInoutSlices(ait->second, rel_lo, 1u, 0u);
@@ -452,8 +452,8 @@ std::optional<Status> Lowerer::TryLowerInoutGate(size_t sidx, const lang::GateIn
           Error::Make(ErrorCode::kElaboration, "non-constant bit index on inout gate", gate.loc));
     }
     int32_t base_min = 0;
-    if (const auto tit = ctx.signal_types.find(bid->name); tit != ctx.signal_types.end()) {
-      base_min = std::min(tit->second.msb, tit->second.lsb);
+    if (const auto* rt = ctx.FindDirectSignalType(bid->name); rt != nullptr) {
+      base_min = std::min(rt->msb, rt->lsb);
     }
     const auto rel_lo = static_cast<uint32_t>(std::abs(*bit - base_min));
     target_slices = ClipInoutSlices(ait->second, rel_lo, 1u, 0u);

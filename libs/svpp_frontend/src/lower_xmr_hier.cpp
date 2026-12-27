@@ -93,9 +93,7 @@ std::optional<ResolvedHierBase> WalkDownHierarchical(const std::vector<ScopeCont
         tail += hsegs[k];
       }
       const std::string qname = tail + "." + std::string(member_name);
-      if (scopes[cur_s].signals.contains(qname) || scopes[cur_s].arrays.contains(qname) ||
-          scopes[cur_s].inout_aliases.contains(qname) ||
-          scopes[cur_s].child_scopes.contains(qname)) {
+      if (scopes[cur_s].HasDirectBinding(qname) || scopes[cur_s].child_scopes.contains(qname)) {
         return ResolvedHierBase{.scope_idx = cur_s, .gen_tail = std::move(tail)};
       }
       return std::nullopt;
@@ -168,13 +166,13 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
     if (const auto ait = tctx.inout_aliases.find(key); ait != tctx.inout_aliases.end()) {
       return BuildInoutReadExpr(ait->second, loc);
     }
-    if (const auto sit = tctx.signals.find(key); sit != tctx.signals.end()) {
+    if (const auto sid = tctx.FindDirectSignal(key); sid.has_value()) {
       return std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::SignalReadExpr{.signal = sit->second}, .loc = loc});
+          ir::IrExpr{.node = ir::SignalReadExpr{.signal = *sid}, .loc = loc});
     }
-    if (const auto arit = tctx.arrays.find(key); arit != tctx.arrays.end()) {
+    if (const auto aid = tctx.FindDirectArray(key); aid.has_value()) {
       return std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::ArrayReadExpr{.array = arit->second, .indices = {}}, .loc = loc});
+          ir::IrExpr{.node = ir::ArrayReadExpr{.array = *aid, .indices = {}}, .loc = loc});
     }
     if (const auto cit = tctx.child_scopes.find(key); cit != tctx.child_scopes.end()) {
       const ScopeContext& cctx = scopes_[cit->second];
@@ -248,8 +246,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
       }
     }
     if (has_scope &&
-        (scopes_[*sidx].signals.contains(head) || scopes_[*sidx].arrays.contains(head) ||
-         scopes_[*sidx].inout_aliases.contains(head) ||
+        (scopes_[*sidx].inout_aliases.contains(head) ||
          LookupScopeSignal(*sidx, head).has_value() || LookupScopeArray(*sidx, head).has_value())) {
       return true;
     }
@@ -406,10 +403,10 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
             .target = std::move(cl), .width = total_w, .is_signed = false, .four_state = true};
       }
     }
-    if (const auto sit = tctx.signals.find(key); sit != tctx.signals.end()) {
-      const ir::SimSignal& s = design_.signals[sit->second.Index()];
+    if (const auto sid = tctx.FindDirectSignal(key); sid.has_value()) {
+      const ir::SimSignal& s = design_.signals[sid->Index()];
       return ir::IrLvalue{
-          .target = ir::SignalLval{.signal = sit->second, .slice = std::nullopt},
+          .target = ir::SignalLval{.signal = *sid, .slice = std::nullopt},
           .width = s.width,
           .is_signed = s.is_signed,
           .four_state = s.four_state,
@@ -419,10 +416,10 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
           .enum_id = s.enum_id,
       };
     }
-    if (const auto arit = tctx.arrays.find(key); arit != tctx.arrays.end()) {
-      const ir::SimArray& arr = design_.arrays[arit->second.Index()];
+    if (const auto aid = tctx.FindDirectArray(key); aid.has_value()) {
+      const ir::SimArray& arr = design_.arrays[aid->Index()];
       return ir::IrLvalue{
-          .target = ir::ArrayLval{.array = arit->second, .indices = {}, .slice = std::nullopt},
+          .target = ir::ArrayLval{.array = *aid, .indices = {}, .slice = std::nullopt},
           .width = arr.elem_width,
           .is_signed = arr.elem_signed,
           .four_state = arr.elem_four_state,
@@ -471,8 +468,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
       }
     }
     if (has_scope &&
-        (scopes_[*sidx].signals.contains(head) || scopes_[*sidx].arrays.contains(head) ||
-         scopes_[*sidx].inout_aliases.contains(head) ||
+        (scopes_[*sidx].inout_aliases.contains(head) ||
          LookupScopeSignal(*sidx, head).has_value() || LookupScopeArray(*sidx, head).has_value())) {
       return true;
     }

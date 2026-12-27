@@ -45,6 +45,117 @@ bool IsTimeOnlyExpr(const ir::IrExpr& expr) noexcept {
                                                               : (now + delay);
 }
 
+[[nodiscard]] bool TryCollectWaitCondSensitivity(const ir::SimDesign& design,
+                                                 const std::vector<ir::LocalSlotMeta>* local_metas,
+                                                 const ir::IrExpr& expr,
+                                                 std::vector<SignalId>& sigs,
+                                                 std::vector<ArrayId>& arrs) {
+  return std::visit(
+      [&](const auto& node) -> bool {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::ConstExpr>) {
+          return true;
+        } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
+          if (!node.signal.IsValid() || node.signal.Index() >= design.signals.size() ||
+              design.signals[node.signal.Index()].hvl_kind != ir::HvlKind::kNone) {
+            return false;
+          }
+          if (std::ranges::find(sigs, node.signal) == sigs.end()) {
+            sigs.push_back(node.signal);
+          }
+          return true;
+        } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
+          if (!node.array.IsValid() || node.array.Index() >= design.arrays.size() ||
+              design.arrays[node.array.Index()].hvl_elem_kind != ir::HvlKind::kNone) {
+            return false;
+          }
+          if (std::ranges::find(arrs, node.array) == arrs.end()) {
+            arrs.push_back(node.array);
+          }
+          for (const ir::IrExprPtr& idx : node.indices) {
+            if (idx != nullptr &&
+                !TryCollectWaitCondSensitivity(design, local_metas, *idx, sigs, arrs)) {
+              return false;
+            }
+          }
+          return true;
+        } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
+          if (local_metas == nullptr || node.slot >= local_metas->size() ||
+              (*local_metas)[node.slot].hvl_kind != ir::HvlKind::kNone) {
+            return false;
+          }
+          return true;
+        } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
+          if (node.op == ir::IrUnaryOp::kPostInc || node.op == ir::IrUnaryOp::kPreInc ||
+              node.op == ir::IrUnaryOp::kPostDec || node.op == ir::IrUnaryOp::kPreDec) {
+            return false;
+          }
+          return node.operand == nullptr ||
+                 TryCollectWaitCondSensitivity(design, local_metas, *node.operand, sigs, arrs);
+        } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
+          return (node.lhs == nullptr ||
+                  TryCollectWaitCondSensitivity(design, local_metas, *node.lhs, sigs, arrs)) &&
+                 (node.rhs == nullptr ||
+                  TryCollectWaitCondSensitivity(design, local_metas, *node.rhs, sigs, arrs));
+        } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
+          return (node.cond == nullptr ||
+                  TryCollectWaitCondSensitivity(design, local_metas, *node.cond, sigs, arrs)) &&
+                 (node.then_expr == nullptr ||
+                  TryCollectWaitCondSensitivity(design, local_metas, *node.then_expr, sigs,
+                                                arrs)) &&
+                 (node.else_expr == nullptr ||
+                  TryCollectWaitCondSensitivity(design, local_metas, *node.else_expr, sigs, arrs));
+        } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr>) {
+          for (const ir::IrExprPtr& p : node.parts) {
+            if (p != nullptr &&
+                !TryCollectWaitCondSensitivity(design, local_metas, *p, sigs, arrs)) {
+              return false;
+            }
+          }
+          return true;
+        } else if constexpr (std::is_same_v<T, ir::ReplicateIrExpr>) {
+          if (node.dyn_count != nullptr &&
+              !TryCollectWaitCondSensitivity(design, local_metas, *node.dyn_count, sigs, arrs)) {
+            return false;
+          }
+          for (const ir::IrExprPtr& p : node.parts) {
+            if (p != nullptr &&
+                !TryCollectWaitCondSensitivity(design, local_metas, *p, sigs, arrs)) {
+              return false;
+            }
+          }
+          return true;
+        } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
+          return (node.base == nullptr ||
+                  TryCollectWaitCondSensitivity(design, local_metas, *node.base, sigs, arrs)) &&
+                 (node.lsb_expr == nullptr ||
+                  TryCollectWaitCondSensitivity(design, local_metas, *node.lsb_expr, sigs, arrs));
+        } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
+          return node.operand == nullptr ||
+                 TryCollectWaitCondSensitivity(design, local_metas, *node.operand, sigs, arrs);
+        } else if constexpr (std::is_same_v<T, ir::InsideIrExpr>) {
+          if (node.value != nullptr &&
+              !TryCollectWaitCondSensitivity(design, local_metas, *node.value, sigs, arrs)) {
+            return false;
+          }
+          for (const ir::InsideIrRange& r : node.ranges) {
+            if (r.low != nullptr &&
+                !TryCollectWaitCondSensitivity(design, local_metas, *r.low, sigs, arrs)) {
+              return false;
+            }
+            if (r.high != nullptr &&
+                !TryCollectWaitCondSensitivity(design, local_metas, *r.high, sigs, arrs)) {
+              return false;
+            }
+          }
+          return true;
+        } else {
+          return false;
+        }
+      },
+      expr.node);
+}
+
 }  // namespace
 
 // =============================================================================
@@ -177,29 +288,135 @@ void Kernel::Impl::CheckProgramAutoExit(const ir::SimDesign& design, ProcessId f
   pending_implicit_finish = true;
 }
 
-bool Kernel::Impl::PollCondWaiters(const ir::SimDesign& design, const StateBuffer& state,
-                                   uint64_t now) {
-  if (cond_waiters.empty()) {
+bool Kernel::Impl::RegisterCondWaiter(const ir::SimDesign& design, ProcessId pid,
+                                      const ir::IrExpr* cond) {
+  if (!pid.IsValid() || pid.Index() >= procs.size()) {
     return false;
   }
-  std::vector<ProcessId> still_waiting;
-  still_waiting.reserve(cond_waiters.size());
-  bool any_woke = false;
-  const std::vector<ProcessId> snap_waiters = std::move(cond_waiters);
+  if (std::ranges::find(cond_waiters, pid) == cond_waiters.end()) {
+    cond_waiters.push_back(pid);
+  }
+  const bool has_shared_locals = !procs[pid.Index()].shared_local_cells.empty();
+  const bool has_ref_bindings = ActiveRefBindingsForProc(pid) != nullptr;
+  std::vector<SignalId> sigs;
+  std::vector<ArrayId> arrs;
+  const bool subscribed = cond != nullptr && !has_shared_locals && !has_ref_bindings &&
+                          TryCollectWaitCondSensitivity(
+                              design, ActiveLocalMetasForProc(design, pid), *cond, sigs, arrs);
+  if (subscribed) {
+    const uint64_t gen = procs[pid.Index()].wait_gen;
+    auto upsert_sub = [&](std::vector<CondWaiterSub>& vec) {
+      for (CondWaiterSub& entry : vec) {
+        if (entry.proc == pid) {
+          entry.wait_gen = gen;
+          return;
+        }
+      }
+      vec.push_back(CondWaiterSub{.proc = pid, .wait_gen = gen});
+    };
+    for (SignalId s : sigs) {
+      if (s.Index() < cond_waiters_by_sig_.size()) {
+        upsert_sub(cond_waiters_by_sig_[s.Index()]);
+      }
+    }
+    for (ArrayId a : arrs) {
+      if (a.Index() < cond_waiters_by_arr_.size()) {
+        upsert_sub(cond_waiters_by_arr_[a.Index()]);
+      }
+    }
+  } else if (std::ranges::find(cond_waiters_always_poll_, pid) == cond_waiters_always_poll_.end()) {
+    cond_waiters_always_poll_.push_back(pid);
+  }
+  return subscribed;
+}
+
+void Kernel::Impl::MarkCondWaitersDirtyVec(std::vector<CondWaiterSub>& vec) {
+  for (size_t i = 0; i < vec.size();) {
+    const CondWaiterSub entry = vec[i];
+    const ProcessId wpid = entry.proc;
+    if (!wpid.IsValid() || wpid.Index() >= procs.size() ||
+        !procs[wpid.Index()].IsBlockedOn(ProcWaitKind::kCondWait) ||
+        procs[wpid.Index()].wait_gen != entry.wait_gen) {
+      vec[i] = vec.back();
+      vec.pop_back();
+      continue;
+    }
+    if (wpid.Index() >= cond_waiter_dirty_.size()) {
+      cond_waiter_dirty_.resize(wpid.Index() + 1u, 0u);
+    }
+    if (cond_waiter_dirty_[wpid.Index()] == 0u) {
+      cond_waiter_dirty_[wpid.Index()] = 1u;
+      dirty_cond_waiters_.push_back(wpid);
+    }
+    ++i;
+  }
+}
+
+void Kernel::Impl::MarkCondWaitersDirtyForSignal(SignalId sig) {
+  if (sig.IsValid() && sig.Index() < cond_waiters_by_sig_.size()) {
+    MarkCondWaitersDirtyVec(cond_waiters_by_sig_[sig.Index()]);
+  }
+}
+
+void Kernel::Impl::MarkCondWaitersDirtyForArray(ArrayId arr) {
+  if (arr.IsValid() && arr.Index() < cond_waiters_by_arr_.size()) {
+    MarkCondWaitersDirtyVec(cond_waiters_by_arr_[arr.Index()]);
+  }
+}
+
+void Kernel::Impl::RebuildCondWaiterSubscriptions(const ir::SimDesign& design) {
+  cond_waiters_by_sig_.assign(design.signals.size(), {});
+  cond_waiters_by_arr_.assign(design.arrays.size(), {});
+  cond_waiters_always_poll_.clear();
+  dirty_cond_waiters_.clear();
+  cond_waiter_dirty_.assign(procs.size(), 0u);
+
+  const std::vector<ProcessId> existing = std::move(cond_waiters);
   cond_waiters.clear();
-  for (const ProcessId wpid : snap_waiters) {
+  for (ProcessId wpid : existing) {
     if (!wpid.IsValid() || wpid.Index() >= procs.size() ||
         !procs[wpid.Index()].IsBlockedOn(ProcWaitKind::kCondWait) ||
         procs[wpid.Index()].frames.empty()) {
       continue;
     }
     const ExecFrame& topf = procs[wpid.Index()].frames.back();
+    const ir::IrExpr* cond = nullptr;
+    if (topf.kind == ExecFrame::Kind::kStmt && topf.stmt != nullptr) {
+      if (const auto* wc = std::get_if<ir::WaitCondIrStmt>(&topf.stmt->node); wc != nullptr) {
+        cond = wc->cond.get();
+      }
+    }
+    if (RegisterCondWaiter(design, wpid, cond) && wpid.Index() < cond_waiter_dirty_.size() &&
+        cond_waiter_dirty_[wpid.Index()] == 0u) {
+      cond_waiter_dirty_[wpid.Index()] = 1u;
+      dirty_cond_waiters_.push_back(wpid);
+    }
+  }
+}
+
+bool Kernel::Impl::PollCondWaiters(const ir::SimDesign& design, const StateBuffer& state,
+                                   uint64_t now) {
+  if (dirty_cond_waiters_.empty() && cond_waiters_always_poll_.empty()) {
+    return false;
+  }
+  bool any_woke = false;
+  auto eval_cond_waiter = [&](ProcessId wpid, bool& still_blocked) {
+    still_blocked = false;
+    if (!wpid.IsValid() || wpid.Index() >= procs.size() ||
+        !procs[wpid.Index()].IsBlockedOn(ProcWaitKind::kCondWait) ||
+        procs[wpid.Index()].frames.empty()) {
+      std::erase(cond_waiters, wpid);
+      return;
+    }
+    const ExecFrame& topf = procs[wpid.Index()].frames.back();
     if (topf.kind != ExecFrame::Kind::kStmt || topf.stmt == nullptr) {
-      continue;
+      std::erase(cond_waiters, wpid);
+      return;
     }
     const auto* wc = std::get_if<ir::WaitCondIrStmt>(&topf.stmt->node);
     if (wc == nullptr || wc->cond == nullptr) {
-      continue;
+      std::erase(cond_waiters, wpid);
+      return;
     }
     const ObjectId saved_this = current_this_;
     const ProcessId saved_proc = current_proc_;
@@ -222,14 +439,39 @@ bool Kernel::Impl::PollCondWaiters(const ir::SimDesign& design, const StateBuffe
     current_this_ = saved_this;
     current_proc_ = saved_proc;
     if (cv.logic.IsTrue()) {
+      std::erase(cond_waiters, wpid);
       if (WakeBlockedProcess(wpid, ProcWaitKind::kCondWait) && !procs[wpid.Index()].suspended) {
         any_woke = true;
       }
     } else {
-      still_waiting.push_back(wpid);
+      still_blocked = true;
+    }
+  };
+
+  if (!dirty_cond_waiters_.empty()) {
+    const std::vector<ProcessId> snap_dirty = std::move(dirty_cond_waiters_);
+    dirty_cond_waiters_.clear();
+    for (const ProcessId wpid : snap_dirty) {
+      if (wpid.IsValid() && wpid.Index() < cond_waiter_dirty_.size()) {
+        cond_waiter_dirty_[wpid.Index()] = 0u;
+      }
+      bool still_blocked = false;
+      eval_cond_waiter(wpid, still_blocked);
     }
   }
-  cond_waiters = std::move(still_waiting);
+
+  if (!cond_waiters_always_poll_.empty()) {
+    const std::vector<ProcessId> snap_always = std::move(cond_waiters_always_poll_);
+    cond_waiters_always_poll_.clear();
+    for (const ProcessId wpid : snap_always) {
+      bool still_blocked = false;
+      eval_cond_waiter(wpid, still_blocked);
+      if (still_blocked &&
+          std::ranges::find(cond_waiters_always_poll_, wpid) == cond_waiters_always_poll_.end()) {
+        cond_waiters_always_poll_.push_back(wpid);
+      }
+    }
+  }
   return any_woke;
 }
 

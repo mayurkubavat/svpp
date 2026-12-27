@@ -548,8 +548,9 @@ void Kernel::Impl::SnapshotStdRandArrays(const ir::SimDesign& design, const Stat
       const ir::SimArray& sa = design.arrays[al->array.Index()];
       elems.reserve(sa.total_elems);
       for (uint32_t k = 0u; k < sa.total_elems; ++k) {
-        elems.push_back(
-            state.ReadArrayElem(al->array, k).value_or(sa.elem_init).Resize(ew, decl.elem_signed));
+        elems.push_back(ReadArrayElemWithOverlay(state, al->array, k)
+                            .value_or(sa.elem_init)
+                            .Resize(ew, decl.elem_signed));
       }
       req.array_values.insert_or_assign(re.std_target_names[i], std::move(elems));
       continue;
@@ -563,7 +564,7 @@ void Kernel::Impl::SnapshotStdRandArrays(const ir::SimDesign& design, const Stat
           const ir::SimArray& sa = design.arrays[rb.fixed_array.Index()];
           elems.reserve(sa.total_elems);
           for (uint32_t k = 0u; k < sa.total_elems; ++k) {
-            elems.push_back(state.ReadArrayElem(rb.fixed_array, k)
+            elems.push_back(ReadArrayElemWithOverlay(state, rb.fixed_array, k)
                                 .value_or(sa.elem_init)
                                 .Resize(ew, decl.elem_signed));
           }
@@ -577,7 +578,7 @@ void Kernel::Impl::SnapshotStdRandArrays(const ir::SimDesign& design, const Stat
       }
     } else if (const auto* sl = std::get_if<ir::SignalLval>(&lv.target);
                sl != nullptr && sl->signal.IsValid()) {
-      if (const auto sv = state.ReadEffective(sl->signal); sv.has_value()) {
+      if (const auto sv = ReadEffectiveSignal(state, sl->signal); sv.has_value()) {
         dh = static_cast<uint32_t>(sv->ToU64().value_or(0));
       }
     } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lv.target);
@@ -676,7 +677,7 @@ void Kernel::Impl::WritebackStdRandTargets(const ir::SimDesign& design, StateBuf
       }
     } else if (const auto* sl = std::get_if<ir::SignalLval>(&lv.target);
                sl != nullptr && sl->signal.IsValid()) {
-      if (const auto sv = state.ReadEffective(sl->signal); sv.has_value()) {
+      if (const auto sv = ReadEffectiveSignal(state, sl->signal); sv.has_value()) {
         dh = static_cast<uint32_t>(sv->ToU64().value_or(0));
       }
       if (sl->signal.Index() < design.signals.size()) {

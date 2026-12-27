@@ -180,10 +180,7 @@ Status Lowerer::ResolveSignalBitRef(size_t sidx, const lang::Expr& expr, bool en
       linear_idx = linear_idx * arr.dims[d].count + *norm;
     }
 
-    const lang::ResolvedType* elem_rt = nullptr;
-    if (const auto eit = ctx.array_elem_types.find(arr.name); eit != ctx.array_elem_types.end()) {
-      elem_rt = &eit->second;
-    }
+    const lang::ResolvedType* elem_rt = FindArrayElemType(aid);
     const int32_t fallback_msb =
         (arr.elem_width > 0u) ? static_cast<int32_t>(arr.elem_width - 1u) : 0;
     const std::span<const lang::Expr* const> packed_indices(indices.data() + n_unpacked,
@@ -250,10 +247,7 @@ Status Lowerer::ResolveSignalBitRef(size_t sidx, const lang::Expr& expr, bool en
   // Case B1: `inout` port aliased directly to parent physical net slices.
   if (const auto ait = ctx.inout_aliases.find(root_id->name);
       ait != ctx.inout_aliases.end() && !ait->second.empty()) {
-    const lang::ResolvedType* rt = nullptr;
-    if (const auto tit = ctx.signal_types.find(root_id->name); tit != ctx.signal_types.end()) {
-      rt = &tit->second;
-    }
+    const lang::ResolvedType* rt = ctx.FindDirectSignalType(root_id->name);
     uint32_t total_w = 0u;
     for (const InoutSlice& sl : ait->second) {
       total_w = std::max(total_w, sl.child_lsb + sl.width);
@@ -281,10 +275,7 @@ Status Lowerer::ResolveSignalBitRef(size_t sidx, const lang::Expr& expr, bool en
   if (const auto sig_opt = LookupScopeSignal(sidx, root_id->name); sig_opt.has_value()) {
     const SignalId sid = *sig_opt;
     const ir::SimSignal& sig = design_.signals[sid.Index()];
-    const lang::ResolvedType* rt = nullptr;
-    if (const auto tit = ctx.signal_types.find(sig.name); tit != ctx.signal_types.end()) {
-      rt = &tit->second;
-    }
+    const lang::ResolvedType* rt = FindSignalType(sid);
     SVPP_ASSIGN_OR_RETURN(
         const auto bit_range,
         ResolvePackedSelectRange(rt, sig.width, sig.msb, sig.lsb, indices, outer_slice, eval_i64,
@@ -577,9 +568,9 @@ void Lowerer::LowerNetStrengthAndDelays() {
       if (sig.net_kind == NetKind::kVar) {
         continue;
       }
-      const auto tit = ctx.signal_types.find(name);
-      const lang::ChargeStrength cs = (tit != ctx.signal_types.end()) ? tit->second.charge_strength
-                                                                      : lang::ChargeStrength::kNone;
+      const auto* rt = ctx.FindDirectSignalType(name);
+      const lang::ChargeStrength cs =
+          (rt != nullptr) ? rt->charge_strength : lang::ChargeStrength::kNone;
       SourceLoc decl_loc = sig.loc;
       if (decl_loc.IsKnown()) {
         if (const auto lit = token_idx_by_loc_.find(PackLocKey(decl_loc));

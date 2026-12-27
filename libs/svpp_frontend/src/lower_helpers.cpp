@@ -638,6 +638,28 @@ const lang::ResolvedType* Lowerer::LookupScopeArrayElemType(size_t sidx,
   return b.array.has_value() ? b.type : nullptr;
 }
 
+const lang::ResolvedType* Lowerer::FindSignalType(SignalId sid) const {
+  if (!sid.IsValid() || sid.Index() >= design_.signals.size()) {
+    return nullptr;
+  }
+  const ir::SimSignal& sig = design_.signals[sid.Index()];
+  if (!sig.scope.IsValid() || sig.scope.Index() >= scopes_.size()) {
+    return nullptr;
+  }
+  return scopes_[sig.scope.Index()].FindDirectSignalType(sig.name);
+}
+
+const lang::ResolvedType* Lowerer::FindArrayElemType(ArrayId aid) const {
+  if (!aid.IsValid() || aid.Index() >= design_.arrays.size()) {
+    return nullptr;
+  }
+  const ir::SimArray& arr = design_.arrays[aid.Index()];
+  if (!arr.scope.IsValid() || arr.scope.Index() >= scopes_.size()) {
+    return nullptr;
+  }
+  return scopes_[arr.scope.Index()].FindDirectArrayElemType(arr.name);
+}
+
 const lang::ConstValue* Lowerer::LookupScopeParam(size_t sidx, const std::string& name) const {
   if (const lang::GenerateContext* gen_ctx = ActiveGenCtxForScope(sidx); gen_ctx != nullptr) {
     if (const auto pit = gen_ctx->params.find(name); pit != gen_ctx->params.end()) {

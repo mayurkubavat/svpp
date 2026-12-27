@@ -548,7 +548,7 @@ void Kernel::Impl::ApplyXPropUnknownArrayWrite(
     const auto ov_old = ReadXPropOverlayArr(target.array, lin);
     const Logic4 old_val = ov_old.has_value()
                                ? *ov_old
-                               : state.ReadArrayElem(target.array, lin)
+                               : ReadArrayElemWithOverlay(state, target.array, lin)
                                      .value_or(Logic4::AllX(arr.elem_width, arr.elem_signed));
     Logic4 updated = old_val;
     const uint32_t eff_lo = std::min<uint32_t>(clip_lo, arr.elem_width);

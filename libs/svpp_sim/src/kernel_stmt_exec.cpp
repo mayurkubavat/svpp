@@ -346,12 +346,9 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               if (std::holds_alternative<ir::ScopeHandleIrExpr>(ofr->obj_expr->node) ||
                   rkind == ir::HvlKind::kVirtualInterface) {
                 if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
-                  const ir::SimScope& sc = design.scopes[raw_h - 1u];
-                  for (SignalId sid : sc.signals) {
-                    if (design.signals[sid.Index()].name == ofr->field_name) {
-                      RegisterDynamicWaiter(pid, sid, dev.edge, dev.iff_expr.get());
-                      break;
-                    }
+                  if (const SignalId sid = LookupScopeSignal(ScopeId(raw_h - 1u), ofr->field_name);
+                      sid.IsValid()) {
+                    RegisterDynamicWaiter(pid, sid, dev.edge, dev.iff_expr.get());
                   }
                 }
               } else if (const auto* obj = hvl_heap.GetObject(ObjectId(raw_h)); obj != nullptr) {
@@ -379,10 +376,8 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
           } else {
             procs[pid.Index()].frames.push_back(
                 ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = cur_stmt});
-            if (std::ranges::find(cond_waiters, pid) == cond_waiters.end()) {
-              cond_waiters.push_back(pid);
-            }
             BlockProcess(pid, ProcWaitKind::kCondWait);
+            RegisterCondWaiter(design, pid, node.cond.get());
             suspended = true;
           }
         } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
@@ -578,8 +573,10 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
         } else if constexpr (std::is_same_v<T, ir::TriggerEventIrStmt>) {
           uint32_t h = 0u;
           if (node.event_sig.IsValid()) {
-            h = static_cast<uint32_t>(
-                state.ReadEffective(node.event_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
+            h = static_cast<uint32_t>(ReadEffectiveSignal(state, node.event_sig)
+                                          .value_or(Logic4::Zero(64))
+                                          .ToU64()
+                                          .value_or(0));
           } else if (node.local_slot.has_value() &&
                      *node.local_slot < procs[pid.Index()].locals.size()) {
             h = static_cast<uint32_t>(
@@ -613,8 +610,10 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
         } else if constexpr (std::is_same_v<T, ir::WaitEventHandleIrStmt>) {
           uint32_t h = 0u;
           if (node.event_sig.IsValid()) {
-            h = static_cast<uint32_t>(
-                state.ReadEffective(node.event_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
+            h = static_cast<uint32_t>(ReadEffectiveSignal(state, node.event_sig)
+                                          .value_or(Logic4::Zero(64))
+                                          .ToU64()
+                                          .value_or(0));
           } else if (node.local_slot.has_value() &&
                      *node.local_slot < procs[pid.Index()].locals.size()) {
             h = static_cast<uint32_t>(

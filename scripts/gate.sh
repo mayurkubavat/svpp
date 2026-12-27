@@ -124,6 +124,21 @@ if find libs apps/svpp tests -name '*.rs' | grep -q . ; then
     echo "ERROR: Rust source file found inside C++23 tree!"
     exit 1
 fi
+# Enforce overlay-aware state reads (`ReadEffectiveSignal` / `ReadEffectiveBitWithOverlay` /
+# `ReadArrayElemWithOverlay`) across `libs/svpp_sim/src` outside raw-buffer infrastructure TUs.
+if grep -rnE '(\.|->)Read(Effective|EffectiveBit|ArrayElem)\(' libs/svpp_sim/src \
+    | grep -vE '^libs/svpp_sim/src/(kernel_internal\.hpp|kernel_sva_sampled\.cpp|clocking_runtime\.cpp|checkpoint\.cpp|checkpoint_load\.cpp|hvl_gc\.cpp|vcd\.cpp|kernel_dump_tr\.cpp|code_coverage\.cpp|kernel_pure_eval\.cpp|kernel_pure_stmt\.cpp|kernel_gls_timing\.cpp|kernel_gls_tchk\.cpp|kernel_gls_timing_paths\.cpp|kernel_gate_switch\.cpp|kernel_gate_switch_eval\.cpp|kernel_state\.cpp|kernel_debug_force\.cpp|kernel_profiler_debug\.cpp|kernel_scheduler_init\.cpp|kernel_scheduler\.cpp|kernel_regions\.cpp|kernel_hvl_stmt\.cpp):' ; then
+    echo "ERROR: Raw StateBuffer::Read(Effective|EffectiveBit|ArrayElem) outside infrastructure allowlist! Use ReadEffectiveSignal / ReadEffectiveBitWithOverlay / ReadArrayElemWithOverlay."
+    exit 1
+fi
+# Enforce ScopeContext lookup helpers (`FindDirect*`, `FindSignalType`, `FindArrayElemType`,
+# `LookupScope*`) across `libs/svpp_frontend/src` (excluding `SimClockingBlock::signals`).
+if grep -rnE '(->|\.)(signal_types|array_elem_types|signals|arrays)\.(find|contains|at)\(' libs/svpp_frontend/src \
+    | grep -vE '^libs/svpp_frontend/src/(lower_context\.hpp|lower_helpers\.cpp):' \
+    | grep -vE '(^|[^[:alnum:]_])cb\.signals\.(find|contains|at)\(' ; then
+    echo "ERROR: Direct ScopeContext map lookup outside lower_context.hpp / lower_helpers.cpp! Use FindDirect* / FindSignalType / FindArrayElemType / LookupScope*."
+    exit 1
+fi
 # File-size guardrail on `libs/` and `apps/` `.cpp` files (warn >800 LOC, fail >1,200 LOC).
 SIZE_FAIL=0
 while IFS= read -r -d '' cppf; do

@@ -1020,3 +1020,10 @@ target_link_libraries(svpp_throughput_phase_profile_test PRIVATE
   svpp::base svpp::frontend svpp::sim svpp::wavedb svpp::control yyjson::yyjson GTest::gtest_main)
 svpp_apply_test_cxx(svpp_throughput_phase_profile_test)
 gtest_discover_tests(svpp_throughput_phase_profile_test)
+
+# Wave P1 scalar & parallel throughput multipliers suite
+add_executable(svpp_wave_p1_parallel_test sim/svpp_wave_p1_parallel_test.cpp)
+target_link_libraries(svpp_wave_p1_parallel_test PRIVATE
+  svpp::base svpp::ir svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_wave_p1_parallel_test)
+gtest_discover_tests(svpp_wave_p1_parallel_test)

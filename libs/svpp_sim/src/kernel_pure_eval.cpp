@@ -120,6 +120,14 @@ PureTypeInfo InferPureTypeInfo(const PureEvalCtx& ctx, const ir::IrExpr& expr) n
           const PureTypeInfo inner = InferPureTypeInfo(ctx, *node.operand);
           return {.width = node.target_width > 0u ? node.target_width : inner.width,
                   .is_signed = node.target_signed.value_or(inner.is_signed)};
+        } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr>) {
+          if (node.subprogram_id < ctx.design.subprograms.size()) {
+            const ir::SimSubprogram& sub = ctx.design.subprograms[node.subprogram_id];
+            if (!sub.returns_void) {
+              return {.width = sub.return_width, .is_signed = sub.return_signed};
+            }
+          }
+          return {.width = 1u, .is_signed = false};
         } else {
           return {.width = 32u, .is_signed = false};
         }
@@ -472,6 +480,105 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             }
           }
           return saw_unknown ? Bit1(Bit4::kX) : Bool1(false);
+        } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr>) {
+          if (ctx.log.worker_error.has_value() ||
+              node.subprogram_id >= ctx.design.subprograms.size()) {
+            return Logic4::AllX(1);
+          }
+          const ir::SimSubprogram& sub = ctx.design.subprograms[node.subprogram_id];
+          if (ctx.max_rec_depth > 0u && ctx.rec_depth >= ctx.max_rec_depth) {
+            ctx.log.worker_error = std::make_pair(
+                ctx.pid, Error::Make(ErrorCode::kResourceLimit,
+                                     fmt::format("recursion depth limit ({}) exceeded in '{}'",
+                                                 ctx.max_rec_depth, sub.full_path),
+                                     expr.loc));
+            return Logic4::AllX(sub.return_width, sub.return_signed);
+          }
+          std::vector<Logic4> flocs;
+          flocs.reserve(sub.locals.size());
+          for (const ir::LocalSlotMeta& lm : sub.locals) {
+            flocs.push_back(lm.init_val);
+          }
+          for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
+            if (node.args[i] == nullptr) {
+              continue;
+            }
+            const uint32_t slot = sub.args[i].local_slot;
+            if (slot >= flocs.size()) {
+              continue;
+            }
+            Logic4 av = EvalPureExpr(ctx, *node.args[i], sub.args[i].width);
+            if (ctx.log.worker_error.has_value()) {
+              return Logic4::AllX(sub.return_width, sub.return_signed);
+            }
+            av = ResizeForPureAssign(av, sub.args[i].width, sub.args[i].is_signed);
+            if (!sub.locals[slot].four_state) {
+              av = av.ToTwoState();
+            }
+            flocs[slot] = std::move(av);
+          }
+          std::vector<Logic4>* const saved_locals = ctx.locals;
+          const std::vector<ir::LocalSlotMeta>* const saved_metas = ctx.local_metas;
+          const uint32_t saved_rec = ctx.rec_depth;
+          const uint32_t saved_ret_slot = ctx.return_slot;
+          const uint32_t saved_ret_w = ctx.return_width;
+          const bool saved_ret_sg = ctx.return_signed;
+          const bool saved_ret_4s = ctx.return_4s;
+          const bool saved_returned = ctx.func_returned;
+          const bool saved_broke = ctx.loop_broke;
+          const bool saved_continued = ctx.loop_continued;
+          const bool saved_ff_nba = ctx.ff_nba_mode;
+          const bool saved_rec_branches = ctx.record_branches;
+          const bool saved_rec_cov = ctx.record_cov;
+          const bool saved_in_func = ctx.in_pure_func;
+
+          ctx.locals = &flocs;
+          ctx.local_metas = &sub.locals;
+          ctx.rec_depth = saved_rec + 1u;
+          ctx.return_slot = sub.return_slot;
+          ctx.return_width = sub.return_width;
+          ctx.return_signed = sub.return_signed;
+          ctx.return_4s = sub.return_four_state;
+          ctx.func_returned = false;
+          ctx.loop_broke = false;
+          ctx.loop_continued = false;
+          ctx.ff_nba_mode = false;
+          ctx.record_branches = false;
+          ctx.record_cov = false;
+          ctx.in_pure_func = true;
+
+          for (const ir::IrStmtPtr& st : sub.body) {
+            if (st != nullptr) {
+              EvalPureStmt(ctx, *st);
+            }
+            if (ctx.func_returned || ctx.log.worker_error.has_value()) {
+              break;
+            }
+          }
+
+          ctx.locals = saved_locals;
+          ctx.local_metas = saved_metas;
+          ctx.rec_depth = saved_rec;
+          ctx.return_slot = saved_ret_slot;
+          ctx.return_width = saved_ret_w;
+          ctx.return_signed = saved_ret_sg;
+          ctx.return_4s = saved_ret_4s;
+          ctx.func_returned = saved_returned;
+          ctx.loop_broke = saved_broke;
+          ctx.loop_continued = saved_continued;
+          ctx.ff_nba_mode = saved_ff_nba;
+          ctx.record_branches = saved_rec_branches;
+          ctx.record_cov = saved_rec_cov;
+          ctx.in_pure_func = saved_in_func;
+
+          if (sub.returns_void || sub.return_slot >= flocs.size()) {
+            return Logic4::Zero(1);
+          }
+          Logic4 rv = flocs[sub.return_slot].Resize(sub.return_width, sub.return_signed);
+          if (!sub.return_four_state) {
+            rv = rv.ToTwoState();
+          }
+          return rv;
         } else {
           return Logic4::AllX(1);
         }

@@ -84,7 +84,7 @@ Status Kernel::Impl::ExecReadMem(const ir::SimDesign& design, StateBuffer& state
     };
     if (arr.dims.size() > 1u) {
       for (uint32_t lin = 0; lin < arr.total_elems; ++lin) {
-        const Logic4 v = state.ReadArrayElem(rm.array, lin)
+        const Logic4 v = ReadArrayElemWithOverlay(state, rm.array, lin)
                              .value_or(Logic4::AllX(arr.elem_width, arr.elem_signed));
         out << fmt_elem(v) << '\n';
       }
@@ -114,7 +114,7 @@ Status Kernel::Impl::ExecReadMem(const ir::SimDesign& design, StateBuffer& state
     const int64_t step = (start_addr <= finish_addr) ? 1 : -1;
     for (int64_t cur = start_addr;; cur += step) {
       if (const auto norm = arr.NormalizeIndex(0, cur); norm.has_value()) {
-        const Logic4 v = state.ReadArrayElem(rm.array, *norm)
+        const Logic4 v = ReadArrayElemWithOverlay(state, rm.array, *norm)
                              .value_or(Logic4::AllX(arr.elem_width, arr.elem_signed));
         out << fmt_elem(v) << '\n';
       }

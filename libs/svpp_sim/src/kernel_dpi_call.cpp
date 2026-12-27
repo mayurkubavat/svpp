@@ -59,9 +59,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
   StateBuffer* target_state = (mut_state_for_calls_ != nullptr)
                                   ? mut_state_for_calls_
                                   : (owner_kernel_ != nullptr ? &owner_kernel_->state_ : nullptr);
-  if (target_state != nullptr) {
-    if (auto uvm_res = TryCallUvmDpiBridge(design, *target_state, sub, dpi_args, now);
-        uvm_res.has_value()) {
+  if (auto uvm_res = TryCallUvmDpiBridge(design, state, sub, dpi_args, now); uvm_res.has_value()) {
+    if (target_state != nullptr) {
       for (size_t i = 0; i < sub.args.size() && i < arg_lvals.size(); ++i) {
         const std::optional<ir::IrLvalue>& lv = arg_lvals[i];
         if (sub.args[i].dir != ir::ArgDir::kInput && lv.has_value()) {
@@ -76,8 +75,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
                                    : std::nullopt);
         }
       }
-      return *uvm_res;
     }
+    return *uvm_res;
   }
 
   // Built-in IEEE 1801 `package UPF;` DPI-C bridge (`systemc_lp_upf_pkg.sv` / builtin `UPF`):

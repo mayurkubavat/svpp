@@ -43,6 +43,16 @@ struct PureEvalCtx {
   ProcessId pid = ProcessId::Invalid();
   uint64_t loop_iters = 0;
   uint64_t max_loop_iters = 0;
+  uint32_t rec_depth = 0;
+  uint32_t max_rec_depth = 256;
+  uint32_t return_slot = 0;
+  uint32_t return_width = 1;
+  bool return_signed = false;
+  bool return_4s = true;
+  bool func_returned = false;
+  bool loop_broke = false;
+  bool loop_continued = false;
+  bool in_pure_func = false;
   bool record_branches = false;
   bool record_cov = false;
   bool ff_nba_mode = false;

@@ -194,9 +194,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     } else if (const auto if_sidx = FindInterfaceScopeForExpr(*mem->base, sidx, fb);
                if_sidx.has_value()) {
       // Preserve full signal width (including >64-bit packed structs) on virtual-interface writes.
-      if (const auto sit = scopes_[*if_sidx].signals.find(mem->member);
-          sit != scopes_[*if_sidx].signals.end()) {
-        const ir::SimSignal& s = design_.signals[sit->second.Index()];
+      if (const auto sid = scopes_[*if_sidx].FindDirectSignal(mem->member); sid.has_value()) {
+        const ir::SimSignal& s = design_.signals[sid->Index()];
         fw = s.width;
         fsg = s.is_signed;
         f4 = s.four_state;

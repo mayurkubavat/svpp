@@ -216,6 +216,11 @@ void Kernel::Impl::CancelAllProcessWaits(ProcessId pid) {
       break;
     case ProcWaitKind::kCondWait:
       std::erase(cond_waiters, pid);
+      std::erase(cond_waiters_always_poll_, pid);
+      if (pid.Index() < cond_waiter_dirty_.size() && cond_waiter_dirty_[pid.Index()] != 0u) {
+        cond_waiter_dirty_[pid.Index()] = 0u;
+        std::erase(dirty_cond_waiters_, pid);
+      }
       break;
     case ProcWaitKind::kAwait:
       if (pr.await_target.IsValid() && pr.await_target.Index() < procs.size()) {

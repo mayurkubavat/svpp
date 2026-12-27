@@ -190,8 +190,8 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
     }
   };
   auto struct_hint_of = [&](const lang::ElaboratedSignal& esig) -> const lang::ResolvedType* {
-    if (const auto tit = ctx.signal_types.find(esig.name); tit != ctx.signal_types.end()) {
-      return &tit->second;
+    if (const auto* rt = ctx.FindDirectSignalType(esig.name); rt != nullptr) {
+      return rt;
     }
     return &esig.type;
   };
@@ -223,9 +223,8 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
     const bool is_net_decl =
         esig.type.net_kind != lang::NetKind::kNone || esig.type.is_user_nettype;
     // Dynamic arrays and queues have unpacked dimensions but use signal-backed handles.
-    const auto sit = ctx.signals.find(esig.name);
-    const auto hk = sit == ctx.signals.end() ? ir::HvlKind::kNone
-                                             : design_.signals[sit->second.Index()].hvl_kind;
+    const auto sid = ctx.FindDirectSignal(esig.name);
+    const auto hk = !sid.has_value() ? ir::HvlKind::kNone : design_.signals[sid->Index()].hvl_kind;
     if (!esig.unpacked_dims.empty() && hk != ir::HvlKind::kDynArray && hk != ir::HvlKind::kQueue &&
         hk != ir::HvlKind::kAssocArray) {
       const auto aid = LookupScopeArray(sidx, esig.name);
@@ -258,7 +257,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
       }
       continue;
     }
-    if (sit == ctx.signals.end()) {
+    if (!sid.has_value()) {
       const auto ait = ctx.inout_aliases.find(esig.name);
       if (!is_net_decl || ait == ctx.inout_aliases.end()) {
         continue;
@@ -299,7 +298,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
       continue;
     }
     const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, esig.gen_ctx.get(), sidx);
-    const ir::SimSignal& sig_ref = design_.signals[sit->second.Index()];
+    const ir::SimSignal& sig_ref = design_.signals[sid->Index()];
     if (is_net_decl || sig_ref.net_kind != NetKind::kVar) {
       auto rhs = LowerExpr(*esig.init_expr, sidx, nullptr, struct_hint_of(esig), "");
       if (!rhs.has_value()) {
@@ -309,14 +308,14 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
         RecordLowerError(rhs.error());
         continue;
       }
-      SVPP_RETURN_IF_ERROR(CheckStreamAssignment(make_sig_lval(sit->second, sig_ref), **rhs));
+      SVPP_RETURN_IF_ERROR(CheckStreamAssignment(make_sig_lval(*sid, sig_ref), **rhs));
       const size_t proc_start = design_.processes.size();
-      AddDirectContAssign(ctx.scope_id, sit->second, std::move(*rhs), esig.loc);
+      AddDirectContAssign(ctx.scope_id, *sid, std::move(*rhs), esig.loc);
       register_net_strength(proc_start, esig.type.drive_strength);
     } else if (sig_ref.hvl_kind == ir::HvlKind::kNone &&
                EvalStaticLogic(*esig.init_expr, sidx).has_value()) {
       const auto cv = EvalStaticLogic(*esig.init_expr, sidx);
-      ir::SimSignal& s = design_.signals[sit->second.Index()];
+      ir::SimSignal& s = design_.signals[sid->Index()];
       s.init_val = cv->Resize(s.width, s.is_signed);
       if (!s.four_state) {
         s.init_val = s.init_val.ToTwoState();
@@ -324,7 +323,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
     } else if (sig_ref.hvl_kind != ir::HvlKind::kNone ||
                !std::holds_alternative<lang::AssignPatternExpr>(esig.init_expr->node) ||
                !esig.type.struct_fields.empty()) {
-      ir::IrLvalue lhs = make_sig_lval(sit->second, sig_ref);
+      ir::IrLvalue lhs = make_sig_lval(*sid, sig_ref);
       Result<ir::IrExprPtr> rhs =
           std::unexpected(Error::Make(ErrorCode::kInternal, "unreachable", esig.loc));
       if (const auto* ne = std::get_if<lang::NewExpr>(&esig.init_expr->node); ne != nullptr) {
@@ -408,8 +407,8 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
       if (pit == pmap.end()) {
         continue;
       }
-      const auto csig_it = scopes_[child_sidx].signals.find(port.name);
-      if (csig_it == scopes_[child_sidx].signals.end()) {
+      const auto csig = scopes_[child_sidx].FindDirectSignal(port.name);
+      if (!csig.has_value()) {
         continue;
       }
       const PortConnEntry& entry = pit->second;
@@ -418,7 +417,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
         SVPP_RETURN_IF_ERROR(HandleBindUnmatchedWildcard(celab, port.name, iast.loc));
         continue;
       }
-      const SignalId child_sig = csig_it->second;
+      const SignalId child_sig = *csig;
       lang::IdentExpr implicit_parent_id{.package_scope = {}, .name = port.name};
       lang::Expr implicit_parent_expr{.node = std::move(implicit_parent_id), .loc = iast.loc};
       const lang::Expr& parent_expr = (entry.expr != nullptr) ? *entry.expr : implicit_parent_expr;

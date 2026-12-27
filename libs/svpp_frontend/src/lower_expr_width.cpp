@@ -337,9 +337,8 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
           if (meta.fixed_array_size > 0u || IsDynHvlKind(meta.hvl_kind)) {
             return OuterPackedDim{};
           }
-          if (const auto sit = scopes_[*ts].signal_types.find(meta.name);
-              sit != scopes_[*ts].signal_types.end()) {
-            return OuterPackedDimFromType(sit->second);
+          if (const auto* rt = FindSignalType(*sig); rt != nullptr) {
+            return OuterPackedDimFromType(*rt);
           }
           return OuterPackedDim{
               .elem_width = 1u, .dim_lsb = meta.lsb, .dim_descending = (meta.msb >= meta.lsb)};

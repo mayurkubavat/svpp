@@ -283,6 +283,7 @@ void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, S
 
   // 2.3: Rebuild HVL-capable process list and adaptive GC threshold.
   RebuildGcHvlProcs(design);
+  RebuildCondWaiterSubscriptions(design);
 }
 
 namespace detail {

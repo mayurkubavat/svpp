@@ -544,8 +544,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
 
   // Allocate internal signals & unpacked arrays.
   for (const lang::ElaboratedSignal& sig : inst.Signals()) {
-    if (scopes_[ctx_idx].signals.contains(sig.name) || scopes_[ctx_idx].arrays.contains(sig.name) ||
-        scopes_[ctx_idx].inout_aliases.contains(sig.name)) {
+    if (scopes_[ctx_idx].HasDirectBinding(sig.name)) {
       continue;
     }
     AllocateSignalOrArray(ctx_idx, sig, /*is_port=*/false);
@@ -559,11 +558,11 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       if (!decl) {
         continue;
       }
-      const auto sid_it = scopes_[ctx_idx].signals.find(decl->name);
-      if (sid_it == scopes_[ctx_idx].signals.end()) {
+      const auto sig_id = scopes_[ctx_idx].FindDirectSignal(decl->name);
+      if (!sig_id.has_value()) {
         continue;
       }
-      auto& sig = design_.signals[sid_it->second.Index()];
+      auto& sig = design_.signals[sig_id->Index()];
       const auto* eff_udims = EffectiveUnpackedDims(decl->type, &decl->unpacked_dims, ctx_idx);
       if (eff_udims != nullptr && !eff_udims->empty()) {
         sig.queue_capacity = QueueCapacity(*eff_udims, ctx_idx);

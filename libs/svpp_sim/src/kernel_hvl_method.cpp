@@ -104,40 +104,37 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
   if (std::holds_alternative<ir::ScopeHandleIrExpr>(rd.obj_expr->node) ||
       rkind == ir::HvlKind::kVirtualInterface) {
     if (raw_handle > 0u && (raw_handle - 1u) < design.scopes.size()) {
-      const ir::SimScope& sc = design.scopes[raw_handle - 1u];
-      for (SignalId sid : sc.signals) {
-        if (design.signals[sid.Index()].name == rd.field_name) {
-          const ir::SimSignal& smeta = design.signals[sid.Index()];
-          if (rd.input_skew > 0 && sva_history_shift_ == 0u && sva_read_overlay_ == nullptr) {
-            if (auto sampled = LookupClockingHistory(sid, now, rd.input_skew);
-                sampled.has_value()) {
-              return EvalVal{.is_string = false,
-                             .logic = std::move(*sampled),
-                             .runtime_hvl_kind = smeta.hvl_kind};
-            }
+      const ScopeId target_scope(raw_handle - 1u);
+      if (const SignalId sid = LookupScopeSignal(target_scope, rd.field_name); sid.IsValid()) {
+        const ir::SimSignal& smeta = design.signals[sid.Index()];
+        if (rd.input_skew > 0 && sva_history_shift_ == 0u && sva_read_overlay_ == nullptr) {
+          if (auto sampled = LookupClockingHistory(sid, now, rd.input_skew); sampled.has_value()) {
+            return EvalVal{.is_string = false,
+                           .logic = std::move(*sampled),
+                           .runtime_hvl_kind = smeta.hvl_kind};
           }
-          if (smeta.hvl_kind == ir::HvlKind::kString) {
-            const std::string& sv =
-                (sid.Index() < string_signals.size()) ? string_signals[sid.Index()] : std::string{};
-            return EvalVal{.is_string = true,
-                           .logic = Logic4::Zero(1),
-                           .str = sv,
-                           .runtime_hvl_kind = ir::HvlKind::kString};
-          }
-          const StateBuffer& src_buf = (rd.preponed_sample && sva_history_shift_ == 0u &&
-                                        preponed_state.SignalCount() == state.SignalCount())
-                                           ? preponed_state
-                                           : state;
-          return EvalVal{
-              .is_string = false,
-              .logic = ReadEffectiveSignal(src_buf, sid).value_or(Logic4::AllX(1)),
-              .runtime_hvl_kind = smeta.hvl_kind,
-          };
         }
+        if (smeta.hvl_kind == ir::HvlKind::kString) {
+          const std::string& sv =
+              (sid.Index() < string_signals.size()) ? string_signals[sid.Index()] : std::string{};
+          return EvalVal{.is_string = true,
+                         .logic = Logic4::Zero(1),
+                         .str = sv,
+                         .runtime_hvl_kind = ir::HvlKind::kString};
+        }
+        const StateBuffer& src_buf = (rd.preponed_sample && sva_history_shift_ == 0u &&
+                                      preponed_state.SignalCount() == state.SignalCount())
+                                         ? preponed_state
+                                         : state;
+        return EvalVal{
+            .is_string = false,
+            .logic = ReadEffectiveSignal(src_buf, sid).value_or(Logic4::AllX(1)),
+            .runtime_hvl_kind = smeta.hvl_kind,
+        };
       }
-      if (auto child_h = ResolveScopeChildHandle(design, sc, rd.field_name); child_h.has_value()) {
+      if (const ScopeId cid = LookupScopeChild(target_scope, rd.field_name); cid.IsValid()) {
         return EvalVal{.is_string = false,
-                       .logic = std::move(*child_h),
+                       .logic = Logic4::FromU64(64, static_cast<uint64_t>(cid.raw) + 1u, false),
                        .runtime_hvl_kind = ir::HvlKind::kVirtualInterface};
       }
     }

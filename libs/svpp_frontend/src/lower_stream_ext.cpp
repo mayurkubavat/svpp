@@ -447,10 +447,8 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::Expr& expr,
     return ClassId::Invalid();
   };
   auto lookup_sig_type = [&](const ir::SimSignal& s) -> const lang::ResolvedType* {
-    if (sidx.has_value() && *sidx < scopes_.size()) {
-      if (const auto it = scopes_[*sidx].signal_types.find(s.name);
-          it != scopes_[*sidx].signal_types.end())
-        return &it->second;
+    if (const auto* rt = FindSignalType(s.id); rt != nullptr) {
+      return rt;
     }
     if (fb != nullptr) {
       if (const auto it = fb->static_types.find(s.name); it != fb->static_types.end())

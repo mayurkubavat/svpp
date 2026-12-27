@@ -212,18 +212,6 @@ template <typename EvalFn>
   }
   return ResolvedBitSlice{.width = leaf.width, .clip_lo = 0, .clip_hi = 0};
 }
-/// Resolves a direct child sub-interface/scope handle (`ScopeId::raw + 1`) on `sc`.
-[[nodiscard]] inline std::optional<Logic4> ResolveScopeChildHandle(const ir::SimDesign& design,
-                                                                   const ir::SimScope& sc,
-                                                                   std::string_view field_name) {
-  for (ScopeId cid : sc.children) {
-    if (cid.IsValid() && cid.Index() < design.scopes.size() &&
-        design.scopes[cid.Index()].name == field_name) {
-      return Logic4::FromU64(64, static_cast<uint64_t>(cid.raw) + 1u, false);
-    }
-  }
-  return std::nullopt;
-}
 
 }  // namespace detail
 
@@ -260,8 +248,17 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     ir::IrEdge edge = ir::IrEdge::kLevel;
     const ir::IrExpr* iff_expr = nullptr;
   };
+  struct CondWaiterSub {
+    ProcessId proc = ProcessId::Invalid();
+    uint64_t wait_gen = 0;
+  };
   std::vector<std::vector<DynamicWaiter>> dynamic_waiters;
   std::vector<ProcessId> cond_waiters;  ///< Suspended `wait (expr)` processes (IEEE §9.4.3).
+  std::vector<std::vector<CondWaiterSub>> cond_waiters_by_sig_;
+  std::vector<std::vector<CondWaiterSub>> cond_waiters_by_arr_;
+  std::vector<ProcessId> cond_waiters_always_poll_;
+  std::vector<ProcessId> dirty_cond_waiters_;
+  std::vector<uint8_t> cond_waiter_dirty_;
 
   /// Live pass-by-reference argument binding (IEEE 1800-2023 §13.5.2).
   struct RefBinding {
@@ -945,6 +942,37 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   bool in_force_reeval_ = false;
 
   // Clocking runtime (`clocking_runtime.cpp`)
+  [[nodiscard]] SignalId LookupScopeSignal(ScopeId scope, std::string_view name) const noexcept {
+    if (!scope.IsValid() || scope.Index() >= scope_signal_by_name.size()) {
+      return SignalId::Invalid();
+    }
+    const auto& m = scope_signal_by_name[scope.Index()];
+    if (const auto it = m.find(name); it != m.end()) {
+      return it->second;
+    }
+    return SignalId::Invalid();
+  }
+  [[nodiscard]] ScopeId LookupScopeChild(ScopeId scope, std::string_view name) const noexcept {
+    if (!scope.IsValid() || scope.Index() >= scope_child_by_name.size()) {
+      return ScopeId::Invalid();
+    }
+    const auto& m = scope_child_by_name[scope.Index()];
+    if (const auto it = m.find(name); it != m.end()) {
+      return it->second;
+    }
+    return ScopeId::Invalid();
+  }
+  [[nodiscard]] std::optional<uint32_t> LookupScopeClocking(ScopeId scope,
+                                                            std::string_view name) const noexcept {
+    if (!scope.IsValid() || scope.Index() >= scope_clocking_by_name.size()) {
+      return std::nullopt;
+    }
+    const auto& m = scope_clocking_by_name[scope.Index()];
+    if (const auto it = m.find(name); it != m.end()) {
+      return it->second;
+    }
+    return std::nullopt;
+  }
   void RecordClockingHistory(uint64_t t, const StateBuffer& st);
   [[nodiscard]] std::optional<Logic4> LookupClockingHistory(SignalId sig, uint64_t now,
                                                             uint64_t skew) const;
@@ -1249,7 +1277,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   Status StepDpiTaskResumeFrame(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
                                 uint64_t now);
   void AbortAllDpiFibers() noexcept;
-  std::optional<EvalVal> TryCallUvmDpiBridge(const ir::SimDesign& design, StateBuffer& state,
+  std::optional<EvalVal> TryCallUvmDpiBridge(const ir::SimDesign& design, const StateBuffer& state,
                                              const ir::SimSubprogram& sub,
                                              std::vector<DpiArgVal>& dpi_args, uint64_t now);
   std::optional<EvalVal> TryCallUpfDpiBridge(const ir::SimDesign& design,
@@ -1481,6 +1509,23 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     }
     return state.ReadEffective(sig);
   }
+  [[nodiscard]] Result<Logic4> ReadLiveEffectiveSignal(SignalId sig) const {
+    if (owner_kernel_ == nullptr) {
+      return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "no active kernel state"));
+    }
+    return owner_kernel_->state_.ReadEffective(sig);
+  }
+  [[nodiscard]] Bit4 ReadEffectiveBitWithOverlay(const StateBuffer& state, SignalId sig,
+                                                 int64_t phys_lsb) const {
+    if (sva_read_overlay_ != nullptr) {
+      const auto val = ReadEffectiveSignal(state, sig);
+      if (!val.has_value() || phys_lsb < 0 || std::cmp_greater_equal(phys_lsb, val->Width())) {
+        return Bit4::kX;
+      }
+      return val->Bit(static_cast<uint32_t>(phys_lsb));
+    }
+    return state.ReadEffectiveBit(sig, phys_lsb);
+  }
   [[nodiscard]] Result<Logic4> ReadArrayElemWithOverlay(const StateBuffer& state, ArrayId arr,
                                                         uint32_t linear_idx) const {
     if (sva_read_overlay_ != nullptr) {
@@ -1511,6 +1556,11 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void FlushMonitorPostponed(const ir::SimDesign& design, const StateBuffer& state, uint64_t now);
   void ExecProgramExit(const ir::SimDesign& design, ProcessId pid);
   void CheckProgramAutoExit(const ir::SimDesign& design, ProcessId finished_pid);
+  bool RegisterCondWaiter(const ir::SimDesign& design, ProcessId pid, const ir::IrExpr* cond);
+  void MarkCondWaitersDirtyVec(std::vector<CondWaiterSub>& vec);
+  void MarkCondWaitersDirtyForSignal(SignalId sig);
+  void MarkCondWaitersDirtyForArray(ArrayId arr);
+  void RebuildCondWaiterSubscriptions(const ir::SimDesign& design);
   bool PollCondWaiters(const ir::SimDesign& design, const StateBuffer& state, uint64_t now);
   Result<bool> StepReactiveRegionSet(const ir::SimDesign& design, StateBuffer& state, uint64_t now,
                                      const std::filesystem::path& work_dir,

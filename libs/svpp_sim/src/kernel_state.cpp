@@ -170,6 +170,9 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
     }
     EnqueueActive(pid);
   }
+  if (sig.Index() < cond_waiters_by_sig_.size() && !cond_waiters_by_sig_[sig.Index()].empty()) {
+    MarkCondWaitersDirtyForSignal(sig);
+  }
 
   // Record sampled-value clock edge for procedural `$past`/`$rose`/`$fell`/`$stable`/`$changed`.
   RecordSampledClockEdge(sig, old_val, new_val);
@@ -450,6 +453,9 @@ void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t li
       for (ProcessId pid : array_fanout[arr.Index()]) {
         EnqueueActive(pid);
       }
+    }
+    if (arr.Index() < cond_waiters_by_arr_.size() && !cond_waiters_by_arr_[arr.Index()].empty()) {
+      MarkCondWaitersDirtyForArray(arr);
     }
   }
 }

@@ -146,6 +146,10 @@ struct alignas(128) SimWriteLog {
     uint32_t mask = 0;
     bool decision = false;
   };
+  struct StagedWarning {
+    ProcessId proc = ProcessId::Invalid();
+    std::string text;
+  };
   std::vector<DirectWrite> direct_writes;
   std::vector<NetDriverWrite> net_writes;
   std::vector<ArrayWrite> array_writes;
@@ -155,6 +159,7 @@ struct alignas(128) SimWriteLog {
   std::vector<StagedCovLine> cov_line_hits;
   std::vector<StagedCovBranch> cov_branch_hits;
   std::vector<StagedCovCond> cov_cond_hits;
+  std::vector<StagedWarning> qualifier_warnings;
   uint64_t xprop_merges = 0;
   uint64_t fastpath_evals = 0;
   std::optional<std::pair<ProcessId, Error>> worker_error;
@@ -169,6 +174,7 @@ struct alignas(128) SimWriteLog {
     cov_line_hits.clear();
     cov_branch_hits.clear();
     cov_cond_hits.clear();
+    qualifier_warnings.clear();
     xprop_merges = 0;
     fastpath_evals = 0;
     worker_error.reset();

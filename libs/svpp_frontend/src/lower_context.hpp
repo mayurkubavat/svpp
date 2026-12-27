@@ -100,6 +100,34 @@ struct ScopeContext {
   std::unordered_map<std::string, ClassId> local_classes;
   /// `ref` port names aliased directly to parent signals or arrays (IEEE 1800-2023 §23.3.2.2).
   std::unordered_set<std::string> ref_ports;
+
+  [[nodiscard]] std::optional<SignalId> FindDirectSignal(const std::string& key) const {
+    if (const auto it = signals.find(key); it != signals.end()) {
+      return it->second;
+    }
+    return std::nullopt;
+  }
+  [[nodiscard]] std::optional<ArrayId> FindDirectArray(const std::string& key) const {
+    if (const auto it = arrays.find(key); it != arrays.end()) {
+      return it->second;
+    }
+    return std::nullopt;
+  }
+  [[nodiscard]] const lang::ResolvedType* FindDirectSignalType(const std::string& key) const {
+    if (const auto it = signal_types.find(key); it != signal_types.end()) {
+      return &it->second;
+    }
+    return nullptr;
+  }
+  [[nodiscard]] const lang::ResolvedType* FindDirectArrayElemType(const std::string& key) const {
+    if (const auto it = array_elem_types.find(key); it != array_elem_types.end()) {
+      return &it->second;
+    }
+    return nullptr;
+  }
+  [[nodiscard]] bool HasDirectBinding(const std::string& key) const {
+    return signals.contains(key) || arrays.contains(key) || inout_aliases.contains(key);
+  }
 };
 
 /// Constant unpacked array localparam stored in a class or local frame environment.

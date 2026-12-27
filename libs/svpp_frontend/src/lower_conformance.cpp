@@ -148,8 +148,8 @@ std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& 
   }
   if (sidx.has_value() && *sidx < scopes_.size()) {
     const ScopeContext& sc = scopes_[*sidx];
-    if (sc.signals.contains(head) || sc.arrays.contains(head) || sc.inout_aliases.contains(head) ||
-        LookupScopeSignal(*sidx, head).has_value() || LookupScopeArray(*sidx, head).has_value()) {
+    if (sc.inout_aliases.contains(head) || LookupScopeSignal(*sidx, head).has_value() ||
+        LookupScopeArray(*sidx, head).has_value()) {
       return std::nullopt;
     }
   }

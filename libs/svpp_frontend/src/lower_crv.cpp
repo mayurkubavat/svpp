@@ -591,16 +591,13 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
               }
             }
           }
-          if (ok_elem && sidx.has_value() && *sidx < scopes_.size()) {
-            if (const auto tit = scopes_[*sidx].signal_types.find(sig.name);
-                tit != scopes_[*sidx].signal_types.end()) {
-              ok_elem = is_rand_packable_elem_type(tit->second);
-            }
-          }
-          if (ok_elem && sig.scope.IsValid() && sig.scope.Index() < scopes_.size()) {
-            if (const auto tit = scopes_[sig.scope.Index()].signal_types.find(sig.name);
-                tit != scopes_[sig.scope.Index()].signal_types.end()) {
-              ok_elem = is_rand_packable_elem_type(tit->second);
+          if (ok_elem) {
+            if (const auto* rt = FindSignalType(sl->signal); rt != nullptr) {
+              ok_elem = is_rand_packable_elem_type(*rt);
+            } else if (sidx.has_value() && *sidx < scopes_.size()) {
+              if (const auto* lrt = scopes_[*sidx].FindDirectSignalType(sig.name); lrt != nullptr) {
+                ok_elem = is_rand_packable_elem_type(*lrt);
+              }
             }
           }
           set_hvl_array_meta(sig.hvl_kind, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_string,
@@ -653,16 +650,14 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
           const ir::SimArray& sa = design_.arrays[al->array.Index()];
           is_array_target = true;
           bool ok_elem = true;
-          if (sa.scope.IsValid() && sa.scope.Index() < scopes_.size()) {
-            if (const auto tit = scopes_[sa.scope.Index()].array_elem_types.find(sa.name);
-                tit != scopes_[sa.scope.Index()].array_elem_types.end()) {
-              ok_elem = is_rand_packable_elem_type(tit->second);
-            }
-          }
-          if (ok_elem && sidx.has_value() && *sidx < scopes_.size()) {
-            if (const auto tit = scopes_[*sidx].array_elem_types.find(sa.name);
-                tit != scopes_[*sidx].array_elem_types.end()) {
-              ok_elem = is_rand_packable_elem_type(tit->second);
+          if (ok_elem) {
+            if (const auto* rt = FindArrayElemType(al->array); rt != nullptr) {
+              ok_elem = is_rand_packable_elem_type(*rt);
+            } else if (sidx.has_value() && *sidx < scopes_.size()) {
+              if (const auto* lrt = scopes_[*sidx].FindDirectArrayElemType(sa.name);
+                  lrt != nullptr) {
+                ok_elem = is_rand_packable_elem_type(*lrt);
+              }
             }
           }
           if (ok_elem && sa.hvl_elem_kind == ir::HvlKind::kNone && sa.dims.size() == 1u &&

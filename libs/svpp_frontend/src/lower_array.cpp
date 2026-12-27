@@ -461,11 +461,11 @@ Result<bool> Lowerer::BindBlockArray(const lang::VarDecl& var, lang::ResolvedTyp
   signal.type = type;
   signal.loc = var.loc;
   AllocateSignalOrArray(sidx, signal, false);
-  const auto it = scopes_[sidx].arrays.find(signal.name);
-  if (it == scopes_[sidx].arrays.end()) {
+  const auto aid = scopes_[sidx].FindDirectArray(signal.name);
+  if (!aid.has_value()) {
     return false;
   }
-  const ArrayId id = it->second;
+  const ArrayId id = *aid;
   fb.slot_by_name.erase(var.name);
   fb.type_by_name.erase(var.name);
   fb.static_signals.erase(var.name);

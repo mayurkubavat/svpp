@@ -181,14 +181,13 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
                                               ait->second.elem_scope_indices.size());
               off.has_value()) {
             const ScopeContext& ectx = scopes_[ait->second.elem_scope_indices[*off]];
-            if (const auto sit = ectx.signals.find(mem->member); sit != ectx.signals.end()) {
-              const ir::SimSignal& s = design_.signals[sit->second.Index()];
-              return ir::IrLvalue{
-                  .target = ir::SignalLval{.signal = sit->second, .slice = std::nullopt},
-                  .width = s.width,
-                  .is_signed = s.is_signed,
-                  .four_state = s.four_state,
-                  .hvl_kind = s.hvl_kind};
+            if (const auto sid = ectx.FindDirectSignal(mem->member); sid.has_value()) {
+              const ir::SimSignal& s = design_.signals[sid->Index()];
+              return ir::IrLvalue{.target = ir::SignalLval{.signal = *sid, .slice = std::nullopt},
+                                  .width = s.width,
+                                  .is_signed = s.is_signed,
+                                  .four_state = s.four_state,
+                                  .hvl_kind = s.hvl_kind};
             }
           }
         }

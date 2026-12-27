@@ -274,13 +274,13 @@ std::optional<ir::IrLvalue> Lowerer::TryLowerHierarchicalSignalLvalue(const lang
     return std::nullopt;
   }
   const ScopeContext& tctx = scopes_[*target_sidx];
-  const auto sit = tctx.signals.find(mem.member);
-  if (sit == tctx.signals.end()) {
+  const auto sid = tctx.FindDirectSignal(mem.member);
+  if (!sid.has_value()) {
     return std::nullopt;
   }
-  const ir::SimSignal& s = design_.signals[sit->second.Index()];
+  const ir::SimSignal& s = design_.signals[sid->Index()];
   return ir::IrLvalue{
-      .target = ir::SignalLval{.signal = sit->second, .slice = std::nullopt},
+      .target = ir::SignalLval{.signal = *sid, .slice = std::nullopt},
       .width = s.width,
       .is_signed = s.is_signed,
       .four_state = s.four_state,

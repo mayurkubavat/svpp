@@ -506,8 +506,10 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
         } else if constexpr (std::is_same_v<T, ir::TriggerEventIrStmt>) {
           uint32_t h = 0u;
           if (node.event_sig.IsValid()) {
-            h = static_cast<uint32_t>(
-                state.ReadEffective(node.event_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
+            h = static_cast<uint32_t>(ReadEffectiveSignal(state, node.event_sig)
+                                          .value_or(Logic4::Zero(64))
+                                          .ToU64()
+                                          .value_or(0));
           } else if (node.local_slot.has_value() && *node.local_slot < locals.size()) {
             h = static_cast<uint32_t>(ReadLocalSlot(*node.local_slot, locals).ToU64().value_or(0));
           } else if (node.event_expr != nullptr) {

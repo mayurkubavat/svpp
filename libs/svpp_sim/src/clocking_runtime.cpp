@@ -26,7 +26,33 @@ void Kernel::Impl::InitClockingRuntime(const ir::SimDesign& design) {
   clocking_has_sampled.assign(design.clockings.size(), false);
   clocking_last_event_time.assign(design.clockings.size(), 0u);
   pending_clocking_zero_samples.clear();
-  pending_cycle_drives.clear();
+  has_pending_cycle_drive.assign(design.signals.size(), 0u);
+  pending_cycle_drives_by_clk.clear();
+  scope_signal_by_name.assign(design.scopes.size(), {});
+  scope_child_by_name.assign(design.scopes.size(), {});
+  scope_clocking_by_name.assign(design.scopes.size(), {});
+
+  for (size_t si = 0; si < design.scopes.size(); ++si) {
+    const ir::SimScope& sc = design.scopes[si];
+    if (!sc.signals.empty()) {
+      auto& smap = scope_signal_by_name[si];
+      smap.reserve(sc.signals.size());
+      for (SignalId sid : sc.signals) {
+        if (sid.IsValid() && sid.Index() < design.signals.size()) {
+          smap.try_emplace(design.signals[sid.Index()].name, sid);
+        }
+      }
+    }
+    if (!sc.children.empty()) {
+      auto& cmap = scope_child_by_name[si];
+      cmap.reserve(sc.children.size());
+      for (ScopeId cid : sc.children) {
+        if (cid.IsValid() && cid.Index() < design.scopes.size()) {
+          cmap.try_emplace(design.scopes[cid.Index()].name, cid);
+        }
+      }
+    }
+  }
 
   auto register_skew_sig = [&](SignalId sig, uint64_t skew) {
     if (!sig.IsValid() || skew == 0u || sig.Index() >= design.signals.size()) {
@@ -49,6 +75,9 @@ void Kernel::Impl::InitClockingRuntime(const ir::SimDesign& design) {
 
   for (uint32_t i = 0; i < design.clockings.size(); ++i) {
     const ir::SimClockingBlock& cb = design.clockings[i];
+    if (cb.owner_scope.IsValid() && cb.owner_scope.Index() < scope_clocking_by_name.size()) {
+      scope_clocking_by_name[cb.owner_scope.Index()].try_emplace(cb.name, i);
+    }
     if (cb.clock_sig.IsValid() && cb.clock_sig.Index() < clockings_by_signal.size()) {
       clockings_by_signal[cb.clock_sig.Index()].push_back(i);
     }
@@ -100,7 +129,8 @@ std::optional<Logic4> Kernel::Impl::LookupClockingHistory(SignalId sig, uint64_t
 void Kernel::Impl::ResetClockingRuntimeOnRestore() {
   std::ranges::fill(clocking_has_sampled, false);
   pending_clocking_zero_samples.clear();
-  pending_cycle_drives.clear();
+  std::ranges::fill(has_pending_cycle_drive, 0u);
+  pending_cycle_drives_by_clk.clear();
   for (ClockingSigHistory& entry : tracked_clocking_history) {
     entry.entries.clear();
   }
@@ -239,34 +269,46 @@ void Kernel::Impl::OnClockingEventsForSignal(const ir::SimDesign& design, StateB
   }
 
   // 2. Advance pending non-blocking intra-assignment cycle drives (`cb.sig <= ##N val;`).
-  if (!pending_cycle_drives.empty()) {
-    std::vector<PendingCycleDrive> remaining;
-    remaining.reserve(pending_cycle_drives.size());
-    for (PendingCycleDrive& pd : pending_cycle_drives) {
-      if (pd.clk_sig == sig && MatchesEdge(pd.clk_edge, old_lsb, new_lsb)) {
-        if (pd.remaining_cycles > 0u) {
-          --pd.remaining_cycles;
-        }
-        if (pd.remaining_cycles == 0u) {
-          if (pd.output_skew > 0u) {
-            ScheduleClockingSkewWrite(design, state, pd.target_sig, std::move(pd.value),
-                                      pd.output_skew, now, pd.driver);
-          } else {
-            const bool is_re = pd.driver.IsValid() && pd.driver.Index() < procs.size() &&
-                               procs[pd.driver.Index()].is_reactive;
-            auto& q = is_re ? re_nba_signal_queue : nba_signal_queue;
-            q.push_back(NbaSignalWrite{.sig = pd.target_sig,
-                                       .slice_lsb = std::nullopt,
-                                       .slice_width = 0,
-                                       .value = std::move(pd.value),
-                                       .driver = pd.driver});
+  if (sig.Index() < has_pending_cycle_drive.size() && has_pending_cycle_drive[sig.Index()] != 0u) {
+    if (const auto bit = pending_cycle_drives_by_clk.find(sig.raw);
+        bit != pending_cycle_drives_by_clk.end()) {
+      auto& bucket = bit->second;
+      size_t write_idx = 0u;
+      for (size_t i = 0u; i < bucket.size(); ++i) {
+        PendingCycleDrive& pd = bucket[i];
+        if (MatchesEdge(pd.clk_edge, old_lsb, new_lsb)) {
+          if (pd.remaining_cycles > 0u) {
+            --pd.remaining_cycles;
           }
-          continue;
+          if (pd.remaining_cycles == 0u) {
+            if (pd.output_skew > 0u) {
+              ScheduleClockingSkewWrite(design, state, pd.target_sig, std::move(pd.value),
+                                        pd.output_skew, now, pd.driver);
+            } else {
+              const bool is_re = pd.driver.IsValid() && pd.driver.Index() < procs.size() &&
+                                 procs[pd.driver.Index()].is_reactive;
+              auto& q = is_re ? re_nba_signal_queue : nba_signal_queue;
+              q.push_back(NbaSignalWrite{.sig = pd.target_sig,
+                                         .slice_lsb = std::nullopt,
+                                         .slice_width = 0,
+                                         .value = std::move(pd.value),
+                                         .driver = pd.driver});
+            }
+            continue;
+          }
         }
+        if (write_idx != i) {
+          bucket[write_idx] = std::move(pd);
+        }
+        ++write_idx;
       }
-      remaining.push_back(std::move(pd));
+      bucket.resize(write_idx);
+      if (bucket.empty()) {
+        has_pending_cycle_drive[sig.Index()] = 0u;
+      }
+    } else {
+      has_pending_cycle_drive[sig.Index()] = 0u;
     }
-    pending_cycle_drives = std::move(remaining);
   }
 }
 
@@ -345,11 +387,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
 
   // Clocking block read (`cb.sig`, `bus.cb.sig`, `vif.cb.sig`, `ifs[i].cb.sig`).
   if (!rd.clocking_name.empty()) {
-    for (uint32_t cb_idx = 0; cb_idx < design.clockings.size(); ++cb_idx) {
+    if (const auto cb_opt = LookupScopeClocking(target_scope, rd.clocking_name);
+        cb_opt.has_value()) {
+      const uint32_t cb_idx = *cb_opt;
       const ir::SimClockingBlock& cb = design.clockings[cb_idx];
-      if (cb.owner_scope != target_scope || cb.name != rd.clocking_name) {
-        continue;
-      }
       if (sva_read_overlay_ != nullptr) {
         if (const auto sit = cb.signals.find(rd.field_name); sit != cb.signals.end()) {
           return EvalVal{
@@ -391,33 +432,29 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
             .logic = ReadEffectiveSignal(src_buf, sit->second).value_or(Logic4::AllX(1)),
         };
       }
-      break;
     }
   }
 
   // Plain dynamic interface-array signal read (`ifs[i].sig`).
-  const ir::SimScope& sc = design.scopes[target_scope.Index()];
-  for (SignalId sid : sc.signals) {
-    if (design.signals[sid.Index()].name == rd.field_name) {
-      const ir::SimSignal& smeta = design.signals[sid.Index()];
-      if (smeta.hvl_kind == ir::HvlKind::kString) {
-        const std::string& sv =
-            (sid.Index() < string_signals.size()) ? string_signals[sid.Index()] : std::string{};
-        return EvalVal{.is_string = true,
-                       .logic = Logic4::Zero(1),
-                       .str = sv,
-                       .runtime_hvl_kind = ir::HvlKind::kString};
-      }
-      return EvalVal{
-          .is_string = false,
-          .logic = ReadEffectiveSignal(state, sid).value_or(Logic4::AllX(1)),
-          .runtime_hvl_kind = smeta.hvl_kind,
-      };
+  if (const SignalId sid = LookupScopeSignal(target_scope, rd.field_name); sid.IsValid()) {
+    const ir::SimSignal& smeta = design.signals[sid.Index()];
+    if (smeta.hvl_kind == ir::HvlKind::kString) {
+      const std::string& sv =
+          (sid.Index() < string_signals.size()) ? string_signals[sid.Index()] : std::string{};
+      return EvalVal{.is_string = true,
+                     .logic = Logic4::Zero(1),
+                     .str = sv,
+                     .runtime_hvl_kind = ir::HvlKind::kString};
     }
+    return EvalVal{
+        .is_string = false,
+        .logic = ReadEffectiveSignal(state, sid).value_or(Logic4::AllX(1)),
+        .runtime_hvl_kind = smeta.hvl_kind,
+    };
   }
-  if (auto child_h = ResolveScopeChildHandle(design, sc, rd.field_name); child_h.has_value()) {
+  if (const ScopeId cid = LookupScopeChild(target_scope, rd.field_name); cid.IsValid()) {
     return EvalVal{.is_string = false,
-                   .logic = std::move(*child_h),
+                   .logic = Logic4::FromU64(64, static_cast<uint64_t>(cid.raw) + 1u, false),
                    .runtime_hvl_kind = ir::HvlKind::kVirtualInterface};
   }
   return EvalVal{
@@ -442,10 +479,9 @@ bool Kernel::Impl::CommitClockingObjFieldWrite(const ir::SimDesign& design, Stat
   const ScopeId target_scope(raw_h - 1u);
 
   if (is_cb) {
-    for (const ir::SimClockingBlock& cb : design.clockings) {
-      if (cb.owner_scope != target_scope || cb.name != target.clocking_name) {
-        continue;
-      }
+    if (const auto cb_opt = LookupScopeClocking(target_scope, target.clocking_name);
+        cb_opt.has_value()) {
+      const ir::SimClockingBlock& cb = design.clockings[*cb_opt];
       const auto sit = cb.signals.find(target.field_name);
       if (sit == cb.signals.end()) {
         return true;
@@ -474,27 +510,18 @@ bool Kernel::Impl::CommitClockingObjFieldWrite(const ir::SimDesign& design, Stat
   }
 
   // Dynamic interface-array direct signal write (`ifs[i].sig = val;` / `ifs[i].sig <= val;`).
-  const ir::SimScope& sc = design.scopes[target_scope.Index()];
-  for (SignalId sid : sc.signals) {
-    if (design.signals[sid.Index()].name == target.field_name) {
-      if (!is_nba && rhs_str.has_value() &&
-          design.signals[sid.Index()].hvl_kind == ir::HvlKind::kString) {
-        if (sid.Index() >= string_signals.size()) {
-          string_signals.resize(sid.Index() + 1u);
-        }
-        string_signals[sid.Index()] = std::string(*rhs_str);
-        break;
+  if (const SignalId sid = LookupScopeSignal(target_scope, target.field_name); sid.IsValid()) {
+    if (!is_nba && rhs_str.has_value() &&
+        design.signals[sid.Index()].hvl_kind == ir::HvlKind::kString) {
+      if (sid.Index() >= string_signals.size()) {
+        string_signals.resize(sid.Index() + 1u);
       }
-      if (is_nba) {
-        nba_signal_queue.push_back(NbaSignalWrite{.sig = sid,
-                                                  .slice_lsb = std::nullopt,
-                                                  .slice_width = 0,
-                                                  .value = rhs,
-                                                  .driver = driver});
-      } else {
-        CommitSignalWrite(design, state, sid, rhs, driver);
-      }
-      break;
+      string_signals[sid.Index()] = std::string(*rhs_str);
+    } else if (is_nba) {
+      nba_signal_queue.push_back(NbaSignalWrite{
+          .sig = sid, .slice_lsb = std::nullopt, .slice_width = 0, .value = rhs, .driver = driver});
+    } else {
+      CommitSignalWrite(design, state, sid, rhs, driver);
     }
   }
   return true;
@@ -524,26 +551,20 @@ void Kernel::Impl::ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuf
     if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
       const ScopeId sc_id(raw_h - 1u);
       if (!ofl->clocking_name.empty()) {
-        for (const ir::SimClockingBlock& cb : design.clockings) {
-          if (cb.owner_scope == sc_id && cb.name == ofl->clocking_name) {
-            clk_sig = cb.clock_sig;
-            clk_edge = cb.clock_edge;
-            if (const auto sit = cb.signals.find(ofl->field_name); sit != cb.signals.end()) {
-              target_sig = sit->second;
-            }
-            oskew = cb.output_skews.contains(ofl->field_name) ? cb.output_skews.at(ofl->field_name)
-                                                              : cb.output_skew;
-            break;
+        if (const auto cb_opt = LookupScopeClocking(sc_id, ofl->clocking_name);
+            cb_opt.has_value()) {
+          const ir::SimClockingBlock& cb = design.clockings[*cb_opt];
+          clk_sig = cb.clock_sig;
+          clk_edge = cb.clock_edge;
+          if (const auto sit = cb.signals.find(ofl->field_name); sit != cb.signals.end()) {
+            target_sig = sit->second;
           }
+          oskew = cb.output_skews.contains(ofl->field_name) ? cb.output_skews.at(ofl->field_name)
+                                                            : cb.output_skew;
         }
-      } else {
-        for (SignalId sid : design.scopes[sc_id.Index()].signals) {
-          if (design.signals[sid.Index()].name == ofl->field_name) {
-            target_sig = sid;
-            oskew = ofl->clocking_skew;
-            break;
-          }
-        }
+      } else if (const SignalId sid = LookupScopeSignal(sc_id, ofl->field_name); sid.IsValid()) {
+        target_sig = sid;
+        oskew = ofl->clocking_skew;
       }
     }
   }
@@ -566,13 +587,17 @@ void Kernel::Impl::ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuf
     }
     return;
   }
-  pending_cycle_drives.push_back(PendingCycleDrive{.clk_sig = clk_sig,
-                                                   .clk_edge = clk_edge,
-                                                   .remaining_cycles = cycles,
-                                                   .target_sig = target_sig,
-                                                   .output_skew = oskew,
-                                                   .value = rhs,
-                                                   .driver = driver});
+  if (clk_sig.Index() >= has_pending_cycle_drive.size()) {
+    has_pending_cycle_drive.resize(clk_sig.Index() + 1u, 0u);
+  }
+  has_pending_cycle_drive[clk_sig.Index()] = 1u;
+  pending_cycle_drives_by_clk[clk_sig.raw].push_back(PendingCycleDrive{.clk_sig = clk_sig,
+                                                                       .clk_edge = clk_edge,
+                                                                       .remaining_cycles = cycles,
+                                                                       .target_sig = target_sig,
+                                                                       .output_skew = oskew,
+                                                                       .value = rhs,
+                                                                       .driver = driver});
 }
 
 bool Kernel::Impl::RegisterDynamicClockingWaiter(const ir::SimDesign& design,
@@ -588,11 +613,10 @@ bool Kernel::Impl::RegisterDynamicClockingWaiter(const ir::SimDesign& design,
     return true;
   }
   const ScopeId target_scope(raw_h - 1u);
-  for (const ir::SimClockingBlock& cb : design.clockings) {
-    if (cb.owner_scope == target_scope && cb.name == dev.clocking_name) {
-      RegisterDynamicWaiter(pid, cb.clock_sig, cb.clock_edge, dev.iff_expr.get());
-      break;
-    }
+  if (const auto cb_opt = LookupScopeClocking(target_scope, dev.clocking_name);
+      cb_opt.has_value()) {
+    const ir::SimClockingBlock& cb = design.clockings[*cb_opt];
+    RegisterDynamicWaiter(pid, cb.clock_sig, cb.clock_edge, dev.iff_expr.get());
   }
   return true;
 }

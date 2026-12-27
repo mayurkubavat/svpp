@@ -446,7 +446,7 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
 }
 
 std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUvmDpiBridge(
-    const ir::SimDesign& design, StateBuffer& state, const ir::SimSubprogram& sub,
+    const ir::SimDesign& design, const StateBuffer& state, const ir::SimSubprogram& sub,
     std::vector<DpiArgVal>& dpi_args, uint64_t /*now*/) {
   // 1. Accellera UVM 1.2 & 1800.2-2020 cmdline DPI bridge (`uvm_svcmd_dpi.svh`).
   if (sub.dpi_c_name == "uvm_dpi_get_next_arg_c") {
@@ -605,11 +605,12 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUvmDpiBridge(
       val = owner_kernel_->uvm_hdl_hook_->Read(path, out_w);
     } else if (const auto tgt = ResolveKernelHdlTarget(design, path); tgt.has_value()) {
       if (tgt->arr.IsValid()) {
-        if (const auto ev = state.ReadArrayElem(tgt->arr, tgt->linear_idx); ev.has_value()) {
+        if (const auto ev = ReadArrayElemWithOverlay(state, tgt->arr, tgt->linear_idx);
+            ev.has_value()) {
           val = ev->Resize(out_w, false);
         }
       } else if (tgt->sig.IsValid()) {
-        if (const auto sv = state.ReadEffective(tgt->sig); sv.has_value()) {
+        if (const auto sv = ReadEffectiveSignal(state, tgt->sig); sv.has_value()) {
           if (tgt->is_slice) {
             Logic4 sl = Logic4::Zero(tgt->slice_width, false);
             for (uint32_t b = 0; b < tgt->slice_width && (tgt->slice_lsb + b) < sv->Width(); ++b) {
@@ -649,8 +650,8 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUvmDpiBridge(
           const ir::SimSignal& meta = design.signals[tgt->sig.Index()];
           Logic4 full_val = in_val.Resize(meta.width, meta.is_signed);
           if (tgt->is_slice) {
-            full_val =
-                state.ReadEffective(tgt->sig).value_or(Logic4::Zero(meta.width, meta.is_signed));
+            full_val = ReadLiveEffectiveSignal(tgt->sig).value_or(
+                Logic4::Zero(meta.width, meta.is_signed));
             for (uint32_t b = 0; b < tgt->slice_width && (tgt->slice_lsb + b) < meta.width; ++b) {
               full_val.SetBit(tgt->slice_lsb + b, in_val.Bit(b));
             }
@@ -687,7 +688,7 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUvmDpiBridge(
       if (const auto tgt = ResolveKernelHdlTarget(design, path);
           tgt.has_value() && tgt->sig.IsValid()) {
         if (owner_kernel_->ExternalRelease(tgt->sig).has_value()) {
-          if (const auto sv = state.ReadEffective(tgt->sig); sv.has_value()) {
+          if (const auto sv = ReadLiveEffectiveSignal(tgt->sig); sv.has_value()) {
             if (tgt->is_slice) {
               Logic4 sl = Logic4::Zero(tgt->slice_width, false);
               for (uint32_t b = 0; b < tgt->slice_width && (tgt->slice_lsb + b) < sv->Width();

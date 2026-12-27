@@ -323,10 +323,10 @@ void Kernel::Impl::MergeXPropOverlaysAndCommit(const ir::SimDesign& design, Stat
     const auto lin = static_cast<uint32_t>(key & 0xFFFF'FFFFULL);
     const ir::SimArray& am = design.arrays[aid.Index()];
     const auto ov_base = ReadXPropOverlayArr(aid, lin);
-    const Logic4 base =
-        ov_base.has_value()
-            ? *ov_base
-            : state.ReadArrayElem(aid, lin).value_or(Logic4::AllX(am.elem_width, am.elem_signed));
+    const Logic4 base = ov_base.has_value()
+                            ? *ov_base
+                            : ReadArrayElemWithOverlay(state, aid, lin)
+                                  .value_or(Logic4::AllX(am.elem_width, am.elem_signed));
     Logic4 any_mask = Logic4::Zero(am.elem_width, false);
     std::vector<Logic4> vals;
     vals.reserve(arm_ovs.size());
@@ -373,8 +373,8 @@ void Kernel::Impl::MergeXPropOverlaysAndCommit(const ir::SimDesign& design, Stat
     const ArrayId aid(static_cast<uint32_t>(key >> 32u));
     const auto lin = static_cast<uint32_t>(key & 0xFFFF'FFFFULL);
     const ir::SimArray& am = design.arrays[aid.Index()];
-    Logic4 base =
-        state.ReadArrayElem(aid, lin).value_or(Logic4::AllX(am.elem_width, am.elem_signed));
+    Logic4 base = ReadArrayElemWithOverlay(state, aid, lin)
+                      .value_or(Logic4::AllX(am.elem_width, am.elem_signed));
     for (const XPropOverlay* p = xprop_overlay_; p != nullptr; p = p->parent) {
       if (const auto pit = p->arr_nba.find(key); pit != p->arr_nba.end()) {
         base = pit->second.value;
@@ -663,13 +663,13 @@ void Kernel::Impl::RecordXPropOverlayArrWrite(const ir::SimDesign& design, const
         }
       }
       if (!found) {
-        base = state.ReadArrayElem(arr, linear_idx)
+        base = ReadArrayElemWithOverlay(state, arr, linear_idx)
                    .value_or(Logic4::AllX(am.elem_width, am.elem_signed));
       }
     } else {
       const auto ov_prev = ReadXPropOverlayArr(arr, linear_idx);
       base = ov_prev.has_value() ? *ov_prev
-                                 : state.ReadArrayElem(arr, linear_idx)
+                                 : ReadArrayElemWithOverlay(state, arr, linear_idx)
                                        .value_or(Logic4::AllX(am.elem_width, am.elem_signed));
     }
     order.push_back(key);

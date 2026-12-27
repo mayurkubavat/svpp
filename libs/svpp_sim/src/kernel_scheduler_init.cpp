@@ -139,6 +139,8 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   impl_->array_fanout.resize(design_.arrays.size());
   impl_->continuous_writers.resize(design_.signals.size());
   impl_->dynamic_waiters.resize(design_.signals.size());
+  impl_->cond_waiters_by_sig_.resize(design_.signals.size());
+  impl_->cond_waiters_by_arr_.resize(design_.arrays.size());
   impl_->event_cov_by_signal_.resize(design_.signals.size());
   impl_->procs.resize(design_.processes.size());
   impl_->sva_monitors.resize(design_.assertions.size());
@@ -228,6 +230,12 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
           Impl::ExecFrame{.kind = Impl::ExecFrame::Kind::kAlwaysLoop, .stmt = proc.body.get()});
       impl_->EnqueueActive(proc.id);
     }
+  }
+  for (auto& fan : impl_->static_edge_fanout_) {
+    std::ranges::stable_partition(fan, [&](const Impl::StaticEdgeWaiter& w) {
+      return w.proc.IsValid() && w.proc.Index() < impl_->plan.parallel_ff_eligible.size() &&
+             impl_->plan.parallel_ff_eligible[w.proc.Index()];
+    });
   }
   impl_->InitGcRoots(design_, options_);
   impl_->SeedTopLevelProcessRngs();
@@ -495,6 +503,7 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
   }
   impl_->RebuildEventCovBySignal(design_);
   impl_->RebuildGcHvlProcs(design_);
+  impl_->RebuildCondWaiterSubscriptions(design_);
   impl_->ResetClockingRuntimeOnRestore();
   impl_->RecordClockingHistory(now_, state_);
   if (solver_ != nullptr && snap.solver_snapshot != nullptr) {
@@ -537,8 +546,29 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
                                          uint64_t now, const RunOptions& options) {
   std::vector<ProcessId> comb_wave;
   std::vector<ProcessId> fallback_comb_wave;
+  std::vector<ProcessId> ff_wave;
   std::vector<ProcessId> serial_wave;
   const bool has_bp = debugger.HasActiveBreakpoints();
+  const bool try_fast_ff = !has_bp && !options.xprop.warn_two_state;
+  auto is_ready_par_ff = [&](ProcessId pid) -> bool {
+    if (!try_fast_ff || pid.Index() >= design.processes.size() || IsXPropEnabled(pid) ||
+        pid.Index() >= plan.parallel_ff_eligible.size() ||
+        !plan.parallel_ff_eligible[pid.Index()]) {
+      return false;
+    }
+    const ProcRuntime& pr = procs[pid.Index()];
+    if (pr.suspended || !pr.IsReady() || pr.frames.size() != 2u) {
+      return false;
+    }
+    if (pr.frames[0].kind != ExecFrame::Kind::kAlwaysLoop ||
+        pr.frames[1].kind != ExecFrame::Kind::kStmt) {
+      return false;
+    }
+    const ir::SimProcess& proc = design.processes[pid.Index()];
+    const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+    return ew != nullptr && pr.frames[1].stmt == ew->body.get();
+  };
+
   while (!active_queue.empty()) {
     const ProcessId pid = active_queue.front();
     active_queue.pop_front();
@@ -560,6 +590,10 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
           !procs[pid.Index()].suspended && !procs[pid.Index()].IsTerminal() &&
           !procs[pid.Index()].IsBlocked()) {
         comb_wave.push_back(pid);
+        continue;
+      }
+      if (is_ready_par_ff(pid)) {
+        ff_wave.push_back(pid);
         continue;
       }
     }
@@ -585,6 +619,9 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
     }
     if (ShouldHaltExecution() || pending_stop.has_value()) {
       for (ProcessId rem : fallback_comb_wave) {
+        EnqueueActive(rem);
+      }
+      for (ProcessId rem : ff_wave) {
         EnqueueActive(rem);
       }
       for (ProcessId rem : serial_wave) {
@@ -621,6 +658,9 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
       return std::unexpected(*runtime_error);
     }
     if (ShouldHaltExecution() || pending_stop.has_value()) {
+      for (ProcessId rem : ff_wave) {
+        EnqueueActive(rem);
+      }
       for (ProcessId rem : serial_wave) {
         EnqueueActive(rem);
       }
@@ -628,34 +668,40 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
     }
   }
 
-  // Execute procedural processes in deterministic order, batching consecutive pure
-  // clock-edge `always_ff` activations into parallel NBA waves when cost justifies it.
-  const bool try_par_ff =
+  // Evaluate coalesced pure `always_ff` wave (adaptive scalar fast path / parallel NBA wave).
+  if (!ff_wave.empty()) {
+    const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()
+                                     : std::chrono::steady_clock::time_point{};
+    SVPP_RETURN_IF_ERROR(RunParallelFfWave(design, state, ff_wave, now));
+    if (profiler_enabled) {
+      const auto dt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::steady_clock::now() - t0)
+                                                .count());
+      const uint64_t per_p = dt / std::max<size_t>(1u, ff_wave.size());
+      for (ProcessId fpid : ff_wave) {
+        RecordProcessProfile(fpid, per_p);
+      }
+    }
+    if (runtime_error.has_value()) {
+      return std::unexpected(*runtime_error);
+    }
+    if (ShouldHaltExecution() || pending_stop.has_value()) {
+      for (ProcessId rem : serial_wave) {
+        EnqueueActive(rem);
+      }
+      return OkStatus();
+    }
+  }
+
+  // Execute remaining procedural processes in deterministic order.
+  const bool try_par_level_split =
       (options.backend == BackendKind::kCpuParallel && plan.num_partitions > 1u && !has_bp);
-  auto is_ready_par_ff = [&](ProcessId pid) -> bool {
-    if (!try_par_ff || pid.Index() >= design.processes.size() || IsXPropEnabled(pid) ||
-        pid.Index() >= plan.parallel_ff_eligible.size() ||
-        !plan.parallel_ff_eligible[pid.Index()]) {
-      return false;
-    }
-    const ProcRuntime& pr = procs[pid.Index()];
-    if (pr.suspended || !pr.IsReady() || pr.frames.size() != 2u) {
-      return false;
-    }
-    if (pr.frames[0].kind != ExecFrame::Kind::kAlwaysLoop ||
-        pr.frames[1].kind != ExecFrame::Kind::kStmt) {
-      return false;
-    }
-    const ir::SimProcess& proc = design.processes[pid.Index()];
-    const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
-    return ew != nullptr && pr.frames[1].stmt == ew->body.get();
-  };
 
   for (size_t si = 0; si < serial_wave.size(); ++si) {
     if (CheckExternalStop()) {
       break;
     }
-    if (try_par_ff && !IsXPropEnabled(serial_wave[si]) &&
+    if (try_par_level_split && !IsXPropEnabled(serial_wave[si]) &&
         serial_wave[si].Index() < plan.parallel_level_comb.size() &&
         plan.parallel_level_comb[serial_wave[si].Index()] &&
         plan.parallel_block_split[serial_wave[si].Index()]) {
@@ -675,21 +721,6 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
             RegisterDynamicWaiter(lpid, ev.signal, ev.edge, ev.iff_expr.get());
           }
         }
-        continue;
-      }
-    }
-    if (is_ready_par_ff(serial_wave[si])) {
-      size_t run_end = si + 1u;
-      uint64_t ff_cost = plan.process_cost[serial_wave[si].Index()];
-      while (run_end < serial_wave.size() && is_ready_par_ff(serial_wave[run_end])) {
-        ff_cost += plan.process_cost[serial_wave[run_end].Index()];
-        ++run_end;
-      }
-      if ((run_end - si) >= 2u && ff_cost >= 1024u) {
-        std::vector<ProcessId> ff_batch(serial_wave.begin() + static_cast<ptrdiff_t>(si),
-                                        serial_wave.begin() + static_cast<ptrdiff_t>(run_end));
-        SVPP_RETURN_IF_ERROR(RunParallelFfWave(design, state, ff_batch, now));
-        si = run_end - 1u;
         continue;
       }
     }

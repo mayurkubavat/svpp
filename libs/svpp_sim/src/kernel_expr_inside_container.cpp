@@ -401,34 +401,35 @@ template <typename ImplT, typename EvalValT>
   // Virtual interface / scope member (`vif.q`, `get_vif().tag`, `ifs[i].q`).
   if (rkind == ir::HvlKind::kVirtualInterface) {
     if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
-      const ir::SimScope& sc = design.scopes[raw_h - 1u];
-      for (SignalId sid : sc.signals) {
-        if (design.signals[sid.Index()].name == of.field_name) {
-          const ir::SimSignal& s = design.signals[sid.Index()];
-          const InsideContainerInfo sinfo = MakeContainerFromSignal(s);
-          const Logic4 v = impl.ReadEffectiveSignal(state, sid).value_or(Logic4::Zero(s.width));
-          if (IsInsideContainerKind(sinfo.kind)) {
-            return MatchInsideContainer<ImplT>(impl.hvl_heap, lhs, sinfo,
-                                               static_cast<uint32_t>(v.ToU64().value_or(0u)), 0u,
-                                               saw_unknown);
-          }
-          EvalValT pv;
-          if (s.hvl_kind == ir::HvlKind::kString) {
-            pv.is_string = true;
-            pv.str = (sid.Index() < impl.string_signals.size()) ? impl.string_signals[sid.Index()]
-                                                                : std::string{};
-          } else if (s.is_real) {
-            pv.is_real = true;
-            pv.real_val = std::bit_cast<double>(v.Resize(64, false).ToU64().value_or(0));
-            pv.logic = v;
-          } else {
-            pv.logic = v;
-          }
-          return match_val(pv);
+      const ScopeId target_scope(raw_h - 1u);
+      if (const SignalId sid = impl.LookupScopeSignal(target_scope, of.field_name); sid.IsValid()) {
+        const ir::SimSignal& s = design.signals[sid.Index()];
+        const InsideContainerInfo sinfo = MakeContainerFromSignal(s);
+        const Logic4 v = impl.ReadEffectiveSignal(state, sid).value_or(Logic4::Zero(s.width));
+        if (IsInsideContainerKind(sinfo.kind)) {
+          return MatchInsideContainer<ImplT>(impl.hvl_heap, lhs, sinfo,
+                                             static_cast<uint32_t>(v.ToU64().value_or(0u)), 0u,
+                                             saw_unknown);
         }
+        EvalValT pv;
+        if (s.hvl_kind == ir::HvlKind::kString) {
+          pv.is_string = true;
+          pv.str = (sid.Index() < impl.string_signals.size()) ? impl.string_signals[sid.Index()]
+                                                              : std::string{};
+        } else if (s.is_real) {
+          pv.is_real = true;
+          pv.real_val = std::bit_cast<double>(v.Resize(64, false).ToU64().value_or(0));
+          pv.logic = v;
+        } else {
+          pv.logic = v;
+        }
+        return match_val(pv);
       }
-      if (auto child_h = ResolveScopeChildHandle(design, sc, of.field_name); child_h.has_value()) {
-        return match_val(EvalValT{.is_string = false, .logic = std::move(*child_h)});
+      if (const ScopeId cid = impl.LookupScopeChild(target_scope, of.field_name); cid.IsValid()) {
+        return match_val(EvalValT{
+            .is_string = false,
+            .logic = Logic4::FromU64(64, static_cast<uint64_t>(cid.raw) + 1u, false),
+        });
       }
     }
     return match_val(EvalValT{.is_string = false, .logic = Logic4::AllX(1)});

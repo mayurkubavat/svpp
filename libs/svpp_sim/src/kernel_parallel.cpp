@@ -36,6 +36,53 @@ namespace {
 constexpr uint32_t kParallelCostCutoff = 1024u;
 constexpr uint32_t kSpinPauseIters = 12000u;
 
+template <typename GetVecFn, typename VisitFn>
+void ForEachKWayMerged(const std::vector<SimWriteLog>& logs, uint32_t active_logs,
+                       GetVecFn&& get_vec, VisitFn&& visit) {
+  if (active_logs == 1u) {
+    for (const auto& item : get_vec(logs[0])) {
+      visit(item);
+    }
+    return;
+  }
+  bool any = false;
+  for (uint32_t p = 0; p < active_logs; ++p) {
+    if (!get_vec(logs[p]).empty()) {
+      any = true;
+      break;
+    }
+  }
+  if (!any) {
+    return;
+  }
+  constexpr uint32_t kStackMaxLogs = 64u;
+  std::array<size_t, kStackMaxLogs> pos_buf{};
+  std::vector<size_t> pos_heap;
+  size_t* pos = pos_buf.data();
+  if (active_logs > kStackMaxLogs) {
+    pos_heap.assign(active_logs, 0u);
+    pos = pos_heap.data();
+  }
+  while (true) {
+    uint32_t best_p = active_logs;
+    uint32_t best_raw = UINT32_MAX;
+    for (uint32_t p = 0; p < active_logs; ++p) {
+      const auto& vec = get_vec(logs[p]);
+      if (pos[p] < vec.size()) {
+        const uint32_t r = vec[pos[p]].proc.raw;
+        if (r < best_raw) {
+          best_raw = r;
+          best_p = p;
+        }
+      }
+    }
+    if (best_p == active_logs) {
+      break;
+    }
+    visit(get_vec(logs[best_p])[pos[best_p]++]);
+  }
+}
+
 inline void CpuRelax() noexcept {
 #if defined(__aarch64__) || defined(__arm64__)
   __builtin_arm_yield();
@@ -171,6 +218,18 @@ void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs,
     xprop_merges += parallel_logs[p].xprop_merges;
     fastpath_eval_count += parallel_logs[p].fastpath_evals;
   }
+  if (!k_way_merge_branches) {
+    for (uint32_t p = 0; p < active_logs; ++p) {
+      for (const auto& w : parallel_logs[p].qualifier_warnings) {
+        EmitStdout(w.text);
+      }
+    }
+  } else {
+    ForEachKWayMerged(
+        parallel_logs, active_logs,
+        [](const SimWriteLog& l) -> const auto& { return l.qualifier_warnings; },
+        [&](const SimWriteLog::StagedWarning& w) { EmitStdout(w.text); });
+  }
   if (owner_kernel_ == nullptr) {
     return;
   }
@@ -196,140 +255,32 @@ void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs,
       }
       return;
     }
-    // K-way merge staged branch decisions in strict ascending ProcessId order.
-    std::vector<size_t> pos(active_logs, 0u);
-    while (true) {
-      uint32_t best_p = active_logs;
-      uint32_t best_raw = UINT32_MAX;
-      for (uint32_t p = 0; p < active_logs; ++p) {
-        if (pos[p] < parallel_logs[p].branch_decisions.size()) {
-          const uint32_t r = parallel_logs[p].branch_decisions[pos[p]].proc.raw;
-          if (r < best_raw) {
-            best_raw = r;
-            best_p = p;
-          }
-        }
-      }
-      if (best_p == active_logs) {
-        break;
-      }
-      owner_kernel_->hook_->OnBranchDecision(
-          parallel_logs[best_p].branch_decisions[pos[best_p]++].decision);
-    }
+    ForEachKWayMerged(
+        parallel_logs, active_logs,
+        [](const SimWriteLog& l) -> const auto& { return l.branch_decisions; },
+        [&](const SimWriteLog::StagedBranch& sb) {
+          owner_kernel_->hook_->OnBranchDecision(sb.decision);
+        });
   }
 }
 
 void Kernel::Impl::CommitMergedCombLogs(const ir::SimDesign& design, StateBuffer& state,
                                         uint32_t active_logs) {
-  if (active_logs == 1u) {
-    const SimWriteLog& log = parallel_logs[0];
-    for (const auto& w : log.direct_writes) {
-      CommitDirectLogWrite(design, state, w);
-    }
-    for (const auto& w : log.net_writes) {
-      CommitNetDriverWrite(design, state, w.net, w.driver, w.value, w.proc);
-    }
-    for (const auto& w : log.array_writes) {
-      CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
-    }
-    return;
-  }
-
-  // Zero-allocation K-way merge (each worker's entries are already in ascending ProcessId order).
-  constexpr uint32_t kStackMaxLogs = 64u;
-  std::array<size_t, kStackMaxLogs> pos_buf{};
-  std::vector<size_t> pos_heap;
-  size_t* pos = pos_buf.data();
-  if (active_logs > kStackMaxLogs) {
-    pos_heap.assign(active_logs, 0u);
-    pos = pos_heap.data();
-  }
-
-  auto any_direct = false;
-  for (uint32_t p = 0; p < active_logs; ++p) {
-    if (!parallel_logs[p].direct_writes.empty()) {
-      any_direct = true;
-      break;
-    }
-  }
-  if (any_direct) {
-    std::fill(pos, pos + active_logs, 0u);
-    while (true) {
-      uint32_t best_p = active_logs;
-      uint32_t best_raw = UINT32_MAX;
-      for (uint32_t p = 0; p < active_logs; ++p) {
-        if (pos[p] < parallel_logs[p].direct_writes.size()) {
-          const uint32_t r = parallel_logs[p].direct_writes[pos[p]].proc.raw;
-          if (r < best_raw) {
-            best_raw = r;
-            best_p = p;
-          }
-        }
-      }
-      if (best_p == active_logs) {
-        break;
-      }
-      CommitDirectLogWrite(design, state, parallel_logs[best_p].direct_writes[pos[best_p]++]);
-    }
-  }
-
-  auto any_net = false;
-  for (uint32_t p = 0; p < active_logs; ++p) {
-    if (!parallel_logs[p].net_writes.empty()) {
-      any_net = true;
-      break;
-    }
-  }
-  if (any_net) {
-    std::fill(pos, pos + active_logs, 0u);
-    while (true) {
-      uint32_t best_p = active_logs;
-      uint32_t best_raw = UINT32_MAX;
-      for (uint32_t p = 0; p < active_logs; ++p) {
-        if (pos[p] < parallel_logs[p].net_writes.size()) {
-          const uint32_t r = parallel_logs[p].net_writes[pos[p]].proc.raw;
-          if (r < best_raw) {
-            best_raw = r;
-            best_p = p;
-          }
-        }
-      }
-      if (best_p == active_logs) {
-        break;
-      }
-      const auto& w = parallel_logs[best_p].net_writes[pos[best_p]++];
-      CommitNetDriverWrite(design, state, w.net, w.driver, w.value, w.proc);
-    }
-  }
-
-  auto any_arr = false;
-  for (uint32_t p = 0; p < active_logs; ++p) {
-    if (!parallel_logs[p].array_writes.empty()) {
-      any_arr = true;
-      break;
-    }
-  }
-  if (any_arr) {
-    std::fill(pos, pos + active_logs, 0u);
-    while (true) {
-      uint32_t best_p = active_logs;
-      uint32_t best_raw = UINT32_MAX;
-      for (uint32_t p = 0; p < active_logs; ++p) {
-        if (pos[p] < parallel_logs[p].array_writes.size()) {
-          const uint32_t r = parallel_logs[p].array_writes[pos[p]].proc.raw;
-          if (r < best_raw) {
-            best_raw = r;
-            best_p = p;
-          }
-        }
-      }
-      if (best_p == active_logs) {
-        break;
-      }
-      const auto& w = parallel_logs[best_p].array_writes[pos[best_p]++];
-      CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
-    }
-  }
+  ForEachKWayMerged(
+      parallel_logs, active_logs,
+      [](const SimWriteLog& l) -> const auto& { return l.direct_writes; },
+      [&](const SimWriteLog::DirectWrite& w) { CommitDirectLogWrite(design, state, w); });
+  ForEachKWayMerged(
+      parallel_logs, active_logs, [](const SimWriteLog& l) -> const auto& { return l.net_writes; },
+      [&](const SimWriteLog::NetDriverWrite& w) {
+        CommitNetDriverWrite(design, state, w.net, w.driver, w.value, w.proc);
+      });
+  ForEachKWayMerged(
+      parallel_logs, active_logs,
+      [](const SimWriteLog& l) -> const auto& { return l.array_writes; },
+      [&](const SimWriteLog::ArrayWrite& w) {
+        CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
+      });
 }
 
 Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBuffer& state,
@@ -387,6 +338,7 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
         .pid = c->pid,
         .loop_iters = 0,
         .max_loop_iters = c->impl->owner_kernel_->options_.max_loop_iters,
+        .max_rec_depth = c->impl->owner_kernel_->options_.max_recursion_depth,
         .record_branches = c->record_branches,
         .record_cov = c->record_cov,
         .ff_nba_mode = false,
@@ -474,6 +426,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
         .pid = ProcessId::Invalid(),
         .loop_iters = 0,
         .max_loop_iters = owner_kernel_->options_.max_loop_iters,
+        .max_rec_depth = owner_kernel_->options_.max_recursion_depth,
         .record_branches = record_branches,
         .record_cov = record_cov,
         .ff_nba_mode = false,
@@ -485,6 +438,9 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       pctx.locals = &procs[pid.Index()].locals;
       pctx.local_metas = &proc.locals;
       pctx.loop_iters = 0;
+      pctx.func_returned = false;
+      pctx.loop_broke = false;
+      pctx.loop_continued = false;
       pctx.xprop_mode = ActiveXPropMode(pid);
       const bool fp_elig = pid.Index() < plan.two_state_cone_eligible.size() &&
                            plan.two_state_cone_eligible[pid.Index()];
@@ -572,6 +528,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
         .pid = ProcessId::Invalid(),
         .loop_iters = 0,
         .max_loop_iters = c->impl->owner_kernel_->options_.max_loop_iters,
+        .max_rec_depth = c->impl->owner_kernel_->options_.max_recursion_depth,
         .record_branches = c->record_branches,
         .record_cov = c->record_cov,
         .ff_nba_mode = false,
@@ -583,6 +540,9 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       pctx.locals = &c->impl->procs[pid.Index()].locals;
       pctx.local_metas = &proc.locals;
       pctx.loop_iters = 0;
+      pctx.func_returned = false;
+      pctx.loop_broke = false;
+      pctx.loop_continued = false;
       pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
       const bool fp_elig = pid.Index() < c->impl->plan.two_state_cone_eligible.size() &&
                            c->impl->plan.two_state_cone_eligible[pid.Index()];
@@ -626,87 +586,148 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
   if (ff_wave.empty()) {
     return OkStatus();
   }
-  const uint32_t nparts = plan.num_partitions;
-  if (parallel_per_part.size() < nparts) {
-    parallel_per_part.resize(nparts);
-  }
-  for (uint32_t p = 0; p < nparts; ++p) {
-    parallel_per_part[p].clear();
-    parallel_logs[p].Clear();
-  }
-
-  // Preserve exact wave arrival order by assigning contiguous slices to workers 0..active-1.
-  const uint32_t active_workers = std::min<uint32_t>(nparts, static_cast<uint32_t>(ff_wave.size()));
-  for (uint32_t w = 0; w < active_workers; ++w) {
-    const size_t begin = (ff_wave.size() * w) / active_workers;
-    const size_t end = (ff_wave.size() * (w + 1u)) / active_workers;
-    for (size_t i = begin; i < end; ++i) {
-      parallel_per_part[w].push_back(ff_wave[i]);
+  const bool want_parallel =
+      (owner_kernel_->options_.backend == BackendKind::kCpuParallel && plan.num_partitions > 1u);
+  uint64_t total_cost = 0u;
+  if (want_parallel && ff_wave.size() >= 2u) {
+    for (ProcessId pid : ff_wave) {
+      total_cost += plan.process_cost[pid.Index()];
     }
   }
+  const bool dispatch_parallel =
+      want_parallel && ff_wave.size() >= 2u && total_cost >= kParallelCostCutoff;
+  const bool record_branches = WantsBranchDecisions();
+  const bool record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr);
 
-  EnsureWavePoolInitialized();
-
-  struct FfCtx {
-    Kernel::Impl* impl;
-    const ir::SimDesign* design;
-    const StateBuffer* state;
-    uint64_t now;
-    bool record_branches;
-    bool record_cov;
-  };
-  FfCtx fctx{
-      .impl = this,
-      .design = &design,
-      .state = &state,
-      .now = now,
-      .record_branches = WantsBranchDecisions(),
-      .record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr),
-  };
-
-  auto work = [](void* raw, uint32_t w) {
-    auto* c = static_cast<FfCtx*>(raw);
+  uint32_t active_workers = 1u;
+  if (!dispatch_parallel) {
+    parallel_logs[0].Clear();
     PureEvalCtx pctx{
-        .design = *c->design,
-        .state = *c->state,
+        .design = design,
+        .state = state,
         .locals = nullptr,
         .local_metas = nullptr,
         .sig_overlay = {},
-        .now = c->now,
-        .current_delta = c->impl->current_delta,
+        .now = now,
+        .current_delta = current_delta,
         .pid = ProcessId::Invalid(),
         .loop_iters = 0,
-        .max_loop_iters = c->impl->owner_kernel_->options_.max_loop_iters,
-        .record_branches = c->record_branches,
-        .record_cov = c->record_cov,
+        .max_loop_iters = owner_kernel_->options_.max_loop_iters,
+        .max_rec_depth = owner_kernel_->options_.max_recursion_depth,
+        .record_branches = record_branches,
+        .record_cov = record_cov,
         .ff_nba_mode = true,
-        .code_cov = c->impl->owner_kernel_ != nullptr ? c->impl->owner_kernel_->code_cov_ : nullptr,
-        .log = c->impl->parallel_logs[w],
+        .code_cov = owner_kernel_ != nullptr ? owner_kernel_->code_cov_ : nullptr,
+        .log = parallel_logs[0],
     };
-    for (ProcessId pid : c->impl->parallel_per_part[w]) {
-      const ir::SimProcess& proc = c->design->processes[pid.Index()];
+    for (ProcessId pid : ff_wave) {
+      const ir::SimProcess& proc = design.processes[pid.Index()];
       const auto& ew = std::get<ir::EventWaitIrStmt>(proc.body->node);
       pctx.pid = pid;
-      pctx.locals = &c->impl->procs[pid.Index()].locals;
+      pctx.locals = &procs[pid.Index()].locals;
       pctx.local_metas = &proc.locals;
       pctx.loop_iters = 0;
-      pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
-      const bool fp_elig = pid.Index() < c->impl->plan.two_state_cone_eligible.size() &&
-                           c->impl->plan.two_state_cone_eligible[pid.Index()];
-      if (!TryEvalTwoStateFastPathProcess(pctx, proc, c->impl->layout_cert, fp_elig)) {
+      pctx.func_returned = false;
+      pctx.loop_broke = false;
+      pctx.loop_continued = false;
+      pctx.xprop_mode = ActiveXPropMode(pid);
+      const bool fp_elig = pid.Index() < plan.two_state_cone_eligible.size() &&
+                           plan.two_state_cone_eligible[pid.Index()];
+      if (!TryEvalTwoStateFastPathProcess(pctx, proc, layout_cert, fp_elig)) {
         EvalPureStmt(pctx, *ew.body);
       }
       if (pctx.log.worker_error.has_value()) {
         break;
       }
     }
-  };
-
-  if (wave_pool != nullptr && active_workers > 1u) {
-    wave_pool->Dispatch(work, &fctx, active_workers);
   } else {
+    const uint32_t nparts = plan.num_partitions;
+    if (parallel_per_part.size() < nparts) {
+      parallel_per_part.resize(nparts);
+    }
+    for (uint32_t p = 0; p < nparts; ++p) {
+      parallel_per_part[p].clear();
+      parallel_logs[p].Clear();
+    }
+
+    // Preserve exact wave arrival order by assigning contiguous slices to workers 0..active-1.
+    active_workers = std::min<uint32_t>(nparts, static_cast<uint32_t>(ff_wave.size()));
     for (uint32_t w = 0; w < active_workers; ++w) {
-      work(&fctx, w);
+      const size_t begin = (ff_wave.size() * w) / active_workers;
+      const size_t end = (ff_wave.size() * (w + 1u)) / active_workers;
+      for (size_t i = begin; i < end; ++i) {
+        parallel_per_part[w].push_back(ff_wave[i]);
+      }
+    }
+
+    EnsureWavePoolInitialized();
+
+    struct FfCtx {
+      Kernel::Impl* impl;
+      const ir::SimDesign* design;
+      const StateBuffer* state;
+      uint64_t now;
+      bool record_branches;
+      bool record_cov;
+    };
+    FfCtx fctx{
+        .impl = this,
+        .design = &design,
+        .state = &state,
+        .now = now,
+        .record_branches = record_branches,
+        .record_cov = record_cov,
+    };
+
+    auto work = [](void* raw, uint32_t w) {
+      auto* c = static_cast<FfCtx*>(raw);
+      PureEvalCtx pctx{
+          .design = *c->design,
+          .state = *c->state,
+          .locals = nullptr,
+          .local_metas = nullptr,
+          .sig_overlay = {},
+          .now = c->now,
+          .current_delta = c->impl->current_delta,
+          .pid = ProcessId::Invalid(),
+          .loop_iters = 0,
+          .max_loop_iters = c->impl->owner_kernel_->options_.max_loop_iters,
+          .max_rec_depth = c->impl->owner_kernel_->options_.max_recursion_depth,
+          .record_branches = c->record_branches,
+          .record_cov = c->record_cov,
+          .ff_nba_mode = true,
+          .code_cov =
+              c->impl->owner_kernel_ != nullptr ? c->impl->owner_kernel_->code_cov_ : nullptr,
+          .log = c->impl->parallel_logs[w],
+      };
+      for (ProcessId pid : c->impl->parallel_per_part[w]) {
+        const ir::SimProcess& proc = c->design->processes[pid.Index()];
+        const auto& ew = std::get<ir::EventWaitIrStmt>(proc.body->node);
+        pctx.pid = pid;
+        pctx.locals = &c->impl->procs[pid.Index()].locals;
+        pctx.local_metas = &proc.locals;
+        pctx.loop_iters = 0;
+        pctx.func_returned = false;
+        pctx.loop_broke = false;
+        pctx.loop_continued = false;
+        pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
+        const bool fp_elig = pid.Index() < c->impl->plan.two_state_cone_eligible.size() &&
+                             c->impl->plan.two_state_cone_eligible[pid.Index()];
+        if (!TryEvalTwoStateFastPathProcess(pctx, proc, c->impl->layout_cert, fp_elig)) {
+          EvalPureStmt(pctx, *ew.body);
+        }
+        if (pctx.log.worker_error.has_value()) {
+          break;
+        }
+      }
+    };
+
+    if (wave_pool != nullptr && active_workers > 1u) {
+      wave_pool->Dispatch(work, &fctx, active_workers);
+    } else {
+      for (uint32_t w = 0; w < active_workers; ++w) {
+        work(&fctx, w);
+      }
     }
   }
 

@@ -1088,6 +1088,8 @@ class Lowerer {
                                                                 const std::string& name) const;
   [[nodiscard]] const lang::ResolvedType* LookupScopeArrayElemType(size_t sidx,
                                                                    const std::string& name) const;
+  [[nodiscard]] const lang::ResolvedType* FindSignalType(SignalId sid) const;
+  [[nodiscard]] const lang::ResolvedType* FindArrayElemType(ArrayId aid) const;
   [[nodiscard]] const lang::ConstValue* LookupScopeParam(size_t sidx,
                                                          const std::string& name) const;
   [[nodiscard]] static std::string_view LogicalModuleName(std::string_view raw) noexcept;

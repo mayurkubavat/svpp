@@ -23,4 +23,9 @@ void ScanStmtForceTargets(const IrStmt* stmt, std::vector<bool>& forced_sigs,
 [[nodiscard]] bool IsTwoStateFastStmt(const SimDesign& design, const std::vector<bool>& forced_sigs,
                                       const IrStmt& stmt) noexcept;
 
+/// @brief Classifies pure combinational helper functions in `SimDesign::subprograms` via
+///        cycle-rejecting 3-state DFS and estimates per-subprogram AST cost.
+void BuildPureSubprogramMask(const SimDesign& design, std::vector<bool>& pure_subs,
+                             std::vector<uint32_t>& sub_costs);
+
 }  // namespace svpp::ir::detail

@@ -240,6 +240,8 @@ Status Lowerer::LowerUdpInstance(size_t parent_sidx, size_t child_sidx) {
     return OkStatus();
   }
   const auto& conns = celab.inst_ast->port_conns;
+  const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, celab.gen_ctx.get(),
+                               parent_sidx);
 
   // Port 0 is always the single 1-bit UDP output (IEEE 1800-2023 §29.3).
   SignalId out_sig = SignalId::Invalid();
@@ -248,9 +250,8 @@ Status Lowerer::LowerUdpInstance(size_t parent_sidx, size_t child_sidx) {
       if (const auto ait = parent_ctx.inout_aliases.find(id->name);
           ait != parent_ctx.inout_aliases.end() && !ait->second.empty()) {
         out_sig = ait->second[0].phys_sig;
-      } else if (const auto it = parent_ctx.signals.find(id->name);
-                 it != parent_ctx.signals.end()) {
-        out_sig = it->second;
+      } else if (const auto sig = LookupScopeSignal(parent_sidx, id->name); sig.has_value()) {
+        out_sig = *sig;
       }
     }
   }
@@ -267,9 +268,8 @@ Status Lowerer::LowerUdpInstance(size_t parent_sidx, size_t child_sidx) {
         if (const auto ait = parent_ctx.inout_aliases.find(id->name);
             ait != parent_ctx.inout_aliases.end() && !ait->second.empty()) {
           isig = ait->second[0].phys_sig;
-        } else if (const auto it = parent_ctx.signals.find(id->name);
-                   it != parent_ctx.signals.end()) {
-          isig = it->second;
+        } else if (const auto sig = LookupScopeSignal(parent_sidx, id->name); sig.has_value()) {
+          isig = *sig;
         }
       }
       if (!isig.IsValid()) {
@@ -439,12 +439,12 @@ std::optional<ir::TimingConditionIR> BindConditionTokens(const std::vector<std::
     if (i >= flat.size()) {
       break;
     }
-    const auto sit = ctx.signals.find(flat[i]);
-    if (sit == ctx.signals.end()) {
+    const auto sid = ctx.FindDirectSignal(flat[i]);
+    if (!sid.has_value()) {
       ++i;
       continue;
     }
-    term.sig = sit->second;
+    term.sig = *sid;
     ++i;
     if (i + 1u < flat.size() &&
         (flat[i] == "==" || flat[i] == "===" || flat[i] == "!=" || flat[i] == "!==")) {

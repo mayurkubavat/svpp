@@ -302,7 +302,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
             }
           } else if (target.handle_sig.IsValid()) {
-            h = static_cast<uint32_t>(state.ReadEffective(target.handle_sig)
+            h = static_cast<uint32_t>(ReadEffectiveSignal(state, target.handle_sig)
                                           .value_or(Logic4::Zero(64))
                                           .ToU64()
                                           .value_or(0));
@@ -447,33 +447,29 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
           if (std::holds_alternative<ir::ScopeHandleIrExpr>(target.obj_expr->node) ||
               rkind == ir::HvlKind::kVirtualInterface) {
             if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
-              const ir::SimScope& sc = design.scopes[raw_h - 1u];
-              for (SignalId sid : sc.signals) {
-                if (design.signals[sid.Index()].name == target.field_name) {
-                  if (target.slice.has_value()) {
-                    const auto cur = state.ReadDriven(sid);
-                    if (!cur.has_value()) {
-                      break;
-                    }
+              if (const SignalId sid = LookupScopeSignal(ScopeId(raw_h - 1u), target.field_name);
+                  sid.IsValid()) {
+                if (target.slice.has_value()) {
+                  const auto cur = state.ReadDriven(sid);
+                  if (cur.has_value()) {
                     const ResolvedBitSlice r =
                         ResolveBitSliceChain(*target.slice, cur->Width(), [&](const ir::IrExpr& e) {
                           return EvalExpr(design, state, e, locals, now, 0).logic;
                         });
-                    if (r.unknown) {
-                      break;
+                    if (!r.unknown) {
+                      const Logic4 updated =
+                          ApplySliceWrite(*cur, rhs, r.lsb, r.width, r.clip_lo, r.clip_hi);
+                      CommitSignalWrite(design, state, sid, updated, driver);
                     }
-                    const Logic4 updated =
-                        ApplySliceWrite(*cur, rhs, r.lsb, r.width, r.clip_lo, r.clip_hi);
-                    CommitSignalWrite(design, state, sid, updated, driver);
+                  }
+                } else {
+                  const ir::SimSignal& ssig = design.signals[sid.Index()];
+                  if (rhs_str.has_value() && ssig.hvl_kind == ir::HvlKind::kString) {
+                    if (sid.Index() >= string_signals.size()) {
+                      string_signals.resize(sid.Index() + 1u);
+                    }
+                    string_signals[sid.Index()] = std::string(*rhs_str);
                   } else {
-                    const ir::SimSignal& ssig = design.signals[sid.Index()];
-                    if (rhs_str.has_value() && ssig.hvl_kind == ir::HvlKind::kString) {
-                      if (sid.Index() >= string_signals.size()) {
-                        string_signals.resize(sid.Index() + 1u);
-                      }
-                      string_signals[sid.Index()] = std::string(*rhs_str);
-                      break;
-                    }
                     const Logic4 val_to_write =
                         CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs,
                                                ssig.queue_capacity, FixedArrayBoundsOf(ssig));
@@ -484,7 +480,6 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                       CommitSignalWrite(design, state, sid, val_to_write, driver);
                     }
                   }
-                  break;
                 }
               }
             }
@@ -657,32 +652,33 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
           if (std::holds_alternative<ir::ScopeHandleIrExpr>(target.obj_expr->node) ||
               rkind == ir::HvlKind::kVirtualInterface) {
             if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
-              const ir::SimScope& sc = design.scopes[raw_h - 1u];
-              for (SignalId sid : sc.signals) {
-                if (design.signals[sid.Index()].name == target.field_name) {
-                  const ir::SimSignal& ssig = design.signals[sid.Index()];
-                  const Logic4 base_val =
-                      target.slice.has_value()
-                          ? rhs
-                          : CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs,
-                                                   ssig.queue_capacity, FixedArrayBoundsOf(ssig));
-                  if (target.clocking_skew > 0 && mut_state_for_calls_ != nullptr) {
-                    ScheduleClockingSkewWrite(design, *mut_state_for_calls_, sid, base_val,
-                                              target.clocking_skew, now, driver);
-                  } else {
-                    std::optional<int64_t> slice_lsb;
-                    uint32_t slice_w = 0;
-                    Logic4 write_val = base_val;
-                    if (target.slice.has_value()) {
-                      const uint32_t sig_w = ssig.width;
-                      const ResolvedBitSlice r =
-                          ResolveBitSliceChain(*target.slice, sig_w, [&](const ir::IrExpr& e) {
-                            return EvalExpr(design, state, e, locals, now, 0).logic;
-                          });
-                      if (r.unknown || !clip_resolved_nba(r, slice_lsb, slice_w, write_val)) {
-                        break;
-                      }
+              if (const SignalId sid = LookupScopeSignal(ScopeId(raw_h - 1u), target.field_name);
+                  sid.IsValid()) {
+                const ir::SimSignal& ssig = design.signals[sid.Index()];
+                const Logic4 base_val =
+                    target.slice.has_value()
+                        ? rhs
+                        : CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs,
+                                                 ssig.queue_capacity, FixedArrayBoundsOf(ssig));
+                if (target.clocking_skew > 0 && mut_state_for_calls_ != nullptr) {
+                  ScheduleClockingSkewWrite(design, *mut_state_for_calls_, sid, base_val,
+                                            target.clocking_skew, now, driver);
+                } else {
+                  std::optional<int64_t> slice_lsb;
+                  uint32_t slice_w = 0;
+                  Logic4 write_val = base_val;
+                  bool ok = true;
+                  if (target.slice.has_value()) {
+                    const uint32_t sig_w = ssig.width;
+                    const ResolvedBitSlice r =
+                        ResolveBitSliceChain(*target.slice, sig_w, [&](const ir::IrExpr& e) {
+                          return EvalExpr(design, state, e, locals, now, 0).logic;
+                        });
+                    if (r.unknown || !clip_resolved_nba(r, slice_lsb, slice_w, write_val)) {
+                      ok = false;
                     }
+                  }
+                  if (ok) {
                     sig_q.push_back(NbaSignalWrite{
                         .sig = sid,
                         .slice_lsb = slice_lsb,
@@ -691,7 +687,6 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
                         .driver = driver,
                     });
                   }
-                  break;
                 }
               }
             }

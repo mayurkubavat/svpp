@@ -51,6 +51,9 @@ struct PartitionPlan {
   /// True when a pure clock-edge `always_ff`/`always` process emits only NBA writes & is
   /// parallel-safe.
   std::vector<bool> parallel_ff_eligible;
+  /// True when `SimDesign::subprograms[id]` is a pure combinational helper function safe to
+  /// invoke from parallel and pure RTL workers without touching shared `Kernel::Impl` state.
+  std::vector<bool> pure_subprogram_eligible;
   /// True when a pure 1-word (<=32b) RTL process operates exclusively on 2-state, force-free,
   /// single-driver signals and locals, enabling the check-free planar 2-state fast path.
   std::vector<bool> two_state_cone_eligible;

@@ -5,6 +5,7 @@
 #include "svpp/ir/partition.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <numeric>
 #include <type_traits>
 #include <unordered_set>
@@ -38,9 +39,16 @@ bool AllLocalsNumeric(const SimProcess& proc) noexcept {
   return true;
 }
 
-bool IsParallelSafeExpr(const SimDesign& design, const IrExpr& expr, bool allow_locals,
-                        uint32_t& cost) noexcept {
-  ++cost;
+struct PureSubInfo {
+  const std::vector<bool>& eligible;
+  const std::vector<uint32_t>& costs;
+};
+
+bool IsParallelSafeExpr(const SimDesign& design, const PureSubInfo& subs, const IrExpr& expr,
+                        bool allow_locals, uint32_t& cost) noexcept {
+  if (cost < std::numeric_limits<uint32_t>::max()) {
+    ++cost;
+  }
   return std::visit(
       [&](const auto& node) -> bool {
         using T = std::decay_t<decltype(node)>;
@@ -56,7 +64,7 @@ bool IsParallelSafeExpr(const SimDesign& design, const IrExpr& expr, bool allow_
             return false;
           }
           for (const IrExprPtr& idx : node.indices) {
-            if (idx != nullptr && !IsParallelSafeExpr(design, *idx, allow_locals, cost)) {
+            if (idx != nullptr && !IsParallelSafeExpr(design, subs, *idx, allow_locals, cost)) {
               return false;
             }
           }
@@ -70,32 +78,33 @@ bool IsParallelSafeExpr(const SimDesign& design, const IrExpr& expr, bool allow_
             return false;
           }
           return node.operand == nullptr ||
-                 IsParallelSafeExpr(design, *node.operand, allow_locals, cost);
+                 IsParallelSafeExpr(design, subs, *node.operand, allow_locals, cost);
         } else if constexpr (std::is_same_v<T, BinaryIrExpr>) {
           return (node.lhs == nullptr ||
-                  IsParallelSafeExpr(design, *node.lhs, allow_locals, cost)) &&
-                 (node.rhs == nullptr || IsParallelSafeExpr(design, *node.rhs, allow_locals, cost));
+                  IsParallelSafeExpr(design, subs, *node.lhs, allow_locals, cost)) &&
+                 (node.rhs == nullptr ||
+                  IsParallelSafeExpr(design, subs, *node.rhs, allow_locals, cost));
         } else if constexpr (std::is_same_v<T, TernaryIrExpr>) {
           return (node.cond == nullptr ||
-                  IsParallelSafeExpr(design, *node.cond, allow_locals, cost)) &&
+                  IsParallelSafeExpr(design, subs, *node.cond, allow_locals, cost)) &&
                  (node.then_expr == nullptr ||
-                  IsParallelSafeExpr(design, *node.then_expr, allow_locals, cost)) &&
+                  IsParallelSafeExpr(design, subs, *node.then_expr, allow_locals, cost)) &&
                  (node.else_expr == nullptr ||
-                  IsParallelSafeExpr(design, *node.else_expr, allow_locals, cost));
+                  IsParallelSafeExpr(design, subs, *node.else_expr, allow_locals, cost));
         } else if constexpr (std::is_same_v<T, ConcatIrExpr>) {
           for (const IrExprPtr& el : node.parts) {
-            if (el != nullptr && !IsParallelSafeExpr(design, *el, allow_locals, cost)) {
+            if (el != nullptr && !IsParallelSafeExpr(design, subs, *el, allow_locals, cost)) {
               return false;
             }
           }
           return true;
         } else if constexpr (std::is_same_v<T, ReplicateIrExpr>) {
           if (node.dyn_count != nullptr &&
-              !IsParallelSafeExpr(design, *node.dyn_count, allow_locals, cost)) {
+              !IsParallelSafeExpr(design, subs, *node.dyn_count, allow_locals, cost)) {
             return false;
           }
           for (const IrExprPtr& el : node.parts) {
-            if (el != nullptr && !IsParallelSafeExpr(design, *el, allow_locals, cost)) {
+            if (el != nullptr && !IsParallelSafeExpr(design, subs, *el, allow_locals, cost)) {
               return false;
             }
           }
@@ -106,51 +115,67 @@ bool IsParallelSafeExpr(const SimDesign& design, const IrExpr& expr, bool allow_
             return false;
           }
           return (node.base == nullptr ||
-                  IsParallelSafeExpr(design, *node.base, allow_locals, cost)) &&
+                  IsParallelSafeExpr(design, subs, *node.base, allow_locals, cost)) &&
                  (node.lsb_expr == nullptr ||
-                  IsParallelSafeExpr(design, *node.lsb_expr, allow_locals, cost));
+                  IsParallelSafeExpr(design, subs, *node.lsb_expr, allow_locals, cost));
         } else if constexpr (std::is_same_v<T, CastIrExpr>) {
           if (node.to_real || node.from_real_to_int || node.to_string || node.to_string_id) {
             return false;
           }
           return node.operand == nullptr ||
-                 IsParallelSafeExpr(design, *node.operand, allow_locals, cost);
+                 IsParallelSafeExpr(design, subs, *node.operand, allow_locals, cost);
         } else if constexpr (std::is_same_v<T, InsideIrExpr>) {
           if (node.value != nullptr &&
-              !IsParallelSafeExpr(design, *node.value, allow_locals, cost)) {
+              !IsParallelSafeExpr(design, subs, *node.value, allow_locals, cost)) {
             return false;
           }
           for (const InsideIrRange& r : node.ranges) {
-            if (r.low != nullptr && !IsParallelSafeExpr(design, *r.low, allow_locals, cost)) {
+            if (r.low != nullptr && !IsParallelSafeExpr(design, subs, *r.low, allow_locals, cost)) {
               return false;
             }
-            if (r.high != nullptr && !IsParallelSafeExpr(design, *r.high, allow_locals, cost)) {
+            if (r.high != nullptr &&
+                !IsParallelSafeExpr(design, subs, *r.high, allow_locals, cost)) {
               return false;
             }
           }
           return true;
+        } else if constexpr (std::is_same_v<T, FuncCallIrExpr>) {
+          if (node.preserve_this || node.subprogram_id >= subs.eligible.size() ||
+              !subs.eligible[node.subprogram_id]) {
+            return false;
+          }
+          for (const IrExprPtr& a : node.args) {
+            if (a != nullptr && !IsParallelSafeExpr(design, subs, *a, allow_locals, cost)) {
+              return false;
+            }
+          }
+          const uint32_t sc = subs.costs[node.subprogram_id];
+          cost = (cost > std::numeric_limits<uint32_t>::max() - sc)
+                     ? std::numeric_limits<uint32_t>::max()
+                     : (cost + sc);
+          return true;
         } else {
-          // SV function calls, DPI/sysfunc calls, HVL heap/method/randomize ops mutate shared
-          // Kernel::Impl runtime state and must execute on the deterministic serial wave.
+          // DPI/sysfunc calls, HVL heap/method/randomize ops mutate shared Kernel::Impl
+          // runtime state and must execute on the deterministic serial wave.
           return false;
         }
       },
       expr.node);
 }
 
-bool IsParallelSafeSlice(const SimDesign& design, const BitSliceTarget& slice, bool allow_locals,
-                         uint32_t& cost) noexcept {
+bool IsParallelSafeSlice(const SimDesign& design, const PureSubInfo& subs,
+                         const BitSliceTarget& slice, bool allow_locals, uint32_t& cost) noexcept {
   for (const BitSliceTarget* cur = &slice; cur != nullptr; cur = cur->parent.get()) {
     if (cur->lsb_expr != nullptr &&
-        !IsParallelSafeExpr(design, *cur->lsb_expr, allow_locals, cost)) {
+        !IsParallelSafeExpr(design, subs, *cur->lsb_expr, allow_locals, cost)) {
       return false;
     }
   }
   return true;
 }
 
-bool IsParallelSafeLvalue(const SimDesign& design, const IrLvalue& lval, bool allow_locals,
-                          uint32_t& cost) noexcept {
+bool IsParallelSafeLvalue(const SimDesign& design, const PureSubInfo& subs, const IrLvalue& lval,
+                          bool allow_locals, uint32_t& cost) noexcept {
   if (lval.hvl_kind != HvlKind::kNone) {
     return false;
   }
@@ -163,27 +188,27 @@ bool IsParallelSafeLvalue(const SimDesign& design, const IrLvalue& lval, bool al
             return false;
           }
           return !target.slice.has_value() ||
-                 IsParallelSafeSlice(design, *target.slice, allow_locals, cost);
+                 IsParallelSafeSlice(design, subs, *target.slice, allow_locals, cost);
         } else if constexpr (std::is_same_v<T, ArrayLval>) {
           if (!IsNumericArray(design, target.array)) {
             return false;
           }
           for (const IrExprPtr& idx : target.indices) {
-            if (idx != nullptr && !IsParallelSafeExpr(design, *idx, allow_locals, cost)) {
+            if (idx != nullptr && !IsParallelSafeExpr(design, subs, *idx, allow_locals, cost)) {
               return false;
             }
           }
           return !target.slice.has_value() ||
-                 IsParallelSafeSlice(design, *target.slice, allow_locals, cost);
+                 IsParallelSafeSlice(design, subs, *target.slice, allow_locals, cost);
         } else if constexpr (std::is_same_v<T, LocalLval>) {
           if (!allow_locals) {
             return false;
           }
           return !target.slice.has_value() ||
-                 IsParallelSafeSlice(design, *target.slice, allow_locals, cost);
+                 IsParallelSafeSlice(design, subs, *target.slice, allow_locals, cost);
         } else if constexpr (std::is_same_v<T, ConcatLval>) {
           for (const IrLvalue& part : target.parts) {
-            if (!IsParallelSafeLvalue(design, part, allow_locals, cost)) {
+            if (!IsParallelSafeLvalue(design, subs, part, allow_locals, cost)) {
               return false;
             }
           }
@@ -213,17 +238,20 @@ bool LvalueContainsLocal(const IrLvalue& lval) noexcept {
   return false;
 }
 
-bool IsParallelSafePureStmt(const SimDesign& design, const IrStmt& stmt, bool ff_nba_mode,
-                            uint32_t& cost) noexcept {
-  ++cost;
+bool IsParallelSafePureStmt(const SimDesign& design, const PureSubInfo& subs, const IrStmt& stmt,
+                            bool ff_nba_mode, uint32_t& cost) noexcept {
+  if (cost < std::numeric_limits<uint32_t>::max()) {
+    ++cost;
+  }
   return std::visit(
       [&](const auto& node) -> bool {
         using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, NopStmt>) {
+        if constexpr (std::is_same_v<T, NopStmt> || std::is_same_v<T, BreakIrStmt> ||
+                      std::is_same_v<T, ContinueIrStmt>) {
           return true;
         } else if constexpr (std::is_same_v<T, BlockIrStmt>) {
           for (const IrStmtPtr& s : node.stmts) {
-            if (s != nullptr && !IsParallelSafePureStmt(design, *s, ff_nba_mode, cost)) {
+            if (s != nullptr && !IsParallelSafePureStmt(design, subs, *s, ff_nba_mode, cost)) {
               return false;
             }
           }
@@ -251,57 +279,65 @@ bool IsParallelSafePureStmt(const SimDesign& design, const IrStmt& stmt, bool ff
               return false;
             }
           }
-          return IsParallelSafeExpr(design, *node.rhs, true, cost) &&
-                 IsParallelSafeLvalue(design, node.lhs, true, cost);
+          return IsParallelSafeExpr(design, subs, *node.rhs, true, cost) &&
+                 IsParallelSafeLvalue(design, subs, node.lhs, true, cost);
         } else if constexpr (std::is_same_v<T, IfIrStmt>) {
-          if (node.cond == nullptr || !IsParallelSafeExpr(design, *node.cond, true, cost)) {
+          if (node.cond == nullptr || !IsParallelSafeExpr(design, subs, *node.cond, true, cost)) {
             return false;
           }
           if (node.then_branch != nullptr &&
-              !IsParallelSafePureStmt(design, *node.then_branch, ff_nba_mode, cost)) {
+              !IsParallelSafePureStmt(design, subs, *node.then_branch, ff_nba_mode, cost)) {
             return false;
           }
           if (node.else_branch != nullptr &&
-              !IsParallelSafePureStmt(design, *node.else_branch, ff_nba_mode, cost)) {
+              !IsParallelSafePureStmt(design, subs, *node.else_branch, ff_nba_mode, cost)) {
             return false;
           }
           return true;
         } else if constexpr (std::is_same_v<T, CaseIrStmt>) {
-          if (node.selector == nullptr || !IsParallelSafeExpr(design, *node.selector, true, cost)) {
+          if (node.selector == nullptr ||
+              !IsParallelSafeExpr(design, subs, *node.selector, true, cost)) {
             return false;
           }
           for (const CaseIrItem& item : node.items) {
             for (const IrExprPtr& pat : item.patterns) {
-              if (pat != nullptr && !IsParallelSafeExpr(design, *pat, true, cost)) {
+              if (pat != nullptr && !IsParallelSafeExpr(design, subs, *pat, true, cost)) {
                 return false;
               }
             }
             if (item.body != nullptr &&
-                !IsParallelSafePureStmt(design, *item.body, ff_nba_mode, cost)) {
+                !IsParallelSafePureStmt(design, subs, *item.body, ff_nba_mode, cost)) {
               return false;
             }
           }
           return true;
         } else if constexpr (std::is_same_v<T, ForIrStmt>) {
           for (const IrStmtPtr& init : node.init) {
-            if (init != nullptr && !IsParallelSafePureStmt(design, *init, ff_nba_mode, cost)) {
+            if (init != nullptr &&
+                !IsParallelSafePureStmt(design, subs, *init, ff_nba_mode, cost)) {
               return false;
             }
           }
-          if (node.cond != nullptr && !IsParallelSafeExpr(design, *node.cond, true, cost)) {
+          if (node.cond != nullptr && !IsParallelSafeExpr(design, subs, *node.cond, true, cost)) {
             return false;
           }
           for (const IrStmtPtr& step : node.step) {
-            if (step != nullptr && !IsParallelSafePureStmt(design, *step, ff_nba_mode, cost)) {
+            if (step != nullptr &&
+                !IsParallelSafePureStmt(design, subs, *step, ff_nba_mode, cost)) {
               return false;
             }
           }
           uint32_t body_cost = 0;
           if (node.body != nullptr &&
-              !IsParallelSafePureStmt(design, *node.body, ff_nba_mode, body_cost)) {
+              !IsParallelSafePureStmt(design, subs, *node.body, ff_nba_mode, body_cost)) {
             return false;
           }
-          cost += body_cost * 4u;
+          const uint32_t scaled = (body_cost > std::numeric_limits<uint32_t>::max() / 4u)
+                                      ? std::numeric_limits<uint32_t>::max()
+                                      : (body_cost * 4u);
+          cost = (cost > std::numeric_limits<uint32_t>::max() - scaled)
+                     ? std::numeric_limits<uint32_t>::max()
+                     : (cost + scaled);
           return true;
         } else {
           return false;
@@ -310,125 +346,116 @@ bool IsParallelSafePureStmt(const SimDesign& design, const IrStmt& stmt, bool ff
       stmt.node);
 }
 
-void CollectExprReadSignals(const IrExpr& expr, std::unordered_set<uint32_t>& sigs,
+bool CollectExprReadSignals(const IrExpr& expr, std::unordered_set<uint32_t>& sigs,
                             std::unordered_set<uint32_t>& arrs);
 
-void CollectSliceReadSignals(const BitSliceTarget& slice, std::unordered_set<uint32_t>& sigs,
+bool CollectSliceReadSignals(const BitSliceTarget& slice, std::unordered_set<uint32_t>& sigs,
                              std::unordered_set<uint32_t>& arrs) {
   for (const BitSliceTarget* cur = &slice; cur != nullptr; cur = cur->parent.get()) {
-    if (cur->lsb_expr != nullptr) {
-      CollectExprReadSignals(*cur->lsb_expr, sigs, arrs);
+    if (cur->lsb_expr != nullptr && !CollectExprReadSignals(*cur->lsb_expr, sigs, arrs)) {
+      return false;
     }
   }
+  return true;
 }
 
-void CollectLvalReadSignals(const IrLvalue& lval, std::unordered_set<uint32_t>& sigs,
+bool CollectLvalReadSignals(const IrLvalue& lval, std::unordered_set<uint32_t>& sigs,
                             std::unordered_set<uint32_t>& arrs) {
-  std::visit(
-      [&](const auto& target) {
+  return std::visit(
+      [&](const auto& target) -> bool {
         using T = std::decay_t<decltype(target)>;
         if constexpr (std::is_same_v<T, SignalLval> || std::is_same_v<T, LocalLval>) {
-          if (target.slice.has_value()) {
-            CollectSliceReadSignals(*target.slice, sigs, arrs);
-          }
+          return !target.slice.has_value() || CollectSliceReadSignals(*target.slice, sigs, arrs);
         } else if constexpr (std::is_same_v<T, ArrayLval>) {
           for (const IrExprPtr& idx : target.indices) {
-            if (idx != nullptr) {
-              CollectExprReadSignals(*idx, sigs, arrs);
+            if (idx != nullptr && !CollectExprReadSignals(*idx, sigs, arrs)) {
+              return false;
             }
           }
-          if (target.slice.has_value()) {
-            CollectSliceReadSignals(*target.slice, sigs, arrs);
-          }
+          return !target.slice.has_value() || CollectSliceReadSignals(*target.slice, sigs, arrs);
         } else if constexpr (std::is_same_v<T, ConcatLval>) {
           for (const IrLvalue& part : target.parts) {
-            CollectLvalReadSignals(part, sigs, arrs);
+            if (!CollectLvalReadSignals(part, sigs, arrs)) {
+              return false;
+            }
           }
+          return true;
+        } else {
+          return false;
         }
       },
       lval.target);
 }
 
-void CollectExprReadSignals(const IrExpr& expr, std::unordered_set<uint32_t>& sigs,
+bool CollectExprReadSignals(const IrExpr& expr, std::unordered_set<uint32_t>& sigs,
                             std::unordered_set<uint32_t>& arrs) {
-  std::visit(
-      [&](const auto& node) {
+  return std::visit(
+      [&](const auto& node) -> bool {
         using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, SignalReadExpr>) {
+        if constexpr (std::is_same_v<T, ConstExpr> || std::is_same_v<T, LocalReadExpr>) {
+          return true;
+        } else if constexpr (std::is_same_v<T, SignalReadExpr>) {
           sigs.insert(node.signal.raw);
+          return true;
         } else if constexpr (std::is_same_v<T, ArrayReadExpr>) {
           arrs.insert(node.array.raw);
           for (const IrExprPtr& idx : node.indices) {
-            if (idx != nullptr) {
-              CollectExprReadSignals(*idx, sigs, arrs);
+            if (idx != nullptr && !CollectExprReadSignals(*idx, sigs, arrs)) {
+              return false;
             }
           }
+          return true;
         } else if constexpr (std::is_same_v<T, AssignmentIrExpr>) {
-          if (node.lhs != nullptr) {
-            CollectLvalReadSignals(*node.lhs, sigs, arrs);
-          }
-          if (node.rhs != nullptr) {
-            CollectExprReadSignals(*node.rhs, sigs, arrs);
-          }
+          return (node.lhs == nullptr || CollectLvalReadSignals(*node.lhs, sigs, arrs)) &&
+                 (node.rhs == nullptr || CollectExprReadSignals(*node.rhs, sigs, arrs));
         } else if constexpr (std::is_same_v<T, UnaryIrExpr>) {
-          if (node.operand != nullptr) {
-            CollectExprReadSignals(*node.operand, sigs, arrs);
-          }
+          return node.operand == nullptr || CollectExprReadSignals(*node.operand, sigs, arrs);
         } else if constexpr (std::is_same_v<T, BinaryIrExpr>) {
-          if (node.lhs != nullptr) {
-            CollectExprReadSignals(*node.lhs, sigs, arrs);
-          }
-          if (node.rhs != nullptr) {
-            CollectExprReadSignals(*node.rhs, sigs, arrs);
-          }
+          return (node.lhs == nullptr || CollectExprReadSignals(*node.lhs, sigs, arrs)) &&
+                 (node.rhs == nullptr || CollectExprReadSignals(*node.rhs, sigs, arrs));
         } else if constexpr (std::is_same_v<T, TernaryIrExpr>) {
-          if (node.cond != nullptr) {
-            CollectExprReadSignals(*node.cond, sigs, arrs);
-          }
-          if (node.then_expr != nullptr) {
-            CollectExprReadSignals(*node.then_expr, sigs, arrs);
-          }
-          if (node.else_expr != nullptr) {
-            CollectExprReadSignals(*node.else_expr, sigs, arrs);
-          }
+          return (node.cond == nullptr || CollectExprReadSignals(*node.cond, sigs, arrs)) &&
+                 (node.then_expr == nullptr ||
+                  CollectExprReadSignals(*node.then_expr, sigs, arrs)) &&
+                 (node.else_expr == nullptr || CollectExprReadSignals(*node.else_expr, sigs, arrs));
         } else if constexpr (std::is_same_v<T, ConcatIrExpr>) {
           for (const IrExprPtr& el : node.parts) {
-            if (el != nullptr) {
-              CollectExprReadSignals(*el, sigs, arrs);
+            if (el != nullptr && !CollectExprReadSignals(*el, sigs, arrs)) {
+              return false;
             }
           }
+          return true;
         } else if constexpr (std::is_same_v<T, ReplicateIrExpr>) {
-          if (node.dyn_count != nullptr) {
-            CollectExprReadSignals(*node.dyn_count, sigs, arrs);
+          if (node.dyn_count != nullptr && !CollectExprReadSignals(*node.dyn_count, sigs, arrs)) {
+            return false;
           }
           for (const IrExprPtr& el : node.parts) {
-            if (el != nullptr) {
-              CollectExprReadSignals(*el, sigs, arrs);
+            if (el != nullptr && !CollectExprReadSignals(*el, sigs, arrs)) {
+              return false;
             }
           }
+          return true;
         } else if constexpr (std::is_same_v<T, SliceIrExpr>) {
-          if (node.base != nullptr) {
-            CollectExprReadSignals(*node.base, sigs, arrs);
-          }
-          if (node.lsb_expr != nullptr) {
-            CollectExprReadSignals(*node.lsb_expr, sigs, arrs);
-          }
+          return (node.base == nullptr || CollectExprReadSignals(*node.base, sigs, arrs)) &&
+                 (node.lsb_expr == nullptr || CollectExprReadSignals(*node.lsb_expr, sigs, arrs));
         } else if constexpr (std::is_same_v<T, CastIrExpr>) {
-          if (node.operand != nullptr) {
-            CollectExprReadSignals(*node.operand, sigs, arrs);
-          }
+          return node.operand == nullptr || CollectExprReadSignals(*node.operand, sigs, arrs);
         } else if constexpr (std::is_same_v<T, InsideIrExpr>) {
-          if (node.value != nullptr) {
-            CollectExprReadSignals(*node.value, sigs, arrs);
+          if (node.value != nullptr && !CollectExprReadSignals(*node.value, sigs, arrs)) {
+            return false;
           }
           for (const InsideIrRange& r : node.ranges) {
-            if (r.low != nullptr) {
-              CollectExprReadSignals(*r.low, sigs, arrs);
+            if (r.low != nullptr && !CollectExprReadSignals(*r.low, sigs, arrs)) {
+              return false;
             }
-            if (r.high != nullptr) {
-              CollectExprReadSignals(*r.high, sigs, arrs);
+            if (r.high != nullptr && !CollectExprReadSignals(*r.high, sigs, arrs)) {
+              return false;
             }
           }
+          return true;
+        } else {
+          // Reject `FuncCallIrExpr` and other opaque nodes so block-splitting never violates RAW.
+          return false;
         }
       },
       expr.node);
@@ -443,21 +470,17 @@ bool CollectLvalTargets(const IrLvalue& lval, std::unordered_set<uint32_t>& writ
         using T = std::decay_t<decltype(target)>;
         if constexpr (std::is_same_v<T, SignalLval>) {
           write_sigs.insert(target.signal.raw);
-          if (target.slice.has_value()) {
-            CollectSliceReadSignals(*target.slice, read_sigs, read_arrs);
-          }
-          return true;
+          return !target.slice.has_value() ||
+                 CollectSliceReadSignals(*target.slice, read_sigs, read_arrs);
         } else if constexpr (std::is_same_v<T, ArrayLval>) {
           write_arrs.insert(target.array.raw);
           for (const IrExprPtr& idx : target.indices) {
-            if (idx != nullptr) {
-              CollectExprReadSignals(*idx, read_sigs, read_arrs);
+            if (idx != nullptr && !CollectExprReadSignals(*idx, read_sigs, read_arrs)) {
+              return false;
             }
           }
-          if (target.slice.has_value()) {
-            CollectSliceReadSignals(*target.slice, read_sigs, read_arrs);
-          }
-          return true;
+          return !target.slice.has_value() ||
+                 CollectSliceReadSignals(*target.slice, read_sigs, read_arrs);
         } else if constexpr (std::is_same_v<T, ConcatLval>) {
           for (const IrLvalue& part : target.parts) {
             if (!CollectLvalTargets(part, write_sigs, write_arrs, read_sigs, read_arrs)) {
@@ -510,7 +533,9 @@ bool IsSplittableIndependentCombStmt(const IrStmt* body, bool has_locals, uint32
         return false;
       }
     }
-    CollectExprReadSignals(*asgn->rhs, read_sigs, read_arrs);
+    if (!CollectExprReadSignals(*asgn->rhs, read_sigs, read_arrs)) {
+      return false;
+    }
   }
   for (uint32_t ws : write_sigs) {
     if (read_sigs.contains(ws)) {
@@ -537,9 +562,9 @@ bool AllLevelEvents(const std::vector<Sensitivity>& events) noexcept {
   return true;
 }
 
-bool IsParallelSafeContAssign(const SimDesign& design, const SimProcess& proc,
-                              uint32_t& cost) noexcept {
-  if (proc.cont_rhs != nullptr && !IsParallelSafeExpr(design, *proc.cont_rhs, false, cost)) {
+bool IsParallelSafeContAssign(const SimDesign& design, const PureSubInfo& subs,
+                              const SimProcess& proc, uint32_t& cost) noexcept {
+  if (proc.cont_rhs != nullptr && !IsParallelSafeExpr(design, subs, *proc.cont_rhs, false, cost)) {
     return false;
   }
   if (proc.body != nullptr) {
@@ -547,29 +572,32 @@ bool IsParallelSafeContAssign(const SimDesign& design, const SimProcess& proc,
     if (assign == nullptr) {
       return false;
     }
-    if (assign->rhs != nullptr && !IsParallelSafeExpr(design, *assign->rhs, false, cost)) {
+    if (assign->rhs != nullptr && !IsParallelSafeExpr(design, subs, *assign->rhs, false, cost)) {
       return false;
     }
-    if (!IsParallelSafeLvalue(design, assign->lhs, false, cost)) {
+    if (!IsParallelSafeLvalue(design, subs, assign->lhs, false, cost)) {
       return false;
     }
   }
   return true;
 }
 
-bool IsParallelSafeGate(const SimDesign& design, const SimProcess& proc, uint32_t& cost) noexcept {
+bool IsParallelSafeGate(const SimDesign& design, const PureSubInfo& subs, const SimProcess& proc,
+                        uint32_t& cost) noexcept {
   if (!proc.gate_spec.has_value()) {
     return true;
   }
   const GateEvalSpec& spec = *proc.gate_spec;
-  if (spec.data_expr != nullptr && !IsParallelSafeExpr(design, *spec.data_expr, false, cost)) {
+  if (spec.data_expr != nullptr &&
+      !IsParallelSafeExpr(design, subs, *spec.data_expr, false, cost)) {
     return false;
   }
-  if (spec.ctrl_expr != nullptr && !IsParallelSafeExpr(design, *spec.ctrl_expr, false, cost)) {
+  if (spec.ctrl_expr != nullptr &&
+      !IsParallelSafeExpr(design, subs, *spec.ctrl_expr, false, cost)) {
     return false;
   }
   for (const IrExprPtr& ex : spec.extra_inputs) {
-    if (ex != nullptr && !IsParallelSafeExpr(design, *ex, false, cost)) {
+    if (ex != nullptr && !IsParallelSafeExpr(design, subs, *ex, false, cost)) {
       return false;
     }
   }
@@ -595,6 +623,10 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
   plan.design_has_procedural_force = false;
   plan.process_cost.resize(n, 1u);
 
+  std::vector<uint32_t> sub_costs;
+  detail::BuildPureSubprogramMask(design, plan.pure_subprogram_eligible, sub_costs);
+  const PureSubInfo subs{.eligible = plan.pure_subprogram_eligible, .costs = sub_costs};
+
   for (const SimProcess& p : design.processes) {
     detail::ScanStmtForceTargets(p.body.get(), plan.signal_is_forced_target,
                                  plan.design_has_procedural_force);
@@ -610,12 +642,12 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
     const SimProcess& proc = design.processes[i];
     uint32_t cost = 1u;
     if (proc.kind == SimProcessKind::kGatePrimitive) {
-      plan.parallel_eligible[i] = IsParallelSafeGate(design, proc, cost);
+      plan.parallel_eligible[i] = IsParallelSafeGate(design, subs, proc, cost);
     } else if (proc.kind == SimProcessKind::kContinuousAssign) {
-      plan.parallel_eligible[i] = IsParallelSafeContAssign(design, proc, cost);
+      plan.parallel_eligible[i] = IsParallelSafeContAssign(design, subs, proc, cost);
     } else if (proc.kind == SimProcessKind::kAlwaysComb && !proc.is_reactive &&
                proc.body != nullptr && AllLocalsNumeric(proc)) {
-      if (IsParallelSafePureStmt(design, *proc.body, false, cost)) {
+      if (IsParallelSafePureStmt(design, subs, *proc.body, false, cost)) {
         plan.parallel_comb_eligible[i] = true;
         plan.parallel_block_split[i] =
             IsSplittableIndependentCombStmt(proc.body.get(), !proc.locals.empty(), cost);
@@ -635,13 +667,13 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
           !ew->sequence_monitor.has_value() && !has_iff(ew->events) && ew->body != nullptr) {
         if (proc.kind == SimProcessKind::kAlways && AllLevelEvents(ew->events)) {
           uint32_t comb_cost = 1u;
-          if (IsParallelSafePureStmt(design, *ew->body, false, comb_cost)) {
+          if (IsParallelSafePureStmt(design, subs, *ew->body, false, comb_cost)) {
             plan.parallel_level_comb[i] = true;
             plan.parallel_block_split[i] =
                 IsSplittableIndependentCombStmt(ew->body.get(), !proc.locals.empty(), comb_cost);
             cost = comb_cost;
           }
-        } else if (IsParallelSafePureStmt(design, *ew->body, true, cost)) {
+        } else if (IsParallelSafePureStmt(design, subs, *ew->body, true, cost)) {
           plan.parallel_ff_eligible[i] = true;
         }
       }

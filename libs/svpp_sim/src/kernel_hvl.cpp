@@ -467,18 +467,14 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
         if (!sc_id.IsValid() || sc_id.Index() >= design.scopes.size()) {
           return std::nullopt;
         }
-        const ir::SimScope& sc = design.scopes[sc_id.Index()];
-        if (ResolveScopeChildHandle(design, sc, of->field_name).has_value()) {
+        if (LookupScopeChild(sc_id, of->field_name).IsValid()) {
           return ir::HvlKind::kVirtualInterface;
         }
         if (check_sigs) {
-          for (SignalId sid : sc.signals) {
-            if (sid.IsValid() && sid.Index() < design.signals.size() &&
-                design.signals[sid.Index()].name == of->field_name) {
-              const ir::HvlKind hk = design.signals[sid.Index()].hvl_kind;
-              if (!non_none_only || hk != ir::HvlKind::kNone) {
-                return hk;
-              }
+          if (const SignalId sid = LookupScopeSignal(sc_id, of->field_name); sid.IsValid()) {
+            const ir::HvlKind hk = design.signals[sid.Index()].hvl_kind;
+            if (!non_none_only || hk != ir::HvlKind::kNone) {
+              return hk;
             }
           }
         }

@@ -57,7 +57,7 @@ bool Kernel::Impl::MarshalDpiOpenArrayIn(const ir::SimDesign& design, const Stat
         oa.elements.push_back(arr.elem_four_state ? Logic4::AllX(arr.elem_width, arr.elem_signed)
                                                   : Logic4::Zero(arr.elem_width, arr.elem_signed));
       } else {
-        oa.elements.push_back(state.ReadArrayElem(aread->array, idx)
+        oa.elements.push_back(ReadArrayElemWithOverlay(state, aread->array, idx)
                                   .value_or(arr.elem_four_state
                                                 ? Logic4::AllX(arr.elem_width, arr.elem_signed)
                                                 : Logic4::Zero(arr.elem_width, arr.elem_signed)));
@@ -153,7 +153,7 @@ void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuff
   if (const auto* slv = std::get_if<ir::SignalLval>(&lv.target);
       slv != nullptr && slv->signal.IsValid() && slv->signal.Index() < design.signals.size() &&
       design.signals[slv->signal.Index()].hvl_kind == ir::HvlKind::kDynArray) {
-    if (const auto cur = mut_state.ReadEffective(slv->signal); cur.has_value()) {
+    if (const auto cur = ReadEffectiveSignal(mut_state, slv->signal); cur.has_value()) {
       handle = static_cast<uint32_t>(cur->ToU64().value_or(0));
     }
   } else if (const auto* llv = std::get_if<ir::LocalLval>(&lv.target);

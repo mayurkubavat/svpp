@@ -525,12 +525,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                   : (node.base_descending
                          ? SubI64Wrap(adj_idx, static_cast<int64_t>(node.base_lsb))
                          : SubI64Wrap(static_cast<int64_t>(node.base_lsb), adj_idx));
-          if (node.width == 1u && !node.tag_check && xprop_overlay_ == nullptr &&
-              sva_read_overlay_ == nullptr) {
+          if (node.width == 1u && !node.tag_check && xprop_overlay_ == nullptr) {
             if (const auto* sr = std::get_if<ir::SignalReadExpr>(&node.base->node);
                 sr != nullptr &&
                 design.signals[sr->signal.Index()].hvl_kind != ir::HvlKind::kString) {
-              const Bit4 bit = state.ReadEffectiveBit(sr->signal, phys_lsb);
+              const Bit4 bit = ReadEffectiveBitWithOverlay(state, sr->signal, phys_lsb);
               const uint32_t v = (bit == Bit4::kOne || bit == Bit4::kZ) ? 1u : 0u;
               const uint32_t x = (bit == Bit4::kX || bit == Bit4::kZ) ? 1u : 0u;
               return EvalVal{

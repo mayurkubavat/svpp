@@ -127,18 +127,13 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
     }
     const ScopeContext& ctx = scopes_[sidx];
     if (const auto* id = std::get_if<lang::IdentExpr>(&e->node); id != nullptr) {
-      if (const auto sit = ctx.signals.find(id->name); sit != ctx.signals.end()) {
-        return sit->second;
-      }
-      return SignalId::Invalid();
+      return ctx.FindDirectSignal(id->name).value_or(SignalId::Invalid());
     }
     if (const auto* mem = std::get_if<lang::MemberExpr>(&e->node); mem != nullptr) {
       if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node); bid != nullptr) {
         if (const auto cit = ctx.child_scopes.find(bid->name); cit != ctx.child_scopes.end()) {
           const ScopeContext& cctx = scopes_[cit->second];
-          if (const auto sit = cctx.signals.find(mem->member); sit != cctx.signals.end()) {
-            return sit->second;
-          }
+          return cctx.FindDirectSignal(mem->member).value_or(SignalId::Invalid());
         }
       }
     }
@@ -177,8 +172,8 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
         SignalId target_sid = SignalId::Invalid();
         if (csig.target_expr != nullptr) {
           target_sid = resolve_sig_in_scope(sidx, csig.target_expr.get());
-        } else if (const auto sit = ctx.signals.find(csig.name); sit != ctx.signals.end()) {
-          target_sid = sit->second;
+        } else if (const auto sid = ctx.FindDirectSignal(csig.name); sid.has_value()) {
+          target_sid = *sid;
         }
         if (!target_sid.IsValid()) {
           continue;
@@ -461,9 +456,9 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerClockingOrArrayExpr(
                                               ait->second.elem_scope_indices.size());
               off.has_value()) {
             const ScopeContext& ectx = scopes_[ait->second.elem_scope_indices[*off]];
-            if (const auto sit = ectx.signals.find(mem->member); sit != ectx.signals.end()) {
+            if (const auto sid = ectx.FindDirectSignal(mem->member); sid.has_value()) {
               return std::make_unique<ir::IrExpr>(
-                  ir::IrExpr{.node = ir::SignalReadExpr{.signal = sit->second}, .loc = expr.loc});
+                  ir::IrExpr{.node = ir::SignalReadExpr{.signal = *sid}, .loc = expr.loc});
             }
           }
         }
