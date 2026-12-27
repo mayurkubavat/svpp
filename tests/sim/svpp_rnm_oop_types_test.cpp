@@ -17,8 +17,9 @@ namespace {
 using svpp::Result;
 using svpp::sim::RunResult;
 
-Result<RunResult> CompileAndRun(const std::string& src) {
-  auto design = svpp::frontend::CompileString("rnm_oop_types_test.sv", src);
+Result<RunResult> CompileAndRun(const std::string& src,
+                                const svpp::frontend::CompileOptions& opts = {}) {
+  auto design = svpp::frontend::CompileString("rnm_oop_types_test.sv", src, opts);
   if (!design.has_value()) {
     return std::unexpected(design.error());
   }
@@ -983,6 +984,168 @@ module top;
 endmodule
 )sv")
                    .has_value());
+}
+
+// =============================================================================
+// 5. Generate-Scoped Subprograms, Mixin Templates, Static Local Inits,
+//    Typedef Scope Fallbacks, and Inherited Embedded Covergroups
+// =============================================================================
+
+TEST(SvppRnmOopTypesTest, GenerateScopedModuleSubprogram) {
+  const auto res = CompileAndRun(R"sv(
+module top;
+  int out_mod;
+  int out_g[2];
+  function automatic int read_local(int delta);
+    return 100 + delta;
+  endfunction
+  generate
+    for (genvar g = 0; g < 2; g = g + 1) begin : gen_blk
+      localparam int BIAS = 10 + g * 10;
+      logic [7:0] local_wire;
+      function automatic int read_local(int delta);
+        return int'(local_wire) + g + BIAS + delta;
+      endfunction
+      initial begin
+        local_wire = 8'd20 + g;
+        #1;
+        out_g[g] = read_local(5);
+      end
+    end
+  endgenerate
+  initial begin
+    out_mod = read_local(5);
+    #2;
+    $display("GEN_SUB mod=%0d g0=%0d g1=%0d", out_mod, out_g[0], out_g[1]);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "GEN_SUB mod=105 g0=35 g1=47\n");
+}
+
+TEST(SvppRnmOopTypesTest, MixinTypeParamTemplateSpecialization) {
+  const auto res = CompileAndRun(R"sv(
+class RealBase;
+  int base_val;
+  function new(int v);
+    base_val = v;
+  endfunction
+  virtual function int calc();
+    return base_val * 2;
+  endfunction
+endclass
+
+class Mixin #(type BASE = int) extends BASE;
+  int bonus;
+  function new(int v, int b);
+    super.new(v);
+    bonus = b;
+  endfunction
+  virtual function int calc();
+    return super.calc() + bonus + base_val;
+  endfunction
+endclass
+
+class DefaultMixin #(type BASE = RealBase) extends BASE;
+  int extra;
+  function new(int v, int e);
+    super.new(v);
+    extra = e;
+  endfunction
+  virtual function int calc();
+    return super.calc() + extra;
+  endfunction
+endclass
+
+class ConcreteDefault #(int W = 8);
+  bit [W-1:0] data;
+  function new(bit [W-1:0] d);
+    data = d;
+  endfunction
+  function int get();
+    return int'(data);
+  endfunction
+endclass
+
+module top;
+  initial begin
+    Mixin#(RealBase) m;
+    DefaultMixin dm;
+    ConcreteDefault cd;
+    m = new(10, 7);
+    dm = new(10, 3);
+    cd = new(8'd42);
+    $display("MIXIN=%0d DEFMIX=%0d DEFAULT_CLS=%0d", m.calc(), dm.calc(), cd.get());
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "MIXIN=37 DEFMIX=23 DEFAULT_CLS=42\n");
+}
+
+TEST(SvppRnmOopTypesTest, StaticLocalInitReferencesPriorStaticLocal) {
+  const auto res = CompileAndRun(R"sv(
+module top;
+  function automatic int compute_seed();
+    int q[$];
+    q.push_back(17);
+    return q[0];
+  endfunction
+
+  function automatic int get_vals(int add);
+    static int a = compute_seed();
+    static int b = a + 5;
+    return b + add;
+  endfunction
+
+  task automatic check_task(output int out_v);
+    static int x = compute_seed() + 3;
+    static int y = x * 2;
+    out_v = y;
+  endtask
+
+  initial begin
+    int tv;
+    check_task(tv);
+    $display("STATIC_LOCAL fn=%0d task=%0d", get_vals(8), tv);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "STATIC_LOCAL fn=30 task=40\n");
+}
+
+TEST(SvppRnmOopTypesTest, NonParamClassSpecAndBlockTypedefFallback) {
+  const auto res = CompileAndRun(R"sv(
+class PlainCls;
+  static int tag = 99;
+  static function int get_tag();
+    return tag;
+  endfunction
+endclass
+
+class ParamHolder #(int W = 8);
+  static int val = W;
+  static function int get_val();
+    return val;
+  endfunction
+endclass
+
+module top;
+  initial begin
+    typedef PlainCls plain_t;
+    typedef ParamHolder#(16) holder16_t;
+    $display("TD_SCOPE plain=%0d h16=%0d", plain_t::get_tag(), holder16_t::get_val());
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "TD_SCOPE plain=99 h16=16\n");
 }
 
 }  // namespace

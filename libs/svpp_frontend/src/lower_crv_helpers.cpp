@@ -10,14 +10,10 @@
 #include <string_view>
 #include <vector>
 
+#include "lower_crv_util.hpp"
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
-
-struct ResolvedCrvFieldChain {
-  std::string dotted_name;
-  const ir::ClassFieldMeta* leaf = nullptr;
-};
 
 const lang::Expr*& ActiveRandReceiverSlot() noexcept;
 ir::CBinaryOp MapConstraintBinaryOp(lang::BinaryOp op) noexcept;
@@ -43,6 +39,82 @@ ir::ConstraintExprPtr MkNode(ir::ConstraintExprVariant v, SourceLoc loc) {
 }
 
 }  // namespace
+
+bool ExprUsesIterVar(
+    const lang::Expr& expr,
+    const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars) noexcept {
+  if (iter_vars.empty()) {
+    return false;
+  }
+  auto check = [&](auto&& self, const lang::Expr* p) noexcept -> bool {
+    if (p == nullptr) {
+      return false;
+    }
+    return std::visit(
+        [&](const auto& n) noexcept -> bool {
+          using T = std::decay_t<decltype(n)>;
+          if constexpr (std::is_same_v<T, lang::IdentExpr>) {
+            return n.package_scope.empty() && n.scope_chain.empty() && iter_vars.contains(n.name);
+          } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
+            return self(self, n.base.get());
+          } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
+            return self(self, n.base.get()) || self(self, n.index.get());
+          } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
+            return self(self, n.base.get()) || self(self, n.lhs.get()) || self(self, n.rhs.get());
+          } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
+            return self(self, n.operand.get());
+          } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
+            return self(self, n.lhs.get()) || self(self, n.rhs.get());
+          } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
+            return self(self, n.cond.get()) || self(self, n.then_expr.get()) ||
+                   self(self, n.else_expr.get());
+          } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
+            return self(self, n.callee.get()) ||
+                   std::ranges::any_of(n.args,
+                                       [&](const auto& a) { return self(self, a.get()); }) ||
+                   (n.has_array_with && self(self, n.array_with_expr.get()));
+          } else if constexpr (std::is_same_v<T, lang::CastExpr>) {
+            return self(self, n.operand.get()) || self(self, n.width_expr.get());
+          } else if constexpr (std::is_same_v<T, lang::ConcatExpr>) {
+            return std::ranges::any_of(n.elements,
+                                       [&](const auto& el) { return self(self, el.get()); });
+          } else if constexpr (std::is_same_v<T, lang::ReplicateExpr>) {
+            return self(self, n.count.get()) ||
+                   std::ranges::any_of(n.elements,
+                                       [&](const auto& el) { return self(self, el.get()); });
+          } else if constexpr (std::is_same_v<T, lang::InsideExpr>) {
+            return self(self, n.value.get()) ||
+                   std::ranges::any_of(n.ranges, [&](const lang::InsideRange& r) {
+                     return self(self, r.low.get()) || self(self, r.high.get());
+                   });
+          } else if constexpr (std::is_same_v<T, lang::AssignPatternExpr>) {
+            return self(self, n.size_expr.get()) ||
+                   std::ranges::any_of(n.items, [&](const lang::PatternItem& it) {
+                     return self(self, it.key_expr.get()) || self(self, it.value.get());
+                   });
+          } else if constexpr (std::is_same_v<T, lang::StreamExpr>) {
+            return self(self, n.slice_expr.get()) ||
+                   std::ranges::any_of(n.elements,
+                                       [&](const auto& el) { return self(self, el.get()); });
+          } else if constexpr (std::is_same_v<T, lang::TaggedExpr>) {
+            return self(self, n.value.get());
+          } else if constexpr (std::is_same_v<T, lang::MatchesExpr>) {
+            return self(self, n.expr.get()) || self(self, n.literal_pat.get());
+          } else if constexpr (std::is_same_v<T, lang::AssignExpr>) {
+            return self(self, n.lhs.get()) || self(self, n.rhs.get());
+          } else if constexpr (std::is_same_v<T, lang::TypeOpExpr>) {
+            return self(self, n.expr.get());
+          } else if constexpr (std::is_same_v<T, lang::NewExpr>) {
+            return self(self, n.array_size.get()) ||
+                   std::ranges::any_of(n.args, [&](const auto& a) { return self(self, a.get()); });
+          } else {
+            return false;
+          }
+        },
+        p->node);
+  };
+  return check(check, &expr);
+}
 
 uint32_t ComputeFlattenedFixedArraySize(const ir::ClassFieldMeta& fm) noexcept {
   uint32_t flat_fixed_sz = fm.fixed_array_size;

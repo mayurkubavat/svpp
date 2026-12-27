@@ -328,6 +328,25 @@ std::optional<uint32_t> Lowerer::ResolveSubprogram(const std::string& pkg_scope,
     }
   }
   if (sidx.has_value()) {
+    if (const lang::GenerateContext* gctx = ActiveGenCtxForScope(*sidx);
+        gctx != nullptr && !gctx->prefix.empty()) {
+      std::string_view pfx = gctx->prefix;
+      while (!pfx.empty()) {
+        std::string key;
+        key.reserve(pfx.size() + 1u + name.size());
+        key.append(pfx).push_back('.');
+        key.append(name);
+        if (const auto sit = scopes_[*sidx].subprograms.find(key);
+            sit != scopes_[*sidx].subprograms.end()) {
+          return sit->second;
+        }
+        const size_t dot = pfx.rfind('.');
+        if (dot == std::string_view::npos) {
+          break;
+        }
+        pfx = pfx.substr(0u, dot);
+      }
+    }
     if (const auto sit = scopes_[*sidx].subprograms.find(name);
         sit != scopes_[*sidx].subprograms.end()) {
       return sit->second;

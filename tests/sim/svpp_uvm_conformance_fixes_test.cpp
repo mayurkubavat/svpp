@@ -2189,4 +2189,170 @@ endmodule
       << FormatErrors(neg_comp);
 }
 
+TEST(SvppUvmConformanceFixesTest, StreamingOperatorTypedefsAndDynamicHvlTargets) {
+  constexpr const char* kSrc = R"sv(
+typedef logic [3:0] unit_nib_t;
+
+package stream_td_pkg;
+  typedef logic [7:0] pkg_byte_t;
+  byte unsigned pkg_q[$];
+  function automatic logic [15:0] rev_pkg_bytes(logic [15:0] v);
+    localparam int SL = 8;
+    logic [15:0] a = {<< pkg_byte_t{v}};
+    logic [15:0] b = {<< SL{v}};
+    return (a == b) ? a : 16'hFFFF;
+  endfunction
+  function automatic logic [15:0] pack_pkg_q();
+    pkg_q = '{8'h12, 8'h34};
+    return {>>{pkg_q}};
+  endfunction
+endpackage
+
+module top;
+  import stream_td_pkg::*;
+  byte unsigned shad[$];
+
+  function automatic logic [15:0] test_shadowed_local();
+    logic [15:0] shad;
+    shad = 16'hBEEF;
+    return {<< 8{shad}};
+  endfunction
+
+  function automatic logic [15:0] test_static_and_local();
+    static byte unsigned sq[$];
+    byte unsigned lq[$];
+    byte unsigned da[];
+    logic [15:0] r_sq, r_lq, r_da;
+    sq = '{8'hAB, 8'hCD};
+    lq = '{8'h11, 8'h22};
+    da = '{8'h55, 8'h66};
+    r_sq = {>>{sq}};
+    r_lq = {>>{lq}};
+    r_da = {>>{da}};
+    {>>{lq}} = 16'h7788;
+    {>>{sq}} = 16'h99AA;
+    return (r_sq == 16'hABCD && r_lq == 16'h1122 && r_da == 16'h5566 &&
+            lq.size() == 2 && lq[0] == 8'h77 && lq[1] == 8'h88 &&
+            sq.size() == 2 && sq[0] == 8'h99 && sq[1] == 8'hAA) ? 16'h0001 : 16'h0000;
+  endfunction
+
+  initial begin
+    automatic logic [15:0] p_rev = rev_pkg_bytes(16'hA1B2);
+    automatic logic [15:0] q_rev = {<< stream_td_pkg::pkg_byte_t{16'hA1B2}};
+    automatic logic [15:0] u_rev = {<< unit_nib_t{16'h1234}};
+    automatic logic [15:0] pq_val = pack_pkg_q();
+    automatic logic [15:0] sh_val = test_shadowed_local();
+    automatic string s;
+    automatic string s_rev;
+    automatic byte unsigned bs[$];
+    automatic byte unsigned bs2[$];
+    automatic logic [39:0] w_pad;
+    {>>{s}} = 32'h4142_4344;
+    s_rev = {<< byte{s}};
+    {>>{bs}} = s;
+    bs2 = {>>{s}};
+    w_pad = {>>{s}};
+    $display("CHK:stream=%04h:%04h:%04h:%04h:%04h:%0d:%s:%s:%0d:%02h:%02h:%0d:%02h:%02h:%010h",
+             p_rev, q_rev, u_rev, pq_val, sh_val, test_static_and_local(),
+             s, s_rev, bs.size(), bs[0], bs[3], bs2.size(), bs2[0], bs2[3], w_pad);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("stream_typedef_hvl.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find(
+                "CHK:stream=b2a1:b2a1:4321:1234:efbe:1:ABCD:DCBA:4:41:44:4:41:44:4142434400"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, StringKeyedAssocArrayLiterals) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  typedef int smap_t[string];
+  localparam string K_MODE = "mode";
+
+  class Holder;
+    int cfg[string];
+    int nested[int][string];
+    function void init();
+      cfg = '{"access": 10, K_MODE: 20, default: 99};
+      nested[0] = '{"x": 7, "y": 8, default: 3};
+    endfunction
+  endclass
+
+  int mod_map[string];
+  smap_t mod_nested[int];
+
+  initial begin
+    automatic int loc_map[string] = '{"access": 1, "mode": 2, default: 9};
+    automatic string str_map[string] = '{"a": "alpha", default: "none"};
+    automatic Holder h = new();
+    mod_map = '{"rw": 4, "ro": 5, default: 6};
+    mod_nested[1] = '{"k": 77, default: 11};
+    h.init();
+    $display("CHK:saa=%0d:%0d:%0d:%0d:%0d:%0d:%s:%s:%0d:%0d:%0d:%0d:%0d:%0d:%0d:%0d",
+             loc_map["access"], loc_map["mode"], loc_map["missing"],
+             loc_map.num(), loc_map.exists("access"), loc_map.exists("missing"),
+             str_map["a"], str_map["z"],
+             mod_map["rw"], mod_map["other"],
+             mod_nested[1]["k"], mod_nested[1]["other"],
+             h.cfg["access"], h.cfg["mode"], h.cfg["other"],
+             h.nested[0]["x"] + h.nested[0]["other"]);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("string_assoc_lit.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:saa=1:2:9:2:1:0:alpha:none:4:6:77:11:10:20:99:10"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, PackedArrayOfPackedStructsAssignPattern) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  typedef struct packed {
+    logic [3:0] hi;
+    logic [3:0] lo;
+  } pair_t;
+
+  initial begin
+    automatic pair_t [1:0] pos = '{'{4'h1, 4'h2}, '{4'h3, 4'h4}};
+    automatic pair_t [1:0] rep = '{2{'{4'hA, 4'h5}}};
+    automatic pair_t [1:0] keyed = '{0: '{4'h7, 4'h8}, 1: '{4'h9, 4'hB}};
+    automatic pair_t [1:0] def_p = '{default: '{4'hC, 4'hD}};
+    automatic pair_t [1:0] def_z = '{default: '0};
+    automatic pair_t [0:1] asc = '{0: '{4'hE, 4'hF}, 1: '{4'h5, 4'h6}};
+    automatic pair_t [1:0][1:0] mat = '{
+      '{'{4'h1, 4'h2}, '{4'h3, 4'h4}},
+      '{'{4'h5, 4'h6}, '{4'h7, 4'h8}}
+    };
+    $display("CHK:pstruct=%04h:%04h:%04h:%04h:%04h:%04h:%08h",
+             pos, rep, keyed, def_p, def_z, asc, mat);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("packed_struct_arr_pat.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:pstruct=1234:a5a5:9b78:cdcd:0000:ef56:12345678"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
 }  // namespace

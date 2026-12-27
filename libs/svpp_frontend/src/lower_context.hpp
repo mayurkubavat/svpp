@@ -73,6 +73,21 @@ void NormalizeUnpackedStructLayout(lang::ResolvedType& rt) noexcept;
   return true;
 }
 
+/// Returns true when `cls` inherits directly from one of its own type parameters
+/// (mixin template pattern, e.g. `class Mixin #(type BASE = int) extends BASE;`).
+[[nodiscard]] inline bool IsMixinTypeParamTemplate(const lang::ClassDecl& cls) noexcept {
+  if (cls.base_name.empty()) {
+    return false;
+  }
+  const std::string_view base_sv(cls.base_name);
+  for (const lang::ParamDecl& p : cls.params) {
+    if (p.is_type_param && p.name == base_sv) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /// Pre-indexed package `import` and `export` declarations for O(1) graph traversal.
 struct PkgImportExportIndex {
   std::vector<const lang::ImportDecl*> imports;
@@ -235,6 +250,7 @@ struct PendingSubprogram {
   std::string pkg_name;
   ClassId owner_class = ClassId::Invalid();
   const lang::SubprogramDecl* decl = nullptr;
+  std::shared_ptr<const lang::GenerateContext> gen_ctx;
 };
 
 /// One unpacked array-field index hop along a struct member chain (`s.attr[i][j].x`).
@@ -337,6 +353,10 @@ struct PendingGlobalInit {
   std::string pkg_name;
   ClassId owner_class = ClassId::Invalid();
   std::optional<size_t> scope_idx;
+  std::shared_ptr<const lang::GenerateContext> gen_ctx;
+  std::unordered_map<std::string, SignalId> local_static_signals;
+  std::unordered_map<std::string, lang::ResolvedType> local_static_types;
+  std::unordered_map<std::string, Logic4> local_val_params;
 };
 
 /// Auto-synthesized default `new()` constructor record for classes lacking an explicit one.

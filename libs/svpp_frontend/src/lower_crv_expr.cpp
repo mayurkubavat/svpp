@@ -11,18 +11,11 @@
 #include <unordered_set>
 
 #include "elab_bind_gen.hpp"
+#include "lower_crv_util.hpp"
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
 
-struct ResolvedCrvFieldChain {
-  std::string dotted_name;
-  const ir::ClassFieldMeta* leaf = nullptr;
-};
-
-std::optional<ResolvedCrvFieldChain> ResolveCrvFieldChain(
-    const lang::Expr& expr, const ir::SimClassDef* root_cls,
-    const std::vector<ir::SimClassDef>& classes);
 Result<lang::Expr> CloneWithoutLocalPrefix(const lang::Expr& expr);
 bool ExprReferencesConstraintTarget(
     const lang::Expr& expr, const ir::SimClassDef* target_cls,
@@ -399,6 +392,9 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         }
       }
     }
+    if (ExprUsesIterVar(expr, iter_vars))
+      return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                         "unsupported expression inside constraint", expr.loc));
     if (sidx.has_value() || fb != nullptr)
       return capture_outer(expr, mem->member);
     return make_node(ir::CVarRefExpr{.name = mem->member, .width = 32, .is_signed = true});
@@ -654,10 +650,16 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
           continue;
         }
       }
-      SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr lo, lower_sub(*r.low));
+      const bool dollar_ok = r.high && !r.is_tol_plus_minus && !r.is_tol_plus_pct;
+      auto lower_bound = [&](const lang::Expr& b, bool is_hi) -> Result<ir::ConstraintExprPtr> {
+        if (dollar_ok && std::holds_alternative<lang::DollarExpr>(b.node))
+          return MakeConstraintDollarBound(*out.value, is_hi, b.loc);
+        return lower_sub(b);
+      };
+      SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr lo, lower_bound(*r.low, false));
       ir::ConstraintExprPtr hi;
       if (r.high != nullptr) {
-        SVPP_ASSIGN_OR_RETURN(hi, lower_sub(*r.high));
+        SVPP_ASSIGN_OR_RETURN(hi, lower_bound(*r.high, true));
       }
       push_r(std::move(lo), std::move(hi));
     }
@@ -674,6 +676,9 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
       if (mem->member == "size" && call->args.empty()) {
         if (auto aname = resolve_target_array_name(*mem->base))
           return make_node(ir::CArraySizeExpr{std::move(*aname)});
+        if (ExprUsesIterVar(expr, iter_vars))
+          return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                             "unsupported expression inside constraint", expr.loc));
         if (sidx || fb)
           return capture_outer(expr, "size");
       }
@@ -736,11 +741,12 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         const auto aq = EvalArrayQuery(scall ? *scall : *call, sidx, fb, pkg_ctx);
         if (aq.const_value)
           return make_node(ir::CConstExpr{*aq.const_value});
-        if ((aq.dyn_dim1 || aq.needs_runtime_dim) && (sidx || fb))
+        if ((aq.dyn_dim1 || aq.needs_runtime_dim) && (sidx || fb) &&
+            !ExprUsesIterVar(expr, iter_vars))
           return capture_outer(stripped_call, "arrq");
       }
     }
-    if (!refs_target(expr)) {
+    if (!refs_target(expr) && !ExprUsesIterVar(expr, iter_vars)) {
       if (!sidx.has_value() && fb == nullptr) {
         if (auto ev = EvalStaticLogic(expr, eval_sidx, nullptr); ev.has_value() && ev->IsKnown()) {
           return make_node(ir::CConstExpr{std::move(*ev)});

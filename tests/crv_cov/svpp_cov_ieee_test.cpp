@@ -545,4 +545,59 @@ endmodule
   EXPECT_DOUBLE_EQ(rep.covergroups[0].coverpoints[0].coverage_pct, 100.0);
 }
 
+TEST(SvppCovIeeeTest, InheritedEmbeddedCovergroupSample) {
+  const std::string sv = R"sv(
+class CovBase;
+  bit [1:0] mode;
+  covergroup cg;
+    cp_mode: coverpoint mode {
+      bins b0 = {0};
+      bins b1 = {1};
+      bins b2 = {2};
+      bins b3 = {3};
+    }
+  endgroup
+  function new();
+    cg = new();
+  endfunction
+endclass
+
+class CovDerived extends CovBase;
+  int extra;
+  function new(int e);
+    super.new();
+    extra = e;
+  endfunction
+endclass
+
+module top;
+  initial begin
+    CovDerived d;
+    d = new(5);
+    d.mode = 2'd0;
+    d.cg.sample();
+    d.mode = 2'd2;
+    d.cg.sample();
+    $display("COV pct=%.1f extra=%0d", d.cg.get_inst_coverage(), d.extra);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("cov_inherited_embedded.sv", sv, CovOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto collector = CreateFc4scCollector();
+  Kernel kernel(*design, RunOptions{.max_time = 50});
+  kernel.SetCoverageCollector(collector.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text, "COV pct=50.0 extra=5\n");
+
+  const auto rep = collector->BuildReport();
+  ASSERT_EQ(rep.covergroups.size(), 1u);
+  ASSERT_EQ(rep.covergroups[0].coverpoints.size(), 1u);
+  EXPECT_DOUBLE_EQ(rep.covergroups[0].coverpoints[0].coverage_pct, 50.0);
+}
+
 }  // namespace

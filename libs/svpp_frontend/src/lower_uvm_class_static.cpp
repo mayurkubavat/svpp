@@ -96,14 +96,14 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
     // Resolve block-local and scope-local typedef aliases (e.g. `typedef D#(8) alias_t;
     // alias_t::new()`).
     auto try_resolved_type = [&](const lang::ResolvedType& rt) -> bool {
-      if (rt.kind != lang::BaseTypeKind::kNamed || rt.type_name.empty()) {
+      if (rt.kind != lang::BaseTypeKind::kNamed || rt.type_name.empty())
         return false;
+      found_cid = LookupClassByName(rt.type_name, sidx);
+      if (!found_cid.has_value()) {
+        if (const size_t hp = rt.type_name.find('#'); hp != std::string::npos)
+          found_cid = LookupClassByName(rt.type_name.substr(0u, hp), sidx);
       }
-      if (const auto cid_opt = LookupClassByName(rt.type_name, sidx); cid_opt.has_value()) {
-        found_cid = cid_opt;
-        return true;
-      }
-      return false;
+      return found_cid.has_value();
     };
     if (const auto btit = block_typedefs_.find(first_name); btit != block_typedefs_.end()) {
       (void)try_resolved_type(btit->second);

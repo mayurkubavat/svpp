@@ -89,40 +89,33 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
         }
       }
     }
-    for (const ir::SimClockingBlock& cb : design_.clockings) {
-      if (cb.name == inner_mem->member) {
-        if (auto mst = ValidateModportExprAccess(*inner_mem->base, cb.name, /*is_write=*/true, sidx,
-                                                 fb, expr.loc);
-            !mst.has_value()) {
-          return std::unexpected(std::move(mst).error());
-        }
-        if (cb.signals.contains(mem->member) && !cb.output_skews.contains(mem->member)) {
-          return std::unexpected(Error::Make(
-              ErrorCode::kElaboration,
-              fmt::format("cannot drive non-output clocking signal '{}.{}'", cb.name, mem->member),
-              expr.loc));
-        }
-        auto vif_e = LowerExpr(*inner_mem->base, sidx, fb, nullptr, "");
-        if (!vif_e.has_value()) {
-          return std::unexpected(std::move(vif_e).error());
-        }
-        uint64_t oskew = cb.output_skew;
-        if (const auto oit = cb.output_skews.find(mem->member); oit != cb.output_skews.end()) {
-          oskew = oit->second;
-        }
-        uint32_t w = 64u;
-        if (const auto csit = cb.signals.find(mem->member); csit != cb.signals.end()) {
-          w = design_.signals[csit->second.Index()].width;
-        }
-        return ir::IrLvalue{.target = ir::ObjFieldLval{.obj_expr = std::move(*vif_e),
-                                                       .field_name = mem->member,
-                                                       .clocking_skew = oskew,
-                                                       .clocking_name = cb.name},
-                            .width = w,
-                            .is_signed = false,
-                            .four_state = true,
-                            .hvl_kind = ir::HvlKind::kNone};
+    if (const auto vif_cb = LookupVifClocking(*inner_mem->base, inner_mem->member, mem->member,
+                                              ClockingLookupDir::kWrite, sidx, fb);
+        vif_cb.has_value()) {
+      if (auto mst = ValidateModportExprAccess(*inner_mem->base, inner_mem->member,
+                                               /*is_write=*/true, sidx, fb, expr.loc);
+          !mst.has_value()) {
+        return std::unexpected(std::move(mst).error());
       }
+      if (vif_cb->direction_mismatch) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kElaboration,
+                        fmt::format("cannot drive non-output clocking signal '{}.{}'",
+                                    inner_mem->member, mem->member),
+                        expr.loc));
+      }
+      auto vif_e = LowerExpr(*inner_mem->base, sidx, fb, nullptr, current_pkg_ctx_);
+      if (!vif_e.has_value()) {
+        return std::unexpected(std::move(vif_e).error());
+      }
+      return ir::IrLvalue{.target = ir::ObjFieldLval{.obj_expr = std::move(*vif_e),
+                                                     .field_name = mem->member,
+                                                     .clocking_skew = vif_cb->skew,
+                                                     .clocking_name = inner_mem->member},
+                          .width = vif_cb->signal_width,
+                          .is_signed = false,
+                          .four_state = true,
+                          .hvl_kind = ir::HvlKind::kNone};
     }
   }
 
@@ -191,7 +184,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
             }
           }
         }
-        auto base_e = LowerExpr(*mem->base, sidx, fb, nullptr, "");
+        auto base_e = LowerExpr(*mem->base, sidx, fb, nullptr, current_pkg_ctx_);
         if (!base_e.has_value()) {
           return std::unexpected(std::move(base_e).error());
         }
@@ -235,10 +228,18 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
       }
     }
     if (const auto* mem = std::get_if<lang::MemberExpr>(&term.expr->node); mem != nullptr) {
-      for (const ir::SimClockingBlock& cb : design_.clockings) {
-        if (cb.name == mem->member) {
-          return true;
+      if (const auto target_sidx = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
+          target_sidx.has_value() && *target_sidx < scopes_.size()) {
+        const ScopeId iface_scope = scopes_[*target_sidx].scope_id;
+        for (const ir::SimClockingBlock& cb : design_.clockings) {
+          if (cb.owner_scope == iface_scope && cb.name == mem->member) {
+            return true;
+          }
         }
+      }
+      if (LookupVifClocking(*mem->base, mem->member, {}, ClockingLookupDir::kAny, sidx, fb)
+              .has_value()) {
+        return true;
       }
     }
     return false;
@@ -305,14 +306,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
             continue;
           }
         }
-        bool matched_cb_name = false;
-        for (const ir::SimClockingBlock& cb : design_.clockings) {
-          if (cb.name == mem->member) {
-            matched_cb_name = true;
-            break;
-          }
-        }
-        if (matched_cb_name) {
+        if (LookupVifClocking(*mem->base, mem->member, {}, ClockingLookupDir::kAny, sidx, fb)
+                .has_value()) {
           if (auto mst = ValidateModportExprAccess(*mem->base, mem->member, /*is_write=*/false,
                                                    sidx, fb, loc);
               !mst.has_value()) {
@@ -385,7 +380,7 @@ std::pair<SignalId, ir::IrEdge> Lowerer::ResolveCycleDelayClock(std::optional<si
 }
 
 std::optional<std::pair<SignalId, ir::IrEdge>> Lowerer::ResolveClockingDriveClock(
-    const lang::Expr& lhs_expr, std::optional<size_t> sidx) const {
+    const lang::Expr& lhs_expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
   const auto* mem = std::get_if<lang::MemberExpr>(&lhs_expr.node);
   if (mem == nullptr) {
     return std::nullopt;
@@ -400,25 +395,351 @@ std::optional<std::pair<SignalId, ir::IrEdge>> Lowerer::ResolveClockingDriveCloc
   }
   if (const auto* inner_mem = std::get_if<lang::MemberExpr>(&mem->base->node);
       inner_mem != nullptr) {
-    if (const auto* bid = std::get_if<lang::IdentExpr>(&inner_mem->base->node);
-        bid != nullptr && sidx.has_value()) {
-      if (const auto cit = scopes_[*sidx].child_scopes.find(bid->name);
-          cit != scopes_[*sidx].child_scopes.end()) {
-        const ScopeId iface_scope = scopes_[cit->second].scope_id;
-        for (const ir::SimClockingBlock& cb : design_.clockings) {
-          if (cb.owner_scope == iface_scope && cb.name == inner_mem->member) {
-            return std::make_pair(cb.clock_sig, cb.clock_edge);
+    if (const auto target_sidx = ResolveHierarchicalScopeTarget(*inner_mem->base, sidx, fb);
+        target_sidx.has_value() && *target_sidx < scopes_.size()) {
+      const ScopeId iface_scope = scopes_[*target_sidx].scope_id;
+      for (const ir::SimClockingBlock& cb : design_.clockings) {
+        if (cb.owner_scope == iface_scope && cb.name == inner_mem->member) {
+          return std::make_pair(cb.clock_sig, cb.clock_edge);
+        }
+      }
+    }
+    if (const auto vif_cb = LookupVifClocking(*inner_mem->base, inner_mem->member, mem->member,
+                                              ClockingLookupDir::kWrite, sidx, fb);
+        vif_cb.has_value() && vif_cb->ir_cb != nullptr) {
+      return std::make_pair(vif_cb->ir_cb->clock_sig, vif_cb->ir_cb->clock_edge);
+    }
+  }
+  return std::nullopt;
+}
+
+void NormalizeMatchesCaseGuardTokens(lang::PreprocessOutput& pp_out) {
+  using K = lang::TokenKind;
+  auto& toks = pp_out.tokens;
+  struct CaseFrame {
+    bool is_matches = false;
+    bool expecting_arm = false;
+    int begin_depth = 0;
+  };
+  std::vector<CaseFrame> stack;
+  for (size_t i = 0; i < toks.size(); ++i) {
+    const K k = toks[i].kind;
+    if (k == K::kKwCase || k == K::kKwCasex || k == K::kKwCasez) {
+      // Scan past `(<selector>)` to check for `matches`.
+      size_t j = i + 1u;
+      if (j < toks.size() && toks[j].Is(K::kLParen)) {
+        int pdepth = 1;
+        ++j;
+        while (j < toks.size() && pdepth > 0) {
+          if (toks[j].Is(K::kLParen)) {
+            ++pdepth;
+          } else if (toks[j].Is(K::kRParen)) {
+            --pdepth;
+          }
+          ++j;
+        }
+      }
+      const bool is_m = (j < toks.size() && toks[j].Is(K::kKwMatches));
+      stack.push_back(CaseFrame{.is_matches = is_m, .expecting_arm = is_m, .begin_depth = 0});
+      if (is_m) {
+        i = j;
+      }
+      continue;
+    }
+    if (stack.empty()) {
+      continue;
+    }
+    if (k == K::kKwEndcase) {
+      stack.pop_back();
+      if (!stack.empty() && stack.back().is_matches && stack.back().begin_depth == 0) {
+        stack.back().expecting_arm = true;
+      }
+      continue;
+    }
+    CaseFrame& top = stack.back();
+    if (!top.is_matches) {
+      continue;
+    }
+    if (top.expecting_arm) {
+      if (k == K::kKwDefault) {
+        size_t j = i + 1u;
+        if (j < toks.size() && toks[j].Is(K::kColon)) {
+          i = j;
+        }
+        top.expecting_arm = false;
+        continue;
+      }
+      if (k == K::kKwTagged) {
+        int pdepth = 0;
+        int bdepth = 0;
+        int kdepth = 0;
+        for (size_t j = i + 1u; j < toks.size(); ++j) {
+          const K tk = toks[j].kind;
+          if (tk == K::kLParen) {
+            ++pdepth;
+          } else if (tk == K::kRParen) {
+            --pdepth;
+          } else if (tk == K::kLBrace || tk == K::kTickLBrace) {
+            ++bdepth;
+          } else if (tk == K::kRBrace) {
+            --bdepth;
+          } else if (tk == K::kLBracket) {
+            ++kdepth;
+          } else if (tk == K::kRBracket) {
+            --kdepth;
+          } else if (pdepth == 0 && bdepth == 0 && kdepth == 0) {
+            if (tk == K::kAmpAmp && toks[j].text == "&&&") {
+              toks[j].kind = K::kComma;
+              toks[j].text = ",";
+            } else if (tk == K::kColon) {
+              i = j;
+              top.expecting_arm = false;
+              break;
+            } else if (tk == K::kKwEndcase) {
+              break;
+            }
+          }
+        }
+        continue;
+      }
+    } else {
+      if (k == K::kKwBegin || k == K::kKwFork) {
+        ++top.begin_depth;
+      } else if (k == K::kKwEnd || k == K::kKwJoin || k == K::kKwJoinAny || k == K::kKwJoinNone) {
+        if (top.begin_depth > 0) {
+          --top.begin_depth;
+        }
+        if (top.begin_depth == 0 && (i + 1u >= toks.size() || !toks[i + 1u].Is(K::kKwElse))) {
+          top.expecting_arm = true;
+        }
+      } else if (top.begin_depth == 0 && k == K::kSemicolon) {
+        if (i + 1u >= toks.size() || !toks[i + 1u].Is(K::kKwElse)) {
+          top.expecting_arm = true;
+        }
+      } else if (top.begin_depth == 0 && k == K::kLParen) {
+        // Skip balanced parenthesized conditions/headers (`if (...)`, `for (...;...;...)`).
+        int pdepth = 1;
+        while (i + 1u < toks.size() && pdepth > 0) {
+          ++i;
+          if (toks[i].Is(K::kLParen)) {
+            ++pdepth;
+          } else if (toks[i].Is(K::kRParen)) {
+            --pdepth;
           }
         }
       }
     }
-    for (const ir::SimClockingBlock& cb : design_.clockings) {
-      if (cb.name == inner_mem->member) {
-        return std::make_pair(cb.clock_sig, cb.clock_edge);
+  }
+}
+
+std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBitsCall(const lang::CallExpr& call,
+                                                               std::optional<size_t> sidx,
+                                                               LocalFrameBuilder* fb,
+                                                               const std::string& pkg_ctx,
+                                                               SourceLoc loc) {
+  (void)pkg_ctx;
+  if (call.args.size() != 1u || call.args[0] == nullptr) {
+    return std::nullopt;
+  }
+  const lang::Expr& arg = *call.args[0];
+  if (const auto* ta = std::get_if<lang::TypeArgExpr>(&arg.node);
+      ta != nullptr && ta->type != nullptr) {
+    const lang::ResolvedType rt = ResolveDataTypeFull(*ta->type, sidx);
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::ConstExpr{.value = Logic4::FromU64(32u, rt.width, true)},
+        .loc = loc,
+    });
+  }
+  if (const auto* id = std::get_if<lang::IdentExpr>(&arg.node); id != nullptr) {
+    if (const auto bit = block_typedefs_.find(id->name); bit != block_typedefs_.end()) {
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ConstExpr{.value = Logic4::FromU64(32u, bit->second.width, true)},
+          .loc = loc,
+      });
+    }
+    if (current_class_.IsValid() && current_class_.Index() < class_param_envs_.size()) {
+      const auto& penv = class_param_envs_[current_class_.Index()];
+      if (const auto tpit = penv.type_params.find(id->name); tpit != penv.type_params.end()) {
+        return std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::ConstExpr{.value = Logic4::FromU64(32u, tpit->second.width, true)},
+            .loc = loc,
+        });
+      }
+      if (const auto tdit = penv.typedefs.find(id->name); tdit != penv.typedefs.end()) {
+        return std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::ConstExpr{.value = Logic4::FromU64(32u, tdit->second.width, true)},
+            .loc = loc,
+        });
+      }
+    }
+    std::string target_pkg = id->package_scope;
+    if (target_pkg.empty()) {
+      target_pkg = pkg_ctx;
+    }
+    if (target_pkg.empty() && current_class_.IsValid() &&
+        current_class_.Index() < class_pkg_by_id_.size()) {
+      target_pkg = class_pkg_by_id_[current_class_.Index()];
+    }
+    auto search_pkg_typedef =
+        [&](const std::string& pname) -> std::optional<Result<ir::IrExprPtr>> {
+      if (const auto ptit = elab_.package_typedefs.find(pname);
+          ptit != elab_.package_typedefs.end()) {
+        if (const auto tit = ptit->second.find(id->name); tit != ptit->second.end()) {
+          return std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node = ir::ConstExpr{.value = Logic4::FromU64(32u, tit->second.width, true)},
+              .loc = loc,
+          });
+        }
+      }
+      if (const auto pit = pkg_typedef_asts_by_pkg_.find(pname);
+          pit != pkg_typedef_asts_by_pkg_.end()) {
+        if (const auto tdit = pit->second.find(id->name);
+            tdit != pit->second.end() && tdit->second != nullptr) {
+          const lang::ResolvedType rt = ResolveDataTypeFull(tdit->second->type, sidx);
+          return std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node = ir::ConstExpr{.value = Logic4::FromU64(32u, rt.width, true)},
+              .loc = loc,
+          });
+        }
+      }
+      return std::nullopt;
+    };
+    if (!target_pkg.empty()) {
+      if (auto found = search_pkg_typedef(target_pkg); found.has_value()) {
+        return found;
+      }
+      if (const auto iit = pkg_imports_by_pkg_.find(target_pkg); iit != pkg_imports_by_pkg_.end()) {
+        for (const lang::ImportDecl* imp : iit->second.imports) {
+          if (imp->symbol_name == "*" || imp->symbol_name == id->name) {
+            if (auto found = search_pkg_typedef(imp->package_name); found.has_value()) {
+              return found;
+            }
+          }
+        }
+      }
+    }
+    if (id->package_scope.empty()) {
+      for (const lang::ImportDecl& imp : elab_.unit_imports) {
+        if (imp.symbol_name == "*" || imp.symbol_name == id->name) {
+          if (auto found = search_pkg_typedef(imp.package_name); found.has_value()) {
+            return found;
+          }
+        }
+      }
+    }
+    if (sidx.has_value()) {
+      if (const auto* td = scopes_[*sidx].elab->FindTypedef(id->name); td != nullptr) {
+        return std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::ConstExpr{.value = Logic4::FromU64(32u, td->width, true)},
+            .loc = loc,
+        });
+      }
+      if (const auto aid = LookupFrameArray(*sidx, id->name, fb); aid.has_value()) {
+        const ir::SimArray& arr = design_.arrays[aid->Index()];
+        return std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::ConstExpr{.value = Logic4::FromU64(
+                                      32u, static_cast<uint64_t>(arr.total_elems) * arr.elem_width,
+                                      true)},
+            .loc = loc,
+        });
       }
     }
   }
   return std::nullopt;
+}
+
+ir::CUnaryOp MapConstraintUnaryOp(lang::UnaryOp op) noexcept {
+  using L = lang::UnaryOp;
+  using C = ir::CUnaryOp;
+  static constexpr std::pair<L, C> kMap[] = {
+      {L::kMinus, C::kMinus},   {L::kBitNot, C::kBitNot},   {L::kLogNot, C::kLogNot},
+      {L::kRedAnd, C::kRedAnd}, {L::kRedNand, C::kRedNand}, {L::kRedOr, C::kRedOr},
+      {L::kRedNor, C::kRedNor}, {L::kRedXor, C::kRedXor},   {L::kRedXnor, C::kRedXnor},
+  };
+  for (const auto& [l, c] : kMap)
+    if (l == op)
+      return c;
+  return C::kPlus;
+}
+
+ir::CBinaryOp MapConstraintBinaryOp(lang::BinaryOp op) noexcept {
+  using L = lang::BinaryOp;
+  using C = ir::CBinaryOp;
+  static constexpr std::pair<L, C> kMap[] = {
+      {L::kSub, C::kSub},       {L::kMul, C::kMul},         {L::kDiv, C::kDiv},
+      {L::kMod, C::kMod},       {L::kBitAnd, C::kBitAnd},   {L::kBitOr, C::kBitOr},
+      {L::kBitXor, C::kBitXor}, {L::kBitXnor, C::kBitXnor}, {L::kLogAnd, C::kLogAnd},
+      {L::kLogOr, C::kLogOr},   {L::kImplies, C::kImplies}, {L::kIff, C::kIff},
+      {L::kEq, C::kEq},         {L::kCaseEq, C::kEq},       {L::kWildEq, C::kEq},
+      {L::kNeq, C::kNeq},       {L::kCaseNeq, C::kNeq},     {L::kWildNeq, C::kNeq},
+      {L::kLt, C::kLt},         {L::kLe, C::kLe},           {L::kGt, C::kGt},
+      {L::kGe, C::kGe},         {L::kShl, C::kShl},         {L::kShr, C::kShr},
+      {L::kAShl, C::kAShl},     {L::kAShr, C::kAShr},
+  };
+  for (const auto& [l, c] : kMap)
+    if (l == op)
+      return c;
+  return C::kAdd;
+}
+
+const lang::ResolvedType* Lowerer::LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) const {
+  for (const PendingSubprogram& ps : pending_subprograms_) {
+    if (ps.id == sub_id && ps.decl != nullptr && arg_idx < ps.decl->args.size()) {
+      if (!ps.decl->args[arg_idx].unpacked_dims.empty()) {
+        return nullptr;
+      }
+      const lang::DataType& dt = ps.decl->args[arg_idx].type;
+      if (dt.kind != lang::BaseTypeKind::kNamed) {
+        return nullptr;
+      }
+      if (!dt.package_name.empty()) {
+        if (const auto ptit = elab_.package_typedefs.find(dt.package_name);
+            ptit != elab_.package_typedefs.end()) {
+          if (const auto it = ptit->second.find(dt.type_name); it != ptit->second.end()) {
+            return &it->second;
+          }
+        }
+      }
+      if (ps.owner_class.IsValid()) {
+        ClassId walk = ps.owner_class;
+        for (uint32_t g = 0u; g < 32u && walk.IsValid(); ++g) {
+          if (walk.Index() < class_param_envs_.size()) {
+            const ClassParamEnv& penv = class_param_envs_[walk.Index()];
+            if (const auto tpit = penv.type_params.find(dt.type_name);
+                tpit != penv.type_params.end()) {
+              return &tpit->second;
+            }
+            if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
+              return &tdit->second;
+            }
+          }
+          walk = design_.classes[walk.Index()].base_class;
+        }
+      }
+      if (const auto sidx_opt = ps.scope_idx;
+          sidx_opt.has_value() && scopes_[*sidx_opt].elab != nullptr) {
+        if (const auto* td = scopes_[*sidx_opt].elab->FindTypedef(dt.type_name); td != nullptr) {
+          return td;
+        }
+      }
+      if (!ps.pkg_name.empty()) {
+        if (const auto ptit = elab_.package_typedefs.find(ps.pkg_name);
+            ptit != elab_.package_typedefs.end()) {
+          if (const auto it = ptit->second.find(dt.type_name); it != ptit->second.end()) {
+            return &it->second;
+          }
+        }
+      }
+      if (dt.package_name.empty()) {
+        if (const auto it = all_package_typedefs_.find(dt.type_name);
+            it != all_package_typedefs_.end()) {
+          return it->second;
+        }
+      }
+      return nullptr;
+    }
+  }
+  return nullptr;
 }
 
 }  // namespace svpp::frontend::detail

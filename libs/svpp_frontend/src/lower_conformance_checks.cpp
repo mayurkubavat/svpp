@@ -5,10 +5,9 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
 #include <bit>
-#include <cmath>
-#include <cstdlib>
-#include <limits>
+#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -61,18 +60,228 @@ uint32_t CountExplicitPackedDims(const lang::ResolvedType& rt) {
   return 0u;
 }
 
+struct SliceRange {
+  uint32_t lo = 0;
+  uint32_t hi = 0;
+  uint32_t stride = 0;
+  uint32_t in_lo = 0;
+  uint32_t in_hi = 0;
+};
+
+bool IsNarrowI64Operand(const ir::SimDesign& design, const ir::IrExpr& e,
+                        uint32_t depth = 0u) noexcept {
+  if (depth > 8u)
+    return false;
+  if (const auto* ce = std::get_if<ir::ConstExpr>(&e.node)) {
+    if (!ce->value.IsKnown() || ce->is_real || ce->is_unsized_fill || ce->value.Width() > 64u)
+      return false;
+    const int64_t v =
+        static_cast<int64_t>(ce->value.Resize(64u, ce->value.IsSigned()).ToU64().value_or(0));
+    return v >= -(1LL << 30) && v <= (1LL << 30);
+  }
+  if (const auto* c = std::get_if<ir::CastIrExpr>(&e.node)) {
+    if (c->operand == nullptr || c->to_real || c->to_string || c->to_string_id ||
+        c->from_real_to_int || c->target_width != 64u || !c->target_signed.value_or(false))
+      return false;
+    if (const auto* sr = std::get_if<ir::SignalReadExpr>(&c->operand->node))
+      return sr->signal.IsValid() && sr->signal.Index() < design.signals.size() &&
+             design.signals[sr->signal.Index()].width <= 32u;
+    if (const auto* lr = std::get_if<ir::LocalReadExpr>(&c->operand->node))
+      return lr->width <= 32u;
+    return IsNarrowI64Operand(design, *c->operand, depth + 1u);
+  }
+  if (depth == 0u) {
+    if (const auto* b = std::get_if<ir::BinaryIrExpr>(&e.node))
+      return b->lhs != nullptr && b->rhs != nullptr &&
+             (b->op == ir::IrBinaryOp::kAdd || b->op == ir::IrBinaryOp::kSub) &&
+             IsNarrowI64Operand(design, *b->lhs, 1u) && IsNarrowI64Operand(design, *b->rhs, 1u);
+  }
+  return false;
+}
+bool IsMultipleOfStride(const ir::SimDesign& design, const ir::IrExpr& e, uint32_t stride,
+                        uint32_t depth = 0u) noexcept {
+  if (stride == 0u || depth > 32u)
+    return false;
+  if (stride == 1u)
+    return true;
+  if (const auto* ce = std::get_if<ir::ConstExpr>(&e.node)) {
+    if (!ce->value.IsKnown() || ce->is_real || ce->is_unsized_fill || ce->value.Width() > 64u) {
+      return false;
+    }
+    if (ce->value.IsSigned()) {
+      const auto sv = static_cast<int64_t>(ce->value.Resize(64u, true).ToU64().value_or(0));
+      return (sv % static_cast<int64_t>(stride)) == 0;
+    }
+    const auto uv = ce->value.ToU64();
+    return uv.has_value() && (*uv % stride) == 0u;
+  }
+  // Power-of-2 strides are closed under finite-width bit-vector +, -, *, unary -, and casts.
+  if (std::has_single_bit(stride)) {
+    if (const auto* b = std::get_if<ir::BinaryIrExpr>(&e.node)) {
+      if (b->lhs == nullptr || b->rhs == nullptr) {
+        return false;
+      }
+      if (b->op == ir::IrBinaryOp::kMul) {
+        return IsMultipleOfStride(design, *b->lhs, stride, depth + 1u) ||
+               IsMultipleOfStride(design, *b->rhs, stride, depth + 1u);
+      }
+      if (b->op == ir::IrBinaryOp::kAdd || b->op == ir::IrBinaryOp::kSub) {
+        return IsMultipleOfStride(design, *b->lhs, stride, depth + 1u) &&
+               IsMultipleOfStride(design, *b->rhs, stride, depth + 1u);
+      }
+      return false;
+    }
+    if (const auto* u = std::get_if<ir::UnaryIrExpr>(&e.node)) {
+      return u->operand != nullptr &&
+             (u->op == ir::IrUnaryOp::kPlus || u->op == ir::IrUnaryOp::kMinus) &&
+             IsMultipleOfStride(design, *u->operand, stride, depth + 1u);
+    }
+    if (const auto* c = std::get_if<ir::CastIrExpr>(&e.node)) {
+      return c->operand != nullptr && !c->to_real && !c->to_string && !c->to_string_id &&
+             !c->from_real_to_int && (c->target_width == 0u || c->target_width >= 64u) &&
+             IsMultipleOfStride(design, *c->operand, stride, depth + 1u);
+    }
+    return false;
+  }
+  // Non-power-of-2 strides: only accept overflow-free 64-bit signed multiply emitted by
+  // BuildPackedBitLsbExpr (`narrow_i64 * ConstI64(m)` with `m % stride == 0`, `m <= 2^30`).
+  if (const auto* b = std::get_if<ir::BinaryIrExpr>(&e.node);
+      b != nullptr && b->op == ir::IrBinaryOp::kMul && b->lhs != nullptr && b->rhs != nullptr) {
+    auto is_i64_stride_const = [&](const ir::IrExpr& ce_expr) -> bool {
+      const auto* ce = std::get_if<ir::ConstExpr>(&ce_expr.node);
+      if (ce == nullptr || !ce->value.IsKnown() || ce->is_real || ce->is_unsized_fill ||
+          ce->value.Width() != 64u) {
+        return false;
+      }
+      const auto sv = static_cast<int64_t>(ce->value.ToU64().value_or(0));
+      return sv > 0 && sv <= (1LL << 30) && (sv % static_cast<int64_t>(stride)) == 0;
+    };
+    return (is_i64_stride_const(*b->rhs) && IsNarrowI64Operand(design, *b->lhs)) ||
+           (is_i64_stride_const(*b->lhs) && IsNarrowI64Operand(design, *b->rhs));
+  }
+  return false;
+}
+
+SliceRange ExtractWriteSliceRange(const ir::SimDesign& design,
+                                  const std::optional<ir::BitSliceTarget>& slice,
+                                  uint32_t full_width) noexcept {
+  const uint32_t max_hi = (full_width > 0u) ? (full_width - 1u) : 0u;
+  SliceRange full{.lo = 0u, .hi = max_hi};
+  if (!slice.has_value() || full_width == 0u) {
+    return full;
+  }
+  std::array<const ir::BitSliceTarget*, 65u> chain{};
+  size_t chain_len = 0u;
+  for (const ir::BitSliceTarget* cur = &*slice; cur != nullptr; cur = cur->parent.get()) {
+    if (chain_len >= chain.size()) {
+      return full;
+    }
+    chain[chain_len++] = cur;
+  }
+  if (chain_len == 0u) {
+    return full;
+  }
+  std::reverse(chain.begin(), chain.begin() + static_cast<std::ptrdiff_t>(chain_len));
+
+  uint64_t clip_lo = 0u;
+  uint64_t clip_hi = full_width;
+  uint64_t base = 0u;
+  size_t last_dyn = chain_len;
+  bool seen_dyn = false;
+  for (size_t i = 0u; i < chain_len; ++i) {
+    const ir::BitSliceTarget* st = chain[i];
+    if (st->width == 0u) {
+      return full;
+    }
+    if (st->lsb_expr != nullptr) {
+      seen_dyn = true;
+      last_dyn = i;
+    } else if (!seen_dyn) {
+      const uint64_t stage_lo = base + static_cast<uint64_t>(st->lsb);
+      const uint64_t stage_hi = stage_lo + static_cast<uint64_t>(st->width);
+      clip_lo = std::max<uint64_t>(clip_lo, stage_lo);
+      clip_hi = std::min<uint64_t>(clip_hi, stage_hi);
+      base = stage_lo;
+    }
+  }
+  if (!seen_dyn) {
+    if (clip_lo >= clip_hi) {
+      return full;
+    }
+    return SliceRange{.lo = static_cast<uint32_t>(clip_lo),
+                      .hi = static_cast<uint32_t>(clip_hi - 1u)};
+  }
+  SliceRange res = full;
+  if (clip_lo < clip_hi) {
+    res.lo = static_cast<uint32_t>(clip_lo);
+    res.hi = static_cast<uint32_t>(clip_hi - 1u);
+  }
+  if (last_dyn + 1u < chain_len) {
+    const uint32_t stride = chain[last_dyn]->width;
+    bool aligned = (stride > 0u);
+    for (size_t k = 0u; aligned && k <= last_dyn; ++k) {
+      const ir::BitSliceTarget* st = chain[k];
+      aligned = (st->lsb_expr != nullptr) ? IsMultipleOfStride(design, *st->lsb_expr, stride)
+                                          : ((st->lsb % stride) == 0u);
+    }
+    if (aligned) {
+      uint64_t in_clip_lo = 0u;
+      uint64_t in_clip_hi = stride;
+      uint64_t in_base = 0u;
+      for (size_t k = last_dyn + 1u; k < chain_len; ++k) {
+        const ir::BitSliceTarget* st = chain[k];
+        const uint64_t s_lo = in_base + static_cast<uint64_t>(st->lsb);
+        const uint64_t s_hi = s_lo + static_cast<uint64_t>(st->width);
+        in_clip_lo = std::max<uint64_t>(in_clip_lo, s_lo);
+        in_clip_hi = std::min<uint64_t>(in_clip_hi, s_hi);
+        in_base = s_lo;
+      }
+      if (in_clip_lo < in_clip_hi && in_clip_hi <= stride) {
+        res.stride = stride;
+        res.in_lo = static_cast<uint32_t>(in_clip_lo);
+        res.in_hi = static_cast<uint32_t>(in_clip_hi - 1u);
+      }
+    }
+  }
+  return res;
+}
+
+bool SliceRangesOverlap(const SliceRange& a, const SliceRange& b) noexcept {
+  if (a.lo > b.hi || b.lo > a.hi) {
+    return false;
+  }
+  if (a.stride > 0u && b.stride > 0u) {
+    const uint32_t g = std::gcd(a.stride, b.stride);
+    if (g > 0u && (a.in_lo / g) == (a.in_hi / g) && (b.in_lo / g) == (b.in_hi / g)) {
+      if ((a.in_lo % g) > (b.in_hi % g) || (b.in_lo % g) > (a.in_hi % g)) {
+        return false;
+      }
+    }
+    return true;
+  }
+  if (a.stride == 0u && b.stride > 0u) {
+    return !((a.lo / b.stride) == (a.hi / b.stride) &&
+             ((a.lo % b.stride) > b.in_hi || b.in_lo > (a.hi % b.stride)));
+  }
+  if (b.stride == 0u && a.stride > 0u) {
+    return !((b.lo / a.stride) == (b.hi / a.stride) &&
+             ((b.lo % a.stride) > a.in_hi || a.in_lo > (b.hi % a.stride)));
+  }
+  return true;
+}
+
 struct BitRangeWrite {
   uint32_t proc_idx = 0;
   ir::SimProcessKind kind = ir::SimProcessKind::kInitial;
-  uint32_t lo = 0;
-  uint32_t hi = 0;
+  SliceRange slice;
   SourceLoc loc = SourceLoc::Unknown();
 };
 
 struct ArrayElemWrite {
   uint32_t proc_idx = 0;
   ir::SimProcessKind kind = ir::SimProcessKind::kInitial;
-  std::optional<int64_t> const_elem;
+  std::vector<std::optional<int64_t>> const_indices;
+  SliceRange elem_slice;
   SourceLoc loc = SourceLoc::Unknown();
 };
 
@@ -88,29 +297,37 @@ void CollectProcessLvalDrivers(
             return;
           }
           const ir::SimSignal& s = design.signals[target.signal.Index()];
-          uint32_t lo = 0u;
-          uint32_t hi = (s.width > 0u) ? (s.width - 1u) : 0u;
-          if (target.slice.has_value() && target.slice->parent == nullptr &&
-              target.slice->lsb_expr == nullptr && target.slice->width > 0u) {
-            lo = target.slice->lsb;
-            hi = lo + target.slice->width - 1u;
-          }
-          sig_writes[target.signal.Index()].push_back(
-              BitRangeWrite{.proc_idx = proc_idx, .kind = kind, .lo = lo, .hi = hi, .loc = loc});
+          sig_writes[target.signal.Index()].push_back(BitRangeWrite{
+              .proc_idx = proc_idx,
+              .kind = kind,
+              .slice = ExtractWriteSliceRange(design, target.slice, s.width),
+              .loc = loc,
+          });
         } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
           if (!target.array.IsValid() || target.array.Index() >= design.arrays.size()) {
             return;
           }
-          std::optional<int64_t> const_idx;
-          if (target.indices.size() == 1u && target.indices[0] != nullptr) {
-            if (const auto* ce = std::get_if<ir::ConstExpr>(&target.indices[0]->node);
-                ce != nullptr && ce->value.IsKnown()) {
-              const_idx = static_cast<int64_t>(
-                  ce->value.Resize(64, ce->value.IsSigned()).ToU64().value_or(0));
+          const ir::SimArray& arr = design.arrays[target.array.Index()];
+          std::vector<std::optional<int64_t>> const_idxs;
+          const_idxs.reserve(target.indices.size());
+          for (const ir::IrExprPtr& idx_e : target.indices) {
+            std::optional<int64_t> ci;
+            if (idx_e != nullptr) {
+              if (const auto* ce = std::get_if<ir::ConstExpr>(&idx_e->node);
+                  ce != nullptr && ce->value.IsKnown()) {
+                ci = static_cast<int64_t>(
+                    ce->value.Resize(64, ce->value.IsSigned()).ToU64().value_or(0));
+              }
             }
+            const_idxs.push_back(ci);
           }
           arr_writes[target.array.Index()].push_back(ArrayElemWrite{
-              .proc_idx = proc_idx, .kind = kind, .const_elem = const_idx, .loc = loc});
+              .proc_idx = proc_idx,
+              .kind = kind,
+              .const_indices = std::move(const_idxs),
+              .elem_slice = ExtractWriteSliceRange(design, target.slice, arr.elem_width),
+              .loc = loc,
+          });
         } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
           for (const ir::IrLvalue& part : target.parts) {
             CollectProcessLvalDrivers(design, part, proc_idx, kind, loc, sig_writes, arr_writes);
@@ -223,8 +440,12 @@ Status Lowerer::ValidateAlwaysFfMultiDrivers() const {
     if (!sid.IsValid() || sid.Index() >= design_.signals.size())
       return;
     const uint32_t lo = nt->slice_lsb;
-    sig_writes[sid.Index()].push_back(
-        BitRangeWrite{pidx, kind, lo, lo + std::max<uint32_t>(1u, nt->width) - 1u, loc});
+    sig_writes[sid.Index()].push_back(BitRangeWrite{
+        .proc_idx = pidx,
+        .kind = kind,
+        .slice = SliceRange{.lo = lo, .hi = lo + std::max<uint32_t>(1u, nt->width) - 1u},
+        .loc = loc,
+    });
   };
   for (size_t pi = 0; pi < design_.processes.size(); ++pi) {
     if (var_init_proc_ids_.contains(static_cast<uint32_t>(pi)))
@@ -264,8 +485,8 @@ Status Lowerer::ValidateAlwaysFfMultiDrivers() const {
       if (writes[i].kind != ir::SimProcessKind::kAlwaysFf)
         continue;
       for (size_t j = 0; j < writes.size(); ++j) {
-        if (writes[i].proc_idx == writes[j].proc_idx || writes[i].lo > writes[j].hi ||
-            writes[j].lo > writes[i].hi)
+        if (writes[i].proc_idx == writes[j].proc_idx ||
+            !SliceRangesOverlap(writes[i].slice, writes[j].slice))
           continue;
         SVPP_RETURN_IF_ERROR(report_multi("variable", design_.signals[sig_idx].name,
                                           writes[j].loc.IsKnown() ? writes[j].loc : writes[i].loc));
@@ -283,8 +504,19 @@ Status Lowerer::ValidateAlwaysFfMultiDrivers() const {
         continue;
       for (size_t j = 0; j < writes.size(); ++j) {
         if (writes[i].proc_idx == writes[j].proc_idx ||
-            (writes[i].const_elem && writes[j].const_elem &&
-             *writes[i].const_elem != *writes[j].const_elem))
+            !SliceRangesOverlap(writes[i].elem_slice, writes[j].elem_slice))
+          continue;
+        bool idx_disjoint = false;
+        const size_t n_dims =
+            std::min(writes[i].const_indices.size(), writes[j].const_indices.size());
+        for (size_t d = 0u; d < n_dims; ++d) {
+          if (writes[i].const_indices[d].has_value() && writes[j].const_indices[d].has_value() &&
+              *writes[i].const_indices[d] != *writes[j].const_indices[d]) {
+            idx_disjoint = true;
+            break;
+          }
+        }
+        if (idx_disjoint)
           continue;
         SVPP_RETURN_IF_ERROR(report_multi("array", design_.arrays[arr_idx].name,
                                           writes[j].loc.IsKnown() ? writes[j].loc : writes[i].loc));
@@ -562,212 +794,6 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerNestedHvlIndexLval(const la
                                     : (is_cls ? ir::HvlKind::kClassObject : ir::HvlKind::kNone))),
       .class_id = is_cls ? cid : ClassId::Invalid(),
   });
-}
-
-ir::ConstraintExprPtr CloneConstraintExpr(const ir::ConstraintExpr& ce) {
-  auto mk = [&](ir::ConstraintExprVariant v) {
-    return std::make_shared<ir::ConstraintExpr>(
-        ir::ConstraintExpr{.node = std::move(v), .loc = ce.loc});
-  };
-  auto c = [](const ir::ConstraintExprPtr& p) -> ir::ConstraintExprPtr {
-    return p ? CloneConstraintExpr(*p) : nullptr;
-  };
-  return std::visit(
-      [&](const auto& n) -> ir::ConstraintExprPtr {
-        using T = std::decay_t<decltype(n)>;
-        if constexpr (std::is_same_v<T, ir::CConstExpr> || std::is_same_v<T, ir::CVarRefExpr> ||
-                      std::is_same_v<T, ir::CArraySizeExpr>)
-          return mk(n);
-        else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>)
-          return mk(ir::CArrayIndexExpr{n.array_name, c(n.index), n.elem_width, n.elem_signed,
-                                        n.field_suffix});
-        else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>)
-          return mk(ir::CArrayReduceExpr{n.array_name, n.op, c(n.with_expr), n.item_var,
-                                         n.index_var, n.elem_width, n.elem_signed, n.is_obj_array});
-        else if constexpr (std::is_same_v<T, ir::CUnaryExpr>)
-          return mk(ir::CUnaryExpr{n.op, c(n.operand)});
-        else if constexpr (std::is_same_v<T, ir::CBinaryExpr>)
-          return mk(ir::CBinaryExpr{n.op, c(n.lhs), c(n.rhs)});
-        else if constexpr (std::is_same_v<T, ir::CTernaryExpr>)
-          return mk(ir::CTernaryExpr{c(n.cond), c(n.then_expr), c(n.else_expr)});
-        else if constexpr (std::is_same_v<T, ir::CSliceExpr>)
-          return mk(ir::CSliceExpr{c(n.base), n.msb, n.lsb});
-        else if constexpr (std::is_same_v<T, ir::CCastExpr>)
-          return mk(ir::CCastExpr{n.target_width, n.target_signed, c(n.operand)});
-        else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>)
-          return mk(ir::CSysFuncExpr{n.kind, c(n.arg)});
-        else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>)
-          return mk(ir::CLoopFoldExpr{n.iter_var, n.iter_width, n.iter_signed, c(n.init_expr),
-                                      c(n.limit_expr), n.cond_op, n.cond_signed, n.cmp_width,
-                                      c(n.step_expr), n.acc_var, n.result_width, n.result_signed,
-                                      n.reverse_fold, c(n.init_acc), c(n.body_expr), n.max_iters});
-        else {
-          ir::CInsideExpr out{.value = c(n.value), .ranges = {}};
-          for (const auto& r : n.ranges)
-            out.ranges.push_back({c(r.low), c(r.high), r.is_tol_plus_minus, r.is_tol_plus_pct});
-          return mk(std::move(out));
-        }
-      },
-      ce.node);
-}
-
-uint32_t InferConstraintExprWidth(const ir::ConstraintExpr& ce) noexcept;
-
-namespace {
-ir::ConstraintExprPtr MkCrv(ir::ConstraintExprVariant v, SourceLoc loc) {
-  return std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{.node = std::move(v), .loc = loc});
-}
-}  // namespace
-
-std::optional<int64_t> CrvPureConstI64(const ir::ConstraintExprPtr& e) noexcept {
-  const auto* ce = e ? std::get_if<ir::CConstExpr>(&e->node) : nullptr;
-  const auto u = (ce && ce->value.IsKnown()) ? ce->value.Resize(64u, ce->value.IsSigned()).ToU64()
-                                             : std::nullopt;
-  return u ? std::optional<int64_t>(static_cast<int64_t>(*u)) : std::nullopt;
-}
-
-ir::ConstraintExprPtr CrvPureFoldU(ir::CUnaryOp op, ir::ConstraintExprPtr opnd, SourceLoc loc) {
-  const auto* ce = std::get_if<ir::CConstExpr>(&opnd->node);
-  if (ce && ce->value.IsKnown() && ce->value.Width() <= 64u) {
-    if (op == ir::CUnaryOp::kPlus)
-      return opnd;
-    if (const auto u = ce->value.Resize(64u, ce->value.IsSigned()).ToU64()) {
-      const uint32_t w = std::max<uint32_t>(1u, ce->value.Width());
-      const uint64_t m = (w >= 64u) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1u), r = *u & m;
-      using U = ir::CUnaryOp;
-      if (op == U::kMinus || op == U::kBitNot)
-        return MkCrv(ir::CConstExpr{Logic4::FromU64(w, ((op == U::kMinus) ? (~r + 1u) : ~r) & m,
-                                                    ce->value.IsSigned())},
-                     loc);
-      const bool b = (op == U::kLogNot || op == U::kRedNor) ? !r
-                     : (op == U::kRedAnd)                   ? (r == m)
-                     : (op == U::kRedNand)                  ? (r != m)
-                     : (op == U::kRedOr)                    ? (r != 0u)
-                     : (op == U::kRedXor)                   ? ((std::popcount(r) & 1) != 0)
-                                                            : ((std::popcount(r) & 1) == 0);
-      return MkCrv(ir::CConstExpr{Logic4::FromU64(1u, b, false)}, loc);
-    }
-  }
-  return MkCrv(ir::CUnaryExpr{op, std::move(opnd)}, loc);
-}
-
-ir::ConstraintExprPtr CrvPureFoldB(ir::CBinaryOp op, ir::ConstraintExprPtr lhs,
-                                   ir::ConstraintExprPtr rhs, SourceLoc loc) {
-  const auto* lc = std::get_if<ir::CConstExpr>(&lhs->node);
-  const auto* rc = std::get_if<ir::CConstExpr>(&rhs->node);
-  if (lc && rc && lc->value.IsKnown() && rc->value.IsKnown() && lc->value.Width() <= 64u &&
-      rc->value.Width() <= 64u) {
-    const uint32_t w = std::max(lc->value.Width(), rc->value.Width()), lw = lc->value.Width();
-    const bool sgn = lc->value.IsSigned() && rc->value.IsSigned();
-    const auto lu = lc->value.Resize(64u, sgn).ToU64(), ru = rc->value.Resize(64u, sgn).ToU64();
-    if (lu && ru) {
-      const uint64_t a = *lu, b = *ru, lm = (lw >= 64u) ? ~uint64_t{0} : ((uint64_t{1} << lw) - 1u);
-      const auto sa = static_cast<int64_t>(a), sb = static_cast<int64_t>(b);
-      using O = ir::CBinaryOp;
-      if (op >= O::kLogAnd && op <= O::kGe) {
-        const bool v = (op == O::kLogAnd)    ? (a && b)
-                       : (op == O::kLogOr)   ? (a || b)
-                       : (op == O::kImplies) ? (!a || b)
-                       : (op == O::kIff)     ? ((a != 0u) == (b != 0u))
-                       : (op == O::kEq)      ? (a == b)
-                       : (op == O::kNeq)     ? (a != b)
-                       : (op == O::kLt)      ? (sgn ? sa < sb : a < b)
-                       : (op == O::kLe)      ? (sgn ? sa <= sb : a <= b)
-                       : (op == O::kGt)      ? (sgn ? sa > sb : a > b)
-                                             : (sgn ? sa >= sb : a >= b);
-        return MkCrv(ir::CConstExpr{Logic4::FromU64(1u, v, false)}, loc);
-      }
-      if (op >= O::kShl) {
-        const auto sl = lc->value.Resize(64u, lc->value.IsSigned()).ToU64();
-        const auto sr = rc->value.Resize(64u, false).ToU64();
-        if (!sl || !sr)
-          return MkCrv(ir::CBinaryExpr{op, std::move(lhs), std::move(rhs)}, loc);
-        const uint64_t sh = *sr;
-        const auto ssa = static_cast<int64_t>(*sl);
-        const uint64_t v = (op == O::kShl || op == O::kAShl) ? (sh >= 64u ? 0u : (*sl << sh))
-                           : (op == O::kAShr && lc->value.IsSigned())
-                               ? static_cast<uint64_t>(sh >= 64u ? (ssa < 0 ? -1 : 0) : (ssa >> sh))
-                               : (sh >= 64u ? 0u : ((*sl & lm) >> sh));
-        return MkCrv(ir::CConstExpr{Logic4::FromU64(lw, v, lc->value.IsSigned())}, loc);
-      }
-      if ((op != O::kDiv && op != O::kMod) || b != 0u) {
-        const bool md = (sgn && sa == std::numeric_limits<int64_t>::min() && sb == -1);
-        const uint64_t v =
-            (op == O::kAdd)   ? (a + b)
-            : (op == O::kSub) ? (a - b)
-            : (op == O::kMul) ? (a * b)
-            : (op == O::kDiv)
-                ? (md ? static_cast<uint64_t>(sa) : (sgn ? static_cast<uint64_t>(sa / sb) : a / b))
-            : (op == O::kMod)    ? (md ? 0u : (sgn ? static_cast<uint64_t>(sa % sb) : a % b))
-            : (op == O::kBitAnd) ? (a & b)
-            : (op == O::kBitOr)  ? (a | b)
-            : (op == O::kBitXor) ? (a ^ b)
-                                 : ~(a ^ b);
-        return MkCrv(ir::CConstExpr{Logic4::FromU64(w, v, sgn)}, loc);
-      }
-    }
-  }
-  return MkCrv(ir::CBinaryExpr{op, std::move(lhs), std::move(rhs)}, loc);
-}
-
-ir::ConstraintExprPtr CrvPureFoldT(ir::ConstraintExprPtr c, ir::ConstraintExprPtr t,
-                                   ir::ConstraintExprPtr e, SourceLoc loc) {
-  if (const auto cv = CrvPureConstI64(c))
-    return *cv ? std::move(t) : std::move(e);
-  return MkCrv(ir::CTernaryExpr{std::move(c), std::move(t), std::move(e)}, loc);
-}
-
-ir::ConstraintExprPtr CrvPureFoldSlice(ir::ConstraintExprPtr base, uint32_t msb, uint32_t lsb,
-                                       SourceLoc loc) {
-  if (msb < lsb)
-    std::swap(msb, lsb);
-  const uint32_t sw = msb - lsb + 1u;
-  if (const auto* ce = std::get_if<ir::CConstExpr>(&base->node); ce && ce->value.IsKnown()) {
-    Logic4 out = Logic4::Zero(sw, false);
-    for (uint32_t b = 0u; b < sw; ++b)
-      out.SetBit(b, (lsb + b < ce->value.Width()) ? ce->value.Bit(lsb + b) : Bit4::kZero);
-    return MkCrv(ir::CConstExpr{std::move(out)}, loc);
-  }
-  return MkCrv(ir::CSliceExpr{std::move(base), msb, lsb}, loc);
-}
-
-ir::ConstraintExprPtr CrvPureCastFor(ir::ConstraintExprPtr val, uint32_t w, bool sgn) {
-  if (!val || w == 0u || w > 4096u)
-    return val;
-  if (const auto* ce = std::get_if<ir::CConstExpr>(&val->node); ce && ce->value.IsKnown())
-    return MkCrv(ir::CConstExpr{ce->value.Resize(w, ce->value.IsSigned()).Resize(w, sgn)},
-                 val->loc);
-  if (const auto* cc = std::get_if<ir::CCastExpr>(&val->node);
-      cc && cc->target_width == w && cc->target_signed == sgn)
-    return val;
-  const SourceLoc vloc = val->loc;
-  return MkCrv(ir::CCastExpr{w, sgn, std::move(val)}, vloc);
-}
-
-ir::ConstraintExprPtr CrvPureMatchCasezLit(const ir::ConstraintExprPtr& sel, const lang::Expr& pat,
-                                           bool allow_x) {
-  const auto* lit = std::get_if<lang::IntLiteralExpr>(&pat.node);
-  auto lv = lit ? Logic4::ParseSvLiteral(lit->raw) : std::nullopt;
-  if (!lv || lv->IsKnown())
-    return nullptr;
-  const uint32_t pw = std::max<uint32_t>({1u, lv->Width(), InferConstraintExprWidth(*sel)});
-  Logic4 msk = Logic4::Zero(pw, false), val = Logic4::Zero(pw, false);
-  for (uint32_t b = 0u; b < pw; ++b) {
-    const Bit4 bit = (b < lv->Width()) ? lv->Bit(b) : Bit4::kZero;
-    if (bit == Bit4::kX) {
-      if (!allow_x)
-        return MkCrv(ir::CConstExpr{Logic4::Zero(1u, false)}, pat.loc);
-      continue;
-    }
-    if (bit != Bit4::kZ) {
-      msk.SetBit(b, Bit4::kOne);
-      val.SetBit(b, bit);
-    }
-  }
-  return CrvPureFoldB(ir::CBinaryOp::kEq,
-                      CrvPureFoldB(ir::CBinaryOp::kBitAnd, CloneConstraintExpr(*sel),
-                                   MkCrv(ir::CConstExpr{msk}, pat.loc), pat.loc),
-                      MkCrv(ir::CConstExpr{val}, pat.loc), pat.loc);
 }
 
 }  // namespace svpp::frontend::detail

@@ -250,16 +250,28 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
       }
     }
     // Register local module functions/tasks (skipping out-of-block `Class::method`).
-    for (const lang::SubprogramDecl* sub : ctx.elab->Subprograms()) {
+    const auto& sub_list = ctx.elab->Subprograms();
+    const auto& sub_gctxs = ctx.elab->SubprogramGenCtxs();
+    for (size_t si = 0; si < sub_list.size(); ++si) {
+      const lang::SubprogramDecl* sub = sub_list[si];
       if (sub->name.find("::") != std::string::npos) {
         continue;
       }
-      const std::string fpath = ctx.elab->full_path + "." + sub->name;
-      const uint32_t id = RegisterSubprogramStub(fpath, sidx, *sub);
-      ctx.subprograms.insert_or_assign(sub->name, id);
-      design_.scopes[ctx.scope_id.Index()].subprograms.insert_or_assign(sub->name, id);
-      pending_subprograms_.push_back(
-          PendingSubprogram{.id = id, .scope_idx = sidx, .pkg_name = {}, .decl = sub});
+      const std::shared_ptr<const lang::GenerateContext> gctx =
+          (si < sub_gctxs.size()) ? sub_gctxs[si] : std::shared_ptr<const lang::GenerateContext>{};
+      const bool has_pfx = gctx != nullptr && !gctx->prefix.empty();
+      const std::string pfx_name = has_pfx ? (gctx->prefix + "." + sub->name) : sub->name;
+      const ScopedGenCtx stub_gen_guard(active_gen_ctx_, active_gen_scope_, gctx.get(), sidx);
+      const uint32_t id = RegisterSubprogramStub(ctx.elab->full_path + "." + pfx_name, sidx, *sub);
+      if (has_pfx) {
+        ctx.subprograms.insert_or_assign(pfx_name, id);
+        design_.scopes[ctx.scope_id.Index()].subprograms.insert_or_assign(pfx_name, id);
+      } else {
+        ctx.subprograms.insert_or_assign(sub->name, id);
+        design_.scopes[ctx.scope_id.Index()].subprograms.insert_or_assign(sub->name, id);
+      }
+      pending_subprograms_.push_back(PendingSubprogram{
+          .id = id, .scope_idx = sidx, .pkg_name = {}, .decl = sub, .gen_ctx = gctx});
     }
     // Register local module DPI-C imports (`import "DPI-C" ...`).
     for (const lang::DpiImportDecl* dpi : ctx.elab->DpiDecls()) {
@@ -471,6 +483,16 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
 
 Status Lowerer::LowerAllSubprogramBodies() {
   for (const PendingSubprogram& ps : pending_subprograms_) {
+    bool soft_mixin = false;
+    if (ps.owner_class.IsValid() && IsUnspecializedTemplate(ps.owner_class)) {
+      const lang::ClassDecl* owner_cls = class_ast_by_id_[ps.owner_class.Index()];
+      const bool base_ok = design_.classes[ps.owner_class.Index()].base_class.IsValid();
+      if (owner_cls != nullptr && !owner_cls->base_name.empty() && !base_ok) {
+        continue;
+      }
+      soft_mixin = (owner_cls != nullptr && IsMixinTypeParamTemplate(*owner_cls));
+    }
+    const size_t saved_gi = global_inits_.size();
     ir::SimSubprogram& ir_sub = design_.subprograms[ps.id];
     const std::string eff_pkg =
         !ps.pkg_name.empty()
@@ -488,6 +510,8 @@ Status Lowerer::LowerAllSubprogramBodies() {
     fb.local_imports.assign(sub.local_imports.begin(), sub.local_imports.end());
     const ScopedClassCtx sub_cls_guard(current_class_, ps.owner_class);
     const ScopedPkgCtx sub_pkg_guard(current_pkg_ctx_, eff_pkg);
+    const ScopedGenCtx sub_gen_guard(active_gen_ctx_, active_gen_scope_, ps.gen_ctx.get(),
+                                     ps.scope_idx);
     const ScopedValue sub_imp_guard(
         active_local_imports_,
         static_cast<const std::vector<lang::ImportDecl>*>(&fb.local_imports));
@@ -499,31 +523,26 @@ Status Lowerer::LowerAllSubprogramBodies() {
                            const lang::CompactVector<lang::RangeDim>& vdims,
                            const lang::ResolvedType& rt) -> uint32_t {
       size_t td_n = rt.unpacked_dims.size();
-      if (td_n == 0u) {
-        if (const auto* u = LookupTypedefUnpackedDims(dt, ps.scope_idx); u != nullptr) {
+      if (td_n == 0u)
+        if (const auto* u = LookupTypedefUnpackedDims(dt, ps.scope_idx))
           td_n = u->size();
-        }
-      }
       return static_cast<uint32_t>(vdims.size() + td_n);
     };
     auto resolve_local_td = [&](const lang::TypedefDecl& td) -> lang::ResolvedType {
       auto type = ResolveDataTypeFull(td.type, ps.scope_idx);
-      for (const lang::RangeDim& ud : td.unpacked_dims) {
+      for (const lang::RangeDim& ud : td.unpacked_dims)
         if (ud.kind == lang::RangeDim::Kind::kQueue || ud.kind == lang::RangeDim::Kind::kDynamic ||
-            ud.kind == lang::RangeDim::Kind::kAssociative) {
+            ud.kind == lang::RangeDim::Kind::kAssociative)
           type.unpacked_dims.push_back(
               lang::ResolvedUnpackedDim{.kind = ud.kind, .assoc_key_type = ud.assoc_key_type});
-        }
-      }
       return type;
     };
-    for (const lang::TypedefDecl& td : sub.local_typedefs) {
+    for (const lang::TypedefDecl& td : sub.local_typedefs)
       if (!td.name.empty()) {
         auto type = resolve_local_td(td);
         BindLocalEnumLiterals(type, &fb);
         block_typedefs_.insert_or_assign(td.name, std::move(type));
       }
-    }
 
     // Slot 0: implicit function-name return variable (IEEE 1800 §13.4.1).
     if (!ir_sub.returns_void) {
@@ -654,20 +673,13 @@ Status Lowerer::LowerAllSubprogramBodies() {
         // Persistent static variable backed by a hidden `SimSignal` in `StateBuffer`!
         const SignalId ssid = RegisterStaticLocalSignal(
             lv, lrt, sub.name + "." + lv.name, ir_sub.full_path + "." + lv.name, ps.scope_idx);
-        fb.EraseLocalParam(lv.name);
-        fb.slot_by_name.erase(lv.name);
-        fb.type_by_name.erase(lv.name);
-        fb.static_arrays.erase(lv.name);
-        fb.static_signals.insert_or_assign(lv.name, ssid);
-        fb.static_types.insert_or_assign(lv.name, lrt);
-        fb.static_sig_unpacked_dims[ssid.raw] = total_udims(lv.type, lv.unpacked_dims, lrt);
         if (ps.owner_class.IsValid() && ps.owner_class.Index() < design_.classes.size()) {
           design_.classes[ps.owner_class.Index()].static_fields.emplace(sub.name + "." + lv.name,
                                                                         ssid);
         }
         // IEEE 1800-2023 §6.21: Static local variables with non-constant initializers
-        // (e.g., `static uvm_printer_element_proxy proxy = new("proxy");`, strings, queues,
-        // or expressions) execute once before any `initial` block.
+        // execute once before any `initial` block. Snapshot prior static locals before inserting
+        // `lv.name` so `static int a = f(); static int b = a + 1;` resolves cleanly.
         if (lv.init != nullptr) {
           const ir::SimSignal& ssig = design_.signals[ssid.Index()];
           const bool folded_const =
@@ -675,15 +687,25 @@ Status Lowerer::LowerAllSubprogramBodies() {
               ((lrt.kind == lang::BaseTypeKind::kReal &&
                 std::holds_alternative<lang::RealLiteralExpr>(lv.init->node)) ||
                (lrt.kind != lang::BaseTypeKind::kReal && has_const_init));
-          const bool is_unspecialized_template = IsUnspecializedTemplate(ps.owner_class);
-          if (!folded_const && !is_unspecialized_template) {
+          if (!folded_const && !IsUnspecializedTemplate(ps.owner_class)) {
             global_inits_.push_back({.decl = &lv,
                                      .signal = ssid,
                                      .pkg_name = eff_pkg,
                                      .owner_class = ps.owner_class,
-                                     .scope_idx = ps.scope_idx});
+                                     .scope_idx = ps.scope_idx,
+                                     .gen_ctx = ps.gen_ctx,
+                                     .local_static_signals = fb.static_signals,
+                                     .local_static_types = fb.static_types,
+                                     .local_val_params = fb.local_val_params});
           }
         }
+        fb.EraseLocalParam(lv.name);
+        fb.slot_by_name.erase(lv.name);
+        fb.type_by_name.erase(lv.name);
+        fb.static_arrays.erase(lv.name);
+        fb.static_signals.insert_or_assign(lv.name, ssid);
+        fb.static_types.insert_or_assign(lv.name, lrt);
+        fb.static_sig_unpacked_dims[ssid.raw] = total_udims(lv.type, lv.unpacked_dims, lrt);
       } else {
         const uint32_t slot = AddLocalSlot(
             fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, ps.scope_idx, lv.name),
@@ -724,9 +746,8 @@ Status Lowerer::LowerAllSubprogramBodies() {
             }
           }
           if (!init_res.has_value()) {
-            if (!Recovering()) {
+            if (!Recovering())
               return std::unexpected(std::move(init_res).error());
-            }
             RecordLowerError(init_res.error());
             continue;
           }
@@ -744,15 +765,27 @@ Status Lowerer::LowerAllSubprogramBodies() {
     const bool is_class_ctor =
         ps.owner_class.IsValid() && (sub.name == "new" || sub.name.ends_with("::new"));
     if (is_class_ctor) {
-      SVPP_RETURN_IF_ERROR(LowerConstructorBody(ps, fb, ir_sub));
+      auto cr = LowerConstructorBody(ps, fb, ir_sub);
+      if (!cr.has_value()) {
+        if (soft_mixin) {
+          ir_sub.body.clear();
+          global_inits_.resize(saved_gi);
+          continue;
+        }
+        return std::unexpected(std::move(cr).error());
+      }
     } else {
       for (const lang::StmtPtr& st : sub.body) {
         const ScopedClassCtx cls_guard(current_class_, ps.owner_class);
         auto st_res = LowerStmt(*st, ps.scope_idx, &fb, eff_pkg);
         if (!st_res.has_value()) {
-          if (!Recovering()) {
-            return std::unexpected(std::move(st_res).error());
+          if (soft_mixin) {
+            ir_sub.body.clear();
+            global_inits_.resize(saved_gi);
+            break;
           }
+          if (!Recovering())
+            return std::unexpected(std::move(st_res).error());
           RecordLowerError(st_res.error());
           continue;
         }

@@ -11,18 +11,11 @@
 #include <unordered_set>
 
 #include "elab_bind_gen.hpp"
+#include "lower_crv_util.hpp"
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
 
-struct ResolvedCrvFieldChain {
-  std::string dotted_name;
-  const ir::ClassFieldMeta* leaf = nullptr;
-};
-
-std::optional<ResolvedCrvFieldChain> ResolveCrvFieldChain(
-    const lang::Expr& expr, const ir::SimClassDef* root_cls,
-    const std::vector<ir::SimClassDef>& classes);
 std::string StripActiveRandReceiverPrefix(std::string_view arr_name,
                                           const ir::SimClassDef* root_cls);
 
@@ -279,14 +272,22 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
           dc.target = std::move(tgt);
           dc.is_soft = node.is_soft;
           for (const lang::AstDistItem& di : node.items) {
-            SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr lo,
-                                  LowerConstraintExpr(*di.low, target_cls, adhoc_fields, sidx, fb,
-                                                      pkg_ctx, iter_vars, captures));
+            ir::ConstraintExprPtr lo;
+            if (di.high != nullptr && std::holds_alternative<lang::DollarExpr>(di.low->node)) {
+              lo = MakeConstraintDollarBound(*dc.target, false, di.low->loc);
+            } else {
+              SVPP_ASSIGN_OR_RETURN(lo, LowerConstraintExpr(*di.low, target_cls, adhoc_fields, sidx,
+                                                            fb, pkg_ctx, iter_vars, captures));
+            }
             ir::ConstraintExprPtr hi;
             if (di.high != nullptr) {
-              SVPP_ASSIGN_OR_RETURN(
-                  hi, LowerConstraintExpr(*di.high, target_cls, adhoc_fields, sidx, fb, pkg_ctx,
-                                          iter_vars, captures));
+              if (std::holds_alternative<lang::DollarExpr>(di.high->node)) {
+                hi = MakeConstraintDollarBound(*dc.target, true, di.high->loc);
+              } else {
+                SVPP_ASSIGN_OR_RETURN(
+                    hi, LowerConstraintExpr(*di.high, target_cls, adhoc_fields, sidx, fb, pkg_ctx,
+                                            iter_vars, captures));
+              }
             }
             SVPP_ASSIGN_OR_RETURN(ir::ConstraintExprPtr w,
                                   LowerConstraintExpr(*di.weight, target_cls, adhoc_fields, sidx,
@@ -533,14 +534,15 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
         auto set_hvl_array_meta = [&](ir::HvlKind hk, ClassId cid, ir::HvlKind ek, bool estr,
                                       bool ereal, uint32_t fsz, int64_t flo, bool fdesc,
                                       uint32_t ew, bool esgn, bool elem_type_ok) {
-          const bool supported_hk = (hk == ir::HvlKind::kDynArray || hk == ir::HvlKind::kQueue ||
-                                     (hk == ir::HvlKind::kFixedArrayRef && fsz > 0u));
+          const bool supported_hk =
+              (hk == ir::HvlKind::kDynArray || hk == ir::HvlKind::kQueue ||
+               hk == ir::HvlKind::kAssocArray || (hk == ir::HvlKind::kFixedArrayRef && fsz > 0u));
           if (elem_type_ok && supported_hk && !cid.IsValid() && ek == ir::HvlKind::kNone && !estr &&
               !ereal) {
             const uint32_t elem_w = std::max<uint32_t>(1u, ew);
             decl.is_array = true;
-            decl.is_dynamic_array = (fsz == 0u);
-            decl.fixed_array_size = fsz;
+            decl.is_dynamic_array = (hk != ir::HvlKind::kAssocArray && fsz == 0u);
+            decl.fixed_array_size = (hk == ir::HvlKind::kAssocArray) ? 0u : fsz;
             decl.fixed_array_lo = flo;
             decl.fixed_array_descending = fdesc;
             decl.elem_width = elem_w;
@@ -619,7 +621,8 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
               const ir::ClassFieldMeta& fm = ocdef->fields[fit->second];
               const bool is_arr_q = fm.is_array || fm.hvl_kind == ir::HvlKind::kDynArray ||
                                     fm.hvl_kind == ir::HvlKind::kQueue;
-              is_array_target = is_arr_q || fm.hvl_kind == ir::HvlKind::kAssocArray;
+              const bool is_assoc = (fm.hvl_kind == ir::HvlKind::kAssocArray);
+              is_array_target = is_arr_q || is_assoc;
               bool ok_elem = !fm.hvl_elem_is_handle && !fm.hvl_elem_is_real &&
                              fm.embedded_handle_offsets.empty() && fm.unpacked_dims.size() <= 1u;
               if (ok_elem && ocdef->id.Index() < class_field_types_.size()) {
@@ -628,12 +631,13 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
                   ok_elem = is_rand_packable_elem_type(tit->second);
                 }
               }
-              if (ok_elem && is_arr_q && !fm.class_id.IsValid() &&
+              if (ok_elem && is_array_target && !fm.class_id.IsValid() &&
                   fm.hvl_elem_kind == ir::HvlKind::kNone && !fm.hvl_elem_is_string) {
                 const uint32_t elem_w = std::max<uint32_t>(1u, fm.elem_width);
-                const uint32_t flat_sz = ComputeFlattenedFixedArraySize(fm);
+                const uint32_t flat_sz = is_assoc ? 0u : ComputeFlattenedFixedArraySize(fm);
                 decl.is_array = true;
-                decl.is_dynamic_array = fm.is_dynamic_array || (fm.hvl_kind == ir::HvlKind::kQueue);
+                decl.is_dynamic_array =
+                    !is_assoc && (fm.is_dynamic_array || fm.hvl_kind == ir::HvlKind::kQueue);
                 decl.fixed_array_size = flat_sz;
                 decl.fixed_array_lo = fm.fixed_array_lo;
                 decl.fixed_array_descending = fm.fixed_array_descending;

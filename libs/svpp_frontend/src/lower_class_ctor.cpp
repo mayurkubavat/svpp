@@ -280,6 +280,15 @@ Status Lowerer::LowerConstructorBody(const PendingSubprogram& ps, LocalFrameBuil
 
 Status Lowerer::LowerSynthesizedConstructors() {
   for (const SynthesizedCtor& sc : synthesized_ctors_) {
+    bool soft_mixin = false;
+    if (sc.class_id.IsValid() && IsUnspecializedTemplate(sc.class_id)) {
+      const lang::ClassDecl* owner_cls = class_ast_by_id_[sc.class_id.Index()];
+      const bool base_ok = design_.classes[sc.class_id.Index()].base_class.IsValid();
+      if (owner_cls != nullptr && !owner_cls->base_name.empty() && !base_ok) {
+        continue;
+      }
+      soft_mixin = (owner_cls != nullptr && IsMixinTypeParamTemplate(*owner_cls));
+    }
     ir::SimSubprogram& ir_sub = design_.subprograms[sc.sub_id];
     const ir::SimClassDef& cdef = design_.classes[sc.class_id.Index()];
     LocalFrameBuilder fb;
@@ -297,8 +306,14 @@ Status Lowerer::LowerSynthesizedConstructors() {
             ir::IrStmt{.node = std::move(implicit_sup), .loc = ir_sub.loc}));
       }
     }
-    SVPP_RETURN_IF_ERROR(
-        EmitOwnClassFieldInits(sc.class_id, sc.scope_idx, &fb, sc.pkg_name, ir_sub.body));
+    auto finit = EmitOwnClassFieldInits(sc.class_id, sc.scope_idx, &fb, sc.pkg_name, ir_sub.body);
+    if (!finit.has_value()) {
+      if (soft_mixin) {
+        ir_sub.body.clear();
+        continue;
+      }
+      return std::unexpected(std::move(finit).error());
+    }
   }
   return OkStatus();
 }

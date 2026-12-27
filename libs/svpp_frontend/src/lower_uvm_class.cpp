@@ -137,6 +137,9 @@ std::string Lowerer::ResolveClassSpecMangledName(std::string_view base_name,
       (base_cid.IsValid() && base_cid.Index() < design_.classes.size())
           ? std::string_view(design_.classes[base_cid.Index()].name)
           : base_name;
+  if (base_cls != nullptr && base_cls->params.empty()) {
+    return std::string(fmt_base);
+  }
 
   const std::string base_pkg = (base_cid.IsValid() && base_cid.Index() < class_pkg_by_id_.size())
                                    ? class_pkg_by_id_[base_cid.Index()]
@@ -163,7 +166,7 @@ std::string Lowerer::ResolveClassSpecMangledName(std::string_view base_name,
     resolved.push_back(std::move(sa));
   }
   std::string raw = lang::FormatClassSpecMangledName(fmt_base, resolved);
-  if (base_cls == nullptr || base_cls->params.empty()) {
+  if (base_cls == nullptr) {
     return raw;
   }
 

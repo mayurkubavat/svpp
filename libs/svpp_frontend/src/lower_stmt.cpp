@@ -189,7 +189,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                     }
                   }
                 }
-                SVPP_RETURN_IF_ERROR(CheckStreamAssignment(init_lhs, *init_e));
+                SVPP_RETURN_IF_ERROR(CheckStreamAssignment(init_lhs, *init_e, fb));
                 blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
                     .node = ir::AssignIrStmt{.non_blocking = false,
                                              .lhs = std::move(init_lhs),
@@ -285,7 +285,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               }
             }
           }
-          SVPP_RETURN_IF_ERROR(CheckStreamAssignment(lhs, *rhs));
+          SVPP_RETURN_IF_ERROR(CheckStreamAssignment(lhs, *rhs, fb));
           if (node.compound_op.has_value()) {
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lhs_read,
                                   LowerExpr(*node.lhs, sidx, fb, nullptr, pkg_ctx));
@@ -307,7 +307,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           if (node.intra_cycle_delay != nullptr) {
             SVPP_ASSIGN_OR_RETURN(intra_cyc,
                                   LowerExpr(*node.intra_cycle_delay, sidx, fb, nullptr, pkg_ctx));
-            if (const auto drv_clk = ResolveClockingDriveClock(*node.lhs, sidx);
+            if (const auto drv_clk = ResolveClockingDriveClock(*node.lhs, sidx, fb);
                 drv_clk.has_value()) {
               intra_clk = drv_clk->first;
               intra_edge = drv_clk->second;

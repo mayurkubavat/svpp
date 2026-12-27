@@ -122,12 +122,18 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                                    node.lhs.width);
             CoerceAssignRhs(design, node.lhs, rhs);
             const bool is_stream_rhs = std::holds_alternative<ir::StreamIrExpr>(node.rhs->node);
-            if (is_stream_rhs && !rhs.is_string &&
+            const ir::HvlKind lhs_hk = ResolveLvalHvlKind(design, node.lhs);
+            if (is_stream_rhs && !rhs.is_string && lhs_hk == ir::HvlKind::kString) {
+              rhs.str = detail::UnpackBitsToString(rhs.logic);
+              rhs.is_string = true;
+            }
+            if (is_stream_rhs && lhs_hk != ir::HvlKind::kString &&
                 TryAssignStreamToCollection(design, state, node.lhs, rhs.logic,
                                             procs[pid.Index()].locals, now)) {
               // Stream unpacked directly into target queue or dynamic array.
             } else {
-              if (is_stream_rhs && !rhs.is_string && node.lhs.width > rhs.logic.Width()) {
+              if (is_stream_rhs && lhs_hk != ir::HvlKind::kString &&
+                  node.lhs.width > rhs.logic.Width()) {
                 rhs.logic =
                     rhs.logic.Resize(node.lhs.width, false).Shl(node.lhs.width - rhs.logic.Width());
               }

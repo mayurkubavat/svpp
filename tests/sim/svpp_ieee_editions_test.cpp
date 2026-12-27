@@ -12,6 +12,7 @@
 #include "sv/sema/design_index.hpp"
 #include "sv/sema/type_resolver.hpp"
 #include "svpp/frontend/lower.hpp"
+#include "svpp/sim/crv_port.hpp"
 #include "svpp/sim/kernel.hpp"
 
 namespace {
@@ -1335,6 +1336,415 @@ endmodule
     auto run = k.Run();
     ASSERT_TRUE(run.has_value()) << run.error().Format();
     EXPECT_EQ(run->stdout_text, "IFDEF_BOOL=15\n");
+  }
+}
+
+// =============================================================================
+// 7. CRV Dollar Bounds, std::randomize Assoc Arrays, Foreach Member Guard,
+//    Concat Force/Release, & Multi-Driver Stride Disjointness
+// =============================================================================
+
+class DeterministicArrayTestSolver final : public svpp::sim::ConstraintSolver {
+ public:
+  std::vector<svpp::sim::SolveRequest> requests;
+
+  [[nodiscard]] std::string_view BackendName() const noexcept override { return "test:det"; }
+  [[nodiscard]] svpp::Status RegisterClass(const svpp::ir::ConstraintClassIR&) noexcept override {
+    return svpp::OkStatus();
+  }
+  [[nodiscard]] svpp::Result<svpp::sim::SolveOutcome> Solve(
+      const svpp::sim::SolveRequest& req) noexcept override {
+    requests.push_back(req);
+    svpp::sim::SolveOutcome out;
+    out.sat = true;
+    for (const auto& f : req.adhoc_fields) {
+      if (!f.is_array) {
+        continue;
+      }
+      const auto it = req.array_values.find(f.name);
+      std::vector<svpp::Logic4> next;
+      if (it != req.array_values.end()) {
+        next.reserve(it->second.size());
+        for (size_t idx = 0u; idx < it->second.size(); ++idx) {
+          const uint64_t cur = it->second[idx].ToU64().value_or(0u);
+          next.push_back(svpp::Logic4::FromU64(f.elem_width, cur + 100u + idx, f.elem_signed));
+        }
+      }
+      out.array_assignments.insert_or_assign(f.name, std::move(next));
+    }
+    return out;
+  }
+  void SetSeed(uint32_t) noexcept override {}
+  void ResetObjectState(svpp::ObjectId) noexcept override {}
+  [[nodiscard]] std::shared_ptr<const svpp::sim::SolverSnapshotData> CaptureSnapshot()
+      const noexcept override {
+    return nullptr;
+  }
+  void RestoreSnapshot(
+      const std::shared_ptr<const svpp::sim::SolverSnapshotData>&) noexcept override {}
+  [[nodiscard]] const std::vector<svpp::sim::SolveOutcome>& RecentUnsatDiagnostics()
+      const noexcept override {
+    return unsat_;
+  }
+
+ private:
+  std::vector<svpp::sim::SolveOutcome> unsat_;
+};
+
+TEST(SvppIeeeEditionsTest, CrvDollarBoundsInDistAndInside) {
+  constexpr const char* kSrc = R"sv(
+class BoundsPkt;
+  rand bit [7:0] u8;
+  rand byte      s8;
+  constraint c_dist_u { u8 dist { [$:10] := 1, [64:$] := 1 }; }
+  constraint c_dist_s { s8 dist { [$:-10] := 1, [20:$] := 1 }; }
+  constraint c_in_u   { u8 inside { [$:2], [10:$] }; }
+  constraint c_in_s   { s8 inside { [$:-5], [10:$] }; }
+endclass
+module top;
+  BoundsPkt p;
+endmodule
+)sv";
+  auto res = CompileSv(kSrc, "crv_dollar_bounds.sv", LrmEdition::kSv2023, EditionPolicy::All(),
+                       /*enable_crv=*/true);
+  ASSERT_TRUE(res.Ok()) << FormatDiags(res);
+  ASSERT_TRUE(res.design.has_value());
+  ASSERT_EQ(res.design->constraint_classes.size(), 1u);
+
+  const auto& cc = res.design->constraint_classes[0];
+  auto as_i64 = [](const svpp::ir::ConstraintExprPtr& e) -> std::optional<int64_t> {
+    if (!e) {
+      return std::nullopt;
+    }
+    const auto* ce = std::get_if<svpp::ir::CConstExpr>(&e->node);
+    if (!ce || !ce->value.IsKnown()) {
+      return std::nullopt;
+    }
+    return static_cast<int64_t>(ce->value.Resize(64u, ce->value.IsSigned()).ToU64().value_or(0u));
+  };
+
+  bool checked_dist_u = false;
+  bool checked_dist_s = false;
+  bool checked_in_u = false;
+  bool checked_in_s = false;
+  for (const auto& blk : cc.constraints) {
+    ASSERT_EQ(blk.items.size(), 1u);
+    if (blk.name == "c_dist_u") {
+      const auto* dc = std::get_if<svpp::ir::DistConstraintItem>(&blk.items[0].node);
+      ASSERT_NE(dc, nullptr);
+      ASSERT_EQ(dc->items.size(), 2u);
+      EXPECT_EQ(as_i64(dc->items[0].low), 0);
+      EXPECT_EQ(as_i64(dc->items[1].high), 255);
+      checked_dist_u = true;
+    } else if (blk.name == "c_dist_s") {
+      const auto* dc = std::get_if<svpp::ir::DistConstraintItem>(&blk.items[0].node);
+      ASSERT_NE(dc, nullptr);
+      ASSERT_EQ(dc->items.size(), 2u);
+      EXPECT_EQ(as_i64(dc->items[0].low), -128);
+      EXPECT_EQ(as_i64(dc->items[1].high), 127);
+      checked_dist_s = true;
+    } else if (blk.name == "c_in_u") {
+      const auto* ei = std::get_if<svpp::ir::ConstraintExprItem>(&blk.items[0].node);
+      ASSERT_NE(ei, nullptr);
+      const auto* ins = std::get_if<svpp::ir::CInsideExpr>(&ei->expr->node);
+      ASSERT_NE(ins, nullptr);
+      ASSERT_EQ(ins->ranges.size(), 2u);
+      EXPECT_EQ(as_i64(ins->ranges[0].low), 0);
+      EXPECT_EQ(as_i64(ins->ranges[1].high), 255);
+      checked_in_u = true;
+    } else if (blk.name == "c_in_s") {
+      const auto* ei = std::get_if<svpp::ir::ConstraintExprItem>(&blk.items[0].node);
+      ASSERT_NE(ei, nullptr);
+      const auto* ins = std::get_if<svpp::ir::CInsideExpr>(&ei->expr->node);
+      ASSERT_NE(ins, nullptr);
+      ASSERT_EQ(ins->ranges.size(), 2u);
+      EXPECT_EQ(as_i64(ins->ranges[0].low), -128);
+      EXPECT_EQ(as_i64(ins->ranges[1].high), 127);
+      checked_in_s = true;
+    }
+  }
+  EXPECT_TRUE(checked_dist_u);
+  EXPECT_TRUE(checked_dist_s);
+  EXPECT_TRUE(checked_in_u);
+  EXPECT_TRUE(checked_in_s);
+}
+
+TEST(SvppIeeeEditionsTest, StdRandomizeAssocArrayIntStringAndEmpty) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  int aa_int[int];
+  int aa_str[string];
+  int aa_empty[int];
+  int ok1, ok2, ok3;
+  initial begin
+    aa_int[10] = 3;
+    aa_int[2] = 1;
+    aa_int[5] = 2;
+    aa_str["beta"] = 20;
+    aa_str["alpha"] = 10;
+    ok1 = std::randomize(aa_int);
+    ok2 = std::randomize(aa_str);
+    ok3 = std::randomize(aa_empty);
+    $display("OK=%0d,%0d,%0d INT=%0d:%0d,%0d,%0d STR=%0d:%0d,%0d EMP=%0d",
+             ok1, ok2, ok3,
+             aa_int.num(), aa_int[2], aa_int[5], aa_int[10],
+             aa_str.num(), aa_str["alpha"], aa_str["beta"],
+             aa_empty.num());
+    $finish;
+  end
+endmodule
+)sv";
+  auto res = CompileSv(kSrc, "std_randomize_assoc.sv", LrmEdition::kSv2023, EditionPolicy::All(),
+                       /*enable_crv=*/true);
+  ASSERT_TRUE(res.Ok()) << FormatDiags(res);
+  ASSERT_TRUE(res.design.has_value());
+
+  DeterministicArrayTestSolver solver;
+  Kernel k(*res.design);
+  k.SetConstraintSolver(&solver);
+  auto run = k.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text, "OK=1,1,1 INT=3:101,103,105 STR=2:110,121 EMP=0\n");
+
+  ASSERT_EQ(solver.requests.size(), 3u);
+  for (const auto& req : solver.requests) {
+    ASSERT_EQ(req.adhoc_fields.size(), 1u);
+    EXPECT_TRUE(req.adhoc_fields[0].is_array);
+    EXPECT_FALSE(req.adhoc_fields[0].is_dynamic_array);
+    EXPECT_EQ(req.adhoc_fields[0].fixed_array_size, 0u);
+  }
+}
+
+TEST(SvppIeeeEditionsTest, CrvForeachMemberExprWithIterVarRejected) {
+  constexpr const char* kInlineSrc = R"sv(
+class Outer;
+  int x;
+endclass
+class Holder;
+  rand int arr[4];
+endclass
+module top;
+  Outer outer_objs[4];
+  int i = 0;
+  initial begin
+    automatic Holder h = new();
+    void'(h.randomize() with {
+      foreach (arr[i]) {
+        arr[i] == outer_objs[i].x;
+      }
+    });
+  end
+endmodule
+)sv";
+  auto inline_res = CompileSv(kInlineSrc, "crv_foreach_member_inline_rej.sv", LrmEdition::kSv2023,
+                              EditionPolicy::All(), /*enable_crv=*/true);
+  EXPECT_FALSE(inline_res.Ok()) << "expected foreach MemberExpr using iter var to fail";
+  EXPECT_NE(FormatDiags(inline_res).find("unsupported expression inside constraint"),
+            std::string::npos)
+      << FormatDiags(inline_res);
+
+  constexpr const char* kSizeSrc = R"sv(
+module top;
+  int q2d[4][$];
+  int arr[4];
+  int i = 0;
+  initial begin
+    void'(std::randomize(arr) with {
+      foreach (arr[i]) {
+        arr[i] < q2d[i].size();
+      }
+    });
+  end
+endmodule
+)sv";
+  auto size_res = CompileSv(kSizeSrc, "crv_foreach_size_iter_rej.sv", LrmEdition::kSv2023,
+                            EditionPolicy::All(), /*enable_crv=*/true);
+  EXPECT_FALSE(size_res.Ok()) << "expected foreach .size() using iter var to fail";
+}
+
+TEST(SvppIeeeEditionsTest, ConcatForceReleaseAndDynamicRhsTracking) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  logic [3:0] a;
+  logic [7:0] b;
+  logic [3:0] c;
+  logic [11:0] dyn_bus;
+  logic [3:0] pa, pb;
+
+  assign a = 4'h1;
+  assign b = 8'h52;
+  assign c = 4'h3;
+
+  initial begin
+    dyn_bus = 12'hDEF;
+    pa = 4'h0;
+    pb = 4'h0;
+    #1;
+    force {a, b[3:0], c} = 12'hABC;
+    #1;
+    $display("F1=%h_%h_%h", a, b, c);
+    release {a, b[3:0], c};
+    #1;
+    $display("R1=%h_%h_%h", a, b, c);
+    force {{a, b[3:0]}, c} = dyn_bus;
+    #1;
+    $display("F2=%h_%h_%h", a, b, c);
+    dyn_bus = 12'h789;
+    #1;
+    $display("F3=%h_%h_%h", a, b, c);
+    release {{a, b[3:0]}, c};
+    #1;
+    $display("R2=%h_%h_%h", a, b, c);
+    assign {pa, pb} = 8'h6E;
+    #1;
+    $display("PA=%h_%h", pa, pb);
+    deassign {pa, pb};
+    pa = 4'h4;
+    pb = 4'h5;
+    #1;
+    $display("DA=%h_%h", pa, pb);
+    $finish;
+  end
+endmodule
+)sv";
+  auto res = CompileSv(kSrc, "concat_force_release.sv");
+  ASSERT_TRUE(res.Ok()) << FormatDiags(res);
+  ASSERT_TRUE(res.design.has_value());
+  Kernel k(*res.design);
+  auto run = k.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text,
+            "F1=a_5b_c\n"
+            "R1=1_52_3\n"
+            "F2=d_5e_f\n"
+            "F3=7_58_9\n"
+            "R2=1_52_3\n"
+            "PA=6_e\n"
+            "DA=4_5\n");
+}
+
+TEST(SvppIeeeEditionsTest, AlwaysFfMultiDriverStrideAndMultiDimDisjointness) {
+  // Positive: disjoint struct fields on packed & unpacked arrays, mixed static/dynamic, and 2D.
+  {
+    constexpr const char* kOkSrc = R"sv(
+module top;
+  typedef struct packed {
+    logic [7:0] f1;
+    logic [7:0] f2;
+  } pair_t;
+
+  logic clk = 1'b0;
+  logic [1:0] idx = 2'd1;
+  pair_t [3:0] parr;
+  pair_t [3:0] mix_parr;
+  pair_t uarr [0:3];
+  pair_t uarr_static [0:3];
+  logic [7:0] mat [0:1][0:1];
+
+  always_ff @(posedge clk) begin
+    parr[idx].f1 <= 8'hA1;
+    mix_parr[0].f1 <= 8'hB1;
+    uarr[idx].f1 <= 8'hC1;
+    uarr_static[0].f1 <= 8'hD1;
+    mat[0][0] <= 8'hE1;
+  end
+
+  always_ff @(posedge clk) begin
+    parr[idx].f2 <= 8'hA2;
+    mix_parr[idx].f2 <= 8'hB2;
+    uarr[idx].f2 <= 8'hC2;
+    uarr_static[0].f2 <= 8'hD2;
+    mat[0][1] <= 8'hE2;
+  end
+
+  initial begin
+    #1 clk = 1'b1;
+    #1;
+    $display("MD_OK=%h_%h_%h_%h_%h_%h_%h_%h_%h_%h",
+             parr[1].f1, parr[1].f2, mix_parr[0].f1, mix_parr[1].f2,
+             uarr[1].f1, uarr[1].f2, uarr_static[0].f1, uarr_static[0].f2,
+             mat[0][0], mat[0][1]);
+    $finish;
+  end
+endmodule
+)sv";
+    auto ok = CompileSv(kOkSrc, "multidriver_disjoint_ok.sv");
+    ASSERT_TRUE(ok.Ok()) << FormatDiags(ok);
+    Kernel k(*ok.design);
+    auto run = k.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(run->stdout_text, "MD_OK=a1_a2_b1_b2_c1_c2_d1_d2_e1_e2\n");
+  }
+
+  // Negative 1: same field on packed array of structs with dynamic indices still overlaps.
+  {
+    constexpr const char* kBadPacked = R"sv(
+module top;
+  typedef struct packed { logic [7:0] f1; logic [7:0] f2; } pair_t;
+  logic clk = 1'b0;
+  logic [1:0] i = 2'd0, j = 2'd1;
+  pair_t [3:0] parr;
+  always_ff @(posedge clk) parr[i].f1 <= 8'h11;
+  always_ff @(posedge clk) parr[j].f1 <= 8'h22;
+endmodule
+)sv";
+    auto bad = CompileSv(kBadPacked, "multidriver_packed_overlap_bad.sv");
+    EXPECT_FALSE(bad.Ok()) << "expected packed array same-field overlap to fail";
+    EXPECT_NE(FormatDiags(bad).find("cannot be driven by another process"), std::string::npos)
+        << FormatDiags(bad);
+  }
+
+  // Negative 2: same field on unpacked array of structs with dynamic indices still overlaps.
+  {
+    constexpr const char* kBadUnpacked = R"sv(
+module top;
+  typedef struct packed { logic [7:0] f1; logic [7:0] f2; } pair_t;
+  logic clk = 1'b0;
+  logic [1:0] i = 2'd0, j = 2'd1;
+  pair_t uarr [0:3];
+  always_ff @(posedge clk) uarr[i].f1 <= 8'h11;
+  always_ff @(posedge clk) uarr[j].f1 <= 8'h22;
+endmodule
+)sv";
+    auto bad = CompileSv(kBadUnpacked, "multidriver_unpacked_overlap_bad.sv");
+    EXPECT_FALSE(bad.Ok()) << "expected unpacked array same-field overlap to fail";
+    EXPECT_NE(FormatDiags(bad).find("cannot be driven by another process"), std::string::npos)
+        << FormatDiags(bad);
+  }
+
+  // Negative 3: unaligned dynamic indexed part-select (`sig[i +: 8][0]` vs `sig[j +: 8][1]`).
+  {
+    constexpr const char* kBadUnaligned = R"sv(
+module top;
+  logic clk = 1'b0;
+  logic [4:0] i = 5'd1, j = 5'd0;
+  logic [31:0] sig;
+  always_ff @(posedge clk) sig[i +: 8][0] <= 1'b1;
+  always_ff @(posedge clk) sig[j +: 8][1] <= 1'b0;
+endmodule
+)sv";
+    auto bad = CompileSv(kBadUnaligned, "multidriver_unaligned_partselect_bad.sv");
+    EXPECT_FALSE(bad.Ok()) << "expected unaligned dynamic part-select overlap to fail";
+    EXPECT_NE(FormatDiags(bad).find("cannot be driven by another process"), std::string::npos)
+        << FormatDiags(bad);
+  }
+
+  // Negative 4: non-power-of-2 narrow wrapped multiply (`(6 * 3) mod 16 == 2`) must NOT be
+  // treated as stride-3 disjoint.
+  {
+    constexpr const char* kBadWrappedStride = R"sv(
+module top;
+  logic clk = 1'b0;
+  logic [3:0] i = 4'd6, j = 4'd0;
+  logic [23:0] sig;
+  always_ff @(posedge clk) sig[(i * 4'd3) +: 3][0] <= 1'b1;
+  always_ff @(posedge clk) sig[(j * 4'd3) +: 3][2] <= 1'b0;
+endmodule
+)sv";
+    auto bad = CompileSv(kBadWrappedStride, "multidriver_wrapped_stride_bad.sv");
+    EXPECT_FALSE(bad.Ok()) << "expected wrapped non-power-of-2 stride overlap to fail";
+    EXPECT_NE(FormatDiags(bad).find("cannot be driven by another process"), std::string::npos)
+        << FormatDiags(bad);
   }
 }
 

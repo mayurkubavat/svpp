@@ -88,6 +88,14 @@ ParsedSkew ParseSkewDetail(std::string_view text, const ir::TimescaleInfo& ts) {
   return out;
 }
 
+std::string StripIfaceParams(std::string_view type_name) {
+  const size_t pos = type_name.find("#(");
+  if (pos == std::string_view::npos) {
+    return std::string(type_name);
+  }
+  return std::string(type_name.substr(0, pos));
+}
+
 ir::IrEdge ConvertEventEdge(lang::EdgeKind edge) noexcept {
   switch (edge) {
     case lang::EdgeKind::kNegedge:
@@ -290,6 +298,245 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
   return OkStatus();
 }
 
+std::string Lowerer::ResolveVifInterfaceType(const lang::Expr& base_expr,
+                                             std::optional<size_t> sidx,
+                                             const LocalFrameBuilder* fb) const {
+  auto from_class_field = [&](ClassId start_cid, std::string_view fname) -> std::string {
+    ClassId walk = start_cid;
+    for (uint32_t g = 0u; g < 32u && walk.IsValid() && walk.Index() < design_.classes.size(); ++g) {
+      if (walk.Index() < class_field_types_.size()) {
+        if (const auto fit = class_field_types_[walk.Index()].find(std::string(fname));
+            fit != class_field_types_[walk.Index()].end() &&
+            fit->second.kind == lang::BaseTypeKind::kVirtualInterface &&
+            !fit->second.type_name.empty()) {
+          return StripIfaceParams(fit->second.type_name);
+        }
+      }
+      if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
+        const lang::ClassDecl& cls = *class_ast_by_id_[walk.Index()];
+        for (const lang::VarDecl& f : cls.fields) {
+          if (f.name == fname && f.type.kind == lang::BaseTypeKind::kVirtualInterface &&
+              !f.type.type_name.empty()) {
+            return StripIfaceParams(f.type.type_name);
+          }
+        }
+      }
+      walk = design_.classes[walk.Index()].base_class;
+    }
+    return {};
+  };
+
+  if (const auto* id = std::get_if<lang::IdentExpr>(&base_expr.node); id != nullptr) {
+    if (fb != nullptr) {
+      if (const auto tit = fb->type_by_name.find(id->name);
+          tit != fb->type_by_name.end() &&
+          tit->second.kind == lang::BaseTypeKind::kVirtualInterface &&
+          !tit->second.type_name.empty()) {
+        return StripIfaceParams(tit->second.type_name);
+      }
+      if (const auto stit = fb->static_types.find(id->name);
+          stit != fb->static_types.end() &&
+          stit->second.kind == lang::BaseTypeKind::kVirtualInterface &&
+          !stit->second.type_name.empty()) {
+        return StripIfaceParams(stit->second.type_name);
+      }
+    }
+    if (sidx.has_value() && *sidx < scopes_.size()) {
+      if (const auto* st = LookupScopeSignalType(*sidx, id->name);
+          st != nullptr && st->kind == lang::BaseTypeKind::kVirtualInterface &&
+          !st->type_name.empty()) {
+        return StripIfaceParams(st->type_name);
+      }
+      if (const auto cit = scopes_[*sidx].child_scopes.find(id->name);
+          cit != scopes_[*sidx].child_scopes.end() && cit->second < scopes_.size() &&
+          scopes_[cit->second].elab != nullptr && scopes_[cit->second].elab->is_interface) {
+        return StripIfaceParams(scopes_[cit->second].elab->module_name);
+      }
+    }
+    if (current_class_.IsValid()) {
+      if (std::string t = from_class_field(current_class_, id->name); !t.empty()) {
+        return t;
+      }
+    }
+    auto from_pkg_sig = [&](const std::string& pname) -> std::string {
+      if (const auto pit = pkg_signals_.find(pname); pit != pkg_signals_.end()) {
+        if (const auto sit = pit->second.find(id->name); sit != pit->second.end()) {
+          if (const auto* rt = FindSignalType(sit->second);
+              rt != nullptr && rt->kind == lang::BaseTypeKind::kVirtualInterface &&
+              !rt->type_name.empty()) {
+            return StripIfaceParams(rt->type_name);
+          }
+        }
+      }
+      return {};
+    };
+    if (!id->package_scope.empty()) {
+      if (std::string t = from_pkg_sig(id->package_scope); !t.empty()) {
+        return t;
+      }
+    } else if (id->scope_chain.empty()) {
+      if (!current_pkg_ctx_.empty()) {
+        if (std::string t = from_pkg_sig(current_pkg_ctx_); !t.empty()) {
+          return t;
+        }
+      }
+      if (std::string t = from_pkg_sig("$unit"); !t.empty()) {
+        return t;
+      }
+    }
+    return {};
+  }
+
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&base_expr.node);
+      mem != nullptr && mem->base != nullptr) {
+    const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
+    if (cdef == nullptr) {
+      cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+    }
+    if (cdef != nullptr) {
+      if (std::string t = from_class_field(cdef->id, mem->member); !t.empty()) {
+        return t;
+      }
+    }
+    return {};
+  }
+
+  if (const auto* ix = std::get_if<lang::IndexExpr>(&base_expr.node);
+      ix != nullptr && ix->base != nullptr) {
+    return ResolveVifInterfaceType(*ix->base, sidx, fb);
+  }
+  return {};
+}
+
+std::optional<Lowerer::ResolvedVifClocking> Lowerer::LookupVifClocking(
+    const lang::Expr& vif_base, std::string_view cb_name, std::string_view sig_name,
+    ClockingLookupDir dir, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
+  const std::string sig_key(sig_name);
+  auto eval_ir_cb = [&](const ir::SimClockingBlock& cb) -> std::pair<int, ResolvedVifClocking> {
+    ResolvedVifClocking res{.ir_cb = &cb};
+    if (dir == ClockingLookupDir::kAny || sig_key.empty()) {
+      return {3, res};
+    }
+    if (dir == ClockingLookupDir::kRead) {
+      if (const auto iit = cb.input_skews.find(sig_key); iit != cb.input_skews.end()) {
+        res.skew = iit->second;
+        return {3, res};
+      }
+      res.skew = cb.input_skew;
+      if (cb.signals.contains(sig_key)) {
+        res.direction_mismatch = true;
+        return {2, res};
+      }
+      return {1, res};
+    }
+    if (const auto oit = cb.output_skews.find(sig_key); oit != cb.output_skews.end()) {
+      res.skew = oit->second;
+      if (const auto csit = cb.signals.find(sig_key); csit != cb.signals.end()) {
+        res.signal_width = design_.signals[csit->second.Index()].width;
+      }
+      return {3, res};
+    }
+    res.skew = cb.output_skew;
+    if (cb.signals.contains(sig_key)) {
+      res.direction_mismatch = true;
+      return {2, res};
+    }
+    return {1, res};
+  };
+
+  const std::string iface_type = ResolveVifInterfaceType(vif_base, sidx, fb);
+
+  // Step 1: Interface-type-scoped search over instantiated clocking blocks.
+  if (!iface_type.empty()) {
+    int best_prio = 0;
+    std::optional<ResolvedVifClocking> best;
+    for (const ir::SimClockingBlock& cb : design_.clockings) {
+      if (cb.name != cb_name || !cb.owner_scope.IsValid() ||
+          cb.owner_scope.Index() >= scopes_.size()) {
+        continue;
+      }
+      const ScopeContext& octx = scopes_[cb.owner_scope.Index()];
+      if (octx.elab == nullptr || StripIfaceParams(octx.elab->module_name) != iface_type) {
+        continue;
+      }
+      auto [prio, cand] = eval_ir_cb(cb);
+      if (prio > best_prio) {
+        best_prio = prio;
+        best = cand;
+        if (prio == 3) {
+          return best;
+        }
+      }
+    }
+    if (best.has_value()) {
+      return best;
+    }
+
+    // Step 2: Uninstantiated virtual interface fallback via `elab_.module_decls`.
+    if (const auto mit = elab_.module_decls.find(iface_type);
+        mit != elab_.module_decls.end() && mit->second != nullptr && mit->second->is_interface) {
+      for (const lang::ModuleItem& item : mit->second->items) {
+        const auto* cd = std::get_if<lang::ClockingDecl>(&item.node);
+        if (cd == nullptr || cd->is_default_ref || cd->name != cb_name) {
+          continue;
+        }
+        if (dir == ClockingLookupDir::kAny || sig_key.empty()) {
+          return ResolvedVifClocking{};
+        }
+        const uint64_t def_in = ParseSkewDetail(cd->default_input_skew, design_.timescale).ticks;
+        const uint64_t def_out = ParseSkewDetail(cd->default_output_skew, design_.timescale).ticks;
+        for (const lang::ClockingSignalDecl& csig : cd->signals) {
+          if (csig.name != sig_key) {
+            continue;
+          }
+          if (dir == ClockingLookupDir::kRead) {
+            if (csig.dir != lang::PortDir::kInput && csig.dir != lang::PortDir::kInout) {
+              return ResolvedVifClocking{.direction_mismatch = true};
+            }
+            const uint64_t iskew = !csig.skew_text.empty()
+                                       ? ParseSkewDetail(csig.skew_text, design_.timescale).ticks
+                                       : def_in;
+            return ResolvedVifClocking{.skew = iskew, .signal_width = 64u};
+          }
+          if (csig.dir != lang::PortDir::kOutput && csig.dir != lang::PortDir::kInout) {
+            return ResolvedVifClocking{.direction_mismatch = true};
+          }
+          const std::string& otxt =
+              (csig.dir == lang::PortDir::kInout && !csig.out_skew_text.empty())
+                  ? csig.out_skew_text
+                  : ((csig.dir == lang::PortDir::kOutput) ? csig.skew_text : csig.out_skew_text);
+          const uint64_t oskew =
+              !otxt.empty() ? ParseSkewDetail(otxt, design_.timescale).ticks : def_out;
+          return ResolvedVifClocking{.skew = oskew, .signal_width = 64u};
+        }
+        return ResolvedVifClocking{
+            .skew = (dir == ClockingLookupDir::kRead) ? def_in : def_out,
+            .signal_width = 64u,
+        };
+      }
+    }
+    return std::nullopt;
+  }
+
+  // Step 3: Name-only fallback when interface type could not be resolved (direction-aware).
+  int best_prio = 0;
+  std::optional<ResolvedVifClocking> best;
+  for (const ir::SimClockingBlock& cb : design_.clockings) {
+    if (cb.name != cb_name) {
+      continue;
+    }
+    auto [prio, cand] = eval_ir_cb(cb);
+    if (prio > best_prio) {
+      best_prio = prio;
+      best = cand;
+      if (prio == 3) {
+        return best;
+      }
+    }
+  }
+  return best;
+}
+
 std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerClockingOrArrayExpr(
     const lang::Expr& expr, std::optional<size_t> sidx, LocalFrameBuilder* fb,
     const std::string& pkg_ctx) {
@@ -373,35 +620,32 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerClockingOrArrayExpr(
         }
       }
     }
-    for (const ir::SimClockingBlock& cb : design_.clockings) {
-      if (cb.name == inner_mem->member) {
-        if (auto mst = ValidateModportExprAccess(*inner_mem->base, cb.name, /*is_write=*/false,
-                                                 sidx, fb, expr.loc);
-            !mst.has_value()) {
-          return std::unexpected(std::move(mst).error());
-        }
-        if (cb.signals.contains(mem->member) && !cb.input_skews.contains(mem->member)) {
-          return std::unexpected(Error::Make(
-              ErrorCode::kElaboration,
-              fmt::format("cannot read non-input clocking signal '{}.{}'", cb.name, mem->member),
-              expr.loc));
-        }
-        auto vif_e = LowerExpr(*inner_mem->base, sidx, fb, nullptr, pkg_ctx);
-        if (!vif_e.has_value()) {
-          return std::unexpected(std::move(vif_e).error());
-        }
-        uint64_t iskew = cb.input_skew;
-        if (const auto iit = cb.input_skews.find(mem->member); iit != cb.input_skews.end()) {
-          iskew = iit->second;
-        }
-        return std::make_unique<ir::IrExpr>(
-            ir::IrExpr{.node = ir::ObjFieldReadIrExpr{.obj_expr = std::move(*vif_e),
-                                                      .field_name = mem->member,
-                                                      .preponed_sample = true,
-                                                      .input_skew = iskew,
-                                                      .clocking_name = cb.name},
-                       .loc = expr.loc});
+    if (const auto vif_cb = LookupVifClocking(*inner_mem->base, inner_mem->member, mem->member,
+                                              ClockingLookupDir::kRead, sidx, fb);
+        vif_cb.has_value()) {
+      if (auto mst = ValidateModportExprAccess(*inner_mem->base, inner_mem->member,
+                                               /*is_write=*/false, sidx, fb, expr.loc);
+          !mst.has_value()) {
+        return std::unexpected(std::move(mst).error());
       }
+      if (vif_cb->direction_mismatch) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kElaboration,
+                        fmt::format("cannot read non-input clocking signal '{}.{}'",
+                                    inner_mem->member, mem->member),
+                        expr.loc));
+      }
+      auto vif_e = LowerExpr(*inner_mem->base, sidx, fb, nullptr, pkg_ctx);
+      if (!vif_e.has_value()) {
+        return std::unexpected(std::move(vif_e).error());
+      }
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ObjFieldReadIrExpr{.obj_expr = std::move(*vif_e),
+                                                    .field_name = mem->member,
+                                                    .preponed_sample = true,
+                                                    .input_skew = vif_cb->skew,
+                                                    .clocking_name = inner_mem->member},
+                     .loc = expr.loc});
     }
   }
 

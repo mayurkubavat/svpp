@@ -213,6 +213,9 @@ template <typename EvalFn>
   return ResolvedBitSlice{.width = leaf.width, .clip_lo = 0, .clip_hi = 0};
 }
 
+/// Unpack MSB-first 8-bit ASCII bytes from a packed bit-vector, skipping NUL (`0x00`) bytes.
+std::string UnpackBitsToString(const Logic4& bits);
+
 }  // namespace detail
 
 class GateSwitchEngine;

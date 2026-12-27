@@ -76,9 +76,33 @@ void Lowerer::PreRegisterAllCovergroups() {
             .hvl_kind = ir::HvlKind::kCovergroup,
             .class_id = ClassId::Invalid(),
             .covergroup_id = cgid,
+            .owner_class = cdef.id,
             .init_val = Logic4::Zero(64, false),
         });
       }
+    }
+  }
+  // Propagate inherited embedded covergroup fields from base classes to derived classes
+  // (nearest base first so closer bases shadow farther ancestors and derived shadows base).
+  for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
+    ir::SimClassDef& cdef = design_.classes[ci];
+    ClassId base = cdef.base_class;
+    for (uint32_t hop = 0; hop < 64u && base.IsValid() && base.Index() < design_.classes.size();
+         ++hop) {
+      if (base == cdef.id) {
+        break;
+      }
+      const ir::SimClassDef& bdef = design_.classes[base.Index()];
+      for (const ir::ClassFieldMeta& bfm : bdef.fields) {
+        if (bfm.hvl_kind != ir::HvlKind::kCovergroup || cdef.field_index.contains(bfm.name)) {
+          continue;
+        }
+        ir::ClassFieldMeta inherited = bfm;
+        inherited.field_index = static_cast<uint32_t>(cdef.fields.size());
+        cdef.field_index.emplace(inherited.name, inherited.field_index);
+        cdef.fields.push_back(std::move(inherited));
+      }
+      base = bdef.base_class;
     }
   }
 }

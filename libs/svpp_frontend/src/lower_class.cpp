@@ -676,9 +676,7 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
 
 Status Lowerer::EmitClassStaticInitProcess() {
   ir::BlockIrStmt init_blk;
-  LocalFrameBuilder fb;
   std::vector<ir::LocalSlotMeta> init_locals;
-  fb.slots = &init_locals;
 
   // IEEE 1800-2023 §6.21. Only pending initializers need execution. Re-evaluating
   // constants here would incorrectly consult parameters from the first module.
@@ -689,12 +687,20 @@ Status Lowerer::EmitClassStaticInitProcess() {
       return !init.owner_class.IsValid() || !class_pkg_by_id_[init.owner_class.Index()].empty();
     });
   }
-  for (const auto& [vd, sid, pname, owner, sidx] : global_inits_) {
-    const ScopedClassCtx cls_guard(current_class_, owner);
-    const ScopedPkgCtx pkg_guard(current_pkg_ctx_, pname);
-    const ir::SimSignal& s = design_.signals[sid.Index()];
+  for (const PendingGlobalInit& gi : global_inits_) {
+    const ScopedClassCtx cls_guard(current_class_, gi.owner_class);
+    const ScopedPkgCtx pkg_guard(current_pkg_ctx_, gi.pkg_name);
+    const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, gi.gen_ctx.get(),
+                                 gi.scope_idx);
+    LocalFrameBuilder entry_fb;
+    entry_fb.slots = &init_locals;
+    entry_fb.static_signals = gi.local_static_signals;
+    entry_fb.static_types = gi.local_static_types;
+    entry_fb.local_val_params = gi.local_val_params;
+    const ScopedActiveLocalFrame fb_guard(&entry_fb);
+    const ir::SimSignal& s = design_.signals[gi.signal.Index()];
     ir::IrLvalue lhs{
-        .target = ir::SignalLval{.signal = sid, .slice = std::nullopt},
+        .target = ir::SignalLval{.signal = gi.signal, .slice = std::nullopt},
         .width = s.width,
         .is_signed = s.is_signed,
         .four_state = s.four_state,
@@ -704,12 +710,14 @@ Status Lowerer::EmitClassStaticInitProcess() {
         .enum_id = s.enum_id,
     };
     Result<ir::IrExprPtr> rhs_res;
-    if (const auto* ne = std::get_if<lang::NewExpr>(&vd->init->node); ne != nullptr) {
-      rhs_res = LowerNewExpr(*ne, lhs, *vd->init, sidx, &fb, pname, vd->loc);
-    } else if (IsCollectionLiteral(*vd->init, lhs.hvl_kind)) {
-      rhs_res = LowerCollectionLiteral(*vd->init, lhs, sidx, &fb, pname, vd->loc);
+    if (const auto* ne = std::get_if<lang::NewExpr>(&gi.decl->init->node); ne != nullptr) {
+      rhs_res = LowerNewExpr(*ne, lhs, *gi.decl->init, gi.scope_idx, &entry_fb, gi.pkg_name,
+                             gi.decl->loc);
+    } else if (IsCollectionLiteral(*gi.decl->init, lhs.hvl_kind)) {
+      rhs_res = LowerCollectionLiteral(*gi.decl->init, lhs, gi.scope_idx, &entry_fb, gi.pkg_name,
+                                       gi.decl->loc);
     } else {
-      rhs_res = LowerExpr(*vd->init, sidx, &fb, nullptr, pname);
+      rhs_res = LowerExpr(*gi.decl->init, gi.scope_idx, &entry_fb, nullptr, gi.pkg_name);
       if (rhs_res.has_value() && lhs.hvl_kind == ir::HvlKind::kQueue && *rhs_res != nullptr) {
         if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&(*rhs_res)->node); clit != nullptr) {
           clit->kind = ir::HvlKind::kQueue;
@@ -728,7 +736,7 @@ Status Lowerer::EmitClassStaticInitProcess() {
                                  .lhs = std::move(lhs),
                                  .rhs = std::move(*rhs_res),
                                  .intra_delay = nullptr},
-        .loc = vd->loc,
+        .loc = gi.decl->loc,
     }));
   }
 

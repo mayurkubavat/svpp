@@ -211,12 +211,17 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                 EvalExpr(design, state, *node.rhs, locals, now, rec_depth, node.lhs.width);
             CoerceAssignRhs(design, node.lhs, rhs);
             const bool is_stream = std::holds_alternative<ir::StreamIrExpr>(node.rhs->node);
-            if (is_stream && !rhs.is_string && mut_state_for_calls_ != nullptr &&
+            const ir::HvlKind lhs_hk = ResolveLvalHvlKind(design, node.lhs);
+            if (is_stream && !rhs.is_string && lhs_hk == ir::HvlKind::kString) {
+              rhs.str = detail::UnpackBitsToString(rhs.logic);
+              rhs.is_string = true;
+            }
+            if (is_stream && lhs_hk != ir::HvlKind::kString && mut_state_for_calls_ != nullptr &&
                 TryAssignStreamToCollection(design, *mut_state_for_calls_, node.lhs, rhs.logic,
                                             locals, now)) {
               return;
             }
-            if (is_stream && !rhs.is_string && node.lhs.width > rhs.logic.Width()) {
+            if (is_stream && lhs_hk != ir::HvlKind::kString && node.lhs.width > rhs.logic.Width()) {
               rhs.logic =
                   rhs.logic.Resize(node.lhs.width, false).Shl(node.lhs.width - rhs.logic.Width());
             }
@@ -226,7 +231,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                                       lv->slot < active_ref_bindings_->size() &&
                                       (*active_ref_bindings_)[lv->slot].has_value());
             if (lv != nullptr && !is_ref_slot) {
-              if (rhs.is_string && node.lhs.hvl_kind == ir::HvlKind::kString) {
+              if (rhs.is_string && lhs_hk == ir::HvlKind::kString) {
                 WriteLocalLval(*lv, Logic4::FromU64(64, InternLocalString(rhs.str), false), locals,
                                design, state, now, rec_depth);
               } else {

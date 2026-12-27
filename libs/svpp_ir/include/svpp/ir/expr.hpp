@@ -480,8 +480,10 @@ struct CollectionLitIrExpr {
   bool elem_is_string = false;                     ///< True for `string` elements.
   bool key_is_string = false;                      ///< True for string-keyed assoc literals.
   std::vector<std::optional<int64_t>> assoc_keys;  ///< Associative keys (`nullopt` = `default`).
-  bool is_concat = false;                          ///< True when splicing collection operands.
-  std::vector<IrExprPtr> elems;                    ///< Element value expressions.
+  /// String associative keys (`nullopt` = `default`) used when `key_is_string` is true.
+  std::vector<std::optional<std::string>> assoc_str_keys;
+  bool is_concat = false;        ///< True when splicing collection operands.
+  std::vector<IrExprPtr> elems;  ///< Element value expressions.
 };
 
 /// @brief Discriminated union of all expression IR node payloads.

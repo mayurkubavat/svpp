@@ -66,6 +66,30 @@ Logic4 ExtractStreamChunk(const Logic4& bits, uint32_t& cursor, uint32_t width, 
 
 }  // namespace
 
+namespace detail {
+
+std::string UnpackBitsToString(const Logic4& bits) {
+  const uint32_t w = bits.Width();
+  const uint32_t nbytes = (w + 7u) / 8u;
+  std::string out;
+  out.reserve(nbytes);
+  for (uint32_t bi = nbytes; bi > 0u; --bi) {
+    const uint32_t lo = (bi - 1u) * 8u;
+    uint8_t ch = 0u;
+    for (uint32_t b = 0; b < 8u && (lo + b) < w; ++b) {
+      if (bits.Bit(lo + b) == Bit4::kOne) {
+        ch |= static_cast<uint8_t>(1u << b);
+      }
+    }
+    if (ch != 0u) {
+      out.push_back(static_cast<char>(ch));
+    }
+  }
+  return out;
+}
+
+}  // namespace detail
+
 // =============================================================================
 // 1. IEEE 1800-2023 §11.6 / §11.8 Width & Signedness Inference
 // =============================================================================
@@ -263,7 +287,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
       break;
     }
   }
-  if (all_strings) {
+  if (all_strings && !se.is_left) {
     std::string joined;
     for (const ir::StreamIrItem& it : se.items) {
       if (it.expr == nullptr) {
@@ -288,7 +312,20 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
         joined += ev.str;
       }
     }
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = std::move(joined)};
+    Logic4 packed = Logic4::Zero(1u, false);
+    if (!joined.empty()) {
+      const uint32_t pw = static_cast<uint32_t>(joined.size()) * 8u;
+      packed = Logic4(pw, false);
+      uint32_t cursor = pw;
+      for (const char raw_ch : joined) {
+        const auto ch = static_cast<unsigned char>(raw_ch);
+        cursor -= 8u;
+        for (uint32_t b = 0u; b < 8u; ++b) {
+          packed.SetBit(cursor + b, ((ch >> b) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
+        }
+      }
+    }
+    return EvalVal{.is_string = true, .logic = std::move(packed), .str = std::move(joined)};
   }
 
   // Collect packed bit chunks MSB-first.
@@ -328,6 +365,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
           total_w += ew;
           chunks.push_back(std::move(elem_bits));
         }
+      }
+    } else if (it.hvl_kind == ir::HvlKind::kString) {
+      for (const char raw_ch : ev.str) {
+        chunks.push_back(Logic4::FromU64(8u, static_cast<unsigned char>(raw_ch), false));
+        total_w += 8u;
       }
     } else {
       total_w += ev.logic.Width();
@@ -386,6 +428,22 @@ Logic4 Kernel::Impl::EvalStreamSourceBits(const ir::SimDesign& design, const Sta
       cursor -= ch.Width();
       for (uint32_t b = 0; b < ch.Width(); ++b) {
         out.SetBit(cursor + b, ch.Bit(b));
+      }
+    }
+    return out;
+  }
+  if (rk == ir::HvlKind::kString || ev.is_string) {
+    if (ev.str.empty()) {
+      return Logic4::Zero(1, false);
+    }
+    const uint32_t total_w = static_cast<uint32_t>(ev.str.size()) * 8u;
+    Logic4 out(total_w, false);
+    uint32_t cursor = total_w;
+    for (const char raw_ch : ev.str) {
+      const auto ch = static_cast<unsigned char>(raw_ch);
+      cursor -= 8u;
+      for (uint32_t b = 0; b < 8u; ++b) {
+        out.SetBit(cursor + b, ((ch >> b) & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
       }
     }
     return out;
@@ -454,6 +512,21 @@ void Kernel::Impl::CommitStreamLval(const ir::SimDesign& design, StateBuffer& st
         CommitBlockingLvalue(design, state, *it.lval, Logic4::FromU64(64u, dh, false), locals, now,
                              driver);
       }
+      continue;
+    }
+    if (it.hvl_kind == ir::HvlKind::kString) {
+      const uint32_t byte_count = dyn_bits / 8u;
+      std::string unpacked;
+      unpacked.reserve(byte_count);
+      for (uint32_t k = 0; k < byte_count; ++k) {
+        const Logic4 b = ExtractStreamChunk(bits, cursor, 8u, false);
+        const char ch = static_cast<char>(b.ToU64().value_or(0) & 0xFFu);
+        if (ch != '\0') {
+          unpacked.push_back(ch);
+        }
+      }
+      CommitBlockingLvalue(design, state, *it.lval, Logic4::Zero(64u, false), locals, now, driver,
+                           std::string_view(unpacked));
       continue;
     }
     const Logic4 chunk = ExtractStreamChunk(bits, cursor, it.lval->width, it.lval->is_signed);
@@ -565,11 +638,21 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
   if (clit.kind == ir::HvlKind::kAssocArray) {
     h = hvl_heap.AllocAssocArray(clit.elem_width, clit.elem_signed, clit.key_is_string);
     if (auto* aa = hvl_heap.GetAssocArray(h)) {
-      for (size_t i = 0; i < vals.size() && i < clit.assoc_keys.size(); ++i) {
-        if (const auto key = clit.assoc_keys[i]; key.has_value()) {
-          aa->int_map.insert_or_assign(*key, std::move(vals[i]));
-        } else {
-          aa->default_value = std::move(vals[i]);
+      if (clit.key_is_string) {
+        for (size_t i = 0; i < vals.size() && i < clit.assoc_str_keys.size(); ++i) {
+          if (const auto& key = clit.assoc_str_keys[i]; key.has_value()) {
+            aa->str_map.insert_or_assign(*key, std::move(vals[i]));
+          } else {
+            aa->default_value = std::move(vals[i]);
+          }
+        }
+      } else {
+        for (size_t i = 0; i < vals.size() && i < clit.assoc_keys.size(); ++i) {
+          if (const auto key = clit.assoc_keys[i]; key.has_value()) {
+            aa->int_map.insert_or_assign(*key, std::move(vals[i]));
+          } else {
+            aa->default_value = std::move(vals[i]);
+          }
         }
       }
     }

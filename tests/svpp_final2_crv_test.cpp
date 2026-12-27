@@ -635,7 +635,7 @@ endmodule
 )";
   EXPECT_EQ(RunSv(kRefFixedSv, "std_rand_ref_fixed.sv"), "RFIX 50,51,52,53\n");
 
-  // Associative array target must be cleanly rejected as unsupported array target.
+  // Associative array target is randomized in-place (IEEE 1800-2023 §18.4).
   constexpr std::string_view kAssocSv = R"(
 module top;
   initial begin
@@ -645,8 +645,7 @@ module top;
   end
 endmodule
 )";
-  const std::string err_aa = RunSvExpectError(kAssocSv, "std_rand_assoc.sv");
-  EXPECT_NE(err_aa.find("unsupported array target"), std::string::npos) << "got: " << err_aa;
+  EXPECT_EQ(RunSv(kAssocSv, "std_rand_assoc.sv"), "ok=1\n");
 }
 
 TEST(Final2CrvTest, MustFix2UnsignedLoopConditionZeroExtension) {

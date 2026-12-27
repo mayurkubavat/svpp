@@ -711,10 +711,28 @@ class Lowerer {
                                                                  LocalFrameBuilder* fb,
                                                                  const std::string& pkg_ctx,
                                                                  SourceLoc loc);
+  enum class ClockingLookupDir : uint8_t {
+    kAny = 0,
+    kRead,
+    kWrite,
+  };
+  struct ResolvedVifClocking {
+    const ir::SimClockingBlock* ir_cb = nullptr;
+    uint64_t skew = 0;
+    uint32_t signal_width = 64u;
+    bool direction_mismatch = false;
+  };
+  [[nodiscard]] std::string ResolveVifInterfaceType(const lang::Expr& base_expr,
+                                                    std::optional<size_t> sidx,
+                                                    const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<ResolvedVifClocking> LookupVifClocking(
+      const lang::Expr& vif_base, std::string_view cb_name, std::string_view sig_name,
+      ClockingLookupDir dir, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const;
   [[nodiscard]] std::pair<SignalId, ir::IrEdge> ResolveCycleDelayClock(
       std::optional<size_t> sidx) const;
   [[nodiscard]] std::optional<std::pair<SignalId, ir::IrEdge>> ResolveClockingDriveClock(
-      const lang::Expr& lhs_expr, std::optional<size_t> sidx) const;
+      const lang::Expr& lhs_expr, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb = nullptr) const;
   [[nodiscard]] std::string FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
                                                             std::optional<size_t> sidx) const;
   Status RegisterAllSubprogramSignatures();
@@ -895,8 +913,13 @@ class Lowerer {
   Result<ir::IrStmtPtr> LowerMatchesCaseStmt(const lang::CaseStmt& node, std::optional<size_t> sidx,
                                              LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                              SourceLoc loc);
-  Result<uint32_t> StreamSliceSize(const lang::StreamExpr& stream, std::optional<size_t> sidx);
-  Status CheckStreamAssignment(const ir::IrLvalue& lhs, const ir::IrExpr& rhs) const;
+  [[nodiscard]] std::optional<SignalId> LookupStreamPkgSignal(const lang::IdentExpr& id,
+                                                              const LocalFrameBuilder* fb,
+                                                              const std::string& pkg_ctx) const;
+  Result<uint32_t> StreamSliceSize(const lang::StreamExpr& stream, std::optional<size_t> sidx,
+                                   const LocalFrameBuilder* fb = nullptr);
+  Status CheckStreamAssignment(const ir::IrLvalue& lhs, const ir::IrExpr& rhs,
+                               const LocalFrameBuilder* fb = nullptr) const;
   Result<ir::IrExprPtr> LowerStreamExpr(const lang::StreamExpr& se, std::optional<size_t> sidx,
                                         LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                         SourceLoc loc);

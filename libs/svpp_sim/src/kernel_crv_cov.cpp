@@ -602,6 +602,22 @@ void Kernel::Impl::SnapshotStdRandArrays(const ir::SimDesign& design, const Stat
           elems.push_back(ev.bits.Resize(ew, decl.elem_signed));
         }
       }
+    } else if (lv.hvl_kind == ir::HvlKind::kAssocArray) {
+      if (const auto* aa = hvl_heap.GetAssocArray(dh); aa != nullptr) {
+        if (aa->key_is_string) {
+          elems.reserve(aa->str_map.size());
+          for (const auto& [k, ev] : aa->str_map) {
+            (void)k;
+            elems.push_back(ev.bits.Resize(ew, decl.elem_signed));
+          }
+        } else {
+          elems.reserve(aa->int_map.size());
+          for (const auto& [k, ev] : aa->int_map) {
+            (void)k;
+            elems.push_back(ev.bits.Resize(ew, decl.elem_signed));
+          }
+        }
+      }
     } else if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
       elems.reserve(da->elems.size());
       for (const HvlValue& ev : da->elems) {
@@ -715,6 +731,27 @@ void Kernel::Impl::WritebackStdRandTargets(const ir::SimDesign& design, StateBuf
         for (size_t k = 0u; k < lim; ++k) {
           q->elems.push_back(
               HvlValue::FromLogic(vals[k].Resize(ew, decl.elem_signed).ToTwoState()));
+        }
+      }
+    } else if (lv.hvl_kind == ir::HvlKind::kAssocArray) {
+      if (auto* aa = (dh != 0u) ? hvl_heap.GetAssocArray(dh) : nullptr; aa != nullptr) {
+        size_t k = 0u;
+        if (aa->key_is_string) {
+          for (auto& [key, ev] : aa->str_map) {
+            (void)key;
+            if (k >= vals.size()) {
+              break;
+            }
+            ev = HvlValue::FromLogic(vals[k++].Resize(ew, decl.elem_signed).ToTwoState());
+          }
+        } else {
+          for (auto& [key, ev] : aa->int_map) {
+            (void)key;
+            if (k >= vals.size()) {
+              break;
+            }
+            ev = HvlValue::FromLogic(vals[k++].Resize(ew, decl.elem_signed).ToTwoState());
+          }
         }
       }
     } else {

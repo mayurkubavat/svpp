@@ -6,6 +6,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -313,71 +314,119 @@ const lang::ResolvedType* Lowerer::InferLhsStructType(const lang::Expr& lhs,
   return InferBaseStructType(lhs, sidx, fb);
 }
 
-const lang::ResolvedType* Lowerer::LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) const {
-  for (const PendingSubprogram& ps : pending_subprograms_) {
-    if (ps.id == sub_id && ps.decl != nullptr && arg_idx < ps.decl->args.size()) {
-      if (!ps.decl->args[arg_idx].unpacked_dims.empty()) {
-        return nullptr;
-      }
-      const lang::DataType& dt = ps.decl->args[arg_idx].type;
-      if (dt.kind != lang::BaseTypeKind::kNamed) {
-        return nullptr;
-      }
-      if (!dt.package_name.empty()) {
-        if (const auto ptit = elab_.package_typedefs.find(dt.package_name);
-            ptit != elab_.package_typedefs.end()) {
-          if (const auto it = ptit->second.find(dt.type_name); it != ptit->second.end()) {
-            return &it->second;
-          }
-        }
-      }
-      if (ps.owner_class.IsValid()) {
-        ClassId walk = ps.owner_class;
-        for (uint32_t g = 0u; g < 32u && walk.IsValid(); ++g) {
-          if (walk.Index() < class_param_envs_.size()) {
-            const ClassParamEnv& penv = class_param_envs_[walk.Index()];
-            if (const auto tpit = penv.type_params.find(dt.type_name);
-                tpit != penv.type_params.end()) {
-              return &tpit->second;
-            }
-            if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
-              return &tdit->second;
-            }
-          }
-          walk = design_.classes[walk.Index()].base_class;
-        }
-      }
-      if (const auto sidx_opt = ps.scope_idx;
-          sidx_opt.has_value() && scopes_[*sidx_opt].elab != nullptr) {
-        if (const auto* td = scopes_[*sidx_opt].elab->FindTypedef(dt.type_name); td != nullptr) {
-          return td;
-        }
-      }
-      if (!ps.pkg_name.empty()) {
-        if (const auto ptit = elab_.package_typedefs.find(ps.pkg_name);
-            ptit != elab_.package_typedefs.end()) {
-          if (const auto it = ptit->second.find(dt.type_name); it != ptit->second.end()) {
-            return &it->second;
-          }
-        }
-      }
-      if (dt.package_name.empty()) {
-        if (const auto it = all_package_typedefs_.find(dt.type_name);
-            it != all_package_typedefs_.end()) {
-          return it->second;
-        }
-      }
-      return nullptr;
-    }
+namespace {
+
+Logic4 ExpandUnsizedFillBits(Bit4 fill_bit, uint32_t width, bool is_signed) {
+  if (fill_bit == Bit4::kOne) {
+    return Logic4::Zero(width, is_signed).BitNot();
   }
-  return nullptr;
+  if (fill_bit == Bit4::kX) {
+    return Logic4::AllX(width, is_signed);
+  }
+  if (fill_bit == Bit4::kZ) {
+    return Logic4::AllZ(width, is_signed);
+  }
+  return Logic4::Zero(width, is_signed);
 }
+
+}  // namespace
 
 Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatternExpr& pat,
                                                         const lang::ResolvedType& struct_type,
                                                         std::optional<size_t> sidx,
                                                         LocalFrameBuilder* fb,
                                                         const std::string& pkg_ctx, SourceLoc loc) {
+  if (!struct_type.packed_dims.empty() && struct_type.is_packed) {
+    const auto [hi, lo] = struct_type.packed_dims.front();
+    const auto count =
+        static_cast<uint32_t>(std::llabs(static_cast<int64_t>(hi) - static_cast<int64_t>(lo)) + 1);
+    lang::ResolvedType elem_rt = struct_type;
+    elem_rt.packed_dims.erase(elem_rt.packed_dims.begin());
+    elem_rt.width = (count > 0u) ? (struct_type.width / count) : struct_type.width;
+    if (!elem_rt.packed_dims.empty()) {
+      const auto [nhi, nlo] = elem_rt.packed_dims.front();
+      const auto nspan = static_cast<uint32_t>(
+          std::llabs(static_cast<int64_t>(nhi) - static_cast<int64_t>(nlo)) + 1);
+      elem_rt.packed_elem_width = (nspan > 0u) ? (elem_rt.width / nspan) : 0u;
+    } else {
+      elem_rt.packed_elem_width = 0u;
+    }
+    const size_t eval_sidx = sidx.value_or(scopes_.size());
+    std::vector<const lang::Expr*> assigned(count, nullptr);
+    const lang::Expr* default_expr = nullptr;
+    const bool keyed =
+        !pat.items.empty() && (pat.items[0].key.has_value() || pat.items[0].key_expr != nullptr);
+    if (!keyed) {
+      SVPP_ASSIGN_OR_RETURN(
+          assigned,
+          BindPositionalPattern(pat, count, "packed array", loc, [&](const lang::Expr& e) {
+            return EvalStaticI64(e, eval_sidx, fb);
+          }));
+    } else {
+      for (const lang::PatternItem& item : pat.items) {
+        if (!item.key && item.key_expr == nullptr) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kElaboration, "assignment pattern mixes positional and keyed items", loc));
+        }
+        if (item.key && *item.key == "default") {
+          default_expr = item.value.get();
+          continue;
+        }
+        std::optional<int64_t> idx;
+        if (item.key_expr != nullptr) {
+          if (auto ev = EvalStaticI64(*item.key_expr, eval_sidx, fb); ev.has_value()) {
+            idx = *ev;
+          }
+        }
+        if (!idx && item.key && !item.key->empty()) {
+          int64_t k = 0;
+          const char* end = item.key->data() + item.key->size();
+          if (const auto r = std::from_chars(item.key->data(), end, k);
+              r.ec == std::errc{} && r.ptr == end) {
+            idx = k;
+          }
+        }
+        if (idx.has_value()) {
+          const int64_t norm =
+              (hi >= lo) ? (static_cast<int64_t>(hi) - *idx) : (*idx - static_cast<int64_t>(hi));
+          if (norm >= 0 && static_cast<uint64_t>(norm) < count) {
+            assigned[static_cast<size_t>(norm)] = item.value.get();
+          }
+        }
+      }
+    }
+    ir::ConcatIrExpr cat;
+    cat.parts.reserve(count);
+    for (uint32_t i = 0; i < count; ++i) {
+      const lang::Expr* slot_expr = assigned[i] != nullptr ? assigned[i] : default_expr;
+      if (slot_expr == nullptr) {
+        cat.parts.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::ConstExpr{.value = Logic4::Zero(elem_rt.width, elem_rt.is_signed)},
+            .loc = loc,
+        }));
+        continue;
+      }
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lowered,
+                            LowerExpr(*slot_expr, sidx, fb, &elem_rt, pkg_ctx));
+      if (const auto* ce = std::get_if<ir::ConstExpr>(&lowered->node);
+          ce != nullptr && ce->is_unsized_fill && elem_rt.width > 0u) {
+        lowered = std::make_unique<ir::IrExpr>(
+            ir::IrExpr{.node = ir::ConstExpr{.value = ExpandUnsizedFillBits(
+                                                 ce->fill_bit, elem_rt.width, elem_rt.is_signed)},
+                       .loc = loc});
+      } else if (!std::holds_alternative<lang::AssignPatternExpr>(slot_expr->node)) {
+        lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::CastIrExpr{.target_width = elem_rt.width,
+                                   .target_signed = elem_rt.is_signed,
+                                   .operand = std::move(lowered)},
+            .loc = loc,
+        });
+      }
+      cat.parts.push_back(std::move(lowered));
+    }
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = loc});
+  }
+
   const auto& fields = struct_type.struct_fields;
   std::vector<const lang::Expr*> assigned(fields.size(), nullptr);
   const lang::Expr* default_expr = nullptr;
@@ -449,16 +498,9 @@ Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatter
         });
       } else if (const auto* ce = std::get_if<ir::ConstExpr>(&lowered->node);
                  ce != nullptr && ce->is_unsized_fill && f.width > 0u) {
-        Logic4 filled = Logic4::Zero(f.width, f.is_signed);
-        if (ce->fill_bit == Bit4::kOne) {
-          filled = filled.BitNot();
-        } else if (ce->fill_bit == Bit4::kX) {
-          filled = Logic4::AllX(f.width, f.is_signed);
-        } else if (ce->fill_bit == Bit4::kZ) {
-          filled = Logic4::AllZ(f.width, f.is_signed);
-        }
         lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = ir::ConstExpr{.value = std::move(filled)},
+            .node =
+                ir::ConstExpr{.value = ExpandUnsizedFillBits(ce->fill_bit, f.width, f.is_signed)},
             .loc = loc,
         });
       } else {
