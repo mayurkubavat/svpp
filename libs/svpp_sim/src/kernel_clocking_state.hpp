@@ -9,7 +9,9 @@
 
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -33,8 +35,15 @@ struct ClockingRuntimeState {
     ProcessId driver = ProcessId::Invalid();
   };
 
+  struct ClockingSigHistory {
+    SignalId sig = SignalId::Invalid();
+    uint64_t max_skew = 0;
+    std::deque<std::pair<uint64_t, Logic4>> entries;
+  };
+
   bool track_clocking_history = false;
-  std::vector<std::vector<std::pair<uint64_t, Logic4>>> sig_history;
+  std::vector<ClockingSigHistory> tracked_clocking_history;
+  std::unordered_map<uint32_t, size_t> sig_to_clocking_history;
   std::vector<std::vector<uint32_t>> clockings_by_signal;
   std::vector<std::unordered_map<std::string, Logic4>> clocking_sampled_values;
   std::vector<bool> clocking_has_sampled;

@@ -1,0 +1,474 @@
+// =============================================================================
+// kernel_sample_clock_init.cpp — Statement / SVA Scan & SVA Runtime Init
+// =============================================================================
+
+/// @file kernel_sample_clock_init.cpp
+/// @brief Exhaustive IR statement / SVA property-sequence visitors, transitive
+///        subprogram array-read precomputation, and `InitProgramAndSvaRuntime`.
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <type_traits>
+#include <variant>
+#include <vector>
+
+#include "kernel_sample_clock_scan.hpp"
+
+namespace svpp::sim {
+
+using namespace detail;
+
+namespace {
+
+template <typename>
+inline constexpr bool kAlwaysFalse = false;
+
+void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, SignalId cur_clk,
+                          ir::IrEdge cur_edge) {
+  if (stmt == nullptr) {
+    return;
+  }
+  const SampleClockScanState base_st{.clk = cur_clk, .edge = cur_edge};
+  auto se = [&](const auto& e) { ScanExprSampleClocks(e.get(), ctx, base_st); };
+  auto ss = [&](const ir::IrStmtPtr& s) { ScanStmtSampleClocks(s.get(), ctx, cur_clk, cur_edge); };
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
+          for (const ir::IrStmtPtr& s : node.stmts) {
+            ss(s);
+          }
+        } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
+          ScanLvalSampleClocks(&node.lhs, ctx, base_st);
+          se(node.rhs);
+          se(node.intra_delay);
+          se(node.intra_cycle_delay);
+        } else if constexpr (std::is_same_v<T, ir::ForceReleaseIrStmt>) {
+          if (node.slice.has_value()) {
+            ScanBitSliceSampleClocks(&*node.slice, ctx, base_st);
+          }
+          se(node.rhs);
+        } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
+          se(node.cond);
+          ss(node.then_branch);
+          ss(node.else_branch);
+        } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
+          se(node.selector);
+          for (const ir::CaseIrItem& it : node.items) {
+            for (const ir::IrExprPtr& e : it.patterns) {
+              se(e);
+            }
+            ss(it.body);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
+          for (const ir::IrStmtPtr& s : node.init) {
+            ss(s);
+          }
+          se(node.cond);
+          for (const ir::IrStmtPtr& s : node.step) {
+            ss(s);
+          }
+          ss(node.body);
+        } else if constexpr (std::is_same_v<T, ir::WhileIrStmt> ||
+                             std::is_same_v<T, ir::WaitCondIrStmt>) {
+          se(node.cond);
+          ss(node.body);
+        } else if constexpr (std::is_same_v<T, ir::RepeatIrStmt>) {
+          se(node.count);
+          ss(node.body);
+        } else if constexpr (std::is_same_v<T, ir::DelayIrStmt>) {
+          se(node.delay);
+          ss(node.body);
+        } else if constexpr (std::is_same_v<T, ir::CycleDelayIrStmt>) {
+          se(node.cycles);
+          ss(node.body);
+        } else if constexpr (std::is_same_v<T, ir::ForeverIrStmt> ||
+                             std::is_same_v<T, ir::WaitEventHandleIrStmt>) {
+          ss(node.body);
+        } else if constexpr (std::is_same_v<T, ir::EventWaitIrStmt>) {
+          SignalId next_clk = cur_clk;
+          ir::IrEdge next_edge = cur_edge;
+          for (const ir::Sensitivity& ev : node.events) {
+            if (ev.edge == ir::IrEdge::kPosedge || ev.edge == ir::IrEdge::kNegedge ||
+                ev.edge == ir::IrEdge::kEdge) {
+              RecordCandidateClock(ctx, ev.signal, ev.edge);
+              next_clk = ev.signal;
+              next_edge = ev.edge;
+            }
+            se(ev.iff_expr);
+          }
+          for (const ir::DynamicSensitivity& dev : node.dynamic_events) {
+            se(dev.target_expr);
+            se(dev.iff_expr);
+          }
+          ScanStmtSampleClocks(node.body.get(), ctx, next_clk, next_edge);
+        } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt> ||
+                             std::is_same_v<T, ir::TimeSysTaskIrStmt>) {
+          for (const ir::IrExprPtr& a : node.args) {
+            se(a);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ReadMemIrStmt>) {
+          se(node.filename_expr);
+          se(node.start_expr);
+          se(node.finish_expr);
+        } else if constexpr (std::is_same_v<T, ir::FinishIrStmt>) {
+          se(node.diag_level);
+        } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
+          if (node.defer_kind != ir::AssertDeferKind::kImmediate && !ctx.probe_array_mode) {
+            ctx.needs_preponed_signals = true;
+          }
+          se(node.cond);
+          ss(node.pass_stmt);
+          ss(node.fail_stmt);
+        } else if constexpr (std::is_same_v<T, ir::AssertControlIrStmt>) {
+          se(node.control_type);
+          se(node.assertion_type);
+          se(node.directive_type);
+          se(node.levels);
+        } else if constexpr (std::is_same_v<T, ir::ExpectIrStmt>) {
+          if (!ctx.probe_array_mode) {
+            ctx.needs_preponed_signals = true;
+          }
+          ss(node.pass_stmt);
+          ss(node.fail_stmt);
+        } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
+          if (ctx.probe_array_mode && ctx.probe_callees != nullptr) {
+            ctx.probe_callees->push_back(node.subprogram_id);
+          }
+          for (const ir::IrExprPtr& a : node.args) {
+            se(a);
+          }
+          ScanOptLvalsSampleClocks(node.arg_lvals, ctx, base_st);
+        } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrStmt>) {
+          if (ctx.probe_array_mode) {
+            ctx.probe_saw_dynamic_call = true;
+          }
+          se(node.receiver);
+          if (node.receiver_lval.has_value()) {
+            ScanLvalSampleClocks(&*node.receiver_lval, ctx, base_st);
+          }
+          for (const ir::IrExprPtr& a : node.args) {
+            se(a);
+          }
+          ScanOptLvalsSampleClocks(node.arg_lvals, ctx, base_st);
+        } else if constexpr (std::is_same_v<T, ir::ReturnIrStmt>) {
+          se(node.value);
+        } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
+          for (const ir::IrStmtPtr& b : node.branches) {
+            ss(b);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CastIrStmt>) {
+          ScanLvalSampleClocks(&node.dest, ctx, base_st);
+          se(node.src);
+        } else if constexpr (std::is_same_v<T, ir::FileIoIrStmt>) {
+          se(node.fd_expr);
+          for (const ir::IrExprPtr& a : node.args) {
+            se(a);
+          }
+          ScanOptLvalsSampleClocks(node.arg_lvals, ctx, base_st);
+        } else if constexpr (std::is_same_v<T, ir::TriggerEventIrStmt>) {
+          se(node.event_expr);
+          se(node.delay);
+        } else if constexpr (std::is_same_v<T, ir::WaitOrderIrStmt>) {
+          for (const ir::IrExprPtr& ev : node.events) {
+            se(ev);
+          }
+          ss(node.pass_stmt);
+          ss(node.fail_stmt);
+        } else if constexpr (std::is_same_v<T, ir::RandomizeIrStmt>) {
+          ScanRandomizePayloadSampleClocks(node.expr, ctx, base_st);
+        } else if constexpr (std::is_same_v<T, ir::CrvModeIrStmt>) {
+          se(node.obj_expr);
+          se(node.value_expr);
+        } else if constexpr (std::is_same_v<T, ir::CovDbIrStmt>) {
+          se(node.path_expr);
+        } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrStmt>) {
+          if (ctx.probe_array_mode && ctx.has_arrays &&
+              (node.fixed_array.IsValid() || node.collection_kind == ir::HvlKind::kFixedArrayRef)) {
+            ctx.probe_saw_array = true;
+          }
+          se(node.collection_expr);
+          se(node.with_expr);
+        } else if constexpr (std::is_same_v<T, ir::DumpControlIrStmt>) {
+          se(node.path_or_stream_expr);
+          se(node.level_or_limit_or_id_expr);
+          se(node.label_or_status_expr);
+        } else if constexpr (std::is_same_v<T, ir::NopStmt> || std::is_same_v<T, ir::BreakIrStmt> ||
+                             std::is_same_v<T, ir::ContinueIrStmt> ||
+                             std::is_same_v<T, ir::WaitForkIrStmt> ||
+                             std::is_same_v<T, ir::DisableForkIrStmt> ||
+                             std::is_same_v<T, ir::DisableBlockIrStmt>) {
+          // Leaf statement.
+        } else {
+          static_assert(kAlwaysFalse<T>, "Unhandled IrStmt node in ScanStmtSampleClocks");
+        }
+      },
+      stmt->node);
+}
+
+void ScanSvaSeqSampleClocks(const ir::SvaSeqNode* seq, SampleClockScanCtx& ctx, SignalId cur_clk,
+                            ir::IrEdge cur_edge) {
+  if (seq == nullptr) {
+    return;
+  }
+  if (seq->kind == ir::SvaSeqNode::Kind::kClocked && seq->clock.sig.IsValid()) {
+    cur_clk = seq->clock.sig;
+    cur_edge = seq->clock.edge;
+  }
+  const SampleClockScanState sampled_st{.clk = cur_clk, .edge = cur_edge, .sampled = true};
+  ScanExprSampleClocks(seq->expr.get(), ctx, sampled_st);
+  for (const ir::SvaLocalAssignIr& mi : seq->match_items) {
+    ScanExprSampleClocks(mi.rhs.get(), ctx, sampled_st);
+    ScanStmtSampleClocks(mi.call_stmt.get(), ctx, cur_clk, cur_edge);
+  }
+  ScanSvaSeqSampleClocks(seq->lhs.get(), ctx, cur_clk, cur_edge);
+  ScanSvaSeqSampleClocks(seq->rhs.get(), ctx, cur_clk, cur_edge);
+}
+
+void ScanSvaPropSampleClocks(const ir::SvaPropNode* prop, SampleClockScanCtx& ctx, SignalId cur_clk,
+                             ir::IrEdge cur_edge) {
+  if (prop == nullptr) {
+    return;
+  }
+  if (prop->kind == ir::SvaPropNode::Kind::kClocked && prop->clock.sig.IsValid()) {
+    cur_clk = prop->clock.sig;
+    cur_edge = prop->clock.edge;
+  }
+  ScanSvaSeqSampleClocks(prop->seq.get(), ctx, cur_clk, cur_edge);
+  ScanExprSampleClocks(prop->cond.get(), ctx,
+                       SampleClockScanState{.clk = cur_clk, .edge = cur_edge, .sampled = true});
+  ScanSvaPropSampleClocks(prop->lhs.get(), ctx, cur_clk, cur_edge);
+  ScanSvaPropSampleClocks(prop->rhs.get(), ctx, cur_clk, cur_edge);
+}
+
+void ScanSensitivityList(const std::vector<ir::Sensitivity>& events, SampleClockScanCtx& ctx,
+                         SignalId& cur_clk, ir::IrEdge& cur_edge) {
+  for (const ir::Sensitivity& ev : events) {
+    if (ev.edge == ir::IrEdge::kPosedge || ev.edge == ir::IrEdge::kNegedge ||
+        ev.edge == ir::IrEdge::kEdge) {
+      RecordCandidateClock(ctx, ev.signal, ev.edge);
+      cur_clk = ev.signal;
+      cur_edge = ev.edge;
+    }
+    ScanExprSampleClocks(ev.iff_expr.get(), ctx,
+                         SampleClockScanState{.clk = cur_clk, .edge = cur_edge});
+  }
+}
+
+void PrecomputeSubprogramArrayReads(const ir::SimDesign& design, SampleClockScanCtx& ctx) {
+  for (const ir::SimClassDef& cdef : design.classes) {
+    for (const auto& [mname, sid] : cdef.vtable) {
+      (void)sid;
+      ctx.vtable_method_names.insert(mname);
+    }
+  }
+  if (!ctx.has_arrays || design.subprograms.empty()) {
+    return;
+  }
+  const size_t nsubs = design.subprograms.size();
+  ctx.sub_reads_array.assign(nsubs, false);
+  std::vector<std::vector<uint32_t>> callees(nsubs);
+  std::vector<bool> has_dyn(nsubs, false);
+  ctx.probe_array_mode = true;
+  for (size_t i = 0; i < nsubs; ++i) {
+    ctx.cur_sub = &design.subprograms[i];
+    ctx.probe_saw_array = false;
+    ctx.probe_saw_dynamic_call = false;
+    ctx.probe_callees = &callees[i];
+    for (const ir::IrStmtPtr& st : design.subprograms[i].body) {
+      ScanStmtSampleClocks(st.get(), ctx, SignalId::Invalid(), ir::IrEdge::kPosedge);
+    }
+    ctx.sub_reads_array[i] = ctx.probe_saw_array;
+    has_dyn[i] = ctx.probe_saw_dynamic_call;
+  }
+  ctx.cur_sub = nullptr;
+  ctx.probe_callees = nullptr;
+  ctx.probe_array_mode = false;
+  const bool any_arr = std::ranges::any_of(ctx.sub_reads_array, [](bool b) { return b; });
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (size_t i = 0; i < nsubs; ++i) {
+      if (ctx.sub_reads_array[i]) {
+        continue;
+      }
+      if ((has_dyn[i] && any_arr) || std::ranges::any_of(callees[i], [&](uint32_t c) {
+            return c < nsubs && ctx.sub_reads_array[c];
+          })) {
+        ctx.sub_reads_array[i] = true;
+        changed = true;
+      }
+    }
+  }
+  for (const ir::SimClassDef& cdef : design.classes) {
+    for (const auto& [mname, sid] : cdef.vtable) {
+      if (sid < nsubs && ctx.sub_reads_array[sid]) {
+        ctx.array_reading_vtable_methods.insert(mname);
+      }
+    }
+  }
+  for (const ir::SimScope& sc : design.scopes) {
+    for (const auto& [sname, sid] : sc.subprograms) {
+      (void)sname;
+      if (sid < nsubs && ctx.sub_reads_array[sid]) {
+        ctx.any_scope_sub_reads_array = true;
+        break;
+      }
+    }
+  }
+}
+
+}  // namespace
+
+void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
+  program_scope_exited.assign(design.scopes.size(), false);
+  all_program_scopes.clear();
+  for (const ir::SimScope& sc : design.scopes) {
+    if (sc.is_program) {
+      all_program_scopes.push_back(sc.id);
+    }
+  }
+  for (size_t i = 0; i < design.processes.size() && i < procs.size(); ++i) {
+    const ir::SimProcess& proc = design.processes[i];
+    procs[i].is_reactive = proc.is_reactive;
+    if (proc.scope.IsValid() && proc.scope.Index() < design.scopes.size() &&
+        design.scopes[proc.scope.Index()].is_program) {
+      procs[i].program_scope = proc.scope;
+    }
+  }
+
+  sva_by_async_abort.assign(design.signals.size(), {});
+  tracked_sample_clocks.assign(design.signals.size(), {});
+  clock_history_depth_.clear();
+  sva_history_signals_.clear();
+  sva_history_arrays_.clear();
+  sva_initial_snapshot.reset();
+  sva_read_overlay_ = nullptr;
+  sva_history_shift_ = 0u;
+  needs_sampled_history_ = false;
+  sva_history_needs_full_signals_ = false;
+  sva_history_needs_full_arrays_ = false;
+  gated_past_sites.clear();
+  gated_past_by_clock.clear();
+  gated_past_by_node.clear();
+  SampleClockScanCtx scan_ctx{
+      .design = design,
+      .table = tracked_sample_clocks,
+      .clock_history_depth = clock_history_depth_,
+      .gated_sites = gated_past_sites,
+      .gated_by_clock = gated_past_by_clock,
+      .gated_by_node = gated_past_by_node,
+      .has_arrays = !design.arrays.empty(),
+      .needs_preponed_signals = !design.assertions.empty() || !design.clockings.empty(),
+      .needs_preponed_arrays = false,
+  };
+  PrecomputeSubprogramArrayReads(design, scan_ctx);
+
+  for (uint32_t i = 0; i < design.assertions.size(); ++i) {
+    const ir::SimConcurrentAssert& a = design.assertions[i];
+    RecordCandidateClock(scan_ctx, a.clock_sig, a.clock_edge);
+    for (const ir::SvaClockEvent& ec : a.extra_clocks) {
+      RecordCandidateClock(scan_ctx, ec.sig, ec.edge);
+    }
+    const SampleClockScanState ast{.clk = a.clock_sig, .edge = a.clock_edge, .sampled = true};
+    ScanExprSampleClocks(a.disable_iff.get(), scan_ctx, ast);
+    for (const ir::SimSvaSeqStep& stp : a.antecedent) {
+      ScanExprSampleClocks(stp.expr.get(), scan_ctx, ast);
+    }
+    for (const ir::SimSvaSeqStep& stp : a.consequent) {
+      ScanExprSampleClocks(stp.expr.get(), scan_ctx, ast);
+    }
+    ScanSvaPropSampleClocks(a.root_prop.get(), scan_ctx, a.clock_sig, a.clock_edge);
+    ScanSvaSeqSampleClocks(a.event_sequence.get(), scan_ctx, a.clock_sig, a.clock_edge);
+    ScanStmtSampleClocks(a.pass_stmt.get(), scan_ctx, a.clock_sig, a.clock_edge);
+    ScanStmtSampleClocks(a.fail_stmt.get(), scan_ctx, a.clock_sig, a.clock_edge);
+    auto reg_abort = [&](SignalId s) {
+      if (s.IsValid() && s.Index() < sva_by_async_abort.size()) {
+        auto& vec = sva_by_async_abort[s.Index()];
+        if (std::ranges::find(vec, i) == vec.end()) {
+          vec.push_back(i);
+        }
+      }
+    };
+    for (SignalId s : a.disable_signals) {
+      reg_abort(s);
+    }
+    for (SignalId s : a.async_abort_signals) {
+      reg_abort(s);
+    }
+  }
+
+  for (const ir::SimClockingBlock& cb : design.clockings) {
+    RecordCandidateClock(scan_ctx, cb.clock_sig, cb.clock_edge);
+    ScanExprSampleClocks(cb.iff_expr.get(), scan_ctx,
+                         SampleClockScanState{.clk = cb.clock_sig, .edge = cb.clock_edge});
+  }
+  for (const ir::SimProcess& proc : design.processes) {
+    SignalId proc_clk = SignalId::Invalid();
+    ir::IrEdge proc_edge = ir::IrEdge::kPosedge;
+    ScanSensitivityList(proc.sensitivity, scan_ctx, proc_clk, proc_edge);
+    ScanStmtSampleClocks(proc.body.get(), scan_ctx, proc_clk, proc_edge);
+    const SampleClockScanState pst{.clk = proc_clk, .edge = proc_edge};
+    ScanExprSampleClocks(proc.cont_rhs.get(), scan_ctx, pst);
+    if (proc.gate_spec.has_value()) {
+      const ir::GateEvalSpec& gs = *proc.gate_spec;
+      ScanExprSampleClocks(gs.data_expr.get(), scan_ctx, pst);
+      ScanExprSampleClocks(gs.ctrl_expr.get(), scan_ctx, pst);
+      for (const ir::IrExprPtr& ex : gs.extra_inputs) {
+        ScanExprSampleClocks(ex.get(), scan_ctx, pst);
+      }
+      if (gs.direct_target.has_value()) {
+        ScanLvalSampleClocks(&*gs.direct_target, scan_ctx, pst);
+      }
+    }
+  }
+  for (const ir::SimSubprogram& sub : design.subprograms) {
+    scan_ctx.cur_sub = &sub;
+    for (const ir::IrStmtPtr& st : sub.body) {
+      ScanStmtSampleClocks(st.get(), scan_ctx, SignalId::Invalid(), ir::IrEdge::kPosedge);
+    }
+    scan_ctx.cur_sub = nullptr;
+  }
+  for (const ir::SimCovergroup& cg : design.covergroups) {
+    SignalId cg_clk = SignalId::Invalid();
+    ir::IrEdge cg_edge = ir::IrEdge::kPosedge;
+    ScanSensitivityList(cg.event_sensitivity, scan_ctx, cg_clk, cg_edge);
+    const SampleClockScanState cst{.clk = cg_clk, .edge = cg_edge};
+    for (const ir::SimCoverpointRuntime& cp : cg.runtime_coverpoints) {
+      ScanExprSampleClocks(cp.expr.get(), scan_ctx, cst);
+      ScanExprSampleClocks(cp.iff_expr.get(), scan_ctx, cst);
+      for (const ir::IrExprPtr& biff : cp.bin_iff_exprs) {
+        ScanExprSampleClocks(biff.get(), scan_ctx, cst);
+      }
+    }
+    for (const ir::SimCrossRuntime& cr : cg.runtime_crosses) {
+      ScanExprSampleClocks(cr.iff_expr.get(), scan_ctx, cst);
+      for (const ir::IrExprPtr& biff : cr.bin_iff_exprs) {
+        ScanExprSampleClocks(biff.get(), scan_ctx, cst);
+      }
+    }
+  }
+  if (scan_ctx.unclocked_history_depth > 0u) {
+    for (const auto& [csig, cedge] : scan_ctx.candidate_clocks) {
+      RecordClockHistoryDemand(scan_ctx, csig, cedge, scan_ctx.unclocked_history_depth);
+    }
+  }
+  sva_history_signals_.reserve(scan_ctx.history_sig_set.size());
+  for (uint32_t raw : scan_ctx.history_sig_set) {
+    sva_history_signals_.push_back(SignalId(raw));
+  }
+  std::ranges::sort(sva_history_signals_, [](SignalId a, SignalId b) { return a.raw < b.raw; });
+  sva_history_arrays_.reserve(scan_ctx.history_arr_set.size());
+  for (uint32_t raw : scan_ctx.history_arr_set) {
+    sva_history_arrays_.push_back(ArrayId(raw));
+  }
+  std::ranges::sort(sva_history_arrays_, [](ArrayId a, ArrayId b) { return a.raw < b.raw; });
+  sva_history_needs_full_signals_ = scan_ctx.needs_full_history_signals;
+  sva_history_needs_full_arrays_ = scan_ctx.needs_full_history_arrays;
+  needs_sampled_history_ = !clock_history_depth_.empty() || !gated_past_sites.empty() ||
+                           scan_ctx.unclocked_history_depth > 0u;
+  needs_preponed_signals = scan_ctx.needs_preponed_signals;
+  needs_preponed_arrays = scan_ctx.needs_preponed_arrays;
+}
+
+}  // namespace svpp::sim

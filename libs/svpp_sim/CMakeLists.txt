@@ -19,6 +19,7 @@ add_library(
   src/kernel_regions.cpp
   src/kernel_regions_assert.cpp
   src/kernel_sample_clock_scan.cpp
+  src/kernel_sample_clock_init.cpp
   src/kernel_state.cpp
   src/kernel_state_lval.cpp
   src/clocking_runtime.cpp

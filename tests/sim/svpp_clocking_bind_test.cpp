@@ -766,4 +766,189 @@ TEST(SvppClockingBindTest, BindAndInstantiateRegularSignalPortsConnectedToInterf
   EXPECT_NE(res->stdout_text.find("RESP bus=41 ifs0=71"), std::string::npos);
 }
 
+TEST(SvppClockingBindTest, SparseSlidingWindowClockingHistoryAndRestore) {
+  // Build a SimDesign directly in C++ with 10,000+ signals and 1 positive-skew
+  // SimClockingBlock input (max_skew = 10) to verify O(K) sparse tracking,
+  // sliding-window pruning, steady-state lookback, and snapshot rewind cleanup.
+  svpp::ir::SimDesign design;
+  svpp::ir::SimScope root;
+  root.id = svpp::ScopeId(0);
+  root.name = "top";
+  root.full_path = "top";
+
+  constexpr uint32_t kNoiseSignals = 10'000u;
+  constexpr uint32_t kTotalSignals = 3u + kNoiseSignals;
+  design.signals.reserve(kTotalSignals);
+  root.signals.reserve(kTotalSignals);
+
+  auto add_sig = [&](std::string name, uint32_t width, uint64_t init) -> svpp::SignalId {
+    const svpp::SignalId id(static_cast<uint32_t>(design.signals.size()));
+    svpp::ir::SimSignal sig;
+    sig.id = id;
+    sig.scope = root.id;
+    sig.name = std::move(name);
+    sig.full_path = "top." + sig.name;
+    sig.width = width;
+    sig.four_state = true;
+    sig.init_val = svpp::Logic4::FromU64(width, init, false);
+    design.signal_by_path.emplace(sig.full_path, id);
+    design.signals.push_back(std::move(sig));
+    root.signals.push_back(id);
+    return id;
+  };
+
+  const svpp::SignalId clk_sig = add_sig("clk", 1u, 0u);
+  const svpp::SignalId skew_sig = add_sig("skew_in", 32u, 0u);
+  const svpp::SignalId sampled_out = add_sig("sampled_out", 32u, 0u);
+  for (uint32_t i = 0; i < kNoiseSignals; ++i) {
+    (void)add_sig("noise_" + std::to_string(i), 8u, 0u);
+  }
+  design.scopes.push_back(std::move(root));
+  design.scope_by_path.emplace("top", svpp::ScopeId(0));
+
+  svpp::ir::SimClockingBlock cb;
+  cb.name = "cb";
+  cb.owner_scope = svpp::ScopeId(0);
+  cb.clock_sig = clk_sig;
+  cb.clock_edge = svpp::ir::IrEdge::kPosedge;
+  cb.input_skew = 0u;
+  cb.signals.emplace("skew_in", skew_sig);
+  cb.input_skews.emplace("skew_in", 10u);
+  design.clockings.push_back(std::move(cb));
+
+  // Process 0: on every posedge clk, capture cb.skew_in into sampled_out.
+  {
+    svpp::ir::SimProcess p;
+    p.id = svpp::ProcessId(0);
+    p.scope = svpp::ScopeId(0);
+    p.kind = svpp::ir::SimProcessKind::kAlways;
+
+    auto read_cb = std::make_unique<svpp::ir::IrExpr>(svpp::ir::IrExpr{
+        .node =
+            svpp::ir::ObjFieldReadIrExpr{
+                .obj_expr = std::make_unique<svpp::ir::IrExpr>(svpp::ir::IrExpr{
+                    .node = svpp::ir::ScopeHandleIrExpr{.interface_scope = svpp::ScopeId(0)},
+                }),
+                .field_name = "skew_in",
+                .preponed_sample = true,
+                .input_skew = 10u,
+                .clocking_name = "cb",
+            },
+    });
+    auto assign_stmt = std::make_unique<svpp::ir::IrStmt>(svpp::ir::IrStmt{
+        .node =
+            svpp::ir::AssignIrStmt{
+                .non_blocking = false,
+                .lhs =
+                    svpp::ir::IrLvalue{
+                        .target = svpp::ir::SignalLval{.signal = sampled_out},
+                        .width = 32u,
+                    },
+                .rhs = std::move(read_cb),
+            },
+    });
+    svpp::ir::EventWaitIrStmt ew;
+    ew.events.push_back(
+        svpp::ir::Sensitivity{.signal = clk_sig, .edge = svpp::ir::IrEdge::kPosedge});
+    ew.body = std::move(assign_stmt);
+    p.body = std::make_unique<svpp::ir::IrStmt>(svpp::ir::IrStmt{.node = std::move(ew)});
+    design.processes.push_back(std::move(p));
+  }
+
+  // Process 1: keep time wheel active with a 1-tick heartbeat up to t = 220.
+  {
+    svpp::ir::SimProcess p;
+    p.id = svpp::ProcessId(1);
+    p.scope = svpp::ScopeId(0);
+    p.kind = svpp::ir::SimProcessKind::kInitial;
+    svpp::ir::BlockIrStmt blk;
+    for (int t = 1; t <= 220; ++t) {
+      blk.stmts.push_back(std::make_unique<svpp::ir::IrStmt>(svpp::ir::IrStmt{
+          .node =
+              svpp::ir::DelayIrStmt{
+                  .delay = std::make_unique<svpp::ir::IrExpr>(svpp::ir::IrExpr{
+                      .node = svpp::ir::ConstExpr{.value = svpp::Logic4::FromU64(32u, 1u, false)},
+                  }),
+                  .body = std::make_unique<svpp::ir::IrStmt>(
+                      svpp::ir::IrStmt{.node = svpp::ir::NopStmt{}}),
+              },
+      }));
+    }
+    p.body = std::make_unique<svpp::ir::IrStmt>(svpp::ir::IrStmt{.node = std::move(blk)});
+    design.processes.push_back(std::move(p));
+  }
+
+  Kernel kernel(design);
+  ASSERT_TRUE(kernel.RunUntil(0u).has_value());
+  {
+    const auto hs = kernel.HistoryStats();
+    EXPECT_TRUE(hs.track_clocking_history);
+    EXPECT_EQ(hs.tracked_clocking_signals, 1u);
+    EXPECT_EQ(hs.total_clocking_history_entries, 1u);
+  }
+
+  std::optional<svpp::sim::KernelSnapshot> snap_60;
+  for (uint64_t t = 1u; t <= 200u; ++t) {
+    // Toggle skew_in on t=1..150, then hold steady at 150 on t=151..200.
+    if (t <= 150u) {
+      ASSERT_TRUE(
+          kernel.ExternalDeposit(skew_sig, svpp::Logic4::FromU64(32u, t, false)).has_value());
+    }
+    // Toggle all 10,000 noise signals on a subset of timestamps to exercise full-width churn.
+    if (t % 20u == 0u) {
+      const svpp::Logic4 nv = svpp::Logic4::FromU64(8u, t & 0xFFu, false);
+      for (uint32_t i = 0; i < kNoiseSignals; ++i) {
+        ASSERT_TRUE(kernel.ExternalDeposit(svpp::SignalId(3u + i), nv).has_value());
+      }
+    }
+    if (t == 50u || t == 190u) {
+      ASSERT_TRUE(
+          kernel.ExternalDeposit(clk_sig, svpp::Logic4::FromU64(1u, 1u, false)).has_value());
+    } else if (t == 51u || t == 191u) {
+      ASSERT_TRUE(
+          kernel.ExternalDeposit(clk_sig, svpp::Logic4::FromU64(1u, 0u, false)).has_value());
+    }
+    ASSERT_TRUE(kernel.RunUntil(t).has_value());
+
+    const auto hs = kernel.HistoryStats();
+    EXPECT_EQ(hs.tracked_clocking_signals, 1u);
+    // Sliding window keeps at most max_skew + 2 entries (never grows linearly with t!).
+    EXPECT_LE(hs.max_clocking_history_entries, 12u) << "at t=" << t;
+
+    if (t == 50u) {
+      // Sampled at t=50 with input #10 -> value at t=40 (40).
+      const auto out_v = kernel.State().ReadEffective(sampled_out);
+      ASSERT_TRUE(out_v.has_value());
+      EXPECT_EQ(out_v->ToU64().value_or(0u), 40u);
+    } else if (t == 60u) {
+      snap_60 = kernel.CaptureSnapshot();
+    } else if (t == 190u) {
+      // After 40 quiet timestamps (t=151..190), steady-state lookback must still return 150!
+      const auto out_v = kernel.State().ReadEffective(sampled_out);
+      ASSERT_TRUE(out_v.has_value());
+      EXPECT_EQ(out_v->ToU64().value_or(0u), 150u);
+      EXPECT_EQ(hs.max_clocking_history_entries, 1u);
+    }
+  }
+
+  // Rewind to t=60: stale future entries (t > 60) must be dropped cleanly and re-seeded at t=60.
+  ASSERT_TRUE(snap_60.has_value());
+  kernel.RestoreSnapshot(*snap_60);
+  {
+    const auto hs = kernel.HistoryStats();
+    EXPECT_EQ(hs.tracked_clocking_signals, 1u);
+    EXPECT_EQ(hs.total_clocking_history_entries, 1u);
+  }
+  // Overwrite skew_in at t=60 with 777, then pulse clk at t=70 -> must sample 777 (not stale 60!).
+  ASSERT_TRUE(
+      kernel.ExternalDeposit(skew_sig, svpp::Logic4::FromU64(32u, 777u, false)).has_value());
+  ASSERT_TRUE(kernel.RunUntil(60u).has_value());
+  ASSERT_TRUE(kernel.RunUntil(69u).has_value());
+  ASSERT_TRUE(kernel.ExternalDeposit(clk_sig, svpp::Logic4::FromU64(1u, 1u, false)).has_value());
+  ASSERT_TRUE(kernel.RunUntil(70u).has_value());
+  const auto rewind_out = kernel.State().ReadEffective(sampled_out);
+  ASSERT_TRUE(rewind_out.has_value());
+  EXPECT_EQ(rewind_out->ToU64().value_or(0u), 777u);
+}
+
 }  // namespace

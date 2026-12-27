@@ -92,26 +92,33 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             const std::string& sv = (node.signal.Index() < string_signals.size())
                                         ? string_signals[node.signal.Index()]
                                         : std::string{};
-            return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = sv};
+            return EvalVal{.is_string = true,
+                           .logic = Logic4::Zero(1),
+                           .str = sv,
+                           .runtime_hvl_kind = ir::HvlKind::kString};
           }
           Logic4 lv = Logic4::AllX(1);
           if (xprop_overlay_ != nullptr) {
             if (const auto ov = ReadXPropOverlaySig(node.signal); ov.has_value()) {
               lv = *ov;
             } else {
-              const auto r = state.ReadEffective(node.signal);
+              const auto r = ReadEffectiveSignal(state, node.signal);
               lv = r.has_value() ? *r : Logic4::AllX(1);
             }
           } else {
-            const auto r = state.ReadEffective(node.signal);
+            const auto r = ReadEffectiveSignal(state, node.signal);
             lv = r.has_value() ? *r : Logic4::AllX(1);
           }
           if (meta.is_real) {
             const auto rv = std::bit_cast<double>(lv.ToU64().value_or(0));
-            return EvalVal{
-                .is_string = false, .is_real = true, .real_val = rv, .logic = std::move(lv)};
+            return EvalVal{.is_string = false,
+                           .is_real = true,
+                           .real_val = rv,
+                           .logic = std::move(lv),
+                           .runtime_hvl_kind = meta.hvl_kind};
           }
-          return EvalVal{.is_string = false, .logic = std::move(lv)};
+          return EvalVal{
+              .is_string = false, .logic = std::move(lv), .runtime_hvl_kind = meta.hvl_kind};
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
           if (active_ref_bindings_ != nullptr && node.slot < active_ref_bindings_->size() &&
               (*active_ref_bindings_)[node.slot].has_value()) {
@@ -120,24 +127,35 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           }
           if (node.slot < locals.size()) {
             const Logic4& slot_val = ReadLocalSlot(node.slot, locals);
+            std::optional<ir::HvlKind> lhk;
             if (current_local_metas_ != nullptr && node.slot < current_local_metas_->size()) {
               const ir::LocalSlotMeta& lm = (*current_local_metas_)[node.slot];
+              lhk = lm.hvl_kind;
               if (lm.hvl_kind == ir::HvlKind::kString) {
                 const uint64_t sid = slot_val.ToU64().value_or(0);
-                return EvalVal{
-                    .is_string = true, .logic = Logic4::Zero(1), .str = LookupLocalString(sid)};
+                return EvalVal{.is_string = true,
+                               .logic = Logic4::Zero(1),
+                               .str = LookupLocalString(sid),
+                               .runtime_hvl_kind = ir::HvlKind::kString};
               }
               if (lm.is_real) {
                 const auto rv = std::bit_cast<double>(slot_val.ToU64().value_or(0));
-                return EvalVal{
-                    .is_string = false, .is_real = true, .real_val = rv, .logic = slot_val};
+                return EvalVal{.is_string = false,
+                               .is_real = true,
+                               .real_val = rv,
+                               .logic = slot_val,
+                               .runtime_hvl_kind = lhk};
               }
             }
-            return EvalVal{.is_string = false, .logic = slot_val};
+            return EvalVal{.is_string = false, .logic = slot_val, .runtime_hvl_kind = lhk};
           }
           return EvalVal{.is_string = false, .logic = Logic4::AllX(node.width, node.is_signed)};
         } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
           const ir::SimArray& arr = design.arrays[node.array.Index()];
+          const std::optional<ir::HvlKind> elem_hk =
+              (node.indices.size() == arr.dims.size())
+                  ? std::optional<ir::HvlKind>(arr.hvl_elem_kind)
+                  : std::nullopt;
           const auto lin =
               EvalArrayLinearIndex(design, state, arr, node.indices, locals, now, rec_depth);
           if (!lin.has_value()) {
@@ -145,16 +163,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                 .is_string = false,
                 .logic = arr.elem_four_state ? Logic4::AllX(arr.elem_width, arr.elem_signed)
                                              : Logic4::Zero(arr.elem_width, arr.elem_signed),
+                .runtime_hvl_kind = elem_hk,
             };
           }
           if (xprop_overlay_ != nullptr) {
             if (const auto ov = ReadXPropOverlayArr(node.array, *lin); ov.has_value()) {
-              return EvalVal{.is_string = false, .logic = *ov};
+              return EvalVal{.is_string = false, .logic = *ov, .runtime_hvl_kind = elem_hk};
             }
           }
-          const auto v = state.ReadArrayElem(node.array, *lin);
+          const auto v = ReadArrayElemWithOverlay(state, node.array, *lin);
           return EvalVal{.is_string = false,
-                         .logic = v.has_value() ? *v : Logic4::AllX(arr.elem_width)};
+                         .logic = v.has_value() ? *v : Logic4::AllX(arr.elem_width),
+                         .runtime_hvl_kind = elem_hk};
         } else if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
           const auto& lhs = *node.lhs;
           auto rhs = EvalExpr(design, state, *node.rhs, locals, now, rec_depth, lhs.width);
@@ -330,8 +350,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           }
           if (node.op == ir::IrBinaryOp::kEq || node.op == ir::IrBinaryOp::kNeq ||
               node.op == ir::IrBinaryOp::kCaseEq || node.op == ir::IrBinaryOp::kCaseNeq) {
-            const ir::HvlKind lk = InferReceiverHvlKind(design, *node.lhs);
-            const ir::HvlKind rk = InferReceiverHvlKind(design, *node.rhs);
+            const ir::HvlKind lk =
+                l.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *node.lhs));
+            const ir::HvlKind rk =
+                r.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *node.rhs));
             if (auto ceq = EvalContainerEquality(
                     node.op, lk, rk, static_cast<uint32_t>(l.logic.ToU64().value_or(0)),
                     static_cast<uint32_t>(r.logic.ToU64().value_or(0)));
@@ -409,10 +431,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               EvalExpr(design, state, *node.then_expr, locals, now, rec_depth, w, sg);
           const EvalVal ev =
               EvalExpr(design, state, *node.else_expr, locals, now, rec_depth, w, sg);
+          const std::optional<ir::HvlKind> merged_hk =
+              (tv.runtime_hvl_kind.has_value() && tv.runtime_hvl_kind == ev.runtime_hvl_kind)
+                  ? tv.runtime_hvl_kind
+                  : std::nullopt;
           const uint32_t eff_w = std::max({w, tv.logic.Width(), ev.logic.Width()});
           if (ActiveXPropMode(current_proc_) == XPropMode::kXMerge) {
             ++xprop_merges;
-            return EvalVal{.is_string = false, .logic = Logic4::AllX(eff_w, sg)};
+            return EvalVal{.is_string = false,
+                           .logic = Logic4::AllX(eff_w, sg),
+                           .runtime_hvl_kind = merged_hk};
           }
           const Logic4 st = tv.logic.Resize(eff_w, sg);
           const Logic4 se = ev.logic.Resize(eff_w, sg);
@@ -423,7 +451,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             const Bit4 be = se.Bit(b);
             out.SetBit(b, (bt == be && (bt == Bit4::kZero || bt == Bit4::kOne)) ? bt : Bit4::kX);
           }
-          return EvalVal{.is_string = false, .logic = std::move(out)};
+          return EvalVal{
+              .is_string = false, .logic = std::move(out), .runtime_hvl_kind = merged_hk};
         } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr> ||
                              std::is_same_v<T, ir::ReplicateIrExpr>) {
           uint32_t rep_count = 1;
@@ -496,7 +525,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                   : (node.base_descending
                          ? SubI64Wrap(adj_idx, static_cast<int64_t>(node.base_lsb))
                          : SubI64Wrap(static_cast<int64_t>(node.base_lsb), adj_idx));
-          if (node.width == 1u && !node.tag_check && xprop_overlay_ == nullptr) {
+          if (node.width == 1u && !node.tag_check && xprop_overlay_ == nullptr &&
+              sva_read_overlay_ == nullptr) {
             if (const auto* sr = std::get_if<ir::SignalReadExpr>(&node.base->node);
                 sr != nullptr &&
                 design.signals[sr->signal.Index()].hvl_kind != ir::HvlKind::kString) {
@@ -630,6 +660,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               .is_string = false,
               .logic =
                   Logic4::FromU64(64, static_cast<uint64_t>(node.interface_scope.raw) + 1u, false),
+              .runtime_hvl_kind = ir::HvlKind::kVirtualInterface,
           };
         } else if constexpr (std::is_same_v<T, ir::ScopeArrayIndexIrExpr>) {
           return EvalScopeArrayIndex(design, state, node, locals, now, rec_depth);

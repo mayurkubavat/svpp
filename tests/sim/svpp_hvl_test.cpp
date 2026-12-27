@@ -897,4 +897,256 @@ TEST(SvppHvlTest, SemaphoreFifoPutGetNoDeadlock) {
             "S2_P2 t=25\n");
 }
 
+TEST(SvppHvlTest, NestedChildSubInterfaceViaVirtualInterface) {
+  constexpr std::string_view kSv = R"sv(
+    interface leaf_if;
+      logic [15:0] tag;
+    endinterface
+
+    interface sub_if;
+      logic clk;
+      logic [79:0] wide_data;
+      int bumps;
+      leaf_if u_leaf();
+      function void bump();
+        bumps = bumps + 1;
+      endfunction
+      function int get_bumps();
+        return bumps;
+      endfunction
+    endinterface
+
+    interface top_if;
+      sub_if u_sub();
+    endinterface
+
+    class NestedVifDriver;
+      virtual top_if vif;
+
+      function new(virtual top_if v);
+        this.vif = v;
+      endfunction
+
+      function void drive_sync(logic [79:0] v, logic [15:0] t);
+        vif.u_sub.wide_data = v;
+        vif.u_sub.u_leaf.tag = t;
+        vif.u_sub.bump();
+      endfunction
+
+      task drive_nba_on_edge(logic [79:0] v, logic [15:0] t);
+        @(posedge vif.u_sub.clk);
+        vif.u_sub.wide_data <= v;
+        vif.u_sub.u_leaf.tag <= t;
+        vif.u_sub.bump();
+      endtask
+
+      function logic [79:0] read_wide();
+        return vif.u_sub.wide_data;
+      endfunction
+
+      function logic [15:0] read_leaf_tag();
+        return vif.u_sub.u_leaf.tag;
+      endfunction
+
+      function int read_bumps();
+        return vif.u_sub.get_bumps();
+      endfunction
+    endclass
+
+    module top;
+      top_if u_top();
+
+      initial begin
+        u_top.u_sub.clk = 1'b0;
+        u_top.u_sub.bumps = 0;
+        #5 u_top.u_sub.clk = 1'b1;
+        #5 u_top.u_sub.clk = 1'b0;
+        #5 u_top.u_sub.clk = 1'b1;
+      end
+
+      initial begin
+        NestedVifDriver drv;
+        virtual sub_if sub_h;
+        drv = new(u_top);
+        drv.drive_sync(80'h1234_5678_9abc_def0_cafe, 16'h1122);
+        sub_h = drv.vif.u_sub;
+        $display("SYNC wide=%0h sub=%0h leaf=%0h bumps=%0d",
+                 drv.read_wide(), sub_h.wide_data, drv.read_leaf_tag(), drv.read_bumps());
+        drv.drive_nba_on_edge(80'hfeed_face_dead_beef_a55a, 16'h4242);
+        #1;
+        $display("NBA t=%0t wide=%0h leaf=%0h bumps=%0d",
+                 $time, drv.read_wide(), drv.read_leaf_tag(), drv.read_bumps());
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("nested_sub_if_vif.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "SYNC wide=123456789abcdef0cafe sub=123456789abcdef0cafe leaf=1122 bumps=1\n"
+            "NBA t=6 wide=feedfacedeadbeefa55a leaf=4242 bumps=2\n");
+}
+
+TEST(SvppHvlTest, VirtualInterfaceCrossScopeNameCollisionDispatchedByRuntimeScope) {
+  constexpr std::string_view kSv = R"sv(
+    interface sub_item_if;
+      logic [15:0] sig;
+    endinterface
+
+    interface if_a;
+      sub_item_if u_item();
+      sub_item_if tag();
+    endinterface
+
+    interface if_b;
+      string u_item;
+      int tag[$];
+    endinterface
+
+    class CrossScopeClient;
+      virtual if_a vif_a;
+      virtual if_b vif_b;
+
+      function new(virtual if_a a, virtual if_b b);
+        this.vif_a = a;
+        this.vif_b = b;
+      endfunction
+
+      function void exercise();
+        vif_a.u_item.sig = 16'hBEEF;
+        vif_b.u_item = "hello_svpp";
+        vif_b.tag.push_back(11);
+        vif_b.tag.push_back(22);
+      endfunction
+
+      function int check_all();
+        return (vif_a.u_item.sig == 16'hBEEF) &&
+               (vif_b.u_item.len() == 10) &&
+               (vif_b.tag.size() == 2);
+      endfunction
+    endclass
+
+    module top;
+      // Plain packed signal with the same name as `if_b.tag` to catch static kNone short-circuit.
+      logic [7:0] tag = 8'h5A;
+      if_a u_a();
+      if_b u_b();
+
+      initial begin
+        CrossScopeClient cli;
+        int local_q[$];
+        automatic bit cond0 = 1'b0;
+        automatic bit cond1 = 1'b1;
+        local_q.push_back(1);
+        local_q.push_back(2);
+        local_q.push_back(3);
+        cli = new(u_a, u_b);
+        cli.exercise();
+        $display("COLLISION ok=%0d sig=%0h slen=%0d qsz=%0d top_tag=%0h tern=%0d/%0d",
+                 cli.check_all(), cli.vif_a.u_item.sig, cli.vif_b.u_item.len(),
+                 cli.vif_b.tag.size(), tag, (cond0 ? cli.vif_b.tag : local_q).size(),
+                 (cond1 ? cli.vif_b.tag : local_q).size());
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("vif_cross_scope_collision.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "COLLISION ok=1 sig=beef slen=10 qsz=2 top_tag=5a tern=3/2\n");
+}
+
+TEST(SvppHvlTest, DynamicVifSideEffectReceiverEvaluatedStrictlyOnce) {
+  constexpr std::string_view kSv = R"sv(
+    interface leaf_se_if;
+      logic [15:0] sig;
+    endinterface
+
+    interface mid_se_if;
+      logic [79:0] wide_data;
+      leaf_se_if u_leaf();
+    endinterface
+
+    interface top_se_if;
+      mid_se_if u_sub();
+      mid_se_if u_mid();
+      int tag[$];
+    endinterface
+
+    class VifGetter;
+      virtual top_se_if vif;
+      int calls;
+
+      function new(virtual top_se_if v);
+        this.vif = v;
+        this.calls = 0;
+      endfunction
+
+      function virtual top_se_if get_vif();
+        calls = calls + 1;
+        return vif;
+      endfunction
+    endclass
+
+    module top;
+      top_se_if u_top();
+
+      initial begin
+        VifGetter g;
+        logic [79:0] r_wide;
+        logic [15:0] r_leaf;
+        int sz;
+        bit hit_yes, hit_no;
+        g = new(u_top);
+
+        // 1. Blocking write through nested sub-interface -> 1 call
+        g.get_vif().u_sub.wide_data = 80'h1234_5678_9abc_def0_cafe;
+        if (g.calls != 1) $display("FAIL1 calls=%0d", g.calls);
+
+        // 2. Read through nested sub-interface -> 1 call (total 2)
+        r_wide = g.get_vif().u_sub.wide_data;
+        if (g.calls != 2) $display("FAIL2 calls=%0d", g.calls);
+
+        // 3. Method stmt push_back on VIF queue -> 1 call (total 3)
+        g.get_vif().tag.push_back(42);
+        if (g.calls != 3) $display("FAIL3 calls=%0d", g.calls);
+
+        // 4. Method expr size() on VIF queue -> 1 call (total 4)
+        sz = g.get_vif().tag.size();
+        if (g.calls != 4) $display("FAIL4 calls=%0d", g.calls);
+
+        // 5. `inside` on VIF queue -> 1 call each (total 5, 6)
+        hit_yes = (42 inside { g.get_vif().tag });
+        if (g.calls != 5) $display("FAIL5 calls=%0d", g.calls);
+        hit_no = (99 inside { g.get_vif().tag });
+        if (g.calls != 6) $display("FAIL6 calls=%0d", g.calls);
+
+        // 6. Depth-2 write & read (`u_mid.u_leaf.sig`) -> 1 call each (total 7, 8)
+        g.get_vif().u_mid.u_leaf.sig = 16'hBEEF;
+        if (g.calls != 7) $display("FAIL7 calls=%0d", g.calls);
+        r_leaf = g.get_vif().u_mid.u_leaf.sig;
+        if (g.calls != 8) $display("FAIL8 calls=%0d", g.calls);
+
+        $display("ONCE calls=%0d wide=%0h sz=%0d hit=%0d/%0d leaf=%0h",
+                 g.calls, r_wide, sz, hit_yes, hit_no, r_leaf);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("vif_single_eval.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "ONCE calls=8 wide=123456789abcdef0cafe sz=1 hit=1/0 leaf=beef\n");
+}
+
 }  // namespace

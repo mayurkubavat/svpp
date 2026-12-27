@@ -445,8 +445,8 @@ void Kernel::Impl::CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, Sta
       continue;
     }
     const char* kstr = SvaAssertKindStr(a.kind);
-    const std::deque<StateBuffer>* prev_hist = active_sva_history_;
-    active_sva_history_ = &mon.history;
+    const SvaHistoryRing* prev_hist = active_sva_history_;
+    active_sva_history_ = LookupClockSvaHistory(a.clock_sig, a.clock_edge);
 
     if (a.disable_iff != nullptr &&
         EvalExpr(design, state, *a.disable_iff, empty_locs, now, 0).logic.IsTrue()) {
@@ -516,8 +516,8 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
     SvaMonitorState& mon = sva_monitors[aid];
     ++mon.cycle;
 
-    const std::deque<StateBuffer>* prev_hist = active_sva_history_;
-    active_sva_history_ = &mon.history;
+    const SvaHistoryRing* prev_hist = active_sva_history_;
+    active_sva_history_ = LookupClockSvaHistory(a.clock_sig, a.clock_edge);
     const char* kstr = SvaAssertKindStr(a.kind);
 
     bool disabled = false;
@@ -559,10 +559,6 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
           }
         }
       }
-      mon.history.push_back(preponed_state);
-      if (mon.history.size() > sva_history_limit_) {
-        mon.history.pop_front();
-      }
       active_sva_history_ = prev_hist;
       continue;
     }
@@ -588,10 +584,6 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
             (void)WakeBlockedProcess(pid, ProcWaitKind::kEvent);
           }
           mon.event_waiters.clear();
-        }
-        mon.history.push_back(preponed_state);
-        if (mon.history.size() > sva_history_limit_) {
-          mon.history.pop_front();
         }
         active_sva_history_ = prev_hist;
         continue;
@@ -625,10 +617,6 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
     }
     mon.prop_attempts = std::move(surviving);
 
-    mon.history.push_back(preponed_state);
-    if (mon.history.size() > sva_history_limit_) {
-      mon.history.pop_front();
-    }
     active_sva_history_ = prev_hist;
     FlushPendingSvaMatchCalls(design, state, now);
     for (const QueuedSvaMatchCall& act : queued_actions) {

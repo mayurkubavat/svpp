@@ -358,7 +358,7 @@ std::string Kernel::Impl::FormatPercentP(const ir::SimDesign& design, const Stat
             if (c > 0u) {
               out += ", ";
             }
-            const Logic4 v = state.ReadArrayElem(info->array_id, r * cols + c)
+            const Logic4 v = ReadArrayElemWithOverlay(state, info->array_id, r * cols + c)
                                  .value_or(Logic4::AllX(arr.elem_width, arr.elem_signed));
             out += fmt_elem(v);
           }
@@ -372,7 +372,7 @@ std::string Kernel::Impl::FormatPercentP(const ir::SimDesign& design, const Stat
         if (i > 0u) {
           out += ", ";
         }
-        const Logic4 v = state.ReadArrayElem(info->array_id, i)
+        const Logic4 v = ReadArrayElemWithOverlay(state, info->array_id, i)
                              .value_or(Logic4::AllX(arr.elem_width, arr.elem_signed));
         out += fmt_elem(v);
       }

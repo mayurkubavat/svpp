@@ -665,8 +665,10 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   impl_->pending_sva_match_calls.clear();
   impl_->pending_sample_clock_ticks.clear();
   impl_->clock_sva_history.clear();
+  for (auto& site : impl_->gated_past_sites) {
+    site.values.clear();
+  }
   for (auto& mon : impl_->sva_monitors) {
-    mon.history.clear();
     mon.prop_attempts.clear();
     mon.multiclk_attempts.clear();
     mon.event_attempts.clear();
@@ -700,6 +702,10 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   } else {
     impl_->preponed_state = StateBuffer{};
   }
+  if (impl_->needs_sampled_history_ && impl_->sva_initial_snapshot == nullptr) {
+    impl_->sva_initial_snapshot = impl_->CaptureSvaSampledSnapshot(design_, state_);
+  }
+  impl_->RecordClockingHistory(now_, state_);
   impl_->stdout_buf.clear();
   impl_->runtime_error.reset();
   impl_->pending_stop.reset();

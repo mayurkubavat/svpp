@@ -18,6 +18,9 @@ namespace svpp::sim {
 using namespace detail;
 
 void Kernel::Impl::InitClockingRuntime(const ir::SimDesign& design) {
+  track_clocking_history = false;
+  tracked_clocking_history.clear();
+  sig_to_clocking_history.clear();
   clockings_by_signal.assign(design.signals.size(), {});
   clocking_sampled_values.assign(design.clockings.size(), {});
   clocking_has_sampled.assign(design.clockings.size(), false);
@@ -25,28 +28,82 @@ void Kernel::Impl::InitClockingRuntime(const ir::SimDesign& design) {
   pending_clocking_zero_samples.clear();
   pending_cycle_drives.clear();
 
+  auto register_skew_sig = [&](SignalId sig, uint64_t skew) {
+    if (!sig.IsValid() || skew == 0u || sig.Index() >= design.signals.size()) {
+      return;
+    }
+    if (const auto it = sig_to_clocking_history.find(sig.raw);
+        it != sig_to_clocking_history.end()) {
+      auto& entry = tracked_clocking_history[it->second];
+      entry.max_skew = std::max(entry.max_skew, skew);
+    } else {
+      const size_t idx = tracked_clocking_history.size();
+      tracked_clocking_history.push_back(ClockingSigHistory{
+          .sig = sig,
+          .max_skew = skew,
+          .entries = {},
+      });
+      sig_to_clocking_history.emplace(sig.raw, idx);
+    }
+  };
+
   for (uint32_t i = 0; i < design.clockings.size(); ++i) {
     const ir::SimClockingBlock& cb = design.clockings[i];
     if (cb.clock_sig.IsValid() && cb.clock_sig.Index() < clockings_by_signal.size()) {
       clockings_by_signal[cb.clock_sig.Index()].push_back(i);
     }
-    if (cb.input_skew > 0u) {
-      track_clocking_history = true;
-    }
     for (const auto& [sn, sk] : cb.input_skews) {
-      (void)sn;
       if (sk > 0u) {
-        track_clocking_history = true;
-        break;
+        if (const auto sit = cb.signals.find(sn); sit != cb.signals.end()) {
+          register_skew_sig(sit->second, sk);
+        }
+      }
+    }
+    if (cb.input_skew > 0u) {
+      for (const auto& [sn, csig] : cb.signals) {
+        if (cb.input_skews.contains(sn) || cb.output_skews.contains(sn)) {
+          continue;
+        }
+        if (cb.input_is_zero_skew.contains(sn) && cb.input_is_zero_skew.at(sn)) {
+          continue;
+        }
+        register_skew_sig(csig, cb.input_skew);
       }
     }
   }
+  track_clocking_history = !tracked_clocking_history.empty();
+}
+
+std::optional<Logic4> Kernel::Impl::LookupClockingHistory(SignalId sig, uint64_t now,
+                                                          uint64_t skew) const {
+  if (!track_clocking_history || skew == 0u || !sig.IsValid()) {
+    return std::nullopt;
+  }
+  const auto it = sig_to_clocking_history.find(sig.raw);
+  if (it == sig_to_clocking_history.end()) {
+    return std::nullopt;
+  }
+  const auto& entries = tracked_clocking_history[it->second].entries;
+  if (entries.empty()) {
+    return std::nullopt;
+  }
+  const uint64_t sample_t = (now >= skew) ? (now - skew) : 0u;
+  const auto ub = std::upper_bound(
+      entries.begin(), entries.end(), sample_t,
+      [](uint64_t t, const std::pair<uint64_t, Logic4>& e) { return t < e.first; });
+  if (ub == entries.begin()) {
+    return entries.front().second;
+  }
+  return std::prev(ub)->second;
 }
 
 void Kernel::Impl::ResetClockingRuntimeOnRestore() {
   std::ranges::fill(clocking_has_sampled, false);
   pending_clocking_zero_samples.clear();
   pending_cycle_drives.clear();
+  for (ClockingSigHistory& entry : tracked_clocking_history) {
+    entry.entries.clear();
+  }
 }
 
 bool Kernel::Impl::EvalEventIffGuard(const ir::SimDesign& design, const StateBuffer& state,
@@ -166,19 +223,8 @@ void Kernel::Impl::OnClockingEventsForSignal(const ir::SimDesign& design, StateB
         if (is_zero) {
           needs_zero_sample = true;
           sampled_map.insert_or_assign(sname, state.ReadEffective(csig).value_or(Logic4::AllX(1)));
-        } else if (iskew > 0u && track_clocking_history && csig.Index() < sig_history.size() &&
-                   !sig_history[csig.Index()].empty()) {
-          const uint64_t sample_t = (now >= iskew) ? (now - iskew) : 0u;
-          const auto& hist = sig_history[csig.Index()];
-          Logic4 sampled = hist.front().second;
-          for (const auto& [ht, hv] : hist) {
-            if (ht <= sample_t) {
-              sampled = hv;
-            } else {
-              break;
-            }
-          }
-          sampled_map.insert_or_assign(sname, std::move(sampled));
+        } else if (auto sampled = LookupClockingHistory(csig, now, iskew); sampled.has_value()) {
+          sampled_map.insert_or_assign(sname, std::move(*sampled));
         } else {
           // Default `#1step`: Preponed region sampled value captured at clocking event!
           sampled_map.insert_or_assign(sname, prep.ReadEffective(csig).value_or(Logic4::AllX(1)));
@@ -256,7 +302,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalScopeArrayIndex(const ir::SimDesign& des
                                                         uint64_t now, uint32_t rec_depth) {
   const EvalVal iv = EvalExpr(design, state, *arr.index_expr, locals, now, rec_depth + 1);
   if (!iv.logic.IsKnown()) {
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+    return EvalVal{.is_string = false,
+                   .logic = Logic4::Zero(64, false),
+                   .runtime_hvl_kind = ir::HvlKind::kVirtualInterface};
   }
   const auto idx =
       static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
@@ -271,11 +319,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalScopeArrayIndex(const ir::SimDesign& des
     }
   }
   if (!off.has_value() || *off >= arr.elem_scopes.size()) {
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+    return EvalVal{.is_string = false,
+                   .logic = Logic4::Zero(64, false),
+                   .runtime_hvl_kind = ir::HvlKind::kVirtualInterface};
   }
   return EvalVal{
       .is_string = false,
       .logic = Logic4::FromU64(64, static_cast<uint64_t>(arr.elem_scopes[*off].raw) + 1u, false),
+      .runtime_hvl_kind = ir::HvlKind::kVirtualInterface,
   };
 }
 
@@ -287,7 +338,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
   const EvalVal base = EvalExpr(design, state, *rd.obj_expr, locals, now, rec_depth + 1);
   const auto raw_handle = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
   if (raw_handle == 0u || (raw_handle - 1u) >= design.scopes.size()) {
-    return EvalVal{.is_string = false, .logic = Logic4::AllX(1)};
+    return EvalVal{
+        .is_string = false, .logic = Logic4::AllX(1), .runtime_hvl_kind = ir::HvlKind::kNone};
   }
   const ScopeId target_scope(raw_handle - 1u);
 
@@ -298,21 +350,31 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
       if (cb.owner_scope != target_scope || cb.name != rd.clocking_name) {
         continue;
       }
+      if (sva_read_overlay_ != nullptr) {
+        if (const auto sit = cb.signals.find(rd.field_name); sit != cb.signals.end()) {
+          return EvalVal{
+              .is_string = false,
+              .logic = ReadEffectiveSignal(state, sit->second).value_or(Logic4::AllX(1)),
+          };
+        }
+      }
       const bool is_zero =
           cb.input_is_zero_skew.contains(rd.field_name) && cb.input_is_zero_skew.at(rd.field_name);
       // If `input #0` is read at the clocking event before Observed has flushed, read live state.
-      if (is_zero && clocking_has_sampled[cb_idx] && clocking_last_event_time[cb_idx] == now &&
+      if (is_zero && sva_history_shift_ == 0u && clocking_has_sampled[cb_idx] &&
+          clocking_last_event_time[cb_idx] == now &&
           std::ranges::find(pending_clocking_zero_samples, cb_idx) !=
               pending_clocking_zero_samples.end()) {
         if (const auto sit = cb.signals.find(rd.field_name); sit != cb.signals.end()) {
           return EvalVal{
               .is_string = false,
-              .logic = state.ReadEffective(sit->second).value_or(Logic4::AllX(1)),
+              .logic = ReadEffectiveSignal(state, sit->second).value_or(Logic4::AllX(1)),
           };
         }
       }
       // Return latched value captured on the most recent clocking event!
-      if (cb_idx < clocking_has_sampled.size() && clocking_has_sampled[cb_idx]) {
+      if (sva_history_shift_ == 0u && cb_idx < clocking_has_sampled.size() &&
+          clocking_has_sampled[cb_idx]) {
         const auto& smap = clocking_sampled_values[cb_idx];
         if (const auto vit = smap.find(rd.field_name); vit != smap.end()) {
           return EvalVal{.is_string = false, .logic = vit->second};
@@ -320,13 +382,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
       }
       // Fallback before the very first clocking event: read Preponed / initial state.
       if (const auto sit = cb.signals.find(rd.field_name); sit != cb.signals.end()) {
-        const StateBuffer& src_buf =
-            (rd.preponed_sample && !is_zero && preponed_state.SignalCount() == state.SignalCount())
-                ? preponed_state
-                : state;
+        const StateBuffer& src_buf = (rd.preponed_sample && !is_zero && sva_history_shift_ == 0u &&
+                                      preponed_state.SignalCount() == state.SignalCount())
+                                         ? preponed_state
+                                         : state;
         return EvalVal{
             .is_string = false,
-            .logic = src_buf.ReadEffective(sit->second).value_or(Logic4::AllX(1)),
+            .logic = ReadEffectiveSignal(src_buf, sit->second).value_or(Logic4::AllX(1)),
         };
       }
       break;
@@ -337,19 +399,36 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
   const ir::SimScope& sc = design.scopes[target_scope.Index()];
   for (SignalId sid : sc.signals) {
     if (design.signals[sid.Index()].name == rd.field_name) {
+      const ir::SimSignal& smeta = design.signals[sid.Index()];
+      if (smeta.hvl_kind == ir::HvlKind::kString) {
+        const std::string& sv =
+            (sid.Index() < string_signals.size()) ? string_signals[sid.Index()] : std::string{};
+        return EvalVal{.is_string = true,
+                       .logic = Logic4::Zero(1),
+                       .str = sv,
+                       .runtime_hvl_kind = ir::HvlKind::kString};
+      }
       return EvalVal{
           .is_string = false,
-          .logic = state.ReadEffective(sid).value_or(Logic4::AllX(1)),
+          .logic = ReadEffectiveSignal(state, sid).value_or(Logic4::AllX(1)),
+          .runtime_hvl_kind = smeta.hvl_kind,
       };
     }
   }
-  return EvalVal{.is_string = false, .logic = Logic4::AllX(1)};
+  if (auto child_h = ResolveScopeChildHandle(design, sc, rd.field_name); child_h.has_value()) {
+    return EvalVal{.is_string = false,
+                   .logic = std::move(*child_h),
+                   .runtime_hvl_kind = ir::HvlKind::kVirtualInterface};
+  }
+  return EvalVal{
+      .is_string = false, .logic = Logic4::AllX(1), .runtime_hvl_kind = ir::HvlKind::kNone};
 }
 
 bool Kernel::Impl::CommitClockingObjFieldWrite(const ir::SimDesign& design, StateBuffer& state,
                                                const ir::ObjFieldLval& target, const Logic4& rhs,
                                                const std::vector<Logic4>& locals, uint64_t now,
-                                               ProcessId driver, bool is_nba) {
+                                               ProcessId driver, bool is_nba,
+                                               std::optional<std::string_view> rhs_str) {
   const bool is_cb = !target.clocking_name.empty();
   const bool is_arr = std::holds_alternative<ir::ScopeArrayIndexIrExpr>(target.obj_expr->node);
   if (!is_cb && !is_arr) {
@@ -398,6 +477,14 @@ bool Kernel::Impl::CommitClockingObjFieldWrite(const ir::SimDesign& design, Stat
   const ir::SimScope& sc = design.scopes[target_scope.Index()];
   for (SignalId sid : sc.signals) {
     if (design.signals[sid.Index()].name == target.field_name) {
+      if (!is_nba && rhs_str.has_value() &&
+          design.signals[sid.Index()].hvl_kind == ir::HvlKind::kString) {
+        if (sid.Index() >= string_signals.size()) {
+          string_signals.resize(sid.Index() + 1u);
+        }
+        string_signals[sid.Index()] = std::string(*rhs_str);
+        break;
+      }
       if (is_nba) {
         nba_signal_queue.push_back(NbaSignalWrite{.sig = sid,
                                                   .slice_lsb = std::nullopt,

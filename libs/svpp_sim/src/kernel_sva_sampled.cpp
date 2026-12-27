@@ -209,6 +209,54 @@ void Kernel::Impl::FlushPendingSvaMatchCalls(const ir::SimDesign& design, StateB
   }
 }
 
+const detail::SvaHistoryRing* Kernel::Impl::LookupClockSvaHistory(SignalId sig,
+                                                                  ir::IrEdge edge) const noexcept {
+  if (!sig.IsValid()) {
+    return nullptr;
+  }
+  if (const auto it = clock_sva_history.find(MakeSampleClockKey(sig, edge));
+      it != clock_sva_history.end()) {
+    return &it->second;
+  }
+  return nullptr;
+}
+
+std::shared_ptr<const detail::SvaSampledSnapshot> Kernel::Impl::CaptureSvaSampledSnapshot(
+    const ir::SimDesign& design, const StateBuffer& src) const {
+  auto snap = std::make_shared<SvaSampledSnapshot>();
+  if (sva_history_needs_full_arrays_) {
+    auto full = std::make_shared<StateBuffer>();
+    full->CopyAllPlanesFrom(src);
+    snap->fallback_full = std::move(full);
+    return snap;
+  }
+  if (sva_history_needs_full_signals_) {
+    auto full = std::make_shared<StateBuffer>();
+    full->CopySignalPlanesFrom(src);
+    snap->fallback_full = std::move(full);
+  } else {
+    snap->signals.reserve(sva_history_signals_.size());
+    for (SignalId sid : sva_history_signals_) {
+      if (const auto v = src.ReadEffective(sid); v.has_value()) {
+        snap->signals.emplace(sid.raw, *v);
+      }
+    }
+  }
+  for (ArrayId aid : sva_history_arrays_) {
+    if (!aid.IsValid() || aid.Index() >= design.arrays.size()) {
+      continue;
+    }
+    const ir::SimArray& arr = design.arrays[aid.Index()];
+    std::vector<Logic4> elems;
+    elems.reserve(arr.total_elems);
+    for (uint32_t e = 0; e < arr.total_elems; ++e) {
+      elems.push_back(src.ReadArrayElem(aid, e).value_or(arr.elem_init));
+    }
+    snap->arrays.emplace(aid.raw, std::move(elems));
+  }
+  return snap;
+}
+
 void Kernel::Impl::RecordSampledClockEdge(SignalId sig, const Logic4& old_val,
                                           const Logic4& new_val) {
   if (!sig.IsValid() || sig.Index() >= tracked_sample_clocks.size()) {
@@ -235,11 +283,18 @@ void Kernel::Impl::CommitPendingSampledClockHistory(const ir::SimDesign& design,
     return;
   }
   static const std::vector<Logic4> kEmptyLocals;
+  std::shared_ptr<const SvaSampledSnapshot> shared_snap;
   for (uint64_t key : pending_sample_clock_ticks) {
-    auto& hist = clock_sva_history[key];
-    hist.push_back(preponed_state);
-    if (hist.size() > sva_history_limit_) {
-      hist.pop_front();
+    if (const auto dit = clock_history_depth_.find(key);
+        dit != clock_history_depth_.end() && dit->second > 0u) {
+      if (shared_snap == nullptr) {
+        shared_snap = CaptureSvaSampledSnapshot(design, preponed_state);
+      }
+      auto& hist = clock_sva_history[key];
+      hist.push_back(shared_snap);
+      if (hist.size() > dit->second) {
+        hist.pop_front();
+      }
     }
     if (const auto git = gated_past_by_clock.find(key); git != gated_past_by_clock.end()) {
       for (const size_t sidx : git->second) {
@@ -264,6 +319,30 @@ void Kernel::Impl::CommitPendingSampledClockHistory(const ir::SimDesign& design,
   pending_sample_clock_ticks.clear();
 }
 
+namespace {
+
+struct SvaReadOverlayGuard {
+  const SvaSampledSnapshot*& overlay_slot;
+  const SvaSampledSnapshot* prev_overlay;
+  size_t& shift_slot;
+  size_t prev_shift;
+
+  SvaReadOverlayGuard(const SvaSampledSnapshot*& ov, const SvaSampledSnapshot* next_ov, size_t& sh,
+                      size_t next_sh) noexcept
+      : overlay_slot(ov), prev_overlay(ov), shift_slot(sh), prev_shift(sh) {
+    overlay_slot = next_ov;
+    shift_slot = next_sh;
+  }
+  ~SvaReadOverlayGuard() noexcept {
+    overlay_slot = prev_overlay;
+    shift_slot = prev_shift;
+  }
+  SvaReadOverlayGuard(const SvaReadOverlayGuard&) = delete;
+  SvaReadOverlayGuard& operator=(const SvaReadOverlayGuard&) = delete;
+};
+
+}  // namespace
+
 Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& design,
                                                          const StateBuffer& state,
                                                          const ir::SysFuncIrExpr& node,
@@ -276,10 +355,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& de
   if (node.kind == ir::SysFuncKind::kSampled) {
     const StateBuffer* sample_st =
         (preponed_state.SignalCount() == state.SignalCount()) ? &preponed_state : &state;
+    const SvaReadOverlayGuard guard(sva_read_overlay_, nullptr, sva_history_shift_, 0u);
     return EvalExpr(design, *sample_st, *node.args[0], locals, now, rec_depth + 1);
   }
 
-  const std::deque<StateBuffer>* hist = nullptr;
+  const SvaHistoryRing* hist = nullptr;
   const StateBuffer* cur_st = &state;
   if (active_sva_history_ != nullptr && !node.clock_sig.IsValid()) {
     hist = active_sva_history_;
@@ -291,19 +371,25 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& de
       csig = procs[current_proc_.Index()].last_clock_sig;
       cedge = procs[current_proc_.Index()].last_clock_edge;
     }
-    if (csig.IsValid()) {
-      const uint64_t key = MakeSampleClockKey(csig, cedge);
-      if (const auto it = clock_sva_history.find(key); it != clock_sva_history.end()) {
-        hist = &it->second;
-      }
-    }
-    if (preponed_state.SignalCount() == state.SignalCount()) {
+    hist = LookupClockSvaHistory(csig, cedge);
+    if (sva_history_shift_ == 0u && preponed_state.SignalCount() == state.SignalCount()) {
       cur_st = &preponed_state;
     }
   }
 
-  const StateBuffer* fallback_st =
-      (initial_state.SignalCount() == state.SignalCount()) ? &initial_state : cur_st;
+  auto eval_in_snap = [&](const std::shared_ptr<const SvaSampledSnapshot>& snap,
+                          const ir::IrExpr& target_expr, size_t next_shift) -> EvalVal {
+    if (snap == nullptr) {
+      const SvaReadOverlayGuard guard(sva_read_overlay_, nullptr, sva_history_shift_, next_shift);
+      return EvalExpr(design, *cur_st, target_expr, locals, now, rec_depth + 1);
+    }
+    const StateBuffer& eval_st = (snap->fallback_full != nullptr) ? *snap->fallback_full : *cur_st;
+    const SvaSampledSnapshot* ov =
+        (!snap->signals.empty() || !snap->arrays.empty()) ? snap.get() : nullptr;
+    const SvaReadOverlayGuard guard(sva_read_overlay_, ov, sva_history_shift_, next_shift);
+    return EvalExpr(design, eval_st, target_expr, locals, now, rec_depth + 1);
+  };
+  constexpr size_t kMaxShift = std::numeric_limits<size_t>::max();
 
   if (node.kind == ir::SysFuncKind::kPast) {
     uint64_t n = 1u;
@@ -314,7 +400,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& de
       const bool is_neg = nv.logic.IsSigned() && nv.logic.Width() > 0u &&
                           nv.logic.Bit(nv.logic.Width() - 1u) == Bit4::kOne;
       if (!raw_n.has_value() || is_neg) {
-        return EvalExpr(design, *fallback_st, *node.args[0], locals, now, rec_depth + 1);
+        return eval_in_snap(sva_initial_snapshot, *node.args[0], kMaxShift);
       }
       n = *raw_n;
       if (n == 0u) {
@@ -322,42 +408,50 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& de
       }
     }
     const ir::IrExpr* en_expr = (node.args.size() >= 3u) ? node.args[2].get() : nullptr;
-    if (en_expr != nullptr) {
+    if (en_expr != nullptr && sva_history_shift_ == 0u) {
       if (const auto git = gated_past_by_node.find(&node); git != gated_past_by_node.end()) {
         const GatedPastSite& site = gated_past_sites[git->second];
         if (n <= static_cast<uint64_t>(site.values.size())) {
           const size_t idx = site.values.size() - static_cast<size_t>(n);
           return EvalVal{.is_string = false, .logic = site.values[idx]};
         }
-        return EvalExpr(design, *fallback_st, *node.args[0], locals, now, rec_depth + 1);
+        return eval_in_snap(sva_initial_snapshot, *node.args[0], kMaxShift);
       }
     }
+    const uint64_t total_n = (sva_history_shift_ > std::numeric_limits<uint64_t>::max() - n)
+                                 ? std::numeric_limits<uint64_t>::max()
+                                 : (static_cast<uint64_t>(sva_history_shift_) + n);
     if (hist != nullptr && !hist->empty()) {
       if (en_expr == nullptr) {
-        if (n <= static_cast<uint64_t>(hist->size())) {
-          const size_t idx = hist->size() - static_cast<size_t>(n);
-          return EvalExpr(design, (*hist)[idx], *node.args[0], locals, now, rec_depth + 1);
+        if (total_n <= static_cast<uint64_t>(hist->size())) {
+          const size_t idx = hist->size() - static_cast<size_t>(total_n);
+          return eval_in_snap((*hist)[idx], *node.args[0], static_cast<size_t>(total_n));
         }
-        return EvalExpr(design, *fallback_st, *node.args[0], locals, now, rec_depth + 1);
+        return eval_in_snap(sva_initial_snapshot, *node.args[0], kMaxShift);
       }
-      if (n <= static_cast<uint64_t>(hist->size())) {
+      if (sva_history_shift_ < hist->size() && n <= static_cast<uint64_t>(hist->size())) {
         uint64_t matched = 0u;
-        for (size_t i = hist->size(); i-- > 0;) {
-          if (EvalExpr(design, (*hist)[i], *en_expr, locals, now, rec_depth + 1).logic.IsTrue()) {
+        for (size_t i = hist->size() - sva_history_shift_; i-- > 0;) {
+          const size_t sh = hist->size() - i;
+          if (eval_in_snap((*hist)[i], *en_expr, sh).logic.IsTrue()) {
             ++matched;
             if (matched == n) {
-              return EvalExpr(design, (*hist)[i], *node.args[0], locals, now, rec_depth + 1);
+              return eval_in_snap((*hist)[i], *node.args[0], sh);
             }
           }
         }
       }
     }
-    return EvalExpr(design, *fallback_st, *node.args[0], locals, now, rec_depth + 1);
+    return eval_in_snap(sva_initial_snapshot, *node.args[0], kMaxShift);
   }
 
   const EvalVal cur_v = EvalExpr(design, *cur_st, *node.args[0], locals, now, rec_depth + 1);
-  const StateBuffer* prev_st = (hist != nullptr && !hist->empty()) ? &hist->back() : fallback_st;
-  const EvalVal prev_v = EvalExpr(design, *prev_st, *node.args[0], locals, now, rec_depth + 1);
+  const size_t prev_shift =
+      (sva_history_shift_ < kMaxShift) ? (sva_history_shift_ + 1u) : kMaxShift;
+  const bool have_prev = (hist != nullptr && prev_shift <= hist->size());
+  const std::shared_ptr<const SvaSampledSnapshot>& prev_snap =
+      have_prev ? (*hist)[hist->size() - prev_shift] : sva_initial_snapshot;
+  const EvalVal prev_v = eval_in_snap(prev_snap, *node.args[0], have_prev ? prev_shift : kMaxShift);
 
   if (node.kind == ir::SysFuncKind::kStable) {
     return EvalVal{.is_string = false, .logic = EvalCaseEq(prev_v.logic, cur_v.logic, false)};

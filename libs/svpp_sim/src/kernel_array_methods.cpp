@@ -76,7 +76,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
     const int64_t step = (!arr.dims.empty() && arr.dims[0].left > arr.dims[0].right) ? -1 : 1;
     items.reserve(arr.total_elems);
     for (uint32_t i = 0; i < arr.total_elems; ++i) {
-      const Logic4 v = state.ReadArrayElem(resolved_fixed, i)
+      const Logic4 v = ReadArrayElemWithOverlay(state, resolved_fixed, i)
                            .value_or(Logic4::Zero(arr.elem_width, arr.elem_signed));
       items.push_back(ElemEntry{.sv_index = left + static_cast<int64_t>(i) * step,
                                 .val = HvlValue::FromLogic(v)});
@@ -282,7 +282,7 @@ void Kernel::Impl::ExecArrayMethodStmt(const ir::SimDesign& design, StateBuffer&
     elems.reserve(arr.total_elems);
     for (uint32_t i = 0; i < arr.total_elems; ++i) {
       elems.push_back(
-          HvlValue::FromLogic(state.ReadArrayElem(resolved_fixed, i)
+          HvlValue::FromLogic(ReadArrayElemWithOverlay(state, resolved_fixed, i)
                                   .value_or(Logic4::Zero(arr.elem_width, arr.elem_signed))));
     }
   } else if (am.collection_expr != nullptr) {

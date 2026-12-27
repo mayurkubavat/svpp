@@ -66,7 +66,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
                                                      uint64_t now, uint32_t rec_depth) {
   const EvalVal base = EvalExpr(design, state, *rd.obj_expr, locals, now, rec_depth);
   const auto raw_handle = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
-  const ir::HvlKind rkind = InferReceiverHvlKind(design, *rd.obj_expr);
+  const ir::HvlKind rkind =
+      base.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *rd.obj_expr));
 
   if (const auto count = CollectionCount(hvl_heap, rkind, raw_handle, rd.field_name)) {
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, *count, true)};
@@ -106,32 +107,42 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
       const ir::SimScope& sc = design.scopes[raw_handle - 1u];
       for (SignalId sid : sc.signals) {
         if (design.signals[sid.Index()].name == rd.field_name) {
-          if (rd.input_skew > 0 && track_clocking_history && sid.Index() < sig_history.size() &&
-              !sig_history[sid.Index()].empty()) {
-            const uint64_t sample_t = (now >= rd.input_skew) ? (now - rd.input_skew) : 0u;
-            const auto& hist = sig_history[sid.Index()];
-            Logic4 sampled = hist.front().second;
-            for (const auto& [ht, hv] : hist) {
-              if (ht <= sample_t) {
-                sampled = hv;
-              } else {
-                break;
-              }
+          const ir::SimSignal& smeta = design.signals[sid.Index()];
+          if (rd.input_skew > 0 && sva_history_shift_ == 0u && sva_read_overlay_ == nullptr) {
+            if (auto sampled = LookupClockingHistory(sid, now, rd.input_skew);
+                sampled.has_value()) {
+              return EvalVal{.is_string = false,
+                             .logic = std::move(*sampled),
+                             .runtime_hvl_kind = smeta.hvl_kind};
             }
-            return EvalVal{.is_string = false, .logic = std::move(sampled)};
           }
-          const StateBuffer& src_buf =
-              (rd.preponed_sample && preponed_state.SignalCount() == state.SignalCount())
-                  ? preponed_state
-                  : state;
+          if (smeta.hvl_kind == ir::HvlKind::kString) {
+            const std::string& sv =
+                (sid.Index() < string_signals.size()) ? string_signals[sid.Index()] : std::string{};
+            return EvalVal{.is_string = true,
+                           .logic = Logic4::Zero(1),
+                           .str = sv,
+                           .runtime_hvl_kind = ir::HvlKind::kString};
+          }
+          const StateBuffer& src_buf = (rd.preponed_sample && sva_history_shift_ == 0u &&
+                                        preponed_state.SignalCount() == state.SignalCount())
+                                           ? preponed_state
+                                           : state;
           return EvalVal{
               .is_string = false,
-              .logic = src_buf.ReadEffective(sid).value_or(Logic4::AllX(1)),
+              .logic = ReadEffectiveSignal(src_buf, sid).value_or(Logic4::AllX(1)),
+              .runtime_hvl_kind = smeta.hvl_kind,
           };
         }
       }
+      if (auto child_h = ResolveScopeChildHandle(design, sc, rd.field_name); child_h.has_value()) {
+        return EvalVal{.is_string = false,
+                       .logic = std::move(*child_h),
+                       .runtime_hvl_kind = ir::HvlKind::kVirtualInterface};
+      }
     }
-    return EvalVal{.is_string = false, .logic = Logic4::AllX(1)};
+    return EvalVal{
+        .is_string = false, .logic = Logic4::AllX(1), .runtime_hvl_kind = ir::HvlKind::kNone};
   }
 
   // Class object field read (`this.x` / `obj.x`).
@@ -144,11 +155,17 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
     const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
     if (const auto fit = cdef.field_index.find(rd.field_name); fit != cdef.field_index.end()) {
       const HvlValue& fv = obj->fields[fit->second];
+      const ir::HvlKind fhk = cdef.fields[fit->second].hvl_kind;
       if (cdef.fields[fit->second].is_real) {
         const auto rv = std::bit_cast<double>(fv.bits.Resize(64, false).ToU64().value_or(0));
-        return EvalVal{.is_string = false, .is_real = true, .real_val = rv, .logic = fv.bits};
+        return EvalVal{.is_string = false,
+                       .is_real = true,
+                       .real_val = rv,
+                       .logic = fv.bits,
+                       .runtime_hvl_kind = fhk};
       }
-      return EvalVal{.is_string = fv.is_string, .logic = fv.bits, .str = fv.str};
+      return EvalVal{
+          .is_string = fv.is_string, .logic = fv.bits, .str = fv.str, .runtime_hvl_kind = fhk};
     }
     if (const auto sfit = cdef.static_fields.find(rd.field_name);
         sfit != cdef.static_fields.end()) {
@@ -157,14 +174,21 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
         const std::string& sv = (sfit->second.Index() < string_signals.size())
                                     ? string_signals[sfit->second.Index()]
                                     : std::string{};
-        return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = sv};
+        return EvalVal{.is_string = true,
+                       .logic = Logic4::Zero(1),
+                       .str = sv,
+                       .runtime_hvl_kind = ir::HvlKind::kString};
       }
-      const Logic4 v = state.ReadEffective(sfit->second).value_or(Logic4::Zero(s.width));
+      const Logic4 v = ReadEffectiveSignal(state, sfit->second).value_or(Logic4::Zero(s.width));
       if (s.is_real) {
         const auto rv = std::bit_cast<double>(v.Resize(64, false).ToU64().value_or(0));
-        return EvalVal{.is_string = false, .is_real = true, .real_val = rv, .logic = v};
+        return EvalVal{.is_string = false,
+                       .is_real = true,
+                       .real_val = rv,
+                       .logic = v,
+                       .runtime_hvl_kind = s.hvl_kind};
       }
-      return EvalVal{.is_string = false, .logic = v};
+      return EvalVal{.is_string = false, .logic = v, .runtime_hvl_kind = s.hvl_kind};
     }
     // IEEE 1800-2023 §13.5.5: Paren-less zero-argument class method call (`obj.size`,
     // `op.get_op_type`) dispatches dynamically when no field of that name exists.
@@ -194,7 +218,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
                                                       const std::vector<Logic4>& locals,
                                                       uint64_t now, uint32_t rec_depth) {
   const EvalVal recv = EvalExpr(design, state, *mc.receiver, locals, now, rec_depth);
-  const ir::HvlKind rkind = InferReceiverHvlKind(design, *mc.receiver);
+  const ir::HvlKind rkind =
+      recv.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *mc.receiver));
   const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
 
   // Enum methods (IEEE 1800-2023 §6.19.5: first, last, next, prev, num, name)

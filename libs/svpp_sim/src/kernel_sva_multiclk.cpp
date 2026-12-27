@@ -318,8 +318,8 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
     ++mon.cycle;
   }
 
-  const std::deque<StateBuffer>* prev_hist = active_sva_history_;
-  active_sva_history_ = &mon.history;
+  const SvaHistoryRing* prev_hist = active_sva_history_;
+  active_sva_history_ = LookupClockSvaHistory(a.clock_sig, a.clock_edge);
   const char* kstr = SvaAssertKindStr(a.kind);
   const std::vector<Logic4> empty_locs;
   const McEvalCtx ctx{.impl = *this,
@@ -342,15 +342,6 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
         .message = std::move(msg),
     });
   };
-  auto push_history = [&]() {
-    if (lead_fired) {
-      mon.history.push_back(preponed_state);
-      if (mon.history.size() > sva_history_limit_) {
-        mon.history.pop_front();
-      }
-    }
-  };
-
   if (a.disable_iff != nullptr && (ctx.EvalBool(*a.disable_iff, empty_locs) ||
                                    ctx.EvalBool(*a.disable_iff, empty_locs, true))) {
     if (!mon.multiclk_attempts.empty()) {
@@ -359,7 +350,6 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
       ++EnsureAssertionStats(a.label, kstr, true).disabled_count;
       record_event(AssertionOutcome::kDisabled, "disabled via disable iff");
     }
-    push_history();
     active_sva_history_ = prev_hist;
     return;
   }
@@ -426,7 +416,6 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
     }
   }
   mon.multiclk_attempts = std::move(surviving);
-  push_history();
   active_sva_history_ = prev_hist;
 
   FlushPendingSvaMatchCalls(design, state, now);

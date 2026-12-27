@@ -344,10 +344,10 @@ template <typename ImplT, typename EvalValT>
     if (impl.xprop_overlay_ != nullptr) {
       if (const auto ov = impl.ReadXPropOverlayArr(aid, lin); ov.has_value()) {
         v = *ov;
-      } else if (const auto rv = state.ReadArrayElem(aid, lin); rv.has_value()) {
+      } else if (const auto rv = impl.ReadArrayElemWithOverlay(state, aid, lin); rv.has_value()) {
         v = *rv;
       }
-    } else if (const auto rv = state.ReadArrayElem(aid, lin); rv.has_value()) {
+    } else if (const auto rv = impl.ReadArrayElemWithOverlay(state, aid, lin); rv.has_value()) {
       v = *rv;
     }
     if (IsInsideContainerKind(arr.hvl_elem_kind)) {
@@ -379,13 +379,12 @@ template <typename ImplT, typename EvalValT>
     const ir::ObjFieldReadIrExpr& of, const std::vector<Logic4>& locals, uint64_t now,
     uint32_t rec_depth, bool& saw_unknown) {
   if (of.obj_expr == nullptr || !of.clocking_name.empty() ||
-      std::holds_alternative<ir::ScopeHandleIrExpr>(of.obj_expr->node) ||
-      std::holds_alternative<ir::ScopeArrayIndexIrExpr>(of.obj_expr->node) ||
       impl.InferReceiverClassId(design, *of.obj_expr).IsValid()) {
     return std::nullopt;
   }
-  const ir::HvlKind rkind = impl.InferReceiverHvlKind(design, *of.obj_expr);
-  if (rkind != ir::HvlKind::kNone && rkind != ir::HvlKind::kClassObject) {
+  const ir::HvlKind static_rkind = impl.InferReceiverHvlKind(design, *of.obj_expr);
+  if (static_rkind != ir::HvlKind::kNone && static_rkind != ir::HvlKind::kClassObject &&
+      static_rkind != ir::HvlKind::kVirtualInterface) {
     return std::nullopt;
   }
   const auto match_val = [&](const EvalValT& pv) -> bool {
@@ -397,6 +396,98 @@ template <typename ImplT, typename EvalValT>
   };
   const EvalValT base = impl.EvalExpr(design, state, *of.obj_expr, locals, now, rec_depth + 1);
   const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0u));
+  const ir::HvlKind rkind = base.runtime_hvl_kind.value_or(static_rkind);
+
+  // Virtual interface / scope member (`vif.q`, `get_vif().tag`, `ifs[i].q`).
+  if (rkind == ir::HvlKind::kVirtualInterface) {
+    if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
+      const ir::SimScope& sc = design.scopes[raw_h - 1u];
+      for (SignalId sid : sc.signals) {
+        if (design.signals[sid.Index()].name == of.field_name) {
+          const ir::SimSignal& s = design.signals[sid.Index()];
+          const InsideContainerInfo sinfo = MakeContainerFromSignal(s);
+          const Logic4 v = impl.ReadEffectiveSignal(state, sid).value_or(Logic4::Zero(s.width));
+          if (IsInsideContainerKind(sinfo.kind)) {
+            return MatchInsideContainer<ImplT>(impl.hvl_heap, lhs, sinfo,
+                                               static_cast<uint32_t>(v.ToU64().value_or(0u)), 0u,
+                                               saw_unknown);
+          }
+          EvalValT pv;
+          if (s.hvl_kind == ir::HvlKind::kString) {
+            pv.is_string = true;
+            pv.str = (sid.Index() < impl.string_signals.size()) ? impl.string_signals[sid.Index()]
+                                                                : std::string{};
+          } else if (s.is_real) {
+            pv.is_real = true;
+            pv.real_val = std::bit_cast<double>(v.Resize(64, false).ToU64().value_or(0));
+            pv.logic = v;
+          } else {
+            pv.logic = v;
+          }
+          return match_val(pv);
+        }
+      }
+      if (auto child_h = ResolveScopeChildHandle(design, sc, of.field_name); child_h.has_value()) {
+        return match_val(EvalValT{.is_string = false, .logic = std::move(*child_h)});
+      }
+    }
+    return match_val(EvalValT{.is_string = false, .logic = Logic4::AllX(1)});
+  }
+
+  // Non-class runtime receiver (e.g. `vif.q.size`, `vif.s.len`, `proc.status`).
+  // Never return `std::nullopt` after evaluating `base` to preserve single-evaluation semantics.
+  if (rkind != ir::HvlKind::kNone && rkind != ir::HvlKind::kClassObject) {
+    if (rkind == ir::HvlKind::kAssocArray && (of.field_name == "num" || of.field_name == "size")) {
+      const auto* aa = impl.hvl_heap.GetAssocArray(raw_h);
+      const size_t n =
+          (aa == nullptr) ? 0u : (aa->key_is_string ? aa->str_map.size() : aa->int_map.size());
+      return match_val(EvalValT{.is_string = false, .logic = Logic4::FromU64(32, n, true)});
+    }
+    if (of.field_name == "size" || of.field_name == "__foreach_size") {
+      if (rkind == ir::HvlKind::kQueue) {
+        const auto* q = impl.hvl_heap.GetQueue(raw_h);
+        return match_val(EvalValT{.is_string = false,
+                                  .logic = Logic4::FromU64(32, q ? q->elems.size() : 0u, true)});
+      }
+      if (rkind == ir::HvlKind::kDynArray) {
+        const auto* da = impl.hvl_heap.GetDynArray(raw_h);
+        return match_val(EvalValT{.is_string = false,
+                                  .logic = Logic4::FromU64(32, da ? da->elems.size() : 0u, true)});
+      }
+    }
+    if (rkind == ir::HvlKind::kString && of.field_name == "len") {
+      return match_val(
+          EvalValT{.is_string = false, .logic = Logic4::FromU64(32, base.str.size(), true)});
+    }
+    if (rkind == ir::HvlKind::kProcess && of.field_name == "get_randstate") {
+      const ProcessId tpid = (raw_h > 0u && (raw_h - 1u) < impl.procs.size())
+                                 ? ProcessId(raw_h - 1u)
+                                 : ProcessId::Invalid();
+      return match_val(EvalValT{
+          .is_string = true, .logic = Logic4::Zero(1), .str = impl.ProcessGetRandstate(tpid)});
+    }
+    if (rkind == ir::HvlKind::kProcess && of.field_name == "status") {
+      int64_t st_code = 0;  // FINISHED
+      if (raw_h > 0u && (raw_h - 1u) < impl.procs.size()) {
+        const auto& target = impl.procs[raw_h - 1u];
+        if (target.IsKilled()) {
+          st_code = 4;
+        } else if (target.IsFinished()) {
+          st_code = 0;
+        } else if (target.suspended) {
+          st_code = 3;
+        } else if (target.lifecycle == ImplT::ProcLifecycle::kRunning ||
+                   ProcessId(raw_h - 1u) == impl.current_proc_) {
+          st_code = 1;
+        } else {
+          st_code = 2;
+        }
+      }
+      return match_val(EvalValT{.is_string = false, .logic = Logic4::FromI64(32, st_code, true)});
+    }
+    return match_val(EvalValT{.is_string = false, .logic = Logic4::Zero(32, true)});
+  }
+
   const auto* obj = impl.hvl_heap.GetObject(ObjectId(raw_h));
   if (obj == nullptr || obj->class_id.Index() >= design.classes.size()) {
     if (raw_h == 0u) {
@@ -433,7 +524,7 @@ template <typename ImplT, typename EvalValT>
       sfit != cdef.static_fields.end() && sfit->second.Index() < design.signals.size()) {
     const ir::SimSignal& s = design.signals[sfit->second.Index()];
     const InsideContainerInfo sinfo = MakeContainerFromSignal(s);
-    const Logic4 v = state.ReadEffective(sfit->second).value_or(Logic4::Zero(s.width));
+    const Logic4 v = impl.ReadEffectiveSignal(state, sfit->second).value_or(Logic4::Zero(s.width));
     if (IsInsideContainerKind(sinfo.kind)) {
       return MatchInsideContainer<ImplT>(impl.hvl_heap, lhs, sinfo,
                                          static_cast<uint32_t>(v.ToU64().value_or(0u)), 0u,

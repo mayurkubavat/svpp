@@ -213,14 +213,11 @@ struct Kernel::Impl::McEvalCtx {
   }
 
   /// Temporarily switches `active_sva_history_` to `clk`'s sampled-value ring.
-  [[nodiscard]] const std::deque<StateBuffer>* SwapHistory(const ir::SvaClockEvent& clk) const {
-    const std::deque<StateBuffer>* saved = impl.active_sva_history_;
+  [[nodiscard]] const detail::SvaHistoryRing* SwapHistory(const ir::SvaClockEvent& clk) const {
+    const detail::SvaHistoryRing* saved = impl.active_sva_history_;
     if (clk.IsValid()) {
-      if (const auto hit =
-              impl.clock_sva_history.find(detail::MakeSampleClockKey(clk.sig, clk.edge));
-          hit != impl.clock_sva_history.end()) {
-        impl.active_sva_history_ = &hit->second;
-      }
+      const auto hit = impl.clock_sva_history.find(detail::MakeSampleClockKey(clk.sig, clk.edge));
+      impl.active_sva_history_ = (hit != impl.clock_sva_history.end()) ? &hit->second : nullptr;
     }
     return saved;
   }

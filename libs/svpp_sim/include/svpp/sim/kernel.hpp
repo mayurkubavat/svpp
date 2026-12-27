@@ -55,6 +55,27 @@
 
 namespace svpp::sim {
 
+/// @brief Telemetry snapshot of clocking skew history and SVA sampled-value history allocation.
+struct RuntimeHistoryStats {
+  bool track_clocking_history = false;          ///< True when any positive input skew is tracked.
+  size_t tracked_clocking_signals = 0;          ///< Number of skewed signals tracked sparsely.
+  size_t total_clocking_history_entries = 0;    ///< Sum of retained skew history entries.
+  size_t max_clocking_history_entries = 0;      ///< Max retained entries for any skewed signal.
+  bool needs_preponed_signals = false;          ///< True when Preponed signal capture is enabled.
+  bool needs_preponed_arrays = false;           ///< True when Preponed array capture is enabled.
+  size_t preponed_array_count = 0;              ///< Number of arrays copied into `preponed_state`.
+  bool needs_sampled_history = false;           ///< True when `$past`/`$rose`/etc. need history.
+  bool sva_initial_snapshot_allocated = false;  ///< True if `t = 0` SVA fallback snapshot exists.
+  size_t sva_initial_snapshot_signals = 0;      ///< Sparse signal count in `t = 0` snapshot.
+  size_t sva_initial_snapshot_arrays = 0;       ///< Sparse array count in `t = 0` snapshot.
+  bool sva_initial_snapshot_full_fallback = false;  ///< True if `t = 0` used full `StateBuffer`.
+  size_t sva_tracked_history_clocks = 0;            ///< Clocks configured for SVA history capture.
+  size_t sva_history_total_snapshots = 0;           ///< Total retained snapshots across all clocks.
+  size_t sva_history_max_signals = 0;          ///< Max sparse signals in any retained snapshot.
+  size_t sva_history_max_arrays = 0;           ///< Max sparse arrays in any retained snapshot.
+  bool sva_history_any_full_fallback = false;  ///< True if any retained snapshot used fallback.
+};
+
 /// @brief Complete copyable simulation state snapshot supporting speculative rollback.
 ///
 /// Captures packed RTL `StateBuffer`, dynamic HVL/OOP `HvlHeap`, string signals,
@@ -957,6 +978,10 @@ class Kernel {
   /// @brief Returns current mark-and-sweep HVL heap GC statistics.
   /// @return `HvlGcStats` snapshot.
   [[nodiscard]] HvlGcStats GcStats() const noexcept;
+
+  /// @brief Returns telemetry for sparse clocking skew history and SVA sampled history.
+  /// @return `RuntimeHistoryStats` snapshot.
+  [[nodiscard]] RuntimeHistoryStats HistoryStats() const noexcept;
 
   /// @brief Pins HVL class object @p id as a GC root so it is not reclaimed during collection.
   /// @param id Class object handle to pin.

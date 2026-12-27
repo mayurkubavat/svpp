@@ -23,20 +23,20 @@ void Kernel::Impl::RecordClockingHistory(uint64_t t, const StateBuffer& st) {
   if (!track_clocking_history) {
     return;
   }
-  const size_t n = st.SignalCount();
-  if (sig_history.size() != n) {
-    sig_history.resize(n);
-  }
-  for (size_t i = 0; i < n; ++i) {
-    const auto v = st.ReadEffective(SignalId(static_cast<uint32_t>(i)));
+  for (ClockingSigHistory& entry : tracked_clocking_history) {
+    const auto v = st.ReadEffective(entry.sig);
     if (!v.has_value()) {
       continue;
     }
-    auto& hist = sig_history[i];
+    auto& hist = entry.entries;
     if (!hist.empty() && hist.back().first == t) {
       hist.back().second = *v;
     } else if (hist.empty() || !EvalCaseEq(hist.back().second, *v, false).IsTrue()) {
       hist.emplace_back(t, *v);
+    }
+    const uint64_t cutoff = (t >= entry.max_skew) ? (t - entry.max_skew) : 0u;
+    while (hist.size() >= 2u && hist[1].first <= cutoff) {
+      hist.pop_front();
     }
   }
 }

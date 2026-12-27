@@ -315,7 +315,9 @@ Status Kernel::Impl::EnsureInitialized() {
   }
   InitGateSwitchAtZero(state);
 
-  initial_state = state;
+  if (needs_sampled_history_) {
+    sva_initial_snapshot = CaptureSvaSampledSnapshot(design, state);
+  }
   RecordClockingHistory(0, state);
   return OkStatus();
 }
@@ -383,6 +385,42 @@ const HvlHeap& Kernel::Heap() const noexcept {
   return impl_->hvl_heap;
 }
 
+RuntimeHistoryStats Kernel::HistoryStats() const noexcept {
+  RuntimeHistoryStats st;
+  st.track_clocking_history = impl_->track_clocking_history;
+  st.tracked_clocking_signals = impl_->tracked_clocking_history.size();
+  for (const auto& entry : impl_->tracked_clocking_history) {
+    st.total_clocking_history_entries += entry.entries.size();
+    st.max_clocking_history_entries =
+        std::max(st.max_clocking_history_entries, entry.entries.size());
+  }
+  st.needs_preponed_signals = impl_->needs_preponed_signals;
+  st.needs_preponed_arrays = impl_->needs_preponed_arrays;
+  st.preponed_array_count = impl_->preponed_state.ArrayCount();
+  st.needs_sampled_history = impl_->needs_sampled_history_;
+  if (impl_->sva_initial_snapshot != nullptr) {
+    st.sva_initial_snapshot_allocated = true;
+    st.sva_initial_snapshot_signals = impl_->sva_initial_snapshot->signals.size();
+    st.sva_initial_snapshot_arrays = impl_->sva_initial_snapshot->arrays.size();
+    st.sva_initial_snapshot_full_fallback = (impl_->sva_initial_snapshot->fallback_full != nullptr);
+  }
+  st.sva_tracked_history_clocks = impl_->clock_history_depth_.size();
+  for (const auto& [key, ring] : impl_->clock_sva_history) {
+    (void)key;
+    st.sva_history_total_snapshots += ring.size();
+    for (const auto& snap : ring) {
+      if (snap != nullptr) {
+        st.sva_history_max_signals = std::max(st.sva_history_max_signals, snap->signals.size());
+        st.sva_history_max_arrays = std::max(st.sva_history_max_arrays, snap->arrays.size());
+        if (snap->fallback_full != nullptr) {
+          st.sva_history_any_full_fallback = true;
+        }
+      }
+    }
+  }
+  return st;
+}
+
 KernelSnapshot Kernel::CaptureSnapshot() const {
   return KernelSnapshot{
       .time = now_,
@@ -418,7 +456,13 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
     impl_->preponed_captured = false;
   }
   impl_->pre_timestep_ran_at_now = false;
+  impl_->pending_sample_clock_ticks.clear();
+  impl_->clock_sva_history.clear();
+  for (auto& site : impl_->gated_past_sites) {
+    site.values.clear();
+  }
   impl_->ResetClockingRuntimeOnRestore();
+  impl_->RecordClockingHistory(now_, state_);
   if (solver_ != nullptr && snap.solver_snapshot != nullptr) {
     solver_->RestoreSnapshot(snap.solver_snapshot);
   }

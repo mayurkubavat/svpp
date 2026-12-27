@@ -379,6 +379,10 @@ ClassId Kernel::Impl::InferReceiverClassId(const ir::SimDesign& design, const ir
 
 ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
                                                const ir::IrExpr& recv) const {
+  if (std::holds_alternative<ir::ScopeHandleIrExpr>(recv.node) ||
+      std::holds_alternative<ir::ScopeArrayIndexIrExpr>(recv.node)) {
+    return ir::HvlKind::kVirtualInterface;
+  }
   if (const auto* cl = std::get_if<ir::CollectionLitIrExpr>(&recv.node); cl != nullptr) {
     return cl->kind;
   }
@@ -456,6 +460,50 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
   }
   if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&recv.node);
       of != nullptr && of->obj_expr != nullptr) {
+    if (InferReceiverHvlKind(design, *of->obj_expr) == ir::HvlKind::kVirtualInterface) {
+      auto resolve_scope = [&](ScopeId sc_id, bool check_sigs,
+                               bool non_none_only) -> std::optional<ir::HvlKind> {
+        if (!sc_id.IsValid() || sc_id.Index() >= design.scopes.size()) {
+          return std::nullopt;
+        }
+        const ir::SimScope& sc = design.scopes[sc_id.Index()];
+        if (ResolveScopeChildHandle(design, sc, of->field_name).has_value()) {
+          return ir::HvlKind::kVirtualInterface;
+        }
+        if (check_sigs) {
+          for (SignalId sid : sc.signals) {
+            if (sid.IsValid() && sid.Index() < design.signals.size() &&
+                design.signals[sid.Index()].name == of->field_name) {
+              const ir::HvlKind hk = design.signals[sid.Index()].hvl_kind;
+              if (!non_none_only || hk != ir::HvlKind::kNone) {
+                return hk;
+              }
+            }
+          }
+        }
+        return std::nullopt;
+      };
+      if (const auto* sh = std::get_if<ir::ScopeHandleIrExpr>(&of->obj_expr->node); sh != nullptr) {
+        return resolve_scope(sh->interface_scope, true, false).value_or(ir::HvlKind::kNone);
+      }
+      if (const auto* sa = std::get_if<ir::ScopeArrayIndexIrExpr>(&of->obj_expr->node);
+          sa != nullptr) {
+        for (ScopeId es : sa->elem_scopes) {
+          if (const auto hk = resolve_scope(es, true, false); hk.has_value()) {
+            return *hk;
+          }
+        }
+        return ir::HvlKind::kNone;
+      }
+      for (bool check_sigs : {false, true}) {
+        for (const ir::SimScope& sc : design.scopes) {
+          if (const auto hk = resolve_scope(sc.id, check_sigs, true); hk.has_value()) {
+            return *hk;
+          }
+        }
+      }
+      return ir::HvlKind::kNone;
+    }
     const ClassId cid = InferReceiverClassId(design, *of->obj_expr);
     if (cid.IsValid() && cid.Index() < design.classes.size()) {
       const ir::SimClassDef& cdef = design.classes[cid.Index()];
@@ -593,7 +641,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
       const auto idx_i64 =
           static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
       if (const auto norm = arr.NormalizeIndex(0, idx_i64); norm.has_value()) {
-        const auto v = state.ReadArrayElem(aid, *norm);
+        const auto v = ReadArrayElemWithOverlay(state, aid, *norm);
         return EvalVal{.is_string = false,
                        .logic = v.has_value() ? *v : Logic4::AllX(arr.elem_width)};
       }
@@ -606,7 +654,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
   } else if (rd.handle_sig.IsValid()) {
     h = static_cast<uint32_t>(
-        state.ReadEffective(rd.handle_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
+        ReadEffectiveSignal(state, rd.handle_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
   } else if (rd.local_slot.has_value()) {
     const uint32_t slot = *rd.local_slot;
     if (active_ref_bindings_ != nullptr && slot < active_ref_bindings_->size() &&

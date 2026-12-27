@@ -17,7 +17,8 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
                                        const ir::HvlMethodCallIrStmt& node, uint64_t now,
                                        bool& suspended) {
   const EvalVal recv = EvalHvlStmtReceiver(design, state, node, procs[pid.Index()].locals, now, 0);
-  const ir::HvlKind rkind = InferReceiverHvlKind(design, *node.receiver);
+  const ir::HvlKind rkind =
+      recv.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *node.receiver));
   const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
 
   if (rkind == ir::HvlKind::kCovergroup) {

@@ -63,6 +63,16 @@ struct GatedPastSite {
   std::deque<Logic4> values;
 };
 
+/// Sparse historical snapshot captured at sampled clock ticks (and at `t = 0`)
+/// for `$past`/`$rose`/`$fell`/`$stable`/`$changed` evaluation.
+struct SvaSampledSnapshot {
+  std::unordered_map<uint32_t, Logic4> signals;
+  std::unordered_map<uint32_t, std::vector<Logic4>> arrays;
+  std::shared_ptr<const StateBuffer> fallback_full;
+};
+
+using SvaHistoryRing = std::deque<std::shared_ptr<const SvaSampledSnapshot>>;
+
 /// SVA monitor, attempt, sampled-history, and assertion statistics state
 /// composed directly into `Kernel::Impl`.
 struct SvaRuntimeState {
@@ -92,8 +102,6 @@ struct SvaRuntimeState {
 
     uint32_t cycle = 0;
     SvaControlState ctl;
-    std::deque<StateBuffer>
-        history;  ///< Preponed state snapshots at prior clock ticks (back = prev).
     std::vector<SvaPropAttempt> prop_attempts;
     std::vector<SvaMultiClkAttemptPtr> multiclk_attempts;
     std::vector<SvaSeqRuntimePtr> event_attempts;
@@ -116,9 +124,17 @@ struct SvaRuntimeState {
   std::vector<uint32_t> pending_sva_ticks;
   std::vector<ir::SvaClockEvent> fired_sva_clocks;
   std::vector<QueuedSvaMatchCall> pending_sva_match_calls;
-  const std::deque<StateBuffer>* active_sva_history_ = nullptr;
-  std::unordered_map<uint64_t, std::deque<StateBuffer>> clock_sva_history;
-  size_t sva_history_limit_ = 64u;
+  const SvaHistoryRing* active_sva_history_ = nullptr;
+  const SvaSampledSnapshot* sva_read_overlay_ = nullptr;
+  size_t sva_history_shift_ = 0;
+  std::shared_ptr<const SvaSampledSnapshot> sva_initial_snapshot;
+  std::unordered_map<uint64_t, SvaHistoryRing> clock_sva_history;
+  std::unordered_map<uint64_t, size_t> clock_history_depth_;
+  bool needs_sampled_history_ = false;
+  bool sva_history_needs_full_signals_ = false;
+  bool sva_history_needs_full_arrays_ = false;
+  std::vector<SignalId> sva_history_signals_;
+  std::vector<ArrayId> sva_history_arrays_;
   std::vector<GatedPastSite> gated_past_sites;
   std::unordered_map<uint64_t, std::vector<size_t>> gated_past_by_clock;
   std::unordered_map<const ir::SysFuncIrExpr*, size_t> gated_past_by_node;

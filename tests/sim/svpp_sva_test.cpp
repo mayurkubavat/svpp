@@ -228,4 +228,265 @@ TEST(SvppSvaTest, ConcurrentImplicationRangeDelaysDisableIffAndSampledFuncs) {
   EXPECT_NE(res->stdout_text.find("HANDSHAKE_FAIL"), std::string::npos) << res->stdout_text;
 }
 
+TEST(SvppSvaTest, SparseSvaHistoryZeroArrayCopyWithLargeMemAndVifPast) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    interface bus_if;
+      logic [15:0] sig;
+    endinterface
+
+    module top;
+      logic clk = 1'b0;
+      logic [63:0] mem [0:65535];
+      logic [15:0] cnt = 16'd7;
+      logic [15:0] hold_sig = 16'h55aa;
+      logic flag = 1'b0;
+      int tick = 0;
+
+      bus_if u_bus();
+      virtual bus_if vif;
+
+      // Initial fallback at tick 1 (before any prior clock tick): $past returns t=0 init (7).
+      p_init_fallback: assert property (@(posedge clk) (tick == 1) |-> ($past(cnt, 4) == 16'd7));
+      // 4-cycle $past across 100 clocks.
+      p_past4: assert property (@(posedge clk) (tick >= 5) |-> ($past(cnt, 4) == cnt - 16'd4));
+      // Nested $past($past(cnt, 1), 1) == cnt - 2.
+      p_nested_past: assert property (
+          @(posedge clk) (tick >= 3) |-> ($past($past(cnt, 1), 1) == cnt - 16'd2));
+      // $rose & $stable.
+      p_rose_flag: assert property (@(posedge clk) (tick == 2) |-> $rose(flag));
+      p_stable_hold: assert property (@(posedge clk) (tick >= 2) |-> $stable(hold_sig));
+      // Virtual interface signal read inside $past(vif.sig, 2).
+      p_vif_past2: assert property (
+          @(posedge clk) (tick >= 3) |-> ($past(vif.sig, 2) == (cnt - 16'd2) * 16'd3));
+
+      initial begin
+        vif = u_bus;
+        u_bus.sig = 16'd21;
+        mem[0] = 64'hdead_beef_cafe_babe;
+        for (int i = 1; i <= 100; ++i) begin
+          tick = i;
+          cnt = 16'(i + 10);
+          u_bus.sig = 16'((i + 10) * 3);
+          flag = (i >= 2);
+          #5 clk = 1'b1;
+          #5 clk = 1'b0;
+        end
+        #1;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_sparse_large_mem.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->assertions_failed, 0u);
+  EXPECT_GT(res->assertions_passed, 300u);
+
+  const auto hs = kernel.HistoryStats();
+  EXPECT_TRUE(hs.needs_preponed_signals);
+  EXPECT_FALSE(hs.needs_preponed_arrays);
+  EXPECT_EQ(hs.preponed_array_count, 0u);
+  EXPECT_TRUE(hs.needs_sampled_history);
+  EXPECT_TRUE(hs.sva_initial_snapshot_allocated);
+  EXPECT_EQ(hs.sva_initial_snapshot_arrays, 0u);
+  EXPECT_FALSE(hs.sva_initial_snapshot_full_fallback);
+  EXPECT_FALSE(hs.sva_history_any_full_fallback);
+  EXPECT_EQ(hs.sva_history_max_arrays, 0u);
+  EXPECT_EQ(hs.sva_tracked_history_clocks, 1u);
+  // Exact max depth across assertions is 4 -> never keeps 64 full snapshots.
+  EXPECT_LE(hs.sva_history_total_snapshots, 4u);
+}
+
+TEST(SvppSvaTest, SparseSvaHistoryWithSmallArrayNeverCopiesLargeSram) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      logic clk = 1'b0;
+      logic [63:0] mem [0:65535];
+      logic [7:0] small_arr [0:3];
+      int idx = 0;
+      int tick = 0;
+
+      p_arr_past2: assert property (
+          @(posedge clk) (tick >= 3) |-> ($past(small_arr[idx], 2) == 8'((tick - 2) + ((tick - 2) % 4))));
+
+      initial begin
+        for (int k = 0; k < 4; ++k) small_arr[k] = 8'h00;
+        mem[0] = 64'h1234_5678_9abc_def0;
+        for (int i = 1; i <= 20; ++i) begin
+          tick = i;
+          idx = i % 4;
+          for (int k = 0; k < 4; ++k) small_arr[k] = 8'(i + k);
+          #5 clk = 1'b1;
+          #5 clk = 1'b0;
+        end
+        #1;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_sparse_small_arr.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->assertions_failed, 0u);
+  EXPECT_EQ(res->assertions_passed, 18u);
+
+  const auto hs = kernel.HistoryStats();
+  EXPECT_TRUE(hs.needs_sampled_history);
+  EXPECT_TRUE(hs.sva_initial_snapshot_allocated);
+  EXPECT_EQ(hs.sva_initial_snapshot_arrays, 1u);
+  EXPECT_EQ(hs.sva_history_max_arrays, 1u);
+  EXPECT_FALSE(hs.sva_initial_snapshot_full_fallback);
+  EXPECT_FALSE(hs.sva_history_any_full_fallback);
+  EXPECT_LE(hs.sva_history_total_snapshots, 2u);
+}
+
+TEST(SvppSvaTest, NoSampledHistoryAllocatesZeroInitialSnapshot) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      logic clk = 1'b0;
+      logic [63:0] mem [0:65535];
+      logic req = 1'b0;
+      logic ack = 1'b0;
+
+      p_plain: assert property (@(posedge clk) req |-> ack);
+
+      initial begin
+        mem[0] = 64'h1;
+        for (int i = 0; i < 10; ++i) begin
+          req = 1'b1;
+          ack = 1'b1;
+          #5 clk = 1'b1;
+          #5 clk = 1'b0;
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_no_history.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->assertions_failed, 0u);
+  EXPECT_EQ(res->assertions_passed, 10u);
+
+  const auto hs = kernel.HistoryStats();
+  EXPECT_FALSE(hs.needs_preponed_arrays);
+  EXPECT_EQ(hs.preponed_array_count, 0u);
+  EXPECT_FALSE(hs.needs_sampled_history);
+  EXPECT_FALSE(hs.sva_initial_snapshot_allocated);
+  EXPECT_EQ(hs.sva_tracked_history_clocks, 0u);
+  EXPECT_EQ(hs.sva_history_total_snapshots, 0u);
+}
+
+TEST(SvppSvaTest, PastInsideFixedArrayReadsHistoricalSnapshot) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      logic clk = 1'b0;
+      logic [63:0] mem [0:65535];
+      logic [7:0] small_arr [0:3];
+      logic [7:0] probe = 8'hAA;
+      int tick = 0;
+
+      // On tick 3, 8'hAA is no longer in small_arr, but WAS in small_arr on tick 2.
+      p_past_inside: assert property (
+          @(posedge clk) (tick == 3) |-> $past(probe inside { small_arr }, 1));
+      p_curr_not_inside: assert property (
+          @(posedge clk) (tick == 3) |-> !(probe inside { small_arr }));
+
+      initial begin
+        mem[0] = 64'hCAFE_BABE;
+        for (int k = 0; k < 4; ++k) small_arr[k] = 8'h00;
+        // Tick 1: small_arr has {1,2,3,4}
+        tick = 1;
+        small_arr[0] = 8'h01; small_arr[1] = 8'h02; small_arr[2] = 8'h03; small_arr[3] = 8'h04;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+        // Tick 2: small_arr contains 8'hAA
+        tick = 2;
+        small_arr[2] = 8'hAA;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+        // Tick 3: overwrite small_arr so 8'hAA is gone in current cycle
+        tick = 3;
+        small_arr[2] = 8'h55;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+        #1;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_past_inside_arr.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->assertions_failed, 0u);
+  EXPECT_EQ(res->assertions_passed, 2u);
+
+  const auto hs = kernel.HistoryStats();
+  EXPECT_EQ(hs.sva_initial_snapshot_arrays, 1u);
+  EXPECT_EQ(hs.sva_history_max_arrays, 1u);
+  EXPECT_FALSE(hs.sva_history_any_full_fallback);
+}
+
+TEST(SvppSvaTest, RoseOfGatedPastAcrossLongDisabledGap) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      logic clk = 1'b0;
+      // Initialize x=1 at t=0 so an erroneous fallback to sva_initial_snapshot would
+      // produce prev=1 (hiding the 0->1 rise from tick 1 to tick 7!).
+      logic x = 1'b1;
+      logic en = 1'b0;
+      int tick = 0;
+
+      p_rose_gated: assert property (
+          @(posedge clk) (tick == 8) |-> $rose($past(x, 1, en)));
+
+      initial begin
+        // Tick 1: enabled sample x=0
+        tick = 1; x = 1'b0; en = 1'b1;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+        // Ticks 2..6: 5 consecutive cycles with en=0 (must retain tick 1 in history!)
+        for (int i = 2; i <= 6; ++i) begin
+          tick = i; x = 1'b0; en = 1'b0;
+          #5 clk = 1'b1; #5 clk = 1'b0;
+        end
+        // Tick 7: enabled sample x=1
+        tick = 7; x = 1'b1; en = 1'b1;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+        // Tick 8: en=0; current $past(x,1,en)==1 (tick 7), previous $past(x,1,en)==0 (tick 1)
+        tick = 8; x = 1'b0; en = 1'b0;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+        #1;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_rose_gated_past.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->assertions_failed, 0u);
+  EXPECT_EQ(res->assertions_passed, 1u);
+}
+
 }  // namespace

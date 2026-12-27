@@ -546,6 +546,15 @@ std::optional<size_t> Lowerer::FindInterfaceScopeForExpr(const lang::Expr& base_
         walk = design_.classes[walk.Index()].base_class;
       }
     }
+    if (const auto parent_sidx = FindInterfaceScopeForExpr(*mem->base, sidx, fb);
+        parent_sidx.has_value() && *parent_sidx < scopes_.size()) {
+      const ScopeContext& pctx = scopes_[*parent_sidx];
+      if (const auto cit = pctx.child_scopes.find(mem->member);
+          cit != pctx.child_scopes.end() && cit->second < scopes_.size() &&
+          scopes_[cit->second].elab != nullptr && scopes_[cit->second].elab->is_interface) {
+        return cit->second;
+      }
+    }
   }
   return std::nullopt;
 }

@@ -107,7 +107,7 @@ std::vector<std::optional<Kernel::Impl::RefBinding>> Kernel::Impl::BuildRefBindi
       if (idx->handle_expr) {
         handle = EvalExpr(design, state, *idx->handle_expr, locs, now, 0).logic;
       } else if (idx->handle_sig.IsValid()) {
-        handle = state.ReadEffective(idx->handle_sig).value_or(Logic4::Zero(64));
+        handle = ReadEffectiveSignal(state, idx->handle_sig).value_or(Logic4::Zero(64));
       } else if (idx->local_slot && *idx->local_slot < locs.size()) {
         const auto local = *idx->local_slot;
         if (active_ref_bindings_ && local < active_ref_bindings_->size()) {
@@ -178,7 +178,7 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
                                         : std::string{};
             return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = sv};
           }
-          Logic4 v = state.ReadEffective(t.signal).value_or(Logic4::AllX(meta.width));
+          Logic4 v = ReadEffectiveSignal(state, t.signal).value_or(Logic4::AllX(meta.width));
           if (t.slice.has_value()) {
             const ResolvedBitSlice r =
                 ResolveBitSliceChain(*t.slice, v.Width(), [&](const ir::IrExpr& e) {
@@ -218,7 +218,8 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
             return EvalVal{.is_string = false,
                            .logic = Logic4::AllX(arr.elem_width, arr.elem_signed)};
           }
-          Logic4 v = state.ReadArrayElem(t.array, *lin).value_or(Logic4::AllX(arr.elem_width));
+          Logic4 v =
+              ReadArrayElemWithOverlay(state, t.array, *lin).value_or(Logic4::AllX(arr.elem_width));
           if (t.slice.has_value()) {
             const ResolvedBitSlice r =
                 ResolveBitSliceChain(*t.slice, v.Width(), [&](const ir::IrExpr& e) {

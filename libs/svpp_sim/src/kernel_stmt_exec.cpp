@@ -327,7 +327,8 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               const EvalVal base =
                   EvalExpr(design, state, *ofr->obj_expr, procs[pid.Index()].locals, now, 0);
               const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
-              const ir::HvlKind rkind = InferReceiverHvlKind(design, *ofr->obj_expr);
+              const ir::HvlKind rkind =
+                  base.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *ofr->obj_expr));
               if (std::holds_alternative<ir::ScopeHandleIrExpr>(ofr->obj_expr->node) ||
                   rkind == ir::HvlKind::kVirtualInterface) {
                 if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {

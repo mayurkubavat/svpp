@@ -298,8 +298,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
     if (it.fixed_array.IsValid()) {
       const ir::SimArray& arr = design.arrays[it.fixed_array.Index()];
       for (uint32_t idx = 0; idx < arr.total_elems; ++idx) {
-        const Logic4 ev =
-            state.ReadArrayElem(it.fixed_array, idx).value_or(Logic4::Zero(arr.elem_width));
+        const Logic4 ev = ReadArrayElemWithOverlay(state, it.fixed_array, idx)
+                              .value_or(Logic4::Zero(arr.elem_width));
         total_w += ev.Width();
         chunks.push_back(ev);
       }
@@ -536,7 +536,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
           ar != nullptr && ar->indices.empty()) {
         const auto& arr = design.arrays[ar->array.Index()];
         for (uint32_t i = 0; i < arr.total_elems; ++i) {
-          append_logic(state.ReadArrayElem(ar->array, i).value_or(arr.elem_init));
+          append_logic(ReadArrayElemWithOverlay(state, ar->array, i).value_or(arr.elem_init));
         }
         continue;
       }

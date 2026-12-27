@@ -281,7 +281,8 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
                                          std::vector<Logic4>& locals, uint64_t now,
                                          uint32_t rec_depth) {
   const EvalVal recv = EvalHvlStmtReceiver(design, state, node, locals, now, rec_depth + 1);
-  const ir::HvlKind rkind = InferReceiverHvlKind(design, *node.receiver);
+  const ir::HvlKind rkind =
+      recv.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *node.receiver));
   const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
 
   if (rkind == ir::HvlKind::kProcess) {
@@ -397,33 +398,50 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
     return;
   }
 
-  // Synchronous OOP class void-method dispatch (`ap.write(tx)`, `child.build_phase(phase)`, etc.)!
-  if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
+  std::optional<uint32_t> target_sub_id;
+  ObjectId target_this = ObjectId::Invalid();
+
+  // IEEE 1800-2023 §25.9: Virtual interface void-function call (`vif.reset()`,
+  // `parent_vif.sub_if.bump()`). Check before `hvl_heap.GetObject` to avoid ID collision.
+  if (std::holds_alternative<ir::ScopeHandleIrExpr>(node.receiver->node) ||
+      rkind == ir::HvlKind::kVirtualInterface) {
+    if (h > 0u && (h - 1u) < design.scopes.size()) {
+      const ir::SimScope& sc = design.scopes[h - 1u];
+      if (const auto mit = sc.subprograms.find(node.method); mit != sc.subprograms.end()) {
+        target_sub_id = mit->second;
+      }
+    }
+  } else if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
     if (TryExecObjectRngMethodStmt(design, state, ObjectId(h), node, locals, now, rec_depth)) {
       return;
     }
+    // Synchronous OOP class void-method dispatch (`ap.write(tx)`, `child.build_phase(phase)`, etc.)
     const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
     if (const auto mit = cdef.vtable.find(node.method); mit != cdef.vtable.end()) {
-      ir::FuncCallIrExpr call;
-      call.subprogram_id = mit->second;
-      for (const ir::IrExprPtr& a : node.args) {
-        const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1);
-        call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = av.is_string ? ir::IrExprVariant(ir::StringConstExpr{.value = av.str})
-                                 : ir::IrExprVariant(
-                                       ir::ConstExpr{.value = av.logic, .is_real = av.is_real}),
-            .loc = a->loc,
-        }));
-      }
-      const ObjectId saved = current_this_;
-      std::vector<Logic4>* saved_caller_locs = caller_locals_for_calls_;
-      current_this_ = ObjectId(h);
-      caller_locals_for_calls_ = &locals;
-      (void)EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1,
-                                   &node.arg_lvals);
-      caller_locals_for_calls_ = saved_caller_locs;
-      current_this_ = saved;
+      target_sub_id = mit->second;
+      target_this = ObjectId(h);
     }
+  }
+
+  if (target_sub_id.has_value() && *target_sub_id < design.subprograms.size()) {
+    ir::FuncCallIrExpr call;
+    call.subprogram_id = *target_sub_id;
+    for (const ir::IrExprPtr& a : node.args) {
+      const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1);
+      call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = av.is_string
+                      ? ir::IrExprVariant(ir::StringConstExpr{.value = av.str})
+                      : ir::IrExprVariant(ir::ConstExpr{.value = av.logic, .is_real = av.is_real}),
+          .loc = a->loc,
+      }));
+    }
+    const ObjectId saved = current_this_;
+    std::vector<Logic4>* saved_caller_locs = caller_locals_for_calls_;
+    current_this_ = target_this;
+    caller_locals_for_calls_ = &locals;
+    (void)EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &node.arg_lvals);
+    caller_locals_for_calls_ = saved_caller_locs;
+    current_this_ = saved;
   }
 }
 

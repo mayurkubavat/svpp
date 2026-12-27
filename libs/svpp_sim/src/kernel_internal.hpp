@@ -212,6 +212,19 @@ template <typename EvalFn>
   }
   return ResolvedBitSlice{.width = leaf.width, .clip_lo = 0, .clip_hi = 0};
 }
+/// Resolves a direct child sub-interface/scope handle (`ScopeId::raw + 1`) on `sc`.
+[[nodiscard]] inline std::optional<Logic4> ResolveScopeChildHandle(const ir::SimDesign& design,
+                                                                   const ir::SimScope& sc,
+                                                                   std::string_view field_name) {
+  for (ScopeId cid : sc.children) {
+    if (cid.IsValid() && cid.Index() < design.scopes.size() &&
+        design.scopes[cid.Index()].name == field_name) {
+      return Logic4::FromU64(64, static_cast<uint64_t>(cid.raw) + 1u, false);
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace detail
 
 class GateSwitchEngine;
@@ -446,7 +459,6 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   std::vector<ObjectId> pinned_objects;
   std::vector<std::string> string_signals;
   StateBuffer preponed_state;
-  StateBuffer initial_state;
   std::vector<uint32_t> nba_event_triggers;
   std::vector<uint32_t> re_nba_event_triggers;
   uint32_t next_fork_group_id = 1;
@@ -801,6 +813,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     double real_val = 0.0;
     Logic4 logic = Logic4::Zero(1);
     std::string str;
+    std::optional<ir::HvlKind> runtime_hvl_kind;
   };
 
   struct ScopedCallerLocals {
@@ -852,6 +865,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
 
   // Clocking runtime (`clocking_runtime.cpp`)
   void RecordClockingHistory(uint64_t t, const StateBuffer& st);
+  [[nodiscard]] std::optional<Logic4> LookupClockingHistory(SignalId sig, uint64_t now,
+                                                            uint64_t skew) const;
   void InitClockingRuntime(const ir::SimDesign& design);
   void ResetClockingRuntimeOnRestore();
   bool EvalEventIffGuard(const ir::SimDesign& design, const StateBuffer& state,
@@ -870,7 +885,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   bool CommitClockingObjFieldWrite(const ir::SimDesign& design, StateBuffer& state,
                                    const ir::ObjFieldLval& target, const Logic4& rhs,
                                    const std::vector<Logic4>& locals, uint64_t now,
-                                   ProcessId driver, bool is_nba);
+                                   ProcessId driver, bool is_nba,
+                                   std::optional<std::string_view> rhs_str = std::nullopt);
   void ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuffer& state,
                                const ir::AssignIrStmt& stmt, const Logic4& rhs,
                                const std::vector<Logic4>& locals, uint64_t now, ProcessId driver);
@@ -1367,6 +1383,29 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                                     const std::string& resolved_label) const;
   AssertionStats& EnsureAssertionStats(std::string_view label, std::string_view kind,
                                        bool is_concurrent);
+  [[nodiscard]] Result<Logic4> ReadEffectiveSignal(const StateBuffer& state, SignalId sig) const {
+    if (sva_read_overlay_ != nullptr) {
+      if (const auto it = sva_read_overlay_->signals.find(sig.raw);
+          it != sva_read_overlay_->signals.end()) {
+        return it->second;
+      }
+    }
+    return state.ReadEffective(sig);
+  }
+  [[nodiscard]] Result<Logic4> ReadArrayElemWithOverlay(const StateBuffer& state, ArrayId arr,
+                                                        uint32_t linear_idx) const {
+    if (sva_read_overlay_ != nullptr) {
+      if (const auto it = sva_read_overlay_->arrays.find(arr.raw);
+          it != sva_read_overlay_->arrays.end() && linear_idx < it->second.size()) {
+        return it->second[linear_idx];
+      }
+    }
+    return state.ReadArrayElem(arr, linear_idx);
+  }
+  [[nodiscard]] const detail::SvaHistoryRing* LookupClockSvaHistory(SignalId sig,
+                                                                    ir::IrEdge edge) const noexcept;
+  [[nodiscard]] std::shared_ptr<const detail::SvaSampledSnapshot> CaptureSvaSampledSnapshot(
+      const ir::SimDesign& design, const StateBuffer& src) const;
   void RecordSampledClockEdge(SignalId sig, const Logic4& old_val, const Logic4& new_val);
   void CommitPendingSampledClockHistory(const ir::SimDesign& design, uint64_t now);
   EvalVal EvalSampledValueFunc(const ir::SimDesign& design, const StateBuffer& state,

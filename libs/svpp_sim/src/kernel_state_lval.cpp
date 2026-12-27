@@ -437,12 +437,13 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
           }
         } else if constexpr (std::is_same_v<T, ir::ObjFieldLval>) {
           if (CommitClockingObjFieldWrite(design, state, target, rhs, locals, now, driver,
-                                          /*is_nba=*/false)) {
+                                          /*is_nba=*/false, rhs_str)) {
             return;
           }
           const EvalVal base = EvalExpr(design, state, *target.obj_expr, locals, now, 0);
           const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
-          const ir::HvlKind rkind = InferReceiverHvlKind(design, *target.obj_expr);
+          const ir::HvlKind rkind =
+              base.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *target.obj_expr));
           if (std::holds_alternative<ir::ScopeHandleIrExpr>(target.obj_expr->node) ||
               rkind == ir::HvlKind::kVirtualInterface) {
             if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
@@ -466,6 +467,13 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                     CommitSignalWrite(design, state, sid, updated, driver);
                   } else {
                     const ir::SimSignal& ssig = design.signals[sid.Index()];
+                    if (rhs_str.has_value() && ssig.hvl_kind == ir::HvlKind::kString) {
+                      if (sid.Index() >= string_signals.size()) {
+                        string_signals.resize(sid.Index() + 1u);
+                      }
+                      string_signals[sid.Index()] = std::string(*rhs_str);
+                      break;
+                    }
                     const Logic4 val_to_write =
                         CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs,
                                                ssig.queue_capacity, FixedArrayBoundsOf(ssig));
@@ -543,8 +551,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                     driver);
               }
             }
-          } else if (raw_h == 0u &&
-                     InferReceiverHvlKind(design, *target.obj_expr) == ir::HvlKind::kClassObject) {
+          } else if (raw_h == 0u && rkind == ir::HvlKind::kClassObject) {
             ReportNullHandleDeref("writing member", target.field_name, target.obj_expr->loc);
           }
         } else if constexpr (std::is_same_v<T, ir::StreamLval>) {
@@ -645,7 +652,8 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
           }
           const EvalVal base = EvalExpr(design, state, *target.obj_expr, locals, now, 0);
           const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
-          const ir::HvlKind rkind = InferReceiverHvlKind(design, *target.obj_expr);
+          const ir::HvlKind rkind =
+              base.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *target.obj_expr));
           if (std::holds_alternative<ir::ScopeHandleIrExpr>(target.obj_expr->node) ||
               rkind == ir::HvlKind::kVirtualInterface) {
             if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
