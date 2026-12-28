@@ -533,7 +533,7 @@ Logic4 Kernel::Impl::EvalQueueConcatToHandle(const ir::SimDesign& design, const 
       continue;
     }
     const EvalVal pv = EvalExpr(design, state, *part, locals, now, rec_depth + 1);
-    const ir::HvlKind pk = InferReceiverHvlKind(design, *part);
+    const ir::HvlKind pk = ResolveReceiverHvlKind(design, pv, *part);
     const auto ph = static_cast<uint32_t>(pv.logic.ToU64().value_or(0));
     if (pk == ir::HvlKind::kQueue) {
       if (const auto* sq = hvl_heap.GetQueue(ph); sq != nullptr) {

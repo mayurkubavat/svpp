@@ -9,6 +9,10 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
+#include <cctype>
+#include <chrono>
+#include <cstdlib>
 #include <iostream>
 
 #include "cli_internal.hpp"
@@ -217,6 +221,42 @@ int RunCliInteractiveSession(svpp::ir::SimDesign& design, CliSimSession& sess,
     }
   }
   return rc;
+}
+
+svpp::frontend::CompileResult CompileFilesWithProgress(const ParsedInputs& in,
+                                                       bool structured_output) {
+  bool env_enabled = false;
+  if (const char* env_prog = std::getenv("SVPP_COMPILE_PROGRESS");
+      env_prog != nullptr && *env_prog != '\0') {
+    std::string lower(env_prog);
+    std::ranges::transform(lower, lower.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    env_enabled = (lower != "0" && lower != "false" && lower != "off" && lower != "no");
+  }
+  const bool emit_progress = (in.compile_only || env_enabled) && !in.quiet_mode &&
+                             !structured_output &&
+                             in.diag_opts.format == svpp::DiagnosticFormat::kHuman;
+  const auto t0 = std::chrono::steady_clock::now();
+  if (emit_progress) {
+    CliPrintStderr(fmt::format("[sv++ compile] stage=compile files={}\n", in.files.size()));
+  }
+  svpp::frontend::CompileResult comp =
+      svpp::frontend::CompileFilesWithDiagnostics(in.files, in.comp_opts);
+  if (emit_progress) {
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+            .count();
+    if (comp.design.has_value() && !comp.diagnostics.HasErrors()) {
+      CliPrintStderr(fmt::format(
+          "[sv++ compile] stage=done scopes={} signals={} arrays={} processes={} wall_ms={}\n",
+          comp.design->scopes.size(), comp.design->signals.size(), comp.design->arrays.size(),
+          comp.design->processes.size(), elapsed_ms));
+    } else {
+      CliPrintStderr(fmt::format("[sv++ compile] stage=failed errors={} wall_ms={}\n",
+                                 comp.diagnostics.ErrorCount(), elapsed_ms));
+    }
+  }
+  return comp;
 }
 
 }  // namespace svpp::cli

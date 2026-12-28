@@ -28,59 +28,107 @@ namespace {
 
 using ir_cache_detail::BinReader;
 using ir_cache_detail::BinWriter;
+using ir_cache_detail::kMaxCacheElements;
 using ir_cache_detail::ReadExpr;
+using ir_cache_detail::ReadGateSpec;
 using ir_cache_detail::ReadStmt;
 using ir_cache_detail::WriteExpr;
+using ir_cache_detail::WriteGateSpec;
 using ir_cache_detail::WriteStmt;
 
 constexpr std::array<uint8_t, 8> kIrCacheMagic = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
-constexpr uint32_t kIrCacheSchemaVersion = 5u;
+constexpr uint32_t kIrCacheSchemaVersion = 6u;
 
-std::array<uint8_t, 32> Sha256Raw(std::span<const uint8_t> data) noexcept {
-  static constexpr std::array<uint32_t, 64> kK = {
-      0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u,
-      0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu,
-      0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu,
-      0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
-      0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
-      0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
-      0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u,
-      0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
-      0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
-      0xc67178f2u,
-  };
-  auto rotr = [](uint32_t x, uint32_t n) noexcept -> uint32_t {
-    return (x >> n) | (x << (32u - n));
-  };
-  std::array<uint32_t, 8> h = {
-      0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
-      0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
-  };
-  const uint64_t bit_len = static_cast<uint64_t>(data.size()) * 8ULL;
-  const size_t rem = data.size() % 64u;
-  const size_t pad_len = (rem < 56u) ? (56u - rem) : (120u - rem);
-  std::vector<uint8_t> msg;
-  msg.reserve(data.size() + pad_len + 8u);
-  msg.insert(msg.end(), data.begin(), data.end());
-  msg.push_back(0x80u);
-  msg.insert(msg.end(), pad_len - 1u, 0u);
-  for (int i = 7; i >= 0; --i) {
-    msg.push_back(static_cast<uint8_t>((bit_len >> (static_cast<unsigned>(i) * 8u)) & 0xFFu));
+class Sha256State {
+ public:
+  void Init() noexcept {
+    h_ = {0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+          0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u};
+    total_bytes_ = 0u;
+    buf_len_ = 0u;
   }
-  for (size_t off = 0; off < msg.size(); off += 64u) {
+
+  void Update(std::span<const uint8_t> data) noexcept {
+    if (data.empty()) {
+      return;
+    }
+    total_bytes_ += static_cast<uint64_t>(data.size());
+    size_t off = 0u;
+    if (buf_len_ > 0u) {
+      const size_t take = std::min(64u - buf_len_, data.size());
+      std::memcpy(buf_.data() + buf_len_, data.data(), take);
+      buf_len_ += take;
+      off += take;
+      if (buf_len_ == 64u) {
+        Compress(buf_.data());
+        buf_len_ = 0u;
+      }
+    }
+    while (data.size() - off >= 64u) {
+      Compress(data.data() + off);
+      off += 64u;
+    }
+    if (const size_t rem = data.size() - off; rem > 0u) {
+      std::memcpy(buf_.data(), data.data() + off, rem);
+      buf_len_ = rem;
+    }
+  }
+
+  std::array<uint8_t, 32> Final() noexcept {
+    const uint64_t bit_len = total_bytes_ * 8ULL;
+    buf_[buf_len_++] = 0x80u;
+    if (buf_len_ > 56u) {
+      std::memset(buf_.data() + buf_len_, 0, 64u - buf_len_);
+      Compress(buf_.data());
+      buf_len_ = 0u;
+    }
+    std::memset(buf_.data() + buf_len_, 0, 56u - buf_len_);
+    for (int i = 0; i < 8; ++i) {
+      buf_[56u + static_cast<size_t>(i)] =
+          static_cast<uint8_t>((bit_len >> (static_cast<unsigned>(7 - i) * 8u)) & 0xFFu);
+    }
+    Compress(buf_.data());
+    std::array<uint8_t, 32> digest{};
+    for (size_t i = 0; i < 8u; ++i) {
+      digest[i * 4u] = static_cast<uint8_t>((h_[i] >> 24u) & 0xFFu);
+      digest[i * 4u + 1u] = static_cast<uint8_t>((h_[i] >> 16u) & 0xFFu);
+      digest[i * 4u + 2u] = static_cast<uint8_t>((h_[i] >> 8u) & 0xFFu);
+      digest[i * 4u + 3u] = static_cast<uint8_t>(h_[i] & 0xFFu);
+    }
+    return digest;
+  }
+
+ private:
+  void Compress(const uint8_t* blk) noexcept {
+    static constexpr std::array<uint32_t, 64> kK = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u,
+        0xab1c5ed5u, 0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu,
+        0x9bdc06a7u, 0xc19bf174u, 0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu,
+        0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau, 0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u,
+        0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u, 0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu,
+        0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u, 0xa2bfe8a1u, 0xa81a664bu,
+        0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u, 0x19a4c116u,
+        0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u,
+        0xc67178f2u,
+    };
+    auto rotr = [](uint32_t x, uint32_t n) noexcept -> uint32_t {
+      return (x >> n) | (x << (32u - n));
+    };
     std::array<uint32_t, 64> w{};
     for (size_t i = 0; i < 16u; ++i) {
-      w[i] = (static_cast<uint32_t>(msg[off + i * 4u]) << 24u) |
-             (static_cast<uint32_t>(msg[off + i * 4u + 1u]) << 16u) |
-             (static_cast<uint32_t>(msg[off + i * 4u + 2u]) << 8u) |
-             static_cast<uint32_t>(msg[off + i * 4u + 3u]);
+      w[i] = (static_cast<uint32_t>(blk[i * 4u]) << 24u) |
+             (static_cast<uint32_t>(blk[i * 4u + 1u]) << 16u) |
+             (static_cast<uint32_t>(blk[i * 4u + 2u]) << 8u) |
+             static_cast<uint32_t>(blk[i * 4u + 3u]);
     }
     for (size_t i = 16u; i < 64u; ++i) {
       const uint32_t s0 = rotr(w[i - 15u], 7u) ^ rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
       const uint32_t s1 = rotr(w[i - 2u], 17u) ^ rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
       w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
     }
-    uint32_t a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hv = h[7];
+    uint32_t a = h_[0], b = h_[1], c = h_[2], d = h_[3], e = h_[4], f = h_[5], g = h_[6],
+             hv = h_[7];
     for (size_t i = 0; i < 64u; ++i) {
       const uint32_t s1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
       const uint32_t ch = (e & f) ^ ((~e) & g);
@@ -97,23 +145,39 @@ std::array<uint8_t, 32> Sha256Raw(std::span<const uint8_t> data) noexcept {
       b = a;
       a = t1 + t2;
     }
-    h[0] += a;
-    h[1] += b;
-    h[2] += c;
-    h[3] += d;
-    h[4] += e;
-    h[5] += f;
-    h[6] += g;
-    h[7] += hv;
+    h_[0] += a;
+    h_[1] += b;
+    h_[2] += c;
+    h_[3] += d;
+    h_[4] += e;
+    h_[5] += f;
+    h_[6] += g;
+    h_[7] += hv;
   }
-  std::array<uint8_t, 32> digest{};
-  for (size_t i = 0; i < 8u; ++i) {
-    digest[i * 4u] = static_cast<uint8_t>((h[i] >> 24u) & 0xFFu);
-    digest[i * 4u + 1u] = static_cast<uint8_t>((h[i] >> 16u) & 0xFFu);
-    digest[i * 4u + 2u] = static_cast<uint8_t>((h[i] >> 8u) & 0xFFu);
-    digest[i * 4u + 3u] = static_cast<uint8_t>(h[i] & 0xFFu);
-  }
-  return digest;
+
+  std::array<uint32_t, 8> h_{};
+  std::array<uint8_t, 64> buf_{};
+  uint64_t total_bytes_ = 0u;
+  size_t buf_len_ = 0u;
+};
+
+std::array<uint8_t, 32> Sha256Raw(std::span<const uint8_t> data) noexcept {
+  Sha256State st;
+  st.Init();
+  st.Update(data);
+  return st.Final();
+}
+
+std::array<uint8_t, 32> ComputeCacheDigest(uint32_t schema, std::string_view src_fp,
+                                           std::span<const uint8_t> payload) noexcept {
+  BinWriter prefix;
+  prefix.U32(schema);
+  prefix.Str(src_fp);
+  Sha256State st;
+  st.Init();
+  st.Update(prefix.buf);
+  st.Update(payload);
+  return st.Final();
 }
 
 std::string BytesToHex(std::span<const uint8_t> bytes) {
@@ -136,6 +200,10 @@ void WriteLocalMeta(BinWriter& w, const ir::LocalSlotMeta& lm) {
   w.U8(static_cast<uint8_t>(lm.hvl_kind));
   w.Logic(lm.init_val);
   w.Str(lm.init_str);
+  w.U32(static_cast<uint32_t>(lm.embedded_handle_offsets.size()));
+  for (uint32_t off : lm.embedded_handle_offsets) {
+    w.U32(off);
+  }
 }
 
 ir::LocalSlotMeta ReadLocalMeta(BinReader& r) {
@@ -148,6 +216,15 @@ ir::LocalSlotMeta ReadLocalMeta(BinReader& r) {
   lm.hvl_kind = static_cast<ir::HvlKind>(r.U8());
   lm.init_val = r.Logic();
   lm.init_str = r.Str();
+  const uint32_t neho = r.U32();
+  if (!r.ok || neho > kMaxCacheElements) {
+    r.ok = false;
+    return lm;
+  }
+  lm.embedded_handle_offsets.reserve(neho);
+  for (uint32_t i = 0; i < neho && r.ok; ++i) {
+    lm.embedded_handle_offsets.push_back(r.U32());
+  }
   return lm;
 }
 
@@ -184,6 +261,11 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     for (ArrayId aid : sc.arrays) {
       w.U32(aid.raw);
     }
+    w.U32(static_cast<uint32_t>(sc.localparams.size()));
+    for (const auto& [lp_name, lp_val] : sc.localparams) {
+      w.Str(lp_name);
+      w.Logic(lp_val);
+    }
   }
   w.U32(static_cast<uint32_t>(d.signals.size()));
   for (const auto& s : d.signals) {
@@ -206,7 +288,17 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     w.Loc(s.loc);
     w.Bool(s.is_real);
     w.Bool(s.is_shortreal);
+    w.Bool(s.is_user_nettype);
     w.Bool(s.is_const);
+    w.U32(static_cast<uint32_t>(s.struct_fields.size()));
+    for (const auto& sf : s.struct_fields) {
+      w.Str(sf.name);
+      w.U32(sf.lsb_offset);
+      w.U32(sf.width);
+      w.Bool(sf.is_signed);
+      w.Bool(sf.four_state);
+      w.Bool(sf.is_real);
+    }
   }
   w.U32(static_cast<uint32_t>(d.arrays.size()));
   for (const auto& a : d.arrays) {
@@ -217,6 +309,7 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     w.U32(a.elem_width);
     w.Bool(a.elem_signed);
     w.Bool(a.elem_four_state);
+    w.U8(static_cast<uint8_t>(a.hvl_elem_kind));
     w.U32(static_cast<uint32_t>(a.dims.size()));
     for (const auto& dm : a.dims) {
       w.I32(dm.left);
@@ -234,6 +327,10 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     w.U8(static_cast<uint8_t>(net.kind));
     w.U32(net.width);
     w.Bool(net.is_real);
+    w.Bool(net.resolution_fn.has_value());
+    if (net.resolution_fn.has_value()) {
+      w.U32(*net.resolution_fn);
+    }
     w.U32(static_cast<uint32_t>(net.drivers.size()));
     for (const auto& drv : net.drivers) {
       w.U32(drv.id.raw);
@@ -246,6 +343,9 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
   for (const auto& sub : d.subprograms) {
     w.U32(sub.id);
     w.Str(sub.full_path);
+    w.I32(sub.timescale.unit_exp);
+    w.I32(sub.timescale.precision_exp);
+    w.Bool(sub.has_timescale);
     w.Bool(sub.is_task);
     w.Bool(sub.is_automatic);
     w.Bool(sub.returns_void);
@@ -254,6 +354,7 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     w.Bool(sub.return_signed);
     w.Bool(sub.return_four_state);
     w.Bool(sub.return_is_real);
+    w.Bool(sub.return_is_shortreal);
     w.Bool(sub.is_dpi_import);
     w.Bool(sub.dpi_is_context);
     w.Str(sub.dpi_c_name);
@@ -270,6 +371,7 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
       w.Bool(arg.is_signed);
       w.Bool(arg.four_state);
       w.Bool(arg.is_real);
+      w.Bool(arg.is_shortreal);
       w.Bool(arg.is_open_array);
       w.U8(static_cast<uint8_t>(arg.dpi_type));
     }
@@ -315,6 +417,7 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
       w.U32(nt->slice_lsb);
       w.U32(nt->width);
     }
+    SVPP_RETURN_IF_ERROR(WriteGateSpec(w, p.gate_spec));
     w.U32(static_cast<uint32_t>(p.read_signals.size()));
     for (SignalId sid : p.read_signals) {
       w.U32(sid.raw);
@@ -366,6 +469,14 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     for (uint32_t j = 0, na = r.U32(); j < na; ++j) {
       sc.arrays.emplace_back(r.U32());
     }
+    const uint32_t nlp = r.U32();
+    if (!r.ok || nlp > kMaxCacheElements) {
+      return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache localparam count invalid"));
+    }
+    for (uint32_t j = 0; j < nlp && r.ok; ++j) {
+      std::string lp_name = r.Str();
+      sc.localparams.emplace_back(std::move(lp_name), r.Logic());
+    }
     d.scope_by_path[sc.full_path] = sc.id;
   }
   const uint32_t nsig = r.U32();
@@ -391,7 +502,22 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     s.loc = r.Loc();
     s.is_real = r.Bool();
     s.is_shortreal = r.Bool();
+    s.is_user_nettype = r.Bool();
     s.is_const = r.Bool();
+    const uint32_t nsf = r.U32();
+    if (!r.ok || nsf > kMaxCacheElements) {
+      return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache struct field count invalid"));
+    }
+    for (uint32_t j = 0; j < nsf && r.ok; ++j) {
+      ir::StructFieldInfo sf;
+      sf.name = r.Str();
+      sf.lsb_offset = r.U32();
+      sf.width = r.U32();
+      sf.is_signed = r.Bool();
+      sf.four_state = r.Bool();
+      sf.is_real = r.Bool();
+      s.struct_fields.push_back(std::move(sf));
+    }
     d.signal_by_path[s.full_path] = s.id;
   }
   const uint32_t narr = r.U32();
@@ -405,6 +531,7 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     a.elem_width = r.U32();
     a.elem_signed = r.Bool();
     a.elem_four_state = r.Bool();
+    a.hvl_elem_kind = static_cast<ir::HvlKind>(r.U8());
     for (uint32_t j = 0, nd = r.U32(); j < nd; ++j) {
       ir::ArrayDimInfo dm;
       dm.left = r.I32();
@@ -426,6 +553,9 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     net.kind = static_cast<NetKind>(r.U8());
     net.width = r.U32();
     net.is_real = r.Bool();
+    if (r.Bool()) {
+      net.resolution_fn = r.U32();
+    }
     for (uint32_t j = 0, nd = r.U32(); j < nd; ++j) {
       ir::NetDriverSlot ds;
       ds.id = DriverId(r.U32());
@@ -441,6 +571,9 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     auto& sub = d.subprograms[i];
     sub.id = r.U32();
     sub.full_path = r.Str();
+    sub.timescale.unit_exp = r.I32();
+    sub.timescale.precision_exp = r.I32();
+    sub.has_timescale = r.Bool();
     sub.is_task = r.Bool();
     sub.is_automatic = r.Bool();
     sub.returns_void = r.Bool();
@@ -449,6 +582,7 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     sub.return_signed = r.Bool();
     sub.return_four_state = r.Bool();
     sub.return_is_real = r.Bool();
+    sub.return_is_shortreal = r.Bool();
     sub.is_dpi_import = r.Bool();
     sub.dpi_is_context = r.Bool();
     sub.dpi_c_name = r.Str();
@@ -465,11 +599,12 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
       arg.is_signed = r.Bool();
       arg.four_state = r.Bool();
       arg.is_real = r.Bool();
+      arg.is_shortreal = r.Bool();
       arg.is_open_array = r.Bool();
       arg.dpi_type = static_cast<ir::DpiTypeKind>(r.U8());
       sub.args.push_back(std::move(arg));
     }
-    for (uint32_t j = 0, nl = r.U32(); j < nl; ++j) {
+    for (uint32_t j = 0, nl = r.U32(); j < nl && r.ok; ++j) {
       sub.locals.push_back(ReadLocalMeta(r));
     }
     for (uint32_t j = 0, nb = r.U32(); j < nb; ++j) {
@@ -504,7 +639,7 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
       }
       p.sensitivity.push_back(std::move(s));
     }
-    for (uint32_t j = 0, nl = r.U32(); j < nl; ++j) {
+    for (uint32_t j = 0, nl = r.U32(); j < nl && r.ok; ++j) {
       p.locals.push_back(ReadLocalMeta(r));
     }
     SVPP_ASSIGN_OR_RETURN(p.body, ReadStmt(r));
@@ -517,6 +652,7 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
       nt.width = r.U32();
       p.cont_net_target = nt;
     }
+    SVPP_ASSIGN_OR_RETURN(p.gate_spec, ReadGateSpec(r));
     for (uint32_t j = 0, nrs = r.U32(); j < nrs; ++j) {
       p.read_signals.emplace_back(r.U32());
     }
@@ -553,20 +689,15 @@ Result<IrCacheMetadata> SaveSimDesignCache(const ir::SimDesign& design,
   SVPP_RETURN_IF_ERROR(SerializeDesignPayload(design, payload));
   const std::string src_fp =
       source_fingerprint.empty() ? ComputeSha256Hex(payload.buf) : std::string(source_fingerprint);
-  BinWriter hash_input;
-  hash_input.U32(kIrCacheSchemaVersion);
-  hash_input.Str(src_fp);
-  hash_input.buf.insert(hash_input.buf.end(), payload.buf.begin(), payload.buf.end());
-  const auto digest = Sha256Raw(hash_input.buf);
+  const auto digest = ComputeCacheDigest(kIrCacheSchemaVersion, src_fp, payload.buf);
   const std::string digest_hex = BytesToHex(digest);
 
-  BinWriter file_buf;
-  file_buf.buf.insert(file_buf.buf.end(), kIrCacheMagic.begin(), kIrCacheMagic.end());
-  file_buf.U32(kIrCacheSchemaVersion);
-  file_buf.U64(payload.buf.size());
-  file_buf.buf.insert(file_buf.buf.end(), digest.begin(), digest.end());
-  file_buf.Str(src_fp);
-  file_buf.buf.insert(file_buf.buf.end(), payload.buf.begin(), payload.buf.end());
+  BinWriter hdr_buf;
+  hdr_buf.buf.insert(hdr_buf.buf.end(), kIrCacheMagic.begin(), kIrCacheMagic.end());
+  hdr_buf.U32(kIrCacheSchemaVersion);
+  hdr_buf.U64(payload.buf.size());
+  hdr_buf.buf.insert(hdr_buf.buf.end(), digest.begin(), digest.end());
+  hdr_buf.Str(src_fp);
 
   if (path.has_parent_path()) {
     std::error_code ec;
@@ -577,8 +708,12 @@ Result<IrCacheMetadata> SaveSimDesignCache(const ir::SimDesign& design,
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("failed to open IR cache '{}'", path.string())));
   }
-  ofs.write(reinterpret_cast<const char*>(file_buf.buf.data()),
-            static_cast<std::streamsize>(file_buf.buf.size()));
+  ofs.write(reinterpret_cast<const char*>(hdr_buf.buf.data()),
+            static_cast<std::streamsize>(hdr_buf.buf.size()));
+  if (!payload.buf.empty()) {
+    ofs.write(reinterpret_cast<const char*>(payload.buf.data()),
+              static_cast<std::streamsize>(payload.buf.size()));
+  }
   if (!ofs.good()) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("failed writing IR cache '{}'", path.string())));
@@ -636,11 +771,7 @@ Result<ir::SimDesign> LoadSimDesignCache(const std::filesystem::path& path,
   }
   const std::span<const uint8_t> payload_span(raw.data() + hdr.pos,
                                               static_cast<size_t>(payload_len));
-  BinWriter hash_input;
-  hash_input.U32(schema);
-  hash_input.Str(src_fp);
-  hash_input.buf.insert(hash_input.buf.end(), payload_span.begin(), payload_span.end());
-  if (Sha256Raw(hash_input.buf) != stored_digest) {
+  if (ComputeCacheDigest(schema, src_fp, payload_span) != stored_digest) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache SHA-256 integrity check failed"));
   }
   BinReader payload_reader{.data = payload_span, .pos = 0u, .ok = true};

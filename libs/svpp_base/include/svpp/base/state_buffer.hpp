@@ -51,7 +51,7 @@ namespace svpp {
 
 /// @brief Contiguous slice descriptor for one packed signal inside `StateBuffer`.
 struct SignalLayout {
-  uint32_t word_offset = 0;  ///< Starting 32-bit word offset in planar signal arrays.
+  uint64_t word_offset = 0;  ///< Starting 32-bit word offset in planar signal arrays.
   uint32_t word_count = 1;   ///< Number of 32-bit words storing `width` bits.
   uint32_t width = 1;        ///< Bit width of the packed signal (>= 1).
   bool is_signed = false;    ///< True when the signal has signed semantics.
@@ -64,7 +64,7 @@ struct SignalLayout {
 
 /// @brief Contiguous slice descriptor for one unpacked array inside `StateBuffer`.
 struct ArrayLayout {
-  uint32_t word_offset = 0;      ///< Starting 32-bit word offset in planar array buffers.
+  uint64_t word_offset = 0;      ///< Starting 32-bit word offset in planar array buffers.
   uint32_t elem_word_count = 1;  ///< Number of 32-bit words per array element.
   uint32_t elem_width = 1;       ///< Bit width of each unpacked array element.
   uint32_t elem_count = 0;       ///< Total flattened element count of the array.
@@ -136,8 +136,8 @@ class StateBuffer;
 struct DesignLayoutCertificate {
   uint32_t signal_count = 0;        ///< Certified number of packed signals.
   uint32_t array_count = 0;         ///< Certified number of unpacked arrays.
-  uint32_t total_signal_words = 0;  ///< Certified length of each planar signal word vector.
-  uint32_t total_array_words = 0;   ///< Certified length of each planar array word vector.
+  uint64_t total_signal_words = 0;  ///< Certified length of each planar signal word vector.
+  uint64_t total_array_words = 0;   ///< Certified length of each planar array word vector.
   bool valid = false;               ///< True when certificate verification succeeded.
 
   /// @brief Checks whether this certificate still matches the live dimensions of @p buf.
@@ -149,6 +149,9 @@ struct DesignLayoutCertificate {
 /// @brief Flat planar SoA simulation state with orthogonal `force`/`release` planes.
 class StateBuffer {
  public:
+  /// @brief Architectural ceiling on 32-bit words per planar vector (16 GiWords = 64 GiB/plane).
+  static constexpr uint64_t kMaxPlanarWords = uint64_t{1} << 34;
+
   /// @brief Constructs an empty `StateBuffer` with zero signals and arrays.
   StateBuffer() = default;
 
@@ -167,7 +170,7 @@ class StateBuffer {
   /// @param is_signed True for signed packed vectors.
   /// @param four_state True for 4-state (`logic`/`reg`), false for 2-state (`bit`/`int`).
   /// @param init Initial value resized to @p width (and folded to 2-state if `!four_state`).
-  /// @return Newly allocated `SignalId`, or `SignalId::Invalid()` on 32-bit overflow.
+  /// @return Newly allocated `SignalId`, or `SignalId::Invalid()` on planar capacity overflow.
   [[nodiscard]] SignalId AddSignal(uint32_t width, bool is_signed, bool four_state,
                                    const Logic4& init);
 
@@ -177,7 +180,7 @@ class StateBuffer {
   /// @param is_signed True for signed element vectors.
   /// @param four_state True for 4-state elements, false for 2-state elements.
   /// @param elem_init Initial value replicated into every element slot.
-  /// @return Newly allocated `ArrayId`, or `ArrayId::Invalid()` on 32-bit overflow.
+  /// @return Newly allocated `ArrayId`, or `ArrayId::Invalid()` on planar capacity overflow.
   [[nodiscard]] ArrayId AddArray(uint32_t elem_width, uint32_t elem_count, bool is_signed,
                                  bool four_state, const Logic4& elem_init);
 
@@ -337,7 +340,7 @@ class StateBuffer {
   /// @return Pair of effective `(val, xz)` 32-bit words.
   [[nodiscard]] std::pair<uint32_t, uint32_t> ReadEffectiveWordUnchecked(
       SignalId id) const noexcept {
-    const uint32_t idx = signals_[id.Index()].word_offset;
+    const size_t idx = static_cast<size_t>(signals_[id.Index()].word_offset);
     const uint32_t fm = force_mask_[idx];
     const uint32_t v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
     const uint32_t x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
@@ -349,7 +352,7 @@ class StateBuffer {
   /// @param id Certified single-word 2-state signal identifier.
   /// @return Driven 32-bit value word.
   [[nodiscard]] uint32_t ReadTwoStateUnforcedWordUnchecked(SignalId id) const noexcept {
-    return val_words_[signals_[id.Index()].word_offset];
+    return val_words_[static_cast<size_t>(signals_[id.Index()].word_offset)];
   }
 
   /// @brief Check-free single-word deposit returning true iff the effective `(val, xz)` word
@@ -363,7 +366,7 @@ class StateBuffer {
     const uint32_t mask = TopWordMask(lay.width);
     const uint32_t masked_v = val & mask;
     const uint32_t masked_x = lay.four_state ? (xz & mask) : 0u;
-    const uint32_t idx = lay.word_offset;
+    const size_t idx = static_cast<size_t>(lay.word_offset);
     const uint32_t fm = force_mask_[idx];
     const uint32_t prev_v = val_words_[idx];
     const uint32_t prev_x = xz_words_[idx];
@@ -386,7 +389,7 @@ class StateBuffer {
   [[nodiscard]] bool DepositTwoStateUnforcedWordUnchecked(SignalId id, uint32_t val) noexcept {
     const SignalLayout& lay = signals_[id.Index()];
     const uint32_t masked_v = val & TopWordMask(lay.width);
-    const uint32_t idx = lay.word_offset;
+    const size_t idx = static_cast<size_t>(lay.word_offset);
     const uint32_t prev_v = val_words_[idx];
     const uint32_t prev_x = xz_words_[idx];
     val_words_[idx] = masked_v;
@@ -472,7 +475,7 @@ class StateBuffer {
   std::vector<uint32_t> force_mask_;
   std::vector<uint32_t> force_val_;
   std::vector<uint32_t> force_xz_;
-  uint32_t active_force_words_ = 0;
+  uint64_t active_force_words_ = 0;
 
   std::vector<ArrayLayout> arrays_;
   std::vector<uint32_t> array_val_words_;

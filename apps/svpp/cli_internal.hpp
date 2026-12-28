@@ -142,6 +142,11 @@ svpp::Status BootstrapCliSimSession(svpp::ir::SimDesign& design, const ParsedInp
                                     const svpp::sim::RunOptions& run_opts,
                                     const CliSimBootstrapOptions& bopts, CliSimSession& out);
 
+/// Compiles `in.files` and emits concise `[sv++ compile] stage=...` progress lines to `stderr`
+/// during `-c` compile-only runs (or when `SVPP_COMPILE_PROGRESS=1`) in human non-quiet mode.
+svpp::frontend::CompileResult CompileFilesWithProgress(const ParsedInputs& in,
+                                                       bool structured_output);
+
 svpp::Result<svpp::sim::RunResult> RunWithOptionalVpi(svpp::ir::SimDesign& design,
                                                       svpp::sim::Kernel& kernel,
                                                       const ParsedInputs& in, int argc, char** argv,

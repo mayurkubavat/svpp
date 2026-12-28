@@ -411,4 +411,65 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
   return st;
 }
 
+Status WriteGateSpec(BinWriter& w, const std::optional<ir::GateEvalSpec>& spec) {
+  w.Bool(spec.has_value());
+  if (!spec.has_value()) {
+    return OkStatus();
+  }
+  const ir::GateEvalSpec& gs = *spec;
+  w.U8(static_cast<uint8_t>(gs.kind));
+  w.U32(gs.width);
+  SVPP_RETURN_IF_ERROR(WriteExpr(w, gs.data_expr.get()));
+  SVPP_RETURN_IF_ERROR(WriteExpr(w, gs.ctrl_expr.get()));
+  w.U32(static_cast<uint32_t>(gs.extra_inputs.size()));
+  for (const auto& ex : gs.extra_inputs) {
+    SVPP_RETURN_IF_ERROR(WriteExpr(w, ex.get()));
+  }
+  w.Bool(gs.net_target.has_value());
+  if (const auto& nt = gs.net_target; nt.has_value()) {
+    w.U32(nt->net.raw);
+    w.U32(nt->driver.raw);
+    w.U32(nt->slice_lsb);
+    w.U32(nt->width);
+  }
+  w.Bool(gs.direct_target.has_value());
+  if (const auto& dt = gs.direct_target; dt.has_value()) {
+    SVPP_RETURN_IF_ERROR(WriteLvalue(w, *dt));
+  }
+  return OkStatus();
+}
+
+Result<std::optional<ir::GateEvalSpec>> ReadGateSpec(BinReader& r) {
+  if (!r.Bool()) {
+    return std::optional<ir::GateEvalSpec>{std::nullopt};
+  }
+  ir::GateEvalSpec gs;
+  gs.kind = static_cast<ir::SimGateKind>(r.U8());
+  gs.width = r.U32();
+  SVPP_ASSIGN_OR_RETURN(gs.data_expr, ReadExpr(r));
+  SVPP_ASSIGN_OR_RETURN(gs.ctrl_expr, ReadExpr(r));
+  const uint32_t nex_in = r.U32();
+  if (!r.ok || nex_in > kMaxCacheElements) {
+    r.ok = false;
+    return std::unexpected(Error::Make(ErrorCode::kIo, "invalid GateEvalSpec input count"));
+  }
+  gs.extra_inputs.reserve(nex_in);
+  for (uint32_t j = 0; j < nex_in; ++j) {
+    SVPP_ASSIGN_OR_RETURN(auto ex, ReadExpr(r));
+    gs.extra_inputs.push_back(std::move(ex));
+  }
+  if (r.Bool()) {
+    ir::NetDriverTarget nt;
+    nt.net = NetId(r.U32());
+    nt.driver = DriverId(r.U32());
+    nt.slice_lsb = r.U32();
+    nt.width = r.U32();
+    gs.net_target = nt;
+  }
+  if (r.Bool()) {
+    SVPP_ASSIGN_OR_RETURN(gs.direct_target, ReadLvalue(r));
+  }
+  return std::optional<ir::GateEvalSpec>{std::move(gs)};
+}
+
 }  // namespace svpp::sim::ir_cache_detail

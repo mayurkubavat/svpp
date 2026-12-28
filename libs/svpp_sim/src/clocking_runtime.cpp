@@ -391,11 +391,17 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
         cb_opt.has_value()) {
       const uint32_t cb_idx = *cb_opt;
       const ir::SimClockingBlock& cb = design.clockings[cb_idx];
+      const auto sig_hk = [&](SignalId sid) noexcept {
+        return (sid.IsValid() && sid.Index() < design.signals.size())
+                   ? design.signals[sid.Index()].hvl_kind
+                   : ir::HvlKind::kNone;
+      };
       if (sva_read_overlay_ != nullptr) {
         if (const auto sit = cb.signals.find(rd.field_name); sit != cb.signals.end()) {
           return EvalVal{
               .is_string = false,
               .logic = ReadEffectiveSignal(state, sit->second).value_or(Logic4::AllX(1)),
+              .runtime_hvl_kind = sig_hk(sit->second),
           };
         }
       }
@@ -410,6 +416,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
           return EvalVal{
               .is_string = false,
               .logic = ReadEffectiveSignal(state, sit->second).value_or(Logic4::AllX(1)),
+              .runtime_hvl_kind = sig_hk(sit->second),
           };
         }
       }
@@ -418,7 +425,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
           clocking_has_sampled[cb_idx]) {
         const auto& smap = clocking_sampled_values[cb_idx];
         if (const auto vit = smap.find(rd.field_name); vit != smap.end()) {
-          return EvalVal{.is_string = false, .logic = vit->second};
+          const auto sit = cb.signals.find(rd.field_name);
+          return EvalVal{
+              .is_string = false,
+              .logic = vit->second,
+              .runtime_hvl_kind =
+                  (sit != cb.signals.end()) ? sig_hk(sit->second) : ir::HvlKind::kNone,
+          };
         }
       }
       // Fallback before the very first clocking event: read Preponed / initial state.
@@ -430,6 +443,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
         return EvalVal{
             .is_string = false,
             .logic = ReadEffectiveSignal(src_buf, sit->second).value_or(Logic4::AllX(1)),
+            .runtime_hvl_kind = sig_hk(sit->second),
         };
       }
     }

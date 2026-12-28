@@ -325,7 +325,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
         }
       }
     }
-    return EvalVal{.is_string = true, .logic = std::move(packed), .str = std::move(joined)};
+    return EvalVal{.is_string = true,
+                   .logic = std::move(packed),
+                   .str = std::move(joined),
+                   .runtime_hvl_kind = ir::HvlKind::kString};
   }
 
   // Collect packed bit chunks MSB-first.
@@ -346,7 +349,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
       continue;
     }
     const EvalVal ev = EvalExpr(design, state, *it.expr, locals, now, rec_depth + 1);
-    if (it.hvl_kind == ir::HvlKind::kQueue) {
+    const ir::HvlKind item_hk = (it.hvl_kind != ir::HvlKind::kNone)
+                                    ? it.hvl_kind
+                                    : ResolveReceiverHvlKind(design, ev, *it.expr);
+    if (item_hk == ir::HvlKind::kQueue) {
       const auto h = static_cast<uint32_t>(ev.logic.ToU64().value_or(0));
       if (const auto* q = hvl_heap.GetQueue(h); q != nullptr) {
         const uint32_t ew = (it.elem_width > 0u) ? it.elem_width : q->elem_width;
@@ -356,7 +362,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
           chunks.push_back(std::move(elem_bits));
         }
       }
-    } else if (it.hvl_kind == ir::HvlKind::kDynArray) {
+    } else if (item_hk == ir::HvlKind::kDynArray) {
       const auto h = static_cast<uint32_t>(ev.logic.ToU64().value_or(0));
       if (const auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
         const uint32_t ew = (it.elem_width > 0u) ? it.elem_width : da->elem_width;
@@ -366,7 +372,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
           chunks.push_back(std::move(elem_bits));
         }
       }
-    } else if (it.hvl_kind == ir::HvlKind::kString) {
+    } else if (item_hk == ir::HvlKind::kString) {
       for (const char raw_ch : ev.str) {
         chunks.push_back(Logic4::FromU64(8u, static_cast<unsigned char>(raw_ch), false));
         total_w += 8u;
@@ -378,7 +384,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
   }
 
   if (total_w == 0u) {
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(1, false)};
+    return EvalVal{.is_string = false,
+                   .logic = Logic4::Zero(1, false),
+                   .runtime_hvl_kind = ir::HvlKind::kNone};
   }
   Logic4 raw(total_w, false);
   uint32_t cursor = total_w;
@@ -391,15 +399,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
   if (se.is_left) {
     raw = ReorderStreamBits(raw, slice_size);
   }
-  return EvalVal{.is_string = false, .logic = std::move(raw)};
+  return EvalVal{
+      .is_string = false, .logic = std::move(raw), .runtime_hvl_kind = ir::HvlKind::kNone};
 }
 
 Logic4 Kernel::Impl::EvalStreamSourceBits(const ir::SimDesign& design, const StateBuffer& state,
                                           const ir::IrExpr& rhs_expr,
                                           const std::vector<Logic4>& locals, uint64_t now,
                                           uint32_t rec_depth) {
-  const ir::HvlKind rk = InferReceiverHvlKind(design, rhs_expr);
   const EvalVal ev = EvalExpr(design, state, rhs_expr, locals, now, rec_depth);
+  const ir::HvlKind rk = ResolveReceiverHvlKind(design, ev, rhs_expr);
   if (rk == ir::HvlKind::kQueue || rk == ir::HvlKind::kDynArray) {
     const auto h = static_cast<uint32_t>(ev.logic.ToU64().value_or(0));
     std::vector<Logic4> chunks;
@@ -613,9 +622,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
         }
         continue;
       }
-      const auto kind = InferReceiverHvlKind(design, *e);
+      const EvalVal ev = EvalExpr(design, state, *e, locals, now, rec_depth + 1, clit.elem_width);
+      const auto kind = ResolveReceiverHvlKind(design, ev, *e);
       if (kind == ir::HvlKind::kQueue || kind == ir::HvlKind::kDynArray) {
-        const EvalVal ev = EvalExpr(design, state, *e, locals, now, rec_depth + 1);
         const auto handle = static_cast<uint32_t>(ev.logic.ToU64().value_or(0));
         if (kind == ir::HvlKind::kQueue) {
           if (const auto* q = hvl_heap.GetQueue(handle)) {
@@ -626,6 +635,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
         }
         continue;
       }
+      if (clit.elem_is_string || ev.is_string) {
+        vals.push_back(HvlValue::FromString(ev.str));
+      } else {
+        append_logic(ev.logic);
+      }
+      continue;
     }
     const EvalVal ev = EvalExpr(design, state, *e, locals, now, rec_depth + 1, clit.elem_width);
     if (clit.elem_is_string || ev.is_string) {
@@ -669,7 +684,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
       }
     }
   }
-  return EvalVal{.is_string = false, .logic = Logic4::FromU64(64u, h, false)};
+  return EvalVal{
+      .is_string = false, .logic = Logic4::FromU64(64u, h, false), .runtime_hvl_kind = clit.kind};
 }
 
 }  // namespace svpp::sim

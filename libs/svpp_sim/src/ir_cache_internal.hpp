@@ -150,5 +150,7 @@ Status WriteExpr(BinWriter& w, const ir::IrExpr* expr);
 Result<ir::IrExprPtr> ReadExpr(BinReader& r);
 Status WriteStmt(BinWriter& w, const ir::IrStmt* stmt);
 Result<ir::IrStmtPtr> ReadStmt(BinReader& r);
+Status WriteGateSpec(BinWriter& w, const std::optional<ir::GateEvalSpec>& spec);
+Result<std::optional<ir::GateEvalSpec>> ReadGateSpec(BinReader& r);
 
 }  // namespace svpp::sim::ir_cache_detail

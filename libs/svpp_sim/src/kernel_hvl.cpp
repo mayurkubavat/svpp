@@ -119,8 +119,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
                                                const StateBuffer& state, const ir::HvlNewIrExpr& ne,
                                                const std::vector<Logic4>& locals, uint64_t now,
                                                uint32_t rec_depth) {
+  const auto mk_handle = [&](uint64_t h) {
+    return EvalVal{.logic = Logic4::FromU64(64, h, false), .runtime_hvl_kind = ne.kind};
+  };
   if (ShouldHaltExecution()) {
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+    return mk_handle(0u);
   }
   if (ne.kind == ir::HvlKind::kSemaphore) {
     int64_t keys = 0;
@@ -132,7 +135,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     if (h == 0u) {
       ReportHeapLimitIfExceeded();
     }
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, h, false)};
+    return mk_handle(h);
   }
   if (ne.kind == ir::HvlKind::kMailbox) {
     uint32_t bound = 0;
@@ -144,7 +147,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     if (h == 0u) {
       ReportHeapLimitIfExceeded();
     }
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, h, false)};
+    return mk_handle(h);
   }
   if (ne.kind == ir::HvlKind::kDynArray) {
     uint32_t sz = 0;
@@ -154,7 +157,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     }
     const uint64_t elem_bytes = static_cast<uint64_t>(sz) * sizeof(HvlValue);
     if (!CheckHeapBudget(elem_bytes)) {
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+      return mk_handle(0u);
     }
     // IEEE 1800-2023 §7.5.1: Dynamic array copy-constructor `new [N] (src_arr)`.
     std::vector<HvlValue> init_elems;
@@ -191,7 +194,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     if (h == 0u) {
       hvl_heap.ReleaseBytes(elem_bytes);
       ReportHeapLimitIfExceeded();
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+      return mk_handle(0u);
     }
     if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
       da->elems.resize(sz, HvlValue::FromLogic(Logic4::Zero(elem_w, elem_sg)));
@@ -200,7 +203,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
         da->elems[ci] = std::move(init_elems[ci]);
       }
     }
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, h, false)};
+    return mk_handle(h);
   }
   if (ne.is_shallow_copy && ne.kind == ir::HvlKind::kClassObject) {
     return EvalShallowCopyObject(design, state, ne, locals, now, rec_depth);
@@ -211,13 +214,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     const ObjectId oid = hvl_heap.AllocObject(ne.class_id, cdef.fields.size());
     if (!oid.IsValid()) {
       ReportHeapLimitIfExceeded();
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+      return mk_handle(0u);
     }
     RecordClassAlloc(ne.class_id);
     RegisterGcHvlProc(current_proc_);
     SeedNewObjectRng(oid);
     if (!InitObjectFields(design, state, oid, cdef, locals, now, rec_depth)) {
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+      return mk_handle(0u);
     }
     // Evaluate constructor arguments in caller scope before switching `current_this_`.
     if (cdef.constructor_id.has_value()) {
@@ -237,7 +240,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
       (void)EvalPureOrMutatingFunc(design, state, ctor, locals, now, rec_depth + 1);
       current_this_ = saved;
     }
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, oid.raw, false)};
+    return mk_handle(oid.raw);
   }
   if (ne.kind == ir::HvlKind::kCovergroup && ne.covergroup_id.has_value() &&
       *ne.covergroup_id < design.covergroups.size()) {
@@ -247,27 +250,27 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
           "covergroup instantiation requires a CoverageCollector (disabled in --sim-only mode "
           "or built with SVPP_ENABLE_FC4SC=OFF)",
           SourceLoc::Unknown());
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+      return mk_handle(0u);
     }
     const ir::SimCovergroup& scg = design.covergroups[*ne.covergroup_id];
     const std::string iname = ne.inst_name.empty() ? scg.name : ne.inst_name;
     auto inst_res = owner_kernel_->coverage_->Instantiate(scg.name, iname);
     if (!inst_res.has_value()) {
       runtime_error = std::move(inst_res).error();
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+      return mk_handle(0u);
     }
     const uint32_t cg_h =
         hvl_heap.AllocCovergroup(*ne.covergroup_id, *inst_res, current_this_, iname);
     if (cg_h == 0u) {
       ReportHeapLimitIfExceeded();
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+      return mk_handle(0u);
     }
     if (!scg.event_sensitivity.empty()) {
       RegisterEventCovTrigger(design, cg_h, *ne.covergroup_id);
     }
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, cg_h, false)};
+    return mk_handle(cg_h);
   }
-  return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false)};
+  return mk_handle(0u);
 }
 
 // =============================================================================

@@ -1167,6 +1167,11 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                      const ir::HvlNewIrExpr& ne, const std::vector<Logic4>& locals, uint64_t now,
                      uint32_t rec_depth);
   ir::HvlKind InferReceiverHvlKind(const ir::SimDesign& design, const ir::IrExpr& recv) const;
+  [[nodiscard]] ir::HvlKind ResolveReceiverHvlKind(const ir::SimDesign& design, const EvalVal& ev,
+                                                   const ir::IrExpr& expr) const {
+    return ev.runtime_hvl_kind.has_value() ? *ev.runtime_hvl_kind
+                                           : InferReceiverHvlKind(design, expr);
+  }
   ClassId InferReceiverClassId(const ir::SimDesign& design, const ir::IrExpr& recv,
                                uint32_t depth = 0u) const;
   EvalVal EvalHvlStmtReceiver(const ir::SimDesign& design, const StateBuffer& state,

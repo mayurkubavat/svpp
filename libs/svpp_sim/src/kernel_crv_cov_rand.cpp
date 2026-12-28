@@ -55,7 +55,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
                                           ? ir::HvlKind::kDynArray
                                           : (cap_name.starts_with("__cap_arr_a_")
                                                  ? ir::HvlKind::kAssocArray
-                                                 : InferReceiverHvlKind(design, *cap_expr)));
+                                                 : ResolveReceiverHvlKind(design, cv, *cap_expr)));
       std::vector<Logic4> elems;
       auto copy_queue = [&]() {
         if (const auto* q = hvl_heap.GetQueue(dh); q != nullptr) {

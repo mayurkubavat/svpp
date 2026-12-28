@@ -32,32 +32,35 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
                                                     const ir::SysFuncIrExpr& node,
                                                     const std::vector<Logic4>& locals, uint64_t now,
                                                     uint32_t rec_depth) {
+  const auto scalar = [](Logic4 v) {
+    return EvalVal{.logic = std::move(v), .runtime_hvl_kind = ir::HvlKind::kNone};
+  };
   switch (node.kind) {
     case ir::SysFuncKind::kTime: {
       const uint64_t t = ScaleTimeToScopeInt(design, now);
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, t, false)};
+      return scalar(Logic4::FromU64(64, t, false));
     }
     case ir::SysFuncKind::kStime: {
       const uint64_t t = ScaleTimeToScopeInt(design, now);
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, t & 0xFFFF'FFFFu, false)};
+      return scalar(Logic4::FromU64(32, t & 0xFFFF'FFFFu, false));
     }
     case ir::SysFuncKind::kSigned: {
       if (node.args.empty()) {
-        return EvalVal{};
+        return EvalVal{.runtime_hvl_kind = ir::HvlKind::kNone};
       }
       const EvalVal a = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
-      return EvalVal{.is_string = false, .logic = a.logic.Resize(a.logic.Width(), true)};
+      return scalar(a.logic.Resize(a.logic.Width(), true));
     }
     case ir::SysFuncKind::kUnsigned: {
       if (node.args.empty()) {
-        return EvalVal{};
+        return EvalVal{.runtime_hvl_kind = ir::HvlKind::kNone};
       }
       const EvalVal a = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
-      return EvalVal{.is_string = false, .logic = a.logic.Resize(a.logic.Width(), false)};
+      return scalar(a.logic.Resize(a.logic.Width(), false));
     }
     case ir::SysFuncKind::kClog2: {
       if (node.args.empty()) {
-        return EvalVal{};
+        return EvalVal{.runtime_hvl_kind = ir::HvlKind::kNone};
       }
       const EvalVal a = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
       // IEEE 1800-2023 §20.8.1: X/Z bits are treated as 0 (2-state unsigned conversion).
@@ -92,34 +95,32 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
           }
         }
       }
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, bits, true)};
+      return scalar(Logic4::FromU64(32, bits, true));
     }
     case ir::SysFuncKind::kBits: {
       if (node.args.empty()) {
-        return EvalVal{};
+        return EvalVal{.runtime_hvl_kind = ir::HvlKind::kNone};
       }
       const EvalVal a = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
-      const ir::HvlKind hk = InferReceiverHvlKind(design, *node.args[0]);
+      const ir::HvlKind hk = ResolveReceiverHvlKind(design, a, *node.args[0]);
       if (hk == ir::HvlKind::kQueue) {
         const auto h = static_cast<uint32_t>(a.logic.ToU64().value_or(0));
         if (const auto* q = hvl_heap.GetQueue(h); q != nullptr) {
-          return EvalVal{.is_string = false,
-                         .logic = Logic4::FromU64(32, q->elems.size() * q->elem_width, true)};
+          return scalar(Logic4::FromU64(32, q->elems.size() * q->elem_width, true));
         }
       } else if (hk == ir::HvlKind::kDynArray) {
         const auto h = static_cast<uint32_t>(a.logic.ToU64().value_or(0));
         if (const auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-          return EvalVal{.is_string = false,
-                         .logic = Logic4::FromU64(32, da->elems.size() * da->elem_width, true)};
+          return scalar(Logic4::FromU64(32, da->elems.size() * da->elem_width, true));
         }
       }
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, a.logic.Width(), true)};
+      return scalar(Logic4::FromU64(32, a.logic.Width(), true));
     }
     case ir::SysFuncKind::kOneHot:
     case ir::SysFuncKind::kOneHot0:
     case ir::SysFuncKind::kCountOnes: {
       if (node.args.empty()) {
-        return EvalVal{};
+        return EvalVal{.runtime_hvl_kind = ir::HvlKind::kNone};
       }
       const EvalVal a = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
       uint32_t ones = 0;
@@ -129,14 +130,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
         }
       }
       if (node.kind == ir::SysFuncKind::kCountOnes) {
-        return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, ones, true)};
+        return scalar(Logic4::FromU64(32, ones, true));
       }
       const bool ok = (node.kind == ir::SysFuncKind::kOneHot) ? (ones == 1u) : (ones <= 1u);
-      return EvalVal{.is_string = false, .logic = Bool1(ok)};
+      return scalar(Bool1(ok));
     }
     case ir::SysFuncKind::kCountBits: {
       if (node.args.size() < 2u) {
-        return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+        return scalar(Logic4::Zero(32, true));
       }
       const EvalVal val = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
       std::array<bool, 4> match{false, false, false, false};
@@ -150,26 +151,29 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
           ++cnt;
         }
       }
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, cnt, true)};
+      return scalar(Logic4::FromU64(32, cnt, true));
     }
     case ir::SysFuncKind::kIsUnknown: {
       if (node.args.empty()) {
-        return EvalVal{.is_string = false, .logic = Bool1(false)};
+        return scalar(Bool1(false));
       }
       const EvalVal a = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
-      return EvalVal{.is_string = false, .logic = Bool1(!a.logic.IsKnown())};
+      return scalar(Bool1(!a.logic.IsKnown()));
     }
     case ir::SysFuncKind::kSformatf: {
       std::string formatted = FormatDisplayArgs(design, state, node.args, locals, now);
-      return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = std::move(formatted)};
+      return EvalVal{.is_string = true,
+                     .logic = Logic4::Zero(1),
+                     .str = std::move(formatted),
+                     .runtime_hvl_kind = ir::HvlKind::kString};
     }
     case ir::SysFuncKind::kCast: {
       if (node.args.size() < 2u || node.arg_lvals.empty() || mut_state_for_calls_ == nullptr) {
-        return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+        return scalar(Logic4::Zero(32, true));
       }
       const std::optional<ir::IrLvalue>& dst_opt = node.arg_lvals[0];
       if (!dst_opt.has_value()) {
-        return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+        return scalar(Logic4::Zero(32, true));
       }
       const EvalVal src_v = EvalExpr(design, state, *node.args[1], locals, now, rec_depth + 1);
       std::vector<Logic4> fallback_locs = locals;
@@ -179,12 +183,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
           design, *mut_state_for_calls_, *dst_opt, src_v.logic,
           src_v.is_string ? std::optional<std::string_view>(src_v.str) : std::nullopt, target_locs,
           now, current_proc_);
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, ok ? 1u : 0u, true)};
+      return scalar(Logic4::FromU64(32, ok ? 1u : 0u, true));
     }
     case ir::SysFuncKind::kProcessSelf: {
       const uint64_t ph =
           current_proc_.IsValid() ? (static_cast<uint64_t>(current_proc_.raw) + 1u) : 0u;
-      return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, ph, false)};
+      return EvalVal{.is_string = false,
+                     .logic = Logic4::FromU64(64, ph, false),
+                     .runtime_hvl_kind = ir::HvlKind::kProcess};
     }
     case ir::SysFuncKind::kFopen:
     case ir::SysFuncKind::kFseek:

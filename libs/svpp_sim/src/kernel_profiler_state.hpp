@@ -42,6 +42,7 @@ struct ProfilerRuntimeState {
   bool phase_profile_enabled_ = false;
   double phase_heartbeat_sec_ = 0.0;
   std::chrono::steady_clock::time_point phase_last_heartbeat_{};
+  std::optional<size_t> cached_static_edge_waiter_entries_;
   PhaseProfileStats phase_stats_{};
   std::optional<std::filesystem::path> profile_json_path;
   std::vector<ProcProfileCounter> proc_profile;

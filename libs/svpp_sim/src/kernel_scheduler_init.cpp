@@ -46,7 +46,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
 
   // 1. Populate `StateBuffer` with all signals & unpacked arrays, and pre-allocate HVL handles.
   const uint64_t max_state_words = std::min<uint64_t>(
-      std::numeric_limits<uint32_t>::max(), std::numeric_limits<size_t>::max() / sizeof(uint32_t));
+      StateBuffer::kMaxPlanarWords, std::numeric_limits<size_t>::max() / sizeof(uint32_t));
   uint64_t total_sig_words = 0u;
   for (const ir::SimSignal& s : design_.signals) {
     const uint64_t wc = WordCount(s.width == 0u ? 1u : s.width);
@@ -57,7 +57,8 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   state_.ReserveSignals(design_.signals.size(), static_cast<size_t>(total_sig_words));
 
   impl_->string_signals.resize(design_.signals.size());
-  for (const ir::SimSignal& s : design_.signals) {
+  for (size_t i = 0; i < design_.signals.size(); ++i) {
+    const ir::SimSignal& s = design_.signals[i];
     Logic4 init = s.init_val;
     std::vector<uint32_t> elem_offs;
     if (!s.struct_fields.empty()) {
@@ -96,7 +97,14 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
               s.hvl_key_class_id.IsValid(), elem_offs, s.hvl_elem_is_string, s.elem_queue_capacity),
           false);
     }
-    (void)state_.AddSignal(s.width, s.is_signed, s.four_state, init);
+    const SignalId sid = state_.AddSignal(s.width, s.is_signed, s.four_state, init);
+    if (!sid.IsValid() || sid.Index() != i) {
+      impl_->runtime_error =
+          Error::Make(ErrorCode::kResourceLimit,
+                      fmt::format("StateBuffer failed allocating signal '{}' (width {})",
+                                  s.full_path, s.width));
+      return;
+    }
   }
   uint64_t total_arr_words = 0u;
   for (const ir::SimArray& a : design_.arrays) {
@@ -113,12 +121,32 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     }
   }
   state_.ReserveArrays(design_.arrays.size(), static_cast<size_t>(total_arr_words));
-  for (const ir::SimArray& a : design_.arrays) {
-    (void)state_.AddArray(a.elem_width, a.total_elems, a.elem_signed, a.elem_four_state,
-                          a.elem_init);
+  for (size_t i = 0; i < design_.arrays.size(); ++i) {
+    const ir::SimArray& a = design_.arrays[i];
+    const ArrayId aid =
+        state_.AddArray(a.elem_width, a.total_elems, a.elem_signed, a.elem_four_state, a.elem_init);
+    if (!aid.IsValid() || aid.Index() != i) {
+      impl_->runtime_error =
+          Error::Make(ErrorCode::kResourceLimit,
+                      fmt::format("StateBuffer failed allocating unpacked array '{}' ({} x {}-bit)",
+                                  a.full_path, a.total_elems, a.elem_width));
+      return;
+    }
+  }
+  if (state_.SignalCount() != design_.signals.size() ||
+      state_.ArrayCount() != design_.arrays.size()) {
+    impl_->runtime_error =
+        Error::Make(ErrorCode::kResourceLimit,
+                    fmt::format("StateBuffer layout count mismatch: signals {}/{}, arrays {}/{}",
+                                state_.SignalCount(), design_.signals.size(), state_.ArrayCount(),
+                                design_.arrays.size()));
+    return;
   }
   if (auto cert = state_.BuildLayoutCertificate(); cert.has_value()) {
     impl_->layout_cert = *cert;
+  } else {
+    impl_->runtime_error = cert.error();
+    return;
   }
 
   // 2. Initialize multi-driver net slots to AllZ.
@@ -271,6 +299,9 @@ void Kernel::SetConstraintSolver(ConstraintSolver* solver) noexcept {
 
 Status Kernel::Impl::EnsureInitialized() {
   if (initialized) {
+    if (runtime_error.has_value()) {
+      return std::unexpected(*runtime_error);
+    }
     return OkStatus();
   }
   initialized = true;
@@ -515,6 +546,9 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
 }
 
 Result<Logic4> Kernel::InvokeSubprogram(uint32_t subprogram_id, std::vector<Logic4> args) {
+  if (impl_->runtime_error.has_value()) {
+    return std::unexpected(*impl_->runtime_error);
+  }
   if (subprogram_id >= design_.subprograms.size()) {
     return std::unexpected(
         Error::Make(ErrorCode::kRuntime,

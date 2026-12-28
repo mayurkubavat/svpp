@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -13,6 +15,7 @@
 #include "sv/sema/type_resolver.hpp"
 #include "svpp/frontend/lower.hpp"
 #include "svpp/sim/crv_port.hpp"
+#include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
 
 namespace {
@@ -1746,6 +1749,376 @@ endmodule
     EXPECT_NE(FormatDiags(bad).find("cannot be driven by another process"), std::string::npos)
         << FormatDiags(bad);
   }
+}
+
+TEST(SvppIeeeEditionsTest, StateBufferOverflowAndKernelInitGuard) {
+  // 1. StateBuffer returns Invalid on planar limit overflow without shifting subsequent IDs.
+  svpp::StateBuffer sb;
+  const svpp::ArrayId a0 = sb.AddArray(32u, 4u, false, true, svpp::Logic4::Zero(32u));
+  ASSERT_TRUE(a0.IsValid());
+  EXPECT_EQ(a0.Index(), 0u);
+  const svpp::ArrayId bad = sb.AddArray(1024u, 0x40000000u, false, true, svpp::Logic4::Zero(32u));
+  EXPECT_FALSE(bad.IsValid());
+  EXPECT_EQ(sb.ArrayCount(), 1u);
+  const auto cert = sb.BuildLayoutCertificate();
+  ASSERT_TRUE(cert.has_value()) << cert.error().message;
+  EXPECT_TRUE(cert->Covers(sb));
+  EXPECT_EQ(cert->total_array_words, 4u);
+
+  // 2. Kernel must fail cleanly with ErrorCode::kResourceLimit (never silently shifting IDs).
+  svpp::ir::SimDesign design;
+  svpp::ir::SimScope top_sc;
+  top_sc.id = svpp::ScopeId(0u);
+  top_sc.name = "top";
+  top_sc.full_path = "top";
+  top_sc.module_name = "top";
+  design.scopes.push_back(top_sc);
+  design.arrays.push_back(svpp::ir::SimArray{
+      .id = svpp::ArrayId(0u),
+      .scope = svpp::ScopeId(0u),
+      .name = "huge",
+      .full_path = "top.huge",
+      .elem_width = 1024u,
+      .elem_signed = false,
+      .elem_four_state = true,
+      .dims = {svpp::ir::ArrayDimInfo{.left = 0, .right = 0x3FFFFFFF, .count = 0x40000000u}},
+      .total_elems = 0x40000000u,
+      .elem_init = svpp::Logic4::Zero(32u),
+  });
+  design.arrays.push_back(svpp::ir::SimArray{
+      .id = svpp::ArrayId(1u),
+      .scope = svpp::ScopeId(0u),
+      .name = "small_after",
+      .full_path = "top.small_after",
+      .elem_width = 8u,
+      .elem_signed = false,
+      .elem_four_state = true,
+      .dims = {svpp::ir::ArrayDimInfo{.left = 0, .right = 3, .count = 4u}},
+      .total_elems = 4u,
+      .elem_init = svpp::Logic4::Zero(8u),
+  });
+  Kernel k(design);
+  EXPECT_FALSE(k.LayoutCertificate().valid);
+  const auto res = k.Run();
+  ASSERT_FALSE(res.has_value());
+  EXPECT_EQ(res.error().code, svpp::ErrorCode::kResourceLimit);
+  // Repeated Run() also reports the init error cleanly.
+  const auto res2 = k.Run();
+  ASSERT_FALSE(res2.has_value());
+  EXPECT_EQ(res2.error().code, svpp::ErrorCode::kResourceLimit);
+}
+
+TEST(SvppIeeeEditionsTest, UnpackedArrayPortConnections1D2DInOut) {
+  constexpr std::string_view kSv = R"sv(
+module arr_worker(
+  input  logic [7:0] in_1d   [0:3],
+  output logic [7:0] out_1d  [0:3],
+  input  logic [7:0] mat_in  [0:1][0:3],
+  output logic [7:0] mat_out [0:1][0:3],
+  inout  wire  [7:0] bidi    [0:1]
+);
+  always_comb begin
+    for (int i = 0; i < 4; i++) begin
+      out_1d[i] = in_1d[i] + 8'h10;
+    end
+    for (int r = 0; r < 2; r++) begin
+      for (int c = 0; c < 4; c++) begin
+        mat_out[r][c] = mat_in[r][c] ^ 8'h55;
+      end
+    end
+  end
+  assign bidi[1] = bidi[0] + 8'h05;
+endmodule
+
+module top;
+  logic [7:0] src_1d  [0:3];
+  logic [7:0] dst_1d  [0:3];
+  logic [7:0] src_2d  [0:1][0:3];
+  logic [7:0] dst_2d  [0:1][0:3];
+  logic [7:0] drv0;
+  wire  [7:0] shared  [0:1];
+  assign shared[0] = drv0;
+
+  arr_worker u_dut(
+    .in_1d(src_1d),
+    .out_1d(dst_1d),
+    .mat_in(src_2d),
+    .mat_out(dst_2d),
+    .bidi(shared)
+  );
+
+  initial begin
+    src_1d[0] = 8'h01; src_1d[1] = 8'h02; src_1d[2] = 8'h03; src_1d[3] = 8'h04;
+    src_2d[0][0] = 8'hA0; src_2d[0][1] = 8'hA1; src_2d[0][2] = 8'hA2; src_2d[0][3] = 8'hA3;
+    src_2d[1][0] = 8'hB0; src_2d[1][1] = 8'hB1; src_2d[1][2] = 8'hB2; src_2d[1][3] = 8'hB3;
+    drv0 = 8'h20;
+    #1;
+    $display("T1:%02h,%02h,%02h,%02h|%02h,%02h",
+             dst_1d[0], dst_1d[1], dst_1d[2], dst_1d[3], dst_2d[0][2], dst_2d[1][3]);
+    src_1d[2] = 8'h40;
+    src_2d[1][3] = 8'hF0;
+    #3;
+    $display("T4:%02h|%02h|%02h", dst_1d[2], dst_2d[1][3], shared[1]);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = CompileSv(kSv, "unpacked_array_ports.sv");
+  ASSERT_TRUE(comp.Ok()) << FormatDiags(comp);
+  ASSERT_TRUE(comp.design.has_value());
+  Kernel k(*comp.design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "T1:11,12,13,14|f7,e6\nT4:50|a5|25\n");
+}
+
+TEST(SvppIeeeEditionsTest, IrCacheV6LosslessRoundTripGatesStructLocalparamsAndSha256) {
+  // 1. Streaming SHA-256 NIST test vectors (empty, single-block, multi-block).
+  EXPECT_EQ(svpp::sim::ComputeSha256Hex(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+  EXPECT_EQ(svpp::sim::ComputeSha256Hex("abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+  EXPECT_EQ(svpp::sim::ComputeSha256Hex("abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhi"
+                                        "jklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1");
+
+  // 2. Full compiled design with gate primitives, packed struct fields, localparams, shortreal fn.
+  constexpr std::string_view kSv = R"sv(
+module top;
+  localparam int LP_SEED = 42;
+  typedef struct packed {
+    logic [7:0] hi;
+    logic [7:0] lo;
+  } pair_t;
+
+  logic a, b;
+  wire y_and, y_or, y_buf;
+  and g_and(y_and, a, b);
+  or  g_or(y_or, a, b);
+  buf g_buf(y_buf, y_and);
+
+  pair_t pkt;
+
+  function automatic shortreal add_sr(input shortreal x, input shortreal y);
+    return x + y;
+  endfunction
+
+  initial begin
+    a = 1'b1; b = 1'b0;
+    pkt = '{hi: 8'hAB, lo: 8'hCD};
+    #1;
+    $display("G0:%b%b%b P:%02h_%02h LP:%0d SR:%0.1f",
+             y_and, y_or, y_buf, pkt.hi, pkt.lo, LP_SEED, add_sr(1.5, 2.0));
+    b = 1'b1;
+    #1;
+    $display("G1:%b%b%b", y_and, y_or, y_buf);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = CompileSv(kSv, "ircache_v6_roundtrip.sv");
+  ASSERT_TRUE(comp.Ok()) << FormatDiags(comp);
+  ASSERT_TRUE(comp.design.has_value());
+
+  // Enrich synthetic metadata fields also preserved by schema v6 (without disturbing live nets).
+  svpp::ir::SimDesign design = std::move(*comp.design);
+  ASSERT_FALSE(design.signals.empty());
+  design.signals[0].is_user_nettype = true;
+  design.nets.push_back(svpp::ir::SimNet{
+      .id = svpp::NetId(static_cast<uint32_t>(design.nets.size())),
+      .signal = design.signals[0].id,
+      .kind = svpp::NetKind::kWire,
+      .width = 1u,
+      .is_real = false,
+      .resolution_fn = 77u,
+      .drivers = {},
+  });
+  design.arrays.push_back(svpp::ir::SimArray{
+      .id = svpp::ArrayId(static_cast<uint32_t>(design.arrays.size())),
+      .scope = svpp::ScopeId(0u),
+      .name = "meta_arr",
+      .full_path = "top.meta_arr",
+      .elem_width = 64u,
+      .elem_signed = false,
+      .elem_four_state = false,
+      .hvl_elem_kind = svpp::ir::HvlKind::kProcess,
+      .dims = {svpp::ir::ArrayDimInfo{.left = 0, .right = 1, .count = 2u}},
+      .total_elems = 2u,
+      .elem_init = svpp::Logic4::Zero(64u, false),
+  });
+  if (!design.processes.empty() && !design.processes[0].locals.empty()) {
+    design.processes[0].locals[0].embedded_handle_offsets = {0u, 64u};
+  } else if (!design.processes.empty()) {
+    svpp::ir::LocalSlotMeta lm;
+    lm.name = "meta_slot";
+    lm.embedded_handle_offsets = {0u, 64u};
+    design.processes[0].locals.push_back(std::move(lm));
+  }
+
+  Kernel k_orig(design);
+  auto r_orig = k_orig.Run();
+  ASSERT_TRUE(r_orig.has_value()) << r_orig.error().message;
+  EXPECT_EQ(r_orig->stdout_text, "G0:010 P:ab_cd LP:42 SR:3.5\nG1:111\n");
+
+  const std::filesystem::path cache_path =
+      std::filesystem::temp_directory_path() / "svpp_ircache_v6_lossless_test.svir";
+  std::error_code ec;
+  std::filesystem::remove(cache_path, ec);
+
+  const std::string fp = svpp::sim::ComputeSha256Hex(kSv);
+  auto saved = svpp::sim::SaveSimDesignCache(design, cache_path, fp);
+  ASSERT_TRUE(saved.has_value()) << saved.error().message;
+  EXPECT_EQ(saved->schema_version, 6u);
+
+  svpp::sim::IrCacheMetadata loaded_meta;
+  auto loaded = svpp::sim::LoadSimDesignCache(cache_path, fp, &loaded_meta);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+  EXPECT_EQ(loaded_meta.schema_version, 6u);
+  EXPECT_EQ(loaded_meta.content_sha256, saved->content_sha256);
+
+  // Verify all previously dropped fields survived round-trip.
+  bool saw_gate = false;
+  for (const auto& p : loaded->processes) {
+    if (p.kind == svpp::ir::SimProcessKind::kGatePrimitive) {
+      EXPECT_TRUE(p.gate_spec.has_value());
+      saw_gate = true;
+    }
+  }
+  EXPECT_TRUE(saw_gate);
+
+  const auto pkt_id = loaded->FindSignal("top.pkt");
+  ASSERT_TRUE(pkt_id.has_value());
+  ASSERT_EQ(loaded->signals[pkt_id->Index()].struct_fields.size(), 2u);
+  EXPECT_EQ(loaded->signals[pkt_id->Index()].struct_fields[0].name, "hi");
+  EXPECT_EQ(loaded->signals[pkt_id->Index()].struct_fields[1].name, "lo");
+  EXPECT_TRUE(loaded->signals[0].is_user_nettype);
+
+  ASSERT_FALSE(loaded->scopes.empty());
+  bool saw_lp = false;
+  for (const auto& [name, val] : loaded->scopes[0].localparams) {
+    if (name == "LP_SEED") {
+      EXPECT_EQ(val.ToU64().value_or(0u), 42u);
+      saw_lp = true;
+    }
+  }
+  EXPECT_TRUE(saw_lp);
+
+  ASSERT_FALSE(loaded->arrays.empty());
+  EXPECT_EQ(loaded->arrays.back().hvl_elem_kind, svpp::ir::HvlKind::kProcess);
+  ASSERT_FALSE(loaded->nets.empty());
+  EXPECT_EQ(loaded->nets.back().resolution_fn, std::optional<uint32_t>(77u));
+  bool saw_shortreal_sub = false;
+  for (const auto& sub : loaded->subprograms) {
+    if (sub.full_path.find("add_sr") != std::string::npos) {
+      EXPECT_TRUE(sub.return_is_shortreal);
+      ASSERT_EQ(sub.args.size(), 2u);
+      EXPECT_TRUE(sub.args[0].is_shortreal);
+      saw_shortreal_sub = true;
+    }
+  }
+  EXPECT_TRUE(saw_shortreal_sub);
+  EXPECT_EQ(loaded->processes[0].locals[0].embedded_handle_offsets,
+            (std::vector<uint32_t>{0u, 64u}));
+
+  // Reloaded design simulates identically to original.
+  Kernel k_cached(*loaded);
+  auto r_cached = k_cached.Run();
+  ASSERT_TRUE(r_cached.has_value()) << r_cached.error().message;
+  EXPECT_EQ(r_cached->stdout_text, r_orig->stdout_text);
+  EXPECT_EQ(k_cached.State(), k_orig.State());
+
+  // Tamper check fails SHA-256 verification.
+  {
+    std::fstream fs(cache_path, std::ios::binary | std::ios::in | std::ios::out);
+    ASSERT_TRUE(fs.is_open());
+    fs.seekg(-1, std::ios::end);
+    char last = 0;
+    fs.read(&last, 1);
+    last ^= 0x01;
+    fs.seekp(-1, std::ios::end);
+    fs.write(&last, 1);
+  }
+  EXPECT_FALSE(svpp::sim::LoadSimDesignCache(cache_path, fp).has_value());
+  std::filesystem::remove(cache_path, ec);
+}
+
+TEST(SvppIeeeEditionsTest, UnpackedArrayPortValidationRankShapeAndInoutBounds) {
+  // 1. Rank mismatch (`[0:7]` -> `[0:1][0:3]`) must fail elaboration.
+  constexpr std::string_view kRankMismatch = R"sv(
+module sink2d(input logic [7:0] mat [0:1][0:3]);
+endmodule
+module top;
+  logic [7:0] flat [0:7];
+  sink2d u(.mat(flat));
+endmodule
+)sv";
+  EXPECT_FALSE(CompileSv(kRankMismatch, "arr_rank_mismatch.sv").Ok());
+
+  // 2. Same rank & total elements, different per-dimension shape (`[0:3][0:1]` -> `[0:1][0:3]`).
+  constexpr std::string_view kShapeMismatch = R"sv(
+module sink2d(input logic [7:0] mat [0:1][0:3]);
+endmodule
+module top;
+  logic [7:0] transposed [0:3][0:1];
+  sink2d u(.mat(transposed));
+endmodule
+)sv";
+  EXPECT_FALSE(CompileSv(kShapeMismatch, "arr_shape_mismatch.sv").Ok());
+
+  // 3. `inout` unpacked array with shifted bounds (`[1:4]` -> `[0:3]`) must be rejected.
+  constexpr std::string_view kInoutShifted = R"sv(
+module bidi_sub(inout wire [7:0] p [0:3]);
+endmodule
+module top;
+  wire [7:0] bus [1:4];
+  bidi_sub u(.p(bus));
+endmodule
+)sv";
+  EXPECT_FALSE(CompileSv(kInoutShifted, "arr_inout_shifted.sv").Ok());
+
+  // 4. `inout` unpacked array with reversed bounds (`[3:0]` -> `[0:3]`) must be rejected.
+  constexpr std::string_view kInoutReversed = R"sv(
+module bidi_sub(inout wire [7:0] p [0:3]);
+endmodule
+module top;
+  wire [7:0] bus [3:0];
+  bidi_sub u(.p(bus));
+endmodule
+)sv";
+  EXPECT_FALSE(CompileSv(kInoutReversed, "arr_inout_reversed.sv").Ok());
+
+  // 5. `input`/`output` unpacked arrays with shifted & reversed bounds map left-to-right cleanly.
+  constexpr std::string_view kInOutBoundsMap = R"sv(
+module copy_arr(
+  input  logic [7:0] a [0:3],
+  output logic [7:0] b [0:3]
+);
+  always_comb begin
+    for (int i = 0; i < 4; i++) b[i] = a[i];
+  end
+endmodule
+
+module top;
+  logic [7:0] src [1:4];
+  logic [7:0] dst [3:0];
+  copy_arr u(.a(src), .b(dst));
+  initial begin
+    src[1] = 8'h11; src[2] = 8'h22; src[3] = 8'h33; src[4] = 8'h44;
+    #1;
+    $display("MAP:%02h,%02h,%02h,%02h", dst[3], dst[2], dst[1], dst[0]);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = CompileSv(kInOutBoundsMap, "arr_inout_bounds_map.sv");
+  ASSERT_TRUE(comp.Ok()) << FormatDiags(comp);
+  ASSERT_TRUE(comp.design.has_value());
+  Kernel k(*comp.design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "MAP:11,22,33,44\n");
 }
 
 }  // namespace

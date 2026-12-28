@@ -2355,4 +2355,273 @@ endmodule
       << res->stdout_text;
 }
 
+TEST(SvppUvmConformanceFixesTest, CrossInterfaceSameFieldNameNoHvlKindCollision) {
+  constexpr const char* kSrc = R"sv(
+interface scalar_bus_if;
+  logic [7:0] data;
+  logic [15:0] payload;
+endinterface
+
+interface queue_bus_if;
+  int data[$];
+  string payload;
+endinterface
+
+module top;
+  scalar_bus_if s_if();
+  queue_bus_if q_if();
+
+  virtual scalar_bus_if vs;
+  virtual queue_bus_if vq;
+
+  function automatic virtual scalar_bus_if get_vs();
+    return vs;
+  endfunction
+
+  function automatic virtual queue_bus_if get_vq();
+    return vq;
+  endfunction
+
+  initial begin
+    automatic int bits_s, bits_q, bits_fs, bits_fq;
+    automatic int eq_s, neq_s, eq_q, neq_q;
+    automatic int sz_call, sz_parenless, popped, q_cat_sz, q_cat_last;
+    automatic logic [15:0] packed_cat;
+    automatic int q_ext[$];
+    automatic int bits_sp, len_qp, sp_eq, qp_eq;
+
+    vs = s_if;
+    vq = q_if;
+
+    vs.data = 8'hA5;
+    vs.payload = 16'hBEEF;
+
+    vq.data.push_back(11);
+    vq.data.push_back(22);
+    vq.data.push_back(33);
+    vq.payload = "hello";
+
+    bits_s = $bits(vs.data);
+    bits_q = $bits(vq.data);
+    bits_fs = $bits(get_vs().data);
+    bits_fq = $bits(get_vq().data);
+
+    eq_s = (vs.data == 8'hA5);
+    neq_s = (vs.data != 8'h5A);
+    eq_q = (vq.data == '{11, 22, 33});
+    neq_q = (vq.data != '{11, 22});
+
+    sz_call = vq.data.size();
+    sz_parenless = vq.data.size;
+
+    packed_cat = {vs.data, 8'h3C};
+    q_ext = {vq.data, 44};
+    q_cat_sz = q_ext.size();
+    q_cat_last = q_ext[3];
+
+    popped = vq.data.pop_front();
+
+    bits_sp = $bits(vs.payload);
+    len_qp = vq.payload.len();
+    sp_eq = (vs.payload == 16'hBEEF);
+    qp_eq = (vq.payload == "hello");
+
+    $display("CHK:vif_col=%0d:%0d:%0d:%0d:%0d:%0d:%0d:%0d:%0d:%0d:%04h:%0d:%0d:%0d:%0d:%0d:%0d:%0d:%0d:%02h",
+             bits_s, bits_q, bits_fs, bits_fq,
+             eq_s, neq_s, eq_q, neq_q,
+             sz_call, sz_parenless, packed_cat,
+             q_cat_sz, q_cat_last, popped, vq.data.size(),
+             bits_sp, len_qp, sp_eq, qp_eq, vs.data);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("vif_same_field_collision.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("CHK:vif_col=8:96:8:96:1:1:1:1:3:3:a53c:4:44:11:2:16:5:1:1:a5"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, LazyRuntimeHvlKindParenlessAndHandleComparisons) {
+  constexpr const char* kSrc = R"sv(
+interface plain_if;
+  logic [7:0] sig;
+endinterface
+
+module top;
+  class Box;
+    int id;
+    int q[$];
+    int aa[string];
+    function new(int v);
+      id = v;
+      q.push_back(v);
+      q.push_back(v + 1);
+      aa["k"] = v * 2;
+    endfunction
+    function int is_self(Box other);
+      return (this == other);
+    endfunction
+    function int get_id();
+      return id;
+    endfunction
+  endclass
+
+  plain_if p_if();
+  virtual plain_if v_null;
+  virtual plain_if v_set;
+
+  initial begin
+    automatic Box b1 = new(10);
+    automatic Box b2 = new(20);
+    automatic Box b_null = null;
+    automatic int da[] = new[3];
+    automatic int lq[$] = '{1, 2, 3, 4};
+    automatic int laa[int];
+    automatic string s = "abc";
+    automatic int sum_sizes;
+    automatic int cmp_mask;
+
+    v_set = p_if;
+    v_set.sig = 8'h42;
+    laa[1] = 100;
+    laa[2] = 200;
+    da[0] = 5;
+
+    sum_sizes = lq.size + da.size + laa.num + laa.size + b1.q.size + b1.aa.num + s.len();
+
+    cmp_mask = 0;
+    if (b_null == null) cmp_mask |= (1 << 0);
+    if (b1 != null) cmp_mask |= (1 << 1);
+    if (b1 == b1) cmp_mask |= (1 << 2);
+    if (b1 != b2) cmp_mask |= (1 << 3);
+    if (b1.is_self(b1) == 1) cmp_mask |= (1 << 4);
+    if (b1.is_self(b2) == 0) cmp_mask |= (1 << 5);
+    if (v_null == null) cmp_mask |= (1 << 6);
+    if (v_set != null) cmp_mask |= (1 << 7);
+    if ((lq.size + 1) == 5) cmp_mask |= (1 << 8);
+    if (int'(v_set.sig) == 66) cmp_mask |= (1 << 9);
+    if (b1.get_id() == 10) cmp_mask |= (1 << 10);
+    if (s.toupper() == "ABC") cmp_mask |= (1 << 11);
+
+    $display("CHK:lazy_hvl=%0d:%03x", sum_sizes, cmp_mask);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("lazy_runtime_hvl_kind.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  // sum_sizes = 4 + 3 + 2 + 2 + 2 + 1 + 3 = 17; all 12 bits set = 0xfff.
+  EXPECT_NE(res->stdout_text.find("CHK:lazy_hvl=17:fff"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, PhaseHeartbeatReportsFanoutCallsAndStaticEdgeCount) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  logic clk = 1'b0;
+  logic [7:0] cnt0 = 8'h00;
+  logic [7:0] cnt1 = 8'h00;
+
+  always #5 clk = ~clk;
+
+  always_ff @(posedge clk) cnt0 <= cnt0 + 8'h01;
+  always_ff @(posedge clk) cnt1 <= cnt1 + 8'h02;
+
+  initial begin
+    repeat (300) @(posedge clk);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("phase_heartbeat_fanout.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+
+  svpp::sim::RunOptions ro;
+  ro.profile.phase_profile = true;
+  ro.profile.phase_heartbeat_sec = 1e-9;
+
+  testing::internal::CaptureStderr();
+  svpp::sim::Kernel kernel(*comp.design, ro);
+  auto res = kernel.Run();
+  const std::string err_text = testing::internal::GetCapturedStderr();
+
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(err_text.find("[svpp phase]"), std::string::npos) << err_text;
+  EXPECT_NE(err_text.find("fanout="), std::string::npos) << err_text;
+  EXPECT_NE(err_text.find("(calls="), std::string::npos) << err_text;
+  EXPECT_NE(err_text.find(",static_edge=2)"), std::string::npos) << err_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, TernaryNullHandleKindInferenceClassAndEvent) {
+  // 1. `(0 ? obj : null).id` must raise a null-handle dereference error (not silent 0).
+  constexpr const char* kClassNullDeref = R"sv(
+module top;
+  class Item;
+    int id = 42;
+  endclass
+  initial begin
+    automatic Item obj = new();
+    automatic int v = (0 ? obj : null).id;
+    $display("BAD:%0d", v);
+    $finish;
+  end
+endmodule
+)sv";
+  auto c1 =
+      svpp::frontend::CompileStringWithDiagnostics("ternary_null_obj_deref.sv", kClassNullDeref);
+  ASSERT_TRUE(c1.Ok() && c1.design.has_value()) << FormatErrors(c1);
+  svpp::sim::Kernel k1(*c1.design);
+  auto r1 = k1.Run();
+  ASSERT_FALSE(r1.has_value());
+  EXPECT_EQ(r1.error().code, svpp::ErrorCode::kRuntime);
+  EXPECT_NE(r1.error().message.find("null class handle dereference"), std::string::npos)
+      << r1.error().message;
+
+  // 2. `(0 ? ev : null).triggered` returns 1-bit 0; `(1 ? ev : null).triggered` tracks trigger.
+  constexpr const char* kEventNullTernary = R"sv(
+interface data_if;
+  logic [7:0] data;
+endinterface
+
+module top;
+  event ev;
+  data_if dif();
+  virtual data_if vs;
+
+  initial begin
+    automatic logic t_null;
+    automatic logic t_live;
+    automatic int w_null;
+    automatic logic x_vif;
+    vs = dif;
+    vs.data = 8'h5A;
+    -> ev;
+    t_null = (0 ? ev : null).triggered;
+    t_live = (1 ? ev : null).triggered;
+    w_null = $bits((0 ? ev : null).triggered);
+    x_vif = ((0 ? vs : null).data === 1'bx);
+    $display("CHK:tern_null=%0b:%0b:%0d:%0b", t_null, t_live, w_null, x_vif);
+    $finish;
+  end
+endmodule
+)sv";
+  auto c2 =
+      svpp::frontend::CompileStringWithDiagnostics("ternary_null_event_vif.sv", kEventNullTernary);
+  ASSERT_TRUE(c2.Ok() && c2.design.has_value()) << FormatErrors(c2);
+  svpp::sim::Kernel k2(*c2.design);
+  auto r2 = k2.Run();
+  ASSERT_TRUE(r2.has_value()) << r2.error().message;
+  EXPECT_NE(r2->stdout_text.find("CHK:tern_null=0:1:1:1"), std::string::npos) << r2->stdout_text;
+}
+
 }  // namespace

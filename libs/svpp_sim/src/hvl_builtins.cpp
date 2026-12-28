@@ -107,22 +107,31 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalStringBuiltinMethod(
     const ir::SimDesign& design, const StateBuffer& state, const EvalVal& recv,
     const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals, uint64_t now,
     uint32_t rec_depth) {
+  const auto scalar = [](Logic4 v) {
+    return EvalVal{.logic = std::move(v), .runtime_hvl_kind = ir::HvlKind::kNone};
+  };
+  const auto str_ev = [](std::string s) {
+    return EvalVal{.is_string = true,
+                   .logic = Logic4::Zero(1),
+                   .str = std::move(s),
+                   .runtime_hvl_kind = ir::HvlKind::kString};
+  };
   if (mc.method == "len" || mc.method == "__foreach_size") {
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, recv.str.size(), true)};
+    return scalar(Logic4::FromU64(32, recv.str.size(), true));
   }
   if (mc.method == "toupper") {
     std::string s = recv.str;
     for (char& c : s) {
       c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
     }
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = std::move(s)};
+    return str_ev(std::move(s));
   }
   if (mc.method == "tolower") {
     std::string s = recv.str;
     for (char& c : s) {
       c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     }
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = std::move(s)};
+    return str_ev(std::move(s));
   }
   if (mc.method == "substr" && mc.args.size() >= 2u) {
     const int64_t i =
@@ -131,44 +140,37 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalStringBuiltinMethod(
         EvalAsSignedI64(EvalExpr(design, state, *mc.args[1], locals, now, rec_depth + 1).logic);
     const auto len = static_cast<int64_t>(recv.str.size());
     if (i >= 0 && j >= i && j < len) {
-      return EvalVal{
-          .is_string = true,
-          .logic = Logic4::Zero(1),
-          .str = recv.str.substr(static_cast<size_t>(i), static_cast<size_t>(j - i + 1))};
+      return str_ev(recv.str.substr(static_cast<size_t>(i), static_cast<size_t>(j - i + 1)));
     }
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = {}};
+    return str_ev({});
   }
   if (mc.method == "atoi" || mc.method == "atohex" || mc.method == "atobin" ||
       mc.method == "atooct") {
     const std::string clean = StripUnderscores(recv.str);
     if (mc.method == "atoi") {
-      return EvalVal{.is_string = false,
-                     .logic = Logic4::FromI64(32, std::strtoll(clean.c_str(), nullptr, 10), true)};
+      return scalar(Logic4::FromI64(32, std::strtoll(clean.c_str(), nullptr, 10), true));
     }
     const int base = (mc.method == "atohex") ? 16 : ((mc.method == "atobin") ? 2 : 8);
-    return EvalVal{.is_string = false,
-                   .logic = Logic4::FromU64(32, std::strtoull(clean.c_str(), nullptr, base), true)};
+    return scalar(Logic4::FromU64(32, std::strtoull(clean.c_str(), nullptr, base), true));
   }
   if (mc.method == "atoreal") {
     const std::string clean = StripUnderscores(recv.str);
     const double dv = std::strtod(clean.c_str(), nullptr);
-    return EvalVal{
-        .is_string = false,
-        .is_real = true,
-        .real_val = dv,
-        .logic = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false),
-    };
+    return EvalVal{.is_real = true,
+                   .real_val = dv,
+                   .logic = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false),
+                   .runtime_hvl_kind = ir::HvlKind::kNone};
   }
   if (mc.method == "compare" && !mc.args.empty()) {
     const EvalVal rhs = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
     const int cmp = recv.str.compare(rhs.str);
     const int64_t res = (cmp < 0) ? -1 : ((cmp > 0) ? 1 : 0);
-    return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, res, true)};
+    return scalar(Logic4::FromI64(32, res, true));
   }
   if (mc.method == "icompare" && !mc.args.empty()) {
     const EvalVal rhs = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
     const int32_t cmp = CompareStringsCaseInsensitive(recv.str, rhs.str);
-    return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, cmp, true)};
+    return scalar(Logic4::FromI64(32, cmp, true));
   }
   if (mc.method == "getc" && !mc.args.empty()) {
     const int64_t idx =
@@ -177,7 +179,7 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalStringBuiltinMethod(
     if (idx >= 0 && static_cast<size_t>(idx) < recv.str.size()) {
       ch = static_cast<unsigned char>(recv.str[static_cast<size_t>(idx)]);
     }
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(8, ch, false)};
+    return scalar(Logic4::FromU64(8, ch, false));
   }
   return std::nullopt;
 }
@@ -251,32 +253,35 @@ bool Kernel::Impl::ExecStringBuiltinStmt(const ir::SimDesign& design, StateBuffe
 std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalQueueBuiltinMethod(
     uint32_t handle, const ir::HvlMethodCallIrExpr& mc) {
   auto* q = hvl_heap.GetQueue(handle);
+  const auto elem_hk =
+      (q != nullptr && q->elem_string)
+          ? std::optional<ir::HvlKind>(ir::HvlKind::kString)
+          : ((q != nullptr && !q->elem_is_handle) ? std::optional<ir::HvlKind>(ir::HvlKind::kNone)
+                                                  : std::nullopt);
   if (q == nullptr) {
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    return EvalVal{.logic = Logic4::Zero(32, true), .runtime_hvl_kind = ir::HvlKind::kNone};
   }
-  if (mc.method == "pop_front") {
+  if (mc.method == "pop_front" || mc.method == "pop_back") {
     if (q->elems.empty()) {
-      return q->elem_string ? EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = {}}
-                            : EvalVal{.is_string = false,
-                                      .logic = Logic4::Zero(q->elem_width, q->elem_signed)};
+      return q->elem_string ? EvalVal{.is_string = true,
+                                      .logic = Logic4::Zero(1),
+                                      .runtime_hvl_kind = ir::HvlKind::kString}
+                            : EvalVal{.logic = Logic4::Zero(q->elem_width, q->elem_signed),
+                                      .runtime_hvl_kind = elem_hk};
     }
-    q->BeforeErase(0);
-    HvlValue v = std::move(q->elems.front());
+    const bool is_front = (mc.method == "pop_front");
+    q->BeforeErase(is_front ? 0u : (q->elems.size() - 1u));
+    HvlValue v = std::move(is_front ? q->elems.front() : q->elems.back());
     hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v));
-    q->elems.pop_front();
-    return EvalVal{.is_string = v.is_string, .logic = std::move(v.bits), .str = std::move(v.str)};
-  }
-  if (mc.method == "pop_back") {
-    if (q->elems.empty()) {
-      return q->elem_string ? EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = {}}
-                            : EvalVal{.is_string = false,
-                                      .logic = Logic4::Zero(q->elem_width, q->elem_signed)};
+    if (is_front) {
+      q->elems.pop_front();
+    } else {
+      q->elems.pop_back();
     }
-    q->BeforeErase(q->elems.size() - 1u);
-    HvlValue v = std::move(q->elems.back());
-    hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(v));
-    q->elems.pop_back();
-    return EvalVal{.is_string = v.is_string, .logic = std::move(v.bits), .str = std::move(v.str)};
+    return EvalVal{.is_string = v.is_string,
+                   .logic = std::move(v.bits),
+                   .str = std::move(v.str),
+                   .runtime_hvl_kind = v.is_string ? ir::HvlKind::kString : elem_hk};
   }
   return std::nullopt;
 }
@@ -450,9 +455,12 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalAssocArrayBuiltinMethod(
     const ir::SimDesign& design, const StateBuffer& state, uint32_t handle,
     const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals, uint64_t now,
     uint32_t rec_depth) {
+  const auto scalar = [](uint64_t v) {
+    return EvalVal{.logic = Logic4::FromU64(32, v, true), .runtime_hvl_kind = ir::HvlKind::kNone};
+  };
   const auto* aa = hvl_heap.GetAssocArray(handle);
   if (aa == nullptr) {
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    return scalar(0u);
   }
   if (mc.method == "exists" && !mc.args.empty()) {
     const EvalVal kv = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
@@ -462,18 +470,18 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalAssocArrayBuiltinMethod(
     } else if (kv.logic.IsKnown()) {
       found = aa->int_map.contains(EvalAsSignedI64(kv.logic));
     }
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, found ? 1u : 0u, true)};
+    return scalar(found ? 1u : 0u);
   }
   if (mc.method == "first" || mc.method == "last" || mc.method == "next" || mc.method == "prev") {
     if (mut_state_for_calls_ == nullptr) {
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+      return scalar(0u);
     }
     std::vector<Logic4> fallback_locs = locals;
     std::vector<Logic4>& target_locs =
         (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : fallback_locs;
     const bool ok = StepAssocArrayIter(design, *mut_state_for_calls_, handle, mc.method, mc.args,
                                        mc.arg_lvals, target_locs, now, current_proc_, rec_depth);
-    return EvalVal{.is_string = false, .logic = Logic4::FromU64(32, ok ? 1u : 0u, true)};
+    return scalar(ok ? 1u : 0u);
   }
   return std::nullopt;
 }
@@ -693,7 +701,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalShallowCopyObject(const ir::SimDesign& d
   if (auto* dst_obj = hvl_heap.GetObject(dst_oid); dst_obj != nullptr) {
     dst_obj->fields = std::move(copied_fields);
   }
-  return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, dst_oid.raw, false)};
+  return EvalVal{.is_string = false,
+                 .logic = Logic4::FromU64(64, dst_oid.raw, false),
+                 .runtime_hvl_kind = ir::HvlKind::kClassObject};
 }
 
 std::optional<Logic4> Kernel::Impl::EvalContainerEquality(ir::IrBinaryOp op, ir::HvlKind lk,

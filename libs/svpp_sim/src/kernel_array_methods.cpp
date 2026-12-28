@@ -148,7 +148,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
           rs = wt.is_signed;
         }
       }
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(rw, rs)};
+      return EvalVal{.is_string = false,
+                     .logic = Logic4::Zero(rw, rs),
+                     .runtime_hvl_kind = ir::HvlKind::kNone};
     }
     Logic4 acc = eval_with(items[0]).logic;
     for (size_t i = 1; i < items.size(); ++i) {
@@ -165,7 +167,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
         acc = EvalBinary(ir::IrBinaryOp::kBitXor, acc, v);
       }
     }
-    return EvalVal{.is_string = false, .logic = std::move(acc)};
+    return EvalVal{
+        .is_string = false, .logic = std::move(acc), .runtime_hvl_kind = ir::HvlKind::kNone};
   }
 
   // Locators returning a queue handle (`find*`, `unique*`, `min`, `max`).
@@ -178,7 +181,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
                                           : hvl_heap.AllocQueue(32u, true, false))
                     : hvl_heap.AllocQueue(am.elem_width, am.elem_signed, am.elem_is_string);
   if (hvl_heap.GetQueue(out_h) == nullptr) {
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(64u, false)};
+    return EvalVal{.is_string = false,
+                   .logic = Logic4::Zero(64u, false),
+                   .runtime_hvl_kind = ir::HvlKind::kQueue};
   }
 
   auto push_entry = [&](const ElemEntry& e) {
@@ -254,7 +259,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
     }
   }
 
-  return EvalVal{.is_string = false, .logic = Logic4::FromU64(64u, out_h, false)};
+  return EvalVal{.is_string = false,
+                 .logic = Logic4::FromU64(64u, out_h, false),
+                 .runtime_hvl_kind = ir::HvlKind::kQueue};
 }
 
 void Kernel::Impl::ExecArrayMethodStmt(const ir::SimDesign& design, StateBuffer& state,

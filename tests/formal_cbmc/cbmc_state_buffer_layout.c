@@ -24,21 +24,21 @@ extern uint64_t nondet_uint64(void);
 #define CACHE_LINE_BYTES 128u
 
 typedef struct {
-  uint32_t word_offset;
+  uint64_t word_offset;
   uint32_t word_count;
   uint32_t width;
 } SignalLayoutC;
 
 /* Matches `StateBuffer::BuildLayoutCertificate()` and `KernelSafety.layoutCertValid`. */
-static bool layout_cert_valid(const SignalLayoutC* layouts, uint32_t n_sigs, uint32_t total_words) {
-  uint32_t prev_end = 0u;
+static bool layout_cert_valid(const SignalLayoutC* layouts, uint32_t n_sigs, uint64_t total_words) {
+  uint64_t prev_end = 0u;
   for (uint32_t s = 0u; s < n_sigs; ++s) {
-    uint32_t off = layouts[s].word_offset;
+    uint64_t off = layouts[s].word_offset;
     uint32_t cnt = layouts[s].word_count;
-    if (cnt == 0u || off > total_words || cnt > total_words - off || off < prev_end) {
+    if (cnt == 0u || off > total_words || (uint64_t)cnt > total_words - off || off < prev_end) {
       return false;
     }
-    prev_end = off + cnt;
+    prev_end = off + (uint64_t)cnt;
   }
   return true;
 }
@@ -48,12 +48,12 @@ int main(void) {
    * 1. Prove `DesignLayoutCertificate` guarantees overflow-free, in-bounds,
    *    non-aliasing check-free planar indexing for all symbolic layouts.
    * ------------------------------------------------------------------------ */
-  uint32_t total_words = nondet_uint32();
+  uint64_t total_words = nondet_uint64();
   __CPROVER_assume(total_words >= 1u && total_words <= MAX_TOTAL_WORDS);
 
   SignalLayoutC layouts[MAX_SIGNALS];
   for (uint32_t s = 0u; s < MAX_SIGNALS; ++s) {
-    layouts[s].word_offset = nondet_uint32();
+    layouts[s].word_offset = nondet_uint64();
     layouts[s].word_count = nondet_uint32();
     layouts[s].width = nondet_uint32();
   }
@@ -80,9 +80,9 @@ int main(void) {
     __CPROVER_assume(i1 < layouts[s1].word_count);
     __CPROVER_assume(i2 < layouts[s2].word_count);
 
-    /* Zero 32-bit overflow and strict in-bounds planar access. */
-    uint32_t idx1 = layouts[s1].word_offset + i1;
-    uint32_t idx2 = layouts[s2].word_offset + i2;
+    /* Zero 64-bit overflow and strict in-bounds planar access. */
+    uint64_t idx1 = layouts[s1].word_offset + (uint64_t)i1;
+    uint64_t idx2 = layouts[s2].word_offset + (uint64_t)i2;
     assert(idx1 >= layouts[s1].word_offset);
     assert(idx1 < total_words);
     assert(idx2 >= layouts[s2].word_offset);

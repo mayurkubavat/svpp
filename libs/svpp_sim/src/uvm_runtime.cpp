@@ -281,8 +281,7 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
                                          std::vector<Logic4>& locals, uint64_t now,
                                          uint32_t rec_depth) {
   const EvalVal recv = EvalHvlStmtReceiver(design, state, node, locals, now, rec_depth + 1);
-  const ir::HvlKind rkind =
-      recv.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *node.receiver));
+  const ir::HvlKind rkind = ResolveReceiverHvlKind(design, recv, *node.receiver);
   const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
 
   if (rkind == ir::HvlKind::kProcess) {

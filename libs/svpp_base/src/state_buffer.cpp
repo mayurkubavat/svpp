@@ -37,12 +37,15 @@ SignalId StateBuffer::AddSignal(uint32_t width, bool is_signed, bool four_state,
   }
   const uint32_t w = width == 0 ? 1u : width;
   const size_t wc_sz = WordCount(w);
-  if (wc_sz == 0u || wc_sz > kMaxIndex || val_words_.size() > kMaxIndex ||
-      wc_sz > static_cast<size_t>(kMaxIndex) - val_words_.size()) {
+  const uint64_t max_words =
+      std::min<uint64_t>(kMaxPlanarWords, std::numeric_limits<size_t>::max() / sizeof(uint32_t));
+  const uint64_t cur_words = static_cast<uint64_t>(val_words_.size());
+  if (wc_sz == 0u || wc_sz > kMaxIndex || cur_words > max_words ||
+      static_cast<uint64_t>(wc_sz) > max_words - cur_words) {
     return SignalId::Invalid();
   }
   const auto wc = static_cast<uint32_t>(wc_sz);
-  const auto offset = static_cast<uint32_t>(val_words_.size());
+  const uint64_t offset = cur_words;
 
   Logic4 sized = init.Resize(w, is_signed);
   if (!four_state) {
@@ -81,16 +84,18 @@ ArrayId StateBuffer::AddArray(uint32_t elem_width, uint32_t elem_count, bool is_
   }
   const uint32_t w = elem_width == 0 ? 1u : elem_width;
   const size_t ewc_sz = WordCount(w);
-  if (ewc_sz == 0u || ewc_sz > kMaxIndex || array_val_words_.size() > kMaxIndex) {
+  const uint64_t max_words =
+      std::min<uint64_t>(kMaxPlanarWords, std::numeric_limits<size_t>::max() / sizeof(uint32_t));
+  const uint64_t cur_words = static_cast<uint64_t>(array_val_words_.size());
+  if (ewc_sz == 0u || ewc_sz > kMaxIndex || cur_words > max_words) {
     return ArrayId::Invalid();
   }
   const auto ewc = static_cast<uint32_t>(ewc_sz);
   const uint64_t total_words_u64 = static_cast<uint64_t>(ewc) * static_cast<uint64_t>(elem_count);
-  if (total_words_u64 >
-      static_cast<uint64_t>(kMaxIndex) - static_cast<uint64_t>(array_val_words_.size())) {
+  if (total_words_u64 > max_words - cur_words) {
     return ArrayId::Invalid();
   }
-  const auto offset = static_cast<uint32_t>(array_val_words_.size());
+  const uint64_t offset = cur_words;
   const auto total_words = static_cast<size_t>(total_words_u64);
 
   Logic4 sized = elem_init.Resize(w, is_signed);
@@ -643,16 +648,15 @@ Result<DesignLayoutCertificate> StateBuffer::BuildLayoutCertificate() const {
     return std::unexpected(
         Error::Make(ErrorCode::kInternal, "StateBuffer planar array vectors differ in length"));
   }
-  if (val_words_.size() > std::numeric_limits<uint32_t>::max() ||
-      array_val_words_.size() > std::numeric_limits<uint32_t>::max() ||
+  if (val_words_.size() > kMaxPlanarWords || array_val_words_.size() > kMaxPlanarWords ||
       signals_.size() >= std::numeric_limits<uint32_t>::max() ||
       arrays_.size() >= std::numeric_limits<uint32_t>::max()) {
     return std::unexpected(
-        Error::Make(ErrorCode::kInternal, "StateBuffer exceeds 32-bit planar layout ceiling"));
+        Error::Make(ErrorCode::kInternal, "StateBuffer exceeds planar layout ceiling"));
   }
 
-  const auto total_sig_words = static_cast<uint32_t>(val_words_.size());
-  uint32_t prev_sig_end = 0u;
+  const auto total_sig_words = static_cast<uint64_t>(val_words_.size());
+  uint64_t prev_sig_end = 0u;
   for (size_t i = 0; i < signals_.size(); ++i) {
     const SignalLayout& lay = signals_[i];
     // Overflow-safe check matching `KernelSafety.layoutCertValid`.
@@ -662,23 +666,22 @@ Result<DesignLayoutCertificate> StateBuffer::BuildLayoutCertificate() const {
           Error::Make(ErrorCode::kInternal,
                       fmt::format("StateBuffer layout certificate violation on SignalId({})", i)));
     }
-    prev_sig_end = lay.word_offset + lay.word_count;
+    prev_sig_end = lay.word_offset + static_cast<uint64_t>(lay.word_count);
   }
 
-  const auto total_arr_words = static_cast<uint32_t>(array_val_words_.size());
-  uint32_t prev_arr_end = 0u;
+  const auto total_arr_words = static_cast<uint64_t>(array_val_words_.size());
+  uint64_t prev_arr_end = 0u;
   for (size_t i = 0; i < arrays_.size(); ++i) {
     const ArrayLayout& lay = arrays_[i];
     const uint64_t span_words =
         static_cast<uint64_t>(lay.elem_word_count) * static_cast<uint64_t>(lay.elem_count);
     if (lay.elem_word_count == 0u || lay.word_offset > total_arr_words ||
-        span_words > static_cast<uint64_t>(total_arr_words - lay.word_offset) ||
-        lay.word_offset < prev_arr_end) {
+        span_words > total_arr_words - lay.word_offset || lay.word_offset < prev_arr_end) {
       return std::unexpected(
           Error::Make(ErrorCode::kInternal,
                       fmt::format("StateBuffer layout certificate violation on ArrayId({})", i)));
     }
-    prev_arr_end = lay.word_offset + static_cast<uint32_t>(span_words);
+    prev_arr_end = lay.word_offset + span_words;
   }
 
   return DesignLayoutCertificate{

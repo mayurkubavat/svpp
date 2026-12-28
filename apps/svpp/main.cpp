@@ -561,8 +561,7 @@ int main(int argc, char** argv) {
     in.sv_libs.push_back(std::move(*compiled_dpi));
   }
 
-  svpp::frontend::CompileResult comp =
-      svpp::frontend::CompileFilesWithDiagnostics(in.files, in.comp_opts);
+  svpp::frontend::CompileResult comp = CompileFilesWithProgress(in, json_mode || stats_json);
   if (!comp.design.has_value() || comp.diagnostics.HasErrors()) {
     PrintDiagnostics(comp.diagnostics, comp.sources.get(), in.diag_opts, json_mode || stats_json,
                      true);

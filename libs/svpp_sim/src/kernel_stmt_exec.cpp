@@ -147,11 +147,11 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                       EvalExpr(design, state, *node.intra_delay, procs[pid.Index()].locals, now, 0);
                   nba_delay_ticks = ScaleDelayToTicks(design, dv, false);
                 }
-                const ir::HvlKind rhs_hk = InferReceiverHvlKind(design, *node.rhs);
+                const ir::HvlKind rhs_hk = ResolveReceiverHvlKind(design, rhs, *node.rhs);
                 ScheduleNbaLvalue(design, state, node.lhs, rhs.logic, procs[pid.Index()].locals,
                                   now, pid, nba_delay_ticks, rhs_hk);
               } else {
-                const ir::HvlKind rhs_hk = InferReceiverHvlKind(design, *node.rhs);
+                const ir::HvlKind rhs_hk = ResolveReceiverHvlKind(design, rhs, *node.rhs);
                 CommitBlockingLvalue(
                     design, state, node.lhs, rhs.logic, procs[pid.Index()].locals, now, pid,
                     rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt,
@@ -347,8 +347,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               const EvalVal base =
                   EvalExpr(design, state, *ofr->obj_expr, procs[pid.Index()].locals, now, 0);
               const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
-              const ir::HvlKind rkind =
-                  base.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *ofr->obj_expr));
+              const ir::HvlKind rkind = ResolveReceiverHvlKind(design, base, *ofr->obj_expr);
               if (std::holds_alternative<ir::ScopeHandleIrExpr>(ofr->obj_expr->node) ||
                   rkind == ir::HvlKind::kVirtualInterface) {
                 if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
@@ -424,10 +423,11 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                              (sub.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
                               sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
                               sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
-                    callee_locals[slot] = CloneContainerIfNeeded(
-                        sub.locals[slot].hvl_kind, InferReceiverHvlKind(design, *node.args[i]),
-                        av.logic, sub.locals[slot].queue_capacity,
-                        detail::FixedArrayBoundsOf(sub.locals[slot]));
+                    callee_locals[slot] =
+                        CloneContainerIfNeeded(sub.locals[slot].hvl_kind,
+                                               ResolveReceiverHvlKind(design, av, *node.args[i]),
+                                               av.logic, sub.locals[slot].queue_capacity,
+                                               detail::FixedArrayBoundsOf(sub.locals[slot]));
                   } else {
                     callee_locals[slot] = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
                   }

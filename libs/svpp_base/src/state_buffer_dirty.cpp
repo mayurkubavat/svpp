@@ -108,7 +108,7 @@ size_t StateBuffer::SyncSignalPlanesFrom(const StateBuffer& src) {
   const bool sync_force = (active_force_words_ != 0u || src.active_force_words_ != 0u);
   for (uint32_t sig_idx : src.dirty_sigs_) {
     const SignalLayout& lay = src.signals_[sig_idx];
-    const size_t off = lay.word_offset;
+    const size_t off = static_cast<size_t>(lay.word_offset);
     const uint32_t wc = lay.word_count;
     if (wc == 1u) {
       val_words_[off] = src.val_words_[off];

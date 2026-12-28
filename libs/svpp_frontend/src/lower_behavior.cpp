@@ -374,6 +374,16 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
 Status Lowerer::LowerScopeBehavior(size_t sidx) {
   const ScopeContext& ctx = scopes_[sidx];
   const lang::ElaboratedInstance& elab = *ctx.elab;
+  auto handle_err = [&](Status st) -> Status {
+    if (st.has_value()) {
+      return OkStatus();
+    }
+    if (!Recovering()) {
+      return std::unexpected(std::move(st).error());
+    }
+    RecordLowerError(st.error());
+    return OkStatus();
+  };
 
   // 2. Lower child module `input` / `output` port connections into continuous assigns.
   for (const auto& [cname, child_sidx] : ctx.child_scopes) {
@@ -385,12 +395,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
       continue;
     }
     if (celab.decl != nullptr && celab.decl->is_primitive) {
-      if (auto st = LowerUdpInstance(sidx, child_sidx); !st.has_value()) {
-        if (!Recovering()) {
-          return std::unexpected(std::move(st).error());
-        }
-        RecordLowerError(st.error());
-      }
+      SVPP_RETURN_IF_ERROR(handle_err(LowerUdpInstance(sidx, child_sidx)));
       continue;
     }
     const ScopedGenCtx child_gen_guard(active_gen_ctx_, active_gen_scope_, celab.gen_ctx.get(),
@@ -409,11 +414,15 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
       if (pit == pmap.end()) {
         continue;
       }
+      const PortConnEntry& entry = pit->second;
       const auto csig = scopes_[child_sidx].FindDirectSignal(port.name);
       if (!csig.has_value()) {
+        if (const auto carr = scopes_[child_sidx].FindDirectArray(port.name); carr.has_value()) {
+          SVPP_RETURN_IF_ERROR(handle_err(LowerUnpackedArrayPortConn(
+              sidx, child_sidx, port, *carr, entry.expr, entry.from_wildcard, iast.loc)));
+        }
         continue;
       }
-      const PortConnEntry& entry = pit->second;
       if (entry.expr == nullptr && celab.is_bind && entry.from_wildcard &&
           !ParentHasWildcardPortMatch(sidx, port.name)) {
         SVPP_RETURN_IF_ERROR(HandleBindUnmatchedWildcard(celab, port.name, iast.loc));
@@ -425,13 +434,8 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
       const lang::Expr& parent_expr = (entry.expr != nullptr) ? *entry.expr : implicit_parent_expr;
 
       if (celab.array_elem_index.has_value()) {
-        if (auto st = LowerInstanceArrayPortConn(sidx, child_sidx, port, parent_expr, iast.loc);
-            !st.has_value()) {
-          if (!Recovering()) {
-            return std::unexpected(std::move(st).error());
-          }
-          RecordLowerError(st.error());
-        }
+        SVPP_RETURN_IF_ERROR(
+            handle_err(LowerInstanceArrayPortConn(sidx, child_sidx, port, parent_expr, iast.loc)));
         continue;
       }
 
@@ -439,10 +443,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
         // `child.port = parent_expr;` (also drives unaliased non-lvalue `inout` ports)
         auto rhs = LowerExpr(parent_expr, sidx, nullptr, &port.type, "");
         if (!rhs.has_value()) {
-          if (!Recovering()) {
-            return std::unexpected(std::move(rhs).error());
-          }
-          RecordLowerError(rhs.error());
+          SVPP_RETURN_IF_ERROR(handle_err(std::unexpected(std::move(rhs).error())));
           continue;
         }
         AddDirectContAssign(ctx.scope_id, child_sig, std::move(*rhs), iast.loc);
@@ -450,10 +451,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
         // `parent_lval = child.port;`
         auto lhs = LowerLvalue(parent_expr, sidx, nullptr);
         if (!lhs.has_value()) {
-          if (!Recovering()) {
-            return std::unexpected(std::move(lhs).error());
-          }
-          RecordLowerError(lhs.error());
+          SVPP_RETURN_IF_ERROR(handle_err(std::unexpected(std::move(lhs).error())));
           continue;
         }
         auto rhs = std::make_unique<ir::IrExpr>(
@@ -471,12 +469,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     const lang::GenerateContext* gctx =
         ai < assign_gen_ctxs.size() ? assign_gen_ctxs[ai].get() : nullptr;
     const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, gctx, sidx);
-    if (auto st = LowerContinuousAssign(sidx, *ca); !st.has_value()) {
-      if (!Recovering()) {
-        return std::unexpected(std::move(st).error());
-      }
-      RecordLowerError(st.error());
-    }
+    SVPP_RETURN_IF_ERROR(handle_err(LowerContinuousAssign(sidx, *ca)));
   }
 
   // 4. Lower gate, switch & pull primitives (`bufif1`, `and`, `nmos`, `tran`, `pullup`, ...).
@@ -487,21 +480,11 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     const lang::GenerateContext* gctx =
         gi < gate_gen_ctxs.size() ? gate_gen_ctxs[gi].get() : nullptr;
     const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, gctx, sidx);
-    if (auto st = LowerGateInst(sidx, *gate); !st.has_value()) {
-      if (!Recovering()) {
-        return std::unexpected(std::move(st).error());
-      }
-      RecordLowerError(st.error());
-    }
+    SVPP_RETURN_IF_ERROR(handle_err(LowerGateInst(sidx, *gate)));
   }
 
   // 4a. Lower IEEE 1800-2023 §10.11 net `alias` statements.
-  if (auto st = LowerScopeAliases(sidx); !st.has_value()) {
-    if (!Recovering()) {
-      return std::unexpected(std::move(st).error());
-    }
-    RecordLowerError(st.error());
-  }
+  SVPP_RETURN_IF_ERROR(handle_err(LowerScopeAliases(sidx)));
 
   // 5. Lower procedural processes (`initial`, `final`, `always`, `always_ff`, `always_comb`).
   const auto& processes = elab.Processes();

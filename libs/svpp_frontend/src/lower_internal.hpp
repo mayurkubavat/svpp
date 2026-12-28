@@ -1187,6 +1187,9 @@ class Lowerer {
   Status LowerInstanceArrayPortConn(size_t sidx, size_t child_sidx,
                                     const lang::ElaboratedSignal& port,
                                     const lang::Expr& parent_expr, SourceLoc loc);
+  Status LowerUnpackedArrayPortConn(size_t sidx, size_t child_sidx,
+                                    const lang::ElaboratedSignal& port, ArrayId child_arr,
+                                    const lang::Expr* conn_expr, bool from_wildcard, SourceLoc loc);
   std::optional<Status> TryLowerInoutAssign(size_t sidx, const lang::ContinuousAssignDecl& ca);
   std::optional<Status> TryLowerInoutGate(size_t sidx, const lang::GateInstDecl& gate,
                                           ir::SimGateKind gk, bool is_tristate);

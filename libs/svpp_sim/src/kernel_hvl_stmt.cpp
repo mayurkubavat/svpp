@@ -17,8 +17,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
                                        const ir::HvlMethodCallIrStmt& node, uint64_t now,
                                        bool& suspended) {
   const EvalVal recv = EvalHvlStmtReceiver(design, state, node, procs[pid.Index()].locals, now, 0);
-  const ir::HvlKind rkind =
-      recv.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *node.receiver));
+  const ir::HvlKind rkind = ResolveReceiverHvlKind(design, recv, *node.receiver);
   const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
 
   if (rkind == ir::HvlKind::kCovergroup) {
@@ -256,8 +255,9 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
                     sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
                     sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
           callee_locals[slot] = CloneContainerIfNeeded(
-              sub.locals[slot].hvl_kind, InferReceiverHvlKind(design, *node.args[i]), av.logic,
-              sub.locals[slot].queue_capacity, detail::FixedArrayBoundsOf(sub.locals[slot]));
+              sub.locals[slot].hvl_kind, ResolveReceiverHvlKind(design, av, *node.args[i]),
+              av.logic, sub.locals[slot].queue_capacity,
+              detail::FixedArrayBoundsOf(sub.locals[slot]));
         } else if (sub.args[i].is_real) {
           const double rv = EvalValAsDouble(av);
           callee_locals[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);

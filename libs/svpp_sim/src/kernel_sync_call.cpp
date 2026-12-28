@@ -70,7 +70,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
                   sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
                   sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
         flocs[slot] = CloneContainerIfNeeded(
-            sub.locals[slot].hvl_kind, InferReceiverHvlKind(design, *call.args[i]), av.logic,
+            sub.locals[slot].hvl_kind, ResolveReceiverHvlKind(design, av, *call.args[i]), av.logic,
             sub.locals[slot].queue_capacity, detail::FixedArrayBoundsOf(sub.locals[slot]));
       } else {
         flocs[slot] = ResizeForAssign(av.logic, sub.args[i].width, sub.args[i].is_signed);
@@ -147,20 +147,30 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
   }
 
   if (sub.returns_void || sub.return_slot >= flocs.size()) {
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(1)};
+    return EvalVal{
+        .is_string = false, .logic = Logic4::Zero(1), .runtime_hvl_kind = ir::HvlKind::kNone};
   }
-  if (sub.return_slot < sub.locals.size() &&
-      sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kString) {
+  const ir::HvlKind ret_hk = (sub.return_slot < sub.locals.size())
+                                 ? sub.locals[sub.return_slot].hvl_kind
+                                 : ir::HvlKind::kNone;
+  if (ret_hk == ir::HvlKind::kString) {
     const uint64_t sid = flocs[sub.return_slot].ToU64().value_or(0);
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = LookupLocalString(sid)};
+    return EvalVal{.is_string = true,
+                   .logic = Logic4::Zero(1),
+                   .str = LookupLocalString(sid),
+                   .runtime_hvl_kind = ir::HvlKind::kString};
   }
   if (sub.return_is_real) {
     const auto rv = std::bit_cast<double>(flocs[sub.return_slot].ToU64().value_or(0));
-    return EvalVal{
-        .is_string = false, .is_real = true, .real_val = rv, .logic = flocs[sub.return_slot]};
+    return EvalVal{.is_string = false,
+                   .is_real = true,
+                   .real_val = rv,
+                   .logic = flocs[sub.return_slot],
+                   .runtime_hvl_kind = ir::HvlKind::kNone};
   }
   return EvalVal{.is_string = false,
-                 .logic = flocs[sub.return_slot].Resize(sub.return_width, sub.return_signed)};
+                 .logic = flocs[sub.return_slot].Resize(sub.return_width, sub.return_signed),
+                 .runtime_hvl_kind = ret_hk};
 }
 
 void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& state,
@@ -225,7 +235,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
               rhs.logic =
                   rhs.logic.Resize(node.lhs.width, false).Shl(node.lhs.width - rhs.logic.Width());
             }
-            const ir::HvlKind rhs_hk = InferReceiverHvlKind(design, *node.rhs);
+            const ir::HvlKind rhs_hk = ResolveReceiverHvlKind(design, rhs, *node.rhs);
             const auto* lv = std::get_if<ir::LocalLval>(&node.lhs.target);
             const bool is_ref_slot = (lv != nullptr && active_ref_bindings_ != nullptr &&
                                       lv->slot < active_ref_bindings_->size() &&
@@ -406,10 +416,11 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                            (nested.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
                             nested.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
                             nested.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
-                  nlocs[slot] = CloneContainerIfNeeded(
-                      nested.locals[slot].hvl_kind, InferReceiverHvlKind(design, *node.args[i]),
-                      av.logic, nested.locals[slot].queue_capacity,
-                      detail::FixedArrayBoundsOf(nested.locals[slot]));
+                  nlocs[slot] =
+                      CloneContainerIfNeeded(nested.locals[slot].hvl_kind,
+                                             ResolveReceiverHvlKind(design, av, *node.args[i]),
+                                             av.logic, nested.locals[slot].queue_capacity,
+                                             detail::FixedArrayBoundsOf(nested.locals[slot]));
                 } else if (nested.args[i].is_real) {
                   const double dv = EvalValAsDouble(av);
                   nlocs[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);

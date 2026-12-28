@@ -467,6 +467,13 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
             AllocateSignalOrArray(ctx_idx, port, /*is_port=*/true);
             continue;
           }
+          if (!port.unpacked_dims.empty() &&
+              ClassifyHvlKind(port.type, port.unpacked_dims, ctx_idx) == ir::HvlKind::kNone) {
+            if (!TryBindRefPort(ctx_idx, *parent_ctx_idx, port, cit->second.expr, port.loc)) {
+              AllocateSignalOrArray(ctx_idx, port, /*is_port=*/true);
+            }
+            continue;
+          }
           std::vector<InoutSlice> slices;
           const uint32_t expected_w =
               (inst.array_elem_index.has_value() && inst.array_total_elems > 1u)

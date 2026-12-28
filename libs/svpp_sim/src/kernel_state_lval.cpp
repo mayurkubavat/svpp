@@ -442,8 +442,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
           }
           const EvalVal base = EvalExpr(design, state, *target.obj_expr, locals, now, 0);
           const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
-          const ir::HvlKind rkind =
-              base.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *target.obj_expr));
+          const ir::HvlKind rkind = ResolveReceiverHvlKind(design, base, *target.obj_expr);
           if (std::holds_alternative<ir::ScopeHandleIrExpr>(target.obj_expr->node) ||
               rkind == ir::HvlKind::kVirtualInterface) {
             if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {
@@ -647,8 +646,7 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
           }
           const EvalVal base = EvalExpr(design, state, *target.obj_expr, locals, now, 0);
           const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
-          const ir::HvlKind rkind =
-              base.runtime_hvl_kind.value_or(InferReceiverHvlKind(design, *target.obj_expr));
+          const ir::HvlKind rkind = ResolveReceiverHvlKind(design, base, *target.obj_expr);
           if (std::holds_alternative<ir::ScopeHandleIrExpr>(target.obj_expr->node) ||
               rkind == ir::HvlKind::kVirtualInterface) {
             if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {

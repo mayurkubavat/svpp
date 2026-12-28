@@ -45,6 +45,7 @@ void Kernel::Impl::InitPhaseProfiler(const RunOptions& opts) {
   phase_profile_enabled_ = opts.profile.phase_profile;
   phase_heartbeat_sec_ =
       (opts.profile.phase_heartbeat_sec > 0.0) ? opts.profile.phase_heartbeat_sec : 0.0;
+  cached_static_edge_waiter_entries_.reset();
   phase_stats_ = PhaseProfileStats{};
   trace_vacuous_asserts_ = MatchTestPlusarg(opts.plusargs, "svpp_trace_vacuous_asserts");
 
@@ -91,17 +92,25 @@ void Kernel::Impl::MaybeEmitPhaseHeartbeat(uint64_t sim_now) {
     return;
   }
   phase_last_heartbeat_ = cur;
+  if (!cached_static_edge_waiter_entries_.has_value()) {
+    size_t total = 0u;
+    for (const auto& slist : static_edge_fanout_) {
+      total += slist.size();
+    }
+    cached_static_edge_waiter_entries_ = total;
+  }
   const double to_ms = 1e-6;
   const std::string line = fmt::format(
       "[svpp phase] t={} steps={} preponed={:.2f}ms(dirty={}) active={:.2f}ms nba={:.2f}ms "
-      "fanout={:.2f}ms sva={:.2f}ms gc={:.2f}ms(runs={}) cov={:.2f}ms wave={:.2f}ms\n",
+      "fanout={:.2f}ms(calls={},static_edge={}) sva={:.2f}ms gc={:.2f}ms(runs={}) cov={:.2f}ms "
+      "wave={:.2f}ms\n",
       sim_now, phase_stats_.total_timesteps,
       static_cast<double>(phase_stats_.preponed_sync_ns) * to_ms,
       phase_stats_.total_dirty_signals_synced,
       static_cast<double>(phase_stats_.active_eval_ns) * to_ms,
       static_cast<double>(phase_stats_.nba_commit_ns) * to_ms,
-      static_cast<double>(phase_stats_.signal_fanout_ns) * to_ms,
-      static_cast<double>(phase_stats_.sva_eval_ns) * to_ms,
+      static_cast<double>(phase_stats_.signal_fanout_ns) * to_ms, phase_stats_.signal_fanout_calls,
+      *cached_static_edge_waiter_entries_, static_cast<double>(phase_stats_.sva_eval_ns) * to_ms,
       static_cast<double>(phase_stats_.hvl_gc_ns) * to_ms, phase_stats_.total_gc_runs,
       static_cast<double>(phase_stats_.event_cov_ns) * to_ms,
       static_cast<double>(phase_stats_.wave_dump_ns) * to_ms);
@@ -282,6 +291,7 @@ void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, S
   }
 
   // 2.3: Rebuild HVL-capable process list and adaptive GC threshold.
+  cached_static_edge_waiter_entries_.reset();
   RebuildGcHvlProcs(design);
   RebuildCondWaiterSubscriptions(design);
 }
