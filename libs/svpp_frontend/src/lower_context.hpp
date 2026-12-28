@@ -118,8 +118,8 @@ struct ScopeContext {
   const lang::ElaboratedInstance* elab = nullptr;
   std::unordered_map<std::string, SignalId> signals;
   std::unordered_map<std::string, ArrayId> arrays;
-  std::unordered_map<std::string, lang::ResolvedType> signal_types;
-  std::unordered_map<std::string, lang::ResolvedType> array_elem_types;
+  std::unordered_map<std::string, const lang::ResolvedType*> signal_types;
+  std::unordered_map<std::string, const lang::ResolvedType*> array_elem_types;
   /// Non-empty when a child `inout` port is aliased directly to parent physical net slices.
   std::unordered_map<std::string, std::vector<InoutSlice>> inout_aliases;
   /// Child instance name -> `ScopeContext` index.
@@ -136,6 +136,14 @@ struct ScopeContext {
   std::unordered_map<std::string, ClassId> local_classes;
   /// `ref` port names aliased directly to parent signals or arrays (IEEE 1800-2023 §23.3.2.2).
   std::unordered_set<std::string> ref_ports;
+  /// `input`/`output` port names collapsed directly onto parent `SimSignal`s.
+  std::unordered_set<std::string> collapsed_ports;
+  /// Parent `SignalId::raw` already claimed by one child's collapsed `output` port.
+  std::unordered_set<uint32_t> collapsed_output_claimed;
+  /// Local signal name -> count of elaborated child non-input port connections referencing it.
+  std::unordered_map<std::string, uint32_t> child_non_input_port_writers;
+  /// Local signal/port names that carry a declaration `init_expr` in this scope.
+  std::unordered_set<std::string> signals_with_init;
   /// Cached port connection map built during `AllocateScopeTree` and consumed in
   /// `LowerScopeBehavior` so `BuildPortConnMap` runs once per instance.
   std::optional<std::unordered_map<std::string, PortConnEntry>> cached_port_conn_map;
@@ -197,13 +205,13 @@ struct ScopeContext {
   }
   [[nodiscard]] const lang::ResolvedType* FindDirectSignalType(const std::string& key) const {
     if (const auto it = signal_types.find(key); it != signal_types.end()) {
-      return &it->second;
+      return it->second;
     }
     return nullptr;
   }
   [[nodiscard]] const lang::ResolvedType* FindDirectArrayElemType(const std::string& key) const {
     if (const auto it = array_elem_types.find(key); it != array_elem_types.end()) {
-      return &it->second;
+      return it->second;
     }
     return nullptr;
   }
@@ -466,6 +474,40 @@ struct ScopeBinding {
   std::optional<SignalId> signal;
   std::optional<ArrayId> array;
   const lang::ResolvedType* type = nullptr;
+};
+
+/// Collects all plain unqualified identifiers appearing anywhere in an arbitrary AST expression,
+/// and optionally records all `MemberExpr::member` leaf names into @p member_out.
+void CollectAllPlainIdents(const lang::Expr* expr, std::unordered_set<std::string>& out,
+                           std::unordered_set<std::string>* member_out = nullptr);
+
+/// O(AST) pre-scan summary guarding input/output port feedthrough collapsing.
+struct PortCollapseAnalysis {
+  /// Per-module local names targeted by `force`/`release`/`assign`/`deassign`.
+  std::unordered_map<const lang::ModuleDecl*, std::unordered_set<std::string>> forced_local_names;
+  /// Global set of hierarchical member names appearing on any `ForceReleaseStmt` LHS.
+  std::unordered_set<std::string> forced_xmr_leaf_names;
+  /// Global set of hierarchical member names written via XMR or child non-input port connections.
+  std::unordered_set<std::string> xmr_written_leaf_names;
+  /// Global set of hierarchical member names referenced in a `ClockingDecl` event or target.
+  std::unordered_set<std::string> clocking_xmr_leaf_names;
+  /// Per-module local names written directly in the module body (assign/proc/gate/alias/init/etc.).
+  std::unordered_map<const lang::ModuleDecl*, std::unordered_set<std::string>>
+      body_written_local_names;
+  /// Per-module local names written via child instance non-input ports in AST.
+  std::unordered_map<const lang::ModuleDecl*, std::unordered_set<std::string>>
+      child_written_local_names;
+  /// Per-module local names referenced in a `ClockingDecl`.
+  std::unordered_map<const lang::ModuleDecl*, std::unordered_set<std::string>> clocking_local_names;
+  /// Per-module local names declared with explicit drive strength or charge strength.
+  std::unordered_map<const lang::ModuleDecl*, std::unordered_set<std::string>>
+      has_strength_or_delay;
+  /// Modules containing a `SpecifyBlockDecl`, UDP primitive, or delayed gate timing path.
+  std::unordered_set<const lang::ModuleDecl*> modules_with_specify;
+  /// Subprogram names declaring at least one `output`/`inout`/`ref` formal argument.
+  std::unordered_set<std::string> subprograms_with_writable_args;
+  /// Set when `$sdf_annotate` or UVM HDL backdoor write DPI calls/imports are detected.
+  bool disable_all_collapse = false;
 };
 
 /// RAII guard pushing and restoring `Lowerer::current_pkg_ctx_`.

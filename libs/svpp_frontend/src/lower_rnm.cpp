@@ -266,10 +266,11 @@ Status Lowerer::BindNettypeResolutionFunctions() {
         }
       }
     }
-    for (const auto& [sname, rt] : ctx.signal_types) {
-      if (!rt.is_user_nettype) {
+    for (const auto& [sname, rt_ptr] : ctx.signal_types) {
+      if (rt_ptr == nullptr || !rt_ptr->is_user_nettype) {
         continue;
       }
+      const lang::ResolvedType& rt = *rt_ptr;
       const auto sid_opt = ctx.FindDirectSignal(sname);
       if (!sid_opt.has_value()) {
         continue;

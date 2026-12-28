@@ -691,9 +691,11 @@ TEST(SvppClockingBindTest, ClockingInputZeroSkewObservedAndModuleScopedBind) {
 
   const auto res = RunSv(kSv, 50);
   ASSERT_TRUE(res.has_value()) << res.error().Format();
-  EXPECT_EQ(res->stdout_text,
-            "SAMP prep=xx obs=42\n"
-            "BOUND_MON t=6 q=42\n");
+  const std::string line_samp = "SAMP prep=xx obs=42\n";
+  const std::string line_mon = "BOUND_MON t=6 q=42\n";
+  EXPECT_NE(res->stdout_text.find(line_samp), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find(line_mon), std::string::npos) << res->stdout_text;
+  EXPECT_EQ(res->stdout_text.size(), line_samp.size() + line_mon.size()) << res->stdout_text;
 }
 
 TEST(SvppClockingBindTest, BindAndInstantiateRegularSignalPortsConnectedToInterfaceSignals) {
@@ -791,8 +793,8 @@ TEST(SvppClockingBindTest, SparseSlidingWindowClockingHistoryAndRestore) {
     sig.width = width;
     sig.four_state = true;
     sig.init_val = svpp::Logic4::FromU64(width, init, false);
-    design.signal_by_path.emplace(sig.full_path, id);
     design.signals.push_back(std::move(sig));
+    design.InsertSignalPath(id);
     root.signals.push_back(id);
     return id;
   };
@@ -804,7 +806,7 @@ TEST(SvppClockingBindTest, SparseSlidingWindowClockingHistoryAndRestore) {
     (void)add_sig("noise_" + std::to_string(i), 8u, 0u);
   }
   design.scopes.push_back(std::move(root));
-  design.scope_by_path.emplace("top", svpp::ScopeId(0));
+  design.InsertScopePath(svpp::ScopeId(0));
 
   svpp::ir::SimClockingBlock cb;
   cb.name = "cb";

@@ -3,14 +3,19 @@
 // =============================================================================
 
 /// @file ir_cache_internal.hpp
-/// @brief Private binary framing and cursor helpers shared by SimDesign IR cache codecs.
+/// @brief Private binary framing, depth-bounded cursor helpers, and codec declarations
+///        shared by SimDesign IR cache serialization translation units.
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "svpp/base/error.hpp"
@@ -20,9 +25,11 @@
 namespace svpp::sim::ir_cache_detail {
 
 inline constexpr size_t kMaxCacheElements = 1'000'000u;
+inline constexpr uint32_t kMaxCacheDepth = 256u;
 
 struct BinWriter {
   std::vector<uint8_t> buf;
+  uint32_t depth = 0u;
 
   void U8(uint8_t v) { buf.push_back(v); }
   void Bool(bool v) { U8(v ? 1u : 0u); }
@@ -66,6 +73,7 @@ struct BinReader {
   std::span<const uint8_t> data;
   size_t pos = 0;
   bool ok = true;
+  uint32_t depth = 0u;
 
   bool Need(size_t n) noexcept {
     if (!ok || n > data.size() - pos) {
@@ -123,7 +131,8 @@ struct BinReader {
     const uint32_t w = U32();
     const bool sg = Bool();
     const uint32_t wc = U32();
-    if (!ok || wc == 0u || wc > 4096u) {
+    if (!ok || w == 0u || wc == 0u || wc > 4096u || WordCount(w) != wc || pos > data.size() ||
+        static_cast<size_t>(wc) * 8u > data.size() - pos) {
       ok = false;
       return Logic4::Zero(1);
     }
@@ -138,19 +147,223 @@ struct BinReader {
     if (!ok) {
       return Logic4::Zero(1);
     }
-    return Logic4::FromPlanesSpan(w == 0u ? 1u : w, sg, vw, xw);
+    return Logic4::FromPlanesSpan(w, sg, vw, xw);
   }
 };
 
-Status WriteSliceTarget(BinWriter& w, const std::optional<ir::BitSliceTarget>& sl);
-Result<std::optional<ir::BitSliceTarget>> ReadSliceTarget(BinReader& r);
+struct WriteDepthGuard {
+  BinWriter& w;
+  bool entered = false;
+  explicit WriteDepthGuard(BinWriter& writer) noexcept : w(writer) {
+    if (w.depth < kMaxCacheDepth) {
+      ++w.depth;
+      entered = true;
+    }
+  }
+  ~WriteDepthGuard() {
+    if (entered) {
+      --w.depth;
+    }
+  }
+  WriteDepthGuard(const WriteDepthGuard&) = delete;
+  WriteDepthGuard& operator=(const WriteDepthGuard&) = delete;
+};
+
+struct ReadDepthGuard {
+  BinReader& r;
+  bool entered = false;
+  explicit ReadDepthGuard(BinReader& reader) noexcept : r(reader) {
+    if (r.depth >= kMaxCacheDepth) {
+      r.ok = false;
+    } else {
+      ++r.depth;
+      entered = true;
+    }
+  }
+  ~ReadDepthGuard() {
+    if (entered) {
+      --r.depth;
+    }
+  }
+  ReadDepthGuard(const ReadDepthGuard&) = delete;
+  ReadDepthGuard& operator=(const ReadDepthGuard&) = delete;
+};
+
+template <typename Enum, Enum MaxVal>
+[[nodiscard]] Enum ReadEnum(BinReader& r) noexcept {
+  const uint8_t raw = r.U8();
+  if (!r.ok || raw > static_cast<uint8_t>(MaxVal)) {
+    r.ok = false;
+    return static_cast<Enum>(0u);
+  }
+  return static_cast<Enum>(raw);
+}
+
+inline Result<uint32_t> ReadCount(BinReader& r, size_t max_elems = kMaxCacheElements,
+                                  const char* msg = "IR cache element count invalid") {
+  const uint32_t n = r.U32();
+  if (!r.ok || r.pos > r.data.size() || n > max_elems || n > (r.data.size() - r.pos)) {
+    r.ok = false;
+    return std::unexpected(Error::Make(ErrorCode::kIo, msg));
+  }
+  return n;
+}
+
+inline void WriteOptU32(BinWriter& w, const std::optional<uint32_t>& v) {
+  w.Bool(v.has_value());
+  if (v.has_value()) {
+    w.U32(*v);
+  }
+}
+
+inline std::optional<uint32_t> ReadOptU32(BinReader& r) noexcept {
+  if (!r.Bool()) {
+    return std::nullopt;
+  }
+  return r.U32();
+}
+
+inline void WriteOptionalU32(BinWriter& w, ir::OptionalU32 v) {
+  w.Bool(v.has_value());
+  if (v.has_value()) {
+    w.U32(*v);
+  }
+}
+
+inline ir::OptionalU32 ReadOptionalU32(BinReader& r) noexcept {
+  if (!r.Bool()) {
+    return ir::OptionalU32{};
+  }
+  return ir::OptionalU32(r.U32());
+}
+
+inline void WriteOptBool(BinWriter& w, const std::optional<bool>& v) {
+  w.Bool(v.has_value());
+  if (v.has_value()) {
+    w.Bool(*v);
+  }
+}
+
+inline std::optional<bool> ReadOptBool(BinReader& r) noexcept {
+  if (!r.Bool()) {
+    return std::nullopt;
+  }
+  return r.Bool();
+}
+
+inline void WriteOptI64(BinWriter& w, const std::optional<int64_t>& v) {
+  w.Bool(v.has_value());
+  if (v.has_value()) {
+    w.I64(*v);
+  }
+}
+
+inline std::optional<int64_t> ReadOptI64(BinReader& r) noexcept {
+  if (!r.Bool()) {
+    return std::nullopt;
+  }
+  return r.I64();
+}
+
+inline void WriteOptStr(BinWriter& w, const std::optional<std::string>& v) {
+  w.Bool(v.has_value());
+  if (v.has_value()) {
+    w.Str(*v);
+  }
+}
+
+inline std::optional<std::string> ReadOptStr(BinReader& r) {
+  if (!r.Bool()) {
+    return std::nullopt;
+  }
+  return r.Str();
+}
+
+inline void WriteOptLogic(BinWriter& w, const std::optional<Logic4>& v) {
+  w.Bool(v.has_value());
+  if (v.has_value()) {
+    w.Logic(*v);
+  }
+}
+
+inline std::optional<Logic4> ReadOptLogic(BinReader& r) {
+  if (!r.Bool()) {
+    return std::nullopt;
+  }
+  return r.Logic();
+}
+
+template <typename MapT, typename WriteValFn>
+void WriteSortedMap(BinWriter& w, const MapT& m, WriteValFn&& write_val) {
+  std::vector<const typename MapT::value_type*> entries;
+  entries.reserve(m.size());
+  for (const auto& kv : m) {
+    entries.push_back(&kv);
+  }
+  std::sort(entries.begin(), entries.end(),
+            [](const auto* a, const auto* b) { return a->first < b->first; });
+  w.U32(static_cast<uint32_t>(entries.size()));
+  for (const auto* kv : entries) {
+    w.Str(kv->first);
+    write_val(kv->second);
+  }
+}
+
+// Expression & Lvalue codecs (`ir_cache_expr_codec.cpp`, `ir_cache_hvl_expr_codec.cpp`)
+Status WriteSliceTarget(BinWriter& w, const ir::OptionalBox<ir::BitSliceTarget>& sl);
+Result<ir::OptionalBox<ir::BitSliceTarget>> ReadSliceTarget(BinReader& r);
 Status WriteLvalue(BinWriter& w, const ir::IrLvalue& lv);
 Result<ir::IrLvalue> ReadLvalue(BinReader& r);
+Status WriteHvlLvalue(BinWriter& w, const ir::IrLvalue& lv);
+Result<ir::IrLvalue> ReadHvlLvalue(BinReader& r, ir::IrLvalue lv, uint8_t tag);
 Status WriteExpr(BinWriter& w, const ir::IrExpr* expr);
 Result<ir::IrExprPtr> ReadExpr(BinReader& r);
+Status WriteHvlExpr(BinWriter& w, const ir::IrExpr& expr);
+Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag);
+Status WriteRandomizeExprPayload(BinWriter& w, const ir::RandomizeIrExpr& n);
+Result<ir::RandomizeIrExpr> ReadRandomizeExprPayload(BinReader& r);
+Status WriteFormatPrintInfo(BinWriter& w, const ir::FormatPrintInfo* fp);
+Result<std::unique_ptr<ir::FormatPrintInfo>> ReadFormatPrintInfo(BinReader& r);
+
+// Statement, Sensitivity, Subprogram & Gate codecs (`ir_cache_stmt_codec.cpp`,
+// `ir_cache_hvl_stmt_codec.cpp`)
+Status WriteSensitivity(BinWriter& w, const ir::Sensitivity& s);
+Result<ir::Sensitivity> ReadSensitivity(BinReader& r);
 Status WriteStmt(BinWriter& w, const ir::IrStmt* stmt);
 Result<ir::IrStmtPtr> ReadStmt(BinReader& r);
+Status WriteHvlStmt(BinWriter& w, const ir::IrStmt& stmt);
+Result<ir::IrStmtPtr> ReadHvlStmt(BinReader& r, ir::IrStmtPtr st, uint8_t tag);
 Status WriteGateSpec(BinWriter& w, const std::optional<ir::GateEvalSpec>& spec);
 Result<std::optional<ir::GateEvalSpec>> ReadGateSpec(BinReader& r);
+Status WriteSubprogram(BinWriter& w, const ir::SimSubprogram& sub);
+Result<ir::SimSubprogram> ReadSubprogram(BinReader& r);
+Status WriteProcess(BinWriter& w, const ir::SimProcess& p);
+Result<ir::SimProcess> ReadProcess(BinReader& r);
+
+// Signal, Local, Enum, Class & Clocking codecs (`ir_cache_crv_class_codec.cpp`)
+void WriteSignal(BinWriter& w, const ir::SimSignal& s);
+Result<ir::SimSignal> ReadSignal(BinReader& r);
+void WriteLocalMeta(BinWriter& w, const ir::LocalSlotMeta& lm);
+Result<ir::LocalSlotMeta> ReadLocalMeta(BinReader& r);
+void WriteEnumDef(BinWriter& w, const ir::SimEnumDef& e);
+Result<ir::SimEnumDef> ReadEnumDef(BinReader& r);
+void WriteClassDef(BinWriter& w, const ir::SimClassDef& c);
+Result<ir::SimClassDef> ReadClassDef(BinReader& r);
+Status WriteClockingBlock(BinWriter& w, const ir::SimClockingBlock& cb);
+Result<ir::SimClockingBlock> ReadClockingBlock(BinReader& r);
+
+// CRV constraint codecs (`ir_cache_crv_codec.cpp`)
+void WriteRandFieldDecl(BinWriter& w, const ir::RandFieldDecl& f);
+ir::RandFieldDecl ReadRandFieldDecl(BinReader& r);
+Status WriteConstraintBlock(BinWriter& w, const ir::ConstraintBlockIR& blk);
+Result<ir::ConstraintBlockIR> ReadConstraintBlock(BinReader& r);
+Status WriteConstraintClass(BinWriter& w, const ir::ConstraintClassIR& cc);
+Result<ir::ConstraintClassIR> ReadConstraintClass(BinReader& r);
+
+// Covergroup & Concurrent SVA codecs (`ir_cache_sva_cov_codec.cpp`)
+Status WriteCovergroup(BinWriter& w, const ir::SimCovergroup& cg);
+Result<ir::SimCovergroup> ReadCovergroup(BinReader& r);
+Status WriteConcurrentAssert(BinWriter& w, const ir::SimConcurrentAssert& a);
+Result<ir::SimConcurrentAssert> ReadConcurrentAssert(BinReader& r);
 
 }  // namespace svpp::sim::ir_cache_detail

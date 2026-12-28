@@ -109,18 +109,30 @@ struct StmtPointerTable {
             for (const auto& b : node.branches) {
               IndexStmt(b.get());
             }
-          } else if constexpr (std::is_same_v<T, ir::AssertIrStmt> ||
-                               std::is_same_v<T, ir::WaitOrderIrStmt> ||
+          } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::AssertIrStmt>>) {
+            if (node != nullptr) {
+              IndexStmt(node->pass_stmt.get());
+              IndexStmt(node->fail_stmt.get());
+            }
+          } else if constexpr (std::is_same_v<T, ir::WaitOrderIrStmt> ||
                                std::is_same_v<T, ir::ExpectIrStmt>) {
             IndexStmt(node.pass_stmt.get());
             IndexStmt(node.fail_stmt.get());
-          } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt> ||
-                               std::is_same_v<T, ir::HvlMethodCallIrStmt>) {
+          } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
             const auto* ptr = &node.arg_lvals;
             if (!lvals_to_id.contains(ptr)) {
               const auto lid = static_cast<uint32_t>(id_to_lvals.size());
               id_to_lvals.push_back(ptr);
               lvals_to_id.emplace(ptr, lid);
+            }
+          } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrStmt>>) {
+            if (node != nullptr) {
+              const auto* ptr = &node->arg_lvals;
+              if (!lvals_to_id.contains(ptr)) {
+                const auto lid = static_cast<uint32_t>(id_to_lvals.size());
+                id_to_lvals.push_back(ptr);
+                lvals_to_id.emplace(ptr, lid);
+              }
             }
           }
         },

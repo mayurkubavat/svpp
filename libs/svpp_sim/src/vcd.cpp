@@ -150,6 +150,20 @@ Status VcdWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
     signal_included_[i] = true;
     vcd_ids_[i] = EncodeId(next_id++);
   }
+  for (const ir::SimSignalAlias& alias : design.signal_aliases) {
+    if (alias.ip_protected || !alias.target.IsValid() ||
+        alias.target.Index() >= design.signals.size()) {
+      continue;
+    }
+    if (!design.IsSignalWaveformAllowed(alias.target) || !MatchesRules(alias.full_path, rules)) {
+      continue;
+    }
+    const size_t ti = alias.target.Index();
+    if (!signal_included_[ti]) {
+      signal_included_[ti] = true;
+      vcd_ids_[ti] = EncodeId(next_id++);
+    }
+  }
 
   // Register multidimensional unpacked arrays (up to 4096 elements per array for bounded headers).
   array_elem_ids_.assign(design.arrays.size(), {});
@@ -216,8 +230,20 @@ void VcdWriter::EmitScopeTree(const ir::SimDesign& design, ScopeId sid,
   auto has_any_visible = [&](auto& self, ScopeId cur) -> bool {
     const ir::SimScope& s = design.scopes[cur.Index()];
     for (SignalId id : s.signals) {
-      if (id.Index() < signal_included_.size() && signal_included_[id.Index()]) {
+      if (id.Index() < signal_included_.size() && signal_included_[id.Index()] &&
+          MatchesRules(design.signals[id.Index()].full_path, rules)) {
         return true;
+      }
+    }
+    for (uint32_t aidx : s.signal_aliases) {
+      if (aidx < design.signal_aliases.size()) {
+        const ir::SimSignalAlias& alias = design.signal_aliases[aidx];
+        if (!alias.ip_protected && alias.target.IsValid() &&
+            alias.target.Index() < signal_included_.size() &&
+            signal_included_[alias.target.Index()] &&
+            design.IsSignalWaveformAllowed(alias.target) && MatchesRules(alias.full_path, rules)) {
+          return true;
+        }
       }
     }
     for (ArrayId aid : s.arrays) {
@@ -242,10 +268,34 @@ void VcdWriter::EmitScopeTree(const ir::SimDesign& design, ScopeId sid,
       continue;
     }
     const ir::SimSignal& s = design.signals[sig_id.Index()];
+    if (!MatchesRules(s.full_path, rules)) {
+      continue;
+    }
     const char* kind = s.is_real ? "real" : ((s.net_kind != NetKind::kVar) ? "wire" : "reg");
     const uint32_t w = s.is_real ? 64u : s.width;
     (void)WriteChecked(
         fmt::format("$var {} {} {} {} $end\n", kind, w, vcd_ids_[sig_id.Index()], s.name));
+  }
+  for (uint32_t aidx : sc.signal_aliases) {
+    if (aidx >= design.signal_aliases.size()) {
+      continue;
+    }
+    const ir::SimSignalAlias& alias = design.signal_aliases[aidx];
+    if (alias.ip_protected || !alias.target.IsValid() ||
+        alias.target.Index() >= design.signals.size() ||
+        alias.target.Index() >= signal_included_.size() ||
+        !signal_included_[alias.target.Index()]) {
+      continue;
+    }
+    if (!design.IsSignalWaveformAllowed(alias.target) || !MatchesRules(alias.full_path, rules)) {
+      continue;
+    }
+    const ir::SimSignal& target = design.signals[alias.target.Index()];
+    const char* kind =
+        target.is_real ? "real" : ((alias.net_kind != NetKind::kVar) ? "wire" : "reg");
+    const uint32_t w = target.is_real ? 64u : target.width;
+    (void)WriteChecked(fmt::format("$var {} {} {} {} $end\n", kind, w,
+                                   vcd_ids_[alias.target.Index()], alias.name));
   }
   for (ArrayId aid : sc.arrays) {
     if (aid.Index() >= array_elem_ids_.size() || array_elem_ids_[aid.Index()].empty()) {

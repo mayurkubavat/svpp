@@ -213,9 +213,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       }
     }
     return ir::IrLvalue{
-        .target =
-            ir::ObjFieldLval{
-                .obj_expr = std::move(obj_e), .field_name = mem->member, .clocking_skew = 0},
+        .target = std::make_unique<ir::ObjFieldLval>(ir::ObjFieldLval{
+            .obj_expr = std::move(obj_e), .field_name = mem->member, .clocking_skew = 0}),
         .width = fw,
         .is_signed = fsg,
         .four_state = f4,
@@ -247,7 +246,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       const bool has_inner = !is_str && (inner_hk != ir::HvlKind::kNone);
       tgt.elem_is_real = !is_str && !has_inner && ereal;
       return ir::IrLvalue{
-          .target = std::move(tgt),
+          .target = std::make_unique<ir::HvlIndexLval>(std::move(tgt)),
           .width = is_str ? 8u : ((has_inner || cid.IsValid()) ? 64u : ew),
           .is_signed = is_str ? false : ((has_inner || cid.IsValid()) ? false : esg),
           .four_state = is_str ? false : ((has_inner || cid.IsValid()) ? false : e4),
@@ -483,10 +482,11 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         const bool is_str = is_leaf && fm->hvl_elem_is_string;
         const bool is_hdl = !is_leaf || is_cls || is_str || fm->hvl_elem_is_handle;
         ir::IrLvalue lv{
-            .target = ir::HvlIndexLval{.handle_expr = std::move(cur),
-                                       .kind = fm->unpacked_dims[n_hvl - 1u].kind,
-                                       .elem_is_real = is_leaf && fm->hvl_elem_is_real,
-                                       .key_expr = std::move(last_ke)},
+            .target = std::make_unique<ir::HvlIndexLval>(
+                ir::HvlIndexLval{.handle_expr = std::move(cur),
+                                 .kind = fm->unpacked_dims[n_hvl - 1u].kind,
+                                 .elem_is_real = is_leaf && fm->hvl_elem_is_real,
+                                 .key_expr = std::move(last_ke)}),
             .width = is_hdl ? 64u : fm->elem_width,
             .is_signed = is_hdl ? false : fm->elem_signed,
             .four_state = is_hdl ? false : fm->four_state,
@@ -535,7 +535,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*bmem, sidx, fb, base->loc);
           xmr_lv.has_value()) {
         SVPP_ASSIGN_OR_RETURN(ir::IrLvalue xlv, std::move(*xmr_lv));
-        if (const auto* al = std::get_if<ir::ArrayLval>(&xlv.target);
+        if (const auto* al = ir::GetBoxedIf<ir::ArrayLval>(xlv.target);
             al != nullptr && al->indices.empty() && al->array.IsValid() &&
             al->array.Index() < design_.arrays.size()) {
           arr_id = al->array;
@@ -552,16 +552,14 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                                 LowerExpr(*idx_exprs[d], sidx, fb, nullptr, current_pkg_ctx_));
           ir_indices.push_back(std::move(ie));
         }
-        const auto& types = scopes_[arr.scope.Index()].array_elem_types;
-        const auto elem = types.find(arr.name);
+        const auto* elem = scopes_[arr.scope.Index()].FindDirectArrayElemType(arr.name);
         return ir::IrLvalue{
-            .target =
-                ir::ArrayLval{
-                    .array = *arr_id, .indices = std::move(ir_indices), .slice = std::nullopt},
+            .target = std::make_unique<ir::ArrayLval>(ir::ArrayLval{
+                .array = *arr_id, .indices = std::move(ir_indices), .slice = std::nullopt}),
             .width = arr.elem_width,
             .is_signed = arr.elem_signed,
             .four_state = arr.elem_four_state,
-            .is_real = elem != types.end() && elem->second.kind == lang::BaseTypeKind::kReal,
+            .is_real = elem != nullptr && elem->kind == lang::BaseTypeKind::kReal,
         };
       }
     }
@@ -672,10 +670,11 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(cdef, id->name, true, fb, expr.loc));
         const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
         return ir::IrLvalue{
-            .target = ir::ObjFieldLval{.obj_expr = std::make_unique<ir::IrExpr>(
-                                           ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc}),
-                                       .field_name = id->name,
-                                       .clocking_skew = 0},
+            .target = std::make_unique<ir::ObjFieldLval>(
+                ir::ObjFieldLval{.obj_expr = std::make_unique<ir::IrExpr>(
+                                     ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc}),
+                                 .field_name = id->name,
+                                 .clocking_skew = 0}),
             .width = fm.width,
             .is_signed = fm.is_signed,
             .four_state = fm.four_state,
@@ -701,7 +700,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       if (const auto aid = LookupFrameArray(*sidx, id->name, fb); aid.has_value()) {
         const ir::SimArray& arr = design_.arrays[aid->Index()];
         return ir::IrLvalue{
-            .target = ir::ArrayLval{.array = *aid, .indices = {}},
+            .target = std::make_unique<ir::ArrayLval>(ir::ArrayLval{.array = *aid, .indices = {}}),
             .width = arr.elem_width,
             .is_signed = arr.elem_signed,
             .four_state = arr.elem_four_state,

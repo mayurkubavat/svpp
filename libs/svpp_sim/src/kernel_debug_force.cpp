@@ -496,6 +496,15 @@ void Kernel::Impl::RequeueActiveFront(ProcessId pid) {
 }
 
 Status Kernel::ForceSignal(std::string_view path, const Logic4& val) {
+  if (const auto aidx = design_.FindSignalAlias(path);
+      aidx.has_value() && *aidx < design_.signal_aliases.size() &&
+      design_.signal_aliases[*aidx].is_input_port) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption,
+                    fmt::format("cannot force collapsed input port alias '{}'; recompile with "
+                                "preserve_port_signals enabled",
+                                path)));
+  }
   const auto sid = design_.FindSignal(path);
   if (!sid.has_value()) {
     return std::unexpected(
@@ -509,6 +518,15 @@ Status Kernel::ForceSignal(std::string_view path, const Logic4& val) {
 }
 
 Status Kernel::ReleaseSignal(std::string_view path) {
+  if (const auto aidx = design_.FindSignalAlias(path);
+      aidx.has_value() && *aidx < design_.signal_aliases.size() &&
+      design_.signal_aliases[*aidx].is_input_port) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption,
+                    fmt::format("cannot release collapsed input port alias '{}'; recompile with "
+                                "preserve_port_signals enabled",
+                                path)));
+  }
   const auto sid = design_.FindSignal(path);
   if (!sid.has_value()) {
     return std::unexpected(
@@ -522,6 +540,15 @@ Status Kernel::ReleaseSignal(std::string_view path) {
 }
 
 Status Kernel::DepositSignal(std::string_view path, const Logic4& val) {
+  if (const auto aidx = design_.FindSignalAlias(path);
+      aidx.has_value() && *aidx < design_.signal_aliases.size() &&
+      design_.signal_aliases[*aidx].is_input_port) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption,
+                    fmt::format("cannot deposit collapsed input port alias '{}'; recompile with "
+                                "preserve_port_signals enabled",
+                                path)));
+  }
   const auto sid = design_.FindSignal(path);
   if (!sid.has_value()) {
     return std::unexpected(

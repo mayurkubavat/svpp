@@ -194,13 +194,12 @@ Status Lowerer::EmitOwnClassFieldInits(ClassId cid, std::optional<size_t> sidx,
       }
     }
     ir::IrLvalue lhs{
-        .target =
-            ir::ObjFieldLval{
-                .obj_expr = std::make_unique<ir::IrExpr>(
-                    ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = f.loc}),
-                .field_name = f.name,
-                .clocking_skew = 0,
-            },
+        .target = std::make_unique<ir::ObjFieldLval>(ir::ObjFieldLval{
+            .obj_expr =
+                std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = f.loc}),
+            .field_name = f.name,
+            .clocking_skew = 0,
+        }),
         .width = fm.width,
         .is_signed = fm.is_signed,
         .four_state = fm.four_state,
@@ -218,15 +217,14 @@ Status Lowerer::EmitOwnClassFieldInits(ClassId cid, std::optional<size_t> sidx,
       return std::unexpected(std::move(rhs_res).error());
     }
     if (lhs.hvl_kind == ir::HvlKind::kQueue && *rhs_res != nullptr) {
-      if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&(*rhs_res)->node); clit != nullptr) {
+      if (auto* clit = ir::GetBoxedIf<ir::CollectionLitIrExpr>((*rhs_res)->node); clit != nullptr) {
         clit->kind = ir::HvlKind::kQueue;
       }
     }
     out_stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
-        .node = ir::AssignIrStmt{.non_blocking = false,
-                                 .lhs = std::move(lhs),
-                                 .rhs = std::move(*rhs_res),
-                                 .intra_delay = nullptr},
+        .node =
+            ir::AssignIrStmt{
+                .non_blocking = false, .lhs = std::move(lhs), .rhs = std::move(*rhs_res)},
         .loc = f.loc,
     }));
   }
@@ -351,7 +349,7 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     hn.elem_is_string = lm.hvl_elem_is_string;
     hn.elem_is_handle = lm.class_id.IsValid() || lm.hvl_elem_kind != ir::HvlKind::kNone;
     hn.elem_max_bound = lm.elem_queue_capacity;
-  } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lhs.target); ofl != nullptr) {
+  } else if (const auto* ofl = ir::GetBoxedIf<ir::ObjFieldLval>(lhs.target); ofl != nullptr) {
     const ir::ClassFieldMeta* fmeta = nullptr;
     if (const auto* mem = std::get_if<lang::MemberExpr>(&lhs_ast.node); mem != nullptr) {
       if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
@@ -435,7 +433,7 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
       if (const auto* rt = FindSignalType(sl->signal); rt != nullptr) {
         lhs_type_name = rt->type_name;
       }
-    } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lhs.target); ofl != nullptr) {
+    } else if (const auto* ofl = ir::GetBoxedIf<ir::ObjFieldLval>(lhs.target); ofl != nullptr) {
       const ir::SimClassDef* owner_def = nullptr;
       if (const auto* mem = std::get_if<lang::MemberExpr>(&lhs_ast.node); mem != nullptr) {
         owner_def = ResolveExprClassDef(*mem->base, sidx, fb);
@@ -487,7 +485,8 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     hn.is_shallow_copy = true;
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr src_e, LowerExpr(*ne.args[0], sidx, fb, nullptr, pkg_ctx));
     hn.args.push_back(std::move(src_e));
-    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(hn), .loc = loc});
+    return std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = std::make_unique<ir::HvlNewIrExpr>(std::move(hn)), .loc = loc});
   }
 
   if (hn.kind == ir::HvlKind::kClassObject && hn.class_id.IsValid() &&
@@ -550,7 +549,8 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     hn.size_or_bound = std::move(hn.args[0]);
     hn.args.clear();
   }
-  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(hn), .loc = loc});
+  return std::make_unique<ir::IrExpr>(
+      ir::IrExpr{.node = std::make_unique<ir::HvlNewIrExpr>(std::move(hn)), .loc = loc});
 }
 
 }  // namespace svpp::frontend::detail

@@ -684,8 +684,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           };
         } else if constexpr (std::is_same_v<T, ir::ScopeArrayIndexIrExpr>) {
           return EvalScopeArrayIndex(design, state, node, locals, now, rec_depth);
-        } else if constexpr (std::is_same_v<T, ir::HvlNewIrExpr>) {
-          return EvalHvlNew(design, state, node, locals, now, rec_depth);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlNewIrExpr>>) {
+          return node != nullptr ? EvalHvlNew(design, state, *node, locals, now, rec_depth)
+                                 : EvalVal{};
         } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrExpr>) {
           return EvalHvlMethodExpr(design, state, node, locals, now, rec_depth);
         } else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>) {
@@ -696,8 +697,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             return EvalClockingOrVifFieldRead(design, state, node, locals, now, rec_depth);
           }
           return EvalObjFieldRead(design, state, node, locals, now, rec_depth);
-        } else if constexpr (std::is_same_v<T, ir::RandomizeIrExpr>) {
-          return EvalRandomizeExpr(design, state, node, locals, now, rec_depth);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::RandomizeIrExpr>>) {
+          return node != nullptr ? EvalRandomizeExpr(design, state, *node, locals, now, rec_depth)
+                                 : EvalVal{};
         } else if constexpr (std::is_same_v<T, ir::CrvModeIrExpr>) {
           return EvalCrvModeExpr(design, state, node, locals, now, rec_depth);
         } else if constexpr (std::is_same_v<T, ir::CovTypeQueryIrExpr>) {
@@ -710,8 +712,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           return EvalStreamExpr(design, state, node, locals, now, rec_depth);
         } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrExpr>) {
           return EvalArrayMethodExpr(design, state, node, locals, now, rec_depth);
-        } else if constexpr (std::is_same_v<T, ir::CollectionLitIrExpr>) {
-          return EvalCollectionLit(design, state, node, locals, now, rec_depth);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::CollectionLitIrExpr>>) {
+          return node != nullptr ? EvalCollectionLit(design, state, *node, locals, now, rec_depth)
+                                 : EvalVal{};
         } else if constexpr (std::is_same_v<T, ir::InsideIrExpr>) {
           return EvalInsideExpr(design, state, node, locals, now, rec_depth);
         }

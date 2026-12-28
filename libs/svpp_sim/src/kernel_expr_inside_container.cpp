@@ -181,7 +181,7 @@ struct InsideContainerInfo {
     }
     return info;
   }
-  if (const auto* cl = std::get_if<ir::CollectionLitIrExpr>(&expr.node);
+  if (const auto* cl = ir::GetBoxedIf<ir::CollectionLitIrExpr>(expr.node);
       cl != nullptr && IsInsideContainerKind(cl->kind)) {
     info.kind = cl->kind;
     info.dim_kinds.push_back(cl->kind);
@@ -206,7 +206,7 @@ struct InsideContainerInfo {
     }
     return info;
   }
-  if (const auto* ne = std::get_if<ir::HvlNewIrExpr>(&expr.node);
+  if (const auto* ne = ir::GetBoxedIf<ir::HvlNewIrExpr>(expr.node);
       ne != nullptr && IsInsideContainerKind(ne->kind)) {
     info.kind = ne->kind;
     info.dim_kinds.push_back(ne->kind);

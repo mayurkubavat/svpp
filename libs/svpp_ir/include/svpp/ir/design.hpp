@@ -33,6 +33,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -160,6 +161,7 @@ struct SimProcess {
   ScopeId scope = ScopeId::Invalid();              ///< Owning hierarchical scope.
   SimProcessKind kind = SimProcessKind::kInitial;  ///< Process category.
   bool is_reactive = false;                        ///< True for `program` processes (§4.4 / §24).
+  bool is_var_init = false;                        ///< True for §6.8 static variable init blocks.
   std::vector<Sensitivity> sensitivity;            ///< Static wake-up sensitivity list.
   std::vector<LocalSlotMeta> locals;               ///< Process-local automatic variable slots.
   IrStmtPtr body;                                  ///< Procedural body or direct continuous assign.
@@ -232,16 +234,151 @@ struct TransparentStringEqual {
 template <typename V>
 using StringMap = std::unordered_map<std::string, V, TransparentStringHash, TransparentStringEqual>;
 
+/// @brief Compact open-addressed hash table mapping `elems[id].full_path -> id` without duplicating
+/// path strings (~8 B/entry at <=50% load factor; reallocation-safe because probes index `elems`).
+class PathIdIndex {
+ public:
+  /// @brief Empty slot sentinel (`UINT32_MAX`).
+  static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();
+
+  /// @brief Returns the number of indexed entries.
+  /// @return Count of indexed IDs.
+  [[nodiscard]] size_t Size() const noexcept { return count_; }
+  /// @brief Returns true when no entries are indexed.
+  /// @return True iff `Size() == 0`.
+  [[nodiscard]] bool Empty() const noexcept { return count_ == 0u; }
+
+  /// @brief Removes all indexed entries and releases slot storage.
+  void Clear() noexcept {
+    slots_.clear();
+    count_ = 0u;
+  }
+
+  /// @brief Pre-sizes slot storage to hold @p expected_entries at `<= 50%` load factor.
+  /// @tparam ElemVec Backing element vector type exposing `.full_path`.
+  /// @param elems Backing vector of elements referenced by ID.
+  /// @param expected_entries Anticipated number of inserted entries.
+  template <typename ElemVec>
+  void Reserve(const ElemVec& elems, size_t expected_entries) {
+    if (expected_entries == 0u) {
+      return;
+    }
+    size_t cap = 16u;
+    while (cap < expected_entries * 2u) {
+      cap <<= 1u;
+    }
+    if (cap > slots_.size()) {
+      Rehash(elems, cap);
+    }
+  }
+
+  /// @brief Inserts @p id keyed by `elems[id].full_path`.
+  /// @tparam ElemVec Backing element vector type exposing `.full_path`.
+  /// @param elems Backing vector of elements referenced by ID.
+  /// @param id Dense index in @p elems to register.
+  /// @param overwrite True to replace an existing entry with the same path; false keeps first.
+  template <typename ElemVec>
+  void Insert(const ElemVec& elems, uint32_t id, bool overwrite = false) {
+    if (id >= elems.size()) {
+      return;
+    }
+    if (slots_.empty()) {
+      slots_.assign(16u, kEmpty);
+    } else if ((count_ + 1u) * 2u > slots_.size()) {
+      Rehash(elems, slots_.size() * 2u);
+    }
+    const std::string_view key(elems[id].full_path);
+    const size_t mask = slots_.size() - 1u;
+    size_t idx = HashPath(key) & mask;
+    while (true) {
+      const uint32_t cur = slots_[idx];
+      if (cur == kEmpty) {
+        slots_[idx] = id;
+        ++count_;
+        return;
+      }
+      if (cur < elems.size() && elems[cur].full_path == key) {
+        if (overwrite) {
+          slots_[idx] = id;
+        }
+        return;
+      }
+      idx = (idx + 1u) & mask;
+    }
+  }
+
+  /// @brief Looks up the dense ID matching @p key without heap allocation.
+  /// @tparam ElemVec Backing element vector type exposing `.full_path`.
+  /// @param elems Backing vector of elements referenced by ID.
+  /// @param key Full hierarchical path to locate.
+  /// @return Matching dense index in @p elems, or `std::nullopt` if absent.
+  template <typename ElemVec>
+  [[nodiscard]] std::optional<uint32_t> Find(const ElemVec& elems,
+                                             std::string_view key) const noexcept {
+    if (slots_.empty() || count_ == 0u) {
+      return std::nullopt;
+    }
+    const size_t mask = slots_.size() - 1u;
+    size_t idx = HashPath(key) & mask;
+    while (true) {
+      const uint32_t cur = slots_[idx];
+      if (cur == kEmpty) {
+        return std::nullopt;
+      }
+      if (cur < elems.size() && elems[cur].full_path == key) {
+        return cur;
+      }
+      idx = (idx + 1u) & mask;
+    }
+  }
+
+ private:
+  static size_t HashPath(std::string_view key) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (const char c : key) {
+      h ^= static_cast<uint64_t>(static_cast<unsigned char>(c));
+      h *= 1099511628211ULL;
+    }
+    h ^= h >> 33u;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33u;
+    h *= 0xc4ceb9fe1a85ec53ULL;
+    h ^= h >> 33u;
+    return static_cast<size_t>(h);
+  }
+
+  template <typename ElemVec>
+  void Rehash(const ElemVec& elems, size_t new_cap) {
+    std::vector<uint32_t> next(new_cap, kEmpty);
+    const size_t mask = new_cap - 1u;
+    for (const uint32_t id : slots_) {
+      if (id == kEmpty || id >= elems.size()) {
+        continue;
+      }
+      size_t idx = HashPath(elems[id].full_path) & mask;
+      while (next[idx] != kEmpty) {
+        idx = (idx + 1u) & mask;
+      }
+      next[idx] = id;
+    }
+    slots_ = std::move(next);
+  }
+
+  std::vector<uint32_t> slots_;
+  size_t count_ = 0u;
+};
+
 /// @brief Immutable, dense-indexed design representation consumed by `svpp_sim` & `svpp_wavedb`.
 struct SimDesign {
-  TimescaleInfo timescale{};                          ///< Global finest simulation timescale.
-  std::vector<SourceFileInfo> files;                  ///< Registered source files (`FileId`).
-  std::vector<SimScope> scopes;                       ///< Hierarchical scopes (`ScopeId`).
-  std::vector<SimSignal> signals;                     ///< Packed/HVL signals (`SignalId`).
-  std::vector<SimArray> arrays;                       ///< Fixed unpacked arrays (`ArrayId`).
-  std::vector<SimNet> nets;                           ///< Multi-driver nets (`NetId`).
-  std::vector<SimEnumDef> enums;                      ///< Enum definitions.
-  std::vector<SimClassDef> classes;                   ///< OOP class definitions (`ClassId`).
+  TimescaleInfo timescale{};                   ///< Global finest simulation timescale.
+  std::vector<SourceFileInfo> files;           ///< Registered source files (`FileId`).
+  std::vector<SimScope> scopes;                ///< Hierarchical scopes (`ScopeId`).
+  std::vector<SimSignal> signals;              ///< Packed/HVL signals (`SignalId`).
+  std::vector<SimSignalAlias> signal_aliases;  ///< Collapsed port aliases (`SimSignalAlias`).
+  std::vector<SimArray> arrays;                ///< Fixed unpacked arrays (`ArrayId`).
+  std::vector<SimNet> nets;                    ///< Multi-driver nets (`NetId`).
+  std::vector<SimEnumDef> enums;               ///< Enum definitions.
+  std::vector<SimClassDef> classes;            ///< OOP class definitions (`ClassId`).
   std::vector<ConstraintClassIR> constraint_classes;  ///< CRV class metadata.
   std::vector<SimCovergroup> covergroups;             ///< Functional coverage definitions.
   std::vector<SimClockingBlock> clockings;            ///< Clocking block definitions.
@@ -252,34 +389,115 @@ struct SimDesign {
   GlsTimingIR gls;                                    ///< GLS UDP, specify, and timing IR.
   GateSwitchIR gate_switch;                           ///< Switch, strength, and alias IR.
 
-  StringMap<SignalId> signal_by_path;      ///< Full path -> `SignalId`.
-  StringMap<ArrayId> array_by_path;        ///< Full path -> `ArrayId`.
-  StringMap<ScopeId> scope_by_path;        ///< Full path -> `ScopeId`.
+  PathIdIndex signal_path_index;           ///< Compact `full_path` -> `SignalId` index.
+  PathIdIndex alias_path_index;            ///< Compact `full_path` -> `signal_aliases` index.
+  PathIdIndex array_path_index;            ///< Compact `full_path` -> `ArrayId` index.
+  PathIdIndex scope_path_index;            ///< Compact `full_path` -> `ScopeId` index.
   StringMap<ClassId> class_by_name;        ///< Class name -> `ClassId`.
   StringMap<uint32_t> covergroup_by_name;  ///< Covergroup name -> index.
 
-  /// @brief Looks up a signal by its dot-delimited hierarchical path without heap allocation.
+  /// @brief Indexes `signals[id.Index()].full_path` for O(1) `FindSignal` lookup.
+  /// @param id Valid `SignalId` into `signals`.
+  /// @param overwrite True to overwrite an existing entry for the same path.
+  void InsertSignalPath(SignalId id, bool overwrite = false) {
+    if (id.IsValid()) {
+      signal_path_index.Insert(signals, id.raw, overwrite);
+    }
+  }
+
+  /// @brief Indexes `signal_aliases[alias_idx].full_path` for O(1) `FindSignalAlias` lookup.
+  /// @param alias_idx Dense index into `signal_aliases`.
+  /// @param overwrite True to overwrite an existing entry for the same path.
+  void InsertSignalAliasPath(uint32_t alias_idx, bool overwrite = false) {
+    if (alias_idx < signal_aliases.size()) {
+      alias_path_index.Insert(signal_aliases, alias_idx, overwrite);
+    }
+  }
+
+  /// @brief Indexes `arrays[id.Index()].full_path` for O(1) `FindArray` lookup.
+  /// @param id Valid `ArrayId` into `arrays`.
+  /// @param overwrite True to overwrite an existing entry for the same path.
+  void InsertArrayPath(ArrayId id, bool overwrite = false) {
+    if (id.IsValid()) {
+      array_path_index.Insert(arrays, id.raw, overwrite);
+    }
+  }
+
+  /// @brief Indexes `scopes[id.Index()].full_path` for O(1) `FindScope` lookup.
+  /// @param id Valid `ScopeId` into `scopes`.
+  /// @param overwrite True to overwrite an existing entry for the same path.
+  void InsertScopePath(ScopeId id, bool overwrite = false) {
+    if (id.IsValid()) {
+      scope_path_index.Insert(scopes, id.raw, overwrite);
+    }
+  }
+
+  /// @brief Rebuilds all compact path lookup indices from `signals`, `signal_aliases`, `arrays`,
+  ///        and `scopes`.
+  void RebuildPathIndices() {
+    signal_path_index.Clear();
+    signal_path_index.Reserve(signals, signals.size());
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(signals.size()); ++i) {
+      signal_path_index.Insert(signals, i, /*overwrite=*/true);
+    }
+    alias_path_index.Clear();
+    alias_path_index.Reserve(signal_aliases, signal_aliases.size());
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(signal_aliases.size()); ++i) {
+      alias_path_index.Insert(signal_aliases, i, /*overwrite=*/true);
+    }
+    array_path_index.Clear();
+    array_path_index.Reserve(arrays, arrays.size());
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(arrays.size()); ++i) {
+      array_path_index.Insert(arrays, i, /*overwrite=*/true);
+    }
+    scope_path_index.Clear();
+    scope_path_index.Reserve(scopes, scopes.size());
+    for (uint32_t i = 0u; i < static_cast<uint32_t>(scopes.size()); ++i) {
+      scope_path_index.Insert(scopes, i, /*overwrite=*/true);
+    }
+  }
+
+  /// @brief Looks up a collapsed port alias index by its dot-delimited hierarchical path without
+  ///        heap allocation.
+  /// @param path Full hierarchical alias path (e.g. `"top.u_dut.in_port"`).
+  /// @return Matching index into `signal_aliases`, or `std::nullopt` if not found.
+  [[nodiscard]] std::optional<uint32_t> FindSignalAlias(std::string_view path) const noexcept {
+    return alias_path_index.Find(signal_aliases, path);
+  }
+
+  /// @brief Looks up a signal by its dot-delimited hierarchical path without heap allocation,
+  ///        resolving collapsed port aliases to their canonical backing `SignalId`.
   /// @param path Full hierarchical signal path (e.g. `"top.u_dut.clk"`).
   /// @return Matching `SignalId`, or `std::nullopt` if not found.
-  [[nodiscard]] std::optional<SignalId> FindSignal(std::string_view path) const {
-    const auto it = signal_by_path.find(path);
-    return it != signal_by_path.end() ? std::optional<SignalId>(it->second) : std::nullopt;
+  [[nodiscard]] std::optional<SignalId> FindSignal(std::string_view path) const noexcept {
+    if (const auto idx = signal_path_index.Find(signals, path); idx.has_value()) {
+      return SignalId(*idx);
+    }
+    if (const auto aidx = alias_path_index.Find(signal_aliases, path);
+        aidx.has_value() && *aidx < signal_aliases.size()) {
+      return signal_aliases[*aidx].target;
+    }
+    return std::nullopt;
   }
 
   /// @brief Looks up an unpacked array by its dot-delimited hierarchical path without allocation.
   /// @param path Full hierarchical array path.
   /// @return Matching `ArrayId`, or `std::nullopt` if not found.
-  [[nodiscard]] std::optional<ArrayId> FindArray(std::string_view path) const {
-    const auto it = array_by_path.find(path);
-    return it != array_by_path.end() ? std::optional<ArrayId>(it->second) : std::nullopt;
+  [[nodiscard]] std::optional<ArrayId> FindArray(std::string_view path) const noexcept {
+    if (const auto idx = array_path_index.Find(arrays, path); idx.has_value()) {
+      return ArrayId(*idx);
+    }
+    return std::nullopt;
   }
 
   /// @brief Looks up a hierarchical scope by its dot-delimited full path without allocation.
   /// @param path Full hierarchical scope path.
   /// @return Matching `ScopeId`, or `std::nullopt` if not found.
-  [[nodiscard]] std::optional<ScopeId> FindScope(std::string_view path) const {
-    const auto it = scope_by_path.find(path);
-    return it != scope_by_path.end() ? std::optional<ScopeId>(it->second) : std::nullopt;
+  [[nodiscard]] std::optional<ScopeId> FindScope(std::string_view path) const noexcept {
+    if (const auto idx = scope_path_index.Find(scopes, path); idx.has_value()) {
+      return ScopeId(*idx);
+    }
+    return std::nullopt;
   }
 
   /// @brief Returns true if @p sc is a valid IEEE 1735-2014 protected scope.

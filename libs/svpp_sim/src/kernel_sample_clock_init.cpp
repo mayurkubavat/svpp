@@ -48,8 +48,10 @@ void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, Signa
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
           ScanLvalSampleClocks(&node.lhs, ctx, base_st);
           se(node.rhs);
-          se(node.intra_delay);
-          se(node.intra_cycle_delay);
+          if (node.intra != nullptr) {
+            se(node.intra->delay);
+            se(node.intra->cycle_delay);
+          }
         } else if constexpr (std::is_same_v<T, ir::ForceReleaseIrStmt>) {
           if (node.slice.has_value()) {
             ScanBitSliceSampleClocks(&*node.slice, ctx, base_st);
@@ -120,13 +122,15 @@ void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, Signa
           se(node.finish_expr);
         } else if constexpr (std::is_same_v<T, ir::FinishIrStmt>) {
           se(node.diag_level);
-        } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
-          if (node.defer_kind != ir::AssertDeferKind::kImmediate && !ctx.probe_array_mode) {
-            ctx.needs_preponed_signals = true;
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::AssertIrStmt>>) {
+          if (node != nullptr) {
+            if (node->defer_kind != ir::AssertDeferKind::kImmediate && !ctx.probe_array_mode) {
+              ctx.needs_preponed_signals = true;
+            }
+            se(node->cond);
+            ss(node->pass_stmt);
+            ss(node->fail_stmt);
           }
-          se(node.cond);
-          ss(node.pass_stmt);
-          ss(node.fail_stmt);
         } else if constexpr (std::is_same_v<T, ir::AssertControlIrStmt>) {
           se(node.control_type);
           se(node.assertion_type);
@@ -148,33 +152,37 @@ void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, Signa
             se(a);
           }
           ScanOptLvalsSampleClocks(node.arg_lvals, ctx, base_st);
-        } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrStmt>) {
-          if (ctx.probe_array_mode) {
-            ctx.probe_saw_dynamic_call = true;
-          } else if (hist_mode) {
-            ctx.needs_full_history_signals = true;
-            ctx.needs_full_history_arrays =
-                ctx.needs_full_history_arrays ||
-                (ctx.has_arrays && (ctx.array_reading_vtable_methods.contains(node.method) ||
-                                    ctx.any_scope_sub_reads_array));
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrStmt>>) {
+          if (node != nullptr) {
+            if (ctx.probe_array_mode) {
+              ctx.probe_saw_dynamic_call = true;
+            } else if (hist_mode) {
+              ctx.needs_full_history_signals = true;
+              ctx.needs_full_history_arrays =
+                  ctx.needs_full_history_arrays ||
+                  (ctx.has_arrays && (ctx.array_reading_vtable_methods.contains(node->method) ||
+                                      ctx.any_scope_sub_reads_array));
+            }
+            se(node->receiver);
+            if (node->receiver_lval.has_value()) {
+              ScanLvalSampleClocks(&*node->receiver_lval, ctx, base_st);
+            }
+            for (const ir::IrExprPtr& a : node->args) {
+              se(a);
+            }
+            ScanOptLvalsSampleClocks(node->arg_lvals, ctx, base_st);
           }
-          se(node.receiver);
-          if (node.receiver_lval.has_value()) {
-            ScanLvalSampleClocks(&*node.receiver_lval, ctx, base_st);
-          }
-          for (const ir::IrExprPtr& a : node.args) {
-            se(a);
-          }
-          ScanOptLvalsSampleClocks(node.arg_lvals, ctx, base_st);
         } else if constexpr (std::is_same_v<T, ir::ReturnIrStmt>) {
           se(node.value);
         } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
           for (const ir::IrStmtPtr& b : node.branches) {
             ss(b);
           }
-        } else if constexpr (std::is_same_v<T, ir::CastIrStmt>) {
-          ScanLvalSampleClocks(&node.dest, ctx, base_st);
-          se(node.src);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::CastIrStmt>>) {
+          if (node != nullptr) {
+            ScanLvalSampleClocks(&node->dest, ctx, base_st);
+            se(node->src);
+          }
         } else if constexpr (std::is_same_v<T, ir::FileIoIrStmt>) {
           se(node.fd_expr);
           for (const ir::IrExprPtr& a : node.args) {
@@ -191,7 +199,9 @@ void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, Signa
           ss(node.pass_stmt);
           ss(node.fail_stmt);
         } else if constexpr (std::is_same_v<T, ir::RandomizeIrStmt>) {
-          ScanRandomizePayloadSampleClocks(node.expr, ctx, base_st);
+          if (node.expr != nullptr) {
+            ScanRandomizePayloadSampleClocks(*node.expr, ctx, base_st);
+          }
         } else if constexpr (std::is_same_v<T, ir::CrvModeIrStmt>) {
           se(node.obj_expr);
           se(node.value_expr);

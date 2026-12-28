@@ -177,6 +177,11 @@ void CascadeScopeProtection(ir::SimDesign& design, ScopeId sid,
       design.signals[sig_id.Index()].ip_protected = true;
     }
   }
+  for (uint32_t alias_idx : sc.signal_aliases) {
+    if (alias_idx < design.signal_aliases.size()) {
+      design.signal_aliases[alias_idx].ip_protected = true;
+    }
+  }
   for (ArrayId arr_id : sc.arrays) {
     if (arr_id.IsValid() && arr_id.Index() < design.arrays.size()) {
       design.arrays[arr_id.Index()].ip_protected = true;

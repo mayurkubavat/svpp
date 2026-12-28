@@ -189,6 +189,7 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
                                                   "missing argument for option '--vpi'"));
     } else {
       in.vpi_libs.push_back(ResolveCliLibPath(in.cli_cwd, lib));
+      in.comp_opts.preserve_port_signals = true;
     }
     return true;
   }
@@ -266,6 +267,7 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
   if (MatchCliFlagValue(argc, argv, i, {"-upf", "-lpf"}, val, err_out)) {
     if (err_out.has_value()) {
       in.upf_path = ResolveCliPath(in.cli_cwd, val);
+      in.comp_opts.preserve_port_signals = true;
     }
     return true;
   }
@@ -287,13 +289,15 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
         err_out = std::unexpected(std::move(parsed).error());
       } else {
         in.sdf_specs.push_back(std::move(*parsed));
+        in.comp_opts.preserve_port_signals = true;
       }
     }
     return true;
   };
-  if (consume_sdf({"-sdf"}, std::nullopt) || consume_sdf({"-sdfmin"}, svpp::ir::MtmCorner::kMin) ||
-      consume_sdf({"-sdfmax"}, svpp::ir::MtmCorner::kMax) ||
-      consume_sdf({"-sdftyp"}, svpp::ir::MtmCorner::kTyp)) {
+  if (consume_sdf({"-sdf", "--sdf"}, std::nullopt) ||
+      consume_sdf({"-sdfmin", "--sdfmin"}, svpp::ir::MtmCorner::kMin) ||
+      consume_sdf({"-sdfmax", "--sdfmax"}, svpp::ir::MtmCorner::kMax) ||
+      consume_sdf({"-sdftyp", "--sdftyp"}, svpp::ir::MtmCorner::kTyp)) {
     return true;
   }
 
@@ -451,10 +455,12 @@ svpp::Status ApplyFilelistResultToInputs(const sv::query::FilelistResult& fl_res
   }
   if (fl_res.upf_file.has_value()) {
     out.upf_path = std::filesystem::path(*fl_res.upf_file);
+    out.comp_opts.preserve_port_signals = true;
   }
   for (const std::string& spec : fl_res.sdf_specs) {
     SVPP_ASSIGN_OR_RETURN(CliSdfSpec parsed, ParseSdfCliSpec(spec, std::nullopt, fl_base));
     out.sdf_specs.push_back(std::move(parsed));
+    out.comp_opts.preserve_port_signals = true;
   }
   if (!fl_res.warning_flags.empty()) {
     for (const std::string& wf : fl_res.warning_flags) {

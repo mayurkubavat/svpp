@@ -230,7 +230,7 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerAssertControlStmt(
       }
       // Fallback: bare identifier or dotted path (assertion label in current scope or module path).
       if (auto dp = ExtractDottedIdentPath(targ); dp.has_value()) {
-        if (design_.scope_by_path.contains(*dp)) {
+        if (design_.FindScope(*dp).has_value()) {
           ac.target_paths.push_back(*dp);
         } else if (sidx.has_value() && *sidx < scopes_.size()) {
           const std::string& cur_path = design_.scopes[scopes_[*sidx].scope_id.Index()].full_path;

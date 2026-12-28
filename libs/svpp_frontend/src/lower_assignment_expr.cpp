@@ -16,7 +16,7 @@ bool IsPackedTarget(const ir::SimDesign& design, const ir::IrLvalue& lhs) {
   if (lhs.is_real || lhs.hvl_kind != ir::HvlKind::kNone) {
     return false;
   }
-  auto is_static_slice = [](const std::optional<ir::BitSliceTarget>& sl) {
+  auto is_static_slice = [](const ir::OptionalBox<ir::BitSliceTarget>& sl) {
     for (const ir::BitSliceTarget* cur = sl ? &*sl : nullptr; cur != nullptr;
          cur = cur->parent.get()) {
       if (cur->lsb_expr != nullptr && !std::holds_alternative<ir::ConstExpr>(cur->lsb_expr->node)) {

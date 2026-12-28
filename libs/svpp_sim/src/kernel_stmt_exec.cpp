@@ -106,7 +106,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
           procs[pid.Index()].frames.push_back(
               ExecFrame{.kind = ExecFrame::Kind::kBlock, .stmt = cur_stmt, .index = 0});
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          if (const auto* slv = std::get_if<ir::StreamLval>(&node.lhs.target); slv != nullptr) {
+          if (const auto* slv = ir::GetBoxedIf<ir::StreamLval>(node.lhs.target); slv != nullptr) {
             const Logic4 sb =
                 EvalStreamSourceBits(design, state, *node.rhs, procs[pid.Index()].locals, now, 0);
             CommitStreamLval(design, state, *slv, sb, procs[pid.Index()].locals, now, pid);
@@ -137,14 +137,14 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                 rhs.logic =
                     rhs.logic.Resize(node.lhs.width, false).Shl(node.lhs.width - rhs.logic.Width());
               }
-              if (node.intra_cycle_delay != nullptr) {
+              if (node.IntraCycleDelay() != nullptr) {
                 ScheduleIntraCycleDrive(design, state, node, rhs.logic, procs[pid.Index()].locals,
                                         now, pid);
               } else if (node.non_blocking) {
                 uint64_t nba_delay_ticks = 0u;
-                if (node.intra_delay != nullptr) {
+                if (const ir::IrExpr* idelay = node.IntraDelay(); idelay != nullptr) {
                   const EvalVal dv =
-                      EvalExpr(design, state, *node.intra_delay, procs[pid.Index()].locals, now, 0);
+                      EvalExpr(design, state, *idelay, procs[pid.Index()].locals, now, 0);
                   nba_delay_ticks = ScaleDelayToTicks(design, dv, false);
                 }
                 const ir::HvlKind rhs_hk = ResolveReceiverHvlKind(design, rhs, *node.rhs);
@@ -522,8 +522,10 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
           } else {
             ExecFinishOrStop(design, state, node, cur_stmt->loc, procs[pid.Index()].locals, now);
           }
-        } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
-          ExecImmediateOrDeferredAssert(design, state, pid, cur_stmt, node, now);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::AssertIrStmt>>) {
+          if (node != nullptr) {
+            ExecImmediateOrDeferredAssert(design, state, pid, cur_stmt, *node, now);
+          }
         } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
           const ProcRuntime& cur_pr = procs[pid.Index()];
           std::optional<uint32_t> origin_sub = cur_pr.origin_subprogram_id;
@@ -557,18 +559,20 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
           DisableDescendants(pid);
         } else if constexpr (std::is_same_v<T, ir::DisableBlockIrStmt>) {
           DisableNamedBlock(design, pid, node.target_block);
-        } else if constexpr (std::is_same_v<T, ir::CastIrStmt>) {
-          const EvalVal src_v =
-              EvalExpr(design, state, *node.src, procs[pid.Index()].locals, now, 0);
-          const bool ok = PerformCheckedCast(
-              design, state, node.dest, src_v.logic,
-              src_v.is_string ? std::optional<std::string_view>(src_v.str) : std::nullopt,
-              procs[pid.Index()].locals, now, pid);
-          if (!ok && !node.silent_on_fail) {
-            runtime_error =
-                Error::Make(ErrorCode::kRuntime,
-                            "$cast failed: incompatible runtime type or enum value", cur_stmt->loc);
-            st = std::unexpected(*runtime_error);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::CastIrStmt>>) {
+          if (node != nullptr) {
+            const EvalVal src_v =
+                EvalExpr(design, state, *node->src, procs[pid.Index()].locals, now, 0);
+            const bool ok = PerformCheckedCast(
+                design, state, node->dest, src_v.logic,
+                src_v.is_string ? std::optional<std::string_view>(src_v.str) : std::nullopt,
+                procs[pid.Index()].locals, now, pid);
+            if (!ok && !node->silent_on_fail) {
+              runtime_error = Error::Make(ErrorCode::kRuntime,
+                                          "$cast failed: incompatible runtime type or enum value",
+                                          cur_stmt->loc);
+              st = std::unexpected(*runtime_error);
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::FileIoIrStmt>) {
           ExecFileIoStmt(design, state, node, procs[pid.Index()].locals, now, pid);
@@ -660,10 +664,14 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                 .cycle_edge = clk_edge,
             });
           }
-        } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrStmt>) {
-          st = ExecHvlMethodStmt(design, state, pid, cur_stmt, node, now, suspended);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrStmt>>) {
+          if (node != nullptr) {
+            st = ExecHvlMethodStmt(design, state, pid, cur_stmt, *node, now, suspended);
+          }
         } else if constexpr (std::is_same_v<T, ir::RandomizeIrStmt>) {
-          (void)EvalRandomizeExpr(design, state, node.expr, procs[pid.Index()].locals, now, 0);
+          if (node.expr != nullptr) {
+            (void)EvalRandomizeExpr(design, state, *node.expr, procs[pid.Index()].locals, now, 0);
+          }
         } else if constexpr (std::is_same_v<T, ir::CrvModeIrStmt>) {
           ExecCrvModeStmt(design, state, node, procs[pid.Index()].locals, now, 0);
         } else if constexpr (std::is_same_v<T, ir::CovDbIrStmt>) {

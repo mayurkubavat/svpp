@@ -739,7 +739,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
             init_res = LowerExpr(*lv.init, ps.scope_idx, &fb, &lrt, eff_pkg);
             if (init_res.has_value() && init_lhs.hvl_kind == ir::HvlKind::kQueue &&
                 *init_res != nullptr) {
-              if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&(*init_res)->node);
+              if (auto* clit = ir::GetBoxedIf<ir::CollectionLitIrExpr>((*init_res)->node);
                   clit != nullptr) {
                 clit->kind = ir::HvlKind::kQueue;
               }
@@ -754,8 +754,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
           ir_sub.body.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
               .node = ir::AssignIrStmt{.non_blocking = false,
                                        .lhs = std::move(init_lhs),
-                                       .rhs = std::move(*init_res),
-                                       .intra_delay = nullptr},
+                                       .rhs = std::move(*init_res)},
               .loc = lv.loc,
           }));
         }

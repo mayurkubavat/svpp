@@ -234,13 +234,12 @@ std::optional<Result<Lowerer::FixedArrayPair>> Lowerer::TryLowerArrayPair(
   // §§6.22.2(c-d), 7.6. Packed integral elements may be spelled differently
   // (e.g. byte and bit signed [7:0]). A real is never an integral type.
   const auto element_kind = [&](const ir::SimArray& arr) {
-    const auto& types = scopes_[arr.scope.Index()].array_elem_types;
-    if (const auto it = types.find(arr.name); it != types.end()) {
-      const auto& type = it->second;
-      if (!type.is_packed || !type.enum_members.empty() || type.kind == lang::BaseTypeKind::kReal ||
-          type.kind == lang::BaseTypeKind::kString || type.kind == lang::BaseTypeKind::kChandle ||
-          type.kind == lang::BaseTypeKind::kEvent) {
-        return type.kind;
+    if (const auto* type = scopes_[arr.scope.Index()].FindDirectArrayElemType(arr.name);
+        type != nullptr) {
+      if (!type->is_packed || !type->enum_members.empty() ||
+          type->kind == lang::BaseTypeKind::kReal || type->kind == lang::BaseTypeKind::kString ||
+          type->kind == lang::BaseTypeKind::kChandle || type->kind == lang::BaseTypeKind::kEvent) {
+        return type->kind;
       }
     }
     return lang::BaseTypeKind::kLogic;
@@ -330,12 +329,12 @@ std::optional<Result<Lowerer::FixedArrayPair>> Lowerer::TryLowerArrayPair(
         indices.push_back(std::move(index));
       }
       if (target) {
-        write.parts.push_back(ir::IrLvalue{.target = ir::ArrayLval{.array = arr.id,
-                                                                   .indices = std::move(indices),
-                                                                   .slice = std::nullopt},
-                                           .width = arr.elem_width,
-                                           .is_signed = arr.elem_signed,
-                                           .four_state = arr.elem_four_state});
+        write.parts.push_back(ir::IrLvalue{
+            .target = std::make_unique<ir::ArrayLval>(ir::ArrayLval{
+                .array = arr.id, .indices = std::move(indices), .slice = std::nullopt}),
+            .width = arr.elem_width,
+            .is_signed = arr.elem_signed,
+            .four_state = arr.elem_four_state});
       } else {
         read.parts.push_back(std::make_unique<ir::IrExpr>(
             ir::IrExpr{.node = ir::ArrayReadExpr{.array = arr.id, .indices = std::move(indices)},
@@ -460,7 +459,7 @@ Result<bool> Lowerer::BindBlockArray(const lang::VarDecl& var, lang::ResolvedTyp
   signal.name = fmt::format("__blk_static_{}_{}", design_.arrays.size(), var.name);
   signal.type = type;
   signal.loc = var.loc;
-  AllocateSignalOrArray(sidx, signal, false);
+  AllocateSignalOrArray(sidx, signal, /*is_port=*/false, /*esig_is_borrowed=*/false);
   const auto aid = scopes_[sidx].FindDirectArray(signal.name);
   if (!aid.has_value()) {
     return false;

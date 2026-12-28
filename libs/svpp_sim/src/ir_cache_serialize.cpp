@@ -29,15 +29,32 @@ namespace {
 using ir_cache_detail::BinReader;
 using ir_cache_detail::BinWriter;
 using ir_cache_detail::kMaxCacheElements;
-using ir_cache_detail::ReadExpr;
-using ir_cache_detail::ReadGateSpec;
-using ir_cache_detail::ReadStmt;
-using ir_cache_detail::WriteExpr;
-using ir_cache_detail::WriteGateSpec;
-using ir_cache_detail::WriteStmt;
+using ir_cache_detail::ReadClassDef;
+using ir_cache_detail::ReadClockingBlock;
+using ir_cache_detail::ReadConcurrentAssert;
+using ir_cache_detail::ReadConstraintClass;
+using ir_cache_detail::ReadCount;
+using ir_cache_detail::ReadCovergroup;
+using ir_cache_detail::ReadEnum;
+using ir_cache_detail::ReadEnumDef;
+using ir_cache_detail::ReadOptU32;
+using ir_cache_detail::ReadProcess;
+using ir_cache_detail::ReadSignal;
+using ir_cache_detail::ReadSubprogram;
+using ir_cache_detail::WriteClassDef;
+using ir_cache_detail::WriteClockingBlock;
+using ir_cache_detail::WriteConcurrentAssert;
+using ir_cache_detail::WriteConstraintClass;
+using ir_cache_detail::WriteCovergroup;
+using ir_cache_detail::WriteEnumDef;
+using ir_cache_detail::WriteOptU32;
+using ir_cache_detail::WriteProcess;
+using ir_cache_detail::WriteSignal;
+using ir_cache_detail::WriteSortedMap;
+using ir_cache_detail::WriteSubprogram;
 
 constexpr std::array<uint8_t, 8> kIrCacheMagic = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
-constexpr uint32_t kIrCacheSchemaVersion = 6u;
+constexpr uint32_t kIrCacheSchemaVersion = 7u;
 
 class Sha256State {
  public:
@@ -191,44 +208,12 @@ std::string BytesToHex(std::span<const uint8_t> bytes) {
   return out;
 }
 
-void WriteLocalMeta(BinWriter& w, const ir::LocalSlotMeta& lm) {
-  w.Str(lm.name);
-  w.U32(lm.width);
-  w.Bool(lm.is_signed);
-  w.Bool(lm.four_state);
-  w.Bool(lm.is_real);
-  w.U8(static_cast<uint8_t>(lm.hvl_kind));
-  w.Logic(lm.init_val);
-  w.Str(lm.init_str);
-  w.U32(static_cast<uint32_t>(lm.embedded_handle_offsets.size()));
-  for (uint32_t off : lm.embedded_handle_offsets) {
-    w.U32(off);
-  }
-}
-
-ir::LocalSlotMeta ReadLocalMeta(BinReader& r) {
-  ir::LocalSlotMeta lm;
-  lm.name = r.Str();
-  lm.width = r.U32();
-  lm.is_signed = r.Bool();
-  lm.four_state = r.Bool();
-  lm.is_real = r.Bool();
-  lm.hvl_kind = static_cast<ir::HvlKind>(r.U8());
-  lm.init_val = r.Logic();
-  lm.init_str = r.Str();
-  const uint32_t neho = r.U32();
-  if (!r.ok || neho > kMaxCacheElements) {
-    r.ok = false;
-    return lm;
-  }
-  lm.embedded_handle_offsets.reserve(neho);
-  for (uint32_t i = 0; i < neho && r.ok; ++i) {
-    lm.embedded_handle_offsets.push_back(r.U32());
-  }
-  return lm;
-}
-
 Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
+  if (!d.gls.Empty() || !d.gls.udp_defs.empty() || d.gate_switch.HasActiveFeatures()) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kUnsupportedConstruct,
+        "IR cache serialization does not support GLS timing/UDP or gate/switch IR features"));
+  }
   w.I32(d.timescale.unit_exp);
   w.I32(d.timescale.precision_exp);
   w.U32(static_cast<uint32_t>(d.files.size()));
@@ -249,6 +234,15 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     w.Bool(sc.has_timescale);
     w.Bool(sc.is_program);
     w.Bool(sc.is_checker);
+    w.Bool(sc.ip_protected);
+    w.Bool(sc.ip_rights.allow_waveform);
+    w.Bool(sc.ip_rights.allow_vpi);
+    w.Bool(sc.ip_rights.allow_debug);
+    w.U8(static_cast<uint8_t>(sc.ip_rights.error_handling));
+    w.U32(static_cast<uint32_t>(sc.ip_rights.viewport_signals.size()));
+    for (const auto& vp : sc.ip_rights.viewport_signals) {
+      w.Str(vp);
+    }
     w.U32(static_cast<uint32_t>(sc.children.size()));
     for (ScopeId cid : sc.children) {
       w.U32(cid.raw);
@@ -256,6 +250,10 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     w.U32(static_cast<uint32_t>(sc.signals.size()));
     for (SignalId sid : sc.signals) {
       w.U32(sid.raw);
+    }
+    w.U32(static_cast<uint32_t>(sc.signal_aliases.size()));
+    for (uint32_t aidx : sc.signal_aliases) {
+      w.U32(aidx);
     }
     w.U32(static_cast<uint32_t>(sc.arrays.size()));
     for (ArrayId aid : sc.arrays) {
@@ -266,39 +264,23 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
       w.Str(lp_name);
       w.Logic(lp_val);
     }
+    WriteSortedMap(w, sc.subprograms, [&](uint32_t sub_id) { w.U32(sub_id); });
   }
   w.U32(static_cast<uint32_t>(d.signals.size()));
   for (const auto& s : d.signals) {
-    w.U32(s.id.raw);
-    w.U32(s.scope.raw);
-    w.Str(s.name);
-    w.Str(s.full_path);
-    w.U32(s.width);
-    w.I32(s.msb);
-    w.I32(s.lsb);
-    w.Bool(s.is_signed);
-    w.Bool(s.four_state);
-    w.U8(static_cast<uint8_t>(s.net_kind));
-    w.U8(static_cast<uint8_t>(s.hvl_kind));
-    w.Bool(s.is_port);
-    w.Bool(s.is_input_port);
-    w.Bool(s.is_inout);
-    w.Logic(s.init_val);
-    w.U32(s.backing_net.raw);
-    w.Loc(s.loc);
-    w.Bool(s.is_real);
-    w.Bool(s.is_shortreal);
-    w.Bool(s.is_user_nettype);
-    w.Bool(s.is_const);
-    w.U32(static_cast<uint32_t>(s.struct_fields.size()));
-    for (const auto& sf : s.struct_fields) {
-      w.Str(sf.name);
-      w.U32(sf.lsb_offset);
-      w.U32(sf.width);
-      w.Bool(sf.is_signed);
-      w.Bool(sf.four_state);
-      w.Bool(sf.is_real);
-    }
+    WriteSignal(w, s);
+  }
+  w.U32(static_cast<uint32_t>(d.signal_aliases.size()));
+  for (const auto& al : d.signal_aliases) {
+    w.U32(al.scope.raw);
+    w.Str(al.name);
+    w.Str(al.full_path);
+    w.U32(al.target.raw);
+    w.U8(static_cast<uint8_t>(al.net_kind));
+    w.Bool(al.is_port);
+    w.Bool(al.is_input_port);
+    w.Bool(al.is_inout);
+    w.Bool(al.ip_protected);
   }
   w.U32(static_cast<uint32_t>(d.arrays.size()));
   for (const auto& a : d.arrays) {
@@ -319,6 +301,7 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     w.U32(a.total_elems);
     w.Logic(a.elem_init);
     w.Loc(a.loc);
+    w.Bool(a.ip_protected);
   }
   w.U32(static_cast<uint32_t>(d.nets.size()));
   for (const auto& net : d.nets) {
@@ -327,10 +310,7 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     w.U8(static_cast<uint8_t>(net.kind));
     w.U32(net.width);
     w.Bool(net.is_real);
-    w.Bool(net.resolution_fn.has_value());
-    if (net.resolution_fn.has_value()) {
-      w.U32(*net.resolution_fn);
-    }
+    WriteOptU32(w, net.resolution_fn);
     w.U32(static_cast<uint32_t>(net.drivers.size()));
     for (const auto& drv : net.drivers) {
       w.U32(drv.id.raw);
@@ -339,51 +319,31 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
       w.Loc(drv.loc);
     }
   }
+  w.U32(static_cast<uint32_t>(d.enums.size()));
+  for (const auto& e : d.enums) {
+    WriteEnumDef(w, e);
+  }
+  w.U32(static_cast<uint32_t>(d.classes.size()));
+  for (const auto& c : d.classes) {
+    WriteClassDef(w, c);
+  }
+  WriteSortedMap(w, d.class_by_name, [&](ClassId cid) { w.U32(cid.raw); });
+  w.U32(static_cast<uint32_t>(d.constraint_classes.size()));
+  for (const auto& cc : d.constraint_classes) {
+    SVPP_RETURN_IF_ERROR(WriteConstraintClass(w, cc));
+  }
+  w.U32(static_cast<uint32_t>(d.covergroups.size()));
+  for (const auto& cg : d.covergroups) {
+    SVPP_RETURN_IF_ERROR(WriteCovergroup(w, cg));
+  }
+  WriteSortedMap(w, d.covergroup_by_name, [&](uint32_t id) { w.U32(id); });
+  w.U32(static_cast<uint32_t>(d.clockings.size()));
+  for (const auto& cb : d.clockings) {
+    SVPP_RETURN_IF_ERROR(WriteClockingBlock(w, cb));
+  }
   w.U32(static_cast<uint32_t>(d.subprograms.size()));
   for (const auto& sub : d.subprograms) {
-    w.U32(sub.id);
-    w.Str(sub.full_path);
-    w.I32(sub.timescale.unit_exp);
-    w.I32(sub.timescale.precision_exp);
-    w.Bool(sub.has_timescale);
-    w.Bool(sub.is_task);
-    w.Bool(sub.is_automatic);
-    w.Bool(sub.returns_void);
-    w.U32(sub.return_slot);
-    w.U32(sub.return_width);
-    w.Bool(sub.return_signed);
-    w.Bool(sub.return_four_state);
-    w.Bool(sub.return_is_real);
-    w.Bool(sub.return_is_shortreal);
-    w.Bool(sub.is_dpi_import);
-    w.Bool(sub.dpi_is_context);
-    w.Str(sub.dpi_c_name);
-    w.U32(sub.dpi_scope.raw);
-    w.U32(sub.owner_scope.raw);
-    w.U8(static_cast<uint8_t>(sub.return_dpi_type));
-    w.U32(static_cast<uint32_t>(sub.args.size()));
-    for (const auto& arg : sub.args) {
-      w.Str(arg.name);
-      w.U8(static_cast<uint8_t>(arg.dir));
-      w.Bool(arg.is_const);
-      w.U32(arg.local_slot);
-      w.U32(arg.width);
-      w.Bool(arg.is_signed);
-      w.Bool(arg.four_state);
-      w.Bool(arg.is_real);
-      w.Bool(arg.is_shortreal);
-      w.Bool(arg.is_open_array);
-      w.U8(static_cast<uint8_t>(arg.dpi_type));
-    }
-    w.U32(static_cast<uint32_t>(sub.locals.size()));
-    for (const auto& lm : sub.locals) {
-      WriteLocalMeta(w, lm);
-    }
-    w.U32(static_cast<uint32_t>(sub.body.size()));
-    for (const auto& st : sub.body) {
-      SVPP_RETURN_IF_ERROR(WriteStmt(w, st.get()));
-    }
-    w.Loc(sub.loc);
+    SVPP_RETURN_IF_ERROR(WriteSubprogram(w, sub));
   }
   w.U32(static_cast<uint32_t>(d.dpi_exports.size()));
   for (const auto& ex : d.dpi_exports) {
@@ -392,45 +352,13 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     w.U32(ex.subprogram_id);
     w.U32(ex.scope.raw);
   }
+  w.U32(static_cast<uint32_t>(d.assertions.size()));
+  for (const auto& a : d.assertions) {
+    SVPP_RETURN_IF_ERROR(WriteConcurrentAssert(w, a));
+  }
   w.U32(static_cast<uint32_t>(d.processes.size()));
   for (const auto& p : d.processes) {
-    w.U32(p.id.raw);
-    w.U32(p.scope.raw);
-    w.U8(static_cast<uint8_t>(p.kind));
-    w.Bool(p.is_reactive);
-    w.U32(static_cast<uint32_t>(p.sensitivity.size()));
-    for (const auto& s : p.sensitivity) {
-      w.U32(s.signal.raw);
-      w.U8(static_cast<uint8_t>(s.edge));
-      SVPP_RETURN_IF_ERROR(WriteExpr(w, s.iff_expr.get()));
-    }
-    w.U32(static_cast<uint32_t>(p.locals.size()));
-    for (const auto& lm : p.locals) {
-      WriteLocalMeta(w, lm);
-    }
-    SVPP_RETURN_IF_ERROR(WriteStmt(w, p.body.get()));
-    SVPP_RETURN_IF_ERROR(WriteExpr(w, p.cont_rhs.get()));
-    w.Bool(p.cont_net_target.has_value());
-    if (const auto& nt = p.cont_net_target; nt.has_value()) {
-      w.U32(nt->net.raw);
-      w.U32(nt->driver.raw);
-      w.U32(nt->slice_lsb);
-      w.U32(nt->width);
-    }
-    SVPP_RETURN_IF_ERROR(WriteGateSpec(w, p.gate_spec));
-    w.U32(static_cast<uint32_t>(p.read_signals.size()));
-    for (SignalId sid : p.read_signals) {
-      w.U32(sid.raw);
-    }
-    w.U32(static_cast<uint32_t>(p.read_arrays.size()));
-    for (ArrayId aid : p.read_arrays) {
-      w.U32(aid.raw);
-    }
-    w.U32(static_cast<uint32_t>(p.write_signals.size()));
-    for (SignalId sid : p.write_signals) {
-      w.U32(sid.raw);
-    }
-    w.Loc(p.loc);
+    SVPP_RETURN_IF_ERROR(WriteProcess(w, p));
   }
   return OkStatus();
 }
@@ -439,16 +367,17 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
   ir::SimDesign d;
   d.timescale.unit_exp = r.I32();
   d.timescale.precision_exp = r.I32();
-  const uint32_t nf = r.U32();
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nf, ReadCount(r, kMaxCacheElements, "invalid files count"));
   d.files.resize(nf);
-  for (uint32_t i = 0; i < nf; ++i) {
+  for (uint32_t i = 0; i < nf && r.ok; ++i) {
     d.files[i].id = r.U32();
     d.files[i].path = r.Str();
     d.files[i].ip_protected = r.Bool();
   }
-  const uint32_t nsc = r.U32();
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nsc,
+                        ReadCount(r, kMaxCacheElements, "invalid scopes count"));
   d.scopes.resize(nsc);
-  for (uint32_t i = 0; i < nsc; ++i) {
+  for (uint32_t i = 0; i < nsc && r.ok; ++i) {
     auto& sc = d.scopes[i];
     sc.id = ScopeId(r.U32());
     sc.parent = ScopeId(r.U32());
@@ -460,69 +389,83 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     sc.has_timescale = r.Bool();
     sc.is_program = r.Bool();
     sc.is_checker = r.Bool();
-    for (uint32_t j = 0, nc = r.U32(); j < nc; ++j) {
+    sc.ip_protected = r.Bool();
+    sc.ip_rights.allow_waveform = r.Bool();
+    sc.ip_rights.allow_vpi = r.Bool();
+    sc.ip_rights.allow_debug = r.Bool();
+    sc.ip_rights.error_handling = ReadEnum<ir::IpErrorHandling, ir::IpErrorHandling::kPlain>(r);
+    SVPP_ASSIGN_OR_RETURN(const uint32_t nvp,
+                          ReadCount(r, kMaxCacheElements, "invalid viewport count"));
+    sc.ip_rights.viewport_signals.reserve(nvp);
+    for (uint32_t j = 0; j < nvp && r.ok; ++j) {
+      sc.ip_rights.viewport_signals.push_back(r.Str());
+    }
+    SVPP_ASSIGN_OR_RETURN(const uint32_t nc,
+                          ReadCount(r, kMaxCacheElements, "invalid children count"));
+    sc.children.reserve(nc);
+    for (uint32_t j = 0; j < nc && r.ok; ++j) {
       sc.children.emplace_back(r.U32());
     }
-    for (uint32_t j = 0, ns = r.U32(); j < ns; ++j) {
+    SVPP_ASSIGN_OR_RETURN(const uint32_t ns,
+                          ReadCount(r, kMaxCacheElements, "invalid scope signals count"));
+    sc.signals.reserve(ns);
+    for (uint32_t j = 0; j < ns && r.ok; ++j) {
       sc.signals.emplace_back(r.U32());
     }
-    for (uint32_t j = 0, na = r.U32(); j < na; ++j) {
+    SVPP_ASSIGN_OR_RETURN(const uint32_t nsa,
+                          ReadCount(r, kMaxCacheElements, "invalid scope signal_aliases count"));
+    sc.signal_aliases.reserve(nsa);
+    for (uint32_t j = 0; j < nsa && r.ok; ++j) {
+      sc.signal_aliases.push_back(r.U32());
+    }
+    SVPP_ASSIGN_OR_RETURN(const uint32_t na,
+                          ReadCount(r, kMaxCacheElements, "invalid scope arrays count"));
+    sc.arrays.reserve(na);
+    for (uint32_t j = 0; j < na && r.ok; ++j) {
       sc.arrays.emplace_back(r.U32());
     }
-    const uint32_t nlp = r.U32();
-    if (!r.ok || nlp > kMaxCacheElements) {
-      return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache localparam count invalid"));
-    }
+    SVPP_ASSIGN_OR_RETURN(const uint32_t nlp,
+                          ReadCount(r, kMaxCacheElements, "invalid localparam count"));
+    sc.localparams.reserve(nlp);
     for (uint32_t j = 0; j < nlp && r.ok; ++j) {
       std::string lp_name = r.Str();
       sc.localparams.emplace_back(std::move(lp_name), r.Logic());
     }
-    d.scope_by_path[sc.full_path] = sc.id;
-  }
-  const uint32_t nsig = r.U32();
-  d.signals.resize(nsig);
-  for (uint32_t i = 0; i < nsig; ++i) {
-    auto& s = d.signals[i];
-    s.id = SignalId(r.U32());
-    s.scope = ScopeId(r.U32());
-    s.name = r.Str();
-    s.full_path = r.Str();
-    s.width = r.U32();
-    s.msb = r.I32();
-    s.lsb = r.I32();
-    s.is_signed = r.Bool();
-    s.four_state = r.Bool();
-    s.net_kind = static_cast<NetKind>(r.U8());
-    s.hvl_kind = static_cast<ir::HvlKind>(r.U8());
-    s.is_port = r.Bool();
-    s.is_input_port = r.Bool();
-    s.is_inout = r.Bool();
-    s.init_val = r.Logic();
-    s.backing_net = NetId(r.U32());
-    s.loc = r.Loc();
-    s.is_real = r.Bool();
-    s.is_shortreal = r.Bool();
-    s.is_user_nettype = r.Bool();
-    s.is_const = r.Bool();
-    const uint32_t nsf = r.U32();
-    if (!r.ok || nsf > kMaxCacheElements) {
-      return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache struct field count invalid"));
+    SVPP_ASSIGN_OR_RETURN(const uint32_t nsp,
+                          ReadCount(r, kMaxCacheElements, "invalid scope subprograms count"));
+    sc.subprograms.reserve(nsp);
+    for (uint32_t j = 0; j < nsp && r.ok; ++j) {
+      std::string k = r.Str();
+      sc.subprograms.emplace(std::move(k), r.U32());
     }
-    for (uint32_t j = 0; j < nsf && r.ok; ++j) {
-      ir::StructFieldInfo sf;
-      sf.name = r.Str();
-      sf.lsb_offset = r.U32();
-      sf.width = r.U32();
-      sf.is_signed = r.Bool();
-      sf.four_state = r.Bool();
-      sf.is_real = r.Bool();
-      s.struct_fields.push_back(std::move(sf));
-    }
-    d.signal_by_path[s.full_path] = s.id;
   }
-  const uint32_t narr = r.U32();
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nsig,
+                        ReadCount(r, kMaxCacheElements, "invalid signals count"));
+  d.signals.reserve(nsig);
+  for (uint32_t i = 0; i < nsig && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto s, ReadSignal(r));
+    d.signals.push_back(std::move(s));
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nal,
+                        ReadCount(r, kMaxCacheElements, "invalid signal_aliases count"));
+  d.signal_aliases.reserve(nal);
+  for (uint32_t i = 0; i < nal && r.ok; ++i) {
+    ir::SimSignalAlias al;
+    al.scope = ScopeId(r.U32());
+    al.name = r.Str();
+    al.full_path = r.Str();
+    al.target = SignalId(r.U32());
+    al.net_kind = ReadEnum<NetKind, NetKind::kTrireg>(r);
+    al.is_port = r.Bool();
+    al.is_input_port = r.Bool();
+    al.is_inout = r.Bool();
+    al.ip_protected = r.Bool();
+    d.signal_aliases.push_back(std::move(al));
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t narr,
+                        ReadCount(r, kMaxCacheElements, "invalid arrays count"));
   d.arrays.resize(narr);
-  for (uint32_t i = 0; i < narr; ++i) {
+  for (uint32_t i = 0; i < narr && r.ok; ++i) {
     auto& a = d.arrays[i];
     a.id = ArrayId(r.U32());
     a.scope = ScopeId(r.U32());
@@ -531,8 +474,10 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     a.elem_width = r.U32();
     a.elem_signed = r.Bool();
     a.elem_four_state = r.Bool();
-    a.hvl_elem_kind = static_cast<ir::HvlKind>(r.U8());
-    for (uint32_t j = 0, nd = r.U32(); j < nd; ++j) {
+    a.hvl_elem_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+    SVPP_ASSIGN_OR_RETURN(const uint32_t nd, ReadCount(r, 64u, "invalid array dims count"));
+    a.dims.reserve(nd);
+    for (uint32_t j = 0; j < nd && r.ok; ++j) {
       ir::ArrayDimInfo dm;
       dm.left = r.I32();
       dm.right = r.I32();
@@ -542,21 +487,22 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     a.total_elems = r.U32();
     a.elem_init = r.Logic();
     a.loc = r.Loc();
-    d.array_by_path[a.full_path] = a.id;
+    a.ip_protected = r.Bool();
   }
-  const uint32_t nnet = r.U32();
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nnet, ReadCount(r, kMaxCacheElements, "invalid nets count"));
   d.nets.resize(nnet);
-  for (uint32_t i = 0; i < nnet; ++i) {
+  for (uint32_t i = 0; i < nnet && r.ok; ++i) {
     auto& net = d.nets[i];
     net.id = NetId(r.U32());
     net.signal = SignalId(r.U32());
-    net.kind = static_cast<NetKind>(r.U8());
+    net.kind = ReadEnum<NetKind, NetKind::kTrireg>(r);
     net.width = r.U32();
     net.is_real = r.Bool();
-    if (r.Bool()) {
-      net.resolution_fn = r.U32();
-    }
-    for (uint32_t j = 0, nd = r.U32(); j < nd; ++j) {
+    net.resolution_fn = ReadOptU32(r);
+    SVPP_ASSIGN_OR_RETURN(const uint32_t nd,
+                          ReadCount(r, kMaxCacheElements, "invalid net drivers count"));
+    net.drivers.reserve(nd);
+    for (uint32_t j = 0; j < nd && r.ok; ++j) {
       ir::NetDriverSlot ds;
       ds.id = DriverId(r.U32());
       ds.bit_lsb = r.U32();
@@ -565,108 +511,90 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
       net.drivers.push_back(ds);
     }
   }
-  const uint32_t nsub = r.U32();
-  d.subprograms.resize(nsub);
-  for (uint32_t i = 0; i < nsub; ++i) {
-    auto& sub = d.subprograms[i];
-    sub.id = r.U32();
-    sub.full_path = r.Str();
-    sub.timescale.unit_exp = r.I32();
-    sub.timescale.precision_exp = r.I32();
-    sub.has_timescale = r.Bool();
-    sub.is_task = r.Bool();
-    sub.is_automatic = r.Bool();
-    sub.returns_void = r.Bool();
-    sub.return_slot = r.U32();
-    sub.return_width = r.U32();
-    sub.return_signed = r.Bool();
-    sub.return_four_state = r.Bool();
-    sub.return_is_real = r.Bool();
-    sub.return_is_shortreal = r.Bool();
-    sub.is_dpi_import = r.Bool();
-    sub.dpi_is_context = r.Bool();
-    sub.dpi_c_name = r.Str();
-    sub.dpi_scope = ScopeId(r.U32());
-    sub.owner_scope = ScopeId(r.U32());
-    sub.return_dpi_type = static_cast<ir::DpiTypeKind>(r.U8());
-    for (uint32_t j = 0, na = r.U32(); j < na; ++j) {
-      ir::SubprogramArgMeta arg;
-      arg.name = r.Str();
-      arg.dir = static_cast<ir::ArgDir>(r.U8());
-      arg.is_const = r.Bool();
-      arg.local_slot = r.U32();
-      arg.width = r.U32();
-      arg.is_signed = r.Bool();
-      arg.four_state = r.Bool();
-      arg.is_real = r.Bool();
-      arg.is_shortreal = r.Bool();
-      arg.is_open_array = r.Bool();
-      arg.dpi_type = static_cast<ir::DpiTypeKind>(r.U8());
-      sub.args.push_back(std::move(arg));
-    }
-    for (uint32_t j = 0, nl = r.U32(); j < nl && r.ok; ++j) {
-      sub.locals.push_back(ReadLocalMeta(r));
-    }
-    for (uint32_t j = 0, nb = r.U32(); j < nb; ++j) {
-      SVPP_ASSIGN_OR_RETURN(auto st, ReadStmt(r));
-      sub.body.push_back(std::move(st));
-    }
-    sub.loc = r.Loc();
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nenum,
+                        ReadCount(r, kMaxCacheElements, "invalid enums count"));
+  d.enums.reserve(nenum);
+  for (uint32_t i = 0; i < nenum && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto e, ReadEnumDef(r));
+    d.enums.push_back(std::move(e));
   }
-  const uint32_t nex = r.U32();
+  SVPP_ASSIGN_OR_RETURN(const uint32_t ncls,
+                        ReadCount(r, kMaxCacheElements, "invalid classes count"));
+  d.classes.reserve(ncls);
+  for (uint32_t i = 0; i < ncls && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto c, ReadClassDef(r));
+    d.classes.push_back(std::move(c));
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t ncbn,
+                        ReadCount(r, kMaxCacheElements, "invalid class_by_name count"));
+  d.class_by_name.reserve(ncbn);
+  for (uint32_t i = 0; i < ncbn && r.ok; ++i) {
+    std::string k = r.Str();
+    d.class_by_name.emplace(std::move(k), ClassId(r.U32()));
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t ncc,
+                        ReadCount(r, kMaxCacheElements, "invalid constraint_classes count"));
+  d.constraint_classes.reserve(ncc);
+  for (uint32_t i = 0; i < ncc && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto cc, ReadConstraintClass(r));
+    d.constraint_classes.push_back(std::move(cc));
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t ncg,
+                        ReadCount(r, kMaxCacheElements, "invalid covergroups count"));
+  d.covergroups.reserve(ncg);
+  for (uint32_t i = 0; i < ncg && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto cg, ReadCovergroup(r));
+    d.covergroups.push_back(std::move(cg));
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t ncgbn,
+                        ReadCount(r, kMaxCacheElements, "invalid covergroup_by_name count"));
+  d.covergroup_by_name.reserve(ncgbn);
+  for (uint32_t i = 0; i < ncgbn && r.ok; ++i) {
+    std::string k = r.Str();
+    d.covergroup_by_name.emplace(std::move(k), r.U32());
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t ncb,
+                        ReadCount(r, kMaxCacheElements, "invalid clockings count"));
+  d.clockings.reserve(ncb);
+  for (uint32_t i = 0; i < ncb && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto cb, ReadClockingBlock(r));
+    d.clockings.push_back(std::move(cb));
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nsub,
+                        ReadCount(r, kMaxCacheElements, "invalid subprograms count"));
+  d.subprograms.reserve(nsub);
+  for (uint32_t i = 0; i < nsub && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto sub, ReadSubprogram(r));
+    d.subprograms.push_back(std::move(sub));
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nex,
+                        ReadCount(r, kMaxCacheElements, "invalid dpi_exports count"));
   d.dpi_exports.resize(nex);
-  for (uint32_t i = 0; i < nex; ++i) {
+  for (uint32_t i = 0; i < nex && r.ok; ++i) {
     d.dpi_exports[i].c_name = r.Str();
     d.dpi_exports[i].sv_name = r.Str();
     d.dpi_exports[i].subprogram_id = r.U32();
     d.dpi_exports[i].scope = ScopeId(r.U32());
   }
-  const uint32_t np = r.U32();
-  d.processes.resize(np);
-  for (uint32_t i = 0; i < np; ++i) {
-    auto& p = d.processes[i];
-    p.id = ProcessId(r.U32());
-    p.scope = ScopeId(r.U32());
-    p.kind = static_cast<ir::SimProcessKind>(r.U8());
-    p.is_reactive = r.Bool();
-    for (uint32_t j = 0, ns = r.U32(); j < ns; ++j) {
-      ir::Sensitivity s;
-      s.signal = SignalId(r.U32());
-      s.edge = static_cast<ir::IrEdge>(r.U8());
-      SVPP_ASSIGN_OR_RETURN(auto iff, ReadExpr(r));
-      if (iff != nullptr) {
-        s.iff_expr = std::shared_ptr<ir::IrExpr>(std::move(iff));
-      }
-      p.sensitivity.push_back(std::move(s));
-    }
-    for (uint32_t j = 0, nl = r.U32(); j < nl && r.ok; ++j) {
-      p.locals.push_back(ReadLocalMeta(r));
-    }
-    SVPP_ASSIGN_OR_RETURN(p.body, ReadStmt(r));
-    SVPP_ASSIGN_OR_RETURN(p.cont_rhs, ReadExpr(r));
-    if (r.Bool()) {
-      ir::NetDriverTarget nt;
-      nt.net = NetId(r.U32());
-      nt.driver = DriverId(r.U32());
-      nt.slice_lsb = r.U32();
-      nt.width = r.U32();
-      p.cont_net_target = nt;
-    }
-    SVPP_ASSIGN_OR_RETURN(p.gate_spec, ReadGateSpec(r));
-    for (uint32_t j = 0, nrs = r.U32(); j < nrs; ++j) {
-      p.read_signals.emplace_back(r.U32());
-    }
-    for (uint32_t j = 0, nra = r.U32(); j < nra; ++j) {
-      p.read_arrays.emplace_back(r.U32());
-    }
-    for (uint32_t j = 0, nws = r.U32(); j < nws; ++j) {
-      p.write_signals.emplace_back(r.U32());
-    }
-    p.loc = r.Loc();
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nas,
+                        ReadCount(r, kMaxCacheElements, "invalid assertions count"));
+  d.assertions.reserve(nas);
+  for (uint32_t i = 0; i < nas && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto a, ReadConcurrentAssert(r));
+    d.assertions.push_back(std::move(a));
   }
-  if (!r.ok) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "corrupt or truncated IR cache payload"));
+  SVPP_ASSIGN_OR_RETURN(const uint32_t np,
+                        ReadCount(r, kMaxCacheElements, "invalid processes count"));
+  d.processes.reserve(np);
+  for (uint32_t i = 0; i < np && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto p, ReadProcess(r));
+    d.processes.push_back(std::move(p));
   }
+  if (!r.ok || r.pos != r.data.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, "corrupt, truncated, or trailing bytes in IR cache payload"));
+  }
+  d.RebuildPathIndices();
   ir::PrecomputeExprTypes(d);
   return d;
 }

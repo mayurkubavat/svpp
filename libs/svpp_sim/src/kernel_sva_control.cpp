@@ -159,8 +159,8 @@ bool MatchesScopeList(const ir::SimDesign& design, ScopeId cand_scope, std::stri
       }
       continue;
     }
-    if (const auto sit = design.scope_by_path.find(tp); sit != design.scope_by_path.end()) {
-      if (const auto d = ScopeRelativeDepth(design, sit->second, cand_scope);
+    if (const auto sc = design.FindScope(tp); sc.has_value()) {
+      if (const auto d = ScopeRelativeDepth(design, *sc, cand_scope);
           d.has_value() && depth_ok(*d)) {
         return true;
       }
@@ -399,7 +399,7 @@ void Kernel::Impl::ExecAssertControlStmt(const ir::SimDesign& design, StateBuffe
 
   // 2b. Per-label targets (when user targets a specific immediate/deferred assertion by name).
   for (const std::string& tp : node.target_paths) {
-    if (tp != "$root" && !design.scope_by_path.contains(tp)) {
+    if (tp != "$root" && !design.FindScope(tp).has_value()) {
       (void)ApplyControlType(imm_assert_label_ctl[tp], ctrl_type);
     }
   }
@@ -411,7 +411,7 @@ void Kernel::Impl::ExecAssertControlStmt(const ir::SimDesign& design, StateBuffe
         if (e.stmt == nullptr) {
           return false;
         }
-        const auto* as = std::get_if<ir::AssertIrStmt>(&e.stmt->node);
+        const auto* as = ir::GetBoxedIf<ir::AssertIrStmt>(e.stmt->node);
         if (as == nullptr) {
           return false;
         }

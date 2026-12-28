@@ -542,7 +542,7 @@ void Kernel::Impl::SnapshotStdRandArrays(const ir::SimDesign& design, const Stat
     const ir::IrLvalue& lv = re.std_targets[i];
     const uint32_t ew = std::max<uint32_t>(1u, decl.elem_width);
     std::vector<Logic4> elems;
-    if (const auto* al = std::get_if<ir::ArrayLval>(&lv.target);
+    if (const auto* al = ir::GetBoxedIf<ir::ArrayLval>(lv.target);
         al != nullptr && al->indices.empty() && al->array.IsValid() &&
         al->array.Index() < design.arrays.size()) {
       const ir::SimArray& sa = design.arrays[al->array.Index()];
@@ -581,7 +581,7 @@ void Kernel::Impl::SnapshotStdRandArrays(const ir::SimDesign& design, const Stat
       if (const auto sv = ReadEffectiveSignal(state, sl->signal); sv.has_value()) {
         dh = static_cast<uint32_t>(sv->ToU64().value_or(0));
       }
-    } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lv.target);
+    } else if (const auto* ofl = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target);
                ofl != nullptr && ofl->obj_expr != nullptr) {
       const EvalVal ov = EvalExpr(design, state, *ofl->obj_expr, locals, now, rec_depth + 1);
       const ObjectId oid(static_cast<uint32_t>(ov.logic.ToU64().value_or(0)));
@@ -638,8 +638,8 @@ void Kernel::Impl::WritebackStdRandTargets(const ir::SimDesign& design, StateBuf
     const bool is_arr = (i < re.std_target_decls.size() && re.std_target_decls[i].is_array);
     if (!is_arr) {
       const ir::IrLvalue& lv = re.std_targets[i];
-      const bool is_whole_arr = std::holds_alternative<ir::ArrayLval>(lv.target) &&
-                                std::get<ir::ArrayLval>(lv.target).indices.empty();
+      const auto* whole_al = ir::GetBoxedIf<ir::ArrayLval>(lv.target);
+      const bool is_whole_arr = whole_al != nullptr && whole_al->indices.empty();
       if (lv.hvl_kind != ir::HvlKind::kNone || lv.is_real || is_whole_arr) {
         continue;
       }
@@ -657,7 +657,7 @@ void Kernel::Impl::WritebackStdRandTargets(const ir::SimDesign& design, StateBuf
     const ir::IrLvalue& lv = re.std_targets[i];
     const uint32_t ew = std::max<uint32_t>(1u, decl.elem_width);
     const std::vector<Logic4>& vals = ait->second;
-    if (const auto* al = std::get_if<ir::ArrayLval>(&lv.target);
+    if (const auto* al = ir::GetBoxedIf<ir::ArrayLval>(lv.target);
         al != nullptr && al->indices.empty() && al->array.IsValid() &&
         al->array.Index() < design.arrays.size()) {
       const ir::SimArray& sa = design.arrays[al->array.Index()];
@@ -699,7 +699,7 @@ void Kernel::Impl::WritebackStdRandTargets(const ir::SimDesign& design, StateBuf
       if (sl->signal.Index() < design.signals.size()) {
         qcap = design.signals[sl->signal.Index()].queue_capacity;
       }
-    } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lv.target);
+    } else if (const auto* ofl = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target);
                ofl != nullptr && ofl->obj_expr != nullptr) {
       const EvalVal ov = EvalExpr(design, state, *ofl->obj_expr, target_locs, now, rec_depth + 1);
       const ObjectId oid(static_cast<uint32_t>(ov.logic.ToU64().value_or(0)));

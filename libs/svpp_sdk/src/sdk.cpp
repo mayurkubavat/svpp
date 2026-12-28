@@ -190,12 +190,12 @@ std::optional<SignalSnapshot> Session::ReadSignal(std::string_view signal_path) 
     return std::nullopt;
   }
   const ir::SimDesign& design = *impl_->design;
-  const auto it = design.signal_by_path.find(std::string(signal_path));
-  if (it == design.signal_by_path.end()) {
+  const auto sid = design.FindSignal(signal_path);
+  if (!sid.has_value()) {
     return std::nullopt;
   }
-  const ir::SimSignal& meta = design.signals[it->second.Index()];
-  const auto vr = impl_->kernel->State().ReadEffective(it->second);
+  const ir::SimSignal& meta = design.signals[sid->Index()];
+  const auto vr = impl_->kernel->State().ReadEffective(*sid);
   if (!vr.has_value()) {
     return std::nullopt;
   }

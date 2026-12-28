@@ -98,7 +98,7 @@ std::vector<std::optional<Kernel::Impl::RefBinding>> Kernel::Impl::BuildRefBindi
       continue;
     }
     // Queue element `ref` captures a stable element token so later push/pop shifts stay bound.
-    if (const auto* idx = std::get_if<ir::HvlIndexLval>(&lv.target);
+    if (const auto* idx = ir::GetBoxedIf<ir::HvlIndexLval>(lv.target);
         idx && idx->kind == ir::HvlKind::kQueue) {
       const auto* caller = sync_caller_locals ? sync_caller_locals : caller_locals_for_calls_;
       static const std::vector<Logic4> empty;
@@ -210,19 +210,22 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
             return EvalVal{.is_string = false, .logic = std::move(v)};
           }
           return EvalVal{.is_string = false, .logic = Logic4::AllX(t.width, t.is_signed)};
-        } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
-          const ir::SimArray& arr = design.arrays[t.array.Index()];
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ArrayLval>>) {
+          if (t == nullptr) {
+            return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+          }
+          const ir::SimArray& arr = design.arrays[t->array.Index()];
           const auto lin =
-              EvalArrayLinearIndex(design, state, arr, t.indices, locs, now, rec_depth + 1);
+              EvalArrayLinearIndex(design, state, arr, t->indices, locs, now, rec_depth + 1);
           if (!lin.has_value()) {
             return EvalVal{.is_string = false,
                            .logic = Logic4::AllX(arr.elem_width, arr.elem_signed)};
           }
-          Logic4 v =
-              ReadArrayElemWithOverlay(state, t.array, *lin).value_or(Logic4::AllX(arr.elem_width));
-          if (t.slice.has_value()) {
+          Logic4 v = ReadArrayElemWithOverlay(state, t->array, *lin)
+                         .value_or(Logic4::AllX(arr.elem_width));
+          if (t->slice.has_value()) {
             const ResolvedBitSlice r =
-                ResolveBitSliceChain(*t.slice, v.Width(), [&](const ir::IrExpr& e) {
+                ResolveBitSliceChain(*t->slice, v.Width(), [&](const ir::IrExpr& e) {
                   return EvalExpr(design, state, e, locs, now, rec_depth + 1).logic;
                 });
             v = r.unknown ? Logic4::AllX(r.width, rb.lval->is_signed)
@@ -230,13 +233,16 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
                                                 rb.lval->is_signed);
           }
           return EvalVal{.is_string = false, .logic = std::move(v)};
-        } else if constexpr (std::is_same_v<T, ir::ObjFieldLval>) {
-          ir::ObjFieldReadIrExpr rd{.obj_expr = nullptr, .field_name = t.field_name};
-          const EvalVal base = EvalExpr(design, state, *t.obj_expr, locs, now, rec_depth + 1);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ObjFieldLval>>) {
+          if (t == nullptr) {
+            return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+          }
+          ir::ObjFieldReadIrExpr rd{.obj_expr = nullptr, .field_name = t->field_name};
+          const EvalVal base = EvalExpr(design, state, *t->obj_expr, locs, now, rec_depth + 1);
           const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
           if (const auto* obj = hvl_heap.GetObject(ObjectId(raw_h)); obj != nullptr) {
             const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
-            if (const auto fit = cdef.field_index.find(t.field_name);
+            if (const auto fit = cdef.field_index.find(t->field_name);
                 fit != cdef.field_index.end()) {
               const HvlValue& fv = obj->fields[fit->second];
               return EvalVal{.is_string = fv.is_string, .logic = fv.bits, .str = fv.str};
@@ -257,7 +263,7 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
 
 void Kernel::Impl::WriteRefBinding(const ir::SimDesign& design, StateBuffer& state,
                                    const RefBinding& rb,
-                                   const std::optional<ir::BitSliceTarget>& slice,
+                                   const ir::OptionalBox<ir::BitSliceTarget>& slice,
                                    const Logic4& rhs, std::optional<std::string_view> rhs_str,
                                    const std::vector<Logic4>& locals, uint64_t now,
                                    ProcessId driver, ir::HvlKind rhs_hvl_kind) {

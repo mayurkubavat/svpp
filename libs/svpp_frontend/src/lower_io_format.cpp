@@ -445,9 +445,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerIoAndTimeStmt(
         ts.target_scope = scopes_[*target_idx].scope_id;
       } else if (const auto* id = std::get_if<lang::IdentExpr>(&call.args[0]->node);
                  id != nullptr) {
-        if (const auto it = design_.scope_by_path.find(id->name);
-            it != design_.scope_by_path.end()) {
-          ts.target_scope = it->second;
+        if (const auto sid = design_.FindScope(id->name); sid.has_value()) {
+          ts.target_scope = *sid;
         }
       }
     }
@@ -491,9 +490,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerIoAndTimeStmt(
           continue;
         }
         if (const auto* id = std::get_if<lang::IdentExpr>(&a->node); id != nullptr) {
-          if (const auto it = design_.scope_by_path.find(id->name);
-              it != design_.scope_by_path.end()) {
-            ts.target_scope = it->second;
+          if (const auto sid = design_.FindScope(id->name); sid.has_value()) {
+            ts.target_scope = *sid;
             ts.args.push_back(nullptr);
             continue;
           }
@@ -567,8 +565,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerIoAndTimeStmt(
         if (raw_path.empty()) {
           continue;
         }
-        if (design_.scope_by_path.contains(raw_path) || design_.signal_by_path.contains(raw_path) ||
-            design_.array_by_path.contains(raw_path)) {
+        if (design_.FindScope(raw_path).has_value() || design_.FindSignal(raw_path).has_value() ||
+            design_.FindArray(raw_path).has_value()) {
           dc.target_paths.push_back(raw_path);
         } else if (sidx.has_value() && *sidx < scopes_.size()) {
           const std::string qualified =

@@ -135,7 +135,7 @@ void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuff
   const DpiOpenArrayData& oa = in_val.open_array;
 
   // Case 1: Fixed unpacked `SimArray` target.
-  if (const auto* alv = std::get_if<ir::ArrayLval>(&lv.target);
+  if (const auto* alv = ir::GetBoxedIf<ir::ArrayLval>(lv.target);
       alv != nullptr && alv->indices.empty() && alv->array.IsValid() &&
       alv->array.Index() < design.arrays.size()) {
     const ir::SimArray& arr = design.arrays[alv->array.Index()];

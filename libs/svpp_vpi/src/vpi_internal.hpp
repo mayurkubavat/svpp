@@ -37,6 +37,7 @@ enum class HandleKind : uint8_t {
   kGenScopeArray,
   kGenScope,
   kSignal,
+  kSignalAlias,
   kBitSelect,
   kStructMember,
   kArray,
@@ -63,6 +64,7 @@ struct HandleObj {
   vpiHandle self_handle = nullptr;  ///< Tagged opaque `vpiHandle` encoding `(tag, slot, gen)`
   bool is_static = true;            ///< True for permanent structural handles
   bool in_use = true;               ///< False when sitting in `free_transient_slots`
+  bool from_collapsed_input_alias = false;  ///< True when derived from a collapsed input port alias
   std::vector<vpiHandle> iter_items;
   size_t iter_pos = 0;
 };
@@ -189,6 +191,7 @@ struct VpiSession::Impl final : public sim::PhaseHook,
   std::deque<HandleObj> static_handles;
   std::unordered_map<uint32_t, vpiHandle> scope_handles;
   std::unordered_map<uint32_t, vpiHandle> signal_handles;
+  std::vector<vpiHandle> alias_handles;
   std::unordered_map<uint32_t, vpiHandle> array_handles;
   std::vector<std::vector<vpiHandle>> scope_param_handles;
   std::unordered_map<std::string, vpiHandle> param_by_path;
@@ -375,6 +378,20 @@ struct VpiSession::Impl final : public sim::PhaseHook,
       if (obj.index < ctx.design.signals.size() && ctx.design.signals[obj.index].scope.IsValid()) {
         return IsScopeHierarchyVpiAllowed(ctx.design, ctx.design.signals[obj.index].scope,
                                           /*include_self=*/false);
+      }
+      return true;
+    }
+    case HandleKind::kSignalAlias: {
+      if (obj.index >= ctx.design.signal_aliases.size()) {
+        return false;
+      }
+      const ir::SimSignalAlias& alias = ctx.design.signal_aliases[obj.index];
+      if (alias.ip_protected || !ctx.design.IsSignalVpiAllowed(alias.target)) {
+        return false;
+      }
+      if (alias.scope.IsValid() &&
+          !IsScopeHierarchyVpiAllowed(ctx.design, alias.scope, /*include_self=*/false)) {
+        return false;
       }
       return true;
     }

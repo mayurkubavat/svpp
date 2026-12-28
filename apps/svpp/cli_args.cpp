@@ -342,6 +342,7 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   if (arg == "--vpi") {
     if (require_arg(arg)) {
       in.vpi_libs.push_back(ResolveCliLibPath(in.cli_cwd, argv[++i]));
+      in.comp_opts.preserve_port_signals = true;
     }
     return true;
   }
@@ -368,6 +369,7 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   if (arg == "--upf") {
     if (require_arg(arg)) {
       in.upf_path = ResolveCliPath(in.cli_cwd, argv[++i]);
+      in.comp_opts.preserve_port_signals = true;
     }
     return true;
   }
@@ -378,6 +380,7 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
                                                   "missing argument for option '--upf'"));
     } else {
       in.upf_path = ResolveCliPath(in.cli_cwd, p);
+      in.comp_opts.preserve_port_signals = true;
     }
     return true;
   }

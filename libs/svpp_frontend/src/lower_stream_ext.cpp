@@ -223,20 +223,21 @@ Status Lowerer::CheckStreamAssignment(const ir::IrLvalue& lhs, const ir::IrExpr&
                                       const LocalFrameBuilder* fb) const {
   // §11.4.14.3 permits padding a packed result and discarding surplus source
   // bits on unpack. The converse cases lose data or leave destinations unfilled.
-  const bool unpack = std::holds_alternative<ir::StreamLval>(lhs.target);
+  const bool unpack = std::holds_alternative<std::unique_ptr<ir::StreamLval>>(lhs.target);
   if (!unpack &&
       (!std::holds_alternative<ir::StreamIrExpr>(rhs.node) || lhs.hvl_kind != ir::HvlKind::kNone))
     return OkStatus();
   // Object fields can carry a handle-sized placeholder until the receiver
   // is resolved. Only compare statically known packed destination widths.
-  if (const auto* targets = std::get_if<ir::StreamLval>(&lhs.target)) {
+  if (const auto* targets = ir::GetBoxedIf<ir::StreamLval>(lhs.target)) {
     for (const auto& item : targets->items) {
       if (item.hvl_kind != ir::HvlKind::kNone ||
-          (item.lval && std::holds_alternative<ir::ObjFieldLval>(item.lval->target))) {
+          (item.lval &&
+           std::holds_alternative<std::unique_ptr<ir::ObjFieldLval>>(item.lval->target))) {
         return OkStatus();
       }
     }
-  } else if (std::holds_alternative<ir::ObjFieldLval>(lhs.target)) {
+  } else if (std::holds_alternative<std::unique_ptr<ir::ObjFieldLval>>(lhs.target)) {
     return OkStatus();
   }
   const auto bits = FixedStreamBits(design_, rhs, fb);
@@ -477,8 +478,9 @@ Result<ir::IrLvalue> Lowerer::LowerStreamLvalue(const lang::StreamExpr& se,
     item.lval = std::make_unique<ir::IrLvalue>(std::move(part_lv));
     slv.items.push_back(std::move(item));
   }
-  return ir::IrLvalue{
-      .target = std::move(slv), .width = std::max<uint32_t>(1u, total_w), .is_signed = false};
+  return ir::IrLvalue{.target = std::make_unique<ir::StreamLval>(std::move(slv)),
+                      .width = std::max<uint32_t>(1u, total_w),
+                      .is_signed = false};
 }
 
 bool Lowerer::IsCollectionLiteral(const lang::Expr& expr, ir::HvlKind kind) {
@@ -539,7 +541,7 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::Expr& expr,
       if (const auto it = fb->type_by_name.find(lm.name); it != fb->type_by_name.end())
         raw_elem_type = &it->second;
     }
-  } else if (const auto* field = std::get_if<ir::ObjFieldLval>(&lhs.target)) {
+  } else if (const auto* field = ir::GetBoxedIf<ir::ObjFieldLval>(lhs.target)) {
     const ClassId owner = resolve_owner(*field->obj_expr);
     const ir::ClassFieldMeta* meta = nullptr;
     if (owner.IsValid() && owner.Index() < design_.classes.size()) {
@@ -561,7 +563,7 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::Expr& expr,
                std::holds_alternative<lang::ConcatExpr>(expr.node)) {
       return LowerExpr(expr, sidx, fb, nullptr, pkg_ctx);
     }
-  } else if (const auto* hidx = std::get_if<ir::HvlIndexLval>(&lhs.target); hidx != nullptr) {
+  } else if (const auto* hidx = ir::GetBoxedIf<ir::HvlIndexLval>(lhs.target); hidx != nullptr) {
     auto infer_inner_assoc_key_is_string = [&](const lang::ResolvedType* rt) {
       if (rt != nullptr && !rt->unpacked_dims.empty() &&
           rt->unpacked_dims.front().kind == lang::RangeDim::Kind::kAssociative) {
@@ -767,7 +769,8 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(const lang::Expr& expr,
       SVPP_RETURN_IF_ERROR(append(*element));
     }
   }
-  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(clit), .loc = loc});
+  return std::make_unique<ir::IrExpr>(
+      ir::IrExpr{.node = std::make_unique<ir::CollectionLitIrExpr>(std::move(clit)), .loc = loc});
 }
 
 }  // namespace svpp::frontend::detail

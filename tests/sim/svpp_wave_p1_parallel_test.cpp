@@ -538,12 +538,16 @@ TEST(SvppWaveP1ParallelTest, PendingCycleDrivesPerClockBucketing) {
     AssignIrStmt asgn;
     asgn.lhs.width = 8u;
     asgn.lhs.four_state = true;
-    asgn.lhs.target = SignalLval{.signal = target, .clocking_block_id = cb_id};
+    asgn.lhs.target = SignalLval{.signal = target,
+                                 .clocking = std::make_unique<svpp::ir::ClockingDriveMeta>(
+                                     svpp::ir::ClockingDriveMeta{.block_id = cb_id})};
     asgn.rhs = make_const(8u, val);
     asgn.non_blocking = true;
-    asgn.intra_cycle_delay = make_const(32u, cycles);
-    asgn.intra_cycle_clk = clk;
-    asgn.intra_cycle_edge = IrEdge::kPosedge;
+    asgn.intra = std::make_unique<svpp::ir::AssignIntraDelay>(svpp::ir::AssignIntraDelay{
+        .cycle_delay = make_const(32u, cycles),
+        .cycle_clk = clk,
+        .cycle_edge = IrEdge::kPosedge,
+    });
     return std::make_unique<IrStmt>(IrStmt{.node = std::move(asgn), .loc = SourceLoc::Unknown()});
   };
   auto make_sig_write = [&](SignalId sig, uint32_t w, uint64_t val) -> IrStmtPtr {

@@ -565,7 +565,7 @@ void Lowerer::LowerNetStrengthAndDelays() {
     const double scale = ScopeUnitToPrecisionScale(design_, ctx.scope_id);
     for (const auto& [name, sid] : ctx.signals) {
       const ir::SimSignal& sig = design_.signals[sid.Index()];
-      if (sig.net_kind == NetKind::kVar) {
+      if (sig.scope != ctx.scope_id || sig.net_kind == NetKind::kVar) {
         continue;
       }
       const auto* rt = ctx.FindDirectSignalType(name);

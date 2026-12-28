@@ -10,7 +10,12 @@ add_library(
   src/kernel_fastpath.cpp
   src/kernel_parallel.cpp
   src/ir_cache_expr_codec.cpp
+  src/ir_cache_hvl_expr_codec.cpp
   src/ir_cache_stmt_codec.cpp
+  src/ir_cache_hvl_stmt_codec.cpp
+  src/ir_cache_crv_class_codec.cpp
+  src/ir_cache_crv_codec.cpp
+  src/ir_cache_sva_cov_codec.cpp
   src/ir_cache_serialize.cpp
   src/ir_native_codegen.cpp
   src/ir_sec_btor2.cpp

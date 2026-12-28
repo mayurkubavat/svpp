@@ -545,21 +545,22 @@ void Kernel::Impl::ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuf
                                            const ir::AssignIrStmt& stmt, const Logic4& rhs,
                                            const std::vector<Logic4>& locals, uint64_t now,
                                            ProcessId driver) {
-  const EvalVal cv = EvalExpr(design, state, *stmt.intra_cycle_delay, locals, now, 0);
+  const EvalVal cv = EvalExpr(design, state, *stmt.intra->cycle_delay, locals, now, 0);
   const uint64_t cycles = cv.logic.ToU64().value_or(0);
   SignalId target_sig = SignalId::Invalid();
   uint64_t oskew = 0;
-  SignalId clk_sig = stmt.intra_cycle_clk;
-  ir::IrEdge clk_edge = stmt.intra_cycle_edge;
+  SignalId clk_sig = stmt.intra->cycle_clk;
+  ir::IrEdge clk_edge = stmt.intra->cycle_edge;
 
   if (const auto* sl = std::get_if<ir::SignalLval>(&stmt.lhs.target); sl != nullptr) {
     target_sig = sl->signal;
-    oskew = sl->clocking_skew;
-    if (sl->clocking_block_id.has_value() && *sl->clocking_block_id < design.clockings.size()) {
-      clk_sig = design.clockings[*sl->clocking_block_id].clock_sig;
-      clk_edge = design.clockings[*sl->clocking_block_id].clock_edge;
+    oskew = sl->ClockingSkew();
+    if (const auto cbid = sl->ClockingBlockId();
+        cbid.has_value() && *cbid < design.clockings.size()) {
+      clk_sig = design.clockings[*cbid].clock_sig;
+      clk_edge = design.clockings[*cbid].clock_edge;
     }
-  } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&stmt.lhs.target); ofl != nullptr) {
+  } else if (const auto* ofl = ir::GetBoxedIf<ir::ObjFieldLval>(stmt.lhs.target); ofl != nullptr) {
     const EvalVal base = EvalExpr(design, state, *ofl->obj_expr, locals, now, 0);
     const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
     if (raw_h > 0u && (raw_h - 1u) < design.scopes.size()) {

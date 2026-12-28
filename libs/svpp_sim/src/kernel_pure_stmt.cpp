@@ -96,18 +96,22 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
                 .value = std::move(write_rhs),
             });
           }
-        } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
-          const ir::SimArray& arr = ctx.design.arrays[target.array.Index()];
-          const auto lin = EvalPureArrayIndex(ctx, arr, target.indices);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ArrayLval>>) {
+          if (target == nullptr) {
+            return;
+          }
+          const ir::ArrayLval& arr_lval = *target;
+          const ir::SimArray& arr = ctx.design.arrays[arr_lval.array.Index()];
+          const auto lin = EvalPureArrayIndex(ctx, arr, arr_lval.indices);
           if (!lin.has_value()) {
             return;
           }
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
           Logic4 write_rhs = rhs;
-          if (target.slice.has_value()) {
+          if (arr_lval.slice.has_value()) {
             const ResolvedBitSlice r =
-                ResolveBitSliceChain(*target.slice, arr.elem_width,
+                ResolveBitSliceChain(*arr_lval.slice, arr.elem_width,
                                      [&](const ir::IrExpr& e) { return EvalPureExpr(ctx, e); });
             if (r.unknown) {
               return;
@@ -126,7 +130,7 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
           if (non_blocking) {
             ctx.log.nba_arr_writes.push_back(SimWriteLog::NbaArrEntry{
                 .proc = ctx.pid,
-                .arr = target.array,
+                .arr = arr_lval.array,
                 .linear_idx = *lin,
                 .slice_lsb = slice_lsb,
                 .slice_width = slice_w,
@@ -137,19 +141,19 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
             if (!slice_lsb.has_value()) {
               full_val = ResizeForPureAssign(write_rhs, arr.elem_width, arr.elem_signed);
             } else {
-              const Logic4* prev_ov = ctx.FindArrayOverlay(target.array, *lin);
+              const Logic4* prev_ov = ctx.FindArrayOverlay(arr_lval.array, *lin);
               Logic4 base = prev_ov != nullptr ? *prev_ov
-                                               : ctx.state.ReadArrayElem(target.array, *lin)
+                                               : ctx.state.ReadArrayElem(arr_lval.array, *lin)
                                                      .value_or(Logic4::AllX(arr.elem_width));
               full_val = ApplySliceWrite(base, write_rhs, *slice_lsb, slice_w);
             }
             if (!arr.elem_four_state) {
               full_val = full_val.ToTwoState();
             }
-            ctx.PutArrayOverlay(target.array, *lin, full_val);
+            ctx.PutArrayOverlay(arr_lval.array, *lin, full_val);
             ctx.log.array_writes.push_back(SimWriteLog::ArrayWrite{
                 .proc = ctx.pid,
-                .arr = target.array,
+                .arr = arr_lval.array,
                 .linear_idx = *lin,
                 .slice_lsb = slice_lsb,
                 .slice_width = slice_w,

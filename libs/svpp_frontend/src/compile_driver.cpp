@@ -38,6 +38,14 @@ Result<uint32_t> AddSourceBufferWith1735(
     if (!dec.has_value()) {
       return std::unexpected(std::move(dec).error());
     }
+    const bool has_envelopes = !dec->envelopes.empty();
+    if (redacted_buffers != nullptr && has_envelopes && redacted_buffers->empty() &&
+        !sm.Files().empty()) {
+      redacted_buffers->reserve(sm.Files().size() + 1u);
+      for (const auto& f : sm.Files()) {
+        redacted_buffers->emplace_back(f.path, f.content);
+      }
+    }
     const uint32_t fid = sm.AddBuffer(virtual_path, std::move(dec->decrypted_source));
     if (ip_envelopes != nullptr) {
       for (ProtectedEnvelopeMeta& env : dec->envelopes) {
@@ -45,16 +53,15 @@ Result<uint32_t> AddSourceBufferWith1735(
         ip_envelopes->push_back(std::move(env));
       }
     }
-    if (redacted_buffers != nullptr) {
+    if (redacted_buffers != nullptr && (has_envelopes || !redacted_buffers->empty())) {
       redacted_buffers->emplace_back(std::move(virtual_path), std::move(dec->redacted_source));
     }
     return fid;
   }
-  const uint32_t fid = sm.AddBuffer(virtual_path, raw);
-  if (redacted_buffers != nullptr) {
-    redacted_buffers->emplace_back(std::move(virtual_path), std::move(raw));
+  if (redacted_buffers != nullptr && !redacted_buffers->empty()) {
+    redacted_buffers->emplace_back(virtual_path, raw);
   }
-  return fid;
+  return sm.AddBuffer(std::move(virtual_path), std::move(raw));
 }
 
 CompileResult RunCompilePipeline(
@@ -216,6 +223,9 @@ CompileResult RunCompilePipeline(
   if (!elab.has_value()) {
     return res;
   }
+  // Release elaboration-only library parse trees and stashed generate-binds before lowering.
+  cfg_state = {};
+  stashed_gen_binds = {};
   res.sema_partition_cache_hits = elab->partition_cache_hits;
   res.sema_partition_cache_misses = elab->partition_cache_misses;
 
@@ -245,7 +255,18 @@ CompileResult RunCompilePipeline(
   }
   // ElaboratedDesign retains $unit classes and subprograms but omits variable declarations.
   // Borrow the parsed items for lowering while the compilation unit is still alive.
-  detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics, options.vcs_compat_ops);
+  std::unordered_set<std::string> protected_mods;
+  if (ip_envelopes != nullptr) {
+    for (const ProtectedEnvelopeMeta& env : *ip_envelopes) {
+      for (const std::string& mn : env.module_names) {
+        protected_mods.insert(mn);
+      }
+    }
+  }
+  const bool has_upf_pkg =
+      std::ranges::any_of(cu->packages, [](const lang::PackageDecl& p) { return p.name == "UPF"; });
+  detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics, options.vcs_compat_ops,
+                          options.preserve_port_signals || has_upf_pkg, std::move(protected_mods));
   auto design = lowerer.Run(cu->unit_items, prepared.tokens, net_types, &prepared.directives);
   if (!design.has_value() || res.diagnostics.HasErrors()) {
     if (!res.diagnostics.HasErrors() && !design.has_value()) {

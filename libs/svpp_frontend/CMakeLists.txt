@@ -2,6 +2,8 @@ add_library(
   svpp_frontend STATIC
   src/compile_driver.cpp
   src/lower_scope.cpp
+  src/lower_port_prescan.cpp
+  src/lower_port_collapse.cpp
   src/lower_net_inout.cpp
   src/config_libmap.cpp
   src/config_libmap_resolve.cpp

@@ -26,6 +26,7 @@
 
 #include "svpp/frontend/lower.hpp"
 #include "svpp/sim/kernel.hpp"
+#include "svpp/sim/vcd.hpp"
 
 #ifdef SVPP_HAS_CRAVE
 #include "svpp/crave/crave_solver.hpp"
@@ -3118,6 +3119,333 @@ endmodule
   EXPECT_NE(r2->stdout_text.find("MEM:cafe1234:beef5678:1:a5"), std::string::npos)
       << r2->stdout_text;
   EXPECT_NE(r2->stdout_text.find("REL:12"), std::string::npos) << r2->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, PortFeedthroughCollapsingInputOutputAndIsolation) {
+  // (a) Multi-level input/output collapsing: preserves FindSignal, XMR, VCD aliases, and values
+  // while eliminating intermediate child port SimSignals and kContinuousAssign processes.
+  const std::string kMultiLevelSv = R"sv(
+module leaf(
+  input  logic [7:0] d_in,
+  output logic [7:0] d_out
+);
+  assign d_out = d_in + 8'h10;
+endmodule
+
+module mid(
+  input  logic [7:0] d_in,
+  output logic [7:0] d_out
+);
+  leaf u_leaf(.d_in(d_in), .d_out(d_out));
+endmodule
+
+module top;
+  logic [7:0] root_in = 8'h21;
+  logic [7:0] root_out;
+
+  mid u_mid(.d_in(root_in), .d_out(root_out));
+
+  initial begin
+    #5;
+    $display("T5:out=%h:xmr_in=%h:xmr_out=%h", root_out, top.u_mid.u_leaf.d_in,
+             top.u_mid.u_leaf.d_out);
+    root_in = 8'h45;
+    #5;
+    $display("T10:out=%h:xmr_in=%h:xmr_out=%h", root_out, top.u_mid.u_leaf.d_in,
+             top.u_mid.u_leaf.d_out);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto collapsed_comp =
+      svpp::frontend::CompileStringWithDiagnostics("port_collapse_a.sv", kMultiLevelSv);
+  ASSERT_TRUE(collapsed_comp.Ok() && collapsed_comp.design.has_value())
+      << FormatErrors(collapsed_comp);
+
+  svpp::frontend::CompileOptions preserved_opts;
+  preserved_opts.preserve_port_signals = true;
+  auto preserved_comp = svpp::frontend::CompileStringWithDiagnostics("port_collapse_a_preserved.sv",
+                                                                     kMultiLevelSv, preserved_opts);
+  ASSERT_TRUE(preserved_comp.Ok() && preserved_comp.design.has_value())
+      << FormatErrors(preserved_comp);
+
+  const auto& d_col = *collapsed_comp.design;
+  const auto& d_pre = *preserved_comp.design;
+
+  // All 4 child ports (u_mid.d_in, u_mid.d_out, u_leaf.d_in, u_leaf.d_out) collapsed!
+  EXPECT_EQ(d_col.signal_aliases.size(), 4u);
+  EXPECT_EQ(d_col.signals.size() + 4u, d_pre.signals.size());
+
+  auto count_cont = [](const svpp::ir::SimDesign& d) {
+    size_t n = 0;
+    for (const auto& p : d.processes) {
+      if (p.kind == svpp::ir::SimProcessKind::kContinuousAssign) {
+        ++n;
+      }
+    }
+    return n;
+  };
+  // Only leaf's `assign d_out = d_in + 8'h10;` remains (4 port-copy assigns eliminated).
+  EXPECT_EQ(count_cont(d_col), 1u);
+  EXPECT_EQ(count_cont(d_pre), 5u);
+
+  // FindSignal resolves all collapsed hierarchical paths to their canonical root SignalIds.
+  const auto s_root_in = d_col.FindSignal("top.root_in");
+  const auto s_root_out = d_col.FindSignal("top.root_out");
+  ASSERT_TRUE(s_root_in.has_value());
+  ASSERT_TRUE(s_root_out.has_value());
+  EXPECT_EQ(d_col.FindSignal("top.u_mid.d_in"), s_root_in);
+  EXPECT_EQ(d_col.FindSignal("top.u_mid.u_leaf.d_in"), s_root_in);
+  EXPECT_EQ(d_col.FindSignal("top.u_mid.d_out"), s_root_out);
+  EXPECT_EQ(d_col.FindSignal("top.u_mid.u_leaf.d_out"), s_root_out);
+
+  // VCD emits native `$var` aliases sharing the target's VCD ID with zero extra runtime writes.
+  const auto vcd_path = std::filesystem::temp_directory_path() / "svpp_port_collapse_test.vcd";
+  {
+    svpp::sim::VcdWriter vcd;
+    ASSERT_TRUE(vcd.Open(vcd_path, d_col).has_value());
+    svpp::sim::Kernel k_col(d_col);
+    auto r_col = k_col.Run();
+    ASSERT_TRUE(r_col.has_value()) << r_col.error().message;
+    svpp::sim::Kernel k_pre(d_pre);
+    auto r_pre = k_pre.Run();
+    ASSERT_TRUE(r_pre.has_value()) << r_pre.error().message;
+    EXPECT_EQ(r_col->stdout_text, r_pre->stdout_text);
+    EXPECT_NE(r_col->stdout_text.find("T5:out=31:xmr_in=21:xmr_out=31"), std::string::npos)
+        << r_col->stdout_text;
+    EXPECT_NE(r_col->stdout_text.find("T10:out=55:xmr_in=45:xmr_out=55"), std::string::npos)
+        << r_col->stdout_text;
+    vcd.Close();
+  }
+  {
+    std::ifstream ifs(vcd_path);
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string vcd_text = ss.str();
+    EXPECT_NE(vcd_text.find("$scope module u_mid $end"), std::string::npos) << vcd_text;
+    EXPECT_NE(vcd_text.find("$scope module u_leaf $end"), std::string::npos) << vcd_text;
+    EXPECT_NE(vcd_text.find("d_in $end"), std::string::npos) << vcd_text;
+    EXPECT_NE(vcd_text.find("d_out $end"), std::string::npos) << vcd_text;
+  }
+  std::error_code ec;
+  std::filesystem::remove(vcd_path, ec);
+
+  // (b) `force top.u_a.in_p = 8'hFF` must NOT corrupt parent `top.shared_in` or sibling `u_b.in_p`.
+  const std::string kForceIsoSv = R"sv(
+module sink_mod(
+  input  logic [7:0] in_p,
+  output logic [7:0] out_p
+);
+  assign out_p = in_p;
+endmodule
+
+module top;
+  logic [7:0] shared_in = 8'h12;
+  logic [7:0] out_a;
+  logic [7:0] out_b;
+
+  sink_mod u_a(.in_p(shared_in), .out_p(out_a));
+  sink_mod u_b(.in_p(shared_in), .out_p(out_b));
+
+  initial begin
+    #5;
+    $display("PRE:p=%h:a=%h:b=%h", shared_in, out_a, out_b);
+    force top.u_a.in_p = 8'hFF;
+    #5;
+    $display("FORCED:p=%h:a=%h:b=%h", shared_in, out_a, out_b);
+    shared_in = 8'h34;
+    #5;
+    $display("CHANGED:p=%h:a=%h:b=%h", shared_in, out_a, out_b);
+    release top.u_a.in_p;
+    #5;
+    $display("RELEASED:p=%h:a=%h:b=%h", shared_in, out_a, out_b);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto force_comp =
+      svpp::frontend::CompileStringWithDiagnostics("port_collapse_force.sv", kForceIsoSv);
+  ASSERT_TRUE(force_comp.Ok() && force_comp.design.has_value()) << FormatErrors(force_comp);
+  EXPECT_FALSE(force_comp.design->FindSignalAlias("top.u_a.in_p").has_value());
+  EXPECT_FALSE(force_comp.design->FindSignalAlias("top.u_b.in_p").has_value());
+  {
+    svpp::sim::Kernel kf(*force_comp.design);
+    auto rf = kf.Run();
+    ASSERT_TRUE(rf.has_value()) << rf.error().message;
+    EXPECT_NE(rf->stdout_text.find("PRE:p=12:a=12:b=12"), std::string::npos) << rf->stdout_text;
+    EXPECT_NE(rf->stdout_text.find("FORCED:p=12:a=ff:b=12"), std::string::npos) << rf->stdout_text;
+    EXPECT_NE(rf->stdout_text.find("CHANGED:p=34:a=ff:b=34"), std::string::npos) << rf->stdout_text;
+    EXPECT_NE(rf->stdout_text.find("RELEASED:p=34:a=34:b=34"), std::string::npos)
+        << rf->stdout_text;
+  }
+
+  // (c) Width mismatch, 2-state vs 4-state mismatch, signedness mismatch, and multi-driver
+  // parent outputs MUST NOT collapse.
+  const std::string kNoCollapseSv = R"sv(
+module m_width(input logic [3:0] w_in, output logic [3:0] w_out);
+  assign w_out = w_in;
+endmodule
+
+module m_2state(input bit [7:0] b_in, output bit [7:0] b_out);
+  assign b_out = b_in;
+endmodule
+
+module m_signed(input logic signed [7:0] s_in, output logic signed [7:0] s_out);
+  assign s_out = s_in;
+endmodule
+
+module m_drv(input logic en, input logic [7:0] val, output wire [7:0] y);
+  assign y = en ? val : 8'hzz;
+endmodule
+
+module top;
+  logic [7:0] wide_in = 8'hA5;
+  logic [7:0] wide_out;
+  logic [7:0] four_state_in = 8'hXX;
+  logic [7:0] four_state_out;
+  logic [7:0] unsigned_in = 8'hFE;
+  logic [7:0] unsigned_out;
+  logic en1 = 1'b1;
+  logic en2 = 1'b0;
+  logic [7:0] v1 = 8'h5A;
+  logic [7:0] v2 = 8'hC3;
+  wire  [7:0] shared_out;
+
+  m_width  u_w(.w_in(wide_in), .w_out(wide_out));
+  m_2state u_2(.b_in(four_state_in), .b_out(four_state_out));
+  m_signed u_s(.s_in(unsigned_in), .s_out(unsigned_out));
+  m_drv    u_d1(.en(en1), .val(v1), .y(shared_out));
+  m_drv    u_d2(.en(en2), .val(v2), .y(shared_out));
+
+  initial begin
+    #5;
+    $display("NC:w=%h:b=%h:s=%0d:sh=%h", wide_out, four_state_out, $signed(u_s.s_out), shared_out);
+    en1 = 1'b0;
+    en2 = 1'b1;
+    #5;
+    $display("NC2:sh=%h", shared_out);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto nc_comp =
+      svpp::frontend::CompileStringWithDiagnostics("port_collapse_guards.sv", kNoCollapseSv);
+  ASSERT_TRUE(nc_comp.Ok() && nc_comp.design.has_value()) << FormatErrors(nc_comp);
+  const auto& d_nc = *nc_comp.design;
+  EXPECT_FALSE(d_nc.FindSignalAlias("top.u_w.w_in").has_value());
+  EXPECT_FALSE(d_nc.FindSignalAlias("top.u_w.w_out").has_value());
+  EXPECT_FALSE(d_nc.FindSignalAlias("top.u_2.b_in").has_value());
+  EXPECT_FALSE(d_nc.FindSignalAlias("top.u_2.b_out").has_value());
+  EXPECT_FALSE(d_nc.FindSignalAlias("top.u_s.s_in").has_value());
+  EXPECT_FALSE(d_nc.FindSignalAlias("top.u_s.s_out").has_value());
+  EXPECT_FALSE(d_nc.FindSignalAlias("top.u_d1.y").has_value());
+  EXPECT_FALSE(d_nc.FindSignalAlias("top.u_d2.y").has_value());
+  {
+    svpp::sim::Kernel knc(d_nc);
+    auto rnc = knc.Run();
+    ASSERT_TRUE(rnc.has_value()) << rnc.error().message;
+    EXPECT_NE(rnc->stdout_text.find("NC:w=05:b=00:s=-2:sh=5a"), std::string::npos)
+        << rnc->stdout_text;
+    EXPECT_NE(rnc->stdout_text.find("NC2:sh=c3"), std::string::npos) << rnc->stdout_text;
+  }
+}
+
+TEST(SvppUvmConformanceFixes, Wave3BPortCollapseXmrAndDelayGuards) {
+  // 1. Hierarchical XMR write to a child input port (`u1.in_p = 8'hFF;`) must block collapsing
+  //    so writing `u1.in_p` does not corrupt `shared_in` or sibling `u2.in_p`.
+  constexpr std::string_view kXmrSv = R"sv(
+module sink(input var logic [7:0] in_p, output logic [7:0] out_p);
+  assign out_p = in_p;
+endmodule
+
+module top;
+  logic [7:0] shared_in = 8'h12;
+  logic [7:0] o1, o2;
+
+  sink u1(.in_p(shared_in), .out_p(o1));
+  sink u2(.in_p(shared_in), .out_p(o2));
+
+  initial begin
+    #1;
+    u1.in_p = 8'hFF;
+    #1;
+    $display("XMR:sh=%h:u1=%h:u2=%h:o1=%h:o2=%h", shared_in, u1.in_p, u2.in_p, o1, o2);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto xmr_comp =
+      svpp::frontend::CompileStringWithDiagnostics("wave3b_xmr_port_guard.sv", std::string(kXmrSv));
+  ASSERT_TRUE(xmr_comp.Ok() && xmr_comp.design.has_value()) << FormatErrors(xmr_comp);
+  EXPECT_FALSE(xmr_comp.design->FindSignalAlias("top.u1.in_p").has_value());
+  EXPECT_FALSE(xmr_comp.design->FindSignalAlias("top.u2.in_p").has_value());
+  {
+    svpp::sim::Kernel kx(*xmr_comp.design);
+    auto rx = kx.Run();
+    ASSERT_TRUE(rx.has_value()) << rx.error().message;
+    EXPECT_NE(rx->stdout_text.find("XMR:sh=12:u1=ff:u2=12:o1=ff:o2=12"), std::string::npos)
+        << rx->stdout_text;
+  }
+
+  // 2. Comma-separated net delay (`wire #5 a, b;`) and parent net delay (`wire #5 y;`) must
+  //    block port collapsing and preserve exact propagation timing.
+  constexpr std::string_view kDelaySv = R"sv(
+`timescale 1ns/1ns
+module dly_in(a, b, ya, yb);
+  input a, b;
+  wire #5 a, b;
+  output wire ya, yb;
+  assign ya = a;
+  assign yb = b;
+endmodule
+
+module dly_out(input wire x, output wire out_p);
+  assign out_p = x;
+endmodule
+
+module top;
+  logic drv_a = 1'b0;
+  logic drv_b = 1'b0;
+  logic drv_x = 1'b0;
+  wire ya, yb;
+  wire #5 y;
+
+  dly_in  u_in(.a(drv_a), .b(drv_b), .ya(ya), .yb(yb));
+  dly_out u_out(.x(drv_x), .out_p(y));
+
+  initial begin
+    #10;
+    drv_a = 1'b1;
+    drv_b = 1'b1;
+    drv_x = 1'b1;
+    #2;
+    $display("T12:ya=%b:yb=%b:outp=%b:y=%b", ya, yb, u_out.out_p, y);
+    #5;
+    $display("T17:ya=%b:yb=%b:outp=%b:y=%b", ya, yb, u_out.out_p, y);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto dly_comp = svpp::frontend::CompileStringWithDiagnostics("wave3b_net_delay_guard.sv",
+                                                               std::string(kDelaySv));
+  ASSERT_TRUE(dly_comp.Ok() && dly_comp.design.has_value()) << FormatErrors(dly_comp);
+  EXPECT_FALSE(dly_comp.design->FindSignalAlias("top.u_in.a").has_value());
+  EXPECT_FALSE(dly_comp.design->FindSignalAlias("top.u_in.b").has_value());
+  EXPECT_FALSE(dly_comp.design->FindSignalAlias("top.u_out.out_p").has_value());
+  {
+    svpp::sim::Kernel kd(*dly_comp.design);
+    auto rd = kd.Run();
+    ASSERT_TRUE(rd.has_value()) << rd.error().message;
+    EXPECT_NE(rd->stdout_text.find("T12:ya=0:yb=0:outp=1:y=0"), std::string::npos)
+        << rd->stdout_text;
+    EXPECT_NE(rd->stdout_text.find("T17:ya=1:yb=1:outp=1:y=1"), std::string::npos)
+        << rd->stdout_text;
+  }
 }
 
 }  // namespace

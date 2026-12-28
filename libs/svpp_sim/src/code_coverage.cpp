@@ -368,16 +368,18 @@ void CodeCoverageCollector::RegisterStmtRecursive(const ir::SimDesign& design,
               RegisterStmtRecursive(design, *br, scope_id, scope_path, module_name);
             }
           }
-        } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::AssertIrStmt>>) {
           RegisterLineSite(scope_id, stmt.loc, scope_path, module_name);
-          if (node.cond != nullptr) {
-            RegisterExprBranches(design, *node.cond, scope_path, module_name);
-          }
-          if (node.pass_stmt != nullptr) {
-            RegisterStmtRecursive(design, *node.pass_stmt, scope_id, scope_path, module_name);
-          }
-          if (node.fail_stmt != nullptr) {
-            RegisterStmtRecursive(design, *node.fail_stmt, scope_id, scope_path, module_name);
+          if (node != nullptr) {
+            if (node->cond != nullptr) {
+              RegisterExprBranches(design, *node->cond, scope_path, module_name);
+            }
+            if (node->pass_stmt != nullptr) {
+              RegisterStmtRecursive(design, *node->pass_stmt, scope_id, scope_path, module_name);
+            }
+            if (node->fail_stmt != nullptr) {
+              RegisterStmtRecursive(design, *node->fail_stmt, scope_id, scope_path, module_name);
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::ReturnIrStmt>) {
           RegisterLineSite(scope_id, stmt.loc, scope_path, module_name);
@@ -469,6 +471,32 @@ void CodeCoverageCollector::Attach(const ir::SimDesign& design, CodeCoverageOpti
         .from_z_base_idx = from_z_base,
     });
     toggle_idx_by_sig_[i] = tidx;
+  }
+  // 2b. Mirror toggle entries for collapsed port aliases sharing target counters (zero runtime
+  // cost).
+  for (const ir::SimSignalAlias& alias : design.signal_aliases) {
+    if (!alias.target.IsValid() || alias.target.Index() >= toggle_idx_by_sig_.size()) {
+      continue;
+    }
+    const int32_t target_tidx = toggle_idx_by_sig_[alias.target.Index()];
+    if (target_tidx < 0 || static_cast<size_t>(target_tidx) >= toggles_.size()) {
+      continue;
+    }
+    const ToggleMeta& base = toggles_[static_cast<size_t>(target_tidx)];
+    const bool valid_scope = alias.scope.IsValid() && alias.scope.Index() < design.scopes.size();
+    toggles_.push_back(ToggleMeta{
+        .signal = alias.target,
+        .full_path = alias.full_path,
+        .scope = valid_scope ? design.scopes[alias.scope.Index()].full_path : std::string{},
+        .module_name = valid_scope ? design.scopes[alias.scope.Index()].module_name : std::string{},
+        .width = base.width,
+        .rise_base_idx = base.rise_base_idx,
+        .fall_base_idx = base.fall_base_idx,
+        .to_x_base_idx = base.to_x_base_idx,
+        .from_x_base_idx = base.from_x_base_idx,
+        .to_z_base_idx = base.to_z_base_idx,
+        .from_z_base_idx = base.from_z_base_idx,
+    });
   }
 
   // 3. Auto-detect FSMs and their static state/transition tables.

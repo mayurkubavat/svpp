@@ -143,6 +143,7 @@ int HandleCosimSubcommand(int argc, char** argv) {
   if (ref_path.has_value()) {
     ref_path = ResolveCliPath(in.cli_cwd, ref_path->string());
   }
+  in.comp_opts.preserve_port_signals = true;
   auto design = svpp::frontend::CompileFiles(in.files, in.comp_opts);
   if (!design.has_value()) {
     fmt::print(stderr, "{}\n", design.error().Format());
@@ -375,6 +376,7 @@ int HandleCocotbSubcommand(int argc, char** argv) {
     fmt::print(stderr, "{}\n", env.error().Format());
     return static_cast<int>(env.error().CliExitCode());
   }
+  in.comp_opts.preserve_port_signals = true;
   auto design = svpp::frontend::CompileFiles(in.files, in.comp_opts);
   if (!design.has_value()) {
     fmt::print(stderr, "{}\n", design.error().Format());

@@ -566,7 +566,7 @@ ir::IrExprPtr Lowerer::BuildInoutReadExpr(const std::vector<InoutSlice>& slices,
 
 void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t new_width,
                                    ir::IrExprPtr dyn_lsb) const {
-  auto apply = [&](std::optional<ir::BitSliceTarget>& sl) {
+  auto apply = [&](ir::OptionalBox<ir::BitSliceTarget>& sl) {
     if (!sl.has_value()) {
       sl = ir::BitSliceTarget{
           .parent = nullptr,
@@ -600,13 +600,13 @@ void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t 
 
   if (auto* s = std::get_if<ir::SignalLval>(&lv.target)) {
     apply(s->slice);
-  } else if (auto* a = std::get_if<ir::ArrayLval>(&lv.target)) {
+  } else if (auto* a = ir::GetBoxedIf<ir::ArrayLval>(lv.target)) {
     apply(a->slice);
   } else if (auto* l = std::get_if<ir::LocalLval>(&lv.target)) {
     apply(l->slice);
-  } else if (auto* o = std::get_if<ir::ObjFieldLval>(&lv.target)) {
+  } else if (auto* o = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target)) {
     apply(o->slice);
-  } else if (auto* h = std::get_if<ir::HvlIndexLval>(&lv.target)) {
+  } else if (auto* h = ir::GetBoxedIf<ir::HvlIndexLval>(lv.target)) {
     apply(h->slice);
   }
   lv.width = new_width;

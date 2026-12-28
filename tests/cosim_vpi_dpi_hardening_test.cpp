@@ -506,10 +506,10 @@ TEST(CosimCkptHardeningTest, Finding10_BitSelectForceSiblingsUvmHdlBoundsAndIeee
 
     // Mark `top.u_enc` as IEEE 1735 IP-protected with allow_vpi=false while leaving child scopes
     // (`u_cell`, `u_leaf`) unencrypted — simulating an encrypted IP instantiating a library cell.
-    const auto enc_it = d->scope_by_path.find("top.u_enc");
-    ASSERT_NE(enc_it, d->scope_by_path.end());
-    d->scopes[enc_it->second.Index()].ip_protected = true;
-    d->scopes[enc_it->second.Index()].ip_rights.allow_vpi = false;
+    const auto enc_sc = d->FindScope("top.u_enc");
+    ASSERT_TRUE(enc_sc.has_value());
+    d->scopes[enc_sc->Index()].ip_protected = true;
+    d->scopes[enc_sc->Index()].ip_rights.allow_vpi = false;
     const auto sec_sig = d->FindSignal("top.u_enc.secret_wide");
     ASSERT_TRUE(sec_sig.has_value());
     d->signals[sec_sig->Index()].ip_protected = true;
@@ -524,10 +524,10 @@ TEST(CosimCkptHardeningTest, Finding10_BitSelectForceSiblingsUvmHdlBoundsAndIeee
 
     // Querying a protected signal with vpiVectorVal & vpiStrengthVal MUST return non-NULL buffers.
     d->signals[sec_sig->Index()].ip_protected = false;
-    d->scopes[enc_it->second.Index()].ip_protected = false;
+    d->scopes[enc_sc->Index()].ip_protected = false;
     vpiHandle h_sec = vpi_handle_by_name("top.u_enc.secret_wide", nullptr);
     ASSERT_NE(h_sec, nullptr);
-    d->scopes[enc_it->second.Index()].ip_protected = true;
+    d->scopes[enc_sc->Index()].ip_protected = true;
     d->signals[sec_sig->Index()].ip_protected = true;
 
     s_vpi_value vv{};

@@ -183,7 +183,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 } else {
                   SVPP_ASSIGN_OR_RETURN(init_e, LowerExpr(*lv.init, sidx, fb, &lrt, pkg_ctx));
                   if (init_lhs.hvl_kind == ir::HvlKind::kQueue && init_e != nullptr) {
-                    if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&init_e->node);
+                    if (auto* clit = ir::GetBoxedIf<ir::CollectionLitIrExpr>(init_e->node);
                         clit != nullptr) {
                       clit->kind = ir::HvlKind::kQueue;
                     }
@@ -193,8 +193,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
                     .node = ir::AssignIrStmt{.non_blocking = false,
                                              .lhs = std::move(init_lhs),
-                                             .rhs = std::move(init_e),
-                                             .intra_delay = nullptr},
+                                             .rhs = std::move(init_e)},
                     .loc = lv.loc,
                 }));
               }
@@ -222,13 +221,14 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 SVPP_ASSIGN_OR_RETURN(delay,
                                       LowerExpr(*node.intra_delay, sidx, fb, nullptr, pkg_ctx));
               }
-              return std::make_unique<ir::IrStmt>(ir::IrStmt{
-                  .node =
-                      ir::AssignIrStmt{.non_blocking = node.kind == lang::AssignKind::kNonBlocking,
-                                       .lhs = std::move(arrays.target),
-                                       .rhs = std::move(arrays.right),
-                                       .intra_delay = std::move(delay)},
-                  .loc = stmt.loc});
+              ir::AssignIrStmt asgn{.non_blocking = node.kind == lang::AssignKind::kNonBlocking,
+                                    .lhs = std::move(arrays.target),
+                                    .rhs = std::move(arrays.right)};
+              if (delay != nullptr) {
+                asgn.EnsureIntra().delay = std::move(delay);
+              }
+              return std::make_unique<ir::IrStmt>(
+                  ir::IrStmt{.node = std::move(asgn), .loc = stmt.loc});
             }
           }
           const lang::ResolvedType* hint = InferLhsStructType(*node.lhs, sidx, fb);
@@ -244,7 +244,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           // variable shadowing a module-level array keeps its own type and scope.
           if (const auto* pat = std::get_if<lang::AssignPatternExpr>(&node.rhs->node);
               pat != nullptr && sidx.has_value()) {
-            if (const auto* arr = std::get_if<ir::ArrayLval>(&lhs.target);
+            if (const auto* arr = ir::GetBoxedIf<ir::ArrayLval>(lhs.target);
                 arr && arr->indices.empty() && !arr->slice) {
               SVPP_ASSIGN_OR_RETURN(
                   auto blk, LowerFixedArrayPattern(arr->array, *pat, *sidx, fb, pkg_ctx,
@@ -254,7 +254,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                   ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
             }
           }
-          if (const auto* arr = std::get_if<ir::ArrayLval>(&lhs.target);
+          if (const auto* arr = ir::GetBoxedIf<ir::ArrayLval>(lhs.target);
               arr && arr->indices.empty() && !arr->slice) {
             if (const auto ca = LookupConstArrayParamForExpr(*node.rhs, sidx, fb, pkg_ctx);
                 ca.has_value()) {
@@ -279,7 +279,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           } else {
             SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*node.rhs, sidx, fb, hint, pkg_ctx));
             if (lhs.hvl_kind == ir::HvlKind::kQueue && rhs != nullptr) {
-              if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&rhs->node); clit != nullptr) {
+              if (auto* clit = ir::GetBoxedIf<ir::CollectionLitIrExpr>(rhs->node);
+                  clit != nullptr) {
                 clit->kind = ir::HvlKind::kQueue;
               }
             }
@@ -314,15 +315,19 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               std::tie(intra_clk, intra_edge) = ResolveCycleDelayClock(sidx);
             }
           }
+          ir::AssignIrStmt asgn{.non_blocking = (node.kind == lang::AssignKind::kNonBlocking),
+                                .lhs = std::move(lhs),
+                                .rhs = std::move(rhs)};
+          if (intra_d != nullptr || intra_cyc != nullptr) {
+            asgn.intra = std::make_unique<ir::AssignIntraDelay>(ir::AssignIntraDelay{
+                .delay = std::move(intra_d),
+                .cycle_delay = std::move(intra_cyc),
+                .cycle_clk = intra_clk,
+                .cycle_edge = intra_edge,
+            });
+          }
           return std::make_unique<ir::IrStmt>(ir::IrStmt{
-              .node =
-                  ir::AssignIrStmt{.non_blocking = (node.kind == lang::AssignKind::kNonBlocking),
-                                   .lhs = std::move(lhs),
-                                   .rhs = std::move(rhs),
-                                   .intra_delay = std::move(intra_d),
-                                   .intra_cycle_delay = std::move(intra_cyc),
-                                   .intra_cycle_clk = intra_clk,
-                                   .intra_cycle_edge = intra_edge},
+              .node = std::move(asgn),
               .loc = stmt.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::ForceReleaseStmt>) {
@@ -407,7 +412,6 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                             .non_blocking = false,
                             .lhs = std::move(lhs),
                             .rhs = std::move(ie),
-                            .intra_delay = nullptr,
                         },
                     .loc = iv.loc,
                 }));
@@ -761,14 +765,15 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                                            ? scopes_[*sidx].scope_id
                                            : ScopeId::Invalid();
           return std::make_unique<ir::IrStmt>(ir::IrStmt{
-              .node = ir::AssertIrStmt{.kind = ak,
-                                       .defer_kind = dk,
-                                       .scope = assert_scope,
-                                       .label = std::move(label),
-                                       .cond_text = FormatAstExpr(*node.cond),
-                                       .cond = std::move(cond),
-                                       .pass_stmt = std::move(pass_s),
-                                       .fail_stmt = std::move(fail_s)},
+              .node = std::make_unique<ir::AssertIrStmt>(
+                  ir::AssertIrStmt{.kind = ak,
+                                   .defer_kind = dk,
+                                   .scope = assert_scope,
+                                   .label = std::move(label),
+                                   .cond_text = FormatAstExpr(*node.cond),
+                                   .cond = std::move(cond),
+                                   .pass_stmt = std::move(pass_s),
+                                   .fail_stmt = std::move(fail_s)}),
               .loc = stmt.loc,
           });
         } else {

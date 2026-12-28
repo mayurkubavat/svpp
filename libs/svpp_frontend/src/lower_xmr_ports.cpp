@@ -112,7 +112,8 @@ bool Lowerer::TryBindRefPort(size_t ctx_idx, size_t parent_ctx_idx,
       }
     }
     scopes_[ctx_idx].arrays.emplace(port.name, aid);
-    scopes_[ctx_idx].array_elem_types.emplace(port.name, port.type);
+    scopes_[ctx_idx].array_elem_types.emplace(port.name,
+                                              InternScopeType(port.type, /*is_borrowed=*/true));
     scopes_[ctx_idx].ref_ports.insert(port.name);
     return true;
   };
@@ -130,7 +131,8 @@ bool Lowerer::TryBindRefPort(size_t ctx_idx, size_t parent_ctx_idx,
     if (!inout_array) {
       if (const auto psig = LookupScopeSignal(parent_ctx_idx, plain_name); psig.has_value()) {
         scopes_[ctx_idx].signals.emplace(port.name, *psig);
-        scopes_[ctx_idx].signal_types.emplace(port.name, port.type);
+        scopes_[ctx_idx].signal_types.emplace(port.name,
+                                              InternScopeType(port.type, /*is_borrowed=*/true));
         scopes_[ctx_idx].ref_ports.insert(port.name);
         return true;
       }
@@ -141,7 +143,8 @@ bool Lowerer::TryBindRefPort(size_t ctx_idx, size_t parent_ctx_idx,
     if (!inout_array) {
       if (const auto ait = pctx.inout_aliases.find(plain_name); ait != pctx.inout_aliases.end()) {
         scopes_[ctx_idx].inout_aliases.emplace(port.name, ait->second);
-        scopes_[ctx_idx].signal_types.emplace(port.name, port.type);
+        scopes_[ctx_idx].signal_types.emplace(port.name,
+                                              InternScopeType(port.type, /*is_borrowed=*/true));
         scopes_[ctx_idx].ref_ports.insert(port.name);
         return true;
       }
@@ -157,12 +160,13 @@ bool Lowerer::TryBindRefPort(size_t ctx_idx, size_t parent_ctx_idx,
         if (const auto* sl = std::get_if<ir::SignalLval>(&(*xmr_lv)->target);
             sl != nullptr && !sl->slice.has_value()) {
           scopes_[ctx_idx].signals.emplace(port.name, sl->signal);
-          scopes_[ctx_idx].signal_types.emplace(port.name, port.type);
+          scopes_[ctx_idx].signal_types.emplace(port.name,
+                                                InternScopeType(port.type, /*is_borrowed=*/true));
           scopes_[ctx_idx].ref_ports.insert(port.name);
           return true;
         }
       }
-      if (const auto* al = std::get_if<ir::ArrayLval>(&(*xmr_lv)->target);
+      if (const auto* al = ir::GetBoxedIf<ir::ArrayLval>((*xmr_lv)->target);
           al != nullptr && al->indices.empty()) {
         return bind_array(al->array);
       }
@@ -278,9 +282,8 @@ Status Lowerer::LowerInstanceArrayPortConn(size_t sidx, size_t child_sidx,
           }
           if (port.port_dir == lang::PortDir::kOutput) {
             ir::IrLvalue lhs{
-                .target =
-                    ir::ArrayLval{
-                        .array = *aid, .indices = std::move(indices), .slice = std::nullopt},
+                .target = std::make_unique<ir::ArrayLval>(ir::ArrayLval{
+                    .array = *aid, .indices = std::move(indices), .slice = std::nullopt}),
                 .width = sim_arr.elem_width,
                 .is_signed = sim_arr.elem_signed,
                 .four_state = sim_arr.elem_four_state,
@@ -391,7 +394,7 @@ Status Lowerer::LowerUnpackedArrayPortConn(size_t sidx, size_t child_sidx,
   } else if (const auto* mem = std::get_if<lang::MemberExpr>(&base->node); mem != nullptr) {
     if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*mem, sidx, nullptr, loc);
         xmr_lv.has_value() && xmr_lv->has_value()) {
-      if (const auto* al = std::get_if<ir::ArrayLval>(&(*xmr_lv)->target);
+      if (const auto* al = ir::GetBoxedIf<ir::ArrayLval>((*xmr_lv)->target);
           al != nullptr && al->indices.empty()) {
         parent_arr_id = al->array;
       }
@@ -538,9 +541,8 @@ Status Lowerer::LowerUnpackedArrayPortConn(size_t sidx, size_t child_sidx,
 
     if (port.port_dir == lang::PortDir::kInput) {
       ir::IrLvalue lhs{
-          .target = ir::ArrayLval{.array = child_arr_id,
-                                  .indices = std::move(child_indices),
-                                  .slice = std::nullopt},
+          .target = std::make_unique<ir::ArrayLval>(ir::ArrayLval{
+              .array = child_arr_id, .indices = std::move(child_indices), .slice = std::nullopt}),
           .width = child_arr.elem_width,
           .is_signed = child_arr.elem_signed,
           .four_state = child_arr.elem_four_state,
@@ -551,9 +553,10 @@ Status Lowerer::LowerUnpackedArrayPortConn(size_t sidx, size_t child_sidx,
       AddLvalContAssign(ctx.scope_id, std::move(lhs), std::move(rhs), loc);
     } else if (port.port_dir == lang::PortDir::kOutput) {
       ir::IrLvalue lhs{
-          .target = ir::ArrayLval{.array = *parent_arr_id,
-                                  .indices = std::move(parent_indices),
-                                  .slice = std::nullopt},
+          .target =
+              std::make_unique<ir::ArrayLval>(ir::ArrayLval{.array = *parent_arr_id,
+                                                            .indices = std::move(parent_indices),
+                                                            .slice = std::nullopt}),
           .width = parent_arr.elem_width,
           .is_signed = parent_arr.elem_signed,
           .four_state = parent_arr.elem_four_state,

@@ -100,8 +100,17 @@ struct AssignedHandle {
   uint32_t width = 1;
 };
 
+struct AliasSignalSpec {
+  std::string path;
+  uint32_t target_orig_index = 0;
+  uint32_t width = 1;
+  bool is_wire = false;
+  bool is_real = false;
+};
+
 void SerializeHierTree(const detail::HierNode& node, bool is_root, std::vector<uint8_t>& hier_buf,
-                       std::vector<AssignedHandle>& handles, uint64_t& scope_count) {
+                       std::vector<AssignedHandle>& handles, std::vector<int32_t>& orig_to_handle,
+                       uint64_t& scope_count, uint64_t& var_count) {
   if (!is_root) {
     ++scope_count;
     hier_buf.push_back(kFstStVcdScope);
@@ -111,16 +120,25 @@ void SerializeHierTree(const detail::HierNode& node, bool is_root, std::vector<u
     hier_buf.push_back(0u);  // empty component name
   }
   for (const auto& v : node.vars) {
+    ++var_count;
     hier_buf.push_back(v.is_real ? kFstVtVcdReal : (v.is_wire ? kFstVtVcdWire : kFstVtVcdReg));
     hier_buf.push_back(0u);  // FST_VD_IMPLICIT
     hier_buf.insert(hier_buf.end(), v.leaf_name.begin(), v.leaf_name.end());
     hier_buf.push_back(0u);
     AppendUleb128(hier_buf, v.width);
-    AppendUleb128(hier_buf, 0u);  // alias = 0 => assign next sequential handle
-    handles.push_back(AssignedHandle{.orig_index = v.orig_index, .width = v.width});
+    if (v.orig_index < orig_to_handle.size() && orig_to_handle[v.orig_index] >= 0) {
+      AppendUleb128(hier_buf, static_cast<uint64_t>(orig_to_handle[v.orig_index]) + 1u);
+    } else {
+      const auto new_handle = static_cast<int32_t>(handles.size());
+      if (v.orig_index < orig_to_handle.size()) {
+        orig_to_handle[v.orig_index] = new_handle;
+      }
+      AppendUleb128(hier_buf, 0u);  // alias = 0 => assign next sequential handle
+      handles.push_back(AssignedHandle{.orig_index = v.orig_index, .width = v.width});
+    }
   }
   for (const auto& ch : node.children) {
-    SerializeHierTree(*ch, false, hier_buf, handles, scope_count);
+    SerializeHierTree(*ch, false, hier_buf, handles, orig_to_handle, scope_count, var_count);
   }
   if (!is_root) {
     hier_buf.push_back(kFstStVcdUpscope);
@@ -183,6 +201,7 @@ struct FstWriter::Impl {
   std::vector<uint32_t> handle_widths;
   std::vector<uint8_t> hier_uncompressed;
   uint64_t num_scopes = 0;
+  uint64_t num_vars = 0;
 
   // Current VCDATA block accumulator.
   std::vector<std::string> frame_values;
@@ -234,7 +253,7 @@ struct FstWriter::Impl {
     hdr.insert(hdr.end(), magic_bytes.begin(), magic_bytes.end());
     AppendBe64(hdr, 0u);  // writer_memory_use
     AppendBe64(hdr, num_scopes);
-    AppendBe64(hdr, static_cast<uint64_t>(handle_widths.size()));
+    AppendBe64(hdr, num_vars);
     AppendBe64(hdr, static_cast<uint64_t>(handle_widths.size()));
     AppendBe64(hdr, num_vc_blocks);
     hdr.push_back(static_cast<uint8_t>(filter.timescale_exp));
@@ -372,6 +391,74 @@ struct FstWriter::Impl {
     buffered_vc_bytes = 0;
     return OkStatus();
   }
+
+  Status OpenWithAliases(const std::filesystem::path& out_path,
+                         const std::vector<SignalSpec>& signals,
+                         const std::vector<AliasSignalSpec>& aliases, const FstDumpFilter& flt) {
+    sticky_error.reset();
+    path = out_path;
+    filter = flt;
+    SVPP_RETURN_IF_ERROR(base::EnsureParentDir(out_path));
+    file.open(out_path, std::ios::binary | std::ios::trunc);
+    if (!file.is_open()) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kIo, fmt::format("failed to open FST output '{}'", out_path.string())));
+    }
+
+    detail::HierNode root;
+    for (size_t i = 0; i < signals.size(); ++i) {
+      if (signals[i].path.empty() || !MatchesDumpFilter(signals[i].path, flt)) {
+        continue;
+      }
+      detail::InsertSignalIntoTree(root, signals[i].path, signals[i].width, signals[i].is_wire,
+                                   static_cast<uint32_t>(i), signals[i].is_real);
+    }
+    for (const AliasSignalSpec& al : aliases) {
+      if (al.path.empty() || al.target_orig_index >= signals.size() ||
+          !MatchesDumpFilter(al.path, flt)) {
+        continue;
+      }
+      detail::InsertSignalIntoTree(root, al.path, al.width, al.is_wire, al.target_orig_index,
+                                   al.is_real);
+    }
+
+    hier_uncompressed.clear();
+    num_scopes = 0;
+    num_vars = 0;
+    orig_to_handle.assign(signals.size(), -1);
+    std::vector<AssignedHandle> assigned;
+    SerializeHierTree(root, true, hier_uncompressed, assigned, orig_to_handle, num_scopes,
+                      num_vars);
+
+    handle_widths.clear();
+    handle_widths.reserve(assigned.size());
+    frame_values.clear();
+    frame_values.reserve(assigned.size());
+    for (const AssignedHandle& ah : assigned) {
+      handle_widths.push_back(ah.width);
+      frame_values.emplace_back(ah.width, 'x');
+    }
+    cur_values = frame_values;
+    vc_streams.assign(assigned.size(), {});
+    last_tidx.assign(assigned.size(), 0u);
+    block_times.clear();
+    buffered_vc_bytes = 0;
+    has_any_time = false;
+    dumping_enabled = true;
+    hit_dump_limit = false;
+    dump_limit_bytes = flt.dump_limit_bytes;
+    bytes_written = 0;
+    global_start_time = 0;
+    global_end_time = 0;
+    num_vc_blocks = 0;
+    array_elem_to_spec.clear();
+
+    // Write placeholder header block at offset 0 (back-patched on Close).
+    const std::vector<uint8_t> placeholder_hdr = BuildHeaderPayload();
+    SVPP_RETURN_IF_ERROR(WriteRawBlock(kFstBlHdr, placeholder_hdr));
+    is_open = true;
+    return OkStatus();
+  }
 };
 
 FstWriter::FstWriter() : impl_(std::make_unique<Impl>()) {}
@@ -468,11 +555,30 @@ Status FstWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
       }
     }
   }
+  std::vector<AliasSignalSpec> aliases;
+  aliases.reserve(design.signal_aliases.size());
+  for (const ir::SimSignalAlias& al : design.signal_aliases) {
+    if (al.ip_protected || !al.target.IsValid() || al.target.Index() >= design.signals.size() ||
+        !design.IsSignalWaveformAllowed(al.target)) {
+      continue;
+    }
+    const ir::SimSignal& target = design.signals[al.target.Index()];
+    aliases.push_back(AliasSignalSpec{
+        .path = al.full_path,
+        .target_orig_index = static_cast<uint32_t>(al.target.Index()),
+        .width = target.width,
+        .is_wire = (al.net_kind != NetKind::kVar),
+        .is_real = target.is_real,
+    });
+  }
   FstDumpFilter eff = filter;
   if (filter.timescale_exp == -9 && design.timescale.precision_exp != -9) {
     eff.timescale_exp = static_cast<int8_t>(design.timescale.precision_exp);
   }
-  SVPP_RETURN_IF_ERROR(OpenSignals(path, specs, eff));
+  if (impl_->is_open) {
+    SVPP_RETURN_IF_ERROR(Close());
+  }
+  SVPP_RETURN_IF_ERROR(impl_->OpenWithAliases(path, specs, aliases, eff));
   impl_->array_elem_to_spec = std::move(arr_map);
   return OkStatus();
 }
@@ -482,60 +588,7 @@ Status FstWriter::OpenSignals(const std::filesystem::path& path,
   if (impl_->is_open) {
     SVPP_RETURN_IF_ERROR(Close());
   }
-  impl_->sticky_error.reset();
-  impl_->path = path;
-  impl_->filter = filter;
-  SVPP_RETURN_IF_ERROR(base::EnsureParentDir(path));
-  impl_->file.open(path, std::ios::binary | std::ios::trunc);
-  if (!impl_->file.is_open()) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("failed to open FST output '{}'", path.string())));
-  }
-
-  detail::HierNode root;
-  for (size_t i = 0; i < signals.size(); ++i) {
-    if (signals[i].path.empty() || !MatchesDumpFilter(signals[i].path, filter)) {
-      continue;
-    }
-    detail::InsertSignalIntoTree(root, signals[i].path, signals[i].width, signals[i].is_wire,
-                                 static_cast<uint32_t>(i), signals[i].is_real);
-  }
-
-  impl_->hier_uncompressed.clear();
-  impl_->num_scopes = 0;
-  std::vector<AssignedHandle> assigned;
-  SerializeHierTree(root, true, impl_->hier_uncompressed, assigned, impl_->num_scopes);
-
-  impl_->orig_to_handle.assign(signals.size(), -1);
-  impl_->handle_widths.clear();
-  impl_->handle_widths.reserve(assigned.size());
-  impl_->frame_values.clear();
-  impl_->frame_values.reserve(assigned.size());
-  for (size_t h = 0; h < assigned.size(); ++h) {
-    impl_->orig_to_handle[assigned[h].orig_index] = static_cast<int32_t>(h);
-    impl_->handle_widths.push_back(assigned[h].width);
-    impl_->frame_values.emplace_back(assigned[h].width, 'x');
-  }
-  impl_->cur_values = impl_->frame_values;
-  impl_->vc_streams.assign(assigned.size(), {});
-  impl_->last_tidx.assign(assigned.size(), 0u);
-  impl_->block_times.clear();
-  impl_->buffered_vc_bytes = 0;
-  impl_->has_any_time = false;
-  impl_->dumping_enabled = true;
-  impl_->hit_dump_limit = false;
-  impl_->dump_limit_bytes = filter.dump_limit_bytes;
-  impl_->bytes_written = 0;
-  impl_->global_start_time = 0;
-  impl_->global_end_time = 0;
-  impl_->num_vc_blocks = 0;
-  impl_->array_elem_to_spec.clear();
-
-  // Write placeholder header block at offset 0 (back-patched on Close).
-  const std::vector<uint8_t> placeholder_hdr = impl_->BuildHeaderPayload();
-  SVPP_RETURN_IF_ERROR(impl_->WriteRawBlock(kFstBlHdr, placeholder_hdr));
-  impl_->is_open = true;
-  return OkStatus();
+  return impl_->OpenWithAliases(path, signals, {}, filter);
 }
 
 void FstWriter::WriteInitial(uint64_t time, const std::vector<Logic4>& values) {

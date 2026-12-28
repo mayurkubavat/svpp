@@ -86,7 +86,7 @@ void Kernel::Impl::CoerceAssignRhs(const ir::SimDesign& design, const ir::IrLval
                ll != nullptr && !ll->slice.has_value() && current_local_metas_ != nullptr &&
                ll->slot < current_local_metas_->size()) {
       dst_is_real = (*current_local_metas_)[ll->slot].is_real;
-    } else if (const auto* of = std::get_if<ir::ObjFieldLval>(&lv.target);
+    } else if (const auto* of = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target);
                of != nullptr && of->obj_expr != nullptr) {
       ObjectId oid = ObjectId::Invalid();
       if (std::holds_alternative<ir::ThisIrExpr>(of->obj_expr->node)) {

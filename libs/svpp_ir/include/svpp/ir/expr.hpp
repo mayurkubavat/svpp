@@ -486,15 +486,45 @@ struct CollectionLitIrExpr {
   std::vector<IrExprPtr> elems;  ///< Element value expressions.
 };
 
+/// @brief Returns a non-owning pointer to `T` when @p v holds a non-null `std::unique_ptr<T>`.
+/// @tparam T Boxed payload type stored as `std::unique_ptr<T>` inside @p Variant.
+/// @tparam Variant `std::variant` type containing `std::unique_ptr<T>`.
+/// @param v Variant instance to inspect.
+/// @return Non-owning `const T*`, or `nullptr` if @p v holds another alternative or null.
+template <typename T, typename Variant>
+[[nodiscard]] const T* GetBoxedIf(const Variant& v) noexcept {
+  if (const auto* p = std::get_if<std::unique_ptr<T>>(&v); p != nullptr) {
+    return p->get();
+  }
+  return nullptr;
+}
+
+/// @brief Mutable overload returning `T*` when @p v holds a non-null `std::unique_ptr<T>`.
+/// @tparam T Boxed payload type stored as `std::unique_ptr<T>` inside @p Variant.
+/// @tparam Variant `std::variant` type containing `std::unique_ptr<T>`.
+/// @param v Variant instance to inspect.
+/// @return Non-owning `T*`, or `nullptr` if @p v holds another alternative or null.
+template <typename T, typename Variant>
+[[nodiscard]] T* GetBoxedIf(Variant& v) noexcept {
+  if (auto* p = std::get_if<std::unique_ptr<T>>(&v); p != nullptr) {
+    return p->get();
+  }
+  return nullptr;
+}
+
 /// @brief Discriminated union of all expression IR node payloads.
+///
+/// The three largest rare payloads (`RandomizeIrExpr`, `CollectionLitIrExpr`, `HvlNewIrExpr`)
+/// are heap-boxed behind `std::unique_ptr` to keep `sizeof(IrExpr) <= 136`.
 using IrExprVariant =
     std::variant<ConstExpr, StringConstExpr, SignalReadExpr, ArrayReadExpr, LocalReadExpr,
                  UnaryIrExpr, BinaryIrExpr, TernaryIrExpr, ConcatIrExpr, ReplicateIrExpr,
-                 SliceIrExpr, CastIrExpr, SysFuncIrExpr, FuncCallIrExpr, HvlNewIrExpr,
-                 HvlMethodCallIrExpr, HvlIndexReadIrExpr, ObjFieldReadIrExpr, ThisIrExpr,
-                 NullIrExpr, DollarIrExpr, ScopeHandleIrExpr, ScopeArrayIndexIrExpr,
-                 RandomizeIrExpr, CrvModeIrExpr, CovTypeQueryIrExpr, StreamIrExpr,
-                 ArrayMethodIrExpr, CollectionLitIrExpr, InsideIrExpr, AssignmentIrExpr>;
+                 SliceIrExpr, CastIrExpr, SysFuncIrExpr, FuncCallIrExpr,
+                 std::unique_ptr<HvlNewIrExpr>, HvlMethodCallIrExpr, HvlIndexReadIrExpr,
+                 ObjFieldReadIrExpr, ThisIrExpr, NullIrExpr, DollarIrExpr, ScopeHandleIrExpr,
+                 ScopeArrayIndexIrExpr, std::unique_ptr<RandomizeIrExpr>, CrvModeIrExpr,
+                 CovTypeQueryIrExpr, StreamIrExpr, ArrayMethodIrExpr,
+                 std::unique_ptr<CollectionLitIrExpr>, InsideIrExpr, AssignmentIrExpr>;
 
 /// @brief Recursive field layout retained for IEEE 1800-2023 §21.2.1.7 `%p` formatting.
 struct PrintFieldInfo {
@@ -540,5 +570,7 @@ struct IrExpr {
   bool cached_signed = false;                     ///< Precomputed self-determined signedness.
   std::unique_ptr<FormatPrintInfo> format_print;  ///< Attached metadata for `%p` formatting.
 };
+
+static_assert(sizeof(IrExpr) <= 136, "IrExpr size regression");
 
 }  // namespace svpp::ir

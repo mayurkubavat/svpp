@@ -16,16 +16,45 @@ namespace svpp::frontend::detail {
 
 namespace {
 
-std::optional<ir::DisplayKind> SeverityTaskKind(std::string_view name) {
-  if (name == "$fatal")
-    return ir::DisplayKind::kFatal;
-  if (name == "$error")
-    return ir::DisplayKind::kError;
-  if (name == "$warning")
-    return ir::DisplayKind::kWarning;
-  if (name == "$info")
-    return ir::DisplayKind::kInfo;
+template <typename NodeT>
+ir::IrStmtPtr MakeIrStmt(NodeT&& node, SourceLoc loc) {
+  return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::forward<NodeT>(node), .loc = loc});
+}
+
+template <typename NodeT>
+ir::IrExprPtr MakeIrExpr(NodeT&& node, SourceLoc loc) {
+  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::forward<NodeT>(node), .loc = loc});
+}
+
+template <typename T, size_t N>
+std::optional<T> LookupMap(const std::pair<std::string_view, T> (&tbl)[N],
+                           std::string_view k) noexcept {
+  for (const auto& [name, val] : tbl) {
+    if (name == k)
+      return val;
+  }
   return std::nullopt;
+}
+
+std::optional<ir::DisplayKind> SeverityTaskKind(std::string_view name) noexcept {
+  static constexpr std::pair<std::string_view, ir::DisplayKind> kMap[] = {
+      {"$fatal", ir::DisplayKind::kFatal},
+      {"$error", ir::DisplayKind::kError},
+      {"$warning", ir::DisplayKind::kWarning},
+      {"$info", ir::DisplayKind::kInfo},
+  };
+  return LookupMap(kMap, name);
+}
+
+std::optional<ir::DisplayKind> DisplayTaskKind(std::string_view name) noexcept {
+  static constexpr std::pair<std::string_view, ir::DisplayKind> kMap[] = {
+      {"$display", ir::DisplayKind::kDisplay},     {"$write", ir::DisplayKind::kWrite},
+      {"$strobe", ir::DisplayKind::kStrobe},       {"$monitor", ir::DisplayKind::kMonitor},
+      {"$monitoron", ir::DisplayKind::kMonitorOn}, {"$monitoroff", ir::DisplayKind::kMonitorOff},
+  };
+  if (const auto dk = LookupMap(kMap, name); dk.has_value())
+    return dk;
+  return SeverityTaskKind(name);
 }
 
 size_t FallbackHvlDims(ir::HvlKind hk, ir::HvlKind ehk) noexcept {
@@ -40,17 +69,53 @@ const lang::ResolvedType* FindStructType(
 
 std::optional<ir::FileIoIrStmt::Kind> FileIoTaskKind(std::string_view name) noexcept {
   using K = ir::FileIoIrStmt::Kind;
-  if (name == "$fclose")
-    return K::kFclose;
-  if (name == "$fwrite")
-    return K::kFwrite;
-  if (name == "$fdisplay")
-    return K::kFdisplay;
-  if (name == "$fscanf")
-    return K::kFscanf;
-  if (name == "$fgets")
-    return K::kFgets;
-  return std::nullopt;
+  static constexpr std::pair<std::string_view, K> kMap[] = {
+      {"$fclose", K::kFclose}, {"$fwrite", K::kFwrite}, {"$fdisplay", K::kFdisplay},
+      {"$fscanf", K::kFscanf}, {"$fgets", K::kFgets},
+  };
+  return LookupMap(kMap, name);
+}
+
+const ir::ConstExpr* AsPlainIntConst(const ir::IrExprPtr& e) noexcept {
+  const auto* c = (e != nullptr) ? std::get_if<ir::ConstExpr>(&e->node) : nullptr;
+  return (c != nullptr && !c->is_unsized_fill && !c->is_real) ? c : nullptr;
+}
+
+/// Strictly IEEE 1800-2023 §6.24.1 & §11.8.2 constant folder for already-lowered cast IR.
+std::optional<Logic4> TryFoldCastConst(const ir::CastIrExpr& cast) {
+  if (cast.to_real || cast.to_string || cast.to_string_id || cast.from_real_to_int ||
+      cast.self_determined_operand || cast.target_width == 0u || cast.operand == nullptr) {
+    return std::nullopt;
+  }
+  std::optional<Logic4> val;
+  if (const auto* c = AsPlainIntConst(cast.operand); c != nullptr) {
+    val = c->value;
+  } else if (const auto* b = std::get_if<ir::BinaryIrExpr>(&cast.operand->node);
+             b != nullptr && (b->op == ir::IrBinaryOp::kAdd || b->op == ir::IrBinaryOp::kSub ||
+                              b->op == ir::IrBinaryOp::kMul)) {
+    const auto* lc = AsPlainIntConst(b->lhs);
+    const auto* rc = AsPlainIntConst(b->rhs);
+    if (lc != nullptr && rc != nullptr) {
+      const uint32_t ctx_w = std::max({cast.target_width, lc->value.Width(), rc->value.Width()});
+      const bool ctx_signed = lc->value.IsSigned() && rc->value.IsSigned();
+      const Logic4 lv = lc->value.Resize(ctx_w, ctx_signed);
+      const Logic4 rv = rc->value.Resize(ctx_w, ctx_signed);
+      val = (b->op == ir::IrBinaryOp::kAdd)
+                ? lv.Add(rv)
+                : ((b->op == ir::IrBinaryOp::kSub) ? lv.Sub(rv) : lv.Mul(rv));
+    }
+  }
+  if (!val.has_value())
+    return std::nullopt;
+  const bool dst_signed = cast.target_signed.value_or(val->IsSigned());
+  Logic4 folded =
+      val->Resize(cast.target_width, val->IsSigned()).Resize(cast.target_width, dst_signed);
+  if (cast.to_two_state) {
+    if (!folded.IsKnown())
+      return std::nullopt;  // Preserve runtime xprop 2-state loss warning.
+    folded = folded.ToTwoState();
+  }
+  return folded;
 }
 
 bool TryApplyBuiltinCast(std::string_view target, ir::CastIrExpr& cast) {
@@ -95,12 +160,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         SVPP_ASSIGN_OR_RETURN(ir::IrLvalue dst, LowerLvalue(*inner_call->args[0], sidx, fb));
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr src,
                               LowerExpr(*inner_call->args[1], sidx, fb, nullptr, pkg_ctx));
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{
-            .node =
-                ir::CastIrStmt{
-                    .dest = std::move(dst), .src = std::move(src), .silent_on_fail = true},
-            .loc = expr.loc,
-        });
+        return MakeIrStmt(
+            std::make_unique<ir::CastIrStmt>(ir::CastIrStmt{
+                .dest = std::move(dst), .src = std::move(src), .silent_on_fail = true}),
+            expr.loc);
       }
     }
     return LowerExprAsStmt(*cast->operand, sidx, fb, pkg_ctx);
@@ -121,23 +184,15 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
     SVPP_RETURN_IF_ERROR(CheckProceduralTarget(lhs, u->operand->loc));
     SVPP_RETURN_IF_ERROR(CheckEnumAssignment(lhs, expr, true, sidx, fb));
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr cur, LowerExpr(*u->operand, sidx, fb, nullptr, pkg_ctx));
-    auto one = std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node = ir::ConstExpr{.value = Logic4::FromU64(32, 1, true)},
-        .loc = expr.loc,
-    });
-    auto rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node = ir::BinaryIrExpr{.op = is_inc ? ir::IrBinaryOp::kAdd : ir::IrBinaryOp::kSub,
-                                 .lhs = std::move(cur),
-                                 .rhs = std::move(one)},
-        .loc = expr.loc,
-    });
-    return std::make_unique<ir::IrStmt>(ir::IrStmt{
-        .node = ir::AssignIrStmt{.non_blocking = false,
-                                 .lhs = std::move(lhs),
-                                 .rhs = std::move(rhs),
-                                 .intra_delay = nullptr},
-        .loc = expr.loc,
-    });
+    auto one = MakeIrExpr(ir::ConstExpr{.value = Logic4::FromU64(32, 1, true)}, expr.loc);
+    auto rhs =
+        MakeIrExpr(ir::BinaryIrExpr{.op = is_inc ? ir::IrBinaryOp::kAdd : ir::IrBinaryOp::kSub,
+                                    .lhs = std::move(cur),
+                                    .rhs = std::move(one)},
+                   expr.loc);
+    return MakeIrStmt(
+        ir::AssignIrStmt{.non_blocking = false, .lhs = std::move(lhs), .rhs = std::move(rhs)},
+        expr.loc);
   }
 
   // IEEE 1800-2023 §20.10. An omitted argument list has the same severity
@@ -149,11 +204,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
     if (const auto* id = std::get_if<lang::IdentExpr>(&callee.node); id != nullptr) {
       if (const auto severity = SeverityTaskKind(id->name)) {
         ir::DisplayIrStmt ds{.kind = *severity};
-        ds.args.push_back(std::make_unique<ir::IrExpr>(
-            ir::IrExpr{.node = ir::StringConstExpr{.value = "%s: " + id->name}, .loc = expr.loc}));
-        ds.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = ir::StringConstExpr{.value = sources_.FormatLoc(expr.loc)}, .loc = expr.loc}));
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ds), .loc = expr.loc});
+        ds.args.push_back(MakeIrExpr(ir::StringConstExpr{.value = "%s: " + id->name}, expr.loc));
+        ds.args.push_back(
+            MakeIrExpr(ir::StringConstExpr{.value = sources_.FormatLoc(expr.loc)}, expr.loc));
+        return MakeIrStmt(std::move(ds), expr.loc);
       }
     }
   }
@@ -174,6 +228,13 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
   // 3. Call expression (`$display(...)`, `$readmemh(...)`, `s1.latch_write()`,
   // `split_nibbles(...)`).
   if (call != nullptr) {
+    auto lower_task_call = [&](uint32_t sub_id,
+                               bool preserve_this = false) -> Result<ir::IrStmtPtr> {
+      ir::TaskCallIrStmt tc{.subprogram_id = sub_id, .preserve_this = preserve_this};
+      SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(sub_id, call->args, call->arg_names, sidx, fb,
+                                                pkg_ctx, expr.loc, tc.args, tc.arg_lvals));
+      return MakeIrStmt(std::move(tc), expr.loc);
+    };
     // System tasks.
     if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
         cid != nullptr && !cid->name.empty() && cid->name[0] == '$') {
@@ -187,10 +248,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
           SVPP_ASSIGN_OR_RETURN(fin.diag_level,
                                 LowerExpr(*call->args[0], sidx, fb, nullptr, pkg_ctx));
         }
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{
-            .node = std::move(fin),
-            .loc = expr.loc,
-        });
+        return MakeIrStmt(std::move(fin), expr.loc);
       }
       auto lower_fmt_args = [&](size_t start, std::vector<ir::IrExprPtr>& out) -> Status {
         for (size_t ai = start; ai < call->args.size(); ++ai) {
@@ -211,43 +269,20 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         }
         return OkStatus();
       };
-      const auto severity = SeverityTaskKind(cid->name);
-      if (cid->name == "$display" || cid->name == "$write" || cid->name == "$strobe" ||
-          cid->name == "$monitor" || cid->name == "$monitoron" || cid->name == "$monitoroff" ||
-          severity.has_value()) {
-        ir::DisplayIrStmt ds;
-        if (cid->name == "$write")
-          ds.kind = ir::DisplayKind::kWrite;
-        else if (cid->name == "$strobe")
-          ds.kind = ir::DisplayKind::kStrobe;
-        else if (cid->name == "$monitor")
-          ds.kind = ir::DisplayKind::kMonitor;
-        else if (cid->name == "$monitoron")
-          ds.kind = ir::DisplayKind::kMonitorOn;
-        else if (cid->name == "$monitoroff")
-          ds.kind = ir::DisplayKind::kMonitorOff;
-        else if (severity)
-          ds.kind = *severity;
+      if (const auto dk = DisplayTaskKind(cid->name); dk.has_value()) {
+        ir::DisplayIrStmt ds{.kind = *dk};
         SVPP_RETURN_IF_ERROR(lower_fmt_args(0u, ds.args));
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ds), .loc = expr.loc});
+        return MakeIrStmt(std::move(ds), expr.loc);
       }
       if ((cid->name == "$swrite" || cid->name == "$sformat") && call->args.size() >= 2 &&
           call->args[0] != nullptr) {
         SVPP_ASSIGN_OR_RETURN(ir::IrLvalue dst_lv, LowerLvalue(*call->args[0], sidx, fb));
-        ir::SysFuncIrExpr sf;
-        sf.kind = ir::SysFuncKind::kSformatf;
+        ir::SysFuncIrExpr sf{.kind = ir::SysFuncKind::kSformatf};
         SVPP_RETURN_IF_ERROR(lower_fmt_args(1u, sf.args));
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{
-            .node =
-                ir::AssignIrStmt{
-                    .non_blocking = false,
-                    .lhs = std::move(dst_lv),
-                    .rhs = std::make_unique<ir::IrExpr>(
-                        ir::IrExpr{.node = std::move(sf), .loc = expr.loc}),
-                    .intra_delay = nullptr,
-                },
-            .loc = expr.loc,
-        });
+        return MakeIrStmt(ir::AssignIrStmt{.non_blocking = false,
+                                           .lhs = std::move(dst_lv),
+                                           .rhs = MakeIrExpr(std::move(sf), expr.loc)},
+                          expr.loc);
       }
       if (cid->name == "$readmemh" || cid->name == "$readmemb") {
         if (call->args.size() < 2 || call->args[0] == nullptr || call->args[1] == nullptr) {
@@ -281,17 +316,16 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
           SVPP_ASSIGN_OR_RETURN(rm.finish_expr,
                                 LowerExpr(*call->args[3], sidx, fb, nullptr, pkg_ctx));
         }
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(rm), .loc = expr.loc});
+        return MakeIrStmt(std::move(rm), expr.loc);
       }
       if (cid->name == "$cast" && call->args.size() >= 2 && call->args[0] != nullptr &&
           call->args[1] != nullptr) {
         SVPP_ASSIGN_OR_RETURN(ir::IrLvalue dst, LowerLvalue(*call->args[0], sidx, fb));
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr src,
                               LowerExpr(*call->args[1], sidx, fb, nullptr, pkg_ctx));
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{
-            .node = ir::CastIrStmt{.dest = std::move(dst), .src = std::move(src)},
-            .loc = expr.loc,
-        });
+        return MakeIrStmt(std::make_unique<ir::CastIrStmt>(
+                              ir::CastIrStmt{.dest = std::move(dst), .src = std::move(src)}),
+                          expr.loc);
       }
       if (const auto fio_kind = FileIoTaskKind(cid->name); fio_kind.has_value()) {
         ir::FileIoIrStmt fio{.kind = *fio_kind};
@@ -339,7 +373,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
             }
           }
         }
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(fio), .loc = expr.loc});
+        return MakeIrStmt(std::move(fio), expr.loc);
       }
       if (cid->name == "$set_coverage_db_name" || cid->name == "$load_coverage_db") {
         ir::CovDbIrStmt cdb;
@@ -348,26 +382,24 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
           SVPP_ASSIGN_OR_RETURN(cdb.path_expr,
                                 LowerExpr(*call->args[0], sidx, fb, nullptr, pkg_ctx));
         }
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(cdb), .loc = expr.loc});
+        return MakeIrStmt(std::move(cdb), expr.loc);
       }
       if (cid->name == "$value$plusargs" || cid->name == "$sscanf" || cid->name == "$fseek" ||
           cid->name == "$rewind" || cid->name == "$ungetc" || cid->name == "$fgetc") {
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr pe, LowerExpr(expr, sidx, fb, nullptr, pkg_ctx));
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{
-            .node = ir::IfIrStmt{.cond = std::move(pe),
-                                 .cond_text = {},
-                                 .then_branch = std::make_unique<ir::IrStmt>(ir::IrStmt{
-                                     .node = ir::NopStmt{}, .loc = SourceLoc::Unknown()}),
-                                 .else_branch = nullptr},
-            .loc = SourceLoc::Unknown(),
-        });
+        return MakeIrStmt(
+            ir::IfIrStmt{.cond = std::move(pe),
+                         .cond_text = {},
+                         .then_branch = MakeIrStmt(ir::NopStmt{}, SourceLoc::Unknown()),
+                         .else_branch = nullptr},
+            SourceLoc::Unknown());
       }
       if (auto io_time = TryLowerIoAndTimeStmt(*call, cid->name, sidx, fb, pkg_ctx, expr.loc);
           io_time.has_value()) {
         return std::move(*io_time);
       }
       // Other system tasks (`$dumpfile`, `$dumpvars`, etc.) -> Nop for now.
-      return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = expr.loc});
+      return MakeIrStmt(ir::NopStmt{}, expr.loc);
     }
 
     // `super.new(...)` and `super.method(...)` base-class dispatch!
@@ -395,7 +427,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         if (mem->member == "new" ||
             ((mem->member == "pre_randomize" || mem->member == "post_randomize") &&
              call->args.empty())) {
-          return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = expr.loc});
+          return MakeIrStmt(ir::NopStmt{}, expr.loc);
         }
         return std::unexpected(Error::Make(
             ErrorCode::kElaboration,
@@ -405,12 +437,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
       if (mem->member != "new") {
         SVPP_RETURN_IF_ERROR(CheckMethodAccess(base_def, mem->member, expr.loc));
       }
-      ir::TaskCallIrStmt tc;
-      tc.subprogram_id = *target_sub;
-      tc.preserve_this = true;
-      SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*target_sub, call->args, call->arg_names, sidx, fb,
-                                                pkg_ctx, expr.loc, tc.args, tc.arg_lvals));
-      return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
+      return lower_task_call(*target_sub, /*preserve_this=*/true);
     }
 
     // `rand_mode(v)` / `constraint_mode(v)` setter statement (object-, field-, or class-local).
@@ -423,16 +450,18 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
     if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
         cid != nullptr && cid->name == "randomize") {
       SVPP_ASSIGN_OR_RETURN(ir::RandomizeIrExpr re, LowerRandomizeCall(*call, sidx, fb, pkg_ctx));
-      return std::make_unique<ir::IrStmt>(
-          ir::IrStmt{.node = ir::RandomizeIrStmt{.expr = std::move(re)}, .loc = expr.loc});
+      return MakeIrStmt(
+          ir::RandomizeIrStmt{.expr = std::make_unique<ir::RandomizeIrExpr>(std::move(re))},
+          expr.loc);
     }
 
     // HVL method call statement (`sem.get()`, `mb.put()`, `q.push_back()`, `obj.method()`).
     if (const auto* mem = std::get_if<lang::MemberExpr>(&call->callee->node); mem != nullptr) {
       if (mem->member == "randomize") {
         SVPP_ASSIGN_OR_RETURN(ir::RandomizeIrExpr re, LowerRandomizeCall(*call, sidx, fb, pkg_ctx));
-        return std::make_unique<ir::IrStmt>(
-            ir::IrStmt{.node = ir::RandomizeIrStmt{.expr = std::move(re)}, .loc = expr.loc});
+        return MakeIrStmt(
+            ir::RandomizeIrStmt{.expr = std::make_unique<ir::RandomizeIrExpr>(std::move(re))},
+            expr.loc);
       }
       // Distinguish hierarchical module task call (`u_b0.do_write(...)`,
       // `parent_mod.uvm_ms_info(...)`) from HVL method call!
@@ -627,67 +656,50 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(call->args, sidx, fb, pkg_ctx, q_elem_hint,
                                               mem->member == "insert", expr.loc, mc.args,
                                               mc.arg_lvals, method_sub_id));
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
+        return MakeIrStmt(std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), expr.loc);
       }
     }
 
     if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
         cid != nullptr && cid->package_scope.empty() && cid->scope_chain.empty()) {
       if (const auto lsub = TryResolveLocalImportSubprogram(cid->name, fb); lsub.has_value()) {
-        ir::TaskCallIrStmt tc{.subprogram_id = *lsub};
-        SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*lsub, call->args, call->arg_names, sidx, fb,
-                                                  pkg_ctx, expr.loc, tc.args, tc.arg_lvals));
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
+        return lower_task_call(*lsub);
       }
       if (current_class_.IsValid()) {
         const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
         if (const auto smit = cdef.static_methods.find(cid->name);
             smit != cdef.static_methods.end()) {
           SVPP_RETURN_IF_ERROR(CheckMethodAccess(cdef, cid->name, expr.loc));
-          ir::TaskCallIrStmt tc{.subprogram_id = smit->second};
-          SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(smit->second, call->args, call->arg_names, sidx,
-                                                    fb, pkg_ctx, expr.loc, tc.args, tc.arg_lvals));
-          return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
+          return lower_task_call(smit->second);
         }
         if (const auto vit = cdef.vtable.find(cid->name); vit != cdef.vtable.end()) {
           SVPP_RETURN_IF_ERROR(CheckMethodAccess(cdef, cid->name, expr.loc));
-          ir::HvlMethodCallIrStmt mc{.receiver = std::make_unique<ir::IrExpr>(
-                                         ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc}),
+          ir::HvlMethodCallIrStmt mc{.receiver = MakeIrExpr(ir::ThisIrExpr{}, expr.loc),
                                      .method = cid->name};
           SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(call->args, sidx, fb, pkg_ctx, nullptr, false,
                                                 expr.loc, mc.args, mc.arg_lvals, vit->second));
-          return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
+          return MakeIrStmt(std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), expr.loc);
         }
         if ((cid->name == "pre_randomize" || cid->name == "post_randomize") && call->args.empty()) {
-          ir::HvlMethodCallIrStmt mc{.receiver = std::make_unique<ir::IrExpr>(
-                                         ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc}),
+          ir::HvlMethodCallIrStmt mc{.receiver = MakeIrExpr(ir::ThisIrExpr{}, expr.loc),
                                      .method = cid->name};
-          return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
+          return MakeIrStmt(std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), expr.loc);
         }
         if (const auto enc_sm = LookupEnclosingStaticMethod(current_class_, cid->name);
             enc_sm.has_value()) {
           SVPP_RETURN_IF_ERROR(
               CheckMethodAccess(design_.classes[enc_sm->first.Index()], cid->name, expr.loc));
-          ir::TaskCallIrStmt tc{.subprogram_id = enc_sm->second};
-          SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(enc_sm->second, call->args, call->arg_names,
-                                                    sidx, fb, pkg_ctx, expr.loc, tc.args,
-                                                    tc.arg_lvals));
-          return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
+          return lower_task_call(enc_sm->second);
         }
       }
     }
 
-    // User task / void-function call (local, package-scoped, or hierarchical
-    // `u_b0.do_write(...)`).
+    // User task / void-function call (local, package-scoped, or hierarchical `u_b0.do_write(...)`).
     SVPP_ASSIGN_OR_RETURN(const uint32_t sub_id, ResolveCallee(*call->callee, sidx, pkg_ctx));
-    ir::TaskCallIrStmt tc;
-    tc.subprogram_id = sub_id;
-    SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(sub_id, call->args, call->arg_names, sidx, fb,
-                                              pkg_ctx, expr.loc, tc.args, tc.arg_lvals));
-    return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
+    return lower_task_call(sub_id);
   }
 
-  return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = expr.loc});
+  return MakeIrStmt(ir::NopStmt{}, expr.loc);
 }
 
 Status Lowerer::LowerHvlCallArgs(const std::vector<lang::ExprPtr>& ast_args,
@@ -723,11 +735,8 @@ Status Lowerer::LowerHvlCallArgs(const std::vector<lang::ExprPtr>& ast_args,
     if (writes_arg) {
       SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*a, fb, a->loc));
     }
-    if (auto lv = LowerLvalue(*a, sidx, fb, allow_const_ref); lv.has_value()) {
-      out_lvals.emplace_back(std::move(*lv));
-    } else {
-      out_lvals.emplace_back(std::nullopt);
-    }
+    auto lv = LowerLvalue(*a, sidx, fb, allow_const_ref);
+    out_lvals.emplace_back(lv.has_value() ? std::optional(std::move(*lv)) : std::nullopt);
   }
   return OkStatus();
 }
@@ -737,10 +746,8 @@ Result<ir::IrExprPtr> Lowerer::LowerCastExprExt(const lang::CastExpr& node,
                                                 const std::string& pkg_ctx, SourceLoc loc) {
   std::optional<lang::ResolvedType> type_hint;
   ir::CastIrExpr cast;
-  if (node.target_type == "signed") {
-    cast.target_signed = true;
-  } else if (node.target_type == "unsigned") {
-    cast.target_signed = false;
+  if (node.target_type == "signed" || node.target_type == "unsigned") {
+    cast.target_signed = (node.target_type == "signed");
   } else if (node.target_type == "real" || node.target_type == "shortreal" ||
              node.target_type == "realtime") {
     cast.target_width = 64;
@@ -772,7 +779,11 @@ Result<ir::IrExprPtr> Lowerer::LowerCastExprExt(const lang::CastExpr& node,
   SVPP_ASSIGN_OR_RETURN(
       cast.operand,
       LowerExpr(*node.operand, sidx, fb, type_hint.has_value() ? &(*type_hint) : nullptr, pkg_ctx));
-  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cast), .loc = loc});
+  if (!type_hint.has_value()) {
+    if (auto folded = TryFoldCastConst(cast); folded.has_value())
+      return MakeIrExpr(ir::ConstExpr{.value = std::move(*folded)}, loc);
+  }
+  return MakeIrExpr(std::move(cast), loc);
 }
 
 }  // namespace svpp::frontend::detail

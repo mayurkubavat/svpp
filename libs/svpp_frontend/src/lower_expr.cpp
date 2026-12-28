@@ -569,7 +569,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               }
             }
             return std::make_unique<ir::IrExpr>(
-                ir::IrExpr{.node = std::move(clit), .loc = expr.loc});
+                ir::IrExpr{.node = std::make_unique<ir::CollectionLitIrExpr>(std::move(clit)),
+                           .loc = expr.loc});
           }
           return LowerStructAssignPattern(node, *target_rt, sidx, fb, pkg_ctx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::ConcatExpr>) {

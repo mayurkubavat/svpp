@@ -67,9 +67,8 @@ GlsRunOut RunGls(std::string_view src, svpp::sim::SimOptions opts = {},
   if (!sdf_inline.empty()) {
     svpp::ScopeId sc = svpp::ScopeId::Invalid();
     if (!sdf_scope_path.empty()) {
-      const auto it = design->scope_by_path.find(std::string(sdf_scope_path));
-      if (it != design->scope_by_path.end()) {
-        sc = it->second;
+      if (const auto found = design->FindScope(sdf_scope_path); found.has_value()) {
+        sc = *found;
       }
     }
     auto st = kernel.AnnotateSdfString(sdf_inline, "inline.sdf", sc);

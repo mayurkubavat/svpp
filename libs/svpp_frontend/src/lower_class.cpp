@@ -719,7 +719,8 @@ Status Lowerer::EmitClassStaticInitProcess() {
     } else {
       rhs_res = LowerExpr(*gi.decl->init, gi.scope_idx, &entry_fb, nullptr, gi.pkg_name);
       if (rhs_res.has_value() && lhs.hvl_kind == ir::HvlKind::kQueue && *rhs_res != nullptr) {
-        if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&(*rhs_res)->node); clit != nullptr) {
+        if (auto* clit = ir::GetBoxedIf<ir::CollectionLitIrExpr>((*rhs_res)->node);
+            clit != nullptr) {
           clit->kind = ir::HvlKind::kQueue;
         }
       }
@@ -732,20 +733,21 @@ Status Lowerer::EmitClassStaticInitProcess() {
       continue;
     }
     init_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
-        .node = ir::AssignIrStmt{.non_blocking = false,
-                                 .lhs = std::move(lhs),
-                                 .rhs = std::move(*rhs_res),
-                                 .intra_delay = nullptr},
+        .node =
+            ir::AssignIrStmt{
+                .non_blocking = false, .lhs = std::move(lhs), .rhs = std::move(*rhs_res)},
         .loc = gi.decl->loc,
     }));
   }
 
   if (!init_blk.stmts.empty()) {
     const ProcessId pid(static_cast<uint32_t>(design_.processes.size()));
+    var_init_proc_ids_.insert(static_cast<uint32_t>(pid.Index()));
     design_.processes.push_back(ir::SimProcess{
         .id = pid,
         .scope = design_.scopes.empty() ? ScopeId::Invalid() : design_.scopes[0].id,
         .kind = ir::SimProcessKind::kInitial,
+        .is_var_init = true,
         .locals = std::move(init_locals),
         .body = std::make_unique<ir::IrStmt>(
             ir::IrStmt{.node = std::move(init_blk), .loc = SourceLoc::Unknown()}),

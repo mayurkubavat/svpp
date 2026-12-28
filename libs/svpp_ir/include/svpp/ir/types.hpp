@@ -195,6 +195,19 @@ struct SimSignal {
   bool ip_protected = false;     ///< True if declared inside an IEEE 1735-2014 protected scope.
 };
 
+/// @brief Metadata record for a collapsed input/output port aliased onto a parent `SimSignal`.
+struct SimSignalAlias {
+  ScopeId scope = ScopeId::Invalid();     ///< Owning child scope declaring this aliased port.
+  std::string name;                       ///< Local unqualified port name in `scope`.
+  std::string full_path;                  ///< Dot-delimited hierarchical full path of this alias.
+  SignalId target = SignalId::Invalid();  ///< Canonical physical `SimSignal` backing this alias.
+  NetKind net_kind = NetKind::kVar;       ///< Declared variable vs net kind on the child port.
+  bool is_port = false;                   ///< True when this alias represents a module port.
+  bool is_input_port = false;             ///< True when this alias is an `input` port.
+  bool is_inout = false;                  ///< True when this alias is an `inout` port.
+  bool ip_protected = false;              ///< True if inside an IEEE 1735-2014 protected scope.
+};
+
 /// @brief Declared range and element count for one unpacked array dimension.
 struct ArrayDimInfo {
   int32_t left = 0;    ///< Left declared index bound.
@@ -262,20 +275,21 @@ struct SimNet {
 
 /// @brief Elaborated hierarchical instance scope (module, interface, program, checker, generate).
 struct SimScope {
-  ScopeId id = ScopeId::Invalid();      ///< Dense scope identifier in `SimDesign::scopes`.
-  ScopeId parent = ScopeId::Invalid();  ///< Parent scope (`Invalid` for top-level roots).
-  std::string name;                     ///< Local instance or block name.
-  std::string full_path;                ///< Dot-delimited hierarchical full path.
-  std::string module_name;              ///< Definition name (module/interface/program/checker).
-  TimescaleInfo timescale{};            ///< Active timescale for delays inside this scope.
-  bool has_timescale = false;           ///< True when explicit timescale applies to this scope.
-  bool is_program = false;              ///< True for IEEE 1800 §24 `program` reactive scopes.
-  bool is_checker = false;              ///< True for IEEE 1800 §17 `checker` scopes.
-  bool ip_protected = false;            ///< True if elaborated from an IEEE 1735 protected region.
-  IpProtectionRights ip_rights{};       ///< Active IEEE 1735-2014 rights block when protected.
-  std::vector<ScopeId> children;        ///< Direct child scopes in elaboration order.
-  std::vector<SignalId> signals;        ///< Direct signals declared in this scope.
-  std::vector<ArrayId> arrays;          ///< Direct unpacked arrays declared in this scope.
+  ScopeId id = ScopeId::Invalid();       ///< Dense scope identifier in `SimDesign::scopes`.
+  ScopeId parent = ScopeId::Invalid();   ///< Parent scope (`Invalid` for top-level roots).
+  std::string name;                      ///< Local instance or block name.
+  std::string full_path;                 ///< Dot-delimited hierarchical full path.
+  std::string module_name;               ///< Definition name (module/interface/program/checker).
+  TimescaleInfo timescale{};             ///< Active timescale for delays inside this scope.
+  bool has_timescale = false;            ///< True when explicit timescale applies to this scope.
+  bool is_program = false;               ///< True for IEEE 1800 §24 `program` reactive scopes.
+  bool is_checker = false;               ///< True for IEEE 1800 §17 `checker` scopes.
+  bool ip_protected = false;             ///< True if elaborated from an IEEE 1735 protected region.
+  IpProtectionRights ip_rights{};        ///< Active IEEE 1735-2014 rights block when protected.
+  std::vector<ScopeId> children;         ///< Direct child scopes in elaboration order.
+  std::vector<SignalId> signals;         ///< Direct signals declared in this scope.
+  std::vector<uint32_t> signal_aliases;  ///< Collapsed port aliases in `SimDesign::signal_aliases`.
+  std::vector<ArrayId> arrays;           ///< Direct unpacked arrays declared in this scope.
   std::vector<std::pair<std::string, Logic4>> localparams;  ///< Elaborated params/localparams.
   std::unordered_map<std::string, uint32_t> subprograms;    ///< Local name -> `SubprogramId`.
 };

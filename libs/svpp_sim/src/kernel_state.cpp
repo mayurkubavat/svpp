@@ -536,7 +536,7 @@ ir::HvlKind Kernel::Impl::ResolveLvalHvlKind(const ir::SimDesign& design,
       ll != nullptr && current_local_metas_ != nullptr && ll->slot < current_local_metas_->size()) {
     return (*current_local_metas_)[ll->slot].hvl_kind;
   }
-  if (const auto* of = std::get_if<ir::ObjFieldLval>(&lv.target); of != nullptr) {
+  if (const auto* of = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target); of != nullptr) {
     if (std::holds_alternative<ir::ThisIrExpr>(of->obj_expr->node) && current_this_.IsValid()) {
       if (const auto* obj = hvl_heap.GetObject(current_this_);
           obj != nullptr && obj->class_id.Index() < design.classes.size()) {

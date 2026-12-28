@@ -1182,7 +1182,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   EvalVal ReadRefBinding(const ir::SimDesign& design, const StateBuffer& state,
                          const RefBinding& rb, uint64_t now, uint32_t rec_depth);
   void WriteRefBinding(const ir::SimDesign& design, StateBuffer& state, const RefBinding& rb,
-                       const std::optional<ir::BitSliceTarget>& slice, const Logic4& rhs,
+                       const ir::OptionalBox<ir::BitSliceTarget>& slice, const Logic4& rhs,
                        std::optional<std::string_view> rhs_str, const std::vector<Logic4>& locals,
                        uint64_t now, ProcessId driver,
                        ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone);

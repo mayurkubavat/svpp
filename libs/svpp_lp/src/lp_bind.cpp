@@ -360,6 +360,36 @@ Status SvppLpEngine::OnElaborateImpl(const ir::SimDesign& design, StateBuffer& s
   std::vector<bool> is_seq(design.signals.size(), false);
   std::vector<std::unordered_set<std::string>> reader_domains(design.signals.size());
   std::vector<std::vector<SignalId>> array_comb_readers(design.arrays.size());
+  // Map `(scope_idx << 32) | target_sig_idx` -> true when `scope` accesses `target` through a
+  // collapsed input port alias (so the port connection's reader domain is the parent scope).
+  std::unordered_set<uint64_t> scope_input_alias_targets;
+  std::vector<std::string> canonical_out_path(design.signals.size());
+  for (const ir::SimSignalAlias& alias : design.signal_aliases) {
+    if (!alias.is_port || alias.is_inout || !alias.target.IsValid() ||
+        alias.target.Index() >= design.signals.size()) {
+      continue;
+    }
+    if (alias.is_input_port) {
+      if (alias.scope.IsValid()) {
+        scope_input_alias_targets.insert((static_cast<uint64_t>(alias.scope.Index()) << 32u) |
+                                         static_cast<uint64_t>(alias.target.Index()));
+      }
+    } else {
+      std::string& slot = canonical_out_path[alias.target.Index()];
+      if (alias.full_path.size() > slot.size()) {
+        slot = alias.full_path;
+      }
+      if (alias.scope.IsValid() && alias.scope.Index() < design.scopes.size()) {
+        const ScopeId parent_sc = design.scopes[alias.scope.Index()].parent;
+        if (parent_sc.IsValid() && parent_sc.Index() < design.scopes.size()) {
+          const std::string pdom = FindDomainForPath(design.scopes[parent_sc.Index()].full_path);
+          if (!pdom.empty()) {
+            reader_domains[alias.target.Index()].insert(pdom);
+          }
+        }
+      }
+    }
+  }
 
   for (const ir::SimProcess& proc : design.processes) {
     const bool proc_seq =
@@ -385,6 +415,11 @@ Status SvppLpEngine::OnElaborateImpl(const ir::SimDesign& design, StateBuffer& s
     if (proc_rtl) {
       for (SignalId r : proc.read_signals) {
         if (r.IsValid() && r.Index() < design.signals.size() && !proc_dom.empty()) {
+          if (proc.scope.IsValid() && scope_input_alias_targets.contains(
+                                          (static_cast<uint64_t>(proc.scope.Index()) << 32u) |
+                                          static_cast<uint64_t>(r.Index()))) {
+            continue;
+          }
           reader_domains[r.Index()].insert(proc_dom);
         }
       }
@@ -409,14 +444,15 @@ Status SvppLpEngine::OnElaborateImpl(const ir::SimDesign& design, StateBuffer& s
   for (const ir::SimSignal& sig : design.signals) {
     BoundSignal bs;
     bs.id = sig.id;
-    bs.hier_path = sig.full_path;
+    bs.hier_path = !canonical_out_path[sig.id.Index()].empty() ? canonical_out_path[sig.id.Index()]
+                                                               : sig.full_path;
     bs.width = sig.width;
     bs.is_signed = sig.is_signed;
     bs.four_state = sig.four_state;
     bs.is_sequential = (sig.id.Index() < is_seq.size()) && is_seq[sig.id.Index()];
-    bs.domain = FindDomainForPath(sig.full_path);
+    bs.domain = FindDomainForPath(bs.hier_path);
     bs.is_input_port = sig.is_input_port;
-    bs.is_retained = IsElementRetained(sig.full_path);
+    bs.is_retained = IsElementRetained(bs.hier_path);
     bs.retained_shadow = std::make_shared<Logic4>(
         state.ReadDriven(sig.id).value_or(Logic4::Zero(sig.width, sig.is_signed)));
 

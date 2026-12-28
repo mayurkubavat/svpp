@@ -230,7 +230,7 @@ TEST(SvppDebugForceTest, PlusargsMatchingAndIrSysFuncExecution) {
     s.hvl_kind = hvl;
     s.init_val = Logic4::Zero(w, sg);
     design.signals.push_back(s);
-    design.signal_by_path.emplace(s.full_path, id);
+    design.InsertSignalPath(id);
     top.signals.push_back(id);
     return id;
   };

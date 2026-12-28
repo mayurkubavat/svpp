@@ -3,8 +3,8 @@
 // =============================================================================
 
 /// @file ir_cache_expr_codec.cpp
-/// @brief Deterministic binary encoder/decoder for `IrExpr` and `IrLvalue` nodes in the SimDesign
-/// cache.
+/// @brief Deterministic binary encoder/decoder for core `IrExpr` (tags 1..16) and
+///        `IrLvalue` (tags 0..4) nodes in the SimDesign cache.
 
 #include <memory>
 #include <type_traits>
@@ -36,6 +36,7 @@ Status WriteSliceStage(BinWriter& w, const ir::BitSliceTarget& sl, uint32_t dept
 
 Result<ir::BitSliceTarget> ReadSliceStage(BinReader& r, uint32_t depth) {
   if (depth > kMaxSliceParentDepth) {
+    r.ok = false;
     return std::unexpected(
         Error::Make(ErrorCode::kIo, "BitSliceTarget parent chain exceeds max depth"));
   }
@@ -55,7 +56,7 @@ Result<ir::BitSliceTarget> ReadSliceStage(BinReader& r, uint32_t depth) {
 
 }  // namespace
 
-Status WriteSliceTarget(BinWriter& w, const std::optional<ir::BitSliceTarget>& sl) {
+Status WriteSliceTarget(BinWriter& w, const ir::OptionalBox<ir::BitSliceTarget>& sl) {
   w.Bool(sl.has_value());
   if (!sl.has_value()) {
     return OkStatus();
@@ -63,35 +64,54 @@ Status WriteSliceTarget(BinWriter& w, const std::optional<ir::BitSliceTarget>& s
   return WriteSliceStage(w, *sl, 0u);
 }
 
-Result<std::optional<ir::BitSliceTarget>> ReadSliceTarget(BinReader& r) {
+Result<ir::OptionalBox<ir::BitSliceTarget>> ReadSliceTarget(BinReader& r) {
   if (!r.Bool()) {
-    return std::optional<ir::BitSliceTarget>{};
+    return ir::OptionalBox<ir::BitSliceTarget>{};
   }
   SVPP_ASSIGN_OR_RETURN(auto sl, ReadSliceStage(r, 0u));
-  return std::optional<ir::BitSliceTarget>(std::move(sl));
+  return ir::OptionalBox<ir::BitSliceTarget>(std::move(sl));
 }
 
 Status WriteLvalue(BinWriter& w, const ir::IrLvalue& lv) {
+  static_assert(std::variant_size_v<decltype(ir::IrLvalue::target)> == 8u,
+                "Update IR cache lvalue codec when IrLvalue::target changes");
+  WriteDepthGuard dg(w);
+  if (!dg.entered) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache lvalue recursion limit exceeded"));
+  }
   w.U32(lv.width);
   w.Bool(lv.is_signed);
   w.Bool(lv.four_state);
   w.Bool(lv.is_real);
   w.U8(static_cast<uint8_t>(lv.hvl_kind));
+  w.U32(lv.class_id.raw);
+  WriteOptionalU32(w, lv.covergroup_id);
+  WriteOptionalU32(w, lv.enum_id);
   return std::visit(
       [&](const auto& t) -> Status {
         using T = std::decay_t<decltype(t)>;
         if constexpr (std::is_same_v<T, ir::SignalLval>) {
           w.U8(0u);
           w.U32(t.signal.raw);
-          return WriteSliceTarget(w, t.slice);
-        } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
+          SVPP_RETURN_IF_ERROR(WriteSliceTarget(w, t.slice));
+          w.Bool(t.clocking != nullptr);
+          if (t.clocking != nullptr) {
+            w.U64(t.clocking->skew);
+            WriteOptU32(w, t.clocking->block_id);
+          }
+          return OkStatus();
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ArrayLval>>) {
+          if (t == nullptr) {
+            return std::unexpected(
+                Error::Make(ErrorCode::kUnsupportedConstruct, "null ArrayLval in IR cache"));
+          }
           w.U8(1u);
-          w.U32(t.array.raw);
-          w.U32(static_cast<uint32_t>(t.indices.size()));
-          for (const auto& idx : t.indices) {
+          w.U32(t->array.raw);
+          w.U32(static_cast<uint32_t>(t->indices.size()));
+          for (const auto& idx : t->indices) {
             SVPP_RETURN_IF_ERROR(WriteExpr(w, idx.get()));
           }
-          return WriteSliceTarget(w, t.slice);
+          return WriteSliceTarget(w, t->slice);
         } else if constexpr (std::is_same_v<T, ir::LocalLval>) {
           w.U8(2u);
           w.U32(t.slot);
@@ -111,20 +131,26 @@ Status WriteLvalue(BinWriter& w, const ir::IrLvalue& lv) {
           w.U32(t.array.raw);
           return OkStatus();
         } else {
-          return std::unexpected(Error::Make(ErrorCode::kUnsupportedConstruct,
-                                             "unsupported IrLvalue kind in IR cache"));
+          return WriteHvlLvalue(w, lv);
         }
       },
       lv.target);
 }
 
 Result<ir::IrLvalue> ReadLvalue(BinReader& r) {
+  ReadDepthGuard dg(r);
+  if (!dg.entered) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache lvalue recursion limit exceeded"));
+  }
   ir::IrLvalue lv;
   lv.width = r.U32();
   lv.is_signed = r.Bool();
   lv.four_state = r.Bool();
   lv.is_real = r.Bool();
-  lv.hvl_kind = static_cast<ir::HvlKind>(r.U8());
+  lv.hvl_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+  lv.class_id = ClassId(r.U32());
+  lv.covergroup_id = ReadOptionalU32(r);
+  lv.enum_id = ReadOptionalU32(r);
   const uint8_t tag = r.U8();
   if (!r.ok) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "truncated IrLvalue in IR cache"));
@@ -134,23 +160,32 @@ Result<ir::IrLvalue> ReadLvalue(BinReader& r) {
       ir::SignalLval sl;
       sl.signal = SignalId(r.U32());
       SVPP_ASSIGN_OR_RETURN(sl.slice, ReadSliceTarget(r));
+      if (r.Bool()) {
+        auto cm = std::make_unique<ir::ClockingDriveMeta>();
+        cm->skew = r.U64();
+        cm->block_id = ReadOptU32(r);
+        sl.clocking = std::move(cm);
+      }
+      if (!r.ok) {
+        return std::unexpected(Error::Make(ErrorCode::kIo, "truncated SignalLval in IR cache"));
+      }
       lv.target = std::move(sl);
       return lv;
     }
     case 1u: {
       ir::ArrayLval al;
       al.array = ArrayId(r.U32());
-      const uint32_t n = r.U32();
-      if (n > 64u) {
-        return std::unexpected(Error::Make(ErrorCode::kIo, "invalid ArrayLval index count"));
-      }
+      SVPP_ASSIGN_OR_RETURN(const uint32_t n, ReadCount(r, 64u, "invalid ArrayLval index count"));
       al.indices.reserve(n);
-      for (uint32_t i = 0; i < n; ++i) {
+      for (uint32_t i = 0; i < n && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto ix, ReadExpr(r));
         al.indices.push_back(std::move(ix));
       }
       SVPP_ASSIGN_OR_RETURN(al.slice, ReadSliceTarget(r));
-      lv.target = std::move(al);
+      if (!r.ok) {
+        return std::unexpected(Error::Make(ErrorCode::kIo, "truncated ArrayLval in IR cache"));
+      }
+      lv.target = std::make_unique<ir::ArrayLval>(std::move(al));
       return lv;
     }
     case 2u: {
@@ -160,19 +195,23 @@ Result<ir::IrLvalue> ReadLvalue(BinReader& r) {
       ll.is_signed = r.Bool();
       ll.four_state = r.Bool();
       SVPP_ASSIGN_OR_RETURN(ll.slice, ReadSliceTarget(r));
+      if (!r.ok) {
+        return std::unexpected(Error::Make(ErrorCode::kIo, "truncated LocalLval in IR cache"));
+      }
       lv.target = std::move(ll);
       return lv;
     }
     case 3u: {
       ir::ConcatLval cl;
-      const uint32_t n = r.U32();
-      if (n > kMaxCacheElements) {
-        return std::unexpected(Error::Make(ErrorCode::kIo, "invalid ConcatLval part count"));
-      }
+      SVPP_ASSIGN_OR_RETURN(const uint32_t n,
+                            ReadCount(r, kMaxCacheElements, "invalid ConcatLval part count"));
       cl.parts.reserve(n);
-      for (uint32_t i = 0; i < n; ++i) {
+      for (uint32_t i = 0; i < n && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto p, ReadLvalue(r));
         cl.parts.push_back(std::move(p));
+      }
+      if (!r.ok) {
+        return std::unexpected(Error::Make(ErrorCode::kIo, "truncated ConcatLval in IR cache"));
       }
       lv.target = std::move(cl);
       return lv;
@@ -180,22 +219,32 @@ Result<ir::IrLvalue> ReadLvalue(BinReader& r) {
     case 4u: {
       ir::ArrayRefLval ar;
       ar.array = ArrayId(r.U32());
+      if (!r.ok) {
+        return std::unexpected(Error::Make(ErrorCode::kIo, "truncated ArrayRefLval in IR cache"));
+      }
       lv.target = ar;
       return lv;
     }
     default:
-      return std::unexpected(Error::Make(ErrorCode::kIo, "unknown IrLvalue tag in IR cache"));
+      return ReadHvlLvalue(r, std::move(lv), tag);
   }
 }
 
 Status WriteExpr(BinWriter& w, const ir::IrExpr* expr) {
+  static_assert(std::variant_size_v<ir::IrExprVariant> == 31u,
+                "Update IR cache expr codec when IrExprVariant changes");
   w.Bool(expr != nullptr);
   if (expr == nullptr) {
     return OkStatus();
   }
+  WriteDepthGuard dg(w);
+  if (!dg.entered) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache expr recursion limit exceeded"));
+  }
   w.Loc(expr->loc);
   w.U32(expr->cached_width);
   w.Bool(expr->cached_signed);
+  SVPP_RETURN_IF_ERROR(WriteFormatPrintInfo(w, expr->format_print.get()));
   return std::visit(
       [&](const auto& n) -> Status {
         using T = std::decay_t<decltype(n)>;
@@ -268,11 +317,17 @@ Status WriteExpr(BinWriter& w, const ir::IrExpr* expr) {
           w.Bool(n.is_real);
           w.Bool(n.is_string);
           w.I32(n.index_offset);
+          w.Bool(n.tag_check != nullptr);
+          if (n.tag_check != nullptr) {
+            w.U32(n.tag_check->tag_lsb);
+            w.U32(n.tag_check->tag_width);
+            w.U32(n.tag_check->expected);
+            w.Str(n.tag_check->member);
+          }
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           w.U8(12u);
           w.U32(n.target_width);
-          w.Bool(n.target_signed.has_value());
-          w.Bool(n.target_signed.value_or(false));
+          WriteOptBool(w, n.target_signed);
           w.Bool(n.to_real);
           w.Bool(n.to_string);
           w.Bool(n.to_string_id);
@@ -323,12 +378,15 @@ Status WriteExpr(BinWriter& w, const ir::IrExpr* expr) {
             w.U8(flags);
           }
         } else if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
+          if (n.lhs == nullptr) {
+            return std::unexpected(
+                Error::Make(ErrorCode::kUnsupportedConstruct, "null AssignmentIrExpr lhs"));
+          }
           w.U8(16u);
           SVPP_RETURN_IF_ERROR(WriteLvalue(w, *n.lhs));
           SVPP_RETURN_IF_ERROR(WriteExpr(w, n.rhs.get()));
         } else {
-          return std::unexpected(
-              Error::Make(ErrorCode::kUnsupportedConstruct, "unsupported IrExpr kind in IR cache"));
+          return WriteHvlExpr(w, *expr);
         }
         return OkStatus();
       },
@@ -339,10 +397,15 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
   if (!r.Bool()) {
     return ir::IrExprPtr{};
   }
+  ReadDepthGuard dg(r);
+  if (!dg.entered) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache expr recursion limit exceeded"));
+  }
   auto e = std::make_unique<ir::IrExpr>();
   e->loc = r.Loc();
   e->cached_width = r.U32();
   e->cached_signed = r.Bool();
+  SVPP_ASSIGN_OR_RETURN(e->format_print, ReadFormatPrintInfo(r));
   const uint8_t tag = r.U8();
   if (!r.ok) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "truncated IrExpr in IR cache"));
@@ -352,7 +415,7 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
       ir::ConstExpr c;
       c.value = r.Logic();
       c.is_unsized_fill = r.Bool();
-      c.fill_bit = static_cast<Bit4>(r.U8());
+      c.fill_bit = ReadEnum<Bit4, Bit4::kZ>(r);
       c.is_real = r.Bool();
       e->node = std::move(c);
       break;
@@ -366,11 +429,9 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
     case 4u: {
       ir::ArrayReadExpr a;
       a.array = ArrayId(r.U32());
-      const uint32_t n = r.U32();
-      if (n > 64u) {
-        return std::unexpected(Error::Make(ErrorCode::kIo, "invalid ArrayReadExpr dim count"));
-      }
-      for (uint32_t i = 0; i < n; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t n, ReadCount(r, 64u, "invalid ArrayReadExpr dim count"));
+      a.indices.reserve(n);
+      for (uint32_t i = 0; i < n && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto ix, ReadExpr(r));
         a.indices.push_back(std::move(ix));
       }
@@ -388,7 +449,7 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
     }
     case 6u: {
       ir::UnaryIrExpr u;
-      u.op = static_cast<ir::IrUnaryOp>(r.U8());
+      u.op = ReadEnum<ir::IrUnaryOp, ir::IrUnaryOp::kPreDec>(r);
       SVPP_ASSIGN_OR_RETURN(u.operand, ReadExpr(r));
       if (r.Bool()) {
         SVPP_ASSIGN_OR_RETURN(auto lv, ReadLvalue(r));
@@ -399,7 +460,7 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
     }
     case 7u: {
       ir::BinaryIrExpr b;
-      b.op = static_cast<ir::IrBinaryOp>(r.U8());
+      b.op = ReadEnum<ir::IrBinaryOp, ir::IrBinaryOp::kIff>(r);
       SVPP_ASSIGN_OR_RETURN(b.lhs, ReadExpr(r));
       SVPP_ASSIGN_OR_RETURN(b.rhs, ReadExpr(r));
       e->node = std::move(b);
@@ -415,11 +476,10 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
     }
     case 9u: {
       ir::ConcatIrExpr c;
-      const uint32_t n = r.U32();
-      if (n > kMaxCacheElements) {
-        return std::unexpected(Error::Make(ErrorCode::kIo, "invalid ConcatIrExpr count"));
-      }
-      for (uint32_t i = 0; i < n; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t n,
+                            ReadCount(r, kMaxCacheElements, "invalid ConcatIrExpr count"));
+      c.parts.reserve(n);
+      for (uint32_t i = 0; i < n && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto p, ReadExpr(r));
         c.parts.push_back(std::move(p));
       }
@@ -430,11 +490,10 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
       ir::ReplicateIrExpr rep;
       rep.count = r.U32();
       SVPP_ASSIGN_OR_RETURN(rep.dyn_count, ReadExpr(r));
-      const uint32_t n = r.U32();
-      if (n > kMaxCacheElements) {
-        return std::unexpected(Error::Make(ErrorCode::kIo, "invalid ReplicateIrExpr count"));
-      }
-      for (uint32_t i = 0; i < n; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t n,
+                            ReadCount(r, kMaxCacheElements, "invalid ReplicateIrExpr count"));
+      rep.parts.reserve(n);
+      for (uint32_t i = 0; i < n && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto p, ReadExpr(r));
         rep.parts.push_back(std::move(p));
       }
@@ -453,17 +512,21 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
       s.is_real = r.Bool();
       s.is_string = r.Bool();
       s.index_offset = r.I32();
+      if (r.Bool()) {
+        auto tc = std::make_unique<ir::TaggedMemberCheck>();
+        tc->tag_lsb = r.U32();
+        tc->tag_width = r.U32();
+        tc->expected = r.U32();
+        tc->member = r.Str();
+        s.tag_check = std::move(tc);
+      }
       e->node = std::move(s);
       break;
     }
     case 12u: {
       ir::CastIrExpr c;
       c.target_width = r.U32();
-      const bool has_sg = r.Bool();
-      const bool sg = r.Bool();
-      if (has_sg) {
-        c.target_signed = sg;
-      }
+      c.target_signed = ReadOptBool(r);
       c.to_real = r.Bool();
       c.to_string = r.Bool();
       c.to_string_id = r.Bool();
@@ -476,21 +539,18 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
     }
     case 13u: {
       ir::SysFuncIrExpr sf;
-      sf.kind = static_cast<ir::SysFuncKind>(r.U8());
-      const uint32_t n = r.U32();
-      if (n > 256u) {
-        return std::unexpected(Error::Make(ErrorCode::kIo, "invalid SysFuncIrExpr arg count"));
-      }
-      for (uint32_t i = 0; i < n; ++i) {
+      sf.kind = ReadEnum<ir::SysFuncKind, ir::SysFuncKind::kSampled>(r);
+      SVPP_ASSIGN_OR_RETURN(const uint32_t n,
+                            ReadCount(r, kMaxCacheElements, "invalid SysFuncIrExpr args"));
+      sf.args.reserve(n);
+      for (uint32_t i = 0; i < n && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto a, ReadExpr(r));
         sf.args.push_back(std::move(a));
       }
-      const uint32_t nl = r.U32();
-      if (nl > 256u) {
-        return std::unexpected(
-            Error::Make(ErrorCode::kIo, "invalid SysFuncIrExpr arg_lvals count"));
-      }
-      for (uint32_t i = 0; i < nl; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t nl,
+                            ReadCount(r, kMaxCacheElements, "invalid SysFuncIrExpr arg_lvals"));
+      sf.arg_lvals.reserve(nl);
+      for (uint32_t i = 0; i < nl && r.ok; ++i) {
         if (r.Bool()) {
           SVPP_ASSIGN_OR_RETURN(auto lv, ReadLvalue(r));
           sf.arg_lvals.emplace_back(std::move(lv));
@@ -500,7 +560,7 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
       }
       sf.array_target = ArrayId(r.U32());
       sf.clock_sig = SignalId(r.U32());
-      sf.clock_edge = static_cast<ir::IrEdge>(r.U8());
+      sf.clock_edge = ReadEnum<ir::IrEdge, ir::IrEdge::kEdge>(r);
       e->node = std::move(sf);
       break;
     }
@@ -508,20 +568,17 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
       ir::FuncCallIrExpr fc;
       fc.subprogram_id = r.U32();
       fc.preserve_this = r.Bool();
-      const uint32_t na = r.U32();
-      if (na > 256u) {
-        return std::unexpected(Error::Make(ErrorCode::kIo, "invalid FuncCallIrExpr arg count"));
-      }
-      for (uint32_t i = 0; i < na; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t na,
+                            ReadCount(r, kMaxCacheElements, "invalid FuncCallIrExpr args"));
+      fc.args.reserve(na);
+      for (uint32_t i = 0; i < na && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto a, ReadExpr(r));
         fc.args.push_back(std::move(a));
       }
-      const uint32_t nl = r.U32();
-      if (nl > 256u) {
-        return std::unexpected(Error::Make(ErrorCode::kIo, "invalid FuncCallIrExpr lval count"));
-      }
+      SVPP_ASSIGN_OR_RETURN(const uint32_t nl,
+                            ReadCount(r, kMaxCacheElements, "invalid FuncCallIrExpr lvals"));
       fc.arg_lvals.resize(nl);
-      for (uint32_t i = 0; i < nl; ++i) {
+      for (uint32_t i = 0; i < nl && r.ok; ++i) {
         if (r.Bool()) {
           SVPP_ASSIGN_OR_RETURN(fc.arg_lvals[i], ReadLvalue(r));
         }
@@ -532,11 +589,10 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
     case 15u: {
       ir::InsideIrExpr in;
       SVPP_ASSIGN_OR_RETURN(in.value, ReadExpr(r));
-      const uint32_t nr = r.U32();
-      if (nr > kMaxCacheElements) {
-        return std::unexpected(Error::Make(ErrorCode::kIo, "invalid InsideIrExpr range count"));
-      }
-      for (uint32_t i = 0; i < nr; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t nr,
+                            ReadCount(r, kMaxCacheElements, "invalid InsideIrExpr range count"));
+      in.ranges.reserve(nr);
+      for (uint32_t i = 0; i < nr && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto lo, ReadExpr(r));
         SVPP_ASSIGN_OR_RETURN(auto hi, ReadExpr(r));
         const uint8_t flags = r.U8();
@@ -559,7 +615,10 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
       break;
     }
     default:
-      return std::unexpected(Error::Make(ErrorCode::kIo, "unknown IrExpr tag in IR cache"));
+      return ReadHvlExpr(r, std::move(e), tag);
+  }
+  if (!r.ok) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "truncated IrExpr payload in IR cache"));
   }
   return e;
 }

@@ -116,14 +116,14 @@ SignalId AddSig(SimDesign& d, ScopeId sc, std::string name, uint32_t width, uint
       .four_state = true,
       .init_val = Logic4::FromU64(width, init, false),
   });
-  d.signal_by_path.emplace(full, id);
+  d.InsertSignalPath(id);
   return id;
 }
 
 TEST(SvppSimCrvPerfTest, BenchFindSignalLookup) {
   SimDesign d;
   d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
-  d.scope_by_path.emplace("top", ScopeId(0));
+  d.InsertScopePath(ScopeId(0));
 
   std::vector<std::string> names;
   names.reserve(512);
@@ -154,7 +154,7 @@ TEST(SvppSimCrvPerfTest, BenchFindSignalLookup) {
 TEST(SvppSimCrvPerfTest, BenchPreponedSkipLargeArray) {
   SimDesign d;
   d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
-  d.scope_by_path.emplace("top", ScopeId(0));
+  d.InsertScopePath(ScopeId(0));
 
   const SignalId clk = AddSig(d, ScopeId(0), "clk", 1, 0);
   const SignalId cnt = AddSig(d, ScopeId(0), "cnt", 32, 0);
@@ -172,7 +172,7 @@ TEST(SvppSimCrvPerfTest, BenchPreponedSkipLargeArray) {
       .total_elems = 65536,
       .elem_init = Logic4::Zero(32, false),
   });
-  d.array_by_path.emplace("top.mem", ArrayId(0));
+  d.InsertArrayPath(ArrayId(0));
 
   // Process 0: `always #5 clk = ~clk;`
   {
@@ -242,7 +242,7 @@ TEST(SvppSimCrvPerfTest, BenchPreponedSkipLargeArray) {
 TEST(SvppSimCrvPerfTest, BenchProceduralHotLoopAndTasks) {
   SimDesign d;
   d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
-  d.scope_by_path.emplace("top", ScopeId(0));
+  d.InsertScopePath(ScopeId(0));
 
   const SignalId acc = AddSig(d, ScopeId(0), "acc", 32, 0);
 
@@ -337,7 +337,7 @@ TEST(SvppSimCrvPerfTest, BenchProceduralHotLoopAndTasks) {
 TEST(SvppSimCrvPerfTest, BenchForkJoinManyProcs) {
   SimDesign d;
   d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
-  d.scope_by_path.emplace("top", ScopeId(0));
+  d.InsertScopePath(ScopeId(0));
 
   const SignalId dummy = AddSig(d, ScopeId(0), "dummy", 1, 0);
   const SignalId done_cnt = AddSig(d, ScopeId(0), "done_cnt", 32, 0);
@@ -1242,7 +1242,7 @@ TEST(SvppSimCrvPerfTest, StateBufferCopySignalPlanesFromReusesCapacityAndSkipsAr
 TEST(SvppSimCrvPerfTest, KernelPreReservesSignalsAndLargeArraysFast) {
   SimDesign d;
   d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
-  d.scope_by_path.emplace("top", ScopeId(0));
+  d.InsertScopePath(ScopeId(0));
 
   for (uint32_t i = 0; i < 256u; ++i) {
     (void)AddSig(d, ScopeId(0), "sig_" + std::to_string(i), (i % 2u == 0u) ? 32u : 64u, i);
@@ -1305,7 +1305,7 @@ TEST(SvppSimCrvPerfTest, KernelPreReservesSignalsAndLargeArraysFast) {
 TEST(SvppSimCrvPerfTest, SimDesignTransparentStringViewLookups) {
   SimDesign d;
   d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
-  d.scope_by_path.emplace("top", ScopeId(0));
+  d.InsertScopePath(ScopeId(0));
   const SignalId s0 = AddSig(d, ScopeId(0), "bus_data", 32, 0);
   d.arrays.push_back(SimArray{
       .id = ArrayId(0),
@@ -1316,7 +1316,7 @@ TEST(SvppSimCrvPerfTest, SimDesignTransparentStringViewLookups) {
       .total_elems = 16,
       .elem_init = Logic4::Zero(32, false),
   });
-  d.array_by_path.emplace("top.ram", ArrayId(0));
+  d.InsertArrayPath(ArrayId(0));
 
   const std::string buf = "prefix::top.bus_data::top.ram::top::suffix";
   EXPECT_EQ(d.FindSignal(std::string_view(buf).substr(8, 12)), s0);
@@ -1330,7 +1330,7 @@ TEST(SvppSimCrvPerfTest, SimDesignTransparentStringViewLookups) {
 TEST(SvppSimCrvPerfTest, CheckpointRoundTripWithTaskForkAndDelayedNba) {
   SimDesign d;
   d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
-  d.scope_by_path.emplace("top", ScopeId(0));
+  d.InsertScopePath(ScopeId(0));
   const SignalId val = AddSig(d, ScopeId(0), "val", 32, 0);
 
   // Task 0: `#5; val <= #3 (val + 10); #10; val = val + 1;`
@@ -1347,7 +1347,8 @@ TEST(SvppSimCrvPerfTest, CheckpointRoundTripWithTaskForkAndDelayedNba) {
                 .lhs =
                     IrLvalue{.target = SignalLval{.signal = val}, .width = 32, .is_signed = false},
                 .rhs = MakeBin(IrBinaryOp::kAdd, MakeSigRead(val), MakeConst(10, 32)),
-                .intra_delay = MakeConst(3, 64),
+                .intra =
+                    std::make_unique<AssignIntraDelay>(AssignIntraDelay{.delay = MakeConst(3, 64)}),
             },
         .loc = SourceLoc::Unknown(),
     });
@@ -1420,7 +1421,7 @@ TEST(SvppSimCrvPerfTest, CheckpointRoundTripWithTaskForkAndDelayedNba) {
 TEST(SvppSimCrvPerfTest, AutoGcSafePointsDoNotCollectMidExprHandles) {
   SimDesign d;
   d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
-  d.scope_by_path.emplace("top", ScopeId(0));
+  d.InsertScopePath(ScopeId(0));
   const SignalId out_sum = AddSig(d, ScopeId(0), "out_sum", 32, 0);
 
   // Class 0: `Bar { int val = 42; }`
@@ -1482,7 +1483,8 @@ TEST(SvppSimCrvPerfTest, AutoGcSafePointsDoNotCollectMidExprHandles) {
   };
   auto make_new_obj = [](ClassId cid) {
     return std::make_unique<IrExpr>(IrExpr{
-        .node = HvlNewIrExpr{.kind = HvlKind::kClassObject, .class_id = cid},
+        .node = std::make_unique<HvlNewIrExpr>(
+            HvlNewIrExpr{.kind = HvlKind::kClassObject, .class_id = cid}),
         .loc = SourceLoc::Unknown(),
     });
   };
@@ -1590,7 +1592,7 @@ TEST(SvppSimCrvPerfTest, PreponedScanDetectsSampledInAssignLhsAndArrayStream) {
   {
     SimDesign d;
     d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
-    d.scope_by_path.emplace("top", ScopeId(0));
+    d.InsertScopePath(ScopeId(0));
     const SignalId sig = AddSig(d, ScopeId(0), "sig", 32, 1);
 
     d.arrays.push_back(SimArray{
@@ -1605,7 +1607,7 @@ TEST(SvppSimCrvPerfTest, PreponedScanDetectsSampledInAssignLhsAndArrayStream) {
         .total_elems = 4,
         .elem_init = Logic4::FromU64(32, 10, false),
     });
-    d.array_by_path.emplace("top.mem", ArrayId(0));
+    d.InsertArrayPath(ArrayId(0));
 
     std::vector<IrStmtPtr> body;
     body.push_back(MakeSigAssign(sig, 32, MakeConst(2, 32)));
@@ -1624,7 +1626,8 @@ TEST(SvppSimCrvPerfTest, PreponedScanDetectsSampledInAssignLhsAndArrayStream) {
                   .non_blocking = false,
                   .lhs =
                       IrLvalue{
-                          .target = ArrayLval{.array = ArrayId(0), .indices = std::move(lhs_idx)},
+                          .target = std::make_unique<ArrayLval>(
+                              ArrayLval{.array = ArrayId(0), .indices = std::move(lhs_idx)}),
                           .width = 32,
                           .is_signed = false,
                       },
@@ -1663,7 +1666,7 @@ TEST(SvppSimCrvPerfTest, PreponedScanDetectsSampledInAssignLhsAndArrayStream) {
   {
     SimDesign d;
     d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
-    d.scope_by_path.emplace("top", ScopeId(0));
+    d.InsertScopePath(ScopeId(0));
     const SignalId packed_obs = AddSig(d, ScopeId(0), "packed_obs", 16, 0);
 
     d.arrays.push_back(SimArray{
@@ -1678,7 +1681,7 @@ TEST(SvppSimCrvPerfTest, PreponedScanDetectsSampledInAssignLhsAndArrayStream) {
         .total_elems = 2,
         .elem_init = Logic4::FromU64(8, 0x12, false),
     });
-    d.array_by_path.emplace("top.bytes", ArrayId(0));
+    d.InsertArrayPath(ArrayId(0));
 
     std::vector<IrStmtPtr> body;
     // Mutate `bytes[0] = 0xFF` in Active at t=5.
@@ -1691,7 +1694,8 @@ TEST(SvppSimCrvPerfTest, PreponedScanDetectsSampledInAssignLhsAndArrayStream) {
                   .non_blocking = false,
                   .lhs =
                       IrLvalue{
-                          .target = ArrayLval{.array = ArrayId(0), .indices = std::move(idx0)},
+                          .target = std::make_unique<ArrayLval>(
+                              ArrayLval{.array = ArrayId(0), .indices = std::move(idx0)}),
                           .width = 8,
                           .is_signed = false,
                       },
@@ -1748,7 +1752,7 @@ TEST(SvppSimCrvPerfTest, PreponedScanDetectsSampledInAssignLhsAndArrayStream) {
   {
     SimDesign d;
     d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
-    d.scope_by_path.emplace("top", ScopeId(0));
+    d.InsertScopePath(ScopeId(0));
     const SignalId out_obs = AddSig(d, ScopeId(0), "out_obs", 8, 0);
 
     d.arrays.push_back(SimArray{
@@ -1763,7 +1767,7 @@ TEST(SvppSimCrvPerfTest, PreponedScanDetectsSampledInAssignLhsAndArrayStream) {
         .total_elems = 2,
         .elem_init = Logic4::FromU64(8, 0x34, false),
     });
-    d.array_by_path.emplace("top.arr", ArrayId(0));
+    d.InsertArrayPath(ArrayId(0));
 
     // Subprogram 0: `task read_ref(ref logic [7:0] a[2]); out_obs = $sampled(a[0]); endtask`
     {
@@ -1816,7 +1820,8 @@ TEST(SvppSimCrvPerfTest, PreponedScanDetectsSampledInAssignLhsAndArrayStream) {
                   .non_blocking = false,
                   .lhs =
                       IrLvalue{
-                          .target = ArrayLval{.array = ArrayId(0), .indices = std::move(idx0)},
+                          .target = std::make_unique<ArrayLval>(
+                              ArrayLval{.array = ArrayId(0), .indices = std::move(idx0)}),
                           .width = 8,
                           .is_signed = false,
                       },
@@ -1866,7 +1871,7 @@ TEST(SvppSimCrvPerfTest, PreponedScanDetectsSampledInAssignLhsAndArrayStream) {
 TEST(SvppSimCrvPerfTest, CollectionLitDynArrayToQueueAndFixedArrayBoundsPreservation) {
   SimDesign d;
   d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
-  d.scope_by_path.emplace("top", ScopeId(0));
+  d.InsertScopePath(ScopeId(0));
 
   // Output observation signals.
   const SignalId out_qloc_sz = AddSig(d, ScopeId(0), "out_qloc_sz", 32, 0);
@@ -1906,7 +1911,7 @@ TEST(SvppSimCrvPerfTest, CollectionLitDynArrayToQueueAndFixedArrayBoundsPreserva
       .fixed_array_descending = true,
       .init_val = Logic4::Zero(64, false),
   });
-  d.signal_by_path.emplace("top.arr_sig", arr_sig);
+  d.InsertSignalPath(arr_sig);
 
   // Signal queues for `ref int unsigned q[$]` and NBA `q_nba_sig <= '{...}` tests.
   const SignalId q_ref_sig(static_cast<uint32_t>(d.signals.size()));
@@ -1923,7 +1928,7 @@ TEST(SvppSimCrvPerfTest, CollectionLitDynArrayToQueueAndFixedArrayBoundsPreserva
       .hvl_elem_signed = false,
       .init_val = Logic4::Zero(64, false),
   });
-  d.signal_by_path.emplace("top.q_ref_sig", q_ref_sig);
+  d.InsertSignalPath(q_ref_sig);
 
   const SignalId q_nba_sig(static_cast<uint32_t>(d.signals.size()));
   d.signals.push_back(SimSignal{
@@ -1939,7 +1944,7 @@ TEST(SvppSimCrvPerfTest, CollectionLitDynArrayToQueueAndFixedArrayBoundsPreserva
       .hvl_elem_signed = false,
       .init_val = Logic4::Zero(64, false),
   });
-  d.signal_by_path.emplace("top.q_nba_sig", q_nba_sig);
+  d.InsertSignalPath(q_nba_sig);
 
   // Class with `int unsigned q_field[$]`, `int unsigned arr_field[4:1]`, and `task check_arr`.
   SimClassDef cdef;
@@ -1979,10 +1984,11 @@ TEST(SvppSimCrvPerfTest, CollectionLitDynArrayToQueueAndFixedArrayBoundsPreserva
     elems.push_back(MakeConst(30, 32));
     elems.push_back(MakeConst(40, 32));
     return std::make_unique<IrExpr>(IrExpr{
-        .node = CollectionLitIrExpr{.kind = HvlKind::kDynArray,
-                                    .elem_width = 32,
-                                    .elem_signed = false,
-                                    .elems = std::move(elems)},
+        .node =
+            std::make_unique<CollectionLitIrExpr>(CollectionLitIrExpr{.kind = HvlKind::kDynArray,
+                                                                      .elem_width = 32,
+                                                                      .elem_signed = false,
+                                                                      .elems = std::move(elems)}),
         .loc = SourceLoc::Unknown(),
     });
   };
@@ -2109,12 +2115,12 @@ TEST(SvppSimCrvPerfTest, CollectionLitDynArrayToQueueAndFixedArrayBoundsPreserva
 
   std::vector<IrStmtPtr> stmts;
   // obj = new();
-  stmts.push_back(MakeLocalAssign(
-      0, 64, false,
-      std::make_unique<IrExpr>(IrExpr{
-          .node = HvlNewIrExpr{.kind = HvlKind::kClassObject, .class_id = ClassId(0)},
-          .loc = SourceLoc::Unknown(),
-      })));
+  stmts.push_back(MakeLocalAssign(0, 64, false,
+                                  std::make_unique<IrExpr>(IrExpr{
+                                      .node = std::make_unique<HvlNewIrExpr>(HvlNewIrExpr{
+                                          .kind = HvlKind::kClassObject, .class_id = ClassId(0)}),
+                                      .loc = SourceLoc::Unknown(),
+                                  })));
   // q_loc = '{10, 20, 30, 40}; (CollectionLitIrExpr{kDynArray} -> kQueue local)
   stmts.push_back(std::make_unique<IrStmt>(IrStmt{
       .node = AssignIrStmt{.non_blocking = false,
@@ -2127,9 +2133,9 @@ TEST(SvppSimCrvPerfTest, CollectionLitDynArrayToQueueAndFixedArrayBoundsPreserva
   // obj.q_field = '{10, 20, 30, 40}; (CollectionLitIrExpr{kDynArray} -> kQueue field)
   stmts.push_back(std::make_unique<IrStmt>(IrStmt{
       .node = AssignIrStmt{.non_blocking = false,
-                           .lhs = IrLvalue{.target =
+                           .lhs = IrLvalue{.target = std::make_unique<ObjFieldLval>(
                                                ObjFieldLval{.obj_expr = MakeLocalRead(0, 64, false),
-                                                            .field_name = "q_field"},
+                                                            .field_name = "q_field"}),
                                            .width = 64,
                                            .hvl_kind = HvlKind::kQueue},
                            .rhs = make_dyn_lit()},
@@ -2138,9 +2144,9 @@ TEST(SvppSimCrvPerfTest, CollectionLitDynArrayToQueueAndFixedArrayBoundsPreserva
   // obj.arr_field = '{10, 20, 30, 40}; (descending [4:1] class field)
   stmts.push_back(std::make_unique<IrStmt>(IrStmt{
       .node = AssignIrStmt{.non_blocking = false,
-                           .lhs = IrLvalue{.target =
+                           .lhs = IrLvalue{.target = std::make_unique<ObjFieldLval>(
                                                ObjFieldLval{.obj_expr = MakeLocalRead(0, 64, false),
-                                                            .field_name = "arr_field"},
+                                                            .field_name = "arr_field"}),
                                            .width = 64,
                                            .hvl_kind = HvlKind::kDynArray},
                            .rhs = make_dyn_lit()},
@@ -2272,9 +2278,10 @@ TEST(SvppSimCrvPerfTest, CollectionLitDynArrayToQueueAndFixedArrayBoundsPreserva
     std::vector<IrExprPtr> margs;
     margs.push_back(make_dyn_lit());
     stmts.push_back(std::make_unique<IrStmt>(IrStmt{
-        .node = HvlMethodCallIrStmt{.receiver = MakeLocalRead(0, 64, false),
-                                    .method = "check_arr",
-                                    .args = std::move(margs)},
+        .node = std::make_unique<HvlMethodCallIrStmt>(
+            HvlMethodCallIrStmt{.receiver = MakeLocalRead(0, 64, false),
+                                .method = "check_arr",
+                                .args = std::move(margs)}),
         .loc = SourceLoc::Unknown(),
     }));
   }

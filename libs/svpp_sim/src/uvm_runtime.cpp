@@ -126,9 +126,9 @@ std::optional<KernelHdlTarget> ResolveKernelHdlTarget(const ir::SimDesign& desig
 
   // Try unpacked array match first when trailing indices exist.
   if (!indices.empty() && !has_part) {
-    const auto ait = design.array_by_path.find(cur);
-    if (ait != design.array_by_path.end() && ait->second.Index() < design.arrays.size()) {
-      const ArrayId aid = ait->second;
+    const auto aid_opt = design.FindArray(cur);
+    if (aid_opt.has_value() && aid_opt->Index() < design.arrays.size()) {
+      const ArrayId aid = *aid_opt;
       if (!design.IsArrayVpiAllowed(aid)) {
         return std::nullopt;
       }

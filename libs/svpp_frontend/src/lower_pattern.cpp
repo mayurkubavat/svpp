@@ -219,8 +219,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerMatchesIfStmt(const lang::IfStmt& node,
                                                          .width = sf_meta.width,
                                                          .is_signed = sf_meta.is_signed,
                                                          .four_state = sf_meta.four_state},
-                                     .rhs = std::move(sf_slice),
-                                     .intra_delay = nullptr},
+                                     .rhs = std::move(sf_slice)},
             .loc = loc,
         }));
       }
@@ -253,8 +252,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerMatchesIfStmt(const lang::IfStmt& node,
                                                    .width = lmeta.width,
                                                    .is_signed = lmeta.is_signed,
                                                    .four_state = lmeta.four_state},
-                               .rhs = std::move(pay_slice),
-                               .intra_delay = nullptr},
+                               .rhs = std::move(pay_slice)},
           .loc = loc,
       }));
     }
@@ -347,8 +345,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerMatchesCaseStmt(const lang::CaseStmt& node,
                                  .rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
                                      .node = ir::ConstExpr{.value = Logic4::FromU64(1, val, false)},
                                      .loc = loc,
-                                 }),
-                                 .intra_delay = nullptr},
+                                 })},
         .loc = loc,
     });
   };
@@ -521,7 +518,6 @@ Result<ir::IrStmtPtr> Lowerer::LowerMatchesCaseStmt(const lang::CaseStmt& node,
                                                               .raw_zero_based = true},
                                       .loc = loc,
                                   }),
-                              .intra_delay = nullptr,
                           },
                       .loc = loc,
                   }));
@@ -570,7 +566,6 @@ Result<ir::IrStmtPtr> Lowerer::LowerMatchesCaseStmt(const lang::CaseStmt& node,
                                                                                                     true},
                                                                         .loc = loc,
                                                                     }),
-                            .intra_delay = nullptr,
                         },
                     .loc = loc,
                 }));

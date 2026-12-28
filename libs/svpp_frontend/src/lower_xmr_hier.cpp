@@ -422,7 +422,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
         const InoutSlice& sl = ait->second[0];
         if (sl.phys_sig.IsValid() && sl.phys_sig.Index() < design_.signals.size()) {
           const ir::SimSignal& ps = design_.signals[sl.phys_sig.Index()];
-          std::optional<ir::BitSliceTarget> slice;
+          ir::OptionalBox<ir::BitSliceTarget> slice;
           if (sl.phys_lsb != 0u || sl.width != ps.width) {
             slice = ir::BitSliceTarget{.lsb = sl.phys_lsb, .width = sl.width};
           }
@@ -450,7 +450,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
             return std::nullopt;
           }
           const ir::SimSignal& ps = design_.signals[sl.phys_sig.Index()];
-          std::optional<ir::BitSliceTarget> slice;
+          ir::OptionalBox<ir::BitSliceTarget> slice;
           if (sl.phys_lsb != 0u || sl.width != ps.width) {
             slice = ir::BitSliceTarget{.lsb = sl.phys_lsb, .width = sl.width};
           }
@@ -482,7 +482,8 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
     if (const auto aid = tctx.FindDirectArray(key); aid.has_value()) {
       const ir::SimArray& arr = design_.arrays[aid->Index()];
       return ir::IrLvalue{
-          .target = ir::ArrayLval{.array = *aid, .indices = {}, .slice = std::nullopt},
+          .target = std::make_unique<ir::ArrayLval>(
+              ir::ArrayLval{.array = *aid, .indices = {}, .slice = std::nullopt}),
           .width = arr.elem_width,
           .is_signed = arr.elem_signed,
           .four_state = arr.elem_four_state,

@@ -83,9 +83,7 @@ Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayPattern(ArrayId aid,
                                                         const std::string& pkg_ctx,
                                                         bool non_blocking, SourceLoc loc) {
   const ir::SimArray& arr = design_.arrays[aid.Index()];
-  const auto& types = scopes_[arr.scope.Index()].array_elem_types;
-  const auto type = types.find(arr.name);
-  const auto* hint = type != types.end() ? &type->second : nullptr;
+  const auto* hint = scopes_[arr.scope.Index()].FindDirectArrayElemType(arr.name);
   ir::BlockIrStmt block;
   std::vector<int64_t> path(arr.dims.size());
   const auto walk = [&](auto&& self, const lang::AssignPatternExpr& pattern, size_t dim,
@@ -153,15 +151,14 @@ Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayPattern(ArrayId aid,
       block.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
           .node =
               ir::AssignIrStmt{.non_blocking = non_blocking,
-                               .lhs = ir::IrLvalue{.target =
+                               .lhs = ir::IrLvalue{.target = std::make_unique<ir::ArrayLval>(
                                                        ir::ArrayLval{.array = aid,
                                                                      .indices = std::move(indices),
-                                                                     .slice = std::nullopt},
+                                                                     .slice = std::nullopt}),
                                                    .width = arr.elem_width,
                                                    .is_signed = arr.elem_signed,
                                                    .four_state = arr.elem_four_state},
-                               .rhs = std::move(rhs),
-                               .intra_delay = nullptr},
+                               .rhs = std::move(rhs)},
           .loc = site}));
     }
     return OkStatus();
@@ -333,7 +330,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
       } else {
         rhs = LowerExpr(*esig.init_expr, sidx, &var_init_fb, &esig.type, "");
         if (rhs.has_value() && lhs.hvl_kind == ir::HvlKind::kQueue && *rhs != nullptr) {
-          if (auto* clit = std::get_if<ir::CollectionLitIrExpr>(&(*rhs)->node); clit != nullptr) {
+          if (auto* clit = ir::GetBoxedIf<ir::CollectionLitIrExpr>((*rhs)->node); clit != nullptr) {
             clit->kind = ir::HvlKind::kQueue;
           }
         }
@@ -347,10 +344,9 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
       }
       SVPP_RETURN_IF_ERROR(CheckStreamAssignment(lhs, **rhs));
       var_init_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
-          .node = ir::AssignIrStmt{.non_blocking = false,
-                                   .lhs = std::move(lhs),
-                                   .rhs = std::move(*rhs),
-                                   .intra_delay = nullptr},
+          .node =
+              ir::AssignIrStmt{
+                  .non_blocking = false, .lhs = std::move(lhs), .rhs = std::move(*rhs)},
           .loc = esig.loc,
       }));
     }
@@ -362,6 +358,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
         .id = pid,
         .scope = ctx.scope_id,
         .kind = ir::SimProcessKind::kInitial,
+        .is_var_init = true,
         .locals = std::move(var_init_locals),
         .body = std::make_unique<ir::IrStmt>(
             ir::IrStmt{.node = std::move(var_init_blk), .loc = elab.loc}),
@@ -414,7 +411,8 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
       if ((port.port_dir == lang::PortDir::kInout &&
            scopes_[child_sidx].inout_aliases.contains(port.name)) ||
           port.port_dir == lang::PortDir::kRef ||
-          scopes_[child_sidx].ref_ports.contains(port.name)) {
+          scopes_[child_sidx].ref_ports.contains(port.name) ||
+          scopes_[child_sidx].collapsed_ports.contains(port.name)) {
         continue;  // Already aliased directly to parent physical nets or variables!
       }
       const auto pit = pmap.find(port.name);
@@ -572,7 +570,6 @@ void Lowerer::AddDirectContAssign(ScopeId scope, SignalId target_sig, ir::IrExpr
                                     .is_signed = s.is_signed,
                                     .four_state = s.four_state},
                 .rhs = std::move(rhs),
-                .intra_delay = nullptr,
             },
         .loc = loc,
     });
@@ -608,10 +605,7 @@ void Lowerer::AddLvalContAssign(ScopeId scope, ir::IrLvalue lhs, ir::IrExprPtr r
   proc.kind = ir::SimProcessKind::kContinuousAssign;
   proc.loc = loc;
   proc.body = std::make_unique<ir::IrStmt>(ir::IrStmt{
-      .node = ir::AssignIrStmt{.non_blocking = false,
-                               .lhs = std::move(lhs),
-                               .rhs = std::move(rhs),
-                               .intra_delay = nullptr},
+      .node = ir::AssignIrStmt{.non_blocking = false, .lhs = std::move(lhs), .rhs = std::move(rhs)},
       .loc = loc,
   });
   design_.processes.push_back(std::move(proc));

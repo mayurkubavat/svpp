@@ -163,7 +163,7 @@ bool IsMultipleOfStride(const ir::SimDesign& design, const ir::IrExpr& e, uint32
 }
 
 SliceRange ExtractWriteSliceRange(const ir::SimDesign& design,
-                                  const std::optional<ir::BitSliceTarget>& slice,
+                                  const ir::OptionalBox<ir::BitSliceTarget>& slice,
                                   uint32_t full_width) noexcept {
   const uint32_t max_hi = (full_width > 0u) ? (full_width - 1u) : 0u;
   SliceRange full{.lo = 0u, .hi = max_hi};
@@ -303,14 +303,14 @@ void CollectProcessLvalDrivers(
               .slice = ExtractWriteSliceRange(design, target.slice, s.width),
               .loc = loc,
           });
-        } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
-          if (!target.array.IsValid() || target.array.Index() >= design.arrays.size()) {
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ArrayLval>>) {
+          if (!target || !target->array.IsValid() || target->array.Index() >= design.arrays.size())
             return;
-          }
-          const ir::SimArray& arr = design.arrays[target.array.Index()];
+          const auto& al = *target;
+          const ir::SimArray& arr = design.arrays[al.array.Index()];
           std::vector<std::optional<int64_t>> const_idxs;
-          const_idxs.reserve(target.indices.size());
-          for (const ir::IrExprPtr& idx_e : target.indices) {
+          const_idxs.reserve(al.indices.size());
+          for (const ir::IrExprPtr& idx_e : al.indices) {
             std::optional<int64_t> ci;
             if (idx_e != nullptr) {
               if (const auto* ce = std::get_if<ir::ConstExpr>(&idx_e->node);
@@ -321,11 +321,11 @@ void CollectProcessLvalDrivers(
             }
             const_idxs.push_back(ci);
           }
-          arr_writes[target.array.Index()].push_back(ArrayElemWrite{
+          arr_writes[al.array.Index()].push_back(ArrayElemWrite{
               .proc_idx = proc_idx,
               .kind = kind,
               .const_indices = std::move(const_idxs),
-              .elem_slice = ExtractWriteSliceRange(design, target.slice, arr.elem_width),
+              .elem_slice = ExtractWriteSliceRange(design, al.slice, arr.elem_width),
               .loc = loc,
           });
         } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
@@ -779,10 +779,11 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerNestedHvlIndexLval(const la
   const bool is_hdl = more || is_cls || is_estr;
   (void)loc;
   return Result<ir::IrLvalue>(ir::IrLvalue{
-      .target = ir::HvlIndexLval{.handle_expr = std::move(*he),
-                                 .kind = nested_hk,
-                                 .elem_is_real = !is_str && !more && ereal,
-                                 .key_expr = std::move(*ke)},
+      .target = std::make_unique<ir::HvlIndexLval>(
+          ir::HvlIndexLval{.handle_expr = std::move(*he),
+                           .kind = nested_hk,
+                           .elem_is_real = !is_str && !more && ereal,
+                           .key_expr = std::move(*ke)}),
       .width = is_str ? 8u : (is_hdl ? 64u : ew),
       .is_signed = (is_str || is_hdl) ? false : esg,
       .four_state = (is_str || is_hdl) ? false : e4,

@@ -85,7 +85,7 @@ Status ProceduralNetError(const std::string& name, SourceLoc loc) {
 }
 
 std::optional<std::pair<uint32_t, uint32_t>> ExtractStaticBitSlice(
-    const std::optional<ir::BitSliceTarget>& slice, uint32_t default_w) noexcept {
+    const ir::OptionalBox<ir::BitSliceTarget>& slice, uint32_t default_w) noexcept {
   if (!slice.has_value()) {
     return std::pair<uint32_t, uint32_t>{0u, default_w};
   }
@@ -107,9 +107,8 @@ std::array<uint32_t, 5> LocationKey(SourceLoc loc) {
 
 Status Lowerer::CheckProceduralArrayTarget(ArrayId array, SourceLoc loc) const {
   const auto& arr = design_.arrays[array.Index()];
-  const auto& types = scopes_[arr.scope.Index()].array_elem_types;
-  if (const auto it = types.find(arr.name);
-      it != types.end() && it->second.net_kind != lang::NetKind::kNone) {
+  if (const auto* elem = scopes_[arr.scope.Index()].FindDirectArrayElemType(arr.name);
+      elem != nullptr && elem->net_kind != lang::NetKind::kNone) {
     return ProceduralNetError(arr.full_path, loc);
   }
   return OkStatus();
@@ -119,16 +118,16 @@ Status Lowerer::CheckProceduralTarget(const ir::IrLvalue& target, SourceLoc loc)
   if (const auto* sl = std::get_if<ir::SignalLval>(&target.target)) {
     const auto& sig = design_.signals[sl->signal.Index()];
     // A drive through a clocking output uses its own driver (§14.16).
-    if (!sl->clocking_block_id && sig.net_kind != NetKind::kVar) {
+    if (!sl->ClockingBlockId() && sig.net_kind != NetKind::kVar) {
       return ProceduralNetError(sig.full_path, loc);
     }
-  } else if (const auto* arr = std::get_if<ir::ArrayLval>(&target.target)) {
+  } else if (const auto* arr = ir::GetBoxedIf<ir::ArrayLval>(target.target)) {
     return CheckProceduralArrayTarget(arr->array, loc);
   } else if (const auto* cat = std::get_if<ir::ConcatLval>(&target.target)) {
     for (const auto& part : cat->parts) {
       SVPP_RETURN_IF_ERROR(CheckProceduralTarget(part, loc));
     }
-  } else if (const auto* stream = std::get_if<ir::StreamLval>(&target.target)) {
+  } else if (const auto* stream = ir::GetBoxedIf<ir::StreamLval>(target.target)) {
     for (const auto& item : stream->items) {
       if (item.lval) {
         SVPP_RETURN_IF_ERROR(CheckProceduralTarget(*item.lval, loc));

@@ -606,7 +606,7 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
                              sig.hvl_elem_is_real, sig.fixed_array_size, sig.fixed_array_lo,
                              sig.fixed_array_descending, sig.hvl_elem_width, sig.hvl_elem_signed,
                              ok_elem);
-        } else if (const auto* ofl = std::get_if<ir::ObjFieldLval>(&lv.target);
+        } else if (const auto* ofl = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target);
                    ofl != nullptr && !ofl->slice.has_value()) {
           const ir::SimClassDef* ocdef = nullptr;
           if (const auto* mem = std::get_if<lang::MemberExpr>(&call.args[i]->node);
@@ -648,7 +648,7 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
               }
             }
           }
-        } else if (const auto* al = std::get_if<ir::ArrayLval>(&lv.target);
+        } else if (const auto* al = ir::GetBoxedIf<ir::ArrayLval>(lv.target);
                    al != nullptr && al->indices.empty() && !al->slice.has_value() &&
                    al->array.IsValid() && al->array.Index() < design_.arrays.size()) {
           const ir::SimArray& sa = design_.arrays[al->array.Index()];

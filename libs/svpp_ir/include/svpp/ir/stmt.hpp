@@ -16,10 +16,13 @@
 
 #pragma once
 
+#include <concepts>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -33,6 +36,175 @@ namespace svpp::ir {
 // 1. Lvalues
 // =============================================================================
 
+/// @brief 8-byte heap-boxed optional value with `std::optional`-compatible accessors.
+/// @tparam T Contained payload type.
+template <typename T>
+class OptionalBox {
+ public:
+  /// @brief Constructs an empty `OptionalBox`.
+  constexpr OptionalBox() noexcept = default;
+  /// @brief Constructs an empty `OptionalBox` from `std::nullopt`.
+  constexpr OptionalBox(std::nullopt_t) noexcept {}
+  /// @brief Constructs an engaged `OptionalBox` by moving @p val.
+  /// @param val Payload value to box.
+  OptionalBox(T&& val) : ptr_(std::make_unique<T>(std::move(val))) {}
+  /// @brief Constructs an engaged `OptionalBox` by copying @p val.
+  /// @param val Payload value to box.
+  OptionalBox(const T& val)
+    requires std::copy_constructible<T>
+      : ptr_(std::make_unique<T>(val)) {}
+  /// @brief Constructs an `OptionalBox` taking ownership of @p ptr.
+  /// @param ptr Owned pointer (may be null).
+  OptionalBox(std::unique_ptr<T> ptr) noexcept : ptr_(std::move(ptr)) {}
+  /// @brief Move constructor.
+  OptionalBox(OptionalBox&&) noexcept = default;
+  /// @brief Move assignment operator.
+  /// @return Reference to `*this`.
+  OptionalBox& operator=(OptionalBox&&) noexcept = default;
+  /// @brief Deep-copy constructor when `T` is copy-constructible.
+  /// @param o Source `OptionalBox`.
+  OptionalBox(const OptionalBox& o)
+    requires std::copy_constructible<T>
+      : ptr_(o.ptr_ ? std::make_unique<T>(*o.ptr_) : nullptr) {}
+  /// @brief Deep-copy assignment operator when `T` is copy-constructible.
+  /// @param o Source `OptionalBox`.
+  /// @return Reference to `*this`.
+  OptionalBox& operator=(const OptionalBox& o)
+    requires std::copy_constructible<T>
+  {
+    if (this != &o) {
+      ptr_ = o.ptr_ ? std::make_unique<T>(*o.ptr_) : nullptr;
+    }
+    return *this;
+  }
+  /// @brief Resets to empty via `std::nullopt`.
+  /// @return Reference to `*this`.
+  OptionalBox& operator=(std::nullopt_t) noexcept {
+    ptr_.reset();
+    return *this;
+  }
+  /// @brief Replaces the boxed payload by moving @p val.
+  /// @param val New payload value.
+  /// @return Reference to `*this`.
+  OptionalBox& operator=(T&& val) {
+    ptr_ = std::make_unique<T>(std::move(val));
+    return *this;
+  }
+  /// @brief Replaces the boxed payload by copying @p val.
+  /// @param val New payload value.
+  /// @return Reference to `*this`.
+  OptionalBox& operator=(const T& val)
+    requires std::copy_constructible<T>
+  {
+    ptr_ = std::make_unique<T>(val);
+    return *this;
+  }
+
+  /// @brief Returns true when a payload is present.
+  /// @return True iff engaged.
+  [[nodiscard]] bool has_value() const noexcept { return ptr_ != nullptr; }
+  /// @brief Contextual boolean conversion returning `has_value()`.
+  /// @return True iff engaged.
+  [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
+  /// @brief Dereferences the engaged payload.
+  /// @return Mutable reference to payload.
+  [[nodiscard]] T& operator*() & noexcept { return *ptr_; }
+  /// @brief Dereferences the engaged payload (const).
+  /// @return Const reference to payload.
+  [[nodiscard]] const T& operator*() const& noexcept { return *ptr_; }
+  /// @brief Dereferences the engaged payload (rvalue).
+  /// @return Rvalue reference to payload.
+  [[nodiscard]] T&& operator*() && noexcept { return std::move(*ptr_); }
+  /// @brief Member-access operator to engaged payload.
+  /// @return Pointer to payload.
+  [[nodiscard]] T* operator->() noexcept { return ptr_.get(); }
+  /// @brief Member-access operator to engaged payload (const).
+  /// @return Const pointer to payload.
+  [[nodiscard]] const T* operator->() const noexcept { return ptr_.get(); }
+  /// @brief Returns a mutable reference to the engaged payload.
+  /// @return Mutable reference to payload.
+  [[nodiscard]] T& value() & noexcept { return *ptr_; }
+  /// @brief Returns a const reference to the engaged payload.
+  /// @return Const reference to payload.
+  [[nodiscard]] const T& value() const& noexcept { return *ptr_; }
+  /// @brief Returns raw pointer to payload, or `nullptr` if empty.
+  /// @return Pointer or `nullptr`.
+  [[nodiscard]] T* get() noexcept { return ptr_.get(); }
+  /// @brief Returns raw const pointer to payload, or `nullptr` if empty.
+  /// @return Const pointer or `nullptr`.
+  [[nodiscard]] const T* get() const noexcept { return ptr_.get(); }
+  /// @brief Destroys any engaged payload and transitions to empty.
+  void reset() noexcept { ptr_.reset(); }
+  /// @brief Constructs a new payload in place from @p args.
+  /// @tparam Args Constructor argument types.
+  /// @param args Constructor arguments forwarded to `T`.
+  /// @return Mutable reference to the newly constructed payload.
+  template <typename... Args>
+  T& emplace(Args&&... args) {
+    ptr_ = std::make_unique<T>(std::forward<Args>(args)...);
+    return *ptr_;
+  }
+
+ private:
+  std::unique_ptr<T> ptr_;
+};
+
+/// @brief 4-byte `std::optional<uint32_t>` using `UINT32_MAX` as the empty sentinel.
+struct OptionalU32 {
+  static constexpr uint32_t kEmpty = std::numeric_limits<uint32_t>::max();  ///< Empty sentinel.
+  uint32_t raw = kEmpty;  ///< Stored value or `kEmpty`.
+
+  /// @brief Constructs an empty `OptionalU32`.
+  constexpr OptionalU32() noexcept = default;
+  /// @brief Constructs an empty `OptionalU32` from `std::nullopt`.
+  constexpr OptionalU32(std::nullopt_t) noexcept : raw(kEmpty) {}
+  /// @brief Constructs an engaged `OptionalU32` holding @p v.
+  /// @param v Unsigned 32-bit value.
+  constexpr OptionalU32(uint32_t v) noexcept : raw(v) {}
+  /// @brief Converts from `std::optional<uint32_t>` @p opt.
+  /// @param opt Optional unsigned 32-bit value.
+  constexpr OptionalU32(std::optional<uint32_t> opt) noexcept
+      : raw(opt.has_value() ? *opt : kEmpty) {}
+
+  /// @brief Returns true when a value is stored.
+  /// @return True iff `raw != kEmpty`.
+  [[nodiscard]] constexpr bool has_value() const noexcept { return raw != kEmpty; }
+  /// @brief Contextual boolean conversion returning `has_value()`.
+  /// @return True iff engaged.
+  [[nodiscard]] constexpr explicit operator bool() const noexcept { return raw != kEmpty; }
+  /// @brief Dereferences the engaged value.
+  /// @return Stored `uint32_t`.
+  [[nodiscard]] constexpr uint32_t operator*() const noexcept { return raw; }
+  /// @brief Returns the engaged value.
+  /// @return Stored `uint32_t`.
+  [[nodiscard]] constexpr uint32_t value() const noexcept { return raw; }
+  /// @brief Returns the engaged value or @p fallback when empty.
+  /// @param fallback Default value returned when empty.
+  /// @return Stored value or @p fallback.
+  [[nodiscard]] constexpr uint32_t value_or(uint32_t fallback) const noexcept {
+    return has_value() ? raw : fallback;
+  }
+  /// @brief Implicit conversion to `std::optional<uint32_t>`.
+  /// @return Equivalent `std::optional<uint32_t>`.
+  constexpr operator std::optional<uint32_t>() const noexcept {
+    return has_value() ? std::optional<uint32_t>(raw) : std::nullopt;
+  }
+  /// @brief Resets to empty (`kEmpty`).
+  constexpr void reset() noexcept { raw = kEmpty; }
+  /// @brief Equality comparison between two `OptionalU32` values.
+  /// @param a Left operand.
+  /// @param b Right operand.
+  /// @return True iff equal.
+  friend constexpr bool operator==(OptionalU32 a, OptionalU32 b) noexcept = default;
+  /// @brief Equality comparison against `std::optional<uint32_t>`.
+  /// @param a Left `OptionalU32` operand.
+  /// @param b Right `std::optional<uint32_t>` operand.
+  /// @return True iff both hold the same state and value.
+  friend constexpr bool operator==(OptionalU32 a, std::optional<uint32_t> b) noexcept {
+    return static_cast<std::optional<uint32_t>>(a) == b;
+  }
+};
+
 /// @brief Bit-select, part-select, or packed struct field target slice on an lvalue.
 struct BitSliceTarget {
   /// Enclosing outer slice stage whose bounds clip this inner slice, evaluated outer-to-inner.
@@ -42,28 +214,52 @@ struct BitSliceTarget {
   IrExprPtr lsb_expr;  ///< Optional dynamic or signed/OOB bit offset relative to `parent`.
 };
 
+/// @brief Rare clocking-block output drive metadata attached to a `SignalLval`.
+struct ClockingDriveMeta {
+  uint64_t skew = 0;                 ///< Non-zero when driving via clocking `#N` skew.
+  std::optional<uint32_t> block_id;  ///< Owning clocking block ID for direct drives.
+};
+
 /// @brief Assignment target referencing a statically elaborated `SimSignal`.
 struct SignalLval {
-  SignalId signal = SignalId::Invalid();      ///< Target packed signal or HVL handle signal.
-  std::optional<BitSliceTarget> slice;        ///< Optional bit/part/struct-field sub-slice.
-  uint64_t clocking_skew = 0;                 ///< Non-zero when driving via clocking `#N` skew.
-  std::optional<uint32_t> clocking_block_id;  ///< Owning clocking block ID for direct drives.
+  SignalId signal = SignalId::Invalid();        ///< Target packed signal or HVL handle signal.
+  OptionalBox<BitSliceTarget> slice;            ///< Optional bit/part/struct-field sub-slice.
+  std::unique_ptr<ClockingDriveMeta> clocking;  ///< Non-null when driving via a clocking block.
+
+  /// @brief Returns the clocking output drive skew, or `0` when unclocked.
+  /// @return Clocking skew in simulation ticks.
+  [[nodiscard]] uint64_t ClockingSkew() const noexcept {
+    return clocking != nullptr ? clocking->skew : 0u;
+  }
+  /// @brief Returns the owning clocking block ID, or `std::nullopt` when unclocked.
+  /// @return Optional clocking block ID.
+  [[nodiscard]] std::optional<uint32_t> ClockingBlockId() const noexcept {
+    return clocking != nullptr ? clocking->block_id : std::nullopt;
+  }
+  /// @brief Lazily allocates and returns mutable clocking drive metadata.
+  /// @return Reference to `ClockingDriveMeta`.
+  ClockingDriveMeta& EnsureClocking() {
+    if (clocking == nullptr) {
+      clocking = std::make_unique<ClockingDriveMeta>();
+    }
+    return *clocking;
+  }
 };
 
 /// @brief Assignment target referencing an element (and optional slice) of a fixed `SimArray`.
 struct ArrayLval {
-  ArrayId array = ArrayId::Invalid();   ///< Target unpacked array.
-  std::vector<IrExprPtr> indices;       ///< One index expression per unpacked dimension.
-  std::optional<BitSliceTarget> slice;  ///< Optional bit/part-select within the element.
+  ArrayId array = ArrayId::Invalid();  ///< Target unpacked array.
+  std::vector<IrExprPtr> indices;      ///< One index expression per unpacked dimension.
+  OptionalBox<BitSliceTarget> slice;   ///< Optional bit/part-select within the element.
 };
 
 /// @brief Assignment target referencing a local variable slot in the active execution frame.
 struct LocalLval {
-  uint32_t slot = 0;                    ///< Local frame slot index.
-  uint32_t width = 32;                  ///< Full local variable bit width.
-  bool is_signed = true;                ///< Signedness flag.
-  bool four_state = false;              ///< 4-state storage flag.
-  std::optional<BitSliceTarget> slice;  ///< Optional bit/part-select within the local variable.
+  uint32_t slot = 0;                  ///< Local frame slot index.
+  uint32_t width = 32;                ///< Full local variable bit width.
+  bool is_signed = true;              ///< Signedness flag.
+  bool four_state = false;            ///< 4-state storage flag.
+  OptionalBox<BitSliceTarget> slice;  ///< Optional bit/part-select within the local variable.
 };
 
 /// @brief Concatenated assignment target `{a, b, c} = rhs` (MSB-first).
@@ -79,16 +275,16 @@ struct HvlIndexLval {
   HvlKind kind = HvlKind::kQueue;             ///< Container handle category.
   bool elem_is_real = false;                  ///< True when container elements are `real`.
   IrExprPtr key_expr;                         ///< Subscript or associative key expression.
-  std::optional<BitSliceTarget> slice;        ///< Optional bit/part/struct-field slice on element.
+  OptionalBox<BitSliceTarget> slice;          ///< Optional bit/part/struct-field slice on element.
 };
 
 /// @brief Field or clocking-signal target on a class object or virtual interface handle.
 struct ObjFieldLval {
-  IrExprPtr obj_expr;                   ///< Receiver class object or virtual interface expression.
-  std::string field_name;               ///< Member property or interface signal name.
-  uint64_t clocking_skew = 0;           ///< Non-zero when driving through a `clocking` block.
-  std::string clocking_name;            ///< Non-empty when driving through a named clocking block.
-  std::optional<BitSliceTarget> slice;  ///< Optional bit/part/struct-field slice on target field.
+  IrExprPtr obj_expr;                 ///< Receiver class object or virtual interface expression.
+  std::string field_name;             ///< Member property or interface signal name.
+  uint64_t clocking_skew = 0;         ///< Non-zero when driving through a `clocking` block.
+  std::string clocking_name;          ///< Non-empty when driving through a named clocking block.
+  OptionalBox<BitSliceTarget> slice;  ///< Optional bit/part/struct-field slice on target field.
 };
 
 /// @brief Whole fixed-size unpacked array passed as a `ref` argument (`ref int arr[4]`).
@@ -115,10 +311,14 @@ struct StreamLval {
 };
 
 /// @brief Assignable left-hand side target with resolved type metadata.
+///
+/// The four heavy rare targets (`ArrayLval`, `HvlIndexLval`, `ObjFieldLval`, `StreamLval`) are
+/// heap-boxed so `IrLvalue` stays compact (`<= 64 B`) and `AssignIrStmt` stays inline.
 struct IrLvalue {
   /// Concrete lvalue target variant.
-  std::variant<SignalLval, ArrayLval, LocalLval, ConcatLval, HvlIndexLval, ObjFieldLval,
-               ArrayRefLval, StreamLval>
+  std::variant<SignalLval, std::unique_ptr<ArrayLval>, LocalLval, ConcatLval,
+               std::unique_ptr<HvlIndexLval>, std::unique_ptr<ObjFieldLval>, ArrayRefLval,
+               std::unique_ptr<StreamLval>>
       target;
   uint32_t width = 1;                     ///< Target bit width.
   bool is_signed = false;                 ///< Target signedness.
@@ -126,9 +326,11 @@ struct IrLvalue {
   bool is_real = false;                   ///< True when target is `real`/`shortreal`.
   HvlKind hvl_kind = HvlKind::kNone;      ///< HVL handle category when assigning a handle.
   ClassId class_id = ClassId::Invalid();  ///< Target class ID for class-handle targets.
-  std::optional<uint32_t> covergroup_id;  ///< Target covergroup ID.
-  std::optional<uint32_t> enum_id;        ///< Target enum type ID.
+  OptionalU32 covergroup_id;              ///< Target covergroup ID.
+  OptionalU32 enum_id;                    ///< Target enum type ID.
 };
+
+static_assert(sizeof(IrLvalue) <= 64, "IrLvalue size regression");
 
 // =============================================================================
 // 2. Event Sensitivities & Procedural Statements
@@ -151,15 +353,55 @@ struct BlockIrStmt {
   std::vector<uint32_t> auto_local_slots;  ///< Automatic slots detached per activation (§9.3.2).
 };
 
+/// @brief Rare intra-assignment `#delay` or `##N` cycle-delay timing control on `AssignIrStmt`.
+struct AssignIntraDelay {
+  IrExprPtr delay;                           ///< Optional intra-assignment `#delay`.
+  IrExprPtr cycle_delay;                     ///< Optional `##N` cycle delay (`cb.sig <= ##N`).
+  SignalId cycle_clk = SignalId::Invalid();  ///< Clock for intra-assignment `##N`.
+  IrEdge cycle_edge = IrEdge::kPosedge;      ///< Clock edge for intra-assignment `##N`.
+};
+
 /// @brief Blocking (`=`) or non-blocking (`<=`) procedural assignment statement.
 struct AssignIrStmt {
-  bool non_blocking = false;    ///< True for NBA (`<=`), false for blocking.
-  IrLvalue lhs;                 ///< Assignment target.
-  IrExprPtr rhs;                ///< Assigned value expression.
-  IrExprPtr intra_delay;        ///< Optional intra-assignment `#delay`.
-  IrExprPtr intra_cycle_delay;  ///< Optional `##N` cycle delay (`cb.sig <= ##N`).
-  SignalId intra_cycle_clk = SignalId::Invalid();  ///< Clock for intra-assignment `##N`.
-  IrEdge intra_cycle_edge = IrEdge::kPosedge;      ///< Clock edge for intra-assignment `##N`.
+  bool non_blocking = false;                ///< True for NBA (`<=`), false for blocking.
+  IrLvalue lhs;                             ///< Assignment target.
+  IrExprPtr rhs;                            ///< Assigned value expression.
+  std::unique_ptr<AssignIntraDelay> intra;  ///< Non-null when `#delay` or `##N` is present.
+
+  /// @brief Returns the optional intra-assignment `#delay` expression, or `nullptr`.
+  /// @return Const pointer to delay expression or `nullptr`.
+  [[nodiscard]] const IrExpr* IntraDelay() const noexcept {
+    return intra != nullptr ? intra->delay.get() : nullptr;
+  }
+  /// @brief Returns the mutable optional intra-assignment `#delay` expression, or `nullptr`.
+  /// @return Pointer to delay expression or `nullptr`.
+  [[nodiscard]] IrExpr* IntraDelay() noexcept {
+    return intra != nullptr ? intra->delay.get() : nullptr;
+  }
+  /// @brief Returns the optional intra-assignment `##N` cycle-delay expression, or `nullptr`.
+  /// @return Const pointer to cycle-delay expression or `nullptr`.
+  [[nodiscard]] const IrExpr* IntraCycleDelay() const noexcept {
+    return intra != nullptr ? intra->cycle_delay.get() : nullptr;
+  }
+  /// @brief Returns the mutable optional intra-assignment `##N` cycle-delay expression, or
+  /// `nullptr`.
+  /// @return Pointer to cycle-delay expression or `nullptr`.
+  [[nodiscard]] IrExpr* IntraCycleDelay() noexcept {
+    return intra != nullptr ? intra->cycle_delay.get() : nullptr;
+  }
+  /// @brief Returns true when either `#delay` or `##N` intra-assignment timing is present.
+  /// @return True iff intra-assignment timing metadata is active.
+  [[nodiscard]] bool HasIntraTiming() const noexcept {
+    return intra != nullptr && (intra->delay != nullptr || intra->cycle_delay != nullptr);
+  }
+  /// @brief Lazily allocates and returns mutable intra-assignment timing metadata.
+  /// @return Reference to `AssignIntraDelay`.
+  AssignIntraDelay& EnsureIntra() {
+    if (intra == nullptr) {
+      intra = std::make_unique<AssignIntraDelay>();
+    }
+    return *intra;
+  }
 };
 
 /// @brief Procedural `force`/`release` (§10.6.2) or procedural `assign`/`deassign` (§10.6.1).
@@ -173,7 +415,7 @@ struct ForceReleaseIrStmt {
   };
   Kind kind = Kind::kForce;               ///< Override operation kind.
   SignalId signal = SignalId::Invalid();  ///< Target signal identifier.
-  std::optional<BitSliceTarget> slice;    ///< Optional bit/part-select or struct-field slice.
+  OptionalBox<BitSliceTarget> slice;      ///< Optional bit/part-select or struct-field slice.
   IrExprPtr rhs;                          ///< Driven expression for `kForce`/`kAssign`.
   std::vector<SignalId> rhs_reads;        ///< Signals read by `rhs` (for continuous re-eval).
 };
@@ -482,7 +724,7 @@ struct CycleDelayIrStmt {
 
 /// @brief Statement form of `obj.randomize() [with { ... }]` / `std::randomize(...)`.
 struct RandomizeIrStmt {
-  RandomizeIrExpr expr;  ///< Underlying randomization expression payload.
+  std::unique_ptr<RandomizeIrExpr> expr;  ///< Boxed randomization expression payload.
 };
 
 /// @brief Setter form of `obj[.field].rand_mode(v)` / `obj[.cname].constraint_mode(v)`.
@@ -535,19 +777,26 @@ struct DumpControlIrStmt {
 };
 
 /// @brief Discriminated union of all procedural statement IR node payloads.
-using IrStmtVariant = std::variant<
-    NopStmt, BlockIrStmt, AssignIrStmt, ForceReleaseIrStmt, IfIrStmt, CaseIrStmt, ForIrStmt,
-    WhileIrStmt, RepeatIrStmt, ForeverIrStmt, DelayIrStmt, EventWaitIrStmt, WaitCondIrStmt,
-    TaskCallIrStmt, ReturnIrStmt, BreakIrStmt, ContinueIrStmt, DisplayIrStmt, ReadMemIrStmt,
-    FinishIrStmt, AssertIrStmt, AssertControlIrStmt, ExpectIrStmt, ForkIrStmt, WaitForkIrStmt,
-    DisableForkIrStmt, DisableBlockIrStmt, CastIrStmt, FileIoIrStmt, TriggerEventIrStmt,
-    WaitEventHandleIrStmt, WaitOrderIrStmt, HvlMethodCallIrStmt, CycleDelayIrStmt, RandomizeIrStmt,
-    CrvModeIrStmt, CovDbIrStmt, ArrayMethodIrStmt, TimeSysTaskIrStmt, DumpControlIrStmt>;
+///
+/// The four rare heavy payloads (`AssertIrStmt`, `CastIrStmt`, `HvlMethodCallIrStmt`, and
+/// `RandomizeIrStmt::expr`) are heap-boxed so `sizeof(IrStmt) <= 112`.
+using IrStmtVariant =
+    std::variant<NopStmt, BlockIrStmt, AssignIrStmt, ForceReleaseIrStmt, IfIrStmt, CaseIrStmt,
+                 ForIrStmt, WhileIrStmt, RepeatIrStmt, ForeverIrStmt, DelayIrStmt, EventWaitIrStmt,
+                 WaitCondIrStmt, TaskCallIrStmt, ReturnIrStmt, BreakIrStmt, ContinueIrStmt,
+                 DisplayIrStmt, ReadMemIrStmt, FinishIrStmt, std::unique_ptr<AssertIrStmt>,
+                 AssertControlIrStmt, ExpectIrStmt, ForkIrStmt, WaitForkIrStmt, DisableForkIrStmt,
+                 DisableBlockIrStmt, std::unique_ptr<CastIrStmt>, FileIoIrStmt, TriggerEventIrStmt,
+                 WaitEventHandleIrStmt, WaitOrderIrStmt, std::unique_ptr<HvlMethodCallIrStmt>,
+                 CycleDelayIrStmt, RandomizeIrStmt, CrvModeIrStmt, CovDbIrStmt, ArrayMethodIrStmt,
+                 TimeSysTaskIrStmt, DumpControlIrStmt>;
 
 /// @brief Immutable procedural statement IR node with source location.
 struct IrStmt {
   IrStmtVariant node;                    ///< Concrete statement payload.
   SourceLoc loc = SourceLoc::Unknown();  ///< Source location for diagnostics/evidence/breakpoints.
 };
+
+static_assert(sizeof(IrStmt) <= 112, "IrStmt size regression");
 
 }  // namespace svpp::ir

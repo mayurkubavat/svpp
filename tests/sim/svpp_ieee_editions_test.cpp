@@ -5,18 +5,28 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "sv/sema/design_index.hpp"
 #include "sv/sema/type_resolver.hpp"
 #include "svpp/frontend/lower.hpp"
+#include "svpp/frontend/separate_compile.hpp"
 #include "svpp/sim/crv_port.hpp"
 #include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
+#ifdef SVPP_HAS_FC4SC
+#include "svpp/fc4sc/fc4sc_collector.hpp"
+#endif
+#ifdef SVPP_HAS_CRAVE
+#include "svpp/crave/crave_solver.hpp"
+#endif
 
 namespace {
 
@@ -594,9 +604,9 @@ TEST(SvppIeeeEditionsTest, ImplicitNetDeclarationsAndScope) {
   const auto run = kernel.Run();
   ASSERT_TRUE(run.has_value()) << run.error().Format();
   EXPECT_EQ(run->stdout_text, "1 1 1\n");
-  EXPECT_TRUE(result.design->signal_by_path.contains("top.g[0].local_net"));
-  EXPECT_TRUE(result.design->signal_by_path.contains("top.g[1].local_net"));
-  EXPECT_FALSE(result.design->signal_by_path.contains("top.local_net"));
+  EXPECT_TRUE(result.design->FindSignal("top.g[0].local_net").has_value());
+  EXPECT_TRUE(result.design->FindSignal("top.g[1].local_net").has_value());
+  EXPECT_FALSE(result.design->FindSignal("top.local_net").has_value());
   for (auto src :
        {"module top; wire a; assign a=typo; endmodule", "module top; initial typo=1; endmodule",
         "module leaf(input a); endmodule module top; leaf u(.a); endmodule",
@@ -1970,12 +1980,12 @@ endmodule
   const std::string fp = svpp::sim::ComputeSha256Hex(kSv);
   auto saved = svpp::sim::SaveSimDesignCache(design, cache_path, fp);
   ASSERT_TRUE(saved.has_value()) << saved.error().message;
-  EXPECT_EQ(saved->schema_version, 6u);
+  EXPECT_EQ(saved->schema_version, 7u);
 
   svpp::sim::IrCacheMetadata loaded_meta;
   auto loaded = svpp::sim::LoadSimDesignCache(cache_path, fp, &loaded_meta);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
-  EXPECT_EQ(loaded_meta.schema_version, 6u);
+  EXPECT_EQ(loaded_meta.schema_version, 7u);
   EXPECT_EQ(loaded_meta.content_sha256, saved->content_sha256);
 
   // Verify all previously dropped fields survived round-trip.
@@ -2119,6 +2129,552 @@ endmodule
   auto res = k.Run();
   ASSERT_TRUE(res.has_value()) << res.error().message;
   EXPECT_EQ(res->stdout_text, "MAP:11,22,33,44\n");
+}
+
+TEST(SvppIeeeEditionsTest, IrCacheV7FullHvlUvmCrvCovSvaRoundTrip) {
+  constexpr std::string_view kSv = R"sv(
+package cache_v7_pkg;
+  typedef enum logic [1:0] {
+    OP_RD  = 2'd0,
+    OP_WR  = 2'd1,
+    OP_CFG = 2'd2,
+    OP_NOP = 2'd3
+  } op_e;
+
+  class BaseTxn;
+    static int created_count = 0;
+    rand logic [7:0] addr;
+    rand logic [1:0] op_bits;
+    rand bit [3:0]   payload [0:3];
+    int              hist[$];
+    int              lut[string];
+
+    constraint c_addr {
+      addr inside {[8'h10:8'h1F], 8'h40};
+    }
+    constraint c_op {
+      op_bits dist { 2'd0 := 3, 2'd1 := 3, [2'd2:2'd3] :/ 2 };
+    }
+    constraint c_payload {
+      foreach (payload[i]) {
+        payload[i] inside {[4'd1:4'd9]};
+      }
+    }
+
+    function new();
+      created_count = created_count + 1;
+    endfunction
+
+    virtual function int score();
+      return int'(addr) + int'(op_bits);
+    endfunction
+  endclass
+
+  class ExtTxn extends BaseTxn;
+    int bonus;
+    function new(int b);
+      super.new();
+      bonus = b;
+    endfunction
+    virtual function int score();
+      return super.score() + bonus;
+    endfunction
+  endclass
+endpackage
+
+module top;
+  import cache_v7_pkg::*;
+
+  logic clk = 1'b0;
+  logic req = 1'b0;
+  logic ack = 1'b0;
+  op_e  cur_op = OP_RD;
+  logic [1:0] cov_op = 2'd0;
+  logic [3:0] cov_tag = 4'd0;
+
+  always #5 clk = ~clk;
+
+  a_req_ack: assert property (@(posedge clk) req |=> ack);
+
+  covergroup cg_txn;
+    cp_op: coverpoint cov_op {
+      bins rd  = {2'd0};
+      bins wr  = {2'd1};
+      bins cfg = {2'd2};
+      bins nop = {2'd3};
+    }
+    cp_tag: coverpoint cov_tag {
+      bins lo = {[4'd0:4'd3]};
+      bins hi = {[4'd4:4'd7]};
+    }
+    cx_op_tag: cross cp_op, cp_tag;
+  endgroup
+
+  function automatic int fold_sum(input int a, input int b);
+    return a * 3 + b;
+  endfunction
+
+  initial begin
+    ExtTxn ext;
+    BaseTxn base_h;
+    cg_txn cg;
+    int psum;
+    int ok_r;
+
+    cg = new();
+    ext = new(100);
+    base_h = ext;
+    ext.lut["alpha"] = 17;
+    ext.lut["beta"] = 25;
+
+    for (int iter = 0; iter < 4; iter = iter + 1) begin
+      ok_r = ext.randomize() with { addr inside {[8'h10:8'h1F]}; };
+      ext.hist.push_back(base_h.score());
+      cur_op = op_e'(ext.op_bits);
+      cov_op = ext.op_bits;
+      cov_tag = ext.payload[0][2:0];
+      cg.sample();
+
+      psum = int'(ext.payload[0]) + int'(ext.payload[1]) +
+             int'(ext.payload[2]) + int'(ext.payload[3]);
+      $display("IT%0d:ok=%0d addr=%02h op=%s score=%0d psum=%0d fold=%0d qsz=%0d lut=%0d,%0d cnt=%0d",
+               iter, ok_r, ext.addr, cur_op.name(), base_h.score(), psum,
+               fold_sum(iter, ext.lut["alpha"]), ext.hist.size(),
+               ext.lut["alpha"], ext.lut["beta"], BaseTxn::created_count);
+
+      @(negedge clk);
+      req = 1'b1;
+      ack = 1'b0;
+      @(negedge clk);
+      req = 1'b0;
+      ack = 1'b1;
+    end
+    @(posedge clk);
+    @(posedge clk);
+    $display("DONE");
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = CompileSv(kSv, "ircache_v7_full_hvl.sv", LrmEdition::kSv2023, EditionPolicy::All(),
+                        /*enable_crv=*/true, /*enable_coverage=*/true);
+  ASSERT_TRUE(comp.Ok()) << FormatDiags(comp);
+  ASSERT_TRUE(comp.design.has_value());
+  const svpp::ir::SimDesign& orig = *comp.design;
+
+  EXPECT_FALSE(orig.enums.empty());
+  EXPECT_GE(orig.classes.size(), 2u);
+  EXPECT_FALSE(orig.constraint_classes.empty());
+  EXPECT_FALSE(orig.covergroups.empty());
+  EXPECT_FALSE(orig.assertions.empty());
+
+  const std::filesystem::path cache1 =
+      std::filesystem::temp_directory_path() / "svpp_ircache_v7_full_hvl_1.ircache";
+  const std::filesystem::path cache2 =
+      std::filesystem::temp_directory_path() / "svpp_ircache_v7_full_hvl_2.ircache";
+  std::error_code ec;
+  std::filesystem::remove(cache1, ec);
+  std::filesystem::remove(cache2, ec);
+
+  const std::string fp = svpp::sim::ComputeSha256Hex(kSv);
+  auto saved1 = svpp::sim::SaveSimDesignCache(orig, cache1, fp);
+  ASSERT_TRUE(saved1.has_value()) << saved1.error().message;
+  EXPECT_EQ(saved1->schema_version, 7u);
+
+  svpp::sim::IrCacheMetadata loaded_meta;
+  auto loaded = svpp::sim::LoadSimDesignCache(cache1, fp, &loaded_meta);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+  EXPECT_EQ(loaded_meta.schema_version, 7u);
+  EXPECT_EQ(loaded_meta.content_sha256, saved1->content_sha256);
+
+  // Deterministic design hash and second-save SHA-256 digest!
+  EXPECT_EQ(svpp::frontend::ComputeSimDesignHash(*loaded),
+            svpp::frontend::ComputeSimDesignHash(orig));
+  auto saved2 = svpp::sim::SaveSimDesignCache(*loaded, cache2, fp);
+  ASSERT_TRUE(saved2.has_value()) << saved2.error().message;
+  EXPECT_EQ(saved2->content_sha256, saved1->content_sha256);
+
+  std::filesystem::remove(cache1, ec);
+  std::filesystem::remove(cache2, ec);
+
+  auto run_design = [](const svpp::ir::SimDesign& d, std::string& cov_report_out) {
+    svpp::sim::RunOptions ropts;
+    ropts.max_time = 10000u;
+    ropts.prng_seed = 42u;
+    Kernel k(d, ropts);
+#ifdef SVPP_HAS_CRAVE
+    auto solver = svpp::crave_adapter::CreateCraveSolver({.seed = 42u});
+    k.SetConstraintSolver(solver.get());
+#endif
+#ifdef SVPP_HAS_FC4SC
+    auto cov = svpp::fc4sc_adapter::CreateFc4scCollector();
+    k.SetCoverageCollector(cov.get());
+#endif
+    auto rr = k.Run();
+#ifdef SVPP_HAS_FC4SC
+    if (cov != nullptr) {
+      cov_report_out = svpp::fc4sc_adapter::FormatCoverageReportText(cov->BuildReport());
+    }
+#else
+    cov_report_out.clear();
+#endif
+    return rr;
+  };
+
+  std::string orig_cov_report;
+  std::string cached_cov_report;
+  auto r_orig = run_design(orig, orig_cov_report);
+  auto r_cached = run_design(*loaded, cached_cov_report);
+  ASSERT_TRUE(r_orig.has_value()) << r_orig.error().message;
+  ASSERT_TRUE(r_cached.has_value()) << r_cached.error().message;
+
+  EXPECT_NE(r_orig->stdout_text.find("DONE\n"), std::string::npos) << r_orig->stdout_text;
+  EXPECT_EQ(r_cached->stdout_text, r_orig->stdout_text);
+  EXPECT_EQ(cached_cov_report, orig_cov_report);
+#ifdef SVPP_HAS_FC4SC
+  EXPECT_NE(orig_cov_report.find("cg_txn"), std::string::npos) << orig_cov_report;
+#endif
+  EXPECT_GT(r_orig->assertions_passed, 0u);
+  EXPECT_EQ(r_cached->assertions_passed, r_orig->assertions_passed);
+  EXPECT_EQ(r_cached->assertions_failed, r_orig->assertions_failed);
+}
+
+TEST(SvppIeeeEditionsTest, IrCacheV7AliasDpiStreamArrayMethodFormatPrintVarInitAndHash) {
+  constexpr std::string_view kSv = R"sv(
+module port_adder(
+  input  logic [7:0] a_in,
+  output logic [7:0] y_out
+);
+  always_comb y_out = a_in + 8'd5;
+endmodule
+
+module top;
+  typedef enum logic [1:0] {
+    M_IDLE = 2'd0,
+    M_RUN  = 2'd1,
+    M_DONE = 2'd2
+  } mode_e;
+
+  typedef struct packed {
+    logic [7:0] hi;
+    logic [7:0] lo;
+  } pair_t;
+
+  export "DPI-C" function sv_export_inc;
+  function automatic int sv_export_inc(input int x);
+    return x + 1;
+  endfunction
+
+  logic [7:0] drv_a;
+  logic [7:0] res_y;
+  port_adder u_add(.a_in(drv_a), .y_out(res_y));
+
+  int init_v = 7;
+  mode_e m;
+  pair_t pkt;
+  int vals [0:3];
+  int found[$];
+  logic [7:0] b0, b1, b2, b3;
+  logic [7:0] u0, u1, u2, u3;
+  logic [31:0] packed_w;
+  logic [31:0] swapped_w;
+
+  initial begin
+    drv_a = 8'd20;
+    m = M_RUN;
+    pkt = '{hi: 8'h12, lo: 8'h34};
+    vals[0] = 10;
+    vals[1] = 20;
+    vals[2] = 30;
+    vals[3] = 40;
+
+    b0 = 8'hAA; b1 = 8'hBB; b2 = 8'hCC; b3 = 8'hDD;
+    packed_w = {>>{b0, b1, b2, b3}};
+    swapped_w = {<<8{packed_w}};
+    {<<8{u0, u1, u2, u3}} = 32'h1122_3344;
+
+    found = vals.find_first with (item > 15);
+    #1;
+    $display("ALIAS=%0d DPI=%0d INIT=%0d", res_y, sv_export_inc(41), init_v);
+    $display("STRM=%08h,%08h,%02h,%02h,%02h,%02h", packed_w, swapped_w, u0, u1, u2, u3);
+    $display("ARRM=%0d,%0d,%0d", vals.sum(), vals.sum with (item * 2), found[0]);
+    $display("FMT=%p|%p|%p", m, pkt, vals);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto comp = CompileSv(kSv, "ircache_v7_alias_dpi_stream_fmt.sv");
+  ASSERT_TRUE(comp.Ok()) << FormatDiags(comp);
+  ASSERT_TRUE(comp.design.has_value());
+  const svpp::ir::SimDesign& orig = *comp.design;
+
+  ASSERT_FALSE(orig.signal_aliases.empty());
+  ASSERT_TRUE(orig.FindSignalAlias("top.u_add.a_in").has_value());
+  ASSERT_TRUE(orig.FindSignalAlias("top.u_add.y_out").has_value());
+  ASSERT_FALSE(orig.dpi_exports.empty());
+  EXPECT_EQ(orig.dpi_exports[0].c_name, "sv_export_inc");
+
+  const std::filesystem::path cache_path =
+      std::filesystem::temp_directory_path() / "svpp_ircache_v7_alias_dpi_stream_fmt.ircache";
+  std::error_code ec;
+  std::filesystem::remove(cache_path, ec);
+
+  const std::string fp = svpp::sim::ComputeSha256Hex(kSv);
+  auto saved = svpp::sim::SaveSimDesignCache(orig, cache_path, fp);
+  ASSERT_TRUE(saved.has_value()) << saved.error().message;
+
+  auto loaded = svpp::sim::LoadSimDesignCache(cache_path, fp);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+
+  EXPECT_EQ(loaded->signal_aliases.size(), orig.signal_aliases.size());
+  EXPECT_EQ(loaded->FindSignalAlias("top.u_add.a_in"), orig.FindSignalAlias("top.u_add.a_in"));
+  EXPECT_EQ(loaded->FindSignal("top.u_add.a_in"), orig.FindSignal("top.u_add.a_in"));
+  EXPECT_EQ(loaded->FindSignalAlias("top.u_add.y_out"), orig.FindSignalAlias("top.u_add.y_out"));
+  EXPECT_EQ(loaded->FindSignal("top.u_add.y_out"), orig.FindSignal("top.u_add.y_out"));
+  ASSERT_EQ(loaded->dpi_exports.size(), orig.dpi_exports.size());
+  EXPECT_EQ(loaded->dpi_exports[0].c_name, orig.dpi_exports[0].c_name);
+  EXPECT_EQ(loaded->dpi_exports[0].sv_name, orig.dpi_exports[0].sv_name);
+  EXPECT_EQ(loaded->dpi_exports[0].subprogram_id, orig.dpi_exports[0].subprogram_id);
+  EXPECT_EQ(svpp::frontend::ComputeSimDesignHash(*loaded),
+            svpp::frontend::ComputeSimDesignHash(orig));
+
+  Kernel k_orig(orig);
+  auto r_orig = k_orig.Run();
+  ASSERT_TRUE(r_orig.has_value()) << r_orig.error().message;
+  Kernel k_loaded(*loaded);
+  auto r_loaded = k_loaded.Run();
+  ASSERT_TRUE(r_loaded.has_value()) << r_loaded.error().message;
+  EXPECT_EQ(r_loaded->stdout_text, r_orig->stdout_text);
+  EXPECT_NE(r_orig->stdout_text.find("ALIAS=25 DPI=42 INIT=7\n"), std::string::npos)
+      << r_orig->stdout_text;
+  EXPECT_NE(r_orig->stdout_text.find("STRM=aabbccdd,ddccbbaa,44,33,22,11\n"), std::string::npos)
+      << r_orig->stdout_text;
+  EXPECT_NE(r_orig->stdout_text.find("ARRM=100,200,20\n"), std::string::npos)
+      << r_orig->stdout_text;
+  EXPECT_NE(r_orig->stdout_text.find("FMT=M_RUN|"), std::string::npos) << r_orig->stdout_text;
+
+  // Verify `SimProcess::is_var_init` round-trips and `ComputeSimDesignHash` reflects all new
+  // fields (`timescale`, `scopes`, `subprograms`, `dpi_exports`, `is_var_init`).
+  const uint64_t base_hash = svpp::frontend::ComputeSimDesignHash(*loaded);
+  {
+    svpp::ir::SimDesign mutated;
+    mutated.timescale = loaded->timescale;
+    mutated.scopes = loaded->scopes;
+    mutated.dpi_exports = loaded->dpi_exports;
+    mutated.processes.push_back(svpp::ir::SimProcess{
+        .id = svpp::ProcessId(0u),
+        .scope = svpp::ScopeId(0u),
+        .kind = svpp::ir::SimProcessKind::kInitial,
+        .is_var_init = true,
+    });
+    const uint64_t h_true = svpp::frontend::ComputeSimDesignHash(mutated);
+    const std::filesystem::path vi_path =
+        std::filesystem::temp_directory_path() / "svpp_ircache_v7_var_init.ircache";
+    ASSERT_TRUE(svpp::sim::SaveSimDesignCache(mutated, vi_path, "var_init_fp").has_value());
+    auto vi_loaded = svpp::sim::LoadSimDesignCache(vi_path, "var_init_fp");
+    std::filesystem::remove(vi_path, ec);
+    ASSERT_TRUE(vi_loaded.has_value()) << vi_loaded.error().message;
+    ASSERT_EQ(vi_loaded->processes.size(), 1u);
+    EXPECT_TRUE(vi_loaded->processes[0].is_var_init);
+    EXPECT_EQ(svpp::frontend::ComputeSimDesignHash(*vi_loaded), h_true);
+    vi_loaded->processes[0].is_var_init = false;
+    EXPECT_NE(svpp::frontend::ComputeSimDesignHash(*vi_loaded), h_true);
+  }
+  {
+    const auto orig_prec = loaded->timescale.precision_exp;
+    loaded->timescale.precision_exp = orig_prec - 3;
+    EXPECT_NE(svpp::frontend::ComputeSimDesignHash(*loaded), base_hash);
+    loaded->timescale.precision_exp = orig_prec;
+
+    ASSERT_FALSE(loaded->scopes.empty());
+    loaded->scopes[0].is_program = !loaded->scopes[0].is_program;
+    EXPECT_NE(svpp::frontend::ComputeSimDesignHash(*loaded), base_hash);
+    loaded->scopes[0].is_program = !loaded->scopes[0].is_program;
+
+    ASSERT_FALSE(loaded->subprograms.empty());
+    loaded->subprograms[0].dpi_c_name = "alt_c_sym";
+    EXPECT_NE(svpp::frontend::ComputeSimDesignHash(*loaded), base_hash);
+    loaded->subprograms[0].dpi_c_name.clear();
+
+    ASSERT_FALSE(loaded->dpi_exports.empty());
+    loaded->dpi_exports[0].c_name = "alt_export_sym";
+    EXPECT_NE(svpp::frontend::ComputeSimDesignHash(*loaded), base_hash);
+  }
+
+  std::filesystem::remove(cache_path, ec);
+}
+
+TEST(SvppIeeeEditionsTest, IrCacheV7NegativeCorruptionAndUnsupportedGuards) {
+  auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+    for (uint32_t i = 0; i < 4u; ++i) {
+      b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
+    }
+  };
+  auto push_u64 = [](std::vector<uint8_t>& b, uint64_t v) {
+    for (uint32_t i = 0; i < 8u; ++i) {
+      b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
+    }
+  };
+  auto push_str = [&](std::vector<uint8_t>& b, std::string_view s) {
+    push_u32(b, static_cast<uint32_t>(s.size()));
+    b.insert(b.end(), s.begin(), s.end());
+  };
+  auto write_crafted_cache = [&](const std::filesystem::path& path, std::string_view fp,
+                                 const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> digest_in;
+    push_u32(digest_in, 7u);
+    push_str(digest_in, fp);
+    digest_in.insert(digest_in.end(), payload.begin(), payload.end());
+    const std::string hex = svpp::sim::ComputeSha256Hex(digest_in);
+    ASSERT_EQ(hex.size(), 64u);
+    auto nibble = [](char c) -> uint8_t {
+      return (c >= '0' && c <= '9') ? static_cast<uint8_t>(c - '0')
+                                    : static_cast<uint8_t>(10 + (c - 'a'));
+    };
+    std::array<uint8_t, 32> digest{};
+    for (size_t i = 0; i < 32u; ++i) {
+      digest[i] = static_cast<uint8_t>((nibble(hex[i * 2u]) << 4u) | nibble(hex[i * 2u + 1u]));
+    }
+    std::vector<uint8_t> file_bytes = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
+    push_u32(file_bytes, 7u);
+    push_u64(file_bytes, static_cast<uint64_t>(payload.size()));
+    file_bytes.insert(file_bytes.end(), digest.begin(), digest.end());
+    push_str(file_bytes, fp);
+    file_bytes.insert(file_bytes.end(), payload.begin(), payload.end());
+    std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(file_bytes.data()),
+              static_cast<std::streamsize>(file_bytes.size()));
+    ASSERT_TRUE(ofs.good());
+  };
+
+  auto build_single_scope_payload = [&](uint8_t err_handling_byte, bool with_logic_bomb,
+                                        bool truncated_logic_words) {
+    std::vector<uint8_t> p;
+    push_u32(p, static_cast<uint32_t>(-9));  // timescale.unit_exp
+    push_u32(p, static_cast<uint32_t>(-9));  // timescale.precision_exp
+    push_u32(p, 0u);                         // files
+    push_u32(p, 1u);                         // scopes
+    push_u32(p, 0u);                         // sc.id
+    push_u32(p, 0xFFFF'FFFFu);               // sc.parent
+    push_str(p, "t");                        // sc.name
+    push_str(p, "t");                        // sc.full_path
+    push_str(p, "t");                        // sc.module_name
+    push_u32(p, static_cast<uint32_t>(-9));  // sc.timescale.unit_exp
+    push_u32(p, static_cast<uint32_t>(-9));  // sc.timescale.precision_exp
+    for (int i = 0; i < 7; ++i) {
+      p.push_back(0u);  // has_timescale..allow_debug
+    }
+    p.push_back(err_handling_byte);  // ip_rights.error_handling
+    for (int i = 0; i < 5; ++i) {
+      push_u32(p, 0u);  // viewport_signals, children, signals, signal_aliases, arrays
+    }
+    if (with_logic_bomb) {
+      push_u32(p, 1u);  // localparams count
+      push_str(p, "bomb");
+      if (truncated_logic_words) {
+        push_u32(p, 32768u);  // w = 32768 bits -> wc = 1024 words (8192 bytes)
+        p.push_back(0u);      // signed
+        push_u32(p, 1024u);   // wc matches WordCount(w), but 0 payload bytes remain!
+        return p;
+      }
+      push_u32(p, 0xFFFF'FF00u);  // 1 GiB width/word-count mismatch
+      p.push_back(0u);            // signed
+      push_u32(p, 1u);            // wc = 1 != WordCount(w)
+      push_u32(p, 0u);            // vw[0]
+      push_u32(p, 0u);            // xw[0]
+    } else {
+      push_u32(p, 0u);  // localparams
+    }
+    push_u32(p, 0u);  // scope.subprograms
+    for (int i = 0; i < 15; ++i) {
+      push_u32(p, 0u);  // signals..processes
+    }
+    return p;
+  };
+
+  const std::filesystem::path tmp_path =
+      std::filesystem::temp_directory_path() / "svpp_ircache_v7_negative.ircache";
+  std::error_code ec;
+
+  // Baseline valid crafted payload succeeds (proves byte layout matches v7 codec).
+  const std::vector<uint8_t> valid_payload = build_single_scope_payload(0u, false, false);
+  write_crafted_cache(tmp_path, "fp_valid", valid_payload);
+  {
+    auto ok = svpp::sim::LoadSimDesignCache(tmp_path, "fp_valid");
+    ASSERT_TRUE(ok.has_value()) << ok.error().message;
+    ASSERT_EQ(ok->scopes.size(), 1u);
+    EXPECT_TRUE(ok->FindScope("t").has_value());
+  }
+
+  // (a) Out-of-range enum byte (`IpErrorHandling = 0xFF`).
+  write_crafted_cache(tmp_path, "fp_bad_enum", build_single_scope_payload(0xFFu, false, false));
+  {
+    auto bad = svpp::sim::LoadSimDesignCache(tmp_path, "fp_bad_enum");
+    ASSERT_FALSE(bad.has_value());
+    EXPECT_EQ(bad.error().code, svpp::ErrorCode::kIo);
+  }
+
+  // (b1) Crafted `Logic4` width/word-count mismatch (would have tried ~1 GiB allocation).
+  write_crafted_cache(tmp_path, "fp_logic_mismatch", build_single_scope_payload(0u, true, false));
+  {
+    auto bad = svpp::sim::LoadSimDesignCache(tmp_path, "fp_logic_mismatch");
+    ASSERT_FALSE(bad.has_value());
+    EXPECT_EQ(bad.error().code, svpp::ErrorCode::kIo);
+  }
+
+  // (b2) Crafted `Logic4` matching `WordCount(w) == wc` but exceeding remaining payload bytes.
+  write_crafted_cache(tmp_path, "fp_logic_trunc", build_single_scope_payload(0u, true, true));
+  {
+    auto bad = svpp::sim::LoadSimDesignCache(tmp_path, "fp_logic_trunc");
+    ASSERT_FALSE(bad.has_value());
+    EXPECT_EQ(bad.error().code, svpp::ErrorCode::kIo);
+  }
+
+  // (c) Crafted `ReadCount` > remaining payload bytes (within `kMaxCacheElements`).
+  {
+    std::vector<uint8_t> count_bomb;
+    push_u32(count_bomb, static_cast<uint32_t>(-9));
+    push_u32(count_bomb, static_cast<uint32_t>(-9));
+    push_u32(count_bomb, 500'000u);  // files count > 0 remaining bytes
+    write_crafted_cache(tmp_path, "fp_count_bomb", count_bomb);
+    auto bad = svpp::sim::LoadSimDesignCache(tmp_path, "fp_count_bomb");
+    ASSERT_FALSE(bad.has_value());
+    EXPECT_EQ(bad.error().code, svpp::ErrorCode::kIo);
+  }
+
+  // (d) Trailing unconsumed bytes after valid payload.
+  {
+    std::vector<uint8_t> trailing = valid_payload;
+    trailing.push_back(0x42u);
+    write_crafted_cache(tmp_path, "fp_trailing", trailing);
+    auto bad = svpp::sim::LoadSimDesignCache(tmp_path, "fp_trailing");
+    ASSERT_FALSE(bad.has_value());
+    EXPECT_EQ(bad.error().code, svpp::ErrorCode::kIo);
+  }
+
+  // (e) Direct `SaveSimDesignCache` rejects designs with `gls.udp_defs` or `gate_switch`.
+  {
+    svpp::ir::SimDesign udp_design;
+    udp_design.gls.udp_defs.push_back(svpp::ir::UdpDefIR{.name = "u_comb"});
+    ASSERT_TRUE(udp_design.gls.Empty());
+    auto res = svpp::sim::SaveSimDesignCache(udp_design, tmp_path, "fp_udp");
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, svpp::ErrorCode::kUnsupportedConstruct);
+  }
+  {
+    svpp::ir::SimDesign sw_design;
+    sw_design.gate_switch.pulls.push_back(
+        svpp::ir::PullPrimitiveIR{.is_pullup = true, .inst_name = "u_pu"});
+    ASSERT_TRUE(sw_design.gate_switch.HasActiveFeatures());
+    auto res = svpp::sim::SaveSimDesignCache(sw_design, tmp_path, "fp_sw");
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, svpp::ErrorCode::kUnsupportedConstruct);
+  }
+
+  std::filesystem::remove(tmp_path, ec);
 }
 
 }  // namespace

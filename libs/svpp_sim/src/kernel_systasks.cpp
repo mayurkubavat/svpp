@@ -185,7 +185,8 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
               .slice_width = slice_w,
               .value = std::move(write_val),
           });
-        } else if (const auto* al = std::get_if<ir::ArrayLval>(&asgn->lhs.target); al != nullptr) {
+        } else if (const auto* al = ir::GetBoxedIf<ir::ArrayLval>(asgn->lhs.target);
+                   al != nullptr) {
           const ir::SimArray& arr = design.arrays[al->array.Index()];
           const auto lin =
               EvalArrayLinearIndex(design, state, arr, al->indices, empty_locals, now, 0);

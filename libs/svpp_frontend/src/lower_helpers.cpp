@@ -587,14 +587,10 @@ ScopeBinding Lowerer::LookupScopeBinding(size_t sidx, const std::string& name) c
   const ScopeContext& ctx = scopes_[sidx];
   auto probe = [&](const std::string& key) -> std::optional<ScopeBinding> {
     if (const auto sit = ctx.signals.find(key); sit != ctx.signals.end()) {
-      const auto tit = ctx.signal_types.find(key);
-      return ScopeBinding{.signal = sit->second,
-                          .type = (tit != ctx.signal_types.end()) ? &tit->second : nullptr};
+      return ScopeBinding{.signal = sit->second, .type = ctx.FindDirectSignalType(key)};
     }
     if (const auto ait = ctx.arrays.find(key); ait != ctx.arrays.end()) {
-      const auto tit = ctx.array_elem_types.find(key);
-      return ScopeBinding{.array = ait->second,
-                          .type = (tit != ctx.array_elem_types.end()) ? &tit->second : nullptr};
+      return ScopeBinding{.array = ait->second, .type = ctx.FindDirectArrayElemType(key)};
     }
     return std::nullopt;
   };
@@ -638,10 +634,7 @@ const lang::ResolvedType* Lowerer::LookupScopeSignalType(size_t sidx,
     return b.type;
   }
   if (!b.array.has_value()) {
-    if (const auto tit = scopes_[sidx].signal_types.find(name);
-        tit != scopes_[sidx].signal_types.end()) {
-      return &tit->second;
-    }
+    return scopes_[sidx].FindDirectSignalType(name);
   }
   return nullptr;
 }
@@ -747,7 +740,7 @@ void Lowerer::AllocateImplicitNets(size_t index, const lang::ElaboratedInstance&
     net.name = std::move(qualified);
     net.type.net_kind = kind == lang::NetKind::kNone ? lang::NetKind::kWire : kind;
     net.loc = expr->loc;
-    AllocateSignalOrArray(index, net, false);
+    AllocateSignalOrArray(index, net, /*is_port=*/false, /*esig_is_borrowed=*/false);
   };
   const auto& assigns = inst.Assigns();
   const auto& assign_gen_ctxs = inst.AssignGenCtxs();

@@ -150,7 +150,7 @@ bool IsStmtXPropMergeable(const ir::IrStmt* stmt, uint32_t depth) noexcept {
         if constexpr (std::is_same_v<T, ir::NopStmt>) {
           return true;
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          return node.intra_delay == nullptr && node.intra_cycle_delay == nullptr;
+          return !node.HasIntraTiming();
         } else if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
           for (const ir::IrStmtPtr& s : node.stmts) {
             if (!IsStmtXPropMergeable(s.get(), depth + 1u)) {

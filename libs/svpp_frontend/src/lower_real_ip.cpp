@@ -365,7 +365,8 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
           clit.elems.push_back(std::move(ee));
         }
       }
-      return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(clit), .loc = loc});
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = std::make_unique<ir::CollectionLitIrExpr>(std::move(clit)), .loc = loc});
     }
     return nullptr;
   };
@@ -415,7 +416,8 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
             if (auto ee = lower_cv(el); ee != nullptr)
               clit.elems.push_back(std::move(ee));
           }
-          found = std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(clit), .loc = loc});
+          found = std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node = std::make_unique<ir::CollectionLitIrExpr>(std::move(clit)), .loc = loc});
           return true;
         }
       }

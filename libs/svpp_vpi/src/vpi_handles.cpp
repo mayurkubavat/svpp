@@ -56,6 +56,26 @@ vpiHandle vpi_handle(PLI_INT32 type, vpiHandle refHandle) {
       }
       break;
     }
+    case svpp::vpi::HandleKind::kSignalAlias: {
+      if (obj->index >= ctx->design.signal_aliases.size()) {
+        return nullptr;
+      }
+      const svpp::ir::SimSignalAlias& alias = ctx->design.signal_aliases[obj->index];
+      if (!alias.target.IsValid() || alias.target.Index() >= ctx->design.signals.size()) {
+        return nullptr;
+      }
+      const svpp::ir::SimSignal& sig = ctx->design.signals[alias.target.Index()];
+      if (type == vpiLeftRange) {
+        return ctx->MakeConstIntHandle(sig.msb);
+      }
+      if (type == vpiRightRange) {
+        return ctx->MakeConstIntHandle(sig.lsb);
+      }
+      if ((type == vpiScope || type == vpiParent) && alias.scope.IsValid()) {
+        return ctx->scope_handles[static_cast<uint32_t>(alias.scope.Index())];
+      }
+      break;
+    }
     case svpp::vpi::HandleKind::kBitSelect: {
       if (obj->index >= ctx->design.signals.size()) {
         return nullptr;
@@ -241,8 +261,17 @@ vpiHandle vpi_handle_by_index(vpiHandle object, PLI_INT32 indx) {
     return nullptr;
   }
 
-  if (obj->kind == svpp::vpi::HandleKind::kSignal && obj->index < ctx->design.signals.size()) {
-    const svpp::ir::SimSignal& sig = ctx->design.signals[obj->index];
+  if ((obj->kind == svpp::vpi::HandleKind::kSignal && obj->index < ctx->design.signals.size()) ||
+      (obj->kind == svpp::vpi::HandleKind::kSignalAlias &&
+       obj->index < ctx->design.signal_aliases.size())) {
+    const uint32_t sig_idx =
+        (obj->kind == svpp::vpi::HandleKind::kSignal)
+            ? obj->index
+            : static_cast<uint32_t>(ctx->design.signal_aliases[obj->index].target.Index());
+    if (sig_idx >= ctx->design.signals.size()) {
+      return nullptr;
+    }
+    const svpp::ir::SimSignal& sig = ctx->design.signals[sig_idx];
     if (sig.is_real || sig.hvl_kind == svpp::ir::HvlKind::kString) {
       return nullptr;
     }
@@ -250,10 +279,13 @@ vpiHandle vpi_handle_by_index(vpiHandle object, PLI_INT32 indx) {
     if (!bit_off.has_value()) {
       return nullptr;
     }
+    const bool from_collapsed_in = (obj->kind == svpp::vpi::HandleKind::kSignalAlias) &&
+                                   ctx->design.signal_aliases[obj->index].is_input_port;
     svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kBitSelect);
-    h->index = obj->index;
+    h->index = sig_idx;
     h->sub_index = *bit_off;
     h->user_index = indx;
+    h->from_collapsed_input_alias = from_collapsed_in;
     return h->self_handle;
   }
 
@@ -271,6 +303,7 @@ vpiHandle vpi_handle_by_index(vpiHandle object, PLI_INT32 indx) {
     h->index = obj->index;
     h->sub_index = fld.lsb_offset + static_cast<uint32_t>(indx);
     h->user_index = indx;
+    h->from_collapsed_input_alias = obj->from_collapsed_input_alias;
     return h->self_handle;
   }
 
@@ -317,19 +350,31 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
     if (sc_obj == nullptr) {
       return nullptr;
     }
-    if (sc_obj->kind == svpp::vpi::HandleKind::kSignal &&
-        sc_obj->index < ctx->design.signals.size()) {
+    if ((sc_obj->kind == svpp::vpi::HandleKind::kSignal &&
+         sc_obj->index < ctx->design.signals.size()) ||
+        (sc_obj->kind == svpp::vpi::HandleKind::kSignalAlias &&
+         sc_obj->index < ctx->design.signal_aliases.size())) {
       if (!svpp::vpi::IsHandleVpiAllowed(*ctx, *sc_obj)) {
         ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                          "VPI struct field access denied by IEEE 1735 IP protection rights");
         return nullptr;
       }
-      const svpp::ir::SimSignal& sig = ctx->design.signals[sc_obj->index];
+      const uint32_t sig_idx =
+          (sc_obj->kind == svpp::vpi::HandleKind::kSignal)
+              ? sc_obj->index
+              : static_cast<uint32_t>(ctx->design.signal_aliases[sc_obj->index].target.Index());
+      if (sig_idx >= ctx->design.signals.size()) {
+        return nullptr;
+      }
+      const bool from_collapsed_in = (sc_obj->kind == svpp::vpi::HandleKind::kSignalAlias) &&
+                                     ctx->design.signal_aliases[sc_obj->index].is_input_port;
+      const svpp::ir::SimSignal& sig = ctx->design.signals[sig_idx];
       for (uint32_t fi = 0; fi < static_cast<uint32_t>(sig.struct_fields.size()); ++fi) {
         if (sig.struct_fields[fi].name == name_sv) {
           svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kStructMember);
-          h->index = sc_obj->index;
+          h->index = sig_idx;
           h->sub_index = fi;
+          h->from_collapsed_input_alias = from_collapsed_in;
           return h->self_handle;
         }
       }
@@ -402,6 +447,17 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
     }
     return git->second;
   }
+  if (const auto aidx = ctx->design.FindSignalAlias(full_name);
+      aidx.has_value() && *aidx < ctx->alias_handles.size()) {
+    const vpiHandle ah = ctx->alias_handles[*aidx];
+    const svpp::vpi::HandleObj* aobj = ctx->ResolveHandle(ah);
+    if (aobj == nullptr || !svpp::vpi::IsHandleVpiAllowed(*ctx, *aobj)) {
+      ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
+                       "VPI access denied by IEEE 1735 IP protection rights");
+      return nullptr;
+    }
+    return ah;
+  }
   if (const auto sid = ctx->design.FindSignal(full_name); sid.has_value()) {
     const vpiHandle sh = ctx->signal_handles[static_cast<uint32_t>(sid->Index())];
     const svpp::vpi::HandleObj* sobj = ctx->ResolveHandle(sh);
@@ -412,9 +468,8 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
     }
     return sh;
   }
-  if (const auto ait = ctx->design.array_by_path.find(full_name);
-      ait != ctx->design.array_by_path.end()) {
-    const vpiHandle ah = ctx->array_handles[static_cast<uint32_t>(ait->second.Index())];
+  if (const auto aid = ctx->design.FindArray(full_name); aid.has_value()) {
+    const vpiHandle ah = ctx->array_handles[static_cast<uint32_t>(aid->Index())];
     const svpp::vpi::HandleObj* aobj = ctx->ResolveHandle(ah);
     if (aobj == nullptr || !svpp::vpi::IsHandleVpiAllowed(*ctx, *aobj)) {
       ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
@@ -423,15 +478,14 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
     }
     return ah;
   }
-  if (const auto scit = ctx->design.scope_by_path.find(full_name);
-      scit != ctx->design.scope_by_path.end()) {
-    if (!svpp::vpi::IsScopeHierarchyVpiAllowed(ctx->design, scit->second,
+  if (const auto sc = ctx->design.FindScope(full_name); sc.has_value()) {
+    if (!svpp::vpi::IsScopeHierarchyVpiAllowed(ctx->design, *sc,
                                                /*include_self=*/false)) {
       ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
                        "VPI internal sub-scope access denied by IEEE 1735 IP protection rights");
       return nullptr;
     }
-    return ctx->scope_handles[static_cast<uint32_t>(scit->second.Index())];
+    return ctx->scope_handles[static_cast<uint32_t>(sc->Index())];
   }
   if (const auto pit = ctx->param_by_path.find(full_name); pit != ctx->param_by_path.end()) {
     const svpp::vpi::HandleObj* pobj = ctx->ResolveHandle(pit->second);
@@ -448,7 +502,13 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
     const std::string parent_path = full_name.substr(0u, dot);
     const std::string_view fld_name(full_name.data() + dot + 1u, full_name.size() - dot - 1u);
     if (const auto sid = ctx->design.FindSignal(parent_path); sid.has_value()) {
-      const vpiHandle sh = ctx->signal_handles[static_cast<uint32_t>(sid->Index())];
+      const auto aidx = ctx->design.FindSignalAlias(parent_path);
+      const bool from_collapsed_in = aidx.has_value() &&
+                                     *aidx < ctx->design.signal_aliases.size() &&
+                                     ctx->design.signal_aliases[*aidx].is_input_port;
+      const vpiHandle sh = (aidx.has_value() && *aidx < ctx->alias_handles.size())
+                               ? ctx->alias_handles[*aidx]
+                               : ctx->signal_handles[static_cast<uint32_t>(sid->Index())];
       const svpp::vpi::HandleObj* sobj = ctx->ResolveHandle(sh);
       if (sobj == nullptr || !svpp::vpi::IsHandleVpiAllowed(*ctx, *sobj)) {
         ctx->RecordError(vpiError, "VPI_IP_PROTECTED",
@@ -462,6 +522,7 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
           svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kStructMember);
           h->index = sidx;
           h->sub_index = fi;
+          h->from_collapsed_input_alias = from_collapsed_in;
           return h->self_handle;
         }
       }
@@ -521,6 +582,16 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
             items.push_back(ctx->signal_handles[static_cast<uint32_t>(sid.Index())]);
           }
         }
+        for (uint32_t aidx : sc.signal_aliases) {
+          if (aidx < ctx->alias_handles.size() &&
+              ctx->design.signal_aliases[aidx].net_kind != svpp::NetKind::kVar) {
+            const vpiHandle ah = ctx->alias_handles[aidx];
+            if (const auto* ao = ctx->ResolveHandle(ah);
+                ao != nullptr && svpp::vpi::IsHandleVpiAllowed(*ctx, *ao)) {
+              items.push_back(ah);
+            }
+          }
+        }
       } else if (type == vpiReg || type == vpiVariables) {
         for (svpp::SignalId sid : sc.signals) {
           if (!ctx->signal_in_gen_scope[sid.Index()] &&
@@ -529,11 +600,30 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
             items.push_back(ctx->signal_handles[static_cast<uint32_t>(sid.Index())]);
           }
         }
+        for (uint32_t aidx : sc.signal_aliases) {
+          if (aidx < ctx->alias_handles.size() &&
+              ctx->design.signal_aliases[aidx].net_kind == svpp::NetKind::kVar) {
+            const vpiHandle ah = ctx->alias_handles[aidx];
+            if (const auto* ao = ctx->ResolveHandle(ah);
+                ao != nullptr && svpp::vpi::IsHandleVpiAllowed(*ctx, *ao)) {
+              items.push_back(ah);
+            }
+          }
+        }
       } else if (type == vpiPort) {
         for (svpp::SignalId sid : sc.signals) {
           if (!ctx->signal_in_gen_scope[sid.Index()] && ctx->design.signals[sid.Index()].is_port &&
               ctx->design.IsSignalVpiAllowed(sid)) {
             items.push_back(ctx->signal_handles[static_cast<uint32_t>(sid.Index())]);
+          }
+        }
+        for (uint32_t aidx : sc.signal_aliases) {
+          if (aidx < ctx->alias_handles.size() && ctx->design.signal_aliases[aidx].is_port) {
+            const vpiHandle ah = ctx->alias_handles[aidx];
+            if (const auto* ao = ctx->ResolveHandle(ah);
+                ao != nullptr && svpp::vpi::IsHandleVpiAllowed(*ctx, *ao)) {
+              items.push_back(ah);
+            }
           }
         }
       } else if (type == vpiParameter) {
@@ -589,15 +679,26 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
           }
         }
       }
-    } else if (ref->kind == svpp::vpi::HandleKind::kSignal &&
-               ref->index < ctx->design.signals.size()) {
-      const svpp::ir::SimSignal& sig = ctx->design.signals[ref->index];
-      if (type == vpiMember || type == vpiVariables || type == vpiReg || type == vpiNet) {
-        for (uint32_t fi = 0; fi < static_cast<uint32_t>(sig.struct_fields.size()); ++fi) {
-          svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kStructMember);
-          h->index = ref->index;
-          h->sub_index = fi;
-          items.push_back(h->self_handle);
+    } else if ((ref->kind == svpp::vpi::HandleKind::kSignal &&
+                ref->index < ctx->design.signals.size()) ||
+               (ref->kind == svpp::vpi::HandleKind::kSignalAlias &&
+                ref->index < ctx->design.signal_aliases.size())) {
+      const uint32_t sig_idx =
+          (ref->kind == svpp::vpi::HandleKind::kSignal)
+              ? ref->index
+              : static_cast<uint32_t>(ctx->design.signal_aliases[ref->index].target.Index());
+      if (sig_idx < ctx->design.signals.size()) {
+        const bool from_collapsed_in = (ref->kind == svpp::vpi::HandleKind::kSignalAlias) &&
+                                       ctx->design.signal_aliases[ref->index].is_input_port;
+        const svpp::ir::SimSignal& sig = ctx->design.signals[sig_idx];
+        if (type == vpiMember || type == vpiVariables || type == vpiReg || type == vpiNet) {
+          for (uint32_t fi = 0; fi < static_cast<uint32_t>(sig.struct_fields.size()); ++fi) {
+            svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kStructMember);
+            h->index = sig_idx;
+            h->sub_index = fi;
+            h->from_collapsed_input_alias = from_collapsed_in;
+            items.push_back(h->self_handle);
+          }
         }
       }
     }

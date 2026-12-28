@@ -192,7 +192,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             }
           }
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          if (const auto* slv = std::get_if<ir::StreamLval>(&node.lhs.target);
+          if (const auto* slv = ir::GetBoxedIf<ir::StreamLval>(node.lhs.target);
               slv != nullptr && mut_state_for_calls_ != nullptr) {
             const Logic4 sb =
                 EvalStreamSourceBits(design, state, *node.rhs, locals, now, rec_depth);
@@ -542,21 +542,23 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
           if (!node.is_exit) {
             ExecFinishOrStop(design, state, node, stmt.loc, locals, now);
           }
-        } else if constexpr (std::is_same_v<T, ir::CastIrStmt>) {
-          if (mut_state_for_calls_ != nullptr) {
-            const EvalVal src_v = EvalExpr(design, state, *node.src, locals, now, rec_depth + 1);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::CastIrStmt>>) {
+          if (node != nullptr && mut_state_for_calls_ != nullptr) {
+            const EvalVal src_v = EvalExpr(design, state, *node->src, locals, now, rec_depth + 1);
             const bool ok = PerformCheckedCast(
-                design, *mut_state_for_calls_, node.dest, src_v.logic,
+                design, *mut_state_for_calls_, node->dest, src_v.logic,
                 src_v.is_string ? std::optional<std::string_view>(src_v.str) : std::nullopt, locals,
                 now, current_proc_);
-            if (!ok && !node.silent_on_fail) {
+            if (!ok && !node->silent_on_fail) {
               runtime_error =
                   Error::Make(ErrorCode::kRuntime,
                               "$cast failed: incompatible runtime type or enum value", stmt.loc);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::RandomizeIrStmt>) {
-          (void)EvalRandomizeExpr(design, state, node.expr, locals, now, rec_depth + 1);
+          if (node.expr != nullptr) {
+            (void)EvalRandomizeExpr(design, state, *node.expr, locals, now, rec_depth + 1);
+          }
         } else if constexpr (std::is_same_v<T, ir::CrvModeIrStmt>) {
           ExecCrvModeStmt(design, state, node, locals, now, rec_depth + 1);
         } else if constexpr (std::is_same_v<T, ir::CovDbIrStmt>) {
@@ -565,8 +567,10 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
           if (mut_state_for_calls_ != nullptr) {
             ExecAssertControlStmt(design, *mut_state_for_calls_, node, locals, now);
           }
-        } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrStmt>) {
-          ExecSyncHvlMethodStmt(design, state, node, locals, now, rec_depth);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrStmt>>) {
+          if (node != nullptr) {
+            ExecSyncHvlMethodStmt(design, state, *node, locals, now, rec_depth);
+          }
         } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrStmt>) {
           if (mut_state_for_calls_ != nullptr) {
             ExecArrayMethodStmt(design, *mut_state_for_calls_, node, locals, now, rec_depth + 1);

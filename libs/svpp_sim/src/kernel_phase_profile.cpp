@@ -470,4 +470,102 @@ std::string ProfileReport::FormatSummary() const {
   return ToText();
 }
 
+RuntimeHistoryStats Kernel::HistoryStats() const noexcept {
+  RuntimeHistoryStats st;
+  st.track_clocking_history = impl_->track_clocking_history;
+  st.tracked_clocking_signals = impl_->tracked_clocking_history.size();
+  for (const auto& entry : impl_->tracked_clocking_history) {
+    st.total_clocking_history_entries += entry.entries.size();
+    st.max_clocking_history_entries =
+        std::max(st.max_clocking_history_entries, entry.entries.size());
+  }
+  st.needs_preponed_signals = impl_->needs_preponed_signals;
+  st.needs_preponed_arrays = impl_->needs_preponed_arrays;
+  st.preponed_array_count = impl_->preponed_state.ArrayCount();
+  st.needs_sampled_history = impl_->needs_sampled_history_;
+  if (impl_->sva_initial_snapshot != nullptr) {
+    st.sva_initial_snapshot_allocated = true;
+    st.sva_initial_snapshot_signals = impl_->sva_initial_snapshot->signal_vals.size();
+    st.sva_initial_snapshot_arrays = impl_->sva_initial_snapshot->arrays.size();
+    st.sva_initial_snapshot_full_fallback = (impl_->sva_initial_snapshot->fallback_full != nullptr);
+  }
+  st.sva_tracked_history_clocks = impl_->clock_history_depth_.size();
+  for (const auto& [key, ring] : impl_->clock_sva_history) {
+    (void)key;
+    st.sva_history_total_snapshots += ring.size();
+    for (const auto& snap : ring) {
+      if (snap != nullptr) {
+        st.sva_history_max_signals = std::max(st.sva_history_max_signals, snap->signal_vals.size());
+        st.sva_history_max_arrays = std::max(st.sva_history_max_arrays, snap->arrays.size());
+        if (snap->fallback_full != nullptr) {
+          st.sva_history_any_full_fallback = true;
+        }
+      }
+    }
+  }
+  for (const auto& wlist : impl_->dynamic_waiters) {
+    st.dynamic_waiter_entries += wlist.size();
+  }
+  for (const auto& slist : impl_->static_edge_fanout_) {
+    st.static_edge_waiter_entries += slist.TotalSize();
+  }
+  return st;
+}
+
+KernelSnapshot Kernel::CaptureSnapshot() const {
+  return KernelSnapshot{
+      .time = now_,
+      .state = state_,
+      .hvl_heap = impl_->hvl_heap,
+      .string_signals = impl_->string_signals,
+      .local_string_pool = impl_->local_string_pool,
+      .next_local_str_id = impl_->next_local_str_id,
+      .net_drivers = impl_->net_drivers,
+      .solver_snapshot = solver_ != nullptr ? solver_->CaptureSnapshot() : nullptr,
+      .coverage_snapshot = coverage_ != nullptr ? coverage_->CaptureSnapshot() : nullptr,
+      .preponed_state = impl_->preponed_state,
+      .preponed_captured = impl_->preponed_captured,
+  };
+}
+
+void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
+  now_ = snap.time;
+  state_ = snap.state;
+  impl_->hvl_heap = snap.hvl_heap;
+  impl_->string_signals = snap.string_signals;
+  impl_->local_string_pool = snap.local_string_pool;
+  impl_->next_local_str_id = snap.next_local_str_id;
+  impl_->net_drivers = snap.net_drivers;
+  if (snap.preponed_captured && snap.preponed_state.SignalCount() == snap.state.SignalCount()) {
+    impl_->preponed_state = snap.preponed_state;
+    impl_->preponed_captured = true;
+  } else if (snap.preponed_captured) {
+    impl_->preponed_state = snap.state;
+    impl_->preponed_captured = true;
+  } else {
+    impl_->preponed_state = StateBuffer{};
+    impl_->preponed_captured = false;
+  }
+  impl_->pre_timestep_ran_at_now = false;
+  impl_->preponed_synced_once_ = false;
+  state_.EnableDirtyTracking(impl_->needs_preponed_signals || impl_->needs_preponed_arrays);
+  impl_->pending_sample_clock_ticks.clear();
+  impl_->clock_sva_history.clear();
+  for (auto& site : impl_->gated_past_sites) {
+    site.values.clear();
+  }
+  impl_->RebuildEventCovBySignal(design_);
+  impl_->RebuildGcHvlProcs(design_);
+  impl_->RebuildCondWaiterSubscriptions(design_);
+  impl_->ResetClockingRuntimeOnRestore();
+  impl_->RebuildSignalHookFlags(design_);
+  impl_->RecordClockingHistory(now_, state_);
+  if (solver_ != nullptr && snap.solver_snapshot != nullptr) {
+    solver_->RestoreSnapshot(snap.solver_snapshot);
+  }
+  if (coverage_ != nullptr && snap.coverage_snapshot != nullptr) {
+    coverage_->RestoreSnapshot(snap.coverage_snapshot);
+  }
+}
+
 }  // namespace svpp::sim

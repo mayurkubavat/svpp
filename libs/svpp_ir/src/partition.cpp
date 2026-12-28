@@ -200,23 +200,23 @@ bool IsParallelSafeLvalue(const SimDesign& design, const PureSubInfo& subs, cons
       [&](const auto& target) -> bool {
         using T = std::decay_t<decltype(target)>;
         if constexpr (std::is_same_v<T, SignalLval>) {
-          if (!IsNumericSignal(design, target.signal) || target.clocking_skew != 0u ||
-              target.clocking_block_id.has_value()) {
+          if (!IsNumericSignal(design, target.signal) || target.ClockingSkew() != 0u ||
+              target.ClockingBlockId().has_value()) {
             return false;
           }
           return !target.slice.has_value() ||
                  IsParallelSafeSlice(design, subs, *target.slice, allow_locals, cost);
-        } else if constexpr (std::is_same_v<T, ArrayLval>) {
-          if (!IsNumericArray(design, target.array)) {
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ArrayLval>>) {
+          if (target == nullptr || !IsNumericArray(design, target->array)) {
             return false;
           }
-          for (const IrExprPtr& idx : target.indices) {
+          for (const IrExprPtr& idx : target->indices) {
             if (idx != nullptr && !IsParallelSafeExpr(design, subs, *idx, allow_locals, cost)) {
               return false;
             }
           }
-          return !target.slice.has_value() ||
-                 IsParallelSafeSlice(design, subs, *target.slice, allow_locals, cost);
+          return !target->slice.has_value() ||
+                 IsParallelSafeSlice(design, subs, *target->slice, allow_locals, cost);
         } else if constexpr (std::is_same_v<T, LocalLval>) {
           if (!allow_locals) {
             return false;
@@ -274,8 +274,7 @@ bool IsParallelSafePureStmt(const SimDesign& design, const PureSubInfo& subs, co
           }
           return true;
         } else if constexpr (std::is_same_v<T, AssignIrStmt>) {
-          if (node.intra_delay != nullptr || node.intra_cycle_delay != nullptr ||
-              node.rhs == nullptr) {
+          if (node.HasIntraTiming() || node.rhs == nullptr) {
             return false;
           }
           if (ff_nba_mode) {
@@ -383,13 +382,16 @@ bool CollectLvalReadSignals(const IrLvalue& lval, std::unordered_set<uint32_t>& 
         using T = std::decay_t<decltype(target)>;
         if constexpr (std::is_same_v<T, SignalLval> || std::is_same_v<T, LocalLval>) {
           return !target.slice.has_value() || CollectSliceReadSignals(*target.slice, sigs, arrs);
-        } else if constexpr (std::is_same_v<T, ArrayLval>) {
-          for (const IrExprPtr& idx : target.indices) {
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ArrayLval>>) {
+          if (target == nullptr) {
+            return false;
+          }
+          for (const IrExprPtr& idx : target->indices) {
             if (idx != nullptr && !CollectExprReadSignals(*idx, sigs, arrs)) {
               return false;
             }
           }
-          return !target.slice.has_value() || CollectSliceReadSignals(*target.slice, sigs, arrs);
+          return !target->slice.has_value() || CollectSliceReadSignals(*target->slice, sigs, arrs);
         } else if constexpr (std::is_same_v<T, ConcatLval>) {
           for (const IrLvalue& part : target.parts) {
             if (!CollectLvalReadSignals(part, sigs, arrs)) {
@@ -504,15 +506,18 @@ bool CollectLvalTargets(const IrLvalue& lval, std::unordered_set<uint32_t>& writ
           write_sigs.insert(target.signal.raw);
           return !target.slice.has_value() ||
                  CollectSliceReadSignals(*target.slice, read_sigs, read_arrs);
-        } else if constexpr (std::is_same_v<T, ArrayLval>) {
-          write_arrs.insert(target.array.raw);
-          for (const IrExprPtr& idx : target.indices) {
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ArrayLval>>) {
+          if (target == nullptr) {
+            return false;
+          }
+          write_arrs.insert(target->array.raw);
+          for (const IrExprPtr& idx : target->indices) {
             if (idx != nullptr && !CollectExprReadSignals(*idx, read_sigs, read_arrs)) {
               return false;
             }
           }
-          return !target.slice.has_value() ||
-                 CollectSliceReadSignals(*target.slice, read_sigs, read_arrs);
+          return !target->slice.has_value() ||
+                 CollectSliceReadSignals(*target->slice, read_sigs, read_arrs);
         } else if constexpr (std::is_same_v<T, ConcatLval>) {
           for (const IrLvalue& part : target.parts) {
             if (!CollectLvalTargets(part, write_sigs, write_arrs, read_sigs, read_arrs)) {

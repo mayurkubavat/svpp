@@ -302,7 +302,7 @@ ClassId Kernel::Impl::InferReceiverClassId(const ir::SimDesign& design, const ir
     }
     return ClassId::Invalid();
   }
-  if (const auto* ne = std::get_if<ir::HvlNewIrExpr>(&recv.node); ne != nullptr) {
+  if (const auto* ne = ir::GetBoxedIf<ir::HvlNewIrExpr>(recv.node); ne != nullptr) {
     return ne->class_id;
   }
   if (const auto* fc = std::get_if<ir::FuncCallIrExpr>(&recv.node);
@@ -387,7 +387,7 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
       std::holds_alternative<ir::ScopeArrayIndexIrExpr>(recv.node)) {
     return ir::HvlKind::kVirtualInterface;
   }
-  if (const auto* cl = std::get_if<ir::CollectionLitIrExpr>(&recv.node); cl != nullptr) {
+  if (const auto* cl = ir::GetBoxedIf<ir::CollectionLitIrExpr>(recv.node); cl != nullptr) {
     return cl->kind;
   }
   if (const auto* sr = std::get_if<ir::SignalReadExpr>(&recv.node); sr != nullptr) {
@@ -419,7 +419,7 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
   if (const auto* sl = std::get_if<ir::SliceIrExpr>(&recv.node); sl != nullptr && sl->is_string) {
     return ir::HvlKind::kString;
   }
-  if (const auto* ne = std::get_if<ir::HvlNewIrExpr>(&recv.node); ne != nullptr) {
+  if (const auto* ne = ir::GetBoxedIf<ir::HvlNewIrExpr>(recv.node); ne != nullptr) {
     return ne->kind;
   }
   if (const auto* fc = std::get_if<ir::FuncCallIrExpr>(&recv.node);

@@ -1,9 +1,10 @@
 // =============================================================================
-// svpp_sim/src/ir_cache_stmt_codec.cpp — IrStmt Binary Codec
+// svpp_sim/src/ir_cache_stmt_codec.cpp — IrStmt, Sensitivity & Gate Binary Codec
 // =============================================================================
 
 /// @file ir_cache_stmt_codec.cpp
-/// @brief Deterministic binary encoder/decoder for `IrStmt` trees in the SimDesign cache.
+/// @brief Deterministic binary encoder/decoder for core `IrStmt` (tags 1..21),
+///        `Sensitivity`, and `GateEvalSpec` in the SimDesign cache.
 
 #include <memory>
 #include <type_traits>
@@ -14,10 +15,36 @@
 
 namespace svpp::sim::ir_cache_detail {
 
+Status WriteSensitivity(BinWriter& w, const ir::Sensitivity& s) {
+  w.U32(s.signal.raw);
+  w.U8(static_cast<uint8_t>(s.edge));
+  return WriteExpr(w, s.iff_expr.get());
+}
+
+Result<ir::Sensitivity> ReadSensitivity(BinReader& r) {
+  ir::Sensitivity s;
+  s.signal = SignalId(r.U32());
+  s.edge = ReadEnum<ir::IrEdge, ir::IrEdge::kEdge>(r);
+  SVPP_ASSIGN_OR_RETURN(auto iff, ReadExpr(r));
+  if (iff != nullptr) {
+    s.iff_expr = std::shared_ptr<ir::IrExpr>(std::move(iff));
+  }
+  if (!r.ok) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "truncated Sensitivity in IR cache"));
+  }
+  return s;
+}
+
 Status WriteStmt(BinWriter& w, const ir::IrStmt* stmt) {
+  static_assert(std::variant_size_v<ir::IrStmtVariant> == 40u,
+                "Update IR cache stmt codec when IrStmtVariant changes");
   w.Bool(stmt != nullptr);
   if (stmt == nullptr) {
     return OkStatus();
+  }
+  WriteDepthGuard dg(w);
+  if (!dg.entered) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache stmt recursion limit exceeded"));
   }
   w.Loc(stmt->loc);
   return std::visit(
@@ -41,7 +68,13 @@ Status WriteStmt(BinWriter& w, const ir::IrStmt* stmt) {
           w.Bool(n.non_blocking);
           SVPP_RETURN_IF_ERROR(WriteLvalue(w, n.lhs));
           SVPP_RETURN_IF_ERROR(WriteExpr(w, n.rhs.get()));
-          SVPP_RETURN_IF_ERROR(WriteExpr(w, n.intra_delay.get()));
+          w.Bool(n.intra != nullptr);
+          if (n.intra != nullptr) {
+            SVPP_RETURN_IF_ERROR(WriteExpr(w, n.intra->delay.get()));
+            SVPP_RETURN_IF_ERROR(WriteExpr(w, n.intra->cycle_delay.get()));
+            w.U32(n.intra->cycle_clk.raw);
+            w.U8(static_cast<uint8_t>(n.intra->cycle_edge));
+          }
         } else if constexpr (std::is_same_v<T, ir::ForceReleaseIrStmt>) {
           w.U8(4u);
           w.U8(static_cast<uint8_t>(n.kind));
@@ -107,10 +140,16 @@ Status WriteStmt(BinWriter& w, const ir::IrStmt* stmt) {
           w.U8(12u);
           w.U32(static_cast<uint32_t>(n.events.size()));
           for (const auto& ev : n.events) {
-            w.U32(ev.signal.raw);
-            w.U8(static_cast<uint8_t>(ev.edge));
-            SVPP_RETURN_IF_ERROR(WriteExpr(w, ev.iff_expr.get()));
+            SVPP_RETURN_IF_ERROR(WriteSensitivity(w, ev));
           }
+          w.U32(static_cast<uint32_t>(n.dynamic_events.size()));
+          for (const auto& de : n.dynamic_events) {
+            SVPP_RETURN_IF_ERROR(WriteExpr(w, de.target_expr.get()));
+            w.U8(static_cast<uint8_t>(de.edge));
+            w.Str(de.clocking_name);
+            SVPP_RETURN_IF_ERROR(WriteExpr(w, de.iff_expr.get()));
+          }
+          WriteOptU32(w, n.sequence_monitor);
           SVPP_RETURN_IF_ERROR(WriteStmt(w, n.body.get()));
         } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
           w.U8(13u);
@@ -146,16 +185,20 @@ Status WriteStmt(BinWriter& w, const ir::IrStmt* stmt) {
           w.Bool(n.is_stop);
           w.Bool(n.is_exit);
           SVPP_RETURN_IF_ERROR(WriteExpr(w, n.diag_level.get()));
-        } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::AssertIrStmt>>) {
+          if (n == nullptr) {
+            return std::unexpected(
+                Error::Make(ErrorCode::kUnsupportedConstruct, "null AssertIrStmt in IR cache"));
+          }
           w.U8(19u);
-          w.U8(static_cast<uint8_t>(n.kind));
-          w.U8(static_cast<uint8_t>(n.defer_kind));
-          w.U32(n.scope.raw);
-          w.Str(n.label);
-          w.Str(n.cond_text);
-          SVPP_RETURN_IF_ERROR(WriteExpr(w, n.cond.get()));
-          SVPP_RETURN_IF_ERROR(WriteStmt(w, n.pass_stmt.get()));
-          SVPP_RETURN_IF_ERROR(WriteStmt(w, n.fail_stmt.get()));
+          w.U8(static_cast<uint8_t>(n->kind));
+          w.U8(static_cast<uint8_t>(n->defer_kind));
+          w.U32(n->scope.raw);
+          w.Str(n->label);
+          w.Str(n->cond_text);
+          SVPP_RETURN_IF_ERROR(WriteExpr(w, n->cond.get()));
+          SVPP_RETURN_IF_ERROR(WriteStmt(w, n->pass_stmt.get()));
+          SVPP_RETURN_IF_ERROR(WriteStmt(w, n->fail_stmt.get()));
         } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
           w.U8(20u);
           w.U8(static_cast<uint8_t>(n.join_kind));
@@ -168,8 +211,7 @@ Status WriteStmt(BinWriter& w, const ir::IrStmt* stmt) {
           SVPP_RETURN_IF_ERROR(WriteExpr(w, n.cond.get()));
           SVPP_RETURN_IF_ERROR(WriteStmt(w, n.body.get()));
         } else {
-          return std::unexpected(
-              Error::Make(ErrorCode::kUnsupportedConstruct, "unsupported IrStmt kind in IR cache"));
+          return WriteHvlStmt(w, *stmt);
         }
         return OkStatus();
       },
@@ -179,6 +221,10 @@ Status WriteStmt(BinWriter& w, const ir::IrStmt* stmt) {
 Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
   if (!r.Bool()) {
     return ir::IrStmtPtr{};
+  }
+  ReadDepthGuard dg(r);
+  if (!dg.entered) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache stmt recursion limit exceeded"));
   }
   auto st = std::make_unique<ir::IrStmt>();
   st->loc = r.Loc();
@@ -193,16 +239,17 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
     case 2u: {
       ir::BlockIrStmt b;
       b.label = r.Str();
-      const uint32_t ns = r.U32();
-      if (ns > kMaxCacheElements) {
-        return std::unexpected(Error::Make(ErrorCode::kIo, "invalid BlockIrStmt count"));
-      }
-      for (uint32_t i = 0; i < ns; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t ns,
+                            ReadCount(r, kMaxCacheElements, "invalid BlockIrStmt count"));
+      b.stmts.reserve(ns);
+      for (uint32_t i = 0; i < ns && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto s, ReadStmt(r));
         b.stmts.push_back(std::move(s));
       }
-      const uint32_t na = r.U32();
-      for (uint32_t i = 0; i < na; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t na,
+                            ReadCount(r, kMaxCacheElements, "invalid BlockIrStmt auto slots"));
+      b.auto_local_slots.reserve(na);
+      for (uint32_t i = 0; i < na && r.ok; ++i) {
         b.auto_local_slots.push_back(r.U32());
       }
       st->node = std::move(b);
@@ -213,18 +260,26 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
       a.non_blocking = r.Bool();
       SVPP_ASSIGN_OR_RETURN(a.lhs, ReadLvalue(r));
       SVPP_ASSIGN_OR_RETURN(a.rhs, ReadExpr(r));
-      SVPP_ASSIGN_OR_RETURN(a.intra_delay, ReadExpr(r));
+      if (r.Bool()) {
+        auto& intra = a.EnsureIntra();
+        SVPP_ASSIGN_OR_RETURN(intra.delay, ReadExpr(r));
+        SVPP_ASSIGN_OR_RETURN(intra.cycle_delay, ReadExpr(r));
+        intra.cycle_clk = SignalId(r.U32());
+        intra.cycle_edge = ReadEnum<ir::IrEdge, ir::IrEdge::kEdge>(r);
+      }
       st->node = std::move(a);
       break;
     }
     case 4u: {
       ir::ForceReleaseIrStmt f;
-      f.kind = static_cast<ir::ForceReleaseIrStmt::Kind>(r.U8());
+      f.kind = ReadEnum<ir::ForceReleaseIrStmt::Kind, ir::ForceReleaseIrStmt::Kind::kDeassign>(r);
       f.signal = SignalId(r.U32());
       SVPP_ASSIGN_OR_RETURN(f.slice, ReadSliceTarget(r));
       SVPP_ASSIGN_OR_RETURN(f.rhs, ReadExpr(r));
-      const uint32_t nr = r.U32();
-      for (uint32_t i = 0; i < nr; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t nr,
+                            ReadCount(r, kMaxCacheElements, "invalid ForceRelease rhs_reads"));
+      f.rhs_reads.reserve(nr);
+      for (uint32_t i = 0; i < nr && r.ok; ++i) {
         f.rhs_reads.emplace_back(r.U32());
       }
       st->node = std::move(f);
@@ -232,7 +287,7 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
     }
     case 5u: {
       ir::IfIrStmt ifs;
-      ifs.qualifier = static_cast<ir::IrBranchQualifier>(r.U8());
+      ifs.qualifier = ReadEnum<ir::IrBranchQualifier, ir::IrBranchQualifier::kPriority>(r);
       SVPP_ASSIGN_OR_RETURN(ifs.cond, ReadExpr(r));
       ifs.cond_text = r.Str();
       SVPP_ASSIGN_OR_RETURN(ifs.then_branch, ReadStmt(r));
@@ -242,16 +297,20 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
     }
     case 6u: {
       ir::CaseIrStmt cs;
-      cs.kind = static_cast<ir::IrCaseKind>(r.U8());
-      cs.qualifier = static_cast<ir::IrBranchQualifier>(r.U8());
+      cs.kind = ReadEnum<ir::IrCaseKind, ir::IrCaseKind::kCaseInside>(r);
+      cs.qualifier = ReadEnum<ir::IrBranchQualifier, ir::IrBranchQualifier::kPriority>(r);
       SVPP_ASSIGN_OR_RETURN(cs.selector, ReadExpr(r));
       cs.selector_text = r.Str();
-      const uint32_t ni = r.U32();
-      for (uint32_t i = 0; i < ni; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t ni,
+                            ReadCount(r, kMaxCacheElements, "invalid CaseIrStmt items"));
+      cs.items.reserve(ni);
+      for (uint32_t i = 0; i < ni && r.ok; ++i) {
         ir::CaseIrItem item;
         item.is_default = r.Bool();
-        const uint32_t np = r.U32();
-        for (uint32_t j = 0; j < np; ++j) {
+        SVPP_ASSIGN_OR_RETURN(const uint32_t np,
+                              ReadCount(r, kMaxCacheElements, "invalid CaseIrItem patterns"));
+        item.patterns.reserve(np);
+        for (uint32_t j = 0; j < np && r.ok; ++j) {
           SVPP_ASSIGN_OR_RETURN(auto pat, ReadExpr(r));
           item.patterns.push_back(std::move(pat));
         }
@@ -263,14 +322,18 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
     }
     case 7u: {
       ir::ForIrStmt fs;
-      const uint32_t ni = r.U32();
-      for (uint32_t i = 0; i < ni; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t ni,
+                            ReadCount(r, kMaxCacheElements, "invalid ForIrStmt init count"));
+      fs.init.reserve(ni);
+      for (uint32_t i = 0; i < ni && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto s, ReadStmt(r));
         fs.init.push_back(std::move(s));
       }
       SVPP_ASSIGN_OR_RETURN(fs.cond, ReadExpr(r));
-      const uint32_t ns = r.U32();
-      for (uint32_t i = 0; i < ns; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t ns,
+                            ReadCount(r, kMaxCacheElements, "invalid ForIrStmt step count"));
+      fs.step.reserve(ns);
+      for (uint32_t i = 0; i < ns && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto s, ReadStmt(r));
         fs.step.push_back(std::move(s));
       }
@@ -309,17 +372,28 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
     }
     case 12u: {
       ir::EventWaitIrStmt ew;
-      const uint32_t ne = r.U32();
-      for (uint32_t i = 0; i < ne; ++i) {
-        ir::Sensitivity s;
-        s.signal = SignalId(r.U32());
-        s.edge = static_cast<ir::IrEdge>(r.U8());
-        SVPP_ASSIGN_OR_RETURN(auto iff, ReadExpr(r));
-        if (iff != nullptr) {
-          s.iff_expr = std::shared_ptr<ir::IrExpr>(std::move(iff));
-        }
+      SVPP_ASSIGN_OR_RETURN(const uint32_t ne,
+                            ReadCount(r, kMaxCacheElements, "invalid EventWait events count"));
+      ew.events.reserve(ne);
+      for (uint32_t i = 0; i < ne && r.ok; ++i) {
+        SVPP_ASSIGN_OR_RETURN(auto s, ReadSensitivity(r));
         ew.events.push_back(std::move(s));
       }
+      SVPP_ASSIGN_OR_RETURN(const uint32_t nde,
+                            ReadCount(r, kMaxCacheElements, "invalid EventWait dynamic events"));
+      ew.dynamic_events.reserve(nde);
+      for (uint32_t i = 0; i < nde && r.ok; ++i) {
+        ir::DynamicSensitivity de;
+        SVPP_ASSIGN_OR_RETURN(de.target_expr, ReadExpr(r));
+        de.edge = ReadEnum<ir::IrEdge, ir::IrEdge::kEdge>(r);
+        de.clocking_name = r.Str();
+        SVPP_ASSIGN_OR_RETURN(auto iff, ReadExpr(r));
+        if (iff != nullptr) {
+          de.iff_expr = std::shared_ptr<ir::IrExpr>(std::move(iff));
+        }
+        ew.dynamic_events.push_back(std::move(de));
+      }
+      ew.sequence_monitor = ReadOptU32(r);
       SVPP_ASSIGN_OR_RETURN(ew.body, ReadStmt(r));
       st->node = std::move(ew);
       break;
@@ -328,14 +402,17 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
       ir::TaskCallIrStmt tc;
       tc.subprogram_id = r.U32();
       tc.preserve_this = r.Bool();
-      const uint32_t na = r.U32();
-      for (uint32_t i = 0; i < na; ++i) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t na,
+                            ReadCount(r, kMaxCacheElements, "invalid TaskCallIrStmt args"));
+      tc.args.reserve(na);
+      for (uint32_t i = 0; i < na && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto a, ReadExpr(r));
         tc.args.push_back(std::move(a));
       }
-      const uint32_t nl = r.U32();
+      SVPP_ASSIGN_OR_RETURN(const uint32_t nl,
+                            ReadCount(r, kMaxCacheElements, "invalid TaskCallIrStmt lvals"));
       tc.arg_lvals.resize(nl);
-      for (uint32_t i = 0; i < nl; ++i) {
+      for (uint32_t i = 0; i < nl && r.ok; ++i) {
         if (r.Bool()) {
           SVPP_ASSIGN_OR_RETURN(tc.arg_lvals[i], ReadLvalue(r));
         }
@@ -357,9 +434,11 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
       break;
     case 17u: {
       ir::DisplayIrStmt d;
-      d.kind = static_cast<ir::DisplayKind>(r.U8());
-      const uint32_t na = r.U32();
-      for (uint32_t i = 0; i < na; ++i) {
+      d.kind = ReadEnum<ir::DisplayKind, ir::DisplayKind::kFatal>(r);
+      SVPP_ASSIGN_OR_RETURN(const uint32_t na,
+                            ReadCount(r, kMaxCacheElements, "invalid DisplayIrStmt args"));
+      d.args.reserve(na);
+      for (uint32_t i = 0; i < na && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto a, ReadExpr(r));
         d.args.push_back(std::move(a));
       }
@@ -376,22 +455,24 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
     }
     case 19u: {
       ir::AssertIrStmt as;
-      as.kind = static_cast<ir::AssertKind>(r.U8());
-      as.defer_kind = static_cast<ir::AssertDeferKind>(r.U8());
+      as.kind = ReadEnum<ir::AssertKind, ir::AssertKind::kExpect>(r);
+      as.defer_kind = ReadEnum<ir::AssertDeferKind, ir::AssertDeferKind::kFinal>(r);
       as.scope = ScopeId(r.U32());
       as.label = r.Str();
       as.cond_text = r.Str();
       SVPP_ASSIGN_OR_RETURN(as.cond, ReadExpr(r));
       SVPP_ASSIGN_OR_RETURN(as.pass_stmt, ReadStmt(r));
       SVPP_ASSIGN_OR_RETURN(as.fail_stmt, ReadStmt(r));
-      st->node = std::move(as);
+      st->node = std::make_unique<ir::AssertIrStmt>(std::move(as));
       break;
     }
     case 20u: {
       ir::ForkIrStmt fk;
-      fk.join_kind = static_cast<ir::IrForkJoinKind>(r.U8());
-      const uint32_t nb = r.U32();
-      for (uint32_t i = 0; i < nb; ++i) {
+      fk.join_kind = ReadEnum<ir::IrForkJoinKind, ir::IrForkJoinKind::kJoinNone>(r);
+      SVPP_ASSIGN_OR_RETURN(const uint32_t nb,
+                            ReadCount(r, kMaxCacheElements, "invalid ForkIrStmt branches"));
+      fk.branches.reserve(nb);
+      for (uint32_t i = 0; i < nb && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto b, ReadStmt(r));
         fk.branches.push_back(std::move(b));
       }
@@ -406,7 +487,10 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
       break;
     }
     default:
-      return std::unexpected(Error::Make(ErrorCode::kIo, "unknown IrStmt tag in IR cache"));
+      return ReadHvlStmt(r, std::move(st), tag);
+  }
+  if (!r.ok) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "truncated IrStmt payload in IR cache"));
   }
   return st;
 }
@@ -444,17 +528,14 @@ Result<std::optional<ir::GateEvalSpec>> ReadGateSpec(BinReader& r) {
     return std::optional<ir::GateEvalSpec>{std::nullopt};
   }
   ir::GateEvalSpec gs;
-  gs.kind = static_cast<ir::SimGateKind>(r.U8());
+  gs.kind = ReadEnum<ir::SimGateKind, ir::SimGateKind::kNotif1>(r);
   gs.width = r.U32();
   SVPP_ASSIGN_OR_RETURN(gs.data_expr, ReadExpr(r));
   SVPP_ASSIGN_OR_RETURN(gs.ctrl_expr, ReadExpr(r));
-  const uint32_t nex_in = r.U32();
-  if (!r.ok || nex_in > kMaxCacheElements) {
-    r.ok = false;
-    return std::unexpected(Error::Make(ErrorCode::kIo, "invalid GateEvalSpec input count"));
-  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nex_in,
+                        ReadCount(r, kMaxCacheElements, "invalid GateEvalSpec input count"));
   gs.extra_inputs.reserve(nex_in);
-  for (uint32_t j = 0; j < nex_in; ++j) {
+  for (uint32_t j = 0; j < nex_in && r.ok; ++j) {
     SVPP_ASSIGN_OR_RETURN(auto ex, ReadExpr(r));
     gs.extra_inputs.push_back(std::move(ex));
   }
@@ -468,6 +549,9 @@ Result<std::optional<ir::GateEvalSpec>> ReadGateSpec(BinReader& r) {
   }
   if (r.Bool()) {
     SVPP_ASSIGN_OR_RETURN(gs.direct_target, ReadLvalue(r));
+  }
+  if (!r.ok) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "truncated GateEvalSpec in IR cache"));
   }
   return std::optional<ir::GateEvalSpec>{std::move(gs)};
 }

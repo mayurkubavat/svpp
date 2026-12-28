@@ -32,6 +32,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <limits>
 #include <map>
 #include <optional>
@@ -312,8 +313,15 @@ template <typename Fn>
 class Lowerer {
  public:
   Lowerer(const lang::SourceManager& sources, const lang::ElaboratedDesign& elab,
-          DiagnosticBag* diags = nullptr, bool vcs_compat_ops = false)
-      : sources_(sources), elab_(elab), diags_(diags), vcs_compat_ops_(vcs_compat_ops) {}
+          DiagnosticBag* diags = nullptr, bool vcs_compat_ops = false,
+          bool preserve_port_signals = false,
+          std::unordered_set<std::string> protected_modules = {})
+      : sources_(sources),
+        elab_(elab),
+        diags_(diags),
+        vcs_compat_ops_(vcs_compat_ops),
+        preserve_port_signals_(preserve_port_signals),
+        protected_modules_(std::move(protected_modules)) {}
 
   /// Executes the full 6-pass lowering pipeline and returns the immutable simulation IR.
   Result<ir::SimDesign> Run(std::span<const lang::ModuleItem> unit_items = {},
@@ -665,6 +673,14 @@ class Lowerer {
   void FilterBinRangesWithExpr(const lang::Expr& with_expr, uint32_t cp_w, bool cp_signed,
                                std::optional<size_t> sidx, std::vector<ir::BinRangeIR>& ranges);
   Status LowerAllCovergroupBodies();
+  void PreScanPortCollapse();
+  void PopulateChildWriterCounts(size_t ctx_idx);
+  [[nodiscard]] bool HasPortDelayToken(SourceLoc name_loc) const noexcept;
+  [[nodiscard]] bool TryCollapsePort(
+      size_t ctx_idx, size_t parent_ctx_idx, const lang::ElaboratedSignal& eff_port,
+      const std::unordered_map<std::string, PortConnEntry>& port_conn_map,
+      const lang::PortDecl* port_decl, const lang::ElaboratedSignal* body_sig,
+      bool esig_is_borrowed);
   struct PortSyntax;
   Result<size_t> AllocateScopeTree(const lang::ElaboratedInstance& inst, ScopeId parent_scope,
                                    std::optional<size_t> parent_ctx_idx,
@@ -672,7 +688,20 @@ class Lowerer {
   Status CheckProceduralTarget(const ir::IrLvalue& target, SourceLoc loc) const;
   Status CheckProceduralArrayTarget(ArrayId array, SourceLoc loc) const;
   void AllocateImplicitNets(size_t index, const lang::ElaboratedInstance& inst, lang::NetKind kind);
-  void AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal& esig, bool is_port);
+  void AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal& esig, bool is_port,
+                             bool esig_is_borrowed = true);
+  [[nodiscard]] const lang::ResolvedType* InternScopeType(const lang::ResolvedType& rt,
+                                                          bool is_borrowed) {
+    const bool needs_norm = !rt.is_packed && !rt.is_union && !rt.struct_fields.empty();
+    if (is_borrowed && !needs_norm) {
+      return &rt;
+    }
+    lang::ResolvedType& pooled = owned_types_.emplace_back(rt);
+    if (needs_norm) {
+      NormalizeUnpackedStructLayout(pooled);
+    }
+    return &pooled;
+  }
   NetId EnsureBackingNet(SignalId sig_id);
   ir::NetDriverTarget AllocNetDriver(SignalId phys_sig, uint32_t slice_lsb, uint32_t width,
                                      SourceLoc loc);
@@ -1232,9 +1261,13 @@ class Lowerer {
   const lang::ElaboratedDesign& elab_;
   DiagnosticBag* diags_ = nullptr;
   bool vcs_compat_ops_ = false;
+  bool preserve_port_signals_ = false;
+  std::unordered_set<std::string> protected_modules_;
+  PortCollapseAnalysis port_collapse_;
   mutable const lang::GenerateContext* active_gen_ctx_ = nullptr;
   mutable std::optional<size_t> active_gen_scope_;
   ir::SimDesign design_;
+  std::deque<lang::ResolvedType> owned_types_;
   std::vector<ScopeContext> scopes_;
   std::unordered_map<const lang::ElaboratedInstance*, size_t> scope_by_elab_;
   std::vector<size_t> root_scope_indices_;

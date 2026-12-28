@@ -704,7 +704,7 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
             iface_name = cls_vif(cdef->id, bm->member);
           else if (const auto ts = ResolveHierarchicalScopeTarget(*bm->base, sidx, fb);
                    ts && *ts < scopes_.size())
-            iface_name = vif_of(FindPtr(scopes_[*ts].signal_types, bm->member));
+            iface_name = vif_of(scopes_[*ts].FindDirectSignalType(bm->member));
         }
         if (!iface_name.empty()) {
           std::string base_iface = iface_name;

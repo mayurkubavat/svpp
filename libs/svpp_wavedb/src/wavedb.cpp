@@ -252,6 +252,14 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
     });
     by_path_.emplace(s.full_path, s.id);
   }
+  for (const ir::SimSignalAlias& alias : design.signal_aliases) {
+    if (alias.ip_protected || !alias.target.IsValid() ||
+        alias.target.Index() >= design.signals.size() ||
+        !design.IsSignalWaveformAllowed(alias.target)) {
+      continue;
+    }
+    by_path_.try_emplace(alias.full_path, alias.target);
+  }
 
   // Register multidimensional unpacked array elements for waveform capture (bounded to 4096).
   array_elem_signals_.resize(design.arrays.size());

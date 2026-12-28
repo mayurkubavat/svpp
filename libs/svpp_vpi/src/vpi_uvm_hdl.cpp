@@ -132,9 +132,9 @@ std::optional<ResolvedVpiTarget> ResolveVpiPath(VpiSession::Impl& ctx, std::stri
   if (vpiHandle direct = vpi_handle_by_name(norm.c_str(), nullptr); direct != nullptr) {
     const HandleObj* obj = ctx.ResolveHandle(direct);
     if (obj != nullptr &&
-        (obj->kind == HandleKind::kSignal || obj->kind == HandleKind::kArrayWord ||
-         obj->kind == HandleKind::kBitSelect || obj->kind == HandleKind::kStructMember ||
-         obj->kind == HandleKind::kParameter)) {
+        (obj->kind == HandleKind::kSignal || obj->kind == HandleKind::kSignalAlias ||
+         obj->kind == HandleKind::kArrayWord || obj->kind == HandleKind::kBitSelect ||
+         obj->kind == HandleKind::kStructMember || obj->kind == HandleKind::kParameter)) {
       return ResolvedVpiTarget{
           .handle = direct,
           .is_part_select = false,
@@ -179,14 +179,24 @@ std::optional<ResolvedVpiTarget> ResolveVpiPath(VpiSession::Impl& ctx, std::stri
 
   if (ps.has_part_select) {
     const HandleObj* obj = ctx.ResolveHandle(cur);
-    if (obj == nullptr || obj->kind != HandleKind::kSignal ||
-        obj->index >= ctx.design.signals.size()) {
+    std::optional<uint32_t> sig_idx;
+    if (obj != nullptr && obj->kind == HandleKind::kSignal &&
+        obj->index < ctx.design.signals.size()) {
+      sig_idx = obj->index;
+    } else if (obj != nullptr && obj->kind == HandleKind::kSignalAlias &&
+               obj->index < ctx.design.signal_aliases.size()) {
+      const SignalId tid = ctx.design.signal_aliases[obj->index].target;
+      if (tid.IsValid() && tid.Index() < ctx.design.signals.size()) {
+        sig_idx = static_cast<uint32_t>(tid.Index());
+      }
+    }
+    if (!sig_idx.has_value()) {
       if (cur_transient) {
         (void)vpi_release_handle(cur);
       }
       return std::nullopt;
     }
-    const ir::SimSignal& sig = ctx.design.signals[obj->index];
+    const ir::SimSignal& sig = ctx.design.signals[*sig_idx];
     const auto lo_off = NormalizeSignalBitIndex(sig, ps.right);
     const auto hi_off = NormalizeSignalBitIndex(sig, ps.left);
     if (!lo_off.has_value() || !hi_off.has_value()) {
@@ -208,9 +218,9 @@ std::optional<ResolvedVpiTarget> ResolveVpiPath(VpiSession::Impl& ctx, std::stri
 
   const HandleObj* obj = ctx.ResolveHandle(cur);
   if (obj == nullptr ||
-      (obj->kind != HandleKind::kSignal && obj->kind != HandleKind::kArrayWord &&
-       obj->kind != HandleKind::kBitSelect && obj->kind != HandleKind::kStructMember &&
-       obj->kind != HandleKind::kParameter)) {
+      (obj->kind != HandleKind::kSignal && obj->kind != HandleKind::kSignalAlias &&
+       obj->kind != HandleKind::kArrayWord && obj->kind != HandleKind::kBitSelect &&
+       obj->kind != HandleKind::kStructMember && obj->kind != HandleKind::kParameter)) {
     if (cur_transient) {
       (void)vpi_release_handle(cur);
     }
@@ -370,9 +380,22 @@ bool VpiSession::Impl::Force(std::string_view path, const Logic4& value) {
   bool ok = false;
   if (tgt->is_part_select) {
     const HandleObj* obj = ResolveHandle(tgt->handle);
-    if (obj != nullptr && obj->kind == HandleKind::kSignal && IsHandleVpiAllowed(*this, *obj) &&
-        obj->index < design.signals.size()) {
-      const SignalId sid(obj->index);
+    SignalId sid = SignalId::Invalid();
+    if (obj != nullptr && IsHandleVpiAllowed(*this, *obj)) {
+      if (obj->kind == HandleKind::kSignal && obj->index < design.signals.size()) {
+        sid = SignalId(obj->index);
+      } else if (obj->kind == HandleKind::kSignalAlias &&
+                 obj->index < design.signal_aliases.size()) {
+        if (design.signal_aliases[obj->index].is_input_port) {
+          RecordError(vpiError, "VPI_COLLAPSED_PORT",
+                      "cannot force/release slice of collapsed input port alias; recompile with "
+                      "preserve_port_signals enabled");
+        } else {
+          sid = design.signal_aliases[obj->index].target;
+        }
+      }
+    }
+    if (sid.IsValid() && sid.Index() < design.signals.size()) {
       inertial_gen[sid.raw] += 1u;
       ok = kernel.ExternalForceSlice(sid, tgt->part_lsb_offset, tgt->part_width, value).has_value();
     }
@@ -391,9 +414,22 @@ bool VpiSession::Impl::Release(std::string_view path) {
   bool ok = false;
   if (tgt->is_part_select) {
     const HandleObj* obj = ResolveHandle(tgt->handle);
-    if (obj != nullptr && obj->kind == HandleKind::kSignal && IsHandleVpiAllowed(*this, *obj) &&
-        obj->index < design.signals.size()) {
-      const SignalId sid(obj->index);
+    SignalId sid = SignalId::Invalid();
+    if (obj != nullptr && IsHandleVpiAllowed(*this, *obj)) {
+      if (obj->kind == HandleKind::kSignal && obj->index < design.signals.size()) {
+        sid = SignalId(obj->index);
+      } else if (obj->kind == HandleKind::kSignalAlias &&
+                 obj->index < design.signal_aliases.size()) {
+        if (design.signal_aliases[obj->index].is_input_port) {
+          RecordError(vpiError, "VPI_COLLAPSED_PORT",
+                      "cannot force/release slice of collapsed input port alias; recompile with "
+                      "preserve_port_signals enabled");
+        } else {
+          sid = design.signal_aliases[obj->index].target;
+        }
+      }
+    }
+    if (sid.IsValid() && sid.Index() < design.signals.size()) {
       inertial_gen[sid.raw] += 1u;
       ok = kernel.ExternalReleaseSlice(sid, tgt->part_lsb_offset, tgt->part_width).has_value();
     }

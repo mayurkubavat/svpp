@@ -85,13 +85,13 @@ svpp::Status BootstrapCliSimSession(svpp::ir::SimDesign& design, const ParsedInp
   for (const CliSdfSpec& sdf : in.sdf_specs) {
     svpp::ScopeId target_scope = svpp::ScopeId::Invalid();
     if (!sdf.scope_path.empty()) {
-      const auto it = design.scope_by_path.find(sdf.scope_path);
-      if (it == design.scope_by_path.end()) {
+      const auto sc = design.FindScope(sdf.scope_path);
+      if (!sc.has_value()) {
         return std::unexpected(
             svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
                               fmt::format("unknown SDF target scope '{}'", sdf.scope_path)));
       }
-      target_scope = it->second;
+      target_scope = *sc;
     }
     SVPP_RETURN_IF_ERROR(out.kernel->AnnotateSdfFile(sdf.path, target_scope, sdf.corner));
   }

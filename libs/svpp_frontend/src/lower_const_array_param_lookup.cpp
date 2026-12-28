@@ -275,7 +275,8 @@ ir::IrExprPtr Lowerer::LowerClassConstArrayToCollection(const ClassConstArrayPar
           .loc = loc}));
     }
   }
-  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(clit), .loc = loc});
+  return std::make_unique<ir::IrExpr>(
+      ir::IrExpr{.node = std::make_unique<ir::CollectionLitIrExpr>(std::move(clit)), .loc = loc});
 }
 
 Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayFromConstParam(ArrayId aid,
@@ -315,14 +316,15 @@ Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayFromConstParam(ArrayId aid,
     } else {
       continue;
     }
-    blk.stmts.push_back(std::make_unique<ir::IrStmt>(
-        ir::IrStmt{.node = ir::AssignIrStmt{.non_blocking = non_blocking,
-                                            .lhs = ir::IrLvalue{.target = std::move(alv),
-                                                                .width = arr.elem_width,
-                                                                .is_signed = arr.elem_signed,
-                                                                .four_state = arr.elem_four_state},
-                                            .rhs = std::move(val)},
-                   .loc = loc}));
+    blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+        .node = ir::AssignIrStmt{.non_blocking = non_blocking,
+                                 .lhs = ir::IrLvalue{.target = std::make_unique<ir::ArrayLval>(
+                                                         std::move(alv)),
+                                                     .width = arr.elem_width,
+                                                     .is_signed = arr.elem_signed,
+                                                     .four_state = arr.elem_four_state},
+                                 .rhs = std::move(val)},
+        .loc = loc}));
   }
   return blk;
 }

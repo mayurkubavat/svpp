@@ -268,8 +268,8 @@ Result<std::string> SimController::SetScope(std::string_view path) {
   }
   const std::string candidate = NormalizeHierSeparators(trimmed);
   auto has_allowed_scope = [&](const std::string& sp) -> bool {
-    const auto it = design_.scope_by_path.find(sp);
-    return it != design_.scope_by_path.end() && design_.IsScopeDebugAllowed(it->second);
+    const auto sc = design_.FindScope(sp);
+    return sc.has_value() && design_.IsScopeDebugAllowed(*sc);
   };
   if (!anchored && !current_scope_.empty()) {
     const std::string rel = fmt::format("{}.{}", current_scope_, candidate);
@@ -309,12 +309,12 @@ std::string SimController::ResolvePath(std::string_view path) const {
         sid.has_value() && design_.IsSignalDebugAllowed(*sid)) {
       return rel;
     }
-    if (const auto ait = design_.array_by_path.find(rel);
-        ait != design_.array_by_path.end() && IsArrayDebugAllowed(design_, ait->second)) {
+    if (const auto aid = design_.FindArray(rel);
+        aid.has_value() && IsArrayDebugAllowed(design_, *aid)) {
       return rel;
     }
-    if (const auto sit = design_.scope_by_path.find(rel);
-        sit != design_.scope_by_path.end() && design_.IsScopeDebugAllowed(sit->second)) {
+    if (const auto sc = design_.FindScope(rel);
+        sc.has_value() && design_.IsScopeDebugAllowed(*sc)) {
       return rel;
     }
   }
@@ -550,6 +550,15 @@ Status SimController::ApplyForce(std::string_view path, std::string_view value_s
         Error::Make(ErrorCode::kInvalidOption, "force/deposit denied in read-only control mode"));
   }
   const std::string resolved = ResolvePath(path);
+  if (const auto aidx = design_.FindSignalAlias(resolved);
+      aidx.has_value() && *aidx < design_.signal_aliases.size() &&
+      design_.signal_aliases[*aidx].is_input_port) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption,
+                    fmt::format("cannot force/deposit collapsed input port '{}'; recompile with "
+                                "preserve_port_signals = true",
+                                resolved)));
+  }
   const auto sid = design_.FindSignal(resolved);
   if (!sid.has_value() || !design_.IsSignalDebugAllowed(*sid)) {
     return std::unexpected(
@@ -654,6 +663,15 @@ Status SimController::Release(std::string_view path) {
     return OkStatus();
   }
   const std::string resolved = ResolvePath(trimmed);
+  if (const auto aidx = design_.FindSignalAlias(resolved);
+      aidx.has_value() && *aidx < design_.signal_aliases.size() &&
+      design_.signal_aliases[*aidx].is_input_port) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption,
+                    fmt::format("cannot release collapsed input port '{}'; recompile with "
+                                "preserve_port_signals = true",
+                                resolved)));
+  }
   const auto sid = design_.FindSignal(resolved);
   if (!sid.has_value() || !design_.IsSignalDebugAllowed(*sid)) {
     return std::unexpected(
@@ -724,15 +742,15 @@ Result<std::string> SimController::DescribeObject(std::string_view path) const {
                        s.width > 0u ? (s.width - 1u) : 0u, s.is_signed ? "signed" : "unsigned",
                        val_str, kernel_.State().IsForced(*sid) ? ", FORCED" : "");
   }
-  if (const auto ait = design_.array_by_path.find(resolved);
-      ait != design_.array_by_path.end() && IsArrayDebugAllowed(design_, ait->second)) {
-    const ir::SimArray& a = design_.arrays[ait->second.Index()];
+  if (const auto aid = design_.FindArray(resolved);
+      aid.has_value() && IsArrayDebugAllowed(design_, *aid)) {
+    const ir::SimArray& a = design_.arrays[aid->Index()];
     return fmt::format("{} : array[{}] of [{}:0]", a.full_path, a.total_elems,
                        a.elem_width > 0u ? (a.elem_width - 1u) : 0u);
   }
-  if (const auto sit = design_.scope_by_path.find(resolved);
-      sit != design_.scope_by_path.end() && design_.IsScopeDebugAllowed(sit->second)) {
-    const ir::SimScope& sc = design_.scopes[sit->second.Index()];
+  if (const auto sc_id = design_.FindScope(resolved);
+      sc_id.has_value() && design_.IsScopeDebugAllowed(*sc_id)) {
+    const ir::SimScope& sc = design_.scopes[sc_id->Index()];
     return fmt::format("{} : scope (module {})", sc.full_path, sc.module_name);
   }
   return std::unexpected(

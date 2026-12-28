@@ -143,7 +143,7 @@ void Kernel::Impl::FlushObservedDeferredAsserts(const ir::SimDesign& design, Sta
     if (e.stmt == nullptr) {
       continue;
     }
-    const auto* as = std::get_if<ir::AssertIrStmt>(&e.stmt->node);
+    const auto* as = ir::GetBoxedIf<ir::AssertIrStmt>(e.stmt->node);
     if (as == nullptr) {
       continue;
     }
@@ -212,7 +212,7 @@ void Kernel::Impl::FlushFinalDeferredAsserts(const ir::SimDesign& design, StateB
     if (e.stmt == nullptr) {
       continue;
     }
-    const auto* as = std::get_if<ir::AssertIrStmt>(&e.stmt->node);
+    const auto* as = ir::GetBoxedIf<ir::AssertIrStmt>(e.stmt->node);
     if (as == nullptr) {
       continue;
     }

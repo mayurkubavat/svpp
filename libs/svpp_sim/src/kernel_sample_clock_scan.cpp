@@ -121,32 +121,40 @@ void ScanLvalSampleClocks(const ir::IrLvalue* lval, SampleClockScanCtx& ctx,
           if (node.slice.has_value()) {
             ScanBitSliceSampleClocks(&*node.slice, ctx, st);
           }
-        } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
-          for (const ir::IrExprPtr& idx : node.indices) {
-            ScanExprSampleClocks(idx.get(), ctx, st);
-          }
-          if (node.slice.has_value()) {
-            ScanBitSliceSampleClocks(&*node.slice, ctx, st);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ArrayLval>>) {
+          if (node != nullptr) {
+            for (const ir::IrExprPtr& idx : node->indices) {
+              ScanExprSampleClocks(idx.get(), ctx, st);
+            }
+            if (node->slice.has_value()) {
+              ScanBitSliceSampleClocks(&*node->slice, ctx, st);
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
           for (const ir::IrLvalue& part : node.parts) {
             ScanLvalSampleClocks(&part, ctx, st);
           }
-        } else if constexpr (std::is_same_v<T, ir::HvlIndexLval>) {
-          ScanExprSampleClocks(node.handle_expr.get(), ctx, st);
-          ScanExprSampleClocks(node.key_expr.get(), ctx, st);
-          if (node.slice.has_value()) {
-            ScanBitSliceSampleClocks(&*node.slice, ctx, st);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlIndexLval>>) {
+          if (node != nullptr) {
+            ScanExprSampleClocks(node->handle_expr.get(), ctx, st);
+            ScanExprSampleClocks(node->key_expr.get(), ctx, st);
+            if (node->slice.has_value()) {
+              ScanBitSliceSampleClocks(&*node->slice, ctx, st);
+            }
           }
-        } else if constexpr (std::is_same_v<T, ir::ObjFieldLval>) {
-          ScanExprSampleClocks(node.obj_expr.get(), ctx, st);
-          if (node.slice.has_value()) {
-            ScanBitSliceSampleClocks(&*node.slice, ctx, st);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ObjFieldLval>>) {
+          if (node != nullptr) {
+            ScanExprSampleClocks(node->obj_expr.get(), ctx, st);
+            if (node->slice.has_value()) {
+              ScanBitSliceSampleClocks(&*node->slice, ctx, st);
+            }
           }
-        } else if constexpr (std::is_same_v<T, ir::StreamLval>) {
-          ScanExprSampleClocks(node.slice_size_expr.get(), ctx, st);
-          for (const ir::StreamLvalItem& item : node.items) {
-            ScanLvalSampleClocks(item.lval.get(), ctx, st);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::StreamLval>>) {
+          if (node != nullptr) {
+            ScanExprSampleClocks(node->slice_size_expr.get(), ctx, st);
+            for (const ir::StreamLvalItem& item : node->items) {
+              ScanLvalSampleClocks(item.lval.get(), ctx, st);
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::ArrayRefLval>) {
           // Leaf lvalue.
@@ -409,10 +417,12 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
           }
           se(node.handle_expr);
           se(node.key_expr);
-        } else if constexpr (std::is_same_v<T, ir::HvlNewIrExpr>) {
-          se(node.size_or_bound);
-          for (const ir::IrExprPtr& a : node.args) {
-            se(a);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlNewIrExpr>>) {
+          if (node != nullptr) {
+            se(node->size_or_bound);
+            for (const ir::IrExprPtr& a : node->args) {
+              se(a);
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::StreamIrExpr>) {
           se(node.slice_size_expr);
@@ -441,14 +451,18 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
           }
           se(node.collection_expr);
           se(node.with_expr);
-        } else if constexpr (std::is_same_v<T, ir::CollectionLitIrExpr>) {
-          for (const ir::IrExprPtr& e : node.elems) {
-            se(e);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::CollectionLitIrExpr>>) {
+          if (node != nullptr) {
+            for (const ir::IrExprPtr& e : node->elems) {
+              se(e);
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::ScopeArrayIndexIrExpr>) {
           se(node.index_expr);
-        } else if constexpr (std::is_same_v<T, ir::RandomizeIrExpr>) {
-          ScanRandomizePayloadSampleClocks(node, ctx, st);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::RandomizeIrExpr>>) {
+          if (node != nullptr) {
+            ScanRandomizePayloadSampleClocks(*node, ctx, st);
+          }
         } else if constexpr (std::is_same_v<T, ir::CrvModeIrExpr>) {
           se(node.obj_expr);
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {

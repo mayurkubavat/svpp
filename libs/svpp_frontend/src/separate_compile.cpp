@@ -359,11 +359,31 @@ const AnalyzedUnitRecord* LogicalLibrary::FindUnit(std::string_view unit_name) c
 
 uint64_t ComputeSimDesignHash(const ir::SimDesign& design) noexcept {
   uint64_t h = sc_detail::kFnvOffsetBasis;
+  h = sc_detail::HashU64(h,
+                         static_cast<uint64_t>(static_cast<uint32_t>(design.timescale.unit_exp)));
+  h = sc_detail::HashU64(
+      h, static_cast<uint64_t>(static_cast<uint32_t>(design.timescale.precision_exp)));
+  h = sc_detail::HashU64(h, design.scopes.size());
+  for (const ir::SimScope& sc : design.scopes) {
+    h = sc_detail::HashStr(h, sc.full_path);
+    h = sc_detail::HashStr(h, sc.module_name);
+    h = sc_detail::HashU64(h, sc.is_program ? 1u : 0u);
+    h = sc_detail::HashU64(h, sc.is_checker ? 1u : 0u);
+    h = sc_detail::HashU64(h, sc.ip_protected ? 1u : 0u);
+  }
   h = sc_detail::HashU64(h, design.signals.size());
   for (const ir::SimSignal& s : design.signals) {
     h = sc_detail::HashStr(h, s.full_path);
     h = sc_detail::HashU64(h, s.width);
     h = sc_detail::HashU64(h, static_cast<uint64_t>(s.net_kind));
+    h = sc_detail::HashU64(h, static_cast<uint64_t>(s.hvl_kind));
+    h = sc_detail::HashU64(h, s.class_id.raw);
+    h = sc_detail::HashU64(h, s.enum_id.has_value() ? *s.enum_id : 0xFFFF'FFFFULL);
+  }
+  h = sc_detail::HashU64(h, design.signal_aliases.size());
+  for (const ir::SimSignalAlias& al : design.signal_aliases) {
+    h = sc_detail::HashStr(h, al.full_path);
+    h = sc_detail::HashU64(h, al.target.raw);
   }
   h = sc_detail::HashU64(h, design.arrays.size());
   for (const ir::SimArray& a : design.arrays) {
@@ -375,9 +395,63 @@ uint64_t ComputeSimDesignHash(const ir::SimDesign& design) noexcept {
   h = sc_detail::HashU64(h, design.processes.size());
   for (const ir::SimProcess& p : design.processes) {
     h = sc_detail::HashU64(h, static_cast<uint64_t>(p.kind));
+    h = sc_detail::HashU64(h, p.is_var_init ? 1u : 0u);
   }
   h = sc_detail::HashU64(h, design.subprograms.size());
+  for (const ir::SimSubprogram& sub : design.subprograms) {
+    h = sc_detail::HashStr(h, sub.full_path);
+    h = sc_detail::HashU64(h, sub.is_task ? 1u : 0u);
+    h = sc_detail::HashU64(h, sub.is_dpi_import ? 1u : 0u);
+    h = sc_detail::HashStr(h, sub.dpi_c_name);
+    h = sc_detail::HashU64(h, sub.args.size());
+  }
+  h = sc_detail::HashU64(h, design.dpi_exports.size());
+  for (const ir::SimDpiExport& ex : design.dpi_exports) {
+    h = sc_detail::HashStr(h, ex.c_name);
+    h = sc_detail::HashStr(h, ex.sv_name);
+    h = sc_detail::HashU64(h, ex.subprogram_id);
+  }
+  h = sc_detail::HashU64(h, design.enums.size());
+  for (const ir::SimEnumDef& e : design.enums) {
+    h = sc_detail::HashU64(h, e.id);
+    h = sc_detail::HashStr(h, e.name);
+    h = sc_detail::HashU64(h, e.width);
+    h = sc_detail::HashU64(h, e.is_signed ? 1u : 0u);
+    h = sc_detail::HashU64(h, e.members.size());
+  }
   h = sc_detail::HashU64(h, design.classes.size());
+  for (const ir::SimClassDef& c : design.classes) {
+    h = sc_detail::HashStr(h, c.name);
+    h = sc_detail::HashU64(h, c.base_class.raw);
+    h = sc_detail::HashU64(h, c.fields.size());
+    h = sc_detail::HashU64(h, c.vtable.size());
+    h = sc_detail::HashU64(h, c.static_fields.size());
+  }
+  h = sc_detail::HashU64(h, design.constraint_classes.size());
+  for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
+    h = sc_detail::HashU64(h, cc.class_id.raw);
+    h = sc_detail::HashStr(h, cc.name);
+    h = sc_detail::HashU64(h, cc.fields.size());
+    h = sc_detail::HashU64(h, cc.constraints.size());
+  }
+  h = sc_detail::HashU64(h, design.covergroups.size());
+  for (const ir::SimCovergroup& cg : design.covergroups) {
+    h = sc_detail::HashStr(h, cg.name);
+    h = sc_detail::HashU64(h, cg.spec.coverpoints.size());
+    h = sc_detail::HashU64(h, cg.spec.crosses.size());
+  }
+  h = sc_detail::HashU64(h, design.clockings.size());
+  for (const ir::SimClockingBlock& cb : design.clockings) {
+    h = sc_detail::HashStr(h, cb.name);
+    h = sc_detail::HashU64(h, cb.clock_sig.raw);
+    h = sc_detail::HashU64(h, static_cast<uint64_t>(cb.clock_edge));
+    h = sc_detail::HashU64(h, cb.signals.size());
+  }
+  h = sc_detail::HashU64(h, design.assertions.size());
+  for (const ir::SimConcurrentAssert& a : design.assertions) {
+    h = sc_detail::HashStr(h, a.label);
+    h = sc_detail::HashU64(h, static_cast<uint64_t>(a.kind));
+  }
   return h;
 }
 

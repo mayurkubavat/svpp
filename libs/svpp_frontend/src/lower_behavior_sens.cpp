@@ -173,10 +173,12 @@ void Lowerer::CollectExprReads(const ir::IrExpr& e, std::vector<SignalId>& out,
           if (node.with_expr != nullptr) {
             CollectExprReads(*node.with_expr, out, sub_reads, out_arrays, sub_array_reads);
           }
-        } else if constexpr (std::is_same_v<T, ir::CollectionLitIrExpr>) {
-          for (const ir::IrExprPtr& el : node.elems) {
-            if (el != nullptr) {
-              CollectExprReads(*el, out, sub_reads, out_arrays, sub_array_reads);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::CollectionLitIrExpr>>) {
+          if (node != nullptr) {
+            for (const ir::IrExprPtr& el : node->elems) {
+              if (el != nullptr) {
+                CollectExprReads(*el, out, sub_reads, out_arrays, sub_array_reads);
+              }
             }
           }
         } else if constexpr (std::is_same_v<T, ir::InsideIrExpr>) {
@@ -261,16 +263,18 @@ void Lowerer::CollectStmtReads(const ir::IrStmt& s, std::vector<SignalId>& out,
         } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
           for (const ir::IrExprPtr& a : node.args)
             CollectExprReads(*a, out, sub_reads, out_arrays, sub_array_reads);
-        } else if constexpr (std::is_same_v<T, ir::AssertIrStmt>) {
-          if (node.cond != nullptr)
-            CollectExprReads(*node.cond, out, sub_reads, out_arrays, sub_array_reads);
-          // IEEE 1800-2023 §9.2.2.2 & §16.4: deferred assertion action blocks execute in
-          // Observed/Postponed and must not add combinational feedback to `always_comb`.
-          if (node.defer_kind == ir::AssertDeferKind::kImmediate) {
-            if (node.pass_stmt != nullptr)
-              CollectStmtReads(*node.pass_stmt, out, sub_reads, out_arrays, sub_array_reads);
-            if (node.fail_stmt != nullptr)
-              CollectStmtReads(*node.fail_stmt, out, sub_reads, out_arrays, sub_array_reads);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::AssertIrStmt>>) {
+          if (node != nullptr) {
+            if (node->cond != nullptr)
+              CollectExprReads(*node->cond, out, sub_reads, out_arrays, sub_array_reads);
+            // IEEE 1800-2023 §9.2.2.2 & §16.4: deferred assertion action blocks execute in
+            // Observed/Postponed and must not add combinational feedback to `always_comb`.
+            if (node->defer_kind == ir::AssertDeferKind::kImmediate) {
+              if (node->pass_stmt != nullptr)
+                CollectStmtReads(*node->pass_stmt, out, sub_reads, out_arrays, sub_array_reads);
+              if (node->fail_stmt != nullptr)
+                CollectStmtReads(*node->fail_stmt, out, sub_reads, out_arrays, sub_array_reads);
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::ExpectIrStmt>) {
           if (node.pass_stmt != nullptr)
@@ -314,8 +318,11 @@ void Lowerer::CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& o
           if (t.signal.IsValid()) {
             out.push_back(t.signal);
           }
-        } else if constexpr (std::is_same_v<T, ir::ArrayLval> ||
-                             std::is_same_v<T, ir::ArrayRefLval>) {
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ArrayLval>>) {
+          if (out_arrays != nullptr && t != nullptr && t->array.IsValid()) {
+            out_arrays->push_back(t->array);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ArrayRefLval>) {
           if (out_arrays != nullptr && t.array.IsValid()) {
             out_arrays->push_back(t.array);
           }
@@ -323,10 +330,12 @@ void Lowerer::CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& o
           for (const ir::IrLvalue& p : t.parts) {
             CollectLvalWrites(p, out, out_arrays);
           }
-        } else if constexpr (std::is_same_v<T, ir::StreamLval>) {
-          for (const ir::StreamLvalItem& it : t.items) {
-            if (it.lval != nullptr) {
-              CollectLvalWrites(*it.lval, out, out_arrays);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::StreamLval>>) {
+          if (t != nullptr) {
+            for (const ir::StreamLvalItem& it : t->items) {
+              if (it.lval != nullptr) {
+                CollectLvalWrites(*it.lval, out, out_arrays);
+              }
             }
           }
         }

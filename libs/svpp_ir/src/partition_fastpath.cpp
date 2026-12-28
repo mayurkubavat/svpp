@@ -90,8 +90,8 @@ bool IsTwoStateFastLval(const SimDesign& design, const std::vector<bool>& forced
     return false;
   }
   if (const auto* sl = std::get_if<SignalLval>(&lval.target); sl != nullptr) {
-    return !sl->slice.has_value() && sl->clocking_skew == 0u &&
-           !sl->clocking_block_id.has_value() &&
+    return !sl->slice.has_value() && sl->ClockingSkew() == 0u &&
+           !sl->ClockingBlockId().has_value() &&
            IsTwoStateFastSignal(design, forced_sigs, sl->signal, /*for_write=*/true);
   }
   if (const auto* ll = std::get_if<LocalLval>(&lval.target); ll != nullptr) {
@@ -134,7 +134,12 @@ void ScanStmtForceTargets(const IrStmt* stmt, std::vector<bool>& forced_sigs,
             ScanStmtForceTargets(s.get(), forced_sigs, any_force);
           }
           ScanStmtForceTargets(node.body.get(), forced_sigs, any_force);
-        } else if constexpr (std::is_same_v<T, AssertIrStmt> || std::is_same_v<T, ExpectIrStmt> ||
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<AssertIrStmt>>) {
+          if (node != nullptr) {
+            ScanStmtForceTargets(node->pass_stmt.get(), forced_sigs, any_force);
+            ScanStmtForceTargets(node->fail_stmt.get(), forced_sigs, any_force);
+          }
+        } else if constexpr (std::is_same_v<T, ExpectIrStmt> ||
                              std::is_same_v<T, WaitOrderIrStmt>) {
           ScanStmtForceTargets(node.pass_stmt.get(), forced_sigs, any_force);
           ScanStmtForceTargets(node.fail_stmt.get(), forced_sigs, any_force);
@@ -169,8 +174,8 @@ bool IsTwoStateFastStmt(const SimDesign& design, const std::vector<bool>& forced
           }
           return true;
         } else if constexpr (std::is_same_v<T, AssignIrStmt>) {
-          return node.intra_delay == nullptr && node.intra_cycle_delay == nullptr &&
-                 node.rhs != nullptr && IsTwoStateFastLval(design, forced_sigs, node.lhs) &&
+          return !node.HasIntraTiming() && node.rhs != nullptr &&
+                 IsTwoStateFastLval(design, forced_sigs, node.lhs) &&
                  IsTwoStateFastExpr(design, forced_sigs, *node.rhs);
         } else if constexpr (std::is_same_v<T, IfIrStmt>) {
           if (node.qualifier != IrBranchQualifier::kNone) {
@@ -416,8 +421,7 @@ bool IsPureSubStmt(const SimDesign& design, const IrStmt& stmt, std::vector<SubV
           }
           return true;
         } else if constexpr (std::is_same_v<T, AssignIrStmt>) {
-          if (node.non_blocking || node.intra_delay != nullptr ||
-              node.intra_cycle_delay != nullptr || node.rhs == nullptr) {
+          if (node.non_blocking || node.HasIntraTiming() || node.rhs == nullptr) {
             return false;
           }
           return IsPureSubLocalLvalue(design, node.lhs, visit, pure_subs, sub_costs, cost) &&

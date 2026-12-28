@@ -124,7 +124,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
         mc.receiver =
             std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
         mc.method = id->name;
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
+        return std::make_unique<ir::IrStmt>(ir::IrStmt{
+            .node = std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), .loc = expr.loc});
       }
       // IEEE 1800-2023 §18.6.1: built-in `pre_randomize` / `post_randomize` paren-less call.
       if (id->name == "pre_randomize" || id->name == "post_randomize") {
@@ -132,7 +133,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
         mc.receiver =
             std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
         mc.method = id->name;
-        return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
+        return std::make_unique<ir::IrStmt>(ir::IrStmt{
+            .node = std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), .loc = expr.loc});
       }
     }
     if (const auto sub_id = ResolveSubprogram(id->package_scope, id->name, sidx, pkg_ctx);
@@ -225,7 +227,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
       mc.receiver_lval = std::move(*rlv);
     }
     mc.method = mem->member;
-    return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = expr.loc});
+    return std::make_unique<ir::IrStmt>(ir::IrStmt{
+        .node = std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), .loc = expr.loc});
   }
 
   return std::nullopt;
@@ -361,7 +364,6 @@ Result<ir::IrStmtPtr> Lowerer::LowerForceReleaseStmt(const lang::ForceReleaseStm
                   .non_blocking = false,
                   .lhs = std::move(lhs),
                   .rhs = std::move(rhs),
-                  .intra_delay = nullptr,
               },
           .loc = loc,
       });

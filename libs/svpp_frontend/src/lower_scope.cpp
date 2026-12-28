@@ -90,6 +90,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
   // Pass 0: Pre-register all OOP `class` definitions & `covergroup` types so handles resolve in
   // Pass 1.
   IndexDelayTokens(tokens);
+  PreScanPortCollapse();
   IndexClassSyntax(tokens, unit_items);
   BuildPackageTypedefIndices();
   RegisterAllClassDefinitions();
@@ -240,6 +241,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
     for (size_t i = first_behavior; i < procs.size(); ++i) {
       procs[i].id = ProcessId(static_cast<uint32_t>(i));
       if (i - first_behavior < static_stream_inits_.size()) {
+        procs[i].is_var_init = true;
         var_init_proc_ids_.insert(static_cast<uint32_t>(i));
       }
     }
@@ -374,7 +376,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       .arrays = {},
       .localparams = std::move(scope_lparams),
   });
-  design_.scope_by_path.emplace(inst.full_path, sid);
+  design_.InsertScopePath(sid);
   if (parent_scope.IsValid()) {
     design_.scopes[parent_scope.Index()].children.push_back(sid);
   }
@@ -393,6 +395,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   if (inst.is_interface) {
     iface_scope_by_module_.try_emplace(inst.module_name, ctx_idx);
   }
+  PopulateChildWriterCounts(ctx_idx);
 
   // Resolve `inout` port bindings against parent scope BEFORE creating local signals.
   std::unordered_map<std::string, PortConnEntry> port_conn_map;
@@ -513,17 +516,27 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
               }
             }
             scopes_[ctx_idx].inout_aliases.emplace(port.name, std::move(slices));
-            scopes_[ctx_idx].signal_types.emplace(port.name, port.type);
+            scopes_[ctx_idx].signal_types.emplace(port.name,
+                                                  InternScopeType(port.type, /*is_borrowed=*/true));
             continue;
           }
         }
       }
+      auto bind_or_alloc_port = [&](const lang::ElaboratedSignal& eff, const lang::PortDecl* pd,
+                                    const lang::ElaboratedSignal* bsig, bool borrowed) {
+        if (parent_ctx_idx.has_value() &&
+            TryCollapsePort(ctx_idx, *parent_ctx_idx, eff, port_conn_map, pd, bsig, borrowed)) {
+          return;
+        }
+        AllocateSignalOrArray(ctx_idx, eff, /*is_port=*/true, borrowed);
+      };
       if (port.is_untyped && parent_ctx_idx.has_value()) {
         const auto cit = port_conn_map.find(port.name);
         const lang::Expr* conn_e = (cit != port_conn_map.end()) ? cit->second.expr : nullptr;
         const lang::ElaboratedSignal resolved_port =
             ResolveCheckerUntypedPort(port, *parent_ctx_idx, conn_e);
-        AllocateSignalOrArray(ctx_idx, resolved_port, /*is_port=*/true);
+        AllocateSignalOrArray(ctx_idx, resolved_port, /*is_port=*/true,
+                              /*esig_is_borrowed=*/false);
       } else if (const auto d = declarations.find(port.name);
                  d != declarations.end() && !inst.is_checker) {
         const auto& decl = *d->second;
@@ -539,16 +552,16 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
           auto resolved = *body->second;
           resolved.port_dir = port.port_dir;
           resolved.type.is_signed |= port.type.is_signed;
-          AllocateSignalOrArray(ctx_idx, resolved, /*is_port=*/true);
+          bind_or_alloc_port(resolved, &decl, body->second, false);
         } else if (port.type.net_kind == lang::NetKind::kNone && port_syntax.IsNet(decl)) {
           auto resolved = port;
           resolved.type.net_kind = lang::NetKind::kWire;
-          AllocateSignalOrArray(ctx_idx, resolved, /*is_port=*/true);
+          bind_or_alloc_port(resolved, &decl, nullptr, false);
         } else {
-          AllocateSignalOrArray(ctx_idx, port, /*is_port=*/true);
+          bind_or_alloc_port(port, &decl, nullptr, true);
         }
       } else {
-        AllocateSignalOrArray(ctx_idx, port, /*is_port=*/true);
+        bind_or_alloc_port(port, nullptr, nullptr, true);
       }
     }
   }
@@ -609,11 +622,11 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
 }
 
 void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal& esig,
-                                    bool is_port) {
+                                    bool is_port, bool esig_is_borrowed) {
   ScopeContext& ctx = scopes_[ctx_idx];
   const std::string full_path = design_.scopes[ctx.scope_id.Index()].full_path + "." + esig.name;
-  lang::ResolvedType sig_type = esig.type;
-  NormalizeUnpackedStructLayout(sig_type);
+  const lang::ResolvedType* sig_type_ptr = InternScopeType(esig.type, esig_is_borrowed);
+  const lang::ResolvedType& sig_type = *sig_type_ptr;
   ir::HvlKind hvl_kind = ClassifyHvlKind(sig_type, esig.unpacked_dims, ctx_idx);
   ir::HvlKind inner_hvl_kind = ir::HvlKind::kNone;
   if (esig.unpacked_dims.size() >= 2u) {
@@ -674,9 +687,9 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
         .loc = esig.loc,
     });
     design_.scopes[ctx.scope_id.Index()].arrays.push_back(aid);
-    design_.array_by_path.emplace(full_path, aid);
+    design_.InsertArrayPath(aid);
     ctx.arrays.emplace(esig.name, aid);
-    ctx.array_elem_types.emplace(esig.name, std::move(sig_type));
+    ctx.array_elem_types.emplace(esig.name, sig_type_ptr);
     return;
   }
 
@@ -771,9 +784,9 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
     (void)EnsureBackingNet(sid);
   }
   design_.scopes[ctx.scope_id.Index()].signals.push_back(sid);
-  design_.signal_by_path.emplace(full_path, sid);
+  design_.InsertSignalPath(sid);
   ctx.signals.emplace(esig.name, sid);
-  ctx.signal_types.emplace(esig.name, std::move(sig_type));
+  ctx.signal_types.emplace(esig.name, sig_type_ptr);
 }
 
 }  // namespace svpp::frontend::detail

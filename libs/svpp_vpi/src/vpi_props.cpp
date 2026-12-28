@@ -26,7 +26,7 @@ namespace svpp::vpi {
 
 namespace {
 
-PLI_INT32 SignalVpiType(const ir::SimSignal& sig) noexcept {
+PLI_INT32 SignalVpiType(const ir::SimSignal& sig, NetKind net_kind) noexcept {
   if (sig.is_real) {
     return vpiRealVar;
   }
@@ -34,12 +34,12 @@ PLI_INT32 SignalVpiType(const ir::SimSignal& sig) noexcept {
     return vpiStringVar;
   }
   if (!sig.struct_fields.empty()) {
-    return (sig.net_kind == NetKind::kVar) ? vpiStructVar : vpiStructNet;
+    return (net_kind == NetKind::kVar) ? vpiStructVar : vpiStructNet;
   }
-  return (sig.net_kind == NetKind::kVar) ? vpiReg : vpiNet;
+  return (net_kind == NetKind::kVar) ? vpiReg : vpiNet;
 }
 
-const char* SignalVpiTypeStr(const ir::SimSignal& sig) noexcept {
+const char* SignalVpiTypeStr(const ir::SimSignal& sig, NetKind net_kind) noexcept {
   if (sig.is_real) {
     return "vpiRealVar";
   }
@@ -47,9 +47,9 @@ const char* SignalVpiTypeStr(const ir::SimSignal& sig) noexcept {
     return "vpiStringVar";
   }
   if (!sig.struct_fields.empty()) {
-    return (sig.net_kind == NetKind::kVar) ? "vpiStructVar" : "vpiStructNet";
+    return (net_kind == NetKind::kVar) ? "vpiStructVar" : "vpiStructNet";
   }
-  return (sig.net_kind == NetKind::kVar) ? "vpiReg" : "vpiNet";
+  return (net_kind == NetKind::kVar) ? "vpiReg" : "vpiNet";
 }
 
 /// Reconstructs `[idx0][idx1]...` for the first `depth` dimensions of `arr` from `linear_off`.
@@ -155,7 +155,7 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object) {
       const svpp::ir::SimSignal& sig = ctx->design.signals[obj->index];
       switch (property) {
         case vpiType:
-          return svpp::vpi::SignalVpiType(sig);
+          return svpp::vpi::SignalVpiType(sig, sig.net_kind);
         case vpiSize:
           return static_cast<PLI_INT32>(sig.width);
         case vpiSigned:
@@ -179,6 +179,51 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object) {
           return sig.is_input_port ? vpiInput : vpiOutput;
         case vpiLineNo:
           if (sig.scope.IsValid() && !ctx->design.IsScopeVpiAllowed(sig.scope)) {
+            return 0;
+          }
+          return static_cast<PLI_INT32>(sig.loc.line);
+        case vpiArray:
+          return 0;
+        default:
+          return 0;
+      }
+    }
+
+    case svpp::vpi::HandleKind::kSignalAlias: {
+      if (obj->index >= ctx->design.signal_aliases.size()) {
+        return 0;
+      }
+      const svpp::ir::SimSignalAlias& alias = ctx->design.signal_aliases[obj->index];
+      if (!alias.target.IsValid() || alias.target.Index() >= ctx->design.signals.size()) {
+        return 0;
+      }
+      const svpp::ir::SimSignal& sig = ctx->design.signals[alias.target.Index()];
+      switch (property) {
+        case vpiType:
+          return svpp::vpi::SignalVpiType(sig, alias.net_kind);
+        case vpiSize:
+          return static_cast<PLI_INT32>(sig.width);
+        case vpiSigned:
+          return sig.is_signed ? 1 : 0;
+        case vpiScalar:
+          return (!sig.is_real && sig.hvl_kind != svpp::ir::HvlKind::kString && sig.width == 1u)
+                     ? 1
+                     : 0;
+        case vpiVector:
+          return (!sig.is_real && sig.hvl_kind != svpp::ir::HvlKind::kString && sig.width > 1u) ? 1
+                                                                                                : 0;
+        case vpiPacked:
+          return (!sig.struct_fields.empty() || sig.width > 1u) ? 1 : 0;
+        case vpiDirection:
+          if (!alias.is_port) {
+            return vpiNoDirection;
+          }
+          if (alias.is_inout) {
+            return vpiInout;
+          }
+          return alias.is_input_port ? vpiInput : vpiOutput;
+        case vpiLineNo:
+          if (alias.scope.IsValid() && !ctx->design.IsScopeVpiAllowed(alias.scope)) {
             return 0;
           }
           return static_cast<PLI_INT32>(sig.loc.line);
@@ -422,10 +467,41 @@ PLI_BYTE8* vpi_get_str(PLI_INT32 property, vpiHandle object) {
         return ctx->InternStr(sig.full_path);
       }
       if (property == vpiType) {
-        return ctx->InternStr(svpp::vpi::SignalVpiTypeStr(sig));
+        return ctx->InternStr(svpp::vpi::SignalVpiTypeStr(sig, sig.net_kind));
       }
       if (property == vpiFile) {
         if (sig.scope.IsValid() && !ctx->design.IsScopeVpiAllowed(sig.scope)) {
+          return ctx->InternStr("<protected>");
+        }
+        for (const auto& f : ctx->design.files) {
+          if (f.id == sig.loc.file) {
+            return ctx->InternStr(f.path);
+          }
+        }
+        return ctx->InternStr("");
+      }
+      break;
+    }
+    case svpp::vpi::HandleKind::kSignalAlias: {
+      if (obj->index >= ctx->design.signal_aliases.size()) {
+        break;
+      }
+      const svpp::ir::SimSignalAlias& alias = ctx->design.signal_aliases[obj->index];
+      if (!alias.target.IsValid() || alias.target.Index() >= ctx->design.signals.size()) {
+        break;
+      }
+      const svpp::ir::SimSignal& sig = ctx->design.signals[alias.target.Index()];
+      if (property == vpiName) {
+        return ctx->InternStr(alias.name);
+      }
+      if (property == vpiFullName) {
+        return ctx->InternStr(alias.full_path);
+      }
+      if (property == vpiType) {
+        return ctx->InternStr(svpp::vpi::SignalVpiTypeStr(sig, alias.net_kind));
+      }
+      if (property == vpiFile) {
+        if (alias.scope.IsValid() && !ctx->design.IsScopeVpiAllowed(alias.scope)) {
           return ctx->InternStr("<protected>");
         }
         for (const auto& f : ctx->design.files) {

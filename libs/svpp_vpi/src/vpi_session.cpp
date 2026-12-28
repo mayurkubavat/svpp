@@ -64,6 +64,10 @@ VpiSession::Impl::Impl(const ir::SimDesign& d, sim::Kernel& k) : design(d), kern
     const auto sig_idx = static_cast<uint32_t>(sig.id.Index());
     signal_handles[sig_idx] = AllocStatic(HandleKind::kSignal, sig_idx);
   }
+  alias_handles.reserve(design.signal_aliases.size());
+  for (uint32_t ai = 0u; ai < static_cast<uint32_t>(design.signal_aliases.size()); ++ai) {
+    alias_handles.push_back(AllocStatic(HandleKind::kSignalAlias, ai));
+  }
   for (const ir::SimArray& arr : design.arrays) {
     const auto arr_idx = static_cast<uint32_t>(arr.id.Index());
     array_handles[arr_idx] = AllocStatic(HandleKind::kArray, arr_idx);

@@ -168,44 +168,8 @@ std::optional<std::filesystem::path> FindSvDpiIncludeDir(std::string_view svpp_a
 }  // namespace
 
 bool CanUseBinaryIrCache(const svpp::ir::SimDesign& design) noexcept {
-  if (!design.classes.empty() || !design.constraint_classes.empty() ||
-      !design.covergroups.empty() || !design.clockings.empty() || !design.assertions.empty() ||
-      !design.gls.Empty() || design.gate_switch.HasActiveFeatures()) {
-    return false;
-  }
-  for (const auto& sc : design.scopes) {
-    if (sc.ip_protected || !sc.subprograms.empty()) {
-      return false;
-    }
-  }
-  for (const auto& sig : design.signals) {
-    if (sig.hvl_kind != svpp::ir::HvlKind::kNone || sig.ip_protected || sig.enum_id.has_value()) {
-      return false;
-    }
-  }
-  for (const auto& proc : design.processes) {
-    for (const auto& lm : proc.locals) {
-      if (lm.enum_id.has_value()) {
-        return false;
-      }
-    }
-  }
-  for (const auto& sub : design.subprograms) {
-    if (sub.full_path.starts_with("UPF::")) {
-      continue;
-    }
-    for (const auto& lm : sub.locals) {
-      if (lm.enum_id.has_value()) {
-        return false;
-      }
-    }
-  }
-  for (const auto& arr : design.arrays) {
-    if (arr.ip_protected) {
-      return false;
-    }
-  }
-  return true;
+  return design.gls.Empty() && design.gls.udp_defs.empty() &&
+         !design.gate_switch.HasActiveFeatures();
 }
 
 std::filesystem::path BinaryIrCachePathForSnapshot(const std::filesystem::path& snap_path) {

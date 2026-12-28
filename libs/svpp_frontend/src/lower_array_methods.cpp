@@ -454,7 +454,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
       SVPP_ASSIGN_OR_RETURN(mc.receiver, LowerExpr(*m->base, sidx, fb, nullptr, pkg_ctx));
       mc.receiver_lval = std::move(*lv);
       mc.method = m->member;
-      return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = loc});
+      return std::make_unique<ir::IrStmt>(
+          ir::IrStmt{.node = std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), .loc = loc});
     }
   }
   if (mem == nullptr) {

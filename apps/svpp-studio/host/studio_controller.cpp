@@ -577,7 +577,7 @@ Status StudioController::LoadWaveformFileUnlocked(const std::filesystem::path& p
     s.width = rec.width;
     s.is_signed = rec.is_signed;
     synth.signals.push_back(std::move(s));
-    synth.signal_by_path.emplace(rec.path, sig_id);
+    synth.InsertSignalPath(sig_id);
     synth.scopes[sc_id.Index()].signals.push_back(sig_id);
   }
 

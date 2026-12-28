@@ -76,10 +76,12 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
           const SignalId csig = cb.signals.at(mem->member);
           const ir::SimSignal& s = design_.signals[csig.Index()];
           return ir::IrLvalue{
-              .target = ir::SignalLval{.signal = csig,
-                                       .slice = std::nullopt,
-                                       .clocking_skew = cb.output_skews.at(mem->member),
-                                       .clocking_block_id = cbi},
+              .target =
+                  ir::SignalLval{
+                      .signal = csig,
+                      .slice = std::nullopt,
+                      .clocking = std::make_unique<ir::ClockingDriveMeta>(ir::ClockingDriveMeta{
+                          .skew = cb.output_skews.at(mem->member), .block_id = cbi})},
               .width = s.width,
               .is_signed = s.is_signed,
               .four_state = s.four_state,
@@ -108,10 +110,11 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
       if (!vif_e.has_value()) {
         return std::unexpected(std::move(vif_e).error());
       }
-      return ir::IrLvalue{.target = ir::ObjFieldLval{.obj_expr = std::move(*vif_e),
-                                                     .field_name = mem->member,
-                                                     .clocking_skew = vif_cb->skew,
-                                                     .clocking_name = inner_mem->member},
+      return ir::IrLvalue{.target = std::make_unique<ir::ObjFieldLval>(
+                              ir::ObjFieldLval{.obj_expr = std::move(*vif_e),
+                                               .field_name = mem->member,
+                                               .clocking_skew = vif_cb->skew,
+                                               .clocking_name = inner_mem->member}),
                           .width = vif_cb->signal_width,
                           .is_signed = false,
                           .four_state = true,
@@ -140,10 +143,12 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
         const SignalId csig = cb.signals.at(mem->member);
         const ir::SimSignal& s = design_.signals[csig.Index()];
         return ir::IrLvalue{
-            .target = ir::SignalLval{.signal = csig,
-                                     .slice = std::nullopt,
-                                     .clocking_skew = cb.output_skews.at(mem->member),
-                                     .clocking_block_id = cbi},
+            .target =
+                ir::SignalLval{
+                    .signal = csig,
+                    .slice = std::nullopt,
+                    .clocking = std::make_unique<ir::ClockingDriveMeta>(ir::ClockingDriveMeta{
+                        .skew = cb.output_skews.at(mem->member), .block_id = cbi})},
             .width = s.width,
             .is_signed = s.is_signed,
             .four_state = s.four_state,
@@ -188,13 +193,13 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
         if (!base_e.has_value()) {
           return std::unexpected(std::move(base_e).error());
         }
-        return ir::IrLvalue{.target = ir::ObjFieldLval{.obj_expr = std::move(*base_e),
-                                                       .field_name = mem->member,
-                                                       .clocking_skew = 0},
-                            .width = 64,
-                            .is_signed = false,
-                            .four_state = true,
-                            .hvl_kind = ir::HvlKind::kNone};
+        return ir::IrLvalue{
+            .target = std::make_unique<ir::ObjFieldLval>(ir::ObjFieldLval{
+                .obj_expr = std::move(*base_e), .field_name = mem->member, .clocking_skew = 0}),
+            .width = 64,
+            .is_signed = false,
+            .four_state = true,
+            .hvl_kind = ir::HvlKind::kNone};
       }
     }
   }

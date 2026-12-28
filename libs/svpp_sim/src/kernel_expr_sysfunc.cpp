@@ -239,11 +239,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
         if (target == "$root") {
           return true;
         }
-        const auto it = design.scope_by_path.find(path);
-        if (it == design.scope_by_path.end()) {
+        const auto sc = design.FindScope(path);
+        if (!sc.has_value()) {
           return false;
         }
-        for (auto id = it->second; id.IsValid();) {
+        for (auto id = *sc; id.IsValid();) {
           const auto& instance = design.scopes[id.Index()];
           if (instance.full_path == target || instance.module_name == target) {
             return true;

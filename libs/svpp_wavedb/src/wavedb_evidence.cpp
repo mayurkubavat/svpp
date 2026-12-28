@@ -316,6 +316,14 @@ EvidencePacket WaveDb::FindXOrigin(std::string_view signal_path, uint64_t time,
       pkt.x_origin_loc = node.source_loc;
     }
     if (power_ev != nullptr) {
+      for (size_t k = 0;
+           k < power_ev->affected_signals.size() && k < power_ev->affected_paths.size(); ++k) {
+        if (power_ev->affected_signals[k] == cur_sig && !power_ev->affected_paths[k].empty()) {
+          pkt.x_origin_signal = power_ev->affected_paths[k];
+          node.signal = power_ev->affected_paths[k];
+          break;
+        }
+      }
       pkt.x_origin_power_domain = power_ev->domain;
       pkt.x_origin_power_event = std::string(sim::LpDomainEventKindName(power_ev->kind));
       pkt.x_origin_power_detail = power_ev->detail;

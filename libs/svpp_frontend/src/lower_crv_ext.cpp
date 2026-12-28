@@ -493,7 +493,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerCrvModeStmt(const lang::Ca
           !st.has_value()) {
         return std::unexpected(std::move(st).error());
       }
-      return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(mc), .loc = loc});
+      return std::make_unique<ir::IrStmt>(
+          ir::IrStmt{.node = std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), .loc = loc});
     }
   }
   const auto* mem = std::get_if<lang::MemberExpr>(&call.callee->node);

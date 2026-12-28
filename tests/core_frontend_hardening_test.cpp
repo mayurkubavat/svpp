@@ -24,6 +24,7 @@
 #include "svpp/ir/design.hpp"
 #include "svpp/ir/gls_timing.hpp"
 #include "svpp/ir/partition.hpp"
+#include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
 
 namespace {
@@ -793,6 +794,261 @@ endmodule
             "asc=b111c222 a000_5566_7788_d333\n"
             "pf=2000_a4\n"
             "cl=ac55_1 p=e1_7777_aabb_34_bb_99 nz=55554444_cafe sb=83_16 st=8_7e\n");
+}
+
+TEST(CoreFrontendHardeningTest, Wave3AIrCompactionAndPathIdIndexRoundTrip) {
+  static_assert(sizeof(ir::IrExpr) <= 136, "IrExpr size regression");
+  static_assert(sizeof(ir::IrLvalue) <= 64, "IrLvalue size regression");
+  static_assert(sizeof(ir::IrStmt) <= 112, "IrStmt size regression");
+  EXPECT_LE(sizeof(ir::IrExpr), 136u);
+  EXPECT_LE(sizeof(ir::IrLvalue), 64u);
+  EXPECT_LE(sizeof(ir::IrStmt), 112u);
+
+  // Stress `PathIdIndex` growth, rehash, vector reallocation, and duplicate handling.
+  ir::SimDesign design;
+  constexpr uint32_t kCount = 300u;
+  for (uint32_t i = 0u; i < kCount; ++i) {
+    const ScopeId sc(i);
+    design.scopes.push_back(ir::SimScope{
+        .id = sc,
+        .name = "u_" + std::to_string(i),
+        .full_path = "top.u_" + std::to_string(i),
+        .module_name = "m",
+    });
+    design.InsertScopePath(sc);
+
+    const SignalId sid(i);
+    design.signals.push_back(ir::SimSignal{
+        .id = sid,
+        .scope = sc,
+        .name = "sig_" + std::to_string(i),
+        .full_path = "top.u_" + std::to_string(i) + ".sig_" + std::to_string(i),
+        .width = 8u,
+        .init_val = Logic4::Zero(8u, false),
+    });
+    design.InsertSignalPath(sid);
+
+    const ArrayId aid(i);
+    design.arrays.push_back(ir::SimArray{
+        .id = aid,
+        .scope = sc,
+        .name = "arr_" + std::to_string(i),
+        .full_path = "top.u_" + std::to_string(i) + ".arr_" + std::to_string(i),
+        .elem_width = 8u,
+        .dims = {ir::ArrayDimInfo{.left = 0, .right = 3, .count = 4u}},
+        .total_elems = 4u,
+        .elem_init = Logic4::Zero(8u, false),
+    });
+    design.InsertArrayPath(aid);
+  }
+  for (uint32_t i = 0u; i < kCount; ++i) {
+    EXPECT_EQ(design.FindScope("top.u_" + std::to_string(i)), ScopeId(i));
+    EXPECT_EQ(design.FindSignal("top.u_" + std::to_string(i) + ".sig_" + std::to_string(i)),
+              SignalId(i));
+    EXPECT_EQ(design.FindArray("top.u_" + std::to_string(i) + ".arr_" + std::to_string(i)),
+              ArrayId(i));
+  }
+  EXPECT_EQ(design.FindScope("top.missing"), std::nullopt);
+  EXPECT_EQ(design.FindSignal("top.u_0.missing"), std::nullopt);
+  EXPECT_EQ(design.FindArray("top.u_0.missing"), std::nullopt);
+
+  // Verify `.ircache` round-trip rebuilds compact path indices accurately.
+  ScopedTempDir tmp("wave3a_ircache");
+  const auto cache_path = tmp.path / "design.ircache";
+  const auto saved = sim::SaveSimDesignCache(design, cache_path, "wave3a_fp");
+  ASSERT_TRUE(saved.has_value()) << saved.error().Format();
+  const auto loaded = sim::LoadSimDesignCache(cache_path, "wave3a_fp");
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
+  for (uint32_t i = 0u; i < kCount; ++i) {
+    EXPECT_EQ(loaded->FindScope("top.u_" + std::to_string(i)), ScopeId(i));
+    EXPECT_EQ(loaded->FindSignal("top.u_" + std::to_string(i) + ".sig_" + std::to_string(i)),
+              SignalId(i));
+    EXPECT_EQ(loaded->FindArray("top.u_" + std::to_string(i) + ".arr_" + std::to_string(i)),
+              ArrayId(i));
+  }
+  EXPECT_EQ(loaded->FindSignal("top.u_0.missing"), std::nullopt);
+}
+
+TEST(CoreFrontendHardeningTest, Wave3AZeroCopyScopeTypesAndOwnedPoolPaths) {
+  // Exercises:
+  //  - Borrowed `&esig.type` for plain signals/ports
+  //  - `owned_types_` pooled normalized unpacked-struct signal (`NormalizeUnpackedStructLayout`)
+  //  - Non-ANSI implicit net port and body-completed port (`esig_is_borrowed = false`)
+  //  - Implicit net allocation (`AllocateImplicitNets`, `esig_is_borrowed = false`)
+  //  - Block-local static array (`BindBlockArray`, `esig_is_borrowed = false`)
+  //  - `ref` port binding (`TryBindRefPort`)
+  const std::string out = RunAndCaptureStdout(R"(
+typedef struct {
+  logic [7:0] hdr;
+  logic [15:0] words [2];
+} unpacked_pkt_t;
+
+module non_ansi_leaf(a, b, y);
+  input a;
+  input [7:0] b;
+  output [7:0] y;
+  reg [7:0] y;
+  always @(*) y = b + {7'd0, a};
+endmodule
+
+module ref_bumper(ref logic [7:0] target);
+  initial begin
+    #2;
+    target = target + 8'd5;
+  end
+endmodule
+
+module top;
+  unpacked_pkt_t pkt;
+  logic [7:0] ref_val = 8'd10;
+  logic [7:0] leaf_y;
+  assign imp_net = 1'b1;
+
+  non_ansi_leaf u_leaf(.a(imp_net), .b(8'h20), .y(leaf_y));
+  ref_bumper u_ref(.target(ref_val));
+
+  initial begin
+    static logic [7:0] blk_arr [2] = '{8'h11, 8'h22};
+    pkt.hdr = 8'hA5;
+    pkt.words[0] = 16'h1234;
+    pkt.words[1] = 16'h5678;
+    #5;
+    $display("pkt=%h_%h_%h leaf=%h ref=%0d blk=%h_%h",
+             pkt.hdr, pkt.words[0], pkt.words[1], leaf_y, ref_val, blk_arr[0], blk_arr[1]);
+  end
+endmodule
+)");
+  EXPECT_EQ(out, "pkt=a5_1234_5678 leaf=21 ref=15 blk=11_22\n");
+}
+
+TEST(CoreFrontendHardeningTest, Wave3BIeeeCastFoldingAndEvaluationExactness) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  localparam int ID = 7;
+  time t_neg1;
+  time t_s4;
+  logic [63:0] sum64;
+  logic [15:0] eq16;
+  logic [63:0] not64;
+  logic [15:0] neg16;
+  logic [31:0] hash32;
+
+  always_comb begin
+    hash32 = 32'(ID * 2654435761);
+  end
+
+  initial begin
+    t_neg1 = time'(-1);
+    t_s4   = time'(4'sd15);
+    sum64  = 64'(32'hFFFF_FFFF + 32'h1);
+    eq16   = 16'((4'hF + 4'h1) == 4'h0);
+    not64  = 64'(~32'h0);
+    neg16  = 16'(-4'd1);
+    #1;
+    $display("CAST:t1=%016h:ts4=%016h:sum=%016h:eq=%04h:not=%016h:neg=%04h:h=%08h",
+             t_neg1, t_s4, sum64, eq16, not64, neg16, hash32);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("wave3b_cast.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  // Verify `32'(ID * 2654435761)` in `always_comb` folded into a single 32-bit `ConstExpr`.
+  bool saw_folded_const = false;
+  for (const ir::SimProcess& proc : compiled.design->processes) {
+    if (proc.kind != ir::SimProcessKind::kAlwaysComb || proc.body == nullptr) {
+      continue;
+    }
+    const auto* blk = std::get_if<ir::BlockIrStmt>(&proc.body->node);
+    const ir::IrStmt* first =
+        (blk != nullptr && !blk->stmts.empty()) ? blk->stmts[0].get() : proc.body.get();
+    if (const auto* asgn =
+            (first != nullptr) ? std::get_if<ir::AssignIrStmt>(&first->node) : nullptr;
+        asgn != nullptr && asgn->rhs != nullptr) {
+      if (const auto* c = std::get_if<ir::ConstExpr>(&asgn->rhs->node);
+          c != nullptr && c->value.Width() == 32u) {
+        saw_folded_const = true;
+      }
+    }
+  }
+  EXPECT_TRUE(saw_folded_const);
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  // (7 * 2654435761) mod 2^32 = 0x538453d7.
+  EXPECT_NE(res->stdout_text.find("CAST:t1=ffffffffffffffff:ts4=ffffffffffffffff:"
+                                  "sum=0000000100000000:eq=0001:not=ffffffffffffffff:"
+                                  "neg=ffff:h=538453d7"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(CoreFrontendHardeningTest, Wave3BVarInitBeforeStaticEdgeAndDynamicVifEvent) {
+  // Exercises IEEE 1800-2023 §6.8:
+  //  1. Non-constant `logic clk = init_one();` runs BEFORE `always_ff @(posedge clk)` pre-arming
+  //     so no spurious t=0 posedge fires (`cnt` remains 0 until an explicit 0->1 clock transition).
+  //  2. `virtual my_bus_if vif = u_if;` initializes BEFORE `always @(posedge vif.clk)` runs, and
+  //     removing dynamic-event hoisting allows `initial vif2 = u_if;` to precede `always @(posedge
+  //     vif2.clk)` without deadlocking on a null virtual interface.
+  const std::string out = RunAndCaptureStdout(R"(
+interface my_bus_if;
+  logic       clk;
+  logic [7:0] data;
+endinterface
+
+module top;
+  function automatic logic init_one();
+    return 1'b1;
+  endfunction
+
+  my_bus_if u_if();
+  logic clk = init_one();
+  int   cnt = 0;
+
+  virtual my_bus_if vif = u_if;
+  logic [7:0] seen1 = 8'h00;
+
+  virtual my_bus_if vif2;
+  logic [7:0] seen2 = 8'h00;
+
+  always_ff @(posedge clk) begin
+    cnt <= cnt + 1;
+  end
+
+  always @(posedge vif.clk) begin
+    seen1 <= vif.data;
+  end
+
+  initial begin
+    vif2 = u_if;
+  end
+
+  always @(posedge vif2.clk) begin
+    seen2 <= vif2.data;
+  end
+
+  initial begin
+    u_if.clk = 1'b0;
+    u_if.data = 8'hA5;
+    #1;
+    $display("INIT:cnt=%0d:clk=%b", cnt, clk);
+    clk = 1'b0;
+    #1;
+    clk = 1'b1;
+    u_if.clk = 1'b1;
+    #1;
+    $display("EDGE:cnt=%0d:s1=%h:s2=%h", cnt, seen1, seen2);
+    $finish;
+  end
+endmodule
+)");
+  EXPECT_NE(out.find("INIT:cnt=0:clk=1"), std::string::npos) << out;
+  EXPECT_NE(out.find("EDGE:cnt=1:s1=a5:s2=a5"), std::string::npos) << out;
 }
 
 }  // namespace

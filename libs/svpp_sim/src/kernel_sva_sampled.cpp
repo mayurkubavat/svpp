@@ -70,7 +70,7 @@ void Kernel::Impl::ExecSvaMatchCallStmtMut(const ir::SimDesign& design, StateBuf
     mut_state_for_calls_ = prev_mut;
     return;
   }
-  if (const auto* hm = std::get_if<ir::HvlMethodCallIrStmt>(&stmt->node); hm != nullptr) {
+  if (const auto* hm = ir::GetBoxedIf<ir::HvlMethodCallIrStmt>(stmt->node); hm != nullptr) {
     StateBuffer* prev_mut = mut_state_for_calls_;
     std::vector<Logic4>* prev_caller_locs = caller_locals_for_calls_;
     mut_state_for_calls_ = &state;
@@ -118,8 +118,8 @@ void Kernel::Impl::ExecSvaActionStmtMut(const ir::SimDesign& design, StateBuffer
     const EvalVal rv = EvalExpr(design, state, *asgn->rhs, locs, now, 0, asgn->lhs.width);
     if (asgn->non_blocking) {
       uint64_t delay_ticks = 0u;
-      if (asgn->intra_delay != nullptr) {
-        const EvalVal dv = EvalExpr(design, state, *asgn->intra_delay, locs, now, 0);
+      if (const ir::IrExpr* idelay = asgn->IntraDelay(); idelay != nullptr) {
+        const EvalVal dv = EvalExpr(design, state, *idelay, locs, now, 0);
         delay_ticks = ScaleDelayToTicks(design, dv, false);
       }
       StateBuffer* prev_mut = mut_state_for_calls_;
@@ -163,7 +163,7 @@ void Kernel::Impl::ExecSvaActionStmtMut(const ir::SimDesign& design, StateBuffer
       TriggerEventHandle(h, now);
     }
   } else if (std::holds_alternative<ir::TaskCallIrStmt>(stmt->node) ||
-             std::holds_alternative<ir::HvlMethodCallIrStmt>(stmt->node)) {
+             std::holds_alternative<std::unique_ptr<ir::HvlMethodCallIrStmt>>(stmt->node)) {
     ExecSvaMatchCallStmtMut(design, state, stmt, locs, now);
   }
 }

@@ -224,7 +224,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
   if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
       cid != nullptr && cid->name == "randomize") {
     SVPP_ASSIGN_OR_RETURN(ir::RandomizeIrExpr re, LowerRandomizeCall(node, sidx, fb, pkg_ctx));
-    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(re), .loc = loc});
+    return std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = std::make_unique<ir::RandomizeIrExpr>(std::move(re)), .loc = loc});
   }
   // Static `cg_type::get_coverage()` query (IEEE 1800 §19.8)
   if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
@@ -244,7 +245,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
   if (const auto* mem = std::get_if<lang::MemberExpr>(&node.callee->node); mem != nullptr) {
     if (mem->member == "randomize") {
       SVPP_ASSIGN_OR_RETURN(ir::RandomizeIrExpr re, LowerRandomizeCall(node, sidx, fb, pkg_ctx));
-      return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(re), .loc = loc});
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = std::make_unique<ir::RandomizeIrExpr>(std::move(re)), .loc = loc});
     }
     const bool is_hier_scope_call =
         ResolveHierarchicalScopeTarget(*mem->base, sidx, fb).has_value();
@@ -495,7 +497,7 @@ Result<ir::IrExprPtr> Lowerer::LowerInsideExpr(const lang::InsideExpr& node,
     if (item == nullptr) {
       return;
     }
-    if (auto* cl = std::get_if<ir::CollectionLitIrExpr>(&item->node); cl != nullptr) {
+    if (auto* cl = ir::GetBoxedIf<ir::CollectionLitIrExpr>(item->node); cl != nullptr) {
       for (auto& el : cl->elems) {
         self(self, std::move(el));
       }
@@ -579,9 +581,8 @@ bool Lowerer::IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb)
     if (!arr.scope.IsValid() || arr.scope.Index() >= scopes_.size()) {
       return false;
     }
-    const auto& types = scopes_[arr.scope.Index()].array_elem_types;
-    const auto elem = types.find(arr.name);
-    return elem != types.end() && elem->second.kind == lang::BaseTypeKind::kReal;
+    const auto* elem = scopes_[arr.scope.Index()].FindDirectArrayElemType(arr.name);
+    return elem != nullptr && elem->kind == lang::BaseTypeKind::kReal;
   }
   if (const auto* local = std::get_if<ir::LocalReadExpr>(&expr.node)) {
     return fb != nullptr && fb->slots != nullptr && local->slot < fb->slots->size() &&
