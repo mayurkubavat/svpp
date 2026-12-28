@@ -1210,6 +1210,24 @@ class Lowerer {
       const lang::MemberExpr& node, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
       SourceLoc loc) const;
 
+  [[nodiscard]] const lang::VarDecl* LookupModuleVarDecl(const lang::ModuleDecl* mdecl,
+                                                         std::string_view name) {
+    if (mdecl == nullptr) {
+      return nullptr;
+    }
+    auto [it, inserted] = decl_var_by_name_.try_emplace(mdecl);
+    if (inserted) {
+      it->second.reserve(mdecl->items.size());
+      for (const auto& item : mdecl->items) {
+        if (const auto* vd = std::get_if<lang::VarDecl>(&item.node); vd != nullptr) {
+          it->second.try_emplace(vd->name, vd);
+        }
+      }
+    }
+    const auto vit = it->second.find(name);
+    return (vit != it->second.end()) ? vit->second : nullptr;
+  }
+
   const lang::SourceManager& sources_;
   const lang::ElaboratedDesign& elab_;
   DiagnosticBag* diags_ = nullptr;
@@ -1249,7 +1267,10 @@ class Lowerer {
   std::unordered_map<const lang::ClassDecl*, std::string> class_decl_pkg_;
   std::vector<PendingCovergroup> pending_covergroups_;
   std::vector<ClassParamEnv> class_param_envs_;
-  std::unordered_map<std::string, uint32_t> enum_by_key_;
+  std::unordered_map<const lang::ModuleDecl*,
+                     std::unordered_map<std::string_view, const lang::VarDecl*>>
+      decl_var_by_name_;
+  std::unordered_map<uint64_t, std::vector<uint32_t>> enum_buckets_by_hash_;
   mutable ClassId current_class_ = ClassId::Invalid();
   mutable std::string current_pkg_ctx_;
   std::optional<std::pair<SignalId, ir::IrEdge>> current_proc_clock_;

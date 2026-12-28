@@ -597,6 +597,13 @@ void EvalPureProcessIntoLog(PureEvalCtx& ctx, const ir::SimProcess& proc) {
   }
   if (proc.kind == ir::SimProcessKind::kAlwaysComb && proc.body != nullptr) {
     EvalPureStmt(ctx, *proc.body);
+    return;
+  }
+  if (proc.kind == ir::SimProcessKind::kAlways && proc.body != nullptr) {
+    if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+        ew != nullptr && ew->body != nullptr) {
+      EvalPureStmt(ctx, *ew->body);
+    }
   }
 }
 

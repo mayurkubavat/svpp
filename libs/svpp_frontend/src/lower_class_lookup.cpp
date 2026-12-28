@@ -438,12 +438,53 @@ std::optional<uint32_t> Lowerer::RegisterEnumType(const lang::ResolvedType& rt) 
       rt.packed_elem_width != 0u) {
     return std::nullopt;
   }
-  std::string key = rt.type_name + "|";
+  uint64_t h = 14695981039346656037ULL;
+  auto mix_u64 = [&](uint64_t v) noexcept {
+    h ^= v;
+    h *= 1099511628211ULL;
+  };
+  auto mix_str = [&](std::string_view sv) noexcept {
+    mix_u64(static_cast<uint64_t>(sv.size()));
+    for (char ch : sv) {
+      h ^= static_cast<uint64_t>(static_cast<unsigned char>(ch));
+      h *= 1099511628211ULL;
+    }
+  };
+  mix_str(rt.type_name);
+  mix_u64(static_cast<uint64_t>(rt.width));
+  mix_u64(rt.is_signed ? 1ULL : 0ULL);
+  mix_u64(static_cast<uint64_t>(rt.enum_members.size()));
   for (const auto& [mname, mval] : rt.enum_members) {
-    key += mname + "=" + mval.FormatCompactSv() + ";";
+    mix_str(mname);
+    mix_u64(static_cast<uint64_t>(mval.Width()));
+    mix_u64(mval.IsSigned() ? 1ULL : 0ULL);
+    for (uint32_t w : mval.ValWords()) {
+      mix_u64(static_cast<uint64_t>(w));
+    }
+    for (uint32_t w : mval.XzWords()) {
+      mix_u64(static_cast<uint64_t>(w));
+    }
   }
-  if (const auto it = enum_by_key_.find(key); it != enum_by_key_.end()) {
-    return it->second;
+  if (const auto bit = enum_buckets_by_hash_.find(h); bit != enum_buckets_by_hash_.end()) {
+    for (uint32_t cand_id : bit->second) {
+      const ir::SimEnumDef& cand = design_.enums[cand_id];
+      if (cand.name != rt.type_name || cand.width != rt.width || cand.is_signed != rt.is_signed ||
+          cand.members.size() != rt.enum_members.size()) {
+        continue;
+      }
+      bool exact = true;
+      for (size_t i = 0; i < cand.members.size(); ++i) {
+        if (cand.members[i].first != rt.enum_members[i].first ||
+            cand.members[i].second.IsSigned() != rt.enum_members[i].second.IsSigned() ||
+            cand.members[i].second != rt.enum_members[i].second) {
+          exact = false;
+          break;
+        }
+      }
+      if (exact) {
+        return cand_id;
+      }
+    }
   }
   const auto eid = static_cast<uint32_t>(design_.enums.size());
   design_.enums.push_back(ir::SimEnumDef{
@@ -453,7 +494,7 @@ std::optional<uint32_t> Lowerer::RegisterEnumType(const lang::ResolvedType& rt) 
       .is_signed = rt.is_signed,
       .members = rt.enum_members,
   });
-  enum_by_key_.emplace(std::move(key), eid);
+  enum_buckets_by_hash_[h].push_back(eid);
   return eid;
 }
 

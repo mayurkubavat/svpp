@@ -38,6 +38,7 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <string>
 #include <utility>
@@ -64,12 +65,16 @@ struct SignalLayout {
 
 /// @brief Contiguous slice descriptor for one unpacked array inside `StateBuffer`.
 struct ArrayLayout {
-  uint64_t word_offset = 0;      ///< Starting 32-bit word offset in planar array buffers.
-  uint32_t elem_word_count = 1;  ///< Number of 32-bit words per array element.
-  uint32_t elem_width = 1;       ///< Bit width of each unpacked array element.
-  uint32_t elem_count = 0;       ///< Total flattened element count of the array.
-  bool is_signed = false;        ///< True when array elements have signed semantics.
-  bool four_state = true;        ///< True for 4-state elements, false for 2-state elements.
+  /// @brief Sentinel `word_offset` for lazily-backed arrays before their first non-default write.
+  static constexpr uint64_t kUnallocatedOffset = std::numeric_limits<uint64_t>::max();
+
+  uint64_t word_offset = 0;       ///< Starting 32-bit word offset (or `kUnallocatedOffset`).
+  uint32_t elem_word_count = 1;   ///< Number of 32-bit words per array element.
+  uint32_t elem_width = 1;        ///< Bit width of each unpacked array element.
+  uint32_t elem_count = 0;        ///< Total flattened element count of the array.
+  bool is_signed = false;         ///< True when array elements have signed semantics.
+  bool four_state = true;         ///< True for 4-state elements, false for 2-state elements.
+  bool storage_allocated = true;  ///< False until first non-default write allocates backing words.
 
   /// @brief Defaulted member-wise equality comparison.
   /// @return True iff all fields compare equal.
@@ -151,6 +156,9 @@ class StateBuffer {
  public:
   /// @brief Architectural ceiling on 32-bit words per planar vector (16 GiWords = 64 GiB/plane).
   static constexpr uint64_t kMaxPlanarWords = uint64_t{1} << 34;
+
+  /// @brief Minimum logical array word footprint (`>= 4 KiB`/plane) deferred until first write.
+  static constexpr uint64_t kLazyArrayThresholdWords = 1024u;
 
   /// @brief Constructs an empty `StateBuffer` with zero signals and arrays.
   StateBuffer() = default;
@@ -319,6 +327,11 @@ class StateBuffer {
   /// @return Span over `array_xz_words_`.
   [[nodiscard]] std::span<const uint32_t> ArrayXzWords() const noexcept { return array_xz_words_; }
 
+  /// @brief Returns the total logical unpacked-array word count (including unallocated lazy
+  /// arrays).
+  /// @return Logical word count across all registered arrays.
+  [[nodiscard]] uint64_t LogicalArrayWordCount() const noexcept { return logical_array_words_; }
+
   /// @brief Builds and verifies a `DesignLayoutCertificate` once after design elaboration.
   /// @return Verified `DesignLayoutCertificate`, or `ErrorCode::kInternal` if invariants fail.
   [[nodiscard]] Result<DesignLayoutCertificate> BuildLayoutCertificate() const;
@@ -341,6 +354,9 @@ class StateBuffer {
   [[nodiscard]] std::pair<uint32_t, uint32_t> ReadEffectiveWordUnchecked(
       SignalId id) const noexcept {
     const size_t idx = static_cast<size_t>(signals_[id.Index()].word_offset);
+    if (active_force_words_ == 0u || force_mask_.empty()) {
+      return {val_words_[idx], xz_words_[idx]};
+    }
     const uint32_t fm = force_mask_[idx];
     const uint32_t v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
     const uint32_t x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
@@ -367,16 +383,20 @@ class StateBuffer {
     const uint32_t masked_v = val & mask;
     const uint32_t masked_x = lay.four_state ? (xz & mask) : 0u;
     const size_t idx = static_cast<size_t>(lay.word_offset);
-    const uint32_t fm = force_mask_[idx];
     const uint32_t prev_v = val_words_[idx];
     const uint32_t prev_x = xz_words_[idx];
-    const uint32_t old_eff_v = (prev_v & ~fm) | (force_val_[idx] & fm);
-    const uint32_t old_eff_x = (prev_x & ~fm) | (force_xz_[idx] & fm);
     val_words_[idx] = masked_v;
     xz_words_[idx] = masked_x;
-    if (dirty_tracking_enabled_ && (prev_v != masked_v || prev_x != masked_x)) {
+    const bool driven_changed = (prev_v != masked_v || prev_x != masked_x);
+    if (dirty_tracking_enabled_ && driven_changed) {
       MarkSignalDirty(id);
     }
+    if (active_force_words_ == 0u || force_mask_.empty()) {
+      return driven_changed;
+    }
+    const uint32_t fm = force_mask_[idx];
+    const uint32_t old_eff_v = (prev_v & ~fm) | (force_val_[idx] & fm);
+    const uint32_t old_eff_x = (prev_x & ~fm) | (force_xz_[idx] & fm);
     const uint32_t new_eff_v = (masked_v & ~fm) | (force_val_[idx] & fm);
     const uint32_t new_eff_x = (masked_x & ~fm) | (force_xz_[idx] & fm);
     return old_eff_v != new_eff_v || old_eff_x != new_eff_x;
@@ -456,19 +476,18 @@ class StateBuffer {
   /// @return Number of packed signals synchronized (full signal count on fallback).
   size_t SyncAllPlanesFrom(const StateBuffer& src, bool include_arrays);
 
-  /// @brief Member-wise equality comparison across all logical planar arenas and layouts
-  ///        (ignoring transient dirty-tracking bookkeeping).
+  /// @brief Semantic equality comparison across all logical planar arenas and layouts
+  ///        (ignoring transient dirty-tracking bookkeeping and lazy vs materialized storage).
   /// @param rhs Other `StateBuffer` to compare against.
-  /// @return True iff both buffers have identical layouts and planar state.
-  bool operator==(const StateBuffer& rhs) const noexcept {
-    return signals_ == rhs.signals_ && val_words_ == rhs.val_words_ && xz_words_ == rhs.xz_words_ &&
-           force_mask_ == rhs.force_mask_ && force_val_ == rhs.force_val_ &&
-           force_xz_ == rhs.force_xz_ && active_force_words_ == rhs.active_force_words_ &&
-           arrays_ == rhs.arrays_ && array_val_words_ == rhs.array_val_words_ &&
-           array_xz_words_ == rhs.array_xz_words_;
-  }
+  /// @return True iff both buffers have identical layouts and logical planar state.
+  bool operator==(const StateBuffer& rhs) const noexcept;
 
  private:
+  void EnsureForcePlanesAllocated();
+  [[nodiscard]] Status EnsureArrayAllocated(size_t array_idx);
+  [[nodiscard]] static uint64_t HashArrayLayoutEntry(size_t idx, const ArrayLayout& lay,
+                                                     const Logic4& init_val) noexcept;
+
   std::vector<SignalLayout> signals_;
   std::vector<uint32_t> val_words_;
   std::vector<uint32_t> xz_words_;
@@ -478,8 +497,11 @@ class StateBuffer {
   uint64_t active_force_words_ = 0;
 
   std::vector<ArrayLayout> arrays_;
+  std::vector<Logic4> array_init_vals_;
   std::vector<uint32_t> array_val_words_;
   std::vector<uint32_t> array_xz_words_;
+  uint64_t logical_array_words_ = 0;
+  uint64_t array_layout_sig_ = 0;
 
   bool dirty_tracking_enabled_ = false;
   mutable bool dirty_sigs_overflow_ = false;

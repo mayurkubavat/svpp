@@ -1216,15 +1216,22 @@ TEST(SvppSimCrvPerfTest, StateBufferCopySignalPlanesFromReusesCapacityAndSkipsAr
   EXPECT_FALSE(dst.IsForced(s1));
   EXPECT_EQ(dst.ReadEffective(s1)->ToU64().value_or(0), 0xDEADBEEFCAFEULL);
 
-  // CopyAllPlanesFrom copies arrays and reuses array buffer capacity.
+  // CopyAllPlanesFrom preserves lazy array backing until first write, then reuses capacity.
   StateBuffer full;
   full.CopyAllPlanesFrom(src);
   EXPECT_EQ(full.ArrayCount(), 1u);
-  const uint32_t* arr_ptr_before = full.ArrayValWords().data();
+  EXPECT_TRUE(full.ArrayValWords().empty());
+  EXPECT_EQ(full.ReadArrayElem(a0, 77)->ToU64().value_or(0), 0x55AA55AAu);
+
   ASSERT_TRUE(src.WriteArrayElem(a0, 77, Logic4::FromU64(32, 0xCAFEBABEu, false)).has_value());
   full.CopyAllPlanesFrom(src);
-  EXPECT_EQ(full.ArrayValWords().data(), arr_ptr_before);
   EXPECT_EQ(full.ReadArrayElem(a0, 77)->ToU64().value_or(0), 0xCAFEBABEu);
+  const uint32_t* arr_ptr_before = full.ArrayValWords().data();
+  ASSERT_NE(arr_ptr_before, nullptr);
+  ASSERT_TRUE(src.WriteArrayElem(a0, 78, Logic4::FromU64(32, 0x12345678u, false)).has_value());
+  full.CopyAllPlanesFrom(src);
+  EXPECT_EQ(full.ArrayValWords().data(), arr_ptr_before);
+  EXPECT_EQ(full.ReadArrayElem(a0, 78)->ToU64().value_or(0), 0x12345678u);
 
   // Self-copy is a safe no-op (no overlapping memcpy UB under ASan/UBSan).
   full.CopySignalPlanesFrom(full);

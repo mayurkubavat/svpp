@@ -740,4 +740,286 @@ endmodule
   EXPECT_NE(res->stdout_text.find("DONE t=35\n"), std::string::npos) << res->stdout_text;
 }
 
+// =============================================================================
+// 6. Edge-Split Fanout + `sva_by_clock` + `signal_hook_flags_` Dynamic Wakeups
+// =============================================================================
+
+TEST(SvppWaveP1ParallelTest, EdgeSplitFanoutSvaClockAndDynamicHookFlags) {
+  ScopedTempDir tmp("edge_split_hooks");
+  const std::string sv = R"(
+module top;
+  logic clk = 1'b0;
+  logic [7:0] pos_cnt = 8'd0;
+  logic [7:0] neg_cnt = 8'd0;
+  logic [7:0] edge_cnt = 8'd0;
+  logic [7:0] src = 8'h10;
+  logic [7:0] assign_dst = 8'h00;
+  logic [7:0] force_dst = 8'h00;
+  logic       dyn_sig = 1'b0;
+  logic       dyn_woke = 1'b0;
+  logic       sva_ok = 1'b1;
+
+  always #5 clk = ~clk;
+
+  always_ff @(posedge clk) begin
+    pos_cnt <= pos_cnt + 8'd1;
+  end
+
+  always_ff @(negedge clk) begin
+    neg_cnt <= neg_cnt + 8'd1;
+  end
+
+  always @(edge clk) begin
+    edge_cnt <= edge_cnt + 8'd1;
+  end
+
+  // Edge-split concurrent SVAs on posedge vs negedge of the same clock.
+  assert property (@(posedge clk) sva_ok);
+  assert property (@(negedge clk) sva_ok);
+
+  // Dynamic waiter on a signal that has zero static fanout at t=0.
+  initial begin
+    @(posedge dyn_sig);
+    dyn_woke = 1'b1;
+    $display("DYN_WOKE t=%0t", $time);
+  end
+
+  // Procedural continuous `assign` and dynamic `force` on quiet dependency signal `src`.
+  initial begin
+    #3;
+    assign assign_dst = src + 8'h01;
+    force force_dst = src ^ 8'hFF;
+    #4 src = 8'h22;       // t=7: must re-evaluate both assign_dst (0x23) and force_dst (0xDD)
+    #1 $display("T8 assign=%02h force=%02h", assign_dst, force_dst);
+    #4 dyn_sig = 1'b1;    // t=12: wakes dynamic waiter
+    #8 src = 8'h35;       // t=20: re-evaluates assign_dst (0x36) and force_dst (0xCA)
+    #1 $display("T21 assign=%02h force=%02h", assign_dst, force_dst);
+    deassign assign_dst;
+    release force_dst;
+    #10;
+    $display("FINAL pos=%0d neg=%0d edge=%0d dyn=%0d", pos_cnt, neg_cnt, edge_cnt, dyn_woke);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("edge_split_hooks.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  std::string ref_stdout;
+  {
+    Kernel k(*design);
+    auto r = k.Run();
+    ASSERT_TRUE(r.has_value()) << r.error().Format();
+    ref_stdout = r->stdout_text;
+    EXPECT_NE(ref_stdout.find("T8 assign=23 force=dd"), std::string::npos) << ref_stdout;
+    EXPECT_NE(ref_stdout.find("DYN_WOKE t=12"), std::string::npos) << ref_stdout;
+    EXPECT_NE(ref_stdout.find("T21 assign=36 force=ca"), std::string::npos) << ref_stdout;
+    EXPECT_NE(ref_stdout.find("FINAL pos=3 neg=3 edge=6 dyn=1"), std::string::npos) << ref_stdout;
+    EXPECT_EQ(r->assertions_failed, 0u);
+    EXPECT_EQ(r->assertions_passed, 6u);
+    const auto hstats = k.HistoryStats();
+    EXPECT_EQ(hstats.static_edge_waiter_entries, 3u);
+  }
+
+  // Verify checkpoint save/restore preserves edge-split fanout & dynamic waiter hook flags.
+  const auto ckpt_path = tmp.dir / "edge_split.ckpt";
+  {
+    Kernel k1(*design);
+    ASSERT_TRUE(k1.RunUntil(6).has_value());
+    ASSERT_TRUE(k1.SaveCheckpoint(ckpt_path).has_value());
+  }
+  {
+    Kernel k2(*design);
+    ASSERT_TRUE(k2.LoadCheckpoint(ckpt_path).has_value());
+    auto r2 = k2.Run();
+    ASSERT_TRUE(r2.has_value()) << r2.error().Format();
+    EXPECT_NE(r2->stdout_text.find("DYN_WOKE t=12"), std::string::npos) << r2->stdout_text;
+    EXPECT_NE(r2->stdout_text.find("FINAL pos=3 neg=3 edge=6 dyn=1"), std::string::npos)
+        << r2->stdout_text;
+    EXPECT_EQ(r2->assertions_failed, 0u);
+  }
+}
+
+// =============================================================================
+// 7. Guarded Single-Driver Net Shortcut vs Pull/Supply/Partial-Width Resolution
+// =============================================================================
+
+TEST(SvppWaveP1ParallelTest, SingleDriverNetFastPathVsPullSupplyAndPartialSlice) {
+  const std::string sv = R"(
+module top;
+  logic [7:0] drv = 8'hA5;
+  logic [3:0] lo_drv = 4'hC;
+  logic [7:0] tri_drv = 8'hZZ;
+  logic [7:0] sup_drv = 8'hFF;
+
+  // Single full-width drivers eligible for fast path (`wire` and `tri`).
+  wire [7:0] w_fast;
+  tri  [7:0] t_fast;
+  assign w_fast = drv;
+  assign t_fast = drv;
+
+  // Nets that MUST stay on full `ResolveTri` path.
+  tri0    [7:0] t0_net;
+  tri1    [7:0] t1_net;
+  supply0 [7:0] s0_net;
+  supply1 [7:0] s1_net;
+  wire    [7:0] partial_net;
+
+  assign t0_net = tri_drv;
+  assign t1_net = tri_drv;
+  assign s0_net = sup_drv;
+  assign s1_net = 8'h00;
+  assign partial_net[3:0] = lo_drv;
+
+  initial begin
+    #1;
+    $display("P1 w=%h t=%h t0=%h t1=%h s0=%h s1=%h part=%h",
+             w_fast, t_fast, t0_net, t1_net, s0_net, s1_net, partial_net);
+    drv = 8'b10xz_01zx;
+    tri_drv = 8'b1z0z_xz1z;
+    lo_drv = 4'h5;
+    #1;
+    $display("P2 w=%b t=%b t0=%b t1=%b part=%b",
+             w_fast, t_fast, t0_net, t1_net, partial_net);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("single_driver_net_fastpath.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const RunOutput scalar = RunWithBackend(*design, BackendKind::kCpuScalar, 1u);
+  const RunOutput parallel = RunWithBackend(*design, BackendKind::kCpuParallel, 4u);
+
+  EXPECT_EQ(scalar.result.stdout_text, parallel.result.stdout_text);
+  EXPECT_NE(scalar.result.stdout_text.find("P1 w=a5 t=a5 t0=00 t1=ff s0=00 s1=ff part=zc"),
+            std::string::npos)
+      << scalar.result.stdout_text;
+  EXPECT_NE(scalar.result.stdout_text.find(
+                "P2 w=10xz01zx t=10xz01zx t0=1000x010 t1=1101x111 part=zzzz0101"),
+            std::string::npos)
+      << scalar.result.stdout_text;
+}
+
+// =============================================================================
+// 8. Pure Sysfunc Whitelist + `always @*` NBA Latch + Contiguous Comb Chunks
+// =============================================================================
+
+TEST(SvppWaveP1ParallelTest, PureSysfuncAndNbaLatchParallelParity) {
+  std::string sv = R"(
+module sysfunc_latch_lane #(parameter int ID = 0) (
+  input  logic        clk,
+  input  logic        en,
+  input  logic [7:0]  d,
+  input  logic [79:0] wide_in,
+  output logic [7:0]  comb_out,
+  output logic [7:0]  lvl_comb_out,
+  output logic [7:0]  lat_q,
+  output logic [7:0]  ff_q
+);
+  always_comb begin
+    logic [7:0] s_sum;
+    int ones_cnt;
+    int log_val;
+    int bit_w;
+    ones_cnt = $countones(d);
+    log_val  = $clog2(wide_in);
+    bit_w    = $bits(d);
+    s_sum    = ($signed(d) < 0) ? ($unsigned(d) ^ 8'h55) : (d + ID[7:0]);
+    comb_out = s_sum ^ {4'd0, $isunknown(d), $onehot(d), $onehot0(d), ones_cnt[0]} ^
+               log_val[7:0] ^ bit_w[7:0];
+  end
+
+  // Verilog-2001 level-sensitive pure blocking combinational block (`parallel_level_comb`).
+  always @* begin
+    logic [7:0] tmp;
+    tmp = comb_out ^ 8'h3C;
+    if (en) begin
+      lvl_comb_out = tmp + 8'd1;
+    end else begin
+      lvl_comb_out = tmp ^ 8'h0F;
+    end
+  end
+
+  // Level-sensitive clock-gating / transparent latch using NBA `<=` (`parallel_ff_eligible`).
+  always @* begin
+    if (en) begin
+      lat_q <= d ^ comb_out;
+    end
+  end
+
+  always_ff @(posedge clk) begin
+    ff_q <= lat_q + lvl_comb_out;
+  end
+endmodule
+
+module top;
+  logic        clk = 1'b0;
+  logic        en = 1'b0;
+  logic [7:0]  d = 8'h01;
+  logic [79:0] wide_in = 80'd1;
+
+  always #5 clk = ~clk;
+)";
+
+  constexpr int kLanes = 48;
+  for (int i = 0; i < kLanes; ++i) {
+    sv += fmt::format(
+        "  logic [7:0] co_{0}, lc_{0}, lq_{0}, fq_{0};\n"
+        "  sysfunc_latch_lane #(.ID({0})) u_{0} ("
+        ".clk(clk), .en(en), .d(d ^ 8'd{0}), .wide_in(wide_in + 80'd{0}), "
+        ".comb_out(co_{0}), .lvl_comb_out(lc_{0}), .lat_q(lq_{0}), .ff_q(fq_{0}));\n",
+        i);
+  }
+  sv += R"(
+  initial begin
+    #2  en = 1'b1; d = 8'h04; wide_in = 80'h0001_0000_0000_0000_0001;
+    #10 en = 1'b0; d = 8'h81; wide_in = 80'd0;
+    #10 en = 1'b1; d = 8'b000x_0100; wide_in = 80'h0000_0000_0000_0000_0040;
+    #10 en = 1'b1; d = 8'hFF; wide_in = 80'd17;
+    #10;
+    $display("PAR co0=%h lc0=%h lq0=%h fq0=%h co47=%h lc47=%h lq47=%h fq47=%h",
+             co_0, lc_0, lq_0, fq_0, co_47, lc_47, lq_47, fq_47);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("pure_sysfunc_nba_latch.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  int comb_elig = 0;
+  int level_comb_elig = 0;
+  int ff_elig = 0;
+  for (size_t i = 0; i < design->processes.size(); ++i) {
+    if (plan.parallel_comb_eligible[i]) {
+      ++comb_elig;
+    }
+    if (plan.parallel_level_comb[i]) {
+      ++level_comb_elig;
+    }
+    if (plan.parallel_ff_eligible[i]) {
+      ++ff_elig;
+    }
+  }
+  EXPECT_EQ(comb_elig, kLanes) << "Pure sysfunc always_comb lanes must be parallel_comb_eligible";
+  EXPECT_EQ(level_comb_elig, kLanes) << "always @* blocking lanes must be parallel_level_comb";
+  // Both `always_ff` (kLanes) AND `always @*` NBA latch (kLanes) must route to `ff_wave`.
+  EXPECT_EQ(ff_elig, 2 * kLanes) << "always_ff + always @* NBA latch lanes must be ff_eligible";
+
+  const RunOutput scalar = RunWithBackend(*design, BackendKind::kCpuScalar, 1u);
+  const RunOutput parallel = RunWithBackend(*design, BackendKind::kCpuParallel, 4u);
+
+  EXPECT_EQ(scalar.result.stdout_text, parallel.result.stdout_text);
+  EXPECT_NE(scalar.result.stdout_text.find("PAR "), std::string::npos) << scalar.result.stdout_text;
+  ASSERT_EQ(scalar.final_signals.size(), parallel.final_signals.size());
+  for (size_t i = 0; i < scalar.final_signals.size(); ++i) {
+    EXPECT_EQ(scalar.final_signals[i], parallel.final_signals[i])
+        << "signal mismatch at " << design->signals[i].full_path;
+  }
+}
+
 }  // namespace

@@ -552,6 +552,9 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       }
     }
   }
+  if (inst.inst_ast != nullptr && parent_ctx_idx.has_value()) {
+    scopes_[ctx_idx].cached_port_conn_map = std::move(port_conn_map);
+  }
 
   // Allocate internal signals & unpacked arrays.
   for (const lang::ElaboratedSignal& sig : inst.Signals()) {
@@ -624,12 +627,9 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
     }
   }
   if (inner_hvl_kind == ir::HvlKind::kNone && ctx.elab != nullptr && ctx.elab->decl != nullptr) {
-    for (const auto& item : ctx.elab->decl->items) {
-      if (const auto* decl = std::get_if<lang::VarDecl>(&item.node);
-          decl != nullptr && decl->name == esig.name) {
-        inner_hvl_kind = LookupInnerElemHvlKind(decl->type, decl->unpacked_dims, ctx_idx);
-        break;
-      }
+    if (const lang::VarDecl* decl = LookupModuleVarDecl(ctx.elab->decl, esig.name);
+        decl != nullptr) {
+      inner_hvl_kind = LookupInnerElemHvlKind(decl->type, decl->unpacked_dims, ctx_idx);
     }
   }
   uint32_t fixed_arr_sz = 0u;

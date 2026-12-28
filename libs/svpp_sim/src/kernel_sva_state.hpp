@@ -122,7 +122,17 @@ struct SvaRuntimeState {
   std::unordered_map<std::string, SvaControlState> imm_assert_label_ctl;
   std::unordered_map<std::string, size_t> assertion_stats_index;
   std::vector<AssertionStats> assertion_stats;
-  std::vector<std::vector<uint32_t>> sva_by_clock;
+  struct SvaClockBuckets {
+    std::vector<uint32_t> posedge;
+    std::vector<uint32_t> negedge;
+    std::vector<std::pair<uint32_t, ir::IrEdge>> other;
+
+    [[nodiscard]] bool Empty() const noexcept {
+      return posedge.empty() && negedge.empty() && other.empty();
+    }
+  };
+
+  std::vector<SvaClockBuckets> sva_by_clock;
   std::vector<std::vector<uint32_t>> sva_by_async_abort;
   std::vector<uint32_t> pending_sva_ticks;
   std::vector<uint8_t> pending_sva_tick_queued_;

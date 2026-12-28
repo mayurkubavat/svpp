@@ -3026,4 +3026,98 @@ endmodule
   EXPECT_NE(res->stdout_text.find("QSIZE:1:1:1:0:0:0:40"), std::string::npos) << res->stdout_text;
 }
 
+TEST(SvppUvmConformanceFixesTest, RegisterEnumTypeDistinctSameNamedEnumsAndLazyArrayCheckpoint) {
+  constexpr const char* kSrc = R"sv(
+package pkg_alpha;
+  typedef enum logic [7:0] {
+    ST_IDLE = 8'd0,
+    ST_RUN  = 8'd1
+  } state_e;
+endpackage
+
+package pkg_beta;
+  typedef enum logic [7:0] {
+    ST_ZERO = 8'd0,
+    ST_DONE = 8'd1
+  } state_e;
+endpackage
+
+module sub_one;
+  typedef enum logic [3:0] { M_OFF = 4'd0, M_ON = 4'd1 } mode_e;
+  mode_e m;
+  initial begin
+    m = M_ON;
+    #10;
+    $display("SUB1:%s", m.name());
+  end
+endmodule
+
+module sub_two;
+  typedef enum logic [3:0] { M_LOW = 4'd0, M_HIGH = 4'd1 } mode_e;
+  mode_e m;
+  initial begin
+    m = M_HIGH;
+    #10;
+    $display("SUB2:%s", m.name());
+  end
+endmodule
+
+module top;
+  pkg_alpha::state_e sa;
+  pkg_beta::state_e  sb;
+  sub_one u1();
+  sub_two u2();
+
+  logic [31:0] hot_mem  [0:4095];
+  logic [31:0] cold_mem [0:4095];
+  wire [7:0]   sig_f;
+  assign sig_f = 8'h12;
+
+  initial begin
+    sa = pkg_alpha::ST_RUN;
+    sb = pkg_beta::ST_DONE;
+    hot_mem[17] = 32'hCAFE_1234;
+    #5;
+    force sig_f = 8'hA5;
+    #5;
+    hot_mem[3000] = 32'hBEEF_5678;
+    $display("ENUM:%s:%s", sa.name(), sb.name());
+    $display("MEM:%h:%h:%b:%h", hot_mem[17], hot_mem[3000], (cold_mem[500] === 32'hx), sig_f);
+    release sig_f;
+    #1;
+    $display("REL:%h", sig_f);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("enum_cache_lazy_ckpt.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+
+  const std::filesystem::path ckpt_path =
+      std::filesystem::temp_directory_path() / "svpp_lazy_enum_ckpt_test.svck";
+  std::error_code ec;
+  std::filesystem::remove(ckpt_path, ec);
+
+  // Run first half, save checkpoint (with active force + partially written lazy array + untouched
+  // lazy array), restore into a fresh Kernel, and run to completion.
+  svpp::sim::Kernel k1(*comp.design);
+  auto r1 = k1.RunUntil(7);
+  ASSERT_TRUE(r1.has_value()) << r1.error().message;
+  ASSERT_TRUE(k1.SaveCheckpoint(ckpt_path).has_value());
+
+  svpp::sim::Kernel k2(*comp.design);
+  auto load_st = k2.LoadCheckpoint(ckpt_path);
+  ASSERT_TRUE(load_st.has_value()) << load_st.error().message;
+  auto r2 = k2.Run();
+  ASSERT_TRUE(r2.has_value()) << r2.error().message;
+  std::filesystem::remove(ckpt_path, ec);
+
+  EXPECT_NE(r2->stdout_text.find("ENUM:ST_RUN:ST_DONE"), std::string::npos) << r2->stdout_text;
+  EXPECT_NE(r2->stdout_text.find("SUB1:M_ON"), std::string::npos) << r2->stdout_text;
+  EXPECT_NE(r2->stdout_text.find("SUB2:M_HIGH"), std::string::npos) << r2->stdout_text;
+  EXPECT_NE(r2->stdout_text.find("MEM:cafe1234:beef5678:1:a5"), std::string::npos)
+      << r2->stdout_text;
+  EXPECT_NE(r2->stdout_text.find("REL:12"), std::string::npos) << r2->stdout_text;
+}
+
 }  // namespace

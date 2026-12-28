@@ -517,6 +517,7 @@ GateSwitchEngine& Kernel::Impl::EnsureGateSwitchEngine(const ir::SimDesign& desi
           }
         },
         [this](uint64_t target_time) { (void)time_wheel[target_time]; });
+    SetAllSignalsHookFlag(kHookGlsOrGateSwitch);
   }
   return *gate_switch;
 }

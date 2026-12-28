@@ -360,6 +360,7 @@ GlsTimingEngine& Kernel::Impl::EnsureGlsTimingEngine(const ir::SimDesign& design
           }
           in_gls_commit_ = prev;
         });
+    SetAllSignalsHookFlag(kHookGlsOrGateSwitch);
   }
   return *gls_timing;
 }

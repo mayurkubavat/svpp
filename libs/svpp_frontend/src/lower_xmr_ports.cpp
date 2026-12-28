@@ -77,27 +77,6 @@ uint32_t InferLoweredExprWidth(const ir::IrExpr& e, const ir::SimDesign& design)
       e.node);
 }
 
-const lang::InstanceArrayInfo* FindInstanceArrayInfo(const lang::ElaboratedInstance* pelab,
-                                                     std::string_view inst_name) {
-  if (pelab == nullptr) {
-    return nullptr;
-  }
-  for (const lang::InstanceArrayInfo& arr : pelab->InstanceArrays()) {
-    if (std::ranges::find(arr.elem_inst_names, inst_name) != arr.elem_inst_names.end()) {
-      return &arr;
-    }
-  }
-  if (const size_t br = inst_name.rfind('['); br != std::string::npos) {
-    const std::string_view base = inst_name.substr(0, br);
-    for (const lang::InstanceArrayInfo& arr : pelab->InstanceArrays()) {
-      if (arr.base_name == base) {
-        return &arr;
-      }
-    }
-  }
-  return nullptr;
-}
-
 }  // namespace
 
 std::string_view Lowerer::LogicalModuleName(std::string_view raw) noexcept {
@@ -201,7 +180,7 @@ std::optional<std::pair<uint32_t, uint32_t>> Lowerer::ResolveInstanceArrayElemSl
   if (pctx.elab == nullptr) {
     return std::nullopt;
   }
-  const auto* arr_info = FindInstanceArrayInfo(pctx.elab, celab.inst_name);
+  const auto* arr_info = pctx.FindInstanceArrayInfo(celab.inst_name);
   const int32_t right = (arr_info != nullptr) ? arr_info->right : 0;
   const auto pos_from_right = static_cast<uint32_t>(std::abs(*celab.array_elem_index - right));
   return std::pair<uint32_t, uint32_t>{pos_from_right, celab.array_total_elems};
@@ -281,7 +260,7 @@ Status Lowerer::LowerInstanceArrayPortConn(size_t sidx, size_t child_sidx,
       if (const auto aid = LookupScopeArray(sidx, pid->name); aid.has_value()) {
         const ir::SimArray& sim_arr = design_.arrays[aid->Index()];
         if (sim_arr.dims.size() == 1u && sim_arr.dims[0].count == celab.array_total_elems) {
-          const auto* arr_info = FindInstanceArrayInfo(ctx.elab, celab.inst_name);
+          const auto* arr_info = ctx.FindInstanceArrayInfo(celab.inst_name);
           const int32_t inst_left = (arr_info != nullptr) ? arr_info->left : 0;
           const int64_t offset = std::abs(*celab.array_elem_index - inst_left);
           const auto& d0 = sim_arr.dims[0];
@@ -478,7 +457,7 @@ Status Lowerer::LowerUnpackedArrayPortConn(size_t sidx, size_t child_sidx,
       parent_shape.size() == child_shape.size() + 1u &&
       parent_shape.front() == celab.array_total_elems &&
       std::equal(child_shape.begin(), child_shape.end(), parent_shape.begin() + 1)) {
-    const auto* arr_info = FindInstanceArrayInfo(ctx.elab, celab.inst_name);
+    const auto* arr_info = ctx.FindInstanceArrayInfo(celab.inst_name);
     const int32_t inst_left = (arr_info != nullptr) ? arr_info->left : 0;
     const int64_t offset = std::abs(*celab.array_elem_index - inst_left);
     const ir::ArrayDimInfo& d0 = parent_arr.dims[prefix_ast.size()];

@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include "lower_port_conn_util.hpp"
 #include "svpp/frontend/lower.hpp"
 
 namespace svpp::frontend::detail {
@@ -135,6 +136,52 @@ struct ScopeContext {
   std::unordered_map<std::string, ClassId> local_classes;
   /// `ref` port names aliased directly to parent signals or arrays (IEEE 1800-2023 §23.3.2.2).
   std::unordered_set<std::string> ref_ports;
+  /// Cached port connection map built during `AllocateScopeTree` and consumed in
+  /// `LowerScopeBehavior` so `BuildPortConnMap` runs once per instance.
+  std::optional<std::unordered_map<std::string, PortConnEntry>> cached_port_conn_map;
+  /// Lazily populated O(1) index from instance-array element/base names to `InstanceArrayInfo*`.
+  mutable bool instance_array_index_built = false;
+  mutable std::unordered_map<std::string_view, const lang::InstanceArrayInfo*>
+      instance_array_by_elem;
+  mutable std::unordered_map<std::string_view, const lang::InstanceArrayInfo*>
+      instance_array_by_base;
+
+  [[nodiscard]] const lang::InstanceArrayInfo* FindInstanceArrayInfo(
+      std::string_view inst_name) const {
+    if (elab == nullptr) {
+      return nullptr;
+    }
+    const auto& arrs = elab->InstanceArrays();
+    if (arrs.empty()) {
+      return nullptr;
+    }
+    if (!instance_array_index_built) {
+      instance_array_index_built = true;
+      instance_array_by_base.reserve(arrs.size());
+      size_t total_elems = 0u;
+      for (const lang::InstanceArrayInfo& arr : arrs) {
+        total_elems += arr.elem_inst_names.size();
+      }
+      instance_array_by_elem.reserve(total_elems);
+      for (const lang::InstanceArrayInfo& arr : arrs) {
+        instance_array_by_base.try_emplace(arr.base_name, &arr);
+        for (const std::string& ename : arr.elem_inst_names) {
+          instance_array_by_elem.try_emplace(ename, &arr);
+        }
+      }
+    }
+    if (const auto it = instance_array_by_elem.find(inst_name);
+        it != instance_array_by_elem.end()) {
+      return it->second;
+    }
+    if (const size_t br = inst_name.rfind('['); br != std::string::npos) {
+      const std::string_view base = inst_name.substr(0, br);
+      if (const auto it = instance_array_by_base.find(base); it != instance_array_by_base.end()) {
+        return it->second;
+      }
+    }
+    return nullptr;
+  }
 
   [[nodiscard]] std::optional<SignalId> FindDirectSignal(const std::string& key) const {
     if (const auto it = signals.find(key); it != signals.end()) {

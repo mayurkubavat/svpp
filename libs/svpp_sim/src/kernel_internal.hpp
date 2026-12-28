@@ -241,9 +241,57 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     ir::IrEdge edge = ir::IrEdge::kLevel;
     const ir::IrExpr* iff_expr = nullptr;
   };
-  /// Persistent edge-sensitive fanout for static `always`/`always_ff` top-level event waits
+  struct StaticEdgeFanoutBuckets {
+    std::vector<StaticEdgeWaiter> posedge;
+    std::vector<StaticEdgeWaiter> negedge;
+    std::vector<StaticEdgeWaiter> other;
+
+    [[nodiscard]] bool Empty() const noexcept {
+      return posedge.empty() && negedge.empty() && other.empty();
+    }
+    [[nodiscard]] size_t TotalSize() const noexcept {
+      return posedge.size() + negedge.size() + other.size();
+    }
+    template <typename Fn>
+    void ForEach(Fn&& fn) const {
+      for (const StaticEdgeWaiter& w : posedge) {
+        fn(w);
+      }
+      for (const StaticEdgeWaiter& w : negedge) {
+        fn(w);
+      }
+      for (const StaticEdgeWaiter& w : other) {
+        fn(w);
+      }
+    }
+  };
+  /// Persistent edge-split fanout for static `always`/`always_ff` top-level event waits
   /// (registered once at Kernel construction; zero per-edge push/pop churn).
-  std::vector<std::vector<StaticEdgeWaiter>> static_edge_fanout_;
+  std::vector<StaticEdgeFanoutBuckets> static_edge_fanout_;
+
+  /// Per-signal 1-byte hook bitmask gating `OnSignalChanged` fanout/observer probes.
+  static constexpr uint8_t kHookStaticFanout = 1u << 0;
+  static constexpr uint8_t kHookStaticEdge = 1u << 1;
+  static constexpr uint8_t kHookCondWaiter = 1u << 2;
+  static constexpr uint8_t kHookSampledClock = 1u << 3;
+  static constexpr uint8_t kHookSva = 1u << 4;
+  static constexpr uint8_t kHookEventCovOrClocking = 1u << 5;
+  static constexpr uint8_t kHookDynamicWaiterOrAssignForce = 1u << 6;
+  static constexpr uint8_t kHookGlsOrGateSwitch = 1u << 7;
+  std::vector<uint8_t> signal_hook_flags_;
+  bool in_comb_wave_commit_ = false;
+
+  void SetSignalHookFlag(SignalId sig, uint8_t flag) noexcept {
+    if (sig.IsValid() && sig.Index() < signal_hook_flags_.size()) {
+      signal_hook_flags_[sig.Index()] |= flag;
+    }
+  }
+
+  void SetAllSignalsHookFlag(uint8_t flag) noexcept {
+    for (uint8_t& f : signal_hook_flags_) {
+      f |= flag;
+    }
+  }
 
   struct DynamicWaiter {
     ProcessId proc = ProcessId::Invalid();
@@ -1368,7 +1416,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                 uint64_t now);
   Status RunParallelFfWave(const ir::SimDesign& design, StateBuffer& state,
                            const std::vector<ProcessId>& ff_wave, uint64_t now);
-  void FlushParallelCoverageAndBranches(uint32_t active_logs, bool k_way_merge_branches = true);
+  void FlushParallelCoverageAndBranches(uint32_t active_logs);
+  void RearmEventWaitProcesses(const ir::SimDesign& design, const std::vector<ProcessId>& wave);
   void CommitDirectLogWrite(const ir::SimDesign& design, StateBuffer& state,
                             const detail::SimWriteLog::DirectWrite& w);
   void CommitMergedCombLogs(const ir::SimDesign& design, StateBuffer& state, uint32_t active_logs);
@@ -1771,6 +1820,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void RebuildGcHvlProcs(const ir::SimDesign& design);
   void RegisterEventCovTrigger(const ir::SimDesign& design, uint32_t cg_handle, uint32_t cg_id);
   void RebuildEventCovBySignal(const ir::SimDesign& design);
+  void InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design);
+  void RebuildSignalHookFlags(const ir::SimDesign& design);
   void SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, StateBuffer& state);
   void RecordProcessProfile(ProcessId pid, uint64_t elapsed_ns) noexcept;
   void RecordConstraintProfile(std::string_view class_name, bool sat, uint64_t elapsed_ns);

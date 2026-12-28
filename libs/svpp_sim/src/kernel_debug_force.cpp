@@ -261,6 +261,7 @@ Status Kernel::Impl::ApplySvForce(const ir::SimDesign& design, StateBuffer& stat
         if (std::ranges::find(fans, sig) == fans.end()) {
           fans.push_back(sig);
         }
+        SetSignalHookFlag(dep, kHookDynamicWaiterOrAssignForce);
       }
     }
   }

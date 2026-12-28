@@ -13,6 +13,7 @@
 
 #include "sv/sema/elab.hpp"
 #include "sv/syntax/ast.hpp"
+#include "svpp/frontend/lower.hpp"
 
 namespace svpp::frontend::detail {
 

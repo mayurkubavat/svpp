@@ -36,53 +36,6 @@ namespace {
 constexpr uint32_t kParallelCostCutoff = 1024u;
 constexpr uint32_t kSpinPauseIters = 12000u;
 
-template <typename GetVecFn, typename VisitFn>
-void ForEachKWayMerged(const std::vector<SimWriteLog>& logs, uint32_t active_logs,
-                       GetVecFn&& get_vec, VisitFn&& visit) {
-  if (active_logs == 1u) {
-    for (const auto& item : get_vec(logs[0])) {
-      visit(item);
-    }
-    return;
-  }
-  bool any = false;
-  for (uint32_t p = 0; p < active_logs; ++p) {
-    if (!get_vec(logs[p]).empty()) {
-      any = true;
-      break;
-    }
-  }
-  if (!any) {
-    return;
-  }
-  constexpr uint32_t kStackMaxLogs = 64u;
-  std::array<size_t, kStackMaxLogs> pos_buf{};
-  std::vector<size_t> pos_heap;
-  size_t* pos = pos_buf.data();
-  if (active_logs > kStackMaxLogs) {
-    pos_heap.assign(active_logs, 0u);
-    pos = pos_heap.data();
-  }
-  while (true) {
-    uint32_t best_p = active_logs;
-    uint32_t best_raw = UINT32_MAX;
-    for (uint32_t p = 0; p < active_logs; ++p) {
-      const auto& vec = get_vec(logs[p]);
-      if (pos[p] < vec.size()) {
-        const uint32_t r = vec[pos[p]].proc.raw;
-        if (r < best_raw) {
-          best_raw = r;
-          best_p = p;
-        }
-      }
-    }
-    if (best_p == active_logs) {
-      break;
-    }
-    visit(get_vec(logs[best_p])[pos[best_p]++]);
-  }
-}
-
 inline void CpuRelax() noexcept {
 #if defined(__aarch64__) || defined(__arm64__)
   __builtin_arm_yield();
@@ -212,23 +165,13 @@ void Kernel::Impl::CommitDirectLogWrite(const ir::SimDesign& design, StateBuffer
   }
 }
 
-void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs,
-                                                    bool k_way_merge_branches) {
+void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs) {
   for (uint32_t p = 0; p < active_logs; ++p) {
     xprop_merges += parallel_logs[p].xprop_merges;
     fastpath_eval_count += parallel_logs[p].fastpath_evals;
-  }
-  if (!k_way_merge_branches) {
-    for (uint32_t p = 0; p < active_logs; ++p) {
-      for (const auto& w : parallel_logs[p].qualifier_warnings) {
-        EmitStdout(w.text);
-      }
+    for (const auto& w : parallel_logs[p].qualifier_warnings) {
+      EmitStdout(w.text);
     }
-  } else {
-    ForEachKWayMerged(
-        parallel_logs, active_logs,
-        [](const SimWriteLog& l) -> const auto& { return l.qualifier_warnings; },
-        [&](const SimWriteLog::StagedWarning& w) { EmitStdout(w.text); });
   }
   if (owner_kernel_ == nullptr) {
     return;
@@ -247,40 +190,65 @@ void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs,
     }
   }
   if (WantsBranchDecisions()) {
-    if (!k_way_merge_branches) {
-      for (uint32_t p = 0; p < active_logs; ++p) {
-        for (const auto& sb : parallel_logs[p].branch_decisions) {
-          owner_kernel_->hook_->OnBranchDecision(sb.decision);
-        }
+    for (uint32_t p = 0; p < active_logs; ++p) {
+      for (const auto& sb : parallel_logs[p].branch_decisions) {
+        owner_kernel_->hook_->OnBranchDecision(sb.decision);
       }
-      return;
     }
-    ForEachKWayMerged(
-        parallel_logs, active_logs,
-        [](const SimWriteLog& l) -> const auto& { return l.branch_decisions; },
-        [&](const SimWriteLog::StagedBranch& sb) {
-          owner_kernel_->hook_->OnBranchDecision(sb.decision);
-        });
+  }
+}
+
+void Kernel::Impl::RearmEventWaitProcesses(const ir::SimDesign& design,
+                                           const std::vector<ProcessId>& wave) {
+  for (ProcessId pid : wave) {
+    if (!pid.IsValid() || pid.Index() >= design.processes.size()) {
+      continue;
+    }
+    const ir::SimProcess& proc = design.processes[pid.Index()];
+    if (proc.kind != ir::SimProcessKind::kAlways && proc.kind != ir::SimProcessKind::kAlwaysFf) {
+      continue;
+    }
+    const auto* ew =
+        (proc.body != nullptr) ? std::get_if<ir::EventWaitIrStmt>(&proc.body->node) : nullptr;
+    if (ew == nullptr) {
+      continue;
+    }
+    ProcRuntime& pr = procs[pid.Index()];
+    BlockProcess(pid, ProcWaitKind::kEvent);
+    pr.pending_ambiguous_edge = false;
+    pr.pending_definite_edge = false;
+    if (pr.uses_static_edge_fanout) {
+      pr.waiting_on_static_event = true;
+    } else {
+      for (const ir::Sensitivity& ev : ew->events) {
+        RegisterDynamicWaiter(pid, ev.signal, ev.edge, ev.iff_expr.get());
+      }
+    }
   }
 }
 
 void Kernel::Impl::CommitMergedCombLogs(const ir::SimDesign& design, StateBuffer& state,
                                         uint32_t active_logs) {
-  ForEachKWayMerged(
-      parallel_logs, active_logs,
-      [](const SimWriteLog& l) -> const auto& { return l.direct_writes; },
-      [&](const SimWriteLog::DirectWrite& w) { CommitDirectLogWrite(design, state, w); });
-  ForEachKWayMerged(
-      parallel_logs, active_logs, [](const SimWriteLog& l) -> const auto& { return l.net_writes; },
-      [&](const SimWriteLog::NetDriverWrite& w) {
-        CommitNetDriverWrite(design, state, w.net, w.driver, w.value, w.proc);
-      });
-  ForEachKWayMerged(
-      parallel_logs, active_logs,
-      [](const SimWriteLog& l) -> const auto& { return l.array_writes; },
-      [&](const SimWriteLog::ArrayWrite& w) {
-        CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
-      });
+  // Workers always receive contiguous slices in deterministic order, so concatenating
+  // logs `0..active_logs-1` commits in exact O(N) order without k-way merge overhead.
+  const bool prev_comb_commit = in_comb_wave_commit_;
+  in_comb_wave_commit_ = true;
+  for (uint32_t p = 0; p < active_logs; ++p) {
+    for (const auto& w : parallel_logs[p].direct_writes) {
+      CommitDirectLogWrite(design, state, w);
+    }
+  }
+  for (uint32_t p = 0; p < active_logs; ++p) {
+    for (const auto& w : parallel_logs[p].net_writes) {
+      CommitNetDriverWrite(design, state, w.net, w.driver, w.value, w.proc);
+    }
+  }
+  for (uint32_t p = 0; p < active_logs; ++p) {
+    for (const auto& w : parallel_logs[p].array_writes) {
+      CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
+    }
+  }
+  in_comb_wave_commit_ = prev_comb_commit;
 }
 
 Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBuffer& state,
@@ -364,24 +332,11 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
       return std::unexpected(werr->second);
     }
   }
-  FlushParallelCoverageAndBranches(nparts, /*k_way_merge_branches=*/false);
-  // Chunk w holds statements [begin_w..end_w), so iterating p=0..nparts-1 commits in exact order
-  // matching `CommitMergedCombLogs` (all direct writes, then net writes, then array writes).
-  for (uint32_t p = 0; p < nparts; ++p) {
-    for (const auto& w : parallel_logs[p].direct_writes) {
-      CommitDirectLogWrite(design, state, w);
-    }
+  FlushParallelCoverageAndBranches(nparts);
+  if (proc.kind == ir::SimProcessKind::kAlways) {
+    RearmEventWaitProcesses(design, std::vector<ProcessId>{pid});
   }
-  for (uint32_t p = 0; p < nparts; ++p) {
-    for (const auto& w : parallel_logs[p].net_writes) {
-      CommitNetDriverWrite(design, state, w.net, w.driver, w.value, w.proc);
-    }
-  }
-  for (uint32_t p = 0; p < nparts; ++p) {
-    for (const auto& w : parallel_logs[p].array_writes) {
-      CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
-    }
-  }
+  CommitMergedCombLogs(design, state, nparts);
   return OkStatus();
 }
 
@@ -452,13 +407,14 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       }
     }
     FlushParallelCoverageAndBranches(1u);
+    RearmEventWaitProcesses(design, comb_wave);
     CommitMergedCombLogs(design, state, 1u);
     return OkStatus();
   }
 
-  // `comb_wave` is already sorted by ascending ProcessId above so every worker's write log is
-  // naturally ascending by ProcessId.
-
+  // `comb_wave` is already sorted by ascending ProcessId above. Partition it into contiguous
+  // cost-weighted prefix-sum slices so worker `w` owns strictly lower ProcessIds than `w + 1`
+  // and write logs concatenate deterministically in O(N) without k-way merge overhead.
   const uint32_t nparts = plan.num_partitions;
   if (parallel_per_part.size() < nparts) {
     parallel_per_part.resize(nparts);
@@ -467,33 +423,36 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
     parallel_per_part[p].clear();
     parallel_logs[p].Clear();
   }
-  // Dynamic greedy weight balancing across active processes in this wave (preserving ProcessId
-  // order).
-  std::array<uint64_t, 64u> load_buf{};
-  std::vector<uint64_t> load_heap;
-  uint64_t* wave_load = load_buf.data();
-  if (nparts > 64u) {
-    load_heap.assign(nparts, 0u);
-    wave_load = load_heap.data();
-  }
-  for (ProcessId pid : comb_wave) {
-    uint32_t best = 0u;
-    for (uint32_t p = 1u; p < nparts; ++p) {
-      if (wave_load[p] < wave_load[best]) {
-        best = p;
-      }
-    }
-    parallel_per_part[best].push_back(pid);
-    wave_load[best] += plan.process_cost[pid.Index()];
-  }
+  const uint32_t max_workers = std::min<uint32_t>(nparts, static_cast<uint32_t>(comb_wave.size()));
   uint32_t active_workers = 0u;
-  for (uint32_t p = 0; p < nparts; ++p) {
-    if (!parallel_per_part[p].empty()) {
-      if (active_workers != p) {
-        parallel_per_part[active_workers].swap(parallel_per_part[p]);
-      }
+  size_t cursor = 0u;
+  uint64_t prefix_cost = 0u;
+  for (uint32_t w = 0u; w < max_workers && cursor < comb_wave.size(); ++w) {
+    if (w + 1u == max_workers) {
+      parallel_per_part[active_workers].assign(comb_wave.begin() + static_cast<ptrdiff_t>(cursor),
+                                               comb_wave.end());
+      cursor = comb_wave.size();
       ++active_workers;
+      break;
     }
+    const uint64_t target_prefix =
+        (total_cost * static_cast<uint64_t>(w + 1u)) / static_cast<uint64_t>(max_workers);
+    const size_t start = cursor;
+    while (cursor < comb_wave.size()) {
+      const uint64_t next_cost = plan.process_cost[comb_wave[cursor].Index()];
+      if (cursor > start && prefix_cost + next_cost > target_prefix &&
+          (prefix_cost + next_cost - target_prefix) > (target_prefix - prefix_cost)) {
+        break;
+      }
+      prefix_cost += next_cost;
+      ++cursor;
+      if (prefix_cost >= target_prefix) {
+        break;
+      }
+    }
+    parallel_per_part[active_workers].assign(comb_wave.begin() + static_cast<ptrdiff_t>(start),
+                                             comb_wave.begin() + static_cast<ptrdiff_t>(cursor));
+    ++active_workers;
   }
 
   EnsureWavePoolInitialized();
@@ -577,6 +536,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
   }
 
   FlushParallelCoverageAndBranches(active_workers);
+  RearmEventWaitProcesses(design, comb_wave);
   CommitMergedCombLogs(design, state, active_workers);
   return OkStatus();
 }
@@ -738,7 +698,7 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
   }
 
   // Flush coverage and staged branch decisions in exact `ff_wave` arrival order (matching scalar).
-  FlushParallelCoverageAndBranches(active_workers, /*k_way_merge_branches=*/false);
+  FlushParallelCoverageAndBranches(active_workers);
 
   // Workers processed contiguous chunks of `ff_wave`, so concatenating p=0..active-1
   // preserves the exact wave execution order of NBA writes!
@@ -763,22 +723,8 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
     }
   }
 
-  // Re-arm each pure `always_ff` process on its static `EventWaitIrStmt` sensitivity list.
-  for (ProcessId pid : ff_wave) {
-    const ir::SimProcess& proc = design.processes[pid.Index()];
-    const auto& ew = std::get<ir::EventWaitIrStmt>(proc.body->node);
-    ProcRuntime& pr = procs[pid.Index()];
-    BlockProcess(pid, ProcWaitKind::kEvent);
-    pr.pending_ambiguous_edge = false;
-    pr.pending_definite_edge = false;
-    if (pr.uses_static_edge_fanout) {
-      pr.waiting_on_static_event = true;
-    } else {
-      for (const ir::Sensitivity& ev : ew.events) {
-        RegisterDynamicWaiter(pid, ev.signal, ev.edge, ev.iff_expr.get());
-      }
-    }
-  }
+  // Re-arm each pure `always_ff` / level-NBA latch process on its static `EventWaitIrStmt`.
+  RearmEventWaitProcesses(design, ff_wave);
   return OkStatus();
 }
 

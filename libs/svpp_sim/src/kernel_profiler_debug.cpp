@@ -442,7 +442,7 @@ HungProcessReport Kernel::InspectHungProcesses() const {
   // mailboxes, cond waiters, and wait_order waiters.
   std::unordered_map<uint32_t, std::string> wait_desc;
   for (size_t si = 0; si < impl_->static_edge_fanout_.size() && si < design_.signals.size(); ++si) {
-    for (const auto& w : impl_->static_edge_fanout_[si]) {
+    impl_->static_edge_fanout_[si].ForEach([&](const auto& w) {
       if (w.proc.IsValid() && w.proc.Index() < impl_->procs.size() &&
           impl_->procs[w.proc.Index()].waiting_on_static_event) {
         const std::string item =
@@ -453,7 +453,7 @@ HungProcessReport Kernel::InspectHungProcesses() const {
         }
         s += item;
       }
-    }
+    });
   }
   for (size_t si = 0; si < impl_->dynamic_waiters.size() && si < design_.signals.size(); ++si) {
     for (const auto& w : impl_->dynamic_waiters[si]) {

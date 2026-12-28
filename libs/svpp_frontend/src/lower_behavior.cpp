@@ -395,13 +395,20 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
       continue;
     }
     if (celab.decl != nullptr && celab.decl->is_primitive) {
+      scopes_[child_sidx].cached_port_conn_map.reset();
       SVPP_RETURN_IF_ERROR(handle_err(LowerUdpInstance(sidx, child_sidx)));
       continue;
     }
     const ScopedGenCtx child_gen_guard(active_gen_ctx_, active_gen_scope_, celab.gen_ctx.get(),
                                        sidx);
     const lang::ModuleInstDecl& iast = *celab.inst_ast;
-    const auto pmap = BuildPortConnMap(iast, celab.Ports());
+    std::unordered_map<std::string, PortConnEntry> pmap;
+    if (scopes_[child_sidx].cached_port_conn_map.has_value()) {
+      pmap = std::move(*scopes_[child_sidx].cached_port_conn_map);
+      scopes_[child_sidx].cached_port_conn_map.reset();
+    } else {
+      pmap = BuildPortConnMap(iast, celab.Ports());
+    }
 
     for (const lang::ElaboratedSignal& port : celab.Ports()) {
       if ((port.port_dir == lang::PortDir::kInout &&

@@ -367,6 +367,7 @@ void Kernel::Impl::ApplyProcAssign(const ir::SimDesign& design, StateBuffer& sta
       if (std::ranges::find(fans, sig) == fans.end()) {
         fans.push_back(sig);
       }
+      SetSignalHookFlag(dep, kHookDynamicWaiterOrAssignForce);
     }
   }
   const ir::SimSignal& meta = design.signals[sig.Index()];

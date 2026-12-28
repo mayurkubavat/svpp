@@ -139,6 +139,23 @@ bool IsParallelSafeExpr(const SimDesign& design, const PureSubInfo& subs, const 
             }
           }
           return true;
+        } else if constexpr (std::is_same_v<T, SysFuncIrExpr>) {
+          switch (node.kind) {
+            case SysFuncKind::kIsUnknown:
+            case SysFuncKind::kOneHot:
+            case SysFuncKind::kOneHot0:
+            case SysFuncKind::kCountOnes:
+            case SysFuncKind::kClog2:
+            case SysFuncKind::kSigned:
+            case SysFuncKind::kUnsigned:
+            case SysFuncKind::kBits:
+              if (node.args.size() != 1u || node.args[0] == nullptr) {
+                return false;
+              }
+              return IsParallelSafeExpr(design, subs, *node.args[0], allow_locals, cost);
+            default:
+              return false;
+          }
         } else if constexpr (std::is_same_v<T, FuncCallIrExpr>) {
           if (node.preserve_this || node.subprogram_id >= subs.eligible.size() ||
               !subs.eligible[node.subprogram_id]) {
@@ -453,6 +470,21 @@ bool CollectExprReadSignals(const IrExpr& expr, std::unordered_set<uint32_t>& si
             }
           }
           return true;
+        } else if constexpr (std::is_same_v<T, SysFuncIrExpr>) {
+          switch (node.kind) {
+            case SysFuncKind::kIsUnknown:
+            case SysFuncKind::kOneHot:
+            case SysFuncKind::kOneHot0:
+            case SysFuncKind::kCountOnes:
+            case SysFuncKind::kClog2:
+            case SysFuncKind::kSigned:
+            case SysFuncKind::kUnsigned:
+            case SysFuncKind::kBits:
+              return node.args.size() == 1u && node.args[0] != nullptr &&
+                     CollectExprReadSignals(*node.args[0], sigs, arrs);
+            default:
+              return false;
+          }
         } else {
           // Reject `FuncCallIrExpr` and other opaque nodes so block-splitting never violates RAW.
           return false;
@@ -672,6 +704,12 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
             plan.parallel_block_split[i] =
                 IsSplittableIndependentCombStmt(ew->body.get(), !proc.locals.empty(), comb_cost);
             cost = comb_cost;
+          } else {
+            uint32_t latch_cost = 1u;
+            if (IsParallelSafePureStmt(design, subs, *ew->body, true, latch_cost)) {
+              plan.parallel_ff_eligible[i] = true;
+              cost = latch_cost;
+            }
           }
         } else if (IsParallelSafePureStmt(design, subs, *ew->body, true, cost)) {
           plan.parallel_ff_eligible[i] = true;

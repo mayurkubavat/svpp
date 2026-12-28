@@ -95,7 +95,7 @@ void Kernel::Impl::MaybeEmitPhaseHeartbeat(uint64_t sim_now) {
   if (!cached_static_edge_waiter_entries_.has_value()) {
     size_t total = 0u;
     for (const auto& slist : static_edge_fanout_) {
-      total += slist.size();
+      total += slist.TotalSize();
     }
     cached_static_edge_waiter_entries_ = total;
   }
@@ -145,6 +145,7 @@ void Kernel::Impl::RegisterDynamicWaiter(ProcessId pid, SignalId sig, ir::IrEdge
       .edge = edge,
       .iff_expr = iff_expr,
   });
+  SetSignalHookFlag(sig, kHookDynamicWaiterOrAssignForce);
 }
 
 void Kernel::Impl::ClearProcessDynamicWaitsAfterWake(ProcessId pid) {
@@ -186,6 +187,7 @@ void Kernel::Impl::RegisterEventCovTrigger(const ir::SimDesign& design, uint32_t
     if (!dup) {
       bucket.push_back(trig);
     }
+    SetSignalHookFlag(sens.signal, kHookEventCovOrClocking);
   }
 }
 
@@ -290,10 +292,124 @@ void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, S
     }
   }
 
-  // 2.3: Rebuild HVL-capable process list and adaptive GC threshold.
+  // 2.3: Rebuild HVL-capable process list, cond subscriptions, and 1-byte signal hook bitmask.
   cached_static_edge_waiter_entries_.reset();
   RebuildGcHvlProcs(design);
   RebuildCondWaiterSubscriptions(design);
+  RebuildSignalHookFlags(design);
+}
+
+void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
+  sva_by_clock.assign(design.signals.size(), {});
+  auto reg_sva_clk = [&](uint32_t aid, SignalId c, ir::IrEdge edge) {
+    if (!c.IsValid() || c.Index() >= sva_by_clock.size()) {
+      return;
+    }
+    SvaClockBuckets& sb = sva_by_clock[c.Index()];
+    if (edge == ir::IrEdge::kPosedge) {
+      if (std::ranges::find(sb.posedge, aid) == sb.posedge.end()) {
+        sb.posedge.push_back(aid);
+      }
+    } else if (edge == ir::IrEdge::kNegedge) {
+      if (std::ranges::find(sb.negedge, aid) == sb.negedge.end()) {
+        sb.negedge.push_back(aid);
+      }
+    } else {
+      const std::pair<uint32_t, ir::IrEdge> entry{aid, edge};
+      if (std::ranges::find(sb.other, entry) == sb.other.end()) {
+        sb.other.push_back(entry);
+      }
+    }
+  };
+  for (uint32_t i = 0; i < design.assertions.size(); ++i) {
+    const ir::SimConcurrentAssert& a = design.assertions[i];
+    reg_sva_clk(i, a.clock_sig, a.clock_edge);
+    for (const ir::SvaClockEvent& ec : a.extra_clocks) {
+      reg_sva_clk(i, ec.sig, ec.edge);
+    }
+  }
+
+  static_edge_fanout_.assign(design.signals.size(), {});
+  for (size_t i = 0; i < design.processes.size(); ++i) {
+    const ir::SimProcess& proc = design.processes[i];
+    if ((proc.kind != ir::SimProcessKind::kAlways && proc.kind != ir::SimProcessKind::kAlwaysFf) ||
+        proc.body == nullptr) {
+      continue;
+    }
+    const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+    if (ew == nullptr || ew->events.empty() || !ew->dynamic_events.empty() ||
+        ew->sequence_monitor.has_value()) {
+      continue;
+    }
+    ProcRuntime& pr = procs[i];
+    pr.uses_static_edge_fanout = true;
+    pr.static_event_wait_stmt = proc.body.get();
+    for (const ir::Sensitivity& ev : ew->events) {
+      if (!ev.signal.IsValid() || ev.signal.Index() >= static_edge_fanout_.size()) {
+        continue;
+      }
+      StaticEdgeFanoutBuckets& b = static_edge_fanout_[ev.signal.Index()];
+      const StaticEdgeWaiter sw{
+          .proc = proc.id,
+          .edge = ev.edge,
+          .iff_expr = ev.iff_expr.get(),
+      };
+      if (ev.edge == ir::IrEdge::kPosedge) {
+        b.posedge.push_back(sw);
+      } else if (ev.edge == ir::IrEdge::kNegedge) {
+        b.negedge.push_back(sw);
+      } else {
+        b.other.push_back(sw);
+      }
+    }
+  }
+  auto is_par_ff = [&](const StaticEdgeWaiter& w) noexcept {
+    return w.proc.IsValid() && w.proc.Index() < plan.parallel_ff_eligible.size() &&
+           plan.parallel_ff_eligible[w.proc.Index()];
+  };
+  for (StaticEdgeFanoutBuckets& b : static_edge_fanout_) {
+    std::ranges::stable_partition(b.posedge, is_par_ff);
+    std::ranges::stable_partition(b.negedge, is_par_ff);
+    std::ranges::stable_partition(b.other, is_par_ff);
+  }
+  RebuildSignalHookFlags(design);
+}
+
+void Kernel::Impl::RebuildSignalHookFlags(const ir::SimDesign& design) {
+  const size_t n = design.signals.size();
+  signal_hook_flags_.assign(n, 0u);
+  const uint8_t base_gls =
+      (gls_timing != nullptr || gate_switch != nullptr) ? kHookGlsOrGateSwitch : 0u;
+  for (size_t i = 0; i < n; ++i) {
+    uint8_t f = base_gls;
+    if (i < static_fanout.size() && !static_fanout[i].empty()) {
+      f |= kHookStaticFanout;
+    }
+    if (i < static_edge_fanout_.size() && !static_edge_fanout_[i].Empty()) {
+      f |= kHookStaticEdge;
+    }
+    if (i < cond_waiters_by_sig_.size() && !cond_waiters_by_sig_[i].empty()) {
+      f |= kHookCondWaiter;
+    }
+    if (i < tracked_sample_clocks.size() && !tracked_sample_clocks[i].empty()) {
+      f |= kHookSampledClock;
+    }
+    if ((i < sva_by_clock.size() && !sva_by_clock[i].Empty()) ||
+        (i < sva_by_async_abort.size() && !sva_by_async_abort[i].empty())) {
+      f |= kHookSva;
+    }
+    if ((i < event_cov_by_signal_.size() && !event_cov_by_signal_[i].empty()) ||
+        (i < clockings_by_signal.size() && !clockings_by_signal[i].empty()) ||
+        (i < has_pending_cycle_drive.size() && has_pending_cycle_drive[i] != 0u)) {
+      f |= kHookEventCovOrClocking;
+    }
+    if ((i < dynamic_waiters.size() && !dynamic_waiters[i].empty()) ||
+        (i < proc_assign_fanout.size() && !proc_assign_fanout[i].empty()) ||
+        (i < force_fanout.size() && !force_fanout[i].empty())) {
+      f |= kHookDynamicWaiterOrAssignForce;
+    }
+    signal_hook_flags_[i] = f;
+  }
 }
 
 namespace detail {

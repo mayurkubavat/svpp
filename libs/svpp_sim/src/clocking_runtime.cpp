@@ -605,6 +605,7 @@ void Kernel::Impl::ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuf
     has_pending_cycle_drive.resize(clk_sig.Index() + 1u, 0u);
   }
   has_pending_cycle_drive[clk_sig.Index()] = 1u;
+  SetSignalHookFlag(clk_sig, kHookEventCovOrClocking);
   pending_cycle_drives_by_clk[clk_sig.raw].push_back(PendingCycleDrive{.clk_sig = clk_sig,
                                                                        .clk_edge = clk_edge,
                                                                        .remaining_cycles = cycles,

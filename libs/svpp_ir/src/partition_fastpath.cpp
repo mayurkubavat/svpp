@@ -325,6 +325,21 @@ bool IsPureSubExpr(const SimDesign& design, const IrExpr& expr, std::vector<SubV
             }
           }
           return true;
+        } else if constexpr (std::is_same_v<T, SysFuncIrExpr>) {
+          switch (node.kind) {
+            case SysFuncKind::kIsUnknown:
+            case SysFuncKind::kOneHot:
+            case SysFuncKind::kOneHot0:
+            case SysFuncKind::kCountOnes:
+            case SysFuncKind::kClog2:
+            case SysFuncKind::kSigned:
+            case SysFuncKind::kUnsigned:
+            case SysFuncKind::kBits:
+              return node.args.size() == 1u && node.args[0] != nullptr &&
+                     IsPureSubExpr(design, *node.args[0], visit, pure_subs, sub_costs, cost);
+            default:
+              return false;
+          }
         } else if constexpr (std::is_same_v<T, FuncCallIrExpr>) {
           if (node.preserve_this || node.subprogram_id >= design.subprograms.size()) {
             return false;

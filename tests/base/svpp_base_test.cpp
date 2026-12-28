@@ -499,5 +499,208 @@ TEST(DiagnosticTest, HumanJsonAndSarifRenderersWithSnippetsCaretsAndMacroStack) 
   yyjson_doc_free(sdoc);
 }
 
+TEST(StateBufferTest, LazyForcePlanesZeroAllocUntilFirstForce) {
+  StateBuffer state;
+  state.ReserveSignals(4u, 8u);
+  const SignalId s1 = state.AddSignal(8, false, true, Logic4::FromU64(8, 0xA5u));
+  const SignalId s2 = state.AddSignal(80, false, true, Logic4::AllX(80));
+  const SignalId s3 = state.AddSignal(32, false, false, Logic4::FromU64(32, 0x12345678u, false));
+  ASSERT_TRUE(s1.IsValid() && s2.IsValid() && s3.IsValid());
+
+  // Force planes remain unallocated until first Force/ForceSlice call.
+  EXPECT_TRUE(state.ForceMaskWords().empty());
+  EXPECT_FALSE(state.HasAnyActiveForce());
+  EXPECT_EQ(state.ForcedSignalCount(), 0u);
+  EXPECT_FALSE(state.IsForced(s1));
+  EXPECT_FALSE(state.Release(s1).value());
+  EXPECT_FALSE(state.ReleaseSlice(s1, 0, 4).value());
+  EXPECT_TRUE(state.ForceMaskWords().empty());
+
+  auto cert = state.BuildLayoutCertificate();
+  ASSERT_TRUE(cert.has_value()) << cert.error().Format();
+  EXPECT_TRUE(cert->Covers(state));
+
+  // Reads and deposits work cleanly with empty force planes.
+  EXPECT_EQ(state.ReadEffective(s1).value().ToU64(), 0xA5u);
+  EXPECT_EQ(state.ReadEffectiveBit(s1, 0), Bit4::kOne);
+  EXPECT_EQ(state.ReadEffectiveBit(s1, 1), Bit4::kZero);
+  EXPECT_TRUE(state.HasUnknown(s2));
+  EXPECT_FALSE(state.HasUnknown(s1));
+  EXPECT_EQ(state.ReadEffectiveWordUnchecked(s1).first, 0xA5u);
+  EXPECT_TRUE(state.DepositWordUnchecked(s1, 0x5Au, 0x0Fu));
+  EXPECT_EQ(state.ReadEffectiveWordUnchecked(s1), (std::pair<uint32_t, uint32_t>{0x5Au, 0x0Fu}));
+
+  Logic4 prev;
+  Logic4 next;
+  ASSERT_TRUE(state.DepositWithChange(s1, Logic4::FromU64(8, 0x3Cu), prev, next).value());
+  EXPECT_EQ(next.ToU64(), 0x3Cu);
+  EXPECT_TRUE(state.ForceMaskWords().empty());
+
+  // Copy/Sync between unforced buffers preserves empty force planes.
+  state.EnableDirtyTracking(true);
+  StateBuffer copy;
+  copy.CopyAllPlanesFrom(state);
+  EXPECT_TRUE(copy.ForceMaskWords().empty());
+  EXPECT_EQ(copy, state);
+  ASSERT_TRUE(state.Deposit(s3, Logic4::FromU64(32, 0xCAFEBABEu, false)).value());
+  EXPECT_EQ(copy.SyncSignalPlanesFrom(state), 1u);
+  EXPECT_TRUE(copy.ForceMaskWords().empty());
+  EXPECT_EQ(copy, state);
+
+  // First Force lazily allocates all 3 force planes and preserves 4-state semantics.
+  const Logic4 force_4s = Logic4::FromWordPair(8, false, 0xF0u, 0x0Fu);  // upper=1, lower=X
+  ASSERT_TRUE(state.Force(s1, force_4s).value());
+  EXPECT_EQ(state.ForceMaskWords().size(), state.ValWords().size());
+  EXPECT_TRUE(state.HasAnyActiveForce());
+  EXPECT_TRUE(state.IsForced(s1));
+  EXPECT_EQ(state.ForcedSignalCount(), 1u);
+  EXPECT_EQ(state.ReadEffective(s1).value(), force_4s);
+  EXPECT_EQ(state.ReadDriven(s1).value().ToU64(), 0x3Cu);
+  EXPECT_TRUE(cert->Covers(state));
+
+  // Sync from forced -> unforced allocates destination force planes accurately.
+  EXPECT_EQ(copy.SyncSignalPlanesFrom(state), 1u);
+  EXPECT_TRUE(copy.IsForced(s1));
+  EXPECT_EQ(copy.ReadEffective(s1).value(), force_4s);
+  EXPECT_EQ(copy, state);
+
+  // Release restores driven value; empty and all-zero force planes compare equal.
+  ASSERT_TRUE(state.Release(s1).value());
+  EXPECT_FALSE(state.HasAnyActiveForce());
+  EXPECT_FALSE(state.IsForced(s1));
+  EXPECT_EQ(state.ReadEffective(s1).value().ToU64(), 0x3Cu);
+  EXPECT_EQ(copy.SyncSignalPlanesFrom(state), 1u);
+  EXPECT_FALSE(copy.IsForced(s1));
+
+  StateBuffer fresh;
+  fresh.CopySignalPlanesFrom(state);
+  EXPECT_TRUE(fresh.ForceMaskWords().empty());
+  EXPECT_FALSE(state.ForceMaskWords().empty());
+  EXPECT_EQ(fresh, state);
+
+  // Sync from unforced (empty force planes) -> forced destination clears destination forces.
+  ASSERT_TRUE(copy.Force(s1, Logic4::FromU64(8, 0xFFu)).value());
+  ASSERT_TRUE(copy.IsForced(s1));
+  fresh.EnableDirtyTracking(true);
+  ASSERT_TRUE(fresh.Deposit(s1, Logic4::FromU64(8, 0x11u)).value());
+  (void)copy.SyncSignalPlanesFrom(fresh);
+  EXPECT_FALSE(copy.IsForced(s1));
+  EXPECT_EQ(copy.ReadEffective(s1).value().ToU64(), 0x11u);
+}
+
+TEST(StateBufferTest, LazyPerArrayBackingZeroAllocUntilFirstWrite) {
+  StateBuffer buf;
+  constexpr uint32_t kElems = 1'000'000u;
+  const ArrayId big = buf.AddArray(32, kElems, false, true, Logic4::AllX(32));
+  ASSERT_TRUE(big.IsValid());
+
+  // Untouched 1M-word (4 MB/plane) array allocates zero backing words.
+  EXPECT_TRUE(buf.ArrayValWords().empty());
+  EXPECT_TRUE(buf.ArrayXzWords().empty());
+  EXPECT_FALSE(buf.ArrayLayouts()[big.Index()].storage_allocated);
+
+  auto cert = buf.BuildLayoutCertificate();
+  ASSERT_TRUE(cert.has_value()) << cert.error().Format();
+  EXPECT_TRUE(cert->Covers(buf));
+
+  // O(1) reads return AllX without triggering allocation.
+  for (uint32_t idx : {0u, 424242u, kElems - 1u}) {
+    auto v = buf.ReadArrayElem(big, idx);
+    ASSERT_TRUE(v.has_value());
+    EXPECT_EQ(*v, Logic4::AllX(32));
+  }
+  EXPECT_TRUE(buf.ArrayValWords().empty());
+
+  // Writing the init value itself is a no-op and does not allocate.
+  EXPECT_FALSE(buf.WriteArrayElem(big, 123u, Logic4::AllX(32)).value());
+  EXPECT_TRUE(buf.ArrayValWords().empty());
+
+  // CopyAllPlanesFrom and SyncAllPlanesFrom preserve lazy backing on untouched arrays.
+  buf.EnableDirtyTracking(true);
+  StateBuffer preponed;
+  preponed.CopyAllPlanesFrom(buf);
+  EXPECT_TRUE(preponed.ArrayValWords().empty());
+  EXPECT_EQ(preponed.ReadArrayElem(big, 0u).value(), Logic4::AllX(32));
+  EXPECT_EQ(preponed, buf);
+
+  // Add a small eagerly-allocated array AFTER the lazy array to test out-of-order materialization.
+  const ArrayId small = buf.AddArray(32, 4u, false, true, Logic4::FromU64(32, 0x11223344u));
+  ASSERT_TRUE(small.IsValid());
+  EXPECT_EQ(buf.ArrayValWords().size(), 4u);
+  preponed.CopyAllPlanesFrom(buf);
+  EXPECT_EQ(preponed.ArrayValWords().size(), 4u);
+  buf.ResetDirtyTracking();
+
+  // First non-default write to `big` materializes backing cleanly; unwritten entries stay AllX.
+  const Logic4 written = Logic4::FromU64(32, 0xDEADBEEFu);
+  ASSERT_TRUE(buf.WriteArrayElem(big, 424242u, written).value());
+  EXPECT_TRUE(buf.ArrayLayouts()[big.Index()].storage_allocated);
+  EXPECT_EQ(buf.ArrayValWords().size(), 4u + kElems);
+  EXPECT_EQ(buf.ReadArrayElem(big, 424242u).value(), written);
+  EXPECT_EQ(buf.ReadArrayElem(big, 0u).value(), Logic4::AllX(32));
+  EXPECT_EQ(buf.ReadArrayElem(big, 424241u).value(), Logic4::AllX(32));
+  EXPECT_EQ(buf.ReadArrayElem(big, kElems - 1u).value(), Logic4::AllX(32));
+  EXPECT_EQ(buf.ReadArrayElem(small, 2u).value().ToU64(), 0x11223344u);
+
+  // Layout certificate succeeds even when lazy array materialized after small array.
+  auto cert_after = buf.BuildLayoutCertificate();
+  ASSERT_TRUE(cert_after.has_value()) << cert_after.error().Format();
+  EXPECT_TRUE(cert_after->Covers(buf));
+
+  // SyncAllPlanesFrom propagates first materialization and subsequent incremental element writes.
+  (void)preponed.SyncAllPlanesFrom(buf, true);
+  EXPECT_EQ(preponed, buf);
+  EXPECT_EQ(preponed.ReadArrayElem(big, 424242u).value(), written);
+
+  const Logic4 written2 = Logic4::FromU64(32, 0x13579BDFu);
+  ASSERT_TRUE(buf.WriteArrayElem(big, 7u, written2).value());
+  (void)preponed.SyncAllPlanesFrom(buf, true);
+  EXPECT_EQ(preponed, buf);
+  EXPECT_EQ(preponed.ReadArrayElem(big, 7u).value(), written2);
+  EXPECT_EQ(preponed.ReadArrayElem(big, 424242u).value(), written);
+  EXPECT_EQ(preponed.ReadArrayElem(big, 8u).value(), Logic4::AllX(32));
+
+  // Unallocated lazy arrays with identical geometry but different init values must sync cleanly.
+  StateBuffer lazy_x;
+  StateBuffer lazy_z;
+  const ArrayId ax = lazy_x.AddArray(32, 2048u, false, true, Logic4::AllX(32));
+  const ArrayId az = lazy_z.AddArray(32, 2048u, false, true, Logic4::Zero(32));
+  ASSERT_TRUE(ax.IsValid() && az.IsValid());
+  lazy_x.EnableDirtyTracking(true);
+  lazy_z.CopyAllPlanesFrom(lazy_x);
+  EXPECT_EQ(lazy_z, lazy_x);
+  EXPECT_EQ(lazy_z.ReadArrayElem(az, 0u).value(), Logic4::AllX(32));
+
+  StateBuffer lazy_zero_src;
+  (void)lazy_zero_src.AddArray(32, 2048u, false, true, Logic4::Zero(32));
+  lazy_zero_src.EnableDirtyTracking(true);
+  lazy_zero_src.ResetDirtyTracking();
+  (void)lazy_z.SyncAllPlanesFrom(lazy_zero_src, true);
+  EXPECT_EQ(lazy_z, lazy_zero_src);
+  EXPECT_EQ(lazy_z.ReadArrayElem(az, 0u).value(), Logic4::Zero(32));
+
+  // Allocated-but-all-zero force planes on src must still clear stale dst forces outside dirty set.
+  StateBuffer fsrc;
+  StateBuffer fdst;
+  const SignalId fs0 = fsrc.AddSignal(32, false, true, Logic4::FromU64(32, 1u));
+  const SignalId fs1 = fsrc.AddSignal(32, false, true, Logic4::FromU64(32, 2u));
+  (void)fdst.AddSignal(32, false, true, Logic4::FromU64(32, 1u));
+  (void)fdst.AddSignal(32, false, true, Logic4::FromU64(32, 2u));
+  fsrc.EnableDirtyTracking(true);
+  ASSERT_TRUE(fsrc.Force(fs0, Logic4::FromU64(32, 99u)).has_value());
+  ASSERT_TRUE(fsrc.Release(fs0).has_value());
+  ASSERT_FALSE(fsrc.ForceMaskWords().empty());
+  ASSERT_FALSE(fsrc.HasAnyActiveForce());
+  fsrc.ResetDirtyTracking();
+  ASSERT_TRUE(fdst.Force(fs1, Logic4::FromU64(32, 77u)).has_value());
+  (void)fdst.SyncSignalPlanesFrom(fsrc);
+  EXPECT_FALSE(fdst.HasAnyActiveForce());
+  EXPECT_FALSE(fdst.IsForced(fs1));
+  EXPECT_EQ(fdst.ReadEffectiveWordUnchecked(fs1).first, 2u);
+  ASSERT_TRUE(fdst.Force(fs0, Logic4::FromU64(32, 55u)).has_value());
+  EXPECT_FALSE(fdst.IsForced(fs1));
+  EXPECT_EQ(fdst.ReadEffective(fs1).value().ToU64(), 2u);
+}
+
 }  // namespace
 }  // namespace svpp

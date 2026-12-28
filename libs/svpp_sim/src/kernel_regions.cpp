@@ -317,6 +317,7 @@ bool Kernel::Impl::RegisterCondWaiter(const ir::SimDesign& design, ProcessId pid
     for (SignalId s : sigs) {
       if (s.Index() < cond_waiters_by_sig_.size()) {
         upsert_sub(cond_waiters_by_sig_[s.Index()]);
+        SetSignalHookFlag(s, kHookCondWaiter);
       }
     }
     for (ArrayId a : arrs) {
@@ -355,6 +356,9 @@ void Kernel::Impl::MarkCondWaitersDirtyVec(std::vector<CondWaiterSub>& vec) {
 void Kernel::Impl::MarkCondWaitersDirtyForSignal(SignalId sig) {
   if (sig.IsValid() && sig.Index() < cond_waiters_by_sig_.size()) {
     MarkCondWaitersDirtyVec(cond_waiters_by_sig_[sig.Index()]);
+    if (cond_waiters_by_sig_[sig.Index()].empty() && sig.Index() < signal_hook_flags_.size()) {
+      signal_hook_flags_[sig.Index()] &= static_cast<uint8_t>(~kHookCondWaiter);
+    }
   }
 }
 

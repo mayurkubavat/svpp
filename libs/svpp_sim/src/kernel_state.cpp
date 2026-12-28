@@ -113,6 +113,14 @@ void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer
     return;
   }
 
+  // Fast path: single full-width driver on standard `wire`/`tri` net (no UDN resolution_fn,
+  // no gate/switch engine, no pull/supply/wired resolution semantics).
+  if (net.drivers.size() == 1u && slot.bit_lsb == 0u && slot.width == net.width &&
+      net.kind == NetKind::kWire) {
+    CommitSignalWrite(design, state, net.signal, net_drivers[net_id.Index()][0], driver);
+    return;
+  }
+
   // Build full-width driver vectors padded with Z outside each driver's bit slice.
   std::vector<Logic4> full_drivers;
   full_drivers.reserve(net.drivers.size());
@@ -161,195 +169,238 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
     owner_kernel_->code_cov_->RecordSignalChange(sig, old_val, new_val);
   }
 
-  // Wake static fanout (continuous assigns, gates, always_comb).
-  // IEEE 1800-2023 §9.2.2.2: an `always_comb` process does not self-trigger on its own
-  // intermediate blocking writes within the same activation.
-  for (ProcessId pid : static_fanout[sig.Index()]) {
-    if (pid == driver) {
-      continue;
-    }
-    EnqueueActive(pid);
-  }
-  if (sig.Index() < cond_waiters_by_sig_.size() && !cond_waiters_by_sig_[sig.Index()].empty()) {
-    MarkCondWaitersDirtyForSignal(sig);
-  }
-
-  // Record sampled-value clock edge for procedural `$past`/`$rose`/`$fell`/`$stable`/`$changed`.
-  RecordSampledClockEdge(sig, old_val, new_val);
-
-  // Evaluate true asynchronous `disable iff` & `accept_on`/`reject_on` aborts immediately.
-  if (owner_kernel_ != nullptr) {
-    CheckAsyncSvaAbortsForSignal(owner_kernel_->design_, owner_kernel_->state_, sig,
-                                 owner_kernel_->now_);
-  }
-
-  // Schedule concurrent SVA monitors triggered by this clock edge (evaluated in Observed region).
-  if (sig.Index() < sva_by_clock.size() && !sva_by_clock[sig.Index()].empty() &&
-      owner_kernel_ != nullptr) {
-    const Bit4 old_lsb = old_val.Bit(0);
-    const Bit4 new_lsb = new_val.Bit(0);
-    auto record_fired_clk = [&](ir::IrEdge edge) {
-      const ir::SvaClockEvent ev{.sig = sig, .edge = edge};
-      if (std::ranges::find(fired_sva_clocks, ev) == fired_sva_clocks.end()) {
-        fired_sva_clocks.push_back(ev);
-      }
-    };
-    for (uint32_t aid : sva_by_clock[sig.Index()]) {
-      const ir::SimConcurrentAssert& a = owner_kernel_->design_.assertions[aid];
-      bool matched_any = false;
-      if (a.clock_sig == sig && MatchesEdge(a.clock_edge, old_lsb, new_lsb)) {
-        record_fired_clk(a.clock_edge);
-        matched_any = true;
-      }
-      for (const ir::SvaClockEvent& ec : a.extra_clocks) {
-        if (ec.sig == sig && MatchesEdge(ec.edge, old_lsb, new_lsb)) {
-          record_fired_clk(ec.edge);
-          matched_any = true;
-        }
-      }
-      if (matched_any) {
-        QueuePendingSvaTick(aid);
-      }
-    }
-  }
-
-  // Schedule event-triggered `covergroup @(event)` instances indexed by signal (Observed region).
-  if (sig.Index() < event_cov_by_signal_.size() && !event_cov_by_signal_[sig.Index()].empty() &&
-      owner_kernel_ != nullptr) {
-    const Bit4 old_lsb = old_val.Bit(0);
-    const Bit4 new_lsb = new_val.Bit(0);
-    const size_t initial_count = event_cov_by_signal_[sig.Index()].size();
-    for (size_t ti = 0; ti < initial_count && ti < event_cov_by_signal_[sig.Index()].size(); ++ti) {
-      const EventCovTrigger trig = event_cov_by_signal_[sig.Index()][ti];
-      if (trig.cg_id >= owner_kernel_->design_.covergroups.size()) {
-        continue;
-      }
-      const ir::SimCovergroup& scg = owner_kernel_->design_.covergroups[trig.cg_id];
-      for (const ir::Sensitivity& sens : scg.event_sensitivity) {
-        if (sens.signal != sig || !MatchesEdge(sens.edge, old_lsb, new_lsb)) {
+  const size_t sidx = sig.Index();
+  const uint8_t hflags =
+      (sidx < signal_hook_flags_.size()) ? signal_hook_flags_[sidx] : static_cast<uint8_t>(0xFFu);
+  if (hflags != 0u) {
+    // Wake static fanout (continuous assigns, gates, always_comb).
+    // IEEE 1800-2023 §9.2.2.2: an `always_comb` process does not self-trigger on its own
+    // intermediate blocking writes within the same activation.
+    if ((hflags & kHookStaticFanout) != 0u) {
+      for (ProcessId pid : static_fanout[sidx]) {
+        if (pid == driver) {
           continue;
         }
-        const bool iff_ok = sens.iff_expr == nullptr ||
-                            EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
-                                              sens.iff_expr.get(), owner_kernel_->now_);
-        if (iff_ok) {
-          if (std::ranges::find(pending_cov_samples, trig.cg_handle) == pending_cov_samples.end()) {
-            pending_cov_samples.push_back(trig.cg_handle);
-          }
-          break;
-        }
+        EnqueueActive(pid);
       }
     }
-  }
+    if ((hflags & kHookCondWaiter) != 0u && sidx < cond_waiters_by_sig_.size() &&
+        !cond_waiters_by_sig_[sidx].empty()) {
+      MarkCondWaitersDirtyForSignal(sig);
+    }
 
-  // Sample clocking block inputs & advance intra-cycle drives BEFORE waking dynamic waiters.
-  if (owner_kernel_ != nullptr) {
-    OnClockingEventsForSignal(owner_kernel_->design_, owner_kernel_->state_, sig, old_val, new_val,
-                              owner_kernel_->now_);
-    ReevalProcAssignsOnDepChange(owner_kernel_->design_, owner_kernel_->state_, sig,
-                                 owner_kernel_->now_);
-    ReevalDynamicForcesOnDepChange(owner_kernel_->design_, owner_kernel_->state_, sig,
+    // Record sampled-value clock edge for procedural `$past`/`$rose`/`$fell`/`$stable`/`$changed`.
+    if ((hflags & kHookSampledClock) != 0u) {
+      RecordSampledClockEdge(sig, old_val, new_val);
+    }
+
+    // Lazy edge classification computed once only when an edge-sensitive hook is present.
+    const bool need_edge = (hflags & (kHookSva | kHookStaticEdge)) != 0u;
+    const Bit4 old_lsb = need_edge ? old_val.Bit(0) : Bit4::kZero;
+    const Bit4 new_lsb = need_edge ? new_val.Bit(0) : Bit4::kZero;
+    const bool is_pos = need_edge && MatchesEdge(ir::IrEdge::kPosedge, old_lsb, new_lsb);
+    const bool is_neg = need_edge && !is_pos && MatchesEdge(ir::IrEdge::kNegedge, old_lsb, new_lsb);
+
+    // Evaluate true asynchronous `disable iff`/`accept_on`/`reject_on` aborts and edge-split SVAs.
+    if ((hflags & kHookSva) != 0u && owner_kernel_ != nullptr) {
+      CheckAsyncSvaAbortsForSignal(owner_kernel_->design_, owner_kernel_->state_, sig,
                                    owner_kernel_->now_);
-  }
-
-  // Wake persistent static edge-sensitive processes (`always`/`always_ff` top-level event waits).
-  if (sig.Index() < static_edge_fanout_.size() && !static_edge_fanout_[sig.Index()].empty()) {
-    const Bit4 old_lsb = old_val.Bit(0);
-    const Bit4 new_lsb = new_val.Bit(0);
-    for (const StaticEdgeWaiter& sw : static_edge_fanout_[sig.Index()]) {
-      if (!sw.proc.IsValid() || sw.proc.Index() >= procs.size()) {
-        continue;
-      }
-      ProcRuntime& pr = procs[sw.proc.Index()];
-      if (pr.IsTerminal() || !pr.waiting_on_static_event || !pr.IsBlockedOn(ProcWaitKind::kEvent)) {
-        continue;
-      }
-      if (!MatchesEdge(sw.edge, old_lsb, new_lsb)) {
-        continue;
-      }
-      const bool iff_ok = sw.iff_expr == nullptr || owner_kernel_ == nullptr ||
-                          EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
-                                            sw.iff_expr, owner_kernel_->now_, sw.proc);
-      if (!iff_ok) {
-        continue;
-      }
-      ProcRuntime& pr_after = procs[sw.proc.Index()];
-      if (pr_after.IsTerminal() || !pr_after.waiting_on_static_event ||
-          !pr_after.IsBlockedOn(ProcWaitKind::kEvent)) {
-        continue;
-      }
-      if (IsAmbiguousEdge(sw.edge, old_lsb, new_lsb)) {
-        pr_after.pending_ambiguous_edge = true;
-      } else {
-        pr_after.pending_definite_edge = true;
-      }
-      if (owner_kernel_ != nullptr && pr_after.last_deferred_assert_time == owner_kernel_->now_) {
-        FlushDeferredAssertionsForProcess(sw.proc);
-      }
-      (void)WakeBlockedProcess(sw.proc);
-    }
-  }
-
-  // Wake dynamic event waiters (`@(posedge clk)`, `@(negedge rst)`, `@(*)`).
-  // Snapshot waiters out of `dynamic_waiters[sig]` first so side effects inside
-  // `EvalEventIffGuard` cannot invalidate iterators on vector reallocation.
-  if (!dynamic_waiters[sig.Index()].empty()) {
-    const Bit4 old_lsb = old_val.Bit(0);
-    const Bit4 new_lsb = new_val.Bit(0);
-    std::vector<DynamicWaiter> snapshot = std::move(dynamic_waiters[sig.Index()]);
-    dynamic_waiters[sig.Index()].clear();
-    std::vector<DynamicWaiter> remaining;
-    remaining.reserve(snapshot.size());
-    for (const DynamicWaiter& w : snapshot) {
-      if (!w.proc.IsValid() || w.proc.Index() >= procs.size()) {
-        continue;
-      }
-      const auto is_waiting_dyn = [&](ProcessId p) noexcept {
-        return procs[p.Index()].wait_gen == w.wait_gen &&
-               (procs[p.Index()].IsBlockedOn(ProcWaitKind::kEvent) ||
-                procs[p.Index()].IsBlockedOn(ProcWaitKind::kCycleDelay));
-      };
-      if (!is_waiting_dyn(w.proc)) {
-        continue;
-      }
-      const bool edge_ok = MatchesEdge(w.edge, old_lsb, new_lsb);
-      const bool iff_ok = !edge_ok || w.iff_expr == nullptr || owner_kernel_ == nullptr ||
-                          EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
-                                            w.iff_expr, owner_kernel_->now_, w.proc);
-      if (edge_ok && iff_ok) {
-        const bool is_ambig = IsAmbiguousEdge(w.edge, old_lsb, new_lsb);
-        if (is_waiting_dyn(w.proc)) {
-          if (is_ambig) {
-            procs[w.proc.Index()].pending_ambiguous_edge = true;
-          } else {
-            procs[w.proc.Index()].pending_definite_edge = true;
+      if (sidx < sva_by_clock.size() && !sva_by_clock[sidx].Empty()) {
+        const SvaClockBuckets& sb = sva_by_clock[sidx];
+        auto record_fired_clk = [&](ir::IrEdge edge) {
+          const ir::SvaClockEvent ev{.sig = sig, .edge = edge};
+          if (std::ranges::find(fired_sva_clocks, ev) == fired_sva_clocks.end()) {
+            fired_sva_clocks.push_back(ev);
           }
-          if (owner_kernel_ != nullptr &&
-              procs[w.proc.Index()].last_deferred_assert_time == owner_kernel_->now_ &&
-              w.proc.Index() < owner_kernel_->design_.processes.size()) {
-            const auto pk = owner_kernel_->design_.processes[w.proc.Index()].kind;
-            if (pk == ir::SimProcessKind::kAlways || pk == ir::SimProcessKind::kAlwaysComb ||
-                pk == ir::SimProcessKind::kAlwaysFf || pk == ir::SimProcessKind::kAlwaysLatch) {
-              FlushDeferredAssertionsForProcess(w.proc);
+        };
+        if (is_pos && !sb.posedge.empty()) {
+          record_fired_clk(ir::IrEdge::kPosedge);
+          for (uint32_t aid : sb.posedge) {
+            QueuePendingSvaTick(aid);
+          }
+        } else if (is_neg && !sb.negedge.empty()) {
+          record_fired_clk(ir::IrEdge::kNegedge);
+          for (uint32_t aid : sb.negedge) {
+            QueuePendingSvaTick(aid);
+          }
+        }
+        if (!sb.other.empty()) {
+          for (const auto& [aid, edge] : sb.other) {
+            if (MatchesEdge(edge, old_lsb, new_lsb)) {
+              record_fired_clk(edge);
+              QueuePendingSvaTick(aid);
             }
           }
-          (void)WakeBlockedProcess(w.proc);
         }
-      } else if (is_waiting_dyn(w.proc)) {
-        remaining.push_back(w);
       }
     }
-    // Preserve any waiters registered reentrantly during `EvalEventIffGuard`.
-    if (!dynamic_waiters[sig.Index()].empty()) {
-      for (const DynamicWaiter& added : dynamic_waiters[sig.Index()]) {
-        remaining.push_back(added);
+
+    // Schedule event-triggered `covergroup @(event)` and clocking block events.
+    if ((hflags & kHookEventCovOrClocking) != 0u && owner_kernel_ != nullptr) {
+      if (sidx < event_cov_by_signal_.size() && !event_cov_by_signal_[sidx].empty()) {
+        const Bit4 cov_old = old_val.Bit(0);
+        const Bit4 cov_new = new_val.Bit(0);
+        const size_t initial_count = event_cov_by_signal_[sidx].size();
+        for (size_t ti = 0; ti < initial_count && ti < event_cov_by_signal_[sidx].size(); ++ti) {
+          const EventCovTrigger trig = event_cov_by_signal_[sidx][ti];
+          if (trig.cg_id >= owner_kernel_->design_.covergroups.size()) {
+            continue;
+          }
+          const ir::SimCovergroup& scg = owner_kernel_->design_.covergroups[trig.cg_id];
+          for (const ir::Sensitivity& sens : scg.event_sensitivity) {
+            if (sens.signal != sig || !MatchesEdge(sens.edge, cov_old, cov_new)) {
+              continue;
+            }
+            const bool iff_ok = sens.iff_expr == nullptr ||
+                                EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
+                                                  sens.iff_expr.get(), owner_kernel_->now_);
+            if (iff_ok) {
+              if (std::ranges::find(pending_cov_samples, trig.cg_handle) ==
+                  pending_cov_samples.end()) {
+                pending_cov_samples.push_back(trig.cg_handle);
+              }
+              break;
+            }
+          }
+        }
+      }
+      OnClockingEventsForSignal(owner_kernel_->design_, owner_kernel_->state_, sig, old_val,
+                                new_val, owner_kernel_->now_);
+    }
+
+    if ((hflags & kHookDynamicWaiterOrAssignForce) != 0u && owner_kernel_ != nullptr) {
+      ReevalProcAssignsOnDepChange(owner_kernel_->design_, owner_kernel_->state_, sig,
+                                   owner_kernel_->now_);
+      ReevalDynamicForcesOnDepChange(owner_kernel_->design_, owner_kernel_->state_, sig,
+                                     owner_kernel_->now_);
+    }
+
+    // Wake edge-split persistent static waiters (`always`/`always_ff` top-level event waits).
+    if ((hflags & kHookStaticEdge) != 0u && sidx < static_edge_fanout_.size()) {
+      const StaticEdgeFanoutBuckets& sb = static_edge_fanout_[sidx];
+      const bool pre_ambig = (old_lsb == Bit4::kX || old_lsb == Bit4::kZ || new_lsb == Bit4::kX ||
+                              new_lsb == Bit4::kZ);
+      auto dispatch_static = [&](const std::vector<StaticEdgeWaiter>& list, bool check_edge) {
+        for (const StaticEdgeWaiter& sw : list) {
+          if (check_edge && !MatchesEdge(sw.edge, old_lsb, new_lsb)) {
+            continue;
+          }
+          if (in_comb_wave_commit_ && sw.proc == driver) {
+            continue;
+          }
+          if (!sw.proc.IsValid() || sw.proc.Index() >= procs.size()) {
+            continue;
+          }
+          ProcRuntime& pr = procs[sw.proc.Index()];
+          if (pr.IsTerminal() || !pr.waiting_on_static_event ||
+              !pr.IsBlockedOn(ProcWaitKind::kEvent)) {
+            continue;
+          }
+          const bool iff_ok = sw.iff_expr == nullptr || owner_kernel_ == nullptr ||
+                              EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
+                                                sw.iff_expr, owner_kernel_->now_, sw.proc);
+          if (!iff_ok) {
+            continue;
+          }
+          ProcRuntime& pr_after = procs[sw.proc.Index()];
+          if (pr_after.IsTerminal() || !pr_after.waiting_on_static_event ||
+              !pr_after.IsBlockedOn(ProcWaitKind::kEvent)) {
+            continue;
+          }
+          const bool is_ambig = check_edge ? IsAmbiguousEdge(sw.edge, old_lsb, new_lsb) : pre_ambig;
+          if (is_ambig) {
+            pr_after.pending_ambiguous_edge = true;
+          } else {
+            pr_after.pending_definite_edge = true;
+          }
+          if (owner_kernel_ != nullptr &&
+              pr_after.last_deferred_assert_time == owner_kernel_->now_) {
+            FlushDeferredAssertionsForProcess(sw.proc);
+          }
+          (void)WakeBlockedProcess(sw.proc);
+        }
+      };
+      if (is_pos && !sb.posedge.empty()) {
+        dispatch_static(sb.posedge, false);
+      } else if (is_neg && !sb.negedge.empty()) {
+        dispatch_static(sb.negedge, false);
+      }
+      if (!sb.other.empty()) {
+        dispatch_static(sb.other, true);
       }
     }
-    dynamic_waiters[sig.Index()] = std::move(remaining);
-  }
-  NotifyGlsSignalChanged(sig, old_val, new_val, driver);
-  if (gate_switch != nullptr && owner_kernel_ != nullptr) {
-    NotifyGateSwitchSignalChanged(owner_kernel_->state_, sig, owner_kernel_->now_);
+
+    // Wake dynamic event waiters (`@(posedge clk)`, `@(negedge rst)`, `@(*)`).
+    // Snapshot waiters out of `dynamic_waiters[sig]` first so side effects inside
+    // `EvalEventIffGuard` cannot invalidate iterators on vector reallocation.
+    const uint8_t cur_hflags =
+        (sidx < signal_hook_flags_.size()) ? signal_hook_flags_[sidx] : hflags;
+    if ((cur_hflags & kHookDynamicWaiterOrAssignForce) != 0u && !dynamic_waiters[sidx].empty()) {
+      const Bit4 dw_old = old_val.Bit(0);
+      const Bit4 dw_new = new_val.Bit(0);
+      std::vector<DynamicWaiter> snapshot = std::move(dynamic_waiters[sidx]);
+      dynamic_waiters[sidx].clear();
+      std::vector<DynamicWaiter> remaining;
+      remaining.reserve(snapshot.size());
+      for (const DynamicWaiter& w : snapshot) {
+        if (!w.proc.IsValid() || w.proc.Index() >= procs.size()) {
+          continue;
+        }
+        const auto is_waiting_dyn = [&](ProcessId p) noexcept {
+          return procs[p.Index()].wait_gen == w.wait_gen &&
+                 (procs[p.Index()].IsBlockedOn(ProcWaitKind::kEvent) ||
+                  procs[p.Index()].IsBlockedOn(ProcWaitKind::kCycleDelay));
+        };
+        if (!is_waiting_dyn(w.proc)) {
+          continue;
+        }
+        const bool edge_ok = MatchesEdge(w.edge, dw_old, dw_new);
+        const bool iff_ok = !edge_ok || w.iff_expr == nullptr || owner_kernel_ == nullptr ||
+                            EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
+                                              w.iff_expr, owner_kernel_->now_, w.proc);
+        if (edge_ok && iff_ok) {
+          const bool is_ambig = IsAmbiguousEdge(w.edge, dw_old, dw_new);
+          if (is_waiting_dyn(w.proc)) {
+            if (is_ambig) {
+              procs[w.proc.Index()].pending_ambiguous_edge = true;
+            } else {
+              procs[w.proc.Index()].pending_definite_edge = true;
+            }
+            if (owner_kernel_ != nullptr &&
+                procs[w.proc.Index()].last_deferred_assert_time == owner_kernel_->now_ &&
+                w.proc.Index() < owner_kernel_->design_.processes.size()) {
+              const auto pk = owner_kernel_->design_.processes[w.proc.Index()].kind;
+              if (pk == ir::SimProcessKind::kAlways || pk == ir::SimProcessKind::kAlwaysComb ||
+                  pk == ir::SimProcessKind::kAlwaysFf || pk == ir::SimProcessKind::kAlwaysLatch) {
+                FlushDeferredAssertionsForProcess(w.proc);
+              }
+            }
+            (void)WakeBlockedProcess(w.proc);
+          }
+        } else if (is_waiting_dyn(w.proc)) {
+          remaining.push_back(w);
+        }
+      }
+      // Preserve any waiters registered reentrantly during `EvalEventIffGuard`.
+      if (!dynamic_waiters[sidx].empty()) {
+        for (const DynamicWaiter& added : dynamic_waiters[sidx]) {
+          remaining.push_back(added);
+        }
+      }
+      dynamic_waiters[sidx] = std::move(remaining);
+      if (dynamic_waiters[sidx].empty() && sidx < signal_hook_flags_.size() &&
+          (sidx >= proc_assign_fanout.size() || proc_assign_fanout[sidx].empty()) &&
+          (sidx >= force_fanout.size() || force_fanout[sidx].empty())) {
+        signal_hook_flags_[sidx] &= static_cast<uint8_t>(~kHookDynamicWaiterOrAssignForce);
+      }
+    }
+
+    if ((hflags & kHookGlsOrGateSwitch) != 0u) {
+      NotifyGlsSignalChanged(sig, old_val, new_val, driver);
+      if (gate_switch != nullptr && owner_kernel_ != nullptr) {
+        NotifyGateSwitchSignalChanged(owner_kernel_->state_, sig, owner_kernel_->now_);
+      }
+    }
   }
 
   // Check interactive watchpoints (after fanout/waiters are queued so resume is deterministic).

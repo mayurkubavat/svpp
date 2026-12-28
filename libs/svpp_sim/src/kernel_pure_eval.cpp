@@ -120,6 +120,22 @@ PureTypeInfo InferPureTypeInfo(const PureEvalCtx& ctx, const ir::IrExpr& expr) n
           const PureTypeInfo inner = InferPureTypeInfo(ctx, *node.operand);
           return {.width = node.target_width > 0u ? node.target_width : inner.width,
                   .is_signed = node.target_signed.value_or(inner.is_signed)};
+        } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
+          if (node.kind == ir::SysFuncKind::kSigned && !node.args.empty() &&
+              node.args[0] != nullptr) {
+            const PureTypeInfo inner = InferPureTypeInfo(ctx, *node.args[0]);
+            return {.width = inner.width, .is_signed = true};
+          }
+          if (node.kind == ir::SysFuncKind::kUnsigned && !node.args.empty() &&
+              node.args[0] != nullptr) {
+            const PureTypeInfo inner = InferPureTypeInfo(ctx, *node.args[0]);
+            return {.width = inner.width, .is_signed = false};
+          }
+          if (node.kind == ir::SysFuncKind::kOneHot || node.kind == ir::SysFuncKind::kOneHot0 ||
+              node.kind == ir::SysFuncKind::kIsUnknown) {
+            return {.width = 1u, .is_signed = false};
+          }
+          return {.width = 32u, .is_signed = true};
         } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr>) {
           if (node.subprogram_id < ctx.design.subprograms.size()) {
             const ir::SimSubprogram& sub = ctx.design.subprograms[node.subprogram_id];
@@ -480,6 +496,70 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             }
           }
           return saw_unknown ? Bit1(Bit4::kX) : Bool1(false);
+        } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
+          if (node.args.empty() || node.args[0] == nullptr) {
+            return Logic4::AllX(1);
+          }
+          const Logic4 a = EvalPureExpr(ctx, *node.args[0]);
+          switch (node.kind) {
+            case ir::SysFuncKind::kSigned:
+              return a.Resize(a.Width(), true);
+            case ir::SysFuncKind::kUnsigned:
+              return a.Resize(a.Width(), false);
+            case ir::SysFuncKind::kBits:
+              return Logic4::FromU64(32u, a.Width(), true);
+            case ir::SysFuncKind::kIsUnknown:
+              return Bool1(!a.IsKnown());
+            case ir::SysFuncKind::kOneHot:
+            case ir::SysFuncKind::kOneHot0:
+            case ir::SysFuncKind::kCountOnes: {
+              uint32_t ones = 0u;
+              for (uint32_t b = 0u; b < a.Width(); ++b) {
+                if (a.Bit(b) == Bit4::kOne) {
+                  ++ones;
+                }
+              }
+              if (node.kind == ir::SysFuncKind::kCountOnes) {
+                return Logic4::FromU64(32u, ones, true);
+              }
+              return Bool1(node.kind == ir::SysFuncKind::kOneHot ? (ones == 1u) : (ones <= 1u));
+            }
+            case ir::SysFuncKind::kClog2: {
+              const Logic4 clean = a.IsKnown() ? a : a.ToTwoState();
+              uint32_t bits = 0u;
+              if (clean.Width() <= 64u) {
+                const uint64_t v = clean.ToU64().value_or(0u);
+                if (v > 1u) {
+                  uint64_t x = v - 1u;
+                  while (x > 0u) {
+                    x >>= 1u;
+                    ++bits;
+                  }
+                }
+              } else {
+                bool gt_one = false;
+                for (uint32_t b = 1u; b < clean.Width(); ++b) {
+                  if (clean.Bit(b) == Bit4::kOne) {
+                    gt_one = true;
+                    break;
+                  }
+                }
+                if (gt_one) {
+                  const Logic4 minus_one = EvalBinary(ir::IrBinaryOp::kSub, clean,
+                                                      Logic4::FromU64(clean.Width(), 1u, false));
+                  for (uint32_t b = clean.Width(); b > 0u; --b) {
+                    if (minus_one.Bit(b - 1u) == Bit4::kOne) {
+                      bits = b;
+                      break;
+                    }
+                  }
+                }
+              }
+              return Logic4::FromU64(32u, bits, true);
+            }
+            default:
+              return Logic4::AllX(1);
+          }
         } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr>) {
           if (ctx.log.worker_error.has_value() ||
               node.subprogram_id >= ctx.design.subprograms.size()) {
