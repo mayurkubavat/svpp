@@ -327,20 +327,20 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
         }
       }
     }
-    if (sidx.has_value() && *sidx < scopes_.size() && mem->base != nullptr) {
-      if (const auto ts = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
-          ts.has_value() && *ts < scopes_.size()) {
-        if (const auto sig = LookupScopeSignal(*ts, mem->member); sig.has_value()) {
-          const ir::SimSignal& meta = design_.signals[sig->Index()];
-          if (meta.fixed_array_size > 0u || IsDynHvlKind(meta.hvl_kind)) {
-            return OuterPackedDim{};
-          }
-          if (const auto* rt = FindSignalType(*sig); rt != nullptr) {
-            return OuterPackedDimFromType(*rt);
-          }
-          return OuterPackedDim{
-              .elem_width = 1u, .dim_lsb = meta.lsb, .dim_descending = (meta.msb >= meta.lsb)};
+    if (mem->base != nullptr) {
+      if (const ScopeBinding b = ResolveHierOrIfaceMemberBinding(*mem->base, mem->member, sidx, fb);
+          b.signal.has_value()) {
+        const ir::SimSignal& meta = design_.signals[b.signal->Index()];
+        if (meta.fixed_array_size > 0u || IsDynHvlKind(meta.hvl_kind)) {
+          return OuterPackedDim{};
         }
+        if (b.type != nullptr) {
+          return OuterPackedDimFromType(*b.type);
+        }
+        return OuterPackedDim{
+            .elem_width = 1u, .dim_lsb = meta.lsb, .dim_descending = (meta.msb >= meta.lsb)};
+      } else if (!b.array.has_value() && b.type != nullptr) {
+        return OuterPackedDimFromType(*b.type);
       }
     }
     return OuterPackedDim{};
@@ -365,6 +365,22 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
         return OuterPackedDim{};
       }
       return OuterPackedDimFromType(rt, index_depth - unpacked_rank);
+    };
+    auto apply_binding = [&](const ScopeBinding& b) -> std::optional<OuterPackedDim> {
+      if (b.array.has_value()) {
+        const size_t urank = design_.arrays[b.array->Index()].dims.size();
+        return (b.type != nullptr) ? apply_indexed(*b.type, urank) : OuterPackedDim{};
+      }
+      if (b.signal.has_value()) {
+        const ir::SimSignal& s = design_.signals[b.signal->Index()];
+        size_t urank = (s.fixed_array_size > 0u || IsDynHvlKind(s.hvl_kind)) ? 1u : 0u;
+        urank += IsDynHvlKind(s.hvl_elem_kind) ? 1u : 0u;
+        return (b.type != nullptr) ? apply_indexed(*b.type, urank) : OuterPackedDim{};
+      }
+      if (b.type != nullptr) {
+        return apply_indexed(*b.type, 0u);
+      }
+      return std::nullopt;
     };
     auto resolve_class_member = [&](const ir::SimClassDef* cdef,
                                     const std::string& mname) -> std::optional<OuterPackedDim> {
@@ -436,6 +452,11 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
         if (auto dim = resolve_class_member(cdef, mem->member); dim.has_value()) {
           return *dim;
         }
+        if (const auto dim =
+                apply_binding(ResolveHierOrIfaceMemberBinding(*mem->base, mem->member, sidx, fb));
+            dim.has_value()) {
+          return *dim;
+        }
       }
       return OuterPackedDim{};
     }
@@ -477,16 +498,8 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
         }
       }
       if (sidx.has_value() && *sidx < scopes_.size()) {
-        if (const ScopeBinding b = LookupScopeBinding(*sidx, rid->name); b.array.has_value()) {
-          const size_t urank = design_.arrays[b.array->Index()].dims.size();
-          return (b.type != nullptr) ? apply_indexed(*b.type, urank) : OuterPackedDim{};
-        } else if (b.signal.has_value()) {
-          const ir::SimSignal& s = design_.signals[b.signal->Index()];
-          size_t urank = (s.fixed_array_size > 0u || IsDynHvlKind(s.hvl_kind)) ? 1u : 0u;
-          if (IsDynHvlKind(s.hvl_elem_kind)) {
-            ++urank;
-          }
-          return (b.type != nullptr) ? apply_indexed(*b.type, urank) : OuterPackedDim{};
+        if (const auto dim = apply_binding(LookupScopeBinding(*sidx, rid->name)); dim.has_value()) {
+          return *dim;
         }
         if (const lang::GenerateContext* gctx = ActiveGenCtxForScope(*sidx); gctx != nullptr) {
           if (const auto gpit = gctx->param_types.find(rid->name);

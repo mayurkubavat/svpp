@@ -126,6 +126,23 @@ void CanonicalizeOnePartition(const crave::VariableContainer& vcon,
                               const std::vector<VarInfo>& free_vars,
                               const crave::VariableGenerator& var_gen, std::mt19937& active_rng,
                               std::unordered_map<int, Logic4>& overrides) {
+  // Bound recursive bit-splitting on large coupled partitions (e.g. wide unique arrays or many
+  // coupled sum/range variables) so we keep the already-valid `var_gen` solution instead of
+  // issuing thousands of incremental Z3 queries. Small partitions (`<= 8` free vars and `<= 256`
+  // total free bits) keep exact seeded bit-splitting for determinism and uniformity.
+  constexpr size_t kMaxCanonicalVars = 8u;
+  constexpr uint64_t kMaxCanonicalBits = 256u;
+  if (free_vars.size() > kMaxCanonicalVars) {
+    return;
+  }
+  uint64_t total_free_bits = 0u;
+  for (const VarInfo& fv : free_vars) {
+    total_free_bits += fv.width;
+    if (total_free_bits > kMaxCanonicalBits) {
+      return;
+    }
+  }
+
   crave::SolverPtr solver(crave::FactoryMetaSMT::getNewInstance(crave::Z3));
   if (!solver) {
     return;

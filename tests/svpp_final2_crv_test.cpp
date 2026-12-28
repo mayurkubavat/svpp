@@ -11,6 +11,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -770,6 +771,39 @@ module top;
 endmodule
 )";
   EXPECT_EQ(RunSv(kSv, "mf3_const_fold.sv"), "MF3 fail=0\n");
+}
+
+TEST(Final2CrvTest, LargeUniquePartition32ElemsSolvesFast) {
+  constexpr std::string_view kSv = R"(
+module top;
+  class Unique32;
+    rand bit [7:0] arr[32];
+    constraint c_u { unique { arr }; }
+  endclass
+
+  initial begin
+    automatic Unique32 u = new();
+    automatic int fail = 0;
+    for (int iter = 0; iter < 3; iter++) begin
+      automatic int ok = u.randomize();
+      if (ok != 1) fail++;
+      for (int i = 0; i < 32; i++) begin
+        for (int j = i + 1; j < 32; j++) begin
+          if (u.arr[i] == u.arr[j]) fail++;
+        end
+      end
+    end
+    $display("UNIQUE32 fail=%0d", fail);
+  end
+endmodule
+)";
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::string out = RunSv(kSv, "large_unique32.sv");
+  const auto elapsed_ms =
+      std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  EXPECT_EQ(out, "UNIQUE32 fail=0\n");
+  EXPECT_LT(elapsed_ms, 5000) << "32-element unique solve took " << elapsed_ms << " ms";
 }
 
 #endif  // SVPP_HAS_CRAVE

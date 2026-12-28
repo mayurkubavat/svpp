@@ -2624,4 +2624,406 @@ endmodule
   EXPECT_NE(r2->stdout_text.find("CHK:tern_null=0:1:1:1"), std::string::npos) << r2->stdout_text;
 }
 
+TEST(SvppUvmConformanceFixesTest, XmrAndVifIndexedPackedStructChains) {
+  constexpr const char* kSrc = R"sv(
+typedef struct packed {
+  logic [7:0] id;
+  logic [7:0] flags;
+} hdr_t;
+
+typedef struct packed {
+  hdr_t hdr;
+  logic [15:0] payload;
+} pkt_t;
+
+class Distractor;
+  int hdr;
+  function new();
+    hdr = 32'h0BAD_F00D;
+  endfunction
+endclass
+
+interface pkt_if;
+  pkt_t [3:0] arr;
+  pkt_t pkt;
+endinterface
+
+module sub_m;
+  pkt_t pkt_arr[4];
+  pkt_t [3:0] pkt_pvec;
+  initial begin
+    pkt_arr[1] = '{hdr: '{id: 8'h11, flags: 8'h22}, payload: 16'h3344};
+    pkt_pvec[2] = '{hdr: '{id: 8'h55, flags: 8'h66}, payload: 16'h7788};
+  end
+endmodule
+
+module dut_m;
+  sub_m sub();
+  genvar gi;
+  generate
+    for (gi = 0; gi < 2; gi = gi + 1) begin : g
+      pkt_t pkt_arr[4];
+      pkt_t [3:0] pkt_pvec;
+      pkt_t pkt;
+      initial begin
+        pkt_arr[1] = '{hdr: '{id: 8'hA0 + gi, flags: 8'hB0 + gi}, payload: 16'h1000 + gi};
+        pkt_pvec[1] = '{hdr: '{id: 8'hC0 + gi, flags: 8'hD0 + gi}, payload: 16'h2000 + gi};
+        pkt = '{hdr: '{id: 8'hE0 + gi, flags: 8'hF0 + gi}, payload: 16'h3000 + gi};
+      end
+    end
+  endgenerate
+endmodule
+
+class VifAccessor;
+  virtual pkt_if vif;
+
+  function logic [7:0] read_arr_id(int idx);
+    return vif.arr[idx].hdr.id;
+  endfunction
+
+  function logic [7:0] read_pkt_id();
+    return vif.pkt.hdr.id;
+  endfunction
+
+  function void write_arr_id(int idx, logic [7:0] v);
+    vif.arr[idx].hdr.id = v;
+  endfunction
+
+  function void write_pkt_flags(logic [7:0] v);
+    vif.pkt.hdr.flags = v;
+  endfunction
+endclass
+
+module top;
+  dut_m dut();
+  pkt_if u_if();
+  virtual pkt_if vif;
+
+  initial begin
+    automatic Distractor dist_obj = new();
+    automatic VifAccessor acc = new();
+    automatic int idx;
+    automatic logic [7:0] r_sub_u;
+    automatic logic [7:0] r_sub_p;
+    automatic logic [7:0] r_gen_u;
+    automatic logic [7:0] r_gen_p;
+    automatic logic [7:0] r_gen_s;
+    automatic logic [7:0] r_vif_c;
+    automatic logic [7:0] r_vif_d;
+    automatic logic [7:0] r_vif_s;
+    automatic logic [15:0] r_gen_slice;
+    automatic logic [15:0] r_vif_slice;
+    #1;
+    vif = u_if;
+    acc.vif = u_if;
+    u_if.arr[1] = '{hdr: '{id: 8'h41, flags: 8'h42}, payload: 16'h4344};
+    u_if.arr[2] = '{hdr: '{id: 8'h51, flags: 8'h52}, payload: 16'h5354};
+    u_if.pkt = '{hdr: '{id: 8'h61, flags: 8'h62}, payload: 16'h6364};
+
+    // Reads before writes.
+    r_sub_u = dut.sub.pkt_arr[1].hdr.id;
+    r_sub_p = dut.sub.pkt_pvec[2].hdr.id;
+    r_gen_u = dut.g[0].pkt_arr[1].hdr.id;
+    r_gen_p = dut.g[1].pkt_pvec[1].hdr.id;
+    r_gen_s = dut.g[1].pkt.hdr.id;
+    r_vif_c = vif.arr[1].hdr.id;
+    idx = 2;
+    r_vif_d = vif.arr[idx].hdr.id;
+    r_vif_s = vif.pkt.hdr.id;
+    r_gen_slice = dut.g[0].pkt_pvec[1][15:0];
+    r_vif_slice = vif.arr[1][15:0];
+    $display("RD:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%04x:%04x:%02x:%02x",
+             r_sub_u, r_sub_p, r_gen_u, r_gen_p, r_gen_s, r_vif_c, r_vif_d, r_vif_s,
+             r_gen_slice, r_vif_slice, acc.read_arr_id(2), acc.read_pkt_id());
+
+    // Writes via XMR, local vif, dynamic vif index, and class-field vif.
+    dut.sub.pkt_arr[1].hdr.id = 8'h91;
+    dut.sub.pkt_pvec[2].hdr.id = 8'h92;
+    dut.g[0].pkt_arr[1].hdr.id = 8'h93;
+    dut.g[1].pkt_pvec[1].hdr.id = 8'h94;
+    dut.g[1].pkt.hdr.id = 8'h95;
+    vif.arr[1].hdr.id = 8'h96;
+    vif.arr[idx].hdr.id = 8'h97;
+    acc.write_arr_id(idx, 8'h98);
+    acc.write_pkt_flags(8'h99);
+
+    $display("WR:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%02x:%04x:%04x:%0d",
+             dut.sub.pkt_arr[1].hdr.id, dut.sub.pkt_pvec[2].hdr.id,
+             dut.g[0].pkt_arr[1].hdr.id, dut.g[1].pkt_pvec[1].hdr.id,
+             dut.g[1].pkt.hdr.id, u_if.arr[1].hdr.id, u_if.arr[2].hdr.id,
+             u_if.pkt.hdr.flags, dut.sub.pkt_arr[1].payload, u_if.arr[1].payload,
+             dist_obj.hdr == 32'h0BAD_F00D);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("xmr_vif_indexed_struct.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("RD:11:55:a0:c1:e1:41:51:61:2000:4344:51:61"), std::string::npos)
+      << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("WR:91:92:93:94:95:96:98:99:3344:4344:1"), std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, ClassContainerElementSignednessWideArithmetic) {
+  constexpr const char* kSrc = R"sv(
+class MemMap;
+  bit [47:0] base[];
+  bit [47:0] q[$];
+  bit [47:0] aa[int];
+  int signed_arr[];
+  string s;
+
+  function new();
+    base = new[2];
+    base[0] = 48'h84ff_0000_0000;
+    base[1] = 48'h8000_0000_0001;
+    q.push_back(48'h84ff_0000_0000);
+    aa[7] = 48'h84ff_0000_0000;
+    signed_arr = new[1];
+    signed_arr[0] = -5;
+    s = "A";
+    s[0] = 8'hfe;
+  endfunction
+
+  function bit [63:0] calc_da(int i, int n);
+    bit [63:0] end_a = base[i] + n * 16 - 1;
+    return end_a;
+  endfunction
+
+  function bit [63:0] calc_q(int n);
+    bit [63:0] end_q = q[0] + n * 16 - 1;
+    return end_q;
+  endfunction
+
+  function bit [63:0] calc_aa(int n);
+    bit [63:0] end_aa = aa[7] + n * 16 - 1;
+    return end_aa;
+  endfunction
+
+  function bit [63:0] calc_signed_sext();
+    bit [63:0] v = signed_arr[0] + 0;
+    return v;
+  endfunction
+
+  function bit [63:0] calc_signed_plus_unsigned();
+    bit [63:0] v = signed_arr[0] + 32'd1;
+    return v;
+  endfunction
+
+  function bit [63:0] calc_unary_not();
+    bit [63:0] v = ~base[0];
+    return v;
+  endfunction
+
+  function bit [63:0] calc_shift();
+    bit [63:0] v = base[0] << 4;
+    return v;
+  endfunction
+
+  function bit [63:0] calc_ternary(int n);
+    bit [63:0] v = (1 ? base[0] : n) + 1;
+    return v;
+  endfunction
+
+  function bit [31:0] calc_str_byte();
+    bit [31:0] v = s[0] + 0;
+    return v;
+  endfunction
+endclass
+
+module top;
+  MemMap g_map;
+  MemMap maps[];
+
+  function automatic MemMap get_map();
+    return g_map;
+  endfunction
+
+  initial begin
+    automatic MemMap obj = new();
+    automatic int n = 4;
+    automatic int neg_n = -4;
+    automatic bit [63:0] ext_obj;
+    automatic bit [63:0] dyn_call;
+    automatic bit [63:0] ext_sext;
+    automatic bit [63:0] ext_uext;
+    automatic bit [63:0] neg_obj;
+    automatic bit [63:0] neg_call;
+    automatic bit [63:0] neg_idx;
+    g_map = obj;
+    maps = new[1];
+    maps[0] = obj;
+
+    ext_obj = obj.base[0] + n * 16 - 1;
+    dyn_call = get_map().base[0] + n * 16 - 1;
+    ext_sext = obj.signed_arr[0] + 0;
+    ext_uext = obj.signed_arr[0] + 32'd1;
+    neg_obj = obj.base[0] + neg_n * 16 - 1;
+    neg_call = get_map().base[0] + neg_n * 16 - 1;
+    neg_idx = maps[0].base[0] + neg_n * 16 - 1;
+
+    $display("THIS:%016x:%016x:%016x", obj.calc_da(0, 4), obj.calc_q(4), obj.calc_aa(4));
+    $display("SIGN:%016x:%016x:%016x:%016x:%016x:%08x",
+             obj.calc_signed_sext(), obj.calc_signed_plus_unsigned(),
+             obj.calc_unary_not(), obj.calc_shift(), obj.calc_ternary(4), obj.calc_str_byte());
+    $display("EXT:%016x:%016x:%016x:%016x", ext_obj, dyn_call, ext_sext, ext_uext);
+    $display("NEG:%016x:%016x:%016x", neg_obj, neg_call, neg_idx);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp =
+      svpp::frontend::CompileStringWithDiagnostics("class_container_elem_signedness.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("THIS:000084ff0000003f:000084ff0000003f:000084ff0000003f"),
+            std::string::npos)
+      << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find(
+                "SIGN:fffffffffffffffb:00000000fffffffc:ffff7b00ffffffff:00084ff000000000:"
+                "000084ff00000001:000000fe"),
+            std::string::npos)
+      << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find(
+                "EXT:000084ff0000003f:000084ff0000003f:fffffffffffffffb:00000000fffffffc"),
+            std::string::npos)
+      << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("NEG:0000850effffffbf:0000850effffffbf:0000850effffffbf"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, PackedStructArrayContainerAssignPatterns) {
+  constexpr const char* kSrc = R"sv(
+typedef struct packed {
+  logic [7:0] a;
+  logic [7:0] b;
+} pair_t;
+
+interface pair_if;
+  pair_t [1:0] da[];
+endinterface
+
+class PairHolder;
+  pair_t [1:0] arr[2];
+  pair_t [1:0] c_da[];
+
+  function void init_fields();
+    arr[0] = '{'{a: 8'h81, b: 8'h82}, '{a: 8'h83, b: 8'h84}};
+    c_da = new[1];
+    c_da[0] = '{'{a: 8'h91, b: 8'h92}, '{a: 8'h93, b: 8'h94}};
+  endfunction
+endclass
+
+module top;
+  pair_t [1:0] da[];
+  pair_t [1:0] q[$];
+  pair_t [1:0] p;
+  pair_if u_if();
+
+  initial begin
+    automatic pair_t [1:0] local_arr[2];
+    automatic PairHolder holder = new();
+
+    da = new[2];
+    da[0] = '{'{a: 8'h11, b: 8'h22}, '{a: 8'h33, b: 8'h44}};
+    da[1][1] = '{a: 8'h51, b: 8'h52};
+    da[1][0] = '{a: 8'h53, b: 8'h54};
+    da[0][0][0] = 1'b1;
+
+    q.push_back('0);
+    q[0] = '{'{a: 8'h61, b: 8'h62}, '{a: 8'h63, b: 8'h64}};
+
+    local_arr[0] = '{'{a: 8'h71, b: 8'h72}, '{a: 8'h73, b: 8'h74}};
+    local_arr[1][0] = '{a: 8'h75, b: 8'h76};
+
+    holder.init_fields();
+    holder.arr[1] = '{'{a: 8'ha1, b: 8'ha2}, '{a: 8'ha3, b: 8'ha4}};
+
+    u_if.da = new[1];
+    u_if.da[0] = '{'{a: 8'hb1, b: 8'hb2}, '{a: 8'hb3, b: 8'hb4}};
+
+    p[1] = '{a: 8'hc1, b: 8'hc2};
+    p[1][0] = 1'b1;
+
+    $display("DA:%08x:%08x", da[0], da[1]);
+    $display("Q:%08x:LOC:%08x:%04x", q[0], local_arr[0], local_arr[1][0]);
+    $display("CLS:%08x:%08x:%08x:IF:%08x:P:%04x",
+             holder.arr[0], holder.arr[1], holder.c_da[0], u_if.da[0], p[1]);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp =
+      svpp::frontend::CompileStringWithDiagnostics("packed_struct_container_assign.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("DA:11223345:51525354"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("Q:61626364:LOC:71727374:7576"), std::string::npos)
+      << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("CLS:81828384:a1a2a3a4:91929394:IF:b1b2b3b4:P:c1c3"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppUvmConformanceFixesTest, QueueSizeNotConfusedWithElemClassField) {
+  constexpr const char* kSrc = R"sv(
+class Txn;
+  bit [15:0] size;
+  function new(bit [15:0] s = 0);
+    size = s;
+  endfunction
+endclass
+
+class TxnHolder;
+  Txn q[$];
+endclass
+
+module top;
+  Txn q[$];
+
+  initial begin
+    automatic Txn t0 = new(16'd10);
+    automatic Txn t1 = new(16'd20);
+    automatic Txn t2 = new(16'd30);
+    automatic Txn t3 = new(16'd40);
+    automatic Txn lq[$];
+    automatic TxnHolder h = new();
+    automatic bit sig_empty_lt0 = ((q.size - 1) < 0);
+    automatic bit loc_empty_lt0 = ((lq.size - 1) < 0);
+    automatic bit fld_empty_lt0 = ((h.q.size - 1) < 0);
+    automatic bit sig_nonempty_lt0;
+    automatic bit loc_nonempty_lt0;
+    automatic bit fld_nonempty_lt0;
+
+    q.push_back(t0);
+    lq.push_back(t1);
+    h.q.push_back(t2);
+    sig_nonempty_lt0 = ((q.size - 1) < 0);
+    loc_nonempty_lt0 = ((lq.size - 1) < 0);
+    fld_nonempty_lt0 = ((h.q.size - 1) < 0);
+
+    $display("QSIZE:%0d:%0d:%0d:%0d:%0d:%0d:%0d",
+             sig_empty_lt0, loc_empty_lt0, fld_empty_lt0,
+             sig_nonempty_lt0, loc_nonempty_lt0, fld_nonempty_lt0, t3.size);
+    $finish;
+  end
+endmodule
+)sv";
+  auto comp = svpp::frontend::CompileStringWithDiagnostics("queue_size_elem_field_guard.sv", kSrc);
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatErrors(comp);
+  svpp::sim::Kernel kernel(*comp.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("QSIZE:1:1:1:0:0:0:40"), std::string::npos) << res->stdout_text;
+}
+
 }  // namespace

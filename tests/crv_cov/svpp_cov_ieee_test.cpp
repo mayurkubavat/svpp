@@ -600,4 +600,75 @@ endmodule
   EXPECT_DOUBLE_EQ(rep.covergroups[0].coverpoints[0].coverage_pct, 50.0);
 }
 
+TEST(SvppCovIeeeTest, OversizedCrossSkippedGracefullyWithoutAbortingStartup) {
+  const std::string sv = R"sv(
+module top;
+  covergroup cg_huge_cross with function sample(bit [9:0] big_a, bit [9:0] big_b, bit x, bit y);
+    cp_big_a: coverpoint big_a {
+      bins a[] = {[0:1023]};
+    }
+    cp_big_b: coverpoint big_b {
+      bins b[] = {[0:1023]};
+    }
+    cp_x: coverpoint x {
+      bins x0 = {0};
+      bins x1 = {1};
+    }
+    cp_y: coverpoint y {
+      bins y0 = {0};
+      bins y1 = {1};
+    }
+    // 1024 * 1024 = 1,048,576 bins (> 1,000,000 cap) with ignore_bins: must be skipped cleanly.
+    cx_huge: cross cp_big_a, cp_big_b {
+      ignore_bins ig0 = binsof(cp_big_a) intersect {0} && binsof(cp_big_b) intersect {0};
+    }
+    // Normal 2x2 = 4-bin cross: must still register and track coverage accurately.
+    cx_small: cross cp_x, cp_y;
+  endgroup
+
+  cg_huge_cross c;
+  initial begin
+    c = new();
+    #1; c.sample(10'd1, 10'd2, 1'b0, 1'b0);
+    #1; c.sample(10'd3, 10'd4, 1'b0, 1'b1);
+    #1; c.sample(10'd5, 10'd6, 1'b1, 1'b0);
+    #1; c.sample(10'd7, 10'd8, 1'b1, 1'b1);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("cov_oversized_cross.sv", sv, CovOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto collector = CreateFc4scCollector();
+  Kernel kernel(*design, RunOptions{.max_time = 50});
+  kernel.SetCoverageCollector(collector.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  const auto rep = collector->BuildReport();
+  ASSERT_EQ(rep.covergroups.size(), 1u);
+  ASSERT_EQ(rep.covergroups[0].coverpoints.size(), 4u);
+  EXPECT_EQ(rep.covergroups[0].coverpoints[0].covered_bins, 4u);
+  EXPECT_EQ(rep.covergroups[0].coverpoints[0].total_bins, 1024u);
+  EXPECT_EQ(rep.covergroups[0].coverpoints[1].covered_bins, 4u);
+  EXPECT_EQ(rep.covergroups[0].coverpoints[1].total_bins, 1024u);
+  EXPECT_DOUBLE_EQ(rep.covergroups[0].coverpoints[2].coverage_pct, 100.0);
+  EXPECT_DOUBLE_EQ(rep.covergroups[0].coverpoints[3].coverage_pct, 100.0);
+
+  // Oversized `cx_huge` was skipped; normal `cx_small` is present and 100% covered.
+  ASSERT_EQ(rep.covergroups[0].crosses.size(), 1u);
+  EXPECT_EQ(rep.covergroups[0].crosses[0].name, "cx_small");
+  EXPECT_EQ(rep.covergroups[0].crosses[0].total_bins, 4u);
+  EXPECT_EQ(rep.covergroups[0].crosses[0].covered_bins, 4u);
+  EXPECT_DOUBLE_EQ(rep.covergroups[0].crosses[0].coverage_pct, 100.0);
+
+  const std::string text = svpp::fc4sc_adapter::FormatCoverageReportText(rep);
+  const std::string json = svpp::fc4sc_adapter::FormatCoverageReportJson(rep);
+  EXPECT_NE(text.find("cx_small"), std::string::npos);
+  EXPECT_EQ(text.find("cx_huge"), std::string::npos);
+  EXPECT_NE(json.find("\"cx_small\""), std::string::npos);
+}
+
 }  // namespace

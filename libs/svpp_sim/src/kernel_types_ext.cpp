@@ -243,6 +243,12 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
           }
           return {.width = node.elem_width, .is_signed = node.elem_signed};
         } else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>) {
+          if (node.kind == ir::HvlKind::kString) {
+            return {.width = 8u, .is_signed = false};
+          }
+          if (node.elem_kind != ir::HvlKind::kNone) {
+            return {.width = 64u, .is_signed = false};
+          }
           if (node.handle_sig.IsValid() && node.handle_sig.Index() < design.signals.size()) {
             const ir::SimSignal& s = design.signals[node.handle_sig.Index()];
             return {.width = s.hvl_elem_width, .is_signed = s.hvl_elem_signed};
@@ -252,10 +258,39 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
             const ir::LocalSlotMeta& lm = (*current_local_metas_)[*node.local_slot];
             return {.width = lm.hvl_elem_width, .is_signed = lm.hvl_elem_signed};
           }
+          const ir::IrExpr* base = node.handle_expr.get();
+          for (uint32_t d = 0u; d < 8u && base != nullptr; ++d) {
+            const auto* inner = std::get_if<ir::HvlIndexReadIrExpr>(&base->node);
+            if (inner == nullptr) {
+              break;
+            }
+            if (inner->handle_sig.IsValid() && inner->handle_sig.Index() < design.signals.size()) {
+              const ir::SimSignal& s = design.signals[inner->handle_sig.Index()];
+              return {.width = s.hvl_elem_width, .is_signed = s.hvl_elem_signed};
+            }
+            if (inner->local_slot.has_value() && current_local_metas_ != nullptr &&
+                *inner->local_slot < current_local_metas_->size()) {
+              const ir::LocalSlotMeta& lm = (*current_local_metas_)[*inner->local_slot];
+              return {.width = lm.hvl_elem_width, .is_signed = lm.hvl_elem_signed};
+            }
+            base = inner->handle_expr.get();
+          }
+          if (base != nullptr) {
+            if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&base->node); of != nullptr) {
+              if (const auto ti = InferObjFieldTypeInfo(design, *of, locals, /*want_elem=*/true);
+                  ti.has_value()) {
+                return *ti;
+              }
+            }
+          }
           return {.width = 32u, .is_signed = true};
         } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrExpr>) {
           return {.width = 32u, .is_signed = true};
         } else if constexpr (std::is_same_v<T, ir::ObjFieldReadIrExpr>) {
+          if (const auto ti = InferObjFieldTypeInfo(design, node, locals, /*want_elem=*/false);
+              ti.has_value()) {
+            return *ti;
+          }
           return {.width = 32u, .is_signed = true};
         } else {
           return {.width = 32u, .is_signed = false};

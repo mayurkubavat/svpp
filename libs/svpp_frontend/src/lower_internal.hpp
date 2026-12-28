@@ -826,6 +826,8 @@ class Lowerer {
                                                                    LocalFrameBuilder* fb,
                                                                    SourceLoc loc,
                                                                    bool allow_const_ref);
+  [[nodiscard]] size_t ComputeExprUnpackedRank(const lang::Expr& base, std::optional<size_t> sidx,
+                                               const LocalFrameBuilder* fb) const;
   std::optional<lang::ResolvedType> InferLhsStructTypeOwned(const lang::Expr& lhs,
                                                             std::optional<size_t> sidx,
                                                             const LocalFrameBuilder* fb) const;
@@ -1195,6 +1197,12 @@ class Lowerer {
                                           ir::SimGateKind gk, bool is_tristate);
   [[nodiscard]] bool CollectHierarchicalPath(const lang::Expr& expr, std::optional<size_t> sidx,
                                              std::vector<std::string>& segs, bool& is_rooted) const;
+  [[nodiscard]] bool IsHierHeadShadowed(const std::string& head, std::optional<size_t> sidx,
+                                        const LocalFrameBuilder* fb) const;
+  [[nodiscard]] ScopeBinding ResolveHierOrIfaceMemberBinding(const lang::Expr& base_expr,
+                                                             std::string_view member_name,
+                                                             std::optional<size_t> sidx,
+                                                             const LocalFrameBuilder* fb) const;
   [[nodiscard]] std::optional<Result<ir::IrExprPtr>> TryLowerHierarchicalXmrExpr(
       const lang::MemberExpr& node, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
       SourceLoc loc) const;

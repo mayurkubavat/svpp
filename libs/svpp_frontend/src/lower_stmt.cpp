@@ -233,11 +233,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           }
           const lang::ResolvedType* hint = InferLhsStructType(*node.lhs, sidx, fb);
           std::optional<lang::ResolvedType> owned_hint;
-          if (hint == nullptr) {
+          if (hint == nullptr || (!hint->packed_dims.empty() && !hint->struct_fields.empty() &&
+                                  std::holds_alternative<lang::IndexExpr>(node.lhs->node))) {
             owned_hint = InferLhsStructTypeOwned(*node.lhs, sidx, fb);
-            if (owned_hint.has_value()) {
-              hint = &(*owned_hint);
-            }
+            hint = owned_hint.has_value() ? &(*owned_hint) : nullptr;
           }
           SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*node.lhs, sidx, fb));
           SVPP_RETURN_IF_ERROR(CheckProceduralTarget(lhs, node.lhs->loc));

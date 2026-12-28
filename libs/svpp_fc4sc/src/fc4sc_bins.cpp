@@ -33,6 +33,8 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdio>
+#include <exception>
 #include <optional>
 #include <tuple>
 #include <vector>
@@ -587,6 +589,7 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
   }
 
   // Build crosses (arity 2..8) using `cross_bin_array` as a runtime restriction bag (FC4SC-03).
+  constexpr uint64_t kMaxCrossBinProducts = 1'000'000u;
   for (const ir::CrossIR& crs : cg.crosses) {
     std::vector<fc4sc::coverpoint<int64_t>*> cross_cps;
     cross_cps.reserve(crs.coverpoints.size());
@@ -600,36 +603,72 @@ Status SvppFc4scCollector::RegisterCovergroupImpl(const ir::CovergroupIR& cg) {
       cross_cps.push_back(it->second);
     }
 
+    if (cross_cps.size() < 2u || cross_cps.size() > 8u) {
+      fmt::print(stderr,
+                 "[W_COVERAGE] skipping cross '{}.{}': arity {} is outside supported range "
+                 "[2, 8]\n",
+                 cg.name, crs.name, cross_cps.size());
+      continue;
+    }
+
+    uint64_t product = 1u;
+    bool product_exceeds_limit = false;
+    for (const auto* cp_ptr : cross_cps) {
+      const uint64_t sz = (cp_ptr != nullptr) ? cp_ptr->size() : 0u;
+      if (sz == 0u) {
+        product = 0u;
+        break;
+      }
+      if (product > kMaxCrossBinProducts / sz) {
+        product_exceeds_limit = true;
+        break;
+      }
+      product *= sz;
+    }
+    if (product_exceeds_limit) {
+      fmt::print(stderr,
+                 "[W_COVERAGE] skipping cross '{}.{}': Cartesian bin product exceeds limit "
+                 "({})\n",
+                 cg.name, crs.name, kMaxCrossBinProducts);
+      continue;
+    }
+
     CrossCustomMeta cx_meta;
     cx_meta.name = crs.name;
     cx_meta.has_iff = crs.has_iff;
     const std::vector<std::tuple<int64_t>> empty_queue;
     fc4sc::cross_bin_array restrictions("", empty_queue);
-    for (size_t cbi = 0; cbi < crs.bins.size(); ++cbi) {
-      const ir::CrossBinSpecIR& cb = crs.bins[cbi];
-      if (cb.has_iff) {
-        cx_meta.any_bin_iff = true;
-      }
-      if (cb.kind == ir::BinKind::kDefault) {
-        restrictions.bins.push_back(fc4sc::default_cross_bin(cb.name));
+    try {
+      for (size_t cbi = 0; cbi < crs.bins.size(); ++cbi) {
+        const ir::CrossBinSpecIR& cb = crs.bins[cbi];
+        if (cb.has_iff) {
+          cx_meta.any_bin_iff = true;
+        }
+        if (cb.kind == ir::BinKind::kDefault) {
+          restrictions.bins.push_back(fc4sc::default_cross_bin(cb.name));
+          cx_meta.user_bin_spec_idx.push_back(cbi);
+          continue;
+        }
+        if (cb.select == nullptr) {
+          continue;
+        }
+        const fc4sc::select_expression sel = BuildCrossSelect(*cb.select, cp_ptrs, cp_domains);
+        if (cb.kind == ir::BinKind::kIgnore) {
+          restrictions.bins.push_back(fc4sc::ignore_cross_bin(cb.name, sel));
+        } else if (cb.kind == ir::BinKind::kIllegal) {
+          restrictions.bins.push_back(fc4sc::illegal_cross_bin(cb.name, sel));
+        } else {
+          restrictions.bins.emplace_back(cb.name, sel);
+        }
         cx_meta.user_bin_spec_idx.push_back(cbi);
-        continue;
       }
-      if (cb.select == nullptr) {
-        continue;
-      }
-      const fc4sc::select_expression sel = BuildCrossSelect(*cb.select, cp_ptrs, cp_domains);
-      if (cb.kind == ir::BinKind::kIgnore) {
-        restrictions.bins.push_back(fc4sc::ignore_cross_bin(cb.name, sel));
-      } else if (cb.kind == ir::BinKind::kIllegal) {
-        restrictions.bins.push_back(fc4sc::illegal_cross_bin(cb.name, sel));
-      } else {
-        restrictions.bins.emplace_back(cb.name, sel);
-      }
-      cx_meta.user_bin_spec_idx.push_back(cbi);
-    }
 
-    AddCrossByArity(*state->factory, crs.name, cross_cps, restrictions, !restrictions.bins.empty());
+      AddCrossByArity(*state->factory, crs.name, cross_cps, restrictions,
+                      !restrictions.bins.empty());
+    } catch (const std::exception& ex) {
+      fmt::print(stderr, "[W_COVERAGE] skipping cross '{}.{}': {}\n", cg.name, crs.name, ex.what());
+      continue;
+    }
     if (!state->factory->cvps.empty()) {
       if (auto* raw_crs = dynamic_cast<fc4sc::cross_base*>(state->factory->cvps.back())) {
         ApplyCrossOptions(*raw_crs, crs.options, crs.type_options);

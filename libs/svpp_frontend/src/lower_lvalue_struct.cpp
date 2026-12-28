@@ -57,31 +57,19 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
   }
   if ((root_rt == nullptr || root_rt->struct_fields.empty()) && chain.size() >= 2u) {
     // IEEE 1800-2023 §7.2.1/§25.9: Struct signal inside child interface (`u_if.bus.hi`),
-    // virtual interface (`vif.rx_pkt.data0`), or hierarchical XMR (`dut.sub.pkt.tag`).
-    if (const auto if_sidx = FindInterfaceScopeForExpr(*cur, sidx, fb); if_sidx.has_value()) {
-      const auto& stypes = scopes_[*if_sidx].signal_types;
-      if (const auto sit = stypes.find(std::string(chain[0]));
-          sit != stypes.end() && !sit->second.struct_fields.empty()) {
-        root_expr = nodes[0];
-        root_rt = &sit->second;
-        chain_start = 1u;
-      }
-    }
-    if (root_rt == nullptr || root_rt->struct_fields.empty()) {
-      for (size_t split = 0u; split + 1u < chain.size(); ++split) {
-        const lang::Expr* scope_e = (split == 0u) ? cur : nodes[split - 1u];
-        const auto target_sidx = ResolveHierarchicalScopeTarget(*scope_e, sidx, fb);
-        if (!target_sidx.has_value() || *target_sidx >= scopes_.size()) {
-          continue;
-        }
-        const auto& stypes = scopes_[*target_sidx].signal_types;
-        if (const auto sit = stypes.find(std::string(chain[split]));
-            sit != stypes.end() && !sit->second.struct_fields.empty()) {
-          root_expr = nodes[split];
-          root_rt = &sit->second;
-          chain_start = split + 1u;
-          break;
-        }
+    // virtual interface (`vif.rx_pkt.data0`), or hierarchical XMR (`dut.sub.pkt.tag`,
+    // `dut.g[0].pkt.tag`).
+    for (size_t split = 0u; split + 1u < chain.size(); ++split) {
+      const lang::Expr* scope_e = (split == 0u) ? cur : nodes[split - 1u];
+      const ScopeBinding b = ResolveHierOrIfaceMemberBinding(*scope_e, chain[split], sidx, fb);
+      if (!b.array.has_value() && b.type != nullptr && !b.type->struct_fields.empty() &&
+          b.type->packed_dims.empty() &&
+          (!b.signal.has_value() ||
+           design_.signals[b.signal->Index()].hvl_kind == ir::HvlKind::kNone)) {
+        root_expr = nodes[split];
+        root_rt = b.type;
+        chain_start = split + 1u;
+        break;
       }
     }
   }
@@ -216,9 +204,13 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
       ++index_depth;
       base = inner->base.get();
     }
-    if (const auto* bmem = std::get_if<lang::MemberExpr>(&base->node); bmem != nullptr) {
-      if (const ir::SimClassDef* cdef = ResolveExprClassDef(*bmem->base, sidx, fb);
-          cdef != nullptr && cdef->id.Index() < class_field_types_.size()) {
+    if (const auto* bmem = std::get_if<lang::MemberExpr>(&base->node);
+        bmem != nullptr && bmem->base != nullptr) {
+      const ir::SimClassDef* cdef = ResolveExprClassDef(*bmem->base, sidx, fb);
+      if (cdef == nullptr) {
+        cdef = InferClassDefOfExpr(*bmem->base, sidx, fb);
+      }
+      if (cdef != nullptr && cdef->id.Index() < class_field_types_.size()) {
         if (const auto fit = cdef->field_index.find(bmem->member); fit != cdef->field_index.end()) {
           if (index_depth == 1u && cdef->fields[fit->second].hvl_elem_kind != ir::HvlKind::kNone) {
             return nullptr;
@@ -229,6 +221,15 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
             !cfit->second.struct_fields.empty()) {
           return &cfit->second;
         }
+      }
+      if (const ScopeBinding b =
+              ResolveHierOrIfaceMemberBinding(*bmem->base, bmem->member, sidx, fb);
+          b.type != nullptr && !b.type->struct_fields.empty()) {
+        if (b.signal.has_value() && index_depth == 1u &&
+            design_.signals[b.signal->Index()].hvl_elem_kind != ir::HvlKind::kNone) {
+          return nullptr;
+        }
+        return b.type;
       }
     }
     if (const auto* aid = std::get_if<lang::IdentExpr>(&base->node); aid != nullptr) {
@@ -297,12 +298,11 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
         return &cfit->second;
       }
     }
-    if (const auto target_sidx = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
-        target_sidx.has_value() && *target_sidx < scopes_.size()) {
-      const auto& stypes = scopes_[*target_sidx].signal_types;
-      if (const auto sit = stypes.find(mem->member); sit != stypes.end()) {
-        return &sit->second;
-      }
+    if (const ScopeBinding b = ResolveHierOrIfaceMemberBinding(*mem->base, mem->member, sidx, fb);
+        !b.array.has_value() && b.type != nullptr &&
+        (!b.signal.has_value() ||
+         design_.signals[b.signal->Index()].hvl_kind == ir::HvlKind::kNone)) {
+      return b.type;
     }
   }
   return nullptr;

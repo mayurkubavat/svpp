@@ -1071,6 +1071,13 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     bool is_signed = false;
   };
   static Logic4 ResizeForAssign(const Logic4& rhs, uint32_t target_w, bool target_signed);
+  [[nodiscard]] static bool ExprHasDynamicTypedLeaf(const ir::IrExpr& expr,
+                                                    uint32_t depth = 0u) noexcept;
+  [[nodiscard]] std::optional<ExprTypeInfo> InferObjFieldTypeInfo(const ir::SimDesign& design,
+                                                                  const ir::ObjFieldReadIrExpr& of,
+                                                                  const std::vector<Logic4>& locals,
+                                                                  bool want_elem,
+                                                                  uint32_t depth = 0u) const;
   ExprTypeInfo InferExprTypeInfo(const ir::SimDesign& design, const ir::IrExpr& expr,
                                  const std::vector<Logic4>& locals) const;
   EvalVal EvalStreamExpr(const ir::SimDesign& design, const StateBuffer& state,

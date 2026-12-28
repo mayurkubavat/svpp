@@ -711,6 +711,35 @@ std::optional<lang::ResolvedType> Lowerer::InferLhsStructTypeOwned(
       rt.struct_fields = chain->leaf_field->sub_fields;
       return rt;
     }
+    if (const lang::ResolvedType* base_rt = InferBaseStructType(lhs, sidx, fb);
+        base_rt != nullptr && !base_rt->packed_dims.empty() && !base_rt->struct_fields.empty()) {
+      const size_t urank = ComputeExprUnpackedRank(*base, sidx, fb);
+      if (depth < urank || depth > urank + base_rt->packed_dims.size()) {
+        return std::nullopt;
+      }
+      if (depth == urank) {
+        return *base_rt;
+      }
+      lang::ResolvedType elem_rt = *base_rt;
+      const size_t peel = depth - urank;
+      for (size_t i = 0u; i < peel; ++i) {
+        const auto [hi, lo] = elem_rt.packed_dims.front();
+        const auto span = static_cast<uint32_t>(
+            std::llabs(static_cast<int64_t>(hi) - static_cast<int64_t>(lo)) + 1);
+        elem_rt.packed_dims.erase(elem_rt.packed_dims.begin());
+        if (span > 0u) {
+          elem_rt.width /= span;
+        }
+      }
+      elem_rt.packed_elem_width = 0u;
+      if (!elem_rt.packed_dims.empty()) {
+        const auto [nhi, nlo] = elem_rt.packed_dims.front();
+        const auto nspan = static_cast<uint32_t>(
+            std::llabs(static_cast<int64_t>(nhi) - static_cast<int64_t>(nlo)) + 1);
+        elem_rt.packed_elem_width = (nspan > 0u) ? (elem_rt.width / nspan) : 0u;
+      }
+      return elem_rt;
+    }
   }
   return std::nullopt;
 }

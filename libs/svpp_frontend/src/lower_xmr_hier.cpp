@@ -146,7 +146,195 @@ bool MatchesScopeName(const lang::ElaboratedInstance& elab, std::string_view seg
          StripLibMangle(elab.module_name) == seg;
 }
 
+template <typename ShadowedFn, typename ResolveFn>
+auto SearchHierMember(const std::vector<ScopeContext>& scopes,
+                      const std::vector<size_t>& root_scope_indices,
+                      const lang::GenerateContext* active_gen_ctx, std::optional<size_t> sidx,
+                      const std::vector<std::string>& hsegs, bool is_rooted,
+                      std::string_view member_name, ShadowedFn&& is_shadowed,
+                      ResolveFn&& resolve_fn)
+    -> decltype(resolve_fn(std::declval<const ResolvedHierBase&>())) {
+  if (is_rooted) {
+    for (const size_t r : root_scope_indices) {
+      if (scopes[r].elab != nullptr && MatchesScopeName(*scopes[r].elab, hsegs[0])) {
+        if (const auto rb = WalkDownHierarchical(scopes, r, hsegs, 1u, member_name);
+            rb.has_value()) {
+          if (auto found = resolve_fn(*rb); found.has_value()) {
+            return found;
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  }
+
+  const bool has_scope = sidx.has_value() && *sidx < scopes.size();
+
+  // 1. Direct downward lookup from current scope (honoring active generate block prefix).
+  if (has_scope) {
+    const std::string_view active_pfx =
+        (active_gen_ctx != nullptr) ? std::string_view(active_gen_ctx->prefix) : std::string_view{};
+    if (auto found =
+            TryWalkFromGenPrefix(scopes, *sidx, active_pfx, hsegs, member_name, resolve_fn);
+        found.has_value()) {
+      return found;
+    }
+  }
+
+  // Avoid hijacking local/signal/class-field/package-var object member reads (`obj.field`,
+  // `vif.sig`).
+  const std::string& head = hsegs[0];
+  if (is_shadowed(head)) {
+    return std::nullopt;
+  }
+
+  // 2. IEEE 1800-2023 §23.8 upward hierarchical search through enclosing scopes.
+  if (has_scope) {
+    std::optional<size_t> walk = sidx;
+    std::string_view prev_gen_pfx;
+    for (uint32_t guard = 0u; guard < 128u && walk.has_value(); ++guard) {
+      const ScopeContext& sc = scopes[*walk];
+      if (sc.elab != nullptr && MatchesScopeName(*sc.elab, head)) {
+        if (const auto rb = WalkDownHierarchical(scopes, *walk, hsegs, 1u, member_name);
+            rb.has_value()) {
+          if (auto found = resolve_fn(*rb); found.has_value()) {
+            return found;
+          }
+        }
+      }
+      if (*walk != *sidx) {
+        if (auto found =
+                TryWalkFromGenPrefix(scopes, *walk, prev_gen_pfx, hsegs, member_name, resolve_fn);
+            found.has_value()) {
+          return found;
+        }
+      }
+      prev_gen_pfx =
+          (sc.elab != nullptr) ? GenPrefixOfInstName(sc.elab->inst_name) : std::string_view{};
+      walk = sc.parent_ctx_idx;
+    }
+  }
+
+  // 3. IEEE 1800-2023 §23.6 rooted top-level module/instance lookup.
+  for (const size_t r : root_scope_indices) {
+    if (scopes[r].elab != nullptr && MatchesScopeName(*scopes[r].elab, head)) {
+      if (const auto rb = WalkDownHierarchical(scopes, r, hsegs, 1u, member_name); rb.has_value()) {
+        if (auto found = resolve_fn(*rb); found.has_value()) {
+          return found;
+        }
+      }
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace
+
+bool Lowerer::IsHierHeadShadowed(const std::string& head, std::optional<size_t> sidx,
+                                 const LocalFrameBuilder* fb) const {
+  if (fb != nullptr && (fb->slot_by_name.contains(head) || fb->static_signals.contains(head) ||
+                        fb->static_arrays.contains(head))) {
+    return true;
+  }
+  if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+    const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+    if (cdef.field_index.contains(head) || cdef.static_fields.contains(head)) {
+      return true;
+    }
+  }
+  const bool has_scope = sidx.has_value() && *sidx < scopes_.size();
+  if (has_scope &&
+      (scopes_[*sidx].inout_aliases.contains(head) || LookupScopeSignal(*sidx, head).has_value() ||
+       LookupScopeArray(*sidx, head).has_value())) {
+    return true;
+  }
+  if (has_scope) {
+    return false;
+  }
+  auto pkg_has_var = [&](const std::string& p) {
+    const auto pit = pkg_signals_.find(p);
+    return pit != pkg_signals_.end() && pit->second.contains(head);
+  };
+  const std::string eff_pkg =
+      !current_pkg_ctx_.empty()
+          ? current_pkg_ctx_
+          : ((current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size())
+                 ? class_pkg_by_id_[current_class_.Index()]
+                 : std::string{});
+  if (!eff_pkg.empty() && pkg_has_var(eff_pkg)) {
+    return true;
+  }
+  if (eff_pkg.empty() && pkg_has_var("$unit")) {
+    return true;
+  }
+  if (ForEachLocalImportPkg(head, pkg_has_var, fb)) {
+    return true;
+  }
+  if (!eff_pkg.empty()) {
+    if (const auto iit = pkg_imports_by_pkg_.find(eff_pkg); iit != pkg_imports_by_pkg_.end()) {
+      for (const lang::ImportDecl* imp : iit->second.imports) {
+        if ((imp->symbol_name == "*" || imp->symbol_name == head) &&
+            pkg_has_var(imp->package_name)) {
+          return true;
+        }
+      }
+    }
+  } else {
+    for (const lang::ImportDecl& imp : elab_.unit_imports) {
+      if ((imp.symbol_name == "*" || imp.symbol_name == head) && pkg_has_var(imp.package_name)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_expr,
+                                                      std::string_view member_name,
+                                                      std::optional<size_t> sidx,
+                                                      const LocalFrameBuilder* fb) const {
+  auto probe_scope = [&](const ScopeContext& tctx,
+                         const std::string& key) -> std::optional<ScopeBinding> {
+    if (const auto sid = tctx.FindDirectSignal(key); sid.has_value()) {
+      return ScopeBinding{.signal = *sid, .type = tctx.FindDirectSignalType(key)};
+    }
+    if (const auto aid = tctx.FindDirectArray(key); aid.has_value()) {
+      return ScopeBinding{.array = *aid, .type = tctx.FindDirectArrayElemType(key)};
+    }
+    if (const auto* st = tctx.FindDirectSignalType(key); st != nullptr) {
+      return ScopeBinding{.type = st};
+    }
+    return std::nullopt;
+  };
+
+  if (const auto if_sidx = FindInterfaceScopeForExpr(base_expr, sidx, fb);
+      if_sidx.has_value() && *if_sidx < scopes_.size()) {
+    if (const auto b = probe_scope(scopes_[*if_sidx], std::string(member_name)); b.has_value()) {
+      return *b;
+    }
+  }
+
+  std::vector<std::string> hsegs;
+  bool is_rooted = false;
+  if (!CollectHierarchicalPath(base_expr, sidx, hsegs, is_rooted) || hsegs.empty()) {
+    return {};
+  }
+  auto resolve_binding = [&](const ResolvedHierBase& rb) -> std::optional<ScopeBinding> {
+    if (rb.scope_idx >= scopes_.size()) {
+      return std::nullopt;
+    }
+    const std::string key = rb.gen_tail.empty() ? std::string(member_name)
+                                                : (rb.gen_tail + "." + std::string(member_name));
+    return probe_scope(scopes_[rb.scope_idx], key);
+  };
+  if (const auto found = SearchHierMember(
+          scopes_, root_scope_indices_, active_gen_ctx_, sidx, hsegs, is_rooted, member_name,
+          [&](const std::string& h) { return IsHierHeadShadowed(h, sidx, fb); }, resolve_binding);
+      found.has_value()) {
+    return *found;
+  }
+  return {};
+}
 
 std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
     const lang::MemberExpr& node, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
@@ -203,134 +391,11 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
     return std::nullopt;
   };
 
-  if (is_rooted) {
-    for (const size_t r : root_scope_indices_) {
-      if (scopes_[r].elab != nullptr && MatchesScopeName(*scopes_[r].elab, hsegs[0])) {
-        if (const auto rb = WalkDownHierarchical(scopes_, r, hsegs, 1u, node.member);
-            rb.has_value()) {
-          if (auto found = resolve_in_base(*rb); found.has_value()) {
-            return std::move(*found);
-          }
-        }
-      }
-    }
-    return std::nullopt;
-  }
-
-  const bool has_scope = sidx.has_value() && *sidx < scopes_.size();
-
-  // 1. Direct downward lookup from current scope (honoring active generate block prefix).
-  if (has_scope) {
-    const std::string_view active_pfx = (active_gen_ctx_ != nullptr)
-                                            ? std::string_view(active_gen_ctx_->prefix)
-                                            : std::string_view{};
-    if (auto found =
-            TryWalkFromGenPrefix(scopes_, *sidx, active_pfx, hsegs, node.member, resolve_in_base);
-        found.has_value()) {
-      return std::move(*found);
-    }
-  }
-
-  // Avoid hijacking local/signal/class-field/package-var object member reads (`obj.field`,
-  // `vif.sig`).
-  const std::string& head = hsegs[0];
-  auto head_shadowed = [&]() -> bool {
-    if (fb != nullptr && (fb->slot_by_name.contains(head) || fb->static_signals.contains(head) ||
-                          fb->static_arrays.contains(head))) {
-      return true;
-    }
-    if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
-      const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-      if (cdef.field_index.contains(head) || cdef.static_fields.contains(head)) {
-        return true;
-      }
-    }
-    if (has_scope &&
-        (scopes_[*sidx].inout_aliases.contains(head) ||
-         LookupScopeSignal(*sidx, head).has_value() || LookupScopeArray(*sidx, head).has_value())) {
-      return true;
-    }
-    if (has_scope) {
-      return false;
-    }
-    auto pkg_has_var = [&](const std::string& p) {
-      const auto pit = pkg_signals_.find(p);
-      return pit != pkg_signals_.end() && pit->second.contains(head);
-    };
-    const std::string eff_pkg =
-        !current_pkg_ctx_.empty()
-            ? current_pkg_ctx_
-            : ((current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size())
-                   ? class_pkg_by_id_[current_class_.Index()]
-                   : std::string{});
-    if (!eff_pkg.empty() && pkg_has_var(eff_pkg)) {
-      return true;
-    }
-    if (eff_pkg.empty() && pkg_has_var("$unit")) {
-      return true;
-    }
-    if (ForEachLocalImportPkg(head, pkg_has_var, fb)) {
-      return true;
-    }
-    if (!eff_pkg.empty()) {
-      if (const auto iit = pkg_imports_by_pkg_.find(eff_pkg); iit != pkg_imports_by_pkg_.end()) {
-        for (const lang::ImportDecl* imp : iit->second.imports) {
-          if ((imp->symbol_name == "*" || imp->symbol_name == head) &&
-              pkg_has_var(imp->package_name)) {
-            return true;
-          }
-        }
-      }
-    } else {
-      for (const lang::ImportDecl& imp : elab_.unit_imports) {
-        if ((imp.symbol_name == "*" || imp.symbol_name == head) && pkg_has_var(imp.package_name)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-  if (head_shadowed()) {
-    return std::nullopt;
-  }
-
-  // 2. IEEE 1800-2023 §23.8 upward hierarchical search through enclosing scopes.
-  if (has_scope) {
-    std::optional<size_t> walk = sidx;
-    std::string_view prev_gen_pfx;
-    for (uint32_t guard = 0u; guard < 128u && walk.has_value(); ++guard) {
-      const ScopeContext& sc = scopes_[*walk];
-      if (sc.elab != nullptr && MatchesScopeName(*sc.elab, head)) {
-        if (const auto rb = WalkDownHierarchical(scopes_, *walk, hsegs, 1u, node.member);
-            rb.has_value()) {
-          if (auto found = resolve_in_base(*rb); found.has_value()) {
-            return std::move(*found);
-          }
-        }
-      }
-      if (*walk != *sidx) {
-        if (auto found = TryWalkFromGenPrefix(scopes_, *walk, prev_gen_pfx, hsegs, node.member,
-                                              resolve_in_base);
-            found.has_value()) {
-          return std::move(*found);
-        }
-      }
-      prev_gen_pfx =
-          (sc.elab != nullptr) ? GenPrefixOfInstName(sc.elab->inst_name) : std::string_view{};
-      walk = sc.parent_ctx_idx;
-    }
-  }
-
-  // 3. IEEE 1800-2023 §23.6 rooted top-level module/instance lookup.
-  for (const size_t r : root_scope_indices_) {
-    if (scopes_[r].elab != nullptr && MatchesScopeName(*scopes_[r].elab, head)) {
-      if (const auto rb = WalkDownHierarchical(scopes_, r, hsegs, 1u, node.member);
-          rb.has_value()) {
-        if (auto found = resolve_in_base(*rb); found.has_value()) {
-          return std::move(*found);
-        }
-      }
-    }
+  if (auto found = SearchHierMember(
+          scopes_, root_scope_indices_, active_gen_ctx_, sidx, hsegs, is_rooted, node.member,
+          [&](const std::string& h) { return IsHierHeadShadowed(h, sidx, fb); }, resolve_in_base);
+      found.has_value()) {
+    return std::move(*found);
   }
   return std::nullopt;
 }
@@ -426,131 +491,121 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
     return std::nullopt;
   };
 
-  if (is_rooted) {
-    for (const size_t r : root_scope_indices_) {
-      if (scopes_[r].elab != nullptr && MatchesScopeName(*scopes_[r].elab, hsegs[0])) {
-        if (const auto rb = WalkDownHierarchical(scopes_, r, hsegs, 1u, node.member);
-            rb.has_value()) {
-          if (auto found = resolve_lval(*rb); found.has_value()) {
-            return std::move(*found);
-          }
-        }
-      }
-    }
-    return std::nullopt;
-  }
-
-  const bool has_scope = sidx.has_value() && *sidx < scopes_.size();
-
-  if (has_scope) {
-    const std::string_view active_pfx = (active_gen_ctx_ != nullptr)
-                                            ? std::string_view(active_gen_ctx_->prefix)
-                                            : std::string_view{};
-    if (auto found =
-            TryWalkFromGenPrefix(scopes_, *sidx, active_pfx, hsegs, node.member, resolve_lval);
-        found.has_value()) {
-      return std::move(*found);
-    }
-  }
-
-  const std::string& head = hsegs[0];
-  auto head_shadowed = [&]() -> bool {
-    if (fb != nullptr && (fb->slot_by_name.contains(head) || fb->static_signals.contains(head) ||
-                          fb->static_arrays.contains(head))) {
-      return true;
-    }
-    if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
-      const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-      if (cdef.field_index.contains(head) || cdef.static_fields.contains(head)) {
-        return true;
-      }
-    }
-    if (has_scope &&
-        (scopes_[*sidx].inout_aliases.contains(head) ||
-         LookupScopeSignal(*sidx, head).has_value() || LookupScopeArray(*sidx, head).has_value())) {
-      return true;
-    }
-    if (has_scope) {
-      return false;
-    }
-    auto pkg_has_var = [&](const std::string& p) {
-      const auto pit = pkg_signals_.find(p);
-      return pit != pkg_signals_.end() && pit->second.contains(head);
-    };
-    const std::string eff_pkg =
-        !current_pkg_ctx_.empty()
-            ? current_pkg_ctx_
-            : ((current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size())
-                   ? class_pkg_by_id_[current_class_.Index()]
-                   : std::string{});
-    if (!eff_pkg.empty() && pkg_has_var(eff_pkg)) {
-      return true;
-    }
-    if (eff_pkg.empty() && pkg_has_var("$unit")) {
-      return true;
-    }
-    if (ForEachLocalImportPkg(head, pkg_has_var, fb)) {
-      return true;
-    }
-    if (!eff_pkg.empty()) {
-      if (const auto iit = pkg_imports_by_pkg_.find(eff_pkg); iit != pkg_imports_by_pkg_.end()) {
-        for (const lang::ImportDecl* imp : iit->second.imports) {
-          if ((imp->symbol_name == "*" || imp->symbol_name == head) &&
-              pkg_has_var(imp->package_name)) {
-            return true;
-          }
-        }
-      }
-    } else {
-      for (const lang::ImportDecl& imp : elab_.unit_imports) {
-        if ((imp.symbol_name == "*" || imp.symbol_name == head) && pkg_has_var(imp.package_name)) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-  if (head_shadowed()) {
-    return std::nullopt;
-  }
-
-  if (has_scope) {
-    std::optional<size_t> walk = sidx;
-    std::string_view prev_gen_pfx;
-    for (uint32_t guard = 0u; guard < 128u && walk.has_value(); ++guard) {
-      const ScopeContext& sc = scopes_[*walk];
-      if (sc.elab != nullptr && MatchesScopeName(*sc.elab, head)) {
-        if (const auto rb = WalkDownHierarchical(scopes_, *walk, hsegs, 1u, node.member);
-            rb.has_value()) {
-          if (auto found = resolve_lval(*rb); found.has_value()) {
-            return std::move(*found);
-          }
-        }
-      }
-      if (*walk != *sidx) {
-        if (auto found = TryWalkFromGenPrefix(scopes_, *walk, prev_gen_pfx, hsegs, node.member,
-                                              resolve_lval);
-            found.has_value()) {
-          return std::move(*found);
-        }
-      }
-      prev_gen_pfx =
-          (sc.elab != nullptr) ? GenPrefixOfInstName(sc.elab->inst_name) : std::string_view{};
-      walk = sc.parent_ctx_idx;
-    }
-  }
-
-  for (const size_t r : root_scope_indices_) {
-    if (scopes_[r].elab != nullptr && MatchesScopeName(*scopes_[r].elab, head)) {
-      if (const auto rb = WalkDownHierarchical(scopes_, r, hsegs, 1u, node.member);
-          rb.has_value()) {
-        if (auto found = resolve_lval(*rb); found.has_value()) {
-          return std::move(*found);
-        }
-      }
-    }
+  if (auto found = SearchHierMember(
+          scopes_, root_scope_indices_, active_gen_ctx_, sidx, hsegs, is_rooted, node.member,
+          [&](const std::string& h) { return IsHierHeadShadowed(h, sidx, fb); }, resolve_lval);
+      found.has_value()) {
+    return std::move(*found);
   }
   return std::nullopt;
+}
+
+size_t Lowerer::ComputeExprUnpackedRank(const lang::Expr& base, std::optional<size_t> sidx,
+                                        const LocalFrameBuilder* fb) const {
+  auto is_dyn_hvl = [](ir::HvlKind hk) noexcept {
+    return hk == ir::HvlKind::kDynArray || hk == ir::HvlKind::kQueue ||
+           hk == ir::HvlKind::kAssocArray;
+  };
+  auto signal_urank = [&](const ir::SimSignal& s) noexcept -> size_t {
+    size_t r = (s.fixed_array_size > 0u || is_dyn_hvl(s.hvl_kind)) ? 1u : 0u;
+    r += is_dyn_hvl(s.hvl_elem_kind) ? 1u : 0u;
+    return r;
+  };
+  auto class_member_urank = [&](const ir::SimClassDef* cdef,
+                                const std::string& mname) -> std::optional<size_t> {
+    if (cdef == nullptr) {
+      return std::nullopt;
+    }
+    if (const auto fit = cdef->field_index.find(mname);
+        fit != cdef->field_index.end() && fit->second < cdef->fields.size()) {
+      const ir::ClassFieldMeta& fm = cdef->fields[fit->second];
+      if (!fm.unpacked_dims.empty()) {
+        return fm.unpacked_dims.size();
+      }
+      if (fm.is_array || fm.fixed_array_size > 0u || is_dyn_hvl(fm.hvl_kind)) {
+        return 1u + (is_dyn_hvl(fm.hvl_elem_kind) ? 1u : 0u);
+      }
+      return 0u;
+    }
+    if (const auto sit = cdef->static_fields.find(mname);
+        sit != cdef->static_fields.end() && sit->second.IsValid() &&
+        sit->second.Index() < design_.signals.size()) {
+      return signal_urank(design_.signals[sit->second.Index()]);
+    }
+    return std::nullopt;
+  };
+  auto binding_urank = [&](const ScopeBinding& b) -> std::optional<size_t> {
+    if (b.array.has_value()) {
+      return design_.arrays[b.array->Index()].dims.size();
+    }
+    if (b.signal.has_value()) {
+      return signal_urank(design_.signals[b.signal->Index()]);
+    }
+    if (b.type != nullptr) {
+      return 0u;
+    }
+    return std::nullopt;
+  };
+
+  if (const auto* bmem = std::get_if<lang::MemberExpr>(&base.node);
+      bmem != nullptr && bmem->base != nullptr) {
+    const ir::SimClassDef* cdef = ResolveExprClassDef(*bmem->base, sidx, fb);
+    if (cdef == nullptr) {
+      cdef = InferClassDefOfExpr(*bmem->base, sidx, fb);
+    }
+    if (const auto r = class_member_urank(cdef, bmem->member); r.has_value()) {
+      return *r;
+    }
+    if (const auto r =
+            binding_urank(ResolveHierOrIfaceMemberBinding(*bmem->base, bmem->member, sidx, fb));
+        r.has_value()) {
+      return *r;
+    }
+    return 0u;
+  }
+
+  if (const auto* bid = std::get_if<lang::IdentExpr>(&base.node);
+      bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
+    if (fb != nullptr) {
+      if (const auto lit = fb->slot_by_name.find(bid->name); lit != fb->slot_by_name.end()) {
+        const ir::LocalSlotMeta& lm = (*fb->slots)[lit->second];
+        size_t r = (lm.fixed_array_size > 0u || is_dyn_hvl(lm.hvl_kind)) ? 1u : 0u;
+        r += is_dyn_hvl(lm.hvl_elem_kind) ? 1u : 0u;
+        if (const auto dit = fb->slot_unpacked_dims.find(lit->second);
+            dit != fb->slot_unpacked_dims.end()) {
+          r = std::max<size_t>(r, dit->second);
+        }
+        return r;
+      }
+      if (const auto ait = fb->static_arrays.find(bid->name); ait != fb->static_arrays.end()) {
+        return design_.arrays[ait->second.Index()].dims.size();
+      }
+      if (const auto sit = fb->static_signals.find(bid->name); sit != fb->static_signals.end()) {
+        const ir::SimSignal& s = design_.signals[sit->second.Index()];
+        size_t r = signal_urank(s);
+        if (const auto dit = fb->static_sig_unpacked_dims.find(sit->second.raw);
+            dit != fb->static_sig_unpacked_dims.end()) {
+          r = std::max<size_t>(r, dit->second);
+        }
+        return r;
+      }
+    }
+    if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+      if (const auto r = class_member_urank(&design_.classes[current_class_.Index()], bid->name);
+          r.has_value()) {
+        return *r;
+      }
+    }
+    if (sidx.has_value()) {
+      if (const auto aid = LookupFrameArray(*sidx, bid->name, fb); aid.has_value()) {
+        return design_.arrays[aid->Index()].dims.size();
+      }
+      if (const auto r = binding_urank(LookupScopeBinding(*sidx, bid->name)); r.has_value()) {
+        return *r;
+      }
+    }
+  }
+  return 0u;
 }
 
 }  // namespace svpp::frontend::detail
