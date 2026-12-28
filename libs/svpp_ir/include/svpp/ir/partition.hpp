@@ -57,6 +57,9 @@ struct PartitionPlan {
   /// True when a pure 1-word (<=32b) RTL process operates exclusively on 2-state, force-free,
   /// single-driver signals and locals, enabling the check-free planar 2-state fast path.
   std::vector<bool> two_state_cone_eligible;
+  /// True when a pure narrow (<=64b) RTL process operates on 4-state or 33..64-bit signals and
+  /// locals without procedural force targets, enabling the check-free planar 4-state fast path.
+  std::vector<bool> four_state_narrow_cone_eligible;
   /// True when a signal is targeted by any procedural `force`/`release`/`assign`/`deassign`.
   std::vector<bool> signal_is_forced_target;
   /// True when any process or subprogram in the design contains a procedural `force`/`release`.

@@ -347,6 +347,12 @@ class StateBuffer {
     return signals_[id.Index()];
   }
 
+  /// @brief Unpacked 64-bit planar `(val, xz)` word pair for narrow (`<= 64`-bit) 4-state signals.
+  struct WordPair64 {
+    uint64_t val = 0;  ///< Value bit plane (`0`/`1` when known; `0`=X, `1`=Z when `xz` bit is 1).
+    uint64_t xz = 0;   ///< Unknown/high-Z mask plane (`1` marks `X` or `Z` bits).
+  };
+
   /// @brief Check-free single-word effective `(val, xz)` read for certified `word_count == 1`
   ///        signals.
   /// @param id Certified single-word signal identifier.
@@ -363,12 +369,119 @@ class StateBuffer {
     return {v, x};
   }
 
+  /// @brief Check-free single-word 2-state force-blended value read for certified
+  ///        `word_count == 1 && !four_state` signals.
+  /// @param id Certified single-word 2-state signal identifier.
+  /// @return Force-blended 32-bit value word.
+  [[nodiscard]] uint32_t ReadTwoStateEffectiveWordUnchecked(SignalId id) const noexcept {
+    const size_t idx = static_cast<size_t>(signals_[id.Index()].word_offset);
+    if (active_force_words_ == 0u || force_mask_.empty()) {
+      return val_words_[idx];
+    }
+    const uint32_t fm = force_mask_[idx];
+    return (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
+  }
+
+  /// @brief Blends a newly written single-word 2-state value with any active `force` bits on
+  ///        @p id for check-free intra-block blocking overlays.
+  /// @param id Certified single-word 2-state signal identifier.
+  /// @param val Driven 32-bit value word (masked to signal width).
+  /// @return Force-blended effective 32-bit value word.
+  [[nodiscard]] uint32_t BlendForcedWordUnchecked(SignalId id, uint32_t val) const noexcept {
+    if (active_force_words_ == 0u || force_mask_.empty()) {
+      return val;
+    }
+    const size_t idx = static_cast<size_t>(signals_[id.Index()].word_offset);
+    const uint32_t fm = force_mask_[idx];
+    return (val & ~fm) | (force_val_[idx] & fm);
+  }
+
   /// @brief Check-free single-word 2-state unforced read (caller verified `!HasAnyActiveForce()`
   ///        and `word_count == 1 && !four_state`).
   /// @param id Certified single-word 2-state signal identifier.
   /// @return Driven 32-bit value word.
   [[nodiscard]] uint32_t ReadTwoStateUnforcedWordUnchecked(SignalId id) const noexcept {
     return val_words_[static_cast<size_t>(signals_[id.Index()].word_offset)];
+  }
+
+  /// @brief Check-free narrow (`<= 64`-bit) unforced planar `(val, xz)` read for certified
+  ///        signals (`word_count <= 2`).
+  /// @param id Certified narrow (`width <= 64`) signal identifier.
+  /// @return Unforced 64-bit `(val, xz)` plane pair.
+  [[nodiscard]] WordPair64 ReadUnforcedU64Unchecked(SignalId id) const noexcept {
+    const SignalLayout& lay = signals_[id.Index()];
+    const size_t off = static_cast<size_t>(lay.word_offset);
+    uint64_t v = static_cast<uint64_t>(val_words_[off]);
+    uint64_t x = static_cast<uint64_t>(xz_words_[off]);
+    if (lay.word_count == 2u) {
+      v |= static_cast<uint64_t>(val_words_[off + 1u]) << 32u;
+      x |= static_cast<uint64_t>(xz_words_[off + 1u]) << 32u;
+    }
+    return {.val = v, .xz = x};
+  }
+
+  /// @brief Check-free narrow (`<= 64`-bit) force-blended planar `(val, xz)` read for certified
+  ///        signals (`word_count <= 2`).
+  /// @param id Certified narrow (`width <= 64`) signal identifier.
+  /// @return Effective (force-blended) 64-bit `(val, xz)` plane pair.
+  [[nodiscard]] WordPair64 ReadEffectiveU64Unchecked(SignalId id) const noexcept {
+    if (active_force_words_ == 0u || force_mask_.empty()) {
+      return ReadUnforcedU64Unchecked(id);
+    }
+    const SignalLayout& lay = signals_[id.Index()];
+    const size_t off = static_cast<size_t>(lay.word_offset);
+    const uint32_t fm0 = force_mask_[off];
+    uint64_t v = static_cast<uint64_t>((val_words_[off] & ~fm0) | (force_val_[off] & fm0));
+    uint64_t x = static_cast<uint64_t>((xz_words_[off] & ~fm0) | (force_xz_[off] & fm0));
+    if (lay.word_count == 2u) {
+      const uint32_t fm1 = force_mask_[off + 1u];
+      const uint32_t v1 = (val_words_[off + 1u] & ~fm1) | (force_val_[off + 1u] & fm1);
+      const uint32_t x1 = (xz_words_[off + 1u] & ~fm1) | (force_xz_[off + 1u] & fm1);
+      v |= static_cast<uint64_t>(v1) << 32u;
+      x |= static_cast<uint64_t>(x1) << 32u;
+    }
+    return {.val = v, .xz = x};
+  }
+
+  /// @brief Check-free narrow (`<= 64`-bit) predicate returning true iff any bit of @p id is
+  ///        currently overridden by procedural or external `force`.
+  /// @param id Certified narrow (`width <= 64`) signal identifier.
+  /// @return True when any word of @p id has a non-zero `force_mask_`.
+  [[nodiscard]] bool IsForcedUnchecked(SignalId id) const noexcept {
+    if (active_force_words_ == 0u || force_mask_.empty()) {
+      return false;
+    }
+    const SignalLayout& lay = signals_[id.Index()];
+    const size_t off = static_cast<size_t>(lay.word_offset);
+    return force_mask_[off] != 0u || (lay.word_count == 2u && force_mask_[off + 1u] != 0u);
+  }
+
+  /// @brief Blends a newly written narrow (`<= 64`-bit) 4-state value with any active `force` bits
+  ///        on @p id for check-free intra-block blocking overlays.
+  /// @param id Certified narrow (`width <= 64`) signal identifier.
+  /// @param val Driven 64-bit value plane (masked to signal width).
+  /// @param xz Driven 64-bit unknown/high-Z plane (masked to signal width).
+  /// @return Force-blended effective 64-bit `(val, xz)` plane pair.
+  [[nodiscard]] WordPair64 BlendForcedU64Unchecked(SignalId id, uint64_t val,
+                                                   uint64_t xz) const noexcept {
+    if (!IsForcedUnchecked(id)) {
+      return {.val = val, .xz = xz};
+    }
+    const SignalLayout& lay = signals_[id.Index()];
+    const size_t off = static_cast<size_t>(lay.word_offset);
+    const uint32_t fm0 = force_mask_[off];
+    const uint32_t v0 = (static_cast<uint32_t>(val) & ~fm0) | (force_val_[off] & fm0);
+    const uint32_t x0 = (static_cast<uint32_t>(xz) & ~fm0) | (force_xz_[off] & fm0);
+    uint64_t out_v = static_cast<uint64_t>(v0);
+    uint64_t out_x = static_cast<uint64_t>(x0);
+    if (lay.word_count == 2u) {
+      const uint32_t fm1 = force_mask_[off + 1u];
+      const uint32_t v1 = (static_cast<uint32_t>(val >> 32u) & ~fm1) | (force_val_[off + 1u] & fm1);
+      const uint32_t x1 = (static_cast<uint32_t>(xz >> 32u) & ~fm1) | (force_xz_[off + 1u] & fm1);
+      out_v |= static_cast<uint64_t>(v1) << 32u;
+      out_x |= static_cast<uint64_t>(x1) << 32u;
+    }
+    return {.val = out_v, .xz = out_x};
   }
 
   /// @brief Check-free single-word deposit returning true iff the effective `(val, xz)` word

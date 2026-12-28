@@ -656,6 +656,7 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
   plan.parallel_level_comb.resize(n, false);
   plan.parallel_ff_eligible.resize(n, false);
   plan.two_state_cone_eligible.resize(n, false);
+  plan.four_state_narrow_cone_eligible.resize(n, false);
   plan.signal_is_forced_target.resize(design.signals.size(), false);
   plan.design_has_procedural_force = false;
   plan.process_cost.resize(n, 1u);
@@ -673,6 +674,12 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
       detail::ScanStmtForceTargets(s.get(), plan.signal_is_forced_target,
                                    plan.design_has_procedural_force);
     }
+  }
+  for (const SimConcurrentAssert& a : design.assertions) {
+    detail::ScanStmtForceTargets(a.pass_stmt.get(), plan.signal_is_forced_target,
+                                 plan.design_has_procedural_force);
+    detail::ScanStmtForceTargets(a.fail_stmt.get(), plan.signal_is_forced_target,
+                                 plan.design_has_procedural_force);
   }
 
   for (size_t i = 0; i < n; ++i) {
@@ -721,23 +728,7 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
         }
       }
     }
-    if (!plan.design_has_procedural_force && detail::AllLocalsTwoStateFast(proc)) {
-      if (plan.parallel_eligible[i] && proc.kind == SimProcessKind::kContinuousAssign &&
-          !proc.cont_net_target.has_value() && proc.body != nullptr) {
-        plan.two_state_cone_eligible[i] =
-            detail::IsTwoStateFastStmt(design, plan.signal_is_forced_target, *proc.body);
-      } else if (plan.parallel_comb_eligible[i] && proc.body != nullptr) {
-        plan.two_state_cone_eligible[i] =
-            detail::IsTwoStateFastStmt(design, plan.signal_is_forced_target, *proc.body);
-      } else if ((plan.parallel_level_comb[i] || plan.parallel_ff_eligible[i]) &&
-                 proc.body != nullptr) {
-        if (const auto* ew = std::get_if<EventWaitIrStmt>(&proc.body->node);
-            ew != nullptr && ew->body != nullptr) {
-          plan.two_state_cone_eligible[i] =
-              detail::IsTwoStateFastStmt(design, plan.signal_is_forced_target, *ew->body);
-        }
-      }
-    }
+    detail::ClassifyProcessFastPath(design, plan, i);
     plan.process_cost[i] = std::max<uint32_t>(1u, cost);
   }
 

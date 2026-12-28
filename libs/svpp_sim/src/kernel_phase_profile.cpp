@@ -294,9 +294,179 @@ void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, S
 
   // 2.3: Rebuild HVL-capable process list, cond subscriptions, and 1-byte signal hook bitmask.
   cached_static_edge_waiter_entries_.reset();
+  pending_ff_batches_.clear();
+  static_edges_armed_ = initialized;
+  RecomputeBatchFfPerturbed(design);
   RebuildGcHvlProcs(design);
   RebuildCondWaiterSubscriptions(design);
   RebuildSignalHookFlags(design);
+}
+
+bool Kernel::Impl::IsCanonicalBatchFf(const ir::SimDesign& design, ProcessId pid) const noexcept {
+  if (!pid.IsValid() || pid.Index() >= procs.size() || pid.Index() >= design.processes.size()) {
+    return false;
+  }
+  const ProcRuntime& pr = procs[pid.Index()];
+  if (pr.suspended || !pr.waiting_on_static_event || !pr.IsBlockedOn(ProcWaitKind::kEvent) ||
+      pr.frames.size() != 2u || pr.frames[0].kind != ExecFrame::Kind::kAlwaysLoop ||
+      pr.frames[1].kind != ExecFrame::Kind::kStmt) {
+    return false;
+  }
+  const ir::SimProcess& proc = design.processes[pid.Index()];
+  if (proc.body == nullptr) {
+    return false;
+  }
+  const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+  return ew != nullptr && ew->body != nullptr && pr.frames[1].stmt == ew->body.get();
+}
+
+void Kernel::Impl::RecomputeBatchFfPerturbed(const ir::SimDesign& design) noexcept {
+  batch_ff_perturbed_ = false;
+  for (size_t i = 0; i < is_batch_ff_proc_.size(); ++i) {
+    if (is_batch_ff_proc_[i] != 0u &&
+        !IsCanonicalBatchFf(design, ProcessId(static_cast<uint32_t>(i)))) {
+      batch_ff_perturbed_ = true;
+      return;
+    }
+  }
+}
+
+void Kernel::Impl::MaterializeFfBatches(std::vector<PendingFfBatch>& batches) {
+  if (batches.empty()) {
+    return;
+  }
+  std::vector<PendingFfBatch> local = std::move(batches);
+  batches.clear();
+  for (const PendingFfBatch& b : local) {
+    if (!b.sig.IsValid() || b.sig.Index() >= static_edge_fanout_.size()) {
+      continue;
+    }
+    const StaticEdgeFanoutBuckets& sb = static_edge_fanout_[b.sig.Index()];
+    const std::vector<ProcessId>& list =
+        (b.edge == ir::IrEdge::kPosedge) ? sb.batch_ff_posedge : sb.batch_ff_negedge;
+    for (ProcessId pid : list) {
+      if (!pid.IsValid() || pid.Index() >= procs.size()) {
+        continue;
+      }
+      ProcRuntime& pr = procs[pid.Index()];
+      if (pr.IsTerminal() || !pr.waiting_on_static_event || !pr.IsBlockedOn(ProcWaitKind::kEvent)) {
+        continue;
+      }
+      if (b.is_ambiguous) {
+        pr.pending_ambiguous_edge = true;
+      } else {
+        pr.pending_definite_edge = true;
+      }
+      (void)WakeBlockedProcess(pid);
+    }
+  }
+}
+
+void Kernel::Impl::MaterializePendingFfBatches() {
+  MaterializeFfBatches(pending_ff_batches_);
+}
+
+void Kernel::Impl::WakeStaticBatchProcsToVec(const std::vector<PendingFfBatch>& batches,
+                                             std::vector<ProcessId>& out_ready) {
+  for (const PendingFfBatch& b : batches) {
+    if (!b.sig.IsValid() || b.sig.Index() >= static_edge_fanout_.size()) {
+      continue;
+    }
+    const StaticEdgeFanoutBuckets& sb = static_edge_fanout_[b.sig.Index()];
+    const std::vector<ProcessId>& list =
+        (b.edge == ir::IrEdge::kPosedge) ? sb.batch_ff_posedge : sb.batch_ff_negedge;
+    for (ProcessId pid : list) {
+      if (!pid.IsValid() || pid.Index() >= procs.size()) {
+        continue;
+      }
+      ProcRuntime& pr = procs[pid.Index()];
+      if (pr.IsTerminal() || !pr.waiting_on_static_event || !pr.IsBlockedOn(ProcWaitKind::kEvent)) {
+        continue;
+      }
+      if (b.is_ambiguous) {
+        pr.pending_ambiguous_edge = true;
+      } else {
+        pr.pending_definite_edge = true;
+      }
+      batch_ff_perturbed_ = true;
+      ++pr.wait_gen;
+      pr.waiting_on_static_event = false;
+      pr.waiting_delay_time = UINT64_MAX;
+      pr.waiting_sva_mon = UINT32_MAX;
+      pr.await_target = ProcessId::Invalid();
+      if (!pr.waiting_signals.empty()) {
+        ClearProcessDynamicWaitsAfterWake(pid);
+      }
+      pr.lifecycle = ProcLifecycle::kReady;
+      pr.wait_kind = ProcWaitKind::kNone;
+      assert(pr.CheckInvariant());
+      if (pr.suspended) {
+        pr.resume_pending = true;
+      } else {
+        out_ready.push_back(pid);
+      }
+    }
+  }
+}
+
+size_t Kernel::Impl::PrependBatchFfWaves(const ir::SimDesign& design,
+                                         const std::vector<PendingFfBatch>& batches,
+                                         std::vector<ProcessId>& ff_wave) {
+  if (batches.empty()) {
+    return 0u;
+  }
+  if (batch_ff_seen_gen_.size() < procs.size()) {
+    batch_ff_seen_gen_.resize(procs.size(), 0u);
+  }
+  if (++batch_ff_cur_gen_ == 0u) {
+    std::fill(batch_ff_seen_gen_.begin(), batch_ff_seen_gen_.end(), 0u);
+    batch_ff_cur_gen_ = 1u;
+  }
+  for (ProcessId pid : ff_wave) {
+    if (pid.IsValid() && pid.Index() < batch_ff_seen_gen_.size()) {
+      batch_ff_seen_gen_[pid.Index()] = batch_ff_cur_gen_;
+    }
+  }
+  std::vector<ProcessId> batch_prefix;
+  for (const PendingFfBatch& b : batches) {
+    if (!b.sig.IsValid() || b.sig.Index() >= static_edge_fanout_.size()) {
+      continue;
+    }
+    const StaticEdgeFanoutBuckets& sb = static_edge_fanout_[b.sig.Index()];
+    const std::vector<ProcessId>& batch =
+        (b.edge == ir::IrEdge::kPosedge) ? sb.batch_ff_posedge : sb.batch_ff_negedge;
+    batch_prefix.reserve(batch_prefix.size() + batch.size());
+    for (ProcessId pid : batch) {
+      if (!pid.IsValid() || pid.Index() >= batch_ff_seen_gen_.size() ||
+          batch_ff_seen_gen_[pid.Index()] == batch_ff_cur_gen_) {
+        continue;
+      }
+      if (batch_ff_perturbed_ && !IsCanonicalBatchFf(design, pid)) {
+        if (pid.Index() < procs.size() && procs[pid.Index()].suspended &&
+            procs[pid.Index()].waiting_on_static_event &&
+            procs[pid.Index()].IsBlockedOn(ProcWaitKind::kEvent)) {
+          batch_ff_seen_gen_[pid.Index()] = batch_ff_cur_gen_;
+          if (b.is_ambiguous) {
+            procs[pid.Index()].pending_ambiguous_edge = true;
+          } else {
+            procs[pid.Index()].pending_definite_edge = true;
+          }
+          (void)WakeBlockedProcess(pid);
+        }
+        continue;
+      }
+      batch_ff_seen_gen_[pid.Index()] = batch_ff_cur_gen_;
+      batch_prefix.push_back(pid);
+    }
+  }
+  const size_t prefix_count = batch_prefix.size();
+  if (prefix_count > 0u) {
+    if (!ff_wave.empty()) {
+      batch_prefix.insert(batch_prefix.end(), ff_wave.begin(), ff_wave.end());
+    }
+    ff_wave = std::move(batch_prefix);
+  }
+  return prefix_count;
 }
 
 void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
@@ -330,6 +500,13 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
   }
 
   static_edge_fanout_.assign(design.signals.size(), {});
+  is_batch_ff_proc_.assign(design.processes.size(), 0u);
+  batch_ff_seen_gen_.assign(design.processes.size(), 0u);
+  batch_ff_cur_gen_ = 0u;
+  batch_ff_perturbed_ = false;
+  static_edges_armed_ = false;
+  pending_ff_batches_.clear();
+  const bool warn_2s = owner_kernel_ != nullptr && owner_kernel_->options_.xprop.warn_two_state;
   for (size_t i = 0; i < design.processes.size(); ++i) {
     const ir::SimProcess& proc = design.processes[i];
     if ((proc.kind != ir::SimProcessKind::kAlways && proc.kind != ir::SimProcessKind::kAlwaysFf) ||
@@ -344,6 +521,29 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
     ProcRuntime& pr = procs[i];
     pr.uses_static_edge_fanout = true;
     pr.static_event_wait_stmt = proc.body.get();
+    const bool can_batch =
+        gls_timing == nullptr && ew->body != nullptr && i < plan.parallel_ff_eligible.size() &&
+        plan.parallel_ff_eligible[i] && !IsXPropEnabled(proc.id) && !warn_2s &&
+        std::ranges::all_of(
+            ew->events,
+            [](const ir::Sensitivity& ev) {
+              return (ev.edge == ir::IrEdge::kPosedge || ev.edge == ir::IrEdge::kNegedge) &&
+                     ev.iff_expr == nullptr;
+            });
+    if (can_batch) {
+      is_batch_ff_proc_[i] = 1u;
+      for (const ir::Sensitivity& ev : ew->events) {
+        if (!ev.signal.IsValid() || ev.signal.Index() >= static_edge_fanout_.size()) {
+          continue;
+        }
+        StaticEdgeFanoutBuckets& b = static_edge_fanout_[ev.signal.Index()];
+        auto& dst = (ev.edge == ir::IrEdge::kPosedge) ? b.batch_ff_posedge : b.batch_ff_negedge;
+        if (dst.empty() || dst.back() != proc.id) {
+          dst.push_back(proc.id);
+        }
+      }
+      continue;
+    }
     for (const ir::Sensitivity& ev : ew->events) {
       if (!ev.signal.IsValid() || ev.signal.Index() >= static_edge_fanout_.size()) {
         continue;
@@ -550,6 +750,9 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
   impl_->preponed_synced_once_ = false;
   state_.EnableDirtyTracking(impl_->needs_preponed_signals || impl_->needs_preponed_arrays);
   impl_->pending_sample_clock_ticks.clear();
+  impl_->pending_ff_batches_.clear();
+  impl_->static_edges_armed_ = impl_->initialized;
+  impl_->RecomputeBatchFfPerturbed(design_);
   impl_->clock_sva_history.clear();
   for (auto& site : impl_->gated_past_sites) {
     site.values.clear();

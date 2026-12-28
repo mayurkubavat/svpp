@@ -5,11 +5,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <set>
 #include <string>
@@ -2343,6 +2345,1219 @@ TEST(SvppSimCrvPerfTest, CollectionLitDynArrayToQueueAndFixedArrayBoundsPreserva
   EXPECT_EQ(k.State().ReadEffective(out_meth_1)->ToU64().value_or(0), 40u);
   EXPECT_EQ(k.State().ReadEffective(out_qnba_sz)->ToU64().value_or(0), 4u);
   EXPECT_EQ(k.State().ReadEffective(out_qnba_3)->ToU64().value_or(0), 40u);
+}
+
+TEST(SvppSimCrvPerfTest, BenchBatchFlopWakeup10K) {
+  constexpr uint32_t kNumFlops = 10000u;
+  constexpr uint64_t kNumPosedges = 500u;  // 1,000 clock toggles (period = 10, #5 half-period).
+
+  SimDesign d;
+  d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+  d.InsertScopePath(ScopeId(0));
+
+  const SignalId clk = AddSig(d, ScopeId(0), "clk", 1, 0);
+  d.signals[clk.Index()].four_state = false;
+
+  std::vector<SignalId> flops;
+  flops.reserve(kNumFlops);
+  for (uint32_t i = 0; i < kNumFlops; ++i) {
+    const SignalId q = AddSig(d, ScopeId(0), "q_" + std::to_string(i), 32, 0);
+    d.signals[q.Index()].four_state = false;
+    flops.push_back(q);
+  }
+
+  // Process 0: `always #5 clk = ~clk;`
+  {
+    auto body = std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = MakeSigAssign(clk, 1,
+                                                  MakeUnary(IrUnaryOp::kBitNot, MakeSigRead(clk)))},
+        .loc = SourceLoc::Unknown(),
+    });
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(0),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlways,
+        .body = std::move(body),
+    });
+  }
+
+  // Processes 1..10000: pure `always_ff @(posedge clk) q_i <= q_i + (i + 1);`
+  for (uint32_t i = 0; i < kNumFlops; ++i) {
+    const SignalId q = flops[i];
+    auto body = std::make_unique<IrStmt>(IrStmt{
+        .node =
+            EventWaitIrStmt{
+                .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                .body = MakeSigAssign(
+                    q, 32, MakeBin(IrBinaryOp::kAdd, MakeSigRead(q), MakeConst(i + 1u, 32)), true),
+            },
+        .loc = SourceLoc::Unknown(),
+    });
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(static_cast<uint32_t>(d.processes.size())),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlwaysFf,
+        .body = std::move(body),
+    });
+  }
+
+  // Stop after 1,000 clock toggles (500 posedges at t=5,15,...,4995; stop at t=5000).
+  {
+    auto fin = std::make_unique<IrStmt>(IrStmt{
+        .node = FinishIrStmt{.is_stop = false},
+        .loc = SourceLoc::Unknown(),
+    });
+    auto body = std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(kNumPosedges * 10u, 64), .body = std::move(fin)},
+        .loc = SourceLoc::Unknown(),
+    });
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(static_cast<uint32_t>(d.processes.size())),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kInitial,
+        .body = std::move(body),
+    });
+  }
+
+  RunOptions scalar_opts;
+  scalar_opts.backend = BackendKind::kCpuScalar;
+  const auto ts0 = std::chrono::steady_clock::now();
+  Kernel k_scalar(d, scalar_opts);
+  auto rs = k_scalar.Run();
+  const auto scalar_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - ts0)
+          .count();
+  ASSERT_TRUE(rs.has_value()) << rs.error().Format();
+
+  RunOptions par_opts;
+  par_opts.backend = BackendKind::kCpuParallel;
+  par_opts.threads = 4;
+  const auto tp0 = std::chrono::steady_clock::now();
+  Kernel k_par(d, par_opts);
+  auto rp = k_par.Run();
+  const auto par_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tp0)
+          .count();
+  ASSERT_TRUE(rp.has_value()) << rp.error().Format();
+
+  for (uint32_t i = 0; i < kNumFlops; ++i) {
+    const uint32_t expected = static_cast<uint32_t>(kNumPosedges * (i + 1u));
+    const uint64_t sv = k_scalar.State().ReadEffective(flops[i])->ToU64().value_or(0);
+    const uint64_t pv = k_par.State().ReadEffective(flops[i])->ToU64().value_or(0);
+    ASSERT_EQ(sv, expected) << "scalar mismatch at flop " << i;
+    ASSERT_EQ(pv, expected) << "parallel mismatch at flop " << i;
+  }
+  std::printf("[BENCH] BatchFlopWakeup10K (10K FFs, 1K toggles): scalar=%.2f ms parallel=%.2f ms\n",
+              static_cast<double>(scalar_us) / 1000.0, static_cast<double>(par_us) / 1000.0);
+}
+
+TEST(SvppSimCrvPerfTest, BatchFlopWakeupSoundnessCorners) {
+  // 1. Multi-edge same delta (`posedge clk` + `negedge rst_n`) fires ONCE,
+  //    same-delta glitch (`clk`: 0->1->0->1) fires ONCE,
+  //    and comb-triggered secondary clock (`assign gclk = clk & en`) fires in delta d+1.
+  {
+    SimDesign d;
+    d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+    d.InsertScopePath(ScopeId(0));
+
+    const SignalId clk = AddSig(d, ScopeId(0), "clk", 1, 0);
+    const SignalId rst_n = AddSig(d, ScopeId(0), "rst_n", 1, 1);
+    const SignalId en = AddSig(d, ScopeId(0), "en", 1, 1);
+    const SignalId gclk = AddSig(d, ScopeId(0), "gclk", 1, 0);
+    const SignalId multi_cnt = AddSig(d, ScopeId(0), "multi_cnt", 32, 0);
+    const SignalId glitch_clk = AddSig(d, ScopeId(0), "glitch_clk", 1, 0);
+    const SignalId glitch_cnt = AddSig(d, ScopeId(0), "glitch_cnt", 32, 0);
+    const SignalId stage1 = AddSig(d, ScopeId(0), "stage1", 32, 0);
+    const SignalId stage2 = AddSig(d, ScopeId(0), "stage2", 32, 0);
+
+    // `assign gclk = clk & en;`
+    {
+      d.processes.push_back(SimProcess{
+          .id = ProcessId(static_cast<uint32_t>(d.processes.size())),
+          .scope = ScopeId(0),
+          .kind = SimProcessKind::kContinuousAssign,
+          .sensitivity = {Sensitivity{.signal = clk, .edge = IrEdge::kLevel},
+                          Sensitivity{.signal = en, .edge = IrEdge::kLevel}},
+          .body = MakeSigAssign(gclk, 1,
+                                MakeBin(IrBinaryOp::kBitAnd, MakeSigRead(clk), MakeSigRead(en))),
+          .write_signals = {gclk},
+      });
+    }
+    // `always_ff @(posedge clk or negedge rst_n) multi_cnt <= multi_cnt + 1;`
+    {
+      auto body = std::make_unique<IrStmt>(IrStmt{
+          .node =
+              EventWaitIrStmt{
+                  .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge},
+                             Sensitivity{.signal = rst_n, .edge = IrEdge::kNegedge}},
+                  .body = MakeSigAssign(
+                      multi_cnt, 32,
+                      MakeBin(IrBinaryOp::kAdd, MakeSigRead(multi_cnt), MakeConst(1)), true),
+              },
+          .loc = SourceLoc::Unknown(),
+      });
+      d.processes.push_back(SimProcess{
+          .id = ProcessId(static_cast<uint32_t>(d.processes.size())),
+          .scope = ScopeId(0),
+          .kind = SimProcessKind::kAlwaysFf,
+          .body = std::move(body),
+      });
+    }
+    // `always_ff @(posedge glitch_clk) glitch_cnt <= glitch_cnt + 1;`
+    {
+      auto body = std::make_unique<IrStmt>(IrStmt{
+          .node =
+              EventWaitIrStmt{
+                  .events = {Sensitivity{.signal = glitch_clk, .edge = IrEdge::kPosedge}},
+                  .body = MakeSigAssign(
+                      glitch_cnt, 32,
+                      MakeBin(IrBinaryOp::kAdd, MakeSigRead(glitch_cnt), MakeConst(1)), true),
+              },
+          .loc = SourceLoc::Unknown(),
+      });
+      d.processes.push_back(SimProcess{
+          .id = ProcessId(static_cast<uint32_t>(d.processes.size())),
+          .scope = ScopeId(0),
+          .kind = SimProcessKind::kAlwaysFf,
+          .body = std::move(body),
+      });
+    }
+    // `always_ff @(posedge clk) stage1 <= stage1 + 1;`
+    {
+      auto body = std::make_unique<IrStmt>(IrStmt{
+          .node =
+              EventWaitIrStmt{
+                  .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                  .body = MakeSigAssign(
+                      stage1, 32, MakeBin(IrBinaryOp::kAdd, MakeSigRead(stage1), MakeConst(1)),
+                      true),
+              },
+          .loc = SourceLoc::Unknown(),
+      });
+      d.processes.push_back(SimProcess{
+          .id = ProcessId(static_cast<uint32_t>(d.processes.size())),
+          .scope = ScopeId(0),
+          .kind = SimProcessKind::kAlwaysFf,
+          .body = std::move(body),
+      });
+    }
+    // `always_ff @(posedge gclk) stage2 <= stage2 + 1;`
+    {
+      auto body = std::make_unique<IrStmt>(IrStmt{
+          .node =
+              EventWaitIrStmt{
+                  .events = {Sensitivity{.signal = gclk, .edge = IrEdge::kPosedge}},
+                  .body = MakeSigAssign(
+                      stage2, 32, MakeBin(IrBinaryOp::kAdd, MakeSigRead(stage2), MakeConst(1)),
+                      true),
+              },
+          .loc = SourceLoc::Unknown(),
+      });
+      d.processes.push_back(SimProcess{
+          .id = ProcessId(static_cast<uint32_t>(d.processes.size())),
+          .scope = ScopeId(0),
+          .kind = SimProcessKind::kAlwaysFf,
+          .body = std::move(body),
+      });
+    }
+    // Stimulus process:
+    // t=5: clk=1; rst_n=0; (both edges same delta -> multi_cnt+=1 once; gclk rises in next delta)
+    // t=10: glitch_clk=1; glitch_clk=0; glitch_clk=1; (same-delta glitch -> glitch_cnt+=1 once)
+    // t=15: clk=0; en=0;
+    // t=20: clk=1; (en=0 so gclk stays 0 -> stage1=2, stage2 stays 1)
+    // t=25: $finish;
+    {
+      std::vector<IrStmtPtr> stmts;
+      {
+        std::vector<IrStmtPtr> s5;
+        s5.push_back(MakeSigAssign(clk, 1, MakeConst(1, 1)));
+        s5.push_back(MakeSigAssign(rst_n, 1, MakeConst(0, 1)));
+        stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+            .node = DelayIrStmt{.delay = MakeConst(5, 64), .body = MakeBlock(std::move(s5))},
+            .loc = SourceLoc::Unknown(),
+        }));
+      }
+      {
+        std::vector<IrStmtPtr> s10;
+        s10.push_back(MakeSigAssign(glitch_clk, 1, MakeConst(1, 1)));
+        s10.push_back(MakeSigAssign(glitch_clk, 1, MakeConst(0, 1)));
+        s10.push_back(MakeSigAssign(glitch_clk, 1, MakeConst(1, 1)));
+        stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+            .node = DelayIrStmt{.delay = MakeConst(5, 64), .body = MakeBlock(std::move(s10))},
+            .loc = SourceLoc::Unknown(),
+        }));
+      }
+      {
+        std::vector<IrStmtPtr> s15;
+        s15.push_back(MakeSigAssign(clk, 1, MakeConst(0, 1)));
+        s15.push_back(MakeSigAssign(en, 1, MakeConst(0, 1)));
+        stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+            .node = DelayIrStmt{.delay = MakeConst(5, 64), .body = MakeBlock(std::move(s15))},
+            .loc = SourceLoc::Unknown(),
+        }));
+      }
+      stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+          .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                              .body = MakeSigAssign(clk, 1, MakeConst(1, 1))},
+          .loc = SourceLoc::Unknown(),
+      }));
+      stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+          .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                              .body = std::make_unique<IrStmt>(
+                                  IrStmt{.node = FinishIrStmt{.is_stop = false}})},
+          .loc = SourceLoc::Unknown(),
+      }));
+      d.processes.push_back(SimProcess{
+          .id = ProcessId(static_cast<uint32_t>(d.processes.size())),
+          .scope = ScopeId(0),
+          .kind = SimProcessKind::kInitial,
+          .body = MakeBlock(std::move(stmts)),
+      });
+    }
+
+    struct DeltaCaptureHook final : PhaseHook {
+      SignalId clk_sig;
+      SignalId gclk_sig;
+      uint32_t clk_delta_t5 = 0;
+      uint32_t gclk_delta_t5 = 0;
+      void OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4&,
+                         ProcessId) override {
+        if (time == 5u && sig == clk_sig && clk_delta_t5 == 0u) {
+          clk_delta_t5 = delta;
+        }
+        if (time == 5u && sig == gclk_sig && gclk_delta_t5 == 0u) {
+          gclk_delta_t5 = delta;
+        }
+      }
+    } hook;
+    hook.clk_sig = clk;
+    hook.gclk_sig = gclk;
+
+    Kernel k(d);
+    k.SetPhaseHook(&hook);
+    auto r = k.Run();
+    ASSERT_TRUE(r.has_value()) << r.error().Format();
+    EXPECT_EQ(k.State().ReadEffective(multi_cnt)->ToU64().value_or(0), 2u);  // t=5 (once) + t=20
+    EXPECT_EQ(k.State().ReadEffective(glitch_cnt)->ToU64().value_or(0), 1u);
+    EXPECT_EQ(k.State().ReadEffective(stage1)->ToU64().value_or(0), 2u);
+    EXPECT_EQ(k.State().ReadEffective(stage2)->ToU64().value_or(0), 1u);
+    EXPECT_GT(hook.clk_delta_t5, 0u);
+    EXPECT_GT(hook.gclk_delta_t5, hook.clk_delta_t5);
+  }
+
+  // 2. Debugger watchpoint hit & resume + Snapshot capture/restore on batch FFs.
+  {
+    SimDesign d;
+    d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+    d.InsertScopePath(ScopeId(0));
+
+    const SignalId clk = AddSig(d, ScopeId(0), "clk", 1, 0);
+    const SignalId q = AddSig(d, ScopeId(0), "q", 32, 0);
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(0),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlways,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                                .body = MakeSigAssign(
+                                    clk, 1, MakeUnary(IrUnaryOp::kBitNot, MakeSigRead(clk)))},
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(1),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlwaysFf,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node =
+                EventWaitIrStmt{
+                    .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                    .body = MakeSigAssign(
+                        q, 32, MakeBin(IrBinaryOp::kAdd, MakeSigRead(q), MakeConst(1)), true)},
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(2),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kInitial,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node = DelayIrStmt{.delay = MakeConst(100, 64),
+                                .body = std::make_unique<IrStmt>(
+                                    IrStmt{.node = FinishIrStmt{.is_stop = false}})},
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+
+    // Watchpoint hit & resume.
+    Kernel k_dbg(d);
+    auto wp_id = k_dbg.Debugger().AddWatchpoint(d, "top.q", Logic4::FromU64(32, 3, false));
+    ASSERT_TRUE(wp_id.has_value()) << wp_id.error().Format();
+    auto r1 = k_dbg.RunUntil(100);
+    ASSERT_TRUE(r1.has_value());
+    EXPECT_EQ(r1->stop_event.reason, StopReason::kWatchpoint);
+    EXPECT_EQ(k_dbg.State().ReadEffective(q)->ToU64().value_or(0), 3u);
+    ASSERT_TRUE(k_dbg.Debugger().Remove(*wp_id));
+    auto r2 = k_dbg.Run();
+    ASSERT_TRUE(r2.has_value());
+    EXPECT_EQ(k_dbg.State().ReadEffective(q)->ToU64().value_or(0), 10u);
+
+    // Snapshot capture & restore.
+    Kernel k_snap(d);
+    auto s1 = k_snap.RunUntil(40);
+    ASSERT_TRUE(s1.has_value());
+    const uint64_t q_at_40 = k_snap.State().ReadEffective(q)->ToU64().value_or(0);
+    EXPECT_EQ(q_at_40, 4u);
+    const KernelSnapshot snap = k_snap.CaptureSnapshot();
+    auto s2 = k_snap.RunUntil(80);
+    ASSERT_TRUE(s2.has_value());
+    EXPECT_EQ(k_snap.State().ReadEffective(q)->ToU64().value_or(0), 8u);
+    k_snap.RestoreSnapshot(snap);
+    EXPECT_EQ(k_snap.State().ReadEffective(q)->ToU64().value_or(0), q_at_40);
+  }
+
+  // 3. X-prop (`XPropMode::kXMerge`) & `warn_two_state` bypass verification.
+  {
+    SimDesign d;
+    d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+    d.InsertScopePath(ScopeId(0));
+
+    const SignalId clk = AddSig(d, ScopeId(0), "clk", 1, 0);
+    const SignalId din = AddSig(d, ScopeId(0), "din", 8, 0);
+    const SignalId q2s = AddSig(d, ScopeId(0), "q2s", 8, 0);
+    d.signals[q2s.Index()].four_state = false;
+
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(0),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlwaysFf,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node =
+                EventWaitIrStmt{.events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                                .body = MakeSigAssign(q2s, 8, MakeSigRead(din), true)},
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+    // Drive `din = 8'hxx; #5 clk = 1; #5 clk = 0; #5 clk = 1'bx; #5 $finish;`
+    // (`0 -> X` is an ambiguous posedge per IEEE 1800-2023 Table 9-2.)
+    std::vector<IrStmtPtr> stmts;
+    stmts.push_back(MakeSigAssign(
+        din, 8,
+        std::make_unique<IrExpr>(IrExpr{.node = ConstExpr{.value = Logic4::AllX(8, false)}})));
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node =
+            DelayIrStmt{.delay = MakeConst(5, 64), .body = MakeSigAssign(clk, 1, MakeConst(1, 1))},
+    }));
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node =
+            DelayIrStmt{.delay = MakeConst(5, 64), .body = MakeSigAssign(clk, 1, MakeConst(0, 1))},
+    }));
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = MakeSigAssign(
+                                clk, 1,
+                                std::make_unique<IrExpr>(
+                                    IrExpr{.node = ConstExpr{.value = Logic4::AllX(1, false)}}))},
+    }));
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = std::make_unique<IrStmt>(
+                                IrStmt{.node = FinishIrStmt{.is_stop = false}})},
+    }));
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(1),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kInitial,
+        .body = MakeBlock(std::move(stmts)),
+    });
+
+    RunOptions opts_warn;
+    opts_warn.xprop.warn_two_state = true;
+    Kernel k_warn(d, opts_warn);
+    auto rw = k_warn.Run();
+    ASSERT_TRUE(rw.has_value()) << rw.error().Format();
+    EXPECT_GT(rw->xprop_2state_losses, 0u);
+
+    RunOptions opts_xp;
+    opts_xp.xprop.mode = XPropMode::kXMerge;
+    opts_xp.xprop.clock_edges = true;
+    Kernel k_xp(d, opts_xp);
+    auto rx = k_xp.Run();
+    ASSERT_TRUE(rx.has_value()) << rx.error().Format();
+    EXPECT_GT(rx->xprop_merges, 0u);
+  }
+}
+
+#ifdef SVPP_HAS_CRAVE
+TEST(SvppSimCrvPerfTest, BenchCraveStartupConfig50Fields) {
+  ConstraintClassIR cls;
+  cls.class_id = ClassId(42);
+  cls.name = "Config50";
+
+  uint32_t fidx = 0u;
+  // 40 independent constrained fields: ranges, enum/set `inside`, and state-bound constraints.
+  for (uint32_t i = 0; i < 40u; ++i) {
+    cls.fields.push_back(RandFieldDecl{.name = "f_" + std::to_string(i),
+                                       .field_index = fidx++,
+                                       .width = (i % 4u == 0u) ? 32u : 16u,
+                                       .is_signed = (i % 5u == 0u),
+                                       .qual = RandQualifier::kRand});
+  }
+  // 2 coupled partitions (3 + 2 = 5 fields) + 5 unconstrained fields = 50 rand fields total.
+  for (const char* nm : {"c0_a", "c0_b", "c0_sum", "c1_x", "c1_y"}) {
+    cls.fields.push_back(RandFieldDecl{.name = nm,
+                                       .field_index = fidx++,
+                                       .width = 16u,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand});
+  }
+  for (uint32_t i = 0; i < 5u; ++i) {
+    cls.fields.push_back(RandFieldDecl{.name = "u_" + std::to_string(i),
+                                       .field_index = fidx++,
+                                       .width = 32u,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand});
+  }
+  // Non-rand state bounds.
+  cls.fields.push_back(RandFieldDecl{.name = "min_val",
+                                     .field_index = fidx++,
+                                     .width = 16u,
+                                     .is_signed = false,
+                                     .qual = RandQualifier::kNone});
+  cls.fields.push_back(RandFieldDecl{.name = "max_val",
+                                     .field_index = fidx++,
+                                     .width = 16u,
+                                     .is_signed = false,
+                                     .qual = RandQualifier::kNone});
+
+  ConstraintBlockIR c_cfg;
+  c_cfg.name = "c_cfg";
+  for (uint32_t i = 0; i < 40u; ++i) {
+    const std::string fn = "f_" + std::to_string(i);
+    const uint32_t w = (i % 4u == 0u) ? 32u : 16u;
+    const bool sg = (i % 5u == 0u);
+    if (i % 3u == 0u) {
+      // Range constraint.
+      c_cfg.items.push_back(ConstraintItem{
+          .node = ConstraintExprItem{
+              .expr = MakeCBin(CBinaryOp::kGe, MakeCVar(fn, w, sg), MakeCConst(10u, w, sg)),
+          }});
+      c_cfg.items.push_back(ConstraintItem{
+          .node = ConstraintExprItem{
+              .expr = MakeCBin(CBinaryOp::kLe, MakeCVar(fn, w, sg), MakeCConst(500u, w, sg)),
+          }});
+    } else if (i % 3u == 1u) {
+      // Enum / set `inside { 1, 3, 7, [16:31] }`.
+      CInsideExpr ins;
+      ins.value = MakeCVar(fn, w, sg);
+      ins.ranges.push_back(CInsideRange{.low = MakeCConst(1u, w, sg)});
+      ins.ranges.push_back(CInsideRange{.low = MakeCConst(3u, w, sg)});
+      ins.ranges.push_back(CInsideRange{.low = MakeCConst(7u, w, sg)});
+      ins.ranges.push_back(
+          CInsideRange{.low = MakeCConst(16u, w, sg), .high = MakeCConst(31u, w, sg)});
+      c_cfg.items.push_back(ConstraintItem{
+          .node = ConstraintExprItem{
+              .expr = std::make_shared<ConstraintExpr>(ConstraintExpr{.node = std::move(ins)}),
+          }});
+    } else if (!sg && w == 16u) {
+      // State-bound constraint: `min_val <= f_i && f_i < max_val`.
+      c_cfg.items.push_back(
+          ConstraintItem{.node = ConstraintExprItem{
+                             .expr = MakeCBin(CBinaryOp::kGe, MakeCVar(fn, 16u, false),
+                                              MakeCVar("min_val", 16u, false)),
+                         }});
+      c_cfg.items.push_back(
+          ConstraintItem{.node = ConstraintExprItem{
+                             .expr = MakeCBin(CBinaryOp::kLt, MakeCVar(fn, 16u, false),
+                                              MakeCVar("max_val", 16u, false)),
+                         }});
+    } else {
+      c_cfg.items.push_back(ConstraintItem{
+          .node = ConstraintExprItem{
+              .expr = MakeCBin(CBinaryOp::kLe, MakeCVar(fn, w, sg), MakeCConst(1024u, w, sg)),
+          }});
+      c_cfg.items.push_back(ConstraintItem{
+          .node = ConstraintExprItem{
+              .expr = MakeCBin(CBinaryOp::kGe, MakeCVar(fn, w, sg), MakeCConst(0u, w, sg)),
+          }});
+    }
+  }
+  // Coupled partition 0: `c0_a <= 100 && c0_b <= 100 && c0_sum == c0_a + c0_b`
+  c_cfg.items.push_back(ConstraintItem{
+      .node = ConstraintExprItem{
+          .expr = MakeCBin(CBinaryOp::kLe, MakeCVar("c0_a", 16u), MakeCConst(100u, 16u)),
+      }});
+  c_cfg.items.push_back(ConstraintItem{
+      .node = ConstraintExprItem{
+          .expr = MakeCBin(CBinaryOp::kLe, MakeCVar("c0_b", 16u), MakeCConst(100u, 16u)),
+      }});
+  c_cfg.items.push_back(ConstraintItem{
+      .node = ConstraintExprItem{
+          .expr = MakeCBin(CBinaryOp::kEq, MakeCVar("c0_sum", 16u),
+                           MakeCBin(CBinaryOp::kAdd, MakeCVar("c0_a", 16u), MakeCVar("c0_b", 16u))),
+      }});
+  // Coupled partition 1: `c1_x < c1_y && c1_y <= 255`
+  c_cfg.items.push_back(ConstraintItem{
+      .node = ConstraintExprItem{
+          .expr = MakeCBin(CBinaryOp::kLt, MakeCVar("c1_x", 16u), MakeCVar("c1_y", 16u)),
+      }});
+  c_cfg.items.push_back(ConstraintItem{
+      .node = ConstraintExprItem{
+          .expr = MakeCBin(CBinaryOp::kLe, MakeCVar("c1_y", 16u), MakeCConst(255u, 16u)),
+      }});
+  cls.constraints.push_back(std::move(c_cfg));
+
+  SolveRequest req;
+  req.class_id = ClassId(42);
+  req.object_id = ObjectId(1);
+  req.state_values["min_val"] = Logic4::FromU64(16u, 20u, false);
+  req.state_values["max_val"] = Logic4::FromU64(16u, 80u, false);
+
+  auto verify_out = [](const SolveOutcome& out, uint64_t lo, uint64_t hi) {
+    ASSERT_TRUE(out.sat);
+    EXPECT_EQ(out.assignments.size(), 50u);
+    const uint64_t a = out.assignments.at("c0_a").ToU64().value_or(0);
+    const uint64_t b = out.assignments.at("c0_b").ToU64().value_or(0);
+    const uint64_t s = out.assignments.at("c0_sum").ToU64().value_or(0);
+    EXPECT_LE(a, 100u);
+    EXPECT_LE(b, 100u);
+    EXPECT_EQ(s, a + b);
+    const uint64_t x = out.assignments.at("c1_x").ToU64().value_or(0);
+    const uint64_t y = out.assignments.at("c1_y").ToU64().value_or(0);
+    EXPECT_LT(x, y);
+    EXPECT_LE(y, 255u);
+    const uint64_t f2 = out.assignments.at("f_2").ToU64().value_or(0);
+    EXPECT_GE(f2, lo);
+    EXPECT_LT(f2, hi);
+  };
+
+  auto solver = crave_adapter::CreateCraveSolver(
+      crave_adapter::CraveOptions{.backend = crave_adapter::CraveBackend::kZ3, .seed = 2027u});
+  ASSERT_TRUE(solver->RegisterClass(cls).has_value());
+
+  // 1. Cold startup solve.
+  const auto tc0 = std::chrono::steady_clock::now();
+  auto cold_out = solver->Solve(req);
+  const auto cold_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tc0)
+          .count();
+  ASSERT_TRUE(cold_out.has_value()) << cold_out.error().Format();
+  verify_out(*cold_out, 20u, 80u);
+
+  // 2. Warm repeated solves.
+  const auto tw0 = std::chrono::steady_clock::now();
+  for (int i = 0; i < 50; ++i) {
+    auto out = solver->Solve(req);
+    ASSERT_TRUE(out.has_value()) << out.error().Format();
+    verify_out(*out, 20u, 80u);
+  }
+  const auto warm_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tw0)
+          .count();
+
+  // 3. Uncached inline `with { f_0 >= 100 && f_0 <= 120; }` solve.
+  SolveRequest inline_req = req;
+  ConstraintBlockIR inl;
+  inl.name = "inline_with";
+  inl.items.push_back(ConstraintItem{
+      .node = ConstraintExprItem{
+          .expr = MakeCBin(CBinaryOp::kGe, MakeCVar("f_0", 32u, true), MakeCConst(100u, 32u, true)),
+      }});
+  inl.items.push_back(ConstraintItem{
+      .node = ConstraintExprItem{
+          .expr = MakeCBin(CBinaryOp::kLe, MakeCVar("f_0", 32u, true), MakeCConst(120u, 32u, true)),
+      }});
+  inline_req.inline_constraints.push_back(std::move(inl));
+  const auto ti0 = std::chrono::steady_clock::now();
+  auto inl_out = solver->Solve(inline_req);
+  const auto inl_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - ti0)
+          .count();
+  ASSERT_TRUE(inl_out.has_value()) << inl_out.error().Format();
+  verify_out(*inl_out, 20u, 80u);
+  const int64_t f0 =
+      static_cast<int64_t>(inl_out->assignments.at("f_0").Resize(64, true).ToU64().value_or(0));
+  EXPECT_GE(f0, 100);
+  EXPECT_LE(f0, 120);
+
+  std::printf("[BENCH] CraveStartupConfig50Fields: cold=%.2f ms warm(50)=%.2f ms inline=%.2f ms\n",
+              static_cast<double>(cold_us) / 1000.0, static_cast<double>(warm_us) / 1000.0,
+              static_cast<double>(inl_us) / 1000.0);
+}
+
+TEST(SvppSimCrvPerfTest, CraveDirectSamplerAndWarmCanonicalParity) {
+  auto make_unary = [](CUnaryOp op, ConstraintExprPtr operand) {
+    return std::make_shared<ConstraintExpr>(
+        ConstraintExpr{.node = CUnaryExpr{.op = op, .operand = std::move(operand)}});
+  };
+
+  // 1. Direct sampler coverage across 1b/3b/8b/32b/64b signed & unsigned, mixed signedness,
+  //    `inside`, `&&`/`||`/`<->`/`!`, live state-var SAT->UNSAT->SAT, and soft priority.
+  {
+    ConstraintClassIR cls;
+    cls.class_id = ClassId(43);
+    cls.name = "DirectParity";
+    uint32_t fi = 0u;
+    cls.fields.push_back(RandFieldDecl{.name = "b1",
+                                       .field_index = fi++,
+                                       .width = 1,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand});
+    cls.fields.push_back(RandFieldDecl{.name = "u3",
+                                       .field_index = fi++,
+                                       .width = 3,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand});
+    cls.fields.push_back(RandFieldDecl{.name = "s3",
+                                       .field_index = fi++,
+                                       .width = 3,
+                                       .is_signed = true,
+                                       .qual = RandQualifier::kRand});
+    cls.fields.push_back(RandFieldDecl{.name = "s8_eq",
+                                       .field_index = fi++,
+                                       .width = 8,
+                                       .is_signed = true,
+                                       .qual = RandQualifier::kRand});
+    cls.fields.push_back(RandFieldDecl{.name = "u8_lt",
+                                       .field_index = fi++,
+                                       .width = 8,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand});
+    cls.fields.push_back(RandFieldDecl{.name = "s32",
+                                       .field_index = fi++,
+                                       .width = 32,
+                                       .is_signed = true,
+                                       .qual = RandQualifier::kRand});
+    cls.fields.push_back(RandFieldDecl{.name = "u64",
+                                       .field_index = fi++,
+                                       .width = 64,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand});
+    cls.fields.push_back(RandFieldDecl{.name = "s64",
+                                       .field_index = fi++,
+                                       .width = 64,
+                                       .is_signed = true,
+                                       .qual = RandQualifier::kRand});
+    cls.fields.push_back(RandFieldDecl{.name = "soft_v",
+                                       .field_index = fi++,
+                                       .width = 8,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand});
+    cls.fields.push_back(RandFieldDecl{.name = "lim",
+                                       .field_index = fi++,
+                                       .width = 8,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kNone});
+
+    ConstraintBlockIR c_hard;
+    c_hard.name = "c_hard";
+    // 1-bit unsigned boolean equivalence: `(b1 == 1) <-> !(b1 == 0)` and `b1 == 1`
+    c_hard.items.push_back(ConstraintItem{
+        .node = ConstraintExprItem{
+            .expr = MakeCBin(
+                CBinaryOp::kIff, MakeCBin(CBinaryOp::kEq, MakeCVar("b1", 1), MakeCConst(1, 1)),
+                make_unary(CUnaryOp::kLogNot,
+                           MakeCBin(CBinaryOp::kEq, MakeCVar("b1", 1), MakeCConst(0, 1)))),
+        }});
+    c_hard.items.push_back(
+        ConstraintItem{.node = ConstraintExprItem{
+                           .expr = MakeCBin(CBinaryOp::kEq, MakeCVar("b1", 1), MakeCConst(1, 1)),
+                       }});
+    // 3-bit unsigned inside {2, [5:6]} && != 6 -> {2, 5}
+    {
+      CInsideExpr ins;
+      ins.value = MakeCVar("u3", 3);
+      ins.ranges.push_back(CInsideRange{.low = MakeCConst(2, 3)});
+      ins.ranges.push_back(CInsideRange{.low = MakeCConst(5, 3), .high = MakeCConst(6, 3)});
+      c_hard.items.push_back(ConstraintItem{
+          .node = ConstraintExprItem{
+              .expr =
+                  MakeCBin(CBinaryOp::kLogAnd,
+                           std::make_shared<ConstraintExpr>(ConstraintExpr{.node = std::move(ins)}),
+                           MakeCBin(CBinaryOp::kNeq, MakeCVar("u3", 3), MakeCConst(6, 3))),
+          }});
+    }
+    // 3-bit signed: `s3 < -1 || s3 == 3` -> {-4, -3, -2, 3}
+    c_hard.items.push_back(ConstraintItem{
+        .node = ConstraintExprItem{
+            .expr =
+                MakeCBin(CBinaryOp::kLogOr,
+                         MakeCBin(CBinaryOp::kLt, MakeCVar("s3", 3, true),
+                                  MakeCConst(static_cast<uint64_t>(-1), 3, true)),
+                         MakeCBin(CBinaryOp::kEq, MakeCVar("s3", 3, true), MakeCConst(3, 3, true))),
+        }});
+    // Mixed signed/unsigned 8-bit equality: `s8_eq == 8'hFF` (signed -1 == unsigned 255 in 8b)
+    // and mixed signed/unsigned `<` & `<=` (`s8_eq != 8'd0 && s8_eq <= 16'sd10`).
+    c_hard.items.push_back(
+        ConstraintItem{.node = ConstraintExprItem{
+                           .expr = MakeCBin(CBinaryOp::kEq, MakeCVar("s8_eq", 8, true),
+                                            MakeCConst(255u, 8, false)),
+                       }});
+    c_hard.items.push_back(ConstraintItem{
+        .node = ConstraintExprItem{
+            .expr = MakeCBin(CBinaryOp::kNeq, MakeCVar("s8_eq", 8, true), MakeCConst(0u, 8, false)),
+        }});
+    c_hard.items.push_back(ConstraintItem{
+        .node = ConstraintExprItem{
+            .expr = MakeCBin(CBinaryOp::kLe, MakeCVar("s8_eq", 8, true), MakeCConst(10u, 16, true)),
+        }});
+    // Live state bound: `u8_lt >= 10 && u8_lt < lim`
+    c_hard.items.push_back(ConstraintItem{
+        .node = ConstraintExprItem{
+            .expr = MakeCBin(CBinaryOp::kGe, MakeCVar("u8_lt", 8, false), MakeCConst(10, 8, false)),
+        }});
+    c_hard.items.push_back(
+        ConstraintItem{.node = ConstraintExprItem{
+                           .expr = MakeCBin(CBinaryOp::kLt, MakeCVar("u8_lt", 8, false),
+                                            MakeCVar("lim", 8, false)),
+                       }});
+    // 32-bit signed negative range: `s32 >= -1000 && s32 <= -990`
+    c_hard.items.push_back(
+        ConstraintItem{.node = ConstraintExprItem{
+                           .expr = MakeCBin(CBinaryOp::kGe, MakeCVar("s32", 32, true),
+                                            MakeCConst(static_cast<uint64_t>(-1000), 32, true)),
+                       }});
+    c_hard.items.push_back(
+        ConstraintItem{.node = ConstraintExprItem{
+                           .expr = MakeCBin(CBinaryOp::kLe, MakeCVar("s32", 32, true),
+                                            MakeCConst(static_cast<uint64_t>(-990), 32, true)),
+                       }});
+    // 64-bit unsigned high boundary: `u64 >= 0xFFFF_FFFF_FFFF_FFF0`
+    c_hard.items.push_back(
+        ConstraintItem{.node = ConstraintExprItem{
+                           .expr = MakeCBin(CBinaryOp::kGe, MakeCVar("u64", 64, false),
+                                            MakeCConst(0xFFFF'FFFF'FFFF'FFF0ULL, 64, false)),
+                       }});
+    // 64-bit signed minimum boundary: `s64 <= INT64_MIN + 7`
+    c_hard.items.push_back(ConstraintItem{
+        .node = ConstraintExprItem{
+            .expr = MakeCBin(CBinaryOp::kLe, MakeCVar("s64", 64, true),
+                             MakeCConst(static_cast<uint64_t>(INT64_MIN + 7), 64, true)),
+        }});
+    // Hard range for soft_v: `soft_v <= 20`
+    c_hard.items.push_back(
+        ConstraintItem{.node = ConstraintExprItem{
+                           .expr = MakeCBin(CBinaryOp::kLe, MakeCVar("soft_v", 8, false),
+                                            MakeCConst(20, 8, false)),
+                       }});
+    cls.constraints.push_back(std::move(c_hard));
+
+    // Two conflicting soft constraints on `soft_v`: later (`soft_hi`: == 9) overrides earlier
+    // (`soft_lo`: == 5).
+    ConstraintBlockIR soft_lo;
+    soft_lo.name = "soft_lo";
+    soft_lo.is_soft = true;
+    soft_lo.items.push_back(ConstraintItem{
+        .node = ConstraintExprItem{
+            .expr = MakeCBin(CBinaryOp::kEq, MakeCVar("soft_v", 8, false), MakeCConst(5, 8, false)),
+            .is_soft = true,
+        }});
+    cls.constraints.push_back(std::move(soft_lo));
+
+    ConstraintBlockIR soft_hi;
+    soft_hi.name = "soft_hi";
+    soft_hi.is_soft = true;
+    soft_hi.items.push_back(ConstraintItem{
+        .node = ConstraintExprItem{
+            .expr = MakeCBin(CBinaryOp::kEq, MakeCVar("soft_v", 8, false), MakeCConst(9, 8, false)),
+            .is_soft = true,
+        }});
+    cls.constraints.push_back(std::move(soft_hi));
+
+    auto solver = crave_adapter::CreateCraveSolver(
+        crave_adapter::CraveOptions{.backend = crave_adapter::CraveBackend::kZ3, .seed = 555u});
+    ASSERT_TRUE(solver->RegisterClass(cls).has_value());
+
+    SolveRequest req;
+    req.class_id = ClassId(43);
+    req.object_id = ObjectId(1);
+    req.state_values["lim"] = Logic4::FromU64(8, 20, false);
+
+    // SAT phase 1.
+    for (int i = 0; i < 10; ++i) {
+      auto out = solver->Solve(req);
+      ASSERT_TRUE(out.has_value() && out->sat);
+      EXPECT_EQ(out->assignments.at("b1").ToU64().value_or(0), 1u);
+      const uint64_t u3 = out->assignments.at("u3").ToU64().value_or(99);
+      EXPECT_TRUE(u3 == 2u || u3 == 5u);
+      const int64_t s3 =
+          static_cast<int64_t>(out->assignments.at("s3").Resize(64, true).ToU64().value_or(0));
+      EXPECT_TRUE(s3 < -1 || s3 == 3);
+      const int64_t s8 =
+          static_cast<int64_t>(out->assignments.at("s8_eq").Resize(64, true).ToU64().value_or(0));
+      EXPECT_EQ(s8, -1);
+      const uint64_t u8 = out->assignments.at("u8_lt").ToU64().value_or(0);
+      EXPECT_GE(u8, 10u);
+      EXPECT_LT(u8, 20u);
+      const int64_t s32 =
+          static_cast<int64_t>(out->assignments.at("s32").Resize(64, true).ToU64().value_or(0));
+      EXPECT_GE(s32, -1000);
+      EXPECT_LE(s32, -990);
+      EXPECT_GE(out->assignments.at("u64").ToU64().value_or(0), 0xFFFF'FFFF'FFFF'FFF0ULL);
+      const int64_t s64 =
+          static_cast<int64_t>(out->assignments.at("s64").Resize(64, true).ToU64().value_or(0));
+      EXPECT_LE(s64, INT64_MIN + 7);
+      EXPECT_EQ(out->assignments.at("soft_v").ToU64().value_or(0), 9u);
+      EXPECT_NE(std::ranges::find(out->inactive_softs, "soft_lo"), out->inactive_softs.end());
+    }
+
+    // Live state mutation: SAT -> UNSAT -> SAT on the SAME cached template!
+    req.state_values["lim"] = Logic4::FromU64(8, 5, false);  // u8_lt >= 10 && u8_lt < 5 -> UNSAT
+    {
+      auto out = solver->Solve(req);
+      ASSERT_TRUE(out.has_value());
+      EXPECT_FALSE(out->sat);
+      EXPECT_FALSE(out->unsat_cores.empty());
+    }
+    req.state_values["lim"] = Logic4::FromU64(8, 12, false);  // Back to SAT: u8_lt in {10, 11}
+    for (int i = 0; i < 6; ++i) {
+      auto out = solver->Solve(req);
+      ASSERT_TRUE(out.has_value() && out->sat);
+      const uint64_t u8 = out->assignments.at("u8_lt").ToU64().value_or(0);
+      EXPECT_GE(u8, 10u);
+      EXPECT_LT(u8, 12u);
+    }
+
+    // Cached-vs-fresh 100% bit-identity with identical `rng_seed`.
+    req.rng_seed = 0x12345678u;
+    auto cached_out = solver->Solve(req);
+    ASSERT_TRUE(cached_out.has_value() && cached_out->sat);
+    auto fresh_solver = crave_adapter::CreateCraveSolver(
+        crave_adapter::CraveOptions{.backend = crave_adapter::CraveBackend::kZ3, .seed = 555u});
+    ASSERT_TRUE(fresh_solver->RegisterClass(cls).has_value());
+    auto fresh_out = fresh_solver->Solve(req);
+    ASSERT_TRUE(fresh_out.has_value() && fresh_out->sat);
+    EXPECT_EQ(cached_out->assignments, fresh_out->assignments);
+  }
+
+  // 2. Direct-sampler UNSAT core MUS minimization (`c_lo` + `c_hi`, excluding unrelated `c_ok`).
+  {
+    ConstraintClassIR cls;
+    cls.class_id = ClassId(44);
+    cls.name = "DirectUnsatMus";
+    cls.fields.push_back(RandFieldDecl{.name = "x",
+                                       .field_index = 0,
+                                       .width = 8,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand});
+    cls.fields.push_back(RandFieldDecl{.name = "y",
+                                       .field_index = 1,
+                                       .width = 8,
+                                       .is_signed = false,
+                                       .qual = RandQualifier::kRand});
+    cls.constraints.push_back(ConstraintBlockIR{
+        .name = "c_lo",
+        .items = {ConstraintItem{
+            .node = ConstraintExprItem{.expr = MakeCBin(CBinaryOp::kGe, MakeCVar("x", 8),
+                                                        MakeCConst(100, 8))}}},
+    });
+    cls.constraints.push_back(ConstraintBlockIR{
+        .name = "c_hi",
+        .items = {ConstraintItem{
+            .node = ConstraintExprItem{.expr = MakeCBin(CBinaryOp::kLe, MakeCVar("x", 8),
+                                                        MakeCConst(50, 8))}}},
+    });
+    cls.constraints.push_back(ConstraintBlockIR{
+        .name = "c_ok",
+        .items = {ConstraintItem{
+            .node = ConstraintExprItem{.expr = MakeCBin(CBinaryOp::kEq, MakeCVar("y", 8),
+                                                        MakeCConst(7, 8))}}},
+    });
+    auto solver = crave_adapter::CreateCraveSolver(
+        crave_adapter::CraveOptions{.backend = crave_adapter::CraveBackend::kZ3, .seed = 1u});
+    ASSERT_TRUE(solver->RegisterClass(cls).has_value());
+    SolveRequest req;
+    req.class_id = ClassId(44);
+    req.object_id = ObjectId(1);
+    auto out = solver->Solve(req);
+    ASSERT_TRUE(out.has_value());
+    EXPECT_FALSE(out->sat);
+    ASSERT_FALSE(out->unsat_cores.empty());
+    const std::set<std::string> core(out->unsat_cores[0].begin(), out->unsat_cores[0].end());
+    EXPECT_TRUE(core.contains("c_lo"));
+    EXPECT_TRUE(core.contains("c_hi"));
+    EXPECT_FALSE(core.contains("c_ok"));
+  }
+
+  // 3. Warm reused canonical Z3 solver vs fresh Z3 solver bit-identity across coupled partition,
+  //    state-variable mutations, and soft-constraint activation flips!
+  {
+    const ConstraintClassIR cls = MakeBenchPacketClass();
+    auto warm = crave_adapter::CreateCraveSolver(
+        crave_adapter::CraveOptions{.backend = crave_adapter::CraveBackend::kZ3, .seed = 999u});
+    ASSERT_TRUE(warm->RegisterClass(cls).has_value());
+
+    SolveRequest req;
+    req.class_id = ClassId(0);
+    req.object_id = ObjectId(5);
+    // Warm up the template with several solves & state mutations first!
+    for (uint64_t lim : {128u, 32u, 20u, 96u}) {
+      req.state_values["limit"] = Logic4::FromU64(8, lim, false);
+      ASSERT_TRUE(warm->Solve(req)->sat);
+    }
+
+    // Now compare warm vs fresh across multiple seeds & state bounds.
+    for (uint32_t s : {101u, 202u, 303u, 404u}) {
+      req.state_values["limit"] = Logic4::FromU64(8, (s % 2u == 0u) ? 24u : 120u, false);
+      req.rng_seed = s;
+      auto w_out = warm->Solve(req);
+      ASSERT_TRUE(w_out.has_value() && w_out->sat);
+
+      auto fresh = crave_adapter::CreateCraveSolver(
+          crave_adapter::CraveOptions{.backend = crave_adapter::CraveBackend::kZ3, .seed = 999u});
+      ASSERT_TRUE(fresh->RegisterClass(cls).has_value());
+      auto f_out = fresh->Solve(req);
+      ASSERT_TRUE(f_out.has_value() && f_out->sat);
+
+      EXPECT_EQ(w_out->assignments, f_out->assignments) << "warm vs fresh mismatch at seed " << s;
+      EXPECT_EQ(w_out->array_assignments, f_out->array_assignments)
+          << "warm vs fresh array mismatch at seed " << s;
+    }
+  }
+
+  // 4. Direct-sampler IEEE 1800-2023 §18.5.14 reverse-declaration soft priority when a soft
+  //    constraint references a `StateVarRefExpr` (which `maximizePartition()` merges separately).
+  {
+    auto run_soft_order = [](bool state_ref_last) {
+      ConstraintClassIR cls;
+      cls.class_id = ClassId(state_ref_last ? 45u : 46u);
+      cls.name = state_ref_last ? "DirectSoftStateLast" : "DirectSoftStateMid";
+      cls.fields.push_back(RandFieldDecl{.name = "x",
+                                         .field_index = 0,
+                                         .width = 8,
+                                         .is_signed = false,
+                                         .qual = RandQualifier::kRand});
+      cls.fields.push_back(RandFieldDecl{.name = "lim",
+                                         .field_index = 1,
+                                         .width = 8,
+                                         .is_signed = false,
+                                         .qual = RandQualifier::kNone});
+      cls.constraints.push_back(ConstraintBlockIR{
+          .name = "s_first",
+          .items = {ConstraintItem{
+              .node = ConstraintExprItem{.expr = MakeCBin(CBinaryOp::kEq, MakeCVar("x", 8),
+                                                          MakeCConst(5, 8)),
+                                         .is_soft = true}}},
+      });
+      cls.constraints.push_back(ConstraintBlockIR{
+          .name = "s_state",
+          .items = {ConstraintItem{
+              .node = ConstraintExprItem{.expr = MakeCBin(CBinaryOp::kEq, MakeCVar("x", 8),
+                                                          MakeCVar("lim", 8)),
+                                         .is_soft = true}}},
+      });
+      if (!state_ref_last) {
+        cls.constraints.push_back(ConstraintBlockIR{
+            .name = "s_last",
+            .items = {ConstraintItem{
+                .node = ConstraintExprItem{.expr = MakeCBin(CBinaryOp::kEq, MakeCVar("x", 8),
+                                                            MakeCConst(7, 8)),
+                                           .is_soft = true}}},
+        });
+      }
+      auto solver = crave_adapter::CreateCraveSolver(
+          crave_adapter::CraveOptions{.backend = crave_adapter::CraveBackend::kZ3, .seed = 17u});
+      EXPECT_TRUE(solver->RegisterClass(cls).has_value());
+      SolveRequest req;
+      req.class_id = cls.class_id;
+      req.object_id = ObjectId(1);
+      req.state_values["lim"] = Logic4::FromU64(8, 11, false);
+      req.rng_seed = 42u;
+      return solver->Solve(req);
+    };
+
+    auto out_state_last = run_soft_order(true);
+    ASSERT_TRUE(out_state_last.has_value() && out_state_last->sat);
+    EXPECT_EQ(out_state_last->assignments.at("x").ToU64().value_or(0), 11u);
+    EXPECT_NE(std::ranges::find(out_state_last->inactive_softs, "s_first"),
+              out_state_last->inactive_softs.end());
+
+    auto out_state_mid = run_soft_order(false);
+    ASSERT_TRUE(out_state_mid.has_value() && out_state_mid->sat);
+    EXPECT_EQ(out_state_mid->assignments.at("x").ToU64().value_or(0), 7u);
+    EXPECT_NE(std::ranges::find(out_state_mid->inactive_softs, "s_state"),
+              out_state_mid->inactive_softs.end());
+    EXPECT_NE(std::ranges::find(out_state_mid->inactive_softs, "s_first"),
+              out_state_mid->inactive_softs.end());
+  }
+}
+#endif
+
+TEST(SvppSimCrvPerfTest, BatchFlopPreInitCheckpointAndMixedNbaParity) {
+  // 1. Pre-`Run()` `DepositSignal` on clock must NOT spuriously fire batch FFs at t=0.
+  {
+    SimDesign d;
+    d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+    d.InsertScopePath(ScopeId(0));
+    const SignalId clk = AddSig(d, ScopeId(0), "clk", 1, 0);
+    const SignalId cnt = AddSig(d, ScopeId(0), "cnt", 32, 0);
+    auto body = std::make_unique<IrStmt>(IrStmt{
+        .node =
+            EventWaitIrStmt{
+                .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                .body = MakeSigAssign(
+                    cnt, 32, MakeBin(IrBinaryOp::kAdd, MakeSigRead(cnt), MakeConst(1)), true),
+            },
+        .loc = SourceLoc::Unknown(),
+    });
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(0),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlwaysFf,
+        .body = std::move(body),
+    });
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(1),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kInitial,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node = DelayIrStmt{.delay = MakeConst(10, 64),
+                                .body = std::make_unique<IrStmt>(
+                                    IrStmt{.node = FinishIrStmt{}, .loc = SourceLoc::Unknown()})},
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+
+    Kernel k(d, RunOptions{.backend = BackendKind::kCpuScalar});
+    ASSERT_TRUE(k.DepositSignal("top.clk", Logic4::FromU64(1, 1, false)).has_value());
+    auto res = k.Run();
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(k.State().ReadEffective(cnt)->ToU64().value_or(99u), 0u)
+        << "Pre-Run() DepositSignal on clock must not fire batch FF at t=0";
+
+    // 2. Checkpoint save/load right after an external `DepositSignal` on clock preserves the
+    //    pending batch FF edge across restore!
+    const auto ckpt_path = std::filesystem::temp_directory_path() / "svpp_batch_ff_pending.ckpt";
+    std::error_code ec;
+    std::filesystem::remove(ckpt_path, ec);
+
+    Kernel k1(d, RunOptions{.backend = BackendKind::kCpuScalar});
+    ASSERT_TRUE(k1.RunUntil(1).has_value());
+    EXPECT_EQ(k1.State().ReadEffective(cnt)->ToU64().value_or(99u), 0u);
+    ASSERT_TRUE(k1.DepositSignal("top.clk", Logic4::FromU64(1, 1, false)).has_value());
+    ASSERT_TRUE(k1.SaveCheckpoint(ckpt_path).has_value());
+
+    Kernel k2(d, RunOptions{.backend = BackendKind::kCpuScalar});
+    ASSERT_TRUE(k2.LoadCheckpoint(ckpt_path).has_value());
+    ASSERT_TRUE(k2.RunUntil(2).has_value());
+    ASSERT_TRUE(k1.RunUntil(2).has_value());
+    EXPECT_EQ(k1.State().ReadEffective(cnt)->ToU64().value_or(0u), 1u);
+    EXPECT_EQ(k2.State().ReadEffective(cnt)->ToU64().value_or(0u), 1u)
+        << "LoadCheckpoint must preserve pending external batch-FF clock edge";
+    std::filesystem::remove(ckpt_path, ec);
+  }
+
+  // 3. Mixed batch FF + non-batch `iff` FF + `@(edge clk)` NBA last-write-wins parity across
+  //    normal (`try_fast_pure`), `warn_two_state` (`!try_fast_pure`), and debugger breakpoint mode.
+  {
+    SimDesign d;
+    d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+    d.InsertScopePath(ScopeId(0));
+    const SignalId clk = AddSig(d, ScopeId(0), "clk", 1, 0);
+    const SignalId en = AddSig(d, ScopeId(0), "en", 1, 1);
+    const SignalId q = AddSig(d, ScopeId(0), "q", 32, 0);
+    const SignalId r = AddSig(d, ScopeId(0), "r", 32, 0);
+
+    // P0 (batch FF): `always_ff @(posedge clk) q <= 32'h1111_1111;`
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(0),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlwaysFf,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node =
+                EventWaitIrStmt{
+                    .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                    .body = MakeSigAssign(q, 32, MakeConst(0x11111111u, 32), true),
+                },
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+    // P1 (non-batch FF with `iff` guard): `always @(posedge clk iff en) q <= 32'h2222_2222;`
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(1),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlways,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node =
+                EventWaitIrStmt{
+                    .events = {Sensitivity{
+                        .signal = clk, .edge = IrEdge::kPosedge, .iff_expr = MakeSigRead(en)}},
+                    .body = MakeSigAssign(q, 32, MakeConst(0x22222222u, 32), true),
+                },
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+    // P2 (batch FF): `always_ff @(posedge clk) r <= 32'hAAAA_AAAA;`
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(2),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlwaysFf,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node =
+                EventWaitIrStmt{
+                    .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                    .body = MakeSigAssign(r, 32, MakeConst(0xAAAAAAAAu, 32), true),
+                },
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+    // P3 (non-batch `sb.other` parallel FF): `always @(edge clk) r <= 32'hBBBB_BBBB;`
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(3),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlways,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node =
+                EventWaitIrStmt{
+                    .events = {Sensitivity{.signal = clk, .edge = IrEdge::kEdge}},
+                    .body = MakeSigAssign(r, 32, MakeConst(0xBBBBBBBBu, 32), true),
+                },
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+    // Stimulus: `#5 clk = 1; #5 $finish;`
+    std::vector<IrStmtPtr> stmts;
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node =
+            DelayIrStmt{.delay = MakeConst(5, 64), .body = MakeSigAssign(clk, 1, MakeConst(1, 1))},
+        .loc = SourceLoc::Unknown(),
+    }));
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = std::make_unique<IrStmt>(
+                                IrStmt{.node = FinishIrStmt{}, .loc = SourceLoc::Unknown()})},
+        .loc = SourceLoc::Unknown(),
+    }));
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(4),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kInitial,
+        .body = MakeBlock(std::move(stmts)),
+    });
+
+    auto run_mode = [&](bool warn_2s, bool add_bp) -> std::pair<uint64_t, uint64_t> {
+      RunOptions opts;
+      opts.backend = BackendKind::kCpuScalar;
+      opts.xprop.warn_two_state = warn_2s;
+      Kernel k(d, opts);
+      if (add_bp) {
+        (void)k.Debugger().AddWatchpoint(d, "top.q", Logic4::FromU64(32, 0xDEADBEEFu, false));
+      }
+      auto res = k.Run();
+      EXPECT_TRUE(res.has_value());
+      return {k.State().ReadEffective(q)->ToU64().value_or(0u),
+              k.State().ReadEffective(r)->ToU64().value_or(0u)};
+    };
+
+    const auto fast_res = run_mode(false, false);
+    const auto warn_res = run_mode(true, false);
+    const auto bp_res = run_mode(false, true);
+    EXPECT_EQ(fast_res.first, 0x22222222u);
+    EXPECT_EQ(fast_res.second, 0xBBBBBBBBu);
+    EXPECT_EQ(fast_res, warn_res) << "Normal vs !try_fast_pure NBA last-write-wins mismatch";
+    EXPECT_EQ(fast_res, bp_res) << "Normal vs debugger breakpoint NBA last-write-wins mismatch";
+  }
 }
 
 }  // namespace

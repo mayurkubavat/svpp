@@ -318,6 +318,9 @@ void Kernel::Impl::KillProcess(ProcessId target) {
   if (pr.IsTerminal()) {
     return;
   }
+  if (target.Index() < is_batch_ff_proc_.size() && is_batch_ff_proc_[target.Index()] != 0u) {
+    batch_ff_perturbed_ = true;
+  }
   CancelAllProcessWaits(target);
   pr.lifecycle = ProcLifecycle::kKilled;
   pr.wait_kind = ProcWaitKind::kNone;
@@ -359,6 +362,9 @@ void Kernel::Impl::DisableNamedBlock(const ir::SimDesign& design, ProcessId call
     }
     if (!match_idx.has_value()) {
       continue;
+    }
+    if (pi < is_batch_ff_proc_.size() && is_batch_ff_proc_[pi] != 0u) {
+      batch_ff_perturbed_ = true;
     }
     const ProcessId target_pid(static_cast<uint32_t>(pi));
     const bool was_waiting_fork = procs[pi].IsBlockedOn(ProcWaitKind::kFork);

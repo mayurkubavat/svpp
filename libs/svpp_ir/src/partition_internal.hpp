@@ -3,9 +3,11 @@
 
 #pragma once
 
+#include <cstddef>
 #include <vector>
 
 #include "svpp/ir/design.hpp"
+#include "svpp/ir/partition.hpp"
 
 namespace svpp::ir::detail {
 
@@ -14,14 +16,11 @@ namespace svpp::ir::detail {
 void ScanStmtForceTargets(const IrStmt* stmt, std::vector<bool>& forced_sigs,
                           bool& any_force) noexcept;
 
-/// @brief Returns true iff every local variable slot in @p proc qualifies for the 2-state <=32b
-///        check-free fast path.
-[[nodiscard]] bool AllLocalsTwoStateFast(const SimProcess& proc) noexcept;
-
-/// @brief Returns true iff @p stmt operates exclusively on 2-state <=32b unforced scalar signals
-///        and locals.
-[[nodiscard]] bool IsTwoStateFastStmt(const SimDesign& design, const std::vector<bool>& forced_sigs,
-                                      const IrStmt& stmt) noexcept;
+/// @brief Classifies process @p proc_idx for the 2-state <=32b or 4-state narrow <=64b
+///        check-free planar fast paths, updating `plan.two_state_cone_eligible` and
+///        `plan.four_state_narrow_cone_eligible`.
+void ClassifyProcessFastPath(const SimDesign& design, PartitionPlan& plan,
+                             size_t proc_idx) noexcept;
 
 /// @brief Classifies pure combinational helper functions in `SimDesign::subprograms` via
 ///        cycle-rejecting 3-state DFS and estimates per-subprogram AST cost.

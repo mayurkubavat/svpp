@@ -26,12 +26,15 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <cctype>
 #include <crave/ConstrainedRandom.hpp>
 #include <crave/RandomSeedManager.hpp>
 #include <crave/backend/FactoryMetaSMT.hpp>
 #include <crave/backend/Randc.hpp>
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <memory>
@@ -76,9 +79,72 @@ SvppCraveSolver::SvppCraveSolver(CraveOptions opts)
     : backend_(opts.backend),
       backend_name_(opts.backend == CraveBackend::kCudd ? "crave:CUDD" : "crave:Z3"),
       seed_(opts.seed == 0u ? 1u : opts.seed),
-      rng_(seed_) {}
+      rng_(seed_) {
+  if (const char* env = std::getenv("SVPP_CRV_PROFILE"); env != nullptr && *env != '\0') {
+    const std::string_view sv(env);
+    if (sv != "0" && sv != "false" && sv != "FALSE" && sv != "off" && sv != "OFF") {
+      crv_profile_enabled_ = true;
+      if (sv != "1" && sv != "true" && sv != "TRUE" && sv != "on" && sv != "ON") {
+        char* end = nullptr;
+        const double ms = std::strtod(env, &end);
+        if (end != env && *end == '\0' && ms > 0.0) {
+          crv_profile_threshold_ms_ = ms;
+        }
+      }
+    }
+  }
+}
+
+void SvppCraveSolver::EmitCrvProfileSummaryIfEnabled() const noexcept {
+  if (!crv_profile_enabled_ || crv_profile_.total_solves == 0u) {
+    return;
+  }
+  try {
+    const double to_ms = 1e-6;
+    const double total_ms =
+        static_cast<double>(crv_profile_.build_ns + crv_profile_.direct_solve_ns +
+                            crv_profile_.z3_solve_ns + crv_profile_.canonicalize_ns) *
+        to_ms;
+    if (total_ms < crv_profile_threshold_ms_) {
+      return;
+    }
+    std::string summary = fmt::format(
+        "[svpp crv] backend={} solves={} (tmpl_hits={}, tmpl_misses={}) direct_parts={} "
+        "z3_parts={} z3_solvers_built={} build={:.2f}ms direct={:.2f}ms z3={:.2f}ms "
+        "canon={:.2f}ms\n",
+        backend_name_, crv_profile_.total_solves, crv_profile_.template_hits,
+        crv_profile_.template_misses, crv_profile_.direct_partitions_solved,
+        crv_profile_.z3_partitions_solved, crv_profile_.z3_solvers_built,
+        static_cast<double>(crv_profile_.build_ns) * to_ms,
+        static_cast<double>(crv_profile_.direct_solve_ns) * to_ms,
+        static_cast<double>(crv_profile_.z3_solve_ns) * to_ms,
+        static_cast<double>(crv_profile_.canonicalize_ns) * to_ms);
+    if (!crv_profile_.partition_timings.empty()) {
+      std::vector<const CrvPartitionTiming*> top;
+      top.reserve(crv_profile_.partition_timings.size());
+      for (const auto& [k, v] : crv_profile_.partition_timings) {
+        (void)k;
+        top.push_back(&v);
+      }
+      const size_t n_show = std::min<size_t>(top.size(), 5u);
+      std::partial_sort(top.begin(), top.begin() + static_cast<ptrdiff_t>(n_show), top.end(),
+                        [](const CrvPartitionTiming* a, const CrvPartitionTiming* b) {
+                          return a->total_ns > b->total_ns;
+                        });
+      for (size_t i = 0u; i < n_show; ++i) {
+        summary +=
+            fmt::format("[svpp crv]   top_part[{}]: {} calls={} total={:.2f}ms\n", i, top[i]->label,
+                        top[i]->calls, static_cast<double>(top[i]->total_ns) * to_ms);
+      }
+    }
+    std::fwrite(summary.data(), 1u, summary.size(), stderr);
+    std::fflush(stderr);
+  } catch (...) {
+  }
+}
 
 SvppCraveSolver::~SvppCraveSolver() {
+  EmitCrvProfileSummaryIfEnabled();
   try {
     std::scoped_lock lock(CraveGlobalMutex());
     ClearAllTemplates();
@@ -287,6 +353,9 @@ Status SvppCraveSolver::MakeSafeError(ErrorCode code, std::string_view prefix,
 
 Result<sim::SolveOutcome> SvppCraveSolver::SolveImpl(const sim::SolveRequest& req) {
   std::scoped_lock lock(CraveGlobalMutex());
+  if (crv_profile_enabled_) {
+    ++crv_profile_.total_solves;
+  }
 
   // Select per-thread CRAVE backend & IEEE 1800 SV signedness rules.
   const crave::SolverTypes stype = (backend_ == CraveBackend::kCudd) ? crave::CUDD : crave::Z3;

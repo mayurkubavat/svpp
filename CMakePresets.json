@@ -29,10 +29,18 @@
     },
     {
       "name": "release",
-      "displayName": "Release (-O3 ThinLTO)",
+      "displayName": "Release (-O3)",
       "inherits": "base",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release"
+      }
+    },
+    {
+      "name": "release-lto",
+      "displayName": "Release + LTO (-O3 IPO/ThinLTO)",
+      "inherits": "release",
+      "cacheVariables": {
+        "SVPP_ENABLE_LTO": "ON"
       }
     },
     {
@@ -92,6 +100,7 @@
   "buildPresets": [
     { "name": "dev", "configurePreset": "dev" },
     { "name": "release", "configurePreset": "release" },
+    { "name": "release-lto", "configurePreset": "release-lto" },
     { "name": "asan-ubsan", "configurePreset": "asan-ubsan" },
     { "name": "tsan", "configurePreset": "tsan" },
     { "name": "linux-gcc", "configurePreset": "linux-gcc" },
@@ -107,6 +116,11 @@
     {
       "name": "release",
       "configurePreset": "release",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "release-lto",
+      "configurePreset": "release-lto",
       "output": { "outputOnFailure": true }
     },
     {

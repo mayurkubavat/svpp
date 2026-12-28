@@ -129,9 +129,12 @@ Result<DesignLayoutCertificate> StateBuffer::BuildLayoutCertificate() const {
   uint64_t prev_sig_end = 0u;
   for (size_t i = 0; i < signals_.size(); ++i) {
     const SignalLayout& lay = signals_[i];
-    // Overflow-safe check matching `KernelSafety.layoutCertValid`.
-    if (lay.word_count == 0u || lay.word_offset > total_sig_words ||
-        lay.word_count > total_sig_words - lay.word_offset || lay.word_offset < prev_sig_end) {
+    // Overflow-safe check matching `KernelSafety.layoutCertValid`, plus `word_count ==
+    // WordCount(width)` so narrow (`<=32b` / `<=64b`) fast-path word counts are certificate-backed.
+    if (lay.width == 0u || lay.word_count == 0u ||
+        static_cast<size_t>(lay.word_count) != WordCount(lay.width) ||
+        lay.word_offset > total_sig_words || lay.word_count > total_sig_words - lay.word_offset ||
+        lay.word_offset < prev_sig_end) {
       return std::unexpected(
           Error::Make(ErrorCode::kInternal,
                       fmt::format("StateBuffer layout certificate violation on SignalId({})", i)));

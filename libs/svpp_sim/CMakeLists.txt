@@ -5,9 +5,11 @@ add_library(
   src/hvl_gc.cpp
   src/hvl_builtins.cpp
   src/kernel_ops.cpp
+  src/kernel_slice_ops.cpp
   src/kernel_pure_eval.cpp
   src/kernel_pure_stmt.cpp
   src/kernel_fastpath.cpp
+  src/kernel_fastpath_4s.cpp
   src/kernel_parallel.cpp
   src/ir_cache_expr_codec.cpp
   src/ir_cache_hvl_expr_codec.cpp
