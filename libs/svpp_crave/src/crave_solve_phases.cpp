@@ -22,6 +22,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <chrono>
 #include <crave/RandomSeedManager.hpp>
 #include <crave/backend/Randc.hpp>
 #include <crave/backend/SolveOrder.hpp>
@@ -222,22 +223,86 @@ SvppCraveSolver::SolvePhase1Sizes(
   crave::ConstraintPartitioner partitioner;
   partitioner.mergeConstraints(cm);
   partitioner.partition(&vcon);
-  crave::VariableGenerator var_gen(vcon);
-  if (!solve_order.empty()) {
-    var_gen.setSolveOrder(solve_order);
-  }
-  var_gen.reset(partitioner.getPartitions());
 
+  std::unordered_map<int, VarInfo> active_by_id;
+  for (const auto& [aname, svi] : size_vars) {
+    (void)aname;
+    active_by_id.emplace(svi.id, svi);
+  }
+  for (const auto& [vname, vi] : vars) {
+    (void)vname;
+    if (vi.is_rand) {
+      active_by_id.emplace(vi.id, vi);
+    }
+  }
+
+  CrvProfileStats* prof_ptr = crv_profile_enabled_ ? &crv_profile_ : nullptr;
+  std::vector<DirectSamplePartition> direct_parts;
+  std::vector<crave::ConstraintPartition> after_direct;
+  ExtractDirectSamplePartitions(vcon, partitioner.getPartitions(), solve_order, active_by_id,
+                                direct_parts, after_direct);
+  DirectSampleOutcome direct_out = SolveDirectSamplePartitions(direct_parts, active_rng, prof_ptr);
+  if (!direct_out.sat) {
+    sim::SolveOutcome p1_out;
+    p1_out.sat = false;
+    p1_out.unsat_cores = std::move(direct_out.unsat_cores);
+    p1_out.diagnostic = fmt::format("UNSAT in dynamic array size phase under {}", backend_name_);
+    return std::make_pair(std::map<std::string, size_t>{}, std::move(p1_out));
+  }
+
+  std::vector<SingleSolverZ3Partition> single_z3_parts;
+  std::vector<crave::ConstraintPartition> vargen_parts;
+  if (backend_ == CraveBackend::kZ3) {
+    ExtractSingleSolverZ3Partitions(vcon, after_direct, solve_order, active_by_id, single_z3_parts,
+                                    vargen_parts);
+  } else {
+    vargen_parts = std::move(after_direct);
+  }
+  SingleSolverZ3Outcome single_z3_out =
+      SolveSingleSolverZ3Partitions(vcon, single_z3_parts, active_rng, prof_ptr);
+  if (!single_z3_out.sat) {
+    sim::SolveOutcome p1_out;
+    p1_out.sat = false;
+    p1_out.unsat_cores = std::move(single_z3_out.unsat_cores);
+    p1_out.diagnostic = fmt::format("UNSAT in dynamic array size phase under {}", backend_name_);
+    return std::make_pair(std::map<std::string, size_t>{}, std::move(p1_out));
+  }
+
+  std::optional<crave::VariableGenerator> var_gen;
   std::optional<crave::VariableGenerator> fallback_gen;
-  crave::VariableGenerator* active_gen = &var_gen;
-  bool ok = var_gen.solve();
-  if (!ok && !solve_order.empty()) {
-    // IEEE 1800-2023 §18.5.10: `solve ... before` must never turn a SAT constraint system UNSAT.
-    fallback_gen.emplace(vcon);
-    fallback_gen->reset(partitioner.getPartitions());
-    ok = fallback_gen->solve();
-    if (ok) {
-      active_gen = &*fallback_gen;
+  crave::VariableGenerator* active_gen = nullptr;
+  bool ok = true;
+  if (!vargen_parts.empty()) {
+    var_gen.emplace(vcon);
+    if (!solve_order.empty()) {
+      var_gen->setSolveOrder(solve_order);
+    }
+    var_gen->reset(vargen_parts);
+    if (crv_profile_enabled_ && backend_ == CraveBackend::kZ3) {
+      crv_profile_.z3_solvers_built += vargen_parts.size();
+    }
+    active_gen = &*var_gen;
+    const auto z3_t0 = crv_profile_enabled_ ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
+    ok = var_gen->solve();
+    if (!ok && !solve_order.empty()) {
+      // IEEE 1800-2023 §18.5.10: `solve ... before` must never turn a SAT constraint system UNSAT.
+      fallback_gen.emplace(vcon);
+      fallback_gen->reset(vargen_parts);
+      if (crv_profile_enabled_ && backend_ == CraveBackend::kZ3) {
+        crv_profile_.z3_solvers_built += vargen_parts.size();
+      }
+      ok = fallback_gen->solve();
+      if (ok) {
+        active_gen = &*fallback_gen;
+      }
+    }
+    if (crv_profile_enabled_) {
+      crv_profile_.z3_partitions_solved += vargen_parts.size();
+      crv_profile_.z3_solve_ns +=
+          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - z3_t0)
+                                    .count());
     }
   }
 
@@ -245,15 +310,24 @@ SvppCraveSolver::SolvePhase1Sizes(
   p1_out.sat = ok;
   if (!p1_out.sat) {
     p1_out.unsat_cores =
-        fallback_gen ? fallback_gen->analyseContradiction() : var_gen.analyseContradiction();
+        fallback_gen ? fallback_gen->analyseContradiction() : var_gen->analyseContradiction();
     p1_out.diagnostic = fmt::format("UNSAT in dynamic array size phase under {}", backend_name_);
     return std::make_pair(std::map<std::string, size_t>{}, std::move(p1_out));
   }
 
   std::map<std::string, size_t> solved_sizes;
   for (const auto& [aname, svi] : size_vars) {
+    if (const auto dit = direct_out.assignments.find(svi.id); dit != direct_out.assignments.end()) {
+      solved_sizes[aname] = static_cast<size_t>(dit->second.ToU64().value_or(0u));
+      continue;
+    }
+    if (const auto sit = single_z3_out.assignments.find(svi.id);
+        sit != single_z3_out.assignments.end()) {
+      solved_sizes[aname] = static_cast<size_t>(sit->second.ToU64().value_or(0u));
+      continue;
+    }
     std::string bits;
-    if (active_gen->read(svi.id, bits)) {
+    if (active_gen != nullptr && active_gen->read(svi.id, bits)) {
       const Logic4 lv = DecodeCraveBits(bits, 32u, true, active_rng);
       solved_sizes[aname] = static_cast<size_t>(lv.ToU64().value_or(0u));
     } else {
@@ -467,57 +541,47 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
     }
   }
 
-  // Partition constraints & invoke CRAVE's VariableGenerator.
+  // Partition constraints & extract zero-Z3 direct partitions + single-solver Z3 partitions.
+  const auto build_t0 = crv_profile_enabled_ ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
   crave::ConstraintPartitioner partitioner;
   partitioner.mergeConstraints(cm);
   partitioner.partition(&vcon);
 
-  crave::VariableGenerator var_gen(vcon);
-  if (!solve_order.empty()) {
-    var_gen.setSolveOrder(solve_order);
+  std::unordered_map<int, VarInfo> active_by_id;
+  active_by_id.reserve(active_rand_scalars.size() + active_rand_arrays.size() * 4u);
+  for (const auto& [fname, vi] : active_rand_scalars) {
+    (void)fname;
+    active_by_id.emplace(vi.id, vi);
   }
-  var_gen.reset(partitioner.getPartitions());
-
-  std::vector<std::tuple<int, bool, crave::RandcState>> saved_randc;
-  if (!solve_order.empty()) {
-    for (const auto& [fname, vi] : active_rand_scalars) {
-      (void)fname;
-      if (vi.is_randc) {
-        crave::RandcState st;
-        const bool active = crave::snapshot_randc_state(vi.id, st);
-        saved_randc.emplace_back(vi.id, active, std::move(st));
-      }
+  for (const auto& [aname, elems] : active_rand_arrays) {
+    (void)aname;
+    for (const VarInfo& evi : elems) {
+      active_by_id.emplace(evi.id, evi);
     }
   }
 
-  sim::SolveOutcome outcome;
-  std::optional<crave::VariableGenerator> fallback_gen;
-  crave::VariableGenerator* active_gen = &var_gen;
-  bool used_solve_order = !solve_order.empty();
-  bool ok = var_gen.solve();
-  if (!ok && !solve_order.empty()) {
-    // IEEE 1800-2023 §18.5.10: `solve ... before` must never turn a SAT constraint system UNSAT.
-    var_gen.undoRandc();
-    for (const auto& [vid, active, st] : saved_randc) {
-      crave::restore_randc_state(vid, active, st);
-    }
-    fallback_gen.emplace(vcon);
-    fallback_gen->reset(partitioner.getPartitions());
-    ok = fallback_gen->solve();
-    if (ok) {
-      active_gen = &*fallback_gen;
-      used_solve_order = false;
-    } else {
-      fallback_gen->undoRandc();
-      for (const auto& [vid, active, st] : saved_randc) {
-        crave::restore_randc_state(vid, active, st);
-      }
-    }
+  std::vector<DirectSamplePartition> direct_parts;
+  std::vector<crave::ConstraintPartition> after_direct;
+  ExtractDirectSamplePartitions(vcon, partitioner.getPartitions(), solve_order, active_by_id,
+                                direct_parts, after_direct);
+  std::vector<SingleSolverZ3Partition> single_z3_parts;
+  std::vector<crave::ConstraintPartition> vargen_parts;
+  if (backend_ == CraveBackend::kZ3) {
+    ExtractSingleSolverZ3Partitions(vcon, after_direct, solve_order, active_by_id, single_z3_parts,
+                                    vargen_parts);
+  } else {
+    vargen_parts = std::move(after_direct);
   }
-  outcome.sat = ok;
-  if (!ok) {
-    outcome.unsat_cores =
-        fallback_gen ? fallback_gen->analyseContradiction() : var_gen.analyseContradiction();
+  if (crv_profile_enabled_) {
+    crv_profile_.build_ns +=
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - build_t0)
+                                  .count());
+  }
+
+  auto finish_unsat = [&](sim::SolveOutcome& out) -> sim::SolveOutcome {
+    out.sat = false;
     if (refine_unsat) {
       auto check_fixed_sat = [&](const std::unordered_set<std::string>& active_names) -> bool {
         std::vector<const ir::ConstraintBlockIR*> sub;
@@ -534,56 +598,140 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
                                  /*consume_randc=*/false);
         return r.has_value() && r->sat;
       };
-      RefineUnsatOutcome(outcome, backend_name_, fields, blocks, req, check_fixed_sat);
+      RefineUnsatOutcome(out, backend_name_, fields, blocks, req, check_fixed_sat);
     } else {
-      RefineUnsatOutcome(outcome, backend_name_, fields, blocks, req, {});
+      RefineUnsatOutcome(out, backend_name_, fields, blocks, req, {});
     }
     if (record_unsat) {
-      unsat_history_.push_back(outcome);
+      unsat_history_.push_back(out);
     }
-    return outcome;
+    return out;
+  };
+
+  CrvProfileStats* prof_ptr = crv_profile_enabled_ ? &crv_profile_ : nullptr;
+  sim::SolveOutcome outcome;
+  DirectSampleOutcome direct_out = SolveDirectSamplePartitions(direct_parts, active_rng, prof_ptr);
+  if (!direct_out.sat) {
+    outcome.unsat_cores = std::move(direct_out.unsat_cores);
+    return finish_unsat(outcome);
+  }
+  SingleSolverZ3Outcome single_z3_out =
+      SolveSingleSolverZ3Partitions(vcon, single_z3_parts, active_rng, prof_ptr);
+  if (!single_z3_out.sat) {
+    outcome.unsat_cores = std::move(single_z3_out.unsat_cores);
+    return finish_unsat(outcome);
   }
 
-  outcome.inactive_softs = active_gen->getInactiveSofts();
-
-  // Canonicalize Z3 partitions deterministically from `active_rng` so both unconstrained
-  // single-variable fields and constrained partitions produce uniform seeded draws independent
-  // of Z3's fixed minimal model or metaSMT's monotonic symbol counter.
+  outcome.inactive_softs = std::move(direct_out.inactive_softs);
   std::unordered_map<int, Logic4> canonical_overrides;
-  if (backend_ == CraveBackend::kZ3) {
-    const crave::SolveOrder empty_order;
-    canonical_overrides = CanonicalizeMultiVarZ3Partitions(
-        vcon, partitioner.getPartitions(), used_solve_order ? solve_order : empty_order,
-        outcome.inactive_softs, active_rand_scalars, active_rand_arrays, *active_gen, active_rng);
-  }
+  std::optional<crave::VariableGenerator> var_gen;
+  std::optional<crave::VariableGenerator> fallback_gen;
+  crave::VariableGenerator* active_gen = nullptr;
 
-  // Read solved values back from CRAVE via type-erased bitstring read.
-  for (const auto& [fname, vi] : active_rand_scalars) {
+  if (!vargen_parts.empty()) {
+    var_gen.emplace(vcon);
+    if (!solve_order.empty()) {
+      var_gen->setSolveOrder(solve_order);
+    }
+    var_gen->reset(vargen_parts);
+    if (crv_profile_enabled_ && backend_ == CraveBackend::kZ3) {
+      crv_profile_.z3_solvers_built += vargen_parts.size();
+    }
+
+    std::vector<std::tuple<int, bool, crave::RandcState>> saved_randc;
+    if (!solve_order.empty()) {
+      for (const auto& [fname, vi] : active_rand_scalars) {
+        (void)fname;
+        if (vi.is_randc) {
+          crave::RandcState st;
+          const bool active = crave::snapshot_randc_state(vi.id, st);
+          saved_randc.emplace_back(vi.id, active, std::move(st));
+        }
+      }
+    }
+
+    active_gen = &*var_gen;
+    bool used_solve_order = !solve_order.empty();
+    const auto z3_t0 = crv_profile_enabled_ ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
+    bool ok = var_gen->solve();
+    if (!ok && !solve_order.empty()) {
+      // IEEE 1800-2023 §18.5.10: `solve ... before` must never turn a SAT constraint system UNSAT.
+      var_gen->undoRandc();
+      for (const auto& [vid, active, st] : saved_randc) {
+        crave::restore_randc_state(vid, active, st);
+      }
+      fallback_gen.emplace(vcon);
+      fallback_gen->reset(vargen_parts);
+      if (crv_profile_enabled_ && backend_ == CraveBackend::kZ3) {
+        crv_profile_.z3_solvers_built += vargen_parts.size();
+      }
+      ok = fallback_gen->solve();
+      if (ok) {
+        active_gen = &*fallback_gen;
+        used_solve_order = false;
+      } else {
+        fallback_gen->undoRandc();
+        for (const auto& [vid, active, st] : saved_randc) {
+          crave::restore_randc_state(vid, active, st);
+        }
+      }
+    }
+    if (crv_profile_enabled_) {
+      crv_profile_.z3_partitions_solved += vargen_parts.size();
+      crv_profile_.z3_solve_ns +=
+          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - z3_t0)
+                                    .count());
+    }
+    if (!ok) {
+      outcome.unsat_cores =
+          fallback_gen ? fallback_gen->analyseContradiction() : var_gen->analyseContradiction();
+      return finish_unsat(outcome);
+    }
+
+    std::vector<std::string> vg_inactive = active_gen->getInactiveSofts();
+    outcome.inactive_softs.insert(outcome.inactive_softs.end(),
+                                  std::make_move_iterator(vg_inactive.begin()),
+                                  std::make_move_iterator(vg_inactive.end()));
+    if (backend_ == CraveBackend::kZ3) {
+      const crave::SolveOrder empty_order;
+      canonical_overrides = CanonicalizeMultiVarZ3Partitions(
+          vcon, vargen_parts, used_solve_order ? solve_order : empty_order, outcome.inactive_softs,
+          active_rand_scalars, active_rand_arrays, *active_gen, active_rng,
+          /*warm_solvers=*/nullptr, prof_ptr);
+    }
+  }
+  outcome.sat = true;
+
+  auto resolve_var = [&](const VarInfo& vi) -> Logic4 {
+    if (const auto dit = direct_out.assignments.find(vi.id); dit != direct_out.assignments.end()) {
+      return dit->second;
+    }
+    if (const auto sit = single_z3_out.assignments.find(vi.id);
+        sit != single_z3_out.assignments.end()) {
+      return sit->second;
+    }
     if (const auto cit = canonical_overrides.find(vi.id); cit != canonical_overrides.end()) {
-      outcome.assignments.emplace(fname, cit->second);
-      continue;
+      return cit->second;
     }
-    std::string bits;
-    if (active_gen->read(vi.id, bits)) {
-      outcome.assignments.emplace(fname, DecodeCraveBits(bits, vi.width, vi.is_signed, active_rng));
-    } else {
-      outcome.assignments.emplace(fname, DrawRandomLogic4(vi.width, vi.is_signed, active_rng));
+    if (active_gen != nullptr) {
+      std::string bits;
+      if (active_gen->read(vi.id, bits)) {
+        return DecodeCraveBits(bits, vi.width, vi.is_signed, active_rng);
+      }
     }
+    return DrawRandomLogic4(vi.width, vi.is_signed, active_rng);
+  };
+
+  for (const auto& [fname, vi] : active_rand_scalars) {
+    outcome.assignments.emplace(fname, resolve_var(vi));
   }
   for (const auto& [aname, elem_vars] : active_rand_arrays) {
     std::vector<Logic4> solved_elems;
     solved_elems.reserve(elem_vars.size());
     for (const VarInfo& evi : elem_vars) {
-      if (const auto cit = canonical_overrides.find(evi.id); cit != canonical_overrides.end()) {
-        solved_elems.push_back(cit->second);
-        continue;
-      }
-      std::string bits;
-      if (active_gen->read(evi.id, bits)) {
-        solved_elems.push_back(DecodeCraveBits(bits, evi.width, evi.is_signed, active_rng));
-      } else {
-        solved_elems.push_back(DrawRandomLogic4(evi.width, evi.is_signed, active_rng));
-      }
+      solved_elems.push_back(resolve_var(evi));
     }
     outcome.array_assignments.emplace(aname, std::move(solved_elems));
   }

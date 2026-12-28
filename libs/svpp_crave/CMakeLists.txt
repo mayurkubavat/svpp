@@ -8,6 +8,7 @@ add_library(svpp_crave STATIC
   src/crave_dynarray.cpp
   src/crave_unsat.cpp
   src/crave_canonical.cpp
+  src/crave_direct_sampler.cpp
 )
 add_library(svpp::crave ALIAS svpp_crave)
 

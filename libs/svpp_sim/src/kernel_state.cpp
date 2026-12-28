@@ -320,10 +320,55 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
           (void)WakeBlockedProcess(sw.proc);
         }
       };
-      if (is_pos && !sb.posedge.empty()) {
-        dispatch_static(sb.posedge, false);
-      } else if (is_neg && !sb.negedge.empty()) {
-        dispatch_static(sb.negedge, false);
+      auto dispatch_batch_ff = [&](const std::vector<ProcessId>& list, ir::IrEdge edge) {
+        if (!static_edges_armed_) {
+          return;
+        }
+        if (debugger.HasActiveBreakpoints()) {
+          for (ProcessId pid : list) {
+            if (!pid.IsValid() || pid.Index() >= procs.size()) {
+              continue;
+            }
+            ProcRuntime& pr = procs[pid.Index()];
+            if (pr.IsTerminal() || !pr.waiting_on_static_event ||
+                !pr.IsBlockedOn(ProcWaitKind::kEvent)) {
+              continue;
+            }
+            if (pre_ambig) {
+              pr.pending_ambiguous_edge = true;
+            } else {
+              pr.pending_definite_edge = true;
+            }
+            (void)WakeBlockedProcess(pid);
+          }
+          return;
+        }
+        for (PendingFfBatch& existing : pending_ff_batches_) {
+          if (existing.sig == sig && existing.edge == edge) {
+            existing.is_ambiguous = existing.is_ambiguous && pre_ambig;
+            return;
+          }
+        }
+        pending_ff_batches_.push_back(PendingFfBatch{
+            .sig = sig,
+            .edge = edge,
+            .is_ambiguous = pre_ambig,
+        });
+      };
+      if (is_pos) {
+        if (!sb.batch_ff_posedge.empty()) {
+          dispatch_batch_ff(sb.batch_ff_posedge, ir::IrEdge::kPosedge);
+        }
+        if (!sb.posedge.empty()) {
+          dispatch_static(sb.posedge, false);
+        }
+      } else if (is_neg) {
+        if (!sb.batch_ff_negedge.empty()) {
+          dispatch_batch_ff(sb.batch_ff_negedge, ir::IrEdge::kNegedge);
+        }
+        if (!sb.negedge.empty()) {
+          dispatch_static(sb.negedge, false);
+        }
       }
       if (!sb.other.empty()) {
         dispatch_static(sb.other, true);

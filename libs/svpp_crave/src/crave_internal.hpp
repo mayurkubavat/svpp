@@ -31,6 +31,7 @@
 #include <crave/ir/Node.hpp>
 #include <crave/ir/ReferenceExpression.hpp>
 #include <crave/ir/VariableContainer.hpp>
+#include <crave/ir/visitor/metaSMTNodeVisitor.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -247,6 +248,77 @@ struct UnconstrainedRandArray {
   bool elem_signed = false;
 };
 
+/// @brief Opt-in per-partition CRV telemetry entry (`SVPP_CRV_PROFILE`).
+struct CrvPartitionTiming {
+  std::string label;
+  uint64_t total_ns = 0;
+  uint64_t calls = 0;
+};
+
+/// @brief Aggregated CRV profiling telemetry emitted in `~SvppCraveSolver()` when enabled.
+struct CrvProfileStats {
+  uint64_t total_solves = 0;
+  uint64_t template_hits = 0;
+  uint64_t template_misses = 0;
+  uint64_t direct_partitions_solved = 0;
+  uint64_t z3_partitions_solved = 0;
+  uint64_t z3_solvers_built = 0;
+  uint64_t build_ns = 0;
+  uint64_t direct_solve_ns = 0;
+  uint64_t z3_solve_ns = 0;
+  uint64_t canonicalize_ns = 0;
+  std::unordered_map<std::string, CrvPartitionTiming> partition_timings;
+};
+
+inline void RecordCrvPartitionTiming(CrvProfileStats& stats, std::string_view label,
+                                     uint64_t elapsed_ns) {
+  auto& entry = stats.partition_timings[std::string(label)];
+  if (entry.label.empty()) {
+    entry.label = std::string(label);
+  }
+  entry.total_ns += elapsed_ns;
+  ++entry.calls;
+}
+
+/// @brief Single constraint owned by a direct-sampled single-variable partition.
+struct DirectSampleConstraint {
+  unsigned id = 0u;
+  std::string name;
+  crave::NodePtr expr;
+};
+
+/// @brief Single-variable partition solved via exact `__int128` interval-set algebra (zero Z3).
+struct DirectSamplePartition {
+  VarInfo var;
+  std::string label;
+  std::vector<DirectSampleConstraint> hard_constraints;
+  std::vector<DirectSampleConstraint> soft_constraints;
+  std::vector<std::pair<int, std::shared_ptr<crave::ReferenceExpression>>> read_refs;
+};
+
+/// @brief Result of solving a set of direct-sampled partitions.
+struct DirectSampleOutcome {
+  bool sat = true;
+  std::unordered_map<int, Logic4> assignments;
+  std::vector<std::string> inactive_softs;
+  std::vector<std::vector<std::string>> unsat_cores;
+};
+
+/// @brief Pure-hard small Z3 partition solved & canonicalized via a single warm Z3 solver.
+struct SingleSolverZ3Partition {
+  crave::ConstraintPartition partition;
+  std::string label;
+  std::vector<VarInfo> free_vars;
+  crave::SolverPtr warm_solver;
+};
+
+/// @brief Result of solving pure-hard small Z3 partitions via single-solver canonicalization.
+struct SingleSolverZ3Outcome {
+  bool sat = true;
+  std::unordered_map<int, Logic4> assignments;
+  std::vector<std::vector<std::string>> unsat_cores;
+};
+
 /// @brief Reusable lowered & partitioned CRAVE constraint template with live state rebinding.
 struct ClassSolveTemplate {
   std::unique_ptr<crave::VariableContainer> vcon;
@@ -254,7 +326,11 @@ struct ClassSolveTemplate {
   std::unique_ptr<crave::ConstraintManager> cm;
   crave::SolveOrder solve_order;
   std::unique_ptr<crave::ConstraintPartitioner> partitioner;
+  std::vector<DirectSamplePartition> direct_partitions;
+  std::vector<SingleSolverZ3Partition> single_z3_partitions;
+  std::vector<crave::ConstraintPartition> vargen_partitions;
   std::unique_ptr<crave::VariableGenerator> var_gen;
+  std::vector<crave::SolverPtr> canonical_solvers;
   std::vector<std::pair<std::string, VarInfo>> active_rand_scalars;
   std::vector<std::pair<std::string, std::vector<VarInfo>>> active_rand_arrays;
   std::vector<UnconstrainedRandScalar> unconstrained_rand_scalars;
@@ -341,6 +417,7 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
   void InvalidateClassTemplates(uint32_t class_id_raw);
   void InvalidateObjectTemplates(uint32_t object_id_raw);
   void ClearAllTemplates();
+  void EmitCrvProfileSummaryIfEnabled() const noexcept;
 
   CraveBackend backend_ = CraveBackend::kZ3;
   std::string backend_name_;
@@ -352,6 +429,9 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
   std::unordered_map<TemplateCacheKey, std::unique_ptr<ClassSolveTemplate>, TemplateCacheKeyHash>
       template_cache_;
   std::unordered_set<TemplateCacheKey, TemplateCacheKeyHash> uncacheable_keys_;
+  bool crv_profile_enabled_ = false;
+  double crv_profile_threshold_ms_ = 0.0;
+  CrvProfileStats crv_profile_;
 };
 
 // -----------------------------------------------------------------------------
@@ -455,16 +535,47 @@ void RefineUnsatOutcome(sim::SolveOutcome& outcome, std::string_view backend_nam
                         const sim::SolveRequest& req, const SatSubsetCheckFn& is_subset_sat);
 
 // -----------------------------------------------------------------------------
-// Deterministic Z3 partition canonicalization (`crave_canonical.cpp`)
+// Zero-Z3 exact `__int128` direct-sampling partition solver (`crave_direct_sampler.cpp`)
 // -----------------------------------------------------------------------------
 
+/// @brief Separates `all_partitions` into zero-Z3 direct-sampled partitions and remaining ones.
+void ExtractDirectSamplePartitions(const crave::VariableContainer& vcon,
+                                   const std::vector<crave::ConstraintPartition>& all_partitions,
+                                   const crave::SolveOrder& solve_order,
+                                   const std::unordered_map<int, VarInfo>& active_by_id,
+                                   std::vector<DirectSamplePartition>& out_direct,
+                                   std::vector<crave::ConstraintPartition>& out_remaining);
+
+/// @brief Solves all direct-sampled partitions uniformly using live `read_refs` & `active_rng`.
+[[nodiscard]] DirectSampleOutcome SolveDirectSamplePartitions(
+    const std::vector<DirectSamplePartition>& partitions, std::mt19937& active_rng,
+    CrvProfileStats* profile = nullptr);
+
+// -----------------------------------------------------------------------------
+// Deterministic Z3 partition canonicalization & single-solver fast path (`crave_canonical.cpp`)
+// -----------------------------------------------------------------------------
+
+/// @brief Separates pure-hard small Z3 partitions from partitions needing `VariableGenerator`.
+void ExtractSingleSolverZ3Partitions(const crave::VariableContainer& vcon,
+                                     const std::vector<crave::ConstraintPartition>& in_partitions,
+                                     const crave::SolveOrder& solve_order,
+                                     const std::unordered_map<int, VarInfo>& active_by_id,
+                                     std::vector<SingleSolverZ3Partition>& out_single_z3,
+                                     std::vector<crave::ConstraintPartition>& out_vargen);
+
+/// @brief Solves and deterministically canonicalizes pure-hard small Z3 partitions (1 solver each).
+[[nodiscard]] SingleSolverZ3Outcome SolveSingleSolverZ3Partitions(
+    const crave::VariableContainer& vcon, std::vector<SingleSolverZ3Partition>& partitions,
+    std::mt19937& active_rng, CrvProfileStats* profile = nullptr);
+
 /// @brief Re-solves Z3 partitions with deterministic bit-splitting so draws depend only on RNG
-/// seed.
+/// seed. Optional `warm_solvers` (aligned with `partitions`) reuses warm assumption-based solvers.
 [[nodiscard]] std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
     const crave::VariableContainer& vcon, const std::vector<crave::ConstraintPartition>& partitions,
     const crave::SolveOrder& solve_order, const std::vector<std::string>& inactive_soft_list,
     const std::vector<std::pair<std::string, VarInfo>>& active_rand_scalars,
     const std::vector<std::pair<std::string, std::vector<VarInfo>>>& active_rand_arrays,
-    const crave::VariableGenerator& var_gen, std::mt19937& active_rng);
+    const crave::VariableGenerator& var_gen, std::mt19937& active_rng,
+    std::vector<crave::SolverPtr>* warm_solvers = nullptr, CrvProfileStats* profile = nullptr);
 
 }  // namespace svpp::crave_adapter::detail

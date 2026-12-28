@@ -31,6 +31,7 @@ option(SVPP_ENABLE_TSAN "Enable ThreadSanitizer (mutually exclusive with ASan)" 
 option(SVPP_ENABLE_WARNINGS_AS_ERRORS "Treat compiler warnings as errors (-Werror)" ON)
 option(SVPP_REQUIRE_INSTALLED_SVLANG "Require svlang/c++ via find_package(svlang CONFIG) without source fallback" OFF)
 option(SVPP_ENABLE_PARALLEL "Enable Taskflow multi-core execution backend" ON)
+option(SVPP_ENABLE_LTO "Enable Link-Time Optimization (IPO/ThinLTO)" OFF)
 option(SVPP_ENABLE_FST "Enable FST waveform support" OFF)
 option(SVPP_ENABLE_SYSTEMC "Enable optional IEEE 1666 SystemC 3.0 / TLM-2.0 library" OFF)
 set(SVPP_ENABLE_CRAVE "AUTO" CACHE STRING "Enable optional Accellera CRAVE CRV adapter (AUTO, ON, OFF)")
@@ -43,6 +44,15 @@ option(SVPP_MAS_SANDBOX "Build desktop workbench for Mac App Store App Sandbox" 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 include(CompilerWarnings)
 include(Sanitizers)
+if(SVPP_ENABLE_LTO)
+  include(CheckIPOSupported)
+  check_ipo_supported(RESULT SVPP_IPO_SUPPORTED OUTPUT SVPP_IPO_OUTPUT)
+  if(SVPP_IPO_SUPPORTED)
+    set(CMAKE_INTERPROCEDURAL_OPTIMIZATION ON)
+  else()
+    message(WARNING "SVPP_ENABLE_LTO requested but IPO is not supported: ${SVPP_IPO_OUTPUT}")
+  endif()
+endif()
 include(Dependencies)
 
 # Acyclic library DAG (enforced by target_link_libraries + scripts/gate.sh):

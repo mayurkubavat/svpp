@@ -1038,3 +1038,11 @@ target_link_libraries(svpp_wave_p1_parallel_test PRIVATE
   svpp::base svpp::ir svpp::frontend svpp::sim GTest::gtest_main)
 svpp_apply_test_cxx(svpp_wave_p1_parallel_test)
 gtest_discover_tests(svpp_wave_p1_parallel_test)
+
+# Phase 4 Stream 4A: 4-state narrow <=64b fast path, per-signal force guard & word-wise slice ops
+add_executable(svpp_fastpath_4s_slice_test sim/svpp_fastpath_4s_slice_test.cpp)
+target_include_directories(svpp_fastpath_4s_slice_test PRIVATE "${CMAKE_SOURCE_DIR}/libs/svpp_sim/src")
+target_link_libraries(svpp_fastpath_4s_slice_test PRIVATE
+  svpp::base svpp::ir svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_fastpath_4s_slice_test)
+gtest_discover_tests(svpp_fastpath_4s_slice_test)

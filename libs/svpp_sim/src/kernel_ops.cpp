@@ -1,6 +1,5 @@
 /// @file kernel_ops.cpp
-/// @brief Pure 4-state `Logic4` unary/binary/shift/slice/comparison/formatting/edge-matching
-/// helpers.
+/// @brief Pure 4-state `Logic4` unary/binary/shift/comparison/formatting/edge-matching helpers.
 
 #include <fmt/format.h>
 
@@ -586,45 +585,6 @@ Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b) {
     default:
       return Logic4::AllX(w, both_signed);
   }
-}
-
-Logic4 ExtractSlice(const Logic4& base, int64_t lsb, uint32_t width, bool result_signed) {
-  const uint32_t bw = base.Width();
-  if (width == 1u) {
-    const Bit4 bit = (lsb < 0 || std::cmp_greater_equal(lsb, bw))
-                         ? Bit4::kX
-                         : base.Bit(static_cast<uint32_t>(lsb));
-    const uint32_t v = (bit == Bit4::kOne || bit == Bit4::kZ) ? 1u : 0u;
-    const uint32_t x = (bit == Bit4::kX || bit == Bit4::kZ) ? 1u : 0u;
-    return Logic4::FromWordPair(1u, result_signed, v, x);
-  }
-  Logic4 out = Logic4::AllX(width, result_signed);
-  if (const auto cl = ClipSliceWrite(lsb, width, 0, static_cast<int64_t>(bw)); cl.has_value()) {
-    for (uint32_t k = 0; k < cl->write_width; ++k) {
-      out.SetBit(cl->src_bit_offset + k, base.Bit(cl->dst_bit_offset + k));
-    }
-  }
-  return out;
-}
-
-Logic4 ApplySliceWrite(const Logic4& current, const Logic4& rhs, int64_t lsb, uint32_t width) {
-  return ApplySliceWrite(current, rhs, lsb, width, 0, -1);
-}
-
-Logic4 ApplySliceWrite(const Logic4& current, const Logic4& rhs, int64_t lsb, uint32_t width,
-                       int64_t clip_lo, int64_t clip_hi) {
-  Logic4 out = current;
-  const int64_t out_w = static_cast<int64_t>(out.Width());
-  const int64_t eff_hi = (clip_hi < 0) ? out_w : std::min<int64_t>(clip_hi, out_w);
-  const auto cl = ClipSliceWrite(lsb, width, clip_lo, eff_hi);
-  if (!cl.has_value()) {
-    return out;
-  }
-  const Logic4 sized = rhs.Resize(width, false);
-  for (uint32_t k = 0; k < cl->write_width; ++k) {
-    out.SetBit(cl->dst_bit_offset + k, sized.Bit(cl->src_bit_offset + k));
-  }
-  return out;
 }
 
 std::string FormatBinary(const Logic4& v, bool trim_zeros) {

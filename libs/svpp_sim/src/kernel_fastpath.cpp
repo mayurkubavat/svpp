@@ -168,6 +168,7 @@ FastTypeInfo InferFastType(const FastEvalCtx& ctx, const ir::IrExpr& expr) noexc
       expr.node);
 }
 
+template <bool HasForce>
 FastVal EvalFastExpr(const FastEvalCtx& ctx, const ir::IrExpr& expr,
                      std::optional<uint32_t> ctx_width = std::nullopt,
                      std::optional<bool> ctx_signed = std::nullopt) noexcept {
@@ -186,7 +187,8 @@ FastVal EvalFastExpr(const FastEvalCtx& ctx, const ir::IrExpr& expr,
                   .val = *ov & Mask32(lay.width), .width = lay.width, .is_signed = lay.is_signed};
             }
           }
-          const uint32_t raw = ctx.state.ReadTwoStateUnforcedWordUnchecked(node.signal);
+          const uint32_t raw = HasForce ? ctx.state.ReadTwoStateEffectiveWordUnchecked(node.signal)
+                                        : ctx.state.ReadTwoStateUnforcedWordUnchecked(node.signal);
           return {.val = raw & Mask32(lay.width), .width = lay.width, .is_signed = lay.is_signed};
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
           if (ctx.locals != nullptr && node.slot < ctx.locals->size()) {
@@ -204,7 +206,7 @@ FastVal EvalFastExpr(const FastEvalCtx& ctx, const ir::IrExpr& expr,
             const FastTypeInfo oi = InferFastType(ctx, *node.operand);
             const uint32_t w = std::max(ctx_width.value_or(0u), oi.width);
             const bool sg = ctx_signed.value_or(oi.is_signed);
-            const FastVal op = EvalFastExpr(ctx, *node.operand, w, sg);
+            const FastVal op = EvalFastExpr<HasForce>(ctx, *node.operand, w, sg);
             const uint32_t eff_w = std::max(w, op.width);
             const uint32_t rv = ResizeBits32(op.val, op.width, eff_w, op.is_signed && sg);
             const uint32_t mask = Mask32(eff_w);
@@ -216,7 +218,7 @@ FastVal EvalFastExpr(const FastEvalCtx& ctx, const ir::IrExpr& expr,
             }
             return {.val = (~rv) & mask, .width = eff_w, .is_signed = sg};
           }
-          const FastVal op = EvalFastExpr(ctx, *node.operand);
+          const FastVal op = EvalFastExpr<HasForce>(ctx, *node.operand);
           const uint32_t mask = Mask32(op.width);
           const uint32_t v = op.val & mask;
           uint32_t b = 0u;
@@ -249,7 +251,7 @@ FastVal EvalFastExpr(const FastEvalCtx& ctx, const ir::IrExpr& expr,
           return {.val = b, .width = 1u, .is_signed = false};
         } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
           if (node.op == ir::IrBinaryOp::kLogAnd || node.op == ir::IrBinaryOp::kLogOr) {
-            const FastVal l = EvalFastExpr(ctx, *node.lhs);
+            const FastVal l = EvalFastExpr<HasForce>(ctx, *node.lhs);
             const bool lt = (l.val & Mask32(l.width)) != 0u;
             if (node.op == ir::IrBinaryOp::kLogAnd && !lt) {
               return {.val = 0u, .width = 1u, .is_signed = false};
@@ -257,7 +259,7 @@ FastVal EvalFastExpr(const FastEvalCtx& ctx, const ir::IrExpr& expr,
             if (node.op == ir::IrBinaryOp::kLogOr && lt) {
               return {.val = 1u, .width = 1u, .is_signed = false};
             }
-            const FastVal r = EvalFastExpr(ctx, *node.rhs);
+            const FastVal r = EvalFastExpr<HasForce>(ctx, *node.rhs);
             const bool rt = (r.val & Mask32(r.width)) != 0u;
             const bool res = (node.op == ir::IrBinaryOp::kLogAnd) ? (lt && rt) : (lt || rt);
             return {.val = res ? 1u : 0u, .width = 1u, .is_signed = false};
@@ -269,8 +271,8 @@ FastVal EvalFastExpr(const FastEvalCtx& ctx, const ir::IrExpr& expr,
             const FastTypeInfo li = InferFastType(ctx, *node.lhs);
             const uint32_t w = std::max(ctx_width.value_or(0u), li.width);
             const bool sg = ctx_signed.value_or(li.is_signed);
-            const FastVal l = EvalFastExpr(ctx, *node.lhs, w, sg);
-            const FastVal r = EvalFastExpr(ctx, *node.rhs);
+            const FastVal l = EvalFastExpr<HasForce>(ctx, *node.lhs, w, sg);
+            const FastVal r = EvalFastExpr<HasForce>(ctx, *node.rhs);
             const uint32_t eff_w = std::max(w, l.width);
             const uint32_t lv = ResizeBits32(l.val, l.width, eff_w, l.is_signed && sg);
             const uint32_t sh = r.val & Mask32(r.width);
@@ -303,8 +305,8 @@ FastVal EvalFastExpr(const FastEvalCtx& ctx, const ir::IrExpr& expr,
                                     : std::max({ctx_width.value_or(0u), li.width, ri.width});
           const bool sg = is_cmp ? (li.is_signed && ri.is_signed)
                                  : ctx_signed.value_or(li.is_signed && ri.is_signed);
-          const FastVal l = EvalFastExpr(ctx, *node.lhs, w, sg);
-          const FastVal r = EvalFastExpr(ctx, *node.rhs, w, sg);
+          const FastVal l = EvalFastExpr<HasForce>(ctx, *node.lhs, w, sg);
+          const FastVal r = EvalFastExpr<HasForce>(ctx, *node.rhs, w, sg);
           const uint32_t lv = ResizeBits32(l.val, l.width, w, l.is_signed && sg);
           const uint32_t rv = ResizeBits32(r.val, r.width, w, r.is_signed && sg);
           const uint32_t mask = Mask32(w);
@@ -365,23 +367,27 @@ FastVal EvalFastExpr(const FastEvalCtx& ctx, const ir::IrExpr& expr,
           }
           return {.val = out_v, .width = w, .is_signed = sg};
         } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
-          const FastVal c = EvalFastExpr(ctx, *node.cond);
+          const FastVal c = EvalFastExpr<HasForce>(ctx, *node.cond);
           const FastTypeInfo ti = InferFastType(ctx, *node.then_expr);
           const FastTypeInfo ei = InferFastType(ctx, *node.else_expr);
           const uint32_t w = std::max({ctx_width.value_or(0u), ti.width, ei.width});
           const bool sg = ctx_signed.value_or(ti.is_signed && ei.is_signed);
           const bool cond_true = (c.val & Mask32(c.width)) != 0u;
           const FastVal res =
-              EvalFastExpr(ctx, cond_true ? *node.then_expr : *node.else_expr, w, sg);
+              EvalFastExpr<HasForce>(ctx, cond_true ? *node.then_expr : *node.else_expr, w, sg);
           const uint32_t eff_w = std::max(w, res.width);
           return {.val = ResizeBits32(res.val, res.width, eff_w, res.is_signed && sg),
                   .width = eff_w,
                   .is_signed = sg};
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
-          const FastVal inner = EvalFastExpr(ctx, *node.operand);
+          const std::optional<uint32_t> hint =
+              (!node.self_determined_operand && node.target_width > 0u)
+                  ? std::optional<uint32_t>(node.target_width)
+                  : std::nullopt;
+          const FastVal inner = EvalFastExpr<HasForce>(ctx, *node.operand, hint, std::nullopt);
           const uint32_t dst_w = (node.target_width > 0u) ? node.target_width : inner.width;
           const bool dst_sg = node.target_signed.value_or(inner.is_signed);
-          return {.val = ResizeBits32(inner.val, inner.width, dst_w, inner.is_signed && dst_sg),
+          return {.val = ResizeBits32(inner.val, inner.width, dst_w, inner.is_signed),
                   .width = dst_w,
                   .is_signed = dst_sg};
         } else {
@@ -391,6 +397,7 @@ FastVal EvalFastExpr(const FastEvalCtx& ctx, const ir::IrExpr& expr,
       expr.node);
 }
 
+template <bool HasForce>
 void EvalFastStmt(FastEvalCtx& ctx, const ir::IrStmt& stmt) {
   std::visit(
       [&](const auto& node) {
@@ -400,27 +407,27 @@ void EvalFastStmt(FastEvalCtx& ctx, const ir::IrStmt& stmt) {
         } else if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
           for (const ir::IrStmtPtr& s : node.stmts) {
             if (s != nullptr) {
-              EvalFastStmt(ctx, *s);
+              EvalFastStmt<HasForce>(ctx, *s);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
-          const FastVal c = EvalFastExpr(ctx, *node.cond);
+          const FastVal c = EvalFastExpr<HasForce>(ctx, *node.cond);
           if ((c.val & Mask32(c.width)) != 0u) {
             if (node.then_branch != nullptr) {
-              EvalFastStmt(ctx, *node.then_branch);
+              EvalFastStmt<HasForce>(ctx, *node.then_branch);
             }
           } else if (node.else_branch != nullptr) {
-            EvalFastStmt(ctx, *node.else_branch);
+            EvalFastStmt<HasForce>(ctx, *node.else_branch);
           }
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
           const uint32_t dst_w = node.lhs.width;
-          const bool dst_sg = node.lhs.is_signed;
-          const FastVal rv = EvalFastExpr(ctx, *node.rhs, dst_w, dst_sg);
+          const FastVal rv = EvalFastExpr<HasForce>(ctx, *node.rhs, dst_w, std::nullopt);
           const uint32_t final_bits = ResizeBits32(rv.val, rv.width, dst_w, rv.is_signed);
 
           if (const auto* sl = std::get_if<ir::SignalLval>(&node.lhs.target); sl != nullptr) {
             const SignalLayout& lay = ctx.state.LayoutUnchecked(sl->signal);
-            const Logic4 packed = Logic4::FromWordPair(lay.width, lay.is_signed, final_bits, 0u);
+            const uint32_t masked = final_bits & Mask32(lay.width);
+            const Logic4 packed = Logic4::FromWordPair(lay.width, lay.is_signed, masked, 0u);
             if (ctx.ff_nba_mode) {
               ctx.log.nba_sig_writes.push_back(SimWriteLog::NbaSigEntry{
                   .proc = ctx.pid,
@@ -430,7 +437,9 @@ void EvalFastStmt(FastEvalCtx& ctx, const ir::IrStmt& stmt) {
                   .value = packed,
               });
             } else {
-              ctx.PutOverlay(sl->signal, final_bits);
+              const uint32_t ov_bits =
+                  HasForce ? ctx.state.BlendForcedWordUnchecked(sl->signal, masked) : masked;
+              ctx.PutOverlay(sl->signal, ov_bits);
               ctx.log.direct_writes.push_back(SimWriteLog::DirectWrite{
                   .proc = ctx.pid,
                   .sig = sl->signal,
@@ -453,8 +462,8 @@ void EvalFastStmt(FastEvalCtx& ctx, const ir::IrStmt& stmt) {
 
 bool TryEvalTwoStateFastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& proc,
                                     const DesignLayoutCertificate& cert, bool is_eligible) {
-  if (!is_eligible || !cert.valid || pctx.state.HasAnyActiveForce() || pctx.record_branches ||
-      pctx.record_cov || pctx.xprop_mode != XPropMode::kOff) {
+  if (!is_eligible || !cert.valid || pctx.record_branches || pctx.record_cov ||
+      pctx.xprop_mode != XPropMode::kOff) {
     return false;
   }
   const ir::IrStmt* body = proc.body.get();
@@ -477,7 +486,11 @@ bool TryEvalTwoStateFastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& pro
       .ff_nba_mode = pctx.ff_nba_mode,
       .log = pctx.log,
   };
-  EvalFastStmt(fctx, *body);
+  if (!pctx.state.HasAnyActiveForce()) {
+    EvalFastStmt<false>(fctx, *body);
+  } else {
+    EvalFastStmt<true>(fctx, *body);
+  }
   ++pctx.log.fastpath_evals;
   return true;
 }

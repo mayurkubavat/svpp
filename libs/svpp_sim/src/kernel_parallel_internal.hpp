@@ -119,5 +119,8 @@ void EvalPureProcessIntoLog(PureEvalCtx& ctx, const ir::SimProcess& proc);
 [[nodiscard]] bool TryEvalTwoStateFastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& proc,
                                                   const DesignLayoutCertificate& cert,
                                                   bool is_eligible);
+[[nodiscard]] bool TryEvalFourStateFastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& proc,
+                                                   const DesignLayoutCertificate& cert,
+                                                   bool is_eligible);
 
 }  // namespace svpp::sim::detail

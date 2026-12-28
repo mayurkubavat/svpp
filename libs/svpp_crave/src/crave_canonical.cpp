@@ -6,18 +6,24 @@
 //   * Z3 returns a fixed minimal model dependent on internal symbol hashes; this
 //     pass re-solves each non-`dist` partition incrementally by binary-splitting
 //     64-bit MSB-to-LSB bit slices towards a deterministic `active_rng` target.
+//   * All per-solve state (live `read_references`, `pinned_vars`, active softs,
+//     and bit-split slice commitments) is passed via `solver.makeAssumption(...)`
+//     so warm `crave::SolverPtr` instances assert hard constraints ONCE and stay
+//     clean across solves (`Z3_Backend::solve()` pushes/pops assumptions).
+//   * Pure-hard small Z3 partitions (`<= 8` free vars, `<= 256` free bits, no
+//     `dist`/`randc`/`solve-before`/softs) bypass `VariableGenerator` completely
+//     and solve+canonicalize in a single Z3 solver context (cutting cold startup
+//     Z3 contexts in half while remaining 100% bit-identical).
 //   * `randc` and `solve-before` variables are pinned to their `VariableGenerator`
 //     assignments so cyclic permutations and solve-ordering distributions remain
 //     exact.
-//   * Truly unconstrained single-variable partitions (containing only `$var_*`)
-//     take an O(1) fast path drawing directly from `DrawRandomLogic4()`.
-//   * Bit decoding and PRNG draws delegate to shared helpers in `crave_expr.cpp`.
 // =============================================================================
 
 /// @file crave_canonical.cpp
-/// @brief Deterministic seed-driven Z3 partition canonicalization via incremental bit-splitting.
+/// @brief Deterministic seed-driven Z3 partition canonicalization and single-solver fast path.
 
 #include <algorithm>
+#include <chrono>
 #include <crave/backend/FactoryMetaSMT.hpp>
 #include <crave/backend/VariableGenerator.hpp>
 #include <crave/ir/ConstraintPartition.hpp>
@@ -36,6 +42,9 @@
 namespace svpp::crave_adapter::detail {
 
 namespace {
+
+constexpr size_t kMaxCanonicalVars = 8u;
+constexpr uint64_t kMaxCanonicalBits = 256u;
 
 /// @brief Extracts bits `[lo..hi]` (width `<= 64`) of `v` into an unsigned `uint64_t`.
 [[nodiscard]] uint64_t ExtractSliceU64(const Logic4& v, uint32_t lo, uint32_t hi) noexcept {
@@ -64,24 +73,37 @@ namespace {
   return crave::NodePtr(fwv.fixWidth(*cmp));
 }
 
-/// @brief Pins every bit of `vi` in `[lo..hi]` (width `<= 64`) deterministically towards `target`.
-/// Invariant: `cur_model` is always a valid model of all assertions committed to `solver`.
+/// @brief Submits `committed` assumptions plus optional `extra` and runs `solver.solve(true)`.
+[[nodiscard]] bool SolveWithCommitted(crave::metaSMTVisitor& solver,
+                                      const std::vector<crave::NodePtr>& committed,
+                                      const crave::NodePtr& extra = crave::NodePtr()) {
+  for (const crave::NodePtr& a : committed) {
+    solver.makeAssumption(*a);
+  }
+  if (extra) {
+    solver.makeAssumption(*extra);
+  }
+  return solver.solve(/*ignoreSofts=*/true);
+}
+
+/// @brief Pins every bit of `vi` in `[lo..hi]` (width `<= 64`) deterministically towards `target`
+/// using assumption-only incremental queries so `solver` remains permanently reusable.
+/// Invariant: `cur_model` is always a valid model of all assertions + `committed_assumptions`.
 void FixSliceRange(crave::metaSMTVisitor& solver, const VarInfo& vi, const Logic4& target,
-                   Logic4& cur_model, bool& model_valid, uint32_t lo, uint32_t hi) {
+                   Logic4& cur_model, bool& model_valid, uint32_t lo, uint32_t hi,
+                   std::vector<crave::NodePtr>& committed_assumptions) {
   const uint64_t target_u = ExtractSliceU64(target, lo, hi);
   const uint64_t cur_u = ExtractSliceU64(cur_model, lo, hi);
   if (cur_u == target_u) {
-    crave::NodePtr eq = MakeSliceCompare(vi, lo, hi, target_u, /*is_eq=*/true);
-    solver.makeAssertion(*eq);
+    committed_assumptions.push_back(MakeSliceCompare(vi, lo, hi, target_u, /*is_eq=*/true));
     return;
   }
 
-  // Try matching the entire slice to `target` in one incremental check.
+  // Try matching the entire slice to `target` in one assumption-based incremental check.
   crave::NodePtr eq_target = MakeSliceCompare(vi, lo, hi, target_u, /*is_eq=*/true);
-  solver.makeAssumption(*eq_target);
-  if (solver.solve(/*ignoreSofts=*/true)) {
+  if (SolveWithCommitted(solver, committed_assumptions, eq_target)) {
     model_valid = true;
-    solver.makeAssertion(*eq_target);
+    committed_assumptions.push_back(std::move(eq_target));
     std::string bits;
     if (solver.read(*vi.node, bits)) {
       cur_model = DecodeBitsWithFallback(bits, vi.width, vi.is_signed, target);
@@ -96,96 +118,114 @@ void FixSliceRange(crave::metaSMTVisitor& solver, const VarInfo& vi, const Logic
 
   // Single bit failed to match `target` -> opposite bit (`cur_model[lo]`) is uniquely forced.
   if (lo == hi) {
-    crave::NodePtr eq_cur = MakeSliceCompare(vi, lo, hi, cur_u, /*is_eq=*/true);
-    solver.makeAssertion(*eq_cur);
+    committed_assumptions.push_back(MakeSliceCompare(vi, lo, hi, cur_u, /*is_eq=*/true));
     return;
   }
 
   // Fast skip: if the entire slice is uniquely forced to `cur_u`, commit it in 1 check.
   crave::NodePtr neq_cur = MakeSliceCompare(vi, lo, hi, cur_u, /*is_eq=*/false);
-  solver.makeAssumption(*neq_cur);
-  if (!solver.solve(/*ignoreSofts=*/true)) {
+  if (!SolveWithCommitted(solver, committed_assumptions, neq_cur)) {
     model_valid = false;
-    crave::NodePtr eq_cur = MakeSliceCompare(vi, lo, hi, cur_u, /*is_eq=*/true);
-    solver.makeAssertion(*eq_cur);
+    committed_assumptions.push_back(MakeSliceCompare(vi, lo, hi, cur_u, /*is_eq=*/true));
     return;
   }
-  model_valid = true;
+  // Solver's last model satisfied `neq_cur` rather than `cur_model`; mark `model_valid = false`
+  // so subsequent free variables refresh a model satisfying all `committed_assumptions`.
+  model_valid = false;
 
   // Split MSB half first so higher bits are decided deterministically before lower bits.
   const uint32_t mid = lo + (hi - lo + 1u) / 2u;
-  FixSliceRange(solver, vi, target, cur_model, model_valid, mid, hi);
-  FixSliceRange(solver, vi, target, cur_model, model_valid, lo, mid - 1u);
+  FixSliceRange(solver, vi, target, cur_model, model_valid, mid, hi, committed_assumptions);
+  FixSliceRange(solver, vi, target, cur_model, model_valid, lo, mid - 1u, committed_assumptions);
 }
 
-/// @brief Re-solves one Z3 partition with pinned `randc`/ordered vars and randomized free vars.
-void CanonicalizeOnePartition(const crave::VariableContainer& vcon,
-                              const crave::ConstraintPartition& cp,
-                              const std::unordered_set<std::string>& inactive_softs,
-                              const std::vector<VarInfo>& pinned_vars,
-                              const std::vector<VarInfo>& free_vars,
-                              const crave::VariableGenerator& var_gen, std::mt19937& active_rng,
-                              std::unordered_map<int, Logic4>& overrides) {
-  // Bound recursive bit-splitting on large coupled partitions (e.g. wide unique arrays or many
-  // coupled sum/range variables) so we keep the already-valid `var_gen` solution instead of
-  // issuing thousands of incremental Z3 queries. Small partitions (`<= 8` free vars and `<= 256`
-  // total free bits) keep exact seeded bit-splitting for determinism and uniformity.
-  constexpr size_t kMaxCanonicalVars = 8u;
-  constexpr uint64_t kMaxCanonicalBits = 256u;
-  if (free_vars.size() > kMaxCanonicalVars) {
-    return;
-  }
-  uint64_t total_free_bits = 0u;
-  for (const VarInfo& fv : free_vars) {
-    total_free_bits += fv.width;
-    if (total_free_bits > kMaxCanonicalBits) {
-      return;
-    }
-  }
+[[nodiscard]] bool IsVarAnchorName(std::string_view name) noexcept {
+  return name.starts_with("$var_") || name.starts_with("$p1_var_");
+}
 
-  crave::SolverPtr solver(crave::FactoryMetaSMT::getNewInstance(crave::Z3));
-  if (!solver) {
-    return;
-  }
-
-  // Assert all hard constraints and all active soft constraints in this partition.
+[[nodiscard]] std::string LabelForPartition(const crave::ConstraintPartition& cp,
+                                            std::string_view fallback_prefix) {
   for (const crave::ConstraintPtr& c : cp) {
-    if (!c) {
-      continue;
+    if (c && !IsVarAnchorName(c->name())) {
+      return c->name();
     }
-    if (c->isSoft() && inactive_softs.contains(c->name())) {
-      continue;
+  }
+  return std::string(fallback_prefix);
+}
+
+/// @brief Re-solves one Z3 partition using a warm assumption-based solver (`warm_solver`).
+/// Permanent assertions contain ONLY hard constraints; live `read_references`, `pinned_vars`,
+/// active soft constraints, and bit-split slices are passed via `makeAssumption`.
+/// Returns `true` if SAT (and writes canonicalized values into `overrides`), `false` if UNSAT.
+[[nodiscard]] bool CanonicalizePartitionWithSolver(
+    const crave::VariableContainer& vcon, const crave::ConstraintPartition& cp,
+    const std::unordered_set<std::string>& inactive_softs, const std::vector<VarInfo>& pinned_vars,
+    const std::vector<VarInfo>& free_vars, const crave::VariableGenerator* var_gen,
+    std::mt19937& active_rng, crave::SolverPtr& warm_solver,
+    std::unordered_map<int, Logic4>& overrides, CrvProfileStats* profile) {
+  // Isolate CRAVE's process-global RNG from `metaSMTVisitorImpl::solve`'s internal
+  // `random_shuffle(assumptions_)` so Z3 probe counts never perturb `active_rng` draws
+  // across warm reused vs fresh solvers.
+  std::mt19937 solver_rng(1u);
+  crave::ScopedRngGuard solver_rng_guard(&solver_rng);
+  if (!warm_solver) {
+    warm_solver.reset(crave::FactoryMetaSMT::getNewInstance(crave::Z3));
+    if (!warm_solver) {
+      return var_gen != nullptr;
     }
-    solver->makeAssertion(*c->expr());
+    if (profile != nullptr) {
+      ++profile->z3_solvers_built;
+    }
+    // Permanently assert ONLY hard constraints once per warm solver lifecycle.
+    for (const crave::ConstraintPtr& c : cp) {
+      if (!c || !c->isEnabled() || c->isSoft()) {
+        continue;
+      }
+      warm_solver->makeAssertion(*c->expr());
+    }
   }
 
-  // Assert current values of any live state-variable `read_references` used in this partition.
+  std::vector<crave::NodePtr> committed_assumptions;
+  committed_assumptions.reserve(free_vars.size() * 4u + pinned_vars.size() + 8u);
+
+  // Pass active soft constraints via assumptions so soft activation can change across solves.
+  for (const crave::ConstraintPtr& c : cp) {
+    if (!c || !c->isEnabled() || !c->isSoft()) {
+      continue;
+    }
+    if (!inactive_softs.contains(c->name())) {
+      committed_assumptions.push_back(c->expr());
+    }
+  }
+
+  // Pass live values of any state-variable `read_references` used in this partition via
+  // assumptions.
   for (const auto& [ref_vid, ref_expr] : vcon.read_references) {
     if (ref_expr && cp.supportSet().contains(ref_vid)) {
       crave::NodePtr re = ref_expr->expr();
       crave::FixWidthVisitor fwv;
-      crave::NodePtr fixed(fwv.fixWidth(*re));
-      solver->makeAssertion(*fixed);
+      committed_assumptions.push_back(crave::NodePtr(fwv.fixWidth(*re)));
     }
   }
 
-  // Pin randc / solve-before variables to the values already chosen by VariableGenerator.
-  for (const VarInfo& pv : pinned_vars) {
-    std::string bits;
-    if (!var_gen.read(pv.id, bits)) {
-      continue;
+  // Pin `randc` / `solve-before` variables to values chosen by `VariableGenerator`.
+  if (var_gen != nullptr) {
+    for (const VarInfo& pv : pinned_vars) {
+      std::string bits;
+      if (!var_gen->read(pv.id, bits)) {
+        continue;
+      }
+      const Logic4 val = DecodeBitsWithFallback(bits, pv.width, pv.is_signed,
+                                                Logic4::Zero(pv.width, pv.is_signed));
+      crave::NodePtr pin(new crave::EqualOpr(pv.node, MakeCraveConstant(val)));
+      crave::FixWidthVisitor fwv;
+      committed_assumptions.push_back(crave::NodePtr(fwv.fixWidth(*pin)));
     }
-    const Logic4 val =
-        DecodeBitsWithFallback(bits, pv.width, pv.is_signed, Logic4::Zero(pv.width, pv.is_signed));
-    crave::NodePtr pin(new crave::EqualOpr(pv.node, MakeCraveConstant(val)));
-    crave::FixWidthVisitor fwv;
-    crave::NodePtr fixed(fwv.fixWidth(*pin));
-    solver->makeAssertion(*fixed);
   }
 
   // Verify initial satisfiability and obtain a valid baseline model.
-  if (!solver->solve(/*ignoreSofts=*/true)) {
-    return;
+  if (!SolveWithCommitted(*warm_solver, committed_assumptions)) {
+    return false;
   }
   bool model_valid = true;
 
@@ -194,14 +234,14 @@ void CanonicalizeOnePartition(const crave::VariableContainer& vcon,
   for (const VarInfo& fv : free_vars) {
     const Logic4 target = DrawRandomLogic4(fv.width, fv.is_signed, active_rng);
     if (!model_valid) {
-      if (!solver->solve(/*ignoreSofts=*/true)) {
-        return;
+      if (!SolveWithCommitted(*warm_solver, committed_assumptions)) {
+        return false;
       }
       model_valid = true;
     }
     std::string bits;
     Logic4 cur_model = target;
-    if (solver->read(*fv.node, bits)) {
+    if (warm_solver->read(*fv.node, bits)) {
       cur_model = DecodeBitsWithFallback(bits, fv.width, fv.is_signed, target);
     }
 
@@ -209,21 +249,157 @@ void CanonicalizeOnePartition(const crave::VariableContainer& vcon,
     for (uint32_t hi = fv.width; hi > 0u;) {
       const uint32_t chunk_w = std::min<uint32_t>(hi, 64u);
       const uint32_t lo = hi - chunk_w;
-      FixSliceRange(*solver, fv, target, cur_model, model_valid, lo, hi - 1u);
+      FixSliceRange(*warm_solver, fv, target, cur_model, model_valid, lo, hi - 1u,
+                    committed_assumptions);
       hi = lo;
     }
     overrides.emplace(fv.id, cur_model);
   }
+  return true;
 }
 
 }  // namespace
+
+void ExtractSingleSolverZ3Partitions(const crave::VariableContainer& vcon,
+                                     const std::vector<crave::ConstraintPartition>& in_partitions,
+                                     const crave::SolveOrder& solve_order,
+                                     const std::unordered_map<int, VarInfo>& active_by_id,
+                                     std::vector<SingleSolverZ3Partition>& out_single_z3,
+                                     std::vector<crave::ConstraintPartition>& out_vargen) {
+  out_single_z3.clear();
+  out_vargen.clear();
+  out_vargen.reserve(in_partitions.size());
+
+  std::unordered_set<int> solve_order_vars;
+  for (const auto& [before_id, after_id] : solve_order.pairs()) {
+    solve_order_vars.insert(before_id);
+    solve_order_vars.insert(after_id);
+  }
+
+  for (const crave::ConstraintPartition& cp : in_partitions) {
+    bool eligible = true;
+    std::vector<VarInfo> free_vars;
+    uint64_t total_free_bits = 0u;
+
+    for (const int vid : cp.supportSet()) {
+      if (vcon.dist_ref_to_var_map.contains(vid) || solve_order_vars.contains(vid)) {
+        eligible = false;
+        break;
+      }
+      if (const auto ait = active_by_id.find(vid); ait != active_by_id.end()) {
+        if (ait->second.is_randc) {
+          eligible = false;
+          break;
+        }
+        free_vars.push_back(ait->second);
+        total_free_bits += ait->second.width;
+        if (free_vars.size() > kMaxCanonicalVars || total_free_bits > kMaxCanonicalBits) {
+          eligible = false;
+          break;
+        }
+      }
+    }
+
+    if (eligible && !free_vars.empty()) {
+      for (const crave::ConstraintPtr& c : cp) {
+        if (!c || !c->isEnabled()) {
+          continue;
+        }
+        if (c->isSoft() || c->isCover() || !c->expr()) {
+          eligible = false;
+          break;
+        }
+      }
+    } else {
+      eligible = false;
+    }
+
+    if (eligible) {
+      out_single_z3.push_back(SingleSolverZ3Partition{
+          .partition = cp,
+          .label = LabelForPartition(cp, "z3_single"),
+          .free_vars = std::move(free_vars),
+          .warm_solver = nullptr,
+      });
+    } else {
+      out_vargen.push_back(cp);
+    }
+  }
+}
+
+SingleSolverZ3Outcome SolveSingleSolverZ3Partitions(
+    const crave::VariableContainer& vcon, std::vector<SingleSolverZ3Partition>& partitions,
+    std::mt19937& active_rng, CrvProfileStats* profile) {
+  SingleSolverZ3Outcome out;
+  out.sat = true;
+  if (partitions.empty()) {
+    return out;
+  }
+  const auto total_t0 = (profile != nullptr) ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
+  const std::unordered_set<std::string> empty_inactive_softs;
+  const std::vector<VarInfo> empty_pinned;
+
+  for (SingleSolverZ3Partition& sp : partitions) {
+    const auto pt0 = (profile != nullptr) ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
+    // Pure `$var_*` tautology anchor on single variable (e.g. >64b or 1b signed): draw directly.
+    if (sp.free_vars.size() == 1u) {
+      bool only_anchor = true;
+      for (const crave::ConstraintPtr& c : sp.partition) {
+        if (c && !IsVarAnchorName(c->name())) {
+          only_anchor = false;
+          break;
+        }
+      }
+      if (only_anchor) {
+        const VarInfo& fv = sp.free_vars[0];
+        out.assignments.emplace(fv.id, DrawRandomLogic4(fv.width, fv.is_signed, active_rng));
+        continue;
+      }
+    }
+
+    const bool sat = CanonicalizePartitionWithSolver(
+        vcon, sp.partition, empty_inactive_softs, empty_pinned, sp.free_vars,
+        /*var_gen=*/nullptr, active_rng, sp.warm_solver, out.assignments, profile);
+    if (profile != nullptr) {
+      ++profile->z3_partitions_solved;
+      const auto dt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::steady_clock::now() - pt0)
+                                                .count());
+      RecordCrvPartitionTiming(*profile, "z3_single:" + sp.label, dt);
+    }
+    if (!sat) {
+      out.sat = false;
+      std::vector<std::string> core;
+      for (const crave::ConstraintPtr& c : sp.partition) {
+        if (c && !c->isSoft() && !IsVarAnchorName(c->name())) {
+          core.push_back(c->name());
+        }
+      }
+      if (!core.empty()) {
+        out.unsat_cores.push_back(std::move(core));
+      }
+      break;
+    }
+  }
+
+  if (profile != nullptr) {
+    profile->canonicalize_ns +=
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - total_t0)
+                                  .count());
+  }
+  return out;
+}
 
 std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
     const crave::VariableContainer& vcon, const std::vector<crave::ConstraintPartition>& partitions,
     const crave::SolveOrder& solve_order, const std::vector<std::string>& inactive_soft_list,
     const std::vector<std::pair<std::string, VarInfo>>& active_rand_scalars,
     const std::vector<std::pair<std::string, std::vector<VarInfo>>>& active_rand_arrays,
-    const crave::VariableGenerator& var_gen, std::mt19937& active_rng) {
+    const crave::VariableGenerator& var_gen, std::mt19937& active_rng,
+    std::vector<crave::SolverPtr>* warm_solvers, CrvProfileStats* profile) {
   std::unordered_map<int, Logic4> overrides;
   std::unordered_map<int, VarInfo> active_by_id;
   for (const auto& [name, vi] : active_rand_scalars) {
@@ -248,7 +424,15 @@ std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
   std::unordered_set<std::string> inactive_softs(inactive_soft_list.begin(),
                                                  inactive_soft_list.end());
 
-  for (const crave::ConstraintPartition& cp : partitions) {
+  if (warm_solvers != nullptr && warm_solvers->size() < partitions.size()) {
+    warm_solvers->resize(partitions.size());
+  }
+
+  const auto total_t0 = (profile != nullptr) ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
+
+  for (size_t pidx = 0u; pidx < partitions.size(); ++pidx) {
+    const crave::ConstraintPartition& cp = partitions[pidx];
     bool has_dist_ref = false;
     std::vector<VarInfo> pinned_vars;
     std::vector<VarInfo> free_vars;
@@ -278,7 +462,7 @@ std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
         if (!c) {
           continue;
         }
-        if (!c->name().starts_with("$var_")) {
+        if (!IsVarAnchorName(c->name())) {
           only_var_taut = false;
           break;
         }
@@ -289,8 +473,40 @@ std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
         continue;
       }
     }
-    CanonicalizeOnePartition(vcon, cp, inactive_softs, pinned_vars, free_vars, var_gen, active_rng,
-                             overrides);
+
+    if (free_vars.size() > kMaxCanonicalVars) {
+      continue;
+    }
+    uint64_t total_free_bits = 0u;
+    for (const VarInfo& fv : free_vars) {
+      total_free_bits += fv.width;
+      if (total_free_bits > kMaxCanonicalBits) {
+        break;
+      }
+    }
+    if (total_free_bits > kMaxCanonicalBits) {
+      continue;
+    }
+
+    const auto pt0 = (profile != nullptr) ? std::chrono::steady_clock::now()
+                                          : std::chrono::steady_clock::time_point{};
+    crave::SolverPtr local_solver;
+    crave::SolverPtr& slot = (warm_solvers != nullptr) ? (*warm_solvers)[pidx] : local_solver;
+    (void)CanonicalizePartitionWithSolver(vcon, cp, inactive_softs, pinned_vars, free_vars,
+                                          &var_gen, active_rng, slot, overrides, profile);
+    if (profile != nullptr) {
+      const auto dt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::steady_clock::now() - pt0)
+                                                .count());
+      RecordCrvPartitionTiming(*profile, "z3_canon:" + LabelForPartition(cp, "part"), dt);
+    }
+  }
+
+  if (profile != nullptr) {
+    profile->canonicalize_ns +=
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  std::chrono::steady_clock::now() - total_t0)
+                                  .count());
   }
   return overrides;
 }

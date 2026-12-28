@@ -424,6 +424,9 @@ Status Kernel::Impl::EnsureInitialized() {
     pr.pending_definite_edge = false;
     pr.waiting_on_static_event = true;
   }
+  pending_ff_batches_.clear();
+  static_edges_armed_ = true;
+  RecomputeBatchFfPerturbed(design);
   return OkStatus();
 }
 
@@ -523,12 +526,17 @@ Result<Logic4> Kernel::InvokeSubprogram(uint32_t subprogram_id, std::vector<Logi
 
 Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffer& state,
                                          uint64_t now, const RunOptions& options) {
+  std::vector<PendingFfBatch> wave_ff_batches;
+  if (!pending_ff_batches_.empty()) {
+    wave_ff_batches = std::move(pending_ff_batches_);
+    pending_ff_batches_.clear();
+  }
   std::vector<ProcessId> comb_wave;
   std::vector<ProcessId> fallback_comb_wave;
   std::vector<ProcessId> ff_wave;
   std::vector<ProcessId> serial_wave;
   const bool has_bp = debugger.HasActiveBreakpoints();
-  const bool try_fast_pure = !has_bp && !options.xprop.warn_two_state;
+  const bool try_fast_pure = !has_bp && !options.xprop.warn_two_state && proc_assigns.empty();
   auto is_ready_event_wait = [&](ProcessId pid) -> bool {
     const ProcRuntime& pr = procs[pid.Index()];
     if (pr.suspended || !pr.IsReady() || pr.frames.size() != 2u ||
@@ -584,7 +592,10 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
   if (!comb_wave.empty()) {
     const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
-    SVPP_RETURN_IF_ERROR(RunParallelCombWave(design, state, comb_wave, now));
+    if (Status st = RunParallelCombWave(design, state, comb_wave, now); !st.has_value()) {
+      MaterializeFfBatches(wave_ff_batches);
+      return st;
+    }
     if (profiler_enabled) {
       const auto dt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                 std::chrono::steady_clock::now() - t0)
@@ -595,6 +606,7 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
       }
     }
     if (runtime_error.has_value()) {
+      MaterializeFfBatches(wave_ff_batches);
       return std::unexpected(*runtime_error);
     }
     if (ShouldHaltExecution() || pending_stop.has_value()) {
@@ -604,6 +616,7 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
       for (ProcessId rem : ff_wave) {
         EnqueueActive(rem);
       }
+      MaterializeFfBatches(wave_ff_batches);
       for (ProcessId rem : serial_wave) {
         EnqueueActive(rem);
       }
@@ -631,16 +644,19 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
       }
     }
     if (runtime_error.has_value()) {
+      MaterializeFfBatches(wave_ff_batches);
       return std::unexpected(*runtime_error);
     }
     CommitMergedCombLogs(design, state, 1u);
     if (runtime_error.has_value()) {
+      MaterializeFfBatches(wave_ff_batches);
       return std::unexpected(*runtime_error);
     }
     if (ShouldHaltExecution() || pending_stop.has_value()) {
       for (ProcessId rem : ff_wave) {
         EnqueueActive(rem);
       }
+      MaterializeFfBatches(wave_ff_batches);
       for (ProcessId rem : serial_wave) {
         EnqueueActive(rem);
       }
@@ -648,17 +664,40 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
     }
   }
 
-  // Evaluate coalesced pure `always_ff` wave (adaptive scalar fast path / parallel NBA wave).
-  if (!ff_wave.empty()) {
+  // Evaluate coalesced pure `always_ff` wave (zero-copy single-batch / mixed / serial fallback).
+  if (!wave_ff_batches.empty() && !try_fast_pure) {
+    std::vector<ProcessId> woken_batch;
+    WakeStaticBatchProcsToVec(wave_ff_batches, woken_batch);
+    wave_ff_batches.clear();
+    if (!woken_batch.empty()) {
+      woken_batch.insert(woken_batch.end(), serial_wave.begin(), serial_wave.end());
+      serial_wave = std::move(woken_batch);
+    }
+  }
+  const std::vector<ProcessId>* ff_slice = nullptr;
+  size_t ff_rearm_begin = 0u;
+  const bool zero_copy_batch = try_fast_pure && !batch_ff_perturbed_ && ff_wave.empty() &&
+                               wave_ff_batches.size() == 1u && wave_ff_batches[0].sig.IsValid() &&
+                               wave_ff_batches[0].sig.Index() < static_edge_fanout_.size();
+  if (zero_copy_batch) {
+    const PendingFfBatch& b = wave_ff_batches[0];
+    const StaticEdgeFanoutBuckets& sb = static_edge_fanout_[b.sig.Index()];
+    ff_slice = (b.edge == ir::IrEdge::kPosedge) ? &sb.batch_ff_posedge : &sb.batch_ff_negedge;
+    ff_rearm_begin = ff_slice->size();
+  } else {
+    ff_rearm_begin = PrependBatchFfWaves(design, wave_ff_batches, ff_wave);
+    ff_slice = &ff_wave;
+  }
+  if (ff_slice != nullptr && !ff_slice->empty()) {
     const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
-    SVPP_RETURN_IF_ERROR(RunParallelFfWave(design, state, ff_wave, now));
+    SVPP_RETURN_IF_ERROR(RunParallelFfWave(design, state, *ff_slice, now, ff_rearm_begin));
     if (profiler_enabled) {
       const auto dt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                                 std::chrono::steady_clock::now() - t0)
                                                 .count());
-      const uint64_t per_p = dt / std::max<size_t>(1u, ff_wave.size());
-      for (ProcessId fpid : ff_wave) {
+      const uint64_t per_p = dt / std::max<size_t>(1u, ff_slice->size());
+      for (ProcessId fpid : *ff_slice) {
         RecordProcessProfile(fpid, per_p);
       }
     }

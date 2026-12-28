@@ -136,7 +136,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
   };
 
   auto has_pending_work_at_now = [&]() noexcept {
-    return !active_queue.empty() || !inactive_queue.empty() || !nba_synch_callbacks.empty() ||
+    return HasActiveWork() || !inactive_queue.empty() || !nba_synch_callbacks.empty() ||
            !nba_signal_queue.empty() || !nba_array_queue.empty() || !nba_event_triggers.empty() ||
            !pending_sva_ticks.empty() || !observed_deferred_asserts.empty() ||
            !reactive_queue.empty() || !re_inactive_queue.empty() || !re_nba_signal_queue.empty() ||
@@ -200,13 +200,14 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     // -------------------------------------------------------------------------
     while (!ShouldHaltExecution() && !CheckExternalStop() && !pending_stop.has_value()) {
       // 1. ACTIVE REGION
-      if (!active_queue.empty()) {
+      if (HasActiveWork()) {
         current_region = SimRegion::kActive;
         time_slot_settled = false;
         ++delta_count;
         ++current_delta;
         ++deltas_this_slice;
         if (options.max_deltas_per_time > 0u && current_delta > options.max_deltas_per_time) {
+          MaterializePendingFfBatches();
           return std::unexpected(Error::Make(
               ErrorCode::kWatchdogTimeout,
               fmt::format(
@@ -266,7 +267,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         if (ShouldHaltExecution() || pending_stop.has_value()) {
           break;
         }
-        if (!active_queue.empty() || !inactive_queue.empty()) {
+        if (HasActiveWork() || !inactive_queue.empty()) {
           continue;
         }
       }
@@ -353,7 +354,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
           ++phase_stats_.event_cov_calls;
         }
       }
-      if (!active_queue.empty() || !inactive_queue.empty() || !nba_signal_queue.empty() ||
+      if (HasActiveWork() || !inactive_queue.empty() || !nba_signal_queue.empty() ||
           !nba_array_queue.empty() || !nba_event_triggers.empty() || !pending_sva_ticks.empty() ||
           !observed_deferred_asserts.empty()) {
         continue;
@@ -423,9 +424,11 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
     }
 
     if (runtime_error.has_value()) {
+      MaterializePendingFfBatches();
       return std::unexpected(*runtime_error);
     }
     if (pending_stop.has_value() || paused_by_step) {
+      MaterializePendingFfBatches();
       break;
     }
 
@@ -631,6 +634,10 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         }
       }
     }
+  }
+
+  if (!pending_ff_batches_.empty()) {
+    MaterializePendingFfBatches();
   }
 
   const bool paused_debug = pending_stop.has_value() || paused_by_step ||

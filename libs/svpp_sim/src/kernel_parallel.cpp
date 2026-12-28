@@ -48,6 +48,28 @@ inline void CpuRelax() noexcept {
 #endif
 }
 
+void EvalPureWaveProcess(PureEvalCtx& pctx, const ir::SimProcess& proc,
+                         const DesignLayoutCertificate& cert, const ir::PartitionPlan& plan,
+                         bool ff_nba_mode) {
+  const size_t idx = proc.id.Index();
+  const bool fp2_elig =
+      idx < plan.two_state_cone_eligible.size() && plan.two_state_cone_eligible[idx];
+  if (TryEvalTwoStateFastPathProcess(pctx, proc, cert, fp2_elig)) {
+    return;
+  }
+  const bool fp4_elig = idx < plan.four_state_narrow_cone_eligible.size() &&
+                        plan.four_state_narrow_cone_eligible[idx];
+  if (TryEvalFourStateFastPathProcess(pctx, proc, cert, fp4_elig)) {
+    return;
+  }
+  if (ff_nba_mode) {
+    const auto& ew = std::get<ir::EventWaitIrStmt>(proc.body->node);
+    EvalPureStmt(pctx, *ew.body);
+  } else {
+    EvalPureProcessIntoLog(pctx, proc);
+  }
+}
+
 }  // namespace
 
 namespace detail {
@@ -199,8 +221,9 @@ void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs) {
 }
 
 void Kernel::Impl::RearmEventWaitProcesses(const ir::SimDesign& design,
-                                           const std::vector<ProcessId>& wave) {
-  for (ProcessId pid : wave) {
+                                           const std::vector<ProcessId>& wave, size_t start_idx) {
+  for (size_t i = start_idx; i < wave.size(); ++i) {
+    const ProcessId pid = wave[i];
     if (!pid.IsValid() || pid.Index() >= design.processes.size()) {
       continue;
     }
@@ -390,6 +413,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
     };
     for (ProcessId pid : comb_wave) {
       const ir::SimProcess& proc = design.processes[pid.Index()];
+      pctx.pid = pid;
       pctx.locals = &procs[pid.Index()].locals;
       pctx.local_metas = &proc.locals;
       pctx.loop_iters = 0;
@@ -397,11 +421,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       pctx.loop_broke = false;
       pctx.loop_continued = false;
       pctx.xprop_mode = ActiveXPropMode(pid);
-      const bool fp_elig = pid.Index() < plan.two_state_cone_eligible.size() &&
-                           plan.two_state_cone_eligible[pid.Index()];
-      if (!TryEvalTwoStateFastPathProcess(pctx, proc, layout_cert, fp_elig)) {
-        EvalPureProcessIntoLog(pctx, proc);
-      }
+      EvalPureWaveProcess(pctx, proc, layout_cert, plan, /*ff_nba_mode=*/false);
       if (const auto& werr = parallel_logs[0].worker_error; werr.has_value()) {
         return std::unexpected(werr->second);
       }
@@ -496,6 +516,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
     };
     for (ProcessId pid : c->impl->parallel_per_part[w]) {
       const ir::SimProcess& proc = c->design->processes[pid.Index()];
+      pctx.pid = pid;
       pctx.locals = &c->impl->procs[pid.Index()].locals;
       pctx.local_metas = &proc.locals;
       pctx.loop_iters = 0;
@@ -503,11 +524,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       pctx.loop_broke = false;
       pctx.loop_continued = false;
       pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
-      const bool fp_elig = pid.Index() < c->impl->plan.two_state_cone_eligible.size() &&
-                           c->impl->plan.two_state_cone_eligible[pid.Index()];
-      if (!TryEvalTwoStateFastPathProcess(pctx, proc, c->impl->layout_cert, fp_elig)) {
-        EvalPureProcessIntoLog(pctx, proc);
-      }
+      EvalPureWaveProcess(pctx, proc, c->impl->layout_cert, c->impl->plan, /*ff_nba_mode=*/false);
       if (pctx.log.worker_error.has_value()) {
         break;
       }
@@ -542,7 +559,8 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
 }
 
 Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer& state,
-                                       const std::vector<ProcessId>& ff_wave, uint64_t now) {
+                                       const std::vector<ProcessId>& ff_wave, uint64_t now,
+                                       size_t rearm_begin) {
   if (ff_wave.empty()) {
     return OkStatus();
   }
@@ -582,7 +600,6 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
     };
     for (ProcessId pid : ff_wave) {
       const ir::SimProcess& proc = design.processes[pid.Index()];
-      const auto& ew = std::get<ir::EventWaitIrStmt>(proc.body->node);
       pctx.pid = pid;
       pctx.locals = &procs[pid.Index()].locals;
       pctx.local_metas = &proc.locals;
@@ -591,11 +608,7 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
       pctx.loop_broke = false;
       pctx.loop_continued = false;
       pctx.xprop_mode = ActiveXPropMode(pid);
-      const bool fp_elig = pid.Index() < plan.two_state_cone_eligible.size() &&
-                           plan.two_state_cone_eligible[pid.Index()];
-      if (!TryEvalTwoStateFastPathProcess(pctx, proc, layout_cert, fp_elig)) {
-        EvalPureStmt(pctx, *ew.body);
-      }
+      EvalPureWaveProcess(pctx, proc, layout_cert, plan, /*ff_nba_mode=*/true);
       if (pctx.log.worker_error.has_value()) {
         break;
       }
@@ -662,7 +675,6 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
       };
       for (ProcessId pid : c->impl->parallel_per_part[w]) {
         const ir::SimProcess& proc = c->design->processes[pid.Index()];
-        const auto& ew = std::get<ir::EventWaitIrStmt>(proc.body->node);
         pctx.pid = pid;
         pctx.locals = &c->impl->procs[pid.Index()].locals;
         pctx.local_metas = &proc.locals;
@@ -671,11 +683,7 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
         pctx.loop_broke = false;
         pctx.loop_continued = false;
         pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
-        const bool fp_elig = pid.Index() < c->impl->plan.two_state_cone_eligible.size() &&
-                             c->impl->plan.two_state_cone_eligible[pid.Index()];
-        if (!TryEvalTwoStateFastPathProcess(pctx, proc, c->impl->layout_cert, fp_elig)) {
-          EvalPureStmt(pctx, *ew.body);
-        }
+        EvalPureWaveProcess(pctx, proc, c->impl->layout_cert, c->impl->plan, /*ff_nba_mode=*/true);
         if (pctx.log.worker_error.has_value()) {
           break;
         }
@@ -723,8 +731,10 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
     }
   }
 
-  // Re-arm each pure `always_ff` / level-NBA latch process on its static `EventWaitIrStmt`.
-  RearmEventWaitProcesses(design, ff_wave);
+  // Re-arm each non-batch pure `always_ff` / level-NBA latch process on its static event wait.
+  if (rearm_begin < ff_wave.size()) {
+    RearmEventWaitProcesses(design, ff_wave, rearm_begin);
+  }
   return OkStatus();
 }
 

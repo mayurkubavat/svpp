@@ -133,21 +133,8 @@ struct ClippedSlice {
 }
 
 /// Extracts `[lsb, lsb + width)` from `base`, treating bits outside `[clip_lo, clip_hi)` as `X`.
-[[nodiscard]] inline Logic4 ExtractClippedSlice(const Logic4& base, int64_t lsb, uint32_t width,
-                                                int64_t clip_lo, int64_t clip_hi,
-                                                bool result_signed) {
-  const int64_t bw = static_cast<int64_t>(base.Width());
-  const int64_t eff_hi = (clip_hi < 0) ? bw : std::min<int64_t>(clip_hi, bw);
-  Logic4 out = Logic4::AllX(width, result_signed);
-  const auto cl = ClipSliceWrite(lsb, width, clip_lo, eff_hi);
-  if (!cl.has_value()) {
-    return out;
-  }
-  for (uint32_t k = 0; k < cl->write_width; ++k) {
-    out.SetBit(cl->src_bit_offset + k, base.Bit(cl->dst_bit_offset + k));
-  }
-  return out;
-}
+[[nodiscard]] Logic4 ExtractClippedSlice(const Logic4& base, int64_t lsb, uint32_t width,
+                                         int64_t clip_lo, int64_t clip_hi, bool result_signed);
 
 struct ResolvedBitSlice {
   bool unknown = false;
@@ -245,12 +232,16 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     std::vector<StaticEdgeWaiter> posedge;
     std::vector<StaticEdgeWaiter> negedge;
     std::vector<StaticEdgeWaiter> other;
+    std::vector<ProcessId> batch_ff_posedge;
+    std::vector<ProcessId> batch_ff_negedge;
 
     [[nodiscard]] bool Empty() const noexcept {
-      return posedge.empty() && negedge.empty() && other.empty();
+      return posedge.empty() && negedge.empty() && other.empty() && batch_ff_posedge.empty() &&
+             batch_ff_negedge.empty();
     }
     [[nodiscard]] size_t TotalSize() const noexcept {
-      return posedge.size() + negedge.size() + other.size();
+      return posedge.size() + negedge.size() + other.size() + batch_ff_posedge.size() +
+             batch_ff_negedge.size();
     }
     template <typename Fn>
     void ForEach(Fn&& fn) const {
@@ -263,11 +254,33 @@ struct Kernel::Impl : detail::SvaRuntimeState,
       for (const StaticEdgeWaiter& w : other) {
         fn(w);
       }
+      for (ProcessId pid : batch_ff_posedge) {
+        fn(StaticEdgeWaiter{.proc = pid, .edge = ir::IrEdge::kPosedge, .iff_expr = nullptr});
+      }
+      for (ProcessId pid : batch_ff_negedge) {
+        fn(StaticEdgeWaiter{.proc = pid, .edge = ir::IrEdge::kNegedge, .iff_expr = nullptr});
+      }
     }
   };
   /// Persistent edge-split fanout for static `always`/`always_ff` top-level event waits
   /// (registered once at Kernel construction; zero per-edge push/pop churn).
   std::vector<StaticEdgeFanoutBuckets> static_edge_fanout_;
+
+  struct PendingFfBatch {
+    SignalId sig = SignalId::Invalid();
+    ir::IrEdge edge = ir::IrEdge::kPosedge;
+    bool is_ambiguous = false;
+  };
+  std::vector<PendingFfBatch> pending_ff_batches_;
+  std::vector<uint8_t> is_batch_ff_proc_;
+  std::vector<uint32_t> batch_ff_seen_gen_;
+  uint32_t batch_ff_cur_gen_ = 0u;
+  bool batch_ff_perturbed_ = false;
+  bool static_edges_armed_ = false;
+
+  [[nodiscard]] bool HasActiveWork() const noexcept {
+    return !active_queue.empty() || !pending_ff_batches_.empty();
+  }
 
   /// Per-signal 1-byte hook bitmask gating `OnSignalChanged` fanout/observer probes.
   static constexpr uint8_t kHookStaticFanout = 1u << 0;
@@ -847,6 +860,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     if (expected_kind.has_value() && pr.wait_kind != *expected_kind) {
       return false;
     }
+    if (pid.Index() < is_batch_ff_proc_.size() && is_batch_ff_proc_[pid.Index()] != 0u) {
+      batch_ff_perturbed_ = true;
+    }
     ++pr.wait_gen;
     pr.waiting_on_static_event = false;
     pr.waiting_delay_time = UINT64_MAX;
@@ -887,6 +903,10 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     }
     ProcRuntime& pr = procs[target_pid.Index()];
     if (!pr.IsTerminal()) {
+      if (target_pid.Index() < is_batch_ff_proc_.size() &&
+          is_batch_ff_proc_[target_pid.Index()] != 0u) {
+        batch_ff_perturbed_ = true;
+      }
       pr.suspended = true;
       if (is_self) {
         pr.resume_pending = true;
@@ -1415,9 +1435,20 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   Status RunSplittableCombBlock(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
                                 uint64_t now);
   Status RunParallelFfWave(const ir::SimDesign& design, StateBuffer& state,
-                           const std::vector<ProcessId>& ff_wave, uint64_t now);
+                           const std::vector<ProcessId>& ff_wave, uint64_t now,
+                           size_t rearm_begin = 0u);
   void FlushParallelCoverageAndBranches(uint32_t active_logs);
-  void RearmEventWaitProcesses(const ir::SimDesign& design, const std::vector<ProcessId>& wave);
+  void RearmEventWaitProcesses(const ir::SimDesign& design, const std::vector<ProcessId>& wave,
+                               size_t start_idx = 0u);
+  [[nodiscard]] bool IsCanonicalBatchFf(const ir::SimDesign& design, ProcessId pid) const noexcept;
+  void RecomputeBatchFfPerturbed(const ir::SimDesign& design) noexcept;
+  void MaterializeFfBatches(std::vector<PendingFfBatch>& batches);
+  void MaterializePendingFfBatches();
+  void WakeStaticBatchProcsToVec(const std::vector<PendingFfBatch>& batches,
+                                 std::vector<ProcessId>& out_ready);
+  size_t PrependBatchFfWaves(const ir::SimDesign& design,
+                             const std::vector<PendingFfBatch>& batches,
+                             std::vector<ProcessId>& ff_wave);
   void CommitDirectLogWrite(const ir::SimDesign& design, StateBuffer& state,
                             const detail::SimWriteLog::DirectWrite& w);
   void CommitMergedCombLogs(const ir::SimDesign& design, StateBuffer& state, uint32_t active_logs);
