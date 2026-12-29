@@ -649,9 +649,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             }
           }
           if (node.control.is_star) {
-            // Extract all signals read inside `ew.body`.
+            // Extract deduplicated signals read inside `ew.body` (excluding wholly killed writes).
             std::vector<SignalId> reads;
             CollectStmtReads(*ew.body, reads);
+            std::ranges::sort(reads);
+            reads.erase(std::ranges::unique(reads).begin(), reads.end());
             for (SignalId rsig : reads) {
               ew.events.push_back(ir::Sensitivity{.signal = rsig, .edge = ir::IrEdge::kLevel});
             }
