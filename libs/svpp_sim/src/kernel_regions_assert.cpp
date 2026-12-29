@@ -90,6 +90,7 @@ void Kernel::Impl::ExecImmediateOrDeferredAssert(const ir::SimDesign& design, St
   }
   AssertionStats& stats = EnsureAssertionStats(resolved_label, kstr, false);
   ++stats.attempts;
+  const bool has_fail_action = (node.fail_stmt != nullptr);
   AssertionOutcome outcome = AssertionOutcome::kPass;
   if (node.kind == ir::AssertKind::kCover) {
     outcome = ok ? AssertionOutcome::kCover : AssertionOutcome::kVacuous;
@@ -104,6 +105,9 @@ void Kernel::Impl::ExecImmediateOrDeferredAssert(const ir::SimDesign& design, St
   } else {
     outcome = AssertionOutcome::kFail;
     ++assertions_failed;
+    if (!has_fail_action) {
+      ++assertions_failed_unhandled;
+    }
     ++stats.fail_count;
   }
   RecordAssertionEvent(AssertionEvent{
@@ -113,6 +117,7 @@ void Kernel::Impl::ExecImmediateOrDeferredAssert(const ir::SimDesign& design, St
       .kind = kstr,
       .outcome = outcome,
       .is_concurrent = false,
+      .has_fail_action = has_fail_action,
       .loc = cur_stmt->loc,
       .message =
           ok ? fmt::format("({}) passed", node.cond_text)
@@ -158,6 +163,7 @@ void Kernel::Impl::FlushObservedDeferredAsserts(const ir::SimDesign& design, Sta
     }
     AssertionStats& stats = EnsureAssertionStats(resolved_label, kstr, false);
     ++stats.attempts;
+    const bool has_fail_action = (as->fail_stmt != nullptr);
     AssertionOutcome outcome = AssertionOutcome::kPass;
     if (as->kind == ir::AssertKind::kCover) {
       outcome = e.passed ? AssertionOutcome::kCover : AssertionOutcome::kVacuous;
@@ -172,6 +178,9 @@ void Kernel::Impl::FlushObservedDeferredAsserts(const ir::SimDesign& design, Sta
     } else {
       outcome = AssertionOutcome::kFail;
       ++assertions_failed;
+      if (!has_fail_action) {
+        ++assertions_failed_unhandled;
+      }
       ++stats.fail_count;
     }
     RecordAssertionEvent(AssertionEvent{
@@ -181,6 +190,7 @@ void Kernel::Impl::FlushObservedDeferredAsserts(const ir::SimDesign& design, Sta
         .kind = kstr,
         .outcome = outcome,
         .is_concurrent = false,
+        .has_fail_action = has_fail_action,
         .loc = e.stmt->loc,
         .message = e.passed ? fmt::format("({}) passed (deferred #0)", as->cond_text)
                             : fmt::format("({}) failed (deferred #0, evaluated {})", as->cond_text,
@@ -227,6 +237,7 @@ void Kernel::Impl::FlushFinalDeferredAsserts(const ir::SimDesign& design, StateB
     }
     AssertionStats& stats = EnsureAssertionStats(resolved_label, kstr, false);
     ++stats.attempts;
+    const bool has_fail_action = (as->fail_stmt != nullptr);
     AssertionOutcome outcome = AssertionOutcome::kPass;
     if (as->kind == ir::AssertKind::kCover) {
       outcome = e.passed ? AssertionOutcome::kCover : AssertionOutcome::kVacuous;
@@ -241,6 +252,9 @@ void Kernel::Impl::FlushFinalDeferredAsserts(const ir::SimDesign& design, StateB
     } else {
       outcome = AssertionOutcome::kFail;
       ++assertions_failed;
+      if (!has_fail_action) {
+        ++assertions_failed_unhandled;
+      }
       ++stats.fail_count;
     }
     RecordAssertionEvent(AssertionEvent{
@@ -250,6 +264,7 @@ void Kernel::Impl::FlushFinalDeferredAsserts(const ir::SimDesign& design, StateB
         .kind = kstr,
         .outcome = outcome,
         .is_concurrent = false,
+        .has_fail_action = has_fail_action,
         .loc = e.stmt->loc,
         .message = e.passed ? fmt::format("({}) passed (deferred final)", as->cond_text)
                             : fmt::format("({}) failed (deferred final, evaluated {})",

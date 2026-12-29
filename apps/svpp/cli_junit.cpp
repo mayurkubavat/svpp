@@ -123,7 +123,7 @@ void EmitRunVerdictStderr(const svpp::sim::RunResult& res, const RunOutcome& out
   if (quiet_mode) {
     return;
   }
-  if (res.assertions_failed > 0u || (res.hit_time_limit && !has_save_ckpt)) {
+  if (res.assertions_failed_unhandled > 0u || (res.hit_time_limit && !has_save_ckpt)) {
     CliPrintStderr(fmt::format("sv++: {}: {}\n", VerdictName(outcome.verdict), outcome.detail));
   }
 }
@@ -135,10 +135,10 @@ RunOutcome ClassifyRun(const svpp::ir::SimDesign& design, const svpp::sim::RunRe
       .uvm_report_errors = uvm_report_errors_override.value_or(HasUvmReportErrors(res.stdout_text)),
   };
   // An observed failure remains actionable even if the run later times out.
-  if (res.assertions_failed > 0u) {
-    out.detail = fmt::format("{} assertion(s) failed", res.assertions_failed);
+  if (res.assertions_failed_unhandled > 0u) {
+    out.detail = fmt::format("{} assertion(s) failed", res.assertions_failed_unhandled);
     for (const auto& event : res.assertion_events) {
-      if (event.outcome == svpp::sim::AssertionOutcome::kFail &&
+      if (event.outcome == svpp::sim::AssertionOutcome::kFail && !event.has_fail_action &&
           (!out.first_failure || event.time < out.first_failure->time)) {
         out.first_failure = event;
       }

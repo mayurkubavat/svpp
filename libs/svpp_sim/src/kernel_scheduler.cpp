@@ -66,6 +66,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         .stdout_text = stdout_buf,
         .assertions_passed = assertions_passed,
         .assertions_failed = assertions_failed,
+        .assertions_failed_unhandled = assertions_failed_unhandled,
         .assertions_vacuous = assertions_vacuous,
         .assertions_covered = assertions_covered,
         .assertions_disabled = assertions_disabled,

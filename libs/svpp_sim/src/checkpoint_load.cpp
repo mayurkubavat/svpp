@@ -107,13 +107,24 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   uint64_t next_ls = 1;
   uint64_t ap = 0;
   uint64_t af = 0;
+  uint64_t afu = 0;
   uint64_t av = 0;
   uint64_t ac = 0;
   if (f.meta.version >= 3u) {
     uint8_t term_u8 = 0;
     if (!r.Bool(init_flag) || !r.Bool(final_blocks_flag) || !r.U8(term_u8) ||
         !r.Bool(settled_flag) || !r.Bool(preponed_cap_flag) || !r.U32(next_fg) || !r.U64(next_ls) ||
-        !r.U64(ap) || !r.U64(af) || !r.U64(av) || !r.U64(ac)) {
+        !r.U64(ap) || !r.U64(af)) {
+      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated v3 checkpoint flags"));
+    }
+    if (f.meta.version >= 6u) {
+      if (!r.U64(afu)) {
+        return std::unexpected(Error::Make(ErrorCode::kIo, "truncated v6 checkpoint flags"));
+      }
+    } else {
+      afu = af;
+    }
+    if (!r.U64(av) || !r.U64(ac)) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "truncated v3 checkpoint flags"));
     }
     if (term_u8 > static_cast<uint8_t>(Impl::SimTermState::kEventExhausted)) {
@@ -129,6 +140,7 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
         !r.U64(ap) || !r.U64(af) || !r.U64(av) || !r.U64(ac)) {
       return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint flags"));
     }
+    afu = af;
     if (stop_flag) {
       saved_term_state = Impl::SimTermState::kFinishedBySysTask;
     } else if (done_flag) {
@@ -695,6 +707,7 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   impl_->next_local_str_id = next_ls;
   impl_->assertions_passed = ap;
   impl_->assertions_failed = af;
+  impl_->assertions_failed_unhandled = afu;
   impl_->assertions_vacuous = av;
   impl_->assertions_covered = ac;
   if (staged.preponed_captured) {

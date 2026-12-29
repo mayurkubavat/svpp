@@ -9,10 +9,13 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
 #include "svpp/frontend/lower.hpp"
+#include "svpp/sim/checkpoint.hpp"
 #include "svpp/sim/kernel.hpp"
 #include "svpp/wavedb/wavedb.hpp"
 
@@ -442,6 +445,360 @@ TEST(SvppSvaTest, PastInsideFixedArrayReadsHistoricalSnapshot) {
   EXPECT_EQ(hs.sva_initial_snapshot_arrays, 1u);
   EXPECT_EQ(hs.sva_history_max_arrays, 1u);
   EXPECT_FALSE(hs.sva_history_any_full_fallback);
+}
+
+TEST(SvppSvaTest, ExplicitElseFailActionTracksUnhandledCounter) {
+  // 1. Handled immediate, deferred (#0 & final), concurrent, and multi-clock failures:
+  //    assertions_failed increments, has_fail_action is true, assertions_failed_unhandled == 0.
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        logic clk1 = 1'b0;
+        logic clk2 = 1'b0;
+        logic a = 1'b0;
+        logic b = 1'b0;
+        int flag = 0;
+
+        p_conc: assert property (@(posedge clk1) a |-> b) else flag = flag + 1;
+        p_mc: assert property (@(posedge clk1) a |=> @(posedge clk2) b) else flag = flag + 10;
+
+        initial begin
+          assert (0) else flag = flag + 100;
+          assert #0 (0) else flag = flag + 1000;
+          assert final (0) else flag = flag + 10000;
+          a = 1'b1;
+          b = 1'b0;
+          #5 clk1 = 1'b1;
+          #5 clk1 = 1'b0;
+          a = 1'b0;
+          #5 clk2 = 1'b1;
+          #5 clk2 = 1'b0;
+          $display("FLAG=%0d", flag);
+          $finish;
+        end
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("handled_asserts.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    svpp::sim::Kernel kernel(*design);
+    const auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 5u);
+    EXPECT_EQ(res->assertions_failed_unhandled, 0u);
+    EXPECT_EQ(res->error_count, 0u);
+    EXPECT_NE(res->stdout_text.find("FLAG=11111"), std::string::npos) << res->stdout_text;
+    size_t fail_events = 0;
+    for (const auto& ev : res->assertion_events) {
+      if (ev.outcome == svpp::sim::AssertionOutcome::kFail) {
+        ++fail_events;
+        EXPECT_TRUE(ev.has_fail_action) << ev.label;
+      }
+    }
+    EXPECT_EQ(fail_events, 5u);
+  }
+
+  // 2. Unhandled immediate, deferred, and concurrent failures increment unhandled count.
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        logic clk = 1'b0;
+        p_unhandled: assert property (@(posedge clk) 0);
+        initial begin
+          assert (0);
+          assert #0 (0);
+          #5 clk = 1'b1;
+          #5 $finish;
+        end
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("unhandled_asserts.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    svpp::sim::Kernel kernel(*design);
+    const auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 3u);
+    EXPECT_EQ(res->assertions_failed_unhandled, 3u);
+    for (const auto& ev : res->assertion_events) {
+      if (ev.outcome == svpp::sim::AssertionOutcome::kFail) {
+        EXPECT_FALSE(ev.has_fail_action) << ev.label;
+      }
+    }
+  }
+
+  // 3. Handled assertion calling $error still records error_count > 0.
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        initial begin
+          assert (0) else $error("boom");
+          $finish;
+        end
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("handled_error.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    svpp::sim::Kernel kernel(*design);
+    const auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 1u);
+    EXPECT_EQ(res->assertions_failed_unhandled, 0u);
+    EXPECT_EQ(res->error_count, 1u);
+  }
+}
+
+TEST(SvppSvaTest, ExpectStrongEndOfSimAndEmptyElseFailActions) {
+  // 1. Clocked `expect` with explicit `else` action (`DispatchSvaOutcome` handled).
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        logic clk = 1'b0;
+        logic ack = 1'b0;
+        int flag = 0;
+        initial begin
+          #5 clk = 1'b1;
+          #5 clk = 1'b0;
+          #5 $finish;
+        end
+        initial begin
+          exp_handled: expect (@(posedge clk) ack) else flag = 1;
+          $display("EXP_H_FLAG=%0d", flag);
+        end
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("expect_handled.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    svpp::sim::Kernel kernel(*design);
+    const auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 1u);
+    EXPECT_EQ(res->assertions_failed_unhandled, 0u);
+    EXPECT_NE(res->stdout_text.find("EXP_H_FLAG=1"), std::string::npos) << res->stdout_text;
+    ASSERT_EQ(res->assertion_events.size(), 1u);
+    EXPECT_EQ(res->assertion_events[0].outcome, svpp::sim::AssertionOutcome::kFail);
+    EXPECT_TRUE(res->assertion_events[0].has_fail_action);
+  }
+
+  // 2. Clocked `expect` without `else` action (`DispatchSvaOutcome` unhandled).
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        logic clk = 1'b0;
+        logic ack = 1'b0;
+        initial begin
+          #5 clk = 1'b1;
+          #5 clk = 1'b0;
+          #5 $finish;
+        end
+        initial begin
+          exp_unhandled: expect (@(posedge clk) ack);
+        end
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("expect_unhandled.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    svpp::sim::Kernel kernel(*design);
+    const auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 1u);
+    EXPECT_EQ(res->assertions_failed_unhandled, 1u);
+    ASSERT_EQ(res->assertion_events.size(), 1u);
+    EXPECT_EQ(res->assertion_events[0].outcome, svpp::sim::AssertionOutcome::kFail);
+    EXPECT_FALSE(res->assertion_events[0].has_fail_action);
+  }
+
+  // 3. Unresolved strong concurrent assertion & unresolved strong `expect` at end-of-sim
+  //    (`FinalizePendingSvaAtEndOfSim`) — handled vs unhandled.
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        logic clk = 1'b0;
+        logic req = 1'b1;
+        logic ack = 1'b0;
+        int flag = 0;
+        p_strong_h: assert property (@(posedge clk) req |-> s_eventually ack) else flag = flag + 1;
+        initial begin
+          exp_strong_h: expect (@(posedge clk) s_eventually ack) else flag = flag + 10;
+        end
+        initial begin
+          #5 clk = 1'b1;
+          #5 clk = 1'b0;
+          #5 $finish;
+        end
+        final $display("FINAL_FLAG=%0d", flag);
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("strong_eos_handled.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    svpp::sim::Kernel kernel(*design);
+    const auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 2u);
+    EXPECT_EQ(res->assertions_failed_unhandled, 0u);
+    EXPECT_NE(res->stdout_text.find("FINAL_FLAG=11"), std::string::npos) << res->stdout_text;
+    size_t fails = 0;
+    for (const auto& ev : res->assertion_events) {
+      if (ev.outcome == svpp::sim::AssertionOutcome::kFail) {
+        ++fails;
+        EXPECT_TRUE(ev.has_fail_action) << ev.label;
+      }
+    }
+    EXPECT_EQ(fails, 2u);
+  }
+
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        logic clk = 1'b0;
+        logic req = 1'b1;
+        logic ack = 1'b0;
+        p_strong_u: assert property (@(posedge clk) req |-> s_eventually ack);
+        initial begin
+          exp_strong_u: expect (@(posedge clk) s_eventually ack);
+        end
+        initial begin
+          #5 clk = 1'b1;
+          #5 clk = 1'b0;
+          #5 $finish;
+        end
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("strong_eos_unhandled.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    svpp::sim::Kernel kernel(*design);
+    const auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 2u);
+    EXPECT_EQ(res->assertions_failed_unhandled, 2u);
+    size_t fails = 0;
+    for (const auto& ev : res->assertion_events) {
+      if (ev.outcome == svpp::sim::AssertionOutcome::kFail) {
+        ++fails;
+        EXPECT_FALSE(ev.has_fail_action) << ev.label;
+      }
+    }
+    EXPECT_EQ(fails, 2u);
+  }
+
+  // 4. Empty `else ;` fail action explicitly handles failure (IEEE 1800-2023 §16.3).
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        initial begin
+          assert (0) else ;
+          $finish;
+        end
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("empty_else_assert.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    svpp::sim::Kernel kernel(*design);
+    const auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 1u);
+    EXPECT_EQ(res->assertions_failed_unhandled, 0u);
+    ASSERT_EQ(res->assertion_events.size(), 1u);
+    EXPECT_TRUE(res->assertion_events[0].has_fail_action);
+  }
+}
+
+TEST(SvppSvaTest, CheckpointPreservesUnhandledAssertionCount) {
+  const auto tag = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+  const auto dir = std::filesystem::temp_directory_path() / ("svpp_sva_ckpt_" + tag);
+  std::filesystem::create_directories(dir);
+
+  // (a) Unhandled failure before save -> restored kernel keeps assertions_failed_unhandled == 1.
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        initial begin
+          assert (0);
+          #10;
+          $finish;
+        end
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("ckpt_unhandled.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    const auto ckpt = dir / "unhandled.ckpt";
+    {
+      svpp::sim::Kernel k1(*design);
+      ASSERT_TRUE(k1.RunUntil(5).has_value());
+      ASSERT_TRUE(k1.SaveCheckpoint(ckpt).has_value());
+    }
+    const auto meta = svpp::sim::InspectCheckpoint(ckpt);
+    ASSERT_TRUE(meta.has_value()) << meta.error().Format();
+    EXPECT_EQ(meta->version, 6u);
+
+    svpp::sim::Kernel k2(*design);
+    ASSERT_TRUE(k2.LoadCheckpoint(ckpt).has_value());
+    const auto res = k2.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 1u);
+    EXPECT_EQ(res->assertions_failed_unhandled, 1u);
+  }
+
+  // (b) Handled `else` failure before save -> restored kernel keeps failed == 1, unhandled == 0.
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        int flag = 0;
+        initial begin
+          assert (0) else flag = 1;
+          #10;
+          $finish;
+        end
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("ckpt_handled.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    const auto ckpt = dir / "handled.ckpt";
+    {
+      svpp::sim::Kernel k1(*design);
+      ASSERT_TRUE(k1.RunUntil(5).has_value());
+      ASSERT_TRUE(k1.SaveCheckpoint(ckpt).has_value());
+    }
+    svpp::sim::Kernel k2(*design);
+    ASSERT_TRUE(k2.LoadCheckpoint(ckpt).has_value());
+    const auto res = k2.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 1u);
+    EXPECT_EQ(res->assertions_failed_unhandled, 0u);
+  }
+
+  // (c) Clean checkpoint restored onto a dirty kernel resets assertions_failed_unhandled to 0.
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        initial begin
+          #2;
+          assert (0);
+          #8;
+          $finish;
+        end
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("ckpt_clean_restore.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    const auto ckpt_clean = dir / "clean.ckpt";
+
+    svpp::sim::Kernel k(*design);
+    ASSERT_TRUE(k.RunUntil(1).has_value());
+    ASSERT_TRUE(k.SaveCheckpoint(ckpt_clean).has_value());
+    ASSERT_TRUE(k.RunUntil(5).has_value());
+
+    svpp::sim::RunResult dirty_summary;
+    k.SyncRunResultSummary(dirty_summary);
+    EXPECT_EQ(dirty_summary.assertions_failed, 1u);
+    EXPECT_EQ(dirty_summary.assertions_failed_unhandled, 1u);
+
+    ASSERT_TRUE(k.LoadCheckpoint(ckpt_clean).has_value());
+    svpp::sim::RunResult restored_summary;
+    k.SyncRunResultSummary(restored_summary);
+    EXPECT_EQ(restored_summary.assertions_failed, 0u);
+    EXPECT_EQ(restored_summary.assertions_failed_unhandled, 0u);
+  }
+
+  std::filesystem::remove_all(dir);
 }
 
 TEST(SvppSvaTest, RoseOfGatedPastAcrossLongDisabledGap) {
