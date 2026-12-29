@@ -52,11 +52,12 @@ const lang::VarDecl* FindClassVifField(const std::vector<const lang::ClassDecl*>
                                        const std::vector<ir::SimClassDef>& classes, ClassId start,
                                        std::string_view fname, bool walk_bases) noexcept {
   ClassId walk = start;
-  for (uint32_t g = 0, lim = walk_bases ? 32u : 1u; g < lim && walk.IsValid(); ++g) {
+  for (uint32_t g = 0u, lim = walk_bases ? 32u : 1u;
+       g < lim && walk.IsValid() && walk.Index() < classes.size(); ++g) {
     if (walk.Index() < class_asts.size() && class_asts[walk.Index()] != nullptr) {
       for (const lang::VarDecl& f : class_asts[walk.Index()]->fields) {
-        if (f.name == fname && f.type.kind == lang::BaseTypeKind::kVirtualInterface) {
-          return &f;
+        if (f.name == fname) {
+          return (f.type.kind == lang::BaseTypeKind::kVirtualInterface) ? &f : nullptr;
         }
       }
     }
@@ -278,31 +279,156 @@ Status Lowerer::ValidateModportExprAccess(const lang::Expr& base_expr, std::stri
 Status Lowerer::ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Expr& rhs_expr,
                                       std::optional<size_t> sidx, const LocalFrameBuilder* fb,
                                       SourceLoc loc) const {
-  std::string lhs_vif_type;
-  if (const auto* lid = std::get_if<lang::IdentExpr>(&lhs_expr.node); lid != nullptr) {
-    if (fb != nullptr) {
-      if (const auto tit = fb->type_by_name.find(lid->name);
-          tit != fb->type_by_name.end() &&
-          tit->second.kind == lang::BaseTypeKind::kVirtualInterface) {
-        lhs_vif_type = tit->second.type_name;
-      }
-    }
-    if (lhs_vif_type.empty() && sidx.has_value()) {
-      if (const auto* st = LookupScopeSignalType(*sidx, lid->name);
-          st != nullptr && st->kind == lang::BaseTypeKind::kVirtualInterface) {
-        lhs_vif_type = st->type_name;
-      }
-    }
-  } else if (const auto* lmem = std::get_if<lang::MemberExpr>(&lhs_expr.node); lmem != nullptr) {
-    if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*lmem->base, sidx, fb); cdef != nullptr) {
-      if (const auto* f = FindClassVifField(class_ast_by_id_, design_.classes, cdef->id,
-                                            lmem->member, /*walk_bases=*/false);
-          f != nullptr && !f->type.class_param_args.empty()) {
-        lhs_vif_type = FormatVirtualInterfaceTypeQuick(f->type, sidx);
-      }
-    }
+  // Unspecialized parameterized class templates are lowered with default parameter values
+  // even when only concrete specializations are used; validate concrete specializations only.
+  if (current_class_.IsValid() && IsUnspecializedTemplate(current_class_)) {
+    return OkStatus();
   }
 
+  auto format_class_vif_field = [&](ClassId cid, std::string_view fname) -> std::string {
+    ClassId walk = cid;
+    for (uint32_t g = 0u; g < 32u && walk.IsValid() && walk.Index() < design_.classes.size();
+         ++g) {
+      const lang::VarDecl* ast_field = nullptr;
+      if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
+        for (const lang::VarDecl& f : class_ast_by_id_[walk.Index()]->fields) {
+          if (f.name == fname) {
+            ast_field = &f;
+            break;
+          }
+        }
+      }
+      if (ast_field != nullptr) {
+        if (ast_field->type.kind == lang::BaseTypeKind::kVirtualInterface) {
+          if (ast_field->type.class_param_args.empty()) {
+            return {ast_field->type.type_name.data(), ast_field->type.type_name.size()};
+          }
+          const ScopedClassCtx cls_guard(current_class_, walk);
+          const ScopedPkgCtx pkg_guard(
+              current_pkg_ctx_,
+              (walk.Index() < class_pkg_by_id_.size()) ? class_pkg_by_id_[walk.Index()]
+                                                       : std::string{});
+          const ScopedActiveLocalFrame fb_guard(nullptr);
+          const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, nullptr, std::nullopt);
+          const ScopedValue imp_guard(
+              active_local_imports_,
+              static_cast<const std::vector<lang::ImportDecl>*>(nullptr));
+          const ScopedValue td_guard(block_typedefs_,
+                                     std::unordered_map<std::string, lang::ResolvedType>{});
+          std::optional<size_t> owner_sidx = sidx;
+          if (walk.Index() < class_owner_inst_by_id_.size()) {
+            if (const lang::ElaboratedInstance* owner_inst =
+                    class_owner_inst_by_id_[walk.Index()];
+                owner_inst != nullptr) {
+              if (const auto sit = scope_by_elab_.find(owner_inst); sit != scope_by_elab_.end()) {
+                owner_sidx = sit->second;
+              }
+            } else {
+              owner_sidx = std::nullopt;
+            }
+          }
+          return FormatVirtualInterfaceTypeQuick(ast_field->type, owner_sidx);
+        }
+        if (walk.Index() < class_field_types_.size()) {
+          if (const auto fit = class_field_types_[walk.Index()].find(std::string(fname));
+              fit != class_field_types_[walk.Index()].end() &&
+              fit->second.kind == lang::BaseTypeKind::kVirtualInterface) {
+            return fit->second.type_name;
+          }
+        }
+        // Shadowed in `walk` by a non-virtual-interface field: stop walking base classes.
+        return {};
+      }
+      walk = design_.classes[walk.Index()].base_class;
+    }
+    return {};
+  };
+
+  auto lookup_pkg_vif = [&](const std::string& pname, const std::string& vname) -> std::string {
+    if (const auto pit = pkg_signals_.find(pname); pit != pkg_signals_.end()) {
+      if (const auto sit = pit->second.find(vname); sit != pit->second.end()) {
+        if (const auto* rt = FindSignalType(sit->second);
+            rt != nullptr && rt->kind == lang::BaseTypeKind::kVirtualInterface) {
+          return rt->type_name;
+        }
+      }
+    }
+    return {};
+  };
+
+  auto resolve_vif_type = [&](const lang::Expr& expr) -> std::string {
+    const lang::Expr* base = &expr;
+    bool had_index = false;
+    while (const auto* ix = std::get_if<lang::IndexExpr>(&base->node)) {
+      if (ix->base == nullptr) {
+        break;
+      }
+      had_index = true;
+      base = ix->base.get();
+    }
+    if (const auto* id = std::get_if<lang::IdentExpr>(&base->node); id != nullptr) {
+      if (!id->package_scope.empty() || !id->scope_chain.empty()) {
+        if (const auto cid = ResolveScopedClassTarget(*id, sidx); cid.has_value()) {
+          return format_class_vif_field(*cid, id->name);
+        }
+        if (!id->package_scope.empty()) {
+          return lookup_pkg_vif(id->package_scope, id->name);
+        }
+        return {};
+      }
+      if (fb != nullptr) {
+        if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
+          return (tit->second.kind == lang::BaseTypeKind::kVirtualInterface) ? tit->second.type_name
+                                                                             : std::string{};
+        }
+        if (const auto stit = fb->static_types.find(id->name); stit != fb->static_types.end()) {
+          return (stit->second.kind == lang::BaseTypeKind::kVirtualInterface)
+                     ? stit->second.type_name
+                     : std::string{};
+        }
+        if (fb->slot_by_name.contains(id->name) || fb->static_signals.contains(id->name)) {
+          return {};
+        }
+      }
+      if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+        if (std::string ctype = format_class_vif_field(current_class_, id->name); !ctype.empty()) {
+          return ctype;
+        }
+        const ir::SimClassDef& cur_def = design_.classes[current_class_.Index()];
+        if (cur_def.field_index.contains(id->name) || cur_def.static_fields.contains(id->name)) {
+          return {};
+        }
+      }
+      if (sidx.has_value()) {
+        if (const auto* st = LookupScopeSignalType(*sidx, id->name);
+            st != nullptr && st->kind == lang::BaseTypeKind::kVirtualInterface) {
+          return st->type_name;
+        }
+        if (had_index) {
+          if (const auto* aet = LookupScopeArrayElemType(*sidx, id->name);
+              aet != nullptr && aet->kind == lang::BaseTypeKind::kVirtualInterface) {
+            return aet->type_name;
+          }
+        }
+      }
+      if (!current_pkg_ctx_.empty()) {
+        if (std::string pt = lookup_pkg_vif(current_pkg_ctx_, id->name); !pt.empty()) {
+          return pt;
+        }
+      }
+      return lookup_pkg_vif("$unit", id->name);
+    }
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&base->node);
+        mem != nullptr && mem->base != nullptr) {
+      if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
+          cdef != nullptr) {
+        return format_class_vif_field(cdef->id, mem->member);
+      }
+    }
+    return {};
+  };
+
+  const std::string lhs_vif_type = resolve_vif_type(lhs_expr);
   if (lhs_vif_type.empty() || lhs_vif_type.find("#(") == std::string::npos) {
     return OkStatus();
   }
@@ -310,6 +436,7 @@ Status Lowerer::ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Ex
     return OkStatus();
   }
 
+  const std::string lhs_base = StripIfaceParams(lhs_vif_type);
   const lang::ElaboratedInstance* rhs_inst = nullptr;
   if (const auto res = ResolveHierarchicalIfaceExpr(rhs_expr, sidx, fb, true, true);
       res.has_value()) {
@@ -317,43 +444,61 @@ Status Lowerer::ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Ex
       rhs_inst = scopes_[*sample].elab;
     }
   }
-  if (rhs_inst == nullptr) {
+  if (rhs_inst != nullptr) {
+    if (rhs_inst->module_name != lhs_base) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration,
+          fmt::format("incompatible virtual interface assignment: expected '{}', got interface '{}'",
+                      lhs_vif_type, rhs_inst->module_name),
+          loc));
+    }
+    std::string rhs_canon = rhs_inst->module_name;
+    if (rhs_inst->decl != nullptr && !rhs_inst->decl->params.empty()) {
+      rhs_canon += "#(";
+      bool first = true;
+      for (const lang::ParamDecl& p : rhs_inst->decl->params) {
+        if (p.is_type_param || p.is_localparam) {
+          continue;
+        }
+        if (!first) {
+          rhs_canon += ',';
+        }
+        first = false;
+        const auto* pv = rhs_inst->FindParam(p.name);
+        const std::string vstr = (pv != nullptr) ? FormatConstValueKey(*pv) : std::string("0");
+        rhs_canon += fmt::format(".{}={}", p.name, vstr);
+      }
+      rhs_canon += ')';
+    }
+    if (rhs_canon != lhs_vif_type) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration,
+          fmt::format("incompatible parameterized virtual interface assignment: expected '{}', got "
+                      "'{}'",
+                      lhs_vif_type, rhs_canon),
+          loc));
+    }
     return OkStatus();
   }
 
-  const std::string lhs_base = StripIfaceParams(lhs_vif_type);
-  if (rhs_inst->module_name != lhs_base) {
+  const std::string rhs_vif_type = resolve_vif_type(rhs_expr);
+  if (rhs_vif_type.empty() || rhs_vif_type.find("#(") == std::string::npos) {
+    return OkStatus();
+  }
+  if (StripIfaceParams(rhs_vif_type) != lhs_base) {
     return std::unexpected(Error::Make(
         ErrorCode::kElaboration,
-        fmt::format("incompatible virtual interface assignment: expected '{}', got interface '{}'",
-                    lhs_vif_type, rhs_inst->module_name),
+        fmt::format("incompatible virtual interface assignment: expected '{}', got '{}'",
+                    lhs_vif_type, rhs_vif_type),
         loc));
   }
-  std::string rhs_canon = rhs_inst->module_name;
-  if (rhs_inst->decl != nullptr && !rhs_inst->decl->params.empty()) {
-    rhs_canon += "#(";
-    bool first = true;
-    for (const lang::ParamDecl& p : rhs_inst->decl->params) {
-      if (p.is_type_param || p.is_localparam) {
-        continue;
-      }
-      if (!first) {
-        rhs_canon += ',';
-      }
-      first = false;
-      const auto* pv = rhs_inst->FindParam(p.name);
-      const std::string vstr = (pv != nullptr) ? FormatConstValueKey(*pv) : std::string("0");
-      rhs_canon += fmt::format(".{}={}", p.name, vstr);
-    }
-    rhs_canon += ')';
-  }
-  if (rhs_canon != lhs_vif_type) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kElaboration,
-                    fmt::format("incompatible parameterized virtual interface assignment: expected "
-                                "'{}', got '{}'",
-                                lhs_vif_type, rhs_canon),
-                    loc));
+  if (rhs_vif_type != lhs_vif_type) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kElaboration,
+        fmt::format("incompatible parameterized virtual interface assignment: expected '{}', got "
+                    "'{}'",
+                    lhs_vif_type, rhs_vif_type),
+        loc));
   }
   return OkStatus();
 }
@@ -363,6 +508,7 @@ std::string Lowerer::FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
   if (dt.class_param_args.empty()) {
     return {dt.type_name.data(), dt.type_name.size()};
   }
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
   const lang::ModuleDecl* iface_decl = nullptr;
   if (const auto mit = elab_.module_decls.find(dt.type_name); mit != elab_.module_decls.end()) {
     iface_decl = mit->second;
@@ -381,7 +527,7 @@ std::string Lowerer::FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
       if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&arg.expr_val->node);
           sl != nullptr) {
         val = sl->value;
-      } else if (auto lv = EvalStaticLogic(*arg.expr_val, sidx.value_or(0)); lv.has_value()) {
+      } else if (auto lv = EvalStaticLogic(*arg.expr_val, eval_sidx); lv.has_value()) {
         val = *lv;
       }
     }
@@ -402,7 +548,7 @@ std::string Lowerer::FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
       if (const auto oit = overrides.find(p.name); oit != overrides.end()) {
         val = oit->second;
       } else if (p.default_value != nullptr) {
-        if (auto lv = EvalStaticLogic(*p.default_value, sidx.value_or(0)); lv.has_value()) {
+        if (auto lv = EvalStaticLogic(*p.default_value, eval_sidx); lv.has_value()) {
           val = *lv;
         }
       }

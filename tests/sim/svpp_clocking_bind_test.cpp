@@ -1488,4 +1488,258 @@ TEST(SvppClockingBindTest, DynamicInterfaceArrayRealAndClassHandleLvalues) {
   EXPECT_EQ(res->stdout_text, "RICH r=1.5,2.5 b=10,11\n");
 }
 
+TEST(SvppClockingBindTest, ParameterizedClassVirtualInterfaceFieldAssignment) {
+  constexpr std::string_view kSv = R"sv(
+    interface param_if #(parameter int W = 8);
+      logic [W-1:0] data;
+    endinterface
+
+    class ext_drv #(int W = 8);
+      virtual param_if #(.W(W)) vif;
+      function void set_via_this(virtual param_if #(.W(W)) v);
+        this.vif = v;
+      endfunction
+      function void set_via_bare(virtual param_if #(.W(W)) v);
+        vif = v;
+      endfunction
+      function void drive(logic [W-1:0] v);
+        vif.data = v;
+      endfunction
+    endclass
+
+    module top;
+      param_if #(.W(16)) u_if16();
+      param_if #(.W(16)) u_if16_b();
+
+      class local_drv #(int W = 8);
+        virtual param_if #(.W(W)) vif;
+        function void bind_this();
+          this.vif = u_if16;
+        endfunction
+        function void bind_bare();
+          vif = u_if16_b;
+        endfunction
+      endclass
+
+      initial begin
+        automatic int W = 4;
+        automatic ext_drv #(.W(16)) d1 = new();
+        automatic ext_drv #(.W(16)) d2 = new();
+        automatic local_drv #(.W(16)) ld = new();
+        d1.vif = u_if16;
+        d1.drive(16'hBEEF);
+        d2.set_via_this(d1.vif);
+        d2.drive(16'hCAFE);
+        ld.bind_this();
+        $display("EXT1=%0h LD1=%0h", u_if16.data, ld.vif.data);
+        ld.bind_bare();
+        d2.set_via_bare(ld.vif);
+        d2.drive(16'h1234);
+        $display("EXT2=%0h WLOC=%0d", u_if16_b.data, W);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "EXT1=cafe LD1=cafe\nEXT2=1234 WLOC=4\n");
+
+  // Negative 1: external assignment of mismatched param_if#(.W(8)) to drv#(.W(16))::vif.
+  constexpr std::string_view kBadExt = R"sv(
+    interface param_if #(parameter int W = 8);
+      logic [W-1:0] data;
+    endinterface
+    class drv #(int W = 8);
+      virtual param_if #(.W(W)) vif;
+    endclass
+    module top;
+      param_if #(.W(8)) u_if8();
+      initial begin
+        automatic drv #(.W(16)) d = new();
+        d.vif = u_if8;
+      end
+    endmodule
+  )sv";
+  const auto bad_ext = CompileString("bad_param_cls_vif_ext.sv", std::string(kBadExt));
+  ASSERT_FALSE(bad_ext.has_value());
+  EXPECT_NE(bad_ext.error().message.find("incompatible parameterized virtual interface"),
+            std::string::npos);
+  EXPECT_NE(bad_ext.error().message.find("param_if#(.W=16)"), std::string::npos);
+  EXPECT_NE(bad_ext.error().message.find("param_if#(.W=8)"), std::string::npos);
+
+  // Negative 2: bare field assignment inside parameterized class method with mismatched width.
+  constexpr std::string_view kBadBare = R"sv(
+    interface param_if #(parameter int W = 8);
+      logic [W-1:0] data;
+    endinterface
+    module top;
+      param_if #(.W(8)) u_if8();
+      class drv #(int W = 8);
+        virtual param_if #(.W(W)) vif;
+        function void bind_bad();
+          vif = u_if8;
+        endfunction
+      endclass
+      initial begin
+        automatic drv #(.W(16)) d = new();
+        d.bind_bad();
+      end
+    endmodule
+  )sv";
+  const auto bad_bare = CompileString("bad_param_cls_vif_bare.sv", std::string(kBadBare));
+  ASSERT_FALSE(bad_bare.has_value());
+  EXPECT_NE(bad_bare.error().message.find("incompatible parameterized virtual interface"),
+            std::string::npos);
+  EXPECT_NE(bad_bare.error().message.find("param_if#(.W=16)"), std::string::npos);
+  EXPECT_NE(bad_bare.error().message.find("param_if#(.W=8)"), std::string::npos);
+
+  // Negative 3: mismatched vif-to-vif assignment across two parameterized class specializations.
+  constexpr std::string_view kBadV2V = R"sv(
+    interface param_if #(parameter int W = 8);
+      logic [W-1:0] data;
+    endinterface
+    class drv #(int W = 8);
+      virtual param_if #(.W(W)) vif;
+    endclass
+    module top;
+      initial begin
+        automatic drv #(.W(16)) d16 = new();
+        automatic drv #(.W(8)) d8 = new();
+        d16.vif = d8.vif;
+      end
+    endmodule
+  )sv";
+  const auto bad_v2v = CompileString("bad_param_cls_vif_v2v.sv", std::string(kBadV2V));
+  ASSERT_FALSE(bad_v2v.has_value());
+  EXPECT_NE(bad_v2v.error().message.find("incompatible parameterized virtual interface"),
+            std::string::npos);
+  EXPECT_NE(bad_v2v.error().message.find("param_if#(.W=16)"), std::string::npos);
+  EXPECT_NE(bad_v2v.error().message.find("param_if#(.W=8)"), std::string::npos);
+}
+
+TEST(SvppClockingBindTest, ParameterizedClassVifLocalImportIsolation) {
+  constexpr std::string_view kSv = R"sv(
+    package p_cfg;
+      parameter int W = 4;
+    endpackage
+
+    interface param_if #(parameter int W = 8);
+      logic [W-1:0] data;
+    endinterface
+
+    class drv #(int W = 8);
+      virtual param_if #(.W(W)) vif;
+    endclass
+
+    module top;
+      param_if #(.W(16)) u_if16();
+      initial begin
+        import p_cfg::*;
+        automatic drv #(.W(16)) d = new();
+        d.vif = u_if16;
+        d.vif.data = 16'hABCD;
+        $display("IMP_OK data=%0h pkg_w=%0d", u_if16.data, W);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "IMP_OK data=abcd pkg_w=4\n");
+
+  constexpr std::string_view kBadImp = R"sv(
+    package p_cfg;
+      parameter int W = 4;
+    endpackage
+
+    interface param_if #(parameter int W = 8);
+      logic [W-1:0] data;
+    endinterface
+
+    class drv #(int W = 8);
+      virtual param_if #(.W(W)) vif;
+    endclass
+
+    module top;
+      param_if #(.W(4)) u_if4();
+      initial begin
+        import p_cfg::*;
+        automatic drv #(.W(16)) d = new();
+        d.vif = u_if4;
+      end
+    endmodule
+  )sv";
+
+  const auto bad = CompileString("bad_param_cls_vif_local_imp.sv", std::string(kBadImp));
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_NE(bad.error().message.find("incompatible parameterized virtual interface"),
+            std::string::npos);
+  EXPECT_NE(bad.error().message.find("param_if#(.W=16)"), std::string::npos);
+  EXPECT_NE(bad.error().message.find("param_if#(.W=4)"), std::string::npos);
+}
+
+TEST(SvppClockingBindTest, ParameterizedClassVifDerivedShadowing) {
+  constexpr std::string_view kSv = R"sv(
+    interface param_if #(parameter int W = 8);
+      logic [W-1:0] data;
+    endinterface
+
+    class base_drv;
+      virtual param_if #(.W(16)) vif;
+    endclass
+
+    class derived_drv extends base_drv;
+      typedef virtual param_if #(.W(8)) vif_t;
+      vif_t vif;
+    endclass
+
+    module top;
+      param_if #(.W(8)) u_if8();
+      initial begin
+        automatic derived_drv d = new();
+        d.vif = u_if8;
+        d.vif.data = 8'h5A;
+        $display("SHAD_OK data=%0h", u_if8.data);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "SHAD_OK data=5a\n");
+
+  constexpr std::string_view kBadShadow = R"sv(
+    interface param_if #(parameter int W = 8);
+      logic [W-1:0] data;
+    endinterface
+
+    class base_drv;
+      virtual param_if #(.W(16)) vif;
+    endclass
+
+    class derived_drv extends base_drv;
+      typedef virtual param_if #(.W(8)) vif_t;
+      vif_t vif;
+    endclass
+
+    module top;
+      param_if #(.W(16)) u_if16();
+      initial begin
+        automatic derived_drv d = new();
+        d.vif = u_if16;
+      end
+    endmodule
+  )sv";
+
+  const auto bad = CompileString("bad_param_cls_vif_derived_shadow.sv", std::string(kBadShadow));
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_NE(bad.error().message.find("incompatible parameterized virtual interface"),
+            std::string::npos);
+  EXPECT_NE(bad.error().message.find("param_if#(.W=8)"), std::string::npos);
+  EXPECT_NE(bad.error().message.find("param_if#(.W=16)"), std::string::npos);
+}
+
 }  // namespace
