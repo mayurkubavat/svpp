@@ -59,6 +59,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
     HvlValue val;
   };
   std::vector<ElemEntry> items;
+  bool src_elem_is_handle = false;
+  uint32_t src_elem_max_bound = 0u;
+  ir::HvlKind src_elem_kind = ir::HvlKind::kNone;
+  std::vector<uint32_t> src_elem_handle_offsets;
+  std::vector<ir::HvlKind> src_elem_handle_kinds;
 
   ArrayId resolved_fixed = am.fixed_array;
   if (!resolved_fixed.IsValid() && am.collection_kind == ir::HvlKind::kFixedArrayRef &&
@@ -72,6 +77,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
 
   if (resolved_fixed.IsValid()) {
     const ir::SimArray& arr = design.arrays[resolved_fixed.Index()];
+    src_elem_is_handle = detail::IsGcTracedHvlKind(arr.hvl_elem_kind);
+    src_elem_kind = arr.hvl_elem_kind;
+    src_elem_handle_offsets = arr.embedded_handle_offsets;
     const int64_t left = arr.dims.empty() ? 0 : arr.dims[0].left;
     const int64_t step = (!arr.dims.empty() && arr.dims[0].left > arr.dims[0].right) ? -1 : 1;
     items.reserve(arr.total_elems);
@@ -87,6 +95,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
     const bool allow_prep = !IsAutoLocalExpr(am.collection_expr.get());
     if (am.collection_kind == ir::HvlKind::kDynArray) {
       if (const auto* da = LookupPreponedDynArray(state, h, allow_prep); da != nullptr) {
+        src_elem_is_handle = da->elem_is_handle;
+        src_elem_max_bound = da->elem_max_bound;
+        src_elem_kind = da->elem_kind;
+        src_elem_handle_offsets = da->elem_handle_offsets;
+        src_elem_handle_kinds = da->elem_handle_kinds;
         items.reserve(da->elems.size());
         for (size_t i = 0; i < da->elems.size(); ++i) {
           items.push_back(ElemEntry{.sv_index = static_cast<int64_t>(i), .val = da->elems[i]});
@@ -94,6 +107,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
       }
     } else if (am.collection_kind == ir::HvlKind::kAssocArray) {
       if (const auto* aa = LookupPreponedAssocArray(state, h, allow_prep); aa != nullptr) {
+        src_elem_is_handle = aa->elem_is_handle;
+        src_elem_max_bound = aa->elem_max_bound;
+        src_elem_kind = aa->elem_kind;
+        src_elem_handle_offsets = aa->elem_handle_offsets;
+        src_elem_handle_kinds = aa->elem_handle_kinds;
         if (aa->key_is_string) {
           items.reserve(aa->str_map.size());
           for (const auto& [k, v] : aa->str_map) {
@@ -108,6 +126,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
       }
     } else {
       if (const auto* q = LookupPreponedQueue(state, h, allow_prep); q != nullptr) {
+        src_elem_is_handle = q->elem_is_handle;
+        src_elem_max_bound = q->elem_max_bound;
+        src_elem_kind = q->elem_kind;
+        src_elem_handle_offsets = q->elem_handle_offsets;
+        src_elem_handle_kinds = q->elem_handle_kinds;
         items.reserve(q->elems.size());
         for (size_t i = 0; i < q->elems.size(); ++i) {
           items.push_back(ElemEntry{.sv_index = static_cast<int64_t>(i), .val = q->elems[i]});
@@ -215,9 +238,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
                               am.kind == ir::ArrayMethodKind::kFindLastIndex ||
                               am.kind == ir::ArrayMethodKind::kUniqueIndex);
   const uint32_t out_h =
-      returns_index ? (am.index_is_string ? hvl_heap.AllocQueue(64u, false, true)
-                                          : hvl_heap.AllocQueue(32u, true, false))
-                    : hvl_heap.AllocQueue(am.elem_width, am.elem_signed, am.elem_is_string);
+      returns_index
+          ? (am.index_is_string ? hvl_heap.AllocQueue(64u, false, true)
+                                : hvl_heap.AllocQueue(32u, true, false))
+          : hvl_heap.AllocQueue(am.elem_width, am.elem_signed, am.elem_is_string, 0u,
+                                src_elem_is_handle, std::move(src_elem_handle_offsets),
+                                src_elem_max_bound, src_elem_kind,
+                                std::move(src_elem_handle_kinds));
   if (hvl_heap.GetQueue(out_h) == nullptr) {
     return EvalVal{.is_string = false,
                    .logic = Logic4::Zero(64u, false),

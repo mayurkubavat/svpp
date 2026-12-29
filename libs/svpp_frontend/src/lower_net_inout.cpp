@@ -658,6 +658,11 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
           needs_init = false;
         }
       }
+      std::vector<uint32_t> emb_offs;
+      std::vector<ir::HvlKind> emb_kinds;
+      if (!rt.struct_fields.empty()) {
+        CollectEmbeddedStructHandles(rt.struct_fields, 0u, emb_offs, emb_kinds);
+      }
       const SignalId sid(static_cast<uint32_t>(design_.signals.size()));
       design_.signals.push_back(ir::SimSignal{
           .id = sid,
@@ -697,12 +702,18 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
           .is_inout = false,
           .init_val = std::move(init_val),
           .backing_net = NetId::Invalid(),
+          .embedded_handle_offsets = std::move(emb_offs),
+          .embedded_handle_kinds = std::move(emb_kinds),
           .loc = vd->loc,
           .is_real = is_real && hk == ir::HvlKind::kNone,
           .is_shortreal = rt.is_shortreal,
       });
       if (vd->unpacked_dims.size() == 1u) {
         BindStaticProcessArray(design_.signals.back(), vd->unpacked_dims[0], scopes_.size());
+      }
+      if (root_scope.IsValid() && root_scope.Index() < scopes_.size()) {
+        scopes_[root_scope.Index()].signal_types.emplace(
+            pname + "::" + vd->name, InternScopeType(rt, /*is_borrowed=*/false));
       }
       pmap.emplace(vd->name, sid);
       if (needs_init) {

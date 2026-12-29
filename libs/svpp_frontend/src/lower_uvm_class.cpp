@@ -690,6 +690,10 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
     }
   }
 
+  std::vector<uint32_t> emb_offs;
+  std::vector<ir::HvlKind> emb_kinds;
+  if (!frt.struct_fields.empty())
+    CollectEmbeddedStructHandles(frt.struct_fields, 0u, emb_offs, emb_kinds);
   const SignalId ssid(static_cast<uint32_t>(design_.signals.size()));
   design_.signals.push_back(ir::SimSignal{
       .id = ssid,
@@ -725,6 +729,8 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
       .fixed_array_descending = fixed_arr_desc,
       .init_val = std::move(init_val),
       .struct_fields = InternStructFields(frt.struct_fields),
+      .embedded_handle_offsets = std::move(emb_offs),
+      .embedded_handle_kinds = std::move(emb_kinds),
       .loc = f.loc,
       .is_real = is_real && hk == ir::HvlKind::kNone,
       .is_shortreal = frt.is_shortreal,

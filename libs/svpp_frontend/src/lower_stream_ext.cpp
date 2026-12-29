@@ -526,31 +526,29 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
     return nullptr;
   };
   auto copy_coll = [&](uint32_t ew, bool es, bool e4s, bool estr, bool eh, bool kstr, uint32_t kw,
-                       bool ks, ir::HvlKind ek) {
+                       bool ks, ir::HvlKind ek, const std::vector<uint32_t>& offs,
+                       const std::vector<ir::HvlKind>& kinds) {
     clit.elem_width = ew, clit.elem_signed = es, clit.elem_four_state = e4s,
     clit.elem_is_string = estr, clit.elem_is_handle = eh, clit.key_is_string = kstr,
-    clit.key_width = kw, clit.key_signed = ks, clit.elem_kind = ek;
+    clit.key_width = kw, clit.key_signed = ks, clit.elem_kind = ek,
+    clit.elem_handle_offsets = offs, clit.elem_handle_kinds = kinds;
   };
   if (resolved_struct_field) {
   } else if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target)) {
     const ir::SimSignal& s = design_.signals[sl->signal.Index()];
     copy_coll(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_four_state, s.hvl_elem_is_string,
-              s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone, s.hvl_key_is_string,
-              s.hvl_key_width, s.hvl_key_signed, s.hvl_elem_kind);
-    if (s.hvl_elem_kind == ir::HvlKind::kNone) {
+              s.class_id.IsValid() || IsGcTracedHvlKind(s.hvl_elem_kind), s.hvl_key_is_string,
+              s.hvl_key_width, s.hvl_key_signed, s.hvl_elem_kind, s.embedded_handle_offsets,
+              s.embedded_handle_kinds);
+    if (s.hvl_elem_kind == ir::HvlKind::kNone)
       raw_elem_type = lookup_sig_type(s);
-      if (raw_elem_type && !raw_elem_type->struct_fields.empty())
-        CollectEmbeddedStructHandles(raw_elem_type->struct_fields, 0u, clit.elem_handle_offsets,
-                                     clit.elem_handle_kinds);
-    }
   } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
              ll && fb && ll->slot < fb->slots->size()) {
     const ir::LocalSlotMeta& lm = (*fb->slots)[ll->slot];
     copy_coll(lm.hvl_elem_width, lm.hvl_elem_signed, lm.hvl_elem_four_state, lm.hvl_elem_is_string,
-              lm.class_id.IsValid() || lm.hvl_elem_kind != ir::HvlKind::kNone, lm.hvl_key_is_string,
-              lm.hvl_key_width, lm.hvl_key_signed, lm.hvl_elem_kind);
-    clit.elem_handle_offsets = lm.embedded_handle_offsets;
-    clit.elem_handle_kinds = lm.embedded_handle_kinds;
+              lm.class_id.IsValid() || IsGcTracedHvlKind(lm.hvl_elem_kind), lm.hvl_key_is_string,
+              lm.hvl_key_width, lm.hvl_key_signed, lm.hvl_elem_kind, lm.embedded_handle_offsets,
+              lm.embedded_handle_kinds);
     if (lm.hvl_elem_kind == ir::HvlKind::kNone)
       if (const auto it = fb->type_by_name.find(lm.name); it != fb->type_by_name.end())
         raw_elem_type = &it->second;
@@ -565,11 +563,9 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
     if (meta) {
       copy_coll(meta->elem_width, meta->elem_signed, meta->four_state, meta->hvl_elem_is_string,
                 meta->class_id.IsValid() || meta->hvl_elem_is_handle ||
-                    meta->hvl_elem_kind != ir::HvlKind::kNone,
+                    IsGcTracedHvlKind(meta->hvl_elem_kind),
                 meta->hvl_key_is_string, meta->hvl_key_width, meta->hvl_key_signed,
-                meta->hvl_elem_kind);
-      clit.elem_handle_offsets = meta->embedded_handle_offsets;
-      clit.elem_handle_kinds = meta->embedded_handle_kinds;
+                meta->hvl_elem_kind, meta->embedded_handle_offsets, meta->embedded_handle_kinds);
       if (meta->hvl_elem_kind == ir::HvlKind::kNone && owner.Index() < class_field_types_.size())
         if (const auto it = class_field_types_[owner.Index()].find(field->field_name);
             it != class_field_types_[owner.Index()].end())
@@ -596,7 +592,8 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
     if (hidx->handle_sig.IsValid()) {
       const ir::SimSignal& s = design_.signals[hidx->handle_sig.Index()];
       copy_coll(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_four_state, s.hvl_elem_is_string,
-                s.class_id.IsValid(), false, 0u, true, ir::HvlKind::kNone);
+                s.class_id.IsValid(), false, 0u, true, ir::HvlKind::kNone,
+                s.embedded_handle_offsets, s.embedded_handle_kinds);
       raw_elem_type = lookup_sig_type(s);
       infer_inner_assoc_key_is_string(raw_elem_type);
       if (!clit.key_is_string && clit.kind == ir::HvlKind::kAssocArray && sidx.has_value() &&
@@ -616,7 +613,8 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
                *hidx->local_slot < fb->slots->size()) {
       const ir::LocalSlotMeta& lm = (*fb->slots)[*hidx->local_slot];
       copy_coll(lm.hvl_elem_width, lm.hvl_elem_signed, lm.hvl_elem_four_state,
-                lm.hvl_elem_is_string, lm.class_id.IsValid(), false, 0u, true, ir::HvlKind::kNone);
+                lm.hvl_elem_is_string, lm.class_id.IsValid(), false, 0u, true, ir::HvlKind::kNone,
+                lm.embedded_handle_offsets, lm.embedded_handle_kinds);
       if (const auto it = fb->type_by_name.find(lm.name); it != fb->type_by_name.end())
         raw_elem_type = &it->second;
       infer_inner_assoc_key_is_string(raw_elem_type);
@@ -637,7 +635,8 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
           if (const auto it = cls.field_index.find(of->field_name); it != cls.field_index.end()) {
             const ir::ClassFieldMeta& meta = cls.fields[it->second];
             copy_coll(meta.elem_width, meta.elem_signed, meta.four_state, meta.hvl_elem_is_string,
-                      meta.class_id.IsValid(), false, 0u, true, ir::HvlKind::kNone);
+                      meta.class_id.IsValid() || meta.hvl_elem_is_handle, false, 0u, true,
+                      ir::HvlKind::kNone, meta.embedded_handle_offsets, meta.embedded_handle_kinds);
             if (meta.unpacked_dims.size() >= 2u &&
                 meta.unpacked_dims[1].kind == ir::HvlKind::kAssocArray) {
               clit.key_is_string = meta.unpacked_dims[1].key_is_string;
@@ -661,13 +660,16 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
     elem_hint_storage = *raw_elem_type;
     elem_hint_storage.unpacked_dims.clear();
     elem_hint = &elem_hint_storage;
+    if (clit.elem_handle_offsets.empty() ||
+        clit.elem_handle_kinds.size() != clit.elem_handle_offsets.size()) {
+      clit.elem_handle_offsets.clear(), clit.elem_handle_kinds.clear();
+      CollectEmbeddedStructHandles(elem_hint_storage.struct_fields, 0u, clit.elem_handle_offsets,
+                                   clit.elem_handle_kinds);
+    }
   }
   if (clit.elem_kind == ir::HvlKind::kQueue || clit.elem_kind == ir::HvlKind::kDynArray ||
-      clit.elem_kind == ir::HvlKind::kAssocArray) {
-    clit.elem_width = 64u;
-    clit.elem_signed = false;
-    clit.elem_is_string = false;
-  }
+      clit.elem_kind == ir::HvlKind::kAssocArray)
+    clit.elem_width = 64u, clit.elem_signed = false, clit.elem_is_string = false;
   auto append = [&](const lang::Expr& element) -> Status {
     const auto* ep = std::get_if<lang::AssignPatternExpr>(&element.node);
     const lang::ResolvedType* eh = (ep != nullptr && !ep->items.empty()) ? elem_hint : nullptr;

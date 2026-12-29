@@ -321,6 +321,10 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     w.Logic(a.elem_init);
     w.Loc(a.loc);
     w.Bool(a.ip_protected);
+    w.U32(static_cast<uint32_t>(a.embedded_handle_offsets.size()));
+    for (uint32_t off : a.embedded_handle_offsets) {
+      w.U32(off);
+    }
   }
   w.U32(static_cast<uint32_t>(d.nets.size()));
   for (const auto& net : d.nets) {
@@ -534,6 +538,13 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     a.elem_init = r.Logic();
     a.loc = r.Loc();
     a.ip_protected = r.Bool();
+    SVPP_ASSIGN_OR_RETURN(
+        const uint32_t neho,
+        ReadCount(r, kMaxCacheElements, "invalid array embedded_handle_offsets count"));
+    a.embedded_handle_offsets.reserve(neho);
+    for (uint32_t j = 0; j < neho && r.ok; ++j) {
+      a.embedded_handle_offsets.push_back(r.U32());
+    }
   }
   SVPP_ASSIGN_OR_RETURN(const uint32_t nnet, ReadCount(r, kMaxCacheElements, "invalid nets count"));
   d.nets.resize(nnet);

@@ -160,6 +160,19 @@ const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexce
 /// Unpacks an integral 4-state bit vector into an ASCII string (MSB-first non-zero bytes).
 std::string UnpackLogicToString(const Logic4& lv);
 
+/// Returns true iff @p hk represents a GC-traced HVL handle (excludes `kVirtualInterface` and
+/// `kFixedArrayRef`, which store `ScopeId`/`ArrayId` rather than `HvlHeap` handles).
+[[nodiscard]] constexpr bool IsGcTracedHvlKind(ir::HvlKind hk) noexcept {
+  return hk != ir::HvlKind::kNone && hk != ir::HvlKind::kVirtualInterface &&
+         hk != ir::HvlKind::kFixedArrayRef;
+}
+
+/// Recursively collects zero-based bit LSB offsets of all 64-bit embedded GC-traced HVL handle
+/// fields (strings, class/container/IPC handles, nested unpacked structs, and fixed unpacked
+/// array fields inside unpacked structs) relative to @p base_off.
+void CollectEmbeddedHandleOffsets(const lang::ResolvedType& rt, uint32_t base_off,
+                                  std::vector<uint32_t>& out);
+
 /// RAII guard pushing and restoring the thread-local active `LocalFrameBuilder`.
 class ScopedActiveLocalFrame {
  public:

@@ -626,9 +626,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     const uint32_t qh =
         (rd.elem_kind == ir::HvlKind::kAssocArray)
             ? hvl_heap.AllocAssocArray(outer.elem_width, outer.elem_signed, create_assoc_key_str,
-                                       false, false, {}, elem_string, outer.elem_max_bound)
+                                       outer.elem_is_handle, false, outer.elem_handle_offsets,
+                                       elem_string, outer.elem_max_bound, ir::HvlKind::kNone,
+                                       outer.elem_handle_kinds)
             : hvl_heap.AllocQueue(outer.elem_width, outer.elem_signed, elem_string,
-                                  outer.elem_max_bound, outer.elem_is_handle);
+                                  outer.elem_max_bound, outer.elem_is_handle,
+                                  outer.elem_handle_offsets, 0u, ir::HvlKind::kNone,
+                                  outer.elem_handle_kinds);
     if (qh == 0u) {
       ReportHeapLimitIfExceeded();
     } else {

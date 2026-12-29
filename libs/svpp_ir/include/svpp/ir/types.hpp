@@ -285,7 +285,6 @@ struct SimSignal {
   bool is_user_nettype = false;  ///< True for IEEE 1800-2023 §6.6.7 user-defined `nettype`.
   bool is_const = false;         ///< True for `const` variables / static const class properties.
   bool ip_protected = false;     ///< True if declared inside an IEEE 1735-2014 protected scope.
-
   /// @brief Returns a non-owning view over the signal's packed struct member descriptors.
   /// @return Empty span when `struct_fields` is null or empty; otherwise all member descriptors.
   [[nodiscard]] std::span<const StructFieldInfo> StructFields() const noexcept {
@@ -343,6 +342,7 @@ struct SimArray {
   Logic4 elem_init = Logic4::AllX(1);      ///< Default initial value for every element.
   SourceLoc loc = SourceLoc::Unknown();    ///< Declaration source location.
   bool ip_protected = false;               ///< True if inside an IEEE 1735-2014 protected scope.
+  std::vector<uint32_t> embedded_handle_offsets;  ///< Bit LSBs of embedded 64-bit handle fields.
 
   /// @brief Converts a user SV index @p idx along dimension @p dim_idx into a 0-based
   ///        normalized offset.

@@ -3,6 +3,7 @@ add_library(
   src/vcd.cpp
   src/hvl_heap.cpp
   src/hvl_gc.cpp
+  src/hvl_gc_roots.cpp
   src/hvl_builtins.cpp
   src/kernel_ops.cpp
   src/kernel_slice_ops.cpp

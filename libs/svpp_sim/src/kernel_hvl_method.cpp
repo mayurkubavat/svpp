@@ -688,12 +688,23 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
       uint32_t ew = 32u;
       bool es = false;
       bool estr = false;
+      bool eis_h = false;
+      uint32_t emax = 0u;
+      ir::HvlKind ekind = ir::HvlKind::kNone;
+      std::vector<uint32_t> eoffs;
+      std::vector<ir::HvlKind> ekinds;
       if (const auto* q0 = LookupPreponedQueue(state, h, allow_prep); q0 != nullptr) {
         ew = q0->elem_width;
         es = q0->elem_signed;
         estr = q0->elem_string;
+        eis_h = q0->elem_is_handle;
+        emax = q0->elem_max_bound;
+        ekind = q0->elem_kind;
+        eoffs = q0->elem_handle_offsets;
+        ekinds = q0->elem_handle_kinds;
       }
-      const uint32_t new_h = hvl_heap.AllocQueue(ew, es, estr);
+      const uint32_t new_h = hvl_heap.AllocQueue(ew, es, estr, 0u, eis_h, std::move(eoffs), emax,
+                                                 ekind, std::move(ekinds));
       // Re-fetch source queue after AllocQueue (vector growth may reallocate).
       const auto* q = LookupPreponedQueue(state, h, allow_prep);
       auto* dst_q = hvl_heap.GetQueue(new_h);

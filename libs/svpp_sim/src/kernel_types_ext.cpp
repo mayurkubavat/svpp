@@ -636,6 +636,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
                                                       uint64_t now, uint32_t rec_depth) {
   std::vector<HvlValue> vals;
   vals.reserve(clit.elems.size());
+  bool elem_is_handle = clit.elem_is_handle || detail::IsGcTracedHvlKind(clit.elem_kind);
+  ir::HvlKind elem_kind = clit.elem_kind;
+  std::vector<uint32_t> elem_offs = clit.elem_handle_offsets;
+  std::vector<ir::HvlKind> elem_kinds = clit.elem_handle_kinds;
   const auto append_logic = [&](const Logic4& bits) {
     vals.push_back(HvlValue::FromLogic(ResizeForAssign(bits, clit.elem_width, clit.elem_signed)));
   };
@@ -656,6 +660,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
           ar != nullptr && ar->indices.empty()) {
         const ArrayId ra = ResolveActiveArray(ar->array);
         const auto& arr = design.arrays[ra.Index()];
+        if (detail::IsGcTracedHvlKind(arr.hvl_elem_kind)) {
+          elem_is_handle = true;
+        }
+        if (elem_kind == ir::HvlKind::kNone && arr.hvl_elem_kind != ir::HvlKind::kNone) {
+          elem_kind = arr.hvl_elem_kind;
+        }
+        if (elem_offs.empty() && !arr.embedded_handle_offsets.empty()) {
+          elem_offs = arr.embedded_handle_offsets;
+        }
         for (uint32_t i = 0; i < arr.total_elems; ++i) {
           append_logic(ReadArrayElemWithOverlay(state, ra, i).value_or(arr.elem_init));
         }
@@ -667,9 +680,25 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
         const auto handle = static_cast<uint32_t>(ev.logic.ToU64().value_or(0));
         if (kind == ir::HvlKind::kQueue) {
           if (const auto* q = hvl_heap.GetQueue(handle)) {
+            elem_is_handle = elem_is_handle || q->elem_is_handle;
+            if (elem_kind == ir::HvlKind::kNone && q->elem_kind != ir::HvlKind::kNone) {
+              elem_kind = q->elem_kind;
+            }
+            if (elem_offs.empty() && !q->elem_handle_offsets.empty()) {
+              elem_offs = q->elem_handle_offsets;
+              elem_kinds = q->elem_handle_kinds;
+            }
             append_values(q->elems);
           }
         } else if (const auto* da = hvl_heap.GetDynArray(handle)) {
+          elem_is_handle = elem_is_handle || da->elem_is_handle;
+          if (elem_kind == ir::HvlKind::kNone && da->elem_kind != ir::HvlKind::kNone) {
+            elem_kind = da->elem_kind;
+          }
+          if (elem_offs.empty() && !da->elem_handle_offsets.empty()) {
+            elem_offs = da->elem_handle_offsets;
+            elem_kinds = da->elem_handle_kinds;
+          }
           append_values(da->elems);
         }
         continue;
@@ -695,11 +724,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
     }
   }
   uint32_t h = 0u;
-  const bool elem_is_h = clit.elem_is_handle || (clit.elem_kind != ir::HvlKind::kNone);
   if (clit.kind == ir::HvlKind::kAssocArray) {
-    h = hvl_heap.AllocAssocArray(clit.elem_width, clit.elem_signed, clit.key_is_string, elem_is_h,
-                                 false, clit.elem_handle_offsets, clit.elem_is_string, 0u,
-                                 clit.elem_kind, clit.elem_handle_kinds, clit.key_width,
+    h = hvl_heap.AllocAssocArray(clit.elem_width, clit.elem_signed, clit.key_is_string,
+                                 elem_is_handle, false, std::move(elem_offs), clit.elem_is_string,
+                                 0u, elem_kind, std::move(elem_kinds), clit.key_width,
                                  clit.key_signed, clit.elem_four_state);
     if (auto* aa = hvl_heap.GetAssocArray(h)) {
       if (clit.key_is_string) {
@@ -723,14 +751,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
     }
   } else if (clit.kind == ir::HvlKind::kDynArray) {
     h = hvl_heap.AllocDynArray(clit.elem_width, clit.elem_signed, clit.elem_is_string, 0u,
-                               clit.elem_four_state, 0, false, elem_is_h, clit.elem_handle_offsets,
-                               0u, clit.elem_kind, clit.elem_handle_kinds);
+                               clit.elem_four_state, 0, false, elem_is_handle, std::move(elem_offs),
+                               0u, elem_kind, std::move(elem_kinds));
     if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
       da->elems = std::move(vals);
     }
   } else {
-    h = hvl_heap.AllocQueue(clit.elem_width, clit.elem_signed, clit.elem_is_string, 0u, elem_is_h,
-                            clit.elem_handle_offsets, 0u, clit.elem_kind, clit.elem_handle_kinds);
+    h = hvl_heap.AllocQueue(clit.elem_width, clit.elem_signed, clit.elem_is_string, 0u,
+                            elem_is_handle, std::move(elem_offs), 0u, elem_kind,
+                            std::move(elem_kinds));
     if (auto* q = hvl_heap.GetQueue(h); q != nullptr) {
       for (HvlValue& v : vals) {
         q->elems.push_back(std::move(v));

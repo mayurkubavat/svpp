@@ -202,6 +202,13 @@ template <typename EvalFn>
   return ResolvedBitSlice{.width = leaf.width, .clip_lo = 0, .clip_hi = 0};
 }
 
+/// Returns true iff @p hk holds an `HvlHeap` handle traced by GC (excludes `kVirtualInterface`
+/// and `kFixedArrayRef`, which encode `ScopeId`/`ArrayId` values).
+[[nodiscard]] constexpr bool IsGcTracedHvlKind(ir::HvlKind hk) noexcept {
+  return hk != ir::HvlKind::kNone && hk != ir::HvlKind::kVirtualInterface &&
+         hk != ir::HvlKind::kFixedArrayRef;
+}
+
 /// Unpack MSB-first 8-bit ASCII bytes from a packed bit-vector, skipping NUL (`0x00`) bytes.
 std::string UnpackBitsToString(const Logic4& bits);
 
@@ -725,8 +732,13 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     uint32_t sig_idx = 0;
     bool is_struct_str = false;
   };
+  struct GcRootArray {
+    uint32_t arr_idx = 0;
+    bool is_struct_embedded = false;
+  };
   std::vector<uint32_t> gc_known_embedded_offsets_;
   std::vector<GcRootSignal> gc_root_hvl_signals_;
+  std::vector<GcRootArray> gc_root_hvl_arrays_;
   std::vector<uint32_t> gc_sva_monitors_with_locals_;
   std::vector<uint32_t> gc_hvl_procs_;
   uint64_t gc_next_threshold_ = kDefaultHvlGcThreshold;

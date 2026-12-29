@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -38,112 +39,10 @@ struct WorkItem {
   uint32_t handle = 0;
   bool trace_elem_handles = false;
   bool trace_key_handles = false;
+  const std::vector<uint32_t>* elem_offs = nullptr;
 };
 
-[[nodiscard]] bool LocalMetasMayHoldHvl(const std::vector<ir::LocalSlotMeta>& metas) noexcept {
-  for (const ir::LocalSlotMeta& lm : metas) {
-    if (lm.hvl_kind != ir::HvlKind::kNone || !lm.embedded_handle_offsets.empty() ||
-        (lm.width == 64u && !lm.is_signed)) {
-      return true;
-    }
-  }
-  return false;
-}
-
 }  // namespace
-
-void Kernel::Impl::InitGcRoots(const ir::SimDesign& design, const RunOptions& opts) {
-  gc_known_embedded_offsets_.clear();
-  std::unordered_set<uint32_t> off_set;
-  auto add_offs = [&](const std::vector<uint32_t>& offs) {
-    for (uint32_t off : offs) {
-      if (off_set.insert(off).second) {
-        gc_known_embedded_offsets_.push_back(off);
-      }
-    }
-  };
-
-  gc_root_hvl_signals_.clear();
-  for (size_t i = 0; i < design.signals.size(); ++i) {
-    const ir::SimSignal& s = design.signals[i];
-    if (s.hvl_kind != ir::HvlKind::kNone) {
-      gc_root_hvl_signals_.push_back(
-          GcRootSignal{.sig_idx = static_cast<uint32_t>(i), .is_struct_str = false});
-    } else if (!s.embedded_handle_offsets.empty()) {
-      add_offs(s.embedded_handle_offsets);
-      gc_root_hvl_signals_.push_back(
-          GcRootSignal{.sig_idx = static_cast<uint32_t>(i), .is_struct_str = true});
-    } else if (const auto sfields = s.StructFields(); !sfields.empty()) {
-      bool has_str_field = false;
-      for (const ir::StructFieldInfo& sf : sfields)
-        if (sf.width == 64u && !sf.is_real) {
-          has_str_field = true;
-          if (off_set.insert(sf.lsb_offset).second)
-            gc_known_embedded_offsets_.push_back(sf.lsb_offset);
-        }
-      if (has_str_field)
-        gc_root_hvl_signals_.push_back(
-            GcRootSignal{.sig_idx = static_cast<uint32_t>(i), .is_struct_str = true});
-    }
-  }
-
-  for (const ir::SimProcess& p : design.processes) {
-    for (const ir::LocalSlotMeta& lm : design.ProcessLocals(p)) {
-      add_offs(lm.embedded_handle_offsets);
-    }
-  }
-  for (const ir::SimSubprogram& sp : design.subprograms) {
-    for (const ir::LocalSlotMeta& lm : sp.locals) {
-      add_offs(lm.embedded_handle_offsets);
-    }
-  }
-  for (const ir::SimClassDef& cd : design.classes) {
-    for (const ir::ClassFieldMeta& fm : cd.fields) {
-      add_offs(fm.embedded_handle_offsets);
-    }
-  }
-
-  gc_sva_monitors_with_locals_.clear();
-  for (size_t aid = 0; aid < design.assertions.size(); ++aid) {
-    if (!design.assertions[aid].local_vars.empty()) {
-      gc_sva_monitors_with_locals_.push_back(static_cast<uint32_t>(aid));
-    }
-  }
-
-  gc_next_threshold_ = opts.hvl_gc_threshold;
-  RebuildGcHvlProcs(design);
-}
-
-void Kernel::Impl::RebuildGcHvlProcs(const ir::SimDesign& design) {
-  if (owner_kernel_ != nullptr) {
-    gc_next_threshold_ = owner_kernel_->options_.hvl_gc_threshold;
-  }
-  gc_hvl_procs_.clear();
-  for (size_t pi = 0; pi < procs.size(); ++pi) {
-    ProcRuntime& pr = procs[pi];
-    pr.gc_registered = false;
-    if (pr.IsTerminal()) {
-      continue;
-    }
-    bool has_hvl = (pi >= design.processes.size()) || pr.current_this.IsValid() ||
-                   !pr.shared_local_cells.empty() || pr.active_task_frame_idx >= 0;
-    if (!has_hvl && pi < design.processes.size()) {
-      has_hvl = LocalMetasMayHoldHvl(design.ProcessLocals(design.processes[pi]));
-    }
-    if (!has_hvl) {
-      for (const ExecFrame& fr : pr.frames) {
-        if (fr.kind == ExecFrame::Kind::kTaskCall || fr.payload != nullptr) {
-          has_hvl = true;
-          break;
-        }
-      }
-    }
-    if (has_hvl) {
-      pr.gc_registered = true;
-      gc_hvl_procs_.push_back(static_cast<uint32_t>(pi));
-    }
-  }
-}
 
 HvlGcStats Kernel::Impl::CollectGarbageNow() {
   if (owner_kernel_ == nullptr || sync_call_depth > 0u) {
@@ -167,10 +66,35 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
   std::vector<uint8_t> dyn_traced_handles(n_da, 0u);
   std::vector<uint8_t> assoc_traced_handles(n_aa, 0u);
   std::vector<uint8_t> assoc_traced_keys(n_aa, 0u);
+  std::vector<const std::vector<uint32_t>*> queue_traced_offs(n_q, nullptr);
+  std::vector<const std::vector<uint32_t>*> dyn_traced_offs(n_da, nullptr);
+  std::vector<const std::vector<uint32_t>*> assoc_traced_offs(n_aa, nullptr);
+  std::vector<std::tuple<WorkItemKind, uint32_t, const std::vector<uint32_t>*>> extra_traced_offs;
   std::unordered_set<uint64_t> marked_strings;
 
   std::vector<WorkItem> worklist;
   worklist.reserve(64u);
+
+  auto record_traced_offs = [&](WorkItemKind kind, uint32_t handle,
+                                std::vector<const std::vector<uint32_t>*>& primary,
+                                const std::vector<uint32_t>* offs) -> bool {
+    if (offs == nullptr || offs->empty()) {
+      return false;
+    }
+    if (primary[handle] == nullptr) {
+      primary[handle] = offs;
+      return true;
+    }
+    if (primary[handle] == offs) {
+      return false;
+    }
+    const auto key = std::make_tuple(kind, handle, offs);
+    if (std::ranges::find(extra_traced_offs, key) != extra_traced_offs.end()) {
+      return false;
+    }
+    extra_traced_offs.push_back(key);
+    return true;
+  };
 
   auto mark_string_id = [&](uint64_t sid) {
     if (sid > 0u && local_string_pool.contains(sid)) {
@@ -186,52 +110,55 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     }
   };
 
-  auto mark_queue = [&](uint32_t handle, bool elem_handles) {
-    if (handle == 0u || handle >= n_q || !hvl_heap.IsQueueAlive(handle)) {
+  auto mark_linear_container = [&](WorkItemKind kind, uint32_t handle, size_t limit, bool alive,
+                                   std::vector<uint8_t>& marked, std::vector<uint8_t>& traced_h,
+                                   std::vector<const std::vector<uint32_t>*>& traced_offs,
+                                   bool elem_handles, const std::vector<uint32_t>* elem_offs) {
+    if (handle == 0u || handle >= limit || !alive) {
       return;
     }
-    const bool already = marked_queues[handle] != 0u;
-    const bool upgraded = elem_handles && queue_traced_handles[handle] == 0u;
-    if (!already || upgraded) {
-      marked_queues[handle] = 1u;
+    const bool already = marked[handle] != 0u;
+    const bool upgraded = elem_handles && traced_h[handle] == 0u;
+    const bool up_offs = record_traced_offs(kind, handle, traced_offs, elem_offs);
+    if (!already || upgraded || up_offs) {
+      marked[handle] = 1u;
       if (elem_handles) {
-        queue_traced_handles[handle] = 1u;
+        traced_h[handle] = 1u;
       }
       worklist.push_back(WorkItem{
-          .kind = WorkItemKind::kQueue,
+          .kind = kind,
           .handle = handle,
           .trace_elem_handles = elem_handles,
+          .elem_offs = (elem_offs != nullptr && !elem_offs->empty()) ? elem_offs : nullptr,
       });
     }
   };
 
-  auto mark_dyn_array = [&](uint32_t handle, bool elem_handles) {
-    if (handle == 0u || handle >= n_da || !hvl_heap.IsDynArrayAlive(handle)) {
-      return;
-    }
-    const bool already = marked_dyn_arrays[handle] != 0u;
-    const bool upgraded = elem_handles && dyn_traced_handles[handle] == 0u;
-    if (!already || upgraded) {
-      marked_dyn_arrays[handle] = 1u;
-      if (elem_handles) {
-        dyn_traced_handles[handle] = 1u;
-      }
-      worklist.push_back(WorkItem{
-          .kind = WorkItemKind::kDynArray,
-          .handle = handle,
-          .trace_elem_handles = elem_handles,
-      });
-    }
+  auto mark_queue = [&](uint32_t handle, bool elem_handles,
+                        const std::vector<uint32_t>* elem_offs = nullptr) {
+    mark_linear_container(WorkItemKind::kQueue, handle, n_q, hvl_heap.IsQueueAlive(handle),
+                          marked_queues, queue_traced_handles, queue_traced_offs, elem_handles,
+                          elem_offs);
   };
 
-  auto mark_assoc_array = [&](uint32_t handle, bool elem_handles, bool key_handles) {
+  auto mark_dyn_array = [&](uint32_t handle, bool elem_handles,
+                            const std::vector<uint32_t>* elem_offs = nullptr) {
+    mark_linear_container(WorkItemKind::kDynArray, handle, n_da, hvl_heap.IsDynArrayAlive(handle),
+                          marked_dyn_arrays, dyn_traced_handles, dyn_traced_offs, elem_handles,
+                          elem_offs);
+  };
+
+  auto mark_assoc_array = [&](uint32_t handle, bool elem_handles, bool key_handles,
+                              const std::vector<uint32_t>* elem_offs = nullptr) {
     if (handle == 0u || handle >= n_aa || !hvl_heap.IsAssocArrayAlive(handle)) {
       return;
     }
     const bool already = marked_assoc_arrays[handle] != 0u;
     const bool up_e = elem_handles && assoc_traced_handles[handle] == 0u;
     const bool up_k = key_handles && assoc_traced_keys[handle] == 0u;
-    if (!already || up_e || up_k) {
+    const bool up_o =
+        record_traced_offs(WorkItemKind::kAssocArray, handle, assoc_traced_offs, elem_offs);
+    if (!already || up_e || up_k || up_o) {
       marked_assoc_arrays[handle] = 1u;
       if (elem_handles) {
         assoc_traced_handles[handle] = 1u;
@@ -244,12 +171,14 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
           .handle = handle,
           .trace_elem_handles = elem_handles,
           .trace_key_handles = key_handles,
+          .elem_offs = (elem_offs != nullptr && !elem_offs->empty()) ? elem_offs : nullptr,
       });
     }
   };
 
   auto mark_typed_handle = [&](ir::HvlKind hk, const Logic4& val, bool elem_handles,
-                               bool key_handles) {
+                               bool key_handles,
+                               const std::vector<uint32_t>* elem_offs = nullptr) {
     if (!val.IsKnown()) {
       return;
     }
@@ -263,13 +192,13 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
         mark_object(h);
         break;
       case ir::HvlKind::kQueue:
-        mark_queue(h, elem_handles);
+        mark_queue(h, elem_handles, elem_offs);
         break;
       case ir::HvlKind::kDynArray:
-        mark_dyn_array(h, elem_handles);
+        mark_dyn_array(h, elem_handles, elem_offs);
         break;
       case ir::HvlKind::kAssocArray:
-        mark_assoc_array(h, elem_handles, key_handles);
+        mark_assoc_array(h, elem_handles, key_handles, elem_offs);
         break;
       case ir::HvlKind::kCovergroup:
         if (const auto* cg = hvl_heap.GetCovergroup(h); cg != nullptr && cg->owner_obj.IsValid()) {
@@ -285,7 +214,8 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
   };
 
   // Conservative helper for untyped 64-bit slots (saved_locals, mailboxes, handle containers).
-  auto mark_conservative_val = [&](const Logic4& val) {
+  auto mark_conservative_val = [&](const Logic4& val,
+                                   const std::vector<uint32_t>* child_offs = nullptr) {
     if (!val.IsKnown() || val.Width() != 64u || val.IsSigned()) {
       return;
     }
@@ -297,31 +227,23 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     if (raw <= UINT32_MAX) {
       const auto h = static_cast<uint32_t>(raw);
       mark_object(h);
-      mark_queue(h, true);
-      mark_dyn_array(h, true);
-      mark_assoc_array(h, true, true);
+      mark_queue(h, true, child_offs);
+      mark_dyn_array(h, true, child_offs);
+      mark_assoc_array(h, true, true, child_offs);
     }
   };
 
-  auto mark_hvl_value_as_handle = [&](const HvlValue& hv, bool allow_any_width_obj) {
+  auto mark_hvl_value_as_handle = [&](const HvlValue& hv, bool allow_any_width_obj,
+                                      const std::vector<uint32_t>* child_offs = nullptr) {
     if (hv.is_string || !hv.bits.IsKnown()) {
       return;
     }
-    const uint64_t raw = hv.bits.ToU64().value_or(0u);
-    if (raw == 0u) {
-      return;
-    }
     if (hv.bits.Width() == 64u && !hv.bits.IsSigned()) {
-      mark_string_id(raw);
-      if (raw <= UINT32_MAX) {
-        const auto h = static_cast<uint32_t>(raw);
-        mark_object(h);
-        mark_queue(h, true);
-        mark_dyn_array(h, true);
-        mark_assoc_array(h, true, true);
+      mark_conservative_val(hv.bits, child_offs);
+    } else if (allow_any_width_obj) {
+      if (const uint64_t raw = hv.bits.ToU64().value_or(0u); raw > 0u && raw <= UINT32_MAX) {
+        mark_object(static_cast<uint32_t>(raw));
       }
-    } else if (allow_any_width_obj && raw <= UINT32_MAX) {
-      mark_object(static_cast<uint32_t>(raw));
     }
   };
 
@@ -344,74 +266,105 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     }
   };
 
-  // 1. Roots: precomputed HVL / string-struct design signals (O(HVL signals), not O(all signals)).
+  // 1. Roots: precomputed HVL / embedded-handle design signals & fixed unpacked `SimArray`s.
   const bool trace_preponed =
       preponed_captured && preponed_state.SignalCount() == state.SignalCount();
   for (const GcRootSignal& rs : gc_root_hvl_signals_) {
     const ir::SimSignal& s = design.signals[rs.sig_idx];
     const SignalId sid(rs.sig_idx);
-    if (!rs.is_struct_str) {
-      const bool trace_elems = s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone;
-      if (const auto eff = state.ReadEffective(sid); eff.has_value()) {
-        mark_typed_handle(s.hvl_kind, *eff, trace_elems, s.hvl_key_class_id.IsValid());
-      }
-      if (state.IsForced(sid)) {
-        if (const auto drv = state.ReadDriven(sid); drv.has_value()) {
-          mark_typed_handle(s.hvl_kind, *drv, trace_elems, s.hvl_key_class_id.IsValid());
-        }
-      }
-      if (trace_preponed) {
-        if (const auto peff = preponed_state.ReadEffective(sid); peff.has_value()) {
-          mark_typed_handle(s.hvl_kind, *peff, trace_elems, s.hvl_key_class_id.IsValid());
-        }
-      }
-    } else {
-      auto trace_struct_str = [&](const Logic4& val) {
-        if (!s.embedded_handle_offsets.empty()) {
-          mark_embedded_handles(val, s.embedded_handle_offsets);
-          return;
-        }
-        for (const ir::StructFieldInfo& sf : s.StructFields())
-          if (sf.width == 64u && !sf.is_real)
+    const auto* eoffs = s.embedded_handle_offsets.empty() ? nullptr : &s.embedded_handle_offsets;
+    const bool trace_elems = s.class_id.IsValid() || detail::IsGcTracedHvlKind(s.hvl_elem_kind);
+    auto trace_sig_val = [&](const Logic4& val) {
+      if (!rs.is_struct_str) {
+        mark_typed_handle(s.hvl_kind, val, trace_elems, s.hvl_key_class_id.IsValid(), eoffs);
+      } else if (!s.embedded_handle_offsets.empty()) {
+        mark_embedded_handles(val, s.embedded_handle_offsets);
+      } else {
+        for (const ir::StructFieldInfo& sf : s.StructFields()) {
+          if (sf.width == 64u && !sf.is_real) {
             mark_conservative_val(detail::ExtractSlice(val, sf.lsb_offset, sf.width, false));
-      };
-      if (const auto eff = state.ReadEffective(sid); eff.has_value())
-        trace_struct_str(*eff);
-      if (trace_preponed)
-        if (const auto peff = preponed_state.ReadEffective(sid); peff.has_value())
-          trace_struct_str(*peff);
+          }
+        }
+      }
+    };
+    if (const auto eff = state.ReadEffective(sid); eff.has_value()) {
+      trace_sig_val(*eff);
+    }
+    if (state.IsForced(sid)) {
+      if (const auto drv = state.ReadDriven(sid); drv.has_value()) {
+        trace_sig_val(*drv);
+      }
+    }
+    if (trace_preponed) {
+      if (const auto peff = preponed_state.ReadEffective(sid); peff.has_value()) {
+        trace_sig_val(*peff);
+      }
+    }
+  }
+  const bool trace_preponed_arr =
+      preponed_captured && preponed_state.ArrayCount() == state.ArrayCount();
+  for (const GcRootArray& ra : gc_root_hvl_arrays_) {
+    const ir::SimArray& arr = design.arrays[ra.arr_idx];
+    const ArrayId aid(ra.arr_idx);
+    const auto* aoffs =
+        arr.embedded_handle_offsets.empty() ? nullptr : &arr.embedded_handle_offsets;
+    auto trace_arr_elem = [&](const Logic4& ev) {
+      if (ra.is_struct_embedded) {
+        mark_embedded_handles(ev, arr.embedded_handle_offsets);
+      } else {
+        mark_typed_handle(arr.hvl_elem_kind, ev, true, true, aoffs);
+      }
+    };
+    for (uint32_t ei = 0u; ei < arr.total_elems; ++ei) {
+      if (const auto ev = state.ReadArrayElem(aid, ei); ev.has_value()) {
+        trace_arr_elem(*ev);
+      }
+      if (trace_preponed_arr) {
+        if (const auto pev = preponed_state.ReadArrayElem(aid, ei); pev.has_value()) {
+          trace_arr_elem(*pev);
+        }
+      }
     }
   }
   if (trace_preponed && needs_preponed_hvl_containers) {
     auto trace_hv = [&](const HvlValue& e, const std::vector<uint32_t>& offs, bool allow_obj) {
-      mark_hvl_value_as_handle(e, allow_obj);
-      if (!offs.empty())
+      const auto* eoffs = offs.empty() ? nullptr : &offs;
+      mark_hvl_value_as_handle(e, allow_obj, eoffs);
+      if (!offs.empty()) {
         mark_embedded_handles(e.bits, offs);
+      }
     };
     for (const auto& [qid, q] : preponed_queues_) {
-      mark_queue(qid, q.elem_is_handle || q.elem_kind != ir::HvlKind::kNone);
-      for (const HvlValue& e : q.elems)
+      const auto* qoffs = q.elem_handle_offsets.empty() ? nullptr : &q.elem_handle_offsets;
+      mark_queue(qid, q.elem_is_handle || detail::IsGcTracedHvlKind(q.elem_kind), qoffs);
+      for (const HvlValue& e : q.elems) {
         trace_hv(e, q.elem_handle_offsets, true);
+      }
     }
     for (const auto& [did, da] : preponed_dyn_arrays_) {
-      mark_dyn_array(did, da.elem_is_handle || da.elem_kind != ir::HvlKind::kNone);
-      for (const HvlValue& e : da.elems)
+      const auto* doffs = da.elem_handle_offsets.empty() ? nullptr : &da.elem_handle_offsets;
+      mark_dyn_array(did, da.elem_is_handle || detail::IsGcTracedHvlKind(da.elem_kind), doffs);
+      for (const HvlValue& e : da.elems) {
         trace_hv(e, da.elem_handle_offsets, true);
+      }
     }
     for (const auto& [aid, aa] : preponed_assoc_arrays_) {
-      mark_assoc_array(aid, aa.elem_is_handle || aa.elem_kind != ir::HvlKind::kNone,
-                       aa.key_is_handle);
+      const auto* aoffs = aa.elem_handle_offsets.empty() ? nullptr : &aa.elem_handle_offsets;
+      mark_assoc_array(aid, aa.elem_is_handle || detail::IsGcTracedHvlKind(aa.elem_kind),
+                       aa.key_is_handle, aoffs);
       for (const auto& [k, v] : aa.str_map) {
         (void)k;
         trace_hv(v, aa.elem_handle_offsets, true);
       }
       for (const auto& [k, v] : aa.int_map) {
-        if (aa.key_is_handle && k > 0 && static_cast<uint64_t>(k) <= UINT32_MAX)
+        if (aa.key_is_handle && k > 0 && static_cast<uint64_t>(k) <= UINT32_MAX) {
           mark_object(static_cast<uint32_t>(k));
+        }
         trace_hv(v, aa.elem_handle_offsets, true);
       }
-      if (aa.default_value.has_value())
+      if (aa.default_value.has_value()) {
         trace_hv(*aa.default_value, aa.elem_handle_offsets, true);
+      }
     }
   }
 
@@ -426,13 +379,16 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
           lv = cell;
       if (metas != nullptr && si < metas->size()) {
         const ir::LocalSlotMeta& lm = (*metas)[si];
-        if (lm.hvl_kind != ir::HvlKind::kNone) {
+        const auto* eoffs =
+            lm.embedded_handle_offsets.empty() ? nullptr : &lm.embedded_handle_offsets;
+        if (detail::IsGcTracedHvlKind(lm.hvl_kind)) {
           mark_typed_handle(lm.hvl_kind, *lv,
-                            lm.class_id.IsValid() || lm.hvl_elem_kind != ir::HvlKind::kNone,
-                            lm.hvl_key_class_id.IsValid());
+                            lm.class_id.IsValid() || detail::IsGcTracedHvlKind(lm.hvl_elem_kind),
+                            lm.hvl_key_class_id.IsValid(), eoffs);
         } else if (!lm.embedded_handle_offsets.empty()) {
           mark_embedded_handles(*lv, lm.embedded_handle_offsets);
-        } else if (lv->Width() == 64u && !lv->IsSigned() && lv->IsKnown()) {
+        } else if (lm.hvl_kind == ir::HvlKind::kNone && lv->Width() == 64u && !lv->IsSigned() &&
+                   lv->IsKnown()) {
           mark_string_id(lv->ToU64().value_or(0u));
         }
       } else {
@@ -528,26 +484,67 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
   }
   gc_hvl_procs_.resize(live_write);
 
-  // 3. Roots: pending NBA signal writes, deferred asserts, strobes, monitors, proc assigns, forces.
+  // 3. Roots: pending NBA signal/array writes, deferred asserts, strobes, monitors, proc assigns.
+  auto trace_nba_embedded = [&](const Logic4& val, const std::optional<int64_t>& slice_lsb,
+                                uint32_t slice_width, const std::vector<uint32_t>& offsets) {
+    if (!slice_lsb.has_value()) {
+      mark_embedded_handles(val, offsets);
+      return;
+    }
+    if (*slice_lsb < 0 || slice_width < 64u) {
+      return;
+    }
+    const auto sl_lo = static_cast<uint64_t>(*slice_lsb);
+    const uint64_t sl_hi = sl_lo + static_cast<uint64_t>(slice_width);
+    for (uint32_t off : offsets) {
+      const uint64_t off64 = off;
+      if (off64 >= sl_lo && off64 + 64u <= sl_hi) {
+        const auto rel = static_cast<uint32_t>(off64 - sl_lo);
+        if (static_cast<uint64_t>(rel) + 64u <= val.Width()) {
+          mark_conservative_val(detail::ExtractSlice(val, rel, 64u, false));
+        }
+      }
+    }
+  };
   auto trace_nba_queue = [&](const std::vector<NbaSignalWrite>& q) {
     for (const NbaSignalWrite& nw : q) {
       if (nw.sig.IsValid() && nw.sig.Index() < design.signals.size()) {
         const ir::SimSignal& s = design.signals[nw.sig.Index()];
-        if (s.hvl_kind != ir::HvlKind::kNone) {
+        const auto* eoffs =
+            s.embedded_handle_offsets.empty() ? nullptr : &s.embedded_handle_offsets;
+        if (detail::IsGcTracedHvlKind(s.hvl_kind)) {
           mark_typed_handle(s.hvl_kind, nw.value,
-                            s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone,
-                            s.hvl_key_class_id.IsValid());
+                            s.class_id.IsValid() || detail::IsGcTracedHvlKind(s.hvl_elem_kind),
+                            s.hvl_key_class_id.IsValid(), eoffs);
+        } else if (!s.embedded_handle_offsets.empty()) {
+          trace_nba_embedded(nw.value, nw.slice_lsb, nw.slice_width, s.embedded_handle_offsets);
+        }
+      }
+    }
+  };
+  auto trace_nba_array_queue = [&](const std::vector<NbaArrayWrite>& q) {
+    for (const NbaArrayWrite& aw : q) {
+      if (aw.arr.IsValid() && aw.arr.Index() < design.arrays.size()) {
+        const ir::SimArray& arr = design.arrays[aw.arr.Index()];
+        if (detail::IsGcTracedHvlKind(arr.hvl_elem_kind)) {
+          mark_typed_handle(arr.hvl_elem_kind, aw.value, true, true);
+        } else if (!arr.embedded_handle_offsets.empty()) {
+          trace_nba_embedded(aw.value, aw.slice_lsb, aw.slice_width, arr.embedded_handle_offsets);
         }
       }
     }
   };
   trace_nba_queue(nba_signal_queue);
   trace_nba_queue(re_nba_signal_queue);
+  trace_nba_array_queue(nba_array_queue);
+  trace_nba_array_queue(re_nba_array_queue);
   for (const auto& [ts, slot] : time_wheel) {
     (void)ts;
     if (slot.extras != nullptr) {
       trace_nba_queue(slot.extras->delayed_nba_signals);
       trace_nba_queue(slot.extras->delayed_re_nba_signals);
+      trace_nba_array_queue(slot.extras->delayed_nba_arrays);
+      trace_nba_array_queue(slot.extras->delayed_re_nba_arrays);
     }
   }
 
@@ -631,6 +628,15 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
   }
 
   // 5. Cycle-safe iterative worklist closure across OOP fields and dynamic containers.
+  auto trace_container_val = [&](const HvlValue& ev, bool trace_h, bool allow_obj,
+                                 const std::vector<uint32_t>* eff_offs) {
+    if (trace_h) {
+      mark_hvl_value_as_handle(ev, allow_obj, eff_offs);
+    }
+    if (eff_offs != nullptr && !eff_offs->empty()) {
+      mark_embedded_handles(ev.bits, *eff_offs);
+    }
+  };
   while (!worklist.empty()) {
     const WorkItem item = worklist.back();
     worklist.pop_back();
@@ -646,14 +652,19 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       for (size_t fi = 0; fi < nf; ++fi) {
         const ir::ClassFieldMeta& fm = cdef.fields[fi];
         const HvlValue& fv = obj->fields[fi];
+        const auto* eoffs =
+            fm.embedded_handle_offsets.empty() ? nullptr : &fm.embedded_handle_offsets;
         if (fm.is_array) {
           mark_dyn_array(fv.AsHandle(),
-                         fm.class_id.IsValid() || fm.hvl_elem_kind != ir::HvlKind::kNone);
-        } else if (fm.hvl_kind != ir::HvlKind::kNone) {
+                         fm.class_id.IsValid() || fm.hvl_elem_is_handle ||
+                             detail::IsGcTracedHvlKind(fm.hvl_elem_kind),
+                         eoffs);
+        } else if (detail::IsGcTracedHvlKind(fm.hvl_kind)) {
           if (!fv.is_string) {
             mark_typed_handle(fm.hvl_kind, fv.bits,
-                              fm.class_id.IsValid() || fm.hvl_elem_kind != ir::HvlKind::kNone,
-                              fm.hvl_key_class_id.IsValid());
+                              fm.class_id.IsValid() || fm.hvl_elem_is_handle ||
+                                  detail::IsGcTracedHvlKind(fm.hvl_elem_kind),
+                              fm.hvl_key_class_id.IsValid(), eoffs);
           }
         } else if (!fm.embedded_handle_offsets.empty()) {
           mark_embedded_handles(fv.bits, fm.embedded_handle_offsets);
@@ -661,73 +672,67 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       }
     } else if (item.kind == WorkItemKind::kQueue) {
       const auto* q = hvl_heap.GetQueue(item.handle);
-      if (q == nullptr)
+      if (q == nullptr) {
         continue;
+      }
+      const std::vector<uint32_t>* eff_offs =
+          !q->elem_handle_offsets.empty() ? &q->elem_handle_offsets : item.elem_offs;
       const bool allow_obj = item.trace_elem_handles || q->elem_is_handle;
       const bool trace_h =
           allow_obj || (!q->elem_string && q->elem_width == 64u && !q->elem_signed);
-      const bool has_offs = !q->elem_handle_offsets.empty();
-      if (trace_h || has_offs) {
-        auto visit = [&](const HvlValue& ev) {
-          if (trace_h)
-            mark_hvl_value_as_handle(ev, allow_obj);
-          if (has_offs)
-            mark_embedded_handles(ev.bits, q->elem_handle_offsets);
-        };
-        for (const HvlValue& ev : q->elems)
-          visit(ev);
+      if (trace_h || (eff_offs != nullptr && !eff_offs->empty())) {
+        for (const HvlValue& ev : q->elems) {
+          trace_container_val(ev, trace_h, allow_obj, eff_offs);
+        }
         for (const QueueSlot::Reference& ref : q->references) {
-          if (!ref.token.expired() && !ref.index.has_value())
-            visit(ref.detached);
+          if (!ref.token.expired() && !ref.index.has_value()) {
+            trace_container_val(ref.detached, trace_h, allow_obj, eff_offs);
+          }
         }
       }
     } else if (item.kind == WorkItemKind::kDynArray) {
       const auto* da = hvl_heap.GetDynArray(item.handle);
-      if (da == nullptr)
+      if (da == nullptr) {
         continue;
+      }
+      const std::vector<uint32_t>* eff_offs =
+          !da->elem_handle_offsets.empty() ? &da->elem_handle_offsets : item.elem_offs;
       const bool allow_obj = item.trace_elem_handles || da->elem_is_handle;
       const bool trace_h =
           allow_obj || (!da->elem_string && da->elem_width == 64u && !da->elem_signed);
-      const bool has_offs = !da->elem_handle_offsets.empty();
-      if (trace_h || has_offs) {
+      if (trace_h || (eff_offs != nullptr && !eff_offs->empty())) {
         for (const HvlValue& ev : da->elems) {
-          if (trace_h)
-            mark_hvl_value_as_handle(ev, allow_obj);
-          if (has_offs)
-            mark_embedded_handles(ev.bits, da->elem_handle_offsets);
+          trace_container_val(ev, trace_h, allow_obj, eff_offs);
         }
       }
     } else if (item.kind == WorkItemKind::kAssocArray) {
       const auto* aa = hvl_heap.GetAssocArray(item.handle);
-      if (aa == nullptr)
+      if (aa == nullptr) {
         continue;
+      }
+      const std::vector<uint32_t>* eff_offs =
+          !aa->elem_handle_offsets.empty() ? &aa->elem_handle_offsets : item.elem_offs;
       const bool allow_obj = item.trace_elem_handles || aa->elem_is_handle;
       const bool trace_h = allow_obj || (aa->elem_width == 64u && !aa->elem_signed);
-      const bool has_offs = !aa->elem_handle_offsets.empty();
-      const bool trace_k = item.trace_key_handles || aa->key_is_handle;
-      if (trace_h || has_offs) {
-        auto visit = [&](const HvlValue& v) {
-          if (trace_h)
-            mark_hvl_value_as_handle(v, allow_obj);
-          if (has_offs)
-            mark_embedded_handles(v.bits, aa->elem_handle_offsets);
-        };
+      if (trace_h || (eff_offs != nullptr && !eff_offs->empty())) {
         for (const auto& [k, v] : aa->str_map) {
           (void)k;
-          visit(v);
+          trace_container_val(v, trace_h, allow_obj, eff_offs);
         }
         for (const auto& [k, v] : aa->int_map) {
           (void)k;
-          visit(v);
+          trace_container_val(v, trace_h, allow_obj, eff_offs);
         }
-        if (aa->default_value.has_value())
-          visit(*aa->default_value);
+        if (aa->default_value.has_value()) {
+          trace_container_val(*aa->default_value, trace_h, allow_obj, eff_offs);
+        }
       }
-      if (trace_k) {
+      if (item.trace_key_handles || aa->key_is_handle) {
         for (const auto& [k, v] : aa->int_map) {
           (void)v;
-          if (k > 0 && std::cmp_less_equal(k, UINT32_MAX))
+          if (k > 0 && std::cmp_less_equal(k, UINT32_MAX)) {
             mark_object(static_cast<uint32_t>(k));
+          }
         }
       }
     }
@@ -773,23 +778,6 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     ++phase_stats_.total_gc_runs;
   }
   return stats;
-}
-
-HvlGcStats Kernel::CollectGarbage() {
-  return (impl_->sync_call_depth > 0u) ? impl_->hvl_heap.GcStats() : impl_->CollectGarbageNow();
-}
-
-HvlGcStats Kernel::GcStats() const noexcept {
-  return impl_->hvl_heap.GcStats();
-}
-
-void Kernel::PinObject(ObjectId id) {
-  if (id.IsValid() && std::ranges::find(impl_->pinned_objects, id) == impl_->pinned_objects.end())
-    impl_->pinned_objects.push_back(id);
-}
-
-void Kernel::UnpinObject(ObjectId id) {
-  std::erase(impl_->pinned_objects, id);
 }
 
 }  // namespace svpp::sim

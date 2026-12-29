@@ -114,6 +114,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 const ScopeId owner_scope = sidx.has_value() ? scopes_[*sidx].scope_id : ScopeId(0);
                 const std::string spath =
                     fmt::format("__blk_static_{}_{}", design_.signals.size(), lv.name);
+                std::vector<uint32_t> emb_offs;
+                std::vector<ir::HvlKind> emb_kinds;
+                if (!lrt.struct_fields.empty()) {
+                  CollectEmbeddedStructHandles(lrt.struct_fields, 0u, emb_offs, emb_kinds);
+                }
                 design_.signals.push_back(ir::SimSignal{
                     .id = ssid,
                     .scope = owner_scope,
@@ -130,6 +135,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                     .is_inout = false,
                     .init_val = std::move(init_val),
                     .backing_net = NetId::Invalid(),
+                    .embedded_handle_offsets = std::move(emb_offs),
+                    .embedded_handle_kinds = std::move(emb_kinds),
                     .loc = lv.loc,
                     .is_real = (lrt.kind == lang::BaseTypeKind::kReal),
                 });

@@ -420,7 +420,7 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     hn.elem_width = s.hvl_elem_width;
     hn.elem_signed = s.hvl_elem_signed;
     hn.elem_is_string = s.hvl_elem_is_string;
-    hn.elem_is_handle = s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone;
+    hn.elem_is_handle = s.class_id.IsValid() || IsGcTracedHvlKind(s.hvl_elem_kind);
     hn.elem_kind = s.hvl_elem_kind;
     hn.elem_max_bound = s.elem_queue_capacity;
     const lang::ResolvedType* srt = FindSignalType(sl->signal);
@@ -433,9 +433,12 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
                                    hn.elem_handle_kinds);
       if (ne.array_size != nullptr && !hn.elem_is_handle && !hn.elem_is_string)
         hn.elem_default_val = ComputeStructDefaultInit(nullptr, *srt, sidx, s.name);
-    } else if (ne.array_size != nullptr && !hn.elem_is_handle && !hn.elem_is_string &&
-               s.hvl_elem_four_state) {
-      hn.elem_default_val = Logic4::AllX(s.hvl_elem_width, s.hvl_elem_signed);
+    } else {
+      hn.elem_handle_offsets = s.embedded_handle_offsets;
+      hn.elem_handle_kinds = s.embedded_handle_kinds;
+      if (ne.array_size != nullptr && !hn.elem_is_handle && !hn.elem_is_string &&
+          s.hvl_elem_four_state)
+        hn.elem_default_val = Logic4::AllX(s.hvl_elem_width, s.hvl_elem_signed);
     }
   } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
              ll != nullptr && fb != nullptr && ll->slot < fb->slots->size()) {
@@ -447,7 +450,7 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     hn.elem_width = lm.hvl_elem_width;
     hn.elem_signed = lm.hvl_elem_signed;
     hn.elem_is_string = lm.hvl_elem_is_string;
-    hn.elem_is_handle = lm.class_id.IsValid() || lm.hvl_elem_kind != ir::HvlKind::kNone;
+    hn.elem_is_handle = lm.class_id.IsValid() || IsGcTracedHvlKind(lm.hvl_elem_kind);
     hn.elem_kind = lm.hvl_elem_kind;
     hn.elem_max_bound = lm.elem_queue_capacity;
     hn.elem_handle_offsets = lm.embedded_handle_offsets;
@@ -494,7 +497,8 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
       hn.elem_width = fmeta->elem_width;
       hn.elem_signed = fmeta->elem_signed;
       hn.elem_is_string = fmeta->hvl_elem_is_string;
-      hn.elem_is_handle = fmeta->class_id.IsValid() || fmeta->hvl_elem_kind != ir::HvlKind::kNone;
+      hn.elem_is_handle = fmeta->class_id.IsValid() || fmeta->hvl_elem_is_handle ||
+                          IsGcTracedHvlKind(fmeta->hvl_elem_kind);
       hn.elem_kind = fmeta->hvl_elem_kind;
       hn.elem_max_bound = fmeta->elem_queue_capacity;
       hn.elem_handle_offsets = fmeta->embedded_handle_offsets;

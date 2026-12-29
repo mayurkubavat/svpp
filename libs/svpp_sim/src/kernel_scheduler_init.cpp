@@ -62,6 +62,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     Logic4 init = s.init_val;
     std::vector<uint32_t> elem_offs = s.embedded_handle_offsets;
     const std::vector<ir::HvlKind>& elem_kinds = s.embedded_handle_kinds;
+    const bool elem_is_h = s.class_id.IsValid() || detail::IsGcTracedHvlKind(s.hvl_elem_kind);
     if (elem_offs.empty()) {
       if (const auto sfields = s.StructFields(); !sfields.empty()) {
         for (const ir::StructFieldInfo& sf : sfields) {
@@ -77,29 +78,27 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
       init = Logic4::FromU64(
           64,
           impl_->hvl_heap.AllocQueue(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string,
-                                     s.queue_capacity,
-                                     s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone,
-                                     elem_offs, s.elem_queue_capacity, s.hvl_elem_kind, elem_kinds),
+                                     s.queue_capacity, elem_is_h, elem_offs, s.elem_queue_capacity,
+                                     s.hvl_elem_kind, elem_kinds),
           false);
     } else if (s.hvl_kind == ir::HvlKind::kDynArray) {
       const bool outer_4s = (s.hvl_elem_kind != ir::HvlKind::kNone) ? false : s.hvl_elem_four_state;
       init = Logic4::FromU64(
           64,
-          impl_->hvl_heap.AllocDynArray(
-              s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string, s.fixed_array_size,
-              outer_4s, s.fixed_array_lo, s.fixed_array_descending,
-              s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone, elem_offs,
-              s.elem_queue_capacity, s.hvl_elem_kind, elem_kinds),
+          impl_->hvl_heap.AllocDynArray(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string,
+                                        s.fixed_array_size, outer_4s, s.fixed_array_lo,
+                                        s.fixed_array_descending, elem_is_h, elem_offs,
+                                        s.elem_queue_capacity, s.hvl_elem_kind, elem_kinds),
           false);
     } else if (s.hvl_kind == ir::HvlKind::kAssocArray) {
-      init = Logic4::FromU64(64,
-                             impl_->hvl_heap.AllocAssocArray(
-                                 s.hvl_elem_width, s.hvl_elem_signed, s.hvl_key_is_string,
-                                 s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone,
-                                 s.hvl_key_class_id.IsValid(), elem_offs, s.hvl_elem_is_string,
-                                 s.elem_queue_capacity, s.hvl_elem_kind, elem_kinds,
-                                 s.hvl_key_width, s.hvl_key_signed, s.hvl_elem_four_state),
-                             false);
+      init = Logic4::FromU64(
+          64,
+          impl_->hvl_heap.AllocAssocArray(
+              s.hvl_elem_width, s.hvl_elem_signed, s.hvl_key_is_string, elem_is_h,
+              s.hvl_key_class_id.IsValid(), elem_offs, s.hvl_elem_is_string, s.elem_queue_capacity,
+              s.hvl_elem_kind, elem_kinds, s.hvl_key_width, s.hvl_key_signed,
+              s.hvl_elem_four_state),
+          false);
     }
     const SignalId sid = state_.AddSignal(s.width, s.is_signed, s.four_state, init);
     if (!sid.IsValid() || sid.Index() != i) {

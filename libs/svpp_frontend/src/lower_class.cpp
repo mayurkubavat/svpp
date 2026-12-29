@@ -555,7 +555,7 @@ void Lowerer::RegisterAllClassDefinitions() {
                                     : InnerQueueCapacity(f.type, f.unpacked_dims, std::nullopt);
         const bool elem_is_real = (frt.kind == lang::BaseTypeKind::kReal) && !fm_udims.empty();
         const bool elem_is_handle =
-            !fm_udims.empty() && leaf_hk != ir::HvlKind::kNone && leaf_hk != ir::HvlKind::kString;
+            !fm_udims.empty() && IsGcTracedHvlKind(leaf_hk) && leaf_hk != ir::HvlKind::kString;
         def.fields.push_back(ir::ClassFieldMeta{
             .name = f.name,
             .field_index = fidx,

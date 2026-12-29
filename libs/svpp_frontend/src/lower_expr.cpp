@@ -578,6 +578,14 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             clit.elem_signed = (target_rt != nullptr) ? target_rt->is_signed : false;
             clit.elem_is_string =
                 (target_rt != nullptr && target_rt->kind == lang::BaseTypeKind::kString);
+            if (target_rt != nullptr) {
+              const ir::HvlKind leaf_hk = ClassifyHvlKind(*target_rt, {}, sidx);
+              clit.elem_is_handle = IsGcTracedHvlKind(leaf_hk) && leaf_hk != ir::HvlKind::kString;
+              if (!target_rt->struct_fields.empty()) {
+                CollectEmbeddedStructHandles(target_rt->struct_fields, 0u,
+                                             clit.elem_handle_offsets, clit.elem_handle_kinds);
+              }
+            }
             lang::ResolvedType elem_hint_storage;
             const lang::ResolvedType* item_hint = nullptr;
             if (target_rt != nullptr &&
