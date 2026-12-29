@@ -1008,7 +1008,7 @@ class Lowerer {
                                const LocalFrameBuilder& fb, const std::string& pkg_ctx);
   const lang::ResolvedType* InferLhsStructType(const lang::Expr& lhs, std::optional<size_t> sidx,
                                                const LocalFrameBuilder* fb) const;
-  const lang::ResolvedType* LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) const;
+  const lang::ResolvedType* LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx);
   Result<ir::IrLvalue> LowerLvalue(const lang::Expr& expr, std::optional<size_t> sidx,
                                    LocalFrameBuilder* fb, bool allow_const_ref = false);
   void ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t new_width,
@@ -1112,8 +1112,16 @@ class Lowerer {
   bool PopulateStructFieldCollectionLit(const lang::Expr& lhs_ast, std::optional<size_t> sidx,
                                         const LocalFrameBuilder* fb, ir::CollectionLitIrExpr& clit,
                                         lang::ResolvedType& elem_rt_out);
-  [[nodiscard]] std::optional<lang::ResolvedType> BuildSubprogramArgPatternHint(
-      const PendingSubprogram* callee_ps, size_t arg_idx);
+  struct FormalDefaultArg {
+    const lang::Expr* expr = nullptr;
+    const PendingSubprogram* owner_ps = nullptr;
+  };
+  [[nodiscard]] const PendingSubprogram* FindSubprogramMeta(uint32_t sub_id) const;
+  [[nodiscard]] FormalDefaultArg FindFormalDefaultArg(uint32_t sub_id,
+                                                      const PendingSubprogram* callee_ps,
+                                                      size_t arg_idx) const;
+  [[nodiscard]] std::optional<lang::ResolvedType> ResolveFormalCollectionArgHint(
+      uint32_t sub_id, const PendingSubprogram* callee_ps, size_t arg_idx);
   Result<ir::IrExprPtr> MaybeMarshalFixedArrayCallArg(uint32_t sub_id,
                                                       const PendingSubprogram* callee_ps,
                                                       size_t arg_idx, ir::IrExprPtr lowered_arg,
@@ -1391,7 +1399,8 @@ class Lowerer {
                           const lang::ResolvedType* elem_hint, bool insert_shift, SourceLoc loc,
                           std::vector<ir::IrExprPtr>& out_args,
                           std::vector<std::optional<ir::IrLvalue>>& out_lvals,
-                          std::optional<uint32_t> callee_sub_id = std::nullopt);
+                          std::optional<uint32_t> callee_sub_id = std::nullopt,
+                          const lang::CompactVector<std::string>* arg_names = nullptr);
   [[nodiscard]] const lang::GenerateContext* ActiveGenCtxForScope(size_t sidx) const noexcept;
   [[nodiscard]] ScopeBinding LookupScopeBinding(size_t sidx, const std::string& name) const;
   [[nodiscard]] std::optional<SignalId> LookupScopeSignal(size_t sidx,
@@ -1519,6 +1528,8 @@ class Lowerer {
   std::set<std::array<uint32_t, 5>> early_unit_uses_;
   std::unordered_map<std::string, uint32_t> unit_subprograms_;
   std::vector<PendingSubprogram> pending_subprograms_;
+  std::unordered_map<uint32_t, PendingSubprogram> pure_subprogram_meta_;
+  std::unordered_map<uint32_t, const lang::SubprogramDecl*> extern_method_proto_;
   std::vector<SynthesizedCtor> synthesized_ctors_;
   mutable std::unordered_map<std::string, lang::ResolvedType> block_typedefs_;
   std::span<const lang::ModuleItem> unit_items_;

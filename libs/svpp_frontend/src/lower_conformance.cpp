@@ -164,6 +164,7 @@ Result<ir::IrExprPtr> Lowerer::LowerCalleeDefaultArg(const PendingSubprogram& ps
                  : std::string{});
   const ScopedPkgCtx pkg_guard(current_pkg_ctx_, callee_pkg);
   const ScopedClassCtx cls_guard(current_class_, ps.owner_class);
+  const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, ps.gen_ctx.get(), ps.scope_idx);
   const ScopedActiveLocalFrame fb_guard(nullptr);
   const ScopedValue td_guard(block_typedefs_,
                              std::unordered_map<std::string, lang::ResolvedType>{});
@@ -186,32 +187,7 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
                                      std::vector<std::optional<ir::IrLvalue>>& out_lvals,
                                      uint64_t* out_default_mask) {
   const ir::SimSubprogram& callee_sub = design_.subprograms[sub_id];
-  uint32_t decl_sub_id = sub_id;
-  for (uint32_t g = 0u; g < 32u; ++g) {
-    bool hopped = false;
-    for (const SynthesizedCtor& sc : synthesized_ctors_)
-      if (sc.sub_id == decl_sub_id && sc.forward_base_ctor.has_value()) {
-        decl_sub_id = *sc.forward_base_ctor, hopped = true;
-        break;
-      }
-    if (!hopped)
-      break;
-  }
-  const PendingSubprogram* callee_ps = nullptr;
-  for (const PendingSubprogram& ps : pending_subprograms_)
-    if (ps.id == decl_sub_id) {
-      callee_ps = &ps;
-      break;
-    }
-  const lang::SubprogramDecl* sub_decl = (callee_ps != nullptr) ? callee_ps->decl : nullptr;
-  const lang::SubprogramDecl* proto_decl = (callee_ps != nullptr) ? callee_ps->proto_decl : nullptr;
-  auto default_expr_at = [&](size_t idx) -> const lang::Expr* {
-    if (sub_decl && idx < sub_decl->args.size() && sub_decl->args[idx].default_value)
-      return sub_decl->args[idx].default_value.get();
-    if (proto_decl && idx < proto_decl->args.size() && proto_decl->args[idx].default_value)
-      return proto_decl->args[idx].default_value.get();
-    return nullptr;
-  };
+  const PendingSubprogram* callee_ps = FindSubprogramMeta(sub_id);
 
   const size_t n_formal = callee_sub.args.size();
   const size_t total = std::max(n_formal, ast_args.size());
@@ -221,7 +197,8 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
   bool seen_named = false;
   size_t pos_idx = 0;
   for (size_t i = 0; i < ast_args.size(); ++i) {
-    const std::string& aname = (i < arg_names.size()) ? arg_names[i] : std::string{};
+    const std::string_view aname =
+        (i < arg_names.size()) ? std::string_view(arg_names[i]) : std::string_view{};
     if (!aname.empty()) {
       seen_named = true;
       bool matched = false;
@@ -258,22 +235,23 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
   for (size_t i = 0; i < ordered.size(); ++i)
     if (ordered[i] != nullptr)
       emit_count = std::max(emit_count, i + 1u);
-  if (sub_decl != nullptr || proto_decl != nullptr) {
-    for (size_t i = emit_count; i < n_formal; ++i) {
-      if (default_expr_at(i) != nullptr && callee_sub.args[i].dir == ir::ArgDir::kInput)
-        emit_count = i + 1u;
-      else
-        break;
+  for (size_t i = emit_count; i < n_formal; ++i) {
+    if (callee_sub.args[i].dir == ir::ArgDir::kInput &&
+        FindFormalDefaultArg(sub_id, callee_ps, i).expr != nullptr) {
+      emit_count = i + 1u;
     }
   }
   emit_count = std::min(emit_count, ordered.size());
 
   for (size_t i = 0; i < emit_count; ++i) {
     const lang::Expr* aexpr = ordered[i];
+    const PendingSubprogram* default_ps = callee_ps;
     bool is_default = false;
     if (aexpr == nullptr) {
-      if (const lang::Expr* de = default_expr_at(i); de != nullptr) {
-        aexpr = de;
+      if (const FormalDefaultArg fdef = FindFormalDefaultArg(sub_id, callee_ps, i);
+          fdef.expr != nullptr) {
+        aexpr = fdef.expr;
+        default_ps = fdef.owner_ps;
         is_default = true;
       }
     }
@@ -339,16 +317,13 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
     if (is_default && out_default_mask != nullptr && i < 64u) {
       *out_default_mask |= (uint64_t{1} << i);
     }
-    const lang::ResolvedType* arg_hint = LookupSubprogramArgType(sub_id, i);
-    std::optional<lang::ResolvedType> synth_hint;
-    if (arg_hint == nullptr || arg_hint->unpacked_dims.empty()) {
-      synth_hint = BuildSubprogramArgPatternHint(callee_ps, i);
-      if (synth_hint.has_value()) {
-        arg_hint = &*synth_hint;
-      }
-    }
-    Result<ir::IrExprPtr> ae_res = (is_default && callee_ps != nullptr)
-                                       ? LowerCalleeDefaultArg(*callee_ps, *aexpr, arg_hint)
+    const PendingSubprogram* hint_ps =
+        (is_default && default_ps != nullptr) ? default_ps : callee_ps;
+    const std::optional<lang::ResolvedType> formal_hint =
+        ResolveFormalCollectionArgHint(sub_id, hint_ps, i);
+    const lang::ResolvedType* arg_hint = formal_hint.has_value() ? &(*formal_hint) : nullptr;
+    Result<ir::IrExprPtr> ae_res = (is_default && default_ps != nullptr)
+                                       ? LowerCalleeDefaultArg(*default_ps, *aexpr, arg_hint)
                                        : LowerExpr(*aexpr, sidx, fb, arg_hint, pkg_ctx);
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, std::move(ae_res));
     if (!is_default && !is_ref && i < n_formal) {
@@ -358,11 +333,8 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
     out_args.push_back(std::move(ae));
     if (!is_default && i < n_formal && callee_sub.args[i].dir != ir::ArgDir::kInput) {
       if (is_const_ref) {
-        if (auto lv = LowerLvalue(*aexpr, sidx, fb, /*allow_const_ref=*/true); lv.has_value()) {
-          out_lvals.emplace_back(std::move(*lv));
-        } else {
-          out_lvals.emplace_back(std::nullopt);
-        }
+        auto lv = LowerLvalue(*aexpr, sidx, fb, /*allow_const_ref=*/true);
+        out_lvals.emplace_back(lv.has_value() ? std::optional(std::move(*lv)) : std::nullopt);
       } else {
         SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lv, LowerLvalue(*aexpr, sidx, fb, false));
         out_lvals.emplace_back(std::move(lv));

@@ -86,9 +86,19 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
         }
       }
       std::string impl_pkg = (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{};
+      auto make_ps = [&](uint32_t sid, const lang::SubprogramDecl* d,
+                         const lang::SubprogramDecl* proto = nullptr) {
+        return PendingSubprogram{.id = sid,
+                                 .scope_idx = impl_scope,
+                                 .pkg_name = impl_pkg,
+                                 .owner_class = cdef.id,
+                                 .decl = d,
+                                 .proto_decl = proto};
+      };
       if (m.is_extern || (cast->is_interface_class && m.body.empty())) {
         if (m.is_pure || (cast->is_interface_class && m.body.empty())) {
           const uint32_t stub_id = RegisterSubprogramStub(cdef.name + "::" + m.name, impl_scope, m);
+          pure_subprogram_meta_.insert_or_assign(stub_id, make_ps(stub_id, &m));
           if (m.name != "new") {
             own_vtable[ci].insert_or_assign(m.name, stub_id);
           }
@@ -134,6 +144,9 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
         continue;
       }
       const uint32_t id = RegisterSubprogramStub(cdef.name + "::" + m.name, impl_scope, *impl_decl);
+      if (m.is_extern && impl_decl != &m) {
+        extern_method_proto_.insert_or_assign(id, &m);
+      }
       if (m.name == "new") {
         cdef.constructor_id = id;
       } else {
@@ -142,14 +155,8 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
           own_static[ci].insert_or_assign(m.name, id);
         }
       }
-      pending_subprograms_.push_back(PendingSubprogram{
-          .id = id,
-          .scope_idx = impl_scope,
-          .pkg_name = impl_pkg,
-          .owner_class = cdef.id,
-          .decl = impl_decl,
-          .proto_decl = (m.is_extern && impl_decl != &m) ? &m : nullptr,
-      });
+      pending_subprograms_.push_back(
+          make_ps(id, impl_decl, (m.is_extern && impl_decl != &m) ? &m : nullptr));
     }
   }
   for (size_t ci = 0; ci < design_.classes.size(); ++ci) {

@@ -759,64 +759,12 @@ ir::CBinaryOp MapConstraintBinaryOp(lang::BinaryOp op) noexcept {
   return C::kAdd;
 }
 
-const lang::ResolvedType* Lowerer::LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) const {
-  for (const PendingSubprogram& ps : pending_subprograms_) {
-    if (ps.id == sub_id && ps.decl != nullptr && arg_idx < ps.decl->args.size()) {
-      if (!ps.decl->args[arg_idx].unpacked_dims.empty()) {
-        return nullptr;
-      }
-      const lang::DataType& dt = ps.decl->args[arg_idx].type;
-      if (dt.kind != lang::BaseTypeKind::kNamed) {
-        return nullptr;
-      }
-      if (!dt.package_name.empty()) {
-        if (const auto ptit = elab_.package_typedefs.find(dt.package_name);
-            ptit != elab_.package_typedefs.end()) {
-          if (const auto it = ptit->second.find(dt.type_name); it != ptit->second.end()) {
-            return &it->second;
-          }
-        }
-      }
-      if (ps.owner_class.IsValid()) {
-        ClassId walk = ps.owner_class;
-        for (uint32_t g = 0u; g < 32u && walk.IsValid(); ++g) {
-          if (walk.Index() < class_param_envs_.size()) {
-            const ClassParamEnv& penv = class_param_envs_[walk.Index()];
-            if (const auto tpit = penv.type_params.find(dt.type_name);
-                tpit != penv.type_params.end()) {
-              return &tpit->second;
-            }
-            if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
-              return &tdit->second;
-            }
-          }
-          walk = design_.classes[walk.Index()].base_class;
-        }
-      }
-      if (const auto sidx_opt = ps.scope_idx;
-          sidx_opt.has_value() && scopes_[*sidx_opt].elab != nullptr) {
-        if (const auto* td = scopes_[*sidx_opt].elab->FindTypedef(dt.type_name); td != nullptr) {
-          return td;
-        }
-      }
-      if (!ps.pkg_name.empty()) {
-        if (const auto ptit = elab_.package_typedefs.find(ps.pkg_name);
-            ptit != elab_.package_typedefs.end()) {
-          if (const auto it = ptit->second.find(dt.type_name); it != ptit->second.end()) {
-            return &it->second;
-          }
-        }
-      }
-      if (dt.package_name.empty()) {
-        if (const auto it = all_package_typedefs_.find(dt.type_name);
-            it != all_package_typedefs_.end()) {
-          return it->second;
-        }
-      }
-      return nullptr;
-    }
+const lang::ResolvedType* Lowerer::LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) {
+  auto hint = ResolveFormalCollectionArgHint(sub_id, nullptr, arg_idx);
+  if (!hint.has_value()) {
+    return nullptr;
   }
-  return nullptr;
+  return &owned_types_.emplace_back(std::move(*hint));
 }
 
 }  // namespace svpp::frontend::detail

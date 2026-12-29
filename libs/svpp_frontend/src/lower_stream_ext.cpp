@@ -502,8 +502,11 @@ constexpr uint32_t kMaxMarshalFixedArrayElems = 65536u;
 
 }  // namespace
 
-std::optional<lang::ResolvedType> Lowerer::BuildSubprogramArgPatternHint(
-    const PendingSubprogram* callee_ps, size_t arg_idx) {
+std::optional<lang::ResolvedType> Lowerer::ResolveFormalCollectionArgHint(
+    uint32_t sub_id, const PendingSubprogram* callee_ps, size_t arg_idx) {
+  if (callee_ps == nullptr) {
+    callee_ps = FindSubprogramMeta(sub_id);
+  }
   if (callee_ps == nullptr || callee_ps->decl == nullptr ||
       arg_idx >= callee_ps->decl->args.size()) {
     return std::nullopt;
@@ -517,21 +520,57 @@ std::optional<lang::ResolvedType> Lowerer::BuildSubprogramArgPatternHint(
                  : std::string{});
   const ScopedPkgCtx pkg_guard(current_pkg_ctx_, callee_pkg);
   const ScopedClassCtx cls_guard(current_class_, callee_ps->owner_class);
+  const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, callee_ps->gen_ctx.get(),
+                               callee_ps->scope_idx);
+  const ScopedActiveLocalFrame fb_guard(nullptr);
+  const ScopedValue td_guard(block_typedefs_,
+                             std::unordered_map<std::string, lang::ResolvedType>{});
+  std::vector<lang::ImportDecl> callee_imps;
+  if (!callee_ps->decl->local_imports.empty()) {
+    callee_imps.assign(callee_ps->decl->local_imports.begin(),
+                       callee_ps->decl->local_imports.end());
+  }
+  const ScopedValue imp_guard(active_local_imports_,
+                              callee_imps.empty()
+                                  ? static_cast<const std::vector<lang::ImportDecl>*>(nullptr)
+                                  : &callee_imps);
+
   const lang::SubprogramArg& farg = callee_ps->decl->args[arg_idx];
   const std::optional<size_t> callee_sidx = callee_ps->scope_idx;
   const size_t eval_sidx = callee_sidx.value_or(scopes_.size());
   lang::ResolvedType rt = ResolveDataTypeFull(farg.type, callee_sidx);
+
   std::vector<lang::ResolvedUnpackedDim> udims;
   for (const lang::RangeDim& d : farg.unpacked_dims) {
     udims.push_back(ResolveUnpackedRangeDim(d, eval_sidx, nullptr));
   }
-  if (const auto* td_u = LookupTypedefUnpackedDims(farg.type, callee_sidx); td_u != nullptr) {
-    for (const lang::RangeDim& d : *td_u) {
-      udims.push_back(ResolveUnpackedRangeDim(d, eval_sidx, nullptr));
+  const auto td_res = LookupTypedefUnpackedDimsWithPkg(farg.type, callee_sidx);
+  if (td_res.dims != nullptr && !td_res.dims->empty()) {
+    if (!td_res.defining_pkg.empty()) {
+      const ScopedActiveLocalFrame dim_fb_guard(nullptr);
+      const ScopedValue<const std::vector<lang::ImportDecl>*> dim_imp_guard(active_local_imports_,
+                                                                            nullptr);
+      const ScopedGenCtx dim_gen_guard(active_gen_ctx_, active_gen_scope_, nullptr, std::nullopt);
+      const ScopedClassCtx dim_cls_guard(current_class_, ClassId::Invalid());
+      const ScopedPkgCtx dim_pkg_guard(current_pkg_ctx_, td_res.defining_pkg);
+      for (const lang::RangeDim& d : *td_res.dims) {
+        udims.push_back(ResolveUnpackedRangeDim(d, scopes_.size(), nullptr));
+      }
+    } else {
+      for (const lang::RangeDim& d : *td_res.dims) {
+        udims.push_back(ResolveUnpackedRangeDim(d, eval_sidx, nullptr));
+      }
+    }
+    if (rt.unpacked_dims.size() > td_res.dims->size()) {
+      udims.insert(udims.end(),
+                   rt.unpacked_dims.begin() + static_cast<std::ptrdiff_t>(td_res.dims->size()),
+                   rt.unpacked_dims.end());
     }
   } else if (!rt.unpacked_dims.empty()) {
     udims.insert(udims.end(), rt.unpacked_dims.begin(), rt.unpacked_dims.end());
   }
+
+  NormalizeUnpackedStructLayout(rt);
   if (udims.empty() && rt.struct_fields.empty()) {
     return std::nullopt;
   }
@@ -566,34 +605,13 @@ Result<ir::IrExprPtr> Lowerer::MaybeMarshalFixedArrayCallArg(uint32_t sub_id,
   uint32_t formal_elem_w = 0u;
   bool formal_elem_signed = false;
   bool formal_elem_four_state = arr.elem_four_state;
-  if (callee_ps != nullptr && callee_ps->decl != nullptr &&
-      arg_idx < callee_ps->decl->args.size()) {
-    const std::string callee_pkg =
-        !callee_ps->pkg_name.empty()
-            ? callee_ps->pkg_name
-            : ((callee_ps->owner_class.IsValid() &&
-                callee_ps->owner_class.Index() < class_pkg_by_id_.size())
-                   ? class_pkg_by_id_[callee_ps->owner_class.Index()]
-                   : std::string{});
-    const ScopedPkgCtx pkg_guard(current_pkg_ctx_, callee_pkg);
-    const ScopedClassCtx cls_guard(current_class_, callee_ps->owner_class);
-    const lang::SubprogramArg& farg = callee_ps->decl->args[arg_idx];
-    const lang::ResolvedType frt = ResolveDataTypeFull(farg.type, callee_ps->scope_idx);
-    formal_elem_w = frt.width;
-    formal_elem_signed = frt.is_signed;
-    formal_elem_four_state = frt.four_state;
-    for (const lang::RangeDim& d : farg.unpacked_dims) {
+  if (const auto hint = ResolveFormalCollectionArgHint(sub_id, callee_ps, arg_idx);
+      hint.has_value()) {
+    formal_elem_w = hint->width;
+    formal_elem_signed = hint->is_signed;
+    formal_elem_four_state = hint->four_state;
+    for (const lang::ResolvedUnpackedDim& d : hint->unpacked_dims) {
       formal_dims.push_back(HvlKindForCallDim(d.kind));
-    }
-    if (const auto* td_u = LookupTypedefUnpackedDims(farg.type, callee_ps->scope_idx);
-        td_u != nullptr) {
-      for (const lang::RangeDim& d : *td_u) {
-        formal_dims.push_back(HvlKindForCallDim(d.kind));
-      }
-    } else if (!frt.unpacked_dims.empty()) {
-      for (const lang::ResolvedUnpackedDim& d : frt.unpacked_dims) {
-        formal_dims.push_back(HvlKindForCallDim(d.kind));
-      }
     }
   } else {
     const uint32_t slot = callee_sub.args[arg_idx].local_slot;

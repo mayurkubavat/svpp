@@ -287,7 +287,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
       mc.receiver = std::move(recv);
       mc.method = mem->member;
       mc.static_subprogram_id = static_sub_id;
-      if (method_sub_id.has_value()) {
+      if (method_sub_id.has_value() && *method_sub_id < design_.subprograms.size()) {
         SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*method_sub_id, node.args, node.arg_names, sidx,
                                                   fb, pkg_ctx, loc, mc.args, mc.arg_lvals,
                                                   &mc.default_arg_mask));
@@ -647,6 +647,126 @@ bool Lowerer::IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb)
            (op->else_expr != nullptr && IsRealOperand(*op->else_expr, fb));
   }
   return false;
+}
+
+const PendingSubprogram* Lowerer::FindSubprogramMeta(uint32_t sub_id) const {
+  uint32_t decl_sub_id = sub_id;
+  for (uint32_t g = 0u; g < 32u; ++g) {
+    bool hopped = false;
+    for (const SynthesizedCtor& sc : synthesized_ctors_) {
+      if (sc.sub_id == decl_sub_id && sc.forward_base_ctor.has_value()) {
+        decl_sub_id = *sc.forward_base_ctor;
+        hopped = true;
+        break;
+      }
+    }
+    if (!hopped) {
+      break;
+    }
+  }
+  if (const auto pit = pure_subprogram_meta_.find(decl_sub_id);
+      pit != pure_subprogram_meta_.end()) {
+    return &pit->second;
+  }
+  for (const PendingSubprogram& ps : pending_subprograms_) {
+    if (ps.id == decl_sub_id) {
+      return &ps;
+    }
+  }
+  return nullptr;
+}
+
+Lowerer::FormalDefaultArg Lowerer::FindFormalDefaultArg(uint32_t sub_id,
+                                                        const PendingSubprogram* callee_ps,
+                                                        size_t arg_idx) const {
+  if (callee_ps == nullptr) {
+    callee_ps = FindSubprogramMeta(sub_id);
+  }
+  if (callee_ps == nullptr || callee_ps->decl == nullptr) {
+    return {};
+  }
+  auto lookup_in = [&](uint32_t sid, const PendingSubprogram* ps) -> FormalDefaultArg {
+    if (ps == nullptr || ps->decl == nullptr) {
+      return {};
+    }
+    if (arg_idx < ps->decl->args.size() && ps->decl->args[arg_idx].default_value != nullptr) {
+      return {.expr = ps->decl->args[arg_idx].default_value.get(), .owner_ps = ps};
+    }
+    if (ps->proto_decl != nullptr && arg_idx < ps->proto_decl->args.size() &&
+        ps->proto_decl->args[arg_idx].default_value != nullptr) {
+      return {.expr = ps->proto_decl->args[arg_idx].default_value.get(), .owner_ps = ps};
+    }
+    if (const auto epit = extern_method_proto_.find(sid);
+        epit != extern_method_proto_.end() && epit->second != nullptr &&
+        arg_idx < epit->second->args.size() &&
+        epit->second->args[arg_idx].default_value != nullptr) {
+      return {.expr = epit->second->args[arg_idx].default_value.get(), .owner_ps = ps};
+    }
+    return {};
+  };
+  if (const FormalDefaultArg direct = lookup_in(callee_ps->id, callee_ps); direct.expr != nullptr) {
+    return direct;
+  }
+  if (!callee_ps->owner_class.IsValid() ||
+      callee_ps->owner_class.Index() >= design_.classes.size()) {
+    return {};
+  }
+  const std::string& raw_name = callee_ps->decl->name;
+  const size_t sep = raw_name.rfind("::");
+  const std::string mname = (sep != std::string::npos) ? raw_name.substr(sep + 2u) : raw_name;
+  if (mname.empty() || mname == "new") {
+    return {};
+  }
+  const size_t expected_arity = callee_ps->decl->args.size();
+  ClassId base_cid = design_.classes[callee_ps->owner_class.Index()].base_class;
+  for (uint32_t guard = 0u;
+       guard < 32u && base_cid.IsValid() && base_cid.Index() < design_.classes.size(); ++guard) {
+    const ir::SimClassDef& bdef = design_.classes[base_cid.Index()];
+    if (const auto mit = bdef.vtable.find(mname);
+        mit != bdef.vtable.end() && mit->second != sub_id) {
+      const PendingSubprogram* bps = FindSubprogramMeta(mit->second);
+      if (bps != nullptr && bps->decl != nullptr && bps->decl->args.size() == expected_arity) {
+        if (const FormalDefaultArg inherited = lookup_in(mit->second, bps);
+            inherited.expr != nullptr) {
+          return inherited;
+        }
+      }
+    }
+    base_cid = bdef.base_class;
+  }
+  return {};
+}
+
+Status Lowerer::LowerHvlCallArgs(const std::vector<lang::ExprPtr>& ast_args,
+                                 std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                 const std::string& pkg_ctx, const lang::ResolvedType* elem_hint,
+                                 bool insert_shift, SourceLoc loc,
+                                 std::vector<ir::IrExprPtr>& out_args,
+                                 std::vector<std::optional<ir::IrLvalue>>& out_lvals,
+                                 std::optional<uint32_t> callee_sub_id,
+                                 const lang::CompactVector<std::string>* arg_names) {
+  if (callee_sub_id.has_value() && *callee_sub_id < design_.subprograms.size()) {
+    const std::vector<std::string> empty_names;
+    const std::vector<std::string>& names_ref =
+        (arg_names != nullptr) ? static_cast<const std::vector<std::string>&>(*arg_names)
+                               : empty_names;
+    return LowerOrderedCallArgs(*callee_sub_id, ast_args, names_ref, sidx, fb, pkg_ctx, loc,
+                                out_args, out_lvals);
+  }
+  for (size_t ai = 0; ai < ast_args.size(); ++ai) {
+    const lang::ExprPtr& a = ast_args[ai];
+    if (a == nullptr) {
+      out_args.push_back(MakeConstU32(0u, loc));
+      out_lvals.emplace_back(std::nullopt);
+      continue;
+    }
+    const lang::ResolvedType* ah = (insert_shift && ai != 1u) ? nullptr : elem_hint;
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, ah, pkg_ctx));
+    out_args.push_back(std::move(ae));
+    auto lv = LowerLvalue(*a, sidx, fb, false);
+    out_lvals.emplace_back(lv.has_value() ? std::optional(std::move(*lv)) : std::nullopt);
+  }
+  return OkStatus();
 }
 
 }  // namespace svpp::frontend::detail
