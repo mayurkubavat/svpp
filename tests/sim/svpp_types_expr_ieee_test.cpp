@@ -1643,4 +1643,193 @@ TEST(SvppTypesExprIeeeTest, ConcurrentSvaAndMatchItemWithStructArrayIndex) {
   EXPECT_EQ(res->stdout_text, "logged=20,calls=1\n");
 }
 
+TEST(SvppTypesExprIeeeTest, ContinuousAssignFixedUnpackedArraysAndPatterns) {
+  static constexpr const char* kSrc = R"sv(
+    module top;
+      logic [7:0] src_arr[0:3];
+      logic [7:0] dst_arr[0:3];
+      wire  [7:0] wire_dst[0:3];
+      logic [7:0] slice_dst[0:3];
+      logic [7:0] pat_dst[0:3];
+      logic [7:0] def_dst[0:3];
+      logic [7:0] mat_dst[0:1][0:1];
+      logic [7:0] mat_copy[0:1][0:1];
+      logic [7:0] a, b, dval;
+
+      assign dst_arr = src_arr;
+      assign wire_dst = src_arr;
+      assign slice_dst[1:2] = src_arr[0:1];
+      assign pat_dst = '{a, b, 8'hAA, 8'h55};
+      assign def_dst = '{0: a, default: dval};
+      assign mat_dst = '{'{a, b}, '{8'hC0, dval}};
+      assign mat_copy = mat_dst;
+
+      initial begin
+        slice_dst[0] = 8'hF0;
+        slice_dst[3] = 8'hF3;
+        src_arr[0] = 8'h11;
+        src_arr[1] = 8'h22;
+        src_arr[2] = 8'h33;
+        src_arr[3] = 8'h44;
+        a = 8'h01;
+        b = 8'h02;
+        dval = 8'h77;
+        #1;
+        $display("t1_dst=%h,%h,%h,%h", dst_arr[0], dst_arr[1], dst_arr[2], dst_arr[3]);
+        $display("t1_wire=%h,%h,%h,%h", wire_dst[0], wire_dst[1], wire_dst[2], wire_dst[3]);
+        $display("t1_slice=%h,%h,%h,%h", slice_dst[0], slice_dst[1], slice_dst[2], slice_dst[3]);
+        $display("t1_pat=%h,%h,%h,%h", pat_dst[0], pat_dst[1], pat_dst[2], pat_dst[3]);
+        $display("t1_def=%h,%h,%h,%h", def_dst[0], def_dst[1], def_dst[2], def_dst[3]);
+        $display("t1_mat=%h,%h,%h,%h",
+                 mat_copy[0][0], mat_copy[0][1], mat_copy[1][0], mat_copy[1][1]);
+
+        src_arr[0] = 8'hA1;
+        src_arr[1] = 8'hB2;
+        src_arr[2] = 8'hC3;
+        src_arr[3] = 8'hD4;
+        a = 8'h19;
+        b = 8'h28;
+        dval = 8'h99;
+        #1;
+        $display("t2_dst=%h,%h,%h,%h", dst_arr[0], dst_arr[1], dst_arr[2], dst_arr[3]);
+        $display("t2_wire=%h,%h,%h,%h", wire_dst[0], wire_dst[1], wire_dst[2], wire_dst[3]);
+        $display("t2_slice=%h,%h,%h,%h", slice_dst[0], slice_dst[1], slice_dst[2], slice_dst[3]);
+        $display("t2_pat=%h,%h,%h,%h", pat_dst[0], pat_dst[1], pat_dst[2], pat_dst[3]);
+        $display("t2_def=%h,%h,%h,%h", def_dst[0], def_dst[1], def_dst[2], def_dst[3]);
+        $display("t2_mat=%h,%h,%h,%h",
+                 mat_copy[0][0], mat_copy[0][1], mat_copy[1][0], mat_copy[1][1]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "t1_dst=11,22,33,44\n"
+            "t1_wire=11,22,33,44\n"
+            "t1_slice=f0,11,22,f3\n"
+            "t1_pat=01,02,aa,55\n"
+            "t1_def=01,77,77,77\n"
+            "t1_mat=01,02,c0,77\n"
+            "t2_dst=a1,b2,c3,d4\n"
+            "t2_wire=a1,b2,c3,d4\n"
+            "t2_slice=f0,a1,b2,f3\n"
+            "t2_pat=19,28,aa,55\n"
+            "t2_def=19,99,99,99\n"
+            "t2_mat=19,28,c0,99\n");
+}
+
+TEST(SvppTypesExprIeeeTest, ContinuousAssignConstAndRealUnpackedArrays) {
+  static constexpr const char* kSrc = R"sv(
+    module top;
+      localparam logic [7:0] CONST_ARR [0:3] = '{8'h11, 8'h22, 8'h33, 8'h44};
+      localparam real REAL_PARAM [0:1] = '{1.5, 2.5};
+
+      logic [7:0] const_dst[0:3];
+      real real_pat[0:1];
+      real real_const[0:1];
+      real real_copy[0:1];
+      int k;
+
+      assign const_dst = CONST_ARR;
+      assign real_pat = '{1.5, k};
+      assign real_const = REAL_PARAM;
+      assign real_copy = real_pat;
+
+      initial begin
+        k = 7;
+        #1;
+        $display("const=%h,%h,%h,%h",
+                 const_dst[0], const_dst[1], const_dst[2], const_dst[3]);
+        $display("rparam=%.2f,%.2f eq=%0d",
+                 real_const[0], real_const[1],
+                 (real_const[0] == 1.5 && real_const[1] == 2.5));
+        $display("rpat1=%.2f,%.2f copy1=%.2f,%.2f eq=%0d",
+                 real_pat[0], real_pat[1], real_copy[0], real_copy[1],
+                 (real_pat[0] == 1.5 && real_pat[1] == 7.0 &&
+                  real_copy[0] == 1.5 && real_copy[1] == 7.0));
+        k = -3;
+        #1;
+        $display("rpat2=%.2f,%.2f copy2=%.2f,%.2f eq=%0d",
+                 real_pat[0], real_pat[1], real_copy[0], real_copy[1],
+                 (real_pat[0] == 1.5 && real_pat[1] == -3.0 &&
+                  real_copy[0] == 1.5 && real_copy[1] == -3.0));
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const std::string expected =
+      "const=11,22,33,44\n"
+      "rparam=1.50,2.50 eq=1\n"
+      "rpat1=1.50,7.00 copy1=1.50,7.00 eq=1\n"
+      "rpat2=1.50,-3.00 copy2=1.50,-3.00 eq=1\n";
+
+  const auto scalar = CompileAndRun(kSrc);
+  ASSERT_TRUE(scalar.has_value()) << scalar.error().Format();
+  EXPECT_EQ(scalar->stdout_text, expected);
+
+  svpp::sim::RunOptions par_opts;
+  par_opts.backend = svpp::sim::BackendKind::kCpuParallel;
+  par_opts.threads = 2;
+  const auto parallel = CompileAndRun(kSrc, std::move(par_opts));
+  ASSERT_TRUE(parallel.has_value()) << parallel.error().Format();
+  EXPECT_EQ(parallel->stdout_text, expected);
+
+  // Unpacked array shape mismatch in continuous assignment must fail elaboration.
+  const auto bad = svpp::frontend::CompileString(
+      "cont_assign_shape_mismatch.sv",
+      "module top;\n"
+      "  logic [7:0] src[0:3];\n"
+      "  logic [7:0] dst[0:2];\n"
+      "  assign dst = src;\n"
+      "endmodule\n");
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_EQ(bad.error().code, svpp::ErrorCode::kElaboration);
+}
+
+TEST(SvppTypesExprIeeeTest, ContinuousAssignFuncReadingRealUnpackedArray) {
+  static constexpr const char* kSrc = R"sv(
+    module top;
+      real real_pat[0:1];
+      int k;
+      logic lt;
+
+      assign real_pat = '{1.5, k};
+
+      function automatic logic is_second_less();
+        return (real_pat[1] < real_pat[0]);
+      endfunction
+
+      assign lt = is_second_less();
+
+      initial begin
+        k = -3;
+        #1;
+        $display("neg_lt=%0d", lt);
+        k = 4;
+        #1;
+        $display("pos_lt=%0d", lt);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const std::string expected =
+      "neg_lt=1\n"
+      "pos_lt=0\n";
+
+  const auto scalar = CompileAndRun(kSrc);
+  ASSERT_TRUE(scalar.has_value()) << scalar.error().Format();
+  EXPECT_EQ(scalar->stdout_text, expected);
+
+  svpp::sim::RunOptions par_opts;
+  par_opts.backend = svpp::sim::BackendKind::kCpuParallel;
+  par_opts.threads = 2;
+  const auto parallel = CompileAndRun(kSrc, std::move(par_opts));
+  ASSERT_TRUE(parallel.has_value()) << parallel.error().Format();
+  EXPECT_EQ(parallel->stdout_text, expected);
+}
+
 }  // namespace

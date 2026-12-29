@@ -75,6 +75,12 @@ Result<std::vector<const lang::Expr*>> BindArrayKeys(const ir::SimArray& arr, si
   return values;
 }
 
+double ScopeScale(const ir::SimDesign& design, ScopeId scope) {
+  const ir::SimScope& sc = design.scopes[scope.Index()];
+  const int32_t unit = sc.has_timescale ? sc.timescale.unit_exp : design.timescale.unit_exp;
+  return std::pow(10.0, static_cast<double>(unit - design.timescale.precision_exp));
+}
+
 }  // namespace
 
 Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayPattern(ArrayId aid,
@@ -84,6 +90,7 @@ Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayPattern(ArrayId aid,
                                                         bool non_blocking, SourceLoc loc) {
   const ir::SimArray& arr = design_.arrays[aid.Index()];
   const auto* hint = scopes_[arr.scope.Index()].FindDirectArrayElemType(arr.name);
+  const bool elem_is_real = hint != nullptr && hint->kind == lang::BaseTypeKind::kReal;
   ir::BlockIrStmt block;
   std::vector<int64_t> path(arr.dims.size());
   const auto walk = [&](auto&& self, const lang::AssignPatternExpr& pattern, size_t dim,
@@ -157,7 +164,8 @@ Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayPattern(ArrayId aid,
                                                                      .slice = std::nullopt}),
                                                    .width = arr.elem_width,
                                                    .is_signed = arr.elem_signed,
-                                                   .four_state = arr.elem_four_state},
+                                                   .four_state = arr.elem_four_state,
+                                                   .is_real = elem_is_real},
                                .rhs = std::move(rhs)},
           .loc = site}));
     }
@@ -170,10 +178,7 @@ Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayPattern(ArrayId aid,
 Status Lowerer::LowerScopeVarInits(size_t sidx) {
   const ScopeContext& ctx = scopes_[sidx];
   const lang::ElaboratedInstance& elab = *ctx.elab;
-  const ir::SimScope& sc = design_.scopes[ctx.scope_id.Index()];
-  const int32_t scope_unit = sc.has_timescale ? sc.timescale.unit_exp : design_.timescale.unit_exp;
-  const double scale =
-      std::pow(10.0, static_cast<double>(scope_unit - design_.timescale.precision_exp));
+  const double scale = ScopeScale(design_, ctx.scope_id);
   auto register_net_strength = [&](size_t proc_start, const lang::DriveStrengthSpec& drive_str) {
     if (drive_str.Empty()) {
       return;
@@ -633,50 +638,22 @@ void Lowerer::AddLvalContAssign(ScopeId scope, ir::IrLvalue lhs, ir::IrExprPtr r
 Status Lowerer::LowerContinuousAssign(size_t sidx, const lang::ContinuousAssignDecl& ca) {
   const ScopeContext& ctx = scopes_[sidx];
   const size_t proc_start = design_.processes.size();
-  const ir::SimScope& sc = design_.scopes[ctx.scope_id.Index()];
-  const int32_t scope_unit = sc.has_timescale ? sc.timescale.unit_exp : design_.timescale.unit_exp;
-  const double scale =
-      std::pow(10.0, static_cast<double>(scope_unit - design_.timescale.precision_exp));
+  const double scale = ScopeScale(design_, ctx.scope_id);
   const ir::DelayTuple ca_delays =
       ExtractDelayTupleAfterLoc(ca.loc, sidx, /*stop_at_lparen_non_strength=*/true);
 
-  // Check if LHS is an `inout` aliased port (whole vector, slice, or bit-select).
-  if (auto st = TryLowerInoutAssign(sidx, ca); st.has_value()) {
-    if (st->has_value() && (!ca.drive_strength.Empty() || !ca_delays.Empty())) {
-      for (size_t pi = proc_start; pi < design_.processes.size(); ++pi) {
-        const ir::SimProcess& p = design_.processes[pi];
-        if (p.cont_net_target.has_value()) {
-          RegisterDriverStrengthDelay(p.cont_net_target->net, p.cont_net_target->driver,
-                                      SignalId::Invalid(), p.id, ctx.scope_id, "assign",
-                                      ca.drive_strength, ca_delays, scale);
-        }
-      }
+  auto register_strength_delay = [&]() {
+    if (ca.drive_strength.Empty() && ca_delays.Empty()) {
+      return;
     }
-    return std::move(*st);
-  }
-
-  SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*ca.lhs, sidx, nullptr));
-  const lang::ResolvedType* struct_hint = InferLhsStructType(*ca.lhs, sidx, nullptr);
-  std::optional<lang::ResolvedType> owned_hint;
-  if (struct_hint == nullptr) {
-    owned_hint = InferLhsStructTypeOwned(*ca.lhs, sidx, nullptr);
-    struct_hint = owned_hint.has_value() ? &(*owned_hint) : nullptr;
-  }
-  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs,
-                        LowerAssignRhsExpr(*ca.lhs, lhs, *ca.rhs, struct_hint, sidx, nullptr, ""));
-  AddLvalContAssign(ctx.scope_id, std::move(lhs), std::move(rhs), ca.loc);
-  if ((!ca.drive_strength.Empty() || !ca_delays.Empty()) && design_.processes.size() > proc_start) {
     for (size_t pi = proc_start; pi < design_.processes.size(); ++pi) {
       const ir::SimProcess& p = design_.processes[pi];
-      NetId nid = NetId::Invalid();
-      DriverId did = DriverId::Invalid();
+      const NetId nid = p.cont_net_target ? p.cont_net_target->net : NetId::Invalid();
+      const DriverId did = p.cont_net_target ? p.cont_net_target->driver : DriverId::Invalid();
       SignalId direct_sig = SignalId::Invalid();
-      if (p.cont_net_target.has_value()) {
-        nid = p.cont_net_target->net;
-        did = p.cont_net_target->driver;
-      } else if (p.body != nullptr) {
-        if (const auto* as = std::get_if<ir::AssignIrStmt>(&p.body->node); as != nullptr) {
-          if (const auto* sl = std::get_if<ir::SignalLval>(&as->lhs.target); sl != nullptr) {
+      if (!p.cont_net_target && p.body != nullptr) {
+        if (const auto* as = std::get_if<ir::AssignIrStmt>(&p.body->node)) {
+          if (const auto* sl = std::get_if<ir::SignalLval>(&as->lhs.target)) {
             direct_sig = sl->signal;
           }
         }
@@ -690,7 +667,77 @@ Status Lowerer::LowerContinuousAssign(size_t sidx, const lang::ContinuousAssignD
                                     ca.drive_strength, ca_delays, scale);
       }
     }
+  };
+
+  // Check if LHS is an `inout` aliased port (whole vector, slice, or bit-select).
+  if (auto st = TryLowerInoutAssign(sidx, ca); st.has_value()) {
+    if (st->has_value()) {
+      register_strength_delay();
+    }
+    return std::move(*st);
   }
+
+  // Whole or sliced fixed unpacked array continuous assigns (`assign dst = src;`,
+  // `assign dst[1:2] = src[0:1];`).
+  if (auto pair = TryLowerArrayPair(*ca.lhs, *ca.rhs, /*writing=*/false, sidx, nullptr, "")) {
+    SVPP_ASSIGN_OR_RETURN(auto arrays, std::move(*pair));
+    auto* dst_cat = std::get_if<ir::ConcatIrExpr>(&arrays.left->node);
+    auto* src_cat = std::get_if<ir::ConcatIrExpr>(&arrays.right->node);
+    if (dst_cat && src_cat && dst_cat->parts.size() == src_cat->parts.size()) {
+      for (size_t i = 0; i < dst_cat->parts.size(); ++i) {
+        if (auto* ar = std::get_if<ir::ArrayReadExpr>(&dst_cat->parts[i]->node)) {
+          const ir::SimArray& arr = design_.arrays[ar->array.Index()];
+          const auto* elem = scopes_[arr.scope.Index()].FindDirectArrayElemType(arr.name);
+          AddLvalContAssign(
+              ctx.scope_id,
+              ir::IrLvalue{.target = std::make_unique<ir::ArrayLval>(ir::ArrayLval{
+                               .array = ar->array, .indices = std::move(ar->indices)}),
+                           .width = arr.elem_width,
+                           .is_signed = arr.elem_signed,
+                           .four_state = arr.elem_four_state,
+                           .is_real = elem != nullptr && elem->kind == lang::BaseTypeKind::kReal},
+              std::move(src_cat->parts[i]), ca.loc);
+        }
+      }
+      register_strength_delay();
+      return OkStatus();
+    }
+  }
+
+  SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*ca.lhs, sidx, nullptr));
+  // Whole fixed unpacked array assignment patterns (`assign dst = '{...};`) and constant arrays.
+  if (const auto* arr = ir::GetBoxedIf<ir::ArrayLval>(lhs.target);
+      arr != nullptr && arr->indices.empty() && !arr->slice.has_value()) {
+    std::optional<ir::BlockIrStmt> blk;
+    if (const auto* pat = std::get_if<lang::AssignPatternExpr>(&ca.rhs->node); pat != nullptr) {
+      SVPP_ASSIGN_OR_RETURN(
+          blk, LowerFixedArrayPattern(arr->array, *pat, sidx, nullptr, "", false, ca.rhs->loc));
+    } else if (const auto cparam = LookupConstArrayParamForExpr(*ca.rhs, sidx, nullptr, "");
+               cparam.has_value()) {
+      SVPP_ASSIGN_OR_RETURN(
+          blk, LowerFixedArrayFromConstParam(arr->array, *cparam, false, ca.rhs->loc));
+    }
+    if (blk.has_value()) {
+      for (auto& stmt : blk->stmts) {
+        if (auto* as = std::get_if<ir::AssignIrStmt>(&stmt->node); as != nullptr) {
+          AddLvalContAssign(ctx.scope_id, std::move(as->lhs), std::move(as->rhs), ca.loc);
+        }
+      }
+      register_strength_delay();
+      return OkStatus();
+    }
+  }
+
+  const lang::ResolvedType* struct_hint = InferLhsStructType(*ca.lhs, sidx, nullptr);
+  std::optional<lang::ResolvedType> owned_hint;
+  if (struct_hint == nullptr) {
+    owned_hint = InferLhsStructTypeOwned(*ca.lhs, sidx, nullptr);
+    struct_hint = owned_hint.has_value() ? &(*owned_hint) : nullptr;
+  }
+  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs,
+                        LowerAssignRhsExpr(*ca.lhs, lhs, *ca.rhs, struct_hint, sidx, nullptr, ""));
+  AddLvalContAssign(ctx.scope_id, std::move(lhs), std::move(rhs), ca.loc);
+  register_strength_delay();
   return OkStatus();
 }
 
@@ -707,10 +754,7 @@ Status Lowerer::LowerGateInst(size_t sidx, const lang::GateInstDecl& gate) {
   const ir::SimGateKind gk = ConvertGateKind(gate.kind);
   const bool is_tristate = (gk == ir::SimGateKind::kBufif0 || gk == ir::SimGateKind::kBufif1 ||
                             gk == ir::SimGateKind::kNotif0 || gk == ir::SimGateKind::kNotif1);
-  const ir::SimScope& sc = design_.scopes[ctx.scope_id.Index()];
-  const int32_t scope_unit = sc.has_timescale ? sc.timescale.unit_exp : design_.timescale.unit_exp;
-  const double scale =
-      std::pow(10.0, static_cast<double>(scope_unit - design_.timescale.precision_exp));
+  const double scale = ScopeScale(design_, ctx.scope_id);
   const ir::DelayTuple gate_delays =
       ExtractDelayTupleAfterLoc(gate.loc, sidx, /*stop_at_lparen_non_strength=*/true);
   const std::string prim_label = gate.inst_name.empty() ? gate.primitive_kw : gate.inst_name;

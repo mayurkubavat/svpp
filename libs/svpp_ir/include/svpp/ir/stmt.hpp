@@ -358,6 +358,7 @@ struct AssignIntraDelay {
 /// @brief Blocking (`=`) or non-blocking (`<=`) procedural assignment statement.
 struct AssignIrStmt {
   bool non_blocking = false;                ///< True for NBA (`<=`), false for blocking.
+  bool is_deposit = false;                  ///< True for `$deposit(lvalue, value)` one-shot write.
   IrLvalue lhs;                             ///< Assignment target.
   IrExprPtr rhs;                            ///< Assigned value expression.
   std::unique_ptr<AssignIntraDelay> intra;  ///< Non-null when `#delay` or `##N` is present.

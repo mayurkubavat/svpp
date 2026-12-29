@@ -692,6 +692,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
         .elem_signed = !process_elem && sig_type.is_signed,
         .elem_four_state = !process_elem && sig_type.four_state,
         .net_kind = arr_nk,
+        .elem_is_real = !process_elem && sig_type.kind == lang::BaseTypeKind::kReal,
         .hvl_elem_kind = hvl_kind,
         .dims = std::move(dims),
         .total_elems = total,

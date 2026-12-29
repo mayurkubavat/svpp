@@ -338,51 +338,37 @@ void CollectProcessStmtDrivers(
     std::unordered_set<uint32_t>& visited_subs,
     std::unordered_map<size_t, std::vector<BitRangeWrite>>& sig_writes,
     std::unordered_map<size_t, std::vector<ArrayElemWrite>>& arr_writes) {
+  auto visit = [&](const ir::IrStmtPtr& st) {
+    if (st != nullptr) {
+      CollectProcessStmtDrivers(design, *st, proc_idx, kind, visited_subs, sig_writes, arr_writes);
+    }
+  };
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
           for (const ir::IrStmtPtr& st : node.stmts) {
-            if (st != nullptr) {
-              CollectProcessStmtDrivers(design, *st, proc_idx, kind, visited_subs, sig_writes,
-                                        arr_writes);
-            }
+            visit(st);
           }
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          CollectProcessLvalDrivers(design, node.lhs, proc_idx, kind, stmt.loc, sig_writes,
-                                    arr_writes);
+          if (!node.is_deposit) {
+            CollectProcessLvalDrivers(design, node.lhs, proc_idx, kind, stmt.loc, sig_writes,
+                                      arr_writes);
+          }
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
-          if (node.then_branch != nullptr) {
-            CollectProcessStmtDrivers(design, *node.then_branch, proc_idx, kind, visited_subs,
-                                      sig_writes, arr_writes);
-          }
-          if (node.else_branch != nullptr) {
-            CollectProcessStmtDrivers(design, *node.else_branch, proc_idx, kind, visited_subs,
-                                      sig_writes, arr_writes);
-          }
+          visit(node.then_branch);
+          visit(node.else_branch);
         } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
           for (const ir::CaseIrItem& arm : node.items) {
-            if (arm.body != nullptr) {
-              CollectProcessStmtDrivers(design, *arm.body, proc_idx, kind, visited_subs, sig_writes,
-                                        arr_writes);
-            }
+            visit(arm.body);
           }
         } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
           for (const ir::IrStmtPtr& st : node.init) {
-            if (st != nullptr) {
-              CollectProcessStmtDrivers(design, *st, proc_idx, kind, visited_subs, sig_writes,
-                                        arr_writes);
-            }
+            visit(st);
           }
-          if (node.body != nullptr) {
-            CollectProcessStmtDrivers(design, *node.body, proc_idx, kind, visited_subs, sig_writes,
-                                      arr_writes);
-          }
+          visit(node.body);
           for (const ir::IrStmtPtr& st : node.step) {
-            if (st != nullptr) {
-              CollectProcessStmtDrivers(design, *st, proc_idx, kind, visited_subs, sig_writes,
-                                        arr_writes);
-            }
+            visit(st);
           }
         } else if constexpr (std::is_same_v<T, ir::WhileIrStmt> ||
                              std::is_same_v<T, ir::RepeatIrStmt> ||
@@ -390,25 +376,16 @@ void CollectProcessStmtDrivers(
                              std::is_same_v<T, ir::DelayIrStmt> ||
                              std::is_same_v<T, ir::EventWaitIrStmt> ||
                              std::is_same_v<T, ir::WaitCondIrStmt>) {
-          if (node.body != nullptr) {
-            CollectProcessStmtDrivers(design, *node.body, proc_idx, kind, visited_subs, sig_writes,
-                                      arr_writes);
-          }
+          visit(node.body);
         } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
           for (const ir::IrStmtPtr& br : node.branches) {
-            if (br != nullptr) {
-              CollectProcessStmtDrivers(design, *br, proc_idx, kind, visited_subs, sig_writes,
-                                        arr_writes);
-            }
+            visit(br);
           }
         } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
           if (node.subprogram_id < design.subprograms.size() &&
               visited_subs.insert(node.subprogram_id).second) {
             for (const ir::IrStmtPtr& st : design.subprograms[node.subprogram_id].body) {
-              if (st != nullptr) {
-                CollectProcessStmtDrivers(design, *st, proc_idx, kind, visited_subs, sig_writes,
-                                          arr_writes);
-              }
+              visit(st);
             }
           }
           for (const auto& lv : node.arg_lvals) {

@@ -165,29 +165,35 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
         } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
           const ArrayId ra = ResolveActiveArray(node.array);
           const ir::SimArray& arr = design.arrays[ra.Index()];
+          const bool is_elem = (node.indices.size() == arr.dims.size());
           const std::optional<ir::HvlKind> elem_hk =
-              (node.indices.size() == arr.dims.size())
-                  ? std::optional<ir::HvlKind>(arr.hvl_elem_kind)
-                  : std::nullopt;
+              is_elem ? std::optional<ir::HvlKind>(arr.hvl_elem_kind) : std::nullopt;
+          const auto make_arr_val = [&](Logic4 lv) -> EvalVal {
+            if (is_elem && arr.elem_is_real) {
+              const auto rv = std::bit_cast<double>(lv.ToU64().value_or(0));
+              return EvalVal{.is_string = false,
+                             .is_real = true,
+                             .real_val = rv,
+                             .logic = std::move(lv),
+                             .runtime_hvl_kind = elem_hk};
+            }
+            return EvalVal{
+                .is_string = false, .logic = std::move(lv), .runtime_hvl_kind = elem_hk};
+          };
           const auto lin =
               EvalArrayLinearIndex(design, state, arr, node.indices, locals, now, rec_depth);
           if (!lin.has_value()) {
-            return EvalVal{
-                .is_string = false,
-                .logic = arr.elem_four_state ? Logic4::AllX(arr.elem_width, arr.elem_signed)
-                                             : Logic4::Zero(arr.elem_width, arr.elem_signed),
-                .runtime_hvl_kind = elem_hk,
-            };
+            return make_arr_val(arr.elem_four_state
+                                    ? Logic4::AllX(arr.elem_width, arr.elem_signed)
+                                    : Logic4::Zero(arr.elem_width, arr.elem_signed));
           }
           if (xprop_overlay_ != nullptr) {
             if (const auto ov = ReadXPropOverlayArr(ra, *lin); ov.has_value()) {
-              return EvalVal{.is_string = false, .logic = *ov, .runtime_hvl_kind = elem_hk};
+              return make_arr_val(*ov);
             }
           }
           const auto v = ReadArrayElemWithOverlay(state, ra, *lin);
-          return EvalVal{.is_string = false,
-                         .logic = v.has_value() ? *v : Logic4::AllX(arr.elem_width),
-                         .runtime_hvl_kind = elem_hk};
+          return make_arr_val(v.has_value() ? *v : Logic4::AllX(arr.elem_width));
         } else if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
           const auto& lhs = *node.lhs;
           auto rhs = EvalExpr(design, state, *node.rhs, locals, now, rec_depth, lhs.width);

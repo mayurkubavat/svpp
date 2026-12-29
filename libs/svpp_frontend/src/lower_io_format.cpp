@@ -627,6 +627,46 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerIoAndTimeStmt(
     return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(dc), .loc = loc});
   }
 
+  if (name == "$deposit") {
+    if (call.args.size() != 2u || call.args[0] == nullptr || call.args[1] == nullptr) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "$deposit requires 2 arguments", loc));
+    }
+    auto lhs = LowerLvalue(*call.args[0], sidx, fb);
+    if (!lhs.has_value()) {
+      return std::unexpected(std::move(lhs).error());
+    }
+    auto has_whole_unpacked_array = [](auto&& self, const ir::IrLvalue& lv) noexcept -> bool {
+      if (const auto* arr = ir::GetBoxedIf<ir::ArrayLval>(lv.target);
+          arr != nullptr && arr->indices.empty()) {
+        return true;
+      }
+      if (const auto* cat = std::get_if<ir::ConcatLval>(&lv.target); cat != nullptr) {
+        for (const ir::IrLvalue& p : cat->parts) {
+          if (self(self, p)) {
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    if (has_whole_unpacked_array(has_whole_unpacked_array, *lhs)) {
+      return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                         "$deposit target cannot be a whole unpacked array",
+                                         call.args[0]->loc));
+    }
+    const lang::ResolvedType* hint = InferLhsStructType(*call.args[0], sidx, fb);
+    auto rhs = LowerExpr(*call.args[1], sidx, fb, hint, pkg_ctx);
+    if (!rhs.has_value()) {
+      return std::unexpected(std::move(rhs).error());
+    }
+    ir::AssignIrStmt asgn{.non_blocking = false,
+                          .is_deposit = true,
+                          .lhs = std::move(*lhs),
+                          .rhs = std::move(*rhs)};
+    return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(asgn), .loc = loc});
+  }
+
   return std::nullopt;
 }
 

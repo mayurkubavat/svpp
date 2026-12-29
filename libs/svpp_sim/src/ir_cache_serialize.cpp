@@ -58,7 +58,7 @@ using ir_cache_detail::WriteStructFieldLayouts;
 using ir_cache_detail::WriteSubprogram;
 
 constexpr std::array<uint8_t, 8> kIrCacheMagic = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
-constexpr uint32_t kIrCacheSchemaVersion = 12u;
+constexpr uint32_t kIrCacheSchemaVersion = 13u;
 
 class Sha256State {
  public:
@@ -309,6 +309,7 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     w.Bool(a.elem_signed);
     w.Bool(a.elem_four_state);
     w.U8(static_cast<uint8_t>(a.net_kind));
+    w.Bool(a.elem_is_real);
     w.U8(static_cast<uint8_t>(a.hvl_elem_kind));
     w.U32(static_cast<uint32_t>(a.dims.size()));
     for (const auto& dm : a.dims) {
@@ -518,6 +519,7 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     a.elem_signed = r.Bool();
     a.elem_four_state = r.Bool();
     a.net_kind = ReadEnum<NetKind, NetKind::kTrireg>(r);
+    a.elem_is_real = r.Bool();
     a.hvl_elem_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
     SVPP_ASSIGN_OR_RETURN(const uint32_t nd, ReadCount(r, 64u, "invalid array dims count"));
     a.dims.reserve(nd);
