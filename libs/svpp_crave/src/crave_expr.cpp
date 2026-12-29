@@ -175,8 +175,9 @@ crave::NodePtr MakeCraveConstant(const Logic4& v) {
     if (chunk_val == 0u) {
       continue;
     }
-    // Width 64 with bit 63 == 0 guarantees `bvsint(chunk_val, w)` zero-extends even when signed.
-    crave::NodePtr chunk(new crave::Constant(chunk_val, 64u, is_signed));
+    // Width `w` with bit 63 == 0 guarantees `bvsint(chunk_val, w)` zero-extends even when signed
+    // and preserves all bits shifted past bit 63 under `ShiftLeftOpr`.
+    crave::NodePtr chunk(new crave::Constant(chunk_val, w, is_signed));
     if (offset > 0u) {
       chunk =
           crave::NodePtr(new crave::ShiftLeftOpr(chunk, new crave::Constant(offset, 32u, false)));
@@ -397,6 +398,9 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
                      : acc;
         } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr op, LowerConstraintExpr(lc, *node.operand));
+          if (crave::NodePtr folded = TryFoldUnaryConst(node.op, op); folded) {
+            return folded;
+          }
           const unsigned ow = crave::expr_width_ir_node(*op, true);
           switch (node.op) {
             case ir::CUnaryOp::kPlus:
@@ -432,6 +436,9 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
         } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr lhs, LowerConstraintExpr(lc, *node.lhs));
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr rhs, LowerConstraintExpr(lc, *node.rhs));
+          if (crave::NodePtr folded = TryFoldBinaryConst(node.op, lhs, rhs); folded) {
+            return folded;
+          }
           switch (node.op) {
             case ir::CBinaryOp::kAdd:
               return crave::NodePtr(new crave::PlusOpr(lhs, rhs));
@@ -490,6 +497,9 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr c, LowerConstraintExpr(lc, *node.cond));
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr t, LowerConstraintExpr(lc, *node.then_expr));
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr e, LowerConstraintExpr(lc, *node.else_expr));
+          if (crave::NodePtr folded = TryFoldTernaryConst(c, t, e); folded) {
+            return folded;
+          }
           return crave::NodePtr(new crave::IfThenElse(c, t, e));
         } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr base, LowerConstraintExpr(lc, *node.base));
@@ -508,6 +518,9 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
           }
           const uint32_t base_w = std::max<uint32_t>(1u, crave::expr_width_ir_node(*base, true));
           const uint32_t slice_w = node.msb - node.lsb + 1u;
+          if (crave::NodePtr folded = TryFoldSliceConst(base, node.msb, node.lsb); folded) {
+            return folded;
+          }
           if (node.lsb >= base_w) {
             // IEEE 1800-2023 §11.5.1: out-of-bounds bit-slice reads as 0 in 2-state CRV.
             return crave::NodePtr(new crave::Constant(0u, slice_w, false));
@@ -547,6 +560,11 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
             orig_signed = true;
           }
           const bool want_signed = node.target_signed.value_or(orig_signed);
+          if (crave::NodePtr folded =
+                  TryFoldCastConst(op, node.target_width, want_signed, orig_1bit_signed);
+              folded) {
+            return folded;
+          }
           if (crave::is_boolean_ir_node(*op)) {
             op = (orig_1bit_signed && (want_signed || node.target_width > 1u))
                      ? crave::NodePtr(

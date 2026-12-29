@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -2176,6 +2177,707 @@ TEST(SvppCrvIeeeTest, AssocArraySparseReduceWithIndex) {
   kernel.SetConstraintSolver(solver.get());
   auto run = kernel.Run();
   ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, WideRandc24And96BitNoDuplicateInCycle) {
+  constexpr std::string_view kSrc = R"sv(
+    class WideRandcPkt;
+      randc bit [23:0] w24;
+      randc bit [95:0] w96;
+      randc bit [23:0] small24;
+      randc bit [95:0] small96;
+
+      constraint c_small24 {
+        small24 inside {24'h100001, 24'h100002, 24'h100003};
+      }
+      constraint c_small96 {
+        small96 inside {
+          96'hAAAA_BBBB_CCCC_DDDD_EEEE_0001,
+          96'hAAAA_BBBB_CCCC_DDDD_EEEE_0002,
+          96'hAAAA_BBBB_CCCC_DDDD_EEEE_0003
+        };
+      }
+    endclass
+
+    module top;
+      logic [31:0] w24_distinct_ok = 0;
+      logic [31:0] w96_distinct_ok = 0;
+      logic [31:0] small24_cycles_ok = 0;
+      logic [31:0] small96_cycles_ok = 0;
+
+      initial begin
+        automatic WideRandcPkt p = new();
+        bit [23:0] seen24[6];
+        bit [95:0] seen96[6];
+        automatic bit [2:0] s24_c1 = 3'b000;
+        automatic bit [2:0] s24_c2 = 3'b000;
+        automatic bit [2:0] s96_c1 = 3'b000;
+        automatic bit [2:0] s96_c2 = 3'b000;
+        automatic bit all_ok = 1'b1;
+
+        for (int i = 0; i < 6; i++) begin
+          if (!p.randomize()) begin
+            all_ok = 1'b0;
+          end else begin
+            seen24[i] = p.w24;
+            seen96[i] = p.w96;
+            if (i < 3) begin
+              if (p.small24 == 24'h100001) s24_c1[0] = 1'b1;
+              else if (p.small24 == 24'h100002) s24_c1[1] = 1'b1;
+              else if (p.small24 == 24'h100003) s24_c1[2] = 1'b1;
+              if (p.small96 == 96'hAAAA_BBBB_CCCC_DDDD_EEEE_0001) s96_c1[0] = 1'b1;
+              else if (p.small96 == 96'hAAAA_BBBB_CCCC_DDDD_EEEE_0002) s96_c1[1] = 1'b1;
+              else if (p.small96 == 96'hAAAA_BBBB_CCCC_DDDD_EEEE_0003) s96_c1[2] = 1'b1;
+            end else begin
+              if (p.small24 == 24'h100001) s24_c2[0] = 1'b1;
+              else if (p.small24 == 24'h100002) s24_c2[1] = 1'b1;
+              else if (p.small24 == 24'h100003) s24_c2[2] = 1'b1;
+              if (p.small96 == 96'hAAAA_BBBB_CCCC_DDDD_EEEE_0001) s96_c2[0] = 1'b1;
+              else if (p.small96 == 96'hAAAA_BBBB_CCCC_DDDD_EEEE_0002) s96_c2[1] = 1'b1;
+              else if (p.small96 == 96'hAAAA_BBBB_CCCC_DDDD_EEEE_0003) s96_c2[2] = 1'b1;
+            end
+          end
+        end
+
+        if (all_ok) begin
+          automatic bit d24 = 1'b1;
+          automatic bit d96 = 1'b1;
+          for (int i = 0; i < 6; i++) begin
+            for (int j = i + 1; j < 6; j++) begin
+              if (seen24[i] == seen24[j]) d24 = 1'b0;
+              if (seen96[i] == seen96[j]) d96 = 1'b0;
+            end
+          end
+          w24_distinct_ok = d24 ? 1 : 0;
+          w96_distinct_ok = d96 ? 1 : 0;
+          small24_cycles_ok = (s24_c1 == 3'b111 && s24_c2 == 3'b111) ? 1 : 0;
+          small96_cycles_ok = (s96_c1 == 3'b111 && s96_c2 == 3'b111) ? 1 : 0;
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("wide_randc_24_96.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 901});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "w24_distinct_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "w96_distinct_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "small24_cycles_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "small96_cycles_ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, LargeAndVariableSizeUniqueFastSolve) {
+  constexpr std::string_view kSrc = R"sv(
+    class BigUniqueFixed;
+      rand bit [15:0] arr[2048];
+      constraint c_u { unique { arr }; }
+    endclass
+
+    class VarSizeUnique;
+      rand bit [15:0] d[];
+      constraint c_sz { d.size() inside {[4:16]}; }
+      constraint c_u { unique { d }; }
+    endclass
+
+    class NarrowDynUnique;
+      rand bit [2:0] nd[];
+      constraint c_sz { nd.size() inside {[4:16]}; }
+      constraint c_u { unique { nd }; }
+    endclass
+
+    module top;
+      logic [31:0] fixed_ok = 0;
+      logic [31:0] dyn_ok = 0;
+      logic [31:0] narrow_dyn_ok = 0;
+
+      initial begin
+        automatic BigUniqueFixed bf = new();
+        automatic VarSizeUnique vu = new();
+        automatic NarrowDynUnique nu = new();
+        bit seen[int];
+        automatic bit ok_f = 1'b1;
+        automatic bit ok_d = 1'b1;
+        automatic bit ok_n = 1'b1;
+
+        if (!bf.randomize()) begin
+          ok_f = 1'b0;
+        end else begin
+          for (int i = 0; i < 2048; i++) begin
+            automatic int v = bf.arr[i];
+            if (seen.exists(v)) begin
+              ok_f = 1'b0;
+            end
+            seen[v] = 1'b1;
+          end
+        end
+
+        for (int iter = 0; iter < 6; iter++) begin
+          if (!vu.randomize() || vu.d.size() < 4 || vu.d.size() > 16) begin
+            ok_d = 1'b0;
+          end else begin
+            for (int i = 0; i < vu.d.size(); i++) begin
+              for (int j = i + 1; j < vu.d.size(); j++) begin
+                if (vu.d[i] == vu.d[j]) ok_d = 1'b0;
+              end
+            end
+          end
+        end
+
+        for (int iter = 0; iter < 4; iter++) begin
+          if (!nu.randomize() || nu.nd.size() < 4 || nu.nd.size() > 8) begin
+            ok_n = 1'b0;
+          end else begin
+            for (int i = 0; i < nu.nd.size(); i++) begin
+              for (int j = i + 1; j < nu.nd.size(); j++) begin
+                if (nu.nd[i] == nu.nd[j]) ok_n = 1'b0;
+              end
+            end
+          end
+        end
+
+        fixed_ok = ok_f ? 1 : 0;
+        dyn_ok = ok_d ? 1 : 0;
+        narrow_dyn_ok = ok_n ? 1 : 0;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("large_and_var_unique.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 902});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  const auto t0 = std::chrono::steady_clock::now();
+  auto run = kernel.Run();
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "fixed_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "dyn_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "narrow_dyn_ok"), 1u);
+  EXPECT_LT(elapsed_ms, 2000);
+}
+
+TEST(SvppCrvIeeeTest, LargeConfigConstFoldAndScopedDynArrayCap) {
+  constexpr std::string_view kSrc = R"sv(
+    class LargeCfg;
+      rand bit [31:0] addr;
+      rand bit [15:0] f0, f1, f2, f3, f4, f5, f6, f7, f8, f9;
+      rand bit [15:0] f10, f11, f12, f13, f14, f15, f16, f17, f18, f19;
+      rand bit [7:0] d[];
+
+      localparam bit [31:0] kBase = 32'h0001_0000;
+      localparam bit [31:0] kLimit = 32'h1000_0000;
+      localparam bit [15:0] kTag = 16'h0100;
+      localparam bit [31:0] kPattern = 32'h1234_5678;
+
+      constraint c_addr {
+        addr >= (kBase + 32'h0000_0100);
+        addr < kLimit;
+      }
+      constraint c_fold {
+        f0 == (kTag + 16'h0010);
+        f1 == (kTag + 16'h0020);
+        f2 == (1'b1 ? (16'h0030 + 16'h0003) : 16'hFFFF);
+        f3 == (1'b0 ? 16'hFFFF : (16'h0040 | 16'h0004));
+        f4 == 16'(kPattern[15:0]);
+        f5 == 16'(32'h0000_00AA);
+        f6 inside {[16'h0010 : (16'h0010 + 16'h00F0)]};
+        f7 inside {[16'h0020 : (16'h0020 * 16'h0004)]};
+        f8 >= (16'h0100 >> 2);
+        f9 <= (16'h0001 << 8);
+        f10 < 16'h1000;
+        f11 < 16'h1000;
+        f12 < 16'h1000;
+        f13 < 16'h1000;
+        f14 < 16'h1000;
+        f15 < 16'h1000;
+        f16 < 16'h1000;
+        f17 < 16'h1000;
+        f18 < 16'h1000;
+        f19 < 16'h1000;
+      }
+      constraint c_dyn {
+        d.size() inside {[1:8]};
+        foreach (d[i]) d[i] inside {[8'd10 : 8'd200]};
+      }
+    endclass
+
+    module top;
+      logic [31:0] ok = 0;
+
+      initial begin
+        automatic LargeCfg cfg = new();
+        automatic bit all_ok = 1'b1;
+        for (int iter = 0; iter < 10; iter++) begin
+          if (!cfg.randomize()) begin
+            all_ok = 1'b0;
+          end else begin
+            if (cfg.addr < 32'h0001_0100 || cfg.addr >= 32'h1000_0000) all_ok = 1'b0;
+            if (cfg.f0 != 16'h0110 || cfg.f1 != 16'h0120) all_ok = 1'b0;
+            if (cfg.f2 != 16'h0033 || cfg.f3 != 16'h0044) all_ok = 1'b0;
+            if (cfg.f4 != 16'h5678 || cfg.f5 != 16'h00AA) all_ok = 1'b0;
+            if (cfg.f6 < 16'h0010 || cfg.f6 > 16'h0100) all_ok = 1'b0;
+            if (cfg.f7 < 16'h0020 || cfg.f7 > 16'h0080) all_ok = 1'b0;
+            if (cfg.f8 < 16'h0040 || cfg.f9 > 16'h0100) all_ok = 1'b0;
+            if (cfg.d.size() < 1 || cfg.d.size() > 8) all_ok = 1'b0;
+            for (int i = 0; i < cfg.d.size(); i++) begin
+              if (cfg.d[i] < 8'd10 || cfg.d[i] > 8'd200) all_ok = 1'b0;
+            end
+          end
+        end
+        ok = all_ok ? 1 : 0;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("large_cfg_const_fold.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 903});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  const auto t0 = std::chrono::steady_clock::now();
+  auto run = kernel.Run();
+  const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                              std::chrono::steady_clock::now() - t0)
+                              .count();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "ok"), 1u);
+  EXPECT_LT(elapsed_ms, 500);
+}
+
+TEST(SvppCrvIeeeTest, Unsigned64BitDistBounds) {
+  constexpr std::string_view kSrc = R"sv(
+    class U64DistPkt;
+      rand bit [63:0] x;
+      constraint c_dist {
+        x dist {
+          [64'h8000_0000_0000_0000 : 64'h8000_0000_0000_000F] :/ 1,
+          64'hFFFF_FFFF_FFFF_FFFF := 1
+        };
+      }
+    endclass
+
+    module top;
+      logic [31:0] bounds_ok = 0;
+      logic [31:0] both_buckets_hit = 0;
+
+      initial begin
+        automatic U64DistPkt p = new();
+        automatic bit all_ok = 1'b1;
+        automatic int range_hits = 0;
+        automatic int max_hits = 0;
+
+        for (int i = 0; i < 64; i++) begin
+          if (!p.randomize()) begin
+            all_ok = 1'b0;
+          end else if (p.x >= 64'h8000_0000_0000_0000 && p.x <= 64'h8000_0000_0000_000F) begin
+            range_hits = range_hits + 1;
+          end else if (p.x == 64'hFFFF_FFFF_FFFF_FFFF) begin
+            max_hits = max_hits + 1;
+          end else begin
+            all_ok = 1'b0;
+          end
+        end
+
+        bounds_ok = all_ok ? 1 : 0;
+        both_buckets_hit = (range_hits > 0 && max_hits > 0) ? 1 : 0;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("u64_dist_bounds.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 904});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "bounds_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "both_buckets_hit"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, FastUniqueMixedSignShadowIterAndReversedRange) {
+  constexpr std::string_view kSrc = R"sv(
+    class MixedSignUnique;
+      rand byte signed arr[64];
+      constraint c_u { unique { arr }; }
+      constraint c_b { foreach (arr[i]) arr[i] < 8'd10; }
+    endclass
+
+    class MixedSignUniqueSat;
+      rand byte signed arr[32];
+      constraint c_u { unique { arr }; }
+      constraint c_b { foreach (arr[i]) arr[i] >= 8'd200; }
+    endclass
+
+    class ShadowIterUnique;
+      int i;
+      rand bit [15:0] arr[32];
+      function new();
+        i = 65530;
+      endfunction
+      constraint c_u { unique { arr }; }
+      constraint c_b { foreach (arr[i]) arr[i] > i; }
+    endclass
+
+    class ReversedRangeUnique;
+      rand bit [15:0] arr[64];
+      constraint c_u { unique { arr }; }
+      constraint c_b { foreach (arr[i]) arr[i] inside {[200:10]}; }
+    endclass
+
+    module top;
+      logic [31:0] mixed_unsat_ok = 0;
+      logic [31:0] mixed_sat_ok = 0;
+      logic [31:0] shadow_iter_ok = 0;
+      logic [31:0] reversed_unsat_ok = 0;
+
+      initial begin
+        automatic MixedSignUnique ms = new();
+        automatic MixedSignUniqueSat mss = new();
+        automatic ShadowIterUnique si = new();
+        automatic ReversedRangeUnique rr = new();
+
+        if (!ms.randomize()) begin
+          mixed_unsat_ok = 1;
+        end
+
+        if (mss.randomize()) begin
+          automatic bit ok = 1'b1;
+          for (int k = 0; k < 32; k++) begin
+            // Signed byte values with unsigned 8-bit representation >= 200 are [-56 .. -1].
+            if (mss.arr[k] > -1 || mss.arr[k] < -56) ok = 1'b0;
+            for (int j = k + 1; j < 32; j++) begin
+              if (mss.arr[k] == mss.arr[j]) ok = 1'b0;
+            end
+          end
+          mixed_sat_ok = ok ? 1 : 0;
+        end
+
+        if (si.randomize()) begin
+          automatic bit ok = 1'b1;
+          for (int k = 0; k < 32; k++) begin
+            if (si.arr[k] <= k) ok = 1'b0;
+            for (int j = k + 1; j < 32; j++) begin
+              if (si.arr[k] == si.arr[j]) ok = 1'b0;
+            end
+          end
+          shadow_iter_ok = ok ? 1 : 0;
+        end
+
+        if (!rr.randomize()) begin
+          reversed_unsat_ok = 1;
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("fast_unique_soundness.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 911});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "mixed_unsat_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "mixed_sat_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "shadow_iter_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "reversed_unsat_ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, ScopedDynArrayCapTransitiveSizeCoupling) {
+  constexpr std::string_view kSrc = R"sv(
+    class CoupledDynSizes;
+      rand bit [7:0] a[];
+      rand bit [7:0] b[];
+      rand bit [31:0] addr;
+      constraint c_sz {
+        a.size() == b.size();
+        b.size() == 300;
+      }
+      constraint c_addr {
+        addr < 32'h1000_0000;
+      }
+    endclass
+
+    module top;
+      logic [31:0] ok = 0;
+
+      initial begin
+        automatic CoupledDynSizes p = new();
+        if (p.randomize() && p.a.size() == 300 && p.b.size() == 300 &&
+            p.addr < 32'h1000_0000) begin
+          ok = 1;
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("scoped_dyn_cap_transitive.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 912});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, Unsigned64BitDistHighWeightAndNegSignedStateBound) {
+  constexpr std::string_view kSrc = R"sv(
+    class HighWeightDistPkt;
+      rand bit [63:0] x;
+      constraint c_w {
+        x dist {
+          [64'h8000_0000_0000_0000 : 64'h8000_0000_0000_0003] :/ 64'h8000_0000_0000_0000,
+          64'hFFFF_FFFF_FFFF_FFFF := 64'h8000_0000_0000_0000
+        };
+      }
+    endclass
+
+    class NegSignedBoundU64Pkt;
+      byte signed neg8;
+      rand bit [63:0] u64;
+      function new();
+        neg8 = -5;
+      endfunction
+      constraint c_u64 {
+        u64 dist { neg8 := 1 };
+      }
+    endclass
+
+    class NegSignedRangeU8Unsat;
+      int neg32;
+      rand bit [7:0] u8;
+      function new();
+        neg32 = -5;
+      endfunction
+      constraint c_u8 {
+        u8 dist { [neg32 : 10] := 1 };
+      }
+    endclass
+
+    class NegSignedPointSkipU8;
+      int neg32;
+      rand bit [7:0] u8;
+      function new();
+        neg32 = -5;
+      endfunction
+      constraint c_u8 {
+        u8 dist { neg32 := 1, 8'd7 := 1 };
+      }
+    endclass
+
+    module top;
+      logic [31:0] high_weight_ok = 0;
+      logic [31:0] neg8_zext_ok = 0;
+      logic [31:0] neg32_unsat_ok = 0;
+      logic [31:0] neg32_skip_ok = 0;
+
+      initial begin
+        automatic HighWeightDistPkt hw = new();
+        automatic NegSignedBoundU64Pkt n8 = new();
+        automatic NegSignedRangeU8Unsat nu = new();
+        automatic NegSignedPointSkipU8 ns = new();
+        automatic bit ok_w = 1'b1;
+        automatic int r_hits = 0;
+        automatic int m_hits = 0;
+
+        for (int i = 0; i < 32; i++) begin
+          if (!hw.randomize()) begin
+            ok_w = 1'b0;
+          end else if (hw.x >= 64'h8000_0000_0000_0000 && hw.x <= 64'h8000_0000_0000_0003) begin
+            r_hits = r_hits + 1;
+          end else if (hw.x == 64'hFFFF_FFFF_FFFF_FFFF) begin
+            m_hits = m_hits + 1;
+          end else begin
+            ok_w = 1'b0;
+          end
+        end
+        high_weight_ok = (ok_w && r_hits > 0 && m_hits > 0) ? 1 : 0;
+
+        if (n8.randomize() && n8.u64 == 64'd251) begin
+          neg8_zext_ok = 1;
+        end
+        if (!nu.randomize()) begin
+          neg32_unsat_ok = 1;
+        end
+        if (ns.randomize() && ns.u8 == 8'd7) begin
+          neg32_skip_ok = 1;
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("u64_dist_high_weight_neg_state.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 913});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "high_weight_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "neg8_zext_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "neg32_unsat_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "neg32_skip_ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, WideRandcMultiFieldStaggeredCycles223) {
+  constexpr std::string_view kSrc = R"sv(
+    class StaggeredWideRandc;
+      randc bit [23:0] a;
+      randc bit [23:0] b;
+      randc bit [23:0] c;
+      randc bit [1:0] n2;
+
+      constraint c_dom {
+        a inside {24'h100001, 24'h100002};
+        b inside {24'h200001, 24'h200002};
+        c inside {24'h300001, 24'h300002, 24'h300003};
+        n2 inside {2'd1, 2'd2};
+      }
+    endclass
+
+    module top;
+      logic [31:0] ab_cycles_ok = 0;
+      logic [31:0] c_cycles_ok = 0;
+      logic [31:0] n2_cycles_ok = 0;
+
+      initial begin
+        automatic StaggeredWideRandc p = new();
+        automatic bit [1:0] a_c1 = 2'b00;
+        automatic bit [1:0] a_c2 = 2'b00;
+        automatic bit [1:0] b_c1 = 2'b00;
+        automatic bit [1:0] b_c2 = 2'b00;
+        automatic bit [2:0] c_c1 = 3'b000;
+        automatic bit [2:0] c_c2 = 3'b000;
+        automatic bit [1:0] n_c1 = 2'b00;
+        automatic bit [1:0] n_c2 = 2'b00;
+        automatic bit all_ok = 1'b1;
+
+        for (int i = 0; i < 6; i++) begin
+          if (!p.randomize()) begin
+            all_ok = 1'b0;
+          end else begin
+            if (i < 2) begin
+              if (p.a == 24'h100001) a_c1[0] = 1'b1;
+              else if (p.a == 24'h100002) a_c1[1] = 1'b1;
+              if (p.b == 24'h200001) b_c1[0] = 1'b1;
+              else if (p.b == 24'h200002) b_c1[1] = 1'b1;
+              if (p.n2 == 2'd1) n_c1[0] = 1'b1;
+              else if (p.n2 == 2'd2) n_c1[1] = 1'b1;
+            end else if (i < 4) begin
+              if (p.a == 24'h100001) a_c2[0] = 1'b1;
+              else if (p.a == 24'h100002) a_c2[1] = 1'b1;
+              if (p.b == 24'h200001) b_c2[0] = 1'b1;
+              else if (p.b == 24'h200002) b_c2[1] = 1'b1;
+              if (p.n2 == 2'd1) n_c2[0] = 1'b1;
+              else if (p.n2 == 2'd2) n_c2[1] = 1'b1;
+            end
+            if (i < 3) begin
+              if (p.c == 24'h300001) c_c1[0] = 1'b1;
+              else if (p.c == 24'h300002) c_c1[1] = 1'b1;
+              else if (p.c == 24'h300003) c_c1[2] = 1'b1;
+            end else begin
+              if (p.c == 24'h300001) c_c2[0] = 1'b1;
+              else if (p.c == 24'h300002) c_c2[1] = 1'b1;
+              else if (p.c == 24'h300003) c_c2[2] = 1'b1;
+            end
+          end
+        end
+
+        ab_cycles_ok = (all_ok && a_c1 == 2'b11 && a_c2 == 2'b11 &&
+                        b_c1 == 2'b11 && b_c2 == 2'b11) ? 1 : 0;
+        c_cycles_ok = (all_ok && c_c1 == 3'b111 && c_c2 == 3'b111) ? 1 : 0;
+        n2_cycles_ok = (all_ok && n_c1 == 2'b11 && n_c2 == 2'b11) ? 1 : 0;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("wide_randc_staggered_223.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 914});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "ab_cycles_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "c_cycles_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "n2_cycles_ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, UnsignedDistSignedRelationalTernaryAndWideningCast) {
+  constexpr std::string_view kSrc = R"sv(
+    class SignedSubexprInUnsignedDist;
+      byte signed neg8;
+      rand bit [63:0] u_tern_lt;
+      rand bit [15:0] u_tern_eq;
+      rand bit [63:0] u_cast;
+      rand bit [63:0] u_wt;
+
+      function new();
+        neg8 = -5;
+      endfunction
+
+      constraint c_dist {
+        u_tern_lt dist { ((neg8 < 0) ? 64'h8000_0000_0000_0000 : 64'd0) := 1 };
+        u_tern_eq dist { ((neg8 == -5) ? 16'd100 : 16'd200) := 1 };
+        u_cast dist { 16'(neg8) := 1 };
+        u_wt dist {
+          64'h8000_0000_0000_0001 := ((neg8 < 0) ? 64'h8000_0000_0000_0000 : 64'd0),
+          64'd42 := ((neg8 == -5) ? 64'd0 : 64'd1)
+        };
+      }
+    endclass
+
+    module top;
+      logic [31:0] ok = 0;
+
+      initial begin
+        automatic SignedSubexprInUnsignedDist p = new();
+        if (p.randomize() &&
+            p.u_tern_lt == 64'h8000_0000_0000_0000 &&
+            p.u_tern_eq == 16'd100 &&
+            p.u_cast == 64'h0000_0000_0000_FFFB &&
+            p.u_wt == 64'h8000_0000_0000_0001) begin
+          ok = 1;
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("u64_dist_signed_subexpr_cast.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 915});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
   EXPECT_EQ(ReadSig(*design, kernel, "ok"), 1u);
 }
 

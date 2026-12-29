@@ -19,6 +19,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -497,6 +498,203 @@ std::optional<int64_t> TryEvalConstI64(
             return WrapBitsI64(static_cast<uint64_t>(*av), w, true);
           }
           return std::nullopt;
+        } else {
+          return std::nullopt;
+        }
+      },
+      expr.node);
+}
+
+bool InferConstraintExprSigned(
+    const ir::ConstraintExpr& expr,
+    const std::unordered_map<std::string, Logic4>& state_values) noexcept {
+  return InferConstSigned(expr, state_values);
+}
+
+std::optional<uint64_t> TryEvalConstU64(
+    const ir::ConstraintExpr& expr, const std::unordered_map<std::string, Logic4>& state_values,
+    const std::unordered_map<std::string, int64_t>& iter_env,
+    const std::unordered_map<std::string, size_t>& array_sizes,
+    const std::unordered_map<std::string, VarInfo>* active_vars) {
+  auto logic_to_u64 = [](const Logic4& lv) -> std::optional<uint64_t> {
+    if (lv.HasUnknown()) {
+      return std::nullopt;
+    }
+    if (lv.Width() > 64u) {
+      for (uint32_t b = 64u; b < lv.Width(); ++b) {
+        if (lv.Bit(b) == Bit4::kOne) {
+          return std::nullopt;
+        }
+      }
+      return lv.Resize(64u, false).ToU64();
+    }
+    // Zero-extend raw width bits (IEEE 1800-2023 §11.8.2 unsigned context extension).
+    return lv.Resize(64u, false).ToU64();
+  };
+  auto eval = [&](const ir::ConstraintExpr& sub) {
+    return TryEvalConstU64(sub, state_values, iter_env, array_sizes, active_vars);
+  };
+  return std::visit(
+      [&](const auto& node) -> std::optional<uint64_t> {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::CConstExpr>) {
+          return logic_to_u64(node.value);
+        } else if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
+          if (const auto iit = iter_env.find(node.name); iit != iter_env.end()) {
+            const uint32_t w = std::clamp(node.width, 1u, 64u);
+            return static_cast<uint64_t>(iit->second) & MaskForWidth(w);
+          }
+          if (active_vars != nullptr) {
+            if (const auto vit = active_vars->find(node.name);
+                vit != active_vars->end() && vit->second.is_rand) {
+              return std::nullopt;
+            }
+          }
+          const auto sit = state_values.find(node.name);
+          return (sit != state_values.end()) ? logic_to_u64(sit->second) : std::nullopt;
+        } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
+          const auto it = array_sizes.find(node.array_name);
+          return (it != array_sizes.end())
+                     ? std::optional<uint64_t>(static_cast<uint64_t>(it->second))
+                     : std::nullopt;
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
+          const auto v = node.operand ? eval(*node.operand) : std::nullopt;
+          if (!v.has_value()) {
+            return std::nullopt;
+          }
+          const uint64_t m = MaskForWidth(InferConstWidth(*node.operand, state_values));
+          switch (node.op) {
+            case ir::CUnaryOp::kPlus: return *v;
+            case ir::CUnaryOp::kMinus: return (uint64_t{0} - *v) & m;
+            case ir::CUnaryOp::kBitNot: return (~*v) & m;
+            case ir::CUnaryOp::kLogNot:
+            case ir::CUnaryOp::kRedNor: return (*v == 0u) ? 1u : 0u;
+            case ir::CUnaryOp::kRedOr: return (*v != 0u) ? 1u : 0u;
+            case ir::CUnaryOp::kRedAnd: return ((*v & m) == m) ? 1u : 0u;
+            case ir::CUnaryOp::kRedNand: return ((*v & m) != m) ? 1u : 0u;
+            case ir::CUnaryOp::kRedXor: return static_cast<uint64_t>(std::popcount(*v & m) & 1);
+            case ir::CUnaryOp::kRedXnor:
+              return static_cast<uint64_t>((std::popcount(*v & m) & 1) ^ 1);
+          }
+          return std::nullopt;
+        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
+          if (node.op >= ir::CBinaryOp::kEq && node.op <= ir::CBinaryOp::kGe && node.lhs &&
+              node.rhs && InferConstSigned(*node.lhs, state_values) &&
+              InferConstSigned(*node.rhs, state_values)) {
+            const auto ls =
+                TryEvalConstI64(*node.lhs, state_values, iter_env, array_sizes, active_vars);
+            const auto rs =
+                TryEvalConstI64(*node.rhs, state_values, iter_env, array_sizes, active_vars);
+            if (!ls.has_value() || !rs.has_value()) {
+              return std::nullopt;
+            }
+            const bool cmp = (node.op == ir::CBinaryOp::kEq)    ? (*ls == *rs)
+                             : (node.op == ir::CBinaryOp::kNeq) ? (*ls != *rs)
+                             : (node.op == ir::CBinaryOp::kLt)  ? (*ls < *rs)
+                             : (node.op == ir::CBinaryOp::kLe)  ? (*ls <= *rs)
+                             : (node.op == ir::CBinaryOp::kGt)  ? (*ls > *rs)
+                                                                : (*ls >= *rs);
+            return cmp ? uint64_t{1} : uint64_t{0};
+          }
+          const auto lv = node.lhs ? eval(*node.lhs) : std::nullopt;
+          const auto rv = node.rhs ? eval(*node.rhs) : std::nullopt;
+          if (!lv.has_value() || !rv.has_value()) {
+            return std::nullopt;
+          }
+          const uint32_t lw = InferConstWidth(*node.lhs, state_values);
+          const uint32_t rw = InferConstWidth(*node.rhs, state_values);
+          const uint64_t mask = MaskForWidth(std::max(lw, rw));
+          const uint64_t a = *lv;
+          const uint64_t b = *rv;
+          switch (node.op) {
+            case ir::CBinaryOp::kAdd:
+              return (a > std::numeric_limits<uint64_t>::max() - b)
+                         ? std::nullopt
+                         : std::optional<uint64_t>(a + b);
+            case ir::CBinaryOp::kSub:
+              return (a < b) ? std::nullopt : std::optional<uint64_t>(a - b);
+            case ir::CBinaryOp::kMul:
+              return (a != 0u && b > std::numeric_limits<uint64_t>::max() / a)
+                         ? std::nullopt
+                         : std::optional<uint64_t>(a * b);
+            case ir::CBinaryOp::kDiv:
+              return (b == 0u) ? std::nullopt : std::optional<uint64_t>(a / b);
+            case ir::CBinaryOp::kMod:
+              return (b == 0u) ? std::nullopt : std::optional<uint64_t>(a % b);
+            case ir::CBinaryOp::kBitAnd: return (a & b) & mask;
+            case ir::CBinaryOp::kBitOr: return (a | b) & mask;
+            case ir::CBinaryOp::kBitXor: return (a ^ b) & mask;
+            case ir::CBinaryOp::kBitXnor: return (~(a ^ b)) & mask;
+            case ir::CBinaryOp::kLogAnd: return (a != 0u && b != 0u) ? 1u : 0u;
+            case ir::CBinaryOp::kLogOr: return (a != 0u || b != 0u) ? 1u : 0u;
+            case ir::CBinaryOp::kImplies: return (a == 0u || b != 0u) ? 1u : 0u;
+            case ir::CBinaryOp::kIff: return ((a != 0u) == (b != 0u)) ? 1u : 0u;
+            case ir::CBinaryOp::kEq: return (a == b) ? 1u : 0u;
+            case ir::CBinaryOp::kNeq: return (a != b) ? 1u : 0u;
+            case ir::CBinaryOp::kLt: return (a < b) ? 1u : 0u;
+            case ir::CBinaryOp::kLe: return (a <= b) ? 1u : 0u;
+            case ir::CBinaryOp::kGt: return (a > b) ? 1u : 0u;
+            case ir::CBinaryOp::kGe: return (a >= b) ? 1u : 0u;
+            case ir::CBinaryOp::kShl:
+            case ir::CBinaryOp::kAShl:
+              if (b >= 64u || (b > 0u && (a >> (64u - static_cast<unsigned>(b))) != 0u)) {
+                return std::nullopt;
+              }
+              return a << static_cast<unsigned>(b);
+            case ir::CBinaryOp::kShr:
+              return (b >= 64u) ? 0u : ((a & MaskForWidth(lw)) >> static_cast<unsigned>(b));
+            case ir::CBinaryOp::kAShr: {
+              if (!InferConstSigned(*node.lhs, state_values)) {
+                return (b >= 64u) ? 0u : ((a & MaskForWidth(lw)) >> static_cast<unsigned>(b));
+              }
+              const int64_t ls = WrapBitsI64(a, lw, true);
+              const uint64_t shifted = (b >= 64u)
+                                           ? (ls < 0 ? ~uint64_t{0} : 0u)
+                                           : static_cast<uint64_t>(ls >> static_cast<unsigned>(b));
+              return shifted & MaskForWidth(lw);
+            }
+          }
+          return std::nullopt;
+        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
+          const auto cv = (node.cond && node.then_expr && node.else_expr) ? eval(*node.cond)
+                                                                          : std::nullopt;
+          return cv.has_value() ? eval(*cv != 0u ? *node.then_expr : *node.else_expr)
+                                : std::nullopt;
+        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
+          if (!node.base || node.msb < node.lsb || node.msb >= 64u) {
+            return std::nullopt;
+          }
+          const auto bv = eval(*node.base);
+          return bv.has_value()
+                     ? std::optional<uint64_t>((*bv >> node.lsb) &
+                                               MaskForWidth(node.msb - node.lsb + 1u))
+                     : std::nullopt;
+        } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
+          if (!node.operand) {
+            return std::nullopt;
+          }
+          const uint32_t w = (node.target_width > 0u)
+                                 ? std::clamp(node.target_width, 1u, 64u)
+                                 : InferConstWidth(*node.operand, state_values);
+          if (InferConstSigned(*node.operand, state_values)) {
+            const auto sv =
+                TryEvalConstI64(*node.operand, state_values, iter_env, array_sizes, active_vars);
+            return sv.has_value()
+                       ? std::optional<uint64_t>(static_cast<uint64_t>(*sv) & MaskForWidth(w))
+                       : std::nullopt;
+          }
+          const auto ov = eval(*node.operand);
+          return ov.has_value() ? std::optional<uint64_t>(*ov & MaskForWidth(w)) : std::nullopt;
+        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
+          const auto av = node.arg ? eval(*node.arg) : std::nullopt;
+          if (!av.has_value()) {
+            return std::nullopt;
+          }
+          const uint64_t u = *av & MaskForWidth(InferConstWidth(*node.arg, state_values));
+          if (node.kind == ir::CSysFunc::kClog2) {
+            return (u <= 1u) ? uint64_t{0} : static_cast<uint64_t>(64 - std::countl_zero(u - 1u));
+          }
+          return (node.kind == ir::CSysFunc::kUnsigned) ? std::optional<uint64_t>(u) : std::nullopt;
         } else {
           return std::nullopt;
         }

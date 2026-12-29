@@ -160,6 +160,10 @@ struct LowerContext {
       array_elem_names;  ///< Per-array lowered element variable keys.
   const std::map<std::string, VarInfo>* array_size_vars =
       nullptr;  ///< Phase-1 symbolic `.size()` variables (non-null only in Phase 1).
+  const std::unordered_map<std::string, uint32_t>* dyn_array_elem_widths =
+      nullptr;  ///< Phase-1 element bit widths for dynamic arrays (for `unique` cardinality cap).
+  const std::unordered_set<const ir::ConstraintItem*>* absorbed_items =
+      nullptr;  ///< Items handled outside CRAVE (e.g. fast large-array `unique` sampler).
   StateRefRegistry* state_refs =
       nullptr;  ///< Non-null while building a reusable `ClassSolveTemplate`.
   std::unordered_map<std::string, int64_t>
@@ -246,6 +250,37 @@ struct UnconstrainedRandArray {
   size_t length = 0;
   uint32_t elem_width = 32;
   bool elem_signed = false;
+};
+
+/// @brief Metadata for a wide `randc` field (`width > crave::randc_max_bitsize`).
+struct WideRandcFieldSpec {
+  std::string name;
+  uint32_t width = 32;
+  bool is_signed = false;
+  bool is_constrained = false;
+};
+
+/// @brief Sorted, disjoint, non-adjacent closed `__int128` interval set for fast distinct sampling.
+__extension__ using WideInt128 = __int128;
+__extension__ using WideUint128 = unsigned __int128;
+using FastDomainIntervals = std::vector<std::pair<WideInt128, WideInt128>>;
+
+/// @brief Fast $O(N)$ Floyd/Fisher-Yates distinct sampling plan for one large `unique` array.
+struct FastUniqueArraySpec {
+  std::string name;
+  size_t length = 0;
+  uint32_t elem_width = 32;
+  bool elem_signed = false;
+  FastDomainIntervals domain;  ///< Used when `elem_width <= 64`.
+  WideUint128 cardinality = 0;
+};
+
+/// @brief Collection of large `unique` arrays handled via deterministic $O(N)$ sampling.
+struct FastUniqueArrayPlan {
+  bool unsat = false;
+  std::vector<std::vector<std::string>> unsat_cores;
+  std::unordered_map<std::string, FastUniqueArraySpec> arrays;
+  std::unordered_set<const ir::ConstraintItem*> absorbed_items;
 };
 
 /// @brief Opt-in per-partition CRV telemetry entry (`SVPP_CRV_PROFILE`).
@@ -358,6 +393,8 @@ struct CraveSolverSnapshot final : sim::SolverSnapshotData {
   std::string rng_state;                                           ///< Serialized `std::mt19937`.
   std::map<ObjectRandcKey, int> randc_var_ids;                     ///< Active object->vid map.
   std::map<int, std::pair<bool, crave::RandcState>> randc_states;  ///< Per-vid CRAVE randc state.
+  std::map<ObjectRandcKey, std::vector<Logic4>>
+      wide_randc_history;  ///< Per-object history for wide (`> 16`-bit) `randc` fields.
 };
 
 /// @brief Concrete `sim::ConstraintSolver` adapter backed by Accellera CRAVE (Z3 / CUDD).
@@ -393,18 +430,28 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
   Result<std::pair<std::map<std::string, size_t>, sim::SolveOutcome>> SolvePhase1Sizes(
       const sim::SolveRequest& req, const std::vector<ir::RandFieldDecl>& fields,
       const std::vector<const ir::ConstraintBlockIR*>& blocks,
-      const std::unordered_set<std::string>& dyn_arrays, uint32_t size_cap,
+      const std::unordered_set<std::string>& dyn_arrays,
+      const std::unordered_map<std::string, uint32_t>& size_caps,
       const std::vector<std::vector<std::pair<std::string, size_t>>>& blocked_tuples,
       std::mt19937& active_rng);
 
-  /// @brief Single-phase / Phase-2 solver with concrete array lengths and optional UNSAT
-  /// refinement.
+  /// @brief Single-phase / Phase-2 solver with concrete array lengths, wide-`randc` cycle retry,
+  /// and optional UNSAT refinement.
   Result<sim::SolveOutcome> SolveFixedSizes(const sim::SolveRequest& req,
                                             const std::vector<ir::RandFieldDecl>& fields,
                                             const std::vector<const ir::ConstraintBlockIR*>& blocks,
                                             const std::map<std::string, size_t>& size_overrides,
                                             std::mt19937& active_rng, bool record_unsat,
                                             bool refine_unsat, bool consume_randc);
+
+  /// @brief Single attempt of fixed-size solving with optional per-field wide-`randc` exclusion
+  /// overrides (used by `SolveFixedSizes` in `crave_randc_wide.cpp` for cycle-exhaustion retry).
+  Result<sim::SolveOutcome> SolveFixedSizesOnce(
+      const sim::SolveRequest& req, const std::vector<ir::RandFieldDecl>& fields,
+      const std::vector<const ir::ConstraintBlockIR*>& blocks,
+      const std::map<std::string, size_t>& size_overrides, std::mt19937& active_rng,
+      bool record_unsat, bool refine_unsat, bool consume_randc,
+      const std::unordered_set<std::string>* skip_wide_randc_excl);
 
   /// @brief Attempts to solve via the per-`class_id` lowered CRAVE template cache.
   /// Returns `std::nullopt` when the request is ineligible and must fall back to uncached solving.
@@ -425,6 +472,7 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
   std::mt19937 rng_;
   std::unordered_map<uint32_t, ir::ConstraintClassIR> classes_;
   std::map<ObjectRandcKey, int> randc_var_ids_;
+  std::map<ObjectRandcKey, std::vector<Logic4>> wide_randc_history_;
   std::vector<sim::SolveOutcome> unsat_history_;
   std::unordered_map<TemplateCacheKey, std::unique_ptr<ClassSolveTemplate>, TemplateCacheKeyHash>
       template_cache_;
@@ -466,6 +514,20 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
     const std::unordered_map<std::string, size_t>& array_sizes,
     const std::unordered_map<std::string, VarInfo>* active_vars = nullptr);
 
+/// @brief Constant-folds a `ConstraintExpr` to unsigned `uint64_t` without signed `INT64_MAX`
+/// overflow (handling 64-bit unsigned bounds `>= 2^63`), returning `std::nullopt` on
+/// overflow/div0 or when referencing an active `rand` variable in `active_vars`.
+[[nodiscard]] std::optional<uint64_t> TryEvalConstU64(
+    const ir::ConstraintExpr& expr, const std::unordered_map<std::string, Logic4>& state_values,
+    const std::unordered_map<std::string, int64_t>& iter_env,
+    const std::unordered_map<std::string, size_t>& array_sizes,
+    const std::unordered_map<std::string, VarInfo>* active_vars = nullptr);
+
+/// @brief Infers IEEE 1800-2023 signedness of a constant-foldable `ConstraintExpr`.
+[[nodiscard]] bool InferConstraintExprSigned(
+    const ir::ConstraintExpr& expr,
+    const std::unordered_map<std::string, Logic4>& state_values) noexcept;
+
 /// @brief Lowers a format-neutral `ir::ConstraintExpr` into a CRAVE IR `NodePtr`.
 [[nodiscard]] Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc,
                                                          const ir::ConstraintExpr& expr);
@@ -505,10 +567,12 @@ struct ForeachIterRange {
     const std::vector<ir::RandFieldDecl>& fields,
     const std::vector<const ir::ConstraintBlockIR*>& blocks, const sim::SolveRequest& req);
 
-/// @brief Computes an upper bound on dynamic array length from constraint constants (capped at
-/// 4096).
-[[nodiscard]] uint32_t ComputeDynArraySizeCap(
-    const std::vector<const ir::ConstraintBlockIR*>& blocks);
+/// @brief Computes per-array upper bounds on dynamic array lengths from constraints referencing
+/// each array's `.size()` (or transitively coupled variables), capped at 4096.
+[[nodiscard]] std::unordered_map<std::string, uint32_t> ComputeDynArraySizeCaps(
+    const std::vector<const ir::ConstraintBlockIR*>& blocks,
+    const std::unordered_set<std::string>& dyn_arrays,
+    const std::unordered_map<std::string, Logic4>& state_values);
 
 /// @brief Emits Phase-1 constraints excluding any item that touches dynamic-array elements.
 [[nodiscard]] Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
@@ -577,5 +641,55 @@ void ExtractSingleSolverZ3Partitions(const crave::VariableContainer& vcon,
     const std::vector<std::pair<std::string, std::vector<VarInfo>>>& active_rand_arrays,
     const crave::VariableGenerator& var_gen, std::mt19937& active_rng,
     std::vector<crave::SolverPtr>* warm_solvers = nullptr, CrvProfileStats* profile = nullptr);
+
+// -----------------------------------------------------------------------------
+// Wide `randc` (`> 16` bits) & scalable large-array `unique` (`crave_randc_wide.cpp`)
+// -----------------------------------------------------------------------------
+
+/// @brief Minimum array length triggering deterministic $O(N)$ Floyd/Fisher-Yates `unique`
+/// sampling when elements have only decoupled per-element bounds.
+inline constexpr size_t kFastUniqueArrayThreshold = 32u;
+
+/// @brief Returns `true` if any active `unique` constraint targets an array with length
+/// `>= kFastUniqueArrayThreshold` (used to bypass template caching for large `unique` arrays).
+[[nodiscard]] bool HasLargeUniqueArrayCandidate(
+    const std::vector<const ir::ConstraintBlockIR*>& blocks,
+    const std::unordered_map<std::string, size_t>& rand_array_sizes);
+
+/// @brief Identifies large active `rand` arrays (`>= kFastUniqueArrayThreshold`) eligible for
+/// deterministic $O(N)$ distinct sampling without $O(N^2)$ pairwise Z3 clauses.
+[[nodiscard]] FastUniqueArrayPlan PlanFastUniqueArrays(
+    const sim::SolveRequest& req, const std::vector<const ir::RandFieldDecl*>& dedup_fields,
+    const std::vector<const ir::ConstraintBlockIR*>& blocks,
+    const std::unordered_map<std::string, size_t>& array_sizes);
+
+/// @brief Samples distinct elements for every array in `plan` via Floyd's algorithm + Fisher-Yates
+/// shuffle and writes results into `out_arrays`.
+void SampleFastUniqueArrays(const FastUniqueArrayPlan& plan, std::mt19937& active_rng,
+                            std::unordered_map<std::string, std::vector<Logic4>>& out_arrays);
+
+/// @brief Draws a random `Logic4` for an unconstrained wide `randc` field distinct from `history`.
+[[nodiscard]] Logic4 SampleUnconstrainedWideRandc(uint32_t width, bool is_signed,
+                                                  const std::vector<Logic4>& history,
+                                                  std::mt19937& active_rng);
+
+/// @brief Emits `$pin_wide_randc_*` hard exclusion constraints (`vi != prev`) for `history`.
+void EmitWideRandcExclusions(crave::Context& ctx, crave::ConstraintManager& cm,
+                             std::unordered_set<std::string>& emitted_names, int& next_local_cid,
+                             const std::string& field_name, const VarInfo& vi,
+                             const std::vector<Logic4>& history);
+
+/// @brief Context-width-safe constant folder for `CUnaryExpr` / `CBinaryExpr` / `CTernaryExpr` /
+/// `CSliceExpr` / `CCastExpr` (implemented in `crave_randc_wide.cpp`).
+[[nodiscard]] crave::NodePtr TryFoldUnaryConst(ir::CUnaryOp op, const crave::NodePtr& operand);
+[[nodiscard]] crave::NodePtr TryFoldBinaryConst(ir::CBinaryOp op, const crave::NodePtr& lhs,
+                                                const crave::NodePtr& rhs);
+[[nodiscard]] crave::NodePtr TryFoldTernaryConst(const crave::NodePtr& cond,
+                                                 const crave::NodePtr& then_n,
+                                                 const crave::NodePtr& else_n);
+[[nodiscard]] crave::NodePtr TryFoldSliceConst(const crave::NodePtr& base, uint32_t msb,
+                                               uint32_t lsb);
+[[nodiscard]] crave::NodePtr TryFoldCastConst(const crave::NodePtr& op, uint32_t target_width,
+                                              bool want_signed, bool orig_1bit_signed);
 
 }  // namespace svpp::crave_adapter::detail

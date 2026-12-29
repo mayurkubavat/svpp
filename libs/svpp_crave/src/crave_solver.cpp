@@ -45,7 +45,9 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -153,8 +155,10 @@ SvppCraveSolver::~SvppCraveSolver() {
       crave::set_randc(vid, false);
     }
     randc_var_ids_.clear();
+    wide_randc_history_.clear();
   } catch (...) {
     randc_var_ids_.clear();
+    wide_randc_history_.clear();
   }
 }
 
@@ -255,6 +259,13 @@ void SvppCraveSolver::ResetObjectState(ObjectId object_id) noexcept {
         ++it;
       }
     }
+    for (auto it = wide_randc_history_.begin(); it != wide_randc_history_.end();) {
+      if (it->first.obj_raw == object_id.raw) {
+        it = wide_randc_history_.erase(it);
+      } else {
+        ++it;
+      }
+    }
   } catch (...) {
     (void)object_id;
   }
@@ -269,6 +280,7 @@ std::shared_ptr<const sim::SolverSnapshotData> SvppCraveSolver::CaptureSnapshot(
     os << rng_;
     snap->rng_state = os.str();
     snap->randc_var_ids = randc_var_ids_;
+    snap->wide_randc_history = wide_randc_history_;
     for (const auto& [key, vid] : randc_var_ids_) {
       (void)key;
       crave::RandcState st;
@@ -306,6 +318,7 @@ void SvppCraveSolver::RestoreSnapshot(
       }
     }
     randc_var_ids_ = csnap->randc_var_ids;
+    wide_randc_history_ = csnap->wide_randc_history;
     for (const auto& [vid, entry] : csnap->randc_states) {
       crave::restore_randc_state(vid, entry.first, entry.second);
     }
@@ -426,7 +439,6 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveImpl(const sim::SolveRequest& re
                            /*refine_unsat=*/true, /*consume_randc=*/true);
   }
 
-  const uint32_t size_cap = ComputeDynArraySizeCap(blocks);
   auto run_two_phase =
       [&](const std::vector<const ir::ConstraintBlockIR*>& sub_blocks, std::mt19937& probe_rng,
           bool consume_randc,
@@ -444,11 +456,13 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveImpl(const sim::SolveRequest& re
       out_unsat = std::move(single);
       return std::optional<sim::SolveOutcome>{};
     }
+    const std::unordered_map<std::string, uint32_t> sub_caps =
+        ComputeDynArraySizeCaps(sub_blocks, sub_dyn, req.state_values);
     std::vector<std::vector<std::pair<std::string, size_t>>> blocked_tuples;
     constexpr int kMaxSizeRetries = 16;
     for (int attempt = 0; attempt < kMaxSizeRetries; ++attempt) {
       SVPP_ASSIGN_OR_RETURN(auto phase1, SolvePhase1Sizes(req, fields, sub_blocks, sub_dyn,
-                                                          size_cap, blocked_tuples, probe_rng));
+                                                          sub_caps, blocked_tuples, probe_rng));
       if (!phase1.second.sat) {
         if (attempt == 0) {
           out_unsat = std::move(phase1.second);
@@ -498,6 +512,173 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveImpl(const sim::SolveRequest& re
   RefineUnsatOutcome(final_unsat, backend_name_, fields, blocks, req, check_two_phase_sat);
   unsat_history_.push_back(final_unsat);
   return final_unsat;
+}
+
+Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
+    const sim::SolveRequest& req, const std::vector<ir::RandFieldDecl>& fields,
+    const std::vector<const ir::ConstraintBlockIR*>& blocks,
+    const std::map<std::string, size_t>& size_overrides, std::mt19937& active_rng,
+    bool record_unsat, bool refine_unsat, bool consume_randc) {
+  // Fast path: reuse a cached lowered/partitioned CRAVE template when eligible.
+  if (consume_randc && req.class_id.IsValid() && req.adhoc_fields.empty() &&
+      req.inline_constraints.empty() && size_overrides.empty()) {
+    if (const auto cit = classes_.find(req.class_id.raw); cit != classes_.end()) {
+      SVPP_ASSIGN_OR_RETURN(auto cached,
+                            TrySolveWithTemplateCache(req, cit->second, fields, blocks, active_rng,
+                                                      record_unsat, refine_unsat));
+      if (cached.has_value()) {
+        return std::move(*cached);
+      }
+    }
+  }
+
+  // Collect active wide `randc` fields (`width > crave::randc_max_bitsize`).
+  std::vector<WideRandcFieldSpec> active_wide_randc;
+  std::vector<std::string> constrained_with_history;
+  if (consume_randc) {
+    std::unordered_map<std::string_view, size_t> last_idx;
+    last_idx.reserve(fields.size());
+    for (size_t i = 0u; i < fields.size(); ++i) {
+      last_idx[fields[i].name] = i;
+    }
+    const std::unordered_set<std::string> referenced_names =
+        CollectReferencedFieldNames(blocks, fields);
+    for (size_t i = 0u; i < fields.size(); ++i) {
+      if (last_idx[fields[i].name] != i) {
+        continue;
+      }
+      const ir::RandFieldDecl& f = fields[i];
+      if (f.is_array || f.qual != ir::RandQualifier::kRandc) {
+        continue;
+      }
+      bool effective_rand = true;
+      if (const auto mit = req.field_rand_mode.find(f.name); mit != req.field_rand_mode.end()) {
+        effective_rand = mit->second;
+      }
+      const uint32_t eff_w = std::max<uint32_t>(1u, f.width);
+      if (!effective_rand || eff_w <= crave::randc_max_bitsize) {
+        continue;
+      }
+      const bool is_constrained = referenced_names.contains(f.name);
+      active_wide_randc.push_back(WideRandcFieldSpec{
+          .name = f.name,
+          .width = eff_w,
+          .is_signed = f.is_signed,
+          .is_constrained = is_constrained,
+      });
+      if (is_constrained) {
+        const ObjectRandcKey rkey{.obj_raw = req.object_id.raw, .field_name = f.name};
+        if (const auto hit = wide_randc_history_.find(rkey);
+            hit != wide_randc_history_.end() && !hit->second.empty()) {
+          constrained_with_history.push_back(f.name);
+        }
+      }
+    }
+  }
+
+  auto commit_wide_history = [&](const sim::SolveOutcome& out,
+                                 const std::unordered_set<std::string>* reset_fields) {
+    if (reset_fields != nullptr) {
+      for (const std::string& fn : *reset_fields) {
+        wide_randc_history_.erase(ObjectRandcKey{.obj_raw = req.object_id.raw, .field_name = fn});
+      }
+    }
+    for (const WideRandcFieldSpec& wf : active_wide_randc) {
+      if (const auto ait = out.assignments.find(wf.name); ait != out.assignments.end()) {
+        const ObjectRandcKey rkey{.obj_raw = req.object_id.raw, .field_name = wf.name};
+        wide_randc_history_[rkey].push_back(ait->second.Resize(wf.width, wf.is_signed));
+      }
+    }
+  };
+
+  if (constrained_with_history.empty()) {
+    SVPP_ASSIGN_OR_RETURN(
+        sim::SolveOutcome out,
+        SolveFixedSizesOnce(req, fields, blocks, size_overrides, active_rng, record_unsat,
+                            refine_unsat, consume_randc, /*skip_wide_randc_excl=*/nullptr));
+    if (out.sat && !active_wide_randc.empty()) {
+      commit_wide_history(out, nullptr);
+    }
+    return out;
+  }
+
+  // Snapshot all `<= 16`-bit CRAVE `randc` IDs and states for this object so failed attempts
+  // neither double-consume existing narrow `randc` fields nor leak newly registered IDs.
+  struct NarrowRandcSnapshot {
+    std::map<ObjectRandcKey, int> ids;
+    std::vector<std::tuple<int, bool, crave::RandcState>> states;
+  };
+  auto capture_narrow_randc = [&]() -> NarrowRandcSnapshot {
+    NarrowRandcSnapshot snap;
+    snap.ids = randc_var_ids_;
+    for (const auto& [rkey, vid] : randc_var_ids_) {
+      if (rkey.obj_raw == req.object_id.raw) {
+        crave::RandcState st;
+        const bool active = crave::snapshot_randc_state(vid, st);
+        snap.states.emplace_back(vid, active, std::move(st));
+      }
+    }
+    return snap;
+  };
+  auto restore_narrow_randc = [&](const NarrowRandcSnapshot& snap) {
+    for (const auto& [rkey, vid] : randc_var_ids_) {
+      const auto it = snap.ids.find(rkey);
+      if (it == snap.ids.end() || it->second != vid) {
+        crave::set_randc(vid, false);
+      }
+    }
+    randc_var_ids_ = snap.ids;
+    for (const auto& [vid, active, st] : snap.states) {
+      crave::restore_randc_state(vid, active, st);
+    }
+  };
+  const NarrowRandcSnapshot baseline_narrow = capture_narrow_randc();
+
+  SVPP_ASSIGN_OR_RETURN(
+      sim::SolveOutcome first_out,
+      SolveFixedSizesOnce(req, fields, blocks, size_overrides, active_rng, /*record_unsat=*/false,
+                          /*refine_unsat=*/false, consume_randc, /*skip_wide_randc_excl=*/nullptr));
+  if (first_out.sat) {
+    commit_wide_history(first_out, nullptr);
+    return first_out;
+  }
+
+  // Cycle exhaustion retry (IEEE 1800-2023 §18.4.2): probe `all_skip` first to detect genuine
+  // UNSAT in 1 call; if SAT and multiple wide `randc` fields have history, greedily keep each
+  // field's exclusions in O(K) solves so non-exhausted fields never reset prematurely.
+  restore_narrow_randc(baseline_narrow);
+  std::unordered_set<std::string> best_skip(constrained_with_history.begin(),
+                                            constrained_with_history.end());
+  SVPP_ASSIGN_OR_RETURN(
+      sim::SolveOutcome best_out,
+      SolveFixedSizesOnce(req, fields, blocks, size_overrides, active_rng, record_unsat,
+                          refine_unsat, consume_randc, &best_skip));
+  if (!best_out.sat) {
+    restore_narrow_randc(baseline_narrow);
+    return best_out;
+  }
+
+  if (constrained_with_history.size() > 1u) {
+    NarrowRandcSnapshot best_narrow = capture_narrow_randc();
+    for (const std::string& fn : constrained_with_history) {
+      std::unordered_set<std::string> trial_skip = best_skip;
+      trial_skip.erase(fn);
+      restore_narrow_randc(baseline_narrow);
+      SVPP_ASSIGN_OR_RETURN(
+          sim::SolveOutcome trial_out,
+          SolveFixedSizesOnce(req, fields, blocks, size_overrides, active_rng,
+                              /*record_unsat=*/false, /*refine_unsat=*/false, consume_randc,
+                              &trial_skip));
+      if (trial_out.sat) {
+        best_skip = std::move(trial_skip);
+        best_out = std::move(trial_out);
+        best_narrow = capture_narrow_randc();
+      }
+    }
+    restore_narrow_randc(best_narrow);
+  }
+  commit_wide_history(best_out, &best_skip);
+  return best_out;
 }
 
 }  // namespace detail

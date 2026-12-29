@@ -75,7 +75,8 @@ Result<std::pair<std::map<std::string, size_t>, sim::SolveOutcome>>
 SvppCraveSolver::SolvePhase1Sizes(
     const sim::SolveRequest& req, const std::vector<ir::RandFieldDecl>& fields,
     const std::vector<const ir::ConstraintBlockIR*>& blocks,
-    const std::unordered_set<std::string>& dyn_arrays, uint32_t size_cap,
+    const std::unordered_set<std::string>& dyn_arrays,
+    const std::unordered_map<std::string, uint32_t>& size_caps,
     const std::vector<std::vector<std::pair<std::string, size_t>>>& blocked_tuples,
     std::mt19937& active_rng) {
   crave::VariableContainer vcon;
@@ -85,6 +86,7 @@ SvppCraveSolver::SolvePhase1Sizes(
 
   std::unordered_map<std::string, VarInfo> vars;
   std::map<std::string, VarInfo> size_vars;
+  std::unordered_map<std::string, uint32_t> dyn_array_elem_widths;
   std::unordered_map<std::string, size_t> fixed_sizes;
   std::unordered_map<std::string, std::vector<std::string>> array_elem_names;
   int next_local_cid = 1;
@@ -115,14 +117,16 @@ SvppCraveSolver::SolvePhase1Sizes(
     }
     if (f.is_array) {
       if (dyn_arrays.contains(f.name)) {
-        // IEEE 1800-2023 §7.5.2: `.size()` returns a 32-bit signed `int` in `[0, size_cap]`,
+        // IEEE 1800-2023 §7.5.2: `.size()` returns a 32-bit signed `int` in `[0, arr_cap]`,
         // matching Phase-2 `CArraySizeExpr` signedness identically.
+        const uint32_t arr_cap = size_caps.contains(f.name) ? size_caps.at(f.name) : 256u;
+        dyn_array_elem_widths.emplace(f.name, std::max<uint32_t>(1u, f.elem_width));
         VarInfo svi = alloc_tmp_var(32u, /*is_signed=*/true, /*is_rand=*/true);
         crave::FixWidthVisitor fwv;
         crave::NodePtr non_neg(
             new crave::GreaterEqualOpr(svi.node, new crave::Constant(0u, 32u, true)));
         crave::NodePtr cap_c(new crave::LessEqualOpr(
-            svi.node, new crave::Constant(static_cast<uint64_t>(size_cap), 32u, true)));
+            svi.node, new crave::Constant(static_cast<uint64_t>(arr_cap), 32u, true)));
         crave::NodePtr bounds(new crave::LogicalAndOpr(non_neg, cap_c));
         const int cid = next_local_cid++;
         const std::string cname = fmt::format("$size_cap_{}", f.name);
@@ -188,6 +192,7 @@ SvppCraveSolver::SolvePhase1Sizes(
       .array_sizes = fixed_sizes,
       .array_elem_names = array_elem_names,
       .array_size_vars = &size_vars,
+      .dyn_array_elem_widths = &dyn_array_elem_widths,
       .emitted_constraint_names = std::move(emitted_names),
       .next_local_cid = next_local_cid,
   };
@@ -337,24 +342,39 @@ SvppCraveSolver::SolvePhase1Sizes(
   return std::make_pair(std::move(solved_sizes), std::move(p1_out));
 }
 
-Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
+Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizesOnce(
     const sim::SolveRequest& req, const std::vector<ir::RandFieldDecl>& fields,
     const std::vector<const ir::ConstraintBlockIR*>& blocks,
     const std::map<std::string, size_t>& size_overrides, std::mt19937& active_rng,
-    bool record_unsat, bool refine_unsat, bool consume_randc) {
-  // Fast path: reuse a cached lowered/partitioned CRAVE template when the request is a
-  // standard class `randomize()` with no inline/adhoc constraints or dynamic size overrides.
-  if (consume_randc && req.class_id.IsValid() && req.adhoc_fields.empty() &&
-      req.inline_constraints.empty() && size_overrides.empty()) {
-    if (const auto cit = classes_.find(req.class_id.raw); cit != classes_.end()) {
-      SVPP_ASSIGN_OR_RETURN(auto cached,
-                            TrySolveWithTemplateCache(req, cit->second, fields, blocks, active_rng,
-                                                      record_unsat, refine_unsat));
-      if (cached.has_value()) {
-        return std::move(*cached);
-      }
+    bool record_unsat, bool refine_unsat, bool consume_randc,
+    const std::unordered_set<std::string>* skip_wide_randc_excl) {
+  auto finish_unsat = [&](sim::SolveOutcome& out) -> sim::SolveOutcome {
+    out.sat = false;
+    if (refine_unsat) {
+      auto check_fixed_sat = [&](const std::unordered_set<std::string>& active_names) -> bool {
+        std::vector<const ir::ConstraintBlockIR*> sub;
+        sub.reserve(blocks.size());
+        for (const ir::ConstraintBlockIR* b : blocks) {
+          if (b != nullptr && active_names.contains(b->name)) {
+            sub.push_back(b);
+          }
+        }
+        std::mt19937 probe_rng(seed_);
+        crave::ScopedRngGuard probe_guard(&probe_rng);
+        auto r = SolveFixedSizesOnce(req, fields, sub, size_overrides, probe_rng,
+                                     /*record_unsat=*/false, /*refine_unsat=*/false,
+                                     /*consume_randc=*/false, /*skip_wide_randc_excl=*/nullptr);
+        return r.has_value() && r->sat;
+      };
+      RefineUnsatOutcome(out, backend_name_, fields, blocks, req, check_fixed_sat);
+    } else {
+      RefineUnsatOutcome(out, backend_name_, fields, blocks, req, {});
     }
-  }
+    if (record_unsat) {
+      unsat_history_.push_back(out);
+    }
+    return out;
+  };
 
   // Build an isolated per-solve VariableContainer + Context + ConstraintManager.
   crave::VariableContainer vcon;
@@ -373,13 +393,8 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
                           bool is_randc) -> Result<VarInfo> {
     const uint32_t w = std::max<uint32_t>(1u, width);
     int vid = -1;
-    if (is_randc) {
-      if (w > crave::randc_max_bitsize) {
-        return std::unexpected(Error::Make(
-            ErrorCode::kRuntime,
-            fmt::format("randc variable '{}' width {} exceeds CRAVE/IEEE limit ({} bits)", name, w,
-                        crave::randc_max_bitsize)));
-      }
+    const bool use_crave_randc = is_randc && (w <= crave::randc_max_bitsize);
+    if (use_crave_randc) {
       const ObjectRandcKey rkey{.obj_raw = req.object_id.raw, .field_name = name};
       const auto rit = randc_var_ids_.find(rkey);
       if (rit != randc_var_ids_.end()) {
@@ -398,7 +413,7 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
         .width = w,
         .is_signed = is_signed,
         .is_rand = is_rand,
-        .is_randc = is_randc,
+        .is_randc = use_crave_randc,
         .node = node,
     };
     vars.emplace(name, vi);
@@ -409,7 +424,29 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
   const std::vector<const ir::RandFieldDecl*> dedup_fields = DeduplicateFields(fields);
   const std::unordered_set<std::string> referenced_names =
       CollectReferencedFieldNames(blocks, fields);
+  for (const ir::RandFieldDecl* fp : dedup_fields) {
+    const ir::RandFieldDecl& f = *fp;
+    if (!f.is_array) {
+      continue;
+    }
+    size_t arr_len = f.fixed_array_size;
+    const auto ait = req.array_values.find(f.name);
+    if (const auto soit = size_overrides.find(f.name); soit != size_overrides.end()) {
+      arr_len = soit->second;
+    } else if (ait != req.array_values.end() && !ait->second.empty()) {
+      arr_len = ait->second.size();
+    }
+    array_sizes[f.name] = arr_len;
+  }
+  FastUniqueArrayPlan fast_unique = PlanFastUniqueArrays(req, dedup_fields, blocks, array_sizes);
+  if (fast_unique.unsat) {
+    sim::SolveOutcome unsat_out;
+    unsat_out.unsat_cores = std::move(fast_unique.unsat_cores);
+    return finish_unsat(unsat_out);
+  }
+
   std::vector<UnconstrainedRandScalar> unconstrained_rand_scalars;
+  std::vector<UnconstrainedRandScalar> unconstrained_wide_randc;
   std::vector<UnconstrainedRandArray> unconstrained_rand_arrays;
   std::unordered_set<std::string> emitted_names;
   for (const ir::RandFieldDecl* fp : dedup_fields) {
@@ -418,16 +455,16 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
     if (const auto mit = req.field_rand_mode.find(f.name); mit != req.field_rand_mode.end()) {
       effective_rand = effective_rand && mit->second;
     }
+    const uint32_t eff_w = std::max<uint32_t>(1u, f.width);
     const bool is_randc = consume_randc && effective_rand && (f.qual == ir::RandQualifier::kRandc);
+    const bool is_wide_randc = is_randc && (eff_w > crave::randc_max_bitsize);
     const bool is_referenced = referenced_names.contains(f.name);
 
     if (f.is_array) {
-      size_t arr_len = f.fixed_array_size;
+      const size_t arr_len = array_sizes[f.name];
       const auto ait = req.array_values.find(f.name);
-      if (const auto soit = size_overrides.find(f.name); soit != size_overrides.end()) {
-        arr_len = soit->second;
-      } else if (ait != req.array_values.end() && !ait->second.empty()) {
-        arr_len = ait->second.size();
+      if (fast_unique.arrays.contains(f.name)) {
+        continue;
       }
       if (!is_referenced) {
         if (effective_rand) {
@@ -440,7 +477,6 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
         }
         continue;
       }
-      array_sizes[f.name] = arr_len;
       std::vector<VarInfo> elem_vars;
       std::vector<std::string> elem_names;
       elem_vars.reserve(arr_len);
@@ -477,12 +513,20 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
         active_rand_arrays.emplace_back(f.name, std::move(elem_vars));
       }
     } else if (effective_rand) {
-      if (!is_referenced && f.qual != ir::RandQualifier::kRandc) {
-        unconstrained_rand_scalars.push_back(UnconstrainedRandScalar{
-            .name = f.name,
-            .width = std::max<uint32_t>(1u, f.width),
-            .is_signed = f.is_signed,
-        });
+      if (!is_referenced && (f.qual != ir::RandQualifier::kRandc || is_wide_randc)) {
+        if (is_wide_randc) {
+          unconstrained_wide_randc.push_back(UnconstrainedRandScalar{
+              .name = f.name,
+              .width = eff_w,
+              .is_signed = f.is_signed,
+          });
+        } else {
+          unconstrained_rand_scalars.push_back(UnconstrainedRandScalar{
+              .name = f.name,
+              .width = eff_w,
+              .is_signed = f.is_signed,
+          });
+        }
         continue;
       }
       SVPP_ASSIGN_OR_RETURN(VarInfo vi, allocate_var(f.name, f.width, f.is_signed, true, is_randc));
@@ -493,6 +537,14 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
       const std::string cname = fmt::format("$var_{}", f.name);
       emitted_names.insert(cname);
       cm.makeConstraint(cname, cid, fwv.fixWidth(*taut), &ctx, false, false);
+      if (is_wide_randc &&
+          (skip_wide_randc_excl == nullptr || !skip_wide_randc_excl->contains(f.name))) {
+        const ObjectRandcKey rkey{.obj_raw = req.object_id.raw, .field_name = f.name};
+        if (const auto hit = wide_randc_history_.find(rkey);
+            hit != wide_randc_history_.end() && !hit->second.empty()) {
+          EmitWideRandcExclusions(ctx, cm, emitted_names, next_local_cid, f.name, vi, hit->second);
+        }
+      }
       active_rand_scalars.emplace_back(f.name, std::move(vi));
     }
   }
@@ -500,6 +552,14 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
   auto draw_unconstrained = [&](sim::SolveOutcome& out) {
     for (const UnconstrainedRandScalar& us : unconstrained_rand_scalars) {
       out.assignments.emplace(us.name, DrawRandomLogic4(us.width, us.is_signed, active_rng));
+    }
+    for (const UnconstrainedRandScalar& uw : unconstrained_wide_randc) {
+      const ObjectRandcKey rkey{.obj_raw = req.object_id.raw, .field_name = uw.name};
+      const auto hit = wide_randc_history_.find(rkey);
+      static const std::vector<Logic4> kEmptyHist;
+      const auto& hist = (hit != wide_randc_history_.end()) ? hit->second : kEmptyHist;
+      out.assignments.emplace(
+          uw.name, SampleUnconstrainedWideRandc(uw.width, uw.is_signed, hist, active_rng));
     }
     for (const UnconstrainedRandArray& ua : unconstrained_rand_arrays) {
       std::vector<Logic4> elems;
@@ -509,11 +569,24 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
       }
       out.array_assignments.emplace(ua.name, std::move(elems));
     }
+    SampleFastUniqueArrays(fast_unique, active_rng, out.array_assignments);
   };
 
-  const bool has_any_constraint_items = std::ranges::any_of(
-      blocks,
-      [](const ir::ConstraintBlockIR* blk) { return blk != nullptr && !blk->items.empty(); });
+  bool has_any_constraint_items = false;
+  for (const ir::ConstraintBlockIR* blk : blocks) {
+    if (blk == nullptr) {
+      continue;
+    }
+    for (const ir::ConstraintItem& item : blk->items) {
+      if (!fast_unique.absorbed_items.contains(&item)) {
+        has_any_constraint_items = true;
+        break;
+      }
+    }
+    if (has_any_constraint_items) {
+      break;
+    }
+  }
   if (active_rand_scalars.empty() && active_rand_arrays.empty() && !has_any_constraint_items) {
     sim::SolveOutcome outcome;
     outcome.sat = true;
@@ -530,6 +603,7 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
       .vars = vars,
       .array_sizes = array_sizes,
       .array_elem_names = array_elem_names,
+      .absorbed_items = &fast_unique.absorbed_items,
       .emitted_constraint_names = std::move(emitted_names),
       .next_local_cid = next_local_cid,
   };
@@ -579,34 +653,6 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
                                   std::chrono::steady_clock::now() - build_t0)
                                   .count());
   }
-
-  auto finish_unsat = [&](sim::SolveOutcome& out) -> sim::SolveOutcome {
-    out.sat = false;
-    if (refine_unsat) {
-      auto check_fixed_sat = [&](const std::unordered_set<std::string>& active_names) -> bool {
-        std::vector<const ir::ConstraintBlockIR*> sub;
-        sub.reserve(blocks.size());
-        for (const ir::ConstraintBlockIR* b : blocks) {
-          if (b != nullptr && active_names.contains(b->name)) {
-            sub.push_back(b);
-          }
-        }
-        std::mt19937 probe_rng(seed_);
-        crave::ScopedRngGuard probe_guard(&probe_rng);
-        auto r = SolveFixedSizes(req, fields, sub, size_overrides, probe_rng,
-                                 /*record_unsat=*/false, /*refine_unsat=*/false,
-                                 /*consume_randc=*/false);
-        return r.has_value() && r->sat;
-      };
-      RefineUnsatOutcome(out, backend_name_, fields, blocks, req, check_fixed_sat);
-    } else {
-      RefineUnsatOutcome(out, backend_name_, fields, blocks, req, {});
-    }
-    if (record_unsat) {
-      unsat_history_.push_back(out);
-    }
-    return out;
-  };
 
   CrvProfileStats* prof_ptr = crv_profile_enabled_ ? &crv_profile_ : nullptr;
   sim::SolveOutcome outcome;

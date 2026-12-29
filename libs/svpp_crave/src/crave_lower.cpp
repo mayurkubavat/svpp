@@ -222,6 +222,21 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
   }
   static const std::unordered_map<std::string, Logic4> kEmptyStateVals;
   const auto& dist_fold_state = (lc.state_refs != nullptr) ? kEmptyStateVals : lc.req.state_values;
+  auto eval_weight_u64 = [&](const ir::ConstraintExpr& wexpr) -> Result<std::optional<uint64_t>> {
+    if (InferConstraintExprSigned(wexpr, dist_fold_state)) {
+      const auto w_i64 =
+          TryEvalConstI64(wexpr, dist_fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
+      if (!w_i64.has_value()) {
+        return std::optional<uint64_t>{};
+      }
+      if (*w_i64 < 0) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kRuntime, "negative weight in dist constraint", loc));
+      }
+      return std::optional<uint64_t>(static_cast<uint64_t>(*w_i64));
+    }
+    return TryEvalConstU64(wexpr, dist_fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
+  };
   if (target_vi == nullptr || guard) {
     // Fallback when target is a state var or under a conditional guard:
     // enforce membership in the non-zero-weight ranges.
@@ -231,17 +246,16 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
       if (!di.low) {
         continue;
       }
-      int64_t wval = 1;
+      uint64_t wval = 1u;
       if (di.weight != nullptr) {
-        const auto w_opt =
-            TryEvalConstI64(*di.weight, dist_fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
+        SVPP_ASSIGN_OR_RETURN(const auto w_opt, eval_weight_u64(*di.weight));
         if (!w_opt.has_value() && lc.state_refs != nullptr) {
           lc.state_refs->unsupported = true;
           return OkStatus();
         }
-        wval = w_opt.value_or(1);
+        wval = w_opt.value_or(1u);
       }
-      if (wval <= 0) {
+      if (wval == 0u) {
         continue;
       }
       SVPP_ASSIGN_OR_RETURN(crave::NodePtr lo, LowerConstraintExpr(lc, *di.low));
@@ -276,14 +290,8 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
       return std::unexpected(
           Error::Make(ErrorCode::kRuntime, "malformed dist item missing bound or weight", loc));
     }
-    const auto lo_opt =
-        TryEvalConstI64(*di.low, dist_fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
-    const auto hi_opt = di.high != nullptr ? TryEvalConstI64(*di.high, dist_fold_state, lc.iter_env,
-                                                             lc.array_sizes, &lc.vars)
-                                           : lo_opt;
-    const auto w_opt =
-        TryEvalConstI64(*di.weight, dist_fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
-    if (!lo_opt.has_value() || !hi_opt.has_value() || !w_opt.has_value()) {
+    SVPP_ASSIGN_OR_RETURN(const auto w_opt, eval_weight_u64(*di.weight));
+    if (!w_opt.has_value()) {
       if (lc.state_refs != nullptr) {
         lc.state_refs->unsupported = true;
         return OkStatus();
@@ -292,17 +300,63 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
           ErrorCode::kRuntime,
           "dist range bounds and weights must evaluate to compile/state constants", loc));
     }
-    if (*w_opt < 0) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kRuntime, "negative weight in dist constraint", loc));
-    }
-    const auto w_u64 = static_cast<uint64_t>(*w_opt);
+    const uint64_t w_u64 = *w_opt;
     const crave::dist_weight_kind wk = (di.kind == ir::DistWeightKind::kPerRange)
                                            ? crave::dist_weight_kind::per_range
                                            : crave::dist_weight_kind::per_value;
+    if (!vi.is_signed) {
+      const auto lo_u_opt =
+          TryEvalConstU64(*di.low, dist_fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
+      const auto hi_u_opt =
+          di.high != nullptr
+              ? TryEvalConstU64(*di.high, dist_fold_state, lc.iter_env, lc.array_sizes, &lc.vars)
+              : lo_u_opt;
+      if (!lo_u_opt.has_value() || !hi_u_opt.has_value()) {
+        if (lc.state_refs != nullptr) {
+          lc.state_refs->unsupported = true;
+          return OkStatus();
+        }
+        return std::unexpected(Error::Make(
+            ErrorCode::kRuntime,
+            "dist range bounds and weights must evaluate to compile/state constants", loc));
+      }
+      if (w_u64 > 0u) {
+        const uint64_t mask = MaskForWidth(vi.width);
+        const uint64_t lo_u = *lo_u_opt;
+        const uint64_t hi_u = *hi_u_opt;
+        if (lo_u <= hi_u && lo_u <= mask) {
+          const uint64_t lo = lo_u;
+          const uint64_t hi = std::min(hi_u, mask);
+          has_nonzero = true;
+          udist(crave::weighted_range<uint64_t>(lo, hi, w_u64, wk));
+          crave::NodePtr rn = (lo == hi) ? crave::NodePtr(new crave::EqualOpr(
+                                               vi.node, new crave::Constant(lo, vi.width, false)))
+                                         : crave::NodePtr(new crave::RangeExpr(
+                                               vi.node, new crave::Constant(lo, vi.width, false),
+                                               new crave::Constant(hi, vi.width, false)));
+          in_ranges = in_ranges ? crave::NodePtr(new crave::LogicalOrOpr(in_ranges, rn)) : rn;
+        }
+      }
+      continue;
+    }
+
+    const auto lo_opt =
+        TryEvalConstI64(*di.low, dist_fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
+    const auto hi_opt = di.high != nullptr ? TryEvalConstI64(*di.high, dist_fold_state, lc.iter_env,
+                                                             lc.array_sizes, &lc.vars)
+                                           : lo_opt;
+    if (!lo_opt.has_value() || !hi_opt.has_value()) {
+      if (lc.state_refs != nullptr) {
+        lc.state_refs->unsupported = true;
+        return OkStatus();
+      }
+      return std::unexpected(Error::Make(
+          ErrorCode::kRuntime,
+          "dist range bounds and weights must evaluate to compile/state constants", loc));
+    }
     if (w_u64 > 0u) {
       has_nonzero = true;
-      if (vi.width == 1u && vi.is_signed) {
+      if (vi.width == 1u) {
         // CRAVE represents 1-bit signed terminals as Z3 Bool (`false`==0, `true`==-1).
         const int64_t lo = std::min(*lo_opt, *hi_opt);
         const int64_t hi = std::max(*lo_opt, *hi_opt);
@@ -316,7 +370,7 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
           crave::NodePtr rn(new crave::EqualOpr(vi.node, new crave::Constant(false)));
           in_ranges = in_ranges ? crave::NodePtr(new crave::LogicalOrOpr(in_ranges, rn)) : rn;
         }
-      } else if (vi.is_signed) {
+      } else {
         const int64_t lo = std::min(*lo_opt, *hi_opt);
         const int64_t hi = std::max(*lo_opt, *hi_opt);
         sdist(crave::weighted_range<int64_t>(lo, hi, w_u64, wk));
@@ -327,19 +381,6 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
                 : crave::NodePtr(new crave::RangeExpr(
                       vi.node, new crave::Constant(static_cast<uint64_t>(lo), vi.width, true),
                       new crave::Constant(static_cast<uint64_t>(hi), vi.width, true)));
-        in_ranges = in_ranges ? crave::NodePtr(new crave::LogicalOrOpr(in_ranges, rn)) : rn;
-      } else {
-        const uint64_t mask = MaskForWidth(vi.width);
-        const uint64_t lo_u = static_cast<uint64_t>(*lo_opt) & mask;
-        const uint64_t hi_u = static_cast<uint64_t>(*hi_opt) & mask;
-        const uint64_t lo = std::min(lo_u, hi_u);
-        const uint64_t hi = std::max(lo_u, hi_u);
-        udist(crave::weighted_range<uint64_t>(lo, hi, w_u64, wk));
-        crave::NodePtr rn = (lo == hi) ? crave::NodePtr(new crave::EqualOpr(
-                                             vi.node, new crave::Constant(lo, vi.width, false)))
-                                       : crave::NodePtr(new crave::RangeExpr(
-                                             vi.node, new crave::Constant(lo, vi.width, false),
-                                             new crave::Constant(hi, vi.width, false)));
         in_ranges = in_ranges ? crave::NodePtr(new crave::LogicalOrOpr(in_ranges, rn)) : rn;
       }
     }
@@ -469,6 +510,19 @@ void ResolveSolveOrderExprVars(const ir::ConstraintExpr& expr, LowerContext& lc,
 Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
                           const ir::ConstraintItem& item, const crave::NodePtr& guard,
                           bool block_soft) {
+  if (lc.absorbed_items != nullptr && lc.absorbed_items->contains(&item)) {
+    return OkStatus();
+  }
+  auto const_cond_truth = [](const crave::NodePtr& n) noexcept -> std::optional<bool> {
+    if (!n) {
+      return std::nullopt;
+    }
+    const auto* c = dynamic_cast<const crave::Constant*>(n.get());
+    if (c == nullptr || c->bitsize() > 64u) {
+      return std::nullopt;
+    }
+    return c->isBool() ? (c->value() != 0u) : ((c->value() & MaskForWidth(c->bitsize())) != 0u);
+  };
   return std::visit(
       [&](const auto& node) -> Status {
         using T = std::decay_t<decltype(node)>;
@@ -582,6 +636,15 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
             return OkStatus();
           }
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr cond, LowerConstraintExpr(lc, *node.cond));
+          if (const auto ct = const_cond_truth(cond); ct.has_value()) {
+            if (!*ct) {
+              return OkStatus();
+            }
+            for (const ir::ConstraintItem& sub : node.body) {
+              SVPP_RETURN_IF_ERROR(EmitConstraintItem(lc, bname, sub, guard, block_soft));
+            }
+            return OkStatus();
+          }
           crave::NodePtr combined =
               guard ? crave::NodePtr(new crave::LogicalAndOpr(guard, cond)) : cond;
           for (const ir::ConstraintItem& sub : node.body) {
@@ -593,6 +656,13 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
             return OkStatus();
           }
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr cond, LowerConstraintExpr(lc, *node.cond));
+          if (const auto ct = const_cond_truth(cond); ct.has_value()) {
+            const auto& active_body = *ct ? node.then_body : node.else_body;
+            for (const ir::ConstraintItem& sub : active_body) {
+              SVPP_RETURN_IF_ERROR(EmitConstraintItem(lc, bname, sub, guard, block_soft));
+            }
+            return OkStatus();
+          }
           crave::NodePtr then_g =
               guard ? crave::NodePtr(new crave::LogicalAndOpr(guard, cond)) : cond;
           for (const ir::ConstraintItem& sub : node.then_body) {
