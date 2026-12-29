@@ -953,4 +953,539 @@ TEST(SvppClockingBindTest, SparseSlidingWindowClockingHistoryAndRestore) {
   EXPECT_EQ(rewind_out->ToU64().value_or(0u), 777u);
 }
 
+TEST(SvppClockingBindTest, HierarchicalInterfaceArrayAndGenerateBlockVifAndClocking) {
+  constexpr std::string_view kSv = R"sv(
+    interface lane_if(input logic clk);
+      logic [7:0] tx;
+      logic [7:0] rx;
+      clocking cb @(posedge clk);
+        default input #1step output #0;
+        input rx;
+        output tx;
+      endclocking
+      modport master(input clk, output tx, input rx, clocking cb);
+    endinterface
+
+    class LaneAgent;
+      virtual lane_if vif;
+      function new(virtual lane_if v);
+        this.vif = v;
+      endfunction
+      task drive_and_read(input logic [7:0] val, output logic [7:0] obs);
+        @(vif.cb);
+        obs = vif.cb.rx;
+        vif.cb.tx <= val;
+      endtask
+    endclass
+
+    module sub_wrap(input logic clk);
+      lane_if if_arr[2](clk);
+      for (genvar g = 0; g < 2; g++) begin : sgen
+        lane_if if_inst(clk);
+      end
+    endmodule
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      sub_wrap u_sub(clk);
+      for (genvar g = 0; g < 2; g++) begin : gen
+        lane_if if_inst(clk);
+      end
+
+      initial begin
+        virtual lane_if v;
+        virtual lane_if.master vm;
+        LaneAgent ag_sub, ag_gen;
+        logic [7:0] obs0, obs1;
+
+        for (int i = 0; i < 2; i++) begin
+          v = u_sub.if_arr[i];
+          if (v == null) $display("ERR_SUB_NULL_%0d", i);
+          u_sub.if_arr[i].rx = 8'h10 + i[7:0];
+
+          v = gen[i].if_inst;
+          if (v == null) $display("ERR_GEN_NULL_%0d", i);
+          gen[i].if_inst.rx = 8'h20 + i[7:0];
+
+          v = u_sub.sgen[i].if_inst;
+          if (v == null) $display("ERR_SGEN_NULL_%0d", i);
+          u_sub.sgen[i].if_inst.rx = 8'h30 + i[7:0];
+        end
+
+        vm = u_sub.if_arr[1].master;
+        $display("NN vm=%0b rx=%0h,%0h,%0h,%0h",
+                 (vm != null),
+                 u_sub.if_arr[0].rx, u_sub.if_arr[1].rx,
+                 gen[0].if_inst.rx, u_sub.sgen[1].if_inst.rx);
+
+        // Dynamic clocking block drives & reads on hierarchical interface array and generate block.
+        for (int i = 0; i < 2; i++) begin
+          @(u_sub.if_arr[i].cb);
+          u_sub.if_arr[i].cb.tx <= 8'hA0 + i[7:0];
+          gen[i].if_inst.cb.tx <= 8'hB0 + i[7:0];
+          #1;
+          $display("CB%0d sub_tx=%0h sub_rx=%0h gen_tx=%0h gen_rx=%0h",
+                   i, u_sub.if_arr[i].tx, u_sub.if_arr[i].cb.rx,
+                   gen[i].if_inst.tx, gen[i].if_inst.cb.rx);
+        end
+
+        // Class handle vif bound to hierarchical interface-array and generate-block elements.
+        ag_sub = new(u_sub.if_arr[1]);
+        ag_gen = new(gen[1].if_inst);
+        ag_sub.drive_and_read(8'hC5, obs0);
+        ag_gen.drive_and_read(8'hD6, obs1);
+        #1;
+        $display("AG sub_obs=%0h sub_tx=%0h gen_obs=%0h gen_tx=%0h",
+                 obs0, u_sub.if_arr[1].tx, obs1, gen[1].if_inst.tx);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 200);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "NN vm=1 rx=10,11,20,31\n"
+            "CB0 sub_tx=a0 sub_rx=10 gen_tx=b0 gen_rx=20\n"
+            "CB1 sub_tx=a1 sub_rx=11 gen_tx=b1 gen_rx=21\n"
+            "AG sub_obs=11 sub_tx=c5 gen_obs=21 gen_tx=d6\n");
+}
+
+TEST(SvppClockingBindTest, HierarchicalInterfaceArrayAndGenerateUvmConfigDb) {
+  constexpr std::string_view kSv = R"sv(
+    import uvm_pkg::*;
+
+    interface cfg_if(input logic clk);
+      logic [7:0] data;
+      clocking cb @(posedge clk);
+        default input #1step output #0;
+        input data;
+        output data;
+      endclocking
+    endinterface
+
+    module sub_mod(input logic clk);
+      cfg_if if_arr[2](clk);
+    endmodule
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      sub_mod u_sub(clk);
+      for (genvar g = 0; g < 2; g++) begin : gen
+        cfg_if if_inst(clk);
+      end
+
+      initial begin
+        virtual cfg_if v_sub[2];
+        virtual cfg_if v_gen[2];
+        bit ok_sub[2];
+        bit ok_gen[2];
+
+        for (int i = 0; i < 2; i++) begin
+          uvm_config_db #(virtual cfg_if)::set(null, "*", $sformatf("sub_%0d", i), u_sub.if_arr[i]);
+          uvm_config_db #(virtual cfg_if)::set(null, "*", $sformatf("gen_%0d", i), gen[i].if_inst);
+        end
+        for (int i = 0; i < 2; i++) begin
+          ok_sub[i] = uvm_config_db #(virtual cfg_if)::get(null, "*", $sformatf("sub_%0d", i), v_sub[i]);
+          ok_gen[i] = uvm_config_db #(virtual cfg_if)::get(null, "*", $sformatf("gen_%0d", i), v_gen[i]);
+          $display("GET%0d ok=%0b,%0b nn=%0b,%0b",
+                   i, ok_sub[i], ok_gen[i], (v_sub[i] != null), (v_gen[i] != null));
+        end
+
+        @(v_sub[1].cb);
+        v_sub[1].cb.data <= 8'h5A;
+        v_gen[0].cb.data <= 8'hA5;
+        #1;
+        $display("VALS sub1=%0h gen0=%0h", u_sub.if_arr[1].data, gen[0].if_inst.data);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const std::filesystem::path uvm_pkg_path =
+      std::filesystem::path(SVPP_SHARE_DIR) / "uvm" / "uvm_pkg.sv";
+  const std::filesystem::path tmp_sv =
+      std::filesystem::temp_directory_path() / "svpp_hier_ifarr_uvm_test.sv";
+  {
+    std::ofstream ofs(tmp_sv);
+    ASSERT_TRUE(ofs.good());
+    ofs << kSv;
+  }
+
+  CompileOptions copts;
+  copts.features.enable_crv = true;
+  copts.include_dirs.push_back(std::filesystem::path(SVPP_SHARE_DIR) / "uvm");
+  copts.defines.emplace("UVM_HDL_NO_DPI", "1");
+  copts.defines.emplace("UVM_REGEX_NO_DPI", "1");
+  auto design = CompileFiles({uvm_pkg_path, tmp_sv}, copts);
+  std::error_code ec;
+  std::filesystem::remove(tmp_sv, ec);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  RunOptions ropts;
+  ropts.max_time = 200;
+  ropts.plusargs.push_back("UVM_NO_RELNOTES");
+  Kernel kernel(*design, ropts);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "GET0 ok=1,1 nn=1,1\n"
+            "GET1 ok=1,1 nn=1,1\n"
+            "VALS sub1=5a gen0=a5\n");
+
+  // Negative check: mismatched parameterized hierarchical interface-array element is rejected.
+  constexpr std::string_view kBadHierParamVif = R"sv(
+    interface p_if #(parameter int W = 8) (input logic clk);
+      logic [W-1:0] data;
+    endinterface
+    module sub_p(input logic clk);
+      p_if #(.W(16)) if_arr[2](clk);
+    endmodule
+    module top;
+      logic clk = 0;
+      sub_p u_sub(clk);
+      virtual p_if #(.W(32)) v32;
+      initial v32 = u_sub.if_arr[1];
+    endmodule
+  )sv";
+  const auto bad = CompileString("bad_hier_param_vif.sv", std::string(kBadHierParamVif));
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_NE(bad.error().message.find("incompatible parameterized virtual interface"),
+            std::string::npos);
+}
+
+TEST(SvppClockingBindTest, HierarchicalXmrInterfacePortBindingAndModport) {
+  constexpr std::string_view kSv = R"sv(
+    interface xmr_bus_if(input logic clk);
+      logic [7:0] data;
+      logic [7:0] resp;
+      modport master(input clk, output data, input resp);
+      modport slave(input clk, input data, output resp);
+    endinterface
+
+    module wrap_mod(input logic clk, xmr_bus_if u_if_port);
+      xmr_bus_if if_arr[2](clk);
+    endmodule
+
+    module bus_responder(xmr_bus_if.slave bus);
+      always_ff @(posedge bus.clk) begin
+        bus.resp <= bus.data + 8'd5;
+      end
+    endmodule
+
+    module bus_responder_untyped(xmr_bus_if bus);
+      always_ff @(posedge bus.clk) begin
+        bus.resp <= bus.data + 8'd9;
+      end
+    endmodule
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      xmr_bus_if root_if(clk);
+      wrap_mod u_wrap(.clk(clk), .u_if_port(root_if));
+      bus_responder u_sub_arr(.bus(u_wrap.if_arr[1]));
+      bus_responder u_sub_port(.bus(u_wrap.u_if_port));
+      bus_responder_untyped u_sub_mp(.bus(u_wrap.if_arr[0].slave));
+
+      initial begin
+        u_wrap.if_arr[0].data = 8'h10;
+        u_wrap.if_arr[1].data = 8'h20;
+        u_wrap.u_if_port.data = 8'h30;
+        #7;
+        $display("XMR_PORT arr0=%0h arr1=%0h root=%0h port=%0h",
+                 u_wrap.if_arr[0].resp, u_wrap.if_arr[1].resp,
+                 root_if.resp, u_wrap.u_if_port.resp);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "XMR_PORT arr0=19 arr1=25 root=35 port=35\n");
+
+  // Negative check: driving a modport input through a hierarchically bound interface port fails.
+  constexpr std::string_view kBadXmrModport = R"sv(
+    interface xmr_mp_if(input logic clk);
+      logic [7:0] data;
+      modport slave(input clk, input data);
+    endinterface
+    module wrap_mp(input logic clk);
+      xmr_mp_if if_arr[2](clk);
+    endmodule
+    module bad_drv(xmr_mp_if bus);
+      always_ff @(posedge bus.clk) bus.data <= 8'hFF;
+    endmodule
+    module top;
+      logic clk = 0;
+      wrap_mp u_wrap(.clk(clk));
+      bad_drv u_bad(.bus(u_wrap.if_arr[1].slave));
+    endmodule
+  )sv";
+  const auto bad = CompileString("bad_xmr_modport.sv", std::string(kBadXmrModport));
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_NE(bad.error().message.find("illegal drive of modport input signal"), std::string::npos);
+}
+
+TEST(SvppClockingBindTest, VirtualInterfaceNestedSubInterfaceClockingAndWideSignal) {
+  constexpr std::string_view kSv = R"sv(
+    interface inner_if(input logic clk);
+      logic [95:0] wide;
+      logic [7:0] tx;
+      logic [7:0] rx;
+      clocking cb @(posedge clk);
+        default input #1step output #0;
+        input rx;
+        output tx;
+      endclocking
+    endinterface
+
+    interface outer_if(input logic clk);
+      inner_if sub_if(clk);
+    endinterface
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      outer_if u_outer(clk);
+
+      initial begin
+        virtual outer_if vif;
+        vif = u_outer;
+        vif.sub_if.wide = 96'hDEAD_BEEF_CAFE_BABE_1234_5678;
+        u_outer.sub_if.rx = 8'h42;
+        @(vif.sub_if.cb);
+        vif.sub_if.cb.tx <= 8'h9A;
+        #1;
+        $display("SUBIF wide=%024h rx=%0h tx=%0h",
+                 u_outer.sub_if.wide, vif.sub_if.cb.rx, u_outer.sub_if.tx);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "SUBIF wide=deadbeefcafebabe12345678 rx=42 tx=9a\n");
+}
+
+TEST(SvppClockingBindTest, DeferredHierarchicalXmrInterfacePortForwardOrder) {
+  constexpr std::string_view kSv = R"sv(
+    interface fwd_bus_if(input logic clk);
+      logic [7:0] data;
+      logic [7:0] resp;
+      modport slave(input clk, input data, output resp);
+    endinterface
+
+    module bus_responder(fwd_bus_if.slave bus);
+      always_ff @(posedge bus.clk) begin
+        bus.resp <= bus.data + 8'd5;
+      end
+    endmodule
+
+    module mid_fwd(fwd_bus_if bus);
+    endmodule
+
+    module wrap_mod(input logic clk, fwd_bus_if u_if_port);
+      fwd_bus_if if_arr[2](clk);
+    endmodule
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      fwd_bus_if root_if(clk);
+      // Consumers declared BEFORE `u_mid` and `u_wrap` to exercise deferred fixed-point binding!
+      bus_responder u_sub_arr(.bus(u_wrap.if_arr[1]));
+      bus_responder u_sub_port(.bus(u_wrap.u_if_port));
+      bus_responder u_sub_chain(.bus(u_mid.bus));
+      mid_fwd u_mid(.bus(u_wrap.if_arr[0]));
+      wrap_mod u_wrap(.clk(clk), .u_if_port(root_if));
+
+      initial begin
+        u_wrap.if_arr[0].data = 8'h10;
+        u_wrap.if_arr[1].data = 8'h20;
+        root_if.data = 8'h30;
+        #7;
+        $display("DEFERRED arr0=%0h arr1=%0h root=%0h",
+                 u_wrap.if_arr[0].resp, u_wrap.if_arr[1].resp, root_if.resp);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "DEFERRED arr0=15 arr1=25 root=35\n");
+}
+
+TEST(SvppClockingBindTest, UpwardInterfacePortModportEnforcementAndForwarding) {
+  constexpr std::string_view kBadUpwardDrive = R"sv(
+    interface up_if(input logic clk);
+      logic [7:0] data;
+      logic [7:0] resp;
+      modport slave(input clk, input data, output resp);
+    endinterface
+
+    module leaf;
+      initial begin
+        s_port.data = 8'hFF;
+      end
+    endmodule
+
+    module mid(up_if.slave s_port);
+      leaf u_leaf();
+    endmodule
+
+    module top;
+      logic clk = 0;
+      up_if u_if(clk);
+      mid u_mid(.s_port(u_if));
+    endmodule
+  )sv";
+  const auto r1 = CompileString("bad_upward_modport.sv", std::string(kBadUpwardDrive));
+  ASSERT_FALSE(r1.has_value());
+  EXPECT_NE(r1.error().message.find("illegal drive of modport input signal"), std::string::npos);
+
+  constexpr std::string_view kBadUpwardFwd = R"sv(
+    interface up_if(input logic clk);
+      logic [7:0] data;
+      modport slave(input clk, input data);
+    endinterface
+
+    module fwd_drv(up_if bus);
+      initial begin
+        bus.data = 8'hFF;
+      end
+    endmodule
+
+    module container;
+      fwd_drv u_drv(.bus(s_port));
+    endmodule
+
+    module mid(up_if.slave s_port);
+      container u_cont();
+    endmodule
+
+    module top;
+      logic clk = 0;
+      up_if u_if(clk);
+      mid u_mid(.s_port(u_if));
+    endmodule
+  )sv";
+  const auto r2 = CompileString("bad_upward_fwd_modport.sv", std::string(kBadUpwardFwd));
+  ASSERT_FALSE(r2.has_value());
+  EXPECT_NE(r2.error().message.find("illegal drive of modport input signal"), std::string::npos);
+}
+
+TEST(SvppClockingBindTest, HierarchicalShadowingByPkgVarAndLocalparamArray) {
+  constexpr std::string_view kSv = R"sv(
+    package shadow_pkg;
+      class Holder;
+        int u_if;
+        function new();
+          u_if = 42;
+        endfunction
+      endclass
+      Holder top;
+      function automatic int read_holder();
+        return top.u_if;
+      endfunction
+    endpackage
+
+    interface sh_if(input logic clk);
+      logic [7:0] d;
+    endinterface
+
+    module top;
+      logic clk = 0;
+      sh_if u_if(clk);
+      sh_if if_arr[2](clk);
+
+      initial begin
+        localparam int if_arr[2] = '{11, 22};
+        shadow_pkg::top = new();
+        $display("SHADOW pkg=%0d lp=%0d,%0d",
+                 shadow_pkg::read_holder(), if_arr[0], if_arr[1]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "SHADOW pkg=42 lp=11,22\n");
+}
+
+TEST(SvppClockingBindTest, ExtremeNegativeIndexInterfaceArrayNoUbOobError) {
+  constexpr std::string_view kSv = R"sv(
+    interface oob_if(input logic clk);
+      logic [7:0] data;
+    endinterface
+
+    module sub_oob(input logic clk);
+      oob_if if_arr[2](clk);
+    endmodule
+
+    module top;
+      logic clk = 0;
+      sub_oob u_sub(clk);
+      virtual oob_if v;
+      initial begin
+        v = u_sub.if_arr[64'sh8000_0000_0000_0000];
+      end
+    endmodule
+  )sv";
+
+  const auto bad = CompileString("oob_extreme_ifarr.sv", std::string(kSv));
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_NE(bad.error().message.find("out of range"), std::string::npos);
+}
+
+TEST(SvppClockingBindTest, DynamicInterfaceArrayRealAndClassHandleLvalues) {
+  constexpr std::string_view kSv = R"sv(
+    class RichBox;
+      int val;
+      function new(int v = 0);
+        val = v;
+      endfunction
+    endclass
+
+    interface rich_if;
+      real r;
+      RichBox b;
+    endinterface
+
+    module sub_rich;
+      rich_if if_arr[2]();
+    endmodule
+
+    module top;
+      sub_rich u_sub();
+
+      initial begin
+        for (int i = 0; i < 2; i++) begin
+          u_sub.if_arr[i].r = 1.5 + i;
+          u_sub.if_arr[i].b = new(10 + i);
+        end
+        $display("RICH r=%.1f,%.1f b=%0d,%0d",
+                 u_sub.if_arr[0].r, u_sub.if_arr[1].r,
+                 u_sub.if_arr[0].b.val, u_sub.if_arr[1].b.val);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "RICH r=1.5,2.5 b=10,11\n");
+}
+
 }  // namespace

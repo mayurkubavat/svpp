@@ -1817,4 +1817,366 @@ endmodule
   EXPECT_EQ(ReadSig(*design, k, "fe_ok"), 1u);
 }
 
+
+TEST(SvppCrvIeeeTest, ClassMemberAssocArrayConstraints) {
+  constexpr std::string_view kSrc = R"sv(
+    class AssocPkt;
+      rand int aa[int];
+      rand bit [7:0] saa[string];
+      constraint c_aa {
+        aa.size() == 3;
+        foreach (aa[k]) aa[k] inside {[1:10]};
+        aa[20] == 7;
+      }
+      constraint c_saa {
+        saa.size() == 2;
+        foreach (saa[s]) saa[s] inside {[8'h10:8'h20]};
+      }
+    endclass
+
+    class KeyRelPkt;
+      rand int m[int];
+      constraint c_key {
+        foreach (m[k]) m[k] == k + 5;
+      }
+    endclass
+
+    module top;
+      logic ok = 0;
+      initial begin
+        automatic AssocPkt p = new();
+        automatic KeyRelPkt kp = new();
+        p.aa[10] = 0;
+        p.aa[20] = 0;
+        p.aa[30] = 0;
+        p.saa["alpha"] = 8'h00;
+        p.saa["beta"]  = 8'h00;
+        kp.m[10] = 0;
+        kp.m[20] = 0;
+        kp.m[30] = 0;
+        if (p.randomize() && kp.randomize()) begin
+          if (p.aa.size() == 3 &&
+              p.aa[10] >= 1 && p.aa[10] <= 10 &&
+              p.aa[20] == 7 &&
+              p.aa[30] >= 1 && p.aa[30] <= 10 &&
+              p.saa.size() == 2 &&
+              p.saa["alpha"] >= 8'h10 && p.saa["alpha"] <= 8'h20 &&
+              p.saa["beta"]  >= 8'h10 && p.saa["beta"]  <= 8'h20 &&
+              kp.m[10] == 15 && kp.m[20] == 25 && kp.m[30] == 35) begin
+            ok = 1;
+          end
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("class_member_assoc_crv.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 701});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, StdRandomizeForLoopIteratorCaptures) {
+  constexpr std::string_view kSrc = R"sv(
+    module top;
+      int arr[4] = '{11, 22, 33, 44};
+      int x;
+      int sum_arr = 0;
+      int sum_iter = 0;
+      logic ok = 0;
+      initial begin
+        for (int i = 0; i < 4; i++) begin
+          assert(std::randomize(x) with { x == arr[i]; });
+          sum_arr = sum_arr + x;
+        end
+        for (int i = 0; i < 4; i++) begin
+          assert(std::randomize(x) with { x == i * 10 + 3; });
+          sum_iter = sum_iter + x;
+        end
+        if (sum_arr == 110 && sum_iter == 72) begin
+          ok = 1;
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("std_rand_for_loop_capture.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 702});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, MultiDimPackedArrayCrvIndexing) {
+  constexpr std::string_view kSrc = R"sv(
+    class PackedNd;
+      rand logic [1:0][1:0][7:0] p;
+      rand bit [1:0][1:0][1:0][3:0] q;
+      constraint c3d {
+        p[1][0] == 8'hA5;
+        p[0][1] == 8'h3C;
+        p[1][1][7:4] == 4'hD;
+      }
+      constraint c4d {
+        q[1][0][1] == 4'h9;
+        q[0][1][0][2] == 1'b1;
+      }
+    endclass
+
+    module top;
+      logic ok = 0;
+      initial begin
+        automatic PackedNd obj = new();
+        if (obj.randomize()) begin
+          if (obj.p[1][0] == 8'hA5 &&
+              obj.p[0][1] == 8'h3C &&
+              obj.p[1][1][7:4] == 4'hD &&
+              obj.q[1][0][1] == 4'h9 &&
+              obj.q[0][1][0][2] == 1'b1) begin
+            ok = 1;
+          end
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("multidim_packed_crv.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 703});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, PreRandomizeUpdatesArraySizeAndCapturedState) {
+  constexpr std::string_view kSrc = R"sv(
+    module top;
+      int ext_limit = 1;
+      logic ok = 0;
+
+      class DynPreRand;
+        rand int q[$];
+        int bound = 1;
+        function void pre_randomize();
+          q.delete();
+          for (int k = 0; k < 4; k++) q.push_back(0);
+          bound = 10;
+          ext_limit = 8;
+        endfunction
+        constraint c_vals {
+          foreach (q[i]) q[i] inside {[1:bound]};
+        }
+      endclass
+
+      initial begin
+        automatic DynPreRand obj = new();
+        if (obj.randomize() with { foreach (q[i]) q[i] <= ext_limit; }) begin
+          if (obj.q.size() == 4 &&
+              obj.q[0] >= 1 && obj.q[0] <= 8 &&
+              obj.q[1] >= 1 && obj.q[1] <= 8 &&
+              obj.q[2] >= 1 && obj.q[2] <= 8 &&
+              obj.q[3] >= 1 && obj.q[3] <= 8) begin
+            ok = 1;
+          end
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("pre_rand_resize_and_capture.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 704});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, PreRandomizeFinishHaltsBeforeSolverAndPostRandomize) {
+  constexpr std::string_view kSrc = R"sv(
+    module top;
+      logic pre_ran = 0;
+      logic post_ran = 0;
+      logic after_rand = 0;
+
+      class HaltingPkt;
+        rand int x;
+        function void pre_randomize();
+          pre_ran = 1;
+          $finish;
+        endfunction
+        function void post_randomize();
+          post_ran = 1;
+        endfunction
+        constraint c_x { x inside {[1:10]}; }
+      endclass
+
+      initial begin
+        automatic HaltingPkt obj = new();
+        void'(obj.randomize());
+        after_rand = 1;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("pre_rand_finish_halt.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 705});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "pre_ran"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "post_ran"), 0u);
+  EXPECT_EQ(ReadSig(*design, kernel, "after_rand"), 0u);
+}
+
+TEST(SvppCrvIeeeTest, AssocArrayWideUnsignedAnd64BitForeachKeys) {
+  constexpr std::string_view kSrc = R"sv(
+    class WideKeyPkt;
+      rand longint uaa[int unsigned];
+      rand longint laa[longint];
+      constraint c_u {
+        foreach (uaa[k]) uaa[k] == k;
+      }
+      constraint c_l {
+        foreach (laa[k]) laa[k] == k + 64'sd1;
+      }
+    endclass
+
+    module top;
+      logic ok = 0;
+      initial begin
+        automatic WideKeyPkt p = new();
+        p.uaa[32'h8000_0000] = 0;
+        p.uaa[32'hFFFF_FFFE] = 0;
+        p.laa[64'h0000_0002_0000_0001] = 0;
+        p.laa[-64'sd5000000000] = 0;
+        if (p.randomize()) begin
+          if (p.uaa[32'h8000_0000] == 64'h0000_0000_8000_0000 &&
+              p.uaa[32'hFFFF_FFFE] == 64'h0000_0000_FFFF_FFFE &&
+              p.laa[64'h0000_0002_0000_0001] == 64'h0000_0002_0000_0002 &&
+              p.laa[-64'sd5000000000] == -64'sd4999999999) begin
+            ok = 1;
+          end
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("assoc_wide_64bit_keys.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 706});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, AssocArrayNegativeKeyDoesNotAliasUnsignedDynamicIndex) {
+  constexpr std::string_view kSrc = R"sv(
+    class NegKeyPkt;
+      rand int aa[int];
+      rand int s_idx;
+      rand int unsigned u_idx;
+      rand int got_s;
+      rand int got_u;
+      constraint c_vals {
+        aa[-1] == 42;
+        aa[5] == 99;
+      }
+      constraint c_idx {
+        s_idx == -1;
+        u_idx == 32'hFFFF_FFFF;
+        got_s == aa[s_idx];
+        got_u == aa[u_idx];
+      }
+    endclass
+
+    module top;
+      logic ok = 0;
+      initial begin
+        automatic NegKeyPkt p = new();
+        p.aa[-1] = 0;
+        p.aa[5] = 0;
+        if (p.randomize()) begin
+          if (p.aa[-1] == 42 && p.aa[5] == 99 && p.got_s == 42 && p.got_u == 0) begin
+            ok = 1;
+          end
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("assoc_neg_key_no_unsigned_alias.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 707});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, AssocArraySparseReduceWithIndex) {
+  constexpr std::string_view kSrc = R"sv(
+    class ReduceKeyPkt;
+      rand int aa[int];
+      rand int idx_sum;
+      rand int sel_val;
+      constraint c_vals {
+        aa[10] == 3;
+        aa[20] == 7;
+        aa[30] == 11;
+      }
+      constraint c_red {
+        idx_sum == aa.sum(x) with (x.index);
+        sel_val == aa.sum(x) with (x.index == 20 ? x : 0);
+      }
+    endclass
+
+    module top;
+      logic ok = 0;
+      initial begin
+        automatic ReduceKeyPkt p = new();
+        p.aa[10] = 0;
+        p.aa[20] = 0;
+        p.aa[30] = 0;
+        if (p.randomize()) begin
+          if (p.idx_sum == 60 && p.sel_val == 7) begin
+            ok = 1;
+          end
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("assoc_sparse_reduce_with_index.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 708});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "ok"), 1u);
+}
+
 }  // namespace

@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "elab_bind_gen.hpp"
+#include "lower_crv_assoc.hpp"
 #include "lower_crv_util.hpp"
 #include "lower_internal.hpp"
 
@@ -132,8 +133,7 @@ void Lowerer::BuildAllConstraintClassIrs() {
         // `rand` sub-objects are flattened dynamically by dynamic runtime class_id at solve time.
         continue;
       }
-      const bool is_arr_or_q = fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
-                               fm.hvl_kind == ir::HvlKind::kDynArray;
+      const bool is_arr_or_q = IsCrvArrayLikeField(fm);
       const uint32_t ew = is_arr_or_q ? std::max<uint32_t>(1u, fm.elem_width) : fm.width;
       const bool is_handle_elem = fm.class_id.IsValid();
       ccir.fields.push_back(ir::RandFieldDecl{
@@ -144,9 +144,11 @@ void Lowerer::BuildAllConstraintClassIrs() {
           .qual = is_handle_elem ? ir::RandQualifier::kNone : fm.rand_qual,
           .is_array = is_arr_or_q,
           .is_dynamic_array =
-              fm.is_dynamic_array || (fm.hvl_kind == ir::HvlKind::kQueue && !is_handle_elem &&
-                                      fm.rand_qual != ir::RandQualifier::kNone),
-          .fixed_array_size = ComputeFlattenedFixedArraySize(fm),
+              (fm.hvl_kind != ir::HvlKind::kAssocArray) &&
+              (fm.is_dynamic_array || (fm.hvl_kind == ir::HvlKind::kQueue && !is_handle_elem &&
+                                       fm.rand_qual != ir::RandQualifier::kNone)),
+          .fixed_array_size =
+              (fm.hvl_kind == ir::HvlKind::kAssocArray) ? 0u : ComputeFlattenedFixedArraySize(fm),
           .elem_width = ew,
           .elem_signed = fm.elem_signed,
           .loc = SourceLoc::Unknown(),
@@ -189,8 +191,7 @@ void Lowerer::BuildAllConstraintClassIrs() {
       if (fm.rand_qual == ir::RandQualifier::kNone || fm.class_id.IsValid()) {
         continue;
       }
-      const bool is_arr_or_q = fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
-                               fm.hvl_kind == ir::HvlKind::kDynArray;
+      const bool is_arr_or_q = IsCrvArrayLikeField(fm);
       const std::optional<uint32_t> eid = fm.enum_id;
       if (!eid.has_value() || *eid >= design_.enums.size() || design_.enums[*eid].members.empty()) {
         continue;

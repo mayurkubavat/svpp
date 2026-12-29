@@ -19,10 +19,7 @@ namespace {
 
 std::string StripIfaceParams(std::string_view type_name) {
   const size_t pos = type_name.find("#(");
-  if (pos == std::string_view::npos) {
-    return std::string(type_name);
-  }
-  return std::string(type_name.substr(0, pos));
+  return std::string(pos == std::string_view::npos ? type_name : type_name.substr(0, pos));
 }
 
 std::string FormatConstValueKey(const lang::ConstValue& cv) {
@@ -40,43 +37,63 @@ std::string FormatConstValueKey(const lang::ConstValue& cv) {
   return std::to_string(v);
 }
 
-std::optional<size_t> NormalizeIfArrayOffset(int32_t left, int32_t right, int64_t idx,
-                                             size_t count) noexcept {
-  if (left <= right) {
-    if (idx < left || idx > right) {
-      return std::nullopt;
+std::string LookupScopeModport(const std::vector<ScopeContext>& scopes, std::optional<size_t> owner,
+                               const std::string& key) {
+  if (owner.has_value() && *owner < scopes.size()) {
+    if (const auto it = scopes[*owner].interface_port_modports.find(key);
+        it != scopes[*owner].interface_port_modports.end()) {
+      return it->second;
     }
-    const auto off = static_cast<size_t>(idx - left);
-    return (off < count) ? std::optional<size_t>(off) : std::nullopt;
   }
-  if (idx > left || idx < right) {
-    return std::nullopt;
-  }
-  const auto off = static_cast<size_t>(left - idx);
-  return (off < count) ? std::optional<size_t>(off) : std::nullopt;
+  return {};
 }
 
-bool IsDeclaredModportOnInstance(const lang::ElaboratedInstance* iface_elab,
-                                 std::string_view name) noexcept {
-  if (iface_elab == nullptr || !iface_elab->is_interface || name.empty()) {
-    return false;
-  }
-  for (const lang::ModportDecl* mp : iface_elab->Modports()) {
-    if (mp != nullptr && mp->name == name) {
-      return true;
+const lang::VarDecl* FindClassVifField(const std::vector<const lang::ClassDecl*>& class_asts,
+                                       const std::vector<ir::SimClassDef>& classes, ClassId start,
+                                       std::string_view fname, bool walk_bases) noexcept {
+  ClassId walk = start;
+  for (uint32_t g = 0, lim = walk_bases ? 32u : 1u; g < lim && walk.IsValid(); ++g) {
+    if (walk.Index() < class_asts.size() && class_asts[walk.Index()] != nullptr) {
+      for (const lang::VarDecl& f : class_asts[walk.Index()]->fields) {
+        if (f.name == fname && f.type.kind == lang::BaseTypeKind::kVirtualInterface) {
+          return &f;
+        }
+      }
     }
+    walk = classes[walk.Index()].base_class;
   }
-  return false;
+  return nullptr;
+}
+
+template <typename ProbeFn>
+auto TryProbeWithGenPrefix(std::string_view active_prefix, const std::string& tail,
+                           ProbeFn&& probe) -> decltype(probe(tail)) {
+  for (std::string_view pfx = active_prefix; !pfx.empty();) {
+    if (auto found = probe(std::string(pfx) + "." + tail); found.has_value()) {
+      return found;
+    }
+    const size_t dot = pfx.rfind('.');
+    pfx = (dot == std::string_view::npos) ? std::string_view{} : pfx.substr(0u, dot);
+  }
+  return probe(tail);
+}
+
+template <typename T>
+std::optional<size_t> SampleTargetScope(const T& res) noexcept {
+  if (res.scope_idx.has_value()) {
+    return *res.scope_idx;
+  }
+  if (res.dyn_array.has_value() && !res.dyn_array->elem_scope_indices.empty()) {
+    return res.dyn_array->elem_scope_indices[0];
+  }
+  return std::nullopt;
 }
 
 }  // namespace
 
 void Lowerer::PopulateInstanceArrays(size_t ctx_idx, const lang::ElaboratedInstance& inst) {
   for (const lang::InstanceArrayInfo& arr : inst.InstanceArrays()) {
-    InstanceArrayCtx actx;
-    actx.left = arr.left;
-    actx.right = arr.right;
-    actx.is_interface = arr.is_interface;
+    InstanceArrayCtx actx{.left = arr.left, .right = arr.right, .is_interface = arr.is_interface};
     actx.elem_scope_indices.reserve(arr.elem_inst_names.size());
     for (const std::string& ename : arr.elem_inst_names) {
       if (const auto cit = scopes_[ctx_idx].child_scopes.find(ename);
@@ -112,92 +129,54 @@ bool Lowerer::TryBindInterfacePort(size_t ctx_idx, size_t parent_ctx_idx,
   }
 
   const ScopeContext& pctx = scopes_[parent_ctx_idx];
-  std::string modport = port.type.modport_name;
+  const std::string& modport = port.type.modport_name;
+  auto bind_mp = [&](std::string_view inherited) {
+    const std::string_view eff = !modport.empty() ? std::string_view(modport) : inherited;
+    if (!eff.empty()) {
+      scopes_[ctx_idx].interface_port_modports.insert_or_assign(port.name, std::string(eff));
+    }
+  };
 
-  // Case 1: Implicit `.name` / `.*` or plain identifier (`bus` or full interface array `ifs`).
-  std::string plain_name;
+  // Case 1: Implicit `.name` / `.*` (strictly local to instantiating scope, honoring active gen).
   if (conn_expr == nullptr) {
-    plain_name = port.name;
-  } else if (const auto* pid = std::get_if<lang::IdentExpr>(&conn_expr->node); pid != nullptr) {
-    plain_name = pid->name;
-  }
-  if (!plain_name.empty()) {
-    if (const auto if_it = pctx.child_scopes.find(plain_name);
-        if_it != pctx.child_scopes.end() && scopes_[if_it->second].elab != nullptr &&
-        scopes_[if_it->second].elab->is_interface) {
-      scopes_[ctx_idx].child_scopes.emplace(port.name, if_it->second);
-      if (!modport.empty()) {
-        scopes_[ctx_idx].interface_port_modports.insert_or_assign(port.name, modport);
-      } else if (const auto pmp = pctx.interface_port_modports.find(plain_name);
-                 pmp != pctx.interface_port_modports.end()) {
-        scopes_[ctx_idx].interface_port_modports.insert_or_assign(port.name, pmp->second);
-      }
-      return true;
-    }
-    if (const auto ait = pctx.instance_arrays.find(plain_name);
-        ait != pctx.instance_arrays.end() && ait->second.is_interface) {
-      scopes_[ctx_idx].instance_arrays.insert_or_assign(port.name, ait->second);
-      if (!modport.empty()) {
-        scopes_[ctx_idx].interface_port_modports.insert_or_assign(port.name, modport);
-      }
-      return true;
-    }
-    return false;
+    const std::string_view pfx = (active_gen_ctx_ != nullptr)
+                                     ? std::string_view(active_gen_ctx_->prefix)
+                                     : std::string_view{};
+    return TryProbeWithGenPrefix(pfx, port.name, [&](const std::string& k) -> std::optional<bool> {
+             if (const auto cit = pctx.child_scopes.find(k);
+                 cit != pctx.child_scopes.end() && scopes_[cit->second].elab != nullptr &&
+                 scopes_[cit->second].elab->is_interface) {
+               scopes_[ctx_idx].child_scopes.emplace(port.name, cit->second);
+               bind_mp(LookupScopeModport(scopes_, parent_ctx_idx, k));
+               return true;
+             }
+             if (const auto ait = pctx.instance_arrays.find(k);
+                 ait != pctx.instance_arrays.end() && ait->second.is_interface) {
+               scopes_[ctx_idx].instance_arrays.insert_or_assign(port.name, ait->second);
+               bind_mp(LookupScopeModport(scopes_, parent_ctx_idx, k));
+               return true;
+             }
+             return std::nullopt;
+           })
+        .value_or(false);
   }
 
-  // Unwrap optional `.modport` at connection site (`bus.slave` or `ifs[k].slave`).
-  const lang::Expr* target_expr = conn_expr;
-  std::string conn_member;
-  if (const auto* mem = std::get_if<lang::MemberExpr>(&conn_expr->node); mem != nullptr) {
-    conn_member = mem->member;
-    if (modport.empty()) {
-      modport = mem->member;
-    }
-    target_expr = mem->base.get();
+  // Case 2: Full interface array binding (`ifs`, `u_wrap.if_arr`, `gen[k].if_arr`).
+  if (const auto arr_base = ResolveInstanceArrayBase(*conn_expr, parent_ctx_idx, nullptr);
+      arr_base.has_value() && arr_base->array->is_interface) {
+    scopes_[ctx_idx].instance_arrays.insert_or_assign(port.name, *arr_base->array);
+    bind_mp(arr_base->modport);
+    return true;
   }
 
-  // Case 2: `bus.modport` where `bus` is a child interface scope and `conn_member` is a modport.
-  if (const auto* bid = std::get_if<lang::IdentExpr>(&target_expr->node); bid != nullptr) {
-    if (const auto if_it = pctx.child_scopes.find(bid->name);
-        if_it != pctx.child_scopes.end() && scopes_[if_it->second].elab != nullptr &&
-        scopes_[if_it->second].elab->is_interface) {
-      if (!conn_member.empty() &&
-          !IsDeclaredModportOnInstance(scopes_[if_it->second].elab, conn_member)) {
-        return false;
-      }
-      scopes_[ctx_idx].child_scopes.emplace(port.name, if_it->second);
-      if (!modport.empty()) {
-        scopes_[ctx_idx].interface_port_modports.insert_or_assign(port.name, modport);
-      }
-      return true;
-    }
+  // Case 3: Direct/hierarchical interface, array element, or XMR interface port + optional modport.
+  if (const auto target = ResolveHierarchicalIfaceExpr(*conn_expr, parent_ctx_idx, nullptr, true,
+                                                       true);
+      target.has_value() && target->scope_idx.has_value()) {
+    scopes_[ctx_idx].child_scopes.emplace(port.name, *target->scope_idx);
+    bind_mp(target->modport);
+    return true;
   }
-
-  // Case 3: `ifs[k]` or `ifs[k].modport` where `ifs` is an interface array in parent scope.
-  if (const auto* ix = std::get_if<lang::IndexExpr>(&target_expr->node); ix != nullptr) {
-    if (const auto* aid = std::get_if<lang::IdentExpr>(&ix->base->node); aid != nullptr) {
-      if (const auto ait = pctx.instance_arrays.find(aid->name);
-          ait != pctx.instance_arrays.end() && ait->second.is_interface) {
-        if (auto idx_val = EvalStaticI64(*ix->index, parent_ctx_idx); idx_val.has_value()) {
-          if (auto off = NormalizeIfArrayOffset(ait->second.left, ait->second.right, *idx_val,
-                                                ait->second.elem_scope_indices.size());
-              off.has_value()) {
-            const size_t elem_sidx = ait->second.elem_scope_indices[*off];
-            if (!conn_member.empty() &&
-                !IsDeclaredModportOnInstance(scopes_[elem_sidx].elab, conn_member)) {
-              return false;
-            }
-            scopes_[ctx_idx].child_scopes.emplace(port.name, elem_sidx);
-            if (!modport.empty()) {
-              scopes_[ctx_idx].interface_port_modports.insert_or_assign(port.name, modport);
-            }
-            return true;
-          }
-        }
-      }
-    }
-  }
-
   return false;
 }
 
@@ -214,11 +193,10 @@ Status Lowerer::ValidateModportAccess(std::string_view iface_name, std::string_v
   }
   const lang::ModportDecl* mp_decl = nullptr;
   for (const lang::ModuleItem& item : mit->second->items) {
-    if (const auto* mp = std::get_if<lang::ModportDecl>(&item.node); mp != nullptr) {
-      if (mp->name == modport_name) {
-        mp_decl = mp;
-        break;
-      }
+    if (const auto* mp = std::get_if<lang::ModportDecl>(&item.node);
+        mp != nullptr && mp->name == modport_name) {
+      mp_decl = mp;
+      break;
     }
   }
   if (mp_decl == nullptr) {
@@ -230,10 +208,7 @@ Status Lowerer::ValidateModportAccess(std::string_view iface_name, std::string_v
     if (p.name != member_name) {
       continue;
     }
-    if (p.is_clocking) {
-      return OkStatus();
-    }
-    if (is_write && p.dir == lang::PortDir::kInput) {
+    if (!p.is_clocking && is_write && p.dir == lang::PortDir::kInput) {
       return std::unexpected(Error::Make(
           ErrorCode::kElaboration,
           fmt::format("illegal drive of modport input signal '{}' via modport '{}' of interface "
@@ -277,32 +252,23 @@ Status Lowerer::ValidateModportExprAccess(const lang::Expr& base_expr, std::stri
         return ValidateModportAccess(st->type_name, st->modport_name, member_name, is_write, loc);
       }
     }
-    if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size() &&
-        class_ast_by_id_[current_class_.Index()] != nullptr) {
-      const lang::ClassDecl& cls = *class_ast_by_id_[current_class_.Index()];
-      for (const lang::VarDecl& f : cls.fields) {
-        if (f.name == id->name && f.type.kind == lang::BaseTypeKind::kVirtualInterface &&
-            !f.type.modport_name.empty()) {
-          return ValidateModportAccess(f.type.type_name, f.type.modport_name, member_name, is_write,
-                                       loc);
-        }
-      }
+    if (const auto* f = FindClassVifField(class_ast_by_id_, design_.classes, current_class_,
+                                          id->name, /*walk_bases=*/false);
+        f != nullptr && !f->type.modport_name.empty()) {
+      return ValidateModportAccess(f->type.type_name, f->type.modport_name, member_name, is_write,
+                                   loc);
     }
     return OkStatus();
   }
 
   // Case 2: Class field `this.vif.sig` or `obj.vif.sig`.
   if (const auto* mem = std::get_if<lang::MemberExpr>(&base_expr.node); mem != nullptr) {
-    if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
-        cdef != nullptr && cdef->id.Index() < class_ast_by_id_.size() &&
-        class_ast_by_id_[cdef->id.Index()] != nullptr) {
-      const lang::ClassDecl& cls = *class_ast_by_id_[cdef->id.Index()];
-      for (const lang::VarDecl& f : cls.fields) {
-        if (f.name == mem->member && f.type.kind == lang::BaseTypeKind::kVirtualInterface &&
-            !f.type.modport_name.empty()) {
-          return ValidateModportAccess(f.type.type_name, f.type.modport_name, member_name, is_write,
-                                       loc);
-        }
+    if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb); cdef != nullptr) {
+      if (const auto* f = FindClassVifField(class_ast_by_id_, design_.classes, cdef->id,
+                                            mem->member, /*walk_bases=*/false);
+          f != nullptr && !f->type.modport_name.empty()) {
+        return ValidateModportAccess(f->type.type_name, f->type.modport_name, member_name, is_write,
+                                     loc);
       }
     }
   }
@@ -328,16 +294,11 @@ Status Lowerer::ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Ex
       }
     }
   } else if (const auto* lmem = std::get_if<lang::MemberExpr>(&lhs_expr.node); lmem != nullptr) {
-    if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*lmem->base, sidx, fb);
-        cdef != nullptr && cdef->id.Index() < class_ast_by_id_.size() &&
-        class_ast_by_id_[cdef->id.Index()] != nullptr) {
-      const lang::ClassDecl& cls = *class_ast_by_id_[cdef->id.Index()];
-      for (const lang::VarDecl& f : cls.fields) {
-        if (f.name == lmem->member && f.type.kind == lang::BaseTypeKind::kVirtualInterface &&
-            !f.type.class_param_args.empty()) {
-          lhs_vif_type = FormatVirtualInterfaceTypeQuick(f.type, sidx);
-          break;
-        }
+    if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*lmem->base, sidx, fb); cdef != nullptr) {
+      if (const auto* f = FindClassVifField(class_ast_by_id_, design_.classes, cdef->id,
+                                            lmem->member, /*walk_bases=*/false);
+          f != nullptr && !f->type.class_param_args.empty()) {
+        lhs_vif_type = FormatVirtualInterfaceTypeQuick(f->type, sidx);
       }
     }
   }
@@ -350,22 +311,10 @@ Status Lowerer::ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Ex
   }
 
   const lang::ElaboratedInstance* rhs_inst = nullptr;
-  if (sidx.has_value()) {
-    const ScopeContext& ctx = scopes_[*sidx];
-    if (const auto* rid = std::get_if<lang::IdentExpr>(&rhs_expr.node); rid != nullptr) {
-      if (const auto cit = ctx.child_scopes.find(rid->name);
-          cit != ctx.child_scopes.end() && scopes_[cit->second].elab != nullptr &&
-          scopes_[cit->second].elab->is_interface) {
-        rhs_inst = scopes_[cit->second].elab;
-      }
-    } else if (const auto* rix = std::get_if<lang::IndexExpr>(&rhs_expr.node); rix != nullptr) {
-      if (const auto* aid = std::get_if<lang::IdentExpr>(&rix->base->node); aid != nullptr) {
-        if (const auto ait = ctx.instance_arrays.find(aid->name);
-            ait != ctx.instance_arrays.end() && ait->second.is_interface &&
-            !ait->second.elem_scope_indices.empty()) {
-          rhs_inst = scopes_[ait->second.elem_scope_indices[0]].elab;
-        }
-      }
+  if (const auto res = ResolveHierarchicalIfaceExpr(rhs_expr, sidx, fb, true, true);
+      res.has_value()) {
+    if (const auto sample = SampleTargetScope(*res); sample.has_value()) {
+      rhs_inst = scopes_[*sample].elab;
     }
   }
   if (rhs_inst == nullptr) {
@@ -478,68 +427,45 @@ std::string Lowerer::FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
 std::optional<size_t> Lowerer::FindInterfaceScopeForExpr(const lang::Expr& base_expr,
                                                          std::optional<size_t> sidx,
                                                          const LocalFrameBuilder* fb) const {
-  auto find_scope_by_iface_name = [&](std::string_view raw_name) -> std::optional<size_t> {
-    if (raw_name.empty()) {
+  auto by_name = [&](std::string_view raw) -> std::optional<size_t> {
+    if (raw.empty()) {
       return std::nullopt;
     }
-    const std::string base_name = StripIfaceParams(raw_name);
-    if (const auto it = iface_scope_by_module_.find(base_name);
-        it != iface_scope_by_module_.end()) {
-      return it->second;
-    }
-    return std::nullopt;
+    const auto it = iface_scope_by_module_.find(StripIfaceParams(raw));
+    return (it != iface_scope_by_module_.end()) ? std::optional<size_t>(it->second) : std::nullopt;
   };
-
-  if (const auto* id = std::get_if<lang::IdentExpr>(&base_expr.node); id != nullptr) {
-    if (sidx.has_value()) {
-      const ScopeContext& ctx = scopes_[*sidx];
-      if (const auto cit = ctx.child_scopes.find(id->name);
-          cit != ctx.child_scopes.end() && scopes_[cit->second].elab != nullptr &&
-          scopes_[cit->second].elab->is_interface) {
-        return cit->second;
-      }
+  if (const auto res = ResolveHierarchicalIfaceExpr(base_expr, sidx, fb, true, true);
+      res.has_value()) {
+    if (const auto sample = SampleTargetScope(*res); sample.has_value()) {
+      return *sample;
     }
+  }
+  if (const auto* id = std::get_if<lang::IdentExpr>(&base_expr.node); id != nullptr) {
     if (fb != nullptr) {
       if (const auto tit = fb->type_by_name.find(id->name);
           tit != fb->type_by_name.end() &&
           tit->second.kind == lang::BaseTypeKind::kVirtualInterface) {
-        return find_scope_by_iface_name(tit->second.type_name);
+        return by_name(tit->second.type_name);
       }
     }
-    if (current_class_.IsValid()) {
-      ClassId walk = current_class_;
-      for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
-        if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
-          for (const lang::VarDecl& f : class_ast_by_id_[walk.Index()]->fields) {
-            if (f.name == id->name && f.type.kind == lang::BaseTypeKind::kVirtualInterface) {
-              return find_scope_by_iface_name(f.type.type_name);
-            }
-          }
-        }
-        walk = design_.classes[walk.Index()].base_class;
-      }
+    if (const auto* f = FindClassVifField(class_ast_by_id_, design_.classes, current_class_,
+                                          id->name, true);
+        f != nullptr) {
+      return by_name(f->type.type_name);
     }
-    if (sidx.has_value()) {
-      if (const auto* st = LookupScopeSignalType(*sidx, id->name);
-          st != nullptr && st->kind == lang::BaseTypeKind::kVirtualInterface) {
-        return find_scope_by_iface_name(st->type_name);
-      }
+    if (const auto* st = sidx.has_value() ? LookupScopeSignalType(*sidx, id->name) : nullptr;
+        st != nullptr && st->kind == lang::BaseTypeKind::kVirtualInterface) {
+      return by_name(st->type_name);
     }
     return std::nullopt;
   }
-
-  if (const auto* mem = std::get_if<lang::MemberExpr>(&base_expr.node); mem != nullptr) {
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&base_expr.node);
+      mem != nullptr && mem->base != nullptr) {
     if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
-      ClassId walk = cdef->id;
-      for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
-        if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
-          for (const lang::VarDecl& f : class_ast_by_id_[walk.Index()]->fields) {
-            if (f.name == mem->member && f.type.kind == lang::BaseTypeKind::kVirtualInterface) {
-              return find_scope_by_iface_name(f.type.type_name);
-            }
-          }
-        }
-        walk = design_.classes[walk.Index()].base_class;
+      if (const auto* f = FindClassVifField(class_ast_by_id_, design_.classes, cdef->id,
+                                            mem->member, true);
+          f != nullptr) {
+        return by_name(f->type.type_name);
       }
     }
     if (const auto parent_sidx = FindInterfaceScopeForExpr(*mem->base, sidx, fb);
@@ -551,6 +477,18 @@ std::optional<size_t> Lowerer::FindInterfaceScopeForExpr(const lang::Expr& base_
         return cit->second;
       }
     }
+    return std::nullopt;
+  }
+  if (const auto* ix = std::get_if<lang::IndexExpr>(&base_expr.node); ix && ix->base) {
+    if (const auto* aid = sidx.has_value() ? std::get_if<lang::IdentExpr>(&ix->base->node)
+                                           : nullptr;
+        aid != nullptr) {
+      if (const auto* aet = LookupScopeArrayElemType(*sidx, aid->name);
+          aet != nullptr && aet->kind == lang::BaseTypeKind::kVirtualInterface) {
+        return by_name(aet->type_name);
+      }
+    }
+    return FindInterfaceScopeForExpr(*ix->base, sidx, fb);
   }
   return std::nullopt;
 }

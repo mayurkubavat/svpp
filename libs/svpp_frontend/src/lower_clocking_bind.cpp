@@ -110,22 +110,6 @@ ir::IrEdge ConvertEventEdge(lang::EdgeKind edge) noexcept {
   return ir::IrEdge::kPosedge;
 }
 
-std::optional<size_t> NormalizeArrayOffset(int32_t left, int32_t right, int64_t idx,
-                                           size_t count) noexcept {
-  if (left <= right) {
-    if (idx < left || idx > right) {
-      return std::nullopt;
-    }
-    const auto off = static_cast<size_t>(idx - left);
-    return (off < count) ? std::optional<size_t>(off) : std::nullopt;
-  }
-  if (idx > left || idx < right) {
-    return std::nullopt;
-  }
-  const auto off = static_cast<size_t>(left - idx);
-  return (off < count) ? std::optional<size_t>(off) : std::nullopt;
-}
-
 }  // namespace
 
 Status Lowerer::RegisterAllClockingBlocksEnhanced() {
@@ -403,12 +387,15 @@ std::string Lowerer::ResolveVifInterfaceType(const lang::Expr& base_expr,
         return t;
       }
     }
-    return {};
+  } else if (const auto* ix = std::get_if<lang::IndexExpr>(&base_expr.node);
+             ix != nullptr && ix->base != nullptr) {
+    if (std::string t = ResolveVifInterfaceType(*ix->base, sidx, fb); !t.empty()) {
+      return t;
+    }
   }
-
-  if (const auto* ix = std::get_if<lang::IndexExpr>(&base_expr.node);
-      ix != nullptr && ix->base != nullptr) {
-    return ResolveVifInterfaceType(*ix->base, sidx, fb);
+  if (const auto if_sidx = FindInterfaceScopeForExpr(base_expr, sidx, fb);
+      if_sidx.has_value() && *if_sidx < scopes_.size() && scopes_[*if_sidx].elab != nullptr) {
+    return StripIfaceParams(scopes_[*if_sidx].elab->module_name);
   }
   return {};
 }
@@ -545,49 +532,46 @@ std::optional<Lowerer::ResolvedVifClocking> Lowerer::LookupVifClocking(
 std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerClockingOrArrayExpr(
     const lang::Expr& expr, std::optional<size_t> sidx, LocalFrameBuilder* fb,
     const std::string& pkg_ctx) {
-  // 1. Instance array element handle (`ifs[i]` -> `ScopeHandleIrExpr` or `ScopeArrayIndexIrExpr`).
-  if (const auto* ix = std::get_if<lang::IndexExpr>(&expr.node);
-      ix != nullptr && sidx.has_value()) {
-    if (const auto* aid = std::get_if<lang::IdentExpr>(&ix->base->node); aid != nullptr) {
-      const ScopeContext& ctx = scopes_[*sidx];
-      if (const auto ait = ctx.instance_arrays.find(aid->name); ait != ctx.instance_arrays.end()) {
-        const InstanceArrayCtx& arr = ait->second;
-        if (auto cidx = EvalStaticI64(*ix->index, *sidx); cidx.has_value()) {
-          if (auto off =
-                  NormalizeArrayOffset(arr.left, arr.right, *cidx, arr.elem_scope_indices.size());
-              off.has_value()) {
-            const ScopeId esid = scopes_[arr.elem_scope_indices[*off]].scope_id;
-            return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                .node = ir::ScopeHandleIrExpr{.interface_scope = esid}, .loc = expr.loc});
-          }
-          return std::unexpected(
-              Error::Make(ErrorCode::kElaboration,
-                          fmt::format("interface array index {} out of range [{}:{}] on '{}'",
-                                      *cidx, arr.left, arr.right, aid->name),
-                          expr.loc));
-        }
-        auto idx_ir = LowerExpr(*ix->index, sidx, fb, nullptr, pkg_ctx);
-        if (!idx_ir.has_value()) {
-          return std::unexpected(std::move(idx_ir).error());
-        }
-        std::vector<ScopeId> esids;
-        esids.reserve(arr.elem_scope_indices.size());
-        for (size_t esidx : arr.elem_scope_indices) {
-          esids.push_back(scopes_[esidx].scope_id);
-        }
-        return std::make_unique<ir::IrExpr>(
-            ir::IrExpr{.node = ir::ScopeArrayIndexIrExpr{.left = arr.left,
-                                                         .right = arr.right,
-                                                         .elem_scopes = std::move(esids),
-                                                         .index_expr = std::move(*idx_ir)},
-                       .loc = expr.loc});
-      }
+  auto emit_iface_handle = [&](const ResolvedIfaceTarget& res) -> Result<ir::IrExprPtr> {
+    if (!res.oob_error.empty()) {
+      return std::unexpected(Error::Make(ErrorCode::kElaboration, res.oob_error, expr.loc));
+    }
+    if (res.scope_idx.has_value()) {
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ScopeHandleIrExpr{.interface_scope = scopes_[*res.scope_idx].scope_id},
+          .loc = expr.loc});
+    }
+    auto idx_ir = LowerExpr(*res.dyn_index_expr, sidx, fb, nullptr, pkg_ctx);
+    if (!idx_ir.has_value()) {
+      return std::unexpected(std::move(idx_ir).error());
+    }
+    std::vector<ScopeId> esids;
+    esids.reserve(res.dyn_array->elem_scope_indices.size());
+    for (const size_t esidx : res.dyn_array->elem_scope_indices) {
+      esids.push_back(scopes_[esidx].scope_id);
+    }
+    return std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = ir::ScopeArrayIndexIrExpr{.left = res.dyn_array->left,
+                                                     .right = res.dyn_array->right,
+                                                     .elem_scopes = std::move(esids),
+                                                     .index_expr = std::move(*idx_ir)},
+                   .loc = expr.loc});
+  };
+
+  // 1. Instance array element handle (`ifs[i]`, `u_sub.if_arr[i]`, `gen[k].if_arr[i]`).
+  if (std::holds_alternative<lang::IndexExpr>(expr.node)) {
+    if (const auto res = ResolveHierarchicalIfaceExpr(expr, sidx, fb, false, false);
+        res.has_value() &&
+        (!res->oob_error.empty() || res->scope_idx.has_value() ||
+         (res->dyn_array.has_value() && res->dyn_index_expr != nullptr))) {
+      return emit_iface_handle(*res);
     }
     return std::nullopt;
   }
 
-  // 2. Member expression: clocking reads (`cb.sig`, `bus.cb.sig`, `ifs[i].cb.sig`, `vif.cb.sig`),
-  //    interface array signal reads (`ifs[i].sig`), and modport validation on `bus.sig`/`vif.sig`.
+  // 2. Member expression: clocking reads (`cb.sig`, `bus.cb.sig`, `u_sub.if_arr[i].cb.sig`,
+  //    `vif.cb.sig`), hierarchical interface handles (`gen[i].if_inst`, `u_sub.if_arr[i].modport`),
+  //    interface/array signal reads, and modport validation.
   const auto* mem = std::get_if<lang::MemberExpr>(&expr.node);
   if (mem == nullptr) {
     return std::nullopt;
@@ -596,11 +580,26 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerClockingOrArrayExpr(
   // 2a. Nested clocking read: `<base>.<cb_name>.<sig>` (child interface or hierarchical scope).
   if (const auto* inner_mem = std::get_if<lang::MemberExpr>(&mem->base->node);
       inner_mem != nullptr) {
-    if (const auto target_sidx = ResolveHierarchicalScopeTarget(*inner_mem->base, sidx, fb);
-        target_sidx.has_value() && *target_sidx < scopes_.size()) {
+    const auto if_res = ResolveHierarchicalIfaceExpr(*inner_mem->base, sidx, fb, true, true);
+    if (if_res.has_value() && !if_res->oob_error.empty()) {
+      return std::unexpected(Error::Make(ErrorCode::kElaboration, if_res->oob_error, expr.loc));
+    }
+    const std::optional<size_t> target_sidx =
+        (if_res.has_value() && if_res->scope_idx.has_value())
+            ? if_res->scope_idx
+            : ResolveHierarchicalScopeTarget(*inner_mem->base, sidx, fb);
+    if (target_sidx.has_value() && *target_sidx < scopes_.size()) {
       const ScopeId iface_scope = scopes_[*target_sidx].scope_id;
       for (const ir::SimClockingBlock& cb : design_.clockings) {
         if (cb.owner_scope == iface_scope && cb.name == inner_mem->member) {
+          if (if_res.has_value() && !if_res->modport.empty() &&
+              scopes_[*target_sidx].elab != nullptr) {
+            if (auto mst = ValidateModportAccess(scopes_[*target_sidx].elab->module_name,
+                                                 if_res->modport, cb.name, false, expr.loc);
+                !mst.has_value()) {
+              return std::unexpected(std::move(mst).error());
+            }
+          }
           if (auto mst = ValidateModportExprAccess(*inner_mem->base, cb.name, /*is_write=*/false,
                                                    sidx, fb, expr.loc);
               !mst.has_value()) {
@@ -628,6 +627,13 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerClockingOrArrayExpr(
     if (const auto vif_cb = LookupVifClocking(*inner_mem->base, inner_mem->member, mem->member,
                                               ClockingLookupDir::kRead, sidx, fb);
         vif_cb.has_value()) {
+      if (if_res.has_value() && !if_res->modport.empty()) {
+        if (auto mst = ValidateModportAccess(ResolveVifInterfaceType(*inner_mem->base, sidx, fb),
+                                             if_res->modport, inner_mem->member, false, expr.loc);
+            !mst.has_value()) {
+          return std::unexpected(std::move(mst).error());
+        }
+      }
       if (auto mst = ValidateModportExprAccess(*inner_mem->base, inner_mem->member,
                                                /*is_write=*/false, sidx, fb, expr.loc);
           !mst.has_value()) {
@@ -685,33 +691,48 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerClockingOrArrayExpr(
     }
   }
 
-  // 2c. Interface array signal read (`ifs[i].data`).
-  if (const auto* bix = std::get_if<lang::IndexExpr>(&mem->base->node);
-      bix != nullptr && sidx.has_value()) {
-    if (const auto* aid = std::get_if<lang::IdentExpr>(&bix->base->node); aid != nullptr) {
-      const ScopeContext& ctx = scopes_[*sidx];
-      if (const auto ait = ctx.instance_arrays.find(aid->name); ait != ctx.instance_arrays.end()) {
-        if (const auto mpit = ctx.interface_port_modports.find(aid->name);
-            mpit != ctx.interface_port_modports.end() && !ait->second.elem_scope_indices.empty()) {
-          const std::string& mname = scopes_[ait->second.elem_scope_indices[0]].elab->module_name;
-          if (auto mst = ValidateModportAccess(mname, mpit->second, mem->member, /*is_write=*/false,
-                                               expr.loc);
+  // 2c. Bare hierarchical interface handle (`gen[i].if_inst`, `u_sub.if_port`, `u_sub.if_arr[i].mp`).
+  if (const auto self_if = ResolveHierarchicalIfaceExpr(expr, sidx, fb, true, true);
+      self_if.has_value() &&
+      (!self_if->oob_error.empty() || self_if->scope_idx.has_value() ||
+       (self_if->dyn_array.has_value() && self_if->dyn_index_expr != nullptr))) {
+    return emit_iface_handle(*self_if);
+  }
+
+  // 2d. Hierarchical interface / instance-array signal read (`u_sub.if_arr[i].data`, `gen[i].if_inst.data`).
+  if (const auto base_if = ResolveHierarchicalIfaceExpr(*mem->base, sidx, fb, true, false);
+      base_if.has_value()) {
+    const bool is_iface_or_arr =
+        !base_if->oob_error.empty() || base_if->dyn_array.has_value() ||
+        std::holds_alternative<lang::IndexExpr>(mem->base->node) ||
+        (base_if->scope_idx.has_value() && *base_if->scope_idx < scopes_.size() &&
+         scopes_[*base_if->scope_idx].elab != nullptr &&
+         scopes_[*base_if->scope_idx].elab->is_interface);
+    if (is_iface_or_arr) {
+      if (!base_if->oob_error.empty()) {
+        return std::unexpected(Error::Make(ErrorCode::kElaboration, base_if->oob_error, expr.loc));
+      }
+      if (!base_if->modport.empty()) {
+        const size_t sample = base_if->scope_idx.value_or(
+            (base_if->dyn_array.has_value() && !base_if->dyn_array->elem_scope_indices.empty())
+                ? base_if->dyn_array->elem_scope_indices[0]
+                : scopes_.size());
+        if (sample < scopes_.size() && scopes_[sample].elab != nullptr) {
+          if (auto mst = ValidateModportAccess(scopes_[sample].elab->module_name, base_if->modport,
+                                               mem->member, false, expr.loc);
               !mst.has_value()) {
             return std::unexpected(std::move(mst).error());
           }
         }
-        if (auto cidx = EvalStaticI64(*bix->index, *sidx); cidx.has_value()) {
-          if (auto off = NormalizeArrayOffset(ait->second.left, ait->second.right, *cidx,
-                                              ait->second.elem_scope_indices.size());
-              off.has_value()) {
-            const ScopeContext& ectx = scopes_[ait->second.elem_scope_indices[*off]];
-            if (const auto sid = ectx.FindDirectSignal(mem->member); sid.has_value()) {
-              MarkNonLocalRef();
-              return std::make_unique<ir::IrExpr>(
-                  ir::IrExpr{.node = ir::SignalReadExpr{.signal = *sid}, .loc = expr.loc});
-            }
-          }
+      }
+      if (base_if->scope_idx.has_value()) {
+        if (const auto sid = scopes_[*base_if->scope_idx].FindDirectSignal(mem->member);
+            sid.has_value()) {
+          MarkNonLocalRef();
+          return std::make_unique<ir::IrExpr>(
+              ir::IrExpr{.node = ir::SignalReadExpr{.signal = *sid}, .loc = expr.loc});
         }
+      } else if (base_if->dyn_array.has_value()) {
         auto base_e = LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx);
         if (!base_e.has_value()) {
           return std::unexpected(std::move(base_e).error());
@@ -725,7 +746,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerClockingOrArrayExpr(
     }
   }
 
-  // 2d. Validate modport membership for plain `bus.sig` / `vif.sig` reads (fall through if valid).
+  // 2e. Validate modport membership for plain `bus.sig` / `vif.sig` reads (fall through if valid).
   if (auto mst = ValidateModportExprAccess(*mem->base, mem->member, /*is_write=*/false, sidx, fb,
                                            expr.loc);
       !mst.has_value()) {

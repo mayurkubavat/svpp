@@ -744,6 +744,41 @@ class Lowerer {
                                 bool* non_lvalue_fallback = nullptr);
   Status RegisterAllClockingBlocksEnhanced();
   void PopulateInstanceArrays(size_t ctx_idx, const lang::ElaboratedInstance& inst);
+  struct ResolvedInstanceArrayBase {
+    size_t owner_sidx = 0u;
+    const InstanceArrayCtx* array = nullptr;
+    std::string key;
+    std::string modport;
+  };
+  struct ResolvedIfaceTarget {
+    std::optional<size_t> scope_idx;
+    std::optional<InstanceArrayCtx> dyn_array;
+    const lang::Expr* dyn_index_expr = nullptr;
+    size_t owner_sidx = 0u;
+    std::string key;
+    std::string modport;
+    std::string oob_error;
+  };
+  struct PendingInterfacePort {
+    size_t ctx_idx = 0u;
+    size_t parent_ctx_idx = 0u;
+    const lang::ElaboratedSignal* port = nullptr;
+    const lang::Expr* conn_expr = nullptr;
+    const lang::GenerateContext* gen_ctx = nullptr;
+    bool is_explicit_iface = false;
+  };
+  [[nodiscard]] bool IsHierHeadShadowedFull(const std::string& head, std::optional<size_t> sidx,
+                                            const LocalFrameBuilder* fb,
+                                            bool ignore_implicit_nets = false) const;
+  [[nodiscard]] std::optional<ResolvedInstanceArrayBase> ResolveInstanceArrayBase(
+      const lang::Expr& base_expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<ResolvedIfaceTarget> ResolveHierarchicalIfaceExpr(
+      const lang::Expr& expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+      bool allow_modport_suffix = true, bool require_interface = true) const;
+  bool DeferInterfacePortIfEligible(size_t ctx_idx, size_t parent_ctx_idx,
+                                    const lang::ElaboratedSignal& port, const lang::Expr* conn_expr,
+                                    const lang::GenerateContext* gen_ctx);
+  void ResolveDeferredInterfacePorts();
   bool TryBindInterfacePort(size_t ctx_idx, size_t parent_ctx_idx,
                             const lang::ElaboratedSignal& port, const lang::Expr* conn_expr);
   [[nodiscard]] Status ValidateModportAccess(std::string_view iface_name,
@@ -1374,6 +1409,7 @@ class Lowerer {
   std::vector<ScopeContext> scopes_;
   std::unordered_map<const lang::ElaboratedInstance*, size_t> scope_by_elab_;
   std::vector<size_t> root_scope_indices_;
+  std::vector<PendingInterfacePort> deferred_iface_ports_;
   /// Active function/task/block-local `import pkg::*;` list (set via RAII guard).
   mutable const std::vector<lang::ImportDecl>* active_local_imports_ = nullptr;
   std::unordered_map<std::string, size_t> iface_scope_by_module_;

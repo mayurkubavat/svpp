@@ -108,6 +108,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
       RecordLowerError(st.error());
     }
   }
+  ResolveDeferredInterfacePorts();
   BuildPostPass1Indices();
 
   // Compute finest global precision across all elaborated scopes and packages (IEEE §3.14.2.3).
@@ -452,7 +453,9 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       if (parent_ctx_idx.has_value()) {
         const auto cit = port_conn_map.find(port.name);
         if (cit != port_conn_map.end() &&
-            TryBindInterfacePort(ctx_idx, *parent_ctx_idx, port, cit->second.expr)) {
+            (TryBindInterfacePort(ctx_idx, *parent_ctx_idx, port, cit->second.expr) ||
+             DeferInterfacePortIfEligible(ctx_idx, *parent_ctx_idx, port, cit->second.expr,
+                                          inst.gen_ctx.get()))) {
           continue;
         }
         if (port.port_dir == lang::PortDir::kRef && cit != port_conn_map.end() &&

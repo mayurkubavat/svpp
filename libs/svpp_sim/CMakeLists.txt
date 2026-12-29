@@ -45,6 +45,7 @@ add_library(
   src/kernel_dpi_call.cpp
   src/kernel_crv_cov.cpp
   src/kernel_crv_cov_rand.cpp
+  src/kernel_crv_rand_fields.cpp
   src/kernel_systasks.cpp
   src/kernel_sync_call.cpp
   src/kernel_file_io.cpp

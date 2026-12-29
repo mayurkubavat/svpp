@@ -388,7 +388,21 @@ std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& 
     return std::nullopt;
   }
 
-  // 1. Direct downward lookup from current scope (honoring active generate block prefix).
+  // 1. Direct downward lookup from current scope (honoring active generate block prefix),
+  //    unless shadowed by a local frame binding or enclosing class field.
+  const std::string base_head = head.substr(0u, head.find('['));
+  const bool local_or_class_shadowed =
+      (fb != nullptr &&
+       (fb->slot_by_name.contains(base_head) || fb->static_signals.contains(base_head) ||
+        fb->static_arrays.contains(base_head) || fb->local_val_params.contains(base_head) ||
+        fb->local_real_params.contains(base_head) || fb->local_str_params.contains(base_head) ||
+        fb->local_array_params.contains(base_head))) ||
+      (current_class_.IsValid() && current_class_.Index() < design_.classes.size() &&
+       (design_.classes[current_class_.Index()].field_index.contains(base_head) ||
+        design_.classes[current_class_.Index()].static_fields.contains(base_head)));
+  if (local_or_class_shadowed) {
+    return std::nullopt;
+  }
   if (sidx.has_value() && *sidx < scopes_.size()) {
     const std::string_view active_pfx = (active_gen_ctx_ != nullptr)
                                             ? std::string_view(active_gen_ctx_->prefix)
@@ -400,23 +414,10 @@ std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& 
     }
   }
 
-  // Check if `head` is shadowed by a local/signal/class-field variable before doing
-  // upward/root hierarchical scope search (IEEE 1800-2023 §23.7 / §23.8).
-  if (fb != nullptr && (fb->slot_by_name.contains(head) || fb->static_signals.contains(head))) {
+  // Check if `base_head` is shadowed by a local/signal/class-field/package/$unit variable before
+  // doing upward/root hierarchical scope search (IEEE 1800-2023 §23.7 / §23.8).
+  if (IsHierHeadShadowedFull(base_head, sidx, fb)) {
     return std::nullopt;
-  }
-  if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
-    const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-    if (cdef.field_index.contains(head) || cdef.static_fields.contains(head)) {
-      return std::nullopt;
-    }
-  }
-  if (sidx.has_value() && *sidx < scopes_.size()) {
-    const ScopeContext& sc = scopes_[*sidx];
-    if (sc.inout_aliases.contains(head) || LookupScopeSignal(*sidx, head).has_value() ||
-        LookupScopeArray(*sidx, head).has_value()) {
-      return std::nullopt;
-    }
   }
 
   // 2. Upward search through enclosing instance chain (IEEE 1800-2023 §23.8).

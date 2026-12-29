@@ -17,6 +17,7 @@ add_library(
   src/lower_clocking_bind.cpp
   src/lower_clocking_expr.cpp
   src/lower_modport_ifarray.cpp
+  src/lower_modport_hier.cpp
   src/lower_behavior.cpp
   src/lower_behavior_sens.cpp
   src/lower_process_template.cpp
@@ -37,6 +38,7 @@ add_library(
   src/lower_crv.cpp
   src/lower_crv_resolve.cpp
   src/lower_crv_expr.cpp
+  src/lower_crv_expr_assoc.cpp
   src/lower_crv_ext.cpp
   src/lower_crv_func.cpp
   src/lower_crv_func_lhs.cpp

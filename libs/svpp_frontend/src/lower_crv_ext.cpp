@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "elab_bind_gen.hpp"
+#include "lower_crv_assoc.hpp"
 #include "lower_crv_util.hpp"
 #include "lower_internal.hpp"
 
@@ -20,10 +21,6 @@ std::optional<ResolvedCrvFieldChain> WalkClassFieldSegs(
     const std::vector<ir::SimClassDef>& classes);
 
 namespace {
-
-bool IsCrvArrayField(const ir::ClassFieldMeta& fm) noexcept {
-  return fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray;
-}
 
 std::optional<ir::CArrayReduceOp> ClassifyConstraintReduceOp(std::string_view name) noexcept {
   static constexpr std::pair<std::string_view, ir::CArrayReduceOp> kOps[] = {
@@ -341,7 +338,7 @@ ir::ConstraintExprPtr TryLowerTargetFieldQuery(
   };
   if (const auto chain = ResolveCrvFieldChain(arg, target_cls, classes); chain.has_value()) {
     const ir::ClassFieldMeta& fm = *chain->leaf;
-    const bool is_arr = IsCrvArrayField(fm);
+    const bool is_arr = IsCrvArrayLikeField(fm);
     if (fn == "$bits") {
       if (!is_arr)
         return mk_i32(std::max<uint32_t>(1u, fm.width));
@@ -353,7 +350,8 @@ ir::ConstraintExprPtr TryLowerTargetFieldQuery(
                                 mk_i32(ew)});
     }
     if (is_arr) {
-      const bool is_dyn = fm.is_dynamic_array || fm.hvl_kind == ir::HvlKind::kQueue;
+      const bool is_dyn = fm.is_dynamic_array || fm.hvl_kind == ir::HvlKind::kQueue ||
+                          fm.hvl_kind == ir::HvlKind::kAssocArray;
       const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
       if (fn == "$unpacked_dimensions")
         return mk_i32(1);
@@ -674,7 +672,7 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryLowerConstraintArrayRed
   bool matched = false;
 
   if (const auto chain = ResolveCrvFieldChain(base_expr, target_cls, design_.classes);
-      chain.has_value() && IsCrvArrayField(*chain->leaf)) {
+      chain.has_value() && IsCrvArrayLikeField(*chain->leaf)) {
     arr_name = chain->dotted_name;
     elem_w = std::max<uint32_t>(1u, chain->leaf->elem_width);
     elem_s = chain->leaf->elem_signed;
