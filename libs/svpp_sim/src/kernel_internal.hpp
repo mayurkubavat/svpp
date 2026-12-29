@@ -302,12 +302,6 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     }
   }
 
-  void SetAllSignalsHookFlag(uint8_t flag) noexcept {
-    for (uint8_t& f : signal_hook_flags_) {
-      f |= flag;
-    }
-  }
-
   struct DynamicWaiter {
     ProcessId proc = ProcessId::Invalid();
     uint64_t wait_gen = 0;
@@ -2124,6 +2118,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   std::unique_ptr<GlsTimingEngine> gls_timing;
   bool in_gls_commit_ = false;
   void InitGlsTiming(const ir::SimDesign& design);
+  void ApplyGlsHookFlags();
   GlsTimingEngine& EnsureGlsTimingEngine(const ir::SimDesign& design);
   [[nodiscard]] bool InterceptGlsWrite(const ir::SimDesign& design, StateBuffer& state,
                                        SignalId sig, const Logic4& new_val, ProcessId driver);
@@ -2131,6 +2126,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                                   SignalId sig, const Logic4& val, Logic4& prev,
                                                   Logic4& cur, ProcessId driver) {
     if (gls_timing != nullptr && !in_gls_commit_ &&
+        (sig.Index() >= signal_hook_flags_.size() ||
+         (signal_hook_flags_[sig.Index()] & kHookGlsOrGateSwitch) != 0u) &&
         InterceptGlsWrite(design, state, sig, val, driver)) {
       return false;
     }
@@ -2155,6 +2152,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     return (static_cast<uint64_t>(arr.raw) << 32u) | static_cast<uint64_t>(linear_idx);
   }
   void InitGateSwitch(const ir::SimDesign& design);
+  void ApplyGateSwitchHookFlags();
   GateSwitchEngine& EnsureGateSwitchEngine(const ir::SimDesign& design);
   void InitGateSwitchAtZero(StateBuffer& state);
   void OnGateSwitchNetDriverWrite(StateBuffer& state, NetId net_id, DriverId drv_id,

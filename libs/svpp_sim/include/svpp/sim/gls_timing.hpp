@@ -104,6 +104,8 @@ struct GlsTimingStats {
   uint64_t sdf_interconnects_annotated = 0;  ///< Total `INTERCONNECT` delay entries annotated.
   uint64_t sdf_ports_annotated = 0;          ///< Total `PORT` delay entries annotated.
   uint64_t sdf_tchecks_annotated = 0;        ///< Total `TIMINGCHECK` limit entries annotated.
+  uint64_t gls_or_gate_switch_hooked_signals =
+      0;  ///< Count of signals with `kHookGlsOrGateSwitch` currently set on `Kernel`.
 };
 
 /// @brief Runtime GLS timing, UDP, pulse-filter, SDF annotator, and waiver engine owned by
@@ -118,6 +120,8 @@ class GlsTimingEngine {
   using ScheduleWakeFn = std::function<void(uint64_t)>;
   /// @brief Callback invoked to emit diagnostic/violation text to simulation stdout.
   using EmitStdoutFn = std::function<void(std::string_view)>;
+  /// @brief Callback invoked when dynamic SDF or VPI annotation updates hooked GLS signals.
+  using HookRefreshFn = std::function<void()>;
 
   /// @brief Constructs the GLS timing engine for @p design and applies @p opts and @p plusargs.
   /// @param design Immutable elaborated simulation design containing specify/UDP/timing-check IR.
@@ -316,6 +320,17 @@ class GlsTimingEngine {
   /// @param append If true, adds incrementally to existing port delay; otherwise replaces.
   void PutSignalPortDelay(SignalId sig, const ir::DelayTuple& delays, double scale, bool append);
 
+  /// @brief Appends all `SignalId`s currently referenced by active UDPs, §31.9 delayed-wire links,
+  ///        specify paths, SDF port/interconnect delays, and timing checks (respecting
+  ///        `+nospecify` and `+notimingchecks`) into @p out.
+  /// @param out Destination vector receiving deduplicated hooked signal identifiers.
+  void CollectHookedSignals(std::vector<SignalId>& out) const;
+
+  /// @brief Registers an optional callback invoked whenever dynamic SDF or VPI delay annotation
+  ///        mutates the set of hooked GLS signals.
+  /// @param fn Callback notified after index rebuilds on dynamic annotation.
+  void SetHookRefreshCallback(HookRefreshFn fn) { hook_refresh_fn_ = std::move(fn); }
+
   /// @brief Returns the effective min/typ/max timing corner after plusarg overrides.
   /// @return Active `ir::MtmCorner`.
   [[nodiscard]] ir::MtmCorner EffectiveCorner() const noexcept { return corner_; }
@@ -466,6 +481,7 @@ class GlsTimingEngine {
   CommitUdpFn commit_udp_fn_;
   ScheduleWakeFn wake_fn_;
   EmitStdoutFn stdout_fn_;
+  HookRefreshFn hook_refresh_fn_;
 
   std::vector<Bit4> udp_states_;
   std::vector<std::vector<std::pair<size_t, size_t>>> udp_by_input_sig_;

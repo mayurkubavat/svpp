@@ -8,7 +8,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -356,6 +358,76 @@ std::optional<ir::StrengthBit> GateSwitchEngine::GetSignalBitStrength(SignalId s
   return net_resolved_[nid.Index()][bit];
 }
 
+void GateSwitchEngine::CollectHookedSignals(std::vector<SignalId>& out) const {
+  const size_t n_sigs = design_.signals.size();
+  const size_t n_nets = design_.nets.size();
+  const size_t start = out.size();
+  auto add_sig = [&](SignalId s) {
+    if (s.IsValid() && s.Index() < n_sigs) {
+      out.push_back(s);
+    }
+  };
+  auto add_net = [&](NetId n) {
+    if (n.IsValid() && n.Index() < n_nets) {
+      add_sig(design_.nets[n.Index()].signal);
+    }
+  };
+  auto add_ref = [&](const ir::SignalBitRef& ref) {
+    add_sig(ref.signal);
+    add_net(ref.net);
+  };
+
+  for (const ir::SwitchPrimitiveIR& sw : design_.gate_switch.switches) {
+    add_ref(sw.term_a);
+    add_ref(sw.term_b);
+    if (sw.ctrl_n.has_value()) {
+      add_ref(*sw.ctrl_n);
+    }
+    if (sw.ctrl_p.has_value()) {
+      add_ref(*sw.ctrl_p);
+    }
+  }
+  for (const ir::PullPrimitiveIR& pull : design_.gate_switch.pulls) {
+    add_ref(pull.target);
+  }
+  for (const ir::NetAliasIR& al : design_.gate_switch.aliases) {
+    for (const ir::SignalBitRef& mem : al.members) {
+      add_ref(mem);
+    }
+  }
+  for (const ir::ArrayElemNetBridgeIR& br : design_.gate_switch.array_bridges) {
+    add_sig(br.proxy_signal);
+    add_net(br.proxy_net);
+  }
+  for (const ir::NetStrengthDelayIR& nm : net_meta_) {
+    add_sig(nm.signal);
+    add_net(nm.net);
+  }
+  for (const ir::DriverStrengthDelayIR& dm : driver_meta_) {
+    add_sig(dm.direct_signal);
+    add_net(dm.net);
+    if (dm.proc.IsValid() && dm.proc.Index() < design_.processes.size()) {
+      const ir::SimProcess& proc = design_.processes[dm.proc.Index()];
+      for (SignalId wsig : proc.write_signals) {
+        add_sig(wsig);
+      }
+      for (const ir::Sensitivity& sens : proc.sensitivity) {
+        add_sig(sens.signal);
+      }
+    }
+  }
+  for (const ir::SimNet& net : design_.nets) {
+    if (net.kind == NetKind::kTrireg || net.kind == NetKind::kSupply0 ||
+        net.kind == NetKind::kSupply1 || net.kind == NetKind::kTri0 || net.kind == NetKind::kTri1) {
+      add_sig(net.signal);
+    }
+  }
+
+  const auto begin_it = out.begin() + static_cast<std::ptrdiff_t>(start);
+  std::sort(begin_it, out.end(), [](SignalId a, SignalId b) noexcept { return a.raw < b.raw; });
+  out.erase(std::unique(begin_it, out.end()), out.end());
+}
+
 size_t GateSwitchEngine::PrimitiveCount() const noexcept {
   return driver_meta_.size() + design_.gate_switch.switches.size();
 }
@@ -493,12 +565,42 @@ void Kernel::Impl::InitGateSwitch(const ir::SimDesign& design) {
   (void)EnsureGateSwitchEngine(design);
 }
 
+void Kernel::Impl::ApplyGateSwitchHookFlags() {
+  if (gate_switch == nullptr || signal_hook_flags_.empty()) {
+    return;
+  }
+  std::vector<SignalId> hooked;
+  gate_switch->CollectHookedSignals(hooked);
+  for (SignalId sid : hooked) {
+    SetSignalHookFlag(sid, kHookGlsOrGateSwitch);
+  }
+}
+
 GateSwitchEngine& Kernel::Impl::EnsureGateSwitchEngine(const ir::SimDesign& design) {
   if (gate_switch == nullptr) {
-    const ir::MtmCorner corner = (gls_timing != nullptr) ? gls_timing->EffectiveCorner()
-                                                         : owner_kernel_->options_.gls.corner;
-    const GlsDelayMode dmode = (gls_timing != nullptr) ? gls_timing->EffectiveDelayMode()
-                                                       : owner_kernel_->options_.gls.delay_mode;
+    ir::MtmCorner corner = owner_kernel_->options_.gls.corner;
+    GlsDelayMode dmode = owner_kernel_->options_.gls.delay_mode;
+    if (gls_timing != nullptr) {
+      corner = gls_timing->EffectiveCorner();
+      dmode = gls_timing->EffectiveDelayMode();
+    } else {
+      for (const std::string& raw : owner_kernel_->options_.plusargs) {
+        const std::string_view arg = (!raw.empty() && raw[0] == '+')
+                                         ? std::string_view(raw).substr(1u)
+                                         : std::string_view(raw);
+        if (arg == "mindelays") {
+          corner = ir::MtmCorner::kMin;
+        } else if (arg == "typdelays") {
+          corner = ir::MtmCorner::kTyp;
+        } else if (arg == "maxdelays") {
+          corner = ir::MtmCorner::kMax;
+        } else if (arg == "delay_mode_zero") {
+          dmode = GlsDelayMode::kZero;
+        } else if (arg == "delay_mode_unit") {
+          dmode = GlsDelayMode::kUnit;
+        }
+      }
+    }
     gate_switch = std::make_unique<GateSwitchEngine>(
         design, corner, dmode,
         [this, &design](SignalId sig, const Logic4& val, ProcessId drv) {
@@ -517,7 +619,7 @@ GateSwitchEngine& Kernel::Impl::EnsureGateSwitchEngine(const ir::SimDesign& desi
           }
         },
         [this](uint64_t target_time) { (void)time_wheel[target_time]; });
-    SetAllSignalsHookFlag(kHookGlsOrGateSwitch);
+    ApplyGateSwitchHookFlags();
   }
   return *gate_switch;
 }
@@ -667,7 +769,11 @@ std::optional<std::pair<ir::DelayTuple, double>> Kernel::GetGateSwitchPrimitiveD
 bool Kernel::PutGateSwitchPrimitiveDelay(size_t idx, const ir::DelayTuple& delays, double scale,
                                          bool append) {
   GateSwitchEngine& eng = impl_->EnsureGateSwitchEngine(design_);
-  return eng.PutPrimitiveDelay(idx, delays, scale, append);
+  const bool ok = eng.PutPrimitiveDelay(idx, delays, scale, append);
+  if (ok) {
+    impl_->ApplyGateSwitchHookFlags();
+  }
+  return ok;
 }
 
 std::optional<std::pair<ir::DelayTuple, double>> Kernel::GetGateSwitchNetDelay(SignalId sig) const {
@@ -693,7 +799,11 @@ std::optional<std::pair<ir::DelayTuple, double>> Kernel::GetGateSwitchNetDelay(S
 bool Kernel::PutGateSwitchNetDelay(SignalId sig, const ir::DelayTuple& delays, double scale,
                                    bool append) {
   GateSwitchEngine& eng = impl_->EnsureGateSwitchEngine(design_);
-  return eng.PutNetDelay(sig, delays, scale, append);
+  const bool ok = eng.PutNetDelay(sig, delays, scale, append);
+  if (ok) {
+    impl_->ApplyGateSwitchHookFlags();
+  }
+  return ok;
 }
 
 std::optional<ir::StrengthBit> Kernel::GetSignalBitStrength(SignalId sig,

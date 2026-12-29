@@ -35,7 +35,9 @@
 /// @brief `GlsTimingEngine` initialization, plusargs, signal indexing, edge &
 ///        condition predicates, and IEEE 1800-2023 §29 UDP evaluation.
 
+#include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <limits>
@@ -253,6 +255,76 @@ void GlsTimingEngine::RebuildSignalIndexes() {
     register_delayed(tc.ref_sig, tc.delayed_ref_sig, tc.scope);
     register_delayed(tc.data_sig, tc.delayed_data_sig, tc.scope);
   }
+}
+
+void GlsTimingEngine::CollectHookedSignals(std::vector<SignalId>& out) const {
+  const size_t n_sigs = design_.signals.size();
+  const size_t start = out.size();
+  auto add = [&](SignalId s) {
+    if (s.IsValid() && s.Index() < n_sigs) {
+      out.push_back(s);
+    }
+  };
+  auto add_cond = [&](const std::optional<ir::TimingConditionIR>& cond) {
+    if (!cond.has_value()) {
+      return;
+    }
+    for (const ir::TimingCondTerm& term : cond->terms) {
+      add(term.sig);
+    }
+  };
+
+  // 1. UDPs are always active (even under `+nospecify` / `+notimingchecks`).
+  for (const ir::UdpInstanceIR& inst : design_.gls.udp_instances) {
+    for (SignalId s : inst.input_sigs) {
+      add(s);
+    }
+    add(inst.output_sig);
+    if (inst.output_net.IsValid() && inst.output_net.Index() < design_.nets.size()) {
+      add(design_.nets[inst.output_net.Index()].signal);
+    }
+  }
+
+  // 2. §31.9 delayed-wire links must propagate `orig_sig -> delayed_sig` even when timing checks
+  //    are disabled so internal UDP/sequential logic wired to delayed pins remains live.
+  for (const DelayedWireLink& link : delayed_links_) {
+    add(link.orig_sig);
+    add(link.delayed_sig);
+  }
+
+  // 3. Specify module paths and SDF port/interconnect delays (skipped under `+nospecify`).
+  if (!disable_specify_) {
+    for (const RuntimeSpecifyPath& rp : specify_paths_) {
+      add(rp.ir.src_sig);
+      add(rp.ir.dst_sig);
+      add_cond(rp.ir.cond);
+    }
+    for (const auto& [raw_sig, pd] : port_delays_by_sig_) {
+      if (pd.has_interconnect || pd.has_port) {
+        add(SignalId(raw_sig));
+        add(pd.sig);
+      }
+    }
+  }
+
+  // 4. IEEE 1800 §31 system timing checks (skipped under `+notimingchecks`).
+  if (!disable_timing_checks_) {
+    for (const RuntimeTimingCheck& rtc : timing_checks_) {
+      add(rtc.ir.ref_sig);
+      add(rtc.ir.data_sig);
+      add(rtc.ir.notifier_sig);
+      add(rtc.ir.delayed_ref_sig);
+      add(rtc.ir.delayed_data_sig);
+      add_cond(rtc.ir.ref_cond);
+      add_cond(rtc.ir.data_cond);
+      add_cond(rtc.ir.timestamp_cond);
+      add_cond(rtc.ir.timecheck_cond);
+    }
+  }
+
+  const auto begin_it = out.begin() + static_cast<std::ptrdiff_t>(start);
+  std::sort(begin_it, out.end(), [](SignalId a, SignalId b) noexcept { return a.raw < b.raw; });
+  out.erase(std::unique(begin_it, out.end()), out.end());
 }
 
 void GlsTimingEngine::InitializeAtZero(StateBuffer& state) {
