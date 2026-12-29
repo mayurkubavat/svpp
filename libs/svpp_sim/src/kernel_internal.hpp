@@ -1216,6 +1216,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   };
   std::unordered_map<uint32_t, std::vector<ActiveForceEntry>> active_dynamic_forces;
   std::vector<std::vector<SignalId>> force_fanout;
+  std::deque<SignalId> force_reeval_queue_;
   bool in_force_reeval_ = false;
 
   // Clocking runtime (`clocking_runtime.cpp`)

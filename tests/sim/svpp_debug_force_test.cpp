@@ -629,4 +629,77 @@ TEST(SvppDebugForceTest, EventIffSupportsRefArgAndForkReallocInIffFunction) {
   EXPECT_EQ(r->stdout_text, "WOKE_REF t=15 flag=1\n");
 }
 
+TEST(SvppDebugForceTest, TransitiveChainedDynamicForcePropagatesImmediately) {
+  constexpr const char* kSv = R"sv(
+    interface force_chain_if;
+      logic [7:0] sig;
+    endinterface
+
+    module top;
+      logic [7:0] a;
+      force_chain_if if1();
+      force_chain_if if2();
+      logic [7:0] stage3;
+
+      initial begin
+        force if1.sig = a;
+        force if2.sig = if1.sig;
+        force stage3 = if2.sig + 8'd1;
+        #1;
+        a = 8'h5A;
+        $display("T1 a=%02h if1=%02h if2=%02h s3=%02h", a, if1.sig, if2.sig, stage3);
+        #5;
+        a = 8'hA4;
+        $display("T2 a=%02h if1=%02h if2=%02h s3=%02h", a, if1.sig, if2.sig, stage3);
+        release stage3;
+        release if2.sig;
+        release if1.sig;
+        $finish;
+      end
+    endmodule
+  )sv";
+  auto design = frontend::CompileString("transitive_force.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel kernel(*design);
+  auto r = kernel.Run();
+  ASSERT_TRUE(r.has_value()) << r.error().Format();
+  EXPECT_EQ(r->stdout_text, "T1 a=5a if1=5a if2=5a s3=5b\nT2 a=a4 if1=a4 if2=a4 s3=a5\n");
+}
+
+TEST(SvppDebugForceTest, CyclicDynamicForceTerminatesAtBoundedSteps) {
+  constexpr const char* kSv = R"sv(
+    module top;
+      logic x = 1'b0;
+      logic y = 1'b0;
+      logic [7:0] src = 8'h00;
+      logic [7:0] mid;
+      logic [7:0] dst;
+
+      initial begin
+        force x = ~y;
+        force y = x;
+        #1;
+        $display("CYCLE_DONE");
+        release x;
+        release y;
+
+        force mid = src;
+        force dst = mid;
+        src = 8'h3C;
+        $display("POST_CYCLE mid=%02h dst=%02h", mid, dst);
+        $finish;
+      end
+    endmodule
+  )sv";
+  auto design = frontend::CompileString("cyclic_force.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel kernel(*design);
+  auto r = kernel.Run();
+  ASSERT_TRUE(r.has_value()) << r.error().Format();
+  EXPECT_EQ(r->stop_event.reason, StopReason::kFinished);
+  EXPECT_EQ(r->stdout_text, "CYCLE_DONE\nPOST_CYCLE mid=3c dst=3c\n");
+}
+
 }  // namespace
