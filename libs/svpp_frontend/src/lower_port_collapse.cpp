@@ -671,10 +671,14 @@ bool Lowerer::TryCollapsePort(size_t ctx_idx, size_t parent_ctx_idx,
 
   // Common predicate 4: exact type/layout match with parent SimSignal.
   if (psig.hvl_kind != ir::HvlKind::kNone || !eff_port.unpacked_dims.empty() ||
+      !eff_port.type.unpacked_dims.empty() ||
       ClassifyHvlKind(eff_port.type, eff_port.unpacked_dims, ctx_idx) != ir::HvlKind::kNone) {
     return false;
   }
   if (!eff_port.type.is_packed && !eff_port.type.struct_fields.empty()) {
+    return false;
+  }
+  if (eff_port.type.packed_dims.size() >= 2u || design_.signal_packed_dims.contains(psig_id.raw)) {
     return false;
   }
   if (psig.width != eff_port.type.width || psig.msb != eff_port.type.msb ||

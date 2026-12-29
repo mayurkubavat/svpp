@@ -698,6 +698,29 @@ class Lowerer {
   uint32_t AddLocalSlot(LocalFrameBuilder& fb, std::string name, const lang::ResolvedType& rt,
                         Logic4 init, const std::vector<lang::RangeDim>& unpacked_dims = {},
                         std::optional<size_t> sidx = std::nullopt);
+  struct ClassFieldUnpackedInfo {
+    ir::HvlKind hk = ir::HvlKind::kNone;
+    bool is_array = false;
+    bool is_dyn_array = false;
+    bool key_is_str = false;
+    ClassId key_cid = ClassId::Invalid();
+    std::optional<uint32_t> key_eid;
+    uint32_t fixed_arr_sz = 0u;
+    int64_t fixed_arr_lo = 0;
+    bool fixed_arr_desc = false;
+    std::vector<ir::ClassFieldDim> fm_udims;
+    std::vector<lang::ResolvedUnpackedDim> resolved_udims;
+  };
+  [[nodiscard]] ClassFieldUnpackedInfo ResolveClassFieldUnpackedDims(
+      const lang::VarDecl& f, const lang::ResolvedType& frt, std::optional<size_t> owner_sidx,
+      size_t eval_sidx);
+  uint32_t AddTypedLocalSlot(LocalFrameBuilder& fb, std::string name, const lang::DataType& dt,
+                             const lang::CompactVector<lang::RangeDim>& var_udims,
+                             const lang::ResolvedType& rt, Logic4 init_val, uint32_t total_udims,
+                             std::optional<size_t> sidx);
+  uint32_t AddBlockLocalSlot(LocalFrameBuilder& fb, const lang::VarDecl& lv,
+                             const lang::ResolvedType& lrt, uint32_t total_udims,
+                             std::optional<size_t> sidx);
   ir::HvlKind ClassifyHvlKind(const lang::ResolvedType& rt,
                               const std::vector<lang::ResolvedUnpackedDim>& udims,
                               std::optional<size_t> sidx = std::nullopt) const;
@@ -1059,7 +1082,19 @@ class Lowerer {
                                                         std::optional<size_t> sidx,
                                                         LocalFrameBuilder* fb,
                                                         const std::string& pkg_ctx, SourceLoc loc);
+  [[nodiscard]] lang::ResolvedUnpackedDim ResolveUnpackedRangeDim(
+      const lang::RangeDim& d, size_t eval_sidx, const LocalFrameBuilder* fb = nullptr) const;
   static bool IsCollectionLiteral(const lang::Expr& expr, ir::HvlKind kind);
+  Status PopulateCollectionLitPattern(ir::CollectionLitIrExpr& clit,
+                                      const lang::AssignPatternExpr& pat,
+                                      const lang::ResolvedUnpackedDim* this_dim,
+                                      const lang::ResolvedType* elem_hint,
+                                      std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                      const std::string& pkg_ctx, SourceLoc loc);
+  Result<ir::IrExprPtr> LowerAssignPatternExpr(const lang::AssignPatternExpr& node,
+                                               const lang::ResolvedType* struct_hint,
+                                               std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                               const std::string& pkg_ctx, SourceLoc loc);
   Result<ir::IrExprPtr> LowerCollectionLiteral(const lang::Expr& expr, const ir::IrLvalue& lhs,
                                                std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                                const std::string& pkg_ctx, SourceLoc loc,
@@ -1077,6 +1112,12 @@ class Lowerer {
   bool PopulateStructFieldCollectionLit(const lang::Expr& lhs_ast, std::optional<size_t> sidx,
                                         const LocalFrameBuilder* fb, ir::CollectionLitIrExpr& clit,
                                         lang::ResolvedType& elem_rt_out);
+  [[nodiscard]] std::optional<lang::ResolvedType> BuildSubprogramArgPatternHint(
+      const PendingSubprogram* callee_ps, size_t arg_idx);
+  Result<ir::IrExprPtr> MaybeMarshalFixedArrayCallArg(uint32_t sub_id,
+                                                      const PendingSubprogram* callee_ps,
+                                                      size_t arg_idx, ir::IrExprPtr lowered_arg,
+                                                      SourceLoc loc);
   Result<ir::IrExprPtr> LowerCastExprExt(const lang::CastExpr& node, std::optional<size_t> sidx,
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                          SourceLoc loc);
@@ -1209,6 +1250,12 @@ class Lowerer {
                                                             const lang::ResolvedType& rt,
                                                             std::optional<size_t> sidx,
                                                             std::string_view var_name) const;
+  struct TypedefUnpackedDimsResult {
+    const lang::CompactVector<lang::RangeDim>* dims = nullptr;
+    std::string defining_pkg;
+  };
+  [[nodiscard]] TypedefUnpackedDimsResult LookupTypedefUnpackedDimsWithPkg(
+      const lang::DataType& dt, std::optional<size_t> sidx) const;
   [[nodiscard]] const lang::CompactVector<lang::RangeDim>* LookupTypedefUnpackedDims(
       const lang::DataType& dt, std::optional<size_t> sidx) const;
   [[nodiscard]] const lang::CompactVector<lang::RangeDim>* EffectiveUnpackedDims(
@@ -1311,6 +1358,9 @@ class Lowerer {
   Result<int64_t> EvalStaticI64(const lang::Expr& e, size_t sidx,
                                 const LocalFrameBuilder* fb = nullptr) const;
   uint32_t QueueCapacity(std::span<const lang::RangeDim> dims, size_t sidx) const;
+  uint32_t OuterQueueCapacity(const lang::DataType& dt,
+                              const lang::CompactVector<lang::RangeDim>& var_udims,
+                              std::optional<size_t> sidx) const;
   uint32_t InnerQueueCapacity(const lang::DataType& dt,
                               const lang::CompactVector<lang::RangeDim>& var_udims,
                               std::optional<size_t> sidx) const;

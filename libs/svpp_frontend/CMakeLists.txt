@@ -70,6 +70,7 @@ add_library(
   src/lower_types_ext.cpp
   src/lower_pattern.cpp
   src/lower_stream_ext.cpp
+  src/lower_collection_lit.cpp
   src/lower_array_methods.cpp
   src/lower_sva.cpp
   src/lower_sva_ext.cpp

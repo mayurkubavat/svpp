@@ -39,6 +39,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "svpp/base/error.hpp"
@@ -446,6 +447,8 @@ struct SimDesign {
   std::vector<SourceFileInfo> files;           ///< Registered source files (`FileId`).
   std::vector<SimScope> scopes;                ///< Hierarchical scopes (`ScopeId`).
   std::vector<SimSignal> signals;              ///< Packed/HVL signals (`SignalId`).
+  /// Sparse `(msb, lsb)` packed dims (outer-to-inner) keyed by `SignalId::raw` (`size >= 2`).
+  std::unordered_map<uint32_t, std::vector<std::pair<int32_t, int32_t>>> signal_packed_dims;
   std::vector<SimSignalAlias> signal_aliases;  ///< Collapsed port aliases (`SimSignalAlias`).
   std::vector<SimArray> arrays;                ///< Fixed unpacked arrays (`ArrayId`).
   std::vector<SimNet> nets;                    ///< Multi-driver nets (`NetId`).

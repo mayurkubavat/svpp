@@ -547,68 +547,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
         } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
           return LowerPackedSliceExpr(node, sidx, fb, pkg_ctx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::AssignPatternExpr>) {
-          // Lower `'{...}` / `T'{...}` packed struct assignment pattern to a bit-exact
-          // `ConcatIrExpr`!
-          const lang::ResolvedType* target_rt = struct_hint;
-          lang::ResolvedType resolved_pat_rt;
-          if ((target_rt == nullptr ||
-               (target_rt->struct_fields.empty() &&
-                (!target_rt->is_packed || target_rt->packed_dims.empty()))) &&
-              !node.target_type.empty()) {
-            lang::DataType pdt;
-            pdt.kind = lang::BaseTypeKind::kNamed;
-            pdt.type_name = node.target_type;
-            pdt.package_name = node.package_scope;
-            resolved_pat_rt = ResolveDataTypeFull(pdt, sidx);
-            if (!resolved_pat_rt.struct_fields.empty() || !resolved_pat_rt.unpacked_dims.empty() ||
-                (resolved_pat_rt.is_packed && !resolved_pat_rt.packed_dims.empty())) {
-              target_rt = &resolved_pat_rt;
-            }
-          }
-          const bool is_agg_pattern_target =
-              target_rt != nullptr && target_rt->unpacked_dims.empty() &&
-              (!target_rt->struct_fields.empty() ||
-               (target_rt->is_packed && !target_rt->packed_dims.empty()));
-          if (!is_agg_pattern_target) {
-            // Queue, dynamic array, or unpacked struct assignment pattern (`'{}`, `'{a, b}`).
-            ir::CollectionLitIrExpr clit;
-            clit.kind = ir::HvlKind::kQueue;
-            clit.elem_width =
-                (target_rt != nullptr && target_rt->width > 0u) ? target_rt->width : 64u;
-            clit.elem_signed = (target_rt != nullptr) ? target_rt->is_signed : false;
-            clit.elem_is_string =
-                (target_rt != nullptr && target_rt->kind == lang::BaseTypeKind::kString);
-            if (target_rt != nullptr) {
-              const ir::HvlKind leaf_hk = ClassifyHvlKind(*target_rt, {}, sidx);
-              clit.elem_is_handle = IsGcTracedHvlKind(leaf_hk) && leaf_hk != ir::HvlKind::kString;
-              if (!target_rt->struct_fields.empty()) {
-                CollectEmbeddedStructHandles(target_rt->struct_fields, 0u,
-                                             clit.elem_handle_offsets, clit.elem_handle_kinds);
-              }
-            }
-            lang::ResolvedType elem_hint_storage;
-            const lang::ResolvedType* item_hint = nullptr;
-            if (target_rt != nullptr &&
-                (!target_rt->struct_fields.empty() ||
-                 (target_rt->is_packed && !target_rt->packed_dims.empty()))) {
-              elem_hint_storage = *target_rt;
-              if (!elem_hint_storage.unpacked_dims.empty()) {
-                elem_hint_storage.unpacked_dims.erase(elem_hint_storage.unpacked_dims.begin());
-              }
-              item_hint = &elem_hint_storage;
-            }
-            for (const lang::PatternItem& it : node.items) {
-              if (it.value != nullptr) {
-                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev,
-                                      LowerExpr(*it.value, sidx, fb, item_hint, pkg_ctx));
-                clit.elems.push_back(std::move(ev));
-              }
-            }
-            return std::make_unique<ir::IrExpr>(
-                ir::IrExpr{.node = std::make_unique<ir::CollectionLitIrExpr>(std::move(clit)),
-                           .loc = expr.loc});
-          }
-          return LowerStructAssignPattern(node, *target_rt, sidx, fb, pkg_ctx, expr.loc);
+          return LowerAssignPatternExpr(node, struct_hint, sidx, fb, pkg_ctx, expr.loc);
         } else if constexpr (std::is_same_v<T, lang::ConcatExpr>) {
           ir::ConcatIrExpr cat;
           for (const lang::ExprPtr& el : node.elements) {

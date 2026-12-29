@@ -546,9 +546,10 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     if (arr_id.has_value()) {
       const ir::SimArray& arr = design_.arrays[arr_id->Index()];
       const size_t ndims = arr.dims.size();
-      if (idx_exprs.size() == ndims) {
+      if (idx_exprs.size() <= ndims) {
         std::vector<ir::IrExprPtr> ir_indices;
-        for (size_t d = 0; d < ndims; ++d) {
+        ir_indices.reserve(idx_exprs.size());
+        for (size_t d = 0; d < idx_exprs.size(); ++d) {
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ie,
                                 LowerExpr(*idx_exprs[d], sidx, fb, nullptr, current_pkg_ctx_));
           ir_indices.push_back(std::move(ie));
@@ -560,7 +561,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             .width = arr.elem_width,
             .is_signed = arr.elem_signed,
             .four_state = arr.elem_four_state,
-            .is_real = elem != nullptr && elem->kind == lang::BaseTypeKind::kReal,
+            .is_real = (idx_exprs.size() == ndims) && elem != nullptr &&
+                       elem->kind == lang::BaseTypeKind::kReal,
         };
       }
     }

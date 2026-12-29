@@ -776,6 +776,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     ir::FuncCallIrExpr call =
         BuildEvaluatedMethodCall(design, state, *target_sub_id, target_this, mc.args,
                                  mc.default_arg_mask, locals, now, rec_depth);
+    if (ShouldHaltExecution()) {
+      return scalar(Logic4::AllX(32));
+    }
     return EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &mc.arg_lvals,
                                   target_this);
   }

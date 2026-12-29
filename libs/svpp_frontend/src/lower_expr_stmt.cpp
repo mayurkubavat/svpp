@@ -718,6 +718,15 @@ Status Lowerer::LowerHvlCallArgs(const std::vector<lang::ExprPtr>& ast_args,
                                  std::vector<ir::IrExprPtr>& out_args,
                                  std::vector<std::optional<ir::IrLvalue>>& out_lvals,
                                  std::optional<uint32_t> callee_sub_id) {
+  const PendingSubprogram* callee_ps = nullptr;
+  const auto* cargs = (callee_sub_id.has_value() && *callee_sub_id < design_.subprograms.size())
+                          ? &design_.subprograms[*callee_sub_id].args
+                          : nullptr;
+  if (callee_sub_id.has_value()) {
+    const auto pit =
+        std::ranges::find(pending_subprograms_, *callee_sub_id, &PendingSubprogram::id);
+    callee_ps = (pit != pending_subprograms_.end()) ? &*pit : nullptr;
+  }
   for (size_t ai = 0; ai < ast_args.size(); ++ai) {
     const lang::ExprPtr& a = ast_args[ai];
     if (a == nullptr) {
@@ -727,21 +736,19 @@ Status Lowerer::LowerHvlCallArgs(const std::vector<lang::ExprPtr>& ast_args,
     }
     const lang::ResolvedType* ah =
         callee_sub_id.has_value() ? LookupSubprogramArgType(*callee_sub_id, ai) : nullptr;
-    if (ah == nullptr) {
-      ah = insert_shift ? (ai == 1u ? elem_hint : nullptr) : elem_hint;
+    std::optional<lang::ResolvedType> synth_ah =
+        (callee_ps != nullptr && (ah == nullptr || ah->unpacked_dims.empty()))
+            ? BuildSubprogramArgPatternHint(callee_ps, ai)
+            : std::nullopt;
+    if (synth_ah.has_value() && (ah == nullptr || !synth_ah->unpacked_dims.empty())) {
+      ah = &*synth_ah;
     }
+    ah = (ah != nullptr) ? ah : (insert_shift && ai != 1u ? nullptr : elem_hint);
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, ah, pkg_ctx));
     out_args.push_back(std::move(ae));
-    bool allow_const_ref = false;
-    bool writes_arg = false;
-    if (callee_sub_id.has_value() && *callee_sub_id < design_.subprograms.size()) {
-      const auto& cargs = design_.subprograms[*callee_sub_id].args;
-      if (ai < cargs.size()) {
-        allow_const_ref = (cargs[ai].dir == ir::ArgDir::kRef && cargs[ai].is_const);
-        writes_arg = (cargs[ai].dir != ir::ArgDir::kInput && !allow_const_ref);
-      }
-    }
-    if (writes_arg) {
+    const auto* am = (cargs != nullptr && ai < cargs->size()) ? &(*cargs)[ai] : nullptr;
+    const bool allow_const_ref = (am != nullptr && am->dir == ir::ArgDir::kRef && am->is_const);
+    if (am != nullptr && am->dir != ir::ArgDir::kInput && !allow_const_ref) {
       SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*a, fb, a->loc));
     }
     auto lv = LowerLvalue(*a, sidx, fb, allow_const_ref);

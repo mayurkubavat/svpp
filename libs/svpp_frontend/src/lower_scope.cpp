@@ -313,21 +313,56 @@ uint32_t Lowerer::QueueCapacity(std::span<const lang::RangeDim> dims, size_t sid
   return static_cast<uint32_t>(*last + 1);
 }
 
+uint32_t Lowerer::OuterQueueCapacity(const lang::DataType& dt,
+                                     const lang::CompactVector<lang::RangeDim>& var_udims,
+                                     std::optional<size_t> sidx) const {
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
+  if (!var_udims.empty()) {
+    return QueueCapacity(var_udims, eval_sidx);
+  }
+  const auto td = LookupTypedefUnpackedDimsWithPkg(dt, sidx);
+  if (td.dims == nullptr || td.dims->empty()) {
+    return 0u;
+  }
+  if (!td.defining_pkg.empty()) {
+    const ScopedActiveLocalFrame fb_guard(nullptr);
+    const ScopedValue<const std::vector<lang::ImportDecl>*> imp_guard(active_local_imports_,
+                                                                      nullptr);
+    const ScopedClassCtx cls_guard(current_class_, ClassId::Invalid());
+    const ScopedPkgCtx pkg_guard(current_pkg_ctx_, td.defining_pkg);
+    return QueueCapacity(*td.dims, scopes_.size());
+  }
+  return QueueCapacity(*td.dims, eval_sidx);
+}
+
 uint32_t Lowerer::InnerQueueCapacity(const lang::DataType& dt,
                                      const lang::CompactVector<lang::RangeDim>& var_udims,
                                      std::optional<size_t> sidx) const {
-  const size_t eval_sidx = sidx.value_or(0);
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
+  auto eval_td_cap = [&](std::span<const lang::RangeDim> dims, const std::string& def_pkg) {
+    if (!def_pkg.empty()) {
+      const ScopedActiveLocalFrame fb_guard(nullptr);
+      const ScopedValue<const std::vector<lang::ImportDecl>*> imp_guard(active_local_imports_,
+                                                                        nullptr);
+      const ScopedClassCtx cls_guard(current_class_, ClassId::Invalid());
+      const ScopedPkgCtx pkg_guard(current_pkg_ctx_, def_pkg);
+      return QueueCapacity(dims, scopes_.size());
+    }
+    return QueueCapacity(dims, eval_sidx);
+  };
   if (!var_udims.empty()) {
     if (var_udims.size() >= 2u) {
       return QueueCapacity(std::span<const lang::RangeDim>(var_udims).subspan(1u), eval_sidx);
     }
-    if (const auto* td_udims = LookupTypedefUnpackedDims(dt, sidx);
-        td_udims != nullptr && !td_udims->empty()) {
-      return QueueCapacity(*td_udims, eval_sidx);
+    const auto td = LookupTypedefUnpackedDimsWithPkg(dt, sidx);
+    if (td.dims != nullptr && !td.dims->empty()) {
+      return eval_td_cap(*td.dims, td.defining_pkg);
     }
-  } else if (const auto* td_udims = LookupTypedefUnpackedDims(dt, sidx);
-             td_udims != nullptr && td_udims->size() >= 2u) {
-    return QueueCapacity(std::span<const lang::RangeDim>(*td_udims).subspan(1u), eval_sidx);
+  } else {
+    const auto td = LookupTypedefUnpackedDimsWithPkg(dt, sidx);
+    if (td.dims != nullptr && td.dims->size() >= 2u) {
+      return eval_td_cap(std::span<const lang::RangeDim>(*td.dims).subspan(1u), td.defining_pkg);
+    }
   }
   return 0u;
 }
@@ -599,10 +634,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
         continue;
       }
       auto& sig = design_.signals[sig_id->Index()];
-      const auto* eff_udims = EffectiveUnpackedDims(decl->type, &decl->unpacked_dims, ctx_idx);
-      if (eff_udims != nullptr && !eff_udims->empty()) {
-        sig.queue_capacity = QueueCapacity(*eff_udims, ctx_idx);
-      }
+      sig.queue_capacity = OuterQueueCapacity(decl->type, decl->unpacked_dims, ctx_idx);
       sig.elem_queue_capacity = InnerQueueCapacity(decl->type, decl->unpacked_dims, ctx_idx);
     }
   }

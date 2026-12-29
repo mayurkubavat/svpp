@@ -441,7 +441,8 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
     const lang::ResolvedType rt = ResolveAstTypeQuick(sub.return_type, scope_idx);
     const lang::CompactVector<lang::RangeDim> no_ret_dims;
     const auto* ret_udims = EffectiveUnpackedDims(sub.return_type, &no_ret_dims, scope_idx);
-    const bool ret_is_unpacked = ret_udims != nullptr && !ret_udims->empty();
+    const bool ret_is_unpacked =
+        !rt.unpacked_dims.empty() || (ret_udims != nullptr && !ret_udims->empty());
     ir_sub.return_width = ret_is_unpacked ? 64u : rt.width;
     ir_sub.return_signed = !ret_is_unpacked && rt.is_signed;
     ir_sub.return_four_state = !ret_is_unpacked && rt.four_state;
@@ -554,7 +555,8 @@ Status Lowerer::LowerAllSubprogramBodies() {
       }();
       const lang::CompactVector<lang::RangeDim> no_ret_dims;
       const auto* ret_udims = EffectiveUnpackedDims(sub.return_type, &no_ret_dims, ps.scope_idx);
-      const bool ret_is_unpacked = ret_udims != nullptr && !ret_udims->empty();
+      const bool ret_is_unpacked =
+          !ret_rt.unpacked_dims.empty() || (ret_udims != nullptr && !ret_udims->empty());
       if (ret_is_unpacked) {
         ir_sub.return_width = 64u;
         ir_sub.return_signed = false;
@@ -565,12 +567,10 @@ Status Lowerer::LowerAllSubprogramBodies() {
         ir_sub.return_is_shortreal = (sub.return_type.is_shortreal || ret_rt.is_shortreal);
       }
       ir_sub.return_dpi_type = ClassifyDpiType(sub.return_type, ret_rt);
-      ir_sub.return_slot = AddLocalSlot(fb, ret_name, ret_rt, DefaultInitForType(ret_rt),
-                                        ret_is_unpacked ? *ret_udims : no_ret_dims, ps.scope_idx);
-      if (ret_is_unpacked) {
-        (*fb.slots)[ir_sub.return_slot].hvl_elem_kind =
-            LookupInnerElemHvlKind(sub.return_type, no_ret_dims, ps.scope_idx);
-      } else if (ret_rt.kind == lang::BaseTypeKind::kReal) {
+      ir_sub.return_slot = AddTypedLocalSlot(
+          fb, ret_name, sub.return_type, no_ret_dims, ret_rt, DefaultInitForType(ret_rt),
+          total_udims(sub.return_type, no_ret_dims, ret_rt), ps.scope_idx);
+      if (!ret_is_unpacked && ret_rt.kind == lang::BaseTypeKind::kReal) {
         (*fb.slots)[ir_sub.return_slot].is_real = true;
       }
     }
@@ -597,12 +597,10 @@ Status Lowerer::LowerAllSubprogramBodies() {
           arg_init = cv->Resize(art.width, art.is_signed);
         }
       }
-      const auto& eff_udims = *EffectiveUnpackedDims(arg.type, &arg.unpacked_dims, ps.scope_idx);
-      const uint32_t slot =
-          AddLocalSlot(fb, arg.name, art, std::move(arg_init), eff_udims, ps.scope_idx);
-      fb.slot_unpacked_dims[slot] = total_udims(arg.type, arg.unpacked_dims, art);
-      (*fb.slots)[slot].hvl_elem_kind =
-          LookupInnerElemHvlKind(arg.type, arg.unpacked_dims, ps.scope_idx);
+      const uint32_t slot = AddTypedLocalSlot(fb, arg.name, arg.type, arg.unpacked_dims, art,
+                                              std::move(arg_init),
+                                              total_udims(arg.type, arg.unpacked_dims, art),
+                                              ps.scope_idx);
       if (arg.dir == lang::PortDir::kRef && arg.is_const) {
         fb.const_ref_names.insert(arg.name);
       }
@@ -616,7 +614,8 @@ Status Lowerer::LowerAllSubprogramBodies() {
       }
       if (!arg_init_str.empty())
         (*fb.slots)[slot].init_str = std::move(arg_init_str);
-      const bool is_real_arg = (art.kind == lang::BaseTypeKind::kReal) && arg.unpacked_dims.empty();
+      const bool is_real_arg = (art.kind == lang::BaseTypeKind::kReal) &&
+                               (*fb.slots)[slot].hvl_kind == ir::HvlKind::kNone;
       if (is_real_arg)
         (*fb.slots)[slot].is_real = true;
       ir::ArgDir ad = ir::ArgDir::kInput;
@@ -706,12 +705,8 @@ Status Lowerer::LowerAllSubprogramBodies() {
         fb.static_types.insert_or_assign(lv.name, lrt);
         fb.static_sig_unpacked_dims[ssid.raw] = total_udims(lv.type, lv.unpacked_dims, lrt);
       } else {
-        const uint32_t slot = AddLocalSlot(
-            fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, ps.scope_idx, lv.name),
-            *EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, ps.scope_idx), ps.scope_idx);
-        fb.slot_unpacked_dims[slot] = total_udims(lv.type, lv.unpacked_dims, lrt);
-        (*fb.slots)[slot].hvl_elem_kind =
-            LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, ps.scope_idx);
+        const uint32_t slot = AddBlockLocalSlot(
+            fb, lv, lrt, total_udims(lv.type, lv.unpacked_dims, lrt), ps.scope_idx);
         const ir::LocalSlotMeta& lmeta = (*fb.slots)[slot];
         if (lv.init != nullptr) {
           ir::IrLvalue init_lhs{

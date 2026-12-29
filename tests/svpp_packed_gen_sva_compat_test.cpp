@@ -6,11 +6,22 @@
  */
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <filesystem>
+#include <fstream>
+#include <initializer_list>
+#include <iterator>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "svpp/frontend/lower.hpp"
+#include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
 #ifdef SVPP_HAS_CRAVE
 #include "svpp/crave/crave_solver.hpp"
@@ -899,6 +910,743 @@ module top;
 endmodule
 )");
   EXPECT_NE(out.find("STRONG sc=1 mc=1 weak=0 mcdis=0 dedup=1"), std::string::npos) << out;
+}
+
+// =============================================================================
+// 5. S-7: Package/block typedef unpacked dims & sparse SimDesign::signal_packed_dims
+// =============================================================================
+
+TEST(PackageTypedefUnpackedDimsTest, GlobalVarsFixedQueueDynAssocAndCrossPkgParam) {
+  const std::string out = RunAndCaptureStdout(R"(
+typedef int unit_q_t[$];
+unit_q_t u_q;
+
+package pkg_a;
+  localparam int N = 4;
+  localparam int M = 3;
+  typedef int arr4_t[N];
+  typedef arr4_t alias4_t;
+  typedef int q_t[$:M];
+  typedef q_t alias_q_t;
+  typedef alias_q_t alias2_q_t;
+  typedef int aa_t[string];
+  typedef int da_t[];
+
+  arr4_t g_arr;
+  alias4_t g_alias;
+  q_t g_q;
+  alias2_q_t g_aq;
+  alias2_q_t g_aq_arr[2];
+  aa_t g_aa;
+  da_t g_da;
+endpackage
+
+package pkg_b;
+  localparam int N = 99;
+  localparam int M = 99;
+  pkg_a::arr4_t g_cross;
+  pkg_a::q_t g_cross_q;
+  pkg_a::alias2_q_t g_cross_aq;
+  pkg_a::alias2_q_t g_cross_aq_arr[2];
+endpackage
+
+module top;
+  import pkg_a::*;
+
+  initial begin
+    int k;
+    g_arr[0] = 11;
+    g_arr[3] = 44;
+    g_alias[2] = 22;
+    pkg_b::g_cross[3] = 88;
+    for (k = 0; k < 6; ++k) begin
+      g_q.push_back(k);
+      g_aq.push_back(k);
+      g_aq_arr[1].push_back(k);
+      pkg_b::g_cross_q.push_back(k);
+      pkg_b::g_cross_aq.push_back(k);
+      pkg_b::g_cross_aq_arr[0].push_back(k);
+    end
+    g_aa["hi"] = 77;
+    g_da = new[3];
+    g_da[2] = 55;
+    u_q.push_back(66);
+    $display("ARR=%0d,%0d,%0d ALIAS=%0d,%0d CROSS=%0d,%0d Q=%0d,%0d,%0d,%0d,%0d,%0d AA=%0d DA=%0d,%0d UQ=%0d",
+             $size(g_arr), g_arr[0], g_arr[3], $size(g_alias), g_alias[2],
+             $size(pkg_b::g_cross), pkg_b::g_cross[3], g_q.size(), g_aq.size(),
+             g_aq_arr[1].size(), pkg_b::g_cross_q.size(), pkg_b::g_cross_aq.size(),
+             pkg_b::g_cross_aq_arr[0].size(), g_aa["hi"], g_da.size(), g_da[2], u_q[0]);
+  end
+endmodule
+)");
+  EXPECT_NE(
+      out.find("ARR=4,11,44 ALIAS=4,22 CROSS=4,88 Q=4,4,4,4,4,4 AA=77 DA=3,55 UQ=66"),
+      std::string::npos)
+      << out;
+
+  // Fixed-size typedef unpacked array in `$unit` must be diagnosed rather than dropped to scalar.
+  const std::string kBadUnit = R"(
+typedef int unit_arr4_t[4];
+unit_arr4_t u_bad;
+module top;
+endmodule
+)";
+  auto bad = frontend::CompileStringWithDiagnostics("bad_unit_td_arr.sv", std::string(kBadUnit));
+  EXPECT_TRUE(bad.diagnostics.HasErrors());
+
+  // Class inside a package with class-local typedef associative array (`foreach` target, like
+  // `uvm_spell_chkr::tab_t`) and class-local typedef alias -> package bounded-queue typedef.
+  const std::string out_pkg_cls = RunAndCaptureStdout(R"(
+package spell_pkg;
+  localparam int CAP = 2;
+  typedef int bq_t[$:CAP];
+
+  class checker_c #(type T = int);
+    typedef T tab_t[string];
+    typedef bq_t local_bq_t;
+    static function int count_keys(ref tab_t strtab);
+      int n;
+      local_bq_t lq;
+      n = 0;
+      foreach (strtab[key]) begin
+        n += strtab[key];
+      end
+      lq.push_back(1);
+      lq.push_back(2);
+      lq.push_back(3);
+      lq.push_back(4);
+      return n * 10 + lq.size();
+    endfunction
+  endclass
+endpackage
+
+module top;
+  import spell_pkg::*;
+  initial begin
+    int m[string];
+    m["a"] = 2;
+    m["b"] = 5;
+    $display("SPELL=%0d", checker_c#(int)::count_keys(m));
+  end
+endmodule
+)");
+  EXPECT_NE(out_pkg_cls.find("SPELL=73"), std::string::npos) << out_pkg_cls;
+}
+
+TEST(PackageTypedefUnpackedDimsTest, ForeignPkgBoundedQueueIsolationInBlockAndClass) {
+  const std::string out = RunAndCaptureStdout(R"(
+package pkg_q;
+  localparam int M = 3;
+  typedef int bq_t[$:M];
+endpackage
+
+class shadow_cls;
+  localparam int M = 99;
+  static function int arg_cap(input pkg_q::bq_t aq);
+    int k;
+    for (k = 0; k < 8; ++k) begin
+      aq.push_back(k);
+    end
+    return aq.size();
+  endfunction
+  static function int run_method();
+    int k;
+    pkg_q::bq_t cq;
+    begin : inner_var_shadow
+      int M;
+      pkg_q::bq_t vq;
+      M = 50;
+      for (k = 0; k < 8; ++k) begin
+        cq.push_back(k);
+        vq.push_back(k);
+      end
+      return cq.size() * 10 + vq.size() + (M == 50 ? 0 : 1000);
+    end
+  endfunction
+endclass
+
+module top;
+  // Note: intentionally does NOT `import pkg_q::*`.
+  initial begin
+    int k;
+    int s1, s2, s3;
+    begin : plain_foreign
+      pkg_q::bq_t q;
+      for (k = 0; k < 8; ++k) begin
+        q.push_back(k);
+      end
+      s1 = q.size();
+    end
+    begin : var_shadow
+      int M;
+      pkg_q::bq_t q;
+      M = 77;
+      for (k = 0; k < 8; ++k) begin
+        q.push_back(k);
+      end
+      s2 = q.size();
+    end
+    begin : lp_shadow
+      localparam int M = 99;
+      pkg_q::bq_t q;
+      for (k = 0; k < 8; ++k) begin
+        q.push_back(k);
+      end
+      s3 = q.size();
+    end
+    begin : arg_check
+      pkg_q::bq_t empty_q;
+      $display("ISO=%0d,%0d,%0d,%0d,%0d", s1, s2, s3, shadow_cls::run_method(),
+               shadow_cls::arg_cap(empty_q));
+    end
+  end
+endmodule
+)");
+  EXPECT_NE(out.find("ISO=4,4,4,44,4"), std::string::npos) << out;
+}
+
+TEST(PackageTypedefUnpackedDimsTest, ForeignPkgReturnStaticAndInstanceClassFields) {
+  const std::string out = RunAndCaptureStdout(R"(
+package pk_q;
+  localparam int M = 3;
+  typedef int bq_t[$:M];
+endpackage
+
+package pk_arr;
+  localparam int N = 4;
+  typedef int arr4_t[N];
+endpackage
+
+// Non-importing `$unit` classes (no `import pk_q::*;` / `import pk_arr::*;`).
+class plain_holder_c;
+  static pk_arr::arr4_t sarr;
+  pk_q::bq_t q_fld;
+  pk_q::bq_t qa_fld[2];
+  pk_arr::arr4_t arr_fld;
+endclass
+
+// Parameter-shadowing `$unit` class (`M = 99`, `N = 99`).
+class shadow_holder_c;
+  localparam int M = 99;
+  localparam int N = 99;
+  static pk_arr::arr4_t sarr;
+  pk_q::bq_t q_fld;
+  pk_q::bq_t qa_fld[2];
+  pk_arr::arr4_t arr_fld;
+
+  static function pk_q::bq_t make_cls_q();
+    int k;
+    for (k = 0; k < 8; ++k) begin
+      make_cls_q.push_back(k);
+    end
+  endfunction
+endclass
+
+module top;
+  // Intentionally does NOT import `pk_q` or `pk_arr`.
+  function automatic pk_q::bq_t make_mod_q();
+    int k;
+    for (k = 0; k < 8; ++k) begin
+      make_mod_q.push_back(k);
+    end
+  endfunction
+
+  initial begin
+    int k;
+    pk_q::bq_t mq;
+    pk_q::bq_t cq;
+    plain_holder_c ph;
+    shadow_holder_c sh;
+
+    mq = make_mod_q();
+    cq = shadow_holder_c::make_cls_q();
+
+    plain_holder_c::sarr[0] = 11;
+    plain_holder_c::sarr[3] = 44;
+    shadow_holder_c::sarr[0] = 22;
+    shadow_holder_c::sarr[3] = 88;
+
+    ph = new();
+    sh = new();
+    for (k = 0; k < 8; ++k) begin
+      ph.q_fld.push_back(k);
+      ph.qa_fld[1].push_back(k);
+      sh.q_fld.push_back(k);
+      sh.qa_fld[1].push_back(k);
+    end
+    ph.arr_fld[3] = 55;
+    sh.arr_fld[3] = 66;
+
+    $display("RET=%0d,%0d SARR=%0d,%0d,%0d,%0d,%0d,%0d",
+             mq.size(), cq.size(),
+             $size(plain_holder_c::sarr), plain_holder_c::sarr[0], plain_holder_c::sarr[3],
+             $size(shadow_holder_c::sarr), shadow_holder_c::sarr[0], shadow_holder_c::sarr[3]);
+    $display("INST=%0d,%0d,%0d,%0d,%0d,%0d,%0d,%0d",
+             ph.q_fld.size(), ph.qa_fld[1].size(), $size(ph.arr_fld), ph.arr_fld[3],
+             sh.q_fld.size(), sh.qa_fld[1].size(), $size(sh.arr_fld), sh.arr_fld[3]);
+  end
+endmodule
+)");
+  EXPECT_NE(out.find("RET=4,4 SARR=4,11,44,4,22,88"), std::string::npos) << out;
+  EXPECT_NE(out.find("INST=4,4,4,55,4,4,4,66"), std::string::npos) << out;
+}
+
+TEST(BlockAndScopeTypedefUnpackedDimsTest, BindBlockArrayAndModuleInterfaceCombinedDims) {
+  const std::string out = RunAndCaptureStdout(R"(
+package p_arr;
+  typedef struct {
+    int a;
+    logic [7:0] b;
+  } rec_t;
+  typedef rec_t rec_row_t[2];
+  typedef int int4_t[4];
+  typedef logic [7:0] bytes_t[2][3];
+endpackage
+
+interface my_if;
+  p_arr::bytes_t if_bytes;
+  p_arr::rec_row_t if_mat[3];
+endinterface
+
+module top;
+  my_if u_if();
+  p_arr::bytes_t mod_bytes;
+  p_arr::bytes_t mod_init = '{'{8'h11, 8'h22, 8'h33}, '{8'h44, 8'h55, 8'h66}};
+  p_arr::rec_row_t mod_mat[3];
+
+  generate
+    if (1) begin : g1
+      p_arr::rec_row_t gen_mat[2];
+    end
+  endgenerate
+
+  initial begin : blk
+    typedef p_arr::rec_t local_row_t[2];
+    typedef int local_int3_t[3];
+    p_arr::rec_row_t blk_mat[3];
+    p_arr::rec_row_t blk_row;
+    local_row_t loc_row;
+    local_int3_t loc_iarr;
+    static p_arr::rec_row_t stat_row;
+    static p_arr::int4_t stat_iarr;
+    blk_mat[0][0] = '{a: 7, b: 8'h11};
+    blk_mat[2][1] = '{a: 42, b: 8'hA5};
+    blk_row[0] = '{a: 13, b: 8'h24};
+    blk_row[1] = '{a: 14, b: 8'h35};
+    loc_row[0] = '{a: 21, b: 8'h46};
+    loc_row[1] = '{a: 22, b: 8'h57};
+    loc_iarr[2] = 303;
+    stat_row[1] = '{a: 81, b: 8'h9A};
+    stat_iarr[3] = 404;
+    mod_mat[2][1] = '{a: 99, b: 8'h5A};
+    mod_bytes[1][2] = 8'hCC;
+    u_if.if_mat[2][1] = '{a: 123, b: 8'hEE};
+    u_if.if_bytes[1][2] = 8'hDD;
+    g1.gen_mat[1][1] = '{a: 77, b: 8'h33};
+    $display("BLK=%0d,%0d,%0d,%02h,%0d,%02h",
+             $size(blk_mat, 1), $size(blk_mat, 2),
+             blk_mat[0][0].a, blk_mat[0][0].b, blk_mat[2][1].a, blk_mat[2][1].b);
+    $display("TDONLY=%0d,%0d,%02h LOC=%0d,%0d,%02h,%0d,%0d STAT=%0d,%0d,%02h,%0d,%0d",
+             $size(blk_row), blk_row[1].a, blk_row[1].b,
+             $size(loc_row), loc_row[1].a, loc_row[1].b, $size(loc_iarr), loc_iarr[2],
+             $size(stat_row), stat_row[1].a, stat_row[1].b, $size(stat_iarr), stat_iarr[3]);
+    $display("MOD=%0d,%0d,%0d,%02h,%02h IF=%0d,%02h,%02h GEN=%0d,%02h",
+             $size(mod_mat, 1), $size(mod_mat, 2),
+             mod_mat[2][1].a, mod_mat[2][1].b, mod_bytes[1][2],
+             u_if.if_mat[2][1].a, u_if.if_mat[2][1].b, u_if.if_bytes[1][2],
+             g1.gen_mat[1][1].a, g1.gen_mat[1][1].b);
+    $display("INIT=%02h,%02h,%02h,%02h,%02h,%02h",
+             mod_init[0][0], mod_init[0][1], mod_init[0][2],
+             mod_init[1][0], mod_init[1][1], mod_init[1][2]);
+  end
+endmodule
+)");
+  EXPECT_NE(out.find("BLK=3,2,7,11,42,a5"), std::string::npos) << out;
+  EXPECT_NE(out.find("TDONLY=2,14,35 LOC=2,22,57,3,303 STAT=2,81,9a,4,404"), std::string::npos)
+      << out;
+  EXPECT_NE(out.find("MOD=3,2,99,5a,cc IF=123,ee,dd GEN=77,33"), std::string::npos) << out;
+  EXPECT_NE(out.find("INIT=11,22,33,44,55,66"), std::string::npos) << out;
+}
+
+TEST(SignalPackedDimsIrTest, SparsePopulationTypedefPortsPkgAndIrCacheRoundTrip) {
+  const std::string kSv = R"(
+package pk_pd;
+  typedef logic [3:0][7:0] word4x8_t;
+  typedef logic [7:0] byte_t;
+  word4x8_t pkg_word;
+  byte_t [1:0] pkg_b2;
+  logic [7:0] pkg_1d;
+endpackage
+
+interface pd_if;
+  logic [3:0][7:0] if_2d;
+endinterface
+
+class PdCls;
+  static logic [2:0][7:0] cls_s2d;
+endclass
+
+module sub (
+  input  logic [3:0][7:0]      p_in,
+  input  logic [31:0]          p_flat,
+  output logic [1:0][2:0][7:0] p_out
+);
+  assign p_out = {16'h0, p_in ^ p_flat};
+endmodule
+
+module top;
+  logic scalar_sig;
+  logic [31:0] flat_in;
+  logic [3:0][7:0] parent_2d;
+  logic [1:0][2:0][7:0] out_3d;
+  logic [3:0][31:0] mem_2d;
+  logic [0:3][1:4] asc_2d;
+  pk_pd::word4x8_t td_2d;
+  pk_pd::word4x8_t [1:0] td_3d;
+  logic [3:0][7:0] q_2d [$];
+  pd_if u_if();
+
+  generate
+    if (1) begin : g_pd
+      logic [1:0][3:0] gen_2d;
+    end
+  endgenerate
+
+  sub u_sub (.p_in(flat_in), .p_flat(parent_2d), .p_out(out_3d));
+
+  function automatic logic [7:0] fn_stat(input logic [7:0] v);
+    static logic [1:0][7:0] fn_s2d;
+    fn_s2d[0] = v;
+    return fn_s2d[0];
+  endfunction
+
+  initial begin
+    static logic [3:0][7:0] blk_s2d;
+    scalar_sig = 1'b1;
+    flat_in = 32'h1234_5678;
+    parent_2d = 32'hA5A5_5A5A;
+    mem_2d[3] = 32'hDEAD_BEEF;
+    asc_2d[0] = 4'hA;
+    td_2d[2] = 8'h5A;
+    td_3d[1][3] = 8'hC3;
+    blk_s2d[1] = 8'h42;
+    u_if.if_2d[0] = 8'h19;
+    g_pd.gen_2d[1] = 4'hC;
+    PdCls::cls_s2d[2] = 8'hEF;
+    q_2d.push_back(32'h1122_3344);
+    pk_pd::pkg_word[1] = 8'h77;
+    pk_pd::pkg_b2[1] = 8'h99;
+    pk_pd::pkg_1d = 8'h0F;
+    #1;
+    $display("OK=%08h,%02h,%02h,%02h",
+             mem_2d[3], td_2d[2], pk_pd::pkg_word[1], fn_stat(blk_s2d[1]));
+  end
+endmodule
+)";
+  auto compiled = frontend::CompileStringWithDiagnostics("signal_packed_dims.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+  const ir::SimDesign& design = *compiled.design;
+
+  auto find_sig_id = [](const ir::SimDesign& d, std::string_view path) -> std::optional<SignalId> {
+    if (auto sid = d.FindSignal(path); sid.has_value()) {
+      return sid;
+    }
+    for (const ir::SimSignal& s : d.signals) {
+      if (s.full_path == path) {
+        return s.id;
+      }
+    }
+    return std::nullopt;
+  };
+  auto find_sig_suffix = [](const ir::SimDesign& d,
+                            std::string_view suffix) -> std::optional<SignalId> {
+    for (const ir::SimSignal& s : d.signals) {
+      if (s.full_path.ends_with(suffix)) {
+        return s.id;
+      }
+    }
+    return std::nullopt;
+  };
+
+  using Dims = std::vector<std::pair<int32_t, int32_t>>;
+  auto check_dims = [&](const ir::SimDesign& d) {
+    const auto expect_present_id = [&](std::optional<SignalId> sid, std::string_view label,
+                                       const Dims& expected) {
+      ASSERT_TRUE(sid.has_value()) << "missing signal: " << label;
+      const auto it = d.signal_packed_dims.find(sid->raw);
+      ASSERT_NE(it, d.signal_packed_dims.end()) << "missing signal_packed_dims for: " << label;
+      EXPECT_EQ(it->second, expected) << "dim mismatch for: " << label;
+    };
+    const auto expect_present = [&](std::string_view path, const Dims& expected) {
+      expect_present_id(find_sig_id(d, path), path, expected);
+    };
+    const auto expect_absent = [&](std::string_view path) {
+      const auto sid = find_sig_id(d, path);
+      ASSERT_TRUE(sid.has_value()) << "missing signal: " << path;
+      EXPECT_EQ(d.signal_packed_dims.find(sid->raw), d.signal_packed_dims.end())
+          << "expected sparse absence for 1D/scalar/HVL signal: " << path;
+    };
+
+    expect_present("top.mem_2d", Dims{{3, 0}, {31, 0}});
+    expect_present("top.asc_2d", Dims{{0, 3}, {1, 4}});
+    expect_present("top.td_2d", Dims{{3, 0}, {7, 0}});
+    expect_present("top.td_3d", Dims{{1, 0}, {3, 0}, {7, 0}});
+    expect_present("top.parent_2d", Dims{{3, 0}, {7, 0}});
+    expect_present("top.u_sub.p_in", Dims{{3, 0}, {7, 0}});
+    expect_present("top.u_sub.p_out", Dims{{1, 0}, {2, 0}, {7, 0}});
+    expect_present("top.u_if.if_2d", Dims{{3, 0}, {7, 0}});
+    expect_present("top.g_pd.gen_2d", Dims{{1, 0}, {3, 0}});
+    expect_present("pk_pd::pkg_word", Dims{{3, 0}, {7, 0}});
+    expect_present("pk_pd::pkg_b2", Dims{{1, 0}, {7, 0}});
+    expect_present("PdCls::cls_s2d", Dims{{2, 0}, {7, 0}});
+    expect_present_id(find_sig_suffix(d, "_blk_s2d"), "blk_s2d", Dims{{3, 0}, {7, 0}});
+    expect_present_id(find_sig_suffix(d, ".fn_s2d"), "fn_s2d", Dims{{1, 0}, {7, 0}});
+
+    expect_absent("top.scalar_sig");
+    expect_absent("top.flat_in");
+    expect_absent("top.u_sub.p_flat");
+    expect_absent("top.q_2d");
+    expect_absent("pk_pd::pkg_1d");
+
+    // 1D parent -> 2D child port AND 2D parent -> 1D child port must NOT collapse together.
+    const auto flat_sid = find_sig_id(d, "top.flat_in");
+    const auto pin_sid = find_sig_id(d, "top.u_sub.p_in");
+    const auto p2d_sid = find_sig_id(d, "top.parent_2d");
+    const auto pflat_sid = find_sig_id(d, "top.u_sub.p_flat");
+    ASSERT_TRUE(flat_sid.has_value());
+    ASSERT_TRUE(pin_sid.has_value());
+    ASSERT_TRUE(p2d_sid.has_value());
+    ASSERT_TRUE(pflat_sid.has_value());
+    EXPECT_NE(flat_sid->raw, pin_sid->raw);
+    EXPECT_NE(p2d_sid->raw, pflat_sid->raw);
+  };
+
+  check_dims(design);
+
+  const std::filesystem::path cache1 =
+      std::filesystem::temp_directory_path() / "svpp_s7_signal_packed_dims_1.ircache";
+  const std::filesystem::path cache2 =
+      std::filesystem::temp_directory_path() / "svpp_s7_signal_packed_dims_2.ircache";
+  std::error_code ec;
+  std::filesystem::remove(cache1, ec);
+  std::filesystem::remove(cache2, ec);
+
+  const std::string fp = sim::ComputeSha256Hex(kSv);
+  auto saved1 = sim::SaveSimDesignCache(design, cache1, fp);
+  ASSERT_TRUE(saved1.has_value()) << saved1.error().message;
+  EXPECT_EQ(saved1->schema_version, 13u);
+
+  sim::IrCacheMetadata loaded_meta;
+  auto loaded = sim::LoadSimDesignCache(cache1, fp, &loaded_meta);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+  EXPECT_EQ(loaded_meta.schema_version, 13u);
+  EXPECT_EQ(loaded->signal_packed_dims, design.signal_packed_dims);
+  check_dims(*loaded);
+
+  auto saved2 = sim::SaveSimDesignCache(*loaded, cache2, fp);
+  std::filesystem::remove(cache1, ec);
+  std::filesystem::remove(cache2, ec);
+  ASSERT_TRUE(saved2.has_value()) << saved2.error().message;
+  EXPECT_EQ(saved2->content_sha256, saved1->content_sha256);
+}
+
+TEST(SignalPackedDimsIrTest, IrCacheRejectsCorruptSignalPackedDims) {
+  const std::string kTiny = "module t; logic [3:0][7:0] x; endmodule\n";
+  auto compiled = frontend::CompileStringWithDiagnostics("tiny_spd.sv", std::string(kTiny));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors());
+  ASSERT_TRUE(compiled.design.has_value());
+  ASSERT_EQ(compiled.design->signals.size(), 1u);
+  ASSERT_EQ(compiled.design->signal_packed_dims.size(), 1u);
+
+  const std::filesystem::path base_path =
+      std::filesystem::temp_directory_path() / "svpp_s7_spd_corrupt_base.ircache";
+  const std::filesystem::path test_path =
+      std::filesystem::temp_directory_path() / "svpp_s7_spd_corrupt_test.ircache";
+  std::error_code ec;
+  std::filesystem::remove(base_path, ec);
+  std::filesystem::remove(test_path, ec);
+
+  const std::string fp = "s7_spd_fp";
+  auto saved = sim::SaveSimDesignCache(*compiled.design, base_path, fp);
+  ASSERT_TRUE(saved.has_value()) << saved.error().message;
+
+  std::ifstream ifs(base_path, std::ios::binary);
+  ASSERT_TRUE(ifs.is_open());
+  std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)),
+                           std::istreambuf_iterator<char>());
+  ifs.close();
+  std::filesystem::remove(base_path, ec);
+
+  // Header: 8B magic + 4B schema + 8B payload_len + 32B digest + 4B fp_len + fp.size().
+  const size_t payload_off = 8u + 4u + 8u + 32u + 4u + fp.size();
+  ASSERT_GT(raw.size(), payload_off);
+  const std::vector<uint8_t> base_payload(raw.begin() + static_cast<std::ptrdiff_t>(payload_off),
+                                          raw.end());
+
+  auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+    for (uint32_t i = 0; i < 4u; ++i) {
+      b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
+    }
+  };
+  auto push_u64 = [](std::vector<uint8_t>& b, uint64_t v) {
+    for (uint32_t i = 0; i < 8u; ++i) {
+      b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
+    }
+  };
+  auto push_str = [&](std::vector<uint8_t>& b, std::string_view s) {
+    push_u32(b, static_cast<uint32_t>(s.size()));
+    b.insert(b.end(), s.begin(), s.end());
+  };
+  auto encode_words = [&](std::initializer_list<uint32_t> words) {
+    std::vector<uint8_t> out;
+    out.reserve(words.size() * 4u);
+    for (uint32_t w : words) {
+      push_u32(out, w);
+    }
+    return out;
+  };
+  auto write_v10 = [&](const std::vector<uint8_t>& payload) {
+    std::vector<uint8_t> digest_in;
+    push_u32(digest_in, 13u);
+    push_str(digest_in, fp);
+    digest_in.insert(digest_in.end(), payload.begin(), payload.end());
+    const std::string hex = sim::ComputeSha256Hex(digest_in);
+    auto nib = [](char c) -> uint8_t {
+      return (c >= '0' && c <= '9') ? static_cast<uint8_t>(c - '0')
+                                    : static_cast<uint8_t>(10 + (c - 'a'));
+    };
+    std::array<uint8_t, 32> digest{};
+    for (size_t i = 0; i < 32u; ++i) {
+      digest[i] = static_cast<uint8_t>((nib(hex[i * 2u]) << 4u) | nib(hex[i * 2u + 1u]));
+    }
+    std::vector<uint8_t> bytes = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
+    push_u32(bytes, 13u);
+    push_u64(bytes, static_cast<uint64_t>(payload.size()));
+    bytes.insert(bytes.end(), digest.begin(), digest.end());
+    push_str(bytes, fp);
+    bytes.insert(bytes.end(), payload.begin(), payload.end());
+    std::ofstream ofs(test_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(bytes.data()),
+              static_cast<std::streamsize>(bytes.size()));
+    ASSERT_TRUE(ofs.good());
+  };
+
+  // Locate the serialized `signal_packed_dims` block: {nspd=1, sid=0, nd=2, 3, 0, 7, 0}.
+  const std::vector<uint8_t> orig_spd = encode_words({1u, 0u, 2u, 3u, 0u, 7u, 0u});
+  const auto it = std::search(base_payload.begin(), base_payload.end(), orig_spd.begin(),
+                              orig_spd.end());
+  ASSERT_NE(it, base_payload.end());
+  const size_t spd_pos = static_cast<size_t>(it - base_payload.begin());
+  EXPECT_EQ(std::search(it + 1, base_payload.end(), orig_spd.begin(), orig_spd.end()),
+            base_payload.end());
+
+  auto splice_payload = [&](const std::vector<uint8_t>& replacement) {
+    std::vector<uint8_t> out;
+    out.insert(out.end(), base_payload.begin(),
+               base_payload.begin() + static_cast<std::ptrdiff_t>(spd_pos));
+    out.insert(out.end(), replacement.begin(), replacement.end());
+    out.insert(out.end(),
+               base_payload.begin() + static_cast<std::ptrdiff_t>(spd_pos + orig_spd.size()),
+               base_payload.end());
+    return out;
+  };
+
+  // Baseline unmodified framing succeeds.
+  write_v10(base_payload);
+  EXPECT_TRUE(sim::LoadSimDesignCache(test_path, fp).has_value());
+
+  // 1) nd == 1 (< 2) rejected with ErrorCode::kIo.
+  write_v10(splice_payload(encode_words({1u, 0u, 1u, 3u, 0u})));
+  {
+    auto res = sim::LoadSimDesignCache(test_path, fp);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, ErrorCode::kIo);
+  }
+
+  // 2) Duplicate sid_raw rejected with ErrorCode::kIo.
+  write_v10(splice_payload(encode_words({2u, 0u, 2u, 3u, 0u, 7u, 0u, 0u, 2u, 3u, 0u, 7u, 0u})));
+  {
+    auto res = sim::LoadSimDesignCache(test_path, fp);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, ErrorCode::kIo);
+  }
+
+  // 3) Out-of-range sid_raw rejected with ErrorCode::kIo.
+  write_v10(splice_payload(encode_words({1u, 999u, 2u, 3u, 0u, 7u, 0u})));
+  {
+    auto res = sim::LoadSimDesignCache(test_path, fp);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, ErrorCode::kIo);
+  }
+
+  std::filesystem::remove(test_path, ec);
+}
+
+TEST(SignalPackedDimsIrTest, StaticTypedefQueueOf2dPackedAndCrossPkgClassStaticQueue) {
+  const std::string kSv = R"(
+package pk_q2d;
+  localparam int M = 2;
+  typedef logic [3:0][7:0] q_2d_t[$:M];
+endpackage
+
+// `$unit` class does NOT `import pk_q2d::*` and shadows `M`.
+class holder_c;
+  localparam int M = 99;
+  static pk_q2d::q_2d_t sq;
+endclass
+
+module top;
+  function automatic logic [31:0] push_and_peek(input logic [31:0] v);
+    static pk_q2d::q_2d_t fn_q;
+    logic [31:0] head;
+    fn_q.push_back(v);
+    head = fn_q[0];
+    return {24'(fn_q.size()), head[7:0]};
+  endfunction
+
+  initial begin
+    int k;
+    logic [31:0] r;
+    logic [31:0] head_sq;
+    r = 32'h0;
+    for (k = 0; k < 5; ++k) begin
+      r = push_and_peek(32'hA0 + k);
+      holder_c::sq.push_back(32'hB0 + k);
+    end
+    head_sq = holder_c::sq[0];
+    $display("FNQ=%0d,%02h CLSQ=%0d,%02h",
+             r[31:8], r[7:0], holder_c::sq.size(), head_sq[7:0]);
+  end
+endmodule
+)";
+  auto compiled = frontend::CompileStringWithDiagnostics("static_q2d.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+  const ir::SimDesign& design = *compiled.design;
+
+  auto find_sig_suffix = [&](std::string_view suffix) -> std::optional<SignalId> {
+    for (const ir::SimSignal& s : design.signals) {
+      if (s.full_path.ends_with(suffix)) {
+        return s.id;
+      }
+    }
+    return std::nullopt;
+  };
+  const auto fn_q_sid = find_sig_suffix(".fn_q");
+  const auto cls_q_sid = find_sig_suffix("holder_c::sq");
+  ASSERT_TRUE(fn_q_sid.has_value());
+  ASSERT_TRUE(cls_q_sid.has_value());
+  EXPECT_EQ(design.signal_packed_dims.find(fn_q_sid->raw), design.signal_packed_dims.end());
+  EXPECT_EQ(design.signal_packed_dims.find(cls_q_sid->raw), design.signal_packed_dims.end());
+
+  sim::Kernel kernel(design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("FNQ=3,a0 CLSQ=3,b0"), std::string::npos) << res->stdout_text;
 }
 
 }  // namespace

@@ -455,6 +455,9 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
     ir::FuncCallIrExpr call =
         BuildEvaluatedMethodCall(design, state, *target_sub_id, target_this, node.args,
                                  node.default_arg_mask, locals, now, rec_depth);
+    if (ShouldHaltExecution()) {
+      return;
+    }
     const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &locals);
     (void)EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &node.arg_lvals,
                                  target_this);

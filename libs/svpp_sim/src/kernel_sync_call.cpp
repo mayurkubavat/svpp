@@ -21,6 +21,350 @@ namespace svpp::sim {
 
 using namespace detail;
 
+namespace {
+
+struct ScopedDepth {
+  uint32_t& depth;
+  explicit ScopedDepth(uint32_t& d) noexcept : depth(d) { ++depth; }
+  ~ScopedDepth() noexcept { --depth; }
+};
+
+[[nodiscard]] ir::HvlKind InnerSeqKind(const ir::LocalSlotMeta& slot_meta,
+                                       bool is_first_inner) noexcept {
+  if (is_first_inner && (slot_meta.hvl_elem_kind == ir::HvlKind::kQueue ||
+                         slot_meta.hvl_elem_kind == ir::HvlKind::kDynArray)) {
+    return slot_meta.hvl_elem_kind;
+  }
+  return ir::HvlKind::kDynArray;
+}
+
+template <typename Impl>
+[[nodiscard]] std::optional<uint32_t> EvalArrayPrefixLinear(
+    Impl& self, const ir::SimDesign& design, const StateBuffer& state,
+    const ir::SimArray& arr, const std::vector<ir::IrExprPtr>& idx_exprs,
+    const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth) {
+  uint32_t linear = 0u;
+  for (size_t d = 0u; d < idx_exprs.size(); ++d) {
+    if (idx_exprs[d] == nullptr) {
+      return std::nullopt;
+    }
+    const auto iv = self.EvalExpr(design, state, *idx_exprs[d], locals, now, rec_depth);
+    if (!iv.logic.IsKnown()) {
+      return std::nullopt;
+    }
+    const auto idx_i64 =
+        static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+    const auto norm = arr.NormalizeIndex(d, idx_i64);
+    if (!norm.has_value()) {
+      return std::nullopt;
+    }
+    linear = linear * arr.dims[d].count + *norm;
+  }
+  return linear;
+}
+
+template <typename Impl>
+bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffer& state,
+                       uint32_t sub_id, const std::vector<ir::IrExprPtr>& args,
+                       const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
+                       const std::vector<Logic4>& caller_locals,
+                       std::vector<Logic4>* explicit_caller, std::vector<Logic4>& flocs,
+                       uint64_t now, uint32_t rec_depth, bool switch_scope,
+                       std::optional<ObjectId> callee_this) {
+  const ir::SimSubprogram& sub = design.subprograms[sub_id];
+  ScopedDepth depth_guard{self.sync_call_depth};
+  flocs.reserve(sub.locals.size());
+  for (const ir::LocalSlotMeta& m : sub.locals) {
+    flocs.push_back(self.AllocInitialLocalValue(m));
+  }
+  for (size_t i = 0u; i < sub.args.size() && i < args.size(); ++i) {
+    const ir::SubprogramArgMeta& am = sub.args[i];
+    if (!Impl::NeedsArgumentValue(am.dir, *args[i])) {
+      continue;
+    }
+    const uint32_t slot = am.local_slot;
+    const bool valid_slot = (slot < sub.locals.size() && slot < flocs.size());
+    const ir::HvlKind shk = valid_slot ? sub.locals[slot].hvl_kind : ir::HvlKind::kNone;
+    if (valid_slot && am.dir != ir::ArgDir::kRef &&
+        (shk == ir::HvlKind::kQueue || shk == ir::HvlKind::kDynArray)) {
+      if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&args[i]->node); ar != nullptr) {
+        const ArrayId ra = self.ResolveActiveArray(ar->array);
+        if (ra.IsValid() && ra.Index() < design.arrays.size() &&
+            ar->indices.size() < design.arrays[ra.Index()].dims.size()) {
+          flocs[slot] = self.MarshalFixedArrayToContainer(design, state, *ar, sub.locals[slot],
+                                                          caller_locals, now, rec_depth + 1u);
+          if (self.ShouldHaltExecution()) {
+            return false;
+          }
+          continue;
+        }
+      }
+    }
+    const auto av =
+        self.EvalExpr(design, state, *args[i], caller_locals, now, rec_depth + 1u, am.width);
+    if (self.ShouldHaltExecution()) {
+      return false;
+    }
+    if (slot >= flocs.size()) {
+      continue;
+    }
+    if (shk == ir::HvlKind::kString) {
+      flocs[slot] = Logic4::FromU64(64, self.InternLocalString(av.str), false);
+    } else if (am.dir != ir::ArgDir::kRef &&
+               (shk == ir::HvlKind::kAssocArray || shk == ir::HvlKind::kQueue ||
+                shk == ir::HvlKind::kDynArray)) {
+      flocs[slot] = self.CloneContainerIfNeeded(
+          shk, self.ResolveReceiverHvlKind(design, av, *args[i]), av.logic,
+          sub.locals[slot].queue_capacity, detail::FixedArrayBoundsOf(sub.locals[slot]));
+    } else if (am.is_real) {
+      flocs[slot] =
+          Logic4::FromU64(64, std::bit_cast<uint64_t>(Impl::EvalValAsDouble(av)), false);
+    } else {
+      flocs[slot] = Impl::ResizeForAssign(av.logic, am.width, am.is_signed);
+    }
+  }
+  const auto captured_out =
+      self.CaptureOutTargets(sub, arg_lvals, design, state, caller_locals, now, rec_depth + 1u);
+  std::vector<Logic4>* ref_caller =
+      (explicit_caller != nullptr) ? explicit_caller : self.caller_locals_for_calls_;
+  const auto ref_bindings =
+      self.BuildRefBindings(sub, arg_lvals, ref_caller, std::nullopt, design, state, now);
+  bool returned = false;
+  bool broke = false;
+  bool continued = false;
+  std::vector<uint32_t> shared_cells;
+  const auto* saved_metas = self.current_local_metas_;
+  std::vector<Logic4>* saved_caller = self.caller_locals_for_calls_;
+  const std::vector<Logic4>* saved_base = self.current_locals_base_;
+  std::vector<uint32_t>* saved_shared = self.current_shared_cells_;
+  const bool proc_before =
+      self.current_proc_.IsValid() && self.current_proc_.Index() < self.procs.size();
+  const bool saved_caller_is_proc =
+      proc_before && saved_caller == &self.procs[self.current_proc_.Index()].locals;
+  const bool saved_base_is_proc =
+      proc_before && saved_base == &self.procs[self.current_proc_.Index()].locals;
+  const bool saved_shared_is_proc =
+      proc_before && saved_shared == &self.procs[self.current_proc_.Index()].shared_local_cells;
+  const std::string_view saved_path = self.current_subprogram_full_path_;
+  const std::optional<uint32_t> saved_sub_id = self.current_subprogram_id_;
+  const ScopeId saved_scope = self.current_exec_scope_;
+  const auto* saved_refs = self.active_ref_bindings_;
+  const ObjectId saved_this = self.current_this_;
+  self.current_local_metas_ = &sub.locals;
+  self.caller_locals_for_calls_ = &flocs;
+  self.current_locals_base_ = &flocs;
+  self.current_shared_cells_ = &shared_cells;
+  self.current_subprogram_full_path_ = sub.full_path;
+  self.current_subprogram_id_ = sub_id;
+  if (switch_scope && sub.owner_scope.IsValid()) {
+    self.current_exec_scope_ = sub.owner_scope;
+  }
+  if (callee_this.has_value()) {
+    self.current_this_ = *callee_this;
+  }
+  self.active_ref_bindings_ = ref_bindings.empty() ? nullptr : &ref_bindings;
+  {
+    const typename Impl::ScopedTemplateContext tmpl_guard(self, std::span<const SignalId>{},
+                                                          std::span<const ArrayId>{});
+    for (const ir::IrStmtPtr& st : sub.body) {
+      self.ExecSyncStmt(design, state, *st, sub, flocs, now, rec_depth + 1u, returned, broke,
+                        continued);
+      if (returned || self.ShouldHaltExecution()) {
+        break;
+      }
+    }
+  }
+  if (!shared_cells.empty()) {
+    flocs = self.SnapshotEffectiveLocals(flocs, shared_cells);
+  }
+  const bool proc_after =
+      self.current_proc_.IsValid() && self.current_proc_.Index() < self.procs.size();
+  self.active_ref_bindings_ = saved_refs;
+  self.current_this_ = saved_this;
+  self.current_exec_scope_ = saved_scope;
+  self.current_subprogram_id_ = saved_sub_id;
+  self.current_subprogram_full_path_ = saved_path;
+  self.current_shared_cells_ = (saved_shared_is_proc && proc_after)
+                                   ? &self.procs[self.current_proc_.Index()].shared_local_cells
+                                   : saved_shared;
+  self.current_locals_base_ = (saved_base_is_proc && proc_after)
+                                  ? &self.procs[self.current_proc_.Index()].locals
+                                  : saved_base;
+  self.caller_locals_for_calls_ = (saved_caller_is_proc && proc_after)
+                                      ? &self.procs[self.current_proc_.Index()].locals
+                                      : saved_caller;
+  self.current_local_metas_ = saved_metas;
+  if (self.ShouldHaltExecution()) {
+    return false;
+  }
+  std::vector<Logic4>* out_clocs =
+      (explicit_caller != nullptr) ? explicit_caller : self.caller_locals_for_calls_;
+  if (!captured_out.empty() && (self.mut_state_for_calls_ != nullptr || out_clocs != nullptr)) {
+    std::vector<Logic4> dummy_locs;
+    std::vector<Logic4>& clocs = (out_clocs != nullptr) ? *out_clocs : dummy_locs;
+    self.CommitCapturedOutArgs(design, self.mut_state_for_calls_, state, sub, captured_out, flocs,
+                               clocs, now, self.current_proc_);
+    if (self.mut_state_for_calls_ != nullptr) {
+      for (size_t i = 0u; i < sub.args.size() && i < arg_lvals.size(); ++i) {
+        const uint32_t slot = sub.args[i].local_slot;
+        if ((sub.args[i].dir == ir::ArgDir::kOutput || sub.args[i].dir == ir::ArgDir::kInout) &&
+            arg_lvals[i].has_value() && slot < sub.locals.size() && slot < flocs.size()) {
+          (void)self.WritebackContainerToFixedArray(design, *self.mut_state_for_calls_,
+                                                    *arg_lvals[i], sub.locals[slot], flocs[slot],
+                                                    clocs, now, rec_depth);
+        }
+      }
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+Logic4 Kernel::Impl::MarshalFixedArrayToContainer(const ir::SimDesign& design,
+                                                  const StateBuffer& state,
+                                                  const ir::ArrayReadExpr& ar,
+                                                  const ir::LocalSlotMeta& slot_meta,
+                                                  const std::vector<Logic4>& caller_locals,
+                                                  uint64_t now, uint32_t rec_depth) {
+  const ArrayId ra = ResolveActiveArray(ar.array);
+  const ir::SimArray& arr = design.arrays[ra.Index()];
+  const auto prefix =
+      EvalArrayPrefixLinear(*this, design, state, arr, ar.indices, caller_locals, now, rec_depth);
+  if (!prefix.has_value()) {
+    return AllocInitialLocalValue(slot_meta);
+  }
+  const size_t start_dim = ar.indices.size();
+  const bool use_formal =
+      (slot_meta.hvl_elem_width > 0u && arr.hvl_elem_kind == ir::HvlKind::kNone);
+  const uint32_t elem_w = use_formal ? slot_meta.hvl_elem_width : arr.elem_width;
+  const bool elem_sg = use_formal ? slot_meta.hvl_elem_signed : arr.elem_signed;
+  const bool elem_4s = use_formal ? slot_meta.hvl_elem_four_state : arr.elem_four_state;
+
+  const auto build_dim = [&](auto&& rec, size_t d, uint32_t lin_prefix) -> uint32_t {
+    const bool is_outer = (d == start_dim);
+    const bool is_leaf = (d + 1u == arr.dims.size());
+    const ir::HvlKind ck =
+        is_outer ? slot_meta.hvl_kind : InnerSeqKind(slot_meta, d == start_dim + 1u);
+    uint32_t count = arr.dims[d].count;
+    if (is_outer && ck == ir::HvlKind::kQueue && slot_meta.queue_capacity > 0u &&
+        count > slot_meta.queue_capacity) {
+      count = slot_meta.queue_capacity;
+      EmitStdout(
+          "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
+    }
+    std::vector<HvlValue> vals;
+    vals.reserve(count);
+    for (uint32_t i = 0u; i < count; ++i) {
+      const uint32_t lin = lin_prefix * arr.dims[d].count + i;
+      if (is_leaf) {
+        const std::optional<Logic4> ov =
+            (xprop_overlay_ != nullptr) ? ReadXPropOverlayArr(ra, lin) : std::nullopt;
+        const Logic4 v =
+            ov.has_value() ? *ov : ReadArrayElemWithOverlay(state, ra, lin).value_or(arr.elem_init);
+        Logic4 resized = ResizeForAssign(v, elem_w, elem_sg);
+        if (!elem_4s && !resized.IsKnown()) {
+          resized = resized.ToTwoState();
+        }
+        vals.push_back(HvlValue::FromLogic(std::move(resized)));
+      } else {
+        vals.push_back(HvlValue::FromHandle(rec(rec, d + 1u, lin)));
+      }
+    }
+    if (!CheckHeapBudget(static_cast<uint64_t>(vals.size()) * sizeof(HvlValue))) {
+      return 0u;
+    }
+    const bool is_h = !is_leaf || detail::IsGcTracedHvlKind(arr.hvl_elem_kind);
+    const ir::HvlKind ek = is_leaf ? arr.hvl_elem_kind : InnerSeqKind(slot_meta, is_outer);
+    const std::vector<uint32_t> offs =
+        is_leaf ? arr.embedded_handle_offsets : std::vector<uint32_t>{};
+    const std::vector<ir::HvlKind> ekinds =
+        is_leaf ? slot_meta.embedded_handle_kinds : std::vector<ir::HvlKind>{};
+    const uint32_t elem_cap = is_outer ? slot_meta.elem_queue_capacity : 0u;
+    if (ck == ir::HvlKind::kQueue) {
+      const uint32_t h = hvl_heap.AllocQueue(is_leaf ? elem_w : 64u, is_leaf ? elem_sg : false,
+                                             false, is_outer ? slot_meta.queue_capacity : 0u, is_h,
+                                             offs, elem_cap, ek, ekinds);
+      if (auto* q = hvl_heap.GetQueue(h); q != nullptr) {
+        for (HvlValue& val : vals) {
+          q->elems.push_back(std::move(val));
+        }
+        return h;
+      }
+    } else {
+      const auto bounds = is_outer ? detail::FixedArrayBoundsOf(slot_meta) : std::nullopt;
+      const uint32_t h = hvl_heap.AllocDynArray(
+          is_leaf ? elem_w : 64u, is_leaf ? elem_sg : false, false, 0u, false,
+          bounds ? bounds->first : 0, bounds ? bounds->second : false, is_h, offs, elem_cap, ek,
+          ekinds);
+      if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
+        da->elems = std::move(vals);
+        return h;
+      }
+    }
+    ReportHeapLimitIfExceeded();
+    return 0u;
+  };
+  return Logic4::FromU64(64u, build_dim(build_dim, start_dim, *prefix), false);
+}
+
+bool Kernel::Impl::WritebackContainerToFixedArray(const ir::SimDesign& design, StateBuffer& state,
+                                                  const ir::IrLvalue& lv,
+                                                  const ir::LocalSlotMeta& slot_meta,
+                                                  const Logic4& src_handle,
+                                                  const std::vector<Logic4>& caller_locals,
+                                                  uint64_t now, uint32_t rec_depth) {
+  const auto* alv = ir::GetBoxedIf<ir::ArrayLval>(lv.target);
+  if (alv == nullptr || alv->slice.has_value()) {
+    return false;
+  }
+  const ArrayId ra = ResolveActiveArray(alv->array);
+  if (!ra.IsValid() || ra.Index() >= design.arrays.size()) {
+    return false;
+  }
+  const ir::SimArray& arr = design.arrays[ra.Index()];
+  if (alv->indices.size() >= arr.dims.size() ||
+      (slot_meta.hvl_kind != ir::HvlKind::kQueue && slot_meta.hvl_kind != ir::HvlKind::kDynArray)) {
+    return false;
+  }
+  const auto prefix =
+      EvalArrayPrefixLinear(*this, design, state, arr, alv->indices, caller_locals, now, rec_depth);
+  if (!prefix.has_value()) {
+    return true;
+  }
+  const size_t start_dim = alv->indices.size();
+  const auto write_dim = [&](auto&& rec, size_t d, uint32_t lin_prefix, uint32_t h,
+                             ir::HvlKind ck) -> void {
+    if (h == 0u) {
+      return;
+    }
+    const QueueSlot* q = (ck == ir::HvlKind::kQueue) ? hvl_heap.GetQueue(h) : nullptr;
+    const DynArraySlot* da = (q == nullptr) ? hvl_heap.GetDynArray(h) : nullptr;
+    if (q == nullptr && da == nullptr && ck != ir::HvlKind::kQueue) {
+      q = hvl_heap.GetQueue(h);
+    }
+    const size_t src_n = (q != nullptr) ? q->elems.size() : (da != nullptr ? da->elems.size() : 0u);
+    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(arr.dims[d].count, src_n));
+    const bool is_leaf = (d + 1u == arr.dims.size());
+    for (uint32_t i = 0u; i < count; ++i) {
+      const HvlValue& ev = (q != nullptr) ? q->elems[i] : da->elems[i];
+      const uint32_t lin = lin_prefix * arr.dims[d].count + i;
+      if (is_leaf) {
+        Logic4 val = ResizeForAssign(ev.bits, arr.elem_width, arr.elem_signed);
+        if (!arr.elem_four_state) {
+          val = val.ToTwoState();
+        }
+        CommitArrayWrite(state, ra, lin, val);
+      } else {
+        rec(rec, d + 1u, lin, ev.AsHandle(), InnerSeqKind(slot_meta, d == start_dim));
+      }
+    }
+  };
+  write_dim(write_dim, start_dim, *prefix, static_cast<uint32_t>(src_handle.ToU64().value_or(0)),
+            slot_meta.hvl_kind);
+  return true;
+}
+
 Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
     const ir::SimDesign& design, const StateBuffer& state, const ir::FuncCallIrExpr& call,
     const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth,
@@ -40,127 +384,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
   if (sync_call_depth == 0u) {
     sync_loop_iters = 0u;
   }
-  struct ScopedSyncCall {
-    uint32_t& depth;
-    explicit ScopedSyncCall(uint32_t& d) noexcept : depth(d) { ++depth; }
-    ~ScopedSyncCall() noexcept { --depth; }
-  } call_guard{sync_call_depth};
-
-  std::vector<Logic4> flocs;
-  flocs.reserve(sub.locals.size());
-  for (const ir::LocalSlotMeta& m : sub.locals) {
-    flocs.push_back(AllocInitialLocalValue(m));
-  }
-
-  // Bind input & inout/ref argument values.
-  for (size_t i = 0; i < sub.args.size() && i < call.args.size(); ++i) {
-    if (NeedsArgumentValue(sub.args[i].dir, *call.args[i])) {
-      const EvalVal av = EvalExpr(design, state, *call.args[i], caller_locals, now, rec_depth + 1,
-                                  sub.args[i].width);
-      if (ShouldHaltExecution()) {
-        return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
-      }
-      const uint32_t slot = sub.args[i].local_slot;
-      if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
-        flocs[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
-      } else if (sub.args[i].is_real) {
-        const double rv = EvalValAsDouble(av);
-        flocs[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);
-      } else if (slot < sub.locals.size() && sub.args[i].dir != ir::ArgDir::kRef &&
-                 (sub.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
-                  sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
-                  sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
-        flocs[slot] = CloneContainerIfNeeded(
-            sub.locals[slot].hvl_kind, ResolveReceiverHvlKind(design, av, *call.args[i]), av.logic,
-            sub.locals[slot].queue_capacity, detail::FixedArrayBoundsOf(sub.locals[slot]));
-      } else {
-        flocs[slot] = ResizeForAssign(av.logic, sub.args[i].width, sub.args[i].is_signed);
-      }
-    }
-  }
-
   const auto& effective_lvals =
       (override_arg_lvals != nullptr) ? *override_arg_lvals : call.arg_lvals;
-  const auto captured_out_targets =
-      CaptureOutTargets(sub, effective_lvals, design, state, caller_locals, now, rec_depth + 1);
-  const auto ref_bindings = BuildRefBindings(sub, effective_lvals, caller_locals_for_calls_,
-                                             std::nullopt, design, state, now);
-
-  bool returned = false;
-  bool broke = false;
-  bool continued = false;
-  std::vector<uint32_t> flocs_shared_cells;
-  const auto* saved_local_metas = current_local_metas_;
-  std::vector<Logic4>* saved_caller_locs = caller_locals_for_calls_;
-  const std::vector<Logic4>* saved_locals_base = current_locals_base_;
-  std::vector<uint32_t>* saved_shared_cells = current_shared_cells_;
-  const bool proc_before = current_proc_.IsValid() && current_proc_.Index() < procs.size();
-  const bool saved_caller_is_proc =
-      proc_before && saved_caller_locs == &procs[current_proc_.Index()].locals;
-  const bool saved_base_is_proc =
-      proc_before && saved_locals_base == &procs[current_proc_.Index()].locals;
-  const bool saved_shared_is_proc =
-      proc_before && saved_shared_cells == &procs[current_proc_.Index()].shared_local_cells;
-  const std::string_view saved_sub_path = current_subprogram_full_path_;
-  const std::optional<uint32_t> saved_sub_id = current_subprogram_id_;
-  const ScopeId saved_exec_scope = current_exec_scope_;
-  const auto* saved_refs = active_ref_bindings_;
-  const ObjectId saved_this = current_this_;
-  current_local_metas_ = &sub.locals;
-  caller_locals_for_calls_ = &flocs;
-  current_locals_base_ = &flocs;
-  current_shared_cells_ = &flocs_shared_cells;
-  current_subprogram_full_path_ = sub.full_path;
-  current_subprogram_id_ = call.subprogram_id;
-  if (sub.owner_scope.IsValid()) {
-    current_exec_scope_ = sub.owner_scope;
-  }
-  if (callee_this.has_value()) {
-    current_this_ = *callee_this;
-  }
-  active_ref_bindings_ = ref_bindings.empty() ? nullptr : &ref_bindings;
-  {
-    const ScopedTemplateContext tmpl_guard(*this, std::span<const SignalId>{},
-                                           std::span<const ArrayId>{});
-    for (const ir::IrStmtPtr& st : sub.body) {
-      ExecSyncStmt(design, state, *st, sub, flocs, now, rec_depth + 1, returned, broke, continued);
-      if (returned || ShouldHaltExecution()) {
-        break;
-      }
-    }
-  }
-  if (!flocs_shared_cells.empty()) {
-    flocs = SnapshotEffectiveLocals(flocs, flocs_shared_cells);
-  }
-  const bool proc_after = current_proc_.IsValid() && current_proc_.Index() < procs.size();
-  active_ref_bindings_ = saved_refs;
-  current_this_ = saved_this;
-  current_exec_scope_ = saved_exec_scope;
-  current_subprogram_id_ = saved_sub_id;
-  current_subprogram_full_path_ = saved_sub_path;
-  current_shared_cells_ = (saved_shared_is_proc && proc_after)
-                              ? &procs[current_proc_.Index()].shared_local_cells
-                              : saved_shared_cells;
-  current_locals_base_ =
-      (saved_base_is_proc && proc_after) ? &procs[current_proc_.Index()].locals : saved_locals_base;
-  caller_locals_for_calls_ = (saved_caller_is_proc && proc_after)
-                                 ? &procs[current_proc_.Index()].locals
-                                 : saved_caller_locs;
-  current_local_metas_ = saved_local_metas;
-  if (ShouldHaltExecution()) {
+  std::vector<Logic4> flocs;
+  if (!RunSyncSubprogram(*this, design, state, call.subprogram_id, call.args, effective_lvals,
+                         caller_locals, nullptr, flocs, now, rec_depth, true, callee_this)) {
     return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
   }
-
-  // Writeback `output` / `inout` arguments to caller (`ref` mutated caller live!).
-  if (!captured_out_targets.empty() &&
-      (mut_state_for_calls_ != nullptr || caller_locals_for_calls_ != nullptr)) {
-    std::vector<Logic4> dummy_locs;
-    std::vector<Logic4>& clocs =
-        (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : dummy_locs;
-    CommitCapturedOutArgs(design, mut_state_for_calls_, state, sub, captured_out_targets, flocs,
-                          clocs, now, current_proc_);
-  }
-
   if (sub.returns_void || sub.return_slot >= flocs.size()) {
     return EvalVal{
         .is_string = false, .logic = Logic4::Zero(1), .runtime_hvl_kind = ir::HvlKind::kNone};
@@ -404,88 +634,10 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             if (!CheckRecursionDepth(nested.full_path, stmt.loc)) {
               return;
             }
-            struct ScopedNestedCall {
-              uint32_t& depth;
-              explicit ScopedNestedCall(uint32_t& d) noexcept : depth(d) { ++depth; }
-              ~ScopedNestedCall() noexcept { --depth; }
-            } nested_guard{sync_call_depth};
             std::vector<Logic4> nlocs;
-            nlocs.reserve(nested.locals.size());
-            for (const ir::LocalSlotMeta& m : nested.locals) {
-              nlocs.push_back(AllocInitialLocalValue(m));
-            }
-            for (size_t i = 0; i < nested.args.size() && i < node.args.size(); ++i) {
-              if (NeedsArgumentValue(nested.args[i].dir, *node.args[i])) {
-                const EvalVal av = EvalExpr(design, state, *node.args[i], locals, now,
-                                            rec_depth + 1, nested.args[i].width);
-                if (ShouldHaltExecution()) {
-                  return;
-                }
-                const uint32_t slot = nested.args[i].local_slot;
-                if (slot >= nlocs.size()) {
-                  continue;
-                }
-                if (nested.locals[slot].hvl_kind == ir::HvlKind::kString) {
-                  nlocs[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
-                } else if (nested.args[i].dir != ir::ArgDir::kRef &&
-                           (nested.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
-                            nested.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
-                            nested.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
-                  nlocs[slot] =
-                      CloneContainerIfNeeded(nested.locals[slot].hvl_kind,
-                                             ResolveReceiverHvlKind(design, av, *node.args[i]),
-                                             av.logic, nested.locals[slot].queue_capacity,
-                                             detail::FixedArrayBoundsOf(nested.locals[slot]));
-                } else if (nested.args[i].is_real) {
-                  const double dv = EvalValAsDouble(av);
-                  nlocs[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);
-                } else {
-                  nlocs[slot] = av.logic.Resize(nested.args[i].width, nested.args[i].is_signed);
-                }
-              }
-            }
-            const auto ncaptured_out = CaptureOutTargets(nested, node.arg_lvals, design, state,
-                                                         locals, now, rec_depth + 1);
-            const auto nrefs =
-                BuildRefBindings(nested, node.arg_lvals, &locals, std::nullopt, design, state, now);
-            bool nr = false;
-            bool nb = false;
-            bool nc = false;
-            std::vector<uint32_t> nlocs_shared;
-            const auto* saved_nested_metas = current_local_metas_;
-            std::vector<Logic4>* saved_nested_caller = caller_locals_for_calls_;
-            const std::vector<Logic4>* saved_nested_base = current_locals_base_;
-            std::vector<uint32_t>* saved_nested_shared = current_shared_cells_;
-            const std::string_view saved_nested_path = current_subprogram_full_path_;
-            const std::optional<uint32_t> saved_nested_sub_id = current_subprogram_id_;
-            const auto* saved_nested_refs = active_ref_bindings_;
-            current_local_metas_ = &nested.locals;
-            caller_locals_for_calls_ = &nlocs;
-            current_locals_base_ = &nlocs;
-            current_shared_cells_ = &nlocs_shared;
-            current_subprogram_full_path_ = nested.full_path;
-            current_subprogram_id_ = node.subprogram_id;
-            active_ref_bindings_ = nrefs.empty() ? nullptr : &nrefs;
-            for (const ir::IrStmtPtr& st : nested.body) {
-              ExecSyncStmt(design, state, *st, nested, nlocs, now, rec_depth + 1, nr, nb, nc);
-              if (nr || ShouldHaltExecution()) {
-                break;
-              }
-            }
-            if (!nlocs_shared.empty()) {
-              nlocs = SnapshotEffectiveLocals(nlocs, nlocs_shared);
-            }
-            active_ref_bindings_ = saved_nested_refs;
-            current_subprogram_id_ = saved_nested_sub_id;
-            current_subprogram_full_path_ = saved_nested_path;
-            current_shared_cells_ = saved_nested_shared;
-            current_locals_base_ = saved_nested_base;
-            caller_locals_for_calls_ = saved_nested_caller;
-            current_local_metas_ = saved_nested_metas;
-            if (!runtime_error.has_value() && !ncaptured_out.empty()) {
-              CommitCapturedOutArgs(design, mut_state_for_calls_, state, nested, ncaptured_out,
-                                    nlocs, locals, now, current_proc_);
-            }
+            (void)RunSyncSubprogram(*this, design, state, node.subprogram_id, node.args,
+                                    node.arg_lvals, locals, &locals, nlocs, now, rec_depth, false,
+                                    std::nullopt);
           }
         } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
           EmitStdout(FormatDisplay(design, state, node, locals, now));
@@ -609,72 +761,6 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
         }
       },
       stmt.node);
-}
-
-void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
-                                  std::vector<Logic4>& locals, const ir::SimDesign& design,
-                                  const StateBuffer& state, uint64_t now, uint32_t rec_depth) {
-  if (lv.slot >= locals.size()) {
-    return;
-  }
-  if (!lv.slice.has_value()) {
-    Logic4 v = ResizeForAssign(rhs, lv.width, lv.is_signed);
-    if (!lv.four_state) {
-      if (!v.IsKnown()) {
-        WarnTwoStateXLoss(design, "local variable", std::nullopt, std::nullopt, v, now);
-      }
-      v = v.ToTwoState();
-    }
-    if (xprop_overlay_ != nullptr) {
-      locals[lv.slot] = std::move(v);
-      RecordXPropOverlayLocalWrite(lv.slot, lv.width, std::nullopt, 0u);
-      return;
-    }
-    Logic4& dst = MutLocalSlot(lv.slot, locals);
-    dst = v;
-    if (&dst != &locals[lv.slot]) {
-      locals[lv.slot] = std::move(v);
-    }
-  } else {
-    const Logic4 cur = ReadLocalSlot(lv.slot, locals);
-    const ResolvedBitSlice r =
-        ResolveBitSliceChain(*lv.slice, cur.Width(), [&](const ir::IrExpr& e) {
-          return EvalExpr(design, state, e, locals, now, rec_depth).logic;
-        });
-    if (r.unknown) {
-      if (IsXPropEnabled(current_proc_)) {
-        const auto tw = static_cast<int64_t>(cur.Width());
-        ApplyXPropUnknownLocalSliceWrite(
-            lv, r.unknown_idx, rhs, r.width, locals,
-            static_cast<uint32_t>(std::clamp<int64_t>(r.clip_lo, 0, tw)),
-            static_cast<uint32_t>(std::clamp<int64_t>(r.clip_hi, 0, tw)), r.lsb);
-      }
-      return;
-    }
-    const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo,
-                                   std::min<int64_t>(r.clip_hi, static_cast<int64_t>(cur.Width())));
-    if (!cl.has_value()) {
-      return;
-    }
-    Logic4 updated = ApplySliceWrite(cur, rhs, r.lsb, r.width, r.clip_lo, r.clip_hi);
-    if (!lv.four_state) {
-      if (!updated.IsKnown()) {
-        WarnTwoStateXLoss(design, "local variable", std::nullopt, std::nullopt, updated, now);
-      }
-      updated = updated.ToTwoState();
-    }
-    if (xprop_overlay_ != nullptr) {
-      locals[lv.slot] = std::move(updated);
-      RecordXPropOverlayLocalWrite(lv.slot, lv.width, static_cast<int64_t>(cl->dst_bit_offset),
-                                   cl->write_width);
-      return;
-    }
-    Logic4& dst = MutLocalSlot(lv.slot, locals);
-    dst = updated;
-    if (&dst != &locals[lv.slot]) {
-      locals[lv.slot] = std::move(updated);
-    }
-  }
 }
 
 }  // namespace svpp::sim

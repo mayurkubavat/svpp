@@ -16,6 +16,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "ir_cache_internal.hpp"
@@ -26,39 +27,21 @@ namespace svpp::sim {
 
 namespace {
 
-using ir_cache_detail::BinReader;
-using ir_cache_detail::BinWriter;
-using ir_cache_detail::kMaxCacheElements;
-using ir_cache_detail::ReadClassDef;
-using ir_cache_detail::ReadClockingBlock;
-using ir_cache_detail::ReadConcurrentAssert;
-using ir_cache_detail::ReadConstraintClass;
-using ir_cache_detail::ReadCount;
-using ir_cache_detail::ReadCovergroup;
-using ir_cache_detail::ReadEnum;
-using ir_cache_detail::ReadEnumDef;
-using ir_cache_detail::ReadOptU32;
-using ir_cache_detail::ReadProcess;
-using ir_cache_detail::ReadProcessTemplate;
-using ir_cache_detail::ReadSignal;
-using ir_cache_detail::ReadStructFieldLayouts;
-using ir_cache_detail::ReadSubprogram;
-using ir_cache_detail::WriteClassDef;
-using ir_cache_detail::WriteClockingBlock;
-using ir_cache_detail::WriteConcurrentAssert;
-using ir_cache_detail::WriteConstraintClass;
-using ir_cache_detail::WriteCovergroup;
-using ir_cache_detail::WriteEnumDef;
-using ir_cache_detail::WriteOptU32;
-using ir_cache_detail::WriteProcess;
-using ir_cache_detail::WriteProcessTemplate;
-using ir_cache_detail::WriteSignal;
-using ir_cache_detail::WriteSortedMap;
-using ir_cache_detail::WriteStructFieldLayouts;
-using ir_cache_detail::WriteSubprogram;
+using namespace ir_cache_detail;
 
 constexpr std::array<uint8_t, 8> kIrCacheMagic = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
 constexpr uint32_t kIrCacheSchemaVersion = 13u;
+
+template <typename Vec, typename Fn>
+Status ReadResultVec(BinReader& r, Vec& out, const char* err, Fn&& fn) {
+  SVPP_ASSIGN_OR_RETURN(const uint32_t n, ReadCount(r, kMaxCacheElements, err));
+  out.reserve(n);
+  for (uint32_t i = 0; i < n && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto item, fn(r));
+    out.push_back(std::move(item));
+  }
+  return OkStatus();
+}
 
 class Sha256State {
  public:
@@ -287,6 +270,22 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
   for (size_t i = 0; i < d.signals.size(); ++i) {
     WriteSignal(w, d.signals[i], sig_layout_idx[i]);
   }
+  std::vector<std::pair<uint32_t, const std::vector<std::pair<int32_t, int32_t>>*>> spd_entries;
+  spd_entries.reserve(d.signal_packed_dims.size());
+  for (const auto& [sid_raw, dims] : d.signal_packed_dims) {
+    spd_entries.emplace_back(sid_raw, &dims);
+  }
+  std::sort(spd_entries.begin(), spd_entries.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  w.U32(static_cast<uint32_t>(spd_entries.size()));
+  for (const auto& [sid_raw, dims] : spd_entries) {
+    w.U32(sid_raw);
+    w.U32(static_cast<uint32_t>(dims->size()));
+    for (const auto& [msb, lsb] : *dims) {
+      w.I32(msb);
+      w.I32(lsb);
+    }
+  }
   w.U32(static_cast<uint32_t>(d.signal_aliases.size()));
   for (const auto& al : d.signal_aliases) {
     w.U32(al.scope.raw);
@@ -494,6 +493,29 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     SVPP_ASSIGN_OR_RETURN(auto s, ReadSignal(r, struct_layouts));
     d.signals.push_back(std::move(s));
   }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nspd,
+                        ReadCount(r, kMaxCacheElements, "invalid signal_packed_dims count"));
+  d.signal_packed_dims.reserve(nspd);
+  for (uint32_t i = 0; i < nspd && r.ok; ++i) {
+    const uint32_t sid_raw = r.U32();
+    SVPP_ASSIGN_OR_RETURN(const uint32_t nd,
+                          ReadCount(r, 64u, "invalid signal_packed_dims dim count"));
+    if (!r.ok || sid_raw >= d.signals.size() || nd < 2u) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "invalid signal_packed_dims entry in IR cache"));
+    }
+    std::vector<std::pair<int32_t, int32_t>> dims;
+    dims.reserve(nd);
+    for (uint32_t j = 0; j < nd && r.ok; ++j) {
+      const int32_t msb = r.I32();
+      const int32_t lsb = r.I32();
+      dims.emplace_back(msb, lsb);
+    }
+    if (!r.ok || !d.signal_packed_dims.emplace(sid_raw, std::move(dims)).second) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "corrupt or duplicate signal_packed_dims entry in IR cache"));
+    }
+  }
   SVPP_ASSIGN_OR_RETURN(const uint32_t nal,
                         ReadCount(r, kMaxCacheElements, "invalid signal_aliases count"));
   d.signal_aliases.reserve(nal);
@@ -568,20 +590,8 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
       net.drivers.push_back(ds);
     }
   }
-  SVPP_ASSIGN_OR_RETURN(const uint32_t nenum,
-                        ReadCount(r, kMaxCacheElements, "invalid enums count"));
-  d.enums.reserve(nenum);
-  for (uint32_t i = 0; i < nenum && r.ok; ++i) {
-    SVPP_ASSIGN_OR_RETURN(auto e, ReadEnumDef(r));
-    d.enums.push_back(std::move(e));
-  }
-  SVPP_ASSIGN_OR_RETURN(const uint32_t ncls,
-                        ReadCount(r, kMaxCacheElements, "invalid classes count"));
-  d.classes.reserve(ncls);
-  for (uint32_t i = 0; i < ncls && r.ok; ++i) {
-    SVPP_ASSIGN_OR_RETURN(auto c, ReadClassDef(r));
-    d.classes.push_back(std::move(c));
-  }
+  SVPP_RETURN_IF_ERROR(ReadResultVec(r, d.enums, "invalid enums count", ReadEnumDef));
+  SVPP_RETURN_IF_ERROR(ReadResultVec(r, d.classes, "invalid classes count", ReadClassDef));
   SVPP_ASSIGN_OR_RETURN(const uint32_t ncbn,
                         ReadCount(r, kMaxCacheElements, "invalid class_by_name count"));
   d.class_by_name.reserve(ncbn);
@@ -589,20 +599,10 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     std::string k = r.Str();
     d.class_by_name.emplace(std::move(k), ClassId(r.U32()));
   }
-  SVPP_ASSIGN_OR_RETURN(const uint32_t ncc,
-                        ReadCount(r, kMaxCacheElements, "invalid constraint_classes count"));
-  d.constraint_classes.reserve(ncc);
-  for (uint32_t i = 0; i < ncc && r.ok; ++i) {
-    SVPP_ASSIGN_OR_RETURN(auto cc, ReadConstraintClass(r));
-    d.constraint_classes.push_back(std::move(cc));
-  }
-  SVPP_ASSIGN_OR_RETURN(const uint32_t ncg,
-                        ReadCount(r, kMaxCacheElements, "invalid covergroups count"));
-  d.covergroups.reserve(ncg);
-  for (uint32_t i = 0; i < ncg && r.ok; ++i) {
-    SVPP_ASSIGN_OR_RETURN(auto cg, ReadCovergroup(r));
-    d.covergroups.push_back(std::move(cg));
-  }
+  SVPP_RETURN_IF_ERROR(ReadResultVec(r, d.constraint_classes, "invalid constraint_classes count",
+                                     ReadConstraintClass));
+  SVPP_RETURN_IF_ERROR(
+      ReadResultVec(r, d.covergroups, "invalid covergroups count", ReadCovergroup));
   SVPP_ASSIGN_OR_RETURN(const uint32_t ncgbn,
                         ReadCount(r, kMaxCacheElements, "invalid covergroup_by_name count"));
   d.covergroup_by_name.reserve(ncgbn);
@@ -610,20 +610,10 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     std::string k = r.Str();
     d.covergroup_by_name.emplace(std::move(k), r.U32());
   }
-  SVPP_ASSIGN_OR_RETURN(const uint32_t ncb,
-                        ReadCount(r, kMaxCacheElements, "invalid clockings count"));
-  d.clockings.reserve(ncb);
-  for (uint32_t i = 0; i < ncb && r.ok; ++i) {
-    SVPP_ASSIGN_OR_RETURN(auto cb, ReadClockingBlock(r));
-    d.clockings.push_back(std::move(cb));
-  }
-  SVPP_ASSIGN_OR_RETURN(const uint32_t nsub,
-                        ReadCount(r, kMaxCacheElements, "invalid subprograms count"));
-  d.subprograms.reserve(nsub);
-  for (uint32_t i = 0; i < nsub && r.ok; ++i) {
-    SVPP_ASSIGN_OR_RETURN(auto sub, ReadSubprogram(r));
-    d.subprograms.push_back(std::move(sub));
-  }
+  SVPP_RETURN_IF_ERROR(
+      ReadResultVec(r, d.clockings, "invalid clockings count", ReadClockingBlock));
+  SVPP_RETURN_IF_ERROR(
+      ReadResultVec(r, d.subprograms, "invalid subprograms count", ReadSubprogram));
   SVPP_ASSIGN_OR_RETURN(const uint32_t nex,
                         ReadCount(r, kMaxCacheElements, "invalid dpi_exports count"));
   d.dpi_exports.resize(nex);
@@ -633,27 +623,11 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     d.dpi_exports[i].subprogram_id = r.U32();
     d.dpi_exports[i].scope = ScopeId(r.U32());
   }
-  SVPP_ASSIGN_OR_RETURN(const uint32_t nas,
-                        ReadCount(r, kMaxCacheElements, "invalid assertions count"));
-  d.assertions.reserve(nas);
-  for (uint32_t i = 0; i < nas && r.ok; ++i) {
-    SVPP_ASSIGN_OR_RETURN(auto a, ReadConcurrentAssert(r));
-    d.assertions.push_back(std::move(a));
-  }
-  SVPP_ASSIGN_OR_RETURN(const uint32_t npt,
-                        ReadCount(r, kMaxCacheElements, "invalid process_templates count"));
-  d.process_templates.reserve(npt);
-  for (uint32_t i = 0; i < npt && r.ok; ++i) {
-    SVPP_ASSIGN_OR_RETURN(auto tmpl, ReadProcessTemplate(r));
-    d.process_templates.push_back(std::move(tmpl));
-  }
-  SVPP_ASSIGN_OR_RETURN(const uint32_t np,
-                        ReadCount(r, kMaxCacheElements, "invalid processes count"));
-  d.processes.reserve(np);
-  for (uint32_t i = 0; i < np && r.ok; ++i) {
-    SVPP_ASSIGN_OR_RETURN(auto p, ReadProcess(r));
-    d.processes.push_back(std::move(p));
-  }
+  SVPP_RETURN_IF_ERROR(
+      ReadResultVec(r, d.assertions, "invalid assertions count", ReadConcurrentAssert));
+  SVPP_RETURN_IF_ERROR(ReadResultVec(r, d.process_templates, "invalid process_templates count",
+                                     ReadProcessTemplate));
+  SVPP_RETURN_IF_ERROR(ReadResultVec(r, d.processes, "invalid processes count", ReadProcess));
   SVPP_ASSIGN_OR_RETURN(const uint32_t nab,
                         ReadCount(r, kMaxCacheElements, "invalid array_bridges count"));
   d.gate_switch.array_bridges.reserve(nab);

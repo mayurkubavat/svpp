@@ -18,13 +18,24 @@ void Lowerer::InstantiateBareDefaultClassSpec(const lang::CompactVector<lang::Sc
   if (ci >= chain.size() || design_.classes.size() >= 32768u) {
     return;
   }
-  const std::string_view pkg =
-      (ci == 1u && (chain[0].name == "$unit" || elab_.packages.contains(chain[0].name)))
-          ? std::string_view(chain[0].name)
-          : std::string_view{};
-  const auto bit = LookupClassByName(chain[ci].name, sidx, pkg);
+  const bool lead_pkg = chain.size() > 1u && chain[0].param_args.empty() &&
+                        (chain[0].name == "$unit" || elab_.packages.contains(chain[0].name));
+  const std::string_view pkg = lead_pkg ? std::string_view(chain[0].name) : std::string_view{};
+  std::string qname;
+  for (size_t k = lead_pkg ? 1u : 0u; k <= ci; ++k) {
+    qname = qname.empty() ? chain[k].name : (qname + "::" + chain[k].name);
+  }
+  if (qname.empty()) {
+    return;
+  }
+  const auto bit = LookupClassByName(qname, sidx, pkg);
   if (!bit.has_value() || bit->Index() >= class_ast_by_id_.size() ||
       bit->Index() >= class_param_envs_.size()) {
+    return;
+  }
+  if (!lead_pkg && chain.size() == 1u && elab_.packages.contains(qname) &&
+      class_owner_inst_by_id_[bit->Index()] == nullptr &&
+      class_pkg_by_id_[bit->Index()] == qname) {
     return;
   }
   const lang::ClassDecl* cls = class_ast_by_id_[bit->Index()];
@@ -32,7 +43,7 @@ void Lowerer::InstantiateBareDefaultClassSpec(const lang::CompactVector<lang::Sc
       !AllClassParamsHaveDefaults(*cls)) {
     return;
   }
-  const std::string& base_name = design_.classes[bit->Index()].name;
+  const std::string base_name = design_.classes[bit->Index()].name;
   const std::string canon =
       FormatCanonicalClassSpecName(base_name, *cls, class_param_envs_[bit->Index()]);
   lang::ClassSpecialization spec;
@@ -46,7 +57,6 @@ void Lowerer::DiscoverInstanceClassSpecs() {
   // `sub #(16) u2()`).
   struct InstScanner {
     Lowerer& self;
-    const lang::ElaboratedInstance& inst;
     std::optional<size_t> sidx;
 
     void RegSpec(std::string_view raw_base, const std::vector<lang::ClassParamArg>& ast_args) {
@@ -55,7 +65,7 @@ void Lowerer::DiscoverInstanceClassSpecs() {
       const auto bit = self.LookupClassByName(raw_base, sidx);
       if (!bit.has_value() || bit->Index() >= self.class_ast_by_id_.size())
         return;
-      const std::string& base_name = self.design_.classes[bit->Index()].name;
+      const std::string base_name = self.design_.classes[bit->Index()].name;
       const lang::ClassDecl* cls = self.class_ast_by_id_[bit->Index()];
       if (!cls || cls->params.empty())
         return;
@@ -105,11 +115,17 @@ void Lowerer::DiscoverInstanceClassSpecs() {
           Expr(a.expr_val.get());
     }
     void Chain(const lang::CompactVector<lang::ScopeSegment>& chain) {
-      for (size_t ci = 0u; ci < chain.size(); ++ci) {
+      const bool lead_pkg =
+          chain.size() > 1u && chain[0].param_args.empty() &&
+          (chain[0].name == "$unit" || self.elab_.packages.contains(chain[0].name));
+      std::string qual;
+      for (size_t ci = lead_pkg ? 1u : 0u; ci < chain.size(); ++ci) {
         const auto& seg = chain[ci];
+        qual = qual.empty() ? seg.name : (qual + "::" + seg.name);
         if (!seg.param_args.empty()) {
           Args(seg.param_args);
-          RegSpec(seg.name, seg.param_args);
+          const std::string bname = lead_pkg ? (chain[0].name + "::" + qual) : qual;
+          RegSpec(bname, seg.param_args);
         } else {
           self.InstantiateBareDefaultClassSpec(chain, ci, sidx);
         }
@@ -288,6 +304,8 @@ void Lowerer::DiscoverInstanceClassSpecs() {
           Type(vd->type), Expr(vd->init.get());
         else if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node))
           Type(td->type);
+        else if (!sidx.has_value() && std::holds_alternative<lang::SubprogramDecl>(item.node))
+          Sub(std::get<lang::SubprogramDecl>(item.node));
         else if (const auto* gif = std::get_if<lang::GenerateIfDecl>(&item.node))
           Items(gif->then_items), Items(gif->else_items);
         else if (const auto* gfor = std::get_if<lang::GenerateForDecl>(&item.node))
@@ -298,7 +316,7 @@ void Lowerer::DiscoverInstanceClassSpecs() {
 
   auto walk_inst = [&](auto&& self, const lang::ElaboratedInstance& inst) -> void {
     const ScopedTempInstScope inst_guard(scopes_, scope_by_elab_, inst_local_classes_, &inst);
-    InstScanner sc{*this, inst, inst_guard.sidx};
+    InstScanner sc{*this, inst_guard.sidx};
     if (inst.decl)
       sc.Items(inst.decl->items);
     for (const lang::ClassDecl* cls : inst.Classes()) {
@@ -335,24 +353,12 @@ void Lowerer::DiscoverInstanceClassSpecs() {
     if (!pdecl)
       continue;
     const ScopedPkgCtx pkg_guard(current_pkg_ctx_, pname);
-    for (const auto& item : pdecl->items)
-      if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
-          td && td->type.kind == lang::BaseTypeKind::kNamed && !td->type.class_param_args.empty()) {
-        const std::string bname = td->type.package_name.empty()
-                                      ? std::string(td->type.type_name)
-                                      : (td->type.package_name + "::" + td->type.type_name);
-        InstantiateNestedClassSpec(bname, td->type.class_param_args);
-      }
+    InstScanner sc{*this, std::nullopt};
+    sc.Items(pdecl->items);
   }
   const ScopedPkgCtx pkg_guard(current_pkg_ctx_, std::string{});
-  for (const auto& item : unit_items_)
-    if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
-        td && td->type.kind == lang::BaseTypeKind::kNamed && !td->type.class_param_args.empty()) {
-      const std::string bname = td->type.package_name.empty()
-                                    ? std::string(td->type.type_name)
-                                    : (td->type.package_name + "::" + td->type.type_name);
-      InstantiateNestedClassSpec(bname, td->type.class_param_args);
-    }
+  InstScanner unit_sc{*this, std::nullopt};
+  unit_sc.Items(unit_items_);
 }
 
 void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
@@ -364,7 +370,7 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
   if (!bit.has_value() || bit->Index() >= class_ast_by_id_.size()) {
     return;
   }
-  const std::string& canon_base = design_.classes[bit->Index()].name;
+  const std::string canon_base = design_.classes[bit->Index()].name;
   const lang::ClassDecl* base_cls = class_ast_by_id_[bit->Index()];
   if (base_cls == nullptr || base_cls->params.empty()) {
     return;
@@ -767,6 +773,36 @@ std::optional<uint32_t> Lowerer::TryResolveScopedClassMethod(const lang::IdentEx
     cur = cdef.base_class;
   }
   return std::nullopt;
+}
+
+Result<std::optional<uint32_t>> Lowerer::TryResolveStaticMethodOnHandle(const lang::MemberExpr& mem,
+                                                                        std::optional<size_t> sidx,
+                                                                        const LocalFrameBuilder* fb,
+                                                                        SourceLoc loc) const {
+  const ir::SimClassDef* cdef = ResolveExprClassDef(*mem.base, sidx, fb);
+  if (cdef == nullptr)
+    return std::optional<uint32_t>{std::nullopt};
+  SVPP_RETURN_IF_ERROR(CheckMethodAccess(*cdef, mem.member, loc));
+  // IEEE 1800-2023 §8.9: Static methods invoked via a class handle dispatch statically.
+  if (const auto smit = cdef->static_methods.find(mem.member); smit != cdef->static_methods.end())
+    if (const auto vit = cdef->vtable.find(mem.member);
+        vit == cdef->vtable.end() || vit->second == smit->second)
+      return std::optional<uint32_t>{smit->second};
+  return std::optional<uint32_t>{std::nullopt};
+}
+
+Result<std::optional<ir::IrStmtPtr>> Lowerer::TryLowerStaticHandleMethodStmt(
+    const lang::CallExpr& call, const lang::MemberExpr& mem, std::optional<size_t> sidx,
+    LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc) {
+  SVPP_ASSIGN_OR_RETURN(const std::optional<uint32_t> static_id,
+                        TryResolveStaticMethodOnHandle(mem, sidx, fb, loc));
+  if (!static_id.has_value())
+    return std::optional<ir::IrStmtPtr>{std::nullopt};
+  ir::TaskCallIrStmt tc{.subprogram_id = *static_id};
+  SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*static_id, call.args, call.arg_names, sidx, fb,
+                                            pkg_ctx, loc, tc.args, tc.arg_lvals));
+  return std::optional<ir::IrStmtPtr>{
+      std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = loc})};
 }
 
 }  // namespace svpp::frontend::detail

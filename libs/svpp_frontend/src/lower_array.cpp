@@ -442,20 +442,39 @@ void Lowerer::BindStaticProcessArray(ir::SimSignal& signal, const lang::RangeDim
 Result<bool> Lowerer::BindBlockArray(const lang::VarDecl& var, lang::ResolvedType type, size_t sidx,
                                      LocalFrameBuilder& fb, ir::BlockIrStmt& block) {
   lang::ElaboratedSignal signal;
+  const auto* td_udims =
+      type.unpacked_dims.empty() ? EffectiveUnpackedDims(var.type, nullptr, sidx) : nullptr;
+  for (const auto* dims : {&var.unpacked_dims, td_udims}) {
+    if (dims == nullptr) {
+      continue;
+    }
+    for (const auto& d : *dims) {
+      if (!d.msb ||
+          (d.kind != lang::RangeDim::Kind::kSize && d.kind != lang::RangeDim::Kind::kRange)) {
+        return false;
+      }
+      SVPP_ASSIGN_OR_RETURN(const auto b, FixedArrayBounds(d, sidx, var.loc));
+      signal.unpacked_dims.push_back(lang::ResolvedUnpackedDim{
+          .kind = d.kind, .left = b.left, .right = b.right, .count = b.count});
+    }
+  }
+  signal.unpacked_dims.insert(signal.unpacked_dims.end(), type.unpacked_dims.begin(),
+                              type.unpacked_dims.end());
+  type.unpacked_dims.clear();
   uint32_t total = 1;
-  for (const auto& d : var.unpacked_dims) {
-    if (!d.msb ||
-        (d.kind != lang::RangeDim::Kind::kSize && d.kind != lang::RangeDim::Kind::kRange)) {
+  for (const auto& d : signal.unpacked_dims) {
+    if ((d.kind != lang::RangeDim::Kind::kSize && d.kind != lang::RangeDim::Kind::kRange) ||
+        d.count == 0u) {
       return false;
     }
-    SVPP_ASSIGN_OR_RETURN(const auto bounds, FixedArrayBounds(d, sidx, var.loc));
-    if (bounds.count > std::numeric_limits<uint32_t>::max() / total) {
+    if (d.count > std::numeric_limits<uint32_t>::max() / total) {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration, "unpacked array bounds overflow", var.loc));
     }
-    total *= bounds.count;
-    signal.unpacked_dims.push_back(lang::ResolvedUnpackedDim{
-        .kind = d.kind, .left = bounds.left, .right = bounds.right, .count = bounds.count});
+    total *= d.count;
+  }
+  if (signal.unpacked_dims.empty()) {
+    return false;
   }
   // The SDK reports field widths per element. Give each unpacked member
   // its own storage before calculating the enclosing structure offsets.

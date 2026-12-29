@@ -174,6 +174,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
       ir::FuncCallIrExpr ctor =
           BuildEvaluatedMethodCall(design, state, *cdef.constructor_id, oid, ne.args,
                                    ne.default_arg_mask, locals, now, rec_depth);
+      if (ShouldHaltExecution()) {
+        return mk_handle(0u);
+      }
       (void)EvalPureOrMutatingFunc(design, state, ctor, locals, now, rec_depth + 1, nullptr, oid);
     }
     return mk_handle(oid.raw);

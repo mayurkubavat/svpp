@@ -604,45 +604,64 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
       uint32_t fixed_arr_sz = 0u;
       int64_t fixed_arr_lo = 0;
       bool fixed_arr_desc = false;
-      if (!vd->unpacked_dims.empty()) {
-        const lang::RangeDim& ud = vd->unpacked_dims[0];
-        if (ud.kind == lang::RangeDim::Kind::kQueue) {
+      const auto* td_ud = EffectiveUnpackedDims(vd->type, nullptr, std::nullopt);
+      const auto& eff_udims = *EffectiveUnpackedDims(vd->type, &vd->unpacked_dims, std::nullopt);
+      const size_t td_n = !rt.unpacked_dims.empty() ? rt.unpacked_dims.size()
+                                                    : (td_ud != nullptr ? td_ud->size() : 0u);
+      const size_t total_udims = vd->unpacked_dims.size() + td_n;
+      const bool use_rt_udim = vd->unpacked_dims.empty() && !rt.unpacked_dims.empty();
+      if (use_rt_udim || !eff_udims.empty()) {
+        const auto dkind = use_rt_udim ? rt.unpacked_dims[0].kind : eff_udims[0].kind;
+        lang::RangeDim assoc_ud;
+        if (use_rt_udim && dkind == lang::RangeDim::Kind::kAssociative) {
+          assoc_ud.kind = dkind;
+          assoc_ud.assoc_key_type = rt.unpacked_dims[0].assoc_key_type;
+        }
+        if (dkind == lang::RangeDim::Kind::kQueue) {
           hk = ir::HvlKind::kQueue;
-        } else if (ud.kind == lang::RangeDim::Kind::kDynamic) {
+        } else if (dkind == lang::RangeDim::Kind::kDynamic) {
           hk = ir::HvlKind::kDynArray;
-        } else if (const auto aki = TryResolveAssocKeyDim(ud); aki.has_value()) {
+        } else if (const auto aki = TryResolveAssocKeyDim(use_rt_udim ? assoc_ud : eff_udims[0]);
+                   aki.has_value()) {
           hk = ir::HvlKind::kAssocArray;
           key_is_str = aki->is_string;
           key_w = aki->key_width;
           key_sg = aki->key_signed;
           key_cid = aki->key_class_id;
           key_eid = aki->key_enum_id;
-        } else if (!is_unit && ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
+        } else if (!is_unit && use_rt_udim &&
+                   (dkind == lang::RangeDim::Kind::kSize ||
+                    dkind == lang::RangeDim::Kind::kRange)) {
+          const auto& d0 = rt.unpacked_dims[0];
           hk = ir::HvlKind::kDynArray;
-          const auto n = EvalStaticI64(*ud.msb, scopes_.size()).value_or(0);
+          fixed_arr_sz = std::min<uint32_t>(d0.count, 1'048'576u);
+          fixed_arr_lo = std::min(d0.left, d0.right);
+          fixed_arr_desc = (d0.left > d0.right);
+        } else if (!is_unit && !use_rt_udim && dkind == lang::RangeDim::Kind::kSize &&
+                   eff_udims[0].msb != nullptr) {
+          hk = ir::HvlKind::kDynArray;
+          const auto n = EvalStaticI64(*eff_udims[0].msb, scopes_.size()).value_or(0);
           fixed_arr_sz = static_cast<uint32_t>(std::clamp<int64_t>(n, 0, 1'048'576));
-        } else if (!is_unit && ud.kind == lang::RangeDim::Kind::kRange && ud.msb != nullptr &&
-                   ud.lsb != nullptr) {
+        } else if (!is_unit && !use_rt_udim && dkind == lang::RangeDim::Kind::kRange &&
+                   eff_udims[0].msb != nullptr && eff_udims[0].lsb != nullptr) {
           hk = ir::HvlKind::kDynArray;
-          const int64_t l = EvalStaticI64(*ud.msb, scopes_.size()).value_or(0);
-          const int64_t r = EvalStaticI64(*ud.lsb, scopes_.size()).value_or(0);
+          const int64_t l = EvalStaticI64(*eff_udims[0].msb, scopes_.size()).value_or(0);
+          const int64_t r = EvalStaticI64(*eff_udims[0].lsb, scopes_.size()).value_or(0);
           const uint64_t diff = (l >= r) ? (static_cast<uint64_t>(l) - static_cast<uint64_t>(r))
                                          : (static_cast<uint64_t>(r) - static_cast<uint64_t>(l));
           fixed_arr_sz = static_cast<uint32_t>(std::min<uint64_t>(diff, 1'048'575u) + 1u);
           fixed_arr_lo = std::min(l, r);
           fixed_arr_desc = (l > r);
         }
-        if (is_unit && (vd->unpacked_dims.size() != 1 ||
-                        (hk != ir::HvlKind::kQueue && hk != ir::HvlKind::kDynArray &&
-                         hk != ir::HvlKind::kAssocArray))) {
-          RecordLowerError(
-              Error::Make(
-                  ErrorCode::kUnsupportedConstruct,
-                  fmt::format(
-                      "fixed or multidimensional compilation-unit array '{}' is unsupported",
-                      vd->name),
-                  vd->loc),
-              DiagnosticCode::kParseUnsupportedConstruct);
+        if (is_unit &&
+            (total_udims != 1u || (hk != ir::HvlKind::kQueue && hk != ir::HvlKind::kDynArray &&
+                                   hk != ir::HvlKind::kAssocArray))) {
+          RecordLowerError(Error::Make(ErrorCode::kUnsupportedConstruct,
+                                       fmt::format("fixed or multidimensional compilation-unit "
+                                                   "array '{}' is unsupported",
+                                                   vd->name),
+                                       vd->loc),
+                           DiagnosticCode::kParseUnsupportedConstruct);
           continue;
         }
       }
@@ -686,14 +705,13 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
           .hvl_elem_is_string = (rt.kind == lang::BaseTypeKind::kString),
           .hvl_elem_is_real = is_real && hk != ir::HvlKind::kNone,
           .hvl_elem_kind =
-              vd->unpacked_dims.size() == 1u && ClassifyHvlKind(rt, {}) == ir::HvlKind::kProcess
+              total_udims == 1u && ClassifyHvlKind(rt, {}) == ir::HvlKind::kProcess
                   ? ir::HvlKind::kProcess
                   : LookupInnerElemHvlKind(vd->type, vd->unpacked_dims, std::nullopt),
           .hvl_elem_width = rt.width,
           .hvl_elem_signed = rt.is_signed,
           .hvl_elem_four_state = rt.four_state,
-          .queue_capacity = QueueCapacity(
-              *EffectiveUnpackedDims(vd->type, &vd->unpacked_dims, std::nullopt), scopes_.size()),
+          .queue_capacity = OuterQueueCapacity(vd->type, vd->unpacked_dims, std::nullopt),
           .elem_queue_capacity = InnerQueueCapacity(vd->type, vd->unpacked_dims, std::nullopt),
           .fixed_array_size = fixed_arr_sz,
           .fixed_array_lo = fixed_arr_lo,
@@ -708,8 +726,11 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
           .is_real = is_real && hk == ir::HvlKind::kNone,
           .is_shortreal = rt.is_shortreal,
       });
-      if (vd->unpacked_dims.size() == 1u) {
-        BindStaticProcessArray(design_.signals.back(), vd->unpacked_dims[0], scopes_.size());
+      if (hk == ir::HvlKind::kNone && rt.packed_dims.size() >= 2u) {
+        design_.signal_packed_dims.emplace(sid.raw, rt.packed_dims);
+      }
+      if (total_udims == 1u && eff_udims.size() == 1u) {
+        BindStaticProcessArray(design_.signals.back(), eff_udims[0], scopes_.size());
       }
       if (root_scope.IsValid() && root_scope.Index() < scopes_.size()) {
         scopes_[root_scope.Index()].signal_types.emplace(

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -122,12 +123,28 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
                                     bool is_port, bool esig_is_borrowed) {
   ScopeContext& ctx = scopes_[ctx_idx];
   std::string full_path = JoinHierPath(design_.scopes[ctx.scope_id.Index()].full_path, esig.name);
-  const lang::ResolvedType* sig_type_ptr = InternScopeType(esig.type, esig_is_borrowed);
+  std::vector<lang::ResolvedUnpackedDim> merged_udims;
+  const std::vector<lang::ResolvedUnpackedDim>* udims_ptr = &esig.unpacked_dims;
+  lang::ResolvedType stripped_type;
+  const lang::ResolvedType* eff_type_in = &esig.type;
+  bool eff_borrowed = esig_is_borrowed;
+  if (!esig.type.unpacked_dims.empty()) {
+    merged_udims = esig.unpacked_dims;
+    merged_udims.insert(merged_udims.end(), esig.type.unpacked_dims.begin(),
+                        esig.type.unpacked_dims.end());
+    udims_ptr = &merged_udims;
+    stripped_type = esig.type;
+    stripped_type.unpacked_dims.clear();
+    eff_type_in = &stripped_type;
+    eff_borrowed = false;
+  }
+  const auto& eff_udims = *udims_ptr;
+  const lang::ResolvedType* sig_type_ptr = InternScopeType(*eff_type_in, eff_borrowed);
   const lang::ResolvedType& sig_type = *sig_type_ptr;
-  ir::HvlKind hvl_kind = ClassifyHvlKind(sig_type, esig.unpacked_dims, ctx_idx);
+  ir::HvlKind hvl_kind = ClassifyHvlKind(sig_type, eff_udims, ctx_idx);
   ir::HvlKind inner_hvl_kind = ir::HvlKind::kNone;
-  if (esig.unpacked_dims.size() >= 2u) {
-    const lang::RangeDim::Kind dk = esig.unpacked_dims[1].kind;
+  if (eff_udims.size() >= 2u) {
+    const lang::RangeDim::Kind dk = eff_udims[1].kind;
     if (dk == lang::RangeDim::Kind::kQueue) {
       inner_hvl_kind = ir::HvlKind::kQueue;
     } else if (dk == lang::RangeDim::Kind::kDynamic) {
@@ -146,12 +163,12 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   int64_t fixed_arr_lo = 0;
   bool fixed_arr_desc = false;
   const bool outer_is_fixed_unpacked =
-      !esig.unpacked_dims.empty() && (esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kRange ||
-                                      esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kSize);
+      !eff_udims.empty() && (eff_udims[0].kind == lang::RangeDim::Kind::kRange ||
+                             eff_udims[0].kind == lang::RangeDim::Kind::kSize);
   if (outer_is_fixed_unpacked &&
       (inner_hvl_kind != ir::HvlKind::kNone || hvl_kind == ir::HvlKind::kString ||
        hvl_kind == ir::HvlKind::kClassObject)) {
-    const lang::ResolvedUnpackedDim& d0 = esig.unpacked_dims[0];
+    const lang::ResolvedUnpackedDim& d0 = eff_udims[0];
     hvl_kind = ir::HvlKind::kDynArray;
     fixed_arr_sz = std::max<uint32_t>(1u, d0.count);
     fixed_arr_lo = std::min(d0.left, d0.right);
@@ -161,11 +178,11 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   // Fixed dimensions retain the element kind, unlike queues and associative arrays.
   // Allocate a slot per process handle so bounds, indexing and null initialization are preserved.
   const bool process_elem = hvl_kind == ir::HvlKind::kProcess;
-  if (!esig.unpacked_dims.empty() && (hvl_kind == ir::HvlKind::kNone || process_elem)) {
+  if (!eff_udims.empty() && (hvl_kind == ir::HvlKind::kNone || process_elem)) {
     const ArrayId aid(static_cast<uint32_t>(design_.arrays.size()));
     std::vector<ir::ArrayDimInfo> dims;
     uint32_t total = 1;
-    for (const lang::ResolvedUnpackedDim& d : esig.unpacked_dims) {
+    for (const lang::ResolvedUnpackedDim& d : eff_udims) {
       dims.push_back(ir::ArrayDimInfo{.left = d.left, .right = d.right, .count = d.count});
       total *= std::max<uint32_t>(1, d.count);
     }
@@ -218,11 +235,10 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
     cgid = LookupCovergroupByName(sig_type.type_name, ctx_idx);
   }
   AssocKeyInfo aki_val;
-  if (!esig.unpacked_dims.empty() &&
-      esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kAssociative) {
+  if (!eff_udims.empty() && eff_udims[0].kind == lang::RangeDim::Kind::kAssociative) {
     lang::RangeDim assoc_ud;
     assoc_ud.kind = lang::RangeDim::Kind::kAssociative;
-    assoc_ud.assoc_key_type = esig.unpacked_dims[0].assoc_key_type;
+    assoc_ud.assoc_key_type = eff_udims[0].assoc_key_type;
     if (const auto aki = TryResolveAssocKeyDim(assoc_ud, ctx_idx); aki.has_value()) {
       aki_val = *aki;
     }
@@ -256,7 +272,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .hvl_elem_is_string = (sig_type.kind == lang::BaseTypeKind::kString),
       .hvl_elem_is_real =
           (sig_type.kind == lang::BaseTypeKind::kReal && hvl_kind != ir::HvlKind::kNone),
-      .hvl_elem_kind = esig.unpacked_dims.size() == 1u &&
+      .hvl_elem_kind = eff_udims.size() == 1u &&
                                ClassifyHvlKind(sig_type, {}, ctx_idx) == ir::HvlKind::kProcess
                            ? ir::HvlKind::kProcess
                            : inner_hvl_kind,
@@ -281,6 +297,9 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .is_shortreal = sig_type.is_shortreal,
       .is_user_nettype = sig_type.is_user_nettype,
   });
+  if (hvl_kind == ir::HvlKind::kNone && sig_type.packed_dims.size() >= 2u) {
+    design_.signal_packed_dims.emplace(sid.raw, sig_type.packed_dims);
+  }
   if (nk != NetKind::kVar) {
     (void)EnsureBackingNet(sid);
   }
@@ -288,6 +307,239 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   design_.InsertSignalPath(sid);
   ctx.signals.emplace(esig.name, sid);
   ctx.signal_types.emplace(esig.name, sig_type_ptr);
+}
+
+Lowerer::ClassFieldUnpackedInfo Lowerer::ResolveClassFieldUnpackedDims(
+    const lang::VarDecl& f, const lang::ResolvedType& frt, std::optional<size_t> owner_sidx,
+    size_t eval_sidx) {
+  ClassFieldUnpackedInfo out;
+  out.hk = ClassifyHvlKind(frt, {}, owner_sidx);
+
+  auto push_resolved_dim = [&](const lang::ResolvedUnpackedDim& d,
+                               std::optional<size_t> assoc_sidx) {
+    ir::ClassFieldDim cfd;
+    if (d.kind == lang::RangeDim::Kind::kDynamic) {
+      cfd.kind = ir::HvlKind::kDynArray;
+    } else if (d.kind == lang::RangeDim::Kind::kQueue) {
+      cfd.kind = ir::HvlKind::kQueue;
+    } else if (d.kind == lang::RangeDim::Kind::kAssociative) {
+      cfd.kind = ir::HvlKind::kAssocArray;
+      lang::RangeDim assoc_ud;
+      assoc_ud.kind = lang::RangeDim::Kind::kAssociative;
+      assoc_ud.assoc_key_type = d.assoc_key_type;
+      if (const auto aki = TryResolveAssocKeyDim(assoc_ud, assoc_sidx); aki.has_value()) {
+        cfd.key_is_string = aki->is_string;
+        cfd.key_width = aki->key_width;
+        cfd.key_signed = aki->key_signed;
+        cfd.key_class_id = aki->key_class_id;
+        cfd.key_enum_id = aki->key_enum_id;
+      }
+    } else {
+      cfd.kind = ir::HvlKind::kDynArray;
+      cfd.fixed_size = std::min<uint32_t>(d.count, 1'048'576u);
+      cfd.fixed_lo = std::min(d.left, d.right);
+      cfd.fixed_descending = (d.left > d.right);
+    }
+    out.fm_udims.push_back(cfd);
+    out.resolved_udims.push_back(d);
+  };
+
+  auto push_ast_dim = [&](const lang::RangeDim& ud, std::optional<size_t> d_owner_sidx,
+                          size_t d_eval_sidx, const lang::ResolvedUnpackedDim* pre_resolved) {
+    ir::ClassFieldDim cfd;
+    lang::ResolvedUnpackedDim rud{.kind = ud.kind};
+    if (ud.kind == lang::RangeDim::Kind::kDynamic) {
+      cfd.kind = ir::HvlKind::kDynArray;
+    } else if (ud.kind == lang::RangeDim::Kind::kQueue) {
+      cfd.kind = ir::HvlKind::kQueue;
+      cfd.queue_capacity = QueueCapacity(std::span<const lang::RangeDim>(&ud, 1u), d_eval_sidx);
+    } else if (const auto aki = TryResolveAssocKeyDim(ud, d_owner_sidx); aki.has_value()) {
+      cfd.kind = ir::HvlKind::kAssocArray;
+      cfd.key_is_string = aki->is_string;
+      cfd.key_width = aki->key_width;
+      cfd.key_signed = aki->key_signed;
+      cfd.key_class_id = aki->key_class_id;
+      cfd.key_enum_id = aki->key_enum_id;
+      rud.assoc_key_type = ud.assoc_key_type;
+    } else {
+      cfd.kind = ir::HvlKind::kDynArray;
+      if (pre_resolved != nullptr &&
+          (pre_resolved->kind == lang::RangeDim::Kind::kSize ||
+           pre_resolved->kind == lang::RangeDim::Kind::kRange) &&
+          pre_resolved->count > 0u) {
+        cfd.fixed_size = std::min<uint32_t>(pre_resolved->count, 1'048'576u);
+        cfd.fixed_lo = std::min(pre_resolved->left, pre_resolved->right);
+        cfd.fixed_descending = (pre_resolved->left > pre_resolved->right);
+        rud = *pre_resolved;
+      } else if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
+        const auto n = EvalStaticI64(*ud.msb, d_eval_sidx);
+        const auto cnt = n.has_value()
+                             ? static_cast<uint32_t>(std::clamp<int64_t>(*n, 0, 1'048'576))
+                             : 1u;
+        cfd.fixed_size = cnt;
+        rud.left = 0;
+        rud.right = (cnt > 0u) ? static_cast<int32_t>(cnt - 1u) : 0;
+        rud.count = cnt;
+      } else if (ud.msb != nullptr && ud.lsb != nullptr) {
+        const int64_t hi = EvalStaticI64(*ud.msb, d_eval_sidx).value_or(0);
+        const int64_t lo = EvalStaticI64(*ud.lsb, d_eval_sidx).value_or(0);
+        const uint64_t diff = (hi >= lo) ? (static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo))
+                                         : (static_cast<uint64_t>(lo) - static_cast<uint64_t>(hi));
+        const auto cnt = static_cast<uint32_t>(std::min<uint64_t>(diff, 1'048'575u) + 1u);
+        cfd.fixed_size = cnt;
+        cfd.fixed_lo = std::min(hi, lo);
+        cfd.fixed_descending = (hi > lo);
+        rud.left = static_cast<int32_t>(hi);
+        rud.right = static_cast<int32_t>(lo);
+        rud.count = cnt;
+      }
+    }
+    out.fm_udims.push_back(cfd);
+    out.resolved_udims.push_back(std::move(rud));
+  };
+
+  for (const lang::RangeDim& ud : f.unpacked_dims) {
+    push_ast_dim(ud, owner_sidx, eval_sidx, nullptr);
+  }
+  const auto td = LookupTypedefUnpackedDimsWithPkg(f.type, owner_sidx);
+  if (td.dims != nullptr && !td.dims->empty()) {
+    if (!td.defining_pkg.empty()) {
+      const ScopedActiveLocalFrame fb_guard(nullptr);
+      const ScopedValue<const std::vector<lang::ImportDecl>*> imp_guard(active_local_imports_,
+                                                                        nullptr);
+      const ScopedClassCtx cls_guard(current_class_, ClassId::Invalid());
+      const ScopedPkgCtx pkg_guard(current_pkg_ctx_, td.defining_pkg);
+      for (size_t i = 0u; i < td.dims->size(); ++i) {
+        const lang::ResolvedUnpackedDim* pre =
+            (i < frt.unpacked_dims.size()) ? &frt.unpacked_dims[i] : nullptr;
+        push_ast_dim((*td.dims)[i], std::nullopt, scopes_.size(), pre);
+      }
+      for (size_t i = td.dims->size(); i < frt.unpacked_dims.size(); ++i) {
+        push_resolved_dim(frt.unpacked_dims[i], std::nullopt);
+      }
+    } else {
+      for (size_t i = 0u; i < td.dims->size(); ++i) {
+        const lang::ResolvedUnpackedDim* pre =
+            (i < frt.unpacked_dims.size()) ? &frt.unpacked_dims[i] : nullptr;
+        push_ast_dim((*td.dims)[i], owner_sidx, eval_sidx, pre);
+      }
+      for (size_t i = td.dims->size(); i < frt.unpacked_dims.size(); ++i) {
+        push_resolved_dim(frt.unpacked_dims[i], owner_sidx);
+      }
+    }
+  } else if (!frt.unpacked_dims.empty()) {
+    for (const lang::ResolvedUnpackedDim& d : frt.unpacked_dims) {
+      push_resolved_dim(d, owner_sidx);
+    }
+  }
+
+  if (!out.fm_udims.empty()) {
+    const ir::ClassFieldDim& d0 = out.fm_udims[0];
+    out.hk = d0.kind;
+    if (d0.kind == ir::HvlKind::kDynArray) {
+      out.is_array = true;
+      out.is_dyn_array = (out.resolved_udims[0].kind == lang::RangeDim::Kind::kDynamic);
+      out.fixed_arr_sz = d0.fixed_size;
+      out.fixed_arr_lo = d0.fixed_lo;
+      out.fixed_arr_desc = d0.fixed_descending;
+    } else if (d0.kind == ir::HvlKind::kAssocArray) {
+      out.key_is_str = d0.key_is_string;
+      out.key_cid = d0.key_class_id;
+      out.key_eid = d0.key_enum_id;
+    }
+  }
+  return out;
+}
+
+uint32_t Lowerer::AddTypedLocalSlot(LocalFrameBuilder& fb, std::string name,
+                                    const lang::DataType& dt,
+                                    const lang::CompactVector<lang::RangeDim>& var_udims,
+                                    const lang::ResolvedType& lrt, Logic4 init_val,
+                                    uint32_t total_udims, std::optional<size_t> sidx) {
+  uint32_t slot = 0u;
+  if (!var_udims.empty() || !lrt.unpacked_dims.empty()) {
+    slot = AddLocalSlot(fb, std::move(name), lrt, std::move(init_val), var_udims, sidx);
+  } else {
+    const auto td = LookupTypedefUnpackedDimsWithPkg(dt, sidx);
+    if (td.dims != nullptr && !td.dims->empty() && !td.defining_pkg.empty()) {
+      const ScopedActiveLocalFrame fb_guard(nullptr);
+      const ScopedValue<const std::vector<lang::ImportDecl>*> imp_guard(active_local_imports_,
+                                                                        nullptr);
+      const ScopedClassCtx cls_guard(current_class_, ClassId::Invalid());
+      const ScopedPkgCtx pkg_guard(current_pkg_ctx_, td.defining_pkg);
+      slot = AddLocalSlot(fb, std::move(name), lrt, std::move(init_val), *td.dims, scopes_.size());
+    } else if (td.dims != nullptr && !td.dims->empty()) {
+      slot = AddLocalSlot(fb, std::move(name), lrt, std::move(init_val), *td.dims,
+                          sidx.value_or(scopes_.size()));
+    } else {
+      slot = AddLocalSlot(fb, std::move(name), lrt, std::move(init_val), var_udims, sidx);
+    }
+  }
+  ir::LocalSlotMeta& meta = (*fb.slots)[slot];
+  if (var_udims.empty() && !lrt.unpacked_dims.empty()) {
+    const lang::ResolvedUnpackedDim& d0 = lrt.unpacked_dims[0];
+    if (d0.kind == lang::RangeDim::Kind::kQueue) {
+      meta.hvl_kind = ir::HvlKind::kQueue;
+    } else if (d0.kind == lang::RangeDim::Kind::kDynamic) {
+      meta.hvl_kind = ir::HvlKind::kDynArray;
+    } else if (d0.kind == lang::RangeDim::Kind::kAssociative) {
+      lang::RangeDim assoc_ud;
+      assoc_ud.kind = lang::RangeDim::Kind::kAssociative;
+      assoc_ud.assoc_key_type = d0.assoc_key_type;
+      if (const auto aki = TryResolveAssocKeyDim(assoc_ud, sidx); aki.has_value()) {
+        meta.hvl_kind = ir::HvlKind::kAssocArray;
+        meta.hvl_key_is_string = aki->is_string;
+        meta.hvl_key_width = aki->key_width;
+        meta.hvl_key_signed = aki->key_signed;
+        meta.hvl_key_class_id = aki->key_class_id;
+        meta.hvl_key_enum_id = aki->key_enum_id;
+      }
+    } else if (d0.kind == lang::RangeDim::Kind::kSize || d0.kind == lang::RangeDim::Kind::kRange) {
+      meta.hvl_kind = ir::HvlKind::kDynArray;
+      meta.fixed_array_size = std::min<uint32_t>(d0.count, 1'048'576u);
+      meta.fixed_array_lo = std::min(d0.left, d0.right);
+      meta.fixed_array_descending = (d0.left > d0.right);
+    }
+    if (meta.hvl_kind != ir::HvlKind::kNone) {
+      meta.width = 64u;
+      meta.four_state = false;
+      meta.init_val = Logic4::Zero(64, false);
+      meta.is_real = false;
+      meta.hvl_elem_is_real = (lrt.kind == lang::BaseTypeKind::kReal);
+      if (!meta.class_id.IsValid() && lrt.kind == lang::BaseTypeKind::kNamed) {
+        if (const auto cit = LookupClassByName(lrt.type_name, sidx); cit.has_value()) {
+          meta.class_id = *cit;
+        }
+      }
+    }
+  }
+  fb.slot_unpacked_dims[slot] = total_udims;
+  meta.queue_capacity = OuterQueueCapacity(dt, var_udims, sidx);
+  meta.hvl_elem_kind = LookupInnerElemHvlKind(dt, var_udims, sidx);
+  if (meta.hvl_elem_kind == ir::HvlKind::kNone && !lrt.unpacked_dims.empty() &&
+      var_udims.size() <= 1u) {
+    const size_t inner_i = var_udims.empty() ? 1u : 0u;
+    if (inner_i < lrt.unpacked_dims.size()) {
+      const auto k = lrt.unpacked_dims[inner_i].kind;
+      if (k == lang::RangeDim::Kind::kQueue) {
+        meta.hvl_elem_kind = ir::HvlKind::kQueue;
+      } else if (k == lang::RangeDim::Kind::kDynamic) {
+        meta.hvl_elem_kind = ir::HvlKind::kDynArray;
+      } else if (k == lang::RangeDim::Kind::kAssociative) {
+        meta.hvl_elem_kind = ir::HvlKind::kAssocArray;
+      }
+    }
+  }
+  meta.elem_queue_capacity = InnerQueueCapacity(dt, var_udims, sidx);
+  return slot;
+}
+
+uint32_t Lowerer::AddBlockLocalSlot(LocalFrameBuilder& fb, const lang::VarDecl& lv,
+                                    const lang::ResolvedType& lrt, uint32_t total_udims,
+                                    std::optional<size_t> sidx) {
+  return AddTypedLocalSlot(fb, lv.name, lv.type, lv.unpacked_dims, lrt,
+                           ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name), total_udims,
+                           sidx);
 }
 
 }  // namespace svpp::frontend::detail

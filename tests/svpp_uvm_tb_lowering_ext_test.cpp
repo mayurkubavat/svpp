@@ -779,4 +779,1101 @@ endmodule
 }
 #endif
 
+TEST(UvmTbLoweringTest, BareDefaultParamClassCanonicalCastAndConfigDb) {
+  constexpr std::string_view kSv = R"(
+package cfg_pkg_a;
+  class P #(int W = 8);
+    int val = W;
+  endclass
+endpackage
+
+package cfg_pkg_b;
+  class P #(int W = 16);
+    int val = W;
+  endclass
+endpackage
+
+class Item #(int W = 8);
+  static int cnt = 0;
+  bit [W-1:0] data;
+  function new(bit [W-1:0] d = '0);
+    data = d;
+    cnt = cnt + 1;
+  endfunction
+  virtual function int get_v();
+    return int'(data);
+  endfunction
+endclass
+
+class ChildItem extends Item;
+  int extra;
+  function new(bit [7:0] d = 8'd0, int e = 0);
+    super.new(d);
+    extra = e;
+  endfunction
+  virtual function int get_v();
+    return super.get_v() + extra;
+  endfunction
+endclass
+
+class Box #(type T = Item);
+  T obj;
+  function new(T o = null);
+    obj = o;
+  endfunction
+endclass
+
+class CfgDb #(type T = int);
+  static T pool[string];
+  static function void set(string key, T val);
+    pool[key] = val;
+  endfunction
+  static function bit get(string key, output T val);
+    if (!pool.exists(key)) return 0;
+    val = pool[key];
+    return 1;
+  endfunction
+endclass
+
+module top;
+  initial begin
+    automatic Item a = new(8'd11);
+    automatic Item#() b = new(8'd22);
+    automatic Item#(8) c = new(8'd33);
+    automatic Item#(16) d16 = new(16'd444);
+    automatic ChildItem ch = new(8'd5, 100);
+    automatic Box bx_bare = new(a);
+    automatic cfg_pkg_a::P pa1 = new();
+    automatic cfg_pkg_b::P pb1 = new();
+    Item h_bare;
+    Item#() h_empty;
+    Item#(8) h_expl;
+    Item#(16) h_16;
+    ChildItem ch_out;
+    Box#(Item#(8)) bx_expl;
+    cfg_pkg_a::P#(8) pa2;
+    cfg_pkg_b::P#(16) pb2;
+    automatic int ok_cast = 0;
+    automatic int ok_fail = 0;
+    automatic int ok_db = 0;
+    automatic int ok_box = 0;
+    automatic int ok_pkg = 0;
+
+    // Bare, empty-#(), and explicit-default share ClassId for $cast and Child upcast/downcast.
+    ok_cast += $cast(h_expl, a);
+    ok_cast += $cast(h_bare, c);
+    ok_cast += $cast(h_empty, c);
+    ok_cast += $cast(h_expl, ch);
+    ok_cast += $cast(ch_out, h_expl);
+    // Distinct specialization must fail $cast.
+    ok_fail = $cast(h_16, a) ? 1 : 0;
+
+    // Typed constructors across bare and explicit-default.
+    h_bare = Item#(8)::new(8'd77);
+    h_expl = Item::new(8'd88);
+
+    // Config-DB canonicalization across bare, #(), and #(8); distinct from #(16).
+    CfgDb#(Item)::set("k", ch);
+    ok_db += CfgDb#(Item#())::get("k", h_empty);
+    ok_db += CfgDb#(Item#(8))::get("k", h_expl);
+    ok_db += (!CfgDb#(Item#(16))::get("k", h_16)) ? 1 : 0;
+
+    // Nested default-parameterized class canonicalization (`Box` == `Box#()` == `Box#(Item#(8))`).
+    ok_box = $cast(bx_expl, bx_bare);
+
+    // Colliding package parameterized classes remain isolated per package.
+    ok_pkg = $cast(pa2, pa1) + $cast(pb2, pb1) + ($cast(pa2, pb1) ? 10 : 0);
+
+    // Item#(8)::cnt should be 6 (a, b, c, ch, h_bare, h_expl); Item#(16)::cnt should be 1 (d16).
+    $display("CAST=%0d:%0d DB=%0d:%0d:%0d CNT=%0d:%0d:%0d:%0d BOX=%0d:%0d PKG=%0d:%0d:%0d",
+             ok_cast, ok_fail, ok_db, h_empty.get_v(), h_expl.get_v(),
+             Item::cnt, Item#(8)::cnt, a.cnt, Item#(16)::cnt,
+             ok_box, bx_expl.obj.get_v(), ok_pkg, pa2.val, pb2.val);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("bare_def_param_cls_canon.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text,
+            "CAST=5:0 DB=3:105:105 CNT=6:6:6:1 BOX=1:11 PKG=2:8:16\n");
+}
+
+TEST(UvmTbLoweringTest, BareDefaultParamVirtualInterfaceCanonicalConfigDb) {
+  constexpr std::string_view kSv = R"(
+interface param_bus_if #(parameter int DATA_W = 8, parameter int TAG_W = 4);
+  logic [DATA_W-1:0] data;
+  logic [TAG_W-1:0] tag;
+endinterface
+
+class VifDb #(type T = int);
+  static T pool[string];
+  static function void set(string key, T val);
+    pool[key] = val;
+  endfunction
+  static function bit get(string key, output T val);
+    if (!pool.exists(key)) return 0;
+    val = pool[key];
+    return 1;
+  endfunction
+endclass
+
+class VifDrv #(type VIF = virtual param_bus_if);
+  VIF vif;
+  function void drive(int d, int t);
+    vif.data = d;
+    vif.tag = t;
+  endfunction
+endclass
+
+module top;
+  param_bus_if if8();
+  param_bus_if #(16, 4) if16();
+
+  initial begin
+    virtual param_bus_if v_bare;
+    virtual param_bus_if#() v_empty;
+    virtual param_bus_if#(8) v_pos;
+    virtual param_bus_if#(.DATA_W(8), .TAG_W(4)) v_named;
+    virtual param_bus_if#(16, 4) v_16;
+    automatic VifDrv d_bare = new();
+    VifDrv#(virtual param_bus_if#(8, 4)) d_expl;
+    automatic int ok = 0;
+    automatic int ok_drv = 0;
+
+    // Set via bare virtual interface, get via #(), #(8), and #(.DATA_W(8), .TAG_W(4)).
+    VifDb#(virtual param_bus_if)::set("vif", if8);
+    VifDb#(virtual param_bus_if#(16, 4))::set("vif", if16);
+    ok += VifDb#(virtual param_bus_if)::get("vif", v_bare);
+    ok += VifDb#(virtual param_bus_if#())::get("vif", v_empty);
+    ok += VifDb#(virtual param_bus_if#(8))::get("vif", v_pos);
+    ok += VifDb#(virtual param_bus_if#(.DATA_W(8), .TAG_W(4)))::get("vif", v_named);
+    ok += VifDb#(virtual param_bus_if#(16, 4))::get("vif", v_16);
+
+    v_named.data = 8'hA5;
+    v_named.tag = 4'h3;
+    v_16.data = 16'h1234;
+    v_16.tag = 4'h9;
+    #1;
+
+    // Parameterized class with default virtual interface parameter canonicalizes identically.
+    ok_drv = $cast(d_expl, d_bare);
+    d_expl.vif = v_pos;
+    d_expl.drive(8'h5C, 4'h7);
+    #1;
+
+    $display("OK=%0d D8=%02h:%0h D16=%04h:%0h DRV=%0d:%02h:%0h",
+             ok, v_bare.data, v_empty.tag, v_16.data, v_16.tag, ok_drv, if8.data, if8.tag);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("bare_def_param_vif_canon.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "OK=5 D8=5c:7 D16=1234:9 DRV=1:5c:7\n");
+}
+
+TEST(UvmTbLoweringTest, MixinAndParameterizedBaseInheritedFieldsAndMethods) {
+  constexpr std::string_view kSv = R"(
+package mix_base_pkg;
+  class PkgBase #(int W = 4);
+    localparam int DOUBLE_W = W * 2;
+    typedef logic [W-1:0] word_t;
+    word_t payload;
+    int tag = 5;
+    protected int secret = W + 1;
+    function new(int p = 0);
+      payload = p;
+    endfunction
+    virtual function int calc();
+      return int'(payload) + tag;
+    endfunction
+  endclass
+endpackage
+
+package mix_user_pkg;
+  class PkgMixin #(type BASE = int) extends BASE;
+    int bonus;
+    function new(int p = 0, int b = 2);
+      super.new(p);
+      bonus = b;
+    endfunction
+    virtual function int calc();
+      return super.calc() + bonus + secret + DOUBLE_W + $bits(payload);
+    endfunction
+  endclass
+endpackage
+
+class ParamBase #(int W = 4);
+  localparam int DOUBLE_W = W * 2;
+  typedef logic [W-1:0] word_t;
+  word_t payload;
+  int tag = 5;
+  protected int secret = W + 1;
+  function new(int p = 0);
+    payload = p;
+  endfunction
+  virtual function int calc();
+    return int'(payload) + tag;
+  endfunction
+endclass
+
+// Mixin whose default type parameter is a parameterized base class.
+class DefParamMixin #(type BASE = ParamBase#(16)) extends BASE;
+  int bonus;
+  function new(int p = 0, int b = 3);
+    super.new(p);
+    bonus = b;
+  endfunction
+  virtual function int calc();
+    return super.calc() + bonus + secret + DOUBLE_W + $bits(payload);
+  endfunction
+endclass
+
+// Mixin with non-class default `int`, specialized with bare default-parameterized `ParamBase` and `ParamBase#(12)`.
+class BareBaseMixin #(type BASE = int) extends BASE;
+  int extra;
+  function new(int p = 0, int e = 1);
+    super.new(p);
+    extra = e;
+  endfunction
+  function int inspect();
+    return int'(payload) + tag + extra + secret + DOUBLE_W + $bits(payload);
+  endfunction
+endclass
+
+// Stacked mixin and concrete child extending stacked mixin.
+class Layer2Mixin #(type BASE = ParamBase) extends BASE;
+  int scale;
+  function new(int p = 0, int b = 3, int s = 10);
+    super.new(p, b);
+    scale = s;
+  endfunction
+  function int full_score();
+    return calc() + scale + int'(payload);
+  endfunction
+endclass
+
+class ChildOfStacked extends Layer2Mixin#(DefParamMixin#(ParamBase#(16)));
+  function new(int p = 0, int b = 3, int s = 10);
+    super.new(p, b, s);
+  endfunction
+endclass
+
+// Dependent parameterized base chain with bare default derived class.
+class MidBase #(int K = 6) extends ParamBase#(K * 2);
+  int mid_tag = K;
+endclass
+
+class LeafFromBareMid extends MidBase;
+  function int leaf_info();
+    return $bits(payload) * 100 + DOUBLE_W + mid_tag + secret;
+  endfunction
+endclass
+
+module top;
+  initial begin
+    automatic DefParamMixin m_def = new(10, 4);
+    DefParamMixin#(ParamBase#(16)) m_expl;
+    ParamBase#(16) pb16;
+    automatic DefParamMixin#(ParamBase#(32)) m32 = new(20, 7);
+    automatic BareBaseMixin#(ParamBase) bm_bare = new(3, 2);
+    BareBaseMixin#(ParamBase#(4)) bm_expl;
+    automatic ChildOfStacked cs = new(10, 4, 10);
+    automatic LeafFromBareMid lf = new();
+    automatic mix_user_pkg::PkgMixin#(mix_base_pkg::PkgBase#(20)) pm = new(5, 2);
+    automatic int ok_m = 0;
+    automatic int ok_bm = 0;
+
+    // 1. Bare DefParamMixin (BASE = ParamBase#(16)): 10+5+4+17+32+16 = 84.
+    ok_m = $cast(m_expl, m_def) + $cast(pb16, m_def);
+    // 2. DefParamMixin#(ParamBase#(32)): 20+5+7+33+64+32 = 161.
+    // 3. BareBaseMixin#(ParamBase) == BareBaseMixin#(ParamBase#(4)): 3+5+2+5+8+4 = 27.
+    ok_bm = $cast(bm_expl, bm_bare);
+    // 4. ChildOfStacked (p=10, b=4, s=10): 84+10+10 = 104.
+    // 5. LeafFromBareMid (MidBase#(6) -> ParamBase#(12)): 12*100+24+6+13 = 1243.
+    // 6. Cross-package mixin (W=20): 5+5+2+21+40+20 = 93.
+
+    $display("MDEF=%0d:%0d M32=%0d BM=%0d:%0d CS=%0d LF=%0d PM=%0d",
+             ok_m, m_expl.calc(), m32.calc(), ok_bm, bm_expl.inspect(),
+             cs.full_score(), lf.leaf_info(), pm.calc());
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("mixin_param_base_fields.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "MDEF=2:84 M32=161 BM=1:27 CS=104 LF=1243 PM=93\n");
+}
+
+TEST(UvmTbLoweringTest, BareDefaultParamClassStaticInitAndNestedClass) {
+  constexpr std::string_view kSv = R"(
+class Outer #(int W = 8);
+  class Inner;
+    int v = 42;
+  endclass
+  static int s_init = compute();
+  static function int compute();
+    return W * 3 + 1;
+  endfunction
+endclass
+
+module top;
+  initial begin
+    // Only bare `Outer` is referenced (never `Outer#(8)` explicitly); static init must still run!
+    automatic Outer o = new();
+    automatic Outer::Inner in1 = new();
+    automatic Outer#(16)::Inner in2 = new();
+    $display("S=%0d:%0d IN=%0d:%0d", o.s_init, Outer::s_init, in1.v, in2.v);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("bare_def_static_init_nested.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "S=25:25 IN=42:42\n");
+}
+
+TEST(UvmTbLoweringTest, SelfReferentialDefaultTemplateClassIdentity) {
+  constexpr std::string_view kSv = R"(
+class Node #(type T = Node);
+  T next;
+  int id;
+  function new(int i = 0);
+    id = i;
+  endfunction
+endclass
+
+module top;
+  initial begin
+    automatic Node a = new(11);
+    automatic Node#() b = new(22);
+    automatic Node#(Node) c = new(33);
+    automatic Node#(int) di = new(44);
+    automatic Node#(Node#(int)) dni = new(55);
+    Node t_bare;
+    Node#() t_empty;
+    Node#(Node) t_self;
+    Node#(int) t_int;
+    Node#(Node#(int)) t_ni;
+    automatic int ok_same = 0;
+    automatic int ok_diff = 0;
+
+    ok_same += $cast(t_empty, a);
+    ok_same += $cast(t_self, a);
+    ok_same += $cast(t_bare, b);
+    ok_same += $cast(t_self, b);
+    ok_same += $cast(t_bare, c);
+    ok_same += $cast(t_empty, c);
+    ok_diff += $cast(t_int, a);
+    ok_diff += $cast(t_ni, a);
+    ok_diff += $cast(t_bare, di);
+    ok_diff += $cast(t_bare, dni);
+
+    a.next = c;
+    $display("SAME=%0d DIFF=%0d LINK=%0d:%0d", ok_same, ok_diff, a.id, a.next.id);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("self_ref_default_template.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "SAME=6 DIFF=0 LINK=11:33\n");
+}
+
+TEST(UvmTbLoweringTest, DependentAndRealStringVifDefaultCanonicalization) {
+  constexpr std::string_view kSv = R"(
+interface dep_if #(
+  localparam int K = 2,
+  parameter int W = 8,
+  parameter int D = W * K,
+  parameter real GAIN = 1.5,
+  parameter string MODE = "fast"
+);
+  logic [D-1:0] bus;
+endinterface
+
+interface tp_only_if #(type T = int);
+  T val;
+endinterface
+
+class VifDb #(type T = int);
+  static T pool[string];
+  static function void set(string key, T val);
+    pool[key] = val;
+  endfunction
+  static function bit get(string key, output T val);
+    if (!pool.exists(key)) return 0;
+    val = pool[key];
+    return 1;
+  endfunction
+endclass
+
+module top;
+  dep_if if_def();
+  dep_if #(16) if_wide();
+  dep_if #(8, 16, 2.5, "fast") if_gain();
+  dep_if #(8, 16, 1.5, "slow") if_mode();
+  tp_only_if if_tp();
+
+  initial begin
+    virtual dep_if v_bare;
+    virtual dep_if#() v_empty;
+    virtual dep_if#(8) v_w;
+    virtual dep_if#(8, 16) v_wd;
+    virtual dep_if#(8, 16, 1.5, "fast") v_full;
+    virtual dep_if#(16) v_wide;
+    virtual dep_if#(8, 16, 2.5, "fast") v_gain;
+    virtual dep_if#(8, 16, 1.5, "slow") v_mode;
+    virtual tp_only_if vt_bare;
+    virtual tp_only_if#() vt_empty;
+    automatic int ok_def = 0;
+    automatic int ok_sep = 0;
+    automatic int ok_tp = 0;
+
+    VifDb#(virtual dep_if)::set("k", if_def);
+    VifDb#(virtual dep_if#(16))::set("k", if_wide);
+    VifDb#(virtual dep_if#(8, 16, 2.5, "fast"))::set("k", if_gain);
+    VifDb#(virtual dep_if#(8, 16, 1.5, "slow"))::set("k", if_mode);
+    VifDb#(virtual tp_only_if)::set("tp", if_tp);
+
+    ok_def += VifDb#(virtual dep_if)::get("k", v_bare);
+    ok_def += VifDb#(virtual dep_if#())::get("k", v_empty);
+    ok_def += VifDb#(virtual dep_if#(8))::get("k", v_w);
+    ok_def += VifDb#(virtual dep_if#(8, 16))::get("k", v_wd);
+    ok_def += VifDb#(virtual dep_if#(8, 16, 1.5, "fast"))::get("k", v_full);
+
+    ok_sep += VifDb#(virtual dep_if#(16))::get("k", v_wide);
+    ok_sep += VifDb#(virtual dep_if#(8, 16, 2.5, "fast"))::get("k", v_gain);
+    ok_sep += VifDb#(virtual dep_if#(8, 16, 1.5, "slow"))::get("k", v_mode);
+
+    ok_tp += VifDb#(virtual tp_only_if)::get("tp", vt_bare);
+    ok_tp += VifDb#(virtual tp_only_if#())::get("tp", vt_empty);
+
+    v_full.bus = 16'hBEEF;
+    v_wide.bus = 32'hCAFE_BABE;
+    v_gain.bus = 16'h1111;
+    v_mode.bus = 16'h2222;
+    vt_empty.val = 77;
+    #1;
+
+    $display("DEF=%0d SEP=%0d TP=%0d B=%04h:%08h:%04h:%04h:%0d",
+             ok_def, ok_sep, ok_tp, v_bare.bus, if_wide.bus, if_gain.bus, if_mode.bus,
+             vt_bare.val);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("dep_real_str_vif_canon.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "DEF=5 SEP=3 TP=2 B=beef:cafebabe:1111:2222:77\n");
+}
+
+TEST(UvmTbLoweringTest, PackageQualifiedBareBaseNoLeakAndNoBodyTypedefHijack) {
+  constexpr std::string_view kSv = R"(
+package pkg_b;
+  class P #(int W = 12);
+    int tag = W;
+    function int get_w();
+      return W;
+    endfunction
+  endclass
+endpackage
+
+package pkg_a;
+  int leaked_init = 0;
+  function int record_leak();
+    leaked_init = leaked_init + 1;
+    return 99;
+  endfunction
+
+  // Unreferenced parameterized class with static side-effect; must NOT materialize!
+  class P #(int W = 8);
+    static int s_bad = record_leak();
+    int tag = W;
+  endclass
+
+  class Hijack;
+    int tag = 77;
+  endclass
+
+  class Child extends pkg_b::P;
+    typedef Hijack P;
+    function int check();
+      return tag + get_w();
+    endfunction
+  endclass
+endpackage
+
+module top;
+  initial begin
+    automatic pkg_a::Child ch = new();
+    pkg_b::P#(12) pb;
+    automatic int ok = 0;
+    ok = $cast(pb, ch);
+    $display("OK=%0d VAL=%0d LEAK=%0d", ok, ch.check(), pkg_a::leaked_init);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("pkg_qual_bare_base_no_leak.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "OK=1 VAL=24 LEAK=0\n");
+}
+
+TEST(UvmTbLoweringTest, CrossInstanceAndParameterizedNestedClassAliasing) {
+  constexpr std::string_view kSv = R"(
+module sub #(parameter int ID = 0);
+  class Outer #(int W = 8);
+    class Inner;
+      function int get();
+        return ID * 10 + 1;
+      endfunction
+    endclass
+    class PInner #(int N = 4);
+      function int get();
+        return ID * 10 + N;
+      endfunction
+    endclass
+  endclass
+
+  int r1, r2, r3, r4, ok_cast;
+  initial begin
+    automatic Outer::Inner a = new();
+    automatic Outer#(8)::Inner b = new();
+    automatic Outer::PInner c = new();
+    automatic Outer#(8)::PInner d = new();
+    Outer::PInner#(4) pe;
+    r1 = a.get();
+    r2 = b.get();
+    r3 = c.get();
+    r4 = d.get();
+    ok_cast = $cast(pe, d);
+  end
+endmodule
+
+module top;
+  sub #(10) u1();
+  sub #(20) u2();
+  initial begin
+    #1;
+    $display("U1=%0d:%0d:%0d:%0d:%0d U2=%0d:%0d:%0d:%0d:%0d",
+             u1.r1, u1.r2, u1.r3, u1.r4, u1.ok_cast,
+             u2.r1, u2.r2, u2.r3, u2.r4, u2.ok_cast);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("cross_inst_nested_alias.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "U1=101:101:104:104:1 U2=201:201:204:204:1\n");
+}
+
+TEST(UvmTbLoweringTest, BareDefaultClassStaticAccessInPkgSubprogramAndClassTypedef) {
+  constexpr std::string_view kSv = R"(
+package s5_pkg;
+  class OnlyStatic #(int W = 8);
+    static int s_init = compute();
+    static function int compute();
+      return W * 5 + 3;
+    endfunction
+  endclass
+
+  class TdTarget #(int K = 7);
+    static int s_val = init_v();
+    static function int init_v();
+      return K * 10 + 2;
+    endfunction
+  endclass
+
+  class TdHolder;
+    typedef TdTarget target_t;
+  endclass
+
+  function int read_only_static();
+    return OnlyStatic::s_init;
+  endfunction
+endpackage
+
+module top;
+  initial begin
+    $display("PKG=%0d TD=%0d", s5_pkg::read_only_static(),
+             s5_pkg::TdHolder::target_t::s_val);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("bare_def_pkg_fn_static_td.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "PKG=43 TD=72\n");
+}
+
+TEST(UvmTbLoweringTest, ImplementsParameterizedInterfaceWithForwardDerivedConfig) {
+  constexpr std::string_view kSv = R"(
+typedef class Cfg;
+
+interface class Ifc #(int W = 4);
+  pure virtual function int width();
+endclass
+
+class Impl implements Ifc#(Cfg::W);
+  virtual function int width();
+    return Cfg::W;
+  endfunction
+endclass
+
+class CfgBase;
+  localparam int W = 12;
+endclass
+
+class Cfg extends CfgBase;
+endclass
+
+module top;
+  initial begin
+    automatic Impl imp = new();
+    Ifc#(12) if12;
+    Ifc#(4) if4;
+    automatic int ok12 = 0;
+    automatic int ok4 = 0;
+    ok12 = $cast(if12, imp);
+    ok4 = $cast(if4, imp);
+    $display("OK=%0d:%0d W=%0d", ok12, ok4, if12.width());
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("impl_param_ifc_fwd_cfg.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "OK=1:0 W=12\n");
+}
+
+TEST(UvmTbLoweringTest, PackageQualifiedExtendsCoexistsWithExplicitLocalSpecs) {
+  constexpr std::string_view kSv = R"(
+package pkg_b;
+  class P #(int W = 12);
+    int tag = W;
+  endclass
+endpackage
+
+package pkg_a;
+  class P #(int W = 8);
+    static int s_val = W * 10;
+    int tag = W;
+  endclass
+
+  class ChildDef extends pkg_b::P;
+  endclass
+
+  class Child16 extends pkg_b::P#(16);
+  endclass
+
+  P#(16) g_p16;
+
+  function int use_p8();
+    automatic P#(8) h = new();
+    return h.tag + P#(8)::s_val;
+  endfunction
+
+  function int use_p16();
+    if (g_p16 == null) g_p16 = new();
+    return g_p16.tag + P#(16)::s_val;
+  endfunction
+endpackage
+
+class UnitP #(int W = 5);
+  int v = W;
+endclass
+
+class UnitChild extends pkg_b::P;
+endclass
+
+UnitP#(5) g_u5;
+
+function int use_u5();
+  if (g_u5 == null) g_u5 = new();
+  return g_u5.v;
+endfunction
+
+module top;
+  initial begin
+    automatic pkg_a::ChildDef cd = new();
+    automatic pkg_a::Child16 c16 = new();
+    automatic UnitChild uc = new();
+    $display("C=%0d:%0d:%0d P=%0d:%0d U=%0d",
+             cd.tag, c16.tag, uc.tag, pkg_a::use_p8(), pkg_a::use_p16(), use_u5());
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("pkg_qual_coexists_explicit_specs.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "C=12:16:12 P=88:176 U=5\n");
+}
+
+TEST(UvmTbLoweringTest, BareDefaultParamNestedClassCanonicalization) {
+  constexpr std::string_view kSv = R"(
+class OuterA;
+  class PInner #(int N = 4);
+    static int s_init = compute();
+    int v = N;
+    static function int compute();
+      return N * 10 + 1;
+    endfunction
+  endclass
+endclass
+
+class OuterB;
+  class PInner #(int N = 6);
+    static int s_init = compute();
+    int v = N;
+    static function int compute();
+      return N * 10 + 2;
+    endfunction
+  endclass
+endclass
+
+class Holder;
+  typedef OuterB::PInner b_in_t;
+  OuterA::PInner fld;
+  function new();
+    fld = new();
+  endfunction
+endclass
+
+module top;
+  initial begin
+    automatic OuterA::PInner a = new();
+    automatic Holder h = new();
+    OuterA::PInner#(4) a_expl;
+    automatic int ok = 0;
+    ok = $cast(a_expl, a);
+    $display("S=%0d:%0d:%0d CAST=%0d:%0d FLD=%0d",
+             OuterA::PInner::s_init, OuterB::PInner::s_init, Holder::b_in_t::s_init,
+             ok, a_expl.v, h.fld.v);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("bare_def_nested_canon.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "S=41:62:62 CAST=1:4 FLD=4\n");
+}
+
+TEST(UvmTbLoweringTest, ExplicitParamBaseAndImplementsNoDefaultLeakForwardMultiHopCfg) {
+  constexpr std::string_view kSv = R"(
+typedef class Cfg;
+typedef class CfgMid;
+typedef class CfgRoot;
+
+int def_base_leak = 0;
+function int mark_base_init(int w);
+  if (w == 4) def_base_leak = def_base_leak + 1;
+  return w * 10;
+endfunction
+
+class Base #(int W = 4);
+  static int s_tag = mark_base_init(W);
+  int bw = W;
+endclass
+
+interface class Ifc #(int W = 4);
+  pure virtual function int iw();
+endclass
+
+class Derived extends Base#(Cfg::W) implements Ifc#(Cfg::W);
+  virtual function int iw();
+    return bw + Cfg::W;
+  endfunction
+endclass
+
+class Cfg extends CfgMid;
+endclass
+
+class CfgMid extends CfgRoot;
+endclass
+
+class CfgRoot;
+  localparam int W = 12;
+endclass
+
+module top;
+  initial begin
+    automatic Derived d = new();
+    Base#(12) b12;
+    Ifc#(12) if12;
+    automatic int ok_b = 0;
+    automatic int ok_i = 0;
+    ok_b = $cast(b12, d);
+    ok_i = $cast(if12, d);
+    $display("OK=%0d:%0d BW=%0d IW=%0d TAG=%0d LEAK=%0d",
+             ok_b, ok_i, b12.bw, if12.iw(), Base#(12)::s_tag, def_base_leak);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("explicit_param_base_no_def_leak.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "OK=1:1 BW=12 IW=24 TAG=120 LEAK=0\n");
+}
+
+TEST(UvmTbLoweringTest, ParamOuterQualifiedBareNestedStaticAccessNoSiblingLeak) {
+  constexpr std::string_view kSv = R"(
+int leak_a = 0;
+
+function int bump_a();
+  leak_a = leak_a + 1;
+  return 99;
+endfunction
+
+class OuterA #(int W = 8);
+  class PInner #(int N = 4);
+    static int s_init = bump_a();
+  endclass
+endclass
+
+class OuterB #(int W = 8);
+  class PInner #(int N = 7);
+    static int s_init = compute();
+    static function int compute();
+      return N * 10 + 3;
+    endfunction
+  endclass
+endclass
+
+module top;
+  initial begin
+    $display("B=%0d LEAK=%0d", OuterB#(16)::PInner::s_init, leak_a);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("param_outer_bare_nested_no_leak.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "B=73 LEAK=0\n");
+}
+
+TEST(UvmTbLoweringTest, ExplicitParamNestedStaticAccessWithModuleParamAndPkgNoLeak) {
+  constexpr std::string_view kSv = R"(
+int leak_u = 0;
+function int bump_u();
+  leak_u = leak_u + 1;
+  return 99;
+endfunction
+
+class OuterA #(int W = 8);
+  class PInner #(int N = 4);
+    static int s_init = bump_u();
+  endclass
+endclass
+
+class OuterB #(int W = 8);
+  class PInner #(int N = 4);
+    static int s_init = compute();
+    static function int compute();
+      return N * 10 + 1;
+    endfunction
+  endclass
+endclass
+
+package npkg;
+  int leak_p = 0;
+  function int bump_p();
+    leak_p = leak_p + 1;
+    return 99;
+  endfunction
+
+  class OuterA #(int W = 8);
+    class PInner #(int N = 4);
+      static int s_init = bump_p();
+    endclass
+  endclass
+
+  class OuterB #(int W = 8);
+    class PInner #(int N = 4);
+      static int s_init = compute();
+      static function int compute();
+        return N * 10 + 2;
+      endfunction
+    endclass
+  endclass
+endpackage
+
+module sub #(parameter int K = 5);
+  int r_u, r_p;
+  initial begin
+    r_u = OuterB#(16)::PInner#(K)::s_init;
+    r_p = npkg::OuterB#(16)::PInner#(K)::s_init;
+  end
+endmodule
+
+module top;
+  sub #(9) u();
+  initial begin
+    #1;
+    $display("RU=%0d RP=%0d LU=%0d LP=%0d", u.r_u, u.r_p, leak_u, npkg::leak_p);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics(
+      "explicit_param_nested_modparam_pkg_no_leak.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "RU=91 RP=92 LU=0 LP=0\n");
+}
+
+TEST(UvmTbLoweringTest, SingleSegmentPackageRefNoLeakAndModuleClassShadow) {
+  constexpr std::string_view kSv = R"(
+package P;
+  int x = 42;
+  int pkg_leak = 0;
+  function int bump();
+    pkg_leak = pkg_leak + 1;
+    return 99;
+  endfunction
+
+  class P #(int W = 8);
+    static int s = bump();
+  endclass
+endpackage
+
+module shadow_mod;
+  class P #(int W = 8);
+    static int s = compute();
+    static function int compute();
+      return W * 4 + 3;
+    endfunction
+  endclass
+
+  int loc_v;
+  initial begin
+    loc_v = P::s;
+  end
+endmodule
+
+module top;
+  shadow_mod u();
+  initial begin
+    #1;
+    $display("X=%0d LOC=%0d LEAK=%0d", P::x, u.loc_v, P::pkg_leak);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("single_seg_pkg_ref_and_shadow.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "X=42 LOC=35 LEAK=0\n");
+}
+
 }  // namespace

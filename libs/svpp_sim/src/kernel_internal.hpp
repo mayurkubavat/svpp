@@ -1515,6 +1515,21 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                                const std::vector<ir::IrExprPtr>& idx_exprs,
                                                const std::vector<Logic4>& locals, uint64_t now,
                                                uint32_t rec_depth);
+  Logic4 MarshalFixedArrayToContainer(const ir::SimDesign& design, const StateBuffer& state,
+                                      const ir::ArrayReadExpr& ar,
+                                      const ir::LocalSlotMeta& slot_meta,
+                                      const std::vector<Logic4>& caller_locals, uint64_t now,
+                                      uint32_t rec_depth);
+  bool WritebackContainerToFixedArray(const ir::SimDesign& design, StateBuffer& state,
+                                      const ir::IrLvalue& lv, const ir::LocalSlotMeta& slot_meta,
+                                      const Logic4& src_handle,
+                                      const std::vector<Logic4>& caller_locals, uint64_t now,
+                                      uint32_t rec_depth);
+  ir::FuncCallIrExpr BuildMarshaledSubprogramCall(const ir::SimDesign& design,
+                                                  const StateBuffer& state, uint32_t sub_id,
+                                                  const std::vector<ir::IrExprPtr>& raw_args,
+                                                  const std::vector<Logic4>& caller_locals,
+                                                  uint64_t now, uint32_t rec_depth);
 
   // HVL & OOP runtime (`kernel_hvl*.cpp`, `hvl_builtins.cpp`, `kernel_crv_cov*.cpp`)
   EvalVal EvalHvlNew(const ir::SimDesign& design, const StateBuffer& state,

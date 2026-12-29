@@ -416,9 +416,22 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               }
               for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
                 if (NeedsArgumentValue(sub.args[i].dir, *node.args[i])) {
+                  const uint32_t slot = sub.args[i].local_slot;
+                  if (slot < sub.locals.size() && slot < callee_locals.size() &&
+                      sub.args[i].dir != ir::ArgDir::kRef &&
+                      (sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
+                       sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
+                    if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&node.args[i]->node);
+                        ar != nullptr && ar->array.IsValid() &&
+                        ar->array.Index() < design.arrays.size() &&
+                        ar->indices.size() < design.arrays[ar->array.Index()].dims.size()) {
+                      callee_locals[slot] = MarshalFixedArrayToContainer(
+                          design, state, *ar, sub.locals[slot], procs[pid.Index()].locals, now, 0u);
+                      continue;
+                    }
+                  }
                   const EvalVal av = EvalExpr(design, state, *node.args[i],
                                               procs[pid.Index()].locals, now, 0, sub.args[i].width);
-                  const uint32_t slot = sub.args[i].local_slot;
                   if (slot < sub.locals.size() &&
                       sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
                     callee_locals[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);

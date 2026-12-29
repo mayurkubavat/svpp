@@ -105,17 +105,44 @@ void Lowerer::BindLocalEnumLiterals(const lang::ResolvedType& type, LocalFrameBu
 Status Lowerer::BindBlockLocalTypedefs(std::span<const std::unique_ptr<lang::TypedefDecl>> tds,
                                        std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                        bool check_enum) {
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
   for (const auto& td : tds) {
     if (td == nullptr || td->name.empty()) {
       continue;
     }
     auto type = ResolveDataTypeFull(td->type, sidx);
-    for (const lang::RangeDim& ud : td->unpacked_dims) {
-      if (ud.kind == lang::RangeDim::Kind::kQueue || ud.kind == lang::RangeDim::Kind::kDynamic ||
-          ud.kind == lang::RangeDim::Kind::kAssociative) {
-        type.unpacked_dims.push_back(
-            lang::ResolvedUnpackedDim{.kind = ud.kind, .assoc_key_type = ud.assoc_key_type});
+    if (!td->unpacked_dims.empty()) {
+      std::vector<lang::ResolvedUnpackedDim> td_udims;
+      td_udims.reserve(td->unpacked_dims.size() + type.unpacked_dims.size());
+      for (const lang::RangeDim& ud : td->unpacked_dims) {
+        if (ud.kind == lang::RangeDim::Kind::kQueue || ud.kind == lang::RangeDim::Kind::kDynamic ||
+            ud.kind == lang::RangeDim::Kind::kAssociative) {
+          td_udims.push_back(
+              lang::ResolvedUnpackedDim{.kind = ud.kind, .assoc_key_type = ud.assoc_key_type});
+        } else if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
+          if (const auto n = EvalStaticI64(*ud.msb, eval_sidx, fb); n.has_value() && *n > 0) {
+            const auto cnt = static_cast<uint32_t>(std::min<int64_t>(*n, 1'048'576));
+            td_udims.push_back(lang::ResolvedUnpackedDim{
+                .kind = ud.kind, .left = 0, .right = static_cast<int32_t>(cnt - 1u), .count = cnt});
+          }
+        } else if (ud.kind == lang::RangeDim::Kind::kRange && ud.msb != nullptr &&
+                   ud.lsb != nullptr) {
+          const auto l = EvalStaticI64(*ud.msb, eval_sidx, fb);
+          const auto r = EvalStaticI64(*ud.lsb, eval_sidx, fb);
+          if (l.has_value() && r.has_value()) {
+            const uint64_t diff = (*l >= *r)
+                                      ? (static_cast<uint64_t>(*l) - static_cast<uint64_t>(*r))
+                                      : (static_cast<uint64_t>(*r) - static_cast<uint64_t>(*l));
+            const auto cnt = static_cast<uint32_t>(std::min<uint64_t>(diff, 1'048'575u) + 1u);
+            td_udims.push_back(lang::ResolvedUnpackedDim{.kind = ud.kind,
+                                                         .left = static_cast<int32_t>(*l),
+                                                         .right = static_cast<int32_t>(*r),
+                                                         .count = cnt});
+          }
+        }
       }
+      td_udims.insert(td_udims.end(), type.unpacked_dims.begin(), type.unpacked_dims.end());
+      type.unpacked_dims = std::move(td_udims);
     }
     if (check_enum) {
       SVPP_RETURN_IF_ERROR(CheckLocalEnum(td->type, type, nullptr, sidx, fb));

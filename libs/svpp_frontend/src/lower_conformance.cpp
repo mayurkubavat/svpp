@@ -340,10 +340,21 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
       *out_default_mask |= (uint64_t{1} << i);
     }
     const lang::ResolvedType* arg_hint = LookupSubprogramArgType(sub_id, i);
+    std::optional<lang::ResolvedType> synth_hint;
+    if (arg_hint == nullptr || arg_hint->unpacked_dims.empty()) {
+      synth_hint = BuildSubprogramArgPatternHint(callee_ps, i);
+      if (synth_hint.has_value()) {
+        arg_hint = &*synth_hint;
+      }
+    }
     Result<ir::IrExprPtr> ae_res = (is_default && callee_ps != nullptr)
                                        ? LowerCalleeDefaultArg(*callee_ps, *aexpr, arg_hint)
                                        : LowerExpr(*aexpr, sidx, fb, arg_hint, pkg_ctx);
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, std::move(ae_res));
+    if (!is_default && !is_ref && i < n_formal) {
+      SVPP_ASSIGN_OR_RETURN(
+          ae, MaybeMarshalFixedArrayCallArg(sub_id, callee_ps, i, std::move(ae), aexpr->loc));
+    }
     out_args.push_back(std::move(ae));
     if (!is_default && i < n_formal && callee_sub.args[i].dir != ir::ArgDir::kInput) {
       if (is_const_ref) {
@@ -537,65 +548,64 @@ const lang::DataType* Lowerer::FindStructAstDataType(const lang::DataType* ast_d
   return nullptr;
 }
 
-const lang::CompactVector<lang::RangeDim>* Lowerer::LookupTypedefUnpackedDims(
+Lowerer::TypedefUnpackedDimsResult Lowerer::LookupTypedefUnpackedDimsWithPkg(
     const lang::DataType& dt, std::optional<size_t> sidx) const {
-  if (dt.kind != lang::BaseTypeKind::kNamed || dt.type_name.empty()) {
-    return nullptr;
-  }
-  auto check_items =
-      [&](std::span<const lang::ModuleItem> items) -> const lang::CompactVector<lang::RangeDim>* {
-    for (const lang::ModuleItem& it : items) {
-      if (const auto* td = std::get_if<lang::TypedefDecl>(&it.node);
-          td != nullptr && td->name == dt.type_name && !td->unpacked_dims.empty()) {
-        return &td->unpacked_dims;
-      }
+  const lang::DataType* cur = &dt;
+  std::string active_pkg = current_pkg_ctx_;
+  bool in_class_ctx = true;
+  std::unordered_set<const lang::TypedefDecl*> visited_tds;
+  for (uint32_t hop = 0; hop < 32u; ++hop) {
+    if (cur == nullptr || cur->kind != lang::BaseTypeKind::kNamed || cur->type_name.empty()) {
+      return {};
     }
-    return nullptr;
-  };
-  if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size()) {
-    ClassId walk = current_class_;
-    for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
-      if (dt.package_name.empty() && walk.Index() < class_param_envs_.size()) {
-        const auto& tpud = class_param_envs_[walk.Index()].type_param_unpacked_dims;
-        if (const auto tpit = tpud.find(dt.type_name);
-            tpit != tpud.end() && tpit->second != nullptr) {
-          return tpit->second;
+    if (hop == 0u && cur->package_name.empty() && block_typedefs_.contains(cur->type_name)) {
+      return {};
+    }
+    const lang::TypedefDecl* found_td = nullptr;
+    std::string td_pkg;
+    bool from_class = false;
+    auto search_pkg_ast = [&](const std::string& pname, bool allow_unexp) {
+      std::unordered_set<std::string> visited_pkgs;
+      return VisitPackageGraph(elab_, pname, cur->type_name, visited_pkgs, 0u, allow_unexp,
+                               [&](const std::string& p) {
+                                 if (const auto pit = pkg_typedef_asts_by_pkg_.find(p);
+                                     pit != pkg_typedef_asts_by_pkg_.end()) {
+                                   if (const auto tdit = pit->second.find(cur->type_name);
+                                       tdit != pit->second.end() && tdit->second != nullptr) {
+                                     found_td = tdit->second;
+                                     td_pkg = (p == "$unit") ? std::string{} : p;
+                                     return true;
+                                   }
+                                 }
+                                 return false;
+                               });
+    };
+    auto check_items = [&](std::span<const lang::ModuleItem> items) -> const lang::TypedefDecl* {
+      for (const lang::ModuleItem& it : items) {
+        if (const auto* td = std::get_if<lang::TypedefDecl>(&it.node);
+            td != nullptr && td->name == cur->type_name) {
+          return td;
         }
       }
-      if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
-        for (const lang::TypedefDecl& td : class_ast_by_id_[walk.Index()]->typedefs) {
-          if (td.name == dt.type_name && !td.unpacked_dims.empty()) {
-            return &td.unpacked_dims;
+      return nullptr;
+    };
+    if (cur->package_name.empty() && in_class_ctx && current_class_.IsValid() &&
+        current_class_.Index() < class_ast_by_id_.size()) {
+      ClassId walk = current_class_;
+      for (uint32_t g = 0; g < 32u && walk.IsValid() && found_td == nullptr; ++g) {
+        if (walk.Index() < class_param_envs_.size()) {
+          const auto& tpud = class_param_envs_[walk.Index()].type_param_unpacked_dims;
+          if (const auto tpit = tpud.find(cur->type_name);
+              tpit != tpud.end() && tpit->second != nullptr) {
+            return {.dims = tpit->second, .defining_pkg = {}};
           }
         }
-      }
-      walk = (walk.Index() < design_.classes.size()) ? design_.classes[walk.Index()].base_class
-                                                     : ClassId::Invalid();
-    }
-  }
-  auto lookup_indexed_pkg_udims =
-      [&](const std::string& pname) -> const lang::CompactVector<lang::RangeDim>* {
-    if (const auto pit = pkg_typedef_asts_by_pkg_.find(pname);
-        pit != pkg_typedef_asts_by_pkg_.end()) {
-      if (const auto tdit = pit->second.find(dt.type_name); tdit != pit->second.end() &&
-                                                            tdit->second != nullptr &&
-                                                            !tdit->second->unpacked_dims.empty()) {
-        return &tdit->second->unpacked_dims;
-      }
-    }
-    return nullptr;
-  };
-  if (!dt.package_name.empty()) {
-    if (const auto* u = lookup_indexed_pkg_udims(dt.package_name); u != nullptr) {
-      return u;
-    }
-    if (const auto cit = LookupClassByName(dt.package_name, sidx); cit.has_value()) {
-      ClassId walk = *cit;
-      for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
         if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
           for (const lang::TypedefDecl& td : class_ast_by_id_[walk.Index()]->typedefs) {
-            if (td.name == dt.type_name && !td.unpacked_dims.empty()) {
-              return &td.unpacked_dims;
+            if (td.name == cur->type_name) {
+              found_td = &td;
+              from_class = true;
+              break;
             }
           }
         }
@@ -603,31 +613,102 @@ const lang::CompactVector<lang::RangeDim>* Lowerer::LookupTypedefUnpackedDims(
                                                        : ClassId::Invalid();
       }
     }
-  }
-  if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr &&
-      scopes_[*sidx].elab->decl != nullptr) {
-    if (const auto* u = check_items(scopes_[*sidx].elab->decl->items); u != nullptr) {
-      return u;
+    if (found_td == nullptr && !cur->package_name.empty()) {
+      if (!search_pkg_ast(cur->package_name, false)) {
+        if (const auto cit = LookupClassByName(cur->package_name, sidx); cit.has_value()) {
+          ClassId walk = *cit;
+          for (uint32_t g = 0; g < 32u && walk.IsValid() && found_td == nullptr; ++g) {
+            if (walk.Index() < class_ast_by_id_.size() &&
+                class_ast_by_id_[walk.Index()] != nullptr) {
+              for (const lang::TypedefDecl& td : class_ast_by_id_[walk.Index()]->typedefs) {
+                if (td.name == cur->type_name) {
+                  found_td = &td;
+                  if (td.unpacked_dims.empty() && walk.Index() < class_pkg_by_id_.size()) {
+                    td_pkg = class_pkg_by_id_[walk.Index()];
+                  }
+                  break;
+                }
+              }
+            }
+            walk = (walk.Index() < design_.classes.size())
+                       ? design_.classes[walk.Index()].base_class
+                       : ClassId::Invalid();
+          }
+        }
+      }
+    }
+    if (found_td == nullptr && cur->package_name.empty()) {
+      if (hop == 0u) {
+        (void)ForEachLocalImportPkg(
+            cur->type_name, [&](const std::string& p) { return search_pkg_ast(p, false); });
+      }
+      if (found_td == nullptr && active_pkg.empty() && sidx.has_value() && *sidx < scopes_.size() &&
+          scopes_[*sidx].elab != nullptr && scopes_[*sidx].elab->decl != nullptr) {
+        found_td = check_items(scopes_[*sidx].elab->decl->items);
+        if (found_td == nullptr) {
+          for (const lang::ModuleItem& it : scopes_[*sidx].elab->decl->items) {
+            const auto* imp = std::get_if<lang::ImportDecl>(&it.node);
+            if (imp != nullptr &&
+                (imp->symbol_name == "*" || imp->symbol_name == cur->type_name) &&
+                search_pkg_ast(imp->package_name, false)) {
+              break;
+            }
+          }
+        }
+      }
+      if (found_td == nullptr && !active_pkg.empty()) {
+        (void)search_pkg_ast(active_pkg, true);
+      }
+      if (found_td == nullptr && !unit_items_.empty()) {
+        (void)search_pkg_ast("$unit", true);
+      }
+      if (found_td == nullptr && active_pkg.empty()) {
+        for (const lang::ImportDecl& imp : elab_.unit_imports) {
+          if ((imp.symbol_name == "*" || imp.symbol_name == cur->type_name) &&
+              search_pkg_ast(imp.package_name, false)) {
+            break;
+          }
+        }
+      }
+      if (found_td == nullptr) {
+        if (const auto uit = pkg_typedef_udims_by_name_.find(cur->type_name);
+            uit != pkg_typedef_udims_by_name_.end() && uit->second != nullptr) {
+          found_td = uit->second;
+        } else if (const auto git = pkg_typedef_ast_by_name_.find(cur->type_name);
+                   git != pkg_typedef_ast_by_name_.end() && git->second != nullptr) {
+          found_td = git->second;
+        }
+        if (found_td != nullptr) {
+          for (const auto& [pname, td_map] : pkg_typedef_asts_by_pkg_) {
+            if (const auto tdit = td_map.find(cur->type_name);
+                tdit != td_map.end() && tdit->second == found_td) {
+              td_pkg = (pname == "$unit") ? std::string{} : pname;
+              break;
+            }
+          }
+        }
+      }
+    }
+    if (found_td == nullptr || !visited_tds.insert(found_td).second) {
+      return {};
+    }
+    if (!found_td->unpacked_dims.empty()) {
+      return {.dims = &found_td->unpacked_dims, .defining_pkg = std::move(td_pkg)};
+    }
+    cur = &found_td->type;
+    if (!from_class) {
+      in_class_ctx = false;
+    }
+    if (!td_pkg.empty()) {
+      active_pkg = std::move(td_pkg);
     }
   }
-  if (!current_pkg_ctx_.empty()) {
-    if (const auto* u = lookup_indexed_pkg_udims(current_pkg_ctx_); u != nullptr) {
-      return u;
-    }
-  }
-  if (!unit_items_.empty()) {
-    if (const auto* u = lookup_indexed_pkg_udims("$unit"); u != nullptr) {
-      return u;
-    }
-  }
-  if (dt.package_name.empty()) {
-    if (const auto uit = pkg_typedef_udims_by_name_.find(dt.type_name);
-        uit != pkg_typedef_udims_by_name_.end() && uit->second != nullptr &&
-        !uit->second->unpacked_dims.empty()) {
-      return &uit->second->unpacked_dims;
-    }
-  }
-  return nullptr;
+  return {};
+}
+
+const lang::CompactVector<lang::RangeDim>* Lowerer::LookupTypedefUnpackedDims(
+    const lang::DataType& dt, std::optional<size_t> sidx) const {
+  return LookupTypedefUnpackedDimsWithPkg(dt, sidx).dims;
 }
 
 const lang::CompactVector<lang::RangeDim>* Lowerer::EffectiveUnpackedDims(

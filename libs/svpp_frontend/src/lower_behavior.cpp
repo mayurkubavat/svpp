@@ -227,7 +227,8 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
     // Dynamic arrays and queues have unpacked dimensions but use signal-backed handles.
     const auto sid = ctx.FindDirectSignal(esig.name);
     const auto hk = !sid.has_value() ? ir::HvlKind::kNone : design_.signals[sid->Index()].hvl_kind;
-    if (!esig.unpacked_dims.empty() && hk != ir::HvlKind::kDynArray && hk != ir::HvlKind::kQueue &&
+    if ((!esig.unpacked_dims.empty() || !esig.type.unpacked_dims.empty()) &&
+        hk != ir::HvlKind::kDynArray && hk != ir::HvlKind::kQueue &&
         hk != ir::HvlKind::kAssocArray) {
       const auto aid = LookupScopeArray(sidx, esig.name);
       const auto* pat = std::get_if<lang::AssignPatternExpr>(&esig.init_expr->node);

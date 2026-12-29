@@ -2592,8 +2592,8 @@ TEST(SvppIeeeEditionsTest, IrCacheV7NegativeCorruptionAndUnsupportedGuards) {
     push_u32(p, 0u);  // scope.subprograms
     push_u32(p, 0u);  // scope.template_sig_table
     push_u32(p, 0u);  // scope.template_arr_table
-    for (int i = 0; i < 18; ++i) {
-      push_u32(p, 0u);  // struct_field_layouts, signals..processes, array_bridges
+    for (int i = 0; i < 19; ++i) {
+      push_u32(p, 0u);  // struct_field_layouts, signals..processes, array_bridges, signal_packed_dims
     }
     return p;
   };

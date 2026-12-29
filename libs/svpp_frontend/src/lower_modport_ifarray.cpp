@@ -5,6 +5,7 @@
  */
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -453,7 +454,10 @@ Status Lowerer::ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Ex
           loc));
     }
     std::string rhs_canon = rhs_inst->module_name;
-    if (rhs_inst->decl != nullptr && !rhs_inst->decl->params.empty()) {
+    if (rhs_inst->decl != nullptr &&
+        std::ranges::any_of(rhs_inst->decl->params, [](const lang::ParamDecl& p) {
+          return !p.is_type_param && !p.is_localparam;
+        })) {
       rhs_canon += "#(";
       bool first = true;
       for (const lang::ParamDecl& p : rhs_inst->decl->params) {
@@ -505,52 +509,125 @@ Status Lowerer::ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Ex
 
 std::string Lowerer::FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
                                                      std::optional<size_t> sidx) const {
-  if (dt.class_param_args.empty()) {
+  if (dt.class_param_args.empty() && !dt.is_type_op) {
     return {dt.type_name.data(), dt.type_name.size()};
+  }
+  const std::string_view raw_name(dt.type_name.data(), dt.type_name.size());
+  const std::string_view base = (raw_name.size() >= 3u && raw_name.ends_with("#()"))
+                                    ? raw_name.substr(0u, raw_name.size() - 3u)
+                                    : raw_name;
+  if (dt.class_param_args.empty() &&
+      (base.empty() || base.find("#(") != std::string_view::npos)) {
+    return std::string(raw_name);
   }
   const size_t eval_sidx = sidx.value_or(scopes_.size());
   const lang::ModuleDecl* iface_decl = nullptr;
-  if (const auto mit = elab_.module_decls.find(dt.type_name); mit != elab_.module_decls.end()) {
+  if (const auto mit = elab_.module_decls.find(std::string(base));
+      mit != elab_.module_decls.end()) {
     iface_decl = mit->second;
   }
-  std::unordered_map<std::string, lang::ConstValue> overrides;
-  std::vector<std::pair<std::string, lang::ConstValue>> fallback;
-  fallback.reserve(dt.class_param_args.size());
-  for (size_t i = 0; i < dt.class_param_args.size(); ++i) {
-    const lang::ClassParamArg& arg = dt.class_param_args[i];
-    std::string pname = arg.param_name;
-    if (pname.empty() && iface_decl != nullptr && i < iface_decl->params.size()) {
-      pname = iface_decl->params[i].name;
+  auto eval_vif_expr = [&](const lang::Expr& expr, const lang::ParamDecl* pd, size_t sc,
+                           const LocalFrameBuilder* fb) -> lang::ConstValue {
+    const bool is_str_p = (pd != nullptr && pd->type.kind == lang::BaseTypeKind::kString);
+    const bool is_real_p = (pd != nullptr && pd->type.kind == lang::BaseTypeKind::kReal);
+    if (is_str_p) {
+      if (auto sv = EvalStaticString(expr, sc, fb); sv.has_value()) {
+        return *sv;
+      }
+      if (auto lv = EvalStaticLogic(expr, sc, fb); lv.has_value()) {
+        return UnpackLogicToString(*lv);
+      }
+      return std::string{};
     }
-    lang::ConstValue val = Logic4::Zero(32, true);
-    if (arg.expr_val != nullptr) {
-      if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&arg.expr_val->node);
-          sl != nullptr) {
-        val = sl->value;
-      } else if (auto lv = EvalStaticLogic(*arg.expr_val, eval_sidx); lv.has_value()) {
-        val = *lv;
+    if (is_real_p) {
+      if (auto rv = EvalStaticReal(expr, sc, fb); rv.has_value()) {
+        return *rv;
+      }
+      if (auto lv = EvalStaticLogic(expr, sc, fb); lv.has_value()) {
+        if (const auto u = lv->Resize(64u, lv->IsSigned()).ToU64()) {
+          return lv->IsSigned() ? static_cast<double>(static_cast<int64_t>(*u))
+                                : static_cast<double>(*u);
+        }
       }
     }
-    if (!pname.empty()) {
-      overrides.insert_or_assign(pname, val);
+    if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&expr.node); sl != nullptr) {
+      return sl->value;
     }
-    fallback.emplace_back(pname.empty() ? fmt::format("p{}", i) : pname, std::move(val));
-  }
+    if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&expr.node); rl != nullptr) {
+      return rl->value;
+    }
+    if (auto lv = EvalStaticLogic(expr, sc, fb); lv.has_value()) {
+      return *lv;
+    }
+    if (auto sv = EvalStaticString(expr, sc, fb); sv.has_value()) {
+      return *sv;
+    }
+    if (auto rv = EvalStaticReal(expr, sc, fb); rv.has_value()) {
+      return *rv;
+    }
+    return Logic4::Zero(32, true);
+  };
 
-  std::string out = dt.type_name + "#(";
-  if (iface_decl != nullptr && !iface_decl->params.empty()) {
+  if (iface_decl != nullptr) {
+    bool has_value_param = false;
+    std::vector<const lang::ParamDecl*> non_local_params;
+    for (const lang::ParamDecl& p : iface_decl->params) {
+      if (!p.is_localparam) {
+        non_local_params.push_back(&p);
+        if (!p.is_type_param) {
+          has_value_param = true;
+        }
+      }
+    }
+    if (!has_value_param) {
+      return std::string(base);
+    }
+    std::unordered_map<std::string, lang::ConstValue> overrides;
+    for (size_t i = 0; i < dt.class_param_args.size(); ++i) {
+      const lang::ClassParamArg& arg = dt.class_param_args[i];
+      const lang::ParamDecl* pd = nullptr;
+      std::string pname = arg.param_name;
+      if (!pname.empty()) {
+        for (const lang::ParamDecl* cand : non_local_params) {
+          if (cand->name == pname) {
+            pd = cand;
+            break;
+          }
+        }
+      } else if (i < non_local_params.size()) {
+        pd = non_local_params[i];
+        pname = pd->name;
+      }
+      if (!pname.empty() && arg.expr_val != nullptr) {
+        overrides.insert_or_assign(pname, eval_vif_expr(*arg.expr_val, pd, eval_sidx, nullptr));
+      }
+    }
+    LocalFrameBuilder param_fb;
+    std::string out = std::string(base) + "#(";
     bool first = true;
     for (const lang::ParamDecl& p : iface_decl->params) {
-      if (p.is_type_param || p.is_localparam) {
+      if (p.is_type_param) {
         continue;
       }
       lang::ConstValue val = Logic4::Zero(32, true);
-      if (const auto oit = overrides.find(p.name); oit != overrides.end()) {
-        val = oit->second;
-      } else if (p.default_value != nullptr) {
-        if (auto lv = EvalStaticLogic(*p.default_value, eval_sidx); lv.has_value()) {
-          val = *lv;
+      if (!p.is_localparam) {
+        if (const auto oit = overrides.find(p.name); oit != overrides.end()) {
+          val = oit->second;
+        } else if (p.default_value != nullptr) {
+          val = eval_vif_expr(*p.default_value, &p, scopes_.size(), &param_fb);
         }
+      } else if (p.default_value != nullptr) {
+        val = eval_vif_expr(*p.default_value, &p, scopes_.size(), &param_fb);
+      }
+      if (const auto* sv = std::get_if<std::string>(&val); sv != nullptr) {
+        param_fb.local_str_params.insert_or_assign(p.name, *sv);
+      } else if (const auto* rv = std::get_if<double>(&val); rv != nullptr) {
+        param_fb.local_real_params.insert_or_assign(p.name, *rv);
+      } else if (const auto* lv = std::get_if<Logic4>(&val); lv != nullptr) {
+        param_fb.local_val_params.insert_or_assign(p.name, *lv);
+      }
+      if (p.is_localparam) {
+        continue;
       }
       if (!first) {
         out += ',';
@@ -558,13 +635,24 @@ std::string Lowerer::FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
       first = false;
       out += fmt::format(".{}={}", p.name, FormatConstValueKey(val));
     }
-  } else {
-    for (size_t i = 0; i < fallback.size(); ++i) {
-      if (i > 0u) {
-        out += ',';
-      }
-      out += fmt::format(".{}={}", fallback[i].first, FormatConstValueKey(fallback[i].second));
+    out += ')';
+    return out;
+  }
+
+  if (dt.class_param_args.empty()) {
+    return std::string(raw_name);
+  }
+  std::string out = std::string(base) + "#(";
+  for (size_t i = 0; i < dt.class_param_args.size(); ++i) {
+    const lang::ClassParamArg& arg = dt.class_param_args[i];
+    const std::string pname = arg.param_name.empty() ? fmt::format("p{}", i) : arg.param_name;
+    const lang::ConstValue val = (arg.expr_val != nullptr)
+                                     ? eval_vif_expr(*arg.expr_val, nullptr, eval_sidx, nullptr)
+                                     : lang::ConstValue{Logic4::Zero(32, true)};
+    if (i > 0u) {
+      out += ',';
     }
+    out += fmt::format(".{}={}", pname, FormatConstValueKey(val));
   }
   out += ')';
   return out;
@@ -637,6 +725,56 @@ std::optional<size_t> Lowerer::FindInterfaceScopeForExpr(const lang::Expr& base_
     return FindInterfaceScopeForExpr(*ix->base, sidx, fb);
   }
   return std::nullopt;
+}
+
+std::string_view StripTrailingSpecParams(std::string_view name) noexcept {
+  if (name.size() < 3u || name.back() != ')')
+    return name;
+  int depth = 0;
+  bool in_str = false;
+  for (size_t i = name.size(); i-- > 0u;) {
+    const char c = name[i];
+    if (c == '"' && (i == 0u || name[i - 1u] != '\\'))
+      in_str = !in_str;
+    else if (!in_str && c == ')')
+      ++depth;
+    else if (!in_str && c == '(' && --depth == 0)
+      return (i > 0u && name[i - 1u] == '#') ? name.substr(0u, i - 1u) : name;
+  }
+  return name;
+}
+
+void RedirectBareDefaultClassMaps(
+    ir::SimDesign& design,
+    std::unordered_map<const lang::ElaboratedInstance*, std::unordered_map<std::string, ClassId>>&
+        inst_local_classes,
+    std::unordered_map<std::string, std::unordered_map<std::string, ClassId>>& pkg_classes,
+    std::unordered_map<std::string, ClassId>& unit_classes_by_name, ClassId tmpl_cid,
+    ClassId spec_cid, const lang::ElaboratedInstance* base_owner, const std::string& owner_pkg,
+    const std::string& canon_base, const std::string& decl_name) {
+  auto redir = [&](auto& tbl, const std::string& key) {
+    if (const auto it = tbl.find(key); it != tbl.end() && it->second == tmpl_cid)
+      it->second = spec_cid;
+  };
+  std::string local_name = canon_base;
+  const std::string pfx = (base_owner != nullptr)
+                              ? (base_owner->full_path + "::")
+                              : (!owner_pkg.empty() ? (owner_pkg + "::") : std::string("$unit::"));
+  if (local_name.starts_with(pfx))
+    local_name.erase(0u, pfx.size());
+  redir(design.class_by_name, canon_base), redir(design.class_by_name, local_name);
+  redir(design.class_by_name, decl_name);
+  if (base_owner != nullptr) {
+    if (const auto oit = inst_local_classes.find(base_owner); oit != inst_local_classes.end())
+      redir(oit->second, local_name), redir(oit->second, decl_name);
+  } else if (!owner_pkg.empty()) {
+    redir(design.class_by_name, owner_pkg + "::" + local_name);
+    if (const auto pit = pkg_classes.find(owner_pkg); pit != pkg_classes.end())
+      redir(pit->second, local_name), redir(pit->second, decl_name);
+  } else {
+    redir(design.class_by_name, "$unit::" + local_name);
+    redir(unit_classes_by_name, local_name), redir(unit_classes_by_name, decl_name);
+  }
 }
 
 }  // namespace svpp::frontend::detail
