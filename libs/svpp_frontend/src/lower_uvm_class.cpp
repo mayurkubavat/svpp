@@ -778,29 +778,4 @@ bool Lowerer::PopulateStructFieldCollectionLit(const lang::Expr& lhs_ast,
   return true;
 }
 
-void AlignStructHandleKinds(const std::vector<lang::ResolvedStructField>& fields,
-                            std::vector<uint32_t>& offs, std::vector<ir::HvlKind>& kinds) {
-  if (fields.empty())
-    return;
-  std::vector<uint32_t> raw_offs;
-  std::vector<ir::HvlKind> raw_kinds;
-  CollectEmbeddedStructHandles(fields, 0u, raw_offs, raw_kinds);
-  const size_t base_n = offs.size(), raw_n = std::min(raw_offs.size(), raw_kinds.size());
-  for (size_t i = 0u; i < raw_n; ++i)
-    if ((raw_kinds[i] == ir::HvlKind::kQueue || raw_kinds[i] == ir::HvlKind::kDynArray ||
-         raw_kinds[i] == ir::HvlKind::kAssocArray) &&
-        !std::binary_search(offs.begin(), offs.begin() + static_cast<std::ptrdiff_t>(base_n),
-                            raw_offs[i]))
-      offs.push_back(raw_offs[i]);
-  if (offs.size() > base_n)
-    std::sort(offs.begin(), offs.end()),
-        offs.erase(std::unique(offs.begin(), offs.end()), offs.end());
-  kinds.assign(offs.size(), ir::HvlKind::kNone);
-  for (size_t i = 0u; i < raw_n; ++i)
-    if (raw_kinds[i] != ir::HvlKind::kNone)
-      if (const auto it = std::lower_bound(offs.begin(), offs.end(), raw_offs[i]);
-          it != offs.end() && *it == raw_offs[i])
-        kinds[static_cast<size_t>(it - offs.begin())] = raw_kinds[i];
-}
-
 }  // namespace svpp::frontend::detail

@@ -6,6 +6,8 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cstddef>
+#include <unordered_set>
 
 #include "lower_internal.hpp"
 
@@ -422,6 +424,163 @@ Status Lowerer::CheckEnumAssignment(const ir::IrLvalue& lhs, const lang::Expr& r
     return invalid();
   }
   return OkStatus();
+}
+
+void Lowerer::PropagateInterfaceVirtualFlags(size_t ci, std::vector<size_t>& chain) {
+  ir::SimClassDef& cdef = design_.classes[ci];
+  std::vector<size_t> iface_stack;
+  for (size_t anc : chain)
+    for (const ClassId iid : design_.classes[anc].implemented_interfaces)
+      if (iid.IsValid() && iid.Index() < design_.classes.size())
+        iface_stack.push_back(iid.Index());
+  std::unordered_set<size_t> visited;
+  while (!iface_stack.empty()) {
+    const size_t ii = iface_stack.back();
+    iface_stack.pop_back();
+    if (!visited.insert(ii).second || ii >= class_ast_by_id_.size())
+      continue;
+    if (const lang::ClassDecl* idecl = class_ast_by_id_[ii]; idecl != nullptr)
+      for (const lang::SubprogramDecl& m : idecl->methods)
+        if (m.name != "new")
+          if (const auto ait = cdef.method_access.find(m.name); ait != cdef.method_access.end())
+            ait->second.is_virtual = true;
+    if (design_.classes[ii].base_class.IsValid())
+      iface_stack.push_back(design_.classes[ii].base_class.Index());
+    for (const ClassId sub_iid : design_.classes[ii].implemented_interfaces)
+      if (sub_iid.IsValid() && sub_iid.Index() < design_.classes.size())
+        iface_stack.push_back(sub_iid.Index());
+  }
+}
+
+Status Lowerer::CheckFieldAccess(const ir::SimClassDef& cdef, std::string_view field_name,
+                                 SourceLoc loc) const {
+  if (const auto fit = cdef.field_index.find(std::string(field_name));
+      fit != cdef.field_index.end()) {
+    const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
+    return CheckMemberVisibility(
+        field_name,
+        {.is_local = fm.is_local, .is_protected = fm.is_protected, .owner_class = fm.owner_class},
+        loc);
+  }
+  if (const auto sit = cdef.static_field_access.find(std::string(field_name));
+      sit != cdef.static_field_access.end())
+    return CheckMemberVisibility(field_name, sit->second, loc);
+  return OkStatus();
+}
+
+Status Lowerer::CheckMethodAccess(const ir::SimClassDef& cdef, std::string_view method_name,
+                                  SourceLoc loc) const {
+  if (const auto mit = cdef.method_access.find(std::string(method_name));
+      mit != cdef.method_access.end())
+    return CheckMemberVisibility(method_name, mit->second, loc);
+  if (const auto smit = cdef.static_method_access.find(std::string(method_name));
+      smit != cdef.static_method_access.end())
+    return CheckMemberVisibility(method_name, smit->second, loc);
+  return OkStatus();
+}
+
+std::optional<ir::IrLvalue> Lowerer::TryLowerScopedStaticLval(const lang::IdentExpr& id,
+                                                              std::optional<size_t> sidx,
+                                                              SourceLoc loc) const {
+  const auto cid = ResolveScopedClassTarget(id, sidx, loc);
+  if (!cid.has_value()) {
+    return std::nullopt;
+  }
+  ClassId cur = *cid;
+  for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
+    const ir::SimClassDef& cdef = design_.classes[cur.Index()];
+    if (const auto fit = cdef.static_fields.find(id.name); fit != cdef.static_fields.end()) {
+      MarkNonLocalRef();
+      const ir::SimSignal& s = design_.signals[fit->second.Index()];
+      return ir::IrLvalue{
+          .target = ir::SignalLval{.signal = fit->second, .slice = std::nullopt},
+          .width = s.width,
+          .is_signed = s.is_signed,
+          .four_state = s.four_state,
+          .hvl_kind = s.hvl_kind,
+          .class_id = s.class_id,
+          .enum_id = s.enum_id,
+      };
+    }
+    cur = cdef.base_class;
+  }
+  return std::nullopt;
+}
+
+std::optional<uint32_t> Lowerer::TryResolveScopedClassMethod(const lang::IdentExpr& id,
+                                                             std::optional<size_t> sidx,
+                                                             SourceLoc loc) const {
+  const auto cid = ResolveScopedClassTarget(id, sidx, loc);
+  if (!cid.has_value()) {
+    return std::nullopt;
+  }
+  ClassId cur = *cid;
+  for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
+    const ir::SimClassDef& cdef = design_.classes[cur.Index()];
+    if (const auto sit = cdef.static_methods.find(id.name); sit != cdef.static_methods.end()) {
+      return sit->second;
+    }
+    if (const auto vit = cdef.vtable.find(id.name); vit != cdef.vtable.end()) {
+      return vit->second;
+    }
+    cur = cdef.base_class;
+  }
+  return std::nullopt;
+}
+
+Result<std::optional<uint32_t>> Lowerer::TryResolveStaticMethodOnHandle(const lang::MemberExpr& mem,
+                                                                        std::optional<size_t> sidx,
+                                                                        const LocalFrameBuilder* fb,
+                                                                        SourceLoc loc) const {
+  const ir::SimClassDef* cdef = ResolveExprClassDef(*mem.base, sidx, fb);
+  if (cdef == nullptr)
+    return std::optional<uint32_t>{std::nullopt};
+  SVPP_RETURN_IF_ERROR(CheckMethodAccess(*cdef, mem.member, loc));
+  // IEEE 1800-2023 §8.9: Static methods invoked via a class handle dispatch statically.
+  if (const auto smit = cdef->static_methods.find(mem.member); smit != cdef->static_methods.end())
+    if (const auto vit = cdef->vtable.find(mem.member);
+        vit == cdef->vtable.end() || vit->second == smit->second)
+      return std::optional<uint32_t>{smit->second};
+  return std::optional<uint32_t>{std::nullopt};
+}
+
+Result<std::optional<ir::IrStmtPtr>> Lowerer::TryLowerStaticHandleMethodStmt(
+    const lang::CallExpr& call, const lang::MemberExpr& mem, std::optional<size_t> sidx,
+    LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc) {
+  SVPP_ASSIGN_OR_RETURN(const std::optional<uint32_t> static_id,
+                        TryResolveStaticMethodOnHandle(mem, sidx, fb, loc));
+  if (!static_id.has_value())
+    return std::optional<ir::IrStmtPtr>{std::nullopt};
+  ir::TaskCallIrStmt tc{.subprogram_id = *static_id};
+  SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*static_id, call.args, call.arg_names, sidx, fb,
+                                            pkg_ctx, loc, tc.args, tc.arg_lvals));
+  return std::optional<ir::IrStmtPtr>{
+      std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = loc})};
+}
+
+void AlignStructHandleKinds(const std::vector<lang::ResolvedStructField>& fields,
+                            std::vector<uint32_t>& offs, std::vector<ir::HvlKind>& kinds) {
+  if (fields.empty())
+    return;
+  std::vector<uint32_t> raw_offs;
+  std::vector<ir::HvlKind> raw_kinds;
+  CollectEmbeddedStructHandles(fields, 0u, raw_offs, raw_kinds);
+  const size_t base_n = offs.size(), raw_n = std::min(raw_offs.size(), raw_kinds.size());
+  for (size_t i = 0u; i < raw_n; ++i)
+    if ((raw_kinds[i] == ir::HvlKind::kQueue || raw_kinds[i] == ir::HvlKind::kDynArray ||
+         raw_kinds[i] == ir::HvlKind::kAssocArray) &&
+        !std::binary_search(offs.begin(), offs.begin() + static_cast<std::ptrdiff_t>(base_n),
+                            raw_offs[i]))
+      offs.push_back(raw_offs[i]);
+  if (offs.size() > base_n)
+    std::sort(offs.begin(), offs.end()),
+        offs.erase(std::unique(offs.begin(), offs.end()), offs.end());
+  kinds.assign(offs.size(), ir::HvlKind::kNone);
+  for (size_t i = 0u; i < raw_n; ++i)
+    if (raw_kinds[i] != ir::HvlKind::kNone)
+      if (const auto it = std::lower_bound(offs.begin(), offs.end(), raw_offs[i]);
+          it != offs.end() && *it == raw_offs[i])
+        kinds[static_cast<size_t>(it - offs.begin())] = raw_kinds[i];
 }
 
 }  // namespace svpp::frontend::detail

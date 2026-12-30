@@ -614,4 +614,131 @@ Status Lowerer::CheckNotConstRefWrite(const lang::Expr& expr, const LocalFrameBu
   return OkStatus();
 }
 
+void Lowerer::BuildPackageTypedefIndices() {
+  for (const auto& [pname, ptds] : elab_.package_typedefs) {
+    (void)pname;
+    for (const auto& [tname, trt] : ptds) {
+      all_package_typedefs_.try_emplace(tname, &trt);
+    }
+  }
+  for (const auto& [pname, pdecl] : elab_.packages) {
+    if (pdecl == nullptr) {
+      continue;
+    }
+    auto& by_pkg = pkg_typedef_asts_by_pkg_[pname];
+    auto& imp_idx = pkg_imports_by_pkg_[pname];
+    auto& oob_by_cls = pkg_oob_methods_by_class_[pname];
+    for (const lang::ModuleItem& pitem : pdecl->items) {
+      if (const auto* td = std::get_if<lang::TypedefDecl>(&pitem.node); td != nullptr) {
+        if (td->type.kind == lang::BaseTypeKind::kNamed && td->type.package_name.empty() &&
+            td->type.scope_segments.empty() && td->type.type_name == td->name &&
+            td->type.class_param_args.empty()) {
+          continue;
+        }
+        by_pkg.try_emplace(td->name, td);
+        pkg_typedef_ast_by_name_.try_emplace(td->name, td);
+        if (!td->unpacked_dims.empty()) {
+          pkg_typedef_udims_by_name_.try_emplace(td->name, td);
+        }
+      } else if (const auto* imp = std::get_if<lang::ImportDecl>(&pitem.node); imp != nullptr) {
+        imp_idx.imports.push_back(imp);
+      } else if (const auto* exp = std::get_if<lang::PackageExportDecl>(&pitem.node);
+                 exp != nullptr) {
+        imp_idx.exports.push_back(exp);
+      } else if (const auto* sub = std::get_if<lang::SubprogramDecl>(&pitem.node); sub != nullptr) {
+        if (const size_t sep = sub->name.find("::"); sep != std::string::npos) {
+          oob_by_cls[sub->name.substr(0u, sep)].push_back(sub);
+        }
+      }
+    }
+  }
+  auto& unit_tds = pkg_typedef_asts_by_pkg_["$unit"];
+  for (const lang::ModuleItem& uitem : unit_items_) {
+    if (const auto* td = std::get_if<lang::TypedefDecl>(&uitem.node); td != nullptr) {
+      if (td->type.kind == lang::BaseTypeKind::kNamed && td->type.package_name.empty() &&
+          td->type.scope_segments.empty() && td->type.type_name == td->name &&
+          td->type.class_param_args.empty()) {
+        continue;
+      }
+      unit_tds.try_emplace(td->name, td);
+      pkg_typedef_ast_by_name_.try_emplace(td->name, td);
+      if (!td->unpacked_dims.empty()) {
+        pkg_typedef_udims_by_name_.try_emplace(td->name, td);
+      }
+    }
+  }
+}
+
+std::optional<lang::ResolvedType> Lowerer::InferLhsStructTypeOwned(
+    const lang::Expr& lhs, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
+  auto make_field_rt = [](const lang::ResolvedStructField& lf, uint32_t w) {
+    lang::ResolvedType rt;
+    rt.kind = lf.is_union ? lang::BaseTypeKind::kUnionPacked
+                          : (!lf.sub_fields.empty() ? lang::BaseTypeKind::kStructPacked
+                                                    : lang::BaseTypeKind::kLogic);
+    rt.width = w;
+    rt.is_signed = lf.is_signed;
+    rt.is_packed = lf.is_packed;
+    rt.four_state = lf.four_state;
+    rt.is_union = lf.is_union;
+    rt.packed_elem_width = lf.packed_elem_width;
+    rt.packed_dims = lf.packed_dims;
+    rt.struct_fields = lf.sub_fields;
+    return rt;
+  };
+  if (const auto chain = TryResolveStructMemberChain(lhs, sidx, fb);
+      chain.has_value() && chain->leaf_field != nullptr &&
+      chain->leaf_field->unpacked_dims.empty() &&
+      (!chain->leaf_field->sub_fields.empty() ||
+       (chain->leaf_field->is_packed && !chain->leaf_field->packed_dims.empty()))) {
+    return make_field_rt(*chain->leaf_field, chain->leaf_field->width);
+  }
+  if (std::holds_alternative<lang::IndexExpr>(lhs.node)) {
+    size_t depth = 0u;
+    const lang::Expr* base = &lhs;
+    while (const auto* inner = std::get_if<lang::IndexExpr>(&base->node)) {
+      ++depth;
+      base = inner->base.get();
+    }
+    if (const auto chain = TryResolveStructMemberChain(*base, sidx, fb);
+        chain.has_value() && chain->leaf_field != nullptr &&
+        chain->leaf_field->unpacked_dims.size() == depth &&
+        chain->leaf_field->packed_elem_width > 0u &&
+        (!chain->leaf_field->sub_fields.empty() ||
+         (chain->leaf_field->is_packed && !chain->leaf_field->packed_dims.empty()))) {
+      return make_field_rt(*chain->leaf_field, chain->leaf_field->packed_elem_width);
+    }
+    if (const lang::ResolvedType* base_rt = InferBaseStructType(lhs, sidx, fb);
+        base_rt != nullptr && !base_rt->packed_dims.empty() && !base_rt->struct_fields.empty()) {
+      const size_t urank = ComputeExprUnpackedRank(*base, sidx, fb);
+      if (depth < urank || depth > urank + base_rt->packed_dims.size()) {
+        return std::nullopt;
+      }
+      if (depth == urank) {
+        return *base_rt;
+      }
+      lang::ResolvedType elem_rt = *base_rt;
+      const size_t peel = depth - urank;
+      for (size_t i = 0u; i < peel; ++i) {
+        const auto [hi, lo] = elem_rt.packed_dims.front();
+        const auto span = static_cast<uint32_t>(
+            std::llabs(static_cast<int64_t>(hi) - static_cast<int64_t>(lo)) + 1);
+        elem_rt.packed_dims.erase(elem_rt.packed_dims.begin());
+        if (span > 0u) {
+          elem_rt.width /= span;
+        }
+      }
+      elem_rt.packed_elem_width = 0u;
+      if (!elem_rt.packed_dims.empty()) {
+        const auto [nhi, nlo] = elem_rt.packed_dims.front();
+        const auto nspan = static_cast<uint32_t>(
+            std::llabs(static_cast<int64_t>(nhi) - static_cast<int64_t>(nlo)) + 1);
+        elem_rt.packed_elem_width = (nspan > 0u) ? (elem_rt.width / nspan) : 0u;
+      }
+      return elem_rt;
+    }
+  }
+  return std::nullopt;
+}
+
 }  // namespace svpp::frontend::detail

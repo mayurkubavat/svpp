@@ -17,127 +17,19 @@
 
 namespace svpp::frontend::detail {
 
+void AppendExplicitPackedBounds(const lang::ResolvedType* rt,
+                                std::vector<std::pair<int64_t, int64_t>>& out);
+void AppendStructFieldPackedBounds(const lang::ResolvedStructField& sf, size_t pskip,
+                                   std::vector<std::pair<int64_t, int64_t>>& out);
+SignalId PeelSliceSignal(const ir::IrExpr* cur_ir, size_t depth) noexcept;
+bool CollectEnclosingLocalVars(const lang::Stmt* stmt, const lang::ForeachStmt* target,
+                               std::vector<const lang::VarDecl*>& out);
+
 namespace {
 
 ir::IrExprPtr IndexLiteral(int64_t index, SourceLoc loc) {
   return std::make_unique<ir::IrExpr>(
       ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::FromI64(32, index, true)}, .loc = loc});
-}
-
-bool IsPredefinedAtomType(lang::BaseTypeKind k) noexcept {
-  return k == lang::BaseTypeKind::kByte || k == lang::BaseTypeKind::kShortint ||
-         k == lang::BaseTypeKind::kInt || k == lang::BaseTypeKind::kLongint ||
-         k == lang::BaseTypeKind::kInteger || k == lang::BaseTypeKind::kTime ||
-         k == lang::BaseTypeKind::kReal || k == lang::BaseTypeKind::kString ||
-         k == lang::BaseTypeKind::kChandle || k == lang::BaseTypeKind::kEvent ||
-         k == lang::BaseTypeKind::kVirtualInterface || k == lang::BaseTypeKind::kVoid;
-}
-
-void AppendExplicitPackedBounds(const lang::ResolvedType* rt,
-                                std::vector<std::pair<int64_t, int64_t>>& out) {
-  if (rt == nullptr)
-    return;
-  if (!rt->packed_dims.empty()) {
-    for (const auto& [msb, lsb] : rt->packed_dims)
-      out.emplace_back(msb, lsb);
-  } else if (!IsPredefinedAtomType(rt->kind) &&
-             !(rt->kind == lang::BaseTypeKind::kNamed && !rt->is_packed &&
-               rt->struct_fields.empty()) &&
-             (rt->width > 1u || rt->msb != 0 || rt->lsb != 0)) {
-    out.emplace_back(rt->msb, rt->lsb);
-  }
-}
-
-void AppendStructFieldPackedBounds(const lang::ResolvedStructField& sf, size_t pskip,
-                                   std::vector<std::pair<int64_t, int64_t>>& out) {
-  const uint32_t ew =
-      (!sf.unpacked_dims.empty() && sf.packed_elem_width > 0u) ? sf.packed_elem_width : sf.width;
-  if (!sf.packed_dims.empty()) {
-    for (size_t p = pskip; p < sf.packed_dims.size(); ++p)
-      out.emplace_back(sf.packed_dims[p].first, sf.packed_dims[p].second);
-    if (sf.is_packed && !sf.sub_fields.empty() && pskip <= sf.packed_dims.size()) {
-      uint64_t prod = 1u;
-      for (const auto& [hi, lo] : sf.packed_dims) {
-        const uint64_t span =
-            static_cast<uint64_t>((hi >= lo) ? (static_cast<int64_t>(hi) - lo)
-                                             : (static_cast<int64_t>(lo) - hi)) + 1u;
-        if (span == 0u || prod > static_cast<uint64_t>(ew) / span) { prod = 0u; break; }
-        prod *= span;
-      }
-      if (prod > 0u && ew > prod && (ew % prod) == 0u)
-        out.emplace_back(static_cast<int64_t>(ew / prod) - 1, 0);
-    }
-  } else if (sf.is_packed && !sf.is_real && !sf.is_void && !sf.is_string && pskip == 0u && ew > 1u)
-    out.emplace_back(static_cast<int64_t>(ew) - 1, 0);
-}
-
-SignalId PeelSliceSignal(const ir::IrExpr* cur_ir, size_t depth) noexcept {
-  for (size_t peeled = 0u; peeled < depth; ++peeled) {
-    const auto* sl = cur_ir ? std::get_if<ir::SliceIrExpr>(&cur_ir->node) : nullptr;
-    if (sl == nullptr || sl->base == nullptr)
-      return SignalId::Invalid();
-    cur_ir = sl->base.get();
-  }
-  const auto* sr = cur_ir ? std::get_if<ir::SignalReadExpr>(&cur_ir->node) : nullptr;
-  return sr ? sr->signal : SignalId::Invalid();
-}
-
-bool CollectEnclosingLocalVars(const lang::Stmt* stmt, const lang::ForeachStmt* target,
-                               std::vector<const lang::VarDecl*>& out) {
-  if (stmt == nullptr)
-    return false;
-  auto visit_scoped = [&](const auto& vars, const auto& children) {
-    const size_t saved = out.size();
-    for (const lang::VarDecl& lv : vars)
-      out.push_back(&lv);
-    for (const lang::StmtPtr& s : children)
-      if (CollectEnclosingLocalVars(s.get(), target, out))
-        return true;
-    out.resize(saved);
-    return false;
-  };
-  return std::visit(
-      [&](const auto& n) -> bool {
-        using T = std::decay_t<decltype(n)>;
-        if constexpr (std::is_same_v<T, lang::ForeachStmt>) {
-          return (&n == target) || CollectEnclosingLocalVars(n.body.get(), target, out);
-        } else if constexpr (std::is_same_v<T, lang::BlockStmt>) {
-          return visit_scoped(n.local_vars, n.stmts);
-        } else if constexpr (std::is_same_v<T, lang::ForkStmt>) {
-          return visit_scoped(n.locals, n.branches);
-        } else if constexpr (std::is_same_v<T, lang::IfStmt>) {
-          return CollectEnclosingLocalVars(n.then_branch.get(), target, out) ||
-                 CollectEnclosingLocalVars(n.else_branch.get(), target, out);
-        } else if constexpr (std::is_same_v<T, lang::CaseStmt>) {
-          return std::ranges::any_of(n.items, [&](const lang::CaseItem& ci) {
-            return CollectEnclosingLocalVars(ci.body.get(), target, out);
-          });
-        } else if constexpr (std::is_same_v<T, lang::ForStmt>) {
-          const size_t saved = out.size();
-          for (const lang::VarDecl& iv : n.init_vars)
-            out.push_back(&iv);
-          if (CollectEnclosingLocalVars(n.body.get(), target, out))
-            return true;
-          out.resize(saved);
-          return false;
-        } else if constexpr (std::is_same_v<T, lang::WhileStmt> ||
-                             std::is_same_v<T, lang::RepeatStmt> ||
-                             std::is_same_v<T, lang::ForeverStmt> ||
-                             std::is_same_v<T, lang::DelayStmt> ||
-                             std::is_same_v<T, lang::EventCtrlStmt> ||
-                             std::is_same_v<T, lang::WaitStmt> ||
-                             std::is_same_v<T, lang::CycleDelayStmt>) {
-          return CollectEnclosingLocalVars(n.body.get(), target, out);
-        } else if constexpr (std::is_same_v<T, lang::ImmediateAssertStmt> ||
-                             std::is_same_v<T, lang::ExpectStmt> ||
-                             std::is_same_v<T, lang::WaitOrderStmt>) {
-          return CollectEnclosingLocalVars(n.pass_stmt.get(), target, out) ||
-                 CollectEnclosingLocalVars(n.fail_stmt.get(), target, out);
-        } else {
-          return false;
-        }
-      },
-      stmt->node);
 }
 
 }  // namespace

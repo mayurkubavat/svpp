@@ -5,7 +5,9 @@
  */
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <type_traits>
 #include <unordered_map>
@@ -19,6 +21,15 @@
 namespace svpp::frontend::detail {
 
 namespace {
+
+template <typename T, typename... Ts>
+inline constexpr bool kIsAny = (std::is_same_v<T, Ts> || ...);
+
+double ScopeScale(const ir::SimDesign& design, ScopeId scope) {
+  const ir::SimScope& sc = design.scopes[scope.Index()];
+  const int32_t unit = sc.has_timescale ? sc.timescale.unit_exp : design.timescale.unit_exp;
+  return std::pow(10.0, static_cast<double>(unit - design.timescale.precision_exp));
+}
 
 struct ScopedNonLocalRefTracker {
   bool& flag;
@@ -585,6 +596,174 @@ void Lowerer::CollectTemplatedAlwaysFfDrivers(
       }
     }
   }
+}
+
+void Lowerer::CollectLvalWrites(const ir::IrLvalue& lv, std::vector<SignalId>& out,
+                                std::vector<ArrayId>* out_arrays) const {
+  std::visit(
+      [&](const auto& t) {
+        using T = std::decay_t<decltype(t)>;
+        if constexpr (std::is_same_v<T, ir::SignalLval>) {
+          if (t.signal.IsValid()) {
+            out.push_back(t.signal);
+          }
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ArrayLval>>) {
+          if (out_arrays != nullptr && t != nullptr && t->array.IsValid()) {
+            out_arrays->push_back(t->array);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ArrayRefLval>) {
+          if (out_arrays != nullptr && t.array.IsValid()) {
+            out_arrays->push_back(t.array);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
+          for (const ir::IrLvalue& p : t.parts) {
+            CollectLvalWrites(p, out, out_arrays);
+          }
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::StreamLval>>) {
+          if (t != nullptr) {
+            for (const ir::StreamLvalItem& it : t->items) {
+              if (it.lval != nullptr) {
+                CollectLvalWrites(*it.lval, out, out_arrays);
+              }
+            }
+          }
+        }
+      },
+      lv.target);
+}
+
+void Lowerer::CollectStmtWrites(const ir::IrStmt& s, std::vector<SignalId>& out,
+                                std::vector<ArrayId>* out_arrays) const {
+  auto rec_vec = [&](const std::vector<ir::IrStmtPtr>& stmts) {
+    for (const ir::IrStmtPtr& st : stmts) {
+      CollectStmtWrites(*st, out, out_arrays);
+    }
+  };
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
+          rec_vec(node.stmts);
+        } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
+          CollectLvalWrites(node.lhs, out, out_arrays);
+        } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
+          CollectStmtWrites(*node.then_branch, out, out_arrays);
+          if (node.else_branch != nullptr) {
+            CollectStmtWrites(*node.else_branch, out, out_arrays);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
+          for (const ir::CaseIrItem& ci : node.items) {
+            CollectStmtWrites(*ci.body, out, out_arrays);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
+          rec_vec(node.init);
+          rec_vec(node.step);
+          CollectStmtWrites(*node.body, out, out_arrays);
+        } else if constexpr (kIsAny<T, ir::WhileIrStmt, ir::RepeatIrStmt, ir::ForeverIrStmt,
+                                    ir::DelayIrStmt, ir::EventWaitIrStmt>) {
+          CollectStmtWrites(*node.body, out, out_arrays);
+        }
+      },
+      s.node);
+}
+
+Status Lowerer::LowerGateInst(size_t sidx, const lang::GateInstDecl& gate) {
+  if (gate.kind == lang::GateKind::kSwitchUni || gate.kind == lang::GateKind::kSwitchBidi ||
+      gate.kind == lang::GateKind::kPull) {
+    return LowerSwitchOrPullInst(sidx, gate);
+  }
+  if (gate.terminals.size() < 2) {
+    return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                       "gate primitive requires at least 2 terminals", gate.loc));
+  }
+  const ScopeContext& ctx = scopes_[sidx];
+  const ir::SimGateKind gk = ConvertGateKind(gate.kind);
+  const bool is_tristate = (gk == ir::SimGateKind::kBufif0 || gk == ir::SimGateKind::kBufif1 ||
+                            gk == ir::SimGateKind::kNotif0 || gk == ir::SimGateKind::kNotif1);
+  const double scale = ScopeScale(design_, ctx.scope_id);
+  const ir::DelayTuple gate_delays =
+      ExtractDelayTupleAfterLoc(gate.loc, sidx, /*stop_at_lparen_non_strength=*/true);
+  const std::string prim_label = gate.inst_name.empty() ? gate.primitive_kw : gate.inst_name;
+  const size_t proc_start = design_.processes.size();
+
+  uint32_t gate_width = 1;
+  if (gate.array_range.has_value() && gate.array_range->msb != nullptr &&
+      gate.array_range->lsb != nullptr) {
+    SVPP_ASSIGN_OR_RETURN(const int64_t hi, EvalStaticI64(*gate.array_range->msb, sidx));
+    SVPP_ASSIGN_OR_RETURN(const int64_t lo, EvalStaticI64(*gate.array_range->lsb, sidx));
+    gate_width = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+  }
+
+  // Check if terminal[0] (output) is an `inout` aliased port (whole vector or bit-select).
+  if (auto st = TryLowerInoutGate(sidx, gate, gk, is_tristate); st.has_value()) {
+    if (st->has_value() && (!gate.drive_strength.Empty() || !gate_delays.Empty())) {
+      for (size_t pi = proc_start; pi < design_.processes.size(); ++pi) {
+        const ir::SimProcess& p = design_.processes[pi];
+        if (p.gate_spec.has_value() && p.gate_spec->net_target.has_value()) {
+          RegisterDriverStrengthDelay(p.gate_spec->net_target->net, p.gate_spec->net_target->driver,
+                                      SignalId::Invalid(), p.id, ctx.scope_id, prim_label,
+                                      gate.drive_strength, gate_delays, scale);
+        }
+      }
+    }
+    return std::move(*st);
+  }
+
+  SVPP_ASSIGN_OR_RETURN(ir::IrLvalue out_lval, LowerLvalue(*gate.terminals[0], sidx, nullptr));
+  if (!gate.array_range.has_value()) {
+    gate_width = out_lval.width;
+  }
+
+  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr data_e,
+                        LowerExpr(*gate.terminals[1], sidx, nullptr, nullptr, ""));
+  ir::IrExprPtr ctrl_e;
+  std::vector<ir::IrExprPtr> extra;
+  if (is_tristate) {
+    if (gate.terminals.size() < 3) {
+      return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                         "tri-state gate requires control terminal", gate.loc));
+    }
+    SVPP_ASSIGN_OR_RETURN(ctrl_e, LowerExpr(*gate.terminals[2], sidx, nullptr, nullptr, ""));
+  } else {
+    for (size_t i = 2; i < gate.terminals.size(); ++i) {
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ei,
+                            LowerExpr(*gate.terminals[i], sidx, nullptr, nullptr, ""));
+      extra.push_back(std::move(ei));
+    }
+  }
+
+  ir::GateEvalSpec spec;
+  spec.kind = gk;
+  spec.width = gate_width;
+  spec.data_expr = std::move(data_e);
+  spec.ctrl_expr = std::move(ctrl_e);
+  spec.extra_inputs = std::move(extra);
+
+  if (auto ndt = TryAllocNetDriverForLval(out_lval, gate.loc); ndt.has_value()) {
+    spec.net_target = *ndt;
+  } else {
+    spec.direct_target = std::move(out_lval);
+  }
+
+  ir::SimProcess proc;
+  proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
+  proc.scope = ctx.scope_id;
+  proc.kind = ir::SimProcessKind::kGatePrimitive;
+  proc.loc = gate.loc;
+  const NetId drv_net = spec.net_target.has_value() ? spec.net_target->net : NetId::Invalid();
+  const DriverId drv_id =
+      spec.net_target.has_value() ? spec.net_target->driver : DriverId::Invalid();
+  SignalId direct_sig = SignalId::Invalid();
+  if (!drv_net.IsValid() && spec.direct_target.has_value()) {
+    if (const auto* sl = std::get_if<ir::SignalLval>(&spec.direct_target->target); sl != nullptr) {
+      direct_sig = sl->signal;
+    }
+  }
+  proc.gate_spec = std::move(spec);
+  design_.processes.push_back(std::move(proc));
+  RegisterDriverStrengthDelay(drv_net, drv_id, direct_sig, design_.processes.back().id,
+                              ctx.scope_id, prim_label, gate.drive_strength, gate_delays, scale);
+  return OkStatus();
 }
 
 }  // namespace svpp::frontend::detail

@@ -136,31 +136,6 @@ void GateSwitchEngine::CommitResolvedNet(StateBuffer& state, uint32_t net_idx,
   }
 }
 
-ir::StrengthBit GateSwitchEngine::ReadTerminalStrengthBit(const StateBuffer& state,
-                                                          const ir::SignalBitRef& ref,
-                                                          uint32_t bit_offset) const noexcept {
-  const uint32_t pos = ref.lsb + bit_offset;
-  if (ref.net.IsValid() && ref.net.Index() < net_resolved_.size() &&
-      pos < net_resolved_[ref.net.Index()].size()) {
-    return net_resolved_[ref.net.Index()][pos];
-  }
-  const Bit4 b = ReadTerminalBit(state, ref, bit_offset);
-  return ir::StrengthBit::FromBit(b, ir::DriveStrengthPair{});
-}
-
-Bit4 GateSwitchEngine::ReadTerminalBit(const StateBuffer& state, const ir::SignalBitRef& ref,
-                                       uint32_t bit_offset) const noexcept {
-  if (!ref.signal.IsValid()) {
-    return Bit4::kZ;
-  }
-  const auto val = state.ReadEffective(ref.signal);
-  if (!val.has_value() || val->Width() == 0u) {
-    return Bit4::kX;
-  }
-  const uint32_t pos = (ref.width == 1u) ? ref.lsb : (ref.lsb + bit_offset);
-  return (pos < val->Width()) ? val->Bit(pos) : val->Bit(0);
-}
-
 void GateSwitchEngine::EvalMosSwitch(StateBuffer& state, size_t sw_idx, uint64_t now) {
   const ir::SwitchPrimitiveIR& sw = design_.gate_switch.switches[sw_idx];
   if (ir::IsPassiveBidiSwitch(sw.kind) || !sw.term_a.net.IsValid() || !sw.out_driver.IsValid()) {
@@ -343,19 +318,6 @@ void GateSwitchEngine::FlushEventsAtTime(StateBuffer& state, uint64_t now) {
       }
     }
   }
-}
-
-std::optional<ir::StrengthBit> GateSwitchEngine::GetSignalBitStrength(SignalId sig,
-                                                                      uint32_t bit) const noexcept {
-  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
-    return std::nullopt;
-  }
-  const NetId nid = design_.signals[sig.Index()].backing_net;
-  if (!nid.IsValid() || nid.Index() >= net_resolved_.size() ||
-      bit >= net_resolved_[nid.Index()].size()) {
-    return std::nullopt;
-  }
-  return net_resolved_[nid.Index()][bit];
 }
 
 void GateSwitchEngine::CollectHookedSignals(std::vector<SignalId>& out) const {

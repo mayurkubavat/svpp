@@ -612,59 +612,6 @@ void Lowerer::RegisterAllClassDefinitions() {
   }
 }
 
-void Lowerer::PropagateInterfaceVirtualFlags(size_t ci, std::vector<size_t>& chain) {
-  ir::SimClassDef& cdef = design_.classes[ci];
-  std::vector<size_t> iface_stack;
-  for (size_t anc : chain)
-    for (const ClassId iid : design_.classes[anc].implemented_interfaces)
-      if (iid.IsValid() && iid.Index() < design_.classes.size())
-        iface_stack.push_back(iid.Index());
-  std::unordered_set<size_t> visited;
-  while (!iface_stack.empty()) {
-    const size_t ii = iface_stack.back();
-    iface_stack.pop_back();
-    if (!visited.insert(ii).second || ii >= class_ast_by_id_.size())
-      continue;
-    if (const lang::ClassDecl* idecl = class_ast_by_id_[ii]; idecl != nullptr)
-      for (const lang::SubprogramDecl& m : idecl->methods)
-        if (m.name != "new")
-          if (const auto ait = cdef.method_access.find(m.name); ait != cdef.method_access.end())
-            ait->second.is_virtual = true;
-    if (design_.classes[ii].base_class.IsValid())
-      iface_stack.push_back(design_.classes[ii].base_class.Index());
-    for (const ClassId sub_iid : design_.classes[ii].implemented_interfaces)
-      if (sub_iid.IsValid() && sub_iid.Index() < design_.classes.size())
-        iface_stack.push_back(sub_iid.Index());
-  }
-}
-
-Status Lowerer::CheckFieldAccess(const ir::SimClassDef& cdef, std::string_view field_name,
-                                 SourceLoc loc) const {
-  if (const auto fit = cdef.field_index.find(std::string(field_name));
-      fit != cdef.field_index.end()) {
-    const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
-    return CheckMemberVisibility(
-        field_name,
-        {.is_local = fm.is_local, .is_protected = fm.is_protected, .owner_class = fm.owner_class},
-        loc);
-  }
-  if (const auto sit = cdef.static_field_access.find(std::string(field_name));
-      sit != cdef.static_field_access.end())
-    return CheckMemberVisibility(field_name, sit->second, loc);
-  return OkStatus();
-}
-
-Status Lowerer::CheckMethodAccess(const ir::SimClassDef& cdef, std::string_view method_name,
-                                  SourceLoc loc) const {
-  if (const auto mit = cdef.method_access.find(std::string(method_name));
-      mit != cdef.method_access.end())
-    return CheckMemberVisibility(method_name, mit->second, loc);
-  if (const auto smit = cdef.static_method_access.find(std::string(method_name));
-      smit != cdef.static_method_access.end())
-    return CheckMemberVisibility(method_name, smit->second, loc);
-  return OkStatus();
-}
-
 // `RegisterEnumType` and `ClassifyHvlKind` are implemented in `lower_class_lookup.cpp`.
 
 uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,

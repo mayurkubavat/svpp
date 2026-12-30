@@ -17,11 +17,10 @@
 ///     delegates multi-clock monitors to `EvaluateMultiClkSvaTick`) during the
 ///     Observed region, updates Preponed history rings, flushes queued sequence
 ///     match calls, and executes Reactive action blocks.
-///   - `FinalizePendingSvaAtEndOfSim`: fails unresolved strong attempts when
-///     simulation terminates.
 ///
 /// Property stepping lives in `kernel_sva_prop.cpp`; sequence stepping in
-/// `kernel_sva.cpp`; sampled-value functions & actions in `kernel_sva_sampled.cpp`.
+/// `kernel_sva.cpp`; sampled-value functions, actions & end-of-sim finalization
+/// in `kernel_sva_sampled.cpp`.
 
 #include <fmt/format.h>
 
@@ -741,71 +740,6 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
     }
   }
   fired_sva_clocks.clear();
-}
-
-void Kernel::Impl::FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, StateBuffer& state,
-                                                uint64_t now) {
-  for (size_t aid = 0; aid < design.assertions.size() && aid < sva_monitors.size(); ++aid) {
-    const ir::SimConcurrentAssert& a = design.assertions[aid];
-    if (a.kind == ir::AssertKind::kCover) {
-      continue;
-    }
-    SvaMonitorState& mon = sva_monitors[aid];
-    const char* kstr = SvaAssertKindStr(a.kind);
-    std::vector<SvaPropAttempt> attempts = std::move(mon.prop_attempts);
-    mon.prop_attempts.clear();
-    std::vector<SvaMultiClkAttemptPtr> mc_attempts = std::move(mon.multiclk_attempts);
-    mon.multiclk_attempts.clear();
-    std::vector<QueuedSvaMatchCall> queued_actions;
-    auto record_strong_fail = [&](uint32_t start_cycle, const std::vector<Logic4>& locs,
-                                  const ir::IrStmt* fail_s) {
-      const bool has_fail_action = (fail_s != nullptr);
-      ++assertions_failed;
-      if (!has_fail_action) {
-        ++assertions_failed_unhandled;
-      }
-      AssertionStats& stats = MonitorAssertionStats(static_cast<uint32_t>(aid), a);
-      ++stats.fail_count;
-      RecordAssertionEvent(AssertionEvent{
-          .time = now,
-          .cycle = mon.cycle,
-          .label = a.label,
-          .kind = kstr,
-          .outcome = AssertionOutcome::kFail,
-          .is_concurrent = true,
-          .has_fail_action = has_fail_action,
-          .loc = a.loc,
-          .message = fmt::format(
-              "strong assertion '{}' unresolved at end of simulation (started cycle {})", a.label,
-              start_cycle),
-      });
-      if (mon.ctl.fail_enabled && has_fail_action) {
-        ++stats.fail_action_count;
-        queued_actions.push_back(QueuedSvaMatchCall{.stmt = fail_s,
-                                                    .locals = locs,
-                                                    .scope = a.scope,
-                                                    .scope_path = a.hier_scope_path});
-      }
-    };
-    for (const SvaPropAttempt& att : attempts) {
-      if (att.root != nullptr && FinalizeSvaPropEndOfSim(*att.root) == SvaPropEvalStatus::kFail) {
-        const ir::IrStmt* fail_s = att.expect_waiter.IsValid()
-                                       ? GetExpectActions(att.expect_stmt).fail_stmt
-                                       : a.fail_stmt.get();
-        record_strong_fail(att.start_cycle, att.root->locals, fail_s);
-      }
-    }
-    for (const auto& att : mc_attempts) {
-      if (att != nullptr && FinalizeSvaMultiClkEndOfSim(*att) == SvaPropEvalStatus::kFail) {
-        record_strong_fail(SvaMultiClkAttemptStartCycle(*att), SvaMultiClkAttemptLocals(*att),
-                           a.fail_stmt.get());
-      }
-    }
-    for (const QueuedSvaMatchCall& act : queued_actions) {
-      ExecSvaActionStmt(design, state, act.stmt, now, &act.locals, nullptr, act.scope,
-                        act.scope_path);
-    }
-  }
 }
 
 }  // namespace svpp::sim

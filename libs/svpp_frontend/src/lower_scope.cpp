@@ -10,6 +10,7 @@
 #include <map>
 #include <utility>
 
+#include "lower_gate_switch_util.hpp"
 #include "lower_internal.hpp"
 #include "lower_port_conn_util.hpp"
 #include "svpp/ir/partition.hpp"
@@ -660,6 +661,68 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   PopulateInstanceArrays(ctx_idx, inst);
 
   return ctx_idx;
+}
+
+bool Lowerer::HasPortDelayToken(SourceLoc name_loc) const noexcept {
+  if (!name_loc.IsKnown() || tokens_.empty()) {
+    return false;
+  }
+  const auto lit = token_idx_by_loc_.find(PackLocKey(name_loc));
+  if (lit == token_idx_by_loc_.end()) {
+    return false;
+  }
+  int paren_depth = 0;
+  int bracket_depth = 0;
+  for (size_t back = lit->second; back > 0u;) {
+    const lang::Token& prev = tokens_[--back];
+    if (prev.kind == lang::TokenKind::kRParen) {
+      ++paren_depth;
+    } else if (prev.kind == lang::TokenKind::kLParen) {
+      if (paren_depth-- == 0) {
+        break;
+      }
+    } else if (prev.kind == lang::TokenKind::kRBracket) {
+      ++bracket_depth;
+    } else if (prev.kind == lang::TokenKind::kLBracket && bracket_depth > 0) {
+      --bracket_depth;
+    } else if (paren_depth == 0 && bracket_depth == 0) {
+      if (prev.kind == lang::TokenKind::kHash || prev.text == "#") {
+        return true;
+      }
+      if (prev.kind == lang::TokenKind::kSemicolon || prev.kind == lang::TokenKind::kKwInput ||
+          prev.kind == lang::TokenKind::kKwOutput || prev.kind == lang::TokenKind::kKwInout ||
+          prev.kind == lang::TokenKind::kKwModule || prev.kind == lang::TokenKind::kKwBegin ||
+          prev.kind == lang::TokenKind::kKwEnd) {
+        break;
+      }
+    }
+  }
+  int fwd_paren = 0;
+  int fwd_bracket = 0;
+  const size_t fwd_end = std::min(tokens_.size(), lit->second + 32u);
+  for (size_t fwd = lit->second + 1u; fwd < fwd_end; ++fwd) {
+    const lang::Token& tok = tokens_[fwd];
+    if (tok.kind == lang::TokenKind::kLParen) {
+      ++fwd_paren;
+    } else if (tok.kind == lang::TokenKind::kRParen) {
+      if (fwd_paren-- == 0) {
+        break;
+      }
+    } else if (tok.kind == lang::TokenKind::kLBracket) {
+      ++fwd_bracket;
+    } else if (tok.kind == lang::TokenKind::kRBracket && fwd_bracket > 0) {
+      --fwd_bracket;
+    } else if (fwd_paren == 0 && fwd_bracket == 0) {
+      if (tok.kind == lang::TokenKind::kHash || tok.text == "#") {
+        return true;
+      }
+      if (tok.kind == lang::TokenKind::kSemicolon || tok.kind == lang::TokenKind::kComma ||
+          tok.text == "=" || tok.kind == lang::TokenKind::kIdent) {
+        break;
+      }
+    }
+  }
+  return false;
 }
 
 }  // namespace svpp::frontend::detail

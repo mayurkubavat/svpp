@@ -777,25 +777,4 @@ uint32_t Lowerer::AddBlockLocalSlot(LocalFrameBuilder& fb, const lang::VarDecl& 
                            sidx);
 }
 
-void AlignEmbeddedHandleKinds(const std::vector<lang::ResolvedStructField>& fields,
-                              const std::vector<uint32_t>& offsets,
-                              std::vector<ir::HvlKind>& kinds) {
-  kinds.clear();
-  if (offsets.empty() || fields.empty()) {
-    return;
-  }
-  std::vector<uint32_t> raw_offs;
-  std::vector<ir::HvlKind> raw_kinds;
-  CollectEmbeddedStructHandles(fields, 0u, raw_offs, raw_kinds);
-  kinds.assign(offsets.size(), ir::HvlKind::kNone);
-  for (size_t i = 0u; i < offsets.size(); ++i) {
-    for (size_t j = 0u; j < raw_offs.size() && j < raw_kinds.size(); ++j) {
-      if (raw_offs[j] == offsets[i]) {
-        kinds[i] = raw_kinds[j];
-        break;
-      }
-    }
-  }
-}
-
 }  // namespace svpp::frontend::detail

@@ -359,7 +359,7 @@ bool Kernel::Impl::TryWriteBackSliceHandle(const ir::SimDesign& design, StateBuf
       oh = static_cast<uint32_t>(
           EvalExpr(design, state, *hr->handle_expr, locals, now, 0).logic.ToU64().value_or(0));
     } else if (hr->handle_sig.IsValid()) {
-      oh = static_cast<uint32_t>(state.ReadEffective(ResolveActiveSignal(hr->handle_sig))
+      oh = static_cast<uint32_t>(ReadEffectiveSignal(state, ResolveActiveSignal(hr->handle_sig))
                                      .value_or(Logic4::Zero(64))
                                      .ToU64()
                                      .value_or(0));
