@@ -320,19 +320,19 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
     const size_t total = c->blk->stmts.size();
     const size_t begin = (total * w) / c->nparts;
     const size_t end = (total * (w + 1u)) / c->nparts;
-    const ir::SimProcess& proc = c->design->processes[c->pid.Index()];
+    const ir::SimProcess& cproc = c->design->processes[c->pid.Index()];
     PureEvalCtx pctx{
         .design = *c->design,
         .state = *c->state,
         .locals = nullptr,
         .local_metas = nullptr,
-        .sig_map = c->design->ProcessSigTable(proc),
-        .arr_map = c->design->ProcessArrTable(proc),
+        .sig_map = c->design->ProcessSigTable(cproc),
+        .arr_map = c->design->ProcessArrTable(cproc),
         .sig_overlay = {},
         .now = c->now,
         .current_delta = c->impl->current_delta,
         .pid = c->pid,
-        .scope = proc.scope,
+        .scope = cproc.scope,
         .loop_iters = 0,
         .max_loop_iters = c->impl->owner_kernel_->options_.max_loop_iters,
         .max_rec_depth = c->impl->owner_kernel_->options_.max_recursion_depth,
