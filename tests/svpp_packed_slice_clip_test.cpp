@@ -832,7 +832,7 @@ endmodule
   std::filesystem::remove(cache_path, ec);
   auto saved = sim::SaveSimDesignCache(*compiled.design, cache_path, "two_state_v12_fp");
   ASSERT_TRUE(saved.has_value()) << saved.error().message;
-  EXPECT_EQ(saved->schema_version, 12u);
+  EXPECT_EQ(saved->schema_version, 13u);
 
   auto loaded = sim::LoadSimDesignCache(cache_path, "two_state_v12_fp");
   std::filesystem::remove(cache_path, ec);

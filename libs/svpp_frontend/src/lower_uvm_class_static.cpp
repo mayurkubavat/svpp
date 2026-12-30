@@ -245,10 +245,13 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
                             class_ast_by_id_[current_class_.Index()] == fcls;
     const bool explicit_empty_spec = in_own_cls && loc.line != 0u && class_syntax_indexed_ &&
                                      !bare_class_scopes_.contains({loc.file, loc.line, loc.column});
-    if (fcls && !fcls->params.empty() && IsUnspecializedTemplate(*found_cid)) {
+    const bool bare_self_name =
+        (first_name == segs[idx]->name && fcls != nullptr && segs[idx]->name == fcls->name);
+    if (fcls && !fcls->params.empty() &&
+        (IsUnspecializedTemplate(*found_cid) || (in_own_cls && bare_self_name))) {
       if (in_own_cls && !explicit_empty_spec)
         found_cid = current_class_;
-      else if (AllClassParamsHaveDefaults(*fcls)) {
+      else if (IsUnspecializedTemplate(*found_cid) && AllClassParamsHaveDefaults(*fcls)) {
         const std::string canon = FormatCanonicalClassSpecName(
             design_.classes[found_cid->Index()].name, *fcls, class_param_envs_[found_cid->Index()]);
         if (const auto sit = design_.class_by_name.find(canon); sit != design_.class_by_name.end())

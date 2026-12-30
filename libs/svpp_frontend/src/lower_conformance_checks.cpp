@@ -641,8 +641,8 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
           }
           if (prod > 0u && ew > prod && (ew % prod) == 0u)
             ++pdims;
-        } else if (lf.packed_dims.empty() && lf.is_packed && !lf.is_real && !lf.is_void &&
-                   !lf.is_string && ew > 1u) {
+        } else if (lf.packed_dims.empty() && lf.is_packed && !lf.sub_fields.empty() &&
+                   !lf.is_real && !lf.is_void && !lf.is_string && ew > 1u) {
           pdims = 1u;
         }
         max_dims = (lf.unpacked_dims.empty() && lf.is_string) ? 1u : (lf.unpacked_dims.size() + pdims);
