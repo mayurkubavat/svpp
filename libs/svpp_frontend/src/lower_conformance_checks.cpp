@@ -648,9 +648,24 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
       if (const auto ch = TryResolveStructMemberChain(*target_e, sidx, fb);
           ch.has_value() && ch->leaf_field != nullptr) {
         const auto& lf = *ch->leaf_field;
-        max_dims = (lf.unpacked_dims.empty() && lf.is_string)
-                       ? 1u
-                       : (lf.unpacked_dims.size() + lf.packed_dims.size());
+        const uint32_t ew = (!lf.unpacked_dims.empty() && lf.packed_elem_width > 0u)
+                                ? lf.packed_elem_width
+                                : lf.width;
+        size_t pdims = lf.packed_dims.size();
+        if (!lf.packed_dims.empty() && lf.is_packed && !lf.sub_fields.empty()) {
+          uint64_t prod = 1u;
+          for (const auto& [hi, lo] : lf.packed_dims) {
+            const uint64_t sp = static_cast<uint64_t>(hi >= lo ? int64_t{hi} - lo : int64_t{lo} - hi) + 1u;
+            if (sp == 0u || prod > static_cast<uint64_t>(ew) / sp) { prod = 0u; break; }
+            prod *= sp;
+          }
+          if (prod > 0u && ew > prod && (ew % prod) == 0u)
+            ++pdims;
+        } else if (lf.packed_dims.empty() && lf.is_packed && !lf.is_real && !lf.is_void &&
+                   !lf.is_string && ew > 1u) {
+          pdims = 1u;
+        }
+        max_dims = (lf.unpacked_dims.empty() && lf.is_string) ? 1u : (lf.unpacked_dims.size() + pdims);
       }
     }
   }

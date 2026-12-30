@@ -35,16 +35,48 @@ bool IsPredefinedAtomType(lang::BaseTypeKind k) noexcept {
 
 void AppendExplicitPackedBounds(const lang::ResolvedType* rt,
                                 std::vector<std::pair<int64_t, int64_t>>& out) {
-  if (rt == nullptr) {
+  if (rt == nullptr)
     return;
-  }
   if (!rt->packed_dims.empty()) {
-    for (const auto& [msb, lsb] : rt->packed_dims) {
+    for (const auto& [msb, lsb] : rt->packed_dims)
       out.emplace_back(msb, lsb);
-    }
   } else if (!IsPredefinedAtomType(rt->kind) && (rt->width > 1u || rt->msb != 0 || rt->lsb != 0)) {
     out.emplace_back(rt->msb, rt->lsb);
   }
+}
+
+void AppendStructFieldPackedBounds(const lang::ResolvedStructField& sf, size_t pskip,
+                                   std::vector<std::pair<int64_t, int64_t>>& out) {
+  const uint32_t ew =
+      (!sf.unpacked_dims.empty() && sf.packed_elem_width > 0u) ? sf.packed_elem_width : sf.width;
+  if (!sf.packed_dims.empty()) {
+    for (size_t p = pskip; p < sf.packed_dims.size(); ++p)
+      out.emplace_back(sf.packed_dims[p].first, sf.packed_dims[p].second);
+    if (sf.is_packed && !sf.sub_fields.empty() && pskip <= sf.packed_dims.size()) {
+      uint64_t prod = 1u;
+      for (const auto& [hi, lo] : sf.packed_dims) {
+        const uint64_t span =
+            static_cast<uint64_t>((hi >= lo) ? (static_cast<int64_t>(hi) - lo)
+                                             : (static_cast<int64_t>(lo) - hi)) + 1u;
+        if (span == 0u || prod > static_cast<uint64_t>(ew) / span) { prod = 0u; break; }
+        prod *= span;
+      }
+      if (prod > 0u && ew > prod && (ew % prod) == 0u)
+        out.emplace_back(static_cast<int64_t>(ew / prod) - 1, 0);
+    }
+  } else if (sf.is_packed && !sf.is_real && !sf.is_void && !sf.is_string && pskip == 0u && ew > 1u)
+    out.emplace_back(static_cast<int64_t>(ew) - 1, 0);
+}
+
+SignalId PeelSliceSignal(const ir::IrExpr* cur_ir, size_t depth) noexcept {
+  for (size_t peeled = 0u; peeled < depth; ++peeled) {
+    const auto* sl = cur_ir ? std::get_if<ir::SliceIrExpr>(&cur_ir->node) : nullptr;
+    if (sl == nullptr || sl->base == nullptr)
+      return SignalId::Invalid();
+    cur_ir = sl->base.get();
+  }
+  const auto* sr = cur_ir ? std::get_if<ir::SignalReadExpr>(&cur_ir->node) : nullptr;
+  return sr ? sr->signal : SignalId::Invalid();
 }
 
 bool CollectEnclosingLocalVars(const lang::Stmt* stmt, const lang::ForeachStmt* target,
@@ -567,20 +599,16 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
              chain.has_value() && chain->leaf_field != nullptr) {
     resolved_dims = true;
     const lang::ResolvedStructField& lf = *chain->leaf_field;
-    for (size_t d = prefix_depth; d < lf.unpacked_dims.size(); ++d) {
+    for (size_t d = prefix_depth; d < lf.unpacked_dims.size(); ++d)
       push_resolved_udim(lf.unpacked_dims[d]);
-    }
-    if (lf.unpacked_dims.empty() && lf.is_string && prefix_depth == 0u) {
+    if (lf.unpacked_dims.empty() && lf.is_string && prefix_depth == 0u)
       dim_specs.push_back(ForeachDimSpec{.kind = ir::HvlKind::kString});
-    }
     const size_t nu = lf.unpacked_dims.size();
-    const size_t pskip = (prefix_depth > nu) ? (prefix_depth - nu) : 0u;
-    for (size_t p = pskip; p < lf.packed_dims.size(); ++p) {
-      dim_specs.push_back(ForeachDimSpec{.kind = ir::HvlKind::kNone,
-                                         .has_fixed_bounds = true,
-                                         .left = lf.packed_dims[p].first,
-                                         .right = lf.packed_dims[p].second});
-    }
+    std::vector<std::pair<int64_t, int64_t>> sbounds;
+    AppendStructFieldPackedBounds(lf, (prefix_depth > nu) ? (prefix_depth - nu) : 0u, sbounds);
+    for (const auto& [l, r] : sbounds)
+      dim_specs.push_back(
+          ForeachDimSpec{.kind = ir::HvlKind::kNone, .has_fixed_bounds = true, .left = l, .right = r});
   } else if (const auto* id = std::get_if<lang::IdentExpr>(&root_e->node);
              id != nullptr && id->scope_chain.empty() && id->package_scope.empty()) {
     if (const auto lit = fb->slot_by_name.find(id->name);
@@ -629,7 +657,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
         mem != nullptr && mem->base != nullptr) {
       if (const ScopeBinding b = ResolveHierOrIfaceMemberBinding(*mem->base, mem->member, sidx, fb);
           b.signal.has_value()) {
-        push_sig_dims(design_.signals[b.signal->Index()], b.type);
+        const lang::ResolvedType* bt = b.type ? b.type : FindSignalType(*b.signal);
+        push_sig_dims(design_.signals[b.signal->Index()], bt);
         resolved_dims = true;
       }
     }
@@ -642,7 +671,22 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     } else if (const auto* sr = std::get_if<ir::SignalReadExpr>(&arr_e->node);
                sr != nullptr && sr->signal.IsValid() &&
                sr->signal.Index() < design_.signals.size()) {
-      push_sig_dims(design_.signals[sr->signal.Index()], nullptr);
+      push_sig_dims(design_.signals[sr->signal.Index()], FindSignalType(sr->signal));
+    } else if (const auto* sl_ir = std::get_if<ir::SliceIrExpr>(&arr_e->node); sl_ir != nullptr) {
+      if (sl_ir->is_string) {
+        dim_specs.push_back(ForeachDimSpec{.kind = ir::HvlKind::kString});
+      } else {
+        const SignalId bsig =
+            (prefix_depth > 0u) ? PeelSliceSignal(arr_e.get(), prefix_depth) : SignalId::Invalid();
+        const lang::ResolvedType* bsrt = bsig.IsValid() ? FindSignalType(bsig) : nullptr;
+        if (bsrt != nullptr && bsrt->packed_dims.size() > prefix_depth)
+          push_packed_dims(bsrt, prefix_depth);
+        else if (!sl_ir->is_real && sl_ir->width > 1u)
+          dim_specs.push_back(ForeachDimSpec{.kind = ir::HvlKind::kNone,
+                                             .has_fixed_bounds = true,
+                                             .left = static_cast<int64_t>(sl_ir->width) - 1,
+                                             .right = 0});
+      }
     } else if (const auto* lr = std::get_if<ir::LocalReadExpr>(&arr_e->node);
                lr != nullptr && lr->slot < fb->slots->size()) {
       const ir::LocalSlotMeta& lm = (*fb->slots)[lr->slot];
