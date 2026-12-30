@@ -95,6 +95,8 @@ parts:
       cmake -S "$CRAFT_PART_SRC/crave" -B "$CRAFT_PART_BUILD" -G Ninja \
         -DCMAKE_C_COMPILER=clang-20 \
         -DCMAKE_CXX_COMPILER=clang++-20 \
+        -DCMAKE_CXX_STANDARD=17 \
+        -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_INSTALL_PREFIX="$CRAFT_PART_INSTALL" \
         -DWITH_SYSTEMC=OFF \

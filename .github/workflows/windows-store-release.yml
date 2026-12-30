@@ -139,6 +139,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "git checkout crave failed" }
           cmake -S "$craveSrc/crave" -B $craveBld -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_CXX_STANDARD=17 `
             -DCMAKE_INSTALL_PREFIX="$cravePfx" `
             -DCMAKE_PREFIX_PATH="$env:SVPP_VCPKG_PREFIX" `
             -DZ3_INCLUDE_DIR="$env:SVPP_Z3_DIR/include" `

@@ -42,6 +42,7 @@ jobs:
           git -C /tmp/crave checkout 75657b898b5d875c8fa1fbcd78febc6f7fd7e8b5
           cmake -S /tmp/crave/crave -B /tmp/crave-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_STANDARD=17 \
             -DCMAKE_INSTALL_PREFIX=/tmp/crave-prefix \
             -DWITH_SYSTEMC=OFF \
             -DCRAVE_BUILD_SHARED=OFF \
