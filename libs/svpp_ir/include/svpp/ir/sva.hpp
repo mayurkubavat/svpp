@@ -153,6 +153,7 @@ struct SvaPropNode {
 struct SimConcurrentAssert {
   uint32_t id = 0;                            ///< Dense index in `SimDesign::assertions`.
   std::string label;                          ///< Assertion label or synthesized name.
+  std::string hier_scope_path;                ///< Full hierarchical `%m` path of this assertion.
   ScopeId scope = ScopeId::Invalid();         ///< Owning hierarchical scope.
   AssertKind kind = AssertKind::kAssert;      ///< `assert`, `assume`, `cover`, or `expect`.
   bool is_expect = false;                     ///< True for §16.17 procedural `expect`.

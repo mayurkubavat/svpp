@@ -117,13 +117,13 @@ void ZeroFillDualPlaneBitRange(uint32_t* dst_v, uint32_t* dst_x, uint32_t dst_bi
 }  // namespace
 
 Logic4 ExtractClippedSlice(const Logic4& base, int64_t lsb, uint32_t width, int64_t clip_lo,
-                           int64_t clip_hi, bool result_signed) {
+                           int64_t clip_hi, bool result_signed, bool four_state) {
   const int64_t bw = static_cast<int64_t>(base.Width());
   const int64_t eff_lo = std::max<int64_t>(0, clip_lo);
   const int64_t eff_hi = (clip_hi < 0) ? bw : std::min<int64_t>(clip_hi, bw);
   const auto cl = ClipSliceWrite(lsb, width, eff_lo, eff_hi);
   if (!cl.has_value()) {
-    return Logic4::AllX(width, result_signed);
+    return four_state ? Logic4::AllX(width, result_signed) : Logic4::Zero(width, result_signed);
   }
 
   const auto base_v = base.ValWords();
@@ -142,7 +142,7 @@ Logic4 ExtractClippedSlice(const Logic4& base, int64_t lsb, uint32_t width, int6
   if (width <= 32u) {
     const uint32_t top = TopWordMask(width);
     uint32_t out_v = 0u;
-    uint32_t out_x = top;
+    uint32_t out_x = four_state ? top : 0u;
     CopyDualPlaneBitRange(&out_v, &out_x, cl->src_bit_offset, base_v.data(), base_x.data(), base_wc,
                           cl->dst_bit_offset, cl->write_width);
     return Logic4::FromWordPair(width, result_signed, out_v & top, out_x & top);
@@ -157,12 +157,13 @@ Logic4 ExtractClippedSlice(const Logic4& base, int64_t lsb, uint32_t width, int6
   uint32_t* dst_v = inline_v.data();
   uint32_t* dst_x = inline_x.data();
   const bool full_cover = (cl->src_bit_offset == 0u && cl->write_width == width);
+  const bool fill_x = four_state && !full_cover;
   if (out_wc > kInlineScratchWords) {
     heap_v.assign(out_wc, 0u);
-    heap_x.assign(out_wc, full_cover ? 0u : 0xFFFF'FFFFu);
+    heap_x.assign(out_wc, fill_x ? 0xFFFF'FFFFu : 0u);
     dst_v = heap_v.data();
     dst_x = heap_x.data();
-  } else if (!full_cover) {
+  } else if (fill_x) {
     std::fill_n(dst_x, out_wc, 0xFFFF'FFFFu);
   }
 
@@ -174,9 +175,10 @@ Logic4 ExtractClippedSlice(const Logic4& base, int64_t lsb, uint32_t width, int6
   return Logic4::FromPlanesSpan(width, result_signed, {dst_v, out_wc}, {dst_x, out_wc});
 }
 
-Logic4 ExtractSlice(const Logic4& base, int64_t lsb, uint32_t width, bool result_signed) {
-  return ExtractClippedSlice(base, lsb, width, 0, static_cast<int64_t>(base.Width()),
-                             result_signed);
+Logic4 ExtractSlice(const Logic4& base, int64_t lsb, uint32_t width, bool result_signed,
+                    bool four_state) {
+  return ExtractClippedSlice(base, lsb, width, 0, static_cast<int64_t>(base.Width()), result_signed,
+                             four_state);
 }
 
 Logic4 ApplySliceWrite(const Logic4& current, const Logic4& rhs, int64_t lsb, uint32_t width) {

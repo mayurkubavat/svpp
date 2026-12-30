@@ -31,22 +31,21 @@ namespace {
 // IEEE 1800-2023 §§7.5.2, 7.9.1, 7.10.2.1 and A.8.2. A call without
 // parentheses reaches the kernel as a member read. Resolve both spellings
 // by receiver kind since collection and class handles share numeric IDs.
-std::optional<size_t> CollectionCount(HvlHeap& heap, ir::HvlKind kind, uint32_t handle,
-                                      std::string_view method) {
+template <typename ImplT>
+std::optional<size_t> CollectionCount(const ImplT& impl, const StateBuffer& state, ir::HvlKind kind,
+                                      uint32_t handle, std::string_view method,
+                                      bool allow_preponed) {
   if (kind == ir::HvlKind::kAssocArray && (method == "num" || method == "size")) {
-    const auto* aa = heap.GetAssocArray(handle);
-    if (aa == nullptr) {
-      return 0u;
-    }
-    return aa->key_is_string ? aa->str_map.size() : aa->int_map.size();
+    const auto* aa = impl.LookupPreponedAssocArray(state, handle, allow_preponed);
+    return aa != nullptr ? (aa->key_is_string ? aa->str_map.size() : aa->int_map.size()) : 0u;
   }
   if (method == "size" || method == "__foreach_size") {
     if (kind == ir::HvlKind::kQueue) {
-      const auto* q = heap.GetQueue(handle);
+      const auto* q = impl.LookupPreponedQueue(state, handle, allow_preponed);
       return q != nullptr ? q->elems.size() : 0u;
     }
     if (kind == ir::HvlKind::kDynArray) {
-      const auto* da = heap.GetDynArray(handle);
+      const auto* da = impl.LookupPreponedDynArray(state, handle, allow_preponed);
       return da != nullptr ? da->elems.size() : 0u;
     }
   }
@@ -377,7 +376,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
   const auto raw_handle = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
   const ir::HvlKind rkind = ResolveReceiverHvlKind(design, base, *rd.obj_expr);
 
-  if (const auto count = CollectionCount(hvl_heap, rkind, raw_handle, rd.field_name)) {
+  if (const auto count = CollectionCount(*this, state, rkind, raw_handle, rd.field_name,
+                                         !IsAutoLocalExpr(rd.obj_expr.get()))) {
     return EvalVal{.is_string = false,
                    .logic = Logic4::FromU64(32, *count, true),
                    .runtime_hvl_kind = ir::HvlKind::kNone};
@@ -429,11 +429,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
           }
         }
         if (smeta.hvl_kind == ir::HvlKind::kString) {
-          const std::string& sv =
-              (sid.Index() < string_signals.size()) ? string_signals[sid.Index()] : std::string{};
           return EvalVal{.is_string = true,
                          .logic = Logic4::Zero(1),
-                         .str = sv,
+                         .str = ReadStringSignal(state, sid),
                          .runtime_hvl_kind = ir::HvlKind::kString};
         }
         const StateBuffer& src_buf = (rd.preponed_sample && sva_history_shift_ == 0u &&
@@ -675,7 +673,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     }
   }
 
-  if (const auto count = CollectionCount(hvl_heap, rkind, h, mc.method)) {
+  const bool allow_prep = !IsAutoLocalExpr(mc.receiver.get());
+  if (const auto count = CollectionCount(*this, state, rkind, h, mc.method, allow_prep)) {
     return scalar(Logic4::FromU64(32, *count, true));
   }
 
@@ -683,20 +682,20 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
   if (rkind == ir::HvlKind::kQueue) {
     if (mc.method == "__slice" && mc.args.size() >= 2u) {
       const EvalVal lo_v =
-          EvalQueueIndex(design, state, h, *mc.args[0], locals, now, rec_depth + 1);
+          EvalQueueIndex(design, state, h, *mc.args[0], locals, now, rec_depth + 1, allow_prep);
       const EvalVal hi_v =
-          EvalQueueIndex(design, state, h, *mc.args[1], locals, now, rec_depth + 1);
+          EvalQueueIndex(design, state, h, *mc.args[1], locals, now, rec_depth + 1, allow_prep);
       uint32_t ew = 32u;
       bool es = false;
       bool estr = false;
-      if (const auto* q0 = hvl_heap.GetQueue(h); q0 != nullptr) {
+      if (const auto* q0 = LookupPreponedQueue(state, h, allow_prep); q0 != nullptr) {
         ew = q0->elem_width;
         es = q0->elem_signed;
         estr = q0->elem_string;
       }
       const uint32_t new_h = hvl_heap.AllocQueue(ew, es, estr);
       // Re-fetch source queue after AllocQueue (vector growth may reallocate).
-      const auto* q = hvl_heap.GetQueue(h);
+      const auto* q = LookupPreponedQueue(state, h, allow_prep);
       auto* dst_q = hvl_heap.GetQueue(new_h);
       if (q && dst_q && lo_v.logic.IsKnown() && hi_v.logic.IsKnown()) {
         const auto n = static_cast<int64_t>(q->elems.size());

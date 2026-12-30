@@ -132,9 +132,11 @@ struct ClippedSlice {
   };
 }
 
-/// Extracts `[lsb, lsb + width)` from `base`, treating bits outside `[clip_lo, clip_hi)` as `X`.
+/// Extracts `[lsb, lsb + width)` from `base`, treating bits outside `[clip_lo, clip_hi)` as
+/// `X` (when `four_state`) or `0` (when 2-state, IEEE 1800-2023 §11.5.1).
 [[nodiscard]] Logic4 ExtractClippedSlice(const Logic4& base, int64_t lsb, uint32_t width,
-                                         int64_t clip_lo, int64_t clip_hi, bool result_signed);
+                                         int64_t clip_lo, int64_t clip_hi, bool result_signed,
+                                         bool four_state = true);
 
 struct ResolvedBitSlice {
   bool unknown = false;
@@ -578,7 +580,12 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   HvlHeap hvl_heap;
   std::vector<ObjectId> pinned_objects;
   std::vector<std::string> string_signals;
+  std::vector<std::string> preponed_string_signals;
+  std::vector<uint32_t> string_signal_ids_;
   StateBuffer preponed_state;
+  std::unordered_map<uint32_t, QueueSlot> preponed_queues_;
+  std::unordered_map<uint32_t, DynArraySlot> preponed_dyn_arrays_;
+  std::unordered_map<uint32_t, AssocArraySlot> preponed_assoc_arrays_;
   std::vector<uint32_t> nba_event_triggers;
   std::vector<uint32_t> re_nba_event_triggers;
   uint32_t next_fork_group_id = 1;
@@ -765,6 +772,20 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   bool preponed_synced_once_ = false;
   bool needs_preponed_signals = false;
   bool needs_preponed_arrays = false;
+  bool needs_preponed_hvl_containers = false;
+
+  [[nodiscard]] const std::string& ReadStringSignal(const StateBuffer& state,
+                                                    SignalId sid) const noexcept {
+    static const std::string kEmpty;
+    if (!sid.IsValid()) {
+      return kEmpty;
+    }
+    if (&state == &preponed_state && preponed_captured &&
+        sid.Index() < preponed_string_signals.size()) {
+      return preponed_string_signals[sid.Index()];
+    }
+    return (sid.Index() < string_signals.size()) ? string_signals[sid.Index()] : kEmpty;
+  }
   bool pre_timestep_ran_at_now = false;
   bool active_slice_interactive = false;
 
@@ -782,6 +803,116 @@ struct Kernel::Impl : detail::SvaRuntimeState,
       pr.gc_registered = true;
       gc_hvl_procs_.push_back(pid.raw);
     }
+  }
+
+  [[nodiscard]] bool IsStaticRefSlot(uint32_t slot) const noexcept {
+    if (active_ref_bindings_ == nullptr || slot >= active_ref_bindings_->size() ||
+        !(*active_ref_bindings_)[slot].has_value()) {
+      return false;
+    }
+    const RefBinding& rb = *(*active_ref_bindings_)[slot];
+    if (rb.fixed_array.IsValid()) {
+      return true;
+    }
+    return rb.lval != nullptr &&
+           (std::holds_alternative<ir::SignalLval>(rb.lval->target) ||
+            std::holds_alternative<std::unique_ptr<ir::ArrayLval>>(rb.lval->target));
+  }
+
+  [[nodiscard]] bool IsAutoLocalExpr(const ir::IrExpr* expr) const noexcept {
+    if (expr == nullptr) {
+      return false;
+    }
+    if (const auto* lr = std::get_if<ir::LocalReadExpr>(&expr->node); lr != nullptr) {
+      return !IsStaticRefSlot(lr->slot);
+    }
+    return false;
+  }
+
+  [[nodiscard]] const QueueSlot* LookupPreponedQueue(const StateBuffer& state, uint32_t h,
+                                                     bool allow_preponed = true) const noexcept {
+    if (allow_preponed && &state == &preponed_state && preponed_captured &&
+        needs_preponed_hvl_containers) {
+      if (const auto it = preponed_queues_.find(h); it != preponed_queues_.end()) {
+        return &it->second;
+      }
+    }
+    return hvl_heap.GetQueue(h);
+  }
+
+  [[nodiscard]] const DynArraySlot* LookupPreponedDynArray(
+      const StateBuffer& state, uint32_t h, bool allow_preponed = true) const noexcept {
+    if (allow_preponed && &state == &preponed_state && preponed_captured &&
+        needs_preponed_hvl_containers) {
+      if (const auto it = preponed_dyn_arrays_.find(h); it != preponed_dyn_arrays_.end()) {
+        return &it->second;
+      }
+    }
+    return hvl_heap.GetDynArray(h);
+  }
+
+  [[nodiscard]] const AssocArraySlot* LookupPreponedAssocArray(
+      const StateBuffer& state, uint32_t h, bool allow_preponed = true) const noexcept {
+    if (allow_preponed && &state == &preponed_state && preponed_captured &&
+        needs_preponed_hvl_containers) {
+      if (const auto it = preponed_assoc_arrays_.find(h); it != preponed_assoc_arrays_.end()) {
+        return &it->second;
+      }
+    }
+    return hvl_heap.GetAssocArray(h);
+  }
+
+  void CapturePreponedAuxState() {
+    if (!string_signal_ids_.empty()) {
+      if (preponed_string_signals.size() < string_signals.size()) {
+        preponed_string_signals.resize(string_signals.size());
+      }
+      for (uint32_t idx : string_signal_ids_) {
+        if (idx < string_signals.size()) {
+          preponed_string_signals[idx] = string_signals[idx];
+        }
+      }
+    }
+    if (!clocking_sampled_values.empty() &&
+        (clocking_sampled_dirty ||
+         preponed_clocking_sampled_values.size() != clocking_sampled_values.size())) {
+      preponed_clocking_sampled_values = clocking_sampled_values;
+      preponed_clocking_has_sampled = clocking_has_sampled;
+      clocking_sampled_dirty = false;
+    }
+    if (needs_preponed_hvl_containers) {
+      preponed_queues_.clear();
+      const auto& qs = hvl_heap.Queues();
+      for (uint32_t id = 1u; id < qs.size(); ++id) {
+        if (hvl_heap.IsQueueAlive(id)) {
+          preponed_queues_.emplace(id, qs[id]);
+        }
+      }
+      preponed_dyn_arrays_.clear();
+      const auto& das = hvl_heap.DynArrays();
+      for (uint32_t id = 1u; id < das.size(); ++id) {
+        if (hvl_heap.IsDynArrayAlive(id)) {
+          preponed_dyn_arrays_.emplace(id, das[id]);
+        }
+      }
+      preponed_assoc_arrays_.clear();
+      const auto& aas = hvl_heap.AssocArrays();
+      for (uint32_t id = 1u; id < aas.size(); ++id) {
+        if (hvl_heap.IsAssocArrayAlive(id)) {
+          preponed_assoc_arrays_.emplace(id, aas[id]);
+        }
+      }
+    }
+  }
+
+  void ClearPreponedAuxState() noexcept {
+    preponed_string_signals.clear();
+    preponed_clocking_sampled_values.clear();
+    preponed_clocking_has_sampled.clear();
+    clocking_sampled_dirty = true;
+    preponed_queues_.clear();
+    preponed_dyn_arrays_.clear();
+    preponed_assoc_arrays_.clear();
   }
 
   void CapturePreponedState(const StateBuffer& state) {
@@ -808,6 +939,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     } else {
       synced_sigs = preponed_state.SyncSignalPlanesFrom(state);
     }
+    CapturePreponedAuxState();
     preponed_captured = true;
     if (phase_profile_enabled_) [[unlikely]] {
       const auto dt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -1397,7 +1529,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   int64_t queue_last_index = -1;
   EvalVal EvalQueueIndex(const ir::SimDesign& design, const StateBuffer& state, uint32_t handle,
                          const ir::IrExpr& expr, const std::vector<Logic4>& locals, uint64_t now,
-                         uint32_t rec_depth);
+                         uint32_t rec_depth, bool allow_preponed = true);
   void EnforceQueueBound(QueueSlot& q);
   EvalVal EvalHvlIndexRead(const ir::SimDesign& design, const StateBuffer& state,
                            const ir::HvlIndexReadIrExpr& rd, const std::vector<Logic4>& locals,
@@ -1750,6 +1882,10 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                                               const StateBuffer& live_state,
                                                               detail::SvaPropRuntimeState& p,
                                                               uint64_t now);
+  void CheckMultiClkAsyncAborts(const ir::SimDesign& design, const StateBuffer& live_state,
+                                uint32_t aid, const ir::SimConcurrentAssert& a,
+                                SvaMonitorState& mon, uint64_t now,
+                                std::vector<QueuedSvaMatchCall>& queued_actions);
   [[nodiscard]] bool DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonitorState& mon,
                                         const SvaPropAttempt& att, detail::SvaPropEvalStatus status,
                                         uint64_t now, bool is_async,
@@ -1759,10 +1895,14 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                uint64_t now);
   void ExecSvaMatchCallStmt(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,
                             const std::vector<Logic4>& locals, uint64_t now,
-                            ScopeId scope = ScopeId::Invalid());
+                            ScopeId scope = ScopeId::Invalid(), std::string_view sub_path = {});
   void FlushPendingSvaMatchCalls(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
+  void CheckAsyncSvaAbortsForList(const ir::SimDesign& design, StateBuffer& state,
+                                  const std::vector<uint32_t>& aids, uint64_t now);
   void CheckAsyncSvaAbortsForSignal(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                     uint64_t now);
+  void CheckAsyncSvaAbortsForArray(const ir::SimDesign& design, StateBuffer& state, ArrayId arr,
+                                   uint64_t now);
   void FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
   void ExecAssertControlStmt(const ir::SimDesign& design, StateBuffer& state,
                              const ir::AssertControlIrStmt& node, const std::vector<Logic4>& locals,

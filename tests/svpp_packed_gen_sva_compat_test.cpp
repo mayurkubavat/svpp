@@ -500,11 +500,12 @@ endmodule
 )");
   EXPECT_NE(out.find("NOISE=top.u_noise.noise_task"), std::string::npos) << out;
   // child_unit has timeunit 1ps while top has 1ns: at t=10ns, child's $time is 10000ps.
-  EXPECT_NE(out.find("PASS_M=top.u_child T=10000"), std::string::npos) << out;
+  // IEEE 1800-2023 §16.14 / §21.2.1.6: named assertion action blocks include the assertion label.
+  EXPECT_NE(out.find("PASS_M=top.u_child.a_pass T=10000"), std::string::npos) << out;
   EXPECT_NE(out.find("TASK_M=top.u_child.log_fail"), std::string::npos) << out;
-  EXPECT_NE(out.find("FAIL_M=top.u_child"), std::string::npos) << out;
-  EXPECT_NE(out.find("MC_PASS_M=top.u_child"), std::string::npos) << out;
-  EXPECT_NE(out.find("MC_FAIL_M=top.u_child"), std::string::npos) << out;
+  EXPECT_NE(out.find("FAIL_M=top.u_child.a_pass"), std::string::npos) << out;
+  EXPECT_NE(out.find("MC_PASS_M=top.u_child.a_mc"), std::string::npos) << out;
+  EXPECT_NE(out.find("MC_FAIL_M=top.u_child.a_mc"), std::string::npos) << out;
   EXPECT_NE(out.find("DEF_MOD_M=top.u_child"), std::string::npos) << out;
   EXPECT_NE(out.find("DEF_TASK_M=top.u_child.run_def_in_task"), std::string::npos) << out;
 }
@@ -722,6 +723,182 @@ endmodule
 )");
   EXPECT_NE(out_hdl.find("HDL_OVERLAY_PASS=1"), std::string::npos) << out_hdl;
   EXPECT_EQ(out_hdl.find("HDL_OVERLAY_PASS=0"), std::string::npos) << out_hdl;
+}
+
+TEST(SvaScopeBindingTest, SampledPreponedContainersStringsAndArrays) {
+  const std::string out = RunAndCaptureStdout(R"(
+interface str_if;
+  string s = "vif_init";
+endinterface
+
+module top;
+  str_if u_if();
+  logic [7:0] uarr [0:1];
+  int q [$];
+  int da [];
+  int aa [string];
+  string s = "init";
+  logic [7:0] samp_arr;
+  int samp_q0, samp_qlast, samp_da0, samp_aa;
+  int samp_qsz, samp_qsum, samp_qbits, samp_aa_ex, samp_qsl0, samp_auto;
+  string samp_s, samp_vif_s;
+  initial begin
+    automatic virtual str_if vif = u_if;
+    automatic int auto_q [$];
+    automatic int sub_q [$];
+    auto_q.push_back(7);
+    uarr[0] = 8'hAA; uarr[1] = 8'hBB;
+    q.push_back(10); q.push_back(20);
+    da = new[2]; da[0] = 30; da[1] = 40;
+    aa["k"] = 50;
+    #5;
+    uarr[1] = 8'hCC;
+    q[0] = 99; q.push_back(88);
+    da[0] = 77;
+    aa["k"] = 66; aa["new_k"] = 1;
+    s = "mut";
+    vif.s = "vif_mut";
+    auto_q[0] = 42;
+    samp_arr   = $sampled(uarr[1]);
+    samp_q0    = $sampled(q[0]);
+    samp_qlast = $sampled(q[$]);
+    samp_da0   = $sampled(da[0]);
+    samp_aa    = $sampled(aa["k"]);
+    samp_s     = $sampled(s);
+    samp_vif_s = $sampled(vif.s);
+    samp_qsz   = $sampled(q.size());
+    samp_qsum  = $sampled(q.sum());
+    samp_qbits = $sampled($bits(q));
+    samp_aa_ex = $sampled(aa.exists("new_k"));
+    sub_q      = $sampled(q[0:1]);
+    samp_qsl0  = sub_q[0];
+    samp_auto  = $sampled(auto_q[0]);
+    $display("SAMP arr=%h q0=%0d ql=%0d da0=%0d aa=%0d s=%s vs=%s sz=%0d sum=%0d bits=%0d ex=%0d sl0=%0d auto=%0d",
+             samp_arr, samp_q0, samp_qlast, samp_da0, samp_aa, samp_s, samp_vif_s,
+             samp_qsz, samp_qsum, samp_qbits, samp_aa_ex, samp_qsl0, samp_auto);
+    $finish;
+  end
+endmodule
+)");
+  EXPECT_NE(out.find("SAMP arr=bb q0=10 ql=20 da0=30 aa=50 s=init vs=vif_init sz=2 sum=30 bits=64 "
+                     "ex=0 sl0=10 auto=42"),
+            std::string::npos)
+      << out;
+}
+
+TEST(SvaScopeBindingTest, ActionBlockPercentMGenerateBindAndNamedBlock) {
+  const std::string out = RunAndCaptureStdout(R"(
+module sva_mon(input logic clk, input logic v);
+  string m_bound;
+  a_bound: assert property (@(posedge clk) v) begin : act_b
+    m_bound = $sformatf("%m");
+  end
+endmodule
+
+module dut(input logic clk, input logic v);
+endmodule
+
+module top;
+  logic clk = 0, v = 1;
+  string m_gen;
+  dut u_dut(.clk(clk), .v(v));
+  bind dut sva_mon u_mon(.clk(clk), .v(v));
+  for (genvar i = 0; i < 1; i++) begin : g_lane
+    a_gen: assert property (@(posedge clk) v) begin : act_g
+      m_gen = $sformatf("%m");
+    end
+  end
+  initial begin
+    #5 clk = 1;
+    #5 clk = 0;
+    #1;
+    $display("GEN=%s BIND=%s", m_gen, u_dut.u_mon.m_bound);
+    $finish;
+  end
+endmodule
+)");
+  EXPECT_NE(out.find("GEN=top.g_lane[0].a_gen.act_g BIND=top.u_dut.u_mon.a_bound.act_b"),
+            std::string::npos)
+      << out;
+}
+
+TEST(SvaScopeBindingTest, DisableIffLiveOnlyMultiClkAndArrayElementAbort) {
+  const std::string out = RunAndCaptureStdout(R"(
+module top;
+  logic clk1 = 0, clk2 = 0, rst = 1, req = 0, ack = 0;
+  logic rst_arr [0:1];
+  int sc_fail = 0, mc_fail = 0, arr_fail = 0;
+  a_deassert: assert property (@(posedge clk1) disable iff (rst) req |-> ack)
+    else sc_fail++;
+  a_mc_async: assert property (@(posedge clk1) disable iff (rst) req |-> @(posedge clk2) ack)
+    else mc_fail++;
+  a_arr_async: assert property (@(posedge clk1) disable iff (rst_arr[1]) req |=> ack)
+    else arr_fail++;
+  initial begin
+    rst_arr[0] = 0; rst_arr[1] = 0;
+    #4 req = 1; ack = 0;
+    #1;
+    rst = 0;
+    clk1 = 1;
+    #1 rst_arr[1] = 1;
+    #1 rst_arr[1] = 0;
+    #3 clk1 = 0;
+    #5 clk1 = 1;
+    #1 rst = 1;
+    #1 rst = 0;
+    #3 clk2 = 1;
+    #5;
+    $display("DIS sc=%0d mc=%0d arr=%0d", sc_fail, mc_fail, arr_fail);
+    $finish;
+  end
+endmodule
+)");
+  // Cycle 1 (t=5): rst=0 active-deassert -> a_deassert fails (sc=1), a_arr_async starts and is
+  // asynchronously aborted by rst_arr[1] pulse at t=6 (arr=0 on cycle 2).
+  // Cycle 2 (t=15): a_deassert fails again (sc=2), a_mc_async starts and is asynchronously
+  // aborted by rst pulse at t=16 before clk2 at t=20 (mc=0).
+  EXPECT_NE(out.find("DIS sc=2 mc=0 arr=0"), std::string::npos) << out;
+}
+
+TEST(SvaScopeBindingTest, StrongUnboundedEndOfSimAndNestedDedup) {
+  const std::string out = RunAndCaptureStdout(R"(
+module top;
+  logic clk1 = 0, clk2 = 0, rst = 0, dis_mc = 0, req = 0, ack = 0, a = 1, b = 0;
+  int sc_strong_fail = 0, mc_strong_fail = 0, weak_fail = 0, mc_dis_fail = 0, dedup_pass = 0;
+  a_sc_strong: assert property (@(posedge clk1) disable iff (rst) req |-> strong(##[1:$] ack))
+    else sc_strong_fail++;
+  a_mc_strong: assert property (@(posedge clk1) disable iff (rst) req |-> @(posedge clk2) strong(##[1:$] ack))
+    else mc_strong_fail++;
+  a_weak_ok: assert property (@(posedge clk1) disable iff (rst) req |-> weak(##[1:$] ack))
+    else weak_fail++;
+  a_mc_dis: assert property (@(posedge clk1) disable iff (dis_mc) req |-> @(posedge clk2) strong(##[1:$] ack))
+    else mc_dis_fail++;
+  c_nested: cover property (@(posedge clk1) req ##[0:$] (a ##[1:$] b))
+    dedup_pass++;
+  initial begin
+    #4 req = 1;
+    #1 clk1 = 1;
+    #1 dis_mc = 1;
+    #1 dis_mc = 0;
+    #3 clk1 = 0; req = 0;
+    for (int i = 0; i < 40; ++i) begin
+      #5 clk1 = 1;
+      #5 clk1 = 0;
+    end
+    b = 1;
+    #5 clk1 = 1;
+    #5 clk1 = 0;
+    #5 clk2 = 1;
+    #5 clk2 = 0;
+    #5 $finish;
+  end
+  final begin
+    $display("STRONG sc=%0d mc=%0d weak=%0d mcdis=%0d dedup=%0d",
+             sc_strong_fail, mc_strong_fail, weak_fail, mc_dis_fail, dedup_pass);
+  end
+endmodule
+)");
+  EXPECT_NE(out.find("STRONG sc=1 mc=1 weak=0 mcdis=0 dedup=1"), std::string::npos) << out;
 }
 
 }  // namespace

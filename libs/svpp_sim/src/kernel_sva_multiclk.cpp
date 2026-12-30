@@ -272,8 +272,7 @@ SvaPropEvalStatus Kernel::Impl::McEvalCtx::StepProp(McPropState& p) const {
       const bool is_async = (n->kind == ir::SvaPropNode::Kind::kAcceptOn ||
                              n->kind == ir::SvaPropNode::Kind::kRejectOn);
       if (n->cond != nullptr && (is_async || SvaClockFired(ctx.fired, p.clk)) &&
-          (ctx.EvalBool(*n->cond, p.locals) ||
-           (is_async && ctx.EvalBool(*n->cond, p.locals, true)))) {
+          ctx.EvalBool(*n->cond, p.locals, is_async)) {
         return is_accept ? SvaPropEvalStatus::kPass : SvaPropEvalStatus::kFail;
       }
       return p.sub_l != nullptr ? ctx.StepProp(*p.sub_l) : SvaPropEvalStatus::kPass;
@@ -303,7 +302,254 @@ void CollectSvaMultiClkLocalsForGc(const SvaMultiClkAttempt* att,
   CollectMcPropLocals(att->root.get(), out);
 }
 
+namespace {
+
+SvaPropEvalStatus FinalizeMcPropEndOfSim(const McPropState& p) noexcept {
+  const ir::SvaPropNode* n = p.node;
+  if (n == nullptr) {
+    return SvaPropEvalStatus::kPending;
+  }
+  switch (n->kind) {
+    case ir::SvaPropNode::Kind::kSEventually:
+    case ir::SvaPropNode::Kind::kSUntil:
+    case ir::SvaPropNode::Kind::kSUntilWith:
+      return SvaPropEvalStatus::kFail;
+    case ir::SvaPropNode::Kind::kSequence:
+      return n->is_strong ? SvaPropEvalStatus::kFail : SvaPropEvalStatus::kPending;
+    case ir::SvaPropNode::Kind::kOverlapImpl:
+    case ir::SvaPropNode::Kind::kNonOverlapImpl:
+      for (const auto& sub : p.subs) {
+        if (sub != nullptr && FinalizeMcPropEndOfSim(*sub) == SvaPropEvalStatus::kFail) {
+          return SvaPropEvalStatus::kFail;
+        }
+      }
+      if (!p.pending_next_conseq.empty() && IsPropNodeStrongUnresolved(n->rhs.get())) {
+        return SvaPropEvalStatus::kFail;
+      }
+      return SvaPropEvalStatus::kPending;
+    case ir::SvaPropNode::Kind::kAcceptOn:
+    case ir::SvaPropNode::Kind::kRejectOn:
+    case ir::SvaPropNode::Kind::kSyncAcceptOn:
+    case ir::SvaPropNode::Kind::kSyncRejectOn:
+    case ir::SvaPropNode::Kind::kIfElse:
+    case ir::SvaPropNode::Kind::kClocked:
+      return p.sub_l != nullptr ? FinalizeMcPropEndOfSim(*p.sub_l) : SvaPropEvalStatus::kPending;
+    case ir::SvaPropNode::Kind::kAlways:
+      if (n->is_strong) {
+        return SvaPropEvalStatus::kFail;
+      }
+      for (const auto& sub : p.subs) {
+        if (sub != nullptr && FinalizeMcPropEndOfSim(*sub) == SvaPropEvalStatus::kFail) {
+          return SvaPropEvalStatus::kFail;
+        }
+      }
+      return SvaPropEvalStatus::kPending;
+    case ir::SvaPropNode::Kind::kAnd:
+      return ((p.sub_l != nullptr &&
+               FinalizeMcPropEndOfSim(*p.sub_l) == SvaPropEvalStatus::kFail) ||
+              (p.sub_r != nullptr && FinalizeMcPropEndOfSim(*p.sub_r) == SvaPropEvalStatus::kFail))
+                 ? SvaPropEvalStatus::kFail
+                 : SvaPropEvalStatus::kPending;
+    case ir::SvaPropNode::Kind::kOr: {
+      const bool lf =
+          (p.sub_l == nullptr) || (FinalizeMcPropEndOfSim(*p.sub_l) == SvaPropEvalStatus::kFail);
+      const bool rf =
+          (p.sub_r == nullptr) || (FinalizeMcPropEndOfSim(*p.sub_r) == SvaPropEvalStatus::kFail);
+      return (lf && rf) ? SvaPropEvalStatus::kFail : SvaPropEvalStatus::kPending;
+    }
+    case ir::SvaPropNode::Kind::kImplies:
+      return (p.l_done && p.sub_r != nullptr &&
+              FinalizeMcPropEndOfSim(*p.sub_r) == SvaPropEvalStatus::kFail)
+                 ? SvaPropEvalStatus::kFail
+                 : SvaPropEvalStatus::kPending;
+    default:
+      return SvaPropEvalStatus::kPending;
+  }
+}
+
+}  // namespace
+
+SvaPropEvalStatus FinalizeSvaMultiClkEndOfSim(const SvaMultiClkAttempt& att) noexcept {
+  return att.root != nullptr ? FinalizeMcPropEndOfSim(*att.root) : SvaPropEvalStatus::kPending;
+}
+
+uint32_t SvaMultiClkAttemptStartCycle(const SvaMultiClkAttempt& att) noexcept {
+  return att.start_cycle;
+}
+
+const std::vector<Logic4>& SvaMultiClkAttemptLocals(const SvaMultiClkAttempt& att) noexcept {
+  static const std::vector<Logic4> kEmpty;
+  return att.root != nullptr ? att.root->locals : kEmpty;
+}
+
 }  // namespace detail
+
+void Kernel::Impl::CheckMultiClkAsyncAborts(const ir::SimDesign& design,
+                                            const StateBuffer& live_state, uint32_t aid,
+                                            const ir::SimConcurrentAssert& a, SvaMonitorState& mon,
+                                            uint64_t now,
+                                            std::vector<QueuedSvaMatchCall>& queued_actions) {
+  auto walk = [&](auto&& self, McPropState& p) -> SvaPropEvalStatus {
+    const ir::SvaPropNode* n = p.node;
+    if (n == nullptr) {
+      return SvaPropEvalStatus::kPending;
+    }
+    switch (n->kind) {
+      case ir::SvaPropNode::Kind::kAcceptOn:
+      case ir::SvaPropNode::Kind::kRejectOn:
+        if (n->cond != nullptr &&
+            EvalExpr(design, live_state, *n->cond, p.locals, now, 0).logic.IsTrue()) {
+          return (n->kind == ir::SvaPropNode::Kind::kAcceptOn) ? SvaPropEvalStatus::kPass
+                                                               : SvaPropEvalStatus::kFail;
+        }
+        return p.sub_l != nullptr ? self(self, *p.sub_l) : SvaPropEvalStatus::kPending;
+      case ir::SvaPropNode::Kind::kSyncAcceptOn:
+      case ir::SvaPropNode::Kind::kSyncRejectOn:
+      case ir::SvaPropNode::Kind::kIfElse:
+      case ir::SvaPropNode::Kind::kClocked:
+        return p.sub_l != nullptr ? self(self, *p.sub_l) : SvaPropEvalStatus::kPending;
+      case ir::SvaPropNode::Kind::kNot: {
+        if (p.sub_l == nullptr) {
+          return SvaPropEvalStatus::kPending;
+        }
+        constexpr std::array<SvaPropEvalStatus, 5> kInv = {
+            SvaPropEvalStatus::kPending, SvaPropEvalStatus::kFail, SvaPropEvalStatus::kVacuousFail,
+            SvaPropEvalStatus::kPass, SvaPropEvalStatus::kVacuousPass};
+        return kInv[static_cast<size_t>(self(self, *p.sub_l))];
+      }
+      case ir::SvaPropNode::Kind::kOverlapImpl:
+      case ir::SvaPropNode::Kind::kNonOverlapImpl: {
+        std::vector<std::unique_ptr<McPropState>> kept;
+        for (auto& sub : p.subs) {
+          const SvaPropEvalStatus s = self(self, *sub);
+          if (IsSvaPropFail(s)) {
+            return SvaPropEvalStatus::kFail;
+          }
+          if (s == SvaPropEvalStatus::kPass) {
+            p.any_conseq_passed = true;
+          } else if (s == SvaPropEvalStatus::kPending) {
+            kept.push_back(std::move(sub));
+          }
+        }
+        p.subs = std::move(kept);
+        if (p.seq_inst == nullptr && p.pending_next_conseq.empty() && p.subs.empty()) {
+          return (!p.ante_ever_matched || !p.any_conseq_passed) ? SvaPropEvalStatus::kVacuousPass
+                                                                : SvaPropEvalStatus::kPass;
+        }
+        return SvaPropEvalStatus::kPending;
+      }
+      case ir::SvaPropNode::Kind::kAnd: {
+        auto step_side = [&](std::unique_ptr<McPropState>& sub, bool& done, bool& vac) {
+          if (done || sub == nullptr) {
+            return false;
+          }
+          const SvaPropEvalStatus rs = self(self, *sub);
+          if (IsSvaPropFail(rs)) {
+            return true;
+          }
+          if (rs != SvaPropEvalStatus::kPending) {
+            done = true;
+            vac = (rs == SvaPropEvalStatus::kVacuousPass);
+            sub.reset();
+          }
+          return false;
+        };
+        if (step_side(p.sub_l, p.l_done, p.l_vac) || step_side(p.sub_r, p.r_done, p.r_vac)) {
+          return SvaPropEvalStatus::kFail;
+        }
+        return (p.l_done && p.r_done) ? ((p.l_vac && p.r_vac) ? SvaPropEvalStatus::kVacuousPass
+                                                              : SvaPropEvalStatus::kPass)
+                                      : SvaPropEvalStatus::kPending;
+      }
+      case ir::SvaPropNode::Kind::kOr: {
+        SvaPropEvalStatus best = SvaPropEvalStatus::kPending;
+        for (auto* sub : {&p.sub_l, &p.sub_r}) {
+          if (*sub == nullptr) {
+            continue;
+          }
+          const SvaPropEvalStatus rs = self(self, **sub);
+          if (rs == SvaPropEvalStatus::kPass) {
+            return SvaPropEvalStatus::kPass;
+          }
+          if (rs == SvaPropEvalStatus::kVacuousPass) {
+            best = SvaPropEvalStatus::kVacuousPass;
+          } else if (IsSvaPropFail(rs)) {
+            sub->reset();
+          }
+        }
+        if (best != SvaPropEvalStatus::kPending) {
+          return best;
+        }
+        return (p.sub_l == nullptr && p.sub_r == nullptr) ? SvaPropEvalStatus::kFail
+                                                          : SvaPropEvalStatus::kPending;
+      }
+      default:
+        return SvaPropEvalStatus::kPending;
+    }
+  };
+  const char* kstr = SvaAssertKindStr(a.kind);
+  std::vector<SvaMultiClkAttemptPtr> mc_attempts = std::move(mon.multiclk_attempts);
+  mon.multiclk_attempts.clear();
+  std::vector<SvaMultiClkAttemptPtr> mc_surviving;
+  for (auto& att : mc_attempts) {
+    if (att == nullptr || att->root == nullptr) {
+      continue;
+    }
+    const SvaPropEvalStatus st_res = walk(walk, *att->root);
+    if (st_res == SvaPropEvalStatus::kPending) {
+      mc_surviving.push_back(std::move(att));
+      continue;
+    }
+    AssertionStats& stats = MonitorAssertionStats(aid, a);
+    if (st_res == SvaPropEvalStatus::kPass) {
+      const bool is_cov = (a.kind == ir::AssertKind::kCover);
+      ++(is_cov ? assertions_covered : assertions_passed);
+      ++(is_cov ? stats.cover_count : stats.nonvacuous_pass_count);
+      RecordAssertionEvent(AssertionEvent{
+          .time = now,
+          .cycle = mon.cycle,
+          .label = a.label,
+          .kind = kstr,
+          .outcome = is_cov ? AssertionOutcome::kCover : AssertionOutcome::kPass,
+          .is_concurrent = true,
+          .loc = a.loc,
+          .message = fmt::format("accepted via accept_on (started cycle {})", att->start_cycle),
+      });
+      if (mon.ctl.pass_nonvacuous_enabled && a.pass_stmt != nullptr) {
+        ++stats.pass_action_count;
+        queued_actions.push_back(
+            {a.pass_stmt.get(), att->root->locals, a.scope, a.hier_scope_path});
+      }
+    } else if (a.kind != ir::AssertKind::kCover) {
+      const bool is_fail = IsSvaPropFail(st_res);
+      ++(is_fail ? assertions_failed : assertions_vacuous);
+      ++(is_fail ? stats.fail_count : stats.vacuous_pass_count);
+      if (is_fail || trace_vacuous_asserts_) {
+        RecordAssertionEvent(AssertionEvent{
+            .time = now,
+            .cycle = mon.cycle,
+            .label = a.label,
+            .kind = kstr,
+            .outcome = is_fail ? AssertionOutcome::kFail : AssertionOutcome::kVacuous,
+            .is_concurrent = true,
+            .loc = a.loc,
+            .message = is_fail ? fmt::format(
+                                     "assertion '{}' rejected via reject_on at t={} (started cycle "
+                                     "{})",
+                                     a.label, now, att->start_cycle)
+                               : "vacuous pass",
+        });
+      }
+      const bool en = is_fail ? mon.ctl.fail_enabled : mon.ctl.pass_vacuous_enabled;
+      const ir::IrStmt* st = is_fail ? a.fail_stmt.get() : a.pass_stmt.get();
+      if (en && st != nullptr) {
+        ++(is_fail ? stats.fail_action_count : stats.pass_action_count);
+        queued_actions.push_back({st, att->root->locals, a.scope, a.hier_scope_path});
+      }
+    }
+  }
+  mon.multiclk_attempts = std::move(mc_surviving);
+}
 
 void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuffer& state,
                                            uint32_t aid, uint64_t now) {
@@ -342,8 +588,7 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
         .message = std::move(msg),
     });
   };
-  if (a.disable_iff != nullptr && (ctx.EvalBool(*a.disable_iff, empty_locs) ||
-                                   ctx.EvalBool(*a.disable_iff, empty_locs, true))) {
+  if (a.disable_iff != nullptr && ctx.EvalBool(*a.disable_iff, empty_locs, true)) {
     if (!mon.multiclk_attempts.empty()) {
       mon.multiclk_attempts.clear();
       ++assertions_disabled;
@@ -422,7 +667,8 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
 
   FlushPendingSvaMatchCalls(design, state, now);
   for (const QueuedAction& act : queued_actions) {
-    ExecSvaActionStmt(design, state, act.stmt, now, &act.locals, nullptr, a.scope);
+    ExecSvaActionStmt(design, state, act.stmt, now, &act.locals, nullptr, a.scope,
+                      a.hier_scope_path);
   }
 }
 

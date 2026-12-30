@@ -35,6 +35,43 @@ namespace svpp::sim {
 
 using namespace detail;
 
+namespace {
+
+struct ScopedSvaExecScope {
+  ScopeId& scope_slot;
+  std::string_view& sub_path_slot;
+  std::optional<uint32_t>& sub_id_slot;
+  ScopeId prev_scope;
+  std::string_view prev_sub_path;
+  std::optional<uint32_t> prev_sub_id;
+
+  ScopedSvaExecScope(ScopeId& ss, std::string_view& sps, std::optional<uint32_t>& sis,
+                     ScopeId next_scope, std::string_view next_sub_path) noexcept
+      : scope_slot(ss),
+        sub_path_slot(sps),
+        sub_id_slot(sis),
+        prev_scope(ss),
+        prev_sub_path(sps),
+        prev_sub_id(sis) {
+    if (next_scope.IsValid()) {
+      scope_slot = next_scope;
+    }
+    sub_path_slot = next_sub_path;
+    sub_id_slot = std::nullopt;
+  }
+
+  ~ScopedSvaExecScope() noexcept {
+    scope_slot = prev_scope;
+    sub_path_slot = prev_sub_path;
+    sub_id_slot = prev_sub_id;
+  }
+
+  ScopedSvaExecScope(const ScopedSvaExecScope&) = delete;
+  ScopedSvaExecScope& operator=(const ScopedSvaExecScope&) = delete;
+};
+
+}  // namespace
+
 /// Executes a sequence match-item or action-block task/HVL-method call with
 /// mutable access to `locs` so `output`/`ref` mutations propagate to caller blocks.
 void Kernel::Impl::ExecSvaMatchCallStmtMut(const ir::SimDesign& design, StateBuffer& state,
@@ -105,6 +142,25 @@ void Kernel::Impl::ExecSvaActionStmtMut(const ir::SimDesign& design, StateBuffer
       RequestSystemFinish();
     }
   } else if (const auto* blk = std::get_if<ir::BlockIrStmt>(&stmt->node); blk != nullptr) {
+    std::string nested_path;
+    std::optional<ScopedSvaExecScope> blk_guard;
+    if (!blk->label.empty()) {
+      if (!current_subprogram_full_path_.empty()) {
+        nested_path.reserve(current_subprogram_full_path_.size() + 1u + blk->label.size());
+        nested_path.append(current_subprogram_full_path_);
+        nested_path.push_back('.');
+        nested_path.append(blk->label);
+      } else {
+        const ScopeId sid = ActiveScopeId(design);
+        if (sid.IsValid() && sid.Index() < design.scopes.size()) {
+          nested_path = design.scopes[sid.Index()].full_path + "." + blk->label;
+        } else {
+          nested_path = blk->label;
+        }
+      }
+      blk_guard.emplace(current_scope_override_, current_subprogram_full_path_,
+                        current_subprogram_id_, ScopeId::Invalid(), nested_path);
+    }
     for (const ir::IrStmtPtr& s : blk->stmts) {
       ExecSvaActionStmtMut(design, state, s.get(), now, locs, nullptr);
       if (fatal_count != 0) {
@@ -175,43 +231,6 @@ void Kernel::Impl::RecordAssertionEvent(AssertionEvent ev) {
   assertion_events.push_back(std::move(ev));
 }
 
-namespace {
-
-struct ScopedSvaExecScope {
-  ScopeId& scope_slot;
-  std::string_view& sub_path_slot;
-  std::optional<uint32_t>& sub_id_slot;
-  ScopeId prev_scope;
-  std::string_view prev_sub_path;
-  std::optional<uint32_t> prev_sub_id;
-
-  ScopedSvaExecScope(ScopeId& ss, std::string_view& sps, std::optional<uint32_t>& sis,
-                     ScopeId next_scope, std::string_view next_sub_path) noexcept
-      : scope_slot(ss),
-        sub_path_slot(sps),
-        sub_id_slot(sis),
-        prev_scope(ss),
-        prev_sub_path(sps),
-        prev_sub_id(sis) {
-    if (next_scope.IsValid()) {
-      scope_slot = next_scope;
-    }
-    sub_path_slot = next_sub_path;
-    sub_id_slot = std::nullopt;
-  }
-
-  ~ScopedSvaExecScope() noexcept {
-    scope_slot = prev_scope;
-    sub_path_slot = prev_sub_path;
-    sub_id_slot = prev_sub_id;
-  }
-
-  ScopedSvaExecScope(const ScopedSvaExecScope&) = delete;
-  ScopedSvaExecScope& operator=(const ScopedSvaExecScope&) = delete;
-};
-
-}  // namespace
-
 void Kernel::Impl::ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& state,
                                      const ir::IrStmt* stmt, uint64_t now,
                                      const std::vector<Logic4>* locals_override,
@@ -230,12 +249,12 @@ void Kernel::Impl::ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& s
 
 void Kernel::Impl::ExecSvaMatchCallStmt(const ir::SimDesign& design, StateBuffer& state,
                                         const ir::IrStmt* stmt, const std::vector<Logic4>& locals,
-                                        uint64_t now, ScopeId scope) {
+                                        uint64_t now, ScopeId scope, std::string_view sub_path) {
   if (stmt == nullptr || fatal_count != 0) {
     return;
   }
   const ScopedSvaExecScope scope_guard(current_scope_override_, current_subprogram_full_path_,
-                                       current_subprogram_id_, scope, {});
+                                       current_subprogram_id_, scope, sub_path);
   std::vector<Logic4> mut_locs = locals;
   const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &mut_locs);
   ExecSvaMatchCallStmtMut(design, state, stmt, mut_locs, now);
@@ -249,7 +268,7 @@ void Kernel::Impl::FlushPendingSvaMatchCalls(const ir::SimDesign& design, StateB
   std::vector<QueuedSvaMatchCall> calls = std::move(pending_sva_match_calls);
   pending_sva_match_calls.clear();
   for (const QueuedSvaMatchCall& c : calls) {
-    ExecSvaMatchCallStmt(design, state, c.stmt, c.locals, now, c.scope);
+    ExecSvaMatchCallStmt(design, state, c.stmt, c.locals, now, c.scope, c.scope_path);
   }
 }
 
@@ -383,6 +402,19 @@ struct SvaReadOverlayGuard {
   SvaReadOverlayGuard& operator=(const SvaReadOverlayGuard&) = delete;
 };
 
+struct SampledFuncGuard {
+  bool& slot;
+  bool prev;
+  SampledFuncGuard(bool& s, bool enable) noexcept : slot(s), prev(s) {
+    if (enable) {
+      slot = true;
+    }
+  }
+  ~SampledFuncGuard() noexcept { slot = prev; }
+  SampledFuncGuard(const SampledFuncGuard&) = delete;
+  SampledFuncGuard& operator=(const SampledFuncGuard&) = delete;
+};
+
 }  // namespace
 
 Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& design,
@@ -398,6 +430,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& de
     const StateBuffer* sample_st =
         (preponed_state.SignalCount() == state.SignalCount()) ? &preponed_state : &state;
     const SvaReadOverlayGuard guard(sva_read_overlay_, nullptr, sva_history_shift_, 0u);
+    const SampledFuncGuard sguard(in_sampled_func_, true);
     return EvalExpr(design, *sample_st, *node.args[0], locals, now, rec_depth + 1);
   }
 
@@ -446,6 +479,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& de
       }
       n = *raw_n;
       if (n == 0u) {
+        const SampledFuncGuard sguard(in_sampled_func_, cur_st == &preponed_state);
         return EvalExpr(design, *cur_st, *node.args[0], locals, now, rec_depth + 1);
       }
     }
@@ -487,7 +521,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSampledValueFunc(const ir::SimDesign& de
     return eval_in_snap(sva_initial_snapshot, *node.args[0], kMaxShift);
   }
 
-  const EvalVal cur_v = EvalExpr(design, *cur_st, *node.args[0], locals, now, rec_depth + 1);
+  const EvalVal cur_v = [&]() {
+    const SampledFuncGuard sguard(in_sampled_func_, cur_st == &preponed_state);
+    return EvalExpr(design, *cur_st, *node.args[0], locals, now, rec_depth + 1);
+  }();
   const size_t prev_shift =
       (sva_history_shift_ < kMaxShift) ? (sva_history_shift_ + 1u) : kMaxShift;
   const bool have_prev = (hist != nullptr && prev_shift <= hist->size());

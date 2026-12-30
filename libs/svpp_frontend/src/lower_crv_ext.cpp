@@ -10,20 +10,13 @@
 #include <utility>
 
 #include "elab_bind_gen.hpp"
+#include "lower_crv_util.hpp"
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
 
-struct ResolvedCrvFieldChain {
-  std::string dotted_name;
-  const ir::ClassFieldMeta* leaf = nullptr;
-};
-
 std::optional<ResolvedCrvFieldChain> WalkClassFieldSegs(
     const ir::SimClassDef* cls, const std::vector<std::string>& segs,
-    const std::vector<ir::SimClassDef>& classes);
-std::optional<ResolvedCrvFieldChain> ResolveCrvFieldChain(
-    const lang::Expr& expr, const ir::SimClassDef* root_cls,
     const std::vector<ir::SimClassDef>& classes);
 
 namespace {
@@ -170,10 +163,12 @@ bool ExprReferencesConstraintTarget(
                    (adhoc_fields != nullptr && adhoc_fields->contains(n.name));
           } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
             return (!HasLocalRootExpr(*p) &&
-                    ResolveCrvFieldChain(*p, target_cls, classes).has_value()) ||
+                    (ResolveCrvFieldChain(*p, target_cls, classes).has_value() ||
+                     MatchesStdRandTarget(*p, adhoc_fields))) ||
                    self(self, n.base.get());
           } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
-            return (n.base && !HasLocalRootExpr(*n.base) && self(self, n.base.get())) ||
+            return (!HasLocalRootExpr(*p) && MatchesStdRandTarget(*p, adhoc_fields)) ||
+                   (n.base && !HasLocalRootExpr(*n.base) && self(self, n.base.get())) ||
                    self(self, n.index.get());
           } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
             return (n.base && !HasLocalRootExpr(*n.base) && self(self, n.base.get())) ||
@@ -544,8 +539,10 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerCrvModeExpr(const lang::Ca
 
   const lang::Expr* obj_ast = mem->base.get();
   if (const auto* inner = std::get_if<lang::MemberExpr>(&mem->base->node); inner != nullptr) {
-    obj_ast = inner->base.get();
-    mq.target_name = inner->member;
+    if (!IsScalarClassMemberExpr(*mem->base, sidx, fb)) {
+      obj_ast = inner->base.get();
+      mq.target_name = inner->member;
+    }
   } else if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node);
              bid != nullptr && current_class_.IsValid()) {
     const bool is_other_obj = (InferClassDefOfExpr(*mem->base, sidx, fb) != nullptr);

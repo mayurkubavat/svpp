@@ -262,15 +262,28 @@ inline constexpr std::string_view kNativeRuntime4State = R"cpp(
     const uint64_t diff = (t.a ^ e.a) | t.b | e.b;
     return v_mk((t.a & ~diff) | diff, diff, t.w, t.sg);
   }
-  inline V4 v_slice(V4 base, V4 lsb, uint32_t w, int32_t base_lsb, bool desc, bool raw0) noexcept {
+  inline V4 v_slice(V4 base, V4 lsb, uint32_t w, int32_t base_lsb, bool desc, bool raw0,
+                    int32_t idx_off, bool four_state) noexcept {
     if (lsb.b != 0ULL)
-      return v_allx(w, false);
-    const int64_t ix = sext64(lsb.a, lsb.w);
+      return four_state ? v_allx(w, false) : v_mk(0ULL, 0ULL, w, false);
+    const int64_t raw_ix = lsb.sg ? sext64(lsb.a, lsb.w) : static_cast<int64_t>(lsb.a);
+    const int64_t ix = static_cast<int64_t>(static_cast<uint64_t>(raw_ix) +
+                                            static_cast<uint64_t>(static_cast<int64_t>(idx_off)));
     const int64_t phys = raw0 ? ix : (desc ? (ix - base_lsb) : (base_lsb - ix));
-    if (phys < 0 || phys >= 64)
-      return v_allx(w, false);
-    return v_mk(base.a >> static_cast<uint32_t>(phys), base.b >> static_cast<uint32_t>(phys), w,
-                false);
+    V4 out = four_state ? v_allx(w, false) : v_mk(0ULL, 0ULL, w, false);
+    const int64_t hi_end = phys + static_cast<int64_t>(w);
+    const int64_t lo = phys > 0 ? phys : 0;
+    const int64_t hi = hi_end < static_cast<int64_t>(base.w) ? hi_end : static_cast<int64_t>(base.w);
+    if (lo < hi) {
+      const uint32_t cw = static_cast<uint32_t>(hi - lo);
+      const uint32_t dst_off = static_cast<uint32_t>(lo - phys);
+      const uint32_t src_off = static_cast<uint32_t>(lo);
+      const uint64_t wm = mask64(cw);
+      const uint64_t dm = wm << dst_off;
+      out.a = (out.a & ~dm) | (((base.a >> src_off) & wm) << dst_off);
+      out.b = (out.b & ~dm) | (((base.b >> src_off) & wm) << dst_off);
+    }
+    return out;
   }
   inline V4 v_concat(V4 hi, V4 lo) noexcept {
     if (hi.w == 0u)
@@ -436,12 +449,23 @@ inline constexpr std::string_view kNativeRuntime2State = R"cpp(
     align_pair(t, e, cw);
     return v_is_true(c) ? t : e;
   }
-  inline V2 v_slice(V2 base, V2 lsb, uint32_t w, int32_t base_lsb, bool desc, bool raw0) noexcept {
-    const int64_t ix = sext64(lsb.a, lsb.w);
+  inline V2 v_slice(V2 base, V2 lsb, uint32_t w, int32_t base_lsb, bool desc, bool raw0,
+                    int32_t idx_off, bool) noexcept {
+    const int64_t raw_ix = lsb.sg ? sext64(lsb.a, lsb.w) : static_cast<int64_t>(lsb.a);
+    const int64_t ix = static_cast<int64_t>(static_cast<uint64_t>(raw_ix) +
+                                            static_cast<uint64_t>(static_cast<int64_t>(idx_off)));
     const int64_t phys = raw0 ? ix : (desc ? (ix - base_lsb) : (base_lsb - ix));
-    if (phys < 0 || phys >= 64)
-      return v_mk(0ULL, w, false);
-    return v_mk(base.a >> static_cast<uint32_t>(phys), w, false);
+    uint64_t out = 0ULL;
+    const int64_t hi_end = phys + static_cast<int64_t>(w);
+    const int64_t lo = phys > 0 ? phys : 0;
+    const int64_t hi = hi_end < static_cast<int64_t>(base.w) ? hi_end : static_cast<int64_t>(base.w);
+    if (lo < hi) {
+      const uint32_t cw = static_cast<uint32_t>(hi - lo);
+      const uint32_t dst_off = static_cast<uint32_t>(lo - phys);
+      const uint32_t src_off = static_cast<uint32_t>(lo);
+      out = ((base.a >> src_off) & mask64(cw)) << dst_off;
+    }
+    return v_mk(out, w, false);
   }
   inline V2 v_concat(V2 hi, V2 lo) noexcept {
     if (hi.w == 0u)

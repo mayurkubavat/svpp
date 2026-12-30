@@ -150,8 +150,12 @@ void Kernel::Impl::McEvalCtx::ApplyMatchItems(const std::vector<ir::SvaLocalAssi
                                               std::vector<Logic4>& locs) const {
   for (const ir::SvaLocalAssignIr& ma : items) {
     if (ma.call_stmt != nullptr) {
-      impl.pending_sva_match_calls.push_back(
-          QueuedSvaMatchCall{.stmt = ma.call_stmt.get(), .locals = locs, .scope = a.scope});
+      impl.pending_sva_match_calls.push_back(QueuedSvaMatchCall{
+          .stmt = ma.call_stmt.get(),
+          .locals = locs,
+          .scope = a.scope,
+          .scope_path = a.hier_scope_path,
+      });
       continue;
     }
     if (ma.local_slot >= locs.size() || ma.rhs == nullptr) {
@@ -264,11 +268,70 @@ detail::SvaSeqStepResult Kernel::Impl::McEvalCtx::StepSeq(detail::McSeqState& s)
       const ir::SvaClockEvent rhs_clk = LeadingSeqClock(n->rhs.get(), s.clk);
       const bool rhs_fired = SvaClockFired(ctx.fired, rhs_clk);
       const bool cross_clock = (rhs_clk != s.clk);
+      auto mc_eq = [](auto&& self, const McSeqState* a_st, const McSeqState* b_st) -> bool {
+        if (a_st == b_st) {
+          return true;
+        }
+        if (a_st == nullptr || b_st == nullptr || a_st->node != b_st->node ||
+            a_st->clk != b_st->clk || a_st->rep_count != b_st->rep_count ||
+            a_st->rep_done != b_st->rep_done || !SvaLocalsEqual(a_st->locals, b_st->locals) ||
+            a_st->delays.size() != b_st->delays.size() ||
+            a_st->rhs_insts.size() != b_st->rhs_insts.size() ||
+            a_st->consec_active.size() != b_st->consec_active.size() ||
+            a_st->consec_next.size() != b_st->consec_next.size() ||
+            a_st->lhs_matched_locals.size() != b_st->lhs_matched_locals.size() ||
+            a_st->rhs_matched_locals.size() != b_st->rhs_matched_locals.size() ||
+            !self(self, a_st->lhs.get(), b_st->lhs.get()) ||
+            !self(self, a_st->rhs.get(), b_st->rhs.get())) {
+          return false;
+        }
+        for (size_t i = 0; i < a_st->delays.size(); ++i) {
+          if (a_st->delays[i].rem_min != b_st->delays[i].rem_min ||
+              a_st->delays[i].rem_max != b_st->delays[i].rem_max ||
+              a_st->delays[i].wait_after_time != b_st->delays[i].wait_after_time ||
+              !SvaLocalsEqual(a_st->delays[i].locals, b_st->delays[i].locals)) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < a_st->rhs_insts.size(); ++i) {
+          if (!self(self, a_st->rhs_insts[i].get(), b_st->rhs_insts[i].get())) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < a_st->consec_active.size(); ++i) {
+          if (a_st->consec_active[i].count != b_st->consec_active[i].count ||
+              !self(self, a_st->consec_active[i].inst.get(), b_st->consec_active[i].inst.get())) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < a_st->consec_next.size(); ++i) {
+          if (a_st->consec_next[i].count != b_st->consec_next[i].count ||
+              !SvaLocalsEqual(a_st->consec_next[i].locals, b_st->consec_next[i].locals)) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < a_st->lhs_matched_locals.size(); ++i) {
+          if (!SvaLocalsEqual(a_st->lhs_matched_locals[i], b_st->lhs_matched_locals[i])) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < a_st->rhs_matched_locals.size(); ++i) {
+          if (!SvaLocalsEqual(a_st->rhs_matched_locals[i], b_st->rhs_matched_locals[i])) {
+            return false;
+          }
+        }
+        return true;
+      };
       std::vector<McSeqPtr> next_rhs;
       auto step_rhs = [&](McSeqPtr inst) {
         SvaSeqStepResult rr = ctx.StepSeq(*inst);
         MergeUniqueMatches(res.matches, rr.matches);
         if (rr.alive) {
+          for (const auto& ex : next_rhs) {
+            if (mc_eq(mc_eq, ex.get(), inst.get())) {
+              return;
+            }
+          }
           next_rhs.push_back(std::move(inst));
         }
       };

@@ -378,10 +378,13 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
             }
           }
           if (!resolved_from_expr) {
-            if (arr_name.starts_with("this.")) {
-              arr_name.erase(0, 5u);
-            } else {
-              arr_name = StripActiveRandReceiverPrefix(arr_name, target_cls);
+            const bool exact_adhoc = (adhoc_fields != nullptr && adhoc_fields->contains(arr_name));
+            if (!exact_adhoc) {
+              if (arr_name.starts_with("this.")) {
+                arr_name.erase(0, 5u);
+              } else {
+                arr_name = StripActiveRandReceiverPrefix(arr_name, target_cls);
+              }
             }
           }
           std::vector<std::pair<size_t, std::string>> vars;
@@ -419,6 +422,7 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
             if (const auto ait = adhoc_fields->find(arr_name);
                 ait != adhoc_fields->end() && ait->second.is_array) {
               fe_adhoc = &ait->second;
+              arr_name = ait->second.name;
             }
           }
           const auto fmt_packed_fe = [&](const lang::ResolvedType& rt,
@@ -687,6 +691,27 @@ Result<ir::RandomizeIrExpr> Lowerer::LowerRandomizeCall(const lang::CallExpr& ca
               call.args[i]->loc));
         }
         adhoc_map.emplace(tname, decl);
+        if (const auto key = FormatStdRandTargetKey(*call.args[i]);
+            key.has_value() && *key != tname) {
+          adhoc_map.try_emplace(*key, decl);
+          if (current_class_.IsValid() && key->starts_with("this.")) {
+            const std::string suffix = key->substr(5u);
+            const size_t sep = suffix.find_first_of(".[");
+            const std::string lead = (sep == std::string::npos) ? suffix : suffix.substr(0u, sep);
+            if (fb == nullptr ||
+                (!fb->slot_by_name.contains(lead) && !fb->static_signals.contains(lead))) {
+              adhoc_map.try_emplace(suffix, decl);
+            }
+          }
+        } else if (current_class_.IsValid()) {
+          if (const auto* aid = std::get_if<lang::IdentExpr>(&call.args[i]->node);
+              aid != nullptr && aid->package_scope.empty() && aid->scope_chain.empty() &&
+              (fb == nullptr || (!fb->slot_by_name.contains(aid->name) &&
+                                 !fb->static_signals.contains(aid->name))) &&
+              design_.classes[current_class_.Index()].field_index.contains(aid->name)) {
+            adhoc_map.try_emplace("this." + aid->name, decl);
+          }
+        }
         re.std_targets.push_back(std::move(lv));
         re.std_target_names.push_back(tname);
         re.std_target_decls.push_back(std::move(decl));

@@ -103,14 +103,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
       }
       const EvalVal a = EvalExpr(design, state, *node.args[0], locals, now, rec_depth);
       const ir::HvlKind hk = ResolveReceiverHvlKind(design, a, *node.args[0]);
+      const bool allow_prep = !IsAutoLocalExpr(node.args[0].get());
       if (hk == ir::HvlKind::kQueue) {
         const auto h = static_cast<uint32_t>(a.logic.ToU64().value_or(0));
-        if (const auto* q = hvl_heap.GetQueue(h); q != nullptr) {
+        if (const auto* q = LookupPreponedQueue(state, h, allow_prep); q != nullptr) {
           return scalar(Logic4::FromU64(32, q->elems.size() * q->elem_width, true));
         }
       } else if (hk == ir::HvlKind::kDynArray) {
         const auto h = static_cast<uint32_t>(a.logic.ToU64().value_or(0));
-        if (const auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
+        if (const auto* da = LookupPreponedDynArray(state, h, allow_prep); da != nullptr) {
           return scalar(Logic4::FromU64(32, da->elems.size() * da->elem_width, true));
         }
       }

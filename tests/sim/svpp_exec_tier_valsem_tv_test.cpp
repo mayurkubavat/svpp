@@ -584,7 +584,7 @@ endmodule
   const std::filesystem::path cache_path = tmp.dir / "design.svir";
   auto meta = SaveSimDesignCache(*orig_design, cache_path, src_fp);
   ASSERT_TRUE(meta.has_value()) << meta.error().Format();
-  EXPECT_EQ(meta->schema_version, 11u);
+  EXPECT_EQ(meta->schema_version, 12u);
   EXPECT_EQ(meta->content_sha256.size(), 64u);
   EXPECT_EQ(meta->source_fingerprint, src_fp);
 
@@ -866,6 +866,77 @@ endmodule
   EXPECT_EQ(mut_res->solver_used, eq_res->solver_used);
   EXPECT_FALSE(mut_res->equivalent) << mut_res->solver_output;
   EXPECT_TRUE(mut_res->counterexample_found) << mut_res->solver_output;
+}
+
+TEST(SvppExecTierValsemTvTest, NativeFused4StateTwoStateSliceOobAndUnknownIndexParity) {
+  ScopedTempDir tmp("native_2s_slice");
+  constexpr std::string_view kDut = R"sv(
+module dut_slice(
+  input  logic        clk,
+  input  bit   [7:0]  b2,
+  input  logic [7:0]  l4,
+  input  logic [3:0]  idx,
+  output logic [3:0]  out_b_plus,
+  output logic [3:0]  out_b_minus,
+  output logic [3:0]  out_l_plus
+);
+  always_comb begin
+    out_b_plus  = b2[idx +: 4];
+    out_b_minus = b2[idx -: 4];
+    out_l_plus  = l4[idx +: 4];
+  end
+endmodule
+)sv";
+  auto des = CompileString("dut_slice.sv", std::string(kDut));
+  ASSERT_TRUE(des.has_value()) << des.error().Format();
+  auto art = EmitNativeFusedModel(
+      *des, tmp.dir / "m_slice",
+      {.mode = NativeCodegenMode::kFused4State, .model_prefix = "dut_slice_model"});
+  ASSERT_TRUE(art.has_value()) << art.error().Format();
+  auto lib = CompileNativeEmbedLibrary(*art, tmp.dir / "libdut_slice_model.dylib");
+  ASSERT_TRUE(lib.has_value()) << lib.error().Format();
+  auto mh = NativeModelHandle::Load(*lib, "dut_slice_model");
+  ASSERT_TRUE(mh.has_value()) << mh.error().Format();
+
+  const uint32_t i_b2 = *mh->FindSignal("dut_slice.b2");
+  const uint32_t i_l4 = *mh->FindSignal("dut_slice.l4");
+  const uint32_t i_idx = *mh->FindSignal("dut_slice.idx");
+  const uint32_t o_bp = *mh->FindSignal("dut_slice.out_b_plus");
+  const uint32_t o_bm = *mh->FindSignal("dut_slice.out_b_minus");
+  const uint32_t o_lp = *mh->FindSignal("dut_slice.out_l_plus");
+
+  mh->Set4State(i_b2, 0xA5u, 0u);
+  mh->Set4State(i_l4, 0xA5u, 0u);
+  // 1. X index: 2-state base yields known 0 (bval==0), 4-state base yields all-X (bval==0xF).
+  mh->Set4State(i_idx, 0u, 0x4u);
+  mh->Step();
+  const auto bp_x = mh->Get4State(o_bp);
+  const auto bm_x = mh->Get4State(o_bm);
+  const auto lp_x = mh->Get4State(o_lp);
+  EXPECT_EQ(bp_x.first, 0u);
+  EXPECT_EQ(bp_x.second, 0u);
+  EXPECT_EQ(bm_x.first, 0u);
+  EXPECT_EQ(bm_x.second, 0u);
+  EXPECT_EQ(lp_x.second, 0xFu);
+
+  // 2. Partial OOB idx=1 with `-: 4` -> bits [1:-2]: bits 1..0 of 0xA5 (2'b01) at [3:2], 00 at
+  // [1:0].
+  mh->Set4State(i_idx, 1u, 0u);
+  mh->Step();
+  const auto bm_part = mh->Get4State(o_bm);
+  EXPECT_EQ(bm_part.first, 0b0100u);
+  EXPECT_EQ(bm_part.second, 0u);
+
+  // 3. Partial OOB idx=6 with `+: 4`: bits 7..6 of 0xA5 (2'b10) at [1:0]; 2-state zero-pads,
+  // 4-state X-pads.
+  mh->Set4State(i_idx, 6u, 0u);
+  mh->Step();
+  const auto bp_oob = mh->Get4State(o_bp);
+  const auto lp_oob = mh->Get4State(o_lp);
+  EXPECT_EQ(bp_oob.first, 0b0010u);
+  EXPECT_EQ(bp_oob.second, 0u);
+  EXPECT_EQ(lp_oob.first & 0x3u, 0b10u);
+  EXPECT_EQ(lp_oob.second, 0b1100u);
 }
 
 }  // namespace

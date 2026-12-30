@@ -294,8 +294,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalQueueIndex(const ir::SimDesign& design,
                                                    const StateBuffer& state, uint32_t handle,
                                                    const ir::IrExpr& expr,
                                                    const std::vector<Logic4>& locals, uint64_t now,
-                                                   uint32_t rec_depth) {
-  const auto* q = hvl_heap.GetQueue(handle);
+                                                   uint32_t rec_depth, bool allow_preponed) {
+  const QueueSlot* q = LookupPreponedQueue(state, handle, allow_preponed);
   const auto previous = queue_last_index;
   queue_last_index = q ? static_cast<int64_t>(q->elems.size()) - 1 : -1;
   auto result = EvalExpr(design, state, expr, locals, now, rec_depth);
@@ -453,7 +453,7 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalAssocArrayBuiltinMethod(
   const auto scalar = [](uint64_t v) {
     return EvalVal{.logic = Logic4::FromU64(32, v, true), .runtime_hvl_kind = ir::HvlKind::kNone};
   };
-  const auto* aa = hvl_heap.GetAssocArray(handle);
+  const auto* aa = LookupPreponedAssocArray(state, handle, !IsAutoLocalExpr(mc.receiver.get()));
   if (aa == nullptr) {
     return scalar(0u);
   }

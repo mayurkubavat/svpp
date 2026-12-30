@@ -115,6 +115,7 @@ struct SvaRuntimeState {
     const ir::IrStmt* stmt = nullptr;
     std::vector<Logic4> locals;
     ScopeId scope = ScopeId::Invalid();
+    std::string_view scope_path;
   };
 
   std::vector<SvaMonitorState> sva_monitors;
@@ -134,6 +135,7 @@ struct SvaRuntimeState {
 
   std::vector<SvaClockBuckets> sva_by_clock;
   std::vector<std::vector<uint32_t>> sva_by_async_abort;
+  std::vector<std::vector<uint32_t>> sva_by_async_abort_array;
   std::vector<uint32_t> pending_sva_ticks;
   std::vector<uint8_t> pending_sva_tick_queued_;
   std::vector<ir::SvaClockEvent> fired_sva_clocks;
@@ -145,6 +147,7 @@ struct SvaRuntimeState {
   std::unordered_map<uint64_t, SvaHistoryRing> clock_sva_history;
   std::unordered_map<uint64_t, size_t> clock_history_depth_;
   bool needs_sampled_history_ = false;
+  bool in_sampled_func_ = false;
   bool sva_history_needs_full_signals_ = false;
   bool sva_history_needs_full_arrays_ = false;
   bool trace_vacuous_asserts_ = false;

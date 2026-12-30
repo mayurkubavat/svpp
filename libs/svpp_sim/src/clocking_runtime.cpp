@@ -25,6 +25,9 @@ void Kernel::Impl::InitClockingRuntime(const ir::SimDesign& design) {
   clockings_by_signal.assign(design.signals.size(), {});
   clocking_sampled_values.assign(design.clockings.size(), {});
   clocking_has_sampled.assign(design.clockings.size(), false);
+  preponed_clocking_sampled_values.clear();
+  preponed_clocking_has_sampled.clear();
+  clocking_sampled_dirty = true;
   clocking_last_event_time.assign(design.clockings.size(), 0u);
   pending_clocking_zero_samples.clear();
   pending_clocking_event_waiters.clear();
@@ -250,6 +253,7 @@ void Kernel::Impl::OnClockingEventsForSignal(const ir::SimDesign& design, StateB
       }
       clocking_last_event_time[cb_idx] = now;
       clocking_has_sampled[cb_idx] = true;
+      clocking_sampled_dirty = true;
       auto& sampled_map = clocking_sampled_values[cb_idx];
       bool needs_zero_sample = false;
 
@@ -350,6 +354,7 @@ void Kernel::Impl::FlushObservedClockingSamples(const ir::SimDesign& design,
       if (const auto sit = cb.signals.find(sname); sit != cb.signals.end()) {
         sampled_map.insert_or_assign(sname,
                                      state.ReadEffective(sit->second).value_or(Logic4::AllX(1)));
+        clocking_sampled_dirty = true;
       }
     }
   }
@@ -414,55 +419,49 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
                    ? design.signals[sid.Index()].hvl_kind
                    : ir::HvlKind::kNone;
       };
-      if (sva_read_overlay_ != nullptr) {
-        if (const auto sit = cb.signals.find(rd.field_name); sit != cb.signals.end()) {
-          return EvalVal{
-              .is_string = false,
-              .logic = ReadEffectiveSignal(state, sit->second).value_or(Logic4::AllX(1)),
-              .runtime_hvl_kind = sig_hk(sit->second),
-          };
+      const auto sit = cb.signals.find(rd.field_name);
+      const ir::HvlKind fhk = (sit != cb.signals.end()) ? sig_hk(sit->second) : ir::HvlKind::kNone;
+      auto read_sig = [&](const StateBuffer& buf) {
+        return EvalVal{.is_string = false,
+                       .logic = ReadEffectiveSignal(buf, sit->second).value_or(Logic4::AllX(1)),
+                       .runtime_hvl_kind = fhk};
+      };
+      if (sva_read_overlay_ != nullptr && sit != cb.signals.end()) {
+        return read_sig(state);
+      }
+      if (in_sampled_func_ && sva_read_overlay_ == nullptr && sva_history_shift_ == 0u) {
+        if (cb_idx < preponed_clocking_has_sampled.size() &&
+            preponed_clocking_has_sampled[cb_idx]) {
+          const auto& pmap = preponed_clocking_sampled_values[cb_idx];
+          if (const auto vit = pmap.find(rd.field_name); vit != pmap.end()) {
+            return EvalVal{.is_string = false, .logic = vit->second, .runtime_hvl_kind = fhk};
+          }
+        }
+        if (sit != cb.signals.end()) {
+          return read_sig(state);
         }
       }
       const bool is_zero =
           cb.input_is_zero_skew.contains(rd.field_name) && cb.input_is_zero_skew.at(rd.field_name);
-      // If `input #0` is read at the clocking event before Observed has flushed, read live state.
       if (is_zero && sva_history_shift_ == 0u && clocking_has_sampled[cb_idx] &&
-          clocking_last_event_time[cb_idx] == now &&
+          clocking_last_event_time[cb_idx] == now && sit != cb.signals.end() &&
           std::ranges::find(pending_clocking_zero_samples, cb_idx) !=
               pending_clocking_zero_samples.end()) {
-        if (const auto sit = cb.signals.find(rd.field_name); sit != cb.signals.end()) {
-          return EvalVal{
-              .is_string = false,
-              .logic = ReadEffectiveSignal(state, sit->second).value_or(Logic4::AllX(1)),
-              .runtime_hvl_kind = sig_hk(sit->second),
-          };
-        }
+        return read_sig(state);
       }
-      // Return latched value captured on the most recent clocking event!
       if (sva_history_shift_ == 0u && cb_idx < clocking_has_sampled.size() &&
           clocking_has_sampled[cb_idx]) {
         const auto& smap = clocking_sampled_values[cb_idx];
         if (const auto vit = smap.find(rd.field_name); vit != smap.end()) {
-          const auto sit = cb.signals.find(rd.field_name);
-          return EvalVal{
-              .is_string = false,
-              .logic = vit->second,
-              .runtime_hvl_kind =
-                  (sit != cb.signals.end()) ? sig_hk(sit->second) : ir::HvlKind::kNone,
-          };
+          return EvalVal{.is_string = false, .logic = vit->second, .runtime_hvl_kind = fhk};
         }
       }
-      // Fallback before the very first clocking event: read Preponed / initial state.
-      if (const auto sit = cb.signals.find(rd.field_name); sit != cb.signals.end()) {
+      if (sit != cb.signals.end()) {
         const StateBuffer& src_buf = (rd.preponed_sample && !is_zero && sva_history_shift_ == 0u &&
                                       preponed_state.SignalCount() == state.SignalCount())
                                          ? preponed_state
                                          : state;
-        return EvalVal{
-            .is_string = false,
-            .logic = ReadEffectiveSignal(src_buf, sit->second).value_or(Logic4::AllX(1)),
-            .runtime_hvl_kind = sig_hk(sit->second),
-        };
+        return read_sig(src_buf);
       }
     }
   }
@@ -471,11 +470,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
   if (const SignalId sid = LookupScopeSignal(target_scope, rd.field_name); sid.IsValid()) {
     const ir::SimSignal& smeta = design.signals[sid.Index()];
     if (smeta.hvl_kind == ir::HvlKind::kString) {
-      const std::string& sv =
-          (sid.Index() < string_signals.size()) ? string_signals[sid.Index()] : std::string{};
       return EvalVal{.is_string = true,
                      .logic = Logic4::Zero(1),
-                     .str = sv,
+                     .str = ReadStringSignal(state, sid),
                      .runtime_hvl_kind = ir::HvlKind::kString};
     }
     return EvalVal{

@@ -1089,4 +1089,39 @@ TEST(SvppSchedForceProgramTest, VirtualInterfaceClockingOutputArgAliasAndSkew) {
                              "T8 raw=a5\n");
 }
 
+TEST(SvppSchedForceProgramTest, SampledClockingVarPreservesPreponedValue) {
+  static constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      logic [7:0] d = 8'h11;
+      clocking cb @(posedge clk);
+        input #0 d;
+      endclocking
+      logic [7:0] samp_cb, past0_cb;
+      bit chg_cb;
+      initial begin
+        #5 clk = 1'b1;
+        #5 clk = 1'b0;
+        #2 d = 8'h22;
+        #3;
+        fork
+          begin clk = 1'b1; end
+          begin
+            #0;
+            d = 8'h33;
+            samp_cb  = $sampled(cb.d);
+            past0_cb = $past(cb.d, 0, 1'b1, @(posedge clk));
+            chg_cb   = $changed(cb.d, @(posedge clk));
+          end
+        join
+        #1;
+        $display("SAMP_CB=%02h PAST0=%02h CHG=%0d LIVE_CB=%02h", samp_cb, past0_cb, chg_cb, cb.d);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv, "SAMP_CB=11 PAST0=11 CHG=0 LIVE_CB=33\n");
+}
+
 }  // namespace

@@ -750,12 +750,15 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
   impl_->local_string_pool = snap.local_string_pool;
   impl_->next_local_str_id = snap.next_local_str_id;
   impl_->net_drivers = snap.net_drivers;
+  impl_->ClearPreponedAuxState();
   if (snap.preponed_captured && snap.preponed_state.SignalCount() == snap.state.SignalCount()) {
     impl_->preponed_state = snap.preponed_state;
     impl_->preponed_captured = true;
+    impl_->CapturePreponedAuxState();
   } else if (snap.preponed_captured) {
     impl_->preponed_state = snap.state;
     impl_->preponed_captured = true;
+    impl_->CapturePreponedAuxState();
   } else {
     impl_->preponed_state = StateBuffer{};
     impl_->preponed_captured = false;

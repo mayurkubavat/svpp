@@ -537,7 +537,8 @@ Fast4Val EvalFast4Expr(const Fast4EvalCtx& ctx, const ir::IrExpr& expr,
           if (node.lsb_expr != nullptr) {
             const Fast4Val idx = EvalFast4Expr<HasForce>(ctx, *node.lsb_expr);
             if (!IsKnown4(idx)) {
-              return MakeAllX4(node.width, node.result_signed);
+              return node.four_state ? MakeAllX4(node.width, node.result_signed)
+                                     : Make4(0u, 0u, node.width, node.result_signed);
             }
             raw_idx =
                 idx.is_signed ? SignExtend64(idx.val, idx.width) : static_cast<int64_t>(idx.val);
@@ -549,7 +550,8 @@ Fast4Val EvalFast4Expr(const Fast4EvalCtx& ctx, const ir::IrExpr& expr,
                   : (node.base_descending ? SubI64Wrap(adj, static_cast<int64_t>(node.base_lsb))
                                           : SubI64Wrap(static_cast<int64_t>(node.base_lsb), adj));
           const Fast4Val base = EvalFast4Expr<HasForce>(ctx, *node.base);
-          Fast4Val out = MakeAllX4(node.width, node.result_signed);
+          Fast4Val out = node.four_state ? MakeAllX4(node.width, node.result_signed)
+                                         : Make4(0u, 0u, node.width, node.result_signed);
           if (const auto cl =
                   ClipSliceWrite(phys_lsb, node.width, 0, static_cast<int64_t>(base.width));
               cl.has_value()) {

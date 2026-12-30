@@ -504,6 +504,9 @@ void Kernel::Impl::ExecCrvModeStmt(const ir::SimDesign& design, const StateBuffe
       for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
         if (cc.class_id == obj->class_id) {
           for (const ir::ConstraintBlockIR& blk : cc.constraints) {
+            if (blk.name.starts_with("__svpp_")) {
+              continue;
+            }
             obj->constraint_mode.insert_or_assign(blk.name, enable);
           }
         }

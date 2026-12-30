@@ -38,12 +38,12 @@ OuterPackedDim OuterPackedDimFromDims(uint32_t width, uint32_t packed_elem_width
                                       int32_t lsb,
                                       const std::vector<std::pair<int32_t, int32_t>>& packed_dims,
                                       uint64_t packed_elem_signed_mask = 0u,
-                                      size_t packed_peeled = 0u) {
+                                      size_t packed_peeled = 0u, bool four_state = true) {
   const bool elem_signed =
       (packed_peeled < 64u) && (((packed_elem_signed_mask >> packed_peeled) & 1ULL) != 0u);
   if (!packed_dims.empty()) {
     if (packed_peeled >= packed_dims.size()) {
-      return OuterPackedDim{};
+      return OuterPackedDim{.four_state = four_state};
     }
     uint64_t rem_w = std::max<uint32_t>(1u, width);
     for (size_t i = 0u; i <= packed_peeled; ++i) {
@@ -57,7 +57,8 @@ OuterPackedDim OuterPackedDimFromDims(uint32_t width, uint32_t packed_elem_width
         return OuterPackedDim{.elem_width = ew,
                               .dim_lsb = lo,
                               .dim_descending = (hi >= lo),
-                              .elem_signed = elem_signed};
+                              .elem_signed = elem_signed,
+                              .four_state = four_state};
       }
       rem_w = std::max<uint64_t>(1u, rem_w / span);
     }
@@ -67,35 +68,37 @@ OuterPackedDim OuterPackedDimFromDims(uint32_t width, uint32_t packed_elem_width
       return OuterPackedDim{.elem_width = packed_elem_width,
                             .dim_lsb = 0,
                             .dim_descending = true,
-                            .elem_signed = elem_signed};
+                            .elem_signed = elem_signed,
+                            .four_state = four_state};
     }
     return OuterPackedDim{.elem_width = 1u,
                           .dim_lsb = lsb,
                           .dim_descending = (msb >= lsb),
-                          .elem_signed = elem_signed};
+                          .elem_signed = elem_signed,
+                          .four_state = four_state};
   }
-  return OuterPackedDim{};
+  return OuterPackedDim{.four_state = four_state};
 }
 
 OuterPackedDim OuterPackedDimFromType(const lang::ResolvedType& rt, size_t packed_peeled = 0u) {
   return OuterPackedDimFromDims(rt.width, rt.packed_elem_width, rt.msb, rt.lsb, rt.packed_dims,
-                                rt.packed_elem_signed_mask, packed_peeled);
+                                rt.packed_elem_signed_mask, packed_peeled, rt.four_state);
 }
 
 OuterPackedDim OuterPackedDimFromField(const lang::ResolvedStructField& sf,
                                        size_t packed_peeled = 0u) {
   if (!sf.unpacked_dims.empty()) {
     if (packed_peeled < sf.unpacked_dims.size() || sf.packed_elem_width == 0u) {
-      return OuterPackedDim{};
+      return OuterPackedDim{.four_state = sf.four_state};
     }
     const int32_t msb = static_cast<int32_t>(std::max<uint32_t>(1u, sf.packed_elem_width) - 1u);
     return OuterPackedDimFromDims(sf.packed_elem_width, 0u, msb, 0, sf.packed_dims,
                                   sf.packed_elem_signed_mask,
-                                  packed_peeled - sf.unpacked_dims.size());
+                                  packed_peeled - sf.unpacked_dims.size(), sf.four_state);
   }
   const int32_t msb = static_cast<int32_t>(std::max<uint32_t>(1u, sf.width) - 1u);
   return OuterPackedDimFromDims(sf.width, sf.packed_elem_width, msb, 0, sf.packed_dims,
-                                sf.packed_elem_signed_mask, packed_peeled);
+                                sf.packed_elem_signed_mask, packed_peeled, sf.four_state);
 }
 
 const lang::ResolvedStructField* WalkStructMemberFields(
@@ -577,28 +580,19 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedBitSelect(const lang::IndexExpr& node,
     return std::unexpected(Error::Make(
         ErrorCode::kElaboration, "real index is illegal in a packed select", node.index->loc));
   }
-  if (dim.elem_width > 1u) {
-    return std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node = ir::SliceIrExpr{.base = std::move(b_e),
-                                .lsb_expr = BuildPackedBitLsbExpr(std::move(i_e), dim, 0, loc),
-                                .width = dim.elem_width,
-                                .result_signed = dim.elem_signed,
-                                .base_lsb = dim.dim_lsb,
-                                .base_descending = dim.dim_descending,
-                                .raw_zero_based = true,
-                                .index_offset = 0},
-        .loc = loc,
-    });
-  }
+  const bool fs = dim.four_state && IsLoweredExprFourState(*b_e, fb);
+  const bool multi = dim.elem_width > 1u;
   return std::make_unique<ir::IrExpr>(ir::IrExpr{
       .node = ir::SliceIrExpr{.base = std::move(b_e),
-                              .lsb_expr = std::move(i_e),
-                              .width = 1,
+                              .lsb_expr = multi ? BuildPackedBitLsbExpr(std::move(i_e), dim, 0, loc)
+                                                : std::move(i_e),
+                              .width = multi ? dim.elem_width : 1u,
                               .result_signed = dim.elem_signed,
                               .base_lsb = dim.dim_lsb,
                               .base_descending = dim.dim_descending,
-                              .raw_zero_based = false,
-                              .index_offset = 0},
+                              .raw_zero_based = multi,
+                              .index_offset = 0,
+                              .four_state = fs},
       .loc = loc,
   });
 }
@@ -628,6 +622,7 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
     return std::unexpected(
         Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", loc));
   }
+  const bool fs = dim.four_state && IsLoweredExprFourState(*b_e, fb);
   if (node.kind == lang::SliceKind::kConstRange) {
     bool base_is_queue = false;
     if (const auto* id = std::get_if<lang::IdentExpr>(&node.base->node);
@@ -725,9 +720,7 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
           Error::Make(ErrorCode::kElaboration, "packed part-select width exceeds 32 bits", loc));
     }
     const auto total_w = static_cast<uint32_t>(span * dim.elem_width);
-    // Normalize constant slice to signed 0-based physical LSB so partial negative OOB (e.g.
-    // `v[1:-2]`), non-zero/ascending ranges (`[7:4]`, `[0:7]`), and multi-dim packed slices
-    // (`logic [3:0][255:0]`) produce exact bit offsets and IEEE X padding.
+    // Normalize constant slice to signed 0-based physical LSB for OOB padding & multi-dim slices.
     const int64_t phys_bit_lsb =
         SafePackedConstBitLsb(dim.dim_descending ? std::min(hi, lo) : std::max(hi, lo), dim.dim_lsb,
                               dim.dim_descending, dim.elem_width);
@@ -739,7 +732,8 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
                                 .base_lsb = dim.dim_lsb,
                                 .base_descending = dim.dim_descending,
                                 .raw_zero_based = true,
-                                .index_offset = 0},
+                                .index_offset = 0,
+                                .four_state = fs},
         .loc = loc,
     });
   }
@@ -755,11 +749,7 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
     return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                        "real index is illegal in a packed select", node.lhs->loc));
   }
-  // Compute signed element offset so `v[1 -: 4]` never wraps through unsigned subtraction:
-  // - descending `+:` -> phys_elem = raw - dim_lsb                (offset = 0)
-  // - descending `-:` -> phys_elem = (raw - (span - 1)) - dim_lsb (offset = -(span - 1))
-  // - ascending  `+:` -> phys_elem = dim_lsb - (raw + (span - 1)) (offset = +(span - 1))
-  // - ascending  `-:` -> phys_elem = dim_lsb - raw                (offset = 0)
+  // Signed element offset for descending `-:` and ascending `+:` indexed part-selects.
   int64_t elem_off = 0;
   if (dim.dim_descending && node.kind == lang::SliceKind::kIndexedMinus) {
     elem_off = -static_cast<int64_t>(span - 1u);
@@ -776,7 +766,8 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
                                 .base_lsb = dim.dim_lsb,
                                 .base_descending = dim.dim_descending,
                                 .raw_zero_based = true,
-                                .index_offset = 0},
+                                .index_offset = 0,
+                                .four_state = fs},
         .loc = loc,
     });
   }
@@ -788,7 +779,8 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
                               .base_lsb = dim.dim_lsb,
                               .base_descending = dim.dim_descending,
                               .raw_zero_based = false,
-                              .index_offset = static_cast<int32_t>(elem_off)},
+                              .index_offset = static_cast<int32_t>(elem_off),
+                              .four_state = fs},
       .loc = loc,
   });
 }

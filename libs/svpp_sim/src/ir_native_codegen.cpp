@@ -229,10 +229,11 @@ struct CodegenCtx {
             return fmt::format("v_ternary({}, {}, {}, {}u)", EmitExpr(*n.cond),
                                EmitExpr(*n.then_expr, ctx_w), EmitExpr(*n.else_expr, ctx_w), ctx_w);
           } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
-            return fmt::format("v_slice({}, {}, {}u, {}d, {}, {})", EmitExpr(*n.base),
+            return fmt::format("v_slice({}, {}, {}u, {}, {}, {}, {}, {})", EmitExpr(*n.base),
                                EmitExpr(*n.lsb_expr), n.width, n.base_lsb,
                                n.base_descending ? "true" : "false",
-                               n.raw_zero_based ? "true" : "false");
+                               n.raw_zero_based ? "true" : "false", n.index_offset,
+                               n.four_state ? "true" : "false");
           } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr>) {
             std::string acc = two_state ? "V2{0ULL, 0u, false}" : "V4{0ULL, 0ULL, 0u, false}";
             for (const auto& p : n.parts) {

@@ -185,6 +185,7 @@ struct SliceIrExpr {
   bool is_string = false;    ///< True when slicing a `string` field from an unpacked struct.
   int32_t index_offset = 0;  ///< Signed offset applied before LSB normalization (`-:`/`+:`).
   HvlKind hvl_kind = HvlKind::kNone;             ///< Container/handle kind for sliced struct field.
+  bool four_state = true;                        ///< False for 2-state vectors (OOB/X yields 0).
   std::unique_ptr<TaggedMemberCheck> tag_check;  ///< Active tag check for tagged union reads.
 };
 

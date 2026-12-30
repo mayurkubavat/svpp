@@ -46,72 +46,78 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     req.inline_constraints.push_back(*re.inline_constraint);
   }
   for (const auto& [cap_name, cap_expr] : re.captured_state) {
-    const EvalVal cv = EvalExpr(design, state, *cap_expr, locals, now, rec_depth + 1);
     if (cap_name.starts_with("__cap_arr_")) {
-      const uint32_t dh = static_cast<uint32_t>(cv.logic.ToU64().value_or(0));
-      const ir::HvlKind kind = cap_name.starts_with("__cap_arr_q_")
-                                   ? ir::HvlKind::kQueue
-                                   : (cap_name.starts_with("__cap_arr_d_")
-                                          ? ir::HvlKind::kDynArray
-                                          : (cap_name.starts_with("__cap_arr_a_")
-                                                 ? ir::HvlKind::kAssocArray
-                                                 : ResolveReceiverHvlKind(design, cv, *cap_expr)));
       std::vector<Logic4> elems;
-      auto copy_queue = [&]() {
-        if (const auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
-          const uint32_t ew = std::max<uint32_t>(1u, q->elem_width);
-          elems.reserve(q->elems.size());
-          for (const HvlValue& ev : q->elems) {
-            elems.push_back(ev.bits.Resize(ew, q->elem_signed));
-          }
-          return true;
+      if (const auto* lr = std::get_if<ir::LocalReadExpr>(&cap_expr->node);
+          lr != nullptr && active_ref_bindings_ != nullptr &&
+          lr->slot < active_ref_bindings_->size() &&
+          (*active_ref_bindings_)[lr->slot].has_value() &&
+          (*active_ref_bindings_)[lr->slot]->fixed_array.IsValid()) {
+        const ArrayId aid = (*active_ref_bindings_)[lr->slot]->fixed_array;
+        if (aid.Index() >= design.arrays.size()) {
+          continue;
         }
-        return false;
-      };
-      auto copy_dyn = [&]() {
-        if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
-          const uint32_t ew = std::max<uint32_t>(1u, da->elem_width);
-          elems.reserve(da->elems.size());
-          for (const HvlValue& ev : da->elems) {
-            elems.push_back(ev.bits.Resize(ew, da->elem_signed));
-          }
-          return true;
+        const ir::SimArray& sa = design.arrays[aid.Index()];
+        const uint32_t ew = std::max<uint32_t>(1u, sa.elem_width);
+        elems.reserve(sa.total_elems);
+        for (uint32_t k = 0u; k < sa.total_elems; ++k) {
+          elems.push_back(ReadArrayElemWithOverlay(state, aid, k)
+                              .value_or(sa.elem_init)
+                              .Resize(ew, sa.elem_signed));
         }
-        return false;
+        req.array_values.insert_or_assign(cap_name, std::move(elems));
+        continue;
+      }
+      const EvalVal cv = EvalExpr(design, state, *cap_expr, locals, now, rec_depth + 1);
+      const uint32_t dh = static_cast<uint32_t>(cv.logic.ToU64().value_or(0));
+      const ir::HvlKind kind =
+          cap_name.starts_with("__cap_arr_q_")
+              ? ir::HvlKind::kQueue
+              : (cap_name.starts_with("__cap_arr_d_") || cap_name.starts_with("__cap_arr_f_")
+                     ? ir::HvlKind::kDynArray
+                     : (cap_name.starts_with("__cap_arr_a_")
+                            ? ir::HvlKind::kAssocArray
+                            : ResolveReceiverHvlKind(design, cv, *cap_expr)));
+      auto copy_seq = [&](const auto* seq) {
+        if (seq == nullptr)
+          return false;
+        const uint32_t ew = std::max<uint32_t>(1u, seq->elem_width);
+        elems.reserve(seq->elems.size());
+        for (const HvlValue& ev : seq->elems)
+          elems.push_back(ev.bits.Resize(ew, seq->elem_signed));
+        return true;
       };
       auto copy_assoc = [&]() {
-        if (const auto* aa = hvl_heap.GetAssocArray(dh); aa != nullptr) {
-          const uint32_t ew = std::max<uint32_t>(1u, aa->elem_width);
-          if (aa->key_is_string) {
-            elems.reserve(aa->str_map.size());
-            for (const auto& [k, ev] : aa->str_map) {
-              (void)k;
-              elems.push_back(ev.bits.Resize(ew, aa->elem_signed));
-            }
-          } else {
-            elems.reserve(aa->int_map.size());
-            for (const auto& [k, ev] : aa->int_map) {
-              (void)k;
-              elems.push_back(ev.bits.Resize(ew, aa->elem_signed));
-            }
+        const auto* aa = hvl_heap.GetAssocArray(dh);
+        if (aa == nullptr)
+          return false;
+        const uint32_t ew = std::max<uint32_t>(1u, aa->elem_width);
+        auto add_map = [&](const auto& m) {
+          elems.reserve(m.size());
+          for (const auto& [k, ev] : m) {
+            (void)k;
+            elems.push_back(ev.bits.Resize(ew, aa->elem_signed));
           }
-          return true;
-        }
-        return false;
+        };
+        if (aa->key_is_string)
+          add_map(aa->str_map);
+        else
+          add_map(aa->int_map);
+        return true;
       };
-      if (kind == ir::HvlKind::kQueue) {
-        (void)copy_queue();
-      } else if (kind == ir::HvlKind::kDynArray) {
-        (void)copy_dyn();
-      } else if (kind == ir::HvlKind::kAssocArray) {
+      if (kind == ir::HvlKind::kQueue)
+        (void)copy_seq(hvl_heap.GetQueue(dh));
+      else if (kind == ir::HvlKind::kDynArray)
+        (void)copy_seq(hvl_heap.GetDynArray(dh));
+      else if (kind == ir::HvlKind::kAssocArray)
         (void)copy_assoc();
-      } else if (!copy_queue() && !copy_dyn()) {
+      else if (!copy_seq(hvl_heap.GetQueue(dh)) && !copy_seq(hvl_heap.GetDynArray(dh)))
         (void)copy_assoc();
-      }
       req.array_values.insert_or_assign(cap_name, std::move(elems));
-    } else {
-      req.state_values.insert_or_assign(cap_name, cv.logic);
+      continue;
     }
+    const EvalVal cv = EvalExpr(design, state, *cap_expr, locals, now, rec_depth + 1);
+    req.state_values.insert_or_assign(cap_name, cv.logic);
   }
 
   // Scope-level `std::randomize(...)` (IEEE 1800-2023 §18.12).

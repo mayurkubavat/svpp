@@ -422,7 +422,8 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
         } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
           const Logic4 idx = EvalPureExpr(ctx, *node.lsb_expr);
           if (!idx.IsKnown()) {
-            return Logic4::AllX(node.width, node.result_signed);
+            return node.four_state ? Logic4::AllX(node.width, node.result_signed)
+                                   : Logic4::Zero(node.width, node.result_signed);
           }
           const auto raw_idx =
               static_cast<int64_t>(idx.Resize(64, idx.IsSigned()).ToU64().value_or(0));
@@ -437,6 +438,11 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             if (const auto* sr = std::get_if<ir::SignalReadExpr>(&node.base->node); sr != nullptr) {
               const SignalId rs = ir::ResolveTemplateSignal(sr->signal, ctx.sig_map);
               if (ctx.sig_overlay.empty() || ctx.FindOverlay(rs) == nullptr) {
+                if (phys_lsb < 0 ||
+                    phys_lsb >= static_cast<int64_t>(ctx.design.signals[rs.Index()].width)) {
+                  return node.four_state ? Logic4::AllX(1u, node.result_signed)
+                                         : Logic4::Zero(1u, node.result_signed);
+                }
                 const Bit4 bit = ctx.state.ReadEffectiveBit(rs, phys_lsb);
                 const uint32_t v = (bit == Bit4::kOne || bit == Bit4::kZ) ? 1u : 0u;
                 const uint32_t x = (bit == Bit4::kX || bit == Bit4::kZ) ? 1u : 0u;
@@ -445,7 +451,7 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             }
           }
           const Logic4 base = EvalPureExpr(ctx, *node.base);
-          return ExtractSlice(base, phys_lsb, node.width, node.result_signed);
+          return ExtractSlice(base, phys_lsb, node.width, node.result_signed, node.four_state);
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           const std::optional<uint32_t> hint =
               (!node.self_determined_operand && node.target_width > 0)

@@ -1421,4 +1421,400 @@ TEST(SvppCrvIeeeTest, ConstStructArrayWideUnsignedAnd64BitIndicesDoNotAlias) {
   EXPECT_EQ(ReadSig(*design, kernel, "wide_ok"), 1u);
 }
 
+TEST(SvppCrvIeeeTest, InlineWithLocalArrayIndexAndForeach) {
+  const std::string sv = R"sv(
+module top;
+  int mod_tbl [4] = '{100, 200, 300, 400};
+
+  class Item;
+    rand int x;
+    rand int y;
+    rand int z;
+    rand int w;
+    rand int idx;
+    rand int out_arr [4];
+  endclass
+
+  logic dyn_ok = 0;
+  logic q_ok = 0;
+  logic fixed_ok = 0;
+  logic mod_ok = 0;
+  logic fe_ok = 0;
+
+  initial begin
+    automatic Item it = new();
+    automatic int dyn_tbl[] = '{10, 20, 30, 40};
+    automatic int q_tbl[$] = '{15, 25, 35, 45};
+    automatic int auto_tbl [4] = '{11, 22, 33, 44};
+
+    if (it.randomize() with {
+          idx inside {[0:3]};
+          x == local::dyn_tbl[idx];
+          y == local::q_tbl[idx];
+          z == local::auto_tbl[idx];
+          w == local::mod_tbl[idx];
+          foreach (out_arr[i]) out_arr[i] == local::dyn_tbl[i];
+        }) begin
+      if (it.x == dyn_tbl[it.idx]) dyn_ok = 1;
+      if (it.y == q_tbl[it.idx]) q_ok = 1;
+      if (it.z == auto_tbl[it.idx]) fixed_ok = 1;
+      if (it.w == mod_tbl[it.idx]) mod_ok = 1;
+      if (it.out_arr[0] == 10 && it.out_arr[1] == 20 &&
+          it.out_arr[2] == 30 && it.out_arr[3] == 40) begin
+        fe_ok = 1;
+      end
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("p2_3a_local_arr_idx.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 701});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "dyn_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "q_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "fixed_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "mod_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "fe_ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, InlineWithBareThisMissingMemberRejected) {
+  const std::string bad_member_sv = R"sv(
+module top;
+  class Item;
+    rand int x;
+  endclass
+  class Caller;
+    int secret = 42;
+    function bit bad_call(Item it);
+      return it.randomize() with { x == this.secret; };
+    endfunction
+  endclass
+  initial begin
+    automatic Item it = new();
+    automatic Caller c = new();
+    void'(c.bad_call(it));
+    $finish;
+  end
+endmodule
+)sv";
+  auto bad_member = CompileString("p2_3a_bare_this_missing.sv", bad_member_sv, CrvOpts());
+  EXPECT_FALSE(bad_member.has_value());
+
+  const std::string bad_idx_sv = R"sv(
+module top;
+  class Item;
+    rand int x;
+  endclass
+  class Caller;
+    int tbl [4] = '{1, 2, 3, 4};
+    function bit bad_call(Item it);
+      return it.randomize() with { x == this.tbl[0]; };
+    endfunction
+  endclass
+  initial begin
+    automatic Item it = new();
+    automatic Caller c = new();
+    void'(c.bad_call(it));
+    $finish;
+  end
+endmodule
+)sv";
+  auto bad_idx = CompileString("p2_3a_bare_this_idx_missing.sv", bad_idx_sv, CrvOpts());
+  EXPECT_FALSE(bad_idx.has_value());
+
+  const std::string good_sv = R"sv(
+module top;
+  class Item;
+    rand int x;
+  endclass
+  class Caller;
+    int secret = 42;
+    function bit good_call(Item it);
+      return it.randomize() with { x == local::this.secret; };
+    endfunction
+  endclass
+  logic ok = 0;
+  initial begin
+    automatic Item it = new();
+    automatic Caller c = new();
+    if (c.good_call(it) && it.x == 42) ok = 1;
+    $finish;
+  end
+endmodule
+)sv";
+  auto good = CompileString("p2_3a_local_this_ok.sv", good_sv, CrvOpts());
+  ASSERT_TRUE(good.has_value()) << good.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 702});
+  Kernel kernel(*good);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*good, kernel, "ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, SubObjectModeControlAndEnumDomainPreserved) {
+  const std::string sv = R"sv(
+module top;
+  typedef enum logic [1:0] { E_A = 2'd0, E_B = 2'd1, E_C = 2'd2 } tri_e;
+  class Sub;
+    rand int x;
+    constraint c_sub { x == 5; }
+  endclass
+  class Base;
+    rand int a;
+    rand tri_e e;
+    rand Sub sub;
+    constraint c1 { a == 1; }
+    function new(); sub = new(); endfunction
+  endclass
+  class Derived extends Base;
+    constraint c1 { a == 2; }
+  endclass
+
+  logic sub_cm_all_ok = 0;
+  logic sub_cm_named_ok = 0;
+  logic sub_rm_ok = 0;
+  logic enum_domain_ok = 0;
+
+  initial begin
+    automatic Derived d = new();
+    automatic Base b = d;
+    automatic int bad_enum = 0;
+
+    d.sub.constraint_mode(0);
+    if (d.sub.randomize() with { x == 99; } && d.sub.x == 99) begin
+      d.sub.constraint_mode(1);
+      if (d.sub.randomize() && d.sub.x == 5) begin
+        sub_cm_all_ok = 1;
+      end
+    end
+
+    d.sub.c_sub.constraint_mode(0);
+    if (d.sub.c_sub.constraint_mode() == 0 &&
+        d.sub.randomize() with { x == 77; } && d.sub.x == 77) begin
+      sub_cm_named_ok = 1;
+    end
+
+    d.sub.x = 42;
+    d.sub.rand_mode(0);
+    if (d.sub.x.rand_mode() == 0 && d.randomize() && d.sub.x == 42) begin
+      d.sub.rand_mode(1);
+      if (d.sub.x.rand_mode() == 1) begin
+        sub_rm_ok = 1;
+      end
+    end
+
+    b.constraint_mode(0);
+    repeat (64) begin
+      void'(b.randomize());
+      if (int'(b.e) == 3) bad_enum++;
+    end
+    if (bad_enum == 0) enum_domain_ok = 1;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("p2_3b_subobj_modes_enum.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 703});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "sub_cm_all_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "sub_cm_named_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "sub_rm_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "enum_domain_ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, StdRandomizeMemberTargetsAndConstRefFixedArray) {
+  const std::string sv = R"sv(
+module top;
+  int mod_allowed [4] = '{51, 62, 73, 84};
+
+  class Box;
+    int val = 0;
+    int limit = 10;
+    function bit run_this_rand();
+      return std::randomize(this.val) with { this.val inside {[limit:limit+5]}; };
+    endfunction
+  endclass
+
+  function automatic bit pick_from_cref(const ref int allowed [4], output int v);
+    return std::randomize(v) with { v inside { allowed }; };
+  endfunction
+
+  logic this_val_ok = 0;
+  logic obj_val_ok = 0;
+  logic elem_ok = 0;
+  logic cref_auto_ok = 0;
+  logic cref_mod_ok = 0;
+
+  initial begin
+    automatic Box b = new();
+    automatic int allowed [4] = '{11, 22, 33, 44};
+    automatic int arr [3] = '{0, 0, 0};
+    automatic int v1 = 0;
+    automatic int v2 = 0;
+
+    if (b.run_this_rand() && b.val >= 10 && b.val <= 15) begin
+      this_val_ok = 1;
+    end
+    b.val = 0;
+    if (std::randomize(b.val) with { b.val inside {[20:25]}; } && b.val >= 20 && b.val <= 25) begin
+      obj_val_ok = 1;
+    end
+    if (std::randomize(arr[1]) with { arr[1] inside {[30:35]}; } &&
+        arr[1] >= 30 && arr[1] <= 35 && arr[0] == 0 && arr[2] == 0) begin
+      elem_ok = 1;
+    end
+    if (pick_from_cref(allowed, v1) && (v1 inside {11, 22, 33, 44})) begin
+      cref_auto_ok = 1;
+    end
+    if (pick_from_cref(mod_allowed, v2) && (v2 inside {51, 62, 73, 84})) begin
+      cref_mod_ok = 1;
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("p2_3c_std_rand_member_cref.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 704});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, kernel, "this_val_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "obj_val_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "elem_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "cref_auto_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "cref_mod_ok"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, TargetThisNestedStructStaticVecAcceptedAndEnclosingSecretRejected) {
+  const std::string sv_ok = R"sv(
+module top;
+  typedef struct packed { bit [7:0] addr; } hdr_t;
+  class Target;
+    rand hdr_t hdr;
+    rand bit [7:0] x;
+    static bit [7:0] static_vec = 8'hA5;
+  endclass
+  class Driver;
+    Target t;
+    logic ok = 0;
+    function void run();
+      t = new();
+      if (t.randomize() with { this.hdr.addr[0] == 1'b1 && this.x == {7'd0, this.static_vec[0]}; } &&
+          t.hdr.addr[0] == 1'b1 && t.x == 8'd1) begin
+        ok = 1;
+      end
+    endfunction
+  endclass
+  logic ok = 0;
+  initial begin
+    automatic Driver d = new();
+    d.run();
+    ok = d.ok;
+    $finish;
+  end
+endmodule
+)sv";
+  auto d_ok = CompileString("mf6_valid_this.sv", sv_ok, CrvOpts());
+  ASSERT_TRUE(d_ok.has_value()) << d_ok.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 705});
+  Kernel k(*d_ok);
+  k.SetConstraintSolver(solver.get());
+  auto run = k.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*d_ok, k, "ok"), 1u);
+
+  const std::string sv_bad_size = R"sv(
+module top;
+  class Target; rand int x; endclass
+  class Driver;
+    int secret_q[$];
+    Target t;
+    function void run();
+      t = new();
+      secret_q.push_back(1);
+      void'(t.randomize() with { x == this.secret_q.size(); });
+    endfunction
+  endclass
+  initial begin automatic Driver d = new(); d.run(); end
+endmodule
+)sv";
+  EXPECT_FALSE(CompileString("mf6_bad_size.sv", sv_bad_size, CrvOpts()).has_value());
+
+  const std::string sv_bad_slice = R"sv(
+module top;
+  class Target; rand bit [3:0] x; endclass
+  class Driver;
+    bit [15:0] secret_vec = 16'hBEEF;
+    Target t;
+    function void run();
+      int k = 4;
+      t = new();
+      void'(t.randomize() with { x == this.secret_vec[k +: 4]; });
+    endfunction
+  endclass
+  initial begin automatic Driver d = new(); d.run(); end
+endmodule
+)sv";
+  EXPECT_FALSE(CompileString("mf6_bad_slice.sv", sv_bad_slice, CrvOpts()).has_value());
+}
+
+TEST(SvppCrvIeeeTest, StdRandomizeThisMemberWithShadowedLocalVarAndForeach) {
+  const std::string sv = R"sv(
+module top;
+  class Box;
+    int val = 0;
+    int arr[2] = '{0, 0};
+    function bit test_shadow_eq();
+      int val = 37;
+      return std::randomize(this.val) with { this.val == val; } && (this.val == 37) && (val == 37);
+    endfunction
+    function bit test_shadow_both();
+      int val = 0;
+      return std::randomize(this.val, val) with { this.val == 10; val == 20; } &&
+             (this.val == 10) && (val == 20);
+    endfunction
+    function bit test_shadow_foreach();
+      int arr[2] = '{41, 42};
+      return std::randomize(this.arr) with {
+        foreach (this.arr[i]) this.arr[i] == arr[i];
+      } && (this.arr[0] == 41) && (this.arr[1] == 42) && (arr[0] == 41) && (arr[1] == 42);
+    endfunction
+  endclass
+  logic eq_ok = 0, both_ok = 0, fe_ok = 0;
+  initial begin
+    automatic Box b = new();
+    eq_ok = b.test_shadow_eq();
+    both_ok = b.test_shadow_both();
+    fe_ok = b.test_shadow_foreach();
+    $finish;
+  end
+endmodule
+)sv";
+  auto design = CompileString("mf7_shadow_std_rand.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 706});
+  Kernel k(*design);
+  k.SetConstraintSolver(solver.get());
+  auto run = k.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(ReadSig(*design, k, "eq_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, k, "both_ok"), 1u);
+  EXPECT_EQ(ReadSig(*design, k, "fe_ok"), 1u);
+}
+
 }  // namespace

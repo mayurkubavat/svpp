@@ -570,6 +570,7 @@ Result<ir::SimCovergroup> ReadCovergroup(BinReader& r) {
 Status WriteConcurrentAssert(BinWriter& w, const ir::SimConcurrentAssert& a) {
   w.U32(a.id);
   w.Str(a.label);
+  w.Str(a.hier_scope_path);
   w.U32(a.scope.raw);
   w.U8(static_cast<uint8_t>(a.kind));
   w.Bool(a.is_expect);
@@ -613,6 +614,7 @@ Result<ir::SimConcurrentAssert> ReadConcurrentAssert(BinReader& r) {
   ir::SimConcurrentAssert a;
   a.id = r.U32();
   a.label = r.Str();
+  a.hier_scope_path = r.Str();
   a.scope = ScopeId(r.U32());
   a.kind = ReadEnum<ir::AssertKind, ir::AssertKind::kExpect>(r);
   a.is_expect = r.Bool();

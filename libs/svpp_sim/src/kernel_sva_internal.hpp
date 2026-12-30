@@ -176,6 +176,35 @@ struct SvaPropRuntimeState {
   return is_with ? (tick <= *p.until_matched_tick) : (tick < *p.until_matched_tick);
 }
 
+/// Returns true when an unresolved property node carries a strong end-of-sim liveness obligation.
+[[nodiscard]] inline bool IsPropNodeStrongUnresolved(const ir::SvaPropNode* n) noexcept {
+  while (n != nullptr) {
+    switch (n->kind) {
+      case ir::SvaPropNode::Kind::kSEventually:
+      case ir::SvaPropNode::Kind::kSUntil:
+      case ir::SvaPropNode::Kind::kSUntilWith:
+        return true;
+      case ir::SvaPropNode::Kind::kAlways:
+      case ir::SvaPropNode::Kind::kSequence:
+        return n->is_strong;
+      case ir::SvaPropNode::Kind::kClocked:
+      case ir::SvaPropNode::Kind::kAcceptOn:
+      case ir::SvaPropNode::Kind::kRejectOn:
+      case ir::SvaPropNode::Kind::kSyncAcceptOn:
+      case ir::SvaPropNode::Kind::kSyncRejectOn:
+        n = n->lhs.get();
+        continue;
+      case ir::SvaPropNode::Kind::kAnd:
+        return IsPropNodeStrongUnresolved(n->lhs.get()) || IsPropNodeStrongUnresolved(n->rhs.get());
+      case ir::SvaPropNode::Kind::kOr:
+        return IsPropNodeStrongUnresolved(n->lhs.get()) && IsPropNodeStrongUnresolved(n->rhs.get());
+      default:
+        return false;
+    }
+  }
+  return false;
+}
+
 // Single-clock property runtime entry points (`kernel_sva_prop.cpp`).
 
 [[nodiscard]] SvaPropEvalStatus FinalizeSvaPropEndOfSim(const SvaPropRuntimeState& p) noexcept;
@@ -192,6 +221,10 @@ using McSeqPtr = std::unique_ptr<McSeqState, McSeqDeleter>;
 [[nodiscard]] McSeqPtr MakeMcSeqState(const ir::SvaSeqNode* node, ir::SvaClockEvent clk,
                                       std::vector<Logic4> locals);
 void CollectMcSeqLocalsForGc(const McSeqState* seq, std::vector<const std::vector<Logic4>*>& out);
+[[nodiscard]] SvaPropEvalStatus FinalizeSvaMultiClkEndOfSim(const SvaMultiClkAttempt& att) noexcept;
+[[nodiscard]] uint32_t SvaMultiClkAttemptStartCycle(const SvaMultiClkAttempt& att) noexcept;
+[[nodiscard]] const std::vector<Logic4>& SvaMultiClkAttemptLocals(
+    const SvaMultiClkAttempt& att) noexcept;
 
 }  // namespace svpp::sim::detail
 

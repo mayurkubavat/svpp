@@ -52,22 +52,16 @@ ir::IrExprPtr MakeStructFieldOobDefault(uint32_t width, bool is_signed, bool fou
                                         bool is_real, bool is_string, SourceLoc loc) {
   if (is_real) {
     return std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node = ir::ConstExpr{.value = Logic4::Zero(64, false), .is_real = true},
-        .loc = loc,
-    });
+        .node = ir::ConstExpr{.value = Logic4::Zero(64, false), .is_real = true}, .loc = loc});
   }
   if (is_string) {
-    return std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node = ir::StringConstExpr{.value = ""},
-        .loc = loc,
-    });
+    return std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = ir::StringConstExpr{.value = ""}, .loc = loc});
   }
   Logic4 val = four_state ? Logic4::AllX(std::max<uint32_t>(1u, width), is_signed)
                           : Logic4::Zero(std::max<uint32_t>(1u, width), is_signed);
-  return std::make_unique<ir::IrExpr>(ir::IrExpr{
-      .node = ir::ConstExpr{.value = std::move(val)},
-      .loc = loc,
-  });
+  return std::make_unique<ir::IrExpr>(
+      ir::IrExpr{.node = ir::ConstExpr{.value = std::move(val)}, .loc = loc});
 }
 
 OuterPackedDim ElementPackedDimAt(const lang::ResolvedStructField& field, size_t packed_level) {
@@ -75,7 +69,7 @@ OuterPackedDim ElementPackedDimAt(const lang::ResolvedStructField& field, size_t
       (packed_level < 64u) && (((field.packed_elem_signed_mask >> packed_level) & 1ULL) != 0u);
   if (!field.packed_dims.empty()) {
     if (packed_level >= field.packed_dims.size()) {
-      return OuterPackedDim{};
+      return OuterPackedDim{.four_state = field.four_state};
     }
     uint64_t rem_w = std::max<uint32_t>(1u, field.packed_elem_width);
     for (size_t i = 0u; i <= packed_level; ++i) {
@@ -89,13 +83,13 @@ OuterPackedDim ElementPackedDimAt(const lang::ResolvedStructField& field, size_t
         return OuterPackedDim{.elem_width = ew,
                               .dim_lsb = lo,
                               .dim_descending = (hi >= lo),
-                              .elem_signed = elem_signed};
+                              .elem_signed = elem_signed,
+                              .four_state = field.four_state};
       }
       rem_w = std::max<uint64_t>(1u, rem_w / span);
     }
   }
-  return OuterPackedDim{
-      .elem_width = 1u, .dim_lsb = 0, .dim_descending = true, .elem_signed = elem_signed};
+  return OuterPackedDim{1u, 0, true, elem_signed, field.four_state};
 }
 
 }  // namespace
@@ -326,6 +320,7 @@ Result<ir::IrExprPtr> Lowerer::LowerStructMemberChainRead(StructFieldChain chain
                               .is_real = is_real,
                               .is_string = is_string,
                               .hvl_kind = is_container ? sf_hk : ir::HvlKind::kNone,
+                              .four_state = chain.four_state,
                               .tag_check = std::move(chain.tag_check)},
       .loc = loc,
   });
@@ -439,7 +434,8 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerStructFieldIndexRead(
                                 .result_signed = dim.elem_signed,
                                 .base_lsb = dim.dim_lsb,
                                 .base_descending = dim.dim_descending,
-                                .raw_zero_based = true},
+                                .raw_zero_based = true,
+                                .four_state = dim.four_state},
         .loc = expr.loc,
     }));
   }
@@ -498,6 +494,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerStructFieldIndexRead(
                                 .raw_zero_based = true,
                                 .is_real = leaf_real,
                                 .is_string = leaf_str,
+                                .four_state = chain->four_state,
                                 .tag_check = std::move(chain->tag_check)},
         .loc = expr.loc,
     });
@@ -564,7 +561,8 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerStructFieldIndexRead(
                                   .result_signed = pdim.elem_signed,
                                   .base_lsb = pdim.dim_lsb,
                                   .base_descending = pdim.dim_descending,
-                                  .raw_zero_based = true},
+                                  .raw_zero_based = true,
+                                  .four_state = pdim.four_state},
           .loc = expr.loc,
       });
     }

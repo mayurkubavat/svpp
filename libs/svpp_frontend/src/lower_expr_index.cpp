@@ -384,7 +384,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
                                     .base_lsb = (d == n_unpacked) ? fm->elem_lsb : 0,
                                     .base_descending =
                                         (d == n_unpacked) ? (fm->elem_msb >= fm->elem_lsb) : true,
-                                    .raw_zero_based = false},
+                                    .raw_zero_based = false,
+                                    .four_state = fm->four_state},
                 .loc = expr.loc,
             });
           }

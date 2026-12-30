@@ -37,7 +37,8 @@ Logic4 EvalInsideInclusiveRangeLogic4(const Logic4& lhs, const Logic4& lo, const
 Logic4 EvalShift(const Logic4& lhs, const Logic4& rhs, ir::IrBinaryOp op);
 Logic4 EvalUnary(ir::IrUnaryOp op, const Logic4& v);
 Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b);
-Logic4 ExtractSlice(const Logic4& base, int64_t lsb, uint32_t width, bool result_signed);
+Logic4 ExtractSlice(const Logic4& base, int64_t lsb, uint32_t width, bool result_signed,
+                    bool four_state = true);
 Logic4 ApplySliceWrite(const Logic4& current, const Logic4& rhs, int64_t lsb, uint32_t width);
 std::string FormatBinary(const Logic4& v, bool trim_zeros);
 std::string FormatHex(const Logic4& v, bool trim_zeros);

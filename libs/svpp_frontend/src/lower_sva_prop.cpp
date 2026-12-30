@@ -558,6 +558,7 @@ Status Lowerer::LowerScopeAssertionsFull(size_t sidx) {
                                        : ctx.elab->full_path;
     ir_a.label = ca->label.empty() ? fmt::format("{}.sva_{}", label_base, ir_a.id)
                                    : (label_base + "." + ca->label);
+    ir_a.hier_scope_path = ca->label.empty() ? label_base : ir_a.label;
     if (ca->kind == lang::ConcurrentAssertDecl::Kind::kAssume) {
       ir_a.kind = ir::AssertKind::kAssume;
     } else if (ca->kind == lang::ConcurrentAssertDecl::Kind::kCover) {

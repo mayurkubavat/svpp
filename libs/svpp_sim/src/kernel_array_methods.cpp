@@ -84,15 +84,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
   } else if (am.collection_expr != nullptr) {
     const EvalVal cv = EvalExpr(design, state, *am.collection_expr, locals, now, rec_depth + 1);
     const auto h = static_cast<uint32_t>(cv.logic.ToU64().value_or(0));
+    const bool allow_prep = !IsAutoLocalExpr(am.collection_expr.get());
     if (am.collection_kind == ir::HvlKind::kDynArray) {
-      if (const auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
+      if (const auto* da = LookupPreponedDynArray(state, h, allow_prep); da != nullptr) {
         items.reserve(da->elems.size());
         for (size_t i = 0; i < da->elems.size(); ++i) {
           items.push_back(ElemEntry{.sv_index = static_cast<int64_t>(i), .val = da->elems[i]});
         }
       }
     } else if (am.collection_kind == ir::HvlKind::kAssocArray) {
-      if (const auto* aa = hvl_heap.GetAssocArray(h); aa != nullptr) {
+      if (const auto* aa = LookupPreponedAssocArray(state, h, allow_prep); aa != nullptr) {
         if (aa->key_is_string) {
           items.reserve(aa->str_map.size());
           for (const auto& [k, v] : aa->str_map) {
@@ -106,7 +107,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
         }
       }
     } else {
-      if (const auto* q = hvl_heap.GetQueue(h); q != nullptr) {
+      if (const auto* q = LookupPreponedQueue(state, h, allow_prep); q != nullptr) {
         items.reserve(q->elems.size());
         for (size_t i = 0; i < q->elems.size(); ++i) {
           items.push_back(ElemEntry{.sv_index = static_cast<int64_t>(i), .val = q->elems[i]});

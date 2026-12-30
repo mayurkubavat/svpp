@@ -540,9 +540,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     if (rd.handle_expr != nullptr) {
       sv = EvalExpr(design, state, *rd.handle_expr, locals, now, rec_depth + 1).str;
     } else if (rd.handle_sig.IsValid()) {
-      if (rd.handle_sig.Index() < string_signals.size()) {
-        sv = string_signals[rd.handle_sig.Index()];
-      }
+      sv = ReadStringSignal(state, rd.handle_sig);
     } else if (rd.local_slot.has_value()) {
       const uint32_t slot = *rd.local_slot;
       if (active_ref_bindings_ != nullptr && slot < active_ref_bindings_->size()) {
@@ -611,9 +609,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
       h = static_cast<uint32_t>(ReadLocalSlot(slot, locals).ToU64().value_or(0));
     }
   }
-  const EvalVal kv = rd.kind == ir::HvlKind::kQueue
-                         ? EvalQueueIndex(design, state, h, *rd.key_expr, locals, now, rec_depth)
-                         : EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
+  const bool is_auto_local = rd.local_slot.has_value() ? !IsStaticRefSlot(*rd.local_slot)
+                                                       : IsAutoLocalExpr(rd.handle_expr.get());
+  const bool allow_prep = !create_queue && !is_auto_local;
+  const EvalVal kv =
+      rd.kind == ir::HvlKind::kQueue
+          ? EvalQueueIndex(design, state, h, *rd.key_expr, locals, now, rec_depth, allow_prep)
+          : EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
 
   // An X/Z index must not alias an already populated queue at index zero.
   if (rd.elem_kind == ir::HvlKind::kQueue && !kv.logic.IsKnown() &&
@@ -636,7 +638,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
   };
 
   if (rd.kind == ir::HvlKind::kQueue) {
-    if (const auto* q = hvl_heap.GetQueue(h); q != nullptr && !q->elems.empty()) {
+    if (const QueueSlot* q = LookupPreponedQueue(state, h, allow_prep);
+        q != nullptr && !q->elems.empty()) {
       const size_t pos = kv.logic.ToU64().value_or(q->elems.size());
       if (pos < q->elems.size()) {
         const HvlValue& e = q->elems[pos];
@@ -655,7 +658,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
   if (rd.kind == ir::HvlKind::kDynArray || rd.kind == ir::HvlKind::kFixedArrayRef) {
-    if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
+    const DynArraySlot* da = LookupPreponedDynArray(state, h, allow_prep);
+    if (da != nullptr) {
       if (!kv.logic.IsKnown()) {
         return EvalVal{.is_string = (rd.elem_kind == ir::HvlKind::kNone) && da->elem_string,
                        .logic = Logic4::Zero(da->elem_width, da->elem_signed),
@@ -666,8 +670,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
       if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
         const HvlValue& e = da->elems[*pos];
         if (create_queue && e.AsHandle() == 0u) {
-          return create(*da, da->elem_string,
-                        [&](HvlValue value) { da->elems[*pos] = std::move(value); });
+          return create(*da, da->elem_string, [&](HvlValue value) {
+            if (auto* mut_da = hvl_heap.GetDynArray(h); mut_da != nullptr) {
+              mut_da->elems[*pos] = std::move(value);
+            }
+          });
         }
         if (rd.elem_is_real) {
           return make_real(e.bits);
@@ -684,7 +691,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
   if (rd.kind == ir::HvlKind::kAssocArray) {
-    if (auto* aa = hvl_heap.GetAssocArray(h); aa != nullptr) {
+    if (const AssocArraySlot* aa = LookupPreponedAssocArray(state, h, allow_prep); aa != nullptr) {
       auto missing_elem = [&](bool force_handle) -> EvalVal {
         if (force_handle || rd.elem_kind != ir::HvlKind::kNone || aa->elem_is_handle)
           return EvalVal{.is_string = false, .logic = Logic4::Zero(64u, false)};

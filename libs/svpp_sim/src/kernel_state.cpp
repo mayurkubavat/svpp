@@ -542,6 +542,10 @@ void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t li
   const auto after_val = state.ReadArrayElem(arr, linear_idx);
   if (after_val.has_value() && *after_val != *old_val) {
     NotifyArrayElemChanged(arr, linear_idx, *after_val);
+    if (owner_kernel_ != nullptr && arr.Index() < sva_by_async_abort_array.size() &&
+        !sva_by_async_abort_array[arr.Index()].empty()) {
+      CheckAsyncSvaAbortsForArray(owner_kernel_->design_, state, arr, owner_kernel_->now_);
+    }
   }
 }
 

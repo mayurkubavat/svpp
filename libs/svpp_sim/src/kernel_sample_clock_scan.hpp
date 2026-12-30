@@ -62,6 +62,7 @@ struct SampleClockScanCtx {
   bool has_arrays = false;
   bool needs_preponed_signals = false;
   bool needs_preponed_arrays = false;
+  bool needs_preponed_hvl_containers = false;
   bool needs_full_history_signals = false;
   bool needs_full_history_arrays = false;
   bool probe_array_mode = false;

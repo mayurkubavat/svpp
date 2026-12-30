@@ -254,8 +254,20 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
           return crave::NodePtr(new crave::Constant(static_cast<uint64_t>(sz), 32u, true));
         } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
           const uint32_t ew = std::max<uint32_t>(1u, node.elem_width);
-          const size_t sz =
-              lc.array_sizes.contains(node.array_name) ? lc.array_sizes.at(node.array_name) : 0u;
+          const auto avit = lc.req.array_values.find(node.array_name);
+          size_t sz = 0u;
+          if (const auto asit = lc.array_sizes.find(node.array_name);
+              asit != lc.array_sizes.end()) {
+            sz = asit->second;
+          } else {
+            if (lc.state_refs != nullptr) {
+              lc.state_refs->unsupported = true;
+              return crave::NodePtr(new crave::Constant(0u, ew, (ew > 1u) && node.elem_signed));
+            }
+            if (avit != lc.req.array_values.end()) {
+              sz = avit->second.size();
+            }
+          }
           if (sz == 0u) {
             return crave::NodePtr(new crave::Constant(0u, ew, (ew > 1u) && node.elem_signed));
           }
@@ -274,6 +286,9 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
             if (const auto sit = lc.req.state_values.find(ename);
                 sit != lc.req.state_values.end()) {
               return MakeCraveConstant(sit->second.Resize(ew, node.elem_signed));
+            }
+            if (avit != lc.req.array_values.end() && idx < avit->second.size()) {
+              return MakeCraveConstant(avit->second[idx].Resize(ew, node.elem_signed));
             }
             return crave::NodePtr(new crave::Constant(0u, ew, node.elem_signed));
           };

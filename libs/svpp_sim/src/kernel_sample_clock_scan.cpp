@@ -396,6 +396,9 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
             if (st.sampled && may_read_arr) {
               ctx.needs_preponed_arrays = true;
             }
+            if (st.sampled) {
+              ctx.needs_preponed_hvl_containers = true;
+            }
             if (st.hist) {
               ctx.needs_full_history_signals = true;
               ctx.needs_full_history_arrays = ctx.needs_full_history_arrays || may_read_arr;
@@ -412,6 +415,11 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
           const bool is_arr_ref = node.kind == ir::HvlKind::kFixedArrayRef || is_ref_slot;
           if (eff_sampled && ctx.has_arrays && is_arr_ref) {
             mark_array();
+          }
+          if (eff_sampled && !ctx.probe_array_mode &&
+              (node.kind == ir::HvlKind::kQueue || node.kind == ir::HvlKind::kDynArray ||
+               node.kind == ir::HvlKind::kAssocArray || node.handle_expr != nullptr)) {
+            ctx.needs_preponed_hvl_containers = true;
           }
           if (!ctx.probe_array_mode && st.hist) {
             if (node.handle_sig.IsValid()) {
@@ -450,6 +458,9 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
           if ((node.fixed_array.IsValid() || node.collection_kind == ir::HvlKind::kFixedArrayRef) &&
               eff_sampled && ctx.has_arrays) {
             mark_array();
+          }
+          if (eff_sampled && !ctx.probe_array_mode && !node.fixed_array.IsValid()) {
+            ctx.needs_preponed_hvl_containers = true;
           }
           if (!ctx.probe_array_mode && st.hist) {
             if (node.fixed_array.IsValid()) {

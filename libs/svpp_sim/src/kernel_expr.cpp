@@ -104,11 +104,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           const SignalId rs = ResolveActiveSignal(node.signal);
           const ir::SimSignal& meta = design.signals[rs.Index()];
           if (meta.hvl_kind == ir::HvlKind::kString) {
-            const std::string& sv =
-                (rs.Index() < string_signals.size()) ? string_signals[rs.Index()] : std::string{};
             return EvalVal{.is_string = true,
                            .logic = Logic4::Zero(1),
-                           .str = sv,
+                           .str = ReadStringSignal(state, rs),
                            .runtime_hvl_kind = ir::HvlKind::kString};
           }
           Logic4 lv = Logic4::AllX(1);
@@ -544,7 +542,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
         } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
           const EvalVal idx = EvalExpr(design, state, *node.lsb_expr, locals, now, rec_depth);
           if (!idx.logic.IsKnown()) {
-            return scalar(Logic4::AllX(node.width, node.result_signed));
+            return scalar(node.four_state ? Logic4::AllX(node.width, node.result_signed)
+                                          : Logic4::Zero(node.width, node.result_signed));
           }
           const auto raw_idx =
               static_cast<int64_t>(idx.logic.Resize(64, idx.logic.IsSigned()).ToU64().value_or(0));
@@ -559,6 +558,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             if (const auto* sr = std::get_if<ir::SignalReadExpr>(&node.base->node); sr != nullptr) {
               const SignalId rs = ResolveActiveSignal(sr->signal);
               if (design.signals[rs.Index()].hvl_kind != ir::HvlKind::kString) {
+                if (phys_lsb < 0 ||
+                    phys_lsb >= static_cast<int64_t>(design.signals[rs.Index()].width)) {
+                  return scalar(node.four_state ? Logic4::AllX(1u, node.result_signed)
+                                                : Logic4::Zero(1u, node.result_signed));
+                }
                 const Bit4 bit = ReadEffectiveBitWithOverlay(state, rs, phys_lsb);
                 const uint32_t v = (bit == Bit4::kOne || bit == Bit4::kZ) ? 1u : 0u;
                 const uint32_t x = (bit == Bit4::kX || bit == Bit4::kZ) ? 1u : 0u;
@@ -578,7 +582,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               return scalar(Logic4::AllX(node.width, node.result_signed));
             }
           }
-          Logic4 sl = ExtractSlice(base.logic, phys_lsb, node.width, node.result_signed);
+          Logic4 sl =
+              ExtractSlice(base.logic, phys_lsb, node.width, node.result_signed, node.four_state);
           if (node.is_real) {
             const auto rv = std::bit_cast<double>(sl.Resize(64, false).ToU64().value_or(0));
             return real_ev(rv, std::move(sl));

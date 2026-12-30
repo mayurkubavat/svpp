@@ -176,6 +176,7 @@ void Kernel::Impl::ApplySvaMatchItems(const ir::SimDesign& design, const StateBu
           .stmt = ma.call_stmt.get(),
           .locals = locs,
           .scope = a.scope,
+          .scope_path = a.hier_scope_path,
       });
       continue;
     }
@@ -290,15 +291,84 @@ SvaSeqStepResult Kernel::Impl::StepSvaSeq(const ir::SimDesign& design, const Sta
     }
 
     case ir::SvaSeqNode::Kind::kConcat: {
+      auto seq_eq = [](auto&& self, const SvaSeqRuntimeState* a_st,
+                       const SvaSeqRuntimeState* b_st) -> bool {
+        if (a_st == b_st) {
+          return true;
+        }
+        if (a_st == nullptr || b_st == nullptr || a_st->node != b_st->node ||
+            a_st->rep_count != b_st->rep_count || a_st->rep_done != b_st->rep_done ||
+            a_st->within_lhs_matched != b_st->within_lhs_matched ||
+            !SvaLocalsEqual(a_st->locals, b_st->locals) ||
+            a_st->delays.size() != b_st->delays.size() ||
+            a_st->rhs_insts.size() != b_st->rhs_insts.size() ||
+            a_st->consec_active.size() != b_st->consec_active.size() ||
+            a_st->consec_next.size() != b_st->consec_next.size() ||
+            a_st->lhs_matched_locals.size() != b_st->lhs_matched_locals.size() ||
+            a_st->rhs_matched_locals.size() != b_st->rhs_matched_locals.size() ||
+            a_st->within_lhs_insts.size() != b_st->within_lhs_insts.size() ||
+            !self(self, a_st->lhs.get(), b_st->lhs.get()) ||
+            !self(self, a_st->rhs.get(), b_st->rhs.get())) {
+          return false;
+        }
+        for (size_t i = 0; i < a_st->delays.size(); ++i) {
+          if (a_st->delays[i].rem_min != b_st->delays[i].rem_min ||
+              a_st->delays[i].rem_max != b_st->delays[i].rem_max ||
+              !SvaLocalsEqual(a_st->delays[i].locals, b_st->delays[i].locals)) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < a_st->rhs_insts.size(); ++i) {
+          if (!self(self, a_st->rhs_insts[i].get(), b_st->rhs_insts[i].get())) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < a_st->consec_active.size(); ++i) {
+          if (a_st->consec_active[i].count != b_st->consec_active[i].count ||
+              !self(self, a_st->consec_active[i].inst.get(), b_st->consec_active[i].inst.get())) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < a_st->consec_next.size(); ++i) {
+          if (a_st->consec_next[i].count != b_st->consec_next[i].count ||
+              !SvaLocalsEqual(a_st->consec_next[i].locals, b_st->consec_next[i].locals)) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < a_st->lhs_matched_locals.size(); ++i) {
+          if (!SvaLocalsEqual(a_st->lhs_matched_locals[i], b_st->lhs_matched_locals[i])) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < a_st->rhs_matched_locals.size(); ++i) {
+          if (!SvaLocalsEqual(a_st->rhs_matched_locals[i], b_st->rhs_matched_locals[i])) {
+            return false;
+          }
+        }
+        for (size_t i = 0; i < a_st->within_lhs_insts.size(); ++i) {
+          if (!self(self, a_st->within_lhs_insts[i].get(), b_st->within_lhs_insts[i].get())) {
+            return false;
+          }
+        }
+        return true;
+      };
       // 1. Advance already-running RHS threads spawned on earlier ticks.
       std::vector<SvaSeqRuntimePtr> next_rhs;
+      auto push_unique_rhs = [&](SvaSeqRuntimePtr cand) {
+        for (const auto& ex : next_rhs) {
+          if (seq_eq(seq_eq, ex.get(), cand.get())) {
+            return;
+          }
+        }
+        next_rhs.push_back(std::move(cand));
+      };
       for (auto& ri : s.rhs_insts) {
         SvaSeqStepResult rr = StepSvaSeq(design, st, a, *ri, now);
         for (auto& ml : rr.matches) {
           PushUniqueSvaLocals(res.matches, std::move(ml));
         }
         if (rr.alive) {
-          next_rhs.push_back(std::move(ri));
+          push_unique_rhs(std::move(ri));
         }
       }
 
@@ -320,7 +390,7 @@ SvaSeqStepResult Kernel::Impl::StepSvaSeq(const ir::SimDesign& design, const Sta
               PushUniqueSvaLocals(res.matches, std::move(ml));
             }
             if (rr.alive) {
-              next_rhs.push_back(std::move(ri));
+              push_unique_rhs(std::move(ri));
             }
           }
         }
@@ -352,7 +422,7 @@ SvaSeqStepResult Kernel::Impl::StepSvaSeq(const ir::SimDesign& design, const Sta
                 PushUniqueSvaLocals(res.matches, std::move(rml));
               }
               if (rr.alive) {
-                next_rhs.push_back(std::move(ri));
+                push_unique_rhs(std::move(ri));
               }
               if (n->max_val > 0u) {
                 PushUniqueDelay(next_delays, SvaSeqRuntimeState::PendingDelay{

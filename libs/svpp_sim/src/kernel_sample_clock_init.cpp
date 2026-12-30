@@ -409,6 +409,13 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
   }
 
   sva_by_async_abort.assign(design.signals.size(), {});
+  sva_by_async_abort_array.assign(design.arrays.size(), {});
+  string_signal_ids_.clear();
+  for (uint32_t si = 0u; si < design.signals.size(); ++si) {
+    if (design.signals[si].hvl_kind == ir::HvlKind::kString) {
+      string_signal_ids_.push_back(si);
+    }
+  }
   tracked_sample_clocks.assign(design.signals.size(), {});
   clock_history_depth_.clear();
   sva_history_signals_.clear();
@@ -467,6 +474,73 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
     for (SignalId s : a.async_abort_signals) {
       reg_abort(s);
     }
+    auto reg_abort_arr = [&](ArrayId aid) {
+      if (aid.IsValid() && aid.Index() < sva_by_async_abort_array.size()) {
+        auto& vec = sva_by_async_abort_array[aid.Index()];
+        if (std::ranges::find(vec, i) == vec.end()) {
+          vec.push_back(i);
+        }
+      }
+    };
+    auto walk_abort_expr_arrs = [&](auto&& self, const ir::IrExpr* e) -> void {
+      if (e == nullptr) {
+        return;
+      }
+      std::visit(
+          [&](const auto& nd) {
+            using T = std::decay_t<decltype(nd)>;
+            if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
+              reg_abort_arr(nd.array);
+              for (const auto& ix : nd.indices) {
+                self(self, ix.get());
+              }
+            } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
+              self(self, nd.operand.get());
+            } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
+              self(self, nd.lhs.get());
+              self(self, nd.rhs.get());
+            } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
+              self(self, nd.cond.get());
+              self(self, nd.then_expr.get());
+              self(self, nd.else_expr.get());
+            } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
+              self(self, nd.base.get());
+              self(self, nd.lsb_expr.get());
+            } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
+              self(self, nd.operand.get());
+            } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr> ||
+                                 std::is_same_v<T, ir::ReplicateIrExpr>) {
+              for (const auto& p : nd.parts) {
+                self(self, p.get());
+              }
+            } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr> ||
+                                 std::is_same_v<T, ir::FuncCallIrExpr>) {
+              for (const auto& arg : nd.args) {
+                self(self, arg.get());
+              }
+            } else if constexpr (std::is_same_v<T, ir::InsideIrExpr>) {
+              self(self, nd.value.get());
+              for (const auto& rg : nd.ranges) {
+                self(self, rg.low.get());
+                self(self, rg.high.get());
+              }
+            }
+          },
+          e->node);
+    };
+    auto walk_abort_prop_arrs = [&](auto&& self, const ir::SvaPropNode* pn) -> void {
+      if (pn == nullptr) {
+        return;
+      }
+      if (pn->kind == ir::SvaPropNode::Kind::kAcceptOn ||
+          pn->kind == ir::SvaPropNode::Kind::kRejectOn) {
+        walk_abort_expr_arrs(walk_abort_expr_arrs, pn->cond.get());
+      }
+      self(self, pn->lhs.get());
+      self(self, pn->rhs.get());
+    };
+    walk_abort_expr_arrs(walk_abort_expr_arrs, a.disable_iff.get());
+    walk_abort_prop_arrs(walk_abort_prop_arrs, a.root_prop.get());
   }
 
   for (const ir::SimClockingBlock& cb : design.clockings) {
@@ -550,6 +624,7 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
   needs_preponed_signals = scan_ctx.needs_preponed_signals;
   needs_preponed_arrays = scan_ctx.needs_preponed_arrays || scan_ctx.needs_full_history_arrays ||
                           !sva_history_arrays_.empty();
+  needs_preponed_hvl_containers = scan_ctx.needs_preponed_hvl_containers;
 }
 
 }  // namespace svpp::sim

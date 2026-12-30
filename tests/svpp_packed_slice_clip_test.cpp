@@ -356,13 +356,13 @@ endmodule
 
   auto saved = sim::SaveSimDesignCache(*compiled.design, cache_path, "packed_slice_v5_fp");
   ASSERT_TRUE(saved.has_value()) << saved.error().message;
-  EXPECT_EQ(saved->schema_version, 11u);
+  EXPECT_EQ(saved->schema_version, 12u);
 
   sim::IrCacheMetadata loaded_meta;
   auto loaded = sim::LoadSimDesignCache(cache_path, "packed_slice_v5_fp", &loaded_meta);
   std::filesystem::remove(cache_path, ec);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
-  EXPECT_EQ(loaded_meta.schema_version, 11u);
+  EXPECT_EQ(loaded_meta.schema_version, 12u);
 
   sim::Kernel cached_kernel(*loaded);
   auto cached_res = cached_kernel.Run();
@@ -787,6 +787,112 @@ endmodule
   EXPECT_NE(compiled.diagnostics.Diagnostics().front().message.find("resolve_fn"),
             std::string::npos)
       << compiled.diagnostics.Diagnostics().front().message;
+}
+
+TEST(PackedSliceClipTest, TwoStateVectorOobAndUnknownIndexReturnsZeroAcrossTiersAndCache) {
+  constexpr std::string_view kSv = R"(
+module top;
+  bit   [7:0] b_sig = 8'hA5;
+  logic [7:0] l_sig = 8'hA5;
+  logic [3:0] xidx  = 4'b0x00;
+  int         neg   = -2;
+  int         oob   = 10;
+  logic [3:0] w_b_x, w_b_oob, w_b_part, w_l_x;
+  logic       w_b_bit, w_l_bit;
+  assign w_b_x    = b_sig[xidx +: 4];
+  assign w_b_oob  = b_sig[oob  +: 4];
+  assign w_b_part = b_sig[neg  +: 4];
+  assign w_l_x    = l_sig[xidx +: 4];
+  assign w_b_bit  = b_sig[oob];
+  assign w_l_bit  = l_sig[oob];
+  initial begin
+    automatic bit [7:0] b_loc = 8'hA5;
+    #1;
+    $display("SIG bx=%b boob=%b bpart=%b lx=%b bbit=%b lbit=%b LOC bx=%b bpart=%b",
+             w_b_x, w_b_oob, w_b_part, w_l_x, w_b_bit, w_l_bit,
+             b_loc[xidx +: 4], b_loc[neg +: 4]);
+    $finish;
+  end
+endmodule
+)";
+  auto compiled = frontend::CompileStringWithDiagnostics("two_state_oob.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors());
+  ASSERT_TRUE(compiled.design.has_value());
+
+  const std::string expected =
+      "SIG bx=0000 boob=0000 bpart=0100 lx=xxxx bbit=0 lbit=x LOC bx=0000 bpart=0100\n";
+  sim::Kernel k_orig(*compiled.design);
+  auto r_orig = k_orig.Run();
+  ASSERT_TRUE(r_orig.has_value()) << r_orig.error().message;
+  EXPECT_EQ(r_orig->stdout_text, expected);
+
+  const std::filesystem::path cache_path =
+      std::filesystem::temp_directory_path() / "svpp_two_state_slice_v12.svir";
+  std::error_code ec;
+  std::filesystem::remove(cache_path, ec);
+  auto saved = sim::SaveSimDesignCache(*compiled.design, cache_path, "two_state_v12_fp");
+  ASSERT_TRUE(saved.has_value()) << saved.error().message;
+  EXPECT_EQ(saved->schema_version, 12u);
+
+  auto loaded = sim::LoadSimDesignCache(cache_path, "two_state_v12_fp");
+  std::filesystem::remove(cache_path, ec);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+  sim::Kernel k_cached(*loaded);
+  auto r_cached = k_cached.Run();
+  ASSERT_TRUE(r_cached.has_value()) << r_cached.error().message;
+  EXPECT_EQ(r_cached->stdout_text, expected);
+
+  sim::Kernel k_par(*compiled.design,
+                    sim::RunOptions{.backend = sim::BackendKind::kCpuParallel, .threads = 2u});
+  auto r_par = k_par.Run();
+  ASSERT_TRUE(r_par.has_value()) << r_par.error().message;
+  EXPECT_EQ(r_par->stdout_text, expected);
+}
+
+TEST(PackedSliceClipTest, MixedPackedStructTwoStateFieldAndUnpackedStructFieldSlices) {
+  constexpr std::string_view kSv = R"(
+module top;
+  typedef struct packed {
+    logic [7:0] a;
+    bit   [7:0] b;
+  } mix_t;
+  typedef struct packed {
+    bit [7:0] hi;
+    bit [7:0] lo;
+  } p2_t;
+  typedef struct {
+    bit [1:0][7:0] bytes;
+    bit [7:0] arr[2];
+  } ubox_t;
+
+  mix_t m;
+  p2_t p2;
+  ubox_t u;
+  logic [3:0] xidx = 4'b0x00;
+  int oob = 9;
+  int neg = -2;
+  initial begin
+    m = 16'hxxxx;
+    p2 = 16'h5AA5;
+    u.bytes = 16'h5AA5;
+    u.arr[0] = 8'hA5;
+    u.arr[1] = 8'h5A;
+    #1;
+    $display("MIX_B=%b P2_X=%b P2_PART=%b BYTES_OOB=%b ARR_OOB=%b ARR_X=%b",
+             m.b, p2.lo[xidx +: 4], p2.lo[neg +: 4], u.bytes[oob], u.arr[0][oob], u.arr[0][xidx]);
+    $finish;
+  end
+endmodule
+)";
+  auto compiled = frontend::CompileStringWithDiagnostics("mixed_struct_2s.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors());
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel k(*compiled.design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text,
+            "MIX_B=xxxxxxxx P2_X=0000 P2_PART=0100 BYTES_OOB=00000000 ARR_OOB=0 ARR_X=0\n");
 }
 
 }  // namespace

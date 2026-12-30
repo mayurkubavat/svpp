@@ -89,6 +89,7 @@ struct OuterPackedDim {
   int32_t dim_lsb = 0;         ///< Declared right bound (`lsb`) of the outermost packed dimension.
   bool dim_descending = true;  ///< True when `left >= right` for the outermost packed dimension.
   bool elem_signed = false;    ///< True when indexing this outer dim yields a signed element.
+  bool four_state = true;      ///< True when the packed base is 4-state (false for 2-state).
 };
 
 /// Sentinel negative bit LSB guaranteed out-of-bounds for any packed vector.
@@ -513,6 +514,17 @@ class Lowerer {
       std::vector<std::pair<std::string, ir::IrExprPtr>>& captures);
   const ir::SimClassDef* InferClassDefOfExpr(const lang::Expr& e, std::optional<size_t> sidx,
                                              const LocalFrameBuilder* fb) const;
+  bool IsScalarClassMemberExpr(const lang::Expr& mem_expr, std::optional<size_t> sidx,
+                               const LocalFrameBuilder* fb) const;
+  std::optional<struct OuterArrayCapture> DetectOuterConstraintArray(
+      const lang::Expr& orig_e, const ir::SimClassDef* target_cls, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb) const;
+  std::optional<Result<ir::ConstraintExprPtr>> TryLowerOuterConstraintArrayIndex(
+      const lang::IndexExpr& ix, const ir::SimClassDef* target_cls,
+      const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
+      std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx,
+      const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
+      std::vector<std::pair<std::string, ir::IrExprPtr>>& captures, SourceLoc loc);
   std::optional<lang::ResolvedType> ResolveCrvBasePackedType(const lang::Expr& base_ast,
                                                              const ir::SimClassDef* target_cls,
                                                              std::optional<size_t> sidx,
@@ -1021,6 +1033,29 @@ class Lowerer {
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                          SourceLoc loc);
   [[nodiscard]] bool IsRealOperand(const ir::IrExpr& expr, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] bool IsLoweredExprFourState(const ir::IrExpr& e,
+                                            const LocalFrameBuilder* fb) const noexcept {
+    if (const auto* sr = std::get_if<ir::SignalReadExpr>(&e.node); sr != nullptr) {
+      return !sr->signal.IsValid() || sr->signal.Index() >= design_.signals.size() ||
+             design_.signals[sr->signal.Index()].four_state;
+    }
+    if (const auto* lr = std::get_if<ir::LocalReadExpr>(&e.node); lr != nullptr) {
+      return (fb != nullptr && fb->slots != nullptr && lr->slot < fb->slots->size())
+                 ? (*fb->slots)[lr->slot].four_state
+                 : lr->four_state;
+    }
+    if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&e.node); ar != nullptr) {
+      return !ar->array.IsValid() || ar->array.Index() >= design_.arrays.size() ||
+             design_.arrays[ar->array.Index()].elem_four_state;
+    }
+    if (const auto* sl = std::get_if<ir::SliceIrExpr>(&e.node); sl != nullptr) {
+      return sl->four_state;
+    }
+    if (const auto* ce = std::get_if<ir::CastIrExpr>(&e.node); ce != nullptr) {
+      return !ce->to_two_state;
+    }
+    return true;
+  }
   [[nodiscard]] OuterPackedDim ResolveOuterPackedDim(const lang::Expr& base,
                                                      std::optional<size_t> sidx,
                                                      const LocalFrameBuilder* fb,

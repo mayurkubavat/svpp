@@ -65,6 +65,9 @@ struct ClockingRuntimeState {
   std::vector<std::vector<uint32_t>> clockings_by_signal;
   std::vector<std::unordered_map<std::string, Logic4>> clocking_sampled_values;
   std::vector<bool> clocking_has_sampled;
+  std::vector<std::unordered_map<std::string, Logic4>> preponed_clocking_sampled_values;
+  std::vector<bool> preponed_clocking_has_sampled;
+  bool clocking_sampled_dirty = false;
   std::vector<uint64_t> clocking_last_event_time;
   std::vector<uint32_t> pending_clocking_zero_samples;
   std::vector<PendingClockingWake> pending_clocking_event_waiters;

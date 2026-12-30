@@ -72,21 +72,6 @@ void CollectSvaPropLocalsForGc(const SvaPropRuntimeState* prop,
 
 }  // namespace detail
 
-namespace {
-
-bool IsPropNodeStrongUnresolved(const ir::SvaPropNode* n) noexcept {
-  if (n == nullptr) {
-    return false;
-  }
-  return n->kind == ir::SvaPropNode::Kind::kSEventually ||
-         n->kind == ir::SvaPropNode::Kind::kSUntil ||
-         n->kind == ir::SvaPropNode::Kind::kSUntilWith ||
-         (n->kind == ir::SvaPropNode::Kind::kAlways && n->is_strong) ||
-         (n->kind == ir::SvaPropNode::Kind::kSequence && n->is_strong);
-}
-
-}  // namespace
-
 SvaPropRuntimePtr Kernel::Impl::MakeSvaPropState(const ir::SvaPropNode* node,
                                                  std::vector<Logic4> locals) {
   auto p = std::make_unique<SvaPropRuntimeState>();
@@ -340,10 +325,9 @@ SvaPropEvalStatus Kernel::Impl::StepSvaProp(const ir::SimDesign& design, const S
       const bool is_async = (n->kind == ir::SvaPropNode::Kind::kAcceptOn ||
                              n->kind == ir::SvaPropNode::Kind::kRejectOn);
       if (n->cond != nullptr) {
-        const bool trig_pre = EvalExpr(design, st, *n->cond, p.locals, now, 0).logic.IsTrue();
-        const bool trig_live =
-            is_async && EvalExpr(design, live_st, *n->cond, p.locals, now, 0).logic.IsTrue();
-        if (trig_pre || trig_live) {
+        const bool trig =
+            EvalExpr(design, is_async ? live_st : st, *n->cond, p.locals, now, 0).logic.IsTrue();
+        if (trig) {
           return is_accept ? SvaPropEvalStatus::kPass : SvaPropEvalStatus::kFail;
         }
       }
