@@ -24,7 +24,7 @@ function(svpp_apply_strict_cxx target_name)
       /wd4577
       /wd4702
     )
-    if(NOT SVPP_BUILD_TESTS)
+    if(NOT SVPP_BUILD_TESTS AND NOT SVPP_HAS_CRAVE AND NOT SVPP_HAS_FC4SC)
       target_compile_definitions(${target_name} PRIVATE _HAS_EXCEPTIONS=0)
     endif()
     if(SVPP_ENABLE_WARNINGS_AS_ERRORS)
@@ -123,12 +123,14 @@ function(svpp_apply_adapter_cxx target_name)
     target_compile_options(${target_name} PRIVATE
       /EHsc
       /GR
+      /bigobj
       /fp:precise
       /W4
       /permissive-
       /Zc:__cplusplus
       /utf-8
       /wd4324
+      /wd4702
     )
     if(SVPP_ENABLE_WARNINGS_AS_ERRORS)
       target_compile_options(${target_name} PRIVATE /WX)

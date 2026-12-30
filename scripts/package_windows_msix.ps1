@@ -11,7 +11,7 @@
 #>
 [CmdletBinding()]
 param(
-  [string]$Version = "1.14.0",
+  [string]$Version = "1.15.0",
   [ValidateSet("x64", "arm64")]
   [string]$Arch = "x64",
   [string]$BuildDir = "out/build/windows-release",
@@ -94,6 +94,11 @@ New-Item -ItemType Directory -Force -Path (Join-Path $StageDir "share/uvm") | Ou
 
 Copy-Item -Force $StudioExe (Join-Path $StageDir "svpp-studio.exe")
 Copy-Item -Force $CliExe (Join-Path $StageDir "svpp.exe")
+foreach ($dllDir in @((Split-Path -Parent $CliExe), (Split-Path -Parent $StudioExe))) {
+  Get-ChildItem -Path $dllDir -Filter "*.dll" -ErrorAction SilentlyContinue | ForEach-Object {
+    Copy-Item -Force $_.FullName (Join-Path $StageDir $_.Name)
+  }
+}
 Copy-Item -Recurse -Force (Join-Path $DistRoot "*") (Join-Path $StageDir "dist")
 Copy-Item -Recurse -Force (Join-Path $UvmDir "*") (Join-Path $StageDir "share/uvm")
 foreach ($extraShare in @("uvm2020", "uvm-ms", "vams")) {

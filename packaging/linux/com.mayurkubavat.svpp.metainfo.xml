@@ -57,6 +57,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.15.0" date="2026-12-30">
+      <description>
+        <p>Full IEEE 1800-2023 Constrained-Random Verification (CRAVE with Z3 SMT solver) and Functional Coverage (FC4SC) enabled by default across Linux Snap, Windows MSIX, and macOS builds for both sv++ CLI and SV++ Studio, plus complete P0–P2 IEEE 1800-2023 conformance hardening (scoped disable fork, clocking-block scheduling regions and struct drives, subprogram ref/const-ref/output/named/default args, net initialization and guarded port collapsing, VPI bit-slice/array forces, OOP polymorphism and aggregate/associative-array methods, concurrent SVA $sampled/disable-iff, and inline randomize-with scoping).</p>
+      </description>
+    </release>
     <release version="1.14.0" date="2026-12-29">
       <description>
         <p>Major simulation throughput, large-SoC scalability, IEEE 1800-2023 conformance, and Silicon Slate Studio workbench release: multi-top elaboration, 2-step/3-step build stages, binary .ircache v7 snapshots, and DPI auto-build; 4-state narrow fast path, word-wise slices, batched pure-flop wakeup, direct CRV sampler with warm Z3 reuse, edge-split fanout, lazy force/array planes, IR boxing, and guarded port collapsing; 3-layer diagnostic waivers and default W3023 bind diagnostics; IEEE 1800-2023 Clause 35 DPI-C canonical svDpiVersion ("1800-2005"), 2-state DPI X-loss warnings, and standard C extern export stubs; case-inside per-item signedness/ranges, gen-bind localparams, and struct-array patterns; streaming runtime logs; and the Silicon Slate SV++ Studio UI update with Focus Modes and Debug Story Strip.</p>

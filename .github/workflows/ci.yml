@@ -18,7 +18,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config \
-            libfmt-dev zlib1g-dev tcl8.6-dev clang-format python3
+            libfmt-dev zlib1g-dev tcl8.6-dev libboost-dev \
+            libboost-filesystem-dev libz3-dev clang-format python3
 
       - name: Build & Install svlang/sdk Spine (`find_package(svlang 0.6 CONFIG)`)
         run: |
@@ -35,16 +36,44 @@ jobs:
           ctest --test-dir /tmp/svlang-build --output-on-failure
           cmake --install /tmp/svlang-build --prefix /tmp/svlang-prefix
 
+      - name: Build & Install CRAVE (Z3-only static)
+        run: |
+          git clone https://github.com/mayurkubavat/crave.git /tmp/crave
+          git -C /tmp/crave checkout 75657b898b5d875c8fa1fbcd78febc6f7fd7e8b5
+          cmake -S /tmp/crave/crave -B /tmp/crave-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/tmp/crave-prefix \
+            -DWITH_SYSTEMC=OFF \
+            -DCRAVE_BUILD_SHARED=OFF \
+            -DCRAVE_ENABLE_TESTS=OFF \
+            -DCRAVE_BUILD_EXAMPLES=OFF \
+            -DmetaSMT_ENABLE_TESTS=OFF \
+            -DmetaSMT_USE_Z3=ON \
+            -DmetaSMT_USE_SYSTEM_Z3=ON \
+            -DmetaSMT_USE_Boolector=OFF \
+            -DmetaSMT_USE_CUDD=OFF \
+            -DmetaSMT_USE_STP=OFF \
+            -DmetaSMT_USE_CVC4=OFF \
+            -DmetaSMT_USE_YICES2=OFF \
+            -DmetaSMT_USE_SWORD=OFF \
+            -DmetaSMT_USE_AIGER=OFF \
+            -DmetaSMT_USE_MiniSAT=OFF \
+            -DmetaSMT_USE_PicoSAT=OFF \
+            -DmetaSMT_USE_Lingeling=OFF \
+            -DmetaSMT_USE_CVC4_old=OFF
+          cmake --build /tmp/crave-build -j "$(nproc)"
+          cmake --install /tmp/crave-build
+
       - name: Configure & Build Release
         run: |
           cmake -S . -B out/build/release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_PREFIX_PATH=/tmp/svlang-prefix \
+            -DCMAKE_PREFIX_PATH="/tmp/svlang-prefix;/tmp/crave-prefix" \
             -DSVPP_REQUIRE_INSTALLED_SVLANG=ON \
             -DSVPP_BUILD_TESTS=ON \
             -DSVPP_ENABLE_WARNINGS_AS_ERRORS=ON \
-            -DSVPP_ENABLE_CRAVE=OFF \
-            -DSVPP_ENABLE_FC4SC=OFF \
+            -DSVPP_ENABLE_CRAVE=ON \
+            -DSVPP_ENABLE_FC4SC=ON \
             -DSVPP_ENABLE_LP=OFF
           cmake --build out/build/release -j "$(nproc)"
 
@@ -64,15 +93,39 @@ jobs:
       - name: Run v1 API Freeze Verification Gate
         run: python3 scripts/verify_api_freeze.py --bin out/build/release/apps/svpp/svpp
 
-      - name: Run Golden Examples Gate (Sim-Only DPI-C / Diff / CRV Guard)
+      - name: Run Golden Examples Gate (CRV + FC4SC + Sim-Only Guard + DPI-C + Diff)
         run: |
-          # Sim-Only builds (SVPP_ENABLE_CRAVE=OFF) must cleanly reject CRV/UVM rand constructs with exit 4.
+          # Runtime --sim-only mode must cleanly reject CRV/UVM rand constructs with exit 4.
           set +e
-          ./out/build/release/apps/svpp/svpp check -I share/uvm --diag-format=json share/uvm/uvm_pkg.sv > /tmp/uvm_check.json
+          ./out/build/release/apps/svpp/svpp check --sim-only -I share/uvm --diag-format=json share/uvm/uvm_pkg.sv > /tmp/uvm_check.json
           RC=$?
           set -e
           test "$RC" -eq 4
           grep -q '"code":"E2004"' /tmp/uvm_check.json
+
+          # Default full mode must run CRAVE/Z3 CRV and FC4SC covergroups out of the box.
+          cat > /tmp/crv_fc4sc_golden.sv <<'SV'
+          class pkt;
+            rand bit [7:0] addr;
+            constraint c_addr { addr inside {[16:31]}; }
+          endclass
+          module top;
+            bit [7:0] sampled_addr;
+            covergroup cg;
+              cp: coverpoint sampled_addr { bins hit = {[16:31]}; }
+            endgroup
+            initial begin
+              pkt p = new();
+              cg c = new();
+              if (!p.randomize()) $fatal(1, "randomize failed");
+              sampled_addr = p.addr;
+              c.sample();
+              $display("CRV_FC4SC_OK addr=%0d cov=%0.0f", sampled_addr, c.get_coverage());
+              $finish;
+            end
+          endmodule
+          SV
+          ./out/build/release/apps/svpp/svpp /tmp/crv_fc4sc_golden.sv | grep -Eq "CRV_FC4SC_OK addr=(1[6-9]|2[0-9]|3[01]) cov=100"
 
           # IEEE 1800 DPI-C shared library import/export CRC-32 golden example (1ns/1ps -> 5000ns = 5000000 ticks).
           cc -shared -fPIC -I libs/svpp_dpi/include examples/dpi_vpi_cosim/crc32_ref.c -o /tmp/libcrc32_ref.so

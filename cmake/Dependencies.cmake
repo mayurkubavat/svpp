@@ -228,7 +228,10 @@ if(NOT _svpp_crave_mode MATCHES "^(OFF|0|FALSE|NO)$")
     endif()
     cmake_push_check_state(RESET)
     set(CMAKE_REQUIRED_LIBRARIES crave::crave)
-    if(NOT MSVC)
+    if(MSVC)
+      set(CMAKE_REQUIRED_DEFINITIONS -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS)
+      set(CMAKE_REQUIRED_FLAGS "/std:c++20 /EHsc /Zc:__cplusplus /bigobj")
+    else()
       set(CMAKE_REQUIRED_FLAGS "-std=c++23")
     endif()
     check_cxx_source_compiles("
@@ -287,7 +290,7 @@ else()
   message(STATUS "svpp: Accellera CRAVE explicitly disabled (SVPP_ENABLE_CRAVE=OFF)")
 endif()
 
-# 6. Optional Accellera FC4SC (header-only IEEE 1800 §19 functional coverage) — leaf adapter svpp_fc4sc only.
+# 6. Accellera FC4SC (header-only IEEE 1800 §19 functional coverage) — leaf adapter svpp_fc4sc only.
 set(SVPP_HAS_FC4SC FALSE)
 string(TOUPPER "${SVPP_ENABLE_FC4SC}" _svpp_fc4sc_mode)
 if(NOT _svpp_fc4sc_mode MATCHES "^(OFF|0|FALSE|NO)$")
@@ -301,9 +304,27 @@ if(NOT _svpp_fc4sc_mode MATCHES "^(OFF|0|FALSE|NO)$")
   list(PREPEND CMAKE_PREFIX_PATH ${_fc4sc_prefixes})
   find_package(FC4SC CONFIG QUIET)
   set(CMAKE_PREFIX_PATH "${_saved_prefix_path}")
+  set(_svpp_fc4sc_origin "")
+  if(FC4SC_FOUND AND TARGET FC4SC::fc4sc)
+    set(_svpp_fc4sc_origin "${FC4SC_DIR}")
+  else()
+    set(FC4SC_INSTALL OFF CACHE BOOL "" FORCE)
+    set(FC4SC_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(FC4SC_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+      fc4sc
+      GIT_REPOSITORY https://github.com/mayurkubavat/fc4sc.git
+      GIT_TAG 0af871e4027196522e723da43608719cbce31293
+      GIT_SHALLOW FALSE)
+    FetchContent_MakeAvailable(fc4sc)
+    if(TARGET FC4SC::fc4sc)
+      set(FC4SC_FOUND TRUE)
+      set(_svpp_fc4sc_origin "${fc4sc_SOURCE_DIR}")
+    endif()
+  endif()
   if(FC4SC_FOUND AND TARGET FC4SC::fc4sc)
     _svpp_mark_target_system(FC4SC::fc4sc)
-    file(REAL_PATH "${FC4SC_DIR}" _svpp_fc4sc_real_dir)
+    file(REAL_PATH "${_svpp_fc4sc_origin}" _svpp_fc4sc_real_dir)
     if(NOT DEFINED _SVPP_FC4SC_PROBED_DIR OR NOT "${_SVPP_FC4SC_PROBED_DIR}" STREQUAL "${_svpp_fc4sc_real_dir}")
       unset(SVPP_FC4SC_HAS_REQUIRED_APIS CACHE)
       set(_SVPP_FC4SC_PROBED_DIR "${_svpp_fc4sc_real_dir}" CACHE INTERNAL "Last probed FC4SC directory")
@@ -311,7 +332,9 @@ if(NOT _svpp_fc4sc_mode MATCHES "^(OFF|0|FALSE|NO)$")
     cmake_push_check_state(RESET)
     set(CMAKE_REQUIRED_LIBRARIES FC4SC::fc4sc)
     set(CMAKE_REQUIRED_DEFINITIONS -DFC4SC_NO_GLOBAL_USING)
-    if(NOT MSVC)
+    if(MSVC)
+      set(CMAKE_REQUIRED_FLAGS "/std:c++20 /EHsc /Zc:__cplusplus")
+    else()
       set(CMAKE_REQUIRED_FLAGS "-std=c++23")
     endif()
     check_cxx_source_compiles("
@@ -344,16 +367,16 @@ if(NOT _svpp_fc4sc_mode MATCHES "^(OFF|0|FALSE|NO)$")
     cmake_pop_check_state()
     if(SVPP_FC4SC_HAS_REQUIRED_APIS)
       set(SVPP_HAS_FC4SC TRUE)
-      message(STATUS "svpp: Found Accellera FC4SC at ${FC4SC_DIR} (SVPP_HAS_FC4SC=ON)")
+      message(STATUS "svpp: Found Accellera FC4SC at ${_svpp_fc4sc_origin} (SVPP_HAS_FC4SC=ON)")
     elseif(_svpp_fc4sc_mode MATCHES "^(ON|1|TRUE|YES)$")
       message(FATAL_ERROR
-        "SVPP_ENABLE_FC4SC=ON requested, but Accellera FC4SC at ${FC4SC_DIR} is missing required "
+        "SVPP_ENABLE_FC4SC=ON requested, but Accellera FC4SC at ${_svpp_fc4sc_origin} is missing required "
         "extensions (coverpoint::trans_state_snapshot/snapshot_trans_state/restore_trans_state, "
         "illegal_bin_sample_exception::get_cvp_name, covergroup::sample_collect_illegal, vector "
         "transition_bin). Update your FC4SC installation or configure with -DSVPP_ENABLE_FC4SC=OFF.")
     else()
       message(WARNING
-        "svpp: Accellera FC4SC at ${FC4SC_DIR} is missing required extensions "
+        "svpp: Accellera FC4SC at ${_svpp_fc4sc_origin} is missing required extensions "
         "(coverpoint::trans_state_snapshot/snapshot_trans_state/restore_trans_state, "
         "illegal_bin_sample_exception::get_cvp_name, covergroup::sample_collect_illegal, vector "
         "transition_bin); disabling FC4SC (SVPP_HAS_FC4SC=OFF). Update FC4SC or pass "

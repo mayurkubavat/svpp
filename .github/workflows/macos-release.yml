@@ -16,7 +16,7 @@ on:
         description: "Marketing version (CFBundleShortVersionString)"
         type: string
         required: true
-        default: "1.14.0"
+        default: "1.15.0"
       notarize:
         description: "Notarize & staple Direct DMG via Apple notarytool"
         type: boolean
@@ -57,7 +57,36 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          brew install cmake ninja fmt nlohmann-json librsvg
+          brew install cmake ninja fmt nlohmann-json librsvg z3 boost
+
+      - name: Build & Install CRAVE (Z3-only static)
+        run: |
+          git clone https://github.com/mayurkubavat/crave.git /tmp/crave
+          git -C /tmp/crave checkout 75657b898b5d875c8fa1fbcd78febc6f7fd7e8b5
+          cmake -S /tmp/crave/crave -B /tmp/crave-build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
+            -DCMAKE_INSTALL_PREFIX=/tmp/crave-prefix \
+            -DWITH_SYSTEMC=OFF \
+            -DCRAVE_BUILD_SHARED=OFF \
+            -DCRAVE_ENABLE_TESTS=OFF \
+            -DCRAVE_BUILD_EXAMPLES=OFF \
+            -DmetaSMT_ENABLE_TESTS=OFF \
+            -DmetaSMT_USE_Z3=ON \
+            -DmetaSMT_USE_SYSTEM_Z3=ON \
+            -DmetaSMT_USE_Boolector=OFF \
+            -DmetaSMT_USE_CUDD=OFF \
+            -DmetaSMT_USE_STP=OFF \
+            -DmetaSMT_USE_CVC4=OFF \
+            -DmetaSMT_USE_YICES2=OFF \
+            -DmetaSMT_USE_SWORD=OFF \
+            -DmetaSMT_USE_AIGER=OFF \
+            -DmetaSMT_USE_MiniSAT=OFF \
+            -DmetaSMT_USE_PicoSAT=OFF \
+            -DmetaSMT_USE_Lingeling=OFF \
+            -DmetaSMT_USE_CVC4_old=OFF
+          cmake --build /tmp/crave-build -j 4
+          cmake --install /tmp/crave-build
 
       - name: Setup Node.js for SV++ Studio UI
         uses: actions/setup-node@v4
@@ -75,32 +104,34 @@ jobs:
         run: |
           cmake -B out/build/release-mas -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/tmp/crave-prefix \
             -DCMAKE_CXX_STANDARD=23 \
             -DCMAKE_CXX_EXTENSIONS=OFF \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
             -DSVPP_USE_STATIC_FMT=ON \
             -DSVPP_BUILD_TESTS=OFF \
             -DSVPP_ENABLE_WARNINGS_AS_ERRORS=ON \
-            -DSVPP_ENABLE_CRAVE=OFF \
-            -DSVPP_ENABLE_FC4SC=OFF \
+            -DSVPP_ENABLE_CRAVE=ON \
+            -DSVPP_ENABLE_FC4SC=ON \
             -DSVPP_ENABLE_LP=OFF \
             -DSVPP_ENABLE_AMS=OFF \
             -DSVPP_MAS_SANDBOX=ON
           cmake --build out/build/release-mas --target svpp-studio -j 4
 
-      - name: Build C++23 Direct release binaries (Sim-Only portable)
+      - name: Build C++23 Direct release binaries (CRAVE + FC4SC)
         if: steps.meta.outputs.mode == 'direct' || steps.meta.outputs.mode == 'both'
         run: |
           cmake -B out/build/release -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/tmp/crave-prefix \
             -DCMAKE_CXX_STANDARD=23 \
             -DCMAKE_CXX_EXTENSIONS=OFF \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=14.0 \
             -DSVPP_USE_STATIC_FMT=ON \
             -DSVPP_BUILD_TESTS=OFF \
             -DSVPP_ENABLE_WARNINGS_AS_ERRORS=ON \
-            -DSVPP_ENABLE_CRAVE=OFF \
-            -DSVPP_ENABLE_FC4SC=OFF \
+            -DSVPP_ENABLE_CRAVE=ON \
+            -DSVPP_ENABLE_FC4SC=ON \
             -DSVPP_ENABLE_LP=OFF \
             -DSVPP_ENABLE_AMS=OFF \
             -DSVPP_ENABLE_TCL=OFF \

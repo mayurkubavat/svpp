@@ -1,5 +1,12 @@
 #include "studio_controller.hpp"
 
+#ifdef SVPP_HAS_CRAVE
+#include "svpp/crave/crave_solver.hpp"
+#endif
+#ifdef SVPP_HAS_FC4SC
+#include "svpp/fc4sc/fc4sc_collector.hpp"
+#endif
+
 #include <fmt/format.h>
 #include <yyjson.h>
 
@@ -747,6 +754,8 @@ void StudioController::SetInitialViewUnlocked() {
 void StudioController::ClearRunUnlocked() {
   kernel_.reset();
   recorder_.reset();
+  func_cov_.reset();
+  crv_solver_.reset();
   code_cov_.reset();
   active_forces_.clear();
   rewind_checkpoints_.clear();
@@ -781,6 +790,18 @@ Status StudioController::StartKernelUnlocked(bool run_initial) {
   recorder_ = std::make_unique<wavedb::WaveDbRecorder>(wavedb_, design_);
   kernel_ = std::make_unique<sim::Kernel>(design_, ropts);
   kernel_->SetCodeCoverageCollector(code_cov_.get());
+#ifdef SVPP_HAS_CRAVE
+  crv_solver_ = crave_adapter::CreateCraveSolver();
+  if (crv_solver_ != nullptr) {
+    kernel_->SetConstraintSolver(crv_solver_.get());
+  }
+#endif
+#ifdef SVPP_HAS_FC4SC
+  func_cov_ = fc4sc_adapter::CreateFc4scCollector();
+  if (func_cov_ != nullptr) {
+    kernel_->SetCoverageCollector(func_cov_.get());
+  }
+#endif
   recorder_->CaptureInitial(kernel_->State());
   kernel_->SetPhaseHook(recorder_.get());
 
@@ -806,6 +827,12 @@ Status StudioController::LoadFromFilesUnlocked(
   if (uses_uvm_pkg) {
     copts.features.enable_crv = true;
   }
+#ifdef SVPP_HAS_CRAVE
+  copts.features.enable_crv = true;
+#endif
+#ifdef SVPP_HAS_FC4SC
+  copts.features.enable_coverage = true;
+#endif
   return InstallDesignUnlocked(frontend::CompileFilesWithDiagnostics(files, copts),
                                std::move(title), std::nullopt, files.back().string(),
                                std::move(source_texts), max_time, std::move(folder));
@@ -815,7 +842,14 @@ Status StudioController::LoadFromSourceUnlocked(std::string title,
                                                 std::optional<std::string> demo_key,
                                                 std::string virtual_path, std::string source_text,
                                                 std::optional<uint64_t> max_time) {
-  auto comp = frontend::CompileStringWithDiagnostics(virtual_path, source_text);
+  frontend::CompileOptions copts;
+#ifdef SVPP_HAS_CRAVE
+  copts.features.enable_crv = true;
+#endif
+#ifdef SVPP_HAS_FC4SC
+  copts.features.enable_coverage = true;
+#endif
+  auto comp = frontend::CompileStringWithDiagnostics(virtual_path, source_text, copts);
   std::unordered_map<std::string, std::string> texts;
   texts.emplace(virtual_path, std::move(source_text));
   return InstallDesignUnlocked(std::move(comp), std::move(title), std::move(demo_key),
@@ -835,6 +869,8 @@ Status StudioController::InstallDesignUnlocked(
   // deciding which set of owners to discard. Only a successful preview replaces the UI.
   wavedb::WaveDb waves;
   std::unique_ptr<sim::CodeCoverageCollector> coverage;
+  std::unique_ptr<sim::ConstraintSolver> crv_solver;
+  std::unique_ptr<sim::CoverageCollector> func_cov;
   std::unique_ptr<wavedb::WaveDbRecorder> recorder;
   std::unique_ptr<sim::Kernel> kernel;
   sim::RunResult run;
@@ -844,6 +880,8 @@ Status StudioController::InstallDesignUnlocked(
     std::swap(design_, *comp.design);
     std::swap(wavedb_, waves);
     std::swap(code_cov_, coverage);
+    std::swap(crv_solver_, crv_solver);
+    std::swap(func_cov_, func_cov);
     std::swap(recorder_, recorder);
     std::swap(kernel_, kernel);
     std::swap(last_run_, run);

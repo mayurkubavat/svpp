@@ -24,6 +24,7 @@
 #include <crave/ir/Node.hpp>
 #include <crave/ir/VariableContainer.hpp>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <random>
@@ -33,14 +34,23 @@
 #include <utility>
 #include <vector>
 
+#if !defined(__SIZEOF_INT128__) || defined(SVPP_FORCE_BOOST_INT128)
+#include <boost/multiprecision/cpp_int.hpp>
+#endif
+
 #include "crave_internal.hpp"
 
 namespace svpp::crave_adapter::detail {
 
 namespace {
 
+#if defined(__SIZEOF_INT128__) && !defined(SVPP_FORCE_BOOST_INT128)
 __extension__ using Int128 = __int128;
 __extension__ using Uint128 = unsigned __int128;
+#else
+using Int128 = boost::multiprecision::int128_t;
+using Uint128 = boost::multiprecision::uint128_t;
+#endif
 
 // Sorted, disjoint, non-adjacent closed intervals `[lo, hi]` with `lo <= hi`.
 using DomainSet = std::vector<std::pair<Int128, Int128>>;
@@ -48,16 +58,16 @@ using ReadRefMap = std::unordered_map<int, std::shared_ptr<crave::ReferenceExpre
 
 constexpr uint32_t kMaxDirectCmpWidth = 126u;
 
-[[nodiscard]] Uint128 MaskU128(uint32_t w) noexcept {
+[[nodiscard]] Uint128 MaskU128(uint32_t w) {
   if (w == 0u) {
-    return 0;
+    return Uint128{0};
   }
-  return (w >= 128u) ? ~Uint128{0} : ((Uint128{1} << w) - Uint128{1});
+  return (w >= 128u) ? std::numeric_limits<Uint128>::max() : ((Uint128{1} << w) - Uint128{1});
 }
 
-[[nodiscard]] Int128 SignedValueFromBits(uint64_t raw, uint32_t w) noexcept {
+[[nodiscard]] Int128 SignedValueFromBits(uint64_t raw, uint32_t w) {
   if (w == 0u) {
-    return 0;
+    return Int128{0};
   }
   const uint64_t m = MaskForWidth(w);
   const uint64_t bits = raw & m;
@@ -68,7 +78,7 @@ constexpr uint32_t kMaxDirectCmpWidth = 126u;
 }
 
 [[nodiscard]] Uint128 ExtendPatternU128(uint64_t raw, uint32_t base_w, bool is_signed,
-                                        uint32_t target_w) noexcept {
+                                        uint32_t target_w) {
   const uint64_t masked = raw & MaskForWidth(base_w);
   Uint128 pat = static_cast<Uint128>(masked);
   if (is_signed && base_w > 0u && target_w > base_w &&
@@ -78,7 +88,7 @@ constexpr uint32_t kMaxDirectCmpWidth = 126u;
   return pat & MaskU128(target_w);
 }
 
-[[nodiscard]] std::pair<Int128, Int128> FullBounds(uint32_t width, bool is_signed) noexcept {
+[[nodiscard]] std::pair<Int128, Int128> FullBounds(uint32_t width, bool is_signed) {
   if (!is_signed) {
     return {Int128{0}, (Int128{1} << width) - Int128{1}};
   }
@@ -393,9 +403,9 @@ enum class RelOp : uint8_t { kEq, kNeq, kLt, kLe, kGt, kGe };
                                             : std::nullopt;
 }
 
-[[nodiscard]] Uint128 DrawUniformIndex(Uint128 total, std::mt19937& rng) noexcept {
+[[nodiscard]] Uint128 DrawUniformIndex(Uint128 total, std::mt19937& rng) {
   if (total <= Uint128{1}) {
-    return 0;
+    return Uint128{0};
   }
   auto draw64 = [&]() noexcept {
     return static_cast<uint64_t>(rng()) | (static_cast<uint64_t>(rng()) << 32u);

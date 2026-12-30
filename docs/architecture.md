@@ -1,4 +1,4 @@
-# `sv++` C++23 System Architecture (`v1.14.0`)
+# `sv++` C++23 System Architecture (`v1.15.0`)
 
 ## 1. Mission & Standards Scope
 

@@ -7,7 +7,7 @@ on:
         description: "Marketing version (major.minor.patch; MSIX appends .0)"
         type: string
         required: true
-        default: "1.14.0"
+        default: "1.15.0"
       run_tests:
         description: "Run Windows CTest suite before packing MSIX"
         type: boolean
@@ -98,28 +98,103 @@ jobs:
           }
           "SVPP_WEBVIEW2_DIR=$wv2Root" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Download prebuilt Z3 x64 SDK (MIT)
+        shell: pwsh
+        run: |
+          $z3Base = Join-Path $PWD "out/deps/z3"
+          New-Item -ItemType Directory -Force -Path $z3Base | Out-Null
+          $z3Zip = Join-Path $env:RUNNER_TEMP "z3-win.zip"
+          Invoke-WebRequest -Uri "https://github.com/Z3Prover/z3/releases/download/z3-5.5.0/z3-5.5.0-x64-win.zip" -OutFile $z3Zip
+          Expand-Archive -Path $z3Zip -DestinationPath $z3Base -Force
+          $z3Root = (Get-ChildItem -Path $z3Base -Directory | Select-Object -First 1).FullName
+          if (-not (Test-Path (Join-Path $z3Root "include/z3++.h")) -or
+              -not (Test-Path (Join-Path $z3Root "bin/libz3.lib")) -or
+              -not (Test-Path (Join-Path $z3Root "bin/libz3.dll"))) {
+            throw "Z3 headers/lib/dll missing under $z3Root"
+          }
+          "SVPP_Z3_DIR=$($z3Root -replace '\\', '/')" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          (Join-Path $z3Root "bin") | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install static Boost modules via vcpkg (x64-windows-static-md)
+        shell: pwsh
+        run: |
+          & "$env:VCPKG_INSTALLATION_ROOT\vcpkg.exe" install --triplet=x64-windows-static-md `
+            boost-filesystem boost-algorithm boost-any boost-dynamic-bitset boost-exception `
+            boost-foreach boost-format boost-function boost-functional boost-fusion boost-logic `
+            boost-mpl boost-multiprecision boost-optional boost-preprocessor boost-property-tree `
+            boost-proto boost-random boost-range boost-tuple boost-unordered boost-variant
+          if ($LASTEXITCODE -ne 0) { throw "vcpkg boost install failed" }
+          $vcpkgPrefix = (Join-Path $env:VCPKG_INSTALLATION_ROOT "installed/x64-windows-static-md") -replace '\\', '/'
+          "SVPP_VCPKG_PREFIX=$vcpkgPrefix" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Build & install CRAVE (Z3-only static, MSVC x64)
+        shell: pwsh
+        run: |
+          $craveSrc = (Join-Path $PWD "out/deps/crave-src") -replace '\\', '/'
+          $craveBld = (Join-Path $PWD "out/deps/crave-build") -replace '\\', '/'
+          $cravePfx = (Join-Path $PWD "out/deps/crave-prefix") -replace '\\', '/'
+          git clone https://github.com/mayurkubavat/crave.git $craveSrc
+          if ($LASTEXITCODE -ne 0) { throw "git clone crave failed" }
+          git -C $craveSrc checkout 75657b898b5d875c8fa1fbcd78febc6f7fd7e8b5
+          if ($LASTEXITCODE -ne 0) { throw "git checkout crave failed" }
+          cmake -S "$craveSrc/crave" -B $craveBld -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_INSTALL_PREFIX="$cravePfx" `
+            -DCMAKE_PREFIX_PATH="$env:SVPP_VCPKG_PREFIX" `
+            -DZ3_INCLUDE_DIR="$env:SVPP_Z3_DIR/include" `
+            -DZ3_LIBRARY="$env:SVPP_Z3_DIR/bin/libz3.lib" `
+            -DWITH_SYSTEMC=OFF `
+            -DCRAVE_BUILD_SHARED=OFF `
+            -DCRAVE_ENABLE_TESTS=OFF `
+            -DCRAVE_BUILD_EXAMPLES=OFF `
+            -DmetaSMT_ENABLE_TESTS=OFF `
+            -DmetaSMT_USE_Z3=ON `
+            -DmetaSMT_USE_SYSTEM_Z3=ON `
+            -DmetaSMT_USE_Boolector=OFF `
+            -DmetaSMT_USE_CUDD=OFF `
+            -DmetaSMT_USE_STP=OFF `
+            -DmetaSMT_USE_CVC4=OFF `
+            -DmetaSMT_USE_YICES2=OFF `
+            -DmetaSMT_USE_SWORD=OFF `
+            -DmetaSMT_USE_AIGER=OFF `
+            -DmetaSMT_USE_MiniSAT=OFF `
+            -DmetaSMT_USE_PicoSAT=OFF `
+            -DmetaSMT_USE_Lingeling=OFF `
+            -DmetaSMT_USE_CVC4_old=OFF
+          if ($LASTEXITCODE -ne 0) { throw "CRAVE configure failed" }
+          cmake --build $craveBld -j 4
+          if ($LASTEXITCODE -ne 0) { throw "CRAVE build failed" }
+          cmake --install $craveBld
+          if ($LASTEXITCODE -ne 0) { throw "CRAVE install failed" }
+          "SVPP_CRAVE_PREFIX=$cravePfx" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Configure & build C++23 Windows Release binaries
         shell: pwsh
         run: |
           cmake -B out/build/windows-release -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             "-DCMAKE_POLICY_VERSION_MINIMUM=3.5" `
+            -DCMAKE_PREFIX_PATH="$env:SVPP_CRAVE_PREFIX;$env:SVPP_VCPKG_PREFIX" `
             -DCMAKE_CXX_STANDARD=23 `
             -DCMAKE_CXX_EXTENSIONS=OFF `
             -DCMAKE_CXX_SCAN_FOR_MODULES=OFF `
             -DSVPP_CCACHE_BIN=SVPP_CCACHE_BIN-NOTFOUND `
             -DSVPP_BUILD_TESTS=OFF `
             -DSVPP_ENABLE_WARNINGS_AS_ERRORS=ON `
-            -DSVPP_ENABLE_CRAVE=OFF `
-            -DSVPP_ENABLE_FC4SC=OFF `
+            -DSVPP_ENABLE_CRAVE=ON `
+            -DSVPP_ENABLE_FC4SC=ON `
             -DSVPP_ENABLE_LP=OFF `
             -DSVPP_ENABLE_AMS=OFF `
             -DSVPP_ENABLE_TCL=OFF `
             -DSVPP_USE_STATIC_FMT=ON `
             -DSVPP_WEBVIEW2_DIR="$env:SVPP_WEBVIEW2_DIR"
+          if ($LASTEXITCODE -ne 0) { throw "svpp configure failed" }
           cmake --build out/build/windows-release --target svpp svpp-studio -j 4
+          if ($LASTEXITCODE -ne 0) { throw "svpp build failed" }
+          Copy-Item -Force "$env:SVPP_Z3_DIR/bin/libz3.dll" "out/build/windows-release/apps/svpp/libz3.dll"
+          Copy-Item -Force "$env:SVPP_Z3_DIR/bin/libz3.dll" "out/build/windows-release/apps/svpp-studio/host/libz3.dll"
 
-      - name: Smoke-test Windows svpp.exe simulation & bundled UVM discovery
+      - name: Smoke-test Windows svpp.exe (RTL + CRAVE/Z3 CRV + FC4SC coverage)
         if: steps.meta.outputs.run_tests == 'true'
         shell: pwsh
         run: |
@@ -128,18 +203,31 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "svpp.exe --version failed" }
           $tmpSv = Join-Path $env:RUNNER_TEMP "win_smoke.sv"
           @'
+          class pkt;
+            rand bit [7:0] addr;
+            constraint c_addr { addr inside {[16:31]}; }
+          endclass
           module top;
             logic [7:0] acc;
+            bit [7:0] sampled_addr;
+            covergroup cg;
+              cp: coverpoint sampled_addr { bins hit = {[16:31]}; }
+            endgroup
             initial begin
+              pkt p = new();
+              cg c = new();
               acc = 8'h2A;
+              if (!p.randomize()) $fatal(1, "randomize failed");
+              sampled_addr = p.addr;
+              c.sample();
               #1;
-              $display("WIN_SMOKE_OK acc=%0d", acc);
+              $display("WIN_SMOKE_OK acc=%0d addr=%0d cov=%0.0f", acc, sampled_addr, c.get_coverage());
               $finish;
             end
           endmodule
           '@ | Set-Content -Path $tmpSv -Encoding UTF8
           $out = & $svpp $tmpSv
-          if ($LASTEXITCODE -ne 0 -or ($out -notmatch "WIN_SMOKE_OK acc=42")) {
+          if ($LASTEXITCODE -ne 0 -or ($out -notmatch "WIN_SMOKE_OK acc=42 addr=(1[6-9]|2[0-9]|3[01]) cov=100")) {
             throw "Windows svpp.exe smoke simulation failed: $out"
           }
           Write-Host $out

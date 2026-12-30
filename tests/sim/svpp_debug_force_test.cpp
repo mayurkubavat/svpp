@@ -502,7 +502,7 @@ TEST(SvppDebugForceTest, ValuePlusargsContinuesRejectsGarbageAndUvmDpiVersionArg
   ASSERT_TRUE(dur.has_value());
   EXPECT_EQ(dur->bits.ToU64(), 42u);
 
-  // 2. UVM DPI tool version ("1.14.0") and `raw_argv` vs `plusargs` fallback.
+  // 2. UVM DPI tool version ("1.15.0") and `raw_argv` vs `plusargs` fallback.
   constexpr const char* kUvmDpiSv = R"sv(
     module top;
       import "DPI-C" function string uvm_dpi_get_tool_version_c();
@@ -524,13 +524,13 @@ TEST(SvppDebugForceTest, ValuePlusargsContinuesRejectsGarbageAndUvmDpiVersionArg
   opts_raw.raw_argv = {"sv++", "-top", "+UVM_TESTNAME=smoke"};
   auto r_raw = Kernel(*design, opts_raw).Run();
   ASSERT_TRUE(r_raw.has_value()) << r_raw.error().Format();
-  EXPECT_EQ(r_raw->stdout_text, "VER=1.14.0 A0=sv++ A1=-top A2=+UVM_TESTNAME=smoke\n");
+  EXPECT_EQ(r_raw->stdout_text, "VER=1.15.0 A0=sv++ A1=-top A2=+UVM_TESTNAME=smoke\n");
 
   RunOptions opts_fb;
   opts_fb.plusargs = {"UVM_TESTNAME=fallback"};
   auto r_fb = Kernel(*design, opts_fb).Run();
   ASSERT_TRUE(r_fb.has_value()) << r_fb.error().Format();
-  EXPECT_EQ(r_fb->stdout_text, "VER=1.14.0 A0=sv++ A1=+UVM_TESTNAME=fallback A2=\n");
+  EXPECT_EQ(r_fb->stdout_text, "VER=1.15.0 A0=sv++ A1=+UVM_TESTNAME=fallback A2=\n");
 }
 
 TEST(SvppDebugForceTest, ClassTaskDynamicEventIffUsesWaiterThisContext) {

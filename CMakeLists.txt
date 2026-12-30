@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.28)
 
 project(
   svpp
-  VERSION 1.14.0
+  VERSION 1.15.0
   DESCRIPTION "Clean-room C++23 IEEE 1800-2023 SystemVerilog & IEEE 1666 SystemC simulator"
   HOMEPAGE_URL "https://github.com/mayurkubavat/svpp"
   LANGUAGES C CXX)
@@ -34,8 +34,8 @@ option(SVPP_ENABLE_PARALLEL "Enable Taskflow multi-core execution backend" ON)
 option(SVPP_ENABLE_LTO "Enable Link-Time Optimization (IPO/ThinLTO)" OFF)
 option(SVPP_ENABLE_FST "Enable FST waveform support" OFF)
 option(SVPP_ENABLE_SYSTEMC "Enable optional IEEE 1666 SystemC 3.0 / TLM-2.0 library" OFF)
-set(SVPP_ENABLE_CRAVE "AUTO" CACHE STRING "Enable optional Accellera CRAVE CRV adapter (AUTO, ON, OFF)")
-set(SVPP_ENABLE_FC4SC "AUTO" CACHE STRING "Enable optional Accellera FC4SC coverage adapter (AUTO, ON, OFF)")
+set(SVPP_ENABLE_CRAVE "ON" CACHE STRING "Enable Accellera CRAVE CRV adapter (ON, AUTO, OFF)")
+set(SVPP_ENABLE_FC4SC "ON" CACHE STRING "Enable Accellera FC4SC coverage adapter (ON, AUTO, OFF)")
 set(SVPP_ENABLE_LP "AUTO" CACHE STRING "Enable optional Accellera systemc-lp UPF low-power adapter (AUTO, ON, OFF)")
 set(SVPP_ENABLE_AMS "AUTO" CACHE STRING "Enable optional Accellera SystemC-AMS (IEEE 1666.1) analog/mixed-signal adapter (AUTO, ON, OFF)")
 set(SVPP_ENABLE_TCL "AUTO" CACHE STRING "Enable optional embedded Tcl simulation-control leaf library (AUTO, ON, OFF)")

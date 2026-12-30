@@ -1,15 +1,18 @@
 name: svpp
 title: SV++
-version: "1.14.0"
+version: "1.15.0"
 summary: C++23 SystemVerilog & UVM 1.2 simulator and waveform workbench
 description: |
-  SV++ is a native IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, and UPF 3.1
-  simulator and verification workbench built in C++23. It runs offline on your
-  machine with no license server, cloud dependency, or telemetry.
+  SV++ is a native IEEE 1800-2023 SystemVerilog, UVM 1.2, SVA, CRV (Z3),
+  FC4SC coverage, and UPF 3.1 simulator and verification workbench built in
+  C++23. It runs offline on your machine with no license server, cloud
+  dependency, or telemetry.
 
   Includes both the SV++ desktop workbench (`svpp`) and the headless CLI
   simulator (`svpp.cli`):
-  - C++23 4-state simulator with unmodified Accellera UVM 1.2 and RAL library
+  - C++23 4-state simulator with unmodified Accellera UVM 1.2 and RAL library,
+    built-in CRAVE/Z3 constrained-random verification, and FC4SC functional
+    coverage
   - svWave: 4-state and analog waveform viewer with nested signal groups and
     subgroups, causal and signal-to-signal relation arrows, reference clock
     edge/cycle ruler, dead-zone time folding, SV timescale snapping, dual
@@ -75,10 +78,52 @@ parts:
       install -d "$CRAFT_PART_INSTALL/share/svpp/dist"
       cp -a "$CRAFT_PART_SRC/apps/svpp-studio/dist/." "$CRAFT_PART_INSTALL/share/svpp/dist/"
 
+  crave:
+    plugin: nil
+    source: https://github.com/mayurkubavat/crave.git
+    source-commit: 75657b898b5d875c8fa1fbcd78febc6f7fd7e8b5
+    build-packages:
+      - build-essential
+      - clang-20
+      - cmake
+      - ninja-build
+      - libboost-dev
+      - libboost-filesystem-dev
+      - libz3-dev
+    override-build: |
+      set -euo pipefail
+      cmake -S "$CRAFT_PART_SRC/crave" -B "$CRAFT_PART_BUILD" -G Ninja \
+        -DCMAKE_C_COMPILER=clang-20 \
+        -DCMAKE_CXX_COMPILER=clang++-20 \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_INSTALL_PREFIX="$CRAFT_PART_INSTALL" \
+        -DWITH_SYSTEMC=OFF \
+        -DCRAVE_BUILD_SHARED=OFF \
+        -DCRAVE_ENABLE_TESTS=OFF \
+        -DCRAVE_BUILD_EXAMPLES=OFF \
+        -DmetaSMT_ENABLE_TESTS=OFF \
+        -DmetaSMT_USE_Z3=ON \
+        -DmetaSMT_USE_SYSTEM_Z3=ON \
+        -DmetaSMT_USE_Boolector=OFF \
+        -DmetaSMT_USE_CUDD=OFF \
+        -DmetaSMT_USE_STP=OFF \
+        -DmetaSMT_USE_CVC4=OFF \
+        -DmetaSMT_USE_YICES2=OFF \
+        -DmetaSMT_USE_SWORD=OFF \
+        -DmetaSMT_USE_AIGER=OFF \
+        -DmetaSMT_USE_MiniSAT=OFF \
+        -DmetaSMT_USE_PicoSAT=OFF \
+        -DmetaSMT_USE_Lingeling=OFF \
+        -DmetaSMT_USE_CVC4_old=OFF
+      cmake --build "$CRAFT_PART_BUILD" -j "$(nproc)"
+      cmake --install "$CRAFT_PART_BUILD"
+    prime:
+      - -*
+
   svpp-native:
     plugin: nil
     source: .
-    after: [studio-ui]
+    after: [studio-ui, crave]
     build-packages:
       - build-essential
       - clang-20
@@ -89,24 +134,30 @@ parts:
       - libfmt-dev
       - zlib1g-dev
       - tcl8.6-dev
+      - libboost-dev
+      - libboost-filesystem-dev
+      - libz3-dev
     stage-packages:
       - libfmt9
       - zlib1g
       - libtcl8.6
+      - libboost-filesystem1.83.0
+      - libz3-4
     override-build: |
       set -euo pipefail
       cmake -S "$CRAFT_PART_SRC" -B "$CRAFT_PART_BUILD" -G Ninja \
         -DCMAKE_C_COMPILER=clang-20 \
         -DCMAKE_CXX_COMPILER=clang++-20 \
         -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
+        -DCMAKE_PREFIX_PATH="$CRAFT_STAGE" \
         -DCMAKE_EXE_LINKER_FLAGS="-L${SNAPCRAFT_GNOME_SDK}/usr/lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR} -Wl,-rpath-link,${SNAPCRAFT_GNOME_SDK}/usr/lib/${CRAFT_ARCH_TRIPLET_BUILD_FOR}" \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_CXX_STANDARD=23 \
         -DCMAKE_CXX_EXTENSIONS=OFF \
         -DSVPP_BUILD_TESTS=OFF \
         -DSVPP_ENABLE_WARNINGS_AS_ERRORS=OFF \
-        -DSVPP_ENABLE_CRAVE=OFF \
-        -DSVPP_ENABLE_FC4SC=OFF \
+        -DSVPP_ENABLE_CRAVE=ON \
+        -DSVPP_ENABLE_FC4SC=ON \
         -DSVPP_ENABLE_LP=OFF \
         -DSVPP_ENABLE_AMS=OFF \
         -DSVPP_ENABLE_TCL=ON \

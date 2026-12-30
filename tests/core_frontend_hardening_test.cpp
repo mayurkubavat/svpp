@@ -93,7 +93,7 @@ TEST(CoreFrontendHardeningTest, DiagnosticDefaultsUpdated) {
   EXPECT_FALSE(bag.HasErrors());
   const std::string sarif = svpp::RenderSarif(bag);
   EXPECT_NE(sarif.find("mayurkubavat/svpp"), std::string::npos);
-  EXPECT_NE(sarif.find("1.14.0"), std::string::npos);
+  EXPECT_NE(sarif.find("1.15.0"), std::string::npos);
 }
 
 // =============================================================================

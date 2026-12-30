@@ -19,7 +19,7 @@ cd "${REPO_ROOT}"
 
 MODE=""
 DEFAULT_VERSION="$(sed -nE 's/^[[:space:]]*VERSION[[:space:]]+([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' CMakeLists.txt | head -n 1)"
-VERSION="${DEFAULT_VERSION:-1.14.0}"
+VERSION="${DEFAULT_VERSION:-1.15.0}"
 BUILD_NUMBER="1"
 MIN_MACOS="14.0"
 OUT_DIR="${REPO_ROOT}/out/dist/macos"
@@ -97,8 +97,8 @@ if [[ "${SKIP_BUILD}" -eq 0 ]]; then
       -DSVPP_USE_STATIC_FMT=ON \
       -DSVPP_BUILD_TESTS=OFF \
       -DSVPP_ENABLE_WARNINGS_AS_ERRORS=ON \
-      -DSVPP_ENABLE_CRAVE=OFF \
-      -DSVPP_ENABLE_FC4SC=OFF \
+      -DSVPP_ENABLE_CRAVE=ON \
+      -DSVPP_ENABLE_FC4SC=ON \
       -DSVPP_ENABLE_LP=OFF \
       -DSVPP_ENABLE_AMS=OFF \
       -DSVPP_ENABLE_TCL=OFF \

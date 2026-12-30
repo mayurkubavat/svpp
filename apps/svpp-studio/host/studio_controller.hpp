@@ -39,6 +39,8 @@
 #include "svpp/base/ui.hpp"
 #include "svpp/ir/design.hpp"
 #include "svpp/query/query.hpp"
+#include "svpp/sim/cov_port.hpp"
+#include "svpp/sim/crv_port.hpp"
 #include "svpp/sim/kernel.hpp"
 #include "svpp/wavedb/wavedb.hpp"
 
@@ -364,6 +366,8 @@ class StudioController {
   ir::SimDesign design_;
   wavedb::WaveDb wavedb_;
   std::unique_ptr<sim::CodeCoverageCollector> code_cov_;
+  std::unique_ptr<sim::ConstraintSolver> crv_solver_;
+  std::unique_ptr<sim::CoverageCollector> func_cov_;
   std::unique_ptr<wavedb::WaveDbRecorder> recorder_;
   std::unique_ptr<sim::Kernel> kernel_;
   sim::RunResult last_run_;
