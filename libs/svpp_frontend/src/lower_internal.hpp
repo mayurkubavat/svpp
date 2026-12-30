@@ -636,16 +636,22 @@ class Lowerer {
   Status EmitClassStaticInitProcess();
   std::optional<ClassId> ResolveScopedClassChain(const std::vector<lang::ScopeSegment>& scope_chain,
                                                  std::string_view package_scope,
-                                                 std::optional<size_t> sidx) const;
+                                                 std::optional<size_t> sidx,
+                                                 SourceLoc loc = SourceLoc::Unknown()) const;
   std::optional<ClassId> ResolveScopedClassTarget(const lang::IdentExpr& id,
-                                                  std::optional<size_t> sidx) const;
+                                                  std::optional<size_t> sidx,
+                                                  SourceLoc loc = SourceLoc::Unknown()) const;
   std::optional<ir::IrExprPtr> TryLowerScopedStaticExpr(const lang::IdentExpr& id,
                                                         std::optional<size_t> sidx,
                                                         SourceLoc loc) const;
   std::optional<ir::IrLvalue> TryLowerScopedStaticLval(const lang::IdentExpr& id,
-                                                       std::optional<size_t> sidx) const;
+                                                       std::optional<size_t> sidx,
+                                                       SourceLoc loc = SourceLoc::Unknown()) const;
   std::optional<uint32_t> TryResolveScopedClassMethod(const lang::IdentExpr& id,
-                                                      std::optional<size_t> sidx) const;
+                                                      std::optional<size_t> sidx,
+                                                      SourceLoc loc = SourceLoc::Unknown()) const;
+  [[nodiscard]] bool ParseBuiltinAssocKeyType(std::string_view raw, std::optional<size_t> sidx,
+                                              uint32_t& out_width, bool& out_signed) const;
   [[nodiscard]] std::optional<AssocKeyInfo> TryResolveAssocKeyDim(
       const lang::RangeDim& ud, std::optional<size_t> sidx = std::nullopt);
   [[nodiscard]] std::optional<AssocKeyInfo> TryResolveAssocArrayExpr(
@@ -996,7 +1002,21 @@ class Lowerer {
   static bool IsCollectionLiteral(const lang::Expr& expr, ir::HvlKind kind);
   Result<ir::IrExprPtr> LowerCollectionLiteral(const lang::Expr& expr, const ir::IrLvalue& lhs,
                                                std::optional<size_t> sidx, LocalFrameBuilder* fb,
-                                               const std::string& pkg_ctx, SourceLoc loc);
+                                               const std::string& pkg_ctx, SourceLoc loc,
+                                               const lang::Expr* lhs_ast = nullptr);
+  Result<ir::IrExprPtr> LowerStructContainerIndexRead(StructFieldChain chain,
+                                                      const std::vector<const lang::Expr*>& idxs,
+                                                      std::optional<size_t> sidx,
+                                                      LocalFrameBuilder* fb,
+                                                      const std::string& pkg_ctx, SourceLoc loc);
+  Result<ir::IrLvalue> LowerStructContainerIndexLval(const StructFieldChain& chain,
+                                                     const std::vector<const lang::Expr*>& idxs,
+                                                     std::optional<size_t> sidx,
+                                                     LocalFrameBuilder* fb, SourceLoc loc);
+  void PropagateInterfaceVirtualFlags(size_t ci, std::vector<size_t>& chain);
+  bool PopulateStructFieldCollectionLit(const lang::Expr& lhs_ast, std::optional<size_t> sidx,
+                                        const LocalFrameBuilder* fb, ir::CollectionLitIrExpr& clit,
+                                        lang::ResolvedType& elem_rt_out);
   Result<ir::IrExprPtr> LowerCastExprExt(const lang::CastExpr& node, std::optional<size_t> sidx,
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                          SourceLoc loc);
@@ -1200,11 +1220,9 @@ class Lowerer {
   [[nodiscard]] const ClassConstArrayParam* LookupClassConstArrayParam(
       const lang::IdentExpr& id, std::optional<size_t> sidx,
       const LocalFrameBuilder* fb = nullptr) const;
-  [[nodiscard]] bool TryResolveConstArrayForeachBounds(const lang::IdentExpr& id,
-                                                       std::optional<size_t> sidx,
-                                                       const LocalFrameBuilder* fb,
-                                                       const std::string& pkg_ctx, int64_t& left,
-                                                       int64_t& right) const;
+  [[nodiscard]] bool TryResolveConstArrayForeachDims(
+      const lang::IdentExpr& id, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+      const std::string& pkg_ctx, std::vector<std::pair<int64_t, int64_t>>& bounds) const;
   Result<uint32_t> IndexedPartWidth(const lang::Expr& width, size_t sidx,
                                     const LocalFrameBuilder* fb = nullptr) const;
   Result<int64_t> EvalStaticI64(const lang::Expr& e, size_t sidx,
@@ -1334,6 +1352,7 @@ class Lowerer {
   std::unordered_map<std::string,
                      std::unordered_map<std::string, std::vector<const lang::SubprogramDecl*>>>
       pkg_oob_methods_by_class_;
+  bool class_syntax_indexed_ = false;
   std::set<std::array<uint32_t, 3>> bare_class_scopes_;
   std::map<std::array<uint32_t, 3>, std::string> class_base_pkg_by_loc_;
   std::vector<SourceLoc> class_decl_order_;

@@ -635,6 +635,8 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
 
   ClassId key_cid = ClassId::Invalid();
   std::optional<uint32_t> key_eid;
+  uint32_t key_w = 0u;
+  bool key_sg = true;
   uint32_t fixed_arr_sz = 0u;
   int64_t fixed_arr_lo = 0;
   bool fixed_arr_desc = false;
@@ -648,6 +650,8 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
     } else if (const auto aki = TryResolveAssocKeyDim(ud); aki.has_value()) {
       hk = ir::HvlKind::kAssocArray;
       key_is_str = aki->is_string;
+      key_w = aki->key_width;
+      key_sg = aki->key_signed;
       key_cid = aki->key_class_id;
       key_eid = aki->key_enum_id;
     } else if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
@@ -702,6 +706,8 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
       .class_id = fcid,
       .enum_id = (hk == ir::HvlKind::kNone) ? RegisterEnumType(frt) : std::nullopt,
       .hvl_key_is_string = key_is_str,
+      .hvl_key_width = key_w,
+      .hvl_key_signed = key_sg,
       .hvl_key_class_id = key_cid,
       .hvl_key_enum_id = key_eid,
       .hvl_elem_is_string = elem_is_str,
@@ -765,9 +771,12 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
                              .pkg_name = class_pkg_by_id_[def.id.Index()],
                              .owner_class = def.id});
   def.static_fields.emplace(f.name, ssid);
-  def.static_field_access.emplace(f.name,
-                                  ir::ClassMemberAccess{f.is_local, f.is_protected, f.is_const,
-                                                        f.is_const && (f.init != nullptr), def.id});
+  def.static_field_access.emplace(
+      f.name, ir::ClassMemberAccess{.is_local = f.is_local,
+                                    .is_protected = f.is_protected,
+                                    .is_const = f.is_const,
+                                    .has_const_init = f.is_const && (f.init != nullptr),
+                                    .owner_class = def.id});
 }
 
 }  // namespace svpp::frontend::detail

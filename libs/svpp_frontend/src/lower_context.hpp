@@ -63,6 +63,113 @@ void NormalizeUnpackedStructLayout(lang::ResolvedType& rt) noexcept;
 [[nodiscard]] bool StructFieldsMatch(const std::vector<lang::ResolvedStructField>& a,
                                      const std::vector<lang::ResolvedStructField>& b) noexcept;
 
+/// Returns the HVL container kind for a dynamic/queue/assoc unpacked struct field (`kNone` else).
+[[nodiscard]] inline ir::HvlKind StructFieldContainerHvlKind(
+    const lang::ResolvedStructField& sf) noexcept {
+  if (!sf.unpacked_dims.empty()) {
+    const auto k = sf.unpacked_dims[0].kind;
+    if (k == lang::RangeDim::Kind::kQueue)
+      return ir::HvlKind::kQueue;
+    if (k == lang::RangeDim::Kind::kDynamic)
+      return ir::HvlKind::kDynArray;
+    if (k == lang::RangeDim::Kind::kAssociative)
+      return ir::HvlKind::kAssocArray;
+  }
+  return sf.is_string ? ir::HvlKind::kString : ir::HvlKind::kNone;
+}
+
+/// Recursively collects 64-bit embedded handle bit offsets (for GC) and parallel container kinds
+/// (non-`kNone` ONLY for queue/dynarray/assoc-array fields that require deep value cloning).
+inline void CollectEmbeddedStructHandles(const std::vector<lang::ResolvedStructField>& fields,
+                                         uint32_t base_lsb, std::vector<uint32_t>& offsets,
+                                         std::vector<ir::HvlKind>& kinds) {
+  for (const lang::ResolvedStructField& sf : fields) {
+    const uint32_t lsb = base_lsb + sf.lsb_offset;
+    if (!sf.unpacked_dims.empty()) {
+      const ir::HvlKind ck = StructFieldContainerHvlKind(sf);
+      if (ck == ir::HvlKind::kQueue || ck == ir::HvlKind::kDynArray ||
+          ck == ir::HvlKind::kAssocArray) {
+        offsets.push_back(lsb);
+        kinds.push_back(ck);
+        continue;
+      }
+      const uint32_t stride = sf.packed_elem_width;
+      if (stride == 0u) {
+        continue;
+      }
+      uint64_t total = 1u;
+      bool valid_fixed = true;
+      for (const lang::ResolvedUnpackedDim& d : sf.unpacked_dims) {
+        if ((d.kind != lang::RangeDim::Kind::kRange && d.kind != lang::RangeDim::Kind::kSize) ||
+            d.count == 0u || total > 65536u / d.count) {
+          valid_fixed = false;
+          break;
+        }
+        total *= d.count;
+      }
+      if (!valid_fixed) {
+        continue;
+      }
+      for (uint64_t ei = 0u; ei < total; ++ei) {
+        const uint32_t elem_lsb = lsb + static_cast<uint32_t>(ei * stride);
+        if (!sf.sub_fields.empty()) {
+          CollectEmbeddedStructHandles(sf.sub_fields, elem_lsb, offsets, kinds);
+        } else if (stride == 64u && !sf.is_real && !sf.is_void) {
+          offsets.push_back(elem_lsb);
+          kinds.push_back(sf.is_string ? ir::HvlKind::kString : ir::HvlKind::kNone);
+        }
+      }
+      continue;
+    }
+    if (!sf.sub_fields.empty()) {
+      CollectEmbeddedStructHandles(sf.sub_fields, lsb, offsets, kinds);
+    } else if (sf.width == 64u && !sf.is_real && !sf.is_void) {
+      offsets.push_back(lsb);
+      kinds.push_back(sf.is_string ? ir::HvlKind::kString : ir::HvlKind::kNone);
+    }
+  }
+}
+
+/// Returns true when `raw` begins with a SystemVerilog built-in / aggregate type keyword so
+/// `TryResolveAssocKeyDim` never falls through to a 1-bit `kNamed` lookup if parsing fails.
+[[nodiscard]] inline bool IsBuiltinAssocKeyPrefix(std::string_view raw,
+                                                  bool& default_signed) noexcept {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t'))
+    raw.remove_prefix(1u);
+  size_t end = 0u;
+  while (end < raw.size() &&
+         ((raw[end] >= 'a' && raw[end] <= 'z') || (raw[end] >= 'A' && raw[end] <= 'Z') ||
+          (raw[end] >= '0' && raw[end] <= '9') || raw[end] == '_'))
+    ++end;
+  const std::string_view w = raw.substr(0u, end);
+  if (w == "bit" || w == "logic" || w == "reg" || w == "time" || w == "unsigned") {
+    default_signed = (raw.find("signed") != std::string_view::npos &&
+                      raw.find("unsigned") == std::string_view::npos);
+    return true;
+  }
+  if (w == "byte" || w == "shortint" || w == "int" || w == "integer" || w == "longint" ||
+      w == "signed" || w == "var" || w == "struct" || w == "union" || w == "enum") {
+    default_signed = (raw.find("unsigned") == std::string_view::npos);
+    return true;
+  }
+  return false;
+}
+
+/// Returns the static subprogram ID when `method` is a non-virtual instance method on `cdef`
+/// (IEEE 1800-2023 §8.20), or `std::nullopt` when dynamic virtual dispatch is required.
+[[nodiscard]] inline std::optional<uint32_t> ResolveStaticMethodTarget(const ir::SimClassDef& cdef,
+                                                                       const std::string& method) {
+  const auto vit = cdef.vtable.find(method);
+  if (vit == cdef.vtable.end()) {
+    return std::nullopt;
+  }
+  const auto ait = cdef.method_access.find(method);
+  if (ait != cdef.method_access.end() && ait->second.is_virtual) {
+    return std::nullopt;
+  }
+  return vit->second;
+}
+
 /// Returns true when every non-localparam parameter of `cls` declares a default type or value.
 [[nodiscard]] inline bool AllClassParamsHaveDefaults(const lang::ClassDecl& cls) noexcept {
   for (const lang::ParamDecl& p : cls.params) {
@@ -389,6 +496,8 @@ struct ConstraintReduceCtx {
 /// Key/element classification for an associative array dimension or expression.
 struct AssocKeyInfo {
   bool is_string = false;
+  uint32_t key_width = 0;
+  bool key_signed = true;
   ClassId key_class_id = ClassId::Invalid();
   std::optional<uint32_t> key_enum_id;
   ir::HvlKind elem_kind = ir::HvlKind::kNone;
@@ -428,6 +537,7 @@ struct SynthesizedCtor {
   ClassId class_id = ClassId::Invalid();
   std::optional<size_t> scope_idx;
   std::string pkg_name;
+  std::optional<uint32_t> forward_base_ctor;
 };
 
 /// Generic non-copyable, non-movable RAII guard that saves a slot and restores it on exit.

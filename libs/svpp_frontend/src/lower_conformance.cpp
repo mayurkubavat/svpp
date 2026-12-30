@@ -186,13 +186,23 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
                                      std::vector<std::optional<ir::IrLvalue>>& out_lvals,
                                      uint64_t* out_default_mask) {
   const ir::SimSubprogram& callee_sub = design_.subprograms[sub_id];
+  uint32_t decl_sub_id = sub_id;
+  for (uint32_t g = 0u; g < 32u; ++g) {
+    bool hopped = false;
+    for (const SynthesizedCtor& sc : synthesized_ctors_)
+      if (sc.sub_id == decl_sub_id && sc.forward_base_ctor.has_value()) {
+        decl_sub_id = *sc.forward_base_ctor, hopped = true;
+        break;
+      }
+    if (!hopped)
+      break;
+  }
   const PendingSubprogram* callee_ps = nullptr;
-  for (const PendingSubprogram& ps : pending_subprograms_) {
-    if (ps.id == sub_id) {
+  for (const PendingSubprogram& ps : pending_subprograms_)
+    if (ps.id == decl_sub_id) {
       callee_ps = &ps;
       break;
     }
-  }
   const lang::SubprogramDecl* sub_decl = (callee_ps != nullptr) ? callee_ps->decl : nullptr;
   const lang::SubprogramDecl* proto_decl = (callee_ps != nullptr) ? callee_ps->proto_decl : nullptr;
   auto default_expr_at = [&](size_t idx) -> const lang::Expr* {
@@ -215,40 +225,32 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
     if (!aname.empty()) {
       seen_named = true;
       bool matched = false;
-      for (size_t fi = 0; fi < n_formal; ++fi) {
+      for (size_t fi = 0; fi < n_formal; ++fi)
         if (callee_sub.args[fi].name == aname) {
-          if (bound[fi]) {
+          if (bound[fi])
             return std::unexpected(
                 Error::Make(ErrorCode::kElaboration,
                             fmt::format("duplicate argument binding for '.{}' in call to '{}'",
                                         aname, callee_sub.full_path),
                             loc));
-          }
-          bound[fi] = true;
-          ordered[fi] = ast_args[i].get();
-          matched = true;
+          bound[fi] = true, ordered[fi] = ast_args[i].get(), matched = true;
           break;
         }
-      }
-      if (!matched) {
+      if (!matched)
         return std::unexpected(
             Error::Make(ErrorCode::kElaboration,
                         fmt::format("unknown named argument '.{}' in call to '{}'", aname,
                                     callee_sub.full_path),
                         loc));
-      }
     } else {
-      if (seen_named) {
+      if (seen_named)
         return std::unexpected(
             Error::Make(ErrorCode::kElaboration,
                         fmt::format("positional argument after named argument in call to '{}'",
                                     callee_sub.full_path),
                         loc));
-      }
-      if (pos_idx < ordered.size()) {
-        bound[pos_idx] = true;
-        ordered[pos_idx++] = ast_args[i].get();
-      }
+      if (pos_idx < ordered.size())
+        bound[pos_idx] = true, ordered[pos_idx++] = ast_args[i].get();
     }
   }
 

@@ -84,7 +84,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 BindLocalEnumLiterals(lrt, fb);
               }
               fb->static_arrays.erase(lv.name);
-              if (sidx && !lv.unpacked_dims.empty() && !lrt.struct_fields.empty() &&
+              if (sidx && !lv.unpacked_dims.empty() &&
+                  (!lrt.struct_fields.empty() || lv.unpacked_dims.size() >= 2u) &&
                   !lv.is_automatic && !fb->subprogram) {
                 SVPP_ASSIGN_OR_RETURN(bool bound, BindBlockArray(lv, lrt, *sidx, *fb, blk));
                 if (bound) {
@@ -274,8 +275,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             SVPP_ASSIGN_OR_RETURN(
                 rhs, LowerNewExpr(*ne, lhs, *node.lhs, sidx, fb, pkg_ctx, node.rhs->loc));
           } else if (IsCollectionLiteral(*node.rhs, lhs.hvl_kind)) {
-            SVPP_ASSIGN_OR_RETURN(
-                rhs, LowerCollectionLiteral(*node.rhs, lhs, sidx, fb, pkg_ctx, node.rhs->loc));
+            SVPP_ASSIGN_OR_RETURN(rhs, LowerCollectionLiteral(*node.rhs, lhs, sidx, fb, pkg_ctx,
+                                                              node.rhs->loc, node.lhs.get()));
           } else {
             SVPP_ASSIGN_OR_RETURN(
                 rhs, LowerAssignRhsExpr(*node.lhs, lhs, *node.rhs, hint, sidx, fb, pkg_ctx));

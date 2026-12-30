@@ -69,20 +69,21 @@ void Kernel::Impl::InitGcRoots(const ir::SimDesign& design, const RunOptions& op
     if (s.hvl_kind != ir::HvlKind::kNone) {
       gc_root_hvl_signals_.push_back(
           GcRootSignal{.sig_idx = static_cast<uint32_t>(i), .is_struct_str = false});
+    } else if (!s.embedded_handle_offsets.empty()) {
+      add_offs(s.embedded_handle_offsets);
+      gc_root_hvl_signals_.push_back(
+          GcRootSignal{.sig_idx = static_cast<uint32_t>(i), .is_struct_str = true});
     } else if (const auto sfields = s.StructFields(); !sfields.empty()) {
       bool has_str_field = false;
-      for (const ir::StructFieldInfo& sf : sfields) {
+      for (const ir::StructFieldInfo& sf : sfields)
         if (sf.width == 64u && !sf.is_real) {
           has_str_field = true;
-          if (off_set.insert(sf.lsb_offset).second) {
+          if (off_set.insert(sf.lsb_offset).second)
             gc_known_embedded_offsets_.push_back(sf.lsb_offset);
-          }
         }
-      }
-      if (has_str_field) {
+      if (has_str_field)
         gc_root_hvl_signals_.push_back(
             GcRootSignal{.sig_idx = static_cast<uint32_t>(i), .is_struct_str = true});
-      }
     }
   }
 
@@ -366,21 +367,19 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       }
     } else {
       auto trace_struct_str = [&](const Logic4& val) {
-        for (const ir::StructFieldInfo& sf : s.StructFields()) {
-          if (sf.width == 64u && !sf.is_real) {
-            const Logic4 sl = detail::ExtractSlice(val, sf.lsb_offset, sf.width, false);
-            mark_conservative_val(sl);
-          }
+        if (!s.embedded_handle_offsets.empty()) {
+          mark_embedded_handles(val, s.embedded_handle_offsets);
+          return;
         }
+        for (const ir::StructFieldInfo& sf : s.StructFields())
+          if (sf.width == 64u && !sf.is_real)
+            mark_conservative_val(detail::ExtractSlice(val, sf.lsb_offset, sf.width, false));
       };
-      if (const auto eff = state.ReadEffective(sid); eff.has_value()) {
+      if (const auto eff = state.ReadEffective(sid); eff.has_value())
         trace_struct_str(*eff);
-      }
-      if (trace_preponed) {
-        if (const auto peff = preponed_state.ReadEffective(sid); peff.has_value()) {
+      if (trace_preponed)
+        if (const auto peff = preponed_state.ReadEffective(sid); peff.has_value())
           trace_struct_str(*peff);
-        }
-      }
     }
   }
 

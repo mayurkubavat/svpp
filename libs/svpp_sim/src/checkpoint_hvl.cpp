@@ -97,9 +97,14 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     w.Bool(qs[i].elem_is_handle);
     w.U32(qs[i].max_bound);
     w.U32(qs[i].elem_max_bound);
+    w.U8(static_cast<uint8_t>(qs[i].elem_kind));
     w.U32(static_cast<uint32_t>(qs[i].elem_handle_offsets.size()));
     for (uint32_t off : qs[i].elem_handle_offsets) {
       w.U32(off);
+    }
+    w.U32(static_cast<uint32_t>(qs[i].elem_handle_kinds.size()));
+    for (ir::HvlKind hk : qs[i].elem_handle_kinds) {
+      w.U8(static_cast<uint8_t>(hk));
     }
     w.U32(static_cast<uint32_t>(qs[i].elems.size()));
     for (const HvlValue& hv : qs[i].elems) {
@@ -123,9 +128,14 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     w.U32(das[i].elem_max_bound);
     w.I64(das[i].index_lo);
     w.Bool(das[i].index_descending);
+    w.U8(static_cast<uint8_t>(das[i].elem_kind));
     w.U32(static_cast<uint32_t>(das[i].elem_handle_offsets.size()));
     for (uint32_t off : das[i].elem_handle_offsets) {
       w.U32(off);
+    }
+    w.U32(static_cast<uint32_t>(das[i].elem_handle_kinds.size()));
+    for (ir::HvlKind hk : das[i].elem_handle_kinds) {
+      w.U8(static_cast<uint8_t>(hk));
     }
     w.U32(static_cast<uint32_t>(das[i].elems.size()));
     for (const HvlValue& hv : das[i].elems) {
@@ -145,13 +155,21 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     w.U32(aas[i].elem_width);
     w.Bool(aas[i].elem_signed);
     w.Bool(aas[i].key_is_string);
+    w.U32(aas[i].key_width);
+    w.Bool(aas[i].key_signed);
+    w.Bool(aas[i].elem_four_state);
     w.Bool(aas[i].elem_string);
     w.Bool(aas[i].elem_is_handle);
     w.Bool(aas[i].key_is_handle);
     w.U32(aas[i].elem_max_bound);
+    w.U8(static_cast<uint8_t>(aas[i].elem_kind));
     w.U32(static_cast<uint32_t>(aas[i].elem_handle_offsets.size()));
     for (uint32_t off : aas[i].elem_handle_offsets) {
       w.U32(off);
+    }
+    w.U32(static_cast<uint32_t>(aas[i].elem_handle_kinds.size()));
+    for (ir::HvlKind hk : aas[i].elem_handle_kinds) {
+      w.U8(static_cast<uint8_t>(hk));
     }
     w.U32(static_cast<uint32_t>(aas[i].str_map.size()));
     for (const auto& [k, v] : aas[i].str_map) {
@@ -166,6 +184,12 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     if (const auto& def_v = aas[i].default_value; def_v.has_value()) {
       w.Bool(true);
       w.Value(*def_v);
+    } else {
+      w.Bool(false);
+    }
+    if (const auto& edef = aas[i].elem_default_val; edef.has_value()) {
+      w.Bool(true);
+      w.Logic(*edef);
     } else {
       w.Bool(false);
     }
@@ -348,12 +372,17 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
       continue;
     }
     uint32_t nho = 0;
+    uint32_t nhk = 0;
     uint32_t ne = 0;
+    uint8_t ek_raw = 0;
     if (!r.U32(qs[i].elem_width) || !r.Bool(qs[i].elem_signed) || !r.Bool(qs[i].elem_string) ||
         !r.Bool(qs[i].elem_is_handle) || !r.U32(qs[i].max_bound) || !r.U32(qs[i].elem_max_bound) ||
-        !r.U32(nho) || !r.NeedElements(nho, 4u)) {
+        (version >= 5u && !r.U8(ek_raw)) || !r.U32(nho) || !r.NeedElements(nho, 4u)) {
       return fail("truncated checkpoint HVL queue header");
     }
+    qs[i].elem_kind = (ek_raw <= static_cast<uint8_t>(ir::HvlKind::kFixedArrayRef))
+                          ? static_cast<ir::HvlKind>(ek_raw)
+                          : ir::HvlKind::kNone;
     if (!valid_elem_width(qs[i].elem_width)) {
       return fail("invalid elem_width in checkpoint HVL queue");
     }
@@ -365,6 +394,21 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
       if (static_cast<uint64_t>(qs[i].elem_handle_offsets[k]) + 64u >
           static_cast<uint64_t>(qs[i].elem_width)) {
         return fail("invalid handle offset in checkpoint HVL queue");
+      }
+    }
+    if (version >= 5u) {
+      if (!r.U32(nhk) || !r.NeedElements(nhk, 1u)) {
+        return fail("truncated checkpoint HVL queue handle kinds");
+      }
+      qs[i].elem_handle_kinds.resize(nhk);
+      for (uint32_t k = 0; k < nhk; ++k) {
+        uint8_t raw_hk = 0;
+        if (!r.U8(raw_hk)) {
+          return fail("truncated checkpoint HVL queue handle kind");
+        }
+        qs[i].elem_handle_kinds[k] = (raw_hk <= static_cast<uint8_t>(ir::HvlKind::kFixedArrayRef))
+                                         ? static_cast<ir::HvlKind>(raw_hk)
+                                         : ir::HvlKind::kNone;
       }
     }
     if (!r.U32(ne) || !r.NeedElements(ne, 5u)) {
@@ -398,13 +442,18 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
       continue;
     }
     uint32_t nho = 0;
+    uint32_t nhk = 0;
     uint32_t ne = 0;
+    uint8_t ek_raw = 0;
     if (!r.U32(das[i].elem_width) || !r.Bool(das[i].elem_signed) || !r.Bool(das[i].elem_string) ||
         !r.Bool(das[i].elem_is_handle) || !r.U32(das[i].elem_max_bound) ||
-        !r.I64(das[i].index_lo) || !r.Bool(das[i].index_descending) || !r.U32(nho) ||
-        !r.NeedElements(nho, 4u)) {
+        !r.I64(das[i].index_lo) || !r.Bool(das[i].index_descending) ||
+        (version >= 5u && !r.U8(ek_raw)) || !r.U32(nho) || !r.NeedElements(nho, 4u)) {
       return fail("truncated checkpoint HVL dyn_array header");
     }
+    das[i].elem_kind = (ek_raw <= static_cast<uint8_t>(ir::HvlKind::kFixedArrayRef))
+                           ? static_cast<ir::HvlKind>(ek_raw)
+                           : ir::HvlKind::kNone;
     if (!valid_elem_width(das[i].elem_width)) {
       return fail("invalid elem_width in checkpoint HVL dyn_array");
     }
@@ -416,6 +465,21 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
       if (static_cast<uint64_t>(das[i].elem_handle_offsets[k]) + 64u >
           static_cast<uint64_t>(das[i].elem_width)) {
         return fail("invalid handle offset in checkpoint HVL dyn_array");
+      }
+    }
+    if (version >= 5u) {
+      if (!r.U32(nhk) || !r.NeedElements(nhk, 1u)) {
+        return fail("truncated checkpoint HVL dyn_array handle kinds");
+      }
+      das[i].elem_handle_kinds.resize(nhk);
+      for (uint32_t k = 0; k < nhk; ++k) {
+        uint8_t raw_hk = 0;
+        if (!r.U8(raw_hk)) {
+          return fail("truncated checkpoint HVL dyn_array handle kind");
+        }
+        das[i].elem_handle_kinds[k] = (raw_hk <= static_cast<uint8_t>(ir::HvlKind::kFixedArrayRef))
+                                          ? static_cast<ir::HvlKind>(raw_hk)
+                                          : ir::HvlKind::kNone;
       }
     }
     if (!r.U32(ne) || !r.NeedElements(ne, 5u)) {
@@ -448,13 +512,20 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
       continue;
     }
     uint32_t nho = 0;
+    uint32_t nhk = 0;
     uint32_t ns = 0;
+    uint8_t ek_raw = 0;
     if (!r.U32(aas[i].elem_width) || !r.Bool(aas[i].elem_signed) || !r.Bool(aas[i].key_is_string) ||
+        (version >= 5u && (!r.U32(aas[i].key_width) || !r.Bool(aas[i].key_signed) ||
+                           !r.Bool(aas[i].elem_four_state))) ||
         !r.Bool(aas[i].elem_string) || !r.Bool(aas[i].elem_is_handle) ||
-        !r.Bool(aas[i].key_is_handle) || !r.U32(aas[i].elem_max_bound) || !r.U32(nho) ||
-        !r.NeedElements(nho, 4u)) {
+        !r.Bool(aas[i].key_is_handle) || !r.U32(aas[i].elem_max_bound) ||
+        (version >= 5u && !r.U8(ek_raw)) || !r.U32(nho) || !r.NeedElements(nho, 4u)) {
       return fail("truncated checkpoint HVL assoc_array header");
     }
+    aas[i].elem_kind = (ek_raw <= static_cast<uint8_t>(ir::HvlKind::kFixedArrayRef))
+                           ? static_cast<ir::HvlKind>(ek_raw)
+                           : ir::HvlKind::kNone;
     if (!valid_elem_width(aas[i].elem_width)) {
       return fail("invalid elem_width in checkpoint HVL assoc_array");
     }
@@ -466,6 +537,21 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
       if (static_cast<uint64_t>(aas[i].elem_handle_offsets[k]) + 64u >
           static_cast<uint64_t>(aas[i].elem_width)) {
         return fail("invalid handle offset in checkpoint HVL assoc_array");
+      }
+    }
+    if (version >= 5u) {
+      if (!r.U32(nhk) || !r.NeedElements(nhk, 1u)) {
+        return fail("truncated checkpoint HVL assoc_array handle kinds");
+      }
+      aas[i].elem_handle_kinds.resize(nhk);
+      for (uint32_t k = 0; k < nhk; ++k) {
+        uint8_t raw_hk = 0;
+        if (!r.U8(raw_hk)) {
+          return fail("truncated checkpoint HVL assoc_array handle kind");
+        }
+        aas[i].elem_handle_kinds[k] = (raw_hk <= static_cast<uint8_t>(ir::HvlKind::kFixedArrayRef))
+                                          ? static_cast<ir::HvlKind>(raw_hk)
+                                          : ir::HvlKind::kNone;
       }
     }
     if (!r.U32(ns) || !r.NeedElements(ns, 9u)) {
@@ -501,6 +587,19 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
         return fail("truncated checkpoint HVL assoc_array default value");
       }
       aas[i].default_value = std::move(dv);
+    }
+    if (version >= 5u) {
+      bool has_edef = false;
+      if (!r.Bool(has_edef)) {
+        return fail("truncated checkpoint HVL assoc_array elem_default flag");
+      }
+      if (has_edef) {
+        Logic4 edv;
+        if (!r.Logic(edv)) {
+          return fail("truncated checkpoint HVL assoc_array elem_default value");
+        }
+        aas[i].elem_default_val = std::move(edv);
+      }
     }
   }
 

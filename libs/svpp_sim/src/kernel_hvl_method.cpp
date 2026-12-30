@@ -747,11 +747,16 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
         rng_res.has_value()) {
       return std::move(*rng_res);
     }
-    // OOP Class virtual method call (`obj.compute(...)`).
-    const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
-    if (const auto mit = cdef.vtable.find(mc.method); mit != cdef.vtable.end()) {
-      target_sub_id = mit->second;
+    // OOP Class method call (static if non-virtual per IEEE §8.20, else dynamic via vtable).
+    if (mc.static_subprogram_id.has_value()) {
+      target_sub_id = *mc.static_subprogram_id;
       target_this = ObjectId(h);
+    } else {
+      const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+      if (const auto mit = cdef.vtable.find(mc.method); mit != cdef.vtable.end()) {
+        target_sub_id = mit->second;
+        target_this = ObjectId(h);
+      }
     }
   } else if (rkind == ir::HvlKind::kClassObject && h == 0u) {
     ReportNullHandleDeref("calling method", mc.method, mc.receiver->loc);

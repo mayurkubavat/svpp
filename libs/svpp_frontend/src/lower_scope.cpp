@@ -722,21 +722,20 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   } else if (hvl_kind == ir::HvlKind::kCovergroup) {
     cgid = LookupCovergroupByName(sig_type.type_name, ctx_idx);
   }
-  bool key_is_str = false;
-  ClassId key_cid = ClassId::Invalid();
-  std::optional<uint32_t> key_eid;
+  AssocKeyInfo aki_val;
   if (!esig.unpacked_dims.empty() &&
       esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kAssociative) {
     lang::RangeDim assoc_ud;
     assoc_ud.kind = lang::RangeDim::Kind::kAssociative;
     assoc_ud.assoc_key_type = esig.unpacked_dims[0].assoc_key_type;
-    if (const auto aki = TryResolveAssocKeyDim(assoc_ud, ctx_idx); aki.has_value()) {
-      key_is_str = aki->is_string;
-      key_cid = aki->key_class_id;
-      key_eid = aki->key_enum_id;
-    }
+    if (const auto aki = TryResolveAssocKeyDim(assoc_ud, ctx_idx); aki.has_value())
+      aki_val = *aki;
   }
   const std::optional<uint32_t> enum_id = RegisterEnumType(sig_type);
+  std::vector<uint32_t> emb_offs;
+  std::vector<ir::HvlKind> emb_kinds;
+  if (!sig_type.struct_fields.empty())
+    CollectEmbeddedStructHandles(sig_type.struct_fields, 0u, emb_offs, emb_kinds);
   design_.signals.push_back(ir::SimSignal{
       .id = sid,
       .scope = ctx.scope_id,
@@ -752,9 +751,11 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .class_id = cid,
       .covergroup_id = cgid,
       .enum_id = enum_id,
-      .hvl_key_is_string = key_is_str,
-      .hvl_key_class_id = key_cid,
-      .hvl_key_enum_id = key_eid,
+      .hvl_key_is_string = aki_val.is_string,
+      .hvl_key_width = aki_val.key_width,
+      .hvl_key_signed = aki_val.key_signed,
+      .hvl_key_class_id = aki_val.key_class_id,
+      .hvl_key_enum_id = aki_val.key_enum_id,
       .hvl_elem_is_string = (sig_type.kind == lang::BaseTypeKind::kString),
       .hvl_elem_is_real =
           (sig_type.kind == lang::BaseTypeKind::kReal && hvl_kind != ir::HvlKind::kNone),
@@ -776,6 +777,8 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
                       : ComputeStructDefaultInit(nullptr, sig_type, ctx_idx, esig.name),
       .backing_net = NetId::Invalid(),
       .struct_fields = InternStructFields(sig_type.struct_fields),
+      .embedded_handle_offsets = std::move(emb_offs),
+      .embedded_handle_kinds = std::move(emb_kinds),
       .loc = esig.loc,
       .is_real = (sig_type.kind == lang::BaseTypeKind::kReal && hvl_kind == ir::HvlKind::kNone),
       .is_shortreal = sig_type.is_shortreal,

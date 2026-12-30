@@ -191,7 +191,7 @@ TEST(SvppDiagWaiverTest, StrictIeeeWarningW3023AndRelaxableErrorE3018Matrix) {
   }
 
   // 2. Suppression via `-Wno-bind-unmatched-wildcard`, `-Wno-W3023`, `-Wno-ports`: quiet pass.
-  for (const std::string& flag : {"-Wno-bind-unmatched-wildcard", "-Wno-W3023", "-Wno-ports"}) {
+  for (const char* flag : {"-Wno-bind-unmatched-wildcard", "-Wno-W3023", "-Wno-ports"}) {
     const auto r = RunSvppSplit({flag, sv_path.string()});
     EXPECT_EQ(r.exit_code, 0) << flag << ": " << r.out << r.err;
     EXPECT_EQ(r.err.find("W3023"), std::string::npos) << flag << ": " << r.err;
@@ -199,7 +199,7 @@ TEST(SvppDiagWaiverTest, StrictIeeeWarningW3023AndRelaxableErrorE3018Matrix) {
   }
 
   // 3. Promotion via `-Werror`, `-Werror=bind-unmatched-wildcard`, `-Werror=ports`: fails cleanly.
-  for (const std::string& flag : {"-Werror", "-Werror=bind-unmatched-wildcard", "-Werror=ports"}) {
+  for (const char* flag : {"-Werror", "-Werror=bind-unmatched-wildcard", "-Werror=ports"}) {
     const auto r = RunSvppSplit({flag, sv_path.string()});
     EXPECT_EQ(r.exit_code, 1) << flag << ": " << r.out << r.err;
     EXPECT_NE(r.err.find("error[W3023]"), std::string::npos) << flag << ": " << r.err;
@@ -215,7 +215,7 @@ TEST(SvppDiagWaiverTest, StrictIeeeWarningW3023AndRelaxableErrorE3018Matrix) {
   }
 
   // 5. Removed `-relax_svbind` / `--relax_svbind` / `--relax-svbind` are rejected with exit 3.
-  for (const std::string& removed_flag : {"-relax_svbind", "--relax_svbind", "--relax-svbind"}) {
+  for (const char* removed_flag : {"-relax_svbind", "--relax_svbind", "--relax-svbind"}) {
     const auto r = RunSvppSplit({removed_flag, sv_path.string()});
     EXPECT_EQ(r.exit_code, 3) << removed_flag << ": " << r.out << r.err;
   }
@@ -681,7 +681,7 @@ TEST(SvppDiagWaiverTest, WaiverLoadFailureNoEmptyReportRemovedFlagAndErrormaxZer
   }
 
   // 2. Removed `-relax_svbind` / `--relax_svbind` / `--relax-svbind` all fail with exit 3.
-  for (const std::string& removed : {"-relax_svbind", "--relax_svbind", "--relax-svbind"}) {
+  for (const char* removed : {"-relax_svbind", "--relax_svbind", "--relax-svbind"}) {
     const auto r = RunSvppSplit({removed, ok_sv.string()});
     EXPECT_EQ(r.exit_code, 3) << removed << ": " << r.out << r.err;
   }

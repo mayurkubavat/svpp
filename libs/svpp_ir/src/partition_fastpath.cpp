@@ -32,7 +32,8 @@ bool IsNarrowSignal(const FastCheckCtx& fc, SignalId sig, bool for_write = false
     return false;
   }
   const SimSignal& s = fc.design.signals[sig.Index()];
-  if (s.hvl_kind != HvlKind::kNone || s.is_real || s.width == 0u || s.width > kMaxW) {
+  if (s.hvl_kind != HvlKind::kNone || !s.embedded_handle_offsets.empty() || s.is_real ||
+      s.width == 0u || s.width > kMaxW) {
     return false;
   }
   if constexpr (TwoState32) {
@@ -163,9 +164,9 @@ uint32_t IsNarrowExpr(const FastCheckCtx& fc, const IrExpr& expr) noexcept {
           const uint32_t ew = IsNarrowExpr<TwoState32>(fc, *node.else_expr);
           return (cw > 0u && tw > 0u && ew > 0u) ? std::max(tw, ew) : 0u;
         } else if constexpr (!TwoState32 && std::is_same_v<T, SliceIrExpr>) {
-          if (node.tag_check != nullptr || node.is_real || node.is_string || node.width == 0u ||
-              node.width > 64u || node.base == nullptr ||
-              IsNarrowExpr<false>(fc, *node.base) == 0u) {
+          if (node.tag_check != nullptr || node.is_real || node.is_string ||
+              node.hvl_kind != HvlKind::kNone || node.width == 0u || node.width > 64u ||
+              node.base == nullptr || IsNarrowExpr<false>(fc, *node.base) == 0u) {
             return 0u;
           }
           if (node.lsb_expr != nullptr && IsNarrowExpr<false>(fc, *node.lsb_expr) == 0u) {
@@ -502,7 +503,7 @@ bool IsPureSubExpr(const SimDesign& design, const IrExpr& expr, std::vector<SubV
           }
           return true;
         } else if constexpr (std::is_same_v<T, SliceIrExpr>) {
-          if (node.tag_check || node.is_real || node.is_string) {
+          if (node.tag_check || node.is_real || node.is_string || node.hvl_kind != HvlKind::kNone) {
             return false;
           }
           return (node.base == nullptr ||

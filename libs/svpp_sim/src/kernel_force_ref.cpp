@@ -571,9 +571,7 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
                             ? &it->second
                             : (aa->default_value ? &*aa->default_value : nullptr);
               } else if (kv.logic.IsKnown()) {
-                const auto key = static_cast<int64_t>(
-                    kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
-                const auto it = aa->int_map.find(key);
+                const auto it = aa->int_map.find(aa->NormalizeIntKey(kv.logic));
                 found = (it != aa->int_map.end())
                             ? &it->second
                             : (aa->default_value ? &*aa->default_value : nullptr);
@@ -584,7 +582,9 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
                 return format_elem(*found);
               }
               return EvalVal{.is_string = aa->elem_string,
-                             .logic = Logic4::Zero(aa->elem_width, aa->elem_signed),
+                             .logic = aa->elem_four_state
+                                          ? Logic4::AllX(aa->elem_width, aa->elem_signed)
+                                          : Logic4::Zero(aa->elem_width, aa->elem_signed),
                              .runtime_hvl_kind = rb.lval->hvl_kind};
             }
           }

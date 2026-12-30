@@ -341,7 +341,20 @@ Status WriteHvlExpr(BinWriter& w, const ir::IrExpr& expr) {
           w.Bool(n->elem_signed);
           w.Bool(n->elem_is_string);
           w.Bool(n->elem_is_handle);
+          w.U8(static_cast<uint8_t>(n->elem_kind));
           w.U32(n->elem_max_bound);
+          w.U32(static_cast<uint32_t>(n->elem_handle_offsets.size()));
+          for (uint32_t off : n->elem_handle_offsets) {
+            w.U32(off);
+          }
+          w.U32(static_cast<uint32_t>(n->elem_handle_kinds.size()));
+          for (ir::HvlKind hk : n->elem_handle_kinds) {
+            w.U8(static_cast<uint8_t>(hk));
+          }
+          w.Bool(n->elem_default_val.has_value());
+          if (n->elem_default_val.has_value()) {
+            w.Logic(*n->elem_default_val);
+          }
           w.Bool(n->is_shallow_copy);
           w.U64(n->default_arg_mask);
         } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrExpr>>) {
@@ -364,6 +377,7 @@ Status WriteHvlExpr(BinWriter& w, const ir::IrExpr& expr) {
             }
           }
           w.U64(n->default_arg_mask);
+          WriteOptU32(w, n->static_subprogram_id);
         } else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>) {
           w.U8(19u);
           w.U32(n.handle_sig.raw);
@@ -448,8 +462,21 @@ Status WriteHvlExpr(BinWriter& w, const ir::IrExpr& expr) {
           w.U8(static_cast<uint8_t>(n->kind));
           w.U32(n->elem_width);
           w.Bool(n->elem_signed);
+          w.Bool(n->elem_four_state);
           w.Bool(n->elem_is_string);
+          w.Bool(n->elem_is_handle);
           w.Bool(n->key_is_string);
+          w.U32(n->key_width);
+          w.Bool(n->key_signed);
+          w.U8(static_cast<uint8_t>(n->elem_kind));
+          w.U32(static_cast<uint32_t>(n->elem_handle_offsets.size()));
+          for (uint32_t off : n->elem_handle_offsets) {
+            w.U32(off);
+          }
+          w.U32(static_cast<uint32_t>(n->elem_handle_kinds.size()));
+          for (ir::HvlKind hk : n->elem_handle_kinds) {
+            w.U8(static_cast<uint8_t>(hk));
+          }
           w.U32(static_cast<uint32_t>(n->assoc_keys.size()));
           for (const auto& k : n->assoc_keys) {
             WriteOptI64(w, k);
@@ -492,7 +519,23 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
       hn.elem_signed = r.Bool();
       hn.elem_is_string = r.Bool();
       hn.elem_is_handle = r.Bool();
+      hn.elem_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
       hn.elem_max_bound = r.U32();
+      SVPP_ASSIGN_OR_RETURN(const uint32_t nho,
+                            ReadCount(r, kMaxCacheElements, "invalid HvlNew handle offsets"));
+      hn.elem_handle_offsets.reserve(nho);
+      for (uint32_t i = 0; i < nho && r.ok; ++i) {
+        hn.elem_handle_offsets.push_back(r.U32());
+      }
+      SVPP_ASSIGN_OR_RETURN(const uint32_t nhk,
+                            ReadCount(r, kMaxCacheElements, "invalid HvlNew handle kinds"));
+      hn.elem_handle_kinds.reserve(nhk);
+      for (uint32_t i = 0; i < nhk && r.ok; ++i) {
+        hn.elem_handle_kinds.push_back(ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r));
+      }
+      if (r.Bool()) {
+        hn.elem_default_val = r.Logic();
+      }
       hn.is_shallow_copy = r.Bool();
       hn.default_arg_mask = r.U64();
       e->node = std::make_unique<ir::HvlNewIrExpr>(std::move(hn));
@@ -518,6 +561,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
         }
       }
       mc.default_arg_mask = r.U64();
+      mc.static_subprogram_id = ReadOptU32(r);
       e->node = std::make_unique<ir::HvlMethodCallIrExpr>(std::move(mc));
       break;
     }
@@ -626,8 +670,25 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
       cl.kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
       cl.elem_width = r.U32();
       cl.elem_signed = r.Bool();
+      cl.elem_four_state = r.Bool();
       cl.elem_is_string = r.Bool();
+      cl.elem_is_handle = r.Bool();
       cl.key_is_string = r.Bool();
+      cl.key_width = r.U32();
+      cl.key_signed = r.Bool();
+      cl.elem_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+      SVPP_ASSIGN_OR_RETURN(const uint32_t nho, ReadCount(r, kMaxCacheElements,
+                                                          "invalid CollectionLit handle offsets"));
+      cl.elem_handle_offsets.reserve(nho);
+      for (uint32_t i = 0; i < nho && r.ok; ++i) {
+        cl.elem_handle_offsets.push_back(r.U32());
+      }
+      SVPP_ASSIGN_OR_RETURN(const uint32_t nhk,
+                            ReadCount(r, kMaxCacheElements, "invalid CollectionLit handle kinds"));
+      cl.elem_handle_kinds.reserve(nhk);
+      for (uint32_t i = 0; i < nhk && r.ok; ++i) {
+        cl.elem_handle_kinds.push_back(ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r));
+      }
       SVPP_ASSIGN_OR_RETURN(const uint32_t nak,
                             ReadCount(r, kMaxCacheElements, "invalid CollectionLit assoc_keys"));
       cl.assoc_keys.reserve(nak);

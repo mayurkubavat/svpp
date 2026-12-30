@@ -29,14 +29,7 @@ bool IsSuperNewCallStmt(const lang::Stmt& stmt) noexcept {
 }
 
 bool FieldNeedsCtorInit(const lang::VarDecl& f) noexcept {
-  if (f.is_static || f.init == nullptr) {
-    return false;
-  }
-  // Inline `= new(...)` field initializers are already allocated in `InitObjectFields`.
-  if (std::holds_alternative<lang::NewExpr>(f.init->node)) {
-    return false;
-  }
-  return true;
+  return !f.is_static && f.init != nullptr;
 }
 
 }  // namespace
@@ -112,14 +105,28 @@ void Lowerer::SynthesizeDefaultConstructors() {
           impl_scope = sit->second;
         }
       }
+      std::optional<uint32_t> fwd_base;
+      if (has_base_ctor && std::ranges::any_of(cast->methods, [](const lang::SubprogramDecl& m) {
+            return m.name == "new" && m.has_default_ctor_arg && m.body.empty();
+          }))
+        fwd_base = design_.classes[cdef.base_class.Index()].constructor_id;
       const auto sub_id = static_cast<uint32_t>(design_.subprograms.size());
-      ir::SimSubprogram ir_sub;
-      ir_sub.id = sub_id;
-      ir_sub.full_path = cdef.name + "::new";
-      ir_sub.is_task = false;
-      ir_sub.is_automatic = true;
-      ir_sub.returns_void = true;
-      ir_sub.loc = cast->loc;
+      ir::SimSubprogram ir_sub{.id = sub_id,
+                               .full_path = cdef.name + "::new",
+                               .is_task = false,
+                               .is_automatic = true,
+                               .returns_void = true,
+                               .loc = cast->loc};
+      if (fwd_base.has_value()) {
+        const auto& bsub = design_.subprograms[*fwd_base];
+        ir_sub.args = bsub.args;
+        for (const ir::SubprogramArgMeta& a : bsub.args)
+          if (a.local_slot < bsub.locals.size()) {
+            if (ir_sub.locals.size() <= a.local_slot)
+              ir_sub.locals.resize(a.local_slot + 1u);
+            ir_sub.locals[a.local_slot] = bsub.locals[a.local_slot];
+          }
+      }
       design_.subprograms.push_back(std::move(ir_sub));
       cdef.constructor_id = sub_id;
       synthesized_ctors_.push_back(SynthesizedCtor{
@@ -127,18 +134,18 @@ void Lowerer::SynthesizeDefaultConstructors() {
           .class_id = cdef.id,
           .scope_idx = impl_scope,
           .pkg_name = (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{},
+          .forward_base_ctor = fwd_base,
       });
       added = true;
     }
   }
 
-  // Reset pre-ctor `init_val` / `init_str` on fields whose owning class runs field initializers
-  // inside its constructor after `super.new(...)` (IEEE 1800-2023 §8.17), so base constructors
-  // never observe derived class field initializers prematurely.
+  // Reset pre-ctor `init_val` / `init_str` / `init_new` on fields whose owning class runs field
+  // initializers inside its constructor after `super.new(...)` (IEEE 1800-2023 §8.17), so base
+  // constructors never observe derived class field initializers prematurely.
   for (ir::SimClassDef& cdef : design_.classes) {
     for (ir::ClassFieldMeta& fm : cdef.fields) {
-      if (fm.init_new || !fm.owner_class.IsValid() ||
-          fm.owner_class.Index() >= design_.classes.size() ||
+      if (!fm.owner_class.IsValid() || fm.owner_class.Index() >= design_.classes.size() ||
           fm.owner_class.Index() >= class_ast_by_id_.size()) {
         continue;
       }
@@ -155,6 +162,7 @@ void Lowerer::SynthesizeDefaultConstructors() {
       if (!has_decl_init) {
         continue;
       }
+      fm.init_new = false;
       if (fm.hvl_kind == ir::HvlKind::kString) {
         fm.init_str.clear();
       } else if (fm.hvl_kind == ir::HvlKind::kNone && !fm.is_array) {
@@ -209,10 +217,14 @@ Status Lowerer::EmitOwnClassFieldInits(ClassId cid, std::optional<size_t> sidx,
         .covergroup_id = fm.covergroup_id,
         .enum_id = fm.enum_id,
     };
-    Result<ir::IrExprPtr> rhs_res =
-        IsCollectionLiteral(*f.init, lhs.hvl_kind)
-            ? LowerCollectionLiteral(*f.init, lhs, sidx, fb, pkg_ctx, f.loc)
-            : LowerExpr(*f.init, sidx, fb, struct_hint, pkg_ctx);
+    Result<ir::IrExprPtr> rhs_res;
+    if (const auto* ne = std::get_if<lang::NewExpr>(&f.init->node); ne != nullptr) {
+      rhs_res = LowerNewExpr(*ne, lhs, *f.init, sidx, fb, pkg_ctx, f.loc);
+    } else if (IsCollectionLiteral(*f.init, lhs.hvl_kind)) {
+      rhs_res = LowerCollectionLiteral(*f.init, lhs, sidx, fb, pkg_ctx, f.loc);
+    } else {
+      rhs_res = LowerExpr(*f.init, sidx, fb, struct_hint, pkg_ctx);
+    }
     if (!rhs_res.has_value()) {
       return std::unexpected(std::move(rhs_res).error());
     }
@@ -289,6 +301,18 @@ Status Lowerer::LowerSynthesizedConstructors() {
     }
     ir::SimSubprogram& ir_sub = design_.subprograms[sc.sub_id];
     const ir::SimClassDef& cdef = design_.classes[sc.class_id.Index()];
+    if (sc.forward_base_ctor.has_value()) {
+      const ir::SimSubprogram& bsub = design_.subprograms[*sc.forward_base_ctor];
+      ir_sub.args = bsub.args;
+      for (const ir::SubprogramArgMeta& a : bsub.args) {
+        if (ir_sub.locals.size() <= a.local_slot) {
+          ir_sub.locals.resize(a.local_slot + 1u);
+        }
+        if (a.local_slot < bsub.locals.size()) {
+          ir_sub.locals[a.local_slot] = bsub.locals[a.local_slot];
+        }
+      }
+    }
     LocalFrameBuilder fb;
     fb.slots = &ir_sub.locals;
     const ScopedClassCtx cls_guard(current_class_, sc.class_id);
@@ -297,9 +321,33 @@ Status Lowerer::LowerSynthesizedConstructors() {
     if (cdef.base_class.IsValid()) {
       const ir::SimClassDef& base_def = design_.classes[cdef.base_class.Index()];
       if (base_def.constructor_id.has_value()) {
-        ir::TaskCallIrStmt implicit_sup;
-        implicit_sup.subprogram_id = *base_def.constructor_id;
-        implicit_sup.preserve_this = true;
+        ir::TaskCallIrStmt implicit_sup{.subprogram_id = *base_def.constructor_id,
+                                        .preserve_this = true};
+        if (sc.forward_base_ctor.has_value()) {
+          for (const ir::SubprogramArgMeta& a : ir_sub.args) {
+            const ir::HvlKind ahk = (a.local_slot < ir_sub.locals.size())
+                                        ? ir_sub.locals[a.local_slot].hvl_kind
+                                        : ir::HvlKind::kNone;
+            implicit_sup.args.push_back(std::make_unique<ir::IrExpr>(
+                ir::IrExpr{.node = ir::LocalReadExpr{.slot = a.local_slot,
+                                                     .width = a.width,
+                                                     .is_signed = a.is_signed,
+                                                     .four_state = a.four_state},
+                           .loc = ir_sub.loc}));
+            if (a.dir != ir::ArgDir::kInput)
+              implicit_sup.arg_lvals.emplace_back(
+                  ir::IrLvalue{.target = ir::LocalLval{.slot = a.local_slot,
+                                                       .width = a.width,
+                                                       .is_signed = a.is_signed,
+                                                       .four_state = a.four_state},
+                               .width = a.width,
+                               .is_signed = a.is_signed,
+                               .four_state = a.four_state,
+                               .hvl_kind = ahk});
+            else
+              implicit_sup.arg_lvals.emplace_back(std::nullopt);
+          }
+        }
         ir_sub.body.push_back(std::make_unique<ir::IrStmt>(
             ir::IrStmt{.node = std::move(implicit_sup), .loc = ir_sub.loc}));
       }
@@ -326,7 +374,44 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     hn.kind = ir::HvlKind::kDynArray;
     SVPP_ASSIGN_OR_RETURN(hn.size_or_bound, LowerExpr(*ne.array_size, sidx, fb, nullptr, pkg_ctx));
   }
-  if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target); sl != nullptr) {
+  bool resolved_struct_new = false;
+  if (ne.array_size != nullptr) {
+    if (const auto schain = TryResolveStructMemberChain(lhs_ast, sidx, fb);
+        schain.has_value() && schain->leaf_field != nullptr &&
+        !schain->leaf_field->unpacked_dims.empty()) {
+      const lang::ResolvedStructField& lf = *schain->leaf_field;
+      resolved_struct_new = true;
+      hn.elem_width = (lf.packed_elem_width > 0u) ? lf.packed_elem_width : lf.width;
+      hn.elem_signed = lf.is_signed;
+      hn.elem_is_string = lf.is_string;
+      if (lf.unpacked_dims.size() >= 2u) {
+        const auto dk = lf.unpacked_dims[1].kind;
+        hn.elem_kind = (dk == lang::RangeDim::Kind::kQueue)         ? ir::HvlKind::kQueue
+                       : (dk == lang::RangeDim::Kind::kDynamic)     ? ir::HvlKind::kDynArray
+                       : (dk == lang::RangeDim::Kind::kAssociative) ? ir::HvlKind::kAssocArray
+                                                                    : ir::HvlKind::kNone;
+        hn.elem_is_handle = (hn.elem_kind != ir::HvlKind::kNone);
+        if (hn.elem_is_handle) {
+          hn.elem_width = 64u;
+          hn.elem_signed = false;
+        }
+      } else if (!lf.sub_fields.empty()) {
+        CollectEmbeddedStructHandles(lf.sub_fields, 0u, hn.elem_handle_offsets,
+                                     hn.elem_handle_kinds);
+        lang::ResolvedType elem_rt;
+        elem_rt.width = hn.elem_width;
+        elem_rt.is_signed = hn.elem_signed;
+        elem_rt.four_state = lf.four_state;
+        elem_rt.struct_fields = lf.sub_fields;
+        hn.elem_default_val = ComputeStructDefaultInit(nullptr, elem_rt, sidx, lf.name);
+      } else if (!hn.elem_is_string && lf.four_state) {
+        hn.elem_default_val = Logic4::AllX(hn.elem_width, hn.elem_signed);
+      }
+    }
+  }
+  if (resolved_struct_new) {
+    // Already populated from unpacked struct dynamic-array field.
+  } else if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target); sl != nullptr) {
     const ir::SimSignal& s = design_.signals[sl->signal.Index()];
     hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : s.hvl_kind;
     hn.class_id = s.class_id;
@@ -336,7 +421,22 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     hn.elem_signed = s.hvl_elem_signed;
     hn.elem_is_string = s.hvl_elem_is_string;
     hn.elem_is_handle = s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone;
+    hn.elem_kind = s.hvl_elem_kind;
     hn.elem_max_bound = s.elem_queue_capacity;
+    const lang::ResolvedType* srt = FindSignalType(sl->signal);
+    if (srt == nullptr && fb != nullptr) {
+      if (const auto sit = fb->static_types.find(s.name); sit != fb->static_types.end())
+        srt = &sit->second;
+    }
+    if (srt != nullptr && !srt->struct_fields.empty()) {
+      CollectEmbeddedStructHandles(srt->struct_fields, 0u, hn.elem_handle_offsets,
+                                   hn.elem_handle_kinds);
+      if (ne.array_size != nullptr && !hn.elem_is_handle && !hn.elem_is_string)
+        hn.elem_default_val = ComputeStructDefaultInit(nullptr, *srt, sidx, s.name);
+    } else if (ne.array_size != nullptr && !hn.elem_is_handle && !hn.elem_is_string &&
+               s.hvl_elem_four_state) {
+      hn.elem_default_val = Logic4::AllX(s.hvl_elem_width, s.hvl_elem_signed);
+    }
   } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
              ll != nullptr && fb != nullptr && ll->slot < fb->slots->size()) {
     const ir::LocalSlotMeta& lm = (*fb->slots)[ll->slot];
@@ -348,15 +448,27 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     hn.elem_signed = lm.hvl_elem_signed;
     hn.elem_is_string = lm.hvl_elem_is_string;
     hn.elem_is_handle = lm.class_id.IsValid() || lm.hvl_elem_kind != ir::HvlKind::kNone;
+    hn.elem_kind = lm.hvl_elem_kind;
     hn.elem_max_bound = lm.elem_queue_capacity;
+    hn.elem_handle_offsets = lm.embedded_handle_offsets;
+    hn.elem_handle_kinds = lm.embedded_handle_kinds;
+    if (ne.array_size != nullptr && !hn.elem_is_handle && !hn.elem_is_string) {
+      const auto tit = fb->type_by_name.find(lm.name);
+      if (tit != fb->type_by_name.end() && !tit->second.struct_fields.empty())
+        hn.elem_default_val = ComputeStructDefaultInit(nullptr, tit->second, sidx, lm.name);
+      else if (lm.hvl_elem_four_state)
+        hn.elem_default_val = Logic4::AllX(lm.hvl_elem_width, lm.hvl_elem_signed);
+    }
   } else if (const auto* ofl = ir::GetBoxedIf<ir::ObjFieldLval>(lhs.target); ofl != nullptr) {
     const ir::ClassFieldMeta* fmeta = nullptr;
+    const ir::SimClassDef* fowner = nullptr;
     if (const auto* mem = std::get_if<lang::MemberExpr>(&lhs_ast.node); mem != nullptr) {
       if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
           cdef != nullptr) {
         if (const auto fit = cdef->field_index.find(ofl->field_name);
             fit != cdef->field_index.end()) {
           fmeta = &cdef->fields[fit->second];
+          fowner = cdef;
         }
       }
     }
@@ -364,6 +476,7 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto fit = cdef.field_index.find(ofl->field_name); fit != cdef.field_index.end()) {
         fmeta = &cdef.fields[fit->second];
+        fowner = &cdef;
       }
     }
     if (lhs.class_id.IsValid() || lhs.hvl_kind != ir::HvlKind::kNone) {
@@ -382,7 +495,22 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
       hn.elem_signed = fmeta->elem_signed;
       hn.elem_is_string = fmeta->hvl_elem_is_string;
       hn.elem_is_handle = fmeta->class_id.IsValid() || fmeta->hvl_elem_kind != ir::HvlKind::kNone;
+      hn.elem_kind = fmeta->hvl_elem_kind;
       hn.elem_max_bound = fmeta->elem_queue_capacity;
+      hn.elem_handle_offsets = fmeta->embedded_handle_offsets;
+      hn.elem_handle_kinds = fmeta->embedded_handle_kinds;
+      if (ne.array_size != nullptr && !hn.elem_is_handle && !hn.elem_is_string) {
+        const lang::ResolvedType* frt = nullptr;
+        if (fowner != nullptr && fowner->id.Index() < class_field_types_.size()) {
+          if (const auto cfit = class_field_types_[fowner->id.Index()].find(ofl->field_name);
+              cfit != class_field_types_[fowner->id.Index()].end())
+            frt = &cfit->second;
+        }
+        if (frt != nullptr && !frt->struct_fields.empty())
+          hn.elem_default_val = ComputeStructDefaultInit(nullptr, *frt, sidx, ofl->field_name);
+        else if (fmeta->four_state)
+          hn.elem_default_val = Logic4::AllX(fmeta->elem_width, fmeta->elem_signed);
+      }
     }
   } else if (lhs.class_id.IsValid()) {
     hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : lhs.hvl_kind;
@@ -551,6 +679,115 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
   }
   return std::make_unique<ir::IrExpr>(
       ir::IrExpr{.node = std::make_unique<ir::HvlNewIrExpr>(std::move(hn)), .loc = loc});
+}
+
+Result<ir::IrExprPtr> Lowerer::LowerStructContainerIndexRead(
+    StructFieldChain chain, const std::vector<const lang::Expr*>& idxs, std::optional<size_t> sidx,
+    LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc) {
+  const lang::ResolvedStructField& lf = *chain.leaf_field;
+  auto dim_hk = [&](size_t d) -> ir::HvlKind {
+    if (d >= lf.unpacked_dims.size()) {
+      return lf.is_string ? ir::HvlKind::kString : ir::HvlKind::kNone;
+    }
+    const auto k = lf.unpacked_dims[d].kind;
+    return (k == lang::RangeDim::Kind::kQueue)         ? ir::HvlKind::kQueue
+           : (k == lang::RangeDim::Kind::kDynamic)     ? ir::HvlKind::kDynArray
+           : (k == lang::RangeDim::Kind::kAssociative) ? ir::HvlKind::kAssocArray
+                                                       : ir::HvlKind::kDynArray;
+  };
+  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr cur,
+                        LowerStructMemberChainRead(std::move(chain), sidx, fb, pkg_ctx, loc));
+  const size_t n = std::min(idxs.size(), lf.unpacked_dims.size());
+  for (size_t d = 0u; d < n; ++d) {
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*idxs[d], sidx, fb, nullptr, pkg_ctx));
+    const bool is_leaf = (d + 1u == lf.unpacked_dims.size());
+    cur = std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::HvlIndexReadIrExpr{.handle_expr = std::move(cur),
+                                       .kind = dim_hk(d),
+                                       .elem_kind = dim_hk(d + 1u),
+                                       .elem_is_real = is_leaf && lf.is_real,
+                                       .key_expr = std::move(ke)},
+        .loc = loc,
+    });
+  }
+  return cur;
+}
+
+void Lowerer::PropagateInterfaceVirtualFlags(size_t ci, std::vector<size_t>& chain) {
+  ir::SimClassDef& cdef = design_.classes[ci];
+  std::vector<size_t> iface_stack;
+  for (size_t anc : chain) {
+    for (const ClassId iid : design_.classes[anc].implemented_interfaces) {
+      if (iid.IsValid() && iid.Index() < design_.classes.size()) {
+        iface_stack.push_back(iid.Index());
+      }
+    }
+  }
+  std::unordered_set<size_t> visited;
+  while (!iface_stack.empty()) {
+    const size_t ii = iface_stack.back();
+    iface_stack.pop_back();
+    if (!visited.insert(ii).second || ii >= class_ast_by_id_.size()) {
+      continue;
+    }
+    if (const lang::ClassDecl* idecl = class_ast_by_id_[ii]; idecl != nullptr) {
+      for (const lang::SubprogramDecl& m : idecl->methods) {
+        if (m.name != "new") {
+          if (const auto ait = cdef.method_access.find(m.name); ait != cdef.method_access.end()) {
+            ait->second.is_virtual = true;
+          }
+        }
+      }
+    }
+    if (design_.classes[ii].base_class.IsValid()) {
+      iface_stack.push_back(design_.classes[ii].base_class.Index());
+    }
+    for (const ClassId sub_iid : design_.classes[ii].implemented_interfaces) {
+      if (sub_iid.IsValid() && sub_iid.Index() < design_.classes.size()) {
+        iface_stack.push_back(sub_iid.Index());
+      }
+    }
+  }
+}
+
+bool Lowerer::PopulateStructFieldCollectionLit(const lang::Expr& lhs_ast,
+                                               std::optional<size_t> sidx,
+                                               const LocalFrameBuilder* fb,
+                                               ir::CollectionLitIrExpr& clit,
+                                               lang::ResolvedType& elem_rt_out) {
+  const auto schain = TryResolveStructMemberChain(lhs_ast, sidx, fb);
+  if (!schain.has_value() || schain->leaf_field == nullptr ||
+      schain->leaf_field->unpacked_dims.empty()) {
+    return false;
+  }
+  const lang::ResolvedStructField& lf = *schain->leaf_field;
+  clit.elem_width = (lf.packed_elem_width > 0u) ? lf.packed_elem_width : lf.width;
+  clit.elem_signed = lf.is_signed;
+  clit.elem_four_state = lf.four_state;
+  clit.elem_is_string = lf.is_string;
+  if (lf.unpacked_dims[0].kind == lang::RangeDim::Kind::kAssociative) {
+    lang::RangeDim tmp;
+    tmp.kind = lang::RangeDim::Kind::kAssociative;
+    tmp.assoc_key_type = lf.unpacked_dims[0].assoc_key_type;
+    if (const auto aki = TryResolveAssocKeyDim(tmp, sidx); aki.has_value()) {
+      clit.key_is_string = aki->is_string;
+      clit.key_width = aki->key_width;
+      clit.key_signed = aki->key_signed;
+    }
+  }
+  if (lf.unpacked_dims.size() >= 2u) {
+    const auto dk = lf.unpacked_dims[1].kind;
+    clit.elem_kind = (dk == lang::RangeDim::Kind::kQueue)         ? ir::HvlKind::kQueue
+                     : (dk == lang::RangeDim::Kind::kDynamic)     ? ir::HvlKind::kDynArray
+                     : (dk == lang::RangeDim::Kind::kAssociative) ? ir::HvlKind::kAssocArray
+                                                                  : ir::HvlKind::kNone;
+    clit.elem_is_handle = (clit.elem_kind != ir::HvlKind::kNone);
+  } else if (!lf.sub_fields.empty()) {
+    elem_rt_out.struct_fields = lf.sub_fields;
+    CollectEmbeddedStructHandles(lf.sub_fields, 0u, clit.elem_handle_offsets,
+                                 clit.elem_handle_kinds);
+  }
+  return true;
 }
 
 }  // namespace svpp::frontend::detail

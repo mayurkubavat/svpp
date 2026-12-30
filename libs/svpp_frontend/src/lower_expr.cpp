@@ -130,40 +130,34 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           if (!node.scope_chain.empty() || !node.package_scope.empty()) {
             SVPP_RETURN_IF_ERROR(CheckClassScope(node, sidx, expr.loc));
             if (auto se = TryLowerScopedStaticExpr(node, sidx, expr.loc); se.has_value()) {
-              if (const auto cid = ResolveScopedClassTarget(node, sidx); cid.has_value()) {
+              if (const auto cid = ResolveScopedClassTarget(node, sidx, expr.loc); cid.has_value())
                 SVPP_RETURN_IF_ERROR(
                     CheckFieldAccess(design_.classes[cid->Index()], node.name, expr.loc));
-              }
-              if (*se != nullptr && std::holds_alternative<ir::SignalReadExpr>((*se)->node)) {
+              if (*se != nullptr && std::holds_alternative<ir::SignalReadExpr>((*se)->node))
                 MarkNonLocalRef();
-              }
               return std::move(*se);
             }
           }
           // Local `localparam`s, variables, arguments, and static locals in function/task/block.
           if (fb != nullptr && node.package_scope.empty() && node.scope_chain.empty()) {
             if (const auto pit = fb->local_val_params.find(node.name);
-                pit != fb->local_val_params.end()) {
+                pit != fb->local_val_params.end())
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = ir::ConstExpr{.value = pit->second}, .loc = expr.loc});
-            }
             if (const auto rit = fb->local_real_params.find(node.name);
-                rit != fb->local_real_params.end()) {
+                rit != fb->local_real_params.end())
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
                   .node = ir::ConstExpr{.value = Logic4::FromU64(
                                             64u, std::bit_cast<uint64_t>(rit->second), false),
                                         .is_real = true},
                   .loc = expr.loc});
-            }
             if (const auto sit = fb->local_str_params.find(node.name);
-                sit != fb->local_str_params.end()) {
+                sit != fb->local_str_params.end())
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = ir::StringConstExpr{.value = sit->second}, .loc = expr.loc});
-            }
             if (const auto ait = fb->local_array_params.find(node.name);
-                ait != fb->local_array_params.end()) {
+                ait != fb->local_array_params.end())
               return LowerClassConstArrayToCollection(ait->second, expr.loc);
-            }
             if (const auto lit = fb->slot_by_name.find(node.name); lit != fb->slot_by_name.end()) {
               const ir::LocalSlotMeta& meta = (*fb->slots)[lit->second];
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
@@ -512,15 +506,31 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = ir::SignalReadExpr{.signal = sfit->second}, .loc = expr.loc});
             }
-            // IEEE 1800-2023 §8.10 / §13.5.5: Paren-less zero-arg static method call on handle.
             if (!cdef->field_index.contains(node.member)) {
+              const std::vector<lang::ExprPtr> no_args;
+              const std::vector<std::string> no_names;
               SVPP_ASSIGN_OR_RETURN(const std::optional<uint32_t> static_id,
                                     TryResolveStaticMethodOnHandle(node, sidx, fb, expr.loc));
               if (static_id.has_value()) {
-                ir::FuncCallIrExpr fc;
-                fc.subprogram_id = *static_id;
+                ir::FuncCallIrExpr fc{.subprogram_id = *static_id};
+                SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*static_id, no_args, no_names, sidx, fb,
+                                                          pkg_ctx, expr.loc, fc.args,
+                                                          fc.arg_lvals));
                 return std::make_unique<ir::IrExpr>(
                     ir::IrExpr{.node = std::move(fc), .loc = expr.loc});
+              }
+              if (const auto nv_id = ResolveStaticMethodTarget(*cdef, node.member); nv_id) {
+                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr obj_e,
+                                      LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
+                ir::HvlMethodCallIrExpr mc{.receiver = std::move(obj_e),
+                                           .method = node.member,
+                                           .static_subprogram_id = *nv_id};
+                SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*nv_id, no_args, no_names, sidx, fb,
+                                                          pkg_ctx, expr.loc, mc.args, mc.arg_lvals,
+                                                          &mc.default_arg_mask));
+                return std::make_unique<ir::IrExpr>(
+                    ir::IrExpr{.node = std::make_unique<ir::HvlMethodCallIrExpr>(std::move(mc)),
+                               .loc = expr.loc});
               }
             }
           }

@@ -15,13 +15,14 @@
 namespace svpp::frontend::detail {
 
 std::optional<ClassId> Lowerer::ResolveScopedClassTarget(const lang::IdentExpr& id,
-                                                         std::optional<size_t> sidx) const {
-  return ResolveScopedClassChain(id.scope_chain, id.package_scope, sidx);
+                                                         std::optional<size_t> sidx,
+                                                         SourceLoc loc) const {
+  return ResolveScopedClassChain(id.scope_chain, id.package_scope, sidx, loc);
 }
 
 std::optional<ClassId> Lowerer::ResolveScopedClassChain(
     const std::vector<lang::ScopeSegment>& scope_chain, std::string_view package_scope,
-    std::optional<size_t> sidx) const {
+    std::optional<size_t> sidx, SourceLoc loc) const {
   std::vector<const lang::ScopeSegment*> segs;
   segs.reserve(scope_chain.size() + 1u);
   for (const lang::ScopeSegment& seg : scope_chain) {
@@ -242,24 +243,26 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
     const bool in_own_cls = current_class_.IsValid() &&
                             current_class_.Index() < class_ast_by_id_.size() &&
                             class_ast_by_id_[current_class_.Index()] == fcls;
-    if (fcls != nullptr && !fcls->params.empty() && !in_own_cls &&
-        AllClassParamsHaveDefaults(*fcls) && IsUnspecializedTemplate(*found_cid)) {
-      const std::string canon = FormatCanonicalClassSpecName(
-          design_.classes[found_cid->Index()].name, *fcls, class_param_envs_[found_cid->Index()]);
-      if (const auto sit = design_.class_by_name.find(canon); sit != design_.class_by_name.end()) {
-        found_cid = sit->second;
+    const bool explicit_empty_spec = in_own_cls && loc.line != 0u && class_syntax_indexed_ &&
+                                     !bare_class_scopes_.contains({loc.file, loc.line, loc.column});
+    if (fcls && !fcls->params.empty() && IsUnspecializedTemplate(*found_cid)) {
+      if (in_own_cls && !explicit_empty_spec)
+        found_cid = current_class_;
+      else if (AllClassParamsHaveDefaults(*fcls)) {
+        const std::string canon = FormatCanonicalClassSpecName(
+            design_.classes[found_cid->Index()].name, *fcls, class_param_envs_[found_cid->Index()]);
+        if (const auto sit = design_.class_by_name.find(canon); sit != design_.class_by_name.end())
+          found_cid = sit->second;
       }
     }
   }
   ClassId cur = *found_cid;
   ++idx;
-
   // Walk nested typedef segments (`alu_tx::type_id::create`).
   while (idx < segs.size()) {
     const std::string& mem = segs[idx]->name;
     std::optional<ClassId> next;
-    ClassId probe = cur;
-    for (uint32_t guard = 0; guard < 32u && probe.IsValid(); ++guard) {
+    for (ClassId probe = cur; probe.IsValid(); probe = design_.classes[probe.Index()].base_class) {
       if (probe.Index() < class_param_envs_.size()) {
         const ClassParamEnv& penv = class_param_envs_[probe.Index()];
         if (const auto tdit = penv.typedefs.find(mem); tdit != penv.typedefs.end()) {
@@ -269,22 +272,20 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
             break;
           }
           if (const size_t hash_pos = tdit->second.type_name.find('#');
-              hash_pos != std::string::npos) {
+              hash_pos != std::string::npos)
             if (const auto bit =
                     design_.class_by_name.find(tdit->second.type_name.substr(0, hash_pos));
                 bit != design_.class_by_name.end()) {
               next = bit->second;
               break;
             }
-          }
         }
-        if (const auto tpit = penv.type_params.find(mem); tpit != penv.type_params.end()) {
+        if (const auto tpit = penv.type_params.find(mem); tpit != penv.type_params.end())
           if (const auto nit = design_.class_by_name.find(tpit->second.type_name);
               nit != design_.class_by_name.end()) {
             next = nit->second;
             break;
           }
-        }
       }
       if (probe.Index() < design_.classes.size()) {
         const std::string nested_base = design_.classes[probe.Index()].name + "::" + mem;
@@ -292,18 +293,15 @@ std::optional<ClassId> Lowerer::ResolveScopedClassChain(
             segs[idx]->param_args.empty()
                 ? nested_base
                 : ResolveClassSpecMangledName(nested_base, segs[idx]->param_args, sidx);
-        if (const auto ncid = LookupClassByName(nested_key, sidx); ncid.has_value()) {
+        if (const auto ncid = LookupClassByName(nested_key, sidx)) {
           next = ncid;
           break;
         }
       }
-      probe = design_.classes[probe.Index()].base_class;
     }
-    if (!next.has_value()) {
+    if (!next)
       return std::nullopt;
-    }
-    cur = *next;
-    ++idx;
+    cur = *next, ++idx;
   }
   return cur;
 }
@@ -330,7 +328,7 @@ std::optional<ir::IrExprPtr> Lowerer::TryLowerScopedStaticExpr(const lang::Ident
     return std::make_unique<ir::IrExpr>(
         ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(32u, true)}, .loc = loc});
   };
-  const auto cid = ResolveScopedClassTarget(id, sidx);
+  const auto cid = ResolveScopedClassTarget(id, sidx, loc);
   if (!cid.has_value()) {
     return try_dependent_template_member();
   }
@@ -384,22 +382,16 @@ std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocArrayExpr(
     const lang::Expr& expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
     const std::string& pkg_ctx) const {
   auto from_sig = [](const ir::SimSignal& s) -> std::optional<AssocKeyInfo> {
-    if (s.hvl_kind != ir::HvlKind::kAssocArray) {
+    if (s.hvl_kind != ir::HvlKind::kAssocArray)
       return std::nullopt;
-    }
-    return AssocKeyInfo{.is_string = s.hvl_key_is_string,
-                        .key_class_id = s.hvl_key_class_id,
-                        .key_enum_id = s.hvl_key_enum_id,
-                        .elem_kind = s.hvl_elem_kind};
+    return AssocKeyInfo{s.hvl_key_is_string, s.hvl_key_width,   s.hvl_key_signed,
+                        s.hvl_key_class_id,  s.hvl_key_enum_id, s.hvl_elem_kind};
   };
   auto from_field = [](const ir::ClassFieldMeta& fm) -> std::optional<AssocKeyInfo> {
-    if (fm.hvl_kind != ir::HvlKind::kAssocArray) {
+    if (fm.hvl_kind != ir::HvlKind::kAssocArray)
       return std::nullopt;
-    }
-    return AssocKeyInfo{.is_string = fm.hvl_key_is_string,
-                        .key_class_id = fm.hvl_key_class_id,
-                        .key_enum_id = fm.hvl_key_enum_id,
-                        .elem_kind = fm.hvl_elem_kind};
+    return AssocKeyInfo{fm.hvl_key_is_string, fm.hvl_key_width,   fm.hvl_key_signed,
+                        fm.hvl_key_class_id,  fm.hvl_key_enum_id, fm.hvl_elem_kind};
   };
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
     if (!id->scope_chain.empty() || !id->package_scope.empty()) {
@@ -414,10 +406,8 @@ std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocArrayExpr(
       if (const auto it = fb->slot_by_name.find(id->name); it != fb->slot_by_name.end()) {
         const ir::LocalSlotMeta& m = (*fb->slots)[it->second];
         if (m.hvl_kind == ir::HvlKind::kAssocArray) {
-          return AssocKeyInfo{.is_string = m.hvl_key_is_string,
-                              .key_class_id = m.hvl_key_class_id,
-                              .key_enum_id = m.hvl_key_enum_id,
-                              .elem_kind = m.hvl_elem_kind};
+          return AssocKeyInfo{m.hvl_key_is_string, m.hvl_key_width,   m.hvl_key_signed,
+                              m.hvl_key_class_id,  m.hvl_key_enum_id, m.hvl_elem_kind};
         }
         return std::nullopt;
       }

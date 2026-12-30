@@ -254,3 +254,125 @@ Logic4 ApplySliceWrite(const Logic4& current, const Logic4& rhs, int64_t lsb, ui
 }
 
 }  // namespace svpp::sim::detail
+
+namespace svpp::sim {
+
+bool Kernel::Impl::TryWriteBackSliceHandle(const ir::SimDesign& design, StateBuffer& state,
+                                           const ir::IrExpr& expr, uint32_t handle,
+                                           std::vector<Logic4>& locals, uint64_t now,
+                                           ProcessId driver) {
+  const ir::IrExpr* cur = &expr;
+  int64_t total_lsb = 0;
+  bool saw_slice = false;
+  for (uint32_t guard = 0u; guard < 32u && cur != nullptr; ++guard) {
+    if (const auto* tn = std::get_if<ir::TernaryIrExpr>(&cur->node)) {
+      if (!tn->cond || !EvalExpr(design, state, *tn->cond, locals, now, 0).logic.IsTrue()) {
+        return false;
+      }
+      cur = tn->then_expr.get();
+      continue;
+    }
+    if (const auto* sl = std::get_if<ir::SliceIrExpr>(&cur->node)) {
+      if (!sl->lsb_expr || !sl->base) {
+        return false;
+      }
+      const EvalVal lv = EvalExpr(design, state, *sl->lsb_expr, locals, now, 0);
+      if (!lv.logic.IsKnown()) {
+        return false;
+      }
+      total_lsb +=
+          static_cast<int64_t>(lv.logic.Resize(64, lv.logic.IsSigned()).ToU64().value_or(0));
+      saw_slice = true;
+      cur = sl->base.get();
+      continue;
+    }
+    break;
+  }
+  if (!saw_slice || cur == nullptr || total_lsb < 0) {
+    return false;
+  }
+  const Logic4 hbits = Logic4::FromU64(64u, handle, false);
+  if (const auto* sr = std::get_if<ir::SignalReadExpr>(&cur->node)) {
+    const SignalId rs = ResolveActiveSignal(sr->signal);
+    const auto old = state.ReadDriven(rs);
+    if (!old.has_value()) {
+      return false;
+    }
+    CommitSignalWrite(design, state, rs, detail::ApplySliceWrite(*old, hbits, total_lsb, 64u),
+                      driver);
+    return true;
+  }
+  if (const auto* lr = std::get_if<ir::LocalReadExpr>(&cur->node)) {
+    if (active_ref_bindings_ != nullptr && lr->slot < active_ref_bindings_->size() &&
+        (*active_ref_bindings_)[lr->slot].has_value()) {
+      const ir::OptionalBox<ir::BitSliceTarget> sl(
+          ir::BitSliceTarget{.lsb = static_cast<uint32_t>(total_lsb), .width = 64u});
+      WriteRefBinding(design, state, *(*active_ref_bindings_)[lr->slot], sl, hbits, std::nullopt,
+                      locals, now, driver);
+      return true;
+    }
+    const Logic4 old = ReadLocalSlot(lr->slot, locals);
+    WriteLocalLval(ir::LocalLval{.slot = lr->slot,
+                                 .width = old.Width(),
+                                 .is_signed = old.IsSigned(),
+                                 .four_state = true},
+                   detail::ApplySliceWrite(old, hbits, total_lsb, 64u), locals, design, state, now,
+                   0);
+    return true;
+  }
+  if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&cur->node)) {
+    const auto oh = static_cast<uint32_t>(
+        EvalExpr(design, state, *of->obj_expr, locals, now, 0).logic.ToU64().value_or(0));
+    auto* obj = hvl_heap.GetObject(ObjectId(oh));
+    if (!obj || obj->class_id.Index() >= design.classes.size()) {
+      return false;
+    }
+    const auto& cdef = design.classes[obj->class_id.Index()];
+    const auto fit = cdef.field_index.find(of->field_name);
+    if (fit == cdef.field_index.end() || fit->second >= obj->fields.size()) {
+      return false;
+    }
+    const auto& fm = cdef.fields[fit->second];
+    const Logic4 old = obj->fields[fit->second].bits.Resize(fm.width, fm.is_signed);
+    obj->fields[fit->second] =
+        HvlValue::FromLogic(detail::ApplySliceWrite(old, hbits, total_lsb, 64u));
+    return true;
+  }
+  if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&cur->node)) {
+    const ArrayId ra = ResolveActiveArray(ar->array);
+    if (!ra.IsValid() || ra.Index() >= design.arrays.size()) {
+      return false;
+    }
+    const auto lin =
+        EvalArrayLinearIndex(design, state, design.arrays[ra.Index()], ar->indices, locals, now, 0);
+    if (!lin.has_value()) {
+      return false;
+    }
+    CommitArrayWrite(state, ra, *lin, hbits, total_lsb, 64u);
+    return true;
+  }
+  if (const auto* hr = std::get_if<ir::HvlIndexReadIrExpr>(&cur->node)) {
+    uint32_t oh = 0u;
+    if (hr->handle_expr) {
+      oh = static_cast<uint32_t>(
+          EvalExpr(design, state, *hr->handle_expr, locals, now, 0).logic.ToU64().value_or(0));
+    } else if (hr->handle_sig.IsValid()) {
+      oh = static_cast<uint32_t>(state.ReadEffective(ResolveActiveSignal(hr->handle_sig))
+                                     .value_or(Logic4::Zero(64))
+                                     .ToU64()
+                                     .value_or(0));
+    } else if (hr->local_slot.has_value()) {
+      oh = static_cast<uint32_t>(ReadLocalSlot(*hr->local_slot, locals).ToU64().value_or(0));
+    }
+    if (oh == 0u || !hr->key_expr) {
+      return false;
+    }
+    const EvalVal okv = EvalExpr(design, state, *hr->key_expr, locals, now, 0);
+    CommitHvlContainerIndexWrite(hr->kind, oh, okv, hbits, hbits, std::nullopt, ir::HvlKind::kNone,
+                                 total_lsb, 64u, {0, -1});
+    return true;
+  }
+  return false;
+}
+
+}  // namespace svpp::sim

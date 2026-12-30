@@ -227,6 +227,11 @@ struct TemplateSlotValidator {
               if (!n) {
                 return;
               }
+              if (n->static_subprogram_id.has_value() &&
+                  *n->static_subprogram_id >= d.subprograms.size()) {
+                ok = false;
+                return;
+              }
               WalkExpr(n->receiver.get(), depth + 1u);
               WalkArgs(n->args, n->arg_lvals, depth);
             },
@@ -431,6 +436,11 @@ struct TemplateSlotValidator {
                      if (!n) {
                        return;
                      }
+                     if (n->static_subprogram_id.has_value() &&
+                         *n->static_subprogram_id >= d.subprograms.size()) {
+                       ok = false;
+                       return;
+                     }
                      WalkExpr(n->receiver.get(), depth + 1u);
                      if (n->receiver_lval) {
                        WalkLval(*n->receiver_lval, depth + 1u);
@@ -504,6 +514,19 @@ struct TemplateSlotValidator {
 }  // namespace
 
 Status ValidateDeserializedTemplateSlots(const ir::SimDesign& d) {
+  for (const ir::SimSignal& s : d.signals) {
+    if (s.embedded_handle_kinds.size() > s.embedded_handle_offsets.size()) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "signal embedded_handle_kinds exceeds offsets in IR cache"));
+    }
+    const uint64_t bound_w = (s.hvl_kind != ir::HvlKind::kNone) ? s.hvl_elem_width : s.width;
+    for (uint32_t off : s.embedded_handle_offsets) {
+      if (static_cast<uint64_t>(off) + 64u > bound_w) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "signal embedded_handle_offset out of bounds in IR cache"));
+      }
+    }
+  }
   for (const ir::SimScope& sc : d.scopes) {
     for (SignalId sid : sc.template_sig_table) {
       if (sid.IsValid() && (ir::IsTemplateSignalSlot(sid) || sid.Index() >= d.signals.size())) {

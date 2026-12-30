@@ -528,36 +528,30 @@ Status Lowerer::ValidateAlwaysFfMultiDrivers() const {
 Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::optional<size_t> sidx,
                                           const LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                           SourceLoc loc) const {
-  if (node.array_expr == nullptr || node.loop_vars.empty()) {
+  if (node.array_expr == nullptr || node.loop_vars.empty())
     return OkStatus();
-  }
   const size_t nvars = node.loop_vars.size();
   std::optional<size_t> max_dims;
   size_t prefix_depth = 0u;
   const lang::Expr* target_e = node.array_expr.get();
   while (const auto* ix = std::get_if<lang::IndexExpr>(&target_e->node)) {
-    if (ix->base == nullptr) {
+    if (ix->base == nullptr)
       break;
-    }
     ++prefix_depth;
     target_e = ix->base.get();
   }
 
   auto field_max_dims = [](const ir::ClassFieldMeta& fm) -> std::optional<size_t> {
-    if (!fm.unpacked_dims.empty()) {
+    if (!fm.unpacked_dims.empty())
       return fm.unpacked_dims.size() + fm.packed_dim_count;
-    }
     if (fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
         fm.hvl_kind == ir::HvlKind::kDynArray || fm.hvl_kind == ir::HvlKind::kAssocArray ||
-        fm.hvl_kind == ir::HvlKind::kString) {
+        fm.hvl_kind == ir::HvlKind::kString)
       return ((fm.hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u) + fm.packed_dim_count;
-    }
-    if (fm.packed_dim_count > 0u) {
+    if (fm.packed_dim_count > 0u)
       return fm.packed_dim_count;
-    }
-    if (fm.hvl_kind != ir::HvlKind::kNone || fm.is_real || fm.width <= 1u) {
+    if (fm.hvl_kind != ir::HvlKind::kNone || fm.is_real || fm.width <= 1u)
       return 0u;
-    }
     return std::nullopt;
   };
 
@@ -644,28 +638,32 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
   } else if (const auto* mem = std::get_if<lang::MemberExpr>(&target_e->node);
              mem != nullptr && mem->base != nullptr) {
     const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
-    if (cdef == nullptr) {
+    if (cdef == nullptr)
       cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
-    }
     if (cdef != nullptr) {
-      if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
+      if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end())
         max_dims = field_max_dims(cdef->fields[fit->second]);
+    }
+    if (!max_dims.has_value()) {
+      if (const auto ch = TryResolveStructMemberChain(*target_e, sidx, fb);
+          ch.has_value() && ch->leaf_field != nullptr) {
+        const auto& lf = *ch->leaf_field;
+        max_dims = (lf.unpacked_dims.empty() && lf.is_string)
+                       ? 1u
+                       : (lf.unpacked_dims.size() + lf.packed_dims.size());
       }
     }
   }
   if (!max_dims.has_value()) {
     if (const auto assoc = TryResolveAssocArrayExpr(*target_e, sidx, fb, pkg_ctx);
-        assoc.has_value()) {
+        assoc.has_value())
       max_dims = (assoc->elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
-    }
   }
   if (!max_dims.has_value()) {
     if (const auto* id = std::get_if<lang::IdentExpr>(&target_e->node); id != nullptr) {
-      int64_t left = 0;
-      int64_t right = 0;
-      if (TryResolveConstArrayForeachBounds(*id, sidx, fb, pkg_ctx, left, right)) {
-        max_dims = 1u;
-      }
+      std::vector<std::pair<int64_t, int64_t>> bounds;
+      if (TryResolveConstArrayForeachDims(*id, sidx, fb, pkg_ctx, bounds))
+        max_dims = bounds.size();
     }
   }
 

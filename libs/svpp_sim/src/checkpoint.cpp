@@ -55,7 +55,7 @@ namespace {
 constexpr std::array<uint8_t, 16> kCkptMagic = {
     'S', 'V', 'P', 'P', '_', 'C', 'K', 'P', 'T', '_', 'V', '1', 0, 0, 0, 0,
 };
-constexpr uint32_t kCkptVersion = 4u;
+constexpr uint32_t kCkptVersion = 5u;
 constexpr uint64_t kMaxCkptHeaderJsonBytes = 1024ULL * 1024ULL;
 constexpr uint64_t kMaxCkptPayloadBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kCkptFramingOverheadBytes = 16ULL + 4ULL + 4ULL + 8ULL + 8ULL;

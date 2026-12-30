@@ -382,6 +382,8 @@ void Lowerer::RegisterAllClassDefinitions() {
         bool is_array = false;
         bool is_dyn_array = false;
         bool key_is_str = false;
+        uint32_t key_w = 0u;
+        bool key_sg = true;
         ClassId key_cid = ClassId::Invalid();
         std::optional<uint32_t> key_eid;
         const bool elem_is_str = (frt.kind == lang::BaseTypeKind::kString);
@@ -419,11 +421,15 @@ void Lowerer::RegisterAllClassDefinitions() {
           } else if (const auto aki = TryResolveAssocKeyDim(ud, owner_sidx); aki.has_value()) {
             cfd.kind = ir::HvlKind::kAssocArray;
             cfd.key_is_string = aki->is_string;
+            cfd.key_width = aki->key_width;
+            cfd.key_signed = aki->key_signed;
             cfd.key_class_id = aki->key_class_id;
             cfd.key_enum_id = aki->key_enum_id;
             if (d == 0u) {
               hk = ir::HvlKind::kAssocArray;
               key_is_str = aki->is_string;
+              key_w = aki->key_width;
+              key_sg = aki->key_signed;
               key_cid = aki->key_class_id;
               key_eid = aki->key_enum_id;
             }
@@ -515,11 +521,8 @@ void Lowerer::RegisterAllClassDefinitions() {
         const std::optional<uint32_t> feid =
             (!is_array && hk == ir::HvlKind::kNone) ? RegisterEnumType(frt) : std::nullopt;
         std::vector<uint32_t> embedded_offs;
-        for (const lang::ResolvedStructField& sf : frt.struct_fields) {
-          if (sf.width == 64u && !sf.is_real && !sf.is_void) {
-            embedded_offs.push_back(sf.lsb_offset);
-          }
-        }
+        std::vector<ir::HvlKind> embedded_kinds;
+        CollectEmbeddedStructHandles(frt.struct_fields, 0u, embedded_offs, embedded_kinds);
         const ir::HvlKind leaf_hk = ClassifyHvlKind(frt, {});
         auto elem_kind = LookupInnerElemHvlKind(f.type, f.unpacked_dims, std::nullopt);
         if (elem_kind == ir::HvlKind::kNone && fm_udims.size() >= 2u) {
@@ -575,6 +578,8 @@ void Lowerer::RegisterAllClassDefinitions() {
             .elem_width = frt.width,
             .elem_signed = frt.is_signed,
             .hvl_key_is_string = key_is_str,
+            .hvl_key_width = key_w,
+            .hvl_key_signed = key_sg,
             .hvl_key_class_id = key_cid,
             .hvl_key_enum_id = key_eid,
             .hvl_elem_is_string = elem_is_str,
@@ -588,6 +593,7 @@ void Lowerer::RegisterAllClassDefinitions() {
             .init_str = std::move(f_init_str),
             .init_new = f_init_new,
             .embedded_handle_offsets = std::move(embedded_offs),
+            .embedded_handle_kinds = std::move(embedded_kinds),
             .unpacked_dims = std::move(fm_udims),
             .packed_dim_count = packed_dim_count,
             .elem_msb = frt.msb,
@@ -608,6 +614,8 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
                                std::optional<size_t> sidx) {
   ir::HvlKind hk = ClassifyHvlKind(rt, {}, sidx);
   bool key_is_str = false;
+  uint32_t key_w = 0u;
+  bool key_sg = true;
   ClassId key_cid = ClassId::Invalid();
   std::optional<uint32_t> key_eid;
   const bool elem_is_str = (rt.kind == lang::BaseTypeKind::kString);
@@ -620,9 +628,11 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
       hk = ir::HvlKind::kQueue;
     } else if (ud.kind == lang::RangeDim::Kind::kDynamic) {
       hk = ir::HvlKind::kDynArray;
-    } else if (const auto aki = TryResolveAssocKeyDim(ud); aki.has_value()) {
+    } else if (const auto aki = TryResolveAssocKeyDim(ud, sidx); aki.has_value()) {
       hk = ir::HvlKind::kAssocArray;
       key_is_str = aki->is_string;
+      key_w = aki->key_width;
+      key_sg = aki->key_signed;
       key_cid = aki->key_class_id;
       key_eid = aki->key_enum_id;
     } else {
@@ -662,6 +672,8 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   meta.hvl_elem_signed = rt.is_signed;
   meta.hvl_elem_four_state = rt.four_state;
   meta.hvl_key_is_string = key_is_str;
+  meta.hvl_key_width = key_w;
+  meta.hvl_key_signed = key_sg;
   meta.hvl_key_class_id = key_cid;
   meta.hvl_key_enum_id = key_eid;
   meta.hvl_elem_is_string = elem_is_str;
@@ -671,11 +683,8 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   meta.fixed_array_size = fixed_arr_sz;
   meta.fixed_array_lo = fixed_arr_lo;
   meta.fixed_array_descending = fixed_arr_desc;
-  for (const lang::ResolvedStructField& sf : rt.struct_fields) {
-    if (sf.width == 64u && !sf.is_real && !sf.is_void) {
-      meta.embedded_handle_offsets.push_back(sf.lsb_offset);
-    }
-  }
+  CollectEmbeddedStructHandles(rt.struct_fields, 0u, meta.embedded_handle_offsets,
+                               meta.embedded_handle_kinds);
   return slot;
 }
 

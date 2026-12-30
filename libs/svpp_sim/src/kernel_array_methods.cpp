@@ -115,6 +115,23 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
     }
   }
 
+  const bool sync_outer = (caller_locals_for_calls_ == &locals);
+  const bool outer_is_proc = sync_outer && current_proc_.IsValid() &&
+                             current_proc_.Index() < procs.size() &&
+                             caller_locals_for_calls_ == &procs[current_proc_.Index()].locals;
+  std::vector<Logic4>* outer_non_proc =
+      (sync_outer && !outer_is_proc) ? caller_locals_for_calls_ : nullptr;
+  auto current_outer = [&]() -> std::vector<Logic4>* {
+    if (!sync_outer) {
+      return nullptr;
+    }
+    if (outer_is_proc) {
+      return (current_proc_.IsValid() && current_proc_.Index() < procs.size())
+                 ? &procs[current_proc_.Index()].locals
+                 : nullptr;
+    }
+    return outer_non_proc;
+  };
   std::vector<Logic4> eval_locals = locals;
   const size_t needed = std::max(am.item_slot, am.index_slot) + 1u;
   if (am.with_expr != nullptr && eval_locals.size() < needed) {
@@ -125,13 +142,33 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
     if (am.with_expr == nullptr) {
       return EvalVal{.is_string = e.val.is_string, .logic = e.val.bits, .str = e.val.str};
     }
+    if (auto* outer = current_outer(); outer != nullptr) {
+      const size_t sync_n = std::min(outer->size(), eval_locals.size());
+      for (size_t k = 0u; k < sync_n; ++k) {
+        if (k != am.item_slot && k != am.index_slot) {
+          eval_locals[k] = (*outer)[k];
+        }
+      }
+    }
     eval_locals[am.item_slot] =
         e.val.is_string ? Logic4::FromU64(64u, InternLocalString(e.val.str), false) : e.val.bits;
     eval_locals[am.index_slot] = am.index_is_string
                                      ? Logic4::FromU64(64u, InternLocalString(e.str_key), false)
                                      : Logic4::FromI64(32u, e.sv_index, true);
-    const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &eval_locals);
-    return EvalExpr(design, state, *am.with_expr, eval_locals, now, rec_depth + 1);
+    std::vector<Logic4>* saved_caller = caller_locals_for_calls_;
+    caller_locals_for_calls_ = &eval_locals;
+    EvalVal res = EvalExpr(design, state, *am.with_expr, eval_locals, now, rec_depth + 1);
+    std::vector<Logic4>* live_outer = current_outer();
+    caller_locals_for_calls_ = outer_is_proc ? live_outer : saved_caller;
+    if (live_outer != nullptr) {
+      const size_t sync_n = std::min(live_outer->size(), eval_locals.size());
+      for (size_t k = 0u; k < sync_n; ++k) {
+        if (k != am.item_slot && k != am.index_slot) {
+          (*live_outer)[k] = eval_locals[k];
+        }
+      }
+    }
+    return res;
   };
 
   // Reductions (`sum`, `product`, `and`, `or`, `xor`).
@@ -326,6 +363,8 @@ void Kernel::Impl::ExecArrayMethodStmt(const ir::SimDesign& design, StateBuffer&
     if (am.with_expr != nullptr && locals.size() < needed) {
       locals.resize(needed, Logic4::Zero(32, true));
     }
+    const Logic4 saved_item = (am.with_expr != nullptr) ? locals[am.item_slot] : Logic4::Zero(1);
+    const Logic4 saved_idx = (am.with_expr != nullptr) ? locals[am.index_slot] : Logic4::Zero(1);
     struct KeyedElem {
       HvlValue elem;
       HvlValue key;
@@ -340,10 +379,15 @@ void Kernel::Impl::ExecArrayMethodStmt(const ir::SimDesign& design, StateBuffer&
                                    : elems[i].bits;
         locals[am.index_slot] =
             Logic4::FromI64(32u, fixed_left + static_cast<int64_t>(i) * fixed_step, true);
+        const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &locals);
         const EvalVal kv = EvalExpr(design, state, *am.with_expr, locals, now, rec_depth + 1);
         key = kv.is_string ? HvlValue::FromString(kv.str) : HvlValue::FromLogic(kv.logic);
       }
       keyed.push_back(KeyedElem{.elem = std::move(elems[i]), .key = std::move(key)});
+    }
+    if (am.with_expr != nullptr) {
+      locals[am.item_slot] = saved_item;
+      locals[am.index_slot] = saved_idx;
     }
     const bool desc = (am.kind == ir::ArrayMethodKind::kRsort);
     std::ranges::stable_sort(keyed, [desc](const KeyedElem& a, const KeyedElem& b) {

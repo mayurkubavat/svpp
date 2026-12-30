@@ -684,13 +684,23 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
     const EvalVal ev = EvalExpr(design, state, *e, locals, now, rec_depth + 1, clit.elem_width);
     if (clit.elem_is_string || ev.is_string) {
       vals.push_back(HvlValue::FromString(ev.str));
+    } else if (clit.elem_kind == ir::HvlKind::kQueue || clit.elem_kind == ir::HvlKind::kDynArray ||
+               clit.elem_kind == ir::HvlKind::kAssocArray || !clit.elem_handle_kinds.empty()) {
+      vals.push_back(PrepareContainerElemWrite(clit.elem_kind, 0u, clit.elem_handle_offsets,
+                                               clit.elem_handle_kinds,
+                                               ResolveReceiverHvlKind(design, ev, *e), ev.logic,
+                                               clit.elem_width, clit.elem_signed, true));
     } else {
       append_logic(ev.logic);
     }
   }
   uint32_t h = 0u;
+  const bool elem_is_h = clit.elem_is_handle || (clit.elem_kind != ir::HvlKind::kNone);
   if (clit.kind == ir::HvlKind::kAssocArray) {
-    h = hvl_heap.AllocAssocArray(clit.elem_width, clit.elem_signed, clit.key_is_string);
+    h = hvl_heap.AllocAssocArray(clit.elem_width, clit.elem_signed, clit.key_is_string, elem_is_h,
+                                 false, clit.elem_handle_offsets, clit.elem_is_string, 0u,
+                                 clit.elem_kind, clit.elem_handle_kinds, clit.key_width,
+                                 clit.key_signed, clit.elem_four_state);
     if (auto* aa = hvl_heap.GetAssocArray(h)) {
       if (clit.key_is_string) {
         for (size_t i = 0; i < vals.size() && i < clit.assoc_str_keys.size(); ++i) {
@@ -703,7 +713,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
       } else {
         for (size_t i = 0; i < vals.size() && i < clit.assoc_keys.size(); ++i) {
           if (const auto key = clit.assoc_keys[i]; key.has_value()) {
-            aa->int_map.insert_or_assign(*key, std::move(vals[i]));
+            const int64_t norm_k = aa->NormalizeIntKey(Logic4::FromI64(64u, *key, true));
+            aa->int_map.insert_or_assign(norm_k, std::move(vals[i]));
           } else {
             aa->default_value = std::move(vals[i]);
           }
@@ -711,12 +722,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
       }
     }
   } else if (clit.kind == ir::HvlKind::kDynArray) {
-    h = hvl_heap.AllocDynArray(clit.elem_width, clit.elem_signed, clit.elem_is_string);
+    h = hvl_heap.AllocDynArray(clit.elem_width, clit.elem_signed, clit.elem_is_string, 0u,
+                               clit.elem_four_state, 0, false, elem_is_h, clit.elem_handle_offsets,
+                               0u, clit.elem_kind, clit.elem_handle_kinds);
     if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
       da->elems = std::move(vals);
     }
   } else {
-    h = hvl_heap.AllocQueue(clit.elem_width, clit.elem_signed, clit.elem_is_string);
+    h = hvl_heap.AllocQueue(clit.elem_width, clit.elem_signed, clit.elem_is_string, 0u, elem_is_h,
+                            clit.elem_handle_offsets, 0u, clit.elem_kind, clit.elem_handle_kinds);
     if (auto* q = hvl_heap.GetQueue(h); q != nullptr) {
       for (HvlValue& v : vals) {
         q->elems.push_back(std::move(v));

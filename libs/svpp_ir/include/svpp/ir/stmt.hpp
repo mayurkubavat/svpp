@@ -707,6 +707,7 @@ struct HvlMethodCallIrStmt {
   std::vector<IrExprPtr> args;            ///< Positional arguments.
   std::vector<std::optional<IrLvalue>> arg_lvals;  ///< Optional out/inout/ref lvalues.
   uint64_t default_arg_mask = 0;  ///< Bit i set iff `args[i]` came from callee default.
+  std::optional<uint32_t> static_subprogram_id;  ///< Non-virtual static dispatch target (§8.20).
 };
 
 /// @brief Clocking cycle delay statement `##cycles body` (IEEE 1800-2023 §14.11).

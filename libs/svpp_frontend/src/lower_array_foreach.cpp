@@ -3,6 +3,8 @@
  * @brief `foreach` loop lowering across fixed arrays, constant unpacked-array localparams,
  * HVL containers, associative arrays, class fields, and packed vectors (IEEE 1800-2023 §12.7.3).
  */
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <optional>
@@ -47,56 +49,40 @@ void AppendExplicitPackedBounds(const lang::ResolvedType* rt,
 
 bool CollectEnclosingLocalVars(const lang::Stmt* stmt, const lang::ForeachStmt* target,
                                std::vector<const lang::VarDecl*>& out) {
-  if (stmt == nullptr) {
+  if (stmt == nullptr)
     return false;
-  }
+  auto visit_scoped = [&](const auto& vars, const auto& children) {
+    const size_t saved = out.size();
+    for (const lang::VarDecl& lv : vars)
+      out.push_back(&lv);
+    for (const lang::StmtPtr& s : children)
+      if (CollectEnclosingLocalVars(s.get(), target, out))
+        return true;
+    out.resize(saved);
+    return false;
+  };
   return std::visit(
       [&](const auto& n) -> bool {
         using T = std::decay_t<decltype(n)>;
         if constexpr (std::is_same_v<T, lang::ForeachStmt>) {
           return (&n == target) || CollectEnclosingLocalVars(n.body.get(), target, out);
         } else if constexpr (std::is_same_v<T, lang::BlockStmt>) {
-          const size_t saved = out.size();
-          for (const lang::VarDecl& lv : n.local_vars) {
-            out.push_back(&lv);
-          }
-          for (const lang::StmtPtr& s : n.stmts) {
-            if (CollectEnclosingLocalVars(s.get(), target, out)) {
-              return true;
-            }
-          }
-          out.resize(saved);
-          return false;
+          return visit_scoped(n.local_vars, n.stmts);
         } else if constexpr (std::is_same_v<T, lang::ForkStmt>) {
-          const size_t saved = out.size();
-          for (const lang::VarDecl& lv : n.locals) {
-            out.push_back(&lv);
-          }
-          for (const lang::StmtPtr& b : n.branches) {
-            if (CollectEnclosingLocalVars(b.get(), target, out)) {
-              return true;
-            }
-          }
-          out.resize(saved);
-          return false;
+          return visit_scoped(n.locals, n.branches);
         } else if constexpr (std::is_same_v<T, lang::IfStmt>) {
           return CollectEnclosingLocalVars(n.then_branch.get(), target, out) ||
                  CollectEnclosingLocalVars(n.else_branch.get(), target, out);
         } else if constexpr (std::is_same_v<T, lang::CaseStmt>) {
-          for (const lang::CaseItem& ci : n.items) {
-            if (CollectEnclosingLocalVars(ci.body.get(), target, out)) {
-              return true;
-            }
-          }
-          return false;
+          return std::ranges::any_of(n.items, [&](const lang::CaseItem& ci) {
+            return CollectEnclosingLocalVars(ci.body.get(), target, out);
+          });
         } else if constexpr (std::is_same_v<T, lang::ForStmt>) {
           const size_t saved = out.size();
-          for (const lang::VarDecl& iv : n.init_vars) {
+          for (const lang::VarDecl& iv : n.init_vars)
             out.push_back(&iv);
-          }
-          if (CollectEnclosingLocalVars(n.body.get(), target, out)) {
+          if (CollectEnclosingLocalVars(n.body.get(), target, out))
             return true;
-          }
           out.resize(saved);
           return false;
         } else if constexpr (std::is_same_v<T, lang::WhileStmt> ||
@@ -215,22 +201,6 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
   int_rt.width = 32;
   int_rt.is_signed = true;
 
-  // Constant unpacked-array `localparam`/`parameter` target (class, package, `$unit`, or module).
-  if (const auto* id = std::get_if<lang::IdentExpr>(&node.array_expr->node); id != nullptr) {
-    int64_t left = 0;
-    int64_t right = 0;
-    if (TryResolveConstArrayForeachBounds(*id, sidx, fb, pkg_ctx, left, right)) {
-      std::optional<uint32_t> dim_slot;
-      if (!node.loop_vars[0].empty()) {
-        dim_slot = fb->AddSlot(node.loop_vars[0], int_rt, Logic4::Zero(32, true));
-      }
-      SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr cur_body, LowerStmt(*node.body, sidx, fb, pkg_ctx));
-      frame_guard.Restore();
-      return dim_slot.has_value() ? build_fixed_for(*dim_slot, left, right, std::move(cur_body))
-                                  : std::move(cur_body);
-    }
-  }
-
   size_t prefix_depth = 0u;
   const lang::Expr* root_e = node.array_expr.get();
   while (const auto* ix = std::get_if<lang::IndexExpr>(&root_e->node)) {
@@ -241,18 +211,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     root_e = ix->base.get();
   }
 
-  auto lower_sim_array = [&](ArrayId aid, size_t start_dim,
-                             const lang::ResolvedType* elem_rt) -> Result<ir::IrStmtPtr> {
-    const ir::SimArray& sim_arr = design_.arrays[aid.Index()];
-    std::vector<std::pair<int64_t, int64_t>> bounds;
-    bounds.reserve(sim_arr.dims.size() + 2u);
-    for (const ir::ArrayDimInfo& d : sim_arr.dims) {
-      bounds.emplace_back(d.left, d.right);
-    }
-    if (elem_rt == nullptr) {
-      elem_rt = FindArrayElemType(aid);
-    }
-    AppendExplicitPackedBounds(elem_rt, bounds);
+  auto lower_fixed_bounds = [&](const std::vector<std::pair<int64_t, int64_t>>& bounds,
+                                size_t start_dim) -> Result<ir::IrStmtPtr> {
     const size_t avail = (bounds.size() > start_dim) ? (bounds.size() - start_dim) : 0u;
     const size_t ndims = std::min(effective_ndims, avail);
     std::vector<std::optional<uint32_t>> dim_slots(ndims, std::nullopt);
@@ -271,6 +231,29 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
       }
     }
     return cur_body;
+  };
+
+  // Constant unpacked-array `localparam`/`parameter` target (class, package, `$unit`, or module).
+  if (const auto* id = std::get_if<lang::IdentExpr>(&root_e->node); id != nullptr) {
+    std::vector<std::pair<int64_t, int64_t>> bounds;
+    if (TryResolveConstArrayForeachDims(*id, sidx, fb, pkg_ctx, bounds)) {
+      return lower_fixed_bounds(bounds, prefix_depth);
+    }
+  }
+
+  auto lower_sim_array = [&](ArrayId aid, size_t start_dim,
+                             const lang::ResolvedType* elem_rt) -> Result<ir::IrStmtPtr> {
+    const ir::SimArray& sim_arr = design_.arrays[aid.Index()];
+    std::vector<std::pair<int64_t, int64_t>> bounds;
+    bounds.reserve(sim_arr.dims.size() + 2u);
+    for (const ir::ArrayDimInfo& d : sim_arr.dims) {
+      bounds.emplace_back(d.left, d.right);
+    }
+    if (elem_rt == nullptr) {
+      elem_rt = FindArrayElemType(aid);
+    }
+    AppendExplicitPackedBounds(elem_rt, bounds);
+    return lower_fixed_bounds(bounds, start_dim);
   };
 
   // IEEE 1800-2023 §12.7.3: Fixed-size unpacked arrays (`SimArray`), including sub-indexed
@@ -313,6 +296,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     int64_t left = 0;
     int64_t right = 0;
     bool key_is_string = false;
+    uint32_t key_width = 0u;
+    bool key_signed = true;
     ClassId key_class_id = ClassId::Invalid();
     std::optional<uint32_t> key_enum_id;
   };
@@ -348,6 +333,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
       dim_specs.push_back(
           ForeachDimSpec{.kind = ir::HvlKind::kAssocArray,
                          .key_is_string = aki.has_value() ? aki->is_string : false,
+                         .key_width = aki.has_value() ? aki->key_width : 0u,
+                         .key_signed = aki.has_value() ? aki->key_signed : true,
                          .key_class_id = aki.has_value() ? aki->key_class_id : ClassId::Invalid(),
                          .key_enum_id = aki.has_value() ? aki->key_enum_id : std::nullopt});
     } else {
@@ -365,6 +352,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     } else if (const auto aki = TryResolveAssocKeyDim(ud, sidx); aki.has_value()) {
       dim_specs.push_back(ForeachDimSpec{.kind = ir::HvlKind::kAssocArray,
                                          .key_is_string = aki->is_string,
+                                         .key_width = aki->key_width,
+                                         .key_signed = aki->key_signed,
                                          .key_class_id = aki->key_class_id,
                                          .key_enum_id = aki->key_enum_id});
     } else {
@@ -490,41 +479,44 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     }
   }
   auto push_hvl_dim = [&](ir::HvlKind hk, uint32_t sz, int64_t lo, bool desc, bool kstr,
-                          ClassId kcid, std::optional<uint32_t> keid, ir::HvlKind elem_hk) {
-    ForeachDimSpec ds{.kind = hk, .key_is_string = kstr, .key_class_id = kcid, .key_enum_id = keid};
-    if (hk == ir::HvlKind::kDynArray) {
+                          uint32_t kw, bool ksgn, ClassId kcid, std::optional<uint32_t> keid,
+                          ir::HvlKind elem_hk) {
+    ForeachDimSpec ds{.kind = hk,
+                      .key_is_string = kstr,
+                      .key_width = kw,
+                      .key_signed = ksgn,
+                      .key_class_id = kcid,
+                      .key_enum_id = keid};
+    if (hk == ir::HvlKind::kDynArray)
       set_fixed_bounds(ds, sz, lo, desc);
-    }
     dim_specs.push_back(std::move(ds));
-    if (elem_hk != ir::HvlKind::kNone) {
+    if (elem_hk != ir::HvlKind::kNone)
       dim_specs.push_back(ForeachDimSpec{.kind = elem_hk});
-    }
   };
   auto push_hvl_or_packed = [&](ir::HvlKind hk, uint32_t sz, int64_t lo, bool desc, bool kstr,
-                                ClassId kcid, std::optional<uint32_t> keid, ir::HvlKind elem_hk,
-                                const lang::ResolvedType* rt, uint32_t w, int32_t msb, int32_t lsb,
-                                std::string_view local_name = {}) {
+                                uint32_t kw, bool ksgn, ClassId kcid, std::optional<uint32_t> keid,
+                                ir::HvlKind elem_hk, const lang::ResolvedType* rt, uint32_t w,
+                                int32_t msb, int32_t lsb, std::string_view local_name = {}) {
     if (hk != ir::HvlKind::kNone) {
       if (!local_name.empty() && try_push_local_ast_udims(local_name, rt))
         return;
       if (prefix_depth == 0u)
-        push_hvl_dim(hk, sz, lo, desc, kstr, kcid, keid, elem_hk);
+        push_hvl_dim(hk, sz, lo, desc, kstr, kw, ksgn, kcid, keid, elem_hk);
       else if (prefix_depth == 1u && elem_hk != ir::HvlKind::kNone)
         dim_specs.push_back(ForeachDimSpec{.kind = elem_hk});
       const size_t nu = (elem_hk != ir::HvlKind::kNone) ? 2u : 1u;
       push_packed_dims(rt, (prefix_depth > nu) ? (prefix_depth - nu) : 0u);
-    } else if (rt != nullptr) {
+    } else if (rt != nullptr)
       push_packed_dims(rt, prefix_depth);
-    } else if (prefix_depth == 0u && (w > 1u || msb != 0 || lsb != 0)) {
+    else if (prefix_depth == 0u && (w > 1u || msb != 0 || lsb != 0))
       dim_specs.push_back(ForeachDimSpec{
           .kind = ir::HvlKind::kNone, .has_fixed_bounds = true, .left = msb, .right = lsb});
-    }
   };
   auto push_sig_dims = [&](const ir::SimSignal& s, const lang::ResolvedType* srt,
                            std::string_view local_name = {}) {
     push_hvl_or_packed(s.hvl_kind, s.fixed_array_size, s.fixed_array_lo, s.fixed_array_descending,
-                       s.hvl_key_is_string, s.hvl_key_class_id, s.hvl_key_enum_id, s.hvl_elem_kind,
-                       srt, s.width, s.msb, s.lsb, local_name);
+                       s.hvl_key_is_string, s.hvl_key_width, s.hvl_key_signed, s.hvl_key_class_id,
+                       s.hvl_key_enum_id, s.hvl_elem_kind, srt, s.width, s.msb, s.lsb, local_name);
   };
   bool resolved_dims = false;
   if (fm != nullptr) {
@@ -534,7 +526,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
       for (size_t d = prefix_depth; d < fm->unpacked_dims.size(); ++d) {
         const ir::ClassFieldDim& fd = fm->unpacked_dims[d];
         push_hvl_dim(fd.kind, fd.fixed_size, fd.fixed_lo, fd.fixed_descending, fd.key_is_string,
-                     fd.key_class_id, fd.key_enum_id, ir::HvlKind::kNone);
+                     fd.key_width, fd.key_signed, fd.key_class_id, fd.key_enum_id,
+                     ir::HvlKind::kNone);
       }
     } else if (fm->is_array || fm->hvl_kind == ir::HvlKind::kQueue ||
                fm->hvl_kind == ir::HvlKind::kDynArray || fm->hvl_kind == ir::HvlKind::kAssocArray ||
@@ -543,7 +536,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
       if (prefix_depth == 0u)
         push_hvl_dim(fm->is_array ? ir::HvlKind::kDynArray : fm->hvl_kind, fm->fixed_array_size,
                      fm->fixed_array_lo, fm->fixed_array_descending, fm->hvl_key_is_string,
-                     fm->hvl_key_class_id, fm->hvl_key_enum_id, fm->hvl_elem_kind);
+                     fm->hvl_key_width, fm->hvl_key_signed, fm->hvl_key_class_id,
+                     fm->hvl_key_enum_id, fm->hvl_elem_kind);
       else if (prefix_depth == 1u && fm->hvl_elem_kind != ir::HvlKind::kNone)
         dim_specs.push_back(ForeachDimSpec{.kind = fm->hvl_elem_kind});
     }
@@ -569,6 +563,24 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
                                            .left = fm->elem_msb,
                                            .right = fm->elem_lsb});
     }
+  } else if (const auto chain = TryResolveStructMemberChain(*root_e, sidx, fb);
+             chain.has_value() && chain->leaf_field != nullptr) {
+    resolved_dims = true;
+    const lang::ResolvedStructField& lf = *chain->leaf_field;
+    for (size_t d = prefix_depth; d < lf.unpacked_dims.size(); ++d) {
+      push_resolved_udim(lf.unpacked_dims[d]);
+    }
+    if (lf.unpacked_dims.empty() && lf.is_string && prefix_depth == 0u) {
+      dim_specs.push_back(ForeachDimSpec{.kind = ir::HvlKind::kString});
+    }
+    const size_t nu = lf.unpacked_dims.size();
+    const size_t pskip = (prefix_depth > nu) ? (prefix_depth - nu) : 0u;
+    for (size_t p = pskip; p < lf.packed_dims.size(); ++p) {
+      dim_specs.push_back(ForeachDimSpec{.kind = ir::HvlKind::kNone,
+                                         .has_fixed_bounds = true,
+                                         .left = lf.packed_dims[p].first,
+                                         .right = lf.packed_dims[p].second});
+    }
   } else if (const auto* id = std::get_if<lang::IdentExpr>(&root_e->node);
              id != nullptr && id->scope_chain.empty() && id->package_scope.empty()) {
     if (const auto lit = fb->slot_by_name.find(id->name);
@@ -577,10 +589,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
       const ir::LocalSlotMeta& lm = (*fb->slots)[lit->second];
       const auto tit = fb->type_by_name.find(id->name);
       push_hvl_or_packed(lm.hvl_kind, lm.fixed_array_size, lm.fixed_array_lo,
-                         lm.fixed_array_descending, lm.hvl_key_is_string, lm.hvl_key_class_id,
-                         lm.hvl_key_enum_id, lm.hvl_elem_kind,
-                         (tit != fb->type_by_name.end()) ? &tit->second : nullptr, lm.width,
-                         static_cast<int32_t>(lm.width) - 1, 0, id->name);
+                         lm.fixed_array_descending, lm.hvl_key_is_string, lm.hvl_key_width,
+                         lm.hvl_key_signed, lm.hvl_key_class_id, lm.hvl_key_enum_id,
+                         lm.hvl_elem_kind, (tit != fb->type_by_name.end()) ? &tit->second : nullptr,
+                         lm.width, static_cast<int32_t>(lm.width) - 1, 0, id->name);
     } else if (const auto stit = fb->static_signals.find(id->name);
                stit != fb->static_signals.end() && stit->second.Index() < design_.signals.size()) {
       resolved_dims = true;
@@ -613,10 +625,20 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     }
   }
   if (!resolved_dims) {
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&root_e->node);
+        mem != nullptr && mem->base != nullptr) {
+      if (const ScopeBinding b = ResolveHierOrIfaceMemberBinding(*mem->base, mem->member, sidx, fb);
+          b.signal.has_value()) {
+        push_sig_dims(design_.signals[b.signal->Index()], b.type);
+        resolved_dims = true;
+      }
+    }
+  }
+  if (!resolved_dims) {
     if (const auto assoc = TryResolveAssocArrayExpr(*node.array_expr, sidx, fb, pkg_ctx);
         assoc.has_value()) {
-      push_hvl_dim(ir::HvlKind::kAssocArray, 0u, 0, false, assoc->is_string, assoc->key_class_id,
-                   assoc->key_enum_id, assoc->elem_kind);
+      push_hvl_dim(ir::HvlKind::kAssocArray, 0u, 0, false, assoc->is_string, assoc->key_width,
+                   assoc->key_signed, assoc->key_class_id, assoc->key_enum_id, assoc->elem_kind);
     } else if (const auto* sr = std::get_if<ir::SignalReadExpr>(&arr_e->node);
                sr != nullptr && sr->signal.IsValid() &&
                sr->signal.Index() < design_.signals.size()) {
@@ -626,15 +648,24 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
       const ir::LocalSlotMeta& lm = (*fb->slots)[lr->slot];
       const auto tit = fb->type_by_name.find(lm.name);
       push_hvl_or_packed(lm.hvl_kind, lm.fixed_array_size, lm.fixed_array_lo,
-                         lm.fixed_array_descending, lm.hvl_key_is_string, lm.hvl_key_class_id,
-                         lm.hvl_key_enum_id, lm.hvl_elem_kind,
-                         (tit != fb->type_by_name.end()) ? &tit->second : nullptr, lm.width,
-                         static_cast<int32_t>(lm.width) - 1, 0);
+                         lm.fixed_array_descending, lm.hvl_key_is_string, lm.hvl_key_width,
+                         lm.hvl_key_signed, lm.hvl_key_class_id, lm.hvl_key_enum_id,
+                         lm.hvl_elem_kind, (tit != fb->type_by_name.end()) ? &tit->second : nullptr,
+                         lm.width, static_cast<int32_t>(lm.width) - 1, 0);
     }
   }
-  while (dim_specs.size() < effective_ndims) {
-    dim_specs.push_back(
-        ForeachDimSpec{.kind = dim_specs.empty() ? ir::HvlKind::kDynArray : ir::HvlKind::kQueue});
+  if (dim_specs.size() < effective_ndims) {
+    if (dim_specs.empty()) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kElaboration,
+          "foreach target is not an array or iterable type (IEEE 1800-2023 §12.7.3)", loc));
+    }
+    return std::unexpected(Error::Make(
+        ErrorCode::kElaboration,
+        fmt::format("foreach specifies {} loop variables, exceeding array's {} dimension(s) "
+                    "(IEEE 1800-2023 §12.7.3)",
+                    effective_ndims, dim_specs.size()),
+        loc));
   }
 
   constexpr std::string_view kOmitDynErr =
@@ -664,31 +695,24 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
       lang::ResolvedType krt;
       ir::HvlKind khk = ir::HvlKind::kNone;
       ClassId kcid = ClassId::Invalid();
+      uint32_t kw = 64u;
       bool ksgn = true;
       if (ds.key_is_string) {
         krt.kind = lang::BaseTypeKind::kString;
-        krt.width = 64u;
-        krt.is_signed = false;
-        khk = ir::HvlKind::kString;
-        ksgn = false;
+        krt.width = 64u, krt.is_signed = false, khk = ir::HvlKind::kString, ksgn = false;
       } else if (ds.key_class_id.IsValid() && ds.key_class_id.Index() < design_.classes.size()) {
         krt.kind = lang::BaseTypeKind::kNamed;
         krt.type_name = design_.classes[ds.key_class_id.Index()].name;
-        krt.width = 64u;
-        krt.is_signed = false;
-        khk = ir::HvlKind::kClassObject;
-        kcid = ds.key_class_id;
-        ksgn = false;
+        krt.width = 64u, krt.is_signed = false, khk = ir::HvlKind::kClassObject;
+        kcid = ds.key_class_id, ksgn = false;
       } else {
-        krt.kind = lang::BaseTypeKind::kInt;
-        krt.width = 64u;
-        krt.is_signed = true;
+        kw = (ds.key_width > 0u) ? ds.key_width : 64u;
+        ksgn = (ds.key_width > 0u) ? ds.key_signed : true;
+        krt.kind = (kw == 64u) ? lang::BaseTypeKind::kLongint : lang::BaseTypeKind::kInt;
+        krt.width = kw, krt.is_signed = ksgn;
       }
-      dim_slots[d] = fb->AddSlot(vname, krt, Logic4::Zero(64u, ksgn), khk, kcid, ds.key_enum_id);
-      slot_widths[d] = 64u;
-      slot_signed[d] = ksgn;
-      slot_hk[d] = khk;
-      slot_cid[d] = kcid;
+      dim_slots[d] = fb->AddSlot(vname, krt, Logic4::Zero(kw, ksgn), khk, kcid, ds.key_enum_id);
+      slot_widths[d] = kw, slot_signed[d] = ksgn, slot_hk[d] = khk, slot_cid[d] = kcid;
     } else {
       dim_slots[d] = fb->AddSlot(vname, int_rt, Logic4::Zero(32u, true));
     }

@@ -599,6 +599,8 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
       bool key_is_str = false;
       ClassId key_cid = ClassId::Invalid();
       std::optional<uint32_t> key_eid;
+      uint32_t key_w = 0u;
+      bool key_sg = true;
       uint32_t fixed_arr_sz = 0u;
       int64_t fixed_arr_lo = 0;
       bool fixed_arr_desc = false;
@@ -611,6 +613,8 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
         } else if (const auto aki = TryResolveAssocKeyDim(ud); aki.has_value()) {
           hk = ir::HvlKind::kAssocArray;
           key_is_str = aki->is_string;
+          key_w = aki->key_width;
+          key_sg = aki->key_signed;
           key_cid = aki->key_class_id;
           key_eid = aki->key_enum_id;
         } else if (!is_unit && ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
@@ -670,6 +674,8 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
           .class_id = cid,
           .enum_id = (hk == ir::HvlKind::kNone) ? RegisterEnumType(rt) : std::nullopt,
           .hvl_key_is_string = key_is_str,
+          .hvl_key_width = key_w,
+          .hvl_key_signed = key_sg,
           .hvl_key_class_id = key_cid,
           .hvl_key_enum_id = key_eid,
           .hvl_elem_is_string = (rt.kind == lang::BaseTypeKind::kString),

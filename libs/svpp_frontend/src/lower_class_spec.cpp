@@ -687,8 +687,31 @@ ClassId Lowerer::ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) {
         spec_id.IsValid())
       return spec_id;
   }
-  if (const auto bit = LookupClassByName(resolved.base_name, std::nullopt); bit.has_value())
+  if (const auto bit = LookupClassByName(resolved.base_name, std::nullopt); bit.has_value()) {
+    if (bit->Index() < class_ast_by_id_.size() && bit->Index() < class_param_envs_.size()) {
+      const lang::ClassDecl* bcls = class_ast_by_id_[bit->Index()];
+      if (bcls != nullptr && !bcls->params.empty() && IsUnspecializedTemplate(*bit) &&
+          AllClassParamsHaveDefaults(*bcls)) {
+        const std::string& bname = design_.classes[bit->Index()].name;
+        const std::string canon =
+            FormatCanonicalClassSpecName(bname, *bcls, class_param_envs_[bit->Index()]);
+        if (const auto sit = design_.class_by_name.find(canon); sit != design_.class_by_name.end())
+          return sit->second;
+        if (is_concrete) {
+          const size_t prev_n = design_.classes.size();
+          lang::ClassSpecialization spec;
+          spec.base_class_name = bname;
+          InstantiateClassSpecialization(canon, spec);
+          for (size_t ni = prev_n; ni < design_.classes.size(); ++ni)
+            PopulateClassLocalParamsAndTypedefs(design_.classes[ni].id, *class_ast_by_id_[ni]);
+          if (const auto sit = design_.class_by_name.find(canon);
+              sit != design_.class_by_name.end())
+            return sit->second;
+        }
+      }
+    }
     return *bit;
+  }
   if (const size_t hash_pos = resolved.base_name.find("#("); hash_pos != std::string::npos) {
     const std::string tmpl = resolved.base_name.substr(0, hash_pos);
     if (const auto bit = design_.class_by_name.find(tmpl); bit != design_.class_by_name.end())
@@ -698,8 +721,9 @@ ClassId Lowerer::ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) {
 }
 
 std::optional<ir::IrLvalue> Lowerer::TryLowerScopedStaticLval(const lang::IdentExpr& id,
-                                                              std::optional<size_t> sidx) const {
-  const auto cid = ResolveScopedClassTarget(id, sidx);
+                                                              std::optional<size_t> sidx,
+                                                              SourceLoc loc) const {
+  const auto cid = ResolveScopedClassTarget(id, sidx, loc);
   if (!cid.has_value()) {
     return std::nullopt;
   }
@@ -725,8 +749,9 @@ std::optional<ir::IrLvalue> Lowerer::TryLowerScopedStaticLval(const lang::IdentE
 }
 
 std::optional<uint32_t> Lowerer::TryResolveScopedClassMethod(const lang::IdentExpr& id,
-                                                             std::optional<size_t> sidx) const {
-  const auto cid = ResolveScopedClassTarget(id, sidx);
+                                                             std::optional<size_t> sidx,
+                                                             SourceLoc loc) const {
+  const auto cid = ResolveScopedClassTarget(id, sidx, loc);
   if (!cid.has_value()) {
     return std::nullopt;
   }

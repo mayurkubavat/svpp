@@ -590,6 +590,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                            .str = LookupLocalString(sid),
                            .runtime_hvl_kind = ir::HvlKind::kString};
           }
+          if (node.hvl_kind != ir::HvlKind::kNone) {
+            return EvalVal{.logic = std::move(sl), .runtime_hvl_kind = node.hvl_kind};
+          }
           return scalar(std::move(sl));
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           const std::optional<uint32_t> hint =

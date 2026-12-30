@@ -298,6 +298,11 @@ Result<ir::IrExprPtr> Lowerer::LowerStructMemberChainRead(StructFieldChain chain
   const bool is_scalar = (chain.leaf_field != nullptr && chain.leaf_field->unpacked_dims.empty());
   const bool is_real = is_scalar && chain.leaf_field->is_real;
   const bool is_string = is_scalar && chain.leaf_field->is_string;
+  const ir::HvlKind sf_hk = (chain.leaf_field != nullptr)
+                                ? StructFieldContainerHvlKind(*chain.leaf_field)
+                                : ir::HvlKind::kNone;
+  const bool is_container = (sf_hk == ir::HvlKind::kQueue || sf_hk == ir::HvlKind::kDynArray ||
+                             sf_hk == ir::HvlKind::kAssocArray);
   FlattenedStructOffset flat{.static_oob = chain.static_oob, .static_lsb = chain.lsb_offset};
   if (!chain.index_hops.empty() && !flat.static_oob) {
     SVPP_ASSIGN_OR_RETURN(
@@ -314,12 +319,13 @@ Result<ir::IrExprPtr> Lowerer::LowerStructMemberChainRead(StructFieldChain chain
       .node = ir::SliceIrExpr{.base = std::move(base_e),
                               .lsb_expr = std::move(lsb_e),
                               .width = chain.width,
-                              .result_signed = chain.is_signed,
+                              .result_signed = !is_container && chain.is_signed,
                               .base_lsb = 0,
                               .base_descending = true,
                               .raw_zero_based = true,
                               .is_real = is_real,
                               .is_string = is_string,
+                              .hvl_kind = is_container ? sf_hk : ir::HvlKind::kNone,
                               .tag_check = std::move(chain.tag_check)},
       .loc = loc,
   });
@@ -367,8 +373,16 @@ Result<ir::IrLvalue> Lowerer::LowerStructMemberChainLval(const StructFieldChain&
   root_lv.four_state = chain.four_state;
   const bool is_scalar = (chain.leaf_field != nullptr && chain.leaf_field->unpacked_dims.empty());
   root_lv.is_real = is_scalar && chain.leaf_field->is_real;
-  if (is_scalar && chain.leaf_field->is_string) {
-    root_lv.hvl_kind = ir::HvlKind::kString;
+  if (chain.leaf_field != nullptr) {
+    const ir::HvlKind sf_hk = StructFieldContainerHvlKind(*chain.leaf_field);
+    if (sf_hk != ir::HvlKind::kNone) {
+      root_lv.hvl_kind = sf_hk;
+      if (sf_hk != ir::HvlKind::kString) {
+        root_lv.is_signed = false;
+        root_lv.four_state = false;
+        root_lv.is_real = false;
+      }
+    }
   }
   return root_lv;
 }
@@ -430,6 +444,9 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerStructFieldIndexRead(
     }));
   }
   if (!HasFixedUnpackedDims(lf)) {
+    const ir::HvlKind ck = StructFieldContainerHvlKind(lf);
+    if (ck == ir::HvlKind::kQueue || ck == ir::HvlKind::kDynArray || ck == ir::HvlKind::kAssocArray)
+      return LowerStructContainerIndexRead(std::move(*chain), idxs, sidx, fb, pkg_ctx, expr.loc);
     return std::nullopt;
   }
   std::vector<uint64_t> strides;
@@ -613,6 +630,9 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerStructFieldIndexLval(
   }
 
   if (!HasFixedUnpackedDims(lf)) {
+    const ir::HvlKind ck = StructFieldContainerHvlKind(lf);
+    if (ck == ir::HvlKind::kQueue || ck == ir::HvlKind::kDynArray || ck == ir::HvlKind::kAssocArray)
+      return LowerStructContainerIndexLval(*chain, idxs, sidx, fb, loc);
     return std::nullopt;
   }
   std::vector<uint64_t> strides;

@@ -252,6 +252,8 @@ struct SimSignal {
   std::optional<uint32_t> covergroup_id;  ///< Covergroup definition ID for `kCovergroup`.
   std::optional<uint32_t> enum_id;        ///< Enum definition ID when declared with an enum type.
   bool hvl_key_is_string = false;         ///< For `kAssocArray`: true if keyed by `string`.
+  uint32_t hvl_key_width = 0;             ///< For `kAssocArray`: integral key width (`0` = `[*]`).
+  bool hvl_key_signed = true;             ///< For `kAssocArray`: integral key signedness.
   ClassId hvl_key_class_id = ClassId::Invalid();  ///< For `kAssocArray`: class key type.
   std::optional<uint32_t> hvl_key_enum_id;        ///< For `kAssocArray`: enum key type.
   bool hvl_elem_is_string = false;                ///< True if container element type is `string`.
@@ -272,6 +274,11 @@ struct SimSignal {
   NetId backing_net = NetId::Invalid();           ///< Multi-driver `SimNet` backing this signal.
   /// Shared canonical packed struct member descriptors (`nullptr` for non-struct signals).
   std::shared_ptr<const std::vector<StructFieldInfo>> struct_fields;
+  /// Bit offsets of 64-bit embedded handles inside unpacked struct signals/elements (for GC/clone).
+  std::vector<uint32_t> embedded_handle_offsets;
+  /// Container kinds parallel to `embedded_handle_offsets` (non-`kNone` for deep-cloned
+  /// containers).
+  std::vector<HvlKind> embedded_handle_kinds;
   SourceLoc loc = SourceLoc::Unknown();  ///< Declaration source location.
   bool is_real = false;          ///< True for IEEE-754 `real`/`shortreal`/`realtime` variables.
   bool is_shortreal = false;     ///< True for 32-bit IEEE-754 `shortreal`.
@@ -455,6 +462,8 @@ struct LocalSlotMeta {
   bool hvl_elem_signed = true;                    ///< Element signedness for HVL container locals.
   bool hvl_elem_four_state = false;               ///< Element 4-state flag for container locals.
   bool hvl_key_is_string = false;                 ///< True for string-keyed associative arrays.
+  uint32_t hvl_key_width = 0;                     ///< Integral assoc key width (`0` = `[*]`).
+  bool hvl_key_signed = true;                     ///< Integral assoc key signedness.
   ClassId hvl_key_class_id = ClassId::Invalid();  ///< Class key type for class-keyed assoc arrays.
   std::optional<uint32_t> hvl_key_enum_id;        ///< Enum key type for enum-keyed assoc arrays.
   bool hvl_elem_is_string = false;                ///< True when container elements are `string`.
@@ -468,6 +477,7 @@ struct LocalSlotMeta {
   Logic4 init_val = Logic4::Zero(32, true);       ///< Default initialization value.
   std::string init_str;                           ///< Default string initializer for `kString`.
   std::vector<uint32_t> embedded_handle_offsets;  ///< Bit LSBs of 64-bit string/handle fields.
+  std::vector<HvlKind> embedded_handle_kinds;     ///< Container kinds parallel to handle offsets.
 };
 
 /// @brief IEEE 1800-2023 §8.18 / §8.19 access control qualifiers on a class member.
@@ -476,6 +486,7 @@ struct ClassMemberAccess {
   bool is_protected = false;    ///< True for `protected` class members.
   bool is_const = false;        ///< True for IEEE 1800-2023 §8.19 `const` class property.
   bool has_const_init = false;  ///< True for global `const` with declaration initializer.
+  bool is_virtual = false;      ///< True for `virtual` (or inherited virtual) methods (§8.20).
   ClassId owner_class = ClassId::Invalid();  ///< Declaring class that owns access visibility.
 };
 
@@ -487,6 +498,8 @@ struct ClassFieldDim {
   bool fixed_descending = false;  ///< True when fixed-size range is descending.
   uint32_t queue_capacity = 0;    ///< Bounded queue capacity (`bound + 1`, `0`=inf).
   bool key_is_string = false;     ///< For `kAssocArray`: true if keyed by `string`.
+  uint32_t key_width = 0;         ///< For `kAssocArray`: integral key width (`0` = `[*]`).
+  bool key_signed = true;         ///< For `kAssocArray`: integral key signedness.
   ClassId key_class_id = ClassId::Invalid();  ///< For `kAssocArray`: class key type.
   std::optional<uint32_t> key_enum_id;        ///< For `kAssocArray`: enum key type.
 };
@@ -514,6 +527,8 @@ struct ClassFieldMeta {
   uint32_t elem_width = 32;                       ///< Element bit width for array fields.
   bool elem_signed = true;                        ///< Element signedness for array fields.
   bool hvl_key_is_string = false;                 ///< True for string-keyed assoc array fields.
+  uint32_t hvl_key_width = 0;                     ///< Integral assoc key width (`0` = `[*]`).
+  bool hvl_key_signed = true;                     ///< Integral assoc key signedness.
   ClassId hvl_key_class_id = ClassId::Invalid();  ///< Class key type for assoc array fields.
   std::optional<uint32_t> hvl_key_enum_id;        ///< Enum key type for assoc array fields.
   bool hvl_elem_is_string = false;                ///< True when container elements are `string`.
@@ -527,6 +542,7 @@ struct ClassFieldMeta {
   std::string init_str;                           ///< Default string initializer for `kString`.
   bool init_new = false;                          ///< True for inline `= new(...)` field init.
   std::vector<uint32_t> embedded_handle_offsets;  ///< Bit LSBs of 64-bit string/handle fields.
+  std::vector<HvlKind> embedded_handle_kinds;     ///< Container kinds parallel to handle offsets.
   std::vector<ClassFieldDim> unpacked_dims;       ///< Unpacked dimension descriptors (outer first).
   uint32_t packed_dim_count = 0;                  ///< Explicit packed dims of leaf element type.
   int32_t elem_msb = 0;                           ///< Declared left/MSB bound of packed element.

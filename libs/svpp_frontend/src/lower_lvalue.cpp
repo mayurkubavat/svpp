@@ -315,7 +315,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     if (const auto* hid = std::get_if<lang::IdentExpr>(&ix->base->node); hid != nullptr) {
       if (!hid->scope_chain.empty() || !hid->package_scope.empty()) {
         SVPP_RETURN_IF_ERROR(CheckClassScope(*hid, sidx, ix->base->loc));
-        if (auto slv = TryLowerScopedStaticLval(*hid, sidx); slv.has_value()) {
+        if (auto slv = TryLowerScopedStaticLval(*hid, sidx, ix->base->loc); slv.has_value()) {
           if (const auto* sl = std::get_if<ir::SignalLval>(&slv->target);
               sl != nullptr && is_hvl_coll(design_.signals[sl->signal.Index()].hvl_kind)) {
             const ir::SimSignal& sig = design_.signals[sl->signal.Index()];
@@ -615,8 +615,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     };
     if (!id->scope_chain.empty() || !id->package_scope.empty()) {
       SVPP_RETURN_IF_ERROR(CheckClassScope(*id, sidx, expr.loc));
-      if (auto slv = TryLowerScopedStaticLval(*id, sidx); slv.has_value()) {
-        if (const auto cid = ResolveScopedClassTarget(*id, sidx); cid.has_value()) {
+      if (auto slv = TryLowerScopedStaticLval(*id, sidx, expr.loc); slv.has_value()) {
+        if (const auto cid = ResolveScopedClassTarget(*id, sidx, expr.loc); cid.has_value()) {
           SVPP_RETURN_IF_ERROR(
               CheckFieldWriteAccess(design_.classes[cid->Index()], id->name, false, fb, expr.loc));
         }
@@ -722,6 +722,61 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
 
   return std::unexpected(
       Error::Make(ErrorCode::kElaboration, "unsupported assignment target", expr.loc));
+}
+
+Result<ir::IrLvalue> Lowerer::LowerStructContainerIndexLval(
+    const StructFieldChain& chain, const std::vector<const lang::Expr*>& idxs,
+    std::optional<size_t> sidx, LocalFrameBuilder* fb, SourceLoc loc) {
+  const lang::ResolvedStructField& lf = *chain.leaf_field;
+  auto dim_hk = [&](size_t d) -> ir::HvlKind {
+    if (d >= lf.unpacked_dims.size()) {
+      return lf.is_string ? ir::HvlKind::kString : ir::HvlKind::kNone;
+    }
+    const auto k = lf.unpacked_dims[d].kind;
+    return (k == lang::RangeDim::Kind::kQueue)         ? ir::HvlKind::kQueue
+           : (k == lang::RangeDim::Kind::kDynamic)     ? ir::HvlKind::kDynArray
+           : (k == lang::RangeDim::Kind::kAssociative) ? ir::HvlKind::kAssocArray
+                                                       : ir::HvlKind::kDynArray;
+  };
+  StructFieldChain copy{
+      .root_expr = chain.root_expr,
+      .lsb_offset = chain.lsb_offset,
+      .width = chain.width,
+      .is_signed = chain.is_signed,
+      .four_state = chain.four_state,
+      .static_oob = chain.static_oob,
+      .index_hops = chain.index_hops,
+      .leaf_field = chain.leaf_field,
+  };
+  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr cur, LowerStructMemberChainRead(std::move(copy), sidx, fb,
+                                                                      current_pkg_ctx_, loc));
+  const size_t n = std::min(idxs.size(), lf.unpacked_dims.size());
+  for (size_t d = 0u; d + 1u < n; ++d) {
+    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
+                          LowerExpr(*idxs[d], sidx, fb, nullptr, current_pkg_ctx_));
+    cur = std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::HvlIndexReadIrExpr{.handle_expr = std::move(cur),
+                                       .kind = dim_hk(d),
+                                       .elem_kind = dim_hk(d + 1u),
+                                       .elem_is_real = false,
+                                       .key_expr = std::move(ke)},
+        .loc = loc,
+    });
+  }
+  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr last_ke,
+                        LowerExpr(*idxs[n - 1u], sidx, fb, nullptr, current_pkg_ctx_));
+  const ir::HvlKind elem_hk = dim_hk(n);
+  const bool is_leaf = (n == lf.unpacked_dims.size());
+  const uint32_t elem_w = (lf.packed_elem_width > 0u) ? lf.packed_elem_width : lf.width;
+  return ir::IrLvalue{
+      .target = std::make_unique<ir::HvlIndexLval>(ir::HvlIndexLval{
+          .handle_expr = std::move(cur), .kind = dim_hk(n - 1u), .key_expr = std::move(last_ke)}),
+      .width = (elem_hk != ir::HvlKind::kNone) ? 64u : elem_w,
+      .is_signed = (elem_hk != ir::HvlKind::kNone) ? false : lf.is_signed,
+      .four_state = (elem_hk != ir::HvlKind::kNone) ? false : lf.four_state,
+      .is_real = is_leaf && lf.is_real,
+      .hvl_kind = elem_hk,
+  };
 }
 
 }  // namespace svpp::frontend::detail

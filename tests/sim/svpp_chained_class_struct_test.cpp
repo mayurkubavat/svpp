@@ -5,10 +5,12 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <string>
 #include <string_view>
 
 #include "svpp/frontend/lower.hpp"
+#include "svpp/sim/checkpoint.hpp"
 #include "svpp/sim/kernel.hpp"
 
 namespace {
@@ -416,6 +418,843 @@ endmodule
 
   const std::string out = RunAndCapture(kSrc, "chained_static_shadow.sv");
   EXPECT_NE(out.find("STATIC_SHADOW_ISOLATED_OK"), std::string::npos) << out;
+}
+
+// IEEE 1800-2023 §8.12: Shallow object copy (`new a`) aliases class handles while
+// deep-cloning value-semantic containers (nested queues/assoc arrays and containers
+// embedded inside unpacked structs, both on `new a` and struct assignment `c.s = a.s`).
+TEST(SvppChainedClassStructTest, ShallowCopyDeepClonesEmbeddedStructAndNestedContainers) {
+  constexpr std::string_view kSrc = R"sv(
+module tb;
+  class Leaf;
+    int v;
+    function new(int x); v = x; endfunction
+  endclass
+
+  typedef struct {
+    int tag;
+    int q[$];
+    int da[];
+  } u_pkt_t;
+
+  class Holder;
+    Leaf    leaf;
+    Leaf    leaf_q[$];
+    int     q[$];
+    int     da[];
+    int     q2[$][$];
+    int     aa[string][$];
+    u_pkt_t s;
+    function new();
+      automatic Leaf l0 = new(30);
+      leaf = new(10);
+      leaf_q.push_back(l0);
+      q = '{1, 2};
+      da = new[2]('{3, 4});
+      q2 = '{'{5, 6}};
+      aa["k"].push_back(70);
+      aa["k"].push_back(71);
+      s.tag = 7;
+      s.q = '{11, 12};
+      s.da = new[2]('{13, 14});
+    endfunction
+  endclass
+
+  initial begin
+    automatic Holder a = new();
+    automatic Holder b = new a;
+    automatic Holder c = new();
+
+    b.leaf.v = 20;
+    b.leaf_q[0].v = 40;
+    begin
+      automatic Leaf l1 = new(50);
+      b.leaf_q.push_back(l1);
+    end
+    b.q.push_back(99);
+    b.da[0] = 99;
+    b.q2[0].push_back(88);
+    b.aa["k"].push_back(72);
+    b.s.tag = 77;
+    b.s.q.push_back(99);
+    b.s.da[0] = 99;
+
+    c.s = a.s;
+    c.s.q.push_back(55);
+    c.s.da[0] = 56;
+
+    if (a.leaf.v === 20 && a.leaf_q.size() === 1 && a.leaf_q[0].v === 40 &&
+        b.leaf_q.size() === 2 &&
+        a.q.size() === 2 && a.da[0] === 3 &&
+        a.q2[0].size() === 2 && a.aa["k"].size() === 2 && b.aa["k"].size() === 3 &&
+        a.s.tag === 7 && a.s.q.size() === 2 && a.s.da[0] === 13 &&
+        b.s.q.size() === 3 && b.s.da[0] === 99 &&
+        c.s.q.size() === 3 && c.s.da[0] === 56) begin
+      $display("P1_2A_OK");
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "p1_2a_shallow_deep_copy.sv");
+  EXPECT_NE(out.find("P1_2A_OK"), std::string::npos) << out;
+}
+
+// IEEE 1800-2023 §8.25 / §8.25.1: Parameterized base-class static properties share
+// storage across default specialization (`extends Base`, `Base#(1)`, `Base#()`), stay
+// isolated across distinct specializations (`Base#(2)`), and bare `Base::` inside `Base#(N)`
+// targets the current specialization while `Base#()::` targets the default specialization.
+TEST(SvppChainedClassStructTest, ParameterizedBaseClassStaticStorageAndSelfScope) {
+  constexpr std::string_view kSrc = R"sv(
+module tb;
+  class Base #(int N = 1);
+    static int cnt = N * 10;
+    static function void bump_self();
+      Base::cnt = Base::cnt + 1;
+    endfunction
+    static function void bump_default();
+      Base#()::cnt = Base#()::cnt + 5;
+    endfunction
+  endclass
+
+  class D_def extends Base;
+  endclass
+
+  class D1 extends Base#(1);
+  endclass
+
+  class D2 extends Base#(2);
+  endclass
+
+  initial begin
+    if (D1::cnt === 10 && D2::cnt === 20 && D_def::cnt === 10) begin
+      D1::cnt = 100;
+      D2::bump_self();
+      D2::bump_default();
+      if (D_def::cnt === 105 && Base#(1)::cnt === 105 && D1::cnt === 105 && D2::cnt === 21) begin
+        $display("P1_2B_OK");
+      end
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "p1_2b_param_static.sv");
+  EXPECT_NE(out.find("P1_2B_OK"), std::string::npos) << out;
+}
+
+// IEEE 1800-2023 §8.15 / §8.17 / §8.20: Derived inline `= new()` initializers run strictly
+// after `super.new()`, non-virtual methods bind statically (including in constructors and on
+// base handles), and overridden `virtual` methods remain virtual even when omitting `virtual`.
+TEST(SvppChainedClassStructTest, CtorInitOrderAndVirtualVsNonVirtualDispatch) {
+  constexpr std::string_view kSrc = R"sv(
+module tb;
+  int child_ctor_count = 0;
+
+  class Child;
+    function new();
+      child_ctor_count++;
+    endfunction
+  endclass
+
+  class Base;
+    int seen_virt_dval = -1;
+    int seen_child_null = -1;
+    int seen_child_cnt = -1;
+    int seen_nv = -1;
+
+    function int nv_id();
+      return 1;
+    endfunction
+
+    virtual function int v_id();
+      return 10;
+    endfunction
+
+    virtual function void on_ctor();
+    endfunction
+
+    function new();
+      seen_nv = nv_id();
+      on_ctor();
+    endfunction
+  endclass
+
+  class Derived extends Base;
+    int   d_val = 77;
+    Child ch    = new();
+
+    function int nv_id();
+      return 2;
+    endfunction
+
+    // Omit `virtual` keyword: must still inherit virtual dispatch per IEEE §8.20.
+    function int v_id();
+      return 20;
+    endfunction
+
+    virtual function void on_ctor();
+      seen_virt_dval  = d_val;
+      seen_child_null = (ch == null) ? 1 : 0;
+      seen_child_cnt  = child_ctor_count;
+    endfunction
+
+    function new();
+      super.new();
+    endfunction
+  endclass
+
+  class Leaf extends Derived;
+    function int v_id();
+      return 30;
+    endfunction
+  endclass
+
+  initial begin
+    automatic Derived d = new();
+    automatic Base    b = d;
+    automatic int     cnt_after_d = child_ctor_count;
+    automatic Leaf    lf = new();
+    automatic Derived l_as_d = lf;
+    if (d.seen_nv === 1 && d.seen_virt_dval === 0 &&
+        d.seen_child_null === 1 && d.seen_child_cnt === 0 &&
+        d.d_val === 77 && d.ch != null && cnt_after_d === 1 && child_ctor_count === 2 &&
+        b.nv_id() === 1 && d.nv_id() === 2 &&
+        b.v_id() === 20 && l_as_d.v_id() === 30) begin
+      $display("P1_2C_OK");
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "p1_2c_ctor_virtual_dispatch.sv");
+  EXPECT_NE(out.find("P1_2C_OK"), std::string::npos) << out;
+}
+
+// IEEE 1800-2023 §8.18 / §8.25: Same specialization may access `local` members of peers,
+// while distinct specializations (`Box#(1)` vs `Box#(2)`) must be rejected at compile time.
+TEST(SvppChainedClassStructTest, LocalVisibilityIsolatedAcrossSpecializations) {
+  constexpr std::string_view kPositive = R"sv(
+module tb;
+  class Box #(int N = 1);
+    local int secret;
+    function new(int v); secret = v; endfunction
+    function int read_same(Box#(N) peer);
+      return peer.secret;
+    endfunction
+  endclass
+
+  initial begin
+    automatic Box#(1) a = new(11);
+    automatic Box#(1) b = new(12);
+    automatic Box#(2) c = new(42);
+    automatic Box#(2) d = new(43);
+    if (a.read_same(b) === 12 && c.read_same(d) === 43) begin
+      $display("P1_2D_POS_OK");
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kPositive, "p1_2d_positive.sv");
+  EXPECT_NE(out.find("P1_2D_POS_OK"), std::string::npos) << out;
+
+  constexpr std::string_view kNegative = R"sv(
+module tb;
+  class Box #(int N = 1);
+    local int secret;
+    function new(int v); secret = v; endfunction
+    function int steal_from_two(Box#(2) other);
+      return other.secret;
+    endfunction
+  endclass
+
+  initial begin
+    automatic Box#(1) b1 = new(11);
+    automatic Box#(2) b2 = new(42);
+    $display("%0d", b1.steal_from_two(b2));
+  end
+endmodule
+)sv";
+
+  CompileOptions copts;
+  auto res = svpp::frontend::CompileString("p1_2d_negative.sv", std::string(kNegative), copts);
+  ASSERT_FALSE(res.has_value());
+  EXPECT_NE(res.error().message.find("cannot access local member"), std::string::npos)
+      << res.error().message;
+}
+
+// IEEE 1800-2023 §12.7.3 (P1-3a): Multi-dim foreach on const arrays, mixed packed/unpacked,
+// struct-field 2D arrays, fixed+dynamic inner arrays, local 2D fixed arrays, and fail-closed
+// dimension-count checks.
+TEST(SvppChainedClassStructTest, ForeachMultiDimConstStructAndFixedDynamic) {
+  constexpr std::string_view kPositive = R"sv(
+module tb;
+  typedef struct {
+    int a[2:1][0:1];
+  } st_t;
+
+  localparam logic [0:3] LUT [0:1] = '{4'b1010, 4'b0101};
+
+  logic [0:3] mixed [2:1];
+  int fd [2:1][];
+  st_t s;
+
+  initial begin
+    int la[2:1][3:2];
+    automatic int sum_lut = 0;
+    automatic int sum_mixed = 0;
+    automatic int sum_st = 0;
+    automatic int sum_fd = 0;
+    automatic int sum_la = 0;
+    automatic int order_ok = 1;
+    automatic int prev_i = 99;
+
+    mixed[2] = 4'b1001;
+    mixed[1] = 4'b0110;
+    foreach (mixed[i, j]) begin
+      if (i > prev_i) order_ok = 0;
+      prev_i = i;
+      sum_mixed += mixed[i][j] * (i * 10 + j);
+    end
+
+    foreach (LUT[i, b]) sum_lut += LUT[i][b] * (i * 10 + b);
+
+    s.a[2][0] = 1; s.a[2][1] = 2; s.a[1][0] = 4; s.a[1][1] = 8;
+    foreach (s.a[i, j]) sum_st += s.a[i][j];
+
+    fd[2] = new[2]; fd[2][0] = 3; fd[2][1] = 7;
+    fd[1] = new[0];
+    foreach (fd[i, j]) sum_fd += fd[i][j] * i;
+
+    la[2][3] = 10; la[2][2] = 20; la[1][3] = 30; la[1][2] = 40;
+    foreach (la[i, j]) sum_la += la[i][j];
+
+    if (order_ok == 1 && sum_mixed == 66 && sum_lut == 26 &&
+        sum_st == 15 && sum_fd == 20 && sum_la == 100) begin
+      $display("P1_3A_OK");
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kPositive, "p1_3a_foreach.sv");
+  EXPECT_NE(out.find("P1_3A_OK"), std::string::npos) << out;
+
+  constexpr std::string_view kTooManyConst = R"sv(
+module tb;
+  localparam logic [0:3] LUT [0:1] = '{4'b1010, 4'b0101};
+  initial begin
+    foreach (LUT[i, j, k]) $display("%0d %0d %0d", i, j, k);
+  end
+endmodule
+)sv";
+  CompileOptions copts;
+  auto r1 = svpp::frontend::CompileString("p1_3a_neg_const.sv", std::string(kTooManyConst), copts);
+  ASSERT_FALSE(r1.has_value());
+
+  constexpr std::string_view kTooManyStruct = R"sv(
+module tb;
+  typedef struct { int a[2:1][0:1]; } st_t;
+  st_t s;
+  initial begin
+    foreach (s.a[i, j, k]) $display("%0d %0d %0d", i, j, k);
+  end
+endmodule
+)sv";
+  auto r2 =
+      svpp::frontend::CompileString("p1_3a_neg_struct.sv", std::string(kTooManyStruct), copts);
+  ASSERT_FALSE(r2.has_value());
+}
+
+// IEEE 1800-2023 §7.5 / §7.10 (P1-3b): Dynamic array / queue copy & resize for class handles,
+// mixed 4-state/2-state structs, strings, and deep-cloning nested containers on push/index write.
+TEST(SvppChainedClassStructTest, DynArrayAndQueueResizeCopyAndNestedNoAlias) {
+  constexpr std::string_view kSrc = R"sv(
+module tb;
+  class Box;
+    int id;
+    function new(int i); id = i; endfunction
+  endclass
+
+  typedef struct {
+    logic [7:0] tag;
+    int         val;
+  } rec_t;
+
+  initial begin
+    automatic Box c1 = new(10), c2 = new(20);
+    automatic Box q[$] = '{c1, c2};
+    automatic Box da[];
+    automatic rec_t rda[];
+    automatic string sda[];
+    automatic int q2[$][$];
+    automatic int da2[][];
+    automatic int src[$] = '{1, 2};
+    automatic int dsrc[] = '{5, 6};
+
+    da = q;
+    da[0].id = 99;
+    da = new[3](da);
+
+    rda = new[1];
+    rda[0].tag = 8'hA5; rda[0].val = 7;
+    rda = new[2](rda);
+
+    sda = new[1]; sda[0] = "hi";
+    sda = new[2](sda);
+
+    q2.push_back(src);
+    src.push_back(3);
+    q2[0] = src;
+    src.push_back(4);
+
+    da2 = new[1];
+    da2[0] = dsrc;
+    dsrc[0] = 99;
+
+    if (q[0].id == 99 && da.size() == 3 && da[1].id == 20 && da[2] == null && q.size() == 2 &&
+        rda[0].tag === 8'hA5 && rda[0].val == 7 && rda[1].tag === 8'hxx && rda[1].val == 0 &&
+        sda[0] == "hi" && sda[1] == "" &&
+        q2[0].size() == 3 && da2[0][0] == 5) begin
+      $display("P1_3B_OK");
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "p1_3b_dynarray_queue.sv");
+  EXPECT_NE(out.find("P1_3B_OK"), std::string::npos) << out;
+}
+
+// IEEE 1800-2023 §7.12 / §8.14 (P1-3c): Class property shadowing of module-level arrays,
+// bare array methods on class properties, iterator isolation from caller `item`, and
+// preservation of caller-local side effects inside `with (expr)`.
+TEST(SvppChainedClassStructTest, ArrayMethodWithScopeClassShadowingAndSideEffects) {
+  constexpr std::string_view kSrc = R"sv(
+module tb;
+  typedef struct {
+    int val;
+  } entry_t;
+
+  byte q[$] = '{8'd1, 8'd2};
+  int  iq[$] = '{100, 200};
+
+  class Worker;
+    entry_t q[$];
+    int iq[$];
+    int bias = 5;
+
+    function bit check_elem(int v, int idx);
+      return (v + bias) > (idx * 10);
+    endfunction
+
+    function int bump_and_check(ref int counter, int v);
+      counter++;
+      return (v > 3);
+    endfunction
+
+    function int run_test();
+      int item = 777;
+      int visited = 0;
+      entry_t hits[$];
+      int idx_hits[$];
+      int s;
+      int bare_s;
+      q.push_back('{val: 1});
+      q.push_back('{val: 4});
+      q.push_back('{val: 20});
+      iq.push_back(3);
+      iq.push_back(7);
+
+      hits = q.find() with (check_elem(item.val, item.index));
+      if (hits.size() != 2 || hits[0].val != 1 || hits[1].val != 20) return 1;
+      if (item != 777) return 2;
+
+      idx_hits = q.find_index(e) with (e.val + bias == 9 && e.index == 1);
+      if (idx_hits.size() != 1 || idx_hits[0] != 1) return 3;
+
+      s = q.sum() with (item.val);
+      if (s != 25) return 4;
+
+      bare_s = iq.sum;
+      if (bare_s != 10) return 5;
+
+      hits = q.find() with (bump_and_check(visited, item.val));
+      if (visited != 3 || hits.size() != 2 || item != 777) return 6;
+      return 0;
+    endfunction
+  endclass
+
+  initial begin
+    automatic Worker w = new();
+    if (w.run_test() == 0) $display("P1_3C_OK");
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "p1_3c_array_methods_scope.sv");
+  EXPECT_NE(out.find("P1_3C_OK"), std::string::npos) << out;
+}
+
+// IEEE 1800-2023 §7.8-§7.9 (P1-3d): Associative array integral key width/sign normalization,
+// unsigned key ordering (`int unsigned` & `longint unsigned`), 4-state/string missing-key
+// defaults, and `default:` literal propagation.
+TEST(SvppChainedClassStructTest, AssocArrayKeyNormalizationDefaultsAndLiterals) {
+  constexpr std::string_view kSrc = R"sv(
+module tb;
+  initial begin
+    automatic int aa_u8[bit [7:0]];
+    automatic int aa_u32[int unsigned];
+    automatic int aa_u64[longint unsigned];
+    automatic logic [7:0] aa_4s[string];
+    automatic string aa_str[int];
+    automatic string aa_def[int];
+    automatic int unsigned k_u32;
+    automatic longint unsigned k_u64;
+    automatic byte b_neg = -8'sd1;
+    automatic bit ok64 = 1'b0;
+
+    aa_u8[8'hFF] = 11;
+    aa_u32[32'hFFFF_FFFF] = 22;
+    aa_u32[0] = 33;
+    aa_u64[64'hFFFF_FFFF_FFFF_FFFF] = 44;
+    aa_u64[64'd0] = 55;
+    if (aa_u64.first(k_u64) && k_u64 == 64'd0 &&
+        aa_u64.next(k_u64) && k_u64 == 64'hFFFF_FFFF_FFFF_FFFF) begin
+      ok64 = 1'b1;
+    end
+
+    aa_def = '{1: "ok", default: "fallback"};
+
+    if (aa_u8.exists(b_neg) && aa_u8[b_neg] == 11 && aa_u8[9'h1FF] == 11 && aa_u8.num() == 1 &&
+        aa_u32[-1] == 22 && aa_u32.first(k_u32) && k_u32 == 0 &&
+        ok64 && aa_4s["missing"] === 8'hxx && aa_str[42] == "" &&
+        aa_def[1] == "ok" && aa_def[99] == "fallback") begin
+      $display("P1_3D_OK");
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "p1_3d_assoc_keys_defaults.sv");
+  EXPECT_NE(out.find("P1_3D_OK"), std::string::npos) << out;
+}
+
+TEST(SvppChainedClassStructTest, ModuleSignalUnpackedStructContainersFreshMutateAndFixedArray) {
+  constexpr std::string_view kSrc = R"sv(
+module tb;
+  typedef struct {
+    int q[$];
+  } inner_t;
+
+  typedef struct {
+    int q[$];
+    int aa[string];
+    inner_t arr[2];
+  } bag_t;
+
+  class Holder;
+    bag_t s;
+  endclass
+
+  class Junk;
+    int payload[4];
+  endclass
+
+  bag_t sig_s;
+  bag_t sig_s2;
+  bag_t q_of_s[$];
+
+  initial begin
+    automatic bag_t loc_s;
+    automatic Holder h = new();
+    automatic Junk j;
+
+    // Fresh handle-0 struct container mutations (signal, local, class field, fixed array inside struct).
+    sig_s.q.push_back(11);
+    sig_s.aa["k"] = 42;
+    sig_s.arr[0].q.push_back(77);
+    sig_s.arr[1].q.push_back(88);
+
+    loc_s.q.push_back(7);
+    loc_s.aa["x"] = 99;
+
+    h.s.q.push_back(5);
+    h.s.aa["c"] = 13;
+
+    // Signal-to-signal deep clone (including fixed-size unpacked array of structs inside struct).
+    sig_s2 = sig_s;
+    sig_s2.q.push_back(22);
+    sig_s2.aa["k"] = 999;
+    sig_s2.arr[0].q.push_back(123);
+
+    // Module-level container of unpacked structs must deep-clone embedded containers.
+    q_of_s.push_back(sig_s);
+    sig_s.q.push_back(33);
+    sig_s.arr[1].q.push_back(456);
+
+    // Allocate churn objects so aggressive GC runs and must preserve module-signal struct containers.
+    for (int i = 0; i < 16; ++i) begin
+      j = new();
+    end
+
+    if (sig_s.q.size() == 2 && sig_s.q[0] == 11 && sig_s.q[1] == 33 &&
+        sig_s2.q.size() == 2 && sig_s2.q[0] == 11 && sig_s2.q[1] == 22 &&
+        sig_s.aa["k"] == 42 && sig_s2.aa["k"] == 999 &&
+        sig_s.arr[0].q.size() == 1 && sig_s.arr[0].q[0] == 77 &&
+        sig_s2.arr[0].q.size() == 2 && sig_s2.arr[0].q[1] == 123 &&
+        q_of_s[0].q.size() == 1 && q_of_s[0].q[0] == 11 &&
+        q_of_s[0].arr[1].q.size() == 1 && q_of_s[0].arr[1].q[0] == 88 &&
+        loc_s.q.size() == 1 && loc_s.q[0] == 7 && loc_s.aa["x"] == 99 &&
+        h.s.q.size() == 1 && h.s.q[0] == 5 && h.s.aa["c"] == 13) begin
+      $display("MF123_OK");
+    end
+  end
+endmodule
+)sv";
+
+  CompileOptions copts;
+  auto design = svpp::frontend::CompileString("mf123_sig_struct.sv", std::string(kSrc), copts);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  Kernel kernel(*design, RunOptions{.max_time = 2000, .hvl_gc_threshold = 4});
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("MF123_OK"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppChainedClassStructTest, ParamClassEmptySpecNoBareScopesAndUnspecTemplateLocal) {
+  // File with ZERO bare `Class::` tokens verifying `Base#()::` resolves default spec,
+  // plus unspecialized template body does not false-positive when only `Box#(2)` is instantiated.
+  constexpr std::string_view kSrc = R"sv(
+module tb;
+  class Base #(int N = 1);
+    static int cnt = N * 10;
+    static function int get_cnt();
+      return cnt;
+    endfunction
+    function int touch_default();
+      Base#()::cnt = Base#()::cnt + 1;
+      return Base#()::get_cnt();
+    endfunction
+  endclass
+
+  class Box #(int N = 1);
+    local int secret;
+    function new(int v);
+      secret = v;
+    endfunction
+    function int peek(Box#(2) other);
+      return other.secret;
+    endfunction
+  endclass
+
+  class Outer #(int N = 1);
+    local static int val = N * 100;
+    class Inner;
+      function int read_outer();
+        return val;
+      endfunction
+    endclass
+  endclass
+
+  initial begin
+    automatic Base#(2) b2 = new();
+    automatic Box#(2) x = new(55);
+    automatic Box#(2) y = new(77);
+    automatic Outer#(3) o3 = new();
+    automatic Outer#(3)::Inner in3 = new();
+    automatic int r = b2.touch_default();
+    if (r == 11 && Base#(1)::cnt == 11 && Base#(2)::cnt == 20 &&
+        x.peek(y) == 77 && o3 != null && in3.read_outer() == 100) begin
+      $display("MF45_OK");
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "mf45_param_spec_local.sv");
+  EXPECT_NE(out.find("MF45_OK"), std::string::npos) << out;
+}
+
+TEST(SvppChainedClassStructTest,
+     DefaultCtorWithDerivedFieldInitsAndParenlessNonVirtualDefaultArgs) {
+  constexpr std::string_view kSrc = R"sv(
+module tb;
+  class Base;
+    int a;
+    function new(int x = 10, int y = 20);
+      a = x + y;
+    endfunction
+    function int nv(int k = 7);
+      return a + k;
+    endfunction
+    static function int st(int k = 4);
+      return k * 3;
+    endfunction
+  endclass
+
+  class Derived extends Base;
+    int b = 99;
+    int c = 1000;
+    function new(default);
+    endfunction
+  endclass
+
+  class GrandDerived extends Derived;
+    int d = 5;
+    function new(default);
+    endfunction
+  endclass
+
+  initial begin
+    automatic Derived d1 = new();
+    automatic Derived d2 = new(1, 2);
+    automatic Derived d3 = new(.y(5));
+    automatic GrandDerived gd = new(.x(2));
+    if (d1.a == 30 && d1.b == 99 && d1.c == 1000 &&
+        d2.a == 3 && d2.b == 99 &&
+        d3.a == 15 && d3.b == 99 &&
+        gd.a == 22 && gd.b == 99 && gd.d == 5 &&
+        d1.nv == 37 && d2.nv == 10 && d1.st == 12) begin
+      $display("MF6_OK");
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "mf6_default_ctor_parenless_nv.sv");
+  EXPECT_NE(out.find("MF6_OK"), std::string::npos) << out;
+}
+
+TEST(SvppChainedClassStructTest, CheckpointV5ContainerMetadataRoundTrip) {
+  constexpr std::string_view kSrc = R"sv(
+module tb;
+  typedef struct {
+    int q[$];
+  } box_t;
+
+  int aa_u[int unsigned];
+  logic [7:0] aa_4s[bit [7:0]];
+  box_t qb[$];
+
+  initial begin
+    int unsigned k;
+    box_t b;
+    aa_u[32'hFFFF_FFFF] = 10;
+    aa_u[32'd0] = 20;
+    aa_4s[8'h01] = 8'hA5;
+    b.q.push_back(42);
+    qb.push_back(b);
+    #10;
+    b.q.push_back(99);
+    if (aa_u.first(k) && k == 32'd0 &&
+        aa_u.next(k) && k == 32'hFFFF_FFFF &&
+        aa_4s[8'h02] === 8'hxx &&
+        qb[0].q.size() == 1 && qb[0].q[0] == 42) begin
+      $display("MF7_CKPT_OK");
+    end
+  end
+endmodule
+)sv";
+
+  auto design = svpp::frontend::CompileString("mf7_ckpt_v5.sv", std::string(kSrc));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  const auto tmp_path = std::filesystem::temp_directory_path() / "svpp_mf7_v5_container_meta.ckpt";
+  std::error_code ec;
+  std::filesystem::remove(tmp_path, ec);
+  {
+    Kernel k1(*design);
+    ASSERT_TRUE(k1.RunUntil(5).has_value());
+    ASSERT_TRUE(k1.SaveCheckpoint(tmp_path).has_value());
+  }
+  auto meta = svpp::sim::InspectCheckpoint(tmp_path);
+  ASSERT_TRUE(meta.has_value()) << meta.error().Format();
+  EXPECT_EQ(meta->version, 5u);
+  {
+    Kernel k2(*design);
+    ASSERT_TRUE(k2.LoadCheckpoint(tmp_path).has_value());
+    auto res = k2.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("MF7_CKPT_OK"), std::string::npos) << res->stdout_text;
+  }
+  std::filesystem::remove(tmp_path, ec);
+}
+
+TEST(SvppChainedClassStructTest, AssocSignedWideningPkgParamKeyForeachUnsignedAndWithFork) {
+  constexpr std::string_view kSrc = R"sv(
+package key_pkg;
+  localparam int W = 8;
+endpackage
+
+module tb;
+  int aa_u64[longint unsigned];
+  int aa_u32[int unsigned];
+  int aa_pkg[bit [key_pkg::W-1:0]];
+  int q[$] = '{10, 20, 30};
+  int spawned = 0;
+
+  function int bump_and_fork(int x, inout int acc);
+    acc = acc + x;
+    fork
+      begin
+        #1;
+        spawned++;
+      end
+    join_none
+    return x > 10;
+  endfunction
+
+  initial begin
+    automatic byte b_neg = -1;
+    automatic int unsigned u32_sum = 0;
+    automatic int unsigned u32_bits = 0;
+    automatic int pkg_bits = 0;
+    automatic int acc = 0;
+    automatic int matched[$];
+    automatic bit u32_all_pos = 1'b1;
+
+    // MF-8: signed->unsigned widening (-1 -> 64'hFFFF_FFFF_FFFF_FFFF, byte'(-1) -> 32'hFFFF_FFFF).
+    aa_u64[-1] = 11;
+    aa_u32[b_neg] = 22;
+    aa_u32[32'd1] = 33;
+
+    // MF-9: package-scoped param in bit-vector assoc key (`bit [key_pkg::W-1:0]`).
+    aa_pkg[9'h1AB] = 77;
+
+    // MF-10: `foreach` loop var preserves unsigned width (`int unsigned` / `bit [7:0]`).
+    foreach (aa_u32[k]) begin
+      u32_bits = $bits(k);
+      if (k < 0) u32_all_pos = 1'b0;
+      u32_sum += aa_u32[k];
+    end
+    foreach (aa_pkg[pk]) begin
+      pkg_bits = $bits(pk);
+    end
+
+    // MF-11: `with (expr)` spawning `fork..join_none` reallocates `procs` without UAF,
+    // including a subsequent call in the same expression before returning to statement loop.
+    matched = q.find with (bump_and_fork(item, acc));
+    begin
+      automatic int combo = (q.sum with (bump_and_fork(item, acc))) + bump_and_fork(1, acc);
+      if (combo != 2) acc = -999;
+    end
+    #5;
+
+    if (aa_u64[64'hFFFF_FFFF_FFFF_FFFF] == 11 &&
+        aa_u32[32'hFFFF_FFFF] == 22 &&
+        aa_pkg[8'hAB] == 77 && aa_pkg.num() == 1 &&
+        u32_all_pos && u32_bits == 32 && u32_sum == 55 &&
+        pkg_bits == 8 &&
+        matched.size() == 2 && acc == 121 && spawned == 7) begin
+      $display("MF891011_OK");
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "mf891011_assoc_foreach_with_fork.sv");
+  EXPECT_NE(out.find("MF891011_OK"), std::string::npos) << out;
 }
 
 }  // namespace

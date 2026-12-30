@@ -215,16 +215,16 @@ Kernel::Impl::CapturedOutTarget Kernel::Impl::CaptureOutTarget(const ir::SimDesi
         cap.int_key =
             static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
       } else if (target.kind == ir::HvlKind::kAssocArray) {
-        if (const auto* aa = hvl_heap.GetAssocArray(h); aa != nullptr && aa->key_is_string) {
-          cap.key_is_str = true;
-          cap.key_valid = true;
+        const auto* aa = hvl_heap.GetAssocArray(h);
+        cap.key_is_str = (aa != nullptr && aa->key_is_string);
+        cap.key_valid = cap.key_is_str || kv.logic.IsKnown();
+        if (cap.key_is_str)
           cap.str_key = kv.str;
-        } else {
-          cap.key_is_str = false;
-          cap.key_valid = kv.logic.IsKnown();
-          cap.int_key =
-              static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
-        }
+        else
+          cap.int_key = aa != nullptr
+                            ? aa->NormalizeIntKey(kv.logic)
+                            : static_cast<int64_t>(
+                                  kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
       }
       if (target.slice.has_value()) {
         cap.has_slice = true;

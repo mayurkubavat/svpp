@@ -481,16 +481,14 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
           return std::move(*static_stmt);
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr recv,
                               LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx));
-        ir::HvlMethodCallIrStmt mc;
-        mc.receiver = std::move(recv);
-        if (auto rlv = LowerLvalue(*mem->base, sidx, fb); rlv.has_value()) {
+        ir::HvlMethodCallIrStmt mc{.receiver = std::move(recv), .method = mem->member};
+        if (auto rlv = LowerLvalue(*mem->base, sidx, fb))
           mc.receiver_lval = std::move(*rlv);
-        }
-        mc.method = mem->member;
         std::optional<uint32_t> method_sub_id;
         if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef) {
           if (const auto mit = cdef->vtable.find(mem->member); mit != cdef->vtable.end())
-            method_sub_id = mit->second;
+            method_sub_id = mit->second,
+            mc.static_subprogram_id = ResolveStaticMethodTarget(*cdef, mem->member);
         } else if (const auto if_sidx = FindInterfaceScopeForExpr(*mem->base, sidx, fb);
                    if_sidx && *if_sidx < scopes_.size()) {
           const ScopeId sc_id = scopes_[*if_sidx].scope_id;
@@ -671,10 +669,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
     }
 
     if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
-        cid != nullptr && cid->package_scope.empty() && cid->scope_chain.empty()) {
-      if (const auto lsub = TryResolveLocalImportSubprogram(cid->name, fb); lsub.has_value()) {
+        cid && cid->package_scope.empty() && cid->scope_chain.empty()) {
+      if (const auto lsub = TryResolveLocalImportSubprogram(cid->name, fb))
         return lower_task_call(*lsub);
-      }
       if (current_class_.IsValid()) {
         const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
         if (const auto smit = cdef.static_methods.find(cid->name);
@@ -684,20 +681,21 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         }
         if (const auto vit = cdef.vtable.find(cid->name); vit != cdef.vtable.end()) {
           SVPP_RETURN_IF_ERROR(CheckMethodAccess(cdef, cid->name, expr.loc));
-          ir::HvlMethodCallIrStmt mc{.receiver = MakeIrExpr(ir::ThisIrExpr{}, expr.loc),
-                                     .method = cid->name};
+          ir::HvlMethodCallIrStmt mc{
+              .receiver = MakeIrExpr(ir::ThisIrExpr{}, expr.loc),
+              .method = cid->name,
+              .static_subprogram_id = ResolveStaticMethodTarget(cdef, cid->name)};
           SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(vit->second, call->args, call->arg_names, sidx,
                                                     fb, pkg_ctx, expr.loc, mc.args, mc.arg_lvals,
                                                     &mc.default_arg_mask));
           return MakeIrStmt(std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), expr.loc);
         }
-        if ((cid->name == "pre_randomize" || cid->name == "post_randomize") && call->args.empty()) {
-          ir::HvlMethodCallIrStmt mc{.receiver = MakeIrExpr(ir::ThisIrExpr{}, expr.loc),
-                                     .method = cid->name};
-          return MakeIrStmt(std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), expr.loc);
-        }
-        if (const auto enc_sm = LookupEnclosingStaticMethod(current_class_, cid->name);
-            enc_sm.has_value()) {
+        if ((cid->name == "pre_randomize" || cid->name == "post_randomize") && call->args.empty())
+          return MakeIrStmt(
+              std::make_unique<ir::HvlMethodCallIrStmt>(ir::HvlMethodCallIrStmt{
+                  .receiver = MakeIrExpr(ir::ThisIrExpr{}, expr.loc), .method = cid->name}),
+              expr.loc);
+        if (const auto enc_sm = LookupEnclosingStaticMethod(current_class_, cid->name)) {
           SVPP_RETURN_IF_ERROR(
               CheckMethodAccess(design_.classes[enc_sm->first.Index()], cid->name, expr.loc));
           return lower_task_call(enc_sm->second);

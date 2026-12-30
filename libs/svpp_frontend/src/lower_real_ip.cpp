@@ -131,6 +131,7 @@ struct ConstArrayRef {
   const std::vector<lang::ConstValue>* flat = nullptr;
   const lang::ArrayValue* agg = nullptr;
   const ClassConstArrayParam* cls_arr = nullptr;
+  const lang::ResolvedType* elem_type = nullptr;
   bool is_four_state = false;
 
   [[nodiscard]] bool Empty() const noexcept {
@@ -204,7 +205,9 @@ ConstArrayRef FindConstArrayParam(const PkgSearchCtx& ctx,
       if (walk.Index() < class_param_envs.size()) {
         const auto& aparams = class_param_envs[walk.Index()].array_params;
         if (const auto it = aparams.find(bid.name); it != aparams.end()) {
-          return {.cls_arr = &it->second, .is_four_state = it->second.is_four_state};
+          return {.cls_arr = &it->second,
+                  .elem_type = &it->second.elem_type,
+                  .is_four_state = it->second.is_four_state};
         }
       }
       if (walk.Index() >= ctx.classes.size()) {
@@ -230,18 +233,20 @@ ConstArrayRef FindConstArrayParam(const PkgSearchCtx& ctx,
       return {};
     }
   }
-  auto is_4s = [&](const std::unordered_map<std::string, lang::ResolvedType>& ptypes) {
+  auto find_ptype = [&](const std::unordered_map<std::string, lang::ResolvedType>& ptypes)
+      -> const lang::ResolvedType* {
     const auto it = ptypes.find(bid.name);
-    return it != ptypes.end() && it->second.four_state;
+    return (it != ptypes.end()) ? &it->second : nullptr;
   };
   auto from_tbl = [&](const auto& tbl) -> ConstArrayRef {
-    const bool fs = is_4s(tbl.param_types);
+    const lang::ResolvedType* pt = find_ptype(tbl.param_types);
+    const bool fs = (pt != nullptr) && pt->four_state;
     if (const auto it = tbl.aggregate_params.find(bid.name);
         it != tbl.aggregate_params.end() && it->second != nullptr && it->second->AsArray()) {
-      return {.agg = it->second->AsArray(), .is_four_state = fs};
+      return {.agg = it->second->AsArray(), .elem_type = pt, .is_four_state = fs};
     }
     if (const auto it = tbl.array_params.find(bid.name); it != tbl.array_params.end()) {
-      return {.flat = &it->second, .is_four_state = fs};
+      return {.flat = &it->second, .elem_type = pt, .is_four_state = fs};
     }
     return {};
   };
@@ -256,8 +261,11 @@ ConstArrayRef FindConstArrayParam(const PkgSearchCtx& ctx,
       if (const auto it = pit->second.find(bid.name);
           it != pit->second.end() && it->second != nullptr && it->second->AsArray() != nullptr) {
         const auto ptit = ctx.elab.package_param_types.find(pname);
-        const bool fs = (ptit != ctx.elab.package_param_types.end()) && is_4s(ptit->second);
-        found = {.agg = it->second->AsArray(), .is_four_state = fs};
+        const lang::ResolvedType* pt =
+            (ptit != ctx.elab.package_param_types.end()) ? find_ptype(ptit->second) : nullptr;
+        found = {.agg = it->second->AsArray(),
+                 .elem_type = pt,
+                 .is_four_state = (pt != nullptr) && pt->four_state};
         return !found.Empty();
       }
     }
@@ -268,7 +276,9 @@ ConstArrayRef FindConstArrayParam(const PkgSearchCtx& ctx,
     if (fb != nullptr) {
       if (const auto lit = fb->local_array_params.find(bid.name);
           lit != fb->local_array_params.end()) {
-        return {.cls_arr = &lit->second, .is_four_state = lit->second.is_four_state};
+        return {.cls_arr = &lit->second,
+                .elem_type = &lit->second.elem_type,
+                .is_four_state = lit->second.is_four_state};
       }
     }
     if (IsShadowedInFrame(fb, bid)) {
@@ -589,11 +599,9 @@ std::optional<Result<Logic4>> Lowerer::TryEvalConstArrayElem(const lang::IdentEx
 
 // `LookupClassConstArrayParam` is implemented in `lower_class_lookup.cpp`.
 
-bool Lowerer::TryResolveConstArrayForeachBounds(const lang::IdentExpr& id,
-                                                std::optional<size_t> sidx,
-                                                const LocalFrameBuilder* fb,
-                                                const std::string& pkg_ctx, int64_t& left,
-                                                int64_t& right) const {
+bool Lowerer::TryResolveConstArrayForeachDims(
+    const lang::IdentExpr& id, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+    const std::string& pkg_ctx, std::vector<std::pair<int64_t, int64_t>>& bounds) const {
   const bool scope_shadowed = sidx.has_value() && *sidx < scopes_.size() &&
                               (LookupScopeSignal(*sidx, id.name).has_value() ||
                                LookupScopeArray(*sidx, id.name).has_value() ||
@@ -614,8 +622,36 @@ bool Lowerer::TryResolveConstArrayForeachBounds(const lang::IdentExpr& id,
   if (arr.Empty()) {
     return false;
   }
-  left = arr.LeftBound();
-  right = arr.RightBound();
+  bounds.emplace_back(arr.LeftBound(), arr.RightBound());
+  if (arr.agg != nullptr) {
+    const lang::ArrayValue* cur = arr.agg;
+    while (!cur->elements.empty()) {
+      const lang::ArrayValue* inner = cur->elements[0].AsArray();
+      if (inner == nullptr || inner->elements.empty()) {
+        break;
+      }
+      bounds.emplace_back(inner->left_bound, inner->EffectiveRightBound());
+      cur = inner;
+    }
+  }
+  if (const lang::ResolvedType* rt = arr.elem_type; rt != nullptr) {
+    if (!rt->packed_dims.empty()) {
+      for (const auto& [msb, lsb] : rt->packed_dims) {
+        bounds.emplace_back(msb, lsb);
+      }
+    } else {
+      const bool atom =
+          rt->kind == lang::BaseTypeKind::kByte || rt->kind == lang::BaseTypeKind::kShortint ||
+          rt->kind == lang::BaseTypeKind::kInt || rt->kind == lang::BaseTypeKind::kLongint ||
+          rt->kind == lang::BaseTypeKind::kInteger || rt->kind == lang::BaseTypeKind::kTime ||
+          rt->kind == lang::BaseTypeKind::kReal || rt->kind == lang::BaseTypeKind::kString ||
+          rt->kind == lang::BaseTypeKind::kChandle || rt->kind == lang::BaseTypeKind::kEvent ||
+          rt->kind == lang::BaseTypeKind::kVoid;
+      if (!atom && (rt->width > 1u || rt->msb != 0 || rt->lsb != 0)) {
+        bounds.emplace_back(rt->msb, rt->lsb);
+      }
+    }
+  }
   return true;
 }
 

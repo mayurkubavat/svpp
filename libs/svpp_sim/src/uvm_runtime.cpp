@@ -353,7 +353,12 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
     if (IsConstRefExpr(node.receiver.get())) {
       return;
     }
-    if (auto st = ExecQueueBuiltinStmt(design, state, h, node, locals, now, SourceLoc::Unknown(),
+    uint32_t qh = h;
+    if (qh == 0u && mut_state_for_calls_ != nullptr && node.receiver != nullptr &&
+        (node.method == "push_back" || node.method == "push_front" || node.method == "insert")) {
+      qh = EnsureStructQueueHandle(design, *mut_state_for_calls_, node, locals, now, current_proc_);
+    }
+    if (auto st = ExecQueueBuiltinStmt(design, state, qh, node, locals, now, SourceLoc::Unknown(),
                                        rec_depth);
         !st.has_value()) {
       runtime_error = st.error();
@@ -433,11 +438,16 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
     if (TryExecObjectRngMethodStmt(design, state, ObjectId(h), node, locals, now, rec_depth)) {
       return;
     }
-    // Synchronous OOP class void-method dispatch (`ap.write(tx)`, `child.build_phase(phase)`, etc.)
-    const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
-    if (const auto mit = cdef.vtable.find(node.method); mit != cdef.vtable.end()) {
-      target_sub_id = mit->second;
+    // Synchronous OOP class void-method dispatch (static if non-virtual per §8.20, else dynamic).
+    if (node.static_subprogram_id.has_value()) {
+      target_sub_id = *node.static_subprogram_id;
       target_this = ObjectId(h);
+    } else {
+      const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+      if (const auto mit = cdef.vtable.find(node.method); mit != cdef.vtable.end()) {
+        target_sub_id = mit->second;
+        target_this = ObjectId(h);
+      }
     }
   }
 

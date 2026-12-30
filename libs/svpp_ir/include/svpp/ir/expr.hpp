@@ -184,6 +184,7 @@ struct SliceIrExpr {
   bool is_real = false;      ///< True when slicing a `real` field from a struct (e.g. `EEnet.V`).
   bool is_string = false;    ///< True when slicing a `string` field from an unpacked struct.
   int32_t index_offset = 0;  ///< Signed offset applied before LSB normalization (`-:`/`+:`).
+  HvlKind hvl_kind = HvlKind::kNone;             ///< Container/handle kind for sliced struct field.
   std::unique_ptr<TaggedMemberCheck> tag_check;  ///< Active tag check for tagged union reads.
 };
 
@@ -337,9 +338,13 @@ struct HvlNewIrExpr {
   bool elem_signed = false;               ///< Element signedness for dynamic arrays/queues.
   bool elem_is_string = false;            ///< True when dynamic array elements are `string`.
   bool elem_is_handle = false;            ///< True when dynamic array elements are HVL handles.
+  HvlKind elem_kind = HvlKind::kNone;     ///< Nested container kind for multi-dim dynamic arrays.
   uint32_t elem_max_bound = 0;            ///< Inner queue bound + 1 for nested containers.
-  bool is_shallow_copy = false;           ///< True for IEEE 1800-2023 §8.12 `new src_obj`.
-  uint64_t default_arg_mask = 0;          ///< Bit i set iff `args[i]` came from callee default.
+  std::vector<uint32_t> elem_handle_offsets;  ///< Embedded struct handle bit offsets per element.
+  std::vector<HvlKind> elem_handle_kinds;     ///< Container kinds parallel to elem_handle_offsets.
+  std::optional<Logic4> elem_default_val;     ///< Optional field-wise default element value.
+  bool is_shallow_copy = false;               ///< True for IEEE 1800-2023 §8.12 `new src_obj`.
+  uint64_t default_arg_mask = 0;              ///< Bit i set iff `args[i]` came from callee default.
 };
 
 /// @brief Method invocation expression on an HVL handle (class, string, queue, assoc array, etc.).
@@ -349,6 +354,7 @@ struct HvlMethodCallIrExpr {
   std::vector<IrExprPtr> args;                     ///< Positional arguments.
   std::vector<std::optional<IrLvalue>> arg_lvals;  ///< Optional out/inout/ref lvalues.
   uint64_t default_arg_mask = 0;  ///< Bit i set iff `args[i]` came from callee default.
+  std::optional<uint32_t> static_subprogram_id;  ///< Non-virtual static dispatch target (§8.20).
 };
 
 /// @brief Indexed element read from a dynamic HVL container (queue, dyn array, assoc array,
@@ -479,8 +485,15 @@ struct CollectionLitIrExpr {
   HvlKind kind = HvlKind::kQueue;                  ///< Target collection kind.
   uint32_t elem_width = 32;                        ///< Element bit width.
   bool elem_signed = true;                         ///< Element signedness.
+  bool elem_four_state = false;                    ///< Element 4-state flag.
   bool elem_is_string = false;                     ///< True for `string` elements.
+  bool elem_is_handle = false;                     ///< True when elements store HVL handles.
   bool key_is_string = false;                      ///< True for string-keyed assoc literals.
+  uint32_t key_width = 0;                          ///< Integral assoc key width (`0` = wildcard).
+  bool key_signed = true;                          ///< Integral assoc key signedness.
+  HvlKind elem_kind = HvlKind::kNone;              ///< Inner container kind for nested literals.
+  std::vector<uint32_t> elem_handle_offsets;       ///< Embedded struct handle offsets per element.
+  std::vector<HvlKind> elem_handle_kinds;          ///< Container kinds parallel to offsets.
   std::vector<std::optional<int64_t>> assoc_keys;  ///< Associative keys (`nullopt` = `default`).
   /// String associative keys (`nullopt` = `default`) used when `key_is_string` is true.
   std::vector<std::optional<std::string>> assoc_str_keys;

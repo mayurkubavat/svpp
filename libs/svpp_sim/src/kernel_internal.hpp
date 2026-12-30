@@ -1563,9 +1563,33 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                  std::optional<ClockingSlice> slice = std::nullopt,
                                  NetId net_id = NetId::Invalid(),
                                  DriverId net_driver = DriverId::Invalid());
+  [[nodiscard]] Logic4 CloneEmbeddedStructContainers(const Logic4& bits,
+                                                     const std::vector<uint32_t>& offsets,
+                                                     const std::vector<ir::HvlKind>& kinds,
+                                                     uint32_t depth = 0u);
   [[nodiscard]] Logic4 CloneContainerIfNeeded(
       ir::HvlKind dst_hk, ir::HvlKind src_hk, const Logic4& rhs, uint32_t capacity = 0,
-      std::optional<std::pair<int64_t, bool>> dst_fixed_bounds = std::nullopt);
+      std::optional<std::pair<int64_t, bool>> dst_fixed_bounds = std::nullopt, uint32_t depth = 0u);
+  [[nodiscard]] HvlValue PrepareContainerElemWrite(ir::HvlKind elem_kind, uint32_t elem_max_bound,
+                                                   const std::vector<uint32_t>& offs,
+                                                   const std::vector<ir::HvlKind>& kinds,
+                                                   ir::HvlKind rhs_hk, const Logic4& rhs,
+                                                   uint32_t elem_w, bool elem_sg,
+                                                   bool resize_scalar);
+  uint32_t EnsureStructQueueHandle(const ir::SimDesign& design, StateBuffer& state,
+                                   const ir::HvlMethodCallIrStmt& node, std::vector<Logic4>& locals,
+                                   uint64_t now, ProcessId driver);
+  bool TryWriteBackSliceHandle(const ir::SimDesign& design, StateBuffer& state,
+                               const ir::IrExpr& expr, uint32_t handle, std::vector<Logic4>& locals,
+                               uint64_t now, ProcessId driver);
+  void CommitHvlContainerIndexWrite(ir::HvlKind target_kind, uint32_t h, const EvalVal& kv,
+                                    const Logic4& rhs, const Logic4& slice_rhs,
+                                    std::optional<std::string_view> rhs_str,
+                                    ir::HvlKind rhs_hvl_kind, std::optional<int64_t> slice_lsb,
+                                    uint32_t slice_width, std::pair<int64_t, int64_t> slice_clip);
+  EvalVal EvalHvlNewDynArray(const ir::SimDesign& design, const StateBuffer& state,
+                             const ir::HvlNewIrExpr& ne, const std::vector<Logic4>& locals,
+                             uint64_t now, uint32_t rec_depth);
   [[nodiscard]] Logic4 EvalQueueConcatToHandle(const ir::SimDesign& design,
                                                const StateBuffer& state,
                                                const ir::ConcatIrExpr& cat,

@@ -28,6 +28,7 @@
 #include "svpp/base/error.hpp"
 #include "svpp/base/ids.hpp"
 #include "svpp/base/logic4.hpp"
+#include "svpp/ir/types.hpp"
 
 namespace svpp::sim {
 
@@ -101,8 +102,11 @@ struct QueueSlot {
   bool elem_is_handle = false;  ///< True when elements store HVL object/container handles.
   uint32_t max_bound = 0;       ///< Maximum queue length (`0` means unbounded).
   uint32_t elem_max_bound = 0;  ///< Inner queue bound plus one for nested queues (`0` = unbounded).
+  ir::HvlKind elem_kind = ir::HvlKind::kNone;  ///< Inner container kind for nested containers.
   std::vector<uint32_t>
-      elem_handle_offsets;     ///< Bit offsets of handle subfields inside packed struct elements.
+      elem_handle_offsets;  ///< Bit offsets of handle subfields inside packed struct elements.
+  std::vector<ir::HvlKind>
+      elem_handle_kinds;       ///< Container kinds parallel to `elem_handle_offsets`.
   std::deque<HvlValue> elems;  ///< Stored queue elements.
 
   /// @brief Tracked `ref` argument handle that follows a queue element across shifts (IEEE 1800
@@ -149,9 +153,12 @@ struct DynArraySlot {
   bool elem_is_handle = false;  ///< True when elements store HVL handles.
   uint32_t elem_max_bound = 0;  ///< Inner queue bound plus one for nested queues (`0` = unbounded).
   int64_t index_lo = 0;         ///< Lowest declared index bound.
-  bool index_descending = false;  ///< True for descending index ranges (`[hi:lo]`).
+  bool index_descending = false;               ///< True for descending index ranges (`[hi:lo]`).
+  ir::HvlKind elem_kind = ir::HvlKind::kNone;  ///< Inner container kind for nested containers.
   std::vector<uint32_t>
-      elem_handle_offsets;      ///< Bit offsets of handle subfields inside packed elements.
+      elem_handle_offsets;  ///< Bit offsets of handle subfields inside packed elements.
+  std::vector<ir::HvlKind>
+      elem_handle_kinds;        ///< Container kinds parallel to `elem_handle_offsets`.
   std::vector<HvlValue> elems;  ///< Contiguous element storage.
 
   /// @brief Translates a SystemVerilog array index @p raw_idx into a zero-based offset in `elems`.
@@ -172,18 +179,44 @@ struct DynArraySlot {
 
 /// @brief Runtime state for a SystemVerilog associative array (`T[K]`, IEEE 1800 §7.8).
 struct AssocArraySlot {
-  uint32_t elem_width = 32;     ///< Element bit-width for integral elements.
-  bool elem_signed = true;      ///< Signedness for integral elements.
-  bool key_is_string = false;   ///< True when keys are SystemVerilog strings.
-  bool elem_string = false;     ///< True when values are SystemVerilog strings.
-  bool elem_is_handle = false;  ///< True when values store HVL handles.
-  bool key_is_handle = false;   ///< True when keys store HVL handles.
+  uint32_t elem_width = 32;      ///< Element bit-width for integral elements.
+  bool elem_signed = true;       ///< Signedness for integral elements.
+  bool key_is_string = false;    ///< True when keys are SystemVerilog strings.
+  uint32_t key_width = 0;        ///< Integral key bit-width (`0` = wildcard/unconstrained `[*]`).
+  bool key_signed = true;        ///< True when integral keys are signed.
+  bool elem_four_state = false;  ///< True when integral elements default-initialize to `X`.
+  bool elem_string = false;      ///< True when values are SystemVerilog strings.
+  bool elem_is_handle = false;   ///< True when values store HVL handles.
+  bool key_is_handle = false;    ///< True when keys store HVL handles.
   uint32_t elem_max_bound = 0;  ///< Inner queue bound plus one for nested queues (`0` = unbounded).
+  ir::HvlKind elem_kind = ir::HvlKind::kNone;  ///< Inner container kind for nested containers.
   std::vector<uint32_t>
       elem_handle_offsets;  ///< Bit offsets of handle subfields inside packed elements.
+  std::vector<ir::HvlKind>
+      elem_handle_kinds;                    ///< Container kinds parallel to `elem_handle_offsets`.
   std::map<std::string, HvlValue> str_map;  ///< Ordered map used when `key_is_string` is true.
   std::map<int64_t, HvlValue> int_map;      ///< Ordered map used for integral/handle keys.
   std::optional<HvlValue> default_value;    ///< Optional default value assigned via `default:` key.
+  std::optional<Logic4> elem_default_val;   ///< Optional field-wise default value for missing keys.
+
+  /// @brief Normalizes a known integral key to this array's declared `(key_width, key_signed)`.
+  /// @param bits Known 4-state integral key value.
+  /// @return Normalized 64-bit integer key for `int_map` lookup and ordering.
+  [[nodiscard]] int64_t NormalizeIntKey(const Logic4& bits) const noexcept {
+    if (key_width == 0u) {
+      return static_cast<int64_t>(bits.Resize(64u, bits.IsSigned()).ToU64().value_or(0));
+    }
+    const Logic4 narrowed = bits.Resize(key_width, bits.IsSigned()).Resize(key_width, key_signed);
+    return static_cast<int64_t>(narrowed.Resize(64u, key_signed).ToU64().value_or(0));
+  }
+
+  /// @brief Resolves `first`/`last`/`next`/`prev` iterator position on `int_map` respecting
+  ///        signed vs unsigned 64-bit ordering.
+  /// @param method One of `"first"`, `"last"`, `"next"`, `"prev"`.
+  /// @param cur_key Normalized current key for `"next"` / `"prev"`.
+  /// @return Matching key, or `std::nullopt` if none.
+  [[nodiscard]] std::optional<int64_t> StepIntKey(std::string_view method,
+                                                  int64_t cur_key = 0) const noexcept;
 };
 
 /// @brief Runtime state for an instantiated SystemVerilog OOP class object (IEEE 1800 §8).
@@ -279,11 +312,15 @@ class HvlHeap {
   /// @param elem_is_handle True if elements store HVL handles.
   /// @param elem_handle_offsets Bit offsets of handle subfields inside packed struct elements.
   /// @param elem_max_bound Inner queue bound plus one for nested queues (`0` = unbounded).
+  /// @param elem_kind Inner container kind when queue elements are containers.
+  /// @param elem_handle_kinds Container kinds parallel to `elem_handle_offsets`.
   /// @return 1-based queue handle.
   [[nodiscard]] uint32_t AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_string = false,
                                     uint32_t max_bound = 0, bool elem_is_handle = false,
                                     std::vector<uint32_t> elem_handle_offsets = {},
-                                    uint32_t elem_max_bound = 0);
+                                    uint32_t elem_max_bound = 0,
+                                    ir::HvlKind elem_kind = ir::HvlKind::kNone,
+                                    std::vector<ir::HvlKind> elem_handle_kinds = {});
 
   /// @brief Looks up a mutable `QueueSlot` by 1-based handle.
   /// @param handle 1-based queue handle.
@@ -306,13 +343,17 @@ class HvlHeap {
   /// @param elem_is_handle True if elements store HVL handles.
   /// @param elem_handle_offsets Bit offsets of handle subfields inside packed struct elements.
   /// @param elem_max_bound Inner queue bound plus one for nested queues (`0` = unbounded).
+  /// @param elem_kind Inner container kind when dynamic array elements are containers.
+  /// @param elem_handle_kinds Container kinds parallel to `elem_handle_offsets`.
   /// @return 1-based dynamic array handle.
   [[nodiscard]] uint32_t AllocDynArray(uint32_t elem_width, bool elem_signed,
                                        bool elem_string = false, uint32_t fixed_size = 0,
                                        bool elem_four_state = false, int64_t index_lo = 0,
                                        bool index_descending = false, bool elem_is_handle = false,
                                        std::vector<uint32_t> elem_handle_offsets = {},
-                                       uint32_t elem_max_bound = 0);
+                                       uint32_t elem_max_bound = 0,
+                                       ir::HvlKind elem_kind = ir::HvlKind::kNone,
+                                       std::vector<ir::HvlKind> elem_handle_kinds = {});
 
   /// @brief Looks up a mutable `DynArraySlot` by 1-based handle.
   /// @param handle 1-based dynamic array handle.
@@ -333,11 +374,22 @@ class HvlHeap {
   /// @param elem_handle_offsets Bit offsets of handle subfields inside packed struct elements.
   /// @param elem_string True if values are SystemVerilog strings.
   /// @param elem_max_bound Inner queue bound plus one for nested queues (`0` = unbounded).
+  /// @param elem_kind Inner container kind when values are containers.
+  /// @param elem_handle_kinds Container kinds parallel to `elem_handle_offsets`.
+  /// @param key_width Integral key bit-width (`0` = wildcard/unconstrained `[*]`).
+  /// @param key_signed True when integral keys are signed.
+  /// @param elem_four_state True when integral elements default-initialize to `X`.
+  /// @param elem_default_val Optional field-wise default value for missing keys.
   /// @return 1-based associative array handle.
   [[nodiscard]] uint32_t AllocAssocArray(uint32_t elem_width, bool elem_signed, bool key_is_string,
                                          bool elem_is_handle = false, bool key_is_handle = false,
                                          std::vector<uint32_t> elem_handle_offsets = {},
-                                         bool elem_string = false, uint32_t elem_max_bound = 0);
+                                         bool elem_string = false, uint32_t elem_max_bound = 0,
+                                         ir::HvlKind elem_kind = ir::HvlKind::kNone,
+                                         std::vector<ir::HvlKind> elem_handle_kinds = {},
+                                         uint32_t key_width = 0, bool key_signed = true,
+                                         bool elem_four_state = false,
+                                         std::optional<Logic4> elem_default_val = std::nullopt);
 
   /// @brief Looks up a mutable `AssocArraySlot` by 1-based handle.
   /// @param handle 1-based associative array handle.

@@ -4,6 +4,8 @@
  * static/type/constant member lookup helpers.
  */
 #include <bit>
+#include <charconv>
+#include <cstdlib>
 #include <unordered_set>
 
 #include "lower_internal.hpp"
@@ -226,7 +228,7 @@ bool Lowerer::IsEnclosedByClass(ClassId inner, ClassId outer) const noexcept {
       return true;
     }
     if (outer_ast != nullptr && enc.Index() < class_ast_by_id_.size() &&
-        class_ast_by_id_[enc.Index()] == outer_ast) {
+        IsUnspecializedTemplate(enc) && class_ast_by_id_[enc.Index()] == outer_ast) {
       return true;
     }
     enc = (enc.Index() < enclosing_class_by_id_.size()) ? enclosing_class_by_id_[enc.Index()]
@@ -601,6 +603,153 @@ const ClassConstArrayParam* Lowerer::LookupClassConstArrayParam(const lang::Iden
     }
   }
   return nullptr;
+}
+
+bool Lowerer::ParseBuiltinAssocKeyType(std::string_view raw, std::optional<size_t> sidx,
+                                       uint32_t& out_width, bool& out_signed) const {
+  auto trim = [](std::string_view s) {
+    while (!s.empty() && (s.front() == ' ' || s.front() == '\t'))
+      s.remove_prefix(1u);
+    while (!s.empty() && (s.back() == ' ' || s.back() == '\t'))
+      s.remove_suffix(1u);
+    return s;
+  };
+  raw = trim(raw);
+  if (raw.empty() || raw == "*") {
+    out_width = 0u;
+    out_signed = false;
+    return true;
+  }
+  if (raw == "process") {
+    out_width = 64u;
+    out_signed = false;
+    return true;
+  }
+  auto next_word = [&](std::string_view& s) -> std::string_view {
+    s = trim(s);
+    size_t i = 0u;
+    while (i < s.size() && ((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z') ||
+                            (s[i] >= '0' && s[i] <= '9') || s[i] == '_')) {
+      ++i;
+    }
+    const std::string_view w = s.substr(0u, i);
+    s.remove_prefix(i);
+    return w;
+  };
+  std::string_view rest = raw;
+  const std::string_view base = next_word(rest);
+  uint64_t total_w = 0u;
+  bool is_signed = false;
+  if (base == "byte") {
+    total_w = 8u;
+    is_signed = true;
+  } else if (base == "shortint") {
+    total_w = 16u;
+    is_signed = true;
+  } else if (base == "int" || base == "integer") {
+    total_w = 32u;
+    is_signed = true;
+  } else if (base == "longint") {
+    total_w = 64u;
+    is_signed = true;
+  } else if (base == "time") {
+    total_w = 64u;
+    is_signed = false;
+  } else if (base == "bit" || base == "logic" || base == "reg") {
+    total_w = 1u;
+    is_signed = false;
+  } else {
+    return false;
+  }
+  rest = trim(rest);
+  if (!rest.empty() && rest.front() != '[') {
+    const std::string_view qual = next_word(rest);
+    if (qual == "signed") {
+      is_signed = true;
+    } else if (qual == "unsigned") {
+      is_signed = false;
+    } else {
+      return false;
+    }
+  }
+  auto eval_bound = [&](std::string_view tok) -> std::optional<int64_t> {
+    tok = trim(tok);
+    int64_t v = 0;
+    const auto [ptr, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), v);
+    if (ec == std::errc{} && ptr == tok.data() + tok.size()) {
+      return v;
+    }
+    const size_t op = tok.find_first_of("+-", 1u);
+    const std::string_view id_part = trim(op == std::string_view::npos ? tok : tok.substr(0u, op));
+    int64_t delta = 0;
+    if (op != std::string_view::npos) {
+      const std::string_view rhs_part = trim(tok.substr(op + 1u));
+      const auto [rp, rec] =
+          std::from_chars(rhs_part.data(), rhs_part.data() + rhs_part.size(), delta);
+      if (rec != std::errc{} || rp != rhs_part.data() + rhs_part.size()) {
+        return std::nullopt;
+      }
+      if (tok[op] == '-') {
+        delta = -delta;
+      }
+    }
+    lang::IdentExpr id_node;
+    if (const size_t sep = id_part.rfind("::"); sep != std::string_view::npos) {
+      id_node.package_scope = std::string(trim(id_part.substr(0u, sep)));
+      id_node.name = std::string(trim(id_part.substr(sep + 2u)));
+    } else {
+      id_node.name = std::string(id_part);
+    }
+    lang::Expr id_e{.node = std::move(id_node)};
+    if (const auto ev = EvalStaticI64(id_e, sidx.value_or(scopes_.size())); ev.has_value()) {
+      return *ev + delta;
+    }
+    return std::nullopt;
+  };
+  rest = trim(rest);
+  while (!rest.empty() && rest.front() == '[') {
+    const size_t rb = rest.find(']');
+    if (rb == std::string_view::npos) {
+      return false;
+    }
+    const std::string_view inner = rest.substr(1u, rb - 1u);
+    size_t colon = std::string_view::npos;
+    for (size_t i = 0u; i < inner.size(); ++i) {
+      if (inner[i] == ':') {
+        if (i + 1u < inner.size() && inner[i + 1u] == ':') {
+          ++i;
+          continue;
+        }
+        colon = i;
+        break;
+      }
+    }
+    if (colon == std::string_view::npos) {
+      return false;
+    }
+    const auto hi = eval_bound(inner.substr(0u, colon));
+    const auto lo = eval_bound(inner.substr(colon + 1u));
+    if (!hi.has_value() || !lo.has_value()) {
+      return false;
+    }
+    const uint64_t diff = (*hi >= *lo) ? (static_cast<uint64_t>(*hi) - static_cast<uint64_t>(*lo))
+                                       : (static_cast<uint64_t>(*lo) - static_cast<uint64_t>(*hi));
+    if (diff >= 1'048'576u) {
+      return false;
+    }
+    const uint64_t span = diff + 1u;
+    if (total_w > 1'048'576u / span) {
+      return false;
+    }
+    total_w *= span;
+    rest = trim(rest.substr(rb + 1u));
+  }
+  if (!rest.empty()) {
+    return false;
+  }
+  out_width = static_cast<uint32_t>(total_w);
+  out_signed = is_signed;
+  return true;
 }
 
 }  // namespace svpp::frontend::detail

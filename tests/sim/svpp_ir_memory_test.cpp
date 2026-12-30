@@ -310,7 +310,7 @@ TEST(SvppIrMemoryTest, StructFieldInterningO1Across256InstancesAndIrCacheRoundTr
   const std::string fp = "svpp_ir_memory_test_packed_256_fp";
   auto saved = svpp::sim::SaveSimDesignCache(d256, cache_file, fp);
   ASSERT_TRUE(saved.has_value()) << saved.error().Format();
-  EXPECT_EQ(saved->schema_version, 10u);
+  EXPECT_EQ(saved->schema_version, 11u);
 
   auto loaded = svpp::sim::LoadSimDesignCache(cache_file, fp);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
@@ -578,12 +578,12 @@ TEST(SvppIrMemoryTest, ProcessTemplateScalingO1Across256IdenticalTilesAndIrCache
   const std::string fp = "tile256_v8_fp";
   auto saved = svpp::sim::SaveSimDesignCache(d256, cache_file, fp);
   ASSERT_TRUE(saved.has_value()) << saved.error().Format();
-  EXPECT_EQ(saved->schema_version, 10u);
+  EXPECT_EQ(saved->schema_version, 11u);
 
   svpp::sim::IrCacheMetadata load_meta;
   auto loaded = svpp::sim::LoadSimDesignCache(cache_file, fp, &load_meta);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
-  EXPECT_EQ(load_meta.schema_version, 10u);
+  EXPECT_EQ(load_meta.schema_version, 11u);
 
   const svpp::ir::IrMemoryStats m_loaded = loaded->ComputeIrMemoryStats();
   EXPECT_EQ(m_loaded.total_bytes, SumBuckets(m_loaded));
@@ -844,7 +844,7 @@ endmodule
   const std::filesystem::path cache_file = tmp_dir / "matrix.ircache";
   auto saved = svpp::sim::SaveSimDesignCache(design, cache_file, "matrix_v8_fp");
   ASSERT_TRUE(saved.has_value()) << saved.error().Format();
-  EXPECT_EQ(saved->schema_version, 10u);
+  EXPECT_EQ(saved->schema_version, 11u);
 
   auto loaded = svpp::sim::LoadSimDesignCache(cache_file, "matrix_v8_fp");
   ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();

@@ -124,6 +124,7 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
         mc.receiver =
             std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
         mc.method = id->name;
+        mc.static_subprogram_id = ResolveStaticMethodTarget(cdef, id->name);
         const std::vector<lang::ExprPtr> empty_args;
         const std::vector<std::string> empty_names;
         if (auto ar = LowerOrderedCallArgs(vit->second, empty_args, empty_names, sidx, fb, pkg_ctx,
@@ -140,6 +141,7 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
         mc.receiver =
             std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
         mc.method = id->name;
+        mc.static_subprogram_id = ResolveStaticMethodTarget(cdef, id->name);
         return std::make_unique<ir::IrStmt>(ir::IrStmt{
             .node = std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), .loc = expr.loc});
       }
@@ -227,12 +229,14 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
     }
 
     std::optional<uint32_t> method_sub_id;
+    std::optional<uint32_t> static_sub_id;
     if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
       if (auto acc = CheckMethodAccess(*cdef, mem->member, expr.loc); !acc.has_value()) {
         return std::unexpected(std::move(acc).error());
       }
       if (const auto mit = cdef->vtable.find(mem->member); mit != cdef->vtable.end()) {
         method_sub_id = mit->second;
+        static_sub_id = ResolveStaticMethodTarget(*cdef, mem->member);
       }
     } else if (const auto if_sidx = FindInterfaceScopeForExpr(*mem->base, sidx, fb);
                if_sidx.has_value() && *if_sidx < scopes_.size()) {
@@ -254,6 +258,7 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
       mc.receiver_lval = std::move(*rlv);
     }
     mc.method = mem->member;
+    mc.static_subprogram_id = static_sub_id;
     if (method_sub_id.has_value()) {
       const std::vector<lang::ExprPtr> empty_args;
       const std::vector<std::string> empty_names;

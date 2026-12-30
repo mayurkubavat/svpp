@@ -34,7 +34,8 @@ std::string CollectDiags(const frontend::CompileResult& compiled) {
   return out;
 }
 
-std::string RunSv(std::string_view sv, const char* filename, bool enable_crv = true) {
+[[maybe_unused]] std::string RunSv(std::string_view sv, const char* filename,
+                                   bool enable_crv = true) {
   frontend::CompileOptions copts;
   copts.features.enable_crv = enable_crv;
   auto compiled = frontend::CompileStringWithDiagnostics(filename, std::string(sv), copts);
@@ -62,7 +63,7 @@ std::string RunSv(std::string_view sv, const char* filename, bool enable_crv = t
   return res->stdout_text;
 }
 
-std::string RunSvExpectError(std::string_view sv, const char* filename) {
+[[maybe_unused]] std::string RunSvExpectError(std::string_view sv, const char* filename) {
   frontend::CompileOptions copts;
   copts.features.enable_crv = true;
   auto compiled = frontend::CompileStringWithDiagnostics(filename, std::string(sv), copts);

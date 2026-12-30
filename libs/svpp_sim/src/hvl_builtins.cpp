@@ -77,7 +77,8 @@ Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
         hvl_heap.AllocQueue(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_elem_is_string,
                             m.queue_capacity,
                             m.class_id.IsValid() || m.hvl_elem_kind != ir::HvlKind::kNone,
-                            m.embedded_handle_offsets, m.elem_queue_capacity),
+                            m.embedded_handle_offsets, m.elem_queue_capacity, m.hvl_elem_kind,
+                            m.embedded_handle_kinds),
         false);
   }
   if (m.hvl_kind == ir::HvlKind::kDynArray) {
@@ -88,7 +89,8 @@ Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
                                m.fixed_array_size, outer_4s, m.fixed_array_lo,
                                m.fixed_array_descending,
                                m.class_id.IsValid() || m.hvl_elem_kind != ir::HvlKind::kNone,
-                               m.embedded_handle_offsets, m.elem_queue_capacity),
+                               m.embedded_handle_offsets, m.elem_queue_capacity, m.hvl_elem_kind,
+                               m.embedded_handle_kinds),
         false);
   }
   if (m.hvl_kind == ir::HvlKind::kAssocArray) {
@@ -97,7 +99,9 @@ Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
         hvl_heap.AllocAssocArray(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_key_is_string,
                                  m.class_id.IsValid() || m.hvl_elem_kind != ir::HvlKind::kNone,
                                  m.hvl_key_class_id.IsValid(), m.embedded_handle_offsets,
-                                 m.hvl_elem_is_string, m.elem_queue_capacity),
+                                 m.hvl_elem_is_string, m.elem_queue_capacity, m.hvl_elem_kind,
+                                 m.embedded_handle_kinds, m.hvl_key_width, m.hvl_key_signed,
+                                 m.hvl_elem_four_state),
         false);
   }
   return m.init_val;
@@ -342,10 +346,13 @@ Status Kernel::Impl::ExecQueueBuiltinStmt(const ir::SimDesign& design, const Sta
           "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
       return OkStatus();
     }
-    HvlValue hv =
-        v.is_string ? HvlValue::FromString(v.str)
-                    : HvlValue::FromLogic(ResizeForAssign(v.logic, q->elem_width, q->elem_signed));
-    if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(hv), loc)) {
+    HvlValue hv = v.is_string ? HvlValue::FromString(v.str)
+                              : PrepareContainerElemWrite(
+                                    q->elem_kind, q->elem_max_bound, q->elem_handle_offsets,
+                                    q->elem_handle_kinds, ResolveReceiverHvlKind(design, v, actual),
+                                    v.logic, q->elem_width, q->elem_signed, true);
+    q = hvl_heap.GetQueue(handle);
+    if (q == nullptr || !CheckHeapBudget(HvlHeap::EstimateValueBytes(hv), loc)) {
       return std::unexpected(
           runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "heap limit")));
     }
@@ -425,28 +432,16 @@ bool Kernel::Impl::StepAssocArrayIter(const ir::SimDesign& design, StateBuffer& 
     return true;
   }
 
-  if (aa->int_map.empty()) {
+  int64_t cur_k = 0;
+  if (method == "next" || method == "prev") {
+    const EvalVal kv = EvalExpr(design, state, *args[0], locals, now, rec_depth + 1);
+    cur_k = aa->NormalizeIntKey(kv.logic);
+  }
+  const auto stepped = aa->StepIntKey(method, cur_k);
+  if (!stepped.has_value()) {
     return false;
   }
-  auto it = aa->int_map.end();
-  if (method == "first") {
-    it = aa->int_map.begin();
-  } else if (method == "last") {
-    it = std::prev(aa->int_map.end());
-  } else if (method == "next") {
-    const EvalVal kv = EvalExpr(design, state, *args[0], locals, now, rec_depth + 1);
-    it = aa->int_map.upper_bound(EvalAsSignedI64(kv.logic));
-  } else if (method == "prev") {
-    const EvalVal kv = EvalExpr(design, state, *args[0], locals, now, rec_depth + 1);
-    auto lb = aa->int_map.lower_bound(EvalAsSignedI64(kv.logic));
-    if (lb != aa->int_map.begin()) {
-      it = std::prev(lb);
-    }
-  }
-  if (it == aa->int_map.end()) {
-    return false;
-  }
-  CommitBlockingLvalue(design, state, dst, Logic4::FromI64(dst.width, it->first, dst.is_signed),
+  CommitBlockingLvalue(design, state, dst, Logic4::FromI64(dst.width, *stepped, dst.is_signed),
                        locals, now, pid);
   return true;
 }
@@ -468,7 +463,7 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalAssocArrayBuiltinMethod(
     if (aa->key_is_string) {
       found = aa->str_map.contains(kv.str);
     } else if (kv.logic.IsKnown()) {
-      found = aa->int_map.contains(EvalAsSignedI64(kv.logic));
+      found = aa->int_map.contains(aa->NormalizeIntKey(kv.logic));
     }
     return scalar(found ? 1u : 0u);
   }
@@ -519,7 +514,7 @@ void Kernel::Impl::ExecAssocArrayBuiltinStmt(const ir::SimDesign& design, StateB
           aa->str_map.erase(it);
         }
       } else if (kv.logic.IsKnown()) {
-        const int64_t key = EvalAsSignedI64(kv.logic);
+        const int64_t key = aa->NormalizeIntKey(kv.logic);
         if (const auto it = aa->int_map.find(key); it != aa->int_map.end()) {
           hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(it->second) + 64u);
           aa->int_map.erase(it);
@@ -545,12 +540,18 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
     const uint32_t nqcap = (!is_leaf && fm.unpacked_dims[dim_idx + 1u].kind == ir::HvlKind::kQueue)
                                ? fm.unpacked_dims[dim_idx + 1u].queue_capacity
                                : (is_leaf ? fm.elem_queue_capacity : 0u);
+    const ir::HvlKind ekind = !is_leaf ? fm.unpacked_dims[dim_idx + 1u].kind
+                                       : ((ndims == 1u || fm.hvl_elem_kind == ir::HvlKind::kProcess)
+                                              ? fm.hvl_elem_kind
+                                              : ir::HvlKind::kNone);
     static const std::vector<uint32_t> kNoOffs;
+    static const std::vector<ir::HvlKind> kNoKinds;
     const auto& offs = is_leaf ? fm.embedded_handle_offsets : kNoOffs;
+    const auto& kinds = is_leaf ? fm.embedded_handle_kinds : kNoKinds;
     if (dim.kind == ir::HvlKind::kDynArray) {
       const uint32_t dh = hvl_heap.AllocDynArray(
           ew, esg, estr, dim.fixed_size, (is_leaf && !ehandle) ? fm.four_state : false,
-          dim.fixed_lo, dim.fixed_descending, ehandle, offs, nqcap);
+          dim.fixed_lo, dim.fixed_descending, ehandle, offs, nqcap, ekind, kinds);
       if (dh == 0u) {
         ReportHeapLimitIfExceeded();
         return 0u;
@@ -568,11 +569,13 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
       }
       return dh;
     }
-    const uint32_t h =
-        (dim.kind == ir::HvlKind::kQueue)
-            ? hvl_heap.AllocQueue(ew, esg, estr, dim.queue_capacity, ehandle, offs, nqcap)
-            : hvl_heap.AllocAssocArray(ew, esg, dim.key_is_string, ehandle,
-                                       dim.key_class_id.IsValid(), offs, estr, nqcap);
+    const uint32_t h = (dim.kind == ir::HvlKind::kQueue)
+                           ? hvl_heap.AllocQueue(ew, esg, estr, dim.queue_capacity, ehandle, offs,
+                                                 nqcap, ekind, kinds)
+                           : hvl_heap.AllocAssocArray(
+                                 ew, esg, dim.key_is_string, ehandle, dim.key_class_id.IsValid(),
+                                 offs, estr, nqcap, ekind, kinds, dim.key_width, dim.key_signed,
+                                 (is_leaf && !ehandle) ? fm.four_state : false);
     if (h == 0u) {
       ReportHeapLimitIfExceeded();
     }
@@ -588,6 +591,8 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
                                        .fixed_descending = fm.fixed_array_descending,
                                        .queue_capacity = fm.queue_capacity,
                                        .key_is_string = fm.hvl_key_is_string,
+                                       .key_width = fm.hvl_key_width,
+                                       .key_signed = fm.hvl_key_signed,
                                        .key_class_id = fm.hvl_key_class_id,
                                        .key_enum_id = fm.hvl_key_enum_id};
       const size_t nd = fm.unpacked_dims.empty() ? 1u : fm.unpacked_dims.size();
@@ -616,8 +621,8 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
       if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
         obj->fields[i] = HvlValue::FromHandle(mh);
       }
-    } else if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.init_new && fm.class_id.IsValid() &&
-               rec_depth < 64u) {
+    } else if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.init_new &&
+               !cdef.constructor_id.has_value() && fm.class_id.IsValid() && rec_depth < 64u) {
       ir::HvlNewIrExpr sub_ne{.kind = ir::HvlKind::kClassObject, .class_id = fm.class_id};
       const EvalVal sub_v = EvalHvlNew(design, state, sub_ne, locals, now, rec_depth + 1u);
       if (auto* obj = hvl_heap.GetObject(oid); obj != nullptr) {
@@ -676,26 +681,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalShallowCopyObject(const ir::SimDesign& d
   for (size_t i = 0; i < copied_fields.size() && i < cdef.fields.size(); ++i) {
     const ir::ClassFieldMeta& fm = cdef.fields[i];
     if (fm.is_array || fm.hvl_kind == ir::HvlKind::kDynArray ||
-        fm.hvl_kind == ir::HvlKind::kQueue) {
+        fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kAssocArray) {
       const ir::HvlKind hk = fm.is_array ? ir::HvlKind::kDynArray : fm.hvl_kind;
       const Logic4 cloned = CloneContainerIfNeeded(hk, hk, copied_fields[i].bits, fm.queue_capacity,
                                                    detail::FixedArrayBoundsOf(fm));
       copied_fields[i] = HvlValue::FromLogic(cloned);
-    } else if (fm.hvl_kind == ir::HvlKind::kAssocArray) {
-      const auto ah = static_cast<uint32_t>(copied_fields[i].bits.ToU64().value_or(0));
-      if (const auto* src_aa = hvl_heap.GetAssocArray(ah); src_aa != nullptr) {
-        const auto copy_aa = *src_aa;
-        const uint32_t new_ah = hvl_heap.AllocAssocArray(
-            copy_aa.elem_width, copy_aa.elem_signed, copy_aa.key_is_string, copy_aa.elem_is_handle,
-            copy_aa.key_is_handle, copy_aa.elem_handle_offsets, copy_aa.elem_string,
-            copy_aa.elem_max_bound);
-        if (auto* dst_aa = hvl_heap.GetAssocArray(new_ah); dst_aa != nullptr) {
-          dst_aa->int_map = copy_aa.int_map;
-          dst_aa->str_map = copy_aa.str_map;
-          dst_aa->default_value = copy_aa.default_value;
-        }
-        copied_fields[i] = HvlValue::FromHandle(new_ah);
-      }
+    } else if (fm.hvl_kind == ir::HvlKind::kNone && !fm.embedded_handle_kinds.empty()) {
+      copied_fields[i] = HvlValue::FromLogic(CloneEmbeddedStructContainers(
+          copied_fields[i].bits, fm.embedded_handle_offsets, fm.embedded_handle_kinds));
     }
   }
   if (auto* dst_obj = hvl_heap.GetObject(dst_oid); dst_obj != nullptr) {

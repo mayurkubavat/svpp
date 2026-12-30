@@ -305,14 +305,16 @@ Status Lowerer::CheckMemberVisibility(std::string_view member_name,
           : "outside class";
 
   if (access.is_local) {
-    if (current_class_.IsValid() && (current_class_ == access.owner_class ||
-                                     IsEnclosedByClass(current_class_, access.owner_class) ||
-                                     (current_class_.Index() < class_ast_by_id_.size() &&
-                                      access.owner_class.Index() < class_ast_by_id_.size() &&
-                                      class_ast_by_id_[current_class_.Index()] ==
-                                          class_ast_by_id_[access.owner_class.Index()]))) {
+    bool allowed =
+        current_class_.IsValid() && (current_class_ == access.owner_class ||
+                                     IsEnclosedByClass(current_class_, access.owner_class));
+    if (!allowed && current_class_.IsValid() && IsUnspecializedTemplate(current_class_) &&
+        current_class_.Index() < class_ast_by_id_.size() &&
+        access.owner_class.Index() < class_ast_by_id_.size() &&
+        class_ast_by_id_[current_class_.Index()] == class_ast_by_id_[access.owner_class.Index()])
+      allowed = true;
+    if (allowed)
       return OkStatus();
-    }
     return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                        fmt::format("cannot access local member '{}::{}' from {}",
                                                    owner_name, member_name, caller_desc),
@@ -370,6 +372,7 @@ Status Lowerer::CheckMethodAccess(const ir::SimClassDef& cdef, std::string_view 
 
 void Lowerer::IndexClassSyntax(std::span<const lang::Token> tokens,
                                std::span<const lang::ModuleItem> unit_items) {
+  class_syntax_indexed_ = true;
   for (const auto& item : unit_items) {
     if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node)) {
       unit_type_names_.insert(td->name);
@@ -610,44 +613,44 @@ SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang:
                                             std::optional<size_t> sidx) {
   const SignalId ssid(static_cast<uint32_t>(design_.signals.size()));
   ir::HvlKind hk = ClassifyHvlKind(lrt, {}, sidx);
-  bool key_is_str = false;
+  bool key_is_str = false, key_sg = true;
+  uint32_t key_w = 0u;
   const bool elem_is_str = (lrt.kind == lang::BaseTypeKind::kString);
   ClassId key_cid = ClassId::Invalid();
   std::optional<uint32_t> key_eid;
   if (!lv.unpacked_dims.empty()) {
     const lang::RangeDim& ud = lv.unpacked_dims[0];
-    if (ud.kind == lang::RangeDim::Kind::kQueue) {
+    if (ud.kind == lang::RangeDim::Kind::kQueue)
       hk = ir::HvlKind::kQueue;
-    } else if (ud.kind == lang::RangeDim::Kind::kDynamic) {
+    else if (ud.kind == lang::RangeDim::Kind::kDynamic)
       hk = ir::HvlKind::kDynArray;
-    } else if (const auto aki = TryResolveAssocKeyDim(ud, sidx); aki.has_value()) {
+    else if (const auto aki = TryResolveAssocKeyDim(ud, sidx); aki.has_value()) {
       hk = ir::HvlKind::kAssocArray;
-      key_is_str = aki->is_string;
-      key_cid = aki->key_class_id;
-      key_eid = aki->key_enum_id;
+      key_is_str = aki->is_string, key_w = aki->key_width, key_sg = aki->key_signed;
+      key_cid = aki->key_class_id, key_eid = aki->key_enum_id;
     }
   }
   ClassId scid = ClassId::Invalid();
   if (hk == ir::HvlKind::kClassObject ||
       ((hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
         hk == ir::HvlKind::kAssocArray) &&
-       lrt.kind == lang::BaseTypeKind::kNamed)) {
-    if (const auto cit = LookupClassByName(lrt.type_name, sidx); cit.has_value()) {
+       lrt.kind == lang::BaseTypeKind::kNamed))
+    if (const auto cit = LookupClassByName(lrt.type_name, sidx); cit.has_value())
       scid = *cit;
-    }
-  }
   Logic4 init_val = (hk != ir::HvlKind::kNone)
                         ? Logic4::Zero(64, false)
                         : ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name);
   if (lv.init != nullptr && hk == ir::HvlKind::kNone) {
     if (lrt.kind == lang::BaseTypeKind::kReal) {
-      if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&lv.init->node); rl != nullptr) {
+      if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&lv.init->node); rl != nullptr)
         init_val = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
-      }
-    } else if (auto cv = EvalStaticLogic(*lv.init, sidx.value_or(0)); cv.has_value()) {
+    } else if (auto cv = EvalStaticLogic(*lv.init, sidx.value_or(0)); cv.has_value())
       init_val = cv->Resize(lrt.width, lrt.is_signed);
-    }
   }
+  std::vector<uint32_t> emb_offs;
+  std::vector<ir::HvlKind> emb_kinds;
+  if (!lrt.struct_fields.empty())
+    CollectEmbeddedStructHandles(lrt.struct_fields, 0u, emb_offs, emb_kinds);
   const ScopeId owner_scope = sidx.has_value() ? scopes_[*sidx].scope_id : ScopeId(0);
   design_.signals.push_back(ir::SimSignal{
       .id = ssid,
@@ -664,6 +667,8 @@ SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang:
       .class_id = scid,
       .enum_id = (hk == ir::HvlKind::kNone) ? RegisterEnumType(lrt) : std::nullopt,
       .hvl_key_is_string = key_is_str,
+      .hvl_key_width = key_w,
+      .hvl_key_signed = key_sg,
       .hvl_key_class_id = key_cid,
       .hvl_key_enum_id = key_eid,
       .hvl_elem_is_string = elem_is_str,
@@ -673,12 +678,15 @@ SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang:
               : LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, sidx),
       .hvl_elem_width = lrt.width,
       .hvl_elem_signed = lrt.is_signed,
+      .hvl_elem_four_state = lrt.four_state,
       .queue_capacity = QueueCapacity(lv.unpacked_dims, sidx.value_or(0)),
       .elem_queue_capacity = InnerQueueCapacity(lv.type, lv.unpacked_dims, sidx),
       .is_port = false,
       .is_inout = false,
       .init_val = std::move(init_val),
       .backing_net = NetId::Invalid(),
+      .embedded_handle_offsets = std::move(emb_offs),
+      .embedded_handle_kinds = std::move(emb_kinds),
       .loc = lv.loc,
       .is_real = (lrt.kind == lang::BaseTypeKind::kReal) && hk == ir::HvlKind::kNone,
   });
@@ -690,15 +698,12 @@ SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang:
 
 std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocKeyDim(const lang::RangeDim& ud,
                                                                     std::optional<size_t> sidx) {
-  auto is_builtin_int_key = [](std::string_view k) noexcept {
-    return k == "*" || k == "int" || k == "integer" || k == "byte" || k == "shortint" ||
-           k == "longint" || k == "bit" || k == "logic" || k == "reg" || k == "time" ||
-           k == "int unsigned" || k == "integer unsigned" || k == "byte unsigned" ||
-           k == "shortint unsigned" || k == "longint unsigned" || k == "process";
-  };
   auto classify = [&](const lang::ResolvedType& rt) -> AssocKeyInfo {
     const auto cid = !rt.type_name.empty() ? LookupClassByName(rt.type_name, sidx) : std::nullopt;
-    return {.is_string = (rt.kind == lang::BaseTypeKind::kString),
+    const bool is_str = (rt.kind == lang::BaseTypeKind::kString);
+    return {.is_string = is_str,
+            .key_width = cid.has_value() ? 64u : (is_str ? 0u : rt.width),
+            .key_signed = cid.has_value() ? false : rt.is_signed,
             .key_class_id = cid.value_or(ClassId::Invalid()),
             .key_enum_id = RegisterEnumType(rt)};
   };
@@ -726,22 +731,24 @@ std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocKeyDim(const lang::
   };
   if (ud.kind == lang::RangeDim::Kind::kAssociative) {
     const std::string& raw = ud.assoc_key_type;
-    if (raw.empty() || is_builtin_int_key(raw))
-      return AssocKeyInfo{};
     if (raw == "string")
       return AssocKeyInfo{.is_string = true};
+    uint32_t kw = 0u;
+    bool ks = true;
+    if (ParseBuiltinAssocKeyType(raw, sidx, kw, ks))
+      return AssocKeyInfo{.is_string = false, .key_width = kw, .key_signed = ks};
+    if (IsBuiltinAssocKeyPrefix(raw, ks))
+      return AssocKeyInfo{.is_string = false, .key_width = 0u, .key_signed = ks};
     if (const auto cid = LookupClassByName(raw, sidx))
-      return AssocKeyInfo{.key_class_id = *cid};
-    lang::DataType dt;
-    dt.kind = lang::BaseTypeKind::kNamed;
+      return AssocKeyInfo{.key_width = 64u, .key_signed = false, .key_class_id = *cid};
+    lang::DataType dt{.kind = lang::BaseTypeKind::kNamed};
     if (const size_t sep = raw.rfind("::"); sep != std::string::npos) {
       dt.package_name = lang::CompactString(raw.substr(0u, sep));
       dt.type_name = lang::CompactString(raw.substr(sep + 2u));
       if (const auto cid = LookupClassByName(dt.type_name, sidx))
-        return AssocKeyInfo{.key_class_id = *cid};
-    } else {
+        return AssocKeyInfo{.key_width = 64u, .key_signed = false, .key_class_id = *cid};
+    } else
       dt.type_name = lang::CompactString(raw);
-    }
     return classify(ResolveDataTypeFull(dt, sidx));
   }
   const auto* id = (ud.kind == lang::RangeDim::Kind::kSize && ud.msb)
@@ -758,9 +765,11 @@ std::optional<Lowerer::AssocKeyInfo> Lowerer::TryResolveAssocKeyDim(const lang::
     return scid ? walk_cls_td(*scid, kn) : std::nullopt;
   }
   if (kn == "string" || kn == "process")
-    return AssocKeyInfo{.is_string = (kn == "string")};
+    return AssocKeyInfo{.is_string = (kn == "string"),
+                        .key_width = (kn == "process") ? 64u : 0u,
+                        .key_signed = false};
   if (const auto cid = LookupClassByName(kn, sidx))
-    return AssocKeyInfo{.key_class_id = *cid};
+    return AssocKeyInfo{.key_width = 64u, .key_signed = false, .key_class_id = *cid};
   if (const auto bit = block_typedefs_.find(kn); bit != block_typedefs_.end())
     return classify(bit->second);
   if (auto r = walk_cls_td(current_class_, kn))

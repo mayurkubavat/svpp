@@ -128,6 +128,7 @@ Status WriteHvlStmt(BinWriter& w, const ir::IrStmt& stmt) {
             }
           }
           w.U64(n->default_arg_mask);
+          WriteOptU32(w, n->static_subprogram_id);
         } else if constexpr (std::is_same_v<T, ir::CycleDelayIrStmt>) {
           w.U8(35u);
           SVPP_RETURN_IF_ERROR(WriteExpr(w, n.cycles.get()));
@@ -329,6 +330,7 @@ Result<ir::IrStmtPtr> ReadHvlStmt(BinReader& r, ir::IrStmtPtr st, uint8_t tag) {
         }
       }
       mc.default_arg_mask = r.U64();
+      mc.static_subprogram_id = ReadOptU32(r);
       st->node = std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc));
       break;
     }

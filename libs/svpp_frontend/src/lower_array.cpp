@@ -63,6 +63,19 @@ bool NormalizeUnpackedStructFields(std::vector<lang::ResolvedStructField>& field
       total_elems *= d.count;
     }
     if (!all_fixed) {
+      const auto dk = sf.unpacked_dims[0].kind;
+      if (dk == lang::RangeDim::Kind::kQueue || dk == lang::RangeDim::Kind::kDynamic ||
+          dk == lang::RangeDim::Kind::kAssociative) {
+        uint32_t elem_w = sf.width;
+        if (normalized_nested) {
+          elem_w = nested_sub_w;
+        } else if (sf.tag_index == kUnpackedArrayNormalizedTag && sf.packed_elem_width > 0u) {
+          elem_w = sf.packed_elem_width;
+        }
+        sf.packed_elem_width = elem_w;
+        sf.width = 64u;
+        sf.tag_index = kUnpackedArrayNormalizedTag;
+      }
       continue;
     }
     uint32_t elem_w = sf.width;

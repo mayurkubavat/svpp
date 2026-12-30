@@ -39,9 +39,10 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                                         std::optional<std::string_view> rhs_str,
                                         ir::HvlKind rhs_hvl_kind) {
   auto make_slice_rhs = [&]() -> Logic4 {
-    return (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
-               ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
-               : rhs;
+    if (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString) {
+      return Logic4::FromU64(64, InternLocalString(*rhs_str), false);
+    }
+    return CloneContainerIfNeeded(lv.hvl_kind, rhs_hvl_kind, rhs);
   };
   VisitLvalTarget(lv, [&](const auto& target) {
     using T = std::decay_t<decltype(target)>;
@@ -61,9 +62,15 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             valid_sig ? design.signals[rs.Index()].hvl_kind : ir::HvlKind::kNone;
         const auto s_bounds =
             valid_sig ? FixedArrayBoundsOf(design.signals[rs.Index()]) : std::nullopt;
-        const Logic4 val_to_write = CloneContainerIfNeeded(
+        Logic4 val_to_write = CloneContainerIfNeeded(
             shk, rhs_hvl_kind, rhs,
             shk == ir::HvlKind::kQueue ? design.signals[rs.Index()].queue_capacity : 0u, s_bounds);
+        if (valid_sig && shk == ir::HvlKind::kNone &&
+            !design.signals[rs.Index()].embedded_handle_kinds.empty()) {
+          val_to_write = CloneEmbeddedStructContainers(
+              val_to_write, design.signals[rs.Index()].embedded_handle_offsets,
+              design.signals[rs.Index()].embedded_handle_kinds);
+        }
         if (target.clocking != nullptr) {
           EnqueueClockingSignalWrite(design, &state, rs, *target.clocking, val_to_write,
                                      std::nullopt, 0u, now, driver, 0u, /*is_nba=*/false);
@@ -215,8 +222,16 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
         const auto capacity = has_meta ? (*current_local_metas_)[target.slot].queue_capacity : 0u;
         const auto l_bounds =
             has_meta ? FixedArrayBoundsOf((*current_local_metas_)[target.slot]) : std::nullopt;
-        WriteLocalLval(target, CloneContainerIfNeeded(lhk, rhs_hvl_kind, rhs, capacity, l_bounds),
-                       locals, design, state, now, 0);
+        Logic4 lval = target.slice.has_value()
+                          ? CloneContainerIfNeeded(lv.hvl_kind, rhs_hvl_kind, rhs)
+                          : CloneContainerIfNeeded(lhk, rhs_hvl_kind, rhs, capacity, l_bounds);
+        if (!target.slice.has_value() && lhk == ir::HvlKind::kNone && has_meta &&
+            !(*current_local_metas_)[target.slot].embedded_handle_kinds.empty()) {
+          const auto& lm = (*current_local_metas_)[target.slot];
+          lval = CloneEmbeddedStructContainers(lval, lm.embedded_handle_offsets,
+                                               lm.embedded_handle_kinds);
+        }
+        WriteLocalLval(target, lval, locals, design, state, now, 0);
       }
     } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
       const Logic4 sized = rhs.Resize(lv.width, false);
@@ -359,104 +374,32 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
           slice_rhs = Logic4::FromU64(64, InternLocalString(*rhs_str), false);
         }
       }
-      HvlValue hv = (rhs_str.has_value() && !target.slice.has_value())
-                        ? HvlValue::FromString(std::string(*rhs_str))
-                        : HvlValue::FromLogic(rhs);
-      if (target.kind == ir::HvlKind::kQueue) {
-        if (auto* q = hvl_heap.GetQueue(h)) {
-          const auto pos = kv.logic.ToU64();
-          if (!pos || *pos > q->elems.size()) {
-            EmitStdout("Warning: invalid queue write index\n");
-          } else if (*pos < q->elems.size()) {
-            if (slice_lsb.has_value()) {
-              const Logic4 cur = q->elems[*pos].bits.Resize(q->elem_width, q->elem_signed);
-              q->elems[*pos] = HvlValue::FromLogic(
-                  ApplySliceWrite(cur, slice_rhs, *slice_lsb, target.slice->width, slice_clip.first,
-                                  slice_clip.second));
-              return;
-            }
-            if (!hv.is_string) {
-              hv.bits = ResizeForAssign(rhs, q->elem_width, q->elem_signed);
-            }
-            const auto old_size = HvlHeap::EstimateValueBytes(q->elems[*pos]);
-            const auto new_size = HvlHeap::EstimateValueBytes(hv);
-            if (new_size > old_size && !CheckHeapBudget(new_size - old_size)) {
-              return;
-            }
-            if (old_size > new_size) {
-              hvl_heap.ReleaseBytes(old_size - new_size);
-            }
-            q->elems[*pos] = std::move(hv);
-          } else if (q->max_bound && *pos >= q->max_bound) {
-            EmitStdout(
-                "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 "
-                "§7.10.5)\n");
-          } else if (CheckHeapBudget(HvlHeap::EstimateValueBytes(hv))) {
-            if (!hv.is_string) {
-              hv.bits = ResizeForAssign(rhs, q->elem_width, q->elem_signed);
-            }
-            q->elems.push_back(std::move(hv));
-          }
+      if (h == 0u && target.handle_expr != nullptr &&
+          (target.kind == ir::HvlKind::kAssocArray || target.kind == ir::HvlKind::kQueue)) {
+        const bool estr = (lv.hvl_kind == ir::HvlKind::kString);
+        const bool ehandle = (lv.hvl_kind != ir::HvlKind::kNone && !estr);
+        const ir::HvlKind ek =
+            (lv.hvl_kind == ir::HvlKind::kQueue || lv.hvl_kind == ir::HvlKind::kDynArray ||
+             lv.hvl_kind == ir::HvlKind::kAssocArray)
+                ? lv.hvl_kind
+                : ir::HvlKind::kNone;
+        const uint32_t ew = (lv.width > 0u) ? lv.width : 32u;
+        const uint32_t nh =
+            (target.kind == ir::HvlKind::kAssocArray)
+                ? hvl_heap.AllocAssocArray(ew, lv.is_signed, kv.is_string, ehandle, false, {}, estr,
+                                           0u, ek, {}, 0u, true, lv.four_state)
+                : hvl_heap.AllocQueue(ew, lv.is_signed, estr, 0u, ehandle, {}, 0u, ek);
+        if (nh == 0u) {
+          ReportHeapLimitIfExceeded();
+          return;
         }
-      } else if (target.kind == ir::HvlKind::kDynArray ||
-                 target.kind == ir::HvlKind::kFixedArrayRef) {
-        if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-          if (!kv.logic.IsKnown()) {
-            return;
-          }
-          const auto raw_idx =
-              static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
-          if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
-            if (slice_lsb.has_value()) {
-              const Logic4 cur = da->elems[*pos].bits.Resize(da->elem_width, da->elem_signed);
-              da->elems[*pos] = HvlValue::FromLogic(
-                  ApplySliceWrite(cur, slice_rhs, *slice_lsb, target.slice->width, slice_clip.first,
-                                  slice_clip.second));
-            } else {
-              da->elems[*pos] = hv;
-            }
-          }
-        }
-      } else if (target.kind == ir::HvlKind::kAssocArray) {
-        if (auto* aa = hvl_heap.GetAssocArray(h); aa != nullptr) {
-          if (aa->key_is_string) {
-            const auto it = aa->str_map.find(kv.str);
-            if (slice_lsb.has_value()) {
-              const Logic4 cur = (it != aa->str_map.end())
-                                     ? it->second.bits.Resize(aa->elem_width, aa->elem_signed)
-                                     : Logic4::Zero(aa->elem_width, aa->elem_signed);
-              hv = HvlValue::FromLogic(ApplySliceWrite(cur, slice_rhs, *slice_lsb,
-                                                       target.slice->width, slice_clip.first,
-                                                       slice_clip.second));
-            }
-            if (it == aa->str_map.end() &&
-                !CheckHeapBudget(HvlHeap::EstimateValueBytes(hv) + kv.str.size() + 64u)) {
-              return;
-            }
-            aa->str_map.insert_or_assign(kv.str, hv);
-          } else {
-            if (!kv.logic.IsKnown()) {
-              return;
-            }
-            const auto key =
-                static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
-            const auto it = aa->int_map.find(key);
-            if (slice_lsb.has_value()) {
-              const Logic4 cur = (it != aa->int_map.end())
-                                     ? it->second.bits.Resize(aa->elem_width, aa->elem_signed)
-                                     : Logic4::Zero(aa->elem_width, aa->elem_signed);
-              hv = HvlValue::FromLogic(ApplySliceWrite(cur, slice_rhs, *slice_lsb,
-                                                       target.slice->width, slice_clip.first,
-                                                       slice_clip.second));
-            }
-            if (it == aa->int_map.end() &&
-                !CheckHeapBudget(HvlHeap::EstimateValueBytes(hv) + 64u)) {
-              return;
-            }
-            aa->int_map.insert_or_assign(key, hv);
-          }
+        if (TryWriteBackSliceHandle(design, state, *target.handle_expr, nh, locals, now, driver)) {
+          h = nh;
         }
       }
+      CommitHvlContainerIndexWrite(target.kind, h, kv, rhs, slice_rhs, rhs_str, rhs_hvl_kind,
+                                   slice_lsb, target.slice.has_value() ? target.slice->width : 0u,
+                                   slice_clip);
     } else if constexpr (std::is_same_v<T, ir::ObjFieldLval>) {
       if (CommitClockingObjFieldWrite(design, state, target, rhs, locals, now, driver,
                                       /*is_nba=*/false, rhs_str)) {
@@ -492,9 +435,13 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 }
                 string_signals[sid.Index()] = std::string(*rhs_str);
               } else {
-                const Logic4 val_to_write =
+                Logic4 val_to_write =
                     CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs, ssig.queue_capacity,
                                            FixedArrayBoundsOf(ssig));
+                if (ssig.hvl_kind == ir::HvlKind::kNone && !ssig.embedded_handle_kinds.empty()) {
+                  val_to_write = CloneEmbeddedStructContainers(
+                      val_to_write, ssig.embedded_handle_offsets, ssig.embedded_handle_kinds);
+                }
                 if (target.clocking_skew > 0) {
                   ScheduleClockingSkewWrite(design, state, sid, val_to_write, target.clocking_skew,
                                             now, driver);
@@ -521,9 +468,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             if (r.unknown) {
               return;
             }
-            const Logic4 slice_rhs = (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString)
-                                         ? Logic4::FromU64(64, InternLocalString(*rhs_str), false)
-                                         : rhs;
+            const Logic4 slice_rhs = make_slice_rhs();
             if (auto* obj2 = hvl_heap.GetObject(ObjectId(raw_h)); obj2 != nullptr) {
               const Logic4 cur = obj2->fields[fit->second].bits.Resize(fm.width, fm.is_signed);
               Logic4 updated =
@@ -534,7 +479,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               obj2->fields[fit->second] = HvlValue::FromLogic(updated);
             }
           } else {
-            const Logic4 fval =
+            Logic4 fval =
                 rhs_str.has_value()
                     ? rhs
                     : (fhk == ir::HvlKind::kNone
@@ -542,6 +487,11 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                                             : rhs.Resize(fm.width, fm.is_signed).ToTwoState())
                            : CloneContainerIfNeeded(fhk, rhs_hvl_kind, rhs, fm.queue_capacity,
                                                     FixedArrayBoundsOf(fm)));
+            if (!rhs_str.has_value() && fhk == ir::HvlKind::kNone &&
+                !fm.embedded_handle_kinds.empty()) {
+              fval = CloneEmbeddedStructContainers(fval, fm.embedded_handle_offsets,
+                                                   fm.embedded_handle_kinds);
+            }
             // Re-fetch obj after CloneContainerIfNeeded (safe: only touches container arenas).
             if (auto* obj2 = hvl_heap.GetObject(ObjectId(raw_h)); obj2 != nullptr) {
               obj2->fields[fit->second] = rhs_str.has_value()

@@ -56,6 +56,64 @@ void QueueSlot::BeforeInsert(size_t index) {
   }
 }
 
+std::optional<int64_t> AssocArraySlot::StepIntKey(std::string_view method,
+                                                  int64_t cur_key) const noexcept {
+  if (int_map.empty()) {
+    return std::nullopt;
+  }
+  const bool unsigned_u64 = (!key_signed && key_width >= 64u);
+  if (!unsigned_u64) {
+    auto it = int_map.end();
+    if (method == "first") {
+      it = int_map.begin();
+    } else if (method == "last") {
+      it = std::prev(int_map.end());
+    } else if (method == "next") {
+      it = int_map.upper_bound(cur_key);
+    } else if (method == "prev") {
+      auto lb = int_map.lower_bound(cur_key);
+      if (lb != int_map.begin()) {
+        it = std::prev(lb);
+      }
+    }
+    return (it != int_map.end()) ? std::optional<int64_t>{it->first} : std::nullopt;
+  }
+  auto zero_it = int_map.lower_bound(0);
+  if (method == "first") {
+    return (zero_it != int_map.end()) ? zero_it->first : int_map.begin()->first;
+  }
+  if (method == "last") {
+    return (zero_it != int_map.begin()) ? std::prev(zero_it)->first
+                                        : std::prev(int_map.end())->first;
+  }
+  if (method == "next") {
+    auto it = int_map.upper_bound(cur_key);
+    if (cur_key >= 0) {
+      if (it != int_map.end()) {
+        return it->first;
+      }
+      return (zero_it != int_map.begin()) ? std::optional<int64_t>{int_map.begin()->first}
+                                          : std::nullopt;
+    }
+    return (it != int_map.end() && it->first < 0) ? std::optional<int64_t>{it->first}
+                                                  : std::nullopt;
+  }
+  if (method == "prev") {
+    auto lb = int_map.lower_bound(cur_key);
+    if (cur_key < 0) {
+      if (lb != int_map.begin()) {
+        return std::prev(lb)->first;
+      }
+      return (zero_it != int_map.end()) ? std::optional<int64_t>{std::prev(int_map.end())->first}
+                                        : std::nullopt;
+    }
+    return (lb != int_map.begin() && std::prev(lb)->first >= 0)
+               ? std::optional<int64_t>{std::prev(lb)->first}
+               : std::nullopt;
+  }
+  return std::nullopt;
+}
+
 HvlHeap::HvlHeap() {
   // Reserve sentinel slot 0 in every arena so handle 0 unambiguously represents `null`.
   events_.emplace_back();
@@ -159,7 +217,8 @@ const MailboxSlot* HvlHeap::GetMailbox(uint32_t handle) const noexcept {
 
 uint32_t HvlHeap::AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_string,
                              uint32_t max_bound, bool elem_is_handle,
-                             std::vector<uint32_t> elem_handle_offsets, uint32_t elem_max_bound) {
+                             std::vector<uint32_t> elem_handle_offsets, uint32_t elem_max_bound,
+                             ir::HvlKind elem_kind, std::vector<ir::HvlKind> elem_handle_kinds) {
   if (!TryAccountBytes(sizeof(QueueSlot))) {
     return 0u;
   }
@@ -170,7 +229,9 @@ uint32_t HvlHeap::AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_st
       .elem_is_handle = elem_is_handle,
       .max_bound = max_bound,
       .elem_max_bound = elem_max_bound,
+      .elem_kind = elem_kind,
       .elem_handle_offsets = std::move(elem_handle_offsets),
+      .elem_handle_kinds = std::move(elem_handle_kinds),
       .elems = {},
   };
   uint32_t id = 0u;
@@ -205,8 +266,8 @@ const QueueSlot* HvlHeap::GetQueue(uint32_t handle) const noexcept {
 uint32_t HvlHeap::AllocDynArray(uint32_t elem_width, bool elem_signed, bool elem_string,
                                 uint32_t fixed_size, bool elem_four_state, int64_t index_lo,
                                 bool index_descending, bool elem_is_handle,
-                                std::vector<uint32_t> elem_handle_offsets,
-                                uint32_t elem_max_bound) {
+                                std::vector<uint32_t> elem_handle_offsets, uint32_t elem_max_bound,
+                                ir::HvlKind elem_kind, std::vector<ir::HvlKind> elem_handle_kinds) {
   const uint64_t cost = sizeof(DynArraySlot) + static_cast<uint64_t>(fixed_size) * sizeof(HvlValue);
   if (!TryAccountBytes(cost)) {
     return 0u;
@@ -219,7 +280,9 @@ uint32_t HvlHeap::AllocDynArray(uint32_t elem_width, bool elem_signed, bool elem
       .elem_max_bound = elem_max_bound,
       .index_lo = index_lo,
       .index_descending = index_descending,
+      .elem_kind = elem_kind,
       .elem_handle_offsets = std::move(elem_handle_offsets),
+      .elem_handle_kinds = std::move(elem_handle_kinds),
       .elems = {},
   };
   if (fixed_size > 0u) {
@@ -266,7 +329,10 @@ const DynArraySlot* HvlHeap::GetDynArray(uint32_t handle) const noexcept {
 uint32_t HvlHeap::AllocAssocArray(uint32_t elem_width, bool elem_signed, bool key_is_string,
                                   bool elem_is_handle, bool key_is_handle,
                                   std::vector<uint32_t> elem_handle_offsets, bool elem_string,
-                                  uint32_t elem_max_bound) {
+                                  uint32_t elem_max_bound, ir::HvlKind elem_kind,
+                                  std::vector<ir::HvlKind> elem_handle_kinds, uint32_t key_width,
+                                  bool key_signed, bool elem_four_state,
+                                  std::optional<Logic4> elem_default_val) {
   if (!TryAccountBytes(sizeof(AssocArraySlot))) {
     return 0u;
   }
@@ -274,13 +340,20 @@ uint32_t HvlHeap::AllocAssocArray(uint32_t elem_width, bool elem_signed, bool ke
       .elem_width = elem_width,
       .elem_signed = elem_signed,
       .key_is_string = key_is_string,
+      .key_width = key_width,
+      .key_signed = key_signed,
+      .elem_four_state = elem_four_state,
       .elem_string = elem_string,
       .elem_is_handle = elem_is_handle,
       .key_is_handle = key_is_handle,
       .elem_max_bound = elem_max_bound,
+      .elem_kind = elem_kind,
       .elem_handle_offsets = std::move(elem_handle_offsets),
+      .elem_handle_kinds = std::move(elem_handle_kinds),
       .str_map = {},
       .int_map = {},
+      .default_value = std::nullopt,
+      .elem_default_val = std::move(elem_default_val),
   };
   uint32_t id = 0u;
   if (!free_assoc_arrays_.empty()) {

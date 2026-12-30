@@ -321,6 +321,7 @@ Status WriteExpr(BinWriter& w, const ir::IrExpr* expr) {
           w.Bool(n.is_real);
           w.Bool(n.is_string);
           w.I32(n.index_offset);
+          w.U8(static_cast<uint8_t>(n.hvl_kind));
           w.Bool(n.tag_check != nullptr);
           if (n.tag_check != nullptr) {
             w.U32(n.tag_check->tag_lsb);
@@ -516,6 +517,7 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
       s.is_real = r.Bool();
       s.is_string = r.Bool();
       s.index_offset = r.I32();
+      s.hvl_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
       if (r.Bool()) {
         auto tc = std::make_unique<ir::TaggedMemberCheck>();
         tc->tag_lsb = r.U32();

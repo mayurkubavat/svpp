@@ -67,7 +67,10 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
         current_pkg_ctx_, (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{});
     for (const lang::SubprogramDecl& m : cast->methods) {
       const ir::ClassMemberAccess macc{
-          .is_local = m.is_local, .is_protected = m.is_protected, .owner_class = cdef.id};
+          .is_local = m.is_local,
+          .is_protected = m.is_protected,
+          .is_virtual = m.is_virtual || m.is_pure || cast->is_interface_class,
+          .owner_class = cdef.id};
       if (m.name != "new") {
         own_method_acc[ci].insert_or_assign(m.name, macc);
         if (m.is_static) {
@@ -151,42 +154,41 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
   }
   for (size_t ci = 0; ci < design_.classes.size(); ++ci) {
     std::vector<size_t> chain;
-    size_t cur = ci;
-    for (size_t guard = 0; guard < 32u; ++guard) {
+    for (size_t cur = ci, guard = 0; guard < 32u; ++guard) {
       chain.push_back(cur);
-      if (!design_.classes[cur].base_class.IsValid()) {
+      if (!design_.classes[cur].base_class.IsValid())
         break;
-      }
       cur = design_.classes[cur].base_class.Index();
     }
     std::ranges::reverse(chain);
     ir::SimClassDef& cdef = design_.classes[ci];
     for (size_t ancestor : chain) {
-      for (const auto& [mname, mid] : own_vtable[ancestor]) {
+      for (const auto& [mname, mid] : own_vtable[ancestor])
         cdef.vtable.insert_or_assign(mname, mid);
-      }
-      for (const auto& [mname, mid] : own_static[ancestor]) {
+      for (const auto& [mname, mid] : own_static[ancestor])
         cdef.static_methods.insert_or_assign(mname, mid);
-      }
       for (const auto& [mname, macc] : own_method_acc[ancestor]) {
-        cdef.method_access.insert_or_assign(mname, macc);
+        ir::ClassMemberAccess merged = macc;
+        if (const auto prev = cdef.method_access.find(mname); prev != cdef.method_access.end())
+          merged.is_virtual = merged.is_virtual || prev->second.is_virtual;
+        cdef.method_access.insert_or_assign(mname, merged);
       }
-      for (const auto& [mname, macc] : own_static_acc[ancestor]) {
+      for (const auto& [mname, macc] : own_static_acc[ancestor])
         cdef.static_method_access.insert_or_assign(mname, macc);
-      }
     }
-    if (!cdef.constructor_id.has_value() && class_ast_by_id_[ci] != nullptr) {
-      for (const lang::SubprogramDecl& m : class_ast_by_id_[ci]->methods) {
+    PropagateInterfaceVirtualFlags(ci, chain);
+    if (!cdef.constructor_id.has_value() && class_ast_by_id_[ci] != nullptr)
+      for (const lang::SubprogramDecl& m : class_ast_by_id_[ci]->methods)
         if (m.name == "new" && m.has_default_ctor_arg && m.body.empty()) {
-          for (size_t ancestor : chain) {
-            if (ancestor != ci && design_.classes[ancestor].constructor_id.has_value()) {
-              cdef.constructor_id = design_.classes[ancestor].constructor_id;
-            }
-          }
+          const bool has_own_inits = std::ranges::any_of(
+              class_ast_by_id_[ci]->fields,
+              [](const lang::VarDecl& f) { return !f.is_static && f.init != nullptr; });
+          if (!has_own_inits)
+            for (size_t ancestor : chain)
+              if (ancestor != ci && design_.classes[ancestor].constructor_id.has_value())
+                cdef.constructor_id = design_.classes[ancestor].constructor_id;
           break;
         }
-      }
-    }
   }
   SynthesizeDefaultConstructors();
   SVPP_RETURN_IF_ERROR(ValidateClassHierarchy());
@@ -208,17 +210,14 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
   }
 
   // 1b. Import `$unit`-level `import pkg::*;` subprograms into `unit_subprograms_`.
-  for (const lang::ImportDecl& imp : elab_.unit_imports) {
+  for (const lang::ImportDecl& imp : elab_.unit_imports)
     if (const auto pit = pkg_subprograms_.find(imp.package_name); pit != pkg_subprograms_.end()) {
-      if (imp.symbol_name == "*") {
-        for (const auto& [fn, id] : pit->second) {
+      if (imp.symbol_name == "*")
+        for (const auto& [fn, id] : pit->second)
           unit_subprograms_.insert_or_assign(fn, id);
-        }
-      } else if (const auto fit = pit->second.find(imp.symbol_name); fit != pit->second.end()) {
+      else if (const auto fit = pit->second.find(imp.symbol_name); fit != pit->second.end())
         unit_subprograms_.insert_or_assign(fit->first, fit->second);
-      }
     }
-  }
 
   // 1c. Register `$unit`-level functions/tasks (skipping out-of-block `Class::method`).
   for (const auto& [uname, usub] : elab_.unit_subprograms) {

@@ -33,6 +33,7 @@ void WriteClassAccess(BinWriter& w, const ir::ClassMemberAccess& acc) {
   w.Bool(acc.is_protected);
   w.Bool(acc.is_const);
   w.Bool(acc.has_const_init);
+  w.Bool(acc.is_virtual);
   w.U32(acc.owner_class.raw);
 }
 
@@ -42,6 +43,7 @@ ir::ClassMemberAccess ReadClassAccess(BinReader& r) noexcept {
   acc.is_protected = r.Bool();
   acc.is_const = r.Bool();
   acc.has_const_init = r.Bool();
+  acc.is_virtual = r.Bool();
   acc.owner_class = ClassId(r.U32());
   return acc;
 }
@@ -146,6 +148,8 @@ void WriteSignal(BinWriter& w, const ir::SimSignal& s, ir::OptionalU32 struct_la
   WriteOptU32(w, s.covergroup_id);
   WriteOptU32(w, s.enum_id);
   w.Bool(s.hvl_key_is_string);
+  w.U32(s.hvl_key_width);
+  w.Bool(s.hvl_key_signed);
   w.U32(s.hvl_key_class_id.raw);
   WriteOptU32(w, s.hvl_key_enum_id);
   w.Bool(s.hvl_elem_is_string);
@@ -170,6 +174,14 @@ void WriteSignal(BinWriter& w, const ir::SimSignal& s, ir::OptionalU32 struct_la
   w.Bool(s.is_user_nettype);
   w.Bool(s.is_const);
   w.Bool(s.ip_protected);
+  w.U32(static_cast<uint32_t>(s.embedded_handle_offsets.size()));
+  for (uint32_t off : s.embedded_handle_offsets) {
+    w.U32(off);
+  }
+  w.U32(static_cast<uint32_t>(s.embedded_handle_kinds.size()));
+  for (ir::HvlKind hk : s.embedded_handle_kinds) {
+    w.U8(static_cast<uint8_t>(hk));
+  }
   WriteOptionalU32(w, struct_layout_idx);
 }
 
@@ -190,6 +202,8 @@ Result<ir::SimSignal> ReadSignal(BinReader& r, std::span<const SharedStructField
   s.covergroup_id = ReadOptU32(r);
   s.enum_id = ReadOptU32(r);
   s.hvl_key_is_string = r.Bool();
+  s.hvl_key_width = r.U32();
+  s.hvl_key_signed = r.Bool();
   s.hvl_key_class_id = ClassId(r.U32());
   s.hvl_key_enum_id = ReadOptU32(r);
   s.hvl_elem_is_string = r.Bool();
@@ -214,6 +228,18 @@ Result<ir::SimSignal> ReadSignal(BinReader& r, std::span<const SharedStructField
   s.is_user_nettype = r.Bool();
   s.is_const = r.Bool();
   s.ip_protected = r.Bool();
+  SVPP_ASSIGN_OR_RETURN(const uint32_t n_eo,
+                        ReadCount(r, 65536u, "invalid signal embedded_handle_offsets count"));
+  s.embedded_handle_offsets.reserve(n_eo);
+  for (uint32_t i = 0; i < n_eo && r.ok; ++i) {
+    s.embedded_handle_offsets.push_back(r.U32());
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t n_ek,
+                        ReadCount(r, 65536u, "invalid signal embedded_handle_kinds count"));
+  s.embedded_handle_kinds.reserve(n_ek);
+  for (uint32_t i = 0; i < n_ek && r.ok; ++i) {
+    s.embedded_handle_kinds.push_back(ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r));
+  }
   const ir::OptionalU32 layout_idx = ReadOptionalU32(r);
   if (layout_idx.has_value()) {
     if (*layout_idx >= struct_layouts.size()) {
@@ -243,6 +269,8 @@ void WriteLocalMeta(BinWriter& w, const ir::LocalSlotMeta& lm) {
   w.Bool(lm.hvl_elem_signed);
   w.Bool(lm.hvl_elem_four_state);
   w.Bool(lm.hvl_key_is_string);
+  w.U32(lm.hvl_key_width);
+  w.Bool(lm.hvl_key_signed);
   w.U32(lm.hvl_key_class_id.raw);
   WriteOptU32(w, lm.hvl_key_enum_id);
   w.Bool(lm.hvl_elem_is_string);
@@ -258,6 +286,10 @@ void WriteLocalMeta(BinWriter& w, const ir::LocalSlotMeta& lm) {
   w.U32(static_cast<uint32_t>(lm.embedded_handle_offsets.size()));
   for (uint32_t off : lm.embedded_handle_offsets) {
     w.U32(off);
+  }
+  w.U32(static_cast<uint32_t>(lm.embedded_handle_kinds.size()));
+  for (ir::HvlKind hk : lm.embedded_handle_kinds) {
+    w.U8(static_cast<uint8_t>(hk));
   }
 }
 
@@ -276,6 +308,8 @@ Result<ir::LocalSlotMeta> ReadLocalMeta(BinReader& r) {
   lm.hvl_elem_signed = r.Bool();
   lm.hvl_elem_four_state = r.Bool();
   lm.hvl_key_is_string = r.Bool();
+  lm.hvl_key_width = r.U32();
+  lm.hvl_key_signed = r.Bool();
   lm.hvl_key_class_id = ClassId(r.U32());
   lm.hvl_key_enum_id = ReadOptU32(r);
   lm.hvl_elem_is_string = r.Bool();
@@ -293,6 +327,12 @@ Result<ir::LocalSlotMeta> ReadLocalMeta(BinReader& r) {
   lm.embedded_handle_offsets.reserve(neho);
   for (uint32_t i = 0; i < neho && r.ok; ++i) {
     lm.embedded_handle_offsets.push_back(r.U32());
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nehk,
+                        ReadCount(r, kMaxCacheElements, "invalid LocalSlotMeta handle kinds"));
+  lm.embedded_handle_kinds.reserve(nehk);
+  for (uint32_t i = 0; i < nehk && r.ok; ++i) {
+    lm.embedded_handle_kinds.push_back(ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r));
   }
   if (!r.ok) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "truncated LocalSlotMeta in IR cache"));
@@ -364,6 +404,8 @@ void WriteClassDef(BinWriter& w, const ir::SimClassDef& c) {
     w.U32(f.elem_width);
     w.Bool(f.elem_signed);
     w.Bool(f.hvl_key_is_string);
+    w.U32(f.hvl_key_width);
+    w.Bool(f.hvl_key_signed);
     w.U32(f.hvl_key_class_id.raw);
     WriteOptU32(w, f.hvl_key_enum_id);
     w.Bool(f.hvl_elem_is_string);
@@ -380,6 +422,10 @@ void WriteClassDef(BinWriter& w, const ir::SimClassDef& c) {
     for (uint32_t off : f.embedded_handle_offsets) {
       w.U32(off);
     }
+    w.U32(static_cast<uint32_t>(f.embedded_handle_kinds.size()));
+    for (ir::HvlKind hk : f.embedded_handle_kinds) {
+      w.U8(static_cast<uint8_t>(hk));
+    }
     w.U32(static_cast<uint32_t>(f.unpacked_dims.size()));
     for (const auto& d : f.unpacked_dims) {
       w.U8(static_cast<uint8_t>(d.kind));
@@ -388,6 +434,8 @@ void WriteClassDef(BinWriter& w, const ir::SimClassDef& c) {
       w.Bool(d.fixed_descending);
       w.U32(d.queue_capacity);
       w.Bool(d.key_is_string);
+      w.U32(d.key_width);
+      w.Bool(d.key_signed);
       w.U32(d.key_class_id.raw);
       WriteOptU32(w, d.key_enum_id);
     }
@@ -453,6 +501,8 @@ Result<ir::SimClassDef> ReadClassDef(BinReader& r) {
     f.elem_width = r.U32();
     f.elem_signed = r.Bool();
     f.hvl_key_is_string = r.Bool();
+    f.hvl_key_width = r.U32();
+    f.hvl_key_signed = r.Bool();
     f.hvl_key_class_id = ClassId(r.U32());
     f.hvl_key_enum_id = ReadOptU32(r);
     f.hvl_elem_is_string = r.Bool();
@@ -471,6 +521,12 @@ Result<ir::SimClassDef> ReadClassDef(BinReader& r) {
     for (uint32_t j = 0; j < neho && r.ok; ++j) {
       f.embedded_handle_offsets.push_back(r.U32());
     }
+    SVPP_ASSIGN_OR_RETURN(const uint32_t nehk,
+                          ReadCount(r, kMaxCacheElements, "invalid ClassField handle kinds"));
+    f.embedded_handle_kinds.reserve(nehk);
+    for (uint32_t j = 0; j < nehk && r.ok; ++j) {
+      f.embedded_handle_kinds.push_back(ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r));
+    }
     SVPP_ASSIGN_OR_RETURN(const uint32_t nud,
                           ReadCount(r, kMaxCacheElements, "invalid ClassField unpacked_dims"));
     f.unpacked_dims.reserve(nud);
@@ -482,6 +538,8 @@ Result<ir::SimClassDef> ReadClassDef(BinReader& r) {
       d.fixed_descending = r.Bool();
       d.queue_capacity = r.U32();
       d.key_is_string = r.Bool();
+      d.key_width = r.U32();
+      d.key_signed = r.Bool();
       d.key_class_id = ClassId(r.U32());
       d.key_enum_id = ReadOptU32(r);
       f.unpacked_dims.push_back(d);

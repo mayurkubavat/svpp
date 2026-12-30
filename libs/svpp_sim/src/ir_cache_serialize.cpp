@@ -58,7 +58,7 @@ using ir_cache_detail::WriteStructFieldLayouts;
 using ir_cache_detail::WriteSubprogram;
 
 constexpr std::array<uint8_t, 8> kIrCacheMagic = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
-constexpr uint32_t kIrCacheSchemaVersion = 10u;
+constexpr uint32_t kIrCacheSchemaVersion = 11u;
 
 class Sha256State {
  public:
