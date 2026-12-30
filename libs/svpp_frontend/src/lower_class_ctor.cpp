@@ -516,12 +516,12 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     }
   }
   if (hn.kind == ir::HvlKind::kClassObject && hn.class_id.IsValid() &&
-      hn.class_id.Index() < design_.classes.size() && !ne.arg_names.empty()) {
+      hn.class_id.Index() < design_.classes.size()) {
     if (const auto& ctor_id = design_.classes[hn.class_id.Index()].constructor_id;
         ctor_id.has_value()) {
       std::vector<std::optional<ir::IrLvalue>> unused_lvals;
       SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*ctor_id, ne.args, ne.arg_names, sidx, fb, pkg_ctx,
-                                                loc, hn.args, unused_lvals));
+                                                loc, hn.args, unused_lvals, &hn.default_arg_mask));
     } else {
       for (const lang::ExprPtr& a : ne.args) {
         if (a == nullptr) {

@@ -311,6 +311,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     uint64_t wait_gen = 0;
     ir::IrEdge edge = ir::IrEdge::kLevel;
     const ir::IrExpr* iff_expr = nullptr;
+    const ir::IrExpr* cb_iff_expr = nullptr;
+    bool wake_in_observed = false;
   };
   struct CondWaiterSub {
     ProcessId proc = ProcessId::Invalid();
@@ -353,12 +355,45 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     kPostponed = 8,
   };
 
+  /// Pre-resolved `output`/`inout` copy-out target captured at call entry (IEEE 1800 §13.3.1).
+  struct CapturedOutTarget {
+    enum class Kind : uint8_t {
+      kFallback = 0,
+      kNoop,
+      kSignal,
+      kArray,
+      kLocal,
+      kConcat,
+      kFixedArrayRefElem,
+      kStringChar,
+      kHvlContainerElem,
+      kObjField,
+    };
+    Kind kind = Kind::kFallback;
+    const ir::IrLvalue* orig = nullptr;
+    SignalId sig = SignalId::Invalid();
+    ArrayId arr = ArrayId::Invalid();
+    uint32_t slot = 0;
+    uint32_t linear_idx = 0;
+    uint32_t handle = 0;
+    ir::HvlKind hvl_kind = ir::HvlKind::kNone;
+    int64_t int_key = 0;
+    uint64_t u64_pos = 0;
+    std::string str_key;
+    bool key_is_str = false;
+    bool key_valid = false;
+    bool has_slice = false;
+    detail::ResolvedBitSlice slice{};
+    std::vector<CapturedOutTarget> parts;
+  };
+
   /// Cold out-of-line payload owned by `ExecFrame` only for `kTaskCall` and `kDpiTaskResume`.
   struct TaskCallPayload {
     const std::vector<std::optional<ir::IrLvalue>>* out_lvals = nullptr;
-    std::vector<std::optional<RefBinding>> ref_bindings;  ///< Live `ref` arg bindings.
-    std::vector<Logic4> saved_locals;                     ///< Caller locals restored on return.
-    std::vector<uint32_t> saved_shared_local_cells;       ///< Caller shared-cell table restored.
+    std::vector<std::optional<CapturedOutTarget>> captured_out_targets;  ///< Call-entry targets.
+    std::vector<std::optional<RefBinding>> ref_bindings;                 ///< Live `ref` bindings.
+    std::vector<Logic4> saved_locals;                ///< Caller locals restored on return.
+    std::vector<uint32_t> saved_shared_local_cells;  ///< Caller shared-cell table restored.
     std::shared_ptr<DpiTaskFiberSession> dpi_fiber;
     std::vector<DpiArgVal> dpi_export_result_args;
     DpiArgVal dpi_export_result_ret;
@@ -554,6 +589,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     uint32_t slice_width = 0;
     Logic4 value;
     ProcessId driver = ProcessId::Invalid();
+    NetId net_id = NetId::Invalid();
+    DriverId net_driver = DriverId::Invalid();
   };
 
   struct NbaArrayWrite {
@@ -1098,6 +1135,13 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void OnClockingEventsForSignal(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                  const Logic4& old_val, const Logic4& new_val, uint64_t now);
   void FlushObservedClockingSamples(const ir::SimDesign& design, const StateBuffer& state);
+  void FlushObservedClockingWaiters();
+  void CommitNbaSignalWrite(const ir::SimDesign& design, StateBuffer& state,
+                            const NbaSignalWrite& w);
+  void EnqueueClockingSignalWrite(const ir::SimDesign& design, StateBuffer* state, SignalId sig,
+                                  const ir::ClockingDriveMeta& meta, Logic4 val,
+                                  std::optional<int64_t> slice_lsb, uint32_t slice_w, uint64_t now,
+                                  ProcessId driver, uint64_t delay_ticks, bool is_nba);
   EvalVal EvalScopeArrayIndex(const ir::SimDesign& design, const StateBuffer& state,
                               const ir::ScopeArrayIndexIrExpr& arr,
                               const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth);
@@ -1294,6 +1338,23 @@ struct Kernel::Impl : detail::SvaRuntimeState,
       const ir::SimSubprogram& sub, const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
       std::vector<Logic4>* sync_caller_locals, std::optional<size_t> proc_frame_owner,
       const ir::SimDesign& design, const StateBuffer& state, uint64_t now);
+  CapturedOutTarget CaptureOutTarget(const ir::SimDesign& design, const StateBuffer& state,
+                                     const ir::IrLvalue& lv, const std::vector<Logic4>& locals,
+                                     uint64_t now, uint32_t rec_depth = 0);
+  std::vector<std::optional<CapturedOutTarget>> CaptureOutTargets(
+      const ir::SimSubprogram& sub, const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
+      const ir::SimDesign& design, const StateBuffer& state, const std::vector<Logic4>& locals,
+      uint64_t now, uint32_t rec_depth = 0);
+  void CommitCapturedOutTarget(const ir::SimDesign& design, StateBuffer* mut_state,
+                               const StateBuffer& state, const CapturedOutTarget& cap,
+                               const Logic4& rhs, std::vector<Logic4>& locals, uint64_t now,
+                               ProcessId driver, std::optional<std::string_view> rhs_str,
+                               ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone);
+  void CommitCapturedOutArgs(const ir::SimDesign& design, StateBuffer* mut_state,
+                             const StateBuffer& state, const ir::SimSubprogram& sub,
+                             const std::vector<std::optional<CapturedOutTarget>>& caps,
+                             const std::vector<Logic4>& callee_locals,
+                             std::vector<Logic4>& caller_locals, uint64_t now, ProcessId driver);
   void ApplyProcAssign(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                        const ir::IrExpr* rhs, const std::vector<SignalId>& rhs_reads,
                        const std::vector<Logic4>& locals, uint64_t now, ProcessId driver);
@@ -1348,6 +1409,12 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   EvalVal EvalHvlMethodExpr(const ir::SimDesign& design, const StateBuffer& state,
                             const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals,
                             uint64_t now, uint32_t rec_depth);
+  ir::FuncCallIrExpr BuildEvaluatedMethodCall(const ir::SimDesign& design, const StateBuffer& state,
+                                              uint32_t target_sub_id, ObjectId target_this,
+                                              const std::vector<ir::IrExprPtr>& args,
+                                              uint64_t default_arg_mask,
+                                              const std::vector<Logic4>& locals, uint64_t now,
+                                              uint32_t rec_depth);
   Logic4 AllocInitialLocalValue(const ir::LocalSlotMeta& m);
   bool InitObjectFields(const ir::SimDesign& design, const StateBuffer& state, ObjectId oid,
                         const ir::SimClassDef& cdef, const std::vector<Logic4>& locals,
@@ -1488,7 +1555,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void EnqueueActive(ProcessId pid);
   void ScheduleClockingSkewWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                  Logic4 val, uint64_t delay, uint64_t now, ProcessId driver,
-                                 std::optional<ClockingSlice> slice = std::nullopt);
+                                 std::optional<ClockingSlice> slice = std::nullopt,
+                                 NetId net_id = NetId::Invalid(),
+                                 DriverId net_driver = DriverId::Invalid());
   [[nodiscard]] Logic4 CloneContainerIfNeeded(
       ir::HvlKind dst_hk, ir::HvlKind src_hk, const Logic4& rhs, uint32_t capacity = 0,
       std::optional<std::pair<int64_t, bool>> dst_fixed_bounds = std::nullopt);
@@ -1570,7 +1639,10 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void DisableNamedBlock(const ir::SimDesign& design, ProcessId caller_pid,
                          std::string_view target_block);
   void RegisterDynamicWaiter(ProcessId pid, SignalId sig, ir::IrEdge edge,
-                             const ir::IrExpr* iff_expr = nullptr);
+                             const ir::IrExpr* iff_expr = nullptr,
+                             const ir::IrExpr* cb_iff_expr = nullptr,
+                             bool wake_in_observed = false);
+  [[nodiscard]] int64_t ProcessStatusCode(ProcessId tpid) const noexcept;
   void ClearProcessDynamicWaitsAfterWake(ProcessId pid);
   void CancelAllProcessWaits(ProcessId pid);
   void DrainSemaphoreWaiters(SemaphoreSlot& sem);

@@ -400,27 +400,38 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
           continue;
         }
         const bool edge_ok = MatchesEdge(w.edge, dw_old, dw_new);
-        const bool iff_ok = !edge_ok || w.iff_expr == nullptr || owner_kernel_ == nullptr ||
+        const bool cb_iff_ok = !edge_ok || w.cb_iff_expr == nullptr || owner_kernel_ == nullptr ||
+                               EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
+                                                 w.cb_iff_expr, owner_kernel_->now_);
+        const bool iff_ok = !edge_ok || !cb_iff_ok || w.iff_expr == nullptr ||
+                            owner_kernel_ == nullptr ||
                             EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
                                               w.iff_expr, owner_kernel_->now_, w.proc);
-        if (edge_ok && iff_ok) {
-          const bool is_ambig = IsAmbiguousEdge(w.edge, dw_old, dw_new);
-          if (is_waiting_dyn(w.proc)) {
-            if (is_ambig) {
-              procs[w.proc.Index()].pending_ambiguous_edge = true;
-            } else {
-              procs[w.proc.Index()].pending_definite_edge = true;
+        if (edge_ok && cb_iff_ok && iff_ok) {
+          if (w.wake_in_observed) {
+            if (is_waiting_dyn(w.proc)) {
+              pending_clocking_event_waiters.push_back(
+                  PendingClockingWake{.proc = w.proc, .wait_gen = w.wait_gen});
             }
-            if (owner_kernel_ != nullptr &&
-                procs[w.proc.Index()].last_deferred_assert_time == owner_kernel_->now_ &&
-                w.proc.Index() < owner_kernel_->design_.processes.size()) {
-              const auto pk = owner_kernel_->design_.processes[w.proc.Index()].kind;
-              if (pk == ir::SimProcessKind::kAlways || pk == ir::SimProcessKind::kAlwaysComb ||
-                  pk == ir::SimProcessKind::kAlwaysFf || pk == ir::SimProcessKind::kAlwaysLatch) {
-                FlushDeferredAssertionsForProcess(w.proc);
+          } else {
+            const bool is_ambig = IsAmbiguousEdge(w.edge, dw_old, dw_new);
+            if (is_waiting_dyn(w.proc)) {
+              if (is_ambig) {
+                procs[w.proc.Index()].pending_ambiguous_edge = true;
+              } else {
+                procs[w.proc.Index()].pending_definite_edge = true;
               }
+              if (owner_kernel_ != nullptr &&
+                  procs[w.proc.Index()].last_deferred_assert_time == owner_kernel_->now_ &&
+                  w.proc.Index() < owner_kernel_->design_.processes.size()) {
+                const auto pk = owner_kernel_->design_.processes[w.proc.Index()].kind;
+                if (pk == ir::SimProcessKind::kAlways || pk == ir::SimProcessKind::kAlwaysComb ||
+                    pk == ir::SimProcessKind::kAlwaysFf || pk == ir::SimProcessKind::kAlwaysLatch) {
+                  FlushDeferredAssertionsForProcess(w.proc);
+                }
+              }
+              (void)WakeBlockedProcess(w.proc);
             }
-            (void)WakeBlockedProcess(w.proc);
           }
         } else if (is_waiting_dyn(w.proc)) {
           remaining.push_back(w);

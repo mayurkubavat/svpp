@@ -222,19 +222,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     if (!InitObjectFields(design, state, oid, cdef, locals, now, rec_depth)) {
       return mk_handle(0u);
     }
-    // Evaluate constructor arguments in caller scope before switching `current_this_`.
+    // Evaluate caller constructor args in caller scope, and default args under `oid`.
     if (cdef.constructor_id.has_value()) {
-      ir::FuncCallIrExpr ctor;
-      ctor.subprogram_id = *cdef.constructor_id;
-      for (const ir::IrExprPtr& a : ne.args) {
-        const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1);
-        ctor.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = av.is_string ? ir::IrExprVariant(ir::StringConstExpr{.value = av.str})
-                                 : ir::IrExprVariant(
-                                       ir::ConstExpr{.value = av.logic, .is_real = av.is_real}),
-            .loc = a->loc,
-        }));
-      }
+      ir::FuncCallIrExpr ctor =
+          BuildEvaluatedMethodCall(design, state, *cdef.constructor_id, oid, ne.args,
+                                   ne.default_arg_mask, locals, now, rec_depth);
       (void)EvalPureOrMutatingFunc(design, state, ctor, locals, now, rec_depth + 1, nullptr, oid);
     }
     return mk_handle(oid.raw);
@@ -710,7 +702,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     }
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
-  if (rd.kind == ir::HvlKind::kDynArray) {
+  if (rd.kind == ir::HvlKind::kDynArray || rd.kind == ir::HvlKind::kFixedArrayRef) {
     if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
       if (!kv.logic.IsKnown()) {
         return EvalVal{.is_string = (rd.elem_kind == ir::HvlKind::kNone) && da->elem_string,

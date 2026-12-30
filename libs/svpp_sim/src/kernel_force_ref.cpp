@@ -548,7 +548,7 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
                 return format_elem(q->elems[pos]);
               }
             }
-          } else if (t->kind == ir::HvlKind::kDynArray) {
+          } else if (t->kind == ir::HvlKind::kDynArray || t->kind == ir::HvlKind::kFixedArrayRef) {
             if (const auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
               if (kv.logic.IsKnown()) {
                 const auto raw_idx = static_cast<int64_t>(

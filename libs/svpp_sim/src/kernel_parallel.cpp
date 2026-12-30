@@ -245,8 +245,12 @@ void Kernel::Impl::RearmEventWaitProcesses(const ir::SimDesign& design,
       pr.waiting_on_static_event = true;
     } else {
       for (const ir::Sensitivity& ev : ew->events) {
+        const bool is_cb = ev.clocking_block_id.has_value();
+        const ir::IrExpr* cb_iff = (is_cb && *ev.clocking_block_id < design.clockings.size())
+                                       ? design.clockings[*ev.clocking_block_id].iff_expr.get()
+                                       : nullptr;
         RegisterDynamicWaiter(pid, design.ResolveProcessSignal(proc, ev.signal), ev.edge,
-                              ev.iff_expr.get());
+                              ev.iff_expr.get(), cb_iff, is_cb);
       }
     }
   }

@@ -70,6 +70,9 @@ struct SimClockingBlock {
   std::unordered_map<std::string, uint64_t> input_skews;     ///< Per-signal input skew overrides.
   std::unordered_map<std::string, bool> input_is_zero_skew;  ///< Per-signal `#0` input skew flag.
   std::unordered_map<std::string, uint64_t> output_skews;    ///< Per-signal output skew overrides.
+  /// Dedicated net driver slot `(NetId, DriverId)` for output/inout clocking signals targeting
+  /// nets.
+  std::unordered_map<std::string, std::pair<NetId, DriverId>> output_net_drivers;
 };
 
 /// @brief Elaborated SystemVerilog `function`/`task` or DPI-C `import` subprogram.

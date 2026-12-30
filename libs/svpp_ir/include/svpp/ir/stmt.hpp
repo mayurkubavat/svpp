@@ -1,15 +1,6 @@
 // =============================================================================
 // svpp/ir/stmt.hpp — Lvalues, Sensitivities & Procedural Statement IR (`IrStmt`)
 // =============================================================================
-//
-// HOW THIS MODULE WORKS
-// ---------------------
-// Defines all assignable lvalue targets (`IrLvalue`), event sensitivities
-// (`Sensitivity`, `DynamicSensitivity`), and procedural/behavioral statement IR
-// nodes (`IrStmt`) shared between `svpp_frontend`, `svpp_ir`, and `svpp_sim`.
-//
-// Re-exported by `svpp/ir/design.hpp`.
-// =============================================================================
 
 /// @file stmt.hpp
 /// @brief Lvalue targets, event sensitivity descriptors, and procedural statement IR nodes.
@@ -218,6 +209,8 @@ struct BitSliceTarget {
 struct ClockingDriveMeta {
   uint64_t skew = 0;                 ///< Non-zero when driving via clocking `#N` skew.
   std::optional<uint32_t> block_id;  ///< Owning clocking block ID for direct drives.
+  NetId net_id = NetId::Invalid();   ///< Backing net ID when target is a net (IEEE §14.16).
+  DriverId net_driver = DriverId::Invalid();  ///< Dedicated clocking driver slot on `net_id`.
 };
 
 /// @brief Assignment target referencing a statically elaborated `SimSignal`.
@@ -341,6 +334,7 @@ struct Sensitivity {
   SignalId signal = SignalId::Invalid();  ///< Observed signal identifier.
   IrEdge edge = IrEdge::kLevel;           ///< Edge or level transition trigger.
   std::shared_ptr<IrExpr> iff_expr;       ///< Optional IEEE §9.4.2.3 / §14.3 `iff` guard.
+  OptionalU32 clocking_block_id;          ///< Set when this item represents `@(cb)` / `@(bus.cb)`.
 };
 
 /// @brief Empty no-op statement (`;`).
@@ -712,6 +706,7 @@ struct HvlMethodCallIrStmt {
   std::string method;                     ///< Method name to dispatch.
   std::vector<IrExprPtr> args;            ///< Positional arguments.
   std::vector<std::optional<IrLvalue>> arg_lvals;  ///< Optional out/inout/ref lvalues.
+  uint64_t default_arg_mask = 0;  ///< Bit i set iff `args[i]` came from callee default.
 };
 
 /// @brief Clocking cycle delay statement `##cycles body` (IEEE 1800-2023 §14.11).
@@ -719,6 +714,7 @@ struct CycleDelayIrStmt {
   IrExprPtr cycles;                          ///< Number of clocking events to wait.
   SignalId clock_sig = SignalId::Invalid();  ///< Associated clocking signal.
   IrEdge clock_edge = IrEdge::kPosedge;      ///< Clocking event edge.
+  OptionalU32 clocking_block_id;             ///< Associated clocking block ID (for `iff` / region).
   IrStmtPtr body;                            ///< Statement executed after `cycles` edges.
 };
 

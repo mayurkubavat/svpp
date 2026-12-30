@@ -36,12 +36,21 @@ struct ClockingRuntimeState {
   struct PendingCycleDrive {
     SignalId clk_sig = SignalId::Invalid();
     ir::IrEdge clk_edge = ir::IrEdge::kPosedge;
+    const ir::IrExpr* clk_iff = nullptr;
     uint64_t remaining_cycles = 0;
     SignalId target_sig = SignalId::Invalid();
     uint64_t output_skew = 0;
     std::optional<ClockingSlice> slice;
     Logic4 value = Logic4::Zero(1);
     ProcessId driver = ProcessId::Invalid();
+    NetId net_id = NetId::Invalid();
+    DriverId net_driver = DriverId::Invalid();
+    bool is_cb_drive = false;
+  };
+
+  struct PendingClockingWake {
+    ProcessId proc = ProcessId::Invalid();
+    uint64_t wait_gen = 0;
   };
 
   struct ClockingSigHistory {
@@ -58,6 +67,7 @@ struct ClockingRuntimeState {
   std::vector<bool> clocking_has_sampled;
   std::vector<uint64_t> clocking_last_event_time;
   std::vector<uint32_t> pending_clocking_zero_samples;
+  std::vector<PendingClockingWake> pending_clocking_event_waiters;
   std::vector<uint8_t> has_pending_cycle_drive;
   std::unordered_map<uint32_t, std::vector<PendingCycleDrive>> pending_cycle_drives_by_clk;
   std::vector<std::unordered_map<std::string_view, SignalId>> scope_signal_by_name;

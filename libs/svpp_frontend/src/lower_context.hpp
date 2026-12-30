@@ -312,6 +312,7 @@ struct PendingSubprogram {
   std::string pkg_name;
   ClassId owner_class = ClassId::Invalid();
   const lang::SubprogramDecl* decl = nullptr;
+  const lang::SubprogramDecl* proto_decl = nullptr;  ///< Class `extern` prototype (if out-of-body).
   std::shared_ptr<const lang::GenerateContext> gen_ctx;
 };
 

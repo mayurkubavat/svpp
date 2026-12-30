@@ -343,6 +343,7 @@ Status WriteHvlExpr(BinWriter& w, const ir::IrExpr& expr) {
           w.Bool(n->elem_is_handle);
           w.U32(n->elem_max_bound);
           w.Bool(n->is_shallow_copy);
+          w.U64(n->default_arg_mask);
         } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrExpr>) {
           w.U8(18u);
           SVPP_RETURN_IF_ERROR(WriteExpr(w, n.receiver.get()));
@@ -358,6 +359,7 @@ Status WriteHvlExpr(BinWriter& w, const ir::IrExpr& expr) {
               SVPP_RETURN_IF_ERROR(WriteLvalue(w, *alv));
             }
           }
+          w.U64(n.default_arg_mask);
         } else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>) {
           w.U8(19u);
           w.U32(n.handle_sig.raw);
@@ -488,6 +490,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
       hn.elem_is_handle = r.Bool();
       hn.elem_max_bound = r.U32();
       hn.is_shallow_copy = r.Bool();
+      hn.default_arg_mask = r.U64();
       e->node = std::make_unique<ir::HvlNewIrExpr>(std::move(hn));
       break;
     }
@@ -510,6 +513,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
           SVPP_ASSIGN_OR_RETURN(mc.arg_lvals[i], ReadLvalue(r));
         }
       }
+      mc.default_arg_mask = r.U64();
       e->node = std::move(mc);
       break;
     }

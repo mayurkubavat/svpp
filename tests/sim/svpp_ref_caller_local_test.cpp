@@ -9,11 +9,13 @@
 
 #include <gtest/gtest.h>
 
+#include <filesystem>
 #include <sstream>
 #include <string>
 #include <string_view>
 
 #include "svpp/frontend/lower.hpp"
+#include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
 
 namespace {
@@ -865,6 +867,357 @@ endmodule
   EXPECT_NE(out.find("POST:aa=4.750,-0.500,7.750,cr=5.000\n"), std::string::npos) << out;
   EXPECT_NE(out.find("POST:q=3:4.750,4.500,8.500,cr=5.000\n"), std::string::npos) << out;
   EXPECT_NE(out.find("MOD:da=2.125,6.375:aa=5.625:q=3.875,2.000\n"), std::string::npos) << out;
+}
+
+TEST(SvppRefCallerLocalTest, DefaultArgCalleeContextAndIrCacheRoundTrip) {
+  constexpr const char* kSrc = R"sv(
+package def_ctx_pkg;
+  int g = 100;
+  function automatic int pkg_def(int a = g);
+    return a;
+  endfunction
+endpackage
+
+class CalleeC;
+  static int def_m = 11;
+  int m;
+  int acc = 0;
+  function new(int v = def_m);
+    m = v;
+  endfunction
+  function int get_m(int x = m);
+    return x;
+  endfunction
+  function void add_void(int x = m);
+    acc = acc + x;
+  endfunction
+  task automatic add_task(int x = m);
+    #1;
+    acc = acc + x;
+  endtask
+endclass
+
+class CallerC;
+  int m;
+  function new(int v);
+    m = v;
+  endfunction
+  function int invoke_fn(CalleeC c);
+    return c.get_m();
+  endfunction
+  function void invoke_void(CalleeC c);
+    c.add_void();
+  endfunction
+  task automatic invoke_task(CalleeC c);
+    c.add_task;
+  endtask
+endclass
+
+module top;
+  int g = 999;
+  initial begin
+    automatic CalleeC c_def = new();
+    automatic CalleeC c = new(42);
+    automatic CallerC cal = new(77);
+    automatic int r1 = def_ctx_pkg::pkg_def();
+    automatic int r2 = c.get_m();
+    automatic int r3 = cal.invoke_fn(c);
+    cal.invoke_void(c);
+    cal.invoke_task(c);
+    $display("DEF:%0d:%0d:%0d:%0d:%0d", c_def.m, r1, r2, r3, c.acc);
+    $finish;
+  end
+endmodule
+)sv";
+  const auto comp =
+      svpp::frontend::CompileStringWithDiagnostics("default_arg_ctx.sv", std::string(kSrc));
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatDiagnostics(comp);
+
+  auto run_design = [](const svpp::ir::SimDesign& d) {
+    svpp::sim::RunOptions opts;
+    opts.max_time = 10000;
+    svpp::sim::Kernel kernel(d, opts);
+    const auto res = kernel.Run();
+    EXPECT_TRUE(res.has_value()) << (res.has_value() ? "" : res.error().message);
+    return res.has_value() ? res->stdout_text : std::string{};
+  };
+
+  const std::string direct_out = run_design(*comp.design);
+  EXPECT_NE(direct_out.find("DEF:11:100:42:42:84\n"), std::string::npos) << direct_out;
+
+  const auto cache_path =
+      std::filesystem::temp_directory_path() / "svpp_p0_3a_default_arg_ctx.ircache";
+  const auto saved = svpp::sim::SaveSimDesignCache(*comp.design, cache_path, "p0_3a_fp");
+  ASSERT_TRUE(saved.has_value()) << saved.error().message;
+  const auto loaded = svpp::sim::LoadSimDesignCache(cache_path, "p0_3a_fp");
+  std::error_code ec;
+  std::filesystem::remove(cache_path, ec);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+
+  const std::string cached_out = run_design(*loaded);
+  EXPECT_EQ(cached_out, direct_out);
+}
+
+TEST(SvppRefCallerLocalTest, ExternPrototypeOnlyDefaultArguments) {
+  constexpr const char* kSrc = R"sv(
+class ExternDefC;
+  int bias;
+  extern function new(int b = 5);
+  extern function int compute(int a = 10, int b = 32);
+  extern function int add_bias(int x = bias);
+  extern task add_out(input int a = 7, output int res);
+endclass
+
+function ExternDefC::new(int b);
+  bias = b;
+endfunction
+
+function int ExternDefC::compute(int a, int b);
+  return a + b;
+endfunction
+
+function int ExternDefC::add_bias(int x);
+  return x + bias;
+endfunction
+
+task ExternDefC::add_out(input int a, output int res);
+  res = a * 2;
+endtask
+
+module top;
+  initial begin
+    automatic ExternDefC c = new();
+    automatic int r1 = c.compute();
+    automatic int r2 = c.compute(5);
+    automatic int r3 = c.compute(.b(2));
+    automatic int r4 = 0;
+    automatic int r5 = c.add_bias();
+    c.add_out(.res(r4));
+    $display("EXT:%0d:%0d:%0d:%0d:%0d:%0d", c.bias, r1, r2, r3, r4, r5);
+    $finish;
+  end
+endmodule
+)sv";
+  const std::string out = RunSv(kSrc);
+  EXPECT_NE(out.find("EXT:5:42:37:12:14:10\n"), std::string::npos) << out;
+}
+
+TEST(SvppRefCallerLocalTest, OutputInoutCopyOutCapturesCallEntryTargets) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  typedef struct packed {
+    logic [7:0] b3;
+    logic [7:0] b2;
+    logic [7:0] b1;
+    logic [7:0] b0;
+  } word_t;
+
+  class Box;
+    int val;
+    function new(int v);
+      val = v;
+    endfunction
+  endclass
+
+  int    arr[4];
+  int    idx;
+  word_t w;
+  Box    cur_box;
+  Box    alt_box;
+
+  task automatic mutate_idx_and_inout(inout int elem);
+    idx = 2;
+    #1;
+    elem = elem + 5;
+  endtask
+
+  task automatic write_two(output int out_i, inout int elem, output logic [7:0] sl);
+    out_i = 3;
+    elem  = elem + 100;
+    sl    = 8'hAB;
+  endtask
+
+  function automatic int fn_write_targets(output int out_i, inout int elem,
+                                          output logic [7:0] lsl, output int box_v,
+                                          output int q_out[$]);
+    cur_box = alt_box;
+    out_i = 2;
+    elem = elem + 50;
+    lsl = 8'hCD;
+    box_v = 77;
+    q_out.push_back(9);
+    q_out.push_back(8);
+    return elem;
+  endfunction
+
+  initial begin
+    automatic int da[] = new[3];
+    automatic logic [31:0] lw = 32'h0;
+    automatic int q_res[$];
+    automatic int li = 1;
+    automatic int ret;
+    Box orig_box;
+
+    arr = '{10, 20, 30, 40};
+    idx = 1;
+    mutate_idx_and_inout(arr[idx]);
+    $display("T1:%0d:%0d", arr[1], arr[2]);
+
+    arr = '{10, 20, 30, 40};
+    w = 32'h0;
+    idx = 0;
+    write_two(idx, arr[idx], w[idx*8 +: 8]);
+    $display("T2:%0d:%0d:%0d:%08x", idx, arr[0], arr[3], w);
+
+    orig_box = new(1);
+    alt_box = new(2);
+    cur_box = orig_box;
+    da[0] = 10;
+    da[1] = 20;
+    da[2] = 30;
+    ret = fn_write_targets(li, da[li], lw[li*8 +: 8], cur_box.val, q_res);
+    $display("FN:%0d:%0d:%0d:%0d:%08x:%0d:%0d:%0d:%0d",
+             ret, li, da[1], da[2], lw, orig_box.val, alt_box.val, q_res.size(), q_res[0]);
+    $finish;
+  end
+endmodule
+)sv";
+  const std::string out = RunSv(kSrc);
+  EXPECT_NE(out.find("T1:25:30\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("T2:3:110:40:000000ab\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("FN:70:2:70:30:0000cd00:77:2:2:9\n"), std::string::npos) << out;
+}
+
+TEST(SvppRefCallerLocalTest, VirtualMethodRefDispatchAllReceiverKinds) {
+  constexpr const char* kSrc = R"sv(
+class VBase;
+  virtual function void bump(ref int v, ref int a[2], const ref int c);
+    v    = v + 1;
+    a[0] = a[0] + c;
+  endfunction
+  virtual function int bump_with_out(output int out_v, ref int v);
+    out_v = v + 100;
+    v = v + 2;
+    return out_v;
+  endfunction
+endclass
+
+class VDerived extends VBase;
+  virtual function void bump(ref int v, ref int a[2], const ref int c);
+    v    = v + 10;
+    a[1] = a[1] + c * 2;
+  endfunction
+  virtual function int bump_with_out(output int out_v, ref int v);
+    out_v = v + 200;
+    v = v + 5;
+    return out_v;
+  endfunction
+endclass
+
+module top;
+  int mod_arr[2];
+  VBase cls_arr[2];
+
+  function automatic VBase get_base(VBase b);
+    return b;
+  endfunction
+
+  function automatic void fwd_const_ref(VBase b, ref int v, ref int a[2], const ref int cr);
+    get_base(b).bump(v, a, cr);
+  endfunction
+
+  initial begin
+    automatic VBase    b0 = new();
+    automatic VDerived d  = new();
+    automatic VBase    b  = d;
+    automatic int      v  = 0;
+    automatic int      a[2] = '{1, 2};
+    automatic int      k  = 3;
+    automatic int      out_v = -1;
+    automatic int      ret;
+
+    mod_arr = '{10, 20};
+    cls_arr[0] = d;
+    cls_arr[1] = b0;
+
+    b.bump(v, a, k);
+    fwd_const_ref(b, v, a, k);
+    (1'b1 ? d : b0).bump(v, a, k);
+    VBase'(d).bump(v, a, k);
+    cls_arr[0].bump(v, mod_arr, k);
+    ret = get_base(b).bump_with_out(out_v, v);
+
+    $display("VR:%0d:%0d:%0d:%0d:%0d:%0d:%0d", v, a[0], a[1], mod_arr[0], mod_arr[1], out_v, ret);
+    $finish;
+  end
+endmodule
+)sv";
+  const std::string out = RunSv(kSrc);
+  // v: 5 * 10 + 5 = 55; a[0]=1, a[1]=2 + 4*6 = 26; mod_arr[0]=10, mod_arr[1]=26; out_v=250, ret=250
+  EXPECT_NE(out.find("VR:55:1:26:10:26:250:250\n"), std::string::npos) << out;
+}
+
+TEST(SvppRefCallerLocalTest, CapturedOutTargetSurvivesGcAcrossDelay) {
+  constexpr const char* kSrc = R"sv(
+class Holder;
+  int val;
+  function new(int v);
+    val = v;
+  endfunction
+endclass
+
+module top;
+  Holder g_box;
+  int g_da[];
+  Holder survivors[$];
+  int surv_da[];
+
+  task automatic delayed_write(inout int box_v, inout int elem_v);
+    automatic Holder tmp;
+    automatic int tmp_da[];
+    automatic int i;
+    // Drop the caller's references so ONLY `captured_out_targets` keeps g_box / g_da live.
+    g_box = null;
+    g_da = new[0];
+    // Allocate heavily across delays to trigger multiple GC sweeps and test slot reuse safety.
+    for (i = 0; i < 64; i++) begin
+      tmp = new(1000 + i);
+      tmp_da = new[2];
+      tmp_da[0] = 2000 + i;
+      #1;
+    end
+    // Retain fresh handles: without GC tracing of captured targets, their slots get recycled
+    // and overwritten by the copy-out of `box_v` and `elem_v` on return.
+    tmp = new(555);
+    survivors.push_back(tmp);
+    surv_da = new[2];
+    surv_da[0] = 888;
+    box_v = box_v + 7;
+    elem_v = elem_v + 9;
+  endtask
+
+  initial begin
+    g_box = new(30);
+    g_da = new[2];
+    g_da[0] = 40;
+    g_da[1] = 50;
+    delayed_write(g_box.val, g_da[0]);
+    $display("GC_OK:surv=%0d:da=%0d", survivors[0].val, surv_da[0]);
+    $finish;
+  end
+endmodule
+)sv";
+  const auto comp =
+      svpp::frontend::CompileStringWithDiagnostics("captured_out_gc.sv", std::string(kSrc));
+  ASSERT_TRUE(comp.Ok() && comp.design.has_value()) << FormatDiagnostics(comp);
+  svpp::sim::RunOptions opts;
+  opts.max_time = 10000;
+  opts.hvl_gc_threshold = 4;
+  svpp::sim::Kernel kernel(*comp.design, opts);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("GC_OK:surv=555:da=888\n"), std::string::npos)
+      << res->stdout_text;
 }
 
 }  // namespace

@@ -205,6 +205,11 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
                   : ((csig.dir == lang::PortDir::kOutput) ? csig.skew_text : csig.out_skew_text);
           ir_cb.output_skews[csig.name] =
               !otxt.empty() ? ParseSkewDetail(otxt, design_.timescale).ticks : ir_cb.output_skew;
+          const ir::SimSignal& tsig = design_.signals[target_sid.Index()];
+          if (tsig.backing_net.IsValid() || tsig.net_kind != NetKind::kVar) {
+            const ir::NetDriverTarget ndt = AllocNetDriver(target_sid, 0u, tsig.width, cb->loc);
+            ir_cb.output_net_drivers[csig.name] = {ndt.net, ndt.driver};
+          }
         }
       }
       const auto cb_idx = static_cast<uint32_t>(design_.clockings.size());

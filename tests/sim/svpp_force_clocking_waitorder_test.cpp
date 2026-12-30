@@ -802,4 +802,291 @@ TEST(SvppSchedForceProgramTest, ClockingIffEventGating) {
   ExpectScalarParallelParity(kSv, "CB_WAKE t=15 d=22\nCB_WAKE t=35 d=44\nIFF_DONE wakes=2\n");
 }
 
+TEST(SvppSchedForceProgramTest, ClockingObservedWakeInputZeroAndOneStep) {
+  static constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      always #5 clk = ~clk;
+
+      logic [7:0] cnt = 8'h00;
+      always_ff @(posedge clk) cnt <= cnt + 8'h01;
+
+      clocking cb @(posedge clk);
+        input #1step s_1step = cnt;
+        input #0     s_zero  = cnt;
+      endclocking
+
+      initial begin
+        @(cb);
+        $display("C1 p=%0h z=%0h", cb.s_1step, cb.s_zero);
+        @(cb);
+        $display("C2 p=%0h z=%0h", cb.s_1step, cb.s_zero);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv, "C1 p=0 z=1\nC2 p=1 z=2\n");
+}
+
+TEST(SvppSchedForceProgramTest, ClockingNetDriverContentionReleaseAndReNbaOrdering) {
+  static constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      always #5 clk = ~clk;
+
+      wire bus;
+      assign bus = 1'b0;
+
+      wire bus_sk;
+      assign bus_sk = 1'b0;
+
+      logic [7:0] r = 8'h00;
+      always @(posedge clk) r <= 8'hAA;
+
+      clocking cb @(posedge clk);
+        default input #1step output #0;
+        output bus;
+        output #2 bus_sk;
+        output r;
+      endclocking
+
+      initial begin
+        @(cb);
+        cb.bus    <= 1'b1;
+        cb.bus_sk <= 1'b1;
+        cb.r      <= 8'h55;
+        #1;
+        $display("T6 bus=%b sk=%b r=%0h", bus, bus_sk, r);
+        #2;
+        $display("T8 bus=%b sk=%b", bus, bus_sk);
+
+        @(cb);
+        cb.bus    <= 1'bz;
+        cb.bus_sk <= 1'bz;
+        #1;
+        $display("T16 bus=%b sk=%b", bus, bus_sk);
+        #2;
+        $display("T18 bus=%b sk=%b", bus, bus_sk);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv,
+                             "T6 bus=x sk=0 r=55\n"
+                             "T8 bus=x sk=x\n"
+                             "T16 bus=0 sk=x\n"
+                             "T18 bus=0 sk=0\n");
+}
+
+TEST(SvppSchedForceProgramTest, VirtualInterfaceClockingIffAndObservedWake) {
+  static constexpr std::string_view kSv = R"sv(
+    interface bus_if(input logic clk);
+      logic       en;
+      logic [7:0] data;
+      clocking cb @(posedge clk iff en);
+        default input #1step output #0;
+        input #0 data_z = data;
+      endclocking
+    endinterface
+
+    module top;
+      logic clk = 1'b0;
+      always #5 clk = ~clk;
+
+      bus_if bif(clk);
+      always @(posedge clk) begin
+        if (bif.en) bif.data <= bif.data + 8'h10;
+      end
+
+      default clocking def_cb @(posedge clk iff bif.en);
+        input #0 data_z = bif.data;
+      endclocking
+
+      class mon_c;
+        virtual bus_if vif;
+        function new(virtual bus_if v); vif = v; endfunction
+        task run(output bit woke_disabled, output logic [7:0] seen_data);
+          woke_disabled = 1'b0;
+          @(vif.cb);
+          if (!vif.en) woke_disabled = 1'b1;
+          seen_data = vif.cb.data_z;
+        endtask
+      endclass
+
+      initial begin
+        automatic mon_c m = new(bif);
+        automatic bit bad_wake;
+        automatic logic [7:0] seen;
+        bif.en = 1'b0;
+        bif.data = 8'h00;
+        fork
+          m.run(bad_wake, seen);
+          begin
+            ##1;
+            $display("CYC t=%0t d=%0h", $time, def_cb.data_z);
+          end
+          begin
+            @(posedge clk);
+            #1;
+            bif.en = 1'b1;
+          end
+        join
+        $display("MON bad=%0b seen=%0h", bad_wake, seen);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv,
+                             "CYC t=15 d=10\n"
+                             "MON bad=0 seen=10\n");
+}
+
+TEST(SvppSchedForceProgramTest, AlwaysAtClockingIffInputZeroAndNbaParity) {
+  static constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      logic en = 1'b0;
+      logic [7:0] cnt = 8'h00;
+      logic [7:0] latched = 8'h00;
+      int wakes = 0;
+
+      always #5 clk = ~clk;
+
+      always @(posedge clk) begin
+        if (en) cnt <= cnt + 8'h10;
+      end
+
+      clocking cb @(posedge clk iff en);
+        input #0 cnt_z = cnt;
+      endclocking
+
+      // Pure-numeric always @(cb) must NOT be misclassified as parallel_ff_eligible!
+      always @(cb) begin
+        latched <= cb.cnt_z;
+        wakes <= wakes + 1;
+      end
+
+      initial begin
+        // Edge 1 at t=5: en=0 -> cb must NOT fire.
+        @(posedge clk);
+        #1;
+        en = 1'b1;
+        // Edge 2 at t=15: en=1 -> cnt becomes 10 via NBA, cb sees 10 via input #0.
+        @(posedge clk);
+        #1;
+        $display("E2 wakes=%0d latched=%0h", wakes, latched);
+        en = 1'b0;
+        // Edge 3 at t=25: en=0 -> cb must NOT fire.
+        @(posedge clk);
+        #1;
+        $display("E3 wakes=%0d latched=%0h", wakes, latched);
+        en = 1'b1;
+        // Edge 4 at t=35: en=1 -> cnt becomes 20 via NBA, cb sees 20 via input #0.
+        @(posedge clk);
+        #1;
+        $display("E4 wakes=%0d latched=%0h", wakes, latched);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv,
+                             "E2 wakes=1 latched=10\n"
+                             "E3 wakes=1 latched=10\n"
+                             "E4 wakes=2 latched=20\n");
+}
+
+TEST(SvppSchedForceProgramTest, MultiInstanceClockingIffTemplateNoAlias) {
+  static constexpr std::string_view kSv = R"sv(
+    module tile(input logic clk, input logic en, output logic [7:0] hits);
+      logic [7:0] count = 8'h00;
+      assign hits = count;
+
+      clocking cb @(posedge clk iff en);
+      endclocking
+
+      always @(cb) begin
+        count <= count + 8'h01;
+      end
+    endmodule
+
+    module top;
+      logic clk = 1'b0;
+      logic en0 = 1'b0;
+      logic en1 = 1'b0;
+      logic [7:0] h0;
+      logic [7:0] h1;
+
+      always #5 clk = ~clk;
+
+      tile u0(.clk(clk), .en(en0), .hits(h0));
+      tile u1(.clk(clk), .en(en1), .hits(h1));
+
+      initial begin
+        // Edge 1 (t=5): only u0 enabled.
+        en0 = 1'b1; en1 = 1'b0;
+        @(posedge clk);
+        #1;
+        $display("T1 h0=%0d h1=%0d", h0, h1);
+        // Edge 2 (t=15): only u1 enabled.
+        en0 = 1'b0; en1 = 1'b1;
+        @(posedge clk);
+        #1;
+        $display("T2 h0=%0d h1=%0d", h0, h1);
+        // Edge 3 (t=25): both enabled.
+        en0 = 1'b1; en1 = 1'b1;
+        @(posedge clk);
+        #1;
+        $display("T3 h0=%0d h1=%0d", h0, h1);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv,
+                             "T1 h0=1 h1=0\n"
+                             "T2 h0=1 h1=1\n"
+                             "T3 h0=2 h1=2\n");
+}
+
+TEST(SvppSchedForceProgramTest, VirtualInterfaceClockingOutputArgAliasAndSkew) {
+  static constexpr std::string_view kSv = R"sv(
+    interface drv_if(input logic clk);
+      logic [7:0] raw_sig = 8'h00;
+      clocking cb @(posedge clk);
+        default input #1step output #2;
+        output drv_sig = raw_sig;
+      endclocking
+    endinterface
+
+    module top;
+      logic clk = 1'b0;
+      always #5 clk = ~clk;
+      drv_if dif(clk);
+
+      task automatic drive_out(output logic [7:0] target);
+        target = 8'hA5;
+      endtask
+
+      initial begin
+        automatic virtual drv_if vif = dif;
+        @(posedge clk);
+        drive_out(vif.cb.drv_sig);
+        #1;
+        $display("T6 raw=%0h", dif.raw_sig);
+        #2;
+        $display("T8 raw=%0h", dif.raw_sig);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv,
+                             "T6 raw=0\n"
+                             "T8 raw=a5\n");
+}
+
 }  // namespace

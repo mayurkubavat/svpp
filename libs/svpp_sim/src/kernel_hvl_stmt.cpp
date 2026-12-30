@@ -254,8 +254,17 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
     }
     for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
       if (NeedsArgumentValue(sub.args[i].dir, *node.args[i])) {
+        const bool is_def = (i < 64u) && ((node.default_arg_mask & (uint64_t{1} << i)) != 0u);
+        const ObjectId saved_this = current_this_;
+        const ObjectId saved_proc_this = procs[pid.Index()].current_this;
+        if (is_def && target_this.IsValid()) {
+          current_this_ = target_this;
+          procs[pid.Index()].current_this = target_this;
+        }
         const EvalVal av = EvalExpr(design, state, *node.args[i], procs[pid.Index()].locals, now, 0,
                                     sub.args[i].width);
+        current_this_ = saved_this;
+        procs[pid.Index()].current_this = saved_proc_this;
         const uint32_t slot = sub.args[i].local_slot;
         if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
           callee_locals[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
@@ -281,6 +290,8 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
     tf.index = 0;
     TaskCallPayload& tp = tf.EnsurePayload();
     tp.out_lvals = &node.arg_lvals;
+    tp.captured_out_targets =
+        CaptureOutTargets(sub, node.arg_lvals, design, state, procs[pid.Index()].locals, now, 0);
     tp.ref_bindings = BuildRefBindings(sub, node.arg_lvals, nullptr,
                                        procs[pid.Index()].frames.size(), design, state, now);
     tp.saved_locals = std::move(procs[pid.Index()].locals);
@@ -293,6 +304,43 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
     RegisterGcHvlProc(pid);
   }
   return OkStatus();
+}
+
+ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(
+    const ir::SimDesign& design, const StateBuffer& state, uint32_t target_sub_id,
+    ObjectId target_this, const std::vector<ir::IrExprPtr>& args, uint64_t default_arg_mask,
+    const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth) {
+  const ir::SimSubprogram& sub = design.subprograms[target_sub_id];
+  ir::FuncCallIrExpr call;
+  call.subprogram_id = target_sub_id;
+  call.args.reserve(args.size());
+  for (size_t i = 0; i < args.size(); ++i) {
+    const ir::IrExprPtr& a = args[i];
+    if (i < sub.args.size() && !NeedsArgumentValue(sub.args[i].dir, *a)) {
+      call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ConstExpr{.value = Logic4::Zero(sub.args[i].width, sub.args[i].is_signed)},
+          .loc = a->loc,
+      }));
+      continue;
+    }
+    const bool is_def = (i < 64u) && ((default_arg_mask & (uint64_t{1} << i)) != 0u);
+    const ObjectId saved_this = current_this_;
+    if (is_def && target_this.IsValid()) {
+      current_this_ = target_this;
+    }
+    const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1);
+    current_this_ = saved_this;
+    if (ShouldHaltExecution()) {
+      break;
+    }
+    call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = av.is_string
+                    ? ir::IrExprVariant(ir::StringConstExpr{.value = av.str})
+                    : ir::IrExprVariant(ir::ConstExpr{.value = av.logic, .is_real = av.is_real}),
+        .loc = a->loc,
+    }));
+  }
+  return call;
 }
 
 std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUpfDpiBridge(

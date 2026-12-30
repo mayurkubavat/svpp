@@ -285,7 +285,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
       mc.method = mem->member;
       if (method_sub_id.has_value()) {
         SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*method_sub_id, node.args, node.arg_names, sidx,
-                                                  fb, pkg_ctx, loc, mc.args, mc.arg_lvals));
+                                                  fb, pkg_ctx, loc, mc.args, mc.arg_lvals,
+                                                  &mc.default_arg_mask));
       } else {
         SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(node.args, sidx, fb, pkg_ctx, nullptr, false, loc,
                                               mc.args, mc.arg_lvals));
@@ -327,7 +328,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
       mc.receiver = std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = loc});
       mc.method = cid->name;
       SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(vit->second, node.args, node.arg_names, sidx, fb,
-                                                pkg_ctx, loc, mc.args, mc.arg_lvals));
+                                                pkg_ctx, loc, mc.args, mc.arg_lvals,
+                                                &mc.default_arg_mask));
       return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
     }
     if ((cid->name == "pre_randomize" || cid->name == "post_randomize") && node.args.empty()) {

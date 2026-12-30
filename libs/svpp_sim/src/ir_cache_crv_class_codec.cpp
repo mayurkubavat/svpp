@@ -551,6 +551,10 @@ Status WriteClockingBlock(BinWriter& w, const ir::SimClockingBlock& cb) {
   WriteSortedMap(w, cb.input_skews, [&](uint64_t v) { w.U64(v); });
   WriteSortedMap(w, cb.input_is_zero_skew, [&](bool v) { w.Bool(v); });
   WriteSortedMap(w, cb.output_skews, [&](uint64_t v) { w.U64(v); });
+  WriteSortedMap(w, cb.output_net_drivers, [&](const std::pair<NetId, DriverId>& nd) {
+    w.U32(nd.first.raw);
+    w.U32(nd.second.raw);
+  });
   return OkStatus();
 }
 
@@ -595,6 +599,15 @@ Result<ir::SimClockingBlock> ReadClockingBlock(BinReader& r) {
   for (uint32_t i = 0; i < nos && r.ok; ++i) {
     std::string k = r.Str();
     cb.output_skews.emplace(std::move(k), r.U64());
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nond, ReadCount(r, kMaxCacheElements,
+                                                       "invalid ClockingBlock output_net_drivers"));
+  cb.output_net_drivers.reserve(nond);
+  for (uint32_t i = 0; i < nond && r.ok; ++i) {
+    std::string k = r.Str();
+    const NetId nid(r.U32());
+    const DriverId ndrv(r.U32());
+    cb.output_net_drivers.emplace(std::move(k), std::make_pair(nid, ndrv));
   }
   if (!r.ok) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "truncated SimClockingBlock in IR cache"));

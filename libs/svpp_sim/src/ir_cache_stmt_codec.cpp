@@ -18,6 +18,7 @@ namespace svpp::sim::ir_cache_detail {
 Status WriteSensitivity(BinWriter& w, const ir::Sensitivity& s) {
   w.U32(s.signal.raw);
   w.U8(static_cast<uint8_t>(s.edge));
+  WriteOptionalU32(w, s.clocking_block_id);
   return WriteExpr(w, s.iff_expr.get());
 }
 
@@ -25,6 +26,7 @@ Result<ir::Sensitivity> ReadSensitivity(BinReader& r) {
   ir::Sensitivity s;
   s.signal = SignalId(r.U32());
   s.edge = ReadEnum<ir::IrEdge, ir::IrEdge::kEdge>(r);
+  s.clocking_block_id = ReadOptionalU32(r);
   SVPP_ASSIGN_OR_RETURN(auto iff, ReadExpr(r));
   if (iff != nullptr) {
     s.iff_expr = std::shared_ptr<ir::IrExpr>(std::move(iff));

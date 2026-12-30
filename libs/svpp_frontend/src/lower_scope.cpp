@@ -652,7 +652,8 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       !esig.unpacked_dims.empty() && (esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kRange ||
                                       esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kSize);
   if (outer_is_fixed_unpacked &&
-      (inner_hvl_kind != ir::HvlKind::kNone || hvl_kind == ir::HvlKind::kString)) {
+      (inner_hvl_kind != ir::HvlKind::kNone || hvl_kind == ir::HvlKind::kString ||
+       hvl_kind == ir::HvlKind::kClassObject)) {
     const lang::ResolvedUnpackedDim& d0 = esig.unpacked_dims[0];
     hvl_kind = ir::HvlKind::kDynArray;
     fixed_arr_sz = std::max<uint32_t>(1u, d0.count);
@@ -749,7 +750,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
                                ClassifyHvlKind(sig_type, {}, ctx_idx) == ir::HvlKind::kProcess
                            ? ir::HvlKind::kProcess
                            : inner_hvl_kind,
-      .hvl_elem_width = sig_type.width,
+      .hvl_elem_width = cid.IsValid() ? 64u : sig_type.width,
       .hvl_elem_signed = sig_type.is_signed,
       .hvl_elem_four_state = sig_type.four_state,
       .fixed_array_size = fixed_arr_sz,

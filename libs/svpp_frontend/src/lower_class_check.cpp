@@ -93,7 +93,7 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
       idx != nullptr && idx->base != nullptr) {
     auto is_container = [](ir::HvlKind hk) {
       return hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
-             hk == ir::HvlKind::kAssocArray;
+             hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kFixedArrayRef;
     };
     auto resolve_elem = [&](ir::HvlKind hk, ClassId cid) -> const ir::SimClassDef* {
       if (is_container(hk) && cid.IsValid() && cid.Index() < design_.classes.size()) {
@@ -155,7 +155,7 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
         }
       }
     }
-    return nullptr;
+    return ResolveExprClassDefComplex(e, sidx, fb);
   }
   if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node); mem != nullptr) {
     const ir::SimClassDef* base_cls = ResolveExprClassDef(*mem->base, sidx, fb);
@@ -287,7 +287,7 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
       }
     }
   }
-  return nullptr;
+  return ResolveExprClassDefComplex(e, sidx, fb);
 }
 
 Status Lowerer::CheckMemberVisibility(std::string_view member_name,

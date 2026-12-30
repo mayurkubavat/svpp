@@ -838,4 +838,116 @@ TEST(SvppProcessIpcTest, DisplayPercentMHierarchicalScope) {
   EXPECT_EQ(res->stdout_text, "SCOPE=p_scope::whoami\n");
 }
 
+TEST(SvppProcessIpcTest, DisableForkKillsReparentedGrandchildrenAndWaitForkScope) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      int sibling_done = 0;
+      int inner_done = 0;
+      int grandchild_ran = 0;
+      int fn_killed_ran = 0;
+      int wf_gc_ran = 0;
+      time wf_done_t = 0;
+
+      function void kill_my_children();
+        disable fork;
+      endfunction
+
+      initial begin
+        fork
+          begin #30; sibling_done = 1; end
+        join_none
+
+        // 1. Reparented grandchild must be killed by `disable fork` after intermediate parent exits.
+        fork
+          begin
+            fork
+              begin
+                fork
+                  begin #20; grandchild_ran = 1; end
+                join_none
+                #1;
+              end
+              begin #5; inner_done = 1; end
+            join_none
+            #2;
+            disable fork;
+          end
+        join
+
+        // 2. `disable fork` inside a function kills the caller's descendants (`ExecSyncStmt`).
+        fork
+          begin
+            fork
+              begin #10; fn_killed_ran = 1; end
+            join_none
+            #1;
+            kill_my_children();
+          end
+        join
+
+        // 3. IEEE §9.6.1 vs §9.6.3: `wait fork` waits only on immediate children (not reparented
+        //    grandchildren), while a subsequent `disable fork` still terminates the grandchild.
+        fork
+          begin
+            fork
+              begin
+                fork
+                  begin #25; wf_gc_ran = 1; end
+                join_none
+                #2;
+              end
+            join_none
+            wait fork;
+            wf_done_t = $time;
+            disable fork;
+          end
+        join
+
+        #40;
+        $display("RES sib=%0d inner=%0d gc=%0d fn=%0d wfgc=%0d wft=%0t",
+                 sibling_done, inner_done, grandchild_ran, fn_killed_ran, wf_gc_ran, wf_done_t);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto res = RunSv(kSv);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "RES sib=1 inner=0 gc=0 fn=0 wfgc=0 wft=5\n");
+}
+
+TEST(SvppProcessIpcTest, ProcessStatusTransitionsRunningWaitingSuspendedKilled) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      process p_wait, p_susp, p_kill;
+      initial begin
+        $display("SELF=%0d", process::self().status());
+        fork
+          begin p_wait = process::self(); #10; end
+          begin p_susp = process::self(); p_susp.suspend(); #1; end
+          begin p_kill = process::self(); #100; end
+        join_none
+        #1;
+        $display("PRE w=%0d s=%0d", p_wait.status(), p_susp.status);
+        p_susp.resume();
+        $display("RESUMED=%0d", p_susp.status());
+        p_kill.kill();
+        $display("KILLED=%0d", p_kill.status());
+        #20;
+        $display("DONE w=%0d s=%0d", p_wait.status(), p_susp.status());
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto res = RunSv(kSv);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "SELF=1\n"
+            "PRE w=2 s=3\n"
+            "RESUMED=1\n"
+            "KILLED=4\n"
+            "DONE w=0 s=0\n");
+}
+
 }  // namespace

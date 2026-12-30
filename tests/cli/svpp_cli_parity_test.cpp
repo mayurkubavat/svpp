@@ -70,7 +70,9 @@ CmdOutput RunSvppSplit(const std::vector<std::string>& args,
       ::close(in_fds[0]);
     }
     if (cwd.has_value()) {
-      (void)::chdir(cwd->c_str());
+      if (::chdir(cwd->c_str()) != 0) {
+        ::_exit(127);
+      }
     }
     for (const auto& [k, v] : extra_env) {
       (void)::setenv(k.c_str(), v.c_str(), 1);

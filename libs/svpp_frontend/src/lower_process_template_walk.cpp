@@ -406,7 +406,7 @@ struct TemplateCheckCtx {
             if (!n.dynamic_events.empty() || n.sequence_monitor.has_value())
               return false;
             for (const ir::Sensitivity& ev : n.events) {
-              if (!CheckSig(ev.signal))
+              if (!CheckSig(ev.signal) || ev.clocking_block_id.has_value())
                 return false;
               if (ev.iff_expr != nullptr &&
                   (ev.iff_expr.use_count() != 1 || !CheckExpr(*ev.iff_expr)))

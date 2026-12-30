@@ -429,17 +429,9 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
   }
 
   if (target_sub_id.has_value() && *target_sub_id < design.subprograms.size()) {
-    ir::FuncCallIrExpr call;
-    call.subprogram_id = *target_sub_id;
-    for (const ir::IrExprPtr& a : node.args) {
-      const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1);
-      call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = av.is_string
-                      ? ir::IrExprVariant(ir::StringConstExpr{.value = av.str})
-                      : ir::IrExprVariant(ir::ConstExpr{.value = av.logic, .is_real = av.is_real}),
-          .loc = a->loc,
-      }));
-    }
+    ir::FuncCallIrExpr call =
+        BuildEvaluatedMethodCall(design, state, *target_sub_id, target_this, node.args,
+                                 node.default_arg_mask, locals, now, rec_depth);
     const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &locals);
     (void)EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &node.arg_lvals,
                                  target_this);

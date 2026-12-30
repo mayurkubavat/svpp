@@ -75,13 +75,22 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
           }
           const SignalId csig = cb.signals.at(mem->member);
           const ir::SimSignal& s = design_.signals[csig.Index()];
+          NetId nid = NetId::Invalid();
+          DriverId ndrv = DriverId::Invalid();
+          if (const auto nit = cb.output_net_drivers.find(mem->member);
+              nit != cb.output_net_drivers.end()) {
+            nid = nit->second.first;
+            ndrv = nit->second.second;
+          }
           return ir::IrLvalue{
               .target =
-                  ir::SignalLval{
-                      .signal = csig,
-                      .slice = std::nullopt,
-                      .clocking = std::make_unique<ir::ClockingDriveMeta>(ir::ClockingDriveMeta{
-                          .skew = cb.output_skews.at(mem->member), .block_id = cbi})},
+                  ir::SignalLval{.signal = csig,
+                                 .slice = std::nullopt,
+                                 .clocking = std::make_unique<ir::ClockingDriveMeta>(
+                                     ir::ClockingDriveMeta{.skew = cb.output_skews.at(mem->member),
+                                                           .block_id = cbi,
+                                                           .net_id = nid,
+                                                           .net_driver = ndrv})},
               .width = s.width,
               .is_signed = s.is_signed,
               .four_state = s.four_state,
@@ -142,13 +151,22 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
         }
         const SignalId csig = cb.signals.at(mem->member);
         const ir::SimSignal& s = design_.signals[csig.Index()];
+        NetId nid = NetId::Invalid();
+        DriverId ndrv = DriverId::Invalid();
+        if (const auto nit = cb.output_net_drivers.find(mem->member);
+            nit != cb.output_net_drivers.end()) {
+          nid = nit->second.first;
+          ndrv = nit->second.second;
+        }
         return ir::IrLvalue{
             .target =
-                ir::SignalLval{
-                    .signal = csig,
-                    .slice = std::nullopt,
-                    .clocking = std::make_unique<ir::ClockingDriveMeta>(ir::ClockingDriveMeta{
-                        .skew = cb.output_skews.at(mem->member), .block_id = cbi})},
+                ir::SignalLval{.signal = csig,
+                               .slice = std::nullopt,
+                               .clocking = std::make_unique<ir::ClockingDriveMeta>(
+                                   ir::ClockingDriveMeta{.skew = cb.output_skews.at(mem->member),
+                                                         .block_id = cbi,
+                                                         .net_id = nid,
+                                                         .net_driver = ndrv})},
             .width = s.width,
             .is_signed = s.is_signed,
             .four_state = s.four_state,
@@ -271,15 +289,26 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
   ew.body = std::move(*body);
 
   for (const lang::EventTerm& term : node.control.terms) {
+    std::shared_ptr<ir::IrExpr> term_iff;
+    if (term.iff_expr != nullptr) {
+      auto ie = LowerExpr(*term.iff_expr, sidx, fb, nullptr, pkg_ctx);
+      if (!ie.has_value()) {
+        return std::unexpected(std::move(ie).error());
+      }
+      term_iff = std::shared_ptr<ir::IrExpr>(std::move(*ie));
+    }
     if (term.edge == lang::EdgeKind::kLevel) {
       if (const auto* id = std::get_if<lang::IdentExpr>(&term.expr->node);
           id != nullptr && sidx.has_value()) {
         bool resolved = false;
-        for (const ir::SimClockingBlock& cb : design_.clockings) {
+        for (uint32_t cbi = 0; cbi < design_.clockings.size(); ++cbi) {
+          const ir::SimClockingBlock& cb = design_.clockings[cbi];
           if (cb.owner_scope == scopes_[*sidx].scope_id && cb.name == id->name) {
             if (cb.clock_sig.IsValid()) {
-              ew.events.push_back(ir::Sensitivity{
-                  .signal = cb.clock_sig, .edge = cb.clock_edge, .iff_expr = cb.iff_expr});
+              ew.events.push_back(ir::Sensitivity{.signal = cb.clock_sig,
+                                                  .edge = cb.clock_edge,
+                                                  .iff_expr = std::move(term_iff),
+                                                  .clocking_block_id = cbi});
             }
             resolved = true;
             break;
@@ -294,7 +323,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
             target_sidx.has_value() && *target_sidx < scopes_.size()) {
           const ScopeId iface_scope = scopes_[*target_sidx].scope_id;
           bool resolved = false;
-          for (const ir::SimClockingBlock& cb : design_.clockings) {
+          for (uint32_t cbi = 0; cbi < design_.clockings.size(); ++cbi) {
+            const ir::SimClockingBlock& cb = design_.clockings[cbi];
             if (cb.owner_scope == iface_scope && cb.name == mem->member) {
               if (auto mst = ValidateModportExprAccess(*mem->base, cb.name, /*is_write=*/false,
                                                        sidx, fb, loc);
@@ -302,8 +332,10 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
                 return std::unexpected(std::move(mst).error());
               }
               if (cb.clock_sig.IsValid()) {
-                ew.events.push_back(ir::Sensitivity{
-                    .signal = cb.clock_sig, .edge = cb.clock_edge, .iff_expr = cb.iff_expr});
+                ew.events.push_back(ir::Sensitivity{.signal = cb.clock_sig,
+                                                    .edge = cb.clock_edge,
+                                                    .iff_expr = std::move(term_iff),
+                                                    .clocking_block_id = cbi});
               }
               resolved = true;
               break;
@@ -326,7 +358,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
           }
           ew.dynamic_events.push_back(ir::DynamicSensitivity{.target_expr = std::move(*base_e),
                                                              .edge = ir::IrEdge::kPosedge,
-                                                             .clocking_name = mem->member});
+                                                             .clocking_name = mem->member,
+                                                             .iff_expr = std::move(term_iff)});
           continue;
         }
       }
@@ -336,14 +369,6 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
     auto ev_e = LowerExpr(*term.expr, sidx, fb, nullptr, pkg_ctx);
     if (!ev_e.has_value()) {
       return std::unexpected(std::move(ev_e).error());
-    }
-    std::shared_ptr<ir::IrExpr> term_iff;
-    if (term.iff_expr != nullptr) {
-      auto ie = LowerExpr(*term.iff_expr, sidx, fb, nullptr, pkg_ctx);
-      if (!ie.has_value()) {
-        return std::unexpected(std::move(ie).error());
-      }
-      term_iff = std::shared_ptr<ir::IrExpr>(std::move(*ie));
     }
     if (const auto* sr = std::get_if<ir::SignalReadExpr>(&(*ev_e)->node); sr != nullptr) {
       ew.events.push_back(
@@ -357,31 +382,37 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
   return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ew), .loc = loc});
 }
 
-std::pair<SignalId, ir::IrEdge> Lowerer::ResolveCycleDelayClock(std::optional<size_t> sidx) const {
+std::optional<uint32_t> Lowerer::ResolveCycleDelayClocking(std::optional<size_t> sidx) const {
   if (sidx.has_value() && *sidx < scopes_.size()) {
     if (const auto def_cb = scopes_[*sidx].default_clocking_idx; def_cb.has_value()) {
-      const ir::SimClockingBlock& cb = design_.clockings[*def_cb];
-      return {cb.clock_sig, cb.clock_edge};
+      return *def_cb;
     }
     ScopeId cur_parent = design_.scopes[scopes_[*sidx].scope_id.Index()].parent;
     while (cur_parent.IsValid()) {
       const size_t pidx = cur_parent.Index();
       if (pidx < scopes_.size()) {
         if (const auto pdef = scopes_[pidx].default_clocking_idx; pdef.has_value()) {
-          const ir::SimClockingBlock& cb = design_.clockings[*pdef];
-          return {cb.clock_sig, cb.clock_edge};
+          return *pdef;
         }
       }
       cur_parent = design_.scopes[cur_parent.Index()].parent;
     }
   }
-  for (const ir::SimClockingBlock& cb : design_.clockings) {
-    if (cb.is_default && cb.clock_sig.IsValid()) {
-      return {cb.clock_sig, cb.clock_edge};
+  for (uint32_t i = 0; i < design_.clockings.size(); ++i) {
+    if (design_.clockings[i].is_default && design_.clockings[i].clock_sig.IsValid()) {
+      return i;
     }
   }
   if (!design_.clockings.empty()) {
-    return {design_.clockings.back().clock_sig, design_.clockings.back().clock_edge};
+    return static_cast<uint32_t>(design_.clockings.size() - 1u);
+  }
+  return std::nullopt;
+}
+
+std::pair<SignalId, ir::IrEdge> Lowerer::ResolveCycleDelayClock(std::optional<size_t> sidx) const {
+  if (const auto cb_idx = ResolveCycleDelayClocking(sidx); cb_idx.has_value()) {
+    const ir::SimClockingBlock& cb = design_.clockings[*cb_idx];
+    return {cb.clock_sig, cb.clock_edge};
   }
   return {SignalId::Invalid(), ir::IrEdge::kPosedge};
 }

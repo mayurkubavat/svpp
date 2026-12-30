@@ -30,6 +30,7 @@ add_library(
   src/kernel_sample_clock_init.cpp
   src/kernel_state.cpp
   src/kernel_state_lval.cpp
+  src/kernel_out_lval.cpp
   src/clocking_runtime.cpp
   src/kernel_expr.cpp
   src/kernel_expr_4state.cpp

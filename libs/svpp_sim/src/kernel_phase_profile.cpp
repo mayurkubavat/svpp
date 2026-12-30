@@ -119,7 +119,8 @@ void Kernel::Impl::MaybeEmitPhaseHeartbeat(uint64_t sim_now) {
 }
 
 void Kernel::Impl::RegisterDynamicWaiter(ProcessId pid, SignalId sig, ir::IrEdge edge,
-                                         const ir::IrExpr* iff_expr) {
+                                         const ir::IrExpr* iff_expr, const ir::IrExpr* cb_iff_expr,
+                                         bool wake_in_observed) {
   if (!pid.IsValid() || pid.Index() >= procs.size() || !sig.IsValid() ||
       sig.Index() >= dynamic_waiters.size()) {
     return;
@@ -144,6 +145,8 @@ void Kernel::Impl::RegisterDynamicWaiter(ProcessId pid, SignalId sig, ir::IrEdge
       .wait_gen = pr.wait_gen,
       .edge = edge,
       .iff_expr = iff_expr,
+      .cb_iff_expr = cb_iff_expr,
+      .wake_in_observed = wake_in_observed,
   });
   SetSignalHookFlag(sig, kHookDynamicWaiterOrAssignForce);
 }
@@ -242,7 +245,10 @@ void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, S
           pbody != nullptr) {
         if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&pbody->node);
             ew != nullptr && !ew->events.empty() && ew->dynamic_events.empty() &&
-            !ew->sequence_monitor.has_value()) {
+            !ew->sequence_monitor.has_value() &&
+            std::ranges::none_of(ew->events, [](const ir::Sensitivity& ev) {
+              return ev.clocking_block_id.has_value();
+            })) {
           pr.uses_static_edge_fanout = true;
           pr.static_event_wait_stmt = pbody;
           const bool at_top_wait = pr.IsBlockedOn(ProcWaitKind::kEvent) &&
@@ -518,7 +524,10 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
     }
     const auto* ew = std::get_if<ir::EventWaitIrStmt>(&pbody->node);
     if (ew == nullptr || ew->events.empty() || !ew->dynamic_events.empty() ||
-        ew->sequence_monitor.has_value()) {
+        ew->sequence_monitor.has_value() ||
+        std::ranges::any_of(ew->events, [](const ir::Sensitivity& ev) {
+          return ev.clocking_block_id.has_value();
+        })) {
       continue;
     }
     ProcRuntime& pr = procs[i];

@@ -127,11 +127,13 @@ Status WriteHvlStmt(BinWriter& w, const ir::IrStmt& stmt) {
               SVPP_RETURN_IF_ERROR(WriteLvalue(w, *alv));
             }
           }
+          w.U64(n->default_arg_mask);
         } else if constexpr (std::is_same_v<T, ir::CycleDelayIrStmt>) {
           w.U8(35u);
           SVPP_RETURN_IF_ERROR(WriteExpr(w, n.cycles.get()));
           w.U32(n.clock_sig.raw);
           w.U8(static_cast<uint8_t>(n.clock_edge));
+          WriteOptionalU32(w, n.clocking_block_id);
           SVPP_RETURN_IF_ERROR(WriteStmt(w, n.body.get()));
         } else if constexpr (std::is_same_v<T, ir::RandomizeIrStmt>) {
           w.U8(36u);
@@ -326,6 +328,7 @@ Result<ir::IrStmtPtr> ReadHvlStmt(BinReader& r, ir::IrStmtPtr st, uint8_t tag) {
           SVPP_ASSIGN_OR_RETURN(mc.arg_lvals[i], ReadLvalue(r));
         }
       }
+      mc.default_arg_mask = r.U64();
       st->node = std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc));
       break;
     }
@@ -334,6 +337,7 @@ Result<ir::IrStmtPtr> ReadHvlStmt(BinReader& r, ir::IrStmtPtr st, uint8_t tag) {
       SVPP_ASSIGN_OR_RETURN(cd.cycles, ReadExpr(r));
       cd.clock_sig = SignalId(r.U32());
       cd.clock_edge = ReadEnum<ir::IrEdge, ir::IrEdge::kEdge>(r);
+      cd.clocking_block_id = ReadOptionalU32(r);
       SVPP_ASSIGN_OR_RETURN(cd.body, ReadStmt(r));
       st->node = std::move(cd);
       break;

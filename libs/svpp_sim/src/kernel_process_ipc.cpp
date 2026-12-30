@@ -689,22 +689,7 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalProcessMethodExpr(
   const ProcessId tpid =
       (h > 0u && (h - 1u) < procs.size()) ? ProcessId(h - 1u) : ProcessId::Invalid();
   if (mc.method == "status") {
-    int64_t st_code = 0;  // FINISHED
-    if (tpid.IsValid()) {
-      const ProcRuntime& target = procs[tpid.Index()];
-      if (target.IsKilled()) {
-        st_code = 4;  // KILLED
-      } else if (target.IsFinished()) {
-        st_code = 0;  // FINISHED
-      } else if (target.suspended) {
-        st_code = 3;  // SUSPENDED
-      } else if (target.lifecycle == ProcLifecycle::kRunning || tpid == current_proc_) {
-        st_code = 1;  // RUNNING
-      } else {
-        st_code = 2;  // WAITING
-      }
-    }
-    return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, st_code, true)};
+    return EvalVal{.is_string = false, .logic = Logic4::FromI64(32, ProcessStatusCode(tpid), true)};
   }
   if (mc.method == "get_randstate") {
     return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = ProcessGetRandstate(tpid)};
@@ -754,12 +739,25 @@ void Kernel::Impl::NotifyForkChildFinished(ProcessId child_id) {
       }
     }
   }
+  if (!parent.IsTerminal() && procs[child_id.Index()].child_procs != nullptr &&
+      !procs[child_id.Index()].child_procs->empty()) {
+    std::vector<ProcessId> grand = std::move(*procs[child_id.Index()].child_procs);
+    procs[child_id.Index()].child_procs->clear();
+    for (ProcessId gc : grand) {
+      if (gc.IsValid() && gc.Index() < procs.size() && !procs[gc.Index()].IsTerminal()) {
+        procs[gc.Index()].parent_proc = parent_id;
+        procs[gc.Index()].fork_group_id = 0u;
+        parent.AddChildProc(gc);
+      }
+    }
+  }
   if (!parent.IsBlockedOn(ProcWaitKind::kFork)) {
     return;
   }
   const uint32_t group = parent.waiting_fork_group;
+  const uint32_t child_fg = procs[child_id.Index()].fork_group_id;
   if (parent.wait_any_mode) {
-    if (group == 0u || procs[child_id.Index()].fork_group_id == group) {
+    if (child_fg != 0u && (group == 0u || child_fg == group)) {
       (void)WakeBlockedProcess(parent_id, ProcWaitKind::kFork);
     }
     return;
@@ -767,10 +765,12 @@ void Kernel::Impl::NotifyForkChildFinished(ProcessId child_id) {
   bool any_running = false;
   if (parent.child_procs != nullptr) {
     for (ProcessId cid : *parent.child_procs) {
-      if (cid.IsValid() && cid.Index() < procs.size() && !procs[cid.Index()].IsTerminal() &&
-          (group == 0u || procs[cid.Index()].fork_group_id == group)) {
-        any_running = true;
-        break;
+      if (cid.IsValid() && cid.Index() < procs.size() && !procs[cid.Index()].IsTerminal()) {
+        const uint32_t cfg = procs[cid.Index()].fork_group_id;
+        if ((group == 0u && cfg != 0u) || (group != 0u && cfg == group)) {
+          any_running = true;
+          break;
+        }
       }
     }
   }

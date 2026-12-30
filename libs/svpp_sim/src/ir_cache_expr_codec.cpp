@@ -98,6 +98,8 @@ Status WriteLvalue(BinWriter& w, const ir::IrLvalue& lv) {
           if (t.clocking != nullptr) {
             w.U64(t.clocking->skew);
             WriteOptU32(w, t.clocking->block_id);
+            w.U32(t.clocking->net_id.raw);
+            w.U32(t.clocking->net_driver.raw);
           }
           return OkStatus();
         } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ArrayLval>>) {
@@ -164,6 +166,8 @@ Result<ir::IrLvalue> ReadLvalue(BinReader& r) {
         auto cm = std::make_unique<ir::ClockingDriveMeta>();
         cm->skew = r.U64();
         cm->block_id = ReadOptU32(r);
+        cm->net_id = NetId(r.U32());
+        cm->net_driver = DriverId(r.U32());
         sl.clocking = std::move(cm);
       }
       if (!r.ok) {

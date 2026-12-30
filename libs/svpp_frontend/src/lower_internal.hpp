@@ -527,6 +527,9 @@ class Lowerer {
                                            const LocalFrameBuilder* fb, SourceLoc loc) const;
   const ir::SimClassDef* ResolveExprClassDef(const lang::Expr& e, std::optional<size_t> sidx,
                                              const LocalFrameBuilder* fb) const;
+  const ir::SimClassDef* ResolveExprClassDefComplex(const lang::Expr& e, std::optional<size_t> sidx,
+                                                    const LocalFrameBuilder* fb) const;
+  const ir::SimClassDef* ResolveSubprogramReturnClassDef(uint32_t sub_id) const;
   [[nodiscard]] bool IsSubclassOrSame(ClassId derived, ClassId base) const noexcept;
   Status CheckMemberVisibility(std::string_view member_name, const ir::ClassMemberAccess& access,
                                SourceLoc loc) const;
@@ -768,6 +771,7 @@ class Lowerer {
   [[nodiscard]] std::optional<ResolvedVifClocking> LookupVifClocking(
       const lang::Expr& vif_base, std::string_view cb_name, std::string_view sig_name,
       ClockingLookupDir dir, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<uint32_t> ResolveCycleDelayClocking(std::optional<size_t> sidx) const;
   [[nodiscard]] std::pair<SignalId, ir::IrEdge> ResolveCycleDelayClock(
       std::optional<size_t> sidx) const;
   [[nodiscard]] std::optional<std::pair<SignalId, ir::IrEdge>> ResolveClockingDriveClock(
@@ -1019,7 +1023,8 @@ class Lowerer {
                               const std::vector<std::string>& arg_names, std::optional<size_t> sidx,
                               LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc,
                               std::vector<ir::IrExprPtr>& out_args,
-                              std::vector<std::optional<ir::IrLvalue>>& out_lvals);
+                              std::vector<std::optional<ir::IrLvalue>>& out_lvals,
+                              uint64_t* out_default_mask = nullptr);
   std::optional<Result<ir::IrExprPtr>> TryLowerArrayMethodExpr(const lang::CallExpr& call,
                                                                std::optional<size_t> sidx,
                                                                LocalFrameBuilder* fb,

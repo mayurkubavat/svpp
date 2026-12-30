@@ -73,6 +73,14 @@ struct TemplateSlotValidator {
                    [&](const ir::SignalLval& t) {
                      CheckSig(t.signal);
                      WalkSlice(t.slice.get(), depth);
+                     if (t.clocking != nullptr && t.clocking->net_id.IsValid()) {
+                       if (t.clocking->net_id.Index() >= d.nets.size() ||
+                           !t.clocking->net_driver.IsValid() ||
+                           t.clocking->net_driver.Index() >=
+                               d.nets[t.clocking->net_id.Index()].drivers.size()) {
+                         ok = false;
+                       }
+                     }
                    },
                    [&](const std::unique_ptr<ir::ArrayLval>& t) {
                      if (!t) {
@@ -598,6 +606,13 @@ Status ValidateDeserializedTemplateSlots(const ir::SimDesign& d) {
     for (const auto& [k, sid] : cb.signals) {
       (void)k;
       plain_v.CheckSig(sid);
+    }
+    for (const auto& [k, nd] : cb.output_net_drivers) {
+      (void)k;
+      if (!nd.first.IsValid() || nd.first.Index() >= d.nets.size() || !nd.second.IsValid() ||
+          nd.second.Index() >= d.nets[nd.first.Index()].drivers.size()) {
+        plain_v.ok = false;
+      }
     }
     if (!plain_v.ok) {
       return std::unexpected(

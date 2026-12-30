@@ -138,6 +138,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
   auto has_pending_work_at_now = [&]() noexcept {
     return HasActiveWork() || !inactive_queue.empty() || !nba_synch_callbacks.empty() ||
            !nba_signal_queue.empty() || !nba_array_queue.empty() || !nba_event_triggers.empty() ||
+           !pending_clocking_zero_samples.empty() || !pending_clocking_event_waiters.empty() ||
            !pending_sva_ticks.empty() || !observed_deferred_asserts.empty() ||
            !reactive_queue.empty() || !re_inactive_queue.empty() || !re_nba_signal_queue.empty() ||
            !re_nba_array_queue.empty() || !re_nba_event_triggers.empty() ||
@@ -285,15 +286,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         nba_event_triggers.clear();
 
         for (const auto& w : sig_writes) {
-          if (!w.slice_lsb.has_value()) {
-            CommitSignalWrite(design, state, w.sig, w.value, w.driver);
-          } else {
-            const auto cur = state.ReadDriven(w.sig);
-            if (cur.has_value()) {
-              const Logic4 updated = ApplySliceWrite(*cur, w.value, *w.slice_lsb, w.slice_width);
-              CommitSignalWrite(design, state, w.sig, updated, w.driver);
-            }
-          }
+          CommitNbaSignalWrite(design, state, w);
         }
         for (const auto& w : arr_writes) {
           CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);
@@ -354,9 +347,11 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
           ++phase_stats_.event_cov_calls;
         }
       }
+      FlushObservedClockingSamples(design, state);
+      FlushObservedClockingWaiters();
       if (HasActiveWork() || !inactive_queue.empty() || !nba_signal_queue.empty() ||
           !nba_array_queue.empty() || !nba_event_triggers.empty() || !pending_sva_ticks.empty() ||
-          !observed_deferred_asserts.empty()) {
+          !observed_deferred_asserts.empty() || !pending_clocking_zero_samples.empty()) {
         continue;
       }
 

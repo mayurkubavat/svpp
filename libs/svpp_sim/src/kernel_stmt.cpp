@@ -306,8 +306,17 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
         }
         --top.remaining;
         if (top.cycle_clk.IsValid() && top.cycle_clk.Index() < dynamic_waiters.size()) {
+          const ir::IrExpr* cb_iff = nullptr;
+          if (top.stmt != nullptr) {
+            if (const auto* cd = std::get_if<ir::CycleDelayIrStmt>(&top.stmt->node);
+                cd != nullptr && cd->clocking_block_id.has_value() &&
+                *cd->clocking_block_id < design.clockings.size()) {
+              cb_iff = design.clockings[*cd->clocking_block_id].iff_expr.get();
+            }
+          }
           BlockProcess(pid, ProcWaitKind::kCycleDelay);
-          RegisterDynamicWaiter(pid, top.cycle_clk, top.cycle_edge);
+          RegisterDynamicWaiter(pid, top.cycle_clk, top.cycle_edge, nullptr, cb_iff,
+                                /*wake_in_observed=*/true);
           break;
         }
         pr.frames.pop_back();
@@ -379,19 +388,25 @@ void Kernel::Impl::FinishTaskCallFrame(const ir::SimDesign& design, StateBuffer&
   current_shared_cells_ = &pr.shared_local_cells;
   current_local_metas_ = ActiveLocalMetasForProc(design, pid);
   active_ref_bindings_ = ActiveRefBindingsForProc(pid);
-  if (out_lvals != nullptr) {
+  if (tf.payload != nullptr && !tf.payload->captured_out_targets.empty()) {
+    CommitCapturedOutArgs(design, &state, state, sub, tf.payload->captured_out_targets,
+                          callee_locals, pr.locals, now, pid);
+  } else if (out_lvals != nullptr) {
     for (size_t i = 0; i < sub.args.size() && i < out_lvals->size(); ++i) {
       const std::optional<ir::IrLvalue>& lv = (*out_lvals)[i];
       if ((sub.args[i].dir == ir::ArgDir::kOutput || sub.args[i].dir == ir::ArgDir::kInout) &&
           lv.has_value()) {
         const uint32_t slot = sub.args[i].local_slot;
+        const ir::HvlKind slot_hk =
+            (slot < sub.locals.size()) ? sub.locals[slot].hvl_kind : ir::HvlKind::kNone;
         std::optional<std::string> str_opt;
-        if (slot < sub.locals.size() && sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
+        if (slot_hk == ir::HvlKind::kString) {
           str_opt = LookupLocalString(callee_locals[slot].ToU64().value_or(0));
         }
         CommitBlockingLvalue(
             design, state, *lv, callee_locals[slot], pr.locals, now, pid,
-            str_opt.has_value() ? std::optional<std::string_view>(*str_opt) : std::nullopt);
+            str_opt.has_value() ? std::optional<std::string_view>(*str_opt) : std::nullopt,
+            slot_hk);
       }
     }
   }
@@ -456,6 +471,100 @@ const std::vector<ir::LocalSlotMeta>* Kernel::Impl::ActiveLocalMetasForProc(
     cur = procs[cur.Index()].parent_proc;
   }
   return nullptr;
+}
+
+int64_t Kernel::Impl::ProcessStatusCode(ProcessId tpid) const noexcept {
+  if (!tpid.IsValid() || tpid.Index() >= procs.size()) {
+    return 0;  // FINISHED
+  }
+  const ProcRuntime& target = procs[tpid.Index()];
+  if (target.IsKilled()) {
+    return 4;  // KILLED
+  }
+  if (target.IsFinished()) {
+    return 0;  // FINISHED
+  }
+  if (target.suspended) {
+    return 3;  // SUSPENDED
+  }
+  if (target.lifecycle == ProcLifecycle::kBlocked) {
+    return 2;  // WAITING
+  }
+  return 1;  // RUNNING (kRunning or kReady)
+}
+
+void Kernel::Impl::FlushObservedClockingWaiters() {
+  if (pending_clocking_event_waiters.empty()) {
+    return;
+  }
+  std::vector<PendingClockingWake> ready = std::move(pending_clocking_event_waiters);
+  pending_clocking_event_waiters.clear();
+  for (const PendingClockingWake& pw : ready) {
+    if (!pw.proc.IsValid() || pw.proc.Index() >= procs.size()) {
+      continue;
+    }
+    ProcRuntime& pr = procs[pw.proc.Index()];
+    if (pr.wait_gen == pw.wait_gen &&
+        (pr.IsBlockedOn(ProcWaitKind::kEvent) || pr.IsBlockedOn(ProcWaitKind::kCycleDelay))) {
+      pr.pending_definite_edge = true;
+      (void)WakeBlockedProcess(pw.proc);
+    }
+  }
+}
+
+void Kernel::Impl::CommitNbaSignalWrite(const ir::SimDesign& design, StateBuffer& state,
+                                        const NbaSignalWrite& w) {
+  if (w.net_id.IsValid() && w.net_id.Index() < net_drivers.size() && w.net_driver.IsValid() &&
+      w.net_driver.Index() < net_drivers[w.net_id.Index()].size()) {
+    if (!w.slice_lsb.has_value()) {
+      CommitNetDriverWrite(design, state, w.net_id, w.net_driver, w.value, w.driver);
+    } else {
+      const Logic4& cur = net_drivers[w.net_id.Index()][w.net_driver.Index()];
+      const Logic4 updated = ApplySliceWrite(cur, w.value, *w.slice_lsb, w.slice_width);
+      CommitNetDriverWrite(design, state, w.net_id, w.net_driver, updated, w.driver);
+    }
+    return;
+  }
+  if (!w.slice_lsb.has_value()) {
+    CommitSignalWrite(design, state, w.sig, w.value, w.driver);
+  } else if (const auto cur = state.ReadDriven(w.sig); cur.has_value()) {
+    CommitSignalWrite(design, state, w.sig,
+                      ApplySliceWrite(*cur, w.value, *w.slice_lsb, w.slice_width), w.driver);
+  }
+}
+
+void Kernel::Impl::EnqueueClockingSignalWrite(const ir::SimDesign& design, StateBuffer* state,
+                                              SignalId sig, const ir::ClockingDriveMeta& meta,
+                                              Logic4 val, std::optional<int64_t> slice_lsb,
+                                              uint32_t slice_w, uint64_t now, ProcessId driver,
+                                              uint64_t delay_ticks, bool is_nba) {
+  if (meta.skew > 0u && state != nullptr) {
+    const auto cslice = slice_lsb.has_value()
+                            ? std::optional<ClockingSlice>(ClockingSlice{*slice_lsb, slice_w})
+                            : std::nullopt;
+    ScheduleClockingSkewWrite(design, *state, sig, std::move(val), meta.skew, now, driver, cslice,
+                              meta.net_id, meta.net_driver);
+    return;
+  }
+  NbaSignalWrite nw{.sig = sig,
+                    .slice_lsb = slice_lsb,
+                    .slice_width = slice_w,
+                    .value = std::move(val),
+                    .driver = driver,
+                    .net_id = meta.net_id,
+                    .net_driver = meta.net_driver};
+  if (!is_nba && state != nullptr) {
+    CommitNbaSignalWrite(design, *state, nw);
+    return;
+  }
+  if (delay_ticks > 0u) {
+    const uint64_t target_time = (delay_ticks > std::numeric_limits<uint64_t>::max() - now)
+                                     ? std::numeric_limits<uint64_t>::max()
+                                     : (now + delay_ticks);
+    time_wheel[target_time].EnsureExtras().delayed_re_nba_signals.push_back(std::move(nw));
+  } else {
+    re_nba_signal_queue.push_back(std::move(nw));
+  }
 }
 
 }  // namespace svpp::sim

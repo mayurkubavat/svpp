@@ -339,6 +339,7 @@ struct HvlNewIrExpr {
   bool elem_is_handle = false;            ///< True when dynamic array elements are HVL handles.
   uint32_t elem_max_bound = 0;            ///< Inner queue bound + 1 for nested containers.
   bool is_shallow_copy = false;           ///< True for IEEE 1800-2023 §8.12 `new src_obj`.
+  uint64_t default_arg_mask = 0;          ///< Bit i set iff `args[i]` came from callee default.
 };
 
 /// @brief Method invocation expression on an HVL handle (class, string, queue, assoc array, etc.).
@@ -347,6 +348,7 @@ struct HvlMethodCallIrExpr {
   std::string method;                              ///< Method name to dispatch.
   std::vector<IrExprPtr> args;                     ///< Positional arguments.
   std::vector<std::optional<IrLvalue>> arg_lvals;  ///< Optional out/inout/ref lvalues.
+  uint64_t default_arg_mask = 0;  ///< Bit i set iff `args[i]` came from callee default.
 };
 
 /// @brief Indexed element read from a dynamic HVL container (queue, dyn array, assoc array,

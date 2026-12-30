@@ -559,15 +559,7 @@ Result<bool> Kernel::Impl::StepReactiveRegionSet(const ir::SimDesign& design, St
     re_nba_event_triggers.clear();
 
     for (const auto& w : sig_writes) {
-      if (!w.slice_lsb.has_value()) {
-        CommitSignalWrite(design, state, w.sig, w.value, w.driver);
-      } else {
-        const auto cur = state.ReadDriven(w.sig);
-        if (cur.has_value()) {
-          const Logic4 updated = ApplySliceWrite(*cur, w.value, *w.slice_lsb, w.slice_width);
-          CommitSignalWrite(design, state, w.sig, updated, w.driver);
-        }
-      }
+      CommitNbaSignalWrite(design, state, w);
     }
     for (const auto& w : arr_writes) {
       CommitArrayWrite(state, w.arr, w.linear_idx, w.value, w.slice_lsb, w.slice_width);

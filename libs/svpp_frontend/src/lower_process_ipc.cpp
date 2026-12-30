@@ -116,7 +116,7 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
         }
         return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
       }
-      if (cdef.vtable.contains(id->name)) {
+      if (const auto vit = cdef.vtable.find(id->name); vit != cdef.vtable.end()) {
         if (auto acc = CheckMethodAccess(cdef, id->name, expr.loc); !acc.has_value()) {
           return std::unexpected(std::move(acc).error());
         }
@@ -124,6 +124,13 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
         mc.receiver =
             std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = expr.loc});
         mc.method = id->name;
+        const std::vector<lang::ExprPtr> empty_args;
+        const std::vector<std::string> empty_names;
+        if (auto ar = LowerOrderedCallArgs(vit->second, empty_args, empty_names, sidx, fb, pkg_ctx,
+                                           expr.loc, mc.args, mc.arg_lvals, &mc.default_arg_mask);
+            !ar.has_value()) {
+          return std::unexpected(std::move(ar).error());
+        }
         return std::make_unique<ir::IrStmt>(ir::IrStmt{
             .node = std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), .loc = expr.loc});
       }
@@ -190,6 +197,13 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
       ir::TaskCallIrStmt tc;
       tc.subprogram_id = *target_sub;
       tc.preserve_this = true;
+      const std::vector<lang::ExprPtr> empty_args;
+      const std::vector<std::string> empty_names;
+      if (auto ar = LowerOrderedCallArgs(*target_sub, empty_args, empty_names, sidx, fb, pkg_ctx,
+                                         expr.loc, tc.args, tc.arg_lvals);
+          !ar.has_value()) {
+        return std::unexpected(std::move(ar).error());
+      }
       return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
     }
 
@@ -212,9 +226,22 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
       return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
     }
 
+    std::optional<uint32_t> method_sub_id;
     if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
       if (auto acc = CheckMethodAccess(*cdef, mem->member, expr.loc); !acc.has_value()) {
         return std::unexpected(std::move(acc).error());
+      }
+      if (const auto mit = cdef->vtable.find(mem->member); mit != cdef->vtable.end()) {
+        method_sub_id = mit->second;
+      }
+    } else if (const auto if_sidx = FindInterfaceScopeForExpr(*mem->base, sidx, fb);
+               if_sidx.has_value() && *if_sidx < scopes_.size()) {
+      const ScopeId sc_id = scopes_[*if_sidx].scope_id;
+      if (sc_id.IsValid() && sc_id.Index() < design_.scopes.size()) {
+        const auto& subs = design_.scopes[sc_id.Index()].subprograms;
+        if (const auto mit = subs.find(mem->member); mit != subs.end()) {
+          method_sub_id = mit->second;
+        }
       }
     }
     auto recv_res = LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx);
@@ -227,6 +254,15 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
       mc.receiver_lval = std::move(*rlv);
     }
     mc.method = mem->member;
+    if (method_sub_id.has_value()) {
+      const std::vector<lang::ExprPtr> empty_args;
+      const std::vector<std::string> empty_names;
+      if (auto ar = LowerOrderedCallArgs(*method_sub_id, empty_args, empty_names, sidx, fb, pkg_ctx,
+                                         expr.loc, mc.args, mc.arg_lvals, &mc.default_arg_mask);
+          !ar.has_value()) {
+        return std::unexpected(std::move(ar).error());
+      }
+    }
     return std::make_unique<ir::IrStmt>(ir::IrStmt{
         .node = std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), .loc = expr.loc});
   }

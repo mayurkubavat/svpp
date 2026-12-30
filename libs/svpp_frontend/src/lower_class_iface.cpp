@@ -468,4 +468,242 @@ Status Lowerer::ValidateClassHierarchy() {
   return OkStatus();
 }
 
+const ir::SimClassDef* Lowerer::ResolveSubprogramReturnClassDef(uint32_t sub_id) const {
+  if (sub_id >= design_.subprograms.size()) {
+    return nullptr;
+  }
+  const ir::SimSubprogram& sub = design_.subprograms[sub_id];
+  if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
+    const ir::LocalSlotMeta& rm = sub.locals[sub.return_slot];
+    if (rm.hvl_kind == ir::HvlKind::kClassObject && rm.class_id.IsValid() &&
+        rm.class_id.Index() < design_.classes.size()) {
+      return &design_.classes[rm.class_id.Index()];
+    }
+  }
+  for (const PendingSubprogram& ps : pending_subprograms_) {
+    if (ps.id != sub_id || ps.decl == nullptr || ps.decl->is_task ||
+        ps.decl->return_type.kind != lang::BaseTypeKind::kNamed) {
+      continue;
+    }
+    const lang::DataType& rt = ps.decl->return_type;
+    std::string tname = rt.type_name;
+    std::string tpkg = rt.package_name;
+    if (ps.owner_class.IsValid() && ps.owner_class.Index() < class_param_envs_.size() &&
+        tpkg.empty()) {
+      const auto& tps = class_param_envs_[ps.owner_class.Index()].type_params;
+      if (const auto tit = tps.find(tname);
+          tit != tps.end() && tit->second.kind == lang::BaseTypeKind::kNamed) {
+        tname = tit->second.type_name;
+      }
+    }
+    if (const auto cid = LookupClassByName(tname, ps.scope_idx, tpkg);
+        cid.has_value() && cid->Index() < design_.classes.size()) {
+      return &design_.classes[cid->Index()];
+    }
+    if (tpkg.empty() && !ps.pkg_name.empty()) {
+      if (const auto cid = LookupClassByName(tname, ps.scope_idx, ps.pkg_name);
+          cid.has_value() && cid->Index() < design_.classes.size()) {
+        return &design_.classes[cid->Index()];
+      }
+    }
+    break;
+  }
+  return nullptr;
+}
+
+const ir::SimClassDef* Lowerer::ResolveExprClassDefComplex(const lang::Expr& e,
+                                                           std::optional<size_t> sidx,
+                                                           const LocalFrameBuilder* fb) const {
+  auto class_by_id = [&](ClassId cid) -> const ir::SimClassDef* {
+    return (cid.IsValid() && cid.Index() < design_.classes.size()) ? &design_.classes[cid.Index()]
+                                                                   : nullptr;
+  };
+  if (const auto* tern = std::get_if<lang::TernaryExpr>(&e.node); tern != nullptr) {
+    const ir::SimClassDef* tc =
+        tern->then_expr ? ResolveExprClassDef(*tern->then_expr, sidx, fb) : nullptr;
+    const ir::SimClassDef* ec =
+        tern->else_expr ? ResolveExprClassDef(*tern->else_expr, sidx, fb) : nullptr;
+    if (tc == nullptr) {
+      return ec;
+    }
+    if (ec == nullptr || tc == ec || IsSubclassOrSame(ec->id, tc->id)) {
+      return tc;
+    }
+    if (IsSubclassOrSame(tc->id, ec->id)) {
+      return ec;
+    }
+    ClassId cur = tc->base_class;
+    for (uint32_t g = 0; g < 32u && cur.IsValid() && cur.Index() < design_.classes.size(); ++g) {
+      if (IsSubclassOrSame(ec->id, cur)) {
+        return &design_.classes[cur.Index()];
+      }
+      cur = design_.classes[cur.Index()].base_class;
+    }
+    return tc;
+  }
+  if (const auto* cast = std::get_if<lang::CastExpr>(&e.node); cast != nullptr) {
+    if (!cast->target_type.empty()) {
+      if (const auto cid = LookupClassByName(cast->target_type, sidx, cast->package_scope);
+          cid.has_value()) {
+        return class_by_id(*cid);
+      }
+      if (cast->package_scope.empty()) {
+        if (const auto tit = block_typedefs_.find(cast->target_type);
+            tit != block_typedefs_.end() && tit->second.kind == lang::BaseTypeKind::kNamed) {
+          if (const auto cid = LookupClassByName(tit->second.type_name, sidx); cid.has_value()) {
+            return class_by_id(*cid);
+          }
+        }
+      }
+    }
+    return nullptr;
+  }
+  if (const auto* call = std::get_if<lang::CallExpr>(&e.node);
+      call != nullptr && call->callee != nullptr) {
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&call->callee->node);
+        mem != nullptr && mem->base != nullptr) {
+      if (std::holds_alternative<lang::SuperExpr>(mem->base->node)) {
+        if (current_class_.IsValid()) {
+          const ClassId base = design_.classes[current_class_.Index()].base_class;
+          if (base.IsValid() && base.Index() < design_.classes.size()) {
+            const auto& vtbl = design_.classes[base.Index()].vtable;
+            if (const auto mit = vtbl.find(mem->member); mit != vtbl.end()) {
+              return ResolveSubprogramReturnClassDef(mit->second);
+            }
+          }
+        }
+        return nullptr;
+      }
+      if (const ir::SimClassDef* bc = ResolveExprClassDef(*mem->base, sidx, fb); bc != nullptr) {
+        if (const auto mit = bc->vtable.find(mem->member); mit != bc->vtable.end()) {
+          return ResolveSubprogramReturnClassDef(mit->second);
+        }
+        if (const auto smit = bc->static_methods.find(mem->member);
+            smit != bc->static_methods.end()) {
+          return ResolveSubprogramReturnClassDef(smit->second);
+        }
+      }
+      if (const auto hs = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
+          hs.has_value() && *hs < scopes_.size()) {
+        const ScopeId sc_id = scopes_[*hs].scope_id;
+        if (sc_id.IsValid() && sc_id.Index() < design_.scopes.size()) {
+          const auto& subs = design_.scopes[sc_id.Index()].subprograms;
+          if (const auto mit = subs.find(mem->member); mit != subs.end()) {
+            return ResolveSubprogramReturnClassDef(mit->second);
+          }
+        }
+      } else if (const auto if_sidx = FindInterfaceScopeForExpr(*mem->base, sidx, fb);
+                 if_sidx.has_value() && *if_sidx < scopes_.size()) {
+        const ScopeId sc_id = scopes_[*if_sidx].scope_id;
+        if (sc_id.IsValid() && sc_id.Index() < design_.scopes.size()) {
+          const auto& subs = design_.scopes[sc_id.Index()].subprograms;
+          if (const auto mit = subs.find(mem->member); mit != subs.end()) {
+            return ResolveSubprogramReturnClassDef(mit->second);
+          }
+        }
+      }
+      return nullptr;
+    }
+    if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node); cid != nullptr) {
+      const bool unqualified = cid->package_scope.empty() && cid->scope_chain.empty();
+      if (unqualified) {
+        if (const auto lsub = TryResolveLocalImportSubprogram(cid->name, fb); lsub.has_value()) {
+          return ResolveSubprogramReturnClassDef(*lsub);
+        }
+        if (current_class_.IsValid()) {
+          const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+          if (const auto smit = cdef.static_methods.find(cid->name);
+              smit != cdef.static_methods.end()) {
+            return ResolveSubprogramReturnClassDef(smit->second);
+          }
+          if (const auto vit = cdef.vtable.find(cid->name); vit != cdef.vtable.end()) {
+            return ResolveSubprogramReturnClassDef(vit->second);
+          }
+          if (const auto enc = LookupEnclosingStaticMethod(current_class_, cid->name);
+              enc.has_value()) {
+            return ResolveSubprogramReturnClassDef(enc->second);
+          }
+        }
+      } else if (const auto sc_cls = ResolveScopedClassTarget(*cid, sidx); sc_cls.has_value()) {
+        ClassId walk = *sc_cls;
+        for (uint32_t g = 0; g < 32u && walk.IsValid() && walk.Index() < design_.classes.size();
+             ++g) {
+          const ir::SimClassDef& wc = design_.classes[walk.Index()];
+          if (const auto smit = wc.static_methods.find(cid->name);
+              smit != wc.static_methods.end()) {
+            return ResolveSubprogramReturnClassDef(smit->second);
+          }
+          walk = wc.base_class;
+        }
+      }
+      if (const auto sub_id =
+              ResolveSubprogram(cid->package_scope, cid->name, sidx, current_pkg_ctx_);
+          sub_id.has_value()) {
+        return ResolveSubprogramReturnClassDef(*sub_id);
+      }
+    }
+    return nullptr;
+  }
+  if (const auto* idx = std::get_if<lang::IndexExpr>(&e.node);
+      idx != nullptr && idx->base != nullptr) {
+    const lang::Expr* root = idx->base.get();
+    while (const auto* sub = std::get_if<lang::IndexExpr>(&root->node)) {
+      if (sub->base == nullptr) {
+        break;
+      }
+      root = sub->base.get();
+    }
+    auto resolve_type_cls = [&](const lang::ResolvedType* rt,
+                                std::optional<size_t> sc) -> const ir::SimClassDef* {
+      if (rt == nullptr || rt->kind != lang::BaseTypeKind::kNamed) {
+        return nullptr;
+      }
+      if (const auto cid = LookupClassByName(rt->type_name, sc); cid.has_value()) {
+        return class_by_id(*cid);
+      }
+      return nullptr;
+    };
+    if (const auto* id = std::get_if<lang::IdentExpr>(&root->node);
+        id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
+      if (fb != nullptr) {
+        if (const auto it = fb->slot_by_name.find(id->name); it != fb->slot_by_name.end()) {
+          if (const auto* c = class_by_id((*fb->slots)[it->second].class_id); c != nullptr) {
+            return c;
+          }
+        }
+        if (fb->static_arrays.contains(id->name)) {
+          if (const auto tit = fb->static_types.find(id->name); tit != fb->static_types.end()) {
+            if (const auto* c = resolve_type_cls(&tit->second, sidx); c != nullptr) {
+              return c;
+            }
+          }
+        }
+      }
+      if (sidx.has_value()) {
+        const ScopeBinding b = LookupScopeBinding(*sidx, id->name);
+        if (b.array.has_value()) {
+          return resolve_type_cls(b.type, sidx);
+        }
+        if (b.signal.has_value() && b.signal->Index() < design_.signals.size()) {
+          return class_by_id(design_.signals[b.signal->Index()].class_id);
+        }
+      }
+    } else if (const auto* mem = std::get_if<lang::MemberExpr>(&root->node);
+               mem != nullptr && mem->base != nullptr) {
+      if (const ir::SimClassDef* bc = ResolveExprClassDef(*mem->base, sidx, fb); bc != nullptr) {
+        if (const auto fit = bc->field_index.find(mem->member); fit != bc->field_index.end()) {
+          return class_by_id(bc->fields[fit->second].class_id);
+        }
+      } else if (const auto hs = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
+                 hs.has_value()) {
+        const ScopeBinding b = LookupScopeBinding(*hs, mem->member);
+        if (b.array.has_value()) {
+          return resolve_type_cls(b.type, hs);
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
 }  // namespace svpp::frontend::detail

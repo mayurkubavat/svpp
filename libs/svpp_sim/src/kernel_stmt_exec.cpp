@@ -334,7 +334,11 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               procs[pid.Index()].last_clock_sig = ev_sig;
               procs[pid.Index()].last_clock_edge = ev.edge;
             }
-            RegisterDynamicWaiter(pid, ev_sig, ev.edge, ev.iff_expr.get());
+            const bool is_cb = ev.clocking_block_id.has_value();
+            const ir::IrExpr* cb_iff = (is_cb && *ev.clocking_block_id < design.clockings.size())
+                                           ? design.clockings[*ev.clocking_block_id].iff_expr.get()
+                                           : nullptr;
+            RegisterDynamicWaiter(pid, ev_sig, ev.edge, ev.iff_expr.get(), cb_iff, is_cb);
           }
           for (const ir::DynamicSensitivity& dev : node.dynamic_events) {
             if (dev.target_expr == nullptr) {
@@ -441,6 +445,8 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               tf.index = 0;
               TaskCallPayload& tp = tf.EnsurePayload();
               tp.out_lvals = &node.arg_lvals;
+              tp.captured_out_targets = CaptureOutTargets(sub, node.arg_lvals, design, state,
+                                                          procs[pid.Index()].locals, now, 0);
               tp.ref_bindings =
                   BuildRefBindings(sub, node.arg_lvals, nullptr, procs[pid.Index()].frames.size(),
                                    design, state, now);
@@ -545,7 +551,8 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
           bool any_running = false;
           if (const auto& cp = procs[pid.Index()].child_procs; cp != nullptr) {
             for (ProcessId cid : *cp) {
-              if (cid.IsValid() && cid.Index() < procs.size() && !procs[cid.Index()].IsTerminal()) {
+              if (cid.IsValid() && cid.Index() < procs.size() && !procs[cid.Index()].IsTerminal() &&
+                  procs[cid.Index()].fork_group_id != 0u) {
                 any_running = true;
                 break;
               }
@@ -661,6 +668,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
           if (n > 0 && clk_sig.IsValid()) {
             procs[pid.Index()].frames.push_back(ExecFrame{
                 .kind = ExecFrame::Kind::kCycleDelay,
+                .stmt = cur_stmt,
                 .remaining = n,
                 .cycle_clk = clk_sig,
                 .cycle_edge = clk_edge,

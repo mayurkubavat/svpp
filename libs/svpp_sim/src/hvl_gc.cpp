@@ -418,21 +418,18 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
   size_t live_write = 0u;
   for (size_t idx = 0u; idx < gc_hvl_procs_.size(); ++idx) {
     const uint32_t pi = gc_hvl_procs_[idx];
-    if (pi >= procs.size()) {
+    if (pi >= procs.size())
       continue;
-    }
     ProcRuntime& pr = procs[pi];
     if (pr.IsTerminal()) {
       pr.gc_registered = false;
       continue;
     }
     gc_hvl_procs_[live_write++] = pi;
-    if (pr.current_this.IsValid()) {
+    if (pr.current_this.IsValid())
       mark_object(pr.current_this.raw);
-    }
     const ProcessId pid(pi);
-    const auto* active_metas = ActiveLocalMetasForProc(design, pid);
-    trace_locals_with_metas(pr.locals, pr.shared_local_cells, active_metas);
+    trace_locals_with_metas(pr.locals, pr.shared_local_cells, ActiveLocalMetasForProc(design, pid));
 
     const std::vector<ir::LocalSlotMeta>* prev_frame_metas = nullptr;
     if (pi < design.processes.size()) {
@@ -442,8 +439,8 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       prev_frame_metas = &design.subprograms[*pr.origin_subprogram_id].locals;
     } else {
       ProcessId anc = pr.parent_proc;
-      size_t hops = 0u;
-      while (anc.IsValid() && anc.Index() < procs.size() && hops++ < procs.size()) {
+      for (size_t hops = 0u; anc.IsValid() && anc.Index() < procs.size() && hops < procs.size();
+           ++hops, anc = procs[anc.Index()].parent_proc) {
         if (anc.Index() < design.processes.size()) {
           prev_frame_metas = &design.ProcessLocals(design.processes[anc.Index()]);
           break;
@@ -453,27 +450,54 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
           prev_frame_metas = &design.subprograms[*procs[anc.Index()].origin_subprogram_id].locals;
           break;
         }
-        anc = procs[anc.Index()].parent_proc;
       }
     }
     for (const ExecFrame& fr : pr.frames) {
       if (fr.payload != nullptr) {
         const TaskCallPayload& tp = *fr.payload;
-        if (tp.saved_this.IsValid()) {
+        if (tp.saved_this.IsValid())
           mark_object(tp.saved_this.raw);
-        }
-        if (!tp.saved_locals.empty()) {
+        if (!tp.saved_locals.empty())
           trace_locals_with_metas(tp.saved_locals, tp.saved_shared_local_cells, prev_frame_metas);
-        }
-        for (const auto& rb_opt : tp.ref_bindings) {
-          if (rb_opt.has_value() && rb_opt->queue_handle > 0u) {
+        for (const auto& rb_opt : tp.ref_bindings)
+          if (rb_opt.has_value() && rb_opt->queue_handle > 0u)
             mark_queue(rb_opt->queue_handle, true);
+        auto trace_cap = [&](auto&& self, const CapturedOutTarget& cap) -> void {
+          if (cap.kind == CapturedOutTarget::Kind::kConcat) {
+            for (const CapturedOutTarget& p : cap.parts)
+              self(self, p);
+          } else if (cap.kind == CapturedOutTarget::Kind::kObjField) {
+            const auto* ofl =
+                cap.orig ? ir::GetBoxedIf<ir::ObjFieldLval>(cap.orig->target) : nullptr;
+            const bool is_scope =
+                (ofl && ofl->obj_expr &&
+                 std::holds_alternative<ir::ScopeHandleIrExpr>(ofl->obj_expr->node)) ||
+                cap.hvl_kind == ir::HvlKind::kVirtualInterface;
+            if (cap.handle > 0u && !is_scope)
+              mark_object(cap.handle);
+          } else if (cap.kind == CapturedOutTarget::Kind::kStringChar) {
+            if (cap.handle > 0u)
+              mark_object(cap.handle);
+          } else if (cap.kind == CapturedOutTarget::Kind::kHvlContainerElem && cap.handle > 0u) {
+            if (cap.hvl_kind == ir::HvlKind::kQueue) {
+              mark_queue(cap.handle, true);
+            } else if (cap.hvl_kind == ir::HvlKind::kDynArray ||
+                       cap.hvl_kind == ir::HvlKind::kFixedArrayRef) {
+              mark_dyn_array(cap.handle, true);
+            } else if (cap.hvl_kind == ir::HvlKind::kAssocArray) {
+              mark_assoc_array(cap.handle, true, true);
+              if (!cap.key_is_str && cap.key_valid && cap.int_key > 0 &&
+                  std::cmp_less_equal(cap.int_key, UINT32_MAX))
+                mark_object(static_cast<uint32_t>(cap.int_key));
+            }
           }
-        }
+        };
+        for (const auto& cap_opt : tp.captured_out_targets)
+          if (cap_opt.has_value())
+            trace_cap(trace_cap, *cap_opt);
       }
-      if (fr.kind == ExecFrame::Kind::kTaskCall && fr.subprogram_id < design.subprograms.size()) {
+      if (fr.kind == ExecFrame::Kind::kTaskCall && fr.subprogram_id < design.subprograms.size())
         prev_frame_metas = &design.subprograms[fr.subprogram_id].locals;
-      }
     }
   }
   gc_hvl_procs_.resize(live_write);

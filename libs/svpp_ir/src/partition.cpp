@@ -715,9 +715,9 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
       }
     } else if ((proc.kind == SimProcessKind::kAlwaysFf || proc.kind == SimProcessKind::kAlways) &&
                !proc.is_reactive && body != nullptr && AllLocalsNumeric(locals)) {
-      auto has_iff = [](const std::vector<Sensitivity>& evs) noexcept {
+      auto has_iff_or_cb = [](const std::vector<Sensitivity>& evs) noexcept {
         for (const Sensitivity& s : evs) {
-          if (s.iff_expr != nullptr) {
+          if (s.iff_expr != nullptr || s.clocking_block_id.has_value()) {
             return true;
           }
         }
@@ -725,7 +725,7 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
       };
       if (const auto* ew = std::get_if<EventWaitIrStmt>(&body->node);
           ew != nullptr && !ew->events.empty() && ew->dynamic_events.empty() &&
-          !ew->sequence_monitor.has_value() && !has_iff(ew->events) && ew->body != nullptr) {
+          !ew->sequence_monitor.has_value() && !has_iff_or_cb(ew->events) && ew->body != nullptr) {
         if (proc.kind == SimProcessKind::kAlways && AllLevelEvents(ew->events)) {
           uint32_t comb_cost = 1u;
           if (IsParallelSafePureStmt(design, sm, subs, *ew->body, false, comb_cost)) {

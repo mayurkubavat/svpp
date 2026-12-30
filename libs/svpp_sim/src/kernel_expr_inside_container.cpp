@@ -470,23 +470,11 @@ template <typename ImplT, typename EvalValT>
           .is_string = true, .logic = Logic4::Zero(1), .str = impl.ProcessGetRandstate(tpid)});
     }
     if (rkind == ir::HvlKind::kProcess && of.field_name == "status") {
-      int64_t st_code = 0;  // FINISHED
-      if (raw_h > 0u && (raw_h - 1u) < impl.procs.size()) {
-        const auto& target = impl.procs[raw_h - 1u];
-        if (target.IsKilled()) {
-          st_code = 4;
-        } else if (target.IsFinished()) {
-          st_code = 0;
-        } else if (target.suspended) {
-          st_code = 3;
-        } else if (target.lifecycle == ImplT::ProcLifecycle::kRunning ||
-                   ProcessId(raw_h - 1u) == impl.current_proc_) {
-          st_code = 1;
-        } else {
-          st_code = 2;
-        }
-      }
-      return match_val(EvalValT{.is_string = false, .logic = Logic4::FromI64(32, st_code, true)});
+      const ProcessId tpid = (raw_h > 0u && (raw_h - 1u) < impl.procs.size())
+                                 ? ProcessId(raw_h - 1u)
+                                 : ProcessId::Invalid();
+      return match_val(EvalValT{.is_string = false,
+                                .logic = Logic4::FromI64(32, impl.ProcessStatusCode(tpid), true)});
     }
     return match_val(EvalValT{.is_string = false, .logic = Logic4::Zero(32, true)});
   }

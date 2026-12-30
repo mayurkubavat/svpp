@@ -595,11 +595,13 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr cyc,
                                 LowerExpr(*node.cycles, sidx, fb, nullptr, pkg_ctx));
           SVPP_ASSIGN_OR_RETURN(ir::IrStmtPtr body, LowerStmt(*node.body, sidx, fb, pkg_ctx));
+          const auto cb_id = ResolveCycleDelayClocking(sidx);
           const auto [clk, edge] = ResolveCycleDelayClock(sidx);
           return std::make_unique<ir::IrStmt>(ir::IrStmt{
               .node = ir::CycleDelayIrStmt{.cycles = std::move(cyc),
                                            .clock_sig = clk,
                                            .clock_edge = edge,
+                                           .clocking_block_id = cb_id,
                                            .body = std::move(body)},
               .loc = stmt.loc,
           });

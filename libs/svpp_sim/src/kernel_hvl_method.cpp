@@ -406,24 +406,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
                    .runtime_hvl_kind = ir::HvlKind::kString};
   }
   if (rkind == ir::HvlKind::kProcess && rd.field_name == "status") {
-    int64_t st_code = 0;  // FINISHED
-    if (raw_handle > 0u && (raw_handle - 1u) < procs.size()) {
-      const ProcRuntime& target = procs[raw_handle - 1u];
-      if (target.IsKilled()) {
-        st_code = 4;  // KILLED
-      } else if (target.IsFinished()) {
-        st_code = 0;  // FINISHED
-      } else if (target.suspended) {
-        st_code = 3;  // SUSPENDED
-      } else if (target.lifecycle == ProcLifecycle::kRunning ||
-                 ProcessId(raw_handle - 1u) == current_proc_) {
-        st_code = 1;  // RUNNING
-      } else {
-        st_code = 2;  // WAITING
-      }
-    }
+    const ProcessId tpid = (raw_handle > 0u && (raw_handle - 1u) < procs.size())
+                               ? ProcessId(raw_handle - 1u)
+                               : ProcessId::Invalid();
     return EvalVal{.is_string = false,
-                   .logic = Logic4::FromI64(32, st_code, true),
+                   .logic = Logic4::FromI64(32, ProcessStatusCode(tpid), true),
                    .runtime_hvl_kind = ir::HvlKind::kNone};
   }
 
@@ -771,17 +758,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
   }
 
   if (target_sub_id.has_value() && *target_sub_id < design.subprograms.size()) {
-    ir::FuncCallIrExpr call;
-    call.subprogram_id = *target_sub_id;
-    for (const ir::IrExprPtr& a : mc.args) {
-      const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1);
-      call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = av.is_string
-                      ? ir::IrExprVariant(ir::StringConstExpr{.value = av.str})
-                      : ir::IrExprVariant(ir::ConstExpr{.value = av.logic, .is_real = av.is_real}),
-          .loc = a->loc,
-      }));
-    }
+    ir::FuncCallIrExpr call =
+        BuildEvaluatedMethodCall(design, state, *target_sub_id, target_this, mc.args,
+                                 mc.default_arg_mask, locals, now, rec_depth);
     return EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &mc.arg_lvals,
                                   target_this);
   }

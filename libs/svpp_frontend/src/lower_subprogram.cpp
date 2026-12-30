@@ -145,6 +145,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
           .pkg_name = impl_pkg,
           .owner_class = cdef.id,
           .decl = impl_decl,
+          .proto_decl = (m.is_extern && impl_decl != &m) ? &m : nullptr,
       });
     }
   }
@@ -576,23 +577,24 @@ Status Lowerer::LowerAllSubprogramBodies() {
     }
 
     // Arguments.
-    for (const lang::SubprogramArg& arg : sub.args) {
+    for (size_t ai = 0; ai < sub.args.size(); ++ai) {
+      const lang::SubprogramArg& arg = sub.args[ai];
       const lang::ResolvedType art = ResolveDataTypeFull(arg.type, ps.scope_idx);
       Logic4 arg_init = DefaultInitForType(art);
       std::string arg_init_str;
-      if (arg.default_value != nullptr) {
+      const lang::Expr* def_expr = arg.default_value.get();
+      if (def_expr == nullptr && ps.proto_decl != nullptr && ai < ps.proto_decl->args.size())
+        def_expr = ps.proto_decl->args[ai].default_value.get();
+      if (def_expr != nullptr) {
         if (art.kind == lang::BaseTypeKind::kString) {
-          if (auto sv = EvalStaticString(*arg.default_value, eval_sidx, &fb); sv.has_value()) {
+          if (auto sv = EvalStaticString(*def_expr, eval_sidx, &fb); sv.has_value())
             arg_init_str = std::move(*sv);
-          }
-        } else if (auto sv = EvalStaticString(*arg.default_value, eval_sidx, &fb); sv.has_value()) {
-          // IEEE 1800-2023 §5.9 / §13.5.3: Integral default argument initialized from a string
-          // literal/constant (e.g., `byte separator = "."`) packs MSB-first ASCII bytes.
+        } else if (auto sv = EvalStaticString(*def_expr, eval_sidx, &fb); sv.has_value()) {
+          // §5.9 / §13.5.3: Integral default from string literal packs MSB-first ASCII bytes.
           arg_init = PackStringLiteralToLogic4(*sv, art.width, art.is_signed);
-        } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&arg.default_value->node);
-                   rl != nullptr) {
+        } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&def_expr->node); rl) {
           arg_init = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
-        } else if (auto cv = EvalStaticLogic(*arg.default_value, eval_sidx, &fb); cv.has_value()) {
+        } else if (auto cv = EvalStaticLogic(*def_expr, eval_sidx, &fb); cv.has_value()) {
           arg_init = cv->Resize(art.width, art.is_signed);
         }
       }
@@ -613,13 +615,11 @@ Status Lowerer::LowerAllSubprogramBodies() {
         (*fb.slots)[slot].hvl_elem_width = art.width;
         (*fb.slots)[slot].hvl_elem_signed = art.is_signed;
       }
-      if (!arg_init_str.empty()) {
+      if (!arg_init_str.empty())
         (*fb.slots)[slot].init_str = std::move(arg_init_str);
-      }
       const bool is_real_arg = (art.kind == lang::BaseTypeKind::kReal) && arg.unpacked_dims.empty();
-      if (is_real_arg) {
+      if (is_real_arg)
         (*fb.slots)[slot].is_real = true;
-      }
       ir::ArgDir ad = ir::ArgDir::kInput;
       if (arg.dir == lang::PortDir::kOutput)
         ad = ir::ArgDir::kOutput;
@@ -765,13 +765,13 @@ Status Lowerer::LowerAllSubprogramBodies() {
         ps.owner_class.IsValid() && (sub.name == "new" || sub.name.ends_with("::new"));
     if (is_class_ctor) {
       auto cr = LowerConstructorBody(ps, fb, ir_sub);
-      if (!cr.has_value()) {
+      if (const auto* cr_err = cr.has_value() ? nullptr : &cr.error(); cr_err != nullptr) {
         if (soft_mixin) {
           ir_sub.body.clear();
           global_inits_.resize(saved_gi);
           continue;
         }
-        return std::unexpected(std::move(cr).error());
+        return std::unexpected(*cr_err);
       }
     } else {
       for (const lang::StmtPtr& st : sub.body) {

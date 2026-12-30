@@ -27,6 +27,7 @@ void Kernel::Impl::InitClockingRuntime(const ir::SimDesign& design) {
   clocking_has_sampled.assign(design.clockings.size(), false);
   clocking_last_event_time.assign(design.clockings.size(), 0u);
   pending_clocking_zero_samples.clear();
+  pending_clocking_event_waiters.clear();
   has_pending_cycle_drive.assign(design.signals.size(), 0u);
   pending_cycle_drives_by_clk.clear();
   scope_signal_by_name.assign(design.scopes.size(), {});
@@ -130,6 +131,7 @@ std::optional<Logic4> Kernel::Impl::LookupClockingHistory(SignalId sig, uint64_t
 void Kernel::Impl::ResetClockingRuntimeOnRestore() {
   std::ranges::fill(clocking_has_sampled, false);
   pending_clocking_zero_samples.clear();
+  pending_clocking_event_waiters.clear();
   std::ranges::fill(has_pending_cycle_drive, 0u);
   pending_cycle_drives_by_clk.clear();
   for (ClockingSigHistory& entry : tracked_clocking_history) {
@@ -285,17 +287,20 @@ void Kernel::Impl::OnClockingEventsForSignal(const ir::SimDesign& design, StateB
       size_t write_idx = 0u;
       for (size_t i = 0u; i < bucket.size(); ++i) {
         PendingCycleDrive& pd = bucket[i];
-        if (MatchesEdge(pd.clk_edge, old_lsb, new_lsb)) {
+        if (MatchesEdge(pd.clk_edge, old_lsb, new_lsb) &&
+            EvalEventIffGuard(design, state, pd.clk_iff, now)) {
           if (pd.remaining_cycles > 0u) {
             --pd.remaining_cycles;
           }
           if (pd.remaining_cycles == 0u) {
             if (pd.output_skew > 0u) {
               ScheduleClockingSkewWrite(design, state, pd.target_sig, std::move(pd.value),
-                                        pd.output_skew, now, pd.driver, pd.slice);
+                                        pd.output_skew, now, pd.driver, pd.slice, pd.net_id,
+                                        pd.net_driver);
             } else {
-              const bool is_re = pd.driver.IsValid() && pd.driver.Index() < procs.size() &&
-                                 procs[pd.driver.Index()].is_reactive;
+              const bool is_re =
+                  pd.is_cb_drive || (pd.driver.IsValid() && pd.driver.Index() < procs.size() &&
+                                     procs[pd.driver.Index()].is_reactive);
               auto& q = is_re ? re_nba_signal_queue : nba_signal_queue;
               q.push_back(NbaSignalWrite{.sig = pd.target_sig,
                                          .slice_lsb = pd.slice.has_value()
@@ -303,7 +308,9 @@ void Kernel::Impl::OnClockingEventsForSignal(const ir::SimDesign& design, StateB
                                                           : std::nullopt,
                                          .slice_width = pd.slice.has_value() ? pd.slice->width : 0u,
                                          .value = std::move(pd.value),
-                                         .driver = pd.driver});
+                                         .driver = pd.driver,
+                                         .net_id = pd.net_id,
+                                         .net_driver = pd.net_driver});
             }
             continue;
           }
@@ -522,21 +529,24 @@ bool Kernel::Impl::ResolveClockingSliceWrite(const ir::SimDesign& design, const 
 
 void Kernel::Impl::ScheduleClockingSkewWrite(const ir::SimDesign& design, StateBuffer& state,
                                              SignalId sig, Logic4 val, uint64_t delay, uint64_t now,
-                                             ProcessId driver, std::optional<ClockingSlice> slice) {
+                                             ProcessId driver, std::optional<ClockingSlice> slice,
+                                             NetId net_id, DriverId net_driver) {
   const uint64_t target_time = (delay > std::numeric_limits<uint64_t>::max() - now)
                                    ? std::numeric_limits<uint64_t>::max()
                                    : (now + delay);
   time_wheel[target_time].EnsureExtras().ext_callbacks.emplace_back(
-      [this, &design, &state, sig, v = std::move(val), driver, slice]() {
-        if (!slice.has_value()) {
-          CommitSignalWrite(design, state, sig, v, driver);
-          return;
-        }
-        const auto cur = state.ReadDriven(sig);
-        if (cur.has_value()) {
-          const Logic4 updated = ApplySliceWrite(*cur, v, slice->lsb, slice->width);
-          CommitSignalWrite(design, state, sig, updated, driver);
-        }
+      [this, &design, &state, sig, v = std::move(val), driver, slice, net_id, net_driver]() {
+        CommitNbaSignalWrite(
+            design, state,
+            NbaSignalWrite{
+                .sig = sig,
+                .slice_lsb = slice.has_value() ? std::optional<int64_t>(slice->lsb) : std::nullopt,
+                .slice_width = slice.has_value() ? slice->width : 0u,
+                .value = v,
+                .driver = driver,
+                .net_id = net_id,
+                .net_driver = net_driver,
+            });
       });
 }
 
@@ -557,7 +567,8 @@ bool Kernel::Impl::CommitClockingObjFieldWrite(const ir::SimDesign& design, Stat
   }
   const ScopeId target_scope(raw_h - 1u);
 
-  auto commit_sliced = [&](SignalId sig, uint64_t oskew) {
+  auto commit_sliced = [&](SignalId sig, uint64_t oskew, bool force_re_nba, NetId nid,
+                           DriverId ndrv) {
     std::optional<ClockingSlice> slice;
     Logic4 write_val = rhs;
     if (!ResolveClockingSliceWrite(design, state, sig, target.slice, rhs, locals, now, slice,
@@ -565,23 +576,31 @@ bool Kernel::Impl::CommitClockingObjFieldWrite(const ir::SimDesign& design, Stat
       return;
     }
     if (oskew > 0u) {
-      ScheduleClockingSkewWrite(design, state, sig, std::move(write_val), oskew, now, driver,
-                                slice);
+      ScheduleClockingSkewWrite(design, state, sig, std::move(write_val), oskew, now, driver, slice,
+                                nid, ndrv);
     } else if (is_nba) {
-      const bool is_re =
-          driver.IsValid() && driver.Index() < procs.size() && procs[driver.Index()].is_reactive;
+      const bool is_re = force_re_nba || (driver.IsValid() && driver.Index() < procs.size() &&
+                                          procs[driver.Index()].is_reactive);
       auto& q = is_re ? re_nba_signal_queue : nba_signal_queue;
       q.push_back(NbaSignalWrite{
           .sig = sig,
           .slice_lsb = slice.has_value() ? std::optional<int64_t>(slice->lsb) : std::nullopt,
           .slice_width = slice.has_value() ? slice->width : 0u,
           .value = std::move(write_val),
-          .driver = driver});
-    } else if (!slice.has_value()) {
-      CommitSignalWrite(design, state, sig, write_val, driver);
-    } else if (const auto cur = state.ReadDriven(sig); cur.has_value()) {
-      CommitSignalWrite(design, state, sig,
-                        ApplySliceWrite(*cur, write_val, slice->lsb, slice->width), driver);
+          .driver = driver,
+          .net_id = nid,
+          .net_driver = ndrv});
+    } else {
+      CommitNbaSignalWrite(
+          design, state,
+          NbaSignalWrite{
+              .sig = sig,
+              .slice_lsb = slice.has_value() ? std::optional<int64_t>(slice->lsb) : std::nullopt,
+              .slice_width = slice.has_value() ? slice->width : 0u,
+              .value = std::move(write_val),
+              .driver = driver,
+              .net_id = nid,
+              .net_driver = ndrv});
     }
   };
 
@@ -597,7 +616,14 @@ bool Kernel::Impl::CommitClockingObjFieldWrite(const ir::SimDesign& design, Stat
       if (const auto oit = cb.output_skews.find(target.field_name); oit != cb.output_skews.end()) {
         oskew = oit->second;
       }
-      commit_sliced(sit->second, oskew);
+      NetId nid = NetId::Invalid();
+      DriverId ndrv = DriverId::Invalid();
+      if (const auto nit = cb.output_net_drivers.find(target.field_name);
+          nit != cb.output_net_drivers.end()) {
+        nid = nit->second.first;
+        ndrv = nit->second.second;
+      }
+      commit_sliced(sit->second, oskew, /*force_re_nba=*/true, nid, ndrv);
       return true;
     }
     return true;
@@ -612,7 +638,7 @@ bool Kernel::Impl::CommitClockingObjFieldWrite(const ir::SimDesign& design, Stat
       }
       string_signals[sid.Index()] = std::string(*rhs_str);
     } else {
-      commit_sliced(sid, 0u);
+      commit_sliced(sid, 0u, /*force_re_nba=*/false, NetId::Invalid(), DriverId::Invalid());
     }
   }
   return true;
@@ -628,16 +654,26 @@ void Kernel::Impl::ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuf
   uint64_t oskew = 0;
   SignalId clk_sig = stmt.intra->cycle_clk;
   ir::IrEdge clk_edge = stmt.intra->cycle_edge;
+  const ir::IrExpr* clk_iff = nullptr;
+  NetId nid = NetId::Invalid();
+  DriverId ndrv = DriverId::Invalid();
+  bool is_cb_drive = false;
   const ir::OptionalBox<ir::BitSliceTarget>* slice_box = nullptr;
 
   if (const auto* sl = std::get_if<ir::SignalLval>(&stmt.lhs.target); sl != nullptr) {
     target_sig = sl->signal;
     oskew = sl->ClockingSkew();
     slice_box = &sl->slice;
-    if (const auto cbid = sl->ClockingBlockId();
-        cbid.has_value() && *cbid < design.clockings.size()) {
-      clk_sig = design.clockings[*cbid].clock_sig;
-      clk_edge = design.clockings[*cbid].clock_edge;
+    if (sl->clocking != nullptr) {
+      is_cb_drive = true;
+      nid = sl->clocking->net_id;
+      ndrv = sl->clocking->net_driver;
+      if (const auto cbid = sl->clocking->block_id;
+          cbid.has_value() && *cbid < design.clockings.size()) {
+        clk_sig = design.clockings[*cbid].clock_sig;
+        clk_edge = design.clockings[*cbid].clock_edge;
+        clk_iff = design.clockings[*cbid].iff_expr.get();
+      }
     }
   } else if (const auto* ofl = ir::GetBoxedIf<ir::ObjFieldLval>(stmt.lhs.target); ofl != nullptr) {
     slice_box = &ofl->slice;
@@ -649,13 +685,20 @@ void Kernel::Impl::ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuf
         if (const auto cb_opt = LookupScopeClocking(sc_id, ofl->clocking_name);
             cb_opt.has_value()) {
           const ir::SimClockingBlock& cb = design.clockings[*cb_opt];
+          is_cb_drive = true;
           clk_sig = cb.clock_sig;
           clk_edge = cb.clock_edge;
+          clk_iff = cb.iff_expr.get();
           if (const auto sit = cb.signals.find(ofl->field_name); sit != cb.signals.end()) {
             target_sig = sit->second;
           }
           oskew = cb.output_skews.contains(ofl->field_name) ? cb.output_skews.at(ofl->field_name)
                                                             : cb.output_skew;
+          if (const auto nit = cb.output_net_drivers.find(ofl->field_name);
+              nit != cb.output_net_drivers.end()) {
+            nid = nit->second.first;
+            ndrv = nit->second.second;
+          }
         }
       } else if (const SignalId sid = LookupScopeSignal(sc_id, ofl->field_name); sid.IsValid()) {
         target_sig = sid;
@@ -676,17 +719,19 @@ void Kernel::Impl::ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuf
   if (cycles == 0u || !clk_sig.IsValid()) {
     if (oskew > 0u) {
       ScheduleClockingSkewWrite(design, state, target_sig, std::move(write_val), oskew, now, driver,
-                                slice);
+                                slice, nid, ndrv);
     } else {
-      const bool is_re =
-          driver.IsValid() && driver.Index() < procs.size() && procs[driver.Index()].is_reactive;
+      const bool is_re = is_cb_drive || (driver.IsValid() && driver.Index() < procs.size() &&
+                                         procs[driver.Index()].is_reactive);
       auto& q = is_re ? re_nba_signal_queue : nba_signal_queue;
       q.push_back(NbaSignalWrite{
           .sig = target_sig,
           .slice_lsb = slice.has_value() ? std::optional<int64_t>(slice->lsb) : std::nullopt,
           .slice_width = slice.has_value() ? slice->width : 0u,
           .value = std::move(write_val),
-          .driver = driver});
+          .driver = driver,
+          .net_id = nid,
+          .net_driver = ndrv});
     }
     return;
   }
@@ -698,12 +743,16 @@ void Kernel::Impl::ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuf
   pending_cycle_drives_by_clk[clk_sig.raw].push_back(
       PendingCycleDrive{.clk_sig = clk_sig,
                         .clk_edge = clk_edge,
+                        .clk_iff = clk_iff,
                         .remaining_cycles = cycles,
                         .target_sig = target_sig,
                         .output_skew = oskew,
                         .slice = slice,
                         .value = std::move(write_val),
-                        .driver = driver});
+                        .driver = driver,
+                        .net_id = nid,
+                        .net_driver = ndrv,
+                        .is_cb_drive = is_cb_drive});
 }
 
 bool Kernel::Impl::RegisterDynamicClockingWaiter(const ir::SimDesign& design,
@@ -722,7 +771,8 @@ bool Kernel::Impl::RegisterDynamicClockingWaiter(const ir::SimDesign& design,
   if (const auto cb_opt = LookupScopeClocking(target_scope, dev.clocking_name);
       cb_opt.has_value()) {
     const ir::SimClockingBlock& cb = design.clockings[*cb_opt];
-    RegisterDynamicWaiter(pid, cb.clock_sig, cb.clock_edge, dev.iff_expr.get());
+    RegisterDynamicWaiter(pid, cb.clock_sig, cb.clock_edge, dev.iff_expr.get(), cb.iff_expr.get(),
+                          /*wake_in_observed=*/true);
   }
   return true;
 }
