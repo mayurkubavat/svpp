@@ -188,7 +188,12 @@ jobs:
             -DSVPP_ENABLE_TCL=OFF `
             -DSVPP_USE_STATIC_FMT=ON `
             -DSVPP_WEBVIEW2_DIR="$env:SVPP_WEBVIEW2_DIR"
-          if ($LASTEXITCODE -ne 0) { throw "svpp configure failed" }
+          if ($LASTEXITCODE -ne 0) {
+            if (Test-Path "out/build/windows-release/CMakeFiles/CMakeConfigureLog.yaml") {
+              Get-Content "out/build/windows-release/CMakeFiles/CMakeConfigureLog.yaml" -Tail 120
+            }
+            throw "svpp configure failed"
+          }
           cmake --build out/build/windows-release --target svpp svpp-studio -j 4
           if ($LASTEXITCODE -ne 0) { throw "svpp build failed" }
           Copy-Item -Force "$env:SVPP_Z3_DIR/bin/libz3.dll" "out/build/windows-release/apps/svpp/libz3.dll"

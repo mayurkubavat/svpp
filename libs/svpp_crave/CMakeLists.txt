@@ -25,5 +25,10 @@ target_link_libraries(svpp_crave
     crave::crave
     fmt::fmt
 )
+if(TARGET Boost::headers)
+  target_link_libraries(svpp_crave PRIVATE Boost::headers)
+elseif(TARGET Boost::filesystem)
+  target_link_libraries(svpp_crave PRIVATE Boost::filesystem)
+endif()
 
 svpp_apply_adapter_cxx(svpp_crave)
