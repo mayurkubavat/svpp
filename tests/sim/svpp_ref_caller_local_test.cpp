@@ -769,4 +769,102 @@ endmodule
   EXPECT_NE(out.find("QLIVE:q0=223:q1=333:qsz=2:q2sz=0\n"), std::string::npos) << out;
 }
 
+TEST(SvppRefCallerLocalTest, LocalRealDynamicAssocQueueDirectAssignAndRef) {
+  constexpr const char* kSrc = R"sv(
+module automatic top;
+  real mda[];
+  real maa[string];
+  real mq[$];
+
+  function automatic void bump_real_da(int pad, ref real a[]);
+    a[0] = a[0] + 0.5;
+    a[2] = 9.125;
+  endfunction
+
+  function automatic void bump_real_aa(int pad, ref real m[string]);
+    m["k"] = m["k"] + 1.25;
+    m["added"] = 7.75;
+  endfunction
+
+  function automatic void bump_real_q(int pad, ref real q[$]);
+    q[0] = q[0] + 0.125;
+    q.push_back(8.5);
+  endfunction
+
+  function automatic void bump_real_elem(int pad, ref real r);
+    r = r * 2.0;
+  endfunction
+
+  function automatic real read_const_real(int pad, const ref real r);
+    return r + 0.25;
+  endfunction
+
+  initial begin
+    real rda[] = new[3];
+    real raa[string];
+    real rq[$];
+    real da_sum;
+    real aa_sum;
+    real q_sum;
+    real cr_da;
+    real cr_aa;
+    real cr_q;
+
+    // Direct element writes on procedural local real dynamic, assoc, and queue containers.
+    rda[0] = 1.25;
+    rda[1] = -2.75;
+    rda[2] = 0.5;
+
+    raa["k"] = 3.5;
+    raa["neg"] = -0.25;
+
+    rq = '{0.25, 1.5};
+    rq[0] = 4.625;
+    rq[1] = rq[1] + 0.75;
+
+    da_sum = rda[0] + rda[1] + rda[2];
+    aa_sum = raa["k"] + raa["neg"];
+    q_sum = rq[0] + rq[1];
+    $display("PRE:da=%.3f,%.3f,%.3f,sum=%.3f", rda[0], rda[1], rda[2], da_sum);
+    $display("PRE:aa=%.3f,%.3f,sum=%.3f", raa["k"], raa["neg"], aa_sum);
+    $display("PRE:q=%.3f,%.3f,sum=%.3f", rq[0], rq[1], q_sum);
+
+    // Mutate containers and individual elements via `ref` and read via `const ref`.
+    bump_real_da(0, rda);
+    bump_real_elem(0, rda[1]);
+    cr_da = read_const_real(0, rda[0]);
+
+    bump_real_aa(0, raa);
+    bump_real_elem(0, raa["neg"]);
+    cr_aa = read_const_real(0, raa["k"]);
+
+    bump_real_q(0, rq);
+    bump_real_elem(0, rq[1]);
+    cr_q = read_const_real(0, rq[0]);
+
+    $display("POST:da=%.3f,%.3f,%.3f,cr=%.3f", rda[0], rda[1], rda[2], cr_da);
+    $display("POST:aa=%.3f,%.3f,%.3f,cr=%.3f", raa["k"], raa["neg"], raa["added"], cr_aa);
+    $display("POST:q=%0d:%.3f,%.3f,%.3f,cr=%.3f", rq.size(), rq[0], rq[1], rq[2], cr_q);
+
+    // Direct element writes on module-scope real dynamic, assoc, and queue containers.
+    mda = new[2];
+    mda[0] = 2.125;
+    mda[1] = 6.375;
+    maa["m"] = 5.625;
+    mq = '{1.0, 2.0};
+    mq[0] = 3.875;
+    $display("MOD:da=%.3f,%.3f:aa=%.3f:q=%.3f,%.3f", mda[0], mda[1], maa["m"], mq[0], mq[1]);
+  end
+endmodule
+)sv";
+  const std::string out = RunSv(kSrc);
+  EXPECT_NE(out.find("PRE:da=1.250,-2.750,0.500,sum=-1.000\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("PRE:aa=3.500,-0.250,sum=3.250\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("PRE:q=4.625,2.250,sum=6.875\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("POST:da=1.750,-5.500,9.125,cr=2.000\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("POST:aa=4.750,-0.500,7.750,cr=5.000\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("POST:q=3:4.750,4.500,8.500,cr=5.000\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("MOD:da=2.125,6.375:aa=5.625:q=3.875,2.000\n"), std::string::npos) << out;
+}
+
 }  // namespace

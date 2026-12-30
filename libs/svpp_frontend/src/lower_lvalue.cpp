@@ -242,8 +242,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       return std::move(*sf_lv);
     }
     auto make_idx_lv = [](ir::HvlIndexLval tgt, uint32_t ew, bool esg, bool e4, bool estr,
-                          ClassId cid, ir::HvlKind inner_hk = ir::HvlKind::kNone,
-                          bool ereal = false) -> ir::IrLvalue {
+                          ClassId cid, ir::HvlKind inner_hk, bool ereal) -> ir::IrLvalue {
       const bool is_str = (tgt.kind == ir::HvlKind::kString);
       const bool has_inner = !is_str && (inner_hk != ir::HvlKind::kNone);
       tgt.elem_is_real = !is_str && !has_inner && ereal;
@@ -340,7 +339,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                 ir::HvlIndexLval{
                     .local_slot = lit->second, .kind = lm.hvl_kind, .key_expr = std::move(ke)},
                 lm.hvl_elem_width, lm.hvl_elem_signed, lm.hvl_elem_four_state,
-                lm.hvl_elem_is_string, lm.class_id, lm.hvl_elem_kind);
+                lm.hvl_elem_is_string, lm.class_id, lm.hvl_elem_kind, lm.hvl_elem_is_real);
           }
         }
         if (const auto stit = fb->static_signals.find(hid->name);
@@ -352,7 +351,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
               ir::HvlIndexLval{
                   .handle_sig = stit->second, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
               sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id,
-              sig.hvl_elem_kind);
+              sig.hvl_elem_kind, sig.hvl_elem_is_real);
         }
       }
       if (unqualified) {
@@ -363,7 +362,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
               ir::HvlIndexLval{
                   .handle_sig = *lsid, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
               sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id,
-              sig.hvl_elem_kind);
+              sig.hvl_elem_kind, sig.hvl_elem_is_real);
         }
       }
       if (unqualified && current_class_.IsValid()) {
@@ -377,7 +376,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
               ir::HvlIndexLval{
                   .handle_sig = sfit->second, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
               sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id,
-              sig.hvl_elem_kind);
+              sig.hvl_elem_kind, sig.hvl_elem_is_real);
         }
         if (const auto fit = cdef.field_index.find(hid->name);
             fit != cdef.field_index.end() &&
@@ -389,7 +388,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           return make_idx_lv(
               ir::HvlIndexLval{.handle_expr = std::move(he), .kind = hk, .key_expr = std::move(ke)},
               fm.elem_width, fm.elem_signed, fm.four_state, fm.hvl_elem_is_string, fm.class_id,
-              fm.hvl_elem_kind);
+              fm.hvl_elem_kind, fm.hvl_elem_is_real);
         }
       }
       if (unqualified && sidx.has_value()) {
@@ -401,7 +400,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                 ir::HvlIndexLval{
                     .handle_sig = *b.signal, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
                 sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string,
-                sig.class_id, sig.hvl_elem_kind);
+                sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real);
           }
         }
       }
@@ -414,7 +413,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
               ir::HvlIndexLval{
                   .handle_sig = sl->signal, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
               sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id,
-              sig.hvl_elem_kind);
+              sig.hvl_elem_kind, sig.hvl_elem_is_real);
         }
       }
     }

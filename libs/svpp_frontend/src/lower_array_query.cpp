@@ -758,17 +758,17 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
     return out.const_value = Logic4::FromI64(32u, cnt, true), out;
   }
 
-  std::optional<int64_t> dim_arg = 1;
-  bool dim_unknown = false, dim_runtime = false;
+  int64_t dim_arg = 1;
+  bool has_dim = true, dim_unknown = false, dim_runtime = false;
   if (call.args.size() == 2u) {
-    dim_arg = std::nullopt;
+    has_dim = false;
     if (ExprReferencesLocal(*call.args[1], fb))
       dim_runtime = true;
     else if (auto dv = EvalStaticLogic(*call.args[1], eval_sidx, fb)) {
       if (!dv->IsKnown())
         dim_unknown = true;
       else if (auto u = dv->Resize(64u, dv->IsSigned()).ToU64())
-        dim_arg = static_cast<int64_t>(*u);
+        dim_arg = static_cast<int64_t>(*u), has_dim = true;
     } else
       dim_runtime = true;
   }
@@ -777,16 +777,16 @@ ArrayQueryEvalResult Lowerer::EvalArrayQuery(const lang::CallExpr& call, std::op
       d.is_dyn = d.is_dyn && !is_type_only;
     return out.needs_runtime_dim = true, out.static_dims = std::move(st.dims), out;
   }
-  if (dim_unknown || !dim_arg || *dim_arg < 1 || static_cast<size_t>(*dim_arg) > st.dims.size())
+  if (dim_unknown || !has_dim || dim_arg < 1 || static_cast<size_t>(dim_arg) > st.dims.size())
     return out.const_value = Logic4::AllX(32u, true), out;
-  const DimEntry& d = st.dims[static_cast<size_t>(*dim_arg - 1)];
+  const DimEntry& d = st.dims[static_cast<size_t>(dim_arg - 1)];
   if (d.is_dyn && !is_type_only) {
     if (d.dyn_kind == ir::HvlKind::kAssocArray)
-      return (fn == "$size" && *dim_arg == 1) ? (out.dyn_dim1 = ir::HvlKind::kAssocArray, out)
-                                              : (out.const_value = Logic4::AllX(32u, true), out);
+      return (fn == "$size" && dim_arg == 1) ? (out.dyn_dim1 = ir::HvlKind::kAssocArray, out)
+                                             : (out.const_value = Logic4::AllX(32u, true), out);
     if (fn == "$left" || fn == "$low" || fn == "$increment")
       return out.const_value = Logic4::FromI64(32u, fn == "$increment" ? -1 : 0, true), out;
-    if (*dim_arg == 1)
+    if (dim_arg == 1)
       return out.dyn_dim1 = d.dyn_kind, out;
   }
   return out.const_value = EvalQueryDimLogic(fn, d), out;

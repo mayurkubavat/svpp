@@ -294,10 +294,72 @@ Status Lowerer::CheckEnumAssignment(const ir::IrLvalue& lhs, const lang::Expr& r
       return invalid();
     }
   }
-  if (const auto* call = std::get_if<lang::CallExpr>(&rhs.node); call && call->callee) {
-    if (const auto* method = std::get_if<lang::MemberExpr>(&call->callee->node);
-        method && (method->member == "num" || method->member == "name")) {
-      if (const auto src = operand(*method->base); src && src->scalar && src->enum_id) {
+  const auto enum_receiver = [&](const auto& self, const lang::Expr& expr,
+                                 uint32_t depth = 0u) -> std::optional<uint32_t> {
+    if (depth > 32u) {
+      return std::nullopt;
+    }
+    if (const auto src = operand(expr); src && src->scalar && src->enum_id) {
+      return src->enum_id;
+    }
+    const lang::MemberExpr* chain = nullptr;
+    bool is_call = false;
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node)) {
+      chain = mem;
+    } else if (const auto* call = std::get_if<lang::CallExpr>(&expr.node); call && call->callee) {
+      chain = std::get_if<lang::MemberExpr>(&call->callee->node);
+      is_call = true;
+    }
+    if (!chain || !chain->base) {
+      return std::nullopt;
+    }
+    if (chain->member == "first" || chain->member == "last" || chain->member == "next" ||
+        chain->member == "prev") {
+      return self(self, *chain->base, depth + 1u);
+    }
+    if (!is_call) {
+      if (const ir::SimClassDef* cdef = ResolveExprClassDef(*chain->base, sidx, fb)) {
+        if (const auto fit = cdef->field_index.find(chain->member);
+            fit != cdef->field_index.end()) {
+          const ir::ClassFieldMeta& fm = cdef->fields[fit->second];
+          if (fm.hvl_kind == ir::HvlKind::kNone && !fm.is_array && fm.enum_id.has_value()) {
+            return fm.enum_id;
+          }
+        }
+        if (const auto sfit = cdef->static_fields.find(chain->member);
+            sfit != cdef->static_fields.end() && sfit->second.IsValid() &&
+            sfit->second.Index() < design_.signals.size()) {
+          const ir::SimSignal& ssig = design_.signals[sfit->second.Index()];
+          if (ssig.hvl_kind == ir::HvlKind::kNone && ssig.enum_id.has_value()) {
+            return ssig.enum_id;
+          }
+        }
+      } else if (const auto if_sidx = FindInterfaceScopeForExpr(*chain->base, sidx, fb)) {
+        if (const auto sid = scopes_[*if_sidx].FindDirectSignal(chain->member)) {
+          const ir::SimSignal& isig = design_.signals[sid->Index()];
+          if (isig.hvl_kind == ir::HvlKind::kNone && isig.enum_id.has_value()) {
+            return isig.enum_id;
+          }
+        }
+      }
+    }
+    return std::nullopt;
+  };
+  const lang::MemberExpr* method = std::get_if<lang::MemberExpr>(&rhs.node);
+  if (!method) {
+    if (const auto* call = std::get_if<lang::CallExpr>(&rhs.node); call && call->callee) {
+      method = std::get_if<lang::MemberExpr>(&call->callee->node);
+    }
+  }
+  if (method && method->base) {
+    if (method->member == "num" || method->member == "name") {
+      if (enum_receiver(enum_receiver, *method->base).has_value()) {
+        return invalid();
+      }
+    } else if (method->member == "first" || method->member == "last" || method->member == "next" ||
+               method->member == "prev") {
+      if (const auto src_eid = enum_receiver(enum_receiver, *method->base);
+          src_eid.has_value() && *src_eid != *lhs.enum_id) {
         return invalid();
       }
     }

@@ -260,4 +260,191 @@ TEST(SvppEnumParenlessMethodTest, OutOfRangeEnumValues) {
             "e2_empty=1 e2_name=[] e2_next=0 e2_prev=0 e2_first=10 e2_last=20\n");
 }
 
+TEST(SvppEnumParenlessMethodTest, ParenlessAssignmentValidCasesAndExplicitCast) {
+  constexpr const char* kSrc = R"sv(
+    typedef enum int {
+      S_IDLE = 1,
+      S_RUN  = 2,
+      S_WAIT = 3,
+      S_DONE = 4
+    } state_e;
+
+    class FieldHolder;
+      state_e num;
+      state_e name;
+      function new(state_e a, state_e b);
+        this.num = a;
+        this.name = b;
+      endfunction
+    endclass
+
+    module top;
+      state_e sig_e;
+
+      initial begin
+        automatic state_e loc_e;
+        automatic FieldHolder h = new(S_RUN, S_WAIT);
+        automatic int n_sig;
+        automatic int n_loc;
+        automatic string s_sig;
+        automatic string s_loc;
+
+        sig_e = sig_e.first;
+        sig_e = sig_e.next;
+        sig_e = sig_e.last;
+        sig_e = sig_e.prev;
+        n_sig = sig_e.num;
+        s_sig = sig_e.name;
+
+        loc_e = loc_e.first;
+        loc_e = loc_e.next;
+        n_loc = loc_e.num;
+        s_loc = loc_e.name;
+
+        // Explicit cast from paren-less `.num` and paren-ed `.num()` is legal (IEEE 1800 §6.19.4).
+        sig_e = state_e'(sig_e.num);
+        loc_e = state_e'(loc_e.num());
+
+        // Class fields named `num` / `name` of enum type remain legal on enum RHS.
+        $display("cast:sig=%s(%0d) loc=%s(%0d) n=%0d,%0d s=%s,%s",
+                 sig_e.name, sig_e, loc_e.name, loc_e, n_sig, n_loc, s_sig, s_loc);
+        sig_e = h.num;
+        loc_e = h.name;
+        $display("holder:sig=%s loc=%s", sig_e.name, loc_e.name);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "cast:sig=S_DONE(4) loc=S_DONE(4) n=4,4 s=S_WAIT,S_RUN\n"
+            "holder:sig=S_RUN loc=S_WAIT\n");
+}
+
+TEST(SvppEnumParenlessMethodTest, ParenlessNumAndNameRejectedOnEnumAssignment) {
+  auto expect_compile_error = [](const char* label, const std::string& src) {
+    const auto design = svpp::frontend::CompileString("enum_parenless_neg.sv", src);
+    EXPECT_FALSE(design.has_value()) << "expected compile error for: " << label;
+  };
+
+  expect_compile_error("signal = signal.num", R"sv(
+    module top;
+      typedef enum int { A = 0, B = 1, C = 2 } state_e;
+      state_e e;
+      initial e = e.num;
+    endmodule
+  )sv");
+
+  expect_compile_error("signal = signal.name", R"sv(
+    module top;
+      typedef enum int { A = 0, B = 1, C = 2 } state_e;
+      state_e e;
+      initial e = e.name;
+    endmodule
+  )sv");
+
+  expect_compile_error("local = local.num", R"sv(
+    module top;
+      typedef enum int { A = 0, B = 1, C = 2 } state_e;
+      initial begin
+        automatic state_e e = A;
+        e = e.num;
+      end
+    endmodule
+  )sv");
+
+  expect_compile_error("local = local.name", R"sv(
+    module top;
+      typedef enum int { A = 0, B = 1, C = 2 } state_e;
+      initial begin
+        automatic state_e e = A;
+        e = e.name;
+      end
+    endmodule
+  )sv");
+
+  expect_compile_error("signal = signal.num()", R"sv(
+    module top;
+      typedef enum int { A = 0, B = 1, C = 2 } state_e;
+      state_e e;
+      initial e = e.num();
+    endmodule
+  )sv");
+
+  expect_compile_error("signal = signal.name()", R"sv(
+    module top;
+      typedef enum int { A = 0, B = 1, C = 2 } state_e;
+      state_e e;
+      initial e = e.name();
+    endmodule
+  )sv");
+
+  expect_compile_error("chained e = e.next.num", R"sv(
+    module top;
+      typedef enum int { A = 0, B = 1, C = 2 } state_e;
+      state_e e;
+      initial e = e.next.num;
+    endmodule
+  )sv");
+
+  expect_compile_error("chained e = e.first.name", R"sv(
+    module top;
+      typedef enum int { A = 0, B = 1, C = 2 } state_e;
+      state_e e;
+      initial e = e.first.name;
+    endmodule
+  )sv");
+
+  expect_compile_error("ternary e = cond ? e.first : e.num", R"sv(
+    module top;
+      typedef enum int { A = 0, B = 1, C = 2 } state_e;
+      state_e e;
+      bit cond;
+      initial e = cond ? e.first : e.num;
+    endmodule
+  )sv");
+
+  expect_compile_error("class member enum e = leaf.st.num", R"sv(
+    typedef enum int { A = 0, B = 1 } state_e;
+    class Leaf;
+      state_e st;
+    endclass
+    module top;
+      state_e e;
+      initial begin
+        automatic Leaf l = new();
+        e = l.st.num;
+      end
+    endmodule
+  )sv");
+
+  expect_compile_error("vif enum e = vif.st.name", R"sv(
+    typedef enum int { A = 0, B = 1 } state_e;
+    interface st_if;
+      state_e st;
+    endinterface
+    module top;
+      st_if u_if();
+      virtual st_if vif;
+      state_e e;
+      initial begin
+        vif = u_if;
+        e = vif.st.name;
+      end
+    endmodule
+  )sv");
+
+  expect_compile_error("cross-enum e1 = e2.first", R"sv(
+    module top;
+      typedef enum int { A = 0, B = 1 } e1_t;
+      typedef enum int { X = 0, Y = 1 } e2_t;
+      e1_t e1;
+      e2_t e2;
+      initial e1 = e2.first;
+    endmodule
+  )sv");
+}
+
 }  // namespace
