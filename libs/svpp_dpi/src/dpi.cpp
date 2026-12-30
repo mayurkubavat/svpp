@@ -350,7 +350,10 @@ void ClearExportCallbacks() {
 // =============================================================================
 
 DpiRuntime::~DpiRuntime() {
-  Detach();
+  DetachKernelAndRegistries();
+  // Unload user DPI libraries before closing the global export symbol stub library they bind to.
+  libs_.clear();
+  export_stub_.reset();
 }
 
 void DpiRuntime::RegisterBuiltinHandler(std::string c_name, BuiltinHandler handler) {
@@ -419,10 +422,14 @@ void DpiRuntime::Attach(const ir::SimDesign& design, sim::Kernel& kernel) {
     }
   }
 
+  if (export_stub_ == nullptr && libs_.empty() && !design.dpi_exports.empty()) {
+    (void)PrepareExportStubs(design);
+  }
+
   kernel.SetDpiDispatcher(this);
 }
 
-void DpiRuntime::Detach() {
+void DpiRuntime::DetachKernelAndRegistries() {
   if (kernel_ != nullptr) {
     // Abort & join any suspended DPI task fibers BEFORE clearing exports, deactivating scopes,
     // or unloading shared libraries in `~DpiRuntime()`.
@@ -433,6 +440,13 @@ void DpiRuntime::Detach() {
   ClearExportCallbacks();
   detail::ClearExportShimSlots();
   scopes_.Deactivate();
+}
+
+void DpiRuntime::Detach() {
+  DetachKernelAndRegistries();
+  if (libs_.empty()) {
+    export_stub_.reset();
+  }
 }
 
 Result<void*> DpiRuntime::ResolveImportSymbol(std::string_view c_name) const {
@@ -538,7 +552,8 @@ void RetainDpiAbiSymbols() noexcept {
 extern "C" {
 
 const char* svDpiVersion(void) {
-  return "1800-2023";
+  // IEEE 1800-2023 Annex I §I.7 specifies the canonical ABI version string "1800-2005".
+  return "1800-2005";
 }
 
 svScope svGetScope(void) {

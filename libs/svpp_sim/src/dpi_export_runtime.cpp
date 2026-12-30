@@ -499,22 +499,62 @@ Result<DpiArgVal> Kernel::InvokeSubprogramDpi(uint32_t subprogram_id,
   return ret;
 }
 
-std::vector<DpiArgVal> Kernel::Impl::BuildDpiCallArgs(const ir::SimDesign& design,
-                                                      const StateBuffer& state,
-                                                      const ir::SimSubprogram& sub,
-                                                      const std::vector<ir::IrExprPtr>& args,
-                                                      const std::vector<Logic4>& caller_locals,
-                                                      uint64_t now, uint32_t rec_depth) {
+namespace {
+
+[[nodiscard]] constexpr bool IsTwoStateDpiIntegralType(ir::DpiTypeKind kind) noexcept {
+  switch (kind) {
+    case ir::DpiTypeKind::kInt32:
+    case ir::DpiTypeKind::kUint32:
+    case ir::DpiTypeKind::kInt64:
+    case ir::DpiTypeKind::kBitVec:
+    case ir::DpiTypeKind::kBitScalar:
+      return true;
+    case ir::DpiTypeKind::kVoid:
+    case ir::DpiTypeKind::kReal:
+    case ir::DpiTypeKind::kShortReal:
+    case ir::DpiTypeKind::kString:
+    case ir::DpiTypeKind::kLogicVec:
+    case ir::DpiTypeKind::kChandle:
+    case ir::DpiTypeKind::kLogicScalar:
+      return false;
+  }
+  return false;
+}
+
+[[nodiscard]] std::string FormatDpiArgTarget(const ir::SimSubprogram& sub, size_t arg_idx) {
+  if (arg_idx < sub.args.size() && !sub.args[arg_idx].name.empty()) {
+    return fmt::format("DPI import '{}' arg '{}'", sub.dpi_c_name, sub.args[arg_idx].name);
+  }
+  return fmt::format("DPI import '{}' arg #{}", sub.dpi_c_name, arg_idx);
+}
+
+}  // namespace
+
+std::vector<DpiArgVal> Kernel::Impl::BuildDpiCallArgs(
+    const ir::SimDesign& design, const StateBuffer& state, const ir::SimSubprogram& sub,
+    const std::vector<ir::IrExprPtr>& args, const std::vector<Logic4>& caller_locals, uint64_t now,
+    uint32_t rec_depth, bool warn_two_state_inputs) {
   std::vector<DpiArgVal> dpi_args;
   dpi_args.reserve(sub.args.size());
   for (size_t i = 0; i < sub.args.size(); ++i) {
     DpiArgVal dv;
+    dv.bits = Logic4::Zero(sub.args[i].width, sub.args[i].is_signed);
     const bool arg_is_real = sub.args[i].is_real ||
                              sub.args[i].dpi_type == ir::DpiTypeKind::kReal ||
                              sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal;
     if (sub.args[i].is_open_array && i < args.size()) {
       (void)MarshalDpiOpenArrayIn(design, state, sub.args[i], *args[i], caller_locals, now,
                                   rec_depth, dv);
+      if (warn_two_state_inputs && sub.args[i].dir != ir::ArgDir::kOutput &&
+          IsTwoStateDpiIntegralType(sub.args[i].dpi_type)) {
+        for (const Logic4& elem : dv.open_array.elements) {
+          if (!elem.IsKnown()) {
+            WarnTwoStateXLoss(design, FormatDpiArgTarget(sub, i), std::nullopt, std::nullopt, elem,
+                              now);
+            break;
+          }
+        }
+      }
     } else if (sub.args[i].dir != ir::ArgDir::kOutput && i < args.size()) {
       const EvalVal av =
           EvalExpr(design, state, *args[i], caller_locals, now, rec_depth + 1, sub.args[i].width);
@@ -522,6 +562,11 @@ std::vector<DpiArgVal> Kernel::Impl::BuildDpiCallArgs(const ir::SimDesign& desig
       dv.is_real = av.is_real || arg_is_real;
       dv.real_val = dv.is_real ? EvalValAsDouble(av) : 0.0;
       dv.str = av.str;
+      if (warn_two_state_inputs && !dv.is_string && !dv.is_real &&
+          IsTwoStateDpiIntegralType(sub.args[i].dpi_type) && !av.logic.IsKnown()) {
+        WarnTwoStateXLoss(design, FormatDpiArgTarget(sub, i), std::nullopt, std::nullopt, av.logic,
+                          now);
+      }
       dv.bits = dv.is_real ? Logic4::FromU64(64, std::bit_cast<uint64_t>(dv.real_val), false)
                            : av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
     } else {
@@ -646,7 +691,9 @@ Status Kernel::Impl::StartOrResumeDpiTaskFiber(
   auto session = owner_kernel_->dpi_->StartImportTaskFiber(sub, scope_path, dpi_args, first_yield);
   if (session == nullptr) {
     // Dispatcher does not require fiber execution; fall back to synchronous DPI call.
-    (void)EvalDpiCall(design, state, sub, args, arg_lvals, procs[pid.Index()].locals, now, 0);
+    // Input 2-state X-loss warnings were already emitted during `BuildDpiCallArgs()` above.
+    (void)EvalDpiCall(design, state, sub, args, arg_lvals, procs[pid.Index()].locals, now, 0,
+                      /*warn_two_state_inputs=*/false);
     return runtime_error.has_value() ? std::unexpected(*runtime_error) : OkStatus();
   }
 

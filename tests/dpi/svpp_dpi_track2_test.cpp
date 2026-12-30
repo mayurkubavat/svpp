@@ -10,8 +10,18 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <string_view>
+
+#ifndef _WIN32
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #include "svpp/dpi/dpi.hpp"
 #include "svpp/frontend/lower.hpp"
@@ -274,5 +284,383 @@ TEST(SvppDpiTrack2Test, ScalarLogicAndBitOpenArrayVecValAsanSafe) {
   ASSERT_TRUE(res.has_value()) << res.error().Format();
   EXPECT_NE(res->stdout_text.find("SC_OA l=10xz b=1010"), std::string::npos) << res->stdout_text;
 }
+
+TEST(SvppDpiTrack2Test, SvDpiVersionReturnsCanonical1800_2005) {
+  // Direct C ABI check (IEEE 1800-2023 Annex I §I.7).
+  ASSERT_NE(svDpiVersion(), nullptr);
+  EXPECT_EQ(std::strcmp(svDpiVersion(), "1800-2005"), 0) << svDpiVersion();
+
+  // Also verify from inside a dynamically loaded C DPI-C library.
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      import "DPI-C" function int c_check_dpi_version_1800_2005();
+      int ok;
+      initial begin
+        ok = c_check_dpi_version_1800_2005();
+        $display("DPI_VER_OK=%0d", ok);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_version.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::dpi::DpiRuntime dpi;
+  ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+  dpi.Attach(*design, kernel);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("DPI_VER_OK=1"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppDpiTrack2Test, XPropWarnTwoStateOnDpiImportInputsAndNotFourState) {
+  // 1. Passing 4-state X/Z to a 2-state DPI import function increments `xprop_2state_losses`.
+  {
+    constexpr std::string_view kSv2sFn = R"sv(
+      module top;
+        import "DPI-C" function int c_xprop_take_2state_int(input int x);
+        logic [31:0] v;
+        int r;
+        initial begin
+          v = 32'h0000_00xx;
+          r = c_xprop_take_2state_int(v);
+          $display("R2S=%0d", r);
+          $finish;
+        end
+      endmodule
+    )sv";
+
+    auto design = svpp::frontend::CompileString("dpi_xprop_2s_fn.sv", std::string(kSv2sFn));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+    svpp::sim::RunOptions opts;
+    opts.xprop.warn_two_state = true;
+    svpp::sim::Kernel kernel(*design, opts);
+    svpp::dpi::DpiRuntime dpi;
+    ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+    dpi.Attach(*design, kernel);
+
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_GT(res->xprop_2state_losses, 0u);
+    EXPECT_NE(res->stdout_text.find("[XPROP-2STATE]"), std::string::npos) << res->stdout_text;
+  }
+
+  // 2. Passing 4-state X/Z to a 2-state DPI import context task increments `xprop_2state_losses`.
+  {
+    constexpr std::string_view kSv2sTask = R"sv(
+      module top;
+        import "DPI-C" context task c_xprop_take_2state_task(input int x, output int y);
+        logic [31:0] v;
+        int y;
+        initial begin
+          v = 32'h0000_00zz;
+          c_xprop_take_2state_task(v, y);
+          $display("T2S=%0d", y);
+          $finish;
+        end
+      endmodule
+    )sv";
+
+    auto design = svpp::frontend::CompileString("dpi_xprop_2s_task.sv", std::string(kSv2sTask));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+    svpp::sim::RunOptions opts;
+    opts.xprop.warn_two_state = true;
+    svpp::sim::Kernel kernel(*design, opts);
+    svpp::dpi::DpiRuntime dpi;
+    ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+    dpi.Attach(*design, kernel);
+
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->xprop_2state_losses, 1u);
+    EXPECT_NE(res->stdout_text.find("[XPROP-2STATE]"), std::string::npos) << res->stdout_text;
+  }
+
+  // 3. Passing 4-state array elements with X to a 2-state open-array formal warns once.
+  {
+    constexpr std::string_view kSv2sOa = R"sv(
+      module top;
+        import "DPI-C" function int c_xprop_take_2state_oa(input int arr[]);
+        logic [31:0] arr[0:1];
+        int s;
+        initial begin
+          arr[0] = 32'h0000_0005;
+          arr[1] = 32'h0000_00xx;
+          s = c_xprop_take_2state_oa(arr);
+          $display("OA2S=%0d", s);
+          $finish;
+        end
+      endmodule
+    )sv";
+
+    auto design = svpp::frontend::CompileString("dpi_xprop_2s_oa.sv", std::string(kSv2sOa));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+    svpp::sim::RunOptions opts;
+    opts.xprop.warn_two_state = true;
+    svpp::sim::Kernel kernel(*design, opts);
+    svpp::dpi::DpiRuntime dpi;
+    ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+    dpi.Attach(*design, kernel);
+
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_GT(res->xprop_2state_losses, 0u);
+    EXPECT_NE(res->stdout_text.find("[XPROP-2STATE]"), std::string::npos) << res->stdout_text;
+  }
+
+  // 4. Passing 4-state X/Z to a 4-state DPI import formal MUST NOT increment `xprop_2state_losses`.
+  {
+    constexpr std::string_view kSv4sFn = R"sv(
+      module top;
+        import "DPI-C" function void c_xprop_take_4state_logic(input logic [31:0] x);
+        logic [31:0] v;
+        initial begin
+          v = 32'h0000_00xx;
+          c_xprop_take_4state_logic(v);
+          $display("R4S_DONE");
+          $finish;
+        end
+      endmodule
+    )sv";
+
+    auto design = svpp::frontend::CompileString("dpi_xprop_4s_fn.sv", std::string(kSv4sFn));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+    svpp::sim::RunOptions opts;
+    opts.xprop.warn_two_state = true;
+    svpp::sim::Kernel kernel(*design, opts);
+    svpp::dpi::DpiRuntime dpi;
+    ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+    dpi.Attach(*design, kernel);
+
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->xprop_2state_losses, 0u);
+    EXPECT_EQ(res->stdout_text.find("[XPROP-2STATE]"), std::string::npos) << res->stdout_text;
+  }
+
+  // 5. Output writeback of 4-state X into a 2-state SV target increments `xprop_2state_losses`.
+  {
+    constexpr std::string_view kSvOutWriteback = R"sv(
+      module top;
+        import "DPI-C" function void c_xprop_write_4state_x(output logic [31:0] out_v);
+        bit [31:0] dst_2s;
+        initial begin
+          c_xprop_write_4state_x(dst_2s);
+          $display("WB2S=%h", dst_2s);
+          $finish;
+        end
+      endmodule
+    )sv";
+
+    auto design =
+        svpp::frontend::CompileString("dpi_xprop_out_2s.sv", std::string(kSvOutWriteback));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+    svpp::sim::RunOptions opts;
+    opts.xprop.warn_two_state = true;
+    svpp::sim::Kernel kernel(*design, opts);
+    svpp::dpi::DpiRuntime dpi;
+    ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+    dpi.Attach(*design, kernel);
+
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_GT(res->xprop_2state_losses, 0u);
+    EXPECT_NE(res->stdout_text.find("[XPROP-2STATE]"), std::string::npos) << res->stdout_text;
+  }
+}
+
+#if !defined(SVPP_MAS_SANDBOX) && !defined(_WIN32) && (defined(__aarch64__) || defined(__x86_64__))
+
+TEST(SvppDpiTrack2Test, StandardCExternExportFunctionAndTaskViaDpiRuntime) {
+  constexpr std::string_view kSv = R"sv(
+    module worker #(parameter int INIT_VAL = 0);
+      int acc;
+      initial acc = INIT_VAL;
+
+      export "DPI-C" sv_cb_mul = function mul_acc;
+      function int mul_acc(input int factor);
+        return acc * factor;
+      endfunction
+
+      export "DPI-C" sv_cb_add_task = task add_acc;
+      task add_acc(input int delta, output int after_val);
+        acc = acc + delta;
+        after_val = acc;
+      endtask
+    endmodule
+
+    module top;
+      worker #(10) u0();
+      worker #(50) u1();
+
+      export "DPI-C" sv_cb_delay_task = task delayed_double;
+      task delayed_double(input int a, output int doubled_out);
+        #5;
+        doubled_out = a * 2;
+      endtask
+
+      export "DPI-C" sv_cb_logic_swap = function logic_swap;
+      function void logic_swap(input logic [7:0] in_v, output logic [7:0] out_v);
+        out_v = {in_v[3:0], in_v[7:4]};
+      endfunction
+
+      import "DPI-C" context function int c_extern_call_scoped_task(
+          input string s0, input string s1, input int delta);
+      import "DPI-C" context task c_extern_call_delay_task(input int val, output int out_val);
+      import "DPI-C" context function void c_extern_call_logic_swap(
+          input logic [7:0] a, output logic [7:0] b);
+      import "DPI-C" function int c_extern_verify_dpi_version();
+
+      int sum_after, delayed_res, ver_ok;
+      logic [7:0] l_in, l_out;
+
+      initial begin
+        #1;
+        ver_ok = c_extern_verify_dpi_version();
+        sum_after = c_extern_call_scoped_task("top.u0", "top.u1", 4);
+        c_extern_call_delay_task(21, delayed_res);
+        l_in = 8'b10xz_01zx;
+        c_extern_call_logic_swap(l_in, l_out);
+        $display("EXT ver=%0d sum=%0d u0=%0d u1=%0d dly=%0d t=%0t swap=%b",
+                 ver_ok, sum_after, u0.acc, u1.acc, delayed_res, $time, l_out);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_extern_export.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  // Order A: `PrepareExportStubs` -> `LoadLibrary` -> `Attach`.
+  {
+    svpp::sim::Kernel kernel(*design);
+    svpp::dpi::DpiRuntime dpi;
+    auto prep = dpi.PrepareExportStubs(*design);
+    ASSERT_TRUE(prep.has_value()) << prep.error().Format();
+    auto lib = dpi.LoadLibrary(SVPP_DPI_EXTERN_EXPORT_LIB_PATH);
+    ASSERT_TRUE(lib.has_value()) << lib.error().Format();
+    // Replacing active stubs while user libraries are loaded must be rejected.
+    EXPECT_FALSE(dpi.PrepareExportStubs(*design).has_value());
+    dpi.Attach(*design, kernel);
+
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    // u0: 10+4=14, u1: 50+12=62 -> sum=76; delayed_double(21)=42, +1=43 at t=6; swap=01zx10xz.
+    EXPECT_NE(res->stdout_text.find("EXT ver=1 sum=76 u0=14 u1=62 dly=43 t=6 swap=01zx10xz"),
+              std::string::npos)
+        << res->stdout_text;
+  }
+
+  // Order B: `Attach` -> `LoadLibrary` (automatic stub preparation when `libs_` is empty).
+  {
+    svpp::sim::Kernel kernel(*design);
+    svpp::dpi::DpiRuntime dpi;
+    dpi.Attach(*design, kernel);
+    auto lib = dpi.LoadLibrary(SVPP_DPI_EXTERN_EXPORT_LIB_PATH);
+    ASSERT_TRUE(lib.has_value()) << lib.error().Format();
+
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("EXT ver=1 sum=76 u0=14 u1=62 dly=43 t=6 swap=01zx10xz"),
+              std::string::npos)
+        << res->stdout_text;
+  }
+}
+
+TEST(SvppDpiTrack2Test, PrepareExportStubsRejectsInvalidCIdentifier) {
+  svpp::ir::SimDesign design;
+  design.dpi_exports.push_back(svpp::ir::SimDpiExport{
+      .c_name = "valid_before_bad",
+      .sv_name = "valid_before_bad",
+      .subprogram_id = 0,
+  });
+  design.dpi_exports.push_back(svpp::ir::SimDpiExport{
+      .c_name = "bad_ident;rm -rf",
+      .sv_name = "bad",
+      .subprogram_id = 1,
+  });
+  svpp::dpi::DpiRuntime dpi;
+  auto st = dpi.PrepareExportStubs(design);
+  EXPECT_FALSE(st.has_value());
+  // Earlier valid export must not have leaked a shim slot when a later identifier is invalid.
+  EXPECT_EQ(dpi.GetExportShim("valid_before_bad"), nullptr);
+}
+
+TEST(SvppDpiTrack2Test, StandardCExternExportViaCliSvLib) {
+  const std::filesystem::path tmp_sv =
+      std::filesystem::temp_directory_path() /
+      ("svpp_cli_dpi_extern_" + std::to_string(static_cast<long>(::getpid())) + ".sv");
+  {
+    std::ofstream ofs(tmp_sv, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.is_open());
+    ofs << R"sv(
+      module top;
+        int acc = 7;
+
+        export "DPI-C" sv_cb_mul = function mul_acc;
+        function int mul_acc(input int factor);
+          return acc * factor;
+        endfunction
+
+        export "DPI-C" sv_cb_add_task = task add_acc;
+        task add_acc(input int delta, output int after_val);
+          acc = acc + delta;
+          after_val = acc;
+        endtask
+
+        export "DPI-C" sv_cb_delay_task = task delayed_double;
+        task delayed_double(input int a, output int doubled_out);
+          #3;
+          doubled_out = a * 2;
+        endtask
+
+        export "DPI-C" sv_cb_logic_swap = function logic_swap;
+        function void logic_swap(input logic [7:0] in_v, output logic [7:0] out_v);
+          out_v = {in_v[3:0], in_v[7:4]};
+        endfunction
+
+        import "DPI-C" context function int c_extern_call_mul(input int x);
+        import "DPI-C" context task c_extern_call_delay_task(input int val, output int out_val);
+        import "DPI-C" function int c_extern_verify_dpi_version();
+
+        int m, d, v;
+        initial begin
+          v = c_extern_verify_dpi_version();
+          m = c_extern_call_mul(6);
+          c_extern_call_delay_task(15, d);
+          $display("CLI_EXT v=%0d m=%0d d=%0d t=%0t", v, m, d, $time);
+          $finish;
+        end
+      endmodule
+    )sv";
+  }
+
+  const std::string cmd = std::string("'") + SVPP_CLI_BIN_PATH + "' -sv_lib '" +
+                          SVPP_DPI_EXTERN_EXPORT_LIB_PATH + "' '" + tmp_sv.string() + "' 2>&1";
+  FILE* pipe = ::popen(cmd.c_str(), "r");
+  ASSERT_NE(pipe, nullptr);
+  std::string output;
+  std::array<char, 256> buf{};
+  while (const size_t n = std::fread(buf.data(), 1, buf.size(), pipe)) {
+    output.append(buf.data(), n);
+  }
+  const int raw_rc = ::pclose(pipe);
+  std::error_code ec;
+  std::filesystem::remove(tmp_sv, ec);
+
+  ASSERT_TRUE(WIFEXITED(raw_rc)) << output;
+  EXPECT_EQ(WEXITSTATUS(raw_rc), 0) << output;
+  EXPECT_NE(output.find("CLI_EXT v=1 m=42 d=31 t=3"), std::string::npos) << output;
+}
+
+#endif
 
 }  // namespace

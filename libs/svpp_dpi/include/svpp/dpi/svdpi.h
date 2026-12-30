@@ -56,7 +56,7 @@ typedef void* svOpenArrayHandle;
 
 /**
  * @brief Returns the IEEE 1800 DPI-C specification version string supported by `sv++`.
- * @return Null-terminated version string (`"1800-2023"`).
+ * @return Null-terminated version string (`"1800-2005"`, per IEEE 1800-2023 Annex I §I.7).
  */
 const char* svDpiVersion(void);
 

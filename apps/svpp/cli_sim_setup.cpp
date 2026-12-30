@@ -76,6 +76,7 @@ svpp::Status BootstrapCliSimSession(svpp::ir::SimDesign& design, const ParsedInp
     if (in.cli_cwd.has_value()) {
       out.dpi.AddSearchRoot(*in.cli_cwd);
     }
+    SVPP_RETURN_IF_ERROR(out.dpi.PrepareExportStubs(design));
     for (const auto& lib : in.sv_libs) {
       SVPP_RETURN_IF_ERROR(out.dpi.LoadLibrary(lib));
     }

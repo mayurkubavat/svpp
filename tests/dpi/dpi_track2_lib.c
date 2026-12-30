@@ -14,8 +14,7 @@ int32_t c_call_scoped_exports(const char* scope0, const char* scope1, int32_t de
   }
 
   /* Verify svGetNameFromScope matches both registered scopes. */
-  if (strcmp(svGetNameFromScope(s0), scope0) != 0 ||
-      strcmp(svGetNameFromScope(s1), scope1) != 0) {
+  if (strcmp(svGetNameFromScope(s0), scope0) != 0 || strcmp(svGetNameFromScope(s1), scope1) != 0) {
     return -101;
   }
 
@@ -205,5 +204,47 @@ void c_open_array_scalar_vecval(svOpenArrayHandle l_arr, svOpenArrayHandle b_arr
     svGetBitArrElem1VecVal(&bv, b_arr, i);
     bv ^= 1u;
     svPutBitArrElem1VecVal(b_arr, &bv, i);
+  }
+}
+
+/* 7. IEEE 1800-2023 Annex I §I.7 `svDpiVersion()` verification helper. */
+int32_t c_check_dpi_version_1800_2005(void) {
+  const char* ver = svDpiVersion();
+  return (ver != NULL && strcmp(ver, "1800-2005") == 0) ? 1 : 0;
+}
+
+/* 8. IEEE 1800-2023 §35.5.6 2-state vs 4-state import argument helpers for `--xprop-warn-2state`.
+ */
+int32_t c_xprop_take_2state_int(int32_t x) {
+  return x + 1;
+}
+
+void c_xprop_take_2state_task(int32_t x, int32_t* out_y) {
+  if (out_y != NULL) {
+    *out_y = x + 2;
+  }
+}
+
+int32_t c_xprop_take_2state_oa(const svOpenArrayHandle h) {
+  int low = svLow(h, 1);
+  int high = svHigh(h, 1);
+  int32_t sum = 0;
+  for (int i = low; i <= high; ++i) {
+    const int32_t* p = (const int32_t*)svGetArrElemPtr1(h, i);
+    if (p != NULL) {
+      sum += *p;
+    }
+  }
+  return sum;
+}
+
+void c_xprop_take_4state_logic(const svLogicVecVal* x) {
+  (void)x;
+}
+
+void c_xprop_write_4state_x(svLogicVecVal* out_v) {
+  if (out_v != NULL) {
+    out_v[0].aval = 0x000000FFu;
+    out_v[0].bval = 0x000000FFu; /* Low byte all X */
   }
 }

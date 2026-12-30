@@ -275,6 +275,14 @@ class DpiRuntime final : public sim::DpiDispatcher {
   /// @param dir Trusted directory whose regular shared-library files may be loaded on restore.
   void AddTrustedCheckpointLibDir(std::filesystem::path dir);
 
+  /// @brief Generates and globally loads native C export trampoline stubs for all
+  ///        `export "DPI-C"` declarations in @p design so user `-sv_lib` libraries can invoke
+  ///        exported SV functions and tasks via standard C `extern` declarations.
+  /// @param design Elaborated simulation design metadata containing `dpi_exports`.
+  /// @return `OkStatus()` on success (or when `design.dpi_exports` is empty), or an error on
+  ///         invalid export identifier or stub compilation/loading failure.
+  [[nodiscard]] Status PrepareExportStubs(const ir::SimDesign& design);
+
   /// @brief Binds all design scopes, registers `export "DPI-C"` callbacks into @p kernel,
   ///        and installs this runtime as `kernel.SetDpiDispatcher(this)`.
   /// @param design Elaborated simulation design metadata.
@@ -322,8 +330,14 @@ class DpiRuntime final : public sim::DpiDispatcher {
   void OnKernelDestroyed() noexcept override { kernel_ = nullptr; }
 
  private:
+  struct ExportStubDeleter {
+    void operator()(void* p) const noexcept;
+  };
+
+  void DetachKernelAndRegistries();
   [[nodiscard]] Result<void*> ResolveImportSymbol(std::string_view c_name) const;
 
+  std::unique_ptr<void, ExportStubDeleter> export_stub_;
   std::vector<DpiLibrary> libs_;
   std::vector<std::string> lib_paths_;
   std::vector<std::filesystem::path> search_roots_;

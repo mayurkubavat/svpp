@@ -1331,7 +1331,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   EvalVal EvalDpiCall(const ir::SimDesign& design, const StateBuffer& state,
                       const ir::SimSubprogram& sub, const std::vector<ir::IrExprPtr>& args,
                       const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
-                      const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth);
+                      const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth,
+                      bool warn_two_state_inputs = true);
   bool MarshalDpiOpenArrayIn(const ir::SimDesign& design, const StateBuffer& state,
                              const ir::SubprogramArgMeta& meta, const ir::IrExpr& arg_expr,
                              const std::vector<Logic4>& caller_locals, uint64_t now,
@@ -1343,7 +1344,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                           const ir::SimSubprogram& sub,
                                           const std::vector<ir::IrExprPtr>& args,
                                           const std::vector<Logic4>& caller_locals, uint64_t now,
-                                          uint32_t rec_depth);
+                                          uint32_t rec_depth, bool warn_two_state_inputs = true);
   std::string_view ResolveDpiCallScope(const ir::SimDesign& design,
                                        const ir::SimSubprogram& sub) const noexcept;
   void WritebackDpiCallOutputs(const ir::SimDesign& design, StateBuffer& state,

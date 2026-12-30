@@ -336,19 +336,27 @@ struct AbiArgReadState {
 
 }  // namespace
 
-void* RegisterExportShimSlot(std::string c_name) {
+std::optional<uint32_t> RegisterExportShimSlotIndex(std::string c_name) {
   auto& reg = ShimReg();
   std::scoped_lock lk(reg.mu);
   if (const auto it = reg.slot_by_name.find(c_name); it != reg.slot_by_name.end()) {
-    return reinterpret_cast<void*>(ShimTable()[it->second]);
+    return it->second;
   }
   if (reg.next_slot >= kMaxExportShims) {
-    return nullptr;
+    return std::nullopt;
   }
   const uint32_t slot = reg.next_slot++;
   reg.names[slot] = c_name;
   reg.slot_by_name.emplace(std::move(c_name), slot);
-  return reinterpret_cast<void*>(ShimTable()[slot]);
+  return slot;
+}
+
+void* RegisterExportShimSlot(std::string c_name) {
+  const auto slot = RegisterExportShimSlotIndex(std::move(c_name));
+  if (!slot.has_value()) {
+    return nullptr;
+  }
+  return reinterpret_cast<void*>(ShimTable()[*slot]);
 }
 
 void* LookupExportShimSlot(std::string_view c_name) noexcept {

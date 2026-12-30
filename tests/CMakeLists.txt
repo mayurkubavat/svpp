@@ -144,13 +144,21 @@ if(APPLE)
   target_link_options(svpp_dpi_track2_lib PRIVATE "-Wl,-undefined,dynamic_lookup")
 endif()
 
+add_library(svpp_dpi_extern_export_lib MODULE dpi/dpi_extern_export_lib.c)
+target_include_directories(svpp_dpi_extern_export_lib PRIVATE "${CMAKE_SOURCE_DIR}/libs/svpp_dpi/include")
+if(APPLE)
+  target_link_options(svpp_dpi_extern_export_lib PRIVATE "-Wl,-undefined,dynamic_lookup")
+endif()
+
 add_executable(svpp_dpi_track2_test dpi/svpp_dpi_track2_test.cpp)
 target_link_libraries(svpp_dpi_track2_test PRIVATE svpp::frontend svpp::sim svpp::dpi GTest::gtest_main)
 set_target_properties(svpp_dpi_track2_test PROPERTIES ENABLE_EXPORTS ON)
 target_compile_definitions(svpp_dpi_track2_test PRIVATE
   SVPP_DPI_TRACK2_LIB_PATH="$<TARGET_FILE:svpp_dpi_track2_lib>"
+  SVPP_DPI_EXTERN_EXPORT_LIB_PATH="$<TARGET_FILE:svpp_dpi_extern_export_lib>"
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
 )
-add_dependencies(svpp_dpi_track2_test svpp_dpi_track2_lib)
+add_dependencies(svpp_dpi_track2_test svpp_dpi_track2_lib svpp_dpi_extern_export_lib svpp)
 svpp_apply_test_cxx(svpp_dpi_track2_test)
 gtest_discover_tests(svpp_dpi_track2_test)
 

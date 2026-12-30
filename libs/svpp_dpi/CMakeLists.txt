@@ -5,6 +5,7 @@ add_library(svpp_dpi STATIC
   src/dpi_open_array_abi.cpp
   src/dpi_fiber_abi.cpp
   src/dpi_export_shims.cpp
+  src/dpi_export_stub_gen.cpp
   src/native_exec_host.cpp
 )
 add_library(svpp::dpi ALIAS svpp_dpi)
@@ -26,3 +27,7 @@ target_link_libraries(svpp_dpi
 )
 
 svpp_apply_strict_cxx(svpp_dpi)
+
+if(SVPP_MAS_SANDBOX)
+  target_compile_definitions(svpp_dpi PRIVATE SVPP_MAS_SANDBOX=1)
+endif()

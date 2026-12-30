@@ -28,32 +28,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalDpiCall(
     const ir::SimDesign& design, const StateBuffer& state, const ir::SimSubprogram& sub,
     const std::vector<ir::IrExprPtr>& args,
     const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
-    const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth) {
-  std::vector<DpiArgVal> dpi_args;
-  dpi_args.reserve(sub.args.size());
-  for (size_t i = 0; i < sub.args.size(); ++i) {
-    DpiArgVal dv;
-    dv.bits = Logic4::Zero(sub.args[i].width, sub.args[i].is_signed);
-    if (sub.args[i].is_open_array && i < args.size()) {
-      (void)MarshalDpiOpenArrayIn(design, state, sub.args[i], *args[i], caller_locals, now,
-                                  rec_depth, dv);
-    } else if (sub.args[i].dir != ir::ArgDir::kOutput && i < args.size()) {
-      const EvalVal av =
-          EvalExpr(design, state, *args[i], caller_locals, now, rec_depth + 1, sub.args[i].width);
-      dv.is_string = av.is_string || (sub.args[i].dpi_type == ir::DpiTypeKind::kString);
-      dv.is_real = av.is_real || (sub.args[i].dpi_type == ir::DpiTypeKind::kReal) ||
-                   (sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal);
-      dv.real_val = dv.is_real ? EvalValAsDouble(av) : 0.0;
-      dv.str = av.str;
-      dv.bits = dv.is_real ? Logic4::FromU64(64, std::bit_cast<uint64_t>(dv.real_val), false)
-                           : av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
-    } else {
-      dv.is_string = (sub.args[i].dpi_type == ir::DpiTypeKind::kString);
-      dv.is_real = (sub.args[i].dpi_type == ir::DpiTypeKind::kReal) ||
-                   (sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal);
-    }
-    dpi_args.push_back(std::move(dv));
-  }
+    const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth,
+    bool warn_two_state_inputs) {
+  std::vector<DpiArgVal> dpi_args = BuildDpiCallArgs(design, state, sub, args, caller_locals, now,
+                                                     rec_depth, warn_two_state_inputs);
 
   // Built-in Accellera UVM 1.2 & 1800.2-2020 cmdline, POSIX regex & HDL backdoor DPI bridge.
   StateBuffer* target_state = (mut_state_for_calls_ != nullptr)

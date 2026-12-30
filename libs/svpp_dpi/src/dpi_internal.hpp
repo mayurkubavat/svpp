@@ -146,6 +146,7 @@ void RetainFiberAbiSymbols() noexcept;
 [[nodiscard]] std::optional<ExportFullEntry> FindScopedExportForAbi(std::string_view name);
 
 /// Allocates/returns a real C function pointer shim slot for `c_name`.
+[[nodiscard]] std::optional<uint32_t> RegisterExportShimSlotIndex(std::string c_name);
 [[nodiscard]] void* RegisterExportShimSlot(std::string c_name);
 [[nodiscard]] void* LookupExportShimSlot(std::string_view c_name) noexcept;
 [[nodiscard]] size_t ExportShimCapacity() noexcept;

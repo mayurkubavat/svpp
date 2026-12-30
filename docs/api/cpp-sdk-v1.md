@@ -56,7 +56,7 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | `svpp_base` | 10 | `SignalLayout`, `ArrayLayout`, `BranchKind`, `StagedBranch`, `StagedWrite`, `StagedArrayWrite`, `PartitionWriteLog`, `DesignLayoutCertificate` ... |
 | `svpp_control` | 1 | `DumpFormat`, `SignalRadix`, `DbState`, `DumpDatabaseInfo`, `WaveDumpManager`, `ControlPolicy`, `ForceMode`, `StopAction` ... |
 | `svpp_crave` | 1 | `CraveBackend`, `CraveOptions` |
-| `svpp_dpi` | 1 | `ScopedOpenArrayHandle`, `BoxDeleter`, `DpiLibrary`, `DpiScopeTable`, `ScopeEntry`, `ExportFullEntry`, `DpiRuntime` |
+| `svpp_dpi` | 1 | `ScopedOpenArrayHandle`, `BoxDeleter`, `DpiLibrary`, `DpiScopeTable`, `ScopeEntry`, `ExportFullEntry`, `DpiRuntime`, `ExportStubDeleter` |
 | `svpp_fc4sc` | 1 | — |
 | `svpp_frontend` | 4 | `IpKeyRequest`, `IpKeyStore`, `ProtectedEnvelopeMeta`, `IpEncryptOptions`, `IpDecryptBufferResult`, `CompilationUnitMode`, `CompileOptions`, `CompileResult` ... |
 | `svpp_ir` | 10 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
