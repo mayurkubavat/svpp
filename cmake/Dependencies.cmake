@@ -324,7 +324,7 @@ if(NOT _svpp_fc4sc_mode MATCHES "^(OFF|0|FALSE|NO)$")
     FetchContent_Declare(
       fc4sc
       GIT_REPOSITORY https://github.com/mayurkubavat/fc4sc.git
-      GIT_TAG 0af871e4027196522e723da43608719cbce31293
+      GIT_TAG 67fd1f1c3b58e042cbad69b0151098d7e02b078c
       GIT_SHALLOW FALSE)
     FetchContent_MakeAvailable(fc4sc)
     if(TARGET FC4SC::fc4sc)
