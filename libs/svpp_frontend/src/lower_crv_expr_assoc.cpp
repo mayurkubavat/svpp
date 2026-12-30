@@ -325,13 +325,15 @@ std::pair<uint32_t, bool> InferCapturedIrExprWS(const ir::IrExpr& e, const ir::S
         } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr>) {
           const auto& sub = design.subprograms[n.subprogram_id];
           return {std::max<uint32_t>(1u, sub.return_width), sub.return_signed};
-        } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrExpr>) {
-          if (const ClassId rc = recv_class(recv_class, n.receiver.get());
-              rc.IsValid() && rc.Index() < design.classes.size()) {
-            const auto& cdef = design.classes[rc.Index()];
-            if (const auto mit = cdef.vtable.find(n.method); mit != cdef.vtable.end()) {
-              const auto& sub = design.subprograms[mit->second];
-              return {std::max<uint32_t>(1u, sub.return_width), sub.return_signed};
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrExpr>>) {
+          if (n != nullptr) {
+            if (const ClassId rc = recv_class(recv_class, n->receiver.get());
+                rc.IsValid() && rc.Index() < design.classes.size()) {
+              const auto& cdef = design.classes[rc.Index()];
+              if (const auto mit = cdef.vtable.find(n->method); mit != cdef.vtable.end()) {
+                const auto& sub = design.subprograms[mit->second];
+                return {std::max<uint32_t>(1u, sub.return_width), sub.return_signed};
+              }
             }
           }
           return {32u, true};

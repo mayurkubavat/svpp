@@ -47,13 +47,6 @@ Result<ir::ConstraintExprPtr> BuildConstraintConcat(const std::vector<ir::Constr
                                                     SourceLoc loc);
 
 namespace {
-
-bool IsArrayQueryFuncName(std::string_view name) noexcept {
-  return name == "$size" || name == "$left" || name == "$right" || name == "$high" ||
-         name == "$low" || name == "$dimensions" || name == "$unpacked_dimensions" ||
-         name == "$increment";
-}
-
 }  // namespace
 
 Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
