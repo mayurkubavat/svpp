@@ -219,8 +219,10 @@ jobs:
               cp: coverpoint sampled_addr { bins hit = {[16:31]}; }
             endgroup
             initial begin
-              pkt p = new();
-              cg c = new();
+              pkt p;
+              cg c;
+              p = new();
+              c = new();
               acc = 8'h2A;
               if (!p.randomize()) $fatal(1, "randomize failed");
               sampled_addr = p.addr;
