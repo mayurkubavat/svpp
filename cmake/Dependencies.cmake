@@ -234,6 +234,9 @@ if(NOT _svpp_crave_mode MATCHES "^(OFF|0|FALSE|NO)$")
       list(APPEND CMAKE_REQUIRED_LIBRARIES Boost::filesystem)
     endif()
     if(MSVC)
+      if(CMAKE_BUILD_TYPE)
+        set(CMAKE_TRY_COMPILE_CONFIGURATION "${CMAKE_BUILD_TYPE}")
+      endif()
       set(CMAKE_REQUIRED_DEFINITIONS -DNOMINMAX -D_CRT_SECURE_NO_WARNINGS)
       set(CMAKE_REQUIRED_FLAGS "/std:c++20 /EHsc /Zc:__cplusplus /bigobj")
     else()
@@ -321,7 +324,7 @@ if(NOT _svpp_fc4sc_mode MATCHES "^(OFF|0|FALSE|NO)$")
     FetchContent_Declare(
       fc4sc
       GIT_REPOSITORY https://github.com/mayurkubavat/fc4sc.git
-      GIT_TAG 0af871e4027196522e723da43608719cbce31293
+      GIT_TAG 67fd1f1c3b58e042cbad69b0151098d7e02b078c
       GIT_SHALLOW FALSE)
     FetchContent_MakeAvailable(fc4sc)
     if(TARGET FC4SC::fc4sc)
@@ -344,6 +347,9 @@ if(NOT _svpp_fc4sc_mode MATCHES "^(OFF|0|FALSE|NO)$")
     endif()
     set(CMAKE_REQUIRED_DEFINITIONS -DFC4SC_NO_GLOBAL_USING)
     if(MSVC)
+      if(CMAKE_BUILD_TYPE)
+        set(CMAKE_TRY_COMPILE_CONFIGURATION "${CMAKE_BUILD_TYPE}")
+      endif()
       set(CMAKE_REQUIRED_FLAGS "/std:c++20 /EHsc /Zc:__cplusplus")
     else()
       set(CMAKE_REQUIRED_FLAGS "-std=c++23")

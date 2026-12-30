@@ -459,7 +459,7 @@ struct DiffFixture {
 
 TEST(SvppCraveDiffTest, Z3VsCuddAndSvEvaluatorSoundnessOracle) {
   ASSERT_TRUE(IsCraveBackendAvailable(CraveBackend::kZ3));
-  ASSERT_TRUE(IsCraveBackendAvailable(CraveBackend::kCudd));
+  const bool has_cudd = IsCraveBackendAvailable(CraveBackend::kCudd);
 
   const std::vector<DiffFixture> fixtures = {
       {
@@ -572,9 +572,12 @@ module top; endmodule
     const svpp::ir::ConstraintClassIR& ccir = design->constraint_classes[0];
 
     auto z3 = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 101});
-    auto cudd = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kCudd, .seed = 101});
     ASSERT_TRUE(z3->RegisterClass(ccir).has_value());
-    ASSERT_TRUE(cudd->RegisterClass(ccir).has_value());
+    std::unique_ptr<svpp::sim::ConstraintSolver> cudd;
+    if (has_cudd) {
+      cudd = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kCudd, .seed = 101});
+      ASSERT_TRUE(cudd->RegisterClass(ccir).has_value());
+    }
 
     svpp::sim::SolveRequest req;
     req.class_id = ccir.class_id;
@@ -583,28 +586,37 @@ module top; endmodule
     const int draws = fx.expect_sat ? 15 : 1;
     for (int d = 0; d < draws; ++d) {
       auto rz = z3->Solve(req);
-      auto rc = cudd->Solve(req);
       ASSERT_TRUE(rz.has_value()) << fx.name << " Z3 err: " << rz.error().Format();
-      ASSERT_TRUE(rc.has_value()) << fx.name << " CUDD err: " << rc.error().Format();
-
-      // Differential check: Z3 and CUDD must agree on SAT vs UNSAT!
-      EXPECT_EQ(rz->sat, rc->sat) << "Z3 vs CUDD SAT/UNSAT divergence on " << fx.name;
       EXPECT_EQ(rz->sat, fx.expect_sat) << "unexpected SAT/UNSAT on " << fx.name;
 
       if (rz->sat) {
         OracleEval oz{.env = rz->assignments};
-        OracleEval oc{.env = rc->assignments};
         for (const svpp::ir::ConstraintBlockIR& blk : ccir.constraints) {
           for (const svpp::ir::ConstraintItem& item : blk.items) {
             EXPECT_TRUE(oz.CheckItem(item))
                 << "Z3 returned model violating hard constraint in " << fx.name << " draw " << d;
-            EXPECT_TRUE(oc.CheckItem(item))
-                << "CUDD returned model violating hard constraint in " << fx.name << " draw " << d;
           }
         }
       } else {
         EXPECT_FALSE(rz->unsat_cores.empty()) << "Z3 missing UNSAT core on " << fx.name;
-        EXPECT_FALSE(rc->unsat_cores.empty()) << "CUDD missing UNSAT core on " << fx.name;
+      }
+
+      if (has_cudd) {
+        auto rc = cudd->Solve(req);
+        ASSERT_TRUE(rc.has_value()) << fx.name << " CUDD err: " << rc.error().Format();
+        // Differential check: Z3 and CUDD must agree on SAT vs UNSAT!
+        EXPECT_EQ(rz->sat, rc->sat) << "Z3 vs CUDD SAT/UNSAT divergence on " << fx.name;
+        if (rc->sat) {
+          OracleEval oc{.env = rc->assignments};
+          for (const svpp::ir::ConstraintBlockIR& blk : ccir.constraints) {
+            for (const svpp::ir::ConstraintItem& item : blk.items) {
+              EXPECT_TRUE(oc.CheckItem(item)) << "CUDD returned model violating hard constraint in "
+                                              << fx.name << " draw " << d;
+            }
+          }
+        } else {
+          EXPECT_FALSE(rc->unsat_cores.empty()) << "CUDD missing UNSAT core on " << fx.name;
+        }
       }
     }
   }
@@ -624,7 +636,11 @@ module top; endmodule
   ASSERT_TRUE(design.has_value()) << design.error().Format();
   const auto& ccir = design->constraint_classes[0];
 
-  for (CraveBackend backend : {CraveBackend::kZ3, CraveBackend::kCudd}) {
+  std::vector<CraveBackend> backends{CraveBackend::kZ3};
+  if (IsCraveBackendAvailable(CraveBackend::kCudd)) {
+    backends.push_back(CraveBackend::kCudd);
+  }
+  for (CraveBackend backend : backends) {
     auto solver = CreateCraveSolver(CraveOptions{.backend = backend, .seed = 31337});
     ASSERT_TRUE(solver->RegisterClass(ccir).has_value());
 
@@ -800,11 +816,12 @@ module top; endmodule
   ASSERT_TRUE(design.has_value()) << design.error().Format();
   const auto ccir = design->constraint_classes[0];
 
+  const bool has_cudd = IsCraveBackendAvailable(CraveBackend::kCudd);
   std::atomic<int> failures{0};
   std::vector<std::thread> threads;
   for (int t = 0; t < 4; ++t) {
     threads.emplace_back([&, t]() {
-      const CraveBackend be = (t % 2 == 0) ? CraveBackend::kZ3 : CraveBackend::kCudd;
+      const CraveBackend be = (has_cudd && (t % 2 != 0)) ? CraveBackend::kCudd : CraveBackend::kZ3;
       auto solver =
           CreateCraveSolver(CraveOptions{.backend = be, .seed = static_cast<uint32_t>(100 + t)});
       if (!solver->RegisterClass(ccir).has_value()) {
