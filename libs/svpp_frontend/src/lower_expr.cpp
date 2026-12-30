@@ -531,19 +531,25 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           // `ConcatIrExpr`!
           const lang::ResolvedType* target_rt = struct_hint;
           lang::ResolvedType resolved_pat_rt;
-          if ((target_rt == nullptr || target_rt->struct_fields.empty()) &&
+          if ((target_rt == nullptr ||
+               (target_rt->struct_fields.empty() &&
+                (!target_rt->is_packed || target_rt->packed_dims.empty()))) &&
               !node.target_type.empty()) {
             lang::DataType pdt;
             pdt.kind = lang::BaseTypeKind::kNamed;
             pdt.type_name = node.target_type;
             pdt.package_name = node.package_scope;
             resolved_pat_rt = ResolveDataTypeFull(pdt, sidx);
-            if (!resolved_pat_rt.struct_fields.empty() || !resolved_pat_rt.unpacked_dims.empty()) {
+            if (!resolved_pat_rt.struct_fields.empty() || !resolved_pat_rt.unpacked_dims.empty() ||
+                (resolved_pat_rt.is_packed && !resolved_pat_rt.packed_dims.empty())) {
               target_rt = &resolved_pat_rt;
             }
           }
-          if (target_rt == nullptr || target_rt->struct_fields.empty() ||
-              !target_rt->unpacked_dims.empty()) {
+          const bool is_agg_pattern_target =
+              target_rt != nullptr && target_rt->unpacked_dims.empty() &&
+              (!target_rt->struct_fields.empty() ||
+               (target_rt->is_packed && !target_rt->packed_dims.empty()));
+          if (!is_agg_pattern_target) {
             // Queue, dynamic array, or unpacked struct assignment pattern (`'{}`, `'{a, b}`).
             ir::CollectionLitIrExpr clit;
             clit.kind = ir::HvlKind::kQueue;
@@ -554,7 +560,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 (target_rt != nullptr && target_rt->kind == lang::BaseTypeKind::kString);
             lang::ResolvedType elem_hint_storage;
             const lang::ResolvedType* item_hint = nullptr;
-            if (target_rt != nullptr && !target_rt->struct_fields.empty()) {
+            if (target_rt != nullptr &&
+                (!target_rt->struct_fields.empty() ||
+                 (target_rt->is_packed && !target_rt->packed_dims.empty()))) {
               elem_hint_storage = *target_rt;
               if (!elem_hint_storage.unpacked_dims.empty()) {
                 elem_hint_storage.unpacked_dims.erase(elem_hint_storage.unpacked_dims.begin());

@@ -295,8 +295,9 @@ Result<ir::IrExprPtr> Lowerer::LowerStructMemberChainRead(StructFieldChain chain
                                                           LocalFrameBuilder* fb,
                                                           const std::string& pkg_ctx,
                                                           SourceLoc loc) {
-  const bool is_real = (chain.leaf_field != nullptr && chain.leaf_field->is_real);
-  const bool is_string = (chain.leaf_field != nullptr && chain.leaf_field->is_string);
+  const bool is_scalar = (chain.leaf_field != nullptr && chain.leaf_field->unpacked_dims.empty());
+  const bool is_real = is_scalar && chain.leaf_field->is_real;
+  const bool is_string = is_scalar && chain.leaf_field->is_string;
   FlattenedStructOffset flat{.static_oob = chain.static_oob, .static_lsb = chain.lsb_offset};
   if (!chain.index_hops.empty() && !flat.static_oob) {
     SVPP_ASSIGN_OR_RETURN(
@@ -364,8 +365,9 @@ Result<ir::IrLvalue> Lowerer::LowerStructMemberChainLval(const StructFieldChain&
   }
   root_lv.is_signed = chain.is_signed;
   root_lv.four_state = chain.four_state;
-  root_lv.is_real = (chain.leaf_field != nullptr && chain.leaf_field->is_real);
-  if (chain.leaf_field != nullptr && chain.leaf_field->is_string) {
+  const bool is_scalar = (chain.leaf_field != nullptr && chain.leaf_field->unpacked_dims.empty());
+  root_lv.is_real = is_scalar && chain.leaf_field->is_real;
+  if (is_scalar && chain.leaf_field->is_string) {
     root_lv.hvl_kind = ir::HvlKind::kString;
   }
   return root_lv;
@@ -634,10 +636,8 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerStructFieldIndexLval(
     return Result<ir::IrLvalue>(std::unexpected(std::move(lv_res).error()));
   }
   ir::IrLvalue lv = std::move(*lv_res);
-  if (!is_leaf) {
-    lv.is_real = false;
-    lv.hvl_kind = ir::HvlKind::kNone;
-  }
+  lv.is_real = is_leaf && lf.is_real;
+  lv.hvl_kind = (is_leaf && lf.is_string) ? ir::HvlKind::kString : ir::HvlKind::kNone;
   if (idxs.size() > nd) {
     if (lv.hvl_kind == ir::HvlKind::kString) {
       return Result<ir::IrLvalue>(std::unexpected(
@@ -676,18 +676,27 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerStructFieldIndexLval(
 
 std::optional<lang::ResolvedType> Lowerer::InferLhsStructTypeOwned(
     const lang::Expr& lhs, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
-  if (const auto chain = TryResolveStructMemberChain(lhs, sidx, fb);
-      chain.has_value() && chain->leaf_field != nullptr && !chain->leaf_field->sub_fields.empty() &&
-      chain->leaf_field->unpacked_dims.empty()) {
+  auto make_field_rt = [](const lang::ResolvedStructField& lf, uint32_t w) {
     lang::ResolvedType rt;
-    rt.kind = lang::BaseTypeKind::kStructPacked;
-    rt.width = chain->leaf_field->width;
-    rt.is_signed = chain->leaf_field->is_signed;
-    rt.is_packed = chain->leaf_field->is_packed;
-    rt.four_state = chain->leaf_field->four_state;
-    rt.is_union = chain->leaf_field->is_union;
-    rt.struct_fields = chain->leaf_field->sub_fields;
+    rt.kind = lf.is_union ? lang::BaseTypeKind::kUnionPacked
+                          : (!lf.sub_fields.empty() ? lang::BaseTypeKind::kStructPacked
+                                                    : lang::BaseTypeKind::kLogic);
+    rt.width = w;
+    rt.is_signed = lf.is_signed;
+    rt.is_packed = lf.is_packed;
+    rt.four_state = lf.four_state;
+    rt.is_union = lf.is_union;
+    rt.packed_elem_width = lf.packed_elem_width;
+    rt.packed_dims = lf.packed_dims;
+    rt.struct_fields = lf.sub_fields;
     return rt;
+  };
+  if (const auto chain = TryResolveStructMemberChain(lhs, sidx, fb);
+      chain.has_value() && chain->leaf_field != nullptr &&
+      chain->leaf_field->unpacked_dims.empty() &&
+      (!chain->leaf_field->sub_fields.empty() ||
+       (chain->leaf_field->is_packed && !chain->leaf_field->packed_dims.empty()))) {
+    return make_field_rt(*chain->leaf_field, chain->leaf_field->width);
   }
   if (std::holds_alternative<lang::IndexExpr>(lhs.node)) {
     size_t depth = 0u;
@@ -698,18 +707,11 @@ std::optional<lang::ResolvedType> Lowerer::InferLhsStructTypeOwned(
     }
     if (const auto chain = TryResolveStructMemberChain(*base, sidx, fb);
         chain.has_value() && chain->leaf_field != nullptr &&
-        !chain->leaf_field->sub_fields.empty() &&
         chain->leaf_field->unpacked_dims.size() == depth &&
-        chain->leaf_field->packed_elem_width > 0u) {
-      lang::ResolvedType rt;
-      rt.kind = lang::BaseTypeKind::kStructPacked;
-      rt.width = chain->leaf_field->packed_elem_width;
-      rt.is_signed = chain->leaf_field->is_signed;
-      rt.is_packed = chain->leaf_field->is_packed;
-      rt.four_state = chain->leaf_field->four_state;
-      rt.is_union = chain->leaf_field->is_union;
-      rt.struct_fields = chain->leaf_field->sub_fields;
-      return rt;
+        chain->leaf_field->packed_elem_width > 0u &&
+        (!chain->leaf_field->sub_fields.empty() ||
+         (chain->leaf_field->is_packed && !chain->leaf_field->packed_dims.empty()))) {
+      return make_field_rt(*chain->leaf_field, chain->leaf_field->packed_elem_width);
     }
     if (const lang::ResolvedType* base_rt = InferBaseStructType(lhs, sidx, fb);
         base_rt != nullptr && !base_rt->packed_dims.empty() && !base_rt->struct_fields.empty()) {

@@ -33,6 +33,7 @@ Logic4 EvalCaseEq(const Logic4& a, const Logic4& b, bool negate);
 Logic4 EvalCaseZEq(const Logic4& a, const Logic4& b);
 Logic4 EvalCaseXEq(const Logic4& a, const Logic4& b);
 Logic4 EvalWildEq(const Logic4& a, const Logic4& b, bool negate);
+Logic4 EvalInsideInclusiveRangeLogic4(const Logic4& lhs, const Logic4& lo, const Logic4& hi);
 Logic4 EvalShift(const Logic4& lhs, const Logic4& rhs, ir::IrBinaryOp op);
 Logic4 EvalUnary(ir::IrUnaryOp op, const Logic4& v);
 Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b);

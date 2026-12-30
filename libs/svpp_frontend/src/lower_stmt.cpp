@@ -277,7 +277,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             SVPP_ASSIGN_OR_RETURN(
                 rhs, LowerCollectionLiteral(*node.rhs, lhs, sidx, fb, pkg_ctx, node.rhs->loc));
           } else {
-            SVPP_ASSIGN_OR_RETURN(rhs, LowerExpr(*node.rhs, sidx, fb, hint, pkg_ctx));
+            SVPP_ASSIGN_OR_RETURN(
+                rhs, LowerAssignRhsExpr(*node.lhs, lhs, *node.rhs, hint, sidx, fb, pkg_ctx));
             if (lhs.hvl_kind == ir::HvlKind::kQueue && rhs != nullptr) {
               if (auto* clit = ir::GetBoxedIf<ir::CollectionLitIrExpr>(rhs->node);
                   clit != nullptr) {

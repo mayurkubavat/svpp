@@ -638,7 +638,13 @@ Status Lowerer::LowerContinuousAssign(size_t sidx, const lang::ContinuousAssignD
 
   SVPP_ASSIGN_OR_RETURN(ir::IrLvalue lhs, LowerLvalue(*ca.lhs, sidx, nullptr));
   const lang::ResolvedType* struct_hint = InferLhsStructType(*ca.lhs, sidx, nullptr);
-  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs, LowerExpr(*ca.rhs, sidx, nullptr, struct_hint, ""));
+  std::optional<lang::ResolvedType> owned_hint;
+  if (struct_hint == nullptr) {
+    owned_hint = InferLhsStructTypeOwned(*ca.lhs, sidx, nullptr);
+    struct_hint = owned_hint.has_value() ? &(*owned_hint) : nullptr;
+  }
+  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs,
+                        LowerAssignRhsExpr(*ca.lhs, lhs, *ca.rhs, struct_hint, sidx, nullptr, ""));
   AddLvalContAssign(ctx.scope_id, std::move(lhs), std::move(rhs), ca.loc);
   if ((!ca.drive_strength.Empty() || !ca_delays.Empty()) && design_.processes.size() > proc_start) {
     const ir::SimProcess& p = design_.processes.back();

@@ -547,5 +547,181 @@ endmodule
   EXPECT_EQ(k.StdoutText(), "POP_CALL=1\n");
 }
 
+TEST(InsideRuntimeTest, CaseInsidePerItemSignednessNoCrossArmContamination) {
+  const std::string out = RunSv("case_inside_per_item_signedness.sv", R"(
+module top;
+  logic signed [3:0] s_sel;
+  logic [3:0] u_sel;
+  int comb_r;
+
+  function automatic int classify_signed(input logic signed [3:0] s);
+    case (s) inside
+      [-2 : 0]: return 1;
+      8'hff:    return 2;
+      default:  return 3;
+    endcase
+  endfunction
+
+  always_comb begin
+    unique case (s_sel) inside
+      8'hff:    comb_r = 99;
+      [-2 : 0]: comb_r = 10;
+      default:  comb_r = 0;
+    endcase
+  end
+
+  initial begin
+    int proc_r, s8_r, u_r, uniq_r;
+    s_sel = -4'sd1;
+    u_sel = 4'hf;
+    #1;
+    case (s_sel) inside
+      [-2 : 0]: proc_r = 1;
+      8'hff:    proc_r = 2;
+      default:  proc_r = 3;
+    endcase
+    case (s_sel) inside
+      8'hff:   s8_r = 1;
+      8'shff:  s8_r = 2;
+      default: s8_r = 3;
+    endcase
+    case (u_sel) inside
+      [-2 : 0]: u_r = 1;
+      default:  u_r = 2;
+    endcase
+    unique case (s_sel) inside
+      8'hff:    uniq_r = 1;
+      [-2 : 0]: uniq_r = 2;
+      default:  uniq_r = 3;
+    endcase
+    $display("R proc=%0d comb=%0d fn=%0d s8=%0d u=%0d uniq=%0d",
+             proc_r, comb_r, classify_signed(s_sel), s8_r, u_r, uniq_r);
+    s_sel = -4'sd5;
+    #1;
+    $display("R2 comb=%0d fn=%0d", comb_r, classify_signed(s_sel));
+  end
+endmodule
+)");
+  EXPECT_EQ(out, "R proc=1 comb=10 fn=1 s8=2 u=2 uniq=2\nR2 comb=0 fn=3\n");
+
+  const auto xdesign = frontend::CompileString("case_inside_xprop_signed.sv", R"(
+module top;
+  logic signed [3:0] sel;
+  logic [3:0] out;
+  always_comb begin
+    case (sel) inside
+      [-2 : 0]: out = 4'd5;
+      8'hff:    out = 4'd9;
+      default:  out = 4'd1;
+    endcase
+  end
+  initial begin
+    sel = 4'b111x;
+    #1;
+    $display("XOUT=%0d", out);
+  end
+endmodule
+)");
+  ASSERT_TRUE(xdesign.has_value()) << xdesign.error().Format();
+  SimOptions sopts;
+  sopts.xprop.mode = XPropMode::kTMerge;
+  Kernel xk(*xdesign, sopts);
+  const auto xr = xk.Run();
+  ASSERT_TRUE(xr.has_value()) << xr.error().Format();
+  EXPECT_EQ(xr->stdout_text, "XOUT=5\n");
+}
+
+TEST(InsideRuntimeTest, CaseInsideEmptyRangeAndXPropWideSignedPatterns) {
+  const std::string out = RunSv("inside_empty_range_mixed_sign.sv", R"(
+module top;
+  logic signed [3:0] s;
+  logic [3:0] x4;
+  logic comb_empty_op, comb_mix_op;
+  int comb_r1, comb_r2;
+
+  always_comb begin
+    comb_empty_op = (x4 inside {[10 : 5]});
+    comb_mix_op   = (s inside {[-4'sd2 : 4'd5]});
+    case (s) inside
+      [4'd5 : 4'sd2]:  comb_r1 = 1;
+      [4'd5 : -4'sd2]: comb_r1 = 2;
+      [-4'sd2 : 4'd5]: comb_r1 = 3;
+      default:         comb_r1 = 4;
+    endcase
+    case (x4) inside
+      [10 : 5]: comb_r2 = 1;
+      default:  comb_r2 = 2;
+    endcase
+  end
+
+  initial begin
+    int proc_r1, proc_r2;
+    logic proc_empty_op, proc_mix_op;
+    s = -4'sd1;
+    x4 = 4'bxxxx;
+    #1;
+    proc_empty_op = (x4 inside {[10 : 5]});
+    proc_mix_op   = (s inside {[-4'sd2 : 4'd5]});
+    case (s) inside
+      [4'd5 : 4'sd2]:  proc_r1 = 1;
+      [4'd5 : -4'sd2]: proc_r1 = 2;
+      [-4'sd2 : 4'd5]: proc_r1 = 3;
+      default:         proc_r1 = 4;
+    endcase
+    case (x4) inside
+      [10 : 5]: proc_r2 = 1;
+      default:  proc_r2 = 2;
+    endcase
+    $display("P %b %b %0d %0d | C %b %b %0d %0d",
+             proc_empty_op, proc_mix_op, proc_r1, proc_r2,
+             comb_empty_op, comb_mix_op, comb_r1, comb_r2);
+  end
+endmodule
+)");
+  EXPECT_EQ(out, "P 0 1 3 2 | C 0 1 3 2\n");
+
+  const auto xdesign = frontend::CompileString("case_inside_xprop_empty_and_cube.sv", R"(
+module top;
+  logic [3:0] x4;
+  logic signed [3:0] s4;
+  logic signed [11:0] w12;
+  logic [3:0] o_empty, o_mix, o_wide;
+
+  always_comb begin
+    case (x4) inside
+      [10 : 5]: o_empty = 4'd9;
+      default:  o_empty = 4'd2;
+    endcase
+    case (s4) inside
+      [4'd5 : 4'sd2]:  o_mix = 4'd8;
+      [-4'sd2 : 4'd5]: o_mix = 4'd5;
+      default:         o_mix = 4'd1;
+    endcase
+    case (w12) inside
+      16'shfffe: o_wide = 4'd3;
+      default:   o_wide = 4'd7;
+    endcase
+  end
+
+  initial begin
+    x4 = 4'bxxxx;
+    s4 = 4'b111x;
+    w12 = 12'bxxxx_xxxx_xxx0;
+    #1;
+    $display("XP e=%0d m=%0d w=%b", o_empty, o_mix, o_wide);
+  end
+endmodule
+)");
+  ASSERT_TRUE(xdesign.has_value()) << xdesign.error().Format();
+  SimOptions sopts;
+  sopts.xprop.mode = XPropMode::kTMerge;
+  Kernel xk(*xdesign, sopts);
+  const auto xr = xk.Run();
+  ASSERT_TRUE(xr.has_value()) << xr.error().Format();
+  // o_empty=2 (empty [10:5] cannot match), o_mix=5 (-2 and -1 both in [-4'sd2:4'd5]),
+  // o_wide merges 4'd3 (0011) and 4'd7 (0111) -> 0x11 (sign bit of w12 is care for 16'shfffe!).
+  EXPECT_EQ(xr->stdout_text, "XP e=2 m=5 w=0x11\n");
+}
+
 }  // namespace
 }  // namespace svpp::sim

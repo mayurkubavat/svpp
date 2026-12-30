@@ -895,4 +895,112 @@ endmodule
                    .has_value());
 }
 
+TEST(SvppTaggedStreamArrayTest, UnpackedStructArrayAndPartialMultiDimMemberPatterns) {
+  const auto res = CompileAndRun(R"sv(
+module top;
+  typedef struct { logic [7:0] x; } inner_t;
+  typedef struct {
+    inner_t sub[2];
+    int mat[2][3];
+    logic [1:0][7:0] p2d;
+  } outer_t;
+  outer_t o, o2, o_cont;
+  assign o_cont.mat[0] = '{11, 22, 33};
+  initial begin
+    int idx;
+    o.sub[0] = '{x: 8'hAA};
+    o.sub[1].x = 8'hBB;
+    o.mat[0] = '{1, 2, 3};
+    o.mat[1] = o.mat[0];
+    o.p2d[1][3] = 1'b1;
+    o2.sub = '{'{x: 8'h12}, '{x: 8'h34}};
+    o2.mat = '{'{4, 5, 6}, '{7, 8, 9}};
+    o2.p2d = '{8'h5A, 8'hC3};
+    idx = 1;
+    o2.mat[idx] = '{default: 7, 2: 99};
+    #1;
+    $display("R1 sub0=%h sub1=%h mat12=%0d p2d=%h", o.sub[0].x, o.sub[1].x, o.mat[1][2], o.p2d);
+    $display("R2 sub=%h,%h m0=%0d,%0d,%0d m1=%0d,%0d,%0d p2d=%h cont=%0d,%0d,%0d",
+             o2.sub[0].x, o2.sub[1].x,
+             o2.mat[0][0], o2.mat[0][1], o2.mat[0][2],
+             o2.mat[1][0], o2.mat[1][1], o2.mat[1][2],
+             o2.p2d,
+             o_cont.mat[0][0], o_cont.mat[0][1], o_cont.mat[0][2]);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "R1 sub0=aa sub1=bb mat12=3 p2d=xXxx\n"
+            "R2 sub=12,34 m0=4,5,6 m1=7,7,99 p2d=5ac3 cont=11,22,33\n");
+}
+
+TEST(SvppTaggedStreamArrayTest, UnpackedStructRealStringArraysAndQueueTernaryPatterns) {
+  const auto res = CompileAndRun(R"sv(
+module top;
+  typedef logic [1:0][7:0] p2d_t;
+  typedef struct {
+    real r_arr[2];
+    string s_arr[2];
+    p2d_t p_arr[2];
+  } bag_t;
+
+  bag_t b1, b2;
+  logic [7:0] q_mod[$];
+  string sq_mod[$];
+  bit cond;
+
+  initial begin
+    logic [7:0] q_loc[$];
+    p2d_t p_lit;
+    b1.r_arr[0] = 3.25;
+    b1.r_arr[1] = 1.5;
+    b1.s_arr[0] = "hi";
+    b1.s_arr[1] = "sv";
+    b1.p_arr = '{'{8'h11, 8'h22}, '{8'h33, 8'h44}};
+    b2.r_arr = b1.r_arr;
+    b2.s_arr = b1.s_arr;
+    p_lit = p2d_t'{8'h5A, 8'hC3};
+
+    cond = 1'b1;
+    q_mod = cond ? '{8'h11, 8'h22} : '{8'h33, 8'h44};
+    q_loc = !cond ? '{8'hAA, 8'hBB} : '{8'hCC, 8'hDD};
+    sq_mod = cond ? '{"alpha", "beta"} : '{"gamma", "delta"};
+
+    $display("BAG r=%.2f,%.2f s=%s,%s p=%h,%h plit=%h",
+             b2.r_arr[0], b2.r_arr[1], b2.s_arr[0], b2.s_arr[1],
+             b1.p_arr[0], b1.p_arr[1], p_lit);
+    $display("Q qm=%0d:%h,%h ql=%0d:%h,%h sq=%s,%s",
+             q_mod.size(), q_mod[0], q_mod[1],
+             q_loc.size(), q_loc[0], q_loc[1],
+             sq_mod[0], sq_mod[1]);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "BAG r=3.25,1.50 s=hi,sv p=1122,3344 plit=5ac3\n"
+            "Q qm=2:11,22 ql=2:cc,dd sq=alpha,beta\n");
+
+  // Illegal subselect writes on real/string elements of unpacked struct arrays must be rejected.
+  EXPECT_FALSE(svpp::frontend::CompileString("bad_struct_real_arr_bit.sv", R"sv(
+module top;
+  typedef struct { real r_arr[2]; } bag_t;
+  bag_t b;
+  initial b.r_arr[0][0] = 1'b1;
+endmodule
+)sv")
+                   .has_value());
+  EXPECT_FALSE(svpp::frontend::CompileString("bad_struct_str_arr_char.sv", R"sv(
+module top;
+  typedef struct { string s_arr[2]; } bag_t;
+  bag_t b;
+  initial b.s_arr[0][0] = 8'h41;
+endmodule
+)sv")
+                   .has_value());
+}
+
 }  // namespace

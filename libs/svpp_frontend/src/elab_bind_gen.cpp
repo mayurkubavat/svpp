@@ -108,6 +108,19 @@ void NormalizeUnnamedGeneratesInItems(std::vector<lang::ModuleItem>& items, uint
   }
 }
 
+void CollectBlockLocalParams(const std::vector<lang::ModuleItem>& items,
+                             std::vector<StashedGenerateBinds::LocalParamInit>& out) {
+  for (const lang::ModuleItem& item : items) {
+    if (const auto* pd = std::get_if<lang::ParamDecl>(&item.node);
+        pd != nullptr && !pd->is_type_param && pd->default_value != nullptr) {
+      out.push_back(StashedGenerateBinds::LocalParamInit{
+          .name = pd->name,
+          .init_expr = CloneAstExpr(pd->default_value.get()),
+      });
+    }
+  }
+}
+
 StashedGenerateBinds::GenStep CloneGenStep(const StashedGenerateBinds::GenStep& s) {
   StashedGenerateBinds::GenStep out;
   out.is_for = s.is_for;
@@ -117,6 +130,13 @@ StashedGenerateBinds::GenStep CloneGenStep(const StashedGenerateBinds::GenStep& 
   out.cond = CloneAstExpr(s.cond.get());
   out.init_expr = CloneAstExpr(s.init_expr.get());
   out.step_expr = CloneAstExpr(s.step_expr.get());
+  out.local_params.reserve(s.local_params.size());
+  for (const auto& lp : s.local_params) {
+    out.local_params.push_back(StashedGenerateBinds::LocalParamInit{
+        .name = lp.name,
+        .init_expr = CloneAstExpr(lp.init_expr.get()),
+    });
+  }
   return out;
 }
 
@@ -145,10 +165,13 @@ void ExtractBindsRecursive(const std::string& mod_name, std::vector<lang::Module
       step.is_else = false;
       step.label = gif->then_label;
       step.cond = CloneAstExpr(gif->cond.get());
+      CollectBlockLocalParams(gif->then_items, step.local_params);
       chain.push_back(std::move(step));
       ExtractBindsRecursive(mod_name, gif->then_items, chain, out);
       chain.back().is_else = true;
       chain.back().label = gif->else_label;
+      chain.back().local_params.clear();
+      CollectBlockLocalParams(gif->else_items, chain.back().local_params);
       ExtractBindsRecursive(mod_name, gif->else_items, chain, out);
       chain.pop_back();
     } else if (auto* gfor = std::get_if<lang::GenerateForDecl>(&item.node); gfor != nullptr) {
@@ -159,6 +182,7 @@ void ExtractBindsRecursive(const std::string& mod_name, std::vector<lang::Module
       step.init_expr = CloneAstExpr(gfor->init_expr.get());
       step.cond = CloneAstExpr(gfor->cond_expr.get());
       step.step_expr = CloneAstExpr(gfor->step_expr.get());
+      CollectBlockLocalParams(gfor->body_items, step.local_params);
       chain.push_back(std::move(step));
       ExtractBindsRecursive(mod_name, gfor->body_items, chain, out);
       chain.pop_back();

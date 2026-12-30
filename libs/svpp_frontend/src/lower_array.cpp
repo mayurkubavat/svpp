@@ -657,19 +657,23 @@ Result<ir::IrExprPtr> Lowerer::LowerArrayFieldDim(const lang::AssignPatternExpr&
   };
 
   auto lower_leaf_elem = [&](const lang::Expr& vexpr, bool from_default) -> Result<ir::IrExprPtr> {
-    if (!field.sub_fields.empty()) {
+    if (!field.sub_fields.empty() || (field.is_packed && !field.packed_dims.empty())) {
       lang::ResolvedType elem_rt;
-      elem_rt.kind = lang::BaseTypeKind::kStructPacked;
+      elem_rt.kind = field.is_union ? lang::BaseTypeKind::kUnionPacked
+                                    : (!field.sub_fields.empty() ? lang::BaseTypeKind::kStructPacked
+                                                                 : lang::BaseTypeKind::kLogic);
       elem_rt.width = field.packed_elem_width;
       elem_rt.is_signed = field.is_signed;
       elem_rt.is_packed = field.is_packed;
       elem_rt.four_state = field.four_state;
       elem_rt.is_union = field.is_union;
+      elem_rt.packed_elem_width = field.packed_elem_width;
+      elem_rt.packed_dims = field.packed_dims;
       elem_rt.struct_fields = field.sub_fields;
       if (const auto* sub_pat = std::get_if<lang::AssignPatternExpr>(&vexpr.node)) {
         return LowerStructAssignPattern(*sub_pat, elem_rt, sidx, fb, pkg_ctx, loc);
       }
-      if (from_default && !field.is_packed && !field.is_union) {
+      if (from_default && !field.sub_fields.empty() && !field.is_packed && !field.is_union) {
         std::optional<lang::ResolvedType> vrt_own;
         const lang::ResolvedType* vrt = resolve_expr_struct(vexpr, vrt_own);
         const bool same_struct = vrt != nullptr && vrt->is_packed == field.is_packed &&

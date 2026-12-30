@@ -860,6 +860,18 @@ class Lowerer {
   std::optional<lang::ResolvedType> InferLhsStructTypeOwned(const lang::Expr& lhs,
                                                             std::optional<size_t> sidx,
                                                             const LocalFrameBuilder* fb) const;
+  std::optional<Result<ir::IrExprPtr>> TryLowerStructFieldAssignPattern(
+      const lang::Expr& lhs, const lang::AssignPatternExpr& pat, std::optional<size_t> sidx,
+      LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc);
+  std::optional<lang::ResolvedType> InferHvlCollectionHint(const lang::Expr& lhs_expr,
+                                                           const ir::IrLvalue& lhs,
+                                                           std::optional<size_t> sidx,
+                                                           const LocalFrameBuilder* fb) const;
+  Result<ir::IrExprPtr> LowerAssignRhsExpr(const lang::Expr& lhs_expr, const ir::IrLvalue& lhs,
+                                           const lang::Expr& rhs_expr,
+                                           const lang::ResolvedType* struct_hint,
+                                           std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                           const std::string& pkg_ctx);
   const lang::ResolvedType* InferBaseStructType(const lang::Expr& expr, std::optional<size_t> sidx,
                                                 const LocalFrameBuilder* fb) const;
   void AttachFormatPrintInfo(ir::IrExpr& arg, const lang::Expr& source, std::optional<size_t> sidx,

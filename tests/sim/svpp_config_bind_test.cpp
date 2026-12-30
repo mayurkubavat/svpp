@@ -937,4 +937,81 @@ TEST_F(SvppConfigBindTest, LibFilesFullPipelineTimescaleCelldefineInterfacePortA
   EXPECT_EQ(res->stdout_text, "LIB_PIPE leaf=41 used=43\n");
 }
 
+TEST_F(SvppConfigBindTest, GenerateNestedBindResolvesLocalparamsAndEnclosingParams) {
+  ScopedTempDir tmp("gen_bind_lp");
+  const auto sv_for = tmp.WriteFile("for_bind_lp.sv", R"sv(
+    module leaf; endmodule
+    module chk #(parameter int P = 0) (input int v);
+      initial $display("CHK %m P=%0d v=%0d", P, v);
+    endmodule
+    module top;
+      parameter int BASE = 100;
+      for (genvar i = 0; i < 2; i++) begin : g
+        localparam int LP = BASE + i;
+        leaf u_leaf();
+        bind u_leaf chk #(.P(LP)) u_chk(.v(LP));
+      end
+    endmodule
+  )sv");
+  const auto r1 = RunSvFiles({sv_for});
+  ASSERT_TRUE(r1.has_value()) << r1.error().Format();
+  EXPECT_EQ(r1->stdout_text,
+            "CHK top.g[0].u_leaf.u_chk P=100 v=100\n"
+            "CHK top.g[1].u_leaf.u_chk P=101 v=101\n");
+
+  const auto sv_nested = tmp.WriteFile("nested_bind_lp.sv", R"sv(
+    module leaf #(parameter int SH = 77) (input int sig);
+    endmodule
+    module chk #(parameter int P = 0, parameter int S = 0) (input int v, input int sig_in);
+      initial begin
+        #1;
+        $display("CHK %m P=%0d S=%0d v=%0d sig=%0d", P, S, v, sig_in);
+      end
+    endmodule
+    module top;
+      parameter int BASE = 16;
+      parameter int SH = 999;
+      parameter int sig = 888;
+      localparam int OFF = 5;
+      for (genvar i = 0; i < 2; i++) begin : g
+        localparam int LP1 = BASE + i;
+        if (LP1 > 16) begin : hi
+          localparam int W = $clog2(BASE);
+          localparam int LP2 = LP1 + W + OFF;
+          leaf u_leaf(.sig(42));
+          bind u_leaf chk #(.P(LP2), .S(SH)) u_chk(.v(LP1 - BASE), .sig_in(sig));
+        end
+      end
+    endmodule
+  )sv");
+  const auto r2 = RunSvFiles({sv_nested});
+  ASSERT_TRUE(r2.has_value()) << r2.error().Format();
+  EXPECT_EQ(r2->stdout_text, "CHK top.g[1].hi.u_leaf.u_chk P=26 S=77 v=1 sig=42\n");
+
+  // IEEE 1800-2023 §23.11: target-scope params, enum constants, and ports take precedence
+  // even when their names collide with enclosing `genvar` or generate-block `localparam`.
+  const auto sv_shadow = tmp.WriteFile("bind_target_precedence.sv", R"sv(
+    module leaf #(parameter int LP = 55) (input int i);
+      typedef enum int { EV = 88 } e_t;
+    endmodule
+    module chk #(parameter int P1 = 0, parameter int P2 = 0) (input int v1, input int v2);
+      initial begin
+        #1;
+        $display("SHAD %m P1=%0d P2=%0d v1=%0d v2=%0d", P1, P2, v1, v2);
+      end
+    endmodule
+    module top;
+      parameter int EV = 999;
+      for (genvar i = 0; i < 1; i++) begin : g
+        localparam int LP = 111;
+        leaf u_leaf(.i(777));
+        bind u_leaf chk #(.P1(LP), .P2(EV)) u_chk(.v1(i), .v2(LP));
+      end
+    endmodule
+  )sv");
+  const auto r3 = RunSvFiles({sv_shadow});
+  ASSERT_TRUE(r3.has_value()) << r3.error().Format();
+  EXPECT_EQ(r3->stdout_text, "SHAD top.g[0].u_leaf.u_chk P1=55 P2=88 v1=777 v2=55\n");
+}
+
 }  // namespace

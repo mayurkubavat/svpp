@@ -1184,10 +1184,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                               const std::vector<Logic4>& locals, uint32_t& ctx_w,
                               bool& all_signed) const;
   bool EvalCaseInsidePatternMatch(const ir::SimDesign& design, const StateBuffer& state,
-                                  const EvalVal& sel_raw, const EvalVal& sel_cmp,
-                                  const ir::IrExpr& pat, const std::vector<Logic4>& locals,
-                                  uint64_t now, uint32_t rec_depth, uint32_t ctx_w,
-                                  bool all_signed);
+                                  const EvalVal& sel_raw, const ir::IrExpr& pat,
+                                  const std::vector<Logic4>& locals, uint64_t now,
+                                  uint32_t rec_depth);
   CaseSelectResult EvalCaseSelect(const ir::SimDesign& design, const StateBuffer& state,
                                   const ir::CaseIrStmt& stmt, const std::vector<Logic4>& locals,
                                   uint64_t now, uint32_t rec_depth);

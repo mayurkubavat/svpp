@@ -165,11 +165,16 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
                                                        const LocalFrameBuilder* fb) const {
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
     if (fb != nullptr) {
-      if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
-        return &tit->second;
-      }
-      if (const auto stit = fb->static_types.find(id->name); stit != fb->static_types.end()) {
-        return &stit->second;
+      const auto lit = fb->slot_by_name.find(id->name);
+      const bool is_hvl_local =
+          lit != fb->slot_by_name.end() && (*fb->slots)[lit->second].hvl_kind != ir::HvlKind::kNone;
+      if (!is_hvl_local) {
+        if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
+          return &tit->second;
+        }
+        if (const auto stit = fb->static_types.find(id->name); stit != fb->static_types.end()) {
+          return &stit->second;
+        }
       }
     }
     if (current_class_.IsValid() && current_class_.Index() < class_field_types_.size()) {
@@ -186,8 +191,16 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
       }
     }
     if (sidx.has_value()) {
-      if (const auto* st = LookupScopeSignalType(*sidx, id->name); st != nullptr) {
-        return st;
+      const ScopeBinding b = LookupScopeBinding(*sidx, id->name);
+      if (b.signal.has_value()) {
+        if (design_.signals[b.signal->Index()].hvl_kind == ir::HvlKind::kNone &&
+            b.type != nullptr) {
+          return b.type;
+        }
+      } else if (!b.array.has_value()) {
+        if (const auto* st = LookupScopeSignalType(*sidx, id->name); st != nullptr) {
+          return st;
+        }
       }
       if (scopes_[*sidx].elab != nullptr) {
         if (const auto* pt = scopes_[*sidx].elab->FindParamType(id->name); pt != nullptr) {
@@ -312,6 +325,32 @@ const lang::ResolvedType* Lowerer::InferLhsStructType(const lang::Expr& lhs,
                                                       std::optional<size_t> sidx,
                                                       const LocalFrameBuilder* fb) const {
   return InferBaseStructType(lhs, sidx, fb);
+}
+
+std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerStructFieldAssignPattern(
+    const lang::Expr& lhs, const lang::AssignPatternExpr& pat, std::optional<size_t> sidx,
+    LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc) {
+  size_t depth = 0u;
+  const lang::Expr* base = &lhs;
+  while (const auto* inner = std::get_if<lang::IndexExpr>(&base->node)) {
+    ++depth;
+    base = inner->base.get();
+  }
+  const auto chain = TryResolveStructMemberChain(*base, sidx, fb);
+  if (!chain.has_value() || chain->leaf_field == nullptr) {
+    return std::nullopt;
+  }
+  const lang::ResolvedStructField& lf = *chain->leaf_field;
+  if (!lf.unpacked_dims.empty() && depth < lf.unpacked_dims.size() && lf.packed_elem_width > 0u) {
+    for (const lang::ResolvedUnpackedDim& d : lf.unpacked_dims) {
+      if ((d.kind != lang::RangeDim::Kind::kRange && d.kind != lang::RangeDim::Kind::kSize) ||
+          d.count == 0u) {
+        return std::nullopt;
+      }
+    }
+    return LowerArrayFieldDim(pat, lf, depth, sidx, fb, pkg_ctx, loc);
+  }
+  return std::nullopt;
 }
 
 namespace {
@@ -478,11 +517,15 @@ Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatter
       lang::ResolvedType sub_hint;
       sub_hint.width = f.width;
       sub_hint.is_signed = f.is_signed;
+      sub_hint.is_packed = f.is_packed;
       sub_hint.four_state = f.four_state;
+      sub_hint.is_union = f.is_union;
+      sub_hint.packed_elem_width = f.packed_elem_width;
+      sub_hint.packed_dims = f.packed_dims;
       sub_hint.struct_fields = f.sub_fields;
-      SVPP_ASSIGN_OR_RETURN(
-          lowered,
-          LowerExpr(*fexpr, sidx, fb, f.sub_fields.empty() ? nullptr : &sub_hint, pkg_ctx));
+      const bool use_hint = !f.sub_fields.empty() || (f.is_packed && !f.packed_dims.empty());
+      SVPP_ASSIGN_OR_RETURN(lowered,
+                            LowerExpr(*fexpr, sidx, fb, use_hint ? &sub_hint : nullptr, pkg_ctx));
       // Explicitly convert real struct fields or resize integer fields to exact bit width!
       if (f.is_real) {
         lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{

@@ -60,7 +60,13 @@ Result<ir::IrExprPtr> Lowerer::LowerAssignmentExpr(const lang::AssignExpr& node,
         loc));
   }
   const auto* hint = InferLhsStructType(*node.lhs, sidx, fb);
-  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs, LowerExpr(*node.rhs, sidx, fb, hint, pkg_ctx));
+  std::optional<lang::ResolvedType> owned_hint;
+  if (hint == nullptr) {
+    owned_hint = InferLhsStructTypeOwned(*node.lhs, sidx, fb);
+    hint = owned_hint.has_value() ? &(*owned_hint) : nullptr;
+  }
+  SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs,
+                        LowerAssignRhsExpr(*node.lhs, lhs, *node.rhs, hint, sidx, fb, pkg_ctx));
   if (node.compound_op) {
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr read, LowerExpr(*node.lhs, sidx, fb, nullptr, pkg_ctx));
     rhs = std::make_unique<ir::IrExpr>(
@@ -73,6 +79,87 @@ Result<ir::IrExprPtr> Lowerer::LowerAssignmentExpr(const lang::AssignExpr& node,
       ir::IrExpr{.node = ir::AssignmentIrExpr{.lhs = std::make_unique<ir::IrLvalue>(std::move(lhs)),
                                               .rhs = std::move(rhs)},
                  .loc = loc});
+}
+
+std::optional<lang::ResolvedType> Lowerer::InferHvlCollectionHint(
+    const lang::Expr& lhs_expr, const ir::IrLvalue& lhs, std::optional<size_t> sidx,
+    const LocalFrameBuilder* fb) const {
+  if (lhs.hvl_kind != ir::HvlKind::kQueue && lhs.hvl_kind != ir::HvlKind::kDynArray) {
+    return std::nullopt;
+  }
+  const lang::ResolvedType* base_rt = nullptr;
+  if (const auto* id = std::get_if<lang::IdentExpr>(&lhs_expr.node); id != nullptr) {
+    if (fb != nullptr) {
+      if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
+        base_rt = &tit->second;
+      } else if (const auto stit = fb->static_types.find(id->name);
+                 stit != fb->static_types.end()) {
+        base_rt = &stit->second;
+      }
+    }
+    if (base_rt == nullptr && current_class_.IsValid() &&
+        current_class_.Index() < class_field_types_.size()) {
+      if (const auto cfit = class_field_types_[current_class_.Index()].find(id->name);
+          cfit != class_field_types_[current_class_.Index()].end()) {
+        base_rt = &cfit->second;
+      }
+    }
+    if (base_rt == nullptr && sidx.has_value()) {
+      base_rt = LookupScopeSignalType(*sidx, id->name);
+    }
+  } else if (const auto* mem = std::get_if<lang::MemberExpr>(&lhs_expr.node);
+             mem != nullptr && mem->base != nullptr) {
+    const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+    if (cdef == nullptr) {
+      cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
+    }
+    if (cdef != nullptr && cdef->id.Index() < class_field_types_.size()) {
+      if (const auto cfit = class_field_types_[cdef->id.Index()].find(mem->member);
+          cfit != class_field_types_[cdef->id.Index()].end()) {
+        base_rt = &cfit->second;
+      }
+    }
+    if (base_rt == nullptr) {
+      if (const ScopeBinding b = ResolveHierOrIfaceMemberBinding(*mem->base, mem->member, sidx, fb);
+          b.type != nullptr) {
+        base_rt = b.type;
+      }
+    }
+  }
+  lang::ResolvedType rt;
+  if (base_rt != nullptr) {
+    rt = *base_rt;
+  } else {
+    rt.width = lhs.width;
+    rt.is_signed = lhs.is_signed;
+    rt.four_state = lhs.four_state;
+  }
+  if (rt.unpacked_dims.empty()) {
+    lang::ResolvedUnpackedDim ud;
+    ud.kind = (lhs.hvl_kind == ir::HvlKind::kQueue) ? lang::RangeDim::Kind::kQueue
+                                                    : lang::RangeDim::Kind::kDynamic;
+    rt.unpacked_dims.push_back(ud);
+  }
+  return rt;
+}
+
+Result<ir::IrExprPtr> Lowerer::LowerAssignRhsExpr(const lang::Expr& lhs_expr,
+                                                  const ir::IrLvalue& lhs,
+                                                  const lang::Expr& rhs_expr,
+                                                  const lang::ResolvedType* struct_hint,
+                                                  std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                                  const std::string& pkg_ctx) {
+  if (lhs.hvl_kind == ir::HvlKind::kNone) {
+    if (const auto* pat = std::get_if<lang::AssignPatternExpr>(&rhs_expr.node); pat != nullptr) {
+      if (auto sf =
+              TryLowerStructFieldAssignPattern(lhs_expr, *pat, sidx, fb, pkg_ctx, rhs_expr.loc)) {
+        return std::move(*sf);
+      }
+    }
+    return LowerExpr(rhs_expr, sidx, fb, struct_hint, pkg_ctx);
+  }
+  std::optional<lang::ResolvedType> hvl_hint = InferHvlCollectionHint(lhs_expr, lhs, sidx, fb);
+  return LowerExpr(rhs_expr, sidx, fb, hvl_hint.has_value() ? &(*hvl_hint) : nullptr, pkg_ctx);
 }
 
 }  // namespace svpp::frontend::detail

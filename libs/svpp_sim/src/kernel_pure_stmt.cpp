@@ -310,42 +310,29 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
             EvalPureStmt(ctx, *node.else_branch);
           }
         } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
-          const PureTypeInfo sel_info = InferPureTypeInfo(ctx, *node.selector);
-          uint32_t ctx_w = sel_info.width;
-          bool all_signed = sel_info.is_signed;
-          for (const ir::CaseIrItem& item : node.items) {
-            if (item.is_default) {
-              continue;
-            }
-            for (const ir::IrExprPtr& pat : item.patterns) {
-              if (const auto* rp = std::get_if<ir::InsideIrExpr>(&pat->node);
-                  rp != nullptr && rp->value == nullptr) {
-                for (const ir::InsideIrRange& r : rp->ranges) {
-                  if (r.is_tol_plus_minus || r.is_tol_plus_pct) {
-                    continue;
-                  }
-                  if (r.low != nullptr) {
-                    const PureTypeInfo li = InferPureTypeInfo(ctx, *r.low);
-                    ctx_w = std::max(ctx_w, li.width);
-                    all_signed = all_signed && li.is_signed;
-                  }
-                  if (r.high != nullptr) {
-                    const PureTypeInfo hi = InferPureTypeInfo(ctx, *r.high);
-                    ctx_w = std::max(ctx_w, hi.width);
-                    all_signed = all_signed && hi.is_signed;
-                  }
-                }
+          uint32_t ctx_w = 1;
+          bool all_signed = false;
+          if (node.kind != ir::IrCaseKind::kCaseInside) {
+            const PureTypeInfo sel_info = InferPureTypeInfo(ctx, *node.selector);
+            ctx_w = sel_info.width;
+            all_signed = sel_info.is_signed;
+            for (const ir::CaseIrItem& item : node.items) {
+              if (item.is_default) {
                 continue;
               }
-              const PureTypeInfo pi = InferPureTypeInfo(ctx, *pat);
-              ctx_w = std::max(ctx_w, pi.width);
-              all_signed = all_signed && pi.is_signed;
+              for (const ir::IrExprPtr& pat : item.patterns) {
+                const PureTypeInfo pi = InferPureTypeInfo(ctx, *pat);
+                ctx_w = std::max(ctx_w, pi.width);
+                all_signed = all_signed && pi.is_signed;
+              }
             }
           }
           const Logic4 sel_raw = (node.kind == ir::IrCaseKind::kCaseInside)
                                      ? EvalPureExpr(ctx, *node.selector)
                                      : EvalPureExpr(ctx, *node.selector, ctx_w, all_signed);
-          const Logic4 sel_cmp = sel_raw.Resize(std::max(ctx_w, sel_raw.Width()), all_signed);
+          const Logic4 sel_cmp = (node.kind == ir::IrCaseKind::kCaseInside)
+                                     ? sel_raw
+                                     : sel_raw.Resize(std::max(ctx_w, sel_raw.Width()), all_signed);
 
           const bool check_qual =
               (node.qualifier != ir::IrBranchQualifier::kNone && !ctx.in_pure_func);
@@ -372,7 +359,14 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
                 if (const auto* rp = std::get_if<ir::InsideIrExpr>(&pat->node);
                     rp != nullptr && rp->value == nullptr) {
                   for (const ir::InsideIrRange& r : rp->ranges) {
-                    if (r.low == nullptr || r.high == nullptr) {
+                    if (r.low == nullptr) {
+                      continue;
+                    }
+                    if (r.high == nullptr) {
+                      if (EvalWildEq(sel_raw, EvalPureExpr(ctx, *r.low), false).IsTrue()) {
+                        eq = true;
+                        break;
+                      }
                       continue;
                     }
                     if (r.is_tol_plus_minus || r.is_tol_plus_pct) {
@@ -384,22 +378,16 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
                       }
                       continue;
                     }
-                    const Logic4 lo = EvalPureExpr(ctx, *r.low, ctx_w, all_signed);
-                    const Logic4 hi = EvalPureExpr(ctx, *r.high, ctx_w, all_signed);
-                    const uint32_t w = std::max({sel_cmp.Width(), lo.Width(), hi.Width()});
-                    const Logic4 ge = EvalBinary(ir::IrBinaryOp::kGe, sel_cmp.Resize(w, all_signed),
-                                                 lo.Resize(w, all_signed));
-                    const Logic4 le = EvalBinary(ir::IrBinaryOp::kLe, sel_cmp.Resize(w, all_signed),
-                                                 hi.Resize(w, all_signed));
-                    if (EvalBinary(ir::IrBinaryOp::kLogAnd, ge, le).IsTrue()) {
+                    const Logic4 lo = EvalPureExpr(ctx, *r.low);
+                    const Logic4 hi = EvalPureExpr(ctx, *r.high);
+                    if (EvalInsideInclusiveRangeLogic4(sel_raw, lo, hi).IsTrue()) {
                       eq = true;
                       break;
                     }
                   }
                 } else {
-                  Logic4 pv = EvalPureExpr(ctx, *pat, ctx_w, all_signed);
-                  pv = pv.Resize(std::max(ctx_w, pv.Width()), all_signed);
-                  eq = EvalWildEq(sel_cmp, pv, false).IsTrue();
+                  const Logic4 pv = EvalPureExpr(ctx, *pat);
+                  eq = EvalWildEq(sel_raw, pv, false).IsTrue();
                 }
               } else {
                 Logic4 pv = EvalPureExpr(ctx, *pat, ctx_w, all_signed);

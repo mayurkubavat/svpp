@@ -215,6 +215,21 @@ Logic4 EvalWildEq(const Logic4& a, const Logic4& b, bool negate) {
   return Bool1(!negate);
 }
 
+Logic4 EvalInsideInclusiveRangeLogic4(const Logic4& lhs, const Logic4& lo, const Logic4& hi) {
+  if (lo.IsKnown() && hi.IsKnown()) {
+    const uint32_t bound_w = std::max(lo.Width(), hi.Width()) + 1u;
+    if (EvalBinary(ir::IrBinaryOp::kGt, lo.Resize(bound_w, true), hi.Resize(bound_w, true))
+            .IsTrue()) {
+      return Bool1(false);
+    }
+  }
+  const uint32_t w_lo = std::max(lhs.Width(), lo.Width()) + 1u;
+  const uint32_t w_hi = std::max(lhs.Width(), hi.Width()) + 1u;
+  const Logic4 ge = EvalBinary(ir::IrBinaryOp::kGe, lhs.Resize(w_lo, true), lo.Resize(w_lo, true));
+  const Logic4 le = EvalBinary(ir::IrBinaryOp::kLe, lhs.Resize(w_hi, true), hi.Resize(w_hi, true));
+  return EvalBinary(ir::IrBinaryOp::kLogAnd, ge, le);
+}
+
 namespace {
 
 bool IsKnownZero(const Logic4& v) noexcept {

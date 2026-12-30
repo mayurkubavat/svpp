@@ -36,6 +36,10 @@ namespace svpp::frontend::detail {
 /// Stashed generate-nested `bind` items removed prior to Pass 1 elaboration and
 /// expanded into concrete unit-level `BindDecl`s once instance parameters are resolved.
 struct StashedGenerateBinds {
+  struct LocalParamInit {
+    std::string name;
+    lang::ExprPtr init_expr;
+  };
   struct GenStep {
     bool is_for = false;
     bool is_else = false;  ///< For `GenerateIfDecl`: `false` = then branch, `true` = else branch.
@@ -44,6 +48,7 @@ struct StashedGenerateBinds {
     lang::ExprPtr cond;
     lang::ExprPtr init_expr;
     lang::ExprPtr step_expr;
+    std::vector<LocalParamInit> local_params;
   };
   struct Entry {
     std::string owner_module_name;

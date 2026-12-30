@@ -154,6 +154,27 @@ std::optional<int64_t> EvalGenConstI64(const lang::Expr* e, const IntEnv& env) {
           }
           return (*c != 0) ? EvalGenConstI64(node.then_expr.get(), env)
                            : EvalGenConstI64(node.else_expr.get(), env);
+        } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
+          if (node.callee != nullptr && node.args.size() == 1u) {
+            if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
+                cid != nullptr && cid->name == "$clog2") {
+              const auto v = EvalGenConstI64(node.args[0].get(), env);
+              if (!v.has_value() || *v < 0) {
+                return std::nullopt;
+              }
+              if (*v <= 1) {
+                return 0;
+              }
+              uint64_t rem = static_cast<uint64_t>(*v) - 1u;
+              int64_t bits = 0;
+              while (rem > 0u) {
+                rem >>= 1u;
+                ++bits;
+              }
+              return bits;
+            }
+          }
+          return std::nullopt;
         } else {
           return std::nullopt;
         }
@@ -269,6 +290,16 @@ void FillInstanceIntEnv(const lang::ElaboratedInstance& inst, const lang::Elabor
   }
 }
 
+void ApplyStepLocalParams(const StashedGenerateBinds::GenStep& step, IntEnv& env,
+                          IntEnv& gen_locals) {
+  for (const auto& lp : step.local_params) {
+    if (const auto val = EvalGenConstI64(lp.init_expr.get(), env); val.has_value()) {
+      env.insert_or_assign(lp.name, *val);
+      gen_locals.insert_or_assign(lp.name, *val);
+    }
+  }
+}
+
 bool UnitAlreadyHasBind(const lang::CompilationUnit& cu, const lang::BindDecl& cand) {
   for (const lang::ModuleItem& ui : cu.unit_items) {
     if (const auto* bd = std::get_if<lang::BindDecl>(&ui.node); bd != nullptr) {
@@ -342,13 +373,53 @@ bool MaterializeGenerateNestedBinds(const lang::ElaboratedDesign& elab,
             }
           }
 
-          // Substitute active genvars in port_conns, and both genvars + non-shadowed enclosing
-          // params in param_overrides.
+          // IEEE 1800-2023 §23.11: identifiers in `bind` parameter overrides and port connections
+          // resolve in the target scope first; unconditionally exclude target-scope declarations.
           IntEnv param_subst = cur_env;
+          IntEnv port_subst = cur_env;
+          auto erase_target_inst_names = [&](const lang::ElaboratedInstance& tgt) {
+            for (const auto& [tp_name, _] : tgt.Params()) {
+              param_subst.erase(tp_name);
+              port_subst.erase(tp_name);
+            }
+            for (const auto& [ec_name, _] : tgt.EnumConstants()) {
+              param_subst.erase(ec_name);
+              port_subst.erase(ec_name);
+            }
+            for (const auto& p : tgt.Body().ports) {
+              port_subst.erase(p.name);
+            }
+            for (const auto& s : tgt.Body().signals) {
+              port_subst.erase(s.name);
+            }
+          };
           if (const auto tit = inst_by_path.find(resolved_target); tit != inst_by_path.end()) {
-            for (const auto& [tp_name, _] : tit->second->Params()) {
-              if (!cur_genvars.contains(tp_name)) {
-                param_subst.erase(tp_name);
+            erase_target_inst_names(*tit->second);
+          } else if (is_mod_target) {
+            for (const lang::ElaboratedInstance* ti : all_insts) {
+              if (ti->module_name == resolved_target ||
+                  StripLibMangle(ti->module_name) == resolved_target) {
+                erase_target_inst_names(*ti);
+              }
+            }
+            for (const lang::ModuleDecl& m : cu.modules) {
+              if (m.name == resolved_target || StripLibMangle(m.name) == resolved_target) {
+                for (const auto& p : m.params) {
+                  param_subst.erase(p.name);
+                  port_subst.erase(p.name);
+                }
+                for (const auto& pt : m.ports) {
+                  port_subst.erase(pt.name);
+                }
+                for (const auto& it : m.items) {
+                  if (const auto* pd = std::get_if<lang::ParamDecl>(&it.node); pd != nullptr) {
+                    param_subst.erase(pd->name);
+                    port_subst.erase(pd->name);
+                  } else if (const auto* vd = std::get_if<lang::VarDecl>(&it.node); vd != nullptr) {
+                    port_subst.erase(vd->name);
+                  }
+                }
+                break;
               }
             }
           }
@@ -377,7 +448,7 @@ bool MaterializeGenerateNestedBinds(const lang::ElaboratedDesign& elab,
             concrete.inst.param_overrides.push_back(CloneNamedConn(ov, &param_subst));
           }
           for (const auto& pc : entry.bind_decl.inst.port_conns) {
-            concrete.inst.port_conns.push_back(CloneNamedConn(pc, &cur_genvars));
+            concrete.inst.port_conns.push_back(CloneNamedConn(pc, &port_subst));
           }
 
           if (!UnitAlreadyHasBind(cu, concrete)) {
@@ -402,7 +473,10 @@ bool MaterializeGenerateNestedBinds(const lang::ElaboratedDesign& elab,
           const std::string next_pfx =
               lbl.empty() ? gen_prefix
                           : (gen_prefix.empty() ? lbl : fmt::format("{}.{}", gen_prefix, lbl));
-          self(self, step_idx + 1u, next_pfx, cur_env, cur_genvars);
+          IntEnv next_env = cur_env;
+          IntEnv next_gv = cur_genvars;
+          ApplyStepLocalParams(step, next_env, next_gv);
+          self(self, step_idx + 1u, next_pfx, next_env, next_gv);
           return;
         }
 
@@ -420,6 +494,7 @@ bool MaterializeGenerateNestedBinds(const lang::ElaboratedDesign& elab,
           if (!cond.has_value() || *cond == 0) {
             break;
           }
+          ApplyStepLocalParams(step, next_env, next_gv);
           const std::string lbl = step.label.empty() ? fmt::format("genblk[{}]", cur)
                                                      : fmt::format("{}[{}]", step.label, cur);
           const std::string next_pfx =

@@ -479,14 +479,7 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             } else {
               const Logic4 lo = EvalPureExpr(ctx, *r.low);
               const Logic4 hi = EvalPureExpr(ctx, *r.high);
-              const uint32_t w = std::max({lhs.Width(), lo.Width(), hi.Width()});
-              const bool sg_lo = lhs.IsSigned() && lo.IsSigned();
-              const bool sg_hi = lhs.IsSigned() && hi.IsSigned();
-              const Logic4 ge =
-                  EvalBinary(ir::IrBinaryOp::kGe, lhs.Resize(w, sg_lo), lo.Resize(w, sg_lo));
-              const Logic4 le =
-                  EvalBinary(ir::IrBinaryOp::kLe, lhs.Resize(w, sg_hi), hi.Resize(w, sg_hi));
-              const Logic4 in_r = EvalBinary(ir::IrBinaryOp::kLogAnd, ge, le);
+              const Logic4 in_r = EvalInsideInclusiveRangeLogic4(lhs, lo, hi);
               if (in_r.IsTrue()) {
                 return Bool1(true);
               }
