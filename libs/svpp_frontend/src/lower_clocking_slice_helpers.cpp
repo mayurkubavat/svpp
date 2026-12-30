@@ -349,8 +349,8 @@ void AppendStructFieldPackedBounds(const lang::ResolvedStructField& sf, size_t p
         out.emplace_back(static_cast<int64_t>(ew / prod) - 1, 0);
       }
     }
-  } else if (sf.is_packed && !sf.is_real && !sf.is_void && !sf.is_string && pskip == 0u &&
-             ew > 1u) {
+  } else if (sf.is_packed && !sf.sub_fields.empty() && !sf.is_real && !sf.is_void &&
+             !sf.is_string && pskip == 0u && ew > 1u) {
     out.emplace_back(static_cast<int64_t>(ew) - 1, 0);
   }
 }

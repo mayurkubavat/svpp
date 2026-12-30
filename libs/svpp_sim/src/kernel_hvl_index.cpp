@@ -141,7 +141,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
   }
   const LazyInnerMeta meta =
       (create_queue || h == 0u) ? ResolveLazyInnerMeta(design, rd) : LazyInnerMeta{};
-  const bool is_mid = meta.is_intermediate || force_elem_is_handle;
+  const bool is_mid = meta.is_intermediate || (force_elem_is_handle && meta.elem_fixed_size == 0u);
   const auto create = [&](const auto& outer, bool elem_string, auto store) {
     const uint32_t ew = is_mid ? 64u : (meta.valid ? meta.elem_width : outer.elem_width);
     const bool esg = !is_mid && (meta.valid ? meta.elem_signed : outer.elem_signed);
@@ -157,12 +157,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     const uint32_t mb = is_mid ? 0u : (meta.valid ? meta.elem_max_bound : outer.elem_max_bound);
     const std::vector<ir::HvlKind> kinds =
         is_mid ? std::vector<ir::HvlKind>{} : outer.elem_handle_kinds;
+    const bool efh = meta.elem_fixed_size > 0u && (meta.is_intermediate || meta.elem_is_handle);
     const uint32_t qh =
         (rd.elem_kind == ir::HvlKind::kAssocArray)
             ? hvl_heap.AllocAssocArray(ew, esg, create_assoc_key_str, eh, false, offs, estr, mb,
                                        ir::HvlKind::kNone, kinds, 0u, true, e4s, std::nullopt,
                                        meta.elem_fixed_size, meta.elem_fixed_lo,
-                                       meta.elem_fixed_descending)
+                                       meta.elem_fixed_descending, efh)
             : hvl_heap.AllocQueue(ew, esg, estr, mb, eh, offs, 0u, ir::HvlKind::kNone, kinds, e4s);
     if (qh == 0u) {
       ReportHeapLimitIfExceeded();

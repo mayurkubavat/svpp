@@ -1257,4 +1257,134 @@ endmodule
   EXPECT_NE(out.find("MF891011_OK"), std::string::npos) << out;
 }
 
+TEST(SvppChainedClassStructTest, ProcessTemplateWholeArrayCopyAndInferHvlKindFallback) {
+  constexpr std::string_view kSrc = R"sv(
+module array_worker (
+  input logic clk
+);
+  logic       sel_x;
+  logic [7:0] src_sig;
+  logic [7:0] src_arr    [0:3];
+  bit   [7:0] src_arr_2s [0:3];
+  logic [7:0] comb_4s    [0:3];
+  bit   [7:0] comb_2s    [0:3];
+  logic [7:0] ff_4s      [0:3];
+  bit   [7:0] ff_2s      [0:3];
+  logic [7:0] tern_sig;
+  logic [7:0] tern_arr;
+  logic       eq_flag;
+
+  // (a1) Blocking whole-array copies (4-state & 2-state) under ProcessTemplate.
+  always_comb begin
+    comb_4s = src_arr;
+    comb_2s = src_arr_2s;
+  end
+
+  // (a2) Non-blocking whole-array copies (4-state & 2-state) under ProcessTemplate.
+  always_ff @(posedge clk) begin
+    ff_4s <= src_arr;
+    ff_2s <= src_arr_2s;
+  end
+
+  // (b) Unknown-condition ternary mixing templated SignalReadExpr / ArrayReadExpr with
+  //     constants so ResolveReceiverHvlKind falls through to InferReceiverHvlKind.
+  always_comb begin
+    tern_sig = sel_x ? src_sig    : 8'hA5;
+    tern_arr = sel_x ? src_arr[0] : 8'h5A;
+    eq_flag  = ((sel_x ? src_sig : 8'hA5) == (sel_x ? src_arr[0] : 8'hA5));
+  end
+endmodule
+
+module top;
+  logic clk = 1'b0;
+
+  array_worker u0 (.clk(clk));
+  array_worker u1 (.clk(clk));
+  array_worker u2 (.clk(clk));
+
+  initial begin
+    u0.sel_x         = 1'bx;
+    u0.src_sig       = 8'hA5;
+    u0.src_arr[0]    = 8'hA5;
+    u0.src_arr[1]    = 8'b101x_z010;
+    u0.src_arr[2]    = 8'bxxxx_1111;
+    u0.src_arr[3]    = 8'h11;
+    u0.src_arr_2s[0] = 8'hA5;
+    u0.src_arr_2s[1] = 8'b1010_0010;
+    u0.src_arr_2s[2] = 8'b0000_1111;
+    u0.src_arr_2s[3] = 8'h11;
+
+    u1.sel_x         = 1'bx;
+    u1.src_sig       = 8'hF0;
+    u1.src_arr[0]    = 8'h0F;
+    u1.src_arr[1]    = 8'bzzzz_1010;
+    u1.src_arr[2]    = 8'b0101_xxxx;
+    u1.src_arr[3]    = 8'h22;
+    u1.src_arr_2s[0] = 8'h0F;
+    u1.src_arr_2s[1] = 8'b0000_1010;
+    u1.src_arr_2s[2] = 8'b0101_0000;
+    u1.src_arr_2s[3] = 8'h22;
+
+    u2.sel_x         = 1'b1;
+    u2.src_sig       = 8'h3C;
+    u2.src_arr[0]    = 8'h3C;
+    u2.src_arr[1]    = 8'h77;
+    u2.src_arr[2]    = 8'h88;
+    u2.src_arr[3]    = 8'h99;
+    u2.src_arr_2s[0] = 8'h3C;
+    u2.src_arr_2s[1] = 8'h77;
+    u2.src_arr_2s[2] = 8'h88;
+    u2.src_arr_2s[3] = 8'h99;
+
+    #1;
+    if (u0.comb_4s[0] === 8'hA5 && u0.comb_4s[1] === 8'b101x_z010 &&
+        u0.comb_4s[2] === 8'bxxxx_1111 && u0.comb_4s[3] === 8'h11 &&
+        u0.comb_2s[0] === 8'hA5 && u0.comb_2s[1] === 8'b1010_0010 &&
+        u0.comb_2s[2] === 8'b0000_1111 && u0.comb_2s[3] === 8'h11 &&
+        u1.comb_4s[0] === 8'h0F && u1.comb_4s[1] === 8'bzzzz_1010 &&
+        u1.comb_4s[2] === 8'b0101_xxxx && u1.comb_4s[3] === 8'h22 &&
+        u1.comb_2s[0] === 8'h0F && u1.comb_2s[1] === 8'b0000_1010 &&
+        u1.comb_2s[2] === 8'b0101_0000 && u1.comb_2s[3] === 8'h22 &&
+        u2.comb_4s[3] === 8'h99 && u2.comb_2s[3] === 8'h99) begin
+      $display("TMPL_COMB_OK");
+    end
+
+    if (u0.tern_sig === 8'hA5 && u0.tern_arr === 8'bxxxx_xxxx && u0.eq_flag === 1'b1 &&
+        u1.tern_sig === 8'b1x1x_0x0x && u1.tern_arr === 8'b0x0x_1x1x && u1.eq_flag === 1'bx &&
+        u2.tern_sig === 8'h3C && u2.tern_arr === 8'h3C && u2.eq_flag === 1'b1) begin
+      $display("TMPL_HVL_FALLBACK_OK");
+    end
+
+    #4 clk = 1'b1;
+    #1;
+    if (u0.ff_4s[0] === 8'hA5 && u0.ff_4s[1] === 8'b101x_z010 &&
+        u0.ff_4s[2] === 8'bxxxx_1111 && u0.ff_4s[3] === 8'h11 &&
+        u0.ff_2s[0] === 8'hA5 && u0.ff_2s[1] === 8'b1010_0010 &&
+        u0.ff_2s[2] === 8'b0000_1111 && u0.ff_2s[3] === 8'h11 &&
+        u1.ff_4s[0] === 8'h0F && u1.ff_4s[1] === 8'bzzzz_1010 &&
+        u1.ff_4s[2] === 8'b0101_xxxx && u1.ff_4s[3] === 8'h22 &&
+        u1.ff_2s[0] === 8'h0F && u1.ff_2s[1] === 8'b0000_1010 &&
+        u1.ff_2s[2] === 8'b0101_0000 && u1.ff_2s[3] === 8'h22 &&
+        u2.ff_4s[3] === 8'h99 && u2.ff_2s[3] === 8'h99) begin
+      $display("TMPL_FF_OK");
+    end
+  end
+endmodule
+)sv";
+
+  CompileOptions copts;
+  auto design = svpp::frontend::CompileString("tmpl_whole_array_hvl.sv", std::string(kSrc), copts);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  const auto stats = design->ComputeIrMemoryStats();
+  EXPECT_GE(stats.unique_process_templates, 3u);
+  EXPECT_GE(stats.templated_processes, 9u);
+
+  Kernel kernel(*design, RunOptions{.max_time = 2000});
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("TMPL_COMB_OK"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("TMPL_HVL_FALLBACK_OK"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("TMPL_FF_OK"), std::string::npos) << res->stdout_text;
+}
+
 }  // namespace

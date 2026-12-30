@@ -114,47 +114,60 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                      alv != nullptr && alv->indices.empty() && !alv->slice.has_value() &&
                      std::holds_alternative<ir::ArrayReadExpr>(node.rhs->node) &&
                      std::get<ir::ArrayReadExpr>(node.rhs->node).indices.empty()) {
-            const ArrayId dst_aid = alv->array;
-            const ArrayId src_aid = std::get<ir::ArrayReadExpr>(node.rhs->node).array;
-            const ir::SimArray& dst_arr = design.arrays[dst_aid.Index()];
-            const uint32_t n =
-                std::min(dst_arr.total_elems, design.arrays[src_aid.Index()].total_elems);
-            std::vector<Logic4> snap;
-            snap.reserve(n);
-            for (uint32_t i = 0u; i < n; ++i) {
-              const Logic4 v = ReadArrayElemWithOverlay(state, src_aid, i)
-                                   .value_or(Logic4::Zero(dst_arr.elem_width, dst_arr.elem_signed));
-              snap.push_back(ResizeForAssign(v, dst_arr.elem_width, dst_arr.elem_signed));
-            }
-            if (node.non_blocking) {
-              uint64_t delay_ticks = 0u;
-              if (const ir::IrExpr* idelay = node.IntraDelay(); idelay != nullptr) {
-                const EvalVal dv =
-                    EvalExpr(design, state, *idelay, procs[pid.Index()].locals, now, 0);
-                delay_ticks = ScaleDelayToTicks(design, dv, false);
-              }
-              const bool is_re = pid.IsValid() && pid.Index() < procs.size() &&
-                                 procs[pid.Index()].is_reactive;
-              auto* arr_q = is_re ? &re_nba_array_queue : &nba_array_queue;
-              if (xprop_overlay_ == nullptr && delay_ticks > 0u) {
-                const uint64_t t = (delay_ticks > std::numeric_limits<uint64_t>::max() - now)
-                                       ? std::numeric_limits<uint64_t>::max()
-                                       : (now + delay_ticks);
-                TimeSlotExtras& ex = time_wheel[t].EnsureExtras();
-                arr_q = is_re ? &ex.delayed_re_nba_arrays : &ex.delayed_nba_arrays;
-              }
+            const ArrayId dst_aid = ResolveActiveArray(alv->array);
+            const ArrayId src_aid =
+                ResolveActiveArray(std::get<ir::ArrayReadExpr>(node.rhs->node).array);
+            if (dst_aid.IsValid() && src_aid.IsValid() &&
+                dst_aid.Index() < design.arrays.size() && src_aid.Index() < design.arrays.size()) {
+              const ir::SimArray& dst_arr = design.arrays[dst_aid.Index()];
+              const uint32_t n =
+                  std::min(dst_arr.total_elems, design.arrays[src_aid.Index()].total_elems);
+              std::vector<Logic4> snap;
+              snap.reserve(n);
               for (uint32_t i = 0u; i < n; ++i) {
-                if (xprop_overlay_ != nullptr) {
-                  RecordXPropOverlayArrWrite(design, state, dst_aid, i, snap[i], std::nullopt, 0u,
-                                             true);
-                } else {
-                  arr_q->push_back(
-                      NbaArrayWrite{.arr = dst_aid, .linear_idx = i, .value = std::move(snap[i])});
+                const std::optional<Logic4> ov =
+                    (xprop_overlay_ != nullptr) ? ReadXPropOverlayArr(src_aid, i) : std::nullopt;
+                const Logic4 v =
+                    ov.has_value()
+                        ? *ov
+                        : ReadArrayElemWithOverlay(state, src_aid, i)
+                              .value_or(Logic4::Zero(dst_arr.elem_width, dst_arr.elem_signed));
+                Logic4 val = ResizeForAssign(v, dst_arr.elem_width, dst_arr.elem_signed);
+                if (!dst_arr.elem_four_state) {
+                  val = val.ToTwoState();
                 }
+                snap.push_back(std::move(val));
               }
-            } else {
-              for (uint32_t i = 0u; i < n; ++i) {
-                CommitArrayWrite(state, dst_aid, i, snap[i]);
+              if (node.non_blocking) {
+                uint64_t delay_ticks = 0u;
+                if (const ir::IrExpr* idelay = node.IntraDelay(); idelay != nullptr) {
+                  const EvalVal dv =
+                      EvalExpr(design, state, *idelay, procs[pid.Index()].locals, now, 0);
+                  delay_ticks = ScaleDelayToTicks(design, dv, false);
+                }
+                const bool is_re = pid.IsValid() && pid.Index() < procs.size() &&
+                                   procs[pid.Index()].is_reactive;
+                auto* arr_q = is_re ? &re_nba_array_queue : &nba_array_queue;
+                if (xprop_overlay_ == nullptr && delay_ticks > 0u) {
+                  const uint64_t t = (delay_ticks > std::numeric_limits<uint64_t>::max() - now)
+                                         ? std::numeric_limits<uint64_t>::max()
+                                         : (now + delay_ticks);
+                  TimeSlotExtras& ex = time_wheel[t].EnsureExtras();
+                  arr_q = is_re ? &ex.delayed_re_nba_arrays : &ex.delayed_nba_arrays;
+                }
+                for (uint32_t i = 0u; i < n; ++i) {
+                  if (xprop_overlay_ != nullptr) {
+                    RecordXPropOverlayArrWrite(design, state, dst_aid, i, snap[i], std::nullopt, 0u,
+                                               true);
+                  } else {
+                    arr_q->push_back(NbaArrayWrite{
+                        .arr = dst_aid, .linear_idx = i, .value = std::move(snap[i])});
+                  }
+                }
+              } else {
+                for (uint32_t i = 0u; i < n; ++i) {
+                  CommitArrayWrite(state, dst_aid, i, snap[i]);
+                }
               }
             }
           } else if (ResolveLvalHvlKind(design, node.lhs) == ir::HvlKind::kQueue &&
@@ -480,12 +493,15 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                       (sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
                        sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
                     if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&node.args[i]->node);
-                        ar != nullptr && ar->array.IsValid() &&
-                        ar->array.Index() < design.arrays.size() &&
-                        ar->indices.size() < design.arrays[ar->array.Index()].dims.size()) {
-                      callee_locals[slot] = MarshalFixedArrayToContainer(
-                          design, state, *ar, sub.locals[slot], procs[pid.Index()].locals, now, 0u);
-                      continue;
+                        ar != nullptr) {
+                      const ArrayId ra = ResolveActiveArray(ar->array);
+                      if (ra.IsValid() && ra.Index() < design.arrays.size() &&
+                          ar->indices.size() < design.arrays[ra.Index()].dims.size()) {
+                        callee_locals[slot] = MarshalFixedArrayToContainer(
+                            design, state, *ar, sub.locals[slot], procs[pid.Index()].locals, now,
+                            0u);
+                        continue;
+                      }
                     }
                   }
                   const EvalVal av = EvalExpr(design, state, *node.args[i],

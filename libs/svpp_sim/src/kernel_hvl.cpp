@@ -238,8 +238,9 @@ ClassId Kernel::Impl::InferReceiverClassId(const ir::SimDesign& design, const ir
     return ClassId::Invalid();
   }
   if (const auto* sr = std::get_if<ir::SignalReadExpr>(&recv.node); sr != nullptr) {
-    if (sr->signal.Index() < design.signals.size()) {
-      return design.signals[sr->signal.Index()].class_id;
+    const SignalId rs = ResolveActiveSignal(sr->signal);
+    if (rs.IsValid() && rs.Index() < design.signals.size()) {
+      return design.signals[rs.Index()].class_id;
     }
     return ClassId::Invalid();
   }
@@ -298,8 +299,9 @@ ClassId Kernel::Impl::InferReceiverClassId(const ir::SimDesign& design, const ir
     if (rd->handle_expr != nullptr) {
       return InferReceiverClassId(design, *rd->handle_expr, depth + 1u);
     }
-    if (rd->handle_sig.IsValid() && rd->handle_sig.Index() < design.signals.size()) {
-      return design.signals[rd->handle_sig.Index()].class_id;
+    if (const SignalId hs = ResolveActiveSignal(rd->handle_sig);
+        hs.IsValid() && hs.Index() < design.signals.size()) {
+      return design.signals[hs.Index()].class_id;
     }
     if (rd->local_slot.has_value() && current_local_metas_ != nullptr &&
         *rd->local_slot < current_local_metas_->size()) {
@@ -332,7 +334,10 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
     return cl->kind;
   }
   if (const auto* sr = std::get_if<ir::SignalReadExpr>(&recv.node); sr != nullptr) {
-    return design.signals[sr->signal.Index()].hvl_kind;
+    const SignalId rs = ResolveActiveSignal(sr->signal);
+    return (rs.IsValid() && rs.Index() < design.signals.size())
+               ? design.signals[rs.Index()].hvl_kind
+               : ir::HvlKind::kNone;
   }
   if (const auto* lr = std::get_if<ir::LocalReadExpr>(&recv.node); lr != nullptr) {
     if (current_local_metas_ != nullptr && lr->slot < current_local_metas_->size()) {
@@ -340,7 +345,11 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
     }
   }
   if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&recv.node)) {
-    const auto& array = design.arrays[ar->array.Index()];
+    const ArrayId ra = ResolveActiveArray(ar->array);
+    if (!ra.IsValid() || ra.Index() >= design.arrays.size()) {
+      return ir::HvlKind::kNone;
+    }
+    const auto& array = design.arrays[ra.Index()];
     return ar->indices.size() == array.dims.size() ? array.hvl_elem_kind : ir::HvlKind::kNone;
   }
   if (std::holds_alternative<ir::ThisIrExpr>(recv.node)) {
@@ -423,7 +432,8 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
           return ir::HvlKind::kVirtualInterface;
         }
         if (check_sigs) {
-          if (const SignalId sid = LookupScopeSignal(sc_id, of->field_name); sid.IsValid()) {
+          if (const SignalId sid = LookupScopeSignal(sc_id, of->field_name);
+              sid.IsValid() && sid.Index() < design.signals.size()) {
             const ir::HvlKind hk = design.signals[sid.Index()].hvl_kind;
             if (!non_none_only || hk != ir::HvlKind::kNone) {
               return hk;
@@ -568,7 +578,9 @@ namespace {
 std::optional<uint32_t> Kernel::Impl::InferReceiverEnumId(const ir::SimDesign& design,
                                                           const ir::IrExpr& recv) const {
   if (const auto* sr = std::get_if<ir::SignalReadExpr>(&recv.node); sr != nullptr) {
-    return design.signals[sr->signal.Index()].enum_id;
+    const SignalId rs = ResolveActiveSignal(sr->signal);
+    return (rs.IsValid() && rs.Index() < design.signals.size()) ? design.signals[rs.Index()].enum_id
+                                                                : std::nullopt;
   }
   if (const auto* lr = std::get_if<ir::LocalReadExpr>(&recv.node); lr != nullptr) {
     if (current_local_metas_ != nullptr && lr->slot < current_local_metas_->size()) {
@@ -615,8 +627,9 @@ std::optional<uint32_t> Kernel::Impl::InferReceiverEnumId(const ir::SimDesign& d
   }
   if (const auto* rd = std::get_if<ir::HvlIndexReadIrExpr>(&recv.node);
       rd != nullptr && rd->elem_kind == ir::HvlKind::kNone) {
-    if (rd->handle_sig.IsValid() && rd->handle_sig.Index() < design.signals.size()) {
-      return design.signals[rd->handle_sig.Index()].enum_id;
+    if (const SignalId hs = ResolveActiveSignal(rd->handle_sig);
+        hs.IsValid() && hs.Index() < design.signals.size()) {
+      return design.signals[hs.Index()].enum_id;
     }
     if (rd->local_slot.has_value() && current_local_metas_ != nullptr &&
         *rd->local_slot < current_local_metas_->size()) {

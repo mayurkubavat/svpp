@@ -223,22 +223,35 @@ Kernel::Impl::LazyInnerMeta Kernel::Impl::ResolveLazyInnerMeta(
           const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
           out.elem_width = fm.elem_width;
           out.elem_signed = fm.elem_signed;
-          out.elem_four_state = fm.four_state;
           out.elem_is_string = fm.hvl_elem_is_string;
           out.elem_is_real = fm.hvl_elem_is_real;
           out.elem_is_handle = fm.class_id.IsValid() || fm.hvl_elem_is_handle;
+          out.elem_four_state = !out.elem_is_handle && fm.four_state;
           out.elem_handle_offsets =
               fm.embedded_handle_offsets.empty() ? nullptr : &fm.embedded_handle_offsets;
           out.elem_max_bound = fm.elem_queue_capacity;
-          if (depth < fm.unpacked_dims.size()) {
-            const ir::ClassFieldDim& next_d = fm.unpacked_dims[depth];
-            if (next_d.kind == ir::HvlKind::kDynArray && next_d.fixed_size > 0u) {
-              out.elem_fixed_size = next_d.fixed_size;
-              out.elem_fixed_lo = next_d.fixed_lo;
-              out.elem_fixed_descending = next_d.fixed_descending;
+          if (depth < fm.unpacked_dims.size() &&
+              fm.unpacked_dims[depth].kind == ir::HvlKind::kAssocArray &&
+              (depth + 1u) < fm.unpacked_dims.size() &&
+              fm.unpacked_dims[depth + 1u].kind == ir::HvlKind::kDynArray &&
+              fm.unpacked_dims[depth + 1u].fixed_size > 0u) {
+            const ir::ClassFieldDim& next_d = fm.unpacked_dims[depth + 1u];
+            out.elem_fixed_size = next_d.fixed_size;
+            out.elem_fixed_lo = next_d.fixed_lo;
+            out.elem_fixed_descending = next_d.fixed_descending;
+            out.is_intermediate = (fm.unpacked_dims.size() > depth + 2u);
+            if (out.is_intermediate) {
+              out.elem_width = 64u;
+              out.elem_signed = false;
+              out.elem_four_state = false;
+              out.elem_is_string = false;
+              out.elem_is_real = false;
+              out.elem_is_handle = true;
+              out.elem_handle_offsets = nullptr;
             }
+          } else {
+            out.is_intermediate = (fm.unpacked_dims.size() > depth + 1u);
           }
-          out.is_intermediate = (fm.unpacked_dims.size() > depth + 1u);
           out.valid = true;
           return out;
         }

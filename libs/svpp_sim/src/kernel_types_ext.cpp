@@ -759,7 +759,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
   } else {
     h = hvl_heap.AllocQueue(clit.elem_width, clit.elem_signed, clit.elem_is_string, 0u,
                             elem_is_handle, std::move(elem_offs), 0u, elem_kind,
-                            std::move(elem_kinds));
+                            std::move(elem_kinds), clit.elem_four_state);
     if (auto* q = hvl_heap.GetQueue(h); q != nullptr) {
       for (HvlValue& v : vals) {
         q->elems.push_back(std::move(v));
