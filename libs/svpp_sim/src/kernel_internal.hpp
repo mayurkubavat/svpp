@@ -209,6 +209,15 @@ template <typename EvalFn>
          hk != ir::HvlKind::kFixedArrayRef;
 }
 
+/// Returns true iff @p hk is an unpacked HVL container or string with an iterable dimension.
+[[nodiscard]] constexpr bool IsContainerHvlKind(ir::HvlKind hk) noexcept {
+  return hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
+         hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kString;
+}
+
+/// Pre-allocates distinct `EventSlot` handles for every element of a fixed `event` array.
+void InitFixedEventDynArray(HvlHeap& heap, uint32_t handle);
+
 /// Unpack MSB-first 8-bit ASCII bytes from a packed bit-vector, skipping NUL (`0x00`) bytes.
 std::string UnpackBitsToString(const Logic4& bits);
 
@@ -1535,6 +1544,20 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   EvalVal EvalHvlNew(const ir::SimDesign& design, const StateBuffer& state,
                      const ir::HvlNewIrExpr& ne, const std::vector<Logic4>& locals, uint64_t now,
                      uint32_t rec_depth);
+  /// Resolved root-container leaf metadata for lazily allocated inner containers.
+  struct LazyInnerMeta {
+    uint32_t elem_width = 32u;
+    bool elem_signed = true;
+    bool elem_is_string = false;
+    bool elem_is_handle = false;
+    const std::vector<uint32_t>* elem_handle_offsets = nullptr;
+    uint32_t elem_max_bound = 0u;
+    bool is_intermediate = false;
+    bool valid = false;
+  };
+  /// Resolves leaf metadata for a lazily allocated inner container (`q[i].push_back(...)`).
+  [[nodiscard]] LazyInnerMeta ResolveLazyInnerMeta(const ir::SimDesign& design,
+                                                   const ir::HvlIndexReadIrExpr& rd) const;
   ir::HvlKind InferReceiverHvlKind(const ir::SimDesign& design, const ir::IrExpr& recv) const;
   [[nodiscard]] ir::HvlKind ResolveReceiverHvlKind(const ir::SimDesign& design, const EvalVal& ev,
                                                    const ir::IrExpr& expr) const {
@@ -1556,7 +1579,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   EvalVal EvalHvlIndexRead(const ir::SimDesign& design, const StateBuffer& state,
                            const ir::HvlIndexReadIrExpr& rd, const std::vector<Logic4>& locals,
                            uint64_t now, uint32_t rec_depth, bool create_queue = false,
-                           bool create_assoc_key_str = false);
+                           bool create_assoc_key_str = false, bool force_elem_is_handle = false);
   EvalVal EvalObjFieldRead(const ir::SimDesign& design, const StateBuffer& state,
                            const ir::ObjFieldReadIrExpr& rd, const std::vector<Logic4>& locals,
                            uint64_t now, uint32_t rec_depth);

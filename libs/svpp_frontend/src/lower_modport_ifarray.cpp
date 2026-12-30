@@ -231,8 +231,15 @@ Status Lowerer::ValidateModportAccess(std::string_view iface_name, std::string_v
 Status Lowerer::ValidateModportExprAccess(const lang::Expr& base_expr, std::string_view member_name,
                                           bool is_write, std::optional<size_t> sidx,
                                           const LocalFrameBuilder* fb, SourceLoc loc) const {
+  const lang::Expr* cur = &base_expr;
+  while (const auto* ix = std::get_if<lang::IndexExpr>(&cur->node)) {
+    if (!ix->base) {
+      break;
+    }
+    cur = ix->base.get();
+  }
   // Case 1: Plain identifier (`bus` interface port or `vif` virtual interface variable/field).
-  if (const auto* id = std::get_if<lang::IdentExpr>(&base_expr.node); id != nullptr) {
+  if (const auto* id = std::get_if<lang::IdentExpr>(&cur->node); id != nullptr) {
     if (fb != nullptr) {
       if (const auto tit = fb->type_by_name.find(id->name);
           tit != fb->type_by_name.end() && !tit->second.modport_name.empty()) {
@@ -253,6 +260,10 @@ Status Lowerer::ValidateModportExprAccess(const lang::Expr& base_expr, std::stri
           st != nullptr && !st->modport_name.empty()) {
         return ValidateModportAccess(st->type_name, st->modport_name, member_name, is_write, loc);
       }
+      if (const auto* aet = LookupScopeArrayElemType(*sidx, id->name);
+          aet != nullptr && !aet->modport_name.empty()) {
+        return ValidateModportAccess(aet->type_name, aet->modport_name, member_name, is_write, loc);
+      }
     }
     if (const auto* f = FindClassVifField(class_ast_by_id_, design_.classes, current_class_,
                                           id->name, /*walk_bases=*/false);
@@ -264,7 +275,7 @@ Status Lowerer::ValidateModportExprAccess(const lang::Expr& base_expr, std::stri
   }
 
   // Case 2: Class field `this.vif.sig` or `obj.vif.sig`.
-  if (const auto* mem = std::get_if<lang::MemberExpr>(&base_expr.node); mem != nullptr) {
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node); mem != nullptr) {
     if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb); cdef != nullptr) {
       if (const auto* f = FindClassVifField(class_ast_by_id_, design_.classes, cdef->id,
                                             mem->member, /*walk_bases=*/false);
@@ -373,7 +384,17 @@ Status Lowerer::ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Ex
           return format_class_vif_field(*cid, id->name);
         }
         if (!id->package_scope.empty()) {
-          return lookup_pkg_vif(id->package_scope, id->name);
+          if (std::string pt = lookup_pkg_vif(id->package_scope, id->name); !pt.empty()) {
+            return pt;
+          }
+          if (const auto paid = LookupPackageArray(*id, sidx, fb); paid.has_value()) {
+            if (const auto pit = pkg_array_elem_types_.find(paid->raw);
+                pit != pkg_array_elem_types_.end() && pit->second != nullptr &&
+                pit->second->kind == lang::BaseTypeKind::kVirtualInterface) {
+              return pit->second->type_name;
+            }
+          }
+          return {};
         }
         return {};
       }
@@ -405,18 +426,28 @@ Status Lowerer::ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Ex
             st != nullptr && st->kind == lang::BaseTypeKind::kVirtualInterface) {
           return st->type_name;
         }
-        if (had_index) {
-          if (const auto* aet = LookupScopeArrayElemType(*sidx, id->name);
-              aet != nullptr && aet->kind == lang::BaseTypeKind::kVirtualInterface) {
-            return aet->type_name;
-          }
+        if (const auto* aet = LookupScopeArrayElemType(*sidx, id->name);
+            aet != nullptr && aet->kind == lang::BaseTypeKind::kVirtualInterface) {
+          return aet->type_name;
         }
+        (void)had_index;
+      }
+      if (HasInnerNonPackageBinding(*id, sidx, fb)) {
+        return {};
       }
       if (!current_pkg_ctx_.empty()) {
-        if (std::string pt = lookup_pkg_vif(current_pkg_ctx_, id->name); !pt.empty()) {
+        if (std::string pt = lookup_pkg_vif(current_pkg_ctx_, id->name); !pt.empty())
           return pt;
-        }
       }
+      if (const auto psid = LookupPackageGlobalSignal(*id, sidx, fb, base->loc); psid.has_value())
+        if (const auto* rt = FindPkgSignalType(*psid);
+            rt != nullptr && rt->kind == lang::BaseTypeKind::kVirtualInterface)
+          return rt->type_name;
+      if (const auto paid = LookupPackageArray(*id, sidx, fb); paid.has_value())
+        if (const auto pit = pkg_array_elem_types_.find(paid->raw);
+            pit != pkg_array_elem_types_.end() && pit->second != nullptr &&
+            pit->second->kind == lang::BaseTypeKind::kVirtualInterface)
+          return pit->second->type_name;
       return lookup_pkg_vif("$unit", id->name);
     }
     if (const auto* mem = std::get_if<lang::MemberExpr>(&base->node);
@@ -675,106 +706,92 @@ std::optional<size_t> Lowerer::FindInterfaceScopeForExpr(const lang::Expr& base_
     }
   }
   if (const auto* id = std::get_if<lang::IdentExpr>(&base_expr.node); id != nullptr) {
-    if (fb != nullptr) {
+    const bool unqual = id->package_scope.empty() && id->scope_chain.empty();
+    if (unqual && fb != nullptr) {
       if (const auto tit = fb->type_by_name.find(id->name);
           tit != fb->type_by_name.end() &&
-          tit->second.kind == lang::BaseTypeKind::kVirtualInterface) {
+          tit->second.kind == lang::BaseTypeKind::kVirtualInterface)
         return by_name(tit->second.type_name);
-      }
+      if (const auto stit = fb->static_types.find(id->name);
+          stit != fb->static_types.end() &&
+          stit->second.kind == lang::BaseTypeKind::kVirtualInterface)
+        return by_name(stit->second.type_name);
     }
-    if (const auto* f = FindClassVifField(class_ast_by_id_, design_.classes, current_class_,
-                                          id->name, true);
-        f != nullptr) {
-      return by_name(f->type.type_name);
+    if (unqual) {
+      if (const auto* f = FindClassVifField(class_ast_by_id_, design_.classes, current_class_,
+                                            id->name, true);
+          f != nullptr)
+        return by_name(f->type.type_name);
+      if (const auto* st = sidx.has_value() ? LookupScopeSignalType(*sidx, id->name) : nullptr;
+          st != nullptr && st->kind == lang::BaseTypeKind::kVirtualInterface)
+        return by_name(st->type_name);
     }
-    if (const auto* st = sidx.has_value() ? LookupScopeSignalType(*sidx, id->name) : nullptr;
-        st != nullptr && st->kind == lang::BaseTypeKind::kVirtualInterface) {
-      return by_name(st->type_name);
+    if (!HasInnerNonPackageBinding(*id, sidx, fb)) {
+      if (const auto psid = LookupPackageGlobalSignal(*id, sidx, fb, base_expr.loc);
+          psid.has_value())
+        if (const auto* rt = FindPkgSignalType(*psid);
+            rt != nullptr && rt->kind == lang::BaseTypeKind::kVirtualInterface)
+          return by_name(rt->type_name);
+      if (const auto paid = LookupPackageArray(*id, sidx, fb); paid.has_value())
+        if (const auto pit = pkg_array_elem_types_.find(paid->raw);
+            pit != pkg_array_elem_types_.end() && pit->second != nullptr &&
+            pit->second->kind == lang::BaseTypeKind::kVirtualInterface)
+          return by_name(pit->second->type_name);
     }
     return std::nullopt;
   }
   if (const auto* mem = std::get_if<lang::MemberExpr>(&base_expr.node);
       mem != nullptr && mem->base != nullptr) {
-    if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
+    if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr)
       if (const auto* f = FindClassVifField(class_ast_by_id_, design_.classes, cdef->id,
                                             mem->member, true);
-          f != nullptr) {
+          f != nullptr)
         return by_name(f->type.type_name);
-      }
-    }
     if (const auto parent_sidx = FindInterfaceScopeForExpr(*mem->base, sidx, fb);
         parent_sidx.has_value() && *parent_sidx < scopes_.size()) {
       const ScopeContext& pctx = scopes_[*parent_sidx];
       if (const auto cit = pctx.child_scopes.find(mem->member);
           cit != pctx.child_scopes.end() && cit->second < scopes_.size() &&
-          scopes_[cit->second].elab != nullptr && scopes_[cit->second].elab->is_interface) {
+          scopes_[cit->second].elab != nullptr && scopes_[cit->second].elab->is_interface)
         return cit->second;
-      }
     }
+    if (auto chain = TryResolveStructMemberChain(base_expr, sidx, fb); chain.has_value())
+      if (const StructLeafHandleInfo lh = ResolveStructChainLeafHandle(base_expr, *chain, sidx, fb);
+          lh.hvl_kind == ir::HvlKind::kVirtualInterface)
+        return by_name(lh.vif_type_name);
     return std::nullopt;
   }
   if (const auto* ix = std::get_if<lang::IndexExpr>(&base_expr.node); ix && ix->base) {
-    if (const auto* aid = sidx.has_value() ? std::get_if<lang::IdentExpr>(&ix->base->node)
-                                           : nullptr;
-        aid != nullptr) {
+    size_t depth = 1u;
+    const lang::Expr* root = ix->base.get();
+    while (const auto* inner = std::get_if<lang::IndexExpr>(&root->node)) {
+      if (!inner->base)
+        break;
+      ++depth;
+      root = inner->base.get();
+    }
+    if (const auto* aid = sidx.has_value() ? std::get_if<lang::IdentExpr>(&root->node) : nullptr;
+        aid != nullptr && aid->package_scope.empty() && aid->scope_chain.empty())
       if (const auto* aet = LookupScopeArrayElemType(*sidx, aid->name);
-          aet != nullptr && aet->kind == lang::BaseTypeKind::kVirtualInterface) {
+          aet != nullptr && aet->kind == lang::BaseTypeKind::kVirtualInterface)
         return by_name(aet->type_name);
+    if (std::holds_alternative<lang::MemberExpr>(root->node)) {
+      if (auto chain = TryResolveStructMemberChain(*root, sidx, fb);
+          chain.has_value() && chain->leaf_field != nullptr &&
+          !chain->leaf_field->unpacked_dims.empty() &&
+          depth == chain->leaf_field->unpacked_dims.size()) {
+        StructArrayIndexHop hop{.field = chain->leaf_field};
+        hop.indices.resize(depth, nullptr);
+        chain->index_hops.push_back(std::move(hop));
+        chain->width = chain->leaf_field->packed_elem_width;
+        if (const StructLeafHandleInfo lh = ResolveStructChainLeafHandle(*root, *chain, sidx, fb);
+            lh.hvl_kind == ir::HvlKind::kVirtualInterface)
+          return by_name(lh.vif_type_name);
       }
     }
-    return FindInterfaceScopeForExpr(*ix->base, sidx, fb);
+    return FindInterfaceScopeForExpr(*root, sidx, fb);
   }
   return std::nullopt;
-}
-
-std::string_view StripTrailingSpecParams(std::string_view name) noexcept {
-  if (name.size() < 3u || name.back() != ')')
-    return name;
-  int depth = 0;
-  bool in_str = false;
-  for (size_t i = name.size(); i-- > 0u;) {
-    const char c = name[i];
-    if (c == '"' && (i == 0u || name[i - 1u] != '\\'))
-      in_str = !in_str;
-    else if (!in_str && c == ')')
-      ++depth;
-    else if (!in_str && c == '(' && --depth == 0)
-      return (i > 0u && name[i - 1u] == '#') ? name.substr(0u, i - 1u) : name;
-  }
-  return name;
-}
-
-void RedirectBareDefaultClassMaps(
-    ir::SimDesign& design,
-    std::unordered_map<const lang::ElaboratedInstance*, std::unordered_map<std::string, ClassId>>&
-        inst_local_classes,
-    std::unordered_map<std::string, std::unordered_map<std::string, ClassId>>& pkg_classes,
-    std::unordered_map<std::string, ClassId>& unit_classes_by_name, ClassId tmpl_cid,
-    ClassId spec_cid, const lang::ElaboratedInstance* base_owner, const std::string& owner_pkg,
-    const std::string& canon_base, const std::string& decl_name) {
-  auto redir = [&](auto& tbl, const std::string& key) {
-    if (const auto it = tbl.find(key); it != tbl.end() && it->second == tmpl_cid)
-      it->second = spec_cid;
-  };
-  std::string local_name = canon_base;
-  const std::string pfx = (base_owner != nullptr)
-                              ? (base_owner->full_path + "::")
-                              : (!owner_pkg.empty() ? (owner_pkg + "::") : std::string("$unit::"));
-  if (local_name.starts_with(pfx))
-    local_name.erase(0u, pfx.size());
-  redir(design.class_by_name, canon_base), redir(design.class_by_name, local_name);
-  redir(design.class_by_name, decl_name);
-  if (base_owner != nullptr) {
-    if (const auto oit = inst_local_classes.find(base_owner); oit != inst_local_classes.end())
-      redir(oit->second, local_name), redir(oit->second, decl_name);
-  } else if (!owner_pkg.empty()) {
-    redir(design.class_by_name, owner_pkg + "::" + local_name);
-    if (const auto pit = pkg_classes.find(owner_pkg); pit != pkg_classes.end())
-      redir(pit->second, local_name), redir(pit->second, decl_name);
-  } else {
-    redir(design.class_by_name, "$unit::" + local_name);
-    redir(unit_classes_by_name, local_name), redir(unit_classes_by_name, decl_name);
-  }
 }
 
 }  // namespace svpp::frontend::detail

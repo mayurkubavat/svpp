@@ -83,13 +83,14 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
           false);
     } else if (s.hvl_kind == ir::HvlKind::kDynArray) {
       const bool outer_4s = (s.hvl_elem_kind != ir::HvlKind::kNone) ? false : s.hvl_elem_four_state;
-      init = Logic4::FromU64(
-          64,
-          impl_->hvl_heap.AllocDynArray(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string,
-                                        s.fixed_array_size, outer_4s, s.fixed_array_lo,
-                                        s.fixed_array_descending, elem_is_h, elem_offs,
-                                        s.elem_queue_capacity, s.hvl_elem_kind, elem_kinds),
-          false);
+      const uint32_t dh = impl_->hvl_heap.AllocDynArray(
+          s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string, s.fixed_array_size, outer_4s,
+          s.fixed_array_lo, s.fixed_array_descending, elem_is_h, elem_offs, s.elem_queue_capacity,
+          s.hvl_elem_kind, elem_kinds);
+      if (s.fixed_array_size > 0u && s.hvl_elem_kind == ir::HvlKind::kEvent) {
+        detail::InitFixedEventDynArray(impl_->hvl_heap, dh);
+      }
+      init = Logic4::FromU64(64, dh, false);
     } else if (s.hvl_kind == ir::HvlKind::kAssocArray) {
       init = Logic4::FromU64(
           64,
@@ -134,6 +135,12 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
                       fmt::format("StateBuffer failed allocating unpacked array '{}' ({} x {}-bit)",
                                   a.full_path, a.total_elems, a.elem_width));
       return;
+    }
+    if (a.hvl_elem_kind == ir::HvlKind::kEvent) {
+      for (uint32_t ei = 0u; ei < a.total_elems; ++ei) {
+        (void)state_.WriteArrayElem(aid, ei,
+                                    Logic4::FromU64(64, impl_->hvl_heap.AllocEvent(), false));
+      }
     }
   }
   if (state_.SignalCount() != design_.signals.size() ||

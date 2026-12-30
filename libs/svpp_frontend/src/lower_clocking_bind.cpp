@@ -336,6 +336,11 @@ std::string Lowerer::ResolveVifInterfaceType(const lang::Expr& base_expr,
           !st->type_name.empty()) {
         return StripIfaceParams(st->type_name);
       }
+      if (const auto* aet = LookupScopeArrayElemType(*sidx, id->name);
+          aet != nullptr && aet->kind == lang::BaseTypeKind::kVirtualInterface &&
+          !aet->type_name.empty()) {
+        return StripIfaceParams(aet->type_name);
+      }
       if (const auto cit = scopes_[*sidx].child_scopes.find(id->name);
           cit != scopes_[*sidx].child_scopes.end() && cit->second < scopes_.size() &&
           scopes_[cit->second].elab != nullptr && scopes_[cit->second].elab->is_interface) {
@@ -371,6 +376,24 @@ std::string Lowerer::ResolveVifInterfaceType(const lang::Expr& base_expr,
       }
       if (std::string t = from_pkg_sig("$unit"); !t.empty()) {
         return t;
+      }
+    }
+    if (!HasInnerNonPackageBinding(*id, sidx, fb)) {
+      if (const auto psid = LookupPackageGlobalSignal(*id, sidx, fb, base_expr.loc);
+          psid.has_value()) {
+        if (const auto* rt = FindPkgSignalType(*psid);
+            rt != nullptr && rt->kind == lang::BaseTypeKind::kVirtualInterface &&
+            !rt->type_name.empty()) {
+          return StripIfaceParams(rt->type_name);
+        }
+      }
+      if (const auto paid = LookupPackageArray(*id, sidx, fb); paid.has_value()) {
+        if (const auto pit = pkg_array_elem_types_.find(paid->raw);
+            pit != pkg_array_elem_types_.end() && pit->second != nullptr &&
+            pit->second->kind == lang::BaseTypeKind::kVirtualInterface &&
+            !pit->second->type_name.empty()) {
+          return StripIfaceParams(pit->second->type_name);
+        }
       }
     }
     return {};

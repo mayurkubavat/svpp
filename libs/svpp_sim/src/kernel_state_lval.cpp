@@ -331,8 +331,10 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             }
             assoc_key_str = pre_kv->is_string;
           }
+          const bool force_eh =
+              detail::IsContainerHvlKind(lv.hvl_kind) && lv.hvl_kind != ir::HvlKind::kString;
           const EvalVal hv =
-              EvalHvlIndexRead(design, state, *rd, locals, now, 0, true, assoc_key_str);
+              EvalHvlIndexRead(design, state, *rd, locals, now, 0, true, assoc_key_str, force_eh);
           h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
         } else {
           const EvalVal hv = EvalExpr(design, state, *target.handle_expr, locals, now, 0);

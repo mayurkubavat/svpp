@@ -116,8 +116,18 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                     fmt::format("__blk_static_{}_{}", design_.signals.size(), lv.name);
                 std::vector<uint32_t> emb_offs;
                 std::vector<ir::HvlKind> emb_kinds;
-                if (!lrt.struct_fields.empty()) {
-                  CollectEmbeddedStructHandles(lrt.struct_fields, 0u, emb_offs, emb_kinds);
+                CollectStructHandleOffsets(&lv.type, lrt, sidx, lv.name, emb_offs);
+                if (!emb_offs.empty() && !lrt.struct_fields.empty()) {
+                  std::vector<uint32_t> raw_offs;
+                  std::vector<ir::HvlKind> raw_kinds;
+                  CollectEmbeddedStructHandles(lrt.struct_fields, 0u, raw_offs, raw_kinds);
+                  emb_kinds.assign(emb_offs.size(), ir::HvlKind::kNone);
+                  for (size_t i = 0u; i < emb_offs.size(); ++i)
+                    for (size_t j = 0u; j < raw_offs.size() && j < raw_kinds.size(); ++j)
+                      if (raw_offs[j] == emb_offs[i]) {
+                        emb_kinds[i] = raw_kinds[j];
+                        break;
+                      }
                 }
                 design_.signals.push_back(ir::SimSignal{
                     .id = ssid,

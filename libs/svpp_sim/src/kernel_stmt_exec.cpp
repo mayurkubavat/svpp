@@ -110,6 +110,53 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             const Logic4 sb =
                 EvalStreamSourceBits(design, state, *node.rhs, procs[pid.Index()].locals, now, 0);
             CommitStreamLval(design, state, *slv, sb, procs[pid.Index()].locals, now, pid);
+          } else if (const auto* alv = ir::GetBoxedIf<ir::ArrayLval>(node.lhs.target);
+                     alv != nullptr && alv->indices.empty() && !alv->slice.has_value() &&
+                     std::holds_alternative<ir::ArrayReadExpr>(node.rhs->node) &&
+                     std::get<ir::ArrayReadExpr>(node.rhs->node).indices.empty()) {
+            const ArrayId dst_aid = alv->array;
+            const ArrayId src_aid = std::get<ir::ArrayReadExpr>(node.rhs->node).array;
+            const ir::SimArray& dst_arr = design.arrays[dst_aid.Index()];
+            const uint32_t n =
+                std::min(dst_arr.total_elems, design.arrays[src_aid.Index()].total_elems);
+            std::vector<Logic4> snap;
+            snap.reserve(n);
+            for (uint32_t i = 0u; i < n; ++i) {
+              const Logic4 v = ReadArrayElemWithOverlay(state, src_aid, i)
+                                   .value_or(Logic4::Zero(dst_arr.elem_width, dst_arr.elem_signed));
+              snap.push_back(ResizeForAssign(v, dst_arr.elem_width, dst_arr.elem_signed));
+            }
+            if (node.non_blocking) {
+              uint64_t delay_ticks = 0u;
+              if (const ir::IrExpr* idelay = node.IntraDelay(); idelay != nullptr) {
+                const EvalVal dv =
+                    EvalExpr(design, state, *idelay, procs[pid.Index()].locals, now, 0);
+                delay_ticks = ScaleDelayToTicks(design, dv, false);
+              }
+              const bool is_re = pid.IsValid() && pid.Index() < procs.size() &&
+                                 procs[pid.Index()].is_reactive;
+              auto* arr_q = is_re ? &re_nba_array_queue : &nba_array_queue;
+              if (xprop_overlay_ == nullptr && delay_ticks > 0u) {
+                const uint64_t t = (delay_ticks > std::numeric_limits<uint64_t>::max() - now)
+                                       ? std::numeric_limits<uint64_t>::max()
+                                       : (now + delay_ticks);
+                TimeSlotExtras& ex = time_wheel[t].EnsureExtras();
+                arr_q = is_re ? &ex.delayed_re_nba_arrays : &ex.delayed_nba_arrays;
+              }
+              for (uint32_t i = 0u; i < n; ++i) {
+                if (xprop_overlay_ != nullptr) {
+                  RecordXPropOverlayArrWrite(design, state, dst_aid, i, snap[i], std::nullopt, 0u,
+                                             true);
+                } else {
+                  arr_q->push_back(
+                      NbaArrayWrite{.arr = dst_aid, .linear_idx = i, .value = std::move(snap[i])});
+                }
+              }
+            } else {
+              for (uint32_t i = 0u; i < n; ++i) {
+                CommitArrayWrite(state, dst_aid, i, snap[i]);
+              }
+            }
           } else if (ResolveLvalHvlKind(design, node.lhs) == ir::HvlKind::kQueue &&
                      std::holds_alternative<ir::ConcatIrExpr>(node.rhs->node)) {
             const auto& cat = std::get<ir::ConcatIrExpr>(node.rhs->node);
@@ -372,6 +419,15 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                   if (auto* ev = hvl_heap.GetEvent(ev_h); ev != nullptr) {
                     ev->waiters.push_back(pid);
                   }
+                }
+              }
+            } else {
+              const EvalVal ev_val =
+                  EvalExpr(design, state, *dev.target_expr, procs[pid.Index()].locals, now, 0);
+              if (ResolveReceiverHvlKind(design, ev_val, *dev.target_expr) == ir::HvlKind::kEvent) {
+                const auto ev_h = static_cast<uint32_t>(ev_val.logic.ToU64().value_or(0));
+                if (auto* ev = hvl_heap.GetEvent(ev_h); ev != nullptr) {
+                  ev->waiters.push_back(pid);
                 }
               }
             }

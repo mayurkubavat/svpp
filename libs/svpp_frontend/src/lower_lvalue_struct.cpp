@@ -222,7 +222,8 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
                                                        std::optional<size_t> sidx,
                                                        const LocalFrameBuilder* fb) const {
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
-    if (!id->scope_chain.empty() || !id->package_scope.empty()) {
+    const bool unqual = id->package_scope.empty() && id->scope_chain.empty();
+    if (!unqual) {
       if (const auto cid = ResolveScopedClassTarget(*id, sidx); cid.has_value()) {
         ClassId w = *cid;
         for (uint32_t g = 0u; g < 32u && w.IsValid() && w.Index() < design_.classes.size(); ++g) {
@@ -245,20 +246,30 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
         return nullptr;
       }
     }
-    if (fb != nullptr) {
+    if (unqual && fb != nullptr) {
       const auto lit = fb->slot_by_name.find(id->name);
       const bool is_hvl_local =
           lit != fb->slot_by_name.end() && (*fb->slots)[lit->second].hvl_kind != ir::HvlKind::kNone;
+      const auto st_sig_it = fb->static_signals.find(id->name);
+      const bool is_hvl_static =
+          st_sig_it != fb->static_signals.end() &&
+          design_.signals[st_sig_it->second.Index()].hvl_kind != ir::HvlKind::kNone;
       if (!is_hvl_local) {
         if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
           return &tit->second;
         }
+      }
+      if (!is_hvl_static) {
         if (const auto stit = fb->static_types.find(id->name); stit != fb->static_types.end()) {
           return &stit->second;
         }
       }
+      if (fb->slot_by_name.contains(id->name) || fb->static_signals.contains(id->name) ||
+          fb->static_arrays.contains(id->name)) {
+        return nullptr;
+      }
     }
-    if (current_class_.IsValid() && current_class_.Index() < class_field_types_.size()) {
+    if (unqual && current_class_.IsValid() && current_class_.Index() < class_field_types_.size()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       const auto fit = cdef.field_index.find(id->name);
       const bool is_scalar_struct = fit == cdef.field_index.end() ||
@@ -270,22 +281,38 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
           return &cfit->second;
         }
       }
+      if (fit != cdef.field_index.end() || cdef.static_fields.contains(id->name)) {
+        return nullptr;
+      }
     }
-    if (sidx.has_value()) {
+    if (unqual && sidx.has_value()) {
       const ScopeBinding b = LookupScopeBinding(*sidx, id->name);
       if (b.signal.has_value()) {
         if (design_.signals[b.signal->Index()].hvl_kind == ir::HvlKind::kNone &&
             b.type != nullptr) {
           return b.type;
         }
-      } else if (!b.array.has_value()) {
-        if (const auto* st = LookupScopeSignalType(*sidx, id->name); st != nullptr) {
-          return st;
-        }
+        return nullptr;
+      }
+      if (b.array.has_value()) {
+        return nullptr;
+      }
+      if (const auto* st = LookupScopeSignalType(*sidx, id->name); st != nullptr) {
+        return st;
       }
       if (scopes_[*sidx].elab != nullptr) {
         if (const auto* pt = scopes_[*sidx].elab->FindParamType(id->name); pt != nullptr) {
           return pt;
+        }
+      }
+    }
+    if (!HasInnerNonPackageBinding(*id, sidx, fb)) {
+      if (const auto psid = LookupPackageGlobalSignal(*id, sidx, fb, expr.loc); psid.has_value()) {
+        if (design_.signals[psid->Index()].hvl_kind == ir::HvlKind::kNone) {
+          if (const auto* prt = FindPkgSignalType(*psid);
+              prt != nullptr && !prt->struct_fields.empty()) {
+            return prt;
+          }
         }
       }
     }
@@ -306,7 +333,7 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
       }
       if (cdef != nullptr && cdef->id.Index() < class_field_types_.size()) {
         if (const auto fit = cdef->field_index.find(bmem->member); fit != cdef->field_index.end()) {
-          if (index_depth == 1u && cdef->fields[fit->second].hvl_elem_kind != ir::HvlKind::kNone) {
+          if (index_depth == 1u && IsContainerHvlKind(cdef->fields[fit->second].hvl_elem_kind)) {
             return nullptr;
           }
         }
@@ -320,17 +347,18 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
               ResolveHierOrIfaceMemberBinding(*bmem->base, bmem->member, sidx, fb);
           b.type != nullptr && !b.type->struct_fields.empty()) {
         if (b.signal.has_value() && index_depth == 1u &&
-            design_.signals[b.signal->Index()].hvl_elem_kind != ir::HvlKind::kNone) {
+            IsContainerHvlKind(design_.signals[b.signal->Index()].hvl_elem_kind)) {
           return nullptr;
         }
         return b.type;
       }
     }
     if (const auto* aid = std::get_if<lang::IdentExpr>(&base->node); aid != nullptr) {
-      if (fb != nullptr) {
+      const bool unqual = aid->package_scope.empty() && aid->scope_chain.empty();
+      if (unqual && fb != nullptr) {
         if (const auto lit = fb->slot_by_name.find(aid->name);
             lit != fb->slot_by_name.end() && index_depth == 1u &&
-            (*fb->slots)[lit->second].hvl_elem_kind != ir::HvlKind::kNone) {
+            IsContainerHvlKind((*fb->slots)[lit->second].hvl_elem_kind)) {
           return nullptr;
         }
         if (const auto tit = fb->type_by_name.find(aid->name);
@@ -341,12 +369,17 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
             stit != fb->static_types.end() && !stit->second.struct_fields.empty()) {
           return &stit->second;
         }
+        if (fb->slot_by_name.contains(aid->name) || fb->static_signals.contains(aid->name) ||
+            fb->static_arrays.contains(aid->name)) {
+          return nullptr;
+        }
       }
-      if (current_class_.IsValid() && current_class_.Index() < class_field_types_.size()) {
+      if (unqual && current_class_.IsValid() &&
+          current_class_.Index() < class_field_types_.size()) {
         const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
         if (const auto fit = cdef.field_index.find(aid->name);
             fit != cdef.field_index.end() && index_depth == 1u &&
-            cdef.fields[fit->second].hvl_elem_kind != ir::HvlKind::kNone) {
+            IsContainerHvlKind(cdef.fields[fit->second].hvl_elem_kind)) {
           return nullptr;
         }
         if (const auto cfit = class_field_types_[current_class_.Index()].find(aid->name);
@@ -354,25 +387,43 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
             !cfit->second.struct_fields.empty()) {
           return &cfit->second;
         }
+        if (cdef.field_index.contains(aid->name) || cdef.static_fields.contains(aid->name)) {
+          return nullptr;
+        }
       }
-      if (sidx.has_value()) {
+      if (unqual && sidx.has_value()) {
         if (const ScopeBinding b = LookupScopeBinding(*sidx, aid->name); b.signal.has_value()) {
           if (index_depth == 1u &&
-              design_.signals[b.signal->Index()].hvl_elem_kind != ir::HvlKind::kNone) {
+              IsContainerHvlKind(design_.signals[b.signal->Index()].hvl_elem_kind)) {
             return nullptr;
           }
-          if (b.type != nullptr && !b.type->struct_fields.empty()) {
-            return b.type;
-          }
+          return (b.type != nullptr && !b.type->struct_fields.empty()) ? b.type : nullptr;
         } else if (b.array.has_value()) {
-          if (b.type != nullptr) {
-            return b.type;
-          }
+          return b.type;
         }
         if (scopes_[*sidx].elab != nullptr) {
-          if (const auto* pt = scopes_[*sidx].elab->FindParamType(aid->name);
-              pt != nullptr && !pt->struct_fields.empty()) {
-            return pt;
+          if (const auto* pt = scopes_[*sidx].elab->FindParamType(aid->name); pt != nullptr) {
+            return !pt->struct_fields.empty() ? pt : nullptr;
+          }
+        }
+      }
+      if (!HasInnerNonPackageBinding(*aid, sidx, fb)) {
+        if (const auto paid = LookupPackageArray(*aid, sidx, fb); paid.has_value()) {
+          if (const auto pit = pkg_array_elem_types_.find(paid->raw);
+              pit != pkg_array_elem_types_.end() && pit->second != nullptr &&
+              !pit->second->struct_fields.empty()) {
+            return pit->second;
+          }
+        }
+        if (const auto psid = LookupPackageGlobalSignal(*aid, sidx, fb, base->loc);
+            psid.has_value()) {
+          if (index_depth == 1u &&
+              IsContainerHvlKind(design_.signals[psid->Index()].hvl_elem_kind)) {
+            return nullptr;
+          }
+          if (const auto* prt = FindPkgSignalType(*psid);
+              prt != nullptr && !prt->struct_fields.empty()) {
+            return prt;
           }
         }
       }

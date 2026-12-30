@@ -318,6 +318,15 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               }
             }
           }
+          // Package-scoped or imported 2D+ fixed array handle.
+          if (!HasInnerNonPackageBinding(node, sidx, fb)) {
+            if (const auto paid = LookupPackageArray(node, sidx, fb); paid.has_value()) {
+              return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                  .node = ir::ArrayReadExpr{.array = *paid, .indices = {}},
+                  .loc = expr.loc,
+              });
+            }
+          }
           // Package-scoped or imported parameter/enum lookup (e.g. `ibex_pkg::IbexMuBiOff`,
           // `UVM_LOW`).
           if (auto pkg_c = TryLowerPackageConstIdent(node, sidx, pkg_ctx, expr.loc);
@@ -440,7 +449,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           }
           // Packed/unpacked struct / union member read (`p1.s8`, `o2.inner.tag`, `s.attr[i][j].x`).
           if (auto chain = TryResolveStructMemberChain(expr, sidx, fb); chain.has_value()) {
-            return LowerStructMemberChainRead(std::move(*chain), sidx, fb, pkg_ctx, expr.loc);
+            return LowerStructMemberChainRead(std::move(*chain), sidx, fb, pkg_ctx, expr.loc,
+                                              &expr);
           }
           // Sequence `.triggered` endpoint (IEEE 1800-2023 §16.9.11 / §9.4.2.4) or named event
           // `.triggered`!

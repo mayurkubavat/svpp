@@ -15,6 +15,9 @@
 
 namespace svpp::frontend::detail {
 
+void AlignStructHandleKinds(const std::vector<lang::ResolvedStructField>& fields,
+                            std::vector<uint32_t>& offs, std::vector<ir::HvlKind>& kinds);
+
 using BareTypeCallback = void (*)(void* ctx, std::string_view type_name, std::string_view pkg_qual,
                                   const lang::ElaboratedInstance* inst, const std::string& pkg_name,
                                   SourceLoc primary_base_cls_loc);
@@ -514,25 +517,32 @@ void Lowerer::RegisterAllClassDefinitions() {
             (!is_array && hk == ir::HvlKind::kNone) ? RegisterEnumType(frt) : std::nullopt;
         std::vector<uint32_t> embedded_offs;
         std::vector<ir::HvlKind> embedded_kinds;
-        CollectEmbeddedStructHandles(frt.struct_fields, 0u, embedded_offs, embedded_kinds);
-        const ir::HvlKind leaf_hk = ClassifyHvlKind(frt, {});
-        auto elem_kind = LookupInnerElemHvlKind(f.type, f.unpacked_dims, std::nullopt);
+        CollectStructHandleOffsets(&f.type, frt, owner_sidx, f.name, embedded_offs);
+        AlignStructHandleKinds(frt.struct_fields, embedded_offs, embedded_kinds);
+        const ir::HvlKind leaf_hk = ClassifyHvlKind(frt, {}, owner_sidx);
+        std::optional<uint32_t> fcgid;
+        if (leaf_hk == ir::HvlKind::kCovergroup)
+          if (const auto git = design_.covergroup_by_name.find(frt.type_name);
+              git != design_.covergroup_by_name.end())
+            fcgid = git->second;
+        auto elem_kind = LookupInnerElemHvlKind(f.type, f.unpacked_dims, owner_sidx);
         if (elem_kind == ir::HvlKind::kNone && fm_udims.size() >= 2u)
           elem_kind = fm_udims[1].kind;
-        if (elem_kind == ir::HvlKind::kNone && fm_udims.size() == 1u &&
-            leaf_hk == ir::HvlKind::kProcess)
-          elem_kind = ir::HvlKind::kProcess;
-        auto is_atom = [](lang::BaseTypeKind k) noexcept {
+        const bool sh_elem = (fm_udims.size() == 1u && IsScalarHandleHvlKind(leaf_hk));
+        if (elem_kind == ir::HvlKind::kNone && sh_elem)
+          elem_kind = leaf_hk;
+        auto is_atom = [](const lang::ResolvedType& r) noexcept {
           using K = lang::BaseTypeKind;
-          return k == K::kByte || k == K::kShortint || k == K::kInt || k == K::kLongint ||
-                 k == K::kInteger || k == K::kTime || k == K::kReal || k == K::kString ||
-                 k == K::kChandle || k == K::kEvent || k == K::kVoid;
+          return r.kind == K::kByte || r.kind == K::kShortint || r.kind == K::kInt ||
+                 r.kind == K::kLongint || r.kind == K::kInteger || r.kind == K::kTime ||
+                 r.kind == K::kReal || r.kind == K::kString || r.kind == K::kChandle ||
+                 r.kind == K::kEvent || r.kind == K::kVirtualInterface || r.kind == K::kVoid ||
+                 (r.kind == K::kNamed && !r.is_packed && r.struct_fields.empty());
         };
         const uint32_t packed_dim_count =
             !frt.packed_dims.empty()
                 ? static_cast<uint32_t>(frt.packed_dims.size())
-                : ((!is_atom(frt.kind) && (frt.width > 1u || frt.msb != 0 || frt.lsb != 0)) ? 1u
-                                                                                            : 0u);
+                : ((!is_atom(frt) && (frt.width > 1u || frt.msb != 0 || frt.lsb != 0)) ? 1u : 0u);
         const bool has_udims = !fm_udims.empty();
         def.fields.push_back(ir::ClassFieldMeta{
             .name = f.name,
@@ -545,6 +555,7 @@ void Lowerer::RegisterAllClassDefinitions() {
             .hvl_kind = hk,
             .class_id = fcid,
             .enum_id = feid,
+            .covergroup_id = fcgid,
             .rand_qual = rqual,
             .is_array = is_array,
             .is_dynamic_array = uinfo.is_dyn_array,
@@ -555,8 +566,8 @@ void Lowerer::RegisterAllClassDefinitions() {
             .fixed_array_size = uinfo.fixed_arr_sz,
             .fixed_array_lo = uinfo.fixed_arr_lo,
             .fixed_array_descending = uinfo.fixed_arr_desc,
-            .elem_width = frt.width,
-            .elem_signed = frt.is_signed,
+            .elem_width = sh_elem ? 64u : frt.width,
+            .elem_signed = !sh_elem && frt.is_signed,
             .hvl_key_is_string = uinfo.key_is_str,
             .hvl_key_width = key_w,
             .hvl_key_signed = key_sg,
@@ -646,16 +657,14 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
                                const lang::ResolvedType& rt, Logic4 init,
                                const std::vector<lang::RangeDim>& unpacked_dims,
                                std::optional<size_t> sidx) {
-  ir::HvlKind hk = ClassifyHvlKind(rt, {}, sidx);
-  bool key_is_str = false;
-  uint32_t key_w = 0u;
-  bool key_sg = true;
+  const ir::HvlKind leaf_hk = ClassifyHvlKind(rt, {}, sidx);
+  ir::HvlKind hk = leaf_hk;
+  bool key_is_str = false, key_sg = true, fixed_arr_desc = false;
+  uint32_t key_w = 0u, fixed_arr_sz = 0u;
+  int64_t fixed_arr_lo = 0;
   ClassId key_cid = ClassId::Invalid();
   std::optional<uint32_t> key_eid;
   const bool elem_is_str = (rt.kind == lang::BaseTypeKind::kString);
-  uint32_t fixed_arr_sz = 0;
-  int64_t fixed_arr_lo = 0;
-  bool fixed_arr_desc = false;
   if (!unpacked_dims.empty()) {
     const lang::RangeDim& ud = unpacked_dims[0];
     if (ud.kind == lang::RangeDim::Kind::kQueue)
@@ -665,17 +674,15 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
     else if (const auto aki = TryResolveAssocKeyDim(ud, sidx); aki.has_value()) {
       hk = ir::HvlKind::kAssocArray;
       key_is_str = aki->is_string;
-      key_w = aki->key_width;
-      key_sg = aki->key_signed;
-      key_cid = aki->key_class_id;
-      key_eid = aki->key_enum_id;
+      key_w = aki->key_width, key_sg = aki->key_signed;
+      key_cid = aki->key_class_id, key_eid = aki->key_enum_id;
     } else {
       hk = ir::HvlKind::kDynArray;
       const size_t eval_sc = sidx.value_or(0);
-      if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
-        const int64_t sz = EvalStaticI64(*ud.msb, eval_sc).value_or(1);
-        fixed_arr_sz = static_cast<uint32_t>(std::max<int64_t>(0, sz));
-      } else if (ud.msb != nullptr && ud.lsb != nullptr) {
+      if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr)
+        fixed_arr_sz = static_cast<uint32_t>(
+            std::max<int64_t>(0, EvalStaticI64(*ud.msb, eval_sc).value_or(1)));
+      else if (ud.msb != nullptr && ud.lsb != nullptr) {
         const int64_t hi = EvalStaticI64(*ud.msb, eval_sc).value_or(0);
         const int64_t lo = EvalStaticI64(*ud.lsb, eval_sc).value_or(0);
         fixed_arr_sz = static_cast<uint32_t>(std::abs(hi - lo) + 1);
@@ -685,36 +692,33 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   }
   ClassId cid = ClassId::Invalid();
   std::optional<uint32_t> cgid;
-  if (hk == ir::HvlKind::kClassObject ||
-      ((hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
-        hk == ir::HvlKind::kAssocArray) &&
-       rt.kind == lang::BaseTypeKind::kNamed)) {
+  const bool is_cont = (hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
+                        hk == ir::HvlKind::kAssocArray);
+  if (hk == ir::HvlKind::kClassObject || (is_cont && rt.kind == lang::BaseTypeKind::kNamed))
     if (const auto cit = LookupClassByName(rt.type_name, sidx))
       cid = *cit;
-  } else if (hk == ir::HvlKind::kCovergroup) {
+  if (hk == ir::HvlKind::kCovergroup || (is_cont && leaf_hk == ir::HvlKind::kCovergroup))
     if (const auto git = design_.covergroup_by_name.find(rt.type_name);
         git != design_.covergroup_by_name.end())
       cgid = git->second;
-  }
   const uint32_t slot =
       fb.AddSlot(std::move(name), rt, std::move(init), hk, cid, RegisterEnumType(rt), cgid);
   ir::LocalSlotMeta& meta = (*fb.slots)[slot];
-  meta.hvl_elem_width = rt.width;
-  meta.hvl_elem_signed = rt.is_signed;
-  meta.hvl_elem_four_state = rt.four_state;
-  meta.hvl_key_is_string = key_is_str;
-  meta.hvl_key_width = key_w;
-  meta.hvl_key_signed = key_sg;
-  meta.hvl_key_class_id = key_cid;
-  meta.hvl_key_enum_id = key_eid;
-  meta.hvl_elem_is_string = elem_is_str;
+  const bool sh_elem = (unpacked_dims.size() == 1u && IsScalarHandleHvlKind(leaf_hk));
+  if (sh_elem)
+    meta.hvl_elem_kind = leaf_hk;
+  meta.hvl_elem_width = sh_elem ? 64u : rt.width, meta.hvl_elem_signed = !sh_elem && rt.is_signed;
+  meta.hvl_elem_four_state = !sh_elem && rt.four_state, meta.hvl_key_is_string = key_is_str;
+  meta.hvl_key_width = key_w, meta.hvl_key_signed = key_sg;
+  meta.hvl_key_class_id = key_cid, meta.hvl_key_enum_id = key_eid;
+  meta.hvl_elem_is_string = elem_is_str, meta.fixed_array_descending = fixed_arr_desc;
   meta.hvl_elem_is_real = (rt.kind == lang::BaseTypeKind::kReal) && !unpacked_dims.empty();
   meta.is_real = (rt.kind == lang::BaseTypeKind::kReal) && unpacked_dims.empty();
   meta.queue_capacity = QueueCapacity(unpacked_dims, sidx.value_or(0));
   meta.fixed_array_size = fixed_arr_sz, meta.fixed_array_lo = fixed_arr_lo;
-  meta.fixed_array_descending = fixed_arr_desc;
-  CollectEmbeddedStructHandles(rt.struct_fields, 0u, meta.embedded_handle_offsets,
-                               meta.embedded_handle_kinds);
+  CollectStructHandleOffsets(nullptr, rt, sidx, meta.name, meta.embedded_handle_offsets);
+  AlignStructHandleKinds(rt.struct_fields, meta.embedded_handle_offsets,
+                         meta.embedded_handle_kinds);
   return slot;
 }
 

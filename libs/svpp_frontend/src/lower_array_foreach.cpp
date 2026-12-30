@@ -30,7 +30,7 @@ bool IsPredefinedAtomType(lang::BaseTypeKind k) noexcept {
          k == lang::BaseTypeKind::kInteger || k == lang::BaseTypeKind::kTime ||
          k == lang::BaseTypeKind::kReal || k == lang::BaseTypeKind::kString ||
          k == lang::BaseTypeKind::kChandle || k == lang::BaseTypeKind::kEvent ||
-         k == lang::BaseTypeKind::kVoid;
+         k == lang::BaseTypeKind::kVirtualInterface || k == lang::BaseTypeKind::kVoid;
 }
 
 void AppendExplicitPackedBounds(const lang::ResolvedType* rt,
@@ -40,7 +40,10 @@ void AppendExplicitPackedBounds(const lang::ResolvedType* rt,
   if (!rt->packed_dims.empty()) {
     for (const auto& [msb, lsb] : rt->packed_dims)
       out.emplace_back(msb, lsb);
-  } else if (!IsPredefinedAtomType(rt->kind) && (rt->width > 1u || rt->msb != 0 || rt->lsb != 0)) {
+  } else if (!IsPredefinedAtomType(rt->kind) &&
+             !(rt->kind == lang::BaseTypeKind::kNamed && !rt->is_packed &&
+               rt->struct_fields.empty()) &&
+             (rt->width > 1u || rt->msb != 0 || rt->lsb != 0)) {
     out.emplace_back(rt->msb, rt->lsb);
   }
 }
@@ -310,6 +313,14 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
       }
     }
   }
+  if (const auto* rid = std::get_if<lang::IdentExpr>(&root_e->node);
+      rid != nullptr && !HasInnerNonPackageBinding(*rid, sidx, fb)) {
+    if (const auto paid = LookupPackageArray(*rid, sidx, fb); paid.has_value()) {
+      const auto pit = pkg_array_elem_types_.find(paid->raw);
+      return lower_sim_array(*paid, prefix_depth,
+                             (pit != pkg_array_elem_types_.end()) ? pit->second : nullptr);
+    }
+  }
 
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr arr_e,
                         LowerExpr(*node.array_expr, sidx, fb, nullptr, pkg_ctx));
@@ -522,7 +533,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     if (hk == ir::HvlKind::kDynArray)
       set_fixed_bounds(ds, sz, lo, desc);
     dim_specs.push_back(std::move(ds));
-    if (elem_hk != ir::HvlKind::kNone)
+    if (IsContainerHvlKind(elem_hk))
       dim_specs.push_back(ForeachDimSpec{.kind = elem_hk});
   };
   auto push_hvl_or_packed = [&](ir::HvlKind hk, uint32_t sz, int64_t lo, bool desc, bool kstr,
@@ -534,9 +545,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
         return;
       if (prefix_depth == 0u)
         push_hvl_dim(hk, sz, lo, desc, kstr, kw, ksgn, kcid, keid, elem_hk);
-      else if (prefix_depth == 1u && elem_hk != ir::HvlKind::kNone)
+      else if (prefix_depth == 1u && IsContainerHvlKind(elem_hk))
         dim_specs.push_back(ForeachDimSpec{.kind = elem_hk});
-      const size_t nu = (elem_hk != ir::HvlKind::kNone) ? 2u : 1u;
+      const size_t nu = IsContainerHvlKind(elem_hk) ? 2u : 1u;
       push_packed_dims(rt, (prefix_depth > nu) ? (prefix_depth - nu) : 0u);
     } else if (rt != nullptr)
       push_packed_dims(rt, prefix_depth);
@@ -564,13 +575,13 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     } else if (fm->is_array || fm->hvl_kind == ir::HvlKind::kQueue ||
                fm->hvl_kind == ir::HvlKind::kDynArray || fm->hvl_kind == ir::HvlKind::kAssocArray ||
                fm->hvl_kind == ir::HvlKind::kString) {
-      n_unpacked = (fm->hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
+      n_unpacked = IsContainerHvlKind(fm->hvl_elem_kind) ? 2u : 1u;
       if (prefix_depth == 0u)
         push_hvl_dim(fm->is_array ? ir::HvlKind::kDynArray : fm->hvl_kind, fm->fixed_array_size,
                      fm->fixed_array_lo, fm->fixed_array_descending, fm->hvl_key_is_string,
                      fm->hvl_key_width, fm->hvl_key_signed, fm->hvl_key_class_id,
                      fm->hvl_key_enum_id, fm->hvl_elem_kind);
-      else if (prefix_depth == 1u && fm->hvl_elem_kind != ir::HvlKind::kNone)
+      else if (prefix_depth == 1u && IsContainerHvlKind(fm->hvl_elem_kind))
         dim_specs.push_back(ForeachDimSpec{.kind = fm->hvl_elem_kind});
     }
     if (fm->packed_dim_count > 0u) {

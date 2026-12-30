@@ -478,56 +478,6 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
   return ir::HvlKind::kNone;
 }
 
-Kernel::Impl::EvalVal Kernel::Impl::EvalHvlStmtReceiver(const ir::SimDesign& design,
-                                                        const StateBuffer& state,
-                                                        const ir::HvlMethodCallIrStmt& node,
-                                                        const std::vector<Logic4>& locals,
-                                                        uint64_t now, uint32_t rec_depth) {
-  // A first push needs a writable slot. Resolve it during the read so neither
-  // the outer expression nor the index runs again when the handle is null.
-  if (const auto* rd = std::get_if<ir::HvlIndexReadIrExpr>(&node.receiver->node);
-      rd != nullptr && rd->elem_kind == ir::HvlKind::kQueue &&
-      (node.method == "push_back" || node.method == "push_front" || node.method == "insert")) {
-    return EvalHvlIndexRead(design, state, *rd, locals, now, rec_depth, /*create_queue=*/true);
-  }
-  return EvalExpr(design, state, *node.receiver, locals, now, rec_depth);
-}
-
-std::optional<uint32_t> Kernel::Impl::InferReceiverEnumId(const ir::SimDesign& design,
-                                                          const ir::IrExpr& recv) const {
-  if (const auto* sr = std::get_if<ir::SignalReadExpr>(&recv.node); sr != nullptr) {
-    return design.signals[sr->signal.Index()].enum_id;
-  }
-  if (const auto* lr = std::get_if<ir::LocalReadExpr>(&recv.node); lr != nullptr) {
-    if (current_local_metas_ != nullptr && lr->slot < current_local_metas_->size()) {
-      return (*current_local_metas_)[lr->slot].enum_id;
-    }
-  }
-  if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&recv.node); of != nullptr) {
-    if (std::holds_alternative<ir::ThisIrExpr>(of->obj_expr->node) && current_this_.IsValid()) {
-      if (const auto* obj = hvl_heap.GetObject(current_this_);
-          obj != nullptr && obj->class_id.Index() < design.classes.size()) {
-        const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
-        if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
-          return cdef.fields[fit->second].enum_id;
-        }
-      }
-    }
-    if (const auto* lr = std::get_if<ir::LocalReadExpr>(&of->obj_expr->node);
-        lr != nullptr && current_local_metas_ != nullptr &&
-        lr->slot < current_local_metas_->size()) {
-      const ClassId cid = (*current_local_metas_)[lr->slot].class_id;
-      if (cid.IsValid() && cid.Index() < design.classes.size()) {
-        const ir::SimClassDef& cdef = design.classes[cid.Index()];
-        if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
-          return cdef.fields[fit->second].enum_id;
-        }
-      }
-    }
-  }
-  return std::nullopt;
-}
-
 // =============================================================================
 // 4. Container, String & Fixed-Array-Ref Indexed Reads
 // =============================================================================
@@ -537,7 +487,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
                                                      const ir::HvlIndexReadIrExpr& rd,
                                                      const std::vector<Logic4>& locals,
                                                      uint64_t now, uint32_t rec_depth,
-                                                     bool create_queue, bool create_assoc_key_str) {
+                                                     bool create_queue, bool create_assoc_key_str,
+                                                     bool force_elem_is_handle) {
   if (rd.kind == ir::HvlKind::kString) {
     std::string sv;
     if (rd.handle_expr != nullptr) {
@@ -593,10 +544,24 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     }
   }
   uint32_t h = 0u;
+  std::optional<EvalVal> pre_kv;
   if (rd.handle_expr != nullptr) {
-    h = static_cast<uint32_t>(EvalExpr(design, state, *rd.handle_expr, locals, now, rec_depth + 1)
-                                  .logic.ToU64()
-                                  .value_or(0));
+    const auto* prd =
+        create_queue ? std::get_if<ir::HvlIndexReadIrExpr>(&rd.handle_expr->node) : nullptr;
+    if (prd != nullptr &&
+        (prd->elem_kind == ir::HvlKind::kQueue || prd->elem_kind == ir::HvlKind::kAssocArray)) {
+      bool pkey_str = false;
+      if (prd->elem_kind == ir::HvlKind::kAssocArray) {
+        pre_kv = EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
+        pkey_str = pre_kv->is_string;
+      }
+      const EvalVal hv =
+          EvalHvlIndexRead(design, state, *prd, locals, now, rec_depth + 1, true, pkey_str, true);
+      h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+    } else {
+      const EvalVal hv = EvalExpr(design, state, *rd.handle_expr, locals, now, rec_depth + 1);
+      h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+    }
   } else if (rd.handle_sig.IsValid()) {
     h = static_cast<uint32_t>(
         ReadEffectiveSignal(state, rd.handle_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
@@ -616,26 +581,39 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
                                                        : IsAutoLocalExpr(rd.handle_expr.get());
   const bool allow_prep = !create_queue && !is_auto_local;
   const EvalVal kv =
-      rd.kind == ir::HvlKind::kQueue
-          ? EvalQueueIndex(design, state, h, *rd.key_expr, locals, now, rec_depth, allow_prep)
-          : EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
+      pre_kv.has_value()
+          ? std::move(*pre_kv)
+          : (rd.kind == ir::HvlKind::kQueue
+                 ? EvalQueueIndex(design, state, h, *rd.key_expr, locals, now, rec_depth,
+                                  allow_prep)
+                 : EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth));
 
   // An X/Z index must not alias an already populated queue at index zero.
   if (rd.elem_kind == ir::HvlKind::kQueue && !kv.logic.IsKnown() &&
       (rd.kind == ir::HvlKind::kDynArray || rd.kind == ir::HvlKind::kQueue)) {
     return EvalVal{.is_string = false, .logic = Logic4::Zero(64)};
   }
+  const LazyInnerMeta meta = create_queue ? ResolveLazyInnerMeta(design, rd) : LazyInnerMeta{};
+  const bool is_mid = meta.is_intermediate || force_elem_is_handle;
   const auto create = [&](const auto& outer, bool elem_string, auto store) {
+    const uint32_t ew = is_mid ? 64u : (meta.valid ? meta.elem_width : outer.elem_width);
+    const bool esg = !is_mid && (meta.valid ? meta.elem_signed : outer.elem_signed);
+    const bool estr = !is_mid && (meta.valid ? meta.elem_is_string : elem_string);
+    const bool eh = is_mid || (meta.valid ? meta.elem_is_handle
+                                          : (meta.elem_is_handle || outer.elem_is_handle));
+    const std::vector<uint32_t> offs =
+        is_mid ? std::vector<uint32_t>{}
+               : (meta.valid ? (meta.elem_handle_offsets != nullptr ? *meta.elem_handle_offsets
+                                                                    : std::vector<uint32_t>{})
+                             : outer.elem_handle_offsets);
+    const uint32_t mb = is_mid ? 0u : (meta.valid ? meta.elem_max_bound : outer.elem_max_bound);
+    const std::vector<ir::HvlKind> kinds =
+        is_mid ? std::vector<ir::HvlKind>{} : outer.elem_handle_kinds;
     const uint32_t qh =
         (rd.elem_kind == ir::HvlKind::kAssocArray)
-            ? hvl_heap.AllocAssocArray(outer.elem_width, outer.elem_signed, create_assoc_key_str,
-                                       outer.elem_is_handle, false, outer.elem_handle_offsets,
-                                       elem_string, outer.elem_max_bound, ir::HvlKind::kNone,
-                                       outer.elem_handle_kinds)
-            : hvl_heap.AllocQueue(outer.elem_width, outer.elem_signed, elem_string,
-                                  outer.elem_max_bound, outer.elem_is_handle,
-                                  outer.elem_handle_offsets, 0u, ir::HvlKind::kNone,
-                                  outer.elem_handle_kinds);
+            ? hvl_heap.AllocAssocArray(ew, esg, create_assoc_key_str, eh, false, offs, estr, mb,
+                                       ir::HvlKind::kNone, kinds)
+            : hvl_heap.AllocQueue(ew, esg, estr, mb, eh, offs, 0u, ir::HvlKind::kNone, kinds);
     if (qh == 0u) {
       ReportHeapLimitIfExceeded();
     } else {
@@ -644,64 +622,76 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(64, qh, false)};
   };
 
+  const bool can_lazy_create =
+      create_queue &&
+      (rd.elem_kind == ir::HvlKind::kQueue || rd.elem_kind == ir::HvlKind::kAssocArray);
+  const std::optional<ir::HvlKind> rhk =
+      (rd.elem_kind != ir::HvlKind::kNone) ? std::optional<ir::HvlKind>(rd.elem_kind)
+                                           : std::nullopt;
+  const auto null_elem = [&]() {
+    return EvalVal{.is_string = false,
+                   .logic = rhk.has_value() ? Logic4::Zero(64, false) : Logic4::Zero(32, true),
+                   .runtime_hvl_kind = rhk};
+  };
+  const auto make_elem = [&](const HvlValue& e) -> EvalVal {
+    if (rd.elem_is_real) {
+      const auto rv = std::bit_cast<double>(e.bits.Resize(64, false).ToU64().value_or(0));
+      return EvalVal{.is_string = false, .is_real = true, .real_val = rv, .logic = e.bits};
+    }
+    return EvalVal{.is_string = e.is_string && !rhk.has_value(),
+                   .logic = e.bits,
+                   .str = rhk.has_value() ? std::string{} : e.str,
+                   .runtime_hvl_kind = rhk};
+  };
   if (rd.kind == ir::HvlKind::kQueue) {
     if (const QueueSlot* q = LookupPreponedQueue(state, h, allow_prep);
         q != nullptr && !q->elems.empty()) {
       const size_t pos = kv.logic.ToU64().value_or(q->elems.size());
       if (pos < q->elems.size()) {
         const HvlValue& e = q->elems[pos];
-        if (create_queue && e.AsHandle() == 0u) {
+        if (can_lazy_create && e.AsHandle() == 0u) {
           return create(*q, q->elem_string, [&](HvlValue value) {
-            // AllocQueue can relocate the outer queue.
             hvl_heap.GetQueue(h)->elems[pos] = std::move(value);
           });
         }
-        if (rd.elem_is_real) {
-          return make_real(e.bits);
-        }
-        return EvalVal{.is_string = e.is_string, .logic = e.bits, .str = e.str};
+        return make_elem(e);
       }
     }
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    return null_elem();
   }
   if (rd.kind == ir::HvlKind::kDynArray || rd.kind == ir::HvlKind::kFixedArrayRef) {
     const DynArraySlot* da = LookupPreponedDynArray(state, h, allow_prep);
     if (da != nullptr) {
       if (!kv.logic.IsKnown()) {
-        return EvalVal{.is_string = (rd.elem_kind == ir::HvlKind::kNone) && da->elem_string,
+        return EvalVal{.is_string = !rhk.has_value() && da->elem_string,
                        .logic = Logic4::Zero(da->elem_width, da->elem_signed),
-                       .str = {}};
+                       .runtime_hvl_kind = rhk};
       }
       const auto raw_idx =
           static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
       if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
         const HvlValue& e = da->elems[*pos];
-        if (create_queue && e.AsHandle() == 0u) {
+        if (can_lazy_create && e.AsHandle() == 0u) {
           return create(*da, da->elem_string, [&](HvlValue value) {
             if (auto* mut_da = hvl_heap.GetDynArray(h); mut_da != nullptr) {
               mut_da->elems[*pos] = std::move(value);
             }
           });
         }
-        if (rd.elem_is_real) {
-          return make_real(e.bits);
-        }
-        if (rd.elem_kind != ir::HvlKind::kNone) {
-          return EvalVal{.is_string = false, .logic = e.bits};
-        }
-        return EvalVal{.is_string = e.is_string, .logic = e.bits, .str = e.str};
+        return make_elem(e);
       }
-      return EvalVal{.is_string = (rd.elem_kind == ir::HvlKind::kNone) && da->elem_string,
+      return EvalVal{.is_string = !rhk.has_value() && da->elem_string,
                      .logic = Logic4::Zero(da->elem_width, da->elem_signed),
-                     .str = {}};
+                     .runtime_hvl_kind = rhk};
     }
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    return null_elem();
   }
   if (rd.kind == ir::HvlKind::kAssocArray) {
     if (const AssocArraySlot* aa = LookupPreponedAssocArray(state, h, allow_prep); aa != nullptr) {
       auto missing_elem = [&](bool force_handle) -> EvalVal {
         if (force_handle || rd.elem_kind != ir::HvlKind::kNone || aa->elem_is_handle)
-          return EvalVal{.is_string = false, .logic = Logic4::Zero(64u, false)};
+          return EvalVal{
+              .is_string = false, .logic = Logic4::Zero(64u, false), .runtime_hvl_kind = rhk};
         if (aa->elem_string)
           return EvalVal{.is_string = true, .logic = Logic4::Zero(1), .str = {}};
         if (rd.elem_is_real)
@@ -718,7 +708,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
         const HvlValue* value = it != entries.end() ? &it->second
                                 : aa->default_value ? &*aa->default_value
                                                     : nullptr;
-        if (create_queue && (value == nullptr || value->AsHandle() == 0u)) {
+        if (can_lazy_create && (value == nullptr || value->AsHandle() == 0u)) {
           const auto key_copy = key;
           return create(*aa, aa->elem_string, [&](HvlValue handle) {
             if (auto* aa2 = hvl_heap.GetAssocArray(h); aa2 != nullptr) {
@@ -729,27 +719,21 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
             }
           });
         }
-        if (value != nullptr)
-          return rd.elem_is_real
-                     ? make_real(value->bits)
-                     : EvalVal{
-                           .is_string = value->is_string, .logic = value->bits, .str = value->str};
-        return missing_elem(false);
+        return (value != nullptr) ? make_elem(*value) : missing_elem(false);
       };
       if (aa->key_is_string)
         return read_key(aa->str_map, kv.str);
       if (!kv.logic.IsKnown()) {
-        if (aa->default_value && !create_queue) {
-          const auto& value = *aa->default_value;
-          return EvalVal{.is_string = value.is_string, .logic = value.bits, .str = value.str};
+        if (aa->default_value && !can_lazy_create) {
+          return make_elem(*aa->default_value);
         }
-        return missing_elem(create_queue);
+        return missing_elem(can_lazy_create);
       }
       return read_key(aa->int_map, aa->NormalizeIntKey(kv.logic));
     }
-    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    return null_elem();
   }
-  return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  return null_elem();
 }
 
 }  // namespace svpp::sim

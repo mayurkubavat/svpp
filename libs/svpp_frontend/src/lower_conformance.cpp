@@ -20,18 +20,6 @@ namespace svpp::frontend::detail {
 
 namespace {
 
-const lang::DataType* FindTypedefAstInItems(const std::vector<lang::ModuleItem>& items,
-                                            std::string_view name) {
-  for (const lang::ModuleItem& it : items) {
-    if (const auto* td = std::get_if<lang::TypedefDecl>(&it.node); td != nullptr) {
-      if (td->name == name) {
-        return &td->type;
-      }
-    }
-  }
-  return nullptr;
-}
-
 const lang::DataType* FindVarAstInItems(const std::vector<lang::ModuleItem>& items,
                                         std::string_view name) {
   for (const lang::ModuleItem& it : items) {
@@ -444,80 +432,30 @@ const lang::DataType* Lowerer::FindStructAstDataType(const lang::DataType* ast_d
                                                      const lang::ResolvedType& rt,
                                                      std::optional<size_t> sidx,
                                                      std::string_view var_name) const {
-  auto resolve_named = [&](std::string_view tname,
-                           std::string_view pkg_name) -> const lang::DataType* {
-    if (tname.empty()) {
-      return nullptr;
-    }
-    const std::string tkey(tname);
-    if (!pkg_name.empty()) {
-      if (const auto pit = pkg_typedef_asts_by_pkg_.find(std::string(pkg_name));
-          pit != pkg_typedef_asts_by_pkg_.end()) {
-        if (const auto tdit = pit->second.find(tkey);
-            tdit != pit->second.end() && tdit->second != nullptr) {
-          return &tdit->second->type;
-        }
-      }
-    }
-    if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr &&
-        scopes_[*sidx].elab->decl != nullptr) {
-      if (const auto* d = FindTypedefAstInItems(scopes_[*sidx].elab->decl->items, tname);
-          d != nullptr) {
-        return d;
-      }
-    }
-    if (current_class_.IsValid()) {
-      const size_t ci = current_class_.Index();
-      if (ci < class_ast_by_id_.size() && class_ast_by_id_[ci] != nullptr) {
-        for (const lang::TypedefDecl& td : class_ast_by_id_[ci]->typedefs) {
-          if (td.name == tname) {
-            return &td.type;
-          }
-        }
-      }
-      if (ci < class_owner_inst_by_id_.size() && class_owner_inst_by_id_[ci] != nullptr &&
-          class_owner_inst_by_id_[ci]->decl != nullptr) {
-        if (const auto* d = FindTypedefAstInItems(class_owner_inst_by_id_[ci]->decl->items, tname);
-            d != nullptr) {
-          return d;
-        }
-      }
-    }
-    if (!current_pkg_ctx_.empty()) {
-      if (const auto pit = pkg_typedef_asts_by_pkg_.find(current_pkg_ctx_);
-          pit != pkg_typedef_asts_by_pkg_.end()) {
-        if (const auto tdit = pit->second.find(tkey);
-            tdit != pit->second.end() && tdit->second != nullptr) {
-          return &tdit->second->type;
-        }
-      }
-    }
-    if (const auto tdit = pkg_typedef_ast_by_name_.find(tkey);
-        tdit != pkg_typedef_ast_by_name_.end() && tdit->second != nullptr) {
-      return &tdit->second->type;
-    }
-    return nullptr;
-  };
-
+  std::string cur_pkg = current_pkg_ctx_;
+  std::optional<size_t> eff_sidx = sidx;
   const lang::DataType* cur = ast_dt;
   if (cur == nullptr && !var_name.empty() && sidx.has_value() && *sidx < scopes_.size() &&
       scopes_[*sidx].elab != nullptr && scopes_[*sidx].elab->decl != nullptr) {
     cur = FindVarAstInItems(scopes_[*sidx].elab->decl->items, var_name);
   }
+  lang::DataType probe;
   if (cur == nullptr && !rt.type_name.empty()) {
-    cur = resolve_named(rt.type_name, "");
-  }
-  for (uint32_t guard = 0; guard < 16u && cur != nullptr; ++guard) {
-    if (!cur->struct_fields.empty()) {
-      return cur;
+    std::string_view tn = rt.type_name;
+    probe.kind = lang::BaseTypeKind::kNamed;
+    if (const size_t sep = tn.find("::"); sep != std::string_view::npos) {
+      probe.package_name = std::string(tn.substr(0u, sep));
+      probe.type_name = std::string(tn.substr(sep + 2u));
+    } else {
+      probe.type_name = std::string(tn);
     }
-    if (cur->kind == lang::BaseTypeKind::kNamed) {
-      cur = resolve_named(cur->type_name, cur->package_name);
-      continue;
-    }
-    break;
+    cur = &probe;
   }
-  return nullptr;
+  if (cur == nullptr) {
+    return nullptr;
+  }
+  const lang::DataType* res = ChaseTypedefAst(cur, cur_pkg, eff_sidx, nullptr);
+  return (res != nullptr && res != &probe && !res->struct_fields.empty()) ? res : nullptr;
 }
 
 Lowerer::TypedefUnpackedDimsResult Lowerer::LookupTypedefUnpackedDimsWithPkg(
@@ -847,6 +785,159 @@ Status Lowerer::CheckNotConstRefWrite(const lang::Expr& expr, const LocalFrameBu
     }
   }
   return OkStatus();
+}
+
+void Lowerer::PopulateIndexedNewContainerMeta(const ir::IrLvalue& lhs, const lang::Expr& lhs_ast,
+                                              std::optional<size_t> sidx,
+                                              const LocalFrameBuilder* fb,
+                                              ir::HvlNewIrExpr& hn) const {
+  const auto* hil = ir::GetBoxedIf<ir::HvlIndexLval>(lhs.target);
+  if (hil == nullptr) {
+    return;
+  }
+  size_t idx_depth = 0u;
+  const lang::Expr* base_e = &lhs_ast;
+  while (const auto* ix = std::get_if<lang::IndexExpr>(&base_e->node)) {
+    if (!ix->base) {
+      break;
+    }
+    ++idx_depth;
+    base_e = ix->base.get();
+  }
+  uint32_t leaf_w = hn.elem_width;
+  bool leaf_sg = hn.elem_signed;
+  bool leaf_str = hn.elem_is_string;
+  bool leaf_gc = false;
+  size_t total_udims = 0u;
+  auto apply_sig = [&](SignalId sid) {
+    if (!sid.IsValid() || sid.Index() >= design_.signals.size()) {
+      return;
+    }
+    const ir::SimSignal& s = design_.signals[sid.Index()];
+    leaf_w = s.hvl_elem_width;
+    leaf_sg = s.hvl_elem_signed;
+    leaf_str = s.hvl_elem_is_string;
+    hn.elem_max_bound = s.elem_queue_capacity;
+    hn.elem_handle_offsets = s.embedded_handle_offsets;
+    if (const auto dit = sig_unpacked_dim_count_.find(sid.raw);
+        dit != sig_unpacked_dim_count_.end() && dit->second > 0u) {
+      total_udims = dit->second;
+    }
+    if (total_udims == 0u && fb != nullptr) {
+      if (const auto dit = fb->static_sig_unpacked_dims.find(sid.raw);
+          dit != fb->static_sig_unpacked_dims.end()) {
+        total_udims = dit->second;
+      }
+    }
+    const lang::ResolvedType* rt = FindPkgSignalType(sid);
+    if (rt != nullptr && total_udims == 0u) {
+      total_udims = rt->unpacked_dims.size();
+    }
+    if (s.class_id.IsValid() || s.covergroup_id.has_value()) {
+      leaf_gc = true;
+    } else if (rt != nullptr) {
+      const ir::HvlKind lhk = ClassifyHvlKind(*rt, {}, sidx);
+      leaf_gc = IsGcTracedHvlKind(lhk) && lhk != ir::HvlKind::kString;
+    }
+    if (total_udims == 0u && s.scope.IsValid() && s.scope.Index() < scopes_.size() &&
+        scopes_[s.scope.Index()].elab != nullptr) {
+      for (const lang::ElaboratedSignal& es : scopes_[s.scope.Index()].elab->Signals()) {
+        if (es.name == s.name) {
+          total_udims = es.unpacked_dims.size() + es.type.unpacked_dims.size();
+          break;
+        }
+      }
+    }
+  };
+  auto apply_local = [&](uint32_t slot) {
+    if (fb == nullptr || slot >= fb->slots->size()) {
+      return;
+    }
+    const ir::LocalSlotMeta& lm = (*fb->slots)[slot];
+    leaf_w = lm.hvl_elem_width;
+    leaf_sg = lm.hvl_elem_signed;
+    leaf_str = lm.hvl_elem_is_string;
+    hn.elem_max_bound = lm.elem_queue_capacity;
+    hn.elem_handle_offsets = lm.embedded_handle_offsets;
+    if (const auto dit = fb->slot_unpacked_dims.find(slot); dit != fb->slot_unpacked_dims.end()) {
+      total_udims = dit->second;
+    }
+    if (lm.class_id.IsValid() || lm.covergroup_id.has_value()) {
+      leaf_gc = true;
+    } else if (const auto tit = fb->type_by_name.find(lm.name); tit != fb->type_by_name.end()) {
+      const ir::HvlKind lhk = ClassifyHvlKind(tit->second, {}, sidx);
+      leaf_gc = IsGcTracedHvlKind(lhk) && lhk != ir::HvlKind::kString;
+    }
+  };
+  auto apply_class_field = [&](const ir::ClassFieldMeta& fm) {
+    leaf_w = fm.elem_width;
+    leaf_sg = fm.elem_signed;
+    leaf_str = fm.hvl_elem_is_string;
+    hn.elem_max_bound = fm.elem_queue_capacity;
+    hn.elem_handle_offsets = fm.embedded_handle_offsets;
+    total_udims = fm.unpacked_dims.size();
+    leaf_gc = fm.class_id.IsValid() || fm.hvl_elem_is_handle;
+  };
+  if (hil->handle_sig.IsValid()) {
+    apply_sig(hil->handle_sig);
+  } else if (hil->local_slot.has_value()) {
+    apply_local(*hil->local_slot);
+  } else if (const auto* mem = std::get_if<lang::MemberExpr>(&base_e->node);
+             mem != nullptr && mem->base != nullptr) {
+    if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
+      if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
+        apply_class_field(cdef->fields[fit->second]);
+      } else if (const auto sfit = cdef->static_fields.find(mem->member);
+                 sfit != cdef->static_fields.end()) {
+        apply_sig(sfit->second);
+      }
+    }
+  } else if (const auto* id = std::get_if<lang::IdentExpr>(&base_e->node); id != nullptr) {
+    const bool unqual = id->package_scope.empty() && id->scope_chain.empty();
+    bool resolved = false;
+    if (unqual && fb != nullptr) {
+      if (const auto lit = fb->slot_by_name.find(id->name); lit != fb->slot_by_name.end()) {
+        apply_local(lit->second);
+        resolved = true;
+      } else if (const auto stit = fb->static_signals.find(id->name);
+                 stit != fb->static_signals.end()) {
+        apply_sig(stit->second);
+        resolved = true;
+      }
+    }
+    if (!resolved && unqual && current_class_.IsValid() &&
+        current_class_.Index() < design_.classes.size()) {
+      const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+      if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+        apply_class_field(cdef.fields[fit->second]);
+        resolved = true;
+      } else if (const auto sfit = cdef.static_fields.find(id->name);
+                 sfit != cdef.static_fields.end()) {
+        apply_sig(sfit->second);
+        resolved = true;
+      }
+    }
+    if (!resolved && unqual && sidx.has_value()) {
+      if (const auto sid = LookupScopeSignal(*sidx, id->name); sid.has_value()) {
+        apply_sig(*sid);
+        resolved = true;
+      }
+    }
+    if (!resolved && !HasInnerNonPackageBinding(*id, sidx, fb)) {
+      if (const auto psid = LookupPackageGlobalSignal(*id, sidx, fb, base_e->loc);
+          psid.has_value()) {
+        apply_sig(*psid);
+      }
+    }
+  }
+  const bool has_deeper = (total_udims > idx_depth + 1u);
+  hn.elem_width = has_deeper ? 64u : leaf_w;
+  hn.elem_signed = !has_deeper && leaf_sg;
+  hn.elem_is_string = !has_deeper && leaf_str;
+  hn.elem_is_handle = has_deeper || leaf_gc;
+  if (has_deeper) {
+    hn.elem_handle_offsets.clear();
+  }
 }
 
 }  // namespace svpp::frontend::detail

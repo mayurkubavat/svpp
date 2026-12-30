@@ -30,8 +30,11 @@ bool IsKnownNonArrayType(const lang::ResolvedType& rt) {
     case lang::BaseTypeKind::kReal:
     case lang::BaseTypeKind::kChandle:
     case lang::BaseTypeKind::kEvent:
+    case lang::BaseTypeKind::kVirtualInterface:
     case lang::BaseTypeKind::kVoid:
       return rt.packed_dims.empty();
+    case lang::BaseTypeKind::kNamed:
+      return !rt.is_packed && rt.packed_dims.empty() && rt.struct_fields.empty();
     case lang::BaseTypeKind::kBit:
     case lang::BaseTypeKind::kLogic:
       return rt.packed_dims.empty() && rt.width <= 1u && rt.msb == 0 && rt.lsb == 0;
@@ -41,9 +44,8 @@ bool IsKnownNonArrayType(const lang::ResolvedType& rt) {
 }
 
 uint32_t CountExplicitPackedDims(const lang::ResolvedType& rt) {
-  if (!rt.packed_dims.empty()) {
+  if (!rt.packed_dims.empty())
     return static_cast<uint32_t>(rt.packed_dims.size());
-  }
   // Predefined integer atom types (`int`, `byte`, `shortint`, `longint`, `integer`, `time`)
   // have no explicit packed range dimension for `foreach` (§12.7.3).
   if (rt.kind == lang::BaseTypeKind::kByte || rt.kind == lang::BaseTypeKind::kShortint ||
@@ -51,13 +53,10 @@ uint32_t CountExplicitPackedDims(const lang::ResolvedType& rt) {
       rt.kind == lang::BaseTypeKind::kInteger || rt.kind == lang::BaseTypeKind::kTime ||
       rt.kind == lang::BaseTypeKind::kReal || rt.kind == lang::BaseTypeKind::kString ||
       rt.kind == lang::BaseTypeKind::kChandle || rt.kind == lang::BaseTypeKind::kEvent ||
-      rt.kind == lang::BaseTypeKind::kVoid) {
+      rt.kind == lang::BaseTypeKind::kVirtualInterface || rt.kind == lang::BaseTypeKind::kVoid ||
+      (rt.kind == lang::BaseTypeKind::kNamed && !rt.is_packed && rt.struct_fields.empty()))
     return 0u;
-  }
-  if (rt.width > 1u || rt.msb != 0 || rt.lsb != 0) {
-    return 1u;
-  }
-  return 0u;
+  return (rt.width > 1u || rt.msb != 0 || rt.lsb != 0) ? 1u : 0u;
 }
 
 using SliceRange = FfSliceRange;
@@ -524,7 +523,7 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
     if (fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
         fm.hvl_kind == ir::HvlKind::kDynArray || fm.hvl_kind == ir::HvlKind::kAssocArray ||
         fm.hvl_kind == ir::HvlKind::kString)
-      return ((fm.hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u) + fm.packed_dim_count;
+      return (IsContainerHvlKind(fm.hvl_elem_kind) ? 2u : 1u) + fm.packed_dim_count;
     if (fm.packed_dim_count > 0u)
       return fm.packed_dim_count;
     if (fm.hvl_kind != ir::HvlKind::kNone || fm.is_real || fm.width <= 1u)
@@ -533,19 +532,14 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
   };
 
   auto is_iter_hvl = [](ir::HvlKind k) noexcept {
-    return k == ir::HvlKind::kQueue || k == ir::HvlKind::kDynArray ||
-           k == ir::HvlKind::kAssocArray || k == ir::HvlKind::kString ||
-           k == ir::HvlKind::kFixedArrayRef;
+    return IsContainerHvlKind(k) || k == ir::HvlKind::kFixedArrayRef;
   };
-  auto is_non_iter_hvl = [](ir::HvlKind k) noexcept {
-    return k == ir::HvlKind::kClassObject || k == ir::HvlKind::kSemaphore ||
-           k == ir::HvlKind::kMailbox || k == ir::HvlKind::kEvent;
-  };
+  auto is_non_iter_hvl = [](ir::HvlKind k) noexcept { return IsScalarHandleHvlKind(k); };
   auto eval_hvl_or_type_dims = [&](ir::HvlKind hk, ir::HvlKind ek, size_t explicit_udims,
                                    const lang::ResolvedType* rt) -> std::optional<size_t> {
     if (is_iter_hvl(hk)) {
       const size_t udims =
-          explicit_udims > 0u ? explicit_udims : (ek != ir::HvlKind::kNone ? 2u : 1u);
+          explicit_udims > 0u ? explicit_udims : (IsContainerHvlKind(ek) ? 2u : 1u);
       return udims + (rt ? CountExplicitPackedDims(*rt) : 0u);
     }
     if (is_non_iter_hvl(hk))
@@ -612,6 +606,15 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
           max_dims = (s.width <= 1u || s.is_real) ? 0u : 1u;
       }
     }
+    if (!max_dims.has_value() && !HasInnerNonPackageBinding(*id, sidx, fb)) {
+      if (const auto paid = LookupPackageArray(*id, sidx, fb); paid.has_value()) {
+        size_t total = design_.arrays[paid->Index()].dims.size();
+        if (const auto pit = pkg_array_elem_types_.find(paid->raw);
+            pit != pkg_array_elem_types_.end() && pit->second != nullptr)
+          total += CountExplicitPackedDims(*pit->second);
+        max_dims = total;
+      }
+    }
   } else if (const auto* mem = std::get_if<lang::MemberExpr>(&target_e->node);
              mem != nullptr && mem->base != nullptr) {
     const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
@@ -649,7 +652,7 @@ Status Lowerer::ValidateForeachTargetDims(const lang::ForeachStmt& node, std::op
   if (!max_dims.has_value()) {
     if (const auto assoc = TryResolveAssocArrayExpr(*target_e, sidx, fb, pkg_ctx);
         assoc.has_value())
-      max_dims = (assoc->elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
+      max_dims = IsContainerHvlKind(assoc->elem_kind) ? 2u : 1u;
   }
   if (!max_dims.has_value()) {
     if (const auto* id = std::get_if<lang::IdentExpr>(&target_e->node); id != nullptr) {
@@ -698,24 +701,20 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerNestedHvlIndexLval(const la
     root_e = nix->base.get();
   }
   const auto* oid = root_e ? std::get_if<lang::IdentExpr>(&root_e->node) : nullptr;
-  if (!oid || !oid->scope_chain.empty() || !oid->package_scope.empty())
+  if (!oid || (!oid->scope_chain.empty() && oid->package_scope.empty()))
     return std::nullopt;
+  const bool unqual = oid->scope_chain.empty() && oid->package_scope.empty();
   ir::HvlKind nested_hk = ir::HvlKind::kNone, next_hk = ir::HvlKind::kNone;
   size_t total_udims = 0u;
   uint32_t ew = 32u;
   bool esg = true, e4 = false, estr = false, ereal = false, found = false;
   ClassId cid = ClassId::Invalid();
   auto from_meta = [&](const auto& m) {
-    nested_hk = next_hk = m.hvl_elem_kind;
-    ew = m.hvl_elem_width;
-    esg = m.hvl_elem_signed;
-    e4 = m.hvl_elem_four_state;
-    estr = m.hvl_elem_is_string;
-    ereal = m.hvl_elem_is_real;
-    cid = m.class_id;
-    found = true;
+    nested_hk = next_hk = m.hvl_elem_kind, ew = m.hvl_elem_width, esg = m.hvl_elem_signed;
+    e4 = m.hvl_elem_four_state, estr = m.hvl_elem_is_string, ereal = m.hvl_elem_is_real;
+    cid = m.class_id, found = true;
   };
-  if (fb) {
+  if (unqual && fb) {
     if (const auto lit = fb->slot_by_name.find(oid->name); lit != fb->slot_by_name.end()) {
       from_meta((*fb->slots)[lit->second]);
       if (const auto d = fb->slot_unpacked_dims.find(lit->second);
@@ -729,30 +728,40 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerNestedHvlIndexLval(const la
         total_udims = d->second;
     }
   }
-  if (!found && current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+  auto from_sig = [&](SignalId sid) {
+    from_meta(design_.signals[sid.Index()]);
+    if (const auto d = sig_unpacked_dim_count_.find(sid.raw); d != sig_unpacked_dim_count_.end())
+      total_udims = d->second;
+  };
+  if (unqual && !found && current_class_.IsValid() &&
+      current_class_.Index() < design_.classes.size()) {
     const auto& cdef = design_.classes[current_class_.Index()];
     if (cdef.field_index.contains(oid->name))
       return std::nullopt;
     if (const auto sf = cdef.static_fields.find(oid->name); sf != cdef.static_fields.end())
-      from_meta(design_.signals[sf->second.Index()]);
+      from_sig(sf->second);
   }
-  if (!found && sidx) {
+  if (unqual && !found && sidx) {
     if (const auto sid = LookupScopeSignal(*sidx, oid->name); sid.has_value()) {
       const auto& sig = design_.signals[sid->Index()];
-      from_meta(sig);
+      from_sig(*sid);
       if (scopes_[*sidx].elab)
         for (const auto& es : scopes_[*sidx].elab->Signals())
           if (es.name == sig.name) {
-            total_udims = es.unpacked_dims.size();
-            if (depth <= total_udims)
+            const size_t n = es.unpacked_dims.size();
+            total_udims = std::max(total_udims, n + es.type.unpacked_dims.size());
+            if (depth <= n)
               nested_hk = dim_to_hvl(es.unpacked_dims[depth - 1u].kind);
-            if (depth < total_udims)
+            if (depth < n)
               next_hk = dim_to_hvl(es.unpacked_dims[depth].kind);
             break;
           }
     }
   }
-  if (!found || nested_hk == ir::HvlKind::kNone ||
+  if (!found && !HasInnerNonPackageBinding(*oid, sidx, fb))
+    if (const auto psid = LookupPackageGlobalSignal(*oid, sidx, fb, loc); psid.has_value())
+      from_sig(*psid);
+  if (!found || !IsContainerHvlKind(nested_hk) ||
       !((total_udims > 0u) ? (depth <= total_udims) : (depth == 2u)))
     return std::nullopt;
   auto he = LowerExpr(*ix.base, sidx, fb, nullptr, current_pkg_ctx_);

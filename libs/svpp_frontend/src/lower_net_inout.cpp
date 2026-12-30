@@ -567,184 +567,9 @@ std::optional<SignalId> Lowerer::LookupUnitVariable(const lang::IdentExpr& id,
 void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
                                  std::span<const lang::Token> tokens) {
   const ScopeId root_scope = design_.scopes.empty() ? ScopeId::Invalid() : design_.scopes[0].id;
-  auto register_vars = [&](const std::string& pname, std::span<const lang::ModuleItem> items) {
-    const bool is_unit = pname == "$unit";
-    const ScopedPkgCtx pkg_guard(current_pkg_ctx_, is_unit ? std::string{} : pname);
-    auto& pmap = pkg_signals_[pname];
-    for (const lang::ModuleItem& item : items) {
-      const auto* vd = std::get_if<lang::VarDecl>(&item.node);
-      if (vd == nullptr) {
-        continue;
-      }
-      if (pmap.contains(vd->name)) {
-        if (is_unit) {
-          RecordLowerError(Error::Make(
-              ErrorCode::kElaboration,
-              fmt::format("duplicate compilation-unit variable '{}'", vd->name), vd->loc));
-        }
-        continue;
-      }
-      const lang::ResolvedType rt = ResolveAstTypeQuick(vd->type, std::nullopt);
-      ir::HvlKind hk = ir::HvlKind::kNone;
-      ClassId cid = ClassId::Invalid();
-      if (rt.kind == lang::BaseTypeKind::kString) {
-        hk = ir::HvlKind::kString;
-      } else if (rt.kind == lang::BaseTypeKind::kNamed) {
-        if (const auto cit = design_.class_by_name.find(rt.type_name);
-            cit != design_.class_by_name.end()) {
-          hk = ir::HvlKind::kClassObject;
-          cid = cit->second;
-        }
-      }
-      bool key_is_str = false;
-      ClassId key_cid = ClassId::Invalid();
-      std::optional<uint32_t> key_eid;
-      uint32_t key_w = 0u;
-      bool key_sg = true;
-      uint32_t fixed_arr_sz = 0u;
-      int64_t fixed_arr_lo = 0;
-      bool fixed_arr_desc = false;
-      const auto* td_ud = EffectiveUnpackedDims(vd->type, nullptr, std::nullopt);
-      const auto& eff_udims = *EffectiveUnpackedDims(vd->type, &vd->unpacked_dims, std::nullopt);
-      const size_t td_n = !rt.unpacked_dims.empty() ? rt.unpacked_dims.size()
-                                                    : (td_ud != nullptr ? td_ud->size() : 0u);
-      const size_t total_udims = vd->unpacked_dims.size() + td_n;
-      const bool use_rt_udim = vd->unpacked_dims.empty() && !rt.unpacked_dims.empty();
-      if (use_rt_udim || !eff_udims.empty()) {
-        const auto dkind = use_rt_udim ? rt.unpacked_dims[0].kind : eff_udims[0].kind;
-        lang::RangeDim assoc_ud;
-        if (use_rt_udim && dkind == lang::RangeDim::Kind::kAssociative) {
-          assoc_ud.kind = dkind;
-          assoc_ud.assoc_key_type = rt.unpacked_dims[0].assoc_key_type;
-        }
-        if (dkind == lang::RangeDim::Kind::kQueue) {
-          hk = ir::HvlKind::kQueue;
-        } else if (dkind == lang::RangeDim::Kind::kDynamic) {
-          hk = ir::HvlKind::kDynArray;
-        } else if (const auto aki = TryResolveAssocKeyDim(use_rt_udim ? assoc_ud : eff_udims[0]);
-                   aki.has_value()) {
-          hk = ir::HvlKind::kAssocArray;
-          key_is_str = aki->is_string;
-          key_w = aki->key_width;
-          key_sg = aki->key_signed;
-          key_cid = aki->key_class_id;
-          key_eid = aki->key_enum_id;
-        } else if (!is_unit && use_rt_udim &&
-                   (dkind == lang::RangeDim::Kind::kSize ||
-                    dkind == lang::RangeDim::Kind::kRange)) {
-          const auto& d0 = rt.unpacked_dims[0];
-          hk = ir::HvlKind::kDynArray;
-          fixed_arr_sz = std::min<uint32_t>(d0.count, 1'048'576u);
-          fixed_arr_lo = std::min(d0.left, d0.right);
-          fixed_arr_desc = (d0.left > d0.right);
-        } else if (!is_unit && !use_rt_udim && dkind == lang::RangeDim::Kind::kSize &&
-                   eff_udims[0].msb != nullptr) {
-          hk = ir::HvlKind::kDynArray;
-          const auto n = EvalStaticI64(*eff_udims[0].msb, scopes_.size()).value_or(0);
-          fixed_arr_sz = static_cast<uint32_t>(std::clamp<int64_t>(n, 0, 1'048'576));
-        } else if (!is_unit && !use_rt_udim && dkind == lang::RangeDim::Kind::kRange &&
-                   eff_udims[0].msb != nullptr && eff_udims[0].lsb != nullptr) {
-          hk = ir::HvlKind::kDynArray;
-          const int64_t l = EvalStaticI64(*eff_udims[0].msb, scopes_.size()).value_or(0);
-          const int64_t r = EvalStaticI64(*eff_udims[0].lsb, scopes_.size()).value_or(0);
-          const uint64_t diff = (l >= r) ? (static_cast<uint64_t>(l) - static_cast<uint64_t>(r))
-                                         : (static_cast<uint64_t>(r) - static_cast<uint64_t>(l));
-          fixed_arr_sz = static_cast<uint32_t>(std::min<uint64_t>(diff, 1'048'575u) + 1u);
-          fixed_arr_lo = std::min(l, r);
-          fixed_arr_desc = (l > r);
-        }
-        if (is_unit &&
-            (total_udims != 1u || (hk != ir::HvlKind::kQueue && hk != ir::HvlKind::kDynArray &&
-                                   hk != ir::HvlKind::kAssocArray))) {
-          RecordLowerError(Error::Make(ErrorCode::kUnsupportedConstruct,
-                                       fmt::format("fixed or multidimensional compilation-unit "
-                                                   "array '{}' is unsupported",
-                                                   vd->name),
-                                       vd->loc),
-                           DiagnosticCode::kParseUnsupportedConstruct);
-          continue;
-        }
-      }
-      const bool is_real = rt.kind == lang::BaseTypeKind::kReal;
-      Logic4 init_val =
-          (hk != ir::HvlKind::kNone) ? Logic4::Zero(64, false) : DefaultInitForType(rt);
-      bool needs_init = vd->init != nullptr;
-      if (needs_init && hk == ir::HvlKind::kNone && !is_real) {
-        // Never fold a $unit initializer against the first module's parameters.
-        const size_t eval_scope = is_unit ? scopes_.size() : 0;
-        if (auto cv = EvalStaticLogic(*vd->init, eval_scope); cv.has_value()) {
-          init_val = cv->Resize(rt.width, rt.is_signed);
-          needs_init = false;
-        }
-      }
-      std::vector<uint32_t> emb_offs;
-      std::vector<ir::HvlKind> emb_kinds;
-      if (!rt.struct_fields.empty()) {
-        CollectEmbeddedStructHandles(rt.struct_fields, 0u, emb_offs, emb_kinds);
-      }
-      const SignalId sid(static_cast<uint32_t>(design_.signals.size()));
-      design_.signals.push_back(ir::SimSignal{
-          .id = sid,
-          .scope = root_scope,
-          .name = pname + "::" + vd->name,
-          .full_path = pname + "::" + vd->name,
-          .width = (hk != ir::HvlKind::kNone) ? 64u : rt.width,
-          .msb = rt.msb,
-          .lsb = rt.lsb,
-          .is_signed = rt.is_signed,
-          .four_state = (hk != ir::HvlKind::kNone) ? false : rt.four_state,
-          .net_kind = NetKind::kVar,
-          .hvl_kind = hk,
-          .class_id = cid,
-          .enum_id = (hk == ir::HvlKind::kNone) ? RegisterEnumType(rt) : std::nullopt,
-          .hvl_key_is_string = key_is_str,
-          .hvl_key_width = key_w,
-          .hvl_key_signed = key_sg,
-          .hvl_key_class_id = key_cid,
-          .hvl_key_enum_id = key_eid,
-          .hvl_elem_is_string = (rt.kind == lang::BaseTypeKind::kString),
-          .hvl_elem_is_real = is_real && hk != ir::HvlKind::kNone,
-          .hvl_elem_kind =
-              total_udims == 1u && ClassifyHvlKind(rt, {}) == ir::HvlKind::kProcess
-                  ? ir::HvlKind::kProcess
-                  : LookupInnerElemHvlKind(vd->type, vd->unpacked_dims, std::nullopt),
-          .hvl_elem_width = rt.width,
-          .hvl_elem_signed = rt.is_signed,
-          .hvl_elem_four_state = rt.four_state,
-          .queue_capacity = OuterQueueCapacity(vd->type, vd->unpacked_dims, std::nullopt),
-          .elem_queue_capacity = InnerQueueCapacity(vd->type, vd->unpacked_dims, std::nullopt),
-          .fixed_array_size = fixed_arr_sz,
-          .fixed_array_lo = fixed_arr_lo,
-          .fixed_array_descending = fixed_arr_desc,
-          .is_port = false,
-          .is_inout = false,
-          .init_val = std::move(init_val),
-          .backing_net = NetId::Invalid(),
-          .embedded_handle_offsets = std::move(emb_offs),
-          .embedded_handle_kinds = std::move(emb_kinds),
-          .loc = vd->loc,
-          .is_real = is_real && hk == ir::HvlKind::kNone,
-          .is_shortreal = rt.is_shortreal,
-      });
-      if (hk == ir::HvlKind::kNone && rt.packed_dims.size() >= 2u) {
-        design_.signal_packed_dims.emplace(sid.raw, rt.packed_dims);
-      }
-      if (total_udims == 1u && eff_udims.size() == 1u) {
-        BindStaticProcessArray(design_.signals.back(), eff_udims[0], scopes_.size());
-      }
-      if (root_scope.IsValid() && root_scope.Index() < scopes_.size()) {
-        scopes_[root_scope.Index()].signal_types.emplace(
-            pname + "::" + vd->name, InternScopeType(rt, /*is_borrowed=*/false));
-      }
-      pmap.emplace(vd->name, sid);
-      if (needs_init) {
-        global_inits_.push_back({.decl = vd, .signal = sid, .pkg_name = is_unit ? "" : pname});
-      }
-    }
-  };
   for (const auto& [pname, pdecl] : elab_.packages) {
     if (pdecl != nullptr) {
-      register_vars(pname, pdecl->items);
+      RegisterPackageVarItems(pname, pdecl->items, root_scope);
     }
   }
   for (const lang::ModuleItem& item : unit_items) {
@@ -780,7 +605,7 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
                                     rt.width > 0u ? cv->Resize(rt.width, rt.is_signed) : *cv);
     }
   }
-  register_vars("$unit", unit_items);
+  RegisterPackageVarItems("$unit", unit_items, root_scope);
 
   // The preprocessor has already flattened files, includes and macro expansions.
   // Record only uses preceding their declaration. Physical file IDs and macro
@@ -802,6 +627,111 @@ void Lowerer::RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
     } else {
       early_unit_uses_.insert(LocationKey(token.loc));
     }
+  }
+}
+
+bool Lowerer::HasInnerNonPackageBinding(const lang::IdentExpr& id, std::optional<size_t> sidx,
+                                        const LocalFrameBuilder* fb) const {
+  if (!id.package_scope.empty() || !id.scope_chain.empty()) {
+    return false;
+  }
+  if (fb != nullptr &&
+      (fb->slot_by_name.contains(id.name) || fb->static_signals.contains(id.name) ||
+       fb->static_arrays.contains(id.name) || fb->local_val_params.contains(id.name) ||
+       fb->local_real_params.contains(id.name) || fb->local_str_params.contains(id.name) ||
+       fb->local_array_params.contains(id.name))) {
+    return true;
+  }
+  if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+    const ir::SimClassDef& cur = design_.classes[current_class_.Index()];
+    if (cur.field_index.contains(id.name) || cur.static_fields.contains(id.name)) {
+      return true;
+    }
+  }
+  if (sidx.has_value() && *sidx < scopes_.size()) {
+    const ScopeBinding b = LookupScopeBinding(*sidx, id.name);
+    if (b.signal.has_value() || b.array.has_value()) {
+      return true;
+    }
+    if (LookupScopeParam(*sidx, id.name) != nullptr) {
+      return true;
+    }
+    if (scopes_[*sidx].elab != nullptr && scopes_[*sidx].elab->FindParamType(id.name) != nullptr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+std::optional<ClassId> Lowerer::ResolveArrayElemClassId(ArrayId aid, const lang::ResolvedType* elem,
+                                                        std::optional<size_t> sidx) const {
+  if (!aid.IsValid() || aid.Index() >= design_.arrays.size() || elem == nullptr) {
+    return std::nullopt;
+  }
+  const ir::SimArray& arr = design_.arrays[aid.Index()];
+  if (const auto pit = pkg_array_ast_types_.find(aid.raw); pit != pkg_array_ast_types_.end()) {
+    const ScopedPkgCtx pg(current_pkg_ctx_, pit->second.second);
+    const ScopedClassCtx cg(current_class_, ClassId::Invalid());
+    const auto* saved_imp = active_local_imports_;
+    active_local_imports_ = nullptr;
+    const auto cid = LookupClassByName(elem->type_name, std::nullopt);
+    active_local_imports_ = saved_imp;
+    return cid;
+  }
+  const std::optional<size_t> sc =
+      (arr.scope.IsValid() && arr.scope.Index() < scopes_.size())
+          ? std::optional<size_t>{arr.scope.Index()}
+          : sidx;
+  return LookupClassByName(elem->type_name, sc);
+}
+
+std::string_view StripTrailingSpecParams(std::string_view name) noexcept {
+  if (name.size() < 3u || name.back() != ')')
+    return name;
+  int depth = 0;
+  bool in_str = false;
+  for (size_t i = name.size(); i-- > 0u;) {
+    const char c = name[i];
+    if (c == '"' && (i == 0u || name[i - 1u] != '\\'))
+      in_str = !in_str;
+    else if (!in_str && c == ')')
+      ++depth;
+    else if (!in_str && c == '(' && --depth == 0)
+      return (i > 0u && name[i - 1u] == '#') ? name.substr(0u, i - 1u) : name;
+  }
+  return name;
+}
+
+void RedirectBareDefaultClassMaps(
+    ir::SimDesign& design,
+    std::unordered_map<const lang::ElaboratedInstance*, std::unordered_map<std::string, ClassId>>&
+        inst_local_classes,
+    std::unordered_map<std::string, std::unordered_map<std::string, ClassId>>& pkg_classes,
+    std::unordered_map<std::string, ClassId>& unit_classes_by_name, ClassId tmpl_cid,
+    ClassId spec_cid, const lang::ElaboratedInstance* base_owner, const std::string& owner_pkg,
+    const std::string& canon_base, const std::string& decl_name) {
+  auto redir = [&](auto& tbl, const std::string& key) {
+    if (const auto it = tbl.find(key); it != tbl.end() && it->second == tmpl_cid)
+      it->second = spec_cid;
+  };
+  std::string local_name = canon_base;
+  const std::string pfx = (base_owner != nullptr)
+                              ? (base_owner->full_path + "::")
+                              : (!owner_pkg.empty() ? (owner_pkg + "::") : std::string("$unit::"));
+  if (local_name.starts_with(pfx))
+    local_name.erase(0u, pfx.size());
+  redir(design.class_by_name, canon_base), redir(design.class_by_name, local_name);
+  redir(design.class_by_name, decl_name);
+  if (base_owner != nullptr) {
+    if (const auto oit = inst_local_classes.find(base_owner); oit != inst_local_classes.end())
+      redir(oit->second, local_name), redir(oit->second, decl_name);
+  } else if (!owner_pkg.empty()) {
+    redir(design.class_by_name, owner_pkg + "::" + local_name);
+    if (const auto pit = pkg_classes.find(owner_pkg); pit != pkg_classes.end())
+      redir(pit->second, local_name), redir(pit->second, decl_name);
+  } else {
+    redir(design.class_by_name, "$unit::" + local_name);
+    redir(unit_classes_by_name, local_name), redir(unit_classes_by_name, decl_name);
   }
 }
 

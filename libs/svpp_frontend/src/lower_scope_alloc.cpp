@@ -103,6 +103,27 @@ void CollectEmbeddedHandleOffsetsFields(const std::vector<lang::ResolvedStructFi
   }
 }
 
+void AlignEmbeddedHandleKinds(const std::vector<lang::ResolvedStructField>& fields,
+                              const std::vector<uint32_t>& offsets,
+                              std::vector<ir::HvlKind>& kinds) {
+  kinds.clear();
+  if (offsets.empty() || fields.empty()) {
+    return;
+  }
+  std::vector<uint32_t> raw_offs;
+  std::vector<ir::HvlKind> raw_kinds;
+  CollectEmbeddedStructHandles(fields, 0u, raw_offs, raw_kinds);
+  kinds.assign(offsets.size(), ir::HvlKind::kNone);
+  for (size_t i = 0u; i < offsets.size(); ++i) {
+    for (size_t j = 0u; j < raw_offs.size() && j < raw_kinds.size(); ++j) {
+      if (raw_offs[j] == offsets[i]) {
+        kinds[i] = raw_kinds[j];
+        break;
+      }
+    }
+  }
+}
+
 }  // namespace
 
 void CollectEmbeddedHandleOffsets(const lang::ResolvedType& rt, uint32_t base_off,
@@ -112,6 +133,148 @@ void CollectEmbeddedHandleOffsets(const lang::ResolvedType& rt, uint32_t base_of
   }
   const size_t start_sz = out.size();
   CollectEmbeddedHandleOffsetsFields(rt.struct_fields, base_off, out, 0u);
+  if (out.size() - start_sz > 1u) {
+    const auto begin_it = out.begin() + static_cast<std::ptrdiff_t>(start_sz);
+    std::sort(begin_it, out.end());
+    out.erase(std::unique(begin_it, out.end()), out.end());
+  }
+}
+
+void Lowerer::CollectStructHandleOffsets(const lang::DataType* ast_dt, const lang::ResolvedType& rt,
+                                         std::optional<size_t> sidx, std::string_view var_name,
+                                         std::vector<uint32_t>& out) const {
+  if (rt.struct_fields.empty()) {
+    return;
+  }
+  const size_t start_sz = out.size();
+  std::string root_pkg = current_pkg_ctx_;
+  std::optional<size_t> root_sidx = sidx;
+  const lang::DataType* root_sdt = ast_dt;
+  if (root_sdt == nullptr && !var_name.empty() && sidx.has_value() && *sidx < scopes_.size() &&
+      scopes_[*sidx].elab != nullptr && scopes_[*sidx].elab->decl != nullptr) {
+    for (const lang::ModuleItem& it : scopes_[*sidx].elab->decl->items) {
+      if (const auto* vd = std::get_if<lang::VarDecl>(&it.node);
+          vd != nullptr && vd->name == var_name) {
+        root_sdt = &vd->type;
+        break;
+      }
+    }
+  }
+  lang::DataType root_probe;
+  if (root_sdt == nullptr && !rt.type_name.empty()) {
+    std::string_view tn = rt.type_name;
+    root_probe.kind = lang::BaseTypeKind::kNamed;
+    if (const size_t sep = tn.find("::"); sep != std::string_view::npos) {
+      root_probe.package_name = std::string(tn.substr(0u, sep));
+      root_probe.type_name = std::string(tn.substr(sep + 2u));
+    } else {
+      root_probe.type_name = std::string(tn);
+    }
+    root_sdt = &root_probe;
+  }
+  if (root_sdt != nullptr) {
+    root_sdt = ChaseTypedefAst(root_sdt, root_pkg, root_sidx, nullptr);
+    if (root_sdt == &root_probe || (root_sdt != nullptr && root_sdt->struct_fields.empty())) {
+      root_sdt = nullptr;
+    }
+  }
+
+  auto walk = [&](auto&& self, const std::vector<lang::ResolvedStructField>& fields,
+                  const lang::DataType* cur_ast, uint32_t base_off, const std::string& pkg,
+                  std::optional<size_t> cur_sidx, uint32_t depth) -> void {
+    if (depth > 32u) {
+      return;
+    }
+    constexpr uint64_t kMaxSafeOff = std::numeric_limits<uint32_t>::max() - 64u;
+    for (const lang::ResolvedStructField& sf : fields) {
+      if (sf.is_void || sf.is_real) {
+        continue;
+      }
+      std::string fpkg = pkg;
+      std::optional<size_t> fsidx = cur_sidx;
+      const lang::DataType* f_ast = nullptr;
+      if (cur_ast != nullptr) {
+        for (const lang::StructFieldDecl& af : cur_ast->struct_fields) {
+          if (af.name == sf.name && af.type != nullptr) {
+            f_ast = ChaseTypedefAst(af.type.get(), fpkg, fsidx, nullptr);
+            break;
+          }
+        }
+      }
+      // `virtual interface` scalars and fixed arrays store `ScopeId`s (NOT `HvlHeap` handles);
+      // dynamic/queue/associative containers of `virtual interface` still store a GC-managed
+      // container handle at `fbase64` and MUST remain traced.
+      const bool is_vif_leaf =
+          (f_ast != nullptr && f_ast->kind == lang::BaseTypeKind::kVirtualInterface);
+      const uint64_t fbase64 =
+          static_cast<uint64_t>(base_off) + static_cast<uint64_t>(sf.lsb_offset);
+      if (fbase64 > kMaxSafeOff) {
+        continue;
+      }
+      const auto is_handle_leaf_w = [&](uint32_t w) noexcept -> bool {
+        if (sf.is_string) {
+          return true;
+        }
+        return !sf.is_signed && !sf.four_state && sf.packed_dims.empty() && w == 64u;
+      };
+      if (!sf.unpacked_dims.empty()) {
+        bool all_fixed = true;
+        uint64_t total_elems = 1u;
+        for (const lang::ResolvedUnpackedDim& d : sf.unpacked_dims) {
+          if ((d.kind != lang::RangeDim::Kind::kRange && d.kind != lang::RangeDim::Kind::kSize) ||
+              d.count == 0u || total_elems > kMaxEmbeddedStructBits / d.count) {
+            all_fixed = false;
+            break;
+          }
+          total_elems *= d.count;
+        }
+        if (all_fixed) {
+          if (is_vif_leaf) {
+            continue;
+          }
+          uint32_t elem_w = sf.packed_elem_width;
+          if (elem_w == 0u) {
+            elem_w = (total_elems > 0u && sf.width >= total_elems && (sf.width % total_elems) == 0u)
+                         ? (sf.width / static_cast<uint32_t>(total_elems))
+                         : sf.width;
+          }
+          if (elem_w > 0u) {
+            const bool is_leaf = is_handle_leaf_w(elem_w);
+            for (uint64_t k = 0u; k < total_elems; ++k) {
+              const uint64_t eoff64 = fbase64 + k * static_cast<uint64_t>(elem_w);
+              if (eoff64 > kMaxSafeOff) {
+                break;
+              }
+              const auto eoff = static_cast<uint32_t>(eoff64);
+              if (!sf.sub_fields.empty()) {
+                self(self, sf.sub_fields, f_ast, eoff, fpkg, fsidx, depth + 1u);
+              } else if (is_leaf) {
+                out.push_back(eoff);
+              }
+            }
+          }
+          continue;
+        }
+        const ir::HvlKind ck = StructFieldContainerHvlKind(sf);
+        if (ck == ir::HvlKind::kQueue || ck == ir::HvlKind::kDynArray ||
+            ck == ir::HvlKind::kAssocArray || (sf.width == 64u && !sf.is_signed)) {
+          out.push_back(static_cast<uint32_t>(fbase64));
+        }
+        continue;
+      }
+      if (is_vif_leaf) {
+        continue;
+      }
+      const auto fbase = static_cast<uint32_t>(fbase64);
+      if (!sf.sub_fields.empty()) {
+        self(self, sf.sub_fields, f_ast, fbase, fpkg, fsidx, depth + 1u);
+      } else if (is_handle_leaf_w(sf.width)) {
+        out.push_back(fbase);
+      }
+    }
+  };
+
+  walk(walk, rt.struct_fields, root_sdt, 0u, root_pkg, root_sidx, 0u);
   if (out.size() - start_sz > 1u) {
     const auto begin_it = out.begin() + static_cast<std::ptrdiff_t>(start_sz);
     std::sort(begin_it, out.end());
@@ -142,6 +305,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   const lang::ResolvedType* sig_type_ptr = InternScopeType(*eff_type_in, eff_borrowed);
   const lang::ResolvedType& sig_type = *sig_type_ptr;
   ir::HvlKind hvl_kind = ClassifyHvlKind(sig_type, eff_udims, ctx_idx);
+  const ir::HvlKind leaf_hvl_kind = ClassifyHvlKind(sig_type, {}, ctx_idx);
   ir::HvlKind inner_hvl_kind = ir::HvlKind::kNone;
   if (eff_udims.size() >= 2u) {
     const lang::RangeDim::Kind dk = eff_udims[1].kind;
@@ -153,11 +317,11 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       inner_hvl_kind = ir::HvlKind::kAssocArray;
     }
   }
-  if (inner_hvl_kind == ir::HvlKind::kNone && ctx.elab != nullptr && ctx.elab->decl != nullptr) {
-    if (const lang::VarDecl* decl = LookupModuleVarDecl(ctx.elab->decl, esig.name);
-        decl != nullptr) {
-      inner_hvl_kind = LookupInnerElemHvlKind(decl->type, decl->unpacked_dims, ctx_idx);
-    }
+  const lang::VarDecl* var_decl = (ctx.elab != nullptr && ctx.elab->decl != nullptr)
+                                      ? LookupModuleVarDecl(ctx.elab->decl, esig.name)
+                                      : nullptr;
+  if (inner_hvl_kind == ir::HvlKind::kNone && var_decl != nullptr) {
+    inner_hvl_kind = LookupInnerElemHvlKind(var_decl->type, var_decl->unpacked_dims, ctx_idx);
   }
   uint32_t fixed_arr_sz = 0u;
   int64_t fixed_arr_lo = 0;
@@ -167,7 +331,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
                              eff_udims[0].kind == lang::RangeDim::Kind::kSize);
   if (outer_is_fixed_unpacked &&
       (inner_hvl_kind != ir::HvlKind::kNone || hvl_kind == ir::HvlKind::kString ||
-       hvl_kind == ir::HvlKind::kClassObject)) {
+       (hvl_kind == ir::HvlKind::kClassObject && eff_udims.size() == 1u))) {
     const lang::ResolvedUnpackedDim& d0 = eff_udims[0];
     hvl_kind = ir::HvlKind::kDynArray;
     fixed_arr_sz = std::max<uint32_t>(1u, d0.count);
@@ -175,10 +339,21 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
     fixed_arr_desc = (d0.left > d0.right);
   }
 
+  std::vector<uint32_t> emb_offs;
+  CollectStructHandleOffsets(var_decl != nullptr ? &var_decl->type : nullptr, sig_type, ctx_idx,
+                             esig.name, emb_offs);
+
   // Fixed dimensions retain the element kind, unlike queues and associative arrays.
-  // Allocate a slot per process handle so bounds, indexing and null initialization are preserved.
-  const bool process_elem = hvl_kind == ir::HvlKind::kProcess;
-  if (!eff_udims.empty() && (hvl_kind == ir::HvlKind::kNone || process_elem)) {
+  // Allocate a `SimArray` slot per element for plain types and all scalar handle types
+  // (`class`, `virtual interface`, `event`, `mailbox`, `semaphore`, `covergroup`, `process`)
+  // so 1D/N-D bounds, indexing, `foreach`, and GC roots work uniformly.
+  const bool all_fixed_udims =
+      !eff_udims.empty() && std::ranges::all_of(eff_udims, [](const lang::ResolvedUnpackedDim& d) {
+        return d.kind == lang::RangeDim::Kind::kRange || d.kind == lang::RangeDim::Kind::kSize;
+      });
+  const bool scalar_handle_elem = IsScalarHandleHvlKind(hvl_kind);
+  if (all_fixed_udims && inner_hvl_kind == ir::HvlKind::kNone &&
+      (hvl_kind == ir::HvlKind::kNone || scalar_handle_elem)) {
     const ArrayId aid(static_cast<uint32_t>(design_.arrays.size()));
     std::vector<ir::ArrayDimInfo> dims;
     uint32_t total = 1;
@@ -187,29 +362,29 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       total *= std::max<uint32_t>(1, d.count);
     }
     const NetKind arr_nk =
-        process_elem ? NetKind::kVar
-                     : ((sig_type.is_user_nettype && sig_type.net_kind == lang::NetKind::kNone)
-                            ? NetKind::kWire
-                            : ConvertNetKind(sig_type.net_kind));
-    std::vector<uint32_t> arr_emb_offs;
-    CollectEmbeddedHandleOffsets(sig_type, 0u, arr_emb_offs);
+        scalar_handle_elem
+            ? NetKind::kVar
+            : ((sig_type.is_user_nettype && sig_type.net_kind == lang::NetKind::kNone)
+                   ? NetKind::kWire
+                   : ConvertNetKind(sig_type.net_kind));
     design_.arrays.push_back(ir::SimArray{
         .id = aid,
         .scope = ctx.scope_id,
         .name = esig.name,
         .full_path = std::move(full_path),
-        .elem_width = process_elem ? 64u : sig_type.width,
-        .elem_signed = !process_elem && sig_type.is_signed,
-        .elem_four_state = !process_elem && sig_type.four_state,
+        .elem_width = scalar_handle_elem ? 64u : sig_type.width,
+        .elem_signed = !scalar_handle_elem && sig_type.is_signed,
+        .elem_four_state = !scalar_handle_elem && sig_type.four_state,
         .net_kind = arr_nk,
-        .elem_is_real = !process_elem && sig_type.kind == lang::BaseTypeKind::kReal,
+        .elem_is_real = !scalar_handle_elem && sig_type.kind == lang::BaseTypeKind::kReal,
         .hvl_elem_kind = hvl_kind,
         .dims = std::move(dims),
         .total_elems = total,
-        .elem_init = process_elem ? Logic4::Zero(64, false)
-                                  : ComputeStructDefaultInit(nullptr, sig_type, ctx_idx, esig.name),
+        .elem_init = scalar_handle_elem
+                         ? Logic4::Zero(64, false)
+                         : ComputeStructDefaultInit(nullptr, sig_type, ctx_idx, esig.name),
         .loc = esig.loc,
-        .embedded_handle_offsets = std::move(arr_emb_offs),
+        .embedded_handle_offsets = std::move(emb_offs),
     });
     design_.scopes[ctx.scope_id.Index()].arrays.push_back(aid);
     design_.InsertArrayPath(aid);
@@ -231,9 +406,19 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
     if (const auto cit = LookupClassByName(sig_type.type_name, ctx_idx); cit.has_value()) {
       cid = *cit;
     }
-  } else if (hvl_kind == ir::HvlKind::kCovergroup) {
+  }
+  if (hvl_kind == ir::HvlKind::kCovergroup ||
+      ((hvl_kind == ir::HvlKind::kQueue || hvl_kind == ir::HvlKind::kDynArray ||
+        hvl_kind == ir::HvlKind::kAssocArray) &&
+       leaf_hvl_kind == ir::HvlKind::kCovergroup)) {
     cgid = LookupCovergroupByName(sig_type.type_name, ctx_idx);
   }
+  const ir::HvlKind sig_elem_hk =
+      (inner_hvl_kind == ir::HvlKind::kNone && eff_udims.size() == 1u &&
+       IsScalarHandleHvlKind(leaf_hvl_kind))
+          ? leaf_hvl_kind
+          : inner_hvl_kind;
+  const bool sh_elem = (eff_udims.size() == 1u && IsScalarHandleHvlKind(leaf_hvl_kind));
   AssocKeyInfo aki_val;
   if (!eff_udims.empty() && eff_udims[0].kind == lang::RangeDim::Kind::kAssociative) {
     lang::RangeDim assoc_ud;
@@ -244,11 +429,8 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
     }
   }
   const std::optional<uint32_t> enum_id = RegisterEnumType(sig_type);
-  std::vector<uint32_t> emb_offs;
   std::vector<ir::HvlKind> emb_kinds;
-  if (!sig_type.struct_fields.empty()) {
-    CollectEmbeddedStructHandles(sig_type.struct_fields, 0u, emb_offs, emb_kinds);
-  }
+  AlignEmbeddedHandleKinds(sig_type.struct_fields, emb_offs, emb_kinds);
   design_.signals.push_back(ir::SimSignal{
       .id = sid,
       .scope = ctx.scope_id,
@@ -272,13 +454,10 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .hvl_elem_is_string = (sig_type.kind == lang::BaseTypeKind::kString),
       .hvl_elem_is_real =
           (sig_type.kind == lang::BaseTypeKind::kReal && hvl_kind != ir::HvlKind::kNone),
-      .hvl_elem_kind = eff_udims.size() == 1u &&
-                               ClassifyHvlKind(sig_type, {}, ctx_idx) == ir::HvlKind::kProcess
-                           ? ir::HvlKind::kProcess
-                           : inner_hvl_kind,
-      .hvl_elem_width = cid.IsValid() ? 64u : sig_type.width,
-      .hvl_elem_signed = sig_type.is_signed,
-      .hvl_elem_four_state = sig_type.four_state,
+      .hvl_elem_kind = sig_elem_hk,
+      .hvl_elem_width = (sh_elem || cid.IsValid()) ? 64u : sig_type.width,
+      .hvl_elem_signed = !sh_elem && sig_type.is_signed,
+      .hvl_elem_four_state = !sh_elem && sig_type.four_state,
       .fixed_array_size = fixed_arr_sz,
       .fixed_array_lo = fixed_arr_lo,
       .fixed_array_descending = fixed_arr_desc,
@@ -305,6 +484,15 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   }
   design_.scopes[ctx.scope_id.Index()].signals.push_back(sid);
   design_.InsertSignalPath(sid);
+  if (!eff_udims.empty()) {
+    size_t sig_ud = eff_udims.size();
+    if (var_decl != nullptr && sig_ud == var_decl->unpacked_dims.size()) {
+      if (const auto* td_u = LookupTypedefUnpackedDims(var_decl->type, ctx_idx); td_u != nullptr) {
+        sig_ud += td_u->size();
+      }
+    }
+    sig_unpacked_dim_count_[sid.raw] = static_cast<uint32_t>(sig_ud);
+  }
   ctx.signals.emplace(esig.name, sid);
   ctx.signal_types.emplace(esig.name, sig_type_ptr);
 }
@@ -514,6 +702,11 @@ uint32_t Lowerer::AddTypedLocalSlot(LocalFrameBuilder& fb, std::string name,
     }
   }
   fb.slot_unpacked_dims[slot] = total_udims;
+  fb.slot_ast_types[slot] = &dt;
+  meta.embedded_handle_offsets.clear();
+  CollectStructHandleOffsets(&dt, lrt, sidx, meta.name, meta.embedded_handle_offsets);
+  AlignEmbeddedHandleKinds(lrt.struct_fields, meta.embedded_handle_offsets,
+                           meta.embedded_handle_kinds);
   meta.queue_capacity = OuterQueueCapacity(dt, var_udims, sidx);
   meta.hvl_elem_kind = LookupInnerElemHvlKind(dt, var_udims, sidx);
   if (meta.hvl_elem_kind == ir::HvlKind::kNone && !lrt.unpacked_dims.empty() &&
@@ -530,6 +723,21 @@ uint32_t Lowerer::AddTypedLocalSlot(LocalFrameBuilder& fb, std::string name,
       }
     }
   }
+  if (meta.hvl_elem_kind == ir::HvlKind::kNone && total_udims == 1u) {
+    const ir::HvlKind leaf_hk = ClassifyHvlKind(lrt, {}, sidx);
+    if (IsScalarHandleHvlKind(leaf_hk)) {
+      meta.hvl_elem_kind = leaf_hk;
+      meta.hvl_elem_width = 64u;
+      meta.hvl_elem_signed = false;
+      meta.hvl_elem_four_state = false;
+      if (leaf_hk == ir::HvlKind::kCovergroup && !meta.covergroup_id.has_value()) {
+        if (const auto git = design_.covergroup_by_name.find(lrt.type_name);
+            git != design_.covergroup_by_name.end()) {
+          meta.covergroup_id = git->second;
+        }
+      }
+    }
+  }
   meta.elem_queue_capacity = InnerQueueCapacity(dt, var_udims, sidx);
   return slot;
 }
@@ -540,6 +748,27 @@ uint32_t Lowerer::AddBlockLocalSlot(LocalFrameBuilder& fb, const lang::VarDecl& 
   return AddTypedLocalSlot(fb, lv.name, lv.type, lv.unpacked_dims, lrt,
                            ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name), total_udims,
                            sidx);
+}
+
+void AlignEmbeddedHandleKinds(const std::vector<lang::ResolvedStructField>& fields,
+                              const std::vector<uint32_t>& offsets,
+                              std::vector<ir::HvlKind>& kinds) {
+  kinds.clear();
+  if (offsets.empty() || fields.empty()) {
+    return;
+  }
+  std::vector<uint32_t> raw_offs;
+  std::vector<ir::HvlKind> raw_kinds;
+  CollectEmbeddedStructHandles(fields, 0u, raw_offs, raw_kinds);
+  kinds.assign(offsets.size(), ir::HvlKind::kNone);
+  for (size_t i = 0u; i < offsets.size(); ++i) {
+    for (size_t j = 0u; j < raw_offs.size() && j < raw_kinds.size(); ++j) {
+      if (raw_offs[j] == offsets[i]) {
+        kinds[i] = raw_kinds[j];
+        break;
+      }
+    }
+  }
 }
 
 }  // namespace svpp::frontend::detail

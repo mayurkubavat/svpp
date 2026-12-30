@@ -13,6 +13,9 @@
 
 namespace svpp::frontend::detail {
 
+void AlignStructHandleKinds(const std::vector<lang::ResolvedStructField>& fields,
+                            std::vector<uint32_t>& offs, std::vector<ir::HvlKind>& kinds);
+
 std::string_view StripTrailingSpecParams(std::string_view name) noexcept;
 void RedirectBareDefaultClassMaps(
     ir::SimDesign& design,
@@ -171,48 +174,30 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
   if (std::holds_alternative<lang::SuperExpr>(e.node) && current_class_.IsValid())
     return cls_by_id(design_.classes[current_class_.Index()].base_class);
   if (const auto* idx = std::get_if<lang::IndexExpr>(&e.node); idx && idx->base) {
-    auto resolve_elem = [&](ir::HvlKind hk, ClassId cid) -> const ir::SimClassDef* {
-      return (hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
-              hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kFixedArrayRef)
-                 ? cls_by_id(cid)
-                 : nullptr;
-    };
-    if (const auto* id = std::get_if<lang::IdentExpr>(&idx->base->node)) {
-      if (fb) {
-        if (const auto it = fb->slot_by_name.find(id->name); it != fb->slot_by_name.end())
-          if (const auto* c = resolve_elem((*fb->slots)[it->second].hvl_kind,
-                                           (*fb->slots)[it->second].class_id))
-            return c;
-      }
-      if (current_class_.IsValid()) {
-        const ir::SimClassDef& cur = design_.classes[current_class_.Index()];
-        if (const auto fit = cur.field_index.find(id->name); fit != cur.field_index.end())
-          if (const auto* c =
-                  resolve_elem(cur.fields[fit->second].hvl_kind, cur.fields[fit->second].class_id))
-            return c;
-        if (const auto sfit = cur.static_fields.find(id->name); sfit != cur.static_fields.end()) {
-          const ir::SimSignal& s = design_.signals[sfit->second.Index()];
-          if (const auto* c = resolve_elem(s.hvl_kind, s.class_id))
-            return c;
-        }
-      }
-      if (sidx)
-        if (const auto sid = LookupScopeSignal(*sidx, id->name)) {
-          const ir::SimSignal& s = design_.signals[sid->Index()];
-          if (const auto* c = resolve_elem(s.hvl_kind, s.class_id))
-            return c;
-        }
-    } else if (const auto* mem = std::get_if<lang::MemberExpr>(&idx->base->node)) {
+    if (const auto* c = ResolveIndexExprClassDef(*idx, sidx, fb))
+      return c;
+    const lang::Expr* root = idx->base.get();
+    while (const auto* sub = std::get_if<lang::IndexExpr>(&root->node)) {
+      if (sub->base == nullptr)
+        break;
+      root = sub->base.get();
+    }
+    if (const auto* id = std::get_if<lang::IdentExpr>(&idx->base->node); id && fb) {
+      if (const auto it = fb->slot_by_name.find(id->name);
+          it != fb->slot_by_name.end() &&
+          (*fb->slots)[it->second].hvl_kind == ir::HvlKind::kFixedArrayRef)
+        return cls_by_id((*fb->slots)[it->second].class_id);
+    } else if (const auto* mem = std::get_if<lang::MemberExpr>(&root->node); mem && mem->base) {
       if (const ir::SimClassDef* base_cls = ResolveExprClassDef(*mem->base, sidx, fb)) {
-        if (const auto fit = base_cls->field_index.find(mem->member);
-            fit != base_cls->field_index.end())
-          return resolve_elem(base_cls->fields[fit->second].hvl_kind,
-                              base_cls->fields[fit->second].class_id);
         if (const ir::SimSignal* s = find_static_sig(base_cls->id, mem->member))
-          return resolve_elem(s->hvl_kind, s->class_id);
+          if (s->hvl_kind == ir::HvlKind::kQueue || s->hvl_kind == ir::HvlKind::kDynArray ||
+              s->hvl_kind == ir::HvlKind::kAssocArray)
+            return cls_by_id(s->class_id);
+      } else if (ResolveHierarchicalScopeTarget(*mem->base, sidx, fb).has_value()) {
+        return ResolveExprClassDefComplex(e, sidx, fb);
       }
     }
-    return ResolveExprClassDefComplex(e, sidx, fb);
+    return nullptr;
   }
   if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node)) {
     if (const ir::SimClassDef* base_cls = ResolveExprClassDef(*mem->base, sidx, fb)) {
@@ -223,6 +208,10 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
       if (const ir::SimSignal* s = find_static_sig(base_cls->id, mem->member))
         return cls_if_obj(s->hvl_kind, s->class_id);
     }
+    if (const auto chain = TryResolveStructMemberChain(e, sidx, fb); chain.has_value())
+      if (const auto lh = ResolveStructChainLeafHandle(e, *chain, sidx, fb);
+          lh.hvl_kind == ir::HvlKind::kClassObject)
+        return cls_by_id(lh.class_id);
     return nullptr;
   }
   if (const auto* id = std::get_if<lang::IdentExpr>(&e.node)) {
@@ -646,8 +635,18 @@ SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang:
   }
   std::vector<uint32_t> emb_offs;
   std::vector<ir::HvlKind> emb_kinds;
-  if (!lrt.struct_fields.empty())
-    CollectEmbeddedStructHandles(lrt.struct_fields, 0u, emb_offs, emb_kinds);
+  CollectStructHandleOffsets(&lv.type, lrt, sidx, lv.name, emb_offs);
+  AlignStructHandleKinds(lrt.struct_fields, emb_offs, emb_kinds);
+  const ir::HvlKind leaf_hk = ClassifyHvlKind(lrt, {}, sidx);
+  const bool sh_elem = (eff_udims.size() == 1u && IsScalarHandleHvlKind(leaf_hk));
+  std::optional<uint32_t> scgid;
+  if (leaf_hk == ir::HvlKind::kCovergroup)
+    if (const auto git = design_.covergroup_by_name.find(lrt.type_name);
+        git != design_.covergroup_by_name.end())
+      scgid = git->second;
+  ir::HvlKind s_elem_hk = LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, sidx);
+  if (s_elem_hk == ir::HvlKind::kNone && sh_elem)
+    s_elem_hk = leaf_hk;
   design_.signals.push_back(ir::SimSignal{
       .id = ssid,
       .scope = sidx.has_value() ? scopes_[*sidx].scope_id : ScopeId(0),
@@ -661,6 +660,7 @@ SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang:
       .net_kind = NetKind::kVar,
       .hvl_kind = hk,
       .class_id = scid,
+      .covergroup_id = scgid,
       .enum_id = (hk == ir::HvlKind::kNone) ? RegisterEnumType(lrt) : std::nullopt,
       .hvl_key_is_string = key_is_str,
       .hvl_key_width = key_w,
@@ -668,13 +668,10 @@ SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang:
       .hvl_key_class_id = key_cid,
       .hvl_key_enum_id = key_eid,
       .hvl_elem_is_string = elem_is_str,
-      .hvl_elem_kind =
-          eff_udims.size() == 1u && ClassifyHvlKind(lrt, {}, sidx) == ir::HvlKind::kProcess
-              ? ir::HvlKind::kProcess
-              : LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, sidx),
-      .hvl_elem_width = lrt.width,
-      .hvl_elem_signed = lrt.is_signed,
-      .hvl_elem_four_state = lrt.four_state,
+      .hvl_elem_kind = s_elem_hk,
+      .hvl_elem_width = sh_elem ? 64u : lrt.width,
+      .hvl_elem_signed = !sh_elem && lrt.is_signed,
+      .hvl_elem_four_state = !sh_elem && lrt.four_state,
       .queue_capacity = OuterQueueCapacity(lv.type, lv.unpacked_dims, sidx),
       .elem_queue_capacity = InnerQueueCapacity(lv.type, lv.unpacked_dims, sidx),
       .init_val = std::move(init_val),
@@ -688,7 +685,9 @@ SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang:
       lrt.packed_dims.size() >= 2u)
     design_.signal_packed_dims.emplace(ssid.raw, lrt.packed_dims);
   if (eff_udims.size() == 1u)
-    BindStaticProcessArray(design_.signals.back(), eff_udims[0], sidx.value_or(0));
+    BindFixedScalarHandleSignal(design_.signals.back(), eff_udims[0], sidx.value_or(0));
+  if (const size_t total_ud = std::max(eff_udims.size(), lrt.unpacked_dims.size()); total_ud > 0u)
+    sig_unpacked_dim_count_[ssid.raw] = static_cast<uint32_t>(total_ud);
   return ssid;
 }
 

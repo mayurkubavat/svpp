@@ -1742,4 +1742,761 @@ TEST(SvppClockingBindTest, ParameterizedClassVifDerivedShadowing) {
   EXPECT_NE(bad.error().message.find("param_if#(.W=16)"), std::string::npos);
 }
 
+// Regression S-18: Fixed 1D/2D, queue, dynamic, associative, and class-field arrays of virtual
+// interfaces (signal R/W, clocking block drive/sample, foreach, and dimension validation).
+TEST(SvppClockingBindTest, VirtualInterfaceArraysSignalClockingForeachAndDimCheck) {
+  constexpr std::string_view kSv = R"sv(
+    interface vif_arr_if (input logic clk);
+      logic [7:0] din = 8'h00;
+      logic [7:0] dout = 8'h00;
+      clocking cb @(posedge clk);
+        default input #1step output #0;
+        input din;
+        output dout;
+      endclocking
+    endinterface
+
+    class vif_holder;
+      virtual vif_arr_if vifs[2];
+    endclass
+
+    module top;
+      logic clk = 1'b0;
+      always #5 clk = ~clk;
+
+      vif_arr_if u_if0(clk);
+      vif_arr_if u_if1(clk);
+
+      virtual vif_arr_if v_fixed[2];
+      virtual vif_arr_if v_mat[2][2];
+      virtual vif_arr_if v_q[$];
+      virtual vif_arr_if v_da[];
+      virtual vif_arr_if v_aa[string];
+
+      initial begin
+        automatic vif_holder h = new();
+        int sum_sig;
+
+        v_fixed[0] = u_if0;
+        v_fixed[1] = u_if1;
+        v_mat[0][0] = u_if0;
+        v_mat[0][1] = u_if1;
+        v_mat[1][0] = u_if1;
+        v_mat[1][1] = u_if0;
+        v_q.push_back(u_if0);
+        v_q.push_back(u_if1);
+        v_da = new[2];
+        v_da[0] = u_if0;
+        v_da[1] = u_if1;
+        v_aa["a"] = u_if0;
+        v_aa["b"] = u_if1;
+        h.vifs[0] = u_if0;
+        h.vifs[1] = u_if1;
+
+        u_if0.din = 8'h11;
+        u_if1.din = 8'h22;
+
+        // Clocking drive through indexed virtual interface array & queue.
+        @(v_fixed[0].cb);
+        v_fixed[0].cb.dout <= 8'hA1;
+        v_q[1].cb.dout <= 8'hB2;
+        @(v_fixed[0].cb);
+        #1;
+        $display("CB_OUT %0h %0h CB_IN %0h %0h",
+                 u_if0.dout, u_if1.dout, v_da[0].cb.din, v_aa["b"].cb.din);
+
+        // foreach over 1D fixed, 2D fixed, queue, and associative virtual interface arrays.
+        sum_sig = 0;
+        foreach (v_fixed[i]) begin
+          if (v_fixed[i] != null) sum_sig += v_fixed[i].din;
+        end
+        foreach (v_q[i]) begin
+          sum_sig += v_q[i].dout;
+        end
+        foreach (v_aa[k]) begin
+          sum_sig += v_aa[k].din;
+        end
+        $display("FOREACH_SUM %0h", sum_sig);
+
+        sum_sig = 0;
+        foreach (v_mat[r, c]) begin
+          sum_sig += v_mat[r][c].din;
+        end
+        h.vifs[1].dout = 8'hC3;
+        $display("MAT_CLS %0h %0h", sum_sig, u_if1.dout);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = RunSv(kSv, 200);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "CB_OUT a1 b2 CB_IN 11 22\n"
+            "FOREACH_SUM 1b9\n"
+            "MAT_CLS 66 c3\n");
+
+  // Negative check: 1D `virtual vif_arr_if v_fixed[2]` MUST reject 2D `foreach (v_fixed[i, j])`.
+  constexpr std::string_view kBadForeach = R"sv(
+    interface vif_1d_if;
+      logic x;
+    endinterface
+    module top;
+      virtual vif_1d_if vifs[2];
+      initial begin
+        foreach (vifs[i, j]) begin
+          if (vifs[i] != null) $display("%0d", j);
+        end
+      end
+    endmodule
+  )sv";
+  const auto bad_fe = CompileString("bad_vif_foreach_2d.sv", std::string(kBadForeach));
+  ASSERT_FALSE(bad_fe.has_value());
+}
+
+// Regression S-18: `virtual interface` containers and struct fields store `ScopeId` values, NOT
+// `HvlHeap` handles — GC MUST NOT falsely retain unreachable objects whose ObjectId matches a
+// bound interface ScopeId.
+TEST(SvppClockingBindTest, VirtualInterfaceArraysAndStructExcludedFromGc) {
+  constexpr std::string_view kSv = R"sv(
+    interface gc_vif_if;
+      logic [7:0] d;
+    endinterface
+
+    class temp_obj;
+      int id;
+      function new(int x);
+        id = x;
+      endfunction
+    endclass
+
+    module top;
+      gc_vif_if u0();
+      gc_vif_if u1();
+      gc_vif_if u2();
+      gc_vif_if u3();
+
+      typedef struct {
+        virtual gc_vif_if vif;
+        int tag;
+      } vif_only_s_t;
+
+      virtual gc_vif_if v_fixed[4];
+      virtual gc_vif_if v_q[$];
+      virtual gc_vif_if v_da[];
+      virtual gc_vif_if v_aa[int];
+      vif_only_s_t vs;
+
+      initial begin
+        v_fixed[0] = u0;
+        v_fixed[1] = u1;
+        v_fixed[2] = u2;
+        v_fixed[3] = u3;
+        v_q.push_back(u0);
+        v_q.push_back(u1);
+        v_q.push_back(u2);
+        v_q.push_back(u3);
+        v_da = new[4];
+        v_da[0] = u0;
+        v_da[1] = u1;
+        v_da[2] = u2;
+        v_da[3] = u3;
+        v_aa[0] = u0;
+        v_aa[1] = u1;
+        v_aa[2] = u2;
+        v_aa[3] = u3;
+        vs.vif = u2;
+
+        // Allocate 8 short-lived objects whose ObjectIds (1..8) overlap the ScopeIds (1..5).
+        for (int i = 0; i < 8; i++) begin
+          automatic temp_obj t = new(i);
+          if (t.id < 0) $display("NO");
+        end
+        $display("DONE");
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("vif_gc_exclude.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  RunOptions opts;
+  opts.max_time = 100;
+  opts.hvl_gc_threshold = 0u;  // Run explicit CollectGarbage() after simulation.
+  Kernel kernel(*design, opts);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "DONE\n");
+
+  const auto stats = kernel.CollectGarbage();
+  EXPECT_EQ(stats.live_objects, 0u);
+  EXPECT_EQ(stats.reclaimed_objects, 8u);
+}
+
+// Regression S-18 (Items #2 & #6): Class-field virtual interface foreach dimension checks and
+// package-qualified 2D parameterized virtual interface assignment validation.
+TEST(SvppClockingBindTest, VirtualInterfaceClassFieldForeachAndPkg2dValidation) {
+  constexpr std::string_view kBadClassArrForeach = R"sv(
+    interface vif_cls_if;
+      logic x;
+    endinterface
+    class holder;
+      virtual vif_cls_if vifs[2];
+    endclass
+    module top;
+      initial begin
+        automatic holder h = new();
+        foreach (h.vifs[i, j]) begin
+          if (h.vifs[i] != null) $display("%0d", j);
+        end
+      end
+    endmodule
+  )sv";
+  const auto r1 = CompileString("bad_cls_vif_arr_fe.sv", std::string(kBadClassArrForeach));
+  ASSERT_FALSE(r1.has_value());
+
+  constexpr std::string_view kBadClassScalarForeach = R"sv(
+    interface vif_cls_if2;
+      logic x;
+    endinterface
+    class holder2;
+      virtual vif_cls_if2 vif;
+    endclass
+    module top;
+      initial begin
+        automatic holder2 h = new();
+        foreach (h.vif[i]) begin
+          $display("%0d", i);
+        end
+      end
+    endmodule
+  )sv";
+  const auto r2 = CompileString("bad_cls_vif_scalar_fe.sv", std::string(kBadClassScalarForeach));
+  ASSERT_FALSE(r2.has_value());
+
+  constexpr std::string_view kBadPkg2dParamVif = R"sv(
+    interface param_vif2d_if #(parameter int W = 8);
+      logic [W-1:0] data;
+    endinterface
+    package pkg_vif2d;
+      virtual param_vif2d_if #(8) v_mat[2][2];
+    endpackage
+    module top;
+      param_vif2d_if #(16) u16();
+      initial begin
+        pkg_vif2d::v_mat[0][0] = u16;
+      end
+    endmodule
+  )sv";
+  const auto r3 = CompileString("bad_pkg_2d_param_vif.sv", std::string(kBadPkg2dParamVif));
+  ASSERT_FALSE(r3.has_value());
+  EXPECT_NE(r3.error().message.find("param_vif2d_if#(.W=8)"), std::string::npos);
+
+  // Item #4a: Whole-array copy of shadowing `virtual param_if #(16) v[2], w[2]` when
+  // `pkg_v::{v, w}` (`#(8)`) is imported MUST resolve the module's `#(16)` arrays.
+  constexpr std::string_view kShadowVifWholeArray = R"sv(
+    interface param_vif_sh_if #(parameter int W = 8);
+      logic [W-1:0] data;
+    endinterface
+    package pkg_vif_sh;
+      virtual param_vif_sh_if #(8) v[2];
+      virtual param_vif_sh_if #(8) w[2];
+    endpackage
+    module top;
+      import pkg_vif_sh::*;
+      param_vif_sh_if #(16) u16();
+      virtual param_vif_sh_if #(16) v[2];
+      virtual param_vif_sh_if #(16) w[2];
+      initial begin
+        u16.data = 16'h1234;
+        w[0] = u16;
+        v = w;
+        $display("SH_VIF %0h", v[0].data);
+      end
+    endmodule
+  )sv";
+  const auto r4 = RunSv(kShadowVifWholeArray, 100);
+  ASSERT_TRUE(r4.has_value()) << r4.error().Format();
+  EXPECT_EQ(r4->stdout_text, "SH_VIF 1234\n");
+}
+
+// Regression S-18 (Items #3, #4, #5): GC safety for static vif struct, collection-literal vif
+// struct queue, dynamic vif queue inside struct, class 2D fixed vif array, 2D vif queue, and
+// 2D dynamic array of class handles.
+TEST(SvppClockingBindTest, VirtualInterfaceNestedAndStructContainersGcSafety) {
+  constexpr std::string_view kVifGcSv = R"sv(
+    interface gc_vif2_if;
+      logic [7:0] d;
+    endinterface
+
+    class temp_obj;
+      int id;
+      function new(int x);
+        id = x;
+      endfunction
+    endclass
+
+    class vif_mat_holder;
+      virtual gc_vif2_if v_mat[2][2];
+    endclass
+
+    module top;
+      gc_vif2_if u0();
+      gc_vif2_if u1();
+      gc_vif2_if u2();
+      gc_vif2_if u3();
+
+      typedef struct {
+        virtual gc_vif2_if vif;
+        int tag;
+      } vif_only_s_t;
+
+      typedef struct {
+        virtual gc_vif2_if v_q[$];
+        int tag;
+      } vif_q_s_t;
+
+      vif_only_s_t s_q[$];
+      virtual gc_vif2_if v_qq[$][$];
+      virtual gc_vif2_if v_aa_q[int][$];
+      vif_mat_holder h_root;
+
+      initial begin
+        static vif_only_s_t vs_static;
+
+        vs_static.vif = u0;
+        vs_static.tag = 1;
+        s_q = '{ '{u2, 1} };
+        v_qq = '{ '{u0, u1} };
+        v_aa_q[0].push_back(u0);
+        v_aa_q[0].push_back(u1);
+
+        h_root = new();
+        h_root.v_mat[0][0] = u0;
+        h_root.v_mat[0][1] = u1;
+        h_root.v_mat[1][0] = u2;
+        h_root.v_mat[1][1] = u3;
+
+        for (int i = 0; i < 8; i++) begin
+          automatic temp_obj dead = new(i);
+          if (dead.id < 0) $display("NO");
+        end
+        $display("QS %0d %0d", v_qq[0].size(), v_aa_q[0].size());
+      end
+    endmodule
+  )sv";
+
+  auto d1 = CompileString("vif_nested_gc.sv", std::string(kVifGcSv));
+  ASSERT_TRUE(d1.has_value()) << d1.error().Format();
+  {
+    RunOptions opts;
+    opts.max_time = 100;
+    opts.hvl_gc_threshold = 0u;
+    Kernel k(*d1, opts);
+    auto r = k.Run();
+    ASSERT_TRUE(r.has_value()) << r.error().Format();
+    EXPECT_EQ(r->stdout_text, "QS 2 2\n");
+    const auto stats = k.CollectGarbage();
+    EXPECT_EQ(stats.live_objects, 1u);       // Only `h_root` is live.
+    EXPECT_EQ(stats.reclaimed_objects, 8u);  // All 8 `temp_obj`s reclaimed; 0 ScopeId leaks.
+  }
+
+  // Item #4: Struct holding a dynamic `virtual interface` queue MUST keep the queue alive across
+  // active GC cycles while NOT tracing the `ScopeId` elements inside that queue as heap objects.
+  constexpr std::string_view kStructVifQueueGcSv = R"sv(
+    interface gc_vif3_if;
+      logic [7:0] d;
+    endinterface
+    class temp_obj;
+      int id;
+      function new(int x);
+        id = x;
+      endfunction
+    endclass
+    module top;
+      gc_vif3_if u0();
+      gc_vif3_if u1();
+      gc_vif3_if u2();
+      gc_vif3_if u3();
+      typedef struct {
+        virtual gc_vif3_if v_q[$];
+        int tag;
+      } vif_q_s_t;
+      vif_q_s_t qs;
+      temp_obj anchor;
+
+      initial begin
+        virtual gc_vif3_if tmp_q[$];
+        anchor = new(1);  // ObjectId 1 (same numeric ID as queue #1).
+        tmp_q.push_back(u0);
+        tmp_q.push_back(u1);
+        tmp_q.push_back(u2);
+        tmp_q.push_back(u3);
+        qs.v_q = tmp_q;
+        qs.tag = 7;
+        tmp_q = '{};  // Detach `tmp_q` to a fresh empty queue so only `qs.v_q` holds queue #1.
+        for (int i = 0; i < 8; i++) begin
+          automatic temp_obj dead = new(i + 10);
+          if (dead.id < 0) $display("NO");
+        end
+        $display("SVQ %0d", qs.v_q.size());
+      end
+    endmodule
+  )sv";
+  auto d1b = CompileString("struct_vif_q_gc.sv", std::string(kStructVifQueueGcSv));
+  ASSERT_TRUE(d1b.has_value()) << d1b.error().Format();
+  {
+    RunOptions opts;
+    opts.max_time = 100;
+    opts.hvl_gc_threshold = 2u;  // Active mid-simulation GC cycles.
+    Kernel k(*d1b, opts);
+    auto r = k.Run();
+    ASSERT_TRUE(r.has_value()) << r.error().Format();
+    EXPECT_EQ(r->stdout_text, "SVQ 4\n");
+    const auto stats = k.CollectGarbage();
+    EXPECT_EQ(stats.live_objects, 1u);  // Only `anchor` is live; u0..u3 ScopeIds not traced.
+  }
+
+  // Verify 2D dynamic array of class handles (`da[0] = new[2]`) keeps live elements alive under GC.
+  constexpr std::string_view kClsDyn2dSv = R"sv(
+    class item_o;
+      int v;
+      function new(int x);
+        v = x;
+      endfunction
+    endclass
+    module top;
+      item_o da[][];
+      initial begin
+        da = new[2];
+        da[0] = new[2];
+        da[0][0] = new(77);
+        da[0][1] = new(88);
+        for (int i = 0; i < 16; i++) begin
+          automatic item_o dead = new(i + 1000);
+          if (dead.v < 0) $display("NO");
+        end
+        $display("DA2D %0d %0d", da[0][0].v, da[0][1].v);
+      end
+    endmodule
+  )sv";
+  auto d2 = CompileString("cls_dyn2d_gc.sv", std::string(kClsDyn2dSv));
+  ASSERT_TRUE(d2.has_value()) << d2.error().Format();
+  RunOptions opts2;
+  opts2.max_time = 100;
+  opts2.hvl_gc_threshold = 2u;
+  Kernel k2(*d2, opts2);
+  auto r2 = k2.Run();
+  ASSERT_TRUE(r2.has_value()) << r2.error().Format();
+  EXPECT_EQ(r2->stdout_text, "DA2D 77 88\n");
+
+  // Items #1, #2, #3:
+  //   - Unqualified class-field `da[0] = new[2]` and 3D module `da3[0][0] = new[2]` under active GC
+  //   - 3D lazily allocated containers: module/local `int q3[int][$][$]`, `int aa_q[int][int][$]`,
+  //     and `item_o cls_aa_q[int][int][$]` under active GC
+  //   - Active automatic local `virtual if v_qq[$][$]` mid-simulation GC reclamation (no pinning)
+  constexpr std::string_view kDeepDynAndLazyGcSv = R"sv(
+    class item_o;
+      int v;
+      function new(int x);
+        v = x;
+      endfunction
+    endclass
+
+    class da_owner;
+      item_o da[][];
+      function void init();
+        da = new[2];
+        da[0] = new[2];
+        da[0][0] = new(31);
+        da[0][1] = new(32);
+      endfunction
+    endclass
+
+    module top;
+      da_owner ow;
+      item_o da3[][][];
+      int q3_mod[int][$][$];
+      int aa_q[int][int][$];
+      item_o cls_aa_q[int][int][$];
+
+      initial begin
+        automatic int q3_loc[int][$][$];
+        automatic int iq1[$];
+        automatic int iq2[$];
+        automatic item_o tmp;
+
+        ow = new();
+        ow.init();
+
+        da3 = new[1];
+        da3[0] = new[1];
+        da3[0][0] = new[2];
+        da3[0][0][0] = new(51);
+        da3[0][0][1] = new(52);
+
+        iq1 = '{41};
+        q3_mod[0].push_back(iq1);
+        iq1 = '{};
+
+        iq2 = '{42};
+        q3_loc[0].push_back(iq2);
+        iq2 = '{};
+
+        aa_q[0][1] = '{43};
+
+        tmp = new(77);
+        cls_aa_q[0][1].push_back(tmp);
+        tmp = null;
+
+        for (int i = 0; i < 20; i++) begin
+          automatic item_o dead = new(i + 2000);
+          if (dead.v < 0) $display("NO");
+        end
+
+        $display("DEEP %0d %0d %0d %0d %0d %0d %0d %0d",
+                 ow.da[0][0].v, ow.da[0][1].v, da3[0][0][0].v, da3[0][0][1].v,
+                 q3_mod[0][0][0], q3_loc[0][0][0], aa_q[0][1][0], cls_aa_q[0][1][0].v);
+      end
+    endmodule
+  )sv";
+  auto d3 = CompileString("deep_dyn_lazy_gc.sv", std::string(kDeepDynAndLazyGcSv));
+  ASSERT_TRUE(d3.has_value()) << d3.error().Format();
+  {
+    RunOptions opts3;
+    opts3.max_time = 100;
+    opts3.hvl_gc_threshold = 2u;
+    Kernel k3(*d3, opts3);
+    auto r3 = k3.Run();
+    ASSERT_TRUE(r3.has_value()) << r3.error().Format();
+    EXPECT_EQ(r3->stdout_text, "DEEP 31 32 51 52 41 42 43 77\n");
+  }
+
+  // Item #3: Active automatic local `virtual if v_qq[$][$]` must not pin unreachable `temp_obj`s
+  // during mid-simulation GC while the process frame is still live.
+  constexpr std::string_view kMidSimLocalVifQqSv = R"sv(
+    interface mid_vif_if;
+      logic x;
+    endinterface
+    class temp_obj;
+      int id;
+      function new(int x);
+        id = x;
+      endfunction
+    endclass
+    module top;
+      mid_vif_if u0();
+      mid_vif_if u1();
+      function automatic void churn();
+        for (int i = 0; i < 8; i++) begin
+          automatic temp_obj dead = new(i);
+          if (dead.id < 0) $display("NO");
+        end
+      endfunction
+      initial begin
+        automatic virtual mid_vif_if v_qq[$][$];
+        v_qq = '{ '{u0, u1} };
+        churn();
+        #10;
+        $display("MID %0d", v_qq[0].size());
+      end
+    endmodule
+  )sv";
+  auto d4 = CompileString("mid_local_vif_qq_gc.sv", std::string(kMidSimLocalVifQqSv));
+  ASSERT_TRUE(d4.has_value()) << d4.error().Format();
+  {
+    RunOptions opts4;
+    opts4.max_time = 5;  // Pause while `initial` is suspended at `#10` with live `v_qq` local.
+    opts4.hvl_gc_threshold = 0u;
+    Kernel k4(*d4, opts4);
+    auto r4 = k4.Run();
+    ASSERT_TRUE(r4.has_value()) << r4.error().Format();
+    const auto stats4 = k4.CollectGarbage();
+    EXPECT_EQ(stats4.live_objects, 0u);
+    EXPECT_EQ(stats4.reclaimed_objects, 8u);
+  }
+}
+
+// Regression Round 4 (Items #1, #2, #3):
+//   - 3D lazy push_back preserving signed `int`, narrow `byte`, `string` empty `pop_front()`,
+//     and class-field `s_t aa_q[int][$]` embedded handle offsets under active GC
+//   - Typedef 3D `row_t da3[][]` and package 3D `int p_da3[][][]` under active GC
+//   - `item_o::size()` static method MUST NOT hijack `da[0].size()` on `item_o da[][]`
+//   - Delayed (`<= #5`) and reactive `program` NBA whole-array `SimArray` copies
+TEST(SvppClockingBindTest, LazyLeafMetaTypedefPkg3dDimCheckAndWholeArrayNba) {
+  constexpr std::string_view kLazyMetaAnd3dSv = R"sv(
+    package pkg_da3;
+      int p_da3[][][];
+    endpackage
+
+    class item_sz;
+      int v;
+      function new(int x);
+        v = x;
+      endfunction
+      static function int size();
+        return 99;
+      endfunction
+    endclass
+
+    typedef struct {
+      item_sz h;
+      int tag;
+    } wrap_s_t;
+
+    class struct_aa_holder;
+      wrap_s_t aa_q[int][$];
+    endclass
+
+    module top;
+      typedef int row_t[];
+      row_t td_da3[][];
+      int s_aa[int][int][$];
+      byte b_aa[int][int][$];
+      string str_aa[int][int][$];
+      item_sz da2[][];
+      struct_aa_holder sh;
+
+      initial begin
+        automatic wrap_s_t ws;
+        automatic string s1, s2;
+
+        s_aa[0][1].push_back(-5);
+        b_aa[0][1].push_back(257);
+        str_aa[0][1].push_back("hi");
+        s1 = str_aa[0][1].pop_front();
+        s2 = str_aa[0][1].pop_front();
+
+        sh = new();
+        ws.h = new(88);
+        ws.tag = 3;
+        sh.aa_q[7].push_back(ws);
+        ws.h = null;
+
+        td_da3 = new[1];
+        td_da3[0] = new[1];
+        td_da3[0][0] = new[2];
+        td_da3[0][0][0] = 61;
+        td_da3[0][0][1] = 62;
+
+        pkg_da3::p_da3 = new[1];
+        pkg_da3::p_da3[0] = new[1];
+        pkg_da3::p_da3[0][0] = new[2];
+        pkg_da3::p_da3[0][0][0] = 71;
+        pkg_da3::p_da3[0][0][1] = 72;
+
+        da2 = new[1];
+        da2[0] = new[3];
+
+        for (int i = 0; i < 20; i++) begin
+          automatic item_sz dead = new(i + 500);
+          if (dead.v < 0) $display("NO");
+        end
+
+        $display("META %0d %0d %s %0d %0d %0d %0d %0d",
+                 s_aa[0][1][0], b_aa[0][1][0], s1, s2.len(),
+                 sh.aa_q[7][0].h.v, td_da3[0][0][1], pkg_da3::p_da3[0][0][1], da2[0].size());
+      end
+    endmodule
+  )sv";
+  auto dm = CompileString("lazy_meta_3d_gc.sv", std::string(kLazyMetaAnd3dSv));
+  ASSERT_TRUE(dm.has_value()) << dm.error().Format();
+  {
+    RunOptions opts;
+    opts.max_time = 100;
+    opts.hvl_gc_threshold = 2u;
+    Kernel km(*dm, opts);
+    auto rm = km.Run();
+    ASSERT_TRUE(rm.has_value()) << rm.error().Format();
+    EXPECT_EQ(rm->stdout_text, "META -5 1 hi 0 88 62 72 3\n");
+  }
+
+  // Item #3: Delayed (`<= #5`) and reactive `program` NBA whole-array `SimArray` copy
+  // using a 2D package `SimArray` source so it exercises `kernel_stmt_exec.cpp`'s direct path.
+  constexpr std::string_view kWholeArrayNbaSv = R"sv(
+    package pkg_wa_nba;
+      int src[2][2];
+    endpackage
+
+    program p_react;
+      int re_dst[2][2];
+      initial begin
+        #1;
+        re_dst <= pkg_wa_nba::src;
+        #1;
+        $display("RE_NBA %0d %0d", re_dst[0][1], re_dst[1][0]);
+      end
+    endprogram
+
+    module top;
+      int dst[2][2];
+      p_react u_pr();
+
+      initial begin
+        pkg_wa_nba::src[0][0] = 10;
+        pkg_wa_nba::src[0][1] = 20;
+        pkg_wa_nba::src[1][0] = 30;
+        pkg_wa_nba::src[1][1] = 40;
+        dst[0][1] = 0;
+        dst[1][0] = 0;
+        dst <= #5 pkg_wa_nba::src;
+        #2;
+        $display("EARLY %0d %0d", dst[0][1], dst[1][0]);
+        #4;
+        $display("LATE %0d %0d", dst[0][1], dst[1][0]);
+      end
+    endmodule
+  )sv";
+  auto dn = RunSv(kWholeArrayNbaSv, 100);
+  ASSERT_TRUE(dn.has_value()) << dn.error().Format();
+  EXPECT_NE(dn->stdout_text.find("EARLY 0 0\n"), std::string::npos) << dn->stdout_text;
+  EXPECT_NE(dn->stdout_text.find("RE_NBA 20 30\n"), std::string::npos) << dn->stdout_text;
+  EXPECT_NE(dn->stdout_text.find("LATE 20 30\n"), std::string::npos) << dn->stdout_text;
+
+  // Round 5 (Items #1 & #2):
+  //   - `SimArray` of class handles (`holder hs[2]`) doing `hs[0].aa_q[0].push_back(tmp)` under GC
+  //   - Bounded inner queue `item_bq aa_bq[int][$:1]` preserving `elem_max_bound == 2` on indexed
+  //     writes (`aa_bq[0][0] = new(1); aa_bq[0][1] = new(2); aa_bq[0][2] = new(3);`) under GC
+  constexpr std::string_view kSimArrHolderAndBoundedQSv = R"sv(
+    class item_bq;
+      int v;
+      function new(int x);
+        v = x;
+      endfunction
+    endclass
+    class bq_holder;
+      item_bq aa_q[int][$];
+    endclass
+    module top;
+      bq_holder hs[2];
+      item_bq aa_bq[int][$:1];
+      initial begin
+        automatic item_bq tmp = new(44);
+        hs[0] = new();
+        hs[0].aa_q[0].push_back(tmp);
+        tmp = null;
+
+        aa_bq[0][0] = new(1);
+        aa_bq[0][1] = new(2);
+        aa_bq[0][2] = new(3);
+
+        for (int i = 0; i < 20; i++) begin
+          automatic item_bq dead = new(i + 700);
+          if (dead.v < 0) $display("NO");
+        end
+        $display("R5 %0d %0d %0d %0d",
+                 hs[0].aa_q[0][0].v, aa_bq[0].size(), aa_bq[0][0].v, aa_bq[0][1].v);
+      end
+    endmodule
+  )sv";
+  auto dr5 = CompileString("r5_simarr_bq_gc.sv", std::string(kSimArrHolderAndBoundedQSv));
+  ASSERT_TRUE(dr5.has_value()) << dr5.error().Format();
+  RunOptions opts5;
+  opts5.max_time = 100;
+  opts5.hvl_gc_threshold = 2u;
+  Kernel kr5(*dr5, opts5);
+  auto rr5 = kr5.Run();
+  ASSERT_TRUE(rr5.has_value()) << rr5.error().Format();
+  EXPECT_NE(rr5->stdout_text.find("R5 44 2 1 2\n"), std::string::npos) << rr5->stdout_text;
+}
+
 }  // namespace

@@ -48,6 +48,11 @@ lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
                                                 std::optional<size_t> sidx) const {
   if (dt.kind == lang::BaseTypeKind::kNamed) {
     auto finalize = [&](lang::ResolvedType resolved) -> lang::ResolvedType {
+      if (resolved.type_name.empty() && !resolved.struct_fields.empty()) {
+        resolved.type_name = dt.package_name.empty()
+                                 ? std::string(dt.type_name)
+                                 : (std::string(dt.package_name) + "::" + dt.type_name);
+      }
       ApplyPackedDims(resolved, dt, sidx);
       NormalizeUnpackedStructLayout(resolved);
       return resolved;

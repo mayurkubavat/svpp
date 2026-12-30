@@ -167,6 +167,29 @@ std::string UnpackLogicToString(const Logic4& lv);
          hk != ir::HvlKind::kFixedArrayRef;
 }
 
+/// Returns true iff @p hk is an unpacked HVL container or string with an iterable dimension.
+[[nodiscard]] constexpr bool IsContainerHvlKind(ir::HvlKind hk) noexcept {
+  return hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
+         hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kString;
+}
+
+/// Returns true iff @p hk is a scalar 64-bit HVL handle type (class, virtual interface, event,
+/// mailbox, semaphore, covergroup, or process).
+[[nodiscard]] constexpr bool IsScalarHandleHvlKind(ir::HvlKind hk) noexcept {
+  return hk == ir::HvlKind::kClassObject || hk == ir::HvlKind::kVirtualInterface ||
+         hk == ir::HvlKind::kEvent || hk == ir::HvlKind::kMailbox ||
+         hk == ir::HvlKind::kSemaphore || hk == ir::HvlKind::kCovergroup ||
+         hk == ir::HvlKind::kProcess;
+}
+
+/// Leaf HVL handle metadata resolved from a struct member chain's AST field declaration.
+struct StructLeafHandleInfo {
+  ir::HvlKind hvl_kind = ir::HvlKind::kNone;
+  ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> covergroup_id;
+  std::string vif_type_name;
+};
+
 /// Recursively collects zero-based bit LSB offsets of all 64-bit embedded GC-traced HVL handle
 /// fields (strings, class/container/IPC handles, nested unpacked structs, and fixed unpacked
 /// array fields inside unpacked structs) relative to @p base_off.
@@ -952,10 +975,34 @@ class Lowerer {
   Result<ir::IrExprPtr> LowerStructMemberChainRead(StructFieldChain chain,
                                                    std::optional<size_t> sidx,
                                                    LocalFrameBuilder* fb,
-                                                   const std::string& pkg_ctx, SourceLoc loc);
+                                                   const std::string& pkg_ctx, SourceLoc loc,
+                                                   const lang::Expr* leaf_expr = nullptr);
   Result<ir::IrLvalue> LowerStructMemberChainLval(const StructFieldChain& chain,
                                                   std::optional<size_t> sidx, LocalFrameBuilder* fb,
-                                                  SourceLoc loc, bool allow_const_ref);
+                                                  SourceLoc loc, bool allow_const_ref,
+                                                  const lang::Expr* leaf_expr = nullptr);
+  [[nodiscard]] const lang::DataType* ChaseTypedefAst(const lang::DataType* dt,
+                                                      std::string& cur_pkg,
+                                                      std::optional<size_t>& eff_sidx,
+                                                      const LocalFrameBuilder* fb) const;
+  [[nodiscard]] bool HasInnerNonPackageBinding(const lang::IdentExpr& id,
+                                               std::optional<size_t> sidx,
+                                               const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<ClassId> ResolveArrayElemClassId(
+      ArrayId aid, const lang::ResolvedType* elem, std::optional<size_t> sidx) const;
+  void PopulateIndexedNewContainerMeta(const ir::IrLvalue& lhs, const lang::Expr& lhs_ast,
+                                       std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+                                       ir::HvlNewIrExpr& hn) const;
+  [[nodiscard]] StructLeafHandleInfo ResolveStructChainLeafHandle(
+      const lang::Expr& expr, const StructFieldChain& chain, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb) const;
+  void CollectStructHandleOffsets(const lang::DataType* ast_dt, const lang::ResolvedType& rt,
+                                  std::optional<size_t> sidx, std::string_view var_name,
+                                  std::vector<uint32_t>& out) const;
+  [[nodiscard]] const ir::SimClassDef* ResolveIndexExprClassDef(const lang::IndexExpr& idx,
+                                                                std::optional<size_t> sidx,
+                                                                const LocalFrameBuilder* fb) const;
+  void BindFixedScalarHandleSignal(ir::SimSignal& signal, const lang::RangeDim& dim, size_t sidx);
   std::optional<Result<ir::IrExprPtr>> TryLowerStructFieldIndexRead(const lang::Expr& expr,
                                                                     std::optional<size_t> sidx,
                                                                     LocalFrameBuilder* fb,
@@ -1389,6 +1436,15 @@ class Lowerer {
                                                         SourceLoc loc) const;
   void RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
                           std::span<const lang::Token> tokens);
+  void RegisterPackageVarItems(const std::string& pname, std::span<const lang::ModuleItem> items,
+                               ScopeId root_scope);
+  [[nodiscard]] std::optional<SignalId> LookupPackageGlobalSignal(
+      const lang::IdentExpr& id, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+      SourceLoc loc) const;
+  [[nodiscard]] std::optional<ArrayId> LookupPackageArray(const lang::IdentExpr& id,
+                                                          std::optional<size_t> sidx,
+                                                          const LocalFrameBuilder* fb) const;
+  [[nodiscard]] const lang::ResolvedType* FindPkgSignalType(SignalId sid) const;
   [[nodiscard]] std::optional<SignalId> LookupUnitVariable(const lang::IdentExpr& id,
                                                            SourceLoc use) const;
   [[nodiscard]] std::optional<ir::IrLvalue> TryLowerPackageVarLval(const lang::IdentExpr& id,
@@ -1524,6 +1580,12 @@ class Lowerer {
   std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> pkg_subprograms_;
   std::unordered_map<std::string, lang::ConstValue> unit_params_;
   std::unordered_map<std::string, std::unordered_map<std::string, SignalId>> pkg_signals_;
+  std::unordered_map<uint32_t, const lang::ResolvedType*> pkg_signal_types_;
+  std::unordered_map<uint32_t, uint32_t> sig_unpacked_dim_count_;
+  std::unordered_map<uint32_t, std::pair<const lang::DataType*, std::string>> pkg_var_ast_types_;
+  std::unordered_map<std::string, std::unordered_map<std::string, ArrayId>> pkg_arrays_;
+  std::unordered_map<uint32_t, const lang::ResolvedType*> pkg_array_elem_types_;
+  std::unordered_map<uint32_t, std::pair<const lang::DataType*, std::string>> pkg_array_ast_types_;
   std::vector<PendingGlobalInit> global_inits_;
   std::set<std::array<uint32_t, 5>> early_unit_uses_;
   std::unordered_map<std::string, uint32_t> unit_subprograms_;
