@@ -389,11 +389,14 @@ Status Kernel::Impl::ApplySvRelease(const ir::SimDesign& design, StateBuffer& st
           continue;
         }
         const ir::SimProcess& cproc = design.processes[cpid.Index()];
-        if (cproc.kind == ir::SimProcessKind::kContinuousAssign && cproc.body != nullptr) {
-          if (const auto* asgn = std::get_if<ir::AssignIrStmt>(&cproc.body->node);
+        const ir::IrStmt* cbody = design.ProcessBody(cproc);
+        if (cproc.kind == ir::SimProcessKind::kContinuousAssign && cbody != nullptr) {
+          if (const auto* asgn = std::get_if<ir::AssignIrStmt>(&cbody->node);
               asgn != nullptr && asgn->rhs != nullptr) {
             if (const auto* sl = std::get_if<ir::SignalLval>(&asgn->lhs.target);
-                sl != nullptr && sl->signal == sig && !sl->slice.has_value()) {
+                sl != nullptr && design.ResolveProcessSignal(cproc, sl->signal) == sig &&
+                !sl->slice.has_value()) {
+              const ScopedTemplateContext tmpl_guard(*this, design, cproc);
               const EvalVal cv = EvalExpr(design, state, *asgn->rhs, {}, now, 0, meta.width);
               Logic4 sized = ResizeForAssign(cv.logic, meta.width, meta.is_signed);
               if (!meta.four_state) {

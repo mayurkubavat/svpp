@@ -42,7 +42,8 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
       [&](const auto& target) {
         using T = std::decay_t<decltype(target)>;
         if constexpr (std::is_same_v<T, ir::SignalLval>) {
-          const ir::SimSignal& meta = ctx.design.signals[target.signal.Index()];
+          const SignalId rs = ir::ResolveTemplateSignal(target.signal, ctx.sig_map);
+          const ir::SimSignal& meta = ctx.design.signals[rs.Index()];
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
           Logic4 write_rhs = rhs;
@@ -67,7 +68,7 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
           if (non_blocking) {
             ctx.log.nba_sig_writes.push_back(SimWriteLog::NbaSigEntry{
                 .proc = ctx.pid,
-                .sig = target.signal,
+                .sig = rs,
                 .slice_lsb = slice_lsb,
                 .slice_width = slice_w,
                 .value = std::move(write_rhs),
@@ -77,20 +78,19 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
             if (!slice_lsb.has_value()) {
               full_val = ResizeForPureAssign(write_rhs, meta.width, meta.is_signed);
             } else {
-              const Logic4* prev_ov = ctx.FindOverlay(target.signal);
-              Logic4 base =
-                  prev_ov != nullptr
-                      ? *prev_ov
-                      : ctx.state.ReadDriven(target.signal).value_or(Logic4::AllX(meta.width));
+              const Logic4* prev_ov = ctx.FindOverlay(rs);
+              Logic4 base = prev_ov != nullptr
+                                ? *prev_ov
+                                : ctx.state.ReadDriven(rs).value_or(Logic4::AllX(meta.width));
               full_val = ApplySliceWrite(base, write_rhs, *slice_lsb, slice_w);
             }
             if (!meta.four_state) {
               full_val = full_val.ToTwoState();
             }
-            ctx.PutOverlay(target.signal, full_val);
+            ctx.PutOverlay(rs, full_val);
             ctx.log.direct_writes.push_back(SimWriteLog::DirectWrite{
                 .proc = ctx.pid,
-                .sig = target.signal,
+                .sig = rs,
                 .slice_lsb = slice_lsb,
                 .slice_width = slice_w,
                 .value = std::move(write_rhs),
@@ -101,7 +101,8 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
             return;
           }
           const ir::ArrayLval& arr_lval = *target;
-          const ir::SimArray& arr = ctx.design.arrays[arr_lval.array.Index()];
+          const ArrayId ra = ir::ResolveTemplateArray(arr_lval.array, ctx.arr_map);
+          const ir::SimArray& arr = ctx.design.arrays[ra.Index()];
           const auto lin = EvalPureArrayIndex(ctx, arr, arr_lval.indices);
           if (!lin.has_value()) {
             return;
@@ -130,7 +131,7 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
           if (non_blocking) {
             ctx.log.nba_arr_writes.push_back(SimWriteLog::NbaArrEntry{
                 .proc = ctx.pid,
-                .arr = arr_lval.array,
+                .arr = ra,
                 .linear_idx = *lin,
                 .slice_lsb = slice_lsb,
                 .slice_width = slice_w,
@@ -141,19 +142,20 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
             if (!slice_lsb.has_value()) {
               full_val = ResizeForPureAssign(write_rhs, arr.elem_width, arr.elem_signed);
             } else {
-              const Logic4* prev_ov = ctx.FindArrayOverlay(arr_lval.array, *lin);
-              Logic4 base = prev_ov != nullptr ? *prev_ov
-                                               : ctx.state.ReadArrayElem(arr_lval.array, *lin)
-                                                     .value_or(Logic4::AllX(arr.elem_width));
+              const Logic4* prev_ov = ctx.FindArrayOverlay(ra, *lin);
+              Logic4 base =
+                  prev_ov != nullptr
+                      ? *prev_ov
+                      : ctx.state.ReadArrayElem(ra, *lin).value_or(Logic4::AllX(arr.elem_width));
               full_val = ApplySliceWrite(base, write_rhs, *slice_lsb, slice_w);
             }
             if (!arr.elem_four_state) {
               full_val = full_val.ToTwoState();
             }
-            ctx.PutArrayOverlay(arr_lval.array, *lin, full_val);
+            ctx.PutArrayOverlay(ra, *lin, full_val);
             ctx.log.array_writes.push_back(SimWriteLog::ArrayWrite{
                 .proc = ctx.pid,
-                .arr = arr_lval.array,
+                .arr = ra,
                 .linear_idx = *lin,
                 .slice_lsb = slice_lsb,
                 .slice_width = slice_w,
@@ -296,8 +298,8 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
             });
           }
           if (ctx.record_cov) {
-            ctx.log.cov_branch_hits.push_back(
-                SimWriteLog::StagedCovBranch{.ir_node = &stmt, .arm_index = taken ? 0u : 1u});
+            ctx.log.cov_branch_hits.push_back(SimWriteLog::StagedCovBranch{
+                .scope = ctx.scope, .ir_node = &stmt, .arm_index = taken ? 0u : 1u});
             if (c.IsKnown() || taken) {
               StagePureConditionDecision(ctx, node.cond.get(), taken);
             }
@@ -444,8 +446,10 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
             matched_item_idx = def_item_idx;
           }
           if (ctx.record_cov && matched_item_idx >= 0) {
-            ctx.log.cov_branch_hits.push_back(SimWriteLog::StagedCovBranch{
-                .ir_node = &stmt, .arm_index = static_cast<uint32_t>(matched_item_idx)});
+            ctx.log.cov_branch_hits.push_back(
+                SimWriteLog::StagedCovBranch{.scope = ctx.scope,
+                                             .ir_node = &stmt,
+                                             .arm_index = static_cast<uint32_t>(matched_item_idx)});
           }
           if (ctx.record_branches) {
             const char* ckind = "case";
@@ -490,8 +494,8 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
               const Logic4 fc = EvalPureExpr(ctx, *node.cond);
               const bool ftrue = fc.IsTrue();
               if (ctx.record_cov) {
-                ctx.log.cov_branch_hits.push_back(
-                    SimWriteLog::StagedCovBranch{.ir_node = &stmt, .arm_index = ftrue ? 0u : 1u});
+                ctx.log.cov_branch_hits.push_back(SimWriteLog::StagedCovBranch{
+                    .scope = ctx.scope, .ir_node = &stmt, .arm_index = ftrue ? 0u : 1u});
                 if (fc.IsKnown() || ftrue) {
                   StagePureConditionDecision(ctx, node.cond.get(), ftrue);
                 }
@@ -500,8 +504,8 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
                 break;
               }
             } else if (ctx.record_cov) {
-              ctx.log.cov_branch_hits.push_back(
-                  SimWriteLog::StagedCovBranch{.ir_node = &stmt, .arm_index = 0u});
+              ctx.log.cov_branch_hits.push_back(SimWriteLog::StagedCovBranch{
+                  .scope = ctx.scope, .ir_node = &stmt, .arm_index = 0u});
             }
             ++ctx.loop_iters;
             if (ctx.max_loop_iters > 0u && ctx.loop_iters > ctx.max_loop_iters) {
@@ -574,25 +578,27 @@ void EvalPureProcessIntoLog(PureEvalCtx& ctx, const ir::SimProcess& proc) {
       ctx.log.cov_line_hits.push_back(
           SimWriteLog::StagedCovLine{.scope = proc.scope, .loc = proc.loc});
     }
-    if (proc.cont_net_target.has_value() && proc.cont_rhs != nullptr) {
-      Logic4 rv = EvalPureExpr(ctx, *proc.cont_rhs, proc.cont_net_target->width);
+    if (const ir::IrExpr* rhs = ctx.design.ProcessContRhs(proc);
+        proc.cont_net_target.has_value() && rhs != nullptr) {
+      Logic4 rv = EvalPureExpr(ctx, *rhs, proc.cont_net_target->width);
       ctx.log.net_writes.push_back(SimWriteLog::NetDriverWrite{
           .proc = proc.id,
           .net = proc.cont_net_target->net,
           .driver = proc.cont_net_target->driver,
           .value = std::move(rv),
       });
-    } else if (proc.body != nullptr) {
-      EvalPureStmt(ctx, *proc.body);
+    } else if (const ir::IrStmt* body = ctx.design.ProcessBody(proc); body != nullptr) {
+      EvalPureStmt(ctx, *body);
     }
     return;
   }
-  if (proc.kind == ir::SimProcessKind::kAlwaysComb && proc.body != nullptr) {
-    EvalPureStmt(ctx, *proc.body);
+  const ir::IrStmt* body = ctx.design.ProcessBody(proc);
+  if (proc.kind == ir::SimProcessKind::kAlwaysComb && body != nullptr) {
+    EvalPureStmt(ctx, *body);
     return;
   }
-  if (proc.kind == ir::SimProcessKind::kAlways && proc.body != nullptr) {
-    if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+  if (proc.kind == ir::SimProcessKind::kAlways && body != nullptr) {
+    if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&body->node);
         ew != nullptr && ew->body != nullptr) {
       EvalPureStmt(ctx, *ew->body);
     }

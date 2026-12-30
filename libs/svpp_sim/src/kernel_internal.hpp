@@ -329,10 +329,15 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     const ir::IrLvalue* lval = nullptr;
     std::vector<Logic4>* sync_locals = nullptr;
     std::vector<uint32_t>* sync_shared_cells = nullptr;
+    const std::vector<std::optional<RefBinding>>* sync_ref_bindings = nullptr;
+    const std::vector<ir::LocalSlotMeta>* caller_local_metas = nullptr;
     std::optional<size_t> proc_frame_owner;
+    ProcessId sync_proc_owner = ProcessId::Invalid();
+    ObjectId caller_this = ObjectId::Invalid();
     ArrayId fixed_array = ArrayId::Invalid();
     uint32_t queue_handle = 0;
     std::shared_ptr<const uint8_t> queue_token;
+    bool is_const = false;
   };
 
   /// IEEE 1800-2023 §4.4 scheduling regions matching `EDA-Lean/Spec/IEEE1800/SchedulerSem.lean`.
@@ -976,9 +981,47 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     ScopedCallerLocals& operator=(const ScopedCallerLocals&) = delete;
   };
 
+  struct ScopedRefContext;
+
+  struct ScopedTemplateContext {
+    Kernel::Impl& impl;
+    std::span<const SignalId> prev_sigs;
+    std::span<const ArrayId> prev_arrs;
+    ScopedTemplateContext(Kernel::Impl& k, std::span<const SignalId> sigs,
+                          std::span<const ArrayId> arrs) noexcept
+        : impl(k), prev_sigs(k.active_template_sigs_), prev_arrs(k.active_template_arrs_) {
+      impl.active_template_sigs_ = sigs;
+      impl.active_template_arrs_ = arrs;
+    }
+    ScopedTemplateContext(Kernel::Impl& k, const ir::SimDesign& design,
+                          const ir::SimProcess& proc) noexcept
+        : ScopedTemplateContext(k, design.ProcessSigTable(proc), design.ProcessArrTable(proc)) {}
+    ~ScopedTemplateContext() noexcept {
+      impl.active_template_sigs_ = prev_sigs;
+      impl.active_template_arrs_ = prev_arrs;
+    }
+    ScopedTemplateContext(const ScopedTemplateContext&) = delete;
+    ScopedTemplateContext& operator=(const ScopedTemplateContext&) = delete;
+  };
+
+  [[nodiscard]] SignalId ResolveActiveSignal(SignalId s) const noexcept {
+    return ir::ResolveTemplateSignal(s, active_template_sigs_);
+  }
+  [[nodiscard]] ArrayId ResolveActiveArray(ArrayId a) const noexcept {
+    return ir::ResolveTemplateArray(a, active_template_arrs_);
+  }
+  [[nodiscard]] ScopeId ActiveCovScope(const ir::SimDesign& design) const noexcept {
+    if (current_proc_.IsValid() && current_proc_.Index() < design.processes.size()) {
+      return design.processes[current_proc_.Index()].scope;
+    }
+    return ScopeId::Invalid();
+  }
+
   StateBuffer* mut_state_for_calls_ = nullptr;
   std::vector<Logic4>* caller_locals_for_calls_ = nullptr;
   const std::vector<std::optional<RefBinding>>* active_ref_bindings_ = nullptr;
+  std::span<const SignalId> active_template_sigs_;
+  std::span<const ArrayId> active_template_arrs_;
   Kernel* owner_kernel_ = nullptr;
   ProcessId current_proc_ = ProcessId::Invalid();
   ScopeId current_exec_scope_ = ScopeId::Invalid();
@@ -1062,6 +1105,13 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                      const ir::ObjFieldReadIrExpr& rd,
                                      const std::vector<Logic4>& locals, uint64_t now,
                                      uint32_t rec_depth);
+  [[nodiscard]] bool ResolveClockingSliceWrite(const ir::SimDesign& design,
+                                               const StateBuffer& state, SignalId sig,
+                                               const ir::OptionalBox<ir::BitSliceTarget>& slice_box,
+                                               const Logic4& rhs, const std::vector<Logic4>& locals,
+                                               uint64_t now,
+                                               std::optional<ClockingSlice>& out_slice,
+                                               Logic4& out_val);
   bool CommitClockingObjFieldWrite(const ir::SimDesign& design, StateBuffer& state,
                                    const ir::ObjFieldLval& target, const Logic4& rhs,
                                    const std::vector<Logic4>& locals, uint64_t now,
@@ -1197,7 +1247,37 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                            const ir::ArrayMethodIrStmt& am, std::vector<Logic4>& locals,
                            uint64_t now, uint32_t rec_depth);
   const std::vector<std::optional<RefBinding>>* ActiveRefBindingsForProc(ProcessId pid) const;
+  [[nodiscard]] bool IsConstRefSlot(uint32_t slot) const noexcept {
+    return active_ref_bindings_ != nullptr && slot < active_ref_bindings_->size() &&
+           (*active_ref_bindings_)[slot].has_value() && (*active_ref_bindings_)[slot]->is_const;
+  }
+  [[nodiscard]] bool IsConstRefExpr(const ir::IrExpr* expr, uint32_t depth = 0u) const noexcept {
+    if (expr == nullptr || active_ref_bindings_ == nullptr || depth >= 16u) {
+      return false;
+    }
+    if (const auto* lr = std::get_if<ir::LocalReadExpr>(&expr->node); lr != nullptr) {
+      return IsConstRefSlot(lr->slot);
+    }
+    if (const auto* idx = std::get_if<ir::HvlIndexReadIrExpr>(&expr->node); idx != nullptr) {
+      if (idx->local_slot.has_value() && IsConstRefSlot(*idx->local_slot)) {
+        return true;
+      }
+      return IsConstRefExpr(idx->handle_expr.get(), depth + 1u);
+    }
+    return false;
+  }
+  [[nodiscard]] std::vector<uint32_t>* ResolveRefSharedCellsLive(const RefBinding& rb) {
+    if (rb.sync_proc_owner.IsValid() && rb.sync_proc_owner.Index() < procs.size()) {
+      return &procs[rb.sync_proc_owner.Index()].shared_local_cells;
+    }
+    return ResolveRefSharedCells(rb);
+  }
   std::vector<Logic4>* ResolveRefLocals(const RefBinding& rb);
+  [[nodiscard]] const std::vector<ir::LocalSlotMeta>* ResolveRefLocalMetas(
+      const ir::SimDesign& design, const RefBinding& rb) const noexcept;
+  [[nodiscard]] const std::vector<std::optional<RefBinding>>* ResolveRefBindings(
+      const RefBinding& rb) const noexcept;
+  [[nodiscard]] ObjectId ResolveRefThis(const RefBinding& rb) const noexcept;
   EvalVal ReadRefBinding(const ir::SimDesign& design, const StateBuffer& state,
                          const RefBinding& rb, uint64_t now, uint32_t rec_depth);
   void WriteRefBinding(const ir::SimDesign& design, StateBuffer& state, const RefBinding& rb,
@@ -1369,7 +1449,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   EvalVal EvalPureOrMutatingFunc(
       const ir::SimDesign& design, const StateBuffer& state, const ir::FuncCallIrExpr& call,
       const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth,
-      const std::vector<std::optional<ir::IrLvalue>>* override_arg_lvals = nullptr);
+      const std::vector<std::optional<ir::IrLvalue>>* override_arg_lvals = nullptr,
+      std::optional<ObjectId> callee_this = std::nullopt);
   void ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& state, const ir::IrStmt& stmt,
                     const ir::SimSubprogram& sub, std::vector<Logic4>& locals, uint64_t now,
                     uint32_t rec_depth, bool& returned, bool& broke, bool& continued);
@@ -1406,7 +1487,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                        ProcessId driver);
   void EnqueueActive(ProcessId pid);
   void ScheduleClockingSkewWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
-                                 Logic4 val, uint64_t delay, uint64_t now, ProcessId driver);
+                                 Logic4 val, uint64_t delay, uint64_t now, ProcessId driver,
+                                 std::optional<ClockingSlice> slice = std::nullopt);
   [[nodiscard]] Logic4 CloneContainerIfNeeded(
       ir::HvlKind dst_hk, ir::HvlKind src_hk, const Logic4& rhs, uint32_t capacity = 0,
       std::optional<std::pair<int64_t, bool>> dst_fixed_bounds = std::nullopt);
@@ -1868,6 +1950,61 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                 uint64_t parent_id,
                                 std::vector<std::pair<std::string, std::string>> attrs);
   void EndTransactionImpl(uint64_t now, uint64_t tr_id, std::string status);
+};
+
+struct Kernel::Impl::ScopedRefContext {
+  Impl& impl;
+  const std::vector<std::optional<RefBinding>>* saved_refs;
+  const std::vector<ir::LocalSlotMeta>* saved_metas;
+  const std::vector<Logic4>* saved_base;
+  std::vector<Logic4>* saved_caller_locals;
+  std::vector<uint32_t>* saved_shared;
+  ObjectId saved_this;
+  bool base_is_proc = false;
+  bool caller_is_proc = false;
+  bool shared_is_proc = false;
+
+  ScopedRefContext(Impl& k, const std::vector<std::optional<RefBinding>>* next_refs,
+                   const std::vector<ir::LocalSlotMeta>* next_metas, std::vector<Logic4>* next_locs,
+                   std::vector<uint32_t>* next_shared, ObjectId next_this) noexcept
+      : impl(k),
+        saved_refs(k.active_ref_bindings_),
+        saved_metas(k.current_local_metas_),
+        saved_base(k.current_locals_base_),
+        saved_caller_locals(k.caller_locals_for_calls_),
+        saved_shared(k.current_shared_cells_),
+        saved_this(k.current_this_) {
+    if (k.current_proc_.IsValid() && k.current_proc_.Index() < k.procs.size()) {
+      const ProcRuntime& pr = k.procs[k.current_proc_.Index()];
+      base_is_proc = (saved_base == &pr.locals);
+      caller_is_proc = (saved_caller_locals == &pr.locals);
+      shared_is_proc = (saved_shared == &pr.shared_local_cells);
+    }
+    impl.active_ref_bindings_ = next_refs;
+    impl.current_local_metas_ = next_metas;
+    impl.current_locals_base_ = next_locs;
+    impl.caller_locals_for_calls_ = next_locs;
+    impl.current_shared_cells_ = next_shared;
+    impl.current_this_ = next_this;
+  }
+
+  ~ScopedRefContext() noexcept {
+    const bool pv = impl.current_proc_.IsValid() && impl.current_proc_.Index() < impl.procs.size();
+    impl.current_this_ = saved_this;
+    impl.current_shared_cells_ = (shared_is_proc && pv)
+                                     ? &impl.procs[impl.current_proc_.Index()].shared_local_cells
+                                     : saved_shared;
+    impl.caller_locals_for_calls_ = (caller_is_proc && pv)
+                                        ? &impl.procs[impl.current_proc_.Index()].locals
+                                        : saved_caller_locals;
+    impl.current_locals_base_ =
+        (base_is_proc && pv) ? &impl.procs[impl.current_proc_.Index()].locals : saved_base;
+    impl.current_local_metas_ = saved_metas;
+    impl.active_ref_bindings_ = saved_refs;
+  }
+
+  ScopedRefContext(const ScopedRefContext&) = delete;
+  ScopedRefContext& operator=(const ScopedRefContext&) = delete;
 };
 
 }  // namespace svpp::sim

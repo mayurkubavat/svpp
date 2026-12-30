@@ -79,6 +79,7 @@ struct FastEvalCtx {
   const StateBuffer& state;
   std::vector<Logic4>* locals = nullptr;
   const std::vector<ir::LocalSlotMeta>* local_metas = nullptr;
+  std::span<const SignalId> sig_map;
   std::vector<FastOverlayEntry> sig_overlay;
   ProcessId pid = ProcessId::Invalid();
   bool ff_nba_mode = false;
@@ -114,7 +115,8 @@ FastTypeInfo InferFastType(const FastEvalCtx& ctx, const ir::IrExpr& expr) noexc
         if constexpr (std::is_same_v<T, ir::ConstExpr>) {
           return {.width = node.value.Width(), .is_signed = node.value.IsSigned()};
         } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-          const SignalLayout& lay = ctx.state.LayoutUnchecked(node.signal);
+          const SignalId rs = ir::ResolveTemplateSignal(node.signal, ctx.sig_map);
+          const SignalLayout& lay = ctx.state.LayoutUnchecked(rs);
           return {.width = lay.width, .is_signed = lay.is_signed};
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
           if (ctx.local_metas != nullptr && node.slot < ctx.local_metas->size()) {
@@ -180,15 +182,16 @@ FastVal EvalFastExpr(const FastEvalCtx& ctx, const ir::IrExpr& expr,
           const uint32_t v = node.value.ValWords().empty() ? 0u : node.value.ValWords()[0];
           return {.val = v & Mask32(w), .width = w, .is_signed = node.value.IsSigned()};
         } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-          const SignalLayout& lay = ctx.state.LayoutUnchecked(node.signal);
+          const SignalId rs = ir::ResolveTemplateSignal(node.signal, ctx.sig_map);
+          const SignalLayout& lay = ctx.state.LayoutUnchecked(rs);
           if (!ctx.sig_overlay.empty()) {
-            if (const auto ov = ctx.FindOverlay(node.signal); ov.has_value()) {
+            if (const auto ov = ctx.FindOverlay(rs); ov.has_value()) {
               return {
                   .val = *ov & Mask32(lay.width), .width = lay.width, .is_signed = lay.is_signed};
             }
           }
-          const uint32_t raw = HasForce ? ctx.state.ReadTwoStateEffectiveWordUnchecked(node.signal)
-                                        : ctx.state.ReadTwoStateUnforcedWordUnchecked(node.signal);
+          const uint32_t raw = HasForce ? ctx.state.ReadTwoStateEffectiveWordUnchecked(rs)
+                                        : ctx.state.ReadTwoStateUnforcedWordUnchecked(rs);
           return {.val = raw & Mask32(lay.width), .width = lay.width, .is_signed = lay.is_signed};
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
           if (ctx.locals != nullptr && node.slot < ctx.locals->size()) {
@@ -425,24 +428,25 @@ void EvalFastStmt(FastEvalCtx& ctx, const ir::IrStmt& stmt) {
           const uint32_t final_bits = ResizeBits32(rv.val, rv.width, dst_w, rv.is_signed);
 
           if (const auto* sl = std::get_if<ir::SignalLval>(&node.lhs.target); sl != nullptr) {
-            const SignalLayout& lay = ctx.state.LayoutUnchecked(sl->signal);
+            const SignalId rs = ir::ResolveTemplateSignal(sl->signal, ctx.sig_map);
+            const SignalLayout& lay = ctx.state.LayoutUnchecked(rs);
             const uint32_t masked = final_bits & Mask32(lay.width);
             const Logic4 packed = Logic4::FromWordPair(lay.width, lay.is_signed, masked, 0u);
             if (ctx.ff_nba_mode) {
               ctx.log.nba_sig_writes.push_back(SimWriteLog::NbaSigEntry{
                   .proc = ctx.pid,
-                  .sig = sl->signal,
+                  .sig = rs,
                   .slice_lsb = std::nullopt,
                   .slice_width = 0u,
                   .value = packed,
               });
             } else {
               const uint32_t ov_bits =
-                  HasForce ? ctx.state.BlendForcedWordUnchecked(sl->signal, masked) : masked;
-              ctx.PutOverlay(sl->signal, ov_bits);
+                  HasForce ? ctx.state.BlendForcedWordUnchecked(rs, masked) : masked;
+              ctx.PutOverlay(rs, ov_bits);
               ctx.log.direct_writes.push_back(SimWriteLog::DirectWrite{
                   .proc = ctx.pid,
-                  .sig = sl->signal,
+                  .sig = rs,
                   .slice_lsb = std::nullopt,
                   .slice_width = 0u,
                   .value = packed,
@@ -466,7 +470,7 @@ bool TryEvalTwoStateFastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& pro
       pctx.xprop_mode != XPropMode::kOff) {
     return false;
   }
-  const ir::IrStmt* body = proc.body.get();
+  const ir::IrStmt* body = pctx.design.ProcessBody(proc);
   if (body == nullptr) {
     return false;
   }
@@ -481,6 +485,7 @@ bool TryEvalTwoStateFastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& pro
       .state = pctx.state,
       .locals = pctx.locals,
       .local_metas = pctx.local_metas,
+      .sig_map = pctx.sig_map,
       .sig_overlay = {},
       .pid = proc.id,
       .ff_nba_mode = pctx.ff_nba_mode,

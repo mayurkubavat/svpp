@@ -53,6 +53,315 @@ std::optional<size_t> CollectionCount(HvlHeap& heap, ir::HvlKind kind, uint32_t 
   return std::nullopt;
 }
 
+constexpr bool IsEnumMethodName(std::string_view name) noexcept {
+  return name == "first" || name == "last" || name == "next" || name == "prev" || name == "num" ||
+         name == "name";
+}
+
+constexpr bool IsEnumValueMethodName(std::string_view name) noexcept {
+  return name == "first" || name == "last" || name == "next" || name == "prev";
+}
+
+struct ResolvedEnumReceiver {
+  uint32_t enum_id = 0u;
+  bool four_state = false;
+};
+
+// Reads a live handle ID for `kClassObject` or `kVirtualInterface` without side effects.
+template <typename ImplT>
+uint32_t ResolveHvlHandle(const ImplT& impl, const ir::SimDesign& design, const StateBuffer& state,
+                          const ir::IrExpr& expr, const std::vector<Logic4>& locals,
+                          ir::HvlKind want, uint32_t depth) {
+  if (depth >= 16u) {
+    return 0u;
+  }
+  if (want == ir::HvlKind::kClassObject && std::holds_alternative<ir::ThisIrExpr>(expr.node)) {
+    return impl.current_this_.IsValid() ? impl.current_this_.raw : 0u;
+  }
+  if (want == ir::HvlKind::kVirtualInterface) {
+    if (const auto* sh = std::get_if<ir::ScopeHandleIrExpr>(&expr.node); sh != nullptr) {
+      return sh->interface_scope.IsValid() ? sh->interface_scope.raw + 1u : 0u;
+    }
+    if (const auto* sa = std::get_if<ir::ScopeArrayIndexIrExpr>(&expr.node); sa != nullptr) {
+      for (ScopeId sc : sa->elem_scopes) {
+        if (sc.IsValid() && sc.Index() < design.scopes.size()) {
+          return sc.raw + 1u;
+        }
+      }
+      return 0u;
+    }
+  }
+  if (const auto* sr = std::get_if<ir::SignalReadExpr>(&expr.node);
+      sr != nullptr && sr->signal.IsValid() && sr->signal.Index() < design.signals.size() &&
+      design.signals[sr->signal.Index()].hvl_kind == want) {
+    const auto v = impl.ReadEffectiveSignal(state, sr->signal);
+    return v.has_value() ? static_cast<uint32_t>(v->ToU64().value_or(0)) : 0u;
+  }
+  if (const auto* lr = std::get_if<ir::LocalReadExpr>(&expr.node);
+      lr != nullptr && impl.current_local_metas_ != nullptr &&
+      lr->slot < impl.current_local_metas_->size() &&
+      (*impl.current_local_metas_)[lr->slot].hvl_kind == want && lr->slot < locals.size()) {
+    return static_cast<uint32_t>(impl.ReadLocalSlot(lr->slot, locals).ToU64().value_or(0));
+  }
+  if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&expr.node);
+      of != nullptr && of->obj_expr != nullptr) {
+    if (want == ir::HvlKind::kVirtualInterface) {
+      const uint32_t ph =
+          ResolveHvlHandle(impl, design, state, *of->obj_expr, locals, want, depth + 1u);
+      if (ph > 0u && (ph - 1u) < design.scopes.size()) {
+        const ScopeId cid = impl.LookupScopeChild(ScopeId(ph - 1u), of->field_name);
+        return cid.IsValid() ? cid.raw + 1u : 0u;
+      }
+    }
+    const uint32_t oh = ResolveHvlHandle(impl, design, state, *of->obj_expr, locals,
+                                         ir::HvlKind::kClassObject, depth + 1u);
+    if (const auto* obj = (oh > 0u) ? impl.hvl_heap.GetObject(ObjectId(oh)) : nullptr;
+        obj != nullptr && obj->class_id.Index() < design.classes.size()) {
+      const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+      if (const auto fit = cdef.field_index.find(of->field_name);
+          fit != cdef.field_index.end() && fit->second < cdef.fields.size() &&
+          cdef.fields[fit->second].hvl_kind == want) {
+        return static_cast<uint32_t>(obj->fields[fit->second].bits.ToU64().value_or(0));
+      }
+      if (const auto sfit = cdef.static_fields.find(of->field_name);
+          sfit != cdef.static_fields.end() && sfit->second.IsValid() &&
+          sfit->second.Index() < design.signals.size() &&
+          design.signals[sfit->second.Index()].hvl_kind == want) {
+        const auto v = impl.ReadEffectiveSignal(state, sfit->second);
+        return v.has_value() ? static_cast<uint32_t>(v->ToU64().value_or(0)) : 0u;
+      }
+    }
+  }
+  return 0u;
+}
+
+std::optional<ResolvedEnumReceiver> SignalEnum(const ir::SimDesign& design, SignalId sid) {
+  if (!sid.IsValid() || sid.Index() >= design.signals.size()) {
+    return std::nullopt;
+  }
+  const ir::SimSignal& s = design.signals[sid.Index()];
+  if (s.hvl_kind == ir::HvlKind::kNone && s.enum_id.has_value()) {
+    return ResolvedEnumReceiver{.enum_id = *s.enum_id, .four_state = s.four_state};
+  }
+  return std::nullopt;
+}
+
+std::optional<ResolvedEnumReceiver> SubprogramReturnEnum(const ir::SimDesign& design,
+                                                         uint32_t sub_id) {
+  if (sub_id >= design.subprograms.size()) {
+    return std::nullopt;
+  }
+  const ir::SimSubprogram& sub = design.subprograms[sub_id];
+  if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
+    const ir::LocalSlotMeta& rm = sub.locals[sub.return_slot];
+    if (rm.hvl_kind == ir::HvlKind::kNone && rm.enum_id.has_value()) {
+      return ResolvedEnumReceiver{.enum_id = *rm.enum_id, .four_state = rm.four_state};
+    }
+  }
+  return std::nullopt;
+}
+
+template <typename ImplT>
+std::optional<ResolvedEnumReceiver> ResolveReceiverEnum(
+    const ImplT& impl, const ir::SimDesign& design, const StateBuffer& state,
+    const ir::IrExpr& recv, const std::vector<Logic4>& locals, uint32_t depth = 0u) {
+  if (depth >= 16u) {
+    return std::nullopt;
+  }
+  if (const auto* sr = std::get_if<ir::SignalReadExpr>(&recv.node); sr != nullptr) {
+    if (!sr->signal.IsValid() || sr->signal.Index() >= design.signals.size() ||
+        design.signals[sr->signal.Index()].hvl_kind != ir::HvlKind::kNone) {
+      return std::nullopt;
+    }
+    if (const auto eid = impl.InferReceiverEnumId(design, recv); eid.has_value()) {
+      return ResolvedEnumReceiver{*eid, design.signals[sr->signal.Index()].four_state};
+    }
+    return std::nullopt;
+  }
+  if (const auto* lr = std::get_if<ir::LocalReadExpr>(&recv.node); lr != nullptr) {
+    if (impl.current_local_metas_ == nullptr || lr->slot >= impl.current_local_metas_->size() ||
+        (*impl.current_local_metas_)[lr->slot].hvl_kind != ir::HvlKind::kNone) {
+      return std::nullopt;
+    }
+    if (const auto eid = impl.InferReceiverEnumId(design, recv); eid.has_value()) {
+      return ResolvedEnumReceiver{*eid, (*impl.current_local_metas_)[lr->slot].four_state};
+    }
+    return std::nullopt;
+  }
+  if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&recv.node);
+      of != nullptr && of->obj_expr != nullptr) {
+    if (IsEnumValueMethodName(of->field_name)) {
+      if (const auto base =
+              ResolveReceiverEnum(impl, design, state, *of->obj_expr, locals, depth + 1u)) {
+        return base;
+      }
+    }
+    if (const uint32_t vh = ResolveHvlHandle(impl, design, state, *of->obj_expr, locals,
+                                             ir::HvlKind::kVirtualInterface, depth);
+        vh > 0u && (vh - 1u) < design.scopes.size()) {
+      const ScopeId sc(vh - 1u);
+      SignalId sid = SignalId::Invalid();
+      if (!of->clocking_name.empty()) {
+        if (const auto cb = impl.LookupScopeClocking(sc, of->clocking_name);
+            cb.has_value() && *cb < design.clockings.size()) {
+          const auto& sigs = design.clockings[*cb].signals;
+          if (const auto it = sigs.find(of->field_name); it != sigs.end()) {
+            sid = it->second;
+          }
+        }
+      } else {
+        sid = impl.LookupScopeSignal(sc, of->field_name);
+      }
+      return SignalEnum(design, sid);
+    }
+    if (const ClassId cid = impl.InferReceiverClassId(design, *of->obj_expr);
+        cid.IsValid() && cid.Index() < design.classes.size()) {
+      const ir::SimClassDef& cdef = design.classes[cid.Index()];
+      if (const auto fit = cdef.field_index.find(of->field_name);
+          fit != cdef.field_index.end() && fit->second < cdef.fields.size()) {
+        const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
+        if (fm.hvl_kind == ir::HvlKind::kNone && fm.enum_id.has_value()) {
+          return ResolvedEnumReceiver{*fm.enum_id, fm.four_state};
+        }
+        return std::nullopt;
+      }
+      if (const auto sfit = cdef.static_fields.find(of->field_name);
+          sfit != cdef.static_fields.end()) {
+        return SignalEnum(design, sfit->second);
+      }
+      if (const auto mit = cdef.vtable.find(of->field_name); mit != cdef.vtable.end()) {
+        return SubprogramReturnEnum(design, mit->second);
+      }
+    }
+    if (const auto eid = impl.InferReceiverEnumId(design, recv); eid.has_value()) {
+      return ResolvedEnumReceiver{*eid, false};
+    }
+    return std::nullopt;
+  }
+  if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&recv.node);
+      mc != nullptr && mc->receiver != nullptr) {
+    if (IsEnumValueMethodName(mc->method)) {
+      if (const auto base =
+              ResolveReceiverEnum(impl, design, state, *mc->receiver, locals, depth + 1u)) {
+        return base;
+      }
+    }
+    if (const uint32_t vh = ResolveHvlHandle(impl, design, state, *mc->receiver, locals,
+                                             ir::HvlKind::kVirtualInterface, depth);
+        vh > 0u && (vh - 1u) < design.scopes.size()) {
+      const auto& subs = design.scopes[vh - 1u].subprograms;
+      if (const auto mit = subs.find(mc->method); mit != subs.end()) {
+        return SubprogramReturnEnum(design, mit->second);
+      }
+    }
+    if (const ClassId cid = impl.InferReceiverClassId(design, *mc->receiver);
+        cid.IsValid() && cid.Index() < design.classes.size()) {
+      const ir::SimClassDef& cdef = design.classes[cid.Index()];
+      if (const auto mit = cdef.vtable.find(mc->method); mit != cdef.vtable.end()) {
+        return SubprogramReturnEnum(design, mit->second);
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto* fc = std::get_if<ir::FuncCallIrExpr>(&recv.node); fc != nullptr) {
+    return SubprogramReturnEnum(design, fc->subprogram_id);
+  }
+  if (const auto* rd = std::get_if<ir::HvlIndexReadIrExpr>(&recv.node);
+      rd != nullptr && rd->elem_kind == ir::HvlKind::kNone) {
+    if (rd->handle_sig.IsValid() && rd->handle_sig.Index() < design.signals.size() &&
+        design.signals[rd->handle_sig.Index()].enum_id.has_value()) {
+      const ir::SimSignal& s = design.signals[rd->handle_sig.Index()];
+      return ResolvedEnumReceiver{*s.enum_id, s.hvl_elem_four_state};
+    }
+    if (rd->local_slot.has_value() && impl.current_local_metas_ != nullptr &&
+        *rd->local_slot < impl.current_local_metas_->size() &&
+        (*impl.current_local_metas_)[*rd->local_slot].enum_id.has_value()) {
+      const ir::LocalSlotMeta& lm = (*impl.current_local_metas_)[*rd->local_slot];
+      return ResolvedEnumReceiver{*lm.enum_id, lm.hvl_elem_four_state};
+    }
+    return std::nullopt;
+  }
+  if (const auto* te = std::get_if<ir::TernaryIrExpr>(&recv.node); te != nullptr) {
+    if (te->then_expr != nullptr) {
+      if (const auto r =
+              ResolveReceiverEnum(impl, design, state, *te->then_expr, locals, depth + 1u)) {
+        return r;
+      }
+    }
+    if (te->else_expr != nullptr) {
+      return ResolveReceiverEnum(impl, design, state, *te->else_expr, locals, depth + 1u);
+    }
+  }
+  return std::nullopt;
+}
+
+// IEEE 1800-2023 §6.19.5: Shared evaluator for parenthesized (`e.next(N)`) and
+// paren-less (`e.next`, `e.name`, ...) enum built-in methods.
+template <typename ImplT>
+std::optional<typename ImplT::EvalVal> EvalEnumMethod(
+    ImplT& impl, const ir::SimDesign& design, const StateBuffer& state,
+    ResolvedEnumReceiver enum_recv, const Logic4& recv_logic, std::string_view method,
+    const ir::IrExpr* step_expr, const std::vector<Logic4>& locals, uint64_t now,
+    uint32_t rec_depth) {
+  using EvalValT = typename ImplT::EvalVal;
+  if (enum_recv.enum_id >= design.enums.size()) {
+    return std::nullopt;
+  }
+  const ir::SimEnumDef& edef = design.enums[enum_recv.enum_id];
+  if (edef.members.empty()) {
+    return std::nullopt;
+  }
+  auto scalar = [](Logic4 v) {
+    return EvalValT{.logic = std::move(v), .runtime_hvl_kind = ir::HvlKind::kNone};
+  };
+  if (method == "first") {
+    return scalar(edef.members.front().second);
+  }
+  if (method == "last") {
+    return scalar(edef.members.back().second);
+  }
+  if (method == "num") {
+    return scalar(Logic4::FromU64(32, edef.members.size(), true));
+  }
+  const Logic4 cur = recv_logic.Resize(edef.width, edef.is_signed);
+  std::optional<size_t> cur_idx;
+  for (size_t i = 0; i < edef.members.size(); ++i) {
+    if (EvalCaseEq(cur, edef.members[i].second, false).IsTrue()) {
+      cur_idx = i;
+      break;
+    }
+  }
+  if (method == "name") {
+    return EvalValT{
+        .is_string = true,
+        .logic = Logic4::Zero(1),
+        .str = cur_idx.has_value() ? edef.members[*cur_idx].first : std::string{},
+        .runtime_hvl_kind = ir::HvlKind::kString,
+    };
+  }
+  if (method == "next" || method == "prev") {
+    uint64_t step = 1u;
+    if (step_expr != nullptr) {
+      const EvalValT sv = impl.EvalExpr(design, state, *step_expr, locals, now, rec_depth + 1u);
+      step = sv.logic.ToTwoState().Resize(32, false).ToU64().value_or(0u);
+    }
+    if (!cur_idx.has_value()) {
+      // IEEE 1800-2023 §6.19.5.4 / §6.19.5.5: Out-of-set receiver returns the
+      // default initial value for the enumeration ('x for 4-state, 0 for 2-state).
+      return scalar(enum_recv.four_state ? Logic4::AllX(edef.width, edef.is_signed)
+                                         : Logic4::Zero(edef.width, edef.is_signed));
+    }
+    const uint64_t n = edef.members.size();
+    const uint64_t offset = step % n;
+    const size_t next_idx =
+        (method == "next")
+            ? static_cast<size_t>((static_cast<uint64_t>(*cur_idx) + offset) % n)
+            : static_cast<size_t>((static_cast<uint64_t>(*cur_idx) + n - offset) % n);
+    return scalar(edef.members[next_idx].second);
+  }
+  return std::nullopt;
+}
+
 }  // namespace
 
 // =============================================================================
@@ -72,6 +381,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
     return EvalVal{.is_string = false,
                    .logic = Logic4::FromU64(32, *count, true),
                    .runtime_hvl_kind = ir::HvlKind::kNone};
+  }
+
+  // IEEE 1800-2023 §6.19.5 / §13.5.5: Paren-less enum method reads (`e.name`, `e.first`,
+  // `e.last`, `e.next`, `e.prev`, `e.num`). Must run before `hvl_heap.GetObject(...)` so
+  // enum integer values (e.g., `1`, `2`) cannot collide with live heap `ObjectId`s.
+  if (rkind == ir::HvlKind::kNone && !base.is_string && IsEnumMethodName(rd.field_name)) {
+    if (const auto eres = ResolveReceiverEnum(*this, design, state, *rd.obj_expr, locals)) {
+      if (auto val = EvalEnumMethod(*this, design, state, *eres, base.logic, rd.field_name, nullptr,
+                                    locals, now, rec_depth)) {
+        return std::move(*val);
+      }
+    }
   }
 
   // IEEE 1800-2023 §9.7 / §13.5: Paren-less `process::status` & `get_randstate` reads.
@@ -200,11 +521,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
         mit != cdef.vtable.end() && mit->second < design.subprograms.size()) {
       ir::FuncCallIrExpr call;
       call.subprogram_id = mit->second;
-      const ObjectId saved = current_this_;
-      current_this_ = ObjectId(raw_handle);
-      const EvalVal res = EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1);
-      current_this_ = saved;
-      return res;
+      return EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, nullptr,
+                                    ObjectId(raw_handle));
     }
   } else if (rkind == ir::HvlKind::kClassObject && raw_handle == 0u) {
     ReportNullHandleDeref("reading member", rd.field_name, rd.obj_expr->loc);
@@ -230,51 +548,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
   const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
 
   // Enum methods (IEEE 1800-2023 §6.19.5: first, last, next, prev, num, name)
-  if (const auto eid = InferReceiverEnumId(design, *mc.receiver);
-      eid.has_value() && *eid < design.enums.size()) {
-    const ir::SimEnumDef& edef = design.enums[*eid];
-    if (!edef.members.empty()) {
-      if (mc.method == "first") {
-        return scalar(edef.members.front().second);
-      }
-      if (mc.method == "last") {
-        return scalar(edef.members.back().second);
-      }
-      if (mc.method == "num") {
-        return scalar(Logic4::FromU64(32, edef.members.size(), true));
-      }
-      const Logic4 cur = recv.logic.Resize(edef.width, edef.is_signed);
-      std::optional<size_t> cur_idx;
-      for (size_t i = 0; i < edef.members.size(); ++i) {
-        if (EvalCaseEq(cur, edef.members[i].second, false).IsTrue()) {
-          cur_idx = i;
-          break;
-        }
-      }
-      if (mc.method == "name") {
-        return EvalVal{
-            .is_string = true,
-            .logic = Logic4::Zero(1),
-            .str = cur_idx.has_value() ? edef.members[*cur_idx].first : std::string{},
-            .runtime_hvl_kind = ir::HvlKind::kString,
-        };
-      }
-      if (mc.method == "next" || mc.method == "prev") {
-        int64_t step = 1;
-        if (!mc.args.empty()) {
-          const EvalVal sv = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
-          step = static_cast<int64_t>(sv.logic.Resize(64, sv.logic.IsSigned()).ToU64().value_or(1));
-        }
-        if (!cur_idx.has_value()) {
-          return scalar(edef.members.front().second);
-        }
-        const auto n = static_cast<int64_t>(edef.members.size());
-        const int64_t delta = (mc.method == "next") ? step : -step;
-        int64_t next_idx = (static_cast<int64_t>(*cur_idx) + delta) % n;
-        if (next_idx < 0) {
-          next_idx += n;
-        }
-        return scalar(edef.members[static_cast<size_t>(next_idx)].second);
+  if (rkind == ir::HvlKind::kNone && !recv.is_string && IsEnumMethodName(mc.method)) {
+    if (const auto eres = ResolveReceiverEnum(*this, design, state, *mc.receiver, locals)) {
+      const ir::IrExpr* step_expr = mc.args.empty() ? nullptr : mc.args[0].get();
+      if (auto val = EvalEnumMethod(*this, design, state, *eres, recv.logic, mc.method, step_expr,
+                                    locals, now, rec_depth)) {
+        return std::move(*val);
       }
     }
   }
@@ -446,6 +725,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
                      .logic = Logic4::FromU64(64, new_h, false),
                      .runtime_hvl_kind = ir::HvlKind::kQueue};
     }
+    if ((mc.method == "pop_front" || mc.method == "pop_back") &&
+        IsConstRefExpr(mc.receiver.get())) {
+      return scalar(Logic4::Zero(32, true));
+    }
     if (auto res = EvalQueueBuiltinMethod(h, mc); res.has_value()) {
       return std::move(*res);
     }
@@ -499,12 +782,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
           .loc = a->loc,
       }));
     }
-    const ObjectId saved = current_this_;
-    current_this_ = target_this;
-    const EvalVal res =
-        EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &mc.arg_lvals);
-    current_this_ = saved;
-    return res;
+    return EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &mc.arg_lvals,
+                                  target_this);
   }
 
   return scalar(Logic4::Zero(32, true));

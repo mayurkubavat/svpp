@@ -423,6 +423,7 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
       }
       if (node.package_scope.empty()) {
         if (const auto sid = LookupUnitVariable(node, loc); sid.has_value()) {
+          MarkNonLocalRef();
           found = std::make_unique<ir::IrExpr>(
               ir::IrExpr{.node = ir::SignalReadExpr{.signal = *sid}, .loc = loc});
           return true;
@@ -445,6 +446,7 @@ ir::IrExprPtr Lowerer::TryLowerPackageConstIdent(const lang::IdentExpr& node,
     }
     if (const auto sit = pkg_signals_.find(pname); sit != pkg_signals_.end()) {
       if (const auto it = sit->second.find(node.name); it != sit->second.end()) {
+        MarkNonLocalRef();
         found = std::make_unique<ir::IrExpr>(
             ir::IrExpr{.node = ir::SignalReadExpr{.signal = it->second}, .loc = loc});
         return true;
@@ -532,9 +534,11 @@ std::optional<ir::IrLvalue> Lowerer::TryLowerPackageVarLval(const lang::IdentExp
         return false;
       });
   if (hit) {
+    MarkNonLocalRef();
     return make_lval(found_sid);
   }
   if (const auto sid = LookupUnitVariable(id, loc); sid.has_value()) {
+    MarkNonLocalRef();
     return make_lval(*sid);
   }
   return std::nullopt;

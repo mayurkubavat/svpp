@@ -538,6 +538,24 @@ void Kernel::Impl::InitGateSwitchAtZero(StateBuffer& state) {
       continue;
     }
     if (const auto cur = state.ReadArrayElem(b.array, b.linear_index); cur.has_value()) {
+      // Defense-in-depth for net-backed unpacked array element alias bridges
+      // (`wire`/`tri`/`wand`/`wor`/`triand`/`trior`): never install a permanent
+      // strong `b.array_driver` at t=0 when the element is still at its uninitialized
+      // net default (including 2-state fields inside packed-struct net arrays coerced
+      // to 0 by StateBuffer).
+      if ((nk == NetKind::kWire || nk == NetKind::kWand || nk == NetKind::kWor ||
+           nk == NetKind::kTriand || nk == NetKind::kTrior) &&
+          b.array.IsValid() && b.array.Index() < design.arrays.size()) {
+        const ir::SimArray& arr = design.arrays[b.array.Index()];
+        const uint32_t w = (arr.elem_width == 0u) ? 1u : arr.elem_width;
+        Logic4 expected_init = arr.elem_init.Resize(w, arr.elem_signed);
+        if (!arr.elem_four_state) {
+          expected_init = expected_init.ToTwoState();
+        }
+        if (LogicExactEqEval(*cur, expected_init)) {
+          continue;
+        }
+      }
       bool any_non_z = false;
       for (uint32_t bit = 0; bit < cur->Width(); ++bit) {
         if (cur->Bit(bit) != Bit4::kZ) {

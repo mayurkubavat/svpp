@@ -1,5 +1,5 @@
 add_library(svpp_ir STATIC src/partition.cpp src/partition_fastpath.cpp src/expr_types.cpp
-                           src/gls_sdf_parser.cpp src/gls_tfile_hier.cpp)
+                           src/gls_sdf_parser.cpp src/gls_tfile_hier.cpp src/ir_memory_stats.cpp)
 
 add_library(svpp::ir ALIAS svpp_ir)
 

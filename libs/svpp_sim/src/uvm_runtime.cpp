@@ -280,7 +280,9 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
                                          const ir::HvlMethodCallIrStmt& node,
                                          std::vector<Logic4>& locals, uint64_t now,
                                          uint32_t rec_depth) {
-  const EvalVal recv = EvalHvlStmtReceiver(design, state, node, locals, now, rec_depth + 1);
+  const EvalVal recv = IsConstRefExpr(node.receiver.get())
+                           ? EvalExpr(design, state, *node.receiver, locals, now, rec_depth + 1)
+                           : EvalHvlStmtReceiver(design, state, node, locals, now, rec_depth + 1);
   const ir::HvlKind rkind = ResolveReceiverHvlKind(design, recv, *node.receiver);
   const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
 
@@ -335,6 +337,9 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
   }
 
   if (rkind == ir::HvlKind::kQueue) {
+    if (IsConstRefExpr(node.receiver.get())) {
+      return;
+    }
     if (auto st = ExecQueueBuiltinStmt(design, state, h, node, locals, now, SourceLoc::Unknown(),
                                        rec_depth);
         !st.has_value()) {
@@ -344,7 +349,7 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
   }
 
   if (rkind == ir::HvlKind::kDynArray) {
-    if (node.method == "delete") {
+    if (node.method == "delete" && !IsConstRefExpr(node.receiver.get())) {
       if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
         for (const HvlValue& e : da->elems) {
           hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(e));
@@ -356,7 +361,8 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
   }
 
   if (rkind == ir::HvlKind::kAssocArray) {
-    if (mut_state_for_calls_ != nullptr) {
+    if (mut_state_for_calls_ != nullptr &&
+        !(node.method == "delete" && IsConstRefExpr(node.receiver.get()))) {
       ExecAssocArrayBuiltinStmt(design, *mut_state_for_calls_, h, node, locals, now, current_proc_,
                                 rec_depth);
     }
@@ -434,13 +440,9 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
           .loc = a->loc,
       }));
     }
-    const ObjectId saved = current_this_;
-    std::vector<Logic4>* saved_caller_locs = caller_locals_for_calls_;
-    current_this_ = target_this;
-    caller_locals_for_calls_ = &locals;
-    (void)EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &node.arg_lvals);
-    caller_locals_for_calls_ = saved_caller_locs;
-    current_this_ = saved;
+    const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &locals);
+    (void)EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &node.arg_lvals,
+                                 target_this);
   }
 }
 

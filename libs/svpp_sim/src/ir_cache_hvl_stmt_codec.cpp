@@ -510,9 +510,109 @@ Result<ir::SimSubprogram> ReadSubprogram(BinReader& r) {
   return sub;
 }
 
+Status WriteProcessTemplate(BinWriter& w, const ir::ProcessTemplate& tmpl) {
+  w.U32(tmpl.id.raw);
+  w.U8(static_cast<uint8_t>(tmpl.kind));
+  w.U32(static_cast<uint32_t>(tmpl.locals.size()));
+  for (const auto& lm : tmpl.locals) {
+    WriteLocalMeta(w, lm);
+  }
+  SVPP_RETURN_IF_ERROR(WriteStmt(w, tmpl.body.get()));
+  SVPP_RETURN_IF_ERROR(WriteExpr(w, tmpl.cont_rhs.get()));
+  w.U32(static_cast<uint32_t>(tmpl.sig_slots.size()));
+  for (const auto& sm : tmpl.sig_slots) {
+    w.U32(sm.slot);
+    w.U32(sm.width);
+    w.Bool(sm.is_signed);
+    w.Bool(sm.four_state);
+  }
+  w.U32(static_cast<uint32_t>(tmpl.arr_slots.size()));
+  for (const auto& am : tmpl.arr_slots) {
+    w.U32(am.slot);
+    w.U32(am.elem_width);
+    w.Bool(am.elem_signed);
+    w.Bool(am.elem_four_state);
+    w.U32(am.dim_count);
+  }
+  auto write_u32_vec = [&](const std::vector<uint32_t>& vec) {
+    w.U32(static_cast<uint32_t>(vec.size()));
+    for (uint32_t v : vec) {
+      w.U32(v);
+    }
+  };
+  write_u32_vec(tmpl.read_sig_slots);
+  write_u32_vec(tmpl.read_arr_slots);
+  write_u32_vec(tmpl.write_sig_slots);
+  write_u32_vec(tmpl.write_arr_slots);
+  w.U32(tmpl.cont_net_target_slot);
+  w.U32(tmpl.cont_net_slice_lsb);
+  w.U32(tmpl.cont_net_width);
+  w.Loc(tmpl.loc);
+  return OkStatus();
+}
+
+Result<ir::ProcessTemplate> ReadProcessTemplate(BinReader& r) {
+  ir::ProcessTemplate tmpl;
+  tmpl.id = ir::TemplateId(r.U32());
+  tmpl.kind = ReadEnum<ir::SimProcessKind, ir::SimProcessKind::kGatePrimitive>(r);
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nl,
+                        ReadCount(r, kMaxCacheElements, "invalid template locals count"));
+  tmpl.locals.reserve(nl);
+  for (uint32_t j = 0; j < nl && r.ok; ++j) {
+    SVPP_ASSIGN_OR_RETURN(auto lm, ReadLocalMeta(r));
+    tmpl.locals.push_back(std::move(lm));
+  }
+  SVPP_ASSIGN_OR_RETURN(tmpl.body, ReadStmt(r));
+  SVPP_ASSIGN_OR_RETURN(tmpl.cont_rhs, ReadExpr(r));
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nss,
+                        ReadCount(r, kMaxCacheElements, "invalid template sig_slots count"));
+  tmpl.sig_slots.reserve(nss);
+  for (uint32_t j = 0; j < nss && r.ok; ++j) {
+    ir::TemplateSigSlotMeta sm;
+    sm.slot = r.U32();
+    sm.width = r.U32();
+    sm.is_signed = r.Bool();
+    sm.four_state = r.Bool();
+    tmpl.sig_slots.push_back(sm);
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nas,
+                        ReadCount(r, kMaxCacheElements, "invalid template arr_slots count"));
+  tmpl.arr_slots.reserve(nas);
+  for (uint32_t j = 0; j < nas && r.ok; ++j) {
+    ir::TemplateArrSlotMeta am;
+    am.slot = r.U32();
+    am.elem_width = r.U32();
+    am.elem_signed = r.Bool();
+    am.elem_four_state = r.Bool();
+    am.dim_count = r.U32();
+    tmpl.arr_slots.push_back(am);
+  }
+  auto read_u32_vec = [&](std::vector<uint32_t>& vec, const char* msg) -> Status {
+    SVPP_ASSIGN_OR_RETURN(const uint32_t n, ReadCount(r, kMaxCacheElements, msg));
+    vec.reserve(n);
+    for (uint32_t j = 0; j < n && r.ok; ++j) {
+      vec.push_back(r.U32());
+    }
+    return OkStatus();
+  };
+  SVPP_RETURN_IF_ERROR(read_u32_vec(tmpl.read_sig_slots, "invalid template read_sig_slots"));
+  SVPP_RETURN_IF_ERROR(read_u32_vec(tmpl.read_arr_slots, "invalid template read_arr_slots"));
+  SVPP_RETURN_IF_ERROR(read_u32_vec(tmpl.write_sig_slots, "invalid template write_sig_slots"));
+  SVPP_RETURN_IF_ERROR(read_u32_vec(tmpl.write_arr_slots, "invalid template write_arr_slots"));
+  tmpl.cont_net_target_slot = r.U32();
+  tmpl.cont_net_slice_lsb = r.U32();
+  tmpl.cont_net_width = r.U32();
+  tmpl.loc = r.Loc();
+  if (!r.ok) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "truncated ProcessTemplate in IR cache"));
+  }
+  return tmpl;
+}
+
 Status WriteProcess(BinWriter& w, const ir::SimProcess& p) {
   w.U32(p.id.raw);
   w.U32(p.scope.raw);
+  w.U32(p.template_id.raw);
   w.U8(static_cast<uint8_t>(p.kind));
   w.Bool(p.is_reactive);
   w.Bool(p.is_var_init);
@@ -554,6 +654,7 @@ Result<ir::SimProcess> ReadProcess(BinReader& r) {
   ir::SimProcess p;
   p.id = ProcessId(r.U32());
   p.scope = ScopeId(r.U32());
+  p.template_id = ir::TemplateId(r.U32());
   p.kind = ReadEnum<ir::SimProcessKind, ir::SimProcessKind::kGatePrimitive>(r);
   p.is_reactive = r.Bool();
   p.is_var_init = r.Bool();

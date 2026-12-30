@@ -305,6 +305,7 @@ struct Fast4EvalCtx {
   const StateBuffer& state;
   std::vector<Logic4>* locals = nullptr;
   const std::vector<ir::LocalSlotMeta>* local_metas = nullptr;
+  std::span<const SignalId> sig_map;
   std::vector<Fast4OverlayEntry> sig_overlay;
   ProcessId pid = ProcessId::Invalid();
   SimWriteLog& log;
@@ -341,7 +342,8 @@ Fast4TypeInfo InferFast4Type(const Fast4EvalCtx& ctx, const ir::IrExpr& expr) no
           return {.width = node.is_unsized_fill ? 1u : node.value.Width(),
                   .is_signed = node.is_unsized_fill ? false : node.value.IsSigned()};
         } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-          const SignalLayout& lay = ctx.state.LayoutUnchecked(node.signal);
+          const SignalId rs = ir::ResolveTemplateSignal(node.signal, ctx.sig_map);
+          const SignalLayout& lay = ctx.state.LayoutUnchecked(rs);
           return {.width = lay.width, .is_signed = lay.is_signed};
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
           if (ctx.local_metas != nullptr && node.slot < ctx.local_metas->size()) {
@@ -419,15 +421,15 @@ Fast4Val EvalFast4Expr(const Fast4EvalCtx& ctx, const ir::IrExpr& expr,
           }
           return UnpackLogic4ToFast4(node.value);
         } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-          const SignalLayout& lay = ctx.state.LayoutUnchecked(node.signal);
+          const SignalId rs = ir::ResolveTemplateSignal(node.signal, ctx.sig_map);
+          const SignalLayout& lay = ctx.state.LayoutUnchecked(rs);
           if (!ctx.sig_overlay.empty()) {
-            if (const Fast4OverlayEntry* ov = ctx.FindOverlay(node.signal); ov != nullptr) {
+            if (const Fast4OverlayEntry* ov = ctx.FindOverlay(rs); ov != nullptr) {
               return Make4(ov->val, ov->xz, lay.width, lay.is_signed);
             }
           }
-          const StateBuffer::WordPair64 raw = HasForce
-                                                  ? ctx.state.ReadEffectiveU64Unchecked(node.signal)
-                                                  : ctx.state.ReadUnforcedU64Unchecked(node.signal);
+          const StateBuffer::WordPair64 raw = HasForce ? ctx.state.ReadEffectiveU64Unchecked(rs)
+                                                       : ctx.state.ReadUnforcedU64Unchecked(rs);
           return Make4(raw.val, raw.xz, lay.width, lay.is_signed);
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
           return (ctx.locals != nullptr && node.slot < ctx.locals->size())
@@ -670,17 +672,15 @@ void EvalFast4Stmt(Fast4EvalCtx& ctx, const ir::IrStmt& stmt) {
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
           const Fast4Val rv = EvalFast4Expr<HasForce>(ctx, *node.rhs, node.lhs.width, std::nullopt);
           if (const auto* sl = std::get_if<ir::SignalLval>(&node.lhs.target); sl != nullptr) {
-            const SignalLayout& lay = ctx.state.LayoutUnchecked(sl->signal);
+            const SignalId rs = ir::ResolveTemplateSignal(sl->signal, ctx.sig_map);
+            const SignalLayout& lay = ctx.state.LayoutUnchecked(rs);
             const Fast4Val final_v = ResizeForAssign4(rv, lay.width, lay.is_signed);
-            // Stage uncoerced 4-state value (preserving wider RHS if X/Z sits only in truncated
-            // MSBs) so CommitSignalWrite emits WarnTwoStateXLoss on 2-state targets while
-            // intra-block overlays reflect 2-state + force semantics.
             const Logic4 packed = PackFast4ToLogic4(
                 (!lay.four_state && !IsKnown4(rv) && IsKnown4(final_v)) ? rv : final_v);
             if (node.non_blocking) {
               ctx.log.nba_sig_writes.push_back(SimWriteLog::NbaSigEntry{
                   .proc = ctx.pid,
-                  .sig = sl->signal,
+                  .sig = rs,
                   .slice_lsb = std::nullopt,
                   .slice_width = 0u,
                   .value = packed,
@@ -694,14 +694,14 @@ void EvalFast4Stmt(Fast4EvalCtx& ctx, const ir::IrStmt& stmt) {
               }
               if constexpr (HasForce) {
                 const StateBuffer::WordPair64 bl =
-                    ctx.state.BlendForcedU64Unchecked(sl->signal, ov_v, ov_x);
+                    ctx.state.BlendForcedU64Unchecked(rs, ov_v, ov_x);
                 ov_v = bl.val;
                 ov_x = bl.xz;
               }
-              ctx.PutOverlay(sl->signal, ov_v, ov_x);
+              ctx.PutOverlay(rs, ov_v, ov_x);
               ctx.log.direct_writes.push_back(SimWriteLog::DirectWrite{
                   .proc = ctx.pid,
-                  .sig = sl->signal,
+                  .sig = rs,
                   .slice_lsb = std::nullopt,
                   .slice_width = 0u,
                   .value = packed,
@@ -733,17 +733,18 @@ bool TryEvalFourStateFastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& pr
       .state = pctx.state,
       .locals = pctx.locals,
       .local_metas = pctx.local_metas,
+      .sig_map = pctx.sig_map,
       .sig_overlay = {},
       .pid = proc.id,
       .log = pctx.log,
   };
   const bool has_force = pctx.state.HasAnyActiveForce();
+  const ir::IrExpr* cont_rhs = pctx.design.ProcessContRhs(proc);
   if (proc.kind == ir::SimProcessKind::kContinuousAssign && proc.cont_net_target.has_value() &&
-      proc.cont_rhs != nullptr) {
+      cont_rhs != nullptr) {
     const ir::NetDriverTarget& nt = *proc.cont_net_target;
-    const Fast4Val rv = has_force
-                            ? EvalFast4Expr<true>(fctx, *proc.cont_rhs, nt.width, std::nullopt)
-                            : EvalFast4Expr<false>(fctx, *proc.cont_rhs, nt.width, std::nullopt);
+    const Fast4Val rv = has_force ? EvalFast4Expr<true>(fctx, *cont_rhs, nt.width, std::nullopt)
+                                  : EvalFast4Expr<false>(fctx, *cont_rhs, nt.width, std::nullopt);
     pctx.log.net_writes.push_back(SimWriteLog::NetDriverWrite{
         .proc = proc.id,
         .net = nt.net,
@@ -753,7 +754,7 @@ bool TryEvalFourStateFastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& pr
     ++pctx.log.fastpath_evals;
     return true;
   }
-  const ir::IrStmt* body = proc.body.get();
+  const ir::IrStmt* body = pctx.design.ProcessBody(proc);
   if (body == nullptr) {
     return false;
   }

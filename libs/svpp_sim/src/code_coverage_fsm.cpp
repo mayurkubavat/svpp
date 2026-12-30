@@ -37,7 +37,7 @@ namespace {
 
 // Recursively scans sequential process bodies to record all written signals and
 // detect simple `state <= next_state` register transfer pairs.
-void CollectNextStateMapFromStmt(const ir::IrStmt& stmt,
+void CollectNextStateMapFromStmt(const ir::IrStmt& stmt, std::span<const SignalId> sig_map,
                                  std::unordered_map<size_t, SignalId>& next_to_state,
                                  std::unordered_set<size_t>& seq_written_sigs) {
   std::visit(
@@ -46,31 +46,38 @@ void CollectNextStateMapFromStmt(const ir::IrStmt& stmt,
         if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
           for (const ir::IrStmtPtr& s : node.stmts) {
             if (s != nullptr) {
-              CollectNextStateMapFromStmt(*s, next_to_state, seq_written_sigs);
+              CollectNextStateMapFromStmt(*s, sig_map, next_to_state, seq_written_sigs);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          if (const auto* sl = std::get_if<ir::SignalLval>(&node.lhs.target);
-              sl != nullptr && sl->signal.IsValid()) {
-            seq_written_sigs.insert(sl->signal.Index());
-            if (node.rhs != nullptr) {
-              if (const auto* sr = std::get_if<ir::SignalReadExpr>(&node.rhs->node);
-                  sr != nullptr && sr->signal.IsValid() && sr->signal != sl->signal) {
-                next_to_state.emplace(sr->signal.Index(), sl->signal);
+          if (const auto* sl = std::get_if<ir::SignalLval>(&node.lhs.target); sl != nullptr) {
+            const SignalId dst = ir::ResolveTemplateSignal(sl->signal, sig_map);
+            if (dst.IsValid()) {
+              seq_written_sigs.insert(dst.Index());
+              if (node.rhs != nullptr) {
+                if (const auto* sr = std::get_if<ir::SignalReadExpr>(&node.rhs->node);
+                    sr != nullptr) {
+                  const SignalId src = ir::ResolveTemplateSignal(sr->signal, sig_map);
+                  if (src.IsValid() && src != dst) {
+                    next_to_state.emplace(src.Index(), dst);
+                  }
+                }
               }
             }
           }
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
           if (node.then_branch != nullptr) {
-            CollectNextStateMapFromStmt(*node.then_branch, next_to_state, seq_written_sigs);
+            CollectNextStateMapFromStmt(*node.then_branch, sig_map, next_to_state,
+                                        seq_written_sigs);
           }
           if (node.else_branch != nullptr) {
-            CollectNextStateMapFromStmt(*node.else_branch, next_to_state, seq_written_sigs);
+            CollectNextStateMapFromStmt(*node.else_branch, sig_map, next_to_state,
+                                        seq_written_sigs);
           }
         } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
           for (const ir::CaseIrItem& item : node.items) {
             if (item.body != nullptr) {
-              CollectNextStateMapFromStmt(*item.body, next_to_state, seq_written_sigs);
+              CollectNextStateMapFromStmt(*item.body, sig_map, next_to_state, seq_written_sigs);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::EventWaitIrStmt> ||
@@ -80,7 +87,7 @@ void CollectNextStateMapFromStmt(const ir::IrStmt& stmt,
                              std::is_same_v<T, ir::RepeatIrStmt> ||
                              std::is_same_v<T, ir::ForeverIrStmt>) {
           if (node.body != nullptr) {
-            CollectNextStateMapFromStmt(*node.body, next_to_state, seq_written_sigs);
+            CollectNextStateMapFromStmt(*node.body, sig_map, next_to_state, seq_written_sigs);
           }
         }
       },
@@ -109,7 +116,8 @@ void CollectConstExprTargets(const ir::IrExpr& expr, std::vector<uint64_t>& out)
 
 // Collects all constant target state values assigned to `state_sig` or any of its
 // combinational `next_state_sigs` inside a single `case (state)` arm body.
-void CollectTargetStateAssignments(const ir::IrStmt& stmt, SignalId state_sig,
+void CollectTargetStateAssignments(const ir::IrStmt& stmt, std::span<const SignalId> sig_map,
+                                   SignalId state_sig,
                                    const std::unordered_set<size_t>& next_state_sigs,
                                    std::vector<uint64_t>& dst_vals) {
   std::visit(
@@ -118,27 +126,31 @@ void CollectTargetStateAssignments(const ir::IrStmt& stmt, SignalId state_sig,
         if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
           for (const ir::IrStmtPtr& s : node.stmts) {
             if (s != nullptr) {
-              CollectTargetStateAssignments(*s, state_sig, next_state_sigs, dst_vals);
+              CollectTargetStateAssignments(*s, sig_map, state_sig, next_state_sigs, dst_vals);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
           if (const auto* sl = std::get_if<ir::SignalLval>(&node.lhs.target);
-              sl != nullptr && sl->signal.IsValid() && node.rhs != nullptr) {
-            if (sl->signal == state_sig || next_state_sigs.contains(sl->signal.Index())) {
+              sl != nullptr && node.rhs != nullptr) {
+            const SignalId dst = ir::ResolveTemplateSignal(sl->signal, sig_map);
+            if (dst.IsValid() && (dst == state_sig || next_state_sigs.contains(dst.Index()))) {
               CollectConstExprTargets(*node.rhs, dst_vals);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
           if (node.then_branch != nullptr) {
-            CollectTargetStateAssignments(*node.then_branch, state_sig, next_state_sigs, dst_vals);
+            CollectTargetStateAssignments(*node.then_branch, sig_map, state_sig, next_state_sigs,
+                                          dst_vals);
           }
           if (node.else_branch != nullptr) {
-            CollectTargetStateAssignments(*node.else_branch, state_sig, next_state_sigs, dst_vals);
+            CollectTargetStateAssignments(*node.else_branch, sig_map, state_sig, next_state_sigs,
+                                          dst_vals);
           }
         } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
           for (const ir::CaseIrItem& item : node.items) {
             if (item.body != nullptr) {
-              CollectTargetStateAssignments(*item.body, state_sig, next_state_sigs, dst_vals);
+              CollectTargetStateAssignments(*item.body, sig_map, state_sig, next_state_sigs,
+                                            dst_vals);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::EventWaitIrStmt> ||
@@ -148,7 +160,8 @@ void CollectTargetStateAssignments(const ir::IrStmt& stmt, SignalId state_sig,
                              std::is_same_v<T, ir::RepeatIrStmt> ||
                              std::is_same_v<T, ir::ForeverIrStmt>) {
           if (node.body != nullptr) {
-            CollectTargetStateAssignments(*node.body, state_sig, next_state_sigs, dst_vals);
+            CollectTargetStateAssignments(*node.body, sig_map, state_sig, next_state_sigs,
+                                          dst_vals);
           }
         }
       },
@@ -201,9 +214,11 @@ void CodeCoverageCollector::DetectFsms(const ir::SimDesign& design) {
   std::unordered_map<size_t, SignalId> next_to_state;
   std::unordered_set<size_t> seq_written_sigs;
   for (const ir::SimProcess& proc : design.processes) {
+    const ir::IrStmt* body = design.ProcessBody(proc);
     if ((proc.kind == ir::SimProcessKind::kAlwaysFf || proc.kind == ir::SimProcessKind::kAlways) &&
-        proc.body != nullptr) {
-      CollectNextStateMapFromStmt(*proc.body, next_to_state, seq_written_sigs);
+        body != nullptr) {
+      CollectNextStateMapFromStmt(*body, design.ProcessSigTable(proc), next_to_state,
+                                  seq_written_sigs);
     }
   }
 
@@ -214,23 +229,31 @@ void CodeCoverageCollector::DetectFsms(const ir::SimDesign& design) {
   }
 
   // 2. Collect all `case (state_sig)` blocks across RTL processes.
-  std::map<size_t, std::vector<const ir::CaseIrStmt*>> cases_by_sig;
+  struct CaseEntry {
+    const ir::CaseIrStmt* cs = nullptr;
+    std::span<const SignalId> sig_map;
+  };
+  std::map<size_t, std::vector<CaseEntry>> cases_by_sig;
   for (const ir::SimProcess& proc : design.processes) {
-    if (proc.body == nullptr) {
+    const ir::IrStmt* body = design.ProcessBody(proc);
+    if (body == nullptr) {
       continue;
     }
     if (proc.kind == ir::SimProcessKind::kAlwaysComb ||
         proc.kind == ir::SimProcessKind::kAlwaysFf || proc.kind == ir::SimProcessKind::kAlways ||
         proc.kind == ir::SimProcessKind::kAlwaysLatch) {
+      const auto sig_map = design.ProcessSigTable(proc);
       std::vector<const ir::CaseIrStmt*> found;
-      CollectCaseStmts(*proc.body, found);
+      CollectCaseStmts(*body, found);
       for (const ir::CaseIrStmt* cs : found) {
         if (cs->selector == nullptr) {
           continue;
         }
-        if (const auto* sr = std::get_if<ir::SignalReadExpr>(&cs->selector->node);
-            sr != nullptr && sr->signal.IsValid()) {
-          cases_by_sig[sr->signal.Index()].push_back(cs);
+        if (const auto* sr = std::get_if<ir::SignalReadExpr>(&cs->selector->node); sr != nullptr) {
+          const SignalId sel = ir::ResolveTemplateSignal(sr->signal, sig_map);
+          if (sel.IsValid()) {
+            cases_by_sig[sel.Index()].push_back(CaseEntry{.cs = cs, .sig_map = sig_map});
+          }
         }
       }
     }
@@ -263,8 +286,8 @@ void CodeCoverageCollector::DetectFsms(const ir::SimDesign& design) {
         continue;
       }
       std::set<uint64_t> pattern_vals;
-      for (const ir::CaseIrStmt* cs : cs_list) {
-        for (const ir::CaseIrItem& item : cs->items) {
+      for (const CaseEntry& ce : cs_list) {
+        for (const ir::CaseIrItem& item : ce.cs->items) {
           if (item.is_default) {
             continue;
           }
@@ -314,8 +337,8 @@ void CodeCoverageCollector::DetectFsms(const ir::SimDesign& design) {
         (ns_it != state_to_nexts.end()) ? ns_it->second : empty_set;
 
     std::set<std::pair<uint64_t, uint64_t>> static_arcs;
-    for (const ir::CaseIrStmt* cs : cs_list) {
-      for (const ir::CaseIrItem& item : cs->items) {
+    for (const CaseEntry& ce : cs_list) {
+      for (const ir::CaseIrItem& item : ce.cs->items) {
         if (item.is_default || item.body == nullptr) {
           continue;
         }
@@ -335,7 +358,7 @@ void CodeCoverageCollector::DetectFsms(const ir::SimDesign& design) {
           continue;
         }
         std::vector<uint64_t> dst_vals;
-        CollectTargetStateAssignments(*item.body, meta.id, next_sigs, dst_vals);
+        CollectTargetStateAssignments(*item.body, ce.sig_map, meta.id, next_sigs, dst_vals);
         for (uint64_t sv : src_vals) {
           for (uint64_t dv : dst_vals) {
             if (dv != sv && state_names.contains(dv)) {

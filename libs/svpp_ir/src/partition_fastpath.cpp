@@ -14,17 +14,24 @@ namespace svpp::ir::detail {
 
 namespace {
 
+struct FastCheckCtx {
+  const SimDesign& design;
+  const std::vector<bool>& forced_sigs;
+  const std::vector<LocalSlotMeta>& locals;
+  std::span<const SignalId> sig_map;
+};
+
 template <bool TwoState32>
-bool IsNarrowSignal(const SimDesign& design, const std::vector<bool>& forced_sigs, SignalId sig,
-                    bool for_write = false) noexcept {
+bool IsNarrowSignal(const FastCheckCtx& fc, SignalId sig, bool for_write = false) noexcept {
   constexpr uint32_t kMaxW = TwoState32 ? 32u : 64u;
-  if (!sig.IsValid() || sig.Index() >= design.signals.size()) {
+  sig = ResolveTemplateSignal(sig, fc.sig_map);
+  if (!sig.IsValid() || sig.Index() >= fc.design.signals.size()) {
     return false;
   }
-  if (sig.Index() < forced_sigs.size() && forced_sigs[sig.Index()]) {
+  if (sig.Index() < fc.forced_sigs.size() && fc.forced_sigs[sig.Index()]) {
     return false;
   }
-  const SimSignal& s = design.signals[sig.Index()];
+  const SimSignal& s = fc.design.signals[sig.Index()];
   if (s.hvl_kind != HvlKind::kNone || s.is_real || s.width == 0u || s.width > kMaxW) {
     return false;
   }
@@ -55,8 +62,7 @@ bool IsFourStateNarrowContNetTarget(const SimDesign& design, const std::vector<b
 
 /// Returns static self-determined bit width in `[1, kMaxW]` if @p expr qualifies, else `0`.
 template <bool TwoState32>
-uint32_t IsNarrowExpr(const SimDesign& design, const std::vector<bool>& forced_sigs,
-                      const std::vector<LocalSlotMeta>& proc_locals, const IrExpr& expr) noexcept {
+uint32_t IsNarrowExpr(const FastCheckCtx& fc, const IrExpr& expr) noexcept {
   constexpr uint32_t kMaxW = TwoState32 ? 32u : 64u;
   if (expr.cached_width > kMaxW) {
     return 0u;
@@ -78,9 +84,8 @@ uint32_t IsNarrowExpr(const SimDesign& design, const std::vector<bool>& forced_s
           const uint32_t w = node.value.Width();
           return (w >= 1u && w <= kMaxW) ? w : 0u;
         } else if constexpr (std::is_same_v<T, SignalReadExpr>) {
-          return IsNarrowSignal<TwoState32>(design, forced_sigs, node.signal)
-                     ? design.signals[node.signal.Index()].width
-                     : 0u;
+          const SignalId rs = ResolveTemplateSignal(node.signal, fc.sig_map);
+          return IsNarrowSignal<TwoState32>(fc, rs) ? fc.design.signals[rs.Index()].width : 0u;
         } else if constexpr (std::is_same_v<T, LocalReadExpr>) {
           if (node.width == 0u || node.width > kMaxW) {
             return 0u;
@@ -90,8 +95,8 @@ uint32_t IsNarrowExpr(const SimDesign& design, const std::vector<bool>& forced_s
               return 0u;
             }
           }
-          if (node.slot < proc_locals.size()) {
-            const uint32_t lw = proc_locals[node.slot].width;
+          if (node.slot < fc.locals.size()) {
+            const uint32_t lw = fc.locals[node.slot].width;
             return (lw >= 1u && lw <= kMaxW) ? lw : 0u;
           }
           return node.width;
@@ -101,8 +106,7 @@ uint32_t IsNarrowExpr(const SimDesign& design, const std::vector<bool>& forced_s
               node.operand == nullptr) {
             return 0u;
           }
-          const uint32_t ow =
-              IsNarrowExpr<TwoState32>(design, forced_sigs, proc_locals, *node.operand);
+          const uint32_t ow = IsNarrowExpr<TwoState32>(fc, *node.operand);
           if (ow == 0u) {
             return 0u;
           }
@@ -121,8 +125,8 @@ uint32_t IsNarrowExpr(const SimDesign& design, const std::vector<bool>& forced_s
               return 0u;
             }
           }
-          const uint32_t lw = IsNarrowExpr<TwoState32>(design, forced_sigs, proc_locals, *node.lhs);
-          const uint32_t rw = IsNarrowExpr<TwoState32>(design, forced_sigs, proc_locals, *node.rhs);
+          const uint32_t lw = IsNarrowExpr<TwoState32>(fc, *node.lhs);
+          const uint32_t rw = IsNarrowExpr<TwoState32>(fc, *node.rhs);
           if (lw == 0u || rw == 0u) {
             return 0u;
           }
@@ -154,21 +158,17 @@ uint32_t IsNarrowExpr(const SimDesign& design, const std::vector<bool>& forced_s
           if (node.cond == nullptr || node.then_expr == nullptr || node.else_expr == nullptr) {
             return 0u;
           }
-          const uint32_t cw =
-              IsNarrowExpr<TwoState32>(design, forced_sigs, proc_locals, *node.cond);
-          const uint32_t tw =
-              IsNarrowExpr<TwoState32>(design, forced_sigs, proc_locals, *node.then_expr);
-          const uint32_t ew =
-              IsNarrowExpr<TwoState32>(design, forced_sigs, proc_locals, *node.else_expr);
+          const uint32_t cw = IsNarrowExpr<TwoState32>(fc, *node.cond);
+          const uint32_t tw = IsNarrowExpr<TwoState32>(fc, *node.then_expr);
+          const uint32_t ew = IsNarrowExpr<TwoState32>(fc, *node.else_expr);
           return (cw > 0u && tw > 0u && ew > 0u) ? std::max(tw, ew) : 0u;
         } else if constexpr (!TwoState32 && std::is_same_v<T, SliceIrExpr>) {
           if (node.tag_check != nullptr || node.is_real || node.is_string || node.width == 0u ||
               node.width > 64u || node.base == nullptr ||
-              IsNarrowExpr<false>(design, forced_sigs, proc_locals, *node.base) == 0u) {
+              IsNarrowExpr<false>(fc, *node.base) == 0u) {
             return 0u;
           }
-          if (node.lsb_expr != nullptr &&
-              IsNarrowExpr<false>(design, forced_sigs, proc_locals, *node.lsb_expr) == 0u) {
+          if (node.lsb_expr != nullptr && IsNarrowExpr<false>(fc, *node.lsb_expr) == 0u) {
             return 0u;
           }
           return node.width;
@@ -181,7 +181,7 @@ uint32_t IsNarrowExpr(const SimDesign& design, const std::vector<bool>& forced_s
             if (p == nullptr || std::holds_alternative<ReplicateIrExpr>(p->node)) {
               return 0u;
             }
-            const uint32_t pw = IsNarrowExpr<false>(design, forced_sigs, proc_locals, *p);
+            const uint32_t pw = IsNarrowExpr<false>(fc, *p);
             if (pw == 0u || pw > 64u - sum) {
               return 0u;
             }
@@ -193,8 +193,7 @@ uint32_t IsNarrowExpr(const SimDesign& design, const std::vector<bool>& forced_s
               node.target_width > kMaxW || node.operand == nullptr) {
             return 0u;
           }
-          const uint32_t ow =
-              IsNarrowExpr<TwoState32>(design, forced_sigs, proc_locals, *node.operand);
+          const uint32_t ow = IsNarrowExpr<TwoState32>(fc, *node.operand);
           return (ow == 0u) ? 0u : ((node.target_width > 0u) ? node.target_width : ow);
         } else {
           return 0u;
@@ -204,8 +203,7 @@ uint32_t IsNarrowExpr(const SimDesign& design, const std::vector<bool>& forced_s
 }
 
 template <bool TwoState32>
-bool IsNarrowLval(const SimDesign& design, const std::vector<bool>& forced_sigs,
-                  const IrLvalue& lval) noexcept {
+bool IsNarrowLval(const FastCheckCtx& fc, const IrLvalue& lval) noexcept {
   constexpr uint32_t kMaxW = TwoState32 ? 32u : 64u;
   if (lval.hvl_kind != HvlKind::kNone || lval.is_real || lval.width == 0u || lval.width > kMaxW) {
     return false;
@@ -218,7 +216,7 @@ bool IsNarrowLval(const SimDesign& design, const std::vector<bool>& forced_sigs,
   if (const auto* sl = std::get_if<SignalLval>(&lval.target); sl != nullptr) {
     return !sl->slice.has_value() && sl->ClockingSkew() == 0u &&
            !sl->ClockingBlockId().has_value() &&
-           IsNarrowSignal<TwoState32>(design, forced_sigs, sl->signal, /*for_write=*/true);
+           IsNarrowSignal<TwoState32>(fc, sl->signal, /*for_write=*/true);
   }
   if (const auto* ll = std::get_if<LocalLval>(&lval.target); ll != nullptr) {
     if constexpr (TwoState32) {
@@ -232,8 +230,7 @@ bool IsNarrowLval(const SimDesign& design, const std::vector<bool>& forced_sigs,
 }
 
 template <bool TwoState32>
-bool IsNarrowStmt(const SimDesign& design, const std::vector<bool>& forced_sigs,
-                  const std::vector<LocalSlotMeta>& proc_locals, const IrStmt& stmt) noexcept {
+bool IsNarrowStmt(const FastCheckCtx& fc, const IrStmt& stmt) noexcept {
   return std::visit(
       [&](const auto& node) -> bool {
         using T = std::decay_t<decltype(node)>;
@@ -241,44 +238,39 @@ bool IsNarrowStmt(const SimDesign& design, const std::vector<bool>& forced_sigs,
           return true;
         } else if constexpr (std::is_same_v<T, BlockIrStmt>) {
           for (const IrStmtPtr& s : node.stmts) {
-            if (s != nullptr && !IsNarrowStmt<TwoState32>(design, forced_sigs, proc_locals, *s)) {
+            if (s != nullptr && !IsNarrowStmt<TwoState32>(fc, *s)) {
               return false;
             }
           }
           return true;
         } else if constexpr (std::is_same_v<T, AssignIrStmt>) {
           return !node.HasIntraTiming() && node.rhs != nullptr &&
-                 IsNarrowLval<TwoState32>(design, forced_sigs, node.lhs) &&
-                 IsNarrowExpr<TwoState32>(design, forced_sigs, proc_locals, *node.rhs) > 0u;
+                 IsNarrowLval<TwoState32>(fc, node.lhs) &&
+                 IsNarrowExpr<TwoState32>(fc, *node.rhs) > 0u;
         } else if constexpr (std::is_same_v<T, IfIrStmt>) {
           if (node.qualifier != IrBranchQualifier::kNone || node.cond == nullptr ||
-              IsNarrowExpr<TwoState32>(design, forced_sigs, proc_locals, *node.cond) == 0u) {
+              IsNarrowExpr<TwoState32>(fc, *node.cond) == 0u) {
             return false;
           }
-          if (node.then_branch != nullptr &&
-              !IsNarrowStmt<TwoState32>(design, forced_sigs, proc_locals, *node.then_branch)) {
+          if (node.then_branch != nullptr && !IsNarrowStmt<TwoState32>(fc, *node.then_branch)) {
             return false;
           }
-          if (node.else_branch != nullptr &&
-              !IsNarrowStmt<TwoState32>(design, forced_sigs, proc_locals, *node.else_branch)) {
+          if (node.else_branch != nullptr && !IsNarrowStmt<TwoState32>(fc, *node.else_branch)) {
             return false;
           }
           return true;
         } else if constexpr (!TwoState32 && std::is_same_v<T, CaseIrStmt>) {
           if (node.qualifier != IrBranchQualifier::kNone || node.kind == IrCaseKind::kCaseInside ||
-              node.selector == nullptr ||
-              IsNarrowExpr<false>(design, forced_sigs, proc_locals, *node.selector) == 0u) {
+              node.selector == nullptr || IsNarrowExpr<false>(fc, *node.selector) == 0u) {
             return false;
           }
           for (const CaseIrItem& item : node.items) {
             for (const IrExprPtr& pat : item.patterns) {
-              if (pat == nullptr ||
-                  IsNarrowExpr<false>(design, forced_sigs, proc_locals, *pat) == 0u) {
+              if (pat == nullptr || IsNarrowExpr<false>(fc, *pat) == 0u) {
                 return false;
               }
             }
-            if (item.body != nullptr &&
-                !IsNarrowStmt<false>(design, forced_sigs, proc_locals, *item.body)) {
+            if (item.body != nullptr && !IsNarrowStmt<false>(fc, *item.body)) {
               return false;
             }
           }
@@ -291,9 +283,9 @@ bool IsNarrowStmt(const SimDesign& design, const std::vector<bool>& forced_sigs,
 }
 
 template <bool TwoState32>
-bool AllLocalsNarrow(const SimProcess& proc) noexcept {
+bool AllLocalsNarrow(const std::vector<LocalSlotMeta>& locals) noexcept {
   constexpr uint32_t kMaxW = TwoState32 ? 32u : 64u;
-  for (const LocalSlotMeta& lm : proc.locals) {
+  for (const LocalSlotMeta& lm : locals) {
     if (lm.hvl_kind != HvlKind::kNone || lm.is_real || lm.width == 0u || lm.width > kMaxW) {
       return false;
     }
@@ -311,23 +303,26 @@ bool AllLocalsNarrow(const SimProcess& proc) noexcept {
 void ClassifyProcessFastPath(const SimDesign& design, PartitionPlan& plan,
                              size_t proc_idx) noexcept {
   const SimProcess& proc = design.processes[proc_idx];
-  const auto& forced = plan.signal_is_forced_target;
+  const auto& locals = design.ProcessLocals(proc);
+  const IrStmt* body = design.ProcessBody(proc);
+  const IrExpr* cont_rhs = design.ProcessContRhs(proc);
+  const FastCheckCtx fc{.design = design,
+                        .forced_sigs = plan.signal_is_forced_target,
+                        .locals = locals,
+                        .sig_map = design.ProcessSigTable(proc)};
 
   // 1. 2-state <=32b fast path (per-signal force guard, no global kill).
-  if (AllLocalsNarrow<true>(proc)) {
+  if (AllLocalsNarrow<true>(locals)) {
     if (plan.parallel_eligible[proc_idx] && proc.kind == SimProcessKind::kContinuousAssign &&
-        !proc.cont_net_target.has_value() && proc.body != nullptr) {
-      plan.two_state_cone_eligible[proc_idx] =
-          IsNarrowStmt<true>(design, forced, proc.locals, *proc.body);
-    } else if (plan.parallel_comb_eligible[proc_idx] && proc.body != nullptr) {
-      plan.two_state_cone_eligible[proc_idx] =
-          IsNarrowStmt<true>(design, forced, proc.locals, *proc.body);
+        !proc.cont_net_target.has_value() && body != nullptr) {
+      plan.two_state_cone_eligible[proc_idx] = IsNarrowStmt<true>(fc, *body);
+    } else if (plan.parallel_comb_eligible[proc_idx] && body != nullptr) {
+      plan.two_state_cone_eligible[proc_idx] = IsNarrowStmt<true>(fc, *body);
     } else if ((plan.parallel_level_comb[proc_idx] || plan.parallel_ff_eligible[proc_idx]) &&
-               proc.body != nullptr) {
-      if (const auto* ew = std::get_if<EventWaitIrStmt>(&proc.body->node);
+               body != nullptr) {
+      if (const auto* ew = std::get_if<EventWaitIrStmt>(&body->node);
           ew != nullptr && ew->body != nullptr) {
-        plan.two_state_cone_eligible[proc_idx] =
-            IsNarrowStmt<true>(design, forced, proc.locals, *ew->body);
+        plan.two_state_cone_eligible[proc_idx] = IsNarrowStmt<true>(fc, *ew->body);
       }
     }
   }
@@ -336,27 +331,25 @@ void ClassifyProcessFastPath(const SimDesign& design, PartitionPlan& plan,
   }
 
   // 2. 4-state narrow <=64b fast path.
-  if (!AllLocalsNarrow<false>(proc)) {
+  if (!AllLocalsNarrow<false>(locals)) {
     return;
   }
   if (plan.parallel_eligible[proc_idx] && proc.kind == SimProcessKind::kContinuousAssign) {
-    if (proc.cont_net_target.has_value() && proc.cont_rhs != nullptr) {
+    if (proc.cont_net_target.has_value() && cont_rhs != nullptr) {
       plan.four_state_narrow_cone_eligible[proc_idx] =
-          IsFourStateNarrowContNetTarget(design, forced, *proc.cont_net_target) &&
-          IsNarrowExpr<false>(design, forced, proc.locals, *proc.cont_rhs) > 0u;
-    } else if (!proc.cont_net_target.has_value() && proc.body != nullptr) {
-      plan.four_state_narrow_cone_eligible[proc_idx] =
-          IsNarrowStmt<false>(design, forced, proc.locals, *proc.body);
+          IsFourStateNarrowContNetTarget(design, plan.signal_is_forced_target,
+                                         *proc.cont_net_target) &&
+          IsNarrowExpr<false>(fc, *cont_rhs) > 0u;
+    } else if (!proc.cont_net_target.has_value() && body != nullptr) {
+      plan.four_state_narrow_cone_eligible[proc_idx] = IsNarrowStmt<false>(fc, *body);
     }
-  } else if (plan.parallel_comb_eligible[proc_idx] && proc.body != nullptr) {
-    plan.four_state_narrow_cone_eligible[proc_idx] =
-        IsNarrowStmt<false>(design, forced, proc.locals, *proc.body);
+  } else if (plan.parallel_comb_eligible[proc_idx] && body != nullptr) {
+    plan.four_state_narrow_cone_eligible[proc_idx] = IsNarrowStmt<false>(fc, *body);
   } else if ((plan.parallel_level_comb[proc_idx] || plan.parallel_ff_eligible[proc_idx]) &&
-             proc.body != nullptr) {
-    if (const auto* ew = std::get_if<EventWaitIrStmt>(&proc.body->node);
+             body != nullptr) {
+    if (const auto* ew = std::get_if<EventWaitIrStmt>(&body->node);
         ew != nullptr && ew->body != nullptr) {
-      plan.four_state_narrow_cone_eligible[proc_idx] =
-          IsNarrowStmt<false>(design, forced, proc.locals, *ew->body);
+      plan.four_state_narrow_cone_eligible[proc_idx] = IsNarrowStmt<false>(fc, *ew->body);
     }
   }
 }

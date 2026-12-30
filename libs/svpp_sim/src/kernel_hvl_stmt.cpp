@@ -16,7 +16,10 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
                                        ProcessId pid, const ir::IrStmt* cur_stmt,
                                        const ir::HvlMethodCallIrStmt& node, uint64_t now,
                                        bool& suspended) {
-  const EvalVal recv = EvalHvlStmtReceiver(design, state, node, procs[pid.Index()].locals, now, 0);
+  const EvalVal recv =
+      IsConstRefExpr(node.receiver.get())
+          ? EvalExpr(design, state, *node.receiver, procs[pid.Index()].locals, now, 0)
+          : EvalHvlStmtReceiver(design, state, node, procs[pid.Index()].locals, now, 0);
   const ir::HvlKind rkind = ResolveReceiverHvlKind(design, recv, *node.receiver);
   const auto h = static_cast<uint32_t>(recv.logic.ToU64().value_or(0));
 
@@ -181,12 +184,15 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
   }
 
   if (rkind == ir::HvlKind::kQueue) {
+    if (IsConstRefExpr(node.receiver.get())) {
+      return OkStatus();
+    }
     return ExecQueueBuiltinStmt(design, state, h, node, procs[pid.Index()].locals, now,
                                 cur_stmt->loc, 0);
   }
 
   if (rkind == ir::HvlKind::kDynArray) {
-    if (node.method == "delete") {
+    if (node.method == "delete" && !IsConstRefExpr(node.receiver.get())) {
       if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
         for (const HvlValue& e : da->elems) {
           hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(e));
@@ -198,6 +204,9 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
   }
 
   if (rkind == ir::HvlKind::kAssocArray) {
+    if (node.method == "delete" && IsConstRefExpr(node.receiver.get())) {
+      return OkStatus();
+    }
     ExecAssocArrayBuiltinStmt(design, state, h, node, procs[pid.Index()].locals, now, pid, 0);
     return OkStatus();
   }

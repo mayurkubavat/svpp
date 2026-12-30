@@ -39,7 +39,9 @@ using ir_cache_detail::ReadEnum;
 using ir_cache_detail::ReadEnumDef;
 using ir_cache_detail::ReadOptU32;
 using ir_cache_detail::ReadProcess;
+using ir_cache_detail::ReadProcessTemplate;
 using ir_cache_detail::ReadSignal;
+using ir_cache_detail::ReadStructFieldLayouts;
 using ir_cache_detail::ReadSubprogram;
 using ir_cache_detail::WriteClassDef;
 using ir_cache_detail::WriteClockingBlock;
@@ -49,12 +51,14 @@ using ir_cache_detail::WriteCovergroup;
 using ir_cache_detail::WriteEnumDef;
 using ir_cache_detail::WriteOptU32;
 using ir_cache_detail::WriteProcess;
+using ir_cache_detail::WriteProcessTemplate;
 using ir_cache_detail::WriteSignal;
 using ir_cache_detail::WriteSortedMap;
+using ir_cache_detail::WriteStructFieldLayouts;
 using ir_cache_detail::WriteSubprogram;
 
 constexpr std::array<uint8_t, 8> kIrCacheMagic = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
-constexpr uint32_t kIrCacheSchemaVersion = 7u;
+constexpr uint32_t kIrCacheSchemaVersion = 8u;
 
 class Sha256State {
  public:
@@ -265,10 +269,19 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
       w.Logic(lp_val);
     }
     WriteSortedMap(w, sc.subprograms, [&](uint32_t sub_id) { w.U32(sub_id); });
+    w.U32(static_cast<uint32_t>(sc.template_sig_table.size()));
+    for (SignalId sid : sc.template_sig_table) {
+      w.U32(sid.raw);
+    }
+    w.U32(static_cast<uint32_t>(sc.template_arr_table.size()));
+    for (ArrayId aid : sc.template_arr_table) {
+      w.U32(aid.raw);
+    }
   }
+  const auto sig_layout_idx = WriteStructFieldLayouts(w, d.signals);
   w.U32(static_cast<uint32_t>(d.signals.size()));
-  for (const auto& s : d.signals) {
-    WriteSignal(w, s);
+  for (size_t i = 0; i < d.signals.size(); ++i) {
+    WriteSignal(w, d.signals[i], sig_layout_idx[i]);
   }
   w.U32(static_cast<uint32_t>(d.signal_aliases.size()));
   for (const auto& al : d.signal_aliases) {
@@ -356,6 +369,10 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
   for (const auto& a : d.assertions) {
     SVPP_RETURN_IF_ERROR(WriteConcurrentAssert(w, a));
   }
+  w.U32(static_cast<uint32_t>(d.process_templates.size()));
+  for (const auto& tmpl : d.process_templates) {
+    SVPP_RETURN_IF_ERROR(WriteProcessTemplate(w, tmpl));
+  }
   w.U32(static_cast<uint32_t>(d.processes.size()));
   for (const auto& p : d.processes) {
     SVPP_RETURN_IF_ERROR(WriteProcess(w, p));
@@ -438,12 +455,25 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
       std::string k = r.Str();
       sc.subprograms.emplace(std::move(k), r.U32());
     }
+    SVPP_ASSIGN_OR_RETURN(const uint32_t nts,
+                          ReadCount(r, kMaxCacheElements, "invalid template_sig_table count"));
+    sc.template_sig_table.reserve(nts);
+    for (uint32_t j = 0; j < nts && r.ok; ++j) {
+      sc.template_sig_table.emplace_back(r.U32());
+    }
+    SVPP_ASSIGN_OR_RETURN(const uint32_t nta,
+                          ReadCount(r, kMaxCacheElements, "invalid template_arr_table count"));
+    sc.template_arr_table.reserve(nta);
+    for (uint32_t j = 0; j < nta && r.ok; ++j) {
+      sc.template_arr_table.emplace_back(r.U32());
+    }
   }
+  SVPP_ASSIGN_OR_RETURN(const auto struct_layouts, ReadStructFieldLayouts(r));
   SVPP_ASSIGN_OR_RETURN(const uint32_t nsig,
                         ReadCount(r, kMaxCacheElements, "invalid signals count"));
   d.signals.reserve(nsig);
   for (uint32_t i = 0; i < nsig && r.ok; ++i) {
-    SVPP_ASSIGN_OR_RETURN(auto s, ReadSignal(r));
+    SVPP_ASSIGN_OR_RETURN(auto s, ReadSignal(r, struct_layouts));
     d.signals.push_back(std::move(s));
   }
   SVPP_ASSIGN_OR_RETURN(const uint32_t nal,
@@ -583,6 +613,13 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     SVPP_ASSIGN_OR_RETURN(auto a, ReadConcurrentAssert(r));
     d.assertions.push_back(std::move(a));
   }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t npt,
+                        ReadCount(r, kMaxCacheElements, "invalid process_templates count"));
+  d.process_templates.reserve(npt);
+  for (uint32_t i = 0; i < npt && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto tmpl, ReadProcessTemplate(r));
+    d.process_templates.push_back(std::move(tmpl));
+  }
   SVPP_ASSIGN_OR_RETURN(const uint32_t np,
                         ReadCount(r, kMaxCacheElements, "invalid processes count"));
   d.processes.reserve(np);
@@ -594,6 +631,7 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, "corrupt, truncated, or trailing bytes in IR cache payload"));
   }
+  SVPP_RETURN_IF_ERROR(ir_cache_detail::ValidateDeserializedTemplateSlots(d));
   d.RebuildPathIndices();
   ir::PrecomputeExprTypes(d);
   return d;

@@ -481,7 +481,7 @@ void VpiSession::Impl::FireSignalReason(PLI_INT32 reason, const HandleObj& targe
         snapshot.push_back(PendingFire{.cb_idx = cb_idx, .gen = cb.generation, .val = bit_lv});
       } else if (cb.watch_kind == HandleKind::kStructMember &&
                  cb.watch_primary < design.signals.size()) {
-        const auto& fields = design.signals[cb.watch_primary].struct_fields;
+        const auto fields = design.signals[cb.watch_primary].StructFields();
         if (cb.watch_secondary < fields.size()) {
           const ir::StructFieldInfo& fld = fields[cb.watch_secondary];
           snapshot.push_back(PendingFire{
@@ -543,7 +543,7 @@ void VpiSession::Impl::OnValueChange(uint64_t time, uint32_t delta, SignalId sig
       bit_lv.SetBit(0u, new_b);
       FireOneCallback(cb_idx, gen, &bit_lv);
     } else if (cb.watch_kind == HandleKind::kStructMember) {
-      const auto& fields = design.signals[sig_idx].struct_fields;
+      const auto fields = design.signals[sig_idx].StructFields();
       if (cb.watch_secondary >= fields.size()) {
         continue;
       }

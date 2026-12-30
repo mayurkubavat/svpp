@@ -55,7 +55,7 @@ uint32_t ProtectedHandleBitWidth(const VpiSession::Impl& ctx, const HandleObj& o
     return std::max<uint32_t>(1u, ctx.design.arrays[obj.index].elem_width);
   }
   if (obj.kind == HandleKind::kStructMember && obj.index < ctx.design.signals.size()) {
-    const auto& fields = ctx.design.signals[obj.index].struct_fields;
+    const auto fields = ctx.design.signals[obj.index].StructFields();
     if (obj.sub_index < fields.size()) {
       return std::max<uint32_t>(1u, fields[obj.sub_index].width);
     }
@@ -194,8 +194,9 @@ void vpi_get_value(vpiHandle expr, p_vpi_value value_p) {
     case svpp::vpi::HandleKind::kStructMember: {
       if (obj->index < ctx->design.signals.size()) {
         const svpp::ir::SimSignal& sig = ctx->design.signals[obj->index];
-        if (obj->sub_index < sig.struct_fields.size()) {
-          const svpp::ir::StructFieldInfo& fld = sig.struct_fields[obj->sub_index];
+        const auto fields = sig.StructFields();
+        if (obj->sub_index < fields.size()) {
+          const svpp::ir::StructFieldInfo& fld = fields[obj->sub_index];
           const svpp::Logic4 full = ctx->kernel.State()
                                         .ReadEffective(svpp::SignalId(obj->index))
                                         .value_or(svpp::Logic4::AllX(sig.width));
@@ -349,11 +350,12 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
   if (obj->kind == svpp::vpi::HandleKind::kStructMember &&
       obj->index < ctx->design.signals.size()) {
     const svpp::ir::SimSignal& meta = ctx->design.signals[obj->index];
-    if (obj->sub_index >= meta.struct_fields.size()) {
+    const auto fields = meta.StructFields();
+    if (obj->sub_index >= fields.size()) {
       return nullptr;
     }
     const svpp::SignalId sid(obj->index);
-    const svpp::ir::StructFieldInfo& fld = meta.struct_fields[obj->sub_index];
+    const svpp::ir::StructFieldInfo& fld = fields[obj->sub_index];
     const svpp::vpi::HandleObj obj_snap = *obj;
     if (base_flag == vpiReleaseFlag) {
       ctx->inertial_gen[sid.raw] += 1u;

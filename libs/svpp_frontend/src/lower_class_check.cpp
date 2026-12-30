@@ -139,9 +139,19 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
         if (const auto fit = base_cls->field_index.find(mem->member);
             fit != base_cls->field_index.end()) {
           const ir::ClassFieldMeta& fm = base_cls->fields[fit->second];
-          if (const auto* c = resolve_elem(fm.hvl_kind, fm.class_id); c != nullptr) {
-            return c;
+          return resolve_elem(fm.hvl_kind, fm.class_id);
+        }
+        ClassId walk = base_cls->id;
+        for (uint32_t g = 0u; g < 32u && walk.IsValid() && walk.Index() < design_.classes.size();
+             ++g) {
+          const ir::SimClassDef& wc = design_.classes[walk.Index()];
+          if (const auto sfit = wc.static_fields.find(mem->member);
+              sfit != wc.static_fields.end() && sfit->second.IsValid() &&
+              sfit->second.Index() < design_.signals.size()) {
+            const ir::SimSignal& s = design_.signals[sfit->second.Index()];
+            return resolve_elem(s.hvl_kind, s.class_id);
           }
+          walk = wc.base_class;
         }
       }
     }
@@ -157,6 +167,23 @@ const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::op
             fm.class_id.Index() < design_.classes.size()) {
           return &design_.classes[fm.class_id.Index()];
         }
+        return nullptr;
+      }
+      ClassId walk = base_cls->id;
+      for (uint32_t g = 0u; g < 32u && walk.IsValid() && walk.Index() < design_.classes.size();
+           ++g) {
+        const ir::SimClassDef& wc = design_.classes[walk.Index()];
+        if (const auto sfit = wc.static_fields.find(mem->member);
+            sfit != wc.static_fields.end() && sfit->second.IsValid() &&
+            sfit->second.Index() < design_.signals.size()) {
+          const ir::SimSignal& s = design_.signals[sfit->second.Index()];
+          if (s.hvl_kind == ir::HvlKind::kClassObject && s.class_id.IsValid() &&
+              s.class_id.Index() < design_.classes.size()) {
+            return &design_.classes[s.class_id.Index()];
+          }
+          return nullptr;
+        }
+        walk = wc.base_class;
       }
     }
     return nullptr;

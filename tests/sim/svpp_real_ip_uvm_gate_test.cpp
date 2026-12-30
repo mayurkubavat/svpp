@@ -473,7 +473,9 @@ TEST(SvppRealIpUvmGateTest, PackageGlobalVarsAndOmittedCallArgsAsanSafe) {
   )sv";
 
   const std::string out = RunBothBackendsAndAssertMatch(kSv, "tb_pkg_glob");
-  EXPECT_NE(out.find("GLOB r1=4 r2=22 g=22"), std::string::npos) << out;
+  // IEEE 1800-2023 §13.5.3: omitted middle positional arg uses formal default `b = 10`:
+  // r1 = 1 + 10 + 3 = 14; r2 = 14 + 5 + 6 + 7 = 32.
+  EXPECT_NE(out.find("GLOB r1=14 r2=32 g=32"), std::string::npos) << out;
 }
 
 TEST(SvppRealIpUvmGateTest, OpenTitanIbexCoreElabAndHierRefPatterns) {

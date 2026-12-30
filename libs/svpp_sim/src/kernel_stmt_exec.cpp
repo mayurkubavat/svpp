@@ -197,7 +197,8 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             });
           }
           if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
-            owner_kernel_->code_cov_->RecordBranchHit(cur_stmt, taken ? 0u : 1u);
+            owner_kernel_->code_cov_->RecordBranchHit(ActiveCovScope(design), cur_stmt,
+                                                      taken ? 0u : 1u);
             if (c.logic.IsKnown() || taken) {
               RecordConditionDecision(design, state, node.cond.get(), taken,
                                       procs[pid.Index()].locals, now, 0);
@@ -225,7 +226,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
           }
           if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr &&
               cs.matched_item_idx >= 0) {
-            owner_kernel_->code_cov_->RecordBranchHit(cur_stmt,
+            owner_kernel_->code_cov_->RecordBranchHit(ActiveCovScope(design), cur_stmt,
                                                       static_cast<uint32_t>(cs.matched_item_idx));
           }
           if (WantsBranchDecisions()) {
@@ -267,12 +268,12 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               static_cast<int64_t>(cnt.logic.Resize(64, cnt.logic.IsSigned()).ToU64().value_or(0));
           if (n > 0) {
             if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
-              owner_kernel_->code_cov_->RecordBranchHit(cur_stmt, 0u);
+              owner_kernel_->code_cov_->RecordBranchHit(ActiveCovScope(design), cur_stmt, 0u);
             }
             procs[pid.Index()].frames.push_back(
                 ExecFrame{.kind = ExecFrame::Kind::kRepeat, .stmt = cur_stmt, .remaining = n});
           } else if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
-            owner_kernel_->code_cov_->RecordBranchHit(cur_stmt, 1u);
+            owner_kernel_->code_cov_->RecordBranchHit(ActiveCovScope(design), cur_stmt, 1u);
           }
         } else if constexpr (std::is_same_v<T, ir::ForeverIrStmt>) {
           procs[pid.Index()].frames.push_back(
@@ -314,7 +315,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             for (const ir::Sensitivity& ev : node.events) {
               if (ev.edge == ir::IrEdge::kPosedge || ev.edge == ir::IrEdge::kNegedge ||
                   ev.edge == ir::IrEdge::kEdge) {
-                procs[pid.Index()].last_clock_sig = ev.signal;
+                procs[pid.Index()].last_clock_sig = ResolveActiveSignal(ev.signal);
                 procs[pid.Index()].last_clock_edge = ev.edge;
               }
             }
@@ -327,12 +328,13 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             sva_monitors[*node.sequence_monitor].event_waiters.push_back(pid);
           }
           for (const ir::Sensitivity& ev : node.events) {
+            const SignalId ev_sig = ResolveActiveSignal(ev.signal);
             if (ev.edge == ir::IrEdge::kPosedge || ev.edge == ir::IrEdge::kNegedge ||
                 ev.edge == ir::IrEdge::kEdge) {
-              procs[pid.Index()].last_clock_sig = ev.signal;
+              procs[pid.Index()].last_clock_sig = ev_sig;
               procs[pid.Index()].last_clock_edge = ev.edge;
             }
-            RegisterDynamicWaiter(pid, ev.signal, ev.edge, ev.iff_expr.get());
+            RegisterDynamicWaiter(pid, ev_sig, ev.edge, ev.iff_expr.get());
           }
           for (const ir::DynamicSensitivity& dev : node.dynamic_events) {
             if (dev.target_expr == nullptr) {

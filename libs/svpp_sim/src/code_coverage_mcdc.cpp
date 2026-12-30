@@ -74,7 +74,9 @@ namespace {
       expr.node);
 }
 
-[[nodiscard]] std::string ShortSignalName(const ir::SimDesign& design, SignalId sig) {
+[[nodiscard]] std::string ShortSignalName(const ir::SimDesign& design, SignalId sig,
+                                          std::span<const SignalId> sig_map = {}) {
+  sig = ir::ResolveTemplateSignal(sig, sig_map);
   if (!sig.IsValid() || sig.Index() >= design.signals.size()) {
     return "?";
   }
@@ -85,6 +87,7 @@ namespace {
 
 // Formats a concise human-readable expression label bounded to depth 6.
 [[nodiscard]] std::string FormatIrExprShort(const ir::SimDesign& design, const ir::IrExpr& expr,
+                                            std::span<const SignalId> sig_map = {},
                                             uint32_t depth = 0u) {
   if (depth > 6u) {
     return "...";
@@ -95,7 +98,7 @@ namespace {
         if constexpr (std::is_same_v<T, ir::ConstExpr>) {
           return node.value.FormatCompactSv();
         } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-          return ShortSignalName(design, node.signal);
+          return ShortSignalName(design, node.signal, sig_map);
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
           return fmt::format("local#{}", node.slot);
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
@@ -123,8 +126,9 @@ namespace {
               op = "";
               break;
           }
-          const std::string sub =
-              node.operand != nullptr ? FormatIrExprShort(design, *node.operand, depth + 1u) : "?";
+          const std::string sub = node.operand != nullptr ? FormatIrExprShort(design, *node.operand,
+                                                                              sig_map, depth + 1u)
+                                                          : "?";
           return fmt::format("{}{}", op, sub);
         } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
           const char* op = "?";
@@ -185,15 +189,17 @@ namespace {
               break;
           }
           const std::string l =
-              node.lhs != nullptr ? FormatIrExprShort(design, *node.lhs, depth + 1u) : "?";
+              node.lhs != nullptr ? FormatIrExprShort(design, *node.lhs, sig_map, depth + 1u) : "?";
           const std::string r =
-              node.rhs != nullptr ? FormatIrExprShort(design, *node.rhs, depth + 1u) : "?";
+              node.rhs != nullptr ? FormatIrExprShort(design, *node.rhs, sig_map, depth + 1u) : "?";
           return fmt::format("({} {} {})", l, op, r);
         } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
-          const std::string b =
-              node.base != nullptr ? FormatIrExprShort(design, *node.base, depth + 1u) : "?";
+          const std::string b = node.base != nullptr
+                                    ? FormatIrExprShort(design, *node.base, sig_map, depth + 1u)
+                                    : "?";
           if (node.width == 1u && node.lsb_expr != nullptr) {
-            return fmt::format("{}[{}]", b, FormatIrExprShort(design, *node.lsb_expr, depth + 1u));
+            return fmt::format("{}[{}]", b,
+                               FormatIrExprShort(design, *node.lsb_expr, sig_map, depth + 1u));
           }
           return fmt::format("{}[...]", b);
         } else {
@@ -315,10 +321,14 @@ void ComputeMcdcCoverage(ConditionCovItem& item) {
   item.mcdc_pct = detail::ComputeCovPct(item.covered_mcdc_atoms, item.total_mcdc_atoms);
 }
 
-void CodeCoverageCollector::RegisterConditionSite(
-    const ir::SimDesign& design, const ir::IrExpr& expr, std::string_view scope_path,
-    std::string_view module_name, std::string_view kind, std::string_view expr_text) {
-  if (cond_by_ptr_.contains(&expr)) {
+void CodeCoverageCollector::RegisterConditionSite(const ir::SimDesign& design,
+                                                  const ir::IrExpr& expr, ScopeId scope_id,
+                                                  std::string_view scope_path,
+                                                  std::string_view module_name,
+                                                  std::string_view kind, std::string_view expr_text,
+                                                  std::span<const SignalId> sig_map) {
+  const CovSiteKey ckey{.scope_raw = scope_id.raw, .ptr = &expr};
+  if (cond_by_ptr_.contains(ckey)) {
     return;
   }
   std::vector<const ir::IrExpr*> raw_atoms;
@@ -335,18 +345,31 @@ void CodeCoverageCollector::RegisterConditionSite(
   cm.scope = std::string(scope_path);
   cm.module_name = std::string(module_name);
   cm.kind = std::string(kind);
-  cm.expr = expr_text.empty() ? FormatIrExprShort(design, expr) : std::string(expr_text);
+  cm.expr = expr_text.empty() ? FormatIrExprShort(design, expr, sig_map) : std::string(expr_text);
   cm.atom_refs.reserve(raw_atoms.size());
   cm.atoms.reserve(raw_atoms.size());
   for (const ir::IrExpr* a : raw_atoms) {
     cm.atom_refs.push_back(ConditionAtomRef{.expr = a, .is_pure = IsExprSideEffectFree(*a)});
     cm.atoms.push_back(ConditionAtomMeta{
-        .expr = FormatIrExprShort(design, *a),
+        .expr = FormatIrExprShort(design, *a, sig_map),
         .true_counter_idx = AllocCounter(),
         .false_counter_idx = AllocCounter(),
     });
   }
-  cond_by_ptr_.emplace(&expr, cidx);
+  cond_by_ptr_.emplace(ckey, cidx);
+  cond_by_raw_ptr_.try_emplace(&expr, cidx);
+}
+
+std::span<const ConditionAtomRef> CodeCoverageCollector::GetConditionAtoms(
+    ScopeId scope, const ir::IrExpr* cond_expr) const noexcept {
+  if (cond_expr == nullptr) {
+    return {};
+  }
+  const CovSiteKey ckey{.scope_raw = scope.raw, .ptr = cond_expr};
+  if (const auto it = cond_by_ptr_.find(ckey); it != cond_by_ptr_.end()) {
+    return conditions_[it->second].atom_refs;
+  }
+  return GetConditionAtoms(cond_expr);
 }
 
 std::span<const ConditionAtomRef> CodeCoverageCollector::GetConditionAtoms(
@@ -354,23 +377,29 @@ std::span<const ConditionAtomRef> CodeCoverageCollector::GetConditionAtoms(
   if (cond_expr == nullptr) {
     return {};
   }
-  const auto it = cond_by_ptr_.find(cond_expr);
-  if (it == cond_by_ptr_.end()) {
+  const auto it = cond_by_raw_ptr_.find(cond_expr);
+  if (it == cond_by_raw_ptr_.end()) {
     return {};
   }
   return conditions_[it->second].atom_refs;
 }
 
-void CodeCoverageCollector::RecordConditionEval(const ir::IrExpr* cond_expr, uint32_t bits,
-                                                uint32_t mask, bool decision) noexcept {
+void CodeCoverageCollector::RecordConditionEval(ScopeId scope, const ir::IrExpr* cond_expr,
+                                                uint32_t bits, uint32_t mask,
+                                                bool decision) noexcept {
   if (cond_expr == nullptr) {
     return;
   }
-  const auto it = cond_by_ptr_.find(cond_expr);
-  if (it == cond_by_ptr_.end()) {
+  size_t cidx = 0u;
+  const CovSiteKey ckey{.scope_raw = scope.raw, .ptr = cond_expr};
+  if (const auto it = cond_by_ptr_.find(ckey); it != cond_by_ptr_.end()) {
+    cidx = it->second;
+  } else if (const auto rit = cond_by_raw_ptr_.find(cond_expr); rit != cond_by_raw_ptr_.end()) {
+    cidx = rit->second;
+  } else {
     return;
   }
-  ConditionSiteMeta& cm = conditions_[it->second];
+  ConditionSiteMeta& cm = conditions_[cidx];
   const size_t n_atoms = std::min<size_t>(cm.atoms.size(), 32u);
   for (size_t i = 0; i < n_atoms; ++i) {
     const auto shift = static_cast<uint32_t>(i);
@@ -407,6 +436,11 @@ void CodeCoverageCollector::RecordConditionEval(const ir::IrExpr* cond_expr, uin
   // Exact order-independent overflow storage when more than 64 distinct truth rows occur.
   std::scoped_lock lk(cm.overflow_mu);
   cm.overflow_rows[packed] += 1u;
+}
+
+void CodeCoverageCollector::RecordConditionEval(const ir::IrExpr* cond_expr, uint32_t bits,
+                                                uint32_t mask, bool decision) noexcept {
+  RecordConditionEval(ScopeId::Invalid(), cond_expr, bits, mask, decision);
 }
 
 }  // namespace svpp::sim

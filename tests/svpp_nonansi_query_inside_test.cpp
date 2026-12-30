@@ -731,13 +731,13 @@ endmodule
       std::filesystem::temp_directory_path() / "svpp_nonansi_tol_cache_v5_test.svir";
   auto saved = sim::SaveSimDesignCache(*compiled.design, cache_path, "tol_v5_fp");
   ASSERT_TRUE(saved.has_value()) << saved.error().message;
-  EXPECT_EQ(saved->schema_version, 7u);
+  EXPECT_EQ(saved->schema_version, 8u);
   sim::IrCacheMetadata loaded_meta;
   auto loaded = sim::LoadSimDesignCache(cache_path, "tol_v5_fp", &loaded_meta);
   std::error_code ec;
   std::filesystem::remove(cache_path, ec);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
-  EXPECT_EQ(loaded_meta.schema_version, 7u);
+  EXPECT_EQ(loaded_meta.schema_version, 8u);
   sim::Kernel reloaded_kernel(*loaded);
   auto reloaded_res = reloaded_kernel.Run();
   ASSERT_TRUE(reloaded_res.has_value()) << reloaded_res.error().message;

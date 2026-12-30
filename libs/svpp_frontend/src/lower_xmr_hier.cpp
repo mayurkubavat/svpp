@@ -307,9 +307,76 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
     return std::nullopt;
   };
 
+  const std::string member_key(member_name);
+  auto probe_clocking_in_scope = [&](ScopeId owner_scope,
+                                     std::string_view cb_name) -> std::optional<ScopeBinding> {
+    for (const ir::SimClockingBlock& cb : design_.clockings) {
+      if (cb.owner_scope == owner_scope && cb.name == cb_name) {
+        if (const auto sit = cb.signals.find(member_key); sit != cb.signals.end()) {
+          return ScopeBinding{.signal = sit->second, .type = FindSignalType(sit->second)};
+        }
+        return std::nullopt;
+      }
+    }
+    return std::nullopt;
+  };
+
+  if (const auto* id = std::get_if<lang::IdentExpr>(&base_expr.node);
+      id != nullptr && id->package_scope.empty() && id->scope_chain.empty() && sidx.has_value() &&
+      *sidx < scopes_.size()) {
+    if (const auto b = probe_clocking_in_scope(scopes_[*sidx].scope_id, id->name); b.has_value()) {
+      return *b;
+    }
+  }
+
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&base_expr.node);
+      mem != nullptr && mem->base != nullptr) {
+    if (const auto target_sidx = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
+        target_sidx.has_value() && *target_sidx < scopes_.size()) {
+      if (const auto b = probe_clocking_in_scope(scopes_[*target_sidx].scope_id, mem->member);
+          b.has_value()) {
+        return *b;
+      }
+    }
+    if (const auto if_sidx = FindInterfaceScopeForExpr(*mem->base, sidx, fb);
+        if_sidx.has_value() && *if_sidx < scopes_.size()) {
+      if (const auto b = probe_clocking_in_scope(scopes_[*if_sidx].scope_id, mem->member);
+          b.has_value()) {
+        return *b;
+      }
+    }
+    if (const auto* bix = std::get_if<lang::IndexExpr>(&mem->base->node);
+        bix != nullptr && bix->base != nullptr && sidx.has_value() && *sidx < scopes_.size()) {
+      if (const auto* aid = std::get_if<lang::IdentExpr>(&bix->base->node); aid != nullptr) {
+        if (const auto ait = scopes_[*sidx].instance_arrays.find(aid->name);
+            ait != scopes_[*sidx].instance_arrays.end() &&
+            !ait->second.elem_scope_indices.empty()) {
+          const size_t esidx = ait->second.elem_scope_indices[0];
+          if (esidx < scopes_.size()) {
+            if (const auto b = probe_clocking_in_scope(scopes_[esidx].scope_id, mem->member);
+                b.has_value()) {
+              return *b;
+            }
+          }
+        }
+      }
+    }
+    if (!ResolveVifInterfaceType(*mem->base, sidx, fb).empty()) {
+      if (const auto vif_cb = LookupVifClocking(*mem->base, mem->member, member_name,
+                                                ClockingLookupDir::kWrite, sidx, fb);
+          vif_cb.has_value() && vif_cb->ir_cb != nullptr) {
+        if (const auto sit = vif_cb->ir_cb->signals.find(member_key);
+            sit != vif_cb->ir_cb->signals.end()) {
+          return ScopeBinding{.signal = sit->second, .type = FindSignalType(sit->second)};
+        }
+      }
+    }
+  }
+
   if (const auto if_sidx = FindInterfaceScopeForExpr(base_expr, sidx, fb);
       if_sidx.has_value() && *if_sidx < scopes_.size()) {
-    if (const auto b = probe_scope(scopes_[*if_sidx], std::string(member_name)); b.has_value()) {
+    if (const auto b = probe_scope(scopes_[*if_sidx], member_key); b.has_value()) {
+      MarkNonLocalRef();
       return *b;
     }
   }
@@ -331,6 +398,7 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
           scopes_, root_scope_indices_, active_gen_ctx_, sidx, hsegs, is_rooted, member_name,
           [&](const std::string& h) { return IsHierHeadShadowed(h, sidx, fb); }, resolve_binding);
       found.has_value()) {
+    MarkNonLocalRef();
     return *found;
   }
   return {};
@@ -395,6 +463,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
           scopes_, root_scope_indices_, active_gen_ctx_, sidx, hsegs, is_rooted, node.member,
           [&](const std::string& h) { return IsHierHeadShadowed(h, sidx, fb); }, resolve_in_base);
       found.has_value()) {
+    MarkNonLocalRef();
     return std::move(*found);
   }
   return std::nullopt;
@@ -496,6 +565,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
           scopes_, root_scope_indices_, active_gen_ctx_, sidx, hsegs, is_rooted, node.member,
           [&](const std::string& h) { return IsHierHeadShadowed(h, sidx, fb); }, resolve_lval);
       found.has_value()) {
+    MarkNonLocalRef();
     return std::move(*found);
   }
   return std::nullopt;

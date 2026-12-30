@@ -701,6 +701,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerClockingOrArrayExpr(
               off.has_value()) {
             const ScopeContext& ectx = scopes_[ait->second.elem_scope_indices[*off]];
             if (const auto sid = ectx.FindDirectSignal(mem->member); sid.has_value()) {
+              MarkNonLocalRef();
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = ir::SignalReadExpr{.signal = *sid}, .loc = expr.loc});
             }

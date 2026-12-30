@@ -97,10 +97,11 @@ vpiHandle vpi_handle(PLI_INT32 type, vpiHandle refHandle) {
         return nullptr;
       }
       const svpp::ir::SimSignal& sig = ctx->design.signals[obj->index];
-      if (obj->sub_index >= sig.struct_fields.size()) {
+      const auto fields = sig.StructFields();
+      if (obj->sub_index >= fields.size()) {
         return nullptr;
       }
-      const svpp::ir::StructFieldInfo& fld = sig.struct_fields[obj->sub_index];
+      const svpp::ir::StructFieldInfo& fld = fields[obj->sub_index];
       if (type == vpiLeftRange) {
         return ctx->MakeConstIntHandle(fld.width > 0u ? static_cast<int32_t>(fld.width - 1u) : 0);
       }
@@ -292,10 +293,11 @@ vpiHandle vpi_handle_by_index(vpiHandle object, PLI_INT32 indx) {
   if (obj->kind == svpp::vpi::HandleKind::kStructMember &&
       obj->index < ctx->design.signals.size()) {
     const svpp::ir::SimSignal& sig = ctx->design.signals[obj->index];
-    if (obj->sub_index >= sig.struct_fields.size()) {
+    const auto fields = sig.StructFields();
+    if (obj->sub_index >= fields.size()) {
       return nullptr;
     }
-    const svpp::ir::StructFieldInfo& fld = sig.struct_fields[obj->sub_index];
+    const svpp::ir::StructFieldInfo& fld = fields[obj->sub_index];
     if (indx < 0 || std::cmp_greater_equal(indx, fld.width)) {
       return nullptr;
     }
@@ -369,8 +371,9 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
       const bool from_collapsed_in = (sc_obj->kind == svpp::vpi::HandleKind::kSignalAlias) &&
                                      ctx->design.signal_aliases[sc_obj->index].is_input_port;
       const svpp::ir::SimSignal& sig = ctx->design.signals[sig_idx];
-      for (uint32_t fi = 0; fi < static_cast<uint32_t>(sig.struct_fields.size()); ++fi) {
-        if (sig.struct_fields[fi].name == name_sv) {
+      const auto fields = sig.StructFields();
+      for (uint32_t fi = 0; fi < static_cast<uint32_t>(fields.size()); ++fi) {
+        if (fields[fi].name == name_sv) {
           svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kStructMember);
           h->index = sig_idx;
           h->sub_index = fi;
@@ -516,7 +519,7 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
         return nullptr;
       }
       const auto sidx = static_cast<uint32_t>(sid->Index());
-      const auto& fields = ctx->design.signals[sidx].struct_fields;
+      const auto fields = ctx->design.signals[sidx].StructFields();
       for (uint32_t fi = 0; fi < static_cast<uint32_t>(fields.size()); ++fi) {
         if (fields[fi].name == fld_name) {
           svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kStructMember);
@@ -692,7 +695,8 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
                                        ctx->design.signal_aliases[ref->index].is_input_port;
         const svpp::ir::SimSignal& sig = ctx->design.signals[sig_idx];
         if (type == vpiMember || type == vpiVariables || type == vpiReg || type == vpiNet) {
-          for (uint32_t fi = 0; fi < static_cast<uint32_t>(sig.struct_fields.size()); ++fi) {
+          const auto fields = sig.StructFields();
+          for (uint32_t fi = 0; fi < static_cast<uint32_t>(fields.size()); ++fi) {
             svpp::vpi::HandleObj* h = ctx->AllocTransient(svpp::vpi::HandleKind::kStructMember);
             h->index = sig_idx;
             h->sub_index = fi;

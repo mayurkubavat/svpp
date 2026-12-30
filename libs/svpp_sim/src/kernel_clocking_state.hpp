@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -26,12 +27,19 @@ namespace svpp::sim::detail {
 
 /// Clocking block sampling and cycle-delay drive state composed into `Kernel::Impl`.
 struct ClockingRuntimeState {
+  /// Pre-clipped bit slice for skewed or cycle-delayed clocking drives.
+  struct ClockingSlice {
+    int64_t lsb = 0;
+    uint32_t width = 0;
+  };
+
   struct PendingCycleDrive {
     SignalId clk_sig = SignalId::Invalid();
     ir::IrEdge clk_edge = ir::IrEdge::kPosedge;
     uint64_t remaining_cycles = 0;
     SignalId target_sig = SignalId::Invalid();
     uint64_t output_skew = 0;
+    std::optional<ClockingSlice> slice;
     Logic4 value = Logic4::Zero(1);
     ProcessId driver = ProcessId::Invalid();
   };

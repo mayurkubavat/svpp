@@ -337,12 +337,19 @@ Status WriteGateSpec(BinWriter& w, const std::optional<ir::GateEvalSpec>& spec);
 Result<std::optional<ir::GateEvalSpec>> ReadGateSpec(BinReader& r);
 Status WriteSubprogram(BinWriter& w, const ir::SimSubprogram& sub);
 Result<ir::SimSubprogram> ReadSubprogram(BinReader& r);
+Status WriteProcessTemplate(BinWriter& w, const ir::ProcessTemplate& tmpl);
+Result<ir::ProcessTemplate> ReadProcessTemplate(BinReader& r);
 Status WriteProcess(BinWriter& w, const ir::SimProcess& p);
 Result<ir::SimProcess> ReadProcess(BinReader& r);
+Status ValidateDeserializedTemplateSlots(const ir::SimDesign& d);
 
 // Signal, Local, Enum, Class & Clocking codecs (`ir_cache_crv_class_codec.cpp`)
-void WriteSignal(BinWriter& w, const ir::SimSignal& s);
-Result<ir::SimSignal> ReadSignal(BinReader& r);
+using SharedStructFields = std::shared_ptr<const std::vector<ir::StructFieldInfo>>;
+std::vector<ir::OptionalU32> WriteStructFieldLayouts(BinWriter& w,
+                                                     std::span<const ir::SimSignal> signals);
+Result<std::vector<SharedStructFields>> ReadStructFieldLayouts(BinReader& r);
+void WriteSignal(BinWriter& w, const ir::SimSignal& s, ir::OptionalU32 struct_layout_idx);
+Result<ir::SimSignal> ReadSignal(BinReader& r, std::span<const SharedStructFields> struct_layouts);
 void WriteLocalMeta(BinWriter& w, const ir::LocalSlotMeta& lm);
 Result<ir::LocalSlotMeta> ReadLocalMeta(BinReader& r);
 void WriteEnumDef(BinWriter& w, const ir::SimEnumDef& e);

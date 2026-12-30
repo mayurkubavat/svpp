@@ -267,6 +267,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
 void Kernel::Impl::ExecArrayMethodStmt(const ir::SimDesign& design, StateBuffer& state,
                                        const ir::ArrayMethodIrStmt& am, std::vector<Logic4>& locals,
                                        uint64_t now, uint32_t rec_depth) {
+  if (IsConstRefExpr(am.collection_expr.get())) {
+    return;
+  }
   std::vector<HvlValue> elems;
   uint32_t handle = 0u;
   int64_t fixed_left = 0;

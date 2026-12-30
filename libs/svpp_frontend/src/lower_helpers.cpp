@@ -380,6 +380,7 @@ std::optional<uint32_t> Lowerer::ResolveSubprogram(const std::string& pkg_scope,
     for (uint32_t guard = 0; guard < 128u && walk.has_value(); ++guard) {
       if (const auto sit = scopes_[*walk].subprograms.find(name);
           sit != scopes_[*walk].subprograms.end()) {
+        MarkNonLocalRef();
         return sit->second;
       }
       walk = scopes_[*walk].parent_ctx_idx;

@@ -224,6 +224,33 @@ int RunCliInteractiveSession(svpp::ir::SimDesign& design, CliSimSession& sess,
   return rc;
 }
 
+void MaybeEmitIrMemoryStats(const svpp::ir::SimDesign& design) {
+  const char* env_mem = std::getenv("SVPP_IR_MEM_STATS");
+  if (env_mem == nullptr || *env_mem == '\0') {
+    return;
+  }
+  std::string lower(env_mem);
+  std::ranges::transform(lower, lower.begin(),
+                         [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  if (lower != "1" && lower != "true" && lower != "yes" && lower != "on") {
+    return;
+  }
+  const svpp::ir::IrMemoryStats m = design.ComputeIrMemoryStats();
+  CliPrintStderr(fmt::format(
+      "[sv++ ir-mem] total_bytes={} signals_bytes={} arrays_bytes={} scopes_bytes={} "
+      "processes_bytes={} process_templates_bytes={} expr_nodes_bytes={} stmt_nodes_bytes={} "
+      "subprograms_bytes={} struct_fields_bytes={} paths_bytes={} other_bytes={} "
+      "expr_nodes={} stmt_nodes={} unique_struct_layouts={} unique_process_templates={} "
+      "templated_processes={} signal_path_bytes={} array_path_bytes={} alias_path_bytes={} "
+      "scope_path_bytes={}\n",
+      m.total_bytes, m.signals_bytes, m.arrays_bytes, m.scopes_bytes, m.processes_bytes,
+      m.process_templates_bytes, m.expr_nodes_bytes, m.stmt_nodes_bytes, m.subprograms_bytes,
+      m.struct_fields_bytes, m.paths_bytes, m.other_bytes, m.expr_nodes_count, m.stmt_nodes_count,
+      m.unique_struct_layouts, m.unique_process_templates, m.templated_processes,
+      m.signal_full_path_bytes, m.array_full_path_bytes, m.alias_full_path_bytes,
+      m.scope_full_path_bytes));
+}
+
 svpp::frontend::CompileResult CompileFilesWithProgress(const ParsedInputs& in,
                                                        bool structured_output) {
   bool env_enabled = false;
@@ -256,6 +283,9 @@ svpp::frontend::CompileResult CompileFilesWithProgress(const ParsedInputs& in,
       CliPrintStderr(fmt::format("[sv++ compile] stage=failed errors={} wall_ms={}\n",
                                  comp.diagnostics.ErrorCount(), elapsed_ms));
     }
+  }
+  if (comp.design.has_value() && !comp.diagnostics.HasErrors()) {
+    MaybeEmitIrMemoryStats(*comp.design);
   }
   return comp;
 }

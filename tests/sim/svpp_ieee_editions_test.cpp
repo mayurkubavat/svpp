@@ -1980,12 +1980,12 @@ endmodule
   const std::string fp = svpp::sim::ComputeSha256Hex(kSv);
   auto saved = svpp::sim::SaveSimDesignCache(design, cache_path, fp);
   ASSERT_TRUE(saved.has_value()) << saved.error().message;
-  EXPECT_EQ(saved->schema_version, 7u);
+  EXPECT_EQ(saved->schema_version, 8u);
 
   svpp::sim::IrCacheMetadata loaded_meta;
   auto loaded = svpp::sim::LoadSimDesignCache(cache_path, fp, &loaded_meta);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
-  EXPECT_EQ(loaded_meta.schema_version, 7u);
+  EXPECT_EQ(loaded_meta.schema_version, 8u);
   EXPECT_EQ(loaded_meta.content_sha256, saved->content_sha256);
 
   // Verify all previously dropped fields survived round-trip.
@@ -2000,9 +2000,10 @@ endmodule
 
   const auto pkt_id = loaded->FindSignal("top.pkt");
   ASSERT_TRUE(pkt_id.has_value());
-  ASSERT_EQ(loaded->signals[pkt_id->Index()].struct_fields.size(), 2u);
-  EXPECT_EQ(loaded->signals[pkt_id->Index()].struct_fields[0].name, "hi");
-  EXPECT_EQ(loaded->signals[pkt_id->Index()].struct_fields[1].name, "lo");
+  const auto pkt_fields = loaded->signals[pkt_id->Index()].StructFields();
+  ASSERT_EQ(pkt_fields.size(), 2u);
+  EXPECT_EQ(pkt_fields[0].name, "hi");
+  EXPECT_EQ(pkt_fields[1].name, "lo");
   EXPECT_TRUE(loaded->signals[0].is_user_nettype);
 
   ASSERT_FALSE(loaded->scopes.empty());
@@ -2280,12 +2281,12 @@ endmodule
   const std::string fp = svpp::sim::ComputeSha256Hex(kSv);
   auto saved1 = svpp::sim::SaveSimDesignCache(orig, cache1, fp);
   ASSERT_TRUE(saved1.has_value()) << saved1.error().message;
-  EXPECT_EQ(saved1->schema_version, 7u);
+  EXPECT_EQ(saved1->schema_version, 8u);
 
   svpp::sim::IrCacheMetadata loaded_meta;
   auto loaded = svpp::sim::LoadSimDesignCache(cache1, fp, &loaded_meta);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
-  EXPECT_EQ(loaded_meta.schema_version, 7u);
+  EXPECT_EQ(loaded_meta.schema_version, 8u);
   EXPECT_EQ(loaded_meta.content_sha256, saved1->content_sha256);
 
   // Deterministic design hash and second-save SHA-256 digest!
@@ -2524,7 +2525,7 @@ TEST(SvppIeeeEditionsTest, IrCacheV7NegativeCorruptionAndUnsupportedGuards) {
   auto write_crafted_cache = [&](const std::filesystem::path& path, std::string_view fp,
                                  const std::vector<uint8_t>& payload) {
     std::vector<uint8_t> digest_in;
-    push_u32(digest_in, 7u);
+    push_u32(digest_in, 8u);
     push_str(digest_in, fp);
     digest_in.insert(digest_in.end(), payload.begin(), payload.end());
     const std::string hex = svpp::sim::ComputeSha256Hex(digest_in);
@@ -2538,7 +2539,7 @@ TEST(SvppIeeeEditionsTest, IrCacheV7NegativeCorruptionAndUnsupportedGuards) {
       digest[i] = static_cast<uint8_t>((nibble(hex[i * 2u]) << 4u) | nibble(hex[i * 2u + 1u]));
     }
     std::vector<uint8_t> file_bytes = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
-    push_u32(file_bytes, 7u);
+    push_u32(file_bytes, 8u);
     push_u64(file_bytes, static_cast<uint64_t>(payload.size()));
     file_bytes.insert(file_bytes.end(), digest.begin(), digest.end());
     push_str(file_bytes, fp);
@@ -2589,8 +2590,10 @@ TEST(SvppIeeeEditionsTest, IrCacheV7NegativeCorruptionAndUnsupportedGuards) {
       push_u32(p, 0u);  // localparams
     }
     push_u32(p, 0u);  // scope.subprograms
-    for (int i = 0; i < 15; ++i) {
-      push_u32(p, 0u);  // signals..processes
+    push_u32(p, 0u);  // scope.template_sig_table
+    push_u32(p, 0u);  // scope.template_arr_table
+    for (int i = 0; i < 17; ++i) {
+      push_u32(p, 0u);  // struct_field_layouts, signals..process_templates, processes
     }
     return p;
   };

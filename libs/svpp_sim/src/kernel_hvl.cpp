@@ -235,10 +235,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
             .loc = a->loc,
         }));
       }
-      const ObjectId saved = current_this_;
-      current_this_ = oid;
-      (void)EvalPureOrMutatingFunc(design, state, ctor, locals, now, rec_depth + 1);
-      current_this_ = saved;
+      (void)EvalPureOrMutatingFunc(design, state, ctor, locals, now, rec_depth + 1, nullptr, oid);
     }
     return mk_handle(oid.raw);
   }
@@ -625,33 +622,36 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
                            : 0u;
     return EvalVal{.is_string = false, .logic = Logic4::FromU64(8u, ch, false)};
   }
+  const auto make_real = [](const Logic4& bits) {
+    const auto rv = std::bit_cast<double>(bits.Resize(64, false).ToU64().value_or(0));
+    return EvalVal{.is_string = false, .is_real = true, .real_val = rv, .logic = bits};
+  };
   if (rd.kind == ir::HvlKind::kFixedArrayRef && rd.local_slot.has_value() &&
       active_ref_bindings_ != nullptr && *rd.local_slot < active_ref_bindings_->size()) {
-    const std::optional<RefBinding>& rb_opt = (*active_ref_bindings_)[*rd.local_slot];
-    if (rb_opt.has_value() && rb_opt->fixed_array.IsValid()) {
+    if (const auto& rb_opt = (*active_ref_bindings_)[*rd.local_slot];
+        rb_opt.has_value() && rb_opt->fixed_array.IsValid()) {
       const ArrayId aid = rb_opt->fixed_array;
       const ir::SimArray& arr = design.arrays[aid.Index()];
       const EvalVal kv = EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
-      if (!kv.logic.IsKnown()) {
-        return EvalVal{.is_string = false,
-                       .logic = arr.elem_four_state
-                                    ? Logic4::AllX(arr.elem_width, arr.elem_signed)
-                                    : Logic4::Zero(arr.elem_width, arr.elem_signed)};
+      Logic4 val = (!kv.logic.IsKnown() && arr.elem_four_state && !rd.elem_is_real)
+                       ? Logic4::AllX(arr.elem_width, arr.elem_signed)
+                       : Logic4::Zero(arr.elem_width, arr.elem_signed);
+      if (kv.logic.IsKnown()) {
+        const auto idx_i64 =
+            static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
+        if (const auto norm = arr.NormalizeIndex(0, idx_i64); norm.has_value()) {
+          val = ReadArrayElemWithOverlay(state, aid, *norm).value_or(Logic4::AllX(arr.elem_width));
+        }
       }
-      const auto idx_i64 =
-          static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
-      if (const auto norm = arr.NormalizeIndex(0, idx_i64); norm.has_value()) {
-        const auto v = ReadArrayElemWithOverlay(state, aid, *norm);
-        return EvalVal{.is_string = false,
-                       .logic = v.has_value() ? *v : Logic4::AllX(arr.elem_width)};
-      }
-      return EvalVal{.is_string = false, .logic = Logic4::Zero(arr.elem_width, arr.elem_signed)};
+      return rd.elem_is_real ? make_real(val)
+                             : EvalVal{.is_string = false, .logic = std::move(val)};
     }
   }
   uint32_t h = 0u;
   if (rd.handle_expr != nullptr) {
-    const EvalVal hv = EvalExpr(design, state, *rd.handle_expr, locals, now, rec_depth + 1);
-    h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+    h = static_cast<uint32_t>(EvalExpr(design, state, *rd.handle_expr, locals, now, rec_depth + 1)
+                                  .logic.ToU64()
+                                  .value_or(0));
   } else if (rd.handle_sig.IsValid()) {
     h = static_cast<uint32_t>(
         ReadEffectiveSignal(state, rd.handle_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
@@ -659,11 +659,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     const uint32_t slot = *rd.local_slot;
     if (active_ref_bindings_ != nullptr && slot < active_ref_bindings_->size() &&
         (*active_ref_bindings_)[slot].has_value()) {
-      const std::optional<RefBinding>& rb_opt = (*active_ref_bindings_)[slot];
-      if (rb_opt.has_value()) {
-        const EvalVal hv = ReadRefBinding(design, state, *rb_opt, now, rec_depth + 1);
-        h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
-      }
+      h = static_cast<uint32_t>(
+          ReadRefBinding(design, state, *(*active_ref_bindings_)[slot], now, rec_depth + 1)
+              .logic.ToU64()
+              .value_or(0));
     } else if (slot < locals.size()) {
       h = static_cast<uint32_t>(ReadLocalSlot(slot, locals).ToU64().value_or(0));
     }
@@ -704,8 +703,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
           });
         }
         if (rd.elem_is_real) {
-          const auto rv = std::bit_cast<double>(e.bits.Resize(64, false).ToU64().value_or(0));
-          return EvalVal{.is_string = false, .is_real = true, .real_val = rv, .logic = e.bits};
+          return make_real(e.bits);
         }
         return EvalVal{.is_string = e.is_string, .logic = e.bits, .str = e.str};
       }
@@ -728,8 +726,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
                         [&](HvlValue value) { da->elems[*pos] = std::move(value); });
         }
         if (rd.elem_is_real) {
-          const auto rv = std::bit_cast<double>(e.bits.Resize(64, false).ToU64().value_or(0));
-          return EvalVal{.is_string = false, .is_real = true, .real_val = rv, .logic = e.bits};
+          return make_real(e.bits);
         }
         if (rd.elem_kind != ir::HvlKind::kNone) {
           return EvalVal{.is_string = false, .logic = e.bits};
@@ -762,7 +759,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
           });
         }
         if (value != nullptr) {
-          return EvalVal{.is_string = value->is_string, .logic = value->bits, .str = value->str};
+          return rd.elem_is_real
+                     ? make_real(value->bits)
+                     : EvalVal{
+                           .is_string = value->is_string, .logic = value->bits, .str = value->str};
         }
         return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
       };

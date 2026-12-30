@@ -2,12 +2,17 @@
  * @file lower_port_collapse.cpp
  * @brief Guarded input/output port feedthrough collapsing via `svpp::ir::SimSignalAlias`.
  */
+#include <algorithm>
+#include <charconv>
 #include <cstdint>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
+#include "config_libmap.hpp"
 #include "lower_gate_switch_util.hpp"
 #include "lower_internal.hpp"
 #include "lower_port_conn_util.hpp"
@@ -16,17 +21,246 @@ namespace svpp::frontend::detail {
 
 namespace {
 
-bool MapHasModName(
-    const std::unordered_map<const lang::ModuleDecl*, std::unordered_set<std::string>>& tbl,
-    const lang::ModuleDecl* mod, const std::string& name) noexcept {
-  if (mod == nullptr) {
+template <typename KeyT>
+bool MapHasKeyName(const std::unordered_map<KeyT, std::unordered_set<std::string>>& tbl, KeyT key,
+                   const std::string& name) noexcept {
+  if (key == nullptr) {
     return false;
   }
-  const auto it = tbl.find(mod);
+  const auto it = tbl.find(key);
   return it != tbl.end() && it->second.contains(name);
 }
 
-bool StructFieldsEqual(const std::vector<ir::StructFieldInfo>& psig_fields,
+struct UpMemoKey {
+  const lang::ElaboratedInstance* inst = nullptr;
+  std::string_view pfx;
+  bool operator==(const UpMemoKey&) const noexcept = default;
+};
+
+struct UpMemoHash {
+  size_t operator()(const UpMemoKey& k) const noexcept {
+    return std::hash<const void*>{}(k.inst) ^
+           (std::hash<std::string_view>{}(k.pfx) * 0x9e3779b97f4a7c15ULL);
+  }
+};
+
+template <typename MapT, typename KeyT>
+void InsertMapByKind(PortCollapseXmrKind kind, MapT& forced_m, MapT& write_m, MapT& clk_m, KeyT key,
+                     const std::string& name) {
+  if (kind == PortCollapseXmrKind::kForce) {
+    forced_m[key].insert(name);
+    write_m[key].insert(name);
+  } else if (kind == PortCollapseXmrKind::kWrite) {
+    write_m[key].insert(name);
+  } else {
+    clk_m[key].insert(name);
+  }
+}
+
+bool IsHandleOrInterfaceType(const lang::ResolvedType& rt) noexcept {
+  return rt.kind == lang::BaseTypeKind::kVirtualInterface ||
+         (rt.kind == lang::BaseTypeKind::kNamed && rt.struct_fields.empty());
+}
+
+void SplitDotTokens(std::string_view sv, std::vector<std::string_view>& out) {
+  out.clear();
+  while (!sv.empty()) {
+    const size_t dot = sv.find('.');
+    if (dot == std::string_view::npos) {
+      out.push_back(sv);
+      break;
+    }
+    out.push_back(sv.substr(0u, dot));
+    sv.remove_prefix(dot + 1u);
+  }
+}
+
+bool SegmentMatchesToken(const RecordedXmrSegment& seg, std::string_view tok) noexcept {
+  if (!seg.index.has_value() && !seg.has_dynamic_index) {
+    return tok == seg.name;
+  }
+  if (!tok.starts_with(seg.name) || tok.size() < seg.name.size() + 3u ||
+      tok[seg.name.size()] != '[' || tok.back() != ']') {
+    return false;
+  }
+  if (!seg.index.has_value()) {
+    return true;
+  }
+  const std::string_view inner =
+      tok.substr(seg.name.size() + 1u, tok.size() - seg.name.size() - 2u);
+  int64_t parsed = 0;
+  const auto [ptr, ec] = std::from_chars(inner.data(), inner.data() + inner.size(), parsed);
+  return ec == std::errc{} && ptr == inner.data() + inner.size() && parsed == *seg.index;
+}
+
+RecordedXmrSegment ParseConcreteToken(std::string_view tok) {
+  const size_t lb = tok.find('[');
+  if (lb == std::string_view::npos || tok.back() != ']') {
+    return RecordedXmrSegment{.name = std::string(tok)};
+  }
+  RecordedXmrSegment seg{.name = std::string(tok.substr(0u, lb))};
+  const std::string_view inner = tok.substr(lb + 1u, tok.size() - lb - 2u);
+  int64_t v = 0;
+  const auto [ptr, ec] = std::from_chars(inner.data(), inner.data() + inner.size(), v);
+  if (ec == std::errc{} && ptr == inner.data() + inner.size()) {
+    seg.index = v;
+  } else {
+    seg.has_dynamic_index = true;
+  }
+  return seg;
+}
+
+bool MatchesScopeSeg(const lang::ElaboratedInstance& inst, const RecordedXmrSegment& seg) noexcept {
+  if (seg.index.has_value() || seg.has_dynamic_index) {
+    return SegmentMatchesToken(seg, inst.inst_name);
+  }
+  if (inst.inst_name == seg.name || inst.module_name == seg.name ||
+      StripLibMangle(inst.module_name) == seg.name) {
+    return true;
+  }
+  if (const size_t dot = inst.inst_name.rfind('.'); dot != std::string::npos) {
+    return std::string_view(inst.inst_name).substr(dot + 1u) == seg.name;
+  }
+  return false;
+}
+
+template <typename EmitFn>
+bool MatchSignalsOnInstance(const lang::ElaboratedInstance& inst,
+                            std::span<const RecordedXmrSegment> rem, bool allow_gen_suffix,
+                            bool& saw_handle_access, EmitFn&& emit) {
+  if (rem.empty()) {
+    return false;
+  }
+  bool matched = false;
+  std::vector<std::string_view> s_toks;
+  auto check_list = [&](const std::vector<lang::ElaboratedSignal>& sigs) {
+    for (const lang::ElaboratedSignal& esig : sigs) {
+      SplitDotTokens(esig.name, s_toks);
+      const size_t m = s_toks.size();
+      if (m == 0u) {
+        continue;
+      }
+      auto try_match = [&](size_t tok_start) -> bool {
+        const size_t len = m - tok_start;
+        if (rem.size() < len) {
+          return false;
+        }
+        for (size_t t = 0u; t + 1u < len; ++t) {
+          if (!SegmentMatchesToken(rem[t], s_toks[tok_start + t])) {
+            return false;
+          }
+        }
+        if (rem[len - 1u].name != s_toks[m - 1u]) {
+          return false;
+        }
+        if (rem.size() > len) {
+          saw_handle_access |= IsHandleOrInterfaceType(esig.type);
+          // Only structs/unions have `.member` subfields; handles and plain scalars must not match.
+          if (IsHandleOrInterfaceType(esig.type) || esig.type.struct_fields.empty()) {
+            return false;
+          }
+        }
+        return true;
+      };
+      if (try_match(0u)) {
+        emit(&inst, esig.name);
+        matched = true;
+      } else if (allow_gen_suffix && m > 1u) {
+        for (size_t s = 1u; s < m; ++s) {
+          if (try_match(s)) {
+            emit(&inst, esig.name);
+            matched = true;
+            break;
+          }
+        }
+      }
+    }
+  };
+  check_list(inst.Ports());
+  check_list(inst.Signals());
+  if (!matched && rem.size() >= 2u && !rem[0].index.has_value() && !rem[0].has_dynamic_index) {
+    for (const lang::ClockingDecl* cb : inst.Body().clockings) {
+      if (cb != nullptr && cb->name == rem[0].name) {
+        emit(&inst, rem[1].name);
+        matched = true;
+        break;
+      }
+    }
+  }
+  return matched;
+}
+
+template <typename EmitFn>
+bool WalkDownElab(const lang::ElaboratedInstance& inst, std::span<const RecordedXmrSegment> segs,
+                  size_t seg_idx, bool allow_gen_suffix, bool& saw_handle_access, EmitFn&& emit) {
+  if (seg_idx >= segs.size()) {
+    return false;
+  }
+  bool matched = false;
+  std::vector<std::string_view> c_toks;
+  for (const lang::ElaboratedInstance& child : inst.children) {
+    SplitDotTokens(child.inst_name, c_toks);
+    const size_t k = c_toks.size();
+    if (k == 0u) {
+      continue;
+    }
+    auto try_child = [&](size_t tok_start) -> bool {
+      const size_t len = k - tok_start;
+      if (seg_idx + len >= segs.size()) {
+        return false;
+      }
+      for (size_t t = 0u; t < len; ++t) {
+        if (!SegmentMatchesToken(segs[seg_idx + t], c_toks[tok_start + t])) {
+          return false;
+        }
+      }
+      return true;
+    };
+    if (try_child(0u)) {
+      if (WalkDownElab(child, segs, seg_idx + k, false, saw_handle_access, emit)) {
+        matched = true;
+      }
+    } else if (allow_gen_suffix && seg_idx == 0u && k > 1u) {
+      for (size_t s = 1u; s < k; ++s) {
+        if (try_child(s)) {
+          if (WalkDownElab(child, segs, seg_idx + (k - s), false, saw_handle_access, emit)) {
+            matched = true;
+          }
+          break;
+        }
+      }
+    }
+  }
+  if (matched) {
+    return true;
+  }
+  return MatchSignalsOnInstance(inst, segs.subspan(seg_idx), allow_gen_suffix, saw_handle_access,
+                                emit);
+}
+
+template <typename EmitFn>
+bool TryWalkWithGenPrefix(const lang::ElaboratedInstance& inst, std::string_view gen_pfx,
+                          std::span<const RecordedXmrSegment> segs, bool try_unprefixed,
+                          bool& saw_handle_access, EmitFn&& emit) {
+  std::vector<std::string_view> p_toks;
+  while (!gen_pfx.empty()) {
+    SplitDotTokens(gen_pfx, p_toks);
+    std::vector<RecordedXmrSegment> prefixed;
+    prefixed.reserve(p_toks.size() + segs.size());
+    for (std::string_view pt : p_toks) {
+      prefixed.push_back(ParseConcreteToken(pt));
+    }
+    prefixed.insert(prefixed.end(), segs.begin(), segs.end());
+    if (WalkDownElab(inst, prefixed, 0u, false, saw_handle_access, emit)) {
+      return true;
+    }
+    const size_t dot = gen_pfx.rfind('.');
+    gen_pfx = (dot == std::string_view::npos) ? std::string_view{} : gen_pfx.substr(0u, dot);
+  }
+  return try_unprefixed && WalkDownElab(inst, segs, 0u, false, saw_handle_access, emit);
+}
+
+bool StructFieldsEqual(std::span<const ir::StructFieldInfo> psig_fields,
                        const std::vector<lang::ResolvedStructField>& port_fields) noexcept {
   if (psig_fields.size() != port_fields.size()) {
     return false;
@@ -44,6 +278,183 @@ bool StructFieldsEqual(const std::vector<ir::StructFieldInfo>& psig_fields,
 
 }  // namespace
 
+void ResolvePortCollapseXmrs(const lang::ElaboratedDesign& elab, PortCollapseAnalysis& analysis) {
+  if (analysis.recorded_xmrs.empty()) {
+    return;
+  }
+  std::sort(analysis.recorded_xmrs.begin(), analysis.recorded_xmrs.end());
+  analysis.recorded_xmrs.erase(
+      std::unique(analysis.recorded_xmrs.begin(), analysis.recorded_xmrs.end()),
+      analysis.recorded_xmrs.end());
+
+  struct ModInstGroup {
+    std::vector<const lang::ElaboratedInstance*> insts;
+    const lang::CanonicalInstanceBody* first_body = nullptr;
+    bool all_same_body = true;
+    bool any_has_children = false;
+  };
+  std::unordered_map<const lang::ModuleDecl*, ModInstGroup> insts_by_mod;
+  std::unordered_map<const lang::ElaboratedInstance*, const lang::ElaboratedInstance*> parent_of;
+  auto index_tree = [&](auto&& self, const lang::ElaboratedInstance& inst,
+                        const lang::ElaboratedInstance* parent) -> void {
+    parent_of.emplace(&inst, parent);
+    if (inst.decl != nullptr) {
+      ModInstGroup& grp = insts_by_mod[inst.decl];
+      if (grp.insts.empty()) {
+        grp.first_body = inst.canonical_body.get();
+      } else if (grp.first_body != inst.canonical_body.get()) {
+        grp.all_same_body = false;
+      }
+      grp.any_has_children |= !inst.children.empty();
+      grp.insts.push_back(&inst);
+    }
+    for (const lang::ElaboratedInstance& ch : inst.children) {
+      self(self, ch, &inst);
+    }
+  };
+  for (const lang::ElaboratedInstance& root : elab.roots) {
+    index_tree(index_tree, root, nullptr);
+  }
+
+  for (const RecordedXmrTarget& target : analysis.recorded_xmrs) {
+    if (target.segments.empty()) {
+      continue;
+    }
+    auto emit_inst = [&](const lang::ElaboratedInstance* inst, const std::string& sig) {
+      InsertMapByKind(target.kind, analysis.forced_inst_signals, analysis.xmr_written_inst_signals,
+                      analysis.clocking_inst_signals, inst, sig);
+    };
+    auto emit_fallback = [&]() {
+      const std::string& leaf = target.segments.back().name;
+      if (leaf.empty()) {
+        return;
+      }
+      if (target.kind == PortCollapseXmrKind::kForce) {
+        analysis.forced_xmr_leaf_names.insert(leaf);
+        analysis.xmr_written_leaf_names.insert(leaf);
+      } else {
+        (target.kind == PortCollapseXmrKind::kWrite ? analysis.xmr_written_leaf_names
+                                                    : analysis.clocking_xmr_leaf_names)
+            .insert(leaf);
+      }
+    };
+
+    bool saw_handle = false;
+    auto resolve_from_roots = [&]() -> bool {
+      bool ok = false;
+      for (const lang::ElaboratedInstance& root : elab.roots) {
+        if (MatchesScopeSeg(root, target.segments[0]) &&
+            WalkDownElab(root, target.segments, 1u, false, saw_handle, emit_inst)) {
+          ok = true;
+        }
+      }
+      return ok;
+    };
+
+    if (target.is_rooted || target.owner_mod == nullptr) {
+      if (!resolve_from_roots() || saw_handle) {
+        emit_fallback();
+      }
+      continue;
+    }
+
+    const auto git = insts_by_mod.find(target.owner_mod);
+    if (git == insts_by_mod.end() || git->second.insts.empty()) {
+      continue;
+    }
+    const ModInstGroup& grp = git->second;
+
+    // Fast path: purely local struct/signal access inside a leaf module.
+    if (grp.all_same_body && !grp.any_has_children && !target.in_generate) {
+      bool local_handle = false;
+      std::string local_sig;
+      const bool is_local = MatchSignalsOnInstance(
+          *grp.insts[0], target.segments, false, local_handle,
+          [&](const lang::ElaboratedInstance*, const std::string& sig) { local_sig = sig; });
+      if (is_local && !local_handle && !local_sig.empty()) {
+        InsertMapByKind(target.kind, analysis.forced_local_names, analysis.body_written_local_names,
+                        analysis.clocking_local_names, target.owner_mod, local_sig);
+        continue;
+      }
+    }
+
+    bool any_resolved = false;
+    bool need_root_fallback = false;
+    std::unordered_map<UpMemoKey, bool, UpMemoHash> up_memo;
+    std::unordered_set<const lang::ElaboratedInstance*> failed_unprefixed;
+    std::vector<UpMemoKey> up_visited;
+    for (const lang::ElaboratedInstance* owner_inst : grp.insts) {
+      // 1. Direct downward (or local struct) lookup from owner instance.
+      auto emit_down = [&](const lang::ElaboratedInstance* inst, const std::string& sig) {
+        if (inst == owner_inst && target.kind == PortCollapseXmrKind::kWrite &&
+            sig.find('.') == std::string::npos) {
+          analysis.body_written_local_names[target.owner_mod].insert(sig);
+          return;
+        }
+        emit_inst(inst, sig);
+      };
+      if (WalkDownElab(*owner_inst, target.segments, 0u, target.in_generate, saw_handle,
+                       emit_down)) {
+        any_resolved = true;
+        continue;
+      }
+      // 2. Upward search through enclosing instance chain (IEEE 1800-2023 §23.8), memoized per
+      //    `(walk, prev_gen_pfx)` so shared ancestors are searched at most once per target.
+      bool found_up = false;
+      up_visited.clear();
+      const lang::ElaboratedInstance* walk = owner_inst;
+      std::string_view prev_gen_pfx;
+      for (uint32_t guard = 0u; guard < 128u && walk != nullptr; ++guard) {
+        if (walk != owner_inst) {
+          if (const auto mit = up_memo.find(UpMemoKey{walk, prev_gen_pfx}); mit != up_memo.end()) {
+            found_up = mit->second;
+            break;
+          }
+          up_visited.push_back(UpMemoKey{walk, prev_gen_pfx});
+        }
+        if (MatchesScopeSeg(*walk, target.segments[0]) && !failed_unprefixed.contains(walk) &&
+            WalkDownElab(*walk, target.segments, 1u, false, saw_handle, emit_inst)) {
+          found_up = true;
+        }
+        if (!found_up && walk != owner_inst) {
+          const bool try_unprefixed = !failed_unprefixed.contains(walk);
+          if (TryWalkWithGenPrefix(*walk, prev_gen_pfx, target.segments, try_unprefixed, saw_handle,
+                                   emit_inst)) {
+            found_up = true;
+          } else {
+            failed_unprefixed.insert(walk);
+          }
+        }
+        if (found_up) {
+          break;
+        }
+        const size_t dot = walk->inst_name.rfind('.');
+        prev_gen_pfx = (dot == std::string::npos)
+                           ? std::string_view{}
+                           : std::string_view(walk->inst_name).substr(0u, dot);
+        const auto pit = parent_of.find(walk);
+        walk = (pit != parent_of.end()) ? pit->second : nullptr;
+      }
+      for (const UpMemoKey& k : up_visited) {
+        up_memo.emplace(k, found_up);
+      }
+      if (found_up) {
+        any_resolved = true;
+      } else {
+        need_root_fallback = true;
+      }
+    }
+    // 3. Top-level root module/instance name (IEEE 1800-2023 §23.6) — at most once per target.
+    if (need_root_fallback && resolve_from_roots()) {
+      any_resolved = true;
+    }
+    if (!any_resolved || saw_handle) {
+      emit_fallback();
+    }
+  }
+  analysis.recorded_xmrs.clear();
+}
+
 bool Lowerer::HasPortDelayToken(SourceLoc name_loc) const noexcept {
   if (!name_loc.IsKnown() || tokens_.empty()) {
     return false;
@@ -59,16 +470,13 @@ bool Lowerer::HasPortDelayToken(SourceLoc name_loc) const noexcept {
     if (prev.kind == lang::TokenKind::kRParen) {
       ++paren_depth;
     } else if (prev.kind == lang::TokenKind::kLParen) {
-      if (paren_depth == 0) {
+      if (paren_depth-- == 0) {
         break;
       }
-      --paren_depth;
     } else if (prev.kind == lang::TokenKind::kRBracket) {
       ++bracket_depth;
-    } else if (prev.kind == lang::TokenKind::kLBracket) {
-      if (bracket_depth > 0) {
-        --bracket_depth;
-      }
+    } else if (prev.kind == lang::TokenKind::kLBracket && bracket_depth > 0) {
+      --bracket_depth;
     } else if (paren_depth == 0 && bracket_depth == 0) {
       if (prev.kind == lang::TokenKind::kHash || prev.text == "#") {
         return true;
@@ -81,7 +489,6 @@ bool Lowerer::HasPortDelayToken(SourceLoc name_loc) const noexcept {
       }
     }
   }
-  // Also scan forward when `name_loc` points to the net/direction keyword before `#delay`.
   int fwd_paren = 0;
   int fwd_bracket = 0;
   const size_t fwd_end = std::min(tokens_.size(), lit->second + 32u);
@@ -90,16 +497,13 @@ bool Lowerer::HasPortDelayToken(SourceLoc name_loc) const noexcept {
     if (tok.kind == lang::TokenKind::kLParen) {
       ++fwd_paren;
     } else if (tok.kind == lang::TokenKind::kRParen) {
-      if (fwd_paren == 0) {
+      if (fwd_paren-- == 0) {
         break;
       }
-      --fwd_paren;
     } else if (tok.kind == lang::TokenKind::kLBracket) {
       ++fwd_bracket;
-    } else if (tok.kind == lang::TokenKind::kRBracket) {
-      if (fwd_bracket > 0) {
-        --fwd_bracket;
-      }
+    } else if (tok.kind == lang::TokenKind::kRBracket && fwd_bracket > 0) {
+      --fwd_bracket;
     } else if (fwd_paren == 0 && fwd_bracket == 0) {
       if (tok.kind == lang::TokenKind::kHash || tok.text == "#") {
         return true;
@@ -121,15 +525,33 @@ void Lowerer::PopulateChildWriterCounts(size_t ctx_idx) {
   if (ctx.elab == nullptr) {
     return;
   }
-  for (const lang::ElaboratedSignal& esig : ctx.elab->Signals()) {
-    if (esig.init_expr != nullptr) {
-      ctx.signals_with_init.insert(esig.name);
+  auto record_init = [&](const lang::ElaboratedSignal& esig) {
+    if (esig.init_expr == nullptr) {
+      return;
     }
+    ctx.signals_with_init.insert(esig.name);
+    if (ConvertNetKind(esig.type.net_kind) != NetKind::kVar) {
+      return;
+    }
+    uint8_t mask = kPortEventAny | kPortEventPosedge | kPortEventNegedge;
+    if (const auto val = TryParsePortCollapseIndex(esig.init_expr); val.has_value()) {
+      const bool lsb_one = (static_cast<uint64_t>(*val) & 1u) != 0u;
+      mask = esig.type.four_state
+                 ? static_cast<uint8_t>(kPortEventAny |
+                                        (lsb_one ? kPortEventPosedge : kPortEventNegedge))
+                 : (*val == 0
+                        ? uint8_t{0u}
+                        : static_cast<uint8_t>(kPortEventAny | (lsb_one ? kPortEventPosedge : 0u)));
+    }
+    if (mask != 0u) {
+      ctx.init_var_edge_mask[esig.name] = mask;
+    }
+  };
+  for (const lang::ElaboratedSignal& esig : ctx.elab->Signals()) {
+    record_init(esig);
   }
   for (const lang::ElaboratedSignal& esig : ctx.elab->Ports()) {
-    if (esig.init_expr != nullptr) {
-      ctx.signals_with_init.insert(esig.name);
-    }
+    record_init(esig);
   }
   for (const lang::ElaboratedInstance& child : ctx.elab->children) {
     if (child.inst_ast == nullptr) {
@@ -148,7 +570,7 @@ void Lowerer::PopulateChildWriterCounts(size_t ctx_idx) {
         ctx.child_non_input_port_writers[cport.name] += 1u;
       } else {
         std::unordered_set<std::string> touched;
-        CollectAllPlainIdents(pit->second.expr, touched, &port_collapse_.xmr_written_leaf_names);
+        CollectAllPlainIdents(pit->second.expr, touched);
         for (const std::string& id : touched) {
           ctx.child_non_input_port_writers[id] += 1u;
         }
@@ -209,9 +631,12 @@ bool Lowerer::TryCollapsePort(size_t ctx_idx, size_t parent_ctx_idx,
   if (port_collapse_.forced_xmr_leaf_names.contains(eff_port.name) ||
       port_collapse_.xmr_written_leaf_names.contains(eff_port.name) ||
       port_collapse_.clocking_xmr_leaf_names.contains(eff_port.name) ||
-      MapHasModName(port_collapse_.has_strength_or_delay, inst.decl, eff_port.name) ||
-      MapHasModName(port_collapse_.forced_local_names, inst.decl, eff_port.name) ||
-      MapHasModName(port_collapse_.clocking_local_names, inst.decl, eff_port.name)) {
+      MapHasKeyName(port_collapse_.forced_inst_signals, ctx.elab, eff_port.name) ||
+      MapHasKeyName(port_collapse_.xmr_written_inst_signals, ctx.elab, eff_port.name) ||
+      MapHasKeyName(port_collapse_.clocking_inst_signals, ctx.elab, eff_port.name) ||
+      MapHasKeyName(port_collapse_.has_strength_or_delay, inst.decl, eff_port.name) ||
+      MapHasKeyName(port_collapse_.forced_local_names, inst.decl, eff_port.name) ||
+      MapHasKeyName(port_collapse_.clocking_local_names, inst.decl, eff_port.name)) {
     return false;
   }
 
@@ -275,7 +700,7 @@ bool Lowerer::TryCollapsePort(size_t ctx_idx, size_t parent_ctx_idx,
   if (psig.enum_id.has_value() && psig.enum_id != RegisterEnumType(eff_port.type)) {
     return false;
   }
-  if (!StructFieldsEqual(psig.struct_fields, eff_port.type.struct_fields)) {
+  if (!StructFieldsEqual(psig.StructFields(), eff_port.type.struct_fields)) {
     return false;
   }
 
@@ -283,9 +708,29 @@ bool Lowerer::TryCollapsePort(size_t ctx_idx, size_t parent_ctx_idx,
   if (eff_port.port_dir == lang::PortDir::kInput) {
     // Input predicate 5: strictly read-only in child.
     if (ctx.child_non_input_port_writers.contains(eff_port.name) ||
-        MapHasModName(port_collapse_.body_written_local_names, inst.decl, eff_port.name) ||
-        MapHasModName(port_collapse_.child_written_local_names, inst.decl, eff_port.name)) {
+        MapHasKeyName(port_collapse_.body_written_local_names, inst.decl, eff_port.name) ||
+        MapHasKeyName(port_collapse_.child_written_local_names, inst.decl, eff_port.name)) {
       return false;
+    }
+    // Input predicate 6: preserve time-0 `DefaultInit -> init_expr` edge/level transitions
+    // (IEEE 1800-2023 §6.8 / Table 9-2) when the backing variable has a declaration initializer
+    // and this input port is sensitive to a matching edge/event in `inst.decl`.
+    if (psig.scope.IsValid() && psig.scope.Index() < scopes_.size() &&
+        scopes_[psig.scope.Index()].scope_id == psig.scope) {
+      const auto& init_map = scopes_[psig.scope.Index()].init_var_edge_mask;
+      if (const auto iit = init_map.find(psig.name); iit != init_map.end() && iit->second != 0u) {
+        uint8_t port_edges =
+            port_collapse_.modules_with_star_event.contains(inst.decl) ? kPortEventAny : 0u;
+        if (const auto mit = port_collapse_.event_sensitive_local_edges.find(inst.decl);
+            mit != port_collapse_.event_sensitive_local_edges.end()) {
+          if (const auto eit = mit->second.find(eff_port.name); eit != mit->second.end()) {
+            port_edges |= eit->second;
+          }
+        }
+        if ((iit->second & port_edges) != 0u) {
+          return false;
+        }
+      }
     }
   } else {
     // Output predicate 5: exact net_kind match so CheckProceduralTarget stays 100% sound.
@@ -294,15 +739,24 @@ bool Lowerer::TryCollapsePort(size_t ctx_idx, size_t parent_ctx_idx,
     }
     // Output predicate 6: parent signal not forced, no XMR/clocking ref, no net delay/strength,
     // no parent-body writer/init/input/inout, and strictly single child output writer.
+    const bool psig_has_gen_name = (psig.scope == pctx.scope_id && psig.name != parent_name);
     if (port_collapse_.forced_xmr_leaf_names.contains(parent_name) ||
         port_collapse_.xmr_written_leaf_names.contains(parent_name) ||
         port_collapse_.clocking_xmr_leaf_names.contains(parent_name) ||
+        MapHasKeyName(port_collapse_.forced_inst_signals, pctx.elab, parent_name) ||
+        MapHasKeyName(port_collapse_.xmr_written_inst_signals, pctx.elab, parent_name) ||
+        MapHasKeyName(port_collapse_.clocking_inst_signals, pctx.elab, parent_name) ||
+        (psig_has_gen_name &&
+         (MapHasKeyName(port_collapse_.forced_inst_signals, pctx.elab, psig.name) ||
+          MapHasKeyName(port_collapse_.xmr_written_inst_signals, pctx.elab, psig.name) ||
+          MapHasKeyName(port_collapse_.clocking_inst_signals, pctx.elab, psig.name))) ||
         HasPortDelayToken(psig.loc) ||
-        MapHasModName(port_collapse_.has_strength_or_delay, parent_inst.decl, parent_name) ||
+        MapHasKeyName(port_collapse_.has_strength_or_delay, parent_inst.decl, parent_name) ||
         pctx.signals_with_init.contains(parent_name) ||
-        MapHasModName(port_collapse_.forced_local_names, parent_inst.decl, parent_name) ||
-        MapHasModName(port_collapse_.body_written_local_names, parent_inst.decl, parent_name) ||
-        MapHasModName(port_collapse_.clocking_local_names, parent_inst.decl, parent_name)) {
+        (psig_has_gen_name && pctx.signals_with_init.contains(psig.name)) ||
+        MapHasKeyName(port_collapse_.forced_local_names, parent_inst.decl, parent_name) ||
+        MapHasKeyName(port_collapse_.body_written_local_names, parent_inst.decl, parent_name) ||
+        MapHasKeyName(port_collapse_.clocking_local_names, parent_inst.decl, parent_name)) {
       return false;
     }
     for (const lang::ElaboratedSignal& pp : parent_inst.Ports()) {
@@ -328,7 +782,7 @@ bool Lowerer::TryCollapsePort(size_t ctx_idx, size_t parent_ctx_idx,
   design_.signal_aliases.push_back(ir::SimSignalAlias{
       .scope = ctx.scope_id,
       .name = eff_port.name,
-      .full_path = child_sc.full_path + "." + eff_port.name,
+      .full_path = JoinHierPath(child_sc.full_path, eff_port.name),
       .target = psig_id,
       .net_kind = child_nk,
       .is_port = true,

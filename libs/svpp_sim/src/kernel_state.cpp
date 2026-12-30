@@ -556,26 +556,16 @@ void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t li
   }
 }
 
-void Kernel::Impl::ScheduleClockingSkewWrite(const ir::SimDesign& design, StateBuffer& state,
-                                             SignalId sig, Logic4 val, uint64_t delay, uint64_t now,
-                                             ProcessId driver) {
-  const uint64_t target_time = (delay > std::numeric_limits<uint64_t>::max() - now)
-                                   ? std::numeric_limits<uint64_t>::max()
-                                   : (now + delay);
-  time_wheel[target_time].EnsureExtras().ext_callbacks.emplace_back(
-      [this, &design, &state, sig, v = std::move(val), driver]() {
-        CommitSignalWrite(design, state, sig, v, driver);
-      });
-}
-
 ir::HvlKind Kernel::Impl::ResolveLvalHvlKind(const ir::SimDesign& design,
                                              const ir::IrLvalue& lv) const noexcept {
   if (lv.hvl_kind != ir::HvlKind::kNone) {
     return lv.hvl_kind;
   }
-  if (const auto* sl = std::get_if<ir::SignalLval>(&lv.target);
-      sl != nullptr && sl->signal.Index() < design.signals.size()) {
-    return design.signals[sl->signal.Index()].hvl_kind;
+  if (const auto* sl = std::get_if<ir::SignalLval>(&lv.target); sl != nullptr) {
+    const SignalId rs = ResolveActiveSignal(sl->signal);
+    if (rs.IsValid() && rs.Index() < design.signals.size()) {
+      return design.signals[rs.Index()].hvl_kind;
+    }
   }
   if (const auto* ll = std::get_if<ir::LocalLval>(&lv.target);
       ll != nullptr && current_local_metas_ != nullptr && ll->slot < current_local_metas_->size()) {

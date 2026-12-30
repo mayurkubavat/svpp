@@ -20,6 +20,63 @@ void Lowerer::FinalizeProcessSensitivities() {
     }
   }
 
+  // 1b. Collect template-relative read/write slots ONCE per `ProcessTemplate`.
+  for (ir::ProcessTemplate& tmpl : design_.process_templates) {
+    std::vector<SignalId> raw_reads;
+    std::vector<ArrayId> raw_arr_reads;
+    std::vector<SignalId> raw_writes;
+    std::vector<ArrayId> raw_arr_writes;
+    if (tmpl.cont_rhs != nullptr) {
+      CollectExprReads(*tmpl.cont_rhs, raw_reads, &sub_reads, &raw_arr_reads, &sub_array_reads);
+    }
+    if (tmpl.body != nullptr) {
+      CollectStmtReads(*tmpl.body, raw_reads, &sub_reads, &raw_arr_reads, &sub_array_reads);
+      CollectStmtWrites(*tmpl.body, raw_writes, &raw_arr_writes);
+    }
+    tmpl.read_sig_slots.clear();
+    for (SignalId s : raw_reads) {
+      if (ir::IsTemplateSignalSlot(s)) {
+        tmpl.read_sig_slots.push_back(ir::TemplateSignalSlotIndex(s));
+      }
+    }
+    std::ranges::sort(tmpl.read_sig_slots);
+    tmpl.read_sig_slots.erase(std::ranges::unique(tmpl.read_sig_slots).begin(),
+                              tmpl.read_sig_slots.end());
+
+    tmpl.read_arr_slots.clear();
+    for (ArrayId a : raw_arr_reads) {
+      if (ir::IsTemplateArraySlot(a)) {
+        tmpl.read_arr_slots.push_back(ir::TemplateArraySlotIndex(a));
+      }
+    }
+    std::ranges::sort(tmpl.read_arr_slots);
+    tmpl.read_arr_slots.erase(std::ranges::unique(tmpl.read_arr_slots).begin(),
+                              tmpl.read_arr_slots.end());
+
+    tmpl.write_sig_slots.clear();
+    if (tmpl.cont_net_width > 0u) {
+      tmpl.write_sig_slots.push_back(tmpl.cont_net_target_slot);
+    }
+    for (SignalId s : raw_writes) {
+      if (ir::IsTemplateSignalSlot(s)) {
+        tmpl.write_sig_slots.push_back(ir::TemplateSignalSlotIndex(s));
+      }
+    }
+    std::ranges::sort(tmpl.write_sig_slots);
+    tmpl.write_sig_slots.erase(std::ranges::unique(tmpl.write_sig_slots).begin(),
+                               tmpl.write_sig_slots.end());
+
+    tmpl.write_arr_slots.clear();
+    for (ArrayId a : raw_arr_writes) {
+      if (ir::IsTemplateArraySlot(a)) {
+        tmpl.write_arr_slots.push_back(ir::TemplateArraySlotIndex(a));
+      }
+    }
+    std::ranges::sort(tmpl.write_arr_slots);
+    tmpl.write_arr_slots.erase(std::ranges::unique(tmpl.write_arr_slots).begin(),
+                               tmpl.write_arr_slots.end());
+  }
+
   // 2. Populate `read_signals`, `read_arrays`, `write_signals`, and sensitivity lists for
   // continuous assigns, gates, and always_comb.
   for (ir::SimProcess& proc : design_.processes) {
@@ -27,42 +84,72 @@ void Lowerer::FinalizeProcessSensitivities() {
     std::vector<ArrayId> array_reads;
     std::vector<SignalId> writes;
     std::vector<ArrayId> array_writes;
-    if (proc.cont_rhs != nullptr) {
-      CollectExprReads(*proc.cont_rhs, reads, &sub_reads, &array_reads, &sub_array_reads);
-    }
-    if (proc.cont_net_target.has_value() && proc.cont_net_target->net.IsValid() &&
-        proc.cont_net_target->net.Index() < design_.nets.size()) {
-      const SignalId s = design_.nets[proc.cont_net_target->net.Index()].signal;
-      if (s.IsValid()) {
-        writes.push_back(s);
+    if (proc.template_id.IsValid() && proc.template_id.Index() < design_.process_templates.size()) {
+      const ir::ProcessTemplate& tmpl = design_.process_templates[proc.template_id.Index()];
+      const auto sig_tbl = design_.ProcessSigTable(proc);
+      const auto arr_tbl = design_.ProcessArrTable(proc);
+      reads.reserve(tmpl.read_sig_slots.size());
+      for (uint32_t slot : tmpl.read_sig_slots) {
+        if (slot < sig_tbl.size() && sig_tbl[slot].IsValid()) {
+          reads.push_back(sig_tbl[slot]);
+        }
       }
-    }
-    if (proc.gate_spec.has_value()) {
-      const auto& gs = *proc.gate_spec;
-      if (gs.data_expr != nullptr) {
-        CollectExprReads(*gs.data_expr, reads, &sub_reads, &array_reads, &sub_array_reads);
+      array_reads.reserve(tmpl.read_arr_slots.size());
+      for (uint32_t slot : tmpl.read_arr_slots) {
+        if (slot < arr_tbl.size() && arr_tbl[slot].IsValid()) {
+          array_reads.push_back(arr_tbl[slot]);
+        }
       }
-      if (gs.ctrl_expr != nullptr) {
-        CollectExprReads(*gs.ctrl_expr, reads, &sub_reads, &array_reads, &sub_array_reads);
+      writes.reserve(tmpl.write_sig_slots.size());
+      for (uint32_t slot : tmpl.write_sig_slots) {
+        if (slot < sig_tbl.size() && sig_tbl[slot].IsValid()) {
+          writes.push_back(sig_tbl[slot]);
+        }
       }
-      for (const ir::IrExprPtr& ex : gs.extra_inputs) {
-        CollectExprReads(*ex, reads, &sub_reads, &array_reads, &sub_array_reads);
+      array_writes.reserve(tmpl.write_arr_slots.size());
+      for (uint32_t slot : tmpl.write_arr_slots) {
+        if (slot < arr_tbl.size() && arr_tbl[slot].IsValid()) {
+          array_writes.push_back(arr_tbl[slot]);
+        }
       }
-      if (const auto& dt = gs.direct_target; dt.has_value()) {
-        CollectLvalWrites(*dt, writes);
+    } else {
+      if (proc.cont_rhs != nullptr) {
+        CollectExprReads(*proc.cont_rhs, reads, &sub_reads, &array_reads, &sub_array_reads);
       }
-      if (const auto& nt = gs.net_target; nt.has_value()) {
-        if (nt->net.IsValid() && nt->net.Index() < design_.nets.size()) {
-          const SignalId s = design_.nets[nt->net.Index()].signal;
-          if (s.IsValid()) {
-            writes.push_back(s);
+      if (proc.cont_net_target.has_value() && proc.cont_net_target->net.IsValid() &&
+          proc.cont_net_target->net.Index() < design_.nets.size()) {
+        const SignalId s = design_.nets[proc.cont_net_target->net.Index()].signal;
+        if (s.IsValid()) {
+          writes.push_back(s);
+        }
+      }
+      if (proc.gate_spec.has_value()) {
+        const auto& gs = *proc.gate_spec;
+        if (gs.data_expr != nullptr) {
+          CollectExprReads(*gs.data_expr, reads, &sub_reads, &array_reads, &sub_array_reads);
+        }
+        if (gs.ctrl_expr != nullptr) {
+          CollectExprReads(*gs.ctrl_expr, reads, &sub_reads, &array_reads, &sub_array_reads);
+        }
+        for (const ir::IrExprPtr& ex : gs.extra_inputs) {
+          CollectExprReads(*ex, reads, &sub_reads, &array_reads, &sub_array_reads);
+        }
+        if (const auto& dt = gs.direct_target; dt.has_value()) {
+          CollectLvalWrites(*dt, writes);
+        }
+        if (const auto& nt = gs.net_target; nt.has_value()) {
+          if (nt->net.IsValid() && nt->net.Index() < design_.nets.size()) {
+            const SignalId s = design_.nets[nt->net.Index()].signal;
+            if (s.IsValid()) {
+              writes.push_back(s);
+            }
           }
         }
       }
-    }
-    if (proc.body != nullptr) {
-      CollectStmtReads(*proc.body, reads, &sub_reads, &array_reads, &sub_array_reads);
-      CollectStmtWrites(*proc.body, writes, &array_writes);
+      if (proc.body != nullptr) {
+        CollectStmtReads(*proc.body, reads, &sub_reads, &array_reads, &sub_array_reads);
+        CollectStmtWrites(*proc.body, writes, &array_writes);
+      }
     }
     std::ranges::sort(reads);
     reads.erase(std::ranges::unique(reads).begin(), reads.end());

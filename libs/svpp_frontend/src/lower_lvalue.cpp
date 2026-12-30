@@ -139,6 +139,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
           const ir::SimClassDef& wc = design_.classes[walk.Index()];
           if (const auto sfit = wc.static_fields.find(key); sfit != wc.static_fields.end()) {
+            MarkNonLocalRef();
             const ir::SimSignal& s = design_.signals[sfit->second.Index()];
             return ir::IrLvalue{
                 .target = ir::SignalLval{.signal = sfit->second, .slice = std::nullopt},
@@ -169,6 +170,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       // IEEE 1800-2023 §8.9: Static property written via an object handle (`obj.static_prop = v`).
       if (const auto sfit = cdef->static_fields.find(mem->member);
           sfit != cdef->static_fields.end()) {
+        MarkNonLocalRef();
         const ir::SimSignal& s = design_.signals[sfit->second.Index()];
         return ir::IrLvalue{
             .target = ir::SignalLval{.signal = sfit->second, .slice = std::nullopt},
@@ -641,6 +643,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         };
       }
       if (const auto stit = fb->static_signals.find(id->name); stit != fb->static_signals.end()) {
+        MarkNonLocalRef();
         return make_sig_lv(stit->second);
       }
     }
@@ -664,6 +667,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto sfit = cdef.static_fields.find(id->name); sfit != cdef.static_fields.end()) {
         SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(cdef, id->name, true, fb, expr.loc));
+        MarkNonLocalRef();
         return make_sig_lv(sfit->second);
       }
       if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
@@ -688,6 +692,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           enc_sf.has_value()) {
         SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(design_.classes[enc_sf->first.Index()], id->name,
                                                    false, fb, expr.loc));
+        MarkNonLocalRef();
         return make_sig_lv(enc_sf->second);
       }
     }

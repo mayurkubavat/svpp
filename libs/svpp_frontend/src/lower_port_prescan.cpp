@@ -17,151 +17,195 @@ namespace svpp::frontend::detail {
 
 namespace {
 
+struct PrescanCtx {
+  const lang::ModuleDecl* owner_mod = nullptr;
+  bool in_generate = false;
+};
+
 bool IsExternalBackdoorCallName(std::string_view name) noexcept {
   return name == "$sdf_annotate" || name == "uvm_hdl_force" || name == "uvm_hdl_deposit" ||
          name == "uvm_hdl_force_time";
 }
 
-/// Collects all plain unqualified root identifiers referenced anywhere inside an lvalue expression
-/// and records every hierarchical `MemberExpr::member` leaf into `analysis.xmr_written_leaf_names`.
-void CollectWrittenRootIdents(const lang::Expr* expr, std::unordered_set<std::string>* local_out,
-                              PortCollapseAnalysis& analysis) {
+void InsertFallbackLeaf(std::string_view leaf, PortCollapseXmrKind kind,
+                        PortCollapseAnalysis& out) {
+  if (leaf.empty()) {
+    return;
+  }
+  const std::string key(leaf);
+  if (kind == PortCollapseXmrKind::kForce) {
+    out.forced_xmr_leaf_names.insert(key);
+    out.xmr_written_leaf_names.insert(key);
+  } else if (kind == PortCollapseXmrKind::kWrite) {
+    out.xmr_written_leaf_names.insert(key);
+  } else {
+    out.clocking_xmr_leaf_names.insert(key);
+  }
+}
+
+/// Records plain unqualified identifiers into `local_out` and structured hierarchical XMR targets
+/// into `out.recorded_xmrs` (falling back to terminal leaf only for unextractable member bases).
+void RecordTargetExpr(const lang::Expr* expr, PrescanCtx pctx, PortCollapseXmrKind kind,
+                      std::unordered_set<std::string>* local_out, PortCollapseAnalysis& out,
+                      bool walk_full_expr = false) {
   if (expr == nullptr) {
     return;
   }
+  if (const std::string_view leaf = FindTerminalXmrLeaf(expr); !leaf.empty()) {
+    RecordedXmrTarget tgt{
+        .owner_mod = pctx.owner_mod, .in_generate = pctx.in_generate, .kind = kind};
+    if (ExtractPortCollapseXmrChain(expr, tgt) && !tgt.segments.empty()) {
+      out.recorded_xmrs.push_back(std::move(tgt));
+    } else {
+      InsertFallbackLeaf(leaf, kind, out);
+    }
+    return;
+  }
+  auto rec = [&](const lang::Expr* e, bool full) {
+    RecordTargetExpr(e, pctx, kind, local_out, out, full);
+  };
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, lang::IdentExpr>) {
-          if (local_out != nullptr && node.package_scope.empty() && node.scope_chain.empty() &&
-              !node.name.empty()) {
-            local_out->insert(node.name);
+          if (node.package_scope.empty() && node.scope_chain.empty() && !node.name.empty()) {
+            if (local_out != nullptr) {
+              local_out->insert(node.name);
+            }
+            if (kind == PortCollapseXmrKind::kForce && pctx.owner_mod != nullptr) {
+              out.forced_local_names[pctx.owner_mod].insert(node.name);
+              out.body_written_local_names[pctx.owner_mod].insert(node.name);
+            }
           }
-        } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
-          if (!node.member.empty()) {
-            analysis.xmr_written_leaf_names.insert(node.member);
+        } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
+          rec(node.base.get(), walk_full_expr);
+          if (walk_full_expr) {
+            rec(node.index.get(), true);
           }
-          CollectWrittenRootIdents(node.base.get(), local_out, analysis);
-        } else if constexpr (std::is_same_v<T, lang::IndexExpr> ||
-                             std::is_same_v<T, lang::SliceExpr>) {
-          CollectWrittenRootIdents(node.base.get(), local_out, analysis);
+        } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
+          rec(node.base.get(), walk_full_expr);
+          if (walk_full_expr) {
+            rec(node.lhs.get(), true);
+            rec(node.rhs.get(), true);
+          }
         } else if constexpr (std::is_same_v<T, lang::ConcatExpr> ||
                              std::is_same_v<T, lang::StreamExpr>) {
           for (const auto& el : node.elements) {
-            CollectWrittenRootIdents(el.get(), local_out, analysis);
+            rec(el.get(), walk_full_expr);
           }
         } else if constexpr (std::is_same_v<T, lang::AssignPatternExpr>) {
           for (const auto& it : node.items) {
-            CollectWrittenRootIdents(it.value.get(), local_out, analysis);
+            rec(it.value.get(), walk_full_expr);
+          }
+        } else if constexpr (std::is_same_v<T, lang::ReplicateExpr>) {
+          if (walk_full_expr) {
+            rec(node.count.get(), true);
+            for (const auto& el : node.elements) {
+              rec(el.get(), true);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, lang::UnaryExpr> ||
+                             std::is_same_v<T, lang::CastExpr>) {
+          if (walk_full_expr) {
+            rec(node.operand.get(), true);
+          }
+        } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
+          if (walk_full_expr) {
+            rec(node.lhs.get(), true);
+            rec(node.rhs.get(), true);
+          }
+        } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
+          if (walk_full_expr) {
+            rec(node.cond.get(), true);
+            rec(node.then_expr.get(), true);
+            rec(node.else_expr.get(), true);
           }
         }
       },
       expr->node);
 }
 
-/// Records `force`/`release`/`assign`/`deassign` LHS targets (both local and hierarchical).
-void RecordForceLhs(const lang::Expr* expr, const lang::ModuleDecl* owner_mod,
-                    PortCollapseAnalysis& out) {
-  if (expr == nullptr) {
-    return;
-  }
-  std::visit(
-      [&](const auto& node) {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, lang::IdentExpr>) {
-          if (owner_mod != nullptr && node.package_scope.empty() && node.scope_chain.empty() &&
-              !node.name.empty()) {
-            out.forced_local_names[owner_mod].insert(node.name);
-            out.body_written_local_names[owner_mod].insert(node.name);
-          }
-        } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
-          if (!node.member.empty()) {
-            out.forced_xmr_leaf_names.insert(node.member);
-            out.xmr_written_leaf_names.insert(node.member);
-          }
-          RecordForceLhs(node.base.get(), owner_mod, out);
-        } else if constexpr (std::is_same_v<T, lang::IndexExpr> ||
-                             std::is_same_v<T, lang::SliceExpr>) {
-          RecordForceLhs(node.base.get(), owner_mod, out);
-        } else if constexpr (std::is_same_v<T, lang::ConcatExpr> ||
-                             std::is_same_v<T, lang::StreamExpr>) {
-          for (const auto& el : node.elements) {
-            RecordForceLhs(el.get(), owner_mod, out);
-          }
-        }
-      },
-      expr->node);
+void CollectWrittenRootIdents(const lang::Expr* expr, PrescanCtx pctx,
+                              std::unordered_set<std::string>* local_out,
+                              PortCollapseAnalysis& analysis) {
+  RecordTargetExpr(expr, pctx, PortCollapseXmrKind::kWrite, local_out, analysis, false);
 }
 
-void ScanExprForWrites(const lang::Expr* expr, const lang::ModuleDecl* owner_mod,
-                       PortCollapseAnalysis& out) {
+void RecordForceLhs(const lang::Expr* expr, PrescanCtx pctx, PortCollapseAnalysis& out) {
+  RecordTargetExpr(expr, pctx, PortCollapseXmrKind::kForce, nullptr, out, false);
+}
+
+void ScanExprForWrites(const lang::Expr* expr, PrescanCtx pctx, PortCollapseAnalysis& out) {
   if (expr == nullptr) {
     return;
   }
-  auto* local_dst = (owner_mod != nullptr) ? &out.body_written_local_names[owner_mod] : nullptr;
+  auto* local_dst =
+      (pctx.owner_mod != nullptr) ? &out.body_written_local_names[pctx.owner_mod] : nullptr;
+  auto scan = [&](const lang::Expr* e) { ScanExprForWrites(e, pctx, out); };
+  auto write = [&](const lang::Expr* e) { CollectWrittenRootIdents(e, pctx, local_dst, out); };
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
           if (node.op == lang::UnaryOp::kPreInc || node.op == lang::UnaryOp::kPreDec ||
               node.op == lang::UnaryOp::kPostInc || node.op == lang::UnaryOp::kPostDec) {
-            CollectWrittenRootIdents(node.operand.get(), local_dst, out);
+            write(node.operand.get());
           }
-          ScanExprForWrites(node.operand.get(), owner_mod, out);
+          scan(node.operand.get());
         } else if constexpr (std::is_same_v<T, lang::AssignExpr>) {
-          CollectWrittenRootIdents(node.lhs.get(), local_dst, out);
-          ScanExprForWrites(node.lhs.get(), owner_mod, out);
-          ScanExprForWrites(node.rhs.get(), owner_mod, out);
+          write(node.lhs.get());
+          scan(node.lhs.get());
+          scan(node.rhs.get());
         } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
-          ScanExprForWrites(node.lhs.get(), owner_mod, out);
-          ScanExprForWrites(node.rhs.get(), owner_mod, out);
+          scan(node.lhs.get());
+          scan(node.rhs.get());
         } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
-          ScanExprForWrites(node.cond.get(), owner_mod, out);
-          ScanExprForWrites(node.then_expr.get(), owner_mod, out);
-          ScanExprForWrites(node.else_expr.get(), owner_mod, out);
+          scan(node.cond.get());
+          scan(node.then_expr.get());
+          scan(node.else_expr.get());
         } else if constexpr (std::is_same_v<T, lang::InsideExpr>) {
-          ScanExprForWrites(node.value.get(), owner_mod, out);
+          scan(node.value.get());
           for (const auto& r : node.ranges) {
-            ScanExprForWrites(r.low.get(), owner_mod, out);
-            ScanExprForWrites(r.high.get(), owner_mod, out);
+            scan(r.low.get());
+            scan(r.high.get());
           }
         } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
-          ScanExprForWrites(node.base.get(), owner_mod, out);
-          ScanExprForWrites(node.index.get(), owner_mod, out);
+          scan(node.base.get());
+          scan(node.index.get());
         } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
-          ScanExprForWrites(node.base.get(), owner_mod, out);
-          ScanExprForWrites(node.lhs.get(), owner_mod, out);
-          ScanExprForWrites(node.rhs.get(), owner_mod, out);
+          scan(node.base.get());
+          scan(node.lhs.get());
+          scan(node.rhs.get());
         } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
-          ScanExprForWrites(node.base.get(), owner_mod, out);
+          scan(node.base.get());
         } else if constexpr (std::is_same_v<T, lang::ConcatExpr> ||
                              std::is_same_v<T, lang::StreamExpr>) {
           for (const auto& el : node.elements) {
-            ScanExprForWrites(el.get(), owner_mod, out);
+            scan(el.get());
           }
         } else if constexpr (std::is_same_v<T, lang::ReplicateExpr>) {
-          ScanExprForWrites(node.count.get(), owner_mod, out);
+          scan(node.count.get());
           for (const auto& el : node.elements) {
-            ScanExprForWrites(el.get(), owner_mod, out);
+            scan(el.get());
           }
         } else if constexpr (std::is_same_v<T, lang::AssignPatternExpr>) {
           for (const auto& it : node.items) {
-            ScanExprForWrites(it.value.get(), owner_mod, out);
+            scan(it.value.get());
           }
         } else if constexpr (std::is_same_v<T, lang::CastExpr>) {
-          ScanExprForWrites(node.operand.get(), owner_mod, out);
+          scan(node.operand.get());
         } else if constexpr (std::is_same_v<T, lang::NewExpr>) {
-          ScanExprForWrites(node.array_size.get(), owner_mod, out);
+          scan(node.array_size.get());
           for (const auto& a : node.args) {
-            ScanExprForWrites(a.get(), owner_mod, out);
+            scan(a.get());
           }
         } else if constexpr (std::is_same_v<T, lang::TaggedExpr>) {
-          ScanExprForWrites(node.value.get(), owner_mod, out);
+          scan(node.value.get());
         } else if constexpr (std::is_same_v<T, lang::MatchesExpr>) {
-          ScanExprForWrites(node.expr.get(), owner_mod, out);
-          ScanExprForWrites(node.literal_pat.get(), owner_mod, out);
+          scan(node.expr.get());
+          scan(node.literal_pat.get());
         } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
-          ScanExprForWrites(node.callee.get(), owner_mod, out);
+          scan(node.callee.get());
           if (node.callee != nullptr) {
             if (const auto* cid = std::get_if<lang::IdentExpr>(&node.callee->node);
                 cid != nullptr) {
@@ -172,21 +216,21 @@ void ScanExprForWrites(const lang::Expr* expr, const lang::ModuleDecl* owner_mod
               if (fn == "$cast" || fn == "$fgets" || fn == "$fread" || fn == "$random" ||
                   fn == "$sformat" || fn == "$swrite" || fn.starts_with("$dist_")) {
                 if (!node.args.empty()) {
-                  CollectWrittenRootIdents(node.args[0].get(), local_dst, out);
+                  write(node.args[0].get());
                 }
               } else if (fn == "$value$plusargs" || fn == "$ferror") {
                 if (node.args.size() >= 2u) {
-                  CollectWrittenRootIdents(node.args[1].get(), local_dst, out);
+                  write(node.args[1].get());
                 }
               } else if (fn == "$sscanf" || fn == "$fscanf") {
                 for (size_t i = 2u; i < node.args.size(); ++i) {
-                  CollectWrittenRootIdents(node.args[i].get(), local_dst, out);
+                  write(node.args[i].get());
                 }
               } else if (fn == "randomize" ||
                          (!fn.starts_with("$") &&
                           out.subprograms_with_writable_args.contains(cid->name))) {
                 for (const auto& a : node.args) {
-                  CollectWrittenRootIdents(a.get(), local_dst, out);
+                  write(a.get());
                 }
               }
             } else if (const auto* mem = std::get_if<lang::MemberExpr>(&node.callee->node);
@@ -197,146 +241,184 @@ void ScanExprForWrites(const lang::Expr* expr, const lang::ModuleDecl* owner_mod
               if (mem->member == "randomize" ||
                   out.subprograms_with_writable_args.contains(mem->member)) {
                 for (const auto& a : node.args) {
-                  CollectWrittenRootIdents(a.get(), local_dst, out);
+                  write(a.get());
                 }
               } else if (!node.args.empty() &&
                          (mem->member == "get" || mem->member == "peek" ||
                           mem->member == "try_get" || mem->member == "try_peek" ||
                           mem->member == "first" || mem->member == "last" ||
                           mem->member == "next" || mem->member == "prev")) {
-                CollectWrittenRootIdents(node.args[0].get(), local_dst, out);
+                write(node.args[0].get());
               }
             }
           }
           for (const auto& a : node.args) {
-            ScanExprForWrites(a.get(), owner_mod, out);
+            scan(a.get());
           }
-          ScanExprForWrites(node.array_with_expr.get(), owner_mod, out);
+          scan(node.array_with_expr.get());
         }
       },
       expr->node);
 }
 
-void ScanStmt(const lang::Stmt* stmt, const lang::ModuleDecl* owner_mod,
-              PortCollapseAnalysis& out) {
+void ScanStmt(const lang::Stmt* stmt, PrescanCtx pctx, PortCollapseAnalysis& out) {
   if (stmt == nullptr) {
     return;
   }
+  auto scan_e = [&](const lang::Expr* e) { ScanExprForWrites(e, pctx, out); };
+  auto scan_s = [&](const lang::Stmt* s) { ScanStmt(s, pctx, out); };
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, lang::BlockStmt>) {
           for (const auto& lv : node.local_vars) {
-            ScanExprForWrites(lv.init.get(), owner_mod, out);
+            scan_e(lv.init.get());
           }
           for (const auto& s : node.stmts) {
-            ScanStmt(s.get(), owner_mod, out);
+            scan_s(s.get());
           }
         } else if constexpr (std::is_same_v<T, lang::ForkStmt>) {
           for (const auto& lv : node.locals) {
-            ScanExprForWrites(lv.init.get(), owner_mod, out);
+            scan_e(lv.init.get());
           }
           for (const auto& b : node.branches) {
-            ScanStmt(b.get(), owner_mod, out);
+            scan_s(b.get());
           }
         } else if constexpr (std::is_same_v<T, lang::AssignStmt>) {
           auto* local_dst =
-              (owner_mod != nullptr) ? &out.body_written_local_names[owner_mod] : nullptr;
-          CollectWrittenRootIdents(node.lhs.get(), local_dst, out);
-          ScanExprForWrites(node.lhs.get(), owner_mod, out);
-          ScanExprForWrites(node.rhs.get(), owner_mod, out);
-          ScanExprForWrites(node.intra_delay.get(), owner_mod, out);
-          ScanExprForWrites(node.intra_cycle_delay.get(), owner_mod, out);
+              (pctx.owner_mod != nullptr) ? &out.body_written_local_names[pctx.owner_mod] : nullptr;
+          CollectWrittenRootIdents(node.lhs.get(), pctx, local_dst, out);
+          scan_e(node.lhs.get());
+          scan_e(node.rhs.get());
+          scan_e(node.intra_delay.get());
+          scan_e(node.intra_cycle_delay.get());
         } else if constexpr (std::is_same_v<T, lang::ForceReleaseStmt>) {
-          RecordForceLhs(node.lhs.get(), owner_mod, out);
-          ScanExprForWrites(node.rhs.get(), owner_mod, out);
+          RecordForceLhs(node.lhs.get(), pctx, out);
+          scan_e(node.rhs.get());
         } else if constexpr (std::is_same_v<T, lang::ExprStmt>) {
-          ScanExprForWrites(node.expr.get(), owner_mod, out);
+          scan_e(node.expr.get());
         } else if constexpr (std::is_same_v<T, lang::IfStmt>) {
-          ScanExprForWrites(node.cond.get(), owner_mod, out);
-          ScanStmt(node.then_branch.get(), owner_mod, out);
-          ScanStmt(node.else_branch.get(), owner_mod, out);
+          scan_e(node.cond.get());
+          scan_s(node.then_branch.get());
+          scan_s(node.else_branch.get());
         } else if constexpr (std::is_same_v<T, lang::CaseStmt>) {
-          ScanExprForWrites(node.selector.get(), owner_mod, out);
+          scan_e(node.selector.get());
           for (const auto& item : node.items) {
             for (const auto& pat : item.patterns) {
-              ScanExprForWrites(pat.get(), owner_mod, out);
+              scan_e(pat.get());
             }
-            ScanStmt(item.body.get(), owner_mod, out);
+            scan_s(item.body.get());
           }
         } else if constexpr (std::is_same_v<T, lang::ForStmt>) {
           for (const auto& iv : node.init_vars) {
-            ScanExprForWrites(iv.init.get(), owner_mod, out);
+            scan_e(iv.init.get());
           }
           for (const auto& is : node.init_stmts) {
-            ScanStmt(is.get(), owner_mod, out);
+            scan_s(is.get());
           }
-          ScanExprForWrites(node.cond.get(), owner_mod, out);
+          scan_e(node.cond.get());
           for (const auto& ss : node.step_stmts) {
-            ScanStmt(ss.get(), owner_mod, out);
+            scan_s(ss.get());
           }
-          ScanStmt(node.body.get(), owner_mod, out);
+          scan_s(node.body.get());
         } else if constexpr (std::is_same_v<T, lang::ForeachStmt> ||
-                             std::is_same_v<T, lang::ForeverStmt> ||
-                             std::is_same_v<T, lang::EventCtrlStmt>) {
-          ScanStmt(node.body.get(), owner_mod, out);
+                             std::is_same_v<T, lang::ForeverStmt>) {
+          scan_s(node.body.get());
+        } else if constexpr (std::is_same_v<T, lang::EventCtrlStmt>) {
+          if (pctx.owner_mod != nullptr) {
+            if (node.control.is_star) {
+              out.modules_with_star_event.insert(pctx.owner_mod);
+            } else {
+              auto& emap = out.event_sensitive_local_edges[pctx.owner_mod];
+              for (const lang::EventTerm& term : node.control.terms) {
+                if (term.expr == nullptr) {
+                  continue;
+                }
+                if (const auto* id = std::get_if<lang::IdentExpr>(&term.expr->node);
+                    id != nullptr && id->package_scope.empty() && id->scope_chain.empty() &&
+                    !id->name.empty()) {
+                  const uint8_t m = (term.edge == lang::EdgeKind::kPosedge) ? kPortEventPosedge
+                                    : (term.edge == lang::EdgeKind::kNegedge)
+                                        ? kPortEventNegedge
+                                        : (kPortEventAny | kPortEventPosedge | kPortEventNegedge);
+                  emap[id->name] |= m;
+                } else {
+                  std::unordered_set<std::string> ev_ids;
+                  CollectAllPlainIdents(term.expr.get(), ev_ids);
+                  for (const std::string& name : ev_ids) {
+                    emap[name] |= (kPortEventAny | kPortEventPosedge | kPortEventNegedge);
+                  }
+                }
+              }
+            }
+          }
+          scan_s(node.body.get());
         } else if constexpr (std::is_same_v<T, lang::WhileStmt> ||
                              std::is_same_v<T, lang::WaitStmt>) {
-          ScanExprForWrites(node.cond.get(), owner_mod, out);
-          ScanStmt(node.body.get(), owner_mod, out);
+          scan_e(node.cond.get());
+          scan_s(node.body.get());
         } else if constexpr (std::is_same_v<T, lang::RepeatStmt>) {
-          ScanExprForWrites(node.count.get(), owner_mod, out);
-          ScanStmt(node.body.get(), owner_mod, out);
+          scan_e(node.count.get());
+          scan_s(node.body.get());
         } else if constexpr (std::is_same_v<T, lang::DelayStmt>) {
-          ScanExprForWrites(node.delay.get(), owner_mod, out);
-          ScanStmt(node.body.get(), owner_mod, out);
+          scan_e(node.delay.get());
+          scan_s(node.body.get());
         } else if constexpr (std::is_same_v<T, lang::CycleDelayStmt>) {
-          ScanExprForWrites(node.cycles.get(), owner_mod, out);
-          ScanStmt(node.body.get(), owner_mod, out);
+          scan_e(node.cycles.get());
+          scan_s(node.body.get());
         } else if constexpr (std::is_same_v<T, lang::ReturnStmt>) {
-          ScanExprForWrites(node.value.get(), owner_mod, out);
+          scan_e(node.value.get());
         } else if constexpr (std::is_same_v<T, lang::WaitOrderStmt> ||
                              std::is_same_v<T, lang::ExpectStmt>) {
-          ScanStmt(node.pass_stmt.get(), owner_mod, out);
-          ScanStmt(node.fail_stmt.get(), owner_mod, out);
+          scan_s(node.pass_stmt.get());
+          scan_s(node.fail_stmt.get());
         } else if constexpr (std::is_same_v<T, lang::ImmediateAssertStmt>) {
-          ScanExprForWrites(node.cond.get(), owner_mod, out);
-          ScanStmt(node.pass_stmt.get(), owner_mod, out);
-          ScanStmt(node.fail_stmt.get(), owner_mod, out);
+          scan_e(node.cond.get());
+          scan_s(node.pass_stmt.get());
+          scan_s(node.fail_stmt.get());
         }
       },
       stmt->node);
 }
 
+void CollectWritableSubprogram(const lang::SubprogramDecl& sub, PortCollapseAnalysis& out) {
+  for (const auto& a : sub.args) {
+    if (a.dir != lang::PortDir::kInput) {
+      out.subprograms_with_writable_args.insert(sub.name);
+      return;
+    }
+  }
+}
+
+void ScanSubprogramBody(const lang::SubprogramDecl& sub, PrescanCtx pctx,
+                        PortCollapseAnalysis& out) {
+  for (const auto& lv : sub.local_vars) {
+    ScanExprForWrites(lv.init.get(), pctx, out);
+  }
+  for (const auto& s : sub.body) {
+    ScanStmt(s.get(), pctx, out);
+  }
+}
+
 void CollectWritableSubprogramsFromClass(const lang::ClassDecl& cls, PortCollapseAnalysis& out) {
   for (const auto& m : cls.methods) {
-    for (const auto& a : m.args) {
-      if (a.dir != lang::PortDir::kInput) {
-        out.subprograms_with_writable_args.insert(m.name);
-        break;
-      }
-    }
+    CollectWritableSubprogram(m, out);
   }
   for (const auto& nc : cls.nested_classes) {
     CollectWritableSubprogramsFromClass(nc, out);
   }
 }
 
-void ScanClassMethodsForForces(const lang::ClassDecl& cls, const lang::ModuleDecl* owner_mod,
+void ScanClassMethodsForForces(const lang::ClassDecl& cls, PrescanCtx pctx,
                                PortCollapseAnalysis& out) {
   for (const auto& f : cls.fields) {
-    ScanExprForWrites(f.init.get(), owner_mod, out);
+    ScanExprForWrites(f.init.get(), pctx, out);
   }
   for (const auto& m : cls.methods) {
-    for (const auto& lv : m.local_vars) {
-      ScanExprForWrites(lv.init.get(), owner_mod, out);
-    }
-    for (const auto& s : m.body) {
-      ScanStmt(s.get(), owner_mod, out);
-    }
+    ScanSubprogramBody(m, pctx, out);
   }
   for (const auto& nc : cls.nested_classes) {
-    ScanClassMethodsForForces(nc, owner_mod, out);
+    ScanClassMethodsForForces(nc, pctx, out);
   }
 }
 
@@ -350,7 +432,7 @@ void RecordDpiImportForCollapse(const lang::DpiImportDecl& dpi, PortCollapseAnal
   for (const auto& a : dpi.args) {
     if (a.dir != lang::PortDir::kInput) {
       out.subprograms_with_writable_args.insert(dpi.sv_name);
-      break;
+      return;
     }
   }
 }
@@ -359,12 +441,7 @@ void CollectWritableSubprogramsFromItems(std::span<const lang::ModuleItem> items
                                          PortCollapseAnalysis& out) {
   for (const auto& item : items) {
     if (const auto* sub = std::get_if<lang::SubprogramDecl>(&item.node); sub != nullptr) {
-      for (const auto& a : sub->args) {
-        if (a.dir != lang::PortDir::kInput) {
-          out.subprograms_with_writable_args.insert(sub->name);
-          break;
-        }
-      }
+      CollectWritableSubprogram(*sub, out);
     } else if (const auto* dpi = std::get_if<lang::DpiImportDecl>(&item.node); dpi != nullptr) {
       RecordDpiImportForCollapse(*dpi, out);
     } else if (const auto* cls = std::get_if<lang::ClassDecl>(&item.node); cls != nullptr) {
@@ -385,6 +462,7 @@ void CollectAllPlainIdents(const lang::Expr* expr, std::unordered_set<std::strin
   if (expr == nullptr) {
     return;
   }
+  auto rec = [&](const lang::Expr* e) { CollectAllPlainIdents(e, out, member_out); };
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
@@ -396,38 +474,38 @@ void CollectAllPlainIdents(const lang::Expr* expr, std::unordered_set<std::strin
           if (member_out != nullptr && !node.member.empty()) {
             member_out->insert(node.member);
           }
-          CollectAllPlainIdents(node.base.get(), out, member_out);
+          rec(node.base.get());
         } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
-          CollectAllPlainIdents(node.base.get(), out, member_out);
-          CollectAllPlainIdents(node.index.get(), out, member_out);
+          rec(node.base.get());
+          rec(node.index.get());
         } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
-          CollectAllPlainIdents(node.base.get(), out, member_out);
-          CollectAllPlainIdents(node.lhs.get(), out, member_out);
-          CollectAllPlainIdents(node.rhs.get(), out, member_out);
+          rec(node.base.get());
+          rec(node.lhs.get());
+          rec(node.rhs.get());
         } else if constexpr (std::is_same_v<T, lang::ConcatExpr> ||
                              std::is_same_v<T, lang::StreamExpr>) {
           for (const auto& el : node.elements) {
-            CollectAllPlainIdents(el.get(), out, member_out);
+            rec(el.get());
           }
         } else if constexpr (std::is_same_v<T, lang::ReplicateExpr>) {
-          CollectAllPlainIdents(node.count.get(), out, member_out);
+          rec(node.count.get());
           for (const auto& el : node.elements) {
-            CollectAllPlainIdents(el.get(), out, member_out);
+            rec(el.get());
           }
         } else if constexpr (std::is_same_v<T, lang::AssignPatternExpr>) {
           for (const auto& it : node.items) {
-            CollectAllPlainIdents(it.value.get(), out, member_out);
+            rec(it.value.get());
           }
         } else if constexpr (std::is_same_v<T, lang::UnaryExpr> ||
                              std::is_same_v<T, lang::CastExpr>) {
-          CollectAllPlainIdents(node.operand.get(), out, member_out);
+          rec(node.operand.get());
         } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
-          CollectAllPlainIdents(node.lhs.get(), out, member_out);
-          CollectAllPlainIdents(node.rhs.get(), out, member_out);
+          rec(node.lhs.get());
+          rec(node.rhs.get());
         } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
-          CollectAllPlainIdents(node.cond.get(), out, member_out);
-          CollectAllPlainIdents(node.then_expr.get(), out, member_out);
-          CollectAllPlainIdents(node.else_expr.get(), out, member_out);
+          rec(node.cond.get());
+          rec(node.then_expr.get());
+          rec(node.else_expr.get());
         }
       },
       expr->node);
@@ -466,14 +544,8 @@ void Lowerer::PreScanPortCollapse() {
     }
   }
   for (const auto& [_, sub] : elab_.unit_subprograms) {
-    if (sub == nullptr) {
-      continue;
-    }
-    for (const auto& a : sub->args) {
-      if (a.dir != lang::PortDir::kInput) {
-        port_collapse_.subprograms_with_writable_args.insert(sub->name);
-        break;
-      }
+    if (sub != nullptr) {
+      CollectWritableSubprogram(*sub, port_collapse_);
     }
   }
   for (const auto& [_, cls] : elab_.unit_classes) {
@@ -491,24 +563,20 @@ void Lowerer::PreScanPortCollapse() {
   }
 
   // Scan $unit and packages for hierarchical writes/forces and external backdoor calls.
+  const PrescanCtx kUnitCtx{};
   for (const auto& item : unit_items_) {
     if (const auto* vd = std::get_if<lang::VarDecl>(&item.node); vd != nullptr) {
-      ScanExprForWrites(vd->init.get(), nullptr, port_collapse_);
+      ScanExprForWrites(vd->init.get(), kUnitCtx, port_collapse_);
     }
   }
   for (const auto& [_, sub] : elab_.unit_subprograms) {
     if (sub != nullptr) {
-      for (const auto& lv : sub->local_vars) {
-        ScanExprForWrites(lv.init.get(), nullptr, port_collapse_);
-      }
-      for (const auto& s : sub->body) {
-        ScanStmt(s.get(), nullptr, port_collapse_);
-      }
+      ScanSubprogramBody(*sub, kUnitCtx, port_collapse_);
     }
   }
   for (const auto& [_, cls] : elab_.unit_classes) {
     if (cls != nullptr) {
-      ScanClassMethodsForForces(*cls, nullptr, port_collapse_);
+      ScanClassMethodsForForces(*cls, kUnitCtx, port_collapse_);
     }
   }
   for (const auto& [_, pkg] : elab_.packages) {
@@ -517,16 +585,11 @@ void Lowerer::PreScanPortCollapse() {
     }
     for (const auto& item : pkg->items) {
       if (const auto* vd = std::get_if<lang::VarDecl>(&item.node); vd != nullptr) {
-        ScanExprForWrites(vd->init.get(), nullptr, port_collapse_);
+        ScanExprForWrites(vd->init.get(), kUnitCtx, port_collapse_);
       } else if (const auto* sub = std::get_if<lang::SubprogramDecl>(&item.node); sub != nullptr) {
-        for (const auto& lv : sub->local_vars) {
-          ScanExprForWrites(lv.init.get(), nullptr, port_collapse_);
-        }
-        for (const auto& s : sub->body) {
-          ScanStmt(s.get(), nullptr, port_collapse_);
-        }
+        ScanSubprogramBody(*sub, kUnitCtx, port_collapse_);
       } else if (const auto* cls = std::get_if<lang::ClassDecl>(&item.node); cls != nullptr) {
-        ScanClassMethodsForForces(*cls, nullptr, port_collapse_);
+        ScanClassMethodsForForces(*cls, kUnitCtx, port_collapse_);
       }
     }
   }
@@ -551,12 +614,72 @@ void Lowerer::PreScanPortCollapse() {
     return false;
   };
 
-  auto scan_module_items = [&](auto&& self, const lang::ModuleDecl* m,
+  auto scan_inst_port_conns = [&](const lang::ModuleDecl* m, bool in_gen,
+                                  const lang::ModuleInstDecl& node) {
+    auto& child_written = port_collapse_.child_written_local_names[m];
+    const PrescanCtx pctx{.owner_mod = m, .in_generate = in_gen};
+    const lang::ModuleDecl* child_decl = nullptr;
+    if (const auto mit = elab_.module_decls.find(node.module_type);
+        mit != elab_.module_decls.end()) {
+      child_decl = mit->second;
+    }
+    if (child_decl != nullptr && child_decl->is_primitive) {
+      port_collapse_.modules_with_specify.insert(m);
+    }
+    size_t pos_idx = 0u;
+    for (const auto& nc : node.port_conns) {
+      if (nc.is_wildcard) {
+        if (child_decl != nullptr) {
+          for (const auto& cp : child_decl->ports) {
+            if (cp.dir != lang::PortDir::kInput) {
+              child_written.insert(cp.name);
+            }
+          }
+        }
+        continue;
+      }
+      bool may_write = true;
+      std::string matched_port_name = nc.port_name;
+      if (child_decl != nullptr) {
+        const lang::PortDecl* cp = nullptr;
+        if (!nc.port_name.empty()) {
+          for (const auto& cand : child_decl->ports) {
+            if (cand.name == nc.port_name) {
+              cp = &cand;
+              break;
+            }
+          }
+        } else if (pos_idx < child_decl->ports.size()) {
+          cp = &child_decl->ports[pos_idx];
+          matched_port_name = cp->name;
+        }
+        if (cp != nullptr && cp->dir == lang::PortDir::kInput) {
+          may_write = false;
+        }
+      }
+      if (nc.port_name.empty()) {
+        ++pos_idx;
+      }
+      if (nc.is_unconnected) {
+        continue;
+      }
+      if (may_write) {
+        if (nc.expr != nullptr) {
+          RecordTargetExpr(nc.expr.get(), pctx, PortCollapseXmrKind::kWrite, &child_written,
+                           port_collapse_, /*walk_full_expr=*/true);
+        } else if (!matched_port_name.empty()) {
+          child_written.insert(matched_port_name);
+        }
+      }
+    }
+  };
+
+  auto scan_module_items = [&](auto&& self, const lang::ModuleDecl* m, bool in_gen,
                                std::span<const lang::ModuleItem> items) -> void {
     auto& body_written = port_collapse_.body_written_local_names[m];
-    auto& child_written = port_collapse_.child_written_local_names[m];
     auto& clocking_names = port_collapse_.clocking_local_names[m];
     auto& strength_names = port_collapse_.has_strength_or_delay[m];
+    const PrescanCtx pctx{.owner_mod = m, .in_generate = in_gen};
 
     for (const auto& item : items) {
       std::visit(
@@ -565,120 +688,64 @@ void Lowerer::PreScanPortCollapse() {
             if constexpr (std::is_same_v<T, lang::VarDecl>) {
               if (node.init != nullptr) {
                 body_written.insert(node.name);
-                ScanExprForWrites(node.init.get(), m, port_collapse_);
+                ScanExprForWrites(node.init.get(), pctx, port_collapse_);
               }
               if (!node.type.drive_strength.Empty() ||
                   node.type.charge_strength != lang::ChargeStrength::kNone) {
                 strength_names.insert(node.name);
               }
             } else if constexpr (std::is_same_v<T, lang::ContinuousAssignDecl>) {
-              CollectWrittenRootIdents(node.lhs.get(), &body_written, port_collapse_);
-              ScanExprForWrites(node.lhs.get(), m, port_collapse_);
-              ScanExprForWrites(node.rhs.get(), m, port_collapse_);
+              CollectWrittenRootIdents(node.lhs.get(), pctx, &body_written, port_collapse_);
+              ScanExprForWrites(node.lhs.get(), pctx, port_collapse_);
+              ScanExprForWrites(node.rhs.get(), pctx, port_collapse_);
             } else if constexpr (std::is_same_v<T, lang::ProcessDecl>) {
-              ScanStmt(node.body.get(), m, port_collapse_);
+              ScanStmt(node.body.get(), pctx, port_collapse_);
             } else if constexpr (std::is_same_v<T, lang::SubprogramDecl>) {
-              for (const auto& lv : node.local_vars) {
-                ScanExprForWrites(lv.init.get(), m, port_collapse_);
-              }
-              for (const auto& s : node.body) {
-                ScanStmt(s.get(), m, port_collapse_);
-              }
+              ScanSubprogramBody(node, pctx, port_collapse_);
             } else if constexpr (std::is_same_v<T, lang::ClassDecl>) {
-              ScanClassMethodsForForces(node, m, port_collapse_);
+              ScanClassMethodsForForces(node, pctx, port_collapse_);
             } else if constexpr (std::is_same_v<T, lang::ConcurrentAssertDecl>) {
-              ScanStmt(node.pass_stmt.get(), m, port_collapse_);
-              ScanStmt(node.fail_stmt.get(), m, port_collapse_);
+              ScanStmt(node.pass_stmt.get(), pctx, port_collapse_);
+              ScanStmt(node.fail_stmt.get(), pctx, port_collapse_);
             } else if constexpr (std::is_same_v<T, lang::GateInstDecl>) {
               if (!node.terminals.empty()) {
-                CollectWrittenRootIdents(node.terminals[0].get(), &body_written, port_collapse_);
+                CollectWrittenRootIdents(node.terminals[0].get(), pctx, &body_written,
+                                         port_collapse_);
               }
               if (node.kind == lang::GateKind::kSwitchBidi && node.terminals.size() >= 2u) {
-                CollectWrittenRootIdents(node.terminals[1].get(), &body_written, port_collapse_);
+                CollectWrittenRootIdents(node.terminals[1].get(), pctx, &body_written,
+                                         port_collapse_);
               }
               if (gate_has_delay_tok(node.loc)) {
                 port_collapse_.modules_with_specify.insert(m);
               }
             } else if constexpr (std::is_same_v<T, lang::AliasDecl>) {
               for (const auto& n : node.nets) {
-                CollectWrittenRootIdents(n.get(), &body_written, port_collapse_);
+                CollectWrittenRootIdents(n.get(), pctx, &body_written, port_collapse_);
               }
             } else if constexpr (std::is_same_v<T, lang::ClockingDecl>) {
               for (const auto& ev : node.event.terms) {
-                CollectAllPlainIdents(ev.expr.get(), clocking_names,
-                                      &port_collapse_.clocking_xmr_leaf_names);
+                RecordTargetExpr(ev.expr.get(), pctx, PortCollapseXmrKind::kClocking,
+                                 &clocking_names, port_collapse_, /*walk_full_expr=*/true);
               }
               for (const auto& cs : node.signals) {
                 if (!cs.name.empty()) {
                   clocking_names.insert(cs.name);
                   body_written.insert(cs.name);
                 }
-                CollectAllPlainIdents(cs.target_expr.get(), clocking_names,
-                                      &port_collapse_.clocking_xmr_leaf_names);
-                CollectWrittenRootIdents(cs.target_expr.get(), &body_written, port_collapse_);
+                RecordTargetExpr(cs.target_expr.get(), pctx, PortCollapseXmrKind::kClocking,
+                                 &clocking_names, port_collapse_, /*walk_full_expr=*/true);
+                CollectWrittenRootIdents(cs.target_expr.get(), pctx, &body_written, port_collapse_);
               }
             } else if constexpr (std::is_same_v<T, lang::SpecifyBlockDecl>) {
               port_collapse_.modules_with_specify.insert(m);
             } else if constexpr (std::is_same_v<T, lang::ModuleInstDecl>) {
-              const lang::ModuleDecl* child_decl = nullptr;
-              if (const auto mit = elab_.module_decls.find(node.module_type);
-                  mit != elab_.module_decls.end()) {
-                child_decl = mit->second;
-              }
-              if (child_decl != nullptr && child_decl->is_primitive) {
-                port_collapse_.modules_with_specify.insert(m);
-              }
-              size_t pos_idx = 0u;
-              for (const auto& nc : node.port_conns) {
-                if (nc.is_wildcard) {
-                  if (child_decl != nullptr) {
-                    for (const auto& cp : child_decl->ports) {
-                      if (cp.dir != lang::PortDir::kInput) {
-                        child_written.insert(cp.name);
-                      }
-                    }
-                  }
-                  continue;
-                }
-                bool may_write = true;
-                std::string matched_port_name = nc.port_name;
-                if (child_decl != nullptr) {
-                  const lang::PortDecl* cp = nullptr;
-                  if (!nc.port_name.empty()) {
-                    for (const auto& cand : child_decl->ports) {
-                      if (cand.name == nc.port_name) {
-                        cp = &cand;
-                        break;
-                      }
-                    }
-                  } else if (pos_idx < child_decl->ports.size()) {
-                    cp = &child_decl->ports[pos_idx];
-                    matched_port_name = cp->name;
-                  }
-                  if (cp != nullptr && cp->dir == lang::PortDir::kInput) {
-                    may_write = false;
-                  }
-                }
-                if (nc.port_name.empty()) {
-                  ++pos_idx;
-                }
-                if (nc.is_unconnected) {
-                  continue;
-                }
-                if (may_write) {
-                  if (nc.expr != nullptr) {
-                    CollectAllPlainIdents(nc.expr.get(), child_written,
-                                          &port_collapse_.xmr_written_leaf_names);
-                  } else if (!matched_port_name.empty()) {
-                    child_written.insert(matched_port_name);
-                  }
-                }
-              }
+              scan_inst_port_conns(m, in_gen, node);
             } else if constexpr (std::is_same_v<T, lang::GenerateIfDecl>) {
-              self(self, m, node.then_items);
-              self(self, m, node.else_items);
+              self(self, m, true, node.then_items);
+              self(self, m, true, node.else_items);
             } else if constexpr (std::is_same_v<T, lang::GenerateForDecl>) {
-              self(self, m, node.body_items);
+              self(self, m, true, node.body_items);
             }
           },
           item.node);
@@ -689,12 +756,25 @@ void Lowerer::PreScanPortCollapse() {
     if (m->is_primitive) {
       port_collapse_.modules_with_specify.insert(m);
     }
-    scan_module_items(scan_module_items, m, m->items);
+    scan_module_items(scan_module_items, m, false, m->items);
+  }
+  auto scan_bind_conns = [&](auto&& self, const lang::ElaboratedInstance& inst) -> void {
+    for (const lang::ElaboratedInstance& ch : inst.children) {
+      if (ch.is_bind && ch.inst_ast != nullptr && inst.decl != nullptr) {
+        scan_inst_port_conns(inst.decl, ch.gen_ctx != nullptr, *ch.inst_ast);
+      }
+      self(self, ch);
+    }
+  };
+  for (const lang::ElaboratedInstance& root : elab_.roots) {
+    scan_bind_conns(scan_bind_conns, root);
   }
   if (port_collapse_.disable_all_collapse) {
     preserve_port_signals_ = true;
     port_collapse_ = {};
+    return;
   }
+  ResolvePortCollapseXmrs(elab_, port_collapse_);
 }
 
 }  // namespace svpp::frontend::detail

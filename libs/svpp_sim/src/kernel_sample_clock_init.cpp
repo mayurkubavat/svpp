@@ -98,10 +98,11 @@ void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, Signa
           SignalId next_clk = cur_clk;
           ir::IrEdge next_edge = cur_edge;
           for (const ir::Sensitivity& ev : node.events) {
+            const SignalId esig = ir::ResolveTemplateSignal(ev.signal, ctx.active_sig_map);
             if (ev.edge == ir::IrEdge::kPosedge || ev.edge == ir::IrEdge::kNegedge ||
                 ev.edge == ir::IrEdge::kEdge) {
-              RecordCandidateClock(ctx, ev.signal, ev.edge);
-              next_clk = ev.signal;
+              RecordCandidateClock(ctx, esig, ev.edge);
+              next_clk = esig;
               next_edge = ev.edge;
             }
             se(ev.iff_expr);
@@ -474,12 +475,14 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
                          SampleClockScanState{.clk = cb.clock_sig, .edge = cb.clock_edge});
   }
   for (const ir::SimProcess& proc : design.processes) {
+    scan_ctx.active_sig_map = design.ProcessSigTable(proc);
+    scan_ctx.active_arr_map = design.ProcessArrTable(proc);
     SignalId proc_clk = SignalId::Invalid();
     ir::IrEdge proc_edge = ir::IrEdge::kPosedge;
     ScanSensitivityList(proc.sensitivity, scan_ctx, proc_clk, proc_edge);
-    ScanStmtSampleClocks(proc.body.get(), scan_ctx, proc_clk, proc_edge);
+    ScanStmtSampleClocks(design.ProcessBody(proc), scan_ctx, proc_clk, proc_edge);
     const SampleClockScanState pst{.clk = proc_clk, .edge = proc_edge};
-    ScanExprSampleClocks(proc.cont_rhs.get(), scan_ctx, pst);
+    ScanExprSampleClocks(design.ProcessContRhs(proc), scan_ctx, pst);
     if (proc.gate_spec.has_value()) {
       const ir::GateEvalSpec& gs = *proc.gate_spec;
       ScanExprSampleClocks(gs.data_expr.get(), scan_ctx, pst);
@@ -492,6 +495,8 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
       }
     }
   }
+  scan_ctx.active_sig_map = {};
+  scan_ctx.active_arr_map = {};
   for (const ir::SimSubprogram& sub : design.subprograms) {
     scan_ctx.cur_sub = &sub;
     for (const ir::IrStmtPtr& st : sub.body) {

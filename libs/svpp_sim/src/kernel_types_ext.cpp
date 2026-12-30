@@ -115,7 +115,8 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
           return {.width = static_cast<uint32_t>(std::max<size_t>(1u, node.value.size()) * 8u),
                   .is_signed = false};
         } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-          const ir::SimSignal& s = design.signals[node.signal.Index()];
+          const SignalId rs = ResolveActiveSignal(node.signal);
+          const ir::SimSignal& s = design.signals[rs.Index()];
           return {.width = s.width, .is_signed = s.is_signed};
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
           if (current_local_metas_ != nullptr && node.slot < current_local_metas_->size()) {
@@ -127,7 +128,8 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
           }
           return {.width = node.width, .is_signed = node.is_signed};
         } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
-          const ir::SimArray& a = design.arrays[node.array.Index()];
+          const ArrayId ra = ResolveActiveArray(node.array);
+          const ir::SimArray& a = design.arrays[ra.Index()];
           return {.width = a.elem_width, .is_signed = a.elem_signed};
         } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
           return {.width = node.width, .is_signed = node.result_signed};
@@ -587,8 +589,9 @@ bool Kernel::Impl::TryAssignStreamToCollection(const ir::SimDesign& design, Stat
   uint32_t ew = 32u;
   bool esigned = true;
   if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target); sl != nullptr) {
-    ew = design.signals[sl->signal.Index()].hvl_elem_width;
-    esigned = design.signals[sl->signal.Index()].hvl_elem_signed;
+    const SignalId rs = ResolveActiveSignal(sl->signal);
+    ew = design.signals[rs.Index()].hvl_elem_width;
+    esigned = design.signals[rs.Index()].hvl_elem_signed;
   } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
              ll != nullptr && current_local_metas_ != nullptr &&
              ll->slot < current_local_metas_->size()) {
@@ -651,9 +654,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
     if (clit.is_concat) {
       if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&e->node);
           ar != nullptr && ar->indices.empty()) {
-        const auto& arr = design.arrays[ar->array.Index()];
+        const ArrayId ra = ResolveActiveArray(ar->array);
+        const auto& arr = design.arrays[ra.Index()];
         for (uint32_t i = 0; i < arr.total_elems; ++i) {
-          append_logic(ReadArrayElemWithOverlay(state, ar->array, i).value_or(arr.elem_init));
+          append_logic(ReadArrayElemWithOverlay(state, ra, i).value_or(arr.elem_init));
         }
         continue;
       }

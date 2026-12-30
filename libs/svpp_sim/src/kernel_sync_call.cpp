@@ -24,7 +24,8 @@ using namespace detail;
 Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
     const ir::SimDesign& design, const StateBuffer& state, const ir::FuncCallIrExpr& call,
     const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth,
-    const std::vector<std::optional<ir::IrLvalue>>* override_arg_lvals) {
+    const std::vector<std::optional<ir::IrLvalue>>* override_arg_lvals,
+    std::optional<ObjectId> callee_this) {
   if (ShouldHaltExecution() || call.subprogram_id >= design.subprograms.size()) {
     return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
   }
@@ -91,10 +92,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
   std::vector<Logic4>* saved_caller_locs = caller_locals_for_calls_;
   const std::vector<Logic4>* saved_locals_base = current_locals_base_;
   std::vector<uint32_t>* saved_shared_cells = current_shared_cells_;
+  const bool proc_before = current_proc_.IsValid() && current_proc_.Index() < procs.size();
+  const bool saved_caller_is_proc =
+      proc_before && saved_caller_locs == &procs[current_proc_.Index()].locals;
+  const bool saved_base_is_proc =
+      proc_before && saved_locals_base == &procs[current_proc_.Index()].locals;
+  const bool saved_shared_is_proc =
+      proc_before && saved_shared_cells == &procs[current_proc_.Index()].shared_local_cells;
   const std::string_view saved_sub_path = current_subprogram_full_path_;
   const std::optional<uint32_t> saved_sub_id = current_subprogram_id_;
   const ScopeId saved_exec_scope = current_exec_scope_;
   const auto* saved_refs = active_ref_bindings_;
+  const ObjectId saved_this = current_this_;
   current_local_metas_ = &sub.locals;
   caller_locals_for_calls_ = &flocs;
   current_locals_base_ = &flocs;
@@ -104,23 +113,37 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
   if (sub.owner_scope.IsValid()) {
     current_exec_scope_ = sub.owner_scope;
   }
+  if (callee_this.has_value()) {
+    current_this_ = *callee_this;
+  }
   active_ref_bindings_ = ref_bindings.empty() ? nullptr : &ref_bindings;
-  for (const ir::IrStmtPtr& st : sub.body) {
-    ExecSyncStmt(design, state, *st, sub, flocs, now, rec_depth + 1, returned, broke, continued);
-    if (returned || ShouldHaltExecution()) {
-      break;
+  {
+    const ScopedTemplateContext tmpl_guard(*this, std::span<const SignalId>{},
+                                           std::span<const ArrayId>{});
+    for (const ir::IrStmtPtr& st : sub.body) {
+      ExecSyncStmt(design, state, *st, sub, flocs, now, rec_depth + 1, returned, broke, continued);
+      if (returned || ShouldHaltExecution()) {
+        break;
+      }
     }
   }
   if (!flocs_shared_cells.empty()) {
     flocs = SnapshotEffectiveLocals(flocs, flocs_shared_cells);
   }
+  const bool proc_after = current_proc_.IsValid() && current_proc_.Index() < procs.size();
   active_ref_bindings_ = saved_refs;
+  current_this_ = saved_this;
   current_exec_scope_ = saved_exec_scope;
   current_subprogram_id_ = saved_sub_id;
   current_subprogram_full_path_ = saved_sub_path;
-  current_shared_cells_ = saved_shared_cells;
-  current_locals_base_ = saved_locals_base;
-  caller_locals_for_calls_ = saved_caller_locs;
+  current_shared_cells_ = (saved_shared_is_proc && proc_after)
+                              ? &procs[current_proc_.Index()].shared_local_cells
+                              : saved_shared_cells;
+  current_locals_base_ =
+      (saved_base_is_proc && proc_after) ? &procs[current_proc_.Index()].locals : saved_locals_base;
+  caller_locals_for_calls_ = (saved_caller_is_proc && proc_after)
+                                 ? &procs[current_proc_.Index()].locals
+                                 : saved_caller_locs;
   current_local_metas_ = saved_local_metas;
   if (ShouldHaltExecution()) {
     return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};

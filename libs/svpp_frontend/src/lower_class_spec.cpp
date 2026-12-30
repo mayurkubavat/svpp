@@ -707,6 +707,7 @@ std::optional<ir::IrLvalue> Lowerer::TryLowerScopedStaticLval(const lang::IdentE
   for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
     const ir::SimClassDef& cdef = design_.classes[cur.Index()];
     if (const auto fit = cdef.static_fields.find(id.name); fit != cdef.static_fields.end()) {
+      MarkNonLocalRef();
       const ir::SimSignal& s = design_.signals[fit->second.Index()];
       return ir::IrLvalue{
           .target = ir::SignalLval{.signal = fit->second, .slice = std::nullopt},

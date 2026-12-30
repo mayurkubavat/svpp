@@ -63,7 +63,7 @@ void EvalPureWaveProcess(PureEvalCtx& pctx, const ir::SimProcess& proc,
     return;
   }
   if (ff_nba_mode) {
-    const auto& ew = std::get<ir::EventWaitIrStmt>(proc.body->node);
+    const auto& ew = std::get<ir::EventWaitIrStmt>(pctx.design.ProcessBody(proc)->node);
     EvalPureStmt(pctx, *ew.body);
   } else {
     EvalPureProcessIntoLog(pctx, proc);
@@ -204,10 +204,11 @@ void Kernel::Impl::FlushParallelCoverageAndBranches(uint32_t active_logs) {
         owner_kernel_->code_cov_->RecordLineHit(lh.scope, lh.loc);
       }
       for (const auto& bh : parallel_logs[p].cov_branch_hits) {
-        owner_kernel_->code_cov_->RecordBranchHit(bh.ir_node, bh.arm_index);
+        owner_kernel_->code_cov_->RecordBranchHit(bh.scope, bh.ir_node, bh.arm_index);
       }
       for (const auto& ch : parallel_logs[p].cov_cond_hits) {
-        owner_kernel_->code_cov_->RecordConditionEval(ch.expr, ch.bits, ch.mask, ch.decision);
+        owner_kernel_->code_cov_->RecordConditionEval(ch.scope, ch.expr, ch.bits, ch.mask,
+                                                      ch.decision);
       }
     }
   }
@@ -231,8 +232,8 @@ void Kernel::Impl::RearmEventWaitProcesses(const ir::SimDesign& design,
     if (proc.kind != ir::SimProcessKind::kAlways && proc.kind != ir::SimProcessKind::kAlwaysFf) {
       continue;
     }
-    const auto* ew =
-        (proc.body != nullptr) ? std::get_if<ir::EventWaitIrStmt>(&proc.body->node) : nullptr;
+    const ir::IrStmt* body = design.ProcessBody(proc);
+    const auto* ew = (body != nullptr) ? std::get_if<ir::EventWaitIrStmt>(&body->node) : nullptr;
     if (ew == nullptr) {
       continue;
     }
@@ -244,7 +245,8 @@ void Kernel::Impl::RearmEventWaitProcesses(const ir::SimDesign& design,
       pr.waiting_on_static_event = true;
     } else {
       for (const ir::Sensitivity& ev : ew->events) {
-        RegisterDynamicWaiter(pid, ev.signal, ev.edge, ev.iff_expr.get());
+        RegisterDynamicWaiter(pid, design.ResolveProcessSignal(proc, ev.signal), ev.edge,
+                              ev.iff_expr.get());
       }
     }
   }
@@ -277,8 +279,8 @@ void Kernel::Impl::CommitMergedCombLogs(const ir::SimDesign& design, StateBuffer
 Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBuffer& state,
                                             ProcessId pid, uint64_t now) {
   const ir::SimProcess& proc = design.processes[pid.Index()];
-  const ir::IrStmt* body_stmt = proc.body.get();
-  if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node); ew != nullptr) {
+  const ir::IrStmt* body_stmt = design.ProcessBody(proc);
+  if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&body_stmt->node); ew != nullptr) {
     body_stmt = ew->body.get();
   }
   const auto& blk = std::get<ir::BlockIrStmt>(body_stmt->node);
@@ -318,15 +320,19 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
     const size_t total = c->blk->stmts.size();
     const size_t begin = (total * w) / c->nparts;
     const size_t end = (total * (w + 1u)) / c->nparts;
+    const ir::SimProcess& proc = c->design->processes[c->pid.Index()];
     PureEvalCtx pctx{
         .design = *c->design,
         .state = *c->state,
         .locals = nullptr,
         .local_metas = nullptr,
+        .sig_map = c->design->ProcessSigTable(proc),
+        .arr_map = c->design->ProcessArrTable(proc),
         .sig_overlay = {},
         .now = c->now,
         .current_delta = c->impl->current_delta,
         .pid = c->pid,
+        .scope = proc.scope,
         .loop_iters = 0,
         .max_loop_iters = c->impl->owner_kernel_->options_.max_loop_iters,
         .max_rec_depth = c->impl->owner_kernel_->options_.max_recursion_depth,
@@ -414,8 +420,11 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
     for (ProcessId pid : comb_wave) {
       const ir::SimProcess& proc = design.processes[pid.Index()];
       pctx.pid = pid;
+      pctx.scope = proc.scope;
       pctx.locals = &procs[pid.Index()].locals;
-      pctx.local_metas = &proc.locals;
+      pctx.local_metas = &design.ProcessLocals(proc);
+      pctx.sig_map = design.ProcessSigTable(proc);
+      pctx.arr_map = design.ProcessArrTable(proc);
       pctx.loop_iters = 0;
       pctx.func_returned = false;
       pctx.loop_broke = false;
@@ -517,8 +526,11 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
     for (ProcessId pid : c->impl->parallel_per_part[w]) {
       const ir::SimProcess& proc = c->design->processes[pid.Index()];
       pctx.pid = pid;
+      pctx.scope = proc.scope;
       pctx.locals = &c->impl->procs[pid.Index()].locals;
-      pctx.local_metas = &proc.locals;
+      pctx.local_metas = &c->design->ProcessLocals(proc);
+      pctx.sig_map = c->design->ProcessSigTable(proc);
+      pctx.arr_map = c->design->ProcessArrTable(proc);
       pctx.loop_iters = 0;
       pctx.func_returned = false;
       pctx.loop_broke = false;
@@ -601,8 +613,11 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
     for (ProcessId pid : ff_wave) {
       const ir::SimProcess& proc = design.processes[pid.Index()];
       pctx.pid = pid;
+      pctx.scope = proc.scope;
       pctx.locals = &procs[pid.Index()].locals;
-      pctx.local_metas = &proc.locals;
+      pctx.local_metas = &design.ProcessLocals(proc);
+      pctx.sig_map = design.ProcessSigTable(proc);
+      pctx.arr_map = design.ProcessArrTable(proc);
       pctx.loop_iters = 0;
       pctx.func_returned = false;
       pctx.loop_broke = false;
@@ -676,8 +691,11 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
       for (ProcessId pid : c->impl->parallel_per_part[w]) {
         const ir::SimProcess& proc = c->design->processes[pid.Index()];
         pctx.pid = pid;
+        pctx.scope = proc.scope;
         pctx.locals = &c->impl->procs[pid.Index()].locals;
-        pctx.local_metas = &proc.locals;
+        pctx.local_metas = &c->design->ProcessLocals(proc);
+        pctx.sig_map = c->design->ProcessSigTable(proc);
+        pctx.arr_map = c->design->ProcessArrTable(proc);
         pctx.loop_iters = 0;
         pctx.func_returned = false;
         pctx.loop_broke = false;

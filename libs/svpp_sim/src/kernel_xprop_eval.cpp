@@ -487,11 +487,11 @@ void Kernel::Impl::ApplyXPropUnknownArrayWrite(
     const std::optional<Logic4>& unknown_slice_idx, const std::vector<Logic4>& locals, uint64_t now,
     bool non_blocking, ProcessId driver, uint32_t clip_lo, uint32_t clip_hi, int64_t slice_base) {
   const XPropMode mode = ActiveXPropMode(driver);
-  if (mode == XPropMode::kOff || !target.array.IsValid() ||
-      target.array.Index() >= design.arrays.size()) {
+  const ArrayId ra = ResolveActiveArray(target.array);
+  if (mode == XPropMode::kOff || !ra.IsValid() || ra.Index() >= design.arrays.size()) {
     return;
   }
-  const ir::SimArray& arr = design.arrays[target.array.Index()];
+  const ir::SimArray& arr = design.arrays[ra.Index()];
   if (target.indices.size() != arr.dims.size() || arr.total_elems == 0u ||
       arr.total_elems > 65536u) {
     return;
@@ -545,10 +545,10 @@ void Kernel::Impl::ApplyXPropUnknownArrayWrite(
   auto& arr_q = is_reactive ? re_nba_array_queue : nba_array_queue;
 
   for (uint32_t lin : linear_targets) {
-    const auto ov_old = ReadXPropOverlayArr(target.array, lin);
+    const auto ov_old = ReadXPropOverlayArr(ra, lin);
     const Logic4 old_val = ov_old.has_value()
                                ? *ov_old
-                               : ReadArrayElemWithOverlay(state, target.array, lin)
+                               : ReadArrayElemWithOverlay(state, ra, lin)
                                      .value_or(Logic4::AllX(arr.elem_width, arr.elem_signed));
     Logic4 updated = old_val;
     const uint32_t eff_lo = std::min<uint32_t>(clip_lo, arr.elem_width);
@@ -597,18 +597,17 @@ void Kernel::Impl::ApplyXPropUnknownArrayWrite(
     }
 
     if (xprop_overlay_ != nullptr) {
-      RecordXPropOverlayArrWrite(design, state, target.array, lin, updated, std::nullopt, 0u,
-                                 non_blocking);
+      RecordXPropOverlayArrWrite(design, state, ra, lin, updated, std::nullopt, 0u, non_blocking);
     } else if (non_blocking) {
       arr_q.push_back(NbaArrayWrite{
-          .arr = target.array,
+          .arr = ra,
           .linear_idx = lin,
           .slice_lsb = std::nullopt,
           .slice_width = 0,
           .value = std::move(updated),
       });
     } else {
-      CommitArrayWrite(state, target.array, lin, updated);
+      CommitArrayWrite(state, ra, lin, updated);
     }
   }
 }

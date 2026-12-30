@@ -195,6 +195,7 @@ std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& 
     for (const size_t r : root_scope_indices_) {
       if (scopes_[r].elab != nullptr && matches_scope(*scopes_[r].elab, head)) {
         if (const auto res = WalkDownScopePath(scopes_, r, segs, 1u); res.has_value()) {
+          MarkNonLocalRef();
           return res;
         }
       }
@@ -209,6 +210,7 @@ std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& 
                                             : std::string_view{};
     if (const auto res = TryWalkScopeFromGenPrefix(scopes_, *sidx, active_pfx, segs);
         res.has_value()) {
+      MarkNonLocalRef();
       return res;
     }
   }
@@ -240,12 +242,14 @@ std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& 
       const ScopeContext& sc = scopes_[*walk];
       if (sc.elab != nullptr && matches_scope(*sc.elab, head)) {
         if (const auto res = WalkDownScopePath(scopes_, *walk, segs, 1u); res.has_value()) {
+          MarkNonLocalRef();
           return res;
         }
       }
       if (*walk != *sidx) {
         if (const auto res = TryWalkScopeFromGenPrefix(scopes_, *walk, prev_gen_pfx, segs);
             res.has_value()) {
+          MarkNonLocalRef();
           return res;
         }
       }
@@ -259,6 +263,7 @@ std::optional<size_t> Lowerer::ResolveHierarchicalScopeTarget(const lang::Expr& 
   for (const size_t r : root_scope_indices_) {
     if (scopes_[r].elab != nullptr && matches_scope(*scopes_[r].elab, head)) {
       if (const auto res = WalkDownScopePath(scopes_, r, segs, 1u); res.has_value()) {
+        MarkNonLocalRef();
         return res;
       }
     }
@@ -482,7 +487,9 @@ ir::HvlKind Lowerer::LookupInnerElemHvlKind(const lang::DataType& dt,
 Logic4 Lowerer::ComputeStructDefaultInit(const lang::DataType* ast_dt, const lang::ResolvedType& rt,
                                          std::optional<size_t> sidx,
                                          std::string_view var_name) const {
-  if (rt.struct_fields.empty() || rt.is_union) {
+  if (rt.struct_fields.empty() || rt.is_union ||
+      (rt.net_kind != lang::NetKind::kNone && rt.net_kind != lang::NetKind::kUserDefined &&
+       !rt.is_user_nettype)) {
     return DefaultInitForType(rt);
   }
   const lang::DataType* sdt = FindStructAstDataType(ast_dt, rt, sidx, var_name);

@@ -474,7 +474,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     const lang::GenerateContext* gctx =
         ai < assign_gen_ctxs.size() ? assign_gen_ctxs[ai].get() : nullptr;
     const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, gctx, sidx);
-    SVPP_RETURN_IF_ERROR(handle_err(LowerContinuousAssign(sidx, *ca)));
+    SVPP_RETURN_IF_ERROR(handle_err(LowerContinuousAssignWithTemplate(sidx, ai, *ca)));
   }
 
   // 4. Lower gate, switch & pull primitives (`bufif1`, `and`, `nmos`, `tran`, `pullup`, ...).
@@ -499,50 +499,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     const lang::GenerateContext* gctx =
         pi < process_gen_ctxs.size() ? process_gen_ctxs[pi].get() : nullptr;
     const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, gctx, sidx);
-    ir::SimProcess proc;
-    proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
-    proc.scope = ctx.scope_id;
-    proc.is_reactive = elab.is_program;
-    proc.loc = p->loc;
-    switch (p->kind) {
-      case lang::ProcessKind::kInitial:
-        proc.kind = ir::SimProcessKind::kInitial;
-        break;
-      case lang::ProcessKind::kFinal:
-        proc.kind = ir::SimProcessKind::kFinal;
-        break;
-      case lang::ProcessKind::kAlways:
-        proc.kind = ir::SimProcessKind::kAlways;
-        break;
-      case lang::ProcessKind::kAlwaysComb:
-        proc.kind = ir::SimProcessKind::kAlwaysComb;
-        break;
-      case lang::ProcessKind::kAlwaysFf:
-        proc.kind = ir::SimProcessKind::kAlwaysFf;
-        break;
-      case lang::ProcessKind::kAlwaysLatch:
-        proc.kind = ir::SimProcessKind::kAlwaysLatch;
-        break;
-    }
-    const ScopedValue proc_clock_guard(current_proc_clock_,
-                                       std::optional<std::pair<SignalId, ir::IrEdge>>{});
-    if (p->body != nullptr) {
-      if (const auto* evc = std::get_if<lang::EventCtrlStmt>(&p->body->node); evc != nullptr) {
-        current_proc_clock_ = ResolveSampledFuncClock(&evc->control, sidx);
-      }
-    }
-    LocalFrameBuilder fb;
-    fb.slots = &proc.locals;
-    auto body = LowerStmt(*p->body, sidx, &fb, "");
-    if (!body.has_value()) {
-      if (!Recovering()) {
-        return std::unexpected(std::move(body).error());
-      }
-      RecordLowerError(body.error());
-      continue;
-    }
-    proc.body = std::move(*body);
-    design_.processes.push_back(std::move(proc));
+    SVPP_RETURN_IF_ERROR(handle_err(LowerProceduralProcessWithTemplate(sidx, pi, *p)));
   }
 
   return OkStatus();

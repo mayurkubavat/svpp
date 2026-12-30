@@ -348,7 +348,12 @@ void Lowerer::RegisterAllClassDefinitions() {
           (ci < class_owner_inst_by_id_.size()) ? class_owner_inst_by_id_[ci] : nullptr;
       const ScopedTempInstScope inst_guard(scopes_, scope_by_elab_, inst_local_classes_,
                                            owner_inst);
-      const std::optional<size_t> owner_sidx = inst_guard.sidx;
+      std::optional<size_t> owner_sidx{0u};
+      if (inst_guard.sidx.has_value()) {
+        owner_sidx = *inst_guard.sidx;
+      } else {
+        owner_sidx.reset();
+      }
       const size_t eval_sidx = owner_sidx.value_or(scopes_.size());
       for (const lang::VarDecl& f : cls_decl->fields) {
         if (f.is_static) {

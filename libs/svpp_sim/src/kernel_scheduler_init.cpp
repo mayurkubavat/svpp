@@ -61,8 +61,8 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     const ir::SimSignal& s = design_.signals[i];
     Logic4 init = s.init_val;
     std::vector<uint32_t> elem_offs;
-    if (!s.struct_fields.empty()) {
-      for (const ir::StructFieldInfo& sf : s.struct_fields) {
+    if (const auto sfields = s.StructFields(); !sfields.empty()) {
+      for (const ir::StructFieldInfo& sf : sfields) {
         if (sf.width == 64u && !sf.is_real) {
           elem_offs.push_back(sf.lsb_offset);
         }
@@ -195,7 +195,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     const ir::SimProcess& proc = design_.processes[i];
     Impl::ProcRuntime& pr = impl_->procs[i];
     pr.owner_scope = proc.scope;
-    for (const ir::LocalSlotMeta& lm : proc.locals) {
+    for (const ir::LocalSlotMeta& lm : design_.ProcessLocals(proc)) {
       pr.locals.push_back(impl_->AllocInitialLocalValue(lm));
     }
     if (proc.kind == ir::SimProcessKind::kContinuousAssign ||
@@ -235,12 +235,12 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
       impl_->EnqueueActive(proc.id);
     } else if (proc.kind == ir::SimProcessKind::kInitial) {
       pr.frames.push_back(
-          Impl::ExecFrame{.kind = Impl::ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
+          Impl::ExecFrame{.kind = Impl::ExecFrame::Kind::kStmt, .stmt = design_.ProcessBody(proc)});
       impl_->EnqueueActive(proc.id);
     } else if (proc.kind == ir::SimProcessKind::kAlways ||
                proc.kind == ir::SimProcessKind::kAlwaysFf) {
-      pr.frames.push_back(
-          Impl::ExecFrame{.kind = Impl::ExecFrame::Kind::kAlwaysLoop, .stmt = proc.body.get()});
+      pr.frames.push_back(Impl::ExecFrame{.kind = Impl::ExecFrame::Kind::kAlwaysLoop,
+                                          .stmt = design_.ProcessBody(proc)});
       impl_->EnqueueActive(proc.id);
     }
   }
@@ -403,19 +403,19 @@ Status Kernel::Impl::EnsureInitialized() {
       continue;
     }
     const ir::SimProcess& proc = design.processes[i];
-    const auto* ew =
-        (proc.body != nullptr) ? std::get_if<ir::EventWaitIrStmt>(&proc.body->node) : nullptr;
+    const ir::IrStmt* pbody = design.ProcessBody(proc);
+    const auto* ew = (pbody != nullptr) ? std::get_if<ir::EventWaitIrStmt>(&pbody->node) : nullptr;
     if (ew == nullptr) {
       continue;
     }
-    pr.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kAlwaysLoop, .stmt = proc.body.get()});
+    pr.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kAlwaysLoop, .stmt = pbody});
     if (ew->body != nullptr) {
       pr.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = ew->body.get()});
     }
     for (const ir::Sensitivity& ev : ew->events) {
       if (ev.edge == ir::IrEdge::kPosedge || ev.edge == ir::IrEdge::kNegedge ||
           ev.edge == ir::IrEdge::kEdge) {
-        pr.last_clock_sig = ev.signal;
+        pr.last_clock_sig = design.ResolveProcessSignal(proc, ev.signal);
         pr.last_clock_edge = ev.edge;
       }
     }
@@ -545,7 +545,8 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
       return false;
     }
     const ir::SimProcess& proc = design.processes[pid.Index()];
-    const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+    const ir::IrStmt* pbody = design.ProcessBody(proc);
+    const auto* ew = (pbody != nullptr) ? std::get_if<ir::EventWaitIrStmt>(&pbody->node) : nullptr;
     return ew != nullptr && pr.frames[1].stmt == ew->body.get();
   };
 
@@ -727,7 +728,8 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
           FlushDeferredAssertionsForProcess(pid);
           pr.lifecycle = ProcLifecycle::kReady;
           pr.wait_kind = ProcWaitKind::kNone;
-          pr.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
+          pr.frames.push_back(
+              ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = design.ProcessBody(proc)});
         }
       }
     }

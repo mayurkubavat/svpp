@@ -138,10 +138,12 @@ struct alignas(128) SimWriteLog {
     SourceLoc loc = SourceLoc::Unknown();
   };
   struct StagedCovBranch {
+    ScopeId scope = ScopeId::Invalid();
     const void* ir_node = nullptr;
     uint32_t arm_index = 0;
   };
   struct StagedCovCond {
+    ScopeId scope = ScopeId::Invalid();
     const ir::IrExpr* expr = nullptr;
     uint32_t bits = 0;
     uint32_t mask = 0;

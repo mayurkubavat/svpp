@@ -155,10 +155,47 @@ struct GateEvalSpec {
   std::optional<IrLvalue> direct_target;      ///< Direct signal lvalue (single-driver fast path).
 };
 
+/// @brief Type signature metadata for one canonical signal slot referenced by a `ProcessTemplate`.
+struct TemplateSigSlotMeta {
+  uint32_t slot = 0;       ///< Zero-based index into `SimScope::template_sig_table`.
+  uint32_t width = 1;      ///< Expected packed bit width of the bound signal.
+  bool is_signed = false;  ///< Expected signedness of the bound signal.
+  bool four_state = true;  ///< Expected 4-state storage flag of the bound signal.
+};
+
+/// @brief Type signature metadata for one canonical unpacked array slot in a `ProcessTemplate`.
+struct TemplateArrSlotMeta {
+  uint32_t slot = 0;            ///< Zero-based index into `SimScope::template_arr_table`.
+  uint32_t elem_width = 1;      ///< Expected element bit width of the bound array.
+  bool elem_signed = false;     ///< Expected element signedness of the bound array.
+  bool elem_four_state = true;  ///< Expected element 4-state flag of the bound array.
+  uint32_t dim_count = 1;       ///< Expected number of unpacked dimensions.
+};
+
+/// @brief Canonical pure-local RTL process body shared across structurally identical instances.
+struct ProcessTemplate {
+  TemplateId id = TemplateId::Invalid();  ///< Dense index in `SimDesign::process_templates`.
+  SimProcessKind kind = SimProcessKind::kAlwaysComb;  ///< Process category of templated instances.
+  std::vector<LocalSlotMeta> locals;                  ///< Shared process-local automatic variables.
+  IrStmtPtr body;                              ///< Shared procedural body or direct assign stmt.
+  IrExprPtr cont_rhs;                          ///< Shared RHS expression for net-driving `assign`.
+  std::vector<TemplateSigSlotMeta> sig_slots;  ///< Referenced signal slots and expected types.
+  std::vector<TemplateArrSlotMeta> arr_slots;  ///< Referenced array slots and expected types.
+  std::vector<uint32_t> read_sig_slots;        ///< Static signal slot fanin (populated in Pass 5).
+  std::vector<uint32_t> read_arr_slots;        ///< Static array slot fanin (populated in Pass 5).
+  std::vector<uint32_t> write_sig_slots;       ///< Static signal slot fanout (populated in Pass 5).
+  std::vector<uint32_t> write_arr_slots;       ///< Static array slot fanout (populated in Pass 5).
+  uint32_t cont_net_target_slot = 0;           ///< Target signal slot for net-driving `assign`.
+  uint32_t cont_net_slice_lsb = 0;             ///< Driven bit slice LSB for net-driving `assign`.
+  uint32_t cont_net_width = 0;                 ///< Driven slice width (`> 0` iff net-driving).
+  SourceLoc loc = SourceLoc::Unknown();        ///< Source location of the canonical process.
+};
+
 /// @brief Elaborated simulation process scheduled by `svpp_sim::Kernel`.
 struct SimProcess {
   ProcessId id = ProcessId::Invalid();             ///< Dense index in `SimDesign::processes`.
   ScopeId scope = ScopeId::Invalid();              ///< Owning hierarchical scope.
+  TemplateId template_id = TemplateId::Invalid();  ///< Shared `ProcessTemplate` (`Invalid`=owned).
   SimProcessKind kind = SimProcessKind::kInitial;  ///< Process category.
   bool is_reactive = false;                        ///< True for `program` processes (§4.4 / §24).
   bool is_var_init = false;                        ///< True for §6.8 static variable init blocks.
@@ -247,6 +284,12 @@ class PathIdIndex {
   /// @brief Returns true when no entries are indexed.
   /// @return True iff `Size() == 0`.
   [[nodiscard]] bool Empty() const noexcept { return count_ == 0u; }
+
+  /// @brief Returns the heap byte capacity currently allocated for hash table slots.
+  /// @return Allocated slot buffer size in bytes (`slots_.capacity() * sizeof(uint32_t)`).
+  [[nodiscard]] uint64_t HeapBytes() const noexcept {
+    return static_cast<uint64_t>(slots_.capacity()) * sizeof(uint32_t);
+  }
 
   /// @brief Removes all indexed entries and releases slot storage.
   void Clear() noexcept {
@@ -368,6 +411,32 @@ class PathIdIndex {
   size_t count_ = 0u;
 };
 
+/// @brief Disjoint itemized memory footprint breakdown and diagnostic counts for `SimDesign`.
+struct IrMemoryStats {
+  uint64_t signals_bytes = 0;    ///< `signals` + `signal_aliases` structs & local names.
+  uint64_t arrays_bytes = 0;     ///< `arrays` structs, dimension metadata & local names.
+  uint64_t scopes_bytes = 0;     ///< `scopes` structs, children, localparams & maps.
+  uint64_t processes_bytes = 0;  ///< `processes` structs, sensitivities, locals & fanin/out.
+  uint64_t process_templates_bytes = 0;  ///< Shared canonical process template storage.
+  uint64_t expr_nodes_bytes = 0;         ///< All `IrExpr` nodes, strings, vectors & boxed payloads.
+  uint64_t stmt_nodes_bytes = 0;         ///< All `IrStmt` nodes, lvalues, strings & boxed payloads.
+  uint64_t subprograms_bytes = 0;        ///< `subprograms` structs, arg/local metadata & paths.
+  uint64_t struct_fields_bytes = 0;      ///< Deduplicated shared `StructFieldInfo` tables.
+  uint64_t paths_bytes = 0;              ///< Full hierarchical path strings & `PathIdIndex` tables.
+  uint64_t other_bytes = 0;              ///< Remaining IR (`SimDesign`, nets, classes, SVA, etc.).
+  uint64_t total_bytes = 0;              ///< Strict sum of all 11 disjoint byte buckets above.
+
+  uint64_t expr_nodes_count = 0;          ///< Total walked `IrExpr` node instances.
+  uint64_t stmt_nodes_count = 0;          ///< Total walked `IrStmt` node instances.
+  uint64_t unique_struct_layouts = 0;     ///< Distinct non-empty `StructFieldInfo` tables.
+  uint64_t unique_process_templates = 0;  ///< Distinct shared process body templates.
+  uint64_t templated_processes = 0;       ///< Processes sharing a canonical process template.
+  uint64_t signal_full_path_bytes = 0;    ///< Heap bytes of `SimSignal::full_path` strings.
+  uint64_t array_full_path_bytes = 0;     ///< Heap bytes of `SimArray::full_path` strings.
+  uint64_t alias_full_path_bytes = 0;     ///< Heap bytes of `SimSignalAlias::full_path` strings.
+  uint64_t scope_full_path_bytes = 0;     ///< Heap bytes of `SimScope::full_path` strings.
+};
+
 /// @brief Immutable, dense-indexed design representation consumed by `svpp_sim` & `svpp_wavedb`.
 struct SimDesign {
   TimescaleInfo timescale{};                   ///< Global finest simulation timescale.
@@ -385,6 +454,7 @@ struct SimDesign {
   std::vector<SimSubprogram> subprograms;             ///< Functions, tasks, and DPI imports.
   std::vector<SimDpiExport> dpi_exports;              ///< DPI-C exported subprograms.
   std::vector<SimConcurrentAssert> assertions;        ///< Concurrent SVA monitors & expects.
+  std::vector<ProcessTemplate> process_templates;     ///< Shared canonical RTL process templates.
   std::vector<SimProcess> processes;                  ///< Simulation processes (`ProcessId`).
   GlsTimingIR gls;                                    ///< GLS UDP, specify, and timing IR.
   GateSwitchIR gate_switch;                           ///< Switch, strength, and alias IR.
@@ -636,6 +706,79 @@ struct SimDesign {
     }
     return !scopes[sc.Index()].ip_protected || scopes[sc.Index()].ip_rights.allow_debug;
   }
+
+  /// @brief Returns the effective IR body statement for @p proc (owned or shared template).
+  /// @param proc Simulation process descriptor.
+  /// @return Non-owning pointer to the process body statement, or `nullptr` if absent.
+  [[nodiscard]] const IrStmt* ProcessBody(const SimProcess& proc) const noexcept {
+    if (proc.template_id.IsValid() && proc.template_id.Index() < process_templates.size()) {
+      return process_templates[proc.template_id.Index()].body.get();
+    }
+    return proc.body.get();
+  }
+
+  /// @brief Returns the effective continuous-assign RHS expression for @p proc (owned or template).
+  /// @param proc Simulation process descriptor.
+  /// @return Non-owning pointer to the RHS expression, or `nullptr` if absent.
+  [[nodiscard]] const IrExpr* ProcessContRhs(const SimProcess& proc) const noexcept {
+    if (proc.template_id.IsValid() && proc.template_id.Index() < process_templates.size()) {
+      return process_templates[proc.template_id.Index()].cont_rhs.get();
+    }
+    return proc.cont_rhs.get();
+  }
+
+  /// @brief Returns the effective process-local variable slot metadata table for @p proc.
+  /// @param proc Simulation process descriptor.
+  /// @return Reference to owned or shared template local slot metadata.
+  [[nodiscard]] const std::vector<LocalSlotMeta>& ProcessLocals(
+      const SimProcess& proc) const noexcept {
+    if (proc.template_id.IsValid() && proc.template_id.Index() < process_templates.size()) {
+      return process_templates[proc.template_id.Index()].locals;
+    }
+    return proc.locals;
+  }
+
+  /// @brief Returns the per-scope template signal slot table active for @p proc.
+  /// @param proc Simulation process descriptor.
+  /// @return Non-empty span for templated processes; empty span for unshared processes.
+  [[nodiscard]] std::span<const SignalId> ProcessSigTable(const SimProcess& proc) const noexcept {
+    if (!proc.template_id.IsValid() || !proc.scope.IsValid() ||
+        proc.scope.Index() >= scopes.size()) {
+      return {};
+    }
+    return scopes[proc.scope.Index()].template_sig_table;
+  }
+
+  /// @brief Returns the per-scope template array slot table active for @p proc.
+  /// @param proc Simulation process descriptor.
+  /// @return Non-empty span for templated processes; empty span for unshared processes.
+  [[nodiscard]] std::span<const ArrayId> ProcessArrTable(const SimProcess& proc) const noexcept {
+    if (!proc.template_id.IsValid() || !proc.scope.IsValid() ||
+        proc.scope.Index() >= scopes.size()) {
+      return {};
+    }
+    return scopes[proc.scope.Index()].template_arr_table;
+  }
+
+  /// @brief Resolves a concrete or template-slot signal ID in the context of @p proc.
+  /// @param proc Simulation process descriptor.
+  /// @param sig Concrete `SignalId` or tagged template signal slot.
+  /// @return Concrete `SignalId` in `signals`, or `SignalId::Invalid()` if out of bounds.
+  [[nodiscard]] SignalId ResolveProcessSignal(const SimProcess& proc, SignalId sig) const noexcept {
+    return IsTemplateSignalSlot(sig) ? ResolveTemplateSignal(sig, ProcessSigTable(proc)) : sig;
+  }
+
+  /// @brief Resolves a concrete or template-slot array ID in the context of @p proc.
+  /// @param proc Simulation process descriptor.
+  /// @param arr Concrete `ArrayId` or tagged template array slot.
+  /// @return Concrete `ArrayId` in `arrays`, or `ArrayId::Invalid()` if out of bounds.
+  [[nodiscard]] ArrayId ResolveProcessArray(const SimProcess& proc, ArrayId arr) const noexcept {
+    return IsTemplateArraySlot(arr) ? ResolveTemplateArray(arr, ProcessArrTable(proc)) : arr;
+  }
+
+  /// @brief Computes an itemized memory footprint breakdown across all IR arenas and metadata.
+  /// @return Disjoint byte buckets summing strictly to `total_bytes`, plus diagnostic counts.
+  [[nodiscard]] IrMemoryStats ComputeIrMemoryStats() const;
 };
 
 }  // namespace svpp::ir

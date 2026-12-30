@@ -13,6 +13,7 @@
 #include "cli_compat.hpp"
 #include "cli_cov_uvm.hpp"
 #include "cli_internal.hpp"
+#include "cli_ir_cache.hpp"
 #include "cli_log.hpp"
 #include "cli_log_stream.hpp"
 
@@ -56,7 +57,8 @@ int HandleSimulateSubcommand(int argc, char** argv) {
             "  Supports --seed/-svseed, --solver, --backend, --threads, --max-time,\n"
             "  --strict-time-limit, --vcd, --fst, --fst-depth, --fst-scope, --save, --restart,\n"
             "  --cov-out, --code-cov, --code-cov-json, --ucis, --junit, --vpi, -sv_lib,\n"
-            "  -i/--interactive, -do, -input, -ucli, -tcl, -l/--log, --json, --stats-json.\n");
+            "  --require-ir-cache, -i/--interactive, -do, -input, -ucli, -tcl, -l/--log, --json,\n"
+            "  --stats-json.\n");
         return 0;
       }
       if (arg == "--sim-only") {
@@ -227,8 +229,9 @@ int HandleSimulateSubcommand(int argc, char** argv) {
         continue;
       }
       svpp::Status st = svpp::OkStatus();
-      if (TryConsumeCommonOption(argc, argv, i, in, run_opts.max_time, st,
-                                 CompatOptionPolicy{.allow_quiet = true})) {
+      if (TryConsumeCommonOption(
+              argc, argv, i, in, run_opts.max_time, st,
+              CompatOptionPolicy{.allow_quiet = true, .allow_require_ir_cache = true})) {
         if (!st.has_value()) {
           PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
           return static_cast<int>(st.error().CliExitCode());
@@ -292,11 +295,19 @@ int HandleSimulateSubcommand(int argc, char** argv) {
     restart_ckpt_path = ResolveCliPath(in.cli_cwd, restart_ckpt_path->string());
   }
   bool used_binary_cache = false;
-  auto snap = LoadSnapshotFast(*snapshot_path, &used_binary_cache);
+  std::string ir_cache_miss_reason;
+  auto snap = LoadSnapshotFast(*snapshot_path, &used_binary_cache, &ir_cache_miss_reason,
+                               in.require_ir_cache);
   if (!snap.has_value()) {
     PrintCliError(snap.error(), in.diag_opts, json_mode || stats_json);
     return static_cast<int>(snap.error().CliExitCode());
   }
+  CliIrCacheReport ir_cache_report;
+  ir_cache_report.used_binary_cache = used_binary_cache;
+  ir_cache_report.cache_path = BinaryIrCachePathForSnapshot(*snapshot_path);
+  ir_cache_report.status = used_binary_cache ? IrCacheStatus::kHit : IrCacheStatus::kMissFallback;
+  ir_cache_report.reason = std::move(ir_cache_miss_reason);
+  EmitIrCacheVerboseNote(ir_cache_report, in, json_mode || stats_json);
   MergeSnapshotRuntimeDefaults(snap->runtime_defaults, in, cov_uvm_opts);
   SyncParsedInputsToCovUvm(in, cov_uvm_opts);
   svpp::ir::SimDesign design = std::move(snap->design);
@@ -445,7 +456,7 @@ int HandleSimulateSubcommand(int argc, char** argv) {
         svpp::Error::Make(svpp::ErrorCode::kTimeLimit,
                           fmt::format("simulation reached --max-time {}", res->end_time));
     if ((json_mode || stats_json) && in.diag_opts.format == svpp::DiagnosticFormat::kHuman) {
-      CliPrintStdout(FormatRunJson(*res, backend_name, outcome, &err) + "\n");
+      PrintAnnotatedJsonLine(FormatRunJson(*res, backend_name, outcome, &err), ir_cache_report);
     } else {
       if (!json_mode && !stats_json && in.diag_opts.format == svpp::DiagnosticFormat::kHuman) {
         stream_writer.PrintFallbackStdout(res->stdout_text);
@@ -462,9 +473,9 @@ int HandleSimulateSubcommand(int argc, char** argv) {
   }
 
   if (json_mode) {
-    CliPrintStdout(FormatRunJson(*res, backend_name, outcome, nullptr) + "\n");
+    PrintAnnotatedJsonLine(FormatRunJson(*res, backend_name, outcome, nullptr), ir_cache_report);
   } else if (stats_json) {
-    CliPrintStdout(FormatStatsJson(design, *res, backend_name, outcome) + "\n");
+    PrintAnnotatedJsonLine(FormatStatsJson(design, *res, backend_name, outcome), ir_cache_report);
   } else {
     stream_writer.PrintFallbackStdout(res->stdout_text);
     if (!vpi_log.empty()) {

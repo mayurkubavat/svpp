@@ -14,6 +14,7 @@
 #include <filesystem>
 #include <fstream>
 #include <optional>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -65,6 +66,7 @@ struct CodegenCtx {
   bool two_state = false;
   bool in_ff = false;
   const std::vector<ir::LocalSlotMeta>* locals = nullptr;
+  std::span<const SignalId> sig_map{};
 
   std::string EmitExpr(const ir::IrExpr& expr, uint32_t ctx_w = 0u) const {
     return std::visit(
@@ -96,7 +98,8 @@ struct CodegenCtx {
             return fmt::format("V4{{{}ULL, {}ULL, {}u, {}}}", av, bv, w,
                                n.value.IsSigned() ? "true" : "false");
           } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-            const auto idx = n.signal.Index();
+            const SignalId rs = ir::ResolveTemplateSignal(n.signal, sig_map);
+            const auto idx = rs.Index();
             const auto& s = design.signals[idx];
             if (two_state) {
               return fmt::format("V2{{m->a[{}u], {}u, {}}}", idx, s.width,
@@ -307,7 +310,8 @@ struct CodegenCtx {
           } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
             const std::string rhs = EmitExpr(*n.rhs, n.lhs.width);
             if (const auto* sl = std::get_if<ir::SignalLval>(&n.lhs.target); sl != nullptr) {
-              const auto idx = sl->signal.Index();
+              const SignalId rs = ir::ResolveTemplateSignal(sl->signal, sig_map);
+              const auto idx = rs.Index();
               const auto& s = design.signals[idx];
               const char* arr_a = (in_ff && n.non_blocking) ? "next_a" : "m->a";
               const char* arr_b = (in_ff && n.non_blocking) ? "next_b" : "m->b";
@@ -434,9 +438,11 @@ Result<NativeExportArtifacts> EmitNativeFusedModel(const ir::SimDesign& design,
   for (const ir::SimProcess& proc : design.processes) {
     if (proc.kind == ir::SimProcessKind::kContinuousAssign ||
         proc.kind == ir::SimProcessKind::kAlwaysComb) {
+      const auto& proc_locals = design.ProcessLocals(proc);
+      const ir::IrStmt* pbody = design.ProcessBody(proc);
       src << "  {\n";
-      for (size_t li = 0; li < proc.locals.size(); ++li) {
-        const auto& lm = proc.locals[li];
+      for (size_t li = 0; li < proc_locals.size(); ++li) {
+        const auto& lm = proc_locals[li];
         const auto [av, bv] = Logic4ToAvalBval(lm.init_val);
         if (emit_2s) {
           src << "    V2 loc_" << li << "{" << (av & ~bv) << "ULL, " << lm.width << "u, "
@@ -446,9 +452,10 @@ Result<NativeExportArtifacts> EmitNativeFusedModel(const ir::SimDesign& design,
               << (lm.is_signed ? "true" : "false") << "};\n";
         }
       }
-      if (proc.body != nullptr) {
-        comb_ctx.locals = &proc.locals;
-        comb_ctx.EmitStmt(proc.body.get(), src, 2);
+      if (pbody != nullptr) {
+        comb_ctx.locals = &proc_locals;
+        comb_ctx.sig_map = design.ProcessSigTable(proc);
+        comb_ctx.EmitStmt(pbody, src, 2);
       }
       src << "  }\n";
     }
@@ -488,13 +495,15 @@ Result<NativeExportArtifacts> EmitNativeFusedModel(const ir::SimDesign& design,
       << "  uint64_t next_a[" << nsig << "]{}; uint64_t next_b[" << nsig << "]{};\n"
       << "  uint8_t dirty[" << nsig << "]{};\n";
   for (const ir::SimProcess& proc : design.processes) {
+    const ir::IrStmt* pbody = design.ProcessBody(proc);
     if ((proc.kind == ir::SimProcessKind::kAlwaysFf || proc.kind == ir::SimProcessKind::kAlways) &&
-        proc.body != nullptr) {
-      if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+        pbody != nullptr) {
+      if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&pbody->node);
           ew != nullptr && ew->body != nullptr) {
+        const auto& proc_locals = design.ProcessLocals(proc);
         src << "  {\n";
-        for (size_t li = 0; li < proc.locals.size(); ++li) {
-          const auto& lm = proc.locals[li];
+        for (size_t li = 0; li < proc_locals.size(); ++li) {
+          const auto& lm = proc_locals[li];
           if (emit_2s) {
             src << "    V2 loc_" << li << "{0ULL, " << lm.width << "u, "
                 << (lm.is_signed ? "true" : "false") << "};\n";
@@ -503,7 +512,8 @@ Result<NativeExportArtifacts> EmitNativeFusedModel(const ir::SimDesign& design,
                 << (lm.is_signed ? "true" : "false") << "};\n";
           }
         }
-        ff_ctx.locals = &proc.locals;
+        ff_ctx.locals = &proc_locals;
+        ff_ctx.sig_map = design.ProcessSigTable(proc);
         ff_ctx.EmitStmt(ew->body.get(), src, 2);
         src << "  }\n";
       }

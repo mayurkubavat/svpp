@@ -42,9 +42,11 @@ struct LibrarySetupConfig {
     bool* wrote_binary_cache_out = nullptr);
 
 /// Loads `.svppsnap` using the binary `.ircache` sidecar when valid (zero re-parse/re-elab),
-/// falling back seamlessly to `LoadElaboratedSnapshot()` otherwise.
+/// falling back seamlessly to `LoadElaboratedSnapshot()` otherwise unless `require_binary_cache`
+/// is set.
 [[nodiscard]] svpp::Result<svpp::frontend::ElaboratedSnapshot> LoadSnapshotFast(
-    const std::filesystem::path& snap_path, bool* used_binary_cache_out = nullptr);
+    const std::filesystem::path& snap_path, bool* used_binary_cache_out = nullptr,
+    std::string* miss_reason_out = nullptr, bool require_binary_cache = false);
 
 /// Captures build-time UPF/SDF/DPI/X-prop/coverage defaults into `SnapshotRuntimeDefaults`.
 void PopulateSnapshotRuntimeDefaults(const ParsedInputs& in, const CovUvmCliOptions& cov_uvm_opts,

@@ -134,6 +134,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 SVPP_RETURN_IF_ERROR(
                     CheckFieldAccess(design_.classes[cid->Index()], node.name, expr.loc));
               }
+              if (*se != nullptr && std::holds_alternative<ir::SignalReadExpr>((*se)->node)) {
+                MarkNonLocalRef();
+              }
               return std::move(*se);
             }
           }
@@ -173,6 +176,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             }
             if (const auto stit = fb->static_signals.find(node.name);
                 stit != fb->static_signals.end()) {
+              MarkNonLocalRef();
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
                   .node = ir::SignalReadExpr{.signal = stit->second},
                   .loc = expr.loc,
@@ -180,6 +184,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             }
             if (const auto sait = fb->static_arrays.find(node.name);
                 sait != fb->static_arrays.end()) {
+              MarkNonLocalRef();
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
                   .node = ir::ArrayReadExpr{.array = sait->second, .indices = {}},
                   .loc = expr.loc,
@@ -200,6 +205,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             if (const auto sfit = cdef.static_fields.find(node.name);
                 sfit != cdef.static_fields.end()) {
               SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, node.name, expr.loc));
+              MarkNonLocalRef();
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
                   .node = ir::SignalReadExpr{.signal = sfit->second},
                   .loc = expr.loc,
@@ -227,6 +233,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                 enc_sf.has_value()) {
               SVPP_RETURN_IF_ERROR(
                   CheckFieldAccess(design_.classes[enc_sf->first.Index()], node.name, expr.loc));
+              MarkNonLocalRef();
               return std::make_unique<ir::IrExpr>(ir::IrExpr{
                   .node = ir::SignalReadExpr{.signal = enc_sf->second},
                   .loc = expr.loc,
@@ -483,6 +490,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
               for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
                 const ir::SimClassDef& wc = design_.classes[walk.Index()];
                 if (const auto sfit = wc.static_fields.find(key); sfit != wc.static_fields.end()) {
+                  MarkNonLocalRef();
                   return std::make_unique<ir::IrExpr>(ir::IrExpr{
                       .node = ir::SignalReadExpr{.signal = sfit->second}, .loc = expr.loc});
                 }
@@ -499,6 +507,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             // IEEE 1800-2023 §8.9: Static property read via an object handle (`obj.static_prop`).
             if (const auto sfit = cdef->static_fields.find(node.member);
                 sfit != cdef->static_fields.end()) {
+              MarkNonLocalRef();
               return std::make_unique<ir::IrExpr>(
                   ir::IrExpr{.node = ir::SignalReadExpr{.signal = sfit->second}, .loc = expr.loc});
             }

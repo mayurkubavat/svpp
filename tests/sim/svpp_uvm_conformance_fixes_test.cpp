@@ -3269,7 +3269,7 @@ endmodule
       svpp::frontend::CompileStringWithDiagnostics("port_collapse_force.sv", kForceIsoSv);
   ASSERT_TRUE(force_comp.Ok() && force_comp.design.has_value()) << FormatErrors(force_comp);
   EXPECT_FALSE(force_comp.design->FindSignalAlias("top.u_a.in_p").has_value());
-  EXPECT_FALSE(force_comp.design->FindSignalAlias("top.u_b.in_p").has_value());
+  EXPECT_TRUE(force_comp.design->FindSignalAlias("top.u_b.in_p").has_value());
   {
     svpp::sim::Kernel kf(*force_comp.design);
     auto rf = kf.Run();
@@ -3382,7 +3382,7 @@ endmodule
       svpp::frontend::CompileStringWithDiagnostics("wave3b_xmr_port_guard.sv", std::string(kXmrSv));
   ASSERT_TRUE(xmr_comp.Ok() && xmr_comp.design.has_value()) << FormatErrors(xmr_comp);
   EXPECT_FALSE(xmr_comp.design->FindSignalAlias("top.u1.in_p").has_value());
-  EXPECT_FALSE(xmr_comp.design->FindSignalAlias("top.u2.in_p").has_value());
+  EXPECT_TRUE(xmr_comp.design->FindSignalAlias("top.u2.in_p").has_value());
   {
     svpp::sim::Kernel kx(*xmr_comp.design);
     auto rx = kx.Run();

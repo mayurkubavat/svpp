@@ -236,14 +236,15 @@ void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, S
     pr.waiting_on_static_event = false;
     if (i < design.processes.size()) {
       const ir::SimProcess& proc = design.processes[i];
+      const ir::IrStmt* pbody = design.ProcessBody(proc);
       if ((proc.kind == ir::SimProcessKind::kAlways ||
            proc.kind == ir::SimProcessKind::kAlwaysFf) &&
-          proc.body != nullptr) {
-        if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+          pbody != nullptr) {
+        if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&pbody->node);
             ew != nullptr && !ew->events.empty() && ew->dynamic_events.empty() &&
             !ew->sequence_monitor.has_value()) {
           pr.uses_static_edge_fanout = true;
-          pr.static_event_wait_stmt = proc.body.get();
+          pr.static_event_wait_stmt = pbody;
           const bool at_top_wait = pr.IsBlockedOn(ProcWaitKind::kEvent) &&
                                    ((ew->body != nullptr && pr.frames.size() == 2u &&
                                      pr.frames[0].kind == ExecFrame::Kind::kAlwaysLoop &&
@@ -313,10 +314,11 @@ bool Kernel::Impl::IsCanonicalBatchFf(const ir::SimDesign& design, ProcessId pid
     return false;
   }
   const ir::SimProcess& proc = design.processes[pid.Index()];
-  if (proc.body == nullptr) {
+  const ir::IrStmt* pbody = design.ProcessBody(proc);
+  if (pbody == nullptr) {
     return false;
   }
-  const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+  const auto* ew = std::get_if<ir::EventWaitIrStmt>(&pbody->node);
   return ew != nullptr && ew->body != nullptr && pr.frames[1].stmt == ew->body.get();
 }
 
@@ -509,18 +511,19 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
   const bool warn_2s = owner_kernel_ != nullptr && owner_kernel_->options_.xprop.warn_two_state;
   for (size_t i = 0; i < design.processes.size(); ++i) {
     const ir::SimProcess& proc = design.processes[i];
+    const ir::IrStmt* pbody = design.ProcessBody(proc);
     if ((proc.kind != ir::SimProcessKind::kAlways && proc.kind != ir::SimProcessKind::kAlwaysFf) ||
-        proc.body == nullptr) {
+        pbody == nullptr) {
       continue;
     }
-    const auto* ew = std::get_if<ir::EventWaitIrStmt>(&proc.body->node);
+    const auto* ew = std::get_if<ir::EventWaitIrStmt>(&pbody->node);
     if (ew == nullptr || ew->events.empty() || !ew->dynamic_events.empty() ||
         ew->sequence_monitor.has_value()) {
       continue;
     }
     ProcRuntime& pr = procs[i];
     pr.uses_static_edge_fanout = true;
-    pr.static_event_wait_stmt = proc.body.get();
+    pr.static_event_wait_stmt = pbody;
     const bool can_batch =
         gls_timing == nullptr && ew->body != nullptr && i < plan.parallel_ff_eligible.size() &&
         plan.parallel_ff_eligible[i] && !IsXPropEnabled(proc.id) && !warn_2s &&
@@ -533,10 +536,11 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
     if (can_batch) {
       is_batch_ff_proc_[i] = 1u;
       for (const ir::Sensitivity& ev : ew->events) {
-        if (!ev.signal.IsValid() || ev.signal.Index() >= static_edge_fanout_.size()) {
+        const SignalId esig = design.ResolveProcessSignal(proc, ev.signal);
+        if (!esig.IsValid() || esig.Index() >= static_edge_fanout_.size()) {
           continue;
         }
-        StaticEdgeFanoutBuckets& b = static_edge_fanout_[ev.signal.Index()];
+        StaticEdgeFanoutBuckets& b = static_edge_fanout_[esig.Index()];
         auto& dst = (ev.edge == ir::IrEdge::kPosedge) ? b.batch_ff_posedge : b.batch_ff_negedge;
         if (dst.empty() || dst.back() != proc.id) {
           dst.push_back(proc.id);
@@ -545,10 +549,11 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
       continue;
     }
     for (const ir::Sensitivity& ev : ew->events) {
-      if (!ev.signal.IsValid() || ev.signal.Index() >= static_edge_fanout_.size()) {
+      const SignalId esig = design.ResolveProcessSignal(proc, ev.signal);
+      if (!esig.IsValid() || esig.Index() >= static_edge_fanout_.size()) {
         continue;
       }
-      StaticEdgeFanoutBuckets& b = static_edge_fanout_[ev.signal.Index()];
+      StaticEdgeFanoutBuckets& b = static_edge_fanout_[esig.Index()];
       const StaticEdgeWaiter sw{
           .proc = proc.id,
           .edge = ev.edge,

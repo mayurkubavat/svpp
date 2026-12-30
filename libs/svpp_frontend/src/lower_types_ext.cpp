@@ -359,14 +359,25 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
   const size_t n_formal = callee_sub.args.size();
   const size_t total = std::max(n_formal, ast_args.size());
   std::vector<const lang::Expr*> ordered(total, nullptr);
+  std::vector<bool> bound(total, false);
 
+  bool seen_named = false;
   size_t pos_idx = 0;
   for (size_t i = 0; i < ast_args.size(); ++i) {
     const std::string& aname = (i < arg_names.size()) ? arg_names[i] : std::string{};
     if (!aname.empty()) {
+      seen_named = true;
       bool matched = false;
       for (size_t fi = 0; fi < n_formal; ++fi) {
         if (callee_sub.args[fi].name == aname) {
+          if (bound[fi]) {
+            return std::unexpected(
+                Error::Make(ErrorCode::kElaboration,
+                            fmt::format("duplicate argument binding for '.{}' in call to '{}'",
+                                        aname, callee_sub.full_path),
+                            loc));
+          }
+          bound[fi] = true;
           ordered[fi] = ast_args[i].get();
           matched = true;
           break;
@@ -380,7 +391,15 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
                         loc));
       }
     } else {
+      if (seen_named) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kElaboration,
+                        fmt::format("positional argument after named argument in call to '{}'",
+                                    callee_sub.full_path),
+                        loc));
+      }
       if (pos_idx < ordered.size()) {
+        bound[pos_idx] = true;
         ordered[pos_idx++] = ast_args[i].get();
       }
     }
@@ -415,12 +434,23 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
       is_default = true;
     }
     if (aexpr == nullptr) {
-      out_args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::ConstExpr{.value = Logic4::Zero(
-                                    i < n_formal ? callee_sub.args[i].width : 32u,
-                                    i < n_formal ? callee_sub.args[i].is_signed : true)},
-          .loc = loc,
-      }));
+      if (i < n_formal && callee_sub.args[i].local_slot < callee_sub.locals.size()) {
+        const ir::LocalSlotMeta& lm = callee_sub.locals[callee_sub.args[i].local_slot];
+        out_args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node =
+                lm.hvl_kind == ir::HvlKind::kString
+                    ? ir::IrExprVariant(ir::StringConstExpr{.value = lm.init_str})
+                    : ir::IrExprVariant(ir::ConstExpr{.value = lm.init_val, .is_real = lm.is_real}),
+            .loc = loc,
+        }));
+      } else {
+        out_args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::ConstExpr{.value = Logic4::Zero(
+                                      i < n_formal ? callee_sub.args[i].width : 32u,
+                                      i < n_formal ? callee_sub.args[i].is_signed : true)},
+            .loc = loc,
+        }));
+      }
       out_lvals.emplace_back(std::nullopt);
       continue;
     }
@@ -430,7 +460,8 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
     // Whole fixed-size unpacked array passed to a `ref` / `const ref` parameter!
     if (!is_default && is_ref && sidx.has_value()) {
       if (const auto* aid_expr = std::get_if<lang::IdentExpr>(&aexpr->node);
-          aid_expr != nullptr && aid_expr->package_scope.empty() && aid_expr->scope_chain.empty()) {
+          aid_expr != nullptr && aid_expr->package_scope.empty() && aid_expr->scope_chain.empty() &&
+          (fb == nullptr || !fb->slot_by_name.contains(aid_expr->name))) {
         if (const auto aid = LookupScopeArray(*sidx, aid_expr->name); aid.has_value()) {
           out_args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
               .node = ir::ConstExpr{.value = Logic4::FromU64(64u, aid->raw, false)},

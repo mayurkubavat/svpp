@@ -318,18 +318,42 @@ class CodeCoverageCollector {
   /// @param loc Source file/line location of the statement.
   void RecordLineHit(SourceLoc loc) noexcept;
 
-  /// @brief Records a hit on branch site @p ir_node (`IrStmt*` or `IrExpr*`) arm @p arm_index.
+  /// @brief Records a hit on branch site @p ir_node (`IrStmt*` or `IrExpr*`) arm @p arm_index
+  ///        attributed to instance scope @p scope.
+  /// @param scope Instance scope executing the branch.
+  /// @param ir_node Pointer to the instrumented IR statement or expression node.
+  /// @param arm_index Zero-based branch arm index taken at runtime.
+  void RecordBranchHit(ScopeId scope, const void* ir_node, uint32_t arm_index) noexcept;
+
+  /// @brief Backward-compatible overload crediting the first matching @p ir_node site.
   /// @param ir_node Pointer to the instrumented IR statement or expression node.
   /// @param arm_index Zero-based branch arm index taken at runtime.
   void RecordBranchHit(const void* ir_node, uint32_t arm_index) noexcept;
 
-  /// @brief Returns the registered atomic sub-expressions for a decision @p cond_expr.
+  /// @brief Returns the registered atomic sub-expressions for decision @p cond_expr in @p scope.
+  /// @param scope Instance scope evaluating the decision.
+  /// @param cond_expr Pointer to the decision IR expression node.
+  /// @return Span of registered `ConditionAtomRef` descriptors, or an empty span if untracked.
+  [[nodiscard]] std::span<const ConditionAtomRef> GetConditionAtoms(
+      ScopeId scope, const ir::IrExpr* cond_expr) const noexcept;
+
+  /// @brief Backward-compatible overload returning atoms for the first matching @p cond_expr.
   /// @param cond_expr Pointer to the decision IR expression node.
   /// @return Span of registered `ConditionAtomRef` descriptors, or an empty span if untracked.
   [[nodiscard]] std::span<const ConditionAtomRef> GetConditionAtoms(
       const ir::IrExpr* cond_expr) const noexcept;
 
-  /// @brief Records one truth-table observation `(bits, mask) -> decision` for @p cond_expr.
+  /// @brief Records one truth-table observation `(bits, mask) -> decision` for @p cond_expr in
+  ///        @p scope.
+  /// @param scope Instance scope evaluating the decision.
+  /// @param cond_expr Pointer to the decision IR expression node.
+  /// @param bits Bitmask of evaluated boolean truth values for each atom.
+  /// @param mask Bitmask indicating which atoms were known/evaluated (not X/Z/short-circuited).
+  /// @param decision Boolean outcome of the enclosing decision expression.
+  void RecordConditionEval(ScopeId scope, const ir::IrExpr* cond_expr, uint32_t bits, uint32_t mask,
+                           bool decision) noexcept;
+
+  /// @brief Backward-compatible overload recording a truth-table observation for @p cond_expr.
   /// @param cond_expr Pointer to the decision IR expression node.
   /// @param bits Bitmask of evaluated boolean truth values for each atom.
   /// @param mask Bitmask indicating which atoms were known/evaluated (not X/Z/short-circuited).
@@ -352,6 +376,19 @@ class CodeCoverageCollector {
   [[nodiscard]] const CodeCoverageOptions& Options() const noexcept { return options_; }
 
  private:
+  struct CovSiteKey {
+    uint32_t scope_raw = 0;
+    const void* ptr = nullptr;
+    bool operator==(const CovSiteKey&) const noexcept = default;
+  };
+  struct CovSiteKeyHash {
+    size_t operator()(const CovSiteKey& k) const noexcept {
+      const uint64_t a = static_cast<uint64_t>(k.scope_raw) * 0x9E37'79B9'7F4A'7C15ULL;
+      const uint64_t b = reinterpret_cast<std::uintptr_t>(k.ptr);
+      return static_cast<size_t>(a ^ (b + 0x9E37'79B9ULL + (a << 6u) + (a >> 2u)));
+    }
+  };
+
   struct LineSiteKey {
     uint32_t scope_raw = 0;
     uint32_t file_id = 0;
@@ -457,13 +494,16 @@ class CodeCoverageCollector {
   [[nodiscard]] size_t AllocCounter();
   void RegisterLineSite(ScopeId scope_id, SourceLoc loc, std::string_view scope_path,
                         std::string_view module_name);
-  void RegisterConditionSite(const ir::SimDesign& design, const ir::IrExpr& expr,
+  void RegisterConditionSite(const ir::SimDesign& design, const ir::IrExpr& expr, ScopeId scope_id,
                              std::string_view scope_path, std::string_view module_name,
-                             std::string_view kind, std::string_view expr_text);
-  void RegisterExprBranches(const ir::SimDesign& design, const ir::IrExpr& expr,
-                            std::string_view scope_path, std::string_view module_name);
+                             std::string_view kind, std::string_view expr_text,
+                             std::span<const SignalId> sig_map = {});
+  void RegisterExprBranches(const ir::SimDesign& design, const ir::IrExpr& expr, ScopeId scope_id,
+                            std::string_view scope_path, std::string_view module_name,
+                            std::span<const SignalId> sig_map = {});
   void RegisterStmtRecursive(const ir::SimDesign& design, const ir::IrStmt& stmt, ScopeId scope_id,
-                             std::string_view scope_path, std::string_view module_name);
+                             std::string_view scope_path, std::string_view module_name,
+                             std::span<const SignalId> sig_map = {});
   void DetectFsms(const ir::SimDesign& design);
   [[nodiscard]] std::string ResolveFileName(uint32_t file_id) const;
 
@@ -476,10 +516,12 @@ class CodeCoverageCollector {
   std::unordered_map<uint64_t, size_t> line_by_key_;
 
   std::vector<BranchMeta> branches_;
-  std::unordered_map<const void*, size_t> branch_by_ptr_;
+  std::unordered_map<CovSiteKey, size_t, CovSiteKeyHash> branch_by_ptr_;
+  std::unordered_map<const void*, size_t> branch_by_raw_ptr_;
 
   std::deque<ConditionSiteMeta> conditions_;
-  std::unordered_map<const ir::IrExpr*, size_t> cond_by_ptr_;
+  std::unordered_map<CovSiteKey, size_t, CovSiteKeyHash> cond_by_ptr_;
+  std::unordered_map<const ir::IrExpr*, size_t> cond_by_raw_ptr_;
 
   std::vector<ToggleMeta> toggles_;
   std::vector<int32_t> toggle_idx_by_sig_;

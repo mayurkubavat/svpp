@@ -31,6 +31,13 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
   }
   current_proc_ = pid;
   mut_state_for_calls_ = &state;
+  const ScopedTemplateContext tmpl_guard(*this,
+                                         (pid.Index() < design.processes.size())
+                                             ? design.ProcessSigTable(design.processes[pid.Index()])
+                                             : std::span<const SignalId>{},
+                                         (pid.Index() < design.processes.size())
+                                             ? design.ProcessArrTable(design.processes[pid.Index()])
+                                             : std::span<const ArrayId>{});
   uint64_t activation_loop_iters = 0;
 
   auto clear_call_ctx = [&]() noexcept {
@@ -78,7 +85,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
     } else {
       current_local_metas_ =
           (pid.Index() < design.processes.size() && !pr.origin_subprogram_id.has_value())
-              ? &design.processes[pid.Index()].locals
+              ? &design.ProcessLocals(design.processes[pid.Index()])
               : ActiveLocalMetasForProc(design, pid);
       active_ref_bindings_ = nullptr;
       current_subprogram_full_path_ = {};
@@ -171,7 +178,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           }
           const bool ftrue = c.logic.IsTrue();
           if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
-            owner_kernel_->code_cov_->RecordBranchHit(top.stmt, ftrue ? 0u : 1u);
+            owner_kernel_->code_cov_->RecordBranchHit(ActiveCovScope(design), top.stmt,
+                                                      ftrue ? 0u : 1u);
             if (c.logic.IsKnown() || ftrue) {
               RecordConditionDecision(design, state, fs.cond.get(), ftrue, pr.locals, now, 0);
             }
@@ -187,7 +195,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             continue;
           }
         } else if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
-          owner_kernel_->code_cov_->RecordBranchHit(top.stmt, 0u);
+          owner_kernel_->code_cov_->RecordBranchHit(ActiveCovScope(design), top.stmt, 0u);
         }
         if (!CheckLoopBudget(activation_loop_iters, top.stmt->loc)) {
           break;
@@ -205,7 +213,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             break;
           }
           if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
-            owner_kernel_->code_cov_->RecordBranchHit(top.stmt, 0u);
+            owner_kernel_->code_cov_->RecordBranchHit(ActiveCovScope(design), top.stmt, 0u);
           }
           top.index = 1;
           pr.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = wh.body.get()});
@@ -217,7 +225,8 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
         }
         const bool wtrue = c.logic.IsTrue();
         if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
-          owner_kernel_->code_cov_->RecordBranchHit(top.stmt, wtrue ? 0u : 1u);
+          owner_kernel_->code_cov_->RecordBranchHit(ActiveCovScope(design), top.stmt,
+                                                    wtrue ? 0u : 1u);
           if (c.logic.IsKnown() || wtrue) {
             RecordConditionDecision(design, state, wh.cond.get(), wtrue, pr.locals, now, 0);
           }
@@ -244,7 +253,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
         MaybeRunAutoGc();
         if (top.remaining <= 0) {
           if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
-            owner_kernel_->code_cov_->RecordBranchHit(top.stmt, 1u);
+            owner_kernel_->code_cov_->RecordBranchHit(ActiveCovScope(design), top.stmt, 1u);
           }
           pr.frames.pop_back();
           continue;
@@ -442,7 +451,7 @@ const std::vector<ir::LocalSlotMeta>* Kernel::Impl::ActiveLocalMetasForProc(
   ProcessId cur = pid;
   for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
     if (cur.Index() < design.processes.size()) {
-      return &design.processes[cur.Index()].locals;
+      return &design.ProcessLocals(design.processes[cur.Index()]);
     }
     cur = procs[cur.Index()].parent_proc;
   }

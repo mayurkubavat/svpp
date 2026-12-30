@@ -366,6 +366,7 @@ std::optional<ArrayId> Lowerer::LookupFrameArray(size_t sidx, const std::string&
       return std::nullopt;
     }
     if (const auto it = fb->static_arrays.find(name); it != fb->static_arrays.end()) {
+      MarkNonLocalRef();
       return it->second;
     }
   }

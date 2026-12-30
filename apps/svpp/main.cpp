@@ -45,6 +45,7 @@ extern char** environ;
 #include "cli_compat.hpp"
 #include "cli_cov_uvm.hpp"
 #include "cli_internal.hpp"
+#include "cli_ir_cache.hpp"
 #include "cli_log.hpp"
 #include "cli_log_stream.hpp"
 #include "svpp/mcp/server.hpp"
@@ -442,10 +443,7 @@ int main(int argc, char** argv) {
         continue;
       }
       svpp::Status st = svpp::OkStatus();
-      if (TryConsumeCommonOption(
-              argc, argv, i, in, run_opts.max_time, st,
-              CompatOptionPolicy{
-                  .allow_compile_only = true, .allow_quiet = true, .allow_build_out = true})) {
+      if (TryConsumeCommonOption(argc, argv, i, in, run_opts.max_time, st, kMainCompatPolicy)) {
         if (!st.has_value()) {
           PrintCliError(st.error(), in.diag_opts, json_mode || stats_json);
           return static_cast<int>(st.error().CliExitCode());
@@ -561,17 +559,12 @@ int main(int argc, char** argv) {
     in.sv_libs.push_back(std::move(*compiled_dpi));
   }
 
-  svpp::frontend::CompileResult comp = CompileFilesWithProgress(in, json_mode || stats_json);
-  if (!comp.design.has_value() || comp.diagnostics.HasErrors()) {
-    PrintDiagnostics(comp.diagnostics, comp.sources.get(), in.diag_opts, json_mode || stats_json,
-                     true);
-    PrintWaiverReportIfRequested(comp.diagnostics, in.diag_opts);
-    return static_cast<int>(comp.CliExitCode());
+  CliIrCacheReport ir_cache_report;
+  svpp::frontend::CompileResult comp;
+  if (const int rc = CompileOrLoadIrCacheForCli(in, json_mode || stats_json, comp, ir_cache_report);
+      rc != 0) {
+    return rc;
   }
-  if (!comp.diagnostics.Empty()) {
-    PrintDiagnostics(comp.diagnostics, comp.sources.get(), in.diag_opts, false, false);
-  }
-  PrintWaiverReportIfRequested(comp.diagnostics, in.diag_opts);
   if (in.emit_kdb && (in.build_out_path.has_value() || in.build_dir.has_value())) {
     const std::string stem =
         in.build_out_path.has_value() ? in.build_out_path->stem().string() : "design";
@@ -757,7 +750,7 @@ int main(int argc, char** argv) {
         svpp::Error::Make(svpp::ErrorCode::kTimeLimit,
                           fmt::format("simulation reached --max-time {}", res->end_time));
     if ((json_mode || stats_json) && in.diag_opts.format == svpp::DiagnosticFormat::kHuman) {
-      CliPrintStdout(FormatRunJson(*res, backend_name, outcome, &err) + "\n");
+      PrintAnnotatedJsonLine(FormatRunJson(*res, backend_name, outcome, &err), ir_cache_report);
     } else {
       if (!json_mode && !stats_json && in.diag_opts.format == svpp::DiagnosticFormat::kHuman) {
         stream_writer.PrintFallbackStdout(res->stdout_text);
@@ -774,9 +767,9 @@ int main(int argc, char** argv) {
   }
 
   if (stats_json) {
-    CliPrintStdout(FormatStatsJson(design, *res, backend_name, outcome) + "\n");
+    PrintAnnotatedJsonLine(FormatStatsJson(design, *res, backend_name, outcome), ir_cache_report);
   } else if (json_mode) {
-    CliPrintStdout(FormatRunJson(*res, backend_name, outcome, nullptr) + "\n");
+    PrintAnnotatedJsonLine(FormatRunJson(*res, backend_name, outcome, nullptr), ir_cache_report);
   } else {
     stream_writer.PrintFallbackStdout(res->stdout_text);
     if (!vpi_log.empty()) {

@@ -133,12 +133,22 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
   }
 
   if (proc.kind == ir::SimProcessKind::kContinuousAssign) {
+    const ScopedTemplateContext tmpl_guard(*this, design, proc);
+    const ProcessId saved_proc = current_proc_;
+    current_proc_ = proc.id;
+    struct ProcGuard {
+      ProcessId& cur;
+      ProcessId saved;
+      ~ProcGuard() noexcept { cur = saved; }
+    } proc_guard{current_proc_, saved_proc};
     if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
       owner_kernel_->code_cov_->RecordLineHit(proc.scope, proc.loc);
     }
-    if (proc.cont_net_target.has_value() && proc.cont_rhs != nullptr) {
-      EvalVal rv = EvalExpr(design, state, *proc.cont_rhs, empty_locals, now, 0,
-                            proc.cont_net_target->width);
+    const ir::IrExpr* cont_rhs = design.ProcessContRhs(proc);
+    const ir::IrStmt* pbody = design.ProcessBody(proc);
+    if (proc.cont_net_target.has_value() && cont_rhs != nullptr) {
+      EvalVal rv =
+          EvalExpr(design, state, *cont_rhs, empty_locals, now, 0, proc.cont_net_target->width);
       const ir::SimNet& target_net = design.nets[proc.cont_net_target->net.Index()];
       if (target_net.is_real && !rv.is_real) {
         const double dv = EvalValAsDouble(rv);
@@ -150,16 +160,17 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
           .driver = proc.cont_net_target->driver,
           .value = std::move(rv.logic),
       });
-    } else if (proc.body != nullptr) {
-      if (const auto* asgn = std::get_if<ir::AssignIrStmt>(&proc.body->node); asgn != nullptr) {
+    } else if (pbody != nullptr) {
+      if (const auto* asgn = std::get_if<ir::AssignIrStmt>(&pbody->node); asgn != nullptr) {
         EvalVal rv = EvalExpr(design, state, *asgn->rhs, empty_locals, now, 0, asgn->lhs.width);
         CoerceAssignRhs(design, asgn->lhs, rv);
         if (const auto* sl = std::get_if<ir::SignalLval>(&asgn->lhs.target); sl != nullptr) {
+          const SignalId rs = ResolveActiveSignal(sl->signal);
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
           Logic4 write_val = std::move(rv.logic);
           if (sl->slice.has_value()) {
-            const uint32_t sig_w = design.signals[sl->signal.Index()].width;
+            const uint32_t sig_w = design.signals[rs.Index()].width;
             const ResolvedBitSlice r =
                 ResolveBitSliceChain(*sl->slice, sig_w, [&](const ir::IrExpr& e) {
                   return EvalExpr(design, state, e, empty_locals, now, 0).logic;
@@ -180,14 +191,15 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
           }
           log.direct_writes.push_back(SimWriteLog::DirectWrite{
               .proc = proc.id,
-              .sig = sl->signal,
+              .sig = rs,
               .slice_lsb = slice_lsb,
               .slice_width = slice_w,
               .value = std::move(write_val),
           });
         } else if (const auto* al = ir::GetBoxedIf<ir::ArrayLval>(asgn->lhs.target);
                    al != nullptr) {
-          const ir::SimArray& arr = design.arrays[al->array.Index()];
+          const ArrayId ra = ResolveActiveArray(al->array);
+          const ir::SimArray& arr = design.arrays[ra.Index()];
           const auto lin =
               EvalArrayLinearIndex(design, state, arr, al->indices, empty_locals, now, 0);
           if (lin.has_value()) {
@@ -215,7 +227,7 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
             }
             log.array_writes.push_back(SimWriteLog::ArrayWrite{
                 .proc = proc.id,
-                .arr = al->array,
+                .arr = ra,
                 .linear_idx = *lin,
                 .slice_lsb = slice_lsb,
                 .slice_width = slice_w,

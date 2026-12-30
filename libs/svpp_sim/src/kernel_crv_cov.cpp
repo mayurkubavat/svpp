@@ -674,6 +674,9 @@ void Kernel::Impl::WritebackStdRandTargets(const ir::SimDesign& design, StateBuf
       if (active_ref_bindings_ != nullptr && ll->slot < active_ref_bindings_->size() &&
           (*active_ref_bindings_)[ll->slot].has_value()) {
         const RefBinding& rb = *(*active_ref_bindings_)[ll->slot];
+        if (rb.is_const) {
+          continue;
+        }
         if (rb.fixed_array.IsValid() && rb.fixed_array.Index() < design.arrays.size()) {
           const ir::SimArray& sa = design.arrays[rb.fixed_array.Index()];
           const size_t cnt = std::min<size_t>(vals.size(), sa.total_elems);

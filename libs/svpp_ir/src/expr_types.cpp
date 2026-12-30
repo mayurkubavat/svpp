@@ -19,11 +19,17 @@ struct StaticTypeRes {
   bool is_signed = false;
 };
 
-void CacheLvalExprs(const SimDesign& design, const std::vector<LocalSlotMeta>* local_metas,
-                    IrLvalue& lv);
+struct TypePrecompCtx {
+  const SimDesign& design;
+  const std::vector<LocalSlotMeta>* local_metas = nullptr;
+  const ProcessTemplate* tmpl = nullptr;
+};
 
-StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlotMeta>* local_metas,
-                            IrExpr& expr) {
+void CacheLvalExprs(const TypePrecompCtx& ctx, IrLvalue& lv);
+
+StaticTypeRes CacheExprType(const TypePrecompCtx& ctx, IrExpr& expr) {
+  const SimDesign& design = ctx.design;
+  const std::vector<LocalSlotMeta>* local_metas = ctx.local_metas;
   StaticTypeRes res = std::visit(
       [&](auto& node) -> StaticTypeRes {
         using T = std::decay_t<decltype(node)>;
@@ -40,6 +46,18 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
           }
           return {.width = static_cast<uint32_t>(bits), .is_signed = false};
         } else if constexpr (std::is_same_v<T, SignalReadExpr>) {
+          if (IsTemplateSignalSlot(node.signal)) {
+            if (ctx.tmpl == nullptr) {
+              return {};
+            }
+            const uint32_t slot = TemplateSignalSlotIndex(node.signal);
+            for (const TemplateSigSlotMeta& sm : ctx.tmpl->sig_slots) {
+              if (sm.slot == slot) {
+                return {.width = sm.width, .is_signed = sm.is_signed};
+              }
+            }
+            return {};
+          }
           if (!node.signal.IsValid() || node.signal.Index() >= design.signals.size()) {
             return {};
           }
@@ -63,8 +81,20 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
         } else if constexpr (std::is_same_v<T, ArrayReadExpr>) {
           for (IrExprPtr& idx : node.indices) {
             if (idx != nullptr) {
-              (void)CacheExprType(design, local_metas, *idx);
+              (void)CacheExprType(ctx, *idx);
             }
+          }
+          if (IsTemplateArraySlot(node.array)) {
+            if (ctx.tmpl == nullptr) {
+              return {};
+            }
+            const uint32_t slot = TemplateArraySlotIndex(node.array);
+            for (const TemplateArrSlotMeta& am : ctx.tmpl->arr_slots) {
+              if (am.slot == slot) {
+                return {.width = am.elem_width, .is_signed = am.elem_signed};
+              }
+            }
+            return {};
           }
           if (!node.array.IsValid() || node.array.Index() >= design.arrays.size()) {
             return {};
@@ -76,10 +106,10 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
           return {.width = a.elem_width, .is_signed = a.elem_signed};
         } else if constexpr (std::is_same_v<T, SliceIrExpr>) {
           if (node.base != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.base);
+            (void)CacheExprType(ctx, *node.base);
           }
           if (node.lsb_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.lsb_expr);
+            (void)CacheExprType(ctx, *node.lsb_expr);
           }
           if (node.is_real || node.is_string) {
             return {};
@@ -96,7 +126,7 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
                 rep != nullptr && rep->count == 0u && rep->dyn_count == nullptr) {
               continue;
             }
-            const StaticTypeRes pt = CacheExprType(design, local_metas, *p);
+            const StaticTypeRes pt = CacheExprType(ctx, *p);
             if (pt.width == 0u) {
               ok = false;
             } else {
@@ -111,10 +141,10 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
                     : StaticTypeRes{};
         } else if constexpr (std::is_same_v<T, ReplicateIrExpr>) {
           if (node.dyn_count != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.dyn_count);
+            (void)CacheExprType(ctx, *node.dyn_count);
             for (IrExprPtr& p : node.parts) {
               if (p != nullptr) {
-                (void)CacheExprType(design, local_metas, *p);
+                (void)CacheExprType(ctx, *p);
               }
             }
             return {};
@@ -125,7 +155,7 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
             if (p == nullptr) {
               continue;
             }
-            const StaticTypeRes pt = CacheExprType(design, local_metas, *p);
+            const StaticTypeRes pt = CacheExprType(ctx, *p);
             if (pt.width == 0u) {
               ok = false;
             } else {
@@ -146,23 +176,23 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
                   .is_signed = false};
         } else if constexpr (std::is_same_v<T, InsideIrExpr>) {
           if (node.value != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.value);
+            (void)CacheExprType(ctx, *node.value);
           }
           for (InsideIrRange& r : node.ranges) {
             if (r.low != nullptr) {
-              (void)CacheExprType(design, local_metas, *r.low);
+              (void)CacheExprType(ctx, *r.low);
             }
             if (r.high != nullptr) {
-              (void)CacheExprType(design, local_metas, *r.high);
+              (void)CacheExprType(ctx, *r.high);
             }
           }
           return {.width = 1u, .is_signed = false};
         } else if constexpr (std::is_same_v<T, AssignmentIrExpr>) {
           if (node.lhs != nullptr) {
-            CacheLvalExprs(design, local_metas, *node.lhs);
+            CacheLvalExprs(ctx, *node.lhs);
           }
           if (node.rhs != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.rhs);
+            (void)CacheExprType(ctx, *node.rhs);
           }
           if (node.lhs == nullptr || node.lhs->is_real || node.lhs->hvl_kind != HvlKind::kNone) {
             return {};
@@ -170,11 +200,10 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
           return {.width = node.lhs->width, .is_signed = node.lhs->is_signed};
         } else if constexpr (std::is_same_v<T, UnaryIrExpr>) {
           if (node.incdec_lval != nullptr) {
-            CacheLvalExprs(design, local_metas, *node.incdec_lval);
+            CacheLvalExprs(ctx, *node.incdec_lval);
           }
-          const StaticTypeRes ot = node.operand != nullptr
-                                       ? CacheExprType(design, local_metas, *node.operand)
-                                       : StaticTypeRes{};
+          const StaticTypeRes ot =
+              node.operand != nullptr ? CacheExprType(ctx, *node.operand) : StaticTypeRes{};
           if (node.op == IrUnaryOp::kPlus || node.op == IrUnaryOp::kMinus ||
               node.op == IrUnaryOp::kBitNot || node.op == IrUnaryOp::kPostInc ||
               node.op == IrUnaryOp::kPreInc || node.op == IrUnaryOp::kPostDec ||
@@ -184,9 +213,9 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
           return {.width = 1u, .is_signed = false};
         } else if constexpr (std::is_same_v<T, BinaryIrExpr>) {
           const StaticTypeRes lt =
-              node.lhs != nullptr ? CacheExprType(design, local_metas, *node.lhs) : StaticTypeRes{};
+              node.lhs != nullptr ? CacheExprType(ctx, *node.lhs) : StaticTypeRes{};
           const StaticTypeRes rt =
-              node.rhs != nullptr ? CacheExprType(design, local_metas, *node.rhs) : StaticTypeRes{};
+              node.rhs != nullptr ? CacheExprType(ctx, *node.rhs) : StaticTypeRes{};
           switch (node.op) {
             case IrBinaryOp::kLogAnd:
             case IrBinaryOp::kLogOr:
@@ -218,22 +247,19 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
           }
         } else if constexpr (std::is_same_v<T, TernaryIrExpr>) {
           if (node.cond != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.cond);
+            (void)CacheExprType(ctx, *node.cond);
           }
-          const StaticTypeRes tt = node.then_expr != nullptr
-                                       ? CacheExprType(design, local_metas, *node.then_expr)
-                                       : StaticTypeRes{};
-          const StaticTypeRes et = node.else_expr != nullptr
-                                       ? CacheExprType(design, local_metas, *node.else_expr)
-                                       : StaticTypeRes{};
+          const StaticTypeRes tt =
+              node.then_expr != nullptr ? CacheExprType(ctx, *node.then_expr) : StaticTypeRes{};
+          const StaticTypeRes et =
+              node.else_expr != nullptr ? CacheExprType(ctx, *node.else_expr) : StaticTypeRes{};
           if (tt.width == 0u || et.width == 0u) {
             return {};
           }
           return {.width = std::max(tt.width, et.width), .is_signed = tt.is_signed && et.is_signed};
         } else if constexpr (std::is_same_v<T, CastIrExpr>) {
-          const StaticTypeRes inner = node.operand != nullptr
-                                          ? CacheExprType(design, local_metas, *node.operand)
-                                          : StaticTypeRes{};
+          const StaticTypeRes inner =
+              node.operand != nullptr ? CacheExprType(ctx, *node.operand) : StaticTypeRes{};
           if (node.to_real || node.from_real_to_int || node.to_string || node.to_string_id) {
             return {};
           }
@@ -246,27 +272,27 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
                              std::is_same_v<T, FuncCallIrExpr>) {
           for (IrExprPtr& a : node.args) {
             if (a != nullptr) {
-              (void)CacheExprType(design, local_metas, *a);
+              (void)CacheExprType(ctx, *a);
             }
           }
           for (std::optional<IrLvalue>& lv : node.arg_lvals) {
             if (lv.has_value()) {
-              CacheLvalExprs(design, local_metas, *lv);
+              CacheLvalExprs(ctx, *lv);
             }
           }
           return {};
         } else if constexpr (std::is_same_v<T, HvlMethodCallIrExpr>) {
           if (node.receiver != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.receiver);
+            (void)CacheExprType(ctx, *node.receiver);
           }
           for (IrExprPtr& a : node.args) {
             if (a != nullptr) {
-              (void)CacheExprType(design, local_metas, *a);
+              (void)CacheExprType(ctx, *a);
             }
           }
           for (std::optional<IrLvalue>& lv : node.arg_lvals) {
             if (lv.has_value()) {
-              CacheLvalExprs(design, local_metas, *lv);
+              CacheLvalExprs(ctx, *lv);
             }
           }
           return {};
@@ -275,55 +301,55 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
             return {};
           }
           if (node->size_or_bound != nullptr) {
-            (void)CacheExprType(design, local_metas, *node->size_or_bound);
+            (void)CacheExprType(ctx, *node->size_or_bound);
           }
           for (IrExprPtr& a : node->args) {
             if (a != nullptr) {
-              (void)CacheExprType(design, local_metas, *a);
+              (void)CacheExprType(ctx, *a);
             }
           }
           return {};
         } else if constexpr (std::is_same_v<T, HvlIndexReadIrExpr>) {
           if (node.handle_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.handle_expr);
+            (void)CacheExprType(ctx, *node.handle_expr);
           }
           if (node.key_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.key_expr);
+            (void)CacheExprType(ctx, *node.key_expr);
           }
           return {};
         } else if constexpr (std::is_same_v<T, ObjFieldReadIrExpr>) {
           if (node.obj_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.obj_expr);
+            (void)CacheExprType(ctx, *node.obj_expr);
           }
           return {};
         } else if constexpr (std::is_same_v<T, ScopeArrayIndexIrExpr>) {
           if (node.index_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.index_expr);
+            (void)CacheExprType(ctx, *node.index_expr);
           }
           return {};
         } else if constexpr (std::is_same_v<T, StreamIrExpr>) {
           if (node.slice_size_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.slice_size_expr);
+            (void)CacheExprType(ctx, *node.slice_size_expr);
           }
           for (StreamIrItem& it : node.items) {
             if (it.expr != nullptr) {
-              (void)CacheExprType(design, local_metas, *it.expr);
+              (void)CacheExprType(ctx, *it.expr);
             }
           }
           return {};
         } else if constexpr (std::is_same_v<T, ArrayMethodIrExpr>) {
           if (node.collection_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.collection_expr);
+            (void)CacheExprType(ctx, *node.collection_expr);
           }
           if (node.with_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.with_expr);
+            (void)CacheExprType(ctx, *node.with_expr);
           }
           return {};
         } else if constexpr (std::is_same_v<T, std::unique_ptr<CollectionLitIrExpr>>) {
           if (node != nullptr) {
             for (IrExprPtr& el : node->elems) {
               if (el != nullptr) {
-                (void)CacheExprType(design, local_metas, *el);
+                (void)CacheExprType(ctx, *el);
               }
             }
           }
@@ -338,23 +364,21 @@ StaticTypeRes CacheExprType(const SimDesign& design, const std::vector<LocalSlot
   return res;
 }
 
-void CacheSliceExprs(const SimDesign& design, const std::vector<LocalSlotMeta>* local_metas,
-                     BitSliceTarget& slice) {
+void CacheSliceExprs(const TypePrecompCtx& ctx, BitSliceTarget& slice) {
   for (BitSliceTarget* cur = &slice; cur != nullptr; cur = cur->parent.get()) {
     if (cur->lsb_expr != nullptr) {
-      (void)CacheExprType(design, local_metas, *cur->lsb_expr);
+      (void)CacheExprType(ctx, *cur->lsb_expr);
     }
   }
 }
 
-void CacheLvalExprs(const SimDesign& design, const std::vector<LocalSlotMeta>* local_metas,
-                    IrLvalue& lv) {
+void CacheLvalExprs(const TypePrecompCtx& ctx, IrLvalue& lv) {
   std::visit(
       [&](auto& target) {
         using T = std::decay_t<decltype(target)>;
         if constexpr (std::is_same_v<T, SignalLval> || std::is_same_v<T, LocalLval>) {
           if (target.slice.has_value()) {
-            CacheSliceExprs(design, local_metas, *target.slice);
+            CacheSliceExprs(ctx, *target.slice);
           }
         } else if constexpr (std::is_same_v<T, std::unique_ptr<ArrayLval>>) {
           if (target == nullptr) {
@@ -362,49 +386,49 @@ void CacheLvalExprs(const SimDesign& design, const std::vector<LocalSlotMeta>* l
           }
           for (IrExprPtr& idx : target->indices) {
             if (idx != nullptr) {
-              (void)CacheExprType(design, local_metas, *idx);
+              (void)CacheExprType(ctx, *idx);
             }
           }
           if (target->slice.has_value()) {
-            CacheSliceExprs(design, local_metas, *target->slice);
+            CacheSliceExprs(ctx, *target->slice);
           }
         } else if constexpr (std::is_same_v<T, ConcatLval>) {
           for (IrLvalue& part : target.parts) {
-            CacheLvalExprs(design, local_metas, part);
+            CacheLvalExprs(ctx, part);
           }
         } else if constexpr (std::is_same_v<T, std::unique_ptr<HvlIndexLval>>) {
           if (target == nullptr) {
             return;
           }
           if (target->handle_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *target->handle_expr);
+            (void)CacheExprType(ctx, *target->handle_expr);
           }
           if (target->key_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *target->key_expr);
+            (void)CacheExprType(ctx, *target->key_expr);
           }
           if (target->slice.has_value()) {
-            CacheSliceExprs(design, local_metas, *target->slice);
+            CacheSliceExprs(ctx, *target->slice);
           }
         } else if constexpr (std::is_same_v<T, std::unique_ptr<ObjFieldLval>>) {
           if (target == nullptr) {
             return;
           }
           if (target->obj_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *target->obj_expr);
+            (void)CacheExprType(ctx, *target->obj_expr);
           }
           if (target->slice.has_value()) {
-            CacheSliceExprs(design, local_metas, *target->slice);
+            CacheSliceExprs(ctx, *target->slice);
           }
         } else if constexpr (std::is_same_v<T, std::unique_ptr<StreamLval>>) {
           if (target == nullptr) {
             return;
           }
           if (target->slice_size_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *target->slice_size_expr);
+            (void)CacheExprType(ctx, *target->slice_size_expr);
           }
           for (StreamLvalItem& it : target->items) {
             if (it.lval != nullptr) {
-              CacheLvalExprs(design, local_metas, *it.lval);
+              CacheLvalExprs(ctx, *it.lval);
             }
           }
         }
@@ -412,298 +436,297 @@ void CacheLvalExprs(const SimDesign& design, const std::vector<LocalSlotMeta>* l
       lv.target);
 }
 
-void CacheStmtExprs(const SimDesign& design, const std::vector<LocalSlotMeta>* local_metas,
-                    IrStmt& stmt) {
+void CacheStmtExprs(const TypePrecompCtx& ctx, IrStmt& stmt) {
   std::visit(
       [&](auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, BlockIrStmt>) {
           for (IrStmtPtr& s : node.stmts) {
             if (s != nullptr) {
-              CacheStmtExprs(design, local_metas, *s);
+              CacheStmtExprs(ctx, *s);
             }
           }
         } else if constexpr (std::is_same_v<T, AssignIrStmt>) {
-          CacheLvalExprs(design, local_metas, node.lhs);
+          CacheLvalExprs(ctx, node.lhs);
           if (node.rhs != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.rhs);
+            (void)CacheExprType(ctx, *node.rhs);
           }
           if (node.intra != nullptr) {
             if (node.intra->delay != nullptr) {
-              (void)CacheExprType(design, local_metas, *node.intra->delay);
+              (void)CacheExprType(ctx, *node.intra->delay);
             }
             if (node.intra->cycle_delay != nullptr) {
-              (void)CacheExprType(design, local_metas, *node.intra->cycle_delay);
+              (void)CacheExprType(ctx, *node.intra->cycle_delay);
             }
           }
         } else if constexpr (std::is_same_v<T, ForceReleaseIrStmt>) {
           if (node.slice.has_value()) {
-            CacheSliceExprs(design, local_metas, *node.slice);
+            CacheSliceExprs(ctx, *node.slice);
           }
           if (node.rhs != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.rhs);
+            (void)CacheExprType(ctx, *node.rhs);
           }
         } else if constexpr (std::is_same_v<T, IfIrStmt>) {
           if (node.cond != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.cond);
+            (void)CacheExprType(ctx, *node.cond);
           }
           if (node.then_branch != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.then_branch);
+            CacheStmtExprs(ctx, *node.then_branch);
           }
           if (node.else_branch != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.else_branch);
+            CacheStmtExprs(ctx, *node.else_branch);
           }
         } else if constexpr (std::is_same_v<T, CaseIrStmt>) {
           if (node.selector != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.selector);
+            (void)CacheExprType(ctx, *node.selector);
           }
           for (CaseIrItem& item : node.items) {
             for (IrExprPtr& pat : item.patterns) {
               if (pat != nullptr) {
-                (void)CacheExprType(design, local_metas, *pat);
+                (void)CacheExprType(ctx, *pat);
               }
             }
             if (item.body != nullptr) {
-              CacheStmtExprs(design, local_metas, *item.body);
+              CacheStmtExprs(ctx, *item.body);
             }
           }
         } else if constexpr (std::is_same_v<T, ForIrStmt>) {
           for (IrStmtPtr& s : node.init) {
             if (s != nullptr) {
-              CacheStmtExprs(design, local_metas, *s);
+              CacheStmtExprs(ctx, *s);
             }
           }
           if (node.cond != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.cond);
+            (void)CacheExprType(ctx, *node.cond);
           }
           for (IrStmtPtr& s : node.step) {
             if (s != nullptr) {
-              CacheStmtExprs(design, local_metas, *s);
+              CacheStmtExprs(ctx, *s);
             }
           }
           if (node.body != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.body);
+            CacheStmtExprs(ctx, *node.body);
           }
         } else if constexpr (std::is_same_v<T, WhileIrStmt> || std::is_same_v<T, WaitCondIrStmt>) {
           if (node.cond != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.cond);
+            (void)CacheExprType(ctx, *node.cond);
           }
           if (node.body != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.body);
+            CacheStmtExprs(ctx, *node.body);
           }
         } else if constexpr (std::is_same_v<T, RepeatIrStmt>) {
           if (node.count != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.count);
+            (void)CacheExprType(ctx, *node.count);
           }
           if (node.body != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.body);
+            CacheStmtExprs(ctx, *node.body);
           }
         } else if constexpr (std::is_same_v<T, DelayIrStmt>) {
           if (node.delay != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.delay);
+            (void)CacheExprType(ctx, *node.delay);
           }
           if (node.body != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.body);
+            CacheStmtExprs(ctx, *node.body);
           }
         } else if constexpr (std::is_same_v<T, EventWaitIrStmt>) {
           for (Sensitivity& ev : node.events) {
             if (ev.iff_expr != nullptr) {
-              (void)CacheExprType(design, local_metas, *ev.iff_expr);
+              (void)CacheExprType(ctx, *ev.iff_expr);
             }
           }
           for (DynamicSensitivity& dev : node.dynamic_events) {
             if (dev.target_expr != nullptr) {
-              (void)CacheExprType(design, local_metas, *dev.target_expr);
+              (void)CacheExprType(ctx, *dev.target_expr);
             }
             if (dev.iff_expr != nullptr) {
-              (void)CacheExprType(design, local_metas, *dev.iff_expr);
+              (void)CacheExprType(ctx, *dev.iff_expr);
             }
           }
           if (node.body != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.body);
+            CacheStmtExprs(ctx, *node.body);
           }
         } else if constexpr (std::is_same_v<T, ForeverIrStmt> ||
                              std::is_same_v<T, WaitEventHandleIrStmt>) {
           if (node.body != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.body);
+            CacheStmtExprs(ctx, *node.body);
           }
         } else if constexpr (std::is_same_v<T, CycleDelayIrStmt>) {
           if (node.cycles != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.cycles);
+            (void)CacheExprType(ctx, *node.cycles);
           }
           if (node.body != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.body);
+            CacheStmtExprs(ctx, *node.body);
           }
         } else if constexpr (std::is_same_v<T, TaskCallIrStmt>) {
           for (IrExprPtr& a : node.args) {
             if (a != nullptr) {
-              (void)CacheExprType(design, local_metas, *a);
+              (void)CacheExprType(ctx, *a);
             }
           }
           for (std::optional<IrLvalue>& lv : node.arg_lvals) {
             if (lv.has_value()) {
-              CacheLvalExprs(design, local_metas, *lv);
+              CacheLvalExprs(ctx, *lv);
             }
           }
         } else if constexpr (std::is_same_v<T, ReturnIrStmt>) {
           if (node.value != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.value);
+            (void)CacheExprType(ctx, *node.value);
           }
         } else if constexpr (std::is_same_v<T, DisplayIrStmt> ||
                              std::is_same_v<T, TimeSysTaskIrStmt>) {
           for (IrExprPtr& a : node.args) {
             if (a != nullptr) {
-              (void)CacheExprType(design, local_metas, *a);
+              (void)CacheExprType(ctx, *a);
             }
           }
         } else if constexpr (std::is_same_v<T, ReadMemIrStmt>) {
           if (node.filename_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.filename_expr);
+            (void)CacheExprType(ctx, *node.filename_expr);
           }
           if (node.start_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.start_expr);
+            (void)CacheExprType(ctx, *node.start_expr);
           }
           if (node.finish_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.finish_expr);
+            (void)CacheExprType(ctx, *node.finish_expr);
           }
         } else if constexpr (std::is_same_v<T, std::unique_ptr<AssertIrStmt>>) {
           if (node != nullptr) {
             if (node->cond != nullptr) {
-              (void)CacheExprType(design, local_metas, *node->cond);
+              (void)CacheExprType(ctx, *node->cond);
             }
             if (node->pass_stmt != nullptr) {
-              CacheStmtExprs(design, local_metas, *node->pass_stmt);
+              CacheStmtExprs(ctx, *node->pass_stmt);
             }
             if (node->fail_stmt != nullptr) {
-              CacheStmtExprs(design, local_metas, *node->fail_stmt);
+              CacheStmtExprs(ctx, *node->fail_stmt);
             }
           }
         } else if constexpr (std::is_same_v<T, ExpectIrStmt>) {
           if (node.pass_stmt != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.pass_stmt);
+            CacheStmtExprs(ctx, *node.pass_stmt);
           }
           if (node.fail_stmt != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.fail_stmt);
+            CacheStmtExprs(ctx, *node.fail_stmt);
           }
         } else if constexpr (std::is_same_v<T, AssertControlIrStmt>) {
           if (node.control_type != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.control_type);
+            (void)CacheExprType(ctx, *node.control_type);
           }
           if (node.assertion_type != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.assertion_type);
+            (void)CacheExprType(ctx, *node.assertion_type);
           }
           if (node.directive_type != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.directive_type);
+            (void)CacheExprType(ctx, *node.directive_type);
           }
           if (node.levels != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.levels);
+            (void)CacheExprType(ctx, *node.levels);
           }
         } else if constexpr (std::is_same_v<T, ForkIrStmt>) {
           for (IrStmtPtr& b : node.branches) {
             if (b != nullptr) {
-              CacheStmtExprs(design, local_metas, *b);
+              CacheStmtExprs(ctx, *b);
             }
           }
         } else if constexpr (std::is_same_v<T, std::unique_ptr<CastIrStmt>>) {
           if (node != nullptr) {
-            CacheLvalExprs(design, local_metas, node->dest);
+            CacheLvalExprs(ctx, node->dest);
             if (node->src != nullptr) {
-              (void)CacheExprType(design, local_metas, *node->src);
+              (void)CacheExprType(ctx, *node->src);
             }
           }
         } else if constexpr (std::is_same_v<T, FileIoIrStmt>) {
           if (node.fd_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.fd_expr);
+            (void)CacheExprType(ctx, *node.fd_expr);
           }
           for (IrExprPtr& a : node.args) {
             if (a != nullptr) {
-              (void)CacheExprType(design, local_metas, *a);
+              (void)CacheExprType(ctx, *a);
             }
           }
           for (std::optional<IrLvalue>& lv : node.arg_lvals) {
             if (lv.has_value()) {
-              CacheLvalExprs(design, local_metas, *lv);
+              CacheLvalExprs(ctx, *lv);
             }
           }
         } else if constexpr (std::is_same_v<T, TriggerEventIrStmt>) {
           if (node.event_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.event_expr);
+            (void)CacheExprType(ctx, *node.event_expr);
           }
           if (node.delay != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.delay);
+            (void)CacheExprType(ctx, *node.delay);
           }
         } else if constexpr (std::is_same_v<T, WaitOrderIrStmt>) {
           for (IrExprPtr& e : node.events) {
             if (e != nullptr) {
-              (void)CacheExprType(design, local_metas, *e);
+              (void)CacheExprType(ctx, *e);
             }
           }
           if (node.pass_stmt != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.pass_stmt);
+            CacheStmtExprs(ctx, *node.pass_stmt);
           }
           if (node.fail_stmt != nullptr) {
-            CacheStmtExprs(design, local_metas, *node.fail_stmt);
+            CacheStmtExprs(ctx, *node.fail_stmt);
           }
         } else if constexpr (std::is_same_v<T, std::unique_ptr<HvlMethodCallIrStmt>>) {
           if (node != nullptr) {
             if (node->receiver != nullptr) {
-              (void)CacheExprType(design, local_metas, *node->receiver);
+              (void)CacheExprType(ctx, *node->receiver);
             }
             if (node->receiver_lval.has_value()) {
-              CacheLvalExprs(design, local_metas, *node->receiver_lval);
+              CacheLvalExprs(ctx, *node->receiver_lval);
             }
             for (IrExprPtr& a : node->args) {
               if (a != nullptr) {
-                (void)CacheExprType(design, local_metas, *a);
+                (void)CacheExprType(ctx, *a);
               }
             }
             for (std::optional<IrLvalue>& lv : node->arg_lvals) {
               if (lv.has_value()) {
-                CacheLvalExprs(design, local_metas, *lv);
+                CacheLvalExprs(ctx, *lv);
               }
             }
           }
         } else if constexpr (std::is_same_v<T, RandomizeIrStmt>) {
           if (node.expr != nullptr) {
             if (node.expr->receiver != nullptr) {
-              (void)CacheExprType(design, local_metas, *node.expr->receiver);
+              (void)CacheExprType(ctx, *node.expr->receiver);
             }
             for (IrLvalue& lv : node.expr->std_targets) {
-              CacheLvalExprs(design, local_metas, lv);
+              CacheLvalExprs(ctx, lv);
             }
             for (auto& [k, v] : node.expr->captured_state) {
               if (v != nullptr) {
-                (void)CacheExprType(design, local_metas, *v);
+                (void)CacheExprType(ctx, *v);
               }
             }
           }
         } else if constexpr (std::is_same_v<T, CrvModeIrStmt>) {
           if (node.obj_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.obj_expr);
+            (void)CacheExprType(ctx, *node.obj_expr);
           }
           if (node.value_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.value_expr);
+            (void)CacheExprType(ctx, *node.value_expr);
           }
         } else if constexpr (std::is_same_v<T, CovDbIrStmt>) {
           if (node.path_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.path_expr);
+            (void)CacheExprType(ctx, *node.path_expr);
           }
         } else if constexpr (std::is_same_v<T, ArrayMethodIrStmt>) {
           if (node.collection_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.collection_expr);
+            (void)CacheExprType(ctx, *node.collection_expr);
           }
           if (node.with_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.with_expr);
+            (void)CacheExprType(ctx, *node.with_expr);
           }
         } else if constexpr (std::is_same_v<T, DumpControlIrStmt>) {
           if (node.path_or_stream_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.path_or_stream_expr);
+            (void)CacheExprType(ctx, *node.path_or_stream_expr);
           }
           if (node.level_or_limit_or_id_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.level_or_limit_or_id_expr);
+            (void)CacheExprType(ctx, *node.level_or_limit_or_id_expr);
           }
           if (node.label_or_status_expr != nullptr) {
-            (void)CacheExprType(design, local_metas, *node.label_or_status_expr);
+            (void)CacheExprType(ctx, *node.label_or_status_expr);
           }
         }
       },
@@ -713,33 +736,45 @@ void CacheStmtExprs(const SimDesign& design, const std::vector<LocalSlotMeta>* l
 }  // namespace
 
 void PrecomputeExprTypes(SimDesign& design) {
+  for (ProcessTemplate& tmpl : design.process_templates) {
+    const TypePrecompCtx ctx{.design = design, .local_metas = &tmpl.locals, .tmpl = &tmpl};
+    if (tmpl.cont_rhs != nullptr) {
+      (void)CacheExprType(ctx, *tmpl.cont_rhs);
+    }
+    if (tmpl.body != nullptr) {
+      CacheStmtExprs(ctx, *tmpl.body);
+    }
+  }
   for (SimProcess& proc : design.processes) {
-    const std::vector<LocalSlotMeta>* metas = &proc.locals;
+    if (proc.template_id.IsValid()) {
+      continue;
+    }
+    const TypePrecompCtx ctx{.design = design, .local_metas = &proc.locals, .tmpl = nullptr};
     if (proc.cont_rhs != nullptr) {
-      (void)CacheExprType(design, metas, *proc.cont_rhs);
+      (void)CacheExprType(ctx, *proc.cont_rhs);
     }
     if (proc.body != nullptr) {
-      CacheStmtExprs(design, metas, *proc.body);
+      CacheStmtExprs(ctx, *proc.body);
     }
     if (proc.gate_spec.has_value()) {
       if (proc.gate_spec->data_expr != nullptr) {
-        (void)CacheExprType(design, metas, *proc.gate_spec->data_expr);
+        (void)CacheExprType(ctx, *proc.gate_spec->data_expr);
       }
       if (proc.gate_spec->ctrl_expr != nullptr) {
-        (void)CacheExprType(design, metas, *proc.gate_spec->ctrl_expr);
+        (void)CacheExprType(ctx, *proc.gate_spec->ctrl_expr);
       }
       for (IrExprPtr& ex : proc.gate_spec->extra_inputs) {
         if (ex != nullptr) {
-          (void)CacheExprType(design, metas, *ex);
+          (void)CacheExprType(ctx, *ex);
         }
       }
     }
   }
   for (SimSubprogram& sub : design.subprograms) {
-    const std::vector<LocalSlotMeta>* metas = &sub.locals;
+    const TypePrecompCtx ctx{.design = design, .local_metas = &sub.locals, .tmpl = nullptr};
     for (IrStmtPtr& s : sub.body) {
       if (s != nullptr) {
-        CacheStmtExprs(design, metas, *s);
+        CacheStmtExprs(ctx, *s);
       }
     }
   }

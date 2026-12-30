@@ -28,9 +28,8 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
     chain.push_back(mem->member);
     cur = mem->base.get();
   }
-  if (chain.empty()) {
+  if (chain.empty())
     return std::nullopt;
-  }
   std::ranges::reverse(nodes);
   std::ranges::reverse(chain);
 
@@ -43,16 +42,75 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
   const std::vector<lang::ResolvedStructField>* fields = nullptr;
   const lang::ResolvedType* root_rt = InferBaseStructType(*cur, sidx, fb);
   if (root_rt == nullptr || root_rt->struct_fields.empty()) {
-    // Also support struct fields inside class objects (`obj.cfg.a` or `this.cfg.a`).
-    if (const ir::SimClassDef* cdef = ResolveExprClassDef(*cur, sidx, fb);
-        cdef != nullptr && cdef->id.Index() < class_field_types_.size() && chain.size() >= 2u) {
-      if (const auto cfit = class_field_types_[cdef->id.Index()].find(std::string(chain[0]));
-          cfit != class_field_types_[cdef->id.Index()].end() &&
-          !cfit->second.struct_fields.empty()) {
-        root_expr = nodes[0];
-        root_rt = &cfit->second;
-        chain_start = 1u;
+    // Multi-hop class-handle -> scalar struct member chain (`obj.cfg.a`, `a.b.s.field`,
+    // `a.static_b.s.field`, inherited base-class struct fields).
+    auto find_struct_rt = [&](ClassId st, ClassId stop,
+                              const std::string& nm) -> const lang::ResolvedType* {
+      for (uint32_t g = 0u; g < 32u && st.IsValid() && st.Index() < design_.classes.size(); ++g) {
+        if (st.Index() < class_field_types_.size()) {
+          if (const auto it = class_field_types_[st.Index()].find(nm);
+              it != class_field_types_[st.Index()].end()) {
+            return (!it->second.struct_fields.empty() && it->second.packed_dims.empty())
+                       ? &it->second
+                       : nullptr;
+          }
+        }
+        if (st == stop)
+          break;
+        st = design_.classes[st.Index()].base_class;
       }
+      return nullptr;
+    };
+    const ir::SimClassDef* cdef = ResolveExprClassDef(*cur, sidx, fb);
+    for (size_t hop = 0u; cdef != nullptr && hop + 1u < chain.size(); ++hop) {
+      const std::string key(chain[hop]);
+      ir::HvlKind hk = ir::HvlKind::kNone;
+      ClassId next_cid = ClassId::Invalid();
+      ClassId stop_owner = ClassId::Invalid();
+      const ir::SimClassDef* owner_cls = cdef;
+      if (const auto fit = cdef->field_index.find(key); fit != cdef->field_index.end()) {
+        const ir::ClassFieldMeta& fm = cdef->fields[fit->second];
+        if (fm.is_array)
+          break;
+        hk = fm.hvl_kind;
+        next_cid = fm.class_id;
+        stop_owner = fm.owner_class;
+      } else {
+        const ir::SimSignal* ssig = nullptr;
+        for (uint32_t g = 0u; g < 32u && owner_cls != nullptr; ++g) {
+          if (const auto sfit = owner_cls->static_fields.find(key);
+              sfit != owner_cls->static_fields.end() && sfit->second.IsValid() &&
+              sfit->second.Index() < design_.signals.size()) {
+            ssig = &design_.signals[sfit->second.Index()];
+            break;
+          }
+          owner_cls = (owner_cls->base_class.IsValid() &&
+                       owner_cls->base_class.Index() < design_.classes.size())
+                          ? &design_.classes[owner_cls->base_class.Index()]
+                          : nullptr;
+        }
+        if (ssig == nullptr ||
+            (ssig->hvl_kind == ir::HvlKind::kNone && ssig->StructFields().empty()))
+          break;
+        hk = ssig->hvl_kind;
+        next_cid = ssig->class_id;
+        if (const auto sfait = owner_cls->static_field_access.find(key);
+            sfait != owner_cls->static_field_access.end())
+          stop_owner = sfait->second.owner_class;
+      }
+      if (hk == ir::HvlKind::kClassObject && next_cid.IsValid() &&
+          next_cid.Index() < design_.classes.size()) {
+        cdef = &design_.classes[next_cid.Index()];
+        continue;
+      }
+      if (hk == ir::HvlKind::kNone) {
+        if (const lang::ResolvedType* srt = find_struct_rt(owner_cls->id, stop_owner, key)) {
+          root_expr = nodes[hop];
+          root_rt = srt;
+          chain_start = hop + 1u;
+        }
+      }
+      break;
     }
   }
   if ((root_rt == nullptr || root_rt->struct_fields.empty()) && chain.size() >= 2u) {
@@ -164,6 +222,29 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
                                                        std::optional<size_t> sidx,
                                                        const LocalFrameBuilder* fb) const {
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
+    if (!id->scope_chain.empty() || !id->package_scope.empty()) {
+      if (const auto cid = ResolveScopedClassTarget(*id, sidx); cid.has_value()) {
+        ClassId w = *cid;
+        for (uint32_t g = 0u; g < 32u && w.IsValid() && w.Index() < design_.classes.size(); ++g) {
+          const ir::SimClassDef& wc = design_.classes[w.Index()];
+          if (const auto sfit = wc.static_fields.find(id->name);
+              sfit != wc.static_fields.end() && sfit->second.IsValid() &&
+              sfit->second.Index() < design_.signals.size()) {
+            const ir::SimSignal& ssig = design_.signals[sfit->second.Index()];
+            if (ssig.hvl_kind != ir::HvlKind::kNone || ssig.StructFields().empty())
+              return nullptr;
+            if (w.Index() < class_field_types_.size())
+              if (const auto cfit = class_field_types_[w.Index()].find(id->name);
+                  cfit != class_field_types_[w.Index()].end())
+                return (!cfit->second.struct_fields.empty() && cfit->second.packed_dims.empty())
+                           ? &cfit->second
+                           : nullptr;
+          }
+          w = wc.base_class;
+        }
+        return nullptr;
+      }
+    }
     if (fb != nullptr) {
       const auto lit = fb->slot_by_name.find(id->name);
       const bool is_hvl_local =
@@ -356,16 +437,11 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerStructFieldAssignPattern(
 namespace {
 
 Logic4 ExpandUnsizedFillBits(Bit4 fill_bit, uint32_t width, bool is_signed) {
-  if (fill_bit == Bit4::kOne) {
+  if (fill_bit == Bit4::kOne)
     return Logic4::Zero(width, is_signed).BitNot();
-  }
-  if (fill_bit == Bit4::kX) {
+  if (fill_bit == Bit4::kX)
     return Logic4::AllX(width, is_signed);
-  }
-  if (fill_bit == Bit4::kZ) {
-    return Logic4::AllZ(width, is_signed);
-  }
-  return Logic4::Zero(width, is_signed);
+  return (fill_bit == Bit4::kZ) ? Logic4::AllZ(width, is_signed) : Logic4::Zero(width, is_signed);
 }
 
 }  // namespace
@@ -375,6 +451,9 @@ Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatter
                                                         std::optional<size_t> sidx,
                                                         LocalFrameBuilder* fb,
                                                         const std::string& pkg_ctx, SourceLoc loc) {
+  auto mk_expr = [&](auto node) {
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(node), .loc = loc});
+  };
   if (!struct_type.packed_dims.empty() && struct_type.is_packed) {
     const auto [hi, lo] = struct_type.packed_dims.front();
     const auto count =
@@ -439,31 +518,24 @@ Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatter
     for (uint32_t i = 0; i < count; ++i) {
       const lang::Expr* slot_expr = assigned[i] != nullptr ? assigned[i] : default_expr;
       if (slot_expr == nullptr) {
-        cat.parts.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = ir::ConstExpr{.value = Logic4::Zero(elem_rt.width, elem_rt.is_signed)},
-            .loc = loc,
-        }));
+        cat.parts.push_back(
+            mk_expr(ir::ConstExpr{.value = Logic4::Zero(elem_rt.width, elem_rt.is_signed)}));
         continue;
       }
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lowered,
                             LowerExpr(*slot_expr, sidx, fb, &elem_rt, pkg_ctx));
       if (const auto* ce = std::get_if<ir::ConstExpr>(&lowered->node);
           ce != nullptr && ce->is_unsized_fill && elem_rt.width > 0u) {
-        lowered = std::make_unique<ir::IrExpr>(
-            ir::IrExpr{.node = ir::ConstExpr{.value = ExpandUnsizedFillBits(
-                                                 ce->fill_bit, elem_rt.width, elem_rt.is_signed)},
-                       .loc = loc});
+        lowered = mk_expr(ir::ConstExpr{
+            .value = ExpandUnsizedFillBits(ce->fill_bit, elem_rt.width, elem_rt.is_signed)});
       } else if (!std::holds_alternative<lang::AssignPatternExpr>(slot_expr->node)) {
-        lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = ir::CastIrExpr{.target_width = elem_rt.width,
-                                   .target_signed = elem_rt.is_signed,
-                                   .operand = std::move(lowered)},
-            .loc = loc,
-        });
+        lowered = mk_expr(ir::CastIrExpr{.target_width = elem_rt.width,
+                                         .target_signed = elem_rt.is_signed,
+                                         .operand = std::move(lowered)});
       }
       cat.parts.push_back(std::move(lowered));
     }
-    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = loc});
+    return mk_expr(std::move(cat));
   }
 
   const auto& fields = struct_type.struct_fields;
@@ -502,10 +574,7 @@ Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatter
     const lang::Expr* fexpr = assigned[fi] != nullptr ? assigned[fi] : default_expr;
     ir::IrExprPtr lowered;
     if (fexpr == nullptr) {
-      lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::ConstExpr{.value = Logic4::Zero(f.width, f.is_signed)},
-          .loc = loc,
-      });
+      lowered = mk_expr(ir::ConstExpr{.value = Logic4::Zero(f.width, f.is_signed)});
     } else {
       if (!f.unpacked_dims.empty() && f.packed_elem_width != 0) {
         if (const auto* pattern = std::get_if<lang::AssignPatternExpr>(&fexpr->node)) {
@@ -514,56 +583,40 @@ Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatter
           continue;
         }
       }
-      lang::ResolvedType sub_hint;
-      sub_hint.width = f.width;
-      sub_hint.is_signed = f.is_signed;
-      sub_hint.is_packed = f.is_packed;
-      sub_hint.four_state = f.four_state;
-      sub_hint.is_union = f.is_union;
-      sub_hint.packed_elem_width = f.packed_elem_width;
-      sub_hint.packed_dims = f.packed_dims;
-      sub_hint.struct_fields = f.sub_fields;
+      lang::ResolvedType sub_hint{.width = f.width,
+                                  .is_signed = f.is_signed,
+                                  .is_packed = f.is_packed,
+                                  .four_state = f.four_state,
+                                  .is_union = f.is_union,
+                                  .packed_elem_width = f.packed_elem_width,
+                                  .packed_dims = f.packed_dims,
+                                  .struct_fields = f.sub_fields};
       const bool use_hint = !f.sub_fields.empty() || (f.is_packed && !f.packed_dims.empty());
       SVPP_ASSIGN_OR_RETURN(lowered,
                             LowerExpr(*fexpr, sidx, fb, use_hint ? &sub_hint : nullptr, pkg_ctx));
       // Explicitly convert real struct fields or resize integer fields to exact bit width!
       if (f.is_real) {
-        lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = ir::CastIrExpr{.to_real = true, .operand = std::move(lowered)},
-            .loc = loc,
-        });
+        lowered = mk_expr(ir::CastIrExpr{.to_real = true, .operand = std::move(lowered)});
       } else if (f.is_string) {
-        lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node =
-                ir::CastIrExpr{
-                    .target_width = 64u, .to_string_id = true, .operand = std::move(lowered)},
-            .loc = loc,
-        });
+        lowered = mk_expr(ir::CastIrExpr{
+            .target_width = 64u, .to_string_id = true, .operand = std::move(lowered)});
       } else if (const auto* ce = std::get_if<ir::ConstExpr>(&lowered->node);
                  ce != nullptr && ce->is_unsized_fill && f.width > 0u) {
-        lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node =
-                ir::ConstExpr{.value = ExpandUnsizedFillBits(ce->fill_bit, f.width, f.is_signed)},
-            .loc = loc,
-        });
+        lowered = mk_expr(
+            ir::ConstExpr{.value = ExpandUnsizedFillBits(ce->fill_bit, f.width, f.is_signed)});
       } else {
-        lowered = std::make_unique<ir::IrExpr>(ir::IrExpr{
-            .node = ir::CastIrExpr{.target_width = f.width,
-                                   .target_signed = f.is_signed,
-                                   .operand = std::move(lowered)},
-            .loc = loc,
-        });
+        lowered = mk_expr(ir::CastIrExpr{
+            .target_width = f.width, .target_signed = f.is_signed, .operand = std::move(lowered)});
       }
     }
     cat.parts.push_back(std::move(lowered));
   }
-  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = loc});
+  return mk_expr(std::move(cat));
 }
 
 ir::IrExprPtr Lowerer::BuildInoutReadExpr(const std::vector<InoutSlice>& slices,
                                           SourceLoc loc) const {
-  if (slices.size() == 1) {
-    const InoutSlice& sl = slices[0];
+  auto make_slice_rd = [&](const InoutSlice& sl) -> ir::IrExprPtr {
     const ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
     auto rd = std::make_unique<ir::IrExpr>(
         ir::IrExpr{.node = ir::SignalReadExpr{.signal = sl.phys_sig}, .loc = loc});
@@ -580,6 +633,9 @@ ir::IrExprPtr Lowerer::BuildInoutReadExpr(const std::vector<InoutSlice>& slices,
                                 .raw_zero_based = true},
         .loc = loc,
     });
+  };
+  if (slices.size() == 1) {
+    return make_slice_rd(slices[0]);
   }
   // Sort MSB-first by `child_lsb` descending for `ConcatIrExpr`.
   std::vector<InoutSlice> sorted = slices;
@@ -587,22 +643,7 @@ ir::IrExprPtr Lowerer::BuildInoutReadExpr(const std::vector<InoutSlice>& slices,
       sorted, [](const InoutSlice& a, const InoutSlice& b) { return a.child_lsb > b.child_lsb; });
   ir::ConcatIrExpr cat;
   for (const InoutSlice& sl : sorted) {
-    auto rd = std::make_unique<ir::IrExpr>(
-        ir::IrExpr{.node = ir::SignalReadExpr{.signal = sl.phys_sig}, .loc = loc});
-    const ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
-    if (sl.phys_lsb != 0 || sl.width != psig.width) {
-      rd = std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::SliceIrExpr{.base = std::move(rd),
-                                  .lsb_expr = MakeConstU32(sl.phys_lsb, loc),
-                                  .width = sl.width,
-                                  .result_signed = false,
-                                  .base_lsb = 0,
-                                  .base_descending = true,
-                                  .raw_zero_based = true},
-          .loc = loc,
-      });
-    }
-    cat.parts.push_back(std::move(rd));
+    cat.parts.push_back(make_slice_rd(sl));
   }
   return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = loc});
 }
@@ -611,12 +652,7 @@ void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t 
                                    ir::IrExprPtr dyn_lsb) const {
   auto apply = [&](ir::OptionalBox<ir::BitSliceTarget>& sl) {
     if (!sl.has_value()) {
-      sl = ir::BitSliceTarget{
-          .parent = nullptr,
-          .lsb = add_lsb,
-          .width = new_width,
-          .lsb_expr = std::move(dyn_lsb),
-      };
+      sl = ir::BitSliceTarget{nullptr, add_lsb, new_width, std::move(dyn_lsb)};
       return;
     }
     const uint64_t child_end = static_cast<uint64_t>(add_lsb) + static_cast<uint64_t>(new_width);
@@ -624,34 +660,22 @@ void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t 
     if (sl->parent == nullptr && sl->lsb_expr == nullptr && dyn_lsb == nullptr &&
         child_end <= static_cast<uint64_t>(sl->width) &&
         folded_lsb <= std::numeric_limits<uint32_t>::max()) {
-      sl = ir::BitSliceTarget{
-          .parent = nullptr,
-          .lsb = static_cast<uint32_t>(folded_lsb),
-          .width = new_width,
-          .lsb_expr = nullptr,
-      };
+      sl = ir::BitSliceTarget{nullptr, static_cast<uint32_t>(folded_lsb), new_width, nullptr};
       return;
     }
-    auto prev = std::make_unique<ir::BitSliceTarget>(std::move(*sl));
-    sl = ir::BitSliceTarget{
-        .parent = std::move(prev),
-        .lsb = add_lsb,
-        .width = new_width,
-        .lsb_expr = std::move(dyn_lsb),
-    };
+    sl = ir::BitSliceTarget{std::make_unique<ir::BitSliceTarget>(std::move(*sl)), add_lsb,
+                            new_width, std::move(dyn_lsb)};
   };
-
-  if (auto* s = std::get_if<ir::SignalLval>(&lv.target)) {
+  if (auto* s = std::get_if<ir::SignalLval>(&lv.target))
     apply(s->slice);
-  } else if (auto* a = ir::GetBoxedIf<ir::ArrayLval>(lv.target)) {
+  else if (auto* a = ir::GetBoxedIf<ir::ArrayLval>(lv.target))
     apply(a->slice);
-  } else if (auto* l = std::get_if<ir::LocalLval>(&lv.target)) {
+  else if (auto* l = std::get_if<ir::LocalLval>(&lv.target))
     apply(l->slice);
-  } else if (auto* o = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target)) {
+  else if (auto* o = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target))
     apply(o->slice);
-  } else if (auto* h = ir::GetBoxedIf<ir::HvlIndexLval>(lv.target)) {
+  else if (auto* h = ir::GetBoxedIf<ir::HvlIndexLval>(lv.target))
     apply(h->slice);
-  }
   lv.width = new_width;
   lv.is_signed = false;
 }
@@ -670,8 +694,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLower2dPackedIndexLval(const lan
     return Result<ir::IrLvalue>(std::unexpected(std::move(root_res).error()));
   }
   ir::IrLvalue root_lv = std::move(*root_res);
-  const size_t eval_sidx = sidx.value_or(scopes_.size());
-  if (auto cidx = EvalStaticI64(*ix.index, eval_sidx, fb); cidx.has_value()) {
+  if (auto cidx = EvalStaticI64(*ix.index, sidx.value_or(scopes_.size()), fb); cidx.has_value()) {
     const int64_t phys_bit =
         SafePackedConstBitLsb(*cidx, dim.dim_lsb, dim.dim_descending, dim.elem_width);
     if (phys_bit < 0 || phys_bit >= static_cast<int64_t>(root_lv.width)) {
@@ -679,15 +702,14 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLower2dPackedIndexLval(const lan
     } else {
       ComposeSliceOntoLval(root_lv, static_cast<uint32_t>(phys_bit), dim.elem_width, nullptr);
     }
-    root_lv.is_signed = dim.elem_signed;
-    return Result<ir::IrLvalue>(std::move(root_lv));
+  } else {
+    auto idx_res = LowerExpr(*ix.index, sidx, fb, nullptr, current_pkg_ctx_);
+    if (!idx_res.has_value()) {
+      return Result<ir::IrLvalue>(std::unexpected(std::move(idx_res).error()));
+    }
+    ComposeSliceOntoLval(root_lv, 0, dim.elem_width,
+                         BuildPackedBitLsbExpr(std::move(*idx_res), dim, 0, loc));
   }
-  auto idx_res = LowerExpr(*ix.index, sidx, fb, nullptr, current_pkg_ctx_);
-  if (!idx_res.has_value()) {
-    return Result<ir::IrLvalue>(std::unexpected(std::move(idx_res).error()));
-  }
-  ir::IrExprPtr scaled = BuildPackedBitLsbExpr(std::move(*idx_res), dim, 0, loc);
-  ComposeSliceOntoLval(root_lv, 0, dim.elem_width, std::move(scaled));
   root_lv.is_signed = dim.elem_signed;
   return Result<ir::IrLvalue>(std::move(root_lv));
 }
@@ -705,25 +727,22 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayQueryCall(const lang:
     return std::unexpected(Error::Make(ErrorCode::kElaboration, aq.error_msg, loc));
   }
 
-  auto make_const = [&](Logic4 v) -> ir::IrExprPtr {
-    return std::make_unique<ir::IrExpr>(
-        ir::IrExpr{.node = ir::ConstExpr{.value = std::move(v)}, .loc = loc});
+  auto mk_e = [&](auto node) -> ir::IrExprPtr {
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(node), .loc = loc});
   };
+  auto make_const = [&](Logic4 v) { return mk_e(ir::ConstExpr{.value = std::move(v)}); };
   auto make_i32 = [&](int64_t v) { return make_const(Logic4::FromI64(32u, v, true)); };
   auto make_x32 = [&]() { return make_const(Logic4::AllX(32u, true)); };
-  if (aq.const_value) {
+  if (aq.const_value)
     return make_const(*aq.const_value);
-  }
 
   const auto* cid = std::get_if<lang::IdentExpr>(&call.callee->node);
   const std::string_view fn = cid ? std::string_view(cid->name) : std::string_view{};
   auto eval_dim_logic = [&](const ArrayQueryEvalResult::DimEntry& d) -> Logic4 {
-    if (d.is_assoc) {
+    if (d.is_assoc)
       return (fn == "$size") ? Logic4::FromI64(32u, d.assoc_size, true) : Logic4::AllX(32u, true);
-    }
-    if (d.is_empty) {
+    if (d.is_empty)
       return Logic4::FromI64(32u, (fn == "$size" || fn == "$left" || fn == "$low") ? 0 : -1, true);
-    }
     const int64_t ans =
         (fn == "$left")    ? d.left
         : (fn == "$right") ? d.right
@@ -735,28 +754,20 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayQueryCall(const lang:
     return Logic4::FromI64(32u, ans, true);
   };
   auto lower_dyn_dim = [&](ir::HvlKind hk) -> Result<ir::IrExprPtr> {
-    if (hk == ir::HvlKind::kAssocArray && fn != "$size") {
+    if (hk == ir::HvlKind::kAssocArray && fn != "$size")
       return make_x32();
-    }
-    if (fn == "$left" || fn == "$low") {
+    if (fn == "$left" || fn == "$low")
       return make_i32(0);
-    }
-    if (fn == "$increment") {
+    if (fn == "$increment")
       return make_i32(-1);
-    }
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr recv, LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx));
     const char* method =
         (hk == ir::HvlKind::kAssocArray) ? "num" : (hk == ir::HvlKind::kString ? "len" : "size");
-    auto sz = std::make_unique<ir::IrExpr>(
-        ir::IrExpr{.node = ir::HvlMethodCallIrExpr{.receiver = std::move(recv), .method = method},
-                   .loc = loc});
-    if (fn == "$size") {
+    auto sz = mk_e(ir::HvlMethodCallIrExpr{.receiver = std::move(recv), .method = method});
+    if (fn == "$size")
       return sz;
-    }
-    return std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node =
-            ir::BinaryIrExpr{.op = ir::IrBinaryOp::kSub, .lhs = std::move(sz), .rhs = make_i32(1)},
-        .loc = loc});
+    return mk_e(
+        ir::BinaryIrExpr{.op = ir::IrBinaryOp::kSub, .lhs = std::move(sz), .rhs = make_i32(1)});
   };
 
   if (aq.needs_runtime_dim) {
@@ -771,23 +782,15 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayQueryCall(const lang:
       }
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr dim_e,
                             LowerExpr(*call.args[1], sidx, fb, nullptr, pkg_ctx));
-      auto cmp = std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kCaseEq,
-                                              .lhs = std::move(dim_e),
-                                              .rhs = make_i32(static_cast<int64_t>(i + 1u))},
-                     .loc = loc});
-      acc = std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::TernaryIrExpr{.cond = std::move(cmp),
-                                               .then_expr = std::move(val_e),
-                                               .else_expr = std::move(acc)},
-                     .loc = loc});
+      auto cmp = mk_e(ir::BinaryIrExpr{.op = ir::IrBinaryOp::kCaseEq,
+                                       .lhs = std::move(dim_e),
+                                       .rhs = make_i32(static_cast<int64_t>(i + 1u))});
+      acc = mk_e(ir::TernaryIrExpr{
+          .cond = std::move(cmp), .then_expr = std::move(val_e), .else_expr = std::move(acc)});
     }
     return acc;
   }
-  if (aq.dyn_dim1) {
-    return lower_dyn_dim(*aq.dyn_dim1);
-  }
-  return make_x32();
+  return aq.dyn_dim1 ? lower_dyn_dim(*aq.dyn_dim1) : Result<ir::IrExprPtr>(make_x32());
 }
 
 }  // namespace svpp::frontend::detail

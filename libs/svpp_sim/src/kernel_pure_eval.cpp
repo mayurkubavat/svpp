@@ -37,7 +37,8 @@ PureTypeInfo InferPureTypeInfo(const PureEvalCtx& ctx, const ir::IrExpr& expr) n
           return {.width = node.is_unsized_fill ? 1u : node.value.Width(),
                   .is_signed = node.is_unsized_fill ? false : node.value.IsSigned()};
         } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-          const ir::SimSignal& s = ctx.design.signals[node.signal.Index()];
+          const SignalId rs = ir::ResolveTemplateSignal(node.signal, ctx.sig_map);
+          const ir::SimSignal& s = ctx.design.signals[rs.Index()];
           return {.width = s.width, .is_signed = s.is_signed};
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
           if (ctx.local_metas != nullptr && node.slot < ctx.local_metas->size()) {
@@ -50,7 +51,8 @@ PureTypeInfo InferPureTypeInfo(const PureEvalCtx& ctx, const ir::IrExpr& expr) n
           }
           return {.width = node.width, .is_signed = node.is_signed};
         } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
-          const ir::SimArray& a = ctx.design.arrays[node.array.Index()];
+          const ArrayId ra = ir::ResolveTemplateArray(node.array, ctx.arr_map);
+          const ir::SimArray& a = ctx.design.arrays[ra.Index()];
           return {.width = a.elem_width, .is_signed = a.elem_signed};
         } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
           return {.width = node.width, .is_signed = node.result_signed};
@@ -176,7 +178,7 @@ void StagePureConditionDecision(PureEvalCtx& ctx, const ir::IrExpr* cond_expr, b
   if (!ctx.record_cov || ctx.code_cov == nullptr || cond_expr == nullptr) {
     return;
   }
-  const auto atoms = ctx.code_cov->GetConditionAtoms(cond_expr);
+  const auto atoms = ctx.code_cov->GetConditionAtoms(ctx.scope, cond_expr);
   if (atoms.empty()) {
     return;
   }
@@ -197,8 +199,11 @@ void StagePureConditionDecision(PureEvalCtx& ctx, const ir::IrExpr* cond_expr, b
     }
   }
   ctx.record_cov = saved_cov;
-  ctx.log.cov_cond_hits.push_back(SimWriteLog::StagedCovCond{
-      .expr = cond_expr, .bits = bits, .mask = mask, .decision = decision_true});
+  ctx.log.cov_cond_hits.push_back(SimWriteLog::StagedCovCond{.scope = ctx.scope,
+                                                             .expr = cond_expr,
+                                                             .bits = bits,
+                                                             .mask = mask,
+                                                             .decision = decision_true});
 }
 
 Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint32_t> ctx_width,
@@ -212,12 +217,13 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
           }
           return node.value;
         } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
+          const SignalId rs = ir::ResolveTemplateSignal(node.signal, ctx.sig_map);
           if (!ctx.sig_overlay.empty()) {
-            if (const Logic4* ov = ctx.FindOverlay(node.signal); ov != nullptr) {
+            if (const Logic4* ov = ctx.FindOverlay(rs); ov != nullptr) {
               return *ov;
             }
           }
-          const auto r = ctx.state.ReadEffective(node.signal);
+          const auto r = ctx.state.ReadEffective(rs);
           return r.has_value() ? *r : Logic4::AllX(1);
         } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
           if (ctx.locals != nullptr && node.slot < ctx.locals->size()) {
@@ -225,18 +231,19 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
           }
           return Logic4::AllX(node.width, node.is_signed);
         } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
-          const ir::SimArray& arr = ctx.design.arrays[node.array.Index()];
+          const ArrayId ra = ir::ResolveTemplateArray(node.array, ctx.arr_map);
+          const ir::SimArray& arr = ctx.design.arrays[ra.Index()];
           const auto lin = EvalPureArrayIndex(ctx, arr, node.indices);
           if (!lin.has_value()) {
             return arr.elem_four_state ? Logic4::AllX(arr.elem_width, arr.elem_signed)
                                        : Logic4::Zero(arr.elem_width, arr.elem_signed);
           }
           if (!ctx.arr_overlay.empty()) {
-            if (const Logic4* ov = ctx.FindArrayOverlay(node.array, *lin); ov != nullptr) {
+            if (const Logic4* ov = ctx.FindArrayOverlay(ra, *lin); ov != nullptr) {
               return *ov;
             }
           }
-          const auto v = ctx.state.ReadArrayElem(node.array, *lin);
+          const auto v = ctx.state.ReadArrayElem(ra, *lin);
           return v.has_value() ? *v : Logic4::AllX(arr.elem_width);
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
           const bool ctx_det =
@@ -309,8 +316,8 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
           if (c.IsTrue() || c.IsKnown()) {
             const bool cond_true = c.IsTrue();
             if (ctx.record_cov) {
-              ctx.log.cov_branch_hits.push_back(
-                  SimWriteLog::StagedCovBranch{.ir_node = &expr, .arm_index = cond_true ? 0u : 1u});
+              ctx.log.cov_branch_hits.push_back(SimWriteLog::StagedCovBranch{
+                  .scope = ctx.scope, .ir_node = &expr, .arm_index = cond_true ? 0u : 1u});
               StagePureConditionDecision(ctx, node.cond.get(), cond_true);
             }
             const Logic4 res =
@@ -424,8 +431,9 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
                          : SubI64Wrap(static_cast<int64_t>(node.base_lsb), adj_idx));
           if (node.width == 1u) {
             if (const auto* sr = std::get_if<ir::SignalReadExpr>(&node.base->node); sr != nullptr) {
-              if (ctx.sig_overlay.empty() || ctx.FindOverlay(sr->signal) == nullptr) {
-                const Bit4 bit = ctx.state.ReadEffectiveBit(sr->signal, phys_lsb);
+              const SignalId rs = ir::ResolveTemplateSignal(sr->signal, ctx.sig_map);
+              if (ctx.sig_overlay.empty() || ctx.FindOverlay(rs) == nullptr) {
+                const Bit4 bit = ctx.state.ReadEffectiveBit(rs, phys_lsb);
                 const uint32_t v = (bit == Bit4::kOne || bit == Bit4::kZ) ? 1u : 0u;
                 const uint32_t x = (bit == Bit4::kX || bit == Bit4::kZ) ? 1u : 0u;
                 return Logic4::FromWordPair(1u, node.result_signed, v, x);
@@ -592,6 +600,8 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
           }
           std::vector<Logic4>* const saved_locals = ctx.locals;
           const std::vector<ir::LocalSlotMeta>* const saved_metas = ctx.local_metas;
+          const auto saved_sig_map = ctx.sig_map;
+          const auto saved_arr_map = ctx.arr_map;
           const uint32_t saved_rec = ctx.rec_depth;
           const uint32_t saved_ret_slot = ctx.return_slot;
           const uint32_t saved_ret_w = ctx.return_width;
@@ -607,6 +617,8 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
 
           ctx.locals = &flocs;
           ctx.local_metas = &sub.locals;
+          ctx.sig_map = {};
+          ctx.arr_map = {};
           ctx.rec_depth = saved_rec + 1u;
           ctx.return_slot = sub.return_slot;
           ctx.return_width = sub.return_width;
@@ -631,6 +643,8 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
 
           ctx.locals = saved_locals;
           ctx.local_metas = saved_metas;
+          ctx.sig_map = saved_sig_map;
+          ctx.arr_map = saved_arr_map;
           ctx.rec_depth = saved_rec;
           ctx.return_slot = saved_ret_slot;
           ctx.return_width = saved_ret_w;

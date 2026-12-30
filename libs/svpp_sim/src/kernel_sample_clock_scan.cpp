@@ -291,14 +291,20 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
           ScanOptLvalsSampleClocks(node.arg_lvals, ctx, sub_st);
         } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
           if (!ctx.probe_array_mode && st.hist) {
-            ctx.history_sig_set.insert(node.signal.raw);
+            const SignalId rs = ir::ResolveTemplateSignal(node.signal, ctx.active_sig_map);
+            if (rs.IsValid()) {
+              ctx.history_sig_set.insert(rs.raw);
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
           if (eff_sampled && ctx.has_arrays) {
             mark_array();
           }
           if (!ctx.probe_array_mode && st.hist) {
-            ctx.history_arr_set.insert(node.array.raw);
+            const ArrayId ra = ir::ResolveTemplateArray(node.array, ctx.active_arr_map);
+            if (ra.IsValid()) {
+              ctx.history_arr_set.insert(ra.raw);
+            }
           }
           for (const ir::IrExprPtr& idx : node.indices) {
             se(idx);

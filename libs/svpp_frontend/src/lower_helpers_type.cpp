@@ -754,4 +754,39 @@ Result<int64_t> Lowerer::EvalStaticI64(const lang::Expr& e, size_t sidx,
   return static_cast<int64_t>(*u);
 }
 
+std::shared_ptr<const std::vector<ir::StructFieldInfo>> Lowerer::InternStructFields(
+    const std::vector<lang::ResolvedStructField>& fields) {
+  if (fields.empty()) {
+    return nullptr;
+  }
+  uint64_t h = 14695981039346656037ULL;
+  auto mix = [&](uint64_t v) noexcept { h = (h ^ v) * 1099511628211ULL; };
+  mix(fields.size());
+  for (const lang::ResolvedStructField& f : fields) {
+    mix(std::hash<std::string_view>{}(f.name));
+    mix((static_cast<uint64_t>(f.lsb_offset) << 32u) | f.width);
+    mix((uint64_t{f.is_signed} << 2u) | (uint64_t{f.four_state} << 1u) | uint64_t{f.is_real});
+  }
+  auto& bucket = struct_field_intern_buckets_[h];
+  for (const auto& existing : bucket) {
+    if (existing->size() == fields.size() &&
+        std::ranges::equal(*existing, fields,
+                           [](const ir::StructFieldInfo& a, const lang::ResolvedStructField& b) {
+                             return a.name == b.name && a.lsb_offset == b.lsb_offset &&
+                                    a.width == b.width && a.is_signed == b.is_signed &&
+                                    a.four_state == b.four_state && a.is_real == b.is_real;
+                           })) {
+      return existing;
+    }
+  }
+  auto vec = std::make_shared<std::vector<ir::StructFieldInfo>>();
+  vec->reserve(fields.size());
+  for (const lang::ResolvedStructField& f : fields) {
+    vec->push_back({f.name, f.lsb_offset, f.width, f.is_signed, f.four_state, f.is_real});
+  }
+  std::shared_ptr<const std::vector<ir::StructFieldInfo>> canonical = std::move(vec);
+  bucket.push_back(canonical);
+  return canonical;
+}
+
 }  // namespace svpp::frontend::detail

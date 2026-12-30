@@ -488,10 +488,16 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         }
         mc.method = mem->member;
         std::optional<uint32_t> method_sub_id;
-        if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
-            cdef != nullptr) {
-          if (const auto mit = cdef->vtable.find(mem->member); mit != cdef->vtable.end()) {
+        if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef) {
+          if (const auto mit = cdef->vtable.find(mem->member); mit != cdef->vtable.end())
             method_sub_id = mit->second;
+        } else if (const auto if_sidx = FindInterfaceScopeForExpr(*mem->base, sidx, fb);
+                   if_sidx && *if_sidx < scopes_.size()) {
+          const ScopeId sc_id = scopes_[*if_sidx].scope_id;
+          if (sc_id.IsValid() && sc_id.Index() < design_.scopes.size()) {
+            const auto& subs = design_.scopes[sc_id.Index()].subprograms;
+            if (const auto mit = subs.find(mem->member); mit != subs.end())
+              method_sub_id = mit->second;
           }
         }
         const lang::ResolvedType* q_elem_hint = nullptr;
@@ -653,9 +659,12 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
             q_elem_hint = &(*owned_q_hint);
           }
         }
-        SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(call->args, sidx, fb, pkg_ctx, q_elem_hint,
-                                              mem->member == "insert", expr.loc, mc.args,
-                                              mc.arg_lvals, method_sub_id));
+        SVPP_RETURN_IF_ERROR(
+            method_sub_id.has_value()
+                ? LowerOrderedCallArgs(*method_sub_id, call->args, call->arg_names, sidx, fb,
+                                       pkg_ctx, expr.loc, mc.args, mc.arg_lvals)
+                : LowerHvlCallArgs(call->args, sidx, fb, pkg_ctx, q_elem_hint,
+                                   mem->member == "insert", expr.loc, mc.args, mc.arg_lvals));
         return MakeIrStmt(std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), expr.loc);
       }
     }
@@ -676,8 +685,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
           SVPP_RETURN_IF_ERROR(CheckMethodAccess(cdef, cid->name, expr.loc));
           ir::HvlMethodCallIrStmt mc{.receiver = MakeIrExpr(ir::ThisIrExpr{}, expr.loc),
                                      .method = cid->name};
-          SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(call->args, sidx, fb, pkg_ctx, nullptr, false,
-                                                expr.loc, mc.args, mc.arg_lvals, vit->second));
+          SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(vit->second, call->args, call->arg_names, sidx,
+                                                    fb, pkg_ctx, expr.loc, mc.args, mc.arg_lvals));
           return MakeIrStmt(std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), expr.loc);
         }
         if ((cid->name == "pre_randomize" || cid->name == "post_randomize") && call->args.empty()) {

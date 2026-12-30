@@ -60,16 +60,12 @@ uint32_t CountExplicitPackedDims(const lang::ResolvedType& rt) {
   return 0u;
 }
 
-struct SliceRange {
-  uint32_t lo = 0;
-  uint32_t hi = 0;
-  uint32_t stride = 0;
-  uint32_t in_lo = 0;
-  uint32_t in_hi = 0;
-};
+using SliceRange = FfSliceRange;
+using BitRangeWrite = FfBitRangeWrite;
+using ArrayElemWrite = FfArrayElemWrite;
 
 bool IsNarrowI64Operand(const ir::SimDesign& design, const ir::IrExpr& e,
-                        uint32_t depth = 0u) noexcept {
+                        const ir::ProcessTemplate* tmpl = nullptr, uint32_t depth = 0u) noexcept {
   if (depth > 8u)
     return false;
   if (const auto* ce = std::get_if<ir::ConstExpr>(&e.node)) {
@@ -83,23 +79,34 @@ bool IsNarrowI64Operand(const ir::SimDesign& design, const ir::IrExpr& e,
     if (c->operand == nullptr || c->to_real || c->to_string || c->to_string_id ||
         c->from_real_to_int || c->target_width != 64u || !c->target_signed.value_or(false))
       return false;
-    if (const auto* sr = std::get_if<ir::SignalReadExpr>(&c->operand->node))
+    if (const auto* sr = std::get_if<ir::SignalReadExpr>(&c->operand->node)) {
+      if (tmpl != nullptr && ir::IsTemplateSignalSlot(sr->signal)) {
+        const uint32_t slot = ir::TemplateSignalSlotIndex(sr->signal);
+        for (const ir::TemplateSigSlotMeta& sm : tmpl->sig_slots) {
+          if (sm.slot == slot) {
+            return sm.width <= 32u;
+          }
+        }
+        return false;
+      }
       return sr->signal.IsValid() && sr->signal.Index() < design.signals.size() &&
              design.signals[sr->signal.Index()].width <= 32u;
+    }
     if (const auto* lr = std::get_if<ir::LocalReadExpr>(&c->operand->node))
       return lr->width <= 32u;
-    return IsNarrowI64Operand(design, *c->operand, depth + 1u);
+    return IsNarrowI64Operand(design, *c->operand, tmpl, depth + 1u);
   }
   if (depth == 0u) {
     if (const auto* b = std::get_if<ir::BinaryIrExpr>(&e.node))
       return b->lhs != nullptr && b->rhs != nullptr &&
              (b->op == ir::IrBinaryOp::kAdd || b->op == ir::IrBinaryOp::kSub) &&
-             IsNarrowI64Operand(design, *b->lhs, 1u) && IsNarrowI64Operand(design, *b->rhs, 1u);
+             IsNarrowI64Operand(design, *b->lhs, tmpl, 1u) &&
+             IsNarrowI64Operand(design, *b->rhs, tmpl, 1u);
   }
   return false;
 }
 bool IsMultipleOfStride(const ir::SimDesign& design, const ir::IrExpr& e, uint32_t stride,
-                        uint32_t depth = 0u) noexcept {
+                        const ir::ProcessTemplate* tmpl = nullptr, uint32_t depth = 0u) noexcept {
   if (stride == 0u || depth > 32u)
     return false;
   if (stride == 1u)
@@ -122,24 +129,24 @@ bool IsMultipleOfStride(const ir::SimDesign& design, const ir::IrExpr& e, uint32
         return false;
       }
       if (b->op == ir::IrBinaryOp::kMul) {
-        return IsMultipleOfStride(design, *b->lhs, stride, depth + 1u) ||
-               IsMultipleOfStride(design, *b->rhs, stride, depth + 1u);
+        return IsMultipleOfStride(design, *b->lhs, stride, tmpl, depth + 1u) ||
+               IsMultipleOfStride(design, *b->rhs, stride, tmpl, depth + 1u);
       }
       if (b->op == ir::IrBinaryOp::kAdd || b->op == ir::IrBinaryOp::kSub) {
-        return IsMultipleOfStride(design, *b->lhs, stride, depth + 1u) &&
-               IsMultipleOfStride(design, *b->rhs, stride, depth + 1u);
+        return IsMultipleOfStride(design, *b->lhs, stride, tmpl, depth + 1u) &&
+               IsMultipleOfStride(design, *b->rhs, stride, tmpl, depth + 1u);
       }
       return false;
     }
     if (const auto* u = std::get_if<ir::UnaryIrExpr>(&e.node)) {
       return u->operand != nullptr &&
              (u->op == ir::IrUnaryOp::kPlus || u->op == ir::IrUnaryOp::kMinus) &&
-             IsMultipleOfStride(design, *u->operand, stride, depth + 1u);
+             IsMultipleOfStride(design, *u->operand, stride, tmpl, depth + 1u);
     }
     if (const auto* c = std::get_if<ir::CastIrExpr>(&e.node)) {
       return c->operand != nullptr && !c->to_real && !c->to_string && !c->to_string_id &&
              !c->from_real_to_int && (c->target_width == 0u || c->target_width >= 64u) &&
-             IsMultipleOfStride(design, *c->operand, stride, depth + 1u);
+             IsMultipleOfStride(design, *c->operand, stride, tmpl, depth + 1u);
     }
     return false;
   }
@@ -156,15 +163,17 @@ bool IsMultipleOfStride(const ir::SimDesign& design, const ir::IrExpr& e, uint32
       const auto sv = static_cast<int64_t>(ce->value.ToU64().value_or(0));
       return sv > 0 && sv <= (1LL << 30) && (sv % static_cast<int64_t>(stride)) == 0;
     };
-    return (is_i64_stride_const(*b->rhs) && IsNarrowI64Operand(design, *b->lhs)) ||
-           (is_i64_stride_const(*b->lhs) && IsNarrowI64Operand(design, *b->rhs));
+    return (is_i64_stride_const(*b->rhs) && IsNarrowI64Operand(design, *b->lhs, tmpl)) ||
+           (is_i64_stride_const(*b->lhs) && IsNarrowI64Operand(design, *b->rhs, tmpl));
   }
   return false;
 }
 
-SliceRange ExtractWriteSliceRange(const ir::SimDesign& design,
-                                  const ir::OptionalBox<ir::BitSliceTarget>& slice,
-                                  uint32_t full_width) noexcept {
+}  // namespace
+
+FfSliceRange ExtractWriteSliceRange(const ir::SimDesign& design,
+                                    const ir::OptionalBox<ir::BitSliceTarget>& slice,
+                                    uint32_t full_width, const ir::ProcessTemplate* tmpl) noexcept {
   const uint32_t max_hi = (full_width > 0u) ? (full_width - 1u) : 0u;
   SliceRange full{.lo = 0u, .hi = max_hi};
   if (!slice.has_value() || full_width == 0u) {
@@ -221,7 +230,7 @@ SliceRange ExtractWriteSliceRange(const ir::SimDesign& design,
     bool aligned = (stride > 0u);
     for (size_t k = 0u; aligned && k <= last_dyn; ++k) {
       const ir::BitSliceTarget* st = chain[k];
-      aligned = (st->lsb_expr != nullptr) ? IsMultipleOfStride(design, *st->lsb_expr, stride)
+      aligned = (st->lsb_expr != nullptr) ? IsMultipleOfStride(design, *st->lsb_expr, stride, tmpl)
                                           : ((st->lsb % stride) == 0u);
     }
     if (aligned) {
@@ -246,6 +255,8 @@ SliceRange ExtractWriteSliceRange(const ir::SimDesign& design,
   return res;
 }
 
+namespace {
+
 bool SliceRangesOverlap(const SliceRange& a, const SliceRange& b) noexcept {
   if (a.lo > b.hi || b.lo > a.hi) {
     return false;
@@ -269,21 +280,6 @@ bool SliceRangesOverlap(const SliceRange& a, const SliceRange& b) noexcept {
   }
   return true;
 }
-
-struct BitRangeWrite {
-  uint32_t proc_idx = 0;
-  ir::SimProcessKind kind = ir::SimProcessKind::kInitial;
-  SliceRange slice;
-  SourceLoc loc = SourceLoc::Unknown();
-};
-
-struct ArrayElemWrite {
-  uint32_t proc_idx = 0;
-  ir::SimProcessKind kind = ir::SimProcessKind::kInitial;
-  std::vector<std::optional<int64_t>> const_indices;
-  SliceRange elem_slice;
-  SourceLoc loc = SourceLoc::Unknown();
-};
 
 void CollectProcessLvalDrivers(
     const ir::SimDesign& design, const ir::IrLvalue& lv, uint32_t proc_idx, ir::SimProcessKind kind,
@@ -464,6 +460,7 @@ Status Lowerer::ValidateAlwaysFfMultiDrivers() const {
                                   proc.loc, sig_writes, arr_writes);
     }
   }
+  CollectTemplatedAlwaysFfDrivers(sig_writes, arr_writes);
   auto report_multi = [&](std::string_view kind_str, std::string_view name,
                           SourceLoc loc) -> Status {
     const Error err =

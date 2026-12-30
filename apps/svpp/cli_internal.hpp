@@ -93,6 +93,9 @@ struct ParsedInputs {
   std::optional<std::string> compat_cm_name;
   std::optional<std::string> compat_cov_test;
   std::optional<uint64_t> filelist_finish_time;
+  std::optional<std::filesystem::path> ir_cache_path;
+  std::optional<std::filesystem::path> ir_cache_dir;
+  bool require_ir_cache = false;
   RuntimeLimitOptions limits;
   svpp::sim::XPropOptions xprop;
 };
@@ -231,6 +234,15 @@ struct CompatOptionPolicy {
   bool allow_compile_only = false;  ///< Enable `-c` / `-compile` / `--compile`.
   bool allow_quiet = false;         ///< Enable `-q` / `-quiet` / `--quiet`.
   bool allow_build_out = false;     ///< Enable `-o <out>` build-output compat switch (1-step only).
+  bool allow_ir_cache = false;  ///< Enable `--ir-cache`, `--ir-cache-dir`, `--require-ir-cache`.
+  bool allow_require_ir_cache = false;  ///< Enable `--require-ir-cache` (e.g. `sv++ simulate`).
+};
+
+inline constexpr CompatOptionPolicy kMainCompatPolicy{
+    .allow_compile_only = true,
+    .allow_quiet = true,
+    .allow_build_out = true,
+    .allow_ir_cache = true,
 };
 
 bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,

@@ -624,7 +624,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
 void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal& esig,
                                     bool is_port, bool esig_is_borrowed) {
   ScopeContext& ctx = scopes_[ctx_idx];
-  const std::string full_path = design_.scopes[ctx.scope_id.Index()].full_path + "." + esig.name;
+  std::string full_path = JoinHierPath(design_.scopes[ctx.scope_id.Index()].full_path, esig.name);
   const lang::ResolvedType* sig_type_ptr = InternScopeType(esig.type, esig_is_borrowed);
   const lang::ResolvedType& sig_type = *sig_type_ptr;
   ir::HvlKind hvl_kind = ClassifyHvlKind(sig_type, esig.unpacked_dims, ctx_idx);
@@ -675,7 +675,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
         .id = aid,
         .scope = ctx.scope_id,
         .name = esig.name,
-        .full_path = full_path,
+        .full_path = std::move(full_path),
         .elem_width = process_elem ? 64u : sig_type.width,
         .elem_signed = !process_elem && sig_type.is_signed,
         .elem_four_state = !process_elem && sig_type.four_state,
@@ -694,18 +694,6 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   }
 
   const SignalId sid(static_cast<uint32_t>(design_.signals.size()));
-  std::vector<ir::StructFieldInfo> sfields;
-  sfields.reserve(sig_type.struct_fields.size());
-  for (const lang::ResolvedStructField& f : sig_type.struct_fields) {
-    sfields.push_back(ir::StructFieldInfo{
-        .name = f.name,
-        .lsb_offset = f.lsb_offset,
-        .width = f.width,
-        .is_signed = f.is_signed,
-        .four_state = f.four_state,
-        .is_real = f.is_real,
-    });
-  }
   const NetKind nk = (sig_type.is_user_nettype && sig_type.net_kind == lang::NetKind::kNone)
                          ? NetKind::kWire
                          : ConvertNetKind(sig_type.net_kind);
@@ -740,7 +728,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .id = sid,
       .scope = ctx.scope_id,
       .name = esig.name,
-      .full_path = full_path,
+      .full_path = std::move(full_path),
       .width = (hvl_kind != ir::HvlKind::kNone) ? 64u : sig_type.width,
       .msb = sig_type.msb,
       .lsb = sig_type.lsb,
@@ -774,7 +762,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
                       ? Logic4::Zero(64, false)
                       : ComputeStructDefaultInit(nullptr, sig_type, ctx_idx, esig.name),
       .backing_net = NetId::Invalid(),
-      .struct_fields = std::move(sfields),
+      .struct_fields = InternStructFields(sig_type.struct_fields),
       .loc = esig.loc,
       .is_real = (sig_type.kind == lang::BaseTypeKind::kReal && hvl_kind == ir::HvlKind::kNone),
       .is_shortreal = sig_type.is_shortreal,

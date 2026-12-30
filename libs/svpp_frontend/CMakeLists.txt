@@ -19,6 +19,8 @@ add_library(
   src/lower_modport_ifarray.cpp
   src/lower_behavior.cpp
   src/lower_behavior_sens.cpp
+  src/lower_process_template.cpp
+  src/lower_process_template_walk.cpp
   src/lower_class.cpp
   src/lower_class_lookup.cpp
   src/lower_subprogram.cpp

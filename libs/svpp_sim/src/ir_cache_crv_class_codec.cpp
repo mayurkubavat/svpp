@@ -7,6 +7,7 @@
 ///        `SimEnumDef`, `SimClassDef`, and `SimClockingBlock`.
 
 #include <memory>
+#include <unordered_map>
 #include <utility>
 
 #include "ir_cache_internal.hpp"
@@ -14,6 +15,18 @@
 namespace svpp::sim::ir_cache_detail {
 
 namespace {
+
+uint64_t HashStructFields(std::span<const ir::StructFieldInfo> fields) noexcept {
+  uint64_t h = 14695981039346656037ULL;
+  auto mix = [&](uint64_t v) noexcept { h = (h ^ v) * 1099511628211ULL; };
+  mix(fields.size());
+  for (const ir::StructFieldInfo& f : fields) {
+    mix(std::hash<std::string_view>{}(f.name));
+    mix((static_cast<uint64_t>(f.lsb_offset) << 32u) | f.width);
+    mix((uint64_t{f.is_signed} << 2u) | (uint64_t{f.four_state} << 1u) | uint64_t{f.is_real});
+  }
+  return h;
+}
 
 void WriteClassAccess(BinWriter& w, const ir::ClassMemberAccess& acc) {
   w.Bool(acc.is_local);
@@ -35,7 +48,89 @@ ir::ClassMemberAccess ReadClassAccess(BinReader& r) noexcept {
 
 }  // namespace
 
-void WriteSignal(BinWriter& w, const ir::SimSignal& s) {
+std::vector<ir::OptionalU32> WriteStructFieldLayouts(BinWriter& w,
+                                                     std::span<const ir::SimSignal> signals) {
+  std::vector<ir::OptionalU32> sig_layout_idx(signals.size());
+  std::vector<std::span<const ir::StructFieldInfo>> unique_layouts;
+  std::unordered_map<const ir::StructFieldInfo*, uint32_t> ptr_to_idx;
+  std::unordered_map<uint64_t, std::vector<uint32_t>> hash_buckets;
+
+  for (size_t i = 0; i < signals.size(); ++i) {
+    const auto fields = signals[i].StructFields();
+    if (fields.empty()) {
+      continue;
+    }
+    if (const auto pit = ptr_to_idx.find(fields.data()); pit != ptr_to_idx.end()) {
+      sig_layout_idx[i] = ir::OptionalU32(pit->second);
+      continue;
+    }
+    const uint64_t h = HashStructFields(fields);
+    std::optional<uint32_t> found;
+    if (const auto bit = hash_buckets.find(h); bit != hash_buckets.end()) {
+      for (const uint32_t cand : bit->second) {
+        if (std::ranges::equal(unique_layouts[cand], fields)) {
+          found = cand;
+          break;
+        }
+      }
+    }
+    uint32_t idx = 0u;
+    if (found.has_value()) {
+      idx = *found;
+    } else {
+      idx = static_cast<uint32_t>(unique_layouts.size());
+      unique_layouts.push_back(fields);
+      hash_buckets[h].push_back(idx);
+    }
+    ptr_to_idx.emplace(fields.data(), idx);
+    sig_layout_idx[i] = ir::OptionalU32(idx);
+  }
+
+  w.U32(static_cast<uint32_t>(unique_layouts.size()));
+  for (const auto fields : unique_layouts) {
+    w.U32(static_cast<uint32_t>(fields.size()));
+    for (const auto& sf : fields) {
+      w.Str(sf.name);
+      w.U32(sf.lsb_offset);
+      w.U32(sf.width);
+      w.Bool(sf.is_signed);
+      w.Bool(sf.four_state);
+      w.Bool(sf.is_real);
+    }
+  }
+  return sig_layout_idx;
+}
+
+Result<std::vector<SharedStructFields>> ReadStructFieldLayouts(BinReader& r) {
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nlayouts,
+                        ReadCount(r, kMaxCacheElements, "invalid struct field layouts count"));
+  std::vector<SharedStructFields> layouts;
+  layouts.reserve(nlayouts);
+  for (uint32_t i = 0; i < nlayouts && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(const uint32_t nsf,
+                          ReadCount(r, kMaxCacheElements, "invalid struct field count"));
+    std::vector<ir::StructFieldInfo> fields;
+    fields.reserve(nsf);
+    for (uint32_t j = 0; j < nsf && r.ok; ++j) {
+      ir::StructFieldInfo sf;
+      sf.name = r.Str();
+      sf.lsb_offset = r.U32();
+      sf.width = r.U32();
+      sf.is_signed = r.Bool();
+      sf.four_state = r.Bool();
+      sf.is_real = r.Bool();
+      fields.push_back(std::move(sf));
+    }
+    layouts.push_back(std::make_shared<const std::vector<ir::StructFieldInfo>>(std::move(fields)));
+  }
+  if (!r.ok) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, "truncated struct field layouts in IR cache"));
+  }
+  return layouts;
+}
+
+void WriteSignal(BinWriter& w, const ir::SimSignal& s, ir::OptionalU32 struct_layout_idx) {
   w.U32(s.id.raw);
   w.U32(s.scope.raw);
   w.Str(s.name);
@@ -75,18 +170,10 @@ void WriteSignal(BinWriter& w, const ir::SimSignal& s) {
   w.Bool(s.is_user_nettype);
   w.Bool(s.is_const);
   w.Bool(s.ip_protected);
-  w.U32(static_cast<uint32_t>(s.struct_fields.size()));
-  for (const auto& sf : s.struct_fields) {
-    w.Str(sf.name);
-    w.U32(sf.lsb_offset);
-    w.U32(sf.width);
-    w.Bool(sf.is_signed);
-    w.Bool(sf.four_state);
-    w.Bool(sf.is_real);
-  }
+  WriteOptionalU32(w, struct_layout_idx);
 }
 
-Result<ir::SimSignal> ReadSignal(BinReader& r) {
+Result<ir::SimSignal> ReadSignal(BinReader& r, std::span<const SharedStructFields> struct_layouts) {
   ir::SimSignal s;
   s.id = SignalId(r.U32());
   s.scope = ScopeId(r.U32());
@@ -127,18 +214,14 @@ Result<ir::SimSignal> ReadSignal(BinReader& r) {
   s.is_user_nettype = r.Bool();
   s.is_const = r.Bool();
   s.ip_protected = r.Bool();
-  SVPP_ASSIGN_OR_RETURN(const uint32_t nsf,
-                        ReadCount(r, kMaxCacheElements, "invalid struct field count"));
-  s.struct_fields.reserve(nsf);
-  for (uint32_t j = 0; j < nsf && r.ok; ++j) {
-    ir::StructFieldInfo sf;
-    sf.name = r.Str();
-    sf.lsb_offset = r.U32();
-    sf.width = r.U32();
-    sf.is_signed = r.Bool();
-    sf.four_state = r.Bool();
-    sf.is_real = r.Bool();
-    s.struct_fields.push_back(std::move(sf));
+  const ir::OptionalU32 layout_idx = ReadOptionalU32(r);
+  if (layout_idx.has_value()) {
+    if (*layout_idx >= struct_layouts.size()) {
+      r.ok = false;
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "struct field layout index out of bounds in IR cache"));
+    }
+    s.SetStructFields(struct_layouts[*layout_idx]);
   }
   if (!r.ok) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "truncated SimSignal in IR cache"));

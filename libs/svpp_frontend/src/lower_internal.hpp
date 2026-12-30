@@ -35,6 +35,7 @@
 #include <deque>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <span>
@@ -48,6 +49,16 @@
 #include "lower_context.hpp"
 
 namespace svpp::frontend::detail {
+
+/// Builds `prefix + "." + leaf` with exact pre-reserved capacity to eliminate 2x growth slack.
+[[nodiscard]] inline std::string JoinHierPath(std::string_view prefix, std::string_view leaf) {
+  std::string out;
+  out.reserve(prefix.size() + 1u + leaf.size());
+  out.append(prefix);
+  out.push_back('.');
+  out.append(leaf);
+  return out;
+}
 
 /// Discriminated outcome of IEEE 1800-2023 §20.7 array query evaluation.
 struct ArrayQueryEvalResult {
@@ -1096,7 +1107,21 @@ class Lowerer {
                                                 const lang::ResolvedType& rt,
                                                 std::optional<size_t> sidx,
                                                 std::string_view var_name = {}) const;
+  void MarkNonLocalRef() const noexcept { saw_nonlocal_ref_ = true; }
   Status ValidateAlwaysFfMultiDrivers() const;
+  void CollectTemplatedAlwaysFfDrivers(
+      std::unordered_map<size_t, std::vector<FfBitRangeWrite>>& sig_writes,
+      std::unordered_map<size_t, std::vector<FfArrayElemWrite>>& arr_writes) const;
+  [[nodiscard]] bool IsScopeTemplateEligible(size_t sidx) const noexcept;
+  void EnsureScopeTemplateTables(size_t sidx);
+  [[nodiscard]] bool TryInstantiateProcessTemplate(size_t sidx, const ProcessTemplateKey& key,
+                                                   SourceLoc loc);
+  void TryRegisterProcessTemplate(size_t sidx, const ProcessTemplateKey& key, size_t proc_idx);
+  Status LowerContinuousAssignWithTemplate(size_t sidx, size_t item_idx,
+                                           const lang::ContinuousAssignDecl& ca);
+  Status LowerProceduralProcessWithTemplate(size_t sidx, size_t item_idx,
+                                            const lang::ProcessDecl& p);
+  [[nodiscard]] bool IsSubprogramTemplatePure(uint32_t sub_id);
   Status ValidateForeachTargetDims(const lang::ForeachStmt& node, std::optional<size_t> sidx,
                                    const LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                    SourceLoc loc) const;
@@ -1114,6 +1139,8 @@ class Lowerer {
                                                               LocalFrameBuilder* fb,
                                                               const std::string& pkg_ctx,
                                                               SourceLoc loc);
+  [[nodiscard]] std::shared_ptr<const std::vector<ir::StructFieldInfo>> InternStructFields(
+      const std::vector<lang::ResolvedStructField>& fields);
   void ApplyPackedDims(lang::ResolvedType& rt, const lang::DataType& dt,
                        std::optional<size_t> sidx) const;
   lang::ResolvedType ResolveAstTypeQuick(const lang::DataType& dt,
@@ -1316,6 +1343,8 @@ class Lowerer {
                      std::unordered_map<std::string_view, const lang::VarDecl*>>
       decl_var_by_name_;
   std::unordered_map<uint64_t, std::vector<uint32_t>> enum_buckets_by_hash_;
+  std::unordered_map<uint64_t, std::vector<std::shared_ptr<const std::vector<ir::StructFieldInfo>>>>
+      struct_field_intern_buckets_;
   mutable ClassId current_class_ = ClassId::Invalid();
   mutable std::string current_pkg_ctx_;
   std::optional<std::pair<SignalId, ir::IrEdge>> current_proc_clock_;
@@ -1341,6 +1370,15 @@ class Lowerer {
   std::optional<ir::TimescaleInfo> forced_override_timescale_;
   std::span<const lang::Token> tokens_;
   std::unordered_map<uint64_t, size_t> token_idx_by_loc_;
+  mutable bool saw_nonlocal_ref_ = false;
+  mutable bool canonical_body_counts_built_ = false;
+  mutable std::unordered_map<const lang::CanonicalInstanceBody*, uint32_t> canonical_body_counts_;
+  std::unordered_map<const lang::CanonicalInstanceBody*, BodyTemplateSlotLayout>
+      body_template_slot_layouts_;
+  std::unordered_set<uint32_t> scope_template_tables_built_;
+  std::unordered_map<ProcessTemplateKey, ir::TemplateId, ProcessTemplateKeyHash>
+      process_template_cache_;
+  std::unordered_map<uint32_t, bool> template_pure_subprograms_;
 };
 
 /// Expands grouped transition sequence repetitions `(seq)[*m[:n]]` inside covergroup bins.

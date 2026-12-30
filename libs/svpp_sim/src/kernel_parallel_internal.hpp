@@ -30,6 +30,8 @@ struct PureEvalCtx {
   const StateBuffer& state;
   std::vector<Logic4>* locals = nullptr;
   const std::vector<ir::LocalSlotMeta>* local_metas = nullptr;
+  std::span<const SignalId> sig_map;
+  std::span<const ArrayId> arr_map;
   // Local overlays for intra-block blocking writes inside pure `always_comb`.
   std::vector<std::pair<SignalId, Logic4>> sig_overlay;
   struct ArrOverlayEntry {
@@ -41,6 +43,7 @@ struct PureEvalCtx {
   uint64_t now = 0;
   uint32_t current_delta = 0;
   ProcessId pid = ProcessId::Invalid();
+  ScopeId scope = ScopeId::Invalid();
   uint64_t loop_iters = 0;
   uint64_t max_loop_iters = 0;
   uint32_t rec_depth = 0;

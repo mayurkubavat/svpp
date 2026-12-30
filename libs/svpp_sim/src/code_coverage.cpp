@@ -97,14 +97,16 @@ void CodeCoverageCollector::RegisterLineSite(ScopeId scope_id, SourceLoc loc,
 }
 
 void CodeCoverageCollector::RegisterExprBranches(const ir::SimDesign& design,
-                                                 const ir::IrExpr& expr,
+                                                 const ir::IrExpr& expr, ScopeId scope_id,
                                                  std::string_view scope_path,
-                                                 std::string_view module_name) {
+                                                 std::string_view module_name,
+                                                 std::span<const SignalId> sig_map) {
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
-          if (!branch_by_ptr_.contains(&expr)) {
+          const CovSiteKey bkey{.scope_raw = scope_id.raw, .ptr = &expr};
+          if (!branch_by_ptr_.contains(bkey)) {
             const size_t bidx = branches_.size();
             BranchMeta bm;
             bm.file_id = expr.loc.file;
@@ -118,56 +120,61 @@ void CodeCoverageCollector::RegisterExprBranches(const ir::SimDesign& design,
             bm.arms.push_back(
                 BranchArmMeta{.index = 1u, .label = "false", .counter_idx = AllocCounter()});
             branches_.push_back(std::move(bm));
-            branch_by_ptr_.emplace(&expr, bidx);
+            branch_by_ptr_.emplace(bkey, bidx);
+            branch_by_raw_ptr_.try_emplace(&expr, bidx);
           }
           if (node.cond != nullptr) {
-            RegisterConditionSite(design, *node.cond, scope_path, module_name, "ternary", "");
-            RegisterExprBranches(design, *node.cond, scope_path, module_name);
+            RegisterConditionSite(design, *node.cond, scope_id, scope_path, module_name, "ternary",
+                                  "", sig_map);
+            RegisterExprBranches(design, *node.cond, scope_id, scope_path, module_name, sig_map);
           }
           if (node.then_expr != nullptr) {
-            RegisterExprBranches(design, *node.then_expr, scope_path, module_name);
+            RegisterExprBranches(design, *node.then_expr, scope_id, scope_path, module_name,
+                                 sig_map);
           }
           if (node.else_expr != nullptr) {
-            RegisterExprBranches(design, *node.else_expr, scope_path, module_name);
+            RegisterExprBranches(design, *node.else_expr, scope_id, scope_path, module_name,
+                                 sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
           if (node.rhs != nullptr) {
-            RegisterExprBranches(design, *node.rhs, scope_path, module_name);
+            RegisterExprBranches(design, *node.rhs, scope_id, scope_path, module_name, sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
           if (node.operand != nullptr) {
-            RegisterExprBranches(design, *node.operand, scope_path, module_name);
+            RegisterExprBranches(design, *node.operand, scope_id, scope_path, module_name, sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
           if (node.lhs != nullptr) {
-            RegisterExprBranches(design, *node.lhs, scope_path, module_name);
+            RegisterExprBranches(design, *node.lhs, scope_id, scope_path, module_name, sig_map);
           }
           if (node.rhs != nullptr) {
-            RegisterExprBranches(design, *node.rhs, scope_path, module_name);
+            RegisterExprBranches(design, *node.rhs, scope_id, scope_path, module_name, sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr> ||
                              std::is_same_v<T, ir::ReplicateIrExpr>) {
           for (const ir::IrExprPtr& p : node.parts) {
             if (p != nullptr) {
-              RegisterExprBranches(design, *p, scope_path, module_name);
+              RegisterExprBranches(design, *p, scope_id, scope_path, module_name, sig_map);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
           if (node.base != nullptr) {
-            RegisterExprBranches(design, *node.base, scope_path, module_name);
+            RegisterExprBranches(design, *node.base, scope_id, scope_path, module_name, sig_map);
           }
           if (node.lsb_expr != nullptr) {
-            RegisterExprBranches(design, *node.lsb_expr, scope_path, module_name);
+            RegisterExprBranches(design, *node.lsb_expr, scope_id, scope_path, module_name,
+                                 sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           if (node.operand != nullptr) {
-            RegisterExprBranches(design, *node.operand, scope_path, module_name);
+            RegisterExprBranches(design, *node.operand, scope_id, scope_path, module_name, sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr> ||
                              std::is_same_v<T, ir::SysFuncIrExpr>) {
           for (const ir::IrExprPtr& a : node.args) {
             if (a != nullptr) {
-              RegisterExprBranches(design, *a, scope_path, module_name);
+              RegisterExprBranches(design, *a, scope_id, scope_path, module_name, sig_map);
             }
           }
         }
@@ -178,7 +185,8 @@ void CodeCoverageCollector::RegisterExprBranches(const ir::SimDesign& design,
 void CodeCoverageCollector::RegisterStmtRecursive(const ir::SimDesign& design,
                                                   const ir::IrStmt& stmt, ScopeId scope_id,
                                                   std::string_view scope_path,
-                                                  std::string_view module_name) {
+                                                  std::string_view module_name,
+                                                  std::span<const SignalId> sig_map) {
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
@@ -187,7 +195,7 @@ void CodeCoverageCollector::RegisterStmtRecursive(const ir::SimDesign& design,
         } else if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
           for (const ir::IrStmtPtr& s : node.stmts) {
             if (s != nullptr) {
-              RegisterStmtRecursive(design, *s, scope_id, scope_path, module_name);
+              RegisterStmtRecursive(design, *s, scope_id, scope_path, module_name, sig_map);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::EventWaitIrStmt> ||
@@ -195,23 +203,24 @@ void CodeCoverageCollector::RegisterStmtRecursive(const ir::SimDesign& design,
                              std::is_same_v<T, ir::CycleDelayIrStmt> ||
                              std::is_same_v<T, ir::WaitEventHandleIrStmt>) {
           if (node.body != nullptr) {
-            RegisterStmtRecursive(design, *node.body, scope_id, scope_path, module_name);
+            RegisterStmtRecursive(design, *node.body, scope_id, scope_path, module_name, sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::WaitCondIrStmt>) {
           if (node.cond != nullptr) {
-            RegisterExprBranches(design, *node.cond, scope_path, module_name);
+            RegisterExprBranches(design, *node.cond, scope_id, scope_path, module_name, sig_map);
           }
           if (node.body != nullptr) {
-            RegisterStmtRecursive(design, *node.body, scope_id, scope_path, module_name);
+            RegisterStmtRecursive(design, *node.body, scope_id, scope_path, module_name, sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
           RegisterLineSite(scope_id, stmt.loc, scope_path, module_name);
           if (node.cond != nullptr) {
-            RegisterConditionSite(design, *node.cond, scope_path, module_name, "if",
-                                  node.cond_text);
-            RegisterExprBranches(design, *node.cond, scope_path, module_name);
+            RegisterConditionSite(design, *node.cond, scope_id, scope_path, module_name, "if",
+                                  node.cond_text, sig_map);
+            RegisterExprBranches(design, *node.cond, scope_id, scope_path, module_name, sig_map);
           }
-          if (!branch_by_ptr_.contains(&stmt)) {
+          const CovSiteKey bkey{.scope_raw = scope_id.raw, .ptr = &stmt};
+          if (!branch_by_ptr_.contains(bkey)) {
             const size_t bidx = branches_.size();
             BranchMeta bm;
             bm.file_id = stmt.loc.file;
@@ -225,20 +234,25 @@ void CodeCoverageCollector::RegisterStmtRecursive(const ir::SimDesign& design,
             bm.arms.push_back(
                 BranchArmMeta{.index = 1u, .label = "false", .counter_idx = AllocCounter()});
             branches_.push_back(std::move(bm));
-            branch_by_ptr_.emplace(&stmt, bidx);
+            branch_by_ptr_.emplace(bkey, bidx);
+            branch_by_raw_ptr_.try_emplace(&stmt, bidx);
           }
           if (node.then_branch != nullptr) {
-            RegisterStmtRecursive(design, *node.then_branch, scope_id, scope_path, module_name);
+            RegisterStmtRecursive(design, *node.then_branch, scope_id, scope_path, module_name,
+                                  sig_map);
           }
           if (node.else_branch != nullptr) {
-            RegisterStmtRecursive(design, *node.else_branch, scope_id, scope_path, module_name);
+            RegisterStmtRecursive(design, *node.else_branch, scope_id, scope_path, module_name,
+                                  sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
           RegisterLineSite(scope_id, stmt.loc, scope_path, module_name);
           if (node.selector != nullptr) {
-            RegisterExprBranches(design, *node.selector, scope_path, module_name);
+            RegisterExprBranches(design, *node.selector, scope_id, scope_path, module_name,
+                                 sig_map);
           }
-          if (!branch_by_ptr_.contains(&stmt) && !node.items.empty()) {
+          const CovSiteKey bkey{.scope_raw = scope_id.raw, .ptr = &stmt};
+          if (!branch_by_ptr_.contains(bkey) && !node.items.empty()) {
             const size_t bidx = branches_.size();
             BranchMeta bm;
             bm.file_id = stmt.loc.file;
@@ -261,21 +275,23 @@ void CodeCoverageCollector::RegisterStmtRecursive(const ir::SimDesign& design,
               });
             }
             branches_.push_back(std::move(bm));
-            branch_by_ptr_.emplace(&stmt, bidx);
+            branch_by_ptr_.emplace(bkey, bidx);
+            branch_by_raw_ptr_.try_emplace(&stmt, bidx);
           }
           for (const ir::CaseIrItem& item : node.items) {
             if (item.body != nullptr) {
-              RegisterStmtRecursive(design, *item.body, scope_id, scope_path, module_name);
+              RegisterStmtRecursive(design, *item.body, scope_id, scope_path, module_name, sig_map);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
           RegisterLineSite(scope_id, stmt.loc, scope_path, module_name);
           if (node.rhs != nullptr) {
-            RegisterExprBranches(design, *node.rhs, scope_path, module_name);
+            RegisterExprBranches(design, *node.rhs, scope_id, scope_path, module_name, sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
           RegisterLineSite(scope_id, stmt.loc, scope_path, module_name);
-          if (!branch_by_ptr_.contains(&stmt)) {
+          const CovSiteKey bkey{.scope_raw = scope_id.raw, .ptr = &stmt};
+          if (!branch_by_ptr_.contains(bkey)) {
             const size_t bidx = branches_.size();
             BranchMeta bm;
             bm.file_id = stmt.loc.file;
@@ -289,28 +305,31 @@ void CodeCoverageCollector::RegisterStmtRecursive(const ir::SimDesign& design,
             bm.arms.push_back(
                 BranchArmMeta{.index = 1u, .label = "exit", .counter_idx = AllocCounter()});
             branches_.push_back(std::move(bm));
-            branch_by_ptr_.emplace(&stmt, bidx);
+            branch_by_ptr_.emplace(bkey, bidx);
+            branch_by_raw_ptr_.try_emplace(&stmt, bidx);
           }
           for (const ir::IrStmtPtr& s : node.init) {
             if (s != nullptr) {
-              RegisterStmtRecursive(design, *s, scope_id, scope_path, module_name);
+              RegisterStmtRecursive(design, *s, scope_id, scope_path, module_name, sig_map);
             }
           }
           if (node.cond != nullptr) {
-            RegisterConditionSite(design, *node.cond, scope_path, module_name, "for", "");
-            RegisterExprBranches(design, *node.cond, scope_path, module_name);
+            RegisterConditionSite(design, *node.cond, scope_id, scope_path, module_name, "for", "",
+                                  sig_map);
+            RegisterExprBranches(design, *node.cond, scope_id, scope_path, module_name, sig_map);
           }
           for (const ir::IrStmtPtr& s : node.step) {
             if (s != nullptr) {
-              RegisterStmtRecursive(design, *s, scope_id, scope_path, module_name);
+              RegisterStmtRecursive(design, *s, scope_id, scope_path, module_name, sig_map);
             }
           }
           if (node.body != nullptr) {
-            RegisterStmtRecursive(design, *node.body, scope_id, scope_path, module_name);
+            RegisterStmtRecursive(design, *node.body, scope_id, scope_path, module_name, sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::WhileIrStmt>) {
           RegisterLineSite(scope_id, stmt.loc, scope_path, module_name);
-          if (!branch_by_ptr_.contains(&stmt)) {
+          const CovSiteKey bkey{.scope_raw = scope_id.raw, .ptr = &stmt};
+          if (!branch_by_ptr_.contains(bkey)) {
             const size_t bidx = branches_.size();
             BranchMeta bm;
             bm.file_id = stmt.loc.file;
@@ -324,19 +343,21 @@ void CodeCoverageCollector::RegisterStmtRecursive(const ir::SimDesign& design,
             bm.arms.push_back(
                 BranchArmMeta{.index = 1u, .label = "exit", .counter_idx = AllocCounter()});
             branches_.push_back(std::move(bm));
-            branch_by_ptr_.emplace(&stmt, bidx);
+            branch_by_ptr_.emplace(bkey, bidx);
+            branch_by_raw_ptr_.try_emplace(&stmt, bidx);
           }
           if (node.cond != nullptr) {
-            RegisterConditionSite(design, *node.cond, scope_path, module_name,
-                                  node.is_do_while ? "do_while" : "while", "");
-            RegisterExprBranches(design, *node.cond, scope_path, module_name);
+            RegisterConditionSite(design, *node.cond, scope_id, scope_path, module_name,
+                                  node.is_do_while ? "do_while" : "while", "", sig_map);
+            RegisterExprBranches(design, *node.cond, scope_id, scope_path, module_name, sig_map);
           }
           if (node.body != nullptr) {
-            RegisterStmtRecursive(design, *node.body, scope_id, scope_path, module_name);
+            RegisterStmtRecursive(design, *node.body, scope_id, scope_path, module_name, sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::RepeatIrStmt>) {
           RegisterLineSite(scope_id, stmt.loc, scope_path, module_name);
-          if (!branch_by_ptr_.contains(&stmt)) {
+          const CovSiteKey bkey{.scope_raw = scope_id.raw, .ptr = &stmt};
+          if (!branch_by_ptr_.contains(bkey)) {
             const size_t bidx = branches_.size();
             BranchMeta bm;
             bm.file_id = stmt.loc.file;
@@ -350,41 +371,44 @@ void CodeCoverageCollector::RegisterStmtRecursive(const ir::SimDesign& design,
             bm.arms.push_back(
                 BranchArmMeta{.index = 1u, .label = "exit", .counter_idx = AllocCounter()});
             branches_.push_back(std::move(bm));
-            branch_by_ptr_.emplace(&stmt, bidx);
+            branch_by_ptr_.emplace(bkey, bidx);
+            branch_by_raw_ptr_.try_emplace(&stmt, bidx);
           }
           if (node.count != nullptr) {
-            RegisterExprBranches(design, *node.count, scope_path, module_name);
+            RegisterExprBranches(design, *node.count, scope_id, scope_path, module_name, sig_map);
           }
           if (node.body != nullptr) {
-            RegisterStmtRecursive(design, *node.body, scope_id, scope_path, module_name);
+            RegisterStmtRecursive(design, *node.body, scope_id, scope_path, module_name, sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::ForeverIrStmt>) {
           if (node.body != nullptr) {
-            RegisterStmtRecursive(design, *node.body, scope_id, scope_path, module_name);
+            RegisterStmtRecursive(design, *node.body, scope_id, scope_path, module_name, sig_map);
           }
         } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
           for (const ir::IrStmtPtr& br : node.branches) {
             if (br != nullptr) {
-              RegisterStmtRecursive(design, *br, scope_id, scope_path, module_name);
+              RegisterStmtRecursive(design, *br, scope_id, scope_path, module_name, sig_map);
             }
           }
         } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::AssertIrStmt>>) {
           RegisterLineSite(scope_id, stmt.loc, scope_path, module_name);
           if (node != nullptr) {
             if (node->cond != nullptr) {
-              RegisterExprBranches(design, *node->cond, scope_path, module_name);
+              RegisterExprBranches(design, *node->cond, scope_id, scope_path, module_name, sig_map);
             }
             if (node->pass_stmt != nullptr) {
-              RegisterStmtRecursive(design, *node->pass_stmt, scope_id, scope_path, module_name);
+              RegisterStmtRecursive(design, *node->pass_stmt, scope_id, scope_path, module_name,
+                                    sig_map);
             }
             if (node->fail_stmt != nullptr) {
-              RegisterStmtRecursive(design, *node->fail_stmt, scope_id, scope_path, module_name);
+              RegisterStmtRecursive(design, *node->fail_stmt, scope_id, scope_path, module_name,
+                                    sig_map);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::ReturnIrStmt>) {
           RegisterLineSite(scope_id, stmt.loc, scope_path, module_name);
           if (node.value != nullptr) {
-            RegisterExprBranches(design, *node.value, scope_path, module_name);
+            RegisterExprBranches(design, *node.value, scope_id, scope_path, module_name, sig_map);
           }
         } else {
           RegisterLineSite(scope_id, stmt.loc, scope_path, module_name);
@@ -402,8 +426,10 @@ void CodeCoverageCollector::Attach(const ir::SimDesign& design, CodeCoverageOpti
   line_by_key_.clear();
   branches_.clear();
   branch_by_ptr_.clear();
+  branch_by_raw_ptr_.clear();
   conditions_.clear();
   cond_by_ptr_.clear();
+  cond_by_raw_ptr_.clear();
   toggles_.clear();
   toggle_idx_by_sig_.assign(design.signals.size(), -1);
   fsms_.clear();
@@ -422,14 +448,15 @@ void CodeCoverageCollector::Attach(const ir::SimDesign& design, CodeCoverageOpti
     const std::string_view mod =
         valid_scope ? std::string_view(design.scopes[proc.scope.Index()].module_name)
                     : std::string_view{};
+    const auto sig_map = design.ProcessSigTable(proc);
     if (proc.kind == ir::SimProcessKind::kContinuousAssign) {
       RegisterLineSite(proc.scope, proc.loc, sc, mod);
-      if (proc.cont_rhs != nullptr) {
-        RegisterExprBranches(design, *proc.cont_rhs, sc, mod);
+      if (const ir::IrExpr* rhs = design.ProcessContRhs(proc); rhs != nullptr) {
+        RegisterExprBranches(design, *rhs, proc.scope, sc, mod, sig_map);
       }
     }
-    if (proc.body != nullptr) {
-      RegisterStmtRecursive(design, *proc.body, proc.scope, sc, mod);
+    if (const ir::IrStmt* body = design.ProcessBody(proc); body != nullptr) {
+      RegisterStmtRecursive(design, *body, proc.scope, sc, mod, sig_map);
     }
   }
 
@@ -555,12 +582,28 @@ void CodeCoverageCollector::RecordLineHit(SourceLoc loc) noexcept {
   }
 }
 
+void CodeCoverageCollector::RecordBranchHit(ScopeId scope, const void* ir_node,
+                                            uint32_t arm_index) noexcept {
+  if (ir_node == nullptr) {
+    return;
+  }
+  const CovSiteKey bkey{.scope_raw = scope.raw, .ptr = ir_node};
+  if (const auto it = branch_by_ptr_.find(bkey); it != branch_by_ptr_.end()) {
+    const BranchMeta& bm = branches_[it->second];
+    if (arm_index < bm.arms.size()) {
+      counters_[bm.arms[arm_index].counter_idx].fetch_add(1u, std::memory_order_relaxed);
+    }
+    return;
+  }
+  RecordBranchHit(ir_node, arm_index);
+}
+
 void CodeCoverageCollector::RecordBranchHit(const void* ir_node, uint32_t arm_index) noexcept {
   if (ir_node == nullptr) {
     return;
   }
-  const auto it = branch_by_ptr_.find(ir_node);
-  if (it == branch_by_ptr_.end()) {
+  const auto it = branch_by_raw_ptr_.find(ir_node);
+  if (it == branch_by_raw_ptr_.end()) {
     return;
   }
   const BranchMeta& bm = branches_[it->second];

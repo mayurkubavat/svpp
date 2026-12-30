@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -31,6 +32,7 @@ uint64_t Mask64(uint32_t w) noexcept {
 
 struct BtorBuilder {
   const ir::SimDesign& design;
+  std::span<const SignalId> sig_map{};
   std::ostringstream os;
   uint32_t next_id = 1u;
   std::unordered_map<uint32_t, uint32_t> sort_by_width;
@@ -86,10 +88,11 @@ struct BtorBuilder {
                                                  : n.value.ToU64().value_or(0ULL);
             return {Const(w, v), w};
           } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-            if (const auto it = sig_node.find(n.signal.raw); it != sig_node.end()) {
+            const SignalId rs = ir::ResolveTemplateSignal(n.signal, sig_map);
+            if (const auto it = sig_node.find(rs.raw); it != sig_node.end()) {
               return it->second;
             }
-            const uint32_t w = design.signals[n.signal.Index()].width;
+            const uint32_t w = design.signals[rs.Index()].width;
             return {Const(w, 0ULL), w};
           } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
             auto [op, ow] = EmitExpr(*n.operand, ctx_w);
@@ -272,10 +275,11 @@ struct BtorBuilder {
             ApplyStmt(n.else_branch.get(), next_map, else_g);
           } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
             if (const auto* sl = std::get_if<ir::SignalLval>(&n.lhs.target); sl != nullptr) {
-              const uint32_t idx = sl->signal.raw;
-              const uint32_t w = design.signals[sl->signal.Index()].width;
+              const SignalId rs = ir::ResolveTemplateSignal(sl->signal, sig_map);
+              const uint32_t idx = rs.raw;
+              const uint32_t w = design.signals[rs.Index()].width;
               auto [rv, rw] = EmitExpr(*n.rhs, w);
-              rv = Resize(rv, rw, w, design.signals[sl->signal.Index()].is_signed);
+              rv = Resize(rv, rw, w, design.signals[rs.Index()].is_signed);
               if (guard_bit == 0u) {
                 next_map[idx] = rv;
               } else {
@@ -292,7 +296,8 @@ struct BtorBuilder {
   }
 };
 
-void CollectAssignedSignals(const ir::IrStmt* stmt, std::unordered_set<uint32_t>& out) {
+void CollectAssignedSignals(const ir::IrStmt* stmt, std::span<const SignalId> sig_map,
+                            std::unordered_set<uint32_t>& out) {
   if (stmt == nullptr) {
     return;
   }
@@ -301,20 +306,23 @@ void CollectAssignedSignals(const ir::IrStmt* stmt, std::unordered_set<uint32_t>
         using T = std::decay_t<decltype(n)>;
         if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
           for (const auto& s : n.stmts) {
-            CollectAssignedSignals(s.get(), out);
+            CollectAssignedSignals(s.get(), sig_map, out);
           }
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
-          CollectAssignedSignals(n.then_branch.get(), out);
-          CollectAssignedSignals(n.else_branch.get(), out);
+          CollectAssignedSignals(n.then_branch.get(), sig_map, out);
+          CollectAssignedSignals(n.else_branch.get(), sig_map, out);
         } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
           for (const auto& it : n.items) {
-            CollectAssignedSignals(it.body.get(), out);
+            CollectAssignedSignals(it.body.get(), sig_map, out);
           }
         } else if constexpr (std::is_same_v<T, ir::EventWaitIrStmt>) {
-          CollectAssignedSignals(n.body.get(), out);
+          CollectAssignedSignals(n.body.get(), sig_map, out);
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
           if (const auto* sl = std::get_if<ir::SignalLval>(&n.lhs.target); sl != nullptr) {
-            out.insert(sl->signal.raw);
+            const SignalId rs = ir::ResolveTemplateSignal(sl->signal, sig_map);
+            if (rs.IsValid()) {
+              out.insert(rs.raw);
+            }
           }
         }
       },
@@ -335,13 +343,13 @@ Result<std::string> EmitBtor2SecMiter(const ir::SimDesign& design, bool speciali
       for (SignalId sid : p.write_signals) {
         ff_written.insert(sid.raw);
       }
-      CollectAssignedSignals(p.body.get(), ff_written);
+      CollectAssignedSignals(design.ProcessBody(p), design.ProcessSigTable(p), ff_written);
     } else if (p.kind == ir::SimProcessKind::kContinuousAssign ||
                p.kind == ir::SimProcessKind::kAlwaysComb) {
       for (SignalId sid : p.write_signals) {
         comb_written.insert(sid.raw);
       }
-      CollectAssignedSignals(p.body.get(), comb_written);
+      CollectAssignedSignals(design.ProcessBody(p), design.ProcessSigTable(p), comb_written);
     }
   }
 
@@ -380,10 +388,12 @@ Result<std::string> EmitBtor2SecMiter(const ir::SimDesign& design, bool speciali
     for (int pass = 0; pass < 2; ++pass) {
       std::unordered_map<uint32_t, uint32_t> comb_next;
       for (const ir::SimProcess& p : design.processes) {
+        const ir::IrStmt* pbody = design.ProcessBody(p);
         if ((p.kind == ir::SimProcessKind::kContinuousAssign ||
              p.kind == ir::SimProcessKind::kAlwaysComb) &&
-            p.body != nullptr) {
-          b.ApplyStmt(p.body.get(), comb_next);
+            pbody != nullptr) {
+          b.sig_map = design.ProcessSigTable(p);
+          b.ApplyStmt(pbody, comb_next);
         }
       }
       for (const auto& [idx, nid] : comb_next) {
@@ -392,14 +402,17 @@ Result<std::string> EmitBtor2SecMiter(const ir::SimDesign& design, bool speciali
     }
     std::unordered_map<uint32_t, uint32_t> ff_next;
     for (const ir::SimProcess& p : design.processes) {
+      const ir::IrStmt* pbody = design.ProcessBody(p);
       if ((p.kind == ir::SimProcessKind::kAlwaysFf || p.kind == ir::SimProcessKind::kAlways) &&
-          p.body != nullptr) {
-        if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&p.body->node);
+          pbody != nullptr) {
+        if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&pbody->node);
             ew != nullptr && ew->body != nullptr) {
+          b.sig_map = design.ProcessSigTable(p);
           b.ApplyStmt(ew->body.get(), ff_next);
         }
       }
     }
+    b.sig_map = {};
     for (const auto& [idx, st] : state_ids) {
       const uint32_t sw = b.Sort(design.signals[idx].width);
       uint32_t nxt = ff_next.contains(idx) ? ff_next[idx] : st;

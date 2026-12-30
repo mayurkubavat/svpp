@@ -180,6 +180,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
               off.has_value()) {
             const ScopeContext& ectx = scopes_[ait->second.elem_scope_indices[*off]];
             if (const auto sid = ectx.FindDirectSignal(mem->member); sid.has_value()) {
+              MarkNonLocalRef();
               const ir::SimSignal& s = design_.signals[sid->Index()];
               return ir::IrLvalue{.target = ir::SignalLval{.signal = *sid, .slice = std::nullopt},
                                   .width = s.width,
@@ -260,6 +261,7 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
   if (!any_cb) {
     return std::nullopt;
   }
+  MarkNonLocalRef();
 
   ir::EventWaitIrStmt ew;
   auto body = LowerStmt(*node.body, sidx, fb, pkg_ctx);

@@ -90,9 +90,11 @@ struct InsideContainerInfo {
   if (depth >= 16u) {
     return info;
   }
-  if (const auto* sr = std::get_if<ir::SignalReadExpr>(&expr.node);
-      sr != nullptr && sr->signal.Index() < design.signals.size()) {
-    return MakeContainerFromSignal(design.signals[sr->signal.Index()]);
+  if (const auto* sr = std::get_if<ir::SignalReadExpr>(&expr.node); sr != nullptr) {
+    const SignalId rs = impl.ResolveActiveSignal(sr->signal);
+    if (rs.IsValid() && rs.Index() < design.signals.size()) {
+      return MakeContainerFromSignal(design.signals[rs.Index()]);
+    }
   }
   if (const auto* lr = std::get_if<ir::LocalReadExpr>(&expr.node); lr != nullptr) {
     if (impl.current_local_metas_ != nullptr && lr->slot < impl.current_local_metas_->size()) {
@@ -551,11 +553,8 @@ template <typename ImplT, typename EvalValT>
     const ir::SimSubprogram& sub = design.subprograms[mit->second];
     ir::FuncCallIrExpr call;
     call.subprogram_id = mit->second;
-    const ObjectId saved = impl.current_this_;
-    impl.current_this_ = ObjectId(raw_h);
-    const EvalValT res =
-        impl.EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1);
-    impl.current_this_ = saved;
+    const EvalValT res = impl.EvalPureOrMutatingFunc(design, state, call, locals, now,
+                                                     rec_depth + 1, nullptr, ObjectId(raw_h));
     if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
       const InsideContainerInfo rinfo = MakeContainerFromSlot(sub.locals[sub.return_slot]);
       if (IsInsideContainerKind(rinfo.kind)) {
@@ -573,10 +572,12 @@ template <typename ImplT, typename EvalValT>
 
 bool Kernel::Impl::IsUnpackedInsidePattern(const ir::SimDesign& design,
                                            const ir::IrExpr& expr) const {
-  if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&expr.node);
-      ar != nullptr && ar->array.Index() < design.arrays.size() &&
-      ar->indices.size() < design.arrays[ar->array.Index()].dims.size()) {
-    return true;
+  if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&expr.node); ar != nullptr) {
+    const ArrayId ra = ResolveActiveArray(ar->array);
+    if (ra.IsValid() && ra.Index() < design.arrays.size() &&
+        ar->indices.size() < design.arrays[ra.Index()].dims.size()) {
+      return true;
+    }
   }
   if (const auto* lr = std::get_if<ir::LocalReadExpr>(&expr.node); lr != nullptr) {
     if (active_ref_bindings_ != nullptr && lr->slot < active_ref_bindings_->size() &&
@@ -592,11 +593,13 @@ std::optional<bool> Kernel::Impl::TryMatchInsideUnpackedItem(
     const ir::SimDesign& design, const StateBuffer& state, const EvalVal& lhs,
     const ir::IrExpr& item_expr, const std::vector<Logic4>& locals, uint64_t now,
     uint32_t rec_depth, bool& saw_unknown) {
-  if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&item_expr.node);
-      ar != nullptr && ar->array.Index() < design.arrays.size() &&
-      ar->indices.size() < design.arrays[ar->array.Index()].dims.size()) {
-    return MatchFixedSimArraySlice(*this, design, state, lhs, ar->array, ar->indices, locals, now,
-                                   rec_depth, saw_unknown);
+  if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&item_expr.node); ar != nullptr) {
+    const ArrayId ra = ResolveActiveArray(ar->array);
+    if (ra.IsValid() && ra.Index() < design.arrays.size() &&
+        ar->indices.size() < design.arrays[ra.Index()].dims.size()) {
+      return MatchFixedSimArraySlice(*this, design, state, lhs, ra, ar->indices, locals, now,
+                                     rec_depth, saw_unknown);
+    }
   }
   if (const auto* lr = std::get_if<ir::LocalReadExpr>(&item_expr.node);
       lr != nullptr && active_ref_bindings_ != nullptr && lr->slot < active_ref_bindings_->size() &&

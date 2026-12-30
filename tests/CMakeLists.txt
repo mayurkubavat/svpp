@@ -1054,3 +1054,73 @@ target_link_libraries(svpp_fastpath_4s_slice_test PRIVATE
   svpp::base svpp::ir svpp::frontend svpp::sim GTest::gtest_main)
 svpp_apply_test_cxx(svpp_fastpath_4s_slice_test)
 gtest_discover_tests(svpp_fastpath_4s_slice_test)
+
+# Wave A: Net packed-struct default init & unpacked struct-net array alias suite
+add_executable(svpp_net_struct_alias_test sim/svpp_net_struct_alias_test.cpp)
+target_link_libraries(svpp_net_struct_alias_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_net_struct_alias_test)
+gtest_discover_tests(svpp_net_struct_alias_test)
+
+# Wave A: Chained class-handle -> struct-member & unpacked struct-array access suite
+add_executable(svpp_chained_class_struct_test sim/svpp_chained_class_struct_test.cpp)
+target_link_libraries(svpp_chained_class_struct_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_chained_class_struct_test)
+gtest_discover_tests(svpp_chained_class_struct_test)
+
+# Wave A: Mixed positional + named arguments on class/virtual/VIF method calls suite
+add_executable(svpp_mixed_method_args_test sim/svpp_mixed_method_args_test.cpp)
+target_link_libraries(svpp_mixed_method_args_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_mixed_method_args_test)
+gtest_discover_tests(svpp_mixed_method_args_test)
+
+# Wave A: Instance-scoped force/XMR/clocking exclusion in guarded port collapsing suite
+add_executable(svpp_port_collapse_scoped_test sim/svpp_port_collapse_scoped_test.cpp)
+target_link_libraries(svpp_port_collapse_scoped_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_port_collapse_scoped_test)
+gtest_discover_tests(svpp_port_collapse_scoped_test)
+
+# Wave A: Direct-CLI --ir-cache reuse, relocatable launcher & JSON cache telemetry suite
+add_executable(svpp_ircache_cli_reuse_test sim/svpp_ircache_cli_reuse_test.cpp)
+target_link_libraries(svpp_ircache_cli_reuse_test PRIVATE GTest::gtest_main)
+target_compile_definitions(svpp_ircache_cli_reuse_test PRIVATE
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_ircache_cli_reuse_test svpp)
+svpp_apply_test_cxx(svpp_ircache_cli_reuse_test)
+gtest_discover_tests(svpp_ircache_cli_reuse_test)
+
+# Wave B: Clocking-block output packed-struct member drives & commit-time slice skew RMW suite
+add_executable(svpp_clocking_struct_drive_test sim/svpp_clocking_struct_drive_test.cpp)
+target_link_libraries(svpp_clocking_struct_drive_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_clocking_struct_drive_test)
+gtest_discover_tests(svpp_clocking_struct_drive_test)
+
+# Wave B: Paren-less enum method reads & heap ObjectId collision guard suite
+add_executable(svpp_enum_parenless_method_test sim/svpp_enum_parenless_method_test.cpp)
+target_link_libraries(svpp_enum_parenless_method_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_enum_parenless_method_test)
+gtest_discover_tests(svpp_enum_parenless_method_test)
+
+# Wave C: IEEE 1800-2023 §13.5.2 `ref` / `const ref` caller local & `this` binding suite
+add_executable(svpp_ref_caller_local_test sim/svpp_ref_caller_local_test.cpp)
+target_link_libraries(svpp_ref_caller_local_test PRIVATE
+  svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_ref_caller_local_test)
+gtest_discover_tests(svpp_ref_caller_local_test)
+
+# Wave D Slice 8A: IR memory telemetry, StructFieldInfo interning & JoinHierPath suite
+add_executable(svpp_ir_memory_test sim/svpp_ir_memory_test.cpp)
+target_link_libraries(svpp_ir_memory_test PRIVATE
+  svpp::frontend svpp::sim yyjson::yyjson GTest::gtest_main)
+target_compile_definitions(svpp_ir_memory_test PRIVATE
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_ir_memory_test svpp)
+svpp_apply_test_cxx(svpp_ir_memory_test)
+gtest_discover_tests(svpp_ir_memory_test)

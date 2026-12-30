@@ -8,8 +8,10 @@
  */
 #pragma once
 
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -19,6 +21,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "lower_port_conn_util.hpp"
@@ -144,6 +147,10 @@ struct ScopeContext {
   std::unordered_map<std::string, uint32_t> child_non_input_port_writers;
   /// Local signal/port names that carry a declaration `init_expr` in this scope.
   std::unordered_set<std::string> signals_with_init;
+  /// Local `kVar` names with a declaration `init_expr` -> t=0 transition edge bitmask
+  /// (`kPortEventPosedge`/`kPortEventNegedge`/`kPortEventAny`) suppressed if an input port
+  /// collapses directly onto this pre-initialized variable.
+  std::unordered_map<std::string, uint8_t> init_var_edge_mask;
   /// Cached port connection map built during `AllocateScopeTree` and consumed in
   /// `LowerScopeBehavior` so `BuildPortConnMap` runs once per instance.
   std::optional<std::unordered_map<std::string, PortConnEntry>> cached_port_conn_map;
@@ -481,15 +488,84 @@ struct ScopeBinding {
 void CollectAllPlainIdents(const lang::Expr* expr, std::unordered_set<std::string>& out,
                            std::unordered_set<std::string>* member_out = nullptr);
 
+/// Bitmask flags for event-control edge sensitivity on local signals/ports (time-0 init guard).
+inline constexpr uint8_t kPortEventPosedge = 1u << 0;
+inline constexpr uint8_t kPortEventNegedge = 1u << 1;
+inline constexpr uint8_t kPortEventAny = 1u << 2;
+
+/// Category of a hierarchical XMR target recorded during port-collapse AST pre-scan.
+enum class PortCollapseXmrKind : uint8_t {
+  kForce = 0,     ///< `force`/`release`/`assign`/`deassign` target (also implies write).
+  kWrite = 1,     ///< Hierarchical procedural/continuous/port/call write target.
+  kClocking = 2,  ///< Hierarchical event or signal referenced by a `ClockingDecl`.
+};
+
+/// One segment of a recorded hierarchical XMR path (e.g., `g[0]`, `g[i]`, `u_dut`, `clk`).
+struct RecordedXmrSegment {
+  std::string name;
+  std::optional<int64_t> index;
+  bool has_dynamic_index = false;
+
+  [[nodiscard]] bool operator==(const RecordedXmrSegment&) const noexcept = default;
+  [[nodiscard]] bool operator<(const RecordedXmrSegment& rhs) const noexcept {
+    if (name != rhs.name) {
+      return name < rhs.name;
+    }
+    if (index != rhs.index) {
+      return index < rhs.index;
+    }
+    return has_dynamic_index < rhs.has_dynamic_index;
+  }
+};
+
+/// Structured XMR target collected during O(AST) pre-scan and resolved against `elab_.roots`.
+struct RecordedXmrTarget {
+  const lang::ModuleDecl* owner_mod = nullptr;
+  std::vector<RecordedXmrSegment> segments;
+  bool is_rooted = false;
+  bool has_dynamic_index = false;
+  bool in_generate = false;
+  PortCollapseXmrKind kind = PortCollapseXmrKind::kWrite;
+
+  [[nodiscard]] bool operator==(const RecordedXmrTarget&) const noexcept = default;
+  [[nodiscard]] bool operator<(const RecordedXmrTarget& rhs) const noexcept {
+    if (owner_mod != rhs.owner_mod) {
+      return std::less<const lang::ModuleDecl*>{}(owner_mod, rhs.owner_mod);
+    }
+    if (kind != rhs.kind) {
+      return kind < rhs.kind;
+    }
+    if (is_rooted != rhs.is_rooted) {
+      return is_rooted < rhs.is_rooted;
+    }
+    if (in_generate != rhs.in_generate) {
+      return in_generate < rhs.in_generate;
+    }
+    if (has_dynamic_index != rhs.has_dynamic_index) {
+      return has_dynamic_index < rhs.has_dynamic_index;
+    }
+    return segments < rhs.segments;
+  }
+};
+
 /// O(AST) pre-scan summary guarding input/output port feedthrough collapsing.
 struct PortCollapseAnalysis {
   /// Per-module local names targeted by `force`/`release`/`assign`/`deassign`.
   std::unordered_map<const lang::ModuleDecl*, std::unordered_set<std::string>> forced_local_names;
-  /// Global set of hierarchical member names appearing on any `ForceReleaseStmt` LHS.
+  /// Instance-scoped signals targeted by hierarchical `force`/`release`/`assign`/`deassign`.
+  std::unordered_map<const lang::ElaboratedInstance*, std::unordered_set<std::string>>
+      forced_inst_signals;
+  /// Instance-scoped signals written via XMR or child non-input port connections.
+  std::unordered_map<const lang::ElaboratedInstance*, std::unordered_set<std::string>>
+      xmr_written_inst_signals;
+  /// Instance-scoped signals referenced in a `ClockingDecl` event or target.
+  std::unordered_map<const lang::ElaboratedInstance*, std::unordered_set<std::string>>
+      clocking_inst_signals;
+  /// Conservative fallback terminal leaf names for unresolved `ForceReleaseStmt` XMR paths.
   std::unordered_set<std::string> forced_xmr_leaf_names;
-  /// Global set of hierarchical member names written via XMR or child non-input port connections.
+  /// Conservative fallback terminal leaf names for unresolved XMR write paths.
   std::unordered_set<std::string> xmr_written_leaf_names;
-  /// Global set of hierarchical member names referenced in a `ClockingDecl` event or target.
+  /// Conservative fallback terminal leaf names for unresolved `ClockingDecl` XMR paths.
   std::unordered_set<std::string> clocking_xmr_leaf_names;
   /// Per-module local names written directly in the module body (assign/proc/gate/alias/init/etc.).
   std::unordered_map<const lang::ModuleDecl*, std::unordered_set<std::string>>
@@ -504,11 +580,234 @@ struct PortCollapseAnalysis {
       has_strength_or_delay;
   /// Modules containing a `SpecifyBlockDecl`, UDP primitive, or delayed gate timing path.
   std::unordered_set<const lang::ModuleDecl*> modules_with_specify;
+  /// Per-module local signal names appearing in `@(...)` event controls -> edge sensitivity mask.
+  std::unordered_map<const lang::ModuleDecl*, std::unordered_map<std::string, uint8_t>>
+      event_sensitive_local_edges;
+  /// Modules containing an `@*` / `@(*)` implicit event control.
+  std::unordered_set<const lang::ModuleDecl*> modules_with_star_event;
   /// Subprogram names declaring at least one `output`/`inout`/`ref` formal argument.
   std::unordered_set<std::string> subprograms_with_writable_args;
+  /// Structured XMR targets collected during AST pre-scan and resolved against `elab_.roots`.
+  std::vector<RecordedXmrTarget> recorded_xmrs;
   /// Set when `$sdf_annotate` or UVM HDL backdoor write DPI calls/imports are detected.
   bool disable_all_collapse = false;
 };
+
+/// Resolves `analysis.recorded_xmrs` against `elab.roots` into instance-scoped exclusion sets
+/// (falling back to terminal leaf names only when a path cannot be statically resolved).
+void ResolvePortCollapseXmrs(const lang::ElaboratedDesign& elab, PortCollapseAnalysis& analysis);
+
+/// Parses a static integer literal (with optional unary +/- and SV base prefix) for XMR indexing.
+[[nodiscard]] inline std::optional<int64_t> TryParsePortCollapseIndex(
+    const lang::Expr* expr) noexcept {
+  if (expr == nullptr) {
+    return std::nullopt;
+  }
+  if (const auto* un = std::get_if<lang::UnaryExpr>(&expr->node); un != nullptr) {
+    if (un->op == lang::UnaryOp::kPlus) {
+      return TryParsePortCollapseIndex(un->operand.get());
+    }
+    if (un->op == lang::UnaryOp::kMinus) {
+      const auto v = TryParsePortCollapseIndex(un->operand.get());
+      return (v && *v != std::numeric_limits<int64_t>::min()) ? std::optional<int64_t>(-*v)
+                                                              : std::nullopt;
+    }
+    return std::nullopt;
+  }
+  const auto* lit = std::get_if<lang::IntLiteralExpr>(&expr->node);
+  if (lit == nullptr || lit->raw.empty()) {
+    return std::nullopt;
+  }
+  std::string_view s(lit->raw);
+  int base = 10;
+  if (const size_t tick = s.find('\''); tick != std::string_view::npos) {
+    s.remove_prefix(tick + 1u);
+    if (!s.empty() && (s[0] == 's' || s[0] == 'S')) {
+      s.remove_prefix(1u);
+    }
+    if (s.empty()) {
+      return std::nullopt;
+    }
+    const char b = s[0];
+    s.remove_prefix(1u);
+    base = (b == 'd' || b == 'D')   ? 10
+           : (b == 'h' || b == 'H') ? 16
+           : (b == 'b' || b == 'B') ? 2
+           : (b == 'o' || b == 'O') ? 8
+                                    : 0;
+    if (base == 0) {
+      return std::nullopt;
+    }
+  }
+  char buf[64];
+  size_t n = 0u;
+  for (char c : s) {
+    if (c != '_' && c != ' ' && c != '\t') {
+      if (n >= sizeof(buf)) {
+        return std::nullopt;
+      }
+      if (c >= 'A' && c <= 'Z') {
+        c = static_cast<char>(c - 'A' + 'a');
+      }
+      buf[n++] = c;
+    }
+  }
+  if (n == 0u) {
+    return std::nullopt;
+  }
+  int64_t val = 0;
+  const auto [ptr, ec] = std::from_chars(buf, buf + n, val, base);
+  return (ec == std::errc{} && ptr == buf + n) ? std::optional<int64_t>(val) : std::nullopt;
+}
+
+/// Returns the terminal `.member` leaf name if `expr` is a `MemberExpr` (possibly wrapped by
+/// trailing `IndexExpr` / `SliceExpr`), or empty string_view otherwise.
+[[nodiscard]] inline std::string_view FindTerminalXmrLeaf(const lang::Expr* expr) noexcept {
+  while (expr != nullptr) {
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&expr->node); mem != nullptr) {
+      return mem->member;
+    }
+    if (const auto* ix = std::get_if<lang::IndexExpr>(&expr->node); ix != nullptr) {
+      expr = ix->base.get();
+    } else if (const auto* sl = std::get_if<lang::SliceExpr>(&expr->node); sl != nullptr) {
+      expr = sl->base.get();
+    } else {
+      break;
+    }
+  }
+  return {};
+}
+
+/// Peels a hierarchical `MemberExpr`/`IndexExpr`/`SliceExpr` chain into `out.segments`.
+[[nodiscard]] inline bool ExtractPortCollapseXmrChain(const lang::Expr* expr,
+                                                      RecordedXmrTarget& out) {
+  if (expr == nullptr) {
+    return false;
+  }
+  if (const auto* id = std::get_if<lang::IdentExpr>(&expr->node); id != nullptr) {
+    if (!id->package_scope.empty() || !id->scope_chain.empty() || id->name.empty()) {
+      return false;
+    }
+    if (id->name == "$root") {
+      out.is_rooted = true;
+      return true;
+    }
+    out.segments.push_back(RecordedXmrSegment{.name = id->name});
+    return true;
+  }
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&expr->node); mem != nullptr) {
+    if (mem->member.empty() || !ExtractPortCollapseXmrChain(mem->base.get(), out)) {
+      return false;
+    }
+    out.segments.push_back(RecordedXmrSegment{.name = mem->member});
+    return true;
+  }
+  if (const auto* ix = std::get_if<lang::IndexExpr>(&expr->node); ix != nullptr) {
+    if (!ExtractPortCollapseXmrChain(ix->base.get(), out) || out.segments.empty()) {
+      return false;
+    }
+    RecordedXmrSegment& last = out.segments.back();
+    const auto val = TryParsePortCollapseIndex(ix->index.get());
+    if (val.has_value() && !last.index.has_value() && !last.has_dynamic_index) {
+      last.index = *val;
+    } else {
+      last.index = std::nullopt;
+      last.has_dynamic_index = true;
+      out.has_dynamic_index = true;
+    }
+    return true;
+  }
+  if (const auto* sl = std::get_if<lang::SliceExpr>(&expr->node); sl != nullptr) {
+    return ExtractPortCollapseXmrChain(sl->base.get(), out) && !out.segments.empty();
+  }
+  return false;
+}
+
+/// Static bit-slice range summary for `always_ff` single-driver validation (§9.2.2.4).
+struct FfSliceRange {
+  uint32_t lo = 0;
+  uint32_t hi = 0;
+  uint32_t stride = 0;
+  uint32_t in_lo = 0;
+  uint32_t in_hi = 0;
+};
+
+/// One signal bit-range write recorded for `always_ff` multi-driver checking.
+struct FfBitRangeWrite {
+  uint32_t proc_idx = 0;
+  ir::SimProcessKind kind = ir::SimProcessKind::kInitial;
+  FfSliceRange slice;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// One unpacked array element write recorded for `always_ff` multi-driver checking.
+struct FfArrayElemWrite {
+  uint32_t proc_idx = 0;
+  ir::SimProcessKind kind = ir::SimProcessKind::kInitial;
+  std::vector<std::optional<int64_t>> const_indices;
+  FfSliceRange elem_slice;
+  SourceLoc loc = SourceLoc::Unknown();
+};
+
+/// Discriminator distinguishing continuous assigns from procedural processes in template cache
+/// keys.
+enum class TemplateItemKind : uint8_t {
+  kContinuousAssign = 0,
+  kProcess = 1,
+};
+
+/// Cache key uniquely identifying one shareable canonical RTL process template.
+struct ProcessTemplateKey {
+  const lang::CanonicalInstanceBody* body = nullptr;
+  TemplateItemKind kind = TemplateItemKind::kProcess;
+  uint32_t item_index = 0;
+  int32_t ts_unit_exp = -9;
+  int32_t ts_prec_exp = -9;
+  bool has_timescale = false;
+  bool is_net_target = false;
+
+  bool operator==(const ProcessTemplateKey&) const noexcept = default;
+};
+
+/// Hash functor for `ProcessTemplateKey`.
+struct ProcessTemplateKeyHash {
+  [[nodiscard]] size_t operator()(const ProcessTemplateKey& k) const noexcept {
+    uint64_t h = reinterpret_cast<std::uintptr_t>(k.body);
+    auto mix = [&](uint64_t v) noexcept { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u); };
+    mix(static_cast<uint64_t>(k.kind));
+    mix(k.item_index);
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(k.ts_unit_exp)));
+    mix(static_cast<uint64_t>(static_cast<uint32_t>(k.ts_prec_exp)));
+    mix((k.has_timescale ? 1ULL : 0ULL) | (k.is_net_target ? 2ULL : 0ULL));
+    return static_cast<size_t>(h);
+  }
+};
+
+/// Cached canonical port+signal name layout for one `CanonicalInstanceBody`.
+struct BodyTemplateSlotLayout {
+  std::vector<std::string> sig_names;
+  std::vector<std::string> arr_names;
+};
+
+/// Validates pure-local RTL eligibility for a prototype `SimProcess` without mutating it.
+[[nodiscard]] bool ValidateProcessTemplateCandidate(
+    const ir::SimDesign& design, const ir::SimProcess& proc,
+    const std::unordered_map<uint32_t, uint32_t>& sig_to_slot,
+    const std::unordered_map<uint32_t, uint32_t>& arr_to_slot,
+    const std::function<bool(uint32_t)>& is_pure_sub, std::unordered_set<uint32_t>& used_sig_slots,
+    std::unordered_set<uint32_t>& used_arr_slots, uint32_t& net_target_slot,
+    uint32_t& net_slice_lsb, uint32_t& net_width);
+
+/// Extracts the conservative written bit range (including aligned strided dynamic slices)
+/// for an `always_ff` single-driver check, optionally resolving template signal slot widths.
+[[nodiscard]] FfSliceRange ExtractWriteSliceRange(
+    const ir::SimDesign& design, const ir::OptionalBox<ir::BitSliceTarget>& slice,
+    uint32_t full_width, const ir::ProcessTemplate* tmpl = nullptr) noexcept;
+
+/// Rewrites concrete `SignalId`/`ArrayId` references in `proc` into tagged template slots in place.
+void RewriteProcessTemplateSlots(ir::SimProcess& proc,
+                                 const std::unordered_map<uint32_t, uint32_t>& sig_to_slot,
+                                 const std::unordered_map<uint32_t, uint32_t>& arr_to_slot);
 
 /// RAII guard pushing and restoring `Lowerer::current_pkg_ctx_`.
 using ScopedPkgCtx = ScopedValue<std::string>;

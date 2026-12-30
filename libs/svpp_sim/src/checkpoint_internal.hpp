@@ -144,6 +144,9 @@ struct StmtPointerTable {
     for (const ir::SimProcess& p : design.processes) {
       tbl.IndexStmt(p.body.get());
     }
+    for (const ir::ProcessTemplate& tmpl : design.process_templates) {
+      tbl.IndexStmt(tmpl.body.get());
+    }
     for (const ir::SimSubprogram& sub : design.subprograms) {
       for (const auto& s : sub.body) {
         tbl.IndexStmt(s.get());

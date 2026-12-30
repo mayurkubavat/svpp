@@ -33,7 +33,7 @@ PLI_INT32 SignalVpiType(const ir::SimSignal& sig, NetKind net_kind) noexcept {
   if (sig.hvl_kind == ir::HvlKind::kString) {
     return vpiStringVar;
   }
-  if (!sig.struct_fields.empty()) {
+  if (!sig.StructFields().empty()) {
     return (net_kind == NetKind::kVar) ? vpiStructVar : vpiStructNet;
   }
   return (net_kind == NetKind::kVar) ? vpiReg : vpiNet;
@@ -46,7 +46,7 @@ const char* SignalVpiTypeStr(const ir::SimSignal& sig, NetKind net_kind) noexcep
   if (sig.hvl_kind == ir::HvlKind::kString) {
     return "vpiStringVar";
   }
-  if (!sig.struct_fields.empty()) {
+  if (!sig.StructFields().empty()) {
     return (net_kind == NetKind::kVar) ? "vpiStructVar" : "vpiStructNet";
   }
   return (net_kind == NetKind::kVar) ? "vpiReg" : "vpiNet";
@@ -168,7 +168,7 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object) {
           return (!sig.is_real && sig.hvl_kind != svpp::ir::HvlKind::kString && sig.width > 1u) ? 1
                                                                                                 : 0;
         case vpiPacked:
-          return (!sig.struct_fields.empty() || sig.width > 1u) ? 1 : 0;
+          return (!sig.StructFields().empty() || sig.width > 1u) ? 1 : 0;
         case vpiDirection:
           if (!sig.is_port) {
             return vpiNoDirection;
@@ -213,7 +213,7 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object) {
           return (!sig.is_real && sig.hvl_kind != svpp::ir::HvlKind::kString && sig.width > 1u) ? 1
                                                                                                 : 0;
         case vpiPacked:
-          return (!sig.struct_fields.empty() || sig.width > 1u) ? 1 : 0;
+          return (!sig.StructFields().empty() || sig.width > 1u) ? 1 : 0;
         case vpiDirection:
           if (!alias.is_port) {
             return vpiNoDirection;
@@ -260,10 +260,11 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object) {
         return 0;
       }
       const svpp::ir::SimSignal& sig = ctx->design.signals[obj->index];
-      if (obj->sub_index >= sig.struct_fields.size()) {
+      const auto fields = sig.StructFields();
+      if (obj->sub_index >= fields.size()) {
         return 0;
       }
-      const svpp::ir::StructFieldInfo& fld = sig.struct_fields[obj->sub_index];
+      const svpp::ir::StructFieldInfo& fld = fields[obj->sub_index];
       switch (property) {
         case vpiType:
           return (sig.net_kind == svpp::NetKind::kVar) ? vpiReg : vpiNet;
@@ -535,10 +536,11 @@ PLI_BYTE8* vpi_get_str(PLI_INT32 property, vpiHandle object) {
         break;
       }
       const svpp::ir::SimSignal& sig = ctx->design.signals[obj->index];
-      if (obj->sub_index >= sig.struct_fields.size()) {
+      const auto fields = sig.StructFields();
+      if (obj->sub_index >= fields.size()) {
         break;
       }
-      const auto& fld = sig.struct_fields[obj->sub_index];
+      const auto& fld = fields[obj->sub_index];
       if (property == vpiName) {
         return ctx->InternStr(fld.name);
       }

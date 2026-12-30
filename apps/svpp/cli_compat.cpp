@@ -8,6 +8,8 @@
 #include <string>
 #include <string_view>
 
+#include "cli_ir_cache.hpp"
+
 namespace svpp::cli {
 
 namespace {
@@ -96,6 +98,9 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
     if (err_out.has_value()) {
       in.build_out_path = ResolveCliPath(in.cli_cwd, val);
     }
+    return true;
+  }
+  if (TryConsumeIrCacheOption(argc, argv, i, in, policy, err_out)) {
     return true;
   }
 

@@ -21,7 +21,9 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -34,6 +36,83 @@
 #include "svpp/ir/crv.hpp"
 
 namespace svpp::ir {
+
+/// @brief Phantom tag type distinguishing `TemplateId` from other `StrongId` handles.
+struct TemplateIdTag {};
+
+/// @brief Dense 0-based index into `SimDesign::process_templates`.
+using TemplateId = StrongId<TemplateIdTag>;
+
+/// @brief High-bit tag distinguishing template-relative signal/array slots from concrete IDs.
+inline constexpr uint32_t kTemplateSlotBit = 0x8000'0000u;
+
+/// @brief Returns true if @p id encodes a template-relative signal slot rather than a concrete ID.
+/// @param id Signal identifier to inspect.
+/// @return True iff @p id is valid and carries `kTemplateSlotBit`.
+[[nodiscard]] constexpr bool IsTemplateSignalSlot(SignalId id) noexcept {
+  return id.IsValid() && (id.raw & kTemplateSlotBit) != 0u;
+}
+
+/// @brief Encodes a 0-based template signal slot index as a tagged `SignalId`.
+/// @param slot Zero-based index into `SimScope::template_sig_table`.
+/// @return Tagged `SignalId` representing template signal slot @p slot.
+[[nodiscard]] constexpr SignalId MakeTemplateSignalSlot(uint32_t slot) noexcept {
+  return SignalId(slot | kTemplateSlotBit);
+}
+
+/// @brief Extracts the 0-based template signal slot index from a tagged `SignalId`.
+/// @param id Tagged template signal slot identifier.
+/// @return Zero-based index into `SimScope::template_sig_table`.
+[[nodiscard]] constexpr uint32_t TemplateSignalSlotIndex(SignalId id) noexcept {
+  return id.raw & ~kTemplateSlotBit;
+}
+
+/// @brief Resolves a possibly template-relative signal ID against a per-scope signal slot table.
+/// @param id Concrete `SignalId` or tagged template signal slot.
+/// @param sig_map Per-scope signal slot table (`SimScope::template_sig_table`).
+/// @return Concrete `SignalId`, or `SignalId::Invalid()` if the slot is out of bounds.
+[[nodiscard]] inline SignalId ResolveTemplateSignal(SignalId id,
+                                                    std::span<const SignalId> sig_map) noexcept {
+  if (!IsTemplateSignalSlot(id)) {
+    return id;
+  }
+  const uint32_t idx = TemplateSignalSlotIndex(id);
+  return (idx < sig_map.size()) ? sig_map[idx] : SignalId::Invalid();
+}
+
+/// @brief Returns true if @p id encodes a template-relative array slot rather than a concrete ID.
+/// @param id Array identifier to inspect.
+/// @return True iff @p id is valid and carries `kTemplateSlotBit`.
+[[nodiscard]] constexpr bool IsTemplateArraySlot(ArrayId id) noexcept {
+  return id.IsValid() && (id.raw & kTemplateSlotBit) != 0u;
+}
+
+/// @brief Encodes a 0-based template array slot index as a tagged `ArrayId`.
+/// @param slot Zero-based index into `SimScope::template_arr_table`.
+/// @return Tagged `ArrayId` representing template array slot @p slot.
+[[nodiscard]] constexpr ArrayId MakeTemplateArraySlot(uint32_t slot) noexcept {
+  return ArrayId(slot | kTemplateSlotBit);
+}
+
+/// @brief Extracts the 0-based template array slot index from a tagged `ArrayId`.
+/// @param id Tagged template array slot identifier.
+/// @return Zero-based index into `SimScope::template_arr_table`.
+[[nodiscard]] constexpr uint32_t TemplateArraySlotIndex(ArrayId id) noexcept {
+  return id.raw & ~kTemplateSlotBit;
+}
+
+/// @brief Resolves a possibly template-relative array ID against a per-scope array slot table.
+/// @param id Concrete `ArrayId` or tagged template array slot.
+/// @param arr_map Per-scope array slot table (`SimScope::template_arr_table`).
+/// @return Concrete `ArrayId`, or `ArrayId::Invalid()` if the slot is out of bounds.
+[[nodiscard]] inline ArrayId ResolveTemplateArray(ArrayId id,
+                                                  std::span<const ArrayId> arr_map) noexcept {
+  if (!IsTemplateArraySlot(id)) {
+    return id;
+  }
+  const uint32_t idx = TemplateArraySlotIndex(id);
+  return (idx < arr_map.size()) ? arr_map[idx] : ArrayId::Invalid();
+}
 
 /// @brief IEEE 1800-2023 §3.14.2.2 timescale unit and precision exponents (base-10 seconds).
 struct TimescaleInfo {
@@ -122,6 +201,11 @@ struct StructFieldInfo {
   bool is_signed = false;   ///< True for signed member fields.
   bool four_state = true;   ///< True for 4-state member fields.
   bool is_real = false;     ///< True for IEEE-754 `real` fields inside struct/UDN payloads.
+
+  /// @brief Member-wise equality comparison across all field descriptor attributes.
+  /// @param other Right-hand descriptor to compare against.
+  /// @return True iff all field attributes match identically.
+  [[nodiscard]] bool operator==(const StructFieldInfo& other) const noexcept = default;
 };
 
 /// @brief Dynamic HVL handle category for simulation-only IEEE 1800-2023 types.
@@ -186,13 +270,33 @@ struct SimSignal {
   bool is_inout = false;                          ///< True if signal is an inout port.
   Logic4 init_val = Logic4::AllX(1);              ///< Elaboration-time initial value.
   NetId backing_net = NetId::Invalid();           ///< Multi-driver `SimNet` backing this signal.
-  std::vector<StructFieldInfo> struct_fields;     ///< Packed struct member descriptors.
-  SourceLoc loc = SourceLoc::Unknown();           ///< Declaration source location.
+  /// Shared canonical packed struct member descriptors (`nullptr` for non-struct signals).
+  std::shared_ptr<const std::vector<StructFieldInfo>> struct_fields;
+  SourceLoc loc = SourceLoc::Unknown();  ///< Declaration source location.
   bool is_real = false;          ///< True for IEEE-754 `real`/`shortreal`/`realtime` variables.
   bool is_shortreal = false;     ///< True for 32-bit IEEE-754 `shortreal`.
   bool is_user_nettype = false;  ///< True for IEEE 1800-2023 §6.6.7 user-defined `nettype`.
   bool is_const = false;         ///< True for `const` variables / static const class properties.
   bool ip_protected = false;     ///< True if declared inside an IEEE 1735-2014 protected scope.
+
+  /// @brief Returns a non-owning view over the signal's packed struct member descriptors.
+  /// @return Empty span when `struct_fields` is null or empty; otherwise all member descriptors.
+  [[nodiscard]] std::span<const StructFieldInfo> StructFields() const noexcept {
+    if (struct_fields == nullptr || struct_fields->empty()) {
+      return {};
+    }
+    return *struct_fields;
+  }
+
+  /// @brief Assigns packed struct member descriptors, normalizing empty lists to `nullptr`.
+  /// @param fields Shared descriptor list to attach (`nullptr` or empty clears the metadata).
+  void SetStructFields(std::shared_ptr<const std::vector<StructFieldInfo>> fields) noexcept {
+    if (fields == nullptr || fields->empty()) {
+      struct_fields.reset();
+    } else {
+      struct_fields = std::move(fields);
+    }
+  }
 };
 
 /// @brief Metadata record for a collapsed input/output port aliased onto a parent `SimSignal`.
@@ -290,6 +394,8 @@ struct SimScope {
   std::vector<SignalId> signals;         ///< Direct signals declared in this scope.
   std::vector<uint32_t> signal_aliases;  ///< Collapsed port aliases in `SimDesign::signal_aliases`.
   std::vector<ArrayId> arrays;           ///< Direct unpacked arrays declared in this scope.
+  std::vector<SignalId> template_sig_table;  ///< Canonical signal slot table for `ProcessTemplate`.
+  std::vector<ArrayId> template_arr_table;   ///< Canonical array slot table for `ProcessTemplate`.
   std::vector<std::pair<std::string, Logic4>> localparams;  ///< Elaborated params/localparams.
   std::unordered_map<std::string, uint32_t> subprograms;    ///< Local name -> `SubprogramId`.
 };

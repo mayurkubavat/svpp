@@ -686,10 +686,6 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
     }
   }
 
-  std::vector<ir::StructFieldInfo> sfields;
-  sfields.reserve(frt.struct_fields.size());
-  for (const lang::ResolvedStructField& sf : frt.struct_fields)
-    sfields.push_back({sf.name, sf.lsb_offset, sf.width, sf.is_signed, sf.four_state, sf.is_real});
   const SignalId ssid(static_cast<uint32_t>(design_.signals.size()));
   design_.signals.push_back(ir::SimSignal{
       .id = ssid,
@@ -722,7 +718,7 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
       .fixed_array_lo = fixed_arr_lo,
       .fixed_array_descending = fixed_arr_desc,
       .init_val = std::move(init_val),
-      .struct_fields = std::move(sfields),
+      .struct_fields = InternStructFields(frt.struct_fields),
       .loc = f.loc,
       .is_real = is_real && hk == ir::HvlKind::kNone,
       .is_shortreal = frt.is_shortreal,

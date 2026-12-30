@@ -175,9 +175,10 @@ Logic4 VhdlStdLogicStringToLogic4(std::string_view str, bool is_signed) {
 }
 
 std::vector<StructFieldValue> UnpackStructSignal(const ir::SimSignal& meta, const Logic4& packed) {
+  const auto sfields = meta.StructFields();
   std::vector<StructFieldValue> out;
-  out.reserve(meta.struct_fields.size());
-  for (const ir::StructFieldInfo& f : meta.struct_fields) {
+  out.reserve(sfields.size());
+  for (const ir::StructFieldInfo& f : sfields) {
     Logic4 fv = Logic4::Zero(std::max<uint32_t>(1u, f.width), f.is_signed);
     for (uint32_t b = 0; b < f.width && (f.lsb_offset + b) < packed.Width(); ++b) {
       fv.SetBit(b, packed.Bit(f.lsb_offset + b));
@@ -197,7 +198,7 @@ std::vector<StructFieldValue> UnpackStructSignal(const ir::SimSignal& meta, cons
 
 Logic4 PackStructSignal(const ir::SimSignal& meta, std::span<const StructFieldValue> fields) {
   Logic4 out = Logic4::Zero(std::max<uint32_t>(1u, meta.width), meta.is_signed);
-  for (const ir::StructFieldInfo& f : meta.struct_fields) {
+  for (const ir::StructFieldInfo& f : meta.StructFields()) {
     for (const StructFieldValue& fv : fields) {
       if (fv.name != f.name) {
         continue;

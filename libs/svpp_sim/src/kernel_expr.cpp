@@ -101,11 +101,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                          .str = node.value,
                          .runtime_hvl_kind = ir::HvlKind::kString};
         } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-          const ir::SimSignal& meta = design.signals[node.signal.Index()];
+          const SignalId rs = ResolveActiveSignal(node.signal);
+          const ir::SimSignal& meta = design.signals[rs.Index()];
           if (meta.hvl_kind == ir::HvlKind::kString) {
-            const std::string& sv = (node.signal.Index() < string_signals.size())
-                                        ? string_signals[node.signal.Index()]
-                                        : std::string{};
+            const std::string& sv =
+                (rs.Index() < string_signals.size()) ? string_signals[rs.Index()] : std::string{};
             return EvalVal{.is_string = true,
                            .logic = Logic4::Zero(1),
                            .str = sv,
@@ -113,14 +113,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           }
           Logic4 lv = Logic4::AllX(1);
           if (xprop_overlay_ != nullptr) {
-            if (const auto ov = ReadXPropOverlaySig(node.signal); ov.has_value()) {
+            if (const auto ov = ReadXPropOverlaySig(rs); ov.has_value()) {
               lv = *ov;
             } else {
-              const auto r = ReadEffectiveSignal(state, node.signal);
+              const auto r = ReadEffectiveSignal(state, rs);
               lv = r.has_value() ? *r : Logic4::AllX(1);
             }
           } else {
-            const auto r = ReadEffectiveSignal(state, node.signal);
+            const auto r = ReadEffectiveSignal(state, rs);
             lv = r.has_value() ? *r : Logic4::AllX(1);
           }
           if (meta.is_real) {
@@ -165,7 +165,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           }
           return scalar(Logic4::AllX(node.width, node.is_signed));
         } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
-          const ir::SimArray& arr = design.arrays[node.array.Index()];
+          const ArrayId ra = ResolveActiveArray(node.array);
+          const ir::SimArray& arr = design.arrays[ra.Index()];
           const std::optional<ir::HvlKind> elem_hk =
               (node.indices.size() == arr.dims.size())
                   ? std::optional<ir::HvlKind>(arr.hvl_elem_kind)
@@ -181,11 +182,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             };
           }
           if (xprop_overlay_ != nullptr) {
-            if (const auto ov = ReadXPropOverlayArr(node.array, *lin); ov.has_value()) {
+            if (const auto ov = ReadXPropOverlayArr(ra, *lin); ov.has_value()) {
               return EvalVal{.is_string = false, .logic = *ov, .runtime_hvl_kind = elem_hk};
             }
           }
-          const auto v = ReadArrayElemWithOverlay(state, node.array, *lin);
+          const auto v = ReadArrayElemWithOverlay(state, ra, *lin);
           return EvalVal{.is_string = false,
                          .logic = v.has_value() ? *v : Logic4::AllX(arr.elem_width),
                          .runtime_hvl_kind = elem_hk};
@@ -431,7 +432,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           if (c.logic.IsTrue() || c.logic.IsKnown()) {
             const bool cond_true = c.logic.IsTrue();
             if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
-              owner_kernel_->code_cov_->RecordBranchHit(&expr, cond_true ? 0u : 1u);
+              owner_kernel_->code_cov_->RecordBranchHit(ActiveCovScope(design), &expr,
+                                                        cond_true ? 0u : 1u);
               RecordConditionDecision(design, state, node.cond.get(), cond_true, locals, now,
                                       rec_depth);
             }
@@ -554,13 +556,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                          ? SubI64Wrap(adj_idx, static_cast<int64_t>(node.base_lsb))
                          : SubI64Wrap(static_cast<int64_t>(node.base_lsb), adj_idx));
           if (node.width == 1u && !node.tag_check && xprop_overlay_ == nullptr) {
-            if (const auto* sr = std::get_if<ir::SignalReadExpr>(&node.base->node);
-                sr != nullptr &&
-                design.signals[sr->signal.Index()].hvl_kind != ir::HvlKind::kString) {
-              const Bit4 bit = ReadEffectiveBitWithOverlay(state, sr->signal, phys_lsb);
-              const uint32_t v = (bit == Bit4::kOne || bit == Bit4::kZ) ? 1u : 0u;
-              const uint32_t x = (bit == Bit4::kX || bit == Bit4::kZ) ? 1u : 0u;
-              return scalar(Logic4::FromWordPair(1u, node.result_signed, v, x));
+            if (const auto* sr = std::get_if<ir::SignalReadExpr>(&node.base->node); sr != nullptr) {
+              const SignalId rs = ResolveActiveSignal(sr->signal);
+              if (design.signals[rs.Index()].hvl_kind != ir::HvlKind::kString) {
+                const Bit4 bit = ReadEffectiveBitWithOverlay(state, rs, phys_lsb);
+                const uint32_t v = (bit == Bit4::kOne || bit == Bit4::kZ) ? 1u : 0u;
+                const uint32_t x = (bit == Bit4::kX || bit == Bit4::kZ) ? 1u : 0u;
+                return scalar(Logic4::FromWordPair(1u, node.result_signed, v, x));
+              }
             }
           }
           const EvalVal base = EvalExpr(design, state, *node.base, locals, now, rec_depth);
@@ -754,7 +757,8 @@ void Kernel::Impl::RecordConditionDecision(const ir::SimDesign& design, const St
       owner_kernel_->code_cov_ == nullptr) {
     return;
   }
-  const auto atoms = owner_kernel_->code_cov_->GetConditionAtoms(cond_expr);
+  const ScopeId cov_scope = ActiveCovScope(design);
+  const auto atoms = owner_kernel_->code_cov_->GetConditionAtoms(cov_scope, cond_expr);
   if (atoms.empty()) {
     return;
   }
@@ -774,7 +778,7 @@ void Kernel::Impl::RecordConditionDecision(const ir::SimDesign& design, const St
     }
   }
   recording_cond_cov_ = false;
-  owner_kernel_->code_cov_->RecordConditionEval(cond_expr, bits, mask, decision_true);
+  owner_kernel_->code_cov_->RecordConditionEval(cov_scope, cond_expr, bits, mask, decision_true);
 }
 
 }  // namespace svpp::sim

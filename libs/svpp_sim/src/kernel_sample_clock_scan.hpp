@@ -68,6 +68,8 @@ struct SampleClockScanCtx {
   bool probe_saw_array = false;
   bool probe_saw_dynamic_call = false;
   std::vector<uint32_t>* probe_callees = nullptr;
+  std::span<const SignalId> active_sig_map{};
+  std::span<const ArrayId> active_arr_map{};
 };
 
 inline void RegisterSampleClock(std::vector<std::vector<ir::IrEdge>>& table, SignalId sig,

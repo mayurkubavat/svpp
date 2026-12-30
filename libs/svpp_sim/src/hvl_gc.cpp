@@ -69,9 +69,9 @@ void Kernel::Impl::InitGcRoots(const ir::SimDesign& design, const RunOptions& op
     if (s.hvl_kind != ir::HvlKind::kNone) {
       gc_root_hvl_signals_.push_back(
           GcRootSignal{.sig_idx = static_cast<uint32_t>(i), .is_struct_str = false});
-    } else if (!s.struct_fields.empty()) {
+    } else if (const auto sfields = s.StructFields(); !sfields.empty()) {
       bool has_str_field = false;
-      for (const ir::StructFieldInfo& sf : s.struct_fields) {
+      for (const ir::StructFieldInfo& sf : sfields) {
         if (sf.width == 64u && !sf.is_real) {
           has_str_field = true;
           if (off_set.insert(sf.lsb_offset).second) {
@@ -87,7 +87,7 @@ void Kernel::Impl::InitGcRoots(const ir::SimDesign& design, const RunOptions& op
   }
 
   for (const ir::SimProcess& p : design.processes) {
-    for (const ir::LocalSlotMeta& lm : p.locals) {
+    for (const ir::LocalSlotMeta& lm : design.ProcessLocals(p)) {
       add_offs(lm.embedded_handle_offsets);
     }
   }
@@ -127,7 +127,7 @@ void Kernel::Impl::RebuildGcHvlProcs(const ir::SimDesign& design) {
     bool has_hvl = (pi >= design.processes.size()) || pr.current_this.IsValid() ||
                    !pr.shared_local_cells.empty() || pr.active_task_frame_idx >= 0;
     if (!has_hvl && pi < design.processes.size()) {
-      has_hvl = LocalMetasMayHoldHvl(design.processes[pi].locals);
+      has_hvl = LocalMetasMayHoldHvl(design.ProcessLocals(design.processes[pi]));
     }
     if (!has_hvl) {
       for (const ExecFrame& fr : pr.frames) {
@@ -366,7 +366,7 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       }
     } else {
       auto trace_struct_str = [&](const Logic4& val) {
-        for (const ir::StructFieldInfo& sf : s.struct_fields) {
+        for (const ir::StructFieldInfo& sf : s.StructFields()) {
           if (sf.width == 64u && !sf.is_real) {
             const Logic4 sl = detail::ExtractSlice(val, sf.lsb_offset, sf.width, false);
             mark_conservative_val(sl);
@@ -436,7 +436,7 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
 
     const std::vector<ir::LocalSlotMeta>* prev_frame_metas = nullptr;
     if (pi < design.processes.size()) {
-      prev_frame_metas = &design.processes[pi].locals;
+      prev_frame_metas = &design.ProcessLocals(design.processes[pi]);
     } else if (pr.origin_subprogram_id.has_value() &&
                *pr.origin_subprogram_id < design.subprograms.size()) {
       prev_frame_metas = &design.subprograms[*pr.origin_subprogram_id].locals;
@@ -445,7 +445,7 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       size_t hops = 0u;
       while (anc.IsValid() && anc.Index() < procs.size() && hops++ < procs.size()) {
         if (anc.Index() < design.processes.size()) {
-          prev_frame_metas = &design.processes[anc.Index()].locals;
+          prev_frame_metas = &design.ProcessLocals(design.processes[anc.Index()]);
           break;
         }
         if (procs[anc.Index()].origin_subprogram_id.has_value() &&

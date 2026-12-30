@@ -9,6 +9,7 @@ add_executable(svpp
   cli_evidence.cpp
   cli_format.cpp
   cli_interactive.cpp
+  cli_ir_cache.cpp
   cli_junit.cpp
   cli_kdb.cpp
   cli_log.cpp
