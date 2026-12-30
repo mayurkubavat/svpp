@@ -964,6 +964,15 @@ class Lowerer {
   [[nodiscard]] static bool IsProcessScopeIdent(const lang::IdentExpr& id) noexcept;
   [[nodiscard]] static std::optional<int64_t> LookupProcessStateEnum(
       const lang::IdentExpr& id) noexcept;
+  struct ClockingStructRoot {
+    const lang::Expr* root_expr = nullptr;
+    const lang::ResolvedType* root_rt = nullptr;
+    size_t chain_start = 0u;
+  };
+  [[nodiscard]] std::optional<ClockingStructRoot> ResolveClockingStructRoot(
+      const lang::Expr* cur, std::span<const lang::Expr* const> nodes,
+      std::span<const std::string_view> chain, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb) const;
   std::optional<StructFieldChain> TryResolveStructMemberChain(const lang::Expr& expr,
                                                               std::optional<size_t> sidx,
                                                               const LocalFrameBuilder* fb) const;
@@ -1007,6 +1016,9 @@ class Lowerer {
                                                                     std::optional<size_t> sidx,
                                                                     LocalFrameBuilder* fb,
                                                                     const std::string& pkg_ctx);
+  std::optional<Result<ir::IrExprPtr>> TryLowerStructContainerIndexRead(
+      const lang::Expr& expr, const lang::IndexExpr& node, std::optional<size_t> sidx,
+      LocalFrameBuilder* fb, const std::string& pkg_ctx);
   std::optional<Result<ir::IrLvalue>> TryLowerStructFieldIndexLval(const lang::Expr& expr,
                                                                    std::optional<size_t> sidx,
                                                                    LocalFrameBuilder* fb,
@@ -1214,6 +1226,12 @@ class Lowerer {
   Result<ir::IrExprPtr> LowerPackedBitSelect(const lang::IndexExpr& node,
                                              std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                              const std::string& pkg_ctx, SourceLoc loc);
+  [[nodiscard]] bool IsSliceableHvlCollection(const lang::Expr& ast_base, const ir::IrExpr& ir_base,
+                                              std::optional<size_t> sidx,
+                                              const LocalFrameBuilder* fb) const;
+  [[nodiscard]] bool TryExtractFixedRangeDim(const lang::RangeDim& ud, size_t eval_sidx,
+                                             uint32_t& out_size, int64_t& out_lo,
+                                             bool& out_desc) const;
   Result<ir::IrExprPtr> LowerPackedSliceExpr(const lang::SliceExpr& node,
                                              std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                              const std::string& pkg_ctx, SourceLoc loc);

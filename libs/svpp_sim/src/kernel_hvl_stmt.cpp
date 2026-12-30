@@ -190,7 +190,14 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
     uint32_t qh = h;
     if (qh == 0u && node.receiver != nullptr &&
         (node.method == "push_back" || node.method == "push_front" || node.method == "insert")) {
-      qh = EnsureStructQueueHandle(design, state, node, procs[pid.Index()].locals, now, pid);
+      if (std::holds_alternative<ir::SliceIrExpr>(node.receiver->node) ||
+          std::holds_alternative<ir::TernaryIrExpr>(node.receiver->node)) {
+        qh = EnsureStructQueueHandle(design, state, node, procs[pid.Index()].locals, now, pid);
+      }
+      if (qh == 0u) {
+        qh = EnsureWritableContainerForStmt(design, state, node, rkind, procs[pid.Index()].locals,
+                                            now, pid);
+      }
     }
     return ExecQueueBuiltinStmt(design, state, qh, node, procs[pid.Index()].locals, now,
                                 cur_stmt->loc, 0);
@@ -229,26 +236,28 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
         target_sub_id = mit->second;
       }
     }
-  } else if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
-    if (TryExecObjectRngMethodStmt(design, state, ObjectId(h), node, procs[pid.Index()].locals, now,
-                                   0)) {
-      return OkStatus();
-    }
-    // OOP class task / void-method call (static if non-virtual per IEEE §8.20, else dynamic).
-    if (node.static_subprogram_id.has_value()) {
-      target_sub_id = *node.static_subprogram_id;
-      target_this = ObjectId(h);
-    } else {
-      const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
-      if (const auto mit = cdef.vtable.find(node.method); mit != cdef.vtable.end()) {
-        target_sub_id = mit->second;
-        target_this = ObjectId(h);
+  } else if (detail::CanBeClassObjectKind(rkind) && !recv.is_string && !recv.is_real) {
+    if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
+      if (TryExecObjectRngMethodStmt(design, state, ObjectId(h), node, procs[pid.Index()].locals,
+                                     now, 0)) {
+        return OkStatus();
       }
+      // OOP class task / void-method call (static if non-virtual per IEEE §8.20, else dynamic).
+      if (node.static_subprogram_id.has_value()) {
+        target_sub_id = *node.static_subprogram_id;
+        target_this = ObjectId(h);
+      } else {
+        const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+        if (const auto mit = cdef.vtable.find(node.method); mit != cdef.vtable.end()) {
+          target_sub_id = mit->second;
+          target_this = ObjectId(h);
+        }
+      }
+    } else if (rkind == ir::HvlKind::kClassObject && h == 0u) {
+      ReportNullHandleDeref("calling method", node.method, cur_stmt->loc);
+      return std::unexpected(runtime_error.value_or(
+          Error::Make(ErrorCode::kRuntime, "null class handle dereference", cur_stmt->loc)));
     }
-  } else if (rkind == ir::HvlKind::kClassObject && h == 0u) {
-    ReportNullHandleDeref("calling method", node.method, cur_stmt->loc);
-    return std::unexpected(runtime_error.value_or(
-        Error::Make(ErrorCode::kRuntime, "null class handle dereference", cur_stmt->loc)));
   }
 
   if (target_sub_id.has_value() && *target_sub_id < design.subprograms.size()) {
@@ -301,7 +310,8 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
                     sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
           callee_locals[slot] = CloneContainerIfNeeded(
               sub.locals[slot].hvl_kind, arg_hk, av.logic, sub.locals[slot].queue_capacity,
-              detail::FixedArrayBoundsOf(sub.locals[slot]));
+              detail::FixedArrayBoundsOf(sub.locals[slot]), 0u,
+              sub.locals[slot].hvl_elem_four_state);
         } else if (sub.args[i].is_real) {
           const double rv = EvalValAsDouble(av);
           callee_locals[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);
@@ -458,7 +468,8 @@ Logic4 Kernel::Impl::CloneEmbeddedStructContainers(const Logic4& bits,
 
 Logic4 Kernel::Impl::CloneContainerIfNeeded(
     ir::HvlKind dst_hk, ir::HvlKind src_hk, const Logic4& rhs, uint32_t capacity,
-    std::optional<std::pair<int64_t, bool>> dst_fixed_bounds, uint32_t depth) {
+    std::optional<std::pair<int64_t, bool>> dst_fixed_bounds, uint32_t depth,
+    std::optional<bool> dst_elem_four_state) {
   if (depth >= 32u || (dst_hk != ir::HvlKind::kAssocArray && dst_hk != ir::HvlKind::kQueue &&
                        dst_hk != ir::HvlKind::kDynArray)) {
     return rhs;
@@ -492,26 +503,34 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
       return rhs;
     }
     const auto snap = *src;
+    const bool e4s = dst_elem_four_state.value_or(snap.elem_four_state);
+    auto clone_assoc_val = [&](const HvlValue& v) -> HvlValue {
+      if (snap.elem_fixed_size > 0u) {
+        return HvlValue::FromLogic(CloneContainerIfNeeded(
+            ir::HvlKind::kDynArray, ir::HvlKind::kDynArray, v.bits, 0u, std::nullopt, depth + 1u,
+            e4s));
+      }
+      return clone_elem(v, snap.elem_kind, snap.elem_max_bound, snap.elem_handle_offsets,
+                        snap.elem_handle_kinds);
+    };
     std::map<int64_t, HvlValue> new_int;
     for (const auto& [k, v] : snap.int_map) {
-      new_int.emplace(k, clone_elem(v, snap.elem_kind, snap.elem_max_bound,
-                                    snap.elem_handle_offsets, snap.elem_handle_kinds));
+      new_int.emplace(k, clone_assoc_val(v));
     }
     std::map<std::string, HvlValue> new_str;
     for (const auto& [k, v] : snap.str_map) {
-      new_str.emplace(k, clone_elem(v, snap.elem_kind, snap.elem_max_bound,
-                                    snap.elem_handle_offsets, snap.elem_handle_kinds));
+      new_str.emplace(k, clone_assoc_val(v));
     }
     std::optional<HvlValue> new_def;
     if (snap.default_value.has_value()) {
-      new_def = clone_elem(*snap.default_value, snap.elem_kind, snap.elem_max_bound,
-                           snap.elem_handle_offsets, snap.elem_handle_kinds);
+      new_def = clone_assoc_val(*snap.default_value);
     }
     const uint32_t dst_h = hvl_heap.AllocAssocArray(
         snap.elem_width, snap.elem_signed, snap.key_is_string, snap.elem_is_handle,
         snap.key_is_handle, snap.elem_handle_offsets, snap.elem_string, snap.elem_max_bound,
-        snap.elem_kind, snap.elem_handle_kinds, snap.key_width, snap.key_signed,
-        snap.elem_four_state, snap.elem_default_val);
+        snap.elem_kind, snap.elem_handle_kinds, snap.key_width, snap.key_signed, e4s,
+        snap.elem_default_val, snap.elem_fixed_size, snap.elem_fixed_lo,
+        snap.elem_fixed_descending, snap.elem_fixed_is_handle);
     if (auto* dst = hvl_heap.GetAssocArray(dst_h); dst != nullptr) {
       dst->int_map = std::move(new_int);
       dst->str_map = std::move(new_str);
@@ -523,6 +542,7 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
     const auto clone_seq = [&](const auto* src) {
       const uint32_t ew = src->elem_width;
       const bool es = src->elem_signed;
+      const bool e4s = dst_elem_four_state.value_or(src->elem_four_state);
       const bool estr = src->elem_string;
       const bool eh = src->elem_is_handle;
       const uint32_t emax = src->elem_max_bound;
@@ -540,7 +560,7 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
         ev = clone_elem(ev, ek, emax, eoffs, ekinds);
       }
       const uint32_t dst_h =
-          hvl_heap.AllocQueue(ew, es, estr, capacity, eh, eoffs, emax, ek, ekinds);
+          hvl_heap.AllocQueue(ew, es, estr, capacity, eh, eoffs, emax, ek, ekinds, e4s);
       auto* dst = hvl_heap.GetQueue(dst_h);
       if (dst == nullptr) {
         ReportHeapLimitIfExceeded();
@@ -570,6 +590,7 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
   const auto clone_da = [&](const auto* src, int64_t dst_lo, bool dst_desc) {
     const uint32_t ew = src->elem_width;
     const bool es = src->elem_signed;
+    const bool e4s = dst_elem_four_state.value_or(src->elem_four_state);
     const bool estr = src->elem_string;
     const bool eh = src->elem_is_handle;
     const uint32_t emax = src->elem_max_bound;
@@ -580,7 +601,7 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
     for (HvlValue& ev : copied) {
       ev = clone_elem(ev, ek, emax, eoffs, ekinds);
     }
-    const uint32_t dst_h = hvl_heap.AllocDynArray(ew, es, estr, 0u, false, dst_lo, dst_desc, eh,
+    const uint32_t dst_h = hvl_heap.AllocDynArray(ew, es, estr, 0u, e4s, dst_lo, dst_desc, eh,
                                                   eoffs, emax, ek, ekinds);
     if (auto* dst = hvl_heap.GetDynArray(dst_h); dst != nullptr) {
       dst->elems = std::move(copied);
@@ -732,9 +753,15 @@ void Kernel::Impl::CommitHvlContainerIndexWrite(
   } else if (target_kind == ir::HvlKind::kAssocArray) {
     if (auto* aa = hvl_heap.GetAssocArray(h); aa != nullptr) {
       if (!slice_lsb.has_value() && !hv.is_string) {
-        hv = PrepareContainerElemWrite(aa->elem_kind, aa->elem_max_bound, aa->elem_handle_offsets,
-                                       aa->elem_handle_kinds, rhs_hvl_kind, rhs, aa->elem_width,
-                                       aa->elem_signed, false);
+        if (aa->elem_fixed_size > 0u) {
+          hv = HvlValue::FromLogic(CloneContainerIfNeeded(
+              ir::HvlKind::kDynArray, rhs_hvl_kind, rhs, 0u,
+              std::pair{aa->elem_fixed_lo, aa->elem_fixed_descending}, 0u, aa->elem_four_state));
+        } else {
+          hv = PrepareContainerElemWrite(aa->elem_kind, aa->elem_max_bound, aa->elem_handle_offsets,
+                                         aa->elem_handle_kinds, rhs_hvl_kind, rhs, aa->elem_width,
+                                         aa->elem_signed, false);
+        }
         aa = hvl_heap.GetAssocArray(h);
         if (aa == nullptr)
           return;

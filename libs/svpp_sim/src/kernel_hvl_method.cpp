@@ -387,7 +387,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
   // `e.last`, `e.next`, `e.prev`, `e.num`). Must run before `hvl_heap.GetObject(...)` so
   // enum integer values (e.g., `1`, `2`) cannot collide with live heap `ObjectId`s.
   if (rkind == ir::HvlKind::kNone && !base.is_string && IsEnumMethodName(rd.field_name)) {
-    if (const auto eres = ResolveReceiverEnum(*this, design, state, *rd.obj_expr, locals)) {
+    auto eres = ResolveReceiverEnum(*this, design, state, *rd.obj_expr, locals);
+    if (!eres.has_value()) {
+      if (const auto eid =
+              ResolveReceiverEnumId(design, state, *rd.obj_expr, locals, now, rec_depth);
+          eid.has_value()) {
+        eres = ResolvedEnumReceiver{.enum_id = *eid, .four_state = false};
+      }
+    }
+    if (eres.has_value()) {
       if (auto val = EvalEnumMethod(*this, design, state, *eres, base.logic, rd.field_name, nullptr,
                                     locals, now, rec_depth)) {
         return std::move(*val);
@@ -454,63 +462,62 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
         .is_string = false, .logic = Logic4::AllX(1), .runtime_hvl_kind = ir::HvlKind::kNone};
   }
 
-  // Class object field read (`this.x` / `obj.x`).
-  if (const auto* obj = hvl_heap.GetObject(ObjectId(raw_handle)); obj != nullptr) {
-    if (rd.field_name == "get_randstate") {
-      return EvalVal{.is_string = true,
-                     .logic = Logic4::Zero(1),
-                     .str = ObjectGetRandstate(ObjectId(raw_handle)),
-                     .runtime_hvl_kind = ir::HvlKind::kString};
-    }
-    const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
-    if (const auto fit = cdef.field_index.find(rd.field_name); fit != cdef.field_index.end()) {
-      const HvlValue& fv = obj->fields[fit->second];
-      const ir::HvlKind fhk = cdef.fields[fit->second].hvl_kind;
-      if (cdef.fields[fit->second].is_real) {
-        const auto rv = std::bit_cast<double>(fv.bits.Resize(64, false).ToU64().value_or(0));
-        return EvalVal{.is_string = false,
-                       .is_real = true,
-                       .real_val = rv,
-                       .logic = fv.bits,
-                       .runtime_hvl_kind = fhk};
-      }
-      return EvalVal{
-          .is_string = fv.is_string, .logic = fv.bits, .str = fv.str, .runtime_hvl_kind = fhk};
-    }
-    if (const auto sfit = cdef.static_fields.find(rd.field_name);
-        sfit != cdef.static_fields.end()) {
-      const ir::SimSignal& s = design.signals[sfit->second.Index()];
-      if (s.hvl_kind == ir::HvlKind::kString) {
-        const std::string& sv = (sfit->second.Index() < string_signals.size())
-                                    ? string_signals[sfit->second.Index()]
-                                    : std::string{};
+  // Class object field read (`this.x` / `obj.x`). Never alias non-class HVL handles.
+  if (detail::CanBeClassObjectKind(rkind) && !base.is_string && !base.is_real) {
+    if (const auto* obj = hvl_heap.GetObject(ObjectId(raw_handle)); obj != nullptr) {
+      if (rd.field_name == "get_randstate") {
         return EvalVal{.is_string = true,
                        .logic = Logic4::Zero(1),
-                       .str = sv,
+                       .str = ObjectGetRandstate(ObjectId(raw_handle)),
                        .runtime_hvl_kind = ir::HvlKind::kString};
       }
-      const Logic4 v = ReadEffectiveSignal(state, sfit->second).value_or(Logic4::Zero(s.width));
-      if (s.is_real) {
-        const auto rv = std::bit_cast<double>(v.Resize(64, false).ToU64().value_or(0));
-        return EvalVal{.is_string = false,
-                       .is_real = true,
-                       .real_val = rv,
-                       .logic = v,
-                       .runtime_hvl_kind = s.hvl_kind};
+      const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+      if (const auto fit = cdef.field_index.find(rd.field_name); fit != cdef.field_index.end()) {
+        const HvlValue& fv = obj->fields[fit->second];
+        const ir::HvlKind fhk = cdef.fields[fit->second].hvl_kind;
+        if (cdef.fields[fit->second].is_real) {
+          const auto rv = std::bit_cast<double>(fv.bits.Resize(64, false).ToU64().value_or(0));
+          return EvalVal{.is_string = false,
+                         .is_real = true,
+                         .real_val = rv,
+                         .logic = fv.bits,
+                         .runtime_hvl_kind = fhk};
+        }
+        return EvalVal{
+            .is_string = fv.is_string, .logic = fv.bits, .str = fv.str, .runtime_hvl_kind = fhk};
       }
-      return EvalVal{.is_string = false, .logic = v, .runtime_hvl_kind = s.hvl_kind};
+      if (const auto sfit = cdef.static_fields.find(rd.field_name);
+          sfit != cdef.static_fields.end()) {
+        const ir::SimSignal& s = design.signals[sfit->second.Index()];
+        if (s.hvl_kind == ir::HvlKind::kString) {
+          return EvalVal{.is_string = true,
+                         .logic = Logic4::Zero(1),
+                         .str = ReadStringSignal(state, sfit->second),
+                         .runtime_hvl_kind = ir::HvlKind::kString};
+        }
+        const Logic4 v = ReadEffectiveSignal(state, sfit->second).value_or(Logic4::Zero(s.width));
+        if (s.is_real) {
+          const auto rv = std::bit_cast<double>(v.Resize(64, false).ToU64().value_or(0));
+          return EvalVal{.is_string = false,
+                         .is_real = true,
+                         .real_val = rv,
+                         .logic = v,
+                         .runtime_hvl_kind = s.hvl_kind};
+        }
+        return EvalVal{.is_string = false, .logic = v, .runtime_hvl_kind = s.hvl_kind};
+      }
+      // IEEE 1800-2023 §13.5.5: Paren-less zero-argument class method call (`obj.size`,
+      // `op.get_op_type`) dispatches dynamically when no field of that name exists.
+      if (const auto mit = cdef.vtable.find(rd.field_name);
+          mit != cdef.vtable.end() && mit->second < design.subprograms.size()) {
+        ir::FuncCallIrExpr call;
+        call.subprogram_id = mit->second;
+        return EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, nullptr,
+                                      ObjectId(raw_handle));
+      }
+    } else if (rkind == ir::HvlKind::kClassObject && raw_handle == 0u) {
+      ReportNullHandleDeref("reading member", rd.field_name, rd.obj_expr->loc);
     }
-    // IEEE 1800-2023 §13.5.5: Paren-less zero-argument class method call (`obj.size`,
-    // `op.get_op_type`) dispatches dynamically when no field of that name exists.
-    if (const auto mit = cdef.vtable.find(rd.field_name);
-        mit != cdef.vtable.end() && mit->second < design.subprograms.size()) {
-      ir::FuncCallIrExpr call;
-      call.subprogram_id = mit->second;
-      return EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, nullptr,
-                                    ObjectId(raw_handle));
-    }
-  } else if (rkind == ir::HvlKind::kClassObject && raw_handle == 0u) {
-    ReportNullHandleDeref("reading member", rd.field_name, rd.obj_expr->loc);
   }
   return EvalVal{
       .is_string = false, .logic = Logic4::Zero(32, true), .runtime_hvl_kind = ir::HvlKind::kNone};
@@ -534,7 +541,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
 
   // Enum methods (IEEE 1800-2023 §6.19.5: first, last, next, prev, num, name)
   if (rkind == ir::HvlKind::kNone && !recv.is_string && IsEnumMethodName(mc.method)) {
-    if (const auto eres = ResolveReceiverEnum(*this, design, state, *mc.receiver, locals)) {
+    auto eres = ResolveReceiverEnum(*this, design, state, *mc.receiver, locals);
+    if (!eres.has_value()) {
+      if (const auto eid =
+              ResolveReceiverEnumId(design, state, *mc.receiver, locals, now, rec_depth);
+          eid.has_value()) {
+        eres = ResolvedEnumReceiver{.enum_id = *eid, .four_state = false};
+      }
+    }
+    if (eres.has_value()) {
       const ir::IrExpr* step_expr = mc.args.empty() ? nullptr : mc.args[0].get();
       if (auto val = EvalEnumMethod(*this, design, state, *eres, recv.logic, mc.method, step_expr,
                                     locals, now, rec_depth)) {
@@ -678,50 +693,141 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     return scalar(Logic4::FromU64(32, *count, true));
   }
 
-  // Queue methods (`pop_front`, `pop_back`, `__slice`, IEEE 1800-2023 §7.10)
-  if (rkind == ir::HvlKind::kQueue) {
-    if (mc.method == "__slice" && mc.args.size() >= 2u) {
-      const EvalVal lo_v =
-          EvalQueueIndex(design, state, h, *mc.args[0], locals, now, rec_depth + 1, allow_prep);
-      const EvalVal hi_v =
-          EvalQueueIndex(design, state, h, *mc.args[1], locals, now, rec_depth + 1, allow_prep);
+  // Queue & dynamic-array slicing (`q[a:b]`, `da[a:b]`, IEEE 1800-2023 §7.10.1 / §7.5)
+  if (mc.method == "__slice" && mc.args.size() >= 2u &&
+      (rkind == ir::HvlKind::kQueue || rkind == ir::HvlKind::kDynArray)) {
+    if (rkind == ir::HvlKind::kDynArray) {
+      const auto* da0 = LookupPreponedDynArray(state, h, allow_prep);
+      const int64_t prev_last = queue_last_index;
+      queue_last_index =
+          (da0 != nullptr && !da0->elems.empty())
+              ? (da0->index_descending
+                     ? da0->index_lo
+                     : (da0->index_lo + static_cast<int64_t>(da0->elems.size()) - 1))
+              : -1;
+      const EvalVal lo_v = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
+      const EvalVal hi_v = EvalExpr(design, state, *mc.args[1], locals, now, rec_depth + 1);
+      queue_last_index = prev_last;
       uint32_t ew = 32u;
       bool es = false;
+      bool e4s = false;
       bool estr = false;
       bool eis_h = false;
       uint32_t emax = 0u;
       ir::HvlKind ekind = ir::HvlKind::kNone;
       std::vector<uint32_t> eoffs;
       std::vector<ir::HvlKind> ekinds;
-      if (const auto* q0 = LookupPreponedQueue(state, h, allow_prep); q0 != nullptr) {
-        ew = q0->elem_width;
-        es = q0->elem_signed;
-        estr = q0->elem_string;
-        eis_h = q0->elem_is_handle;
-        emax = q0->elem_max_bound;
-        ekind = q0->elem_kind;
-        eoffs = q0->elem_handle_offsets;
-        ekinds = q0->elem_handle_kinds;
+      if (const auto* da_m = LookupPreponedDynArray(state, h, allow_prep); da_m != nullptr) {
+        ew = da_m->elem_width;
+        es = da_m->elem_signed;
+        e4s = da_m->elem_four_state;
+        estr = da_m->elem_string;
+        eis_h = da_m->elem_is_handle;
+        emax = da_m->elem_max_bound;
+        ekind = da_m->elem_kind;
+        eoffs = da_m->elem_handle_offsets;
+        ekinds = da_m->elem_handle_kinds;
       }
-      const uint32_t new_h = hvl_heap.AllocQueue(ew, es, estr, 0u, eis_h, std::move(eoffs), emax,
-                                                 ekind, std::move(ekinds));
-      // Re-fetch source queue after AllocQueue (vector growth may reallocate).
-      const auto* q = LookupPreponedQueue(state, h, allow_prep);
-      auto* dst_q = hvl_heap.GetQueue(new_h);
-      if (q && dst_q && lo_v.logic.IsKnown() && hi_v.logic.IsKnown()) {
-        const auto n = static_cast<int64_t>(q->elems.size());
-        const int64_t lo = std::max<int64_t>(
-            0, static_cast<int64_t>(lo_v.logic.Resize(64, true).ToU64().value_or(0)));
-        const int64_t hi = std::min<int64_t>(
-            n - 1, static_cast<int64_t>(hi_v.logic.Resize(64, true).ToU64().value_or(0)));
-        for (int64_t i = lo; i <= hi; ++i) {
-          dst_q->elems.push_back(q->elems[static_cast<size_t>(i)]);
+      const uint32_t new_h =
+          hvl_heap.AllocDynArray(ew, es, estr, 0u, e4s, 0, false, eis_h, std::move(eoffs), emax,
+                                 ekind, std::move(ekinds));
+      if (new_h == 0u) {
+        ReportHeapLimitIfExceeded();
+      }
+      const auto* da = LookupPreponedDynArray(state, h, allow_prep);
+      auto* dst_da = hvl_heap.GetDynArray(new_h);
+      if (da != nullptr && dst_da != nullptr && !da->elems.empty() && lo_v.logic.IsKnown() &&
+          hi_v.logic.IsKnown()) {
+        const auto n = static_cast<int64_t>(da->elems.size());
+        const int64_t bound_lo = da->index_lo;
+        const int64_t bound_hi = da->index_lo + n - 1;
+        const int64_t a = static_cast<int64_t>(
+            lo_v.logic.Resize(64, lo_v.logic.IsSigned()).ToU64().value_or(0));
+        const int64_t b = static_cast<int64_t>(
+            hi_v.logic.Resize(64, hi_v.logic.IsSigned()).ToU64().value_or(0));
+        if (da->index_descending) {
+          const int64_t start_i = std::min<int64_t>(bound_hi, a);
+          const int64_t end_i = std::max<int64_t>(bound_lo, b);
+          for (int64_t i = start_i; i >= end_i; --i) {
+            if (const auto pos = da->ResolveIndex(i); pos.has_value()) {
+              if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(da->elems[*pos]))) {
+                break;
+              }
+              dst_da->elems.push_back(da->elems[*pos]);
+            }
+          }
+        } else {
+          const int64_t start_i = std::max<int64_t>(bound_lo, a);
+          const int64_t end_i = std::min<int64_t>(bound_hi, b);
+          for (int64_t i = start_i; i <= end_i; ++i) {
+            if (const auto pos = da->ResolveIndex(i); pos.has_value()) {
+              if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(da->elems[*pos]))) {
+                break;
+              }
+              dst_da->elems.push_back(da->elems[*pos]);
+            }
+          }
         }
       }
       return EvalVal{.is_string = false,
                      .logic = Logic4::FromU64(64, new_h, false),
-                     .runtime_hvl_kind = ir::HvlKind::kQueue};
+                     .runtime_hvl_kind = ir::HvlKind::kDynArray};
     }
+    const EvalVal lo_v =
+        EvalQueueIndex(design, state, h, *mc.args[0], locals, now, rec_depth + 1, allow_prep);
+    const EvalVal hi_v =
+        EvalQueueIndex(design, state, h, *mc.args[1], locals, now, rec_depth + 1, allow_prep);
+    uint32_t ew = 32u;
+    bool es = false;
+    bool e4s = false;
+    bool estr = false;
+    bool eis_h = false;
+    uint32_t emax = 0u;
+    ir::HvlKind ekind = ir::HvlKind::kNone;
+    std::vector<uint32_t> eoffs;
+    std::vector<ir::HvlKind> ekinds;
+    if (const auto* q0 = LookupPreponedQueue(state, h, allow_prep); q0 != nullptr) {
+      ew = q0->elem_width;
+      es = q0->elem_signed;
+      e4s = q0->elem_four_state;
+      estr = q0->elem_string;
+      eis_h = q0->elem_is_handle;
+      emax = q0->elem_max_bound;
+      ekind = q0->elem_kind;
+      eoffs = q0->elem_handle_offsets;
+      ekinds = q0->elem_handle_kinds;
+    }
+    const uint32_t new_h = hvl_heap.AllocQueue(ew, es, estr, 0u, eis_h, std::move(eoffs), emax,
+                                               ekind, std::move(ekinds), e4s);
+    if (new_h == 0u) {
+      ReportHeapLimitIfExceeded();
+    }
+    // Re-fetch source queue after AllocQueue (vector growth may reallocate).
+    const auto* q = LookupPreponedQueue(state, h, allow_prep);
+    auto* dst_q = hvl_heap.GetQueue(new_h);
+    if (q != nullptr && dst_q != nullptr && lo_v.logic.IsKnown() && hi_v.logic.IsKnown()) {
+      const auto n = static_cast<int64_t>(q->elems.size());
+      const int64_t lo = std::max<int64_t>(
+          0, static_cast<int64_t>(
+                 lo_v.logic.Resize(64, lo_v.logic.IsSigned()).ToU64().value_or(0)));
+      const int64_t hi = std::min<int64_t>(
+          n - 1, static_cast<int64_t>(
+                     hi_v.logic.Resize(64, hi_v.logic.IsSigned()).ToU64().value_or(0)));
+      for (int64_t i = lo; i <= hi; ++i) {
+        const HvlValue& ev = q->elems[static_cast<size_t>(i)];
+        if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(ev))) {
+          break;
+        }
+        dst_q->elems.push_back(ev);
+      }
+    }
+    return EvalVal{.is_string = false,
+                   .logic = Logic4::FromU64(64, new_h, false),
+                   .runtime_hvl_kind = ir::HvlKind::kQueue};
+  }
+
+  // Queue methods (`pop_front`, `pop_back`, IEEE 1800-2023 §7.10)
+  if (rkind == ir::HvlKind::kQueue) {
     if ((mc.method == "pop_front" || mc.method == "pop_back") &&
         IsConstRefExpr(mc.receiver.get())) {
       return scalar(Logic4::Zero(32, true));
@@ -751,25 +857,27 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
         target_sub_id = mit->second;
       }
     }
-  } else if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
-    if (auto rng_res =
-            TryEvalObjectRngMethodExpr(design, state, ObjectId(h), mc, locals, now, rec_depth);
-        rng_res.has_value()) {
-      return std::move(*rng_res);
-    }
-    // OOP Class method call (static if non-virtual per IEEE §8.20, else dynamic via vtable).
-    if (mc.static_subprogram_id.has_value()) {
-      target_sub_id = *mc.static_subprogram_id;
-      target_this = ObjectId(h);
-    } else {
-      const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
-      if (const auto mit = cdef.vtable.find(mc.method); mit != cdef.vtable.end()) {
-        target_sub_id = mit->second;
-        target_this = ObjectId(h);
+  } else if (detail::CanBeClassObjectKind(rkind) && !recv.is_string && !recv.is_real) {
+    if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
+      if (auto rng_res =
+              TryEvalObjectRngMethodExpr(design, state, ObjectId(h), mc, locals, now, rec_depth);
+          rng_res.has_value()) {
+        return std::move(*rng_res);
       }
+      // OOP Class method call (static if non-virtual per IEEE §8.20, else dynamic via vtable).
+      if (mc.static_subprogram_id.has_value()) {
+        target_sub_id = *mc.static_subprogram_id;
+        target_this = ObjectId(h);
+      } else {
+        const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+        if (const auto mit = cdef.vtable.find(mc.method); mit != cdef.vtable.end()) {
+          target_sub_id = mit->second;
+          target_this = ObjectId(h);
+        }
+      }
+    } else if (rkind == ir::HvlKind::kClassObject && h == 0u) {
+      ReportNullHandleDeref("calling method", mc.method, mc.receiver->loc);
     }
-  } else if (rkind == ir::HvlKind::kClassObject && h == 0u) {
-    ReportNullHandleDeref("calling method", mc.method, mc.receiver->loc);
   }
 
   if (target_sub_id.has_value() && *target_sub_id < design.subprograms.size()) {
@@ -780,10 +888,93 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
       return scalar(Logic4::AllX(32));
     }
     return EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &mc.arg_lvals,
-                                  target_this);
+                                  target_this, {}, /*args_pre_marshaled=*/true);
   }
 
   return scalar(Logic4::Zero(32, true));
 }
 
+Kernel::Impl::MarshaledSubprogramCall Kernel::Impl::BuildMarshaledSubprogramCall(
+    const ir::SimDesign& design, const StateBuffer& state, uint32_t sub_id,
+    const std::vector<ir::IrExprPtr>& raw_args, const std::vector<Logic4>& caller_locals,
+    uint64_t now, uint32_t rec_depth) {
+  MarshaledSubprogramCall out;
+  out.call.subprogram_id = sub_id;
+  if (sub_id >= design.subprograms.size()) {
+    return out;
+  }
+  const ir::SimSubprogram& sub = design.subprograms[sub_id];
+  out.call.args.reserve(raw_args.size());
+  out.arg_hvl_kinds.reserve(raw_args.size());
+  for (size_t i = 0u; i < raw_args.size(); ++i) {
+    const ir::IrExprPtr& a = raw_args[i];
+    if (a == nullptr) {
+      out.call.args.push_back(std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(32u, true)},
+                     .loc = SourceLoc::Unknown()}));
+      out.arg_hvl_kinds.push_back(ir::HvlKind::kNone);
+      continue;
+    }
+    const ir::SubprogramArgMeta* am = (i < sub.args.size()) ? &sub.args[i] : nullptr;
+    const ir::LocalSlotMeta* lm = (am != nullptr && am->local_slot < sub.locals.size())
+                                      ? &sub.locals[am->local_slot]
+                                      : nullptr;
+    if (am != nullptr && !NeedsArgumentValue(am->dir, *a)) {
+      out.call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ConstExpr{.value = Logic4::Zero(am->width, am->is_signed)}, .loc = a->loc}));
+      out.arg_hvl_kinds.push_back(ir::HvlKind::kNone);
+      continue;
+    }
+    const bool is_non_ref_seq =
+        (am != nullptr && am->dir != ir::ArgDir::kRef && lm != nullptr &&
+         (lm->hvl_kind == ir::HvlKind::kQueue || lm->hvl_kind == ir::HvlKind::kDynArray));
+    if (is_non_ref_seq) {
+      if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&a->node); ar != nullptr) {
+        const ArrayId ra = ResolveActiveArray(ar->array);
+        if (ra.IsValid() && ra.Index() < design.arrays.size() &&
+            ar->indices.size() < design.arrays[ra.Index()].dims.size()) {
+          Logic4 h = MarshalFixedArrayToContainer(design, state, *ar, *lm, caller_locals, now,
+                                                  rec_depth + 1u);
+          out.call.args.push_back(std::make_unique<ir::IrExpr>(
+              ir::IrExpr{.node = ir::ConstExpr{.value = std::move(h)}, .loc = a->loc}));
+          out.arg_hvl_kinds.push_back(lm->hvl_kind);
+          if (ShouldHaltExecution()) {
+            break;
+          }
+          continue;
+        }
+      }
+    }
+    const std::optional<uint32_t> ctx_w =
+        (am != nullptr) ? std::optional<uint32_t>(am->width) : std::nullopt;
+    const EvalVal av = EvalExpr(design, state, *a, caller_locals, now, rec_depth + 1u, ctx_w);
+    if (ShouldHaltExecution()) {
+      break;
+    }
+    const ir::HvlKind actual_hk = ResolveReceiverHvlKind(design, av, *a);
+    if (av.is_string) {
+      out.call.args.push_back(std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::StringConstExpr{.value = av.str}, .loc = a->loc}));
+      out.arg_hvl_kinds.push_back(ir::HvlKind::kString);
+    } else if (am != nullptr && am->dir != ir::ArgDir::kRef && lm != nullptr &&
+               (lm->hvl_kind == ir::HvlKind::kAssocArray || lm->hvl_kind == ir::HvlKind::kQueue ||
+                lm->hvl_kind == ir::HvlKind::kDynArray)) {
+      Logic4 converted =
+          CloneContainerIfNeeded(lm->hvl_kind, actual_hk, av.logic, lm->queue_capacity,
+                                 detail::FixedArrayBoundsOf(*lm), 0u, lm->hvl_elem_four_state);
+      out.call.args.push_back(std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ConstExpr{.value = std::move(converted)}, .loc = a->loc}));
+      out.arg_hvl_kinds.push_back(lm->hvl_kind);
+      if (ShouldHaltExecution()) {
+        break;
+      }
+    } else {
+      out.call.args.push_back(std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ConstExpr{.value = av.logic, .is_real = av.is_real},
+                     .loc = a->loc}));
+      out.arg_hvl_kinds.push_back(actual_hk);
+    }
+  }
+  return out;
+}
 }  // namespace svpp::sim

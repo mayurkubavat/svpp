@@ -98,6 +98,7 @@ struct MailboxSlot {
 struct QueueSlot {
   uint32_t elem_width = 32;     ///< Element bit-width for integral elements.
   bool elem_signed = true;      ///< Signedness for integral elements.
+  bool elem_four_state = false; ///< True when integral elements default-initialize to X.
   bool elem_string = false;     ///< True when elements are SystemVerilog strings.
   bool elem_is_handle = false;  ///< True when elements store HVL object/container handles.
   uint32_t max_bound = 0;       ///< Maximum queue length (`0` means unbounded).
@@ -149,6 +150,7 @@ struct QueueSlot {
 struct DynArraySlot {
   uint32_t elem_width = 32;     ///< Element bit-width for integral elements.
   bool elem_signed = true;      ///< Signedness for integral elements.
+  bool elem_four_state = false; ///< True when integral elements default-initialize to X.
   bool elem_string = false;     ///< True when elements are SystemVerilog strings.
   bool elem_is_handle = false;  ///< True when elements store HVL handles.
   uint32_t elem_max_bound = 0;  ///< Inner queue bound plus one for nested queues (`0` = unbounded).
@@ -188,7 +190,11 @@ struct AssocArraySlot {
   bool elem_string = false;      ///< True when values are SystemVerilog strings.
   bool elem_is_handle = false;   ///< True when values store HVL handles.
   bool key_is_handle = false;    ///< True when keys store HVL handles.
+  bool elem_fixed_is_handle = false;  ///< True when inner fixed-array elements are HVL handles.
   uint32_t elem_max_bound = 0;  ///< Inner queue bound plus one for nested queues (`0` = unbounded).
+  uint32_t elem_fixed_size = 0;       ///< Inner fixed-array element count (`0` = scalar/non-fixed).
+  int64_t elem_fixed_lo = 0;          ///< Inner fixed-array lowest declared index bound.
+  bool elem_fixed_descending = false; ///< True when inner fixed-array range is descending.
   ir::HvlKind elem_kind = ir::HvlKind::kNone;  ///< Inner container kind for nested containers.
   std::vector<uint32_t>
       elem_handle_offsets;  ///< Bit offsets of handle subfields inside packed elements.
@@ -320,7 +326,8 @@ class HvlHeap {
                                     std::vector<uint32_t> elem_handle_offsets = {},
                                     uint32_t elem_max_bound = 0,
                                     ir::HvlKind elem_kind = ir::HvlKind::kNone,
-                                    std::vector<ir::HvlKind> elem_handle_kinds = {});
+                                    std::vector<ir::HvlKind> elem_handle_kinds = {},
+                                    bool elem_four_state = false);
 
   /// @brief Looks up a mutable `QueueSlot` by 1-based handle.
   /// @param handle 1-based queue handle.
@@ -389,7 +396,15 @@ class HvlHeap {
                                          std::vector<ir::HvlKind> elem_handle_kinds = {},
                                          uint32_t key_width = 0, bool key_signed = true,
                                          bool elem_four_state = false,
-                                         std::optional<Logic4> elem_default_val = std::nullopt);
+                                         std::optional<Logic4> elem_default_val = std::nullopt,
+                                         uint32_t elem_fixed_size = 0, int64_t elem_fixed_lo = 0,
+                                         bool elem_fixed_descending = false,
+                                         bool elem_fixed_is_handle = false);
+
+  /// @brief Lazily allocates a fixed-size inner `DynArraySlot` for an assoc-of-fixed-array entry.
+  /// @param assoc_handle 1-based associative array handle whose `elem_fixed_size > 0`.
+  /// @return 1-based dynamic array handle, or `0` on failure / non-fixed assoc array.
+  [[nodiscard]] uint32_t AllocAssocElemFixedArray(uint32_t assoc_handle);
 
   /// @brief Looks up a mutable `AssocArraySlot` by 1-based handle.
   /// @param handle 1-based associative array handle.

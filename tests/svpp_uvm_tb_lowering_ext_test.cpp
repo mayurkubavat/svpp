@@ -1876,4 +1876,1229 @@ endmodule
   EXPECT_EQ(res->stdout_text, "X=42 LOC=35 LEAK=0\n");
 }
 
+TEST(UvmTbLoweringTest, ParameterizedClassScopedTypedefBasicAndPkg) {
+  constexpr std::string_view kSv = R"(
+package sc_pkg;
+  class C #(int W = 8);
+    typedef logic [W-1:0] vec_t;
+    typedef struct packed {
+      logic [W-1:0] hi;
+      logic [W-1:0] lo;
+    } pkt_t;
+    typedef struct {
+      logic [W-1:0] data;
+      int tag;
+    } upkt_t;
+    typedef enum logic [W-1:0] { E_A = 1, E_B = 2 } e_t;
+    typedef logic [W-1:0] arr_t [4];
+  endclass
+endpackage
+
+class UnitC #(int W = 8);
+  typedef logic [W-1:0] vec_t;
+  typedef struct packed {
+    logic [W-1:0] hi;
+    logic [W-1:0] lo;
+  } pkt_t;
+  typedef enum logic [W-1:0] { U_A = 1, U_B = 2 } e_t;
+  typedef logic [W-1:0] arr_t [4];
+endclass
+
+module sub #(parameter int M = 8);
+  sc_pkg::C#(M)::vec_t mv;
+  int bw;
+  int masked;
+  initial begin
+    mv = 32'hFFFF_FFFF;
+    bw = $bits(mv);
+    masked = mv;
+  end
+endmodule
+
+module top;
+  sub #(10) u_sub();
+
+  function automatic UnitC#(16)::vec_t mask_fn(UnitC#(16)::vec_t x);
+    return x;
+  endfunction
+
+  initial begin
+    automatic UnitC#(16)::vec_t v16;
+    automatic sc_pkg::C#(24)::vec_t v24;
+    automatic UnitC#(12)::pkt_t p12;
+    automatic sc_pkg::C#(16)::upkt_t u16;
+    automatic UnitC#(8)::e_t e8;
+    automatic UnitC#(16)::arr_t a16;
+    automatic UnitC#(16)::vec_t fn_out;
+    automatic UnitC#(12)::vec_t cast_out;
+    #1;
+    v16 = 32'h0001_ABCD;
+    v24 = 32'hFF12_3456;
+    p12.hi = 12'hA55;
+    p12.lo = 12'h3CC;
+    u16.data = 16'hBEEF;
+    u16.tag = 42;
+    e8 = UnitC#(8)::e_t'(2);
+    a16[0] = 16'h1234;
+    a16[3] = 16'h5678;
+    fn_out = mask_fn(16'hCAFE);
+    cast_out = UnitC#(12)::vec_t'(32'h12345);
+    $display("V16=%0d:%0h V24=%0d:%0h P12=%0d:%0h:%0h U16=%0h:%0d",
+             $bits(v16), v16, $bits(v24), v24, $bits(p12), p12.hi, p12.lo, u16.data, u16.tag);
+    $display("E8=%0d:%0d A16=%0d:%0d:%0h:%0h SUB=%0d:%0h FN=%0h CAST=%0h",
+             $bits(e8), e8, $size(a16), $bits(a16[0]), a16[0], a16[3],
+             u_sub.bw, u_sub.masked, fn_out, cast_out);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("param_cls_scoped_typedef_basic.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text,
+            "V16=16:abcd V24=24:123456 P12=24:a55:3cc U16=beef:42\n"
+            "E8=8:2 A16=4:16:1234:5678 SUB=10:3ff FN=cafe CAST=345\n");
+}
+
+TEST(UvmTbLoweringTest, MultiSegmentClassScopedTypedefAndGenerate) {
+  constexpr std::string_view kSv = R"(
+package mseg_pkg;
+  class Helper #(int K = 4);
+    typedef logic [K-1:0] word_t;
+  endclass
+
+  class Outer #(int W = 4);
+    class Inner #(int N = 8);
+      typedef logic [N-1:0] inner_vec_t;
+      typedef struct packed {
+        logic [N-1:0] v;
+        logic flag;
+      } inner_pkt_t;
+    endclass
+    typedef Helper#(W) helper_t;
+  endclass
+
+  class Base #(int W = 8);
+    typedef logic [W-1:0] base_vec_t;
+  endclass
+
+  class Derived #(int W = 8) extends Base#(W);
+  endclass
+endpackage
+
+module top;
+  int gen_bw[2];
+  int gen_val[2];
+  genvar g;
+  generate
+    for (g = 0; g < 2; g = g + 1) begin : gen_b
+      localparam int GW = (g + 1) * 8;
+      mseg_pkg::Outer#(4)::Inner#(GW)::inner_vec_t gv;
+      initial begin
+        gv = 32'hFFFF_FFFF;
+        gen_bw[g] = $bits(gv);
+        gen_val[g] = gv;
+      end
+    end
+  endgenerate
+
+  initial begin
+    automatic mseg_pkg::Outer#(4)::Inner#(12)::inner_vec_t iv;
+    automatic mseg_pkg::Outer#(4)::Inner#(16)::inner_pkt_t ip;
+    automatic mseg_pkg::Outer#(20)::helper_t::word_t hw;
+    automatic mseg_pkg::Derived#(16)::base_vec_t dv;
+    #1;
+    iv = 32'hFFFF;
+    ip.v = 16'h1A2B;
+    ip.flag = 1'b1;
+    hw = 32'hFF_FFFF;
+    dv = 32'h12_3456;
+    $display("IV=%0d:%0h IP=%0d:%0h:%0d HW=%0d:%0h DV=%0d:%0h GEN=%0d:%0h,%0d:%0h",
+             $bits(iv), iv, $bits(ip), ip.v, ip.flag, $bits(hw), hw, $bits(dv), dv,
+             gen_bw[0], gen_val[0], gen_bw[1], gen_val[1]);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("multi_seg_cls_scoped_typedef_gen.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text,
+            "IV=12:fff IP=17:1a2b:1 HW=20:fffff DV=16:3456 GEN=8:ff,16:ffff\n");
+}
+
+TEST(UvmTbLoweringTest, PackageTypedefAliasesChainedCrossPkgAndIsolation) {
+  constexpr std::string_view kSv = R"(
+package alias_a_pkg;
+  localparam int W = 12;
+  typedef logic [W-1:0] vec_t;
+  typedef vec_t vec_b_t;
+  typedef vec_b_t vec_c_t;
+  typedef struct packed {
+    logic [7:0] a;
+    logic [7:0] b;
+  } pkt_t;
+  typedef pkt_t pkt_alias_t;
+  typedef enum logic [2:0] { S0 = 3'd1, S1 = 3'd5 } state_t;
+  typedef state_t state_alias_t;
+  typedef logic [7:0] row_t [3];
+  typedef row_t row_alias_t;
+
+  class Box #(int N = 8);
+    typedef logic [N-1:0] elem_t;
+  endclass
+endpackage
+
+package alias_b_pkg;
+  import alias_a_pkg::*;
+  typedef vec_c_t x_vec_t;
+  typedef pkt_alias_t x_pkt_t;
+  typedef state_alias_t x_state_t;
+  typedef row_alias_t x_row_t;
+  typedef alias_a_pkg::Box#(20)::elem_t x_box_t;
+  typedef x_box_t x_box_alias_t;
+endpackage
+
+module imp_user;
+  import alias_b_pkg::*;
+  int ub_pkt_bits;
+  int ub_box_bits;
+  int ub_a;
+  initial begin
+    automatic x_pkt_t p;
+    automatic x_box_alias_t b;
+    p.a = 8'h5A;
+    p.b = 8'hC3;
+    b = 20'hABCDE;
+    ub_pkt_bits = $bits(p);
+    ub_box_bits = $bits(b);
+    ub_a = p.a;
+  end
+endmodule
+
+module top;
+  // Shadowing names inside caller must NOT leak into alias_b_pkg typedef chasing.
+  localparam int W = 32;
+  typedef logic [31:0] vec_c_t;
+  typedef int pkt_t;
+
+  imp_user u_imp();
+
+  initial begin
+    typedef int vec_t;
+    automatic alias_b_pkg::x_vec_t xv;
+    automatic alias_b_pkg::x_pkt_t xp;
+    automatic alias_b_pkg::x_state_t xs;
+    automatic alias_b_pkg::x_row_t xr;
+    automatic alias_b_pkg::x_box_alias_t xb;
+    #1;
+    xv = 32'h12345;
+    xp.a = 8'hAB;
+    xp.b = 8'hCD;
+    xs = alias_a_pkg::S1;
+    xr[2] = 8'h7E;
+    xb = 32'h12_3456;
+    $display("XV=%0d:%0h XP=%0d:%0h:%0h XS=%0d:%0d XR=%0d:%0d:%0h XB=%0d:%0h IMP=%0d:%0d:%0h",
+             $bits(xv), xv, $bits(xp), xp.a, xp.b, $bits(xs), xs,
+             $size(xr), $bits(xr[0]), xr[2], $bits(xb), xb,
+             u_imp.ub_pkt_bits, u_imp.ub_box_bits, u_imp.ub_a);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("pkg_typedef_aliases_cross_pkg.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text,
+            "XV=12:345 XP=16:ab:cd XS=3:5 XR=3:8:7e XB=20:23456 IMP=16:20:5a\n");
+}
+
+TEST(UvmTbLoweringTest, ModuleTypedefAndClassTypedefGenBlockIsolation) {
+  constexpr std::string_view kSv = R"(
+module top;
+  localparam int W = 8;
+  typedef logic [W-1:0] base_t;
+  typedef base_t alias_t;
+
+  class LocalC;
+    typedef logic [W-1:0] c_vec_t;
+    typedef logic [7:0] c_arr_t [W];
+  endclass
+
+  int r_alias_bits;
+  int r_cvec_bits;
+  int r_carr_sz;
+
+  generate
+    if (1) begin : g_shadow
+      localparam int W = 24;
+      initial begin
+        typedef logic [31:0] base_t;
+        automatic alias_t a;
+        automatic LocalC::c_vec_t cv;
+        automatic LocalC::c_arr_t ca;
+        a = 32'hFFFF;
+        cv = 32'hFFFF;
+        r_alias_bits = $bits(a);
+        r_cvec_bits = $bits(cv);
+        r_carr_sz = $size(ca);
+      end
+    end
+  endgenerate
+
+  initial begin
+    #1;
+    $display("AB=%0d CV=%0d CA=%0d", r_alias_bits, r_cvec_bits, r_carr_sz);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("mod_td_cls_td_gen_iso.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "AB=8 CV=8 CA=8\n");
+}
+
+TEST(UvmTbLoweringTest, ModuleImportPrecedenceAndLocalClassShadowsWildcard) {
+  constexpr std::string_view kSv = R"(
+package imp_a_pkg;
+  typedef logic [7:0] t;
+  typedef logic [7:0] C;
+endpackage
+
+package imp_b_pkg;
+  typedef logic [15:0] t;
+endpackage
+
+module m_exp_after_wild;
+  import imp_a_pkg::*;
+  import imp_b_pkg::t;
+  int bw;
+  initial begin
+    automatic t v;
+    bw = $bits(v);
+  end
+endmodule
+
+module m_wild_after_exp;
+  import imp_b_pkg::t;
+  import imp_a_pkg::*;
+  int bw;
+  initial begin
+    automatic t v;
+    bw = $bits(v);
+  end
+endmodule
+
+module m_local_cls_shadow;
+  import imp_a_pkg::*;
+  class C #(int W = 8);
+    static function int get_w();
+      return W;
+    endfunction
+  endclass
+  int w_def;
+  int w_spec;
+  initial begin
+    automatic C h0;
+    automatic C#(12) h1;
+    h0 = new();
+    h1 = new();
+    w_def = h0.get_w();
+    w_spec = h1.get_w();
+  end
+endmodule
+
+module top;
+  m_exp_after_wild u1();
+  m_wild_after_exp u2();
+  m_local_cls_shadow u3();
+  initial begin
+    #1;
+    $display("E1=%0d E2=%0d C0=%0d C1=%0d", u1.bw, u2.bw, u3.w_def, u3.w_spec);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("mod_imp_prec_cls_shadow.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "E1=16 E2=16 C0=8 C1=12\n");
+}
+
+TEST(UvmTbLoweringTest, PackageExportStarStarReexportedClassScopedTypedef) {
+  constexpr std::string_view kSv = R"(
+package exp_a_pkg;
+  class Box #(int W = 8);
+    typedef logic [W-1:0] vec_t;
+  endclass
+  typedef Box#(16)::vec_t box_t;
+  typedef box_t box_alias_t;
+endpackage
+
+package exp_b_pkg;
+  import exp_a_pkg::*;
+  export *::*;
+endpackage
+
+module top;
+  initial begin
+    automatic exp_b_pkg::box_t b1;
+    automatic exp_b_pkg::box_alias_t b2;
+    b1 = 32'h0001_ABCD;
+    b2 = 32'h00FF_5678;
+    $display("B1=%0d:%0h B2=%0d:%0h", $bits(b1), b1, $bits(b2), b2);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("pkg_export_star_cls_td.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "B1=16:abcd B2=16:5678\n");
+}
+
+TEST(UvmTbLoweringTest, ChainedClassUnpackedArrayTypedefs) {
+  constexpr std::string_view kSv = R"(
+class MatC #(int W = 8);
+  typedef logic [W-1:0] row_t [4];
+  typedef row_t mat_t [2];
+endclass
+
+class Holder;
+  MatC#(16)::mat_t f;
+endclass
+
+module top;
+  MatC#(16)::mat_t m_sig;
+  initial begin
+    automatic Holder h;
+    h = new();
+    m_sig[1][3] = 16'hABCD;
+    h.f[0][2] = 16'h4321;
+    h.f[1][3] = 16'h9876;
+    $display("MBITS=%0d S1=%0d S2=%0d EW=%0d MV=%0h HS1=%0d HS2=%0d HF=%0h,%0h",
+             $bits(m_sig), $size(m_sig, 1), $size(m_sig, 2), $bits(m_sig[0][0]), m_sig[1][3],
+             $size(h.f, 1), $size(h.f, 2), h.f[0][2], h.f[1][3]);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("chained_cls_unpacked_arr_td.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "MBITS=128 S1=2 S2=4 EW=16 MV=abcd HS1=2 HS2=4 HF=4321,9876\n");
+}
+
+TEST(UvmTbLoweringTest, PkgClassStructAliasDefaultAndMultiHopClassArrayTypedef) {
+  constexpr std::string_view kSv = R"(
+package st_cls_pkg;
+  class C #(int W = 8);
+    typedef struct {
+      logic [W-1:0] data;
+      int tag = 42;
+    } base_s;
+    typedef base_s alias_s;
+  endclass
+endpackage
+
+package hijacker_pkg;
+  class Helper #(int W = 8);
+    typedef logic [W-1:0] arr_t [9];
+  endclass
+endpackage
+
+package arr_hop_pkg;
+  class Helper #(int W = 8);
+    typedef logic [W-1:0] arr_t [3];
+  endclass
+  class Outer #(int W = 8);
+    typedef Helper#(W) helper_t;
+    typedef helper_t::arr_t outer_arr_t;
+    typedef Helper#(W)::arr_t direct_arr_t;
+  endclass
+endpackage
+
+module top;
+  class Helper #(int W = 8);
+    typedef logic [W-1:0] arr_t [7];
+  endclass
+  initial begin
+    import hijacker_pkg::*;
+    automatic st_cls_pkg::C#(16)::alias_s s;
+    automatic arr_hop_pkg::Outer#(16)::outer_arr_t oa;
+    automatic arr_hop_pkg::Outer#(16)::direct_arr_t da;
+    s.data = 16'hCAFE;
+    oa[0] = 16'h1111;
+    oa[2] = 16'h3333;
+    da[0] = 16'h4444;
+    da[2] = 16'h6666;
+    $display("ST=%0d:%0h:%0d OA=%0d:%0d:%0h:%0h DA=%0d:%0d:%0h:%0h",
+             $bits(s.data), s.data, s.tag, $size(oa), $bits(oa[0]), oa[0], oa[2],
+             $size(da), $bits(da[0]), da[0], da[2]);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("pkg_cls_struct_alias_and_hop_arr.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "ST=16:cafe:42 OA=3:16:1111:3333 DA=3:16:4444:6666\n");
+}
+
+TEST(UvmTbLoweringTest, UnitTypedefVsUnimportedPkgClassAndModImportClassShadow) {
+  constexpr std::string_view kSv = R"(
+package unused_pkg;
+  class item_t;
+    int v;
+  endclass
+endpackage
+
+package used_cls_pkg;
+  class item_t;
+    int v;
+    function new();
+      v = 99;
+    endfunction
+  endclass
+
+  function int pkg_fn_v();
+    automatic item_t h;
+    h = new();
+    return h.v;
+  endfunction
+endpackage
+
+typedef logic [15:0] item_t;
+
+class Outer;
+  class item_t;
+    int v;
+    function new();
+      v = 55;
+    endfunction
+  endclass
+  static function int get_nested();
+    automatic item_t h;
+    h = new();
+    return h.v;
+  endfunction
+endclass
+
+module m_unit_td;
+  int bw;
+  int val;
+  initial begin
+    automatic item_t x;
+    x = 32'h0001_ABCD;
+    bw = $bits(x);
+    val = x;
+  end
+endmodule
+
+module m_imp_cls;
+  import used_cls_pkg::*;
+  int cv;
+  initial begin
+    automatic item_t h;
+    h = new();
+    cv = h.v;
+  end
+endmodule
+
+module m_local_imp_cls;
+  int lv;
+  initial begin
+    import used_cls_pkg::*;
+    automatic item_t h;
+    h = new();
+    lv = h.v;
+  end
+endmodule
+
+module m_mod_cls_sibling;
+  class item_t;
+    int v;
+    function new();
+      v = 66;
+    endfunction
+  endclass
+  class Worker #(type T = item_t);
+    static item_t s;
+    static function int get_sib();
+      automatic T h;
+      h = new();
+      s = new();
+      return h.v + s.v;
+    endfunction
+  endclass
+  int sv;
+  initial begin
+    sv = Worker::get_sib();
+  end
+endmodule
+
+module top;
+  m_unit_td u1();
+  m_imp_cls u2();
+  m_local_imp_cls u3();
+  m_mod_cls_sibling u4();
+  int pv;
+  int nv;
+  initial begin
+    #1;
+    pv = used_cls_pkg::pkg_fn_v();
+    nv = Outer::get_nested();
+    $display("BW=%0d VAL=%0h CV=%0d PV=%0d LV=%0d NV=%0d SV=%0d",
+             u1.bw, u1.val, u2.cv, pv, u3.lv, nv, u4.sv);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("unit_td_vs_unimported_cls_and_imp.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "BW=16 VAL=abcd CV=99 PV=99 LV=99 NV=55 SV=132\n");
+}
+
+TEST(UvmTbLoweringTest, InnerClassShadowsModulePkgAndBlockTypedefs) {
+  constexpr std::string_view kSv = R"(
+package blk_cls_pkg;
+  class item_t;
+    int v;
+    function new();
+      v = 51;
+    endfunction
+  endclass
+endpackage
+
+package pkg_shadow;
+  typedef logic [15:0] item_t;
+  class PkgOuter;
+    class item_t;
+      int v;
+      function new();
+        v = 41;
+      endfunction
+    endclass
+    static function int get_v();
+      automatic item_t h;
+      h = new();
+      return h.v;
+    endfunction
+  endclass
+  function int get_td_bits();
+    automatic item_t x;
+    return $bits(x);
+  endfunction
+endpackage
+
+module top;
+  typedef logic [15:0] item_t;
+  class ModOuter;
+    class item_t;
+      int v;
+      function new();
+        v = 31;
+      endfunction
+    endclass
+    static function int get_v();
+      automatic item_t h;
+      h = new();
+      return h.v;
+    endfunction
+  endclass
+
+  int bv;
+  initial begin
+    import blk_cls_pkg::*;
+    automatic item_t h;
+    h = new();
+    bv = h.v;
+  end
+
+  initial begin
+    automatic item_t mt;
+    #1;
+    $display("MV=%0d MB=%0d PV=%0d PB=%0d BV=%0d",
+             ModOuter::get_v(), $bits(mt), pkg_shadow::PkgOuter::get_v(),
+             pkg_shadow::get_td_bits(), bv);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("inner_cls_shadows_scope_typedefs.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "MV=31 MB=16 PV=41 PB=16 BV=51\n");
+}
+
+TEST(UvmTbLoweringTest, ParamClassTypedefAliasingPkgQualifiedStructDefaultInit) {
+  constexpr std::string_view kSv = R"(
+package types_pkg;
+  typedef struct {
+    logic [15:0] data;
+    int tag = 77;
+  } base_s;
+endpackage
+
+typedef struct {
+  logic [15:0] data;
+  int tag = 11;
+} my_s;
+
+class Wrap #(int W = 8);
+  typedef types_pkg::base_s my_s;
+  typedef struct {
+    logic [W-1:0] data;
+    int tag = 88;
+  } base_s;
+endclass
+
+package p_mid;
+  typedef int base_s;
+  typedef Wrap#(16)::base_s alias_s;
+  typedef Wrap::base_s alias_def_s;
+endpackage
+
+typedef Wrap#(16)::base_s unit_alias_s;
+
+class CallerUnit;
+  class Wrap #(int W = 8);
+    typedef struct {
+      logic [W-1:0] data;
+      int tag = 33;
+    } base_s;
+  endclass
+  typedef unit_alias_s my_s;
+  static function int get_tag();
+    automatic my_s s;
+    return s.tag;
+  endfunction
+endclass
+
+class ShadowWrap #(int W = 8);
+  typedef struct {
+    logic [W-1:0] data;
+    int tag = 44;
+  } base_s;
+endclass
+
+class CallerTd;
+  typedef ShadowWrap Wrap;
+  static function int get_tag();
+    automatic p_mid::alias_def_s s;
+    return s.tag;
+  endfunction
+endclass
+
+package shadow_pkg;
+  class Wrap #(int W = 8);
+    typedef struct {
+      logic [W-1:0] data;
+      int tag = 22;
+    } base_s;
+  endclass
+endpackage
+
+package caller_pkg;
+  class Caller;
+    class Wrap #(int W = 8);
+      typedef struct {
+        logic [W-1:0] data;
+        int tag = 33;
+      } base_s;
+    endclass
+    static function int get_tag();
+      automatic p_mid::alias_s s;
+      return s.tag;
+    endfunction
+  endclass
+endpackage
+
+module top;
+  int blk_imp_tag;
+  int blk_td_tag;
+  initial begin
+    import shadow_pkg::*;
+    typedef ShadowWrap Wrap;
+    automatic p_mid::alias_s bs;
+    automatic p_mid::alias_def_s bsd;
+    blk_imp_tag = bs.tag;
+    blk_td_tag = bsd.tag;
+  end
+
+  initial begin
+    automatic Wrap#(16)::my_s s1;
+    automatic p_mid::alias_s s2;
+    automatic my_s su;
+    automatic int ct;
+    automatic int td;
+    automatic int cu;
+    #1;
+    s1.data = 16'hBEEF;
+    s2.data = 16'hCAFE;
+    ct = caller_pkg::Caller::get_tag();
+    td = CallerTd::get_tag();
+    cu = CallerUnit::get_tag();
+    $display("S1=%0h:%0d S2=%0h:%0d SU=%0d CT=%0d TD=%0d CU=%0d BI=%0d BT=%0d",
+             s1.data, s1.tag, s2.data, s2.tag, su.tag, ct, td, cu, blk_imp_tag, blk_td_tag);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("param_cls_td_pkg_struct_default.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "S1=beef:77 S2=cafe:88 SU=11 CT=88 TD=88 CU=88 BI=88 BT=88\n");
+}
+
+TEST(UvmTbLoweringTest, PkgClassAndExplicitImportShadowWildcardTypedef) {
+  constexpr std::string_view kSv = R"(
+package p_wild;
+  typedef logic [15:0] item_t;
+endpackage
+
+package p_exp;
+  class item_t;
+    int v;
+    function new();
+      v = 71;
+    endfunction
+  endclass
+endpackage
+
+package p_local_cls;
+  import p_wild::*;
+  class item_t;
+    int v;
+    function new();
+      v = 61;
+    endfunction
+  endclass
+  function int get_v();
+    automatic item_t h;
+    h = new();
+    return h.v;
+  endfunction
+endpackage
+
+package p_exp_imp;
+  import p_wild::*;
+  import p_exp::item_t;
+  function int get_v();
+    automatic item_t h;
+    h = new();
+    return h.v;
+  endfunction
+endpackage
+
+package p_wild_only;
+  import p_wild::*;
+  function int get_bits();
+    automatic item_t x;
+    return $bits(x);
+  endfunction
+endpackage
+
+module top;
+  initial begin
+    $display("LC=%0d EI=%0d WB=%0d",
+             p_local_cls::get_v(), p_exp_imp::get_v(), p_wild_only::get_bits());
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("pkg_cls_exp_imp_shadow_wild_td.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "LC=61 EI=71 WB=16\n");
+}
+
+TEST(UvmTbLoweringTest, InnerNestedClassShadowsEnclosingClassTypedef) {
+  constexpr std::string_view kSv = R"(
+class Outer;
+  typedef logic [15:0] item_t;
+  class Inner;
+    class item_t;
+      int v;
+      function new();
+        v = 81;
+      endfunction
+    endclass
+    static function int get_v();
+      automatic item_t h;
+      h = new();
+      return h.v;
+    endfunction
+  endclass
+  static function int get_outer_bits();
+    automatic item_t x;
+    return $bits(x);
+  endfunction
+endclass
+
+module top;
+  initial begin
+    $display("IV=%0d OB=%0d", Outer::Inner::get_v(), Outer::get_outer_bits());
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("inner_nested_cls_shadows_enc_td.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "IV=81 OB=16\n");
+}
+
+TEST(UvmTbLoweringTest, ExplicitPkgAndUnitParameterizedOuterNestedClass) {
+  constexpr std::string_view kSv = R"(
+package nested_p;
+  class Inner;
+    int v;
+    function new();
+      v = 999;
+    endfunction
+  endclass
+  class Outer #(int N = 4);
+    class Inner;
+      int v;
+      function new();
+        v = 61;
+      endfunction
+    endclass
+    class PInner #(int M = 2);
+      int v;
+      function new();
+        v = M * 10 + 1;
+      endfunction
+    endclass
+  endclass
+endpackage
+
+class Inner;
+  int v;
+  function new();
+    v = 888;
+  endfunction
+endclass
+
+class UnitOuter #(int N = 4);
+  class Inner;
+    int v;
+    function new();
+      v = 72;
+    endfunction
+  endclass
+  class PInner #(int M = 2);
+    int v;
+    function new();
+      v = M * 10 + 2;
+    endfunction
+  endclass
+endclass
+
+module top;
+  initial begin
+    automatic nested_p::Outer#(6)::Inner hp;
+    automatic $unit::UnitOuter#(7)::Inner hu;
+    automatic UnitOuter#(8)::Inner ub;
+    automatic nested_p::Outer#(6)::PInner#(5) hpp;
+    automatic $unit::UnitOuter#(7)::PInner#(8) hup;
+    automatic nested_p::Inner tp;
+    automatic $unit::Inner tu;
+    hp = new();
+    hu = new();
+    ub = new();
+    hpp = new();
+    hup = new();
+    tp = new();
+    tu = new();
+    $display("HP=%0d HU=%0d UB=%0d HPP=%0d HUP=%0d TP=%0d TU=%0d",
+             hp.v, hu.v, ub.v, hpp.v, hup.v, tp.v, tu.v);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("explicit_pkg_unit_param_outer_nested.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "HP=61 HU=72 UB=72 HPP=51 HUP=82 TP=999 TU=888\n");
+}
+
+TEST(UvmTbLoweringTest, TypedefHopIsolatesCallerLocalFrameAndGenerateParams) {
+  constexpr std::string_view kSv = R"(
+package iso_param_pkg;
+  localparam int W = 12;
+  class Wrap #(int N = 8);
+    typedef struct {
+      logic [N-1:0] data;
+      int tag = N + 100;
+    } struct_t;
+  endclass
+  class Helper #(int N = 8);
+    typedef logic [7:0] arr_t [N];
+  endclass
+  typedef Wrap#(W)::struct_t pkg_s_t;
+  typedef Helper#(W)::arr_t pkg_a_t;
+endpackage
+
+module top;
+  localparam int W = 6;
+  typedef iso_param_pkg::Wrap#(W)::struct_t mod_s_t;
+  typedef iso_param_pkg::Helper#(W)::arr_t mod_a_t;
+  int g_pt, g_pa, g_mt, g_ma;
+  int l_pt, l_pa, l_mt, l_ma;
+  int v_pt, v_pa, v_mt, v_ma;
+
+  generate
+    if (1) begin : g_shadow
+      localparam int W = 20;
+      initial begin
+        automatic iso_param_pkg::pkg_s_t ps;
+        automatic iso_param_pkg::pkg_a_t pa;
+        automatic mod_s_t ms;
+        automatic mod_a_t ma;
+        g_pt = ps.tag;
+        g_pa = $size(pa);
+        g_mt = ms.tag;
+        g_ma = $size(ma);
+      end
+    end
+  endgenerate
+
+  initial begin
+    localparam int W = 28;
+    automatic iso_param_pkg::pkg_s_t ps;
+    automatic iso_param_pkg::pkg_a_t pa;
+    automatic mod_s_t ms;
+    automatic mod_a_t ma;
+    l_pt = ps.tag;
+    l_pa = $size(pa);
+    l_mt = ms.tag;
+    l_ma = $size(ma);
+  end
+
+  initial begin
+    automatic int W;
+    automatic iso_param_pkg::pkg_s_t ps;
+    automatic iso_param_pkg::pkg_a_t pa;
+    automatic mod_s_t ms;
+    automatic mod_a_t ma;
+    W = 99;
+    v_pt = ps.tag;
+    v_pa = $size(pa);
+    v_mt = ms.tag;
+    v_ma = $size(ma);
+  end
+
+  initial begin
+    #1;
+    $display("G=%0d:%0d:%0d:%0d L=%0d:%0d:%0d:%0d V=%0d:%0d:%0d:%0d",
+             g_pt, g_pa, g_mt, g_ma, l_pt, l_pa, l_mt, l_ma, v_pt, v_pa, v_mt, v_ma);
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("td_hop_isolates_local_and_gen_params.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "G=112:12:106:6 L=112:12:106:6 V=112:12:106:6\n");
+}
+
+TEST(UvmTbLoweringTest, InheritedNestedClassShadowsEnclosingImportAndTypedef) {
+  constexpr std::string_view kSv = R"(
+package shadow_imp_pkg;
+  class item_t;
+    int v;
+    function new();
+      v = 99;
+    endfunction
+  endclass
+endpackage
+
+module top;
+  import shadow_imp_pkg::*;
+  typedef logic [15:0] td_item_t;
+  class Base;
+    class item_t;
+      int v;
+      function new();
+        v = 45;
+      endfunction
+    endclass
+    class td_item_t;
+      int v;
+      function new();
+        v = 54;
+      endfunction
+    endclass
+  endclass
+  class Derived extends Base;
+    static function int get_vals();
+      automatic item_t h1;
+      automatic td_item_t h2;
+      h1 = new();
+      h2 = new();
+      return h1.v * 100 + h2.v;
+    endfunction
+  endclass
+
+  initial begin
+    automatic item_t imp_h;
+    automatic td_item_t td_x;
+    imp_h = new();
+    $display("DV=%0d IMP=%0d TDB=%0d", Derived::get_vals(), imp_h.v, $bits(td_x));
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("inherited_nested_cls_shadow_imp_td.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "DV=4554 IMP=99 TDB=16\n");
+}
+
+TEST(UvmTbLoweringTest, NestedClassAliasDoesNotHijackOuterTypedefs) {
+  constexpr std::string_view kSv = R"(
+class Outer;
+  class Alias;
+    localparam int X = 99;
+    typedef logic [31:0] t;
+  endclass
+  class key_t;
+    int dummy;
+  endclass
+  static function int inner_x();
+    return Alias::X;
+  endfunction
+endclass
+
+class RealC;
+  localparam int X = 42;
+  typedef logic [15:0] t;
+endclass
+
+module top;
+  typedef RealC Alias;
+  typedef string key_t;
+  int aa[key_t];
+  initial begin
+    automatic Alias::t v;
+    v = 32'h0001_CAFE;
+    aa["hi"] = 77;
+    $display("AX=%0d AB=%0d AV=%0h AA=%0d IX=%0d",
+             Alias::X, $bits(v), v, aa["hi"], Outer::inner_x());
+  end
+endmodule
+)";
+
+  auto compiled = frontend::CompileStringWithDiagnostics("nested_cls_alias_no_hijack_outer_td.sv",
+                                                         std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "AX=42 AB=16 AV=cafe AA=77 IX=99\n");
+}
+
 }  // namespace

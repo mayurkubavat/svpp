@@ -54,11 +54,25 @@ void Lowerer::CollectClassesFromInstance(const lang::ElaboratedInstance& inst) {
 }
 
 void Lowerer::RegisterAllClassDefinitions() {
+  std::unordered_set<const lang::ClassDecl*> unit_nested_decls;
+  auto mark_nested = [&](auto&& self, const lang::ClassDecl& c, uint32_t d) -> void {
+    if (d >= 32u)
+      return;
+    for (const lang::ClassDecl& nc : c.nested_classes) {
+      unit_nested_decls.insert(&nc);
+      self(self, nc, d + 1u);
+    }
+  };
   for (const auto& [cname, cls] : elab_.unit_classes) {
     (void)cname;
-    class_decls_.push_back(CollectedClass{.decl = cls, .owner_inst = nullptr, .pkg_name = {}});
     if (cls != nullptr)
-      CollectNestedClasses(*cls, {}, nullptr, {});
+      mark_nested(mark_nested, *cls, 0u);
+  }
+  for (const auto& [cname, cls] : elab_.unit_classes) {
+    if (cls == nullptr || cname.find("::") != std::string::npos || unit_nested_decls.contains(cls))
+      continue;
+    class_decls_.push_back(CollectedClass{.decl = cls, .owner_inst = nullptr, .pkg_name = {}});
+    CollectNestedClasses(*cls, {}, nullptr, {});
   }
   for (const auto& [pname, pdecl] : elab_.packages)
     for (const lang::ModuleItem& item : pdecl->items)
@@ -676,6 +690,10 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
       key_is_str = aki->is_string;
       key_w = aki->key_width, key_sg = aki->key_signed;
       key_cid = aki->key_class_id, key_eid = aki->key_enum_id;
+      if (unpacked_dims.size() >= 2u) {
+        (void)TryExtractFixedRangeDim(unpacked_dims[1], sidx.value_or(0), fixed_arr_sz,
+                                      fixed_arr_lo, fixed_arr_desc);
+      }
     } else {
       hk = ir::HvlKind::kDynArray;
       const size_t eval_sc = sidx.value_or(0);
@@ -707,6 +725,8 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   const bool sh_elem = (unpacked_dims.size() == 1u && IsScalarHandleHvlKind(leaf_hk));
   if (sh_elem)
     meta.hvl_elem_kind = leaf_hk;
+  else if (hk == ir::HvlKind::kAssocArray && fixed_arr_sz > 0u)
+    meta.hvl_elem_kind = ir::HvlKind::kDynArray;
   meta.hvl_elem_width = sh_elem ? 64u : rt.width, meta.hvl_elem_signed = !sh_elem && rt.is_signed;
   meta.hvl_elem_four_state = !sh_elem && rt.four_state, meta.hvl_key_is_string = key_is_str;
   meta.hvl_key_width = key_w, meta.hvl_key_signed = key_sg;
@@ -761,7 +781,20 @@ Status Lowerer::EmitClassStaticInitProcess() {
       rhs_res = LowerCollectionLiteral(*gi.decl->init, lhs, gi.scope_idx, &entry_fb, gi.pkg_name,
                                        gi.decl->loc);
     else {
-      rhs_res = LowerExpr(*gi.decl->init, gi.scope_idx, &entry_fb, nullptr, gi.pkg_name);
+      const lang::ResolvedType* struct_hint = nullptr;
+      lang::ResolvedType resolved_hint;
+      if (lhs.hvl_kind == ir::HvlKind::kNone) {
+        struct_hint = FindPkgSignalType(gi.signal);
+        if (struct_hint == nullptr ||
+            (struct_hint->struct_fields.empty() && struct_hint->packed_dims.empty())) {
+          resolved_hint = ResolveDataTypeFull(gi.decl->type, gi.scope_idx);
+          NormalizeUnpackedStructLayout(resolved_hint);
+          if (!resolved_hint.struct_fields.empty() || !resolved_hint.packed_dims.empty()) {
+            struct_hint = &resolved_hint;
+          }
+        }
+      }
+      rhs_res = LowerExpr(*gi.decl->init, gi.scope_idx, &entry_fb, struct_hint, gi.pkg_name);
       if (rhs_res.has_value() && lhs.hvl_kind == ir::HvlKind::kQueue && *rhs_res != nullptr)
         if (auto* clit = ir::GetBoxedIf<ir::CollectionLitIrExpr>((*rhs_res)->node))
           clit->kind = ir::HvlKind::kQueue;

@@ -15,6 +15,8 @@
 
 namespace svpp::frontend::detail {
 
+std::string BuildDataTypeQualifiedBase(const lang::DataType& dt);
+
 namespace {
 
 uint32_t Clog2Local(size_t n) noexcept {
@@ -47,105 +49,11 @@ lang::ResolvedType FieldToResolvedType(const lang::ResolvedStructField& f) {
 lang::ResolvedType Lowerer::ResolveDataTypeFull(const lang::DataType& dt,
                                                 std::optional<size_t> sidx) const {
   if (dt.kind == lang::BaseTypeKind::kNamed) {
-    auto finalize = [&](lang::ResolvedType resolved) -> lang::ResolvedType {
-      if (resolved.type_name.empty() && !resolved.struct_fields.empty()) {
-        resolved.type_name = dt.package_name.empty()
-                                 ? std::string(dt.type_name)
-                                 : (std::string(dt.package_name) + "::" + dt.type_name);
-      }
-      ApplyPackedDims(resolved, dt, sidx);
-      NormalizeUnpackedStructLayout(resolved);
-      return resolved;
-    };
-    const auto lookup_pkg_typedef =
-        [&](const std::string& pkg_name) -> std::optional<lang::ResolvedType> {
-      if (const auto ptit = elab_.package_typedefs.find(pkg_name);
-          ptit != elab_.package_typedefs.end())
-        if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end())
-          return tit->second;
-      if (const auto pit = pkg_typedef_asts_by_pkg_.find(pkg_name);
-          pit != pkg_typedef_asts_by_pkg_.end())
-        if (const auto tdit = pit->second.find(dt.type_name);
-            tdit != pit->second.end() && tdit->second != nullptr &&
-            (tdit->second->type.kind != lang::BaseTypeKind::kNamed ||
-             tdit->second->type.type_name != dt.type_name))
-          return ResolveDataTypeFull(tdit->second->type, sidx);
-      return std::nullopt;
-    };
-    if (dt.package_name.empty()) {
-      if (const auto bit = block_typedefs_.find(dt.type_name); bit != block_typedefs_.end()) {
-        return finalize(bit->second);
-      }
-      std::optional<lang::ResolvedType> local_found;
-      if (ForEachLocalImportPkg(dt.type_name, [&](const std::string& pname) {
-            local_found = lookup_pkg_typedef(pname);
-            return local_found.has_value();
-          })) {
-        return finalize(std::move(*local_found));
-      }
-      if (current_class_.IsValid()) {
-        ClassId walk = current_class_;
-        for (uint32_t guard = 0; guard < 32u && walk.IsValid(); ++guard) {
-          if (walk.Index() < class_param_envs_.size()) {
-            const ClassParamEnv& penv = class_param_envs_[walk.Index()];
-            if (const auto tpit = penv.type_params.find(dt.type_name);
-                tpit != penv.type_params.end()) {
-              return finalize(tpit->second);
-            }
-            if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
-              return finalize(tdit->second);
-            }
-          }
-          walk = design_.classes[walk.Index()].base_class;
-        }
-        if (auto enc_rt = LookupEnclosingClassType(current_class_, dt.type_name);
-            enc_rt.has_value()) {
-          return finalize(std::move(*enc_rt));
-        }
-      }
+    lang::ResolvedType resolved = ResolveAstTypeQuick(dt, sidx);
+    if (resolved.type_name.empty() && !resolved.struct_fields.empty()) {
+      resolved.type_name = BuildDataTypeQualifiedBase(dt);
     }
-    if (!dt.package_name.empty()) {
-      if (auto found = lookup_pkg_typedef(dt.package_name); found.has_value()) {
-        return finalize(std::move(*found));
-      }
-    } else {
-      if (!current_pkg_ctx_.empty()) {
-        if (auto found = lookup_pkg_typedef(current_pkg_ctx_); found.has_value()) {
-          return finalize(std::move(*found));
-        }
-      }
-      if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr) {
-        if (const auto* td = scopes_[*sidx].elab->FindTypedef(dt.type_name); td != nullptr) {
-          return finalize(*td);
-        }
-      } else if (!sidx.has_value()) {
-        if (current_class_.IsValid() && current_class_.Index() < class_owner_inst_by_id_.size()) {
-          if (const lang::ElaboratedInstance* owner =
-                  class_owner_inst_by_id_[current_class_.Index()];
-              owner != nullptr) {
-            if (const auto* td = owner->FindTypedef(dt.type_name); td != nullptr) {
-              return finalize(*td);
-            }
-          }
-        }
-        if (elab_.unit_scope != nullptr) {
-          if (const auto tit = elab_.unit_scope->typedefs.find(dt.type_name);
-              tit != elab_.unit_scope->typedefs.end()) {
-            return finalize(tit->second);
-          }
-        }
-      }
-      if (const auto ait = all_package_typedefs_.find(dt.type_name);
-          ait != all_package_typedefs_.end()) {
-        return finalize(*ait->second);
-      }
-      if (const auto tdit = pkg_typedef_ast_by_name_.find(dt.type_name);
-          tdit != pkg_typedef_ast_by_name_.end() && tdit->second != nullptr &&
-          (tdit->second->type.kind != lang::BaseTypeKind::kNamed ||
-           tdit->second->type.type_name != dt.type_name)) {
-        return finalize(ResolveDataTypeFull(tdit->second->type, sidx));
-      }
-    }
+    return resolved;
   }
 
   if (dt.kind == lang::BaseTypeKind::kStructPacked || dt.kind == lang::BaseTypeKind::kUnionPacked ||
@@ -636,6 +544,74 @@ Result<ir::ConstraintExprPtr> BuildConstraintConcat(const std::vector<ir::Constr
               : std::move(part);
   }
   return acc;
+}
+
+std::optional<std::string_view> RootIdentName(const lang::Expr& expr) noexcept;
+
+std::optional<std::string_view> RootIdentName(const lang::Expr& expr) noexcept {
+  for (const lang::Expr* cur = &expr; cur != nullptr;) {
+    if (const auto* id = std::get_if<lang::IdentExpr>(&cur->node))
+      return (id->package_scope.empty() && id->scope_chain.empty())
+                 ? std::optional<std::string_view>(id->name)
+                 : std::nullopt;
+    if (const auto* ix = std::get_if<lang::IndexExpr>(&cur->node))
+      cur = ix->base.get();
+    else if (const auto* sl = std::get_if<lang::SliceExpr>(&cur->node))
+      cur = sl->base.get();
+    else if (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node))
+      cur = mem->base.get();
+    else
+      return std::nullopt;
+  }
+  return std::nullopt;
+}
+
+const lang::DataType* FindVarAstInItems(const std::vector<lang::ModuleItem>& items,
+                                        std::string_view name);
+std::string_view GenPrefixOfInst(std::string_view inst_name) noexcept;
+
+const lang::DataType* FindVarAstInItems(const std::vector<lang::ModuleItem>& items,
+                                        std::string_view name) {
+  for (const lang::ModuleItem& it : items) {
+    if (const auto* vd = std::get_if<lang::VarDecl>(&it.node); vd != nullptr) {
+      if (vd->name == name) {
+        return &vd->type;
+      }
+    }
+  }
+  return nullptr;
+}
+
+std::string_view GenPrefixOfInst(std::string_view inst_name) noexcept {
+  const size_t dot = inst_name.rfind('.');
+  return (dot == std::string_view::npos) ? std::string_view{} : inst_name.substr(0u, dot);
+}
+
+Status Lowerer::CheckNotConstRefWrite(const lang::Expr& expr, const LocalFrameBuilder* fb,
+                                      SourceLoc loc) const {
+  if (fb == nullptr || fb->const_ref_names.empty()) {
+    return OkStatus();
+  }
+  if (const auto* cat = std::get_if<lang::ConcatExpr>(&expr.node); cat != nullptr) {
+    for (const lang::ExprPtr& el : cat->elements) {
+      SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*el, fb, loc));
+    }
+    return OkStatus();
+  }
+  if (const auto* se = std::get_if<lang::StreamExpr>(&expr.node); se != nullptr) {
+    for (const lang::ExprPtr& el : se->elements) {
+      SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*el, fb, loc));
+    }
+    return OkStatus();
+  }
+  if (const auto root = RootIdentName(expr); root.has_value()) {
+    if (fb->const_ref_names.contains(std::string(*root))) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration,
+                      fmt::format("cannot modify 'const ref' argument '{}'", *root), loc));
+    }
+  }
+  return OkStatus();
 }
 
 }  // namespace svpp::frontend::detail

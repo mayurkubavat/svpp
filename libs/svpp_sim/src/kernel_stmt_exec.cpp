@@ -409,15 +409,17 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                     RegisterDynamicWaiter(pid, sid, dev.edge, dev.iff_expr.get());
                   }
                 }
-              } else if (const auto* obj = hvl_heap.GetObject(ObjectId(raw_h)); obj != nullptr) {
-                const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
-                if (const auto fit = cdef.field_index.find(ofr->field_name);
-                    fit != cdef.field_index.end() &&
-                    cdef.fields[fit->second].hvl_kind == ir::HvlKind::kEvent) {
-                  const auto ev_h =
-                      static_cast<uint32_t>(obj->fields[fit->second].bits.ToU64().value_or(0));
-                  if (auto* ev = hvl_heap.GetEvent(ev_h); ev != nullptr) {
-                    ev->waiters.push_back(pid);
+              } else if (detail::CanBeClassObjectKind(rkind) && !base.is_string && !base.is_real) {
+                if (const auto* obj = hvl_heap.GetObject(ObjectId(raw_h)); obj != nullptr) {
+                  const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+                  if (const auto fit = cdef.field_index.find(ofr->field_name);
+                      fit != cdef.field_index.end() &&
+                      cdef.fields[fit->second].hvl_kind == ir::HvlKind::kEvent) {
+                    const auto ev_h =
+                        static_cast<uint32_t>(obj->fields[fit->second].bits.ToU64().value_or(0));
+                    if (auto* ev = hvl_heap.GetEvent(ev_h); ev != nullptr) {
+                      ev->waiters.push_back(pid);
+                    }
                   }
                 }
               }
@@ -498,11 +500,12 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                              (sub.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
                               sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
                               sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
-                    callee_locals[slot] =
-                        CloneContainerIfNeeded(sub.locals[slot].hvl_kind,
-                                               ResolveReceiverHvlKind(design, av, *node.args[i]),
-                                               av.logic, sub.locals[slot].queue_capacity,
-                                               detail::FixedArrayBoundsOf(sub.locals[slot]));
+                    callee_locals[slot] = CloneContainerIfNeeded(
+                        sub.locals[slot].hvl_kind,
+                        ResolveReceiverHvlKind(design, av, *node.args[i]), av.logic,
+                        sub.locals[slot].queue_capacity,
+                        detail::FixedArrayBoundsOf(sub.locals[slot]), 0u,
+                        sub.locals[slot].hvl_elem_four_state);
                   } else {
                     callee_locals[slot] = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
                   }

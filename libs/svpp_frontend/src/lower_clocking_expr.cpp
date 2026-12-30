@@ -454,7 +454,12 @@ std::pair<SignalId, ir::IrEdge> Lowerer::ResolveCycleDelayClock(std::optional<si
 
 std::optional<std::pair<SignalId, ir::IrEdge>> Lowerer::ResolveClockingDriveClock(
     const lang::Expr& lhs_expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
-  const auto* mem = std::get_if<lang::MemberExpr>(&lhs_expr.node);
+  const lang::Expr* target_expr = &lhs_expr;
+  if (const auto chain = TryResolveStructMemberChain(lhs_expr, sidx, fb);
+      chain.has_value() && chain->root_expr != nullptr) {
+    target_expr = chain->root_expr;
+  }
+  const auto* mem = std::get_if<lang::MemberExpr>(&target_expr->node);
   if (mem == nullptr) {
     return std::nullopt;
   }

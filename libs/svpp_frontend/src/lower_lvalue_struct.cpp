@@ -114,9 +114,6 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
     }
   }
   if ((root_rt == nullptr || root_rt->struct_fields.empty()) && chain.size() >= 2u) {
-    // IEEE 1800-2023 §7.2.1/§25.9: Struct signal inside child interface (`u_if.bus.hi`),
-    // virtual interface (`vif.rx_pkt.data0`), or hierarchical XMR (`dut.sub.pkt.tag`,
-    // `dut.g[0].pkt.tag`).
     for (size_t split = 0u; split + 1u < chain.size(); ++split) {
       const lang::Expr* scope_e = (split == 0u) ? cur : nodes[split - 1u];
       const ScopeBinding b = ResolveHierOrIfaceMemberBinding(*scope_e, chain[split], sidx, fb);
@@ -124,11 +121,14 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
           b.type->packed_dims.empty() &&
           (!b.signal.has_value() ||
            design_.signals[b.signal->Index()].hvl_kind == ir::HvlKind::kNone)) {
-        root_expr = nodes[split];
-        root_rt = b.type;
-        chain_start = split + 1u;
+        root_expr = nodes[split], root_rt = b.type, chain_start = split + 1u;
         break;
       }
+    }
+    if (root_rt == nullptr || root_rt->struct_fields.empty()) {
+      if (const auto cb_root = ResolveClockingStructRoot(cur, nodes, chain, sidx, fb))
+        root_expr = cb_root->root_expr, root_rt = cb_root->root_rt,
+        chain_start = cb_root->chain_start;
     }
   }
   if ((root_rt == nullptr || root_rt->struct_fields.empty()) &&

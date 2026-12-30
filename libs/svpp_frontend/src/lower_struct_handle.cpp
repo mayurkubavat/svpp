@@ -373,6 +373,20 @@ void Lowerer::RegisterPackageVarItems(const std::string& pname,
       }
     }
     ir::HvlKind elem_hk = LookupInnerElemHvlKind(vd->type, vd->unpacked_dims, std::nullopt);
+    if (elem_hk == ir::HvlKind::kNone && hk == ir::HvlKind::kAssocArray) {
+      if (!use_rt_udim && eff_udims.size() >= 2u &&
+          TryExtractFixedRangeDim(eff_udims[1], scopes_.size(), fixed_arr_sz, fixed_arr_lo,
+                                  fixed_arr_desc)) {
+        elem_hk = ir::HvlKind::kDynArray;
+      } else if (use_rt_udim && rt.unpacked_dims.size() >= 2u &&
+                 (rt.unpacked_dims[1].kind == lang::RangeDim::Kind::kSize ||
+                  rt.unpacked_dims[1].kind == lang::RangeDim::Kind::kRange)) {
+        const auto& d1 = rt.unpacked_dims[1];
+        elem_hk = ir::HvlKind::kDynArray;
+        fixed_arr_sz = std::min<uint32_t>(d1.count, 1'048'576u);
+        fixed_arr_lo = std::min(d1.left, d1.right), fixed_arr_desc = (d1.left > d1.right);
+      }
+    }
     if (elem_hk == ir::HvlKind::kNone && total_udims == 1u && IsScalarHandleHvlKind(leaf_hk)) {
       elem_hk = leaf_hk;
     }
@@ -460,7 +474,8 @@ const lang::DataType* Lowerer::ChaseTypedefAst(const lang::DataType* dt, std::st
                                                const LocalFrameBuilder* fb) const {
   const lang::DataType* cur = dt;
   for (uint32_t g = 0u; g < 16u && cur != nullptr; ++g) {
-    if (!cur->struct_fields.empty() || cur->kind != lang::BaseTypeKind::kNamed) {
+    if (!cur->struct_fields.empty() || cur->kind != lang::BaseTypeKind::kNamed ||
+        !cur->scope_segments.empty()) {
       return cur;
     }
     std::string_view tname = cur->type_name;
@@ -596,10 +611,7 @@ StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& exp
                                                            const StructFieldChain& chain,
                                                            std::optional<size_t> sidx,
                                                            const LocalFrameBuilder* fb) const {
-  if (chain.leaf_field == nullptr || !chain.leaf_field->sub_fields.empty() ||
-      chain.leaf_field->is_real || chain.leaf_field->is_void || chain.leaf_field->is_string ||
-      chain.leaf_field->is_signed || chain.leaf_field->four_state ||
-      !chain.leaf_field->packed_dims.empty() || chain.width != 64u || chain.root_expr == nullptr) {
+  if (chain.leaf_field == nullptr || chain.root_expr == nullptr) {
     return {};
   }
   if (!chain.leaf_field->unpacked_dims.empty()) {
@@ -617,6 +629,12 @@ StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& exp
         chain.index_hops.back().indices.size() < chain.leaf_field->unpacked_dims.size()) {
       return {};
     }
+  }
+  if (!chain.leaf_field->sub_fields.empty() || chain.leaf_field->is_real ||
+      chain.leaf_field->is_void || chain.leaf_field->is_string || chain.leaf_field->is_signed ||
+      chain.leaf_field->four_state || !chain.leaf_field->packed_dims.empty() ||
+      chain.width != 64u) {
+    return {};
   }
 
   std::vector<std::string_view> field_names;

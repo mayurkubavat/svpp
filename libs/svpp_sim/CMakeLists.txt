@@ -42,6 +42,7 @@ add_library(
   src/kernel_force_ref.cpp
   src/kernel_array_methods.cpp
   src/kernel_hvl.cpp
+  src/kernel_hvl_index.cpp
   src/kernel_hvl_method.cpp
   src/kernel_dpi_call.cpp
   src/kernel_crv_cov.cpp

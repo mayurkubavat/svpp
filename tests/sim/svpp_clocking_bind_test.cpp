@@ -2499,4 +2499,189 @@ TEST(SvppClockingBindTest, LazyLeafMetaTypedefPkg3dDimCheckAndWholeArrayNba) {
   EXPECT_NE(rr5->stdout_text.find("R5 44 2 1 2\n"), std::string::npos) << rr5->stdout_text;
 }
 
+TEST(SvppClockingBindTest, ClockingBlockStructNbaPreservesSiblingFields) {
+  constexpr std::string_view kSv = R"sv(
+    typedef struct packed {
+      logic [7:0] a;
+      logic [7:0] b;
+    } pkt_s13_t;
+
+    typedef struct packed {
+      pkt_s13_t sub;
+      logic [7:0] tag;
+    } frame_s13_t;
+
+    interface cb_struct_if(input logic clk);
+      pkt_s13_t s;
+      frame_s13_t f;
+
+      clocking cb0 @(posedge clk);
+        default input #1step output #0;
+        inout s;
+        output f;
+      endclocking
+
+      clocking cb2 @(posedge clk);
+        default input #1step output #2;
+        inout s;
+      endclocking
+    endinterface
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      cb_struct_if u_if(clk);
+      pkt_s13_t mod_s;
+      clocking mcb @(posedge clk);
+        default input #1step output #2;
+        inout mod_s;
+      endclocking
+
+      initial begin
+        virtual cb_struct_if vif;
+        vif = u_if;
+        mod_s = 16'h0000;
+        u_if.s = 16'h0000;
+        u_if.f = 24'h000000;
+
+        // 1. Direct module clocking block with positive output skew #2
+        @(mcb);
+        mcb.mod_s.a <= 8'hAA;
+        mcb.mod_s.b <= 8'h55;
+
+        // 2. Interface clocking block with #0 output skew (nested struct too)
+        u_if.cb0.f.sub.a <= 8'h12;
+        u_if.cb0.f.sub.b <= 8'h34;
+        u_if.cb0.f.tag <= 8'h56;
+
+        // 3. Virtual interface clocking block with #0 skew
+        vif.cb0.s.a <= 8'hBE;
+        vif.cb0.s.b <= 8'hEF;
+
+        #1;
+        $display("T1 vif_s=%0h/%0h f=%0h/%0h/%0h mod_s=%0h/%0h",
+                 u_if.s.a, u_if.s.b,
+                 u_if.f.sub.a, u_if.f.sub.b, u_if.f.tag,
+                 mod_s.a, mod_s.b);
+
+        #2;
+        $display("T3 mod_s=%0h/%0h", mod_s.a, mod_s.b);
+
+        // 4. Virtual interface clocking block with positive output skew #2
+        @(vif.cb2);
+        vif.cb2.s.a <= 8'hCA;
+        vif.cb2.s.b <= 8'hFE;
+        #1;
+        $display("T4_PRE vif_s=%0h/%0h", u_if.s.a, u_if.s.b);
+        #2;
+        $display("T4_POST vif_s=%0h/%0h", u_if.s.a, u_if.s.b);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("T1 vif_s=be/ef f=12/34/56 mod_s=0/0\n"), std::string::npos)
+      << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("T3 mod_s=aa/55\n"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("T4_PRE vif_s=be/ef\n"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("T4_POST vif_s=ca/fe\n"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppClockingBindTest, ClockingBlockStructIntraCycleDriveAndSiblingForceRelease) {
+  constexpr std::string_view kSv = R"sv(
+    typedef struct packed {
+      logic [7:0] a;
+      logic [7:0] b;
+    } pkt_cy_t;
+
+    interface cb_cy_if(input logic clk);
+      pkt_cy_t s;
+      clocking cb2 @(posedge clk);
+        default input #1step output #2;
+        inout s;
+      endclocking
+    endinterface
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      cb_cy_if u_if(clk);
+      pkt_cy_t mod_s;
+      clocking mcb @(posedge clk);
+        default input #1step output #2;
+        inout mod_s;
+      endclocking
+
+      initial begin
+        virtual cb_cy_if vif;
+        vif = u_if;
+        mod_s = 16'h0000;
+        u_if.s = 16'h0000;
+
+        // t=5: schedule `<= ##1` intra-cycle sibling-field drives (effective at t=15 + #2 = t=17)
+        @(mcb);
+        mcb.mod_s.a <= ##1 8'hA1;
+        mcb.mod_s.b <= ##1 8'hB2;
+        vif.cb2.s.a <= ##1 8'hC3;
+        vif.cb2.s.b <= ##1 8'hD4;
+
+        #9;  // t=14 (before 1-cycle-later posedge)
+        $display("CY_PRE1 mod=%0h/%0h vif=%0h/%0h", mod_s.a, mod_s.b, u_if.s.a, u_if.s.b);
+        #2;  // t=16 (after posedge t=15, before output skew #2 at t=17)
+        $display("CY_PRE2 mod=%0h/%0h vif=%0h/%0h", mod_s.a, mod_s.b, u_if.s.a, u_if.s.b);
+        #2;  // t=18 (after skew commit at t=17)
+        $display("CY_POST mod=%0h/%0h vif=%0h/%0h", mod_s.a, mod_s.b, u_if.s.a, u_if.s.b);
+
+        // t=18: prepare sibling force/release check on mod_s
+        mod_s = 16'h1122;
+        @(mcb);  // t=25 (while top.mod_s.a [15:8] is externally forced to 8'hFF at t=20)
+        mcb.mod_s.b <= 8'h77;  // commits at t=27 via positive output skew #2
+        #5;  // t=30 (after ExternalReleaseSlice at t=28)
+        $display("FORCE_REL mod=%0h/%0h", mod_s.a, mod_s.b);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("cb_struct_intra_force.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  const auto mod_s_sid = design->FindSignal("top.mod_s");
+  ASSERT_TRUE(mod_s_sid.has_value());
+
+  RunOptions opts;
+  opts.max_time = 100;
+  Kernel kernel(*design, opts);
+
+  auto r1 = kernel.RunUntil(20);
+  ASSERT_TRUE(r1.has_value()) << r1.error().Format();
+  EXPECT_NE(r1->stdout_text.find("CY_PRE1 mod=0/0 vif=0/0\n"), std::string::npos)
+      << r1->stdout_text;
+  EXPECT_NE(r1->stdout_text.find("CY_PRE2 mod=0/0 vif=0/0\n"), std::string::npos)
+      << r1->stdout_text;
+  EXPECT_NE(r1->stdout_text.find("CY_POST mod=a1/b2 vif=c3/d4\n"), std::string::npos)
+      << r1->stdout_text;
+
+  // Force sibling field mod_s.a (bits [15:8]) to 8'hFF while mcb.mod_s.b <= 8'h77 commits at t=27.
+  ASSERT_TRUE(
+      kernel.ExternalForceSlice(*mod_s_sid, 8u, 8u, svpp::Logic4::FromU64(8u, 0xFFu, false))
+          .has_value());
+  auto r2 = kernel.RunUntil(28);
+  ASSERT_TRUE(r2.has_value()) << r2.error().Format();
+  const auto eff_forced = kernel.State().ReadEffective(*mod_s_sid);
+  const auto drv_forced = kernel.State().ReadDriven(*mod_s_sid);
+  ASSERT_TRUE(eff_forced.has_value() && drv_forced.has_value());
+  EXPECT_EQ(eff_forced->ToU64().value_or(0), 0xFF77u);
+  EXPECT_EQ(drv_forced->ToU64().value_or(0), 0x1177u);
+
+  // Release sibling force: mod_s.a restores to driven 8'h11 while mod_s.b stays 8'h77.
+  ASSERT_TRUE(kernel.ExternalReleaseSlice(*mod_s_sid, 8u, 8u).has_value());
+  auto r3 = kernel.Run();
+  ASSERT_TRUE(r3.has_value()) << r3.error().Format();
+  EXPECT_NE(r3->stdout_text.find("FORCE_REL mod=11/77\n"), std::string::npos) << r3->stdout_text;
+}
+
 }  // namespace

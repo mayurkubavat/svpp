@@ -47,6 +47,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
   if (auto sf_idx = TryLowerStructFieldIndexRead(expr, sidx, fb, pkg_ctx); sf_idx.has_value()) {
     return std::move(*sf_idx);
   }
+  if (auto sc_idx = TryLowerStructContainerIndexRead(expr, node, sidx, fb, pkg_ctx);
+      sc_idx.has_value()) {
+    return std::move(*sc_idx);
+  }
   // Class collection field read (`obj.arr[i]`, `obj.q[i]`, `obj.map[k]`).
   if (const auto* mem = std::get_if<lang::MemberExpr>(&node.base->node); mem != nullptr) {
     const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);

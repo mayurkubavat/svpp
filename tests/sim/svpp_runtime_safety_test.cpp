@@ -353,6 +353,60 @@ endmodule
   EXPECT_EQ(q_res->stdout_text, "QSIZE=0\n");
 }
 
+TEST(RuntimeSafetyTest, HvlSliceRespectsHeapMemoryCap) {
+  // 1. Dynamic-array `__slice` reports ErrorCode::kResourceLimit when AllocDynArray hits cap.
+  const auto da_slice_design = frontend::CompileString("heap_da_slice.sv", R"(
+module top;
+  int da[];
+  int sl[];
+  initial begin
+    da = new[4];
+    da[0] = 1;
+    da[1] = 2;
+    da[2] = 3;
+    da[3] = 4;
+    for (int i = 0; i < 1000; i = i + 1) begin
+      sl = da[1:0];
+    end
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(da_slice_design.has_value()) << da_slice_design.error().Format();
+
+  RunOptions da_opts;
+  da_opts.max_mem_bytes_override = 2048;
+  Kernel da_k(*da_slice_design, da_opts);
+  const auto da_res = da_k.Run();
+  ASSERT_FALSE(da_res.has_value());
+  EXPECT_EQ(da_res.error().code, ErrorCode::kResourceLimit);
+  EXPECT_EQ(static_cast<int>(da_res.error().CliExitCode()), 5);
+
+  // 2. Queue `__slice` reports ErrorCode::kResourceLimit when AllocQueue hits cap.
+  const auto q_slice_design = frontend::CompileString("heap_q_slice.sv", R"(
+module top;
+  int q[$];
+  int qs[$];
+  initial begin
+    q = '{1, 2, 3, 4};
+    for (int i = 0; i < 1000; i = i + 1) begin
+      qs = q[1:0];
+    end
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(q_slice_design.has_value()) << q_slice_design.error().Format();
+
+  RunOptions q_opts;
+  q_opts.max_mem_bytes_override = 2048;
+  Kernel q_k(*q_slice_design, q_opts);
+  const auto q_res = q_k.Run();
+  ASSERT_FALSE(q_res.has_value());
+  EXPECT_EQ(q_res.error().code, ErrorCode::kResourceLimit);
+  EXPECT_EQ(static_cast<int>(q_res.error().CliExitCode()), 5);
+}
+
 TEST(RuntimeSafetyTest, CooperativeRequestStopAndAtomicFlagThreadSafe) {
   const auto design = frontend::CompileString("coop_stop.sv", R"(
 module top;

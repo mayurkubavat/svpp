@@ -307,6 +307,9 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   ir::HvlKind hvl_kind = ClassifyHvlKind(sig_type, eff_udims, ctx_idx);
   const ir::HvlKind leaf_hvl_kind = ClassifyHvlKind(sig_type, {}, ctx_idx);
   ir::HvlKind inner_hvl_kind = ir::HvlKind::kNone;
+  uint32_t fixed_arr_sz = 0u;
+  int64_t fixed_arr_lo = 0;
+  bool fixed_arr_desc = false;
   if (eff_udims.size() >= 2u) {
     const lang::RangeDim::Kind dk = eff_udims[1].kind;
     if (dk == lang::RangeDim::Kind::kQueue) {
@@ -315,6 +318,12 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       inner_hvl_kind = ir::HvlKind::kDynArray;
     } else if (dk == lang::RangeDim::Kind::kAssociative) {
       inner_hvl_kind = ir::HvlKind::kAssocArray;
+    } else if (hvl_kind == ir::HvlKind::kAssocArray &&
+               (dk == lang::RangeDim::Kind::kRange || dk == lang::RangeDim::Kind::kSize)) {
+      inner_hvl_kind = ir::HvlKind::kDynArray;
+      fixed_arr_sz = std::max<uint32_t>(1u, eff_udims[1].count);
+      fixed_arr_lo = std::min(eff_udims[1].left, eff_udims[1].right);
+      fixed_arr_desc = (eff_udims[1].left > eff_udims[1].right);
     }
   }
   const lang::VarDecl* var_decl = (ctx.elab != nullptr && ctx.elab->decl != nullptr)
@@ -323,9 +332,6 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   if (inner_hvl_kind == ir::HvlKind::kNone && var_decl != nullptr) {
     inner_hvl_kind = LookupInnerElemHvlKind(var_decl->type, var_decl->unpacked_dims, ctx_idx);
   }
-  uint32_t fixed_arr_sz = 0u;
-  int64_t fixed_arr_lo = 0;
-  bool fixed_arr_desc = false;
   const bool outer_is_fixed_unpacked =
       !eff_udims.empty() && (eff_udims[0].kind == lang::RangeDim::Kind::kRange ||
                              eff_udims[0].kind == lang::RangeDim::Kind::kSize);
@@ -708,19 +714,40 @@ uint32_t Lowerer::AddTypedLocalSlot(LocalFrameBuilder& fb, std::string name,
   AlignEmbeddedHandleKinds(lrt.struct_fields, meta.embedded_handle_offsets,
                            meta.embedded_handle_kinds);
   meta.queue_capacity = OuterQueueCapacity(dt, var_udims, sidx);
+  const ir::HvlKind prev_elem_kind = meta.hvl_elem_kind;
   meta.hvl_elem_kind = LookupInnerElemHvlKind(dt, var_udims, sidx);
+  if (meta.hvl_elem_kind == ir::HvlKind::kNone && prev_elem_kind != ir::HvlKind::kNone) {
+    meta.hvl_elem_kind = prev_elem_kind;
+  }
   if (meta.hvl_elem_kind == ir::HvlKind::kNone && !lrt.unpacked_dims.empty() &&
       var_udims.size() <= 1u) {
     const size_t inner_i = var_udims.empty() ? 1u : 0u;
     if (inner_i < lrt.unpacked_dims.size()) {
-      const auto k = lrt.unpacked_dims[inner_i].kind;
-      if (k == lang::RangeDim::Kind::kQueue) {
+      const auto& d1 = lrt.unpacked_dims[inner_i];
+      if (d1.kind == lang::RangeDim::Kind::kQueue) {
         meta.hvl_elem_kind = ir::HvlKind::kQueue;
-      } else if (k == lang::RangeDim::Kind::kDynamic) {
+      } else if (d1.kind == lang::RangeDim::Kind::kDynamic) {
         meta.hvl_elem_kind = ir::HvlKind::kDynArray;
-      } else if (k == lang::RangeDim::Kind::kAssociative) {
+      } else if (d1.kind == lang::RangeDim::Kind::kAssociative) {
         meta.hvl_elem_kind = ir::HvlKind::kAssocArray;
+      } else if (meta.hvl_kind == ir::HvlKind::kAssocArray &&
+                 (d1.kind == lang::RangeDim::Kind::kSize ||
+                  d1.kind == lang::RangeDim::Kind::kRange)) {
+        meta.hvl_elem_kind = ir::HvlKind::kDynArray;
+        meta.fixed_array_size = std::min<uint32_t>(d1.count, 1'048'576u);
+        meta.fixed_array_lo = std::min(d1.left, d1.right);
+        meta.fixed_array_descending = (d1.left > d1.right);
       }
+    }
+  }
+  if (meta.hvl_elem_kind == ir::HvlKind::kNone && meta.hvl_kind == ir::HvlKind::kAssocArray &&
+      var_udims.size() == 1u) {
+    const auto td = LookupTypedefUnpackedDimsWithPkg(dt, sidx);
+    if (td.dims != nullptr && !td.dims->empty() &&
+        TryExtractFixedRangeDim((*td.dims)[0], sidx.value_or(scopes_.size()),
+                                meta.fixed_array_size, meta.fixed_array_lo,
+                                meta.fixed_array_descending)) {
+      meta.hvl_elem_kind = ir::HvlKind::kDynArray;
     }
   }
   if (meta.hvl_elem_kind == ir::HvlKind::kNone && total_udims == 1u) {

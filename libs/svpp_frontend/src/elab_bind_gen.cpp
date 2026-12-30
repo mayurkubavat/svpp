@@ -8,7 +8,13 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <limits>
 #include <utility>
+
+#include "lower_context.hpp"
 
 namespace svpp::frontend::detail {
 
@@ -55,11 +61,39 @@ std::unique_ptr<lang::DataType> CloneDataType(const lang::DataType* dt, const In
   for (const auto& d : dt->packed_dims) {
     out->packed_dims.push_back(CloneRangeDim(d, subst));
   }
+  out->scope_segments.reserve(dt->scope_segments.size());
+  for (const auto& seg : dt->scope_segments) {
+    out->scope_segments.push_back(CloneScopeSegment(seg, subst));
+  }
   for (const auto& a : dt->class_param_args) {
     out->class_param_args.push_back(CloneClassParamArg(a, subst));
   }
   return out;
 }
+
+thread_local std::array<const lang::TypedefDecl*, 32> g_active_typedef_decls{};
+thread_local size_t g_active_typedef_depth = 0u;
+thread_local const LocalFrameBuilder* g_active_local_frame = nullptr;
+
+struct SavedBlockFrameState {
+  LocalFrameBuilder* fb = nullptr;
+  const std::vector<lang::ImportDecl>** imp_slot = nullptr;
+  const std::vector<lang::ImportDecl>* prev_imp = nullptr;
+  const LocalFrameBuilder* prev_fb = nullptr;
+  std::unordered_map<std::string, lang::ResolvedType>* td_slot = nullptr;
+  std::unordered_map<std::string, lang::ResolvedType> saved_typedefs;
+  std::unordered_map<std::string, uint32_t> saved_slots;
+  std::unordered_map<std::string, lang::ResolvedType> saved_types;
+  std::unordered_map<std::string, SignalId> saved_statics;
+  std::unordered_map<std::string, lang::ResolvedType> saved_static_types;
+  std::unordered_map<std::string, ArrayId> saved_arrays;
+  std::unordered_map<std::string, Logic4> saved_val_params;
+  std::unordered_map<std::string, double> saved_real_params;
+  std::unordered_map<std::string, std::string> saved_str_params;
+  std::unordered_map<std::string, ClassConstArrayParam> saved_array_params;
+  size_t saved_import_count = 0;
+  std::vector<lang::ImportDecl> fallback_imports;
+};
 
 bool ItemsNeedGenblkLabel(const std::vector<lang::ModuleItem>& items) {
   for (const lang::ModuleItem& item : items) {
@@ -359,6 +393,385 @@ void ExtractGenerateNestedBinds(lang::CompilationUnit& cu, StashedGenerateBinds&
     std::vector<StashedGenerateBinds::GenStep> chain;
     ExtractBindsRecursive(mod.name, mod.items, chain, stashed);
   }
+}
+
+std::vector<lang::ScopeSegment> BuildDataTypeScopeChain(const lang::DataType& dt);
+std::string BuildDataTypeQualifiedBase(const lang::DataType& dt);
+bool TryEnterTypedefAstResolve(const lang::TypedefDecl* td) noexcept;
+void LeaveTypedefAstResolve(const lang::TypedefDecl* td) noexcept;
+void PrependResolvedUnpackedDims(
+    const lang::CompactVector<lang::RangeDim>& ast_dims,
+    std::vector<lang::ResolvedUnpackedDim>& out_dims, const void* ctx,
+    std::optional<int64_t> (*eval_i64)(const void*, const lang::Expr&));
+
+std::vector<lang::ScopeSegment> BuildDataTypeScopeChain(const lang::DataType& dt) {
+  std::vector<lang::ScopeSegment> chain;
+  chain.reserve(dt.scope_segments.size() + (dt.package_name.empty() ? 0u : 1u));
+  if (!dt.package_name.empty()) {
+    chain.push_back(lang::ScopeSegment{.name = std::string(dt.package_name)});
+  }
+  for (const lang::ScopeSegment& seg : dt.scope_segments) {
+    chain.push_back(CloneScopeSegment(seg, nullptr));
+  }
+  return chain;
+}
+
+std::string BuildDataTypeQualifiedBase(const lang::DataType& dt) {
+  std::string out;
+  if (!dt.package_name.empty()) {
+    out = std::string(dt.package_name);
+  }
+  for (const lang::ScopeSegment& seg : dt.scope_segments) {
+    out = out.empty() ? seg.name : (out + "::" + seg.name);
+  }
+  return out.empty() ? std::string(dt.type_name) : (out + "::" + std::string(dt.type_name));
+}
+
+bool TryEnterTypedefAstResolve(const lang::TypedefDecl* td) noexcept {
+  if (td == nullptr || g_active_typedef_depth >= g_active_typedef_decls.size()) {
+    return false;
+  }
+  for (size_t i = 0u; i < g_active_typedef_depth; ++i) {
+    if (g_active_typedef_decls[i] == td) {
+      return false;
+    }
+  }
+  g_active_typedef_decls[g_active_typedef_depth++] = td;
+  return true;
+}
+
+void LeaveTypedefAstResolve(const lang::TypedefDecl* td) noexcept {
+  if (td == nullptr) {
+    return;
+  }
+  for (size_t i = g_active_typedef_depth; i-- > 0u;) {
+    if (g_active_typedef_decls[i] == td) {
+      g_active_typedef_decls[i] = g_active_typedef_decls[--g_active_typedef_depth];
+      return;
+    }
+  }
+}
+
+void PrependResolvedUnpackedDims(
+    const lang::CompactVector<lang::RangeDim>& ast_dims,
+    std::vector<lang::ResolvedUnpackedDim>& out_dims, const void* ctx,
+    std::optional<int64_t> (*eval_i64)(const void*, const lang::Expr&)) {
+  if (ast_dims.empty()) {
+    return;
+  }
+  std::vector<lang::ResolvedUnpackedDim> prefix;
+  prefix.reserve(ast_dims.size() + out_dims.size());
+  for (const lang::RangeDim& d : ast_dims) {
+    lang::ResolvedUnpackedDim rd;
+    rd.kind = d.kind;
+    rd.assoc_key_type = d.assoc_key_type;
+    if (d.kind == lang::RangeDim::Kind::kRange && d.msb != nullptr && d.lsb != nullptr) {
+      const auto hi = eval_i64(ctx, *d.msb);
+      const auto lo = eval_i64(ctx, *d.lsb);
+      if (hi.has_value() && lo.has_value()) {
+        rd.left = static_cast<int32_t>(*hi);
+        rd.right = static_cast<int32_t>(*lo);
+        const uint64_t diff = (*hi >= *lo)
+                                  ? (static_cast<uint64_t>(*hi) - static_cast<uint64_t>(*lo))
+                                  : (static_cast<uint64_t>(*lo) - static_cast<uint64_t>(*hi));
+        rd.count = (diff >= std::numeric_limits<uint32_t>::max())
+                       ? std::numeric_limits<uint32_t>::max()
+                       : static_cast<uint32_t>(diff + 1u);
+      }
+    } else if (d.kind == lang::RangeDim::Kind::kSize && d.msb != nullptr) {
+      if (const auto sz = eval_i64(ctx, *d.msb); sz.has_value()) {
+        rd.left = 0;
+        rd.right = static_cast<int32_t>((*sz > 0) ? (*sz - 1) : 0);
+        rd.count = static_cast<uint32_t>(std::max<int64_t>(0, *sz));
+      } else if (const auto* id = std::get_if<lang::IdentExpr>(&d.msb->node);
+                 id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
+        rd.kind = lang::RangeDim::Kind::kAssociative;
+        rd.assoc_key_type = id->name;
+      }
+    }
+    prefix.push_back(std::move(rd));
+  }
+  prefix.insert(prefix.end(), out_dims.begin(), out_dims.end());
+  out_dims = std::move(prefix);
+}
+
+const LocalFrameBuilder* GetActiveLocalFrame() noexcept;
+const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexcept;
+void* PushBlockFrameGuard(LocalFrameBuilder* fb, const lang::CompactVector<lang::ImportDecl>& imps,
+                          const std::vector<lang::ImportDecl>*& active_imps,
+                          std::unordered_map<std::string, lang::ResolvedType>* block_tds);
+void PopBlockFrameGuard(void* state) noexcept;
+std::optional<Result<Logic4>> TryEvalLocalArrayParamElem(
+    const LocalFrameBuilder* fb, const lang::IdentExpr& bid, const lang::Expr& idx_expr,
+    const void* ctx, Result<int64_t> (*eval_i64)(const void*, const lang::Expr&));
+
+const LocalFrameBuilder* GetActiveLocalFrame() noexcept {
+  return g_active_local_frame;
+}
+
+const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexcept {
+  const LocalFrameBuilder* prev = g_active_local_frame;
+  g_active_local_frame = fb;
+  return prev;
+}
+
+void* PushBlockFrameGuard(LocalFrameBuilder* fb, const lang::CompactVector<lang::ImportDecl>& imps,
+                          const std::vector<lang::ImportDecl>*& active_imps,
+                          std::unordered_map<std::string, lang::ResolvedType>* block_tds) {
+  auto* st = new SavedBlockFrameState();
+  st->fb = fb;
+  st->imp_slot = &active_imps;
+  st->prev_imp = active_imps;
+  st->td_slot = block_tds;
+  if (block_tds != nullptr) {
+    st->saved_typedefs = *block_tds;
+  }
+  if (fb != nullptr) {
+    st->prev_fb = SetActiveLocalFrame(fb);
+    st->saved_slots = fb->slot_by_name;
+    st->saved_types = fb->type_by_name;
+    st->saved_statics = fb->static_signals;
+    st->saved_static_types = fb->static_types;
+    st->saved_arrays = fb->static_arrays;
+    st->saved_val_params = fb->local_val_params;
+    st->saved_real_params = fb->local_real_params;
+    st->saved_str_params = fb->local_str_params;
+    st->saved_array_params = fb->local_array_params;
+    st->saved_import_count = fb->local_imports.size();
+    fb->local_imports.insert(fb->local_imports.end(), imps.begin(), imps.end());
+    active_imps = &fb->local_imports;
+  } else if (!imps.empty()) {
+    if (st->prev_imp != nullptr) {
+      st->fallback_imports = *st->prev_imp;
+    }
+    st->fallback_imports.insert(st->fallback_imports.end(), imps.begin(), imps.end());
+    active_imps = &st->fallback_imports;
+  }
+  return st;
+}
+
+void PopBlockFrameGuard(void* raw) noexcept {
+  auto* st = static_cast<SavedBlockFrameState*>(raw);
+  if (st == nullptr) {
+    return;
+  }
+  if (st->fb != nullptr) {
+    SetActiveLocalFrame(st->prev_fb);
+    st->fb->local_imports.resize(st->saved_import_count);
+    st->fb->slot_by_name = std::move(st->saved_slots);
+    st->fb->type_by_name = std::move(st->saved_types);
+    st->fb->static_signals = std::move(st->saved_statics);
+    st->fb->static_types = std::move(st->saved_static_types);
+    st->fb->static_arrays = std::move(st->saved_arrays);
+    st->fb->local_val_params = std::move(st->saved_val_params);
+    st->fb->local_real_params = std::move(st->saved_real_params);
+    st->fb->local_str_params = std::move(st->saved_str_params);
+    st->fb->local_array_params = std::move(st->saved_array_params);
+  }
+  if (st->imp_slot != nullptr) {
+    *st->imp_slot = st->prev_imp;
+  }
+  if (st->td_slot != nullptr) {
+    *st->td_slot = std::move(st->saved_typedefs);
+  }
+  delete st;
+}
+
+std::optional<Result<Logic4>> TryEvalLocalArrayParamElem(
+    const LocalFrameBuilder* fb, const lang::IdentExpr& bid, const lang::Expr& idx_expr,
+    const void* ctx, Result<int64_t> (*eval_i64)(const void*, const lang::Expr&)) {
+  const LocalFrameBuilder* eff_fb = (fb != nullptr) ? fb : GetActiveLocalFrame();
+  if (eff_fb == nullptr || !bid.package_scope.empty() || !bid.scope_chain.empty()) {
+    return std::nullopt;
+  }
+  const auto ait = eff_fb->local_array_params.find(bid.name);
+  if (ait == eff_fb->local_array_params.end()) {
+    return std::nullopt;
+  }
+  auto idx_res = eval_i64(ctx, idx_expr);
+  if (!idx_res.has_value()) {
+    return Result<Logic4>(std::unexpected(std::move(idx_res).error()));
+  }
+  const ClassConstArrayParam& ca = ait->second;
+  const bool asc = ca.left <= ca.right;
+  if (asc ? (*idx_res >= ca.left && *idx_res <= ca.right)
+          : (*idx_res <= ca.left && *idx_res >= ca.right)) {
+    const auto sl = static_cast<size_t>(asc ? (*idx_res - ca.left) : (ca.left - *idx_res));
+    if (sl < ca.elems.size()) {
+      if (const auto* lv = std::get_if<Logic4>(&ca.elems[sl]); lv != nullptr) {
+        return Result<Logic4>(*lv);
+      }
+    }
+    return std::nullopt;
+  }
+  if (!ca.elems.empty()) {
+    if (const auto* lv0 = std::get_if<Logic4>(&ca.elems[0]); lv0 != nullptr) {
+      return Result<Logic4>(ca.is_four_state ? Logic4::AllX(lv0->Width(), lv0->IsSigned())
+                                             : Logic4::Zero(lv0->Width(), lv0->IsSigned()));
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<size_t> WalkDownScopePath(const std::vector<ScopeContext>& scopes, size_t start_sidx,
+                                        const std::vector<std::string>& segs, size_t start_idx);
+std::optional<size_t> TryWalkScopeFromGenPrefix(const std::vector<ScopeContext>& scopes,
+                                                size_t start_sidx, std::string_view active_prefix,
+                                                const std::vector<std::string>& segs);
+
+std::optional<size_t> WalkDownScopePath(const std::vector<ScopeContext>& scopes, size_t start_sidx,
+                                        const std::vector<std::string>& segs, size_t start_idx) {
+  size_t cur = start_sidx;
+  for (size_t i = start_idx; i < segs.size(); ++i) {
+    bool matched = false;
+    std::string acc;
+    for (size_t j = i; j < segs.size(); ++j) {
+      if (!acc.empty()) {
+        acc.push_back('.');
+      }
+      acc += segs[j];
+      if (const auto cit = scopes[cur].child_scopes.find(acc);
+          cit != scopes[cur].child_scopes.end()) {
+        cur = cit->second;
+        i = j;
+        matched = true;
+        break;
+      }
+    }
+    if (!matched) {
+      return std::nullopt;
+    }
+  }
+  return cur;
+}
+
+std::optional<size_t> TryWalkScopeFromGenPrefix(const std::vector<ScopeContext>& scopes,
+                                                size_t start_sidx, std::string_view active_prefix,
+                                                const std::vector<std::string>& segs) {
+  if (!active_prefix.empty()) {
+    std::string_view pfx = active_prefix;
+    while (!pfx.empty()) {
+      std::vector<std::string> prefixed;
+      prefixed.reserve(segs.size() + 1u);
+      prefixed.emplace_back(pfx);
+      prefixed.insert(prefixed.end(), segs.begin(), segs.end());
+      if (const auto res = WalkDownScopePath(scopes, start_sidx, prefixed, 0u); res.has_value()) {
+        return res;
+      }
+      const size_t dot = pfx.rfind('.');
+      if (dot == std::string_view::npos) {
+        break;
+      }
+      pfx = pfx.substr(0u, dot);
+    }
+  }
+  return WalkDownScopePath(scopes, start_sidx, segs, 0u);
+}
+
+ParsedTimeLiteral EvalTimeLiteralCore(std::string_view raw, ir::TimescaleInfo ts,
+                                      int32_t global_prec) noexcept;
+
+ParsedTimeLiteral EvalTimeLiteralCore(std::string_view raw, ir::TimescaleInfo ts,
+                                      int32_t global_prec) noexcept {
+  // IEEE 1800-2023 §5.8: Parse `<number><unit>` (`s`, `ms`, `us`, `ns`, `ps`, `fs`, `step`),
+  // scale to active scope's `timeunit`, and round to active scope's `timeprecision`.
+  std::string num_str;
+  num_str.reserve(raw.size());
+  bool has_dot = false;
+  size_t pos = 0;
+  while (pos < raw.size()) {
+    const char c = raw[pos];
+    if (c >= '0' && c <= '9') {
+      num_str.push_back(c);
+      ++pos;
+    } else if (c == '.') {
+      has_dot = true;
+      num_str.push_back(c);
+      ++pos;
+    } else if (c == '_') {
+      ++pos;
+    } else {
+      break;
+    }
+  }
+  const std::string_view unit = raw.substr(pos);
+  const uint64_t ticks_per_unit = ts.TicksPerUnit();
+  if (unit == "step") {
+    const uint64_t global_ticks_per_unit = ts.GlobalTicksPerUnit(global_prec);
+    return ParsedTimeLiteral{
+        .int_units = (global_ticks_per_unit <= 1u) ? 1u : 0u,
+        .real_units = 1.0 / static_cast<double>(global_ticks_per_unit),
+        .is_real = (global_ticks_per_unit > 1u),
+        .is_step = true,
+    };
+  }
+  int32_t lit_exp = ts.unit_exp;
+  if (unit == "s")
+    lit_exp = 0;
+  else if (unit == "ms")
+    lit_exp = -3;
+  else if (unit == "us")
+    lit_exp = -6;
+  else if (unit == "ns")
+    lit_exp = -9;
+  else if (unit == "ps")
+    lit_exp = -12;
+  else if (unit == "fs")
+    lit_exp = -15;
+  const int32_t exp_diff = lit_exp - ts.unit_exp;
+  // Exact integer fast path when the literal has no decimal point and unit >= module timeunit.
+  if (!has_dot && exp_diff >= 0 && !num_str.empty()) {
+    uint64_t v = std::strtoull(num_str.c_str(), nullptr, 10);
+    bool overflow = false;
+    for (int32_t i = 0; i < exp_diff; ++i) {
+      if (v > std::numeric_limits<uint64_t>::max() / 10u) {
+        overflow = true;
+        break;
+      }
+      v *= 10u;
+    }
+    if (!overflow) {
+      return ParsedTimeLiteral{
+          .int_units = v,
+          .real_units = static_cast<double>(v),
+          .is_real = false,
+          .is_step = false,
+      };
+    }
+  }
+  double val = !num_str.empty() ? std::strtod(num_str.c_str(), nullptr) : 0.0;
+  double scaled_units = val * std::pow(10.0, static_cast<double>(exp_diff));
+  if (scaled_units <= 0.0 || !std::isfinite(scaled_units)) {
+    return ParsedTimeLiteral{};
+  }
+  // Round to design precision (`10^{precision_exp}` s), clamping before `llround` to prevent UB.
+  constexpr double kMaxSafeLlround = 9223372036854774784.0;
+  double raw_ticks = scaled_units * static_cast<double>(ticks_per_unit);
+  if (!std::isfinite(raw_ticks) || raw_ticks <= 0.0) {
+    return ParsedTimeLiteral{};
+  }
+  if (raw_ticks > kMaxSafeLlround) {
+    raw_ticks = kMaxSafeLlround;
+  }
+  const auto rounded_ticks = static_cast<uint64_t>(std::llround(raw_ticks));
+  if (ticks_per_unit <= 1u || (rounded_ticks % ticks_per_unit) == 0u) {
+    const uint64_t int_u = rounded_ticks / ticks_per_unit;
+    return ParsedTimeLiteral{
+        .int_units = int_u,
+        .real_units = static_cast<double>(int_u),
+        .is_real = false,
+        .is_step = false,
+    };
+  }
+  const double quantized_units =
+      static_cast<double>(rounded_ticks) / static_cast<double>(ticks_per_unit);
+  const double clamped_q = std::clamp(quantized_units, 0.0, kMaxSafeLlround);
+  return ParsedTimeLiteral{
+      .int_units = static_cast<uint64_t>(std::llround(clamped_q)),
+      .real_units = quantized_units,
+      .is_real = true,
+      .is_step = false,
+  };
 }
 
 }  // namespace svpp::frontend::detail

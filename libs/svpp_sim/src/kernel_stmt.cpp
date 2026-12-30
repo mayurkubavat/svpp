@@ -655,7 +655,8 @@ ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(
                (lm->hvl_kind == ir::HvlKind::kAssocArray || lm->hvl_kind == ir::HvlKind::kQueue ||
                 lm->hvl_kind == ir::HvlKind::kDynArray)) {
       Logic4 converted = CloneContainerIfNeeded(lm->hvl_kind, arg_hk, av.logic, lm->queue_capacity,
-                                                detail::FixedArrayBoundsOf(*lm));
+                                                detail::FixedArrayBoundsOf(*lm), 0u,
+                                                lm->hvl_elem_four_state);
       call.args.push_back(std::make_unique<ir::IrExpr>(
           ir::IrExpr{.node = ir::ConstExpr{.value = std::move(converted)}, .loc = a->loc}));
       if (ShouldHaltExecution()) {
@@ -668,14 +669,6 @@ ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(
     }
   }
   return call;
-}
-
-ir::FuncCallIrExpr Kernel::Impl::BuildMarshaledSubprogramCall(
-    const ir::SimDesign& design, const StateBuffer& state, uint32_t sub_id,
-    const std::vector<ir::IrExprPtr>& raw_args, const std::vector<Logic4>& caller_locals,
-    uint64_t now, uint32_t rec_depth) {
-  return BuildEvaluatedMethodCall(design, state, sub_id, ObjectId::Invalid(), raw_args, 0u,
-                                  caller_locals, now, rec_depth);
 }
 
 void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,

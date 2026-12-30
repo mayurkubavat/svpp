@@ -27,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -213,6 +214,12 @@ template <typename EvalFn>
 [[nodiscard]] constexpr bool IsContainerHvlKind(ir::HvlKind hk) noexcept {
   return hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
          hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kString;
+}
+
+/// Returns true iff @p hk may legally resolve to a class `ObjectId` (never aliases non-class HVL
+/// handles such as queues, dyn/assoc arrays, strings, events, mailboxes, semaphores, or VIFs).
+[[nodiscard]] constexpr bool CanBeClassObjectKind(ir::HvlKind hk) noexcept {
+  return hk == ir::HvlKind::kClassObject || hk == ir::HvlKind::kNone;
 }
 
 /// Pre-allocates distinct `EventSlot` handles for every element of a fixed `event` array.
@@ -1534,11 +1541,14 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                       const Logic4& src_handle,
                                       const std::vector<Logic4>& caller_locals, uint64_t now,
                                       uint32_t rec_depth);
-  ir::FuncCallIrExpr BuildMarshaledSubprogramCall(const ir::SimDesign& design,
-                                                  const StateBuffer& state, uint32_t sub_id,
-                                                  const std::vector<ir::IrExprPtr>& raw_args,
-                                                  const std::vector<Logic4>& caller_locals,
-                                                  uint64_t now, uint32_t rec_depth);
+  struct MarshaledSubprogramCall {
+    ir::FuncCallIrExpr call;
+    std::vector<ir::HvlKind> arg_hvl_kinds;
+  };
+  MarshaledSubprogramCall BuildMarshaledSubprogramCall(
+      const ir::SimDesign& design, const StateBuffer& state, uint32_t sub_id,
+      const std::vector<ir::IrExprPtr>& raw_args, const std::vector<Logic4>& caller_locals,
+      uint64_t now, uint32_t rec_depth);
 
   // HVL & OOP runtime (`kernel_hvl*.cpp`, `hvl_builtins.cpp`, `kernel_crv_cov*.cpp`)
   EvalVal EvalHvlNew(const ir::SimDesign& design, const StateBuffer& state,
@@ -1548,10 +1558,15 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   struct LazyInnerMeta {
     uint32_t elem_width = 32u;
     bool elem_signed = true;
+    bool elem_four_state = false;
     bool elem_is_string = false;
+    bool elem_is_real = false;
     bool elem_is_handle = false;
     const std::vector<uint32_t>* elem_handle_offsets = nullptr;
     uint32_t elem_max_bound = 0u;
+    uint32_t elem_fixed_size = 0u;
+    int64_t elem_fixed_lo = 0;
+    bool elem_fixed_descending = false;
     bool is_intermediate = false;
     bool valid = false;
   };
@@ -1569,8 +1584,19 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   EvalVal EvalHvlStmtReceiver(const ir::SimDesign& design, const StateBuffer& state,
                               const ir::HvlMethodCallIrStmt& node,
                               const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth);
+  uint32_t EnsureWritableContainerForStmt(const ir::SimDesign& design, StateBuffer& state,
+                                          const ir::HvlMethodCallIrStmt& node, ir::HvlKind rkind,
+                                          std::vector<Logic4>& locals, uint64_t now, ProcessId pid);
+  uint32_t EnsureWritableContainerForIndexLval(const ir::SimDesign& design, StateBuffer& state,
+                                               const ir::HvlIndexLval& target,
+                                               std::vector<Logic4>& locals, uint64_t now,
+                                               ProcessId driver, bool assoc_key_is_string = false);
   std::optional<uint32_t> InferReceiverEnumId(const ir::SimDesign& design,
                                               const ir::IrExpr& recv) const;
+  std::optional<uint32_t> ResolveReceiverEnumId(const ir::SimDesign& design,
+                                                const StateBuffer& state, const ir::IrExpr& recv,
+                                                const std::vector<Logic4>& locals, uint64_t now,
+                                                uint32_t rec_depth);
   int64_t queue_last_index = -1;
   EvalVal EvalQueueIndex(const ir::SimDesign& design, const StateBuffer& state, uint32_t handle,
                          const ir::IrExpr& expr, const std::vector<Logic4>& locals, uint64_t now,
@@ -1694,7 +1720,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
       const ir::SimDesign& design, const StateBuffer& state, const ir::FuncCallIrExpr& call,
       const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth,
       const std::vector<std::optional<ir::IrLvalue>>* override_arg_lvals = nullptr,
-      std::optional<ObjectId> callee_this = std::nullopt);
+      std::optional<ObjectId> callee_this = std::nullopt,
+      std::span<const ir::HvlKind> override_arg_hvl_kinds = {}, bool args_pre_marshaled = false);
   void ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& state, const ir::IrStmt& stmt,
                     const ir::SimSubprogram& sub, std::vector<Logic4>& locals, uint64_t now,
                     uint32_t rec_depth, bool& returned, bool& broke, bool& continued);
@@ -1746,7 +1773,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                                      uint32_t depth = 0u);
   [[nodiscard]] Logic4 CloneContainerIfNeeded(
       ir::HvlKind dst_hk, ir::HvlKind src_hk, const Logic4& rhs, uint32_t capacity = 0,
-      std::optional<std::pair<int64_t, bool>> dst_fixed_bounds = std::nullopt, uint32_t depth = 0u);
+      std::optional<std::pair<int64_t, bool>> dst_fixed_bounds = std::nullopt, uint32_t depth = 0u,
+      std::optional<bool> dst_elem_four_state = std::nullopt);
   [[nodiscard]] HvlValue PrepareContainerElemWrite(ir::HvlKind elem_kind, uint32_t elem_max_bound,
                                                    const std::vector<uint32_t>& offs,
                                                    const std::vector<ir::HvlKind>& kinds,

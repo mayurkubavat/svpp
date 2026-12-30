@@ -624,29 +624,7 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
   }
   const bool fs = dim.four_state && IsLoweredExprFourState(*b_e, fb);
   if (node.kind == lang::SliceKind::kConstRange) {
-    bool base_is_queue = false;
-    if (const auto* id = std::get_if<lang::IdentExpr>(&node.base->node);
-        id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
-      if (fb != nullptr) {
-        if (const auto lit = fb->slot_by_name.find(id->name); lit != fb->slot_by_name.end()) {
-          const ir::HvlKind hk = (*fb->slots)[lit->second].hvl_kind;
-          base_is_queue = (hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray);
-        }
-      }
-      if (!base_is_queue && current_class_.IsValid()) {
-        const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-        if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
-          const ir::HvlKind hk = cdef.fields[fit->second].hvl_kind;
-          base_is_queue = (hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray);
-        }
-      }
-      if (!base_is_queue && sidx.has_value()) {
-        if (const auto sig = LookupScopeSignal(*sidx, id->name); sig.has_value()) {
-          const ir::HvlKind hk = design_.signals[sig->Index()].hvl_kind;
-          base_is_queue = (hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray);
-        }
-      }
-    }
+    const bool base_is_queue = IsSliceableHvlCollection(*node.base, *b_e, sidx, fb);
     std::optional<int64_t> hi_res;
     std::optional<int64_t> lo_res;
     if (!base_is_queue) {

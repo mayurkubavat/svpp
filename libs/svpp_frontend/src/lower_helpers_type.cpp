@@ -17,24 +17,31 @@
 
 namespace svpp::frontend::detail {
 
+std::vector<lang::ScopeSegment> BuildDataTypeScopeChain(const lang::DataType& dt);
+std::string BuildDataTypeQualifiedBase(const lang::DataType& dt);
+bool TryEnterTypedefAstResolve(const lang::TypedefDecl* td) noexcept;
+void LeaveTypedefAstResolve(const lang::TypedefDecl* td) noexcept;
+void PrependResolvedUnpackedDims(
+    const lang::CompactVector<lang::RangeDim>& ast_dims,
+    std::vector<lang::ResolvedUnpackedDim>& out_dims, const void* ctx,
+    std::optional<int64_t> (*eval_i64)(const void*, const lang::Expr&));
+ParsedTimeLiteral EvalTimeLiteralCore(std::string_view raw, ir::TimescaleInfo ts,
+                                      int32_t global_prec) noexcept;
+
 void Lowerer::BuildPostPass1Indices() {
   std::unordered_set<const lang::CanonicalInstanceBody*> seen_bodies;
   std::unordered_set<const lang::UnitScopeTables*> seen_units;
   for (const ScopeContext& sc : scopes_) {
-    if (sc.elab == nullptr) {
+    if (sc.elab == nullptr)
       continue;
-    }
     const lang::CanonicalInstanceBody* body = &sc.elab->Body();
-    if (seen_bodies.insert(body).second) {
-      for (const auto& [tname, trt] : body->typedefs) {
+    if (!seen_bodies.insert(body).second)
+      continue;
+    for (const auto& [tname, trt] : body->typedefs)
+      fallback_scope_typedefs_.try_emplace(tname, &trt);
+    if (body->unit_scope != nullptr && seen_units.insert(body->unit_scope.get()).second)
+      for (const auto& [tname, trt] : body->unit_scope->typedefs)
         fallback_scope_typedefs_.try_emplace(tname, &trt);
-      }
-      if (body->unit_scope != nullptr && seen_units.insert(body->unit_scope.get()).second) {
-        for (const auto& [tname, trt] : body->unit_scope->typedefs) {
-          fallback_scope_typedefs_.try_emplace(tname, &trt);
-        }
-      }
-    }
   }
 }
 
@@ -128,251 +135,477 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       dt.kind == lang::BaseTypeKind::kUnionTagged) {
     return ResolveDataTypeFull(dt, sidx);
   }
+  std::optional<ClassId> resolved_scope_cid;
   if (dt.kind == lang::BaseTypeKind::kNamed) {
     auto finalize = [&](lang::ResolvedType resolved) -> lang::ResolvedType {
       ApplyPackedDims(resolved, dt, sidx);
       NormalizeUnpackedStructLayout(resolved);
       return resolved;
     };
-    // IEEE 1800-2023 §8.23: Class-scoped typedef (`uvm_resource_types::rsrc_q_t`, `C::my_t`).
-    if (!dt.package_name.empty()) {
-      if (const auto ptit = elab_.package_typedefs.find(dt.package_name);
-          ptit != elab_.package_typedefs.end()) {
-        if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
-          return finalize(tit->second);
-        }
+    struct EvalCtx {
+      const Lowerer* self;
+      size_t eval_sidx;
+    };
+    auto prepend_udims = [&](const lang::CompactVector<lang::RangeDim>& ast_dims,
+                             lang::ResolvedType& rt_out, size_t eval_sc) {
+      if (ast_dims.empty())
+        return;
+      const EvalCtx ectx{this, eval_sc};
+      PrependResolvedUnpackedDims(
+          ast_dims, rt_out.unpacked_dims, &ectx,
+          [](const void* raw, const lang::Expr& ex) -> std::optional<int64_t> {
+            const auto* c = static_cast<const EvalCtx*>(raw);
+            auto r = c->self->EvalStaticI64(ex, c->eval_sidx);
+            return r.has_value() ? std::optional<int64_t>(*r) : std::nullopt;
+          });
+    };
+    struct IsoGuard {
+      ScopedActiveLocalFrame fb{nullptr};
+      ScopedValue<const std::vector<lang::ImportDecl>*> imp;
+      ScopedValue<std::unordered_map<std::string, lang::ResolvedType>> btd;
+      ScopedGenCtx gen;
+      ScopedClassCtx cls;
+      ScopedPkgCtx pkg;
+      IsoGuard(const Lowerer& self, ClassId cid, std::string pname)
+          : imp(self.active_local_imports_, nullptr),
+            btd(self.block_typedefs_, {}),
+            gen(self.active_gen_ctx_, self.active_gen_scope_, nullptr, std::nullopt),
+            cls(self.current_class_, cid),
+            pkg(self.current_pkg_ctx_, std::move(pname)) {}
+    };
+    struct CycGuard {
+      const lang::TypedefDecl* ptr;
+      explicit CycGuard(const lang::TypedefDecl* p) noexcept : ptr(p) {}
+      ~CycGuard() noexcept { LeaveTypedefAstResolve(ptr); }
+      CycGuard(const CycGuard&) = delete;
+      CycGuard& operator=(const CycGuard&) = delete;
+    };
+    auto copy_nettype = [](lang::ResolvedType& dst, const lang::ResolvedType* src) {
+      if (src != nullptr && src->is_user_nettype) {
+        dst.is_user_nettype = true;
+        dst.user_nettype_name = src->user_nettype_name;
+        dst.net_kind = src->net_kind;
+        dst.nettype_resolve_fn = src->nettype_resolve_fn;
+        dst.nettype_resolve_pkg = src->nettype_resolve_pkg;
       }
-      if (const auto pit = pkg_typedef_asts_by_pkg_.find(dt.package_name);
-          pit != pkg_typedef_asts_by_pkg_.end()) {
-        if (const auto tdit = pit->second.find(dt.type_name); tdit != pit->second.end()) {
-          const lang::TypedefDecl* td = tdit->second;
-          if (td != nullptr &&
-              (td->type.kind != lang::BaseTypeKind::kNamed || td->type.type_name != dt.type_name)) {
-            return finalize(ResolveDataTypeFull(td->type, sidx));
+    };
+    auto is_empty_agg = [](const lang::ResolvedType& r) noexcept {
+      return (r.kind == lang::BaseTypeKind::kStructPacked ||
+              r.kind == lang::BaseTypeKind::kUnionPacked ||
+              r.kind == lang::BaseTypeKind::kUnionTagged) &&
+             r.struct_fields.empty();
+    };
+    auto is_fwd_self_td = [](const lang::TypedefDecl& td) {
+      return td.type.kind == lang::BaseTypeKind::kNamed && td.type.package_name.empty() &&
+             td.type.scope_segments.empty() && td.type.class_param_args.empty() &&
+             td.type.type_name == td.name;
+    };
+    auto lookup_pkg_typedef = [&](const std::string& start_pkg, bool allow_unexp,
+                                  bool direct_only = false) -> std::optional<lang::ResolvedType> {
+      std::string owner_pkg;
+      const lang::TypedefDecl* found_td = nullptr;
+      const lang::ResolvedType* found_ert = nullptr;
+      const lang::ResolvedType* first_ert = nullptr;
+      auto check_pkg = [&](const std::string& p) -> bool {
+        const lang::TypedefDecl* cur_td = nullptr;
+        const lang::ResolvedType* cur_ert = nullptr;
+        if (const auto pit = pkg_typedef_asts_by_pkg_.find(p);
+            pit != pkg_typedef_asts_by_pkg_.end()) {
+          if (const auto tdit = pit->second.find(dt.type_name);
+              tdit != pit->second.end() && tdit->second != nullptr) {
+            cur_td = tdit->second;
           }
         }
-      }
-      // IEEE 1800-2023 §8.25: Inside a specialized class method (`function codec::ham_t
-      // codec::mask_ham(...)`), resolve `codec::ham_t` in the active specialization first.
-      // Also dereference class-local typedefs/type params (e.g. `typedef ref_c#(T, D) ref_t;
-      // typedef ref_t::step_res_t step_res_t;`) and block/scope typedefs.
-      std::optional<ClassId> scoped_cid;
-      if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size() &&
-          class_ast_by_id_[current_class_.Index()] != nullptr &&
-          class_ast_by_id_[current_class_.Index()]->name == dt.package_name) {
-        scoped_cid = current_class_;
-      } else {
-        scoped_cid = LookupClassByName(dt.package_name, sidx);
-      }
-      if (!scoped_cid.has_value() && current_class_.IsValid()) {
-        ClassId walk = current_class_;
-        for (uint32_t g = 0; g < 32u && walk.IsValid() && !scoped_cid.has_value(); ++g) {
-          if (walk.Index() < class_param_envs_.size()) {
-            const auto& penv = class_param_envs_[walk.Index()];
-            if (const auto tdit = penv.typedefs.find(dt.package_name);
-                tdit != penv.typedefs.end() && tdit->second.kind == lang::BaseTypeKind::kNamed &&
-                !tdit->second.type_name.empty()) {
-              scoped_cid = LookupClassByName(tdit->second.type_name, sidx);
-            } else if (const auto tpit = penv.type_params.find(dt.package_name);
-                       tpit != penv.type_params.end() &&
-                       tpit->second.kind == lang::BaseTypeKind::kNamed &&
-                       !tpit->second.type_name.empty()) {
-              scoped_cid = LookupClassByName(tpit->second.type_name, sidx);
-            }
+        if (p == "$unit") {
+          if (elab_.unit_scope != nullptr) {
+            if (const auto tit = elab_.unit_scope->typedefs.find(dt.type_name);
+                tit != elab_.unit_scope->typedefs.end())
+              cur_ert = &tit->second;
           }
-          walk = design_.classes[walk.Index()].base_class;
-        }
-      }
-      if (!scoped_cid.has_value() && current_class_.IsValid()) {
-        if (auto enc_rt = LookupEnclosingClassType(current_class_, dt.package_name);
-            enc_rt.has_value() && enc_rt->kind == lang::BaseTypeKind::kNamed &&
-            !enc_rt->type_name.empty()) {
-          scoped_cid = LookupClassByName(enc_rt->type_name, sidx);
-        }
-      }
-      if (!scoped_cid.has_value()) {
-        if (const auto bit = block_typedefs_.find(dt.package_name);
-            bit != block_typedefs_.end() && bit->second.kind == lang::BaseTypeKind::kNamed &&
-            !bit->second.type_name.empty()) {
-          scoped_cid = LookupClassByName(bit->second.type_name, sidx);
-        }
-      }
-      if (!scoped_cid.has_value() && sidx.has_value() && *sidx < scopes_.size() &&
-          scopes_[*sidx].elab != nullptr) {
-        if (const auto* st = scopes_[*sidx].elab->FindTypedef(dt.package_name);
-            st != nullptr && st->kind == lang::BaseTypeKind::kNamed && !st->type_name.empty()) {
-          scoped_cid = LookupClassByName(st->type_name, sidx);
-        }
-      }
-      if (scoped_cid.has_value()) {
-        ClassId walk = *scoped_cid;
-        for (uint32_t g = 0; g < 32u && walk.IsValid(); ++g) {
-          if (walk.Index() < class_param_envs_.size()) {
-            const auto& penv = class_param_envs_[walk.Index()];
-            if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
-              return finalize(tdit->second);
-            }
-            if (const auto tpit = penv.type_params.find(dt.type_name);
-                tpit != penv.type_params.end()) {
-              return finalize(tpit->second);
-            }
-          }
-          walk = design_.classes[walk.Index()].base_class;
-        }
-      }
-    }
-    if (const auto bit = block_typedefs_.find(dt.type_name); bit != block_typedefs_.end()) {
-      return finalize(bit->second);
-    }
-    if (dt.package_name.empty() && active_local_imports_ != nullptr &&
-        !active_local_imports_->empty()) {
-      auto lookup_local_imp_td = [&](bool wildcard) -> std::optional<lang::ResolvedType> {
-        for (auto it = active_local_imports_->rbegin(); it != active_local_imports_->rend(); ++it) {
-          const lang::ImportDecl& imp = *it;
-          if (wildcard ? (imp.symbol_name != "*") : (imp.symbol_name != dt.type_name)) {
-            continue;
-          }
-          if (const auto ptit = elab_.package_typedefs.find(imp.package_name);
+        } else if (!direct_only || cur_td != nullptr || !elab_.packages.contains(p)) {
+          if (const auto ptit = elab_.package_typedefs.find(p);
               ptit != elab_.package_typedefs.end()) {
-            if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
-              return tit->second;
-            }
+            if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end())
+              cur_ert = &tit->second;
           }
-          if (const auto pit = pkg_typedef_asts_by_pkg_.find(imp.package_name);
-              pit != pkg_typedef_asts_by_pkg_.end()) {
-            if (const auto tdit = pit->second.find(dt.type_name); tdit != pit->second.end()) {
-              const lang::TypedefDecl* td = tdit->second;
-              if (td != nullptr && (td->type.kind != lang::BaseTypeKind::kNamed ||
-                                    td->type.type_name != dt.type_name)) {
-                return ResolveDataTypeFull(td->type, sidx);
-              }
+        }
+        if (cur_ert != nullptr && first_ert == nullptr)
+          first_ert = cur_ert;
+        if (cur_td != nullptr) {
+          found_td = cur_td;
+          found_ert = cur_ert;
+          owner_pkg = p;
+          return true;
+        }
+        if (cur_ert != nullptr && cur_ert->kind != lang::BaseTypeKind::kNamed &&
+            !is_empty_agg(*cur_ert)) {
+          found_ert = cur_ert;
+          owner_pkg = p;
+          return true;
+        }
+        return false;
+      };
+      if (direct_only) {
+        (void)check_pkg(start_pkg);
+      } else {
+        std::unordered_set<std::string> visited;
+        (void)VisitPackageGraph(elab_, start_pkg, dt.type_name, visited, 0u, allow_unexp,
+                                check_pkg);
+      }
+      if (found_ert == nullptr)
+        found_ert = first_ert;
+      if (found_td == nullptr && found_ert == nullptr)
+        return std::nullopt;
+      const bool need_chase =
+          found_td != nullptr &&
+          (found_td->type.kind == lang::BaseTypeKind::kNamed || found_ert == nullptr ||
+           found_ert->kind == lang::BaseTypeKind::kNamed || is_empty_agg(*found_ert));
+      if (!need_chase && found_ert != nullptr)
+        return *found_ert;
+      if (found_td != nullptr && TryEnterTypedefAstResolve(found_td)) {
+        const CycGuard cyc{found_td};
+        const IsoGuard iso(*this, ClassId::Invalid(),
+                           (owner_pkg == "$unit") ? std::string{} : owner_pkg);
+        lang::ResolvedType res = ResolveDataTypeFull(found_td->type, std::nullopt);
+        prepend_udims(found_td->unpacked_dims, res, scopes_.size());
+        copy_nettype(res, found_ert);
+        return res;
+      }
+      return found_ert != nullptr ? std::optional<lang::ResolvedType>(*found_ert) : std::nullopt;
+    };
+    auto lookup_in_class = [&](ClassId start_cid, bool tp_first,
+                               uint32_t max_hops = 32u) -> std::optional<lang::ResolvedType> {
+      ClassId walk = start_cid;
+      for (uint32_t g = 0u;
+           g < max_hops && walk.IsValid() && walk.Index() < design_.classes.size(); ++g) {
+        const lang::TypedefDecl* ast_td = nullptr;
+        if (walk.Index() < class_ast_by_id_.size() && class_ast_by_id_[walk.Index()] != nullptr) {
+          for (const lang::TypedefDecl& td : class_ast_by_id_[walk.Index()]->typedefs) {
+            if (td.name == dt.type_name && !is_fwd_self_td(td)) {
+              ast_td = &td;
+              break;
             }
           }
         }
-        return std::nullopt;
-      };
-      if (auto r = lookup_local_imp_td(false); r.has_value()) {
-        return finalize(std::move(*r));
-      }
-      if (auto r = lookup_local_imp_td(true); r.has_value()) {
-        return finalize(std::move(*r));
-      }
-    }
-    if (current_class_.IsValid()) {
-      ClassId walk = current_class_;
-      for (uint32_t g = 0u; g < 32u && walk.IsValid(); ++g) {
+        auto walk_sidx = [&]() -> std::optional<size_t> {
+          if (walk.Index() < class_owner_inst_by_id_.size() &&
+              class_owner_inst_by_id_[walk.Index()] != nullptr) {
+            if (const auto sit = scope_by_elab_.find(class_owner_inst_by_id_[walk.Index()]);
+                sit != scope_by_elab_.end())
+              return sit->second;
+          }
+          return std::nullopt;
+        };
+        const std::string wpkg =
+            (walk.Index() < class_pkg_by_id_.size()) ? class_pkg_by_id_[walk.Index()] : "";
+        auto attach_udims = [&](lang::ResolvedType& rt_out,
+                                const lang::CompactVector<lang::RangeDim>* udims,
+                                bool skip_if_present) {
+          if (udims == nullptr || udims->empty() ||
+              (skip_if_present && !rt_out.unpacked_dims.empty()))
+            return;
+          const IsoGuard iso(*this, walk, wpkg);
+          prepend_udims(*udims, rt_out, walk_sidx().value_or(scopes_.size()));
+        };
         if (walk.Index() < class_param_envs_.size()) {
           const auto& penv = class_param_envs_[walk.Index()];
-          if (const auto tpit = penv.type_params.find(dt.type_name);
-              tpit != penv.type_params.end()) {
-            return finalize(tpit->second);
-          }
-          if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
-            return finalize(tdit->second);
-          }
+          auto try_tp = [&]() -> std::optional<lang::ResolvedType> {
+            if (const auto tpit = penv.type_params.find(dt.type_name);
+                tpit != penv.type_params.end()) {
+              lang::ResolvedType res = tpit->second;
+              if (const auto uit = penv.type_param_unpacked_dims.find(dt.type_name);
+                  uit != penv.type_param_unpacked_dims.end())
+                attach_udims(res, uit->second, true);
+              return res;
+            }
+            return std::nullopt;
+          };
+          auto try_td = [&]() -> std::optional<lang::ResolvedType> {
+            if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
+              lang::ResolvedType res = tdit->second;
+              if (ast_td != nullptr)
+                attach_udims(res, &ast_td->unpacked_dims, false);
+              return res;
+            }
+            return std::nullopt;
+          };
+          if (auto r = tp_first ? try_tp() : try_td(); r.has_value())
+            return r;
+          if (auto r = tp_first ? try_td() : try_tp(); r.has_value())
+            return r;
         }
-        if (walk.Index() >= design_.classes.size()) {
-          break;
+        if (ast_td != nullptr && TryEnterTypedefAstResolve(ast_td)) {
+          const CycGuard cyc{ast_td};
+          const IsoGuard iso(*this, walk, wpkg);
+          const auto wsidx = walk_sidx();
+          lang::ResolvedType res = ResolveDataTypeFull(ast_td->type, wsidx);
+          prepend_udims(ast_td->unpacked_dims, res, wsidx.value_or(scopes_.size()));
+          return res;
         }
         walk = design_.classes[walk.Index()].base_class;
       }
-      if (auto enc_rt = LookupEnclosingClassType(current_class_, dt.type_name);
-          enc_rt.has_value()) {
-        return finalize(std::move(*enc_rt));
-      }
-    }
-    if (dt.package_name.empty() && current_class_.IsValid() &&
-        current_class_.Index() < class_ast_by_id_.size() &&
-        class_ast_by_id_[current_class_.Index()] != nullptr) {
-      for (const lang::ImportDecl& imp : class_ast_by_id_[current_class_.Index()]->imports) {
-        if (imp.symbol_name != "*" && imp.symbol_name != dt.type_name) {
-          continue;
-        }
-        if (const auto pit = pkg_typedef_asts_by_pkg_.find(imp.package_name);
-            pit != pkg_typedef_asts_by_pkg_.end()) {
-          if (const auto tdit = pit->second.find(dt.type_name); tdit != pit->second.end()) {
-            const lang::TypedefDecl* td = tdit->second;
-            if (td != nullptr && (td->type.kind != lang::BaseTypeKind::kNamed ||
-                                  td->type.type_name != dt.type_name)) {
-              return finalize(ResolveDataTypeFull(td->type, sidx));
-            }
-          }
-        }
-      }
-    }
-    auto lookup_owning_pkg_typedef = [&]() -> const lang::ResolvedType* {
-      const std::string eff_pkg =
-          !current_pkg_ctx_.empty()
-              ? current_pkg_ctx_
-              : ((current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size())
-                     ? class_pkg_by_id_[current_class_.Index()]
-                     : std::string{});
-      if (!eff_pkg.empty()) {
-        if (const auto ptit = elab_.package_typedefs.find(eff_pkg);
-            ptit != elab_.package_typedefs.end()) {
-          if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end()) {
-            return &tit->second;
-          }
-        }
-      }
-      return nullptr;
+      return std::nullopt;
     };
-    if (sidx.has_value()) {
-      if (const auto* td = scopes_[*sidx].elab->FindTypedef(dt.type_name); td != nullptr) {
-        return finalize(*td);
+    auto lookup_any_pkg_typedef = [&]() -> std::optional<lang::ResolvedType> {
+      const auto ait = all_package_typedefs_.find(dt.type_name);
+      if (ait != all_package_typedefs_.end() && ait->second != nullptr &&
+          ait->second->kind != lang::BaseTypeKind::kNamed)
+        return *ait->second;
+      if (const auto tdit = pkg_typedef_ast_by_name_.find(dt.type_name);
+          tdit != pkg_typedef_ast_by_name_.end() && tdit->second != nullptr) {
+        for (const auto& [pname, tmap] : pkg_typedef_asts_by_pkg_)
+          if (const auto it = tmap.find(dt.type_name);
+              it != tmap.end() && it->second == tdit->second) {
+            if (auto r = lookup_pkg_typedef(pname, true); r.has_value())
+              return r;
+            break;
+          }
       }
-      if (dt.package_name.empty() && dt.class_param_args.empty() &&
-          !LookupClassByName(dt.type_name, sidx).has_value()) {
-        if (const auto* own_td = lookup_owning_pkg_typedef(); own_td != nullptr) {
-          return finalize(*own_td);
-        }
-        if (const auto tit = all_package_typedefs_.find(dt.type_name);
-            tit != all_package_typedefs_.end()) {
-          return finalize(*tit->second);
-        }
+      if (ait != all_package_typedefs_.end() && ait->second != nullptr)
+        return *ait->second;
+      return std::nullopt;
+    };
+
+    // IEEE 1800-2023 §8.23 / §8.25: Parameterized or nested class-scoped typedefs
+    // (`[pkg::]Class#(...)::typedef_t`, `[pkg::]Outer#(4)::Inner#(8)::typedef_t`).
+    if (!dt.scope_segments.empty()) {
+      resolved_scope_cid = ResolveScopedClassChain(BuildDataTypeScopeChain(dt), {}, sidx);
+      if (resolved_scope_cid.has_value() && IsUnspecializedTemplate(*resolved_scope_cid) &&
+          current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size() &&
+          resolved_scope_cid->Index() < class_ast_by_id_.size() &&
+          class_ast_by_id_[current_class_.Index()] ==
+              class_ast_by_id_[resolved_scope_cid->Index()] &&
+          dt.scope_segments.back().param_args.empty())
+        resolved_scope_cid = current_class_;
+      if (dt.class_param_args.empty() && resolved_scope_cid.has_value())
+        if (auto r = lookup_in_class(*resolved_scope_cid, false); r.has_value())
+          return finalize(std::move(*r));
+    } else if (!dt.package_name.empty()) {
+      if (dt.class_param_args.empty()) {
+        if (auto r = lookup_pkg_typedef(dt.package_name, false); r.has_value())
+          return finalize(std::move(*r));
+        const std::optional<ClassId> scoped_cid =
+            (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size() &&
+             class_ast_by_id_[current_class_.Index()] != nullptr &&
+             class_ast_by_id_[current_class_.Index()]->name == dt.package_name)
+                ? std::optional<ClassId>(current_class_)
+                : ResolveScopedClassChain(BuildDataTypeScopeChain(dt), {}, sidx);
+        if (scoped_cid.has_value())
+          if (auto r = lookup_in_class(*scoped_cid, false); r.has_value())
+            return finalize(std::move(*r));
       }
-    } else {
-      if (current_class_.IsValid() && current_class_.Index() < class_owner_inst_by_id_.size()) {
-        if (const lang::ElaboratedInstance* owner = class_owner_inst_by_id_[current_class_.Index()];
-            owner != nullptr) {
-          if (const auto* td = owner->FindTypedef(dt.type_name); td != nullptr) {
-            return finalize(*td);
+    } else if (dt.class_param_args.empty()) {
+      auto is_top_cls = [&](ClassId cid) {
+        return cid.IsValid() && !(cid.Index() < enclosing_class_by_id_.size() &&
+                                  enclosing_class_by_id_[cid.Index()].IsValid());
+      };
+      auto pkg_has_cls = [&](const std::string& p) {
+        const auto pc = LookupClassByName(dt.type_name, std::nullopt, p);
+        return pc.has_value() && is_top_cls(*pc);
+      };
+      auto cls_has_nested = [&](ClassId cid) {
+        return cid.Index() < design_.classes.size() &&
+               design_.class_by_name.contains(design_.classes[cid.Index()].name + "::" +
+                                              std::string(dt.type_name));
+      };
+      auto resolve_unqual = [&]() -> std::optional<lang::ResolvedType> {
+        std::optional<lang::ResolvedType> imp_hit;
+        // 1. Block scope: block_typedefs_ -> active_local_imports_ (typedef or shadowing class).
+        if (const auto bit = block_typedefs_.find(dt.type_name); bit != block_typedefs_.end())
+          return bit->second;
+        if (ForEachLocalImportPkg(dt.type_name, [&](const std::string& p) {
+              if (pkg_has_cls(p))
+                return true;
+              imp_hit = lookup_pkg_typedef(p, false);
+              return imp_hit.has_value();
+            }))
+          return imp_hit;
+
+        // 2. Class scope: interleave typedef/type_param vs nested class per class & enclosing
+        // level, then class-local imports.
+        if (current_class_.IsValid()) {
+          ClassId w = current_class_;
+          for (uint32_t g = 0u; g < 32u && w.IsValid() && w.Index() < design_.classes.size();
+               w = design_.classes[w.Index()].base_class, ++g) {
+            if (auto r = lookup_in_class(w, true, 1u); r.has_value())
+              return r;
+            if (cls_has_nested(w))
+              return std::nullopt;
+          }
+          std::optional<lang::ResolvedType> enc_hit;
+          if (ForEachEnclosingClass(current_class_, [&](ClassId enc) {
+                if (auto r = lookup_in_class(enc, true, 1u); r.has_value()) {
+                  enc_hit = std::move(r);
+                  return true;
+                }
+                return cls_has_nested(enc);
+              }))
+            return enc_hit;
+          if (current_class_.Index() < class_ast_by_id_.size() &&
+              class_ast_by_id_[current_class_.Index()] != nullptr) {
+            if (ForEachImportPkg(&class_ast_by_id_[current_class_.Index()]->imports, dt.type_name,
+                                 [&](const std::string& p) {
+                                   if (pkg_has_cls(p))
+                                     return true;
+                                   imp_hit = lookup_pkg_typedef(p, false);
+                                   return imp_hit.has_value();
+                                 }))
+              return imp_hit;
           }
         }
-      }
-      if (elab_.unit_scope != nullptr) {
-        if (const auto tit = elab_.unit_scope->typedefs.find(dt.type_name);
-            tit != elab_.unit_scope->typedefs.end()) {
-          return finalize(tit->second);
-        }
-      }
-      const bool is_known_class_or_spec =
-          dt.package_name.empty() &&
-          (!dt.class_param_args.empty() || LookupClassByName(dt.type_name, sidx).has_value());
-      if (!is_known_class_or_spec) {
-        if (dt.package_name.empty()) {
-          if (const auto* own_td = lookup_owning_pkg_typedef(); own_td != nullptr) {
-            return finalize(*own_td);
+
+        // 3. Module scope (active scope `sidx`, or `current_class_` owning instance when `!sidx`).
+        const lang::ElaboratedInstance* mod_elab = nullptr;
+        std::optional<size_t> mod_sidx = sidx;
+        if (current_pkg_ctx_.empty()) {
+          if (sidx.has_value() && *sidx < scopes_.size()) {
+            mod_elab = scopes_[*sidx].elab;
+          } else if (current_class_.IsValid() &&
+                     current_class_.Index() < class_owner_inst_by_id_.size()) {
+            mod_elab = class_owner_inst_by_id_[current_class_.Index()];
+            if (mod_elab != nullptr)
+              if (const auto sit = scope_by_elab_.find(mod_elab); sit != scope_by_elab_.end())
+                mod_sidx = sit->second;
           }
         }
-        if (const auto ftit = fallback_scope_typedefs_.find(dt.type_name);
-            ftit != fallback_scope_typedefs_.end()) {
-          return finalize(*ftit->second);
-        }
-        if (scopes_.empty()) {
-          for (const lang::ElaboratedInstance& root : elab_.roots) {
-            if (const auto* td = root.FindTypedef(dt.type_name); td != nullptr) {
-              return finalize(*td);
+        if (mod_elab != nullptr) {
+          const auto oit = inst_local_classes_.find(mod_elab);
+          const auto* lc_map = (mod_sidx.has_value() && *mod_sidx < scopes_.size())
+                                   ? &scopes_[*mod_sidx].local_classes
+                                   : (oit != inst_local_classes_.end() ? &oit->second : nullptr);
+          if (lc_map != nullptr)
+            if (const auto lcit = lc_map->find(dt.type_name);
+                lcit != lc_map->end() && is_top_cls(lcit->second))
+              return std::nullopt;
+          const auto& b_tds = mod_elab->Body().typedefs;
+          const auto btit = b_tds.find(dt.type_name);
+          const lang::ResolvedType* body_td = (btit != b_tds.end()) ? &btit->second : nullptr;
+          const lang::ModuleDecl* mdecl = mod_elab->decl;
+          const lang::TypedefDecl* local_td = nullptr;
+          if (mdecl != nullptr)
+            for (const lang::ModuleItem& it : mdecl->items)
+              if (const auto* ltd = std::get_if<lang::TypedefDecl>(&it.node);
+                  ltd != nullptr && ltd->name == dt.type_name && !is_fwd_self_td(*ltd)) {
+                local_td = ltd;
+                break;
+              }
+          if (local_td != nullptr) {
+            if (body_td != nullptr && body_td->kind != lang::BaseTypeKind::kNamed &&
+                !is_empty_agg(*body_td))
+              return *body_td;
+            if (TryEnterTypedefAstResolve(local_td)) {
+              const CycGuard cyc{local_td};
+              const IsoGuard iso(*this, ClassId::Invalid(), std::string{});
+              lang::ResolvedType res = ResolveDataTypeFull(local_td->type, mod_sidx);
+              prepend_udims(local_td->unpacked_dims, res, mod_sidx.value_or(scopes_.size()));
+              copy_nettype(res, body_td);
+              return res;
             }
           }
+          bool mod_imp_hit = false;
+          auto scan_mod_imports = [&](bool wildcard) -> std::optional<lang::ResolvedType> {
+            if (mdecl == nullptr)
+              return std::nullopt;
+            for (size_t i = mdecl->items.size(); i-- > 0u;) {
+              const auto* imp = std::get_if<lang::ImportDecl>(&mdecl->items[i].node);
+              if (imp == nullptr ||
+                  (wildcard ? (imp->symbol_name != "*") : (imp->symbol_name != dt.type_name)))
+                continue;
+              if (pkg_has_cls(imp->package_name))
+                return mod_imp_hit = true, std::nullopt;
+              if (auto r = lookup_pkg_typedef(imp->package_name, false); r.has_value())
+                return mod_imp_hit = true, std::move(r);
+            }
+            return std::nullopt;
+          };
+          if (auto r = scan_mod_imports(false); r.has_value() || mod_imp_hit)
+            return r;
+          if (body_td != nullptr && (body_td->kind != lang::BaseTypeKind::kNamed ||
+                                     LookupClassByName(body_td->type_name, mod_sidx).has_value()))
+            return *body_td;
+          if (auto r = scan_mod_imports(true); r.has_value() || mod_imp_hit)
+            return r;
+          if (body_td != nullptr)
+            return *body_td;
         }
-        if (dt.package_name.empty()) {
-          if (const auto tit = all_package_typedefs_.find(dt.type_name);
-              tit != all_package_typedefs_.end()) {
-            return finalize(*tit->second);
+
+        // 4. Package scope (`eff_pkg`: direct class -> direct typedef -> explicit/wildcard imports
+        //    per IEEE §26.3 -> direct non-AST fallback).
+        const std::string eff_pkg =
+            !current_pkg_ctx_.empty()
+                ? current_pkg_ctx_
+                : ((current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size())
+                       ? class_pkg_by_id_[current_class_.Index()]
+                       : std::string{});
+        if (!eff_pkg.empty()) {
+          if (const auto pcit = pkg_classes_.find(eff_pkg); pcit != pkg_classes_.end())
+            if (const auto cit = pcit->second.find(dt.type_name);
+                cit != pcit->second.end() && is_top_cls(cit->second))
+              return std::nullopt;
+          if (auto r = lookup_pkg_typedef(eff_pkg, false, true); r.has_value())
+            return r;
+          if (const auto iit = pkg_imports_by_pkg_.find(eff_pkg);
+              iit != pkg_imports_by_pkg_.end()) {
+            const auto& imps = iit->second.imports;
+            for (const bool wild : {false, true}) {
+              for (size_t i = imps.size(); i-- > 0u;) {
+                const lang::ImportDecl* imp = imps[i];
+                if (wild ? (imp->symbol_name != "*") : (imp->symbol_name != dt.type_name))
+                  continue;
+                if (pkg_has_cls(imp->package_name))
+                  return std::nullopt;
+                if (auto r = lookup_pkg_typedef(imp->package_name, false); r.has_value())
+                  return r;
+              }
+            }
+            for (const lang::PackageExportDecl* exp : iit->second.exports) {
+              if (exp->package_name == "*" ||
+                  (exp->symbol_name != "*" && exp->symbol_name != dt.type_name))
+                continue;
+              if (pkg_has_cls(exp->package_name))
+                return std::nullopt;
+              if (auto r = lookup_pkg_typedef(exp->package_name, false); r.has_value())
+                return r;
+            }
           }
+          if (const auto ptit = elab_.package_typedefs.find(eff_pkg);
+              ptit != elab_.package_typedefs.end())
+            if (const auto tit = ptit->second.find(dt.type_name); tit != ptit->second.end())
+              return tit->second;
         }
-      }
+
+        // 5. `$unit` scope (top-level `$unit` class -> `$unit` typedef -> `elab_.unit_imports`).
+        const auto uit = unit_classes_by_name_.find(dt.type_name);
+        if (uit != unit_classes_by_name_.end() && is_top_cls(uit->second))
+          return std::nullopt;
+        if (auto r = lookup_pkg_typedef("$unit", true); r.has_value())
+          return r;
+        if (ForEachImportPkg(&elab_.unit_imports, dt.type_name, [&](const std::string& p) {
+              if (pkg_has_cls(p))
+                return true;
+              imp_hit = lookup_pkg_typedef(p, false);
+              return imp_hit.has_value();
+            }))
+          return imp_hit;
+
+        // 6. Fallback across scopes/packages (only when not a known class).
+        if (!LookupClassByName(dt.type_name, sidx).has_value()) {
+          if (!sidx.has_value()) {
+            if (const auto ftit = fallback_scope_typedefs_.find(dt.type_name);
+                ftit != fallback_scope_typedefs_.end())
+              return *ftit->second;
+            if (scopes_.empty())
+              for (const lang::ElaboratedInstance& root : elab_.roots)
+                if (const auto* td = root.FindTypedef(dt.type_name))
+                  return *td;
+          }
+          if (auto r = lookup_any_pkg_typedef(); r.has_value())
+            return r;
+        }
+        return std::nullopt;
+      };
+      if (auto r = resolve_unqual(); r.has_value())
+        return finalize(std::move(*r));
     }
   }
   lang::ResolvedType rt;
@@ -381,32 +614,39 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
   rt.type_name = dt.type_name;
   rt.modport_name = dt.modport_name;
   if (dt.kind == lang::BaseTypeKind::kNamed) {
-    if (!dt.package_name.empty() && dt.package_name != "$unit" &&
-        !elab_.packages.contains(dt.package_name)) {
-      const std::string qual = dt.package_name + "::" + dt.type_name;
-      if (const auto qcid = LookupClassByName(qual, sidx); qcid.has_value()) {
-        rt.type_name = design_.classes[qcid->Index()].name;
-      } else {
-        rt.type_name = qual;
+    if (!dt.scope_segments.empty()) {
+      const std::string base_cls =
+          resolved_scope_cid.has_value()
+              ? (design_.classes[resolved_scope_cid->Index()].name + "::" +
+                 std::string(dt.type_name))
+              : BuildDataTypeQualifiedBase(dt);
+      if (!dt.class_param_args.empty())
+        rt.type_name = ResolveClassSpecMangledName(base_cls, dt.class_param_args, sidx);
+      else if (const auto ncid = LookupClassByName(base_cls, sidx); ncid.has_value())
+        rt.type_name = design_.classes[ncid->Index()].name;
+      else
+        rt.type_name = base_cls;
+    } else {
+      if (!dt.package_name.empty() && dt.package_name != "$unit" &&
+          !elab_.packages.contains(dt.package_name)) {
+        const std::string qual = dt.package_name + "::" + dt.type_name;
+        const auto qcid = LookupClassByName(qual, sidx);
+        rt.type_name = qcid.has_value() ? design_.classes[qcid->Index()].name : qual;
+      } else if (const auto cid = LookupClassByName(dt.type_name, sidx, dt.package_name);
+                 cid.has_value()) {
+        rt.type_name = design_.classes[cid->Index()].name;
+      } else if (!dt.package_name.empty()) {
+        rt.type_name = dt.package_name + "::" + dt.type_name;
       }
-    } else if (const auto cid = LookupClassByName(dt.type_name, sidx, dt.package_name);
-               cid.has_value()) {
-      rt.type_name = design_.classes[cid->Index()].name;
-    } else if (!dt.package_name.empty()) {
-      rt.type_name = dt.package_name + "::" + dt.type_name;
-    }
-    if (!dt.class_param_args.empty()) {
-      rt.type_name = ResolveClassSpecMangledName(rt.type_name, dt.class_param_args, sidx);
+      if (!dt.class_param_args.empty())
+        rt.type_name = ResolveClassSpecMangledName(rt.type_name, dt.class_param_args, sidx);
     }
   } else if (dt.kind == lang::BaseTypeKind::kVirtualInterface && !dt.class_param_args.empty()) {
     rt.type_name = FormatVirtualInterfaceTypeQuick(dt, sidx);
   }
   auto set_int = [&](uint32_t w, bool fs) {
-    rt.width = w;
-    rt.msb = static_cast<int32_t>(w - 1u);
-    rt.lsb = 0;
-    rt.is_signed = !dt.explicit_unsigned;
-    rt.four_state = fs;
+    rt.width = w, rt.msb = static_cast<int32_t>(w - 1u), rt.lsb = 0;
+    rt.is_signed = !dt.explicit_unsigned, rt.four_state = fs;
   };
   switch (dt.kind) {
     case lang::BaseTypeKind::kInt:
@@ -425,21 +665,14 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
       set_int(8, false);
       break;
     case lang::BaseTypeKind::kTime:
-      rt.width = 64;
-      rt.msb = 63;
-      rt.lsb = 0;
-      rt.four_state = true;
+      rt.width = 64, rt.msb = 63, rt.lsb = 0, rt.four_state = true;
       break;
     case lang::BaseTypeKind::kBit:
-      rt.width = 1;
-      rt.four_state = false;
+      rt.width = 1, rt.four_state = false;
       break;
     case lang::BaseTypeKind::kReal:
-      rt.width = 64;
-      rt.is_signed = true;
-      rt.is_packed = false;
-      rt.four_state = false;
-      rt.is_shortreal = dt.is_shortreal;
+      rt.width = 64, rt.is_signed = true, rt.is_packed = false;
+      rt.four_state = false, rt.is_shortreal = dt.is_shortreal;
       break;
     case lang::BaseTypeKind::kString:
     case lang::BaseTypeKind::kEvent:
@@ -492,256 +725,13 @@ lang::ResolvedType Lowerer::ResolveAstTypeQuick(const lang::DataType& dt,
 
 Lowerer::ParsedTimeLiteral Lowerer::EvalTimeLiteral(std::string_view raw,
                                                     std::optional<size_t> sidx) const noexcept {
-  // IEEE 1800-2023 §5.8: Parse `<number><unit>` (`s`, `ms`, `us`, `ns`, `ps`, `fs`, `step`),
-  // scale to active scope's `timeunit`, and round to active scope's `timeprecision`.
-  const ir::TimescaleInfo ts = ActiveScopeTimescale(sidx);
-  std::string num_str;
-  num_str.reserve(raw.size());
-  bool has_dot = false;
-  size_t pos = 0;
-  while (pos < raw.size()) {
-    const char c = raw[pos];
-    if (c >= '0' && c <= '9') {
-      num_str.push_back(c);
-      ++pos;
-    } else if (c == '.') {
-      has_dot = true;
-      num_str.push_back(c);
-      ++pos;
-    } else if (c == '_') {
-      ++pos;
-    } else {
-      break;
-    }
-  }
-  const std::string_view unit = raw.substr(pos);
-  const uint64_t ticks_per_unit = ts.TicksPerUnit();
-  if (unit == "step") {
-    const uint64_t global_ticks_per_unit = ts.GlobalTicksPerUnit(design_.timescale.precision_exp);
-    return ParsedTimeLiteral{
-        .int_units = (global_ticks_per_unit <= 1u) ? 1u : 0u,
-        .real_units = 1.0 / static_cast<double>(global_ticks_per_unit),
-        .is_real = (global_ticks_per_unit > 1u),
-        .is_step = true,
-    };
-  }
-  int32_t lit_exp = ts.unit_exp;
-  if (unit == "s")
-    lit_exp = 0;
-  else if (unit == "ms")
-    lit_exp = -3;
-  else if (unit == "us")
-    lit_exp = -6;
-  else if (unit == "ns")
-    lit_exp = -9;
-  else if (unit == "ps")
-    lit_exp = -12;
-  else if (unit == "fs")
-    lit_exp = -15;
-  const int32_t exp_diff = lit_exp - ts.unit_exp;
-  // Exact integer fast path when the literal has no decimal point and unit >= module timeunit.
-  if (!has_dot && exp_diff >= 0 && !num_str.empty()) {
-    uint64_t v = std::strtoull(num_str.c_str(), nullptr, 10);
-    bool overflow = false;
-    for (int32_t i = 0; i < exp_diff; ++i) {
-      if (v > std::numeric_limits<uint64_t>::max() / 10u) {
-        overflow = true;
-        break;
-      }
-      v *= 10u;
-    }
-    if (!overflow) {
-      return ParsedTimeLiteral{
-          .int_units = v,
-          .real_units = static_cast<double>(v),
-          .is_real = false,
-          .is_step = false,
-      };
-    }
-  }
-  double val = !num_str.empty() ? std::strtod(num_str.c_str(), nullptr) : 0.0;
-  double scaled_units = val * std::pow(10.0, static_cast<double>(exp_diff));
-  if (scaled_units <= 0.0 || !std::isfinite(scaled_units)) {
-    return ParsedTimeLiteral{};
-  }
-  // Round to design precision (`10^{precision_exp}` s), clamping before `llround` to prevent UB.
-  constexpr double kMaxSafeLlround = 9223372036854774784.0;
-  double raw_ticks = scaled_units * static_cast<double>(ticks_per_unit);
-  if (!std::isfinite(raw_ticks) || raw_ticks <= 0.0) {
-    return ParsedTimeLiteral{};
-  }
-  if (raw_ticks > kMaxSafeLlround) {
-    raw_ticks = kMaxSafeLlround;
-  }
-  const auto rounded_ticks = static_cast<uint64_t>(std::llround(raw_ticks));
-  if (ticks_per_unit <= 1u || (rounded_ticks % ticks_per_unit) == 0u) {
-    const uint64_t int_u = rounded_ticks / ticks_per_unit;
-    return ParsedTimeLiteral{
-        .int_units = int_u,
-        .real_units = static_cast<double>(int_u),
-        .is_real = false,
-        .is_step = false,
-    };
-  }
-  const double quantized_units =
-      static_cast<double>(rounded_ticks) / static_cast<double>(ticks_per_unit);
-  const double clamped_q = std::clamp(quantized_units, 0.0, kMaxSafeLlround);
-  return ParsedTimeLiteral{
-      .int_units = static_cast<uint64_t>(std::llround(clamped_q)),
-      .real_units = quantized_units,
-      .is_real = true,
-      .is_step = false,
-  };
+  return EvalTimeLiteralCore(raw, ActiveScopeTimescale(sidx), design_.timescale.precision_exp);
 }
 
 uint64_t Lowerer::EvalTimeLiteralTicks(std::string_view raw,
                                        std::optional<size_t> sidx) const noexcept {
   const ParsedTimeLiteral tl = EvalTimeLiteral(raw, sidx);
   return tl.int_units;
-}
-
-namespace {
-
-thread_local const LocalFrameBuilder* g_active_local_frame = nullptr;
-
-struct SavedBlockFrameState {
-  LocalFrameBuilder* fb = nullptr;
-  const std::vector<lang::ImportDecl>** imp_slot = nullptr;
-  const std::vector<lang::ImportDecl>* prev_imp = nullptr;
-  const LocalFrameBuilder* prev_fb = nullptr;
-  std::unordered_map<std::string, lang::ResolvedType>* td_slot = nullptr;
-  std::unordered_map<std::string, lang::ResolvedType> saved_typedefs;
-  std::unordered_map<std::string, uint32_t> saved_slots;
-  std::unordered_map<std::string, lang::ResolvedType> saved_types;
-  std::unordered_map<std::string, SignalId> saved_statics;
-  std::unordered_map<std::string, lang::ResolvedType> saved_static_types;
-  std::unordered_map<std::string, ArrayId> saved_arrays;
-  std::unordered_map<std::string, Logic4> saved_val_params;
-  std::unordered_map<std::string, double> saved_real_params;
-  std::unordered_map<std::string, std::string> saved_str_params;
-  std::unordered_map<std::string, ClassConstArrayParam> saved_array_params;
-  size_t saved_import_count = 0;
-  std::vector<lang::ImportDecl> fallback_imports;
-};
-
-}  // namespace
-
-const LocalFrameBuilder* GetActiveLocalFrame() noexcept;
-const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexcept;
-void* PushBlockFrameGuard(LocalFrameBuilder* fb, const lang::CompactVector<lang::ImportDecl>& imps,
-                          const std::vector<lang::ImportDecl>*& active_imps,
-                          std::unordered_map<std::string, lang::ResolvedType>* block_tds);
-void PopBlockFrameGuard(void* state) noexcept;
-std::optional<Result<Logic4>> TryEvalLocalArrayParamElem(
-    const LocalFrameBuilder* fb, const lang::IdentExpr& bid, const lang::Expr& idx_expr,
-    const void* ctx, Result<int64_t> (*eval_i64)(const void*, const lang::Expr&));
-
-const LocalFrameBuilder* GetActiveLocalFrame() noexcept {
-  return g_active_local_frame;
-}
-
-const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexcept {
-  const LocalFrameBuilder* prev = g_active_local_frame;
-  g_active_local_frame = fb;
-  return prev;
-}
-
-void* PushBlockFrameGuard(LocalFrameBuilder* fb, const lang::CompactVector<lang::ImportDecl>& imps,
-                          const std::vector<lang::ImportDecl>*& active_imps,
-                          std::unordered_map<std::string, lang::ResolvedType>* block_tds) {
-  auto* st = new SavedBlockFrameState();
-  st->fb = fb;
-  st->imp_slot = &active_imps;
-  st->prev_imp = active_imps;
-  st->td_slot = block_tds;
-  if (block_tds != nullptr) {
-    st->saved_typedefs = *block_tds;
-  }
-  if (fb != nullptr) {
-    st->prev_fb = SetActiveLocalFrame(fb);
-    st->saved_slots = fb->slot_by_name;
-    st->saved_types = fb->type_by_name;
-    st->saved_statics = fb->static_signals;
-    st->saved_static_types = fb->static_types;
-    st->saved_arrays = fb->static_arrays;
-    st->saved_val_params = fb->local_val_params;
-    st->saved_real_params = fb->local_real_params;
-    st->saved_str_params = fb->local_str_params;
-    st->saved_array_params = fb->local_array_params;
-    st->saved_import_count = fb->local_imports.size();
-    fb->local_imports.insert(fb->local_imports.end(), imps.begin(), imps.end());
-    active_imps = &fb->local_imports;
-  } else if (!imps.empty()) {
-    if (st->prev_imp != nullptr) {
-      st->fallback_imports = *st->prev_imp;
-    }
-    st->fallback_imports.insert(st->fallback_imports.end(), imps.begin(), imps.end());
-    active_imps = &st->fallback_imports;
-  }
-  return st;
-}
-
-void PopBlockFrameGuard(void* raw) noexcept {
-  auto* st = static_cast<SavedBlockFrameState*>(raw);
-  if (st == nullptr) {
-    return;
-  }
-  if (st->fb != nullptr) {
-    SetActiveLocalFrame(st->prev_fb);
-    st->fb->local_imports.resize(st->saved_import_count);
-    st->fb->slot_by_name = std::move(st->saved_slots);
-    st->fb->type_by_name = std::move(st->saved_types);
-    st->fb->static_signals = std::move(st->saved_statics);
-    st->fb->static_types = std::move(st->saved_static_types);
-    st->fb->static_arrays = std::move(st->saved_arrays);
-    st->fb->local_val_params = std::move(st->saved_val_params);
-    st->fb->local_real_params = std::move(st->saved_real_params);
-    st->fb->local_str_params = std::move(st->saved_str_params);
-    st->fb->local_array_params = std::move(st->saved_array_params);
-  }
-  if (st->imp_slot != nullptr) {
-    *st->imp_slot = st->prev_imp;
-  }
-  if (st->td_slot != nullptr) {
-    *st->td_slot = std::move(st->saved_typedefs);
-  }
-  delete st;
-}
-
-std::optional<Result<Logic4>> TryEvalLocalArrayParamElem(
-    const LocalFrameBuilder* fb, const lang::IdentExpr& bid, const lang::Expr& idx_expr,
-    const void* ctx, Result<int64_t> (*eval_i64)(const void*, const lang::Expr&)) {
-  const LocalFrameBuilder* eff_fb = (fb != nullptr) ? fb : GetActiveLocalFrame();
-  if (eff_fb == nullptr || !bid.package_scope.empty() || !bid.scope_chain.empty()) {
-    return std::nullopt;
-  }
-  const auto ait = eff_fb->local_array_params.find(bid.name);
-  if (ait == eff_fb->local_array_params.end()) {
-    return std::nullopt;
-  }
-  auto idx_res = eval_i64(ctx, idx_expr);
-  if (!idx_res.has_value()) {
-    return Result<Logic4>(std::unexpected(std::move(idx_res).error()));
-  }
-  const ClassConstArrayParam& ca = ait->second;
-  const bool asc = ca.left <= ca.right;
-  if (asc ? (*idx_res >= ca.left && *idx_res <= ca.right)
-          : (*idx_res <= ca.left && *idx_res >= ca.right)) {
-    const auto sl = static_cast<size_t>(asc ? (*idx_res - ca.left) : (ca.left - *idx_res));
-    if (sl < ca.elems.size()) {
-      if (const auto* lv = std::get_if<Logic4>(&ca.elems[sl]); lv != nullptr) {
-        return Result<Logic4>(*lv);
-      }
-    }
-    return std::nullopt;
-  }
-  if (!ca.elems.empty()) {
-    if (const auto* lv0 = std::get_if<Logic4>(&ca.elems[0]); lv0 != nullptr) {
-      return Result<Logic4>(ca.is_four_state ? Logic4::AllX(lv0->Width(), lv0->IsSigned())
-                                             : Logic4::Zero(lv0->Width(), lv0->IsSigned()));
-    }
-  }
-  return std::nullopt;
 }
 
 Result<int64_t> Lowerer::EvalStaticI64(const lang::Expr& e, size_t sidx,

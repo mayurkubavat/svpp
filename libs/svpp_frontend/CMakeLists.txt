@@ -17,6 +17,7 @@ add_library(
   src/lower_system_queries.cpp
   src/lower_clocking_bind.cpp
   src/lower_clocking_expr.cpp
+  src/lower_clocking_slice_helpers.cpp
   src/lower_modport_ifarray.cpp
   src/lower_modport_hier.cpp
   src/lower_behavior.cpp

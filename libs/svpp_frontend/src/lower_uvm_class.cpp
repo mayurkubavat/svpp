@@ -616,6 +616,15 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
       if (const auto aki = TryResolveAssocKeyDim(*adim, std::nullopt))
         key_w = aki->key_width, key_sg = aki->key_signed;
   }
+  uint32_t fixed_arr_sz = uinfo.fixed_arr_sz;
+  int64_t fixed_arr_lo = uinfo.fixed_arr_lo;
+  bool fixed_arr_desc = uinfo.fixed_arr_desc;
+  if (hk == ir::HvlKind::kAssocArray && uinfo.fm_udims.size() >= 2u &&
+      uinfo.fm_udims[1].kind == ir::HvlKind::kDynArray && uinfo.fm_udims[1].fixed_size > 0u) {
+    fixed_arr_sz = uinfo.fm_udims[1].fixed_size;
+    fixed_arr_lo = uinfo.fm_udims[1].fixed_lo;
+    fixed_arr_desc = uinfo.fm_udims[1].fixed_descending;
+  }
   const bool has_udims = !uinfo.fm_udims.empty();
   const ir::HvlKind leaf_hk = ClassifyHvlKind(frt, {});
   ir::HvlKind elem_hk = LookupInnerElemHvlKind(f.type, f.unpacked_dims, std::nullopt);
@@ -677,9 +686,9 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
       .elem_queue_capacity = (uinfo.fm_udims.size() >= 2u)
                                  ? uinfo.fm_udims[1].queue_capacity
                                  : InnerQueueCapacity(f.type, f.unpacked_dims, std::nullopt),
-      .fixed_array_size = uinfo.fixed_arr_sz,
-      .fixed_array_lo = uinfo.fixed_arr_lo,
-      .fixed_array_descending = uinfo.fixed_arr_desc,
+      .fixed_array_size = fixed_arr_sz,
+      .fixed_array_lo = fixed_arr_lo,
+      .fixed_array_descending = fixed_arr_desc,
       .init_val = std::move(init_val),
       .struct_fields = InternStructFields(frt.struct_fields),
       .embedded_handle_offsets = std::move(emb_offs),

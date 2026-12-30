@@ -13,6 +13,9 @@
 
 namespace svpp::frontend::detail {
 
+std::vector<lang::ScopeSegment> BuildDataTypeScopeChain(const lang::DataType& dt);
+std::string BuildDataTypeQualifiedBase(const lang::DataType& dt);
+
 void Lowerer::InstantiateBareDefaultClassSpec(const lang::CompactVector<lang::ScopeSegment>& chain,
                                               size_t ci, std::optional<size_t> sidx) {
   if (ci >= chain.size() || design_.classes.size() >= 32768u) {
@@ -86,12 +89,9 @@ void Lowerer::DiscoverInstanceClassSpecs() {
         } else if (ai < cls->params.size()) {
           pdecl = &cls->params[ai];
         }
-        if (arg.is_type && arg.type_val && !arg.type_val->class_param_args.empty()) {
-          std::string nested_base = arg.type_val->type_name;
-          if (!arg.type_val->package_name.empty()) {
-            nested_base = arg.type_val->package_name + "::" + arg.type_val->type_name;
-          }
-          RegSpec(nested_base, arg.type_val->class_param_args);
+        if (arg.is_type && arg.type_val &&
+            (!arg.type_val->class_param_args.empty() || !arg.type_val->scope_segments.empty())) {
+          Type(*arg.type_val);
         }
         lang::ClassSpecArg sa;
         if (!self.ResolveSingleClassSpecArg(arg, pdecl, sidx, nullptr, sa, nullptr, owner_pkg)) {
@@ -132,12 +132,11 @@ void Lowerer::DiscoverInstanceClassSpecs() {
       }
     }
     void Type(const lang::DataType& dt) {
+      if (!dt.scope_segments.empty()) {
+        Chain(BuildDataTypeScopeChain(dt));
+      }
       if (!dt.class_param_args.empty()) {
-        std::string bname = dt.type_name;
-        if (!dt.package_name.empty()) {
-          bname = dt.package_name + "::" + dt.type_name;
-        }
-        Args(dt.class_param_args), RegSpec(bname, dt.class_param_args);
+        Args(dt.class_param_args), RegSpec(BuildDataTypeQualifiedBase(dt), dt.class_param_args);
       }
       for (const auto& rd : dt.packed_dims)
         Expr(rd.msb.get()), Expr(rd.lsb.get());
@@ -393,12 +392,25 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
     } else if (ai < base_cls->params.size()) {
       pdecl = &base_cls->params[ai];
     }
-    if (arg.is_type && arg.type_val != nullptr && !arg.type_val->class_param_args.empty()) {
-      std::string nested_base = arg.type_val->type_name;
-      if (!arg.type_val->package_name.empty()) {
-        nested_base = arg.type_val->package_name + "::" + arg.type_val->type_name;
+    if (arg.is_type && arg.type_val != nullptr) {
+      if (!arg.type_val->scope_segments.empty()) {
+        const auto chain = BuildDataTypeScopeChain(*arg.type_val);
+        const bool lead_pkg =
+            chain.size() > 1u && chain[0].param_args.empty() &&
+            (chain[0].name == "$unit" || elab_.packages.contains(chain[0].name));
+        std::string qual;
+        for (size_t ci = lead_pkg ? 1u : 0u; ci < chain.size(); ++ci) {
+          qual = qual.empty() ? chain[ci].name : (qual + "::" + chain[ci].name);
+          if (!chain[ci].param_args.empty()) {
+            InstantiateNestedClassSpec(lead_pkg ? (chain[0].name + "::" + qual) : qual,
+                                       chain[ci].param_args);
+          }
+        }
       }
-      InstantiateNestedClassSpec(nested_base, arg.type_val->class_param_args);
+      if (!arg.type_val->class_param_args.empty()) {
+        InstantiateNestedClassSpec(BuildDataTypeQualifiedBase(*arg.type_val),
+                                   arg.type_val->class_param_args);
+      }
     }
     lang::ClassSpecArg sa;
     const lang::CompactVector<lang::RangeDim>* udims = nullptr;
@@ -586,7 +598,7 @@ ResolvedBaseTypedef Lowerer::ResolveTypedefChainForBase(ClassId cid, std::string
     if (found_td != nullptr && found_td->type.kind == lang::BaseTypeKind::kNamed &&
         !found_td->type.type_name.empty()) {
       if (found_td->type.type_name == bare && found_td->type.package_name.empty() &&
-          found_td->type.class_param_args.empty()) {
+          found_td->type.scope_segments.empty() && found_td->type.class_param_args.empty()) {
         return {.base_name = bare, .def_pkg = search_pkg, .param_args = nullptr};
       }
       if (!found_td->type.class_param_args.empty()) {

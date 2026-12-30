@@ -451,7 +451,15 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
     uint32_t qh = h;
     if (qh == 0u && mut_state_for_calls_ != nullptr && node.receiver != nullptr &&
         (node.method == "push_back" || node.method == "push_front" || node.method == "insert")) {
-      qh = EnsureStructQueueHandle(design, *mut_state_for_calls_, node, locals, now, current_proc_);
+      if (std::holds_alternative<ir::SliceIrExpr>(node.receiver->node) ||
+          std::holds_alternative<ir::TernaryIrExpr>(node.receiver->node)) {
+        qh = EnsureStructQueueHandle(design, *mut_state_for_calls_, node, locals, now,
+                                     current_proc_);
+      }
+      if (qh == 0u) {
+        qh = EnsureWritableContainerForStmt(design, *mut_state_for_calls_, node, rkind, locals, now,
+                                            current_proc_);
+      }
     }
     if (auto st = ExecQueueBuiltinStmt(design, state, qh, node, locals, now, SourceLoc::Unknown(),
                                        rec_depth);
@@ -464,15 +472,12 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
   if (rkind == ir::HvlKind::kDynArray) {
     if (node.method == "delete" && !IsConstRefExpr(node.receiver.get())) {
       if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-        for (const HvlValue& e : da->elems) {
-          hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(e));
-        }
+        for (const HvlValue& e : da->elems) hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(e));
         da->elems.clear();
       }
     }
     return;
   }
-
   if (rkind == ir::HvlKind::kAssocArray) {
     if (mut_state_for_calls_ != nullptr &&
         !(node.method == "delete" && IsConstRefExpr(node.receiver.get()))) {
@@ -481,7 +486,6 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
     }
     return;
   }
-
   if (rkind == ir::HvlKind::kMailbox) {
     if ((node.method == "try_put" || node.method == "put") && !node.args.empty()) {
       if (auto* mb = hvl_heap.GetMailbox(h);
@@ -497,17 +501,16 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
     }
     return;
   }
-
   if (rkind == ir::HvlKind::kSemaphore) {
     if (node.method == "put") {
       if (auto* sem = hvl_heap.GetSemaphore(h); sem != nullptr) {
         int64_t n = 1;
         if (!node.args.empty()) {
-          n = static_cast<int64_t>(
-              EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1)
-                  .logic.Resize(64, true)
-                  .ToU64()
-                  .value_or(1));
+          n = static_cast<int64_t>(EvalExpr(design, state, *node.args[0], locals, now,
+                                            rec_depth + 1)
+                                       .logic.Resize(64, true)
+                                       .ToU64()
+                                       .value_or(1));
         }
         sem->keys += n;
         DrainSemaphoreWaiters(*sem);
@@ -529,19 +532,21 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
         target_sub_id = mit->second;
       }
     }
-  } else if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
-    if (TryExecObjectRngMethodStmt(design, state, ObjectId(h), node, locals, now, rec_depth)) {
-      return;
-    }
-    // Synchronous OOP class void-method dispatch (static if non-virtual per §8.20, else dynamic).
-    if (node.static_subprogram_id.has_value()) {
-      target_sub_id = *node.static_subprogram_id;
-      target_this = ObjectId(h);
-    } else {
-      const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
-      if (const auto mit = cdef.vtable.find(node.method); mit != cdef.vtable.end()) {
-        target_sub_id = mit->second;
+  } else if (detail::CanBeClassObjectKind(rkind) && !recv.is_string && !recv.is_real) {
+    if (const auto* obj = hvl_heap.GetObject(ObjectId(h)); obj != nullptr) {
+      if (TryExecObjectRngMethodStmt(design, state, ObjectId(h), node, locals, now, rec_depth)) {
+        return;
+      }
+      // Synchronous OOP class void-method dispatch (static if non-virtual per §8.20, else dynamic).
+      if (node.static_subprogram_id.has_value()) {
+        target_sub_id = *node.static_subprogram_id;
         target_this = ObjectId(h);
+      } else {
+        const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+        if (const auto mit = cdef.vtable.find(node.method); mit != cdef.vtable.end()) {
+          target_sub_id = mit->second;
+          target_this = ObjectId(h);
+        }
       }
     }
   }
@@ -555,7 +560,7 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
     }
     const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &locals);
     (void)EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &node.arg_lvals,
-                                 target_this);
+                                 target_this, {}, /*args_pre_marshaled=*/true);
   }
 }
 
