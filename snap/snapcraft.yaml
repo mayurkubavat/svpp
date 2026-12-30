@@ -109,12 +109,11 @@ parts:
         -DmetaSMT_USE_STP=OFF \
         -DmetaSMT_USE_CVC4=OFF \
         -DmetaSMT_USE_YICES2=OFF \
-        -DmetaSMT_USE_SWORD=OFF \
-        -DmetaSMT_USE_AIGER=OFF \
-        -DmetaSMT_USE_MiniSAT=OFF \
-        -DmetaSMT_USE_PicoSAT=OFF \
-        -DmetaSMT_USE_Lingeling=OFF \
-        -DmetaSMT_USE_CVC4_old=OFF
+        -DmetaSMT_USE_MiniSat=OFF \
+        -DmetaSMT_USE_picosat=OFF \
+        -DmetaSMT_USE_lingeling=OFF \
+        -DmetaSMT_USE_Aiger=OFF \
+        -DmetaSMT_USE_CW=OFF
       cmake --build "$CRAFT_PART_BUILD" -j "$(nproc)"
       cmake --install "$CRAFT_PART_BUILD"
     prime:

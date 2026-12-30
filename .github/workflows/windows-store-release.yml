@@ -155,12 +155,11 @@ jobs:
             -DmetaSMT_USE_STP=OFF `
             -DmetaSMT_USE_CVC4=OFF `
             -DmetaSMT_USE_YICES2=OFF `
-            -DmetaSMT_USE_SWORD=OFF `
-            -DmetaSMT_USE_AIGER=OFF `
-            -DmetaSMT_USE_MiniSAT=OFF `
-            -DmetaSMT_USE_PicoSAT=OFF `
-            -DmetaSMT_USE_Lingeling=OFF `
-            -DmetaSMT_USE_CVC4_old=OFF
+            -DmetaSMT_USE_MiniSat=OFF `
+            -DmetaSMT_USE_picosat=OFF `
+            -DmetaSMT_USE_lingeling=OFF `
+            -DmetaSMT_USE_Aiger=OFF `
+            -DmetaSMT_USE_CW=OFF
           if ($LASTEXITCODE -ne 0) { throw "CRAVE configure failed" }
           cmake --build $craveBld -j 4
           if ($LASTEXITCODE -ne 0) { throw "CRAVE build failed" }
