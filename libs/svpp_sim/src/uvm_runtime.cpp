@@ -478,7 +478,7 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUvmDpiBridge(
     return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "SV++"};
   }
   if (sub.dpi_c_name == "uvm_dpi_get_tool_version_c") {
-    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "1.13.1"};
+    return EvalVal{.is_string = true, .logic = Logic4::Zero(64, false), .str = "1.14.0"};
   }
 
   // 2. Accellera UVM 1.2 & 1800.2-2020 POSIX regex DPI bridge (`uvm_regex.svh`).

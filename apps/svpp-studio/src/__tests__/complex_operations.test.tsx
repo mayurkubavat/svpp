@@ -68,7 +68,7 @@ describe("Complex Operations — Canvas2D NaN Trap, Automation Bus, 3-Pane Toggl
       selectedSignal: null,
       radix: "hex",
       layoutPreset: "debug",
-      theme: "graphite-mono-light",
+      theme: "daylight-hybrid",
       showWelcome: false,
       paletteOpen: false,
       shortcutsOpen: false,
@@ -169,7 +169,7 @@ describe("Complex Operations — Canvas2D NaN Trap, Automation Bus, 3-Pane Toggl
         c1: c.c1,
         c2: c.c2,
         radix: "hex",
-        theme: "graphite-mono-dark",
+        theme: "workbench-dark",
         timescale,
         hover: null,
       });
@@ -201,9 +201,9 @@ describe("Complex Operations — Canvas2D NaN Trap, Automation Bus, 3-Pane Toggl
     expect(handle).toBeDefined();
     expect(handle?.version).toBe("1.0");
 
-    await dispatchStudioCommand("setTheme", { theme: "graphite-mono-dark" });
-    expect(getStudioStateSnapshot().theme).toBe("graphite-mono-dark");
-    expect(document.documentElement.dataset.theme).toBe("graphite-mono-dark");
+    await dispatchStudioCommand("setTheme", { theme: "workbench-dark" });
+    expect(getStudioStateSnapshot().theme).toBe("workbench-dark");
+    expect(document.documentElement.dataset.theme).toBe("workbench-dark");
 
     await dispatchStudioCommand("selectSignal", { path: "x_origin_pipe.data_out" });
     expect(getStudioStateSnapshot().selectedSignal).toBe("x_origin_pipe.data_out");
@@ -279,14 +279,14 @@ describe("Complex Operations — Canvas2D NaN Trap, Automation Bus, 3-Pane Toggl
     expect(screen.queryByRole("dialog", { name: "Command palette" })).not.toBeInTheDocument();
     expect(document.activeElement).toBe(filterInput);
 
-    // Reopen, fuzzy search Graphite Mono Dark, press Enter to execute
+    // Reopen, fuzzy search Silicon Slate Dark, press Enter to execute
     fireEvent.keyDown(window, { key: "k", metaKey: true });
     const searchInput2 = screen.getByRole("combobox", { name: "Search commands" });
-    fireEvent.change(searchInput2, { target: { value: "Graphite Mono Dark" } });
+    fireEvent.change(searchInput2, { target: { value: "Silicon Slate Dark" } });
     fireEvent.keyDown(searchInput2, { key: "Enter" });
 
     await waitFor(() => {
-      expect(document.documentElement.dataset.theme).toBe("graphite-mono-dark");
+      expect(document.documentElement.dataset.theme).toBe("workbench-dark");
     });
   });
 

@@ -169,7 +169,7 @@ describe("svWave zoom region retention & scrollbar invariants", () => {
         annotations={[]}
         selectedSignal={null}
         radix="hex"
-        theme="graphite-mono-light"
+        theme="daylight-hybrid"
         onSelectSignal={() => {}}
         onFocusTime={onFocusTime}
         onZoomBy={onZoomBy}
@@ -344,7 +344,7 @@ describe("svWave hierarchical signal groups & nested subgroups", () => {
           annotations={[]}
           selectedSignal={null}
           radix="hex"
-          theme="graphite-mono-light"
+          theme="daylight-hybrid"
           traceGroups={s.traceGroups}
           traceSignalConfigs={s.traceSignalConfigs}
           onSelectSignal={() => {}}
@@ -379,7 +379,7 @@ describe("svWave hierarchical signal groups & nested subgroups", () => {
         annotations={[]}
         selectedSignal={null}
         radix="hex"
-        theme="graphite-mono-light"
+        theme="daylight-hybrid"
         traceGroups={sCollapsed.traceGroups}
         traceSignalConfigs={sCollapsed.traceSignalConfigs}
         onSelectSignal={() => {}}
@@ -556,7 +556,7 @@ describe("WaveDrom-inspired overlays: auto-causal arrows, manual relations, ref-
         }}
         annotations={[]}
         radix="hex"
-        theme="graphite-mono-light"
+        theme="daylight-hybrid"
         selectedSignal={null}
         onSelectSignal={() => {}}
         onFocusTime={() => {}}
@@ -627,7 +627,7 @@ describe("WaveDrom-inspired overlays: auto-causal arrows, manual relations, ref-
       c1: 50,
       c2: null,
       radix: "hex",
-      theme: "graphite-mono-light",
+      theme: "daylight-hybrid",
       timescale: {
         timeunit_exp: -9,
         timeprecision_exp: -9,

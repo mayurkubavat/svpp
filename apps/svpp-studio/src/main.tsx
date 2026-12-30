@@ -1,5 +1,7 @@
 import { Component, type ErrorInfo, type ReactNode, StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import "@silicon/workbench-kit/tokens.css";
+import "@silicon/workbench-kit/workbench.css";
 import "./styles.css";
 import { App } from "./App";
 

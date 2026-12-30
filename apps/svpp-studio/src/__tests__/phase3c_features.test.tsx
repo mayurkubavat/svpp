@@ -192,7 +192,7 @@ describe("Phase 3C-1: Protocol Decoders & SimCompare Canvas2D Mismatch Overlays"
       c1: 40,
       c2: 65,
       radix: "hex",
-      theme: "graphite-mono-light",
+      theme: "daylight-hybrid",
       timescale: {
         timeunit_exp: -9,
         timeprecision_exp: -9,

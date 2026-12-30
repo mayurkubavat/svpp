@@ -10,37 +10,34 @@ import {
   THEME_STORAGE_KEY,
 } from "./themes";
 
-describe("SV++ Studio swappable theme engine", () => {
+describe("SV++ Studio Silicon Slate theme engine", () => {
   beforeEach(() => {
     window.localStorage.clear();
     delete document.documentElement.dataset.theme;
   });
 
-  it("defaults to archival-lab-light when localStorage is empty or invalid", () => {
-    expect(DEFAULT_THEME_ID).toBe("archival-lab-light");
-    expect(loadSavedTheme()).toBe("archival-lab-light");
+  it("defaults to daylight-hybrid and migrates legacy persisted theme strings cleanly", () => {
+    expect(DEFAULT_THEME_ID).toBe("daylight-hybrid");
+    expect(loadSavedTheme()).toBe("daylight-hybrid");
 
     window.localStorage.setItem(THEME_STORAGE_KEY, "nonexistent-preset");
-    expect(loadSavedTheme()).toBe("archival-lab-light");
+    expect(loadSavedTheme()).toBe("daylight-hybrid");
     expect(isThemeId("nonexistent-preset")).toBe(false);
-    expect(isThemeId("archival-lab-light")).toBe(true);
-    expect(isThemeId("archival-lab-dark")).toBe(true);
-    expect(isThemeId("graphite-mono-light")).toBe(true);
-    expect(isThemeId("graphite-mono-dark")).toBe(true);
+    expect(isThemeId("daylight-hybrid")).toBe(true);
+    expect(isThemeId("workbench-dark")).toBe(true);
+    expect(isThemeId("archival-lab-light")).toBe(false);
+
+    window.localStorage.setItem(THEME_STORAGE_KEY, "obsidian-eda-dark");
+    expect(loadSavedTheme()).toBe("workbench-dark");
+
+    window.localStorage.setItem(THEME_STORAGE_KEY, "archival-lab-light");
+    expect(loadSavedTheme()).toBe("daylight-hybrid");
   });
 
-  it("applies dataset.theme, CSS custom properties, and persists svpp.theme across all 10 presets", () => {
+  it("exposes strictly 2 canonical Silicon Slate modes and persists svpp.theme", () => {
     expect(STUDIO_THEMES.map((t) => t.id)).toEqual([
-      "archival-lab-light",
-      "archival-lab-dark",
-      "graphite-mono-light",
-      "graphite-mono-dark",
-      "apple-calendar-light",
-      "apple-calendar-dark",
-      "silicon-dark",
-      "high-contrast",
-      "obsidian-eda-dark",
-      "slate-eda-hybrid",
+      "daylight-hybrid",
+      "workbench-dark",
     ]);
 
     for (const preset of STUDIO_THEMES) {
@@ -60,40 +57,23 @@ describe("SV++ Studio swappable theme engine", () => {
     }
   });
 
-  it("resolves Graphite Mono Light and Dark waveform canvas palettes directly from CSS tokens", () => {
-    applyTheme("graphite-mono-light");
-    const lightPal = readWaveformPalette("graphite-mono-light");
-    expect(lightPal.bg).toBe("#ffffff");
-    expect(lightPal.c1).toBe("#18181b");
-    expect(lightPal.c2).toBe("#4f46e5");
-    expect(lightPal.one).toBe("#15803d");
-    expect(lightPal.busStroke).toBe("#2563eb");
+  it("keeps the waveform & schematic canvas always dark #11151b across both modes", () => {
+    applyTheme("daylight-hybrid");
+    const dayPal = readWaveformPalette("daylight-hybrid");
+    expect(dayPal.bg).toBe("#11151b");
+    expect(dayPal.one).toBe("#34d399");
+    expect(dayPal.x).toBe("#f43f5e");
+    expect(dayPal.z).toBe("#f59e0b");
+    expect(dayPal.c1).toBe("#facc15");
+    expect(dayPal.busStroke).toBe("#38bdf8");
+    expect(getThemeById("daylight-hybrid").colorScheme).toBe("light");
 
-    applyTheme("graphite-mono-dark");
-    const darkPal = readWaveformPalette("graphite-mono-dark");
-    expect(darkPal.bg).toBe("#16181c");
-    expect(darkPal.c1).toBe("#f4f4f5");
-    expect(darkPal.c2).toBe("#818cf8");
-    expect(darkPal.one).toBe("#4ade80");
-    expect(getThemeById("graphite-mono-dark").colorScheme).toBe("dark");
-
-    applyTheme("obsidian-eda-dark");
-    const edaDarkPal = readWaveformPalette("obsidian-eda-dark");
-    expect(edaDarkPal.bg).toBe("#080a0d");
-    expect(edaDarkPal.one).toBe("#22e559");
-    expect(edaDarkPal.c1).toBe("#facc15");
-    expect(edaDarkPal.groupAccent).toBe("#facc15");
-    expect(getThemeById("obsidian-eda-dark").colorScheme).toBe("dark");
-
-    applyTheme("slate-eda-hybrid");
-    const edaHybridPal = readWaveformPalette("slate-eda-hybrid");
-    expect(edaHybridPal.bg).toBe("#080a0d");
-    expect(edaHybridPal.one).toBe("#22e559");
-    expect(edaHybridPal.busStroke).toBe("#22d3ee");
-    expect(getThemeById("slate-eda-hybrid").colorScheme).toBe("light");
-
-    // Switching back to default light removes EDA-only custom plot overrides
-    applyTheme("graphite-mono-light");
-    expect(document.documentElement.style.getPropertyValue("--schem-bg")).toBe("");
+    applyTheme("workbench-dark");
+    const darkPal = readWaveformPalette("workbench-dark");
+    expect(darkPal.bg).toBe("#11151b");
+    expect(darkPal.one).toBe("#34d399");
+    expect(darkPal.c1).toBe("#facc15");
+    expect(darkPal.busStroke).toBe("#38bdf8");
+    expect(getThemeById("workbench-dark").colorScheme).toBe("dark");
   });
 });

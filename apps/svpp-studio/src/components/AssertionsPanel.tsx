@@ -3,9 +3,27 @@
 // - Hit/fail counts + click-to-jump C1 to first failure/hit timestamp & source location
 
 import { useMemo, useState } from "react";
+import { SILICON_VERDICTS, type VerdictKind } from "@silicon/workbench-kit";
 import { useListKeyboardNav } from "../hooks/useListKeyboardNav";
 import { RefreshIcon } from "./Icons";
 import type { AssertionsReportPayload, AssertionStatusKind, AssertionSummary } from "../types";
+
+function verdictForStatus(status: AssertionStatusKind): VerdictKind {
+  switch (status) {
+    case "PASS":
+      return "proven";
+    case "FAIL":
+      return "cex";
+    case "COVERED":
+      return "covered";
+    case "VACUOUS":
+      return "undet";
+    case "UNEVALUATED":
+    case "DISABLED":
+    default:
+      return "unreach";
+  }
+}
 
 // Older hosts initialized unexecuted declarations to PASS.
 function checkStatus(item: AssertionSummary): AssertionStatusKind {
@@ -164,6 +182,7 @@ export function AssertionsPanel({
             <tbody>
               {items.map((a, idx) => {
                 const status = checkStatus(a);
+                const verdict = SILICON_VERDICTS[verdictForStatus(status)];
                 const targetTime = a.fail_count > 0 ? a.first_fail_time : a.first_hit_time;
                 return (
                   <tr
@@ -174,7 +193,10 @@ export function AssertionsPanel({
                     onClick={() => setActiveIdx(idx)}
                   >
                     <td>
-                      <span className={`status-pill mono ${badgeClass(status)}`}>{status}</span>
+                      <span className={`status-pill mono ${badgeClass(status)}`}>
+                        <span aria-hidden="true" style={{ marginRight: 3 }}>{verdict.glyph}</span>
+                        {status}
+                      </span>
                     </td>
                     <td>
                       {a.fail_count > 0 && onInspect ? (

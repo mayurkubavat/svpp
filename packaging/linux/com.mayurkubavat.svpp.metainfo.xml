@@ -57,6 +57,11 @@
   <content_rating type="oars-1.1" />
 
   <releases>
+    <release version="1.14.0" date="2026-12-29">
+      <description>
+        <p>Major simulation throughput, large-SoC scalability, IEEE 1800-2023 conformance, and Silicon Slate Studio workbench release: multi-top elaboration, 2-step/3-step build stages, binary .ircache v7 snapshots, and DPI auto-build; 4-state narrow fast path, word-wise slices, batched pure-flop wakeup, direct CRV sampler with warm Z3 reuse, edge-split fanout, lazy force/array planes, IR boxing, and guarded port collapsing; 3-layer diagnostic waivers and default W3023 bind diagnostics; IEEE 1800-2023 Clause 35 DPI-C canonical svDpiVersion ("1800-2005"), 2-state DPI X-loss warnings, and standard C extern export stubs; case-inside per-item signedness/ranges, gen-bind localparams, and struct-array patterns; streaming runtime logs; and the Silicon Slate SV++ Studio UI update with Focus Modes and Debug Story Strip.</p>
+      </description>
+    </release>
     <release version="1.13.1" date="2026-12-21">
       <description>
         <p>Security and runtime hardening across VPI, DPI-C, checkpoints, and HVL GC: default-deny untrusted native dlopen on checkpoint load with explicit allowlist directories, atomic staged validation of checkpoint IDs and ExecFrame variants, UAF-free DpiRuntime/Kernel teardown with fiber abortion and thread-local svScope isolation, 64-bit generation-tagged VPI handles closing ABA hijacking, weak-token VpiSession deferred-callback lifetimes and full checkpoint state resync, GC elem_handle_offsets persistence and memory-cap enforcement, in-place DPI open-array and string[] marshaling, IEEE 1800-2023 §35.5.5 4-state DPI return width and global-precision vpiScaledRealTime conformance, slice-preserving bit-select forces, transitive IEEE 1735 ancestor-scope protection, and LLVM 23 clang-tidy cleanups.</p>

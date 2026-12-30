@@ -1,7 +1,7 @@
 {
   "name": "svpp-studio-ui",
   "private": true,
-  "version": "1.13.1",
+  "version": "1.14.0",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {
@@ -23,6 +23,7 @@
     "@codemirror/view": "^6.36.5",
     "@lezer/highlight": "^1.2.1",
     "@modelcontextprotocol/ext-apps": "^2.0.4",
+    "@silicon/workbench-kit": "file:./vendor/silicon-workbench-kit-0.1.0.tgz",
     "dockview": "^8.9.1",
     "dockview-core": "^8.9.1",
     "elkjs": "^0.12.1",

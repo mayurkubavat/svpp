@@ -205,7 +205,7 @@ describe("Phase 3A: Bidirectional .gtkw & Canonical .svpp-session Interchange", 
       expandedBuses: [],
       markers: [{ id: "m1", time: 25, label: "Fail", color: "rose" }],
       radix: "hex",
-      theme: "graphite-mono-dark",
+      theme: "workbench-dark",
       layoutPreset: "debug",
       showSvaOverlay: true,
       showUpfOverlay: false,
@@ -225,7 +225,7 @@ describe("Phase 3A: Bidirectional .gtkw & Canonical .svpp-session Interchange", 
         "top.b": { radix: "bin", color: "rose" },
       },
       layoutPreset: "debug",
-      theme: "graphite-mono-dark",
+      theme: "workbench-dark",
       showUpfOverlay: false,
       showSvaOverlay: true,
     });
@@ -233,7 +233,7 @@ describe("Phase 3A: Bidirectional .gtkw & Canonical .svpp-session Interchange", 
     const parsed = parseSvppSession(a);
     expect(parsed.schema).toBe("svpp.session/1");
     expect(parsed.showUpfOverlay).toBe(false);
-    expect(parsed.theme).toBe("graphite-mono-dark");
+    expect(parsed.theme).toBe("workbench-dark");
   });
 
   it("normalizes WCP color names and runs store reload / active loads / session actions", async () => {
@@ -277,7 +277,7 @@ describe("Phase 3B: Verdi Cross-Probing & SVA/UPF Canvas2D Track Overlays", () =
         waveform={wave}
         annotations={[]}
         radix="hex"
-        theme="graphite-mono-light"
+        theme="daylight-hybrid"
         selectedSignal="top.pd_core.stage1_q"
         onSelectSignal={onSelectSignal}
         onFocusTime={onFocusTime}
@@ -451,7 +451,7 @@ describe("Phase 3B: Verdi Cross-Probing & SVA/UPF Canvas2D Track Overlays", () =
       c1: 20,
       c2: null,
       radix: "hex",
-      theme: "graphite-mono-light",
+      theme: "daylight-hybrid",
       timescale: {
         timeunit_exp: -9,
         timeprecision_exp: -9,
@@ -481,7 +481,7 @@ describe("Phase 3B: Verdi Cross-Probing & SVA/UPF Canvas2D Track Overlays", () =
       c1: 20,
       c2: null,
       radix: "hex",
-      theme: "graphite-mono-dark",
+      theme: "workbench-dark",
       timescale: {
         timeunit_exp: -9,
         timeprecision_exp: -9,

@@ -183,7 +183,7 @@ describe("Track 4: PortalMenu, MenuBar, Dockview Cleanup & VCS/Xcelium Explorer"
       selectedSignal: null,
       radix: "hex",
       layoutPreset: "debug",
-      theme: "apple-calendar-light",
+      theme: "daylight-hybrid",
       showWelcome: false,
       paletteOpen: false,
       shortcutsOpen: false,

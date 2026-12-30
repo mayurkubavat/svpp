@@ -5,7 +5,7 @@ import { resetMockBackend } from "../backend";
 import { useStudioStore } from "../store/studioStore";
 import { applyTheme, readWaveformPalette } from "../themes";
 
-describe("Warm Archival Lab theme, Debug Story Strip & Focus Modes", () => {
+describe("Silicon Slate theme, Debug Story Strip & Focus Modes", () => {
   beforeEach(() => {
     window.localStorage.clear();
     resetMockBackend("x-origin");
@@ -19,7 +19,7 @@ describe("Warm Archival Lab theme, Debug Story Strip & Focus Modes", () => {
       radix: "hex",
       layoutPreset: "debug",
       focusMode: "debug",
-      theme: "archival-lab-light",
+      theme: "daylight-hybrid",
       showWelcome: false,
       paletteOpen: false,
       shortcutsOpen: false,
@@ -37,25 +37,25 @@ describe("Warm Archival Lab theme, Debug Story Strip & Focus Modes", () => {
     });
   });
 
-  it("exposes Warm Archival Lab light & dark palettes matching the Silicon Suite tokens", () => {
-    applyTheme("archival-lab-light");
-    const light = readWaveformPalette("archival-lab-light");
-    expect(document.documentElement.dataset.theme).toBe("archival-lab-light");
-    expect(document.documentElement.style.getPropertyValue("--bg")).toBe("#f6f5f1");
-    expect(document.documentElement.style.getPropertyValue("--accent")).toBe("#1d5f5b");
-    expect(light.bg).toBe("#fdfcfa");
-    expect(light.one).toBe("#2f7a4c");
-    expect(light.x).toBe("#b4471b");
-    expect(light.z).toBe("#9a6700");
+  it("exposes Silicon Slate daylight-hybrid & workbench-dark palettes with always-dark scope canvas", () => {
+    applyTheme("daylight-hybrid");
+    const light = readWaveformPalette("daylight-hybrid");
+    expect(document.documentElement.dataset.theme).toBe("daylight-hybrid");
+    expect(document.documentElement.style.getPropertyValue("--bg")).toBe("#eef1f5");
+    expect(document.documentElement.style.getPropertyValue("--accent")).toBe("#1d5fd6");
+    expect(light.bg).toBe("#11151b");
+    expect(light.one).toBe("#34d399");
+    expect(light.x).toBe("#f43f5e");
+    expect(light.z).toBe("#f59e0b");
 
-    applyTheme("archival-lab-dark");
-    const dark = readWaveformPalette("archival-lab-dark");
-    expect(document.documentElement.dataset.theme).toBe("archival-lab-dark");
-    expect(document.documentElement.style.getPropertyValue("--bg")).toBe("#1e1e1c");
-    expect(document.documentElement.style.getPropertyValue("--accent")).toBe("#5fb3ab");
-    expect(dark.bg).toBe("#171715");
-    expect(dark.one).toBe("#5dbb82");
-    expect(dark.x).toBe("#f08a5d");
+    applyTheme("workbench-dark");
+    const dark = readWaveformPalette("workbench-dark");
+    expect(document.documentElement.dataset.theme).toBe("workbench-dark");
+    expect(document.documentElement.style.getPropertyValue("--bg")).toBe("#161b22");
+    expect(document.documentElement.style.getPropertyValue("--accent")).toBe("#4c8dff");
+    expect(dark.bg).toBe("#11151b");
+    expect(dark.one).toBe("#34d399");
+    expect(dark.x).toBe("#f43f5e");
   });
 
   it("switches Focus Modes (Debug, UVM, Signoff, What-If) via rail, persists, and updates Debug Story Strip", async () => {

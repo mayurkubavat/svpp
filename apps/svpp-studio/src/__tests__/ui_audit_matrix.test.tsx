@@ -59,7 +59,7 @@ function resetStudioTestState() {
     selectedSignal: null,
     radix: "hex",
     layoutPreset: "debug",
-    theme: "apple-calendar-light",
+    theme: "daylight-hybrid",
     showWelcome: false,
     paletteOpen: false,
     shortcutsOpen: false,
@@ -124,25 +124,24 @@ describe("SV++ Studio v1.0.0 — Layer 1 Exhaustive UI Audit Matrix", () => {
     }
   });
 
-  it("cycles and selects all 4 Studio themes via switcher, icon toggle, and keyboard shortcut T", async () => {
+  it("toggles between the 2 Silicon Slate modes via icon toggle and keyboard shortcut T", async () => {
     const user = userEvent.setup();
     render(<App />);
     await waitFor(() => expect(screen.getByTestId("unified-top-toolbar")).toBeInTheDocument());
 
-    const switcher = screen.getByTestId("theme-switcher") as HTMLSelectElement;
-    for (const t of STUDIO_THEMES) {
-      fireEvent.change(switcher, { target: { value: t.id } });
-      expect(document.documentElement.dataset.theme).toBe(t.id);
-      expect(window.localStorage.getItem("svpp.theme")).toBe(t.id);
-    }
+    expect(STUDIO_THEMES.map((t) => t.id)).toEqual(["daylight-hybrid", "workbench-dark"]);
+    expect(screen.queryByTestId("theme-switcher")).not.toBeInTheDocument();
+    expect(document.documentElement.dataset.theme).toBe("daylight-hybrid");
 
-    // Cycle theme button
+    // Toggle dark mode button
     await user.click(screen.getByTestId("tb-theme-toggle"));
-    expect(document.documentElement.dataset.theme).toBe("archival-lab-light");
+    expect(document.documentElement.dataset.theme).toBe("workbench-dark");
+    expect(window.localStorage.getItem("svpp.theme")).toBe("workbench-dark");
 
-    // Keyboard shortcut `T` cycles to next theme
+    // Keyboard shortcut `T` toggles back to daylight-hybrid
     fireEvent.keyDown(window, { key: "t" });
-    expect(document.documentElement.dataset.theme).toBe("archival-lab-dark");
+    expect(document.documentElement.dataset.theme).toBe("daylight-hybrid");
+    expect(window.localStorage.getItem("svpp.theme")).toBe("daylight-hybrid");
   });
 
   // ---------------------------------------------------------------------------
@@ -177,7 +176,7 @@ describe("SV++ Studio v1.0.0 — Layer 1 Exhaustive UI Audit Matrix", () => {
       { testId: "tb-panel-power", ariaLabel: /Power Panel/i, tipMatch: /UPF/i },
       { testId: "tb-panel-assertions", ariaLabel: /Assertions Panel/i, tipMatch: /SVA/i },
       { testId: "tb-panel-diagnostics", ariaLabel: /Diagnostics Panel/i, tipMatch: /Diagnostics/i },
-      { testId: "tb-theme-toggle", ariaLabel: /Cycle theme/i, tipMatch: /\(T\)/ },
+      { testId: "tb-theme-toggle", ariaLabel: /Toggle Dark Mode/i, tipMatch: /\(T\)/ },
       { testId: "tb-command-palette", ariaLabel: /Command Palette/i, tipMatch: /⌘K/ },
       { testId: "tb-shortcuts", ariaLabel: /Keyboard shortcuts/i, tipMatch: /\(\?\)/ },
     ];

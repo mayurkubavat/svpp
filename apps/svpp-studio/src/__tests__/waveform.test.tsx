@@ -135,7 +135,7 @@ function resetStudioState() {
     selectedSignal: null,
     radix: "hex",
     layoutPreset: "debug",
-    theme: "apple-calendar-light",
+    theme: "daylight-hybrid",
     showWelcome: false,
     paletteOpen: false,
     shortcutsOpen: false,
@@ -446,7 +446,7 @@ describe("Track 4 — VCS / Verdi Interactive Waveform UI & Gestures", () => {
         }}
         annotations={[]}
         radix="hex"
-        theme="apple-calendar-light"
+        theme="daylight-hybrid"
         selectedSignal={null}
         onSelectSignal={vi.fn()}
         onFocusTime={vi.fn()}

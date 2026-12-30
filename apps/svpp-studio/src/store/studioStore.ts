@@ -5,7 +5,8 @@
 
 import { create } from "zustand";
 import { backend, isNativeInProcessBridge, isTauriRuntime } from "../backend";
-import { DEFAULT_THEME_ID, STUDIO_THEMES, type ThemeId } from "../themes";
+import { getThemeById, nextThemeId } from "../themes";
+import { echoStudioTcl, recordStudioTraceHop, studioCrossProbe } from "./crossProbeBridge";
 import { resolveTimescale, snapToTimescale } from "../waveform/timescale";
 import { createPanelsAndSessionSlice } from "./panelsAndSessionSlice";
 import {
@@ -703,17 +704,15 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   },
 
   toggleTheme() {
-    const cur = get().theme;
-    const idx = STUDIO_THEMES.findIndex((t) => t.id === cur);
-    const next: ThemeId =
-      idx >= 0 ? STUDIO_THEMES[(idx + 1) % STUDIO_THEMES.length].id : DEFAULT_THEME_ID;
+    const next = nextThemeId(get().theme);
     applyThemeAttr(next);
     set({ theme: next });
   },
 
   setTheme(theme) {
-    applyThemeAttr(theme);
-    set({ theme });
+    const canonical = getThemeById(theme).id;
+    applyThemeAttr(canonical);
+    set({ theme: canonical });
   },
 
   setShowWelcome(showWelcome) {
@@ -762,6 +761,17 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     get().beginRun();
     const run = get().runGeneration;
     set({ simBusy: true, errorMessage: null, statusMessage: null });
+    const tclCmd =
+      action === "run_ticks"
+        ? `run ${ticks ?? 50}ns`
+        : action === "run_to_end"
+          ? "run -all"
+          : action === "step_delta"
+            ? "step -delta"
+            : action === "step_time"
+              ? "step"
+              : action;
+    echoStudioTcl(tclCmd, "console");
     try {
       const ws = await backend.simControl(action, ticks);
       const wave = await backend.getWaveformWindow();
@@ -979,6 +989,22 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   async runCone(signal, time) {
     const { workspace: ws, runGeneration } = get();
     const t = time ?? ws?.ui_state.viewport.cursor_primary ?? ws?.end_time ?? 0;
+    echoStudioTcl(`drivers ${signal} -time ${t}`, "cone");
+    studioCrossProbe.getState().dispatch({
+      type: "trace.driverRequested",
+      origin: "cone",
+      signal,
+      atCursor: t,
+    });
+    recordStudioTraceHop({
+      direction: "driver",
+      signal,
+      atCursor: t,
+      file: get().sourcePath ?? ws?.source_files[0] ?? "rtl",
+      line: get().sourceLine || 1,
+      scope: signal.includes(".") ? signal.slice(0, signal.lastIndexOf(".")) : "top",
+      active: true,
+    });
     try {
       await backend.runActiveDriverCone(signal, t, 6, true);
       if (runGeneration !== get().runGeneration) return;
@@ -1010,6 +1036,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   async runXOrigin(signal, time) {
     const ws = get().workspace;
     const t = time ?? ws?.ui_state.viewport.cursor_primary ?? ws?.end_time ?? 0;
+    echoStudioTcl(`xorigin ${signal} -time ${t}`, "cone");
     try {
       await backend.runFindXOrigin(signal, t, true);
       set({ selectedSignal: signal, statusMessage: `X-Origin traced for ${signal} @ t=${t}` });

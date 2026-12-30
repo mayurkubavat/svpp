@@ -42,13 +42,25 @@ import { ProposalsCopilot } from "./components/ProposalsCopilot";
 import { ShortcutSheet } from "./components/ShortcutSheet";
 import { SourceView } from "./components/SourceView";
 import { TraceView } from "./components/TraceView";
+import {
+  BottomStrip,
+  type BottomTabId,
+  type WorkbenchMessage,
+} from "@silicon/workbench-kit";
 import { UvmPanel } from "./components/UvmPanel";
 import { WelcomePane } from "./components/WelcomePane";
 import { WhatIfDrawer } from "./components/WhatIfDrawer";
 import { WorkbenchDock, type DockSlots, type PaneVisibility } from "./components/WorkbenchDock";
 import { isMcpAppSurface, mcpBridge } from "./mcpApp";
+import {
+  echoStudioTcl,
+  syncStudioCursor,
+  syncStudioSignalSelection,
+  syncStudioSourceFocus,
+  useStudioCrossProbe,
+} from "./store/crossProbeBridge";
 import { useStudioStore, type StudioStore } from "./store/studioStore";
-import { getThemeById, STUDIO_THEMES, type ThemeId } from "./themes";
+import { getThemeById, STUDIO_THEMES } from "./themes";
 
 function isTypingTarget(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -987,6 +999,76 @@ export function App() {
     ],
   );
 
+  const [bottomStripExpanded, setBottomStripExpanded] = useState(false);
+  const [bottomStripTab, setBottomStripTab] = useState<BottomTabId>("tcl");
+  const lastTclEcho = useStudioCrossProbe((s) => s.lastTclEcho);
+  const tclHistory = useStudioCrossProbe((s) => s.tclHistory);
+  const traceHops = useStudioCrossProbe((s) => s.traceHops);
+
+  useEffect(() => {
+    const vp = workspace?.ui_state.viewport;
+    if (vp) syncStudioCursor(vp.cursor_primary ?? null, vp.cursor_secondary ?? null);
+  }, [workspace?.ui_state.viewport.cursor_primary, workspace?.ui_state.viewport.cursor_secondary]);
+
+  useEffect(() => {
+    syncStudioSourceFocus(sourcePath, sourceLine);
+  }, [sourcePath, sourceLine]);
+
+  useEffect(() => {
+    syncStudioSignalSelection(selectedSignal, sourcePath, sourceLine);
+  }, [selectedSignal, sourcePath, sourceLine]);
+
+  const handleBottomTcl = useCallback(
+    (rawCmd: string) => {
+      const cmd = rawCmd.trim();
+      if (!cmd) return;
+      echoStudioTcl(cmd, "console");
+      const parts = cmd.split(/\s+/);
+      const verb = parts[0]?.toLowerCase() ?? "";
+      if (verb === "run") {
+        if (parts[1] === "-all") {
+          void store.simControl("run_to_end");
+          return;
+        }
+        const n = Number.parseInt((parts[1] ?? "50").replace(/[^\d]/g, ""), 10);
+        void store.simControl("run_ticks", Number.isFinite(n) && n > 0 ? n : 50);
+      } else if (verb === "step") {
+        void store.simControl(parts[1] === "-delta" ? "step_delta" : "step_time");
+      } else if (verb === "reset") {
+        void store.simControl("reset");
+      } else if (verb === "stop") {
+        void store.simControl("stop");
+      } else if (verb === "force" && parts[1] && parts[2]) {
+        void store.forceSignal(parts[1], parts[2]);
+      } else if (verb === "deposit" && parts[1] && parts[2]) {
+        void store.depositSignal(parts[1], parts[2]);
+      } else if (verb === "release" && parts[1]) {
+        void store.releaseSignal(parts[1]);
+      } else if (verb === "drivers" && parts[1]) {
+        void store.runCone(parts[1]);
+      } else if (verb === "loads" && parts[1]) {
+        void store.runTraceLoads(parts[1]);
+      } else if (verb === "xorigin" && parts[1]) {
+        void store.runXOrigin(parts[1]);
+      } else {
+        useStudioStore.setState({ statusMessage: `Tcl: ${cmd}` });
+      }
+    },
+    [store],
+  );
+
+  const bottomMessages: WorkbenchMessage[] = useMemo(() => {
+    const items = diagnosticsReport?.items ?? [];
+    return items.map((d, idx) => ({
+      id: `diag-${idx}-${d.code}`,
+      severity: d.severity === "error" ? "error" : d.severity === "warning" ? "warn" : "info",
+      sourceId: d.code || "DIAG",
+      text: d.message,
+      file: d.file || undefined,
+      line: d.line > 0 ? d.line : undefined,
+    }));
+  }, [diagnosticsReport]);
+
   const rev = workspace?.ui_state.revision ?? 0;
   const inProcessMas = isNativeInProcessBridge();
   const driverLabel = workspace?.driver_port
@@ -1089,49 +1171,14 @@ export function App() {
             <button
               type="button"
               className="ico-btn"
-              aria-label="Cycle theme"
+              aria-label="Toggle Dark Mode"
+              aria-pressed={theme === "workbench-dark"}
               data-testid="tb-theme-toggle"
-              title="Cycle Color Theme (T)"
+              title="Toggle Silicon Slate Dark Mode (T)"
               onClick={() => store.toggleTheme()}
             >
               <ThemeIcon />
             </button>
-            <select
-              className="seg-select small theme-select"
-              data-testid="theme-switcher"
-              aria-label="Theme preset"
-              title="Switch color theme"
-              value={theme}
-              onChange={(e) => store.setTheme(e.target.value as ThemeId)}
-            >
-              {STUDIO_THEMES.map((t) => {
-                const compactLabel =
-                  t.id === "archival-lab-light"
-                    ? "Archival"
-                    : t.id === "archival-lab-dark"
-                      ? "Archival Dk"
-                      : t.id === "graphite-mono-light"
-                        ? "Graphite"
-                        : t.id === "graphite-mono-dark"
-                          ? "Graphite Dk"
-                          : t.id === "apple-calendar-light"
-                            ? "Cal Light"
-                            : t.id === "apple-calendar-dark"
-                              ? "Cal Dark"
-                              : t.id === "silicon-dark"
-                                ? "Silicon"
-                                : t.id === "obsidian-eda-dark"
-                                  ? "Obsidian"
-                                  : t.id === "slate-eda-hybrid"
-                                    ? "Slate Hyb"
-                                    : "Hi-Con";
-                return (
-                  <option key={t.id} value={t.id}>
-                    {compactLabel}
-                  </option>
-                );
-              })}
-            </select>
             <button
               type="button"
               className="ico-btn"
@@ -1422,6 +1469,41 @@ export function App() {
           </>
         )}
       </main>
+
+      {!showWelcome && (
+        <BottomStrip
+          expanded={bottomStripExpanded}
+          onExpandedChange={setBottomStripExpanded}
+          activeTab={bottomStripTab}
+          onTabChange={setBottomStripTab}
+          lastTclEcho={lastTclEcho}
+          tclHistory={tclHistory}
+          onRunTcl={handleBottomTcl}
+          selectionSummary={selectedSignal ?? ""}
+          engineStatusText={simBusy ? "Running…" : workspace?.sim_control.available ? "Live Sim" : "Wave"}
+          traceHops={traceHops}
+          onSelectTraceHop={(hop) => {
+            if (!paneVisibility.bottom) setPaneVisibility((v) => ({ ...v, bottom: true }));
+            store.openDockPanel("source");
+            void store.focusSource(hop.file, hop.line);
+          }}
+          messages={bottomMessages}
+          onSelectMessage={(msg) => {
+            if (msg.file && msg.line) {
+              if (!paneVisibility.bottom) setPaneVisibility((v) => ({ ...v, bottom: true }));
+              store.openDockPanel("source");
+              void store.focusSource(msg.file, msg.line);
+            }
+          }}
+          logLines={
+            [
+              statusMessage ? `[status] ${statusMessage}` : "",
+              errorMessage ? `[error] ${errorMessage}` : "",
+              ...tclHistory.map((c) => `> ${c}`),
+            ].filter(Boolean)
+          }
+        />
+      )}
 
       <footer className="statusbar small mono">
         <span className="strong">{workspace?.title ?? "SV++"}</span>

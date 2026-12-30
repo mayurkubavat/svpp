@@ -1,5 +1,5 @@
 /// @file main.cpp
-/// @brief Unified Pure-C++23 `sv++` Command-Line Interface (`v1.13.1`).
+/// @brief Unified Pure-C++23 `sv++` Command-Line Interface (`v1.14.0`).
 ///
 /// Default mode is headless CLI simulation (`sv++ [options] <file.sv>...`).
 /// Subcommands:

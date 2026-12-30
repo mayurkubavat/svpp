@@ -2,6 +2,7 @@
 // rewind, UVM/RAL, patch verification, and `.gtkw` / `.svpp-session` import-export slice.
 
 import { backend, isTauriRuntime } from "../backend";
+import { echoStudioTcl, recordStudioTraceHop, studioCrossProbe } from "./crossProbeBridge";
 import type { ForceActionResponse } from "../types";
 import { downloadBlobFile } from "../utils/download";
 import {
@@ -81,6 +82,10 @@ export function createPanelsAndSessionSlice(
         throw new Error(`The simulator did not confirm ${kind} for ${path}.`);
       }
       const verb = kind === "force" ? "Forced" : kind === "deposit" ? "Deposited" : "Released";
+      echoStudioTcl(
+        kind === "release" ? `release ${path}` : `${kind} ${path} ${value ?? ""}`.trim(),
+        "drawer",
+      );
       set({
         activeForces: res.active_forces,
         statusMessage: `${verb} ${path}${value == null ? "" : " = " + value} @ t=${res.sim_time}`,
@@ -276,6 +281,22 @@ export function createPanelsAndSessionSlice(
     async runTraceLoads(signal, time) {
       const { workspace: ws, runGeneration } = get();
       const t = time ?? ws?.ui_state.viewport.cursor_primary ?? ws?.end_time ?? 0;
+      echoStudioTcl(`loads ${signal} -time ${t}`, "cone");
+      studioCrossProbe.getState().dispatch({
+        type: "trace.loadRequested",
+        origin: "cone",
+        signal,
+        atCursor: t,
+      });
+      recordStudioTraceHop({
+        direction: "load",
+        signal,
+        atCursor: t,
+        file: get().sourcePath ?? ws?.source_files[0] ?? "rtl",
+        line: get().sourceLine || 1,
+        scope: signal.includes(".") ? signal.slice(0, signal.lastIndexOf(".")) : "top",
+        active: true,
+      });
       try {
         const res = await backend.traceActiveLoads(signal, t);
         if (get().runGeneration !== runGeneration) return null;
@@ -376,6 +397,7 @@ export function createPanelsAndSessionSlice(
     async rewindToTime(time) {
       get().beginRun();
       const run = get().runGeneration;
+      echoStudioTcl(`rewind ${time}`, "console");
       set({ simBusy: true, statusMessage: null, errorMessage: null });
       try {
         const res = await backend.simRewind(time);

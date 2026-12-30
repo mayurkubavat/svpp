@@ -62,7 +62,7 @@ using sv::TargetMatchesOnlyHardError;
 /// @param tool_version Semantic version string embedded in SARIF tool metadata.
 /// @return UTF-8 SARIF v2.1.0 JSON document string.
 [[nodiscard]] inline std::string RenderSarif(const DiagnosticBag& bag, const SourceLookup& src = {},
-                                             std::string_view tool_version = "1.13.1") {
+                                             std::string_view tool_version = "1.14.0") {
   return sv::RenderSarif(bag, src, tool_version, "sv++", "https://github.com/mayurkubavat/svpp");
 }
 

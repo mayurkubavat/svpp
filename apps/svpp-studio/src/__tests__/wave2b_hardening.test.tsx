@@ -155,7 +155,7 @@ describe("Wave 2B Workbench UI hardening & regression tests", () => {
         waveform={wave}
         annotations={[]}
         radix="hex"
-        theme="archival-lab-light"
+        theme="daylight-hybrid"
         selectedSignal={null}
         onSelectSignal={() => {}}
         onFocusTime={() => {}}

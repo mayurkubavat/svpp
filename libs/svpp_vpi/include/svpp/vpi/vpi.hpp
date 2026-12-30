@@ -78,7 +78,7 @@ class VpiSession {
   void SetVlogArgs(std::vector<std::string> args);
 
   /// @brief Sets the simulator version string returned by `vpi_get_vlog_info`.
-  /// @param version Product version string (defaults to `"1.13.1"`).
+  /// @param version Product version string (defaults to `"1.14.0"`).
   void SetProductVersion(std::string version);
 
   /// @brief Appends a search directory consulted when loading relative VPI plugins.

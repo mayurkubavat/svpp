@@ -1,8 +1,9 @@
-// Warm Archival Lab — Debug Story Strip:
+// Silicon Slate — Debug Story Strip:
 // Compact causal narrative strip sitting directly above the workbench:
 //   [Focus Mode] › [Design / Failing SVA] › [Selected Signal @ C1 (4-state)] › [Active Source file:line] › [Causal Evidence / What-If]
 // Clicking any hop jumps straight to the corresponding workbench view.
 
+import { formatCompactTime } from "@silicon/workbench-kit";
 import type { FocusMode, WorkspaceSummary } from "../types";
 
 const FOCUS_LABELS: Record<FocusMode, string> = {
@@ -86,7 +87,9 @@ export function DebugStoryStrip({
       >
         <span className="story-hop-label">{workspace.title}</span>
         {cursor != null && (
-          <span className="story-chip mono">@t={cursor}</span>
+          <span className="story-chip mono swk-num" title={formatCompactTime(cursor, "ns")}>
+            @t={cursor}
+          </span>
         )}
       </button>
 

@@ -17,7 +17,7 @@ describe("SV++ Studio workbench", () => {
       selectedSignal: null,
       radix: "hex",
       layoutPreset: "debug",
-      theme: "graphite-mono-light",
+      theme: "daylight-hybrid",
       showWelcome: false,
       paletteOpen: false,
       shortcutsOpen: false,
@@ -62,7 +62,7 @@ describe("SV++ Studio workbench", () => {
     });
   });
 
-  it("opens Command Palette (Cmd+K), Shortcut Sheet (?), and switches swappable Studio themes", async () => {
+  it("opens Command Palette (Cmd+K), Shortcut Sheet (?), and toggles 2-mode Silicon Slate without a theme dropdown", async () => {
     render(<App />);
     await waitFor(() => expect(screen.getByTestId("design-tree")).toBeInTheDocument());
 
@@ -75,33 +75,17 @@ describe("SV++ Studio workbench", () => {
     expect(screen.getByRole("dialog")).toBeInTheDocument();
     fireEvent.keyDown(window, { key: "Escape" });
 
-    const switcher = screen.getByTestId("theme-switcher") as HTMLSelectElement;
-    expect(switcher.value).toBe("graphite-mono-light");
-    expect(document.documentElement.dataset.theme).toBe("graphite-mono-light");
+    // No noisy theme dropdown on chrome
+    expect(screen.queryByTestId("theme-switcher")).not.toBeInTheDocument();
+    expect(document.documentElement.dataset.theme).toBe("daylight-hybrid");
 
-    fireEvent.change(switcher, { target: { value: "graphite-mono-dark" } });
-    expect(document.documentElement.dataset.theme).toBe("graphite-mono-dark");
-    expect(window.localStorage.getItem("svpp.theme")).toBe("graphite-mono-dark");
+    fireEvent.click(screen.getByTestId("tb-theme-toggle"));
+    expect(document.documentElement.dataset.theme).toBe("workbench-dark");
+    expect(window.localStorage.getItem("svpp.theme")).toBe("workbench-dark");
 
-    fireEvent.change(switcher, { target: { value: "apple-calendar-dark" } });
-    expect(document.documentElement.dataset.theme).toBe("apple-calendar-dark");
-    expect(window.localStorage.getItem("svpp.theme")).toBe("apple-calendar-dark");
-
-    fireEvent.change(switcher, { target: { value: "silicon-dark" } });
-    expect(document.documentElement.dataset.theme).toBe("silicon-dark");
-    expect(window.localStorage.getItem("svpp.theme")).toBe("silicon-dark");
-
-    fireEvent.change(switcher, { target: { value: "high-contrast" } });
-    expect(document.documentElement.dataset.theme).toBe("high-contrast");
-    expect(window.localStorage.getItem("svpp.theme")).toBe("high-contrast");
-
-    fireEvent.change(switcher, { target: { value: "obsidian-eda-dark" } });
-    expect(document.documentElement.dataset.theme).toBe("obsidian-eda-dark");
-    expect(window.localStorage.getItem("svpp.theme")).toBe("obsidian-eda-dark");
-
-    fireEvent.change(switcher, { target: { value: "slate-eda-hybrid" } });
-    expect(document.documentElement.dataset.theme).toBe("slate-eda-hybrid");
-    expect(window.localStorage.getItem("svpp.theme")).toBe("slate-eda-hybrid");
+    fireEvent.click(screen.getByTestId("tb-theme-toggle"));
+    expect(document.documentElement.dataset.theme).toBe("daylight-hybrid");
+    expect(window.localStorage.getItem("svpp.theme")).toBe("daylight-hybrid");
 
     // Activity rail renders workbench controls and toggles wide-wave layout cleanly
     expect(screen.getByTestId("activity-rail")).toBeInTheDocument();
