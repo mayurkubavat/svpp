@@ -223,9 +223,12 @@ struct TemplateSlotValidator {
                 WalkExpr(a.get(), depth + 1u);
               }
             },
-            [&](const ir::HvlMethodCallIrExpr& n) {
-              WalkExpr(n.receiver.get(), depth + 1u);
-              WalkArgs(n.args, n.arg_lvals, depth);
+            [&](const std::unique_ptr<ir::HvlMethodCallIrExpr>& n) {
+              if (!n) {
+                return;
+              }
+              WalkExpr(n->receiver.get(), depth + 1u);
+              WalkArgs(n->args, n->arg_lvals, depth);
             },
             [&](const ir::HvlIndexReadIrExpr& n) {
               CheckSig(n.handle_sig);
@@ -667,6 +670,16 @@ Status ValidateDeserializedTemplateSlots(const ir::SimDesign& d) {
     if (!plain_v.ok) {
       return std::unexpected(
           Error::Make(ErrorCode::kIo, "tagged template slot or OOB ID in concurrent assertion"));
+    }
+  }
+  for (const ir::ArrayElemNetBridgeIR& b : d.gate_switch.array_bridges) {
+    if (!b.array.IsValid() || b.array.Index() >= d.arrays.size() ||
+        b.linear_index >= d.arrays[b.array.Index()].total_elems || !b.proxy_signal.IsValid() ||
+        b.proxy_signal.Index() >= d.signals.size() || !b.proxy_net.IsValid() ||
+        b.proxy_net.Index() >= d.nets.size() || !b.array_driver.IsValid() ||
+        b.array_driver.Index() >= d.nets[b.proxy_net.Index()].drivers.size()) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "out-of-bounds ID in array_bridges table"));
     }
   }
   return OkStatus();

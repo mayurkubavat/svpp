@@ -90,7 +90,7 @@ void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer
     return;
   }
   const ir::NetDriverSlot& slot = net.drivers[drv_id.Index()];
-  net_drivers[net_id.Index()][drv_id.Index()] = slice_val.Resize(slot.width, false);
+  net_drivers[net_id.Index()][drv_id.Index()] = ResizeForAssign(slice_val, slot.width, false);
 
   if (net.resolution_fn.has_value()) {
     const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
@@ -531,39 +531,47 @@ void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t li
     return;
   }
   const Logic4 updated =
-      slice_lsb.has_value() ? ApplySliceWrite(*old_val, val, *slice_lsb, slice_width) : val;
+      slice_lsb.has_value()
+          ? ApplySliceWrite(state.ReadArrayElemDriven(arr, linear_idx).value_or(*old_val), val,
+                            *slice_lsb, slice_width)
+          : val;
   const auto wr = state.WriteArrayElem(arr, linear_idx, updated);
   if (!wr.has_value()) {
     return;
   }
   const auto after_val = state.ReadArrayElem(arr, linear_idx);
   if (after_val.has_value() && *after_val != *old_val) {
-    if (owner_kernel_ != nullptr && (vcd.IsOpen() || owner_kernel_->hook_ != nullptr)) {
-      const auto wv_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
-                                                : std::chrono::steady_clock::time_point{};
-      if (vcd.IsOpen()) {
-        vcd.RecordArrayChange(owner_kernel_->now_, arr, linear_idx, *after_val);
-      }
-      if (owner_kernel_->hook_ != nullptr) {
-        owner_kernel_->hook_->OnArrayValueChange(owner_kernel_->now_, current_delta, arr,
-                                                 linear_idx, *after_val, ProcessId::Invalid());
-      }
-      if (phase_profile_enabled_) [[unlikely]] {
-        phase_stats_.wave_dump_ns +=
-            static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                      std::chrono::steady_clock::now() - wv_t0)
-                                      .count());
-        ++phase_stats_.wave_dump_calls;
-      }
+    NotifyArrayElemChanged(arr, linear_idx, *after_val);
+  }
+}
+
+void Kernel::Impl::NotifyArrayElemChanged(ArrayId arr, uint32_t linear_idx,
+                                          const Logic4& after_val) {
+  if (owner_kernel_ != nullptr && (vcd.IsOpen() || owner_kernel_->hook_ != nullptr)) {
+    const auto wv_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point{};
+    if (vcd.IsOpen()) {
+      vcd.RecordArrayChange(owner_kernel_->now_, arr, linear_idx, after_val);
     }
-    if (arr.Index() < array_fanout.size()) {
-      for (ProcessId pid : array_fanout[arr.Index()]) {
-        EnqueueActive(pid);
-      }
+    if (owner_kernel_->hook_ != nullptr) {
+      owner_kernel_->hook_->OnArrayValueChange(owner_kernel_->now_, current_delta, arr, linear_idx,
+                                               after_val, ProcessId::Invalid());
     }
-    if (arr.Index() < cond_waiters_by_arr_.size() && !cond_waiters_by_arr_[arr.Index()].empty()) {
-      MarkCondWaitersDirtyForArray(arr);
+    if (phase_profile_enabled_) [[unlikely]] {
+      phase_stats_.wave_dump_ns +=
+          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - wv_t0)
+                                    .count());
+      ++phase_stats_.wave_dump_calls;
     }
+  }
+  if (arr.Index() < array_fanout.size()) {
+    for (ProcessId pid : array_fanout[arr.Index()]) {
+      EnqueueActive(pid);
+    }
+  }
+  if (arr.Index() < cond_waiters_by_arr_.size() && !cond_waiters_by_arr_[arr.Index()].empty()) {
+    MarkCondWaitersDirtyForArray(arr);
   }
 }
 

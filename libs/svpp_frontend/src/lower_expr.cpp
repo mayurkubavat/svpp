@@ -464,10 +464,11 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr recv,
                                   LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
             return std::make_unique<ir::IrExpr>(ir::IrExpr{
-                .node = ir::HvlMethodCallIrExpr{.receiver = std::move(recv),
-                                                .method = "triggered",
-                                                .args = {},
-                                                .arg_lvals = {}},
+                .node = std::make_unique<ir::HvlMethodCallIrExpr>(
+                    ir::HvlMethodCallIrExpr{.receiver = std::move(recv),
+                                            .method = "triggered",
+                                            .args = {},
+                                            .arg_lvals = {}}),
                 .loc = expr.loc,
             });
           }

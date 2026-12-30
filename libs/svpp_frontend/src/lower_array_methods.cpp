@@ -344,7 +344,8 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBareArrayMethodExpr(
     ir::HvlMethodCallIrExpr mc;
     SVPP_ASSIGN_OR_RETURN(mc.receiver, LowerExpr(*mem.base, sidx, fb, nullptr, pkg_ctx));
     mc.method = mem.member;
-    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
+    return std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = std::make_unique<ir::HvlMethodCallIrExpr>(std::move(mc)), .loc = loc});
   }
   const auto kind_opt = ClassifyArrayMethod(mem.member);
   if (!kind_opt.has_value() || IsOrderingMethod(*kind_opt)) {

@@ -24,7 +24,8 @@ struct PrescanCtx {
 
 bool IsExternalBackdoorCallName(std::string_view name) noexcept {
   return name == "$sdf_annotate" || name == "uvm_hdl_force" || name == "uvm_hdl_deposit" ||
-         name == "uvm_hdl_force_time";
+         name == "uvm_hdl_force_time" || name == "uvm_hdl_release" ||
+         name == "uvm_hdl_release_and_read";
 }
 
 void InsertFallbackLeaf(std::string_view leaf, PortCollapseXmrKind kind,

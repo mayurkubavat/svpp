@@ -359,11 +359,29 @@ bool VpiSession::Impl::Deposit(std::string_view path, const Logic4& value) {
   const uint32_t full_w = HandleWidth(tgt->handle);
   bool ok = false;
   if (tgt->is_part_select) {
-    Logic4 cur = ReadHandleAsLogic4(*this, tgt->handle, full_w);
-    for (uint32_t b = 0; b < tgt->part_width && (tgt->part_lsb_offset + b) < full_w; ++b) {
-      cur.SetBit(tgt->part_lsb_offset + b, value.Bit(b));
+    const HandleObj* obj = ResolveHandle(tgt->handle);
+    SignalId sid = SignalId::Invalid();
+    if (obj != nullptr && IsHandleVpiAllowed(*this, *obj)) {
+      if (obj->kind == HandleKind::kSignal && obj->index < design.signals.size()) {
+        sid = SignalId(obj->index);
+      } else if (obj->kind == HandleKind::kSignalAlias &&
+                 obj->index < design.signal_aliases.size()) {
+        if (design.signal_aliases[obj->index].is_input_port) {
+          RecordError(vpiError, "VPI_COLLAPSED_PORT",
+                      "cannot deposit slice of collapsed input port alias; recompile with "
+                      "preserve_port_signals enabled");
+        } else {
+          sid = design.signal_aliases[obj->index].target;
+        }
+      }
     }
-    ok = WriteHandleFromLogic4(tgt->handle, cur, vpiNoDelay);
+    if (sid.IsValid() && sid.Index() < design.signals.size()) {
+      Logic4 cur = kernel.State().ReadDriven(sid).value_or(Logic4::Zero(full_w, false));
+      for (uint32_t b = 0; b < tgt->part_width && (tgt->part_lsb_offset + b) < full_w; ++b) {
+        cur.SetBit(tgt->part_lsb_offset + b, value.Bit(b));
+      }
+      ok = kernel.ExternalDeposit(sid, cur).has_value();
+    }
   } else {
     ok = WriteHandleFromLogic4(tgt->handle, value.Resize(full_w, false), vpiNoDelay);
   }

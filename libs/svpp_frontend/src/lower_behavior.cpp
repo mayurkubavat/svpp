@@ -535,26 +535,88 @@ void Lowerer::AddDirectContAssign(ScopeId scope, SignalId target_sig, ir::IrExpr
 }
 
 void Lowerer::AddLvalContAssign(ScopeId scope, ir::IrLvalue lhs, ir::IrExprPtr rhs, SourceLoc loc) {
-  if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target); sl != nullptr) {
-    const ir::SimSignal& s = design_.signals[sl->signal.Index()];
-    if (s.backing_net.IsValid() && (!sl->slice.has_value() || (sl->slice->parent == nullptr &&
-                                                               sl->slice->lsb_expr == nullptr))) {
-      uint32_t slice_lsb = 0;
-      uint32_t width = s.width;
-      if (sl->slice.has_value()) {
-        slice_lsb = sl->slice->lsb;
-        width = sl->slice->width;
-      }
-      ir::SimProcess proc;
-      proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
-      proc.scope = scope;
-      proc.kind = ir::SimProcessKind::kContinuousAssign;
-      proc.loc = loc;
-      proc.cont_net_target = AllocNetDriver(sl->signal, slice_lsb, width, loc);
-      proc.cont_rhs = std::move(rhs);
-      design_.processes.push_back(std::move(proc));
+  if (auto* cl = std::get_if<ir::ConcatLval>(&lhs.target);
+      cl != nullptr && !cl->parts.empty() && LvalHasNetDriverTarget(lhs)) {
+    if (cl->parts.size() == 1u) {
+      AddLvalContAssign(scope, std::move(cl->parts[0]), std::move(rhs), loc);
       return;
     }
+    uint32_t total_w = 0u;
+    for (const ir::IrLvalue& part : cl->parts) {
+      total_w += std::max<uint32_t>(1u, part.width);
+    }
+    SignalId base_sig = SignalId::Invalid();
+    uint32_t base_off = 0u;
+    if (rhs != nullptr) {
+      if (const auto* sr = std::get_if<ir::SignalReadExpr>(&rhs->node);
+          sr != nullptr && sr->signal.IsValid() &&
+          design_.signals[sr->signal.Index()].width >= total_w) {
+        base_sig = sr->signal;
+      } else if (const auto* sl = std::get_if<ir::SliceIrExpr>(&rhs->node);
+                 sl != nullptr && sl->raw_zero_based && sl->width >= total_w &&
+                 sl->base != nullptr && sl->lsb_expr != nullptr) {
+        const auto* bsr = std::get_if<ir::SignalReadExpr>(&sl->base->node);
+        const auto* lce = std::get_if<ir::ConstExpr>(&sl->lsb_expr->node);
+        if (bsr != nullptr && bsr->signal.IsValid() && lce != nullptr && lce->value.IsKnown()) {
+          const auto off_i64 = static_cast<int64_t>(
+              lce->value.Resize(64u, lce->value.IsSigned()).ToU64().value_or(0u));
+          const uint32_t bsig_w = design_.signals[bsr->signal.Index()].width;
+          if (off_i64 >= 0 && static_cast<uint64_t>(off_i64) + total_w <= bsig_w) {
+            base_sig = bsr->signal;
+            base_off = static_cast<uint32_t>(off_i64);
+          }
+        }
+      }
+    }
+    if (!base_sig.IsValid()) {
+      base_sig = SignalId(static_cast<uint32_t>(design_.signals.size()));
+      const std::string tname = fmt::format("__concat_ca_{}", base_sig.raw);
+      design_.signals.push_back(ir::SimSignal{
+          .id = base_sig,
+          .scope = scope,
+          .name = tname,
+          .full_path = fmt::format("{}.{}", design_.scopes[scope.Index()].full_path, tname),
+          .width = total_w,
+          .msb = static_cast<int32_t>(total_w > 0u ? total_w - 1u : 0u),
+          .lsb = 0,
+          .is_signed = false,
+          .four_state = true,
+          .net_kind = NetKind::kVar,
+          .init_val = Logic4::AllX(total_w, false),
+          .loc = loc,
+      });
+      AddDirectContAssign(scope, base_sig, std::move(rhs), loc);
+    }
+    uint32_t bit_off = 0u;
+    for (size_t i = cl->parts.size(); i-- > 0;) {
+      ir::IrLvalue part = std::move(cl->parts[i]);
+      const uint32_t pw = std::max<uint32_t>(1u, part.width);
+      auto part_rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::SliceIrExpr{.base = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                      .node = ir::SignalReadExpr{.signal = base_sig}, .loc = loc}),
+                                  .lsb_expr = MakeConstU32(base_off + bit_off, loc),
+                                  .width = pw,
+                                  .result_signed = part.is_signed,
+                                  .base_lsb = 0,
+                                  .base_descending = true,
+                                  .raw_zero_based = true},
+          .loc = loc,
+      });
+      AddLvalContAssign(scope, std::move(part), std::move(part_rhs), loc);
+      bit_off += pw;
+    }
+    return;
+  }
+  if (auto ndt = TryAllocNetDriverForLval(lhs, loc); ndt.has_value()) {
+    ir::SimProcess proc;
+    proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
+    proc.scope = scope;
+    proc.kind = ir::SimProcessKind::kContinuousAssign;
+    proc.loc = loc;
+    proc.cont_net_target = *ndt;
+    proc.cont_rhs = std::move(rhs);
+    design_.processes.push_back(std::move(proc));
+    return;
   }
   ir::SimProcess proc;
   proc.id = ProcessId(static_cast<uint32_t>(design_.processes.size()));
@@ -604,22 +666,30 @@ Status Lowerer::LowerContinuousAssign(size_t sidx, const lang::ContinuousAssignD
                         LowerAssignRhsExpr(*ca.lhs, lhs, *ca.rhs, struct_hint, sidx, nullptr, ""));
   AddLvalContAssign(ctx.scope_id, std::move(lhs), std::move(rhs), ca.loc);
   if ((!ca.drive_strength.Empty() || !ca_delays.Empty()) && design_.processes.size() > proc_start) {
-    const ir::SimProcess& p = design_.processes.back();
-    NetId nid = NetId::Invalid();
-    DriverId did = DriverId::Invalid();
-    SignalId direct_sig = SignalId::Invalid();
-    if (p.cont_net_target.has_value()) {
-      nid = p.cont_net_target->net;
-      did = p.cont_net_target->driver;
-    } else if (p.body != nullptr) {
-      if (const auto* as = std::get_if<ir::AssignIrStmt>(&p.body->node); as != nullptr) {
-        if (const auto* sl = std::get_if<ir::SignalLval>(&as->lhs.target); sl != nullptr) {
-          direct_sig = sl->signal;
+    for (size_t pi = proc_start; pi < design_.processes.size(); ++pi) {
+      const ir::SimProcess& p = design_.processes[pi];
+      NetId nid = NetId::Invalid();
+      DriverId did = DriverId::Invalid();
+      SignalId direct_sig = SignalId::Invalid();
+      if (p.cont_net_target.has_value()) {
+        nid = p.cont_net_target->net;
+        did = p.cont_net_target->driver;
+      } else if (p.body != nullptr) {
+        if (const auto* as = std::get_if<ir::AssignIrStmt>(&p.body->node); as != nullptr) {
+          if (const auto* sl = std::get_if<ir::SignalLval>(&as->lhs.target); sl != nullptr) {
+            direct_sig = sl->signal;
+          }
         }
       }
+      if (direct_sig.IsValid() &&
+          design_.signals[direct_sig.Index()].name.starts_with("__concat_ca_")) {
+        continue;
+      }
+      if (nid.IsValid() || direct_sig.IsValid()) {
+        RegisterDriverStrengthDelay(nid, did, direct_sig, p.id, ctx.scope_id, "assign",
+                                    ca.drive_strength, ca_delays, scale);
+      }
     }
-    RegisterDriverStrengthDelay(nid, did, direct_sig, p.id, ctx.scope_id, "assign",
-                                ca.drive_strength, ca_delays, scale);
   }
   return OkStatus();
 }
@@ -699,20 +769,8 @@ Status Lowerer::LowerGateInst(size_t sidx, const lang::GateInstDecl& gate) {
   spec.ctrl_expr = std::move(ctrl_e);
   spec.extra_inputs = std::move(extra);
 
-  if (const auto* sl = std::get_if<ir::SignalLval>(&out_lval.target); sl != nullptr) {
-    const ir::SimSignal& sig = design_.signals[sl->signal.Index()];
-    if (sig.backing_net.IsValid() && (!sl->slice.has_value() || (sl->slice->parent == nullptr &&
-                                                                 sl->slice->lsb_expr == nullptr))) {
-      uint32_t lsb = 0;
-      uint32_t w = gate_width;
-      if (sl->slice.has_value()) {
-        lsb = sl->slice->lsb;
-        w = sl->slice->width;
-      }
-      spec.net_target = AllocNetDriver(sl->signal, lsb, w, gate.loc);
-    } else {
-      spec.direct_target = std::move(out_lval);
-    }
+  if (auto ndt = TryAllocNetDriverForLval(out_lval, gate.loc); ndt.has_value()) {
+    spec.net_target = *ndt;
   } else {
     spec.direct_target = std::move(out_lval);
   }

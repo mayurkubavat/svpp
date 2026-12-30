@@ -657,18 +657,13 @@ Result<Logic4> StateBuffer::ReadArrayElem(ArrayId id, uint32_t flat_index) const
     return lay.four_state ? Logic4::AllX(lay.elem_width, lay.is_signed)
                           : Logic4::Zero(lay.elem_width, lay.is_signed);
   }
-  if (!lay.storage_allocated) {
-    return array_init_vals_[id.Index()];
+  if (!array_forces_.empty()) [[unlikely]] {
+    if (const auto fit = array_forces_.find(MakeArrayForceKey(id, flat_index));
+        fit != array_forces_.end()) {
+      return fit->second;
+    }
   }
-  const size_t base = static_cast<size_t>(lay.word_offset) +
-                      static_cast<size_t>(flat_index) * static_cast<size_t>(lay.elem_word_count);
-  if (lay.elem_word_count == 1u) {
-    return Logic4::FromWordPair(lay.elem_width, lay.is_signed, array_val_words_[base],
-                                array_xz_words_[base]);
-  }
-  return Logic4::FromPlanesSpan(lay.elem_width, lay.is_signed,
-                                {array_val_words_.data() + base, lay.elem_word_count},
-                                {array_xz_words_.data() + base, lay.elem_word_count});
+  return ReadArrayElemDriven(id, flat_index);
 }
 
 Result<bool> StateBuffer::WriteArrayElem(ArrayId id, uint32_t flat_index, const Logic4& value) {
@@ -715,6 +710,9 @@ Result<bool> StateBuffer::WriteArrayElem(ArrayId id, uint32_t flat_index, const 
   }
   if (dirty_tracking_enabled_ && changed) {
     MarkArrayElemDirty(id, flat_index);
+  }
+  if (IsArrayElemForced(id, flat_index)) [[unlikely]] {
+    return false;
   }
   return changed;
 }

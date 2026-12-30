@@ -41,6 +41,7 @@
 #include <limits>
 #include <span>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -291,19 +292,46 @@ class StateBuffer {
   [[nodiscard]] Result<bool> ReleaseSlice(SignalId id, uint32_t lsb, uint32_t width,
                                           bool hold_forced_value = false);
 
-  /// @brief Reads unpacked array element @p flat_index (out-of-bounds returns X/0 per IEEE 1800
-  ///        §7.4.6).
+  /// @brief Reads effective (force-blended) unpacked array element @p flat_index (out-of-bounds
+  ///        returns X/0 per IEEE 1800 §7.4.6).
   /// @param id Unpacked array identifier.
   /// @param flat_index Zero-based flattened element index.
-  /// @return Element value, or `ErrorCode::kSignalNotFound` on invalid @p id.
+  /// @return Effective element value, or `ErrorCode::kSignalNotFound` on invalid @p id.
   [[nodiscard]] Result<Logic4> ReadArrayElem(ArrayId id, uint32_t flat_index) const;
+
+  /// @brief Reads the underlying unforced driven value of unpacked array element @p flat_index.
+  /// @param id Unpacked array identifier.
+  /// @param flat_index Zero-based flattened element index.
+  /// @return Underlying driven element value, or `ErrorCode::kSignalNotFound` on invalid @p id.
+  [[nodiscard]] Result<Logic4> ReadArrayElemDriven(ArrayId id, uint32_t flat_index) const;
+
+  /// @brief Returns true if unpacked array element `(id, flat_index)` is actively forced.
+  /// @param id Unpacked array identifier.
+  /// @param flat_index Zero-based flattened element index.
+  /// @return True when an active force override exists for this element.
+  [[nodiscard]] bool IsArrayElemForced(ArrayId id, uint32_t flat_index) const noexcept;
 
   /// @brief Writes unpacked array element @p flat_index (out-of-bounds write is a safe no-op).
   /// @param id Unpacked array identifier.
   /// @param flat_index Zero-based flattened element index.
-  /// @param value Element value to store.
-  /// @return True if the element changed, or `ErrorCode::kSignalNotFound` on invalid @p id.
+  /// @param value Element value to store in the driven plane.
+  /// @return True if the effective element value changed, or `ErrorCode::kSignalNotFound`.
   [[nodiscard]] Result<bool> WriteArrayElem(ArrayId id, uint32_t flat_index, const Logic4& value);
+
+  /// @brief Applies a force override on unpacked array element `(id, flat_index)`.
+  /// @param id Unpacked array identifier.
+  /// @param flat_index Zero-based flattened element index.
+  /// @param value Forced element value.
+  /// @return True if the effective element value changed, or `ErrorCode::kSignalNotFound`.
+  [[nodiscard]] Result<bool> ForceArrayElem(ArrayId id, uint32_t flat_index, const Logic4& value);
+
+  /// @brief Releases any active force override on unpacked array element `(id, flat_index)`.
+  /// @param id Unpacked array identifier.
+  /// @param flat_index Zero-based flattened element index.
+  /// @param hold_forced_value Whether to commit the forced value into the driven plane on release.
+  /// @return True if the effective element value changed, or `ErrorCode::kSignalNotFound`.
+  [[nodiscard]] Result<bool> ReleaseArrayElem(ArrayId id, uint32_t flat_index,
+                                              bool hold_forced_value = false);
 
   /// @brief Returns raw read-only access to the planar signal value words.
   /// @return Span over `val_words_`.
@@ -598,6 +626,10 @@ class StateBuffer {
  private:
   void EnsureForcePlanesAllocated();
   [[nodiscard]] Status EnsureArrayAllocated(size_t array_idx);
+  [[nodiscard]] static constexpr uint64_t MakeArrayForceKey(ArrayId id,
+                                                            uint32_t flat_index) noexcept {
+    return (static_cast<uint64_t>(id.raw) << 32u) | static_cast<uint64_t>(flat_index);
+  }
   [[nodiscard]] static uint64_t HashArrayLayoutEntry(size_t idx, const ArrayLayout& lay,
                                                      const Logic4& init_val) noexcept;
 
@@ -613,6 +645,7 @@ class StateBuffer {
   std::vector<Logic4> array_init_vals_;
   std::vector<uint32_t> array_val_words_;
   std::vector<uint32_t> array_xz_words_;
+  std::unordered_map<uint64_t, Logic4> array_forces_;
   uint64_t logical_array_words_ = 0;
   uint64_t array_layout_sig_ = 0;
 

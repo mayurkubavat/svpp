@@ -195,9 +195,10 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBareClassMethodIdent(
         ir::IrExpr{.node = ir::FuncCallIrExpr{.subprogram_id = *sub_id}, .loc = loc}));
   }
   return Result<ir::IrExprPtr>(std::make_unique<ir::IrExpr>(ir::IrExpr{
-      .node = ir::HvlMethodCallIrExpr{.receiver = std::make_unique<ir::IrExpr>(
-                                          ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = loc}),
-                                      .method = key},
+      .node = std::make_unique<ir::HvlMethodCallIrExpr>(ir::HvlMethodCallIrExpr{
+          .receiver =
+              std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = loc}),
+          .method = key}),
       .loc = loc}));
 }
 

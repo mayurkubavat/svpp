@@ -238,7 +238,7 @@ std::optional<ResolvedEnumReceiver> ResolveReceiverEnum(
     }
     return std::nullopt;
   }
-  if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&recv.node);
+  if (const auto* mc = ir::GetBoxedIf<ir::HvlMethodCallIrExpr>(recv.node);
       mc != nullptr && mc->receiver != nullptr) {
     if (IsEnumValueMethodName(mc->method)) {
       if (const auto base =

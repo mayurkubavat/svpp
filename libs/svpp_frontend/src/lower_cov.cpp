@@ -323,7 +323,7 @@ Status Lowerer::LowerAllCovergroupBodies() {
                  !design_.subprograms[fc->subprogram_id].returns_void) {
         cp_w = std::max<uint32_t>(1u, design_.subprograms[fc->subprogram_id].return_width);
         cp_signed = design_.subprograms[fc->subprogram_id].return_signed;
-      } else if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&cp_expr->node);
+      } else if (const auto* mc = ir::GetBoxedIf<ir::HvlMethodCallIrExpr>(cp_expr->node);
                  mc != nullptr) {
         const ir::SimClassDef* cdef = nullptr;
         if (mc->receiver != nullptr && std::holds_alternative<ir::ThisIrExpr>(mc->receiver->node) &&

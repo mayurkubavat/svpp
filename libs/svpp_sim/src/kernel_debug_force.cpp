@@ -188,6 +188,67 @@ Status Kernel::Impl::ApplyReleaseSlice(const ir::SimDesign& design, StateBuffer&
   return OkStatus();
 }
 
+Status Kernel::Impl::ApplyForceArrayElem(const ir::SimDesign& design, StateBuffer& state,
+                                         ArrayId arr, uint32_t linear_idx, const Logic4& val) {
+  if (!arr.IsValid() || arr.Index() >= design.arrays.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid ArrayId"));
+  }
+  const ir::SimArray& meta = design.arrays[arr.Index()];
+  if (linear_idx >= meta.total_elems) {
+    return std::unexpected(Error::Make(ErrorCode::kRuntime, "array element index out of bounds"));
+  }
+  Logic4 sized = val.Resize(meta.elem_width, meta.elem_signed);
+  if (!meta.elem_four_state) {
+    sized = sized.ToTwoState();
+  }
+  SVPP_ASSIGN_OR_RETURN(const bool changed, state.ForceArrayElem(arr, linear_idx, sized));
+  if (changed) {
+    if (const auto after = state.ReadArrayElem(arr, linear_idx); after.has_value()) {
+      NotifyArrayElemChanged(arr, linear_idx, *after);
+    }
+  }
+  return OkStatus();
+}
+
+Status Kernel::Impl::ApplyReleaseArrayElem(const ir::SimDesign& design, StateBuffer& state,
+                                           ArrayId arr, uint32_t linear_idx) {
+  if (!arr.IsValid() || arr.Index() >= design.arrays.size()) {
+    return std::unexpected(Error::Make(ErrorCode::kSignalNotFound, "invalid ArrayId"));
+  }
+  const ir::SimArray& meta = design.arrays[arr.Index()];
+  if (linear_idx >= meta.total_elems) {
+    return std::unexpected(Error::Make(ErrorCode::kRuntime, "array element index out of bounds"));
+  }
+  const auto prev = state.ReadArrayElem(arr, linear_idx);
+  SVPP_ASSIGN_OR_RETURN(const bool changed, state.ReleaseArrayElem(arr, linear_idx));
+  if (const auto bit = array_bridge_by_elem_.find(MakeArrayBridgeKey(arr, linear_idx));
+      bit != array_bridge_by_elem_.end() && bit->second < design.gate_switch.array_bridges.size()) {
+    const ir::ArrayElemNetBridgeIR& b = design.gate_switch.array_bridges[bit->second];
+    if (const auto resolved = state.ReadEffective(b.proxy_signal); resolved.has_value()) {
+      const auto wr = state.WriteArrayElem(arr, linear_idx, *resolved);
+      (void)wr;
+    }
+  }
+  if (const auto after = state.ReadArrayElem(arr, linear_idx); after.has_value()) {
+    if (changed || (prev.has_value() && *after != *prev)) {
+      NotifyArrayElemChanged(arr, linear_idx, *after);
+    }
+  }
+  return OkStatus();
+}
+
+Status Kernel::ExternalForceArrayElem(ArrayId arr, uint32_t linear_idx, const Logic4& val) {
+  SVPP_RETURN_IF_ERROR(impl_->ApplyForceArrayElem(design_, state_, arr, linear_idx, val));
+  impl_->time_slot_settled = false;
+  return OkStatus();
+}
+
+Status Kernel::ExternalReleaseArrayElem(ArrayId arr, uint32_t linear_idx) {
+  SVPP_RETURN_IF_ERROR(impl_->ApplyReleaseArrayElem(design_, state_, arr, linear_idx));
+  impl_->time_slot_settled = false;
+  return OkStatus();
+}
+
 Status Kernel::Impl::ApplySvForce(const ir::SimDesign& design, StateBuffer& state,
                                   const ir::ForceReleaseIrStmt& node,
                                   const std::vector<Logic4>& locals, uint64_t now,

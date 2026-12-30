@@ -14,6 +14,7 @@
 // =============================================================================
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -528,6 +529,43 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
           h->from_collapsed_input_alias = from_collapsed_in;
           return h->self_handle;
         }
+      }
+    }
+  }
+  // Support trailing `[idx]` indexing on unpacked arrays and bit-selects (e.g. `tb.mem[3]`).
+  if (!full_name.empty() && full_name.back() == ']') {
+    std::string_view cur_sv = full_name;
+    std::vector<int32_t> rev_idx;
+    while (!cur_sv.empty() && cur_sv.back() == ']') {
+      const size_t lb = cur_sv.rfind('[');
+      if (lb == std::string_view::npos) {
+        break;
+      }
+      const std::string_view inside = cur_sv.substr(lb + 1u, cur_sv.size() - lb - 2u);
+      int32_t idx = 0;
+      const auto [ptr, ec] = std::from_chars(inside.data(), inside.data() + inside.size(), idx);
+      if (inside.empty() || ec != std::errc{} || ptr != inside.data() + inside.size()) {
+        break;
+      }
+      rev_idx.push_back(idx);
+      cur_sv = cur_sv.substr(0u, lb);
+    }
+    if (!rev_idx.empty() && !cur_sv.empty()) {
+      const std::string base_path(cur_sv);
+      vpiHandle cur_h = vpi_handle_by_name(base_path.c_str(), nullptr);
+      if (cur_h != nullptr) {
+        const svpp::vpi::HandleObj* cur_o = ctx->ResolveHandle(cur_h);
+        bool cur_trans = (cur_o != nullptr && !cur_o->is_static);
+        for (auto it = rev_idx.rbegin(); it != rev_idx.rend() && cur_h != nullptr; ++it) {
+          vpiHandle next_h = vpi_handle_by_index(cur_h, *it);
+          if (cur_trans) {
+            (void)vpi_release_handle(cur_h);
+          }
+          cur_h = next_h;
+          cur_o = (cur_h != nullptr) ? ctx->ResolveHandle(cur_h) : nullptr;
+          cur_trans = (cur_o != nullptr && !cur_o->is_static);
+        }
+        return cur_h;
       }
     }
   }

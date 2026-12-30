@@ -2078,7 +2078,8 @@ TEST(SvppSimCrvPerfTest, CollectionLitDynArrayToQueueAndFixedArrayBoundsPreserva
   };
   auto make_size_call = [](IrExprPtr recv) -> IrExprPtr {
     return std::make_unique<IrExpr>(IrExpr{
-        .node = HvlMethodCallIrExpr{.receiver = std::move(recv), .method = "size"},
+        .node = std::make_unique<HvlMethodCallIrExpr>(
+            HvlMethodCallIrExpr{.receiver = std::move(recv), .method = "size"}),
         .loc = SourceLoc::Unknown(),
     });
   };

@@ -132,7 +132,7 @@ struct InsideContainerInfo {
     }
     return info;
   }
-  if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&expr.node); mc != nullptr) {
+  if (const auto* mc = ir::GetBoxedIf<ir::HvlMethodCallIrExpr>(expr.node); mc != nullptr) {
     if (mc->method == "__slice" && mc->receiver != nullptr) {
       auto rinfo = InferInsideContainerInfo(impl, design, *mc->receiver, depth + 1u);
       info.kind = ir::HvlKind::kQueue;

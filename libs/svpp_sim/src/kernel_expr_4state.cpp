@@ -339,7 +339,7 @@ bool Kernel::Impl::ExprHasDynamicTypedLeaf(const ir::IrExpr& expr, uint32_t dept
       [&](const auto& node) -> bool {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::ObjFieldReadIrExpr> ||
-                      std::is_same_v<T, ir::HvlMethodCallIrExpr>) {
+                      std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrExpr>>) {
           return true;
         } else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>) {
           if (node.kind == ir::HvlKind::kString) {
@@ -508,7 +508,7 @@ std::optional<Kernel::Impl::ExprTypeInfo> Kernel::Impl::InferObjFieldTypeInfo(
           sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kClassObject) {
         static_cid = sub.locals[sub.return_slot].class_id;
       }
-    } else if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&obj_e.node);
+    } else if (const auto* mc = ir::GetBoxedIf<ir::HvlMethodCallIrExpr>(obj_e.node);
                mc != nullptr && mc->receiver != nullptr) {
       const ClassId parent_cid = self(self, *mc->receiver, d + 1u);
       if (parent_cid.IsValid() && parent_cid.Index() < design.classes.size()) {

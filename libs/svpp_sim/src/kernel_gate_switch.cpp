@@ -412,7 +412,7 @@ void GateSwitchEngine::OnNetDriverWrite(StateBuffer& state, NetId net_id, Driver
     return;
   }
   const ir::NetDriverSlot& slot = net.drivers[drv_id.Index()];
-  const Logic4 sized = slice_val.Resize(slot.width, false);
+  const Logic4 sized = slice_val.Resize(slot.width, slice_val.IsSigned()).Resize(slot.width, false);
 
   ir::DriveStrengthPair str_pair{};
   const ir::DriverStrengthDelayIR* meta = nullptr;

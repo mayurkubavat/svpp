@@ -58,7 +58,7 @@ using ir_cache_detail::WriteStructFieldLayouts;
 using ir_cache_detail::WriteSubprogram;
 
 constexpr std::array<uint8_t, 8> kIrCacheMagic = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
-constexpr uint32_t kIrCacheSchemaVersion = 9u;
+constexpr uint32_t kIrCacheSchemaVersion = 10u;
 
 class Sha256State {
  public:
@@ -213,7 +213,11 @@ std::string BytesToHex(std::span<const uint8_t> bytes) {
 }
 
 Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
-  if (!d.gls.Empty() || !d.gls.udp_defs.empty() || d.gate_switch.HasActiveFeatures()) {
+  const bool has_unsupported_gs = !d.gate_switch.switches.empty() || !d.gate_switch.pulls.empty() ||
+                                  !d.gate_switch.aliases.empty() ||
+                                  !d.gate_switch.net_meta.empty() ||
+                                  !d.gate_switch.driver_meta.empty();
+  if (!d.gls.Empty() || !d.gls.udp_defs.empty() || has_unsupported_gs) {
     return std::unexpected(Error::Make(
         ErrorCode::kUnsupportedConstruct,
         "IR cache serialization does not support GLS timing/UDP or gate/switch IR features"));
@@ -304,6 +308,7 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
     w.U32(a.elem_width);
     w.Bool(a.elem_signed);
     w.Bool(a.elem_four_state);
+    w.U8(static_cast<uint8_t>(a.net_kind));
     w.U8(static_cast<uint8_t>(a.hvl_elem_kind));
     w.U32(static_cast<uint32_t>(a.dims.size()));
     for (const auto& dm : a.dims) {
@@ -376,6 +381,14 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
   w.U32(static_cast<uint32_t>(d.processes.size()));
   for (const auto& p : d.processes) {
     SVPP_RETURN_IF_ERROR(WriteProcess(w, p));
+  }
+  w.U32(static_cast<uint32_t>(d.gate_switch.array_bridges.size()));
+  for (const auto& b : d.gate_switch.array_bridges) {
+    w.U32(b.array.raw);
+    w.U32(b.linear_index);
+    w.U32(b.proxy_signal.raw);
+    w.U32(b.proxy_net.raw);
+    w.U32(b.array_driver.raw);
   }
   return OkStatus();
 }
@@ -504,6 +517,7 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     a.elem_width = r.U32();
     a.elem_signed = r.Bool();
     a.elem_four_state = r.Bool();
+    a.net_kind = ReadEnum<NetKind, NetKind::kTrireg>(r);
     a.hvl_elem_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
     SVPP_ASSIGN_OR_RETURN(const uint32_t nd, ReadCount(r, 64u, "invalid array dims count"));
     a.dims.reserve(nd);
@@ -626,6 +640,18 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
   for (uint32_t i = 0; i < np && r.ok; ++i) {
     SVPP_ASSIGN_OR_RETURN(auto p, ReadProcess(r));
     d.processes.push_back(std::move(p));
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nab,
+                        ReadCount(r, kMaxCacheElements, "invalid array_bridges count"));
+  d.gate_switch.array_bridges.reserve(nab);
+  for (uint32_t i = 0; i < nab && r.ok; ++i) {
+    ir::ArrayElemNetBridgeIR b;
+    b.array = ArrayId(r.U32());
+    b.linear_index = r.U32();
+    b.proxy_signal = SignalId(r.U32());
+    b.proxy_net = NetId(r.U32());
+    b.array_driver = DriverId(r.U32());
+    d.gate_switch.array_bridges.push_back(b);
   }
   if (!r.ok || r.pos != r.data.size()) {
     return std::unexpected(

@@ -383,12 +383,15 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
             se(item.low);
             se(item.high);
           }
-        } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrExpr>) {
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrExpr>>) {
+          if (node == nullptr) {
+            return;
+          }
           if (ctx.probe_array_mode) {
             ctx.probe_saw_dynamic_call = true;
           } else {
             const bool may_read_arr =
-                ctx.has_arrays && (ctx.array_reading_vtable_methods.contains(node.method) ||
+                ctx.has_arrays && (ctx.array_reading_vtable_methods.contains(node->method) ||
                                    ctx.any_scope_sub_reads_array);
             if (st.sampled && may_read_arr) {
               ctx.needs_preponed_arrays = true;
@@ -398,11 +401,11 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
               ctx.needs_full_history_arrays = ctx.needs_full_history_arrays || may_read_arr;
             }
           }
-          se(node.receiver);
-          for (const ir::IrExprPtr& a : node.args) {
+          se(node->receiver);
+          for (const ir::IrExprPtr& a : node->args) {
             se(a);
           }
-          ScanOptLvalsSampleClocks(node.arg_lvals, ctx, st);
+          ScanOptLvalsSampleClocks(node->arg_lvals, ctx, st);
         } else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>) {
           const bool is_ref_slot =
               node.local_slot.has_value() && IsRefParamSlot(ctx, *node.local_slot);

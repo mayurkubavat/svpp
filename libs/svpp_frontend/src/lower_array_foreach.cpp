@@ -189,12 +189,14 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     fs.init.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
         .node = ir::AssignIrStmt{.lhs = mk_lv(slot), .rhs = IndexLiteral(0, loc)}, .loc = loc}));
     fs.cond = std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kLt,
-                                 .lhs = mk_rd(slot),
-                                 .rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
-                                     .node = ir::HvlMethodCallIrExpr{.receiver = std::move(coll_e),
-                                                                     .method = "__foreach_size"},
-                                     .loc = loc})},
+        .node =
+            ir::BinaryIrExpr{
+                .op = ir::IrBinaryOp::kLt,
+                .lhs = mk_rd(slot),
+                .rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                    .node = std::make_unique<ir::HvlMethodCallIrExpr>(ir::HvlMethodCallIrExpr{
+                        .receiver = std::move(coll_e), .method = "__foreach_size"}),
+                    .loc = loc})},
         .loc = loc});
     fs.step.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
         .node = ir::AssignIrStmt{.lhs = mk_lv(slot),
@@ -747,7 +749,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
                                                .is_signed = slot_signed[d],
                                                .hvl_kind = slot_hk[d],
                                                .class_id = slot_cid[d]});
-        return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
+        return std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = std::make_unique<ir::HvlMethodCallIrExpr>(std::move(mc)), .loc = loc});
       };
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr first_call, mk_iter("first"));
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr next_call, mk_iter("next"));

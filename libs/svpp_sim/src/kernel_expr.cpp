@@ -690,8 +690,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
         } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlNewIrExpr>>) {
           return node != nullptr ? EvalHvlNew(design, state, *node, locals, now, rec_depth)
                                  : EvalVal{};
-        } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrExpr>) {
-          return EvalHvlMethodExpr(design, state, node, locals, now, rec_depth);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrExpr>>) {
+          return node != nullptr ? EvalHvlMethodExpr(design, state, *node, locals, now, rec_depth)
+                                 : EvalVal{};
         } else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>) {
           return EvalHvlIndexRead(design, state, node, locals, now, rec_depth);
         } else if constexpr (std::is_same_v<T, ir::ObjFieldReadIrExpr>) {

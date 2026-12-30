@@ -515,6 +515,12 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
                 psig.init_val = Logic4::AllX(psig.width, psig.is_signed);
               }
             }
+            if (slices.size() == 1u && slices[0].phys_lsb == 0u && slices[0].child_lsb == 0u &&
+                slices[0].phys_sig.IsValid() &&
+                slices[0].width == design_.signals[slices[0].phys_sig.Index()].width) {
+              EmitSignalAlias(ctx_idx, port.name, slices[0].phys_sig, child_nk, /*is_port=*/true,
+                              /*is_input_port=*/false, /*is_inout=*/true);
+            }
             scopes_[ctx_idx].inout_aliases.emplace(port.name, std::move(slices));
             scopes_[ctx_idx].signal_types.emplace(port.name,
                                                   InternScopeType(port.type, /*is_borrowed=*/true));
@@ -672,6 +678,11 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       dims.push_back(ir::ArrayDimInfo{.left = d.left, .right = d.right, .count = d.count});
       total *= std::max<uint32_t>(1, d.count);
     }
+    const NetKind arr_nk =
+        process_elem ? NetKind::kVar
+                     : ((sig_type.is_user_nettype && sig_type.net_kind == lang::NetKind::kNone)
+                            ? NetKind::kWire
+                            : ConvertNetKind(sig_type.net_kind));
     design_.arrays.push_back(ir::SimArray{
         .id = aid,
         .scope = ctx.scope_id,
@@ -680,6 +691,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
         .elem_width = process_elem ? 64u : sig_type.width,
         .elem_signed = !process_elem && sig_type.is_signed,
         .elem_four_state = !process_elem && sig_type.four_state,
+        .net_kind = arr_nk,
         .hvl_elem_kind = hvl_kind,
         .dims = std::move(dims),
         .total_elems = total,

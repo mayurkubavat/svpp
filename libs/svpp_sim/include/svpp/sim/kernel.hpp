@@ -761,6 +761,19 @@ class Kernel {
   /// @return `OkStatus()` on success, or an out-of-range error.
   [[nodiscard]] Status ExternalWriteArrayElem(ArrayId arr, uint32_t linear_idx, const Logic4& val);
 
+  /// @brief Forces flattened element @p linear_idx of unpacked array @p arr to @p val.
+  /// @param arr Target array identifier.
+  /// @param linear_idx Zero-based flattened element index.
+  /// @param val 4-state value to force.
+  /// @return `OkStatus()` on success, or an out-of-range error.
+  [[nodiscard]] Status ExternalForceArrayElem(ArrayId arr, uint32_t linear_idx, const Logic4& val);
+
+  /// @brief Releases any active force on flattened element @p linear_idx of unpacked array @p arr.
+  /// @param arr Target array identifier.
+  /// @param linear_idx Zero-based flattened element index.
+  /// @return `OkStatus()` on success, or an out-of-range error.
+  [[nodiscard]] Status ExternalReleaseArrayElem(ArrayId arr, uint32_t linear_idx);
+
   /// @brief Reads the current string value of string-typed signal @p sig.
   /// @param sig Target string signal identifier.
   /// @return Current string value (empty if invalid or unset).

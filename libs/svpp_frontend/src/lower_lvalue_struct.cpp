@@ -763,7 +763,8 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayQueryCall(const lang:
     SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr recv, LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx));
     const char* method =
         (hk == ir::HvlKind::kAssocArray) ? "num" : (hk == ir::HvlKind::kString ? "len" : "size");
-    auto sz = mk_e(ir::HvlMethodCallIrExpr{.receiver = std::move(recv), .method = method});
+    auto sz = mk_e(std::make_unique<ir::HvlMethodCallIrExpr>(
+        ir::HvlMethodCallIrExpr{.receiver = std::move(recv), .method = method}));
     if (fn == "$size")
       return sz;
     return mk_e(

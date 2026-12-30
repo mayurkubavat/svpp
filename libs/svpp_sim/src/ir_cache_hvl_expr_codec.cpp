@@ -344,22 +344,26 @@ Status WriteHvlExpr(BinWriter& w, const ir::IrExpr& expr) {
           w.U32(n->elem_max_bound);
           w.Bool(n->is_shallow_copy);
           w.U64(n->default_arg_mask);
-        } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrExpr>) {
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrExpr>>) {
+          if (n == nullptr) {
+            return std::unexpected(Error::Make(ErrorCode::kUnsupportedConstruct,
+                                               "null HvlMethodCallIrExpr in IR cache"));
+          }
           w.U8(18u);
-          SVPP_RETURN_IF_ERROR(WriteExpr(w, n.receiver.get()));
-          w.Str(n.method);
-          w.U32(static_cast<uint32_t>(n.args.size()));
-          for (const auto& a : n.args) {
+          SVPP_RETURN_IF_ERROR(WriteExpr(w, n->receiver.get()));
+          w.Str(n->method);
+          w.U32(static_cast<uint32_t>(n->args.size()));
+          for (const auto& a : n->args) {
             SVPP_RETURN_IF_ERROR(WriteExpr(w, a.get()));
           }
-          w.U32(static_cast<uint32_t>(n.arg_lvals.size()));
-          for (const auto& alv : n.arg_lvals) {
+          w.U32(static_cast<uint32_t>(n->arg_lvals.size()));
+          for (const auto& alv : n->arg_lvals) {
             w.Bool(alv.has_value());
             if (alv.has_value()) {
               SVPP_RETURN_IF_ERROR(WriteLvalue(w, *alv));
             }
           }
-          w.U64(n.default_arg_mask);
+          w.U64(n->default_arg_mask);
         } else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>) {
           w.U8(19u);
           w.U32(n.handle_sig.raw);
@@ -514,7 +518,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
         }
       }
       mc.default_arg_mask = r.U64();
-      e->node = std::move(mc);
+      e->node = std::make_unique<ir::HvlMethodCallIrExpr>(std::move(mc));
       break;
     }
     case 19u: {

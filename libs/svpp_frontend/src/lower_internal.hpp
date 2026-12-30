@@ -816,6 +816,12 @@ class Lowerer {
   Status LowerScopeBehavior(size_t sidx);
   void AddDirectContAssign(ScopeId scope, SignalId target_sig, ir::IrExprPtr rhs, SourceLoc loc);
   void AddLvalContAssign(ScopeId scope, ir::IrLvalue lhs, ir::IrExprPtr rhs, SourceLoc loc);
+  [[nodiscard]] SignalId EnsureArrayElemNetBridge(ArrayId aid, uint32_t linear_idx, SourceLoc loc);
+  [[nodiscard]] std::optional<ir::NetDriverTarget> TryAllocNetDriverForLval(const ir::IrLvalue& lv,
+                                                                            SourceLoc loc);
+  [[nodiscard]] bool LvalHasNetDriverTarget(const ir::IrLvalue& lv) const noexcept;
+  void EmitSignalAlias(size_t ctx_idx, const std::string& name, SignalId target, NetKind nk,
+                       bool is_port, bool is_input_port, bool is_inout);
   Status LowerContinuousAssign(size_t sidx, const lang::ContinuousAssignDecl& ca);
   Status LowerGateInst(size_t sidx, const lang::GateInstDecl& gate);
   Result<ir::IrStmtPtr> LowerStmt(const lang::Stmt& stmt, std::optional<size_t> sidx,

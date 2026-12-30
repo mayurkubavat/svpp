@@ -238,6 +238,10 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             return arr.elem_four_state ? Logic4::AllX(arr.elem_width, arr.elem_signed)
                                        : Logic4::Zero(arr.elem_width, arr.elem_signed);
           }
+          if (ctx.state.IsArrayElemForced(ra, *lin)) [[unlikely]] {
+            const auto v = ctx.state.ReadArrayElem(ra, *lin);
+            return v.has_value() ? *v : Logic4::AllX(arr.elem_width);
+          }
           if (!ctx.arr_overlay.empty()) {
             if (const Logic4* ov = ctx.FindArrayOverlay(ra, *lin); ov != nullptr) {
               return *ov;

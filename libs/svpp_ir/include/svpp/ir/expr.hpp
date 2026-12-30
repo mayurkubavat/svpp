@@ -516,16 +516,17 @@ template <typename T, typename Variant>
 
 /// @brief Discriminated union of all expression IR node payloads.
 ///
-/// The three largest rare payloads (`RandomizeIrExpr`, `CollectionLitIrExpr`, `HvlNewIrExpr`)
-/// are heap-boxed behind `std::unique_ptr` to keep `sizeof(IrExpr) <= 136`.
+/// The four largest rare payloads (`RandomizeIrExpr`, `CollectionLitIrExpr`, `HvlNewIrExpr`,
+/// `HvlMethodCallIrExpr`) are heap-boxed behind `std::unique_ptr` to keep `sizeof(IrExpr) <= 136`
+/// on both libc++ (`sizeof(std::string) == 24`) and libstdc++ (`sizeof(std::string) == 32`).
 using IrExprVariant =
     std::variant<ConstExpr, StringConstExpr, SignalReadExpr, ArrayReadExpr, LocalReadExpr,
                  UnaryIrExpr, BinaryIrExpr, TernaryIrExpr, ConcatIrExpr, ReplicateIrExpr,
                  SliceIrExpr, CastIrExpr, SysFuncIrExpr, FuncCallIrExpr,
-                 std::unique_ptr<HvlNewIrExpr>, HvlMethodCallIrExpr, HvlIndexReadIrExpr,
-                 ObjFieldReadIrExpr, ThisIrExpr, NullIrExpr, DollarIrExpr, ScopeHandleIrExpr,
-                 ScopeArrayIndexIrExpr, std::unique_ptr<RandomizeIrExpr>, CrvModeIrExpr,
-                 CovTypeQueryIrExpr, StreamIrExpr, ArrayMethodIrExpr,
+                 std::unique_ptr<HvlNewIrExpr>, std::unique_ptr<HvlMethodCallIrExpr>,
+                 HvlIndexReadIrExpr, ObjFieldReadIrExpr, ThisIrExpr, NullIrExpr, DollarIrExpr,
+                 ScopeHandleIrExpr, ScopeArrayIndexIrExpr, std::unique_ptr<RandomizeIrExpr>,
+                 CrvModeIrExpr, CovTypeQueryIrExpr, StreamIrExpr, ArrayMethodIrExpr,
                  std::unique_ptr<CollectionLitIrExpr>, InsideIrExpr, AssignmentIrExpr>;
 
 /// @brief Recursive field layout retained for IEEE 1800-2023 §21.2.1.7 `%p` formatting.
@@ -574,5 +575,14 @@ struct IrExpr {
 };
 
 static_assert(sizeof(IrExpr) <= 136, "IrExpr size regression");
+static constexpr size_t kLibstdcppStringDelta =
+    (sizeof(std::string) < 32u) ? (32u - sizeof(std::string)) : 0u;
+static_assert(sizeof(ObjFieldReadIrExpr) + 2u * kLibstdcppStringDelta <= 88u &&
+                  sizeof(ConstExpr) <= 88u && sizeof(SysFuncIrExpr) <= 88u &&
+                  sizeof(FuncCallIrExpr) <= 88u &&
+                  sizeof(CrvModeIrExpr) + kLibstdcppStringDelta <= 88u &&
+                  sizeof(CovTypeQueryIrExpr) + kLibstdcppStringDelta <= 88u &&
+                  sizeof(StringConstExpr) + kLibstdcppStringDelta <= 88u,
+              "IrExprVariant unboxed member exceeds 88B libstdc++ budget (IrExpr <= 136B)");
 
 }  // namespace svpp::ir

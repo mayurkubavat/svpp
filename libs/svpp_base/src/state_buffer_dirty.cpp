@@ -398,6 +398,9 @@ size_t StateBuffer::SyncAllPlanesFrom(const StateBuffer& src, bool include_array
       std::memcpy(array_val_words_.data(), src.array_val_words_.data(), bytes);
       std::memcpy(array_xz_words_.data(), src.array_xz_words_.data(), bytes);
     }
+    if (!array_forces_.empty() || !src.array_forces_.empty()) {
+      array_forces_ = src.array_forces_;
+    }
     src.dirty_array_elems_.clear();
     src.dirty_arrays_overflow_ = false;
     if (dirty_tracking_enabled_) {
@@ -428,6 +431,9 @@ size_t StateBuffer::SyncAllPlanesFrom(const StateBuffer& src, bool include_array
       std::memcpy(array_val_words_.data() + base, src.array_val_words_.data() + base, bytes);
       std::memcpy(array_xz_words_.data() + base, src.array_xz_words_.data() + base, bytes);
     }
+  }
+  if (!array_forces_.empty() || !src.array_forces_.empty()) {
+    array_forces_ = src.array_forces_;
   }
   const bool any_arr = !src.dirty_array_elems_.empty();
   src.dirty_array_elems_.clear();
@@ -503,6 +509,9 @@ void StateBuffer::CopyAllPlanesFrom(const StateBuffer& src) {
     array_layout_sig_ = src.array_layout_sig_;
     array_val_words_ = src.array_val_words_;
     array_xz_words_ = src.array_xz_words_;
+    if (!array_forces_.empty() || !src.array_forces_.empty()) {
+      array_forces_ = src.array_forces_;
+    }
     if (dirty_tracking_enabled_) {
       dirty_arrays_overflow_ = true;
     }
@@ -513,6 +522,9 @@ void StateBuffer::CopyAllPlanesFrom(const StateBuffer& src) {
     const size_t bytes = n * sizeof(uint32_t);
     std::memcpy(array_val_words_.data(), src.array_val_words_.data(), bytes);
     std::memcpy(array_xz_words_.data(), src.array_xz_words_.data(), bytes);
+  }
+  if (!array_forces_.empty() || !src.array_forces_.empty()) {
+    array_forces_ = src.array_forces_;
   }
   if (dirty_tracking_enabled_) {
     dirty_arrays_overflow_ = true;
@@ -528,7 +540,10 @@ bool StateBuffer::operator==(const StateBuffer& rhs) const noexcept {
                                     force_val_ != rhs.force_val_ || force_xz_ != rhs.force_xz_)) {
     return false;
   }
-  if (arrays_.size() != rhs.arrays_.size()) {
+  if (arrays_.size() != rhs.arrays_.size() || array_forces_.size() != rhs.array_forces_.size()) {
+    return false;
+  }
+  if (!array_forces_.empty() && array_forces_ != rhs.array_forces_) {
     return false;
   }
   if (arrays_ == rhs.arrays_ && array_val_words_ == rhs.array_val_words_ &&
@@ -584,6 +599,88 @@ bool StateBuffer::operator==(const StateBuffer& rhs) const noexcept {
     }
   }
   return true;
+}
+
+Result<Logic4> StateBuffer::ReadArrayElemDriven(ArrayId id, uint32_t flat_index) const {
+  if (!id.IsValid() || id.Index() >= arrays_.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid ArrayId({})", id.raw)));
+  }
+  const ArrayLayout& lay = arrays_[id.Index()];
+  if (flat_index >= lay.elem_count) {
+    return lay.four_state ? Logic4::AllX(lay.elem_width, lay.is_signed)
+                          : Logic4::Zero(lay.elem_width, lay.is_signed);
+  }
+  if (!lay.storage_allocated) {
+    return array_init_vals_[id.Index()];
+  }
+  const size_t base = static_cast<size_t>(lay.word_offset) +
+                      static_cast<size_t>(flat_index) * static_cast<size_t>(lay.elem_word_count);
+  if (lay.elem_word_count == 1u) {
+    return Logic4::FromWordPair(lay.elem_width, lay.is_signed, array_val_words_[base],
+                                array_xz_words_[base]);
+  }
+  return Logic4::FromPlanesSpan(lay.elem_width, lay.is_signed,
+                                {array_val_words_.data() + base, lay.elem_word_count},
+                                {array_xz_words_.data() + base, lay.elem_word_count});
+}
+
+bool StateBuffer::IsArrayElemForced(ArrayId id, uint32_t flat_index) const noexcept {
+  if (array_forces_.empty() || !id.IsValid() || id.Index() >= arrays_.size()) {
+    return false;
+  }
+  return array_forces_.contains(MakeArrayForceKey(id, flat_index));
+}
+
+Result<bool> StateBuffer::ForceArrayElem(ArrayId id, uint32_t flat_index, const Logic4& value) {
+  if (!id.IsValid() || id.Index() >= arrays_.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid ArrayId({})", id.raw)));
+  }
+  const ArrayLayout& lay = arrays_[id.Index()];
+  if (flat_index >= lay.elem_count) {
+    return false;
+  }
+  SVPP_ASSIGN_OR_RETURN(const Logic4 prev, ReadArrayElem(id, flat_index));
+  Logic4 sized = value.Resize(lay.elem_width, lay.is_signed);
+  if (!lay.four_state) {
+    sized = sized.ToTwoState();
+  }
+  const bool changed = (prev != sized);
+  array_forces_.insert_or_assign(MakeArrayForceKey(id, flat_index), std::move(sized));
+  if (dirty_tracking_enabled_) {
+    MarkArrayElemDirty(id, flat_index);
+  }
+  return changed;
+}
+
+Result<bool> StateBuffer::ReleaseArrayElem(ArrayId id, uint32_t flat_index,
+                                           bool hold_forced_value) {
+  if (!id.IsValid() || id.Index() >= arrays_.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid ArrayId({})", id.raw)));
+  }
+  const ArrayLayout& lay = arrays_[id.Index()];
+  if (flat_index >= lay.elem_count || array_forces_.empty()) {
+    return false;
+  }
+  const auto it = array_forces_.find(MakeArrayForceKey(id, flat_index));
+  if (it == array_forces_.end()) {
+    return false;
+  }
+  const Logic4 old_eff = std::move(it->second);
+  array_forces_.erase(it);
+  if (hold_forced_value) {
+    const auto wr = WriteArrayElem(id, flat_index, old_eff);
+    if (!wr.has_value()) {
+      return std::unexpected(wr.error());
+    }
+  }
+  SVPP_ASSIGN_OR_RETURN(const Logic4 new_eff, ReadArrayElemDriven(id, flat_index));
+  if (dirty_tracking_enabled_) {
+    MarkArrayElemDirty(id, flat_index);
+  }
+  return old_eff != new_eff;
 }
 
 }  // namespace svpp

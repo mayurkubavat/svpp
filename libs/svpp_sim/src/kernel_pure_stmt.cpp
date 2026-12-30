@@ -143,10 +143,9 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
               full_val = ResizeForPureAssign(write_rhs, arr.elem_width, arr.elem_signed);
             } else {
               const Logic4* prev_ov = ctx.FindArrayOverlay(ra, *lin);
-              Logic4 base =
-                  prev_ov != nullptr
-                      ? *prev_ov
-                      : ctx.state.ReadArrayElem(ra, *lin).value_or(Logic4::AllX(arr.elem_width));
+              Logic4 base = prev_ov != nullptr ? *prev_ov
+                                               : ctx.state.ReadArrayElemDriven(ra, *lin).value_or(
+                                                     Logic4::AllX(arr.elem_width));
               full_val = ApplySliceWrite(base, write_rhs, *slice_lsb, slice_w);
             }
             if (!arr.elem_four_state) {

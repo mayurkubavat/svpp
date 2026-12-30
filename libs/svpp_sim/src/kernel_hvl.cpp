@@ -324,7 +324,7 @@ ClassId Kernel::Impl::InferReceiverClassId(const ir::SimDesign& design, const ir
     }
     return ClassId::Invalid();
   }
-  if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&recv.node);
+  if (const auto* mc = ir::GetBoxedIf<ir::HvlMethodCallIrExpr>(recv.node);
       mc != nullptr && mc->receiver != nullptr) {
     const ClassId base_cid = InferReceiverClassId(design, *mc->receiver, depth + 1u);
     if (base_cid.IsValid() && base_cid.Index() < design.classes.size()) {
@@ -418,7 +418,7 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
       return sub.locals[sub.return_slot].hvl_kind;
     }
   }
-  if (const auto* mc = std::get_if<ir::HvlMethodCallIrExpr>(&recv.node); mc != nullptr) {
+  if (const auto* mc = ir::GetBoxedIf<ir::HvlMethodCallIrExpr>(recv.node); mc != nullptr) {
     if (mc->method == "__slice") {
       return ir::HvlKind::kQueue;
     }

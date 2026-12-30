@@ -1537,6 +1537,11 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                       ProcessId driver);
   Status ApplyReleaseSlice(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                            uint32_t lsb, uint32_t width, ProcessId driver);
+  Status ApplyForceArrayElem(const ir::SimDesign& design, StateBuffer& state, ArrayId arr,
+                             uint32_t linear_idx, const Logic4& val);
+  Status ApplyReleaseArrayElem(const ir::SimDesign& design, StateBuffer& state, ArrayId arr,
+                               uint32_t linear_idx);
+  void NotifyArrayElemChanged(ArrayId arr, uint32_t linear_idx, const Logic4& after_val);
   void RequeueActiveFront(ProcessId pid);
   Result<RunResult> RunSlice(const RunSliceOpts& slice);
   Status RunActiveRegionWave(const ir::SimDesign& design, StateBuffer& state, uint64_t now,

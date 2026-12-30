@@ -190,53 +190,8 @@ Status Lowerer::ResolveSignalBitRef(size_t sidx, const lang::Expr& expr, bool en
         ResolvePackedSelectRange(elem_rt, arr.elem_width, fallback_msb, 0, packed_indices,
                                  outer_slice, eval_i64, eval_indexed_w, expr.loc));
 
-    SignalId proxy_sig = SignalId::Invalid();
-    NetId proxy_net = NetId::Invalid();
-    for (const ir::ArrayElemNetBridgeIR& existing : design_.gate_switch.array_bridges) {
-      if (existing.array == aid && existing.linear_index == linear_idx) {
-        proxy_sig = existing.proxy_signal;
-        proxy_net = existing.proxy_net;
-        break;
-      }
-    }
-    if (!proxy_sig.IsValid()) {
-      NetKind elem_nk = (elem_rt != nullptr) ? ConvertNetKind(elem_rt->net_kind) : NetKind::kWire;
-      if (elem_nk == NetKind::kVar) {
-        elem_nk = NetKind::kWire;
-      }
-      const ScopeId arr_scope = arr.scope;
-      const uint32_t elem_w = arr.elem_width;
-      const bool elem_signed = arr.elem_signed;
-      const bool elem_4s = arr.elem_four_state;
-      const Logic4 elem_init = arr.elem_init;
-      proxy_sig = SignalId(static_cast<uint32_t>(design_.signals.size()));
-      const std::string proxy_name = fmt::format("__arr_alias_{}_{}", aid.raw, linear_idx);
-      design_.signals.push_back(ir::SimSignal{
-          .id = proxy_sig,
-          .scope = arr_scope,
-          .name = proxy_name,
-          .full_path =
-              fmt::format("{}.{}", design_.scopes[arr_scope.Index()].full_path, proxy_name),
-          .width = elem_w,
-          .msb = fallback_msb,
-          .lsb = 0,
-          .is_signed = elem_signed,
-          .four_state = elem_4s,
-          .net_kind = elem_nk,
-          .init_val = elem_init,
-          .backing_net = NetId::Invalid(),
-          .loc = expr.loc,
-      });
-      proxy_net = EnsureBackingNet(proxy_sig);
-      const ir::NetDriverTarget ndt = AllocNetDriver(proxy_sig, 0u, elem_w, expr.loc);
-      design_.gate_switch.array_bridges.push_back(ir::ArrayElemNetBridgeIR{
-          .array = aid,
-          .linear_index = linear_idx,
-          .proxy_signal = proxy_sig,
-          .proxy_net = proxy_net,
-          .array_driver = ndt.driver,
-      });
-    }
+    const SignalId proxy_sig = EnsureArrayElemNetBridge(aid, linear_idx, expr.loc);
+    const NetId proxy_net = design_.signals[proxy_sig.Index()].backing_net;
     out.signal = proxy_sig;
     out.net = proxy_net;
     out.lsb = bit_range.first;
@@ -287,6 +242,143 @@ Status Lowerer::ResolveSignalBitRef(size_t sidx, const lang::Expr& expr, bool en
   return std::unexpected(
       Error::Make(ErrorCode::kElaboration,
                   fmt::format("unknown terminal/alias signal '{}'", root_id->name), expr.loc));
+}
+
+SignalId Lowerer::EnsureArrayElemNetBridge(ArrayId aid, uint32_t linear_idx, SourceLoc loc) {
+  for (const ir::ArrayElemNetBridgeIR& existing : design_.gate_switch.array_bridges) {
+    if (existing.array == aid && existing.linear_index == linear_idx) {
+      return existing.proxy_signal;
+    }
+  }
+  const ir::SimArray& arr = design_.arrays[aid.Index()];
+  const lang::ResolvedType* elem_rt = FindArrayElemType(aid);
+  NetKind elem_nk = arr.net_kind;
+  if (elem_nk == NetKind::kVar && elem_rt != nullptr) {
+    elem_nk = ConvertNetKind(elem_rt->net_kind);
+  }
+  if (elem_nk == NetKind::kVar) {
+    elem_nk = NetKind::kWire;
+  }
+  const ScopeId arr_scope = arr.scope;
+  const uint32_t elem_w = arr.elem_width;
+  const int32_t elem_msb = (elem_w > 0u) ? static_cast<int32_t>(elem_w - 1u) : 0;
+  const bool elem_signed = arr.elem_signed;
+  const bool elem_4s = arr.elem_four_state;
+  const Logic4 elem_init = arr.elem_init;
+  const SignalId proxy_sig(static_cast<uint32_t>(design_.signals.size()));
+  const std::string proxy_name = fmt::format("__arr_alias_{}_{}", aid.raw, linear_idx);
+  design_.signals.push_back(ir::SimSignal{
+      .id = proxy_sig,
+      .scope = arr_scope,
+      .name = proxy_name,
+      .full_path = fmt::format("{}.{}", design_.scopes[arr_scope.Index()].full_path, proxy_name),
+      .width = elem_w,
+      .msb = elem_msb,
+      .lsb = 0,
+      .is_signed = elem_signed,
+      .four_state = elem_4s,
+      .net_kind = elem_nk,
+      .init_val = elem_init,
+      .backing_net = NetId::Invalid(),
+      .loc = loc,
+  });
+  const NetId proxy_net = EnsureBackingNet(proxy_sig);
+  const ir::NetDriverTarget ndt = AllocNetDriver(proxy_sig, 0u, elem_w, loc);
+  design_.gate_switch.array_bridges.push_back(ir::ArrayElemNetBridgeIR{
+      .array = aid,
+      .linear_index = linear_idx,
+      .proxy_signal = proxy_sig,
+      .proxy_net = proxy_net,
+      .array_driver = ndt.driver,
+  });
+  return proxy_sig;
+}
+
+bool Lowerer::LvalHasNetDriverTarget(const ir::IrLvalue& lv) const noexcept {
+  if (const auto* sl = std::get_if<ir::SignalLval>(&lv.target); sl != nullptr) {
+    return sl->signal.IsValid() && design_.signals[sl->signal.Index()].backing_net.IsValid();
+  }
+  if (const auto* al = ir::GetBoxedIf<ir::ArrayLval>(lv.target); al != nullptr) {
+    return al->array.IsValid() && design_.arrays[al->array.Index()].net_kind != NetKind::kVar;
+  }
+  if (const auto* cl = std::get_if<ir::ConcatLval>(&lv.target); cl != nullptr) {
+    for (const ir::IrLvalue& part : cl->parts) {
+      if (LvalHasNetDriverTarget(part)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+std::optional<ir::NetDriverTarget> Lowerer::TryAllocNetDriverForLval(const ir::IrLvalue& lv,
+                                                                     SourceLoc loc) {
+  if (const auto* sl = std::get_if<ir::SignalLval>(&lv.target); sl != nullptr) {
+    const ir::SimSignal& s = design_.signals[sl->signal.Index()];
+    if (s.backing_net.IsValid() && (!sl->slice.has_value() || (sl->slice->parent == nullptr &&
+                                                               sl->slice->lsb_expr == nullptr))) {
+      const uint32_t slice_lsb = sl->slice.has_value() ? sl->slice->lsb : 0u;
+      const uint32_t width = sl->slice.has_value() ? sl->slice->width : s.width;
+      return AllocNetDriver(sl->signal, slice_lsb, width, loc);
+    }
+    return std::nullopt;
+  }
+  if (const auto* al = ir::GetBoxedIf<ir::ArrayLval>(lv.target); al != nullptr) {
+    const ir::SimArray& arr = design_.arrays[al->array.Index()];
+    if (arr.net_kind == NetKind::kVar || al->indices.size() != arr.dims.size()) {
+      return std::nullopt;
+    }
+    if (al->slice.has_value() && (al->slice->parent != nullptr || al->slice->lsb_expr != nullptr)) {
+      return std::nullopt;
+    }
+    uint32_t linear_idx = 0u;
+    for (size_t d = 0u; d < arr.dims.size(); ++d) {
+      if (al->indices[d] == nullptr) {
+        return std::nullopt;
+      }
+      const auto* ce = std::get_if<ir::ConstExpr>(&al->indices[d]->node);
+      if (ce == nullptr || !ce->value.IsKnown()) {
+        return std::nullopt;
+      }
+      const auto idx_u64 = ce->value.Resize(64u, ce->value.IsSigned()).ToU64();
+      if (!idx_u64.has_value()) {
+        return std::nullopt;
+      }
+      const auto norm = arr.NormalizeIndex(d, static_cast<int64_t>(*idx_u64));
+      if (!norm.has_value()) {
+        return std::nullopt;
+      }
+      linear_idx = linear_idx * arr.dims[d].count + *norm;
+    }
+    const SignalId proxy_sig = EnsureArrayElemNetBridge(al->array, linear_idx, loc);
+    const uint32_t slice_lsb = al->slice.has_value() ? al->slice->lsb : 0u;
+    const uint32_t width = al->slice.has_value() ? al->slice->width : arr.elem_width;
+    return AllocNetDriver(proxy_sig, slice_lsb, width, loc);
+  }
+  return std::nullopt;
+}
+
+void Lowerer::EmitSignalAlias(size_t ctx_idx, const std::string& name, SignalId target, NetKind nk,
+                              bool is_port, bool is_input_port, bool is_inout) {
+  const ScopeId sc_id = scopes_[ctx_idx].scope_id;
+  const std::string full_path = JoinHierPath(design_.scopes[sc_id.Index()].full_path, name);
+  if (design_.FindSignalAlias(full_path).has_value() || design_.FindSignal(full_path).has_value()) {
+    return;
+  }
+  const auto alias_idx = static_cast<uint32_t>(design_.signal_aliases.size());
+  design_.signal_aliases.push_back(ir::SimSignalAlias{
+      .scope = sc_id,
+      .name = name,
+      .full_path = full_path,
+      .target = target,
+      .net_kind = nk,
+      .is_port = is_port,
+      .is_input_port = is_input_port,
+      .is_inout = is_inout,
+      .ip_protected = false,
+  });
+  design_.scopes[sc_id.Index()].signal_aliases.push_back(alias_idx);
+  design_.InsertSignalAliasPath(alias_idx);
 }
 
 void Lowerer::RegisterDriverStrengthDelay(NetId net, DriverId driver, SignalId direct_sig,

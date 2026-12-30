@@ -286,7 +286,7 @@ Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
             }
           }
           return {.width = 32u, .is_signed = true};
-        } else if constexpr (std::is_same_v<T, ir::HvlMethodCallIrExpr>) {
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrExpr>>) {
           return {.width = 32u, .is_signed = true};
         } else if constexpr (std::is_same_v<T, ir::ObjFieldReadIrExpr>) {
           if (const auto ti = InferObjFieldTypeInfo(design, node, locals, /*want_elem=*/false);

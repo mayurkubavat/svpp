@@ -76,7 +76,14 @@ struct KernelHdlTarget {
   bool is_slice = false;
   uint32_t slice_lsb = 0;
   uint32_t slice_width = 0;
+  bool from_collapsed_input_alias = false;
 };
+
+bool IsCollapsedInputAliasPath(const ir::SimDesign& design, std::string_view path) noexcept {
+  const auto aidx = design.FindSignalAlias(path);
+  return aidx.has_value() && *aidx < design.signal_aliases.size() &&
+         design.signal_aliases[*aidx].is_input_port;
+}
 
 std::optional<KernelHdlTarget> ResolveKernelHdlTarget(const ir::SimDesign& design,
                                                       std::string_view raw_path) {
@@ -88,7 +95,10 @@ std::optional<KernelHdlTarget> ResolveKernelHdlTarget(const ir::SimDesign& desig
     if (!design.IsSignalVpiAllowed(*sid)) {
       return std::nullopt;
     }
-    return KernelHdlTarget{.sig = *sid};
+    return KernelHdlTarget{
+        .sig = *sid,
+        .from_collapsed_input_alias = IsCollapsedInputAliasPath(design, norm),
+    };
   }
 
   std::string_view cur = norm;
@@ -172,6 +182,7 @@ std::optional<KernelHdlTarget> ResolveKernelHdlTarget(const ir::SimDesign& desig
       return std::nullopt;
     }
     const ir::SimSignal& sig = design.signals[sid->Index()];
+    const bool from_collapsed_in = IsCollapsedInputAliasPath(design, cur);
     if (has_part && indices.empty()) {
       const auto lo = SignalBitOffset(sig, part_r);
       const auto hi = SignalBitOffset(sig, part_l);
@@ -183,6 +194,7 @@ std::optional<KernelHdlTarget> ResolveKernelHdlTarget(const ir::SimDesign& desig
             .is_slice = true,
             .slice_lsb = lsb,
             .slice_width = (msb - lsb) + 1u,
+            .from_collapsed_input_alias = from_collapsed_in,
         };
       }
     } else if (!has_part && indices.size() == 1u) {
@@ -192,6 +204,7 @@ std::optional<KernelHdlTarget> ResolveKernelHdlTarget(const ir::SimDesign& desig
             .is_slice = true,
             .slice_lsb = *bit_off,
             .slice_width = 1u,
+            .from_collapsed_input_alias = from_collapsed_in,
         };
       }
     }
@@ -635,22 +648,33 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUvmDpiBridge(
       if (const auto tgt = ResolveKernelHdlTarget(design, path); tgt.has_value()) {
         if (tgt->arr.IsValid()) {
           const ir::SimArray& arr = design.arrays[tgt->arr.Index()];
-          ok = owner_kernel_
-                   ->ExternalWriteArrayElem(tgt->arr, tgt->linear_idx,
-                                            in_val.Resize(arr.elem_width, arr.elem_signed))
-                   .has_value();
-        } else if (tgt->sig.IsValid()) {
+          const Logic4 sized = in_val.Resize(arr.elem_width, arr.elem_signed);
+          ok = is_force ? owner_kernel_->ExternalForceArrayElem(tgt->arr, tgt->linear_idx, sized)
+                              .has_value()
+                        : owner_kernel_->ExternalWriteArrayElem(tgt->arr, tgt->linear_idx, sized)
+                              .has_value();
+        } else if (tgt->sig.IsValid() && !tgt->from_collapsed_input_alias) {
           const ir::SimSignal& meta = design.signals[tgt->sig.Index()];
-          Logic4 full_val = in_val.Resize(meta.width, meta.is_signed);
-          if (tgt->is_slice) {
-            full_val = ReadLiveEffectiveSignal(tgt->sig).value_or(
-                Logic4::Zero(meta.width, meta.is_signed));
-            for (uint32_t b = 0; b < tgt->slice_width && (tgt->slice_lsb + b) < meta.width; ++b) {
-              full_val.SetBit(tgt->slice_lsb + b, in_val.Bit(b));
+          if (is_force) {
+            if (tgt->is_slice) {
+              ok = owner_kernel_
+                       ->ExternalForceSlice(tgt->sig, tgt->slice_lsb, tgt->slice_width, in_val)
+                       .has_value();
+            } else {
+              ok = owner_kernel_->ExternalForce(tgt->sig, in_val.Resize(meta.width, meta.is_signed))
+                       .has_value();
             }
+          } else {
+            Logic4 full_val = in_val.Resize(meta.width, meta.is_signed);
+            if (tgt->is_slice) {
+              full_val = owner_kernel_->State().ReadDriven(tgt->sig).value_or(
+                  Logic4::Zero(meta.width, meta.is_signed));
+              for (uint32_t b = 0; b < tgt->slice_width && (tgt->slice_lsb + b) < meta.width; ++b) {
+                full_val.SetBit(tgt->slice_lsb + b, in_val.Bit(b));
+              }
+            }
+            ok = owner_kernel_->ExternalDeposit(tgt->sig, full_val).has_value();
           }
-          ok = is_force ? owner_kernel_->ExternalForce(tgt->sig, full_val).has_value()
-                        : owner_kernel_->ExternalDeposit(tgt->sig, full_val).has_value();
         }
       }
     }
@@ -663,9 +687,15 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUvmDpiBridge(
     if (owner_kernel_ != nullptr && owner_kernel_->uvm_hdl_hook_ != nullptr) {
       ok = owner_kernel_->uvm_hdl_hook_->Release(path);
     } else if (owner_kernel_ != nullptr) {
-      if (const auto tgt = ResolveKernelHdlTarget(design, path);
-          tgt.has_value() && tgt->sig.IsValid()) {
-        ok = owner_kernel_->ExternalRelease(tgt->sig).has_value();
+      if (const auto tgt = ResolveKernelHdlTarget(design, path); tgt.has_value()) {
+        if (tgt->arr.IsValid()) {
+          ok = owner_kernel_->ExternalReleaseArrayElem(tgt->arr, tgt->linear_idx).has_value();
+        } else if (tgt->sig.IsValid() && !tgt->from_collapsed_input_alias) {
+          ok = tgt->is_slice
+                   ? owner_kernel_->ExternalReleaseSlice(tgt->sig, tgt->slice_lsb, tgt->slice_width)
+                         .has_value()
+                   : owner_kernel_->ExternalRelease(tgt->sig).has_value();
+        }
       }
     }
     return EvalVal{.is_string = false, .logic = Logic4::FromI64(32u, ok ? 1 : 0, true)};
@@ -678,19 +708,32 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::TryCallUvmDpiBridge(
     if (owner_kernel_ != nullptr && owner_kernel_->uvm_hdl_hook_ != nullptr) {
       val = owner_kernel_->uvm_hdl_hook_->ReleaseAndRead(path, out_w);
     } else if (owner_kernel_ != nullptr) {
-      if (const auto tgt = ResolveKernelHdlTarget(design, path);
-          tgt.has_value() && tgt->sig.IsValid()) {
-        if (owner_kernel_->ExternalRelease(tgt->sig).has_value()) {
-          if (const auto sv = ReadLiveEffectiveSignal(tgt->sig); sv.has_value()) {
-            if (tgt->is_slice) {
-              Logic4 sl = Logic4::Zero(tgt->slice_width, false);
-              for (uint32_t b = 0; b < tgt->slice_width && (tgt->slice_lsb + b) < sv->Width();
-                   ++b) {
-                sl.SetBit(b, sv->Bit(tgt->slice_lsb + b));
+      if (const auto tgt = ResolveKernelHdlTarget(design, path); tgt.has_value()) {
+        if (tgt->arr.IsValid()) {
+          if (owner_kernel_->ExternalReleaseArrayElem(tgt->arr, tgt->linear_idx).has_value()) {
+            if (const auto av = owner_kernel_->State().ReadArrayElem(tgt->arr, tgt->linear_idx);
+                av.has_value()) {
+              val = av->Resize(out_w, false);
+            }
+          }
+        } else if (tgt->sig.IsValid() && !tgt->from_collapsed_input_alias) {
+          const bool rel_ok =
+              tgt->is_slice
+                  ? owner_kernel_->ExternalReleaseSlice(tgt->sig, tgt->slice_lsb, tgt->slice_width)
+                        .has_value()
+                  : owner_kernel_->ExternalRelease(tgt->sig).has_value();
+          if (rel_ok) {
+            if (const auto sv = ReadLiveEffectiveSignal(tgt->sig); sv.has_value()) {
+              if (tgt->is_slice) {
+                Logic4 sl = Logic4::Zero(tgt->slice_width, false);
+                for (uint32_t b = 0; b < tgt->slice_width && (tgt->slice_lsb + b) < sv->Width();
+                     ++b) {
+                  sl.SetBit(b, sv->Bit(tgt->slice_lsb + b));
+                }
+                val = sl.Resize(out_w, false);
+              } else {
+                val = sv->Resize(out_w, false);
               }
-              val = sl.Resize(out_w, false);
-            } else {
-              val = sv->Resize(out_w, false);
             }
           }
         }

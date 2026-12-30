@@ -281,16 +281,19 @@ StaticTypeRes CacheExprType(const TypePrecompCtx& ctx, IrExpr& expr) {
             }
           }
           return {};
-        } else if constexpr (std::is_same_v<T, HvlMethodCallIrExpr>) {
-          if (node.receiver != nullptr) {
-            (void)CacheExprType(ctx, *node.receiver);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<HvlMethodCallIrExpr>>) {
+          if (node == nullptr) {
+            return {};
           }
-          for (IrExprPtr& a : node.args) {
+          if (node->receiver != nullptr) {
+            (void)CacheExprType(ctx, *node->receiver);
+          }
+          for (IrExprPtr& a : node->args) {
             if (a != nullptr) {
               (void)CacheExprType(ctx, *a);
             }
           }
-          for (std::optional<IrLvalue>& lv : node.arg_lvals) {
+          for (std::optional<IrLvalue>& lv : node->arg_lvals) {
             if (lv.has_value()) {
               CacheLvalExprs(ctx, *lv);
             }

@@ -364,10 +364,12 @@ struct IrMemWalker {
               WalkExpr(n->size_or_bound.get());
               ExprVec(n->args, eb);
             },
-            [&](const HvlMethodCallIrExpr& n) {
-              eb += StrHeap(n.method);
-              WalkExpr(n.receiver.get());
-              CallArgs(n.args, n.arg_lvals, eb);
+            [&](const std::unique_ptr<HvlMethodCallIrExpr>& n) {
+              if (!n)
+                return;
+              eb += sizeof(HvlMethodCallIrExpr) + StrHeap(n->method);
+              WalkExpr(n->receiver.get());
+              CallArgs(n->args, n->arg_lvals, eb);
             },
             [&](const HvlIndexReadIrExpr& n) { Exprs(n.handle_expr, n.key_expr); },
             [&](const ObjFieldReadIrExpr& n) {

@@ -1,7 +1,3 @@
-/**
- * @file lower_xmr_ports.cpp
- * @brief `ref` port aliasing, instance-array port slicing, and `inout` assign/gate lowering.
- */
 // =============================================================================
 // lower_xmr_ports.cpp — Hierarchical XMR (§23.6–§23.8), Bidirectional `inout`
 //                       & `ref` Port Collapsing (§23.3.3), and Instance-Array
@@ -9,8 +5,8 @@
 // =============================================================================
 
 /// @file lower_xmr_ports.cpp
-/// @brief Hierarchical cross-module reference (XMR) resolution, `inout` port
-///        net binding, and instance-array port connection lowering.
+/// @brief Hierarchical cross-module reference (XMR) resolution, `inout`/`ref`
+///        port binding, and instance-array port connection lowering.
 
 #include <fmt/format.h>
 
@@ -77,6 +73,12 @@ uint32_t InferLoweredExprWidth(const ir::IrExpr& e, const ir::SimDesign& design)
       e.node);
 }
 
+int64_t InoutPackedOffset(const lang::ResolvedType* rt, int64_t lo, int64_t hi) noexcept {
+  const bool desc = (rt == nullptr) || (rt->msb >= rt->lsb);
+  const int64_t lsb = (rt != nullptr) ? static_cast<int64_t>(rt->lsb) : 0;
+  return desc ? (lo - lsb) : (lsb - hi);
+}
+
 }  // namespace
 
 std::string_view Lowerer::LogicalModuleName(std::string_view raw) noexcept {
@@ -134,6 +136,8 @@ bool Lowerer::TryBindRefPort(size_t ctx_idx, size_t parent_ctx_idx,
         scopes_[ctx_idx].signal_types.emplace(port.name,
                                               InternScopeType(port.type, /*is_borrowed=*/true));
         scopes_[ctx_idx].ref_ports.insert(port.name);
+        EmitSignalAlias(ctx_idx, port.name, *psig, ConvertNetKind(port.type.net_kind), true, false,
+                        false);
         return true;
       }
     }
@@ -146,6 +150,12 @@ bool Lowerer::TryBindRefPort(size_t ctx_idx, size_t parent_ctx_idx,
         scopes_[ctx_idx].signal_types.emplace(port.name,
                                               InternScopeType(port.type, /*is_borrowed=*/true));
         scopes_[ctx_idx].ref_ports.insert(port.name);
+        if (ait->second.size() == 1u && ait->second[0].phys_lsb == 0u &&
+            ait->second[0].child_lsb == 0u && ait->second[0].phys_sig.IsValid() &&
+            ait->second[0].width == design_.signals[ait->second[0].phys_sig.Index()].width) {
+          EmitSignalAlias(ctx_idx, port.name, ait->second[0].phys_sig,
+                          ConvertNetKind(port.type.net_kind), true, false, false);
+        }
         return true;
       }
     }
@@ -163,6 +173,8 @@ bool Lowerer::TryBindRefPort(size_t ctx_idx, size_t parent_ctx_idx,
           scopes_[ctx_idx].signal_types.emplace(port.name,
                                                 InternScopeType(port.type, /*is_borrowed=*/true));
           scopes_[ctx_idx].ref_ports.insert(port.name);
+          EmitSignalAlias(ctx_idx, port.name, sl->signal, ConvertNetKind(port.type.net_kind), true,
+                          false, false);
           return true;
         }
       }
@@ -213,28 +225,26 @@ Status Lowerer::ResolveParentInoutSlice(size_t parent_idx, const std::string& na
                                         uint32_t width, uint32_t child_lsb, SourceLoc loc,
                                         std::vector<InoutSlice>& out) {
   const ScopeContext& pctx = scopes_[parent_idx];
+  auto norm_lo = [&](int32_t msb, int32_t lsb) -> uint32_t {
+    const int64_t hi =
+        static_cast<int64_t>(bit_lo) + static_cast<int64_t>(width > 0u ? width - 1u : 0u);
+    return static_cast<uint32_t>(
+        std::max<int64_t>(0, (msb >= lsb) ? (static_cast<int64_t>(bit_lo) - lsb) : (lsb - hi)));
+  };
   if (const auto ait = pctx.inout_aliases.find(name); ait != pctx.inout_aliases.end()) {
-    int32_t base_min = 0;
-    if (const auto* rt = pctx.FindDirectSignalType(name); rt != nullptr) {
-      base_min = std::min(rt->msb, rt->lsb);
-    }
-    const auto rel_lo = static_cast<uint32_t>(std::abs(static_cast<int64_t>(bit_lo) - base_min));
-    auto clipped = ClipInoutSlices(ait->second, rel_lo, width, child_lsb);
-    for (InoutSlice& sl : clipped) {
+    const auto* rt = pctx.FindDirectSignalType(name);
+    for (InoutSlice& sl : ClipInoutSlices(
+             ait->second, rt != nullptr ? norm_lo(rt->msb, rt->lsb) : bit_lo, width, child_lsb)) {
       out.push_back(sl);
     }
     return OkStatus();
   }
   if (const auto sig = LookupScopeSignal(parent_idx, name); sig.has_value()) {
     const ir::SimSignal& psig = design_.signals[sig->Index()];
-    const auto rel_lsb = static_cast<uint32_t>(
-        std::abs(static_cast<int64_t>(bit_lo) - std::min(psig.msb, psig.lsb)));
-    out.push_back(InoutSlice{
-        .phys_sig = *sig,
-        .phys_lsb = rel_lsb,
-        .child_lsb = child_lsb,
-        .width = width,
-    });
+    out.push_back(InoutSlice{.phys_sig = *sig,
+                             .phys_lsb = norm_lo(psig.msb, psig.lsb),
+                             .child_lsb = child_lsb,
+                             .width = width});
     return OkStatus();
   }
   return std::unexpected(
@@ -590,20 +600,36 @@ std::optional<Status> Lowerer::TryLowerInoutAssign(size_t sidx,
     if (ait == ctx.inout_aliases.end()) {
       return std::nullopt;
     }
-    auto hi = EvalStaticI64(*sl->lhs, sidx);
-    auto lo = EvalStaticI64(*sl->rhs, sidx);
-    if (!hi.has_value() || !lo.has_value()) {
+    const auto* rt = ctx.FindDirectSignalType(bid->name);
+    uint32_t w = 1u;
+    int64_t rel_lo = 0;
+    if (sl->kind == lang::SliceKind::kConstRange) {
+      auto hi = EvalStaticI64(*sl->lhs, sidx);
+      auto lo = EvalStaticI64(*sl->rhs, sidx);
+      if (!hi.has_value() || !lo.has_value()) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration, "non-constant slice on inout port continuous assign", ca.loc));
+      }
+      w = static_cast<uint32_t>(std::abs(*hi - *lo) + 1);
+      rel_lo = InoutPackedOffset(rt, std::min(*hi, *lo), std::max(*hi, *lo));
+    } else {
+      auto base_i = EvalStaticI64(*sl->lhs, sidx);
+      auto wi = IndexedPartWidth(*sl->rhs, sidx);
+      if (!base_i.has_value() || !wi.has_value()) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kElaboration, "non-constant slice on inout port continuous assign", ca.loc));
+      }
+      w = *wi;
+      const int64_t sp = static_cast<int64_t>(w) - 1;
+      const int64_t lo = (sl->kind == lang::SliceKind::kIndexedPlus) ? *base_i : (*base_i - sp);
+      const int64_t hi = (sl->kind == lang::SliceKind::kIndexedPlus) ? (*base_i + sp) : *base_i;
+      rel_lo = InoutPackedOffset(rt, lo, hi);
+    }
+    if (rel_lo < 0) {
       return std::unexpected(Error::Make(
-          ErrorCode::kElaboration, "non-constant slice on inout port continuous assign", ca.loc));
+          ErrorCode::kElaboration, "out-of-range slice on inout port continuous assign", ca.loc));
     }
-    const auto w = static_cast<uint32_t>(std::abs(*hi - *lo) + 1);
-    const int64_t bit_lo = std::min(*hi, *lo);
-    int32_t base_min = 0;
-    if (const auto* rt = ctx.FindDirectSignalType(bid->name); rt != nullptr) {
-      base_min = std::min(rt->msb, rt->lsb);
-    }
-    const auto rel_lo = static_cast<uint32_t>(std::abs(bit_lo - base_min));
-    target_slices = ClipInoutSlices(ait->second, rel_lo, w, 0u);
+    target_slices = ClipInoutSlices(ait->second, static_cast<uint32_t>(rel_lo), w, 0u);
   } else if (const auto* ix = std::get_if<lang::IndexExpr>(&ca.lhs->node); ix != nullptr) {
     const auto* bid = std::get_if<lang::IdentExpr>(&ix->base->node);
     if (bid == nullptr) {
@@ -619,12 +645,13 @@ std::optional<Status> Lowerer::TryLowerInoutAssign(size_t sidx,
                                          "non-constant bit index on inout port continuous assign",
                                          ca.loc));
     }
-    int32_t base_min = 0;
-    if (const auto* rt = ctx.FindDirectSignalType(bid->name); rt != nullptr) {
-      base_min = std::min(rt->msb, rt->lsb);
+    const int64_t rel_lo = InoutPackedOffset(ctx.FindDirectSignalType(bid->name), *bit, *bit);
+    if (rel_lo < 0) {
+      return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                         "out-of-range bit index on inout port continuous assign",
+                                         ca.loc));
     }
-    const auto rel_lo = static_cast<uint32_t>(std::abs(*bit - base_min));
-    target_slices = ClipInoutSlices(ait->second, rel_lo, 1u, 0u);
+    target_slices = ClipInoutSlices(ait->second, static_cast<uint32_t>(rel_lo), 1u, 0u);
   } else {
     return std::nullopt;
   }
@@ -686,12 +713,12 @@ std::optional<Status> Lowerer::TryLowerInoutGate(size_t sidx, const lang::GateIn
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration, "non-constant bit index on inout gate", gate.loc));
     }
-    int32_t base_min = 0;
-    if (const auto* rt = ctx.FindDirectSignalType(bid->name); rt != nullptr) {
-      base_min = std::min(rt->msb, rt->lsb);
+    const int64_t rel_lo = InoutPackedOffset(ctx.FindDirectSignalType(bid->name), *bit, *bit);
+    if (rel_lo < 0) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kElaboration, "out-of-range bit index on inout gate", gate.loc));
     }
-    const auto rel_lo = static_cast<uint32_t>(std::abs(*bit - base_min));
-    target_slices = ClipInoutSlices(ait->second, rel_lo, 1u, 0u);
+    target_slices = ClipInoutSlices(ait->second, static_cast<uint32_t>(rel_lo), 1u, 0u);
   } else {
     return std::nullopt;
   }

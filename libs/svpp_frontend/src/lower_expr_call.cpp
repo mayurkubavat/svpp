@@ -183,7 +183,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
     mc.method = cid->name;
     SVPP_RETURN_IF_ERROR(
         LowerHvlCallArgs(node.args, sidx, fb, pkg_ctx, nullptr, false, loc, mc.args, mc.arg_lvals));
-    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
+    return std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = std::make_unique<ir::HvlMethodCallIrExpr>(std::move(mc)), .loc = loc});
   }
 
   // `super.method(...)` expression call (direct base-class dispatch preserving `this`).
@@ -291,7 +292,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
         SVPP_RETURN_IF_ERROR(LowerHvlCallArgs(node.args, sidx, fb, pkg_ctx, nullptr, false, loc,
                                               mc.args, mc.arg_lvals));
       }
-      return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = std::make_unique<ir::HvlMethodCallIrExpr>(std::move(mc)), .loc = loc});
     }
   }
 
@@ -330,13 +332,15 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
       SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(vit->second, node.args, node.arg_names, sidx, fb,
                                                 pkg_ctx, loc, mc.args, mc.arg_lvals,
                                                 &mc.default_arg_mask));
-      return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = std::make_unique<ir::HvlMethodCallIrExpr>(std::move(mc)), .loc = loc});
     }
     if ((cid->name == "pre_randomize" || cid->name == "post_randomize") && node.args.empty()) {
       ir::HvlMethodCallIrExpr mc;
       mc.receiver = std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = loc});
       mc.method = cid->name;
-      return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(mc), .loc = loc});
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = std::make_unique<ir::HvlMethodCallIrExpr>(std::move(mc)), .loc = loc});
     }
     if (const auto enc_sm = LookupEnclosingStaticMethod(current_class_, cid->name);
         enc_sm.has_value()) {

@@ -328,6 +328,7 @@ struct SimArray {
   uint32_t elem_width = 1;                 ///< Bit width of each unpacked element.
   bool elem_signed = false;                ///< True when elements have signed semantics.
   bool elem_four_state = true;             ///< True for 4-state element storage.
+  NetKind net_kind = NetKind::kVar;        ///< Net resolution kind (`kVar` for variable arrays).
   HvlKind hvl_elem_kind = HvlKind::kNone;  ///< Non-`kNone` when array elements are HVL handles.
   std::vector<ArrayDimInfo> dims;          ///< Unpacked dimension bounds (outermost first).
   uint32_t total_elems = 0;                ///< Product of all dimension element counts.

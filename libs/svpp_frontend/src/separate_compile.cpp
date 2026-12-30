@@ -390,6 +390,7 @@ uint64_t ComputeSimDesignHash(const ir::SimDesign& design) noexcept {
     h = sc_detail::HashStr(h, a.full_path);
     h = sc_detail::HashU64(h, a.elem_width);
     h = sc_detail::HashU64(h, a.total_elems);
+    h = sc_detail::HashU64(h, static_cast<uint64_t>(a.net_kind));
   }
   h = sc_detail::HashU64(h, design.nets.size());
   h = sc_detail::HashU64(h, design.processes.size());

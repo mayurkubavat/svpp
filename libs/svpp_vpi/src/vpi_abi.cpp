@@ -272,14 +272,20 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
   const std::weak_ptr<bool> alive = ctx->alive_token;
 
   if (obj->kind == svpp::vpi::HandleKind::kArrayWord && obj->index < ctx->design.arrays.size()) {
-    if (value_p == nullptr) {
-      return nullptr;
-    }
     const svpp::ir::SimArray& arr = ctx->design.arrays[obj->index];
     const svpp::ArrayId aid(obj->index);
     const uint32_t lin_idx = obj->sub_index;
+    if (base_flag == vpiReleaseFlag) {
+      return ctx->kernel.ExternalReleaseArrayElem(aid, lin_idx).has_value() ? object : nullptr;
+    }
+    if (value_p == nullptr) {
+      return nullptr;
+    }
     const svpp::Logic4 lv =
         svpp::vpi::DecodeVpiValue(value_p, arr.elem_width, arr.elem_signed, false);
+    if (base_flag == vpiForceFlag) {
+      return ctx->kernel.ExternalForceArrayElem(aid, lin_idx, lv).has_value() ? object : nullptr;
+    }
     if (delay > 0u) {
       ctx->kernel.ScheduleAfterDelay(delay, [ctx, alive, aid, lin_idx, lv]() {
         const auto guard = alive.lock();
@@ -335,8 +341,7 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
         ctx->FireSignalReason(cbForce, obj_snap, &cur, &bit_lv);
         return true;
       }
-      svpp::Logic4 cur =
-          ctx->kernel.State().ReadEffective(sid).value_or(svpp::Logic4::AllX(sm.width));
+      svpp::Logic4 cur = ctx->kernel.State().ReadDriven(sid).value_or(svpp::Logic4::AllX(sm.width));
       cur.SetBit(bit_off, bit_lv.Bit(0u));
       return ctx->kernel.ExternalDeposit(sid, cur).has_value();
     };
@@ -392,8 +397,7 @@ vpiHandle vpi_put_value(vpiHandle object, p_vpi_value value_p, p_vpi_time time_p
         ctx->FireSignalReason(cbForce, obj_snap, &cur, &fld_lv);
         return true;
       }
-      svpp::Logic4 cur =
-          ctx->kernel.State().ReadEffective(sid).value_or(svpp::Logic4::AllX(sm.width));
+      svpp::Logic4 cur = ctx->kernel.State().ReadDriven(sid).value_or(svpp::Logic4::AllX(sm.width));
       for (uint32_t b = 0; b < w && (lsb + b) < sm.width; ++b) {
         cur.SetBit(lsb + b, fld_lv.Bit(b));
       }

@@ -486,4 +486,113 @@ endmodule
   EXPECT_NE(out_col.find("W0=97:W31=97"), std::string::npos) << out_col;
 }
 
+TEST(SvppPortCollapseScopedTest, CollapsedInoutRefAliasesAndBackdoorPrescanGuards) {
+  // 1. Collapsed `inout` and `ref` ports emit SimSignalAlias metadata discoverable by uvm_hdl_*.
+  constexpr std::string_view kAliasSv = R"sv(
+module leaf(input logic [7:0] din, inout wire [7:0] io, ref logic [7:0] rsig, output logic [7:0] dout);
+  always_comb dout = din ^ 8'h0F;
+endmodule
+
+module tb;
+  import "DPI-C" function int uvm_hdl_check_path(string path);
+  import "DPI-C" function int uvm_hdl_read(string path, output logic [1023:0] val);
+  logic [7:0] shared_in = 8'h10;
+  wire  [7:0] io_bus;
+  logic [7:0] ref_bus = 8'h5A;
+  logic [7:0] y0, y1;
+  logic [1023:0] r0, r1;
+
+  assign io_bus = 8'h33;
+
+  leaf u0 (.din(shared_in), .io(io_bus), .rsig(ref_bus), .dout(y0));
+  leaf u1 (.din(shared_in), .io(io_bus), .rsig(ref_bus), .dout(y1));
+
+  initial begin
+    #1;
+    $display("CHK io=%0d ref=%0d r_io=%0d:%02h r_ref=%0d:%02h",
+             uvm_hdl_check_path("tb.u0.io"), uvm_hdl_check_path("tb.u0.rsig"),
+             uvm_hdl_read("tb.u0.io", r0), r0[7:0],
+             uvm_hdl_read("tb.u0.rsig", r1), r1[7:0]);
+    $finish;
+  end
+endmodule
+)sv";
+  auto col_alias = CompileString("collapsed_inout_ref_alias.sv", std::string(kAliasSv));
+  ASSERT_TRUE(col_alias.has_value()) << col_alias.error().message;
+  EXPECT_TRUE(col_alias->FindSignalAlias("tb.u0.io").has_value());
+  EXPECT_TRUE(col_alias->FindSignalAlias("tb.u0.rsig").has_value());
+  EXPECT_TRUE(col_alias->FindSignalAlias("tb.u0.din").has_value());
+  const std::string out_alias = RunAndCapture(*col_alias);
+  EXPECT_NE(out_alias.find("CHK io=1 ref=1 r_io=1:33 r_ref=1:5a"), std::string::npos) << out_alias;
+
+  // 2. `uvm_hdl_release` / `uvm_hdl_release_and_read` and DPI C-alias imports disable collapsing.
+  constexpr std::string_view kReleasePrescanSv = R"sv(
+module lane(input logic [7:0] d, output logic [7:0] y);
+  assign y = d;
+endmodule
+module tb;
+  import "DPI-C" uvm_hdl_release = function int bd_rel(string path);
+  logic [7:0] bus = 8'h21, y0, y1;
+  lane u0(.d(bus), .y(y0));
+  lane u1(.d(bus), .y(y1));
+  initial begin
+    #1;
+    void'(bd_rel("tb.u0.d"));
+    $display("REL y0=%02h y1=%02h", y0, y1);
+    $finish;
+  end
+endmodule
+)sv";
+  auto rel_design = CompileString("uvm_hdl_release_prescan.sv", std::string(kReleasePrescanSv));
+  ASSERT_TRUE(rel_design.has_value()) << rel_design.error().message;
+  EXPECT_FALSE(rel_design->FindSignalAlias("tb.u0.d").has_value());
+  EXPECT_TRUE(rel_design->FindSignal("tb.u0.d").has_value());
+
+  // 3. Even if collapsed input alias exists, runtime uvm_hdl_deposit/force/release rejects writes
+  //    to `is_input_port` aliases instead of corrupting the shared parent net.
+  constexpr std::string_view kGuardSv = R"sv(
+module lane(input logic [7:0] d, output logic [7:0] y);
+  assign y = d;
+endmodule
+module tb;
+  import "DPI-C" function int uvm_hdl_deposit(string path, input logic [1023:0] val);
+  import "DPI-C" function int uvm_hdl_force(string path, input logic [1023:0] val);
+  import "DPI-C" function int uvm_hdl_release(string path);
+  logic [7:0] bus = 8'h11, y0, y1;
+  lane u0(.d(bus), .y(y0));
+  lane u1(.d(bus), .y(y1));
+  initial begin
+    #1;
+    $display("GUARD dep=%0d frc=%0d rel=%0d bus=%02h y0=%02h y1=%02h",
+             uvm_hdl_deposit("tb.u0.d", 1024'h77),
+             uvm_hdl_force("tb.u0.d", 1024'h88),
+             uvm_hdl_release("tb.u0.d"), bus, y0, y1);
+    $finish;
+  end
+endmodule
+)sv";
+  auto guard_design = CompileString("uvm_hdl_input_alias_guard.sv", std::string(kGuardSv));
+  ASSERT_TRUE(guard_design.has_value()) << guard_design.error().message;
+  // Explicitly exercise the runtime guard by synthesizing a collapsed input alias on the design.
+  svpp::ir::SimDesign& collapsed_copy = *guard_design;
+  const auto bus_sig = collapsed_copy.FindSignal("tb.bus");
+  const auto u0_scope = collapsed_copy.FindScope("tb.u0");
+  ASSERT_TRUE(bus_sig.has_value() && u0_scope.has_value());
+  const auto aidx = static_cast<uint32_t>(collapsed_copy.signal_aliases.size());
+  collapsed_copy.signal_aliases.push_back(svpp::ir::SimSignalAlias{
+      .scope = *u0_scope,
+      .name = "d",
+      .full_path = "tb.u0.d",
+      .target = *bus_sig,
+      .net_kind = svpp::NetKind::kVar,
+      .is_port = true,
+      .is_input_port = true,
+      .is_inout = false,
+  });
+  collapsed_copy.InsertSignalAliasPath(aidx, /*overwrite=*/true);
+  const std::string out_guard = RunAndCapture(collapsed_copy);
+  EXPECT_NE(out_guard.find("GUARD dep=0 frc=0 rel=0 bus=11 y0=11 y1=11"), std::string::npos)
+      << out_guard;
+}
+
 }  // namespace

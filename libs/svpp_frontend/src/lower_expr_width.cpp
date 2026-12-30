@@ -236,6 +236,11 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
           return OuterPackedDim{
               .elem_width = 1u, .dim_lsb = meta.lsb, .dim_descending = (meta.msb >= meta.lsb)};
         }
+        if (scopes_[*sidx].inout_aliases.contains(bid->name)) {
+          if (const auto* st = scopes_[*sidx].FindDirectSignalType(bid->name); st != nullptr) {
+            return OuterPackedDimFromType(*st);
+          }
+        }
         if (const lang::GenerateContext* gctx = ActiveGenCtxForScope(*sidx); gctx != nullptr) {
           if (const auto gpit = gctx->param_types.find(bid->name);
               gpit != gctx->param_types.end()) {
@@ -701,10 +706,11 @@ Result<ir::IrExprPtr> Lowerer::LowerPackedSliceExpr(const lang::SliceExpr& node,
       slice_args.push_back(std::move(lo_e));
       slice_args.push_back(std::move(hi_e));
       return std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::HvlMethodCallIrExpr{.receiver = std::move(b_e),
-                                          .method = "__slice",
-                                          .args = std::move(slice_args),
-                                          .arg_lvals = {}},
+          .node = std::make_unique<ir::HvlMethodCallIrExpr>(
+              ir::HvlMethodCallIrExpr{.receiver = std::move(b_e),
+                                      .method = "__slice",
+                                      .args = std::move(slice_args),
+                                      .arg_lvals = {}}),
           .loc = loc,
       });
     }

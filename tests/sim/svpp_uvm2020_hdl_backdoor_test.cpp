@@ -578,4 +578,264 @@ endmodule
   EXPECT_EQ(ReadU64(design, kernel, "top.u_dut.data_reg"), 0xDEADBEEFu);
 }
 
+TEST(SvppUvm2020HdlBackdoorTest, BitSliceForceReleaseAndDrivenPlaneDepositRmw) {
+  constexpr std::string_view kSv = R"sv(
+`timescale 1ns/1ps
+module sub(input logic clk, input logic [3:0] lo_in, output logic [15:0] reg_val);
+  always @(posedge clk) reg_val[3:0] <= lo_in;
+  initial reg_val = 16'h1234;
+endmodule
+
+module tb;
+  import "DPI-C" function int uvm_hdl_force(string path, input logic [1023:0] value);
+  import "DPI-C" function int uvm_hdl_deposit(string path, input logic [1023:0] value);
+  import "DPI-C" function int uvm_hdl_release(string path);
+  import "DPI-C" function int uvm_hdl_release_and_read(string path, output logic [1023:0] value);
+  import "DPI-C" function int uvm_hdl_read(string path, output logic [1023:0] value);
+
+  logic clk = 0;
+  logic [3:0] lo_in = 4'h9;
+  logic [15:0] reg_val;
+  logic [1023:0] rdata;
+
+  sub u_sub(.clk(clk), .lo_in(lo_in), .reg_val(reg_val));
+
+  initial begin
+    #1;
+    // Force only [7:4] = 4'hA; RTL clock edge must still update sibling [3:0] = 4'h9.
+    void'(uvm_hdl_force("tb.u_sub.reg_val[7:4]", 1024'hA));
+    #4 clk = 1;
+    #5 clk = 0;
+    void'(uvm_hdl_read("tb.u_sub.reg_val[7:4]", rdata));
+    $display("F1 slice=%h full=%04h", rdata[3:0], reg_val);
+
+    // Deposit onto sibling slice [3:0] = 4'h5 while [7:4] is forced to 4'hA.
+    // Driven plane of [7:4] MUST remain 4'h3 (not 4'hA) when [7:4] is later released!
+    void'(uvm_hdl_deposit("tb.u_sub.reg_val[3:0]", 1024'h5));
+    #1;
+    $display("D1 full=%04h", reg_val);
+
+    void'(uvm_hdl_release_and_read("tb.u_sub.reg_val[7:4]", rdata));
+    #1;
+    $display("R1 rel=%h full=%04h", rdata[3:0], reg_val);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto cr = svpp::frontend::CompileString("p2_4a_bitslice_rmw.sv", std::string(kSv));
+  ASSERT_TRUE(cr.has_value()) << cr.error().Format();
+
+  // Path 1: Kernel native uvm_runtime DPI bridge (no VpiSession).
+  {
+    svpp::sim::Kernel kernel(*cr);
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("F1 slice=a full=12a9\n"), std::string::npos)
+        << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("D1 full=12a5\n"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("R1 rel=3 full=1235\n"), std::string::npos) << res->stdout_text;
+  }
+
+  // Path 2: VPI-backed UVM HDL bridge (`VpiSession` / `vpi_uvm_hdl.cpp`).
+  {
+    svpp::sim::Kernel kernel(*cr);
+    svpp::vpi::VpiSession vpi(*cr, kernel);
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("F1 slice=a full=12a9\n"), std::string::npos)
+        << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("D1 full=12a5\n"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("R1 rel=3 full=1235\n"), std::string::npos) << res->stdout_text;
+  }
+}
+
+TEST(SvppUvm2020HdlBackdoorTest, UnpackedArrayElemForceReleaseUvmHdlAndVpi) {
+  constexpr std::string_view kSv = R"sv(
+`timescale 1ns/1ps
+module mem_dut(input logic clk, input logic we, input logic [7:0] wdata, output logic [7:0] obs3);
+  logic [7:0] mem [0:7];
+  initial for (int i = 0; i < 8; i++) mem[i] = 8'h10 + i[7:0];
+  always @(posedge clk) if (we) mem[3] <= wdata;
+  assign obs3 = mem[3];
+endmodule
+
+module tb;
+  import "DPI-C" function int uvm_hdl_deposit(string path, input logic [1023:0] value);
+  import "DPI-C" function int uvm_hdl_force(string path, input logic [1023:0] value);
+  import "DPI-C" function int uvm_hdl_release_and_read(string path, output logic [1023:0] value);
+  import "DPI-C" function int uvm_hdl_read(string path, output logic [1023:0] value);
+
+  logic clk = 0, we = 0;
+  logic [7:0] wdata = 8'hEE;
+  logic [7:0] obs3;
+  logic [1023:0] rdata;
+
+  mem_dut u_mem(.clk(clk), .we(we), .wdata(wdata), .obs3(obs3));
+
+  initial begin
+    #1;
+    void'(uvm_hdl_deposit("tb.u_mem.mem[3]", 1024'h5A));
+    #1;
+    void'(uvm_hdl_read("tb.u_mem.mem[3]", rdata));
+    $display("A1 r=%02h obs=%02h", rdata[7:0], obs3);
+
+    void'(uvm_hdl_force("tb.u_mem.mem[3]", 1024'hA5));
+    we = 1;
+    #4 clk = 1;
+    #5 clk = 0;
+    #1;
+    $display("A2 m3=%02h obs=%02h", u_mem.mem[3], obs3);
+
+    // Release restores the RTL-written driven value (8'hEE) and triggers fanout to obs3.
+    void'(uvm_hdl_release_and_read("tb.u_mem.mem[3]", rdata));
+    #1;
+    $display("A3 rel=%02h m3=%02h obs=%02h", rdata[7:0], u_mem.mem[3], obs3);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto cr = svpp::frontend::CompileString("p2_4b_arr_force.sv", std::string(kSv));
+  ASSERT_TRUE(cr.has_value()) << cr.error().Format();
+
+  // Path 1: Kernel native uvm_runtime DPI bridge.
+  {
+    svpp::sim::Kernel kernel(*cr);
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("A1 r=5a obs=5a\n"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("A2 m3=a5 obs=a5\n"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("A3 rel=ee m3=ee obs=ee\n"), std::string::npos)
+        << res->stdout_text;
+  }
+
+  // Path 2: VPI-backed UVM HDL bridge (`VpiSession`).
+  {
+    svpp::sim::Kernel kernel(*cr);
+    svpp::vpi::VpiSession vpi(*cr, kernel);
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("A1 r=5a obs=5a\n"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("A2 m3=a5 obs=a5\n"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("A3 rel=ee m3=ee obs=ee\n"), std::string::npos)
+        << res->stdout_text;
+  }
+
+  // Path 3: Direct IEEE 1800 §37 VPI `vpi_handle_by_name("tb.u_mem.mem[3]")` + `vpi_put_value`
+  // with `vpiForceFlag` and `vpiReleaseFlag` on `kArrayWord`.
+  {
+    constexpr std::string_view kVpiSv = R"sv(
+`timescale 1ns/1ps
+module top;
+  logic [7:0] mem [0:3];
+  logic [7:0] obs2;
+  assign obs2 = mem[2];
+  initial begin
+    mem[2] = 8'h11;
+    #5;
+    mem[2] = 8'h77;
+    #10;
+    $finish;
+  end
+endmodule
+)sv";
+    auto vcr = svpp::frontend::CompileString("p2_4b_vpi_karrayword.sv", std::string(kVpiSv));
+    ASSERT_TRUE(vcr.has_value()) << vcr.error().Format();
+    svpp::sim::Kernel kernel(*vcr);
+    svpp::vpi::VpiSession vpi(*vcr, kernel);
+
+    ASSERT_TRUE(kernel.RunUntil(1000u).has_value());
+    vpiHandle elem_h = vpi_handle_by_name("top.mem[2]", nullptr);
+    ASSERT_NE(elem_h, nullptr);
+    EXPECT_EQ(vpi_get(vpiType, elem_h), vpiMemoryWord);
+
+    s_vpi_value fv{};
+    fv.format = vpiIntVal;
+    fv.value.integer = 0xCC;
+    ASSERT_NE(vpi_put_value(elem_h, &fv, nullptr, vpiForceFlag), nullptr);
+
+    // Advance past `mem[2] = 8'h77` at t=5ns; force must hold 0xCC.
+    ASSERT_TRUE(kernel.RunUntil(7000u).has_value());
+    s_vpi_value rv{};
+    rv.format = vpiIntVal;
+    vpi_get_value(elem_h, &rv);
+    EXPECT_EQ(rv.value.integer, 0xCC);
+    EXPECT_EQ(ReadU64(*vcr, kernel, "top.obs2"), 0xCCu);
+
+    // Release must restore the driven value (0x77) and wake combinational fanout `obs2`.
+    ASSERT_NE(vpi_put_value(elem_h, nullptr, nullptr, vpiReleaseFlag), nullptr);
+    ASSERT_TRUE(kernel.RunUntil(8000u).has_value());
+    vpi_get_value(elem_h, &rv);
+    EXPECT_EQ(rv.value.integer, 0x77);
+    EXPECT_EQ(ReadU64(*vcr, kernel, "top.obs2"), 0x77u);
+    (void)vpi_release_handle(elem_h);
+  }
+}
+
+TEST(SvppUvm2020HdlBackdoorTest, ForcedUnpackedArrayElemScalarVsParallelParity) {
+  constexpr std::string_view kSv = R"sv(
+`timescale 1ns/1ps
+module lane(input logic clk, input logic [7:0] d_in, output logic [7:0] y_out,
+            output logic [7:0] mid_out);
+  logic [7:0] mem [0:3];
+  initial begin
+    mem[0] = 8'h12; mem[1] = 8'h34; mem[2] = 8'h56; mem[3] = 8'h78;
+  end
+  always @(posedge clk) begin
+    // Blocking slice write followed by immediate read in the same process:
+    // under an active force on mem[2], mid_out MUST observe the forced value,
+    // while the driven plane updates only [3:0] (preserving driven [7:4] = 4'h5).
+    mem[2][3:0] = d_in[3:0];
+    mid_out     = mem[2];
+    y_out      <= mem[2];
+  end
+endmodule
+
+module tb;
+  import "DPI-C" function int uvm_hdl_force(string path, input logic [1023:0] value);
+  import "DPI-C" function int uvm_hdl_release_and_read(string path, output logic [1023:0] value);
+
+  logic clk = 0;
+  logic [7:0] d_in = 8'h09;
+  logic [7:0] y0, m0, y1, m1;
+  logic [1023:0] rdata;
+
+  lane u0(.clk(clk), .d_in(d_in), .y_out(y0), .mid_out(m0));
+  lane u1(.clk(clk), .d_in(d_in), .y_out(y1), .mid_out(m1));
+
+  initial begin
+    #1;
+    void'(uvm_hdl_force("tb.u0.mem[2]", 1024'hA3));
+    #4 clk = 1;
+    #5 clk = 0;
+    $display("FORCED m0=%02h y0=%02h m1=%02h y1=%02h", m0, y0, m1, y1);
+    void'(uvm_hdl_release_and_read("tb.u0.mem[2]", rdata));
+    #1;
+    $display("RELEASED rel=%02h u0=%02h u1=%02h", rdata[7:0], u0.mem[2], u1.mem[2]);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto cr = svpp::frontend::CompileString("p2_4b_parallel_parity.sv", std::string(kSv));
+  ASSERT_TRUE(cr.has_value()) << cr.error().Format();
+
+  svpp::sim::Kernel k_scalar(*cr,
+                             svpp::sim::RunOptions{.backend = svpp::sim::BackendKind::kCpuScalar});
+  auto r_scalar = k_scalar.Run();
+  ASSERT_TRUE(r_scalar.has_value()) << r_scalar.error().Format();
+
+  svpp::sim::Kernel k_parallel(
+      *cr, svpp::sim::RunOptions{.backend = svpp::sim::BackendKind::kCpuParallel, .threads = 4u});
+  auto r_parallel = k_parallel.Run();
+  ASSERT_TRUE(r_parallel.has_value()) << r_parallel.error().Format();
+
+  EXPECT_EQ(r_parallel->stdout_text, r_scalar->stdout_text);
+  EXPECT_NE(r_scalar->stdout_text.find("FORCED m0=a3 y0=a3 m1=59 y1=59\n"), std::string::npos)
+      << r_scalar->stdout_text;
+  EXPECT_NE(r_scalar->stdout_text.find("RELEASED rel=59 u0=59 u1=59\n"), std::string::npos)
+      << r_scalar->stdout_text;
+}
+
 }  // namespace
