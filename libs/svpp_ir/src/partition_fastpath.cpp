@@ -179,7 +179,11 @@ uint32_t IsNarrowExpr(const FastCheckCtx& fc, const IrExpr& expr) noexcept {
           }
           uint32_t sum = 0u;
           for (const IrExprPtr& p : node.parts) {
-            if (p == nullptr || std::holds_alternative<ReplicateIrExpr>(p->node)) {
+            if (p == nullptr) {
+              return 0u;
+            }
+            if (const auto* rep = std::get_if<ReplicateIrExpr>(&p->node);
+                rep != nullptr && rep->count == 0u) {
               return 0u;
             }
             const uint32_t pw = IsNarrowExpr<false>(fc, *p);
@@ -189,6 +193,25 @@ uint32_t IsNarrowExpr(const FastCheckCtx& fc, const IrExpr& expr) noexcept {
             sum += pw;
           }
           return (sum >= 1u && sum <= 64u) ? sum : 0u;
+        } else if constexpr (!TwoState32 && std::is_same_v<T, ReplicateIrExpr>) {
+          if (node.dyn_count != nullptr || node.count == 0u || node.count > 64u ||
+              node.parts.empty()) {
+            return 0u;
+          }
+          uint32_t unit_w = 0u;
+          const uint32_t max_unit = 64u / node.count;
+          for (const IrExprPtr& p : node.parts) {
+            if (p == nullptr) {
+              return 0u;
+            }
+            const uint32_t pw = IsNarrowExpr<false>(fc, *p);
+            if (pw == 0u || pw > max_unit - unit_w) {
+              return 0u;
+            }
+            unit_w += pw;
+          }
+          const uint32_t total = unit_w * node.count;
+          return (total >= 1u && total <= 64u) ? total : 0u;
         } else if constexpr (std::is_same_v<T, CastIrExpr>) {
           if (node.to_real || node.from_real_to_int || node.to_string || node.to_string_id ||
               node.target_width > kMaxW || node.operand == nullptr) {
@@ -203,6 +226,14 @@ uint32_t IsNarrowExpr(const FastCheckCtx& fc, const IrExpr& expr) noexcept {
       expr.node);
 }
 
+bool IsNarrowSliceTarget4s(const FastCheckCtx& fc, const BitSliceTarget& slice) noexcept {
+  if (IsStaticNarrowBitSlice(slice)) {
+    return true;
+  }
+  return slice.parent == nullptr && slice.lsb_expr != nullptr && slice.width >= 1u &&
+         slice.width <= 64u && IsNarrowExpr<false>(fc, *slice.lsb_expr) > 0u;
+}
+
 template <bool TwoState32>
 bool IsNarrowLval(const FastCheckCtx& fc, const IrLvalue& lval) noexcept {
   constexpr uint32_t kMaxW = TwoState32 ? 32u : 64u;
@@ -215,31 +246,58 @@ bool IsNarrowLval(const FastCheckCtx& fc, const IrLvalue& lval) noexcept {
     }
   }
   if (const auto* sl = std::get_if<SignalLval>(&lval.target); sl != nullptr) {
-    return !sl->slice.has_value() && sl->ClockingSkew() == 0u &&
-           !sl->ClockingBlockId().has_value() &&
-           IsNarrowSignal<TwoState32>(fc, sl->signal, /*for_write=*/true);
+    if (sl->ClockingSkew() != 0u || sl->ClockingBlockId().has_value() ||
+        !IsNarrowSignal<TwoState32>(fc, sl->signal, /*for_write=*/true)) {
+      return false;
+    }
+    if constexpr (TwoState32) {
+      return !sl->slice.has_value();
+    } else {
+      return !sl->slice.has_value() || IsNarrowSliceTarget4s(fc, *sl->slice);
+    }
   }
   if (const auto* ll = std::get_if<LocalLval>(&lval.target); ll != nullptr) {
     if constexpr (TwoState32) {
-      if (ll->four_state) {
+      return !ll->four_state && !ll->slice.has_value() && ll->width >= 1u && ll->width <= kMaxW;
+    } else {
+      return ll->width >= 1u && ll->width <= kMaxW &&
+             (!ll->slice.has_value() || IsNarrowSliceTarget4s(fc, *ll->slice));
+    }
+  }
+  if constexpr (!TwoState32) {
+    if (const auto* cat = std::get_if<ConcatLval>(&lval.target); cat != nullptr) {
+      if (cat->parts.empty()) {
         return false;
       }
+      uint32_t sum = 0u;
+      for (const IrLvalue& part : cat->parts) {
+        if (!IsNarrowLval<false>(fc, part) || part.width > 64u - sum) {
+          return false;
+        }
+        sum += part.width;
+      }
+      return sum == lval.width;
     }
-    return !ll->slice.has_value() && ll->width >= 1u && ll->width <= kMaxW;
   }
   return false;
 }
 
 template <bool TwoState32>
-bool IsNarrowStmt(const FastCheckCtx& fc, const IrStmt& stmt) noexcept {
+bool IsNarrowStmt(const FastCheckCtx& fc, const IrStmt& stmt,
+                  uint32_t loop_budget = kMaxNarrowForTripCount,
+                  bool in_loop = false) noexcept {
   return std::visit(
       [&](const auto& node) -> bool {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, NopStmt>) {
           return true;
+        } else if constexpr (!TwoState32 &&
+                             (std::is_same_v<T, BreakIrStmt> ||
+                              std::is_same_v<T, ContinueIrStmt>)) {
+          return in_loop;
         } else if constexpr (std::is_same_v<T, BlockIrStmt>) {
           for (const IrStmtPtr& s : node.stmts) {
-            if (s != nullptr && !IsNarrowStmt<TwoState32>(fc, *s)) {
+            if (s != nullptr && !IsNarrowStmt<TwoState32>(fc, *s, loop_budget, in_loop)) {
               return false;
             }
           }
@@ -253,10 +311,12 @@ bool IsNarrowStmt(const FastCheckCtx& fc, const IrStmt& stmt) noexcept {
               IsNarrowExpr<TwoState32>(fc, *node.cond) == 0u) {
             return false;
           }
-          if (node.then_branch != nullptr && !IsNarrowStmt<TwoState32>(fc, *node.then_branch)) {
+          if (node.then_branch != nullptr &&
+              !IsNarrowStmt<TwoState32>(fc, *node.then_branch, loop_budget, in_loop)) {
             return false;
           }
-          if (node.else_branch != nullptr && !IsNarrowStmt<TwoState32>(fc, *node.else_branch)) {
+          if (node.else_branch != nullptr &&
+              !IsNarrowStmt<TwoState32>(fc, *node.else_branch, loop_budget, in_loop)) {
             return false;
           }
           return true;
@@ -271,11 +331,22 @@ bool IsNarrowStmt(const FastCheckCtx& fc, const IrStmt& stmt) noexcept {
                 return false;
               }
             }
-            if (item.body != nullptr && !IsNarrowStmt<false>(fc, *item.body)) {
+            if (item.body != nullptr && !IsNarrowStmt<false>(fc, *item.body, loop_budget, in_loop)) {
               return false;
             }
           }
           return true;
+        } else if constexpr (!TwoState32 && std::is_same_v<T, ForIrStmt>) {
+          const auto trips = TrySimulateBoundedFor(node, fc.locals.size(), loop_budget);
+          if (!trips.has_value()) return false;
+          const auto& ia = std::get<AssignIrStmt>(node.init[0]->node);
+          const auto& sa = std::get<AssignIrStmt>(node.step[0]->node);
+          if (IsNarrowExpr<false>(fc, *ia.rhs) == 0u || IsNarrowExpr<false>(fc, *node.cond) == 0u ||
+              IsNarrowExpr<false>(fc, *sa.rhs) == 0u) {
+            return false;
+          }
+          const uint32_t child_budget = (*trips > 0u) ? (loop_budget / *trips) : 0u;
+          return IsNarrowStmt<false>(fc, *node.body, child_budget, /*in_loop=*/true);
         } else {
           return false;
         }
@@ -490,35 +561,27 @@ bool IsPureSubExpr(const SimDesign& design, const IrExpr& expr, std::vector<SubV
                  (node.else_expr == nullptr ||
                   IsPureSubExpr(design, *node.else_expr, visit, pure_subs, sub_costs, cost));
         } else if constexpr (std::is_same_v<T, ConcatIrExpr>) {
-          for (const IrExprPtr& el : node.parts) {
-            if (el != nullptr && !IsPureSubExpr(design, *el, visit, pure_subs, sub_costs, cost)) {
-              return false;
-            }
-          }
-          return true;
+          return std::ranges::all_of(node.parts, [&](const IrExprPtr& el) {
+            return el == nullptr || IsPureSubExpr(design, *el, visit, pure_subs, sub_costs, cost);
+          });
         } else if constexpr (std::is_same_v<T, ReplicateIrExpr>) {
           if (node.dyn_count != nullptr &&
               !IsPureSubExpr(design, *node.dyn_count, visit, pure_subs, sub_costs, cost)) {
             return false;
           }
-          for (const IrExprPtr& el : node.parts) {
-            if (el != nullptr && !IsPureSubExpr(design, *el, visit, pure_subs, sub_costs, cost)) {
-              return false;
-            }
-          }
-          return true;
+          return std::ranges::all_of(node.parts, [&](const IrExprPtr& el) {
+            return el == nullptr || IsPureSubExpr(design, *el, visit, pure_subs, sub_costs, cost);
+          });
         } else if constexpr (std::is_same_v<T, SliceIrExpr>) {
-          if (node.tag_check || node.is_real || node.is_string || node.hvl_kind != HvlKind::kNone) {
+          if (node.tag_check || node.is_real || node.is_string || node.hvl_kind != HvlKind::kNone)
             return false;
-          }
           return (node.base == nullptr ||
                   IsPureSubExpr(design, *node.base, visit, pure_subs, sub_costs, cost)) &&
                  (node.lsb_expr == nullptr ||
                   IsPureSubExpr(design, *node.lsb_expr, visit, pure_subs, sub_costs, cost));
         } else if constexpr (std::is_same_v<T, CastIrExpr>) {
-          if (node.to_real || node.from_real_to_int || node.to_string || node.to_string_id) {
+          if (node.to_real || node.from_real_to_int || node.to_string || node.to_string_id)
             return false;
-          }
           return node.operand == nullptr ||
                  IsPureSubExpr(design, *node.operand, visit, pure_subs, sub_costs, cost);
         } else if constexpr (std::is_same_v<T, InsideIrExpr>) {
@@ -526,17 +589,12 @@ bool IsPureSubExpr(const SimDesign& design, const IrExpr& expr, std::vector<SubV
               !IsPureSubExpr(design, *node.value, visit, pure_subs, sub_costs, cost)) {
             return false;
           }
-          for (const InsideIrRange& r : node.ranges) {
-            if (r.low != nullptr &&
-                !IsPureSubExpr(design, *r.low, visit, pure_subs, sub_costs, cost)) {
-              return false;
-            }
-            if (r.high != nullptr &&
-                !IsPureSubExpr(design, *r.high, visit, pure_subs, sub_costs, cost)) {
-              return false;
-            }
-          }
-          return true;
+          return std::ranges::all_of(node.ranges, [&](const InsideIrRange& r) {
+            return (r.low == nullptr ||
+                    IsPureSubExpr(design, *r.low, visit, pure_subs, sub_costs, cost)) &&
+                   (r.high == nullptr ||
+                    IsPureSubExpr(design, *r.high, visit, pure_subs, sub_costs, cost));
+          });
         } else if constexpr (std::is_same_v<T, SysFuncIrExpr>) {
           switch (node.kind) {
             case SysFuncKind::kIsUnknown:
@@ -553,16 +611,13 @@ bool IsPureSubExpr(const SimDesign& design, const IrExpr& expr, std::vector<SubV
               return false;
           }
         } else if constexpr (std::is_same_v<T, FuncCallIrExpr>) {
-          if (node.preserve_this || node.subprogram_id >= design.subprograms.size()) {
-            return false;
-          }
-          if (!EvalSubPureDfs(design, node.subprogram_id, visit, pure_subs, sub_costs)) {
+          if (node.preserve_this || node.subprogram_id >= design.subprograms.size() ||
+              !EvalSubPureDfs(design, node.subprogram_id, visit, pure_subs, sub_costs)) {
             return false;
           }
           for (const IrExprPtr& a : node.args) {
-            if (a != nullptr && !IsPureSubExpr(design, *a, visit, pure_subs, sub_costs, cost)) {
+            if (a != nullptr && !IsPureSubExpr(design, *a, visit, pure_subs, sub_costs, cost))
               return false;
-            }
           }
           cost = SaturatingAddCost(cost, sub_costs[node.subprogram_id]);
           return true;
@@ -621,32 +676,20 @@ bool IsPureSubStmt(const SimDesign& design, const IrStmt& stmt, std::vector<SubV
                       std::is_same_v<T, ContinueIrStmt>) {
           return true;
         } else if constexpr (std::is_same_v<T, BlockIrStmt>) {
-          for (const IrStmtPtr& s : node.stmts) {
-            if (s != nullptr && !IsPureSubStmt(design, *s, visit, pure_subs, sub_costs, cost)) {
-              return false;
-            }
-          }
-          return true;
+          return std::ranges::all_of(node.stmts, [&](const IrStmtPtr& s) {
+            return s == nullptr || IsPureSubStmt(design, *s, visit, pure_subs, sub_costs, cost);
+          });
         } else if constexpr (std::is_same_v<T, AssignIrStmt>) {
-          if (node.non_blocking || node.HasIntraTiming() || node.rhs == nullptr) {
-            return false;
-          }
-          return IsPureSubLocalLvalue(design, node.lhs, visit, pure_subs, sub_costs, cost) &&
+          return !node.non_blocking && !node.HasIntraTiming() && node.rhs != nullptr &&
+                 IsPureSubLocalLvalue(design, node.lhs, visit, pure_subs, sub_costs, cost) &&
                  IsPureSubExpr(design, *node.rhs, visit, pure_subs, sub_costs, cost);
         } else if constexpr (std::is_same_v<T, IfIrStmt>) {
-          if (node.cond == nullptr ||
-              !IsPureSubExpr(design, *node.cond, visit, pure_subs, sub_costs, cost)) {
-            return false;
-          }
-          if (node.then_branch != nullptr &&
-              !IsPureSubStmt(design, *node.then_branch, visit, pure_subs, sub_costs, cost)) {
-            return false;
-          }
-          if (node.else_branch != nullptr &&
-              !IsPureSubStmt(design, *node.else_branch, visit, pure_subs, sub_costs, cost)) {
-            return false;
-          }
-          return true;
+          return node.cond != nullptr &&
+                 IsPureSubExpr(design, *node.cond, visit, pure_subs, sub_costs, cost) &&
+                 (node.then_branch == nullptr ||
+                  IsPureSubStmt(design, *node.then_branch, visit, pure_subs, sub_costs, cost)) &&
+                 (node.else_branch == nullptr ||
+                  IsPureSubStmt(design, *node.else_branch, visit, pure_subs, sub_costs, cost));
         } else if constexpr (std::is_same_v<T, CaseIrStmt>) {
           if (node.selector == nullptr ||
               !IsPureSubExpr(design, *node.selector, visit, pure_subs, sub_costs, cost)) {
@@ -654,39 +697,30 @@ bool IsPureSubStmt(const SimDesign& design, const IrStmt& stmt, std::vector<SubV
           }
           for (const CaseIrItem& item : node.items) {
             for (const IrExprPtr& pat : item.patterns) {
-              if (pat != nullptr &&
-                  !IsPureSubExpr(design, *pat, visit, pure_subs, sub_costs, cost)) {
+              if (pat != nullptr && !IsPureSubExpr(design, *pat, visit, pure_subs, sub_costs, cost))
                 return false;
-              }
             }
             if (item.body != nullptr &&
-                !IsPureSubStmt(design, *item.body, visit, pure_subs, sub_costs, cost)) {
+                !IsPureSubStmt(design, *item.body, visit, pure_subs, sub_costs, cost))
               return false;
-            }
           }
           return true;
         } else if constexpr (std::is_same_v<T, ForIrStmt>) {
           for (const IrStmtPtr& init : node.init) {
-            if (init != nullptr &&
-                !IsPureSubStmt(design, *init, visit, pure_subs, sub_costs, cost)) {
+            if (init != nullptr && !IsPureSubStmt(design, *init, visit, pure_subs, sub_costs, cost))
               return false;
-            }
           }
           if (node.cond != nullptr &&
-              !IsPureSubExpr(design, *node.cond, visit, pure_subs, sub_costs, cost)) {
+              !IsPureSubExpr(design, *node.cond, visit, pure_subs, sub_costs, cost))
             return false;
-          }
           for (const IrStmtPtr& step : node.step) {
-            if (step != nullptr &&
-                !IsPureSubStmt(design, *step, visit, pure_subs, sub_costs, cost)) {
+            if (step != nullptr && !IsPureSubStmt(design, *step, visit, pure_subs, sub_costs, cost))
               return false;
-            }
           }
           uint32_t body_cost = 0u;
           if (node.body != nullptr &&
-              !IsPureSubStmt(design, *node.body, visit, pure_subs, sub_costs, body_cost)) {
+              !IsPureSubStmt(design, *node.body, visit, pure_subs, sub_costs, body_cost))
             return false;
-          }
           cost = SaturatingAddCost(cost, body_cost > (std::numeric_limits<uint32_t>::max() / 4u)
                                              ? std::numeric_limits<uint32_t>::max()
                                              : (body_cost * 4u));
@@ -703,46 +737,25 @@ bool IsPureSubStmt(const SimDesign& design, const IrStmt& stmt, std::vector<SubV
 
 bool EvalSubPureDfs(const SimDesign& design, uint32_t sub_id, std::vector<SubVisitState>& visit,
                     std::vector<bool>& pure_subs, std::vector<uint32_t>& sub_costs) {
-  if (sub_id >= design.subprograms.size()) {
-    return false;
-  }
-  if (visit[sub_id] == SubVisitState::kVisited) {
-    return pure_subs[sub_id];
-  }
-  if (visit[sub_id] == SubVisitState::kVisiting) {
-    return false;  // Conservatively reject direct/mutual recursion.
-  }
+  if (sub_id >= design.subprograms.size()) return false;
+  if (visit[sub_id] == SubVisitState::kVisited) return pure_subs[sub_id];
+  if (visit[sub_id] == SubVisitState::kVisiting) return false;  // Reject direct/mutual recursion.
   visit[sub_id] = SubVisitState::kVisiting;
 
   const SimSubprogram& sub = design.subprograms[sub_id];
   bool ok = !sub.is_task && !sub.is_dpi_import && !sub.returns_void && !sub.return_is_real &&
             !sub.return_is_shortreal && sub.return_slot < sub.locals.size();
-  if (ok) {
-    for (const LocalSlotMeta& lm : sub.locals) {
-      if (lm.hvl_kind != HvlKind::kNone || lm.is_real || !lm.embedded_handle_offsets.empty()) {
-        ok = false;
-        break;
-      }
-    }
-  }
-  if (ok) {
-    for (const SubprogramArgMeta& arg : sub.args) {
-      if (arg.dir != ArgDir::kInput || arg.is_real || arg.is_shortreal || arg.is_open_array ||
-          arg.local_slot >= sub.locals.size()) {
-        ok = false;
-        break;
-      }
-    }
-  }
+  ok = ok && std::ranges::all_of(sub.locals, [](const LocalSlotMeta& lm) {
+         return lm.hvl_kind == HvlKind::kNone && !lm.is_real && lm.embedded_handle_offsets.empty();
+       });
+  ok = ok && std::ranges::all_of(sub.args, [&](const SubprogramArgMeta& arg) {
+         return arg.dir == ArgDir::kInput && !arg.is_real && !arg.is_shortreal &&
+                !arg.is_open_array && arg.local_slot < sub.locals.size();
+       });
   uint32_t cost = 1u;
-  if (ok) {
-    for (const IrStmtPtr& st : sub.body) {
-      if (st != nullptr && !IsPureSubStmt(design, *st, visit, pure_subs, sub_costs, cost)) {
-        ok = false;
-        break;
-      }
-    }
-  }
+  ok = ok && std::ranges::all_of(sub.body, [&](const IrStmtPtr& st) {
+         return st == nullptr || IsPureSubStmt(design, *st, visit, pure_subs, sub_costs, cost);
+       });
 
   pure_subs[sub_id] = ok;
   sub_costs[sub_id] = std::max<uint32_t>(1u, cost);
@@ -759,9 +772,7 @@ void BuildPureSubprogramMask(const SimDesign& design, std::vector<bool>& pure_su
   sub_costs.assign(n, 1u);
   std::vector<SubVisitState> visit(n, SubVisitState::kUnvisited);
   for (uint32_t i = 0; i < n; ++i) {
-    if (visit[i] == SubVisitState::kUnvisited) {
-      (void)EvalSubPureDfs(design, i, visit, pure_subs, sub_costs);
-    }
+    if (visit[i] == SubVisitState::kUnvisited) (void)EvalSubPureDfs(design, i, visit, pure_subs, sub_costs);
   }
 }
 

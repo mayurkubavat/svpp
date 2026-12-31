@@ -565,6 +565,116 @@ class StateBuffer {
     return changed;
   }
 
+  /// @brief Check-free narrow (`<= 64`-bit) full-width or partial-slice 4-state deposit returning
+  ///        true iff the force-blended effective value changed, capturing prior/updated effective
+  ///        64-bit `(val, xz)` planes only when changed.
+  /// @param id Certified narrow (`width <= 64`) packed signal identifier.
+  /// @param val Driven value plane bits (aligned at bit 0 for partial slices).
+  /// @param xz Driven X/Z mask plane bits (aligned at bit 0 for partial slices; cleared for
+  ///        2-state signals).
+  /// @param slice_lsb Zero-based bit offset of partial slice (`0` when full-width).
+  /// @param slice_width Partial slice width (`0` selects full-width deposit).
+  /// @param prev_eff Output receiving the previous effective `(val, xz)` planes when changed.
+  /// @param new_eff Output receiving the updated effective `(val, xz)` planes when changed.
+  /// @return True iff the force-blended effective value of @p id changed.
+  [[nodiscard]] bool DepositNarrow64WithChange(SignalId id, uint64_t val, uint64_t xz,
+                                               uint8_t slice_lsb, uint8_t slice_width,
+                                               WordPair64& prev_eff,
+                                               WordPair64& new_eff) noexcept {
+    const SignalLayout& lay = signals_[id.Index()];
+    const uint64_t full_mask =
+        (lay.width >= 64u) ? ~uint64_t{0} : ((uint64_t{1} << lay.width) - 1u);
+    const size_t off = static_cast<size_t>(lay.word_offset);
+    uint64_t old_v = static_cast<uint64_t>(val_words_[off]);
+    uint64_t old_x = static_cast<uint64_t>(xz_words_[off]);
+    if (lay.word_count == 2u) {
+      old_v |= static_cast<uint64_t>(val_words_[off + 1u]) << 32u;
+      old_x |= static_cast<uint64_t>(xz_words_[off + 1u]) << 32u;
+    }
+
+    uint64_t new_v = 0u;
+    uint64_t new_x = 0u;
+    if (slice_width == 0u) {
+      new_v = val & full_mask;
+      new_x = xz & full_mask;
+      if (!lay.four_state) {
+        new_v &= ~new_x;
+        new_x = 0u;
+      }
+    } else {
+      if (slice_lsb >= 64u) {
+        return false;
+      }
+      const uint64_t sm =
+          (slice_width >= 64u) ? ~uint64_t{0} : ((uint64_t{1} << slice_width) - 1u);
+      const uint64_t shifted_mask = (sm << slice_lsb) & full_mask;
+      uint64_t sv = val & sm;
+      uint64_t sx = xz & sm;
+      if (!lay.four_state) {
+        sv &= ~sx;
+        sx = 0u;
+      }
+      new_v = (old_v & ~shifted_mask) | ((sv << slice_lsb) & shifted_mask);
+      new_x = (old_x & ~shifted_mask) | ((sx << slice_lsb) & shifted_mask);
+    }
+
+    const bool driven_changed = (old_v != new_v || old_x != new_x);
+    if (!driven_changed) {
+      return false;
+    }
+    val_words_[off] = static_cast<uint32_t>(new_v);
+    xz_words_[off] = static_cast<uint32_t>(new_x);
+    if (lay.word_count == 2u) {
+      val_words_[off + 1u] = static_cast<uint32_t>(new_v >> 32u);
+      xz_words_[off + 1u] = static_cast<uint32_t>(new_x >> 32u);
+    }
+    if (dirty_tracking_enabled_) {
+      MarkSignalDirty(id);
+    }
+    if (!IsSignalForcedFast(id)) {
+      prev_eff = {.val = old_v, .xz = old_x};
+      new_eff = {.val = new_v, .xz = new_x};
+      return true;
+    }
+    uint64_t fm = static_cast<uint64_t>(force_mask_[off]);
+    uint64_t fv = static_cast<uint64_t>(force_val_[off]);
+    uint64_t fx = static_cast<uint64_t>(force_xz_[off]);
+    if (lay.word_count == 2u) {
+      fm |= static_cast<uint64_t>(force_mask_[off + 1u]) << 32u;
+      fv |= static_cast<uint64_t>(force_val_[off + 1u]) << 32u;
+      fx |= static_cast<uint64_t>(force_xz_[off + 1u]) << 32u;
+    }
+    prev_eff = {.val = (old_v & ~fm) | (fv & fm), .xz = (old_x & ~fm) | (fx & fm)};
+    new_eff = {.val = (new_v & ~fm) | (fv & fm), .xz = (new_x & ~fm) | (fx & fm)};
+    return prev_eff.val != new_eff.val || prev_eff.xz != new_eff.xz;
+  }
+
+  /// @brief Check-free narrow (`<= 64`-bit) predicate returning true iff a full-width candidate
+  ///        `(val, xz)` pair is bit-for-bit identical to the stored driven planes of @p id
+  ///        (returns false if a 2-state target receives unknown bits).
+  /// @param id Certified narrow (`width <= 64`) packed signal identifier.
+  /// @param val Candidate driven value plane bits.
+  /// @param xz Candidate driven X/Z mask plane bits.
+  /// @return True iff `(val, xz)` matches the stored driven planes exactly.
+  [[nodiscard]] bool DrivenEqualsNarrow64Unchecked(SignalId id, uint64_t val,
+                                                   uint64_t xz) const noexcept {
+    const SignalLayout& lay = signals_[id.Index()];
+    const uint64_t full_mask =
+        (lay.width >= 64u) ? ~uint64_t{0} : ((uint64_t{1} << lay.width) - 1u);
+    const uint64_t nx = xz & full_mask;
+    if (!lay.four_state && nx != 0u) {
+      return false;
+    }
+    const size_t off = static_cast<size_t>(lay.word_offset);
+    uint64_t sv = static_cast<uint64_t>(val_words_[off]);
+    uint64_t sx = static_cast<uint64_t>(xz_words_[off]);
+    if (lay.word_count == 2u) {
+      sv |= static_cast<uint64_t>(val_words_[off + 1u]) << 32u;
+      sx |= static_cast<uint64_t>(xz_words_[off + 1u]) << 32u;
+    }
+    return sv == (val & full_mask) && sx == (lay.four_state ? nx : 0u);
+  }
+
   /// @brief Check-free O(words) predicate returning true iff @p val is bit-for-bit identical to
   ///        the stored driven `(val_words_, xz_words_)` of @p id (returns false if width differs or
   ///        if a 2-state target receives unknown bits so callers preserve truncation/X warnings).

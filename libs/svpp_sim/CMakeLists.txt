@@ -12,6 +12,9 @@ add_library(
   src/kernel_pure_stmt.cpp
   src/kernel_fastpath.cpp
   src/kernel_fastpath_4s.cpp
+  src/kernel_template_bc.cpp
+  src/kernel_template_bc_stmt.cpp
+  src/kernel_template_bc_exec.cpp
   src/kernel_parallel.cpp
   src/ir_cache_expr_codec.cpp
   src/ir_cache_hvl_expr_codec.cpp
@@ -24,6 +27,7 @@ add_library(
   src/ir_cache_validate.cpp
   src/ir_cache_serialize.cpp
   src/ir_native_codegen.cpp
+  src/ir_native_codegen_template.cpp
   src/ir_sec_btor2.cpp
   src/kernel_scheduler.cpp
   src/kernel_scheduler_init.cpp

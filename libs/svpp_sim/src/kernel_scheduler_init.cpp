@@ -217,7 +217,9 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
                              : 1u;
   impl_->plan = ir::BuildPartitionPlan(design_, parts);
   impl_->parallel_logs.resize(parts);
+  impl_->parallel_narrow_logs.resize(parts);
   impl_->parallel_per_part.resize(parts);
+  impl_->template_bc.Build(design_, state_, impl_->layout_cert, impl_->plan);
 
   for (size_t i = 0; i < design_.processes.size(); ++i) {
     const ir::SimProcess& proc = design_.processes[i];
@@ -656,6 +658,7 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
   if (!fallback_comb_wave.empty()) {
     SimWriteLog& log = parallel_logs[0];
     log.Clear();
+    parallel_narrow_logs[0].Clear();
     for (ProcessId pid : fallback_comb_wave) {
       const ir::SimProcess& proc = design.processes[pid.Index()];
       const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()

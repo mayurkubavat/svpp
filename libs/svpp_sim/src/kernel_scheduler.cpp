@@ -138,10 +138,11 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
 
   auto has_pending_work_at_now = [&]() noexcept {
     return HasActiveWork() || !inactive_queue.empty() || !nba_synch_callbacks.empty() ||
-           !nba_signal_queue.empty() || !nba_array_queue.empty() || !nba_event_triggers.empty() ||
-           !pending_clocking_zero_samples.empty() || !pending_clocking_event_waiters.empty() ||
-           !pending_sva_ticks.empty() || !observed_deferred_asserts.empty() ||
-           !reactive_queue.empty() || !re_inactive_queue.empty() || !re_nba_signal_queue.empty() ||
+           !narrow_nba_queue.empty() || !nba_signal_queue.empty() || !nba_array_queue.empty() ||
+           !nba_event_triggers.empty() || !pending_clocking_zero_samples.empty() ||
+           !pending_clocking_event_waiters.empty() || !pending_sva_ticks.empty() ||
+           !observed_deferred_asserts.empty() || !reactive_queue.empty() ||
+           !re_inactive_queue.empty() || !re_nba_signal_queue.empty() ||
            !re_nba_array_queue.empty() || !re_nba_event_triggers.empty() ||
            !pending_cov_samples.empty() || !rw_synch_callbacks.empty();
   };
@@ -210,6 +211,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         ++deltas_this_slice;
         if (options.max_deltas_per_time > 0u && current_delta > options.max_deltas_per_time) {
           MaterializePendingFfBatches();
+          MaterializeNarrowNbaQueue();
           return std::unexpected(Error::Make(
               ErrorCode::kWatchdogTimeout,
               fmt::format(
@@ -290,17 +292,23 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
 
       // 3. NBA REGION (non-blocking `<=` updates & `->>` non-blocking event triggers)
-      if (!nba_signal_queue.empty() || !nba_array_queue.empty() || !nba_event_triggers.empty()) {
+      if (!narrow_nba_queue.empty() || !nba_signal_queue.empty() || !nba_array_queue.empty() ||
+          !nba_event_triggers.empty()) {
         current_region = SimRegion::kNba;
         const auto nba_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
                                                    : std::chrono::steady_clock::time_point{};
+        std::vector<detail::NarrowWrite64> narrow_writes = std::move(narrow_nba_queue);
         std::vector<NbaSignalWrite> sig_writes = std::move(nba_signal_queue);
         std::vector<NbaArrayWrite> arr_writes = std::move(nba_array_queue);
         std::vector<uint32_t> ev_triggers = std::move(nba_event_triggers);
+        narrow_nba_queue.clear();
         nba_signal_queue.clear();
         nba_array_queue.clear();
         nba_event_triggers.clear();
 
+        for (const auto& nw : narrow_writes) {
+          CommitNarrow64Write(design, state, nw);
+        }
         for (const auto& w : sig_writes) {
           CommitNbaSignalWrite(design, state, w);
         }
@@ -375,9 +383,10 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
           ++phase_stats_.active_clocking_wakeup_calls;
         }
       }
-      if (HasActiveWork() || !inactive_queue.empty() || !nba_signal_queue.empty() ||
-          !nba_array_queue.empty() || !nba_event_triggers.empty() || !pending_sva_ticks.empty() ||
-          !observed_deferred_asserts.empty() || !pending_clocking_zero_samples.empty()) {
+      if (HasActiveWork() || !inactive_queue.empty() || !narrow_nba_queue.empty() ||
+          !nba_signal_queue.empty() || !nba_array_queue.empty() || !nba_event_triggers.empty() ||
+          !pending_sva_ticks.empty() || !observed_deferred_asserts.empty() ||
+          !pending_clocking_zero_samples.empty()) {
         continue;
       }
 
@@ -456,10 +465,12 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
 
     if (runtime_error.has_value()) {
       MaterializePendingFfBatches();
+      MaterializeNarrowNbaQueue();
       return std::unexpected(*runtime_error);
     }
     if (pending_stop.has_value() || paused_by_step) {
       MaterializePendingFfBatches();
+      MaterializeNarrowNbaQueue();
       break;
     }
 
@@ -669,6 +680,9 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
 
   if (!pending_ff_batches_.empty()) {
     MaterializePendingFfBatches();
+  }
+  if (!narrow_nba_queue.empty()) {
+    MaterializeNarrowNbaQueue();
   }
 
   const bool paused_debug = pending_stop.has_value() || paused_by_step ||

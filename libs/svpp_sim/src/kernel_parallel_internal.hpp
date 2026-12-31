@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "kernel_internal.hpp"
+#include "kernel_template_bc.hpp"
 
 namespace svpp::sim::detail {
 
@@ -59,9 +60,11 @@ struct PureEvalCtx {
   bool record_branches = false;
   bool record_cov = false;
   bool ff_nba_mode = false;
+  bool warn_two_state = false;
   const CodeCoverageCollector* code_cov = nullptr;
   XPropMode xprop_mode = XPropMode::kOff;
   SimWriteLog& log;
+  NarrowWriteLog* narrow_log = nullptr;
 
   [[nodiscard]] const Logic4* FindOverlay(SignalId sig) const noexcept {
     for (size_t i = sig_overlay.size(); i-- > 0;) {
@@ -125,5 +128,13 @@ void EvalPureProcessIntoLog(PureEvalCtx& ctx, const ir::SimProcess& proc);
 [[nodiscard]] bool TryEvalFourStateFastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& proc,
                                                    const DesignLayoutCertificate& cert,
                                                    bool is_eligible);
+[[nodiscard]] bool TryEvalTemplateBytecodeProcess(PureEvalCtx& pctx, const ir::SimProcess& proc,
+                                                  const DesignLayoutCertificate& cert,
+                                                  const TemplateBytecodeRuntime& bc_rt);
+void FlushNarrowBlockingToDirect(NarrowWriteLog& nlog, SimWriteLog& log);
+void FlushNarrowNbaToBoxed(NarrowWriteLog& nlog, SimWriteLog& log);
+void FilterUnchangedNarrowWrites(const StateBuffer& state, std::span<const uint8_t> unique_flags,
+                                 std::vector<NarrowWrite64>& writes, size_t start_idx,
+                                 uint8_t req_flag) noexcept;
 
 }  // namespace svpp::sim::detail

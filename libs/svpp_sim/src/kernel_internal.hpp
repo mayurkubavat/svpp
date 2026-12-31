@@ -39,6 +39,7 @@
 #include "kernel_ops_internal.hpp"
 #include "kernel_profiler_state.hpp"
 #include "kernel_sva_state.hpp"
+#include "kernel_template_bc.hpp"
 #include "kernel_xprop_state.hpp"
 #include "svpp/sim/kernel.hpp"
 #include "svpp/sim/vcd.hpp"
@@ -811,6 +812,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
 
   std::deque<ProcessId> active_queue;
   std::deque<ProcessId> inactive_queue;
+  std::vector<detail::NarrowWrite64> narrow_nba_queue;
   std::vector<NbaSignalWrite> nba_signal_queue;
   std::vector<NbaArrayWrite> nba_array_queue;
   std::deque<ProcessId> reactive_queue;
@@ -839,8 +841,10 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   DesignLayoutCertificate layout_cert;
   uint64_t fastpath_eval_count = 0;
   std::vector<detail::SimWriteLog> parallel_logs;
+  std::vector<detail::NarrowWriteLog> parallel_narrow_logs;
   std::vector<std::vector<ProcessId>> parallel_per_part;
   detail::ParallelWavePoolPtr wave_pool;
+  detail::TemplateBytecodeRuntime template_bc;
   std::vector<detail::SvaFastMeta> sva_fast_meta_;
 
   uint64_t error_count = 0;
@@ -1064,6 +1068,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void FilterUnchangedSigWrites(const StateBuffer& state, Vec& vec, size_t start_idx,
                                 uint8_t req_flag) const noexcept {
     const size_t sz = vec.size();
+    if (start_idx >= sz) return;
     if (sz == start_idx + 1u) [[likely]] {
       const auto& w = vec[start_idx];
       if (CanDropUnchangedParallelSigWrite(state, w.sig, req_flag, w.slice_lsb, w.value)) {
@@ -2231,6 +2236,10 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   // `kernel_parallel.cpp`)
   void CommitSignalWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                          const Logic4& new_val, ProcessId driver);
+  void CommitNarrow64Write(const ir::SimDesign& design, StateBuffer& state,
+                           const detail::NarrowWrite64& w);
+  void FlushWorkerNarrowNbaLogs(uint32_t active_workers);
+  void MaterializeNarrowNbaQueue();
   Status ApplyForce(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                     const Logic4& val, ProcessId driver);
   Status ApplyForceSlice(const ir::SimDesign& design, StateBuffer& state, SignalId sig,

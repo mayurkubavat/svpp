@@ -15,6 +15,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <span>
 #include <type_traits>
@@ -129,6 +131,219 @@ struct Fast4Context {
   return out;
 }
 
+/// Packs a `Fast4Val` (`<= 64`-bit) into a `Logic4`.
+[[nodiscard]] inline Logic4 PackFast4ToLogic4(const Fast4Val& v) {
+  if (v.width <= 32u) {
+    return Logic4::FromWordPair(v.width, v.is_signed, static_cast<uint32_t>(v.val),
+                                static_cast<uint32_t>(v.xz));
+  }
+  const std::array<uint32_t, 2> vw{static_cast<uint32_t>(v.val),
+                                   static_cast<uint32_t>(v.val >> 32u)};
+  const std::array<uint32_t, 2> xw{static_cast<uint32_t>(v.xz), static_cast<uint32_t>(v.xz >> 32u)};
+  return Logic4::FromPlanesSpan(v.width, v.is_signed, vw, xw);
+}
+
+/// Unpacks a narrow (`<= 64`-bit) `Logic4` into a register-pair `Fast4Val`.
+[[nodiscard]] inline Fast4Val UnpackLogic4ToFast4(const Logic4& lv) noexcept {
+  const uint32_t w = lv.Width();
+  const auto vw = lv.ValWords();
+  const auto xw = lv.XzWords();
+  uint64_t v = vw.empty() ? 0u : static_cast<uint64_t>(vw[0]);
+  uint64_t x = xw.empty() ? 0u : static_cast<uint64_t>(xw[0]);
+  if (vw.size() >= 2u) {
+    v |= static_cast<uint64_t>(vw[1]) << 32u;
+  }
+  if (xw.size() >= 2u) {
+    x |= static_cast<uint64_t>(xw[1]) << 32u;
+  }
+  return MakeFast4(v, x, w, lv.IsSigned());
+}
+
+/// Shared 4-state self-determined unary ALU (`!`, `&`, `~&`, `|`, `~|`, `^`, `~^`).
+[[nodiscard]] constexpr Fast4Val EvalUnarySelfDetFast4(ir::IrUnaryOp op,
+                                                       const Fast4Val& arg) noexcept {
+  const uint64_t mask = Fast4Mask64(arg.width);
+  const uint64_t v = arg.val & mask;
+  const uint64_t x = arg.xz & mask;
+  switch (op) {
+    case ir::IrUnaryOp::kLogNot:
+      return Fast4IsTrue(arg) ? MakeBoolFast4(false)
+                              : ((x != 0u) ? MakeBitFast4(Bit4::kX) : MakeBoolFast4(true));
+    case ir::IrUnaryOp::kRedAnd:
+    case ir::IrUnaryOp::kRedNand:
+      if (((~v & ~x) & mask) != 0u) {
+        return MakeBoolFast4(op == ir::IrUnaryOp::kRedNand);
+      }
+      return (x != 0u) ? MakeBitFast4(Bit4::kX) : MakeBoolFast4(op == ir::IrUnaryOp::kRedAnd);
+    case ir::IrUnaryOp::kRedOr:
+    case ir::IrUnaryOp::kRedNor:
+      if (((v & ~x) & mask) != 0u) {
+        return MakeBoolFast4(op == ir::IrUnaryOp::kRedOr);
+      }
+      return (x != 0u) ? MakeBitFast4(Bit4::kX) : MakeBoolFast4(op == ir::IrUnaryOp::kRedNor);
+    case ir::IrUnaryOp::kRedXor:
+    case ir::IrUnaryOp::kRedXnor: {
+      if (x != 0u) {
+        return MakeBitFast4(Bit4::kX);
+      }
+      const bool odd = (std::popcount(v) & 1) != 0;
+      return MakeBoolFast4(op == ir::IrUnaryOp::kRedXor ? odd : !odd);
+    }
+    default:
+      return MakeBitFast4(Bit4::kX);
+  }
+}
+
+/// Shared 4-state shift ALU (`<<`, `>>`, `<<<`, `>>>`).
+[[nodiscard]] constexpr Fast4Val EvalShiftFast4(ir::IrBinaryOp op, const Fast4Val& lv,
+                                                const Fast4Val& r, uint32_t eff_w,
+                                                bool sg) noexcept {
+  if (!Fast4IsKnown(r)) {
+    return MakeAllXFast4(eff_w, sg);
+  }
+  const uint64_t sh = r.val & Fast4Mask64(r.width);
+  const uint64_t mask = Fast4Mask64(eff_w);
+  if (sh >= eff_w) {
+    if (op == ir::IrBinaryOp::kAShr && sg) {
+      const bool mv = ((lv.val >> (eff_w - 1u)) & 1u) != 0u;
+      const bool mx = ((lv.xz >> (eff_w - 1u)) & 1u) != 0u;
+      return MakeFast4(mv ? mask : 0u, mx ? mask : 0u, eff_w, true);
+    }
+    return MakeFast4(0u, 0u, eff_w, sg);
+  }
+  if (sh == 0u) {
+    return lv;
+  }
+  const auto sh32 = static_cast<uint32_t>(sh);
+  if (op == ir::IrBinaryOp::kShl || op == ir::IrBinaryOp::kAShl) {
+    return MakeFast4(lv.val << sh32, lv.xz << sh32, eff_w, sg);
+  }
+  if (op == ir::IrBinaryOp::kShr || !sg) {
+    return MakeFast4(lv.val >> sh32, lv.xz >> sh32, eff_w, sg);
+  }
+  const uint64_t fill_mask = mask & ~(mask >> sh32);
+  const bool mv = ((lv.val >> (eff_w - 1u)) & 1u) != 0u;
+  const bool mx = ((lv.xz >> (eff_w - 1u)) & 1u) != 0u;
+  return MakeFast4((lv.val >> sh32) | (mv ? fill_mask : 0u),
+                   (lv.xz >> sh32) | (mx ? fill_mask : 0u), eff_w, true);
+}
+
+/// Shared 4-state comparison ALU (`==`, `!=`, `===`, `!==`, `==?`, `!=?`, `<`, `<=`, `>`, `>=`).
+[[nodiscard]] constexpr Fast4Val EvalCmpFast4(ir::IrBinaryOp op, const Fast4Val& la,
+                                              const Fast4Val& rb, uint32_t w, bool sg) noexcept {
+  const uint64_t mask = Fast4Mask64(w);
+  switch (op) {
+    case ir::IrBinaryOp::kEq:
+    case ir::IrBinaryOp::kNeq: {
+      const uint64_t both_known = (~la.xz & ~rb.xz) & mask;
+      if (((la.val ^ rb.val) & both_known) != 0u) {
+        return MakeBoolFast4(op == ir::IrBinaryOp::kNeq);
+      }
+      if (((la.xz | rb.xz) & mask) != 0u) {
+        return MakeBitFast4(Bit4::kX);
+      }
+      return MakeBoolFast4(op == ir::IrBinaryOp::kEq);
+    }
+    case ir::IrBinaryOp::kCaseEq:
+    case ir::IrBinaryOp::kCaseNeq: {
+      const bool eq = (la.val == rb.val) && (la.xz == rb.xz);
+      return MakeBoolFast4(op == ir::IrBinaryOp::kCaseEq ? eq : !eq);
+    }
+    case ir::IrBinaryOp::kWildEq:
+    case ir::IrBinaryOp::kWildNeq: {
+      const uint64_t care = (~rb.xz) & mask;
+      if (((la.val ^ rb.val) & care & ~la.xz) != 0u) {
+        return MakeBoolFast4(op == ir::IrBinaryOp::kWildNeq);
+      }
+      if ((la.xz & care) != 0u) {
+        return MakeBitFast4(Bit4::kX);
+      }
+      return MakeBoolFast4(op == ir::IrBinaryOp::kWildEq);
+    }
+    case ir::IrBinaryOp::kLt:
+    case ir::IrBinaryOp::kLe:
+    case ir::IrBinaryOp::kGt:
+    case ir::IrBinaryOp::kGe: {
+      if (!Fast4IsKnown(la) || !Fast4IsKnown(rb)) {
+        return MakeBitFast4(Bit4::kX);
+      }
+      int cmp = 0;
+      if (sg) {
+        const int64_t sa = Fast4SignExtend64(la.val, w);
+        const int64_t sb = Fast4SignExtend64(rb.val, w);
+        cmp = (sa < sb) ? -1 : ((sa > sb) ? 1 : 0);
+      } else {
+        cmp = (la.val < rb.val) ? -1 : ((la.val > rb.val) ? 1 : 0);
+      }
+      if (op == ir::IrBinaryOp::kLt) return MakeBoolFast4(cmp < 0);
+      if (op == ir::IrBinaryOp::kLe) return MakeBoolFast4(cmp <= 0);
+      return MakeBoolFast4(op == ir::IrBinaryOp::kGt ? (cmp > 0) : (cmp >= 0));
+    }
+    default:
+      return MakeBitFast4(Bit4::kX);
+  }
+}
+
+/// Shared 4-state arithmetic & bitwise ALU (`+`, `-`, `*`, `&`, `|`, `^`, `~^`).
+[[nodiscard]] constexpr Fast4Val EvalArithBitFast4(ir::IrBinaryOp op, const Fast4Val& la,
+                                                   const Fast4Val& rb, uint32_t w,
+                                                   bool sg) noexcept {
+  switch (op) {
+    case ir::IrBinaryOp::kAdd:
+      return (Fast4IsKnown(la) && Fast4IsKnown(rb)) ? MakeFast4(la.val + rb.val, 0u, w, sg)
+                                                    : MakeAllXFast4(w, sg);
+    case ir::IrBinaryOp::kSub:
+      return (Fast4IsKnown(la) && Fast4IsKnown(rb)) ? MakeFast4(la.val - rb.val, 0u, w, sg)
+                                                    : MakeAllXFast4(w, sg);
+    case ir::IrBinaryOp::kMul:
+      return (Fast4IsKnown(la) && Fast4IsKnown(rb)) ? MakeFast4(la.val * rb.val, 0u, w, sg)
+                                                    : MakeAllXFast4(w, sg);
+    case ir::IrBinaryOp::kBitAnd: {
+      const uint64_t k0 = (~la.val & ~la.xz) | (~rb.val & ~rb.xz);
+      const uint64_t k1 = (la.val & ~la.xz) & (rb.val & ~rb.xz);
+      return MakeFast4(k1, ~(k0 | k1), w, sg);
+    }
+    case ir::IrBinaryOp::kBitOr: {
+      const uint64_t k1 = (la.val & ~la.xz) | (rb.val & ~rb.xz);
+      const uint64_t k0 = (~la.val & ~la.xz) & (~rb.val & ~rb.xz);
+      return MakeFast4(k1, ~(k1 | k0), w, sg);
+    }
+    case ir::IrBinaryOp::kBitXor: {
+      const uint64_t ox = la.xz | rb.xz;
+      return MakeFast4((la.val ^ rb.val) & ~ox, ox, w, sg);
+    }
+    case ir::IrBinaryOp::kBitXnor: {
+      const uint64_t ox = la.xz | rb.xz;
+      return MakeFast4(~(la.val ^ rb.val) & ~ox, ox, w, sg);
+    }
+    default:
+      return MakeAllXFast4(w, sg);
+  }
+}
+
+/// Shared 4-state logical binary ALU (`&&`, `||`, `->`, `<->`).
+[[nodiscard]] constexpr Fast4Val EvalLogicalBinaryFast4(ir::IrBinaryOp op, const Fast4Val& l,
+                                                        const Fast4Val& r) noexcept {
+  const bool lt = Fast4IsTrue(l);
+  const bool lz = Fast4IsKnown(l) && !lt;
+  const bool rt = Fast4IsTrue(r);
+  const bool rz = Fast4IsKnown(r) && !rt;
+  if (op == ir::IrBinaryOp::kLogAnd) {
+    return (lz || rz) ? MakeBoolFast4(false)
+                      : ((lt && rt) ? MakeBoolFast4(true) : MakeBitFast4(Bit4::kX));
+  }
+  if (op == ir::IrBinaryOp::kLogOr) {
+    return (lt || rt) ? MakeBoolFast4(true)
+                      : ((lz && rz) ? MakeBoolFast4(false) : MakeBitFast4(Bit4::kX));
+  }
+  if (op == ir::IrBinaryOp::kImplies) {
+    return (lz || rt) ? MakeBoolFast4(true)
+                      : ((lt && rz) ? MakeBoolFast4(false) : MakeBitFast4(Bit4::kX));
+  }
+  return ((lt || Fast4IsKnown(l)) && (rt || Fast4IsKnown(r))) ? MakeBoolFast4(lt == rt)
+                                                              : MakeBitFast4(Bit4::kX);
+}
+
 /// Checks whether @p cert covers the signal planar buffers of @p buf (including
 /// `preponed_state` buffers whose array planes may be selectively omitted).
 [[nodiscard]] inline bool CertCoversSignalPlanes(const DesignLayoutCertificate& cert,
@@ -241,7 +456,11 @@ struct Fast4Context {
           }
           uint32_t sum = 0u;
           for (const ir::IrExprPtr& p : node.parts) {
-            if (p == nullptr || std::holds_alternative<ir::ReplicateIrExpr>(p->node)) {
+            if (p == nullptr) {
+              return 0u;
+            }
+            if (const auto* rep = std::get_if<ir::ReplicateIrExpr>(&p->node);
+                rep != nullptr && rep->count == 0u) {
               return 0u;
             }
             const uint32_t pw = CheckFast4PureExprWidth(p.get(), design);
@@ -251,6 +470,25 @@ struct Fast4Context {
             sum += pw;
           }
           return (sum >= 1u && sum <= 64u) ? sum : 0u;
+        } else if constexpr (std::is_same_v<T, ir::ReplicateIrExpr>) {
+          if (node.dyn_count != nullptr || node.count == 0u || node.count > 64u ||
+              node.parts.empty()) {
+            return 0u;
+          }
+          uint32_t unit_w = 0u;
+          const uint32_t max_unit = 64u / node.count;
+          for (const ir::IrExprPtr& p : node.parts) {
+            if (p == nullptr) {
+              return 0u;
+            }
+            const uint32_t pw = CheckFast4PureExprWidth(p.get(), design);
+            if (pw == 0u || pw > max_unit - unit_w) {
+              return 0u;
+            }
+            unit_w += pw;
+          }
+          const uint32_t total = unit_w * node.count;
+          return (total >= 1u && total <= 64u) ? total : 0u;
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           if (node.to_real || node.from_real_to_int || node.to_string || node.to_string_id ||
               node.target_width > 64u || node.operand == nullptr) {

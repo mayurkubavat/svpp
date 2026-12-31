@@ -625,6 +625,7 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   impl_->active_queue = std::move(staged.active_queue);
   impl_->inactive_queue = std::move(staged.inactive_queue);
   impl_->nba_signal_queue = std::move(staged.nba_signal_queue);
+  impl_->narrow_nba_queue.clear();
   impl_->nba_array_queue = std::move(staged.nba_array_queue);
   impl_->dynamic_waiters = std::move(staged.dynamic_waiters);
   impl_->time_wheel = std::move(staged.time_wheel);

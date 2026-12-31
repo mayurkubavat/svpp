@@ -84,6 +84,7 @@ struct FastEvalCtx {
   ProcessId pid = ProcessId::Invalid();
   bool ff_nba_mode = false;
   SimWriteLog& log;
+  NarrowWriteLog* narrow_log = nullptr;
 
   [[nodiscard]] std::optional<uint32_t> FindOverlay(SignalId sig) const noexcept {
     for (size_t i = sig_overlay.size(); i-- > 0;) {
@@ -431,26 +432,51 @@ void EvalFastStmt(FastEvalCtx& ctx, const ir::IrStmt& stmt) {
             const SignalId rs = ir::ResolveTemplateSignal(sl->signal, ctx.sig_map);
             const SignalLayout& lay = ctx.state.LayoutUnchecked(rs);
             const uint32_t masked = final_bits & Mask32(lay.width);
-            const Logic4 packed = Logic4::FromWordPair(lay.width, lay.is_signed, masked, 0u);
             if (ctx.ff_nba_mode) {
-              ctx.log.nba_sig_writes.push_back(SimWriteLog::NbaSigEntry{
-                  .proc = ctx.pid,
-                  .sig = rs,
-                  .slice_lsb = std::nullopt,
-                  .slice_width = 0u,
-                  .value = packed,
-              });
+              if (ctx.narrow_log != nullptr) {
+                ctx.narrow_log->narrow_nba_writes.push_back(NarrowWrite64{
+                    .sig = rs,
+                    .driver = ctx.pid,
+                    .val = static_cast<uint64_t>(masked),
+                    .xz = 0u,
+                    .width = static_cast<uint8_t>(lay.width),
+                    .is_signed = lay.is_signed ? uint8_t{1u} : uint8_t{0u},
+                    .slice_lsb = 0u,
+                    .slice_width = 0u,
+                });
+              } else {
+                ctx.log.nba_sig_writes.push_back(SimWriteLog::NbaSigEntry{
+                    .proc = ctx.pid,
+                    .sig = rs,
+                    .slice_lsb = std::nullopt,
+                    .slice_width = 0u,
+                    .value = Logic4::FromWordPair(lay.width, lay.is_signed, masked, 0u),
+                });
+              }
             } else {
               const uint32_t ov_bits =
                   HasForce ? ctx.state.BlendForcedWordUnchecked(rs, masked) : masked;
               ctx.PutOverlay(rs, ov_bits);
-              ctx.log.direct_writes.push_back(SimWriteLog::DirectWrite{
-                  .proc = ctx.pid,
-                  .sig = rs,
-                  .slice_lsb = std::nullopt,
-                  .slice_width = 0u,
-                  .value = packed,
-              });
+              if (ctx.narrow_log != nullptr) {
+                ctx.narrow_log->narrow_blocking_writes.push_back(NarrowWrite64{
+                    .sig = rs,
+                    .driver = ctx.pid,
+                    .val = static_cast<uint64_t>(masked),
+                    .xz = 0u,
+                    .width = static_cast<uint8_t>(lay.width),
+                    .is_signed = lay.is_signed ? uint8_t{1u} : uint8_t{0u},
+                    .slice_lsb = 0u,
+                    .slice_width = 0u,
+                });
+              } else {
+                ctx.log.direct_writes.push_back(SimWriteLog::DirectWrite{
+                    .proc = ctx.pid,
+                    .sig = rs,
+                    .slice_lsb = std::nullopt,
+                    .slice_width = 0u,
+                    .value = Logic4::FromWordPair(lay.width, lay.is_signed, masked, 0u),
+                });
+              }
             }
           } else if (const auto* ll = std::get_if<ir::LocalLval>(&node.lhs.target);
                      ll != nullptr && ctx.locals != nullptr && ll->slot < ctx.locals->size()) {
@@ -490,6 +516,7 @@ bool TryEvalTwoStateFastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& pro
       .pid = proc.id,
       .ff_nba_mode = pctx.ff_nba_mode,
       .log = pctx.log,
+      .narrow_log = pctx.narrow_log,
   };
   if (!pctx.state.HasAnyActiveForce()) {
     EvalFastStmt<false>(fctx, *body);

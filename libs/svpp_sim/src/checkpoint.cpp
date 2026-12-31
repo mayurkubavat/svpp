@@ -248,9 +248,10 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
     }
   }
 
-  // Materialize any coalesced pure-FF clock edges into `procs` / `active_queue` before
-  // serializing runtime queues so external clock edges survive checkpoint save/load.
+  // Materialize any coalesced pure-FF clock edges and unboxed narrow NBAs into `procs` /
+  // `active_queue` / `nba_signal_queue` before serializing runtime queues.
   impl_->MaterializePendingFfBatches();
+  impl_->MaterializeNarrowNbaQueue();
 
   const uint64_t design_hash = ckpt_detail::ComputeDesignFingerprint(design_);
   const ckpt_detail::StmtPointerTable stbl = ckpt_detail::StmtPointerTable::Build(design_);

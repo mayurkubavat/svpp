@@ -50,7 +50,10 @@ inline void CpuRelax() noexcept {
 
 void EvalPureWaveProcess(PureEvalCtx& pctx, const ir::SimProcess& proc,
                          const DesignLayoutCertificate& cert, const ir::PartitionPlan& plan,
-                         bool ff_nba_mode) {
+                         const TemplateBytecodeRuntime& bc_rt, bool ff_nba_mode) {
+  if (TryEvalTemplateBytecodeProcess(pctx, proc, cert, bc_rt)) {
+    return;
+  }
   const size_t idx = proc.id.Index();
   const bool fp2_elig =
       idx < plan.two_state_cone_eligible.size() && plan.two_state_cone_eligible[idx];
@@ -62,12 +65,60 @@ void EvalPureWaveProcess(PureEvalCtx& pctx, const ir::SimProcess& proc,
   if (TryEvalFourStateFastPathProcess(pctx, proc, cert, fp4_elig)) {
     return;
   }
+  if (pctx.narrow_log != nullptr) {
+    if (ff_nba_mode) {
+      FlushNarrowNbaToBoxed(*pctx.narrow_log, pctx.log);
+    } else {
+      FlushNarrowBlockingToDirect(*pctx.narrow_log, pctx.log);
+    }
+  }
   if (ff_nba_mode) {
     const auto& ew = std::get<ir::EventWaitIrStmt>(pctx.design.ProcessBody(proc)->node);
     EvalPureStmt(pctx, *ew.body);
   } else {
     EvalPureProcessIntoLog(pctx, proc);
   }
+}
+
+void BindWaveProcCtx(PureEvalCtx& pctx, const ir::SimDesign& design, const ir::SimProcess& proc,
+                     std::vector<Logic4>* locals, XPropMode xprop_mode) noexcept {
+  pctx.pid = proc.id;
+  pctx.scope = proc.scope;
+  pctx.locals = locals;
+  pctx.local_metas = &design.ProcessLocals(proc);
+  pctx.sig_map = design.ProcessSigTable(proc);
+  pctx.arr_map = design.ProcessArrTable(proc);
+  pctx.loop_iters = 0u;
+  pctx.func_returned = false;
+  pctx.loop_broke = false;
+  pctx.loop_continued = false;
+  pctx.xprop_mode = xprop_mode;
+}
+
+PureEvalCtx MakeWavePureCtx(const ir::SimDesign& design, const StateBuffer& state, uint64_t now,
+                            uint32_t current_delta, const RunOptions& opts, bool record_branches,
+                            bool record_cov, bool ff_nba_mode, const CodeCoverageCollector* cov,
+                            SimWriteLog& log, NarrowWriteLog* nlog) noexcept {
+  return PureEvalCtx{
+      .design = design,
+      .state = state,
+      .locals = nullptr,
+      .local_metas = nullptr,
+      .sig_overlay = {},
+      .now = now,
+      .current_delta = current_delta,
+      .pid = ProcessId::Invalid(),
+      .loop_iters = 0,
+      .max_loop_iters = opts.max_loop_iters,
+      .max_rec_depth = opts.max_recursion_depth,
+      .record_branches = record_branches,
+      .record_cov = record_cov,
+      .ff_nba_mode = ff_nba_mode,
+      .warn_two_state = opts.xprop.warn_two_state,
+      .code_cov = cov,
+      .log = log,
+      .narrow_log = opts.xprop.warn_two_state ? nullptr : nlog,
+  };
 }
 
 }  // namespace
@@ -275,6 +326,11 @@ void Kernel::Impl::CommitMergedCombLogs(const ir::SimDesign& design, StateBuffer
     for (const auto& w : parallel_logs[p].direct_writes) {
       CommitDirectLogWrite(design, state, w);
     }
+    if (p < parallel_narrow_logs.size()) {
+      for (const auto& nw : parallel_narrow_logs[p].narrow_blocking_writes) {
+        CommitNarrow64Write(design, state, nw);
+      }
+    }
   }
   for (uint32_t p = 0; p < active_logs; ++p) {
     for (const auto& w : parallel_logs[p].net_writes) {
@@ -303,6 +359,7 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
 
   for (uint32_t p = 0; p < nparts; ++p) {
     parallel_logs[p].Clear();
+    parallel_narrow_logs[p].Clear();
   }
 
   struct SplitCtx {
@@ -418,41 +475,26 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
   // Adaptive cutoff: keep tiny delta waves zero-overhead on the calling thread.
   if (!want_parallel || comb_wave.size() < 2u || total_cost < kParallelCostCutoff) {
     parallel_logs[0].Clear();
-    PureEvalCtx pctx{
-        .design = design,
-        .state = state,
-        .locals = nullptr,
-        .local_metas = nullptr,
-        .sig_overlay = {},
-        .now = now,
-        .current_delta = current_delta,
-        .pid = ProcessId::Invalid(),
-        .loop_iters = 0,
-        .max_loop_iters = owner_kernel_->options_.max_loop_iters,
-        .max_rec_depth = owner_kernel_->options_.max_recursion_depth,
-        .record_branches = record_branches,
-        .record_cov = record_cov,
-        .ff_nba_mode = false,
-        .code_cov = owner_kernel_ != nullptr ? owner_kernel_->code_cov_ : nullptr,
-        .log = parallel_logs[0],
-    };
+    parallel_narrow_logs[0].Clear();
+    PureEvalCtx pctx = MakeWavePureCtx(
+        design, state, now, current_delta, owner_kernel_->options_, record_branches, record_cov,
+        /*ff_nba_mode=*/false, owner_kernel_ != nullptr ? owner_kernel_->code_cov_ : nullptr,
+        parallel_logs[0], &parallel_narrow_logs[0]);
     for (ProcessId pid : comb_wave) {
       const ir::SimProcess& proc = design.processes[pid.Index()];
-      pctx.pid = pid;
-      pctx.scope = proc.scope;
-      pctx.locals = &procs[pid.Index()].locals;
-      pctx.local_metas = &design.ProcessLocals(proc);
-      pctx.sig_map = design.ProcessSigTable(proc);
-      pctx.arr_map = design.ProcessArrTable(proc);
-      pctx.loop_iters = 0;
-      pctx.func_returned = false;
-      pctx.loop_broke = false;
-      pctx.loop_continued = false;
-      pctx.xprop_mode = ActiveXPropMode(pid);
+      BindWaveProcCtx(pctx, design, proc, &procs[pid.Index()].locals, ActiveXPropMode(pid));
       const size_t dw_mark = pctx.log.direct_writes.size();
-      EvalPureWaveProcess(pctx, proc, layout_cert, plan, /*ff_nba_mode=*/false);
-      if (can_filter_comb)
+      const size_t nw_mark =
+          (pctx.narrow_log != nullptr) ? pctx.narrow_log->narrow_blocking_writes.size() : 0u;
+      EvalPureWaveProcess(pctx, proc, layout_cert, plan, template_bc, /*ff_nba_mode=*/false);
+      if (can_filter_comb) {
         FilterUnchangedSigWrites(state, pctx.log.direct_writes, dw_mark, kUniqueCombWriter);
+        if (pctx.narrow_log != nullptr) {
+          FilterUnchangedNarrowWrites(state, signal_unique_writer_flags_,
+                                      pctx.narrow_log->narrow_blocking_writes, nw_mark,
+                                      kUniqueCombWriter);
+        }
+      }
       if (const auto& werr = parallel_logs[0].worker_error; werr.has_value()) {
         return std::unexpected(werr->second);
       }
@@ -473,6 +515,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
   for (uint32_t p = 0; p < nparts; ++p) {
     parallel_per_part[p].clear();
     parallel_logs[p].Clear();
+    parallel_narrow_logs[p].Clear();
   }
   const uint32_t max_workers = std::min<uint32_t>(nparts, static_cast<uint32_t>(comb_wave.size()));
   uint32_t active_workers = 0u;
@@ -529,45 +572,30 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
 
   auto work = [](void* raw, uint32_t w) {
     auto* c = static_cast<WaveCtx*>(raw);
-    PureEvalCtx pctx{
-        .design = *c->design,
-        .state = *c->state,
-        .locals = nullptr,
-        .local_metas = nullptr,
-        .sig_overlay = {},
-        .now = c->now,
-        .current_delta = c->impl->current_delta,
-        .pid = ProcessId::Invalid(),
-        .loop_iters = 0,
-        .max_loop_iters = c->impl->owner_kernel_->options_.max_loop_iters,
-        .max_rec_depth = c->impl->owner_kernel_->options_.max_recursion_depth,
-        .record_branches = c->record_branches,
-        .record_cov = c->record_cov,
-        .ff_nba_mode = false,
-        .code_cov = c->impl->owner_kernel_ != nullptr ? c->impl->owner_kernel_->code_cov_ : nullptr,
-        .log = c->impl->parallel_logs[w],
-    };
+    PureEvalCtx pctx = MakeWavePureCtx(
+        *c->design, *c->state, c->now, c->impl->current_delta, c->impl->owner_kernel_->options_,
+        c->record_branches, c->record_cov, /*ff_nba_mode=*/false,
+        c->impl->owner_kernel_ != nullptr ? c->impl->owner_kernel_->code_cov_ : nullptr,
+        c->impl->parallel_logs[w], &c->impl->parallel_narrow_logs[w]);
     for (ProcessId pid : c->impl->parallel_per_part[w]) {
       const ir::SimProcess& proc = c->design->processes[pid.Index()];
-      pctx.pid = pid;
-      pctx.scope = proc.scope;
-      pctx.locals = &c->impl->procs[pid.Index()].locals;
-      pctx.local_metas = &c->design->ProcessLocals(proc);
-      pctx.sig_map = c->design->ProcessSigTable(proc);
-      pctx.arr_map = c->design->ProcessArrTable(proc);
-      pctx.loop_iters = 0;
-      pctx.func_returned = false;
-      pctx.loop_broke = false;
-      pctx.loop_continued = false;
-      pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
+      BindWaveProcCtx(pctx, *c->design, proc, &c->impl->procs[pid.Index()].locals,
+                      c->impl->ActiveXPropMode(pid));
       const size_t dw_mark = pctx.log.direct_writes.size();
-      EvalPureWaveProcess(pctx, proc, c->impl->layout_cert, c->impl->plan, /*ff_nba_mode=*/false);
-      if (c->filter_unchanged)
+      const size_t nw_mark =
+          (pctx.narrow_log != nullptr) ? pctx.narrow_log->narrow_blocking_writes.size() : 0u;
+      EvalPureWaveProcess(pctx, proc, c->impl->layout_cert, c->impl->plan, c->impl->template_bc,
+                          /*ff_nba_mode=*/false);
+      if (c->filter_unchanged) {
         c->impl->FilterUnchangedSigWrites(*c->state, pctx.log.direct_writes, dw_mark,
                                           Kernel::Impl::kUniqueCombWriter);
-      if (pctx.log.worker_error.has_value()) {
-        break;
+        if (pctx.narrow_log != nullptr) {
+          FilterUnchangedNarrowWrites(*c->state, c->impl->signal_unique_writer_flags_,
+                                      pctx.narrow_log->narrow_blocking_writes, nw_mark,
+                                      Kernel::Impl::kUniqueCombWriter);
+        }
       }
+      if (pctx.log.worker_error.has_value()) break;
     }
   };
 
@@ -616,50 +644,33 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
       want_parallel && ff_wave.size() >= 2u && total_cost >= kParallelCostCutoff;
   const bool record_branches = WantsBranchDecisions();
   const bool record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr);
-  const bool can_filter_nba = nba_signal_queue.empty() && nba_synch_callbacks.empty() &&
-                              CanFilterParallelUnchangedWrites();
+  const bool can_filter_nba = narrow_nba_queue.empty() && nba_signal_queue.empty() &&
+                              nba_synch_callbacks.empty() && CanFilterParallelUnchangedWrites();
 
   uint32_t active_workers = 1u;
   if (!dispatch_parallel) {
     parallel_logs[0].Clear();
-    PureEvalCtx pctx{
-        .design = design,
-        .state = state,
-        .locals = nullptr,
-        .local_metas = nullptr,
-        .sig_overlay = {},
-        .now = now,
-        .current_delta = current_delta,
-        .pid = ProcessId::Invalid(),
-        .loop_iters = 0,
-        .max_loop_iters = owner_kernel_->options_.max_loop_iters,
-        .max_rec_depth = owner_kernel_->options_.max_recursion_depth,
-        .record_branches = record_branches,
-        .record_cov = record_cov,
-        .ff_nba_mode = true,
-        .code_cov = owner_kernel_ != nullptr ? owner_kernel_->code_cov_ : nullptr,
-        .log = parallel_logs[0],
-    };
+    parallel_narrow_logs[0].Clear();
+    PureEvalCtx pctx = MakeWavePureCtx(
+        design, state, now, current_delta, owner_kernel_->options_, record_branches, record_cov,
+        /*ff_nba_mode=*/true, owner_kernel_ != nullptr ? owner_kernel_->code_cov_ : nullptr,
+        parallel_logs[0], &parallel_narrow_logs[0]);
     for (ProcessId pid : ff_wave) {
       const ir::SimProcess& proc = design.processes[pid.Index()];
-      pctx.pid = pid;
-      pctx.scope = proc.scope;
-      pctx.locals = &procs[pid.Index()].locals;
-      pctx.local_metas = &design.ProcessLocals(proc);
-      pctx.sig_map = design.ProcessSigTable(proc);
-      pctx.arr_map = design.ProcessArrTable(proc);
-      pctx.loop_iters = 0;
-      pctx.func_returned = false;
-      pctx.loop_broke = false;
-      pctx.loop_continued = false;
-      pctx.xprop_mode = ActiveXPropMode(pid);
+      BindWaveProcCtx(pctx, design, proc, &procs[pid.Index()].locals, ActiveXPropMode(pid));
       const size_t nba_mark = pctx.log.nba_sig_writes.size();
-      EvalPureWaveProcess(pctx, proc, layout_cert, plan, /*ff_nba_mode=*/true);
-      if (can_filter_nba)
+      const size_t nnba_mark =
+          (pctx.narrow_log != nullptr) ? pctx.narrow_log->narrow_nba_writes.size() : 0u;
+      EvalPureWaveProcess(pctx, proc, layout_cert, plan, template_bc, /*ff_nba_mode=*/true);
+      if (can_filter_nba) {
         FilterUnchangedSigWrites(state, pctx.log.nba_sig_writes, nba_mark, kUniqueFfWriter);
-      if (pctx.log.worker_error.has_value()) {
-        break;
+        if (pctx.narrow_log != nullptr) {
+          FilterUnchangedNarrowWrites(state, signal_unique_writer_flags_,
+                                      pctx.narrow_log->narrow_nba_writes, nnba_mark,
+                                      kUniqueFfWriter);
+        }
       }
+      if (pctx.log.worker_error.has_value()) break;
     }
   } else {
     const uint32_t nparts = plan.num_partitions;
@@ -669,6 +680,7 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
     for (uint32_t p = 0; p < nparts; ++p) {
       parallel_per_part[p].clear();
       parallel_logs[p].Clear();
+      parallel_narrow_logs[p].Clear();
     }
 
     // Preserve exact wave arrival order by assigning contiguous slices to workers 0..active-1.
@@ -704,46 +716,30 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
 
     auto work = [](void* raw, uint32_t w) {
       auto* c = static_cast<FfCtx*>(raw);
-      PureEvalCtx pctx{
-          .design = *c->design,
-          .state = *c->state,
-          .locals = nullptr,
-          .local_metas = nullptr,
-          .sig_overlay = {},
-          .now = c->now,
-          .current_delta = c->impl->current_delta,
-          .pid = ProcessId::Invalid(),
-          .loop_iters = 0,
-          .max_loop_iters = c->impl->owner_kernel_->options_.max_loop_iters,
-          .max_rec_depth = c->impl->owner_kernel_->options_.max_recursion_depth,
-          .record_branches = c->record_branches,
-          .record_cov = c->record_cov,
-          .ff_nba_mode = true,
-          .code_cov =
-              c->impl->owner_kernel_ != nullptr ? c->impl->owner_kernel_->code_cov_ : nullptr,
-          .log = c->impl->parallel_logs[w],
-      };
+      PureEvalCtx pctx = MakeWavePureCtx(
+          *c->design, *c->state, c->now, c->impl->current_delta, c->impl->owner_kernel_->options_,
+          c->record_branches, c->record_cov, /*ff_nba_mode=*/true,
+          c->impl->owner_kernel_ != nullptr ? c->impl->owner_kernel_->code_cov_ : nullptr,
+          c->impl->parallel_logs[w], &c->impl->parallel_narrow_logs[w]);
       for (ProcessId pid : c->impl->parallel_per_part[w]) {
         const ir::SimProcess& proc = c->design->processes[pid.Index()];
-        pctx.pid = pid;
-        pctx.scope = proc.scope;
-        pctx.locals = &c->impl->procs[pid.Index()].locals;
-        pctx.local_metas = &c->design->ProcessLocals(proc);
-        pctx.sig_map = c->design->ProcessSigTable(proc);
-        pctx.arr_map = c->design->ProcessArrTable(proc);
-        pctx.loop_iters = 0;
-        pctx.func_returned = false;
-        pctx.loop_broke = false;
-        pctx.loop_continued = false;
-        pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
+        BindWaveProcCtx(pctx, *c->design, proc, &c->impl->procs[pid.Index()].locals,
+                        c->impl->ActiveXPropMode(pid));
         const size_t nba_mark = pctx.log.nba_sig_writes.size();
-        EvalPureWaveProcess(pctx, proc, c->impl->layout_cert, c->impl->plan, /*ff_nba_mode=*/true);
-        if (c->filter_unchanged)
+        const size_t nnba_mark =
+            (pctx.narrow_log != nullptr) ? pctx.narrow_log->narrow_nba_writes.size() : 0u;
+        EvalPureWaveProcess(pctx, proc, c->impl->layout_cert, c->impl->plan, c->impl->template_bc,
+                            /*ff_nba_mode=*/true);
+        if (c->filter_unchanged) {
           c->impl->FilterUnchangedSigWrites(*c->state, pctx.log.nba_sig_writes, nba_mark,
                                             Kernel::Impl::kUniqueFfWriter);
-        if (pctx.log.worker_error.has_value()) {
-          break;
+          if (pctx.narrow_log != nullptr) {
+            FilterUnchangedNarrowWrites(*c->state, c->impl->signal_unique_writer_flags_,
+                                        pctx.narrow_log->narrow_nba_writes, nnba_mark,
+                                        Kernel::Impl::kUniqueFfWriter);
+          }
         }
+        if (pctx.log.worker_error.has_value()) break;
       }
     };
 
@@ -767,16 +763,8 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
 
   // Workers processed contiguous chunks of `ff_wave`, so concatenating p=0..active-1
   // preserves the exact wave execution order of NBA writes!
+  FlushWorkerNarrowNbaLogs(active_workers);
   for (uint32_t p = 0; p < active_workers; ++p) {
-    for (auto& w : parallel_logs[p].nba_sig_writes) {
-      nba_signal_queue.push_back(NbaSignalWrite{
-          .sig = w.sig,
-          .slice_lsb = w.slice_lsb,
-          .slice_width = w.slice_width,
-          .value = std::move(w.value),
-          .driver = w.proc,
-      });
-    }
     for (auto& w : parallel_logs[p].nba_arr_writes) {
       nba_array_queue.push_back(NbaArrayWrite{
           .arr = w.arr,
