@@ -5,6 +5,7 @@ add_executable(svpp
   cli_compat.cpp
   cli_compat_helpers.cpp
   cli_cosim_cocotb.cpp
+  cli_dev_mcp.cpp
   cli_diag.cpp
   cli_evidence.cpp
   cli_format.cpp
@@ -35,6 +36,7 @@ target_link_libraries(svpp PRIVATE
   svpp::control
   svpp::query
   svpp::mcp
+  svpp::dev_mcp
   svpp::ai
   svpp::sc
   svpp::dpi

@@ -276,6 +276,7 @@ int HandleReplayCexSubcommand(int argc, char** argv);
 int HandleAnalyzeSubcommand(int argc, char** argv);
 int HandleElaborateSubcommand(int argc, char** argv);
 int HandleSimulateSubcommand(int argc, char** argv);
+int HandleDevMcpSubcommand(int argc, char** argv);
 svpp::Result<svpp::ir::TimescaleInfo> ParseTimescaleFlag(std::string_view spec);
 struct CovUvmCliOptions;
 

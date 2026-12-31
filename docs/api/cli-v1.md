@@ -17,7 +17,7 @@ Lockfile: `schemas/cli_contract.v1.lock.json`.
 
 ## Frozen Subcommands
 
-`analyze`, `elaborate`, `simulate`, `check`, `inspect`, `cone`, `x-origin`, `wave-window`, `diff-traces`, `diagnose`, `cosim`, `cocotb`, `batch`, `cov-merge`, `cov-report`, `mcp`, `studio`
+`analyze`, `elaborate`, `simulate`, `check`, `inspect`, `cone`, `x-origin`, `wave-window`, `diff-traces`, `diagnose`, `cosim`, `cocotb`, `batch`, `cov-merge`, `cov-report`, `mcp`, `development-mcp`, `studio`
 
 ## Full `sv++ --help` Output
 
@@ -42,6 +42,7 @@ Usage:
   sv++ cov-merge   <in1.xml> [in2.xml ...] -o <out.xml>
   sv++ cov-report  <db.xml> [--json]
   sv++ mcp         [--ui-bridge-dir <dir>] [--sim-only]
+  sv++ development-mcp [--list-tools] [--call <tool> '<json>'] [--budget-bytes <N>]
   sv++ studio      [--port <N>] <status|open|add-signals|cursor|zoom|sim|reload|loads|wcp>
   sv++ -gui        [file.sv]
 

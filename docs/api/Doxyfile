@@ -16,6 +16,7 @@ INPUT                  = libs/svpp_sdk/include \
                          libs/svpp_control/include \
                          libs/svpp_query/include \
                          libs/svpp_mcp/include \
+                         libs/svpp_dev_mcp/include \
                          libs/svpp_ai/include \
                          libs/svpp_sc/include \
                          libs/svpp_crave/include \

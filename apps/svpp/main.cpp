@@ -188,6 +188,9 @@ int main(int argc, char** argv) {
     if (sub == "mcp") {
       return HandleMcpSubcommand(argc, argv);
     }
+    if (sub == "development-mcp") {
+      return HandleDevMcpSubcommand(argc, argv);
+    }
     if (sub == "check") {
       return HandleCheckSubcommand(argc, argv);
     }

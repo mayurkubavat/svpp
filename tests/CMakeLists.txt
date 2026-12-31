@@ -1124,3 +1124,16 @@ target_compile_definitions(svpp_ir_memory_test PRIVATE
 add_dependencies(svpp_ir_memory_test svpp)
 svpp_apply_test_cxx(svpp_ir_memory_test)
 gtest_discover_tests(svpp_ir_memory_test)
+
+# Opt-in development-mcp diagnostic server suite (isolated from frozen v1 svpp mcp)
+add_executable(svpp_dev_mcp_test
+  dev_mcp/svpp_dev_mcp_test.cpp
+  dev_mcp/svpp_dev_mcp_rung6_test.cpp)
+target_link_libraries(svpp_dev_mcp_test PRIVATE
+  svpp::dev_mcp yyjson::yyjson GTest::gtest_main)
+target_compile_definitions(svpp_dev_mcp_test PRIVATE
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_dev_mcp_test svpp)
+svpp_apply_test_cxx(svpp_dev_mcp_test)
+gtest_discover_tests(svpp_dev_mcp_test)

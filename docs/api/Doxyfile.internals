@@ -13,6 +13,7 @@ INPUT                  = libs/svpp_base \
                          libs/svpp_control \
                          libs/svpp_query \
                          libs/svpp_mcp \
+                         libs/svpp_dev_mcp \
                          libs/svpp_ai \
                          libs/svpp_sc \
                          libs/svpp_dpi \
