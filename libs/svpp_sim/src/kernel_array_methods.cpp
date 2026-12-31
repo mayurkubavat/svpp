@@ -60,6 +60,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
   };
   std::vector<ElemEntry> items;
   bool src_elem_is_handle = false;
+  bool src_elem_four_state = false;
   uint32_t src_elem_max_bound = 0u;
   ir::HvlKind src_elem_kind = ir::HvlKind::kNone;
   std::vector<uint32_t> src_elem_handle_offsets;
@@ -78,6 +79,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
   if (resolved_fixed.IsValid()) {
     const ir::SimArray& arr = design.arrays[resolved_fixed.Index()];
     src_elem_is_handle = detail::IsGcTracedHvlKind(arr.hvl_elem_kind);
+    src_elem_four_state = !src_elem_is_handle && arr.elem_four_state;
     src_elem_kind = arr.hvl_elem_kind;
     src_elem_handle_offsets = arr.embedded_handle_offsets;
     const int64_t left = arr.dims.empty() ? 0 : arr.dims[0].left;
@@ -96,18 +98,21 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
     if (am.collection_kind == ir::HvlKind::kDynArray) {
       if (const auto* da = LookupPreponedDynArray(state, h, allow_prep); da != nullptr) {
         src_elem_is_handle = da->elem_is_handle;
+        src_elem_four_state = da->elem_four_state;
         src_elem_max_bound = da->elem_max_bound;
         src_elem_kind = da->elem_kind;
         src_elem_handle_offsets = da->elem_handle_offsets;
         src_elem_handle_kinds = da->elem_handle_kinds;
-        items.reserve(da->elems.size());
-        for (size_t i = 0; i < da->elems.size(); ++i) {
-          items.push_back(ElemEntry{.sv_index = static_cast<int64_t>(i), .val = da->elems[i]});
+        const size_t n = da->Size();
+        items.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+          items.push_back(ElemEntry{.sv_index = static_cast<int64_t>(i), .val = da->Get(i)});
         }
       }
     } else if (am.collection_kind == ir::HvlKind::kAssocArray) {
       if (const auto* aa = LookupPreponedAssocArray(state, h, allow_prep); aa != nullptr) {
         src_elem_is_handle = aa->elem_is_handle;
+        src_elem_four_state = aa->elem_four_state;
         src_elem_max_bound = aa->elem_max_bound;
         src_elem_kind = aa->elem_kind;
         src_elem_handle_offsets = aa->elem_handle_offsets;
@@ -127,13 +132,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
     } else {
       if (const auto* q = LookupPreponedQueue(state, h, allow_prep); q != nullptr) {
         src_elem_is_handle = q->elem_is_handle;
+        src_elem_four_state = q->elem_four_state;
         src_elem_max_bound = q->elem_max_bound;
         src_elem_kind = q->elem_kind;
         src_elem_handle_offsets = q->elem_handle_offsets;
         src_elem_handle_kinds = q->elem_handle_kinds;
-        items.reserve(q->elems.size());
-        for (size_t i = 0; i < q->elems.size(); ++i) {
-          items.push_back(ElemEntry{.sv_index = static_cast<int64_t>(i), .val = q->elems[i]});
+        const size_t n = q->Size();
+        items.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+          items.push_back(ElemEntry{.sv_index = static_cast<int64_t>(i), .val = q->Get(i)});
         }
       }
     }
@@ -244,7 +251,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
           : hvl_heap.AllocQueue(am.elem_width, am.elem_signed, am.elem_is_string, 0u,
                                 src_elem_is_handle, std::move(src_elem_handle_offsets),
                                 src_elem_max_bound, src_elem_kind,
-                                std::move(src_elem_handle_kinds));
+                                std::move(src_elem_handle_kinds), src_elem_four_state);
   if (hvl_heap.GetQueue(out_h) == nullptr) {
     return EvalVal{.is_string = false,
                    .logic = Logic4::Zero(64u, false),
@@ -257,15 +264,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
     if (out_q == nullptr) {
       return;
     }
-    if (returns_index) {
-      if (am.index_is_string) {
-        out_q->elems.push_back(HvlValue::FromString(e.str_key));
-      } else {
-        out_q->elems.push_back(HvlValue::FromLogic(Logic4::FromI64(32u, e.sv_index, true)));
-      }
-    } else {
-      out_q->elems.push_back(e.val);
+    HvlValue val = returns_index
+                       ? (am.index_is_string
+                              ? HvlValue::FromString(e.str_key)
+                              : HvlValue::FromLogic(Logic4::FromI64(32u, e.sv_index, true)))
+                       : e.val;
+    if (!CheckHeapBudget(out_q->PushDeltaBytes(val))) {
+      return;
     }
+    out_q->PushBack(std::move(val));
   };
 
   if (am.kind == ir::ArrayMethodKind::kFind || am.kind == ir::ArrayMethodKind::kFindIndex) {
@@ -363,13 +370,37 @@ void Kernel::Impl::ExecArrayMethodStmt(const ir::SimDesign& design, StateBuffer&
   } else if (am.collection_expr != nullptr) {
     const EvalVal cv = EvalExpr(design, state, *am.collection_expr, locals, now, rec_depth + 1);
     handle = static_cast<uint32_t>(cv.logic.ToU64().value_or(0));
+    const bool direct_op =
+        am.with_expr == nullptr &&
+        (am.kind == ir::ArrayMethodKind::kReverse || am.kind == ir::ArrayMethodKind::kSort ||
+         am.kind == ir::ArrayMethodKind::kRsort);
     if (am.collection_kind == ir::HvlKind::kDynArray) {
-      if (const auto* da = hvl_heap.GetDynArray(handle); da != nullptr) {
-        elems = da->elems;
+      if (auto* da = hvl_heap.GetDynArray(handle); da != nullptr) {
+        if (direct_op && da->IsPacked()) {
+          if (da->Size() > 1u) {
+            if (am.kind == ir::ArrayMethodKind::kReverse) {
+              da->Reverse();
+            } else {
+              da->SortInPlace(am.kind == ir::ArrayMethodKind::kRsort);
+            }
+          }
+          return;
+        }
+        elems = da->SnapshotBoxed();
       }
     } else if (am.collection_kind == ir::HvlKind::kQueue) {
-      if (const auto* q = hvl_heap.GetQueue(handle); q != nullptr) {
-        elems.assign(q->elems.begin(), q->elems.end());
+      if (auto* q = hvl_heap.GetQueue(handle); q != nullptr) {
+        if (direct_op && q->IsPacked()) {
+          if (q->Size() > 1u) {
+            if (am.kind == ir::ArrayMethodKind::kReverse) {
+              q->Reverse();
+            } else {
+              q->SortInPlace(am.kind == ir::ArrayMethodKind::kRsort);
+            }
+          }
+          return;
+        }
+        elems = q->SnapshotBoxed();
       }
     }
   }
@@ -433,13 +464,18 @@ void Kernel::Impl::ExecArrayMethodStmt(const ir::SimDesign& design, StateBuffer&
     }
   } else if (am.collection_kind == ir::HvlKind::kDynArray) {
     if (auto* da = hvl_heap.GetDynArray(handle); da != nullptr) {
-      da->elems = std::move(elems);
+      const uint64_t old_b = da->ElemBytes();
+      da->AssignFromBoxed(std::move(elems));
+      if (!hvl_heap.AdjustSlotBytes(old_b, da->ElemBytes())) {
+        ReportHeapLimitIfExceeded();
+      }
     }
   } else if (am.collection_kind == ir::HvlKind::kQueue) {
     if (auto* q = hvl_heap.GetQueue(handle); q != nullptr) {
-      q->elems.clear();
-      for (HvlValue& e : elems) {
-        q->elems.push_back(std::move(e));
+      const uint64_t old_b = q->ElemBytes();
+      q->AssignFromBoxed(std::move(elems));
+      if (!hvl_heap.AdjustSlotBytes(old_b, q->ElemBytes())) {
+        ReportHeapLimitIfExceeded();
       }
     }
   }
@@ -530,14 +566,14 @@ Kernel::Impl::EvalVal Kernel::Impl::MaterializeSimArrayAsDynArray(
     }
     if (is_leaf) {
       if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-        for (uint32_t i = 0u; i < dim.count && i < da->elems.size(); ++i) {
+        for (uint32_t i = 0u; i < dim.count && i < da->Size(); ++i) {
           const uint32_t lin = lin_prefix * dim.count + i;
           const std::optional<Logic4> ov =
               (xprop_overlay_ != nullptr) ? ReadXPropOverlayArr(ra, lin) : std::nullopt;
           const Logic4 v = ov.has_value()
                                ? *ov
                                : ReadArrayElemWithOverlay(state, ra, lin).value_or(arr.elem_init);
-          da->elems[i] = HvlValue::FromLogic(v);
+          da->Set(i, HvlValue::FromLogic(v));
         }
       }
     } else {
@@ -546,8 +582,8 @@ Kernel::Impl::EvalVal Kernel::Impl::MaterializeSimArrayAsDynArray(
         if (ch == 0u) {
           return 0u;
         }
-        if (auto* da = hvl_heap.GetDynArray(h); da != nullptr && i < da->elems.size()) {
-          da->elems[i] = HvlValue::FromHandle(ch);
+        if (auto* da = hvl_heap.GetDynArray(h); da != nullptr && i < da->Size()) {
+          da->Set(i, HvlValue::FromHandle(ch));
         }
       }
     }
@@ -593,7 +629,7 @@ void Kernel::Impl::WriteContainerHandleToSimArray(const ir::SimDesign& design, S
     if (q == nullptr && da == nullptr && ck != ir::HvlKind::kQueue) {
       q = hvl_heap.GetQueue(h);
     }
-    const size_t src_n = (q != nullptr) ? q->elems.size() : (da != nullptr ? da->elems.size() : 0u);
+    const size_t src_n = (q != nullptr) ? q->Size() : (da != nullptr ? da->Size() : 0u);
     const uint32_t count = static_cast<uint32_t>(std::min<size_t>(arr.dims[d].count, src_n));
     const bool is_leaf = (d + 1u == arr.dims.size());
     const ir::HvlKind raw_ek =
@@ -606,7 +642,7 @@ void Kernel::Impl::WriteContainerHandleToSimArray(const ir::SimDesign& design, S
     std::vector<HvlValue> snap;
     snap.reserve(count);
     for (uint32_t i = 0u; i < count; ++i) {
-      snap.push_back((q != nullptr) ? q->elems[i] : da->elems[i]);
+      snap.push_back((q != nullptr) ? q->Get(i) : da->Get(i));
     }
     for (uint32_t i = 0u; i < count; ++i) {
       const uint32_t lin = lin_prefix * arr.dims[d].count + i;
@@ -679,7 +715,7 @@ void Kernel::Impl::ScheduleNbaContainerToSimArray(const ir::SimDesign& design,
     if (q == nullptr && da == nullptr && ck != ir::HvlKind::kQueue) {
       q = hvl_heap.GetQueue(h);
     }
-    const size_t src_n = (q != nullptr) ? q->elems.size() : (da != nullptr ? da->elems.size() : 0u);
+    const size_t src_n = (q != nullptr) ? q->Size() : (da != nullptr ? da->Size() : 0u);
     const uint32_t count = static_cast<uint32_t>(std::min<size_t>(arr.dims[d].count, src_n));
     const bool is_leaf = (d + 1u == arr.dims.size());
     const ir::HvlKind raw_ek =
@@ -691,7 +727,7 @@ void Kernel::Impl::ScheduleNbaContainerToSimArray(const ir::SimDesign& design,
     std::vector<HvlValue> snap;
     snap.reserve(count);
     for (uint32_t i = 0u; i < count; ++i) {
-      snap.push_back((q != nullptr) ? q->elems[i] : da->elems[i]);
+      snap.push_back((q != nullptr) ? q->Get(i) : da->Get(i));
     }
     for (uint32_t i = 0u; i < count; ++i) {
       const uint32_t lin = lin_prefix * arr.dims[d].count + i;

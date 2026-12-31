@@ -761,6 +761,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   std::vector<detail::SimWriteLog> parallel_logs;
   std::vector<std::vector<ProcessId>> parallel_per_part;
   detail::ParallelWavePoolPtr wave_pool;
+  std::vector<detail::SvaFastMeta> sva_fast_meta_;
 
   uint64_t error_count = 0;
   uint64_t fatal_count = 0;
@@ -2175,6 +2176,14 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                         uint64_t now, bool is_async,
                                         std::vector<QueuedSvaMatchCall>& queued_actions);
   void EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
+  void BuildSvaFastMeta(const ir::SimDesign& design);
+  void EvaluateSvaTicksWithFastpath(const ir::SimDesign& design, StateBuffer& state,
+                                    const std::vector<uint32_t>& ticks, uint64_t now);
+  void EvaluateSingleSvaTickGeneral(const ir::SimDesign& design, StateBuffer& state, uint32_t aid,
+                                    uint64_t now, bool& mutated_state_or_ctl);
+  void CommitFastSvaOutcome(const ir::SimDesign& design, StateBuffer& state, uint32_t aid,
+                            const detail::StagedSvaOutcome& out, uint64_t now,
+                            bool& mutated_state_or_ctl);
   void EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuffer& state, uint32_t aid,
                                uint64_t now);
   void ExecSvaMatchCallStmt(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,

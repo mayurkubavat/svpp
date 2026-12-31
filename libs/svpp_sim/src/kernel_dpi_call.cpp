@@ -223,7 +223,7 @@ void DiscoverDpiNestedDynDims(const HvlHeap& heap, uint32_t handle,
   for (size_t depth = 0u; depth < 16u && cur != 0u; ++depth) {
     const DynArraySlot* slot = heap.GetDynArray(cur);
     if (slot == nullptr) break;
-    const auto n = static_cast<uint32_t>(slot->elems.size());
+    const auto n = static_cast<uint32_t>(slot->Size());
     const int32_t lo = static_cast<int32_t>(slot->index_lo);
     const int32_t hi = (n > 0u) ? (lo + static_cast<int32_t>(n) - 1) : (lo - 1);
     out_dims.push_back(ir::ArrayDimInfo{
@@ -233,10 +233,10 @@ void DiscoverDpiNestedDynDims(const HvlHeap& heap, uint32_t handle,
     });
     const bool nested =
         (slot->elem_kind == ir::HvlKind::kDynArray) ||
-        (slot->elem_is_handle && !slot->elems.empty() &&
-         heap.GetDynArray(slot->elems[0].AsHandle()) != nullptr);
-    if (!nested || slot->elems.empty()) break;
-    cur = slot->elems[0].AsHandle();
+        (slot->elem_is_handle && !slot->Empty() &&
+         heap.GetDynArray(slot->GetHandle(0)) != nullptr);
+    if (!nested || slot->Empty()) break;
+    cur = slot->GetHandle(0);
   }
 }
 
@@ -263,8 +263,8 @@ uint32_t AllocDpiNestedDynArray(HvlHeap& heap, size_t dim_idx,
   for (uint32_t i = 0u; i < d.count; ++i) {
     const uint32_t ch = AllocDpiNestedDynArray(heap, dim_idx + 1u, dims, oa, is_str);
     DynArraySlot* slot = heap.GetDynArray(dh);
-    if (slot == nullptr || i >= slot->elems.size() || ch == 0u) break;
-    slot->elems[i] = HvlValue::FromHandle(ch);
+    if (slot == nullptr || i >= slot->Size() || ch == 0u) break;
+    slot->Set(i, HvlValue::FromHandle(ch));
   }
   return dh;
 }
@@ -283,23 +283,25 @@ void FlattenDpiNestedDynArray(const HvlHeap& heap, uint32_t handle, size_t dim_i
     for (uint32_t i = 0u; i < cnt; ++i) {
       if (is_str) {
         std::string sv;
-        if (read_values && slot != nullptr && i < slot->elems.size() && slot->elems[i].is_string) {
-          sv = slot->elems[i].str;
+        if (read_values && slot != nullptr && i < slot->Size()) {
+          if (const HvlValue elem = slot->Get(i); elem.is_string) {
+            sv = elem.str;
+          }
         }
         oa.str_elements.push_back(std::move(sv));
         oa.elements.push_back(Logic4::Zero(1, false));
-      } else if (!read_values || slot == nullptr || i >= slot->elems.size()) {
+      } else if (!read_values || slot == nullptr || i >= slot->Size()) {
         oa.elements.push_back(oa.elem_four_state ? Logic4::AllX(oa.elem_width, oa.elem_signed)
                                                  : Logic4::Zero(oa.elem_width, oa.elem_signed));
       } else {
-        oa.elements.push_back(slot->elems[i].bits.Resize(oa.elem_width, oa.elem_signed));
+        oa.elements.push_back(slot->Get(i).bits.Resize(oa.elem_width, oa.elem_signed));
       }
     }
     return;
   }
   for (uint32_t i = 0u; i < cnt; ++i) {
     const uint32_t child_h =
-        (slot != nullptr && i < slot->elems.size()) ? slot->elems[i].AsHandle() : 0u;
+        (slot != nullptr && i < slot->Size()) ? slot->GetHandle(i) : 0u;
     FlattenDpiNestedDynArray(heap, child_h, dim_idx + 1u, dims, read_values, oa);
   }
 }
@@ -316,19 +318,19 @@ void WritebackDpiNestedDynArray(HvlHeap& heap, uint32_t handle, size_t dim_idx,
   if (slot == nullptr) return;
   const bool is_str = slot->elem_string || oa.elem_dpi_type == ir::DpiTypeKind::kString;
   if (is_leaf) {
-    if (slot->elems.size() < cnt && !meta.dpi_fixed_dims.empty()) {
-      slot->elems.resize(
+    if (slot->Size() < cnt && !meta.dpi_fixed_dims.empty()) {
+      slot->Resize(
           cnt, is_str ? HvlValue::FromString({})
                       : HvlValue::FromLogic(oa.elem_four_state
                                                 ? Logic4::AllX(oa.elem_width, oa.elem_signed)
                                                 : Logic4::Zero(oa.elem_width, oa.elem_signed)));
     }
-    const size_t n = std::min<size_t>(slot->elems.size(), cnt);
+    const size_t n = std::min<size_t>(slot->Size(), cnt);
     for (size_t i = 0u; i < n; ++i) {
       const size_t elem_idx = cursor++;
       if (is_str) {
         if (elem_idx < oa.str_elements.size()) {
-          slot->elems[i] = HvlValue::FromString(oa.str_elements[elem_idx]);
+          slot->Set(i, HvlValue::FromString(oa.str_elements[elem_idx]));
         }
       } else if (elem_idx < oa.elements.size()) {
         Logic4 v = oa.elements[elem_idx].Resize(oa.elem_width, oa.elem_signed);
@@ -336,19 +338,19 @@ void WritebackDpiNestedDynArray(HvlHeap& heap, uint32_t handle, size_t dim_idx,
           PatchStructElementStrings(v, static_cast<uint64_t>(elem_idx) * oa.elem_width,
                                     oa.elem_width, oa.struct_strings, intern);
         }
-        slot->elems[i] = HvlValue::FromLogic(std::move(v));
+        slot->Set(i, HvlValue::FromLogic(std::move(v)));
       }
     }
     if (cnt > n) cursor += (cnt - n);
     return;
   }
 
-  if (slot->elems.size() < cnt && !meta.dpi_fixed_dims.empty()) {
-    slot->elems.resize(cnt, HvlValue::FromHandle(0u));
+  if (slot->Size() < cnt && !meta.dpi_fixed_dims.empty()) {
+    slot->Resize(cnt, HvlValue::FromHandle(0u));
   }
-  const size_t n = std::min<size_t>(slot->elems.size(), cnt);
+  const size_t n = std::min<size_t>(slot->Size(), cnt);
   for (size_t i = 0u; i < n; ++i) {
-    uint32_t child_h = slot->elems[i].AsHandle();
+    uint32_t child_h = slot->GetHandle(i);
     if (child_h == 0u) {
       const ir::ArrayDimInfo& nd = dims[dim_idx + 1u];
       const bool next_leaf = (dim_idx + 2u == dims.size());
@@ -361,7 +363,7 @@ void WritebackDpiNestedDynArray(HvlHeap& heap, uint32_t handle, size_t dim_idx,
           next_leaf ? ir::HvlKind::kNone : ir::HvlKind::kDynArray, {});
       slot = heap.GetDynArray(handle);
       if (slot == nullptr || child_h == 0u) return;
-      slot->elems[i] = HvlValue::FromHandle(child_h);
+      slot->Set(i, HvlValue::FromHandle(child_h));
     }
     WritebackDpiNestedDynArray(heap, child_h, dim_idx + 1u, dims, meta, oa, cursor, intern);
     slot = heap.GetDynArray(handle);

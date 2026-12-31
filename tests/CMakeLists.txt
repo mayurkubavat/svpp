@@ -62,6 +62,16 @@ target_link_libraries(svpp_sva_runtime_control_test PRIVATE svpp::frontend svpp:
 svpp_apply_test_cxx(svpp_sva_runtime_control_test)
 gtest_discover_tests(svpp_sva_runtime_control_test)
 
+add_executable(svpp_sva_fastpath_test sim/svpp_sva_fastpath_test.cpp)
+target_link_libraries(svpp_sva_fastpath_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_sva_fastpath_test)
+gtest_discover_tests(svpp_sva_fastpath_test)
+
+add_executable(svpp_packed_hvl_test sim/svpp_packed_hvl_test.cpp)
+target_link_libraries(svpp_packed_hvl_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_packed_hvl_test)
+gtest_discover_tests(svpp_packed_hvl_test)
+
 add_executable(svpp_sched_force_program_test
   sim/svpp_program_force_release_test.cpp
   sim/svpp_force_clocking_waitorder_test.cpp)

@@ -41,11 +41,11 @@ std::optional<size_t> CollectionCount(const ImplT& impl, const StateBuffer& stat
   if (method == "size" || method == "__foreach_size") {
     if (kind == ir::HvlKind::kQueue) {
       const auto* q = impl.LookupPreponedQueue(state, handle, allow_preponed);
-      return q != nullptr ? q->elems.size() : 0u;
+      return q != nullptr ? q->Size() : 0u;
     }
     if (kind == ir::HvlKind::kDynArray) {
       const auto* da = impl.LookupPreponedDynArray(state, handle, allow_preponed);
-      return da != nullptr ? da->elems.size() : 0u;
+      return da != nullptr ? da->Size() : 0u;
     }
   }
   return std::nullopt;
@@ -632,21 +632,21 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     auto to_i64 = [](const Logic4& v) noexcept {
       return static_cast<int64_t>(v.Resize(64, v.IsSigned()).ToU64().value_or(0));
     };
-    auto push_checked = [&](auto& dst_elems, const HvlValue& ev) {
-      if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(ev))) {
+    auto push_checked = [&](auto* dst, const HvlValue& ev) {
+      if (!CheckHeapBudget(dst->SingleElemBytes(ev))) {
         return false;
       }
-      dst_elems.push_back(ev);
+      dst->PushBack(ev);
       return true;
     };
     if (rkind == ir::HvlKind::kDynArray) {
       const auto* da0 = LookupPreponedDynArray(state, h, allow_prep);
       const int64_t prev_last = queue_last_index;
       queue_last_index =
-          (da0 != nullptr && !da0->elems.empty())
+          (da0 != nullptr && !da0->Empty())
               ? (da0->index_descending
                      ? da0->index_lo
-                     : (da0->index_lo + static_cast<int64_t>(da0->elems.size()) - 1))
+                     : (da0->index_lo + static_cast<int64_t>(da0->Size()) - 1))
               : -1;
       const EvalVal lo_v = EvalExpr(design, state, *mc.args[0], locals, now, rec_depth + 1);
       const EvalVal hi_v = EvalExpr(design, state, *mc.args[1], locals, now, rec_depth + 1);
@@ -664,10 +664,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
       }
       const auto* da = LookupPreponedDynArray(state, h, allow_prep);
       auto* dst_da = hvl_heap.GetDynArray(new_h);
-      if (da != nullptr && dst_da != nullptr && !da->elems.empty() && lo_v.logic.IsKnown() &&
+      if (da != nullptr && dst_da != nullptr && !da->Empty() && lo_v.logic.IsKnown() &&
           hi_v.logic.IsKnown()) {
         const int64_t bound_lo = da->index_lo;
-        const int64_t bound_hi = da->index_lo + static_cast<int64_t>(da->elems.size()) - 1;
+        const int64_t bound_hi = da->index_lo + static_cast<int64_t>(da->Size()) - 1;
         const int64_t a = to_i64(lo_v.logic);
         const int64_t b = to_i64(hi_v.logic);
         const bool desc = da->index_descending;
@@ -676,7 +676,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
         const int64_t step = desc ? -1 : 1;
         for (int64_t i = start_i; desc ? (i >= end_i) : (i <= end_i); i += step) {
           if (const auto pos = da->ResolveIndex(i);
-              pos.has_value() && !push_checked(dst_da->elems, da->elems[*pos])) {
+              pos.has_value() && !push_checked(dst_da, da->Get(*pos))) {
             break;
           }
         }
@@ -703,9 +703,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlMethodExpr(const ir::SimDesign& desig
     if (q != nullptr && dst_q != nullptr && lo_v.logic.IsKnown() && hi_v.logic.IsKnown()) {
       const int64_t lo = std::max<int64_t>(0, to_i64(lo_v.logic));
       const int64_t hi =
-          std::min<int64_t>(static_cast<int64_t>(q->elems.size()) - 1, to_i64(hi_v.logic));
+          std::min<int64_t>(static_cast<int64_t>(q->Size()) - 1, to_i64(hi_v.logic));
       for (int64_t i = lo; i <= hi; ++i) {
-        if (!push_checked(dst_q->elems, q->elems[static_cast<size_t>(i)])) {
+        if (!push_checked(dst_q, q->Get(static_cast<size_t>(i)))) {
           break;
         }
       }

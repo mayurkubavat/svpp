@@ -220,7 +220,7 @@ std::vector<std::optional<Kernel::Impl::RefBinding>> Kernel::Impl::BuildRefBindi
                               IsConstRefExpr(idx->handle_expr.get());
       const uint32_t h = ResolveHvlIndexHandle(*this, design, state, *idx, locs, now, 0);
       const auto pos = EvalQueueIndex(design, state, h, *idx->key_expr, locs, now, 0).logic.ToU64();
-      if (auto* q = hvl_heap.GetQueue(h); q && pos && *pos < q->elems.size()) {
+      if (auto* q = hvl_heap.GetQueue(h); q && pos && *pos < q->Size()) {
         bindings[slot] = RefBinding{.lval = &lv,
                                     .caller_local_metas = current_local_metas_,
                                     .caller_this = current_this_,
@@ -255,8 +255,8 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
                                                    const StateBuffer& state, const RefBinding& rb,
                                                    uint64_t now, uint32_t rec_depth) {
   if (rb.queue_token) {
-    if (auto* q = hvl_heap.GetQueue(rb.queue_handle)) {
-      if (const auto* value = q->Resolve(rb.queue_token)) {
+    if (const auto* q = hvl_heap.GetQueue(rb.queue_handle)) {
+      if (const auto value = q->ReadRef(rb.queue_token)) {
         const ir::HvlKind elem_hk =
             value->is_string ? ir::HvlKind::kString
                              : (rb.lval != nullptr ? rb.lval->hvl_kind : ir::HvlKind::kNone);
@@ -542,10 +542,10 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
                                                      .runtime_hvl_kind = ehk});
           };
           if (t->kind == ir::HvlKind::kQueue) {
-            if (const auto* q = hvl_heap.GetQueue(h); q != nullptr && !q->elems.empty()) {
-              const size_t pos = kv.logic.ToU64().value_or(q->elems.size());
-              if (pos < q->elems.size()) {
-                return format_elem(q->elems[pos]);
+            if (const auto* q = hvl_heap.GetQueue(h); q != nullptr && !q->Empty()) {
+              const size_t pos = kv.logic.ToU64().value_or(q->Size());
+              if (pos < q->Size()) {
+                return format_elem(q->Get(pos));
               }
             }
           } else if (t->kind == ir::HvlKind::kDynArray || t->kind == ir::HvlKind::kFixedArrayRef) {
@@ -554,7 +554,7 @@ Kernel::Impl::EvalVal Kernel::Impl::ReadRefBinding(const ir::SimDesign& design,
                 const auto raw_idx = static_cast<int64_t>(
                     kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
                 if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
-                  return format_elem(da->elems[*pos]);
+                  return format_elem(da->Get(*pos));
                 }
               }
               return EvalVal{
@@ -660,12 +660,11 @@ void Kernel::Impl::WriteRefBinding(const ir::SimDesign& design, StateBuffer& sta
   }
   if (rb.queue_token) {
     if (auto* q = hvl_heap.GetQueue(rb.queue_handle)) {
-      if (auto* value = q->Resolve(rb.queue_token)) {
-        *value =
-            rhs_str
-                ? HvlValue::FromString(std::string(*rhs_str))
-                : HvlValue::FromLogic(ResizeForAssign(final_val, q->elem_width, q->elem_signed));
-      }
+      const HvlValue hv =
+          rhs_str
+              ? HvlValue::FromString(std::string(*rhs_str))
+              : HvlValue::FromLogic(ResizeForAssign(final_val, q->elem_width, q->elem_signed));
+      (void)q->WriteRef(rb.queue_token, hv);
     }
     return;
   }

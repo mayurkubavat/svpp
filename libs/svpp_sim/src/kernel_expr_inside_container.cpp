@@ -269,8 +269,8 @@ template <typename ImplT, typename EvalValT>
 
   if (cur_kind == ir::HvlKind::kDynArray) {
     if (const auto* da = heap.GetDynArray(handle); da != nullptr) {
-      for (const HvlValue& el : da->elems) {
-        if (check_elem(el, da->elem_string)) {
+      for (size_t i = 0u; i < da->Size(); ++i) {
+        if (check_elem(da->Get(i), da->elem_string)) {
           return true;
         }
       }
@@ -279,8 +279,8 @@ template <typename ImplT, typename EvalValT>
   }
   if (cur_kind == ir::HvlKind::kQueue) {
     if (const auto* q = heap.GetQueue(handle); q != nullptr) {
-      for (const HvlValue& el : q->elems) {
-        if (check_elem(el, q->elem_string)) {
+      for (size_t i = 0u; i < q->Size(); ++i) {
+        if (check_elem(q->Get(i), q->elem_string)) {
           return true;
         }
       }
@@ -450,12 +450,12 @@ template <typename ImplT, typename EvalValT>
       if (rkind == ir::HvlKind::kQueue) {
         const auto* q = impl.hvl_heap.GetQueue(raw_h);
         return match_val(EvalValT{.is_string = false,
-                                  .logic = Logic4::FromU64(32, q ? q->elems.size() : 0u, true)});
+                                  .logic = Logic4::FromU64(32, q ? q->Size() : 0u, true)});
       }
       if (rkind == ir::HvlKind::kDynArray) {
         const auto* da = impl.hvl_heap.GetDynArray(raw_h);
         return match_val(EvalValT{.is_string = false,
-                                  .logic = Logic4::FromU64(32, da ? da->elems.size() : 0u, true)});
+                                  .logic = Logic4::FromU64(32, da ? da->Size() : 0u, true)});
       }
     }
     if (rkind == ir::HvlKind::kString && of.field_name == "len") {

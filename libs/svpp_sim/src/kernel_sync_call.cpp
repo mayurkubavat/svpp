@@ -258,9 +258,6 @@ Logic4 Kernel::Impl::MarshalFixedArrayToContainer(const ir::SimDesign& design,
         vals.push_back(HvlValue::FromHandle(rec(rec, d + 1u, lin)));
       }
     }
-    if (!CheckHeapBudget(static_cast<uint64_t>(vals.size()) * sizeof(HvlValue))) {
-      return 0u;
-    }
     const bool is_h = !is_leaf || detail::IsGcTracedHvlKind(arr.hvl_elem_kind);
     const ir::HvlKind ek = is_leaf ? arr.hvl_elem_kind : InnerSeqKind(slot_meta, is_outer);
     const std::vector<uint32_t> offs =
@@ -268,14 +265,17 @@ Logic4 Kernel::Impl::MarshalFixedArrayToContainer(const ir::SimDesign& design,
     const std::vector<ir::HvlKind> ekinds =
         is_leaf ? slot_meta.embedded_handle_kinds : std::vector<ir::HvlKind>{};
     const uint32_t elem_cap = is_outer ? slot_meta.elem_queue_capacity : 0u;
+    const PackedElemKind pk = ComputePackedElemKind(is_leaf ? elem_w : 64u, is_leaf && elem_4s,
+                                                    false, is_h, ek, !offs.empty());
+    if (!CheckHeapBudget(static_cast<uint64_t>(vals.size()) * PackedElemStrideBytes(pk))) {
+      return 0u;
+    }
     if (ck == ir::HvlKind::kQueue) {
       const uint32_t h = hvl_heap.AllocQueue(is_leaf ? elem_w : 64u, is_leaf ? elem_sg : false,
                                              false, is_outer ? slot_meta.queue_capacity : 0u, is_h,
                                              offs, elem_cap, ek, ekinds, is_leaf && elem_4s);
       if (auto* q = hvl_heap.GetQueue(h); q != nullptr) {
-        for (HvlValue& val : vals) {
-          q->elems.push_back(std::move(val));
-        }
+        q->AssignFromBoxed(std::move(vals));
         return h;
       }
     } else {
@@ -285,7 +285,7 @@ Logic4 Kernel::Impl::MarshalFixedArrayToContainer(const ir::SimDesign& design,
                                  is_leaf && elem_4s, bounds ? bounds->first : 0,
                                  bounds ? bounds->second : false, is_h, offs, elem_cap, ek, ekinds);
       if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-        da->elems = std::move(vals);
+        da->AssignFromBoxed(std::move(vals));
         return h;
       }
     }

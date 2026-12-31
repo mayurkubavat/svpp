@@ -2,6 +2,7 @@ add_library(
   svpp_sim STATIC
   src/vcd.cpp
   src/hvl_heap.cpp
+  src/hvl_packed_container.cpp
   src/hvl_gc.cpp
   src/hvl_gc_roots.cpp
   src/hvl_builtins.cpp
@@ -74,6 +75,7 @@ add_library(
   src/kernel_sva_sampled.cpp
   src/kernel_sva_prop.cpp
   src/kernel_sva_ext.cpp
+  src/kernel_sva_fastpath.cpp
   src/kernel_sva_multiclk.cpp
   src/kernel_sva_multiclk_seq.cpp
   src/kernel_sva_control.cpp

@@ -307,13 +307,14 @@ inline void FillFastArrayFieldInPlace(const ir::SimDesign& design, HvlHeap& heap
   if (IsCrvMultiFixedDims(fm)) {
     auto fill = [&](auto& self, uint32_t h, size_t d) -> void {
       if (auto* da = heap.GetDynArray(h); da != nullptr) {
+        const size_t n = da->Size();
         if (d + 1u == fm.unpacked_dims.size()) {
-          for (HvlValue& ev : da->elems) {
-            ev = draw();
+          for (size_t i = 0u; i < n; ++i) {
+            da->Set(i, draw());
           }
         } else {
-          for (const HvlValue& ev : da->elems) {
-            self(self, ev.AsHandle(), d + 1u);
+          for (size_t i = 0u; i < n; ++i) {
+            self(self, da->GetHandle(i), d + 1u);
           }
         }
       }
@@ -323,14 +324,15 @@ inline void FillFastArrayFieldInPlace(const ir::SimDesign& design, HvlHeap& heap
   }
   if (fm.hvl_kind == ir::HvlKind::kQueue) {
     if (auto* q = (dh != 0u) ? heap.GetQueue(dh) : nullptr; q != nullptr) {
-      for (HvlValue& ev : q->elems) {
-        ev = draw();
+      const size_t n = q->Size();
+      for (size_t i = 0u; i < n; ++i) {
+        q->Set(i, draw());
       }
     }
     return;
   }
   if (dh == 0u && !fm.is_dynamic_array && fm.fixed_array_size > 0u) {
-    dh = heap.AllocDynArray(ew, fm.elem_signed, false, fm.fixed_array_size, false,
+    dh = heap.AllocDynArray(ew, fm.elem_signed, false, fm.fixed_array_size, fm.four_state,
                             fm.fixed_array_lo, fm.fixed_array_descending);
     obj = heap.GetObject(target_oid);
     if (obj == nullptr) {
@@ -339,8 +341,9 @@ inline void FillFastArrayFieldInPlace(const ir::SimDesign& design, HvlHeap& heap
     obj->fields[field_idx] = HvlValue::FromHandle(dh);
   }
   if (auto* da = (dh != 0u) ? heap.GetDynArray(dh) : nullptr; da != nullptr) {
-    for (HvlValue& ev : da->elems) {
-      ev = draw();
+    const size_t n = da->Size();
+    for (size_t i = 0u; i < n; ++i) {
+      da->Set(i, draw());
     }
   }
 }

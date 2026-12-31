@@ -499,13 +499,14 @@ std::vector<Logic4> SnapshotCrvArrayField(const HvlHeap& heap, uint32_t dh,
       if (da == nullptr) {
         return;
       }
+      const size_t n = da->Size();
       if (dim_idx + 1u == fm.unpacked_dims.size()) {
-        for (const HvlValue& ev : da->elems) {
-          elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
+        for (size_t i = 0u; i < n; ++i) {
+          elems.push_back(da->Get(i).bits.Resize(ew, fm.elem_signed));
         }
       } else {
-        for (const HvlValue& ev : da->elems) {
-          self(self, ev.AsHandle(), dim_idx + 1u);
+        for (size_t i = 0u; i < n; ++i) {
+          self(self, da->GetHandle(i), dim_idx + 1u);
         }
       }
     };
@@ -514,22 +515,25 @@ std::vector<Logic4> SnapshotCrvArrayField(const HvlHeap& heap, uint32_t dh,
   }
   if (fm.hvl_kind == ir::HvlKind::kQueue) {
     if (const auto* q = heap.GetQueue(dh); q != nullptr) {
-      elems.reserve(q->elems.size());
-      for (const HvlValue& ev : q->elems) {
-        elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
+      const size_t n = q->Size();
+      elems.reserve(n);
+      for (size_t i = 0u; i < n; ++i) {
+        elems.push_back(q->Get(i).bits.Resize(ew, fm.elem_signed));
       }
     }
     return elems;
   }
   if (const auto* da = heap.GetDynArray(dh); da != nullptr) {
-    elems.reserve(da->elems.size());
-    for (const HvlValue& ev : da->elems) {
-      elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
+    const size_t n = da->Size();
+    elems.reserve(n);
+    for (size_t i = 0u; i < n; ++i) {
+      elems.push_back(da->Get(i).bits.Resize(ew, fm.elem_signed));
     }
   } else if (const auto* q = heap.GetQueue(dh); q != nullptr) {
-    elems.reserve(q->elems.size());
-    for (const HvlValue& ev : q->elems) {
-      elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
+    const size_t n = q->Size();
+    elems.reserve(n);
+    for (size_t i = 0u; i < n; ++i) {
+      elems.push_back(q->Get(i).bits.Resize(ew, fm.elem_signed));
     }
   }
   return elems;
@@ -554,16 +558,17 @@ void WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
       if (da == nullptr) {
         return;
       }
+      const size_t n = da->Size();
       if (dim_idx + 1u == fm.unpacked_dims.size()) {
-        for (HvlValue& ev : da->elems) {
+        for (size_t i = 0u; i < n; ++i) {
           if (cursor >= vals.size()) {
             return;
           }
-          ev = HvlValue::FromLogic(vals[cursor++].Resize(ew, fm.elem_signed).ToTwoState());
+          da->Set(i, HvlValue::FromLogic(vals[cursor++].Resize(ew, fm.elem_signed).ToTwoState()));
         }
       } else {
-        for (const HvlValue& ev : da->elems) {
-          self(self, ev.AsHandle(), dim_idx + 1u);
+        for (size_t i = 0u; i < n; ++i) {
+          self(self, da->GetHandle(i), dim_idx + 1u);
         }
       }
     };
@@ -572,7 +577,8 @@ void WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
   }
   if (fm.hvl_kind == ir::HvlKind::kQueue) {
     if (dh == 0u) {
-      dh = heap.AllocQueue(ew, fm.elem_signed, false, fm.queue_capacity);
+      dh = heap.AllocQueue(ew, fm.elem_signed, false, fm.queue_capacity, false, {}, 0u,
+                           ir::HvlKind::kNone, {}, fm.four_state);
       target_obj = heap.GetObject(target_oid);
       if (target_obj == nullptr) {
         return;
@@ -580,17 +586,20 @@ void WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
       target_obj->fields[field_idx] = HvlValue::FromHandle(dh);
     }
     if (auto* q = heap.GetQueue(dh); q != nullptr) {
-      q->elems.clear();
+      const uint64_t old_bytes = q->ElemBytes();
+      q->Clear();
       const size_t lim =
           (q->max_bound > 0u) ? std::min<size_t>(vals.size(), q->max_bound) : vals.size();
       for (size_t k = 0u; k < lim; ++k) {
-        q->elems.push_back(HvlValue::FromLogic(vals[k].Resize(ew, fm.elem_signed).ToTwoState()));
+        q->PushBack(HvlValue::FromLogic(vals[k].Resize(ew, fm.elem_signed).ToTwoState()));
       }
+      (void)heap.AdjustSlotBytes(old_bytes, q->ElemBytes());
     }
     return;
   }
   if (dh == 0u) {
-    dh = heap.AllocDynArray(ew, fm.elem_signed, false);
+    dh = heap.AllocDynArray(ew, fm.elem_signed, false, 0u, fm.four_state, fm.fixed_array_lo,
+                            fm.fixed_array_descending);
     target_obj = heap.GetObject(target_oid);
     if (target_obj == nullptr) {
       return;
@@ -598,11 +607,13 @@ void WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
     target_obj->fields[field_idx] = HvlValue::FromHandle(dh);
   }
   if (auto* da = heap.GetDynArray(dh); da != nullptr) {
-    da->elems.clear();
-    da->elems.reserve(vals.size());
+    const uint64_t old_bytes = da->ElemBytes();
+    da->Clear();
+    da->Reserve(vals.size());
     for (const Logic4& ev : vals) {
-      da->elems.push_back(HvlValue::FromLogic(ev.Resize(ew, fm.elem_signed).ToTwoState()));
+      da->PushBack(HvlValue::FromLogic(ev.Resize(ew, fm.elem_signed).ToTwoState()));
     }
+    (void)heap.AdjustSlotBytes(old_bytes, da->ElemBytes());
   }
 }
 

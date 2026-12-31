@@ -18,11 +18,14 @@
 
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "svpp/base/error.hpp"
@@ -94,8 +97,70 @@ struct MailboxSlot {
   std::deque<ProcessId> put_waiters;  ///< FIFO queue of processes blocked in `put()`.
 };
 
+/// @brief Element storage layout selector for `DynArraySlot` and `QueueSlot`.
+enum class PackedElemKind : uint8_t {
+  kBoxed = 0,  ///< Boxed `HvlValue` elements (4-state, wide >64b, strings, handles, nested).
+  kU8 = 1,     ///< Packed 1-byte 2-state elements (`width` in `[1, 8]`).
+  kU16 = 2,    ///< Packed 2-byte 2-state elements (`width` in `[9, 16]`).
+  kU32 = 4,    ///< Packed 4-byte 2-state elements (`width` in `[17, 32]`).
+  kU64 = 8,    ///< Packed 8-byte 2-state elements (`width` in `[33, 64]`).
+};
+
+/// @brief Computes the compact packed storage kind for a dynamic array or queue element type.
+/// @param width Element bit-width.
+/// @param four_state True when elements require 4-state (`X`/`Z`) storage.
+/// @param is_string True when elements are SystemVerilog strings.
+/// @param is_handle True when elements store HVL object/container handles.
+/// @param elem_kind Inner container kind for nested containers (`ir::HvlKind::kNone` for scalars).
+/// @param has_handle_offsets True when packed struct elements embed handle subfields.
+/// @return Selected `PackedElemKind` (`kU8`/`kU16`/`kU32`/`kU64` when eligible, else `kBoxed`).
+[[nodiscard]] constexpr PackedElemKind ComputePackedElemKind(uint32_t width, bool four_state,
+                                                             bool is_string, bool is_handle,
+                                                             ir::HvlKind elem_kind,
+                                                             bool has_handle_offsets) noexcept {
+  if (four_state || is_string || is_handle || elem_kind != ir::HvlKind::kNone ||
+      has_handle_offsets || width == 0u || width > 64u) {
+    return PackedElemKind::kBoxed;
+  }
+  if (width <= 8u) {
+    return PackedElemKind::kU8;
+  }
+  if (width <= 16u) {
+    return PackedElemKind::kU16;
+  }
+  if (width <= 32u) {
+    return PackedElemKind::kU32;
+  }
+  return PackedElemKind::kU64;
+}
+
+/// @brief Returns the per-element byte stride for a `PackedElemKind` (`sizeof(HvlValue)` if boxed).
+/// @param kind Storage kind enumerator.
+/// @return Element size in bytes (`1`, `2`, `4`, `8`, or `sizeof(HvlValue)`).
+[[nodiscard]] constexpr size_t PackedElemStrideBytes(PackedElemKind kind) noexcept {
+  switch (kind) {
+    case PackedElemKind::kU8:
+      return 1u;
+    case PackedElemKind::kU16:
+      return 2u;
+    case PackedElemKind::kU32:
+      return 4u;
+    case PackedElemKind::kU64:
+      return 8u;
+    case PackedElemKind::kBoxed:
+      return sizeof(HvlValue);
+  }
+  return sizeof(HvlValue);
+}
+
+struct DynArraySlot;
+
 /// @brief Runtime state for a SystemVerilog queue (`T[$]`, IEEE 1800 §7.10).
 struct QueueSlot {
+  /// @brief Variant backing store holding boxed `HvlValue` or packed 2-state integers.
+  using Storage = std::variant<std::deque<HvlValue>, std::deque<uint8_t>, std::deque<uint16_t>,
+                               std::deque<uint32_t>, std::deque<uint64_t>>;
+
   uint32_t elem_width = 32;     ///< Element bit-width for integral elements.
   bool elem_signed = true;      ///< Signedness for integral elements.
   bool elem_four_state = false; ///< True when integral elements default-initialize to X.
@@ -107,8 +172,7 @@ struct QueueSlot {
   std::vector<uint32_t>
       elem_handle_offsets;  ///< Bit offsets of handle subfields inside packed struct elements.
   std::vector<ir::HvlKind>
-      elem_handle_kinds;       ///< Container kinds parallel to `elem_handle_offsets`.
-  std::deque<HvlValue> elems;  ///< Stored queue elements.
+      elem_handle_kinds;  ///< Container kinds parallel to `elem_handle_offsets`.
 
   /// @brief Tracked `ref` argument handle that follows a queue element across shifts (IEEE 1800
   /// §7.10.3).
@@ -125,15 +189,188 @@ struct QueueSlot {
   std::vector<Reference>
       references;  ///< Active element `ref` bindings tracked across shifts/erases.
 
+  /// @brief Selects packed or boxed storage matching this slot's current element metadata.
+  void InitPackedStorage();
+
+  /// @brief Converts packed element storage in-place to boxed `std::deque<HvlValue>`.
+  void EnsureBoxed();
+
+  /// @brief Returns the active storage kind (`kBoxed`, `kU8`, `kU16`, `kU32`, or `kU64`).
+  /// @return Active `PackedElemKind`.
+  [[nodiscard]] PackedElemKind GetPackedKind() const noexcept { return packed_kind_; }
+
+  /// @brief Computes the storage kind implied by this slot's current metadata fields.
+  /// @return Expected `PackedElemKind`.
+  [[nodiscard]] PackedElemKind ExpectedPackedKind() const noexcept {
+    return ComputePackedElemKind(elem_width, elem_four_state, elem_string, elem_is_handle,
+                                 elem_kind, !elem_handle_offsets.empty());
+  }
+
+  /// @brief Returns true when elements are stored in compact 2-state packed form.
+  /// @return True if `GetPackedKind() != PackedElemKind::kBoxed`.
+  [[nodiscard]] bool IsPacked() const noexcept { return packed_kind_ != PackedElemKind::kBoxed; }
+
+  /// @brief Returns the per-element stride in bytes (`1`, `2`, `4`, `8`, or `sizeof(HvlValue)`).
+  /// @return Element stride in bytes.
+  [[nodiscard]] size_t PackedStrideBytes() const noexcept {
+    return PackedElemStrideBytes(packed_kind_);
+  }
+
+  /// @brief Returns the total estimated heap bytes occupied by stored queue elements.
+  /// @return Estimated element storage size in bytes.
+  [[nodiscard]] uint64_t ElemBytes() const noexcept;
+
+  /// @brief Estimates the heap byte footprint of storing @p val in this queue.
+  /// @param val Element value to measure.
+  /// @return Packed stride when packed, or `HvlHeap::EstimateValueBytes(val)` when boxed.
+  [[nodiscard]] uint64_t SingleElemBytes(const HvlValue& val) const noexcept;
+
+  /// @brief Computes the exact heap byte delta required to push or insert @p val, including any
+  ///        packed-to-boxed demotion of existing elements.
+  /// @param val Element value to be inserted or pushed.
+  /// @return Net additional heap bytes required.
+  [[nodiscard]] uint64_t PushDeltaBytes(const HvlValue& val) const noexcept;
+
+  /// @brief Computes `{old_bytes, new_bytes}` for overwriting element @p idx with @p val,
+  ///        including any packed-to-boxed demotion of existing elements.
+  /// @param idx Zero-based index of the element being overwritten (`idx < Size()`).
+  /// @param val Replacement element value.
+  /// @return Pair `{old_bytes, new_bytes}` for `HvlHeap::AdjustSlotBytes`.
+  [[nodiscard]] std::pair<uint64_t, uint64_t> SetBytesTransition(
+      size_t idx, const HvlValue& val) const noexcept;
+
+  /// @brief Returns the number of elements currently stored in the queue.
+  /// @return Element count.
+  [[nodiscard]] size_t Size() const noexcept;
+
+  /// @brief Returns true when the queue contains zero elements.
+  /// @return True if `Size() == 0`.
+  [[nodiscard]] bool Empty() const noexcept { return Size() == 0u; }
+
+  /// @brief Reads the element at zero-based index @p idx as an `HvlValue`.
+  /// @param idx Zero-based element index (`idx < Size()`).
+  /// @return Unpacked or boxed `HvlValue`.
+  [[nodiscard]] HvlValue Get(size_t idx) const;
+
+  /// @brief Reads the 2-state 64-bit representation of the element at @p idx.
+  /// @param idx Zero-based element index (`idx < Size()`).
+  /// @return Zero-extended low 64 bits (`0` if boxed and unknown/string).
+  [[nodiscard]] uint64_t GetU64(size_t idx) const noexcept;
+
+  /// @brief Decodes the element at @p idx as a 32-bit HVL handle (`0` when packed or null).
+  /// @param idx Zero-based element index (`idx < Size()`).
+  /// @return Decoded 32-bit handle.
+  [[nodiscard]] uint32_t GetHandle(size_t idx) const noexcept;
+
+  /// @brief Overwrites the element at @p idx with @p val (coercing X/Z to 0 when packed).
+  /// @param idx Zero-based element index (`idx < Size()`).
+  /// @param val Element value to store.
+  void Set(size_t idx, const HvlValue& val);
+
+  /// @brief Overwrites the element at @p idx with moved @p val (coercing X/Z to 0 when packed).
+  /// @param idx Zero-based element index (`idx < Size()`).
+  /// @param val Element value to move-store.
+  void Set(size_t idx, HvlValue&& val);
+
+  /// @brief Overwrites the element at @p idx with masked 2-state integer @p val.
+  /// @param idx Zero-based element index (`idx < Size()`).
+  /// @param val 2-state integer value masked to `elem_width` bits.
+  void SetU64(size_t idx, uint64_t val) noexcept;
+
+  /// @brief Appends @p val to the back of the queue.
+  /// @param val Element value to append.
+  void PushBack(const HvlValue& val);
+
+  /// @brief Appends moved @p val to the back of the queue.
+  /// @param val Element value to move-append.
+  void PushBack(HvlValue&& val);
+
+  /// @brief Prepends @p val to the front of the queue.
+  /// @param val Element value to prepend.
+  void PushFront(const HvlValue& val);
+
+  /// @brief Prepends moved @p val to the front of the queue.
+  /// @param val Element value to move-prepend.
+  void PushFront(HvlValue&& val);
+
+  /// @brief Removes and returns the back element of a non-empty queue.
+  /// @return Removed back element value.
+  [[nodiscard]] HvlValue PopBack();
+
+  /// @brief Removes and returns the front element of a non-empty queue.
+  /// @return Removed front element value.
+  [[nodiscard]] HvlValue PopFront();
+
+  /// @brief Inserts @p val at zero-based position @p idx (`idx <= Size()`).
+  /// @param idx Zero-based insertion position.
+  /// @param val Element value to insert.
+  void Insert(size_t idx, const HvlValue& val);
+
+  /// @brief Inserts moved @p val at zero-based position @p idx (`idx <= Size()`).
+  /// @param idx Zero-based insertion position.
+  /// @param val Element value to move-insert.
+  void Insert(size_t idx, HvlValue&& val);
+
+  /// @brief Erases the element at zero-based position @p idx (`idx < Size()`).
+  /// @param idx Zero-based index to erase.
+  void Erase(size_t idx);
+
+  /// @brief Removes all elements from the queue while preserving its storage kind.
+  void Clear() noexcept;
+
+  /// @brief Reverses element order in place without boxing packed elements.
+  void Reverse() noexcept;
+
+  /// @brief Sorts elements in place in ascending or descending order without boxing packed data.
+  /// @param descending True for descending (`rsort`), false for ascending (`sort`).
+  void SortInPlace(bool descending);
+
+  /// @brief Copies up to @p max_count elements from @p src queue, using direct copy when packed.
+  /// @param src Source queue slot.
+  /// @param max_count Maximum number of elements to copy.
+  void CopyStorageFrom(const QueueSlot& src,
+                       size_t max_count = std::numeric_limits<size_t>::max());
+
+  /// @brief Copies up to @p max_count elements from @p src dynamic array into this queue.
+  /// @param src Source dynamic array slot.
+  /// @param max_count Maximum number of elements to copy.
+  void CopyStorageFrom(const DynArraySlot& src,
+                       size_t max_count = std::numeric_limits<size_t>::max());
+
+  /// @brief Replaces contents from a vector of boxed `HvlValue`s, packing when eligible.
+  /// @param vals Source values to assign.
+  void AssignFromBoxed(std::vector<HvlValue>&& vals);
+
+  /// @brief Returns a boxed `std::vector<HvlValue>` snapshot of all elements.
+  /// @return Vector containing unpacked/copied element values.
+  [[nodiscard]] std::vector<HvlValue> SnapshotBoxed() const;
+
+  /// @brief Demotes to boxed storage if needed and returns mutable access to the boxed deque.
+  /// @return Mutable reference to `std::deque<HvlValue>`.
+  [[nodiscard]] std::deque<HvlValue>& BoxedElems();
+
+  /// @brief Returns read-only pointer to the boxed deque if currently boxed, else `nullptr`.
+  /// @return Const pointer to `std::deque<HvlValue>` or `nullptr` when packed.
+  [[nodiscard]] const std::deque<HvlValue>* TryBoxedElems() const noexcept {
+    return std::get_if<std::deque<HvlValue>>(&storage_);
+  }
+
   /// @brief Creates a `ref` identity token bound to the element currently at @p index.
-  /// @param index Zero-based element index in `elems`.
-  /// @return Shared identity token used to resolve the element via `Resolve()`.
+  /// @param index Zero-based element index in the queue.
+  /// @return Shared identity token used to read or write via `ReadRef()` / `WriteRef()`.
   std::shared_ptr<const uint8_t> Bind(size_t index);
 
-  /// @brief Resolves a previously bound `ref` token to its live or detached `HvlValue` pointer.
+  /// @brief Reads the live or detached `HvlValue` associated with a previously bound `ref` token.
   /// @param token Identity token returned by `Bind()`.
-  /// @return Pointer to the referenced `HvlValue`, or `nullptr` if @p token is unknown.
-  HvlValue* Resolve(const std::shared_ptr<const uint8_t>& token);
+  /// @return Resolved `HvlValue`, or `std::nullopt` if @p token is unknown.
+  [[nodiscard]] std::optional<HvlValue> ReadRef(
+      const std::shared_ptr<const uint8_t>& token) const;
+
+  /// @brief Writes @p value to the live or detached element associated with a bound `ref` token.
+  /// @param token Identity token returned by `Bind()`.
+  /// @param value New value to store.
+  /// @return True if @p token was found and updated; false otherwise.
+  bool WriteRef(const std::shared_ptr<const uint8_t>& token, const HvlValue& value);
 
   /// @brief Updates tracked `ref` bindings immediately prior to erasing @p count elements at @p
   /// index.
@@ -144,10 +381,19 @@ struct QueueSlot {
   /// @brief Updates tracked `ref` bindings immediately prior to inserting an element at @p index.
   /// @param index Zero-based insertion index.
   void BeforeInsert(size_t index);
+
+ private:
+  friend struct DynArraySlot;
+  PackedElemKind packed_kind_ = PackedElemKind::kBoxed;
+  Storage storage_{std::in_place_index<0>};
 };
 
 /// @brief Runtime state for a SystemVerilog dynamic or unpacked array (`T[]`, IEEE 1800 §7.5).
 struct DynArraySlot {
+  /// @brief Variant backing store holding boxed `HvlValue` or packed 2-state integers.
+  using Storage = std::variant<std::vector<HvlValue>, std::vector<uint8_t>, std::vector<uint16_t>,
+                               std::vector<uint32_t>, std::vector<uint64_t>>;
+
   uint32_t elem_width = 32;     ///< Element bit-width for integral elements.
   bool elem_signed = true;      ///< Signedness for integral elements.
   bool elem_four_state = false; ///< True when integral elements default-initialize to X.
@@ -160,14 +406,154 @@ struct DynArraySlot {
   std::vector<uint32_t>
       elem_handle_offsets;  ///< Bit offsets of handle subfields inside packed elements.
   std::vector<ir::HvlKind>
-      elem_handle_kinds;        ///< Container kinds parallel to `elem_handle_offsets`.
-  std::vector<HvlValue> elems;  ///< Contiguous element storage.
+      elem_handle_kinds;  ///< Container kinds parallel to `elem_handle_offsets`.
 
-  /// @brief Translates a SystemVerilog array index @p raw_idx into a zero-based offset in `elems`.
+  /// @brief Selects packed or boxed storage matching this slot's current element metadata.
+  void InitPackedStorage();
+
+  /// @brief Converts packed element storage in-place to boxed `std::vector<HvlValue>`.
+  void EnsureBoxed();
+
+  /// @brief Returns the active storage kind (`kBoxed`, `kU8`, `kU16`, `kU32`, or `kU64`).
+  /// @return Active `PackedElemKind`.
+  [[nodiscard]] PackedElemKind GetPackedKind() const noexcept { return packed_kind_; }
+
+  /// @brief Computes the storage kind implied by this slot's current metadata fields.
+  /// @return Expected `PackedElemKind`.
+  [[nodiscard]] PackedElemKind ExpectedPackedKind() const noexcept {
+    return ComputePackedElemKind(elem_width, elem_four_state, elem_string, elem_is_handle,
+                                 elem_kind, !elem_handle_offsets.empty());
+  }
+
+  /// @brief Returns true when elements are stored in compact 2-state packed form.
+  /// @return True if `GetPackedKind() != PackedElemKind::kBoxed`.
+  [[nodiscard]] bool IsPacked() const noexcept { return packed_kind_ != PackedElemKind::kBoxed; }
+
+  /// @brief Returns the per-element stride in bytes (`1`, `2`, `4`, `8`, or `sizeof(HvlValue)`).
+  /// @return Element stride in bytes.
+  [[nodiscard]] size_t PackedStrideBytes() const noexcept {
+    return PackedElemStrideBytes(packed_kind_);
+  }
+
+  /// @brief Returns the total estimated heap bytes occupied by stored array elements.
+  /// @return Estimated element storage size in bytes.
+  [[nodiscard]] uint64_t ElemBytes() const noexcept;
+
+  /// @brief Estimates the heap byte footprint of storing @p val in this dynamic array.
+  /// @param val Element value to measure.
+  /// @return Packed stride when packed, or `HvlHeap::EstimateValueBytes(val)` when boxed.
+  [[nodiscard]] uint64_t SingleElemBytes(const HvlValue& val) const noexcept;
+
+  /// @brief Computes `{old_bytes, new_bytes}` for overwriting element @p idx with @p val,
+  ///        including any packed-to-boxed demotion of existing elements.
+  /// @param idx Zero-based element offset (`idx < Size()`).
+  /// @param val Replacement element value.
+  /// @return Pair `{old_bytes, new_bytes}` for `HvlHeap::AdjustSlotBytes`.
+  [[nodiscard]] std::pair<uint64_t, uint64_t> SetBytesTransition(
+      size_t idx, const HvlValue& val) const noexcept;
+
+  /// @brief Returns the number of elements currently stored in the array.
+  /// @return Element count.
+  [[nodiscard]] size_t Size() const noexcept;
+
+  /// @brief Returns true when the array contains zero elements.
+  /// @return True if `Size() == 0`.
+  [[nodiscard]] bool Empty() const noexcept { return Size() == 0u; }
+
+  /// @brief Reads the element at zero-based offset @p idx as an `HvlValue`.
+  /// @param idx Zero-based element offset (`idx < Size()`).
+  /// @return Unpacked or boxed `HvlValue`.
+  [[nodiscard]] HvlValue Get(size_t idx) const;
+
+  /// @brief Reads the 2-state 64-bit representation of the element at @p idx.
+  /// @param idx Zero-based element offset (`idx < Size()`).
+  /// @return Zero-extended low 64 bits (`0` if boxed and unknown/string).
+  [[nodiscard]] uint64_t GetU64(size_t idx) const noexcept;
+
+  /// @brief Decodes the element at @p idx as a 32-bit HVL handle (`0` when packed or null).
+  /// @param idx Zero-based element offset (`idx < Size()`).
+  /// @return Decoded 32-bit handle.
+  [[nodiscard]] uint32_t GetHandle(size_t idx) const noexcept;
+
+  /// @brief Overwrites the element at @p idx with @p val (coercing X/Z to 0 when packed).
+  /// @param idx Zero-based element offset (`idx < Size()`).
+  /// @param val Element value to store.
+  void Set(size_t idx, const HvlValue& val);
+
+  /// @brief Overwrites the element at @p idx with moved @p val (coercing X/Z to 0 when packed).
+  /// @param idx Zero-based element offset (`idx < Size()`).
+  /// @param val Element value to move-store.
+  void Set(size_t idx, HvlValue&& val);
+
+  /// @brief Overwrites the element at @p idx with masked 2-state integer @p val.
+  /// @param idx Zero-based element offset (`idx < Size()`).
+  /// @param val 2-state integer value masked to `elem_width` bits.
+  void SetU64(size_t idx, uint64_t val) noexcept;
+
+  /// @brief Reserves storage capacity for at least @p n elements.
+  /// @param n Desired minimum element capacity.
+  void Reserve(size_t n);
+
+  /// @brief Resizes the array to @p n elements, filling new entries with @p fill.
+  /// @param n Target element count.
+  /// @param fill Fill value for newly added elements.
+  void Resize(size_t n, const HvlValue& fill);
+
+  /// @brief Resizes the array to @p n elements, zero-initializing new entries directly.
+  /// @param n Target element count.
+  void ResizeZero(size_t n);
+
+  /// @brief Appends @p val to the end of the array.
+  /// @param val Element value to append.
+  void PushBack(const HvlValue& val);
+
+  /// @brief Appends moved @p val to the end of the array.
+  /// @param val Element value to move-append.
+  void PushBack(HvlValue&& val);
+
+  /// @brief Removes all elements from the array while preserving its storage kind.
+  void Clear() noexcept;
+
+  /// @brief Reverses element order in place without boxing packed elements.
+  void Reverse() noexcept;
+
+  /// @brief Sorts elements in place in ascending or descending order without boxing packed data.
+  /// @param descending True for descending (`rsort`), false for ascending (`sort`).
+  void SortInPlace(bool descending);
+
+  /// @brief Copies all elements from @p src dynamic array, using direct vector copy when packed.
+  /// @param src Source dynamic array slot.
+  void CopyStorageFrom(const DynArraySlot& src);
+
+  /// @brief Copies up to @p max_count elements from @p src queue into this dynamic array.
+  /// @param src Source queue slot.
+  /// @param max_count Maximum number of elements to copy.
+  void CopyStorageFrom(const QueueSlot& src,
+                       size_t max_count = std::numeric_limits<size_t>::max());
+
+  /// @brief Replaces contents from a vector of boxed `HvlValue`s, packing when eligible.
+  /// @param vals Source values to assign.
+  void AssignFromBoxed(std::vector<HvlValue>&& vals);
+
+  /// @brief Returns a boxed `std::vector<HvlValue>` snapshot of all elements.
+  /// @return Vector containing unpacked/copied element values.
+  [[nodiscard]] std::vector<HvlValue> SnapshotBoxed() const;
+
+  /// @brief Demotes to boxed storage if needed and returns mutable access to the boxed vector.
+  /// @return Mutable reference to `std::vector<HvlValue>`.
+  [[nodiscard]] std::vector<HvlValue>& BoxedElems();
+
+  /// @brief Returns read-only pointer to the boxed vector if currently boxed, else `nullptr`.
+  /// @return Const pointer to `std::vector<HvlValue>` or `nullptr` when packed.
+  [[nodiscard]] const std::vector<HvlValue>* TryBoxedElems() const noexcept {
+    return std::get_if<std::vector<HvlValue>>(&storage_);
+  }
+
+  /// @brief Translates a SystemVerilog array index @p raw_idx into a zero-based offset.
   /// @param raw_idx Declared-range index value.
-  /// @return Zero-based offset into `elems`, or `std::nullopt` if out of bounds.
+  /// @return Zero-based offset into element storage, or `std::nullopt` if out of bounds.
   [[nodiscard]] std::optional<size_t> ResolveIndex(int64_t raw_idx) const noexcept {
-    const auto n = static_cast<int64_t>(elems.size());
+    const auto n = static_cast<int64_t>(Size());
     if (n <= 0) {
       return std::nullopt;
     }
@@ -177,6 +563,11 @@ struct DynArraySlot {
     }
     return static_cast<size_t>(off);
   }
+
+ private:
+  friend struct QueueSlot;
+  PackedElemKind packed_kind_ = PackedElemKind::kBoxed;
+  Storage storage_{std::in_place_index<0>};
 };
 
 /// @brief Runtime state for a SystemVerilog associative array (`T[K]`, IEEE 1800 §7.8).
@@ -666,6 +1057,13 @@ class HvlHeap {
   /// @brief Releases @p delta_bytes from the estimated heap usage counter.
   /// @param delta_bytes Number of freed bytes to subtract.
   void ReleaseBytes(uint64_t delta_bytes) noexcept;
+
+  /// @brief Adjusts the estimated heap byte counter when a container slot's element storage
+  ///        footprint changes from @p old_bytes to @p new_bytes.
+  /// @param old_bytes Element storage byte count before mutation or repacking.
+  /// @param new_bytes Element storage byte count after mutation or repacking.
+  /// @return True if within cap (or shrinking/unchanged); false if the cap would be exceeded.
+  [[nodiscard]] bool AdjustSlotBytes(uint64_t old_bytes, uint64_t new_bytes) noexcept;
 
   /// @brief Clears the latched `IsMemoryLimitExceeded()` flag.
   void ClearMemoryLimitExceeded() noexcept { memory_limit_exceeded_ = false; }

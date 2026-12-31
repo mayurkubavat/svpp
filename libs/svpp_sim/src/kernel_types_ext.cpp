@@ -334,15 +334,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
       if (it.hvl_kind == ir::HvlKind::kQueue) {
         const auto h = static_cast<uint32_t>(ev.logic.ToU64().value_or(0));
         if (const auto* q = hvl_heap.GetQueue(h); q != nullptr) {
-          for (const HvlValue& e : q->elems) {
-            joined += e.str;
+          for (size_t i = 0u; i < q->Size(); ++i) {
+            joined += q->Get(i).str;
           }
         }
       } else if (it.hvl_kind == ir::HvlKind::kDynArray) {
         const auto h = static_cast<uint32_t>(ev.logic.ToU64().value_or(0));
         if (const auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-          for (const HvlValue& e : da->elems) {
-            joined += e.str;
+          for (size_t i = 0u; i < da->Size(); ++i) {
+            joined += da->Get(i).str;
           }
         }
       } else {
@@ -393,8 +393,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
       const auto h = static_cast<uint32_t>(ev.logic.ToU64().value_or(0));
       if (const auto* q = hvl_heap.GetQueue(h); q != nullptr) {
         const uint32_t ew = (it.elem_width > 0u) ? it.elem_width : q->elem_width;
-        for (const HvlValue& e : q->elems) {
-          Logic4 elem_bits = e.bits.Resize(ew, false);
+        for (size_t i = 0u; i < q->Size(); ++i) {
+          Logic4 elem_bits = q->Get(i).bits.Resize(ew, false);
           total_w += ew;
           chunks.push_back(std::move(elem_bits));
         }
@@ -403,8 +403,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalStreamExpr(const ir::SimDesign& design,
       const auto h = static_cast<uint32_t>(ev.logic.ToU64().value_or(0));
       if (const auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
         const uint32_t ew = (it.elem_width > 0u) ? it.elem_width : da->elem_width;
-        for (const HvlValue& e : da->elems) {
-          Logic4 elem_bits = e.bits.Resize(ew, false);
+        for (size_t i = 0u; i < da->Size(); ++i) {
+          Logic4 elem_bits = da->Get(i).bits.Resize(ew, false);
           total_w += ew;
           chunks.push_back(std::move(elem_bits));
         }
@@ -452,15 +452,15 @@ Logic4 Kernel::Impl::EvalStreamSourceBits(const ir::SimDesign& design, const Sta
     uint32_t total_w = 0;
     if (rk == ir::HvlKind::kQueue) {
       if (const auto* q = hvl_heap.GetQueue(h); q != nullptr) {
-        for (const HvlValue& e : q->elems) {
-          chunks.push_back(e.bits.Resize(q->elem_width, false));
+        for (size_t i = 0u; i < q->Size(); ++i) {
+          chunks.push_back(q->Get(i).bits.Resize(q->elem_width, false));
           total_w += q->elem_width;
         }
       }
     } else {
       if (const auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-        for (const HvlValue& e : da->elems) {
-          chunks.push_back(e.bits.Resize(da->elem_width, false));
+        for (size_t i = 0u; i < da->Size(); ++i) {
+          chunks.push_back(da->Get(i).bits.Resize(da->elem_width, false));
           total_w += da->elem_width;
         }
       }
@@ -536,24 +536,24 @@ void Kernel::Impl::CommitStreamLval(const ir::SimDesign& design, StateBuffer& st
     if (it.hvl_kind == ir::HvlKind::kQueue || it.hvl_kind == ir::HvlKind::kDynArray) {
       const uint32_t ew = std::max<uint32_t>(1u, it.elem_width);
       const uint32_t count = dyn_bits / ew;
+      const bool elem_4s = bits.HasUnknown();
       if (it.hvl_kind == ir::HvlKind::kQueue) {
-        const uint32_t qh = hvl_heap.AllocQueue(ew, it.elem_signed, false);
+        const uint32_t qh = hvl_heap.AllocQueue(ew, it.elem_signed, false, 0u, false, {}, 0u,
+                                                ir::HvlKind::kNone, {}, elem_4s);
         if (auto* q = hvl_heap.GetQueue(qh); q != nullptr) {
-          for (uint32_t k = 0; k < count; ++k) {
-            q->elems.push_back(
-                HvlValue::FromLogic(ExtractStreamChunk(bits, cursor, ew, it.elem_signed)));
-          }
+          for (uint32_t k = 0; k < count; ++k)
+            q->PushBack(HvlValue::FromLogic(ExtractStreamChunk(bits, cursor, ew, it.elem_signed)));
+          if (!CheckHeapBudget(q->ElemBytes())) { q->Clear(); return; }
         }
         CommitBlockingLvalue(design, state, *it.lval, Logic4::FromU64(64u, qh, false), locals, now,
                              driver);
       } else {
-        const uint32_t dh = hvl_heap.AllocDynArray(ew, it.elem_signed, false);
+        const uint32_t dh = hvl_heap.AllocDynArray(ew, it.elem_signed, false, 0u, elem_4s);
         if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
-          da->elems.reserve(count);
-          for (uint32_t k = 0; k < count; ++k) {
-            da->elems.push_back(
-                HvlValue::FromLogic(ExtractStreamChunk(bits, cursor, ew, it.elem_signed)));
-          }
+          da->Reserve(count);
+          for (uint32_t k = 0; k < count; ++k)
+            da->PushBack(HvlValue::FromLogic(ExtractStreamChunk(bits, cursor, ew, it.elem_signed)));
+          if (!CheckHeapBudget(da->ElemBytes())) { da->Clear(); return; }
         }
         CommitBlockingLvalue(design, state, *it.lval, Logic4::FromU64(64u, dh, false), locals, now,
                              driver);
@@ -588,36 +588,37 @@ bool Kernel::Impl::TryAssignStreamToCollection(const ir::SimDesign& design, Stat
   }
   uint32_t ew = 32u;
   bool esigned = true;
+  bool e4s = stream_bits.HasUnknown();
   if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target); sl != nullptr) {
     const SignalId rs = ResolveActiveSignal(sl->signal);
     ew = design.signals[rs.Index()].hvl_elem_width;
     esigned = design.signals[rs.Index()].hvl_elem_signed;
+    e4s = design.signals[rs.Index()].hvl_elem_four_state;
   } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
              ll != nullptr && current_local_metas_ != nullptr &&
              ll->slot < current_local_metas_->size()) {
     ew = (*current_local_metas_)[ll->slot].hvl_elem_width;
     esigned = (*current_local_metas_)[ll->slot].hvl_elem_signed;
+    e4s = (*current_local_metas_)[ll->slot].hvl_elem_four_state;
   }
   ew = std::max<uint32_t>(1u, ew);
   const uint32_t count = stream_bits.Width() / ew;
   uint32_t cursor = stream_bits.Width();
   uint32_t handle = 0u;
   if (lhs.hvl_kind == ir::HvlKind::kQueue) {
-    handle = hvl_heap.AllocQueue(ew, esigned, false);
+    handle = hvl_heap.AllocQueue(ew, esigned, false, 0u, false, {}, 0u, ir::HvlKind::kNone, {}, e4s);
     if (auto* q = hvl_heap.GetQueue(handle); q != nullptr) {
-      for (uint32_t k = 0; k < count; ++k) {
-        q->elems.push_back(
-            HvlValue::FromLogic(ExtractStreamChunk(stream_bits, cursor, ew, esigned)));
-      }
+      for (uint32_t k = 0; k < count; ++k)
+        q->PushBack(HvlValue::FromLogic(ExtractStreamChunk(stream_bits, cursor, ew, esigned)));
+      if (!CheckHeapBudget(q->ElemBytes())) { q->Clear(); return true; }
     }
   } else {
-    handle = hvl_heap.AllocDynArray(ew, esigned, false);
+    handle = hvl_heap.AllocDynArray(ew, esigned, false, 0u, e4s);
     if (auto* da = hvl_heap.GetDynArray(handle); da != nullptr) {
-      da->elems.reserve(count);
-      for (uint32_t k = 0; k < count; ++k) {
-        da->elems.push_back(
-            HvlValue::FromLogic(ExtractStreamChunk(stream_bits, cursor, ew, esigned)));
-      }
+      da->Reserve(count);
+      for (uint32_t k = 0; k < count; ++k)
+        da->PushBack(HvlValue::FromLogic(ExtractStreamChunk(stream_bits, cursor, ew, esigned)));
+      if (!CheckHeapBudget(da->ElemBytes())) { da->Clear(); return true; }
     }
   }
   CommitBlockingLvalue(design, state, lhs, Logic4::FromU64(64u, handle, false), locals, now,
@@ -643,8 +644,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
   const auto append_logic = [&](const Logic4& bits) {
     vals.push_back(HvlValue::FromLogic(ResizeForAssign(bits, clit.elem_width, clit.elem_signed)));
   };
-  const auto append_values = [&](const auto& elems) {
-    for (const HvlValue& value : elems) {
+  const auto append_seq_vals = [&](const auto& seq) {
+    for (size_t i = 0u; i < seq.Size(); ++i) {
+      const HvlValue value = seq.Get(i);
       if (value.is_string) {
         vals.push_back(value);
       } else {
@@ -688,7 +690,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
               elem_offs = q->elem_handle_offsets;
               elem_kinds = q->elem_handle_kinds;
             }
-            append_values(q->elems);
+            append_seq_vals(*q);
           }
         } else if (const auto* da = hvl_heap.GetDynArray(handle)) {
           elem_is_handle = elem_is_handle || da->elem_is_handle;
@@ -699,7 +701,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
             elem_offs = da->elem_handle_offsets;
             elem_kinds = da->elem_handle_kinds;
           }
-          append_values(da->elems);
+          append_seq_vals(*da);
         }
         continue;
       }
@@ -714,7 +716,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
     if (clit.elem_is_string || ev.is_string) {
       vals.push_back(HvlValue::FromString(ev.str));
     } else if (clit.elem_kind == ir::HvlKind::kQueue || clit.elem_kind == ir::HvlKind::kDynArray ||
-               clit.elem_kind == ir::HvlKind::kAssocArray || !clit.elem_handle_kinds.empty()) {
+               clit.elem_kind == ir::HvlKind::kAssocArray) {
+      vals.push_back(HvlValue::FromLogic(CloneContainerIfNeeded(
+          clit.elem_kind, ResolveReceiverHvlKind(design, ev, *e), ev.logic, 0u, std::nullopt, 0u,
+          clit.elem_four_state ? std::optional<bool>(true) : std::nullopt)));
+    } else if (!clit.elem_handle_kinds.empty()) {
       vals.push_back(PrepareContainerElemWrite(clit.elem_kind, 0u, clit.elem_handle_offsets,
                                                clit.elem_handle_kinds,
                                                ResolveReceiverHvlKind(design, ev, *e), ev.logic,
@@ -754,15 +760,21 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
                                clit.elem_four_state, 0, false, elem_is_handle, std::move(elem_offs),
                                0u, elem_kind, std::move(elem_kinds));
     if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-      da->elems = std::move(vals);
+      da->AssignFromBoxed(std::move(vals));
+      if (!CheckHeapBudget(da->ElemBytes())) {
+        da->Clear();
+        return EvalVal{.logic = Logic4::Zero(64u, false), .runtime_hvl_kind = clit.kind};
+      }
     }
   } else {
     h = hvl_heap.AllocQueue(clit.elem_width, clit.elem_signed, clit.elem_is_string, 0u,
                             elem_is_handle, std::move(elem_offs), 0u, elem_kind,
                             std::move(elem_kinds), clit.elem_four_state);
     if (auto* q = hvl_heap.GetQueue(h); q != nullptr) {
-      for (HvlValue& v : vals) {
-        q->elems.push_back(std::move(v));
+      q->AssignFromBoxed(std::move(vals));
+      if (!CheckHeapBudget(q->ElemBytes())) {
+        q->Clear();
+        return EvalVal{.logic = Logic4::Zero(64u, false), .runtime_hvl_kind = clit.kind};
       }
     }
   }

@@ -107,9 +107,10 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     for (ir::HvlKind hk : qs[i].elem_handle_kinds) {
       w.U8(static_cast<uint8_t>(hk));
     }
-    w.U32(static_cast<uint32_t>(qs[i].elems.size()));
-    for (const HvlValue& hv : qs[i].elems) {
-      w.Value(hv);
+    const size_t qn = qs[i].Size();
+    w.U32(static_cast<uint32_t>(qn));
+    for (size_t k = 0u; k < qn; ++k) {
+      w.Value(qs[i].Get(k));
     }
   }
 
@@ -139,9 +140,10 @@ void WriteHvlHeapSection(BinWriter& w, const HvlHeap& heap) {
     for (ir::HvlKind hk : das[i].elem_handle_kinds) {
       w.U8(static_cast<uint8_t>(hk));
     }
-    w.U32(static_cast<uint32_t>(das[i].elems.size()));
-    for (const HvlValue& hv : das[i].elems) {
-      w.Value(hv);
+    const size_t dan = das[i].Size();
+    w.U32(static_cast<uint32_t>(dan));
+    for (size_t k = 0u; k < dan; ++k) {
+      w.Value(das[i].Get(k));
     }
   }
 
@@ -418,6 +420,9 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
                                          : ir::HvlKind::kNone;
       }
     }
+    if (version >= 6u) {
+      qs[i].InitPackedStorage();
+    }
     if (!r.U32(ne) || !r.NeedElements(ne, 5u)) {
       return fail("truncated checkpoint HVL queue elem count");
     }
@@ -426,7 +431,7 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
       if (!r.Value(hv)) {
         return fail("truncated checkpoint HVL queue elem");
       }
-      qs[i].elems.push_back(std::move(hv));
+      qs[i].PushBack(std::move(hv));
     }
   }
 
@@ -490,14 +495,19 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
                                           : ir::HvlKind::kNone;
       }
     }
+    if (version >= 6u) {
+      das[i].InitPackedStorage();
+    }
     if (!r.U32(ne) || !r.NeedElements(ne, 5u)) {
       return fail("truncated checkpoint HVL dyn_array elem count");
     }
-    das[i].elems.resize(ne);
+    das[i].Reserve(ne);
     for (uint32_t k = 0; k < ne; ++k) {
-      if (!r.Value(das[i].elems[k])) {
+      HvlValue hv;
+      if (!r.Value(hv)) {
         return fail("truncated checkpoint HVL dyn_array elem");
       }
+      das[i].PushBack(std::move(hv));
     }
   }
 

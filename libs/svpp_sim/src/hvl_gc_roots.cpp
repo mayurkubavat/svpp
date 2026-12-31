@@ -23,11 +23,11 @@ void InitFixedEventDynArray(HvlHeap& heap, uint32_t handle) {
   if (da == nullptr) {
     return;
   }
-  const size_t n = da->elems.size();
+  const size_t n = da->Size();
   for (size_t i = 0u; i < n; ++i) {
     const uint32_t eh = heap.AllocEvent();
-    if (auto* da2 = heap.GetDynArray(handle); da2 != nullptr && i < da2->elems.size()) {
-      da2->elems[i] = HvlValue::FromHandle(eh);
+    if (auto* da2 = heap.GetDynArray(handle); da2 != nullptr && i < da2->Size()) {
+      da2->Set(i, HvlValue::FromHandle(eh));
     }
   }
 }
@@ -381,8 +381,10 @@ uint32_t Kernel::Impl::EnsureWritableContainerForStmt(const ir::SimDesign& desig
     }
   }
   if (new_h == 0u) {
-    new_h = (rkind == ir::HvlKind::kQueue) ? hvl_heap.AllocQueue(32u, true)
-                                           : hvl_heap.AllocAssocArray(32u, true, false);
+    new_h = (rkind == ir::HvlKind::kQueue)
+                ? hvl_heap.AllocQueue(32u, true, false, 0u, false, {}, 0u, ir::HvlKind::kNone, {},
+                                      true)
+                : hvl_heap.AllocAssocArray(32u, true, false);
   }
   if (new_h == 0u) {
     ReportHeapLimitIfExceeded();
@@ -505,7 +507,8 @@ uint32_t Kernel::Impl::EnsureWritableContainerForIndexLval(const ir::SimDesign& 
                      m.fixed_array_descending, m.class_id.IsValid() || m.covergroup_id.has_value());
     } else {
       nh = (target.kind == ir::HvlKind::kQueue)
-               ? hvl_heap.AllocQueue(32u, true)
+               ? hvl_heap.AllocQueue(32u, true, false, 0u, false, {}, 0u, ir::HvlKind::kNone, {},
+                                     true)
                : hvl_heap.AllocAssocArray(32u, true, assoc_key_is_string);
     }
     if (nh == 0u) {
@@ -586,9 +589,11 @@ uint32_t Kernel::Impl::EnsureWritableContainerForIndexLval(const ir::SimDesign& 
       const ir::SimArray& arr = design.arrays[ar->array.Index()];
       if (const auto lin = EvalArrayLinearIndex(design, state, arr, ar->indices, locals, now, 0u);
           lin.has_value()) {
-        const uint32_t nh = (target.kind == ir::HvlKind::kQueue)
-                                ? hvl_heap.AllocQueue(32u, true)
-                                : hvl_heap.AllocAssocArray(32u, true, assoc_key_is_string);
+        const uint32_t nh =
+            (target.kind == ir::HvlKind::kQueue)
+                ? hvl_heap.AllocQueue(32u, true, false, 0u, false, {}, 0u, ir::HvlKind::kNone, {},
+                                      true)
+                : hvl_heap.AllocAssocArray(32u, true, assoc_key_is_string);
         if (nh != 0u) {
           CommitArrayWrite(state, ar->array, *lin, Logic4::FromU64(64u, nh, false));
         } else {

@@ -715,6 +715,7 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
     }
   }
   std::ranges::sort(preponed_needed_arrays_, [](ArrayId a, ArrayId b) { return a.raw < b.raw; });
+  BuildSvaFastMeta(design);
 }
 
 void Kernel::Impl::InitParallelUniqueWriterMask(const ir::SimDesign& design) {

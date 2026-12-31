@@ -304,11 +304,15 @@ Logic4 Kernel::Impl::ResolveUserNettype(const ir::SimDesign& design, StateBuffer
                                : driver_vals.back().Resize(net.width, net_signed);
   }
   // Allocate a temporary dynamic array `T drivers[]` populated with all driver values.
-  const uint32_t dh = hvl_heap.AllocDynArray(net.width, net_signed, false);
+  const uint32_t dh = hvl_heap.AllocDynArray(net.width, net_signed, false, 0u, true);
   if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
-    da->elems.reserve(driver_vals.size());
+    const uint64_t old_bytes = da->ElemBytes();
+    da->Reserve(driver_vals.size());
     for (const Logic4& dv : driver_vals) {
-      da->elems.push_back(HvlValue{.bits = dv.Resize(net.width, net_signed)});
+      da->PushBack(HvlValue::FromLogic(dv.Resize(net.width, net_signed)));
+    }
+    if (!hvl_heap.AdjustSlotBytes(old_bytes, da->ElemBytes())) {
+      ReportHeapLimitIfExceeded();
     }
   }
   ir::FuncCallIrExpr call;

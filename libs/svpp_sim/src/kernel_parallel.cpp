@@ -168,8 +168,17 @@ void ParallelWavePoolDeleter::operator()(ParallelWavePool* p) const noexcept {
 
 void Kernel::Impl::EnsureWavePoolInitialized() {
 #ifdef SVPP_HAS_PARALLEL
-  if (wave_pool == nullptr && plan.num_partitions > 1u) {
-    wave_pool = ParallelWavePoolPtr(new ParallelWavePool(plan.num_partitions));
+  if (wave_pool == nullptr) {
+    uint32_t desired = plan.num_partitions;
+    if (desired <= 1u && owner_kernel_ != nullptr &&
+        owner_kernel_->options_.backend == BackendKind::kCpuParallel) {
+      const uint32_t req = owner_kernel_->options_.threads;
+      desired = (req > 0u) ? req : std::max<uint32_t>(1u, std::thread::hardware_concurrency());
+      desired = std::min<uint32_t>(desired, 64u);
+    }
+    if (desired > 1u) {
+      wave_pool = ParallelWavePoolPtr(new ParallelWavePool(desired));
+    }
   }
 #endif
 }

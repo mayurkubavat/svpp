@@ -400,11 +400,11 @@ std::string Kernel::Impl::FormatPercentP(const ir::SimDesign& design, const Stat
           return "'{}";
         }
         std::string out = "'{";
-        for (size_t i = 0; i < q->elems.size(); ++i) {
+        for (size_t i = 0; i < q->Size(); ++i) {
           if (i > 0u) {
             out += ", ";
           }
-          out += fmt_hvl_val(q->elems[i]);
+          out += fmt_hvl_val(q->Get(i));
         }
         out.push_back('}');
         return out;
@@ -415,11 +415,11 @@ std::string Kernel::Impl::FormatPercentP(const ir::SimDesign& design, const Stat
           return "'{}";
         }
         std::string out = "'{";
-        for (size_t i = 0; i < da->elems.size(); ++i) {
+        for (size_t i = 0; i < da->Size(); ++i) {
           if (i > 0u) {
             out += ", ";
           }
-          out += fmt_hvl_val(da->elems[i]);
+          out += fmt_hvl_val(da->Get(i));
         }
         out.push_back('}');
         return out;

@@ -13,49 +13,6 @@
 
 namespace svpp::sim {
 
-std::shared_ptr<const uint8_t> QueueSlot::Bind(size_t index) {
-  std::erase_if(references, [](const Reference& ref) { return ref.token.expired(); });
-  for (const auto& ref : references) {
-    if (ref.index == index) {
-      return ref.token.lock();
-    }
-  }
-  auto token = std::make_shared<const uint8_t>(uint8_t{0});
-  references.push_back(Reference{.token = token, .index = index});
-  return token;
-}
-
-HvlValue* QueueSlot::Resolve(const std::shared_ptr<const uint8_t>& token) {
-  for (auto& ref : references) {
-    if (ref.token.lock() == token) {
-      return ref.index && *ref.index < elems.size() ? &elems[*ref.index] : &ref.detached;
-    }
-  }
-  return nullptr;
-}
-
-void QueueSlot::BeforeErase(size_t index, size_t count) {
-  for (auto& ref : references) {
-    if (!ref.index || *ref.index < index || ref.token.expired()) {
-      continue;
-    }
-    if (*ref.index < index + count) {
-      ref.detached = elems[*ref.index];
-      ref.index.reset();
-    } else {
-      *ref.index -= count;
-    }
-  }
-}
-
-void QueueSlot::BeforeInsert(size_t index) {
-  for (auto& ref : references) {
-    if (ref.index && *ref.index >= index) {
-      ++*ref.index;
-    }
-  }
-}
-
 std::optional<int64_t> AssocArraySlot::StepIntKey(std::string_view method,
                                                   int64_t cur_key) const noexcept {
   if (int_map.empty()) {
@@ -163,6 +120,16 @@ void HvlHeap::ReleaseBytes(uint64_t delta_bytes) noexcept {
   }
 }
 
+bool HvlHeap::AdjustSlotBytes(uint64_t old_bytes, uint64_t new_bytes) noexcept {
+  if (new_bytes > old_bytes) {
+    return TryAccountBytes(new_bytes - old_bytes);
+  }
+  if (old_bytes > new_bytes) {
+    ReleaseBytes(old_bytes - new_bytes);
+  }
+  return true;
+}
+
 uint32_t HvlHeap::AllocEvent() {
   if (!TryAccountBytes(sizeof(EventSlot))) {
     return 0u;
@@ -223,19 +190,18 @@ uint32_t HvlHeap::AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_st
   if (!TryAccountBytes(sizeof(QueueSlot))) {
     return 0u;
   }
-  QueueSlot slot{
-      .elem_width = elem_width,
-      .elem_signed = elem_signed,
-      .elem_four_state = elem_four_state,
-      .elem_string = elem_string,
-      .elem_is_handle = elem_is_handle,
-      .max_bound = max_bound,
-      .elem_max_bound = elem_max_bound,
-      .elem_kind = elem_kind,
-      .elem_handle_offsets = std::move(elem_handle_offsets),
-      .elem_handle_kinds = std::move(elem_handle_kinds),
-      .elems = {},
-  };
+  QueueSlot slot;
+  slot.elem_width = elem_width;
+  slot.elem_signed = elem_signed;
+  slot.elem_four_state = elem_four_state;
+  slot.elem_string = elem_string;
+  slot.elem_is_handle = elem_is_handle;
+  slot.max_bound = max_bound;
+  slot.elem_max_bound = elem_max_bound;
+  slot.elem_kind = elem_kind;
+  slot.elem_handle_offsets = std::move(elem_handle_offsets);
+  slot.elem_handle_kinds = std::move(elem_handle_kinds);
+  slot.InitPackedStorage();
   uint32_t id = 0u;
   if (!free_queues_.empty()) {
     id = free_queues_.back();
@@ -270,33 +236,46 @@ uint32_t HvlHeap::AllocDynArray(uint32_t elem_width, bool elem_signed, bool elem
                                 bool index_descending, bool elem_is_handle,
                                 std::vector<uint32_t> elem_handle_offsets, uint32_t elem_max_bound,
                                 ir::HvlKind elem_kind, std::vector<ir::HvlKind> elem_handle_kinds) {
-  const uint64_t cost = sizeof(DynArraySlot) + static_cast<uint64_t>(fixed_size) * sizeof(HvlValue);
+  const PackedElemKind pkind = ComputePackedElemKind(elem_width, elem_four_state, elem_string,
+                                                     elem_is_handle, elem_kind,
+                                                     !elem_handle_offsets.empty());
+  const uint64_t elem_stride =
+      (pkind != PackedElemKind::kBoxed)
+          ? static_cast<uint64_t>(PackedElemStrideBytes(pkind))
+          : (sizeof(HvlValue) +
+             ((!elem_is_handle && !elem_string && elem_width > 64u)
+                  ? (((static_cast<uint64_t>(elem_width) + 63u) / 64u) * 16u)
+                  : 0u));
+  const uint64_t cost = sizeof(DynArraySlot) + static_cast<uint64_t>(fixed_size) * elem_stride;
   if (!TryAccountBytes(cost)) {
     return 0u;
   }
-  DynArraySlot slot{
-      .elem_width = elem_width,
-      .elem_signed = elem_signed,
-      .elem_four_state = elem_four_state,
-      .elem_string = elem_string,
-      .elem_is_handle = elem_is_handle,
-      .elem_max_bound = elem_max_bound,
-      .index_lo = index_lo,
-      .index_descending = index_descending,
-      .elem_kind = elem_kind,
-      .elem_handle_offsets = std::move(elem_handle_offsets),
-      .elem_handle_kinds = std::move(elem_handle_kinds),
-      .elems = {},
-  };
+  DynArraySlot slot;
+  slot.elem_width = elem_width;
+  slot.elem_signed = elem_signed;
+  slot.elem_four_state = elem_four_state;
+  slot.elem_string = elem_string;
+  slot.elem_is_handle = elem_is_handle;
+  slot.elem_max_bound = elem_max_bound;
+  slot.index_lo = index_lo;
+  slot.index_descending = index_descending;
+  slot.elem_kind = elem_kind;
+  slot.elem_handle_offsets = std::move(elem_handle_offsets);
+  slot.elem_handle_kinds = std::move(elem_handle_kinds);
+  slot.InitPackedStorage();
   if (fixed_size > 0u) {
-    const HvlValue fill =
-        elem_is_handle
-            ? HvlValue::FromHandle(0)
-            : (elem_string
-                   ? HvlValue::FromString({})
-                   : HvlValue::FromLogic(elem_four_state ? Logic4::AllX(elem_width)
-                                                         : Logic4::Zero(elem_width, elem_signed)));
-    slot.elems.assign(fixed_size, fill);
+    if (slot.IsPacked()) {
+      slot.ResizeZero(fixed_size);
+    } else {
+      const HvlValue fill =
+          elem_is_handle
+              ? HvlValue::FromHandle(0)
+              : (elem_string
+                     ? HvlValue::FromString({})
+                     : HvlValue::FromLogic(elem_four_state ? Logic4::AllX(elem_width)
+                                                           : Logic4::Zero(elem_width, elem_signed)));
+      slot.Resize(fixed_size, fill);
+    }
   }
   uint32_t id = 0u;
   if (!free_dyn_arrays_.empty()) {
@@ -494,10 +473,7 @@ void HvlHeap::SweepUnmarked(const std::vector<uint8_t>& marked_objects,
     if (i < marked_queues.size() && marked_queues[i] != 0u) {
       continue;
     }
-    uint64_t freed_bytes = sizeof(QueueSlot);
-    for (const HvlValue& ev : queues_[i].elems) {
-      freed_bytes += EstimateValueBytes(ev);
-    }
+    const uint64_t freed_bytes = sizeof(QueueSlot) + queues_[i].ElemBytes();
     queues_[i] = QueueSlot{};
     queue_alive_[i] = 0u;
     free_queues_.push_back(static_cast<uint32_t>(i));
@@ -515,10 +491,7 @@ void HvlHeap::SweepUnmarked(const std::vector<uint8_t>& marked_objects,
     if (i < marked_dyn_arrays.size() && marked_dyn_arrays[i] != 0u) {
       continue;
     }
-    uint64_t freed_bytes = sizeof(DynArraySlot);
-    for (const HvlValue& ev : dyn_arrays_[i].elems) {
-      freed_bytes += EstimateValueBytes(ev);
-    }
+    const uint64_t freed_bytes = sizeof(DynArraySlot) + dyn_arrays_[i].ElemBytes();
     dyn_arrays_[i] = DynArraySlot{};
     dyn_array_alive_[i] = 0u;
     free_dyn_arrays_.push_back(static_cast<uint32_t>(i));
@@ -625,10 +598,7 @@ void HvlHeap::RebuildFreeListsAndStats() noexcept {
   for (size_t i = queues_.size(); i-- > 1u;) {
     if (queue_alive_[i] != 0u) {
       ++live_cont;
-      total_bytes += sizeof(QueueSlot);
-      for (const HvlValue& ev : queues_[i].elems) {
-        total_bytes += EstimateValueBytes(ev);
-      }
+      total_bytes += sizeof(QueueSlot) + queues_[i].ElemBytes();
     } else {
       free_queues_.push_back(static_cast<uint32_t>(i));
     }
@@ -636,10 +606,7 @@ void HvlHeap::RebuildFreeListsAndStats() noexcept {
   for (size_t i = dyn_arrays_.size(); i-- > 1u;) {
     if (dyn_array_alive_[i] != 0u) {
       ++live_cont;
-      total_bytes += sizeof(DynArraySlot);
-      for (const HvlValue& ev : dyn_arrays_[i].elems) {
-        total_bytes += EstimateValueBytes(ev);
-      }
+      total_bytes += sizeof(DynArraySlot) + dyn_arrays_[i].ElemBytes();
     } else {
       free_dyn_arrays_.push_back(static_cast<uint32_t>(i));
     }

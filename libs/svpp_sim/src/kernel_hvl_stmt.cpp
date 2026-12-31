@@ -193,8 +193,14 @@ void PromoteStructQueueElemMeta(ImplT& impl, const ir::SimDesign& d, uint32_t qh
         q->elem_handle_kinds.resize(q->elem_handle_offsets.size() - 1u, ir::HvlKind::kNone),
             q->elem_handle_kinds.push_back(k);
     }
-  if (!m.handle_offsets.empty() && q->elems.empty() && m.width > q->elem_width)
+  if (!m.handle_offsets.empty() && q->Empty() && m.width > q->elem_width)
     q->elem_width = m.width, q->elem_signed = m.is_signed;
+  if (q->IsPacked() && q->ExpectedPackedKind() != q->GetPackedKind()) {
+    const uint64_t old_b = q->ElemBytes();
+    q->InitPackedStorage();
+    if (!impl.hvl_heap.AdjustSlotBytes(old_b, q->ElemBytes()))
+      impl.ReportHeapLimitIfExceeded();
+  }
 }
 
 }  // namespace
@@ -388,6 +394,9 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
       }
     } else if (qh != 0u && is_push_op) {
       PromoteStructQueueElemMeta(*this, design, qh, node, procs[pid.Index()].locals);
+      if (runtime_error.has_value()) {
+        return std::unexpected(*runtime_error);
+      }
     }
     return ExecQueueBuiltinStmt(design, state, qh, node, procs[pid.Index()].locals, now,
                                 cur_stmt->loc, 0);
@@ -396,10 +405,8 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
   if (rkind == ir::HvlKind::kDynArray) {
     if (node.method == "delete" && !IsConstRefExpr(node.receiver.get())) {
       if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-        for (const HvlValue& e : da->elems) {
-          hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(e));
-        }
-        da->elems.clear();
+        hvl_heap.ReleaseBytes(da->ElemBytes());
+        da->Clear();
       }
     }
     return OkStatus();
@@ -623,9 +630,9 @@ uint32_t Kernel::Impl::EnsureStructQueueHandle(const ir::SimDesign& design, Stat
   if (node.receiver == nullptr)
     return 0u;
   const StructQueueElemMeta meta = InferStructQueueElemMeta(*this, design, node, locals);
-  const uint32_t qh =
-      hvl_heap.AllocQueue(meta.width, meta.is_signed, meta.is_string, 0u, meta.is_handle,
-                          meta.handle_offsets, 0u, meta.elem_kind, meta.handle_kinds);
+  const uint32_t qh = hvl_heap.AllocQueue(meta.width, meta.is_signed, meta.is_string, 0u,
+                                          meta.is_handle, meta.handle_offsets, 0u, meta.elem_kind,
+                                          meta.handle_kinds, /*elem_four_state=*/true);
   if (qh == 0u)
     return ReportHeapLimitIfExceeded(), 0u;
   return TryWriteBackSliceHandle(design, state, *node.receiver, qh, locals, now, driver) ? qh : 0u;

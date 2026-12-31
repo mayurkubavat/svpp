@@ -358,17 +358,15 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       const auto* qoffs = q.elem_handle_offsets.empty() ? nullptr : &q.elem_handle_offsets;
       mark_queue(qid, q.elem_is_handle || detail::IsGcTracedHvlKind(q.elem_kind), qoffs,
                  q.elem_kind);
-      for (const HvlValue& e : q.elems) {
-        trace_container_val(e, true, qoffs, q.elem_kind);
-      }
+      if (const auto* boxed = q.TryBoxedElems(); boxed != nullptr)
+        for (const HvlValue& e : *boxed) trace_container_val(e, true, qoffs, q.elem_kind);
     }
     for (const auto& [did, da] : preponed_dyn_arrays_) {
       const auto* doffs = da.elem_handle_offsets.empty() ? nullptr : &da.elem_handle_offsets;
       mark_dyn_array(did, da.elem_is_handle || detail::IsGcTracedHvlKind(da.elem_kind), doffs,
                      da.elem_kind);
-      for (const HvlValue& e : da.elems) {
-        trace_container_val(e, true, doffs, da.elem_kind);
-      }
+      if (const auto* boxed = da.TryBoxedElems(); boxed != nullptr)
+        for (const HvlValue& e : *boxed) trace_container_val(e, true, doffs, da.elem_kind);
     }
     for (const auto& [aid, aa] : preponed_assoc_arrays_) {
       const auto* aoffs = aa.elem_handle_offsets.empty() ? nullptr : &aa.elem_handle_offsets;
@@ -694,10 +692,9 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
           !q->elem_handle_offsets.empty() ? &q->elem_handle_offsets : item.elem_offs;
       const ir::HvlKind ek = (item.elem_kind != ir::HvlKind::kNone) ? item.elem_kind : q->elem_kind;
       const bool trace_h = item.trace_elem_handles || q->elem_is_handle;
-      if (trace_h || (eff_offs != nullptr && !eff_offs->empty())) {
-        for (const HvlValue& ev : q->elems) {
-          trace_container_val(ev, trace_h, eff_offs, ek);
-        }
+      if (!q->IsPacked() && (trace_h || (eff_offs != nullptr && !eff_offs->empty()))) {
+        if (const auto* boxed = q->TryBoxedElems(); boxed != nullptr)
+          for (const HvlValue& ev : *boxed) trace_container_val(ev, trace_h, eff_offs, ek);
         for (const QueueSlot::Reference& ref : q->references) {
           if (!ref.token.expired() && !ref.index.has_value()) {
             trace_container_val(ref.detached, trace_h, eff_offs, ek);
@@ -714,10 +711,9 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       const ir::HvlKind ek =
           (item.elem_kind != ir::HvlKind::kNone) ? item.elem_kind : da->elem_kind;
       const bool trace_h = item.trace_elem_handles || da->elem_is_handle;
-      if (trace_h || (eff_offs != nullptr && !eff_offs->empty())) {
-        for (const HvlValue& ev : da->elems) {
-          trace_container_val(ev, trace_h, eff_offs, ek);
-        }
+      if (!da->IsPacked() && (trace_h || (eff_offs != nullptr && !eff_offs->empty()))) {
+        if (const auto* boxed = da->TryBoxedElems(); boxed != nullptr)
+          for (const HvlValue& ev : *boxed) trace_container_val(ev, trace_h, eff_offs, ek);
       }
     } else if (item.kind == WorkItemKind::kAssocArray) {
       const auto* aa = hvl_heap.GetAssocArray(item.handle);

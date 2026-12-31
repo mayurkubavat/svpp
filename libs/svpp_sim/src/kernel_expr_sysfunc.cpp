@@ -111,12 +111,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
       if (hk == ir::HvlKind::kQueue) {
         const auto h = static_cast<uint32_t>(a.logic.ToU64().value_or(0));
         if (const auto* q = LookupPreponedQueue(state, h, allow_prep); q != nullptr) {
-          return scalar(Logic4::FromU64(32, q->elems.size() * q->elem_width, true));
+          return scalar(Logic4::FromU64(32, q->Size() * q->elem_width, true));
         }
       } else if (hk == ir::HvlKind::kDynArray) {
         const auto h = static_cast<uint32_t>(a.logic.ToU64().value_or(0));
         if (const auto* da = LookupPreponedDynArray(state, h, allow_prep); da != nullptr) {
-          return scalar(Logic4::FromU64(32, da->elems.size() * da->elem_width, true));
+          return scalar(Logic4::FromU64(32, da->Size() * da->elem_width, true));
         }
       }
       return scalar(Logic4::FromU64(32, a.logic.Width(), true));

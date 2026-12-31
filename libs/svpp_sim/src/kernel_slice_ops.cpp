@@ -526,7 +526,7 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
     return Logic4::FromU64(64u, dst_h, false);
   }
   if (dst_hk == ir::HvlKind::kQueue) {
-    const auto clone_seq = [&](const auto* src) {
+    const auto clone_seq = [&](const auto* src, bool src_is_da) {
       const uint32_t ew = src->elem_width, emax = src->elem_max_bound;
       const ir::HvlKind ek = src->elem_kind, dst_ek = next_dst_kind(ek);
       const uint32_t dst_emax = next_queue_cap(emax);
@@ -536,10 +536,41 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
           (eh || estr) ? false : dst_elem_four_state.value_or(src->elem_four_state);
       const auto eoffs = src->elem_handle_offsets;
       const auto ekinds = src->elem_handle_kinds;
-      const size_t orig_sz = src->elems.size(),
+      const size_t orig_sz = src->Size(),
                    count = capacity ? std::min<size_t>(capacity, orig_sz) : orig_sz;
-      std::vector<HvlValue> copied(src->elems.begin(),
-                                   src->elems.begin() + static_cast<std::ptrdiff_t>(count));
+      const bool needs_clone =
+          is_container(ek) || is_container(dst_ek) || (!ekinds.empty() && !eoffs.empty());
+      const PackedElemKind dst_pk =
+          ComputePackedElemKind(ew, e4s, estr, eh, dst_ek, !eoffs.empty());
+      if (!needs_clone && dst_pk != PackedElemKind::kBoxed) {
+        const uint64_t bytes = static_cast<uint64_t>(count) * PackedElemStrideBytes(dst_pk);
+        if (!CheckHeapBudget(bytes)) {
+          return Logic4::Zero(64, false);
+        }
+        const uint32_t dst_h = hvl_heap.AllocQueue(ew, es, estr, capacity, eh, eoffs, dst_emax,
+                                                   dst_ek, ekinds, e4s);
+        auto* dst = hvl_heap.GetQueue(dst_h);
+        if (dst == nullptr) {
+          hvl_heap.ReleaseBytes(bytes);
+          ReportHeapLimitIfExceeded();
+          return Logic4::Zero(64, false);
+        }
+        if (src_is_da) {
+          if (const auto* s2 = hvl_heap.GetDynArray(src_h)) dst->CopyStorageFrom(*s2, count);
+        } else {
+          if (const auto* s2 = hvl_heap.GetQueue(src_h)) dst->CopyStorageFrom(*s2, count);
+        }
+        if (count != orig_sz) {
+          EmitStdout(
+              "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
+        }
+        return Logic4::FromU64(64u, dst_h, false);
+      }
+      std::vector<HvlValue> copied;
+      copied.reserve(count);
+      for (size_t i = 0u; i < count; ++i) {
+        copied.push_back(src->Get(i));
+      }
       for (HvlValue& ev : copied) {
         ev = clone_elem(ev, ek, emax, eh, estr, eoffs, ekinds);
       }
@@ -551,10 +582,8 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
         return Logic4::Zero(64, false);
       }
       for (HvlValue& ev : copied) {
-        if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(ev))) {
-          return Logic4::Zero(64, false);
-        }
-        dst->elems.push_back(std::move(ev));
+        if (!CheckHeapBudget(dst->PushDeltaBytes(ev))) return Logic4::Zero(64, false);
+        dst->PushBack(std::move(ev));
       }
       if (count != orig_sz) {
         EmitStdout(
@@ -564,14 +593,14 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
     };
     if (eff_src == ir::HvlKind::kDynArray) {
       if (const auto* src = hvl_heap.GetDynArray(src_h)) {
-        return clone_seq(src);
+        return clone_seq(src, true);
       }
     } else if (const auto* src = hvl_heap.GetQueue(src_h)) {
-      return clone_seq(src);
+      return clone_seq(src, false);
     }
     return rhs;
   }
-  const auto clone_da = [&](const auto* src, int64_t dst_lo, bool dst_desc) {
+  const auto clone_da = [&](const auto* src, bool src_is_q, int64_t dst_lo, bool dst_desc) {
     const uint32_t ew = src->elem_width, emax = src->elem_max_bound;
     const ir::HvlKind ek = src->elem_kind, dst_ek = next_dst_kind(ek);
     const uint32_t dst_emax = next_queue_cap(emax);
@@ -580,17 +609,42 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
     const bool e4s = (eh || estr) ? false : dst_elem_four_state.value_or(src->elem_four_state);
     const auto eoffs = src->elem_handle_offsets;
     const auto ekinds = src->elem_handle_kinds;
-    std::vector<HvlValue> copied(src->elems.begin(), src->elems.end());
+    const size_t count = src->Size();
+    const bool needs_clone =
+        is_container(ek) || is_container(dst_ek) || (!ekinds.empty() && !eoffs.empty());
+    const PackedElemKind dst_pk = ComputePackedElemKind(ew, e4s, estr, eh, dst_ek, !eoffs.empty());
+    const uint64_t bytes = static_cast<uint64_t>(count) * PackedElemStrideBytes(dst_pk);
+    if (!needs_clone && dst_pk != PackedElemKind::kBoxed) {
+      if (!CheckHeapBudget(bytes)) {
+        return Logic4::Zero(64, false);
+      }
+      const uint32_t dst_h = hvl_heap.AllocDynArray(ew, es, estr, 0u, e4s, dst_lo, dst_desc, eh,
+                                                    eoffs, dst_emax, dst_ek, ekinds);
+      auto* dst = hvl_heap.GetDynArray(dst_h);
+      if (dst == nullptr) {
+        hvl_heap.ReleaseBytes(bytes);
+        ReportHeapLimitIfExceeded();
+        return Logic4::Zero(64, false);
+      }
+      if (src_is_q) {
+        if (const auto* s2 = hvl_heap.GetQueue(src_h)) dst->CopyStorageFrom(*s2);
+      } else {
+        if (const auto* s2 = hvl_heap.GetDynArray(src_h)) dst->CopyStorageFrom(*s2);
+      }
+      return Logic4::FromU64(64u, dst_h, false);
+    }
+    std::vector<HvlValue> copied = src->SnapshotBoxed();
     for (HvlValue& ev : copied) {
       ev = clone_elem(ev, ek, emax, eh, estr, eoffs, ekinds);
-    }
-    if (!CheckHeapBudget(static_cast<uint64_t>(copied.size()) * sizeof(HvlValue))) {
-      return Logic4::Zero(64, false);
     }
     const uint32_t dst_h = hvl_heap.AllocDynArray(ew, es, estr, 0u, e4s, dst_lo, dst_desc, eh,
                                                   eoffs, dst_emax, dst_ek, ekinds);
     if (auto* dst = hvl_heap.GetDynArray(dst_h); dst != nullptr) {
-      dst->elems = std::move(copied);
+      dst->AssignFromBoxed(std::move(copied));
+      if (!CheckHeapBudget(dst->ElemBytes())) {
+        dst->Clear();
+        return Logic4::Zero(64, false);
+      }
     } else {
       ReportHeapLimitIfExceeded();
       return Logic4::Zero(64, false);
@@ -599,11 +653,11 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
   };
   if (eff_src == ir::HvlKind::kQueue) {
     if (const auto* src = hvl_heap.GetQueue(src_h)) {
-      return clone_da(src, dst_fixed_bounds ? dst_fixed_bounds->first : 0,
+      return clone_da(src, true, dst_fixed_bounds ? dst_fixed_bounds->first : 0,
                       dst_fixed_bounds ? dst_fixed_bounds->second : false);
     }
   } else if (const auto* src = hvl_heap.GetDynArray(src_h)) {
-    return clone_da(src, dst_fixed_bounds ? dst_fixed_bounds->first : src->index_lo,
+    return clone_da(src, false, dst_fixed_bounds ? dst_fixed_bounds->first : src->index_lo,
                     dst_fixed_bounds ? dst_fixed_bounds->second : src->index_descending);
   }
   return rhs;
@@ -619,52 +673,53 @@ void Kernel::Impl::CommitCapturedContainerElemOut(const CapturedOutTarget& cap, 
   HvlValue hv = (rhs_str.has_value() && !cap.has_slice)
                     ? HvlValue::FromString(std::string(*rhs_str))
                     : HvlValue::FromLogic(rhs);
+  const auto prep_elem = [&](const auto& c, bool resize_scalar) -> HvlValue {
+    if (c.elem_kind == ir::HvlKind::kQueue || c.elem_kind == ir::HvlKind::kDynArray ||
+        c.elem_kind == ir::HvlKind::kAssocArray) {
+      return HvlValue::FromLogic(CloneContainerIfNeeded(
+          c.elem_kind, rhs_hvl_kind, rhs, c.elem_max_bound, std::nullopt, 0u,
+          c.elem_four_state ? std::optional<bool>(true) : std::nullopt));
+    }
+    return PrepareContainerElemWrite(c.elem_kind, c.elem_max_bound, c.elem_handle_offsets,
+                                     c.elem_handle_kinds, rhs_hvl_kind, rhs, c.elem_width,
+                                     c.elem_signed, resize_scalar);
+  };
+  const auto check_set = [&](const auto& c, size_t idx, const HvlValue& val) -> bool {
+    const auto [old_b, new_b] = c.SetBytesTransition(idx, val);
+    if (new_b > old_b && !CheckHeapBudget(new_b - old_b)) return false;
+    if (old_b > new_b) hvl_heap.ReleaseBytes(old_b - new_b);
+    return true;
+  };
   if (cap.hvl_kind == ir::HvlKind::kQueue) {
     if (auto* q = hvl_heap.GetQueue(cap.handle); q != nullptr) {
-      if (!cap.key_valid || cap.u64_pos > q->elems.size()) {
+      if (!cap.key_valid || cap.u64_pos > q->Size()) {
         EmitStdout("Warning: invalid queue write index\n");
-      } else if (cap.u64_pos < q->elems.size()) {
+      } else if (cap.u64_pos < q->Size()) {
         if (cap.has_slice) {
-          const Logic4 cur = q->elems[cap.u64_pos].bits.Resize(q->elem_width, q->elem_signed);
-          q->elems[cap.u64_pos] = HvlValue::FromLogic(
-              detail::ApplySliceWrite(cur, slice_rhs, cap.slice.lsb, cap.slice.width,
-                                      cap.slice.clip_lo, cap.slice.clip_hi));
+          const Logic4 cur = q->Get(cap.u64_pos).bits.Resize(q->elem_width, q->elem_signed);
+          HvlValue new_v = HvlValue::FromLogic(detail::ApplySliceWrite(
+              cur, slice_rhs, cap.slice.lsb, cap.slice.width, cap.slice.clip_lo,
+              cap.slice.clip_hi));
+          if (check_set(*q, cap.u64_pos, new_v)) q->Set(cap.u64_pos, std::move(new_v));
           return;
         }
         if (!hv.is_string) {
-          hv = PrepareContainerElemWrite(q->elem_kind, q->elem_max_bound, q->elem_handle_offsets,
-                                         q->elem_handle_kinds, rhs_hvl_kind, rhs, q->elem_width,
-                                         q->elem_signed, true);
+          hv = prep_elem(*q, true);
           q = hvl_heap.GetQueue(cap.handle);
-          if (q == nullptr || cap.u64_pos >= q->elems.size()) {
-            return;
-          }
+          if (q == nullptr || cap.u64_pos >= q->Size()) return;
         }
-        const auto old_size = HvlHeap::EstimateValueBytes(q->elems[cap.u64_pos]);
-        const auto new_size = HvlHeap::EstimateValueBytes(hv);
-        if (new_size > old_size && !CheckHeapBudget(new_size - old_size)) {
-          return;
-        }
-        if (old_size > new_size) {
-          hvl_heap.ReleaseBytes(old_size - new_size);
-        }
-        q->elems[cap.u64_pos] = std::move(hv);
+        if (!check_set(*q, cap.u64_pos, hv)) return;
+        q->Set(cap.u64_pos, std::move(hv));
       } else if (q->max_bound && cap.u64_pos >= q->max_bound) {
         EmitStdout(
             "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
       } else {
         if (!hv.is_string) {
-          hv = PrepareContainerElemWrite(q->elem_kind, q->elem_max_bound, q->elem_handle_offsets,
-                                         q->elem_handle_kinds, rhs_hvl_kind, rhs, q->elem_width,
-                                         q->elem_signed, true);
+          hv = prep_elem(*q, true);
           q = hvl_heap.GetQueue(cap.handle);
-          if (q == nullptr) {
-            return;
-          }
+          if (q == nullptr) return;
         }
-        if (CheckHeapBudget(HvlHeap::EstimateValueBytes(hv))) {
-          q->elems.push_back(std::move(hv));
-        }
+        if (CheckHeapBudget(q->PushDeltaBytes(hv))) q->PushBack(std::move(hv));
       }
     }
   } else if (cap.hvl_kind == ir::HvlKind::kDynArray ||
@@ -672,22 +727,18 @@ void Kernel::Impl::CommitCapturedContainerElemOut(const CapturedOutTarget& cap, 
     if (auto* da = hvl_heap.GetDynArray(cap.handle); da != nullptr && cap.key_valid) {
       if (const auto pos = da->ResolveIndex(cap.int_key); pos.has_value()) {
         if (cap.has_slice) {
-          const Logic4 cur = da->elems[*pos].bits.Resize(da->elem_width, da->elem_signed);
-          da->elems[*pos] = HvlValue::FromLogic(
-              detail::ApplySliceWrite(cur, slice_rhs, cap.slice.lsb, cap.slice.width,
-                                      cap.slice.clip_lo, cap.slice.clip_hi));
+          const Logic4 cur = da->Get(*pos).bits.Resize(da->elem_width, da->elem_signed);
+          HvlValue new_v = HvlValue::FromLogic(detail::ApplySliceWrite(
+              cur, slice_rhs, cap.slice.lsb, cap.slice.width, cap.slice.clip_lo,
+              cap.slice.clip_hi));
+          if (check_set(*da, *pos, new_v)) da->Set(*pos, std::move(new_v));
         } else {
           if (!hv.is_string) {
-            hv = PrepareContainerElemWrite(da->elem_kind, da->elem_max_bound,
-                                           da->elem_handle_offsets, da->elem_handle_kinds,
-                                           rhs_hvl_kind, rhs, da->elem_width, da->elem_signed,
-                                           false);
+            hv = prep_elem(*da, false);
             da = hvl_heap.GetDynArray(cap.handle);
-            if (da == nullptr || *pos >= da->elems.size()) {
-              return;
-            }
+            if (da == nullptr || *pos >= da->Size()) return;
           }
-          da->elems[*pos] = std::move(hv);
+          if (check_set(*da, *pos, hv)) da->Set(*pos, std::move(hv));
         }
       }
     }
@@ -699,9 +750,7 @@ void Kernel::Impl::CommitCapturedContainerElemOut(const CapturedOutTarget& cap, 
               ir::HvlKind::kDynArray, rhs_hvl_kind, rhs, 0u,
               std::pair{aa->elem_fixed_lo, aa->elem_fixed_descending}, 0u, aa->elem_four_state));
         } else {
-          hv = PrepareContainerElemWrite(aa->elem_kind, aa->elem_max_bound,
-                                         aa->elem_handle_offsets, aa->elem_handle_kinds,
-                                         rhs_hvl_kind, rhs, aa->elem_width, aa->elem_signed, false);
+          hv = prep_elem(*aa, false);
         }
         aa = hvl_heap.GetAssocArray(cap.handle);
         if (aa == nullptr) {

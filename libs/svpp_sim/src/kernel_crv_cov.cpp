@@ -601,18 +601,20 @@ void Kernel::Impl::SnapshotStdRandArrays(const ir::SimDesign& design, const Stat
     }
     if (lv.hvl_kind == ir::HvlKind::kQueue) {
       if (const auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
-        elems.reserve(q->elems.size());
-        for (const HvlValue& ev : q->elems) {
-          elems.push_back(ev.bits.Resize(ew, decl.elem_signed));
+        const size_t qn = q->Size();
+        elems.reserve(qn);
+        for (size_t k = 0u; k < qn; ++k) {
+          elems.push_back(q->Get(k).bits.Resize(ew, decl.elem_signed));
         }
       }
     } else if (lv.hvl_kind == ir::HvlKind::kAssocArray) {
       elems = SnapshotAssocArrayValues(hvl_heap, dh, ew, decl.elem_signed, re.std_target_names[i],
                                        nullptr);
     } else if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
-      elems.reserve(da->elems.size());
-      for (const HvlValue& ev : da->elems) {
-        elems.push_back(ev.bits.Resize(ew, decl.elem_signed));
+      const size_t dn = da->Size();
+      elems.reserve(dn);
+      for (size_t k = 0u; k < dn; ++k) {
+        elems.push_back(da->Get(k).bits.Resize(ew, decl.elem_signed));
       }
     }
     req.array_values.insert_or_assign(re.std_target_names[i], std::move(elems));
@@ -661,6 +663,7 @@ void Kernel::Impl::WritebackStdRandTargets(const ir::SimDesign& design, StateBuf
     }
     uint32_t dh = 0u;
     uint32_t qcap = 0u;
+    bool elem_4s = true;
     if (const auto* ll = std::get_if<ir::LocalLval>(&lv.target); ll != nullptr) {
       if (active_ref_bindings_ != nullptr && ll->slot < active_ref_bindings_->size() &&
           (*active_ref_bindings_)[ll->slot].has_value()) {
@@ -684,6 +687,7 @@ void Kernel::Impl::WritebackStdRandTargets(const ir::SimDesign& design, StateBuf
       }
       if (current_local_metas_ != nullptr && ll->slot < current_local_metas_->size()) {
         qcap = (*current_local_metas_)[ll->slot].queue_capacity;
+        elem_4s = (*current_local_metas_)[ll->slot].hvl_elem_four_state;
       }
     } else if (const auto* sl = std::get_if<ir::SignalLval>(&lv.target);
                sl != nullptr && sl->signal.IsValid()) {
@@ -692,6 +696,7 @@ void Kernel::Impl::WritebackStdRandTargets(const ir::SimDesign& design, StateBuf
       }
       if (sl->signal.Index() < design.signals.size()) {
         qcap = design.signals[sl->signal.Index()].queue_capacity;
+        elem_4s = design.signals[sl->signal.Index()].hvl_elem_four_state;
       }
     } else if (const auto* ofl = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target);
                ofl != nullptr && ofl->obj_expr != nullptr) {
@@ -708,43 +713,51 @@ void Kernel::Impl::WritebackStdRandTargets(const ir::SimDesign& design, StateBuf
           fit != cdef.field_index.end() && fit->second < obj->fields.size()) {
         dh = obj->fields[fit->second].AsHandle();
         qcap = cdef.fields[fit->second].queue_capacity;
+        elem_4s = cdef.fields[fit->second].four_state;
       } else {
         continue;
       }
     }
     if (lv.hvl_kind == ir::HvlKind::kQueue) {
       if (dh == 0u) {
-        dh = hvl_heap.AllocQueue(ew, decl.elem_signed, false, qcap);
+        dh = hvl_heap.AllocQueue(ew, decl.elem_signed, false, qcap, false, {}, 0u,
+                                 ir::HvlKind::kNone, {}, elem_4s);
         CommitBlockingLvalue(design, state, lv, Logic4::FromU64(64u, dh, false), target_locs, now,
                              current_proc_);
       }
       if (auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
-        q->elems.clear();
+        const uint64_t old_bytes = q->ElemBytes();
+        q->Clear();
         const size_t lim =
             (q->max_bound > 0u) ? std::min<size_t>(vals.size(), q->max_bound) : vals.size();
         for (size_t k = 0u; k < lim; ++k) {
-          q->elems.push_back(
-              HvlValue::FromLogic(vals[k].Resize(ew, decl.elem_signed).ToTwoState()));
+          q->PushBack(HvlValue::FromLogic(vals[k].Resize(ew, decl.elem_signed).ToTwoState()));
+        }
+        if (!hvl_heap.AdjustSlotBytes(old_bytes, q->ElemBytes())) {
+          ReportHeapLimitIfExceeded();
         }
       }
     } else if (lv.hvl_kind == ir::HvlKind::kAssocArray) {
       WriteAssocArrayValues(hvl_heap, dh, ew, decl.elem_signed, vals);
     } else {
       if (dh == 0u) {
-        dh = hvl_heap.AllocDynArray(ew, decl.elem_signed, false, 0u, false, decl.fixed_array_lo,
+        dh = hvl_heap.AllocDynArray(ew, decl.elem_signed, false, 0u, elem_4s, decl.fixed_array_lo,
                                     decl.fixed_array_descending);
         CommitBlockingLvalue(design, state, lv, Logic4::FromU64(64u, dh, false), target_locs, now,
                              current_proc_);
       }
       if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
+        const uint64_t old_bytes = da->ElemBytes();
         const size_t lim = (!decl.is_dynamic_array && decl.fixed_array_size > 0u)
                                ? std::min<size_t>(vals.size(), decl.fixed_array_size)
                                : vals.size();
-        da->elems.clear();
-        da->elems.reserve(lim);
+        da->Clear();
+        da->Reserve(lim);
         for (size_t k = 0u; k < lim; ++k) {
-          da->elems.push_back(
-              HvlValue::FromLogic(vals[k].Resize(ew, decl.elem_signed).ToTwoState()));
+          da->PushBack(HvlValue::FromLogic(vals[k].Resize(ew, decl.elem_signed).ToTwoState()));
+        }
+        if (!hvl_heap.AdjustSlotBytes(old_bytes, da->ElemBytes())) {
+          ReportHeapLimitIfExceeded();
         }
       }
     }

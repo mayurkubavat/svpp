@@ -58,16 +58,15 @@ bool EnsureOrPromoteSliceContainer(ImplT& impl, const ir::SimDesign& d, StateBuf
                   ? std::max<uint32_t>(lv.width, static_cast<uint32_t>(*sl_lsb) + tgt.slice->width)
                   : (lv.width ? lv.width : 32u));
   if (!h) {
+    const bool e4s = has_sl || lv.four_state;
     const uint32_t nh =
         (tgt.kind == ir::HvlKind::kAssocArray)
             ? impl.hvl_heap.AllocAssocArray(ew, !is_h && lv.is_signed, kv_str, eh, false, {}, estr,
-                                            0u, ek, {}, 0u, true, lv.four_state)
+                                            0u, ek, {}, 0u, true, e4s)
             : impl.hvl_heap.AllocQueue(ew, !is_h && lv.is_signed, estr, 0u, eh, {}, 0u, ek, {},
-                                       lv.four_state);
-    if (!nh)
-      return impl.ReportHeapLimitIfExceeded(), false;
-    if (!impl.TryWriteBackSliceHandle(d, st, *tgt.handle_expr, nh, locs, now, drv))
-      return true;
+                                       e4s);
+    if (!nh) return impl.ReportHeapLimitIfExceeded(), false;
+    if (!impl.TryWriteBackSliceHandle(d, st, *tgt.handle_expr, nh, locs, now, drv)) return true;
     h = nh;
   }
   auto promote = [&](auto* slot) {
@@ -119,38 +118,35 @@ bool EnsureOrPromoteSliceContainer(ImplT& impl, const ir::SimDesign& d, StateBuf
           else
             ok = false;
         };
-        for (const auto& s : d.signals)
-          scan(s);
+        for (const auto& s : d.signals) scan(s);
         for (const auto& a : d.arrays)
           if (a.hvl_elem_kind == ir::HvlKind::kNone && a.elem_width == ew) {
-            if (a.embedded_handle_offsets.empty())
-              plain = true;
+            if (a.embedded_handle_offsets.empty()) plain = true;
             else {
               ok = false;
-              for (uint32_t o : a.embedded_handle_offsets)
-                add_off(o, ir::HvlKind::kNone);
+              for (uint32_t o : a.embedded_handle_offsets) add_off(o, ir::HvlKind::kNone);
             }
           }
-        for (const auto& p : d.processes)
-          for (const auto& m : d.ProcessLocals(p))
-            scan(m);
-        for (const auto& sp : d.subprograms)
-          for (const auto& m : sp.locals)
-            scan(m);
-        for (const auto& cd : d.classes)
-          for (const auto& f : cd.fields)
-            if (!f.is_array)
-              scan(f);
+        for (const auto& p : d.processes) for (const auto& m : d.ProcessLocals(p)) scan(m);
+        for (const auto& sp : d.subprograms) for (const auto& m : sp.locals) scan(m);
+        for (const auto& cd : d.classes) for (const auto& f : cd.fields) if (!f.is_array) scan(f);
         std::ranges::sort(slot->elem_handle_offsets);
         if (!plain && ok && !uk.empty() && uo == slot->elem_handle_offsets)
           slot->elem_handle_kinds = std::move(uk);
       }
     }
   };
-  if (tgt.kind == ir::HvlKind::kAssocArray)
+  if (tgt.kind == ir::HvlKind::kAssocArray) {
     promote(impl.hvl_heap.GetAssocArray(h));
-  else
-    promote(impl.hvl_heap.GetQueue(h));
+  } else if (auto* q = impl.hvl_heap.GetQueue(h)) {
+    promote(q);
+    if (q->IsPacked() && q->ExpectedPackedKind() != q->GetPackedKind()) {
+      const uint64_t old_b = q->ElemBytes();
+      q->InitPackedStorage();
+      if (!impl.hvl_heap.AdjustSlotBytes(old_b, q->ElemBytes()))
+        return impl.ReportHeapLimitIfExceeded(), false;
+    }
+  }
   return true;
 }
 

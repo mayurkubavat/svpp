@@ -91,9 +91,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
           if (seq == nullptr)
             return false;
           const uint32_t ew = std::max<uint32_t>(1u, seq->elem_width);
-          elems.reserve(seq->elems.size());
-          for (const HvlValue& ev : seq->elems)
-            elems.push_back(ev.bits.Resize(ew, seq->elem_signed));
+          const size_t sn = seq->Size();
+          elems.reserve(sn);
+          for (size_t k = 0u; k < sn; ++k)
+            elems.push_back(seq->Get(k).bits.Resize(ew, seq->elem_signed));
           return true;
         };
         auto copy_assoc = [&]() {
@@ -414,10 +415,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
                 return;
               }
               const size_t dim_sz = fm.unpacked_dims[dim_idx].fixed_size;
-              const size_t limit = std::min<size_t>(da->elems.size(), dim_sz);
+              const size_t limit = std::min<size_t>(da->Size(), dim_sz);
               if (dim_idx + 1u == fm.unpacked_dims.size()) {
                 for (size_t k = 0u; k < limit; ++k) {
-                  if (const uint32_t sub_raw = da->elems[k].AsHandle(); sub_raw != 0u) {
+                  if (const uint32_t sub_raw = da->GetHandle(k); sub_raw != 0u) {
                     children.push_back(ChildHandle{
                         ObjectId(sub_raw),
                         fmt::format("{}__elem_{}", field_prefix, base_idx * dim_sz + k),
@@ -426,15 +427,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
                 }
               } else {
                 for (size_t k = 0u; k < limit; ++k) {
-                  self_w(self_w, da->elems[k].AsHandle(), dim_idx + 1u, base_idx * dim_sz + k);
+                  self_w(self_w, da->GetHandle(k), dim_idx + 1u, base_idx * dim_sz + k);
                 }
               }
             };
             walk_objs(walk_objs, ah, 0u, 0u);
           } else if (fm.hvl_kind == ir::HvlKind::kQueue) {
             if (const auto* q = hvl_heap.GetQueue(ah); q != nullptr) {
-              for (size_t idx = 0; idx < q->elems.size(); ++idx) {
-                if (const uint32_t sub_raw = q->elems[idx].AsHandle(); sub_raw != 0u) {
+              for (size_t idx = 0; idx < q->Size(); ++idx) {
+                if (const uint32_t sub_raw = q->GetHandle(idx); sub_raw != 0u) {
                   children.push_back(ChildHandle{
                       ObjectId(sub_raw), fmt::format("{}__elem_{}", field_prefix, idx),
                       handle_active_rand});
@@ -442,8 +443,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
               }
             }
           } else if (const auto* da = hvl_heap.GetDynArray(ah); da != nullptr) {
-            for (size_t idx = 0; idx < da->elems.size(); ++idx) {
-              if (const uint32_t sub_raw = da->elems[idx].AsHandle(); sub_raw != 0u) {
+            for (size_t idx = 0; idx < da->Size(); ++idx) {
+              if (const uint32_t sub_raw = da->GetHandle(idx); sub_raw != 0u) {
                 children.push_back(ChildHandle{
                     ObjectId(sub_raw), fmt::format("{}__elem_{}", field_prefix, idx),
                     handle_active_rand});

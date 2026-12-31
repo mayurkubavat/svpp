@@ -453,8 +453,9 @@ endmodule
 )sv");
   ASSERT_TRUE(design.has_value()) << design.error().Format();
   // The two declarations and the clone require three queue slots. Only
-  // one element of the copy fits in the budget after filling the source.
-  constexpr uint64_t budget = 3 * sizeof(svpp::sim::QueueSlot) + 33 * sizeof(svpp::sim::HvlValue);
+  // one element of the copy fits in the budget after filling the source
+  // (2-state `int[$]` queues use packed 4-byte elements).
+  constexpr uint64_t budget = 3 * sizeof(svpp::sim::QueueSlot) + 33 * sizeof(uint32_t);
   RunOptions opts;
   opts.max_mem_bytes_override = budget;
   Kernel kernel(*design, opts);

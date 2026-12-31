@@ -224,13 +224,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
   };
   if (rd.kind == ir::HvlKind::kQueue) {
     if (const QueueSlot* q = LookupPreponedQueue(state, h, allow_prep); q != nullptr) {
-      const size_t pos = kv.logic.ToU64().value_or(q->elems.size());
-      if (pos < q->elems.size()) {
-        const HvlValue& e = q->elems[pos];
+      const size_t pos = kv.logic.ToU64().value_or(q->Size());
+      if (pos < q->Size()) {
+        const HvlValue e = q->Get(pos);
         if (can_lazy_create && e.AsHandle() == 0u) {
           return create(*q, q->elem_string, [&](HvlValue value) {
-            if (auto* mut_q = hvl_heap.GetQueue(h); mut_q != nullptr && pos < mut_q->elems.size()) {
-              mut_q->elems[pos] = std::move(value);
+            if (auto* mut_q = hvl_heap.GetQueue(h); mut_q != nullptr && pos < mut_q->Size()) {
+              mut_q->Set(pos, std::move(value));
             }
           });
         }
@@ -247,11 +247,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
         const auto raw_idx =
             static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
         if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
-          const HvlValue& e = da->elems[*pos];
+          const HvlValue e = da->Get(*pos);
           if (can_lazy_create && e.AsHandle() == 0u) {
             return create(*da, da->elem_string, [&](HvlValue value) {
-              if (auto* da2 = hvl_heap.GetDynArray(h); da2 != nullptr && *pos < da2->elems.size()) {
-                da2->elems[*pos] = std::move(value);
+              if (auto* da2 = hvl_heap.GetDynArray(h); da2 != nullptr && *pos < da2->Size()) {
+                da2->Set(*pos, std::move(value));
               }
             });
           }
@@ -349,46 +349,61 @@ void Kernel::Impl::CommitHvlContainerIndexWrite(
   HvlValue hv = (rhs_str.has_value() && !slice_lsb.has_value())
                     ? HvlValue::FromString(std::string(*rhs_str))
                     : HvlValue::FromLogic(rhs);
+  const auto prep_elem = [&](const auto& c, bool resize_scalar) -> HvlValue {
+    if (c.elem_kind == ir::HvlKind::kQueue || c.elem_kind == ir::HvlKind::kDynArray ||
+        c.elem_kind == ir::HvlKind::kAssocArray) {
+      return HvlValue::FromLogic(CloneContainerIfNeeded(
+          c.elem_kind, rhs_hvl_kind, rhs, c.elem_max_bound, std::nullopt, 0u,
+          c.elem_four_state ? std::optional<bool>(true) : std::nullopt));
+    }
+    return PrepareContainerElemWrite(c.elem_kind, c.elem_max_bound, c.elem_handle_offsets,
+                                     c.elem_handle_kinds, rhs_hvl_kind, rhs, c.elem_width,
+                                     c.elem_signed, resize_scalar);
+  };
+  const auto check_set = [&](const auto& c, size_t idx, const HvlValue& val) -> bool {
+    const auto [old_b, new_b] = c.SetBytesTransition(idx, val);
+    if (new_b > old_b && !CheckHeapBudget(new_b - old_b))
+      return false;
+    if (old_b > new_b)
+      hvl_heap.ReleaseBytes(old_b - new_b);
+    return true;
+  };
   if (target_kind == ir::HvlKind::kQueue) {
     if (auto* q = hvl_heap.GetQueue(h)) {
       const auto pos = kv.logic.ToU64();
-      if (!pos || *pos > q->elems.size()) {
+      if (!pos || *pos > q->Size()) {
         EmitStdout("Warning: invalid queue write index\n");
-      } else if (*pos < q->elems.size()) {
+      } else if (*pos < q->Size()) {
         if (slice_lsb.has_value()) {
-          const Logic4 cur = q->elems[*pos].bits.Resize(q->elem_width, q->elem_signed);
-          q->elems[*pos] = HvlValue::FromLogic(ApplySliceWrite(
+          const Logic4 cur = q->Get(*pos).bits.Resize(q->elem_width, q->elem_signed);
+          HvlValue new_v = HvlValue::FromLogic(ApplySliceWrite(
               cur, slice_rhs, *slice_lsb, slice_width, slice_clip.first, slice_clip.second));
+          if (check_set(*q, *pos, new_v))
+            q->Set(*pos, std::move(new_v));
           return;
         }
         if (!hv.is_string) {
-          hv = PrepareContainerElemWrite(q->elem_kind, q->elem_max_bound, q->elem_handle_offsets,
-                                         q->elem_handle_kinds, rhs_hvl_kind, rhs, q->elem_width,
-                                         q->elem_signed, true);
+          hv = prep_elem(*q, true);
           q = hvl_heap.GetQueue(h);
-          if (q == nullptr || *pos >= q->elems.size())
+          if (q == nullptr || *pos >= q->Size())
             return;
         }
-        const auto old_size = HvlHeap::EstimateValueBytes(q->elems[*pos]);
-        const auto new_size = HvlHeap::EstimateValueBytes(hv);
-        if (new_size > old_size && !CheckHeapBudget(new_size - old_size))
+        if (!check_set(*q, *pos, hv))
           return;
-        if (old_size > new_size)
-          hvl_heap.ReleaseBytes(old_size - new_size);
-        q->elems[*pos] = std::move(hv);
+        q->Set(*pos, std::move(hv));
       } else if (q->max_bound && *pos >= q->max_bound) {
         EmitStdout(
             "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
-      } else if (CheckHeapBudget(HvlHeap::EstimateValueBytes(hv))) {
+      } else {
         if (!hv.is_string) {
-          hv = PrepareContainerElemWrite(q->elem_kind, q->elem_max_bound, q->elem_handle_offsets,
-                                         q->elem_handle_kinds, rhs_hvl_kind, rhs, q->elem_width,
-                                         q->elem_signed, true);
+          hv = prep_elem(*q, true);
           q = hvl_heap.GetQueue(h);
           if (q == nullptr)
             return;
         }
-        q->elems.push_back(std::move(hv));
+        if (CheckHeapBudget(q->PushDeltaBytes(hv))) {
+          q->PushBack(std::move(hv));
+        }
       }
     }
   } else if (target_kind == ir::HvlKind::kDynArray || target_kind == ir::HvlKind::kFixedArrayRef) {
@@ -399,19 +414,20 @@ void Kernel::Impl::CommitHvlContainerIndexWrite(
           static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
       if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
         if (slice_lsb.has_value()) {
-          const Logic4 cur = da->elems[*pos].bits.Resize(da->elem_width, da->elem_signed);
-          da->elems[*pos] = HvlValue::FromLogic(ApplySliceWrite(
+          const Logic4 cur = da->Get(*pos).bits.Resize(da->elem_width, da->elem_signed);
+          HvlValue new_v = HvlValue::FromLogic(ApplySliceWrite(
               cur, slice_rhs, *slice_lsb, slice_width, slice_clip.first, slice_clip.second));
+          if (check_set(*da, *pos, new_v))
+            da->Set(*pos, std::move(new_v));
         } else {
           if (!hv.is_string) {
-            hv = PrepareContainerElemWrite(
-                da->elem_kind, da->elem_max_bound, da->elem_handle_offsets, da->elem_handle_kinds,
-                rhs_hvl_kind, rhs, da->elem_width, da->elem_signed, false);
+            hv = prep_elem(*da, false);
             da = hvl_heap.GetDynArray(h);
-            if (da == nullptr || *pos >= da->elems.size())
+            if (da == nullptr || *pos >= da->Size())
               return;
           }
-          da->elems[*pos] = std::move(hv);
+          if (check_set(*da, *pos, hv))
+            da->Set(*pos, std::move(hv));
         }
       }
     }
@@ -423,9 +439,7 @@ void Kernel::Impl::CommitHvlContainerIndexWrite(
               ir::HvlKind::kDynArray, rhs_hvl_kind, rhs, 0u,
               std::pair{aa->elem_fixed_lo, aa->elem_fixed_descending}, 0u, aa->elem_four_state));
         } else {
-          hv = PrepareContainerElemWrite(aa->elem_kind, aa->elem_max_bound, aa->elem_handle_offsets,
-                                         aa->elem_handle_kinds, rhs_hvl_kind, rhs, aa->elem_width,
-                                         aa->elem_signed, false);
+          hv = prep_elem(*aa, false);
         }
         aa = hvl_heap.GetAssocArray(h);
         if (aa == nullptr)
@@ -552,8 +566,8 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
   if (rkind == ir::HvlKind::kDynArray) {
     if (node.method == "delete" && !IsConstRefExpr(node.receiver.get())) {
       if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-        for (const HvlValue& e : da->elems) hvl_heap.ReleaseBytes(HvlHeap::EstimateValueBytes(e));
-        da->elems.clear();
+        hvl_heap.ReleaseBytes(da->ElemBytes());
+        da->Clear();
       }
     }
     return;

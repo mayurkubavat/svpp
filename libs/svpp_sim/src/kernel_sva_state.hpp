@@ -74,6 +74,47 @@ struct SvaSampledSnapshot {
 
 using SvaHistoryRing = std::deque<std::shared_ptr<const SvaSampledSnapshot>>;
 
+/// Static fast-path shape classification for a single-clock concurrent SVA monitor.
+enum class SvaFastKind : uint8_t {
+  kNone = 0,            ///< General SVA engine (multi-cycle, local vars, `$past`, etc.).
+  kBoolProp,            ///< Single-cycle `kSequence(kBool)` property.
+  kOverlapBoolImpl,     ///< Single-cycle `kBool |-> kSequence(kBool)` implication.
+  kNonOverlapBoolImpl,  ///< 1-cycle-deferred `kBool |=> kSequence(kBool)` (weak RHS).
+};
+
+/// Precomputed static fast-path metadata for one `ir::SimConcurrentAssert`.
+struct SvaFastMeta {
+  SvaFastKind kind = SvaFastKind::kNone;
+  bool disable_fast = false;         ///< `disable_iff` is non-null and `IsFast4PureExpr`.
+  bool pass_action_mutates = false;  ///< `pass_stmt` may mutate live state or assertion control.
+  bool fail_action_mutates = false;  ///< `fail_stmt` may mutate live state or assertion control.
+  const ir::IrExpr* disable_expr = nullptr;
+  const ir::IrExpr* ante_expr = nullptr;    ///< Boolean expression (sole expr for `kBoolProp`).
+  const ir::IrExpr* conseq_expr = nullptr;  ///< Consequent boolean expression (`|->`/`|=>`).
+};
+
+/// Compact 16-byte staged outcome written by a read-only parallel SVA worker for
+/// one tick slot and committed deterministically on the coordinator thread.
+struct alignas(16) StagedSvaOutcome {
+  enum class FreshOutcome : uint8_t {
+    kNone = 0,
+    kPass,
+    kFail,
+    kVacuousPass,
+    kSpawnPendingNonOverlap,
+  };
+
+  uint32_t pending_start_cycle = 0;
+  FreshOutcome fresh = FreshOutcome::kNone;
+  bool evaluated = false;
+  bool disabled = false;
+  bool disabled_aborted_pending = false;
+  bool resolved_pending = false;
+  bool pending_passed = false;
+};
+static_assert(sizeof(StagedSvaOutcome) == 16,
+              "StagedSvaOutcome must be 16 bytes so 8 slots align to a 128B cache line");
+
 /// SVA monitor, attempt, sampled-history, and assertion statistics state
 /// composed directly into `Kernel::Impl`.
 struct SvaRuntimeState {
@@ -92,6 +133,7 @@ struct SvaRuntimeState {
     const ir::IrStmt* expect_stmt = nullptr;
     std::optional<uint64_t> skip_tick_time;
     SvaPropRuntimePtr root;
+    bool is_fast_nonoverlap = false;
   };
 
   struct SvaMonitorState {
@@ -138,6 +180,8 @@ struct SvaRuntimeState {
   std::vector<std::vector<uint32_t>> sva_by_async_abort_array;
   std::vector<uint32_t> pending_sva_ticks;
   std::vector<uint8_t> pending_sva_tick_queued_;
+  std::vector<uint8_t> sva_fast_slot_eligible_;
+  std::vector<StagedSvaOutcome> sva_staged_outcomes_;
   std::vector<ir::SvaClockEvent> fired_sva_clocks;
   std::vector<QueuedSvaMatchCall> pending_sva_match_calls;
   const SvaHistoryRing* active_sva_history_ = nullptr;
