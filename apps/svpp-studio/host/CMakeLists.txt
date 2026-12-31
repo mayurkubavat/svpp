@@ -18,7 +18,7 @@ set(SVPP_STUDIO_HOST_SOURCES
   copilot_tools.cpp
 )
 if(NOT (APPLE AND SVPP_MAS_SANDBOX))
-  list(APPEND SVPP_STUDIO_HOST_SOURCES driver_server.cpp)
+  list(APPEND SVPP_STUDIO_HOST_SOURCES driver_server.cpp driver_server_http.cpp)
 endif()
 
 add_library(svpp_studio_core STATIC ${SVPP_STUDIO_HOST_SOURCES})

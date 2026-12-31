@@ -58,6 +58,7 @@ add_library(
   src/kernel_scan.cpp
   src/kernel_stmt.cpp
   src/kernel_stmt_exec.cpp
+  src/kernel_intra_delay.cpp
   src/kernel_xprop.cpp
   src/kernel_xprop_eval.cpp
   src/kernel_xprop_ext.cpp

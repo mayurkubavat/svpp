@@ -433,27 +433,7 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
     const ProcessId pid(pi);
     trace_locals_with_metas(pr.locals, pr.shared_local_cells, ActiveLocalMetasForProc(design, pid));
 
-    const std::vector<ir::LocalSlotMeta>* prev_frame_metas = nullptr;
-    if (pi < design.processes.size()) {
-      prev_frame_metas = &design.ProcessLocals(design.processes[pi]);
-    } else if (pr.origin_subprogram_id.has_value() &&
-               *pr.origin_subprogram_id < design.subprograms.size()) {
-      prev_frame_metas = &design.subprograms[*pr.origin_subprogram_id].locals;
-    } else {
-      ProcessId anc = pr.parent_proc;
-      for (size_t hops = 0u; anc.IsValid() && anc.Index() < procs.size() && hops < procs.size();
-           ++hops, anc = procs[anc.Index()].parent_proc) {
-        if (anc.Index() < design.processes.size()) {
-          prev_frame_metas = &design.ProcessLocals(design.processes[anc.Index()]);
-          break;
-        }
-        if (procs[anc.Index()].origin_subprogram_id.has_value() &&
-            *procs[anc.Index()].origin_subprogram_id < design.subprograms.size()) {
-          prev_frame_metas = &design.subprograms[*procs[anc.Index()].origin_subprogram_id].locals;
-          break;
-        }
-      }
-    }
+    const std::vector<ir::LocalSlotMeta>* prev_frame_metas = RootLocalMetasForProc(design, pi);
     for (const ExecFrame& fr : pr.frames) {
       if (fr.payload != nullptr) {
         const TaskCallPayload& tp = *fr.payload;
@@ -466,8 +446,7 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
             mark_queue(rb_opt->queue_handle, true);
         auto trace_cap = [&](auto&& self, const CapturedOutTarget& cap) -> void {
           if (cap.kind == CapturedOutTarget::Kind::kConcat) {
-            for (const CapturedOutTarget& p : cap.parts)
-              self(self, p);
+            for (const CapturedOutTarget& p : cap.parts) self(self, p);
           } else if (cap.kind == CapturedOutTarget::Kind::kObjField) {
             const auto* ofl =
                 cap.orig ? ir::GetBoxedIf<ir::ObjFieldLval>(cap.orig->target) : nullptr;
@@ -475,18 +454,16 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
                 (ofl && ofl->obj_expr &&
                  std::holds_alternative<ir::ScopeHandleIrExpr>(ofl->obj_expr->node)) ||
                 cap.hvl_kind == ir::HvlKind::kVirtualInterface;
-            if (cap.handle > 0u && !is_scope)
-              mark_object(cap.handle);
+            if (cap.handle > 0u && !is_scope) mark_object(cap.handle);
           } else if (cap.kind == CapturedOutTarget::Kind::kStringChar) {
-            if (cap.handle > 0u)
-              mark_object(cap.handle);
+            if (cap.handle > 0u) mark_object(cap.handle);
           } else if (cap.kind == CapturedOutTarget::Kind::kHvlContainerElem && cap.handle > 0u) {
-            if (cap.hvl_kind == ir::HvlKind::kQueue) {
+            if (cap.hvl_kind == ir::HvlKind::kQueue)
               mark_queue(cap.handle, true);
-            } else if (cap.hvl_kind == ir::HvlKind::kDynArray ||
-                       cap.hvl_kind == ir::HvlKind::kFixedArrayRef) {
+            else if (cap.hvl_kind == ir::HvlKind::kDynArray ||
+                     cap.hvl_kind == ir::HvlKind::kFixedArrayRef)
               mark_dyn_array(cap.handle, true);
-            } else if (cap.hvl_kind == ir::HvlKind::kAssocArray) {
+            else if (cap.hvl_kind == ir::HvlKind::kAssocArray) {
               mark_assoc_array(cap.handle, true, true);
               if (!cap.key_is_str && cap.key_valid && cap.int_key > 0 &&
                   std::cmp_less_equal(cap.int_key, UINT32_MAX))
@@ -495,8 +472,36 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
           }
         };
         for (const auto& cap_opt : tp.captured_out_targets)
-          if (cap_opt.has_value())
-            trace_cap(trace_cap, *cap_opt);
+          if (cap_opt.has_value()) trace_cap(trace_cap, *cap_opt);
+        if (tp.blocking_intra_delay != nullptr) {
+          const PendingBlockingIntraDelay& bd = *tp.blocking_intra_delay;
+          if (bd.kind == PendingBlockingIntraDelay::Kind::kWholeArray) {
+            if (bd.whole_arr.IsValid() && bd.whole_arr.Index() < design.arrays.size()) {
+              const ir::SimArray& arr = design.arrays[bd.whole_arr.Index()];
+              const auto* aoffs =
+                  arr.embedded_handle_offsets.empty() ? nullptr : &arr.embedded_handle_offsets;
+              for (const Logic4& ev : bd.array_snap) {
+                if (detail::IsGcTracedHvlKind(arr.hvl_elem_kind))
+                  mark_typed_handle(arr.hvl_elem_kind, ev, true, true, aoffs);
+                else if (aoffs != nullptr)
+                  mark_embedded_handles(ev, *aoffs);
+              }
+            } else {
+              for (const Logic4& ev : bd.array_snap) mark_wide_or_conservative(ev);
+            }
+          } else {
+            trace_cap(trace_cap, bd.target);
+            const ir::HvlKind eff_hk =
+                detail::IsGcTracedHvlKind(bd.rhs_hvl_kind)
+                    ? bd.rhs_hvl_kind
+                    : (bd.target.orig ? bd.target.orig->hvl_kind : ir::HvlKind::kNone);
+            if (detail::IsGcTracedHvlKind(eff_hk))
+              mark_typed_handle(eff_hk, bd.rhs_val, true, true,
+                                known_embedded_offsets.empty() ? nullptr : &known_embedded_offsets);
+            else
+              mark_wide_or_conservative(bd.rhs_val);
+          }
+        }
       }
       if (fr.kind == ExecFrame::Kind::kTaskCall && fr.subprogram_id < design.subprograms.size())
         prev_frame_metas = &design.subprograms[fr.subprogram_id].locals;

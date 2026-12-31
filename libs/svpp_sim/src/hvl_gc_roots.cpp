@@ -143,6 +143,32 @@ void Kernel::Impl::RebuildGcHvlProcs(const ir::SimDesign& design) {
   }
 }
 
+const std::vector<ir::LocalSlotMeta>* Kernel::Impl::RootLocalMetasForProc(
+    const ir::SimDesign& design, uint32_t proc_idx) const {
+  if (proc_idx >= procs.size()) {
+    return nullptr;
+  }
+  const ProcRuntime& pr = procs[proc_idx];
+  if (proc_idx < design.processes.size()) {
+    return &design.ProcessLocals(design.processes[proc_idx]);
+  }
+  if (pr.origin_subprogram_id.has_value() && *pr.origin_subprogram_id < design.subprograms.size()) {
+    return &design.subprograms[*pr.origin_subprogram_id].locals;
+  }
+  ProcessId anc = pr.parent_proc;
+  for (size_t hops = 0u; anc.IsValid() && anc.Index() < procs.size() && hops < procs.size();
+       ++hops, anc = procs[anc.Index()].parent_proc) {
+    if (anc.Index() < design.processes.size()) {
+      return &design.ProcessLocals(design.processes[anc.Index()]);
+    }
+    if (procs[anc.Index()].origin_subprogram_id.has_value() &&
+        *procs[anc.Index()].origin_subprogram_id < design.subprograms.size()) {
+      return &design.subprograms[*procs[anc.Index()].origin_subprogram_id].locals;
+    }
+  }
+  return nullptr;
+}
+
 HvlGcStats Kernel::CollectGarbage() {
   return (impl_->sync_call_depth > 0u) ? impl_->hvl_heap.GcStats() : impl_->CollectGarbageNow();
 }

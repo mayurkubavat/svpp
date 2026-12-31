@@ -427,7 +427,25 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     std::vector<CapturedOutTarget> parts;
   };
 
-  /// Cold out-of-line payload owned by `ExecFrame` only for `kTaskCall` and `kDpiTaskResume`.
+  /// Out-of-line state for a suspended blocking intra-assignment delay (`= #d`, IEEE §9.4.5).
+  struct PendingBlockingIntraDelay {
+    enum class Kind : uint8_t {
+      kLval = 0,
+      kWholeArray = 1,
+    };
+    Kind kind = Kind::kLval;
+    CapturedOutTarget target;
+    Logic4 rhs_val;
+    std::string rhs_str;
+    bool rhs_is_string = false;
+    bool is_stream_rhs = false;
+    ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone;
+    ArrayId whole_arr = ArrayId::Invalid();
+    std::vector<Logic4> array_snap;
+  };
+
+  /// Cold out-of-line payload owned by `ExecFrame` for `kTaskCall`, `kDpiTaskResume`, and
+  /// `kBlockingIntraDelay`.
   struct TaskCallPayload {
     const std::vector<std::optional<ir::IrLvalue>>* out_lvals = nullptr;
     std::vector<std::optional<CapturedOutTarget>> captured_out_targets;  ///< Call-entry targets.
@@ -437,7 +455,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     std::shared_ptr<DpiTaskFiberSession> dpi_fiber;
     std::vector<DpiArgVal> dpi_export_result_args;
     DpiArgVal dpi_export_result_ret;
-    ObjectId saved_this = ObjectId::Invalid();  ///< Caller `this` handle restored.
+    std::unique_ptr<PendingBlockingIntraDelay> blocking_intra_delay;  ///< Pending `= #d` commit.
+    ObjectId saved_this = ObjectId::Invalid();                        ///< Caller `this` restored.
     uint32_t dpi_export_sub_id = 0;
     int32_t prev_task_frame_idx = -1;  ///< Previous enclosing `kTaskCall` frame index.
   };
@@ -455,13 +474,14 @@ struct Kernel::Impl : detail::SvaRuntimeState,
       kTaskCall,
       kCycleDelay,
       kDpiTaskResume,
+      kBlockingIntraDelay,
     };
     Kind kind = Kind::kStmt;
     uint32_t subprogram_id = 0;  ///< For `kTaskCall` or `kDpiTaskResume` (import subprogram ID).
     const ir::IrStmt* stmt = nullptr;
     size_t index = 0;       ///< Next statement index in block/task, or phase in `For`/`While`.
     int64_t remaining = 0;  ///< Remaining count for `Repeat` or `CycleDelay` (`##N`).
-    std::unique_ptr<TaskCallPayload> payload;  ///< Cold payload for `kTaskCall`/`kDpiTaskResume`.
+    std::unique_ptr<TaskCallPayload> payload;  ///< Cold payload for task/DPI/intra-delay frames.
     SignalId cycle_clk = SignalId::Invalid();
     ir::IrEdge cycle_edge = ir::IrEdge::kPosedge;
 
@@ -2129,8 +2149,22 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   [[nodiscard]] std::vector<uint32_t>* ResolveRefSharedCells(const RefBinding& rb);
   const std::vector<ir::LocalSlotMeta>* ActiveLocalMetasForProc(const ir::SimDesign& design,
                                                                 ProcessId pid) const;
+  const std::vector<ir::LocalSlotMeta>* RootLocalMetasForProc(const ir::SimDesign& design,
+                                                              uint32_t proc_idx) const;
   Status RunProceduralProcess(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
                               uint64_t now, const std::filesystem::path& work_dir);
+  void ExecAssignStmt(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                      const ir::IrStmt* cur_stmt, const ir::AssignIrStmt& node, uint64_t now,
+                      bool& suspended);
+  [[nodiscard]] CapturedOutTarget CaptureBlockingIntraDelayTarget(const ir::SimDesign& design,
+                                                                  StateBuffer& state,
+                                                                  const ir::IrLvalue& lhs,
+                                                                  ProcessId pid, uint64_t now);
+  void SuspendBlockingIntraDelay(ProcessId pid, const ir::IrStmt* cur_stmt,
+                                 std::unique_ptr<PendingBlockingIntraDelay> pend,
+                                 uint64_t delay_ticks, uint64_t now, bool& suspended);
+  void FinishBlockingIntraDelayFrame(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
+                                     uint64_t now);
   Status StepProceduralStmt(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
                             const ir::IrStmt* cur_stmt, uint64_t now,
                             const std::filesystem::path& work_dir, bool& suspended);
@@ -2348,7 +2382,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   [[nodiscard]] static Status ReadExtendedCheckpointSectionStaged(void* reader_ptr,
                                                                   const void* stbl_ptr,
                                                                   const ir::SimDesign& design,
-                                                                  StagedCheckpoint& staged);
+                                                                  StagedCheckpoint& staged,
+                                                                  uint32_t ckpt_version);
   static void ReconstructLegacyWaitKinds(StagedCheckpoint& staged) noexcept;
 
   // X-Propagation engine (`kernel_xprop*.cpp`)

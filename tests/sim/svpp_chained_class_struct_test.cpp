@@ -1170,7 +1170,7 @@ endmodule
   }
   auto meta = svpp::sim::InspectCheckpoint(tmp_path);
   ASSERT_TRUE(meta.has_value()) << meta.error().Format();
-  EXPECT_EQ(meta->version, 6u);
+  EXPECT_GE(meta->version, 6u);
   {
     Kernel k2(*design);
     ASSERT_TRUE(k2.LoadCheckpoint(tmp_path).has_value());

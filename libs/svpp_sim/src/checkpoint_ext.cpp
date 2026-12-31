@@ -41,6 +41,36 @@ void Kernel::Impl::WriteExtendedCheckpointSection(void* writer_ptr, const void* 
   const auto& stbl = *static_cast<const ckpt_detail::StmtPointerTable*>(stbl_ptr);
   const Kernel::Impl& impl = *this;
 
+  auto write_captured_target = [&](auto&& self, const CapturedOutTarget& cap) -> void {
+    w.U8(static_cast<uint8_t>(cap.kind));
+    w.U32(cap.sig.raw);
+    w.U32(cap.arr.raw);
+    w.U32(cap.slot);
+    w.U32(cap.linear_idx);
+    w.U32(cap.handle);
+    w.U8(static_cast<uint8_t>(cap.hvl_kind));
+    w.I64(cap.int_key);
+    w.U64(cap.u64_pos);
+    w.Str(cap.str_key);
+    w.Bool(cap.key_is_str);
+    w.Bool(cap.key_valid);
+    w.Bool(cap.has_slice);
+    if (cap.has_slice) {
+      w.Bool(cap.slice.unknown);
+      w.I64(cap.slice.lsb);
+      w.U32(cap.slice.width);
+      w.I64(cap.slice.clip_lo);
+      w.I64(cap.slice.clip_hi);
+      if (cap.slice.unknown) {
+        w.Logic(cap.slice.unknown_idx);
+      }
+    }
+    w.U32(static_cast<uint32_t>(cap.parts.size()));
+    for (const auto& part : cap.parts) {
+      self(self, part);
+    }
+  };
+
   // 1. Extended per-process fields (per-process RNG, shared_local_cells, reactive metadata).
   w.U32(static_cast<uint32_t>(impl.procs.size()));
   for (const auto& pr : impl.procs) {
@@ -68,6 +98,31 @@ void Kernel::Impl::WriteExtendedCheckpointSection(void* writer_ptr, const void* 
         }
       } else {
         w.U32(0u);
+      }
+      if (fr.kind == ExecFrame::Kind::kBlockingIntraDelay) {
+        const TaskCallPayload* tp = fr.Payload();
+        const bool has_bd = (tp != nullptr && tp->blocking_intra_delay != nullptr);
+        w.Bool(has_bd);
+        if (has_bd) {
+          const PendingBlockingIntraDelay& bd = *tp->blocking_intra_delay;
+          w.U8(static_cast<uint8_t>(bd.kind));
+          if (bd.kind == PendingBlockingIntraDelay::Kind::kWholeArray) {
+            w.U32(bd.whole_arr.raw);
+            w.U32(static_cast<uint32_t>(bd.array_snap.size()));
+            for (const Logic4& ev : bd.array_snap) {
+              w.Logic(ev);
+            }
+          } else {
+            write_captured_target(write_captured_target, bd.target);
+            w.Logic(bd.rhs_val);
+            w.Bool(bd.rhs_is_string);
+            if (bd.rhs_is_string) {
+              w.Str(bd.rhs_str);
+            }
+            w.Bool(bd.is_stream_rhs);
+            w.U8(static_cast<uint8_t>(bd.rhs_hvl_kind));
+          }
+        }
       }
     }
   }
@@ -197,7 +252,8 @@ void Kernel::Impl::WriteExtendedCheckpointSection(void* writer_ptr, const void* 
 
 Status Kernel::Impl::ReadExtendedCheckpointSectionStaged(void* reader_ptr, const void* stbl_ptr,
                                                          const ir::SimDesign& design,
-                                                         StagedCheckpoint& staged) {
+                                                         StagedCheckpoint& staged,
+                                                         uint32_t ckpt_version) {
   auto& r = *static_cast<ckpt_detail::BinReader*>(reader_ptr);
   const auto& stbl = *static_cast<const ckpt_detail::StmtPointerTable*>(stbl_ptr);
   auto fail = [](std::string_view msg) -> Status {
@@ -276,6 +332,122 @@ Status Kernel::Impl::ReadExtendedCheckpointSectionStaged(void* reader_ptr, const
           if (!r.U32(ssc[k])) {
             return fail("truncated checkpoint frame saved_shared_local_cell");
           }
+        }
+      }
+      if (ckpt_version >= 7u && pr.frames[fi].kind == ExecFrame::Kind::kBlockingIntraDelay) {
+        bool has_bd = false;
+        if (!r.Bool(has_bd)) {
+          return fail("truncated checkpoint blocking_intra_delay flag");
+        }
+        if (has_bd) {
+          uint8_t bd_kind_u8 = 0u;
+          if (!r.U8(bd_kind_u8) ||
+              bd_kind_u8 > static_cast<uint8_t>(PendingBlockingIntraDelay::Kind::kWholeArray)) {
+            return fail("invalid checkpoint blocking_intra_delay kind");
+          }
+          auto bd = std::make_unique<PendingBlockingIntraDelay>();
+          bd->kind = static_cast<PendingBlockingIntraDelay::Kind>(bd_kind_u8);
+          if (bd->kind == PendingBlockingIntraDelay::Kind::kWholeArray) {
+            uint32_t nsnap = 0u;
+            if (!r.U32(bd->whole_arr.raw) || !r.U32(nsnap) || !r.NeedElements(nsnap, 9u) ||
+                !bd->whole_arr.IsValid() || bd->whole_arr.Index() >= design.arrays.size() ||
+                nsnap > design.arrays[bd->whole_arr.Index()].total_elems) {
+              return fail("invalid checkpoint blocking_intra_delay array snapshot");
+            }
+            bd->array_snap.resize(nsnap);
+            for (uint32_t k = 0u; k < nsnap; ++k) {
+              if (!r.Logic(bd->array_snap[k])) {
+                return fail("truncated checkpoint blocking_intra_delay array element");
+              }
+            }
+          } else {
+            auto read_captured_target = [&](auto&& self, const ir::IrLvalue* orig_lval_in,
+                                            CapturedOutTarget& cap, uint32_t depth) -> bool {
+              if (depth > 64u) {
+                return false;
+              }
+              uint8_t kind_u8 = 0u;
+              uint8_t hvl_u8 = 0u;
+              uint32_t nparts = 0u;
+              if (!r.U8(kind_u8) ||
+                  kind_u8 > static_cast<uint8_t>(CapturedOutTarget::Kind::kObjField) ||
+                  !r.U32(cap.sig.raw) || !r.U32(cap.arr.raw) || !r.U32(cap.slot) ||
+                  !r.U32(cap.linear_idx) || !r.U32(cap.handle) || !r.U8(hvl_u8) ||
+                  !r.I64(cap.int_key) || !r.U64(cap.u64_pos) || !r.Str(cap.str_key) ||
+                  !r.Bool(cap.key_is_str) || !r.Bool(cap.key_valid) || !r.Bool(cap.has_slice)) {
+                return false;
+              }
+              if (hvl_u8 > static_cast<uint8_t>(ir::HvlKind::kFixedArrayRef) ||
+                  (cap.sig.IsValid() && cap.sig.Index() >= design.signals.size()) ||
+                  (cap.arr.IsValid() && cap.arr.Index() >= design.arrays.size())) {
+                return false;
+              }
+              cap.kind = static_cast<CapturedOutTarget::Kind>(kind_u8);
+              cap.hvl_kind = static_cast<ir::HvlKind>(hvl_u8);
+              if (cap.kind == CapturedOutTarget::Kind::kSignal && !cap.sig.IsValid()) {
+                return false;
+              }
+              if (cap.kind == CapturedOutTarget::Kind::kArraySlice &&
+                  (!cap.arr.IsValid() ||
+                   cap.slot >= design.arrays[cap.arr.Index()].dims.size())) {
+                return false;
+              }
+              if ((cap.kind == CapturedOutTarget::Kind::kArray ||
+                   cap.kind == CapturedOutTarget::Kind::kFixedArrayRefElem) &&
+                  (!cap.arr.IsValid() ||
+                   cap.linear_idx >= design.arrays[cap.arr.Index()].total_elems)) {
+                return false;
+              }
+              cap.orig = orig_lval_in;
+              if (cap.has_slice) {
+                if (!r.Bool(cap.slice.unknown) || !r.I64(cap.slice.lsb) ||
+                    !r.U32(cap.slice.width) || cap.slice.width > 1'048'576u ||
+                    !r.I64(cap.slice.clip_lo) || !r.I64(cap.slice.clip_hi)) {
+                  return false;
+                }
+                if (cap.slice.unknown && !r.Logic(cap.slice.unknown_idx)) {
+                  return false;
+                }
+              }
+              if (!r.U32(nparts) || !r.NeedElements(nparts, 44u)) {
+                return false;
+              }
+              const ir::ConcatLval* cat =
+                  (orig_lval_in != nullptr) ? std::get_if<ir::ConcatLval>(&orig_lval_in->target)
+                                            : nullptr;
+              if (cap.kind == CapturedOutTarget::Kind::kConcat) {
+                if (cat == nullptr || nparts != cat->parts.size()) {
+                  return false;
+                }
+              } else if (nparts != 0u) {
+                return false;
+              }
+              cap.parts.resize(nparts);
+              for (uint32_t pi_idx = 0u; pi_idx < nparts; ++pi_idx) {
+                if (!self(self, &cat->parts[pi_idx], cap.parts[pi_idx], depth + 1u)) {
+                  return false;
+                }
+              }
+              return true;
+            };
+            const auto* asgn_stmt =
+                (pr.frames[fi].stmt != nullptr)
+                    ? std::get_if<ir::AssignIrStmt>(&pr.frames[fi].stmt->node)
+                    : nullptr;
+            if (asgn_stmt == nullptr) {
+              return fail("invalid checkpoint blocking_intra_delay stmt");
+            }
+            const ir::IrLvalue* orig_lval = &asgn_stmt->lhs;
+            uint8_t rhs_hk_u8 = 0u;
+            if (!read_captured_target(read_captured_target, orig_lval, bd->target, 0u) ||
+                !r.Logic(bd->rhs_val) || !r.Bool(bd->rhs_is_string) ||
+                (bd->rhs_is_string && !r.Str(bd->rhs_str)) || !r.Bool(bd->is_stream_rhs) ||
+                !r.U8(rhs_hk_u8) || rhs_hk_u8 > static_cast<uint8_t>(ir::HvlKind::kFixedArrayRef)) {
+              return fail("truncated or invalid checkpoint blocking_intra_delay payload");
+            }
+            bd->rhs_hvl_kind = static_cast<ir::HvlKind>(rhs_hk_u8);
+          }
+          pr.frames[fi].EnsurePayload().blocking_intra_delay = std::move(bd);
         }
       }
     }

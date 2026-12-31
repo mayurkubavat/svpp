@@ -75,10 +75,18 @@ svpp::Result<std::string> ResolveStudioAuthToken(uint16_t port) {
                                         : std::filesystem::temp_directory_path(ec);
   const std::filesystem::path tok_path = dir / fmt::format("svpp-studio-{}.token", port);
 #else
-  const char* base = std::getenv("XDG_RUNTIME_DIR");
-  const std::filesystem::path dir = (base != nullptr && base[0] != '\0')
-                                        ? std::filesystem::path(base)
-                                        : std::filesystem::temp_directory_path(ec);
+  std::filesystem::path dir;
+  if (const char* base = std::getenv("XDG_RUNTIME_DIR"); base != nullptr && base[0] != '\0') {
+    std::filesystem::path candidate(base);
+    std::error_code dir_ec;
+    if (std::filesystem::is_directory(candidate, dir_ec) && !dir_ec &&
+        ::access(candidate.c_str(), R_OK | W_OK | X_OK) == 0) {
+      dir = std::move(candidate);
+    }
+  }
+  if (dir.empty()) {
+    dir = std::filesystem::temp_directory_path(ec);
+  }
   const std::filesystem::path tok_path =
       dir / fmt::format("svpp-studio-{}-{}.token", static_cast<uint64_t>(::getuid()), port);
 #endif

@@ -24,6 +24,50 @@ std::string_view TrimWs(std::string_view s) noexcept {
   return s;
 }
 
+svpp::Status ApplyInitRegCompatPlusarg(std::string_view stripped, ParsedInputs& in,
+                                       const std::optional<std::filesystem::path>& base_dir) {
+  constexpr std::string_view kPrefix = "vcs+initreg+";
+  if (!stripped.starts_with(kPrefix)) {
+    return svpp::OkStatus();
+  }
+  const std::string_view rest = stripped.substr(kPrefix.size());
+  if (rest.starts_with("config+")) {
+    const std::string_view pval = rest.substr(7u);
+    if (pval.empty()) {
+      return std::unexpected(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                               "missing path in '+vcs+initreg+config+'"));
+    }
+    in.initreg.config_path = ResolveCliPath(base_dir, pval);
+    return svpp::OkStatus();
+  }
+  if (rest.starts_with("seed+")) {
+    const std::string_view sval = rest.substr(5u);
+    SVPP_ASSIGN_OR_RETURN(const uint64_t seed_val, ParseCliU64("+vcs+initreg+seed+", sval));
+    in.initreg.seed = seed_val;
+    in.initreg.seed_explicit = true;
+    return svpp::OkStatus();
+  }
+  if (const auto parsed_mode = svpp::sim::ParseInitRegMode(rest, /*allow_none=*/true);
+      parsed_mode.has_value()) {
+    in.initreg.mode = *parsed_mode;
+    in.initreg.mode_explicit = true;
+    return svpp::OkStatus();
+  }
+  if (auto parsed_seed = ParseCliU64("+vcs+initreg+", rest); parsed_seed.has_value()) {
+    in.initreg.seed = *parsed_seed;
+    in.initreg.seed_explicit = true;
+    if (!in.initreg.mode_explicit) {
+      in.initreg.mode = svpp::sim::InitRegMode::kRandom;
+      in.initreg.mode_explicit = true;
+    }
+    return svpp::OkStatus();
+  }
+  return std::unexpected(svpp::Error::Make(
+      svpp::ErrorCode::kInvalidOption,
+      fmt::format("invalid +vcs+initreg+ option '+{}' (expected 0|1|random|<seed>|config+<path>)",
+                  stripped)));
+}
+
 }  // namespace
 
 bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
@@ -364,6 +408,14 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
     }
     return true;
   }
+  if (arg.starts_with("+vcs+initreg+")) {
+    const std::string_view stripped = arg.substr(1u);
+    err_out = ApplyInitRegCompatPlusarg(stripped, in, in.cli_cwd);
+    if (err_out.has_value()) {
+      in.plusargs.emplace_back(stripped);
+    }
+    return true;
+  }
 
   // 12. Glued single-letter flags (`-I<d>`, `-y<d>`, `-v<f>`, `-f<f>`, `-F<f>`, `-G<K=V>`,
   //     `-L<lib>`). Checked after multi-char flags like `-full64`, `-v95`, `-v2001`, `-vcs-compat`.
@@ -543,6 +595,11 @@ svpp::Status ApplyFilelistResultToInputs(const sv::query::FilelistResult& fl_res
       out.seed = s;
       out.plusargs.emplace_back("ntb_random_seed_automatic");
       out.plusargs.push_back(fmt::format("ntb_random_seed={}", s));
+      continue;
+    }
+    if (stripped.starts_with("vcs+initreg+")) {
+      SVPP_RETURN_IF_ERROR(ApplyInitRegCompatPlusarg(stripped, out, fl_base));
+      out.plusargs.emplace_back(stripped);
       continue;
     }
     SVPP_RETURN_IF_ERROR(ApplyRuntimeFinishPlusarg(stripped, out.filelist_finish_time));

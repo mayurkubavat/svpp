@@ -345,6 +345,11 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
         }
         continue;
       }
+
+      case ExecFrame::Kind::kBlockingIntraDelay: {
+        FinishBlockingIntraDelayFrame(design, state, pid, now);
+        continue;
+      }
     }
     break;
   }

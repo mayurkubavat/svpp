@@ -54,6 +54,10 @@ class DriverServer {
   [[nodiscard]] std::string BoundAddress() const;
   [[nodiscard]] bool UsedEphemeralFallback() const noexcept { return used_ephemeral_fallback_; }
   [[nodiscard]] const std::string& AuthToken() const noexcept { return auth_token_; }
+  [[nodiscard]] const std::filesystem::path& TokenFilePath() const noexcept {
+    return token_file_path_;
+  }
+  [[nodiscard]] static std::filesystem::path TokenFilePathForPort(uint16_t port);
 
  private:
   struct SseSlot {

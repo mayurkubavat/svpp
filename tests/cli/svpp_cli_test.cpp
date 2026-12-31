@@ -1246,6 +1246,55 @@ endmodule
   const auto bad_mode_run = RunSvpp({"--initreg", "bogus", sv_path.string()});
   EXPECT_EQ(bad_mode_run.exit_code, 3) << bad_mode_run.output;
 
+  // 5. Compat `+vcs+initreg+*` aliases (0, 1, random, numeric seed, config+<path>, and `-f`).
+  const auto compat_zero = RunSvpp({"+vcs+initreg+0", sv_path.string()});
+  ASSERT_EQ(compat_zero.exit_code, 0) << compat_zero.output;
+  EXPECT_NE(compat_zero.output.find(
+                "DUT=0|00000000|00000000000000000000000000000000|0000|0000 UNK=0,0,0,0 "
+                "KEEP=a5|zzzzzzzz PROBE_UNK=0\n"),
+            std::string::npos)
+      << compat_zero.output;
+
+  const auto compat_one = RunSvpp({"+vcs+initreg+1", sv_path.string()});
+  ASSERT_EQ(compat_one.exit_code, 0) << compat_one.output;
+  EXPECT_NE(compat_one.output.find(
+                "DUT=1|ffffffff|ffffffffffffffffffffffffffffffff|ffff|ffff UNK=0,0,0,0 "
+                "KEEP=a5|zzzzzzzz PROBE_UNK=0\n"),
+            std::string::npos)
+      << compat_one.output;
+
+  const auto compat_rand_seed_cfg = RunSvpp(
+      {"+vcs+initreg+random", "+vcs+initreg+42", "+vcs+initreg+config+" + cfg_path.string(),
+       sv_path.string()});
+  ASSERT_EQ(compat_rand_seed_cfg.exit_code, 0) << compat_rand_seed_cfg.output;
+  EXPECT_EQ(compat_rand_seed_cfg.output, cli_run.output);
+
+  // Numeric seed alone activates deterministic random init with that seed.
+  const auto compat_seed_only =
+      RunSvpp({"+vcs+initreg+42", "+vcs+initreg+config+" + cfg_path.string(), sv_path.string()});
+  ASSERT_EQ(compat_seed_only.exit_code, 0) << compat_seed_only.output;
+  EXPECT_EQ(compat_seed_only.output, cli_run.output);
+
+  // Compat aliases inside `-f` filelist work identically.
+  const auto fl_path = dir / "initreg.f";
+  {
+    std::ofstream out(fl_path);
+    out << "+vcs+initreg+random\n"
+        << "+vcs+initreg+42\n"
+        << "+vcs+initreg+config+" << cfg_path.string() << "\n"
+        << sv_path.string() << "\n";
+  }
+  const auto compat_fl = RunSvpp({"-f", fl_path.string()});
+  ASSERT_EQ(compat_fl.exit_code, 0) << compat_fl.output;
+  EXPECT_EQ(compat_fl.output, cli_run.output);
+
+  // Malformed `+vcs+initreg+` fails closed with exit code 3.
+  const auto compat_bad = RunSvpp({"+vcs+initreg+bogus", sv_path.string()});
+  EXPECT_EQ(compat_bad.exit_code, 3) << compat_bad.output;
+
+  const auto compat_empty_cfg = RunSvpp({"+vcs+initreg+config+", sv_path.string()});
+  EXPECT_EQ(compat_empty_cfg.exit_code, 3) << compat_empty_cfg.output;
+
   std::filesystem::remove_all(dir);
 }
 

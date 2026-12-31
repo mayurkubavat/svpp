@@ -15,6 +15,7 @@
 
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -527,5 +528,82 @@ TEST(SvppStudioPhase3Test, Phase3CRewindSimCompareUvmAndVerifyPatch) {
   server.Stop();
   std::filesystem::remove_all(tmp_dir);
 }
+
+#ifndef _WIN32
+TEST(SvppStudioRuntimeDirTest, FallsBackToTempDirWhenXdgRuntimeDirMissingOrInvalid) {
+  struct ScopedEnvGuard {
+    std::string name;
+    bool had_old = false;
+    std::string old_val;
+    explicit ScopedEnvGuard(std::string env_name) : name(std::move(env_name)) {
+      if (const char* cur = std::getenv(name.c_str()); cur != nullptr) {
+        had_old = true;
+        old_val = cur;
+      }
+    }
+    ~ScopedEnvGuard() {
+      if (had_old) {
+        ::setenv(name.c_str(), old_val.c_str(), 1);
+      } else {
+        ::unsetenv(name.c_str());
+      }
+    }
+  };
+
+  const ScopedEnvGuard xdg_guard("XDG_RUNTIME_DIR");
+  const ScopedEnvGuard tok_guard("SVPP_STUDIO_TOKEN");
+  ::unsetenv("SVPP_STUDIO_TOKEN");
+
+  std::error_code ec;
+  const auto sys_tmp = std::filesystem::temp_directory_path(ec);
+  ASSERT_FALSE(ec);
+
+  const auto work_dir =
+      sys_tmp / ("svpp_xdg_fallback_test_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(work_dir, ec);
+  std::filesystem::create_directories(work_dir, ec);
+  ASSERT_FALSE(ec);
+
+  // 1. Missing XDG_RUNTIME_DIR path -> falls back cleanly to system temp directory.
+  const auto missing_dir = work_dir / "nonexistent_runtime_dir";
+  ::setenv("XDG_RUNTIME_DIR", missing_dir.c_str(), 1);
+  const auto missing_tok = svpp::studio::DriverServer::TokenFilePathForPort(17474);
+  EXPECT_TRUE(std::filesystem::equivalent(missing_tok.parent_path(), sys_tmp));
+
+  // 2. XDG_RUNTIME_DIR pointing to a regular file -> falls back cleanly to system temp directory.
+  const auto not_a_dir = work_dir / "plain_file";
+  {
+    std::ofstream out(not_a_dir);
+    out << "not a directory\n";
+  }
+  ::setenv("XDG_RUNTIME_DIR", not_a_dir.c_str(), 1);
+  const auto file_tok = svpp::studio::DriverServer::TokenFilePathForPort(17474);
+  EXPECT_TRUE(std::filesystem::equivalent(file_tok.parent_path(), sys_tmp));
+
+  // 3. Valid writable XDG_RUNTIME_DIR -> uses it directly.
+  const auto valid_dir = work_dir / "valid_runtime_dir";
+  std::filesystem::create_directories(valid_dir, ec);
+  ASSERT_FALSE(ec);
+  ::setenv("XDG_RUNTIME_DIR", valid_dir.c_str(), 1);
+  const auto valid_tok = svpp::studio::DriverServer::TokenFilePathForPort(17474);
+  EXPECT_TRUE(std::filesystem::equivalent(valid_tok.parent_path(), valid_dir));
+
+  // 4. End-to-end: live DriverServer + `sv++ studio status` both fall back and authenticate
+  //    cleanly when XDG_RUNTIME_DIR points to a non-existent compute-node directory.
+  ::setenv("XDG_RUNTIME_DIR", missing_dir.c_str(), 1);
+  svpp::studio::StudioController ctrl(work_dir / "mb", 0);
+  svpp::studio::DriverServer server(ctrl, SVPP_STUDIO_DIST_DIR, 0);
+  ASSERT_TRUE(server.Start().has_value());
+  ASSERT_GT(server.Port(), 0u);
+  EXPECT_TRUE(std::filesystem::equivalent(server.TokenFilePath().parent_path(), sys_tmp));
+  EXPECT_TRUE(std::filesystem::exists(server.TokenFilePath()));
+
+  const CmdOutput st_out = RunStudioCli(server.Port(), "status");
+  EXPECT_EQ(st_out.exit_code, 0) << st_out.stdout_text;
+
+  server.Stop();
+  std::filesystem::remove_all(work_dir, ec);
+}
+#endif
 
 }  // namespace

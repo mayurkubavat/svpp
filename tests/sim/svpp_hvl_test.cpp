@@ -1677,7 +1677,7 @@ TEST(SvppHvlTest, CheckpointV6PreservesAssocFixedMetaAndFourStateContainers) {
   }
   const auto meta = svpp::sim::InspectCheckpoint(ckpt);
   ASSERT_TRUE(meta.has_value()) << meta.error().Format();
-  EXPECT_EQ(meta->version, 6u);
+  EXPECT_GE(meta->version, 6u);
   {
     svpp::sim::Kernel k2(*design);
     ASSERT_TRUE(k2.LoadCheckpoint(ckpt).has_value());

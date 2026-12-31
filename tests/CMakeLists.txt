@@ -40,6 +40,11 @@ target_link_libraries(svpp_process_ipc_test PRIVATE svpp::frontend svpp::sim GTe
 svpp_apply_test_cxx(svpp_process_ipc_test)
 gtest_discover_tests(svpp_process_ipc_test)
 
+add_executable(svpp_blocking_intra_delay_test sim/svpp_blocking_intra_delay_test.cpp)
+target_link_libraries(svpp_blocking_intra_delay_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_blocking_intra_delay_test)
+gtest_discover_tests(svpp_blocking_intra_delay_test)
+
 add_executable(svpp_xprop_test sim/svpp_xprop_test.cpp)
 target_link_libraries(svpp_xprop_test PRIVATE svpp::frontend svpp::sim svpp::wavedb GTest::gtest_main)
 svpp_apply_test_cxx(svpp_xprop_test)

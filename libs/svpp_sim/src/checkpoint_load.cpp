@@ -369,7 +369,7 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
           !r.NeedElements(n_sl, 9u)) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated checkpoint ExecFrame"));
       }
-      if (kind_u8 > static_cast<uint8_t>(Impl::ExecFrame::Kind::kCycleDelay)) {
+      if (kind_u8 > static_cast<uint8_t>(Impl::ExecFrame::Kind::kBlockingIntraDelay)) {
         return std::unexpected(
             Error::Make(ErrorCode::kIo, "invalid or non-restorable ExecFrame kind in checkpoint"));
       }
@@ -409,6 +409,10 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
           break;
         case Impl::ExecFrame::Kind::kDpiTaskResume:
           frame_ok = false;
+          break;
+        case Impl::ExecFrame::Kind::kBlockingIntraDelay:
+          frame_ok = f.meta.version >= 7u && fr.stmt != nullptr &&
+                     std::holds_alternative<ir::AssignIrStmt>(fr.stmt->node);
           break;
       }
       if (!frame_ok) {
@@ -586,7 +590,8 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   if (f.meta.version >= 2u) {
     SVPP_RETURN_IF_ERROR(ckpt_detail::ReadHvlHeapSection(r, staged.hvl_heap, nprocs,
                                                          design_.classes.size(), f.meta.version));
-    SVPP_RETURN_IF_ERROR(Impl::ReadExtendedCheckpointSectionStaged(&r, &stbl, design_, staged));
+    SVPP_RETURN_IF_ERROR(
+        Impl::ReadExtendedCheckpointSectionStaged(&r, &stbl, design_, staged, f.meta.version));
     if (f.meta.version >= 3u && preponed_cap_flag) {
       staged.preponed_state = state_;
       SVPP_RETURN_IF_ERROR(ckpt_detail::ReadStateBufferSection(r, design_, staged.preponed_state));
