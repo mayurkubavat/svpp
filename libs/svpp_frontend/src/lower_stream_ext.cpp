@@ -6,7 +6,6 @@
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <charconv>
 #include <cstdlib>
 
 #include "lower_internal.hpp"
@@ -483,314 +482,274 @@ Result<ir::IrLvalue> Lowerer::LowerStreamLvalue(const lang::StreamExpr& se,
                       .is_signed = false};
 }
 
-bool Lowerer::IsCollectionLiteral(const lang::Expr& expr, ir::HvlKind kind) {
-  if (kind == ir::HvlKind::kAssocArray) {
-    return std::holds_alternative<lang::AssignPatternExpr>(expr.node);
+namespace {
+
+constexpr uint32_t kMaxMarshalFixedArrayElems = 65536u;
+
+[[nodiscard]] ir::HvlKind HvlKindForCallDim(lang::RangeDim::Kind kind) noexcept {
+  switch (kind) {
+    case lang::RangeDim::Kind::kQueue:
+      return ir::HvlKind::kQueue;
+    case lang::RangeDim::Kind::kAssociative:
+      return ir::HvlKind::kAssocArray;
+    case lang::RangeDim::Kind::kDynamic:
+    case lang::RangeDim::Kind::kSize:
+    case lang::RangeDim::Kind::kRange:
+      return ir::HvlKind::kDynArray;
   }
-  return (kind == ir::HvlKind::kQueue || kind == ir::HvlKind::kDynArray) &&
-         (std::holds_alternative<lang::AssignPatternExpr>(expr.node) ||
-          std::holds_alternative<lang::ConcatExpr>(expr.node));
+  return ir::HvlKind::kDynArray;
 }
 
-Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
-    const lang::Expr& expr, const ir::IrLvalue& lhs, std::optional<size_t> sidx,
-    LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc, const lang::Expr* lhs_ast) {
-  ir::CollectionLitIrExpr clit;
-  clit.kind = lhs.hvl_kind;
-  clit.elem_width = 32;
-  clit.elem_signed = true;
-  const lang::ResolvedType* raw_elem_type = nullptr;
-  lang::ResolvedType struct_field_elem_rt;
-  const bool resolved_struct_field =
-      lhs_ast != nullptr &&
-      PopulateStructFieldCollectionLit(*lhs_ast, sidx, fb, clit, struct_field_elem_rt);
-  if (resolved_struct_field && !struct_field_elem_rt.struct_fields.empty()) {
-    raw_elem_type = &struct_field_elem_rt;
+}  // namespace
+
+std::optional<lang::ResolvedType> Lowerer::ResolveFormalCollectionArgHint(
+    uint32_t sub_id, const PendingSubprogram* callee_ps, size_t arg_idx) {
+  if (callee_ps == nullptr) {
+    callee_ps = FindSubprogramMeta(sub_id);
   }
-  auto resolve_owner = [&](const ir::IrExpr& obj_e) -> ClassId {
-    if (std::holds_alternative<ir::ThisIrExpr>(obj_e.node))
-      return current_class_;
-    if (const auto* sig = std::get_if<ir::SignalReadExpr>(&obj_e.node))
-      return design_.signals[sig->signal.Index()].class_id;
-    if (const auto* local = std::get_if<ir::LocalReadExpr>(&obj_e.node);
-        local != nullptr && fb != nullptr && local->slot < fb->slots->size())
-      return (*fb->slots)[local->slot].class_id;
-    return ClassId::Invalid();
-  };
-  auto lookup_sig_type = [&](const ir::SimSignal& s) -> const lang::ResolvedType* {
-    if (const auto* rt = FindSignalType(s.id))
-      return rt;
-    if (fb)
-      if (const auto it = fb->static_types.find(s.name); it != fb->static_types.end())
-        return &it->second;
-    return nullptr;
-  };
-  auto copy_coll = [&](uint32_t ew, bool es, bool e4s, bool estr, bool eh, bool kstr, uint32_t kw,
-                       bool ks, ir::HvlKind ek) {
-    clit.elem_width = ew, clit.elem_signed = es, clit.elem_four_state = e4s,
-    clit.elem_is_string = estr, clit.elem_is_handle = eh, clit.key_is_string = kstr,
-    clit.key_width = kw, clit.key_signed = ks, clit.elem_kind = ek;
-  };
-  if (resolved_struct_field) {
-  } else if (const auto* sl = std::get_if<ir::SignalLval>(&lhs.target)) {
-    const ir::SimSignal& s = design_.signals[sl->signal.Index()];
-    copy_coll(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_four_state, s.hvl_elem_is_string,
-              s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone, s.hvl_key_is_string,
-              s.hvl_key_width, s.hvl_key_signed, s.hvl_elem_kind);
-    if (s.hvl_elem_kind == ir::HvlKind::kNone) {
-      raw_elem_type = lookup_sig_type(s);
-      if (raw_elem_type && !raw_elem_type->struct_fields.empty())
-        CollectEmbeddedStructHandles(raw_elem_type->struct_fields, 0u, clit.elem_handle_offsets,
-                                     clit.elem_handle_kinds);
-    }
-  } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
-             ll && fb && ll->slot < fb->slots->size()) {
-    const ir::LocalSlotMeta& lm = (*fb->slots)[ll->slot];
-    copy_coll(lm.hvl_elem_width, lm.hvl_elem_signed, lm.hvl_elem_four_state, lm.hvl_elem_is_string,
-              lm.class_id.IsValid() || lm.hvl_elem_kind != ir::HvlKind::kNone, lm.hvl_key_is_string,
-              lm.hvl_key_width, lm.hvl_key_signed, lm.hvl_elem_kind);
-    clit.elem_handle_offsets = lm.embedded_handle_offsets;
-    clit.elem_handle_kinds = lm.embedded_handle_kinds;
-    if (lm.hvl_elem_kind == ir::HvlKind::kNone)
-      if (const auto it = fb->type_by_name.find(lm.name); it != fb->type_by_name.end())
-        raw_elem_type = &it->second;
-  } else if (const auto* field = ir::GetBoxedIf<ir::ObjFieldLval>(lhs.target)) {
-    const ClassId owner = resolve_owner(*field->obj_expr);
-    const ir::ClassFieldMeta* meta = nullptr;
-    if (owner.IsValid() && owner.Index() < design_.classes.size()) {
-      const auto& cls = design_.classes[owner.Index()];
-      if (const auto it = cls.field_index.find(field->field_name); it != cls.field_index.end())
-        meta = &cls.fields[it->second];
-    }
-    if (meta) {
-      copy_coll(meta->elem_width, meta->elem_signed, meta->four_state, meta->hvl_elem_is_string,
-                meta->class_id.IsValid() || meta->hvl_elem_is_handle ||
-                    meta->hvl_elem_kind != ir::HvlKind::kNone,
-                meta->hvl_key_is_string, meta->hvl_key_width, meta->hvl_key_signed,
-                meta->hvl_elem_kind);
-      clit.elem_handle_offsets = meta->embedded_handle_offsets;
-      clit.elem_handle_kinds = meta->embedded_handle_kinds;
-      if (meta->hvl_elem_kind == ir::HvlKind::kNone && owner.Index() < class_field_types_.size())
-        if (const auto it = class_field_types_[owner.Index()].find(field->field_name);
-            it != class_field_types_[owner.Index()].end())
-          raw_elem_type = &it->second;
-    } else if (lhs.hvl_kind == ir::HvlKind::kQueue &&
-               std::holds_alternative<lang::ConcatExpr>(expr.node)) {
-      return LowerExpr(expr, sidx, fb, nullptr, pkg_ctx);
-    }
-  } else if (const auto* hidx = ir::GetBoxedIf<ir::HvlIndexLval>(lhs.target); hidx != nullptr) {
-    auto apply_aki = [&](const std::optional<AssocKeyInfo>& aki) {
-      if (aki.has_value())
-        clit.key_is_string = aki->is_string, clit.key_width = aki->key_width,
-        clit.key_signed = aki->key_signed;
-    };
-    auto infer_inner_assoc_key_is_string = [&](const lang::ResolvedType* rt) {
-      if (rt != nullptr && !rt->unpacked_dims.empty() &&
-          rt->unpacked_dims.front().kind == lang::RangeDim::Kind::kAssociative) {
-        lang::RangeDim tmp;
-        tmp.kind = lang::RangeDim::Kind::kAssociative;
-        tmp.assoc_key_type = rt->unpacked_dims.front().assoc_key_type;
-        apply_aki(TryResolveAssocKeyDim(tmp, sidx));
-      }
-    };
-    if (hidx->handle_sig.IsValid()) {
-      const ir::SimSignal& s = design_.signals[hidx->handle_sig.Index()];
-      copy_coll(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_four_state, s.hvl_elem_is_string,
-                s.class_id.IsValid(), false, 0u, true, ir::HvlKind::kNone);
-      raw_elem_type = lookup_sig_type(s);
-      infer_inner_assoc_key_is_string(raw_elem_type);
-      if (!clit.key_is_string && clit.kind == ir::HvlKind::kAssocArray && sidx.has_value() &&
-          scopes_[*sidx].elab != nullptr) {
-        for (const lang::ElaboratedSignal& es : scopes_[*sidx].elab->Signals()) {
-          if (es.name == s.name && es.unpacked_dims.size() >= 2u &&
-              es.unpacked_dims[1].kind == lang::RangeDim::Kind::kAssociative) {
-            lang::RangeDim tmp;
-            tmp.kind = lang::RangeDim::Kind::kAssociative;
-            tmp.assoc_key_type = es.unpacked_dims[1].assoc_key_type;
-            apply_aki(TryResolveAssocKeyDim(tmp, sidx));
-            break;
-          }
-        }
-      }
-    } else if (hidx->local_slot.has_value() && fb != nullptr &&
-               *hidx->local_slot < fb->slots->size()) {
-      const ir::LocalSlotMeta& lm = (*fb->slots)[*hidx->local_slot];
-      copy_coll(lm.hvl_elem_width, lm.hvl_elem_signed, lm.hvl_elem_four_state,
-                lm.hvl_elem_is_string, lm.class_id.IsValid(), false, 0u, true, ir::HvlKind::kNone);
-      if (const auto it = fb->type_by_name.find(lm.name); it != fb->type_by_name.end())
-        raw_elem_type = &it->second;
-      infer_inner_assoc_key_is_string(raw_elem_type);
-      if (!clit.key_is_string && clit.kind == ir::HvlKind::kAssocArray &&
-          fb->subprogram != nullptr) {
-        for (const lang::VarDecl& lv : fb->subprogram->local_vars) {
-          if (lv.name == lm.name && lv.unpacked_dims.size() >= 2u) {
-            apply_aki(TryResolveAssocKeyDim(lv.unpacked_dims[1], sidx));
-            break;
-          }
-        }
-      }
-    } else if (hidx->handle_expr != nullptr) {
-      if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&hidx->handle_expr->node)) {
-        const ClassId owner = resolve_owner(*of->obj_expr);
-        if (owner.IsValid() && owner.Index() < design_.classes.size()) {
-          const auto& cls = design_.classes[owner.Index()];
-          if (const auto it = cls.field_index.find(of->field_name); it != cls.field_index.end()) {
-            const ir::ClassFieldMeta& meta = cls.fields[it->second];
-            copy_coll(meta.elem_width, meta.elem_signed, meta.four_state, meta.hvl_elem_is_string,
-                      meta.class_id.IsValid(), false, 0u, true, ir::HvlKind::kNone);
-            if (meta.unpacked_dims.size() >= 2u &&
-                meta.unpacked_dims[1].kind == ir::HvlKind::kAssocArray) {
-              clit.key_is_string = meta.unpacked_dims[1].key_is_string;
-              clit.key_width = meta.unpacked_dims[1].key_width;
-              clit.key_signed = meta.unpacked_dims[1].key_signed;
-            }
-            if (owner.Index() < class_field_types_.size())
-              if (const auto ft = class_field_types_[owner.Index()].find(of->field_name);
-                  ft != class_field_types_[owner.Index()].end())
-                raw_elem_type = &ft->second;
-            if (!clit.key_is_string)
-              infer_inner_assoc_key_is_string(raw_elem_type);
-          }
-        }
-      }
-    }
+  if (callee_ps == nullptr || callee_ps->decl == nullptr ||
+      arg_idx >= callee_ps->decl->args.size()) {
+    return std::nullopt;
   }
-  lang::ResolvedType elem_hint_storage;
-  const lang::ResolvedType* elem_hint = nullptr;
-  if (raw_elem_type != nullptr && !raw_elem_type->struct_fields.empty()) {
-    elem_hint_storage = *raw_elem_type;
-    elem_hint_storage.unpacked_dims.clear();
-    elem_hint = &elem_hint_storage;
+  const std::string callee_pkg =
+      !callee_ps->pkg_name.empty()
+          ? callee_ps->pkg_name
+          : ((callee_ps->owner_class.IsValid() &&
+              callee_ps->owner_class.Index() < class_pkg_by_id_.size())
+                 ? class_pkg_by_id_[callee_ps->owner_class.Index()]
+                 : std::string{});
+  const ScopedPkgCtx pkg_guard(current_pkg_ctx_, callee_pkg);
+  const ScopedClassCtx cls_guard(current_class_, callee_ps->owner_class);
+  const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, callee_ps->gen_ctx.get(),
+                               callee_ps->scope_idx);
+  const ScopedActiveLocalFrame fb_guard(nullptr);
+  const ScopedValue td_guard(block_typedefs_,
+                             std::unordered_map<std::string, lang::ResolvedType>{});
+  std::vector<lang::ImportDecl> callee_imps;
+  if (!callee_ps->decl->local_imports.empty()) {
+    callee_imps.assign(callee_ps->decl->local_imports.begin(),
+                       callee_ps->decl->local_imports.end());
   }
-  if (clit.elem_kind == ir::HvlKind::kQueue || clit.elem_kind == ir::HvlKind::kDynArray ||
-      clit.elem_kind == ir::HvlKind::kAssocArray) {
-    clit.elem_width = 64u;
-    clit.elem_signed = false;
-    clit.elem_is_string = false;
+  const ScopedValue imp_guard(active_local_imports_,
+                              callee_imps.empty()
+                                  ? static_cast<const std::vector<lang::ImportDecl>*>(nullptr)
+                                  : &callee_imps);
+
+  const lang::SubprogramArg& farg = callee_ps->decl->args[arg_idx];
+  const std::optional<size_t> callee_sidx = callee_ps->scope_idx;
+  const size_t eval_sidx = callee_sidx.value_or(scopes_.size());
+  lang::ResolvedType rt = ResolveDataTypeFull(farg.type, callee_sidx);
+
+  std::vector<lang::ResolvedUnpackedDim> udims;
+  for (const lang::RangeDim& d : farg.unpacked_dims) {
+    udims.push_back(ResolveUnpackedRangeDim(d, eval_sidx, nullptr));
   }
-  auto append = [&](const lang::Expr& element) -> Status {
-    const auto* ep = std::get_if<lang::AssignPatternExpr>(&element.node);
-    const lang::ResolvedType* eh = (ep != nullptr && !ep->items.empty()) ? elem_hint : nullptr;
-    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev, LowerExpr(element, sidx, fb, eh, pkg_ctx));
-    if (clit.elem_kind == ir::HvlKind::kQueue || clit.elem_kind == ir::HvlKind::kDynArray) {
-      if (auto* inner_clit = ir::GetBoxedIf<ir::CollectionLitIrExpr>(ev->node);
-          inner_clit != nullptr) {
-        inner_clit->kind = clit.elem_kind;
+  const auto td_res = LookupTypedefUnpackedDimsWithPkg(farg.type, callee_sidx);
+  if (td_res.dims != nullptr && !td_res.dims->empty()) {
+    if (!td_res.defining_pkg.empty()) {
+      const ScopedActiveLocalFrame dim_fb_guard(nullptr);
+      const ScopedValue<const std::vector<lang::ImportDecl>*> dim_imp_guard(active_local_imports_,
+                                                                            nullptr);
+      const ScopedGenCtx dim_gen_guard(active_gen_ctx_, active_gen_scope_, nullptr, std::nullopt);
+      const ScopedClassCtx dim_cls_guard(current_class_, ClassId::Invalid());
+      const ScopedPkgCtx dim_pkg_guard(current_pkg_ctx_, td_res.defining_pkg);
+      for (const lang::RangeDim& d : *td_res.dims) {
+        udims.push_back(ResolveUnpackedRangeDim(d, scopes_.size(), nullptr));
+      }
+    } else {
+      for (const lang::RangeDim& d : *td_res.dims) {
+        udims.push_back(ResolveUnpackedRangeDim(d, eval_sidx, nullptr));
       }
     }
-    clit.elems.push_back(std::move(ev));
-    return OkStatus();
-  };
-  if (const auto* pat = std::get_if<lang::AssignPatternExpr>(&expr.node)) {
-    for (const lang::PatternItem& it : pat->items) {
-      if (it.value != nullptr) {
-        if (clit.kind == ir::HvlKind::kAssocArray) {
-          if (!it.key && it.key_expr == nullptr) {
-            return std::unexpected(
-                Error::Make(ErrorCode::kElaboration, "expected associative array key", loc));
-          }
-          if (it.key && *it.key == "default") {
-            if (clit.key_is_string) {
-              clit.assoc_str_keys.emplace_back();
-            } else {
-              clit.assoc_keys.emplace_back();
-            }
-          } else if (clit.key_is_string) {
-            std::optional<std::string> parsed_str;
-            if (it.key_expr != nullptr) {
-              if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&it.key_expr->node);
-                  sl != nullptr) {
-                parsed_str = sl->value;
-              } else if (auto sk =
-                             EvalStaticString(*it.key_expr, sidx.value_or(scopes_.size()), fb);
-                         sk.has_value()) {
-                parsed_str = std::move(*sk);
-              }
-            }
-            if (!parsed_str.has_value()) {
-              return std::unexpected(
-                  Error::Make(ErrorCode::kElaboration, "unsupported associative array key", loc));
-            }
-            clit.assoc_str_keys.emplace_back(std::move(*parsed_str));
-          } else {
-            std::optional<int64_t> parsed_key;
-            if (it.key && !it.key->empty()) {
-              int64_t k = 0;
-              const char* end = it.key->data() + it.key->size();
-              const auto res = std::from_chars(it.key->data(), end, k);
-              if (res.ec == std::errc{} && res.ptr == end) {
-                parsed_key = k;
-              }
-            }
-            const size_t eval_sidx = sidx.value_or(scopes_.size());
-            if (!parsed_key && it.key_expr != nullptr) {
-              if (auto ev = EvalStaticI64(*it.key_expr, eval_sidx, fb); ev.has_value()) {
-                parsed_key = *ev;
-              }
-            }
-            if (!parsed_key && it.key && !it.key->empty()) {
-              if (auto lv = Logic4::ParseSvLiteral(*it.key); lv.has_value() && lv->IsKnown()) {
-                if (auto u = lv->Resize(64u, lv->IsSigned()).ToU64(); u.has_value()) {
-                  parsed_key = static_cast<int64_t>(*u);
-                }
-              } else {
-                lang::IdentExpr tmp_id;
-                const size_t sep = it.key->rfind("::");
-                if (sep != std::string::npos) {
-                  tmp_id.package_scope = it.key->substr(0, sep);
-                  tmp_id.name = it.key->substr(sep + 2u);
-                } else {
-                  tmp_id.name = *it.key;
-                }
-                lang::Expr tmp_e{.node = std::move(tmp_id), .loc = loc};
-                if (auto ev = EvalStaticI64(tmp_e, eval_sidx, fb); ev.has_value()) {
-                  parsed_key = *ev;
-                } else if (sep == std::string::npos) {
-                  auto find_enum = [&](const auto& td_map) {
-                    for (const auto& [_, trt] : td_map) {
-                      for (const auto& [ename, eval] : trt.enum_members) {
-                        if (ename == *it.key && eval.IsKnown()) {
-                          if (auto u = eval.Resize(64u, eval.IsSigned()).ToU64(); u.has_value()) {
-                            parsed_key = static_cast<int64_t>(*u);
-                            return true;
-                          }
-                        }
-                      }
-                    }
-                    return false;
-                  };
-                  if (!find_enum(block_typedefs_) && current_class_.IsValid()) {
-                    ClassId walk = current_class_;
-                    for (uint32_t g = 0u;
-                         g < 32u && walk.IsValid() && walk.Index() < design_.classes.size();
-                         ++g, walk = design_.classes[walk.Index()].base_class) {
-                      if (walk.Index() < class_param_envs_.size() &&
-                          find_enum(class_param_envs_[walk.Index()].typedefs)) {
-                        break;
-                      }
-                    }
-                  }
-                }
-              }
-            }
-            if (!parsed_key) {
-              return std::unexpected(
-                  Error::Make(ErrorCode::kElaboration, "unsupported associative array key", loc));
-            }
-            clit.assoc_keys.emplace_back(*parsed_key);
-          }
-        }
-        SVPP_RETURN_IF_ERROR(append(*it.value));
-      }
+    if (rt.unpacked_dims.size() > td_res.dims->size()) {
+      udims.insert(udims.end(),
+                   rt.unpacked_dims.begin() + static_cast<std::ptrdiff_t>(td_res.dims->size()),
+                   rt.unpacked_dims.end());
+    }
+  } else if (!rt.unpacked_dims.empty()) {
+    udims.insert(udims.end(), rt.unpacked_dims.begin(), rt.unpacked_dims.end());
+  }
+
+  NormalizeUnpackedStructLayout(rt);
+  if (udims.empty() && rt.struct_fields.empty()) {
+    return std::nullopt;
+  }
+  rt.unpacked_dims = std::move(udims);
+  return rt;
+}
+
+Result<ir::IrExprPtr> Lowerer::MaybeMarshalFixedArrayCallArg(uint32_t sub_id,
+                                                             const PendingSubprogram* callee_ps,
+                                                             size_t arg_idx,
+                                                             ir::IrExprPtr lowered_arg,
+                                                             SourceLoc loc) {
+  if (lowered_arg == nullptr || sub_id >= design_.subprograms.size()) {
+    return lowered_arg;
+  }
+  const ir::SimSubprogram& callee_sub = design_.subprograms[sub_id];
+  if (callee_sub.is_dpi_import || arg_idx >= callee_sub.args.size() ||
+      callee_sub.args[arg_idx].dir == ir::ArgDir::kRef ||
+      callee_sub.args[arg_idx].dir == ir::ArgDir::kOutput) {
+    return lowered_arg;
+  }
+  const auto* ar = std::get_if<ir::ArrayReadExpr>(&lowered_arg->node);
+  if (ar == nullptr || !ar->array.IsValid() || ar->array.Index() >= design_.arrays.size()) {
+    return lowered_arg;
+  }
+  const ir::SimArray& arr = design_.arrays[ar->array.Index()];
+  if (ar->indices.size() >= arr.dims.size()) {
+    return lowered_arg;
+  }
+
+  std::vector<ir::HvlKind> formal_dims;
+  uint32_t formal_elem_w = 0u;
+  bool formal_elem_signed = false;
+  bool formal_elem_four_state = arr.elem_four_state;
+  if (const auto hint = ResolveFormalCollectionArgHint(sub_id, callee_ps, arg_idx);
+      hint.has_value()) {
+    formal_elem_w = hint->width;
+    formal_elem_signed = hint->is_signed;
+    formal_elem_four_state = hint->four_state;
+    for (const lang::ResolvedUnpackedDim& d : hint->unpacked_dims) {
+      formal_dims.push_back(HvlKindForCallDim(d.kind));
     }
   } else {
-    clit.is_concat = true;
-    for (const auto& element : std::get<lang::ConcatExpr>(expr.node).elements) {
-      SVPP_RETURN_IF_ERROR(append(*element));
+    const uint32_t slot = callee_sub.args[arg_idx].local_slot;
+    if (slot < callee_sub.locals.size()) {
+      const ir::LocalSlotMeta& lm = callee_sub.locals[slot];
+      if (lm.hvl_kind == ir::HvlKind::kQueue || lm.hvl_kind == ir::HvlKind::kDynArray) {
+        formal_dims.push_back(lm.hvl_kind);
+        if (lm.hvl_elem_kind != ir::HvlKind::kNone) {
+          formal_dims.push_back(lm.hvl_elem_kind);
+        }
+        formal_elem_w = lm.hvl_elem_width;
+        formal_elem_signed = lm.hvl_elem_signed;
+        formal_elem_four_state = lm.hvl_elem_four_state;
+      }
     }
   }
-  return std::make_unique<ir::IrExpr>(
-      ir::IrExpr{.node = std::make_unique<ir::CollectionLitIrExpr>(std::move(clit)), .loc = loc});
+
+  if (formal_dims.empty() ||
+      (formal_dims[0] != ir::HvlKind::kQueue && formal_dims[0] != ir::HvlKind::kDynArray)) {
+    return lowered_arg;
+  }
+
+  const bool use_formal_elem = (formal_elem_w > 0u && arr.hvl_elem_kind == ir::HvlKind::kNone);
+  const uint32_t elem_w = use_formal_elem ? formal_elem_w : arr.elem_width;
+  const bool elem_sg = use_formal_elem ? formal_elem_signed : arr.elem_signed;
+  const bool elem_4s = use_formal_elem ? formal_elem_four_state : arr.elem_four_state;
+  const bool needs_two_state_conv =
+      (arr.elem_four_state && !formal_elem_four_state && arr.hvl_elem_kind == ir::HvlKind::kNone);
+
+  // Fast path: 1-D fixed unpacked array with matching state domain -> O(1) IR concat splice.
+  if (ar->indices.empty() && arr.dims.size() == 1u && !needs_two_state_conv) {
+    ir::CollectionLitIrExpr clit;
+    clit.kind = formal_dims[0];
+    clit.is_concat = true;
+    clit.elem_width = elem_w;
+    clit.elem_signed = elem_sg;
+    clit.elem_four_state = elem_4s;
+    clit.elem_is_handle = IsGcTracedHvlKind(arr.hvl_elem_kind);
+    clit.elem_handle_offsets = arr.embedded_handle_offsets;
+    clit.elems.push_back(std::move(lowered_arg));
+    return std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = std::make_unique<ir::CollectionLitIrExpr>(std::move(clit)), .loc = loc});
+  }
+  if (needs_two_state_conv && arr.total_elems > 1024u) {
+    // Large 4-state->2-state fixed array: defer to O(1)-IR runtime marshaling with ToTwoState().
+    return lowered_arg;
+  }
+
+  // Constant-prefix / multi-dimensional fixed unpacked array -> nested CollectionLitIrExpr tree.
+  std::vector<Logic4> prefix_consts;
+  prefix_consts.reserve(ar->indices.size());
+  for (const ir::IrExprPtr& idx_e : ar->indices) {
+    if (idx_e == nullptr) {
+      return lowered_arg;
+    }
+    const auto* ce = std::get_if<ir::ConstExpr>(&idx_e->node);
+    if (ce == nullptr || ce->is_real) {
+      // Dynamic prefix index (e.g. `matrix[i]`): defer to runtime marshaling in kernel_sync_call.
+      return lowered_arg;
+    }
+    prefix_consts.push_back(ce->value);
+  }
+
+  const size_t start_dim = ar->indices.size();
+  uint64_t sub_total = 1u;
+  for (size_t d = start_dim; d < arr.dims.size(); ++d) {
+    sub_total *= std::max<uint32_t>(1u, arr.dims[d].count);
+    if (sub_total > kMaxMarshalFixedArrayElems) {
+      return lowered_arg;
+    }
+  }
+
+  std::vector<int64_t> dyn_path;
+  dyn_path.reserve(arr.dims.size() - start_dim);
+  const auto build_dim = [&](auto&& self, size_t d) -> ir::IrExprPtr {
+    const size_t rel_d = d - start_dim;
+    const ir::HvlKind dim_kind =
+        (rel_d < formal_dims.size()) ? formal_dims[rel_d] : ir::HvlKind::kDynArray;
+    const bool is_leaf = (d + 1u == arr.dims.size());
+    const ir::ArrayDimInfo& dim = arr.dims[d];
+
+    ir::CollectionLitIrExpr clit;
+    clit.kind = dim_kind;
+    if (is_leaf) {
+      clit.elem_width = elem_w;
+      clit.elem_signed = elem_sg;
+      clit.elem_four_state = elem_4s;
+      clit.elem_is_handle = IsGcTracedHvlKind(arr.hvl_elem_kind);
+      clit.elem_handle_offsets = arr.embedded_handle_offsets;
+    } else {
+      clit.elem_width = 64u;
+      clit.elem_signed = false;
+      clit.elem_is_handle = true;
+      clit.elem_kind =
+          (rel_d + 1u < formal_dims.size()) ? formal_dims[rel_d + 1u] : ir::HvlKind::kDynArray;
+    }
+    clit.elems.reserve(dim.count);
+    const bool asc = (dim.left <= dim.right);
+    for (uint32_t k = 0u; k < dim.count; ++k) {
+      const int64_t sv_idx =
+          asc ? (dim.left + static_cast<int64_t>(k)) : (dim.left - static_cast<int64_t>(k));
+      if (!is_leaf) {
+        dyn_path.push_back(sv_idx);
+        clit.elems.push_back(self(self, d + 1u));
+        dyn_path.pop_back();
+      } else {
+        std::vector<ir::IrExprPtr> idxs;
+        idxs.reserve(arr.dims.size());
+        for (const Logic4& pv : prefix_consts) {
+          idxs.push_back(std::make_unique<ir::IrExpr>(
+              ir::IrExpr{.node = ir::ConstExpr{.value = pv}, .loc = loc}));
+        }
+        for (const int64_t sv_p : dyn_path) {
+          idxs.push_back(std::make_unique<ir::IrExpr>(
+              ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::FromI64(32u, sv_p, true)},
+                         .loc = loc}));
+        }
+        idxs.push_back(std::make_unique<ir::IrExpr>(
+            ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::FromI64(32u, sv_idx, true)},
+                       .loc = loc}));
+        ir::IrExprPtr elem_e = std::make_unique<ir::IrExpr>(
+            ir::IrExpr{.node = ir::ArrayReadExpr{.array = arr.id, .indices = std::move(idxs)},
+                       .loc = loc});
+        if (needs_two_state_conv) {
+          elem_e = std::make_unique<ir::IrExpr>(ir::IrExpr{
+              .node = ir::CastIrExpr{.target_width = elem_w,
+                                     .target_signed = elem_sg,
+                                     .to_two_state = true,
+                                     .operand = std::move(elem_e)},
+              .loc = loc});
+        }
+        clit.elems.push_back(std::move(elem_e));
+      }
+    }
+    return std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = std::make_unique<ir::CollectionLitIrExpr>(std::move(clit)), .loc = loc});
+  };
+  return build_dim(build_dim, start_dim);
 }
 
 }  // namespace svpp::frontend::detail

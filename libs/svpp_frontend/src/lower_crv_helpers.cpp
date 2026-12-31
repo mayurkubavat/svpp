@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include "lower_crv_assoc.hpp"
 #include "lower_crv_util.hpp"
 #include "lower_internal.hpp"
 
@@ -304,7 +305,7 @@ std::optional<uint32_t> Lowerer::ResolvePureConstraintCallee(const lang::Expr& c
 namespace {
 
 bool IsCrvArrayFieldMeta(const ir::ClassFieldMeta& fm) noexcept {
-  return fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray;
+  return IsCrvArrayLikeField(fm);
 }
 
 bool MatchesRandReceiverImpl(const lang::Expr& a, const lang::Expr* b, uint32_t depth) noexcept {

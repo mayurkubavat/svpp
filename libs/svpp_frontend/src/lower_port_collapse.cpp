@@ -455,68 +455,6 @@ void ResolvePortCollapseXmrs(const lang::ElaboratedDesign& elab, PortCollapseAna
   analysis.recorded_xmrs.clear();
 }
 
-bool Lowerer::HasPortDelayToken(SourceLoc name_loc) const noexcept {
-  if (!name_loc.IsKnown() || tokens_.empty()) {
-    return false;
-  }
-  const auto lit = token_idx_by_loc_.find(PackLocKey(name_loc));
-  if (lit == token_idx_by_loc_.end()) {
-    return false;
-  }
-  int paren_depth = 0;
-  int bracket_depth = 0;
-  for (size_t back = lit->second; back > 0u;) {
-    const lang::Token& prev = tokens_[--back];
-    if (prev.kind == lang::TokenKind::kRParen) {
-      ++paren_depth;
-    } else if (prev.kind == lang::TokenKind::kLParen) {
-      if (paren_depth-- == 0) {
-        break;
-      }
-    } else if (prev.kind == lang::TokenKind::kRBracket) {
-      ++bracket_depth;
-    } else if (prev.kind == lang::TokenKind::kLBracket && bracket_depth > 0) {
-      --bracket_depth;
-    } else if (paren_depth == 0 && bracket_depth == 0) {
-      if (prev.kind == lang::TokenKind::kHash || prev.text == "#") {
-        return true;
-      }
-      if (prev.kind == lang::TokenKind::kSemicolon || prev.kind == lang::TokenKind::kKwInput ||
-          prev.kind == lang::TokenKind::kKwOutput || prev.kind == lang::TokenKind::kKwInout ||
-          prev.kind == lang::TokenKind::kKwModule || prev.kind == lang::TokenKind::kKwBegin ||
-          prev.kind == lang::TokenKind::kKwEnd) {
-        break;
-      }
-    }
-  }
-  int fwd_paren = 0;
-  int fwd_bracket = 0;
-  const size_t fwd_end = std::min(tokens_.size(), lit->second + 32u);
-  for (size_t fwd = lit->second + 1u; fwd < fwd_end; ++fwd) {
-    const lang::Token& tok = tokens_[fwd];
-    if (tok.kind == lang::TokenKind::kLParen) {
-      ++fwd_paren;
-    } else if (tok.kind == lang::TokenKind::kRParen) {
-      if (fwd_paren-- == 0) {
-        break;
-      }
-    } else if (tok.kind == lang::TokenKind::kLBracket) {
-      ++fwd_bracket;
-    } else if (tok.kind == lang::TokenKind::kRBracket && fwd_bracket > 0) {
-      --fwd_bracket;
-    } else if (fwd_paren == 0 && fwd_bracket == 0) {
-      if (tok.kind == lang::TokenKind::kHash || tok.text == "#") {
-        return true;
-      }
-      if (tok.kind == lang::TokenKind::kSemicolon || tok.kind == lang::TokenKind::kComma ||
-          tok.text == "=" || tok.kind == lang::TokenKind::kIdent) {
-        break;
-      }
-    }
-  }
-  return false;
-}
-
 void Lowerer::PopulateChildWriterCounts(size_t ctx_idx) {
   if (preserve_port_signals_ || ctx_idx >= scopes_.size()) {
     return;
@@ -671,10 +609,14 @@ bool Lowerer::TryCollapsePort(size_t ctx_idx, size_t parent_ctx_idx,
 
   // Common predicate 4: exact type/layout match with parent SimSignal.
   if (psig.hvl_kind != ir::HvlKind::kNone || !eff_port.unpacked_dims.empty() ||
+      !eff_port.type.unpacked_dims.empty() ||
       ClassifyHvlKind(eff_port.type, eff_port.unpacked_dims, ctx_idx) != ir::HvlKind::kNone) {
     return false;
   }
   if (!eff_port.type.is_packed && !eff_port.type.struct_fields.empty()) {
+    return false;
+  }
+  if (eff_port.type.packed_dims.size() >= 2u || design_.signal_packed_dims.contains(psig_id.raw)) {
     return false;
   }
   if (psig.width != eff_port.type.width || psig.msb != eff_port.type.msb ||

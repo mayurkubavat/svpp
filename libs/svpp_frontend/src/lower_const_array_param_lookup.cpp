@@ -284,6 +284,8 @@ Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayFromConstParam(ArrayId aid,
                                                                bool non_blocking,
                                                                SourceLoc loc) const {
   const ir::SimArray& arr = design_.arrays[aid.Index()];
+  const auto* hint = scopes_[arr.scope.Index()].FindDirectArrayElemType(arr.name);
+  const bool elem_is_real = hint != nullptr && hint->kind == lang::BaseTypeKind::kReal;
   if (arr.dims.size() != 1u) {
     return std::unexpected(
         Error::Make(ErrorCode::kElaboration,
@@ -322,7 +324,8 @@ Result<ir::BlockIrStmt> Lowerer::LowerFixedArrayFromConstParam(ArrayId aid,
                                                          std::move(alv)),
                                                      .width = arr.elem_width,
                                                      .is_signed = arr.elem_signed,
-                                                     .four_state = arr.elem_four_state},
+                                                     .four_state = arr.elem_four_state,
+                                                     .is_real = elem_is_real},
                                  .rhs = std::move(val)},
         .loc = loc}));
   }

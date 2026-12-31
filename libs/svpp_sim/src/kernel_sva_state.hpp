@@ -184,6 +184,7 @@ struct SvaRuntimeState {
   std::vector<uint64_t> pending_sample_clock_ticks;
   uint64_t assertions_passed = 0;
   uint64_t assertions_failed = 0;
+  uint64_t assertions_failed_unhandled = 0;
   uint64_t assertions_vacuous = 0;
   uint64_t assertions_covered = 0;
   uint64_t assertions_disabled = 0;

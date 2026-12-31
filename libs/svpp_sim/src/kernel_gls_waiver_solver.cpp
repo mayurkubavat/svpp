@@ -309,28 +309,66 @@ ir::TfileAction GlsTimingEngine::EffectiveWaiverForScope(ScopeId scope) const no
 // =============================================================================
 
 void Kernel::Impl::InitGlsTiming(const ir::SimDesign& design) {
-  const bool need_engine = !design.gls.Empty() ||
-                           !owner_kernel_->options_.gls.tfile_paths.empty() ||
-                           !owner_kernel_->options_.gls.inline_tfiles.empty() ||
-                           owner_kernel_->options_.gls.pulse_r_percent.has_value() ||
-                           owner_kernel_->options_.gls.pulse_e_percent.has_value() ||
-                           owner_kernel_->options_.gls.pulse_style_override.has_value() ||
-                           owner_kernel_->options_.gls.transport_path_delays ||
-                           owner_kernel_->options_.gls.disable_specify ||
-                           owner_kernel_->options_.gls.disable_timing_checks;
+  const GlsTimingOptions& gls_opts = owner_kernel_->options_.gls;
+  bool disable_specify = gls_opts.disable_specify;
+  bool disable_timing_checks = gls_opts.disable_timing_checks;
+  bool has_tfile = !gls_opts.tfile_paths.empty() || !gls_opts.inline_tfiles.empty();
   bool has_gls_plusarg = false;
-  for (const std::string& p : owner_kernel_->options_.plusargs) {
-    if (p == "mindelays" || p == "typdelays" || p == "maxdelays" || p == "nospecify" ||
-        p == "notimingchecks" || p == "delay_mode_zero" || p == "delay_mode_unit" ||
-        p == "transport_path_delays" || p.starts_with("tfile=") || p.starts_with("pulse_")) {
+  for (const std::string& raw : owner_kernel_->options_.plusargs) {
+    const std::string_view arg = (!raw.empty() && raw[0] == '+') ? std::string_view(raw).substr(1u)
+                                                                 : std::string_view(raw);
+    if (arg == "nospecify") {
+      disable_specify = true;
       has_gls_plusarg = true;
+    } else if (arg == "notimingchecks") {
+      disable_timing_checks = true;
+      has_gls_plusarg = true;
+    } else if (arg.starts_with("tfile=")) {
+      has_tfile = true;
+      has_gls_plusarg = true;
+    } else if (arg == "mindelays" || arg == "typdelays" || arg == "maxdelays" ||
+               arg == "delay_mode_zero" || arg == "delay_mode_unit" ||
+               arg == "transport_path_delays" || arg.starts_with("pulse_")) {
+      has_gls_plusarg = true;
+    }
+  }
+
+  bool has_delayed_wire_links = false;
+  for (const ir::TimingCheckIR& tc : design.gls.timing_checks) {
+    if (tc.delayed_ref_sig.IsValid() || tc.delayed_data_sig.IsValid()) {
+      has_delayed_wire_links = true;
       break;
     }
   }
+
+  // Bypass GLS engine creation and hook installation when both `+nospecify` and
+  // `+notimingchecks` are active and no UDPs, §31.9 delayed-wire links, or tfiles require it.
+  if (disable_specify && disable_timing_checks && design.gls.udp_instances.empty() &&
+      !has_delayed_wire_links && !has_tfile) {
+    return;
+  }
+
+  const bool need_engine = !design.gls.Empty() || has_tfile ||
+                           gls_opts.pulse_r_percent.has_value() ||
+                           gls_opts.pulse_e_percent.has_value() ||
+                           gls_opts.pulse_style_override.has_value() ||
+                           gls_opts.transport_path_delays || gls_opts.disable_specify ||
+                           gls_opts.disable_timing_checks;
   if (!need_engine && !has_gls_plusarg) {
     return;
   }
   EnsureGlsTimingEngine(design);
+}
+
+void Kernel::Impl::ApplyGlsHookFlags() {
+  if (gls_timing == nullptr || signal_hook_flags_.empty()) {
+    return;
+  }
+  std::vector<SignalId> hooked;
+  gls_timing->CollectHookedSignals(hooked);
+  for (SignalId sid : hooked) {
+    SetSignalHookFlag(sid, kHookGlsOrGateSwitch);
+  }
 }
 
 GlsTimingEngine& Kernel::Impl::EnsureGlsTimingEngine(const ir::SimDesign& design) {
@@ -360,7 +398,8 @@ GlsTimingEngine& Kernel::Impl::EnsureGlsTimingEngine(const ir::SimDesign& design
           }
           in_gls_commit_ = prev;
         });
-    SetAllSignalsHookFlag(kHookGlsOrGateSwitch);
+    gls_timing->SetHookRefreshCallback([this]() { ApplyGlsHookFlags(); });
+    ApplyGlsHookFlags();
   }
   return *gls_timing;
 }
@@ -470,7 +509,15 @@ GlsTimingEngine* Kernel::MutableGlsTiming() {
 }
 
 GlsTimingStats Kernel::GlsStats() const noexcept {
-  return impl_->gls_timing != nullptr ? impl_->gls_timing->Stats() : GlsTimingStats{};
+  GlsTimingStats st = impl_->gls_timing != nullptr ? impl_->gls_timing->Stats() : GlsTimingStats{};
+  uint64_t hooked = 0;
+  for (uint8_t f : impl_->signal_hook_flags_) {
+    if ((f & Impl::kHookGlsOrGateSwitch) != 0u) {
+      ++hooked;
+    }
+  }
+  st.gls_or_gate_switch_hooked_signals = hooked;
+  return st;
 }
 
 const std::vector<TimingViolationEvent>& Kernel::GlsTimingViolations() const noexcept {

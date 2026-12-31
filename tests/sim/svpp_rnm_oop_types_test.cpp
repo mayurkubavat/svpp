@@ -1148,4 +1148,432 @@ endmodule
   EXPECT_EQ(res->stdout_text, "TD_SCOPE plain=99 h16=16\n");
 }
 
+// =============================================================================
+// 6. S-3: Unified Formal Struct/Collection Arg Hints & Class Method Named /
+//    Omitted Default Arguments
+// =============================================================================
+
+TEST(SvppRnmOopTypesTest, ClassMethodNamedAndOmittedDefaultArgs) {
+  const auto res = CompileAndRun(R"sv(
+class BaseCalc;
+  int seed;
+  function new(int a = 10, int b = 20);
+    seed = a * 100 + b;
+  endfunction
+
+  virtual function int calc(int a = 1, int b = 2, int c = 3);
+    return a * 100 + b * 10 + c;
+  endfunction
+
+  static function int static_calc(int a = 4, int b = 5);
+    return a * 10 + b;
+  endfunction
+
+  task automatic compute_out(int a = 10, output int out_v, input int b = 20);
+    out_v = a * 100 + b;
+  endtask
+
+  task automatic bump_inout(int scale = 2, inout int acc, input int delta = 5);
+    acc = acc * scale + delta;
+  endtask
+
+  task automatic mutate_ref(int idx = 0, ref int arr[2], input int val = 77);
+    arr[idx] = val;
+  endtask
+endclass
+
+class SubCalc extends BaseCalc;
+  function new(int a = 10, int b = 20);
+    super.new(.b(b), .a(a));
+  endfunction
+
+  function int call_super_and_bare();
+    int r1, r2, r3;
+    r1 = super.calc(.b(5));
+    r2 = calc(.c(9), .a(7));
+    r3 = calc(, 8);
+    return r1 + r2 + r3;
+  endfunction
+endclass
+
+module top;
+  int fixed_arr[2];
+  initial begin
+    SubCalc s1, s2, s3;
+    int r_named, r_omit1, r_omit2, r_mix, r_empty_named, r_zero, r_omit_named;
+    int r_stat1, r_stat2, r_sub;
+    int out_v, acc_v;
+
+    s1 = new(.b(5));
+    s2 = new(, 7);
+    s3 = new();
+
+    r_named = s1.calc(.c(9), .a(4));
+    r_omit1 = s1.calc(, 5);
+    r_omit2 = s1.calc(, , 8);
+    r_mix = s1.calc(6, .c(7));
+    r_empty_named = s1.calc(.a(), .b(4));
+    r_zero = s1.calc();
+    r_omit_named = s1.calc(, .b(4));
+
+    r_stat1 = BaseCalc::static_calc(.b(9));
+    r_stat2 = BaseCalc::static_calc(, 3);
+    r_sub = s1.call_super_and_bare();
+
+    out_v = 0;
+    s1.compute_out(.b(6), .out_v(out_v));
+    acc_v = 11;
+    s1.bump_inout(.delta(3), .acc(acc_v));
+    fixed_arr[0] = 1;
+    fixed_arr[1] = 2;
+    s1.mutate_ref(.idx(1), .arr(fixed_arr));
+
+    $display("CTOR=%0d,%0d,%0d", s1.seed, s2.seed, s3.seed);
+    $display("CALC=%0d,%0d,%0d,%0d,%0d,%0d,%0d",
+             r_named, r_omit1, r_omit2, r_mix, r_empty_named, r_zero, r_omit_named);
+    $display("STAT=%0d,%0d SUB=%0d", r_stat1, r_stat2, r_sub);
+    $display("LVAL out=%0d acc=%0d arr=%0d,%0d", out_v, acc_v, fixed_arr[0], fixed_arr[1]);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // s1.seed = 10*100+5=1005, s2.seed = 10*100+7=1007, s3.seed = 10*100+20=1020
+  // r_named = 429, r_omit1 = 153, r_omit2 = 128, r_mix = 627, r_empty_named = 143, r_zero = 123
+  // r_omit_named = 143
+  // r_stat1 = 49, r_stat2 = 43
+  // r_sub = 153 + 729 + 183 = 1065
+  // out_v = 1006, acc_v = 11*2+3 = 25, fixed_arr = {1, 77}
+  EXPECT_EQ(res->stdout_text,
+            "CTOR=1005,1007,1020\n"
+            "CALC=429,153,128,627,143,123,143\n"
+            "STAT=49,43 SUB=1065\n"
+            "LVAL out=1006 acc=25 arr=1,77\n");
+}
+
+TEST(SvppRnmOopTypesTest, ClassMethodStructAndCollectionPatternArgHints) {
+  const auto res = CompileAndRun(R"sv(
+package s3_hint_pkg;
+  typedef struct {
+    int x;
+    int arr[2];
+  } inner_s;
+
+  typedef struct {
+    int a;
+    inner_s sub;
+  } outer_s;
+
+  typedef struct {
+    int k;
+    int v;
+  } pair_s;
+
+  typedef pair_s pair_q_t[$];
+  typedef pair_s pair_arr_t[2];
+
+  class BaseHolder;
+    int init_sum;
+
+    function new(outer_s s = '{a: 1, sub: '{x: 2, arr: '{3, 4}}});
+      init_sum = s.a + s.sub.x + s.sub.arr[0] + s.sub.arr[1];
+    endfunction
+
+    virtual function int take_outer(outer_s s = '{a: 2, sub: '{x: 3, arr: '{4, 5}}},
+                                    int bias = 10);
+      return s.a + s.sub.x + s.sub.arr[0] + s.sub.arr[1] + bias;
+    endfunction
+
+    static function int static_outer(outer_s s);
+      return s.a * 10 + s.sub.x + s.sub.arr[0] + s.sub.arr[1];
+    endfunction
+
+    function int take_q(pair_s q[$] = '{ '{k: 1, v: 2}, '{k: 3, v: 4} }, int bias = 0);
+      int sum;
+      sum = bias;
+      foreach (q[i]) begin
+        sum = sum + q[i].k * 10 + q[i].v;
+      end
+      return sum;
+    endfunction
+
+    function int take_td_q(pair_q_t q);
+      int sum;
+      sum = 0;
+      foreach (q[i]) begin
+        sum = sum + q[i].k + q[i].v;
+      end
+      return sum;
+    endfunction
+
+    function int take_arr(pair_arr_t a);
+      return a[0].k + a[0].v + a[1].k + a[1].v;
+    endfunction
+
+    function int take_dyn(pair_s d[]);
+      int sum;
+      sum = 0;
+      foreach (d[i]) begin
+        sum = sum + d[i].k + d[i].v;
+      end
+      return sum;
+    endfunction
+  endclass
+
+  class SubHolder extends BaseHolder;
+    function new(outer_s s = '{a: 1, sub: '{x: 2, arr: '{3, 4}}});
+      super.new(s);
+    endfunction
+
+    function int via_super();
+      return super.take_outer('{a: 5, sub: '{x: 6, arr: '{7, 8}}}, 0);
+    endfunction
+  endclass
+
+  class ParamBox #(type T = int, int DEF = 100);
+    function int eval_item(T item, int bias = DEF);
+      return item.a + item.sub.x + item.sub.arr[0] + item.sub.arr[1] + bias;
+    endfunction
+  endclass
+endpackage
+
+module top;
+  initial begin
+    s3_hint_pkg::SubHolder h1, h2;
+    s3_hint_pkg::ParamBox#(s3_hint_pkg::outer_s, 50) pb;
+    int r_outer, r_outer_def, r_super, r_static;
+    int r_q, r_q_def, r_td_q, r_arr, r_dyn, r_param;
+
+    h1 = new();
+    h2 = new('{a: 10, sub: '{x: 20, arr: '{30, 40}}});
+    pb = new();
+
+    r_outer = h1.take_outer('{a: 1, sub: '{x: 2, arr: '{3, 4}}}, 100);
+    r_outer_def = h1.take_outer(.bias(20));
+    r_super = h1.via_super();
+    r_static = s3_hint_pkg::BaseHolder::static_outer('{a: 3, sub: '{x: 4, arr: '{5, 6}}});
+
+    r_q = h1.take_q('{ '{k: 2, v: 5}, '{k: 3, v: 7} });
+    r_q_def = h1.take_q(.bias(5));
+    r_td_q = h1.take_td_q('{ '{k: 1, v: 2}, '{k: 3, v: 4}, '{k: 5, v: 6} });
+    r_arr = h1.take_arr('{ '{k: 4, v: 5}, '{k: 6, v: 7} });
+    r_dyn = h1.take_dyn('{ '{k: 8, v: 9}, '{k: 10, v: 11} });
+    r_param = pb.eval_item(.item('{a: 1, sub: '{x: 2, arr: '{3, 4}}}));
+
+    $display("INIT=%0d,%0d", h1.init_sum, h2.init_sum);
+    $display("OUTER=%0d,%0d,%0d,%0d", r_outer, r_outer_def, r_super, r_static);
+    $display("COLL=%0d,%0d,%0d,%0d,%0d PARAM=%0d",
+             r_q, r_q_def, r_td_q, r_arr, r_dyn, r_param);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // init_sum: h1=1+2+3+4=10, h2=10+20+30+40=100
+  // r_outer=110, r_outer_def=2+3+4+5+20=34, r_super=5+6+7+8=26, r_static=30+4+5+6=45
+  // r_q=(25)+(37)=62, r_q_def=12+34+5=51, r_td_q=21, r_arr=22, r_dyn=38, r_param=10+50=60
+  EXPECT_EQ(res->stdout_text,
+            "INIT=10,100\n"
+            "OUTER=110,34,26,45\n"
+            "COLL=62,51,21,22,38 PARAM=60\n");
+}
+
+TEST(SvppRnmOopTypesTest, VirtualOverridePureVirtualAndExternDefaultArgs) {
+  const auto res = CompileAndRun(R"sv(
+typedef struct {
+  int a;
+  int b;
+} vpair_t;
+
+virtual class AbsOp;
+  pure virtual function int op(int a = 10, int b = 20);
+  pure virtual function int sum_pair(vpair_t p = '{a: 3, b: 4});
+endclass
+
+class AddOp extends AbsOp;
+  virtual function int op(int a, int b);
+    return a * 100 + b;
+  endfunction
+  virtual function int sum_pair(vpair_t p);
+    return p.a * 10 + p.b;
+  endfunction
+  extern function int ext_calc(int a = 7, int b = 8);
+endclass
+
+function int AddOp::ext_calc(int a, int b);
+  return a * 10 + b;
+endfunction
+
+module top;
+  initial begin
+    AddOp impl;
+    AbsOp bh;
+    int r1, r2, r3, r4, r5, r6, r7, r8;
+    impl = new();
+    bh = impl;
+
+    r1 = bh.op(.b(5));
+    r2 = bh.op(, 6);
+    r3 = bh.sum_pair();
+    r4 = bh.sum_pair('{a: 8, b: 9});
+    r5 = impl.op(.b(3));
+    r6 = impl.op();
+    r7 = impl.ext_calc(.b(2));
+    r8 = impl.ext_calc();
+
+    $display("VIRT=%0d,%0d,%0d,%0d DER=%0d,%0d EXT=%0d,%0d",
+             r1, r2, r3, r4, r5, r6, r7, r8);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // r1=1005, r2=1006, r3=34, r4=89, r5=1003, r6=1020, r7=72, r8=78
+  EXPECT_EQ(res->stdout_text, "VIRT=1005,1006,34,89 DER=1003,1020 EXT=72,78\n");
+}
+
+TEST(SvppRnmOopTypesTest, ClassMethodNamedArgErrorDiagnostics) {
+  // 1. Unknown named argument on class method call.
+  EXPECT_FALSE(svpp::frontend::CompileString("unknown_named_arg.sv", std::string(R"sv(
+class C;
+  function int m(int a = 1, int b = 2);
+    return a + b;
+  endfunction
+endclass
+module top;
+  initial begin
+    C c;
+    int r;
+    c = new();
+    r = c.m(.bogus(3));
+  end
+endmodule
+)sv"))
+                   .has_value());
+
+  // 2. Duplicate named argument on class method call.
+  EXPECT_FALSE(svpp::frontend::CompileString("dup_named_arg.sv", std::string(R"sv(
+class C;
+  function int m(int a = 1, int b = 2);
+    return a + b;
+  endfunction
+endclass
+module top;
+  initial begin
+    C c;
+    int r;
+    c = new();
+    r = c.m(.a(1), .a(2));
+  end
+endmodule
+)sv"))
+                   .has_value());
+
+  // 3. Positional argument after named argument on class method call (IEEE §13.5.4).
+  EXPECT_FALSE(svpp::frontend::CompileString("pos_after_named_arg.sv", std::string(R"sv(
+class C;
+  function int m(int a = 1, int b = 2);
+    return a + b;
+  endfunction
+endclass
+module top;
+  initial begin
+    C c;
+    int r;
+    c = new();
+    r = c.m(.b(2), 1);
+  end
+endmodule
+)sv"))
+                   .has_value());
+
+  // 4. Omitted positional slot followed by duplicate named binding to the same slot (§13.5.4).
+  EXPECT_FALSE(svpp::frontend::CompileString("omit_dup_slot0.sv", std::string(R"sv(
+class C;
+  function int m(int a = 1, int b = 2);
+    return a + b;
+  endfunction
+endclass
+module top;
+  initial begin
+    C c;
+    int r;
+    c = new();
+    r = c.m(, .a(1));
+  end
+endmodule
+)sv"))
+                   .has_value());
+
+  EXPECT_FALSE(svpp::frontend::CompileString("omit_dup_slot1.sv", std::string(R"sv(
+class C;
+  function int m(int a = 1, int b = 2, int c = 3);
+    return a + b + c;
+  endfunction
+endclass
+module top;
+  initial begin
+    C c;
+    int r;
+    c = new();
+    r = c.m(1, , .b(2));
+  end
+endmodule
+)sv"))
+                   .has_value());
+}
+
+TEST(SvppRnmOopTypesTest, PackageTypedefUnpackedDimShadowedByClassAndModuleParam) {
+  const auto res = CompileAndRun(R"sv(
+package s3_dim_pkg;
+  localparam int N = 2;
+  typedef struct {
+    int k;
+    int v;
+  } item_s;
+  typedef item_s arr_t[N];
+endpackage
+
+class ShadowCallee #(int N = 4);
+  function int sum_arr(s3_dim_pkg::arr_t a);
+    int s;
+    s = 0;
+    foreach (a[i]) begin
+      s = s + a[i].k * 10 + a[i].v;
+    end
+    return s;
+  endfunction
+endclass
+
+module top;
+  localparam int N = 5;
+
+  function automatic int mod_sum(s3_dim_pkg::arr_t a);
+    int s;
+    s = 0;
+    foreach (a[i]) begin
+      s = s + a[i].k * 10 + a[i].v;
+    end
+    return s;
+  endfunction
+
+  initial begin
+    ShadowCallee#(4) sc;
+    int r_cls_def, r_cls_keyed, r_mod_def;
+    sc = new();
+    r_cls_def = sc.sum_arr('{default: '{k: 1, v: 2}});
+    r_cls_keyed = sc.sum_arr('{0: '{k: 3, v: 4}, default: '{k: 1, v: 2}});
+    r_mod_def = mod_sum('{default: '{k: 1, v: 2}});
+    $display("SHADOW_DIM cls_def=%0d cls_keyed=%0d mod_def=%0d",
+             r_cls_def, r_cls_keyed, r_mod_def);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // s3_dim_pkg::N == 2 (not ShadowCallee::N == 4 or top::N == 5):
+  // r_cls_def = 12 + 12 = 24, r_cls_keyed = 34 + 12 = 46, r_mod_def = 12 + 12 = 24
+  EXPECT_EQ(res->stdout_text, "SHADOW_DIM cls_def=24 cls_keyed=46 mod_def=24\n");
+}
+
 }  // namespace

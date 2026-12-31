@@ -18,6 +18,9 @@
 
 namespace svpp::frontend::detail {
 
+std::vector<lang::ScopeSegment> BuildDataTypeScopeChain(const lang::DataType& dt);
+std::string BuildDataTypeQualifiedBase(const lang::DataType& dt);
+
 namespace {
 
 struct DepthGuard {
@@ -574,14 +577,19 @@ void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& c
           Expr(a.expr_val.get());
     }
     void Chain(const lang::CompactVector<lang::ScopeSegment>& chain) {
-      for (size_t ci = 0u; ci < chain.size(); ++ci) {
+      const bool lead_pkg =
+          chain.size() > 1u && chain[0].param_args.empty() &&
+          (chain[0].name == "$unit" || self.elab_.packages.contains(chain[0].name));
+      std::string qual;
+      for (size_t ci = lead_pkg ? 1u : 0u; ci < chain.size(); ++ci) {
         const auto& seg = chain[ci];
+        qual = qual.empty() ? seg.name : (qual + "::" + seg.name);
         if (!seg.param_args.empty()) {
           Args(seg.param_args);
-          self.InstantiateNestedClassSpec(seg.name, seg.param_args);
-        } else {
+          self.InstantiateNestedClassSpec(lead_pkg ? (chain[0].name + "::" + qual) : qual,
+                                          seg.param_args);
+        } else
           self.InstantiateBareDefaultClassSpec(chain, ci, std::nullopt);
-        }
       }
     }
     void Exprs(std::span<const lang::ExprPtr> v) {
@@ -599,14 +607,11 @@ void Lowerer::ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& c
     void Type(const lang::DataType& dt) {
       if (Cap())
         return;
-      if (!dt.class_param_args.empty()) {
-        std::string bname = dt.type_name;
-        if (!dt.package_name.empty() && dt.package_name != "$unit" &&
-            !self.elab_.packages.contains(dt.package_name)) {
-          bname = dt.package_name + "::" + dt.type_name;
-        }
-        Args(dt.class_param_args), self.InstantiateNestedClassSpec(bname, dt.class_param_args);
-      }
+      if (!dt.scope_segments.empty())
+        Chain(BuildDataTypeScopeChain(dt));
+      if (!dt.class_param_args.empty())
+        Args(dt.class_param_args),
+            self.InstantiateNestedClassSpec(BuildDataTypeQualifiedBase(dt), dt.class_param_args);
       for (const lang::RangeDim& rd : dt.packed_dims)
         Expr(rd.msb.get()), Expr(rd.lsb.get());
       for (const lang::StructFieldDecl& sf : dt.struct_fields) {

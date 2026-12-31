@@ -838,4 +838,347 @@ endmodule
       << r_scalar->stdout_text;
 }
 
+// =============================================================================
+// S-15: Multi-dimensional packed vector slicing in kernel-backed uvm_hdl_*
+// =============================================================================
+
+TEST(SvppUvm2020HdlBackdoorTest, UvmHdlMultiDimPacked2DAnd3DReadDepositForceRelease) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  typedef logic [1023:0] uvm_hdl_data_t;
+  import "DPI-C" context function int uvm_hdl_check_path(string path);
+  import "DPI-C" context function int uvm_hdl_read(string path, output uvm_hdl_data_t value);
+  import "DPI-C" context function int uvm_hdl_deposit(string path, uvm_hdl_data_t value);
+  import "DPI-C" context function int uvm_hdl_force(string path, uvm_hdl_data_t value);
+  import "DPI-C" context function int uvm_hdl_release(string path);
+  import "DPI-C" context function int uvm_hdl_release_and_read(string path,
+                                                               inout uvm_hdl_data_t value);
+
+  logic [3:0][31:0]      mem;
+  logic [3:0][31:0]      src_wmem;
+  wire  [3:0][31:0]      wmem;
+  assign wmem = src_wmem;
+  logic [1:0][3:0][7:0]  p;
+
+  int ok_check_2d = 0;
+  int ok_read_2d = 0;
+  int ok_deposit_2d = 0;
+  int ok_force_deposit_sib = 0;
+  int ok_force_2d = 0;
+  int ok_3d = 0;
+
+  initial begin
+    automatic uvm_hdl_data_t rval = '0;
+
+    mem[0] = 32'h1111_0000;
+    mem[1] = 32'h2222_0001;
+    mem[2] = 32'h3333_AB02;
+    mem[3] = 32'h4444_0003;
+
+    src_wmem[0] = 32'h0101_0101;
+    src_wmem[1] = 32'h0202_AA02;
+    src_wmem[2] = 32'h0303_0303;
+    src_wmem[3] = 32'h0404_0404;
+
+    p[0] = 32'h0102_0304;
+    p[1] = 32'hA1B2_C3D4;
+    #1;
+
+    // 1. Path checks on 2D packed vector (valid + invalid/OOB/too-deep/intermediate slice).
+    ok_check_2d = (uvm_hdl_check_path("top.mem") == 1 &&
+                   uvm_hdl_check_path("top.mem[2]") == 1 &&
+                   uvm_hdl_check_path("top.mem[2][7]") == 1 &&
+                   uvm_hdl_check_path("top.mem[2][15:8]") == 1 &&
+                   uvm_hdl_check_path("top.mem[2][8+:8]") == 1 &&
+                   uvm_hdl_check_path("top.mem[2][15-:8]") == 1 &&
+                   uvm_hdl_check_path("top.mem[3:1]") == 1 &&
+                   uvm_hdl_check_path("top.mem[1+:2]") == 1 &&
+                   uvm_hdl_check_path("top.mem[2-:2]") == 1 &&
+                   uvm_hdl_check_path("top.mem[4]") == 0 &&
+                   uvm_hdl_check_path("top.mem[-1]") == 0 &&
+                   uvm_hdl_check_path("top.mem[2][32]") == 0 &&
+                   uvm_hdl_check_path("top.mem[2][-1]") == 0 &&
+                   uvm_hdl_check_path("top.mem[2][32:8]") == 0 &&
+                   uvm_hdl_check_path("top.mem[2][28+:8]") == 0 &&
+                   uvm_hdl_check_path("top.mem[2][3-:8]") == 0 &&
+                   uvm_hdl_check_path("top.mem[2][8+:0]") == 0 &&
+                   uvm_hdl_check_path("top.mem[2][8:15]") == 0 &&
+                   uvm_hdl_check_path("top.mem[1:3]") == 0 &&
+                   uvm_hdl_check_path("top.mem[2][8+ : 8]") == 0 &&
+                   uvm_hdl_check_path("top.mem[2][15- : 8]") == 0 &&
+                   uvm_hdl_check_path("top.mem[2][7][0]") == 0 &&
+                   uvm_hdl_check_path("top.mem[2:1][7]") == 0 &&
+                   uvm_hdl_check_path("top.mem[2:1][7:0]") == 0);
+
+    // 2. Reads on 2D packed vector elements, bit-select, part-select, +/-:, and outer range.
+    if (uvm_hdl_read("top.mem[2]", rval) && rval[31:0] == 32'h3333_AB02 &&
+        uvm_hdl_read("top.mem[2][15:8]", rval) && rval[7:0] == 8'hAB &&
+        uvm_hdl_read("top.mem[2][8+:8]", rval) && rval[7:0] == 8'hAB &&
+        uvm_hdl_read("top.mem[2][15-:8]", rval) && rval[7:0] == 8'hAB &&
+        uvm_hdl_read("top.mem[2][9]", rval) && rval[0] == 1'b1 &&
+        uvm_hdl_read("top.mem[2][10]", rval) && rval[0] == 1'b0 &&
+        uvm_hdl_read("top.mem[2:1]", rval) && rval[63:0] == 64'h3333_AB02_2222_0001 &&
+        uvm_hdl_read("top.mem[4]", rval) == 0) begin
+      ok_read_2d = 1;
+    end
+
+    // 3. Partial slice deposit must update target without corrupting sibling elements.
+    if (uvm_hdl_deposit("top.mem[2][15:8]", 8'hCD) &&
+        uvm_hdl_read("top.mem[2]", rval) && rval[31:0] == 32'h3333_CD02 &&
+        mem[0] == 32'h1111_0000 && mem[1] == 32'h2222_0001 && mem[3] == 32'h4444_0003 &&
+        uvm_hdl_deposit("top.mem[2][0]", 1'b1) &&
+        mem[2] == 32'h3333_CD03 &&
+        uvm_hdl_deposit("top.mem[1]", 32'hDEAD_BEEF) &&
+        mem[0] == 32'h1111_0000 && mem[1] == 32'hDEAD_BEEF &&
+        mem[2] == 32'h3333_CD03 && mem[3] == 32'h4444_0003 &&
+        uvm_hdl_deposit("top.mem[4]", 32'h1) == 0) begin
+      ok_deposit_2d = 1;
+    end
+
+    // 3b. Depositing sibling slice while another slice is forced preserves pre-force driven value.
+    if (uvm_hdl_force("top.mem[0]", 32'hFACE_0000) &&
+        uvm_hdl_read("top.mem[0]", rval) && rval[31:0] == 32'hFACE_0000 &&
+        uvm_hdl_deposit("top.mem[1]", 32'hBEEF_1111) &&
+        uvm_hdl_read("top.mem[0]", rval) && rval[31:0] == 32'hFACE_0000 &&
+        uvm_hdl_read("top.mem[1]", rval) && rval[31:0] == 32'hBEEF_1111 &&
+        uvm_hdl_release_and_read("top.mem[0]", rval) &&
+        rval[31:0] == 32'h1111_0000 && mem[0] == 32'h1111_0000 &&
+        mem[1] == 32'hBEEF_1111 && mem[2] == 32'h3333_CD03 && mem[3] == 32'h4444_0003) begin
+      ok_force_deposit_sib = 1;
+    end
+
+    // 4. Slice force/release on 2D wire keeps siblings live and restores driver on release.
+    if (uvm_hdl_force("top.wmem[2]", 32'hCAFE_BABE) &&
+        uvm_hdl_read("top.wmem[2]", rval) && rval[31:0] == 32'hCAFE_BABE) begin
+      src_wmem[0] = 32'h9999_8888;
+      #1;
+      if (wmem[0] == 32'h9999_8888 && wmem[2] == 32'hCAFE_BABE &&
+          wmem[3] == 32'h0404_0404 &&
+          uvm_hdl_release_and_read("top.wmem[2]", rval) &&
+          rval[31:0] == 32'h0303_0303 && wmem[2] == 32'h0303_0303 &&
+          uvm_hdl_force("top.wmem[1][15:8]", 8'h5A) &&
+          wmem[1] == 32'h0202_5A02 &&
+          uvm_hdl_release("top.wmem[1][15:8]") &&
+          wmem[1] == 32'h0202_AA02) begin
+        ok_force_2d = 1;
+      end
+    end
+
+    // 5. 3D packed vector: check_path, read, bit/slice deposit, and sibling preservation.
+    if (uvm_hdl_check_path("top.p[1]") == 1 &&
+        uvm_hdl_check_path("top.p[1][2]") == 1 &&
+        uvm_hdl_check_path("top.p[1][2][3:0]") == 1 &&
+        uvm_hdl_check_path("top.p[2]") == 0 &&
+        uvm_hdl_check_path("top.p[1][4]") == 0 &&
+        uvm_hdl_check_path("top.p[1][2][8]") == 0 &&
+        uvm_hdl_check_path("top.p[1][2][0][0]") == 0 &&
+        uvm_hdl_read("top.p[1]", rval) && rval[31:0] == 32'hA1B2_C3D4 &&
+        uvm_hdl_read("top.p[1][2]", rval) && rval[7:0] == 8'hB2 &&
+        uvm_hdl_read("top.p[1][2][3:0]", rval) && rval[3:0] == 4'h2 &&
+        uvm_hdl_read("top.p[1][2][7:4]", rval) && rval[3:0] == 4'hB &&
+        uvm_hdl_read("top.p[1][2][5]", rval) && rval[0] == 1'b1 &&
+        uvm_hdl_read("top.p[1][2][6]", rval) && rval[0] == 1'b0 &&
+        uvm_hdl_deposit("top.p[1][2][3:0]", 4'h9) &&
+        uvm_hdl_read("top.p[1][2]", rval) && rval[7:0] == 8'hB9 &&
+        p[1] == 32'hA1B9_C3D4 && p[0] == 32'h0102_0304) begin
+      ok_3d = 1;
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto cr = svpp::frontend::CompileStringWithDiagnostics("uvm_hdl_multidim_2d3d.sv",
+                                                         std::string(kSrc));
+  ASSERT_TRUE(cr.Ok() && cr.design.has_value()) << FormatDiags(cr);
+  const auto& design = cr.design.value();
+
+  // Standalone Kernel without VpiSession directly exercises uvm_runtime.cpp.
+  svpp::sim::Kernel kernel(design);
+  auto st = kernel.Run();
+  ASSERT_TRUE(st.has_value()) << st.error().Format();
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_check_2d"), 1u);
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_read_2d"), 1u);
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_deposit_2d"), 1u);
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_force_deposit_sib"), 1u);
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_force_2d"), 1u);
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_3d"), 1u);
+}
+
+TEST(SvppUvm2020HdlBackdoorTest, UvmHdlMultiDimPackedAscendingNonZeroWideAndUnpackedArray) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  typedef logic [1023:0] uvm_hdl_data_t;
+  import "DPI-C" context function int uvm_hdl_check_path(string path);
+  import "DPI-C" context function int uvm_hdl_read(string path, output uvm_hdl_data_t value);
+  import "DPI-C" context function int uvm_hdl_deposit(string path, uvm_hdl_data_t value);
+
+  typedef struct packed {
+    logic [7:0] hi;
+    logic [7:0] lo;
+  } pair16_t;
+
+  logic [0:3][0:7]       asc;
+  logic [5:2][11:4]      off_vec;
+  logic [-2:-5][-1:-4]   neg_vec;
+  pair16_t [1:0][1:0]    sp2d;
+  logic [1:0][3:0][31:0] mat;
+  logic [1:0][7:0]       uarr [0:3];
+
+  int ok_asc = 0;
+  int ok_nonzero = 0;
+  int ok_neg = 0;
+  int ok_struct2d = 0;
+  int ok_wide = 0;
+  int ok_uarr = 0;
+
+  initial begin
+    automatic uvm_hdl_data_t rval = '0;
+
+    asc[0] = 8'hA5;
+    asc[1] = 8'h3C;
+    asc[2] = 8'h5A;
+    asc[3] = 8'hF0;
+
+    off_vec[2] = 8'h12;
+    off_vec[3] = 8'h34;
+    off_vec[4] = 8'h56;
+    off_vec[5] = 8'h78;
+
+    neg_vec[-5] = 4'h1;
+    neg_vec[-4] = 4'h2;
+    neg_vec[-3] = 4'hB;
+    neg_vec[-2] = 4'hF;
+
+    sp2d[0][0] = 16'h0001;
+    sp2d[0][1] = 16'h0203;
+    sp2d[1][0] = 16'h1011;
+    sp2d[1][1] = 16'hABCD;
+
+    mat[0] = 128'h0001_0002_0003_0004_0005_0006_0007_0008;
+    mat[1] = 128'hA0A1_B0B1_C0C1_D0D1_E0E1_F0F1_1234_5678;
+
+    uarr[0] = 16'h0102;
+    uarr[1] = 16'h1112;
+    uarr[2] = 16'hABCD;
+    uarr[3] = 16'h3132;
+    #1;
+
+    // 1. Ascending packed ranges (`logic [0:3][0:7] asc;`).
+    if (uvm_hdl_check_path("top.asc[0]") == 1 &&
+        uvm_hdl_check_path("top.asc[0][0:3]") == 1 &&
+        uvm_hdl_check_path("top.asc[0][0+:4]") == 1 &&
+        uvm_hdl_check_path("top.asc[0][7-:4]") == 1 &&
+        uvm_hdl_check_path("top.asc[0][3:0]") == 0 &&
+        uvm_hdl_check_path("top.asc[2:1]") == 0 &&
+        uvm_hdl_check_path("top.asc[4]") == 0 &&
+        uvm_hdl_check_path("top.asc[-1]") == 0 &&
+        uvm_hdl_check_path("top.asc[0][8]") == 0 &&
+        uvm_hdl_check_path("top.asc[0][6+:4]") == 0 &&
+        uvm_hdl_check_path("top.asc[0][1-:4]") == 0 &&
+        uvm_hdl_read("top.asc[0]", rval) && rval[7:0] == 8'hA5 &&
+        uvm_hdl_read("top.asc[3]", rval) && rval[7:0] == 8'hF0 &&
+        uvm_hdl_read("top.asc[0][0]", rval) && rval[0] == asc[0][0] &&
+        uvm_hdl_read("top.asc[0][1]", rval) && rval[0] == asc[0][1] &&
+        uvm_hdl_read("top.asc[0][7]", rval) && rval[0] == asc[0][7] &&
+        uvm_hdl_read("top.asc[0][0:3]", rval) && rval[3:0] == 4'hA &&
+        uvm_hdl_read("top.asc[0][4:7]", rval) && rval[3:0] == 4'h5 &&
+        uvm_hdl_read("top.asc[0][0+:4]", rval) && rval[3:0] == 4'hA &&
+        uvm_hdl_read("top.asc[0][7-:4]", rval) && rval[3:0] == 4'h5 &&
+        uvm_hdl_read("top.asc[1:2]", rval) && rval[15:0] == 16'h3C5A &&
+        uvm_hdl_deposit("top.asc[0][0:3]", 4'h6) &&
+        asc[0] == 8'h65 && asc[1] == 8'h3C && asc[2] == 8'h5A && asc[3] == 8'hF0 &&
+        uvm_hdl_deposit("top.asc[2]", 8'h99) &&
+        asc[0] == 8'h65 && asc[1] == 8'h3C && asc[2] == 8'h99 && asc[3] == 8'hF0) begin
+      ok_asc = 1;
+    end
+
+    // 2. Non-zero LSB bounds (`logic [5:2][11:4] off_vec;`).
+    if (uvm_hdl_check_path("top.off_vec[2]") == 1 &&
+        uvm_hdl_check_path("top.off_vec[5][11:4]") == 1 &&
+        uvm_hdl_check_path("top.off_vec[3][4:11]") == 0 &&
+        uvm_hdl_check_path("top.off_vec[1]") == 0 &&
+        uvm_hdl_check_path("top.off_vec[6]") == 0 &&
+        uvm_hdl_check_path("top.off_vec[3][3]") == 0 &&
+        uvm_hdl_check_path("top.off_vec[3][12]") == 0 &&
+        uvm_hdl_read("top.off_vec[3]", rval) && rval[7:0] == 8'h34 &&
+        uvm_hdl_read("top.off_vec[3][7:4]", rval) && rval[3:0] == 4'h4 &&
+        uvm_hdl_read("top.off_vec[3][11:8]", rval) && rval[3:0] == 4'h3 &&
+        uvm_hdl_deposit("top.off_vec[4][11:8]", 4'hE) &&
+        off_vec[2] == 8'h12 && off_vec[3] == 8'h34 &&
+        off_vec[4] == 8'hE6 && off_vec[5] == 8'h78) begin
+      ok_nonzero = 1;
+    end
+
+    // 2b. Negative packed bounds (`logic [-2:-5][-1:-4] neg_vec;`).
+    if (uvm_hdl_check_path("top.neg_vec[-3]") == 1 &&
+        uvm_hdl_check_path("top.neg_vec[-3][-1:-2]") == 1 &&
+        uvm_hdl_check_path("top.neg_vec[-3][-2:-1]") == 0 &&
+        uvm_hdl_check_path("top.neg_vec[-1]") == 0 &&
+        uvm_hdl_check_path("top.neg_vec[-6]") == 0 &&
+        uvm_hdl_read("top.neg_vec[-3]", rval) && rval[3:0] == 4'hB &&
+        uvm_hdl_read("top.neg_vec[-3][-1:-2]", rval) && rval[1:0] == 2'b10 &&
+        uvm_hdl_read("top.neg_vec[-3][-4+:2]", rval) && rval[1:0] == 2'b11 &&
+        uvm_hdl_read("top.neg_vec[-3][-1-:2]", rval) && rval[1:0] == 2'b10 &&
+        uvm_hdl_deposit("top.neg_vec[-4][-1:-2]", 2'b11) &&
+        neg_vec[-5] == 4'h1 && neg_vec[-4] == 4'hE &&
+        neg_vec[-3] == 4'hB && neg_vec[-2] == 4'hF) begin
+      ok_neg = 1;
+    end
+
+    // 2c. 2D packed array of 16-bit packed structs (`pair16_t [1:0][1:0] sp2d;`).
+    if (uvm_hdl_check_path("top.sp2d[1][1][15:8]") == 1 &&
+        uvm_hdl_check_path("top.sp2d[1][1][16]") == 0 &&
+        uvm_hdl_check_path("top.sp2d[1][1][0][0]") == 0 &&
+        uvm_hdl_read("top.sp2d[1]", rval) && rval[31:0] == 32'hABCD_1011 &&
+        uvm_hdl_read("top.sp2d[1][1]", rval) && rval[15:0] == 16'hABCD &&
+        uvm_hdl_read("top.sp2d[1][1][15:8]", rval) && rval[7:0] == 8'hAB &&
+        uvm_hdl_deposit("top.sp2d[1][1][7:0]", 8'h5E) &&
+        sp2d[1][1] == 16'hAB5E && sp2d[1][0] == 16'h1011 &&
+        sp2d[0][1] == 16'h0203 && sp2d[0][0] == 16'h0001) begin
+      ok_struct2d = 1;
+    end
+
+    // 3. Wide (> 64-bit) 128-bit row slice read and deposit (`logic [1:0][3:0][31:0] mat;`).
+    if (uvm_hdl_read("top.mat[1]", rval) &&
+        rval[127:0] == 128'hA0A1_B0B1_C0C1_D0D1_E0E1_F0F1_1234_5678 &&
+        uvm_hdl_deposit("top.mat[1]", 128'h1122_3344_5566_7788_99AA_BBCC_DDEE_FF00) &&
+        mat[1] == 128'h1122_3344_5566_7788_99AA_BBCC_DDEE_FF00 &&
+        mat[0] == 128'h0001_0002_0003_0004_0005_0006_0007_0008 &&
+        uvm_hdl_read("top.mat[1][2]", rval) && rval[31:0] == 32'h5566_7788) begin
+      ok_wide = 1;
+    end
+
+    // 4. Unpacked array of multi-dim packed vectors (`logic [1:0][7:0] uarr [0:3];`).
+    if (uvm_hdl_check_path("top.uarr[2]") == 1 &&
+        uvm_hdl_check_path("top.uarr[4]") == 0 &&
+        uvm_hdl_check_path("top.uarr[2][1]") == 0 &&
+        uvm_hdl_read("top.uarr[2]", rval) && rval[15:0] == 16'hABCD &&
+        uvm_hdl_deposit("top.uarr[2]", 16'h55AA) &&
+        uarr[0] == 16'h0102 && uarr[1] == 16'h1112 &&
+        uarr[2] == 16'h55AA && uarr[3] == 16'h3132) begin
+      ok_uarr = 1;
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto cr = svpp::frontend::CompileStringWithDiagnostics("uvm_hdl_multidim_asc_wide.sv",
+                                                         std::string(kSrc));
+  ASSERT_TRUE(cr.Ok() && cr.design.has_value()) << FormatDiags(cr);
+  const auto& design = cr.design.value();
+
+  // Standalone Kernel without VpiSession directly exercises uvm_runtime.cpp.
+  svpp::sim::Kernel kernel(design);
+  auto st = kernel.Run();
+  ASSERT_TRUE(st.has_value()) << st.error().Format();
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_asc"), 1u);
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_nonzero"), 1u);
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_neg"), 1u);
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_struct2d"), 1u);
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_wide"), 1u);
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_uarr"), 1u);
+}
+
 }  // namespace

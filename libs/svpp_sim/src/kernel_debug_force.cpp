@@ -11,6 +11,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <deque>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -493,55 +494,92 @@ Status Kernel::Impl::ApplySvRelease(const ir::SimDesign& design, StateBuffer& st
 
 void Kernel::Impl::ReevalDynamicForcesOnDepChange(const ir::SimDesign& design, StateBuffer& state,
                                                   SignalId dep_sig, uint64_t now) {
-  if (in_force_reeval_ || !dep_sig.IsValid() || dep_sig.Index() >= force_fanout.size() ||
+  if (!dep_sig.IsValid() || dep_sig.Index() >= force_fanout.size() ||
       force_fanout[dep_sig.Index()].empty()) {
     return;
   }
-  in_force_reeval_ = true;
-  const std::vector<SignalId> targets = force_fanout[dep_sig.Index()];
-  for (SignalId target : targets) {
-    const auto it = active_dynamic_forces.find(target.raw);
-    if (it == active_dynamic_forces.end()) {
+  constexpr uint32_t kMaxForceReevalSteps = 1024u;
+  if (in_force_reeval_) {
+    if (force_reeval_queue_.size() < kMaxForceReevalSteps) {
+      force_reeval_queue_.push_back(dep_sig);
+    }
+    return;
+  }
+
+  struct ScopedForceReeval {
+    bool& active;
+    std::deque<SignalId>& queue;
+    ScopedForceReeval(bool& a, std::deque<SignalId>& q) noexcept : active(a), queue(q) {
+      queue.clear();
+      active = true;
+    }
+    ~ScopedForceReeval() noexcept {
+      queue.clear();
+      active = false;
+    }
+    ScopedForceReeval(const ScopedForceReeval&) = delete;
+    ScopedForceReeval& operator=(const ScopedForceReeval&) = delete;
+  };
+
+  const ScopedForceReeval reeval_guard(in_force_reeval_, force_reeval_queue_);
+  force_reeval_queue_.push_back(dep_sig);
+
+  uint32_t steps = 0u;
+  while (!force_reeval_queue_.empty() && steps < kMaxForceReevalSteps) {
+    const SignalId cur_dep = force_reeval_queue_.front();
+    force_reeval_queue_.pop_front();
+    ++steps;
+    if (!cur_dep.IsValid() || cur_dep.Index() >= force_fanout.size() ||
+        force_fanout[cur_dep.Index()].empty()) {
       continue;
     }
-    const ir::SimSignal& meta = design.signals[target.Index()];
-    const std::vector<ActiveForceEntry> snap = it->second;
-    for (const ActiveForceEntry& e : snap) {
-      if (e.rhs == nullptr) {
+    const std::vector<SignalId> targets = force_fanout[cur_dep.Index()];
+    for (SignalId target : targets) {
+      if (!target.IsValid() || target.Index() >= design.signals.size()) {
         continue;
       }
-      if (std::ranges::find(e.rhs_reads, dep_sig) == e.rhs_reads.end()) {
+      const auto it = active_dynamic_forces.find(target.raw);
+      if (it == active_dynamic_forces.end()) {
         continue;
       }
-      const uint32_t target_w =
-          (e.width > 0u) ? (e.full_slice_width > 0u ? e.full_slice_width : e.width) : meta.width;
-      std::vector<Logic4> scratch_locals = e.locals_snapshot;
-      const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &scratch_locals);
-      const EvalVal v = EvalExpr(design, state, *e.rhs, scratch_locals, now, 0, target_w);
-      const auto prev = state.ReadEffective(target);
-      Result<bool> ch = false;
-      if (e.width == 0u) {
-        Logic4 sized = ResizeForAssign(v.logic, meta.width, meta.is_signed);
-        if (!meta.four_state) {
-          sized = sized.ToTwoState();
+      const ir::SimSignal& meta = design.signals[target.Index()];
+      const std::vector<ActiveForceEntry> snap = it->second;
+      for (const ActiveForceEntry& e : snap) {
+        if (e.rhs == nullptr) {
+          continue;
         }
-        ch = state.Force(target, sized);
-      } else {
-        Logic4 fv = v.logic;
-        if (e.full_slice_width > 0u && (e.src_bit_offset > 0u || e.width < e.full_slice_width)) {
-          fv = detail::ExtractSlice(v.logic.Resize(e.full_slice_width, false), e.src_bit_offset,
-                                    e.width, false);
+        if (std::ranges::find(e.rhs_reads, cur_dep) == e.rhs_reads.end()) {
+          continue;
         }
-        ch = state.ForceSlice(target, e.lsb, e.width, fv);
-      }
-      if (ch.has_value() && *ch && prev.has_value()) {
-        if (const auto cur = state.ReadEffective(target); cur.has_value()) {
-          OnSignalChanged(target, *prev, *cur, ProcessId::Invalid());
+        const uint32_t target_w =
+            (e.width > 0u) ? (e.full_slice_width > 0u ? e.full_slice_width : e.width) : meta.width;
+        std::vector<Logic4> scratch_locals = e.locals_snapshot;
+        const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &scratch_locals);
+        const EvalVal v = EvalExpr(design, state, *e.rhs, scratch_locals, now, 0, target_w);
+        const auto prev = state.ReadEffective(target);
+        Result<bool> ch = false;
+        if (e.width == 0u) {
+          Logic4 sized = ResizeForAssign(v.logic, meta.width, meta.is_signed);
+          if (!meta.four_state) {
+            sized = sized.ToTwoState();
+          }
+          ch = state.Force(target, sized);
+        } else {
+          Logic4 fv = v.logic;
+          if (e.full_slice_width > 0u && (e.src_bit_offset > 0u || e.width < e.full_slice_width)) {
+            fv = detail::ExtractSlice(v.logic.Resize(e.full_slice_width, false), e.src_bit_offset,
+                                      e.width, false);
+          }
+          ch = state.ForceSlice(target, e.lsb, e.width, fv);
+        }
+        if (ch.has_value() && *ch && prev.has_value()) {
+          if (const auto cur = state.ReadEffective(target); cur.has_value()) {
+            OnSignalChanged(target, *prev, *cur, ProcessId::Invalid());
+          }
         }
       }
     }
   }
-  in_force_reeval_ = false;
 }
 
 void Kernel::Impl::RequeueActiveFront(ProcessId pid) {

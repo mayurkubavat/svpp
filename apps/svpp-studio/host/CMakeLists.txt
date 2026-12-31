@@ -33,6 +33,8 @@ target_include_directories(svpp_studio_core
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>
 )
 
+find_package(Threads REQUIRED)
+
 target_link_libraries(svpp_studio_core
   PUBLIC
     svpp::base
@@ -41,6 +43,7 @@ target_link_libraries(svpp_studio_core
     svpp::wavedb
     svpp::query
     svpp::ai
+    Threads::Threads
   PRIVATE
     sv::query
     yyjson::yyjson

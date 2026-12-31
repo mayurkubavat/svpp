@@ -592,10 +592,8 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
 void Kernel::Impl::RebuildSignalHookFlags(const ir::SimDesign& design) {
   const size_t n = design.signals.size();
   signal_hook_flags_.assign(n, 0u);
-  const uint8_t base_gls =
-      (gls_timing != nullptr || gate_switch != nullptr) ? kHookGlsOrGateSwitch : 0u;
   for (size_t i = 0; i < n; ++i) {
-    uint8_t f = base_gls;
+    uint8_t f = 0u;
     if (i < static_fanout.size() && !static_fanout[i].empty()) {
       f |= kHookStaticFanout;
     }
@@ -624,6 +622,8 @@ void Kernel::Impl::RebuildSignalHookFlags(const ir::SimDesign& design) {
     }
     signal_hook_flags_[i] = f;
   }
+  ApplyGlsHookFlags();
+  ApplyGateSwitchHookFlags();
 }
 
 namespace detail {

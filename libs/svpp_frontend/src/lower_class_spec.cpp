@@ -13,18 +13,31 @@
 
 namespace svpp::frontend::detail {
 
-void Lowerer::InstantiateBareDefaultClassSpec(const lang::CompactVector<lang::ScopeSegment>& chain,
-                                              size_t ci, std::optional<size_t> sidx) {
+std::vector<lang::ScopeSegment> BuildDataTypeScopeChain(const lang::DataType& dt);
+std::string BuildDataTypeQualifiedBase(const lang::DataType& dt);
+
+void Lowerer::InstantiateBareDefaultClassSpec(std::span<const lang::ScopeSegment> chain, size_t ci,
+                                              std::optional<size_t> sidx) {
   if (ci >= chain.size() || design_.classes.size() >= 32768u) {
     return;
   }
-  const std::string_view pkg =
-      (ci == 1u && (chain[0].name == "$unit" || elab_.packages.contains(chain[0].name)))
-          ? std::string_view(chain[0].name)
-          : std::string_view{};
-  const auto bit = LookupClassByName(chain[ci].name, sidx, pkg);
+  const bool lead_pkg = chain.size() > 1u && chain[0].param_args.empty() &&
+                        (chain[0].name == "$unit" || elab_.packages.contains(chain[0].name));
+  const std::string_view pkg = lead_pkg ? std::string_view(chain[0].name) : std::string_view{};
+  std::string qname;
+  for (size_t k = lead_pkg ? 1u : 0u; k <= ci; ++k) {
+    qname = qname.empty() ? chain[k].name : (qname + "::" + chain[k].name);
+  }
+  if (qname.empty()) {
+    return;
+  }
+  const auto bit = LookupClassByName(qname, sidx, pkg);
   if (!bit.has_value() || bit->Index() >= class_ast_by_id_.size() ||
       bit->Index() >= class_param_envs_.size()) {
+    return;
+  }
+  if (!lead_pkg && chain.size() == 1u && elab_.packages.contains(qname) &&
+      class_owner_inst_by_id_[bit->Index()] == nullptr && class_pkg_by_id_[bit->Index()] == qname) {
     return;
   }
   const lang::ClassDecl* cls = class_ast_by_id_[bit->Index()];
@@ -32,7 +45,7 @@ void Lowerer::InstantiateBareDefaultClassSpec(const lang::CompactVector<lang::Sc
       !AllClassParamsHaveDefaults(*cls)) {
     return;
   }
-  const std::string& base_name = design_.classes[bit->Index()].name;
+  const std::string base_name = design_.classes[bit->Index()].name;
   const std::string canon =
       FormatCanonicalClassSpecName(base_name, *cls, class_param_envs_[bit->Index()]);
   lang::ClassSpecialization spec;
@@ -46,7 +59,6 @@ void Lowerer::DiscoverInstanceClassSpecs() {
   // `sub #(16) u2()`).
   struct InstScanner {
     Lowerer& self;
-    const lang::ElaboratedInstance& inst;
     std::optional<size_t> sidx;
 
     void RegSpec(std::string_view raw_base, const std::vector<lang::ClassParamArg>& ast_args) {
@@ -55,7 +67,7 @@ void Lowerer::DiscoverInstanceClassSpecs() {
       const auto bit = self.LookupClassByName(raw_base, sidx);
       if (!bit.has_value() || bit->Index() >= self.class_ast_by_id_.size())
         return;
-      const std::string& base_name = self.design_.classes[bit->Index()].name;
+      const std::string base_name = self.design_.classes[bit->Index()].name;
       const lang::ClassDecl* cls = self.class_ast_by_id_[bit->Index()];
       if (!cls || cls->params.empty())
         return;
@@ -76,12 +88,9 @@ void Lowerer::DiscoverInstanceClassSpecs() {
         } else if (ai < cls->params.size()) {
           pdecl = &cls->params[ai];
         }
-        if (arg.is_type && arg.type_val && !arg.type_val->class_param_args.empty()) {
-          std::string nested_base = arg.type_val->type_name;
-          if (!arg.type_val->package_name.empty()) {
-            nested_base = arg.type_val->package_name + "::" + arg.type_val->type_name;
-          }
-          RegSpec(nested_base, arg.type_val->class_param_args);
+        if (arg.is_type && arg.type_val &&
+            (!arg.type_val->class_param_args.empty() || !arg.type_val->scope_segments.empty())) {
+          Type(*arg.type_val);
         }
         lang::ClassSpecArg sa;
         if (!self.ResolveSingleClassSpecArg(arg, pdecl, sidx, nullptr, sa, nullptr, owner_pkg)) {
@@ -105,23 +114,28 @@ void Lowerer::DiscoverInstanceClassSpecs() {
           Expr(a.expr_val.get());
     }
     void Chain(const lang::CompactVector<lang::ScopeSegment>& chain) {
-      for (size_t ci = 0u; ci < chain.size(); ++ci) {
+      const bool lead_pkg =
+          chain.size() > 1u && chain[0].param_args.empty() &&
+          (chain[0].name == "$unit" || self.elab_.packages.contains(chain[0].name));
+      std::string qual;
+      for (size_t ci = lead_pkg ? 1u : 0u; ci < chain.size(); ++ci) {
         const auto& seg = chain[ci];
+        qual = qual.empty() ? seg.name : (qual + "::" + seg.name);
         if (!seg.param_args.empty()) {
           Args(seg.param_args);
-          RegSpec(seg.name, seg.param_args);
+          const std::string bname = lead_pkg ? (chain[0].name + "::" + qual) : qual;
+          RegSpec(bname, seg.param_args);
         } else {
           self.InstantiateBareDefaultClassSpec(chain, ci, sidx);
         }
       }
     }
     void Type(const lang::DataType& dt) {
+      if (!dt.scope_segments.empty()) {
+        Chain(BuildDataTypeScopeChain(dt));
+      }
       if (!dt.class_param_args.empty()) {
-        std::string bname = dt.type_name;
-        if (!dt.package_name.empty()) {
-          bname = dt.package_name + "::" + dt.type_name;
-        }
-        Args(dt.class_param_args), RegSpec(bname, dt.class_param_args);
+        Args(dt.class_param_args), RegSpec(BuildDataTypeQualifiedBase(dt), dt.class_param_args);
       }
       for (const auto& rd : dt.packed_dims)
         Expr(rd.msb.get()), Expr(rd.lsb.get());
@@ -288,6 +302,8 @@ void Lowerer::DiscoverInstanceClassSpecs() {
           Type(vd->type), Expr(vd->init.get());
         else if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node))
           Type(td->type);
+        else if (!sidx.has_value() && std::holds_alternative<lang::SubprogramDecl>(item.node))
+          Sub(std::get<lang::SubprogramDecl>(item.node));
         else if (const auto* gif = std::get_if<lang::GenerateIfDecl>(&item.node))
           Items(gif->then_items), Items(gif->else_items);
         else if (const auto* gfor = std::get_if<lang::GenerateForDecl>(&item.node))
@@ -298,7 +314,7 @@ void Lowerer::DiscoverInstanceClassSpecs() {
 
   auto walk_inst = [&](auto&& self, const lang::ElaboratedInstance& inst) -> void {
     const ScopedTempInstScope inst_guard(scopes_, scope_by_elab_, inst_local_classes_, &inst);
-    InstScanner sc{*this, inst, inst_guard.sidx};
+    InstScanner sc{*this, inst_guard.sidx};
     if (inst.decl)
       sc.Items(inst.decl->items);
     for (const lang::ClassDecl* cls : inst.Classes()) {
@@ -335,24 +351,12 @@ void Lowerer::DiscoverInstanceClassSpecs() {
     if (!pdecl)
       continue;
     const ScopedPkgCtx pkg_guard(current_pkg_ctx_, pname);
-    for (const auto& item : pdecl->items)
-      if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
-          td && td->type.kind == lang::BaseTypeKind::kNamed && !td->type.class_param_args.empty()) {
-        const std::string bname = td->type.package_name.empty()
-                                      ? std::string(td->type.type_name)
-                                      : (td->type.package_name + "::" + td->type.type_name);
-        InstantiateNestedClassSpec(bname, td->type.class_param_args);
-      }
+    InstScanner sc{*this, std::nullopt};
+    sc.Items(pdecl->items);
   }
   const ScopedPkgCtx pkg_guard(current_pkg_ctx_, std::string{});
-  for (const auto& item : unit_items_)
-    if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node);
-        td && td->type.kind == lang::BaseTypeKind::kNamed && !td->type.class_param_args.empty()) {
-      const std::string bname = td->type.package_name.empty()
-                                    ? std::string(td->type.type_name)
-                                    : (td->type.package_name + "::" + td->type.type_name);
-      InstantiateNestedClassSpec(bname, td->type.class_param_args);
-    }
+  InstScanner unit_sc{*this, std::nullopt};
+  unit_sc.Items(unit_items_);
 }
 
 void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
@@ -364,7 +368,7 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
   if (!bit.has_value() || bit->Index() >= class_ast_by_id_.size()) {
     return;
   }
-  const std::string& canon_base = design_.classes[bit->Index()].name;
+  const std::string canon_base = design_.classes[bit->Index()].name;
   const lang::ClassDecl* base_cls = class_ast_by_id_[bit->Index()];
   if (base_cls == nullptr || base_cls->params.empty()) {
     return;
@@ -387,12 +391,24 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
     } else if (ai < base_cls->params.size()) {
       pdecl = &base_cls->params[ai];
     }
-    if (arg.is_type && arg.type_val != nullptr && !arg.type_val->class_param_args.empty()) {
-      std::string nested_base = arg.type_val->type_name;
-      if (!arg.type_val->package_name.empty()) {
-        nested_base = arg.type_val->package_name + "::" + arg.type_val->type_name;
+    if (arg.is_type && arg.type_val != nullptr) {
+      if (!arg.type_val->scope_segments.empty()) {
+        const auto chain = BuildDataTypeScopeChain(*arg.type_val);
+        const bool lead_pkg = chain.size() > 1u && chain[0].param_args.empty() &&
+                              (chain[0].name == "$unit" || elab_.packages.contains(chain[0].name));
+        std::string qual;
+        for (size_t ci = lead_pkg ? 1u : 0u; ci < chain.size(); ++ci) {
+          qual = qual.empty() ? chain[ci].name : (qual + "::" + chain[ci].name);
+          if (!chain[ci].param_args.empty()) {
+            InstantiateNestedClassSpec(lead_pkg ? (chain[0].name + "::" + qual) : qual,
+                                       chain[ci].param_args);
+          }
+        }
       }
-      InstantiateNestedClassSpec(nested_base, arg.type_val->class_param_args);
+      if (!arg.type_val->class_param_args.empty()) {
+        InstantiateNestedClassSpec(BuildDataTypeQualifiedBase(*arg.type_val),
+                                   arg.type_val->class_param_args);
+      }
     }
     lang::ClassSpecArg sa;
     const lang::CompactVector<lang::RangeDim>* udims = nullptr;
@@ -580,8 +596,50 @@ ResolvedBaseTypedef Lowerer::ResolveTypedefChainForBase(ClassId cid, std::string
     if (found_td != nullptr && found_td->type.kind == lang::BaseTypeKind::kNamed &&
         !found_td->type.type_name.empty()) {
       if (found_td->type.type_name == bare && found_td->type.package_name.empty() &&
-          found_td->type.class_param_args.empty()) {
+          found_td->type.scope_segments.empty() && found_td->type.class_param_args.empty()) {
         return {.base_name = bare, .def_pkg = search_pkg, .param_args = nullptr};
+      }
+      if (!found_td->type.scope_segments.empty()) {
+        std::optional<ClassId> scoped_cid;
+        if (found_td->type.package_name.empty() && !td_pkg.empty()) {
+          auto chain = BuildDataTypeScopeChain(found_td->type);
+          chain.insert(chain.begin(), lang::ScopeSegment{.name = td_pkg});
+          scoped_cid = ResolveScopedClassChain(chain, {}, sidx);
+        }
+        if (!scoped_cid.has_value())
+          scoped_cid = ResolveScopedClassChain(BuildDataTypeScopeChain(found_td->type), {}, sidx);
+        bool resolved_member = false;
+        if (scoped_cid.has_value() && found_td->type.class_param_args.empty()) {
+          for (ClassId p = *scoped_cid; p.IsValid(); p = design_.classes[p.Index()].base_class) {
+            if (p.Index() >= class_param_envs_.size())
+              continue;
+            const ClassParamEnv& pe = class_param_envs_[p.Index()];
+            const lang::ResolvedType* hit = nullptr;
+            if (const auto it = pe.typedefs.find(found_td->type.type_name); it != pe.typedefs.end())
+              hit = &it->second;
+            else if (const auto pit = pe.type_params.find(found_td->type.type_name);
+                     pit != pe.type_params.end())
+              hit = &pit->second;
+            if (hit != nullptr && hit->kind == lang::BaseTypeKind::kNamed &&
+                !hit->type_name.empty()) {
+              cur_name = hit->type_name, cur_pkg.clear(), search_pkg = td_pkg;
+              resolved_member = true;
+              break;
+            }
+          }
+        }
+        if (resolved_member)
+          continue;
+        const std::string qbase =
+            scoped_cid.has_value()
+                ? (design_.classes[scoped_cid->Index()].name + "::" + found_td->type.type_name)
+                : BuildDataTypeQualifiedBase(found_td->type);
+        if (!found_td->type.class_param_args.empty())
+          return {.base_name = qbase,
+                  .def_pkg = td_pkg,
+                  .param_args = &found_td->type.class_param_args};
+        cur_name = qbase, cur_pkg.clear(), search_pkg = td_pkg;
+        continue;
       }
       if (!found_td->type.class_param_args.empty()) {
         std::string target_pkg;
@@ -718,55 +776,6 @@ ClassId Lowerer::ResolveBaseClassId(ClassId cid, const lang::ClassDecl& cls) {
       return bit->second;
   }
   return ClassId::Invalid();
-}
-
-std::optional<ir::IrLvalue> Lowerer::TryLowerScopedStaticLval(const lang::IdentExpr& id,
-                                                              std::optional<size_t> sidx,
-                                                              SourceLoc loc) const {
-  const auto cid = ResolveScopedClassTarget(id, sidx, loc);
-  if (!cid.has_value()) {
-    return std::nullopt;
-  }
-  ClassId cur = *cid;
-  for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
-    const ir::SimClassDef& cdef = design_.classes[cur.Index()];
-    if (const auto fit = cdef.static_fields.find(id.name); fit != cdef.static_fields.end()) {
-      MarkNonLocalRef();
-      const ir::SimSignal& s = design_.signals[fit->second.Index()];
-      return ir::IrLvalue{
-          .target = ir::SignalLval{.signal = fit->second, .slice = std::nullopt},
-          .width = s.width,
-          .is_signed = s.is_signed,
-          .four_state = s.four_state,
-          .hvl_kind = s.hvl_kind,
-          .class_id = s.class_id,
-          .enum_id = s.enum_id,
-      };
-    }
-    cur = cdef.base_class;
-  }
-  return std::nullopt;
-}
-
-std::optional<uint32_t> Lowerer::TryResolveScopedClassMethod(const lang::IdentExpr& id,
-                                                             std::optional<size_t> sidx,
-                                                             SourceLoc loc) const {
-  const auto cid = ResolveScopedClassTarget(id, sidx, loc);
-  if (!cid.has_value()) {
-    return std::nullopt;
-  }
-  ClassId cur = *cid;
-  for (uint32_t guard = 0; guard < 32u && cur.IsValid(); ++guard) {
-    const ir::SimClassDef& cdef = design_.classes[cur.Index()];
-    if (const auto sit = cdef.static_methods.find(id.name); sit != cdef.static_methods.end()) {
-      return sit->second;
-    }
-    if (const auto vit = cdef.vtable.find(id.name); vit != cdef.vtable.end()) {
-      return vit->second;
-    }
-    cur = cdef.base_class;
-  }
-  return std::nullopt;
 }
 
 }  // namespace svpp::frontend::detail

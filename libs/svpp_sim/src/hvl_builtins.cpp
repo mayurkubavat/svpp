@@ -64,49 +64,6 @@ int64_t EvalAsSignedI64(const Logic4& bits) noexcept {
 
 }  // namespace
 
-Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
-  if (m.hvl_kind == ir::HvlKind::kString && !m.init_str.empty()) {
-    return Logic4::FromU64(64, InternLocalString(m.init_str), false);
-  }
-  if (m.hvl_kind == ir::HvlKind::kEvent) {
-    return Logic4::FromU64(64, hvl_heap.AllocEvent(), false);
-  }
-  if (m.hvl_kind == ir::HvlKind::kQueue) {
-    return Logic4::FromU64(
-        64,
-        hvl_heap.AllocQueue(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_elem_is_string,
-                            m.queue_capacity,
-                            m.class_id.IsValid() || m.hvl_elem_kind != ir::HvlKind::kNone,
-                            m.embedded_handle_offsets, m.elem_queue_capacity, m.hvl_elem_kind,
-                            m.embedded_handle_kinds),
-        false);
-  }
-  if (m.hvl_kind == ir::HvlKind::kDynArray) {
-    const bool outer_4s = (m.hvl_elem_kind != ir::HvlKind::kNone) ? false : m.hvl_elem_four_state;
-    return Logic4::FromU64(
-        64,
-        hvl_heap.AllocDynArray(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_elem_is_string,
-                               m.fixed_array_size, outer_4s, m.fixed_array_lo,
-                               m.fixed_array_descending,
-                               m.class_id.IsValid() || m.hvl_elem_kind != ir::HvlKind::kNone,
-                               m.embedded_handle_offsets, m.elem_queue_capacity, m.hvl_elem_kind,
-                               m.embedded_handle_kinds),
-        false);
-  }
-  if (m.hvl_kind == ir::HvlKind::kAssocArray) {
-    return Logic4::FromU64(
-        64,
-        hvl_heap.AllocAssocArray(m.hvl_elem_width, m.hvl_elem_signed, m.hvl_key_is_string,
-                                 m.class_id.IsValid() || m.hvl_elem_kind != ir::HvlKind::kNone,
-                                 m.hvl_key_class_id.IsValid(), m.embedded_handle_offsets,
-                                 m.hvl_elem_is_string, m.elem_queue_capacity, m.hvl_elem_kind,
-                                 m.embedded_handle_kinds, m.hvl_key_width, m.hvl_key_signed,
-                                 m.hvl_elem_four_state),
-        false);
-  }
-  return m.init_val;
-}
-
 std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalStringBuiltinMethod(
     const ir::SimDesign& design, const StateBuffer& state, const EvalVal& recv,
     const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals, uint64_t now,
@@ -536,7 +493,7 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
     const bool esg = is_leaf ? fm.elem_signed : false;
     const bool estr = is_leaf && fm.hvl_elem_is_string;
     const bool ehandle = !is_leaf || fm.class_id.IsValid() || fm.hvl_elem_is_handle ||
-                         (ndims == 1u && fm.hvl_elem_kind != ir::HvlKind::kNone);
+                         (ndims == 1u && detail::IsGcTracedHvlKind(fm.hvl_elem_kind));
     const uint32_t nqcap = (!is_leaf && fm.unpacked_dims[dim_idx + 1u].kind == ir::HvlKind::kQueue)
                                ? fm.unpacked_dims[dim_idx + 1u].queue_capacity
                                : (is_leaf ? fm.elem_queue_capacity : 0u);
@@ -556,6 +513,8 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
         ReportHeapLimitIfExceeded();
         return 0u;
       }
+      if (is_leaf && dim.fixed_size > 0u && fm.hvl_elem_kind == ir::HvlKind::kEvent)
+        detail::InitFixedEventDynArray(hvl_heap, dh);
       if (!is_leaf && dim.fixed_size > 0u) {
         for (uint32_t k = 0u; k < dim.fixed_size; ++k) {
           const uint32_t ch = self(self, fm, fm.unpacked_dims[dim_idx + 1u], dim_idx + 1u, ndims);
@@ -569,13 +528,44 @@ bool Kernel::Impl::InitObjectFields(const ir::SimDesign& design, const StateBuff
       }
       return dh;
     }
-    const uint32_t h = (dim.kind == ir::HvlKind::kQueue)
-                           ? hvl_heap.AllocQueue(ew, esg, estr, dim.queue_capacity, ehandle, offs,
-                                                 nqcap, ekind, kinds)
-                           : hvl_heap.AllocAssocArray(
-                                 ew, esg, dim.key_is_string, ehandle, dim.key_class_id.IsValid(),
-                                 offs, estr, nqcap, ekind, kinds, dim.key_width, dim.key_signed,
-                                 (is_leaf && !ehandle) ? fm.four_state : false);
+    uint32_t h = 0u;
+    if (dim.kind == ir::HvlKind::kQueue) {
+      h = hvl_heap.AllocQueue(ew, esg, estr, dim.queue_capacity, ehandle, offs, nqcap, ekind, kinds,
+                              (is_leaf && !ehandle) ? fm.four_state : false);
+    } else {
+      uint32_t aa_ew = ew;
+      bool aa_esg = esg;
+      bool aa_estr = estr;
+      bool aa_e4s = is_leaf && !ehandle && fm.four_state;
+      uint32_t fsz = 0u;
+      int64_t flo = 0;
+      bool fdesc = false;
+      bool efh = false;
+      const auto* aa_offs = &offs;
+      const auto* aa_kinds = &kinds;
+      if (!is_leaf && (dim_idx + 1u) < fm.unpacked_dims.size() &&
+          fm.unpacked_dims[dim_idx + 1u].kind == ir::HvlKind::kDynArray &&
+          fm.unpacked_dims[dim_idx + 1u].fixed_size > 0u) {
+        const auto& ndim = fm.unpacked_dims[dim_idx + 1u];
+        const bool next_leaf = (dim_idx + 2u == ndims);
+        fsz = ndim.fixed_size;
+        flo = ndim.fixed_lo;
+        fdesc = ndim.fixed_descending;
+        aa_ew = next_leaf ? fm.elem_width : 64u;
+        aa_esg = next_leaf && fm.elem_signed;
+        aa_estr = next_leaf && fm.hvl_elem_is_string;
+        efh = !next_leaf || fm.class_id.IsValid() || fm.hvl_elem_is_handle;
+        aa_e4s = next_leaf && !efh && fm.four_state;
+        if (next_leaf) {
+          aa_offs = &fm.embedded_handle_offsets;
+          aa_kinds = &fm.embedded_handle_kinds;
+        }
+      }
+      h = hvl_heap.AllocAssocArray(aa_ew, aa_esg, dim.key_is_string, ehandle,
+                                   dim.key_class_id.IsValid(), *aa_offs, aa_estr, nqcap, ekind,
+                                   *aa_kinds, dim.key_width, dim.key_signed, aa_e4s, std::nullopt,
+                                   fsz, flo, fdesc, efh);
+    }
     if (h == 0u) {
       ReportHeapLimitIfExceeded();
     }
@@ -682,9 +672,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalShallowCopyObject(const ir::SimDesign& d
     const ir::ClassFieldMeta& fm = cdef.fields[i];
     if (fm.is_array || fm.hvl_kind == ir::HvlKind::kDynArray ||
         fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kAssocArray) {
-      const ir::HvlKind hk = fm.is_array ? ir::HvlKind::kDynArray : fm.hvl_kind;
+      const ir::HvlKind hk =
+          (fm.hvl_kind != ir::HvlKind::kNone) ? fm.hvl_kind : ir::HvlKind::kDynArray;
       const Logic4 cloned = CloneContainerIfNeeded(hk, hk, copied_fields[i].bits, fm.queue_capacity,
-                                                   detail::FixedArrayBoundsOf(fm));
+                                                   detail::FixedArrayBoundsOf(fm), 0u);
       copied_fields[i] = HvlValue::FromLogic(cloned);
     } else if (fm.hvl_kind == ir::HvlKind::kNone && !fm.embedded_handle_kinds.empty()) {
       copied_fields[i] = HvlValue::FromLogic(CloneEmbeddedStructContainers(

@@ -44,9 +44,28 @@ std::optional<ClassId> Lowerer::LookupClassByName(std::string_view name, std::op
     return (pkg == "$unit") ? owner.empty() : (owner == pkg);
   };
 
+  auto is_allowed_cls = [&](ClassId cid, std::string_view sym) -> bool {
+    if (!cid.IsValid()) {
+      return false;
+    }
+    uint32_t depth = 0u;
+    for (size_t i = 0u; i < sym.size(); ++i) {
+      if (sym[i] == '(') {
+        ++depth;
+      } else if (sym[i] == ')' && depth > 0u) {
+        --depth;
+      } else if (depth == 0u && sym[i] == ':' && i + 1u < sym.size() && sym[i + 1u] == ':') {
+        return true;
+      }
+    }
+    return !(cid.Index() < enclosing_class_by_id_.size() &&
+             enclosing_class_by_id_[cid.Index()].IsValid());
+  };
+
   auto lookup_in_pkg = [&](const std::string& p, const std::string& sym) -> std::optional<ClassId> {
     if (p == "$unit") {
-      if (const auto uit = unit_classes_by_name_.find(sym); uit != unit_classes_by_name_.end()) {
+      if (const auto uit = unit_classes_by_name_.find(sym);
+          uit != unit_classes_by_name_.end() && is_allowed_cls(uit->second, sym)) {
         return uit->second;
       }
       if (const auto dit = design_.class_by_name.find("$unit::" + sym);
@@ -54,13 +73,15 @@ std::optional<ClassId> Lowerer::LookupClassByName(std::string_view name, std::op
         return dit->second;
       }
       if (const auto dit = design_.class_by_name.find(sym);
-          dit != design_.class_by_name.end() && matches_pkg(dit->second, "$unit")) {
+          dit != design_.class_by_name.end() && matches_pkg(dit->second, "$unit") &&
+          is_allowed_cls(dit->second, sym)) {
         return dit->second;
       }
       return std::nullopt;
     }
     if (const auto pit = pkg_classes_.find(p); pit != pkg_classes_.end()) {
-      if (const auto cit = pit->second.find(sym); cit != pit->second.end()) {
+      if (const auto cit = pit->second.find(sym);
+          cit != pit->second.end() && is_allowed_cls(cit->second, sym)) {
         return cit->second;
       }
     }
@@ -69,7 +90,8 @@ std::optional<ClassId> Lowerer::LookupClassByName(std::string_view name, std::op
       return dit->second;
     }
     if (const auto dit = design_.class_by_name.find(sym);
-        dit != design_.class_by_name.end() && matches_pkg(dit->second, p)) {
+        dit != design_.class_by_name.end() && matches_pkg(dit->second, p) &&
+        is_allowed_cls(dit->second, sym)) {
       return dit->second;
     }
     return std::nullopt;
@@ -99,16 +121,23 @@ std::optional<ClassId> Lowerer::LookupClassByName(std::string_view name, std::op
     return search_pkg_graph(std::string(eff_pkg), key, false);
   }
 
-  // 2. Scope / instance-local classes and current/enclosing class nested classes.
-  if (sidx.has_value() && *sidx < scopes_.size()) {
-    if (const auto lit = scopes_[*sidx].local_classes.find(key);
-        lit != scopes_[*sidx].local_classes.end()) {
-      return lit->second;
+  // 2. Active block-local `import` declarations (explicit before wildcard, innermost-first).
+  {
+    std::optional<ClassId> found;
+    if (ForEachLocalImportPkg(key, [&](const std::string& p) {
+          found = search_pkg_graph(p, key, false);
+          return found.has_value();
+        })) {
+      return found;
     }
   }
+
+  // 3. Current/base/enclosing class nested classes and current class imports.
   if (current_class_.IsValid()) {
-    if (current_class_.Index() < design_.classes.size()) {
-      const std::string nested_key = design_.classes[current_class_.Index()].name + "::" + key;
+    ClassId w = current_class_;
+    for (uint32_t g = 0u; g < 32u && w.IsValid() && w.Index() < design_.classes.size();
+         w = design_.classes[w.Index()].base_class, ++g) {
+      const std::string nested_key = design_.classes[w.Index()].name + "::" + key;
       if (const auto nit = design_.class_by_name.find(nested_key);
           nit != design_.class_by_name.end()) {
         return nit->second;
@@ -126,11 +155,40 @@ std::optional<ClassId> Lowerer::LookupClassByName(std::string_view name, std::op
         })) {
       return enc_nested;
     }
-    if (current_class_.Index() < class_owner_inst_by_id_.size()) {
+    if (current_class_.Index() < class_ast_by_id_.size() &&
+        class_ast_by_id_[current_class_.Index()] != nullptr) {
+      std::optional<ClassId> found;
+      if (ForEachImportPkg(&class_ast_by_id_[current_class_.Index()]->imports, key,
+                           [&](const std::string& p) {
+                             found = search_pkg_graph(p, key, false);
+                             return found.has_value();
+                           })) {
+        return found;
+      }
+    }
+  }
+
+  const std::string cur_pkg =
+      !current_pkg_ctx_.empty()
+          ? current_pkg_ctx_
+          : ((current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size())
+                 ? class_pkg_by_id_[current_class_.Index()]
+                 : std::string{});
+
+  // 4. Module / instance-local classes (excluding bare nested-class aliases), only outside pkg ctx.
+  if (cur_pkg.empty()) {
+    if (sidx.has_value() && *sidx < scopes_.size()) {
+      if (const auto lit = scopes_[*sidx].local_classes.find(key);
+          lit != scopes_[*sidx].local_classes.end() && is_allowed_cls(lit->second, key)) {
+        return lit->second;
+      }
+    }
+    if (current_class_.IsValid() && current_class_.Index() < class_owner_inst_by_id_.size()) {
       if (const lang::ElaboratedInstance* owner = class_owner_inst_by_id_[current_class_.Index()];
           owner != nullptr) {
         if (const auto oit = inst_local_classes_.find(owner); oit != inst_local_classes_.end()) {
-          if (const auto lit = oit->second.find(key); lit != oit->second.end()) {
+          if (const auto lit = oit->second.find(key);
+              lit != oit->second.end() && is_allowed_cls(lit->second, key)) {
             return lit->second;
           }
         }
@@ -138,44 +196,13 @@ std::optional<ClassId> Lowerer::LookupClassByName(std::string_view name, std::op
     }
   }
 
-  // 3. Active local `import` declarations (explicit before wildcard, innermost-first).
-  {
-    std::optional<ClassId> found;
-    if (ForEachLocalImportPkg(key, [&](const std::string& p) {
-          found = search_pkg_graph(p, key, false);
-          return found.has_value();
-        })) {
-      return found;
-    }
-  }
-
-  // 4. Current enclosing package and its imports/exports, plus current class imports.
-  const std::string cur_pkg =
-      !current_pkg_ctx_.empty()
-          ? current_pkg_ctx_
-          : ((current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size())
-                 ? class_pkg_by_id_[current_class_.Index()]
-                 : std::string{});
+  // 5. Current enclosing package and its imports/exports, plus module/interface `ImportDecl`s.
   if (!cur_pkg.empty()) {
     if (auto found = search_pkg_graph(cur_pkg, key, true); found.has_value()) {
       return found;
     }
-  }
-  if (current_class_.IsValid() && current_class_.Index() < class_ast_by_id_.size() &&
-      class_ast_by_id_[current_class_.Index()] != nullptr) {
-    std::optional<ClassId> found;
-    if (ForEachImportPkg(&class_ast_by_id_[current_class_.Index()]->imports, key,
-                         [&](const std::string& p) {
-                           found = search_pkg_graph(p, key, false);
-                           return found.has_value();
-                         })) {
-      return found;
-    }
-  }
-
-  // 5. Current scope's module/interface `ImportDecl`s (explicit before wildcard, reverse order).
-  if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr &&
-      scopes_[*sidx].elab->decl != nullptr) {
+  } else if (sidx.has_value() && *sidx < scopes_.size() && scopes_[*sidx].elab != nullptr &&
+             scopes_[*sidx].elab->decl != nullptr) {
     const auto& items = scopes_[*sidx].elab->decl->items;
     for (const bool wild : {false, true}) {
       for (size_t i = items.size(); i-- > 0u;) {
@@ -193,8 +220,9 @@ std::optional<ClassId> Lowerer::LookupClassByName(std::string_view name, std::op
     }
   }
 
-  // 6. `$unit` classes and `elab_.unit_imports`.
-  if (const auto uit = unit_classes_by_name_.find(key); uit != unit_classes_by_name_.end()) {
+  // 6. `$unit` classes (excluding bare nested-class aliases) and `elab_.unit_imports`.
+  if (const auto uit = unit_classes_by_name_.find(key);
+      uit != unit_classes_by_name_.end() && is_allowed_cls(uit->second, key)) {
     return uit->second;
   }
   {
@@ -207,8 +235,9 @@ std::optional<ClassId> Lowerer::LookupClassByName(std::string_view name, std::op
     }
   }
 
-  // 7. Fallback to canonical / unambiguous `design_.class_by_name`.
-  if (const auto cit = design_.class_by_name.find(key); cit != design_.class_by_name.end()) {
+  // 7. Fallback to canonical / unambiguous `design_.class_by_name` (excluding bare nested aliases).
+  if (const auto cit = design_.class_by_name.find(key);
+      cit != design_.class_by_name.end() && is_allowed_cls(cit->second, key)) {
     return cit->second;
   }
   return std::nullopt;

@@ -8,9 +8,13 @@
 ///   M2: proc_assign_vs_force      (`SV-10.6-ASSIGN-FORCE-PREC`)
 ///   M3: release_net_vs_var        (`SV-10.6.2-RELEASE-NET-VAR`)
 
+#include <filesystem>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <variant>
 
+#include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp_sched_force_helpers.hpp"
 
 namespace {
@@ -677,6 +681,186 @@ TEST(SvppSchedForceProgramTest, ReleaseNetVsVar_ParallelParity) {
   ExpectScalarParallelParity(kSv,
                              "REL n2=33 v0=bb v1=cc\n"
                              "END n2=33 v0=9 v1=cc\n");
+}
+
+TEST(SvppSchedForceProgramTest, DepositUndrivenAndDrivenNet_OneShotSemantics) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      wire hw_err;
+      logic [7:0] drv = 8'h11;
+      wire  [7:0] w;
+      assign w = drv;
+
+      initial begin
+        #1;
+        $display("INIT err=%b w=%0h", hw_err, w);
+        $deposit(hw_err, 1'b1);
+        $deposit(w, 8'hA5);
+        $display("DEP err=%b w=%0h", hw_err, w);
+        #1;
+        $display("HOLD err=%b w=%0h", hw_err, w);
+        drv = 8'h3C;
+        #1;
+        $display("OVR err=%b w=%0h", hw_err, w);
+        $deposit(hw_err, 1'b0);
+        $display("DEP0 err=%b w=%0h", hw_err, w);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv,
+                             "INIT err=z w=11\n"
+                             "DEP err=1 w=a5\n"
+                             "HOLD err=1 w=a5\n"
+                             "OVR err=1 w=3c\n"
+                             "DEP0 err=0 w=3c\n");
+}
+
+TEST(SvppSchedForceProgramTest, DepositAlwaysFfRegister_OneShotSemantics) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      logic [7:0] d = 8'h11, q = 8'h00;
+      always #5 clk = ~clk;
+      always_ff @(posedge clk) q <= d;
+      initial begin
+        @(posedge clk); #1;
+        $display("T1 q=%0h", q);
+        $deposit(q, 8'hBE);
+        $display("DEP q=%0h", q);
+        #1;
+        $display("HOLD q=%0h", q);
+        d = 8'h42;
+        @(posedge clk); #1;
+        $display("CLK q=%0h", q);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv, "T1 q=11\nDEP q=be\nHOLD q=be\nCLK q=42\n");
+}
+
+TEST(SvppSchedForceProgramTest, DepositNetBitAndPartSelect) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      wire [7:0] u;
+      logic [7:0] drv = 8'h11;
+      wire [7:0] w;
+      assign w = drv;
+      initial begin
+        #1;
+        $deposit(u[3], 1'b1);
+        $deposit(u[7:4], 4'hA);
+        $deposit(w[3], 1'b1);
+        $display("BIT u=%b w=%0h", u, w);
+        $deposit(w[7:4], 4'hA);
+        $display("PART w=%0h", w);
+        drv = 8'h22; #1;
+        $display("OVR w=%0h", w);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv, "BIT u=10101zzz w=19\nPART w=a9\nOVR w=22\n");
+}
+
+TEST(SvppSchedForceProgramTest, DepositInvalidTargetsRejected) {
+  auto ok = [](const char* name, std::string_view sv) {
+    return CompileString(name, std::string(sv)).has_value();
+  };
+  EXPECT_FALSE(ok("deposit_bad_arity.sv", "module top; wire w; initial $deposit(w); endmodule"));
+  EXPECT_FALSE(ok("deposit_lit.sv", "module top; initial $deposit(1'b1, 1'b0); endmodule"));
+  EXPECT_FALSE(ok("deposit_expr.sv",
+                  "module top; logic [7:0] a, b; initial $deposit(a + b, 8'hFF); endmodule"));
+  EXPECT_FALSE(ok("deposit_arr.sv",
+                  "module top; logic [7:0] arr [0:3]; initial $deposit(arr, 8'h55); endmodule"));
+  EXPECT_FALSE(ok("deposit_concat_arr.sv",
+                  "module top; logic [7:0] a, arr [0:1]; initial $deposit({a, arr}, 16'h55); "
+                  "endmodule"));
+}
+
+TEST(SvppSchedForceProgramTest, DepositIrCacheRoundTrip_PreservesFlagAndAlwaysFfSemantics) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      logic [7:0] d = 8'h11, q = 8'h00;
+      wire hw_err;
+      always #5 clk = ~clk;
+      always_ff @(posedge clk) q <= d;
+      initial begin
+        @(posedge clk); #1;
+        $deposit(q, 8'hBE);
+        $deposit(hw_err, 1'b1);
+        $display("DEP q=%0h err=%b", q, hw_err);
+        d = 8'h42;
+        @(posedge clk); #1;
+        $display("CLK q=%0h err=%b", q, hw_err);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto orig = CompileString("deposit_ircache.sv", std::string(kSv));
+  ASSERT_TRUE(orig.has_value()) << orig.error().Format();
+
+  const std::string fp = svpp::sim::ComputeSha256Hex(kSv);
+  const std::filesystem::path cache_path =
+      std::filesystem::temp_directory_path() / "svpp_deposit_ircache_v8_test.svir";
+  std::error_code ec;
+  std::filesystem::remove(cache_path, ec);
+
+  auto saved = svpp::sim::SaveSimDesignCache(*orig, cache_path, fp);
+  ASSERT_TRUE(saved.has_value()) << saved.error().Format();
+  EXPECT_EQ(saved->schema_version, 13u);
+
+  svpp::sim::IrCacheMetadata loaded_meta;
+  auto loaded = svpp::sim::LoadSimDesignCache(cache_path, fp, &loaded_meta);
+  std::filesystem::remove(cache_path, ec);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
+  EXPECT_EQ(loaded_meta.schema_version, 13u);
+
+  uint32_t deposit_assigns = 0u;
+  uint32_t normal_assigns = 0u;
+  auto count_assigns = [&](auto&& self, const svpp::ir::IrStmt* st) -> void {
+    if (st == nullptr) {
+      return;
+    }
+    if (const auto* as = std::get_if<svpp::ir::AssignIrStmt>(&st->node); as != nullptr) {
+      if (as->is_deposit) {
+        ++deposit_assigns;
+      } else {
+        ++normal_assigns;
+      }
+    } else if (const auto* blk = std::get_if<svpp::ir::BlockIrStmt>(&st->node); blk != nullptr) {
+      for (const auto& s : blk->stmts) {
+        self(self, s.get());
+      }
+    } else if (const auto* d = std::get_if<svpp::ir::DelayIrStmt>(&st->node); d != nullptr) {
+      self(self, d->body.get());
+    } else if (const auto* ew = std::get_if<svpp::ir::EventWaitIrStmt>(&st->node); ew != nullptr) {
+      self(self, ew->body.get());
+    }
+  };
+  for (const auto& proc : loaded->processes) {
+    count_assigns(count_assigns, proc.body.get());
+  }
+  EXPECT_EQ(deposit_assigns, 2u);
+  EXPECT_GE(normal_assigns, 1u);
+
+  RunOptions opts;
+  opts.max_time = 500u;
+  Kernel k_orig(*orig, opts);
+  Kernel k_loaded(*loaded, opts);
+  auto r_orig = k_orig.Run();
+  auto r_loaded = k_loaded.Run();
+  ASSERT_TRUE(r_orig.has_value()) << r_orig.error().Format();
+  ASSERT_TRUE(r_loaded.has_value()) << r_loaded.error().Format();
+  EXPECT_EQ(r_orig->stdout_text, "DEP q=be err=1\nCLK q=42 err=1\n");
+  EXPECT_EQ(r_loaded->stdout_text, r_orig->stdout_text);
+  EXPECT_EQ(k_loaded.State(), k_orig.State());
 }
 
 }  // namespace

@@ -68,6 +68,7 @@ Status WriteStmt(BinWriter& w, const ir::IrStmt* stmt) {
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
           w.U8(3u);
           w.Bool(n.non_blocking);
+          w.Bool(n.is_deposit);
           SVPP_RETURN_IF_ERROR(WriteLvalue(w, n.lhs));
           SVPP_RETURN_IF_ERROR(WriteExpr(w, n.rhs.get()));
           w.Bool(n.intra != nullptr);
@@ -260,6 +261,7 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
     case 3u: {
       ir::AssignIrStmt a;
       a.non_blocking = r.Bool();
+      a.is_deposit = r.Bool();
       SVPP_ASSIGN_OR_RETURN(a.lhs, ReadLvalue(r));
       SVPP_ASSIGN_OR_RETURN(a.rhs, ReadExpr(r));
       if (r.Bool()) {

@@ -950,4 +950,155 @@ TEST(SvppProcessIpcTest, ProcessStatusTransitionsRunningWaitingSuspendedKilled) 
             "DONE w=0 s=0\n");
 }
 
+
+TEST(SvppProcessIpcTest, ArraysOfEventMailboxAndSemaphoreHandles) {
+  constexpr std::string_view kSv = R"sv(
+    class ipc_bank;
+      event evs[2];
+      mailbox mbs[2];
+      semaphore sems[2];
+    endclass
+
+    module top;
+      event ev_arr[2];
+      event ev_q[$];
+      event ev_aa[string];
+      mailbox mb_arr[2];
+      mailbox mb_q[$];
+      mailbox mb_aa[int];
+      semaphore sem_arr[2];
+      semaphore sem_da[];
+      int got_ev0 = 0;
+      int got_ev1 = 0;
+      int got_cls_ev = 0;
+
+      initial begin
+        automatic ipc_bank bank = new();
+        int v0, v1, v2, v3, ok, sem_ok;
+
+        ev_q.push_back(ev_arr[0]);
+        ev_aa["e1"] = ev_arr[1];
+
+        fork
+          begin
+            @(ev_q[0]);
+            got_ev0 = 1;
+          end
+          begin
+            @(ev_aa["e1"]);
+            got_ev1 = 1;
+          end
+          begin
+            @(bank.evs[1]);
+            got_cls_ev = 1;
+          end
+        join_none
+
+        #2;
+        -> ev_arr[0];
+        #2;
+        -> ev_arr[1];
+        #2;
+        -> bank.evs[1];
+        #2;
+        $display("EV %0d %0d %0d", got_ev0, got_ev1, got_cls_ev);
+
+        foreach (mb_arr[i]) begin
+          mb_arr[i] = new();
+          mb_arr[i].put((i + 1) * 10);
+        end
+        mb_q.push_back(mb_arr[0]);
+        mb_aa[7] = mb_arr[1];
+        mb_q[0].get(v0);
+        mb_aa[7].get(v1);
+        bank.mbs[0] = new();
+        bank.mbs[0].put(42);
+        bank.mbs[0].get(v2);
+        $display("MB %0d %0d %0d", v0, v1, v2);
+
+        sem_da = new[2];
+        foreach (sem_arr[i]) begin
+          sem_arr[i] = new(1);
+          sem_da[i] = sem_arr[i];
+        end
+        ok = sem_da[0].try_get(1);
+        sem_ok = sem_arr[0].try_get(1);
+        sem_arr[0].put(1);
+        v3 = sem_da[0].try_get(1);
+        bank.sems[1] = new(2);
+        bank.sems[1].get(2);
+        $display("SEM %0d %0d %0d %0d", ok, sem_ok, v3, bank.sems[1].try_get(1));
+      end
+    endmodule
+  )sv";
+
+  auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "EV 1 1 1\n"
+            "MB 10 20 42\n"
+            "SEM 1 0 1 0\n");
+
+  // Negative check: 1D `event ev_arr[2]` MUST reject 2D `foreach (ev_arr[i, j])`.
+  constexpr std::string_view kBadEvForeach = R"sv(
+    module top;
+      event ev_arr[2];
+      initial begin
+        foreach (ev_arr[i, j]) begin
+          -> ev_arr[i];
+        end
+      end
+    endmodule
+  )sv";
+  auto bad = svpp::frontend::CompileString("bad_ev_foreach.sv", std::string(kBadEvForeach));
+  ASSERT_FALSE(bad.has_value());
+
+  // Negative check (Item #2): 1D class-field `mailbox mbs[2]` rejects `foreach (bank.mbs[i,j])`.
+  constexpr std::string_view kBadClsMbForeach = R"sv(
+    class ipc_bank2;
+      mailbox mbs[2];
+    endclass
+    module top;
+      initial begin
+        automatic ipc_bank2 bank = new();
+        foreach (bank.mbs[i, j]) begin
+          $display("%0d %0d", i, j);
+        end
+      end
+    endmodule
+  )sv";
+  auto bad_cls =
+      svpp::frontend::CompileString("bad_cls_mb_foreach.sv", std::string(kBadClsMbForeach));
+  ASSERT_FALSE(bad_cls.has_value());
+}
+
+// Regression S-18 / O-3 (Item #9): Struct fields holding `mailbox` and `semaphore` handles
+// propagate `SliceIrExpr::hvl_kind` so runtime IPC method calls dispatch cleanly.
+TEST(SvppProcessIpcTest, StructMailboxAndSemaphoreHandleDispatch) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      typedef struct {
+        mailbox mb;
+        semaphore sem;
+      } ipc_wrap_t;
+
+      ipc_wrap_t s;
+      initial begin
+        int v, got_try;
+        s.mb = new();
+        s.mb.put(42);
+        s.mb.get(v);
+        s.sem = new(1);
+        s.sem.get(1);
+        got_try = s.sem.try_get(1);
+        s.sem.put(1);
+        $display("S_IPC %0d %0d %0d", v, got_try, s.sem.try_get(1));
+      end
+    endmodule
+  )sv";
+  auto res = RunSv(kSv, 100);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "S_IPC 42 0 1\n");
+}
+
 }  // namespace

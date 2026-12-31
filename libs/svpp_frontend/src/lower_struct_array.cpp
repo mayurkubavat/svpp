@@ -287,8 +287,8 @@ Result<FlattenedStructOffset> Lowerer::FlattenStructIndexHops(
 Result<ir::IrExprPtr> Lowerer::LowerStructMemberChainRead(StructFieldChain chain,
                                                           std::optional<size_t> sidx,
                                                           LocalFrameBuilder* fb,
-                                                          const std::string& pkg_ctx,
-                                                          SourceLoc loc) {
+                                                          const std::string& pkg_ctx, SourceLoc loc,
+                                                          const lang::Expr* leaf_expr) {
   const bool is_scalar = (chain.leaf_field != nullptr && chain.leaf_field->unpacked_dims.empty());
   const bool is_real = is_scalar && chain.leaf_field->is_real;
   const bool is_string = is_scalar && chain.leaf_field->is_string;
@@ -297,6 +297,11 @@ Result<ir::IrExprPtr> Lowerer::LowerStructMemberChainRead(StructFieldChain chain
                                 : ir::HvlKind::kNone;
   const bool is_container = (sf_hk == ir::HvlKind::kQueue || sf_hk == ir::HvlKind::kDynArray ||
                              sf_hk == ir::HvlKind::kAssocArray);
+  ir::HvlKind leaf_hk =
+      is_container ? sf_hk : (is_string ? ir::HvlKind::kString : ir::HvlKind::kNone);
+  if (leaf_hk == ir::HvlKind::kNone && leaf_expr != nullptr) {
+    leaf_hk = ResolveStructChainLeafHandle(*leaf_expr, chain, sidx, fb).hvl_kind;
+  }
   FlattenedStructOffset flat{.static_oob = chain.static_oob, .static_lsb = chain.lsb_offset};
   if (!chain.index_hops.empty() && !flat.static_oob) {
     SVPP_ASSIGN_OR_RETURN(
@@ -319,7 +324,7 @@ Result<ir::IrExprPtr> Lowerer::LowerStructMemberChainRead(StructFieldChain chain
                               .raw_zero_based = true,
                               .is_real = is_real,
                               .is_string = is_string,
-                              .hvl_kind = is_container ? sf_hk : ir::HvlKind::kNone,
+                              .hvl_kind = leaf_hk,
                               .four_state = chain.four_state,
                               .tag_check = std::move(chain.tag_check)},
       .loc = loc,
@@ -340,7 +345,8 @@ Result<ir::IrExprPtr> Lowerer::LowerStructMemberChainRead(StructFieldChain chain
 Result<ir::IrLvalue> Lowerer::LowerStructMemberChainLval(const StructFieldChain& chain,
                                                          std::optional<size_t> sidx,
                                                          LocalFrameBuilder* fb, SourceLoc loc,
-                                                         bool allow_const_ref) {
+                                                         bool allow_const_ref,
+                                                         const lang::Expr* leaf_expr) {
   SVPP_ASSIGN_OR_RETURN(ir::IrLvalue root_lv,
                         LowerLvalue(*chain.root_expr, sidx, fb, allow_const_ref));
   FlattenedStructOffset flat{.static_oob = chain.static_oob, .static_lsb = chain.lsb_offset};
@@ -367,15 +373,31 @@ Result<ir::IrLvalue> Lowerer::LowerStructMemberChainLval(const StructFieldChain&
   root_lv.is_signed = chain.is_signed;
   root_lv.four_state = chain.four_state;
   const bool is_scalar = (chain.leaf_field != nullptr && chain.leaf_field->unpacked_dims.empty());
-  root_lv.is_real = is_scalar && chain.leaf_field->is_real;
+  const bool fully_indexed =
+      chain.leaf_field != nullptr && !chain.leaf_field->unpacked_dims.empty() &&
+      !chain.index_hops.empty() && chain.index_hops.back().field == chain.leaf_field &&
+      chain.index_hops.back().indices.size() >= chain.leaf_field->unpacked_dims.size();
+  const bool is_leaf_elem = is_scalar || fully_indexed;
+  root_lv.is_real = is_leaf_elem && chain.leaf_field->is_real;
+  root_lv.hvl_kind = ir::HvlKind::kNone;
+  root_lv.class_id = ClassId::Invalid();
+  root_lv.covergroup_id = std::nullopt;
   if (chain.leaf_field != nullptr) {
     const ir::HvlKind sf_hk = StructFieldContainerHvlKind(*chain.leaf_field);
-    if (sf_hk != ir::HvlKind::kNone) {
+    if (sf_hk == ir::HvlKind::kQueue || sf_hk == ir::HvlKind::kDynArray ||
+        sf_hk == ir::HvlKind::kAssocArray) {
       root_lv.hvl_kind = sf_hk;
-      if (sf_hk != ir::HvlKind::kString) {
-        root_lv.is_signed = false;
-        root_lv.four_state = false;
-        root_lv.is_real = false;
+      root_lv.is_signed = false;
+      root_lv.four_state = false;
+      root_lv.is_real = false;
+    } else if (is_leaf_elem && chain.leaf_field->is_string) {
+      root_lv.hvl_kind = ir::HvlKind::kString;
+    } else if (leaf_expr != nullptr) {
+      if (const StructLeafHandleInfo lh = ResolveStructChainLeafHandle(*leaf_expr, chain, sidx, fb);
+          lh.hvl_kind != ir::HvlKind::kNone) {
+        root_lv.hvl_kind = lh.hvl_kind;
+        root_lv.class_id = lh.class_id;
+        root_lv.covergroup_id = lh.covergroup_id;
       }
     }
   }
@@ -462,6 +484,10 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerStructFieldIndexRead(
   chain->four_state = lf.four_state;
   const bool leaf_real = is_leaf && lf.is_real;
   const bool leaf_str = is_leaf && lf.is_string;
+  ir::HvlKind leaf_hk = leaf_str ? ir::HvlKind::kString : ir::HvlKind::kNone;
+  if (is_leaf && !leaf_str) {
+    leaf_hk = ResolveStructChainLeafHandle(*base, *chain, sidx, fb).hvl_kind;
+  }
 
   FlattenedStructOffset flat{.static_oob = chain->static_oob, .static_lsb = chain->lsb_offset};
   if (!flat.static_oob) {
@@ -494,6 +520,7 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerStructFieldIndexRead(
                                 .raw_zero_based = true,
                                 .is_real = leaf_real,
                                 .is_string = leaf_str,
+                                .hvl_kind = leaf_hk,
                                 .four_state = chain->four_state,
                                 .tag_check = std::move(chain->tag_check)},
         .loc = expr.loc,
@@ -649,13 +676,18 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerStructFieldIndexLval(
   chain->is_signed = is_leaf && lf.is_signed;
   chain->four_state = lf.four_state;
 
-  auto lv_res = LowerStructMemberChainLval(*chain, sidx, fb, loc, allow_const_ref);
+  auto lv_res = LowerStructMemberChainLval(*chain, sidx, fb, loc, allow_const_ref,
+                                           is_leaf ? base : nullptr);
   if (!lv_res.has_value()) {
     return Result<ir::IrLvalue>(std::unexpected(std::move(lv_res).error()));
   }
   ir::IrLvalue lv = std::move(*lv_res);
-  lv.is_real = is_leaf && lf.is_real;
-  lv.hvl_kind = (is_leaf && lf.is_string) ? ir::HvlKind::kString : ir::HvlKind::kNone;
+  if (!is_leaf) {
+    lv.is_real = false;
+    lv.hvl_kind = ir::HvlKind::kNone;
+    lv.class_id = ClassId::Invalid();
+    lv.covergroup_id = std::nullopt;
+  }
   if (idxs.size() > nd) {
     if (lv.hvl_kind == ir::HvlKind::kString) {
       return Result<ir::IrLvalue>(std::unexpected(
@@ -690,78 +722,6 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerStructFieldIndexLval(
     }
   }
   return Result<ir::IrLvalue>(std::move(lv));
-}
-
-std::optional<lang::ResolvedType> Lowerer::InferLhsStructTypeOwned(
-    const lang::Expr& lhs, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
-  auto make_field_rt = [](const lang::ResolvedStructField& lf, uint32_t w) {
-    lang::ResolvedType rt;
-    rt.kind = lf.is_union ? lang::BaseTypeKind::kUnionPacked
-                          : (!lf.sub_fields.empty() ? lang::BaseTypeKind::kStructPacked
-                                                    : lang::BaseTypeKind::kLogic);
-    rt.width = w;
-    rt.is_signed = lf.is_signed;
-    rt.is_packed = lf.is_packed;
-    rt.four_state = lf.four_state;
-    rt.is_union = lf.is_union;
-    rt.packed_elem_width = lf.packed_elem_width;
-    rt.packed_dims = lf.packed_dims;
-    rt.struct_fields = lf.sub_fields;
-    return rt;
-  };
-  if (const auto chain = TryResolveStructMemberChain(lhs, sidx, fb);
-      chain.has_value() && chain->leaf_field != nullptr &&
-      chain->leaf_field->unpacked_dims.empty() &&
-      (!chain->leaf_field->sub_fields.empty() ||
-       (chain->leaf_field->is_packed && !chain->leaf_field->packed_dims.empty()))) {
-    return make_field_rt(*chain->leaf_field, chain->leaf_field->width);
-  }
-  if (std::holds_alternative<lang::IndexExpr>(lhs.node)) {
-    size_t depth = 0u;
-    const lang::Expr* base = &lhs;
-    while (const auto* inner = std::get_if<lang::IndexExpr>(&base->node)) {
-      ++depth;
-      base = inner->base.get();
-    }
-    if (const auto chain = TryResolveStructMemberChain(*base, sidx, fb);
-        chain.has_value() && chain->leaf_field != nullptr &&
-        chain->leaf_field->unpacked_dims.size() == depth &&
-        chain->leaf_field->packed_elem_width > 0u &&
-        (!chain->leaf_field->sub_fields.empty() ||
-         (chain->leaf_field->is_packed && !chain->leaf_field->packed_dims.empty()))) {
-      return make_field_rt(*chain->leaf_field, chain->leaf_field->packed_elem_width);
-    }
-    if (const lang::ResolvedType* base_rt = InferBaseStructType(lhs, sidx, fb);
-        base_rt != nullptr && !base_rt->packed_dims.empty() && !base_rt->struct_fields.empty()) {
-      const size_t urank = ComputeExprUnpackedRank(*base, sidx, fb);
-      if (depth < urank || depth > urank + base_rt->packed_dims.size()) {
-        return std::nullopt;
-      }
-      if (depth == urank) {
-        return *base_rt;
-      }
-      lang::ResolvedType elem_rt = *base_rt;
-      const size_t peel = depth - urank;
-      for (size_t i = 0u; i < peel; ++i) {
-        const auto [hi, lo] = elem_rt.packed_dims.front();
-        const auto span = static_cast<uint32_t>(
-            std::llabs(static_cast<int64_t>(hi) - static_cast<int64_t>(lo)) + 1);
-        elem_rt.packed_dims.erase(elem_rt.packed_dims.begin());
-        if (span > 0u) {
-          elem_rt.width /= span;
-        }
-      }
-      elem_rt.packed_elem_width = 0u;
-      if (!elem_rt.packed_dims.empty()) {
-        const auto [nhi, nlo] = elem_rt.packed_dims.front();
-        const auto nspan = static_cast<uint32_t>(
-            std::llabs(static_cast<int64_t>(nhi) - static_cast<int64_t>(nlo)) + 1);
-        elem_rt.packed_elem_width = (nspan > 0u) ? (elem_rt.width / nspan) : 0u;
-      }
-      return elem_rt;
-    }
-  }
-  return std::nullopt;
 }
 
 bool StructFieldsMatch(const std::vector<lang::ResolvedStructField>& a,

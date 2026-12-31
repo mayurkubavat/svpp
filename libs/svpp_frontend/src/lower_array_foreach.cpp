@@ -17,92 +17,19 @@
 
 namespace svpp::frontend::detail {
 
+void AppendExplicitPackedBounds(const lang::ResolvedType* rt,
+                                std::vector<std::pair<int64_t, int64_t>>& out);
+void AppendStructFieldPackedBounds(const lang::ResolvedStructField& sf, size_t pskip,
+                                   std::vector<std::pair<int64_t, int64_t>>& out);
+SignalId PeelSliceSignal(const ir::IrExpr* cur_ir, size_t depth) noexcept;
+bool CollectEnclosingLocalVars(const lang::Stmt* stmt, const lang::ForeachStmt* target,
+                               std::vector<const lang::VarDecl*>& out);
+
 namespace {
 
 ir::IrExprPtr IndexLiteral(int64_t index, SourceLoc loc) {
   return std::make_unique<ir::IrExpr>(
       ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::FromI64(32, index, true)}, .loc = loc});
-}
-
-bool IsPredefinedAtomType(lang::BaseTypeKind k) noexcept {
-  return k == lang::BaseTypeKind::kByte || k == lang::BaseTypeKind::kShortint ||
-         k == lang::BaseTypeKind::kInt || k == lang::BaseTypeKind::kLongint ||
-         k == lang::BaseTypeKind::kInteger || k == lang::BaseTypeKind::kTime ||
-         k == lang::BaseTypeKind::kReal || k == lang::BaseTypeKind::kString ||
-         k == lang::BaseTypeKind::kChandle || k == lang::BaseTypeKind::kEvent ||
-         k == lang::BaseTypeKind::kVoid;
-}
-
-void AppendExplicitPackedBounds(const lang::ResolvedType* rt,
-                                std::vector<std::pair<int64_t, int64_t>>& out) {
-  if (rt == nullptr) {
-    return;
-  }
-  if (!rt->packed_dims.empty()) {
-    for (const auto& [msb, lsb] : rt->packed_dims) {
-      out.emplace_back(msb, lsb);
-    }
-  } else if (!IsPredefinedAtomType(rt->kind) && (rt->width > 1u || rt->msb != 0 || rt->lsb != 0)) {
-    out.emplace_back(rt->msb, rt->lsb);
-  }
-}
-
-bool CollectEnclosingLocalVars(const lang::Stmt* stmt, const lang::ForeachStmt* target,
-                               std::vector<const lang::VarDecl*>& out) {
-  if (stmt == nullptr)
-    return false;
-  auto visit_scoped = [&](const auto& vars, const auto& children) {
-    const size_t saved = out.size();
-    for (const lang::VarDecl& lv : vars)
-      out.push_back(&lv);
-    for (const lang::StmtPtr& s : children)
-      if (CollectEnclosingLocalVars(s.get(), target, out))
-        return true;
-    out.resize(saved);
-    return false;
-  };
-  return std::visit(
-      [&](const auto& n) -> bool {
-        using T = std::decay_t<decltype(n)>;
-        if constexpr (std::is_same_v<T, lang::ForeachStmt>) {
-          return (&n == target) || CollectEnclosingLocalVars(n.body.get(), target, out);
-        } else if constexpr (std::is_same_v<T, lang::BlockStmt>) {
-          return visit_scoped(n.local_vars, n.stmts);
-        } else if constexpr (std::is_same_v<T, lang::ForkStmt>) {
-          return visit_scoped(n.locals, n.branches);
-        } else if constexpr (std::is_same_v<T, lang::IfStmt>) {
-          return CollectEnclosingLocalVars(n.then_branch.get(), target, out) ||
-                 CollectEnclosingLocalVars(n.else_branch.get(), target, out);
-        } else if constexpr (std::is_same_v<T, lang::CaseStmt>) {
-          return std::ranges::any_of(n.items, [&](const lang::CaseItem& ci) {
-            return CollectEnclosingLocalVars(ci.body.get(), target, out);
-          });
-        } else if constexpr (std::is_same_v<T, lang::ForStmt>) {
-          const size_t saved = out.size();
-          for (const lang::VarDecl& iv : n.init_vars)
-            out.push_back(&iv);
-          if (CollectEnclosingLocalVars(n.body.get(), target, out))
-            return true;
-          out.resize(saved);
-          return false;
-        } else if constexpr (std::is_same_v<T, lang::WhileStmt> ||
-                             std::is_same_v<T, lang::RepeatStmt> ||
-                             std::is_same_v<T, lang::ForeverStmt> ||
-                             std::is_same_v<T, lang::DelayStmt> ||
-                             std::is_same_v<T, lang::EventCtrlStmt> ||
-                             std::is_same_v<T, lang::WaitStmt> ||
-                             std::is_same_v<T, lang::CycleDelayStmt>) {
-          return CollectEnclosingLocalVars(n.body.get(), target, out);
-        } else if constexpr (std::is_same_v<T, lang::ImmediateAssertStmt> ||
-                             std::is_same_v<T, lang::ExpectStmt> ||
-                             std::is_same_v<T, lang::WaitOrderStmt>) {
-          return CollectEnclosingLocalVars(n.pass_stmt.get(), target, out) ||
-                 CollectEnclosingLocalVars(n.fail_stmt.get(), target, out);
-        } else {
-          return false;
-        }
-      },
-      stmt->node);
 }
 
 }  // namespace
@@ -276,6 +203,14 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
         }
         return lower_sim_array(*aid, prefix_depth, elem_rt);
       }
+    }
+  }
+  if (const auto* rid = std::get_if<lang::IdentExpr>(&root_e->node);
+      rid != nullptr && !HasInnerNonPackageBinding(*rid, sidx, fb)) {
+    if (const auto paid = LookupPackageArray(*rid, sidx, fb); paid.has_value()) {
+      const auto pit = pkg_array_elem_types_.find(paid->raw);
+      return lower_sim_array(*paid, prefix_depth,
+                             (pit != pkg_array_elem_types_.end()) ? pit->second : nullptr);
     }
   }
 
@@ -490,7 +425,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     if (hk == ir::HvlKind::kDynArray)
       set_fixed_bounds(ds, sz, lo, desc);
     dim_specs.push_back(std::move(ds));
-    if (elem_hk != ir::HvlKind::kNone)
+    if (IsContainerHvlKind(elem_hk))
       dim_specs.push_back(ForeachDimSpec{.kind = elem_hk});
   };
   auto push_hvl_or_packed = [&](ir::HvlKind hk, uint32_t sz, int64_t lo, bool desc, bool kstr,
@@ -502,9 +437,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
         return;
       if (prefix_depth == 0u)
         push_hvl_dim(hk, sz, lo, desc, kstr, kw, ksgn, kcid, keid, elem_hk);
-      else if (prefix_depth == 1u && elem_hk != ir::HvlKind::kNone)
+      else if (prefix_depth == 1u && IsContainerHvlKind(elem_hk))
         dim_specs.push_back(ForeachDimSpec{.kind = elem_hk});
-      const size_t nu = (elem_hk != ir::HvlKind::kNone) ? 2u : 1u;
+      const size_t nu = IsContainerHvlKind(elem_hk) ? 2u : 1u;
       push_packed_dims(rt, (prefix_depth > nu) ? (prefix_depth - nu) : 0u);
     } else if (rt != nullptr)
       push_packed_dims(rt, prefix_depth);
@@ -532,13 +467,13 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     } else if (fm->is_array || fm->hvl_kind == ir::HvlKind::kQueue ||
                fm->hvl_kind == ir::HvlKind::kDynArray || fm->hvl_kind == ir::HvlKind::kAssocArray ||
                fm->hvl_kind == ir::HvlKind::kString) {
-      n_unpacked = (fm->hvl_elem_kind != ir::HvlKind::kNone) ? 2u : 1u;
+      n_unpacked = IsContainerHvlKind(fm->hvl_elem_kind) ? 2u : 1u;
       if (prefix_depth == 0u)
         push_hvl_dim(fm->is_array ? ir::HvlKind::kDynArray : fm->hvl_kind, fm->fixed_array_size,
                      fm->fixed_array_lo, fm->fixed_array_descending, fm->hvl_key_is_string,
                      fm->hvl_key_width, fm->hvl_key_signed, fm->hvl_key_class_id,
                      fm->hvl_key_enum_id, fm->hvl_elem_kind);
-      else if (prefix_depth == 1u && fm->hvl_elem_kind != ir::HvlKind::kNone)
+      else if (prefix_depth == 1u && IsContainerHvlKind(fm->hvl_elem_kind))
         dim_specs.push_back(ForeachDimSpec{.kind = fm->hvl_elem_kind});
     }
     if (fm->packed_dim_count > 0u) {
@@ -567,20 +502,16 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
              chain.has_value() && chain->leaf_field != nullptr) {
     resolved_dims = true;
     const lang::ResolvedStructField& lf = *chain->leaf_field;
-    for (size_t d = prefix_depth; d < lf.unpacked_dims.size(); ++d) {
+    for (size_t d = prefix_depth; d < lf.unpacked_dims.size(); ++d)
       push_resolved_udim(lf.unpacked_dims[d]);
-    }
-    if (lf.unpacked_dims.empty() && lf.is_string && prefix_depth == 0u) {
+    if (lf.unpacked_dims.empty() && lf.is_string && prefix_depth == 0u)
       dim_specs.push_back(ForeachDimSpec{.kind = ir::HvlKind::kString});
-    }
     const size_t nu = lf.unpacked_dims.size();
-    const size_t pskip = (prefix_depth > nu) ? (prefix_depth - nu) : 0u;
-    for (size_t p = pskip; p < lf.packed_dims.size(); ++p) {
-      dim_specs.push_back(ForeachDimSpec{.kind = ir::HvlKind::kNone,
-                                         .has_fixed_bounds = true,
-                                         .left = lf.packed_dims[p].first,
-                                         .right = lf.packed_dims[p].second});
-    }
+    std::vector<std::pair<int64_t, int64_t>> sbounds;
+    AppendStructFieldPackedBounds(lf, (prefix_depth > nu) ? (prefix_depth - nu) : 0u, sbounds);
+    for (const auto& [l, r] : sbounds)
+      dim_specs.push_back(
+          ForeachDimSpec{.kind = ir::HvlKind::kNone, .has_fixed_bounds = true, .left = l, .right = r});
   } else if (const auto* id = std::get_if<lang::IdentExpr>(&root_e->node);
              id != nullptr && id->scope_chain.empty() && id->package_scope.empty()) {
     if (const auto lit = fb->slot_by_name.find(id->name);
@@ -629,7 +560,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
         mem != nullptr && mem->base != nullptr) {
       if (const ScopeBinding b = ResolveHierOrIfaceMemberBinding(*mem->base, mem->member, sidx, fb);
           b.signal.has_value()) {
-        push_sig_dims(design_.signals[b.signal->Index()], b.type);
+        const lang::ResolvedType* bt = b.type ? b.type : FindSignalType(*b.signal);
+        push_sig_dims(design_.signals[b.signal->Index()], bt);
         resolved_dims = true;
       }
     }
@@ -642,7 +574,22 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     } else if (const auto* sr = std::get_if<ir::SignalReadExpr>(&arr_e->node);
                sr != nullptr && sr->signal.IsValid() &&
                sr->signal.Index() < design_.signals.size()) {
-      push_sig_dims(design_.signals[sr->signal.Index()], nullptr);
+      push_sig_dims(design_.signals[sr->signal.Index()], FindSignalType(sr->signal));
+    } else if (const auto* sl_ir = std::get_if<ir::SliceIrExpr>(&arr_e->node); sl_ir != nullptr) {
+      if (sl_ir->is_string) {
+        dim_specs.push_back(ForeachDimSpec{.kind = ir::HvlKind::kString});
+      } else {
+        const SignalId bsig =
+            (prefix_depth > 0u) ? PeelSliceSignal(arr_e.get(), prefix_depth) : SignalId::Invalid();
+        const lang::ResolvedType* bsrt = bsig.IsValid() ? FindSignalType(bsig) : nullptr;
+        if (bsrt != nullptr && bsrt->packed_dims.size() > prefix_depth)
+          push_packed_dims(bsrt, prefix_depth);
+        else if (!sl_ir->is_real && sl_ir->width > 1u)
+          dim_specs.push_back(ForeachDimSpec{.kind = ir::HvlKind::kNone,
+                                             .has_fixed_bounds = true,
+                                             .left = static_cast<int64_t>(sl_ir->width) - 1,
+                                             .right = 0});
+      }
     } else if (const auto* lr = std::get_if<ir::LocalReadExpr>(&arr_e->node);
                lr != nullptr && lr->slot < fb->slots->size()) {
       const ir::LocalSlotMeta& lm = (*fb->slots)[lr->slot];

@@ -100,7 +100,7 @@ StaticTypeRes CacheExprType(const TypePrecompCtx& ctx, IrExpr& expr) {
             return {};
           }
           const SimArray& a = design.arrays[node.array.Index()];
-          if (a.hvl_elem_kind != HvlKind::kNone) {
+          if (a.hvl_elem_kind != HvlKind::kNone || a.elem_is_real) {
             return {};
           }
           return {.width = a.elem_width, .is_signed = a.elem_signed};

@@ -3,6 +3,7 @@ add_library(
   src/vcd.cpp
   src/hvl_heap.cpp
   src/hvl_gc.cpp
+  src/hvl_gc_roots.cpp
   src/hvl_builtins.cpp
   src/kernel_ops.cpp
   src/kernel_slice_ops.cpp
@@ -41,10 +42,12 @@ add_library(
   src/kernel_force_ref.cpp
   src/kernel_array_methods.cpp
   src/kernel_hvl.cpp
+  src/kernel_hvl_index.cpp
   src/kernel_hvl_method.cpp
   src/kernel_dpi_call.cpp
   src/kernel_crv_cov.cpp
   src/kernel_crv_cov_rand.cpp
+  src/kernel_crv_rand_fields.cpp
   src/kernel_systasks.cpp
   src/kernel_sync_call.cpp
   src/kernel_file_io.cpp

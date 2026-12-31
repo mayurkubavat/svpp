@@ -218,13 +218,15 @@ const MailboxSlot* HvlHeap::GetMailbox(uint32_t handle) const noexcept {
 uint32_t HvlHeap::AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_string,
                              uint32_t max_bound, bool elem_is_handle,
                              std::vector<uint32_t> elem_handle_offsets, uint32_t elem_max_bound,
-                             ir::HvlKind elem_kind, std::vector<ir::HvlKind> elem_handle_kinds) {
+                             ir::HvlKind elem_kind, std::vector<ir::HvlKind> elem_handle_kinds,
+                             bool elem_four_state) {
   if (!TryAccountBytes(sizeof(QueueSlot))) {
     return 0u;
   }
   QueueSlot slot{
       .elem_width = elem_width,
       .elem_signed = elem_signed,
+      .elem_four_state = elem_four_state,
       .elem_string = elem_string,
       .elem_is_handle = elem_is_handle,
       .max_bound = max_bound,
@@ -275,6 +277,7 @@ uint32_t HvlHeap::AllocDynArray(uint32_t elem_width, bool elem_signed, bool elem
   DynArraySlot slot{
       .elem_width = elem_width,
       .elem_signed = elem_signed,
+      .elem_four_state = elem_four_state,
       .elem_string = elem_string,
       .elem_is_handle = elem_is_handle,
       .elem_max_bound = elem_max_bound,
@@ -332,7 +335,9 @@ uint32_t HvlHeap::AllocAssocArray(uint32_t elem_width, bool elem_signed, bool ke
                                   uint32_t elem_max_bound, ir::HvlKind elem_kind,
                                   std::vector<ir::HvlKind> elem_handle_kinds, uint32_t key_width,
                                   bool key_signed, bool elem_four_state,
-                                  std::optional<Logic4> elem_default_val) {
+                                  std::optional<Logic4> elem_default_val, uint32_t elem_fixed_size,
+                                  int64_t elem_fixed_lo, bool elem_fixed_descending,
+                                  bool elem_fixed_is_handle) {
   if (!TryAccountBytes(sizeof(AssocArraySlot))) {
     return 0u;
   }
@@ -344,9 +349,13 @@ uint32_t HvlHeap::AllocAssocArray(uint32_t elem_width, bool elem_signed, bool ke
       .key_signed = key_signed,
       .elem_four_state = elem_four_state,
       .elem_string = elem_string,
-      .elem_is_handle = elem_is_handle,
+      .elem_is_handle = elem_is_handle || (elem_fixed_size > 0u),
       .key_is_handle = key_is_handle,
+      .elem_fixed_is_handle = elem_fixed_is_handle,
       .elem_max_bound = elem_max_bound,
+      .elem_fixed_size = elem_fixed_size,
+      .elem_fixed_lo = elem_fixed_lo,
+      .elem_fixed_descending = elem_fixed_descending,
       .elem_kind = elem_kind,
       .elem_handle_offsets = std::move(elem_handle_offsets),
       .elem_handle_kinds = std::move(elem_handle_kinds),
@@ -372,6 +381,26 @@ uint32_t HvlHeap::AllocAssocArray(uint32_t elem_width, bool elem_signed, bool ke
     gc_stats_.peak_live_containers = gc_stats_.live_containers;
   }
   return id;
+}
+
+uint32_t HvlHeap::AllocAssocElemFixedArray(uint32_t assoc_handle) {
+  const auto* aa = GetAssocArray(assoc_handle);
+  if (aa == nullptr || aa->elem_fixed_size == 0u) {
+    return 0u;
+  }
+  const uint32_t ew = aa->elem_width;
+  const bool esg = aa->elem_signed;
+  const bool estr = aa->elem_string;
+  const uint32_t fsz = aa->elem_fixed_size;
+  const bool e4s = aa->elem_four_state;
+  const int64_t flo = aa->elem_fixed_lo;
+  const bool fdesc = aa->elem_fixed_descending;
+  const bool eih = aa->elem_fixed_is_handle;
+  const std::vector<uint32_t> offs = aa->elem_handle_offsets;
+  const std::vector<ir::HvlKind> kinds = aa->elem_handle_kinds;
+  const uint32_t emax = aa->elem_max_bound;
+  return AllocDynArray(ew, esg, estr, fsz, e4s, flo, fdesc, eih, offs, emax, ir::HvlKind::kNone,
+                       kinds);
 }
 
 AssocArraySlot* HvlHeap::GetAssocArray(uint32_t handle) noexcept {

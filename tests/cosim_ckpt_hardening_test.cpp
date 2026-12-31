@@ -338,8 +338,8 @@ TEST(CosimCkptHardeningTest,
     pos += static_cast<size_t>(n);
   };
 
-  // Header + v2 summary + flags: 60 + 27 + 49 = 136 bytes.
-  pos += 136u;
+  // Header + v2 summary + v6 flags: 60 + 27 + 57 = 144 bytes.
+  pos += 144u;
   // Section 1: signals + string_signals + local_string_pool.
   for (size_t i = 0; i < design->signals.size(); ++i) {
     skip_logic();

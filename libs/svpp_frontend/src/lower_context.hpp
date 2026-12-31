@@ -368,6 +368,8 @@ struct LocalFrameBuilder {
   std::unordered_map<std::string, uint32_t> array_with_index_slots;
   /// Total unpacked dimension count per local slot index (including typedef unpacked dims).
   std::unordered_map<uint32_t, uint32_t> slot_unpacked_dims;
+  /// AST `DataType` pointer per local slot index for struct leaf HVL-handle resolution.
+  std::unordered_map<uint32_t, const lang::DataType*> slot_ast_types;
   /// Total unpacked dimension count per static local `SignalId::raw`.
   std::unordered_map<uint32_t, uint32_t> static_sig_unpacked_dims;
 
@@ -522,6 +524,7 @@ struct ParsedTimeLiteral {
 struct PendingGlobalInit {
   const lang::VarDecl* decl = nullptr;
   SignalId signal = SignalId::Invalid();
+  ArrayId array = ArrayId::Invalid();
   std::string pkg_name;
   ClassId owner_class = ClassId::Invalid();
   std::optional<size_t> scope_idx;

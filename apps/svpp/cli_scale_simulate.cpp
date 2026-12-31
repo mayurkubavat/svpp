@@ -463,7 +463,7 @@ int HandleSimulateSubcommand(int argc, char** argv) {
         if (!vpi_log.empty()) {
           CliPrintStdout(vpi_log);
         }
-        if (res->assertions_failed > 0u) {
+        if (res->assertions_failed_unhandled > 0u) {
           CliPrintStderr(fmt::format("sv++: fail: {}\n", outcome.detail));
         }
       }

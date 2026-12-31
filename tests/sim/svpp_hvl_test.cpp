@@ -25,6 +25,7 @@
 
 #include "svpp/base/error.hpp"
 #include "svpp/frontend/lower.hpp"
+#include "svpp/sim/checkpoint.hpp"
 #include "svpp/sim/kernel.hpp"
 
 namespace {
@@ -1147,6 +1148,630 @@ TEST(SvppHvlTest, DynamicVifSideEffectReceiverEvaluatedStrictlyOnce) {
   const auto res = kernel.Run();
   ASSERT_TRUE(res.has_value()) << res.error().Format();
   EXPECT_EQ(res->stdout_text, "ONCE calls=8 wide=123456789abcdef0cafe sz=1 hit=1/0 leaf=beef\n");
+}
+
+TEST(SvppHvlTest, AssocOfFixedArraysModuleLocalAndClass) {
+  constexpr std::string_view kSv = R"sv(
+    class AaFixedHolder;
+      int caa[string][3];
+    endclass
+
+    module top;
+      int aa[string][4];
+      int aa_nz[string][1:4];
+      int aa_desc[int][3:0];
+      logic [7:0] aa4[string][2];
+      logic [7:0] aa4_copy[string][2];
+
+      initial begin
+        automatic int laa[string][3];
+        automatic AaFixedHolder h = new();
+        int miss_val;
+        int miss_sz;
+        logic [7:0] u_val;
+        logic [7:0] m_val;
+        logic [7:0] cp_u;
+        logic [7:0] cp_oob;
+
+        aa["k"][2] = 42;
+        miss_val = aa["missing"][2];
+        miss_sz = aa["missing"].size();
+
+        aa_nz["a"][1] = 11;
+        aa_nz["a"][4] = 44;
+
+        aa_desc[7][3] = 33;
+        aa_desc[7][0] = 99;
+        aa_desc[8] = aa_desc[7];
+        aa_desc[8][3] = 77;
+
+        aa4["x"][0] = 8'hA5;
+        u_val = aa4["x"][1];
+        m_val = aa4["none"][0];
+        aa4_copy = aa4;
+        aa4_copy["x"][0] = 8'h11;
+        aa4["y"] = aa4["x"];
+        aa4["y"][0] = 8'h22;
+        aa4["z"] = '{8'h11, 8'h22};
+        cp_u = aa4_copy["x"][1];
+        cp_oob = aa4["y"][99];
+
+        laa["loc"][1] = 55;
+        h.caa["cls"][2] = 88;
+
+        $display("AA ex=%0d/%0d sz=%0d/%0d v=%0d/%0d/%0d nz=%0d/%0d/%0d",
+                 aa.exists("k"), aa.exists("missing"), aa["k"].size(), miss_sz,
+                 aa["k"][0], aa["k"][2], miss_val,
+                 aa_nz["a"].size(), aa_nz["a"][1], aa_nz["a"][4]);
+        $display("AA2 desc=%0d/%0d/%0d 4s=%0h/%b/%b loc=%0d/%0d cls=%0d/%0d",
+                 aa_desc[7].size(), aa_desc[7][3], aa_desc[7][0],
+                 aa4["x"][0], (u_val === 8'hxx), (m_val === 8'hxx),
+                 laa["loc"].size(), laa["loc"][1],
+                 h.caa["cls"].size(), h.caa["cls"][2]);
+        $display("AA3 iso=%0d/%0d 4scp=%0h/%0h/%0h/%b/%b/%0h/%b",
+                 aa_desc[7][3], aa_desc[8][3],
+                 aa4["x"][0], aa4["y"][0], aa4_copy["x"][0],
+                 (cp_u === 8'hxx), (cp_oob === 8'hxx),
+                 aa4["z"][1], (aa4["z"][99] === 8'hxx));
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("assoc_fixed_arr.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "AA ex=1/0 sz=4/4 v=0/42/0 nz=4/11/44\n"
+            "AA2 desc=4/33/99 4s=a5/1/1 loc=3/55 cls=3/88\n"
+            "AA3 iso=33/77 4scp=a5/22/11/1/1/22/1\n");
+}
+
+TEST(SvppHvlTest, NonClassHandleNeverAliasesClassObjectId) {
+  constexpr std::string_view kSv = R"sv(
+    class Decoy;
+      int deleted_hits;
+      int x;
+      function new();
+        deleted_hits = 0;
+        x = 777;
+      endfunction
+      function void delete();
+        deleted_hits = deleted_hits + 1;
+      endfunction
+      function int size();
+        return 999;
+      endfunction
+    endclass
+
+    module top;
+      initial begin
+        automatic Decoy obj = new();
+        automatic int q[$];
+        automatic int da[];
+        automatic int aa[int];
+        automatic string s = "hi";
+        int q0;
+        int d0;
+        int a0;
+        da = new[2];
+        da[0] = 10;
+        da[1] = 20;
+        q.push_back(5);
+        aa[1] = 30;
+        q0 = q.size();
+        d0 = da.size();
+        a0 = aa.num();
+        da.delete();
+        q.delete();
+        aa.delete();
+        $display("GUARD obj=%0d/%0d q=%0d/%0d da=%0d/%0d aa=%0d/%0d slen=%0d",
+                 obj.size(), obj.deleted_hits, q0, q.size(), d0, da.size(),
+                 a0, aa.num(), s.len());
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("handle_collision_guard.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "GUARD obj=999/0 q=1/0 da=2/0 aa=1/0 slen=2\n");
+}
+
+TEST(SvppHvlTest, MultiHopClassMemberEnumName) {
+  constexpr std::string_view kSv = R"sv(
+    typedef enum int { ST_IDLE = 0, ST_RUN = 1, ST_DONE = 2 } state_e;
+
+    class Leaf;
+      state_e e;
+      function new(state_e v);
+        e = v;
+      endfunction
+    endclass
+
+    class Mid;
+      Leaf c;
+      function new(state_e v);
+        c = new(v);
+      endfunction
+      function state_e get_e();
+        return c.e;
+      endfunction
+    endclass
+
+    class Root;
+      Mid b;
+      function new(state_e v);
+        b = new(v);
+      endfunction
+      function string self_name();
+        return this.b.c.e.name();
+      endfunction
+      function state_e get_e();
+        return b.c.e;
+      endfunction
+    endclass
+
+    module top;
+      Root arr[2];
+      Root rq[$];
+
+      initial begin
+        automatic Root a = new(ST_RUN);
+        automatic Root r = new(ST_IDLE);
+        automatic int idx = 0;
+        arr[0] = new(ST_DONE);
+        arr[1] = new(ST_RUN);
+        rq.push_back(r);
+        $display("ENUM %s %s %s %s %s %s %s",
+                 a.b.c.e.name(), a.self_name(), arr[0].b.c.e.name(), rq[0].b.c.e.name(),
+                 arr[idx + 1].b.c.e.name(), arr[0].get_e().name(),
+                 arr[idx + 1].b.get_e().name());
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("multihop_enum_name.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "ENUM ST_RUN ST_RUN ST_DONE ST_IDLE ST_RUN ST_DONE ST_RUN\n");
+}
+
+TEST(SvppHvlTest, PackageGlobalStructAndContainerInit) {
+  constexpr std::string_view kSv = R"sv(
+    package pkg_init_s11;
+      typedef struct {
+        int a;
+        string name;
+      } info_t;
+
+      info_t g_info = '{a: 7, name: "hello"};
+      int g_q[$] = '{10, 20, 30};
+      int g_da[] = '{4, 5};
+      int g_aa[string] = '{"x": 9};
+      int g_empty_q[$];
+    endpackage
+
+    module top;
+      initial begin
+        pkg_init_s11::g_empty_q.push_back(77);
+        $display("PKG s=%0d/%s q=%0d/%0d da=%0d/%0d aa=%0d eq=%0d/%0d",
+                 pkg_init_s11::g_info.a, pkg_init_s11::g_info.name,
+                 pkg_init_s11::g_q.size(), pkg_init_s11::g_q[2],
+                 pkg_init_s11::g_da.size(), pkg_init_s11::g_da[1],
+                 pkg_init_s11::g_aa["x"],
+                 pkg_init_s11::g_empty_q.size(), pkg_init_s11::g_empty_q[0]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("pkg_struct_container_init.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "PKG s=7/hello q=3/30 da=2/5 aa=9 eq=1/77\n");
+}
+
+TEST(SvppHvlTest, QueueAndDynArraySlicingEveryBaseForm) {
+  constexpr std::string_view kSv = R"sv(
+    class SliceBox;
+      int q[$];
+      int da[];
+      function new();
+        q = '{10, 20, 30, 40};
+        da = new[4];
+        da[0] = 100;
+        da[1] = 200;
+        da[2] = 300;
+        da[3] = 400;
+      endfunction
+    endclass
+
+    module top;
+      int q2[$][$];
+      int aa_desc[int][3:0];
+
+      initial begin
+        automatic SliceBox box = new();
+        automatic int da[] = '{1, 2, 3, 4, 5};
+        automatic logic [7:0] da4[] = '{8'hAA, 8'hBB, 8'hCC};
+        automatic int qs[$];
+        automatic int das[];
+        automatic int oq[$];
+        automatic int oda[];
+        automatic int nq[$];
+        automatic int empty_da[];
+        automatic logic [7:0] sl4[];
+        automatic logic [1:0] lo_u = 2'd2;
+        automatic logic [1:0] hi_u = 2'd3;
+        automatic int uq[$];
+        automatic int uda[];
+        automatic int neg_da[];
+        automatic int neg_q[$];
+        automatic int d_sub[];
+        automatic int d_dol[];
+        automatic int d_inv[];
+        logic [7:0] sl4_oob;
+
+        qs = box.q[1:2];
+        das = da[1:3];
+        oq = box.q[2:$];
+        oda = box.da[1:$];
+        empty_da = da[3:1];
+        sl4 = da4[0:1];
+        sl4_oob = sl4[99];
+
+        uq = box.q[lo_u:hi_u];
+        uda = box.da[lo_u:hi_u];
+        neg_da = da[-1:2];
+        neg_q = box.q[-1:2];
+
+        aa_desc[7][3] = 30;
+        aa_desc[7][2] = 20;
+        aa_desc[7][1] = 10;
+        aa_desc[7][0] = 5;
+        d_sub = aa_desc[7][3:1];
+        d_dol = aa_desc[7][2:$];
+        d_inv = aa_desc[7][1:3];
+
+        q2[0].push_back(7);
+        q2[0].push_back(8);
+        q2[0].push_back(9);
+        nq = q2[0][1:2];
+
+        $display("SLICE qs=%0d/%0d/%0d das=%0d/%0d/%0d oq=%0d/%0d oda=%0d/%0d nq=%0d/%0d emp=%0d",
+                 qs.size(), qs[0], qs[1],
+                 das.size(), das[0], das[2],
+                 oq.size(), oq[1],
+                 oda.size(), oda[2],
+                 nq.size(), nq[1],
+                 empty_da.size());
+        $display("SLICE2 4s=%0d/%0h/%b uq=%0d/%0d/%0d uda=%0d/%0d/%0d neg=%0d/%0d",
+                 sl4.size(), sl4[1], (sl4_oob === 8'hxx),
+                 uq.size(), uq[0], uq[1],
+                 uda.size(), uda[0], uda[1],
+                 neg_da.size(), neg_q.size());
+        $display("SLICE3 desc=%0d/%0d/%0d dol=%0d/%0d/%0d inv=%0d",
+                 d_sub.size(), d_sub[0], d_sub[2],
+                 d_dol.size(), d_dol[0], d_dol[2],
+                 d_inv.size());
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("queue_dynarray_slicing.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "SLICE qs=2/20/30 das=3/2/4 oq=2/40 oda=3/400 nq=2/9 emp=0\n"
+            "SLICE2 4s=2/bb/1 uq=2/30/40 uda=2/300/400 neg=3/3\n"
+            "SLICE3 desc=3/30/10 dol=3/20/5 inv=0\n");
+}
+
+TEST(SvppHvlTest, NestedHvlIndexingOobDefaultsAndSyncCallHvlKinds) {
+  constexpr std::string_view kSv = R"sv(
+    class Worker;
+      int ctor_sum;
+
+      function new(int q_in[$]);
+        int s;
+        s = 0;
+        for (int i = 0; i < q_in.size(); i++) s = s + q_in[i];
+        q_in.push_back(999);
+        ctor_sum = s;
+      endfunction
+
+      function int sum_da(int da_in[]);
+        int s;
+        s = 0;
+        for (int i = 0; i < da_in.size(); i++) s = s + da_in[i];
+        da_in[0] = 888;
+        return s;
+      endfunction
+
+      function bit check_4s_q(logic [7:0] q_in[$]);
+        q_in = {q_in, 8'h33};
+        return (q_in[2] === 8'h33) && (q_in[99] === 8'hxx);
+      endfunction
+
+      task check_4s_task(logic [7:0] q_in[$], output bit ok);
+        ok = (q_in[1] === 8'h22) && (q_in[99] === 8'hxx);
+      endtask
+    endclass
+
+    module top;
+      string qs[$][$];
+      logic [7:0] dq[][$];
+
+      function automatic bit fn_check_4s(logic [7:0] da_in[]);
+        return (da_in[0] === 8'h11) && (da_in[99] === 8'hxx);
+      endfunction
+
+      task automatic tsk_check_4s(logic [7:0] q_in[$], output bit ok);
+        ok = (q_in[0] === 8'h11) && (q_in[99] === 8'hxx);
+      endtask
+
+      initial begin
+        automatic int src_da[] = '{3, 4, 5};
+        automatic int src_q[$] = '{10, 20};
+        automatic Worker w = new(src_da);
+        int s_da;
+        string s_oob;
+        logic [7:0] b_oob;
+        bit ok_fn;
+        bit ok_m;
+        bit ok_mt;
+        bit ok_t;
+
+        s_da = w.sum_da(src_q);
+        s_oob = qs[0][1];
+        b_oob = dq[0][2];
+        ok_fn = fn_check_4s('{8'h11, 8'h22});
+        ok_m = w.check_4s_q('{8'h11, 8'h22});
+        w.check_4s_task('{8'h11, 8'h22}, ok_mt);
+        tsk_check_4s('{8'h11, 8'h22}, ok_t);
+
+        $display("SYNC ctor=%0d/%0d sum=%0d/%0d oob_s=%0d oob_x=%0b f4=%0b/%0b/%0b/%0b",
+                 w.ctor_sum, src_da.size(), s_da, src_q[0], s_oob.len(), (b_oob === 8'hxx),
+                 ok_fn, ok_m, ok_mt, ok_t);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("nested_hvl_and_sync_kinds.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "SYNC ctor=12/3 sum=30/10 oob_s=0 oob_x=1 f4=1/1/1/1\n");
+}
+
+TEST(SvppHvlTest, RefBoundUninitializedStructContainersLazyAlloc) {
+  constexpr std::string_view kSv = R"sv(
+    package pkg_ref_s11;
+      int g_q[$];
+      int g_aa[string];
+    endpackage
+
+    typedef struct {
+      int q[$];
+      int aa[string];
+    } ref_box_t;
+
+    module top;
+      ref_box_t b_fn;
+      ref_box_t b_tsk;
+
+      function automatic void fill_q_fn(ref int rq[$]);
+        rq.push_back(11);
+        rq.push_back(22);
+      endfunction
+
+      function automatic void fill_aa_fn(ref int raa[string]);
+        raa["k"] = 33;
+      endfunction
+
+      task automatic fill_both_task(ref int rq[$], ref int raa[string]);
+        rq.push_back(44);
+        raa["t"] = 55;
+      endtask
+
+      initial begin
+        fill_q_fn(b_fn.q);
+        fill_aa_fn(b_fn.aa);
+        fill_both_task(b_tsk.q, b_tsk.aa);
+        fill_q_fn(pkg_ref_s11::g_q);
+        fill_aa_fn(pkg_ref_s11::g_aa);
+        $display("REF fn=%0d/%0d/%0d/%0d/%0d tsk=%0d/%0d/%0d/%0d pkg=%0d/%0d/%0d/%0d",
+                 b_fn.q.size(), b_fn.q[0], b_fn.q[1],
+                 b_fn.aa.exists("k"), b_fn.aa["k"],
+                 b_tsk.q.size(), b_tsk.q[0],
+                 b_tsk.aa.exists("t"), b_tsk.aa["t"],
+                 pkg_ref_s11::g_q.size(), pkg_ref_s11::g_q[1],
+                 pkg_ref_s11::g_aa.exists("k"), pkg_ref_s11::g_aa["k"]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("ref_lazy_container_alloc.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "REF fn=2/11/22/1/33 tsk=1/44/1/55 pkg=2/22/1/33\n");
+}
+
+TEST(SvppHvlTest, CheckpointV6PreservesAssocFixedMetaAndFourStateContainers) {
+  constexpr std::string_view kSv = R"sv(
+    class Item;
+      int id;
+      function new(int v);
+        id = v;
+      endfunction
+    endclass
+
+    module top;
+      Item aa[string][2];
+      int bb[string][2];
+      int bb_copy[string][2];
+      logic [7:0] q4[$];
+      logic [7:0] da4[];
+
+      initial begin
+        automatic Item junk;
+        q4.push_back(8'h12);
+        da4 = new[2];
+        da4[0] = 8'h34;
+        da4[1] = 8'h56;
+        bb["pre"][0] = 10;
+        bb["pre"][1] = 20;
+        aa["pre"][0] = new(101);
+        #10;
+        aa["post"][1] = new(202);
+        junk = new(777);
+        junk = null;
+        bb["post"][0] = 30;
+        bb["post"][1] = 40;
+        bb_copy = bb;
+        bb_copy["post"][0] = 99;
+        bb_copy["post2"][1] = 55;
+        #10;
+        begin
+          automatic Item fresh = new(303);
+          $display("V6 aa=%0d/%0d/%0d bb=%0d/%0d/%0d/%0d/%0d qx=%0b dax=%0b",
+                   aa["pre"][0].id, aa["post"][1].id, fresh.id,
+                   bb["post"][0], bb["post"][1], bb_copy["post"][0],
+                   bb_copy["post2"][1], bb.exists("post2"),
+                   (q4[99] === 8'hxx), (da4[99] === 8'hxx));
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("ckpt_v6_hvl_meta.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  const auto ckpt =
+      std::filesystem::temp_directory_path() / "svpp_hvl_ckpt_v6_assoc_fixed_4state.ckpt";
+  std::error_code ec;
+  std::filesystem::remove(ckpt, ec);
+  {
+    svpp::sim::Kernel k1(*design);
+    ASSERT_TRUE(k1.RunUntil(5).has_value());
+    ASSERT_TRUE(k1.SaveCheckpoint(ckpt).has_value());
+  }
+  const auto meta = svpp::sim::InspectCheckpoint(ckpt);
+  ASSERT_TRUE(meta.has_value()) << meta.error().Format();
+  EXPECT_EQ(meta->version, 6u);
+  {
+    svpp::sim::Kernel k2(*design);
+    ASSERT_TRUE(k2.LoadCheckpoint(ckpt).has_value());
+    ASSERT_TRUE(k2.RunUntil(15).has_value());
+    const auto gc = k2.CollectGarbage();
+    EXPECT_GE(gc.reclaimed_objects, 1u);
+    const auto res = k2.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->stdout_text, "V6 aa=101/202/303 bb=30/40/99/55/0 qx=1 dax=1\n");
+  }
+  std::filesystem::remove(ckpt, ec);
+}
+
+TEST(SvppHvlTest, ClassField3DAssocAssocFixedLazyAllocAndGc) {
+  constexpr std::string_view kSv = R"sv(
+    class Item;
+      int id;
+      function new(int v);
+        id = v;
+      endfunction
+    endclass
+
+    class Holder;
+      Item m_obj[int][string][4];
+      logic [7:0] m_4s[int][string][4];
+    endclass
+
+    module top;
+      Holder h;
+      initial begin
+        automatic Item junk;
+        h = new();
+        h.m_obj[1]["a"][2] = new(42);
+        h.m_obj[1]["a"][0] = new(17);
+        h.m_4s[1]["a"][2] = 8'h5a;
+        h.m_4s[1]["b"][3] = 8'ha5;
+        junk = new(999);
+        junk = null;
+        #10;
+        begin
+          automatic Item fresh = new(888);
+          $display("3D obj=%0d/%0d/%0d null1=%0b b=%0h/%0h ux=%0b ox=%0b mx=%0b",
+                   h.m_obj[1]["a"][2].id, h.m_obj[1]["a"][0].id, fresh.id,
+                   (h.m_obj[1]["a"][1] == null),
+                   h.m_4s[1]["a"][2], h.m_4s[1]["b"][3],
+                   (h.m_4s[1]["a"][0] === 8'hxx),
+                   (h.m_4s[1]["a"][99] === 8'hxx),
+                   (h.m_4s[9]["z"][1] === 8'hxx));
+        end
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("class_3d_assoc_fixed_gc.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  ASSERT_TRUE(kernel.RunUntil(5).has_value());
+  const auto gc = kernel.CollectGarbage();
+  EXPECT_GE(gc.reclaimed_objects, 1u);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "3D obj=42/17/888 null1=1 b=5a/a5 ux=1 ox=1 mx=1\n");
+}
+
+TEST(SvppHvlTest, FourStateQueueLiteralOobReturnsX) {
+  constexpr std::string_view kSv = R"sv(
+    typedef struct {
+      logic [7:0] q[$];
+    } q4_box_t;
+
+    module top;
+      q4_box_t b;
+      logic [7:0] qq[$][$];
+
+      initial begin
+        automatic logic [7:0] lq[$] = '{8'h11};
+        b.q = '{8'h11};
+        qq = '{'{8'h22}};
+        $display("Q4LIT b=%0h/%0b qq=%0h/%0b lq=%0h/%0b",
+                 b.q[0], (b.q[99] === 8'hxx),
+                 qq[0][0], (qq[0][99] === 8'hxx),
+                 lq[0], (lq[99] === 8'hxx));
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("four_state_queue_lit_oob.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "Q4LIT b=11/1 qq=22/1 lq=11/1\n");
 }
 
 }  // namespace

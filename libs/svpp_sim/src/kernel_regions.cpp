@@ -692,6 +692,7 @@ void Kernel::SyncRunResultSummary(RunResult& out) const {
   out.stdout_text = impl_->stdout_buf;
   out.assertions_passed = impl_->assertions_passed;
   out.assertions_failed = impl_->assertions_failed;
+  out.assertions_failed_unhandled = impl_->assertions_failed_unhandled;
   out.assertions_vacuous = impl_->assertions_vacuous;
   out.assertions_covered = impl_->assertions_covered;
   out.assertions_disabled = impl_->assertions_disabled;

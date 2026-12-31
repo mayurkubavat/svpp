@@ -730,4 +730,448 @@ TEST(SvppIeeeClausesTest, VariablePortsNestedScopesAndNetDriversRemainLegal) {
   }
 }
 
+TEST(SvppIeeeClausesTest, AlwaysStarKilledTempAndLoopIndexNoWatchdogTimeout) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      logic [7:0] a, b, tmp, m, out1, out2, out3;
+      logic sel;
+      logic [3:0] vec;
+      logic [2:0] sum;
+      integer i;
+
+      always @(*) begin
+        tmp = a + b;
+        out1 = tmp + 8'd1;
+      end
+
+      always @(*) begin : blk
+        logic [7:0] loc;
+        loc = a ^ b;
+        out2 = loc + 8'd2;
+      end
+
+      always @(*) begin
+        if (sel)
+          m = a;
+        else
+          m = b;
+        out3 = m + 8'd3;
+      end
+
+      always @(*) begin
+        sum = 3'd0;
+        for (i = 0; i < 4; i = i + 1) begin
+          sum = sum + {2'b00, vec[i]};
+        end
+      end
+
+      initial begin
+        a = 8'd10;
+        b = 8'd5;
+        sel = 1'b1;
+        vec = 4'b1011;
+        #1;
+        $display("t1:%0d,%0d,%0d,%0d", out1, out2, out3, sum);
+        sel = 1'b0;
+        a = 8'd20;
+        vec = 4'b1111;
+        #1;
+        $display("t2:%0d,%0d,%0d,%0d", out1, out2, out3, sum);
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "t1:16,17,13,3\nt2:26,19,8,4\n");
+}
+
+TEST(SvppIeeeClausesTest, AlwaysStarIndexedLhsTriggersOnIndexChangeNoSelfLoop) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      logic [7:0] arr [0:3];
+      logic [1:0] idx;
+      logic [7:0] d;
+      logic [7:0] vec;
+      logic [2:0] bit_idx;
+      logic [15:0] part;
+      logic [1:0] nib_idx;
+      logic [3:0] nibble;
+
+      always @(*) begin
+        arr[idx] = d;
+      end
+
+      always @(*) begin
+        vec = 8'h00;
+        vec[bit_idx] = 1'b1;
+      end
+
+      always @(*) begin
+        part = 16'h0000;
+        part[nib_idx*4 +: 4] = nibble;
+      end
+
+      initial begin
+        arr[0] = 8'h00;
+        arr[1] = 8'h00;
+        arr[2] = 8'h00;
+        arr[3] = 8'h00;
+        idx = 2'd0;
+        d = 8'hA5;
+        bit_idx = 3'd2;
+        nib_idx = 2'd1;
+        nibble = 4'hC;
+        #1;
+        $display("t1:%h,%h,%h,%h", arr[0], arr[1], vec, part);
+        idx = 2'd1;
+        bit_idx = 3'd5;
+        nib_idx = 2'd3;
+        #1;
+        $display("t2:%h,%h,%h,%h", arr[0], arr[1], vec, part);
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "t1:a5,00,04,00c0\nt2:a5,a5,20,c000\n");
+}
+
+TEST(SvppIeeeClausesTest, AlwaysStarDisableBlockPreservesLiveSensitivity) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      logic [7:0] a, ext_x, out;
+      logic skip;
+
+      always @(*) begin
+        begin : blk
+          if (skip) disable blk;
+          ext_x = a;
+        end
+        out = ext_x;
+      end
+
+      initial begin
+        skip = 1'b1;
+        a = 8'd10;
+        ext_x = 8'd42;
+        #1;
+        $display("t1:%0d", out);
+        ext_x = 8'd99;
+        #1;
+        $display("t2:%0d", out);
+        skip = 1'b0;
+        #1;
+        $display("t3:%0d", out);
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "t1:42\nt2:99\nt3:10\n");
+}
+
+TEST(SvppIeeeClausesTest, AlwaysStarDoWhileKilledCondAndLoopBackEdgeAfterSuspend) {
+  constexpr const char* kDoWhileSrc = R"sv(
+    module top;
+      logic [3:0] d;
+      logic [2:0] sum;
+      logic keep;
+      integer i;
+
+      always @(*) begin
+        i = 0;
+        sum = 3'd0;
+        do begin
+          sum = sum + {2'b00, d[i]};
+          i = i + 1;
+          keep = (i < 4);
+        end while (keep);
+      end
+
+      initial begin
+        d = 4'b1010;
+        #1;
+        $display("t1:%0d", sum);
+        d = 4'b1110;
+        #1;
+        $display("t2:%0d", sum);
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kDoWhileSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "t1:2\nt2:3\n");
+
+  constexpr const char* kBackEdgeSrc = R"sv(
+    module top;
+      logic [7:0] a, y;
+      integer i;
+      initial begin
+        a = 8'd1;
+        for (i = 0; i < 2; i = i + 1) begin
+          y = a;
+          #1;
+        end
+      end
+    endmodule
+  )sv";
+  auto design = svpp::frontend::CompileString("loop_backedge_test.sv", kBackEdgeSrc);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  const auto sig_a = design->FindSignal("top.a");
+  ASSERT_TRUE(sig_a.has_value());
+  bool found_read = false;
+  for (const svpp::ir::SimProcess& proc : design->processes) {
+    if (proc.kind == svpp::ir::SimProcessKind::kInitial) {
+      for (svpp::SignalId r : proc.read_signals) {
+        if (r == *sig_a) {
+          found_read = true;
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(found_read);
+}
+
+TEST(SvppIeeeClausesTest, AlwaysStarTaskOutputArgsAndSuspendingTaskClearsKills) {
+  constexpr const char* kTaskOutSrc = R"sv(
+    module top;
+      logic [7:0] a, out_s;
+      logic [7:0] arr [0:3];
+      logic [1:0] idx;
+
+      task automatic compute(input logic [7:0] x, output logic [7:0] res);
+        res = x + 8'd5;
+      endtask
+
+      always @(*) begin
+        compute(a, out_s);
+      end
+
+      always @(*) begin
+        compute(a, arr[idx]);
+      end
+
+      initial begin
+        arr[0] = 8'd0;
+        arr[1] = 8'd0;
+        arr[2] = 8'd0;
+        arr[3] = 8'd0;
+        a = 8'd10;
+        idx = 2'd0;
+        #1;
+        $display("t1:%0d,%0d,%0d", out_s, arr[0], arr[1]);
+        idx = 2'd1;
+        #1;
+        $display("t2:%0d,%0d,%0d", out_s, arr[0], arr[1]);
+      end
+    endmodule
+  )sv";
+  auto out_design = svpp::frontend::CompileString("task_output_args_test.sv", kTaskOutSrc);
+  ASSERT_TRUE(out_design.has_value()) << out_design.error().Format();
+  const auto sig_out = out_design->FindSignal("top.out_s");
+  const auto sig_idx = out_design->FindSignal("top.idx");
+  ASSERT_TRUE(sig_out.has_value());
+  ASSERT_TRUE(sig_idx.has_value());
+  bool saw_out_sens = false;
+  bool saw_idx_sens = false;
+  for (const svpp::ir::SimProcess& proc : out_design->processes) {
+    if (proc.kind == svpp::ir::SimProcessKind::kAlways && proc.body != nullptr) {
+      if (const auto* ew = std::get_if<svpp::ir::EventWaitIrStmt>(&proc.body->node);
+          ew != nullptr) {
+        for (const svpp::ir::Sensitivity& ev : ew->events) {
+          if (ev.signal == *sig_out) {
+            saw_out_sens = true;
+          }
+          if (ev.signal == *sig_idx) {
+            saw_idx_sens = true;
+          }
+        }
+      }
+    }
+  }
+  EXPECT_FALSE(saw_out_sens);
+  EXPECT_TRUE(saw_idx_sens);
+  const auto out_res = CompileAndRun(kTaskOutSrc);
+  ASSERT_TRUE(out_res.has_value()) << out_res.error().Format();
+  EXPECT_EQ(out_res->stdout_text, "t1:15,15,0\nt2:15,15,15\n");
+
+  constexpr const char* kSuspTaskSrc = R"sv(
+    module top;
+      logic [7:0] x, y;
+      task automatic wait_one();
+        #1;
+      endtask
+      initial begin
+        x = 8'd5;
+        wait_one();
+        y = x;
+      end
+    endmodule
+  )sv";
+  auto susp_design = svpp::frontend::CompileString("susp_task_test.sv", kSuspTaskSrc);
+  ASSERT_TRUE(susp_design.has_value()) << susp_design.error().Format();
+  const auto sig_x = susp_design->FindSignal("top.x");
+  ASSERT_TRUE(sig_x.has_value());
+  bool found_x_read = false;
+  for (const svpp::ir::SimProcess& proc : susp_design->processes) {
+    if (proc.kind == svpp::ir::SimProcessKind::kInitial) {
+      for (svpp::SignalId r : proc.read_signals) {
+        if (r == *sig_x) {
+          found_x_read = true;
+        }
+      }
+    }
+  }
+  EXPECT_TRUE(found_x_read);
+}
+
+TEST(SvppIeeeClausesTest, AlwaysStarArrayMethodWithClauseSignalRead) {
+  constexpr const char* kSrc = R"sv(
+    module top;
+      int a, b, c;
+      int arr [0:2];
+      int key;
+
+      always @(*) begin
+        arr[0] = a;
+        arr[1] = b;
+        arr[2] = c;
+        arr.sort() with (item ^ key);
+      end
+
+      initial begin
+        a = 0;
+        b = 1;
+        c = 2;
+        key = 0;
+        #1;
+        $display("t1:%0d,%0d,%0d", arr[0], arr[1], arr[2]);
+        key = 3;
+        #1;
+        $display("t2:%0d,%0d,%0d", arr[0], arr[1], arr[2]);
+      end
+    endmodule
+  )sv";
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "t1:0,1,2\nt2:2,1,0\n");
+}
+
+TEST(SvppIeeeClausesTest, SuspendingStmtsClearKilledSignalsInReadSet) {
+  auto initial_reads_x = [](const char* name, const char* src) {
+    auto design = svpp::frontend::CompileString(name, src);
+    EXPECT_TRUE(design.has_value()) << name << ": " << design.error().Format();
+    if (!design.has_value()) {
+      return false;
+    }
+    const auto sig_x = design->FindSignal("top.x");
+    EXPECT_TRUE(sig_x.has_value()) << name;
+    if (!sig_x.has_value()) {
+      return false;
+    }
+    for (const svpp::ir::SimProcess& proc : design->processes) {
+      if (proc.kind == svpp::ir::SimProcessKind::kInitial) {
+        for (svpp::SignalId r : proc.read_signals) {
+          if (r == *sig_x) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+
+  EXPECT_TRUE(initial_reads_x("susp_task_reads_after_delay.sv", R"sv(
+    module top;
+      logic [7:0] x, y;
+      task automatic wait_and_read();
+        #1;
+        y = x;
+      endtask
+      initial begin
+        x = 8'd5;
+        wait_and_read();
+      end
+    endmodule
+  )sv"));
+
+  EXPECT_TRUE(initial_reads_x("wait_fork_clears_kill.sv", R"sv(
+    module top;
+      logic [7:0] x, y;
+      initial begin
+        fork
+          #1;
+        join_none
+        x = 8'd1;
+        wait fork;
+        y = x;
+      end
+    endmodule
+  )sv"));
+
+  EXPECT_TRUE(initial_reads_x("sem_get_clears_kill.sv", R"sv(
+    module top;
+      logic [7:0] x, y;
+      semaphore sem;
+      initial begin
+        sem = new(1);
+        x = 8'd5;
+        sem.get(1);
+        y = x;
+      end
+    endmodule
+  )sv"));
+
+  EXPECT_TRUE(initial_reads_x("fork_join_clears_kill.sv", R"sv(
+    module top;
+      logic [7:0] x, y;
+      initial begin
+        x = 8'd1;
+        fork
+          x = 8'd2;
+          y = x;
+        join
+      end
+    endmodule
+  )sv"));
+
+  EXPECT_TRUE(initial_reads_x("local_class_start_clears_kill.sv", R"sv(
+    module top;
+      class Seq;
+        task start();
+          #1;
+        endtask
+      endclass
+      logic [7:0] x, y;
+      initial begin
+        Seq s;
+        s = new();
+        x = 8'd5;
+        s.start();
+        y = x;
+      end
+    endmodule
+  )sv"));
+
+  EXPECT_TRUE(initial_reads_x("func_fork_join_none_reads_x.sv", R"sv(
+    module top;
+      logic [7:0] x, y;
+      int r;
+      function int spawn_reader();
+        fork
+          begin
+            #1;
+            y = x;
+          end
+        join_none
+        return 1;
+      endfunction
+      initial begin
+        x = 8'd5;
+        r = spawn_reader();
+      end
+    endmodule
+  )sv"));
+}
+
 }  // namespace

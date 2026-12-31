@@ -5,6 +5,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -365,8 +366,8 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
       if (const auto vif_cb = LookupVifClocking(*mem->base, mem->member, member_name,
                                                 ClockingLookupDir::kWrite, sidx, fb);
           vif_cb.has_value() && vif_cb->ir_cb != nullptr) {
-        if (const auto sit = vif_cb->ir_cb->signals.find(member_key);
-            sit != vif_cb->ir_cb->signals.end()) {
+        const auto& cb = *vif_cb->ir_cb;
+        if (const auto sit = cb.signals.find(member_key); sit != cb.signals.end()) {
           return ScopeBinding{.signal = sit->second, .type = FindSignalType(sit->second)};
         }
       }

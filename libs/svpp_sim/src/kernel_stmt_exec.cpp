@@ -110,6 +110,66 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             const Logic4 sb =
                 EvalStreamSourceBits(design, state, *node.rhs, procs[pid.Index()].locals, now, 0);
             CommitStreamLval(design, state, *slv, sb, procs[pid.Index()].locals, now, pid);
+          } else if (const auto* alv = ir::GetBoxedIf<ir::ArrayLval>(node.lhs.target);
+                     alv != nullptr && alv->indices.empty() && !alv->slice.has_value() &&
+                     std::holds_alternative<ir::ArrayReadExpr>(node.rhs->node) &&
+                     std::get<ir::ArrayReadExpr>(node.rhs->node).indices.empty()) {
+            const ArrayId dst_aid = ResolveActiveArray(alv->array);
+            const ArrayId src_aid =
+                ResolveActiveArray(std::get<ir::ArrayReadExpr>(node.rhs->node).array);
+            if (dst_aid.IsValid() && src_aid.IsValid() &&
+                dst_aid.Index() < design.arrays.size() && src_aid.Index() < design.arrays.size()) {
+              const ir::SimArray& dst_arr = design.arrays[dst_aid.Index()];
+              const uint32_t n =
+                  std::min(dst_arr.total_elems, design.arrays[src_aid.Index()].total_elems);
+              std::vector<Logic4> snap;
+              snap.reserve(n);
+              for (uint32_t i = 0u; i < n; ++i) {
+                const std::optional<Logic4> ov =
+                    (xprop_overlay_ != nullptr) ? ReadXPropOverlayArr(src_aid, i) : std::nullopt;
+                const Logic4 v =
+                    ov.has_value()
+                        ? *ov
+                        : ReadArrayElemWithOverlay(state, src_aid, i)
+                              .value_or(Logic4::Zero(dst_arr.elem_width, dst_arr.elem_signed));
+                Logic4 val = ResizeForAssign(v, dst_arr.elem_width, dst_arr.elem_signed);
+                if (!dst_arr.elem_four_state) {
+                  val = val.ToTwoState();
+                }
+                snap.push_back(std::move(val));
+              }
+              if (node.non_blocking) {
+                uint64_t delay_ticks = 0u;
+                if (const ir::IrExpr* idelay = node.IntraDelay(); idelay != nullptr) {
+                  const EvalVal dv =
+                      EvalExpr(design, state, *idelay, procs[pid.Index()].locals, now, 0);
+                  delay_ticks = ScaleDelayToTicks(design, dv, false);
+                }
+                const bool is_re = pid.IsValid() && pid.Index() < procs.size() &&
+                                   procs[pid.Index()].is_reactive;
+                auto* arr_q = is_re ? &re_nba_array_queue : &nba_array_queue;
+                if (xprop_overlay_ == nullptr && delay_ticks > 0u) {
+                  const uint64_t t = (delay_ticks > std::numeric_limits<uint64_t>::max() - now)
+                                         ? std::numeric_limits<uint64_t>::max()
+                                         : (now + delay_ticks);
+                  TimeSlotExtras& ex = time_wheel[t].EnsureExtras();
+                  arr_q = is_re ? &ex.delayed_re_nba_arrays : &ex.delayed_nba_arrays;
+                }
+                for (uint32_t i = 0u; i < n; ++i) {
+                  if (xprop_overlay_ != nullptr) {
+                    RecordXPropOverlayArrWrite(design, state, dst_aid, i, snap[i], std::nullopt, 0u,
+                                               true);
+                  } else {
+                    arr_q->push_back(NbaArrayWrite{
+                        .arr = dst_aid, .linear_idx = i, .value = std::move(snap[i])});
+                  }
+                }
+              } else {
+                for (uint32_t i = 0u; i < n; ++i) {
+                  CommitArrayWrite(state, dst_aid, i, snap[i]);
+                }
+              }
+            }
           } else if (ResolveLvalHvlKind(design, node.lhs) == ir::HvlKind::kQueue &&
                      std::holds_alternative<ir::ConcatIrExpr>(node.rhs->node)) {
             const auto& cat = std::get<ir::ConcatIrExpr>(node.rhs->node);
@@ -362,16 +422,27 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                     RegisterDynamicWaiter(pid, sid, dev.edge, dev.iff_expr.get());
                   }
                 }
-              } else if (const auto* obj = hvl_heap.GetObject(ObjectId(raw_h)); obj != nullptr) {
-                const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
-                if (const auto fit = cdef.field_index.find(ofr->field_name);
-                    fit != cdef.field_index.end() &&
-                    cdef.fields[fit->second].hvl_kind == ir::HvlKind::kEvent) {
-                  const auto ev_h =
-                      static_cast<uint32_t>(obj->fields[fit->second].bits.ToU64().value_or(0));
-                  if (auto* ev = hvl_heap.GetEvent(ev_h); ev != nullptr) {
-                    ev->waiters.push_back(pid);
+              } else if (detail::CanBeClassObjectKind(rkind) && !base.is_string && !base.is_real) {
+                if (const auto* obj = hvl_heap.GetObject(ObjectId(raw_h)); obj != nullptr) {
+                  const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
+                  if (const auto fit = cdef.field_index.find(ofr->field_name);
+                      fit != cdef.field_index.end() &&
+                      cdef.fields[fit->second].hvl_kind == ir::HvlKind::kEvent) {
+                    const auto ev_h =
+                        static_cast<uint32_t>(obj->fields[fit->second].bits.ToU64().value_or(0));
+                    if (auto* ev = hvl_heap.GetEvent(ev_h); ev != nullptr) {
+                      ev->waiters.push_back(pid);
+                    }
                   }
+                }
+              }
+            } else {
+              const EvalVal ev_val =
+                  EvalExpr(design, state, *dev.target_expr, procs[pid.Index()].locals, now, 0);
+              if (ResolveReceiverHvlKind(design, ev_val, *dev.target_expr) == ir::HvlKind::kEvent) {
+                const auto ev_h = static_cast<uint32_t>(ev_val.logic.ToU64().value_or(0));
+                if (auto* ev = hvl_heap.GetEvent(ev_h); ev != nullptr) {
+                  ev->waiters.push_back(pid);
                 }
               }
             }
@@ -416,9 +487,25 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
               }
               for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
                 if (NeedsArgumentValue(sub.args[i].dir, *node.args[i])) {
+                  const uint32_t slot = sub.args[i].local_slot;
+                  if (slot < sub.locals.size() && slot < callee_locals.size() &&
+                      sub.args[i].dir != ir::ArgDir::kRef &&
+                      (sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
+                       sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
+                    if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&node.args[i]->node);
+                        ar != nullptr) {
+                      const ArrayId ra = ResolveActiveArray(ar->array);
+                      if (ra.IsValid() && ra.Index() < design.arrays.size() &&
+                          ar->indices.size() < design.arrays[ra.Index()].dims.size()) {
+                        callee_locals[slot] = MarshalFixedArrayToContainer(
+                            design, state, *ar, sub.locals[slot], procs[pid.Index()].locals, now,
+                            0u);
+                        continue;
+                      }
+                    }
+                  }
                   const EvalVal av = EvalExpr(design, state, *node.args[i],
                                               procs[pid.Index()].locals, now, 0, sub.args[i].width);
-                  const uint32_t slot = sub.args[i].local_slot;
                   if (slot < sub.locals.size() &&
                       sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
                     callee_locals[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);
@@ -429,11 +516,12 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                              (sub.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
                               sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
                               sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
-                    callee_locals[slot] =
-                        CloneContainerIfNeeded(sub.locals[slot].hvl_kind,
-                                               ResolveReceiverHvlKind(design, av, *node.args[i]),
-                                               av.logic, sub.locals[slot].queue_capacity,
-                                               detail::FixedArrayBoundsOf(sub.locals[slot]));
+                    callee_locals[slot] = CloneContainerIfNeeded(
+                        sub.locals[slot].hvl_kind,
+                        ResolveReceiverHvlKind(design, av, *node.args[i]), av.logic,
+                        sub.locals[slot].queue_capacity,
+                        detail::FixedArrayBoundsOf(sub.locals[slot]), 0u,
+                        sub.locals[slot].hvl_elem_four_state);
                   } else {
                     callee_locals[slot] = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
                   }

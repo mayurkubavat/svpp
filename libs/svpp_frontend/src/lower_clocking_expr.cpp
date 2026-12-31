@@ -26,22 +26,6 @@ ir::IrEdge ConvertEventEdge(lang::EdgeKind edge) noexcept {
   return ir::IrEdge::kPosedge;
 }
 
-std::optional<size_t> NormalizeArrayOffset(int32_t left, int32_t right, int64_t idx,
-                                           size_t count) noexcept {
-  if (left <= right) {
-    if (idx < left || idx > right) {
-      return std::nullopt;
-    }
-    const auto off = static_cast<size_t>(idx - left);
-    return (off < count) ? std::optional<size_t>(off) : std::nullopt;
-  }
-  if (idx > left || idx < right) {
-    return std::nullopt;
-  }
-  const auto off = static_cast<size_t>(left - idx);
-  return (off < count) ? std::optional<size_t>(off) : std::nullopt;
-}
-
 }  // namespace
 
 std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
@@ -51,19 +35,35 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
     return std::nullopt;
   }
 
-  // 1. Nested clocking output drive: `bus.cb.sig <= ...`, `top.cb.sig <= ...`, `ifs[i].cb.sig <=
-  // ...`, `vif.cb.sig <= ...`
+  // 1. Nested clocking output drive: `bus.cb.sig <= ...`, `top.cb.sig <= ...`,
+  //    `u_sub.if_arr[i].cb.sig <= ...`, `gen[i].if_inst.cb.sig <= ...`, `vif.cb.sig <= ...`
   if (const auto* inner_mem = std::get_if<lang::MemberExpr>(&mem->base->node);
       inner_mem != nullptr) {
-    if (const auto target_sidx = ResolveHierarchicalScopeTarget(*inner_mem->base, sidx, fb);
-        target_sidx.has_value() && *target_sidx < scopes_.size()) {
+    const auto if_res = ResolveHierarchicalIfaceExpr(*inner_mem->base, sidx, fb, true, true);
+    if (if_res.has_value() && !if_res->oob_error.empty()) {
+      return std::unexpected(Error::Make(ErrorCode::kElaboration, if_res->oob_error, expr.loc));
+    }
+    auto check_cb_mp = [&](std::string_view iface_name) -> Status {
+      if (if_res.has_value() && !if_res->modport.empty() && !iface_name.empty()) {
+        SVPP_RETURN_IF_ERROR(ValidateModportAccess(iface_name, if_res->modport, inner_mem->member,
+                                                   true, expr.loc));
+      }
+      return ValidateModportExprAccess(*inner_mem->base, inner_mem->member, true, sidx, fb,
+                                       expr.loc);
+    };
+    const std::optional<size_t> target_sidx =
+        (if_res.has_value() && if_res->scope_idx.has_value())
+            ? if_res->scope_idx
+            : ResolveHierarchicalScopeTarget(*inner_mem->base, sidx, fb);
+    if (target_sidx.has_value() && *target_sidx < scopes_.size()) {
       const ScopeId iface_scope = scopes_[*target_sidx].scope_id;
       for (uint32_t cbi = 0; cbi < design_.clockings.size(); ++cbi) {
         const ir::SimClockingBlock& cb = design_.clockings[cbi];
         if (cb.owner_scope == iface_scope && cb.name == inner_mem->member) {
-          if (auto mst = ValidateModportExprAccess(*inner_mem->base, cb.name, /*is_write=*/true,
-                                                   sidx, fb, expr.loc);
-              !mst.has_value()) {
+          const std::string_view iname =
+              scopes_[*target_sidx].elab ? std::string_view(scopes_[*target_sidx].elab->module_name)
+                                         : std::string_view{};
+          if (auto mst = check_cb_mp(iname); !mst.has_value()) {
             return std::unexpected(std::move(mst).error());
           }
           if (!cb.output_skews.contains(mem->member)) {
@@ -103,8 +103,7 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
     if (const auto vif_cb = LookupVifClocking(*inner_mem->base, inner_mem->member, mem->member,
                                               ClockingLookupDir::kWrite, sidx, fb);
         vif_cb.has_value()) {
-      if (auto mst = ValidateModportExprAccess(*inner_mem->base, inner_mem->member,
-                                               /*is_write=*/true, sidx, fb, expr.loc);
+      if (auto mst = check_cb_mp(ResolveVifInterfaceType(*inner_mem->base, sidx, fb));
           !mst.has_value()) {
         return std::unexpected(std::move(mst).error());
       }
@@ -177,48 +176,68 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerClockingOrArrayLvalue(
     }
   }
 
-  // 3. Interface array element signal lvalue (`ifs[i].sig = ...`).
-  if (const auto* bix = std::get_if<lang::IndexExpr>(&mem->base->node);
-      bix != nullptr && sidx.has_value()) {
-    if (const auto* aid = std::get_if<lang::IdentExpr>(&bix->base->node); aid != nullptr) {
-      const ScopeContext& ctx = scopes_[*sidx];
-      if (const auto ait = ctx.instance_arrays.find(aid->name); ait != ctx.instance_arrays.end()) {
-        if (const auto mpit = ctx.interface_port_modports.find(aid->name);
-            mpit != ctx.interface_port_modports.end() && !ait->second.elem_scope_indices.empty()) {
-          const std::string& mname = scopes_[ait->second.elem_scope_indices[0]].elab->module_name;
-          if (auto mst = ValidateModportAccess(mname, mpit->second, mem->member, /*is_write=*/true,
-                                               expr.loc);
-              !mst.has_value()) {
-            return std::unexpected(std::move(mst).error());
-          }
+  // 3. Hierarchical interface / instance-array element signal lvalue (`u_sub.if_arr[i].sig = ...`).
+  if (const auto base_if = ResolveHierarchicalIfaceExpr(*mem->base, sidx, fb, true, false);
+      base_if.has_value()) {
+    const bool is_iface_or_arr =
+        !base_if->oob_error.empty() || base_if->dyn_array.has_value() ||
+        std::holds_alternative<lang::IndexExpr>(mem->base->node) ||
+        (base_if->scope_idx.has_value() && *base_if->scope_idx < scopes_.size() &&
+         scopes_[*base_if->scope_idx].elab != nullptr &&
+         scopes_[*base_if->scope_idx].elab->is_interface);
+    if (is_iface_or_arr) {
+      if (!base_if->oob_error.empty()) {
+        return std::unexpected(Error::Make(ErrorCode::kElaboration, base_if->oob_error, expr.loc));
+      }
+      const size_t sample = base_if->scope_idx.value_or(
+          (base_if->dyn_array.has_value() && !base_if->dyn_array->elem_scope_indices.empty())
+              ? base_if->dyn_array->elem_scope_indices[0]
+              : scopes_.size());
+      if (!base_if->modport.empty() && sample < scopes_.size() && scopes_[sample].elab != nullptr) {
+        if (auto mst = ValidateModportAccess(scopes_[sample].elab->module_name, base_if->modport,
+                                             mem->member, true, expr.loc);
+            !mst.has_value()) {
+          return std::unexpected(std::move(mst).error());
         }
-        if (auto cidx = EvalStaticI64(*bix->index, *sidx); cidx.has_value()) {
-          if (auto off = NormalizeArrayOffset(ait->second.left, ait->second.right, *cidx,
-                                              ait->second.elem_scope_indices.size());
-              off.has_value()) {
-            const ScopeContext& ectx = scopes_[ait->second.elem_scope_indices[*off]];
-            if (const auto sid = ectx.FindDirectSignal(mem->member); sid.has_value()) {
-              MarkNonLocalRef();
-              const ir::SimSignal& s = design_.signals[sid->Index()];
-              return ir::IrLvalue{.target = ir::SignalLval{.signal = *sid, .slice = std::nullopt},
-                                  .width = s.width,
-                                  .is_signed = s.is_signed,
-                                  .four_state = s.four_state,
-                                  .hvl_kind = s.hvl_kind};
-            }
-          }
+      }
+      if (base_if->scope_idx.has_value()) {
+        if (const auto sid = scopes_[*base_if->scope_idx].FindDirectSignal(mem->member);
+            sid.has_value()) {
+          MarkNonLocalRef();
+          const ir::SimSignal& s = design_.signals[sid->Index()];
+          return ir::IrLvalue{.target = ir::SignalLval{.signal = *sid, .slice = std::nullopt},
+                              .width = s.width,
+                              .is_signed = s.is_signed,
+                              .four_state = s.four_state,
+                              .is_real = s.is_real,
+                              .hvl_kind = s.hvl_kind,
+                              .class_id = s.class_id,
+                              .enum_id = s.enum_id};
         }
+      } else if (base_if->dyn_array.has_value()) {
         auto base_e = LowerExpr(*mem->base, sidx, fb, nullptr, current_pkg_ctx_);
         if (!base_e.has_value()) {
           return std::unexpected(std::move(base_e).error());
         }
-        return ir::IrLvalue{
+        ir::IrLvalue lv{
             .target = std::make_unique<ir::ObjFieldLval>(ir::ObjFieldLval{
                 .obj_expr = std::move(*base_e), .field_name = mem->member, .clocking_skew = 0}),
-            .width = 64,
+            .width = 64u,
             .is_signed = false,
-            .four_state = true,
-            .hvl_kind = ir::HvlKind::kNone};
+            .four_state = true};
+        if (sample < scopes_.size()) {
+          if (const auto sid = scopes_[sample].FindDirectSignal(mem->member); sid.has_value()) {
+            const ir::SimSignal& s = design_.signals[sid->Index()];
+            lv.width = s.width;
+            lv.is_signed = s.is_signed;
+            lv.four_state = s.four_state;
+            lv.is_real = s.is_real;
+            lv.hvl_kind = s.hvl_kind;
+            lv.class_id = s.class_id;
+            lv.enum_id = s.enum_id;
+          }
+        }
+        return lv;
       }
     }
   }
@@ -252,8 +271,12 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
       }
     }
     if (const auto* mem = std::get_if<lang::MemberExpr>(&term.expr->node); mem != nullptr) {
-      if (const auto target_sidx = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
-          target_sidx.has_value() && *target_sidx < scopes_.size()) {
+      const auto if_res = ResolveHierarchicalIfaceExpr(*mem->base, sidx, fb, true, true);
+      const std::optional<size_t> target_sidx =
+          (if_res.has_value() && if_res->scope_idx.has_value())
+              ? if_res->scope_idx
+              : ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
+      if (target_sidx.has_value() && *target_sidx < scopes_.size()) {
         const ScopeId iface_scope = scopes_[*target_sidx].scope_id;
         for (const ir::SimClockingBlock& cb : design_.clockings) {
           if (cb.owner_scope == iface_scope && cb.name == mem->member) {
@@ -319,16 +342,29 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
         }
       }
       if (const auto* mem = std::get_if<lang::MemberExpr>(&term.expr->node); mem != nullptr) {
-        if (const auto target_sidx = ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
-            target_sidx.has_value() && *target_sidx < scopes_.size()) {
+        const auto if_res = ResolveHierarchicalIfaceExpr(*mem->base, sidx, fb, true, true);
+        auto check_ev_mp = [&](std::string_view iface_name) -> Status {
+          if (if_res.has_value() && !if_res->modport.empty() && !iface_name.empty()) {
+            SVPP_RETURN_IF_ERROR(
+                ValidateModportAccess(iface_name, if_res->modport, mem->member, false, loc));
+          }
+          return ValidateModportExprAccess(*mem->base, mem->member, false, sidx, fb, loc);
+        };
+        const std::optional<size_t> target_sidx =
+            (if_res.has_value() && if_res->scope_idx.has_value())
+                ? if_res->scope_idx
+                : ResolveHierarchicalScopeTarget(*mem->base, sidx, fb);
+        if (target_sidx.has_value() && *target_sidx < scopes_.size()) {
           const ScopeId iface_scope = scopes_[*target_sidx].scope_id;
           bool resolved = false;
           for (uint32_t cbi = 0; cbi < design_.clockings.size(); ++cbi) {
             const ir::SimClockingBlock& cb = design_.clockings[cbi];
             if (cb.owner_scope == iface_scope && cb.name == mem->member) {
-              if (auto mst = ValidateModportExprAccess(*mem->base, cb.name, /*is_write=*/false,
-                                                       sidx, fb, loc);
-                  !mst.has_value()) {
+              const std::string_view iname =
+                  scopes_[*target_sidx].elab
+                      ? std::string_view(scopes_[*target_sidx].elab->module_name)
+                      : std::string_view{};
+              if (auto mst = check_ev_mp(iname); !mst.has_value()) {
                 return std::unexpected(std::move(mst).error());
               }
               if (cb.clock_sig.IsValid()) {
@@ -347,8 +383,7 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerClockingEventCtrl(
         }
         if (LookupVifClocking(*mem->base, mem->member, {}, ClockingLookupDir::kAny, sidx, fb)
                 .has_value()) {
-          if (auto mst = ValidateModportExprAccess(*mem->base, mem->member, /*is_write=*/false,
-                                                   sidx, fb, loc);
+          if (auto mst = check_ev_mp(ResolveVifInterfaceType(*mem->base, sidx, fb));
               !mst.has_value()) {
             return std::unexpected(std::move(mst).error());
           }
@@ -419,7 +454,12 @@ std::pair<SignalId, ir::IrEdge> Lowerer::ResolveCycleDelayClock(std::optional<si
 
 std::optional<std::pair<SignalId, ir::IrEdge>> Lowerer::ResolveClockingDriveClock(
     const lang::Expr& lhs_expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
-  const auto* mem = std::get_if<lang::MemberExpr>(&lhs_expr.node);
+  const lang::Expr* target_expr = &lhs_expr;
+  if (const auto chain = TryResolveStructMemberChain(lhs_expr, sidx, fb);
+      chain.has_value() && chain->root_expr != nullptr) {
+    target_expr = chain->root_expr;
+  }
+  const auto* mem = std::get_if<lang::MemberExpr>(&target_expr->node);
   if (mem == nullptr) {
     return std::nullopt;
   }
@@ -433,8 +473,12 @@ std::optional<std::pair<SignalId, ir::IrEdge>> Lowerer::ResolveClockingDriveCloc
   }
   if (const auto* inner_mem = std::get_if<lang::MemberExpr>(&mem->base->node);
       inner_mem != nullptr) {
-    if (const auto target_sidx = ResolveHierarchicalScopeTarget(*inner_mem->base, sidx, fb);
-        target_sidx.has_value() && *target_sidx < scopes_.size()) {
+    const auto if_res = ResolveHierarchicalIfaceExpr(*inner_mem->base, sidx, fb, true, true);
+    const std::optional<size_t> target_sidx =
+        (if_res.has_value() && if_res->scope_idx.has_value())
+            ? if_res->scope_idx
+            : ResolveHierarchicalScopeTarget(*inner_mem->base, sidx, fb);
+    if (target_sidx.has_value() && *target_sidx < scopes_.size()) {
       const ScopeId iface_scope = scopes_[*target_sidx].scope_id;
       for (const ir::SimClockingBlock& cb : design_.clockings) {
         if (cb.owner_scope == iface_scope && cb.name == inner_mem->member) {
@@ -720,64 +764,12 @@ ir::CBinaryOp MapConstraintBinaryOp(lang::BinaryOp op) noexcept {
   return C::kAdd;
 }
 
-const lang::ResolvedType* Lowerer::LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) const {
-  for (const PendingSubprogram& ps : pending_subprograms_) {
-    if (ps.id == sub_id && ps.decl != nullptr && arg_idx < ps.decl->args.size()) {
-      if (!ps.decl->args[arg_idx].unpacked_dims.empty()) {
-        return nullptr;
-      }
-      const lang::DataType& dt = ps.decl->args[arg_idx].type;
-      if (dt.kind != lang::BaseTypeKind::kNamed) {
-        return nullptr;
-      }
-      if (!dt.package_name.empty()) {
-        if (const auto ptit = elab_.package_typedefs.find(dt.package_name);
-            ptit != elab_.package_typedefs.end()) {
-          if (const auto it = ptit->second.find(dt.type_name); it != ptit->second.end()) {
-            return &it->second;
-          }
-        }
-      }
-      if (ps.owner_class.IsValid()) {
-        ClassId walk = ps.owner_class;
-        for (uint32_t g = 0u; g < 32u && walk.IsValid(); ++g) {
-          if (walk.Index() < class_param_envs_.size()) {
-            const ClassParamEnv& penv = class_param_envs_[walk.Index()];
-            if (const auto tpit = penv.type_params.find(dt.type_name);
-                tpit != penv.type_params.end()) {
-              return &tpit->second;
-            }
-            if (const auto tdit = penv.typedefs.find(dt.type_name); tdit != penv.typedefs.end()) {
-              return &tdit->second;
-            }
-          }
-          walk = design_.classes[walk.Index()].base_class;
-        }
-      }
-      if (const auto sidx_opt = ps.scope_idx;
-          sidx_opt.has_value() && scopes_[*sidx_opt].elab != nullptr) {
-        if (const auto* td = scopes_[*sidx_opt].elab->FindTypedef(dt.type_name); td != nullptr) {
-          return td;
-        }
-      }
-      if (!ps.pkg_name.empty()) {
-        if (const auto ptit = elab_.package_typedefs.find(ps.pkg_name);
-            ptit != elab_.package_typedefs.end()) {
-          if (const auto it = ptit->second.find(dt.type_name); it != ptit->second.end()) {
-            return &it->second;
-          }
-        }
-      }
-      if (dt.package_name.empty()) {
-        if (const auto it = all_package_typedefs_.find(dt.type_name);
-            it != all_package_typedefs_.end()) {
-          return it->second;
-        }
-      }
-      return nullptr;
-    }
+const lang::ResolvedType* Lowerer::LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) {
+  auto hint = ResolveFormalCollectionArgHint(sub_id, nullptr, arg_idx);
+  if (!hint.has_value()) {
+    return nullptr;
   }
-  return nullptr;
+  return &owned_types_.emplace_back(std::move(*hint));
 }
 
 }  // namespace svpp::frontend::detail

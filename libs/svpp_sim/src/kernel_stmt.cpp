@@ -391,22 +391,40 @@ void Kernel::Impl::FinishTaskCallFrame(const ir::SimDesign& design, StateBuffer&
   if (tf.payload != nullptr && !tf.payload->captured_out_targets.empty()) {
     CommitCapturedOutArgs(design, &state, state, sub, tf.payload->captured_out_targets,
                           callee_locals, pr.locals, now, pid);
+    if (out_lvals != nullptr) {
+      for (size_t i = 0; i < sub.args.size() && i < out_lvals->size(); ++i) {
+        const std::optional<ir::IrLvalue>& lv = (*out_lvals)[i];
+        const uint32_t slot = sub.args[i].local_slot;
+        if ((sub.args[i].dir == ir::ArgDir::kOutput || sub.args[i].dir == ir::ArgDir::kInout) &&
+            lv.has_value() && slot < sub.locals.size() && slot < callee_locals.size()) {
+          (void)WritebackContainerToFixedArray(design, state, *lv, sub.locals[slot],
+                                               callee_locals[slot], pr.locals, now, 0u);
+        }
+      }
+    }
   } else if (out_lvals != nullptr) {
     for (size_t i = 0; i < sub.args.size() && i < out_lvals->size(); ++i) {
       const std::optional<ir::IrLvalue>& lv = (*out_lvals)[i];
       if ((sub.args[i].dir == ir::ArgDir::kOutput || sub.args[i].dir == ir::ArgDir::kInout) &&
           lv.has_value()) {
         const uint32_t slot = sub.args[i].local_slot;
-        const ir::HvlKind slot_hk =
+        if (slot >= callee_locals.size()) {
+          continue;
+        }
+        const ir::HvlKind rhs_hk =
             (slot < sub.locals.size()) ? sub.locals[slot].hvl_kind : ir::HvlKind::kNone;
+        if (slot < sub.locals.size() &&
+            WritebackContainerToFixedArray(design, state, *lv, sub.locals[slot],
+                                           callee_locals[slot], pr.locals, now, 0u)) {
+          continue;
+        }
         std::optional<std::string> str_opt;
-        if (slot_hk == ir::HvlKind::kString) {
+        if (rhs_hk == ir::HvlKind::kString) {
           str_opt = LookupLocalString(callee_locals[slot].ToU64().value_or(0));
         }
         CommitBlockingLvalue(
             design, state, *lv, callee_locals[slot], pr.locals, now, pid,
-            str_opt.has_value() ? std::optional<std::string_view>(*str_opt) : std::nullopt,
-            slot_hk);
+            str_opt.has_value() ? std::optional<std::string_view>(*str_opt) : std::nullopt, rhs_hk);
       }
     }
   }
@@ -564,6 +582,144 @@ void Kernel::Impl::EnqueueClockingSignalWrite(const ir::SimDesign& design, State
     time_wheel[target_time].EnsureExtras().delayed_re_nba_signals.push_back(std::move(nw));
   } else {
     re_nba_signal_queue.push_back(std::move(nw));
+  }
+}
+
+ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(
+    const ir::SimDesign& design, const StateBuffer& state, uint32_t target_sub_id,
+    ObjectId target_this, const std::vector<ir::IrExprPtr>& args, uint64_t default_arg_mask,
+    const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth) {
+  ir::FuncCallIrExpr call;
+  call.subprogram_id = target_sub_id;
+  if (target_sub_id >= design.subprograms.size()) {
+    return call;
+  }
+  const ir::SimSubprogram& sub = design.subprograms[target_sub_id];
+  call.args.reserve(args.size());
+  for (size_t i = 0u; i < args.size(); ++i) {
+    const ir::IrExprPtr& a = args[i];
+    if (a == nullptr) {
+      call.args.push_back(std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(32u, true)},
+                     .loc = SourceLoc::Unknown()}));
+      continue;
+    }
+    const ir::SubprogramArgMeta* am = (i < sub.args.size()) ? &sub.args[i] : nullptr;
+    const ir::LocalSlotMeta* lm = (am != nullptr && am->local_slot < sub.locals.size())
+                                      ? &sub.locals[am->local_slot]
+                                      : nullptr;
+    if (am != nullptr && !NeedsArgumentValue(am->dir, *a)) {
+      call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ConstExpr{.value = Logic4::Zero(am->width, am->is_signed)},
+          .loc = a->loc,
+      }));
+      continue;
+    }
+    const bool is_def = (i < 64u) && ((default_arg_mask & (uint64_t{1} << i)) != 0u);
+    const ObjectId saved_this = current_this_;
+    if (is_def && target_this.IsValid()) {
+      current_this_ = target_this;
+    }
+    const bool is_non_ref_seq =
+        (am != nullptr && am->dir != ir::ArgDir::kRef && lm != nullptr &&
+         (lm->hvl_kind == ir::HvlKind::kQueue || lm->hvl_kind == ir::HvlKind::kDynArray));
+    if (is_non_ref_seq) {
+      if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&a->node); ar != nullptr) {
+        const ArrayId ra = ResolveActiveArray(ar->array);
+        if (ra.IsValid() && ra.Index() < design.arrays.size() &&
+            ar->indices.size() < design.arrays[ra.Index()].dims.size()) {
+          Logic4 h = MarshalFixedArrayToContainer(design, state, *ar, *lm, locals, now,
+                                                  rec_depth + 1u);
+          current_this_ = saved_this;
+          call.args.push_back(std::make_unique<ir::IrExpr>(
+              ir::IrExpr{.node = ir::ConstExpr{.value = std::move(h)}, .loc = a->loc}));
+          if (ShouldHaltExecution()) {
+            break;
+          }
+          continue;
+        }
+      }
+    }
+    const std::optional<uint32_t> ctx_w =
+        (am != nullptr) ? std::optional<uint32_t>(am->width) : std::nullopt;
+    const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1u, ctx_w);
+    const ir::HvlKind arg_hk = ResolveReceiverHvlKind(design, av, *a);
+    current_this_ = saved_this;
+    if (ShouldHaltExecution()) {
+      break;
+    }
+    if (av.is_string) {
+      call.args.push_back(std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::StringConstExpr{.value = av.str}, .loc = a->loc}));
+    } else if (am != nullptr && am->dir != ir::ArgDir::kRef && lm != nullptr &&
+               (lm->hvl_kind == ir::HvlKind::kAssocArray || lm->hvl_kind == ir::HvlKind::kQueue ||
+                lm->hvl_kind == ir::HvlKind::kDynArray)) {
+      Logic4 converted = CloneContainerIfNeeded(lm->hvl_kind, arg_hk, av.logic, lm->queue_capacity,
+                                                detail::FixedArrayBoundsOf(*lm), 0u,
+                                                lm->hvl_elem_four_state);
+      call.args.push_back(std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ConstExpr{.value = std::move(converted)}, .loc = a->loc}));
+      if (ShouldHaltExecution()) {
+        break;
+      }
+    } else {
+      call.args.push_back(std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ConstExpr{.value = av.logic, .is_real = av.is_real},
+                     .loc = a->loc}));
+    }
+  }
+  return call;
+}
+
+void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
+                                  std::vector<Logic4>& locals, const ir::SimDesign& design,
+                                  const StateBuffer& state, uint64_t now, uint32_t rec_depth) {
+  if (lv.slot >= locals.size()) {
+    return;
+  }
+  auto commit_local = [&](Logic4 v, std::optional<int64_t> ov_off, uint32_t ov_w) {
+    if (!lv.four_state) {
+      if (!v.IsKnown()) {
+        WarnTwoStateXLoss(design, "local variable", std::nullopt, std::nullopt, v, now);
+      }
+      v = v.ToTwoState();
+    }
+    if (xprop_overlay_ != nullptr) {
+      locals[lv.slot] = std::move(v);
+      RecordXPropOverlayLocalWrite(lv.slot, lv.width, ov_off, ov_w);
+      return;
+    }
+    Logic4& dst = MutLocalSlot(lv.slot, locals);
+    dst = v;
+    if (&dst != &locals[lv.slot]) {
+      locals[lv.slot] = std::move(v);
+    }
+  };
+  if (!lv.slice.has_value()) {
+    commit_local(ResizeForAssign(rhs, lv.width, lv.is_signed), std::nullopt, 0u);
+  } else {
+    const Logic4 cur = ReadLocalSlot(lv.slot, locals);
+    const ResolvedBitSlice r =
+        ResolveBitSliceChain(*lv.slice, cur.Width(), [&](const ir::IrExpr& e) {
+          return EvalExpr(design, state, e, locals, now, rec_depth).logic;
+        });
+    if (r.unknown) {
+      if (IsXPropEnabled(current_proc_)) {
+        const auto tw = static_cast<int64_t>(cur.Width());
+        ApplyXPropUnknownLocalSliceWrite(
+            lv, r.unknown_idx, rhs, r.width, locals,
+            static_cast<uint32_t>(std::clamp<int64_t>(r.clip_lo, 0, tw)),
+            static_cast<uint32_t>(std::clamp<int64_t>(r.clip_hi, 0, tw)), r.lsb);
+      }
+      return;
+    }
+    const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo,
+                                   std::min<int64_t>(r.clip_hi, static_cast<int64_t>(cur.Width())));
+    if (!cl.has_value()) {
+      return;
+    }
+    commit_local(ApplySliceWrite(cur, rhs, r.lsb, r.width, r.clip_lo, r.clip_hi),
+                 static_cast<int64_t>(cl->dst_bit_offset), cl->write_width);
   }
 }
 

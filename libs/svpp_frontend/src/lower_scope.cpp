@@ -10,6 +10,7 @@
 #include <map>
 #include <utility>
 
+#include "lower_gate_switch_util.hpp"
 #include "lower_internal.hpp"
 #include "lower_port_conn_util.hpp"
 #include "svpp/ir/partition.hpp"
@@ -108,6 +109,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
       RecordLowerError(st.error());
     }
   }
+  ResolveDeferredInterfacePorts();
   BuildPostPass1Indices();
 
   // Compute finest global precision across all elaborated scopes and packages (IEEE §3.14.2.3).
@@ -312,21 +314,56 @@ uint32_t Lowerer::QueueCapacity(std::span<const lang::RangeDim> dims, size_t sid
   return static_cast<uint32_t>(*last + 1);
 }
 
+uint32_t Lowerer::OuterQueueCapacity(const lang::DataType& dt,
+                                     const lang::CompactVector<lang::RangeDim>& var_udims,
+                                     std::optional<size_t> sidx) const {
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
+  if (!var_udims.empty()) {
+    return QueueCapacity(var_udims, eval_sidx);
+  }
+  const auto td = LookupTypedefUnpackedDimsWithPkg(dt, sidx);
+  if (td.dims == nullptr || td.dims->empty()) {
+    return 0u;
+  }
+  if (!td.defining_pkg.empty()) {
+    const ScopedActiveLocalFrame fb_guard(nullptr);
+    const ScopedValue<const std::vector<lang::ImportDecl>*> imp_guard(active_local_imports_,
+                                                                      nullptr);
+    const ScopedClassCtx cls_guard(current_class_, ClassId::Invalid());
+    const ScopedPkgCtx pkg_guard(current_pkg_ctx_, td.defining_pkg);
+    return QueueCapacity(*td.dims, scopes_.size());
+  }
+  return QueueCapacity(*td.dims, eval_sidx);
+}
+
 uint32_t Lowerer::InnerQueueCapacity(const lang::DataType& dt,
                                      const lang::CompactVector<lang::RangeDim>& var_udims,
                                      std::optional<size_t> sidx) const {
-  const size_t eval_sidx = sidx.value_or(0);
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
+  auto eval_td_cap = [&](std::span<const lang::RangeDim> dims, const std::string& def_pkg) {
+    if (!def_pkg.empty()) {
+      const ScopedActiveLocalFrame fb_guard(nullptr);
+      const ScopedValue<const std::vector<lang::ImportDecl>*> imp_guard(active_local_imports_,
+                                                                        nullptr);
+      const ScopedClassCtx cls_guard(current_class_, ClassId::Invalid());
+      const ScopedPkgCtx pkg_guard(current_pkg_ctx_, def_pkg);
+      return QueueCapacity(dims, scopes_.size());
+    }
+    return QueueCapacity(dims, eval_sidx);
+  };
   if (!var_udims.empty()) {
     if (var_udims.size() >= 2u) {
       return QueueCapacity(std::span<const lang::RangeDim>(var_udims).subspan(1u), eval_sidx);
     }
-    if (const auto* td_udims = LookupTypedefUnpackedDims(dt, sidx);
-        td_udims != nullptr && !td_udims->empty()) {
-      return QueueCapacity(*td_udims, eval_sidx);
+    const auto td = LookupTypedefUnpackedDimsWithPkg(dt, sidx);
+    if (td.dims != nullptr && !td.dims->empty()) {
+      return eval_td_cap(*td.dims, td.defining_pkg);
     }
-  } else if (const auto* td_udims = LookupTypedefUnpackedDims(dt, sidx);
-             td_udims != nullptr && td_udims->size() >= 2u) {
-    return QueueCapacity(std::span<const lang::RangeDim>(*td_udims).subspan(1u), eval_sidx);
+  } else {
+    const auto td = LookupTypedefUnpackedDimsWithPkg(dt, sidx);
+    if (td.dims != nullptr && td.dims->size() >= 2u) {
+      return eval_td_cap(std::span<const lang::RangeDim>(*td.dims).subspan(1u), td.defining_pkg);
+    }
   }
   return 0u;
 }
@@ -452,7 +489,9 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       if (parent_ctx_idx.has_value()) {
         const auto cit = port_conn_map.find(port.name);
         if (cit != port_conn_map.end() &&
-            TryBindInterfacePort(ctx_idx, *parent_ctx_idx, port, cit->second.expr)) {
+            (TryBindInterfacePort(ctx_idx, *parent_ctx_idx, port, cit->second.expr) ||
+             DeferInterfacePortIfEligible(ctx_idx, *parent_ctx_idx, port, cit->second.expr,
+                                          inst.gen_ctx.get()))) {
           continue;
         }
         if (port.port_dir == lang::PortDir::kRef && cit != port_conn_map.end() &&
@@ -596,10 +635,7 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
         continue;
       }
       auto& sig = design_.signals[sig_id->Index()];
-      const auto* eff_udims = EffectiveUnpackedDims(decl->type, &decl->unpacked_dims, ctx_idx);
-      if (eff_udims != nullptr && !eff_udims->empty()) {
-        sig.queue_capacity = QueueCapacity(*eff_udims, ctx_idx);
-      }
+      sig.queue_capacity = OuterQueueCapacity(decl->type, decl->unpacked_dims, ctx_idx);
       sig.elem_queue_capacity = InnerQueueCapacity(decl->type, decl->unpacked_dims, ctx_idx);
     }
   }
@@ -627,170 +663,66 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
   return ctx_idx;
 }
 
-void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal& esig,
-                                    bool is_port, bool esig_is_borrowed) {
-  ScopeContext& ctx = scopes_[ctx_idx];
-  std::string full_path = JoinHierPath(design_.scopes[ctx.scope_id.Index()].full_path, esig.name);
-  const lang::ResolvedType* sig_type_ptr = InternScopeType(esig.type, esig_is_borrowed);
-  const lang::ResolvedType& sig_type = *sig_type_ptr;
-  ir::HvlKind hvl_kind = ClassifyHvlKind(sig_type, esig.unpacked_dims, ctx_idx);
-  ir::HvlKind inner_hvl_kind = ir::HvlKind::kNone;
-  if (esig.unpacked_dims.size() >= 2u) {
-    const lang::RangeDim::Kind dk = esig.unpacked_dims[1].kind;
-    if (dk == lang::RangeDim::Kind::kQueue) {
-      inner_hvl_kind = ir::HvlKind::kQueue;
-    } else if (dk == lang::RangeDim::Kind::kDynamic) {
-      inner_hvl_kind = ir::HvlKind::kDynArray;
-    } else if (dk == lang::RangeDim::Kind::kAssociative) {
-      inner_hvl_kind = ir::HvlKind::kAssocArray;
+bool Lowerer::HasPortDelayToken(SourceLoc name_loc) const noexcept {
+  if (!name_loc.IsKnown() || tokens_.empty()) {
+    return false;
+  }
+  const auto lit = token_idx_by_loc_.find(PackLocKey(name_loc));
+  if (lit == token_idx_by_loc_.end()) {
+    return false;
+  }
+  int paren_depth = 0;
+  int bracket_depth = 0;
+  for (size_t back = lit->second; back > 0u;) {
+    const lang::Token& prev = tokens_[--back];
+    if (prev.kind == lang::TokenKind::kRParen) {
+      ++paren_depth;
+    } else if (prev.kind == lang::TokenKind::kLParen) {
+      if (paren_depth-- == 0) {
+        break;
+      }
+    } else if (prev.kind == lang::TokenKind::kRBracket) {
+      ++bracket_depth;
+    } else if (prev.kind == lang::TokenKind::kLBracket && bracket_depth > 0) {
+      --bracket_depth;
+    } else if (paren_depth == 0 && bracket_depth == 0) {
+      if (prev.kind == lang::TokenKind::kHash || prev.text == "#") {
+        return true;
+      }
+      if (prev.kind == lang::TokenKind::kSemicolon || prev.kind == lang::TokenKind::kKwInput ||
+          prev.kind == lang::TokenKind::kKwOutput || prev.kind == lang::TokenKind::kKwInout ||
+          prev.kind == lang::TokenKind::kKwModule || prev.kind == lang::TokenKind::kKwBegin ||
+          prev.kind == lang::TokenKind::kKwEnd) {
+        break;
+      }
     }
   }
-  if (inner_hvl_kind == ir::HvlKind::kNone && ctx.elab != nullptr && ctx.elab->decl != nullptr) {
-    if (const lang::VarDecl* decl = LookupModuleVarDecl(ctx.elab->decl, esig.name);
-        decl != nullptr) {
-      inner_hvl_kind = LookupInnerElemHvlKind(decl->type, decl->unpacked_dims, ctx_idx);
+  int fwd_paren = 0;
+  int fwd_bracket = 0;
+  const size_t fwd_end = std::min(tokens_.size(), lit->second + 32u);
+  for (size_t fwd = lit->second + 1u; fwd < fwd_end; ++fwd) {
+    const lang::Token& tok = tokens_[fwd];
+    if (tok.kind == lang::TokenKind::kLParen) {
+      ++fwd_paren;
+    } else if (tok.kind == lang::TokenKind::kRParen) {
+      if (fwd_paren-- == 0) {
+        break;
+      }
+    } else if (tok.kind == lang::TokenKind::kLBracket) {
+      ++fwd_bracket;
+    } else if (tok.kind == lang::TokenKind::kRBracket && fwd_bracket > 0) {
+      --fwd_bracket;
+    } else if (fwd_paren == 0 && fwd_bracket == 0) {
+      if (tok.kind == lang::TokenKind::kHash || tok.text == "#") {
+        return true;
+      }
+      if (tok.kind == lang::TokenKind::kSemicolon || tok.kind == lang::TokenKind::kComma ||
+          tok.text == "=" || tok.kind == lang::TokenKind::kIdent) {
+        break;
+      }
     }
   }
-  uint32_t fixed_arr_sz = 0u;
-  int64_t fixed_arr_lo = 0;
-  bool fixed_arr_desc = false;
-  const bool outer_is_fixed_unpacked =
-      !esig.unpacked_dims.empty() && (esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kRange ||
-                                      esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kSize);
-  if (outer_is_fixed_unpacked &&
-      (inner_hvl_kind != ir::HvlKind::kNone || hvl_kind == ir::HvlKind::kString ||
-       hvl_kind == ir::HvlKind::kClassObject)) {
-    const lang::ResolvedUnpackedDim& d0 = esig.unpacked_dims[0];
-    hvl_kind = ir::HvlKind::kDynArray;
-    fixed_arr_sz = std::max<uint32_t>(1u, d0.count);
-    fixed_arr_lo = std::min(d0.left, d0.right);
-    fixed_arr_desc = (d0.left > d0.right);
-  }
-
-  // Fixed dimensions retain the element kind, unlike queues and associative arrays.
-  // Allocate a slot per process handle so bounds, indexing and null initialization are preserved.
-  const bool process_elem = hvl_kind == ir::HvlKind::kProcess;
-  if (!esig.unpacked_dims.empty() && (hvl_kind == ir::HvlKind::kNone || process_elem)) {
-    const ArrayId aid(static_cast<uint32_t>(design_.arrays.size()));
-    std::vector<ir::ArrayDimInfo> dims;
-    uint32_t total = 1;
-    for (const lang::ResolvedUnpackedDim& d : esig.unpacked_dims) {
-      dims.push_back(ir::ArrayDimInfo{.left = d.left, .right = d.right, .count = d.count});
-      total *= std::max<uint32_t>(1, d.count);
-    }
-    const NetKind arr_nk =
-        process_elem ? NetKind::kVar
-                     : ((sig_type.is_user_nettype && sig_type.net_kind == lang::NetKind::kNone)
-                            ? NetKind::kWire
-                            : ConvertNetKind(sig_type.net_kind));
-    design_.arrays.push_back(ir::SimArray{
-        .id = aid,
-        .scope = ctx.scope_id,
-        .name = esig.name,
-        .full_path = std::move(full_path),
-        .elem_width = process_elem ? 64u : sig_type.width,
-        .elem_signed = !process_elem && sig_type.is_signed,
-        .elem_four_state = !process_elem && sig_type.four_state,
-        .net_kind = arr_nk,
-        .hvl_elem_kind = hvl_kind,
-        .dims = std::move(dims),
-        .total_elems = total,
-        .elem_init = process_elem ? Logic4::Zero(64, false)
-                                  : ComputeStructDefaultInit(nullptr, sig_type, ctx_idx, esig.name),
-        .loc = esig.loc,
-    });
-    design_.scopes[ctx.scope_id.Index()].arrays.push_back(aid);
-    design_.InsertArrayPath(aid);
-    ctx.arrays.emplace(esig.name, aid);
-    ctx.array_elem_types.emplace(esig.name, sig_type_ptr);
-    return;
-  }
-
-  const SignalId sid(static_cast<uint32_t>(design_.signals.size()));
-  const NetKind nk = (sig_type.is_user_nettype && sig_type.net_kind == lang::NetKind::kNone)
-                         ? NetKind::kWire
-                         : ConvertNetKind(sig_type.net_kind);
-  ClassId cid = ClassId::Invalid();
-  std::optional<uint32_t> cgid;
-  if (hvl_kind == ir::HvlKind::kClassObject ||
-      ((hvl_kind == ir::HvlKind::kQueue || hvl_kind == ir::HvlKind::kDynArray ||
-        hvl_kind == ir::HvlKind::kAssocArray) &&
-       sig_type.kind == lang::BaseTypeKind::kNamed)) {
-    if (const auto cit = LookupClassByName(sig_type.type_name, ctx_idx); cit.has_value()) {
-      cid = *cit;
-    }
-  } else if (hvl_kind == ir::HvlKind::kCovergroup) {
-    cgid = LookupCovergroupByName(sig_type.type_name, ctx_idx);
-  }
-  AssocKeyInfo aki_val;
-  if (!esig.unpacked_dims.empty() &&
-      esig.unpacked_dims[0].kind == lang::RangeDim::Kind::kAssociative) {
-    lang::RangeDim assoc_ud;
-    assoc_ud.kind = lang::RangeDim::Kind::kAssociative;
-    assoc_ud.assoc_key_type = esig.unpacked_dims[0].assoc_key_type;
-    if (const auto aki = TryResolveAssocKeyDim(assoc_ud, ctx_idx); aki.has_value())
-      aki_val = *aki;
-  }
-  const std::optional<uint32_t> enum_id = RegisterEnumType(sig_type);
-  std::vector<uint32_t> emb_offs;
-  std::vector<ir::HvlKind> emb_kinds;
-  if (!sig_type.struct_fields.empty())
-    CollectEmbeddedStructHandles(sig_type.struct_fields, 0u, emb_offs, emb_kinds);
-  design_.signals.push_back(ir::SimSignal{
-      .id = sid,
-      .scope = ctx.scope_id,
-      .name = esig.name,
-      .full_path = std::move(full_path),
-      .width = (hvl_kind != ir::HvlKind::kNone) ? 64u : sig_type.width,
-      .msb = sig_type.msb,
-      .lsb = sig_type.lsb,
-      .is_signed = sig_type.is_signed,
-      .four_state = (hvl_kind != ir::HvlKind::kNone) ? false : sig_type.four_state,
-      .net_kind = nk,
-      .hvl_kind = hvl_kind,
-      .class_id = cid,
-      .covergroup_id = cgid,
-      .enum_id = enum_id,
-      .hvl_key_is_string = aki_val.is_string,
-      .hvl_key_width = aki_val.key_width,
-      .hvl_key_signed = aki_val.key_signed,
-      .hvl_key_class_id = aki_val.key_class_id,
-      .hvl_key_enum_id = aki_val.key_enum_id,
-      .hvl_elem_is_string = (sig_type.kind == lang::BaseTypeKind::kString),
-      .hvl_elem_is_real =
-          (sig_type.kind == lang::BaseTypeKind::kReal && hvl_kind != ir::HvlKind::kNone),
-      .hvl_elem_kind = esig.unpacked_dims.size() == 1u &&
-                               ClassifyHvlKind(sig_type, {}, ctx_idx) == ir::HvlKind::kProcess
-                           ? ir::HvlKind::kProcess
-                           : inner_hvl_kind,
-      .hvl_elem_width = cid.IsValid() ? 64u : sig_type.width,
-      .hvl_elem_signed = sig_type.is_signed,
-      .hvl_elem_four_state = sig_type.four_state,
-      .fixed_array_size = fixed_arr_sz,
-      .fixed_array_lo = fixed_arr_lo,
-      .fixed_array_descending = fixed_arr_desc,
-      .is_port = is_port,
-      .is_input_port = (is_port && esig.port_dir == lang::PortDir::kInput),
-      .is_inout = (esig.port_dir == lang::PortDir::kInout),
-      .init_val = (hvl_kind != ir::HvlKind::kNone)
-                      ? Logic4::Zero(64, false)
-                      : ComputeStructDefaultInit(nullptr, sig_type, ctx_idx, esig.name),
-      .backing_net = NetId::Invalid(),
-      .struct_fields = InternStructFields(sig_type.struct_fields),
-      .embedded_handle_offsets = std::move(emb_offs),
-      .embedded_handle_kinds = std::move(emb_kinds),
-      .loc = esig.loc,
-      .is_real = (sig_type.kind == lang::BaseTypeKind::kReal && hvl_kind == ir::HvlKind::kNone),
-      .is_shortreal = sig_type.is_shortreal,
-      .is_user_nettype = sig_type.is_user_nettype,
-  });
-  if (nk != NetKind::kVar) {
-    (void)EnsureBackingNet(sid);
-  }
-  design_.scopes[ctx.scope_id.Index()].signals.push_back(sid);
-  design_.InsertSignalPath(sid);
-  ctx.signals.emplace(esig.name, sid);
-  ctx.signal_types.emplace(esig.name, sig_type_ptr);
+  return false;
 }
 
 }  // namespace svpp::frontend::detail

@@ -435,8 +435,11 @@ bool IsNumericSubSignal(const SimDesign& design, SignalId sig) noexcept {
 }
 
 bool IsNumericSubArray(const SimDesign& design, ArrayId arr) noexcept {
-  return arr.IsValid() && arr.Index() < design.arrays.size() &&
-         design.arrays[arr.Index()].hvl_elem_kind == HvlKind::kNone;
+  if (!arr.IsValid() || arr.Index() >= design.arrays.size()) {
+    return false;
+  }
+  const SimArray& meta = design.arrays[arr.Index()];
+  return meta.hvl_elem_kind == HvlKind::kNone && !meta.elem_is_real;
 }
 
 bool EvalSubPureDfs(const SimDesign& design, uint32_t sub_id, std::vector<SubVisitState>& visit,

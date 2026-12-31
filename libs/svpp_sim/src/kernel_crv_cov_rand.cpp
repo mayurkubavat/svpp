@@ -5,9 +5,11 @@
 /// @file kernel_crv_cov_rand.cpp
 /// @brief Implements `Kernel::Impl::EvalRandomizeExpr` for both
 ///        `std::randomize(...) [with {...}]` and OOP `obj.randomize() [with {...}]`:
-///        `pre_randomize()`/`post_randomize()` hooks, cycle-guarded nested
-///        `rand` sub-object and object-array flattening, solver invocation with
-///        per-object RNG seeding, and field/array writeback.
+///        `pre_randomize()`/`post_randomize()` hooks (with halt respect and
+///        post-hook captured-state evaluation), cycle-guarded nested `rand`
+///        sub-object and object-array flattening, associative-array sorted-key
+///        snapshot/writeback, solver invocation with per-object RNG seeding,
+///        and field/array writeback.
 
 #include <fmt/format.h>
 
@@ -21,6 +23,7 @@
 #include <vector>
 
 #include "kernel_crv_cov_internal.hpp"
+#include "kernel_crv_rand_fields.hpp"
 
 namespace svpp::sim {
 
@@ -40,93 +43,147 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
   ConstraintSolver& solver = *owner_kernel_->solver_;
+  auto is_halted = [&]() noexcept -> bool {
+    return ShouldHaltExecution() || pending_stop.has_value();
+  };
+
+  auto eval_captured_state = [&](SolveRequest& dst_req) -> bool {
+    for (const auto& [cap_name, cap_expr] : re.captured_state) {
+      if (cap_name.starts_with("__cap_arr_")) {
+        std::vector<Logic4> elems;
+        if (const auto* lr = std::get_if<ir::LocalReadExpr>(&cap_expr->node);
+            lr != nullptr && active_ref_bindings_ != nullptr &&
+            lr->slot < active_ref_bindings_->size() &&
+            (*active_ref_bindings_)[lr->slot].has_value() &&
+            (*active_ref_bindings_)[lr->slot]->fixed_array.IsValid()) {
+          const ArrayId aid = (*active_ref_bindings_)[lr->slot]->fixed_array;
+          if (aid.Index() >= design.arrays.size()) {
+            continue;
+          }
+          const ir::SimArray& sa = design.arrays[aid.Index()];
+          const uint32_t ew = std::max<uint32_t>(1u, sa.elem_width);
+          elems.reserve(sa.total_elems);
+          for (uint32_t k = 0u; k < sa.total_elems; ++k) {
+            elems.push_back(ReadArrayElemWithOverlay(state, aid, k)
+                                .value_or(sa.elem_init)
+                                .Resize(ew, sa.elem_signed));
+          }
+          dst_req.array_values.insert_or_assign(cap_name, std::move(elems));
+          continue;
+        }
+        const EvalVal cv = EvalExpr(design, state, *cap_expr, locals, now, rec_depth + 1);
+        if (is_halted()) {
+          return false;
+        }
+        const uint32_t dh = static_cast<uint32_t>(cv.logic.ToU64().value_or(0));
+        const ir::HvlKind kind =
+            cap_name.starts_with("__cap_arr_q_")
+                ? ir::HvlKind::kQueue
+                : (cap_name.starts_with("__cap_arr_d_") || cap_name.starts_with("__cap_arr_f_")
+                       ? ir::HvlKind::kDynArray
+                       : (cap_name.starts_with("__cap_arr_a_")
+                              ? ir::HvlKind::kAssocArray
+                              : ResolveReceiverHvlKind(design, cv, *cap_expr)));
+        auto copy_seq = [&](const auto* seq) {
+          if (seq == nullptr)
+            return false;
+          const uint32_t ew = std::max<uint32_t>(1u, seq->elem_width);
+          elems.reserve(seq->elems.size());
+          for (const HvlValue& ev : seq->elems)
+            elems.push_back(ev.bits.Resize(ew, seq->elem_signed));
+          return true;
+        };
+        auto copy_assoc = [&]() {
+          if (const auto* aa = hvl_heap.GetAssocArray(dh); aa != nullptr) {
+            elems = SnapshotAssocArrayValues(hvl_heap, dh, aa->elem_width, aa->elem_signed,
+                                             cap_name, nullptr);
+            return true;
+          }
+          return false;
+        };
+        if (kind == ir::HvlKind::kQueue)
+          (void)copy_seq(hvl_heap.GetQueue(dh));
+        else if (kind == ir::HvlKind::kDynArray)
+          (void)copy_seq(hvl_heap.GetDynArray(dh));
+        else if (kind == ir::HvlKind::kAssocArray)
+          (void)copy_assoc();
+        else if (!copy_seq(hvl_heap.GetQueue(dh)) && !copy_seq(hvl_heap.GetDynArray(dh)))
+          (void)copy_assoc();
+        dst_req.array_values.insert_or_assign(cap_name, std::move(elems));
+      } else {
+        const EvalVal cv = EvalExpr(design, state, *cap_expr, locals, now, rec_depth + 1);
+        if (is_halted()) {
+          return false;
+        }
+        dst_req.state_values.insert_or_assign(cap_name, cv.logic);
+      }
+    }
+    return true;
+  };
 
   SolveRequest req;
   if (re.inline_constraint.has_value()) {
     req.inline_constraints.push_back(*re.inline_constraint);
   }
-  for (const auto& [cap_name, cap_expr] : re.captured_state) {
-    if (cap_name.starts_with("__cap_arr_")) {
-      std::vector<Logic4> elems;
-      if (const auto* lr = std::get_if<ir::LocalReadExpr>(&cap_expr->node);
-          lr != nullptr && active_ref_bindings_ != nullptr &&
-          lr->slot < active_ref_bindings_->size() &&
-          (*active_ref_bindings_)[lr->slot].has_value() &&
-          (*active_ref_bindings_)[lr->slot]->fixed_array.IsValid()) {
-        const ArrayId aid = (*active_ref_bindings_)[lr->slot]->fixed_array;
-        if (aid.Index() >= design.arrays.size()) {
-          continue;
-        }
-        const ir::SimArray& sa = design.arrays[aid.Index()];
-        const uint32_t ew = std::max<uint32_t>(1u, sa.elem_width);
-        elems.reserve(sa.total_elems);
-        for (uint32_t k = 0u; k < sa.total_elems; ++k) {
-          elems.push_back(ReadArrayElemWithOverlay(state, aid, k)
-                              .value_or(sa.elem_init)
-                              .Resize(ew, sa.elem_signed));
-        }
-        req.array_values.insert_or_assign(cap_name, std::move(elems));
-        continue;
-      }
-      const EvalVal cv = EvalExpr(design, state, *cap_expr, locals, now, rec_depth + 1);
-      const uint32_t dh = static_cast<uint32_t>(cv.logic.ToU64().value_or(0));
-      const ir::HvlKind kind =
-          cap_name.starts_with("__cap_arr_q_")
-              ? ir::HvlKind::kQueue
-              : (cap_name.starts_with("__cap_arr_d_") || cap_name.starts_with("__cap_arr_f_")
-                     ? ir::HvlKind::kDynArray
-                     : (cap_name.starts_with("__cap_arr_a_")
-                            ? ir::HvlKind::kAssocArray
-                            : ResolveReceiverHvlKind(design, cv, *cap_expr)));
-      auto copy_seq = [&](const auto* seq) {
-        if (seq == nullptr)
-          return false;
-        const uint32_t ew = std::max<uint32_t>(1u, seq->elem_width);
-        elems.reserve(seq->elems.size());
-        for (const HvlValue& ev : seq->elems)
-          elems.push_back(ev.bits.Resize(ew, seq->elem_signed));
-        return true;
-      };
-      auto copy_assoc = [&]() {
-        const auto* aa = hvl_heap.GetAssocArray(dh);
-        if (aa == nullptr)
-          return false;
-        const uint32_t ew = std::max<uint32_t>(1u, aa->elem_width);
-        auto add_map = [&](const auto& m) {
-          elems.reserve(m.size());
-          for (const auto& [k, ev] : m) {
-            (void)k;
-            elems.push_back(ev.bits.Resize(ew, aa->elem_signed));
-          }
-        };
-        if (aa->key_is_string)
-          add_map(aa->str_map);
-        else
-          add_map(aa->int_map);
-        return true;
-      };
-      if (kind == ir::HvlKind::kQueue)
-        (void)copy_seq(hvl_heap.GetQueue(dh));
-      else if (kind == ir::HvlKind::kDynArray)
-        (void)copy_seq(hvl_heap.GetDynArray(dh));
-      else if (kind == ir::HvlKind::kAssocArray)
-        (void)copy_assoc();
-      else if (!copy_seq(hvl_heap.GetQueue(dh)) && !copy_seq(hvl_heap.GetDynArray(dh)))
-        (void)copy_assoc();
-      req.array_values.insert_or_assign(cap_name, std::move(elems));
-      continue;
-    }
-    const EvalVal cv = EvalExpr(design, state, *cap_expr, locals, now, rec_depth + 1);
-    req.state_values.insert_or_assign(cap_name, cv.logic);
-  }
 
   // Scope-level `std::randomize(...)` (IEEE 1800-2023 §18.12).
   if (re.is_std_randomize) {
+    if (!eval_captured_state(req)) {
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    }
     req.class_id = ClassId::Invalid();
     req.object_id = ObjectId::Invalid();
     req.adhoc_fields = re.std_target_decls;
     req.rng_seed = NextProcessSolveSeed(current_proc_);
     SnapshotStdRandArrays(design, state, re, locals, now, rec_depth, req);
+    AssocKeyMap std_sparse_assoc;
+    const size_t nt =
+        std::min({re.std_targets.size(), re.std_target_names.size(), re.std_target_decls.size()});
+    for (size_t i = 0u; i < nt; ++i) {
+      if (!re.std_target_decls[i].is_array ||
+          re.std_targets[i].hvl_kind != ir::HvlKind::kAssocArray) {
+        continue;
+      }
+      uint32_t dh = 0u;
+      const ir::IrLvalue& lv = re.std_targets[i];
+      if (const auto* ll = std::get_if<ir::LocalLval>(&lv.target); ll != nullptr) {
+        if (active_ref_bindings_ != nullptr && ll->slot < active_ref_bindings_->size() &&
+            (*active_ref_bindings_)[ll->slot].has_value()) {
+          const EvalVal rv =
+              ReadRefBinding(design, state, *(*active_ref_bindings_)[ll->slot], now, rec_depth + 1);
+          dh = static_cast<uint32_t>(rv.logic.ToU64().value_or(0));
+        } else if (ll->slot < locals.size()) {
+          dh = static_cast<uint32_t>(locals[ll->slot].ToU64().value_or(0));
+        }
+      } else if (const auto* sl = std::get_if<ir::SignalLval>(&lv.target);
+                 sl != nullptr && sl->signal.IsValid()) {
+        if (const auto sv = ReadEffectiveSignal(state, sl->signal); sv.has_value()) {
+          dh = static_cast<uint32_t>(sv->ToU64().value_or(0));
+        }
+      } else if (const auto* ofl = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target);
+                 ofl != nullptr && ofl->obj_expr != nullptr) {
+        const EvalVal ov = EvalExpr(design, state, *ofl->obj_expr, locals, now, rec_depth + 1);
+        if (is_halted()) {
+          return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+        }
+        const ObjectId oid(static_cast<uint32_t>(ov.logic.ToU64().value_or(0)));
+        if (const auto* obj = hvl_heap.GetObject(oid);
+            obj != nullptr && obj->class_id.IsValid() &&
+            obj->class_id.Index() < design.classes.size()) {
+          const auto& cdef = design.classes[obj->class_id.Index()];
+          if (const auto fit = cdef.field_index.find(ofl->field_name);
+              fit != cdef.field_index.end() && fit->second < obj->fields.size()) {
+            dh = obj->fields[fit->second].AsHandle();
+          }
+        }
+      }
+      RecordAssocHandleSparseKeys(hvl_heap, dh, re.std_target_names[i], std_sparse_assoc);
+    }
+    if (!std_sparse_assoc.empty()) {
+      for (ir::ConstraintBlockIR& blk : req.inline_constraints) {
+        blk = RewriteSparseAssocConstraintBlock(blk, std_sparse_assoc);
+      }
+    }
     const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()
                                      : std::chrono::steady_clock::time_point{};
     auto res = solver.Solve(req);
@@ -155,6 +212,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
 
   // Class object `obj.randomize() [with { ... }]` (IEEE 1800-2023 §18.6).
   const EvalVal rv = EvalExpr(design, state, *re.receiver, locals, now, rec_depth + 1);
+  if (is_halted()) {
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  }
   const auto raw_h = static_cast<uint32_t>(rv.logic.ToU64().value_or(0));
   const ObjectId oid(raw_h);
   auto* obj = hvl_heap.GetObject(oid);
@@ -167,7 +227,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
   const ClassId cid = obj->class_id;
   const ir::SimClassDef& cdef = design.classes[cid.Index()];
 
-  // 1. Invoke `pre_randomize()` hook if defined on class or base class (IEEE §18.6.1).
+  // 1. Invoke `pre_randomize()` hook BEFORE captured-state evaluation & domain snapshotting
+  //    (IEEE 1800-2023 §18.6.1). Respect `$finish` / `$stop` / `$fatal` / runtime errors.
   if (const auto mit = cdef.vtable.find("pre_randomize"); mit != cdef.vtable.end()) {
     const ObjectId saved = current_this_;
     current_this_ = oid;
@@ -175,184 +236,46 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     hook_call.subprogram_id = mit->second;
     (void)EvalPureOrMutatingFunc(design, state, hook_call, locals, now, rec_depth + 1);
     current_this_ = saved;
+    if (is_halted()) {
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    }
     obj = hvl_heap.GetObject(oid);
     if (obj == nullptr) {
       return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
     }
   }
 
-  // 2. Snapshot current field values, array values, and mode maps into SolveRequest.
+  // 2. Collect nested `rand` sub-objects & invoke nested `pre_randomize()` hooks.
   req.class_id = cid;
   req.object_id = oid;
   req.rng_seed = NextObjectSolveSeed(oid);
-  req.field_rand_mode = obj->field_rand_mode;
-  req.constraint_mode = obj->constraint_mode;
   std::unordered_set<std::string> only_set;
-  if (re.check_only) {
-    for (const ir::ClassFieldMeta& fm : cdef.fields) {
-      req.field_rand_mode.insert_or_assign(fm.name, false);
-    }
-  } else if (!re.only_fields.empty()) {
+  if (!re.check_only && !re.only_fields.empty()) {
     only_set.insert(re.only_fields.begin(), re.only_fields.end());
-    for (const ir::ClassFieldMeta& fm : cdef.fields) {
-      req.field_rand_mode.insert_or_assign(fm.name, only_set.contains(fm.name));
-    }
   }
-
-  // IEEE 1800-2023 §18.11: support inline `randomize(field_list)` on non-`rand` fields and
-  // `randomize() with { ... }` on classes with no `rand` fields (unregistered in
-  // `design.constraint_classes`) by synthesizing root `adhoc_fields` + active class constraints.
-  const ir::ConstraintClassIR* root_ccir = nullptr;
-  for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
-    if (cc.class_id == cid) {
-      root_ccir = &cc;
-      break;
-    }
-  }
-  bool promotes_non_rand = false;
-  if (!only_set.empty()) {
-    for (const ir::ClassFieldMeta& fm : cdef.fields) {
-      if (only_set.contains(fm.name) && fm.rand_qual == ir::RandQualifier::kNone) {
-        promotes_non_rand = true;
-        break;
-      }
-    }
-  }
-  auto flat_fixed_size = [](const ir::ClassFieldMeta& fm) noexcept -> uint32_t {
-    uint32_t sz = fm.fixed_array_size;
-    if (fm.unpacked_dims.size() >= 2u && !fm.is_dynamic_array) {
-      uint64_t prod = 1u;
-      bool all_fixed = true;
-      for (const auto& ud : fm.unpacked_dims) {
-        all_fixed &= (ud.kind == ir::HvlKind::kDynArray && ud.fixed_size > 0u);
-        prod = all_fixed ? std::min<uint64_t>(prod * ud.fixed_size, 65536u) : 0u;
-      }
-      if (all_fixed && prod > 0u)
-        sz = static_cast<uint32_t>(prod);
-    }
-    return sz;
-  };
-  auto snapshot_array_field = [&](uint32_t dh,
-                                  const ir::ClassFieldMeta& fm) -> std::vector<Logic4> {
-    std::vector<Logic4> elems;
-    const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
-    const bool multi_fixed =
-        fm.unpacked_dims.size() >= 2u && std::ranges::all_of(fm.unpacked_dims, [](const auto& d) {
-          return d.kind == ir::HvlKind::kDynArray && d.fixed_size > 0u;
-        });
-    if (multi_fixed) {
-      auto read_nested = [&](auto& self, uint32_t cur_h, size_t dim_idx) -> void {
-        const auto* da = hvl_heap.GetDynArray(cur_h);
-        if (da == nullptr)
-          return;
-        if (dim_idx + 1u == fm.unpacked_dims.size()) {
-          for (const HvlValue& ev : da->elems)
-            elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
-        } else {
-          for (const HvlValue& ev : da->elems)
-            self(self, ev.AsHandle(), dim_idx + 1u);
-        }
-      };
-      read_nested(read_nested, dh, 0u);
-    } else if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
-      elems.reserve(da->elems.size());
-      for (const HvlValue& ev : da->elems)
-        elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
-    } else if (const auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
-      elems.reserve(q->elems.size());
-      for (const HvlValue& ev : q->elems)
-        elems.push_back(ev.bits.Resize(ew, fm.elem_signed));
-    }
-    return elems;
-  };
-
-  const bool needs_adhoc_root =
-      (root_ccir == nullptr && (!only_set.empty() || re.inline_constraint.has_value())) ||
-      (root_ccir != nullptr && promotes_non_rand);
   auto is_shadowed_field = [](const ir::SimClassDef& def, const ir::ClassFieldMeta& fm,
                               size_t idx) noexcept {
     const auto fit = def.field_index.find(fm.name);
     return fit != def.field_index.end() && fit->second != idx;
   };
-  if (needs_adhoc_root) {
-    req.class_id = ClassId::Invalid();
-    for (size_t fi = 0u; fi < cdef.fields.size(); ++fi) {
-      const ir::ClassFieldMeta& fm = cdef.fields[fi];
-      if (is_shadowed_field(cdef, fm, fi))
-        continue;
-      if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid()) {
-        continue;
-      }
-      const bool is_arr_or_q = fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
-                               fm.hvl_kind == ir::HvlKind::kDynArray;
-      const uint32_t ew = is_arr_or_q ? std::max<uint32_t>(1u, fm.elem_width) : fm.width;
-      const bool is_handle_elem = fm.class_id.IsValid();
-      ir::RandQualifier eff_qual = ir::RandQualifier::kNone;
-      if (!is_handle_elem && !re.check_only && only_set.contains(fm.name)) {
-        eff_qual = (fm.rand_qual == ir::RandQualifier::kRandc) ? ir::RandQualifier::kRandc
-                                                               : ir::RandQualifier::kRand;
-      }
-      req.adhoc_fields.push_back(ir::RandFieldDecl{
-          .name = fm.name,
-          .field_index = fm.field_index,
-          .width = ew,
-          .is_signed = is_arr_or_q ? fm.elem_signed : fm.is_signed,
-          .qual = eff_qual,
-          .is_array = is_arr_or_q,
-          .is_dynamic_array =
-              fm.is_dynamic_array || (fm.hvl_kind == ir::HvlKind::kQueue && !is_handle_elem &&
-                                      eff_qual != ir::RandQualifier::kNone),
-          .fixed_array_size = flat_fixed_size(fm),
-          .elem_width = ew,
-          .elem_signed = fm.elem_signed,
-          .loc = SourceLoc::Unknown(),
-      });
-    }
-    if (root_ccir != nullptr) {
-      std::vector<ir::ConstraintBlockIR> enabled_class_blks;
-      for (const ir::ConstraintBlockIR& blk : root_ccir->constraints) {
-        bool enabled = blk.enabled_by_default;
-        if (const auto mit = obj->constraint_mode.find(blk.name);
-            mit != obj->constraint_mode.end()) {
-          enabled = mit->second;
-        }
-        if (enabled) {
-          enabled_class_blks.push_back(blk);
-        }
-      }
-      req.inline_constraints.insert(req.inline_constraints.begin(),
-                                    std::make_move_iterator(enabled_class_blks.begin()),
-                                    std::make_move_iterator(enabled_class_blks.end()));
-    }
-  }
 
-  // Fast path check: only walk nested class handles if at least one handle field is non-null.
   struct NestedRandObj {
     ObjectId oid = ObjectId::Invalid();
     ClassId cid = ClassId::Invalid();
     std::string prefix;
     bool active_rand = false;
   };
-  auto is_obj_array_field = [](const ir::ClassFieldMeta& fm) noexcept {
-    return fm.class_id.IsValid() && (fm.is_array || fm.hvl_kind == ir::HvlKind::kDynArray ||
-                                     fm.hvl_kind == ir::HvlKind::kQueue);
-  };
-  auto is_arr_or_q_field = [](const ir::ClassFieldMeta& fm) noexcept {
-    return fm.is_array || fm.hvl_kind == ir::HvlKind::kDynArray ||
-           fm.hvl_kind == ir::HvlKind::kQueue;
-  };
   std::vector<NestedRandObj> nested_objs;
+  AssocKeyMap sparse_assoc_keys;
   bool has_non_null_handle = false;
   for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
     const ir::ClassFieldMeta& fm = cdef.fields[i];
-    if (is_shadowed_field(cdef, fm, i))
+    if (is_shadowed_field(cdef, fm, i)) {
       continue;
-    if (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid() &&
-        obj->fields[i].AsHandle() != 0u) {
-      has_non_null_handle = true;
-      break;
     }
-    if (is_obj_array_field(fm) && obj->fields[i].AsHandle() != 0u) {
+    if (((fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid()) ||
+         IsCrvObjArrayField(fm)) &&
+        obj->fields[i].AsHandle() != 0u) {
       has_non_null_handle = true;
       break;
     }
@@ -363,6 +286,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     visited.insert(oid.raw);
     auto collect_nested = [&](auto& self, ObjectId parent_oid, const std::string& parent_prefix,
                               bool parent_active_rand, bool is_root) -> void {
+      if (is_halted()) {
+        return;
+      }
       const auto* pobj = hvl_heap.GetObject(parent_oid);
       if (pobj == nullptr || !pobj->class_id.IsValid() ||
           pobj->class_id.Index() >= design.classes.size()) {
@@ -377,10 +303,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
       std::vector<ChildHandle> children;
       for (size_t i = 0; i < pcdef.fields.size() && i < pobj->fields.size(); ++i) {
         const ir::ClassFieldMeta& fm = pcdef.fields[i];
-        if (is_shadowed_field(pcdef, fm, i))
+        if (is_shadowed_field(pcdef, fm, i)) {
           continue;
+        }
         const bool scalar_obj = (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid());
-        const bool array_obj = is_obj_array_field(fm);
+        const bool array_obj = IsCrvObjArrayField(fm);
         if (!scalar_obj && !array_obj) {
           continue;
         }
@@ -398,21 +325,52 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
             parent_prefix.empty() ? fm.name : fmt::format("{}.{}", parent_prefix, fm.name);
         if (scalar_obj) {
           const uint32_t sub_raw = pobj->fields[i].AsHandle();
-          if (sub_raw == 0u) {
-            continue;
+          if (sub_raw != 0u) {
+            children.push_back(ChildHandle{
+                .sub_oid = ObjectId(sub_raw),
+                .sub_prefix = field_prefix,
+                .active_rand = handle_active_rand,
+            });
           }
-          children.push_back(ChildHandle{
-              .sub_oid = ObjectId(sub_raw),
-              .sub_prefix = field_prefix,
-              .active_rand = handle_active_rand,
-          });
         } else {
           const uint32_t ah = pobj->fields[i].AsHandle();
           const bool multi_fixed = fm.unpacked_dims.size() >= 2u &&
                                    std::ranges::all_of(fm.unpacked_dims, [](const auto& d) {
                                      return d.kind == ir::HvlKind::kDynArray && d.fixed_size > 0u;
                                    });
-          if (multi_fixed) {
+          if (fm.hvl_kind == ir::HvlKind::kAssocArray) {
+            if (const auto* aa = hvl_heap.GetAssocArray(ah); aa != nullptr) {
+              RecordAssocHandleSparseKeys(hvl_heap, ah, field_prefix, sparse_assoc_keys);
+              size_t idx = 0u;
+              if (aa->key_is_string) {
+                for (const auto& [k, ev] : aa->str_map) {
+                  (void)k;
+                  const uint32_t sub_raw = ev.AsHandle();
+                  if (sub_raw != 0u) {
+                    children.push_back(ChildHandle{
+                        .sub_oid = ObjectId(sub_raw),
+                        .sub_prefix = fmt::format("{}__elem_{}", field_prefix, idx),
+                        .active_rand = handle_active_rand,
+                    });
+                  }
+                  ++idx;
+                }
+              } else {
+                for (const auto& [k, ev] : aa->int_map) {
+                  (void)k;
+                  const uint32_t sub_raw = ev.AsHandle();
+                  if (sub_raw != 0u) {
+                    children.push_back(ChildHandle{
+                        .sub_oid = ObjectId(sub_raw),
+                        .sub_prefix = fmt::format("{}__elem_{}", field_prefix, idx),
+                        .active_rand = handle_active_rand,
+                    });
+                  }
+                  ++idx;
+                }
+              }
+            }
+          } else if (multi_fixed) {
             auto walk_objs = [&](auto& self_w, uint32_t cur_h, size_t dim_idx,
                                  size_t base_idx) -> void {
               const auto* da = hvl_heap.GetDynArray(cur_h);
@@ -440,37 +398,37 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
               }
             };
             walk_objs(walk_objs, ah, 0u, 0u);
+          } else if (fm.hvl_kind == ir::HvlKind::kQueue) {
+            if (const auto* q = hvl_heap.GetQueue(ah); q != nullptr) {
+              for (size_t idx = 0; idx < q->elems.size(); ++idx) {
+                const uint32_t sub_raw = q->elems[idx].AsHandle();
+                if (sub_raw != 0u) {
+                  children.push_back(ChildHandle{
+                      .sub_oid = ObjectId(sub_raw),
+                      .sub_prefix = fmt::format("{}__elem_{}", field_prefix, idx),
+                      .active_rand = handle_active_rand,
+                  });
+                }
+              }
+            }
           } else if (const auto* da = hvl_heap.GetDynArray(ah); da != nullptr) {
             for (size_t idx = 0; idx < da->elems.size(); ++idx) {
               const uint32_t sub_raw = da->elems[idx].AsHandle();
-              if (sub_raw == 0u) {
-                continue;
+              if (sub_raw != 0u) {
+                children.push_back(ChildHandle{
+                    .sub_oid = ObjectId(sub_raw),
+                    .sub_prefix = fmt::format("{}__elem_{}", field_prefix, idx),
+                    .active_rand = handle_active_rand,
+                });
               }
-              children.push_back(ChildHandle{
-                  .sub_oid = ObjectId(sub_raw),
-                  .sub_prefix = fmt::format("{}__elem_{}", field_prefix, idx),
-                  .active_rand = handle_active_rand,
-              });
-            }
-          } else if (const auto* q = hvl_heap.GetQueue(ah); q != nullptr) {
-            for (size_t idx = 0; idx < q->elems.size(); ++idx) {
-              const uint32_t sub_raw = q->elems[idx].AsHandle();
-              if (sub_raw == 0u) {
-                continue;
-              }
-              children.push_back(ChildHandle{
-                  .sub_oid = ObjectId(sub_raw),
-                  .sub_prefix = fmt::format("{}__elem_{}", field_prefix, idx),
-                  .active_rand = handle_active_rand,
-              });
             }
           }
         }
       }
 
       for (const ChildHandle& ch : children) {
-        if (!visited.insert(ch.sub_oid.raw).second) {
-          continue;  // Cycle guard
+        if (is_halted() || !visited.insert(ch.sub_oid.raw).second) {
+          continue;
         }
         auto* sobj = hvl_heap.GetObject(ch.sub_oid);
         if (sobj == nullptr || !sobj->class_id.IsValid() ||
@@ -481,7 +439,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
         const ClassId sub_cid = sobj->class_id;
         const ir::SimClassDef& scdef = design.classes[sub_cid.Index()];
 
-        // IEEE 1800-2023 §18.6.1: invoke `pre_randomize()` on active nested rand sub-objects.
         if (child_active_rand) {
           if (const auto mit = scdef.vtable.find("pre_randomize"); mit != scdef.vtable.end()) {
             const ObjectId saved = current_this_;
@@ -490,6 +447,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
             hook_call.subprogram_id = mit->second;
             (void)EvalPureOrMutatingFunc(design, state, hook_call, locals, now, rec_depth + 1);
             current_this_ = saved;
+            if (is_halted()) {
+              return;
+            }
             sobj = hvl_heap.GetObject(ch.sub_oid);
             if (sobj == nullptr) {
               continue;
@@ -506,12 +466,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
 
         for (size_t i = 0; i < scdef.fields.size() && i < sobj->fields.size(); ++i) {
           const ir::ClassFieldMeta& sfm = scdef.fields[i];
-          if (is_shadowed_field(scdef, sfm, i))
-            continue;
-          if (sfm.class_id.IsValid() && sfm.hvl_kind == ir::HvlKind::kClassObject) {
+          if (is_shadowed_field(scdef, sfm, i) ||
+              (sfm.class_id.IsValid() && sfm.hvl_kind == ir::HvlKind::kClassObject)) {
             continue;
           }
-          const bool sfm_arr = is_arr_or_q_field(sfm);
+          const bool sfm_arr = IsCrvArrayLikeField(sfm);
           const bool sfm_handle_elem = sfm.class_id.IsValid();
           const std::string pfx_name = fmt::format("{}.{}", ch.sub_prefix, sfm.name);
           bool sfm_rand = false;
@@ -534,17 +493,19 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
                           ? sfm.rand_qual
                           : ir::RandQualifier::kNone,
               .is_array = sfm_arr,
-              .is_dynamic_array = sfm.is_dynamic_array ||
-                                  (sfm.hvl_kind == ir::HvlKind::kQueue && !sfm_handle_elem &&
-                                   sfm.rand_qual != ir::RandQualifier::kNone),
-              .fixed_array_size = flat_fixed_size(sfm),
+              .is_dynamic_array = (sfm.hvl_kind != ir::HvlKind::kAssocArray) &&
+                                  (sfm.is_dynamic_array ||
+                                   (sfm.hvl_kind == ir::HvlKind::kQueue && !sfm_handle_elem &&
+                                    sfm.rand_qual != ir::RandQualifier::kNone)),
+              .fixed_array_size = ComputeCrvFlatFixedSize(sfm),
               .elem_width = ew,
               .elem_signed = sfm.elem_signed,
               .loc = SourceLoc::Unknown(),
           });
           if (sfm_arr) {
             req.array_values.insert_or_assign(
-                pfx_name, snapshot_array_field(sobj->fields[i].AsHandle(), sfm));
+                pfx_name, SnapshotCrvArrayField(hvl_heap, sobj->fields[i].AsHandle(), sfm, pfx_name,
+                                                &sparse_assoc_keys));
           } else {
             req.state_values.insert_or_assign(
                 pfx_name, sobj->fields[i].bits.Resize(sfm.width, sfm.is_signed));
@@ -575,29 +536,132 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
       }
     };
     collect_nested(collect_nested, oid, "", /*parent_active_rand=*/true, /*is_root=*/true);
-    obj = hvl_heap.GetObject(oid);
-    if (obj == nullptr) {
+    if (is_halted()) {
       return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
     }
   }
 
+  // 3. Evaluate captured state expressions AFTER all `pre_randomize()` hooks have run.
+  if (!eval_captured_state(req)) {
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  }
+  obj = hvl_heap.GetObject(oid);
+  if (obj == nullptr) {
+    return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+  }
+
+  // 4. Snapshot post-`pre_randomize()` root modes, scalar fields, and array/queue/assoc fields.
+  for (const auto& [fname, mode] : obj->field_rand_mode) {
+    req.field_rand_mode.insert_or_assign(fname, mode);
+  }
+  req.constraint_mode = obj->constraint_mode;
+  if (re.check_only) {
+    for (const ir::ClassFieldMeta& fm : cdef.fields) {
+      req.field_rand_mode.insert_or_assign(fm.name, false);
+    }
+  } else if (!only_set.empty()) {
+    for (const ir::ClassFieldMeta& fm : cdef.fields) {
+      req.field_rand_mode.insert_or_assign(fm.name, only_set.contains(fm.name));
+    }
+  }
   for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
     const ir::ClassFieldMeta& fm = cdef.fields[i];
     if (is_shadowed_field(cdef, fm, i) ||
         (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid())) {
       continue;
     }
-    if (fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue ||
-        fm.hvl_kind == ir::HvlKind::kDynArray) {
-      req.array_values.insert_or_assign(fm.name,
-                                        snapshot_array_field(obj->fields[i].AsHandle(), fm));
+    if (IsCrvArrayLikeField(fm)) {
+      req.array_values.insert_or_assign(
+          fm.name, SnapshotCrvArrayField(hvl_heap, obj->fields[i].AsHandle(), fm, fm.name,
+                                         &sparse_assoc_keys));
     } else {
       req.state_values.insert_or_assign(fm.name,
                                         obj->fields[i].bits.Resize(fm.width, fm.is_signed));
     }
   }
 
-  // 3. Call ConstraintSolver::Solve().
+  const ir::ConstraintClassIR* root_ccir = nullptr;
+  for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
+    if (cc.class_id == cid) {
+      root_ccir = &cc;
+      break;
+    }
+  }
+  bool promotes_non_rand = false;
+  if (!only_set.empty()) {
+    for (const ir::ClassFieldMeta& fm : cdef.fields) {
+      if (only_set.contains(fm.name) && fm.rand_qual == ir::RandQualifier::kNone) {
+        promotes_non_rand = true;
+        break;
+      }
+    }
+  }
+  const bool needs_adhoc_root =
+      (root_ccir == nullptr && (!only_set.empty() || re.inline_constraint.has_value())) ||
+      (root_ccir != nullptr && (promotes_non_rand || !sparse_assoc_keys.empty()));
+  if (needs_adhoc_root) {
+    req.class_id = ClassId::Invalid();
+    for (size_t fi = 0u; fi < cdef.fields.size(); ++fi) {
+      const ir::ClassFieldMeta& fm = cdef.fields[fi];
+      if (is_shadowed_field(cdef, fm, fi) ||
+          (fm.hvl_kind == ir::HvlKind::kClassObject && fm.class_id.IsValid())) {
+        continue;
+      }
+      const bool is_arr_or_q = IsCrvArrayLikeField(fm);
+      const uint32_t ew = is_arr_or_q ? std::max<uint32_t>(1u, fm.elem_width) : fm.width;
+      const bool is_handle_elem = fm.class_id.IsValid();
+      ir::RandQualifier eff_qual = ir::RandQualifier::kNone;
+      if (!is_handle_elem && !re.check_only) {
+        if (!only_set.empty()) {
+          if (only_set.contains(fm.name)) {
+            eff_qual = (fm.rand_qual == ir::RandQualifier::kRandc) ? ir::RandQualifier::kRandc
+                                                                   : ir::RandQualifier::kRand;
+          }
+        } else {
+          eff_qual = fm.rand_qual;
+        }
+      }
+      req.adhoc_fields.push_back(ir::RandFieldDecl{
+          .name = fm.name,
+          .field_index = fm.field_index,
+          .width = ew,
+          .is_signed = is_arr_or_q ? fm.elem_signed : fm.is_signed,
+          .qual = eff_qual,
+          .is_array = is_arr_or_q,
+          .is_dynamic_array = (fm.hvl_kind != ir::HvlKind::kAssocArray) &&
+                              (fm.is_dynamic_array ||
+                               (fm.hvl_kind == ir::HvlKind::kQueue && !is_handle_elem &&
+                                eff_qual != ir::RandQualifier::kNone)),
+          .fixed_array_size = ComputeCrvFlatFixedSize(fm),
+          .elem_width = ew,
+          .elem_signed = fm.elem_signed,
+          .loc = SourceLoc::Unknown(),
+      });
+    }
+    if (root_ccir != nullptr) {
+      std::vector<ir::ConstraintBlockIR> enabled_class_blks;
+      for (const ir::ConstraintBlockIR& blk : root_ccir->constraints) {
+        bool enabled = blk.enabled_by_default;
+        if (const auto mit = obj->constraint_mode.find(blk.name);
+            mit != obj->constraint_mode.end()) {
+          enabled = mit->second;
+        }
+        if (enabled) {
+          enabled_class_blks.push_back(blk);
+        }
+      }
+      req.inline_constraints.insert(req.inline_constraints.begin(),
+                                    std::make_move_iterator(enabled_class_blks.begin()),
+                                    std::make_move_iterator(enabled_class_blks.end()));
+    }
+  }
+  if (!sparse_assoc_keys.empty()) {
+    for (ir::ConstraintBlockIR& blk : req.inline_constraints) {
+      blk = RewriteSparseAssocConstraintBlock(blk, sparse_assoc_keys);
+    }
+  }
+
+  // 5. Call ConstraintSolver::Solve().
   const auto t0 =
       profiler_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
   auto res = solver.Solve(req);
@@ -616,81 +680,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
   }
 
-  auto write_array_field = [&](ObjectId target_oid, size_t field_idx, const ir::ClassFieldMeta& fm,
-                               const std::vector<Logic4>& vals) {
-    auto* target_obj = hvl_heap.GetObject(target_oid);
-    if (target_obj == nullptr || field_idx >= target_obj->fields.size()) {
-      return;
-    }
-    const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
-    uint32_t dh = target_obj->fields[field_idx].AsHandle();
-    const bool multi_fixed =
-        fm.unpacked_dims.size() >= 2u && std::ranges::all_of(fm.unpacked_dims, [](const auto& d) {
-          return d.kind == ir::HvlKind::kDynArray && d.fixed_size > 0u;
-        });
-    if (multi_fixed) {
-      size_t cursor = 0u;
-      auto write_nested = [&](auto& self, uint32_t cur_h, size_t dim_idx) -> void {
-        auto* da = hvl_heap.GetDynArray(cur_h);
-        if (da == nullptr)
-          return;
-        if (dim_idx + 1u == fm.unpacked_dims.size()) {
-          for (HvlValue& ev : da->elems) {
-            if (cursor >= vals.size())
-              return;
-            ev = HvlValue::FromLogic(vals[cursor++].Resize(ew, fm.elem_signed).ToTwoState());
-          }
-        } else {
-          for (const HvlValue& ev : da->elems) {
-            self(self, ev.AsHandle(), dim_idx + 1u);
-          }
-        }
-      };
-      write_nested(write_nested, dh, 0u);
-      return;
-    }
-    if (fm.hvl_kind == ir::HvlKind::kQueue) {
-      if (dh == 0u) {
-        dh = hvl_heap.AllocQueue(ew, fm.elem_signed, false, fm.queue_capacity);
-        target_obj = hvl_heap.GetObject(target_oid);
-        if (target_obj == nullptr) {
-          return;
-        }
-        target_obj->fields[field_idx] = HvlValue::FromHandle(dh);
-      }
-      if (auto* q = hvl_heap.GetQueue(dh); q != nullptr) {
-        q->elems.clear();
-        for (const Logic4& ev : vals) {
-          q->elems.push_back(HvlValue::FromLogic(ev.Resize(ew, fm.elem_signed).ToTwoState()));
-        }
-      }
-    } else {
-      if (dh == 0u) {
-        dh = hvl_heap.AllocDynArray(ew, fm.elem_signed, false);
-        target_obj = hvl_heap.GetObject(target_oid);
-        if (target_obj == nullptr) {
-          return;
-        }
-        target_obj->fields[field_idx] = HvlValue::FromHandle(dh);
-      }
-      if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
-        da->elems.clear();
-        da->elems.reserve(vals.size());
-        for (const Logic4& ev : vals) {
-          da->elems.push_back(HvlValue::FromLogic(ev.Resize(ew, fm.elem_signed).ToTwoState()));
-        }
-      }
-    }
-  };
-
-  // 4. Write solved assignments back to object fields (respecting rand_mode / randomize(args)).
+  // 6. Write solved assignments back to root & active nested sub-objects.
   obj = hvl_heap.GetObject(oid);
   if (obj != nullptr && !re.check_only) {
     for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
       const ir::ClassFieldMeta& fm = cdef.fields[i];
       if (is_shadowed_field(cdef, fm, i) || fm.class_id.IsValid()) {
-        // IEEE 1800-2023 §18.4: Randomization shall never overwrite an object handle or shadowed
-        // base field.
         continue;
       }
       if (!only_set.empty()) {
@@ -706,10 +701,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
           continue;
         }
       }
-      if (is_arr_or_q_field(fm)) {
+      if (IsCrvArrayLikeField(fm)) {
         if (const auto ait = res->array_assignments.find(fm.name);
             ait != res->array_assignments.end()) {
-          write_array_field(oid, i, fm, ait->second);
+          WriteCrvArrayField(hvl_heap, oid, i, fm, ait->second);
           obj = hvl_heap.GetObject(oid);
           if (obj == nullptr) {
             break;
@@ -724,7 +719,6 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
       }
     }
 
-    // Write solved prefixed assignments back to each active nested sub-object.
     for (const NestedRandObj& nested : nested_objs) {
       if (!nested.active_rand) {
         continue;
@@ -745,10 +739,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
           continue;
         }
         const std::string pfx_name = fmt::format("{}.{}", nested.prefix, sfm.name);
-        if (is_arr_or_q_field(sfm)) {
+        if (IsCrvArrayLikeField(sfm)) {
           if (const auto ait = res->array_assignments.find(pfx_name);
               ait != res->array_assignments.end()) {
-            write_array_field(nested.oid, i, sfm, ait->second);
+            WriteCrvArrayField(hvl_heap, nested.oid, i, sfm, ait->second);
             sobj = hvl_heap.GetObject(nested.oid);
             if (sobj == nullptr) {
               break;
@@ -766,7 +760,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     }
   }
 
-  // 5. Invoke `post_randomize()` hook if defined on root and active nested sub-objects (§18.6.1).
+  // 7. Invoke `post_randomize()` hook on root and active nested sub-objects (§18.6.1).
   if (const auto mit = cdef.vtable.find("post_randomize"); mit != cdef.vtable.end()) {
     const ObjectId saved = current_this_;
     current_this_ = oid;
@@ -774,6 +768,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
     hook_call.subprogram_id = mit->second;
     (void)EvalPureOrMutatingFunc(design, state, hook_call, locals, now, rec_depth + 1);
     current_this_ = saved;
+    if (is_halted()) {
+      return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+    }
   }
   for (const NestedRandObj& nested : nested_objs) {
     if (!nested.active_rand || !nested.cid.IsValid() ||
@@ -788,6 +785,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
       hook_call.subprogram_id = mit->second;
       (void)EvalPureOrMutatingFunc(design, state, hook_call, locals, now, rec_depth + 1);
       current_this_ = saved;
+      if (is_halted()) {
+        return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
+      }
     }
   }
 

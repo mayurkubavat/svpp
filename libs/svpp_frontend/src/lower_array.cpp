@@ -372,90 +372,44 @@ std::optional<Result<Lowerer::FixedArrayPair>> Lowerer::TryLowerArrayPair(
   return pair;
 }
 
-std::optional<ArrayId> Lowerer::LookupFrameArray(size_t sidx, const std::string& name,
-                                                 const LocalFrameBuilder* fb) const {
-  if (fb) {
-    if (fb->slot_by_name.contains(name) || fb->static_signals.contains(name)) {
-      return std::nullopt;
-    }
-    if (const auto it = fb->static_arrays.find(name); it != fb->static_arrays.end()) {
-      MarkNonLocalRef();
-      return it->second;
-    }
-  }
-  return LookupScopeArray(sidx, name);
-}
-
-Result<ir::ArrayDimInfo> Lowerer::FixedArrayBounds(const lang::RangeDim& dim, size_t sidx,
-                                                   SourceLoc loc) const {
-  if (!dim.msb ||
-      (dim.kind != lang::RangeDim::Kind::kSize && dim.kind != lang::RangeDim::Kind::kRange)) {
-    return std::unexpected(Error::Make(ErrorCode::kElaboration, "invalid unpacked dimension", loc));
-  }
-  SVPP_ASSIGN_OR_RETURN(int64_t left, EvalStaticI64(*dim.msb, sidx));
-  int64_t right = 0;
-  if (dim.lsb) {
-    SVPP_ASSIGN_OR_RETURN(right, EvalStaticI64(*dim.lsb, sidx));
-  } else {
-    if (left <= 0) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kElaboration, "invalid unpacked array size", loc));
-    }
-    right = left - 1;
-    left = 0;
-  }
-  if (!std::in_range<int32_t>(left) || !std::in_range<int32_t>(right) ||
-      !std::in_range<uint32_t>(std::abs(left - right) + 1)) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kElaboration, "unpacked array bounds overflow", loc));
-  }
-  return ir::ArrayDimInfo{.left = static_cast<int32_t>(left),
-                          .right = static_cast<int32_t>(right),
-                          .count = static_cast<uint32_t>(std::abs(left - right) + 1)};
-}
-
-// Package and class-static symbols resolve through SignalId. Allocate fixed slots in
-// the same array arena used for automatic variables while preserving declared bounds.
-void Lowerer::BindStaticProcessArray(ir::SimSignal& signal, const lang::RangeDim& dim,
-                                     size_t sidx) {
-  if (signal.hvl_elem_kind != ir::HvlKind::kProcess ||
-      (signal.hvl_kind != ir::HvlKind::kProcess && signal.hvl_kind != ir::HvlKind::kNone)) {
-    return;
-  }
-  auto bounds = FixedArrayBounds(dim, sidx, signal.loc);
-  if (!bounds) {
-    RecordLowerError(bounds.error());
-    return;
-  }
-  signal.fixed_array_size = bounds->count;
-  signal.fixed_array_lo = std::min(bounds->left, bounds->right);
-  signal.fixed_array_descending = bounds->left > bounds->right;
-  signal.hvl_kind = ir::HvlKind::kDynArray;
-  signal.width = signal.hvl_elem_width = 64u;
-  signal.is_signed = signal.hvl_elem_signed = false;
-  signal.four_state = false;
-  signal.init_val = Logic4::Zero(64, false);
-}
-
 // Static block-local arrays use the same backing store as instance arrays,
 // with a lexical binding so their names disappear at block exit.
 Result<bool> Lowerer::BindBlockArray(const lang::VarDecl& var, lang::ResolvedType type, size_t sidx,
                                      LocalFrameBuilder& fb, ir::BlockIrStmt& block) {
   lang::ElaboratedSignal signal;
+  const auto* td_udims =
+      type.unpacked_dims.empty() ? EffectiveUnpackedDims(var.type, nullptr, sidx) : nullptr;
+  for (const auto* dims : {&var.unpacked_dims, td_udims}) {
+    if (dims == nullptr) {
+      continue;
+    }
+    for (const auto& d : *dims) {
+      if (!d.msb ||
+          (d.kind != lang::RangeDim::Kind::kSize && d.kind != lang::RangeDim::Kind::kRange)) {
+        return false;
+      }
+      SVPP_ASSIGN_OR_RETURN(const auto b, FixedArrayBounds(d, sidx, var.loc));
+      signal.unpacked_dims.push_back(lang::ResolvedUnpackedDim{
+          .kind = d.kind, .left = b.left, .right = b.right, .count = b.count});
+    }
+  }
+  signal.unpacked_dims.insert(signal.unpacked_dims.end(), type.unpacked_dims.begin(),
+                              type.unpacked_dims.end());
+  type.unpacked_dims.clear();
   uint32_t total = 1;
-  for (const auto& d : var.unpacked_dims) {
-    if (!d.msb ||
-        (d.kind != lang::RangeDim::Kind::kSize && d.kind != lang::RangeDim::Kind::kRange)) {
+  for (const auto& d : signal.unpacked_dims) {
+    if ((d.kind != lang::RangeDim::Kind::kSize && d.kind != lang::RangeDim::Kind::kRange) ||
+        d.count == 0u) {
       return false;
     }
-    SVPP_ASSIGN_OR_RETURN(const auto bounds, FixedArrayBounds(d, sidx, var.loc));
-    if (bounds.count > std::numeric_limits<uint32_t>::max() / total) {
+    if (d.count > std::numeric_limits<uint32_t>::max() / total) {
       return std::unexpected(
           Error::Make(ErrorCode::kElaboration, "unpacked array bounds overflow", var.loc));
     }
-    total *= bounds.count;
-    signal.unpacked_dims.push_back(lang::ResolvedUnpackedDim{
-        .kind = d.kind, .left = bounds.left, .right = bounds.right, .count = bounds.count});
+    total *= d.count;
+  }
+  if (signal.unpacked_dims.empty()) {
+    return false;
   }
   // The SDK reports field widths per element. Give each unpacked member
   // its own storage before calculating the enclosing structure offsets.

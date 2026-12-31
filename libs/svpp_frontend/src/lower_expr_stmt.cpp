@@ -657,13 +657,13 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
             q_elem_hint = &(*owned_q_hint);
           }
         }
-        SVPP_RETURN_IF_ERROR(method_sub_id.has_value()
-                                 ? LowerOrderedCallArgs(*method_sub_id, call->args, call->arg_names,
-                                                        sidx, fb, pkg_ctx, expr.loc, mc.args,
-                                                        mc.arg_lvals, &mc.default_arg_mask)
-                                 : LowerHvlCallArgs(call->args, sidx, fb, pkg_ctx, q_elem_hint,
-                                                    mem->member == "insert", expr.loc, mc.args,
-                                                    mc.arg_lvals));
+        SVPP_RETURN_IF_ERROR(
+            (method_sub_id.has_value() && *method_sub_id < design_.subprograms.size())
+                ? LowerOrderedCallArgs(*method_sub_id, call->args, call->arg_names, sidx, fb,
+                                       pkg_ctx, expr.loc, mc.args, mc.arg_lvals,
+                                       &mc.default_arg_mask)
+                : LowerHvlCallArgs(call->args, sidx, fb, pkg_ctx, q_elem_hint,
+                                   mem->member == "insert", expr.loc, mc.args, mc.arg_lvals));
         return MakeIrStmt(std::make_unique<ir::HvlMethodCallIrStmt>(std::move(mc)), expr.loc);
       }
     }
@@ -709,45 +709,6 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
   }
 
   return MakeIrStmt(ir::NopStmt{}, expr.loc);
-}
-
-Status Lowerer::LowerHvlCallArgs(const std::vector<lang::ExprPtr>& ast_args,
-                                 std::optional<size_t> sidx, LocalFrameBuilder* fb,
-                                 const std::string& pkg_ctx, const lang::ResolvedType* elem_hint,
-                                 bool insert_shift, SourceLoc loc,
-                                 std::vector<ir::IrExprPtr>& out_args,
-                                 std::vector<std::optional<ir::IrLvalue>>& out_lvals,
-                                 std::optional<uint32_t> callee_sub_id) {
-  for (size_t ai = 0; ai < ast_args.size(); ++ai) {
-    const lang::ExprPtr& a = ast_args[ai];
-    if (a == nullptr) {
-      out_args.push_back(MakeConstU32(0u, loc));
-      out_lvals.emplace_back(std::nullopt);
-      continue;
-    }
-    const lang::ResolvedType* ah =
-        callee_sub_id.has_value() ? LookupSubprogramArgType(*callee_sub_id, ai) : nullptr;
-    if (ah == nullptr) {
-      ah = insert_shift ? (ai == 1u ? elem_hint : nullptr) : elem_hint;
-    }
-    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ae, LowerExpr(*a, sidx, fb, ah, pkg_ctx));
-    out_args.push_back(std::move(ae));
-    bool allow_const_ref = false;
-    bool writes_arg = false;
-    if (callee_sub_id.has_value() && *callee_sub_id < design_.subprograms.size()) {
-      const auto& cargs = design_.subprograms[*callee_sub_id].args;
-      if (ai < cargs.size()) {
-        allow_const_ref = (cargs[ai].dir == ir::ArgDir::kRef && cargs[ai].is_const);
-        writes_arg = (cargs[ai].dir != ir::ArgDir::kInput && !allow_const_ref);
-      }
-    }
-    if (writes_arg) {
-      SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(*a, fb, a->loc));
-    }
-    auto lv = LowerLvalue(*a, sidx, fb, allow_const_ref);
-    out_lvals.emplace_back(lv.has_value() ? std::optional(std::move(*lv)) : std::nullopt);
-  }
-  return OkStatus();
 }
 
 Result<ir::IrExprPtr> Lowerer::LowerCastExprExt(const lang::CastExpr& node,

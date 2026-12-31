@@ -2,6 +2,7 @@ add_library(
   svpp_frontend STATIC
   src/compile_driver.cpp
   src/lower_scope.cpp
+  src/lower_scope_alloc.cpp
   src/lower_port_prescan.cpp
   src/lower_port_collapse.cpp
   src/lower_net_inout.cpp
@@ -16,7 +17,9 @@ add_library(
   src/lower_system_queries.cpp
   src/lower_clocking_bind.cpp
   src/lower_clocking_expr.cpp
+  src/lower_clocking_slice_helpers.cpp
   src/lower_modport_ifarray.cpp
+  src/lower_modport_hier.cpp
   src/lower_behavior.cpp
   src/lower_behavior_sens.cpp
   src/lower_process_template.cpp
@@ -37,6 +40,7 @@ add_library(
   src/lower_crv.cpp
   src/lower_crv_resolve.cpp
   src/lower_crv_expr.cpp
+  src/lower_crv_expr_assoc.cpp
   src/lower_crv_ext.cpp
   src/lower_crv_func.cpp
   src/lower_crv_func_lhs.cpp
@@ -52,6 +56,7 @@ add_library(
   src/lower_lvalue.cpp
   src/lower_lvalue_struct.cpp
   src/lower_struct_array.cpp
+  src/lower_struct_handle.cpp
   src/lower_io_format.cpp
   src/directive_check.cpp
   src/timescale_unit.cpp
@@ -67,6 +72,7 @@ add_library(
   src/lower_types_ext.cpp
   src/lower_pattern.cpp
   src/lower_stream_ext.cpp
+  src/lower_collection_lit.cpp
   src/lower_array_methods.cpp
   src/lower_sva.cpp
   src/lower_sva_ext.cpp

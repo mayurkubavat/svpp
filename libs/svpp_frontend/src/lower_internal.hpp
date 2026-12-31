@@ -160,6 +160,42 @@ const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexce
 /// Unpacks an integral 4-state bit vector into an ASCII string (MSB-first non-zero bytes).
 std::string UnpackLogicToString(const Logic4& lv);
 
+/// Returns true iff @p hk represents a GC-traced HVL handle (excludes `kVirtualInterface` and
+/// `kFixedArrayRef`, which store `ScopeId`/`ArrayId` rather than `HvlHeap` handles).
+[[nodiscard]] constexpr bool IsGcTracedHvlKind(ir::HvlKind hk) noexcept {
+  return hk != ir::HvlKind::kNone && hk != ir::HvlKind::kVirtualInterface &&
+         hk != ir::HvlKind::kFixedArrayRef;
+}
+
+/// Returns true iff @p hk is an unpacked HVL container or string with an iterable dimension.
+[[nodiscard]] constexpr bool IsContainerHvlKind(ir::HvlKind hk) noexcept {
+  return hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
+         hk == ir::HvlKind::kAssocArray || hk == ir::HvlKind::kString;
+}
+
+/// Returns true iff @p hk is a scalar 64-bit HVL handle type (class, virtual interface, event,
+/// mailbox, semaphore, covergroup, or process).
+[[nodiscard]] constexpr bool IsScalarHandleHvlKind(ir::HvlKind hk) noexcept {
+  return hk == ir::HvlKind::kClassObject || hk == ir::HvlKind::kVirtualInterface ||
+         hk == ir::HvlKind::kEvent || hk == ir::HvlKind::kMailbox ||
+         hk == ir::HvlKind::kSemaphore || hk == ir::HvlKind::kCovergroup ||
+         hk == ir::HvlKind::kProcess;
+}
+
+/// Leaf HVL handle metadata resolved from a struct member chain's AST field declaration.
+struct StructLeafHandleInfo {
+  ir::HvlKind hvl_kind = ir::HvlKind::kNone;
+  ClassId class_id = ClassId::Invalid();
+  std::optional<uint32_t> covergroup_id;
+  std::string vif_type_name;
+};
+
+/// Recursively collects zero-based bit LSB offsets of all 64-bit embedded GC-traced HVL handle
+/// fields (strings, class/container/IPC handles, nested unpacked structs, and fixed unpacked
+/// array fields inside unpacked structs) relative to @p base_off.
+void CollectEmbeddedHandleOffsets(const lang::ResolvedType& rt, uint32_t base_off,
+                                  std::vector<uint32_t>& out);
+
 /// RAII guard pushing and restoring the thread-local active `LocalFrameBuilder`.
 class ScopedActiveLocalFrame {
  public:
@@ -552,8 +588,8 @@ class Lowerer {
   Status CheckMethodAccess(const ir::SimClassDef& cdef, std::string_view method_name,
                            SourceLoc loc) const;
   void DiscoverInstanceClassSpecs();
-  void InstantiateBareDefaultClassSpec(const lang::CompactVector<lang::ScopeSegment>& chain,
-                                       size_t ci, std::optional<size_t> sidx);
+  void InstantiateBareDefaultClassSpec(std::span<const lang::ScopeSegment> chain, size_t ci,
+                                       std::optional<size_t> sidx);
   void InstantiateNestedClassSpec(std::string_view base_name,
                                   const std::vector<lang::ClassParamArg>& ast_args);
   void ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& cls,
@@ -685,6 +721,29 @@ class Lowerer {
   uint32_t AddLocalSlot(LocalFrameBuilder& fb, std::string name, const lang::ResolvedType& rt,
                         Logic4 init, const std::vector<lang::RangeDim>& unpacked_dims = {},
                         std::optional<size_t> sidx = std::nullopt);
+  struct ClassFieldUnpackedInfo {
+    ir::HvlKind hk = ir::HvlKind::kNone;
+    bool is_array = false;
+    bool is_dyn_array = false;
+    bool key_is_str = false;
+    ClassId key_cid = ClassId::Invalid();
+    std::optional<uint32_t> key_eid;
+    uint32_t fixed_arr_sz = 0u;
+    int64_t fixed_arr_lo = 0;
+    bool fixed_arr_desc = false;
+    std::vector<ir::ClassFieldDim> fm_udims;
+    std::vector<lang::ResolvedUnpackedDim> resolved_udims;
+  };
+  [[nodiscard]] ClassFieldUnpackedInfo ResolveClassFieldUnpackedDims(
+      const lang::VarDecl& f, const lang::ResolvedType& frt, std::optional<size_t> owner_sidx,
+      size_t eval_sidx);
+  uint32_t AddTypedLocalSlot(LocalFrameBuilder& fb, std::string name, const lang::DataType& dt,
+                             const lang::CompactVector<lang::RangeDim>& var_udims,
+                             const lang::ResolvedType& rt, Logic4 init_val, uint32_t total_udims,
+                             std::optional<size_t> sidx);
+  uint32_t AddBlockLocalSlot(LocalFrameBuilder& fb, const lang::VarDecl& lv,
+                             const lang::ResolvedType& lrt, uint32_t total_udims,
+                             std::optional<size_t> sidx);
   ir::HvlKind ClassifyHvlKind(const lang::ResolvedType& rt,
                               const std::vector<lang::ResolvedUnpackedDim>& udims,
                               std::optional<size_t> sidx = std::nullopt) const;
@@ -744,6 +803,41 @@ class Lowerer {
                                 bool* non_lvalue_fallback = nullptr);
   Status RegisterAllClockingBlocksEnhanced();
   void PopulateInstanceArrays(size_t ctx_idx, const lang::ElaboratedInstance& inst);
+  struct ResolvedInstanceArrayBase {
+    size_t owner_sidx = 0u;
+    const InstanceArrayCtx* array = nullptr;
+    std::string key;
+    std::string modport;
+  };
+  struct ResolvedIfaceTarget {
+    std::optional<size_t> scope_idx;
+    std::optional<InstanceArrayCtx> dyn_array;
+    const lang::Expr* dyn_index_expr = nullptr;
+    size_t owner_sidx = 0u;
+    std::string key;
+    std::string modport;
+    std::string oob_error;
+  };
+  struct PendingInterfacePort {
+    size_t ctx_idx = 0u;
+    size_t parent_ctx_idx = 0u;
+    const lang::ElaboratedSignal* port = nullptr;
+    const lang::Expr* conn_expr = nullptr;
+    const lang::GenerateContext* gen_ctx = nullptr;
+    bool is_explicit_iface = false;
+  };
+  [[nodiscard]] bool IsHierHeadShadowedFull(const std::string& head, std::optional<size_t> sidx,
+                                            const LocalFrameBuilder* fb,
+                                            bool ignore_implicit_nets = false) const;
+  [[nodiscard]] std::optional<ResolvedInstanceArrayBase> ResolveInstanceArrayBase(
+      const lang::Expr& base_expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<ResolvedIfaceTarget> ResolveHierarchicalIfaceExpr(
+      const lang::Expr& expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+      bool allow_modport_suffix = true, bool require_interface = true) const;
+  bool DeferInterfacePortIfEligible(size_t ctx_idx, size_t parent_ctx_idx,
+                                    const lang::ElaboratedSignal& port, const lang::Expr* conn_expr,
+                                    const lang::GenerateContext* gen_ctx);
+  void ResolveDeferredInterfacePorts();
   bool TryBindInterfacePort(size_t ctx_idx, size_t parent_ctx_idx,
                             const lang::ElaboratedSignal& port, const lang::Expr* conn_expr);
   [[nodiscard]] Status ValidateModportAccess(std::string_view iface_name,
@@ -870,6 +964,15 @@ class Lowerer {
   [[nodiscard]] static bool IsProcessScopeIdent(const lang::IdentExpr& id) noexcept;
   [[nodiscard]] static std::optional<int64_t> LookupProcessStateEnum(
       const lang::IdentExpr& id) noexcept;
+  struct ClockingStructRoot {
+    const lang::Expr* root_expr = nullptr;
+    const lang::ResolvedType* root_rt = nullptr;
+    size_t chain_start = 0u;
+  };
+  [[nodiscard]] std::optional<ClockingStructRoot> ResolveClockingStructRoot(
+      const lang::Expr* cur, std::span<const lang::Expr* const> nodes,
+      std::span<const std::string_view> chain, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb) const;
   std::optional<StructFieldChain> TryResolveStructMemberChain(const lang::Expr& expr,
                                                               std::optional<size_t> sidx,
                                                               const LocalFrameBuilder* fb) const;
@@ -881,14 +984,44 @@ class Lowerer {
   Result<ir::IrExprPtr> LowerStructMemberChainRead(StructFieldChain chain,
                                                    std::optional<size_t> sidx,
                                                    LocalFrameBuilder* fb,
-                                                   const std::string& pkg_ctx, SourceLoc loc);
+                                                   const std::string& pkg_ctx, SourceLoc loc,
+                                                   const lang::Expr* leaf_expr = nullptr);
   Result<ir::IrLvalue> LowerStructMemberChainLval(const StructFieldChain& chain,
                                                   std::optional<size_t> sidx, LocalFrameBuilder* fb,
-                                                  SourceLoc loc, bool allow_const_ref);
+                                                  SourceLoc loc, bool allow_const_ref,
+                                                  const lang::Expr* leaf_expr = nullptr);
+  [[nodiscard]] const lang::DataType* ChaseTypedefAst(const lang::DataType* dt,
+                                                      std::string& cur_pkg,
+                                                      std::optional<size_t>& eff_sidx,
+                                                      const LocalFrameBuilder* fb) const;
+  [[nodiscard]] bool HasInnerNonPackageBinding(const lang::IdentExpr& id,
+                                               std::optional<size_t> sidx,
+                                               const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<ClassId> ResolveArrayElemClassId(ArrayId aid,
+                                                               const lang::ResolvedType* elem,
+                                                               std::optional<size_t> sidx) const;
+  void PopulateIndexedNewContainerMeta(const ir::IrLvalue& lhs, const lang::Expr& lhs_ast,
+                                       std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+                                       ir::HvlNewIrExpr& hn) const;
+  [[nodiscard]] StructLeafHandleInfo ResolveStructChainLeafHandle(
+      const lang::Expr& expr, const StructFieldChain& chain, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb) const;
+  void CollectStructHandleOffsets(const lang::DataType* ast_dt, const lang::ResolvedType& rt,
+                                  std::optional<size_t> sidx, std::string_view var_name,
+                                  std::vector<uint32_t>& out) const;
+  [[nodiscard]] const ir::SimClassDef* ResolveIndexExprClassDef(const lang::IndexExpr& idx,
+                                                                std::optional<size_t> sidx,
+                                                                const LocalFrameBuilder* fb) const;
+  void BindFixedScalarHandleSignal(ir::SimSignal& signal, const lang::RangeDim& dim, size_t sidx);
   std::optional<Result<ir::IrExprPtr>> TryLowerStructFieldIndexRead(const lang::Expr& expr,
                                                                     std::optional<size_t> sidx,
                                                                     LocalFrameBuilder* fb,
                                                                     const std::string& pkg_ctx);
+  std::optional<Result<ir::IrExprPtr>> TryLowerStructContainerIndexRead(const lang::Expr& expr,
+                                                                        const lang::IndexExpr& node,
+                                                                        std::optional<size_t> sidx,
+                                                                        LocalFrameBuilder* fb,
+                                                                        const std::string& pkg_ctx);
   std::optional<Result<ir::IrLvalue>> TryLowerStructFieldIndexLval(const lang::Expr& expr,
                                                                    std::optional<size_t> sidx,
                                                                    LocalFrameBuilder* fb,
@@ -937,7 +1070,7 @@ class Lowerer {
                                const LocalFrameBuilder& fb, const std::string& pkg_ctx);
   const lang::ResolvedType* InferLhsStructType(const lang::Expr& lhs, std::optional<size_t> sidx,
                                                const LocalFrameBuilder* fb) const;
-  const lang::ResolvedType* LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx) const;
+  const lang::ResolvedType* LookupSubprogramArgType(uint32_t sub_id, size_t arg_idx);
   Result<ir::IrLvalue> LowerLvalue(const lang::Expr& expr, std::optional<size_t> sidx,
                                    LocalFrameBuilder* fb, bool allow_const_ref = false);
   void ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t new_width,
@@ -1011,7 +1144,19 @@ class Lowerer {
                                                         std::optional<size_t> sidx,
                                                         LocalFrameBuilder* fb,
                                                         const std::string& pkg_ctx, SourceLoc loc);
+  [[nodiscard]] lang::ResolvedUnpackedDim ResolveUnpackedRangeDim(
+      const lang::RangeDim& d, size_t eval_sidx, const LocalFrameBuilder* fb = nullptr) const;
   static bool IsCollectionLiteral(const lang::Expr& expr, ir::HvlKind kind);
+  Status PopulateCollectionLitPattern(ir::CollectionLitIrExpr& clit,
+                                      const lang::AssignPatternExpr& pat,
+                                      const lang::ResolvedUnpackedDim* this_dim,
+                                      const lang::ResolvedType* elem_hint,
+                                      std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                      const std::string& pkg_ctx, SourceLoc loc);
+  Result<ir::IrExprPtr> LowerAssignPatternExpr(const lang::AssignPatternExpr& node,
+                                               const lang::ResolvedType* struct_hint,
+                                               std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                               const std::string& pkg_ctx, SourceLoc loc);
   Result<ir::IrExprPtr> LowerCollectionLiteral(const lang::Expr& expr, const ir::IrLvalue& lhs,
                                                std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                                const std::string& pkg_ctx, SourceLoc loc,
@@ -1029,6 +1174,20 @@ class Lowerer {
   bool PopulateStructFieldCollectionLit(const lang::Expr& lhs_ast, std::optional<size_t> sidx,
                                         const LocalFrameBuilder* fb, ir::CollectionLitIrExpr& clit,
                                         lang::ResolvedType& elem_rt_out);
+  struct FormalDefaultArg {
+    const lang::Expr* expr = nullptr;
+    const PendingSubprogram* owner_ps = nullptr;
+  };
+  [[nodiscard]] const PendingSubprogram* FindSubprogramMeta(uint32_t sub_id) const;
+  [[nodiscard]] FormalDefaultArg FindFormalDefaultArg(uint32_t sub_id,
+                                                      const PendingSubprogram* callee_ps,
+                                                      size_t arg_idx) const;
+  [[nodiscard]] std::optional<lang::ResolvedType> ResolveFormalCollectionArgHint(
+      uint32_t sub_id, const PendingSubprogram* callee_ps, size_t arg_idx);
+  Result<ir::IrExprPtr> MaybeMarshalFixedArrayCallArg(uint32_t sub_id,
+                                                      const PendingSubprogram* callee_ps,
+                                                      size_t arg_idx, ir::IrExprPtr lowered_arg,
+                                                      SourceLoc loc);
   Result<ir::IrExprPtr> LowerCastExprExt(const lang::CastExpr& node, std::optional<size_t> sidx,
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                          SourceLoc loc);
@@ -1070,6 +1229,12 @@ class Lowerer {
   Result<ir::IrExprPtr> LowerPackedBitSelect(const lang::IndexExpr& node,
                                              std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                              const std::string& pkg_ctx, SourceLoc loc);
+  [[nodiscard]] bool IsSliceableHvlCollection(const lang::Expr& ast_base, const ir::IrExpr& ir_base,
+                                              std::optional<size_t> sidx,
+                                              const LocalFrameBuilder* fb) const;
+  [[nodiscard]] bool TryExtractFixedRangeDim(const lang::RangeDim& ud, size_t eval_sidx,
+                                             uint32_t& out_size, int64_t& out_lo,
+                                             bool& out_desc) const;
   Result<ir::IrExprPtr> LowerPackedSliceExpr(const lang::SliceExpr& node,
                                              std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                              const std::string& pkg_ctx, SourceLoc loc);
@@ -1161,6 +1326,12 @@ class Lowerer {
                                                             const lang::ResolvedType& rt,
                                                             std::optional<size_t> sidx,
                                                             std::string_view var_name) const;
+  struct TypedefUnpackedDimsResult {
+    const lang::CompactVector<lang::RangeDim>* dims = nullptr;
+    std::string defining_pkg;
+  };
+  [[nodiscard]] TypedefUnpackedDimsResult LookupTypedefUnpackedDimsWithPkg(
+      const lang::DataType& dt, std::optional<size_t> sidx) const;
   [[nodiscard]] const lang::CompactVector<lang::RangeDim>* LookupTypedefUnpackedDims(
       const lang::DataType& dt, std::optional<size_t> sidx) const;
   [[nodiscard]] const lang::CompactVector<lang::RangeDim>* EffectiveUnpackedDims(
@@ -1263,6 +1434,9 @@ class Lowerer {
   Result<int64_t> EvalStaticI64(const lang::Expr& e, size_t sidx,
                                 const LocalFrameBuilder* fb = nullptr) const;
   uint32_t QueueCapacity(std::span<const lang::RangeDim> dims, size_t sidx) const;
+  uint32_t OuterQueueCapacity(const lang::DataType& dt,
+                              const lang::CompactVector<lang::RangeDim>& var_udims,
+                              std::optional<size_t> sidx) const;
   uint32_t InnerQueueCapacity(const lang::DataType& dt,
                               const lang::CompactVector<lang::RangeDim>& var_udims,
                               std::optional<size_t> sidx) const;
@@ -1283,6 +1457,16 @@ class Lowerer {
                                                         SourceLoc loc) const;
   void RegisterGlobalVars(std::span<const lang::ModuleItem> unit_items,
                           std::span<const lang::Token> tokens);
+  void RegisterPackageVarItems(const std::string& pname, std::span<const lang::ModuleItem> items,
+                               ScopeId root_scope);
+  [[nodiscard]] std::optional<SignalId> LookupPackageGlobalSignal(const lang::IdentExpr& id,
+                                                                  std::optional<size_t> sidx,
+                                                                  const LocalFrameBuilder* fb,
+                                                                  SourceLoc loc) const;
+  [[nodiscard]] std::optional<ArrayId> LookupPackageArray(const lang::IdentExpr& id,
+                                                          std::optional<size_t> sidx,
+                                                          const LocalFrameBuilder* fb) const;
+  [[nodiscard]] const lang::ResolvedType* FindPkgSignalType(SignalId sid) const;
   [[nodiscard]] std::optional<SignalId> LookupUnitVariable(const lang::IdentExpr& id,
                                                            SourceLoc use) const;
   [[nodiscard]] std::optional<ir::IrLvalue> TryLowerPackageVarLval(const lang::IdentExpr& id,
@@ -1293,7 +1477,8 @@ class Lowerer {
                           const lang::ResolvedType* elem_hint, bool insert_shift, SourceLoc loc,
                           std::vector<ir::IrExprPtr>& out_args,
                           std::vector<std::optional<ir::IrLvalue>>& out_lvals,
-                          std::optional<uint32_t> callee_sub_id = std::nullopt);
+                          std::optional<uint32_t> callee_sub_id = std::nullopt,
+                          const lang::CompactVector<std::string>* arg_names = nullptr);
   [[nodiscard]] const lang::GenerateContext* ActiveGenCtxForScope(size_t sidx) const noexcept;
   [[nodiscard]] ScopeBinding LookupScopeBinding(size_t sidx, const std::string& name) const;
   [[nodiscard]] std::optional<SignalId> LookupScopeSignal(size_t sidx,
@@ -1374,6 +1559,7 @@ class Lowerer {
   std::vector<ScopeContext> scopes_;
   std::unordered_map<const lang::ElaboratedInstance*, size_t> scope_by_elab_;
   std::vector<size_t> root_scope_indices_;
+  std::vector<PendingInterfacePort> deferred_iface_ports_;
   /// Active function/task/block-local `import pkg::*;` list (set via RAII guard).
   mutable const std::vector<lang::ImportDecl>* active_local_imports_ = nullptr;
   std::unordered_map<std::string, size_t> iface_scope_by_module_;
@@ -1416,10 +1602,18 @@ class Lowerer {
   std::unordered_map<std::string, std::unordered_map<std::string, uint32_t>> pkg_subprograms_;
   std::unordered_map<std::string, lang::ConstValue> unit_params_;
   std::unordered_map<std::string, std::unordered_map<std::string, SignalId>> pkg_signals_;
+  std::unordered_map<uint32_t, const lang::ResolvedType*> pkg_signal_types_;
+  std::unordered_map<uint32_t, uint32_t> sig_unpacked_dim_count_;
+  std::unordered_map<uint32_t, std::pair<const lang::DataType*, std::string>> pkg_var_ast_types_;
+  std::unordered_map<std::string, std::unordered_map<std::string, ArrayId>> pkg_arrays_;
+  std::unordered_map<uint32_t, const lang::ResolvedType*> pkg_array_elem_types_;
+  std::unordered_map<uint32_t, std::pair<const lang::DataType*, std::string>> pkg_array_ast_types_;
   std::vector<PendingGlobalInit> global_inits_;
   std::set<std::array<uint32_t, 5>> early_unit_uses_;
   std::unordered_map<std::string, uint32_t> unit_subprograms_;
   std::vector<PendingSubprogram> pending_subprograms_;
+  std::unordered_map<uint32_t, PendingSubprogram> pure_subprogram_meta_;
+  std::unordered_map<uint32_t, const lang::SubprogramDecl*> extern_method_proto_;
   std::vector<SynthesizedCtor> synthesized_ctors_;
   mutable std::unordered_map<std::string, lang::ResolvedType> block_typedefs_;
   std::span<const lang::ModuleItem> unit_items_;

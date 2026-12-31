@@ -62,6 +62,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     Logic4 init = s.init_val;
     std::vector<uint32_t> elem_offs = s.embedded_handle_offsets;
     const std::vector<ir::HvlKind>& elem_kinds = s.embedded_handle_kinds;
+    const bool elem_is_h = s.class_id.IsValid() || detail::IsGcTracedHvlKind(s.hvl_elem_kind);
     if (elem_offs.empty()) {
       if (const auto sfields = s.StructFields(); !sfields.empty()) {
         for (const ir::StructFieldInfo& sf : sfields) {
@@ -77,29 +78,30 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
       init = Logic4::FromU64(
           64,
           impl_->hvl_heap.AllocQueue(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string,
-                                     s.queue_capacity,
-                                     s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone,
-                                     elem_offs, s.elem_queue_capacity, s.hvl_elem_kind, elem_kinds),
+                                     s.queue_capacity, elem_is_h, elem_offs, s.elem_queue_capacity,
+                                     s.hvl_elem_kind, elem_kinds, s.hvl_elem_four_state),
           false);
     } else if (s.hvl_kind == ir::HvlKind::kDynArray) {
       const bool outer_4s = (s.hvl_elem_kind != ir::HvlKind::kNone) ? false : s.hvl_elem_four_state;
+      const uint32_t dh = impl_->hvl_heap.AllocDynArray(
+          s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string, s.fixed_array_size, outer_4s,
+          s.fixed_array_lo, s.fixed_array_descending, elem_is_h, elem_offs, s.elem_queue_capacity,
+          s.hvl_elem_kind, elem_kinds);
+      if (s.fixed_array_size > 0u && s.hvl_elem_kind == ir::HvlKind::kEvent) {
+        detail::InitFixedEventDynArray(impl_->hvl_heap, dh);
+      }
+      init = Logic4::FromU64(64, dh, false);
+    } else if (s.hvl_kind == ir::HvlKind::kAssocArray) {
+      const bool leaf_h = s.class_id.IsValid() || s.covergroup_id.has_value();
       init = Logic4::FromU64(
           64,
-          impl_->hvl_heap.AllocDynArray(
-              s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string, s.fixed_array_size,
-              outer_4s, s.fixed_array_lo, s.fixed_array_descending,
-              s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone, elem_offs,
-              s.elem_queue_capacity, s.hvl_elem_kind, elem_kinds),
+          impl_->hvl_heap.AllocAssocArray(
+              s.hvl_elem_width, s.hvl_elem_signed, s.hvl_key_is_string, elem_is_h,
+              s.hvl_key_class_id.IsValid(), elem_offs, s.hvl_elem_is_string, s.elem_queue_capacity,
+              s.hvl_elem_kind, elem_kinds, s.hvl_key_width, s.hvl_key_signed,
+              s.hvl_elem_four_state, std::nullopt, s.fixed_array_size, s.fixed_array_lo,
+              s.fixed_array_descending, leaf_h),
           false);
-    } else if (s.hvl_kind == ir::HvlKind::kAssocArray) {
-      init = Logic4::FromU64(64,
-                             impl_->hvl_heap.AllocAssocArray(
-                                 s.hvl_elem_width, s.hvl_elem_signed, s.hvl_key_is_string,
-                                 s.class_id.IsValid() || s.hvl_elem_kind != ir::HvlKind::kNone,
-                                 s.hvl_key_class_id.IsValid(), elem_offs, s.hvl_elem_is_string,
-                                 s.elem_queue_capacity, s.hvl_elem_kind, elem_kinds,
-                                 s.hvl_key_width, s.hvl_key_signed, s.hvl_elem_four_state),
-                             false);
     }
     const SignalId sid = state_.AddSignal(s.width, s.is_signed, s.four_state, init);
     if (!sid.IsValid() || sid.Index() != i) {
@@ -135,6 +137,12 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
                       fmt::format("StateBuffer failed allocating unpacked array '{}' ({} x {}-bit)",
                                   a.full_path, a.total_elems, a.elem_width));
       return;
+    }
+    if (a.hvl_elem_kind == ir::HvlKind::kEvent) {
+      for (uint32_t ei = 0u; ei < a.total_elems; ++ei) {
+        (void)state_.WriteArrayElem(aid, ei,
+                                    Logic4::FromU64(64, impl_->hvl_heap.AllocEvent(), false));
+      }
     }
   }
   if (state_.SignalCount() != design_.signals.size() ||
@@ -312,7 +320,7 @@ Status Kernel::Impl::EnsureInitialized() {
   // `always`, or static-edge pre-arming, suppressing event generation while they run.
   bool ran_any_var_init = false;
   for (const ir::SimProcess& proc : design.processes) {
-    if (proc.is_var_init && proc.body != nullptr) {
+    if (proc.is_var_init && design.ProcessBody(proc) != nullptr) {
       ran_any_var_init = true;
       break;
     }
@@ -322,11 +330,12 @@ Status Kernel::Impl::EnsureInitialized() {
     Status init_st = OkStatus();
     for (size_t i = 0; i < design.processes.size(); ++i) {
       const ir::SimProcess& proc = design.processes[i];
-      if (!proc.is_var_init || proc.body == nullptr) {
+      const ir::IrStmt* pbody = design.ProcessBody(proc);
+      if (!proc.is_var_init || pbody == nullptr) {
         continue;
       }
       ProcRuntime& pr = procs[i];
-      pr.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = proc.body.get()});
+      pr.frames.push_back(ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = pbody});
       init_st = RunProceduralProcess(design, state, proc.id, owner_kernel_->now_,
                                      owner_kernel_->options_.work_dir);
       if (!init_st.has_value() || runtime_error.has_value() || ShouldHaltExecution()) {

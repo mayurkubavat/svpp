@@ -729,6 +729,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNewDynArray(const ir::SimDesign& desi
   std::vector<HvlValue> init_elems;
   uint32_t elem_w = ne.elem_width;
   bool elem_sg = ne.elem_signed;
+  bool elem_4s = false;
   bool elem_str = ne.elem_is_string;
   bool elem_is_h = ne.elem_is_handle;
   ir::HvlKind elem_k = ne.elem_kind;
@@ -742,6 +743,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNewDynArray(const ir::SimDesign& desi
       init_elems.assign(s->elems.begin(), s->elems.end());
       elem_w = s->elem_width;
       elem_sg = s->elem_signed;
+      elem_4s = s->elem_four_state;
       elem_str = s->elem_string;
       elem_is_h = s->elem_is_handle;
       if (elem_k == ir::HvlKind::kNone)
@@ -758,7 +760,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNewDynArray(const ir::SimDesign& desi
     else if (const auto* src_q = hvl_heap.GetQueue(src_h); src_q != nullptr)
       copy_meta(src_q);
   }
-  const uint32_t h = hvl_heap.AllocDynArray(elem_w, elem_sg, elem_str, 0u, false, 0, false,
+  const uint32_t h = hvl_heap.AllocDynArray(elem_w, elem_sg, elem_str, 0u, elem_4s, 0, false,
                                             elem_is_h, elem_hoffs, elem_max_b, elem_k, elem_hkinds);
   if (h == 0u) {
     hvl_heap.ReleaseBytes(elem_bytes);
@@ -777,8 +779,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNewDynArray(const ir::SimDesign& desi
   const HvlValue def_fill =
       elem_is_h ? HvlValue::FromHandle(0)
                 : (elem_str ? HvlValue::FromString({})
-                            : HvlValue::FromLogic(
-                                  ne.elem_default_val.value_or(Logic4::Zero(elem_w, elem_sg))));
+                            : HvlValue::FromLogic(ne.elem_default_val.value_or(
+                                  elem_4s ? Logic4::AllX(elem_w, elem_sg)
+                                          : Logic4::Zero(elem_w, elem_sg))));
   if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
     da->elems.resize(sz, def_fill);
     for (size_t ci = 0; ci < copy_n; ++ci)

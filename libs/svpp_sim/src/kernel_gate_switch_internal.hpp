@@ -55,6 +55,10 @@ class GateSwitchEngine {
   [[nodiscard]] std::optional<ir::StrengthBit> GetSignalBitStrength(
       SignalId sig, uint32_t bit = 0) const noexcept;
 
+  /// Appends all `SignalId`s referenced by active gate/switch/pull/alias/strength/trireg/delay
+  /// topology into @p out (deduplicated).
+  void CollectHookedSignals(std::vector<SignalId>& out) const;
+
   // Live VPI delay reflection & mutation (IEEE 1800-2023 §38.17 / §38.28).
   struct PrimitiveDelayView {
     ScopeId scope = ScopeId::Invalid();

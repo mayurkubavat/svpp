@@ -683,6 +683,290 @@ endmodule
   EXPECT_TRUE(compiled.diagnostics.HasErrors());
 }
 
+TEST(UvmTbLoweringTest, StructPackedFieldForeachInModuleAndClassMethod) {
+  constexpr std::string_view kSv = R"(
+typedef struct packed {
+  logic [7:0] vec_field;
+  logic [7:4] hi_nib;
+  logic [0:3] asc_nib;
+} pkt_t;
+
+class struct_foreach_c;
+  pkt_t cls_s;
+
+  function automatic int inspect(pkt_t arg_s);
+    pkt_t loc_s;
+    int arg_iters = 0, arg_mask = 0;
+    int loc_iters = 0, loc_mask = 0;
+    int cls_iters = 0, cls_mask = 0;
+    loc_s = arg_s;
+    foreach (arg_s.vec_field[i]) begin
+      arg_iters++;
+      if (arg_s.vec_field[i]) arg_mask |= (1 << i);
+    end
+    foreach (loc_s.hi_nib[i]) begin
+      loc_iters++;
+      if (loc_s.hi_nib[i]) loc_mask |= (1 << i);
+    end
+    foreach (cls_s.vec_field[i]) begin
+      cls_iters++;
+      if (cls_s.vec_field[i]) cls_mask |= (1 << i);
+    end
+    $display("CLS=%0d:%0d,%0d:%0d,%0d:%0d",
+             arg_iters, arg_mask, loc_iters, loc_mask, cls_iters, cls_mask);
+    return arg_iters + loc_iters + cls_iters;
+  endfunction
+endclass
+
+typedef struct_foreach_c alias_c;
+
+module top;
+  pkt_t mod_s;
+  initial begin
+    struct_foreach_c obj;
+    alias_c h;
+    automatic int mod_iters = 0, mod_pop = 0, mod_mask = 0;
+    automatic int hi_ord = 0, hi_mask = 0;
+    automatic int asc_ord = 0, asc_mask = 0;
+    automatic int ext_iters = 0, ext_mask = 0;
+    automatic int alias_iters = 0, alias_mask = 0;
+    automatic int cls_tot = 0;
+
+    mod_s.vec_field = 8'hB2;
+    mod_s.hi_nib    = 4'b1010;
+    mod_s.asc_nib   = 4'b1001;
+
+    foreach (mod_s.vec_field[i]) begin
+      mod_iters++;
+      if (mod_s.vec_field[i]) begin
+        mod_pop++;
+        mod_mask |= (1 << i);
+      end
+    end
+    foreach (mod_s.hi_nib[i]) begin
+      hi_ord = hi_ord * 10 + i;
+      if (mod_s.hi_nib[i]) hi_mask |= (1 << i);
+    end
+    foreach (mod_s.asc_nib[i]) begin
+      asc_ord = asc_ord * 10 + i;
+      if (mod_s.asc_nib[i]) asc_mask |= (1 << i);
+    end
+
+    obj = new();
+    obj.cls_s.vec_field = 8'h5A;
+    obj.cls_s.hi_nib    = 4'b0110;
+    obj.cls_s.asc_nib   = 4'b0000;
+    cls_tot = obj.inspect(mod_s);
+
+    foreach (obj.cls_s.hi_nib[k]) begin
+      ext_iters++;
+      if (obj.cls_s.hi_nib[k]) ext_mask |= (1 << k);
+    end
+
+    h = obj;
+    foreach (h.cls_s.hi_nib[k]) begin
+      alias_iters++;
+      if (h.cls_s.hi_nib[k]) alias_mask |= (1 << k);
+    end
+
+    $display("MOD=%0d:%0d:%0d HI=%0d:%0d ASC=%0d:%0d EXT=%0d:%0d AL=%0d:%0d TOT=%0d",
+             mod_iters, mod_pop, mod_mask, hi_ord, hi_mask,
+             asc_ord, asc_mask, ext_iters, ext_mask, alias_iters, alias_mask, cls_tot);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("struct_packed_foreach.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text,
+            "CLS=8:178,4:160,8:90\n"
+            "MOD=8:4:178 HI=7654:160 ASC=123:9 EXT=4:96 AL=4:96 TOT=20\n");
+}
+
+TEST(UvmTbLoweringTest, UnpackedStructArrayAndNestedChainForeach) {
+  constexpr std::string_view kSv = R"(
+typedef struct packed {
+  logic [7:0] vec;
+  logic [3:0] tag;
+} inner_pkt_t;
+
+typedef struct {
+  logic [7:0] arr_field [4];
+  int         rng_field [2:4];
+  inner_pkt_t inner;
+} outer_u_t;
+
+module top;
+  outer_u_t outer;
+
+  function automatic int sum_struct_arg(outer_u_t s);
+    int acc = 0;
+    foreach (s.arr_field[i]) acc += int'(s.arr_field[i]);
+    foreach (s.inner.vec[b]) if (s.inner.vec[b]) acc += (1 << b);
+    return acc;
+  endfunction
+
+  initial begin
+    automatic int arr_iters = 0, arr_sum = 0;
+    automatic int rng_iters = 0, rng_ord = 0, rng_sum = 0;
+    automatic int nested_iters = 0, nested_mask = 0;
+    automatic int sub_iters = 0, sub_mask = 0;
+    automatic int fn_res = 0;
+
+    outer.arr_field[0] = 8'd10;
+    outer.arr_field[1] = 8'd20;
+    outer.arr_field[2] = 8'd30;
+    outer.arr_field[3] = 8'd40;
+    outer.rng_field[2] = 5;
+    outer.rng_field[3] = 7;
+    outer.rng_field[4] = 9;
+    outer.inner.vec    = 8'hC3;
+    outer.inner.tag    = 4'h5;
+
+    foreach (outer.arr_field[i]) begin
+      arr_iters++;
+      arr_sum += int'(outer.arr_field[i]);
+    end
+    foreach (outer.rng_field[i]) begin
+      rng_iters++;
+      rng_ord = rng_ord * 10 + i;
+      rng_sum += outer.rng_field[i];
+    end
+    foreach (outer.inner.vec[b]) begin
+      nested_iters++;
+      if (outer.inner.vec[b]) nested_mask |= (1 << b);
+    end
+    foreach (outer.arr_field[1][b]) begin
+      sub_iters++;
+      if (outer.arr_field[1][b]) sub_mask |= (1 << b);
+    end
+    fn_res = sum_struct_arg(outer);
+
+    $display("ARR=%0d:%0d RNG=%0d:%0d:%0d NEST=%0d:%0d SUB=%0d:%0d FN=%0d",
+             arr_iters, arr_sum, rng_iters, rng_ord, rng_sum,
+             nested_iters, nested_mask, sub_iters, sub_mask, fn_res);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("unpacked_struct_foreach.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "ARR=4:100 RNG=3:234:21 NEST=8:195 SUB=8:20 FN=295\n");
+}
+
+TEST(UvmTbLoweringTest, SubIndexedPackedVectorAndHierSignalForeach) {
+  constexpr std::string_view kSv = R"(
+typedef struct packed {
+  logic [1:0][7:4] lanes;
+} lane_s_t;
+
+typedef struct packed {
+  logic [3:0] hi;
+  logic [3:0] lo;
+} byte_pair_t;
+
+typedef struct packed {
+  byte_pair_t [1:0] subs;
+  logic [3:0]       tag;
+} wrap_subs_t;
+
+module sub_mod;
+  logic [1:0][7:4] mat;
+endmodule
+
+module top;
+  sub_mod u_sub();
+  lane_s_t ls;
+  wrap_subs_t ws;
+  logic [7:4] nib;
+
+  initial begin
+    automatic int sub1_iters = 0, sub1_ord = 0, sub1_mask = 0;
+    automatic int mat2d_iters = 0, mat2d_ones = 0;
+    automatic int ls_iters = 0, ls_ord = 0, ls_mask = 0;
+    automatic int nib_iters = 0, nib_mask = 0;
+    automatic int ws_iters = 0, ws_ord = 0, ws_sum = 0;
+    automatic int ws2d_iters = 0, ws2d_ones = 0;
+    automatic int ws1_iters = 0, ws1_mask = 0;
+
+    u_sub.mat[0] = 4'b1010;
+    u_sub.mat[1] = 4'b1100;
+    ls.lanes[0]  = 4'b0011;
+    ls.lanes[1]  = 4'b1010;
+    ws.subs[0]   = 8'h3C;
+    ws.subs[1]   = 8'hA5;
+    ws.tag       = 4'h9;
+    nib          = 4'b1001;
+
+    foreach (u_sub.mat[1][i]) begin
+      sub1_iters++;
+      sub1_ord = sub1_ord * 10 + i;
+      if (u_sub.mat[1][i]) sub1_mask |= (1 << i);
+    end
+    foreach (u_sub.mat[r, c]) begin
+      mat2d_iters++;
+      if (u_sub.mat[r][c]) mat2d_ones++;
+    end
+    foreach (ls.lanes[1][i]) begin
+      ls_iters++;
+      ls_ord = ls_ord * 10 + i;
+      if (ls.lanes[1][i]) ls_mask |= (1 << i);
+    end
+    foreach (nib[i]) begin
+      nib_iters++;
+      if (nib[i]) nib_mask |= (1 << i);
+    end
+    foreach (ws.subs[i]) begin
+      ws_iters++;
+      ws_ord = ws_ord * 10 + i;
+      ws_sum += int'(ws.subs[i]);
+    end
+    foreach (ws.subs[i, b]) begin
+      ws2d_iters++;
+      if (ws.subs[i][b]) ws2d_ones++;
+    end
+    foreach (ws.subs[1][b]) begin
+      ws1_iters++;
+      if (ws.subs[1][b]) ws1_mask |= (1 << b);
+    end
+
+    $display("SUB1=%0d:%0d:%0d MAT2D=%0d:%0d LS=%0d:%0d:%0d NIB=%0d:%0d",
+             sub1_iters, sub1_ord, sub1_mask, mat2d_iters, mat2d_ones,
+             ls_iters, ls_ord, ls_mask, nib_iters, nib_mask);
+    $display("WS=%0d:%0d:%0d WS2D=%0d:%0d WS1=%0d:%0d",
+             ws_iters, ws_ord, ws_sum, ws2d_iters, ws2d_ones, ws1_iters, ws1_mask);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("sliced_packed_foreach.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text,
+            "SUB1=4:7654:192 MAT2D=8:4 LS=4:7654:160 NIB=4:144\n"
+            "WS=2:10:225 WS2D=16:8 WS1=8:165\n");
+}
+
 #ifdef SVPP_HAS_FC4SC
 TEST(UvmTbLoweringTest, CoverpointClassMethodInferredAutoBinWidth) {
   constexpr std::string_view kSv = R"(

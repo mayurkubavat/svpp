@@ -84,8 +84,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 BindLocalEnumLiterals(lrt, fb);
               }
               fb->static_arrays.erase(lv.name);
-              if (sidx && !lv.unpacked_dims.empty() &&
-                  (!lrt.struct_fields.empty() || lv.unpacked_dims.size() >= 2u) &&
+              const uint32_t lv_udims = total_udims(lv.type, lv.unpacked_dims, lrt);
+              if (sidx && lv_udims > 0u && (!lrt.struct_fields.empty() || lv_udims >= 2u) &&
                   !lv.is_automatic && !fb->subprogram) {
                 SVPP_ASSIGN_OR_RETURN(bool bound, BindBlockArray(lv, lrt, *sidx, *fb, blk));
                 if (bound) {
@@ -93,7 +93,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                   continue;
                 }
               }
-              if (lv.is_static && lv.unpacked_dims.empty() &&
+              if (lv.is_static && lv_udims == 0u &&
                   ClassifyHvlKind(lrt, {}, sidx) == ir::HvlKind::kNone) {
                 const SignalId ssid(static_cast<uint32_t>(design_.signals.size()));
                 Logic4 init_val = ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name);
@@ -114,6 +114,21 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 const ScopeId owner_scope = sidx.has_value() ? scopes_[*sidx].scope_id : ScopeId(0);
                 const std::string spath =
                     fmt::format("__blk_static_{}_{}", design_.signals.size(), lv.name);
+                std::vector<uint32_t> emb_offs;
+                std::vector<ir::HvlKind> emb_kinds;
+                CollectStructHandleOffsets(&lv.type, lrt, sidx, lv.name, emb_offs);
+                if (!emb_offs.empty() && !lrt.struct_fields.empty()) {
+                  std::vector<uint32_t> raw_offs;
+                  std::vector<ir::HvlKind> raw_kinds;
+                  CollectEmbeddedStructHandles(lrt.struct_fields, 0u, raw_offs, raw_kinds);
+                  emb_kinds.assign(emb_offs.size(), ir::HvlKind::kNone);
+                  for (size_t i = 0u; i < emb_offs.size(); ++i)
+                    for (size_t j = 0u; j < raw_offs.size() && j < raw_kinds.size(); ++j)
+                      if (raw_offs[j] == emb_offs[i]) {
+                        emb_kinds[i] = raw_kinds[j];
+                        break;
+                      }
+                }
                 design_.signals.push_back(ir::SimSignal{
                     .id = ssid,
                     .scope = owner_scope,
@@ -130,9 +145,14 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                     .is_inout = false,
                     .init_val = std::move(init_val),
                     .backing_net = NetId::Invalid(),
+                    .embedded_handle_offsets = std::move(emb_offs),
+                    .embedded_handle_kinds = std::move(emb_kinds),
                     .loc = lv.loc,
                     .is_real = (lrt.kind == lang::BaseTypeKind::kReal),
                 });
+                if (lrt.packed_dims.size() >= 2u) {
+                  design_.signal_packed_dims.emplace(ssid.raw, lrt.packed_dims);
+                }
                 fb->EraseLocalParam(lv.name);
                 fb->slot_by_name.erase(lv.name);
                 fb->type_by_name.erase(lv.name);
@@ -144,19 +164,12 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 }
                 continue;
               }
-              const uint32_t slot = AddLocalSlot(
-                  *fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name),
-                  *EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, sidx), sidx);
-              fb->slot_unpacked_dims[slot] = total_udims(lv.type, lv.unpacked_dims, lrt);
-              (*fb->slots)[slot].hvl_elem_kind =
-                  LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, sidx);
-              (*fb->slots)[slot].elem_queue_capacity =
-                  InnerQueueCapacity(lv.type, lv.unpacked_dims, sidx);
+              const uint32_t slot = AddBlockLocalSlot(*fb, lv, lrt, lv_udims, sidx);
               if (lv.is_automatic || (fb->subprogram != nullptr && !lv.is_static)) {
                 blk.auto_local_slots.push_back(slot);
               }
               const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
-              if (lv.unpacked_dims.empty() && lmeta.hvl_kind == ir::HvlKind::kNone) {
+              if (lv_udims == 0u && lmeta.hvl_kind == ir::HvlKind::kNone) {
                 SVPP_RETURN_IF_ERROR(CheckLocalEnum(lv.type, lrt, lv.init.get(), sidx, fb));
               }
               if (lv.init != nullptr) {
@@ -494,17 +507,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 BindLocalEnumLiterals(lrt, fb);
               }
               fb->static_arrays.erase(lv.name);
-              const uint32_t slot = AddLocalSlot(
-                  *fb, lv.name, lrt, ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name),
-                  *EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, sidx), sidx);
-              fb->slot_unpacked_dims[slot] = total_udims(lv.type, lv.unpacked_dims, lrt);
-              if (lv.unpacked_dims.empty()) {
+              const uint32_t lv_udims = total_udims(lv.type, lv.unpacked_dims, lrt);
+              const uint32_t slot = AddBlockLocalSlot(*fb, lv, lrt, lv_udims, sidx);
+              if (lv_udims == 0u && (*fb->slots)[slot].hvl_kind == ir::HvlKind::kNone) {
                 SVPP_RETURN_IF_ERROR(CheckLocalEnum(lv.type, lrt, lv.init.get(), sidx, fb));
               }
-              (*fb->slots)[slot].hvl_elem_kind =
-                  LookupInnerElemHvlKind(lv.type, lv.unpacked_dims, sidx);
-              (*fb->slots)[slot].elem_queue_capacity =
-                  InnerQueueCapacity(lv.type, lv.unpacked_dims, sidx);
               pre_blk.auto_local_slots.push_back(slot);
               if (lv.init != nullptr) {
                 const ir::LocalSlotMeta& lmeta = (*fb->slots)[slot];
@@ -649,9 +656,11 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             }
           }
           if (node.control.is_star) {
-            // Extract all signals read inside `ew.body`.
+            // Extract deduplicated signals read inside `ew.body` (excluding wholly killed writes).
             std::vector<SignalId> reads;
             CollectStmtReads(*ew.body, reads);
+            std::ranges::sort(reads);
+            reads.erase(std::ranges::unique(reads).begin(), reads.end());
             for (SignalId rsig : reads) {
               ew.events.push_back(ir::Sensitivity{.signal = rsig, .edge = ir::IrEdge::kLevel});
             }

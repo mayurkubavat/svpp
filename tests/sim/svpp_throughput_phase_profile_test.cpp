@@ -16,6 +16,7 @@
 #include <gtest/gtest.h>
 #include <yyjson.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -783,6 +784,301 @@ TEST(SvppThroughputPhaseProfileTest, SvaAntecedentPreCheckSingleEvalSideEffects)
   EXPECT_NE(res->stdout_text.find("SIDE_FX ovl_calls=7 nonovl_calls=7 ovl_p=3 nonovl_p=3"),
             std::string::npos)
       << res->stdout_text;
+}
+
+// =============================================================================
+// 6. S-14 Regressions: Sparse kHookGlsOrGateSwitch Flags, Bypass & Dynamic SDF
+// =============================================================================
+
+TEST(SvppThroughputPhaseProfileTest, SparseGateSwitchHookFlagsOnLargeDesign) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ns
+    module top;
+      logic gate_a = 1'b0;
+      logic gate_b = 1'b0;
+      wire gate_y;
+      logic sw_in = 1'b0;
+      logic sw_ctrl = 1'b0;
+      wire sw_out;
+
+      // 256+ unrelated RTL signals that must NOT receive kHookGlsOrGateSwitch.
+      genvar i;
+      generate
+        for (i = 0; i < 260; i = i + 1) begin : g_unrel
+          logic [7:0] sig;
+        end
+      endgenerate
+
+      and #(3) u_and (gate_y, gate_a, gate_b);
+      nmos u_sw (sw_out, sw_in, sw_ctrl);
+
+      initial begin
+        #10;
+        gate_a = 1'b1;
+        gate_b = 1'b1;
+        sw_in = 1'b1;
+        sw_ctrl = 1'b1;
+        #2;
+        $display("BEFORE gate_y=%b sw_out=%b", gate_y, sw_out);
+        #2;
+        $display("AFTER gate_y=%b sw_out=%b", gate_y, sw_out);
+        sw_ctrl = 1'b0;
+        #1;
+        $display("OFF sw_out=%b", sw_out);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("sparse_gate_switch.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  ASSERT_GE(design->signals.size(), 266u);
+
+  Kernel kernel(*design);
+  const auto pre_stats = kernel.GlsStats();
+  EXPECT_GT(pre_stats.gls_or_gate_switch_hooked_signals, 0u);
+  EXPECT_LE(pre_stats.gls_or_gate_switch_hooked_signals, 10u);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("BEFORE gate_y=0 sw_out=1"), std::string::npos)
+      << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("AFTER gate_y=1 sw_out=1"), std::string::npos)
+      << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("OFF sw_out=z"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppThroughputPhaseProfileTest, SparseGlsHookFlagsAndNoSpecifyNoTchkBypass) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ns
+    module timed_cell (input wire clk, input wire d, input wire a, output wire y);
+      reg notifier = 1'b0;
+      buf u0 (y, a);
+      specify
+        (a => y) = (4, 4);
+        $setuphold(posedge clk, d, 5, 2, notifier);
+      endspecify
+    endmodule
+
+    module top;
+      logic clk = 1'b0;
+      logic d = 1'b0;
+      logic a = 1'b0;
+      wire y;
+
+      // 256+ unrelated RTL signals that must NOT receive kHookGlsOrGateSwitch.
+      genvar i;
+      generate
+        for (i = 0; i < 260; i = i + 1) begin : g_unrel
+          logic [7:0] sig;
+        end
+      endgenerate
+
+      timed_cell u_cell (.clk(clk), .d(d), .a(a), .y(y));
+
+      initial begin
+        #10;
+        a = 1'b1;
+        #2;
+        $display("MID y=%b", y);
+        #3;
+        $display("LATE y=%b", y);
+        // Setup violation: d changes 2ns before posedge clk (< 5ns limit).
+        #5 d = 1'b1;
+        #2 clk = 1'b1;
+        #5;
+        $display("DONE notif=%b", u_cell.notifier);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("sparse_gls_bypass.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  ASSERT_GE(design->signals.size(), 265u);
+
+  // 1. Default mode: sparse kHookGlsOrGateSwitch only on referenced specify/tchk signals.
+  {
+    Kernel kernel(*design);
+    ASSERT_NE(kernel.GlsTiming(), nullptr);
+    std::vector<SignalId> hooked;
+    kernel.GlsTiming()->CollectHookedSignals(hooked);
+    EXPECT_GT(hooked.size(), 0u);
+    EXPECT_LE(hooked.size(), 10u);
+
+    const auto a_sig = design->FindSignal("top.u_cell.a");
+    const auto y_sig = design->FindSignal("top.u_cell.y");
+    const auto clk_sig = design->FindSignal("top.u_cell.clk");
+    const auto d_sig = design->FindSignal("top.u_cell.d");
+    const auto notif_sig = design->FindSignal("top.u_cell.notifier");
+    const auto unrel_sig = design->FindSignal("top.g_unrel[0].sig");
+    ASSERT_TRUE(a_sig.has_value() && y_sig.has_value() && clk_sig.has_value() &&
+                d_sig.has_value() && notif_sig.has_value() && unrel_sig.has_value());
+    EXPECT_NE(std::ranges::find(hooked, *a_sig), hooked.end());
+    EXPECT_NE(std::ranges::find(hooked, *y_sig), hooked.end());
+    EXPECT_NE(std::ranges::find(hooked, *clk_sig), hooked.end());
+    EXPECT_NE(std::ranges::find(hooked, *d_sig), hooked.end());
+    EXPECT_NE(std::ranges::find(hooked, *notif_sig), hooked.end());
+    EXPECT_EQ(std::ranges::find(hooked, *unrel_sig), hooked.end());
+
+    const auto st_pre = kernel.GlsStats();
+    EXPECT_EQ(st_pre.gls_or_gate_switch_hooked_signals, hooked.size());
+
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("MID y=0"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("LATE y=1"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("DONE notif=1"), std::string::npos) << res->stdout_text;
+    EXPECT_GE(kernel.GlsStats().timing_violations, 1u);
+  }
+
+  // 2. `+nospecify +notimingchecks`: bypass GLS engine allocation and install 0 GLS hooks.
+  {
+    RunOptions opts;
+    opts.plusargs = {"nospecify", "notimingchecks"};
+    Kernel kernel(*design, opts);
+    EXPECT_EQ(kernel.GlsTiming(), nullptr);
+    EXPECT_EQ(kernel.GlsStats().gls_or_gate_switch_hooked_signals, 0u);
+
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("MID y=1"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("LATE y=1"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("DONE notif=0"), std::string::npos) << res->stdout_text;
+    EXPECT_EQ(kernel.GlsStats().timing_violations, 0u);
+  }
+}
+
+TEST(SvppThroughputPhaseProfileTest, DynamicSdfAnnotationRefreshesSparseHooks) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ns
+    module buf_plain (input wire a, output wire y);
+      buf u0 (y, a);
+    endmodule
+
+    module top;
+      logic in_a = 1'b0;
+      wire out_y;
+
+      // 256+ unrelated RTL signals that must remain unhooked even after SDF annotation.
+      genvar i;
+      generate
+        for (i = 0; i < 260; i = i + 1) begin : g_unrel
+          logic [7:0] sig;
+        end
+      endgenerate
+
+      buf_plain u_buf (.a(in_a), .y(out_y));
+
+      initial begin
+        #10 in_a = 1'b1;
+        #3;
+        $display("BEFORE out_y=%b", out_y);
+        #3;
+        $display("AFTER out_y=%b", out_y);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  constexpr std::string_view kSdf = R"sdf(
+(DELAYFILE
+  (SDFVERSION "3.0") (DESIGN "top") (DIVIDER /) (TIMESCALE 1ns)
+  (CELL (CELLTYPE "buf_plain") (INSTANCE u_buf)
+    (DELAY (ABSOLUTE
+      (IOPATH a y (5:5:5))
+    ))
+  )
+)
+)sdf";
+
+  auto design = CompileString("dynamic_sdf_sparse_hooks.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  ASSERT_GE(design->signals.size(), 262u);
+
+  Kernel kernel(*design);
+  // Before SDF annotation: no GLS timing engine and zero GLS hooks.
+  EXPECT_EQ(kernel.GlsTiming(), nullptr);
+  EXPECT_EQ(kernel.GlsStats().gls_or_gate_switch_hooked_signals, 0u);
+
+  // Dynamic SDF annotation must activate sparse hooks ONLY on the newly annotated signals.
+  ASSERT_TRUE(kernel.AnnotateSdfString(kSdf, "dyn_sparse.sdf").has_value());
+  ASSERT_NE(kernel.GlsTiming(), nullptr);
+
+  std::vector<SignalId> hooked;
+  kernel.GlsTiming()->CollectHookedSignals(hooked);
+  EXPECT_GT(hooked.size(), 0u);
+  EXPECT_LE(hooked.size(), 4u);
+  const auto buf_a = design->FindSignal("top.u_buf.a");
+  const auto buf_y = design->FindSignal("top.u_buf.y");
+  const auto unrel = design->FindSignal("top.g_unrel[0].sig");
+  ASSERT_TRUE(buf_a.has_value() && buf_y.has_value() && unrel.has_value());
+  EXPECT_NE(std::ranges::find(hooked, *buf_a), hooked.end());
+  EXPECT_NE(std::ranges::find(hooked, *buf_y), hooked.end());
+  EXPECT_EQ(std::ranges::find(hooked, *unrel), hooked.end());
+  EXPECT_EQ(kernel.GlsStats().gls_or_gate_switch_hooked_signals, hooked.size());
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("BEFORE out_y=0"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("AFTER out_y=1"), std::string::npos) << res->stdout_text;
+  EXPECT_GE(kernel.GlsStats().sdf_iopaths_annotated, 1u);
+}
+
+TEST(SvppThroughputPhaseProfileTest, GateSwitchHonorsDelayPlusargsUnderGlsBypass) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ns
+    module top;
+      logic a = 1'b0;
+      logic b = 1'b0;
+      wire y;
+
+      and #(2:5:10) u_and (y, a, b);
+
+      initial begin
+        #20;
+        a = 1'b1;
+        b = 1'b1;
+        #1;
+        $display("T21 y=%b", y);
+        #5;
+        $display("T26 y=%b", y);
+        #5;
+        $display("T31 y=%b", y);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("gate_plusarg_under_gls_bypass.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  // 1. +nospecify +notimingchecks +maxdelays: bypasses GLS engine while honoring max=10ns gate
+  //    delay (must NOT fall back to default typ=5ns).
+  {
+    RunOptions opts;
+    opts.plusargs = {"nospecify", "notimingchecks", "maxdelays"};
+    Kernel kernel(*design, opts);
+    EXPECT_EQ(kernel.GlsTiming(), nullptr);
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("T21 y=0"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("T26 y=0"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("T31 y=1"), std::string::npos) << res->stdout_text;
+  }
+
+  // 2. +nospecify +notimingchecks +delay_mode_zero: bypasses GLS engine while honoring 0ns delay.
+  {
+    RunOptions opts;
+    opts.plusargs = {"nospecify", "notimingchecks", "delay_mode_zero"};
+    Kernel kernel(*design, opts);
+    EXPECT_EQ(kernel.GlsTiming(), nullptr);
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("T21 y=1"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("T26 y=1"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("T31 y=1"), std::string::npos) << res->stdout_text;
+  }
 }
 
 }  // namespace

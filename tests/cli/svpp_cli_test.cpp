@@ -1060,4 +1060,106 @@ TEST(SvppCliTest, Wave41BudgetsVcsCompatAndFilelistDirFlag) {
   std::filesystem::remove_all(dir);
 }
 
+TEST(SvppCliTest, ExplicitElseAssertionActionVerdictsAndExitCodes) {
+  const auto dir = std::filesystem::temp_directory_path() /
+                   ("svpp_cli_else_assert_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  const auto source = dir / "tb.sv";
+  const auto report = dir / "result.xml";
+  auto read_xml = [&]() {
+    std::ifstream input(report);
+    EXPECT_TRUE(input);
+    return std::string{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+  };
+
+  // 1. Handled immediate, deferred #0, and concurrent assertions pass with exit code 0 and
+  //    emit no `<failure>` element in `--junit` XML.
+  {
+    std::ofstream(source) << R"sv(module tb;
+  logic clk = 1'b0;
+  int flag = 0;
+  p_c: assert property (@(posedge clk) 0) else flag = flag + 1;
+  initial begin
+    assert (0) else flag = flag + 1;
+    assert #0 (0) else flag = flag + 1;
+    #5 clk = 1'b1;
+    #5 $finish;
+  end
+endmodule
+)sv";
+    const auto plain = RunSvpp({source.string()});
+    EXPECT_EQ(plain.exit_code, 0) << plain.output;
+    EXPECT_EQ(plain.output.find("sv++: fail:"), std::string::npos) << plain.output;
+
+    std::filesystem::remove(report);
+    const auto run = RunSvpp({"--json", "--junit", report.string(), source.string()});
+    EXPECT_EQ(run.exit_code, 0) << run.output;
+    yyjson_doc* doc = yyjson_read(run.output.data(), run.output.size(), 0);
+    ASSERT_NE(doc, nullptr) << run.output;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "verdict")), "pass");
+    EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "assertions_failed")), 3u);
+    EXPECT_EQ(yyjson_obj_get(root, "first_assertion_failure"), nullptr);
+    yyjson_doc_free(doc);
+    const std::string xml = read_xml();
+    EXPECT_EQ(xml.find("<failure "), std::string::npos) << xml;
+    EXPECT_NE(xml.find("failures=\"0\""), std::string::npos) << xml;
+  }
+
+  // 2. Handled assertion calling $error still fails via error_count > 0 (exit code 2 + JUnit).
+  {
+    std::ofstream(source) << R"sv(module tb;
+  initial begin
+    assert (0) else $error("boom");
+    $finish;
+  end
+endmodule
+)sv";
+    std::filesystem::remove(report);
+    const auto run = RunSvpp({"--json", "--junit", report.string(), source.string()});
+    EXPECT_EQ(run.exit_code, 2) << run.output;
+    yyjson_doc* doc = yyjson_read(run.output.data(), run.output.size(), 0);
+    ASSERT_NE(doc, nullptr) << run.output;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "verdict")), "fail");
+    EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "assertions_failed")), 1u);
+    EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "error_count")), 1u);
+    yyjson_doc_free(doc);
+    const std::string xml = read_xml();
+    EXPECT_NE(xml.find("<failure "), std::string::npos) << xml;
+    EXPECT_NE(xml.find("failures=\"1\""), std::string::npos) << xml;
+  }
+
+  // 3. Handled assertion followed by unhandled assertion reports the unhandled line + JUnit.
+  {
+    std::ofstream(source) << R"sv(module tb;
+  int flag = 0;
+  initial begin
+    assert (0) else flag = 1;
+    #5 assert (0);
+    $finish;
+  end
+endmodule
+)sv";
+    std::filesystem::remove(report);
+    const auto run = RunSvpp({"--json", "--junit", report.string(), source.string()});
+    EXPECT_EQ(run.exit_code, 2) << run.output;
+    yyjson_doc* doc = yyjson_read(run.output.data(), run.output.size(), 0);
+    ASSERT_NE(doc, nullptr) << run.output;
+    yyjson_val* root = yyjson_doc_get_root(doc);
+    EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(root, "verdict")), "fail");
+    EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(root, "assertions_failed")), 2u);
+    auto* first = yyjson_obj_get(root, "first_assertion_failure");
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(first, "time")), 5u);
+    EXPECT_EQ(yyjson_get_uint(yyjson_obj_get(first, "line")), 5u);
+    yyjson_doc_free(doc);
+    const std::string xml = read_xml();
+    EXPECT_NE(xml.find("<failure "), std::string::npos) << xml;
+    EXPECT_NE(xml.find("tb.sv:5"), std::string::npos) << xml;
+  }
+
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace

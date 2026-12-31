@@ -227,6 +227,18 @@ std::optional<SignalId> GlsTimingEngine::ResolveSdfPortSignal(ScopeId scope,
       return rtc.ir.data_sig;
     }
   }
+  // Fallback for ports collapsed into `SimSignalAlias` on non-specify cells.
+  const std::string& scope_path = design_.scopes[scope.Index()].full_path;
+  if (auto alias_sig = design_.FindSignal(fmt::format("{}.{}", scope_path, clean));
+      alias_sig.has_value()) {
+    return alias_sig;
+  }
+  if (base_name != clean) {
+    if (auto alias_sig = design_.FindSignal(fmt::format("{}.{}", scope_path, base_name));
+        alias_sig.has_value()) {
+      return alias_sig;
+    }
+  }
   return std::nullopt;
 }
 
@@ -532,6 +544,9 @@ Status GlsTimingEngine::AnnotateSdf(const ir::SdfFile& sdf, std::string_view sdf
   RecomputeAllCheckLimits();
   SolveNegativeLimits(sdf_label, 0);
   RecomputeWaivers();
+  if (hook_refresh_fn_) {
+    hook_refresh_fn_();
+  }
   return OkStatus();
 }
 
@@ -627,6 +642,9 @@ bool GlsTimingEngine::PutSpecifyPathDelay(size_t idx, const ir::DelayTuple& dela
   }
   rp.has_sdf_override = true;
   RebuildSignalIndexes();
+  if (hook_refresh_fn_) {
+    hook_refresh_fn_();
+  }
   return true;
 }
 
@@ -712,6 +730,9 @@ void GlsTimingEngine::PutSignalPortDelay(SignalId sig, const ir::DelayTuple& del
   }
   pd.has_interconnect = true;
   RebuildSignalIndexes();
+  if (hook_refresh_fn_) {
+    hook_refresh_fn_();
+  }
 }
 
 }  // namespace svpp::sim

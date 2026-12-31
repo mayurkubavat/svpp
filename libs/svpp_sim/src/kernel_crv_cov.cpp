@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "kernel_crv_cov_internal.hpp"
+#include "kernel_crv_rand_fields.hpp"
 
 namespace svpp::sim {
 
@@ -606,21 +607,8 @@ void Kernel::Impl::SnapshotStdRandArrays(const ir::SimDesign& design, const Stat
         }
       }
     } else if (lv.hvl_kind == ir::HvlKind::kAssocArray) {
-      if (const auto* aa = hvl_heap.GetAssocArray(dh); aa != nullptr) {
-        if (aa->key_is_string) {
-          elems.reserve(aa->str_map.size());
-          for (const auto& [k, ev] : aa->str_map) {
-            (void)k;
-            elems.push_back(ev.bits.Resize(ew, decl.elem_signed));
-          }
-        } else {
-          elems.reserve(aa->int_map.size());
-          for (const auto& [k, ev] : aa->int_map) {
-            (void)k;
-            elems.push_back(ev.bits.Resize(ew, decl.elem_signed));
-          }
-        }
-      }
+      elems = SnapshotAssocArrayValues(hvl_heap, dh, ew, decl.elem_signed, re.std_target_names[i],
+                                       nullptr);
     } else if (const auto* da = hvl_heap.GetDynArray(dh); da != nullptr) {
       elems.reserve(da->elems.size());
       for (const HvlValue& ev : da->elems) {
@@ -740,26 +728,7 @@ void Kernel::Impl::WritebackStdRandTargets(const ir::SimDesign& design, StateBuf
         }
       }
     } else if (lv.hvl_kind == ir::HvlKind::kAssocArray) {
-      if (auto* aa = (dh != 0u) ? hvl_heap.GetAssocArray(dh) : nullptr; aa != nullptr) {
-        size_t k = 0u;
-        if (aa->key_is_string) {
-          for (auto& [key, ev] : aa->str_map) {
-            (void)key;
-            if (k >= vals.size()) {
-              break;
-            }
-            ev = HvlValue::FromLogic(vals[k++].Resize(ew, decl.elem_signed).ToTwoState());
-          }
-        } else {
-          for (auto& [key, ev] : aa->int_map) {
-            (void)key;
-            if (k >= vals.size()) {
-              break;
-            }
-            ev = HvlValue::FromLogic(vals[k++].Resize(ew, decl.elem_signed).ToTwoState());
-          }
-        }
-      }
+      WriteAssocArrayValues(hvl_heap, dh, ew, decl.elem_signed, vals);
     } else {
       if (dh == 0u) {
         dh = hvl_heap.AllocDynArray(ew, decl.elem_signed, false, 0u, false, decl.fixed_array_lo,

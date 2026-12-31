@@ -238,7 +238,8 @@ struct AssertionEvent {
   std::string label;   ///< Assertion label or synthesized name.
   std::string kind;    ///< Assertion directive kind (`"assert"`, `"assume"`, `"cover"`).
   AssertionOutcome outcome = AssertionOutcome::kPass;  ///< Evaluation outcome.
-  bool is_concurrent = false;  ///< True for concurrent SVA; false for immediate assertions.
+  bool is_concurrent = false;    ///< True for concurrent SVA; false for immediate assertions.
+  bool has_fail_action = false;  ///< True when an explicit `else` fail action block is present.
   SourceLoc loc = SourceLoc::Unknown();  ///< Source location of the assertion.
   std::string message;                   ///< Formatted diagnostic or action-block message.
 };
@@ -359,6 +360,7 @@ struct RunResult {
   std::string stdout_text;               ///< Captured `$display`/`$write`/`$strobe` output.
   uint64_t assertions_passed = 0;        ///< Total non-vacuous assertion passes.
   uint64_t assertions_failed = 0;        ///< Total assertion failures.
+  uint64_t assertions_failed_unhandled = 0;  ///< Assertion failures without an explicit `else`.
   uint64_t assertions_vacuous = 0;       ///< Total vacuous assertion passes.
   uint64_t assertions_covered = 0;       ///< Total cover property/sequence hits.
   uint64_t assertions_disabled = 0;      ///< Total disabled assertion evaluations.

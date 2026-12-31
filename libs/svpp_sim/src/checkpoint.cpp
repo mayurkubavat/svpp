@@ -10,7 +10,7 @@
 //
 // Binary file layout:
 //   [0..15]                  16-byte magic (`"SVPP_CKPT_V1\0\0\0\0"`)
-//   [16..19]                 uint32_t format version (1, 2, 3, or 4)
+//   [16..19]                 uint32_t format version (1..6)
 //   [20..23]                 uint32_t JSON metadata header length (<= 1 MiB)
 //   [24..24+json_len-1]      UTF-8 JSON metadata summary
 //   [+0..+7]                 uint64_t binary payload length (<= 512 MiB)
@@ -55,7 +55,7 @@ namespace {
 constexpr std::array<uint8_t, 16> kCkptMagic = {
     'S', 'V', 'P', 'P', '_', 'C', 'K', 'P', 'T', '_', 'V', '1', 0, 0, 0, 0,
 };
-constexpr uint32_t kCkptVersion = 5u;
+constexpr uint32_t kCkptVersion = 6u;
 constexpr uint64_t kMaxCkptHeaderJsonBytes = 1024ULL * 1024ULL;
 constexpr uint64_t kMaxCkptPayloadBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kCkptFramingOverheadBytes = 16ULL + 4ULL + 4ULL + 8ULL + 8ULL;
@@ -306,6 +306,7 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
   w.U64(impl_->next_local_str_id);
   w.U64(impl_->assertions_passed);
   w.U64(impl_->assertions_failed);
+  w.U64(impl_->assertions_failed_unhandled);
   w.U64(impl_->assertions_vacuous);
   w.U64(impl_->assertions_covered);
 

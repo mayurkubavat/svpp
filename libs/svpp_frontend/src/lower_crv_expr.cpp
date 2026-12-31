@@ -11,6 +11,7 @@
 #include <unordered_set>
 
 #include "elab_bind_gen.hpp"
+#include "lower_crv_assoc.hpp"
 #include "lower_crv_util.hpp"
 #include "lower_internal.hpp"
 
@@ -46,17 +47,6 @@ Result<ir::ConstraintExprPtr> BuildConstraintConcat(const std::vector<ir::Constr
                                                     SourceLoc loc);
 
 namespace {
-
-bool IsArrayLikeField(const ir::ClassFieldMeta& fm) noexcept {
-  return fm.is_array || fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray;
-}
-
-bool IsArrayQueryFuncName(std::string_view name) noexcept {
-  return name == "$size" || name == "$left" || name == "$right" || name == "$high" ||
-         name == "$low" || name == "$dimensions" || name == "$unpacked_dimensions" ||
-         name == "$increment";
-}
-
 }  // namespace
 
 Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
@@ -89,12 +79,14 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
                : NormalizeFixedArrayIdx(af.fixed_array_size, af.fixed_array_lo,
                                         af.fixed_array_descending, std::move(ie), expr.loc);
   };
-  auto resolve_target_array_name = [&](const lang::Expr& base) -> std::optional<std::string> {
+  auto resolve_target_array_name = [&](const lang::Expr& base,
+                                       bool assoc_only = false) -> std::optional<std::string> {
     if (const auto ch = ResolveCrvFieldChain(base, target_cls, design_.classes);
-        ch.has_value() && IsArrayLikeField(*ch->leaf)) {
+        ch.has_value() && IsCrvArrayLikeField(*ch->leaf) &&
+        (!assoc_only || ch->leaf->hvl_kind == ir::HvlKind::kAssocArray)) {
       return ch->dotted_name;
     }
-    if (adhoc_fields != nullptr) {
+    if (!assoc_only && adhoc_fields != nullptr) {
       if (const auto k = FormatStdRandTargetKey(base); k.has_value()) {
         if (const auto ait = adhoc_fields->find(*k);
             ait != adhoc_fields->end() && ait->second.is_array) {
@@ -220,12 +212,12 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     const bool unqualified = id->package_scope.empty() && id->scope_chain.empty();
     if (unqualified) {
       if (fb != nullptr) {
+        if (fb->slot_by_name.contains(id->name) || fb->static_signals.contains(id->name)) {
+          return capture_outer(expr, id->name);
+        }
         if (const auto pit = fb->local_val_params.find(id->name);
             pit != fb->local_val_params.end()) {
           return make_node(ir::CConstExpr{.value = pit->second});
-        }
-        if (fb->slot_by_name.contains(id->name) || fb->static_signals.contains(id->name)) {
-          return capture_outer(expr, id->name);
         }
       }
       if (auto le = TryLowerLocalImportIdent(*id, sidx, fb, pkg_ctx, expr.loc); le != nullptr) {
@@ -276,8 +268,9 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     return make_node(ir::CVarRefExpr{.name = id->name, .width = 32, .is_signed = true});
   }
   if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node); mem != nullptr) {
-    if (mem->member == "size") {
-      if (auto aname = resolve_target_array_name(*mem->base); aname.has_value()) {
+    if (mem->member == "size" || mem->member == "num") {
+      if (auto aname = resolve_target_array_name(*mem->base, mem->member == "num");
+          aname.has_value()) {
         return make_node(ir::CArraySizeExpr{.array_name = std::move(*aname)});
       }
     }
@@ -386,7 +379,7 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     }
     auto [cur_base, idxs] = UnwindIndexExprChain(expr);
     if (const auto chain = ResolveCrvFieldChain(*cur_base, target_cls, design_.classes);
-        chain.has_value() && IsArrayLikeField(*chain->leaf)) {
+        chain.has_value() && IsCrvArrayLikeField(*chain->leaf)) {
       const auto& udims = chain->leaf->unpacked_dims;
       if (idxs.size() == 1u || (idxs.size() == udims.size() && IsAllFixedMultiDim(udims))) {
         std::vector<ir::ConstraintExprPtr> lowered_idxs;
@@ -432,9 +425,15 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
     };
     if (const auto* bid = std::get_if<lang::IdentExpr>(&ix->base->node);
         bid && !HasLocalScopeRoot(*ix->base)) {
-      if (const auto celems = lookup_const_arr(*bid, true);
-          !celems.empty() && celems.size() <= 256u)
-        return lower_const_arr_idx(celems, true);
+      const bool shadowed_local =
+          fb != nullptr && bid->package_scope.empty() && bid->scope_chain.empty() &&
+          (fb->slot_by_name.contains(bid->name) || fb->static_signals.contains(bid->name) ||
+           fb->static_arrays.contains(bid->name));
+      if (!shadowed_local) {
+        if (const auto celems = lookup_const_arr(*bid, true);
+            !celems.empty() && celems.size() <= 256u)
+          return lower_const_arr_idx(celems, true);
+      }
     }
     if (!refs_target(expr) && !(target_cls != nullptr && HasThisRootExpr(*ix->base))) {
       if (auto cv = EvalStaticLogic(expr, eval_sidx, fb); cv.has_value() && cv->IsKnown())
@@ -564,7 +563,7 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         if (const auto chain = ResolveCrvFieldChain(*r.low, target_cls, design_.classes);
             chain.has_value()) {
           matched_target = true;
-          if (IsArrayLikeField(*chain->leaf))
+          if (IsCrvArrayLikeField(*chain->leaf))
             arr_lo = make_node(ir::CVarRefExpr{chain->dotted_name,
                                                std::max<uint32_t>(1u, chain->leaf->elem_width),
                                                chain->leaf->elem_signed});
@@ -668,8 +667,8 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
   }
   if (const auto* call = std::get_if<lang::CallExpr>(&expr.node)) {
     if (const auto* mem = std::get_if<lang::MemberExpr>(&call->callee->node)) {
-      if (mem->member == "size" && call->args.empty()) {
-        if (auto aname = resolve_target_array_name(*mem->base))
+      if ((mem->member == "size" || mem->member == "num") && call->args.empty()) {
+        if (auto aname = resolve_target_array_name(*mem->base, mem->member == "num"))
           return make_node(ir::CArraySizeExpr{std::move(*aname)});
         if (target_cls != nullptr && HasThisRootExpr(*mem->base))
           return std::unexpected(Error::Make(
@@ -731,7 +730,7 @@ Result<ir::ConstraintExprPtr> Lowerer::LowerConstraintExpr(
         return make_node(ir::CConstExpr{Logic4::FromU64(
             32u, std::max<uint32_t>(1u, InferAstExprWidth(arg, eval_sidx, fb)), true)});
       }
-      if (IsArrayQueryFuncName(cid->name) && call->args[0]) {
+      if (IsCrvArrayQueryFuncName(cid->name) && call->args[0]) {
         const int64_t dim = (call->args.size() >= 2u && call->args[1])
                                 ? EvalStaticI64(*call->args[1], eval_sidx, fb).value_or(1)
                                 : 1;

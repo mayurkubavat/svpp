@@ -12,6 +12,7 @@
 
 #include "svpp/frontend/lower.hpp"
 #include "svpp/frontend/separate_compile.hpp"
+#include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
 #include "svpp/wavedb/fst.hpp"
 
@@ -768,6 +769,418 @@ endmodule
   EXPECT_EQ(r->stdout_text, "GC_INCR sum=4500\n");
   EXPECT_GE(k.GcStats().reclaimed_objects, 2700u);
   EXPECT_LT(k.GcStats().peak_estimated_bytes, 256ULL * 1024ULL);
+}
+
+TEST(SvppParallelGcScaleTest, HvlGcPreservesEmbeddedHandlesAcrossStructsArraysAndContainers) {
+  ScopedTempDir tmp("gc_s16_embedded");
+  const std::string sv = R"(
+package gc_s16_pkg;
+  class Box;
+    int id;
+    string note;
+    function new(int i = 0, string n = "");
+      id = i;
+      note = n;
+    endfunction
+  endclass
+
+  typedef struct {
+    int id;
+    string name;
+    Box box;
+  } item_t;
+
+  typedef struct {
+    int code;
+    string s;
+    Box obj;
+  } inner_t;
+
+  typedef struct {
+    int hdr;
+    inner_t inner;
+    string tags[2];
+  } outer_t;
+
+  item_t pkg_g;
+endpackage
+
+class GarbageObj;
+  int seq;
+  string payload;
+  function new(int s = 0);
+    seq = s;
+    payload = $sformatf("tmp_%0d", s);
+  endfunction
+endclass
+
+module top;
+  import gc_s16_pkg::*;
+
+  item_t mod_sarr [0:2];
+  item_t q[$];
+  item_t q_sl[$];
+  item_t q_fd[$];
+  item_t da[];
+  outer_t nested_sig;
+  outer_t mod_nested_sarr [0:1];
+
+  initial begin
+    static item_t blk_st;
+    automatic item_t e0;
+    automatic item_t e1;
+    automatic item_t e2;
+    automatic item_t q_tmp[$];
+    automatic item_t pkg_rd;
+    automatic inner_t nba_sig_in;
+    automatic inner_t nba_arr_in;
+    automatic Box b = null;
+    automatic GarbageObj g = null;
+    automatic string tmp_s = "";
+    automatic int acc = 0;
+
+    // (a) Package-global unpacked struct (sole GC root after e0/b are cleared)
+    b = new(101, $sformatf("pkg_box_%0d", 101));
+    e0.id = 11;
+    e0.name = $sformatf("pkg_str_%0d", 11);
+    e0.box = b;
+    b = null;
+    pkg_g = e0;
+    e0.name = "";
+    e0.box = null;
+
+    // (b) Module-level SimArray of unpacked structs
+    mod_sarr[0].id = 20;
+    mod_sarr[0].name = $sformatf("sarr_0_%0d", 20);
+    b = new(200, $sformatf("sarr_box_%0d", 200));
+    mod_sarr[0].box = b;
+    mod_sarr[1].id = 21;
+    mod_sarr[1].name = $sformatf("sarr_1_%0d", 21);
+    b = new(201, $sformatf("sarr_box_%0d", 201));
+    mod_sarr[1].box = b;
+    mod_sarr[2].id = 22;
+    mod_sarr[2].name = $sformatf("sarr_2_%0d", 22);
+    b = new(202, $sformatf("sarr_box_%0d", 202));
+    mod_sarr[2].box = b;
+    b = null;
+
+    // (c1) Queue via CollectionLitIrExpr (sole GC root)
+    e0.id = 30;
+    e0.name = $sformatf("q_e0_%0d", 30);
+    b = new(300, $sformatf("q_box_%0d", 300));
+    e0.box = b;
+    e1.id = 31;
+    e1.name = $sformatf("q_e1_%0d", 31);
+    b = new(301, $sformatf("q_box_%0d", 301));
+    e1.box = b;
+    b = null;
+    q = '{e0, e1};
+
+    // (c2) Queue slice q[a:b] (source q_tmp cleared so q_sl is sole GC root)
+    e0.id = 40;
+    e0.name = $sformatf("sl_e0_%0d", 40);
+    b = new(400, $sformatf("sl_box_%0d", 400));
+    e0.box = b;
+    e1.id = 41;
+    e1.name = $sformatf("sl_e1_%0d", 41);
+    b = new(401, $sformatf("sl_box_%0d", 401));
+    e1.box = b;
+    e2.id = 42;
+    e2.name = $sformatf("sl_e2_%0d", 42);
+    b = new(402, $sformatf("sl_box_%0d", 402));
+    e2.box = b;
+    b = null;
+    q_tmp = '{e0, e1, e2};
+    q_sl = q_tmp[1:2];
+    q_tmp = '{};
+
+    // (c3) Queue locator q.find(...) (source q_tmp cleared so q_fd is sole GC root)
+    e0.id = 50;
+    e0.name = $sformatf("fd_e0_%0d", 50);
+    b = new(500, $sformatf("fd_box_%0d", 500));
+    e0.box = b;
+    e1.id = 51;
+    e1.name = $sformatf("fd_e1_%0d", 51);
+    b = new(501, $sformatf("fd_box_%0d", 501));
+    e1.box = b;
+    e2.id = 52;
+    e2.name = $sformatf("fd_e2_%0d", 52);
+    b = new(502, $sformatf("fd_box_%0d", 502));
+    e2.box = b;
+    b = null;
+    q_tmp = '{e0, e1, e2};
+    q_fd = q_tmp.find(x) with (x.id >= 51);
+    q_tmp = '{};
+
+    // (c4) Dynamic array via new[n] (sole GC root)
+    e0.id = 60;
+    e0.name = $sformatf("da_e0_%0d", 60);
+    b = new(600, $sformatf("da_box_%0d", 600));
+    e0.box = b;
+    e1.id = 61;
+    e1.name = $sformatf("da_e1_%0d", 61);
+    b = new(601, $sformatf("da_box_%0d", 601));
+    e1.box = b;
+    b = null;
+    da = new[2];
+    da[0] = e0;
+    da[1] = e1;
+
+    // Clear all scratch locals so only target roots keep strings & objects live
+    e0.name = "";
+    e0.box = null;
+    e1.name = "";
+    e1.box = null;
+    e2.name = "";
+    e2.box = null;
+
+    // (d) 2-level nested unpacked struct + fixed unpacked array field inside struct
+    nested_sig.hdr = 70;
+    nested_sig.inner.code = 71;
+    nested_sig.inner.s = $sformatf("nested_s_%0d", 71);
+    b = new(701, $sformatf("nested_obj_%0d", 701));
+    nested_sig.inner.obj = b;
+    b = null;
+    nested_sig.tags[0] = $sformatf("tag0_%0d", 72);
+    nested_sig.tags[1] = $sformatf("tag1_%0d", 73);
+
+    // (e) Block-local static unpacked struct (`lower_stmt.cpp` SimSignal path)
+    blk_st.id = 80;
+    blk_st.name = $sformatf("blk_st_%0d", 80);
+    b = new(800, $sformatf("blk_box_%0d", 800));
+    blk_st.box = b;
+    b = null;
+
+    // (f) Delayed wide partial-slice NBAs (`<= #10`) to nested sub-struct on SimSignal & SimArray
+    nba_sig_in.code = 81;
+    nba_sig_in.s = $sformatf("nba_sig_s_%0d", 81);
+    b = new(801, $sformatf("nba_sig_box_%0d", 801));
+    nba_sig_in.obj = b;
+    b = null;
+    nested_sig.inner <= #10 nba_sig_in;
+    nba_sig_in.s = "";
+    nba_sig_in.obj = null;
+
+    nba_arr_in.code = 82;
+    nba_arr_in.s = $sformatf("nba_arr_s_%0d", 82);
+    b = new(802, $sformatf("nba_arr_box_%0d", 802));
+    nba_arr_in.obj = b;
+    b = null;
+    mod_nested_sarr[0].inner <= #10 nba_arr_in;
+    nba_arr_in.s = "";
+    nba_arr_in.obj = null;
+
+    // Force multiple GC sweeps with 5,500+ ephemeral objects & strings BEFORE #10 commits
+    for (int i = 0; i < 5500; i++) begin
+      g = new(i);
+      tmp_s = $sformatf("ephem_%0d", i);
+      acc = acc + (g.seq & 3) + tmp_s.len();
+    end
+    g = null;
+    tmp_s = "";
+
+    pkg_rd = pkg_g;
+    $display("PKG_STR id=%0d name=%s box=%0d:%s",
+             pkg_rd.id, pkg_rd.name, pkg_rd.box.id, pkg_rd.box.note);
+    $display("MOD_SARR s0=%s:%0d:%s s2=%s:%0d:%s",
+             mod_sarr[0].name, mod_sarr[0].box.id, mod_sarr[0].box.note,
+             mod_sarr[2].name, mod_sarr[2].box.id, mod_sarr[2].box.note);
+    $display("Q sz=%0d q0=%s:%0d:%s q1=%s:%0d:%s",
+             q.size(), q[0].name, q[0].box.id, q[0].box.note,
+             q[1].name, q[1].box.id, q[1].box.note);
+    $display("Q_SL sz=%0d sl0=%s:%0d:%s sl1=%s:%0d:%s",
+             q_sl.size(), q_sl[0].name, q_sl[0].box.id, q_sl[0].box.note,
+             q_sl[1].name, q_sl[1].box.id, q_sl[1].box.note);
+    $display("Q_FD sz=%0d fd0=%s:%0d:%s fd1=%s:%0d:%s",
+             q_fd.size(), q_fd[0].name, q_fd[0].box.id, q_fd[0].box.note,
+             q_fd[1].name, q_fd[1].box.id, q_fd[1].box.note);
+    $display("DA sz=%0d da0=%s:%0d:%s da1=%s:%0d:%s",
+             da.size(), da[0].name, da[0].box.id, da[0].box.note,
+             da[1].name, da[1].box.id, da[1].box.note);
+    $display("NESTED s=%s obj=%0d:%s tags=%s,%s acc=%0d",
+             nested_sig.inner.s, nested_sig.inner.obj.id, nested_sig.inner.obj.note,
+             nested_sig.tags[0], nested_sig.tags[1], acc);
+    $display("BLK_STATIC id=%0d name=%s box=%0d:%s",
+             blk_st.id, blk_st.name, blk_st.box.id, blk_st.box.note);
+    #12;
+    $display("NBA_SIG s=%s obj=%0d:%s",
+             nested_sig.inner.s, nested_sig.inner.obj.id, nested_sig.inner.obj.note);
+    $display("NBA_ARR s=%s obj=%0d:%s",
+             mod_nested_sarr[0].inner.s, mod_nested_sarr[0].inner.obj.id,
+             mod_nested_sarr[0].inner.obj.note);
+    $finish;
+  end
+endmodule
+)";
+  auto compiled = CompileString("gc_s16_embedded.sv", sv);
+  ASSERT_TRUE(compiled.has_value()) << compiled.error().Format();
+
+  auto verify_run = [](const ir::SimDesign& design, const char* label) {
+    RunOptions ro;
+    ro.enable_hvl_gc = true;
+    ro.hvl_gc_threshold = 256u;
+    Kernel k(design, ro);
+    auto r = k.Run();
+    ASSERT_TRUE(r.has_value()) << label << ": " << r.error().Format();
+    const std::string& out = r->stdout_text;
+    EXPECT_NE(out.find("PKG_STR id=11 name=pkg_str_11 box=101:pkg_box_101"), std::string::npos)
+        << label << "\n"
+        << out;
+    EXPECT_NE(out.find("MOD_SARR s0=sarr_0_20:200:sarr_box_200 s2=sarr_2_22:202:sarr_box_202"),
+              std::string::npos)
+        << label << "\n"
+        << out;
+    EXPECT_NE(out.find("Q sz=2 q0=q_e0_30:300:q_box_300 q1=q_e1_31:301:q_box_301"),
+              std::string::npos)
+        << label << "\n"
+        << out;
+    EXPECT_NE(out.find("Q_SL sz=2 sl0=sl_e1_41:401:sl_box_401 sl1=sl_e2_42:402:sl_box_402"),
+              std::string::npos)
+        << label << "\n"
+        << out;
+    EXPECT_NE(out.find("Q_FD sz=2 fd0=fd_e1_51:501:fd_box_501 fd1=fd_e2_52:502:fd_box_502"),
+              std::string::npos)
+        << label << "\n"
+        << out;
+    EXPECT_NE(out.find("DA sz=2 da0=da_e0_60:600:da_box_600 da1=da_e1_61:601:da_box_601"),
+              std::string::npos)
+        << label << "\n"
+        << out;
+    EXPECT_NE(out.find("NESTED s=nested_s_71 obj=701:nested_obj_701 tags=tag0_72,tag1_73"),
+              std::string::npos)
+        << label << "\n"
+        << out;
+    EXPECT_NE(out.find("BLK_STATIC id=80 name=blk_st_80 box=800:blk_box_800"), std::string::npos)
+        << label << "\n"
+        << out;
+    EXPECT_NE(out.find("NBA_SIG s=nba_sig_s_81 obj=801:nba_sig_box_801"), std::string::npos)
+        << label << "\n"
+        << out;
+    EXPECT_NE(out.find("NBA_ARR s=nba_arr_s_82 obj=802:nba_arr_box_802"), std::string::npos)
+        << label << "\n"
+        << out;
+
+    const HvlGcStats stats = k.GcStats();
+    EXPECT_GT(stats.collections, 0u) << label;
+    EXPECT_GE(stats.reclaimed_objects, 4500u) << label;
+    EXPECT_LT(stats.peak_live_objects, 500u) << label;
+  };
+
+  verify_run(*compiled, "direct");
+
+  // Also verify `.ircache` v13 round-trip preserves embedded_handle_offsets & elem_handle_offsets.
+  const auto cache_path = tmp.dir / "gc_s16.ircache";
+  auto saved_meta = SaveSimDesignCache(*compiled, cache_path, "gc_s16_fp");
+  ASSERT_TRUE(saved_meta.has_value()) << saved_meta.error().Format();
+  EXPECT_EQ(saved_meta->schema_version, 13u);
+  IrCacheMetadata loaded_meta;
+  auto loaded = LoadSimDesignCache(cache_path, "gc_s16_fp", &loaded_meta);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
+  EXPECT_EQ(loaded_meta.schema_version, 13u);
+  verify_run(*loaded, "ircache_roundtrip");
+}
+
+TEST(SvppParallelGcScaleTest, HvlGcCrossArenaHandleIdCollisionPreservesDistinctElemOffsets) {
+  const std::string sv = R"(
+class Box;
+  int id;
+  string note;
+  function new(int i = 0, string n = "");
+    id = i;
+    note = n;
+  endfunction
+endclass
+
+typedef struct {
+  string s;
+  logic [95:0] pad;
+} struct_a_t;
+
+typedef struct {
+  logic [95:0] pad;
+  string s;
+  Box box;
+} struct_b_t;
+
+class TwoDHolder;
+  // Declared aa_2d before da_2d so LIFO GC worklist traces da_2d first,
+  // stamping overlapping AssocArray handle #2 with struct_a_t's offset {96}
+  // before aa_2d traces AssocArray #2 with struct_b_t's real offsets {0, 64}.
+  struct_b_t aa_2d[string][string];
+  struct_a_t da_2d[2][$];
+endclass
+
+class Ephem;
+  int v;
+  string s;
+  function new(int x = 0);
+    v = x;
+    s = $sformatf("ephem_%0d", x);
+  endfunction
+endclass
+
+module top;
+  TwoDHolder holder;
+
+  initial begin
+    automatic struct_a_t sa0;
+    automatic struct_a_t sa1;
+    automatic struct_b_t sb;
+    automatic struct_a_t rd_a;
+    automatic struct_b_t rd_b;
+    automatic Box b = null;
+    automatic Ephem e = null;
+    automatic int acc = 0;
+
+    holder = new();
+
+    sa0.pad = 96'h1111;
+    sa0.s = $sformatf("sa0_str_%0d", 1);
+    sa1.pad = 96'h2222;
+    sa1.s = $sformatf("sa1_str_%0d", 2);
+    holder.da_2d[0].push_back(sa0);
+    holder.da_2d[1].push_back(sa1);
+    sa0.s = "";
+    sa1.s = "";
+
+    sb.pad = 96'h3333;
+    sb.s = $sformatf("sb_str_%0d", 3);
+    b = new(903, $sformatf("sb_box_%0d", 903));
+    sb.box = b;
+    b = null;
+    holder.aa_2d["k"]["v"] = sb;
+    sb.s = "";
+    sb.box = null;
+
+    for (int i = 0; i < 5500; i++) begin
+      e = new(i);
+      acc = acc + (e.v & 3) + e.s.len();
+    end
+    e = null;
+
+    rd_a = holder.da_2d[1][0];
+    rd_b = holder.aa_2d["k"]["v"];
+    $display("CROSS_ARENA a=%s b=%s:%0d:%s acc=%0d",
+             rd_a.s, rd_b.s, rd_b.box.id, rd_b.box.note, acc);
+    $finish;
+  end
+endmodule
+)";
+  auto compiled = CompileString("gc_cross_arena_offs.sv", sv);
+  ASSERT_TRUE(compiled.has_value()) << compiled.error().Format();
+
+  RunOptions ro;
+  ro.enable_hvl_gc = true;
+  ro.hvl_gc_threshold = 256u;
+  Kernel k(*compiled, ro);
+  auto r = k.Run();
+  ASSERT_TRUE(r.has_value()) << r.error().Format();
+  EXPECT_NE(r->stdout_text.find("CROSS_ARENA a=sa1_str_2 b=sb_str_3:903:sb_box_903"),
+            std::string::npos)
+      << r->stdout_text;
+  const HvlGcStats stats = k.GcStats();
+  EXPECT_GT(stats.collections, 0u);
+  EXPECT_GE(stats.reclaimed_objects, 4500u);
 }
 
 }  // namespace

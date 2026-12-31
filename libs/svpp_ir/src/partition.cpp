@@ -33,8 +33,11 @@ bool IsNumericSignal(const SimDesign& design, const SlotMaps& sm, SignalId sig) 
 
 bool IsNumericArray(const SimDesign& design, const SlotMaps& sm, ArrayId arr) noexcept {
   arr = ResolveTemplateArray(arr, sm.arrs);
-  return arr.IsValid() && arr.Index() < design.arrays.size() &&
-         design.arrays[arr.Index()].hvl_elem_kind == HvlKind::kNone;
+  if (!arr.IsValid() || arr.Index() >= design.arrays.size()) {
+    return false;
+  }
+  const SimArray& meta = design.arrays[arr.Index()];
+  return meta.hvl_elem_kind == HvlKind::kNone && !meta.elem_is_real;
 }
 
 bool AllLocalsNumeric(const std::vector<LocalSlotMeta>& locals) noexcept {
@@ -198,7 +201,7 @@ bool IsParallelSafeSlice(const SimDesign& design, const SlotMaps& sm, const Pure
 
 bool IsParallelSafeLvalue(const SimDesign& design, const SlotMaps& sm, const PureSubInfo& subs,
                           const IrLvalue& lval, bool allow_locals, uint32_t& cost) noexcept {
-  if (lval.hvl_kind != HvlKind::kNone) {
+  if (lval.hvl_kind != HvlKind::kNone || lval.is_real) {
     return false;
   }
   return std::visit(
