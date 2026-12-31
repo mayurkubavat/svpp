@@ -15,44 +15,29 @@ namespace svpp::frontend::detail {
 namespace {
 
 std::optional<ir::ArrayMethodKind> ClassifyArrayMethod(std::string_view name) noexcept {
-  if (name == "find")
-    return ir::ArrayMethodKind::kFind;
-  if (name == "find_index")
-    return ir::ArrayMethodKind::kFindIndex;
-  if (name == "find_first")
-    return ir::ArrayMethodKind::kFindFirst;
-  if (name == "find_first_index")
-    return ir::ArrayMethodKind::kFindFirstIndex;
-  if (name == "find_last")
-    return ir::ArrayMethodKind::kFindLast;
-  if (name == "find_last_index")
-    return ir::ArrayMethodKind::kFindLastIndex;
-  if (name == "unique")
-    return ir::ArrayMethodKind::kUnique;
-  if (name == "unique_index")
-    return ir::ArrayMethodKind::kUniqueIndex;
-  if (name == "min")
-    return ir::ArrayMethodKind::kMin;
-  if (name == "max")
-    return ir::ArrayMethodKind::kMax;
-  if (name == "sum")
-    return ir::ArrayMethodKind::kSum;
-  if (name == "product")
-    return ir::ArrayMethodKind::kProduct;
-  if (name == "and")
-    return ir::ArrayMethodKind::kAnd;
-  if (name == "or")
-    return ir::ArrayMethodKind::kOr;
-  if (name == "xor")
-    return ir::ArrayMethodKind::kXor;
-  if (name == "sort")
-    return ir::ArrayMethodKind::kSort;
-  if (name == "rsort")
-    return ir::ArrayMethodKind::kRsort;
-  if (name == "reverse")
-    return ir::ArrayMethodKind::kReverse;
-  if (name == "shuffle")
-    return ir::ArrayMethodKind::kShuffle;
+  static constexpr std::pair<std::string_view, ir::ArrayMethodKind> kMap[] = {
+      {"find", ir::ArrayMethodKind::kFind},
+      {"find_index", ir::ArrayMethodKind::kFindIndex},
+      {"find_first", ir::ArrayMethodKind::kFindFirst},
+      {"find_first_index", ir::ArrayMethodKind::kFindFirstIndex},
+      {"find_last", ir::ArrayMethodKind::kFindLast},
+      {"find_last_index", ir::ArrayMethodKind::kFindLastIndex},
+      {"unique", ir::ArrayMethodKind::kUnique},
+      {"unique_index", ir::ArrayMethodKind::kUniqueIndex},
+      {"min", ir::ArrayMethodKind::kMin},
+      {"max", ir::ArrayMethodKind::kMax},
+      {"sum", ir::ArrayMethodKind::kSum},
+      {"product", ir::ArrayMethodKind::kProduct},
+      {"and", ir::ArrayMethodKind::kAnd},
+      {"or", ir::ArrayMethodKind::kOr},
+      {"xor", ir::ArrayMethodKind::kXor},
+      {"sort", ir::ArrayMethodKind::kSort},
+      {"rsort", ir::ArrayMethodKind::kRsort},
+      {"reverse", ir::ArrayMethodKind::kReverse},
+      {"shuffle", ir::ArrayMethodKind::kShuffle},
+  };
+  for (const auto& [k, v] : kMap)
+    if (name == k) return v;
   return std::nullopt;
 }
 
@@ -102,9 +87,153 @@ struct ResolvedArrayReceiver {
   bool index_is_string = false;
   ClassId elem_class_id = ClassId::Invalid();
   lang::ResolvedType elem_rt;
+  bool is_assoc = false;
 };
 
+bool FillReceiverFromHvl(ir::HvlKind hk, uint32_t ew, bool es, bool e4, bool estr, bool ereal,
+                         bool kstr, ClassId cid, const lang::ResolvedType* rt, bool allow_assoc,
+                         ResolvedArrayReceiver& out) {
+  if (hk == ir::HvlKind::kAssocArray && !allow_assoc) {
+    out.is_assoc = true;
+    return false;
+  }
+  if (hk != ir::HvlKind::kQueue && hk != ir::HvlKind::kDynArray &&
+      hk != ir::HvlKind::kAssocArray && hk != ir::HvlKind::kFixedArrayRef)
+    return false;
+  out.collection_kind = hk, out.elem_width = ew, out.elem_signed = es, out.elem_four_state = e4;
+  out.elem_is_string = estr, out.elem_is_real = ereal;
+  out.index_is_string = (hk == ir::HvlKind::kAssocArray) && kstr;
+  out.elem_class_id = cid;
+  if (rt != nullptr)
+    out.elem_rt = *rt, out.elem_four_state = rt->four_state;
+  return true;
+}
+
+bool FillReceiverFromSimArray(ArrayId aid, const ir::SimArray& arr, const lang::ResolvedType* rt,
+                              ResolvedArrayReceiver& out) {
+  out.fixed_array = aid, out.elem_width = arr.elem_width, out.elem_signed = arr.elem_signed;
+  out.elem_four_state = arr.elem_four_state;
+  if (rt != nullptr)
+    out.elem_rt = *rt;
+  return true;
+}
+
+const lang::ResolvedType* ResolveClassFieldRt(
+    const ir::SimDesign& design,
+    const std::vector<std::unordered_map<std::string, lang::ResolvedType>>& class_field_types,
+    const ir::SimClassDef& cdef, const std::string& fname) {
+  for (ClassId w = cdef.id; w.IsValid() && w.Index() < class_field_types.size();
+       w = (w.Index() < design.classes.size()) ? design.classes[w.Index()].base_class
+                                               : ClassId::Invalid()) {
+    if (const auto cfit = class_field_types[w.Index()].find(fname);
+        cfit != class_field_types[w.Index()].end())
+      return &cfit->second;
+  }
+  return nullptr;
+}
+
+ir::IrExprPtr ForeachIndexLiteral(int64_t index, SourceLoc loc) {
+  return std::make_unique<ir::IrExpr>(
+      ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::FromI64(32, index, true)}, .loc = loc});
+}
+
+ir::IrStmtPtr BuildForeachForLoop(uint32_t slot, int64_t init_val, ir::IrBinaryOp cmp_op,
+                                  ir::IrExprPtr bound_e, bool asc, ir::IrStmtPtr inner_body,
+                                  SourceLoc loc) {
+  auto mk_lv = [&]() {
+    return ir::IrLvalue{.target = ir::LocalLval{.slot = slot, .width = 32, .is_signed = true},
+                        .width = 32,
+                        .is_signed = true};
+  };
+  auto mk_rd = [&]() {
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::LocalReadExpr{.slot = slot, .width = 32, .is_signed = true}, .loc = loc});
+  };
+  ir::ForIrStmt fs;
+  fs.init.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+      .node = ir::AssignIrStmt{.lhs = mk_lv(), .rhs = ForeachIndexLiteral(init_val, loc)},
+      .loc = loc}));
+  fs.cond = std::make_unique<ir::IrExpr>(
+      ir::IrExpr{.node = ir::BinaryIrExpr{.op = cmp_op, .lhs = mk_rd(), .rhs = std::move(bound_e)},
+                 .loc = loc});
+  fs.step.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
+      .node = ir::AssignIrStmt{.lhs = mk_lv(),
+                               .rhs = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                                   .node = ir::BinaryIrExpr{.op = asc ? ir::IrBinaryOp::kAdd
+                                                                      : ir::IrBinaryOp::kSub,
+                                                            .lhs = mk_rd(),
+                                                            .rhs = ForeachIndexLiteral(1, loc)},
+                                   .loc = loc})},
+      .loc = loc}));
+  fs.body = std::move(inner_body);
+  return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(fs), .loc = loc});
+}
+
 }  // namespace
+
+ir::IrStmtPtr BuildFixedForeachFor(uint32_t slot, int64_t left, int64_t right,
+                                   ir::IrStmtPtr inner_body, SourceLoc loc) {
+  const bool asc = (left <= right);
+  return BuildForeachForLoop(slot, left, asc ? ir::IrBinaryOp::kLe : ir::IrBinaryOp::kGe,
+                             ForeachIndexLiteral(right, loc), asc, std::move(inner_body), loc);
+}
+
+ir::IrStmtPtr BuildIndexForeachFor(uint32_t slot, ir::IrExprPtr coll_e, ir::IrStmtPtr inner_body,
+                                   SourceLoc loc) {
+  auto sz = std::make_unique<ir::IrExpr>(ir::IrExpr{
+      .node = std::make_unique<ir::HvlMethodCallIrExpr>(
+          ir::HvlMethodCallIrExpr{.receiver = std::move(coll_e), .method = "__foreach_size"}),
+      .loc = loc});
+  return BuildForeachForLoop(slot, 0, ir::IrBinaryOp::kLt, std::move(sz), true,
+                             std::move(inner_body), loc);
+}
+
+ir::IrExprPtr BuildAssocForeachIterCall(ir::IrExprPtr coll, std::string method, uint32_t slot,
+                                        uint32_t w, bool sgn, ir::HvlKind hk, ClassId cid,
+                                        SourceLoc loc) {
+  ir::HvlMethodCallIrExpr mc;
+  mc.receiver = std::move(coll);
+  mc.method = std::move(method);
+  mc.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+      .node = ir::LocalReadExpr{.slot = slot, .width = w, .is_signed = sgn, .four_state = false},
+      .loc = loc}));
+  mc.arg_lvals.emplace_back(ir::IrLvalue{
+      .target = ir::LocalLval{.slot = slot, .width = w, .is_signed = sgn, .four_state = false},
+      .width = w,
+      .is_signed = sgn,
+      .hvl_kind = hk,
+      .class_id = cid});
+  return std::make_unique<ir::IrExpr>(
+      ir::IrExpr{.node = std::make_unique<ir::HvlMethodCallIrExpr>(std::move(mc)), .loc = loc});
+}
+
+void PatchNestedHvlReadKinds(ir::IrExpr* expr, const std::vector<ir::HvlKind>& peeled_kinds,
+                             ir::HvlKind target_elem_kind) noexcept {
+  if (expr == nullptr || !IsContainerHvlKind(target_elem_kind))
+    return;
+  const ir::HvlKind leaf_ek =
+      (target_elem_kind == ir::HvlKind::kString) ? ir::HvlKind::kNone : target_elem_kind;
+  std::vector<ir::HvlIndexReadIrExpr*> chain;
+  for (ir::IrExpr* cur = expr; cur != nullptr;) {
+    auto* hr = std::get_if<ir::HvlIndexReadIrExpr>(&cur->node);
+    if (hr == nullptr)
+      break;
+    chain.push_back(hr);
+    cur = hr->handle_expr.get();
+  }
+  if (chain.empty())
+    return;
+  chain[0]->elem_kind = leaf_ek;
+  if (peeled_kinds.size() == chain.size()) {
+    std::ranges::reverse(chain);
+    for (size_t i = 0u; i < chain.size(); ++i) {
+      if (IsContainerHvlKind(peeled_kinds[i]))
+        chain[i]->kind = peeled_kinds[i];
+      const ir::HvlKind nk = (i + 1u < chain.size()) ? peeled_kinds[i + 1u] : leaf_ek;
+      chain[i]->elem_kind = (nk == ir::HvlKind::kString) ? ir::HvlKind::kNone : nk;
+    }
+  }
+}
 
 std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang::CallExpr& call,
                                                                       std::optional<size_t> sidx,
@@ -123,56 +252,22 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
   // Resolve receiver as fixed array, dynamic array, associative array, or queue.
   // IEEE 1800-2023 §8.14 / §23.9 lexical order: (1) local frame, (2) current class, (3) enclosing
   // scope.
-  auto resolve_class_field_rt = [&](const ir::SimClassDef& cdef,
-                                    const std::string& fname) -> const lang::ResolvedType* {
-    for (ClassId w = cdef.id; w.IsValid() && w.Index() < class_field_types_.size();
-         w = (w.Index() < design_.classes.size()) ? design_.classes[w.Index()].base_class
-                                                  : ClassId::Invalid()) {
-      if (const auto cfit = class_field_types_[w.Index()].find(fname);
-          cfit != class_field_types_[w.Index()].end()) {
-        return &cfit->second;
-      }
-    }
-    return nullptr;
+  auto fill_cls = [&](const ir::SimClassDef& cdef, const ir::ClassFieldMeta& fm,
+                      ResolvedArrayReceiver& out) {
+    const ir::HvlKind hk =
+        (fm.hvl_kind != ir::HvlKind::kNone) ? fm.hvl_kind
+                                            : (fm.is_array ? ir::HvlKind::kDynArray : ir::HvlKind::kNone);
+    return FillReceiverFromHvl(hk, fm.elem_width, fm.elem_signed, fm.four_state,
+                               fm.hvl_elem_is_string, fm.hvl_elem_is_real, fm.hvl_key_is_string,
+                               fm.class_id,
+                               ResolveClassFieldRt(design_, class_field_types_, cdef, fm.name),
+                               true, out);
   };
-  auto fill_from_class_field = [&](const ir::SimClassDef& cdef, const ir::ClassFieldMeta& fm,
-                                   ResolvedArrayReceiver& out) -> bool {
-    if (fm.hvl_kind != ir::HvlKind::kQueue && fm.hvl_kind != ir::HvlKind::kDynArray &&
-        fm.hvl_kind != ir::HvlKind::kAssocArray && !fm.is_array) {
-      return false;
-    }
-    out.collection_kind =
-        (fm.hvl_kind != ir::HvlKind::kNone) ? fm.hvl_kind : ir::HvlKind::kDynArray;
-    out.elem_width = fm.elem_width;
-    out.elem_signed = fm.elem_signed;
-    out.elem_four_state = fm.four_state;
-    out.elem_is_string = fm.hvl_elem_is_string;
-    out.elem_is_real = fm.hvl_elem_is_real;
-    out.index_is_string = (fm.hvl_kind == ir::HvlKind::kAssocArray) && fm.hvl_key_is_string;
-    out.elem_class_id = fm.class_id;
-    if (const auto* rt = resolve_class_field_rt(cdef, fm.name); rt != nullptr) {
-      out.elem_rt = *rt;
-    }
-    return true;
-  };
-  auto fill_from_sig = [&](const ir::SimSignal& s, const lang::ResolvedType* rt,
-                           ResolvedArrayReceiver& out) -> bool {
-    if (s.hvl_kind != ir::HvlKind::kQueue && s.hvl_kind != ir::HvlKind::kDynArray &&
-        s.hvl_kind != ir::HvlKind::kAssocArray && s.hvl_kind != ir::HvlKind::kFixedArrayRef) {
-      return false;
-    }
-    out.collection_kind = s.hvl_kind;
-    out.elem_width = s.hvl_elem_width;
-    out.elem_signed = s.hvl_elem_signed;
-    out.elem_is_string = s.hvl_elem_is_string;
-    out.elem_is_real = s.hvl_elem_is_real;
-    out.index_is_string = (s.hvl_kind == ir::HvlKind::kAssocArray) && s.hvl_key_is_string;
-    out.elem_class_id = s.class_id;
-    if (rt != nullptr) {
-      out.elem_rt = *rt;
-      out.elem_four_state = rt->four_state;
-    }
-    return true;
+  auto fill_sig = [&](const ir::SimSignal& s, const lang::ResolvedType* rt,
+                      ResolvedArrayReceiver& out) {
+    return FillReceiverFromHvl(s.hvl_kind, s.hvl_elem_width, s.hvl_elem_signed, false,
+                               s.hvl_elem_is_string, s.hvl_elem_is_real, s.hvl_key_is_string,
+                               s.class_id, rt, true, out);
   };
   ResolvedArrayReceiver rec;
   bool matched = false;
@@ -182,79 +277,49 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
     if (fb != nullptr) {
       if (const auto lit = fb->slot_by_name.find(id->name); lit != fb->slot_by_name.end()) {
         shadowed = true;
-        const ir::LocalSlotMeta& lm = (*fb->slots)[lit->second];
-        if (lm.hvl_kind == ir::HvlKind::kQueue || lm.hvl_kind == ir::HvlKind::kDynArray ||
-            lm.hvl_kind == ir::HvlKind::kAssocArray || lm.hvl_kind == ir::HvlKind::kFixedArrayRef) {
-          matched = true;
-          rec.collection_kind = lm.hvl_kind;
-          rec.elem_width = lm.hvl_elem_width;
-          rec.elem_signed = lm.hvl_elem_signed;
-          rec.elem_is_string = lm.hvl_elem_is_string;
-          rec.elem_is_real = lm.hvl_elem_is_real;
-          rec.index_is_string = (lm.hvl_kind == ir::HvlKind::kAssocArray) && lm.hvl_key_is_string;
-          rec.elem_class_id = lm.class_id;
-          if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
-            rec.elem_rt = tit->second;
-            rec.elem_four_state = tit->second.four_state;
-          }
-        }
+        const auto& lm = (*fb->slots)[lit->second];
+        const auto tit = fb->type_by_name.find(id->name);
+        matched = FillReceiverFromHvl(lm.hvl_kind, lm.hvl_elem_width, lm.hvl_elem_signed, false,
+                                      lm.hvl_elem_is_string, lm.hvl_elem_is_real,
+                                      lm.hvl_key_is_string, lm.class_id,
+                                      tit != fb->type_by_name.end() ? &tit->second : nullptr, true,
+                                      rec);
       } else if (const auto sait = fb->static_arrays.find(id->name);
                  sait != fb->static_arrays.end()) {
         shadowed = true;
-        const ir::SimArray& arr = design_.arrays[sait->second.Index()];
-        matched = true;
-        rec.fixed_array = sait->second;
-        rec.elem_width = arr.elem_width;
-        rec.elem_signed = arr.elem_signed;
-        rec.elem_four_state = arr.elem_four_state;
-        if (const auto tit = fb->static_types.find(id->name); tit != fb->static_types.end()) {
-          rec.elem_rt = tit->second;
-        }
+        const auto tit = fb->static_types.find(id->name);
+        matched = FillReceiverFromSimArray(sait->second, design_.arrays[sait->second.Index()],
+                                           tit != fb->static_types.end() ? &tit->second : nullptr,
+                                           rec);
       } else if (const auto ssit = fb->static_signals.find(id->name);
                  ssit != fb->static_signals.end()) {
         shadowed = true;
         const auto tit = fb->static_types.find(id->name);
-        matched = fill_from_sig(design_.signals[ssit->second.Index()],
-                                (tit != fb->static_types.end()) ? &tit->second : nullptr, rec);
+        matched = fill_sig(design_.signals[ssit->second.Index()],
+                           tit != fb->static_types.end() ? &tit->second : nullptr, rec);
       }
     }
     if (!shadowed && current_class_.IsValid()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-      if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
-        shadowed = true;
-        matched = fill_from_class_field(cdef, cdef.fields[fit->second], rec);
-      } else if (const auto sfit = cdef.static_fields.find(id->name);
-                 sfit != cdef.static_fields.end()) {
-        shadowed = true;
-        matched = fill_from_sig(design_.signals[sfit->second.Index()], nullptr, rec);
-      }
+      if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end())
+        shadowed = true, matched = fill_cls(cdef, cdef.fields[fit->second], rec);
+      else if (const auto sfit = cdef.static_fields.find(id->name);
+               sfit != cdef.static_fields.end())
+        shadowed = true, matched = fill_sig(design_.signals[sfit->second.Index()], nullptr, rec);
     }
     if (!shadowed && sidx.has_value()) {
       const ScopeBinding b = LookupScopeBinding(*sidx, id->name);
-      if (b.array.has_value()) {
-        const ir::SimArray& arr = design_.arrays[b.array->Index()];
-        matched = true;
-        rec.fixed_array = *b.array;
-        rec.elem_width = arr.elem_width;
-        rec.elem_signed = arr.elem_signed;
-        rec.elem_four_state = arr.elem_four_state;
-        if (b.type != nullptr) {
-          rec.elem_rt = *b.type;
-        }
-      } else if (b.signal.has_value()) {
-        matched = fill_from_sig(design_.signals[b.signal->Index()], b.type, rec);
-      }
+      if (b.array.has_value())
+        matched = FillReceiverFromSimArray(*b.array, design_.arrays[b.array->Index()], b.type, rec);
+      else if (b.signal.has_value())
+        matched = fill_sig(design_.signals[b.signal->Index()], b.type, rec);
     }
   }
   if (!matched) {
-    // Also support class fields (`obj.q.find(...)` / `q_field.find(...)`) or chained locators!
     if (const auto* bmem = std::get_if<lang::MemberExpr>(&mem->base->node); bmem != nullptr) {
-      if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*bmem->base, sidx, fb);
-          cdef != nullptr) {
-        if (const auto fit = cdef->field_index.find(bmem->member); fit != cdef->field_index.end()) {
-          matched = fill_from_class_field(*cdef, cdef->fields[fit->second], rec);
-        }
-      }
+      if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*bmem->base, sidx, fb))
+        if (const auto fit = cdef->field_index.find(bmem->member); fit != cdef->field_index.end())
+          matched = fill_cls(*cdef, cdef->fields[fit->second], rec);
     }
   }
   if (!matched && !call.has_array_with) {
@@ -368,16 +433,21 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBareArrayMethodExpr(
   ir::ArrayMethodIrExpr am;
   am.kind = *kind_opt;
   bool is_array_recv = false;
-  auto set_from_sig = [&](const ir::SimSignal& s) -> bool {
-    if (s.hvl_kind != ir::HvlKind::kQueue && s.hvl_kind != ir::HvlKind::kDynArray &&
-        s.hvl_kind != ir::HvlKind::kAssocArray && s.hvl_kind != ir::HvlKind::kFixedArrayRef) {
+  auto set_from_meta = [&](ir::HvlKind hk, uint32_t ew, bool es, bool estr, bool kstr) -> bool {
+    if (hk != ir::HvlKind::kQueue && hk != ir::HvlKind::kDynArray &&
+        hk != ir::HvlKind::kAssocArray && hk != ir::HvlKind::kFixedArrayRef)
       return false;
-    }
-    am.collection_kind = s.hvl_kind;
-    am.elem_width = s.hvl_elem_width;
-    am.elem_signed = s.hvl_elem_signed;
-    am.elem_is_string = s.hvl_elem_is_string;
-    am.index_is_string = (s.hvl_kind == ir::HvlKind::kAssocArray) && s.hvl_key_is_string;
+    am.collection_kind = hk, am.elem_width = ew, am.elem_signed = es, am.elem_is_string = estr;
+    am.index_is_string = (hk == ir::HvlKind::kAssocArray) && kstr;
+    return true;
+  };
+  auto set_from_sig = [&](const ir::SimSignal& s) {
+    return set_from_meta(s.hvl_kind, s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_is_string,
+                         s.hvl_key_is_string);
+  };
+  auto set_from_arr = [&](ArrayId aid) {
+    const ir::SimArray& arr = design_.arrays[aid.Index()];
+    am.fixed_array = aid, am.elem_width = arr.elem_width, am.elem_signed = arr.elem_signed;
     return true;
   };
   if (const auto* id = std::get_if<lang::IdentExpr>(&mem.base->node);
@@ -386,61 +456,37 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBareArrayMethodExpr(
     if (fb != nullptr) {
       if (const auto lit = fb->slot_by_name.find(id->name); lit != fb->slot_by_name.end()) {
         shadowed = true;
-        const ir::LocalSlotMeta& lm = (*fb->slots)[lit->second];
-        if (lm.hvl_kind == ir::HvlKind::kQueue || lm.hvl_kind == ir::HvlKind::kDynArray ||
-            lm.hvl_kind == ir::HvlKind::kAssocArray || lm.hvl_kind == ir::HvlKind::kFixedArrayRef) {
-          is_array_recv = true;
-          am.collection_kind = lm.hvl_kind;
-          am.elem_width = lm.hvl_elem_width;
-          am.elem_signed = lm.hvl_elem_signed;
-          am.elem_is_string = lm.hvl_elem_is_string;
-          am.index_is_string = (lm.hvl_kind == ir::HvlKind::kAssocArray) && lm.hvl_key_is_string;
-        }
+        const auto& lm = (*fb->slots)[lit->second];
+        is_array_recv = set_from_meta(lm.hvl_kind, lm.hvl_elem_width, lm.hvl_elem_signed,
+                                      lm.hvl_elem_is_string, lm.hvl_key_is_string);
       } else if (const auto sait = fb->static_arrays.find(id->name);
                  sait != fb->static_arrays.end()) {
-        shadowed = true;
-        is_array_recv = true;
-        const ir::SimArray& arr = design_.arrays[sait->second.Index()];
-        am.fixed_array = sait->second;
-        am.elem_width = arr.elem_width;
-        am.elem_signed = arr.elem_signed;
+        shadowed = true, is_array_recv = set_from_arr(sait->second);
       } else if (const auto ssit = fb->static_signals.find(id->name);
                  ssit != fb->static_signals.end()) {
-        shadowed = true;
-        is_array_recv = set_from_sig(design_.signals[ssit->second.Index()]);
+        shadowed = true, is_array_recv = set_from_sig(design_.signals[ssit->second.Index()]);
       }
     }
     if (!shadowed && current_class_.IsValid()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
         shadowed = true;
-        const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
-        if (fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray ||
-            fm.hvl_kind == ir::HvlKind::kAssocArray || fm.is_array) {
-          is_array_recv = true;
-          am.collection_kind =
-              (fm.hvl_kind != ir::HvlKind::kNone) ? fm.hvl_kind : ir::HvlKind::kDynArray;
-          am.elem_width = fm.elem_width;
-          am.elem_signed = fm.elem_signed;
-          am.elem_is_string = fm.hvl_elem_is_string;
-          am.index_is_string = (fm.hvl_kind == ir::HvlKind::kAssocArray) && fm.hvl_key_is_string;
-        }
+        const auto& fm = cdef.fields[fit->second];
+        const ir::HvlKind hk =
+            (fm.hvl_kind != ir::HvlKind::kNone) ? fm.hvl_kind
+                                                : (fm.is_array ? ir::HvlKind::kDynArray : ir::HvlKind::kNone);
+        is_array_recv =
+            set_from_meta(hk, fm.elem_width, fm.elem_signed, fm.hvl_elem_is_string, fm.hvl_key_is_string);
       } else if (const auto sfit = cdef.static_fields.find(id->name);
                  sfit != cdef.static_fields.end()) {
-        shadowed = true;
-        is_array_recv = set_from_sig(design_.signals[sfit->second.Index()]);
+        shadowed = true, is_array_recv = set_from_sig(design_.signals[sfit->second.Index()]);
       }
     }
     if (!shadowed && sidx.has_value()) {
-      if (const auto aid = LookupScopeArray(*sidx, id->name); aid.has_value()) {
-        is_array_recv = true;
-        const ir::SimArray& arr = design_.arrays[aid->Index()];
-        am.fixed_array = *aid;
-        am.elem_width = arr.elem_width;
-        am.elem_signed = arr.elem_signed;
-      } else if (const auto sig = LookupScopeSignal(*sidx, id->name); sig.has_value()) {
+      if (const auto aid = LookupScopeArray(*sidx, id->name))
+        is_array_recv = set_from_arr(*aid);
+      else if (const auto sig = LookupScopeSignal(*sidx, id->name))
         is_array_recv = set_from_sig(design_.signals[sig->Index()]);
-      }
     }
   }
   if (!is_array_recv) {
@@ -524,46 +570,18 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
 
   ResolvedArrayReceiver rec;
   bool matched = false;
-  bool is_assoc = false;
   auto resolve_cls_field = [&](const ir::SimClassDef& cdef, const ir::ClassFieldMeta& fm) {
-    if (fm.hvl_kind == ir::HvlKind::kAssocArray) {
-      is_assoc = true;
-    } else if (fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kDynArray ||
-               fm.is_array) {
-      matched = true;
-      rec.collection_kind =
-          (fm.hvl_kind != ir::HvlKind::kNone) ? fm.hvl_kind : ir::HvlKind::kDynArray;
-      rec.elem_width = fm.elem_width;
-      rec.elem_signed = fm.elem_signed;
-      rec.elem_four_state = fm.four_state;
-      rec.elem_is_string = fm.hvl_elem_is_string;
-      rec.elem_class_id = fm.class_id;
-      for (ClassId w = cdef.id; w.IsValid() && w.Index() < class_field_types_.size();
-           w = (w.Index() < design_.classes.size()) ? design_.classes[w.Index()].base_class
-                                                    : ClassId::Invalid()) {
-        if (const auto cfit = class_field_types_[w.Index()].find(fm.name);
-            cfit != class_field_types_[w.Index()].end()) {
-          rec.elem_rt = cfit->second;
-          break;
-        }
-      }
-    }
+    const ir::HvlKind hk =
+        (fm.hvl_kind != ir::HvlKind::kNone) ? fm.hvl_kind
+                                            : (fm.is_array ? ir::HvlKind::kDynArray : ir::HvlKind::kNone);
+    matched = FillReceiverFromHvl(hk, fm.elem_width, fm.elem_signed, fm.four_state,
+                                  fm.hvl_elem_is_string, fm.hvl_elem_is_real, false, fm.class_id,
+                                  ResolveClassFieldRt(design_, class_field_types_, cdef, fm.name),
+                                  false, rec);
   };
   auto resolve_sig = [&](const ir::SimSignal& s, const lang::ResolvedType* rt) {
-    if (s.hvl_kind == ir::HvlKind::kAssocArray) {
-      is_assoc = true;
-    } else if (s.hvl_kind == ir::HvlKind::kQueue || s.hvl_kind == ir::HvlKind::kDynArray) {
-      matched = true;
-      rec.collection_kind = s.hvl_kind;
-      rec.elem_width = s.hvl_elem_width;
-      rec.elem_signed = s.hvl_elem_signed;
-      rec.elem_is_string = s.hvl_elem_is_string;
-      rec.elem_class_id = s.class_id;
-      if (rt != nullptr) {
-        rec.elem_rt = *rt;
-        rec.elem_four_state = rt->four_state;
-      }
-    }
+    matched = FillReceiverFromHvl(s.hvl_kind, s.hvl_elem_width, s.hvl_elem_signed, false,
+                                  s.hvl_elem_is_string, false, false, s.class_id, rt, false, rec);
   };
   if (const auto* id = std::get_if<lang::IdentExpr>(&mem->base->node);
       id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
@@ -571,77 +589,48 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
     if (fb != nullptr) {
       if (const auto lit = fb->slot_by_name.find(id->name); lit != fb->slot_by_name.end()) {
         shadowed = true;
-        const ir::LocalSlotMeta& lm = (*fb->slots)[lit->second];
-        if (lm.hvl_kind == ir::HvlKind::kAssocArray) {
-          is_assoc = true;
-        } else if (lm.hvl_kind == ir::HvlKind::kQueue || lm.hvl_kind == ir::HvlKind::kDynArray ||
-                   lm.hvl_kind == ir::HvlKind::kFixedArrayRef) {
-          matched = true;
-          rec.collection_kind = lm.hvl_kind;
-          rec.elem_width = lm.hvl_elem_width;
-          rec.elem_signed = lm.hvl_elem_signed;
-          rec.elem_is_string = lm.hvl_elem_is_string;
-          rec.elem_class_id = lm.class_id;
-          if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end()) {
-            rec.elem_rt = tit->second;
-            rec.elem_four_state = tit->second.four_state;
-          }
-        }
+        const auto& lm = (*fb->slots)[lit->second];
+        const auto tit = fb->type_by_name.find(id->name);
+        matched = FillReceiverFromHvl(lm.hvl_kind, lm.hvl_elem_width, lm.hvl_elem_signed, false,
+                                      lm.hvl_elem_is_string, false, false, lm.class_id,
+                                      tit != fb->type_by_name.end() ? &tit->second : nullptr, false,
+                                      rec);
       } else if (const auto sait = fb->static_arrays.find(id->name);
                  sait != fb->static_arrays.end()) {
         shadowed = true;
-        const ir::SimArray& arr = design_.arrays[sait->second.Index()];
-        matched = true;
-        rec.fixed_array = sait->second;
-        rec.elem_width = arr.elem_width;
-        rec.elem_signed = arr.elem_signed;
-        rec.elem_four_state = arr.elem_four_state;
-        if (const auto tit = fb->static_types.find(id->name); tit != fb->static_types.end()) {
-          rec.elem_rt = tit->second;
-        }
+        const auto tit = fb->static_types.find(id->name);
+        matched = FillReceiverFromSimArray(sait->second, design_.arrays[sait->second.Index()],
+                                           tit != fb->static_types.end() ? &tit->second : nullptr,
+                                           rec);
       } else if (const auto ssit = fb->static_signals.find(id->name);
                  ssit != fb->static_signals.end()) {
         shadowed = true;
         const auto tit = fb->static_types.find(id->name);
         resolve_sig(design_.signals[ssit->second.Index()],
-                    (tit != fb->static_types.end()) ? &tit->second : nullptr);
+                    tit != fb->static_types.end() ? &tit->second : nullptr);
       }
     }
     if (!shadowed && current_class_.IsValid()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-      if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
-        shadowed = true;
-        resolve_cls_field(cdef, cdef.fields[fit->second]);
-      } else if (const auto sfit = cdef.static_fields.find(id->name);
-                 sfit != cdef.static_fields.end()) {
-        shadowed = true;
-        resolve_sig(design_.signals[sfit->second.Index()], nullptr);
-      }
+      if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end())
+        shadowed = true, resolve_cls_field(cdef, cdef.fields[fit->second]);
+      else if (const auto sfit = cdef.static_fields.find(id->name);
+               sfit != cdef.static_fields.end())
+        shadowed = true, resolve_sig(design_.signals[sfit->second.Index()], nullptr);
     }
     if (!shadowed && sidx.has_value()) {
       const ScopeBinding b = LookupScopeBinding(*sidx, id->name);
-      if (b.array.has_value()) {
-        const ir::SimArray& arr = design_.arrays[b.array->Index()];
-        matched = true;
-        rec.fixed_array = *b.array;
-        rec.elem_width = arr.elem_width;
-        rec.elem_signed = arr.elem_signed;
-        rec.elem_four_state = arr.elem_four_state;
-        if (b.type != nullptr) {
-          rec.elem_rt = *b.type;
-        }
-      } else if (b.signal.has_value()) {
+      if (b.array.has_value())
+        matched = FillReceiverFromSimArray(*b.array, design_.arrays[b.array->Index()], b.type, rec);
+      else if (b.signal.has_value())
         resolve_sig(design_.signals[b.signal->Index()], b.type);
-      }
     }
   } else if (const auto* bmem = std::get_if<lang::MemberExpr>(&mem->base->node); bmem != nullptr) {
-    if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*bmem->base, sidx, fb); cdef != nullptr) {
-      if (const auto fit = cdef->field_index.find(bmem->member); fit != cdef->field_index.end()) {
+    if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*bmem->base, sidx, fb))
+      if (const auto fit = cdef->field_index.find(bmem->member); fit != cdef->field_index.end())
         resolve_cls_field(*cdef, cdef->fields[fit->second]);
-      }
-    }
   }
-  if (is_assoc) {
+  if (rec.is_assoc) {
     return std::unexpected(
         Error::Make(ErrorCode::kElaboration,
                     fmt::format("array ordering method '{}' is not allowed on associative arrays "
@@ -702,6 +691,108 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
   }
 
   return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(am), .loc = loc});
+}
+
+ir::HvlKind RangeDimKindToHvlKind(lang::RangeDim::Kind k) noexcept {
+  if (k == lang::RangeDim::Kind::kQueue)
+    return ir::HvlKind::kQueue;
+  if (k == lang::RangeDim::Kind::kAssociative)
+    return ir::HvlKind::kAssocArray;
+  return ir::HvlKind::kDynArray;
+}
+
+bool IsQueueReturningArrayMethod(std::string_view name) noexcept {
+  const auto k = ClassifyArrayMethod(name);
+  if (!k.has_value() || IsOrderingMethod(*k))
+    return false;
+  return *k != ir::ArrayMethodKind::kSum && *k != ir::ArrayMethodKind::kProduct &&
+         *k != ir::ArrayMethodKind::kAnd && *k != ir::ArrayMethodKind::kOr &&
+         *k != ir::ArrayMethodKind::kXor;
+}
+
+bool CollectEnclosingLocalVarsForExpr(const lang::Stmt* stmt, const lang::IndexExpr* target,
+                                      std::vector<const lang::VarDecl*>& out) {
+  if (stmt == nullptr || target == nullptr) return false;
+  auto ehas = [&](auto&& self, const lang::Expr* e) -> bool {
+    if (e == nullptr) return false;
+    return std::visit(
+        [&](const auto& n) -> bool {
+          using T = std::decay_t<decltype(n)>;
+          if constexpr (std::is_same_v<T, lang::IndexExpr>)
+            return (&n == target) || self(self, n.base.get()) || self(self, n.index.get());
+          else if constexpr (std::is_same_v<T, lang::MemberExpr>) return self(self, n.base.get());
+          else if constexpr (std::is_same_v<T, lang::SliceExpr>)
+            return self(self, n.base.get()) || self(self, n.lhs.get()) || self(self, n.rhs.get());
+          else if constexpr (std::is_same_v<T, lang::UnaryExpr>) return self(self, n.operand.get());
+          else if constexpr (std::is_same_v<T, lang::BinaryExpr> || std::is_same_v<T, lang::AssignExpr>)
+            return self(self, n.lhs.get()) || self(self, n.rhs.get());
+          else if constexpr (std::is_same_v<T, lang::TernaryExpr>)
+            return self(self, n.cond.get()) || self(self, n.then_expr.get()) || self(self, n.else_expr.get());
+          else if constexpr (std::is_same_v<T, lang::CastExpr>)
+            return self(self, n.operand.get()) || self(self, n.width_expr.get());
+          else if constexpr (std::is_same_v<T, lang::ConcatExpr> || std::is_same_v<T, lang::StreamExpr>)
+            return std::ranges::any_of(n.elements, [&](const auto& el) { return self(self, el.get()); });
+          else if constexpr (std::is_same_v<T, lang::ReplicateExpr>)
+            return self(self, n.count.get()) || std::ranges::any_of(n.elements, [&](const auto& el) { return self(self, el.get()); });
+          else if constexpr (std::is_same_v<T, lang::CallExpr>)
+            return self(self, n.callee.get()) || self(self, n.array_with_expr.get()) ||
+                   std::ranges::any_of(n.args, [&](const auto& a) { return self(self, a.get()); });
+          else return false;
+        },
+        e->node);
+  };
+  auto rec = [&](const lang::Stmt* s) { return CollectEnclosingLocalVarsForExpr(s, target, out); };
+  auto visit_scoped = [&](const auto& vars, const auto& children) {
+    const size_t saved = out.size();
+    for (const lang::VarDecl& vd : vars) {
+      if (ehas(ehas, vd.init.get())) return true;
+      out.push_back(&vd);
+    }
+    if (std::ranges::any_of(children, [&](const auto& c) { return rec(c.get()); })) return true;
+    out.resize(saved);
+    return false;
+  };
+  return std::visit(
+      [&](const auto& n) -> bool {
+        using T = std::decay_t<decltype(n)>;
+        if constexpr (std::is_same_v<T, lang::BlockStmt>) return visit_scoped(n.local_vars, n.stmts);
+        else if constexpr (std::is_same_v<T, lang::ForkStmt>) return visit_scoped(n.locals, n.branches);
+        else if constexpr (std::is_same_v<T, lang::AssignStmt> || std::is_same_v<T, lang::ForceReleaseStmt>)
+          return ehas(ehas, n.lhs.get()) || ehas(ehas, n.rhs.get());
+        else if constexpr (std::is_same_v<T, lang::ExprStmt>) return ehas(ehas, n.expr.get());
+        else if constexpr (std::is_same_v<T, lang::ReturnStmt>) return ehas(ehas, n.value.get());
+        else if constexpr (std::is_same_v<T, lang::IfStmt>)
+          return ehas(ehas, n.cond.get()) || rec(n.then_branch.get()) || rec(n.else_branch.get());
+        else if constexpr (std::is_same_v<T, lang::CaseStmt>)
+          return ehas(ehas, n.selector.get()) || std::ranges::any_of(n.items, [&](const auto& ci) {
+                   return std::ranges::any_of(ci.patterns, [&](const auto& p) { return ehas(ehas, p.get()); }) || rec(ci.body.get());
+                 });
+        else if constexpr (std::is_same_v<T, lang::ForStmt>) {
+          const size_t saved = out.size();
+          for (const lang::VarDecl& iv : n.init_vars) {
+            if (ehas(ehas, iv.init.get())) return true;
+            out.push_back(&iv);
+          }
+          if (ehas(ehas, n.cond.get()) ||
+              std::ranges::any_of(n.init_stmts, [&](const auto& s) { return rec(s.get()); }) ||
+              std::ranges::any_of(n.step_stmts, [&](const auto& s) { return rec(s.get()); }) ||
+              rec(n.body.get())) return true;
+          out.resize(saved);
+          return false;
+        } else if constexpr (std::is_same_v<T, lang::WhileStmt> || std::is_same_v<T, lang::WaitStmt>)
+          return ehas(ehas, n.cond.get()) || rec(n.body.get());
+        else if constexpr (std::is_same_v<T, lang::ForeachStmt>) return ehas(ehas, n.array_expr.get()) || rec(n.body.get());
+        else if constexpr (std::is_same_v<T, lang::RepeatStmt>) return ehas(ehas, n.count.get()) || rec(n.body.get());
+        else if constexpr (std::is_same_v<T, lang::ForeverStmt> || std::is_same_v<T, lang::DelayStmt> ||
+                             std::is_same_v<T, lang::EventCtrlStmt> || std::is_same_v<T, lang::CycleDelayStmt>)
+          return rec(n.body.get());
+        else if constexpr (std::is_same_v<T, lang::ImmediateAssertStmt>)
+          return ehas(ehas, n.cond.get()) || rec(n.pass_stmt.get()) || rec(n.fail_stmt.get());
+        else if constexpr (std::is_same_v<T, lang::ExpectStmt> || std::is_same_v<T, lang::WaitOrderStmt>)
+          return rec(n.pass_stmt.get()) || rec(n.fail_stmt.get());
+        else return false;
+      },
+      stmt->node);
 }
 
 }  // namespace svpp::frontend::detail

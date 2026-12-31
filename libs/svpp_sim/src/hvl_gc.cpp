@@ -344,16 +344,15 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       }
     };
     for (uint32_t ei = 0u; ei < arr.total_elems; ++ei) {
-      if (const auto ev = state.ReadArrayElem(aid, ei); ev.has_value()) {
-        trace_arr_elem(*ev);
-      }
-      if (trace_preponed_arr) {
-        if (const auto pev = preponed_state.ReadArrayElem(aid, ei); pev.has_value()) {
+      if (const auto ev = state.ReadArrayElem(aid, ei); ev.has_value()) trace_arr_elem(*ev);
+      if (trace_preponed_arr)
+        if (const auto pev = preponed_state.ReadArrayElem(aid, ei); pev.has_value())
           trace_arr_elem(*pev);
-        }
-      }
     }
   }
+  for (const auto* views : {&sim_array_view_handles_, &sim_array_aux_view_handles_})
+    for (const auto& m : *views)
+      for (const auto& kv : m) mark_dyn_array(kv.second, false);
   if (trace_preponed && needs_preponed_hvl_containers) {
     for (const auto& [qid, q] : preponed_queues_) {
       const auto* qoffs = q.elem_handle_offsets.empty() ? nullptr : &q.elem_handle_offsets;

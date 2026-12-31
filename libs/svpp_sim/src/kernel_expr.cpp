@@ -165,20 +165,18 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
         } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
           const ArrayId ra = ResolveActiveArray(node.array);
           const ir::SimArray& arr = design.arrays[ra.Index()];
+          if (node.indices.size() < arr.dims.size())
+            return MaterializeSimArrayAsDynArray(design, state, node, locals, now, rec_depth);
           const bool is_elem = (node.indices.size() == arr.dims.size());
           const std::optional<ir::HvlKind> elem_hk =
               is_elem ? std::optional<ir::HvlKind>(arr.hvl_elem_kind) : std::nullopt;
           const auto make_arr_val = [&](Logic4 lv) -> EvalVal {
-            if (is_elem && arr.elem_is_real) {
-              const auto rv = std::bit_cast<double>(lv.ToU64().value_or(0));
-              return EvalVal{.is_string = false,
-                             .is_real = true,
-                             .real_val = rv,
+            if (is_elem && arr.elem_is_real)
+              return EvalVal{.is_real = true,
+                             .real_val = std::bit_cast<double>(lv.ToU64().value_or(0)),
                              .logic = std::move(lv),
                              .runtime_hvl_kind = elem_hk};
-            }
-            return EvalVal{
-                .is_string = false, .logic = std::move(lv), .runtime_hvl_kind = elem_hk};
+            return EvalVal{.logic = std::move(lv), .runtime_hvl_kind = elem_hk};
           };
           const auto lin =
               EvalArrayLinearIndex(design, state, arr, node.indices, locals, now, rec_depth);

@@ -414,7 +414,14 @@ void Kernel::Impl::FinishTaskCallFrame(const ir::SimDesign& design, StateBuffer&
       for (size_t i = 0; i < sub.args.size() && i < out_lvals->size(); ++i) {
         const std::optional<ir::IrLvalue>& lv = (*out_lvals)[i];
         const uint32_t slot = sub.args[i].local_slot;
-        if ((sub.args[i].dir == ir::ArgDir::kOutput || sub.args[i].dir == ir::ArgDir::kInout) &&
+        const bool already_sliced =
+            (i < tf.payload->captured_out_targets.size() &&
+             tf.payload->captured_out_targets[i].has_value() &&
+             (tf.payload->captured_out_targets[i]->kind == CapturedOutTarget::Kind::kArraySlice ||
+              tf.payload->captured_out_targets[i]->kind ==
+                  CapturedOutTarget::Kind::kArraySliceOob));
+        if (!already_sliced &&
+            (sub.args[i].dir == ir::ArgDir::kOutput || sub.args[i].dir == ir::ArgDir::kInout) &&
             lv.has_value() && slot < sub.locals.size() && slot < callee_locals.size()) {
           (void)WritebackContainerToFixedArray(design, state, *lv, sub.locals[slot],
                                                callee_locals[slot], pr.locals, now, 0u);

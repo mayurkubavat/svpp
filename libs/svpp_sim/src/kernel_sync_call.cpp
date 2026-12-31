@@ -39,31 +39,6 @@ struct ScopedDepth {
 }
 
 template <typename Impl>
-[[nodiscard]] std::optional<uint32_t> EvalArrayPrefixLinear(
-    Impl& self, const ir::SimDesign& design, const StateBuffer& state, const ir::SimArray& arr,
-    const std::vector<ir::IrExprPtr>& idx_exprs, const std::vector<Logic4>& locals, uint64_t now,
-    uint32_t rec_depth) {
-  uint32_t linear = 0u;
-  for (size_t d = 0u; d < idx_exprs.size(); ++d) {
-    if (idx_exprs[d] == nullptr) {
-      return std::nullopt;
-    }
-    const auto iv = self.EvalExpr(design, state, *idx_exprs[d], locals, now, rec_depth);
-    if (!iv.logic.IsKnown()) {
-      return std::nullopt;
-    }
-    const auto idx_i64 =
-        static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
-    const auto norm = arr.NormalizeIndex(d, idx_i64);
-    if (!norm.has_value()) {
-      return std::nullopt;
-    }
-    linear = linear * arr.dims[d].count + *norm;
-  }
-  return linear;
-}
-
-template <typename Impl>
 bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffer& state,
                        uint32_t sub_id, const std::vector<ir::IrExprPtr>& args,
                        const std::vector<std::optional<ir::IrLvalue>>& arg_lvals,
@@ -214,7 +189,12 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
     if (self.mut_state_for_calls_ != nullptr) {
       for (size_t i = 0u; i < sub.args.size() && i < arg_lvals.size(); ++i) {
         const uint32_t slot = sub.args[i].local_slot;
-        if ((sub.args[i].dir == ir::ArgDir::kOutput || sub.args[i].dir == ir::ArgDir::kInout) &&
+        const bool already_sliced =
+            (i < captured_out.size() && captured_out[i].has_value() &&
+             (captured_out[i]->kind == Impl::CapturedOutTarget::Kind::kArraySlice ||
+              captured_out[i]->kind == Impl::CapturedOutTarget::Kind::kArraySliceOob));
+        if (!already_sliced &&
+            (sub.args[i].dir == ir::ArgDir::kOutput || sub.args[i].dir == ir::ArgDir::kInout) &&
             arg_lvals[i].has_value() && slot < sub.locals.size() && slot < flocs.size()) {
           (void)self.WritebackContainerToFixedArray(design, *self.mut_state_for_calls_,
                                                     *arg_lvals[i], sub.locals[slot], flocs[slot],
@@ -237,7 +217,7 @@ Logic4 Kernel::Impl::MarshalFixedArrayToContainer(const ir::SimDesign& design,
   const ArrayId ra = ResolveActiveArray(ar.array);
   const ir::SimArray& arr = design.arrays[ra.Index()];
   const auto prefix =
-      EvalArrayPrefixLinear(*this, design, state, arr, ar.indices, caller_locals, now, rec_depth);
+      EvalArrayPrefixLinear(design, state, arr, ar.indices, caller_locals, now, rec_depth);
   if (!prefix.has_value()) {
     return AllocInitialLocalValue(slot_meta);
   }
@@ -322,54 +302,13 @@ bool Kernel::Impl::WritebackContainerToFixedArray(const ir::SimDesign& design, S
                                                   const std::vector<Logic4>& caller_locals,
                                                   uint64_t now, uint32_t rec_depth) {
   const auto* alv = ir::GetBoxedIf<ir::ArrayLval>(lv.target);
-  if (alv == nullptr || alv->slice.has_value()) {
-    return false;
-  }
-  const ArrayId ra = ResolveActiveArray(alv->array);
-  if (!ra.IsValid() || ra.Index() >= design.arrays.size()) {
-    return false;
-  }
-  const ir::SimArray& arr = design.arrays[ra.Index()];
-  if (alv->indices.size() >= arr.dims.size() ||
+  if (alv == nullptr || alv->slice.has_value() ||
       (slot_meta.hvl_kind != ir::HvlKind::kQueue && slot_meta.hvl_kind != ir::HvlKind::kDynArray)) {
     return false;
   }
-  const auto prefix =
-      EvalArrayPrefixLinear(*this, design, state, arr, alv->indices, caller_locals, now, rec_depth);
-  if (!prefix.has_value()) {
-    return true;
-  }
-  const size_t start_dim = alv->indices.size();
-  const auto write_dim = [&](auto&& rec, size_t d, uint32_t lin_prefix, uint32_t h,
-                             ir::HvlKind ck) -> void {
-    if (h == 0u) {
-      return;
-    }
-    const QueueSlot* q = (ck == ir::HvlKind::kQueue) ? hvl_heap.GetQueue(h) : nullptr;
-    const DynArraySlot* da = (q == nullptr) ? hvl_heap.GetDynArray(h) : nullptr;
-    if (q == nullptr && da == nullptr && ck != ir::HvlKind::kQueue) {
-      q = hvl_heap.GetQueue(h);
-    }
-    const size_t src_n = (q != nullptr) ? q->elems.size() : (da != nullptr ? da->elems.size() : 0u);
-    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(arr.dims[d].count, src_n));
-    const bool is_leaf = (d + 1u == arr.dims.size());
-    for (uint32_t i = 0u; i < count; ++i) {
-      const HvlValue& ev = (q != nullptr) ? q->elems[i] : da->elems[i];
-      const uint32_t lin = lin_prefix * arr.dims[d].count + i;
-      if (is_leaf) {
-        Logic4 val = ResizeForAssign(ev.bits, arr.elem_width, arr.elem_signed);
-        if (!arr.elem_four_state) {
-          val = val.ToTwoState();
-        }
-        CommitArrayWrite(state, ra, lin, val);
-      } else {
-        rec(rec, d + 1u, lin, ev.AsHandle(), InnerSeqKind(slot_meta, d == start_dim));
-      }
-    }
-  };
-  write_dim(write_dim, start_dim, *prefix, static_cast<uint32_t>(src_handle.ToU64().value_or(0)),
-            slot_meta.hvl_kind);
-  return true;
+  const ArrayId ra = ResolveActiveArray(alv->array);
+  return WriteContainerToSimArray(design, state, ra, alv->indices, src_handle, slot_meta.hvl_kind,
+                                  caller_locals, now, rec_depth);
 }
 
 Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
@@ -622,6 +561,14 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                 sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kString) {
               MutLocalSlot(sub.return_slot, locals) =
                   Logic4::FromU64(64, InternLocalString(rv.str), false);
+            } else if (sub.return_slot < sub.locals.size() &&
+                       (sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kDynArray ||
+                        sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kQueue ||
+                        sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kAssocArray)) {
+              const ir::LocalSlotMeta& rm = sub.locals[sub.return_slot];
+              MutLocalSlot(sub.return_slot, locals) = CloneContainerIfNeeded(
+                  rm.hvl_kind, ResolveReceiverHvlKind(design, rv, *node.value), rv.logic,
+                  rm.queue_capacity, detail::FixedArrayBoundsOf(rm), 0u, rm.hvl_elem_four_state);
             } else if (sub.return_is_real) {
               const double dv = EvalValAsDouble(rv);
               MutLocalSlot(sub.return_slot, locals) =

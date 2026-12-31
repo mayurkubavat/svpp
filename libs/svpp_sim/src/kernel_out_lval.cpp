@@ -69,6 +69,19 @@ Kernel::Impl::CapturedOutTarget Kernel::Impl::CaptureOutTarget(const ir::SimDesi
     } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
       const ArrayId ra = ResolveActiveArray(target.array);
       const ir::SimArray& arr = design.arrays[ra.Index()];
+      if (!target.slice.has_value() && target.indices.size() < arr.dims.size()) {
+        const auto prefix =
+            EvalArrayPrefixLinear(design, state, arr, target.indices, locals, now, rec_depth);
+        if (!prefix.has_value()) {
+          cap.kind = CapturedOutTarget::Kind::kArraySliceOob;
+          return;
+        }
+        cap.kind = CapturedOutTarget::Kind::kArraySlice;
+        cap.arr = ra;
+        cap.linear_idx = *prefix;
+        cap.slot = static_cast<uint32_t>(target.indices.size());
+        return;
+      }
       const auto lin =
           EvalArrayLinearIndex(design, state, arr, target.indices, locals, now, rec_depth);
       if (!lin.has_value()) {
@@ -302,7 +315,8 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
                                            uint64_t now, ProcessId driver,
                                            std::optional<std::string_view> rhs_str,
                                            ir::HvlKind rhs_hvl_kind) {
-  if (cap.kind == CapturedOutTarget::Kind::kNoop || cap.orig == nullptr) {
+  if (cap.kind == CapturedOutTarget::Kind::kNoop ||
+      cap.kind == CapturedOutTarget::Kind::kArraySliceOob || cap.orig == nullptr) {
     return;
   }
   const ir::IrLvalue& lv = *cap.orig;
@@ -313,6 +327,7 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
   };
   switch (cap.kind) {
     case CapturedOutTarget::Kind::kNoop:
+    case CapturedOutTarget::Kind::kArraySliceOob:
       return;
     case CapturedOutTarget::Kind::kFallback:
       if (mut_state != nullptr) {
@@ -352,14 +367,19 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
         return;
       }
       if (!cap.has_slice) {
-        const bool valid_sig = rs.Index() < design.signals.size();
-        const ir::HvlKind shk =
-            valid_sig ? design.signals[rs.Index()].hvl_kind : ir::HvlKind::kNone;
-        const auto s_bounds =
-            valid_sig ? FixedArrayBoundsOf(design.signals[rs.Index()]) : std::nullopt;
-        const Logic4 val_to_write = CloneContainerIfNeeded(
-            shk, rhs_hvl_kind, rhs,
-            shk == ir::HvlKind::kQueue ? design.signals[rs.Index()].queue_capacity : 0u, s_bounds);
+        const ir::SimSignal* ssig =
+            (rs.Index() < design.signals.size()) ? &design.signals[rs.Index()] : nullptr;
+        const ir::HvlKind shk = (ssig != nullptr) ? ssig->hvl_kind : ir::HvlKind::kNone;
+        const auto s_bounds = (ssig != nullptr) ? FixedArrayBoundsOf(*ssig) : std::nullopt;
+        const std::optional<bool> s_4s =
+            (ssig != nullptr) ? std::optional<bool>(ssig->hvl_elem_four_state) : std::nullopt;
+        Logic4 val_to_write = CloneContainerIfNeeded(
+            shk, rhs_hvl_kind, rhs, shk == ir::HvlKind::kQueue ? ssig->queue_capacity : 0u,
+            s_bounds, 0u, s_4s);
+        if (ssig != nullptr && shk == ir::HvlKind::kNone && !ssig->embedded_handle_kinds.empty()) {
+          val_to_write = CloneEmbeddedStructContainers(val_to_write, ssig->embedded_handle_offsets,
+                                                       ssig->embedded_handle_kinds);
+        }
         if (target->clocking != nullptr) {
           EnqueueClockingSignalWrite(design, mut_state, rs, *target->clocking, val_to_write,
                                      std::nullopt, 0u, now, driver, 0u, /*is_nba=*/false);
@@ -408,6 +428,13 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
       }
       const Logic4 updated = ApplySliceWrite(*cur, slice_rhs, r.lsb, r.width, r.clip_lo, r.clip_hi);
       CommitSignalWrite(design, *mut_state, rs, updated, driver);
+      return;
+    }
+    case CapturedOutTarget::Kind::kArraySlice: {
+      if (mut_state != nullptr) {
+        WriteContainerHandleToSimArray(design, *mut_state, cap.arr, cap.slot, cap.linear_idx, rhs,
+                                       rhs_hvl_kind);
+      }
       return;
     }
     case CapturedOutTarget::Kind::kArray:
@@ -478,18 +505,25 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
           const uint64_t sid = InternLocalString(*rhs_str);
           WriteLocalLval(*target, Logic4::FromU64(64, sid, false), locals, design, state, now, 0);
         } else {
+          const ir::LocalSlotMeta* lm =
+              (current_local_metas_ != nullptr && cap.slot < current_local_metas_->size())
+                  ? &(*current_local_metas_)[cap.slot]
+                  : nullptr;
           ir::HvlKind lhk = lv.hvl_kind;
-          const bool has_meta =
-              current_local_metas_ != nullptr && cap.slot < current_local_metas_->size();
-          if (lhk == ir::HvlKind::kNone && has_meta) {
-            lhk = (*current_local_metas_)[cap.slot].hvl_kind;
+          if (lhk == ir::HvlKind::kNone && lm != nullptr) {
+            lhk = lm->hvl_kind;
           }
-          const auto capacity = has_meta ? (*current_local_metas_)[cap.slot].queue_capacity : 0u;
-          const auto l_bounds =
-              has_meta ? FixedArrayBoundsOf((*current_local_metas_)[cap.slot]) : std::nullopt;
-          WriteLocalLval(*target,
-                         CloneContainerIfNeeded(lhk, rhs_hvl_kind, rhs, capacity, l_bounds), locals,
-                         design, state, now, 0);
+          const auto capacity = (lm != nullptr) ? lm->queue_capacity : 0u;
+          const auto l_bounds = (lm != nullptr) ? FixedArrayBoundsOf(*lm) : std::nullopt;
+          const std::optional<bool> l_4s =
+              (lm != nullptr) ? std::optional<bool>(lm->hvl_elem_four_state) : std::nullopt;
+          Logic4 lval =
+              CloneContainerIfNeeded(lhk, rhs_hvl_kind, rhs, capacity, l_bounds, 0u, l_4s);
+          if (lhk == ir::HvlKind::kNone && lm != nullptr && !lm->embedded_handle_kinds.empty()) {
+            lval = CloneEmbeddedStructContainers(lval, lm->embedded_handle_offsets,
+                                                 lm->embedded_handle_kinds);
+          }
+          WriteLocalLval(*target, lval, locals, design, state, now, 0);
         }
         return;
       }
@@ -591,85 +625,8 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
       return;
     }
     case CapturedOutTarget::Kind::kHvlContainerElem: {
-      if (mut_state == nullptr) {
-        return;
-      }
-      if (cap.has_slice && cap.slice.unknown) {
-        return;
-      }
-      const Logic4 slice_rhs = make_slice_rhs();
-      HvlValue hv = (rhs_str.has_value() && !cap.has_slice)
-                        ? HvlValue::FromString(std::string(*rhs_str))
-                        : HvlValue::FromLogic(rhs);
-      if (cap.hvl_kind == ir::HvlKind::kQueue) {
-        if (auto* q = hvl_heap.GetQueue(cap.handle); q != nullptr) {
-          if (!cap.key_valid || cap.u64_pos > q->elems.size()) {
-            EmitStdout("Warning: invalid queue write index\n");
-          } else if (cap.u64_pos < q->elems.size()) {
-            if (cap.has_slice) {
-              const Logic4 cur = q->elems[cap.u64_pos].bits.Resize(q->elem_width, q->elem_signed);
-              q->elems[cap.u64_pos] = HvlValue::FromLogic(
-                  ApplySliceWrite(cur, slice_rhs, cap.slice.lsb, cap.slice.width, cap.slice.clip_lo,
-                                  cap.slice.clip_hi));
-              return;
-            }
-            if (!hv.is_string) {
-              hv.bits = ResizeForAssign(rhs, q->elem_width, q->elem_signed);
-            }
-            const auto old_size = HvlHeap::EstimateValueBytes(q->elems[cap.u64_pos]);
-            const auto new_size = HvlHeap::EstimateValueBytes(hv);
-            if (new_size > old_size && !CheckHeapBudget(new_size - old_size)) {
-              return;
-            }
-            if (old_size > new_size) {
-              hvl_heap.ReleaseBytes(old_size - new_size);
-            }
-            q->elems[cap.u64_pos] = std::move(hv);
-          } else if (q->max_bound && cap.u64_pos >= q->max_bound) {
-            EmitStdout(
-                "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
-          } else if (CheckHeapBudget(HvlHeap::EstimateValueBytes(hv))) {
-            if (!hv.is_string) {
-              hv.bits = ResizeForAssign(rhs, q->elem_width, q->elem_signed);
-            }
-            q->elems.push_back(std::move(hv));
-          }
-        }
-      } else if (cap.hvl_kind == ir::HvlKind::kDynArray ||
-                 cap.hvl_kind == ir::HvlKind::kFixedArrayRef) {
-        if (auto* da = hvl_heap.GetDynArray(cap.handle); da != nullptr && cap.key_valid) {
-          if (const auto pos = da->ResolveIndex(cap.int_key); pos.has_value()) {
-            if (cap.has_slice) {
-              const Logic4 cur = da->elems[*pos].bits.Resize(da->elem_width, da->elem_signed);
-              da->elems[*pos] = HvlValue::FromLogic(
-                  ApplySliceWrite(cur, slice_rhs, cap.slice.lsb, cap.slice.width, cap.slice.clip_lo,
-                                  cap.slice.clip_hi));
-            } else {
-              da->elems[*pos] = std::move(hv);
-            }
-          }
-        }
-      } else if (cap.hvl_kind == ir::HvlKind::kAssocArray) {
-        if (auto* aa = hvl_heap.GetAssocArray(cap.handle); aa != nullptr && cap.key_valid) {
-          auto write_aa = [&](auto& map, const auto& key, size_t extra_bytes) {
-            const auto it = map.find(key);
-            if (cap.has_slice) {
-              const Logic4 cur = (it != map.end())
-                                     ? it->second.bits.Resize(aa->elem_width, aa->elem_signed)
-                                     : Logic4::Zero(aa->elem_width, aa->elem_signed);
-              hv = HvlValue::FromLogic(ApplySliceWrite(cur, slice_rhs, cap.slice.lsb,
-                                                       cap.slice.width, cap.slice.clip_lo,
-                                                       cap.slice.clip_hi));
-            }
-            if (it == map.end() && !CheckHeapBudget(HvlHeap::EstimateValueBytes(hv) + extra_bytes))
-              return;
-            map.insert_or_assign(key, std::move(hv));
-          };
-          if (aa->key_is_string)
-            write_aa(aa->str_map, cap.str_key, cap.str_key.size() + 64u);
-          else
-            write_aa(aa->int_map, cap.int_key, 64u);
-        }
+      if (mut_state != nullptr) {
+        CommitCapturedContainerElemOut(cap, rhs, make_slice_rhs(), rhs_str, rhs_hvl_kind);
       }
       return;
     }
@@ -705,9 +662,13 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
                 }
                 string_signals[sid.Index()] = std::string(*rhs_str);
               } else {
-                const Logic4 val =
-                    CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs, ssig.queue_capacity,
-                                           FixedArrayBoundsOf(ssig));
+                Logic4 val = CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs,
+                                                    ssig.queue_capacity, FixedArrayBoundsOf(ssig),
+                                                    0u, ssig.hvl_elem_four_state);
+                if (ssig.hvl_kind == ir::HvlKind::kNone && !ssig.embedded_handle_kinds.empty()) {
+                  val = CloneEmbeddedStructContainers(val, ssig.embedded_handle_offsets,
+                                                      ssig.embedded_handle_kinds);
+                }
                 CommitSignalWrite(design, *mut_state, sid, val, driver);
               }
             }
@@ -733,14 +694,20 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
             }
             obj->fields[fit->second] = HvlValue::FromLogic(updated);
           } else {
-            const Logic4 fval =
+            Logic4 fval =
                 rhs_str.has_value()
                     ? rhs
                     : (fhk == ir::HvlKind::kNone
                            ? (fm.four_state ? rhs.Resize(fm.width, fm.is_signed)
                                             : rhs.Resize(fm.width, fm.is_signed).ToTwoState())
                            : CloneContainerIfNeeded(fhk, rhs_hvl_kind, rhs, fm.queue_capacity,
-                                                    FixedArrayBoundsOf(fm)));
+                                                    FixedArrayBoundsOf(fm), 0u, fm.four_state,
+                                                    fm.unpacked_dims));
+            if (!rhs_str.has_value() && fhk == ir::HvlKind::kNone &&
+                !fm.embedded_handle_kinds.empty()) {
+              fval = CloneEmbeddedStructContainers(fval, fm.embedded_handle_offsets,
+                                                   fm.embedded_handle_kinds);
+            }
             if (auto* obj2 = hvl_heap.GetObject(ObjectId(cap.handle)); obj2 != nullptr) {
               obj2->fields[fit->second] = rhs_str.has_value()
                                               ? HvlValue::FromString(std::string(*rhs_str))
@@ -758,10 +725,14 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
             string_signals[ssid.Index()] = std::string(*rhs_str);
           } else {
             const ir::SimSignal& ssig = design.signals[ssid.Index()];
-            CommitSignalWrite(design, *mut_state, ssid,
-                              CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs,
-                                                     ssig.queue_capacity, FixedArrayBoundsOf(ssig)),
-                              driver);
+            Logic4 sval = CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs,
+                                                 ssig.queue_capacity, FixedArrayBoundsOf(ssig), 0u,
+                                                 ssig.hvl_elem_four_state);
+            if (ssig.hvl_kind == ir::HvlKind::kNone && !ssig.embedded_handle_kinds.empty()) {
+              sval = CloneEmbeddedStructContainers(sval, ssig.embedded_handle_offsets,
+                                                   ssig.embedded_handle_kinds);
+            }
+            CommitSignalWrite(design, *mut_state, ssid, sval, driver);
           }
         }
       } else if (cap.handle == 0u && cap.hvl_kind == ir::HvlKind::kClassObject) {

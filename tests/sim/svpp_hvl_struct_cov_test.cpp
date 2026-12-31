@@ -1136,4 +1136,600 @@ endmodule
   EXPECT_NE(res->stdout_text.find("VIF_Q a5\n"), std::string::npos) << res->stdout_text;
 }
 
+TEST(SvppHvlStructCovTest, FixedArrayMultiDimDeepCloneAndBounds) {
+  constexpr std::string_view kSrc = R"sv(
+module top;
+  class matrix_box;
+    bit [7:0]   a[4][4];
+    bit [7:0]   b[4][4];
+    bit [7:0]   c3[2][2][3];
+    bit [7:0]   d3[2][2][3];
+    logic [7:0] l4[2][4];
+    bit [7:0]   l2[2][4];
+    bit [7:0]   src_b[0:1][0:1];
+    bit [7:0]   dst_b[1:2][5:4];
+    bit [7:0]   q2[$][$];
+  endclass
+
+  initial begin
+    automatic matrix_box m = new();
+    automatic matrix_box m2;
+    automatic bit [7:0] loc2[][];
+    automatic bit [7:0] row0[$];
+    automatic bit [7:0] row1[$];
+
+    // 1. 2D fixed-array deep clone + value independence + recursive equality.
+    m.b[0][1] = 8'hAB;
+    m.b[3][2] = 8'h5C;
+    m.a = m.b;
+    if ((m.a == m.b) && !(m.a != m.b)) $display("EQ2D_BEFORE_OK");
+    m.b[0][1] = 8'hFF;
+    if (m.a[0][1] === 8'hAB && m.a[3][2] === 8'h5C && m.b[0][1] === 8'hFF &&
+        !(m.a == m.b) && (m.a != m.b)) begin
+      $display("DEEP2D_OK");
+    end
+
+    // 2. 3D fixed-array deep clone + value independence + recursive equality.
+    m.d3[1][0][2] = 8'h7E;
+    m.d3[0][1][1] = 8'h39;
+    m.c3 = m.d3;
+    if (m.c3 == m.d3) $display("EQ3D_BEFORE_OK");
+    m.d3[1][0][2] = 8'h11;
+    if (m.c3[1][0][2] === 8'h7E && m.c3[0][1][1] === 8'h39 && m.d3[1][0][2] === 8'h11 &&
+        m.c3 != m.d3) begin
+      $display("DEEP3D_OK");
+    end
+
+    // 3. 4-state 2D fixed array -> 2-state 2D fixed array converts X to 0 on leaves only.
+    m.l4[0][0] = 8'h5A;
+    m.l4[1][3] = 8'hA5;
+    m.l2 = m.l4;
+    if (m.l2[0][0] === 8'h5A && m.l2[1][3] === 8'hA5 && m.l2[0][1] === 8'h00 &&
+        m.l4[0][1] === 8'hxx) begin
+      $display("FOUR_TO_TWO_OK");
+    end
+
+    // 4. Different inner bounds (`[0:1][0:1]` -> `[1:2][5:4]`) preserve destination bounds.
+    m.src_b[0][0] = 8'h11;
+    m.src_b[0][1] = 8'h22;
+    m.src_b[1][0] = 8'h33;
+    m.src_b[1][1] = 8'h44;
+    m.dst_b = m.src_b;
+    m.src_b[0][0] = 8'hEE;
+    if (m.dst_b[1][5] === 8'h11 && m.dst_b[1][4] === 8'h22 &&
+        m.dst_b[2][5] === 8'h33 && m.dst_b[2][4] === 8'h44) begin
+      $display("INNER_BOUNDS_OK");
+    end
+
+    // 5. Local <-> class field 2D array deep clone independence.
+    loc2 = m.a;
+    m.a[3][2] = 8'h01;
+    if (loc2[3][2] === 8'h5C && loc2[0][1] === 8'hAB) $display("CLS_TO_LOC_OK");
+    loc2[0][1] = 8'h9D;
+    m.b = loc2;
+    loc2[0][1] = 8'h00;
+    if (m.b[0][1] === 8'h9D) $display("LOC_TO_CLS_OK");
+
+    // 6. 2D queue -> 2D fixed array conversion deep-clones nested rows.
+    row0 = '{8'hC1, 8'hC2};
+    row1 = '{8'hD1, 8'hD2};
+    m.q2 = '{row0, row1};
+    m.dst_b = m.q2;
+    m.q2[0][0] = 8'h00;
+    if (m.dst_b[1][5] === 8'hC1 && m.dst_b[1][4] === 8'hC2 &&
+        m.dst_b[2][5] === 8'hD1 && m.dst_b[2][4] === 8'hD2) begin
+      $display("Q2_TO_FIXED2_OK");
+    end
+
+    // 7. Shallow copy (`new m`) deep-clones 2D/3D fixed array fields.
+    m2 = new m;
+    m.c3[0][1][1] = 8'h00;
+    if (m2.c3[0][1][1] === 8'h39 && m2.dst_b[2][4] === 8'hD2) begin
+      $display("SHALLOW_COPY_OK");
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "fixed_array_nd_clone.sv");
+  EXPECT_NE(out.find("EQ2D_BEFORE_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("DEEP2D_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("EQ3D_BEFORE_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("DEEP3D_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("FOUR_TO_TWO_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("INNER_BOUNDS_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("CLS_TO_LOC_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("LOC_TO_CLS_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("Q2_TO_FIXED2_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("SHALLOW_COPY_OK\n"), std::string::npos) << out;
+}
+
+TEST(SvppHvlStructCovTest, FixedArrayOutputInoutWriteback) {
+  constexpr std::string_view kSrc = R"sv(
+module top;
+  logic [7:0] mod2d[2][4];
+  logic [7:0] mod3d[2][2][2];
+  int g_idx;
+
+  class holder_c;
+    logic [7:0] f4[2][4];
+    bit [7:0]   f2[2][4];
+    bit [7:0]   fb[1:2][5:4];
+  endclass
+
+  function automatic void fn_fill_2d(output logic [7:0] out_arr[][]);
+    out_arr = new[2];
+    out_arr[0] = new[4];
+    out_arr[1] = new[4];
+    out_arr[0][0] = 8'h11;
+    out_arr[0][2] = 8'h22;
+    out_arr[1][1] = 8'h33;
+    out_arr[1][3] = 8'h44;
+  endfunction
+
+  function automatic void fn_bump_inout_2d(inout logic [7:0] arr[][]);
+    arr[0][0] = arr[0][0] + 8'h10;
+    arr[1][3] = arr[1][3] + 8'h20;
+  endfunction
+
+  function automatic void fn_fill_3d(output logic [7:0] out_arr[][][]);
+    out_arr = new[2];
+    for (int i = 0; i < 2; i++) begin
+      out_arr[i] = new[2];
+      for (int j = 0; j < 2; j++) begin
+        out_arr[i][j] = new[2];
+        for (int k = 0; k < 2; k++) begin
+          out_arr[i][j][k] = 8'(i * 16 + j * 4 + k + 1);
+        end
+      end
+    end
+  endfunction
+
+  function automatic void fn_fill_row_mut_idx(output logic [7:0] row[]);
+    g_idx = 1;
+    row = new[4];
+    row[0] = 8'hA0;
+    row[1] = 8'hA1;
+    row[2] = 8'hA2;
+    row[3] = 8'hA3;
+  endfunction
+
+  task automatic task_fill_2d(output logic [7:0] out_arr[][]);
+    #1;
+    out_arr = new[2];
+    out_arr[0] = new[4];
+    out_arr[1] = new[4];
+    out_arr[0][1] = 8'h71;
+    out_arr[1][2] = 8'h82;
+  endtask
+
+  task automatic task_bump_inout_2d(inout logic [7:0] arr[][]);
+    #1;
+    arr[0][1] = arr[0][1] + 8'h05;
+    arr[1][2] = arr[1][2] + 8'h06;
+  endtask
+
+  function automatic void fn_fill_small(output logic [7:0] out_arr[][]);
+    out_arr = new[2];
+    out_arr[0] = new[2];
+    out_arr[1] = new[2];
+    out_arr[0][0] = 8'h91;
+    out_arr[0][1] = 8'h92;
+    out_arr[1][0] = 8'h93;
+    out_arr[1][1] = 8'h94;
+  endfunction
+
+  initial begin
+    automatic holder_c h = new();
+    automatic logic [7:0] loc2[][];
+
+    // 1. Function output & inout writeback to local 2D array.
+    fn_fill_2d(loc2);
+    fn_bump_inout_2d(loc2);
+    if (loc2[0][0] === 8'h21 && loc2[0][2] === 8'h22 && loc2[1][3] === 8'h64) begin
+      $display("FN_LOC_2D_OK");
+    end
+
+    // 2. Function output & inout writeback to class 2D fixed fields (4-state, 2-state, custom bounds).
+    fn_fill_2d(h.f4);
+    fn_bump_inout_2d(h.f4);
+    fn_fill_2d(h.f2);
+    fn_fill_small(h.fb);
+    if (h.f4[0][0] === 8'h21 && h.f4[1][3] === 8'h64 &&
+        h.f2[0][0] === 8'h11 && h.f2[0][1] === 8'h00 && h.f2[1][3] === 8'h44 &&
+        h.fb[1][5] === 8'h91 && h.fb[1][4] === 8'h92 && h.fb[2][4] === 8'h94) begin
+      $display("FN_CLS_2D_OK");
+    end
+
+    // 3. Function output & inout writeback to module 2D & 3D SimArrays.
+    fn_fill_2d(mod2d);
+    fn_bump_inout_2d(mod2d);
+    fn_fill_3d(mod3d);
+    if (mod2d[0][0] === 8'h21 && mod2d[0][2] === 8'h22 && mod2d[1][3] === 8'h64 &&
+        mod3d[0][0][0] === 8'h01 && mod3d[1][1][1] === 8'h16) begin
+      $display("FN_MOD_ND_OK");
+    end
+
+    // 4. Call-entry index capture on partial module array slice (`mod2d[g_idx]`).
+    g_idx = 0;
+    mod2d[1][0] = 8'h55;
+    fn_fill_row_mut_idx(mod2d[g_idx]);
+    if (g_idx == 1 && mod2d[0][0] === 8'hA0 && mod2d[0][3] === 8'hA3 && mod2d[1][0] === 8'h55) begin
+      $display("FN_MOD_SLICE_CAPTURE_OK");
+    end
+
+    // 5. Output writeback into nested container element (`h.f4[0]`).
+    fn_fill_row_mut_idx(h.f4[0]);
+    if (h.f4[0][0] === 8'hA0 && h.f4[0][3] === 8'hA3) begin
+      $display("FN_CONT_ELEM_OK");
+    end
+
+    // 6. Timed task output & inout writeback to local, class field, and module SimArray.
+    task_fill_2d(loc2);
+    task_bump_inout_2d(loc2);
+    task_fill_2d(h.f4);
+    task_bump_inout_2d(h.f4);
+    task_fill_2d(mod2d);
+    task_bump_inout_2d(mod2d);
+    if (loc2[0][1] === 8'h76 && loc2[1][2] === 8'h88 &&
+        h.f4[0][1] === 8'h76 && h.f4[1][2] === 8'h88 &&
+        mod2d[0][1] === 8'h76 && mod2d[1][2] === 8'h88) begin
+      $display("TASK_OUT_INOUT_2D_OK");
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "fixed_array_out_inout.sv");
+  EXPECT_NE(out.find("FN_LOC_2D_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("FN_CLS_2D_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("FN_MOD_ND_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("FN_MOD_SLICE_CAPTURE_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("FN_CONT_ELEM_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("TASK_OUT_INOUT_2D_OK\n"), std::string::npos) << out;
+}
+
+TEST(SvppHvlStructCovTest, SimArrayMaterializeMultiDimAndZeroHeapChurn) {
+  auto make_src = [](int iters) {
+    return std::string(R"sv(
+module top;
+  logic [7:0] mod2d[2][4];
+  logic [7:0] mod2d_out[2][4];
+  logic [7:0] mod2d_nba[2][4];
+  logic [7:0] mod3d[2][2][3];
+  logic [7:0] mod3d_out[2][2][3];
+  logic [7:0] mod_desc[3:2][5:4];
+
+  class ref_box;
+    logic [7:0] r2[2][4];
+    logic [7:0] r3[2][2][3];
+    logic [7:0] rdesc[3:2][5:4];
+    logic [7:0] row_ref[4];
+  endclass
+
+  function automatic logic [7:0] read_2d_elem(input logic [7:0] arr[][]);
+    arr[0][0] = 8'hFF;  // Mutating pass-by-value formal must not mutate caller `mod2d`.
+    return arr[1][3];
+  endfunction
+
+  function automatic logic [7:0] read_3d_elem(input logic [7:0] arr[][][]);
+    return arr[1][0][2];
+  endfunction
+
+  typedef logic [7:0] dyn2_t[][];
+  function automatic dyn2_t return_mod2d();
+    return mod2d;
+  endfunction
+
+  initial begin
+    automatic ref_box b = new();
+    automatic dyn2_t ret2;
+    automatic int match_2d = 0;
+    automatic int match_3d = 0;
+    automatic int match_row = 0;
+
+    for (int i = 0; i < 2; i++) begin
+      for (int j = 0; j < 4; j++) begin
+        mod2d[i][j] = 8'(i * 16 + j + 1);
+      end
+    end
+    for (int i = 0; i < 2; i++) begin
+      for (int j = 0; j < 2; j++) begin
+        for (int k = 0; k < 3; k++) begin
+          mod3d[i][j][k] = 8'(i * 32 + j * 8 + k + 1);
+        end
+      end
+    end
+    mod_desc[3][5] = 8'hC1;
+    mod_desc[3][4] = 8'hC2;
+    mod_desc[2][5] = 8'hD1;
+    mod_desc[2][4] = 8'hD2;
+
+    // 1. Whole-array reads into class 2D/3D/descending fields + value independence.
+    b.r2 = mod2d;
+    b.r3 = mod3d;
+    b.rdesc = mod_desc;
+    b.row_ref = mod2d[1];
+    b.r2[0][0] = 8'hEE;
+    if (mod2d[0][0] === 8'h01 && b.r2[1][3] === 8'h14 && b.r3[1][0][2] === 8'h23 &&
+        b.rdesc[3][5] === 8'hC1 && b.rdesc[2][4] === 8'hD2 && b.row_ref[3] === 8'h14) begin
+      $display("MAT_ASSIGN_ND_OK");
+    end
+    b.r2[0][0] = 8'h01;
+
+    // 2. Function args and return of module 2D/3D SimArray.
+    ret2 = return_mod2d();
+    mod2d[0][1] = 8'h99;
+    if (read_2d_elem(mod2d) === 8'h14 && read_3d_elem(mod3d) === 8'h23 &&
+        mod2d[0][0] === 8'h01 && ret2[0][1] === 8'h02) begin
+      $display("MAT_FUNC_ND_OK");
+    end
+    mod2d[0][1] = 8'h02;
+
+    // 3. Symmetric writeback (blocking & NBA) from N-D DynArraySlot into module SimArray.
+    mod2d_out = b.r2;
+    mod3d_out = b.r3;
+    mod2d_nba <= b.r2;
+    #1;
+    if (mod2d_out[1][3] === 8'h14 && mod3d_out[1][0][2] === 8'h23 &&
+        mod2d_nba[1][3] === 8'h14) begin
+      $display("MAT_WRITEBACK_ND_OK");
+    end
+
+    // 4. Whole-array and partial-slice reads must reuse cached N-D views (zero churn).
+    for (int iter = 0; iter < )sv") +
+           std::to_string(iters) + std::string(R"sv(; iter++) begin
+      if (mod2d == b.r2) match_2d++;
+      if (mod3d == b.r3) match_3d++;
+      if (mod2d[1] == b.row_ref) match_row++;
+    end
+    $display("CHURN_COUNTS %0d %0d %0d", match_2d, match_3d, match_row);
+    $finish;
+  end
+endmodule
+)sv");
+  };
+
+  auto design_10 =
+      svpp::frontend::CompileString("sim_array_nd_churn_10.sv", make_src(10), CompileOptions{});
+  ASSERT_TRUE(design_10.has_value()) << design_10.error().Format();
+  auto design_12k = svpp::frontend::CompileString("sim_array_nd_churn_12k.sv", make_src(12000),
+                                                  CompileOptions{});
+  ASSERT_TRUE(design_12k.has_value()) << design_12k.error().Format();
+
+  // Disable automatic GC so any per-read heap allocation would immediately show up in DynArrays().
+  RunOptions opts;
+  opts.max_time = 200;
+  opts.hvl_gc_threshold = 0u;
+  Kernel kernel_10(*design_10, opts);
+  auto res_10 = kernel_10.Run();
+  ASSERT_TRUE(res_10.has_value()) << res_10.error().Format();
+
+  Kernel kernel_12k(*design_12k, opts);
+  auto res = kernel_12k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("MAT_ASSIGN_ND_OK\n"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("MAT_FUNC_ND_OK\n"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("MAT_WRITEBACK_ND_OK\n"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("CHURN_COUNTS 12000 12000 12000\n"), std::string::npos)
+      << res->stdout_text;
+  EXPECT_EQ(kernel_12k.Heap().DynArrays().size(), kernel_10.Heap().DynArrays().size())
+      << "Expected zero additional DynArraySlot allocations across 35,970 extra SimArray reads";
+  EXPECT_LT(kernel_12k.Heap().DynArrays().size(), 128u);
+  EXPECT_LT(kernel_12k.GcStats().peak_live_containers, 128u);
+
+  // Also verify cached materialized views survive aggressive GC mid-expression.
+  RunOptions gc_opts;
+  gc_opts.max_time = 200;
+  gc_opts.hvl_gc_threshold = 2u;
+  Kernel gc_kernel(*design_12k, gc_opts);
+  auto gc_res = gc_kernel.Run();
+  ASSERT_TRUE(gc_res.has_value()) << gc_res.error().Format();
+  EXPECT_NE(gc_res->stdout_text.find("CHURN_COUNTS 12000 12000 12000\n"), std::string::npos)
+      << gc_res->stdout_text;
+}
+
+TEST(SvppHvlStructCovTest, SimArrayViewAliasingSvaPastQueueConcatSliceAndOobOut) {
+  constexpr std::string_view kSrc = R"sv(
+module top;
+  logic clk = 0;
+  always #5 clk = ~clk;
+
+  logic [7:0] arr2d[2][4];
+  logic [7:0] arr3d[2][2][3];
+  logic [7:0] big2d[512][16];
+  logic [7:0] oob2d[2][4];
+  int g_idx;
+  int cyc = 0;
+
+  typedef logic [7:0] row4_t[4];
+
+  function automatic int mutate_arr0_and_ret_zero();
+    arr2d[0][0] = arr2d[0][0] + 8'h01;
+    return 0;
+  endfunction
+
+  function automatic void fn_oob_out(output logic [7:0] row[]);
+    g_idx = 0;
+    row = new[4];
+    row[0] = 8'hF0;
+    row[1] = 8'hF1;
+    row[2] = 8'hF2;
+    row[3] = 8'hF3;
+  endfunction
+
+  function automatic void fn_oob_inout(inout logic [7:0] row[]);
+    g_idx = 1;
+    row = new[4];
+    row[0] = 8'hE0;
+    row[1] = 8'hE1;
+    row[2] = 8'hE2;
+    row[3] = 8'hE3;
+  endfunction
+
+  task automatic task_oob_out(output logic [7:0] row[]);
+    #1;
+    g_idx = 0;
+    row = new[4];
+    row[0] = 8'hD0;
+    row[1] = 8'hD1;
+    row[2] = 8'hD2;
+    row[3] = 8'hD3;
+  endtask
+
+  // SVA concurrent checks for `arr[0] == $past(arr[0])` and `$past(arr[0], 1) == $past(arr[0], 2)`.
+  // cyc 1: preponed={1,2,3,4} -> NBA updates to {0x20,2,3,4}
+  // cyc 2: preponed={0x20,2,3,4}, past1={1,2,3,4} -> diff
+  // cyc 3: preponed={0x20,2,3,4}, past1={0x20,2,3,4}, past2={1,2,3,4} -> cur==past1, past1!=past2
+  // cyc 4: preponed={0x20,2,3,4}, past1={0x20,2,3,4}, past2={0x20,2,3,4} -> past1==past2
+  assert property (@(posedge clk) (cyc == 2) |-> (arr2d[0] == $past(arr2d[0]))) begin
+    if ($sampled(cyc) == 2) $display("SVA_C2_UNEXPECTED_PASS");
+  end else
+    $display("SVA_C2_DIFF_FAIL_OK");
+
+  assert property (@(posedge clk) (cyc == 3) |-> (arr2d[0] == $past(arr2d[0]))) begin
+    if ($sampled(cyc) == 3) $display("SVA_C3_EQ_PASS_OK");
+  end else
+    $display("SVA_C3_UNEXPECTED_FAIL");
+
+  assert property (@(posedge clk) (cyc == 3) |-> ($past(arr2d[0], 1) == $past(arr2d[0], 2))) begin
+    if ($sampled(cyc) == 3) $display("SVA_C3_PAST12_UNEXPECTED_PASS");
+  end else
+    $display("SVA_C3_PAST12_DIFF_FAIL_OK");
+
+  assert property (@(posedge clk) (cyc == 4) |-> ($past(arr2d[0], 1) == $past(arr2d[0], 2))) begin
+    if ($sampled(cyc) == 4) $display("SVA_C4_PAST12_EQ_PASS_OK");
+  end else
+    $display("SVA_C4_PAST12_UNEXPECTED_FAIL");
+
+  always @(posedge clk) begin
+    if (cyc == 2 && (arr2d[0] == $past(arr2d[0])) === 1'b0) begin
+      $display("PROC_PAST_C2_DIFF_OK");
+    end
+    if (cyc == 3 && (arr2d[0] == $past(arr2d[0])) === 1'b1 &&
+        ($past(arr2d[0], 1) == $past(arr2d[0], 2)) === 1'b0) begin
+      $display("PROC_PAST_C3_OK");
+    end
+    if (cyc == 4 && ($past(arr2d[0], 1) == $past(arr2d[0], 2)) === 1'b1) begin
+      $display("PROC_PAST_C4_EQ_OK");
+    end
+    cyc <= cyc + 1;
+    if (cyc == 1) begin
+      arr2d[0][0] <= 8'h20;
+    end
+  end
+
+  initial begin
+    automatic logic [7:0] q3[$][];
+    automatic row4_t warm_ref;
+    automatic logic [7:0] big_row[];
+    automatic bit eq_cold;
+    automatic bit eq_warm;
+    automatic bit neq_warm;
+
+    // Initialize arrays before first posedge clk (t=5).
+    for (int i = 0; i < 2; i++) begin
+      for (int j = 0; j < 4; j++) begin
+        arr2d[i][j] = 8'(i * 16 + j + 1);
+        oob2d[i][j] = 8'(8'h40 + i * 16 + j);
+      end
+    end
+    for (int i = 0; i < 2; i++) begin
+      for (int j = 0; j < 2; j++) begin
+        for (int k = 0; k < 3; k++) begin
+          arr3d[i][j][k] = 8'(i * 32 + j * 8 + k + 1);
+        end
+      end
+    end
+    big2d[0][0] = 8'hAB;
+    big2d[0][15] = 8'hCD;
+    big2d[7][3] = 8'hEF;
+
+    // 1. Slice-only materialization of huge 2D array (must not allocate all 512 rows).
+    big_row = big2d[0];
+    if (big_row[0] === 8'hAB && big_row[15] === 8'hCD && big2d[7][3] === 8'hEF) begin
+      $display("SLICE_ONLY_BIG_OK");
+    end
+
+    // 2. 3D SimArray queue concat isolation: mutating arr3d must not corrupt q3,
+    //    and mutating q3 must not corrupt arr3d or its cached views.
+    q3 = {arr3d[0]};
+    q3[0][1] = 8'hDD;
+    if (arr3d[0][0][1] === 8'h02) begin
+      automatic logic [7:0] snap_after[][] = arr3d[0];
+      arr3d[0][0][0] = 8'hEE;
+      if (q3.size() == 2 && q3[0][0] === 8'h01 && q3[0][1] === 8'hDD && q3[1][2] === 8'h0B &&
+          snap_after[0][0] === 8'h01 && snap_after[0][1] === 8'h02 && arr3d[0][0][0] === 8'hEE) begin
+        $display("QUEUE_CONCAT_3D_OK");
+      end
+    end
+
+    // 3. OOB output/inout ArrayLval slice capture must not write back after callee mutates index.
+    g_idx = 5;
+    fn_oob_out(oob2d[g_idx]);
+    if (g_idx == 0 && oob2d[0][0] === 8'h40 && oob2d[1][0] === 8'h50) begin
+      $display("OOB_FN_OUT_OK");
+    end
+    g_idx = -1;
+    fn_oob_inout(oob2d[g_idx]);
+    if (g_idx == 1 && oob2d[0][0] === 8'h40 && oob2d[1][0] === 8'h50) begin
+      $display("OOB_FN_INOUT_OK");
+    end
+
+    // Wait for SVA cycles 1..4 to complete before mutating arr2d in procedural checks.
+    repeat (5) @(posedge clk);
+    #1;
+
+    // Task OOB output slice capture (index fixed inside timed task).
+    g_idx = 9;
+    task_oob_out(oob2d[g_idx]);
+    if (g_idx == 0 && oob2d[0][0] === 8'h40 && oob2d[1][0] === 8'h50) begin
+      $display("OOB_TASK_OUT_OK");
+    end
+
+    // 4. Same-expression side-effect aliasing: LHS must retain pre-mutation snapshot.
+    arr2d[0][0] = 8'h10;
+    eq_cold = (arr2d[0] == arr2d[mutate_arr0_and_ret_zero()]);
+    warm_ref = arr2d[0];  // Warm cache for arr2d[0] with 8'h11.
+    eq_warm = (arr2d[0] == arr2d[mutate_arr0_and_ret_zero()]);
+    neq_warm = (arr2d[0] != arr2d[mutate_arr0_and_ret_zero()]);
+    if (eq_cold === 1'b0 && eq_warm === 1'b0 && neq_warm === 1'b1 &&
+        warm_ref[0] === 8'h11 && arr2d[0][0] === 8'h13) begin
+      $display("SIDE_EFFECT_ALIAS_OK");
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design =
+      svpp::frontend::CompileString("sim_array_alias_sva_oob.sv", std::string(kSrc), CompileOptions{});
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  RunOptions opts;
+  opts.max_time = 200;
+  opts.hvl_gc_threshold = 0u;
+  Kernel kernel(*design, opts);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  const std::string& out = res->stdout_text;
+  EXPECT_NE(out.find("SLICE_ONLY_BIG_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("QUEUE_CONCAT_3D_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("OOB_FN_OUT_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("OOB_FN_INOUT_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("OOB_TASK_OUT_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("SIDE_EFFECT_ALIAS_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("SVA_C2_DIFF_FAIL_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("SVA_C3_EQ_PASS_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("SVA_C3_PAST12_DIFF_FAIL_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("SVA_C4_PAST12_EQ_PASS_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("PROC_PAST_C2_DIFF_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("PROC_PAST_C3_OK\n"), std::string::npos) << out;
+  EXPECT_NE(out.find("PROC_PAST_C4_EQ_OK\n"), std::string::npos) << out;
+  EXPECT_EQ(out.find("UNEXPECTED"), std::string::npos) << out;
+  // Slice-only proof: big2d has 512 rows; reading big2d[0] must NOT allocate 512 DynArraySlots.
+  EXPECT_LT(kernel.Heap().DynArrays().size(), 128u);
+}
+
 }  // namespace

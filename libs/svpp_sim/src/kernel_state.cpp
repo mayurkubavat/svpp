@@ -551,6 +551,7 @@ void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t li
 
 void Kernel::Impl::NotifyArrayElemChanged(ArrayId arr, uint32_t linear_idx,
                                           const Logic4& after_val) {
+  InvalidateSimArrayViews(arr);
   if (owner_kernel_ != nullptr && (vcd.IsOpen() || owner_kernel_->hook_ != nullptr)) {
     const auto wv_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
@@ -646,50 +647,54 @@ Logic4 Kernel::Impl::EvalQueueConcatToHandle(const ir::SimDesign& design, const 
     const EvalVal pv = EvalExpr(design, state, *part, locals, now, rec_depth + 1);
     const ir::HvlKind pk = ResolveReceiverHvlKind(design, pv, *part);
     const auto ph = static_cast<uint32_t>(pv.logic.ToU64().value_or(0));
+    auto append_seq = [&](const auto* seq) {
+      elem_w = seq->elem_width;
+      elem_sg = seq->elem_signed;
+      elem_str = seq->elem_string;
+      elem_is_handle = elem_is_handle || seq->elem_is_handle;
+      if (elem_kind == ir::HvlKind::kNone && seq->elem_kind != ir::HvlKind::kNone) {
+        elem_kind = seq->elem_kind;
+      }
+      if (elem_handle_offsets.empty() && !seq->elem_handle_offsets.empty()) {
+        elem_handle_offsets = seq->elem_handle_offsets;
+        elem_handle_kinds = seq->elem_handle_kinds;
+      }
+      if (elem_max_bound == 0u && seq->elem_max_bound != 0u) {
+        elem_max_bound = seq->elem_max_bound;
+      }
+      const ir::HvlKind sek = seq->elem_kind;
+      const uint32_t smax = seq->elem_max_bound;
+      const auto soffs = seq->elem_handle_offsets;
+      const auto skinds = seq->elem_handle_kinds;
+      const bool clone_el = (sek == ir::HvlKind::kQueue || sek == ir::HvlKind::kDynArray ||
+                             sek == ir::HvlKind::kAssocArray || !skinds.empty());
+      std::vector<HvlValue> snap(seq->elems.begin(), seq->elems.end());
+      for (HvlValue& ev : snap) {
+        if (clone_el && !ev.is_string) {
+          if (sek == ir::HvlKind::kQueue || sek == ir::HvlKind::kDynArray ||
+              sek == ir::HvlKind::kAssocArray) {
+            ev = HvlValue::FromLogic(CloneContainerIfNeeded(sek, sek, ev.bits, smax));
+          } else if (!soffs.empty()) {
+            ev = HvlValue::FromLogic(CloneEmbeddedStructContainers(ev.bits, soffs, skinds));
+          }
+        }
+        out_elems.push_back(std::move(ev));
+      }
+    };
     if (pk == ir::HvlKind::kQueue) {
-      if (const auto* sq = hvl_heap.GetQueue(ph); sq != nullptr) {
-        elem_w = sq->elem_width;
-        elem_sg = sq->elem_signed;
-        elem_str = sq->elem_string;
-        elem_is_handle = elem_is_handle || sq->elem_is_handle;
-        if (elem_kind == ir::HvlKind::kNone && sq->elem_kind != ir::HvlKind::kNone) {
-          elem_kind = sq->elem_kind;
-        }
-        if (elem_handle_offsets.empty() && !sq->elem_handle_offsets.empty()) {
-          elem_handle_offsets = sq->elem_handle_offsets;
-          elem_handle_kinds = sq->elem_handle_kinds;
-        }
-        if (elem_max_bound == 0u && sq->elem_max_bound != 0u) {
-          elem_max_bound = sq->elem_max_bound;
-        }
-        out_elems.insert(out_elems.end(), sq->elems.begin(), sq->elems.end());
-      }
+      if (const auto* sq = hvl_heap.GetQueue(ph); sq != nullptr) append_seq(sq);
     } else if (pk == ir::HvlKind::kDynArray) {
-      if (const auto* sda = hvl_heap.GetDynArray(ph); sda != nullptr) {
-        elem_w = sda->elem_width;
-        elem_sg = sda->elem_signed;
-        elem_str = sda->elem_string;
-        elem_is_handle = elem_is_handle || sda->elem_is_handle;
-        if (elem_kind == ir::HvlKind::kNone && sda->elem_kind != ir::HvlKind::kNone) {
-          elem_kind = sda->elem_kind;
-        }
-        if (elem_handle_offsets.empty() && !sda->elem_handle_offsets.empty()) {
-          elem_handle_offsets = sda->elem_handle_offsets;
-          elem_handle_kinds = sda->elem_handle_kinds;
-        }
-        if (elem_max_bound == 0u && sda->elem_max_bound != 0u) {
-          elem_max_bound = sda->elem_max_bound;
-        }
-        out_elems.insert(out_elems.end(), sda->elems.begin(), sda->elems.end());
-      }
+      if (const auto* sda = hvl_heap.GetDynArray(ph); sda != nullptr) append_seq(sda);
     } else {
       if (pk == ir::HvlKind::kClassObject || pk == ir::HvlKind::kEvent ||
           pk == ir::HvlKind::kSemaphore || pk == ir::HvlKind::kMailbox ||
           pk == ir::HvlKind::kAssocArray) {
         elem_is_handle = true;
       }
-      out_elems.push_back(pv.is_string ? HvlValue::FromString(pv.str)
-                                       : HvlValue::FromLogic(pv.logic));
+      const Logic4 el = (pk == ir::HvlKind::kAssocArray)
+                            ? CloneContainerIfNeeded(pk, pk, pv.logic)
+                            : pv.logic;
+      out_elems.push_back(pv.is_string ? HvlValue::FromString(pv.str) : HvlValue::FromLogic(el));
     }
   }
   const uint32_t qh =

@@ -1017,4 +1017,392 @@ endmodule
 }
 #endif
 
+TEST(UvmTbLoweringTest, PureVirtualParameterizedSubscriberPolymorphicDispatch) {
+  constexpr std::string_view kSv = R"(
+typedef struct packed {
+  logic [7:0] tag;
+  logic [7:0] val;
+} sub_pkt_t;
+
+class my_txn;
+  int id;
+  int payload;
+  string label;
+  function new(int i = 0, int p = 0, string l = "");
+    id = i;
+    payload = p;
+    label = l;
+  endfunction
+endclass
+
+virtual class sub_base #(type T = int);
+  pure virtual function void write(T t);
+  pure virtual function T echo_with_meta(T t, int scale = 3, string tag = "def",
+                                         output int out_val, inout int io_val, ref int acc);
+  pure virtual function int sum_queue(int q[$], ref int rq[$]);
+  pure virtual function sub_pkt_t bump_struct(sub_pkt_t p);
+
+  function void dispatch(T t);
+    write(t);
+  endfunction
+endclass
+
+class my_sub extends sub_base#(my_txn);
+  int seen_count;
+  int last_id;
+  int last_payload;
+  string last_label;
+
+  function new();
+    seen_count = 0;
+    last_id = -1;
+    last_payload = -1;
+    last_label = "none";
+  endfunction
+
+  virtual function void write(my_txn t);
+    if (t != null) begin
+      seen_count++;
+      last_id = t.id;
+      last_payload = t.payload;
+      last_label = t.label;
+    end else begin
+      seen_count = -999;
+    end
+  endfunction
+
+  virtual function my_txn echo_with_meta(my_txn t, int scale = 3, string tag = "def",
+                                         output int out_val, inout int io_val, ref int acc);
+    my_txn res;
+    if (t == null) begin
+      out_val = -1;
+      return null;
+    end
+    out_val = t.payload * scale;
+    io_val = io_val + t.id;
+    acc = acc + scale;
+    res = new(t.id + 100, out_val, tag);
+    return res;
+  endfunction
+
+  virtual function int sum_queue(int q[$], ref int rq[$]);
+    int s = 0;
+    foreach (q[i]) s += q[i];
+    rq.push_back(s);
+    return s;
+  endfunction
+
+  virtual function sub_pkt_t bump_struct(sub_pkt_t p);
+    sub_pkt_t r = p;
+    r.tag = p.tag + 8'd1;
+    r.val = p.val + 8'd10;
+    return r;
+  endfunction
+endclass
+
+module top;
+  initial begin
+    my_sub concrete;
+    sub_base#(my_txn) bh;
+    my_txn t1, t2, ret_t;
+    automatic int ov = 0, iov = 5, racc = 2;
+    int q_in[$];
+    int q_ref[$];
+    automatic int qsum = 0;
+    automatic int chained_id = 0;
+    sub_pkt_t pin, pout;
+
+    concrete = new();
+    bh = concrete;
+    t1 = new(7, 11, "alpha");
+    t2 = new(9, 13, "beta");
+
+    bh.write(t1);
+    $display("W1=%0d:%0d:%0d:%s", concrete.seen_count, concrete.last_id,
+             concrete.last_payload, concrete.last_label);
+
+    bh.dispatch(t2);
+    $display("W2=%0d:%0d:%0d:%s", concrete.seen_count, concrete.last_id,
+             concrete.last_payload, concrete.last_label);
+
+    chained_id = bh.echo_with_meta(t1, , , ov, iov, racc).id;
+    $display("DEF=%0d:%0d:%0d:%0d", chained_id, ov, iov, racc);
+
+    ret_t = bh.echo_with_meta(t2, 4, "custom", ov, iov, racc);
+    $display("EXP=%0d:%0d:%s:%0d:%0d:%0d",
+             ret_t.id, ret_t.payload, ret_t.label, ov, iov, racc);
+
+    q_in = '{2, 4, 6};
+    q_ref = '{10};
+    qsum = bh.sum_queue(q_in, q_ref);
+    $display("Q=%0d:%0d:%0d", qsum, q_ref.size(), q_ref[1]);
+
+    pin.tag = 8'd5;
+    pin.val = 8'd20;
+    pout = bh.bump_struct(pin);
+    $display("ST=%0d:%0d", pout.tag, pout.val);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("pure_virtual_sub_poly.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text,
+            "W1=1:7:11:alpha\n"
+            "W2=2:9:13:beta\n"
+            "DEF=107:33:12:5\n"
+            "EXP=109:52:custom:52:21:9\n"
+            "Q=12:2:12\n"
+            "ST=6:30\n");
+}
+
+TEST(UvmTbLoweringTest, InterfaceClassAndNonParamPureVirtualPolymorphicCalls) {
+  constexpr std::string_view kSv = R"(
+class item_c;
+  int code;
+  function new(int c = 0);
+    code = c;
+  endfunction
+endclass
+
+virtual class worker_base;
+  pure virtual function int compute(int a, int b = 10, output int doubled);
+endclass
+
+interface class i_consumer #(type T = int);
+  pure virtual function void accept(T item, string note = "ok", ref int count);
+  pure virtual function T make_item(int seed);
+endclass
+
+interface class i_alpha;
+  pure virtual function int alpha_fn(int x, int y = 2);
+endclass
+
+interface class i_beta;
+  pure virtual function int beta_fn(int x, inout int acc);
+endclass
+
+interface class i_combined extends i_alpha, i_beta;
+endclass
+
+class concrete_impl extends worker_base implements i_consumer#(item_c), i_combined;
+  int last_code;
+  string last_note;
+
+  virtual function int compute(int a, int b = 10, output int doubled);
+    doubled = (a + b) * 2;
+    return a + b;
+  endfunction
+
+  virtual function void accept(item_c item, string note = "ok", ref int count);
+    if (item != null) begin
+      last_code = item.code;
+      last_note = note;
+      count = count + 1;
+    end else begin
+      last_code = -1;
+    end
+  endfunction
+
+  virtual function item_c make_item(int seed);
+    item_c obj = new(seed * 3);
+    return obj;
+  endfunction
+
+  virtual function int alpha_fn(int x, int y = 2);
+    return x * y;
+  endfunction
+
+  virtual function int beta_fn(int x, inout int acc);
+    acc = acc + x;
+    return acc;
+  endfunction
+endclass
+
+module top;
+  initial begin
+    automatic concrete_impl impl = new();
+    automatic worker_base wb = impl;
+    automatic i_consumer#(item_c) ic = impl;
+    automatic i_combined comb = impl;
+    automatic item_c it = new(42);
+    automatic int dbl = 0, cnt = 3, acc = 10;
+    int r1, r2, r3, r4, made_code;
+
+    r1 = wb.compute(5, , dbl);
+    ic.accept(it, , cnt);
+    made_code = ic.make_item(8).code;
+    r2 = comb.alpha_fn(6);
+    r3 = comb.alpha_fn(6, 5);
+    r4 = comb.beta_fn(7, acc);
+
+    $display("WB=%0d:%0d IC=%0d:%s:%0d:%0d COMB=%0d:%0d:%0d:%0d",
+             r1, dbl, impl.last_code, impl.last_note, cnt, made_code, r2, r3, r4, acc);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("iface_class_poly.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "WB=15:30 IC=42:ok:4:24 COMB=12:30:17:17\n");
+}
+
+TEST(UvmTbLoweringTest, CrossPackageSubscriberQueueBroadcastAndRefHandleArgs) {
+  constexpr std::string_view kSv = R"(
+package mini_uvm_pkg;
+  virtual class subscriber #(type T = int);
+    pure virtual function void write(T t);
+    pure virtual function void exchange(inout T t, output string tag);
+  endclass
+
+  class analysis_port #(type T = int);
+    subscriber#(T) subs[$];
+    function void connect(subscriber#(T) s);
+      subs.push_back(s);
+    endfunction
+    function void write(T t);
+      foreach (subs[i]) subs[i].write(t);
+    endfunction
+  endclass
+endpackage
+
+package user_pkg;
+  import mini_uvm_pkg::*;
+
+  class bus_txn;
+    int addr;
+    int data;
+    function new(int a = 0, int d = 0);
+      addr = a;
+      data = d;
+    endfunction
+  endclass
+
+  class scoreboard extends subscriber#(bus_txn);
+    int total_data;
+    int rx_count;
+    function new();
+      total_data = 0;
+      rx_count = 0;
+    endfunction
+    virtual function void write(bus_txn t);
+      if (t != null) begin
+        rx_count++;
+        total_data += t.addr + t.data;
+      end else begin
+        rx_count = -100;
+      end
+    endfunction
+    virtual function void exchange(inout bus_txn t, output string tag);
+      if (t != null) begin
+        t = new(t.addr + 1, t.data + 2);
+        tag = "swapped";
+      end else begin
+        tag = "null";
+      end
+    endfunction
+  endclass
+endpackage
+
+module top;
+  import mini_uvm_pkg::*;
+  import user_pkg::*;
+  initial begin
+    automatic analysis_port#(bus_txn) ap = new();
+    automatic scoreboard sb1 = new();
+    automatic scoreboard sb2 = new();
+    automatic subscriber#(bus_txn) bh = sb1;
+    automatic bus_txn tx = new(10, 25);
+    automatic string tag = "";
+    ap.connect(sb1);
+    ap.connect(sb2);
+    ap.write(tx);
+    bh.exchange(tx, tag);
+    $display("SB=%0d:%0d,%0d:%0d EX=%0d:%0d:%s",
+             sb1.rx_count, sb1.total_data, sb2.rx_count, sb2.total_data,
+             tx.addr, tx.data, tag);
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("cross_pkg_subscriber.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "SB=1:35,1:35 EX=11:27:swapped\n");
+}
+
+TEST(UvmTbLoweringTest, InterfaceClassMultiLevelMultipleInheritance) {
+  constexpr std::string_view kSv = R"(
+interface class IA;
+  pure virtual function int a();
+endclass
+
+interface class IB;
+  pure virtual function int b();
+endclass
+
+interface class IC extends IA, IB;
+endclass
+
+interface class ID extends IC;
+endclass
+
+class Impl implements ID;
+  int base_val;
+  function new(int v);
+    base_val = v;
+  endfunction
+  virtual function int a();
+    return base_val + 1;
+  endfunction
+  virtual function int b();
+    return base_val + 2;
+  endfunction
+endclass
+
+module top;
+  initial begin
+    automatic Impl obj = new(40);
+    automatic ID hd = obj;
+    automatic IC hc = hd;
+    automatic IA ha = hd;
+    automatic IB hb = hd;
+    $display("ID=%0d:%0d IC=%0d:%0d AB=%0d:%0d",
+             hd.a(), hd.b(), hc.a(), hc.b(), ha.a(), hb.b());
+  end
+endmodule
+)";
+
+  auto compiled =
+      frontend::CompileStringWithDiagnostics("iface_class_multilevel.sv", std::string(kSv));
+  ASSERT_FALSE(compiled.diagnostics.HasErrors())
+      << (compiled.diagnostics.Empty() ? "" : compiled.diagnostics.Diagnostics().front().message);
+  ASSERT_TRUE(compiled.design.has_value());
+
+  sim::Kernel kernel(*compiled.design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "ID=41:42 IC=41:42 AB=41:42\n");
+}
+
 }  // namespace

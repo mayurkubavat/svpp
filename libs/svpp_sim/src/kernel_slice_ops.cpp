@@ -377,4 +377,359 @@ bool Kernel::Impl::TryWriteBackSliceHandle(const ir::SimDesign& design, StateBuf
   return false;
 }
 
+Logic4 Kernel::Impl::CloneEmbeddedStructContainers(const Logic4& bits,
+                                                   const std::vector<uint32_t>& offsets,
+                                                   const std::vector<ir::HvlKind>& kinds,
+                                                   uint32_t depth) {
+  if (depth >= 32u || offsets.empty() || kinds.empty()) {
+    return bits;
+  }
+  // Snapshot vectors before allocating containers: `offsets`/`kinds` may alias a heap slot
+  // inside `hvl_heap` whose backing storage reallocates during `CloneContainerIfNeeded`.
+  const std::vector<uint32_t> offs_snap = offsets;
+  const std::vector<ir::HvlKind> kinds_snap = kinds;
+  Logic4 out = bits;
+  const size_t n = std::min(offs_snap.size(), kinds_snap.size());
+  for (size_t i = 0; i < n; ++i) {
+    const ir::HvlKind k = kinds_snap[i];
+    if (k != ir::HvlKind::kQueue && k != ir::HvlKind::kDynArray && k != ir::HvlKind::kAssocArray) {
+      continue;
+    }
+    if (static_cast<uint64_t>(offs_snap[i]) + 64u > static_cast<uint64_t>(out.Width())) {
+      continue;
+    }
+    const Logic4 hbits = detail::ExtractSlice(out, static_cast<int64_t>(offs_snap[i]), 64u, false);
+    const Logic4 cloned = CloneContainerIfNeeded(k, k, hbits, 0u, std::nullopt, depth + 1u);
+    out = detail::ApplySliceWrite(out, cloned, static_cast<int64_t>(offs_snap[i]), 64u);
+  }
+  return out;
+}
+
+Logic4 Kernel::Impl::CloneContainerIfNeeded(
+    ir::HvlKind dst_hk, ir::HvlKind src_hk, const Logic4& rhs, uint32_t capacity,
+    std::optional<std::pair<int64_t, bool>> dst_fixed_bounds, uint32_t depth,
+    std::optional<bool> dst_elem_four_state, std::span<const ir::ClassFieldDim> dst_dims) {
+  if (depth >= 32u || (dst_hk != ir::HvlKind::kAssocArray && dst_hk != ir::HvlKind::kQueue &&
+                       dst_hk != ir::HvlKind::kDynArray)) {
+    return rhs;
+  }
+  const auto src_h = static_cast<uint32_t>(rhs.ToU64().value_or(0));
+  if (src_h == 0u) {
+    return rhs;
+  }
+  const auto is_container = [](ir::HvlKind k) noexcept {
+    return k == ir::HvlKind::kQueue || k == ir::HvlKind::kDynArray || k == ir::HvlKind::kAssocArray;
+  };
+  if (!dst_fixed_bounds.has_value() && !dst_dims.empty() &&
+      dst_dims[0].kind == ir::HvlKind::kDynArray &&
+      (dst_dims[0].fixed_size > 0u || dst_dims[0].fixed_lo != 0 || dst_dims[0].fixed_descending)) {
+    dst_fixed_bounds = std::pair{dst_dims[0].fixed_lo, dst_dims[0].fixed_descending};
+  }
+  if (capacity == 0u && !dst_dims.empty() && dst_dims[0].kind == ir::HvlKind::kQueue) {
+    capacity = dst_dims[0].queue_capacity;
+  }
+  const std::span<const ir::ClassFieldDim> next_dims =
+      (dst_dims.size() > 1u) ? dst_dims.subspan(1u) : std::span<const ir::ClassFieldDim>{};
+  const auto next_dst_kind = [&](ir::HvlKind src_ek) noexcept -> ir::HvlKind {
+    if (!next_dims.empty() && is_container(next_dims[0].kind)) {
+      return next_dims[0].kind;
+    }
+    return src_ek;
+  };
+  const auto next_fixed_bounds = [&]() noexcept -> std::optional<std::pair<int64_t, bool>> {
+    if (!next_dims.empty() && next_dims[0].kind == ir::HvlKind::kDynArray &&
+        (next_dims[0].fixed_size > 0u || next_dims[0].fixed_lo != 0 ||
+         next_dims[0].fixed_descending)) {
+      return std::pair{next_dims[0].fixed_lo, next_dims[0].fixed_descending};
+    }
+    return std::nullopt;
+  };
+  const auto next_queue_cap = [&](uint32_t src_emax) noexcept -> uint32_t {
+    if (!next_dims.empty() && next_dims[0].kind == ir::HvlKind::kQueue) {
+      return next_dims[0].queue_capacity;
+    }
+    return src_emax;
+  };
+  const auto clone_elem = [&](const HvlValue& ev, ir::HvlKind ek, uint32_t emax, bool eh, bool estr,
+                              const std::vector<uint32_t>& eoffs,
+                              const std::vector<ir::HvlKind>& ekinds) -> HvlValue {
+    if (ev.is_string) {
+      return ev;
+    }
+    const ir::HvlKind dst_ek = next_dst_kind(ek);
+    if (is_container(ek) || is_container(dst_ek)) {
+      const ir::HvlKind eff_src_ek = is_container(ek) ? ek : dst_ek;
+      return HvlValue::FromLogic(CloneContainerIfNeeded(
+          dst_ek, eff_src_ek, ev.bits, next_queue_cap(emax), next_fixed_bounds(), depth + 1u,
+          dst_elem_four_state, next_dims));
+    }
+    if (!ekinds.empty() && !eoffs.empty()) {
+      return HvlValue::FromLogic(CloneEmbeddedStructContainers(ev.bits, eoffs, ekinds, depth + 1u));
+    }
+    if (!eh && !estr && dst_elem_four_state.has_value() && !*dst_elem_four_state &&
+        !ev.bits.IsKnown()) {
+      return HvlValue::FromLogic(ev.bits.ToTwoState());
+    }
+    return ev;
+  };
+  const ir::HvlKind eff_src = is_container(src_hk) ? src_hk : dst_hk;
+  if (dst_hk == ir::HvlKind::kAssocArray) {
+    const auto* src = hvl_heap.GetAssocArray(src_h);
+    if (src == nullptr) {
+      return rhs;
+    }
+    const auto snap = *src;
+    const ir::HvlKind dst_ek = next_dst_kind(snap.elem_kind);
+    const bool is_nested = (snap.elem_fixed_size > 0u) || is_container(dst_ek);
+    const bool e4s = (is_nested || snap.elem_is_handle || snap.elem_string)
+                         ? false
+                         : dst_elem_four_state.value_or(snap.elem_four_state);
+    const std::optional<bool> leaf_4s =
+        dst_elem_four_state.has_value() ? dst_elem_four_state : std::optional<bool>(snap.elem_four_state);
+    auto clone_assoc_val = [&](const HvlValue& v) -> HvlValue {
+      if (snap.elem_fixed_size > 0u) {
+        const auto inner_b = next_fixed_bounds().value_or(
+            std::pair{snap.elem_fixed_lo, snap.elem_fixed_descending});
+        return HvlValue::FromLogic(CloneContainerIfNeeded(ir::HvlKind::kDynArray,
+                                                          ir::HvlKind::kDynArray, v.bits, 0u,
+                                                          inner_b, depth + 1u, leaf_4s, next_dims));
+      }
+      return clone_elem(v, snap.elem_kind, snap.elem_max_bound, snap.elem_is_handle,
+                        snap.elem_string, snap.elem_handle_offsets, snap.elem_handle_kinds);
+    };
+    std::map<int64_t, HvlValue> new_int;
+    for (const auto& [k, v] : snap.int_map) {
+      new_int.emplace(k, clone_assoc_val(v));
+    }
+    std::map<std::string, HvlValue> new_str;
+    for (const auto& [k, v] : snap.str_map) {
+      new_str.emplace(k, clone_assoc_val(v));
+    }
+    std::optional<HvlValue> new_def;
+    if (snap.default_value.has_value()) {
+      new_def = clone_assoc_val(*snap.default_value);
+    }
+    const uint32_t dst_h = hvl_heap.AllocAssocArray(
+        snap.elem_width, snap.elem_signed, snap.key_is_string, snap.elem_is_handle,
+        snap.key_is_handle, snap.elem_handle_offsets, snap.elem_string,
+        next_queue_cap(snap.elem_max_bound), dst_ek, snap.elem_handle_kinds, snap.key_width,
+        snap.key_signed, snap.elem_fixed_size > 0u ? *leaf_4s : e4s, snap.elem_default_val,
+        snap.elem_fixed_size, snap.elem_fixed_lo, snap.elem_fixed_descending,
+        snap.elem_fixed_is_handle);
+    if (auto* dst = hvl_heap.GetAssocArray(dst_h); dst != nullptr) {
+      dst->int_map = std::move(new_int);
+      dst->str_map = std::move(new_str);
+      dst->default_value = std::move(new_def);
+    } else {
+      ReportHeapLimitIfExceeded();
+    }
+    return Logic4::FromU64(64u, dst_h, false);
+  }
+  if (dst_hk == ir::HvlKind::kQueue) {
+    const auto clone_seq = [&](const auto* src) {
+      const uint32_t ew = src->elem_width, emax = src->elem_max_bound;
+      const ir::HvlKind ek = src->elem_kind, dst_ek = next_dst_kind(ek);
+      const uint32_t dst_emax = next_queue_cap(emax);
+      const bool es = src->elem_signed, estr = src->elem_string;
+      const bool eh = src->elem_is_handle || is_container(dst_ek);
+      const bool e4s =
+          (eh || estr) ? false : dst_elem_four_state.value_or(src->elem_four_state);
+      const auto eoffs = src->elem_handle_offsets;
+      const auto ekinds = src->elem_handle_kinds;
+      const size_t orig_sz = src->elems.size(),
+                   count = capacity ? std::min<size_t>(capacity, orig_sz) : orig_sz;
+      std::vector<HvlValue> copied(src->elems.begin(),
+                                   src->elems.begin() + static_cast<std::ptrdiff_t>(count));
+      for (HvlValue& ev : copied) {
+        ev = clone_elem(ev, ek, emax, eh, estr, eoffs, ekinds);
+      }
+      const uint32_t dst_h = hvl_heap.AllocQueue(ew, es, estr, capacity, eh, eoffs, dst_emax,
+                                                 dst_ek, ekinds, e4s);
+      auto* dst = hvl_heap.GetQueue(dst_h);
+      if (dst == nullptr) {
+        ReportHeapLimitIfExceeded();
+        return Logic4::Zero(64, false);
+      }
+      for (HvlValue& ev : copied) {
+        if (!CheckHeapBudget(HvlHeap::EstimateValueBytes(ev))) {
+          return Logic4::Zero(64, false);
+        }
+        dst->elems.push_back(std::move(ev));
+      }
+      if (count != orig_sz) {
+        EmitStdout(
+            "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
+      }
+      return Logic4::FromU64(64u, dst_h, false);
+    };
+    if (eff_src == ir::HvlKind::kDynArray) {
+      if (const auto* src = hvl_heap.GetDynArray(src_h)) {
+        return clone_seq(src);
+      }
+    } else if (const auto* src = hvl_heap.GetQueue(src_h)) {
+      return clone_seq(src);
+    }
+    return rhs;
+  }
+  const auto clone_da = [&](const auto* src, int64_t dst_lo, bool dst_desc) {
+    const uint32_t ew = src->elem_width, emax = src->elem_max_bound;
+    const ir::HvlKind ek = src->elem_kind, dst_ek = next_dst_kind(ek);
+    const uint32_t dst_emax = next_queue_cap(emax);
+    const bool es = src->elem_signed, estr = src->elem_string;
+    const bool eh = src->elem_is_handle || is_container(dst_ek);
+    const bool e4s = (eh || estr) ? false : dst_elem_four_state.value_or(src->elem_four_state);
+    const auto eoffs = src->elem_handle_offsets;
+    const auto ekinds = src->elem_handle_kinds;
+    std::vector<HvlValue> copied(src->elems.begin(), src->elems.end());
+    for (HvlValue& ev : copied) {
+      ev = clone_elem(ev, ek, emax, eh, estr, eoffs, ekinds);
+    }
+    if (!CheckHeapBudget(static_cast<uint64_t>(copied.size()) * sizeof(HvlValue))) {
+      return Logic4::Zero(64, false);
+    }
+    const uint32_t dst_h = hvl_heap.AllocDynArray(ew, es, estr, 0u, e4s, dst_lo, dst_desc, eh,
+                                                  eoffs, dst_emax, dst_ek, ekinds);
+    if (auto* dst = hvl_heap.GetDynArray(dst_h); dst != nullptr) {
+      dst->elems = std::move(copied);
+    } else {
+      ReportHeapLimitIfExceeded();
+      return Logic4::Zero(64, false);
+    }
+    return Logic4::FromU64(64u, dst_h, false);
+  };
+  if (eff_src == ir::HvlKind::kQueue) {
+    if (const auto* src = hvl_heap.GetQueue(src_h)) {
+      return clone_da(src, dst_fixed_bounds ? dst_fixed_bounds->first : 0,
+                      dst_fixed_bounds ? dst_fixed_bounds->second : false);
+    }
+  } else if (const auto* src = hvl_heap.GetDynArray(src_h)) {
+    return clone_da(src, dst_fixed_bounds ? dst_fixed_bounds->first : src->index_lo,
+                    dst_fixed_bounds ? dst_fixed_bounds->second : src->index_descending);
+  }
+  return rhs;
+}
+
+void Kernel::Impl::CommitCapturedContainerElemOut(const CapturedOutTarget& cap, const Logic4& rhs,
+                                                  const Logic4& slice_rhs,
+                                                  std::optional<std::string_view> rhs_str,
+                                                  ir::HvlKind rhs_hvl_kind) {
+  if (cap.has_slice && cap.slice.unknown) {
+    return;
+  }
+  HvlValue hv = (rhs_str.has_value() && !cap.has_slice)
+                    ? HvlValue::FromString(std::string(*rhs_str))
+                    : HvlValue::FromLogic(rhs);
+  if (cap.hvl_kind == ir::HvlKind::kQueue) {
+    if (auto* q = hvl_heap.GetQueue(cap.handle); q != nullptr) {
+      if (!cap.key_valid || cap.u64_pos > q->elems.size()) {
+        EmitStdout("Warning: invalid queue write index\n");
+      } else if (cap.u64_pos < q->elems.size()) {
+        if (cap.has_slice) {
+          const Logic4 cur = q->elems[cap.u64_pos].bits.Resize(q->elem_width, q->elem_signed);
+          q->elems[cap.u64_pos] = HvlValue::FromLogic(
+              detail::ApplySliceWrite(cur, slice_rhs, cap.slice.lsb, cap.slice.width,
+                                      cap.slice.clip_lo, cap.slice.clip_hi));
+          return;
+        }
+        if (!hv.is_string) {
+          hv = PrepareContainerElemWrite(q->elem_kind, q->elem_max_bound, q->elem_handle_offsets,
+                                         q->elem_handle_kinds, rhs_hvl_kind, rhs, q->elem_width,
+                                         q->elem_signed, true);
+          q = hvl_heap.GetQueue(cap.handle);
+          if (q == nullptr || cap.u64_pos >= q->elems.size()) {
+            return;
+          }
+        }
+        const auto old_size = HvlHeap::EstimateValueBytes(q->elems[cap.u64_pos]);
+        const auto new_size = HvlHeap::EstimateValueBytes(hv);
+        if (new_size > old_size && !CheckHeapBudget(new_size - old_size)) {
+          return;
+        }
+        if (old_size > new_size) {
+          hvl_heap.ReleaseBytes(old_size - new_size);
+        }
+        q->elems[cap.u64_pos] = std::move(hv);
+      } else if (q->max_bound && cap.u64_pos >= q->max_bound) {
+        EmitStdout(
+            "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
+      } else {
+        if (!hv.is_string) {
+          hv = PrepareContainerElemWrite(q->elem_kind, q->elem_max_bound, q->elem_handle_offsets,
+                                         q->elem_handle_kinds, rhs_hvl_kind, rhs, q->elem_width,
+                                         q->elem_signed, true);
+          q = hvl_heap.GetQueue(cap.handle);
+          if (q == nullptr) {
+            return;
+          }
+        }
+        if (CheckHeapBudget(HvlHeap::EstimateValueBytes(hv))) {
+          q->elems.push_back(std::move(hv));
+        }
+      }
+    }
+  } else if (cap.hvl_kind == ir::HvlKind::kDynArray ||
+             cap.hvl_kind == ir::HvlKind::kFixedArrayRef) {
+    if (auto* da = hvl_heap.GetDynArray(cap.handle); da != nullptr && cap.key_valid) {
+      if (const auto pos = da->ResolveIndex(cap.int_key); pos.has_value()) {
+        if (cap.has_slice) {
+          const Logic4 cur = da->elems[*pos].bits.Resize(da->elem_width, da->elem_signed);
+          da->elems[*pos] = HvlValue::FromLogic(
+              detail::ApplySliceWrite(cur, slice_rhs, cap.slice.lsb, cap.slice.width,
+                                      cap.slice.clip_lo, cap.slice.clip_hi));
+        } else {
+          if (!hv.is_string) {
+            hv = PrepareContainerElemWrite(da->elem_kind, da->elem_max_bound,
+                                           da->elem_handle_offsets, da->elem_handle_kinds,
+                                           rhs_hvl_kind, rhs, da->elem_width, da->elem_signed,
+                                           false);
+            da = hvl_heap.GetDynArray(cap.handle);
+            if (da == nullptr || *pos >= da->elems.size()) {
+              return;
+            }
+          }
+          da->elems[*pos] = std::move(hv);
+        }
+      }
+    }
+  } else if (cap.hvl_kind == ir::HvlKind::kAssocArray) {
+    if (auto* aa = hvl_heap.GetAssocArray(cap.handle); aa != nullptr && cap.key_valid) {
+      if (!cap.has_slice && !hv.is_string) {
+        if (aa->elem_fixed_size > 0u) {
+          hv = HvlValue::FromLogic(CloneContainerIfNeeded(
+              ir::HvlKind::kDynArray, rhs_hvl_kind, rhs, 0u,
+              std::pair{aa->elem_fixed_lo, aa->elem_fixed_descending}, 0u, aa->elem_four_state));
+        } else {
+          hv = PrepareContainerElemWrite(aa->elem_kind, aa->elem_max_bound,
+                                         aa->elem_handle_offsets, aa->elem_handle_kinds,
+                                         rhs_hvl_kind, rhs, aa->elem_width, aa->elem_signed, false);
+        }
+        aa = hvl_heap.GetAssocArray(cap.handle);
+        if (aa == nullptr) {
+          return;
+        }
+      }
+      auto write_aa = [&](auto& map, const auto& key, size_t extra_bytes) {
+        const auto it = map.find(key);
+        if (cap.has_slice) {
+          const Logic4 cur = (it != map.end())
+                                 ? it->second.bits.Resize(aa->elem_width, aa->elem_signed)
+                                 : Logic4::Zero(aa->elem_width, aa->elem_signed);
+          hv = HvlValue::FromLogic(detail::ApplySliceWrite(
+              cur, slice_rhs, cap.slice.lsb, cap.slice.width, cap.slice.clip_lo,
+              cap.slice.clip_hi));
+        }
+        if (it == map.end() && !CheckHeapBudget(HvlHeap::EstimateValueBytes(hv) + extra_bytes)) {
+          return;
+        }
+        map.insert_or_assign(key, std::move(hv));
+      };
+      if (aa->key_is_string) {
+        write_aa(aa->str_map, cap.str_key, cap.str_key.size() + 64u);
+      } else {
+        write_aa(aa->int_map, cap.int_key, 64u);
+      }
+    }
+  }
+}
+
 }  // namespace svpp::sim

@@ -2881,4 +2881,320 @@ TEST(SvppCrvIeeeTest, UnsignedDistSignedRelationalTernaryAndWideningCast) {
   EXPECT_EQ(ReadSig(*design, kernel, "ok"), 1u);
 }
 
+TEST(SvppCrvIeeeTest, NonRandStringComparisonInRandomizeWith) {
+  constexpr std::string_view kSrc = R"sv(
+class Cfg;
+  string tag;
+  function new(string t); tag = t; endfunction
+endclass
+
+class InstrItem;
+  localparam string K_CONST = "vfr";
+  string mode;
+  rand bit [7:0] x;
+  rand bit [7:0] y;
+  rand bit [7:0] z;
+  rand bit [7:0] w;
+  constraint c_const_str {
+    (K_CONST == "vfr") -> w == 8'd77;
+  }
+endclass
+
+module top;
+  logic [31:0] ok_match = 0;
+  logic [31:0] ok_nomatch = 0;
+  logic [31:0] ok_two_vars = 0;
+  logic [31:0] ok_target_and_member = 0;
+
+  string mod_names[2];
+
+  initial begin
+    automatic InstrItem it = new();
+    automatic Cfg cfg = new("vfr");
+    automatic string k = "vfr";
+    automatic string s1 = $sformatf("%s_%0d", "vfr", 1);
+    automatic string s2 = {"vfr", "_1"};
+    automatic string s3 = "other_1";
+    automatic int idx = 0;
+
+    mod_names[0] = "vfr";
+    mod_names[1] = "off";
+
+    // 1. Implication, if/else, ternary, !=, ===, !== when k == "vfr"
+    if (it.randomize() with {
+          (k == "vfr") -> x inside {[10:20]};
+          !(k == "vfr") -> x inside {[50:60]};
+          if (k == "vfr") y == 8'd5; else y == 8'd9;
+          z == ((k == "vfr") ? 8'd1 : 8'd2);
+          (k != "off") -> w == 8'd77;
+        }) begin
+      if (it.x >= 10 && it.x <= 20 && it.y == 5 && it.z == 1 && it.w == 77) begin
+        ok_match = 1;
+      end
+    end
+
+    // 2. Same constraints when k == "off"
+    k = "off";
+    if (it.randomize() with {
+          (k == "vfr") -> x inside {[10:20]};
+          (k != "vfr") -> x inside {[50:60]};
+          if (k === "vfr") y == 8'd5; else y == 8'd9;
+          z == ((k !== "off") ? 8'd1 : 8'd2);
+        }) begin
+      if (it.x >= 50 && it.x <= 60 && it.y == 9 && it.z == 2) begin
+        ok_nomatch = 1;
+      end
+    end
+
+    // 3. Comparing two distinct heap string variables by value (s1 == s2, s1 != s3)
+    if (it.randomize() with {
+          (s1 == s2) -> x == 8'd33;
+          (s1 != s3) -> y == 8'd44;
+          if (s1 == s3) z == 8'd99; else z == 8'd55;
+        }) begin
+      if (it.x == 33 && it.y == 44 && it.z == 55) begin
+        ok_two_vars = 1;
+      end
+    end
+
+    // 4. Target non-rand string field, local:: prefix, class member string, indexed string array
+    it.mode = "vfr";
+    k = "vfr";
+    if (it.randomize() with {
+          (mode == "vfr") -> x == 8'd17;
+          (local::k == "vfr") -> y == 8'd18;
+          (cfg.tag == "vfr" && mod_names[idx] == "vfr") -> z == 8'd19;
+        }) begin
+      if (it.x == 17 && it.y == 18 && it.z == 19) begin
+        ok_target_and_member = 1;
+      end
+    end
+
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("crv_nonrand_str_cmp.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 921});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_match"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_nomatch"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_two_vars"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_target_and_member"), 1u);
+}
+
+TEST(SvppCrvIeeeTest, NonRandStringComparisonRejectsRandAndSideEffects) {
+  // 1. Rand-indexed string comparison must NOT be unsafely captured as a constant at entry.
+  constexpr std::string_view kRandIdxSrc = R"sv(
+class Tx;
+  rand bit [1:0] ridx;
+  rand bit [7:0] x;
+endclass
+module top;
+  string names[4];
+  initial begin
+    automatic Tx t = new();
+    void'(t.randomize() with { (names[ridx] == "vfr") -> x == 8'd5; });
+  end
+endmodule
+)sv";
+  auto bad_rand = CompileString("crv_str_cmp_rand_idx.sv", std::string(kRandIdxSrc), CrvOpts());
+  EXPECT_FALSE(bad_rand.has_value());
+
+  // 2. Side-effectful call inside string comparison must NOT be captured as side-effect-free.
+  constexpr std::string_view kSideEffSrc = R"sv(
+class Tx;
+  rand bit [7:0] x;
+endclass
+module top;
+  int calls = 0;
+  function string bump_and_get();
+    calls++;
+    return "vfr";
+  endfunction
+  initial begin
+    automatic Tx t = new();
+    void'(t.randomize() with { (bump_and_get() == "vfr") -> x == 8'd5; });
+  end
+endmodule
+)sv";
+  auto bad_call = CompileString("crv_str_cmp_side_effect.sv", std::string(kSideEffSrc), CrvOpts());
+  EXPECT_FALSE(bad_call.has_value());
+
+  // 3. local::names[rand_idx] == "b" must NOT bypass non-rand check via HasLocalRootExpr.
+  constexpr std::string_view kLocalBaseRandIdxSrc = R"sv(
+class Tx;
+  rand bit [1:0] rand_idx;
+  rand bit [7:0] x;
+endclass
+module top;
+  string names[4];
+  initial begin
+    automatic Tx t = new();
+    names[0] = "a"; names[1] = "b";
+    void'(t.randomize() with { (local::names[rand_idx] == "b") -> x == 8'd5; });
+  end
+endmodule
+)sv";
+  auto bad_local_rand =
+      CompileString("crv_str_cmp_local_rand_idx.sv", std::string(kLocalBaseRandIdxSrc), CrvOpts());
+  EXPECT_FALSE(bad_local_rand.has_value());
+
+  // 4. Class user method `obj.name()` with side effects must NOT be treated as pure enum `.name()`.
+  constexpr std::string_view kUserNameMethodSrc = R"sv(
+class BadObj;
+  int side_effect = 0;
+  function string name();
+    side_effect++;
+    return "ok";
+  endfunction
+endclass
+class Tx;
+  rand bit [7:0] x;
+endclass
+module top;
+  initial begin
+    automatic BadObj obj = new();
+    automatic Tx t = new();
+    void'(t.randomize() with { (obj.name() == "ok") -> x == 8'd1; });
+  end
+endmodule
+)sv";
+  auto bad_user_name =
+      CompileString("crv_str_cmp_user_name.sv", std::string(kUserNameMethodSrc), CrvOpts());
+  EXPECT_FALSE(bad_user_name.has_value());
+
+  // 5. Same negative check when compared against a string variable (not just a string literal).
+  constexpr std::string_view kUserNameVarCmpSrc = R"sv(
+class BadObj;
+  int side_effect = 0;
+  function string name();
+    side_effect++;
+    return "ok";
+  endfunction
+endclass
+class Tx;
+  rand bit [7:0] x;
+endclass
+module top;
+  initial begin
+    automatic BadObj obj = new();
+    automatic Tx t = new();
+    automatic string expected = "ok";
+    void'(t.randomize() with { (obj.name() == expected) -> x == 8'd1; });
+  end
+endmodule
+)sv";
+  auto bad_user_name_var =
+      CompileString("crv_str_cmp_user_name_var.sv", std::string(kUserNameVarCmpSrc), CrvOpts());
+  EXPECT_FALSE(bad_user_name_var.has_value());
+}
+
+TEST(SvppCrvIeeeTest, NonRandStringComparisonTargetRewriteAndScoping) {
+  constexpr std::string_view kSrc = R"sv(
+typedef enum logic [1:0] { ST_IDLE = 0, ST_RUN = 1 } state_e;
+
+class Entry;
+  string tag;
+  function new(string t);
+    tag = t;
+  endfunction
+endclass
+
+class C;
+  string mode;
+  static string s_mode = "fast";
+  int sel;
+  state_e st = ST_RUN;
+  rand bit [7:0] x;
+  rand bit [7:0] y;
+
+  function bit check_same_class_other(C other);
+    this.mode = "slow";
+    other.mode = "fast";
+    if (!other.randomize() with {
+          (mode == "fast") -> x == 8'd41;
+          (mode == "slow") -> x == 8'd99;
+          (this.mode == "fast") -> y == 8'd42;
+        }) return 0;
+    return (other.x == 8'd41 && other.y == 8'd42);
+  endfunction
+
+  function bit check_local_shadow();
+    automatic string mode = "slow";
+    automatic string s_mode = "other";
+    this.mode = "fast";
+    if (!this.randomize() with {
+          (mode == local::mode) -> x == 8'd99;
+          (mode != local::mode) -> x == 8'd51;
+          (s_mode != local::s_mode) -> y == 8'd52;
+        }) return 0;
+    if (this.x != 8'd51 || this.y != 8'd52) return 0;
+    // Also verify bare randomize() with local shadowing.
+    if (!randomize() with {
+          (mode != local::mode) -> x == 8'd61;
+          (st.name() == "ST_RUN") -> y == 8'd62;
+        }) return 0;
+    return (this.x == 8'd61 && this.y == 8'd62);
+  endfunction
+endclass
+
+module top;
+  logic ok_other = 0;
+  logic ok_shadow = 0;
+  logic ok_static = 0;
+  logic ok_local_idx = 0;
+  string names[3];
+  Entry entries[2];
+
+  initial begin
+    automatic C a = new();
+    automatic C b = new();
+    ok_other = a.check_same_class_other(b);
+    ok_shadow = a.check_local_shadow();
+
+    // Bare target-class static string field from outside the class.
+    if (a.randomize() with { (s_mode == "fast") -> x == 8'd73; }) begin
+      if (a.x == 8'd73) ok_static = 1;
+    end
+
+    // local::names[non_rand_target_field] and local::entries[non_rand_target_field].tag
+    names[0] = "a";
+    names[1] = "b";
+    names[2] = "c";
+    entries[0] = new("zero");
+    entries[1] = new("one");
+    a.sel = 1;
+    if (a.randomize() with {
+          (local::names[sel] == "b") -> x == 8'd84;
+          (local::entries[sel].tag == "one") -> y == 8'd85;
+        }) begin
+      if (a.x == 8'd84 && a.y == 8'd85) ok_local_idx = 1;
+    end
+
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("crv_str_cmp_scoping.sv", std::string(kSrc), CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 922});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_other"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_shadow"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_static"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_local_idx"), 1u);
+}
+
 }  // namespace

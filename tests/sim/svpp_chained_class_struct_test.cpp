@@ -1387,4 +1387,415 @@ endmodule
   EXPECT_NE(res->stdout_text.find("TMPL_FF_OK"), std::string::npos) << res->stdout_text;
 }
 
+TEST(SvppChainedClassStructTest, ForeachChainedMemberIndexAndNestedIndexedReceivers) {
+  constexpr std::string_view kSrc = R"sv(
+package foreach_chain_pkg;
+  class Opnd;
+    int fields[$];
+    function new(int a, int b);
+      fields.push_back(a);
+      fields.push_back(b);
+    endfunction
+  endclass
+
+  class Form;
+    Opnd opnds[$];
+  endclass
+
+  typedef struct {
+    int fields[3];
+  } opnd_s_t;
+
+  typedef struct {
+    opnd_s_t opnds[2];
+  } form_s_t;
+
+  class StructHolder;
+    opnd_s_t opnds[2];
+  endclass
+
+  class ArrProvider #(int W = 4);
+    typedef int arr_q_t[$];
+    static int call_count = 0;
+    static function arr_q_t get_arr();
+      arr_q_t r;
+      call_count++;
+      for (int i = 0; i < W; i++) r.push_back((i + 1) * 10);
+      return r;
+    endfunction
+  endclass
+endpackage
+
+module top;
+  import foreach_chain_pkg::*;
+
+  string cat_names[int];
+  string cat_list[int][$];
+  string fixed_names[3];
+  int    inst_kind[2];
+  form_s_t sforms[2];
+
+  initial begin
+    automatic Form forms[$];
+    automatic StructHolder holders[$];
+    automatic int q[$] = '{10, 20, 30, 40, 50};
+    automatic logic [7:0] vec = 8'b1010_0000;
+    automatic int cls_sum = 0;
+    automatic int str_sum = 0;
+    automatic int mix_sum = 0;
+    automatic int char_sum = 0;
+    automatic int list_cnt = 0;
+    automatic int fixed_str_chars = 0;
+    automatic int fixed_str_nested = 0;
+    automatic int call_sum = 0;
+    automatic int slice_sum = 0;
+    automatic int vec_ones = 0;
+
+    // 1. Class chain: forms[fi].opnds[k].fields[j]
+    begin
+      automatic Form f0 = new();
+      automatic Form f1 = new();
+      automatic Opnd o0 = new(1, 2);
+      automatic Opnd o1 = new(3, 4);
+      automatic Opnd o2 = new(5, 6);
+      f0.opnds.push_back(o0);
+      f0.opnds.push_back(o1);
+      f1.opnds.push_back(o2);
+      forms.push_back(f0);
+      forms.push_back(f1);
+      foreach (forms[fi])
+        foreach (forms[fi].opnds[k])
+          foreach (forms[fi].opnds[k].fields[j])
+            cls_sum += forms[fi].opnds[k].fields[j];
+    end
+
+    // 2. Struct chain: sforms[fi].opnds[k].fields[j]
+    for (int fi = 0; fi < 2; fi++)
+      for (int k = 0; k < 2; k++)
+        for (int j = 0; j < 3; j++)
+          sforms[fi].opnds[k].fields[j] = fi * 100 + k * 10 + j + 1;
+    foreach (sforms[fi])
+      foreach (sforms[fi].opnds[k])
+        foreach (sforms[fi].opnds[k].fields[j])
+          str_sum += sforms[fi].opnds[k].fields[j];
+
+    // 3. Mixed class -> struct -> fixed array: holders[fi].opnds[k].fields[j]
+    begin
+      automatic StructHolder h0 = new();
+      h0.opnds[0].fields = '{2, 4, 6};
+      h0.opnds[1].fields = '{8, 10, 12};
+      holders.push_back(h0);
+      foreach (holders[fi])
+        foreach (holders[fi].opnds[k])
+          foreach (holders[fi].opnds[k].fields[j])
+            mix_sum += holders[fi].opnds[k].fields[j];
+    end
+
+    // 4. Nested indexed receivers: cat_names[inst_kind[i]][b] & cat_list[inst_kind[i]][b]
+    cat_names[10] = "AB";
+    cat_names[20] = "CDE";
+    inst_kind[0] = 10;
+    inst_kind[1] = 20;
+    for (int i = 0; i < 2; i++)
+      foreach (cat_names[inst_kind[i]][b])
+        char_sum += int'(cat_names[inst_kind[i]].getc(b));
+
+    cat_list[10].push_back("x");
+    cat_list[10].push_back("y");
+    cat_list[20].push_back("z");
+    for (int i = 0; i < 2; i++)
+      foreach (cat_list[inst_kind[i]][b])
+        list_cnt += cat_list[inst_kind[i]][b].len();
+
+    // 5. Fixed SimArray of strings: both 2-var [i, b] and indexed [idx][b]
+    fixed_names[0] = "hi";
+    fixed_names[1] = "sv";
+    fixed_names[2] = "!";
+    foreach (fixed_names[i, b])
+      fixed_str_chars++;
+    foreach (fixed_names[0][b])
+      fixed_str_nested++;
+
+    // 6. Parameterized class static call receiver + sliced queue + packed slice
+    foreach (ArrProvider#(4)::get_arr()[i])
+      call_sum += i;
+    foreach (q[1:3][i])
+      slice_sum += i;
+    foreach (vec[7:4][i])
+      vec_ones += vec[4 + i];
+
+    // Expected:
+    // cls_sum = 1+2+3+4+5+6 = 21
+    // str_sum = (1+2+3)+(11+12+13)+(101+102+103)+(111+112+113) = 6+36+306+336 = 684
+    // mix_sum = 2+4+6+8+10+12 = 42
+    // char_sum = 65+66+67+68+69 = 335
+    // list_cnt = 3, fixed_str_chars = 5, fixed_str_nested = 2
+    // call_sum = 0+1+2+3 = 6, call_count == 1 (evaluated once!)
+    // slice_sum = 0+1+2 = 3, vec_ones = 2
+    if (cls_sum == 21 && str_sum == 684 && mix_sum == 42 &&
+        char_sum == 335 && list_cnt == 3 &&
+        fixed_str_chars == 5 && fixed_str_nested == 2 &&
+        call_sum == 6 && ArrProvider#(4)::call_count == 1 &&
+        slice_sum == 3 && vec_ones == 2) begin
+      $display("FOREACH_CHAINED_OK");
+    end else begin
+      $display("FAIL cls=%0d str=%0d mix=%0d ch=%0d lst=%0d fsc=%0d fsn=%0d cs=%0d cc=%0d ss=%0d vo=%0d",
+               cls_sum, str_sum, mix_sum, char_sum, list_cnt, fixed_str_chars, fixed_str_nested,
+               call_sum, ArrProvider#(4)::call_count, slice_sum, vec_ones);
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "foreach_chained_receivers.sv");
+  EXPECT_NE(out.find("FOREACH_CHAINED_OK"), std::string::npos) << out;
+}
+
+TEST(SvppChainedClassStructTest, ForeachThreeDimAndHigherNestedIterables) {
+  constexpr std::string_view kSrc = R"sv(
+class Table3D;
+  int m[string][string][$];
+  int mix[string][int][2];
+endclass
+
+module top;
+  int f3[2][3][4];
+  int mod_m[string][string][$];
+
+  initial begin
+    automatic Table3D t = new();
+    automatic int q3[$][$][$];
+    automatic int da3[][][];
+    automatic int f3_flat = 0, f3_nest = 0, f3_omit = 0;
+    automatic int q3_flat = 0, q3_nest = 0;
+    automatic int da3_flat = 0, da3_nest = 0;
+    automatic int mod_flat = 0, mod_nest = 0;
+    automatic int cls_flat = 0, cls_nest = 0;
+    automatic int mix_flat = 0, mix_omit = 0;
+
+    // 3D fixed array
+    for (int a = 0; a < 2; a++)
+      for (int b = 0; b < 3; b++)
+        for (int c = 0; c < 4; c++)
+          f3[a][b][c] = a * 100 + b * 10 + c;
+    foreach (f3[a, b, c]) f3_flat += f3[a][b][c];
+    foreach (f3[a])
+      foreach (f3[a][b])
+        foreach (f3[a][b][c])
+          f3_nest += f3[a][b][c];
+    foreach (f3[, j, ]) f3_omit += j; // 0+1+2 = 3
+
+    // 3D queue
+    begin
+      automatic int r00[$] = '{1, 2};
+      automatic int r01[$] = '{3};
+      automatic int r10[$] = '{4, 5, 6};
+      automatic int p0[$][$];
+      automatic int p1[$][$];
+      p0.push_back(r00);
+      p0.push_back(r01);
+      p1.push_back(r10);
+      q3.push_back(p0);
+      q3.push_back(p1);
+    end
+    foreach (q3[a, b, c]) q3_flat += q3[a][b][c];
+    foreach (q3[a])
+      foreach (q3[a][b])
+        foreach (q3[a][b][c])
+          q3_nest += q3[a][b][c];
+
+    // 3D dynamic array
+    da3 = new[2];
+    da3[0] = new[2];
+    da3[0][0] = new[2]; da3[0][0][0] = 10; da3[0][0][1] = 20;
+    da3[0][1] = new[1]; da3[0][1][0] = 30;
+    da3[1] = new[1];
+    da3[1][0] = new[2]; da3[1][0][0] = 40; da3[1][0][1] = 50;
+    foreach (da3[a, b, c]) da3_flat += da3[a][b][c];
+    foreach (da3[a])
+      foreach (da3[a][b])
+        foreach (da3[a][b][c])
+          da3_nest += da3[a][b][c];
+
+    // 3D assoc[string][string][$] as module signal
+    mod_m["alu"]["add"].push_back(7);
+    mod_m["alu"]["add"].push_back(8);
+    mod_m["alu"]["sub"].push_back(9);
+    mod_m["lsu"]["ld"].push_back(11);
+    foreach (mod_m[cl, k, i]) mod_flat += mod_m[cl][k][i];
+    foreach (mod_m[cl])
+      foreach (mod_m[cl][k])
+        foreach (mod_m[cl][k][i])
+          mod_nest += mod_m[cl][k][i];
+
+    // 3D assoc[string][string][$] & mixed assoc[string][int][2] as class fields
+    t.m["vec"]["fma"].push_back(100);
+    t.m["vec"]["fma"].push_back(200);
+    t.m["vec"]["mul"].push_back(300);
+    foreach (t.m[cl, k, i]) cls_flat += t.m[cl][k][i];
+    foreach (t.m[cl])
+      foreach (t.m[cl][k])
+        foreach (t.m[cl][k][i])
+          cls_nest += t.m[cl][k][i];
+
+    t.mix["a"][1][0] = 5;
+    t.mix["a"][1][1] = 6;
+    t.mix["b"][2][0] = 7;
+    t.mix["b"][2][1] = 8;
+    foreach (t.mix[cl, k, i]) mix_flat += t.mix[cl][k][i];
+    foreach (t.mix[, , i]) mix_omit += (i + 1); // fixed inner [0:1] -> 1+2 = 3
+
+    if (f3_flat == f3_nest && f3_flat == 1476 && f3_omit == 3 &&
+        q3_flat == 21 && q3_nest == 21 &&
+        da3_flat == 150 && da3_nest == 150 &&
+        mod_flat == 35 && mod_nest == 35 &&
+        cls_flat == 600 && cls_nest == 600 &&
+        mix_flat == 26 && mix_omit == 3) begin
+      $display("FOREACH_3D_OK");
+    end else begin
+      $display("FAIL f3=%0d/%0d/%0d q3=%0d/%0d da3=%0d/%0d mod=%0d/%0d cls=%0d/%0d mix=%0d/%0d",
+               f3_flat, f3_nest, f3_omit, q3_flat, q3_nest, da3_flat, da3_nest,
+               mod_flat, mod_nest, cls_flat, cls_nest, mix_flat, mix_omit);
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "foreach_3d_nested.sv");
+  EXPECT_NE(out.find("FOREACH_3D_OK"), std::string::npos) << out;
+
+  // Negative check 1: exceeding 3 dimensions must still fail compilation.
+  constexpr std::string_view kBadExcess = R"sv(
+module top;
+  int m[string][string][$];
+  initial begin
+    foreach (m[a, b, c, d]) $display("%0d", d);
+  end
+endmodule
+)sv";
+  auto bad1 = svpp::frontend::CompileString("foreach_3d_excess.sv", std::string(kBadExcess), {});
+  EXPECT_FALSE(bad1.has_value());
+
+  // Negative check 2: omitting outer loop var before dynamically-sized inner dim must fail.
+  constexpr std::string_view kBadOmit = R"sv(
+module top;
+  int m[string][string][$];
+  initial begin
+    foreach (m[, k, i]) $display("%0d", i);
+  end
+endmodule
+)sv";
+  auto bad2 = svpp::frontend::CompileString("foreach_3d_omit_dyn.sv", std::string(kBadOmit), {});
+  EXPECT_FALSE(bad2.has_value());
+}
+
+TEST(ChainedClassStructTest, Nested3DMixedContainerScopingStaticAndPackage) {
+  constexpr std::string_view kSrc = R"sv(
+package p3d;
+  int m[$][][string];
+endpackage
+
+module top;
+  int sum_proc1 = 0;
+  int sum_proc2 = 0;
+  int sum_sib = 0;
+  int sum_static = 0;
+  int sum_pkg = 0;
+
+  function automatic int bump_static_3d(string k, int v);
+    static int m[$][][string];
+    int total = 0;
+    if (m.size() == 0) begin
+      automatic int row[][string];
+      row = new[2];
+      m.push_back(row);
+    end
+    m[0][1][k] = v;
+    foreach (m[a, b, c]) begin
+      automatic int cell[string];
+      cell = m[a][b];
+      total += cell[c];
+    end
+    return total;
+  endfunction
+
+  // Process 1: automatic 3D mixed container named `m` (plus do...while traversal).
+  initial begin
+    automatic int m[$][][string];
+    automatic int row[][string];
+    automatic int iter = 0;
+    row = new[2];
+    m.push_back(row);
+    do begin
+      m[0][iter]["k"] = (iter + 1) * 10;
+      iter++;
+    end while (iter < 2);
+    foreach (m[a, b, c]) begin
+      automatic int cell[string];
+      cell = m[a][b];
+      sum_proc1 += cell[c];
+    end
+
+    // Sibling blocks with same local name `m` and different container types.
+    begin
+      automatic int m[$][][string];
+      automatic int r[][string];
+      r = new[1];
+      m.push_back(r);
+      m[0][0]["x"] = 7;
+      foreach (m[a, b, c]) begin
+        automatic int cell[string];
+        cell = m[a][b];
+        sum_sib += cell[c];
+      end
+    end
+    begin
+      int m[2][2][2];
+      m[1][0][1] = 13;
+      sum_sib += m[1][0][1];
+    end
+
+    // Static 3D mixed container inside function (persists across calls).
+    void'(bump_static_3d("p", 5));
+    sum_static = bump_static_3d("q", 8);
+
+    // Package-scope 3D mixed container.
+    begin
+      automatic int prow[][string];
+      prow = new[2];
+      p3d::m.push_back(prow);
+      p3d::m[0][0]["alpha"] = 100;
+      p3d::m[0][1]["beta"] = 200;
+      foreach (p3d::m[a, b, c]) begin
+        automatic int cell[string];
+        cell = p3d::m[a][b];
+        sum_pkg += cell[c];
+      end
+    end
+  end
+
+  // Process 2 (declared AFTER Process 1): local `m` with fixed 3D dimensions.
+  initial begin
+    int m[2][2][2];
+    m[0][0][0] = 3;
+    m[1][1][1] = 4;
+    sum_proc2 = m[0][0][0] + m[1][1][1];
+  end
+
+  final begin
+    if (sum_proc1 == 30 && sum_proc2 == 7 && sum_sib == 20 &&
+        sum_static == 13 && sum_pkg == 300) begin
+      $display("NESTED_3D_SCOPED_OK");
+    end else begin
+      $display("FAIL p1=%0d p2=%0d sib=%0d st=%0d pkg=%0d",
+               sum_proc1, sum_proc2, sum_sib, sum_static, sum_pkg);
+    end
+  end
+endmodule
+)sv";
+
+  const std::string out = RunAndCapture(kSrc, "nested_3d_scoped.sv");
+  EXPECT_NE(out.find("NESTED_3D_SCOPED_OK"), std::string::npos) << out;
+}
+
 }  // namespace

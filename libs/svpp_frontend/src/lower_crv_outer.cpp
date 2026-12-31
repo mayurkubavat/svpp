@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,6 +16,7 @@
 #include <variant>
 #include <vector>
 
+#include "elab_bind_gen.hpp"
 #include "lower_crv_util.hpp"
 #include "lower_internal.hpp"
 
@@ -343,6 +345,380 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryLowerOuterConstraintArr
         loc);
   }
   return Result<ir::ConstraintExprPtr>(std::move(mux));
+}
+
+bool IsCrvStringEqOp(lang::BinaryOp op) noexcept {
+  return op == lang::BinaryOp::kEq || op == lang::BinaryOp::kNeq ||
+         op == lang::BinaryOp::kCaseEq || op == lang::BinaryOp::kCaseNeq;
+}
+
+std::optional<SignalId> FindCrvClassStaticField(const ir::SimClassDef* cls, const std::string& name,
+                                                const std::vector<ir::SimClassDef>& classes);
+bool CrvDottedChainHasRandHop(std::string_view dotted_name, const ir::SimClassDef* target_cls,
+                              const std::vector<ir::SimClassDef>& classes);
+void RewriteTargetNonRandFields(lang::Expr& e, const ir::SimClassDef* target_cls,
+                                const lang::Expr* recv_ast,
+                                const std::vector<ir::SimClassDef>& classes);
+
+namespace {
+
+bool HasLocalRootExpr(const lang::Expr& expr) noexcept {
+  for (const lang::Expr* cur = &expr; cur != nullptr;) {
+    if (const auto* id = std::get_if<lang::IdentExpr>(&cur->node))
+      return id->package_scope == "local";
+    if (const auto* m = std::get_if<lang::MemberExpr>(&cur->node))
+      cur = m->base.get();
+    else if (const auto* ix = std::get_if<lang::IndexExpr>(&cur->node))
+      cur = ix->base.get();
+    else if (const auto* sl = std::get_if<lang::SliceExpr>(&cur->node))
+      cur = sl->base.get();
+    else
+      break;
+  }
+  return false;
+}
+
+bool IsCrvStringRecvMethod(std::string_view m) noexcept {
+  return m == "substr" || m == "toupper" || m == "tolower" || m == "getc" || m == "len" ||
+         m == "compare" || m == "icompare";
+}
+
+bool IsCrvStringReturnRecvMethod(std::string_view m) noexcept {
+  return m == "substr" || m == "toupper" || m == "tolower";
+}
+
+}  // namespace
+
+std::optional<Result<lang::Expr>> PrepareNonRandCrvStringCmp(
+    const lang::Expr& expr, const ir::SimClassDef* target_cls, const ir::SimDesign& design,
+    const LocalFrameBuilder* fb, ClassId current_class,
+    const std::unordered_map<std::string, ir::RandFieldDecl>* adhoc_fields,
+    const std::unordered_map<std::string, std::pair<uint32_t, bool>>& iter_vars,
+    const lang::Expr* recv_ast, const std::function<uint8_t(const lang::Expr&)>& probe_leaf) {
+  const auto* b = std::get_if<lang::BinaryExpr>(&expr.node);
+  if (b == nullptr || b->lhs == nullptr || b->rhs == nullptr || !IsCrvStringEqOp(b->op))
+    return std::nullopt;
+
+  auto is_enum_sig = [](const ir::SimSignal& s) noexcept {
+    return s.hvl_kind == ir::HvlKind::kNone && s.enum_id.has_value();
+  };
+  auto is_enum_fld = [](const ir::ClassFieldMeta& fm) noexcept {
+    return fm.hvl_kind == ir::HvlKind::kNone && !fm.is_array && fm.enum_id.has_value();
+  };
+  auto is_enum_expr = [&](const lang::Expr& e) -> bool {
+    const bool has_local = HasLocalRootExpr(e);
+    std::optional<lang::Expr> stripped;
+    if (has_local) {
+      if (auto cl = CloneWithoutLocalPrefix(e); cl.has_value())
+        stripped = std::move(*cl);
+    }
+    const lang::Expr& pe = stripped ? *stripped : e;
+    if (const auto* id = std::get_if<lang::IdentExpr>(&pe.node);
+        id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
+      if (!has_local && target_cls != nullptr) {
+        if (const auto fit = target_cls->field_index.find(id->name);
+            fit != target_cls->field_index.end())
+          return is_enum_fld(target_cls->fields[fit->second]);
+        if (const auto sid = FindCrvClassStaticField(target_cls, id->name, design.classes))
+          return is_enum_sig(design.signals[sid->Index()]);
+      }
+      if (fb != nullptr) {
+        if (const auto lit = fb->slot_by_name.find(id->name);
+            lit != fb->slot_by_name.end() && lit->second < fb->slots->size()) {
+          const auto& lm = (*fb->slots)[lit->second];
+          return lm.hvl_kind == ir::HvlKind::kNone && lm.enum_id.has_value();
+        }
+        if (const auto stit = fb->static_signals.find(id->name);
+            stit != fb->static_signals.end() && stit->second.Index() < design.signals.size())
+          return is_enum_sig(design.signals[stit->second.Index()]);
+      }
+      if (current_class.IsValid() && current_class.Index() < design.classes.size()) {
+        const auto& cdef = design.classes[current_class.Index()];
+        if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end())
+          return is_enum_fld(cdef.fields[fit->second]);
+        if (const auto sid = FindCrvClassStaticField(&cdef, id->name, design.classes))
+          return is_enum_sig(design.signals[sid->Index()]);
+      }
+    } else if (!has_local && target_cls != nullptr) {
+      if (const auto* mem = std::get_if<lang::MemberExpr>(&pe.node); mem && mem->base) {
+        if (const auto ch = ResolveCrvFieldChain(pe, target_cls, design.classes))
+          return is_enum_fld(*ch->leaf);
+        if (std::holds_alternative<lang::ThisExpr>(mem->base->node))
+          if (const auto sid = FindCrvClassStaticField(target_cls, mem->member, design.classes))
+            return is_enum_sig(design.signals[sid->Index()]);
+      }
+    }
+    return probe_leaf ? (probe_leaf(pe) == 2u) : false;
+  };
+
+  auto is_str_expr = [&](auto&& self, const lang::Expr& e, uint32_t depth) -> bool {
+    if (depth > 32u)
+      return false;
+    if (std::holds_alternative<lang::StringLiteralExpr>(e.node))
+      return true;
+    if (const auto* c = std::get_if<lang::CastExpr>(&e.node))
+      return c->target_type == "string";
+    if (const auto* call = std::get_if<lang::CallExpr>(&e.node)) {
+      if (call->callee == nullptr || call->has_array_with)
+        return false;
+      if (const auto* id = std::get_if<lang::IdentExpr>(&call->callee->node))
+        return id->package_scope.empty() && id->scope_chain.empty() &&
+               (id->name == "$sformatf" || id->name == "$psprintf");
+      if (const auto* mem = std::get_if<lang::MemberExpr>(&call->callee->node); mem && mem->base) {
+        if (IsCrvStringReturnRecvMethod(mem->member))
+          return self(self, *mem->base, depth + 1u);
+        if (mem->member == "name")
+          return is_enum_expr(*mem->base);
+      }
+      return false;
+    }
+    if (const auto* t = std::get_if<lang::TernaryExpr>(&e.node))
+      return (t->then_expr && self(self, *t->then_expr, depth + 1u)) ||
+             (t->else_expr && self(self, *t->else_expr, depth + 1u));
+    if (const auto* cat = std::get_if<lang::ConcatExpr>(&e.node))
+      return std::ranges::any_of(cat->elements, [&](const lang::ExprPtr& el) {
+        return el && self(self, *el, depth + 1u);
+      });
+    if (const auto* rep = std::get_if<lang::ReplicateExpr>(&e.node))
+      return std::ranges::any_of(rep->elements, [&](const lang::ExprPtr& el) {
+        return el && self(self, *el, depth + 1u);
+      });
+    const bool has_local = HasLocalRootExpr(e);
+    std::optional<lang::Expr> stripped;
+    if (has_local) {
+      if (auto cl = CloneWithoutLocalPrefix(e); cl.has_value())
+        stripped = std::move(*cl);
+    }
+    const lang::Expr& pe = stripped ? *stripped : e;
+    if (const auto* id = std::get_if<lang::IdentExpr>(&pe.node);
+        id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
+      if (!has_local && target_cls != nullptr) {
+        if (const auto fit = target_cls->field_index.find(id->name);
+            fit != target_cls->field_index.end())
+          return target_cls->fields[fit->second].hvl_kind == ir::HvlKind::kString;
+        if (const auto sid = FindCrvClassStaticField(target_cls, id->name, design.classes))
+          return design.signals[sid->Index()].hvl_kind == ir::HvlKind::kString;
+      }
+      if (fb != nullptr) {
+        if (const auto lit = fb->slot_by_name.find(id->name);
+            lit != fb->slot_by_name.end() && lit->second < fb->slots->size())
+          return (*fb->slots)[lit->second].hvl_kind == ir::HvlKind::kString;
+        if (const auto stit = fb->static_signals.find(id->name);
+            stit != fb->static_signals.end() && stit->second.Index() < design.signals.size())
+          return design.signals[stit->second.Index()].hvl_kind == ir::HvlKind::kString;
+        if (fb->local_str_params.contains(id->name))
+          return true;
+      }
+      if (current_class.IsValid() && current_class.Index() < design.classes.size()) {
+        const auto& cdef = design.classes[current_class.Index()];
+        if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end())
+          return cdef.fields[fit->second].hvl_kind == ir::HvlKind::kString;
+        if (const auto sid = FindCrvClassStaticField(&cdef, id->name, design.classes))
+          return design.signals[sid->Index()].hvl_kind == ir::HvlKind::kString;
+      }
+    } else if (!has_local && std::holds_alternative<lang::MemberExpr>(pe.node) &&
+               target_cls != nullptr) {
+      if (const auto ch = ResolveCrvFieldChain(pe, target_cls, design.classes))
+        return ch->leaf->hvl_kind == ir::HvlKind::kString;
+      const auto& mem = std::get<lang::MemberExpr>(pe.node);
+      if (mem.base && std::holds_alternative<lang::ThisExpr>(mem.base->node))
+        if (const auto sid = FindCrvClassStaticField(target_cls, mem.member, design.classes))
+          return design.signals[sid->Index()].hvl_kind == ir::HvlKind::kString;
+    } else if (const auto* ix = std::get_if<lang::IndexExpr>(&pe.node); ix != nullptr) {
+      const lang::Expr* base = ix->base.get();
+      while (const auto* nix = base ? std::get_if<lang::IndexExpr>(&base->node) : nullptr)
+        base = nix->base.get();
+      if (const auto* bid = base ? std::get_if<lang::IdentExpr>(&base->node) : nullptr;
+          bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
+        if (!has_local && target_cls != nullptr) {
+          if (const auto fit = target_cls->field_index.find(bid->name);
+              fit != target_cls->field_index.end())
+            return target_cls->fields[fit->second].hvl_elem_is_string;
+          if (const auto sid = FindCrvClassStaticField(target_cls, bid->name, design.classes))
+            return design.signals[sid->Index()].hvl_elem_is_string;
+        }
+        if (fb != nullptr) {
+          if (const auto lit = fb->slot_by_name.find(bid->name);
+              lit != fb->slot_by_name.end() && lit->second < fb->slots->size())
+            return (*fb->slots)[lit->second].hvl_elem_is_string;
+          if (const auto stit = fb->static_signals.find(bid->name);
+              stit != fb->static_signals.end() && stit->second.Index() < design.signals.size())
+            return design.signals[stit->second.Index()].hvl_elem_is_string;
+        }
+        if (current_class.IsValid() && current_class.Index() < design.classes.size()) {
+          const auto& cdef = design.classes[current_class.Index()];
+          if (const auto fit = cdef.field_index.find(bid->name); fit != cdef.field_index.end())
+            return cdef.fields[fit->second].hvl_elem_is_string;
+          if (const auto sid = FindCrvClassStaticField(&cdef, bid->name, design.classes))
+            return design.signals[sid->Index()].hvl_elem_is_string;
+        }
+      }
+    }
+    return probe_leaf ? (probe_leaf(pe) == 1u) : false;
+  };
+  if (!is_str_expr(is_str_expr, *b->lhs, 0u) && !is_str_expr(is_str_expr, *b->rhs, 0u))
+    return std::nullopt;
+
+  auto reject = [&]() -> std::optional<Result<lang::Expr>> {
+    return Result<lang::Expr>(std::unexpected(Error::Make(
+        ErrorCode::kElaboration, "unsupported string comparison inside constraint", expr.loc)));
+  };
+
+  auto is_pure = [&](auto&& self, const lang::Expr* p, uint32_t depth) -> bool {
+    if (p == nullptr || depth > 48u)
+      return false;
+    auto rec = [&](const lang::Expr* c) { return self(self, c, depth + 1u); };
+    return std::visit(
+        [&](const auto& n) -> bool {
+          using T = std::decay_t<decltype(n)>;
+          if constexpr (std::is_same_v<T, lang::IntLiteralExpr> ||
+                        std::is_same_v<T, lang::StringLiteralExpr> ||
+                        std::is_same_v<T, lang::IdentExpr> || std::is_same_v<T, lang::ThisExpr> ||
+                        std::is_same_v<T, lang::SuperExpr> || std::is_same_v<T, lang::DollarExpr> ||
+                        std::is_same_v<T, lang::NullExpr>) {
+            return true;
+          } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
+            return rec(n.base.get());
+          } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
+            return rec(n.base.get()) && rec(n.index.get());
+          } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
+            return rec(n.base.get()) && rec(n.lhs.get()) && rec(n.rhs.get());
+          } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
+            return rec(n.operand.get());
+          } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
+            return rec(n.lhs.get()) && rec(n.rhs.get());
+          } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
+            return rec(n.cond.get()) && rec(n.then_expr.get()) && rec(n.else_expr.get());
+          } else if constexpr (std::is_same_v<T, lang::CastExpr>) {
+            return rec(n.operand.get()) && (!n.width_expr || rec(n.width_expr.get()));
+          } else if constexpr (std::is_same_v<T, lang::ConcatExpr>) {
+            return std::ranges::all_of(n.elements, [&](const auto& el) { return rec(el.get()); });
+          } else if constexpr (std::is_same_v<T, lang::ReplicateExpr>) {
+            return rec(n.count.get()) &&
+                   std::ranges::all_of(n.elements, [&](const auto& el) { return rec(el.get()); });
+          } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
+            if (n.callee == nullptr || n.has_array_with)
+              return false;
+            bool ok = false;
+            if (const auto* id = std::get_if<lang::IdentExpr>(&n.callee->node)) {
+              ok = id->package_scope.empty() && id->scope_chain.empty() &&
+                   (id->name == "$sformatf" || id->name == "$psprintf");
+            } else if (const auto* mem = std::get_if<lang::MemberExpr>(&n.callee->node);
+                       mem && mem->base) {
+              if (IsCrvStringRecvMethod(mem->member))
+                ok = is_str_expr(is_str_expr, *mem->base, 0u) && rec(mem->base.get());
+              else if (mem->member == "name")
+                ok = is_enum_expr(*mem->base) && rec(mem->base.get());
+            }
+            return ok && std::ranges::all_of(n.args, [&](const auto& a) { return rec(a.get()); });
+          } else {
+            return false;
+          }
+        },
+        p->node);
+  };
+  if (!is_pure(is_pure, &expr, 0u) || ExprUsesIterVar(expr, iter_vars))
+    return reject();
+
+  lang::Expr synth_this{lang::ThisExpr{}, expr.loc};
+  const lang::Expr* eff_recv =
+      recv_ast ? recv_ast
+               : ((target_cls != nullptr && current_class.IsValid() &&
+                   current_class == target_cls->id)
+                      ? &synth_this
+                      : nullptr);
+  bool needs_target_rewrite = false;
+  auto require_rewrite = [&]() noexcept -> bool {
+    if (eff_recv == nullptr)
+      return false;
+    needs_target_rewrite = true;
+    return true;
+  };
+  auto check_non_rand = [&](auto&& self, const lang::Expr* p) -> bool {
+    if (p == nullptr)
+      return true;
+    if (MatchesStdRandTarget(*p, adhoc_fields))
+      return false;
+    return std::visit(
+        [&](const auto& n) -> bool {
+          using T = std::decay_t<decltype(n)>;
+          if constexpr (std::is_same_v<T, lang::IdentExpr>) {
+            if (n.package_scope == "local" || !n.package_scope.empty() || !n.scope_chain.empty())
+              return true;
+            if (adhoc_fields != nullptr && adhoc_fields->contains(n.name))
+              return false;
+            if (target_cls != nullptr) {
+              if (const auto fit = target_cls->field_index.find(n.name);
+                  fit != target_cls->field_index.end()) {
+                if (target_cls->fields[fit->second].rand_qual != ir::RandQualifier::kNone)
+                  return false;
+                return require_rewrite();
+              }
+              if (FindCrvClassStaticField(target_cls, n.name, design.classes).has_value())
+                return require_rewrite();
+            }
+            return true;
+          } else if constexpr (std::is_same_v<T, lang::ThisExpr>) {
+            return (target_cls == nullptr) ? true : require_rewrite();
+          } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
+            if (target_cls != nullptr && !HasLocalRootExpr(*p)) {
+              if (const auto ch = ResolveCrvFieldChain(*p, target_cls, design.classes)) {
+                if (CrvDottedChainHasRandHop(ch->dotted_name, target_cls, design.classes))
+                  return false;
+                return require_rewrite();
+              }
+              if (HasThisRootExpr(*p)) {
+                if (n.base && std::holds_alternative<lang::ThisExpr>(n.base->node) &&
+                    FindCrvClassStaticField(target_cls, n.member, design.classes).has_value())
+                  return require_rewrite();
+                return false;
+              }
+            }
+            return self(self, n.base.get());
+          } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
+            return self(self, n.base.get()) && self(self, n.index.get());
+          } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
+            return self(self, n.base.get()) && self(self, n.lhs.get()) && self(self, n.rhs.get());
+          } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
+            return self(self, n.operand.get());
+          } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
+            return self(self, n.lhs.get()) && self(self, n.rhs.get());
+          } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
+            return self(self, n.cond.get()) && self(self, n.then_expr.get()) &&
+                   self(self, n.else_expr.get());
+          } else if constexpr (std::is_same_v<T, lang::CastExpr>) {
+            return self(self, n.operand.get()) && self(self, n.width_expr.get());
+          } else if constexpr (std::is_same_v<T, lang::ConcatExpr>) {
+            return std::ranges::all_of(
+                n.elements, [&](const lang::ExprPtr& el) { return self(self, el.get()); });
+          } else if constexpr (std::is_same_v<T, lang::ReplicateExpr>) {
+            return self(self, n.count.get()) &&
+                   std::ranges::all_of(
+                       n.elements, [&](const lang::ExprPtr& el) { return self(self, el.get()); });
+          } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
+            if (n.callee) {
+              if (const auto* mem = std::get_if<lang::MemberExpr>(&n.callee->node);
+                  mem != nullptr && mem->base != nullptr && !self(self, mem->base.get()))
+                return false;
+            }
+            return std::ranges::all_of(n.args,
+                                       [&](const lang::ExprPtr& a) { return self(self, a.get()); });
+          } else {
+            return true;
+          }
+        },
+        p->node);
+  };
+  if (!check_non_rand(check_non_rand, b->lhs.get()) ||
+      !check_non_rand(check_non_rand, b->rhs.get()))
+    return reject();
+
+  auto cloned = CloneAstExpr(&expr);
+  if (cloned == nullptr)
+    return reject();
+  if (needs_target_rewrite)
+    RewriteTargetNonRandFields(*cloned, target_cls, eff_recv, design.classes);
+  return Result<lang::Expr>(std::move(*cloned));
 }
 
 }  // namespace svpp::frontend::detail

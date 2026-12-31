@@ -36,6 +36,8 @@ void Kernel::Impl::InitClockingRuntime(const ir::SimDesign& design) {
   scope_signal_by_name.assign(design.scopes.size(), {});
   scope_child_by_name.assign(design.scopes.size(), {});
   scope_clocking_by_name.assign(design.scopes.size(), {});
+  sim_array_view_handles_.clear();
+  sim_array_aux_view_handles_.clear();
 
   for (size_t si = 0; si < design.scopes.size(); ++si) {
     const ir::SimScope& sc = design.scopes[si];
@@ -137,6 +139,8 @@ void Kernel::Impl::ResetClockingRuntimeOnRestore() {
   pending_clocking_event_waiters.clear();
   std::ranges::fill(has_pending_cycle_drive, 0u);
   pending_cycle_drives_by_clk.clear();
+  sim_array_view_handles_.clear();
+  sim_array_aux_view_handles_.clear();
   for (ClockingSigHistory& entry : tracked_clocking_history) {
     entry.entries.clear();
   }

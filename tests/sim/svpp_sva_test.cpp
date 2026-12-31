@@ -11,6 +11,7 @@
 
 #include <chrono>
 #include <filesystem>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -844,6 +845,666 @@ TEST(SvppSvaTest, RoseOfGatedPastAcrossLongDisabledGap) {
   ASSERT_TRUE(res.has_value()) << res.error().Format();
   EXPECT_EQ(res->assertions_failed, 0u);
   EXPECT_EQ(res->assertions_passed, 1u);
+}
+
+TEST(SvppSvaTest, NestedGenerateFor2DSvaContextAndNamedDecls) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      logic clk = 1'b0;
+      logic [1:0][1:0] req = '0;
+      logic [1:0][1:0] ack = '0;
+      logic [1:0] diag_ack = '0;
+      logic [1:0][1:0] off_ack = '0;
+      int pass_cnt [4];
+      int fail_cnt [4];
+      int cov_cnt  [4];
+      int branch_fail [4];
+
+      property p_mod_req_ack(logic r, logic a);
+        @(posedge clk) r |-> a;
+      endproperty
+
+      for (genvar g_rec = 0; g_rec < 2; g_rec++) begin : gen_r
+        sequence s_req_row;
+          req[g_rec] != 2'b00;
+        endsequence
+
+        for (genvar g_oth = 0; g_oth < 2; g_oth++) begin : gen_o
+          // 1. Direct nested generate-for assert with genvars in expression & pass/fail actions.
+          a_inline: assert property (@(posedge clk) req[g_rec][g_oth] |-> ack[g_rec][g_oth]) begin
+            pass_cnt[g_rec * 2 + g_oth]++;
+            $display("PASS2D r=%0d o=%0d", g_rec, g_oth);
+          end else begin
+            fail_cnt[g_rec * 2 + g_oth]++;
+            $error("FAIL2D r=%0d o=%0d", g_rec, g_oth);
+          end
+
+          // 2. Nested generate-for cover property with genvar action block.
+          c_inline: cover property (@(posedge clk) req[g_rec][g_oth] && ack[g_rec][g_oth]) begin
+            cov_cnt[g_rec * 2 + g_oth]++;
+          end
+
+          // 3. Branching generate-if with identically-named `property p_chk` (must not collide!).
+          if (g_rec == g_oth) begin : gen_diag
+            property p_chk;
+              @(posedge clk) (s_req_row ##0 req[g_rec][g_oth]) |-> diag_ack[g_rec];
+            endproperty
+            a_branch: assert property (p_chk)
+              else begin
+                branch_fail[g_rec * 2 + g_oth]++;
+                $display("DIAG_FAIL r=%0d o=%0d", g_rec, g_oth);
+              end
+          end else begin : gen_off
+            property p_chk;
+              @(posedge clk) req[g_rec][g_oth] |-> off_ack[g_rec][g_oth];
+            endproperty
+            a_branch: assert property (p_chk)
+              else begin
+                branch_fail[g_rec * 2 + g_oth]++;
+                $display("OFF_FAIL r=%0d o=%0d", g_rec, g_oth);
+              end
+          end
+
+          // 4. Module-level parameterized property invoked from nested generate-for.
+          a_mod: assert property (p_mod_req_ack(req[g_rec][g_oth], ack[g_rec][g_oth]))
+            else $display("MOD_FAIL r=%0d o=%0d", g_rec, g_oth);
+        end
+      end
+
+      // 5. Unlabeled nested generate-for (no `begin : label`) with inline assert + $error.
+      for (genvar u_rec = 0; u_rec < 2; u_rec++)
+        for (genvar u_oth = 0; u_oth < 2; u_oth++)
+          assert property (@(posedge clk) req[u_rec][u_oth] |-> ack[u_rec][u_oth])
+            else $error("UNLABELED rec=%0d oth=%0d", u_rec, u_oth);
+
+      initial begin
+        $assertvacuousoff;
+        for (int i = 0; i < 4; i++) begin
+          pass_cnt[i] = 0;
+          fail_cnt[i] = 0;
+          cov_cnt[i] = 0;
+          branch_fail[i] = 0;
+        end
+
+        // Cycle 1: (0,0) passes all; (0,1) fails a_inline, a_mod, and gen_off.p_chk;
+        //          (1,0) fails a_inline and a_mod (off_ack[1][0]=1 passes gen_off.p_chk);
+        //          (1,1) passes a_inline/a_mod, fails gen_diag.p_chk (diag_ack[1]=0).
+        req[0][0] = 1'b1; ack[0][0] = 1'b1; diag_ack[0] = 1'b1;
+        req[0][1] = 1'b1; ack[0][1] = 1'b0; off_ack[0][1] = 1'b0;
+        req[1][0] = 1'b1; ack[1][0] = 1'b0; off_ack[1][0] = 1'b1;
+        req[1][1] = 1'b1; ack[1][1] = 1'b1; diag_ack[1] = 1'b0;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+
+        req = '0; ack = '0;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+        #1;
+        $display("P=%0d,%0d,%0d,%0d F=%0d,%0d,%0d,%0d C=%0d,%0d,%0d,%0d BF=%0d,%0d,%0d,%0d",
+                 pass_cnt[0], pass_cnt[1], pass_cnt[2], pass_cnt[3],
+                 fail_cnt[0], fail_cnt[1], fail_cnt[2], fail_cnt[3],
+                 cov_cnt[0], cov_cnt[1], cov_cnt[2], cov_cnt[3],
+                 branch_fail[0], branch_fail[1], branch_fail[2], branch_fail[3]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_nested_gen2d.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  // Verify all 16 generated assertions/covers have distinct hierarchical labels.
+  std::set<std::string> labels;
+  for (const auto& a : design->assertions) {
+    labels.insert(a.label);
+  }
+  EXPECT_EQ(labels.size(), design->assertions.size());
+  EXPECT_TRUE(labels.contains("top.gen_r[0].gen_o[0].a_inline"));
+  EXPECT_TRUE(labels.contains("top.gen_r[0].gen_o[1].a_inline"));
+  EXPECT_TRUE(labels.contains("top.gen_r[1].gen_o[0].a_inline"));
+  EXPECT_TRUE(labels.contains("top.gen_r[1].gen_o[1].a_inline"));
+  EXPECT_TRUE(labels.contains("top.gen_r[0].gen_o[0].gen_diag.a_branch"));
+  EXPECT_TRUE(labels.contains("top.gen_r[0].gen_o[1].gen_off.a_branch"));
+  EXPECT_TRUE(labels.contains("top.gen_r[1].gen_o[0].gen_off.a_branch"));
+  EXPECT_TRUE(labels.contains("top.gen_r[1].gen_o[1].gen_diag.a_branch"));
+
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  EXPECT_NE(res->stdout_text.find("PASS2D r=0 o=0"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("PASS2D r=1 o=1"), std::string::npos) << res->stdout_text;
+  EXPECT_EQ(res->stdout_text.find("PASS2D r=0 o=1"), std::string::npos) << res->stdout_text;
+  EXPECT_EQ(res->stdout_text.find("PASS2D r=1 o=0"), std::string::npos) << res->stdout_text;
+
+  EXPECT_NE(res->stdout_text.find("FAIL2D r=0 o=1"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("FAIL2D r=1 o=0"), std::string::npos) << res->stdout_text;
+  EXPECT_EQ(res->stdout_text.find("FAIL2D r=0 o=0"), std::string::npos) << res->stdout_text;
+  EXPECT_EQ(res->stdout_text.find("FAIL2D r=1 o=1"), std::string::npos) << res->stdout_text;
+
+  EXPECT_NE(res->stdout_text.find("OFF_FAIL r=0 o=1"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("DIAG_FAIL r=1 o=1"), std::string::npos) << res->stdout_text;
+  EXPECT_EQ(res->stdout_text.find("OFF_FAIL r=1 o=0"), std::string::npos) << res->stdout_text;
+  EXPECT_EQ(res->stdout_text.find("DIAG_FAIL r=0 o=0"), std::string::npos) << res->stdout_text;
+
+  EXPECT_NE(res->stdout_text.find("MOD_FAIL r=0 o=1"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("MOD_FAIL r=1 o=0"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("UNLABELED rec=0 oth=1"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("UNLABELED rec=1 oth=0"), std::string::npos) << res->stdout_text;
+  EXPECT_EQ(res->stdout_text.find("UNLABELED rec=0 oth=0"), std::string::npos) << res->stdout_text;
+  EXPECT_EQ(res->stdout_text.find("UNLABELED rec=1 oth=1"), std::string::npos) << res->stdout_text;
+
+  EXPECT_NE(res->stdout_text.find("P=1,0,0,1 F=0,1,1,0 C=1,0,0,1 BF=0,1,0,1"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppSvaTest, NestedGenerateFor3DSvaContextPropagation) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      logic clk = 1'b0;
+      logic [1:0][1:0][1:0] req3 = '0;
+      logic [1:0][1:0][1:0] ack3 = '0;
+      int pass3 [8];
+      int fail3 [8];
+      int cov3  [8];
+
+      for (genvar gx = 0; gx < 2; gx++) begin : gen_x
+        for (genvar gy = 0; gy < 2; gy++) begin : gen_y
+          for (genvar gz = 0; gz < 2; gz++) begin : gen_z
+            property p3;
+              @(posedge clk) req3[gx][gy][gz] |-> ack3[gx][gy][gz];
+            endproperty
+
+            a3: assert property (p3) begin
+              pass3[gx * 4 + gy * 2 + gz]++;
+              $display("P3 %0d,%0d,%0d", gx, gy, gz);
+            end else begin
+              fail3[gx * 4 + gy * 2 + gz]++;
+              $error("F3 %0d,%0d,%0d", gx, gy, gz);
+            end
+
+            c3: cover property (@(posedge clk) req3[gx][gy][gz] && ack3[gx][gy][gz]) begin
+              cov3[gx * 4 + gy * 2 + gz]++;
+            end
+          end
+        end
+      end
+
+      initial begin
+        $assertvacuousoff;
+        for (int i = 0; i < 8; i++) begin
+          pass3[i] = 0;
+          fail3[i] = 0;
+          cov3[i] = 0;
+        end
+
+        // Pass cells: (0,0,0)=idx0, (1,1,0)=idx6, (1,1,1)=idx7
+        // Fail cells: (0,1,1)=idx3, (1,0,1)=idx5
+        req3[0][0][0] = 1'b1; ack3[0][0][0] = 1'b1;
+        req3[0][1][1] = 1'b1; ack3[0][1][1] = 1'b0;
+        req3[1][0][1] = 1'b1; ack3[1][0][1] = 1'b0;
+        req3[1][1][0] = 1'b1; ack3[1][1][0] = 1'b1;
+        req3[1][1][1] = 1'b1; ack3[1][1][1] = 1'b1;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+
+        req3 = '0; ack3 = '0;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+        #1;
+        $display("P3A=%0d%0d%0d%0d%0d%0d%0d%0d F3A=%0d%0d%0d%0d%0d%0d%0d%0d C3A=%0d%0d%0d%0d%0d%0d%0d%0d",
+                 pass3[0], pass3[1], pass3[2], pass3[3], pass3[4], pass3[5], pass3[6], pass3[7],
+                 fail3[0], fail3[1], fail3[2], fail3[3], fail3[4], fail3[5], fail3[6], fail3[7],
+                 cov3[0], cov3[1], cov3[2], cov3[3], cov3[4], cov3[5], cov3[6], cov3[7]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_nested_gen3d.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  std::set<std::string> labels;
+  for (const auto& a : design->assertions) {
+    labels.insert(a.label);
+  }
+  EXPECT_EQ(labels.size(), 16u);
+  EXPECT_TRUE(labels.contains("top.gen_x[0].gen_y[1].gen_z[1].a3"));
+  EXPECT_TRUE(labels.contains("top.gen_x[1].gen_y[0].gen_z[1].a3"));
+  EXPECT_TRUE(labels.contains("top.gen_x[1].gen_y[1].gen_z[1].c3"));
+
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  EXPECT_EQ(res->assertions_failed, 2u);
+  EXPECT_NE(res->stdout_text.find("P3 0,0,0"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("P3 1,1,0"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("P3 1,1,1"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("F3 0,1,1"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("F3 1,0,1"), std::string::npos) << res->stdout_text;
+  EXPECT_EQ(res->stdout_text.find("F3 0,0,0"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("P3A=10000011 F3A=00010100 C3A=10000011"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppSvaTest, GenerateSvaInnerCallerShadowingOuterCallee) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      logic clk = 1'b0;
+      logic en = 1'b1;
+      int mod_pass = 0;
+      int mod_fail = 0;
+      int out_pass = 0;
+      int out_fail = 0;
+      int local_sig_hits = 0;
+
+      // Outer sequence shadowed by a local `logic s` inside `gen_shadow`.
+      sequence s;
+        @(posedge clk) en;
+      endsequence
+
+      property p_mod(logic x);
+        @(posedge clk) x |-> en;
+      endproperty
+
+      for (genvar i = 0; i < 2; i++) begin : outer
+        logic en = 1'b0;
+        property p_outer(logic x);
+          @(posedge clk) x |-> (en && (i == 1));
+        endproperty
+
+        for (genvar i = 0; i < 2; i++) begin : inner
+          logic en = 1'b0;
+          logic req = 1'b0;
+
+          a_mod: assert property (p_mod(req))
+            mod_pass++;
+          else
+            mod_fail++;
+
+          a_out: assert property (p_outer(req && (i == 0)))
+            out_pass++;
+          else
+            out_fail++;
+        end
+      end
+
+      if (1) begin : gen_shadow
+        logic s = 1'b0;
+        always @(s) local_sig_hits++;
+      end
+
+      initial begin
+        $assertvacuousoff;
+        // Module `en` is 1; `outer[1].en` is 1; `outer[0].en` and all `inner.en` are 0.
+        outer[0].en = 1'b0;
+        outer[1].en = 1'b1;
+        outer[0].inner[0].en = 1'b0;
+        outer[0].inner[1].en = 1'b0;
+        outer[1].inner[0].en = 1'b0;
+        outer[1].inner[1].en = 1'b0;
+
+        outer[0].inner[0].req = 1'b1;
+        outer[1].inner[0].req = 1'b1;
+        outer[1].inner[1].req = 1'b1;
+        #1 gen_shadow.s = 1'b1;
+        #1 gen_shadow.s = 1'b0;
+        #1 gen_shadow.s = 1'b1;
+        #2 clk = 1'b1; #5 clk = 1'b0;
+
+        outer[0].inner[0].req = 1'b0;
+        outer[1].inner[0].req = 1'b0;
+        outer[1].inner[1].req = 1'b0;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+        #1;
+        $display("MOD=%0d/%0d OUT=%0d/%0d SHAD=%0d",
+                 mod_pass, mod_fail, out_pass, out_fail, local_sig_hits);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_gen_inner_shadow.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  // `a_mod`: 3 active cells all pass because callee reads top.en == 1 (not inner.en == 0).
+  // `a_out`: (outer=1, inner=0) passes; (outer=0, inner=0) fails; (outer=1, inner=1) vacuous.
+  // `gen_shadow.s`: toggled 3 times before any clock edge as a plain local signal, not `@(s())`.
+  EXPECT_NE(res->stdout_text.find("MOD=3/0 OUT=1/1 SHAD=3"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppSvaTest, GenerateSvaSiblingGenerateCallSameGenvar) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      logic clk = 1'b0;
+      logic [1:0] sig = 2'b00;
+      int sib_mod_pass [2];
+      int sib_mod_fail [2];
+      int sib_loc_pass [2];
+      int sib_loc_fail [2];
+
+      for (genvar i = 0; i < 2; i++) begin : g1
+        logic [1:0] sig = 2'b00;  // Shadows module-level `sig`!
+        logic [1:0] ack = 2'b00;
+        property p(logic x);
+          @(posedge clk) x |-> (ack[i] && sig[i]);
+        endproperty
+      end
+
+      for (genvar i = 0; i < 2; i++) begin : g2
+        logic local_req = 1'b0;
+
+        a_sib_mod: assert property (g1[0].p(sig[i]))
+          sib_mod_pass[i]++;
+        else
+          sib_mod_fail[i]++;
+
+        a_sib_loc: assert property (g1[1].p(local_req))
+          sib_loc_pass[i]++;
+        else
+          sib_loc_fail[i]++;
+      end
+
+      initial begin
+        $assertvacuousoff;
+        sib_mod_pass[0] = 0; sib_mod_pass[1] = 0;
+        sib_mod_fail[0] = 0; sib_mod_fail[1] = 0;
+        sib_loc_pass[0] = 0; sib_loc_pass[1] = 0;
+        sib_loc_fail[0] = 0; sib_loc_fail[1] = 0;
+
+        // Cycle 1: module sig = 2'b10 (so g2[1] triggers g1[0].p, g2[0] vacuous).
+        // g1[0] has ack[0]=1, sig[0]=1 -> g2[1].a_sib_mod PASSES!
+        // g2[0].local_req = 1, g2[1].local_req = 0.
+        // g1[1] has ack[1]=0, sig[1]=1 -> g2[0].a_sib_loc FAILS!
+        sig = 2'b10;
+        g1[0].sig = 2'b01;
+        g1[0].ack = 2'b01;
+        g1[1].sig = 2'b10;
+        g1[1].ack = 2'b00;
+        g2[0].local_req = 1'b1;
+        g2[1].local_req = 1'b0;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+
+        // Cycle 2: module sig = 2'b01 (g2[0] triggers g1[0].p), g1[0].ack[0]=0 -> FAILS!
+        // g2[1].local_req = 1, g1[1].ack[1]=1, g1[1].sig[1]=1 -> PASSES!
+        sig = 2'b01;
+        g1[0].ack = 2'b00;
+        g1[1].ack = 2'b10;
+        g2[0].local_req = 1'b0;
+        g2[1].local_req = 1'b1;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+
+        sig = 2'b00;
+        g2[0].local_req = 1'b0;
+        g2[1].local_req = 1'b0;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+        #1;
+        $display("SM=%0d,%0d/%0d,%0d SL=%0d,%0d/%0d,%0d",
+                 sib_mod_pass[0], sib_mod_pass[1], sib_mod_fail[0], sib_mod_fail[1],
+                 sib_loc_pass[0], sib_loc_pass[1], sib_loc_fail[0], sib_loc_fail[1]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_gen_sibling_call.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  EXPECT_NE(res->stdout_text.find("SM=0,1/1,0 SL=0,1/1,0"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppSvaTest, GenerateSvaNestedThreeLevelCallWithLocalVarsAndShadowing) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      logic clk = 1'b0;
+      int nest_pass = 0;
+      int nest_fail = 0;
+
+      for (genvar i = 0; i < 2; i++) begin : g1
+        logic en = 1'b0;
+        sequence s_leaf(logic a);
+          logic cap;
+          (a, cap = en) ##1 (cap && (i == 0));
+        endsequence
+      end
+
+      for (genvar i = 0; i < 2; i++) begin : g2
+        logic en = 1'b0;
+        property p_mid(logic b);
+          @(posedge clk) b |-> g1[0].s_leaf(en && (i == 1));
+        endproperty
+      end
+
+      for (genvar i = 0; i < 2; i++) begin : g3
+        logic en = 1'b0;
+        a_nest: assert property (g2[1].p_mid(en && (i == 0)))
+          nest_pass++;
+        else
+          nest_fail++;
+      end
+
+      initial begin
+        $assertvacuousoff;
+        // Cycle 1: g3[0].en=1 triggers g2[1].p_mid; g2[1].en=1 enters g1[0].s_leaf;
+        // g1[0].en=1 captured into `cap` (g1[1].en=0, g2[0].en=0, g3[1].en=1 ignored).
+        g3[0].en = 1'b1;
+        g3[1].en = 1'b1;
+        g2[1].en = 1'b1;
+        g2[0].en = 1'b0;
+        g1[0].en = 1'b1;
+        g1[1].en = 1'b0;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+
+        // Cycle 2: cap == 1 && g1[0]'s i == 0 -> PASS!
+        // Also re-trigger with g1[0].en=0 so Cycle 3 FAILS!
+        g1[0].en = 1'b0;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+
+        // Cycle 3: cap == 0 -> FAIL!
+        g3[0].en = 1'b0;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+        #1;
+        $display("NEST=%0d/%0d", nest_pass, nest_fail);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_gen_nested_3lvl.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  EXPECT_NE(res->stdout_text.find("NEST=1/1"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppSvaTest, GenerateSequenceEventsShadowedGenvarAndParameterizedMember) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      logic clk = 1'b0;
+      logic [1:0] stim = 2'b00;
+      logic [1:0] stim_t = 2'b00;
+      int outer_hits [2];
+      int param_hits [2];
+      int trig_hits [2];
+
+      for (genvar i = 0; i < 2; i++) begin : outer
+        for (genvar i = 0; i < 2; i++) begin : inner
+          logic trig = 1'b0;
+          sequence s;
+            @(posedge clk) trig && (i == 1);
+          endsequence
+        end
+        // `outer[0]` waits on `outer[0].inner[1].s` (where inner `i == 1` -> triggers!).
+        // `outer[1]` waits on `outer[1].inner[0].s` (where inner `i == 0` -> never triggers!).
+        always @(inner[1 - i].s) outer_hits[i]++;
+      end
+
+      for (genvar i = 0; i < 2; i++) begin : g
+        logic gate = 1'b0;
+        sequence seq(logic a);
+          @(posedge clk) a && gate && (i == 0);
+        endsequence
+      end
+
+      for (genvar i = 0; i < 2; i++) begin : g_wait
+        always @(g[0].seq(stim[i])) param_hits[i]++;
+        always @(g[0].seq(stim_t[i]).triggered) trig_hits[i]++;
+      end
+
+      initial begin
+        outer_hits[0] = 0; outer_hits[1] = 0;
+        param_hits[0] = 0; param_hits[1] = 0;
+        trig_hits[0]  = 0; trig_hits[1]  = 0;
+
+        // Cycle 1: fire outer[0].inner[1].trig and outer[1].inner[0].trig;
+        // fire g[0].gate=1, stim=2'b10 (only g_wait[1] matches), stim_t=2'b01 (only g_wait[0]).
+        outer[0].inner[1].trig = 1'b1;
+        outer[1].inner[0].trig = 1'b1;
+        g[0].gate = 1'b1;
+        stim = 2'b10;
+        stim_t = 2'b01;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+
+        // Cycle 2: fire stim=2'b11 (both g_wait[0] and g_wait[1]), stim_t=2'b10 (g_wait[1]).
+        outer[0].inner[1].trig = 1'b0;
+        outer[1].inner[0].trig = 1'b0;
+        stim = 2'b11;
+        stim_t = 2'b10;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+
+        #1;
+        $display("OH=%0d,%0d PH=%0d,%0d TH=%0d,%0d",
+                 outer_hits[0], outer_hits[1],
+                 param_hits[0], param_hits[1],
+                 trig_hits[0], trig_hits[1]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_gen_seq_events.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  EXPECT_NE(res->stdout_text.find("OH=1,0 PH=1,2 TH=1,1"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppSvaTest, GenerateSvaInferredClkDisableAndDottedShadowRooting) {
+  constexpr std::string_view kSv = R"sv(
+    `timescale 1ns/1ps
+    module top;
+      logic clk = 1'b0;
+      logic rst = 1'b0;
+      logic ok = 1'b1;
+      int inner_clk_pass = 0;
+      int inner_clk_fail = 0;
+      int twohop_pass = 0;
+      int twohop_fail = 0;
+      int dotted_pass = 0;
+      int dotted_fail = 0;
+
+      // (a1) Module-level property with inner kClocked node referencing top.clk.
+      property p_inner_clk(logic x);
+        (@(posedge clk) (x |-> ok));
+      endproperty
+
+      // (a2) Module-level property with inferred clk + disable iff referencing top.clk/top.rst.
+      property p_mod_dis(logic x);
+        @(posedge clk) disable iff (rst) x |-> ok;
+      endproperty
+
+      // Middle generate block (does NOT shadow clk or rst) forwarding to p_mod_dis.
+      if (1) begin : g_mid
+        property p_mid(logic x);
+          p_mod_dis(x);
+        endproperty
+      end
+
+      // Caller generate block that shadows BOTH clk (stuck 0) and rst (stuck 1)!
+      if (1) begin : g_call
+        logic clk = 1'b0;
+        logic rst = 1'b1;
+        logic req = 1'b0;
+
+        a_inner_clk: assert property (p_inner_clk(req))
+          inner_clk_pass++;
+        else
+          inner_clk_fail++;
+
+        a_twohop: assert property (g_mid.p_mid(req))
+          twohop_pass++;
+        else
+          twohop_fail++;
+      end
+
+      // (b) Dotted generate-prefixed key `g[0].a` passed into `outer.g[0].p_chk(a)` where
+      //     `outer.g[0].a` also exists (must read `g[0].a == 1`, NOT `outer.g[0].a == 0`).
+      if (1) begin : outer
+        for (genvar k = 0; k < 1; k++) begin : g
+          logic a = 1'b0;  // Shadowing local `a` inside `outer.g[0]`!
+          property p_chk(logic x);
+            @(posedge clk) x |-> ok;
+          endproperty
+        end
+      end
+
+      for (genvar k = 0; k < 1; k++) begin : g
+        logic a = 1'b0;
+        a_dotted: assert property (outer.g[0].p_chk(a))
+          dotted_pass++;
+        else
+          dotted_fail++;
+      end
+
+      initial begin
+        $assertvacuousoff;
+        // Cycle 1: drive g_call.req=1, g[0].a=1 while g_call.clk stays 0, g_call.rst stays 1,
+        // and outer.g[0].a stays 0. Top clk pulses once with top.rst=0, top.ok=1.
+        g_call.req = 1'b1;
+        g[0].a = 1'b1;
+        outer.g[0].a = 1'b0;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+
+        g_call.req = 1'b0;
+        g[0].a = 1'b0;
+        #5 clk = 1'b1; #5 clk = 1'b0;
+        #1;
+        $display("IC=%0d/%0d TH=%0d/%0d DT=%0d/%0d",
+                 inner_clk_pass, inner_clk_fail,
+                 twohop_pass, twohop_fail,
+                 dotted_pass, dotted_fail);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_gen_root_shadow.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  EXPECT_NE(res->stdout_text.find("IC=1/0 TH=1/0 DT=1/0"), std::string::npos) << res->stdout_text;
 }
 
 }  // namespace

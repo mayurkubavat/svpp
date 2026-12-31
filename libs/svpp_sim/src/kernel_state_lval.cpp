@@ -279,6 +279,9 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
     } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
       const ArrayId ra = ResolveActiveArray(target.array);
       const ir::SimArray& arr = design.arrays[ra.Index()];
+      if (!target.slice.has_value() && target.indices.size() < arr.dims.size())
+        return (void)WriteContainerToSimArray(design, state, ra, target.indices, rhs, rhs_hvl_kind,
+                                              locals, now, 0u);
       const auto lin = EvalArrayLinearIndex(design, state, arr, target.indices, locals, now, 0);
       if (!lin.has_value()) {
         if (IsXPropEnabled(driver))
@@ -304,14 +307,11 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
           return;
         }
         const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo, r.clip_hi);
-        if (!cl.has_value()) {
-          return;
-        }
+        if (!cl.has_value()) return;
         Logic4 write_rhs = make_slice_rhs();
-        if (cl->src_bit_offset > 0u || cl->write_width < r.width) {
+        if (cl->src_bit_offset > 0u || cl->write_width < r.width)
           write_rhs = ExtractSlice(write_rhs.Resize(r.width, false), cl->src_bit_offset,
                                    cl->write_width, false);
-        }
         CommitArrayWrite(state, ra, *lin, write_rhs, static_cast<int64_t>(cl->dst_bit_offset),
                          cl->write_width);
       }
@@ -592,7 +592,8 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                              ? (fm.four_state ? rhs.Resize(fm.width, fm.is_signed)
                                               : rhs.Resize(fm.width, fm.is_signed).ToTwoState())
                              : CloneContainerIfNeeded(fhk, rhs_hvl_kind, rhs, fm.queue_capacity,
-                                                      FixedArrayBoundsOf(fm), 0u, fm.four_state));
+                                                      FixedArrayBoundsOf(fm), 0u, fm.four_state,
+                                                      fm.unpacked_dims));
               if (!rhs_str.has_value() && fhk == ir::HvlKind::kNone &&
                   !fm.embedded_handle_kinds.empty())
                 fval = CloneEmbeddedStructContainers(fval, fm.embedded_handle_offsets,
@@ -652,15 +653,11 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
   auto clip_resolved_nba = [&](const ResolvedBitSlice& r, std::optional<int64_t>& out_lsb,
                                uint32_t& out_w, Logic4& out_val) -> bool {
     const auto cl = ClipSliceWrite(r.lsb, r.width, r.clip_lo, r.clip_hi);
-    if (!cl.has_value()) {
-      return false;
-    }
-    if (cl->src_bit_offset > 0u || cl->write_width < r.width) {
+    if (!cl.has_value()) return false;
+    if (cl->src_bit_offset > 0u || cl->write_width < r.width)
       out_val =
           ExtractSlice(rhs.Resize(r.width, false), cl->src_bit_offset, cl->write_width, false);
-    }
-    out_lsb = static_cast<int64_t>(cl->dst_bit_offset);
-    out_w = cl->write_width;
+    out_lsb = static_cast<int64_t>(cl->dst_bit_offset), out_w = cl->write_width;
     return true;
   };
   VisitLvalTarget(lv, [&](const auto& target) {
@@ -747,6 +744,9 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
     } else if constexpr (std::is_same_v<T, ir::ArrayLval>) {
       const ArrayId ra = ResolveActiveArray(target.array);
       const ir::SimArray& arr = design.arrays[ra.Index()];
+      if (!target.slice.has_value() && target.indices.size() < arr.dims.size())
+        return ScheduleNbaContainerToSimArray(design, state, ra, target.indices, rhs, rhs_hvl_kind,
+                                              locals, now, arr_q);
       const auto lin = EvalArrayLinearIndex(design, state, arr, target.indices, locals, now, 0);
       if (!lin.has_value()) {
         if (IsXPropEnabled(driver) && mut_state_for_calls_ != nullptr)
@@ -778,11 +778,7 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
       if (xprop_overlay_ != nullptr)
         RecordXPropOverlayArrWrite(design, state, ra, *lin, write_val, slice_lsb, slice_w, true);
       else
-        arr_q.push_back(NbaArrayWrite{.arr = ra,
-                                      .linear_idx = *lin,
-                                      .slice_lsb = slice_lsb,
-                                      .slice_width = slice_w,
-                                      .value = std::move(write_val)});
+        arr_q.push_back(NbaArrayWrite{ra, *lin, slice_lsb, slice_w, std::move(write_val)});
     } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
       const Logic4 sized = rhs.Resize(lv.width, false);
       uint32_t cursor = lv.width;

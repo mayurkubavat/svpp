@@ -560,7 +560,15 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                 sub.return_slot < procs[pid.Index()].locals.size()) {
               const EvalVal rv = EvalExpr(design, state, *node.value, procs[pid.Index()].locals,
                                           now, 0, sub.return_width);
-              if (sub.return_is_real) {
+              if (sub.return_slot < sub.locals.size() &&
+                  (sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kDynArray ||
+                   sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kQueue ||
+                   sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kAssocArray)) {
+                const ir::LocalSlotMeta& rm = sub.locals[sub.return_slot];
+                procs[pid.Index()].locals[sub.return_slot] = CloneContainerIfNeeded(
+                    rm.hvl_kind, ResolveReceiverHvlKind(design, rv, *node.value), rv.logic,
+                    rm.queue_capacity, detail::FixedArrayBoundsOf(rm), 0u, rm.hvl_elem_four_state);
+              } else if (sub.return_is_real) {
                 const double dv = EvalValAsDouble(rv);
                 procs[pid.Index()].locals[sub.return_slot] =
                     Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);

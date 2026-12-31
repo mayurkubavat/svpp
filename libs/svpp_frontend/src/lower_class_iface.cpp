@@ -6,6 +6,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <unordered_set>
 
 #include "lower_internal.hpp"
@@ -468,47 +469,119 @@ Status Lowerer::ValidateClassHierarchy() {
   return OkStatus();
 }
 
-const ir::SimClassDef* Lowerer::ResolveSubprogramReturnClassDef(uint32_t sub_id) const {
-  if (sub_id >= design_.subprograms.size()) {
-    return nullptr;
-  }
-  const ir::SimSubprogram& sub = design_.subprograms[sub_id];
-  if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
-    const ir::LocalSlotMeta& rm = sub.locals[sub.return_slot];
-    if (rm.hvl_kind == ir::HvlKind::kClassObject && rm.class_id.IsValid() &&
-        rm.class_id.Index() < design_.classes.size()) {
-      return &design_.classes[rm.class_id.Index()];
+void Lowerer::LowerSubprogramSignature(const PendingSubprogram& ps, ir::SimSubprogram& ir_sub,
+                                       LocalFrameBuilder& fb, const std::string& eff_pkg) {
+  AssignSubprogramTimescale(ir_sub, ps.scope_idx, eff_pkg);
+  const lang::SubprogramDecl& sub = *ps.decl;
+  ir_sub.args.clear();
+  ir_sub.locals.clear();
+  const size_t eval_sidx = ps.scope_idx.value_or(scopes_.size());
+  auto total_udims = [&](const lang::DataType& dt, const lang::CompactVector<lang::RangeDim>& vdims,
+                         const lang::ResolvedType& rt) -> uint32_t {
+    size_t td_n = rt.unpacked_dims.size();
+    if (td_n == 0u)
+      if (const auto* u = LookupTypedefUnpackedDims(dt, ps.scope_idx))
+        td_n = u->size();
+    return static_cast<uint32_t>(vdims.size() + td_n);
+  };
+  for (const lang::TypedefDecl& td : sub.local_typedefs) {
+    if (!td.name.empty()) {
+      auto type = ResolveDataTypeFull(td.type, ps.scope_idx);
+      for (const lang::RangeDim& ud : td.unpacked_dims)
+        if (ud.kind == lang::RangeDim::Kind::kQueue || ud.kind == lang::RangeDim::Kind::kDynamic ||
+            ud.kind == lang::RangeDim::Kind::kAssociative)
+          type.unpacked_dims.push_back(
+              lang::ResolvedUnpackedDim{.kind = ud.kind, .assoc_key_type = ud.assoc_key_type});
+      BindLocalEnumLiterals(type, &fb);
+      block_typedefs_.insert_or_assign(td.name, std::move(type));
     }
   }
-  for (const PendingSubprogram& ps : pending_subprograms_) {
-    if (ps.id != sub_id || ps.decl == nullptr || ps.decl->is_task ||
-        ps.decl->return_type.kind != lang::BaseTypeKind::kNamed) {
-      continue;
-    }
-    const lang::DataType& rt = ps.decl->return_type;
-    std::string tname = rt.type_name;
-    std::string tpkg = rt.package_name;
-    if (ps.owner_class.IsValid() && ps.owner_class.Index() < class_param_envs_.size() &&
-        tpkg.empty()) {
-      const auto& tps = class_param_envs_[ps.owner_class.Index()].type_params;
-      if (const auto tit = tps.find(tname);
-          tit != tps.end() && tit->second.kind == lang::BaseTypeKind::kNamed) {
-        tname = tit->second.type_name;
+  if (!ir_sub.returns_void) {
+    const lang::ResolvedType ret_rt = ResolveDataTypeFull(sub.return_type, ps.scope_idx);
+    current_return_type_ = ret_rt;
+    const size_t sep = sub.name.rfind("::");
+    const std::string ret_name = (sep != std::string::npos) ? sub.name.substr(sep + 2u) : sub.name;
+    const lang::CompactVector<lang::RangeDim> no_ret_dims;
+    const auto* ret_udims = EffectiveUnpackedDims(sub.return_type, &no_ret_dims, ps.scope_idx);
+    const bool ret_is_unpacked =
+        !ret_rt.unpacked_dims.empty() || (ret_udims != nullptr && !ret_udims->empty());
+    ir_sub.return_width = ret_is_unpacked ? 64u : ret_rt.width;
+    ir_sub.return_signed = !ret_is_unpacked && ret_rt.is_signed;
+    ir_sub.return_four_state = !ret_is_unpacked && ret_rt.four_state;
+    ir_sub.return_is_real = !ret_is_unpacked && (ret_rt.kind == lang::BaseTypeKind::kReal);
+    ir_sub.return_is_shortreal =
+        !ret_is_unpacked && (sub.return_type.is_shortreal || ret_rt.is_shortreal);
+    ir_sub.return_dpi_type = ClassifyDpiType(sub.return_type, ret_rt);
+    ir_sub.return_slot = AddTypedLocalSlot(
+        fb, ret_name, sub.return_type, no_ret_dims, ret_rt, DefaultInitForType(ret_rt),
+        total_udims(sub.return_type, no_ret_dims, ret_rt), ps.scope_idx);
+    if (!ret_is_unpacked && ret_rt.kind == lang::BaseTypeKind::kReal)
+      (*fb.slots)[ir_sub.return_slot].is_real = true;
+  }
+  for (size_t ai = 0; ai < sub.args.size(); ++ai) {
+    const lang::SubprogramArg& arg = sub.args[ai];
+    const lang::ResolvedType art = ResolveDataTypeFull(arg.type, ps.scope_idx);
+    Logic4 arg_init = DefaultInitForType(art);
+    std::string arg_init_str;
+    const lang::Expr* def_expr = arg.default_value.get();
+    if (def_expr == nullptr && ps.proto_decl != nullptr && ai < ps.proto_decl->args.size())
+      def_expr = ps.proto_decl->args[ai].default_value.get();
+    if (def_expr != nullptr) {
+      if (art.kind == lang::BaseTypeKind::kString) {
+        if (auto sv = EvalStaticString(*def_expr, eval_sidx, &fb); sv.has_value())
+          arg_init_str = std::move(*sv);
+      } else if (auto sv = EvalStaticString(*def_expr, eval_sidx, &fb); sv.has_value()) {
+        arg_init = PackStringLiteralToLogic4(*sv, art.width, art.is_signed);
+      } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&def_expr->node); rl) {
+        arg_init = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
+      } else if (auto cv = EvalStaticLogic(*def_expr, eval_sidx, &fb); cv.has_value()) {
+        arg_init = cv->Resize(art.width, art.is_signed);
       }
     }
-    if (const auto cid = LookupClassByName(tname, ps.scope_idx, tpkg);
-        cid.has_value() && cid->Index() < design_.classes.size()) {
-      return &design_.classes[cid->Index()];
+    const uint32_t slot =
+        AddTypedLocalSlot(fb, arg.name, arg.type, arg.unpacked_dims, art, std::move(arg_init),
+                          total_udims(arg.type, arg.unpacked_dims, art), ps.scope_idx);
+    if (arg.dir == lang::PortDir::kRef && arg.is_const)
+      fb.const_ref_names.insert(arg.name);
+    if (arg.dir == lang::PortDir::kRef && !arg.unpacked_dims.empty() &&
+        (arg.unpacked_dims[0].kind == lang::RangeDim::Kind::kRange ||
+         arg.unpacked_dims[0].kind == lang::RangeDim::Kind::kSize)) {
+      (*fb.slots)[slot].hvl_kind = ir::HvlKind::kFixedArrayRef;
+      (*fb.slots)[slot].width = 64u;
+      (*fb.slots)[slot].hvl_elem_width = art.width;
+      (*fb.slots)[slot].hvl_elem_signed = art.is_signed;
     }
-    if (tpkg.empty() && !ps.pkg_name.empty()) {
-      if (const auto cid = LookupClassByName(tname, ps.scope_idx, ps.pkg_name);
-          cid.has_value() && cid->Index() < design_.classes.size()) {
-        return &design_.classes[cid->Index()];
-      }
-    }
-    break;
+    if (!arg_init_str.empty())
+      (*fb.slots)[slot].init_str = std::move(arg_init_str);
+    const ir::LocalSlotMeta& sm = (*fb.slots)[slot];
+    const bool is_real_arg =
+        (art.kind == lang::BaseTypeKind::kReal) && sm.hvl_kind == ir::HvlKind::kNone;
+    if (is_real_arg)
+      (*fb.slots)[slot].is_real = true;
+    ir::ArgDir ad = ir::ArgDir::kInput;
+    if (arg.dir == lang::PortDir::kOutput)
+      ad = ir::ArgDir::kOutput;
+    else if (arg.dir == lang::PortDir::kInout)
+      ad = ir::ArgDir::kInout;
+    else if (arg.dir == lang::PortDir::kRef)
+      ad = ir::ArgDir::kRef;
+    const bool hvl_handle_w =
+        IsScalarHandleHvlKind(sm.hvl_kind) || sm.hvl_kind == ir::HvlKind::kString ||
+        (ad == ir::ArgDir::kRef && sm.hvl_kind != ir::HvlKind::kNone);
+    ir_sub.args.push_back(ir::SubprogramArgMeta{
+        .name = arg.name,
+        .dir = ad,
+        .is_const = arg.is_const,
+        .local_slot = slot,
+        .width = hvl_handle_w ? 64u : art.width,
+        .is_signed = hvl_handle_w ? false : art.is_signed,
+        .four_state = hvl_handle_w ? false : art.four_state,
+        .is_real = is_real_arg,
+        .is_shortreal = is_real_arg && (arg.type.is_shortreal || art.is_shortreal),
+        .is_open_array = !arg.unpacked_dims.empty(),
+        .dpi_type = ClassifyDpiType(arg.type, art),
+    });
   }
-  return nullptr;
 }
 
 const ir::SimClassDef* Lowerer::ResolveExprClassDefComplex(const lang::Expr& e,

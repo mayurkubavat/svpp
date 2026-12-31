@@ -445,4 +445,275 @@ void Kernel::Impl::ExecArrayMethodStmt(const ir::SimDesign& design, StateBuffer&
   }
 }
 
+std::optional<uint32_t> Kernel::Impl::EvalArrayPrefixLinear(
+    const ir::SimDesign& design, const StateBuffer& state, const ir::SimArray& arr,
+    const std::vector<ir::IrExprPtr>& idx_exprs, const std::vector<Logic4>& locals, uint64_t now,
+    uint32_t rec_depth) {
+  uint32_t linear = 0u;
+  for (size_t d = 0u; d < idx_exprs.size(); ++d) {
+    if (idx_exprs[d] == nullptr || d >= arr.dims.size()) {
+      return std::nullopt;
+    }
+    const EvalVal iv = EvalExpr(design, state, *idx_exprs[d], locals, now, rec_depth);
+    if (!iv.logic.IsKnown()) {
+      return std::nullopt;
+    }
+    const auto idx_i64 =
+        static_cast<int64_t>(iv.logic.Resize(64, iv.logic.IsSigned()).ToU64().value_or(0));
+    const auto norm = arr.NormalizeIndex(d, idx_i64);
+    if (!norm.has_value()) {
+      return std::nullopt;
+    }
+    linear = linear * arr.dims[d].count + *norm;
+  }
+  return linear;
+}
+
+Kernel::Impl::EvalVal Kernel::Impl::MaterializeSimArrayAsDynArray(
+    const ir::SimDesign& design, const StateBuffer& state, const ir::ArrayReadExpr& ar,
+    const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth) {
+  const auto null_da = []() {
+    return EvalVal{.is_string = false,
+                   .logic = Logic4::Zero(64u, false),
+                   .runtime_hvl_kind = ir::HvlKind::kDynArray};
+  };
+  const ArrayId ra = ResolveActiveArray(ar.array);
+  if (!ra.IsValid() || ra.Index() >= design.arrays.size()) {
+    return null_da();
+  }
+  const ir::SimArray& arr = design.arrays[ra.Index()];
+  const size_t ndims = arr.dims.size();
+  if (ndims == 0u || ar.indices.size() >= ndims) {
+    return null_da();
+  }
+  const auto prefix =
+      EvalArrayPrefixLinear(design, state, arr, ar.indices, locals, now, rec_depth);
+  if (!prefix.has_value()) {
+    return null_da();
+  }
+  const size_t start_dim = ar.indices.size();
+  const bool is_live_state = (owner_kernel_ != nullptr && &state == &owner_kernel_->state_);
+  const bool is_preponed_state = (&state == &preponed_state);
+  const bool can_cache = (sva_read_overlay_ == nullptr) && (xprop_overlay_ == nullptr) &&
+                         (sva_history_shift_ == 0u) && (is_live_state || is_preponed_state);
+  const uint64_t slice_key = MakeSimArraySliceKey(static_cast<uint32_t>(start_dim), *prefix);
+  if (can_cache) {
+    auto& cache = is_preponed_state ? sim_array_aux_view_handles_ : sim_array_view_handles_;
+    if (ra.Index() < cache.size()) {
+      if (const auto it = cache[ra.Index()].find(slice_key);
+          it != cache[ra.Index()].end() && it->second != 0u &&
+          hvl_heap.IsDynArrayAlive(it->second)) {
+        return EvalVal{.is_string = false,
+                       .logic = Logic4::FromU64(64u, it->second, false),
+                       .runtime_hvl_kind = ir::HvlKind::kDynArray};
+      }
+    }
+  }
+  const bool leaf_is_handle = detail::IsGcTracedHvlKind(arr.hvl_elem_kind);
+  const auto build_slice = [&](auto&& self, size_t d, uint32_t lin_prefix) -> uint32_t {
+    const bool is_leaf = (d + 1u == ndims);
+    const ir::ArrayDimInfo& dim = arr.dims[d];
+    const int64_t lo = std::min(dim.left, dim.right);
+    const bool desc = (dim.left > dim.right);
+    const uint32_t ew = is_leaf ? arr.elem_width : 64u;
+    const bool esg = is_leaf ? arr.elem_signed : false;
+    const bool e4s = is_leaf && !leaf_is_handle && arr.elem_four_state;
+    const bool eh = !is_leaf || leaf_is_handle;
+    const ir::HvlKind ek = is_leaf ? arr.hvl_elem_kind : ir::HvlKind::kDynArray;
+    const std::vector<uint32_t> offs =
+        is_leaf ? arr.embedded_handle_offsets : std::vector<uint32_t>{};
+    const uint32_t h = hvl_heap.AllocDynArray(ew, esg, false, dim.count, e4s, lo, desc, eh, offs,
+                                              0u, ek, {});
+    if (h == 0u) {
+      ReportHeapLimitIfExceeded();
+      return 0u;
+    }
+    if (is_leaf) {
+      if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
+        for (uint32_t i = 0u; i < dim.count && i < da->elems.size(); ++i) {
+          const uint32_t lin = lin_prefix * dim.count + i;
+          const std::optional<Logic4> ov =
+              (xprop_overlay_ != nullptr) ? ReadXPropOverlayArr(ra, lin) : std::nullopt;
+          const Logic4 v = ov.has_value()
+                               ? *ov
+                               : ReadArrayElemWithOverlay(state, ra, lin).value_or(arr.elem_init);
+          da->elems[i] = HvlValue::FromLogic(v);
+        }
+      }
+    } else {
+      for (uint32_t i = 0u; i < dim.count; ++i) {
+        const uint32_t ch = self(self, d + 1u, lin_prefix * dim.count + i);
+        if (ch == 0u) {
+          return 0u;
+        }
+        if (auto* da = hvl_heap.GetDynArray(h); da != nullptr && i < da->elems.size()) {
+          da->elems[i] = HvlValue::FromHandle(ch);
+        }
+      }
+    }
+    return h;
+  };
+  const uint32_t sub_h = build_slice(build_slice, start_dim, *prefix);
+  if (sub_h == 0u) {
+    return null_da();
+  }
+  if (can_cache) {
+    auto& cache = is_preponed_state ? sim_array_aux_view_handles_ : sim_array_view_handles_;
+    if (cache.size() <= ra.Index()) {
+      cache.resize(ra.Index() + 1u);
+    }
+    cache[ra.Index()][slice_key] = sub_h;
+  }
+  return EvalVal{.is_string = false,
+                 .logic = Logic4::FromU64(64u, sub_h, false),
+                 .runtime_hvl_kind = ir::HvlKind::kDynArray};
+}
+
+void Kernel::Impl::WriteContainerHandleToSimArray(const ir::SimDesign& design, StateBuffer& state,
+                                                  ArrayId ra, size_t start_dim,
+                                                  uint32_t prefix_linear, const Logic4& src_handle,
+                                                  ir::HvlKind src_hvl_kind) {
+  if (!ra.IsValid() || ra.Index() >= design.arrays.size()) {
+    return;
+  }
+  const ir::SimArray& arr = design.arrays[ra.Index()];
+  if (start_dim >= arr.dims.size()) {
+    return;
+  }
+  const bool leaf_is_container =
+      (arr.hvl_elem_kind == ir::HvlKind::kQueue || arr.hvl_elem_kind == ir::HvlKind::kDynArray ||
+       arr.hvl_elem_kind == ir::HvlKind::kAssocArray);
+  const auto write_dim = [&](auto&& rec, size_t d, uint32_t lin_prefix, uint32_t h,
+                             ir::HvlKind ck) -> void {
+    if (h == 0u) {
+      return;
+    }
+    const QueueSlot* q = (ck == ir::HvlKind::kQueue) ? hvl_heap.GetQueue(h) : nullptr;
+    const DynArraySlot* da = (q == nullptr) ? hvl_heap.GetDynArray(h) : nullptr;
+    if (q == nullptr && da == nullptr && ck != ir::HvlKind::kQueue) {
+      q = hvl_heap.GetQueue(h);
+    }
+    const size_t src_n = (q != nullptr) ? q->elems.size() : (da != nullptr ? da->elems.size() : 0u);
+    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(arr.dims[d].count, src_n));
+    const bool is_leaf = (d + 1u == arr.dims.size());
+    const ir::HvlKind raw_ek =
+        (q != nullptr) ? q->elem_kind : (da != nullptr ? da->elem_kind : ir::HvlKind::kNone);
+    const ir::HvlKind child_ck =
+        (raw_ek == ir::HvlKind::kQueue || raw_ek == ir::HvlKind::kDynArray)
+            ? raw_ek
+            : ir::HvlKind::kDynArray;
+    // Snapshot elements before any `CloneContainerIfNeeded` that may grow `hvl_heap`.
+    std::vector<HvlValue> snap;
+    snap.reserve(count);
+    for (uint32_t i = 0u; i < count; ++i) {
+      snap.push_back((q != nullptr) ? q->elems[i] : da->elems[i]);
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+      const uint32_t lin = lin_prefix * arr.dims[d].count + i;
+      if (is_leaf) {
+        Logic4 val = leaf_is_container
+                         ? CloneContainerIfNeeded(arr.hvl_elem_kind, raw_ek, snap[i].bits)
+                         : ResizeForAssign(snap[i].bits, arr.elem_width, arr.elem_signed);
+        if (!leaf_is_container && !arr.elem_four_state) {
+          val = val.ToTwoState();
+        }
+        CommitArrayWrite(state, ra, lin, val);
+      } else {
+        rec(rec, d + 1u, lin, snap[i].AsHandle(), child_ck);
+      }
+    }
+  };
+  write_dim(write_dim, start_dim, prefix_linear,
+            static_cast<uint32_t>(src_handle.ToU64().value_or(0)), src_hvl_kind);
+}
+
+bool Kernel::Impl::WriteContainerToSimArray(const ir::SimDesign& design, StateBuffer& state,
+                                            ArrayId ra, const std::vector<ir::IrExprPtr>& indices,
+                                            const Logic4& src_handle, ir::HvlKind src_hvl_kind,
+                                            const std::vector<Logic4>& locals, uint64_t now,
+                                            uint32_t rec_depth) {
+  if (!ra.IsValid() || ra.Index() >= design.arrays.size()) {
+    return false;
+  }
+  const ir::SimArray& arr = design.arrays[ra.Index()];
+  if (indices.size() >= arr.dims.size()) {
+    return false;
+  }
+  const auto prefix = EvalArrayPrefixLinear(design, state, arr, indices, locals, now, rec_depth);
+  if (!prefix.has_value()) {
+    return true;
+  }
+  WriteContainerHandleToSimArray(design, state, ra, indices.size(), *prefix, src_handle,
+                                 src_hvl_kind);
+  return true;
+}
+
+void Kernel::Impl::ScheduleNbaContainerToSimArray(const ir::SimDesign& design,
+                                                  const StateBuffer& state, ArrayId ra,
+                                                  const std::vector<ir::IrExprPtr>& indices,
+                                                  const Logic4& src_handle,
+                                                  ir::HvlKind src_hvl_kind,
+                                                  const std::vector<Logic4>& locals, uint64_t now,
+                                                  std::vector<NbaArrayWrite>& arr_q) {
+  if (!ra.IsValid() || ra.Index() >= design.arrays.size()) {
+    return;
+  }
+  const ir::SimArray& arr = design.arrays[ra.Index()];
+  if (indices.size() >= arr.dims.size()) {
+    return;
+  }
+  const auto prefix = EvalArrayPrefixLinear(design, state, arr, indices, locals, now, 0u);
+  if (!prefix.has_value()) {
+    return;
+  }
+  const bool leaf_is_container =
+      (arr.hvl_elem_kind == ir::HvlKind::kQueue || arr.hvl_elem_kind == ir::HvlKind::kDynArray ||
+       arr.hvl_elem_kind == ir::HvlKind::kAssocArray);
+  const auto sched_dim = [&](auto&& rec, size_t d, uint32_t lin_prefix, uint32_t h,
+                             ir::HvlKind ck) -> void {
+    if (h == 0u) {
+      return;
+    }
+    const QueueSlot* q = (ck == ir::HvlKind::kQueue) ? hvl_heap.GetQueue(h) : nullptr;
+    const DynArraySlot* da = (q == nullptr) ? hvl_heap.GetDynArray(h) : nullptr;
+    if (q == nullptr && da == nullptr && ck != ir::HvlKind::kQueue) {
+      q = hvl_heap.GetQueue(h);
+    }
+    const size_t src_n = (q != nullptr) ? q->elems.size() : (da != nullptr ? da->elems.size() : 0u);
+    const uint32_t count = static_cast<uint32_t>(std::min<size_t>(arr.dims[d].count, src_n));
+    const bool is_leaf = (d + 1u == arr.dims.size());
+    const ir::HvlKind raw_ek =
+        (q != nullptr) ? q->elem_kind : (da != nullptr ? da->elem_kind : ir::HvlKind::kNone);
+    const ir::HvlKind child_ck =
+        (raw_ek == ir::HvlKind::kQueue || raw_ek == ir::HvlKind::kDynArray)
+            ? raw_ek
+            : ir::HvlKind::kDynArray;
+    std::vector<HvlValue> snap;
+    snap.reserve(count);
+    for (uint32_t i = 0u; i < count; ++i) {
+      snap.push_back((q != nullptr) ? q->elems[i] : da->elems[i]);
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+      const uint32_t lin = lin_prefix * arr.dims[d].count + i;
+      if (is_leaf) {
+        Logic4 val = leaf_is_container
+                         ? CloneContainerIfNeeded(arr.hvl_elem_kind, raw_ek, snap[i].bits)
+                         : ResizeForAssign(snap[i].bits, arr.elem_width, arr.elem_signed);
+        if (!leaf_is_container && !arr.elem_four_state) {
+          val = val.ToTwoState();
+        }
+        if (xprop_overlay_ != nullptr) {
+          RecordXPropOverlayArrWrite(design, state, ra, lin, val, std::nullopt, 0u, true);
+        } else {
+          arr_q.push_back(NbaArrayWrite{.arr = ra, .linear_idx = lin, .value = std::move(val)});
+        }
+      } else {
+        rec(rec, d + 1u, lin, snap[i].AsHandle(), child_ck);
+      }
+    }
+  };
+  sched_dim(sched_dim, indices.size(), *prefix,
+            static_cast<uint32_t>(src_handle.ToU64().value_or(0)), src_hvl_kind);
+}
+
 }  // namespace svpp::sim

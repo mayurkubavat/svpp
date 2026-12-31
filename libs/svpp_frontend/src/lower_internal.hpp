@@ -899,6 +899,9 @@ class Lowerer {
                                  const lang::DpiImportDecl& dpi);
   uint32_t RegisterSubprogramStub(std::string full_path, std::optional<size_t> scope_idx,
                                   const lang::SubprogramDecl& sub);
+  void LowerSubprogramSignature(const PendingSubprogram& ps, ir::SimSubprogram& ir_sub,
+                                LocalFrameBuilder& fb, const std::string& eff_pkg);
+  void LowerPureSubprogramStubSignature(const PendingSubprogram& ps);
   Status LowerAllSubprogramBodies();
   std::optional<Result<FixedArrayPair>> TryLowerArrayPair(const lang::Expr& lhs,
                                                           const lang::Expr& rhs, bool writing,
@@ -1274,6 +1277,35 @@ class Lowerer {
       const lang::EventControl* explicit_ev, std::optional<size_t> sidx) const;
   Result<std::optional<uint32_t>> LowerSequenceEvent(const lang::Expr& expr, size_t sidx,
                                                      const LocalFrameBuilder* caller);
+  struct ResolvedSvaNamedDecl {
+    const lang::SvaNamedDecl* decl = nullptr;
+    const lang::GenerateContext* gen_ctx = nullptr;
+  };
+  [[nodiscard]] std::optional<std::string> TryFormatGenBlockPrefix(const lang::Expr& expr,
+                                                                   size_t sidx) const;
+  [[nodiscard]] ResolvedSvaNamedDecl ResolveSvaNamedDecl(
+      size_t sidx, std::string_view name, bool expect_sequence,
+      const std::unordered_map<std::string, const lang::SvaNamedDecl*>& fallback_named_decls,
+      std::string_view explicit_gen_prefix = {}) const;
+  [[nodiscard]] ResolvedSvaNamedDecl ResolveSvaNamedDeclExpr(
+      const lang::Expr& expr, size_t sidx, bool expect_sequence,
+      const std::unordered_map<std::string, const lang::SvaNamedDecl*>& fallback_named_decls,
+      const std::unordered_map<std::string, const lang::Expr*>& arg_subst,
+      const decltype(lang::CallExpr::args)*& out_call_args) const;
+  [[nodiscard]] lang::ExprPtr BuildRootedScopeMember(size_t target_sidx,
+                                                     std::string_view member_key,
+                                                     SourceLoc loc) const;
+  [[nodiscard]] lang::ExprPtr RewriteSvaExprForCallee(
+      const lang::Expr& expr, size_t caller_sidx, const lang::GenerateContext* caller_gctx,
+      size_t callee_sidx, const lang::GenerateContext* callee_gctx, const LocalFrameBuilder* fb,
+      const std::unordered_map<std::string, const lang::Expr*>& subst, bool in_substituted = false,
+      bool force_root = false, uint32_t depth = 0) const;
+  Result<ir::SvaSeqNodePtr> LowerSvaSeqDeclBody(
+      const ResolvedSvaNamedDecl& resolved_seq, size_t sidx, LocalFrameBuilder* fb,
+      const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
+      const std::unordered_map<std::string, const lang::Expr*>& sub_map,
+      const lang::GenerateContext* caller_gctx, std::optional<lang::EventControl>& inferred_clk,
+      uint32_t depth = 0);
   Result<ir::IrExprPtr> LowerSvaExprWithSubst(
       const lang::Expr& expr, size_t sidx, LocalFrameBuilder* fb,
       const std::unordered_map<std::string, const lang::Expr*>& arg_subst);

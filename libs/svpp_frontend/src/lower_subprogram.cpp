@@ -96,15 +96,15 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
                                  .decl = d,
                                  .proto_decl = proto};
       };
-      if (m.is_extern || (cast->is_interface_class && m.body.empty())) {
-        if (m.is_pure || (cast->is_interface_class && m.body.empty())) {
-          const uint32_t stub_id = RegisterSubprogramStub(cdef.name + "::" + m.name, impl_scope, m);
-          pure_subprogram_meta_.insert_or_assign(stub_id, make_ps(stub_id, &m));
-          if (m.name != "new") {
-            own_vtable[ci].insert_or_assign(m.name, stub_id);
-          }
-          continue;
+      if (m.is_pure || (cast->is_interface_class && m.body.empty())) {
+        const uint32_t stub_id = RegisterSubprogramStub(cdef.name + "::" + m.name, impl_scope, m);
+        pure_subprogram_meta_.insert_or_assign(stub_id, make_ps(stub_id, &m));
+        if (m.name != "new") {
+          own_vtable[ci].insert_or_assign(m.name, stub_id);
         }
+        continue;
+      }
+      if (m.is_extern) {
         const std::string oob_key = cast->name + "::" + m.name;
         const lang::SubprogramDecl* matched_oob = nullptr;
         if (impl_scope.has_value()) {
@@ -185,6 +185,29 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
         cdef.static_method_access.insert_or_assign(mname, macc);
     }
     PropagateInterfaceVirtualFlags(ci, chain);
+    if (cdef.is_interface_class) {
+      std::unordered_set<size_t> seen_ifaces{ci};
+      std::vector<size_t> iface_q;
+      for (size_t anc : chain)
+        for (const ClassId iid : design_.classes[anc].implemented_interfaces)
+          if (iid.IsValid() && iid.Index() < design_.classes.size())
+            iface_q.push_back(iid.Index());
+      while (!iface_q.empty()) {
+        const size_t ii = iface_q.back();
+        iface_q.pop_back();
+        if (!seen_ifaces.insert(ii).second)
+          continue;
+        for (const auto& [mname, mid] : own_vtable[ii])
+          cdef.vtable.try_emplace(mname, mid);
+        for (const auto& [mname, macc] : own_method_acc[ii])
+          cdef.method_access.try_emplace(mname, macc);
+        if (design_.classes[ii].base_class.IsValid())
+          iface_q.push_back(design_.classes[ii].base_class.Index());
+        for (const ClassId sub_iid : design_.classes[ii].implemented_interfaces)
+          if (sub_iid.IsValid() && sub_iid.Index() < design_.classes.size())
+            iface_q.push_back(sub_iid.Index());
+      }
+    }
     if (!cdef.constructor_id.has_value() && class_ast_by_id_[ci] != nullptr)
       for (const lang::SubprogramDecl& m : class_ast_by_id_[ci]->methods)
         if (m.name == "new" && m.has_default_ctor_arg && m.body.empty()) {
@@ -333,6 +356,11 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
             .scope = ScopeId::Invalid(),
         });
       }
+    }
+  }
+  for (uint32_t sid = 0; sid < design_.subprograms.size(); ++sid) {
+    if (const auto pit = pure_subprogram_meta_.find(sid); pit != pure_subprogram_meta_.end()) {
+      LowerPureSubprogramStubSignature(pit->second);
     }
   }
   return OkStatus();
@@ -490,6 +518,73 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
   return id;
 }
 
+const ir::SimClassDef* Lowerer::ResolveSubprogramReturnClassDef(uint32_t sub_id) const {
+  if (sub_id >= design_.subprograms.size())
+    return nullptr;
+  const ir::SimSubprogram& sub = design_.subprograms[sub_id];
+  if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
+    const ir::LocalSlotMeta& rm = sub.locals[sub.return_slot];
+    if (rm.hvl_kind == ir::HvlKind::kClassObject && rm.class_id.IsValid() &&
+        rm.class_id.Index() < design_.classes.size())
+      return &design_.classes[rm.class_id.Index()];
+  }
+  const PendingSubprogram* ps = FindSubprogramMeta(sub_id);
+  if (ps == nullptr || ps->decl == nullptr || ps->decl->is_task ||
+      ps->decl->return_type.kind != lang::BaseTypeKind::kNamed)
+    return nullptr;
+  const lang::DataType& rt = ps->decl->return_type;
+  std::string tname = rt.type_name;
+  if (ps->owner_class.IsValid() && ps->owner_class.Index() < class_param_envs_.size() &&
+      rt.package_name.empty()) {
+    const auto& tps = class_param_envs_[ps->owner_class.Index()].type_params;
+    if (const auto tit = tps.find(tname);
+        tit != tps.end() && tit->second.kind == lang::BaseTypeKind::kNamed)
+      tname = tit->second.type_name;
+  }
+  if (const auto cid = LookupClassByName(tname, ps->scope_idx, rt.package_name);
+      cid.has_value() && cid->Index() < design_.classes.size())
+    return &design_.classes[cid->Index()];
+  if (rt.package_name.empty() && !ps->pkg_name.empty())
+    if (const auto cid = LookupClassByName(tname, ps->scope_idx, ps->pkg_name);
+        cid.has_value() && cid->Index() < design_.classes.size())
+      return &design_.classes[cid->Index()];
+  return nullptr;
+}
+
+void Lowerer::LowerPureSubprogramStubSignature(const PendingSubprogram& ps) {
+  if (ps.id >= design_.subprograms.size() || ps.decl == nullptr) {
+    return;
+  }
+  if (ps.owner_class.IsValid() && IsUnspecializedTemplate(ps.owner_class)) {
+    const lang::ClassDecl* owner_cls = class_ast_by_id_[ps.owner_class.Index()];
+    const bool base_ok = design_.classes[ps.owner_class.Index()].base_class.IsValid();
+    if (owner_cls != nullptr && !owner_cls->base_name.empty() && !base_ok) {
+      return;
+    }
+  }
+  ir::SimSubprogram& ir_sub = design_.subprograms[ps.id];
+  const std::string eff_pkg =
+      !ps.pkg_name.empty()
+          ? ps.pkg_name
+          : ((ps.owner_class.IsValid() && ps.owner_class.Index() < class_pkg_by_id_.size())
+                 ? class_pkg_by_id_[ps.owner_class.Index()]
+                 : std::string{});
+  LocalFrameBuilder fb;
+  fb.slots = &ir_sub.locals;
+  fb.subprogram = ps.decl;
+  fb.local_imports.assign(ps.decl->local_imports.begin(), ps.decl->local_imports.end());
+  const ScopedClassCtx cls_guard(current_class_, ps.owner_class);
+  const ScopedPkgCtx pkg_guard(current_pkg_ctx_, eff_pkg);
+  const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, ps.gen_ctx.get(), ps.scope_idx);
+  const ScopedValue imp_guard(
+      active_local_imports_,
+      static_cast<const std::vector<lang::ImportDecl>*>(&fb.local_imports));
+  const ScopedValue td_guard(block_typedefs_);
+  const ScopedValue ret_guard(current_return_type_, std::optional<lang::ResolvedType>{});
+  const ScopedActiveLocalFrame fb_guard(&fb);
+  LowerSubprogramSignature(ps, ir_sub, fb, eff_pkg);
+}
+
 Status Lowerer::LowerAllSubprogramBodies() {
   for (const PendingSubprogram& ps : pending_subprograms_) {
     bool soft_mixin = false;
@@ -509,9 +604,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
             : ((ps.owner_class.IsValid() && ps.owner_class.Index() < class_pkg_by_id_.size())
                    ? class_pkg_by_id_[ps.owner_class.Index()]
                    : std::string{});
-    AssignSubprogramTimescale(ir_sub, ps.scope_idx, eff_pkg);
     const lang::SubprogramDecl& sub = *ps.decl;
-    ir_sub.args.clear();
 
     LocalFrameBuilder fb;
     fb.slots = &ir_sub.locals;
@@ -546,106 +639,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
               lang::ResolvedUnpackedDim{.kind = ud.kind, .assoc_key_type = ud.assoc_key_type});
       return type;
     };
-    for (const lang::TypedefDecl& td : sub.local_typedefs)
-      if (!td.name.empty()) {
-        auto type = resolve_local_td(td);
-        BindLocalEnumLiterals(type, &fb);
-        block_typedefs_.insert_or_assign(td.name, std::move(type));
-      }
-
-    // Slot 0: implicit function-name return variable (IEEE 1800 §13.4.1).
-    if (!ir_sub.returns_void) {
-      const lang::ResolvedType ret_rt = ResolveDataTypeFull(sub.return_type, ps.scope_idx);
-      current_return_type_ = ret_rt;
-      const std::string ret_name = [&]() {
-        const size_t pos = sub.name.rfind("::");
-        return (pos != std::string::npos) ? sub.name.substr(pos + 2u) : sub.name;
-      }();
-      const lang::CompactVector<lang::RangeDim> no_ret_dims;
-      const auto* ret_udims = EffectiveUnpackedDims(sub.return_type, &no_ret_dims, ps.scope_idx);
-      const bool ret_is_unpacked =
-          !ret_rt.unpacked_dims.empty() || (ret_udims != nullptr && !ret_udims->empty());
-      if (ret_is_unpacked) {
-        ir_sub.return_width = 64u;
-        ir_sub.return_signed = false;
-        ir_sub.return_four_state = false;
-        ir_sub.return_is_real = false;
-        ir_sub.return_is_shortreal = false;
-      } else {
-        ir_sub.return_is_shortreal = (sub.return_type.is_shortreal || ret_rt.is_shortreal);
-      }
-      ir_sub.return_dpi_type = ClassifyDpiType(sub.return_type, ret_rt);
-      ir_sub.return_slot = AddTypedLocalSlot(
-          fb, ret_name, sub.return_type, no_ret_dims, ret_rt, DefaultInitForType(ret_rt),
-          total_udims(sub.return_type, no_ret_dims, ret_rt), ps.scope_idx);
-      if (!ret_is_unpacked && ret_rt.kind == lang::BaseTypeKind::kReal) {
-        (*fb.slots)[ir_sub.return_slot].is_real = true;
-      }
-    }
-
-    // Arguments.
-    for (size_t ai = 0; ai < sub.args.size(); ++ai) {
-      const lang::SubprogramArg& arg = sub.args[ai];
-      const lang::ResolvedType art = ResolveDataTypeFull(arg.type, ps.scope_idx);
-      Logic4 arg_init = DefaultInitForType(art);
-      std::string arg_init_str;
-      const lang::Expr* def_expr = arg.default_value.get();
-      if (def_expr == nullptr && ps.proto_decl != nullptr && ai < ps.proto_decl->args.size())
-        def_expr = ps.proto_decl->args[ai].default_value.get();
-      if (def_expr != nullptr) {
-        if (art.kind == lang::BaseTypeKind::kString) {
-          if (auto sv = EvalStaticString(*def_expr, eval_sidx, &fb); sv.has_value())
-            arg_init_str = std::move(*sv);
-        } else if (auto sv = EvalStaticString(*def_expr, eval_sidx, &fb); sv.has_value()) {
-          // §5.9 / §13.5.3: Integral default from string literal packs MSB-first ASCII bytes.
-          arg_init = PackStringLiteralToLogic4(*sv, art.width, art.is_signed);
-        } else if (const auto* rl = std::get_if<lang::RealLiteralExpr>(&def_expr->node); rl) {
-          arg_init = Logic4::FromU64(64, std::bit_cast<uint64_t>(rl->value), false);
-        } else if (auto cv = EvalStaticLogic(*def_expr, eval_sidx, &fb); cv.has_value()) {
-          arg_init = cv->Resize(art.width, art.is_signed);
-        }
-      }
-      const uint32_t slot =
-          AddTypedLocalSlot(fb, arg.name, arg.type, arg.unpacked_dims, art, std::move(arg_init),
-                            total_udims(arg.type, arg.unpacked_dims, art), ps.scope_idx);
-      if (arg.dir == lang::PortDir::kRef && arg.is_const) {
-        fb.const_ref_names.insert(arg.name);
-      }
-      if (arg.dir == lang::PortDir::kRef && !arg.unpacked_dims.empty() &&
-          (arg.unpacked_dims[0].kind == lang::RangeDim::Kind::kRange ||
-           arg.unpacked_dims[0].kind == lang::RangeDim::Kind::kSize)) {
-        (*fb.slots)[slot].hvl_kind = ir::HvlKind::kFixedArrayRef;
-        (*fb.slots)[slot].width = 64u;
-        (*fb.slots)[slot].hvl_elem_width = art.width;
-        (*fb.slots)[slot].hvl_elem_signed = art.is_signed;
-      }
-      if (!arg_init_str.empty())
-        (*fb.slots)[slot].init_str = std::move(arg_init_str);
-      const bool is_real_arg = (art.kind == lang::BaseTypeKind::kReal) &&
-                               (*fb.slots)[slot].hvl_kind == ir::HvlKind::kNone;
-      if (is_real_arg)
-        (*fb.slots)[slot].is_real = true;
-      ir::ArgDir ad = ir::ArgDir::kInput;
-      if (arg.dir == lang::PortDir::kOutput)
-        ad = ir::ArgDir::kOutput;
-      else if (arg.dir == lang::PortDir::kInout)
-        ad = ir::ArgDir::kInout;
-      else if (arg.dir == lang::PortDir::kRef)
-        ad = ir::ArgDir::kRef;
-      ir_sub.args.push_back(ir::SubprogramArgMeta{
-          .name = arg.name,
-          .dir = ad,
-          .is_const = arg.is_const,
-          .local_slot = slot,
-          .width = art.width,
-          .is_signed = art.is_signed,
-          .four_state = art.four_state,
-          .is_real = is_real_arg,
-          .is_shortreal = is_real_arg && (arg.type.is_shortreal || art.is_shortreal),
-          .is_open_array = !arg.unpacked_dims.empty(),
-          .dpi_type = ClassifyDpiType(arg.type, art),
-      });
-    }
+    LowerSubprogramSignature(ps, ir_sub, fb, eff_pkg);
 
     // Local variable declarations (distinguishing `localparam`, `static`, and automatic vars).
     // IEEE 1800-2023 §6.21 & §8.6: Class methods always have automatic local lifetime by default.

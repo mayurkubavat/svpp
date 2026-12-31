@@ -41,9 +41,9 @@ lang::ExprPtr SvaExprClone::CloneAndSubstExpr(
             }
           }
           return std::make_unique<lang::Expr>(lang::Expr{
-              .node =
-                  lang::IdentExpr{
-                      .package_scope = node.package_scope, .scope_chain = {}, .name = node.name},
+              .node = lang::IdentExpr{.package_scope = node.package_scope,
+                                      .scope_chain = {},
+                                      .name = node.name},
               .loc = expr.loc,
           });
         } else if constexpr (std::is_same_v<T, lang::IntLiteralExpr> ||
@@ -136,6 +136,28 @@ lang::ExprPtr SvaExprClone::CloneAndSubstExpr(
                                                  : nullptr);
           }
           return std::make_unique<lang::Expr>(lang::Expr{.node = std::move(cat), .loc = expr.loc});
+        } else if constexpr (std::is_same_v<T, lang::ReplicateExpr>) {
+          lang::ReplicateExpr rep;
+          rep.count =
+              node.count != nullptr ? CloneAndSubstExpr(*node.count, subst, depth + 1) : nullptr;
+          for (const lang::ExprPtr& el : node.elements) {
+            rep.elements.push_back(el != nullptr ? CloneAndSubstExpr(*el, subst, depth + 1)
+                                                 : nullptr);
+          }
+          return std::make_unique<lang::Expr>(lang::Expr{.node = std::move(rep), .loc = expr.loc});
+        } else if constexpr (std::is_same_v<T, lang::InsideExpr>) {
+          lang::InsideExpr ins;
+          ins.value =
+              node.value != nullptr ? CloneAndSubstExpr(*node.value, subst, depth + 1) : nullptr;
+          for (const lang::InsideRange& r : node.ranges) {
+            ins.ranges.push_back(lang::InsideRange{
+                .low = r.low != nullptr ? CloneAndSubstExpr(*r.low, subst, depth + 1) : nullptr,
+                .high = r.high != nullptr ? CloneAndSubstExpr(*r.high, subst, depth + 1) : nullptr,
+                .is_tol_plus_minus = r.is_tol_plus_minus,
+                .is_tol_plus_pct = r.is_tol_plus_pct,
+            });
+          }
+          return std::make_unique<lang::Expr>(lang::Expr{.node = std::move(ins), .loc = expr.loc});
         } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
           lang::CallExpr call;
           call.callee =
@@ -203,6 +225,69 @@ Result<ir::IrExprPtr> Lowerer::LowerSvaExprWithSubst(
   return LowerExpr(expr, sidx, fb, nullptr, {});
 }
 
+Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqDeclBody(
+    const ResolvedSvaNamedDecl& resolved_seq, size_t sidx, LocalFrameBuilder* fb,
+    const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
+    const std::unordered_map<std::string, const lang::Expr*>& sub_map,
+    const lang::GenerateContext* caller_gctx, std::optional<lang::EventControl>& inferred_clk,
+    uint32_t depth) {
+  const lang::SvaNamedDecl* sdecl = resolved_seq.decl;
+  const lang::GenerateContext* callee_gctx = resolved_seq.gen_ctx;
+  const ScopedGenCtx decl_gen_guard(active_gen_ctx_, active_gen_scope_, callee_gctx, sidx);
+  if (!inferred_clk.has_value() && sdecl->body.clock_event.has_value()) {
+    inferred_clk = lang::EventControl{};
+    inferred_clk->is_star = sdecl->body.clock_event->is_star;
+    for (const lang::EventTerm& t : sdecl->body.clock_event->terms) {
+      inferred_clk->terms.push_back(lang::EventTerm{
+          .edge = t.edge,
+          .expr = t.expr != nullptr
+                      ? RewriteSvaExprForCallee(*t.expr, sidx, callee_gctx, sidx, caller_gctx, fb,
+                                                sub_map, /*in_substituted=*/false,
+                                                /*force_root=*/true)
+                      : nullptr,
+      });
+    }
+  }
+  // Register sequence-local variables into `fb` (restoring prior bindings on exit).
+  auto res = [&] {
+    const ScopedValue slots_guard(fb->slot_by_name);
+    const ScopedValue types_guard(fb->type_by_name);
+    for (const lang::VarDecl& lv : sdecl->local_vars) {
+      const lang::ResolvedType rt = ResolveAstTypeQuick(lv.type, sidx);
+      Logic4 init_v = DefaultInitForType(rt);
+      if (lv.init != nullptr) {
+        if (auto sv = EvalStaticLogic(*lv.init, sidx); sv.has_value()) {
+          init_v = sv->Resize(rt.width, rt.is_signed);
+        }
+      }
+      (void)AddLocalSlot(*fb, lv.name, rt, std::move(init_v), lv.unpacked_dims);
+    }
+    return LowerSvaSeqNode(*sdecl->body.root_seq, sidx, fb, named_decls, sub_map, inferred_clk,
+                           depth + 1);
+  }();
+  if (!res.has_value()) {
+    return res;
+  }
+  if (sdecl->body.clock_event.has_value() && !sdecl->body.clock_event->terms.empty()) {
+    lang::EventControl sub_ev;
+    sub_ev.is_star = sdecl->body.clock_event->is_star;
+    for (const lang::EventTerm& t : sdecl->body.clock_event->terms) {
+      sub_ev.terms.push_back(lang::EventTerm{
+          .edge = t.edge,
+          .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, sub_map) : nullptr,
+      });
+    }
+    if (const auto clk = ResolveSampledFuncClock(&sub_ev, sidx); clk.has_value()) {
+      auto wrapped = std::make_unique<ir::SvaSeqNode>();
+      wrapped->kind = ir::SvaSeqNode::Kind::kClocked;
+      wrapped->clock = ir::SvaClockEvent{.sig = clk->first, .edge = clk->second};
+      wrapped->lhs = std::move(*res);
+      return wrapped;
+    }
+  }
+  return res;
+}
+
 Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
     const lang::SvaSeqExpr& seq, size_t sidx, LocalFrameBuilder* fb,
     const std::unordered_map<std::string, const lang::SvaNamedDecl*>& named_decls,
@@ -244,33 +329,22 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
             Error::Make(ErrorCode::kElaboration, "empty SVA boolean sequence step", seq.loc));
       }
       // Check for named `sequence` reference or invocation.
-      const lang::SvaNamedDecl* sdecl = nullptr;
       const decltype(lang::CallExpr::args)* call_args = nullptr;
-      if (const auto* id = std::get_if<lang::IdentExpr>(&seq.expr->node);
-          id != nullptr && id->package_scope.empty() && !arg_subst.contains(id->name)) {
-        if (const auto it = named_decls.find(id->name);
-            it != named_decls.end() && it->second->is_sequence) {
-          sdecl = it->second;
-        }
-      } else if (const auto* call = std::get_if<lang::CallExpr>(&seq.expr->node); call != nullptr) {
-        if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
-            cid != nullptr && cid->package_scope.empty()) {
-          if (const auto it = named_decls.find(cid->name);
-              it != named_decls.end() && it->second->is_sequence) {
-            sdecl = it->second;
-            call_args = &call->args;
-          }
-        }
-      }
+      const ResolvedSvaNamedDecl resolved_seq = ResolveSvaNamedDeclExpr(
+          *seq.expr, sidx, /*expect_sequence=*/true, named_decls, arg_subst, call_args);
+      const lang::SvaNamedDecl* sdecl = resolved_seq.decl;
 
       if (sdecl != nullptr && sdecl->body.root_seq != nullptr) {
+        const lang::GenerateContext* caller_gctx = ActiveGenCtxForScope(sidx);
+        const lang::GenerateContext* callee_gctx = resolved_seq.gen_ctx;
         std::vector<lang::ExprPtr> owned_subst_args;
-        std::unordered_map<std::string, const lang::Expr*> sub_map = arg_subst;
+        std::unordered_map<std::string, const lang::Expr*> sub_map;
         if (call_args != nullptr) {
           owned_subst_args.reserve(call_args->size());
           for (size_t k = 0; k < sdecl->formal_args.size() && k < call_args->size(); ++k) {
             if ((*call_args)[k] != nullptr) {
-              lang::ExprPtr resolved_arg = CloneAndSubstExpr(*(*call_args)[k], arg_subst);
+              lang::ExprPtr resolved_arg = RewriteSvaExprForCallee(
+                  *(*call_args)[k], sidx, caller_gctx, sidx, callee_gctx, fb, arg_subst);
               const lang::Expr* ptr =
                   resolved_arg != nullptr ? resolved_arg.get() : (*call_args)[k].get();
               owned_subst_args.push_back(std::move(resolved_arg));
@@ -278,53 +352,8 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
             }
           }
         }
-        if (!inferred_clk.has_value() && sdecl->body.clock_event.has_value()) {
-          inferred_clk = lang::EventControl{};
-          inferred_clk->is_star = sdecl->body.clock_event->is_star;
-          for (const lang::EventTerm& t : sdecl->body.clock_event->terms) {
-            inferred_clk->terms.push_back(lang::EventTerm{
-                .edge = t.edge,
-                .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, sub_map) : nullptr,
-            });
-          }
-        }
-        // Register sequence-local variables into `fb` (restoring prior bindings on exit).
-        auto res = [&] {
-          const ScopedValue slots_guard(fb->slot_by_name);
-          const ScopedValue types_guard(fb->type_by_name);
-          for (const lang::VarDecl& lv : sdecl->local_vars) {
-            const lang::ResolvedType rt = ResolveAstTypeQuick(lv.type, sidx);
-            Logic4 init_v = DefaultInitForType(rt);
-            if (lv.init != nullptr) {
-              if (auto sv = EvalStaticLogic(*lv.init, sidx); sv.has_value()) {
-                init_v = sv->Resize(rt.width, rt.is_signed);
-              }
-            }
-            (void)AddLocalSlot(*fb, lv.name, rt, std::move(init_v), lv.unpacked_dims);
-          }
-          return LowerSvaSeqNode(*sdecl->body.root_seq, sidx, fb, named_decls, sub_map,
-                                 inferred_clk, depth + 1);
-        }();
-        if (!res.has_value()) {
-          return res;
-        }
-        if (sdecl->body.clock_event.has_value() && !sdecl->body.clock_event->terms.empty()) {
-          lang::EventControl sub_ev;
-          sub_ev.is_star = sdecl->body.clock_event->is_star;
-          for (const lang::EventTerm& t : sdecl->body.clock_event->terms) {
-            sub_ev.terms.push_back(lang::EventTerm{
-                .edge = t.edge,
-                .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, sub_map) : nullptr,
-            });
-          }
-          if (const auto clk = ResolveSampledFuncClock(&sub_ev, sidx); clk.has_value()) {
-            auto wrapped = make_node(ir::SvaSeqNode::Kind::kClocked);
-            wrapped->clock = ir::SvaClockEvent{.sig = clk->first, .edge = clk->second};
-            wrapped->lhs = std::move(*res);
-            return wrapped;
-          }
-        }
-        return res;
+        return LowerSvaSeqDeclBody(resolved_seq, sidx, fb, named_decls, sub_map, caller_gctx,
+                                   inferred_clk, depth);
       }
 
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ie,
@@ -490,12 +519,17 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqNode(
           });
         }
         if (!inferred_clk.has_value()) {
+          const lang::GenerateContext* cur_gctx = ActiveGenCtxForScope(sidx);
           inferred_clk = lang::EventControl{};
           inferred_clk->is_star = local_clk->is_star;
-          for (const lang::EventTerm& t : local_clk->terms) {
+          for (const lang::EventTerm& t : seq.clock_event->terms) {
             inferred_clk->terms.push_back(lang::EventTerm{
                 .edge = t.edge,
-                .expr = t.expr != nullptr ? CloneAndSubstExpr(*t.expr, {}) : nullptr,
+                .expr = t.expr != nullptr
+                            ? RewriteSvaExprForCallee(*t.expr, sidx, cur_gctx, sidx, nullptr, fb,
+                                                      arg_subst, /*in_substituted=*/false,
+                                                      /*force_root=*/true)
+                            : nullptr,
             });
           }
         }

@@ -381,6 +381,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
       kNoop,
       kSignal,
       kArray,
+      kArraySlice,
+      kArraySliceOob,
       kLocal,
       kConcat,
       kFixedArrayRefElem,
@@ -603,6 +605,18 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   std::unordered_map<uint32_t, QueueSlot> preponed_queues_;
   std::unordered_map<uint32_t, DynArraySlot> preponed_dyn_arrays_;
   std::unordered_map<uint32_t, AssocArraySlot> preponed_assoc_arrays_;
+  std::vector<std::unordered_map<uint64_t, uint32_t>> sim_array_view_handles_;
+  std::vector<std::unordered_map<uint64_t, uint32_t>> sim_array_aux_view_handles_;
+  static constexpr uint64_t MakeSimArraySliceKey(uint32_t prefix_len,
+                                                 uint32_t prefix_linear) noexcept {
+    return (static_cast<uint64_t>(prefix_len) << 32u) | prefix_linear;
+  }
+  void InvalidateSimArrayViews(ArrayId arr) noexcept {
+    if (arr.IsValid() && arr.Index() < sim_array_view_handles_.size() &&
+        !sim_array_view_handles_[arr.Index()].empty()) {
+      sim_array_view_handles_[arr.Index()].clear();
+    }
+  }
   std::vector<uint32_t> nba_event_triggers;
   std::vector<uint32_t> re_nba_event_triggers;
   uint32_t next_fork_group_id = 1;
@@ -885,6 +899,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   }
 
   void CapturePreponedAuxState() {
+    sim_array_aux_view_handles_.clear();
     if (!string_signal_ids_.empty()) {
       if (preponed_string_signals.size() < string_signals.size()) {
         preponed_string_signals.resize(string_signals.size());
@@ -935,6 +950,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     preponed_queues_.clear();
     preponed_dyn_arrays_.clear();
     preponed_assoc_arrays_.clear();
+    sim_array_aux_view_handles_.clear();
   }
 
   void CapturePreponedState(const StateBuffer& state) {
@@ -1560,6 +1576,32 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                                const std::vector<ir::IrExprPtr>& idx_exprs,
                                                const std::vector<Logic4>& locals, uint64_t now,
                                                uint32_t rec_depth);
+  std::optional<uint32_t> EvalArrayPrefixLinear(const ir::SimDesign& design,
+                                                const StateBuffer& state, const ir::SimArray& arr,
+                                                const std::vector<ir::IrExprPtr>& idx_exprs,
+                                                const std::vector<Logic4>& locals, uint64_t now,
+                                                uint32_t rec_depth);
+  EvalVal MaterializeSimArrayAsDynArray(const ir::SimDesign& design, const StateBuffer& state,
+                                        const ir::ArrayReadExpr& ar,
+                                        const std::vector<Logic4>& locals, uint64_t now,
+                                        uint32_t rec_depth);
+  void WriteContainerHandleToSimArray(const ir::SimDesign& design, StateBuffer& state, ArrayId ra,
+                                      size_t start_dim, uint32_t prefix_linear,
+                                      const Logic4& src_handle, ir::HvlKind src_hvl_kind);
+  bool WriteContainerToSimArray(const ir::SimDesign& design, StateBuffer& state, ArrayId ra,
+                                const std::vector<ir::IrExprPtr>& indices,
+                                const Logic4& src_handle, ir::HvlKind src_hvl_kind,
+                                const std::vector<Logic4>& locals, uint64_t now,
+                                uint32_t rec_depth);
+  void ScheduleNbaContainerToSimArray(const ir::SimDesign& design, const StateBuffer& state,
+                                      ArrayId ra, const std::vector<ir::IrExprPtr>& indices,
+                                      const Logic4& src_handle, ir::HvlKind src_hvl_kind,
+                                      const std::vector<Logic4>& locals, uint64_t now,
+                                      std::vector<NbaArrayWrite>& arr_q);
+  void CommitCapturedContainerElemOut(const CapturedOutTarget& cap, const Logic4& rhs,
+                                      const Logic4& slice_rhs,
+                                      std::optional<std::string_view> rhs_str,
+                                      ir::HvlKind rhs_hvl_kind);
   Logic4 MarshalFixedArrayToContainer(const ir::SimDesign& design, const StateBuffer& state,
                                       const ir::ArrayReadExpr& ar,
                                       const ir::LocalSlotMeta& slot_meta,
@@ -1657,7 +1699,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                 uint64_t now, uint32_t rec_depth);
   void ReportNullHandleDeref(std::string_view op, std::string_view member, SourceLoc loc);
   std::optional<Logic4> EvalContainerEquality(ir::IrBinaryOp op, ir::HvlKind lk, ir::HvlKind rk,
-                                              uint32_t lh, uint32_t rh);
+                                              uint32_t lh, uint32_t rh, uint32_t depth = 0u);
   std::optional<EvalVal> EvalStringBuiltinMethod(const ir::SimDesign& design,
                                                  const StateBuffer& state, const EvalVal& recv,
                                                  const ir::HvlMethodCallIrExpr& mc,
@@ -1804,7 +1846,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   [[nodiscard]] Logic4 CloneContainerIfNeeded(
       ir::HvlKind dst_hk, ir::HvlKind src_hk, const Logic4& rhs, uint32_t capacity = 0,
       std::optional<std::pair<int64_t, bool>> dst_fixed_bounds = std::nullopt, uint32_t depth = 0u,
-      std::optional<bool> dst_elem_four_state = std::nullopt);
+      std::optional<bool> dst_elem_four_state = std::nullopt,
+      std::span<const ir::ClassFieldDim> dst_dims = {});
   [[nodiscard]] HvlValue PrepareContainerElemWrite(ir::HvlKind elem_kind, uint32_t elem_max_bound,
                                                    const std::vector<uint32_t>& offs,
                                                    const std::vector<ir::HvlKind>& kinds,

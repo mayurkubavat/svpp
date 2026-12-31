@@ -674,8 +674,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalShallowCopyObject(const ir::SimDesign& d
         fm.hvl_kind == ir::HvlKind::kQueue || fm.hvl_kind == ir::HvlKind::kAssocArray) {
       const ir::HvlKind hk =
           (fm.hvl_kind != ir::HvlKind::kNone) ? fm.hvl_kind : ir::HvlKind::kDynArray;
-      const Logic4 cloned = CloneContainerIfNeeded(hk, hk, copied_fields[i].bits, fm.queue_capacity,
-                                                   detail::FixedArrayBoundsOf(fm), 0u);
+      const Logic4 cloned =
+          CloneContainerIfNeeded(hk, hk, copied_fields[i].bits, fm.queue_capacity,
+                                 detail::FixedArrayBoundsOf(fm), 0u, fm.four_state,
+                                 fm.unpacked_dims);
       copied_fields[i] = HvlValue::FromLogic(cloned);
     } else if (fm.hvl_kind == ir::HvlKind::kNone && !fm.embedded_handle_kinds.empty()) {
       copied_fields[i] = HvlValue::FromLogic(CloneEmbeddedStructContainers(
@@ -691,17 +693,24 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalShallowCopyObject(const ir::SimDesign& d
 }
 
 std::optional<Logic4> Kernel::Impl::EvalContainerEquality(ir::IrBinaryOp op, ir::HvlKind lk,
-                                                          ir::HvlKind rk, uint32_t lh,
-                                                          uint32_t rh) {
+                                                          ir::HvlKind rk, uint32_t lh, uint32_t rh,
+                                                          uint32_t depth) {
+  if (depth >= 32u) return std::nullopt;
   const bool is_case = (op == ir::IrBinaryOp::kCaseEq || op == ir::IrBinaryOp::kCaseNeq);
   const bool is_neg = (op == ir::IrBinaryOp::kNeq || op == ir::IrBinaryOp::kCaseNeq);
-  auto elem_eq = [&](const HvlValue& a, const HvlValue& b) -> Logic4 {
-    if (a.is_string || b.is_string) {
-      return Bool1(a.str == b.str);
+  const auto is_cont = [](ir::HvlKind k) noexcept {
+    return k == ir::HvlKind::kQueue || k == ir::HvlKind::kDynArray || k == ir::HvlKind::kAssocArray;
+  };
+  auto elem_eq = [&](const HvlValue& a, const HvlValue& b, ir::HvlKind lek,
+                     ir::HvlKind rek) -> Logic4 {
+    if (is_cont(lek) && is_cont(rek)) {
+      const ir::IrBinaryOp sub_op = is_case ? ir::IrBinaryOp::kCaseEq : ir::IrBinaryOp::kEq;
+      if (auto sub = EvalContainerEquality(sub_op, lek, rek, a.AsHandle(), b.AsHandle(), depth + 1u);
+          sub.has_value())
+        return *sub;
     }
-    if (is_case) {
-      return EvalCaseEq(a.bits, b.bits, false);
-    }
+    if (a.is_string || b.is_string) return Bool1(a.str == b.str);
+    if (is_case) return EvalCaseEq(a.bits, b.bits, false);
     const uint32_t w = std::max(a.bits.Width(), b.bits.Width());
     const bool sg = a.bits.IsSigned() && b.bits.IsSigned();
     return EvalBinary(ir::IrBinaryOp::kEq, a.bits.Resize(w, sg), b.bits.Resize(w, sg));
@@ -710,63 +719,46 @@ std::optional<Logic4> Kernel::Impl::EvalContainerEquality(ir::IrBinaryOp op, ir:
   const bool l_seq = (lk == ir::HvlKind::kQueue || lk == ir::HvlKind::kDynArray);
   const bool r_seq = (rk == ir::HvlKind::kQueue || rk == ir::HvlKind::kDynArray);
   if (l_seq && r_seq) {
-    auto seq_size = [&](ir::HvlKind k, uint32_t h) -> size_t {
+    auto seq_meta = [&](ir::HvlKind k, uint32_t h) -> std::pair<size_t, ir::HvlKind> {
       if (k == ir::HvlKind::kQueue) {
         const auto* q = hvl_heap.GetQueue(h);
-        return q ? q->elems.size() : 0u;
+        return q ? std::pair{q->elems.size(), q->elem_kind} : std::pair{size_t{0}, ir::HvlKind::kNone};
       }
       const auto* d = hvl_heap.GetDynArray(h);
-      return d ? d->elems.size() : 0u;
+      return d ? std::pair{d->elems.size(), d->elem_kind} : std::pair{size_t{0}, ir::HvlKind::kNone};
     };
     auto seq_at = [&](ir::HvlKind k, uint32_t h, size_t idx) -> const HvlValue& {
-      if (k == ir::HvlKind::kQueue) {
-        return hvl_heap.GetQueue(h)->elems[idx];
-      }
-      return hvl_heap.GetDynArray(h)->elems[idx];
+      return (k == ir::HvlKind::kQueue) ? hvl_heap.GetQueue(h)->elems[idx]
+                                        : hvl_heap.GetDynArray(h)->elems[idx];
     };
-    const size_t ln = seq_size(lk, lh);
-    const size_t rn = seq_size(rk, rh);
-    if (ln != rn) {
-      return Bool1(is_neg);
-    }
+    const auto [ln, lek] = seq_meta(lk, lh);
+    const auto [rn, rek] = seq_meta(rk, rh);
+    if (ln != rn) return Bool1(is_neg);
     bool saw_unknown = false;
     for (size_t i = 0; i < ln; ++i) {
-      const Logic4 eq = elem_eq(seq_at(lk, lh, i), seq_at(rk, rh, i));
-      if (!eq.IsKnown()) {
-        saw_unknown = true;
-      } else if (!eq.IsTrue()) {
-        return Bool1(is_neg);
-      }
+      const Logic4 eq = elem_eq(seq_at(lk, lh, i), seq_at(rk, rh, i), lek, rek);
+      if (!eq.IsKnown()) saw_unknown = true;
+      else if (!eq.IsTrue()) return Bool1(is_neg);
     }
-    if (saw_unknown) {
-      return Logic4::AllX(1);
-    }
-    return Bool1(!is_neg);
+    return saw_unknown ? Logic4::AllX(1) : Bool1(!is_neg);
   }
   if (lk == ir::HvlKind::kAssocArray && rk == ir::HvlKind::kAssocArray) {
     const auto* la = hvl_heap.GetAssocArray(lh);
     const auto* ra = hvl_heap.GetAssocArray(rh);
     const size_t ln = la ? (la->key_is_string ? la->str_map.size() : la->int_map.size()) : 0u;
     const size_t rn = ra ? (ra->key_is_string ? ra->str_map.size() : ra->int_map.size()) : 0u;
-    if (ln != rn) {
-      return Bool1(is_neg);
-    }
-    if (ln == 0u) {
-      return Bool1(!is_neg);
-    }
+    if (ln != rn) return Bool1(is_neg);
+    if (ln == 0u) return Bool1(!is_neg);
+    const ir::HvlKind lek = (la->elem_fixed_size > 0u) ? ir::HvlKind::kDynArray : la->elem_kind;
+    const ir::HvlKind rek = (ra->elem_fixed_size > 0u) ? ir::HvlKind::kDynArray : ra->elem_kind;
     auto cmp_map = [&](const auto& lm, const auto& rm) -> Logic4 {
       bool saw_unknown = false;
       for (const auto& [k, v] : lm) {
         const auto it = rm.find(k);
-        if (it == rm.end()) {
-          return Bool1(is_neg);
-        }
-        const Logic4 eq = elem_eq(v, it->second);
-        if (!eq.IsKnown()) {
-          saw_unknown = true;
-        } else if (!eq.IsTrue()) {
-          return Bool1(is_neg);
-        }
+        if (it == rm.end()) return Bool1(is_neg);
+        const Logic4 eq = elem_eq(v, it->second, lek, rek);
+        if (!eq.IsKnown()) saw_unknown = true;
+        else if (!eq.IsTrue()) return Bool1(is_neg);
       }
       return saw_unknown ? Logic4::AllX(1) : Bool1(!is_neg);
     };

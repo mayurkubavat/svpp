@@ -350,7 +350,7 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
       return ir::HvlKind::kNone;
     }
     const auto& array = design.arrays[ra.Index()];
-    return ar->indices.size() == array.dims.size() ? array.hvl_elem_kind : ir::HvlKind::kNone;
+    return ar->indices.size() == array.dims.size() ? array.hvl_elem_kind : ir::HvlKind::kDynArray;
   }
   if (std::holds_alternative<ir::ThisIrExpr>(recv.node)) {
     return ir::HvlKind::kClassObject;

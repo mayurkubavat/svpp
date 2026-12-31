@@ -7,15 +7,22 @@
 ///        constant index/slice bit-offset mapping, and dynamic shift generation
 ///        for CRV constraint lowering (IEEE 1800-2023 §7.4.1, §11.5.1, §18.5).
 
+#include <fmt/format.h>
+
 #include <algorithm>
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
+#include "elab_bind_gen.hpp"
 #include "lower_crv_assoc.hpp"
+#include "lower_crv_util.hpp"
 
 namespace svpp::frontend::detail {
 
@@ -383,6 +390,17 @@ std::pair<uint32_t, bool> InferCapturedIrExprWS(const ir::IrExpr& e, const ir::S
             }
           }
           return {fallback_w > 0u ? fallback_w : 32u, true};
+        } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
+          using B = ir::IrBinaryOp;
+          if ((n.op >= B::kLogAnd && n.op <= B::kGe) || n.op == B::kImplies || n.op == B::kIff) {
+            return {1u, false};
+          }
+          return {fallback_w > 0u ? fallback_w : 32u, true};
+        } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
+          if (n.op >= ir::IrUnaryOp::kLogNot && n.op <= ir::IrUnaryOp::kRedXnor) {
+            return {1u, false};
+          }
+          return {fallback_w > 0u ? fallback_w : 32u, true};
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           return {n.target_width > 0u ? n.target_width : (fallback_w > 0u ? fallback_w : 32u),
                   n.target_signed.value_or(false)};
@@ -391,6 +409,229 @@ std::pair<uint32_t, bool> InferCapturedIrExprWS(const ir::IrExpr& e, const ir::S
         }
       },
       e.node);
+}
+
+std::vector<Logic4> LookupCrvTargetClassArrayParam(
+    const lang::IdentExpr& aid, const ir::SimClassDef* target_cls,
+    const std::vector<ir::SimClassDef>& classes,
+    const std::vector<ClassParamEnv>& class_param_envs) {
+  if (target_cls == nullptr || !aid.package_scope.empty() || !aid.scope_chain.empty()) {
+    return {};
+  }
+  ClassId w = target_cls->id;
+  for (uint32_t g = 0u; g < 32u && w.IsValid() && w.Index() < classes.size();
+       ++g, w = classes[w.Index()].base_class) {
+    if (w.Index() >= class_param_envs.size()) {
+      continue;
+    }
+    const auto& am = class_param_envs[w.Index()].array_params;
+    if (const auto it = am.find(aid.name); it != am.end()) {
+      std::vector<Logic4> out;
+      for (const auto& cv : it->second.elems) {
+        if (const auto* lv = std::get_if<Logic4>(&cv)) {
+          out.push_back(*lv);
+        }
+      }
+      if (!out.empty()) {
+        return out;
+      }
+    }
+  }
+  return {};
+}
+
+std::string RegisterCrvOuterArrayCapture(
+    const OuterArrayCapture& cap, ir::IrExprPtr lowered,
+    std::vector<std::pair<std::string, ir::IrExprPtr>>& captures) {
+  const std::string_view tag =
+      (cap.kind == ir::HvlKind::kQueue)
+          ? "q"
+          : (cap.kind == ir::HvlKind::kAssocArray
+                 ? "a"
+                 : (cap.kind == ir::HvlKind::kFixedArrayRef ? "f" : "d"));
+  const std::string ck =
+      fmt::format("__cap_arr_{}_{}_{}", tag, captures.size(), cap.hint.empty() ? "v" : cap.hint);
+  captures.emplace_back(ck, std::move(lowered));
+  return ck;
+}
+
+std::optional<OuterArrayCapture> CrvOuterCapFromSignal(const ir::SimSignal& s,
+                                                       const std::string& hint) {
+  if (s.hvl_kind != ir::HvlKind::kQueue && s.hvl_kind != ir::HvlKind::kDynArray &&
+      s.hvl_kind != ir::HvlKind::kAssocArray) {
+    return std::nullopt;
+  }
+  return OuterArrayCapture{s.hvl_kind, std::max<uint32_t>(1u, s.hvl_elem_width), s.hvl_elem_signed,
+                           0u,         0,                                        false,
+                           hint,       std::nullopt};
+}
+
+void RewriteCrvCapturedCallExpr(lang::Expr& cap_expr, const lang::CallExpr& orig_call,
+                                const lang::Expr* recv_ast, const ir::SimClassDef* target_cls,
+                                ClassId current_class,
+                                const std::vector<ir::SimClassDef>& classes) {
+  (void)current_class;
+  (void)classes;
+  auto* cap_call = std::get_if<lang::CallExpr>(&cap_expr.node);
+  if (cap_call == nullptr || cap_call->callee == nullptr || recv_ast == nullptr ||
+      target_cls == nullptr) {
+    return;
+  }
+  if (const auto* orig_cid = std::get_if<lang::IdentExpr>(&orig_call.callee->node);
+      orig_cid != nullptr && orig_cid->package_scope == "local") {
+    return;
+  }
+  if (const auto* orig_mem = std::get_if<lang::MemberExpr>(&orig_call.callee->node);
+      orig_mem != nullptr && orig_mem->base != nullptr) {
+    if (const auto* obid = std::get_if<lang::IdentExpr>(&orig_mem->base->node);
+        obid != nullptr && obid->package_scope == "local") {
+      return;
+    }
+  }
+  auto has_method = [&](const std::string& nm) {
+    return target_cls->vtable.contains(nm) || target_cls->static_methods.contains(nm);
+  };
+  if (const auto* ccid = std::get_if<lang::IdentExpr>(&cap_call->callee->node);
+      ccid != nullptr && ccid->package_scope.empty() && ccid->scope_chain.empty() &&
+      has_method(ccid->name)) {
+    cap_call->callee = std::make_unique<lang::Expr>(lang::Expr{
+        lang::MemberExpr{CloneAstExpr(recv_ast), ccid->name}, cap_call->callee->loc});
+  } else if (auto* cmem = std::get_if<lang::MemberExpr>(&cap_call->callee->node);
+             cmem != nullptr && cmem->base != nullptr &&
+             std::holds_alternative<lang::ThisExpr>(cmem->base->node) && has_method(cmem->member)) {
+    cmem->base = CloneAstExpr(recv_ast);
+  }
+}
+
+std::optional<SignalId> FindCrvClassStaticField(const ir::SimClassDef* cls, const std::string& name,
+                                                const std::vector<ir::SimClassDef>& classes) {
+  if (cls == nullptr)
+    return std::nullopt;
+  ClassId w = cls->id;
+  for (uint32_t g = 0u; g < 32u && w.IsValid() && w.Index() < classes.size();
+       ++g, w = classes[w.Index()].base_class) {
+    if (const auto it = classes[w.Index()].static_fields.find(name);
+        it != classes[w.Index()].static_fields.end())
+      return it->second;
+  }
+  return std::nullopt;
+}
+
+bool CrvDottedChainHasRandHop(std::string_view dotted_name, const ir::SimClassDef* target_cls,
+                              const std::vector<ir::SimClassDef>& classes) {
+  const ir::SimClassDef* cls = target_cls;
+  size_t pos = 0u;
+  while (cls != nullptr && pos <= dotted_name.size()) {
+    const size_t dot = dotted_name.find('.', pos);
+    const std::string seg(dotted_name.substr(pos, dot == std::string_view::npos ? dot : dot - pos));
+    const auto fit = cls->field_index.find(seg);
+    if (fit == cls->field_index.end())
+      return false;
+    const ir::ClassFieldMeta& fm = cls->fields[fit->second];
+    if (fm.rand_qual != ir::RandQualifier::kNone)
+      return true;
+    cls = (fm.class_id.IsValid() && fm.class_id.Index() < classes.size())
+              ? &classes[fm.class_id.Index()]
+              : nullptr;
+    if (dot == std::string_view::npos)
+      break;
+    pos = dot + 1u;
+  }
+  return false;
+}
+
+void RewriteTargetNonRandFields(lang::Expr& e, const ir::SimClassDef* target_cls,
+                                const lang::Expr* recv_ast,
+                                const std::vector<ir::SimClassDef>& classes) {
+  if (target_cls == nullptr || recv_ast == nullptr)
+    return;
+  auto rec = [&](lang::ExprPtr& p) {
+    if (p)
+      RewriteTargetNonRandFields(*p, target_cls, recv_ast, classes);
+  };
+  std::visit(
+      [&](auto& n) {
+        using T = std::decay_t<decltype(n)>;
+        if constexpr (std::is_same_v<T, lang::ThisExpr>) {
+          if (auto cl = CloneAstExpr(recv_ast))
+            e = std::move(*cl);
+        } else if constexpr (std::is_same_v<T, lang::IdentExpr>) {
+          if (n.package_scope.empty() && n.scope_chain.empty() &&
+              (target_cls->field_index.contains(n.name) ||
+               FindCrvClassStaticField(target_cls, n.name, classes).has_value())) {
+            const std::string nm = n.name;
+            const SourceLoc loc = e.loc;
+            e = lang::Expr{lang::MemberExpr{.base = CloneAstExpr(recv_ast), .member = nm}, loc};
+          }
+        } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
+          rec(n.base);
+        } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
+          rec(n.base), rec(n.index);
+        } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
+          rec(n.base), rec(n.lhs), rec(n.rhs);
+        } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
+          rec(n.operand);
+        } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
+          rec(n.lhs), rec(n.rhs);
+        } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
+          rec(n.cond), rec(n.then_expr), rec(n.else_expr);
+        } else if constexpr (std::is_same_v<T, lang::CastExpr>) {
+          rec(n.operand), rec(n.width_expr);
+        } else if constexpr (std::is_same_v<T, lang::ConcatExpr>) {
+          for (auto& el : n.elements) rec(el);
+        } else if constexpr (std::is_same_v<T, lang::ReplicateExpr>) {
+          rec(n.count);
+          for (auto& el : n.elements) rec(el);
+        } else if constexpr (std::is_same_v<T, lang::CallExpr>) {
+          rec(n.callee);
+          for (auto& a : n.args) rec(a);
+        }
+      },
+      e.node);
+}
+
+std::optional<ir::CSysFunc> MapCrvSysFuncName(std::string_view name) noexcept {
+  static constexpr std::pair<std::string_view, ir::CSysFunc> kSysFns[] = {
+      {"$onehot", ir::CSysFunc::kOneHot},       {"$onehot0", ir::CSysFunc::kOneHot0},
+      {"$countones", ir::CSysFunc::kCountOnes}, {"$clog2", ir::CSysFunc::kClog2},
+      {"$signed", ir::CSysFunc::kSigned},       {"$unsigned", ir::CSysFunc::kUnsigned},
+  };
+  for (const auto& [fn, kind] : kSysFns) {
+    if (name == fn) {
+      return kind;
+    }
+  }
+  return std::nullopt;
+}
+
+bool AppendCrvSimArrayInsideRanges(ArrayId arr_id, const ir::SimArray& sa,
+                                   const std::string& arr_name, const lang::InsideRange& r,
+                                   std::vector<std::pair<std::string, ir::IrExprPtr>>& captures,
+                                   std::vector<ir::CInsideRange>& out_ranges, SourceLoc loc) {
+  if (sa.dims.size() != 1u || sa.total_elems == 0u || sa.total_elems > 256u) {
+    return false;
+  }
+  const int32_t step = (sa.dims[0].left <= sa.dims[0].right) ? 1 : -1;
+  for (uint32_t k = 0u; k < sa.total_elems; ++k) {
+    std::vector<ir::IrExprPtr> idxs;
+    idxs.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::ConstExpr{.value = Logic4::FromI64(
+                                  64u,
+                                  static_cast<int64_t>(sa.dims[0].left) +
+                                      static_cast<int64_t>(k) * step,
+                                  true)},
+        .loc = loc}));
+    const std::string ck = fmt::format("__cap_{}_{}_{}", captures.size(), arr_name, k);
+    captures.emplace_back(
+        ck, std::make_unique<ir::IrExpr>(
+                ir::IrExpr{.node = ir::ArrayReadExpr{arr_id, std::move(idxs)}, .loc = loc}));
+    auto vr = std::make_shared<ir::ConstraintExpr>(ir::ConstraintExpr{
+        .node = ir::CVarRefExpr{ck, std::max<uint32_t>(1u, sa.elem_width), sa.elem_signed},
+        .loc = loc});
+    out_ranges.push_back(
+        ir::CInsideRange{std::move(vr), nullptr, r.is_tol_plus_minus, r.is_tol_plus_pct});
+  }
+  return true;
 }
 
 }  // namespace svpp::frontend::detail
