@@ -25,18 +25,19 @@ template <typename>
 inline constexpr bool kAlwaysFalse = false;
 
 void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, SignalId cur_clk,
-                          ir::IrEdge cur_edge, bool hist_mode = false, size_t hist_off = 0u) {
+                          ir::IrEdge cur_edge, bool hist_mode = false, size_t hist_off = 0u,
+                          bool sampled_mode = false) {
   if (stmt == nullptr) {
     return;
   }
   const SampleClockScanState base_st{.clk = cur_clk,
                                      .edge = cur_edge,
-                                     .sampled = hist_mode,
+                                     .sampled = sampled_mode || hist_mode,
                                      .hist = hist_mode,
                                      .hist_off = hist_off};
   auto se = [&](const auto& e) { ScanExprSampleClocks(e.get(), ctx, base_st); };
   auto ss = [&](const ir::IrStmtPtr& s) {
-    ScanStmtSampleClocks(s.get(), ctx, cur_clk, cur_edge, hist_mode, hist_off);
+    ScanStmtSampleClocks(s.get(), ctx, cur_clk, cur_edge, hist_mode, hist_off, sampled_mode);
   };
   std::visit(
       [&](const auto& node) {
@@ -111,7 +112,8 @@ void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, Signa
             se(dev.target_expr);
             se(dev.iff_expr);
           }
-          ScanStmtSampleClocks(node.body.get(), ctx, next_clk, next_edge, hist_mode, hist_off);
+          ScanStmtSampleClocks(node.body.get(), ctx, next_clk, next_edge, hist_mode, hist_off,
+                               sampled_mode);
         } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt> ||
                              std::is_same_v<T, ir::TimeSysTaskIrStmt>) {
           for (const ir::IrExprPtr& a : node.args) {
@@ -146,8 +148,13 @@ void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, Signa
         } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
           if (ctx.probe_array_mode && ctx.probe_callees != nullptr) {
             ctx.probe_callees->push_back(node.subprogram_id);
-          } else if (!ctx.probe_array_mode && hist_mode) {
-            ScanSubprogramHistoryBody(node.subprogram_id, ctx, base_st);
+          } else if (!ctx.probe_array_mode) {
+            if (sampled_mode) {
+              ScanSubprogramPreponedBody(node.subprogram_id, ctx, base_st);
+            }
+            if (hist_mode) {
+              ScanSubprogramHistoryBody(node.subprogram_id, ctx, base_st);
+            }
           }
           for (const ir::IrExprPtr& a : node.args) {
             se(a);
@@ -157,12 +164,18 @@ void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, Signa
           if (node != nullptr) {
             if (ctx.probe_array_mode) {
               ctx.probe_saw_dynamic_call = true;
-            } else if (hist_mode) {
-              ctx.needs_full_history_signals = true;
-              ctx.needs_full_history_arrays =
-                  ctx.needs_full_history_arrays ||
-                  (ctx.has_arrays && (ctx.array_reading_vtable_methods.contains(node->method) ||
-                                      ctx.any_scope_sub_reads_array));
+            } else {
+              const bool may_arr =
+                  ctx.has_arrays && (ctx.array_reading_vtable_methods.contains(node->method) ||
+                                     ctx.any_scope_sub_reads_array);
+              if (sampled_mode) {
+                ctx.preponed_all_signals = true;
+                ctx.preponed_all_arrays = ctx.preponed_all_arrays || may_arr;
+              }
+              if (hist_mode) {
+                ctx.needs_full_history_signals = true;
+                ctx.needs_full_history_arrays = ctx.needs_full_history_arrays || may_arr;
+              }
             }
             se(node->receiver);
             if (node->receiver_lval.has_value()) {
@@ -212,11 +225,13 @@ void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, Signa
           if (ctx.probe_array_mode && ctx.has_arrays &&
               (node.fixed_array.IsValid() || node.collection_kind == ir::HvlKind::kFixedArrayRef)) {
             ctx.probe_saw_array = true;
-          } else if (!ctx.probe_array_mode && hist_mode) {
+          } else if (!ctx.probe_array_mode && (sampled_mode || hist_mode)) {
             if (node.fixed_array.IsValid()) {
-              ctx.history_arr_set.insert(node.fixed_array.raw);
+              if (sampled_mode) ctx.preponed_arr_set.insert(node.fixed_array.raw);
+              if (hist_mode) ctx.history_arr_set.insert(node.fixed_array.raw);
             } else if (node.collection_kind == ir::HvlKind::kFixedArrayRef && ctx.has_arrays) {
-              ctx.needs_full_history_arrays = true;
+              if (sampled_mode) ctx.preponed_all_arrays = true;
+              if (hist_mode) ctx.needs_full_history_arrays = true;
             }
           }
           se(node.collection_expr);
@@ -226,6 +241,16 @@ void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, Signa
           se(node.level_or_limit_or_id_expr);
           se(node.label_or_status_expr);
         } else if constexpr (std::is_same_v<T, ir::HdlXmrOpIrStmt>) {
+          if (!ctx.probe_array_mode) {
+            if (sampled_mode) {
+              ctx.preponed_all_signals = true;
+              ctx.preponed_all_arrays = ctx.preponed_all_arrays || ctx.has_arrays;
+            }
+            if (hist_mode) {
+              ctx.needs_full_history_signals = true;
+              ctx.needs_full_history_arrays = ctx.needs_full_history_arrays || ctx.has_arrays;
+            }
+          }
           se(node.arg0);
           se(node.arg1);
         } else if constexpr (std::is_same_v<T, ir::NopStmt> || std::is_same_v<T, ir::BreakIrStmt> ||
@@ -392,6 +417,30 @@ void ScanSubprogramHistoryBody(uint32_t sub_id, SampleClockScanCtx& ctx, SampleC
   ctx.in_progress_hist_subs.erase(sub_id);
 }
 
+void ScanSubprogramPreponedBody(uint32_t sub_id, SampleClockScanCtx& ctx, SampleClockScanState st) {
+  if (sub_id >= ctx.design.subprograms.size()) {
+    ctx.preponed_all_signals = true;
+    ctx.preponed_all_arrays = ctx.preponed_all_arrays || ctx.has_arrays;
+    return;
+  }
+  const ir::SimSubprogram& sub = ctx.design.subprograms[sub_id];
+  if (sub.is_dpi_import) {
+    ctx.preponed_all_signals = true;
+    ctx.preponed_all_arrays = ctx.preponed_all_arrays || ctx.has_arrays;
+    return;
+  }
+  if (!ctx.visited_preponed_subs.insert(sub_id).second) {
+    return;
+  }
+  const ir::SimSubprogram* prev_sub = ctx.cur_sub;
+  ctx.cur_sub = &sub;
+  for (const ir::IrStmtPtr& body_stmt : sub.body) {
+    ScanStmtSampleClocks(body_stmt.get(), ctx, st.clk, st.edge, /*hist_mode=*/false, 0u,
+                         /*sampled_mode=*/true);
+  }
+  ctx.cur_sub = prev_sub;
+}
+
 }  // namespace detail
 
 void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
@@ -548,6 +597,10 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
 
   for (const ir::SimClockingBlock& cb : design.clockings) {
     RecordCandidateClock(scan_ctx, cb.clock_sig, cb.clock_edge);
+    for (const auto& [sname, csig] : cb.signals) {
+      (void)sname;
+      RecordPreponedSignal(scan_ctx, csig);
+    }
     ScanExprSampleClocks(cb.iff_expr.get(), scan_ctx,
                          SampleClockScanState{.clk = cb.clock_sig, .edge = cb.clock_edge});
   }
@@ -628,6 +681,113 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
   needs_preponed_arrays = scan_ctx.needs_preponed_arrays || scan_ctx.needs_full_history_arrays ||
                           !sva_history_arrays_.empty();
   needs_preponed_hvl_containers = scan_ctx.needs_preponed_hvl_containers;
+
+  for (uint32_t raw : scan_ctx.history_sig_set) {
+    RecordPreponedSignal(scan_ctx, SignalId(raw));
+  }
+  for (uint32_t raw : scan_ctx.history_arr_set) {
+    scan_ctx.preponed_arr_set.insert(raw);
+  }
+  // Ensure GC-traced HVL handle signals stay synchronized when Preponed state is captured.
+  if (needs_preponed_signals) {
+    for (const ir::SimSignal& s : design.signals) {
+      if (detail::IsGcTracedHvlKind(s.hvl_kind) || !s.embedded_handle_offsets.empty()) {
+        RecordPreponedSignal(scan_ctx, s.id);
+      }
+    }
+  }
+  preponed_all_signals_ = scan_ctx.preponed_all_signals || scan_ctx.needs_full_history_signals;
+  preponed_all_arrays_ = scan_ctx.preponed_all_arrays || scan_ctx.needs_full_history_arrays ||
+                         (needs_preponed_arrays && scan_ctx.preponed_arr_set.empty());
+  preponed_needed_signals_.clear();
+  preponed_needed_signals_.reserve(scan_ctx.preponed_sig_set.size());
+  for (uint32_t raw : scan_ctx.preponed_sig_set) {
+    if (raw < design.signals.size()) {
+      preponed_needed_signals_.push_back(SignalId(raw));
+    }
+  }
+  std::ranges::sort(preponed_needed_signals_, [](SignalId a, SignalId b) { return a.raw < b.raw; });
+  preponed_needed_arrays_.clear();
+  preponed_needed_arrays_.reserve(scan_ctx.preponed_arr_set.size());
+  for (uint32_t raw : scan_ctx.preponed_arr_set) {
+    if (raw < design.arrays.size()) {
+      preponed_needed_arrays_.push_back(ArrayId(raw));
+    }
+  }
+  std::ranges::sort(preponed_needed_arrays_, [](ArrayId a, ArrayId b) { return a.raw < b.raw; });
+}
+
+void Kernel::Impl::InitParallelUniqueWriterMask(const ir::SimDesign& design) {
+  const size_t nsigs = design.signals.size();
+  signal_unique_writer_flags_.assign(nsigs, 0u);
+  if (nsigs == 0u) {
+    return;
+  }
+  detail::UniqueWriterScan scan{.nsigs = nsigs, .disable_ff_global = !design.dpi_exports.empty()};
+  std::vector<uint8_t> ff_cnt(nsigs, 0u), comb_cnt(nsigs, 0u), other_cnt(nsigs, 0u),
+      sub_wr(nsigs, 0u);
+  detail::UniqueWriteVec scratch;
+  scratch.reserve(16u);
+  for (const ir::SimSubprogram& sub : design.subprograms) {
+    if (sub.is_dpi_import) {
+      scan.disable_ff_global = true;
+    }
+    scratch.clear();
+    for (const auto& st : sub.body) {
+      scan.WalkStmt(st.get(), {}, scratch, true);
+    }
+    for (const auto& [k, v] : scratch) {
+      if (v > 0u && k < nsigs) {
+        sub_wr[k] = 1u;
+        detail::UniqueWriterScan::AddSat(other_cnt[k], 2u);
+      }
+    }
+  }
+  for (const ir::SimConcurrentAssert& a : design.assertions) {
+    scratch.clear();
+    scan.WalkStmt(a.pass_stmt.get(), {}, scratch, true);
+    scan.WalkStmt(a.fail_stmt.get(), {}, scratch, true);
+    scan.WalkSvaSeq(a.event_sequence.get(), scratch);
+    scan.WalkSvaProp(a.root_prop.get(), scratch);
+    for (const auto& [k, v] : scratch) {
+      if (v > 0u && k < nsigs) {
+        detail::UniqueWriterScan::AddSat(other_cnt[k], 2u);
+      }
+    }
+  }
+  for (size_t i = 0u; i < design.processes.size(); ++i) {
+    const bool is_ff = (i < plan.parallel_ff_eligible.size() && plan.parallel_ff_eligible[i]);
+    const bool is_comb =
+        (i < plan.parallel_comb_eligible.size() && plan.parallel_comb_eligible[i]) ||
+        (i < plan.parallel_level_comb.size() && plan.parallel_level_comb[i]) ||
+        (i < plan.parallel_eligible.size() && plan.parallel_eligible[i]);
+    const ir::SimProcess& proc = design.processes[i];
+    scratch.clear();
+    scan.WalkProcess(design, proc, scratch);
+    for (const auto& [k, v] : scratch) {
+      if (is_ff) {
+        detail::UniqueWriterScan::AddSat(ff_cnt[k], v);
+      }
+      if (is_comb) {
+        detail::UniqueWriterScan::AddSat(comb_cnt[k], v);
+      }
+      if (!is_ff || is_comb) {
+        detail::UniqueWriterScan::AddSat(other_cnt[k], v);
+      }
+    }
+  }
+  for (size_t i = 0u; i < nsigs; ++i) {
+    const ir::SimSignal& m = design.signals[i];
+    if (sub_wr[i] != 0u || m.net_kind != NetKind::kVar || m.backing_net.IsValid() ||
+        m.is_user_nettype || m.hvl_kind != ir::HvlKind::kNone ||
+        !m.embedded_handle_offsets.empty()) {
+      continue;
+    }
+    const uint8_t ff_flag =
+        (!scan.disable_ff_global && ff_cnt[i] == 1u && other_cnt[i] == 0u) ? kUniqueFfWriter : 0u;
+    const uint8_t comb_flag = (comb_cnt[i] == 1u) ? kUniqueCombWriter : 0u;
+    signal_unique_writer_flags_[i] = static_cast<uint8_t>(ff_flag | comb_flag);
+  }
 }
 
 }  // namespace svpp::sim

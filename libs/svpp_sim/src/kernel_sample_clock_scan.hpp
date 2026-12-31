@@ -50,6 +50,9 @@ struct SampleClockScanCtx {
   std::unordered_map<const ir::SysFuncIrExpr*, size_t>& gated_by_node;
   std::unordered_set<uint32_t> history_sig_set;
   std::unordered_set<uint32_t> history_arr_set;
+  std::unordered_set<uint32_t> preponed_sig_set;
+  std::unordered_set<uint32_t> preponed_arr_set;
+  std::unordered_set<uint32_t> visited_preponed_subs;
   std::unordered_set<uint32_t> in_progress_hist_subs;
   std::map<std::pair<uint32_t, uint64_t>, size_t> hist_sub_max_off;
   std::unordered_set<std::string_view> vtable_method_names;
@@ -63,6 +66,8 @@ struct SampleClockScanCtx {
   bool needs_preponed_signals = false;
   bool needs_preponed_arrays = false;
   bool needs_preponed_hvl_containers = false;
+  bool preponed_all_signals = false;
+  bool preponed_all_arrays = false;
   bool needs_full_history_signals = false;
   bool needs_full_history_arrays = false;
   bool probe_array_mode = false;
@@ -104,6 +109,22 @@ inline void RecordClockHistoryDemand(SampleClockScanCtx& ctx, SignalId sig, ir::
   }
 }
 
+inline void RecordPreponedSignal(SampleClockScanCtx& ctx, SignalId sid) {
+  if (!sid.IsValid()) {
+    return;
+  }
+  ctx.preponed_sig_set.insert(sid.raw);
+  if (sid.Index() < ctx.design.signals.size()) {
+    const NetId bn = ctx.design.signals[sid.Index()].backing_net;
+    if (bn.IsValid() && bn.Index() < ctx.design.nets.size()) {
+      const SignalId nsig = ctx.design.nets[bn.Index()].signal;
+      if (nsig.IsValid()) {
+        ctx.preponed_sig_set.insert(nsig.raw);
+      }
+    }
+  }
+}
+
 void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx, SampleClockScanState st);
 void ScanBitSliceSampleClocks(const ir::BitSliceTarget* slice, SampleClockScanCtx& ctx,
                               SampleClockScanState st);
@@ -114,5 +135,6 @@ void ScanOptLvalsSampleClocks(const std::vector<std::optional<ir::IrLvalue>>& lv
 void ScanRandomizePayloadSampleClocks(const ir::RandomizeIrExpr& node, SampleClockScanCtx& ctx,
                                       SampleClockScanState st);
 void ScanSubprogramHistoryBody(uint32_t sub_id, SampleClockScanCtx& ctx, SampleClockScanState st);
+void ScanSubprogramPreponedBody(uint32_t sub_id, SampleClockScanCtx& ctx, SampleClockScanState st);
 
 }  // namespace svpp::sim::detail

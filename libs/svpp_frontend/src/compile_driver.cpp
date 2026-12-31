@@ -7,8 +7,11 @@
 
 #include <algorithm>
 #include <fstream>
+#include <optional>
 #include <sstream>
+#include <unordered_set>
 #include <utility>
+#include <vector>
 
 #include "config_libmap.hpp"
 #include "diag_setup.hpp"
@@ -28,6 +31,208 @@ Result<ir::SimDesign> LowerToIr(const lang::SourceManager& sources,
 }
 
 namespace {
+
+/// Reads a source file directly into a single string without intermediate `ostringstream` copies,
+/// falling back cleanly to streaming `rdbuf()` on non-seekable inputs (pipes, FIFOs, `/dev/stdin`).
+[[nodiscard]] std::optional<std::string> ReadFileDirect(const std::filesystem::path& path) {
+  std::ifstream ifs(path, std::ios::binary);
+  if (!ifs.is_open()) {
+    return std::nullopt;
+  }
+  ifs.seekg(0, std::ios::end);
+  const std::streampos end_pos = ifs.tellg();
+  if (ifs.good() && end_pos > 0) {
+    std::string raw(static_cast<size_t>(end_pos), '\0');
+    ifs.seekg(0, std::ios::beg);
+    if (ifs.read(raw.data(), static_cast<std::streamsize>(raw.size())) || ifs.eof()) {
+      raw.resize(static_cast<size_t>(ifs.gcount()));
+      return raw;
+    }
+  }
+  ifs.clear();
+  std::ostringstream ss;
+  ss << ifs.rdbuf();
+  return std::move(ss).str();
+}
+
+/// Drops preprocessed tokens not needed by `Lowerer` (`PortSyntax`, `IndexClassSyntax`,
+/// `RegisterGlobalVars`, and `#delay`/gate/net-delay scans) and frees the full token buffer
+/// BEFORE elaboration runs. Inserts a synthetic `;` with unknown loc across dropped gaps so
+/// local backward/forward scans never cross unrelated statements.
+void CompactTokensForLowerer(std::vector<lang::Token>& tokens, const lang::CompilationUnit& cu) {
+  const size_t n = tokens.size();
+  if (n == 0u) {
+    return;
+  }
+  std::unordered_set<std::string_view> unit_var_names;
+  for (const lang::ModuleItem& item : cu.unit_items) {
+    if (const auto* vd = std::get_if<lang::VarDecl>(&item.node); vd != nullptr) {
+      unit_var_names.insert(vd->name);
+    }
+  }
+
+  using K = lang::TokenKind;
+  std::vector<uint8_t> keep(n, 0u);
+  size_t kept_count = 0u;
+  auto mark = [&](size_t idx) {
+    if (idx < n && keep[idx] == 0u) {
+      keep[idx] = 1u;
+      ++kept_count;
+    }
+  };
+
+  for (size_t i = 0u; i < n; ++i) {
+    const lang::Token& tok = tokens[i];
+    // 1. PortSyntax qualifiers (§23.2.2).
+    if (tok.kind == K::kKwVar || tok.kind == K::kKwSigned || tok.kind == K::kKwUnsigned ||
+        tok.kind == K::kKwInput || tok.kind == K::kKwOutput || tok.kind == K::kKwInout ||
+        tok.kind == K::kKwRef) {
+      mark(i);
+    }
+    // 2. IndexClassSyntax: class headers (`class`/`interface`/`virtual` .. `;`/`endclass`) and
+    //    `ident ::` scope prefixes.
+    if (tok.kind == K::kKwClass || tok.kind == K::kKwInterface || tok.kind == K::kKwVirtual) {
+      if (i > 0u) {
+        mark(i - 1u);
+      }
+      mark(i);
+      const bool is_cls_hdr =
+          (tok.kind == K::kKwClass &&
+           (i == 0u || (tokens[i - 1u].kind != K::kKwVirtual &&
+                        tokens[i - 1u].kind != K::kKwInterface))) ||
+          ((tok.kind == K::kKwVirtual || tok.kind == K::kKwInterface) && i + 1u < n &&
+           tokens[i + 1u].kind == K::kKwClass);
+      if (is_cls_hdr) {
+        uint32_t paren_depth = 0u;
+        const size_t start = (tok.kind == K::kKwClass) ? (i + 1u) : (i + 2u);
+        if (tok.kind != K::kKwClass) {
+          mark(i + 1u);
+        }
+        for (size_t j = start; j < n; ++j) {
+          mark(j);
+          if (tokens[j].kind == K::kLParen) {
+            ++paren_depth;
+          } else if (tokens[j].kind == K::kRParen && paren_depth > 0u) {
+            --paren_depth;
+          } else if (paren_depth == 0u &&
+                     (tokens[j].kind == K::kSemicolon || tokens[j].kind == K::kKwEndclass)) {
+            break;
+          }
+        }
+      }
+    }
+    if (tok.kind == K::kIdent && i + 1u < n && tokens[i + 1u].kind == K::kDoubleColon) {
+      mark(i);
+      mark(i + 1u);
+      mark(i + 2u);
+      mark(i + 3u);
+    }
+    // 3. RegisterGlobalVars: `$unit` variable declaration/use order.
+    if (!unit_var_names.empty() && tok.kind == K::kIdent && unit_var_names.contains(tok.text)) {
+      mark(i);
+    }
+    // 4. LowerGlsSpecifyAndUdps: `primitive ... endprimitive`, `specify ... endspecify`, and
+    //    enclosing `module`/`macromodule` ... `endmodule` headers.
+    if ((tok.text == "module" || tok.text == "macromodule") && i + 1u < n) {
+      mark(i);
+      size_t name_i = i + 1u;
+      if (tokens[name_i].text == "static" || tokens[name_i].text == "automatic") {
+        mark(name_i);
+        ++name_i;
+      }
+      if (name_i < n) {
+        mark(name_i);
+      }
+    } else if (tok.kind == K::kKwEndmodule || tok.text == "endmodule") {
+      mark(i);
+    } else if (tok.text == "primitive" && i + 1u < n && tokens[i + 1u].kind == K::kIdent) {
+      for (size_t j = i; j < n; ++j) {
+        mark(j);
+        if (tokens[j].text == "endprimitive") {
+          break;
+        }
+      }
+    } else if (tok.text == "specify") {
+      for (size_t j = i; j < n; ++j) {
+        mark(j);
+        if (tokens[j].text == "endspecify") {
+          break;
+        }
+      }
+    }
+    // 5. Delay/gate/net/port-delay scans: preserve the enclosing statement around every `#`.
+    if (tok.kind == K::kHash || tok.text == "#") {
+      mark(i);
+      int b_paren = 0;
+      int b_brack = 0;
+      const size_t b_min = (i > 256u) ? (i - 256u) : 0u;
+      for (size_t b = i; b > b_min;) {
+        --b;
+        mark(b);
+        const K bk = tokens[b].kind;
+        if (bk == K::kRParen) {
+          ++b_paren;
+        } else if (bk == K::kLParen) {
+          if (b_paren > 0) {
+            --b_paren;
+          }
+        } else if (bk == K::kRBracket) {
+          ++b_brack;
+        } else if (bk == K::kLBracket) {
+          if (b_brack > 0) {
+            --b_brack;
+          }
+        } else if (b_paren == 0 && b_brack == 0 &&
+                   (bk == K::kSemicolon || bk == K::kKwBegin || bk == K::kKwEnd ||
+                    bk == K::kKwModule || bk == K::kKwEndmodule)) {
+          break;
+        }
+      }
+      int f_paren = 0;
+      int f_brack = 0;
+      const size_t f_max = std::min(n, i + 256u);
+      for (size_t f = i + 1u; f < f_max; ++f) {
+        mark(f);
+        const K fk = tokens[f].kind;
+        if (fk == K::kLParen) {
+          ++f_paren;
+        } else if (fk == K::kRParen) {
+          if (f_paren > 0) {
+            --f_paren;
+          }
+        } else if (fk == K::kLBracket) {
+          ++f_brack;
+        } else if (fk == K::kRBracket) {
+          if (f_brack > 0) {
+            --f_brack;
+          }
+        } else if (f_paren == 0 && f_brack == 0 &&
+                   (fk == K::kSemicolon || fk == K::kKwEndmodule)) {
+          break;
+        }
+      }
+    }
+  }
+
+  std::vector<lang::Token> compacted;
+  compacted.reserve(kept_count + std::min<size_t>(kept_count, 64u));
+  size_t last_kept = n;
+  for (size_t i = 0u; i < n; ++i) {
+    if (keep[i] == 0u) {
+      continue;
+    }
+    if (last_kept < n && last_kept + 1u < i) {
+      lang::Token sep;
+      sep.kind = K::kSemicolon;
+      sep.text = ";";
+      sep.loc = SourceLoc::Unknown();
+      compacted.push_back(std::move(sep));
+    }
+    compacted.push_back(std::move(tokens[i]));
+    last_kept = i;
+  }
+  tokens.swap(compacted);
+}
 
 Result<uint32_t> AddSourceBufferWith1735(
     lang::SourceManager& sm, std::string virtual_path, std::string raw,
@@ -151,6 +356,9 @@ CompileResult RunCompilePipeline(
     return res;
   }
 
+  // Release unused preprocessed tokens before elaboration begins to cut peak transient RAM.
+  CompactTokensForLowerer(prepared.tokens, *cu);
+
   lang::ElaborateOptions elab_opts;
   elab_opts.top_module = options.top_module;
   elab_opts.top_modules = options.top_modules;
@@ -176,46 +384,48 @@ CompileResult RunCompilePipeline(
   }
 
   std::optional<lang::ElaboratedDesign> elab_opt;
-  const DiagnosticBag pre_elab_diags = res.diagnostics;
-  for (uint32_t pass = 0u; pass < 6u; ++pass) {
-    DiagnosticBag pass_diags = pre_elab_diags;
-    elab_opts.diagnostics = &pass_diags;
-    auto elab = lang::Elaborate(*cu, elab_opts);
-    if (!elab.has_value() || pass_diags.HasErrors()) {
-      res.diagnostics = std::move(pass_diags);
-      if (!res.diagnostics.HasErrors() && !elab.has_value()) {
-        Diagnostic d = Diagnostic::FromError(elab.error());
-        res.sources->EnrichDiagnostic(d, elab.error().loc);
-        res.diagnostics.Emit(std::move(d));
+  {
+    const DiagnosticBag pre_elab_diags = res.diagnostics;
+    for (uint32_t pass = 0u; pass < 6u; ++pass) {
+      DiagnosticBag pass_diags = pre_elab_diags;
+      elab_opts.diagnostics = &pass_diags;
+      auto elab = lang::Elaborate(*cu, elab_opts);
+      if (!elab.has_value() || pass_diags.HasErrors()) {
+        res.diagnostics = std::move(pass_diags);
+        if (!res.diagnostics.HasErrors() && !elab.has_value()) {
+          Diagnostic d = Diagnostic::FromError(elab.error());
+          res.sources->EnrichDiagnostic(d, elab.error().loc);
+          res.diagnostics.Emit(std::move(d));
+        }
+        return res;
       }
-      return res;
-    }
-    bool need_reelab = false;
-    if (detail::HoistCrossBranchDefparams(*elab, *cu)) {
-      need_reelab = true;
-    }
-    if (detail::RefineConfigBindingsFromElab(*elab, *cu, cfg_state)) {
-      need_reelab = true;
-    }
-    if (!need_reelab) {
-      if (detail::MaterializeGenerateNestedBinds(*elab, stashed_gen_binds, *cu)) {
+      bool need_reelab = false;
+      if (detail::HoistCrossBranchDefparams(*elab, *cu)) {
         need_reelab = true;
       }
-      if (detail::ExpandMultiLibraryBinds(*elab, *cu, cfg_state)) {
+      if (detail::RefineConfigBindingsFromElab(*elab, *cu, cfg_state)) {
         need_reelab = true;
       }
-    }
-    if (!need_reelab || pass == 5u) {
-      if (need_reelab && pass == 5u) {
-        pass_diags.Emit(Diagnostic::MakeWarning(
-            DiagnosticCode::kElabGeneral,
-            "elaboration re-convergence hit maximum pass limit (6) with pending "
-            "defparam/config/bind updates",
-            DiagnosticSpan{}));
+      if (!need_reelab) {
+        if (detail::MaterializeGenerateNestedBinds(*elab, stashed_gen_binds, *cu)) {
+          need_reelab = true;
+        }
+        if (detail::ExpandMultiLibraryBinds(*elab, *cu, cfg_state)) {
+          need_reelab = true;
+        }
       }
-      elab_opt = std::move(*elab);
-      res.diagnostics = std::move(pass_diags);
-      break;
+      if (!need_reelab || pass == 5u) {
+        if (need_reelab && pass == 5u) {
+          pass_diags.Emit(Diagnostic::MakeWarning(
+              DiagnosticCode::kElabGeneral,
+              "elaboration re-convergence hit maximum pass limit (6) with pending "
+              "defparam/config/bind updates",
+              DiagnosticSpan{}));
+        }
+        elab_opt = std::move(*elab);
+        res.diagnostics = std::move(pass_diags);
+        break;
+      }
     }
   }
   auto& elab = elab_opt;
@@ -265,19 +475,33 @@ CompileResult RunCompilePipeline(
   }
   const bool has_upf_pkg =
       std::ranges::any_of(cu->packages, [](const lang::PackageDecl& p) { return p.name == "UPF"; });
-  detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics, options.vcs_compat_ops,
-                          options.preserve_port_signals || has_upf_pkg, std::move(protected_mods));
-  auto design = lowerer.Run(cu->unit_items, prepared.tokens, net_types, &prepared.directives);
-  if (!design.has_value() || res.diagnostics.HasErrors()) {
-    if (!res.diagnostics.HasErrors() && !design.has_value()) {
-      Diagnostic d = Diagnostic::FromError(design.error());
-      res.sources->EnrichDiagnostic(d, design.error().loc);
-      res.diagnostics.Emit(std::move(d));
+  std::optional<ir::SimDesign> lowered_design;
+  {
+    detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics, options.vcs_compat_ops,
+                            options.preserve_port_signals || has_upf_pkg,
+                            std::move(protected_mods));
+    auto design = lowerer.Run(cu->unit_items, prepared.tokens, net_types, &prepared.directives);
+    if (!design.has_value() || res.diagnostics.HasErrors()) {
+      if (!res.diagnostics.HasErrors() && !design.has_value()) {
+        Diagnostic d = Diagnostic::FromError(design.error());
+        res.sources->EnrichDiagnostic(d, design.error().loc);
+        res.diagnostics.Emit(std::move(d));
+      }
+      return res;
     }
-    return res;
+    lowered_design = std::move(*design);
   }
+  // Promptly free ElaboratedDesign, CompilationUnit AST, and remaining tokens now that
+  // `SimDesign` is fully owned and self-contained.
+  elab_opt.reset();
+  elab_opts.ast_owner.reset();
+  shared_cu.reset();
+  prepared.tokens.clear();
+  prepared.tokens.shrink_to_fit();
+  prepared = {};
+  inline_scanner = {};
 
-  res.design = std::move(*design);
+  res.design = std::move(*lowered_design);
   return res;
 }
 
@@ -296,16 +520,13 @@ CompileResult RunFilePipeline(const std::vector<std::filesystem::path>& files,
   std::vector<ProtectedEnvelopeMeta> ip_envelopes;
   std::vector<std::pair<std::string, std::string>> redacted_buffers;
   for (const auto& path : files) {
-    std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) {
+    auto raw = ReadFileDirect(path);
+    if (!raw.has_value()) {
       diags.EmitError(DiagnosticCode::kIoError, fmt::format("failed to open '{}'", path.string()),
                       DiagnosticSpan{.file_path = path.string()});
       continue;
     }
-    std::ostringstream ss;
-    ss << ifs.rdbuf();
-    std::string raw = ss.str();
-    auto fid = AddSourceBufferWith1735(*sm, path.string(), std::move(raw), options, &ip_envelopes,
+    auto fid = AddSourceBufferWith1735(*sm, path.string(), std::move(*raw), options, &ip_envelopes,
                                        &redacted_buffers);
     if (!fid.has_value()) {
       diags.EmitError(DiagnosticCode::kParseInvalidDecl, fid.error().message,
@@ -330,16 +551,15 @@ Result<LibraryFileParseOutput> ParseSingleLibraryFile(
     std::vector<ProtectedEnvelopeMeta>* ip_envelopes,
     std::vector<std::pair<std::string, std::string>>* redacted_buffers,
     InlineWaiverScannerState* inline_scanner) {
-  std::ifstream ifs(file_path, std::ios::binary);
-  if (!ifs.is_open()) {
+  auto raw = ReadFileDirect(file_path);
+  if (!raw.has_value()) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("failed to open '{}'", file_path.string())));
   }
-  std::ostringstream ss;
-  ss << ifs.rdbuf();
   SVPP_ASSIGN_OR_RETURN(const uint32_t fid,
-                        AddSourceBufferWith1735(*result.sources, file_path.string(), ss.str(),
-                                                options, ip_envelopes, redacted_buffers));
+                        AddSourceBufferWith1735(*result.sources, file_path.string(),
+                                                std::move(*raw), options, ip_envelopes,
+                                                redacted_buffers));
   if (inline_scanner != nullptr) {
     inline_scanner->Sync(*result.sources, result.diagnostics);
   } else if (options.enable_inline_waivers) {

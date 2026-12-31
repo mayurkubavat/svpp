@@ -562,6 +562,46 @@ class StateBuffer {
     return changed;
   }
 
+  /// @brief Check-free O(words) predicate returning true iff @p val is bit-for-bit identical to
+  ///        the stored driven `(val_words_, xz_words_)` of @p id (returns false if width differs or
+  ///        if a 2-state target receives unknown bits so callers preserve truncation/X warnings).
+  /// @param id Packed signal identifier (must be valid).
+  /// @param val Candidate 4-state value to compare against stored driven bits.
+  /// @return True iff @p val matches the stored driven bits exactly.
+  [[nodiscard]] bool DrivenEqualsUnchecked(SignalId id, const Logic4& val) const noexcept {
+    const SignalLayout& lay = signals_[id.Index()];
+    if (val.Width() != lay.width) [[unlikely]] {
+      return false;
+    }
+    const size_t off = static_cast<size_t>(lay.word_offset);
+    const uint32_t mask = TopWordMask(lay.width);
+    if (lay.word_count == 1u) [[likely]] {
+      if (val_words_[off] != (val.ValWords()[0] & mask)) {
+        return false;
+      }
+      const uint32_t nx = val.XzWords()[0] & mask;
+      if (!lay.four_state && nx != 0u) {
+        return false;
+      }
+      return xz_words_[off] == (lay.four_state ? nx : 0u);
+    }
+    const auto vws = val.ValWords();
+    const auto xws = val.XzWords();
+    const uint32_t last = lay.word_count - 1u;
+    for (uint32_t i = 0u; i < lay.word_count; ++i) {
+      const uint32_t wm = (i == last) ? mask : UINT32_MAX;
+      const uint32_t nx = xws[i] & wm;
+      if (!lay.four_state && nx != 0u) {
+        return false;
+      }
+      if (val_words_[off + i] != (vws[i] & wm) ||
+          xz_words_[off + i] != (lay.four_state ? nx : 0u)) {
+        return false;
+      }
+    }
+    return true;
+  }
+
   /// @brief Enables or disables incremental dirty-signal and dirty-array tracking.
   /// @param enable True to allocate dirty bitsets and record subsequent mutations; false to
   ///        disable and clear tracking buffers.
@@ -617,6 +657,36 @@ class StateBuffer {
   /// @return Number of packed signals synchronized (full signal count on fallback).
   size_t SyncAllPlanesFrom(const StateBuffer& src, bool include_arrays);
 
+  /// @brief Disables dirty tracking and clears buffers (used when selective Preponed sync bypasses
+  ///        full-design dirty tracking).
+  void SuspendDirtyTracking() const noexcept {
+    dirty_tracking_enabled_ = false;
+    dirty_sigs_overflow_ = false;
+    dirty_arrays_overflow_ = false;
+    dirty_sigs_.clear();
+    dirty_array_elems_.clear();
+    dirty_sig_bits_.clear();
+  }
+
+  /// @brief Synchronizes only the packed signals listed in @p sigs from @p src, returning the
+  ///        number of watched signals whose value or force state changed (or full signal count on
+  ///        layout mismatch fallback).
+  /// @param src Source `StateBuffer` to read current signal planes from.
+  /// @param sigs Watched packed signal identifiers to synchronize.
+  /// @return Number of watched signals updated (or full signal count on fallback).
+  size_t SyncSelectedSignalPlanesFrom(const StateBuffer& src, std::span<const SignalId> sigs);
+
+  /// @brief Copies unpacked array metadata from @p src and materializes/copies backing planes ONLY
+  ///        for the arrays listed in @p arrs (leaving unwatched arrays lazy/unallocated).
+  /// @param src Source `StateBuffer` to copy array metadata and watched planes from.
+  /// @param arrs Watched unpacked array identifiers to materialize and copy.
+  void CopySelectedArraysFrom(const StateBuffer& src, std::span<const ArrayId> arrs);
+
+  /// @brief Synchronizes backing planes ONLY for the unpacked arrays listed in @p arrs from @p src.
+  /// @param src Source `StateBuffer` to synchronize watched array planes from.
+  /// @param arrs Watched unpacked array identifiers to synchronize.
+  void SyncSelectedArraysFrom(const StateBuffer& src, std::span<const ArrayId> arrs);
+
   /// @brief Semantic equality comparison across all logical planar arenas and layouts
   ///        (ignoring transient dirty-tracking bookkeeping and lazy vs materialized storage).
   /// @param rhs Other `StateBuffer` to compare against.
@@ -649,7 +719,7 @@ class StateBuffer {
   uint64_t logical_array_words_ = 0;
   uint64_t array_layout_sig_ = 0;
 
-  bool dirty_tracking_enabled_ = false;
+  mutable bool dirty_tracking_enabled_ = false;
   mutable bool dirty_sigs_overflow_ = false;
   mutable bool dirty_arrays_overflow_ = false;
   mutable std::vector<uint64_t> dirty_sig_bits_;

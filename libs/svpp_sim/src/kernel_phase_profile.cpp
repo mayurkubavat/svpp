@@ -208,7 +208,7 @@ void Kernel::Impl::RebuildEventCovBySignal(const ir::SimDesign& design) {
 
 void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, StateBuffer& state) {
   // 2.1: Re-enable dirty tracking and invalidate incremental Preponed sync baseline.
-  state.EnableDirtyTracking(needs_preponed_signals || needs_preponed_arrays);
+  state.EnableDirtyTracking(NeedsDirtyTrackingForPreponed(state));
   preponed_synced_once_ = false;
 
   // 2.2: Reset O(1) SVA pending tick bitmap.
@@ -307,6 +307,7 @@ void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, S
   RebuildGcHvlProcs(design);
   RebuildCondWaiterSubscriptions(design);
   RebuildSignalHookFlags(design);
+  InitParallelUniqueWriterMask(design);
 }
 
 bool Kernel::Impl::IsCanonicalBatchFf(const ir::SimDesign& design, ProcessId pid) const noexcept {
@@ -587,6 +588,7 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
     std::ranges::stable_partition(b.other, is_par_ff);
   }
   RebuildSignalHookFlags(design);
+  InitParallelUniqueWriterMask(design);
 }
 
 void Kernel::Impl::RebuildSignalHookFlags(const ir::SimDesign& design) {
@@ -770,7 +772,7 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
   }
   impl_->pre_timestep_ran_at_now = false;
   impl_->preponed_synced_once_ = false;
-  state_.EnableDirtyTracking(impl_->needs_preponed_signals || impl_->needs_preponed_arrays);
+  state_.EnableDirtyTracking(impl_->NeedsDirtyTrackingForPreponed(state_));
   impl_->pending_sample_clock_ticks.clear();
   impl_->pending_ff_batches_.clear();
   impl_->static_edges_armed_ = impl_->initialized;

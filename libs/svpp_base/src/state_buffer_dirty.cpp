@@ -531,6 +531,116 @@ void StateBuffer::CopyAllPlanesFrom(const StateBuffer& src) {
   }
 }
 
+size_t StateBuffer::SyncSelectedSignalPlanesFrom(const StateBuffer& src,
+                                                 std::span<const SignalId> sigs) {
+  if (this == &src) return 0u;
+  if (signals_.size() != src.signals_.size() || val_words_.size() != src.val_words_.size()) {
+    CopySignalPlanesFrom(src);
+    return signals_.size();
+  }
+  const bool sync_force = (active_force_words_ != 0u || src.active_force_words_ != 0u);
+  if (sync_force && src.active_force_words_ != 0u) EnsureForcePlanesAllocated();
+  const bool src_has_f = !src.force_mask_.empty();
+  const bool dst_has_f = !force_mask_.empty();
+  size_t synced = 0u;
+  for (SignalId sid : sigs) {
+    if (!sid.IsValid() || sid.Index() >= src.signals_.size()) continue;
+    const SignalLayout& lay = src.signals_[sid.Index()];
+    const size_t off = static_cast<size_t>(lay.word_offset);
+    const uint32_t wc = lay.word_count;
+    bool changed = false;
+    if (wc == 1u) {
+      if (val_words_[off] != src.val_words_[off] || xz_words_[off] != src.xz_words_[off]) {
+        val_words_[off] = src.val_words_[off];
+        xz_words_[off] = src.xz_words_[off];
+        changed = true;
+      }
+      if (sync_force && dst_has_f) {
+        const uint32_t sfm = src_has_f ? src.force_mask_[off] : 0u;
+        const uint32_t sfv = src_has_f ? src.force_val_[off] : 0u;
+        const uint32_t sfx = src_has_f ? src.force_xz_[off] : 0u;
+        if (force_mask_[off] != sfm || force_val_[off] != sfv || force_xz_[off] != sfx) {
+          force_mask_[off] = sfm;
+          force_val_[off] = sfv;
+          force_xz_[off] = sfx;
+          changed = true;
+        }
+      }
+    } else {
+      const size_t bytes = static_cast<size_t>(wc) * sizeof(uint32_t);
+      if (std::memcmp(val_words_.data() + off, src.val_words_.data() + off, bytes) != 0 ||
+          std::memcmp(xz_words_.data() + off, src.xz_words_.data() + off, bytes) != 0) {
+        std::memcpy(val_words_.data() + off, src.val_words_.data() + off, bytes);
+        std::memcpy(xz_words_.data() + off, src.xz_words_.data() + off, bytes);
+        changed = true;
+      }
+      if (sync_force && dst_has_f) {
+        if (src_has_f) {
+          std::memcpy(force_mask_.data() + off, src.force_mask_.data() + off, bytes);
+          std::memcpy(force_val_.data() + off, src.force_val_.data() + off, bytes);
+          std::memcpy(force_xz_.data() + off, src.force_xz_.data() + off, bytes);
+        } else {
+          std::memset(force_mask_.data() + off, 0, bytes);
+          std::memset(force_val_.data() + off, 0, bytes);
+          std::memset(force_xz_.data() + off, 0, bytes);
+        }
+        changed = true;
+      }
+    }
+    if (changed) ++synced;
+  }
+  if (src.active_force_words_ == 0u && active_force_words_ != 0u && dst_has_f) {
+    std::fill(force_mask_.begin(), force_mask_.end(), 0u);
+    std::fill(force_val_.begin(), force_val_.end(), 0u);
+    std::fill(force_xz_.begin(), force_xz_.end(), 0u);
+  }
+  active_force_words_ = src.active_force_words_;
+  if (dirty_tracking_enabled_ && synced > 0u) dirty_sigs_overflow_ = true;
+  return synced;
+}
+
+void StateBuffer::CopySelectedArraysFrom(const StateBuffer& src, std::span<const ArrayId> arrs) {
+  if (this == &src) return;
+  arrays_.resize(src.arrays_.size());
+  array_init_vals_ = src.array_init_vals_;
+  array_val_words_.clear();
+  array_xz_words_.clear();
+  logical_array_words_ = src.logical_array_words_;
+  array_layout_sig_ = 0u;
+  for (size_t i = 0; i < src.arrays_.size(); ++i) {
+    arrays_[i] = src.arrays_[i];
+    arrays_[i].storage_allocated = false;
+    arrays_[i].word_offset = ArrayLayout::kUnallocatedOffset;
+    array_layout_sig_ ^= HashArrayLayoutEntry(i, arrays_[i], array_init_vals_[i]);
+  }
+  SyncSelectedArraysFrom(src, arrs);
+}
+
+void StateBuffer::SyncSelectedArraysFrom(const StateBuffer& src, std::span<const ArrayId> arrs) {
+  if (this == &src) return;
+  if (arrays_.size() != src.arrays_.size()) {
+    CopySelectedArraysFrom(src, arrs);
+    return;
+  }
+  for (ArrayId aid : arrs) {
+    if (!aid.IsValid() || aid.Index() >= src.arrays_.size()) continue;
+    const size_t i = aid.Index();
+    const ArrayLayout& slay = src.arrays_[i];
+    if (!slay.storage_allocated) continue;
+    if (!arrays_[i].storage_allocated && !EnsureArrayAllocated(i).has_value()) continue;
+    const size_t bytes =
+        static_cast<size_t>(slay.elem_count) * static_cast<size_t>(slay.elem_word_count) * 4u;
+    if (bytes > 0u) {
+      std::memcpy(array_val_words_.data() + arrays_[i].word_offset,
+                  src.array_val_words_.data() + slay.word_offset, bytes);
+      std::memcpy(array_xz_words_.data() + arrays_[i].word_offset,
+                  src.array_xz_words_.data() + slay.word_offset, bytes);
+    }
+  }
+  if (!array_forces_.empty() || !src.array_forces_.empty()) array_forces_ = src.array_forces_;
+  if (dirty_tracking_enabled_) dirty_arrays_overflow_ = true;
+}
+
 bool StateBuffer::operator==(const StateBuffer& rhs) const noexcept {
   if (signals_ != rhs.signals_ || val_words_ != rhs.val_words_ || xz_words_ != rhs.xz_words_ ||
       active_force_words_ != rhs.active_force_words_) {

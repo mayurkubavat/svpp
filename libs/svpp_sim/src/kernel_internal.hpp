@@ -333,6 +333,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   static constexpr uint8_t kHookDynamicWaiterOrAssignForce = 1u << 6;
   static constexpr uint8_t kHookGlsOrGateSwitch = 1u << 7;
   std::vector<uint8_t> signal_hook_flags_;
+  static constexpr uint8_t kUniqueFfWriter = 1u << 0;
+  static constexpr uint8_t kUniqueCombWriter = 1u << 1;
+  std::vector<uint8_t> signal_unique_writer_flags_;
   bool in_comb_wave_commit_ = false;
 
   void SetSignalHookFlag(SignalId sig, uint8_t flag) noexcept {
@@ -825,6 +828,72 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   bool needs_preponed_signals = false;
   bool needs_preponed_arrays = false;
   bool needs_preponed_hvl_containers = false;
+  bool preponed_all_signals_ = false;
+  bool preponed_all_arrays_ = false;
+  std::vector<SignalId> preponed_needed_signals_;
+  std::vector<ArrayId> preponed_needed_arrays_;
+
+  [[nodiscard]] bool UseSelectivePreponedArrays(size_t total_arrs) const noexcept {
+    return needs_preponed_arrays && !preponed_all_arrays_ && total_arrs > 0u &&
+           preponed_needed_arrays_.size() < total_arrs;
+  }
+
+  [[nodiscard]] bool UseSelectivePreponedSignals(size_t total_sigs,
+                                                 size_t total_arrs) const noexcept {
+    return needs_preponed_signals && !preponed_all_signals_ && total_sigs > 0u &&
+           preponed_needed_signals_.size() * 4u < total_sigs &&
+           (!needs_preponed_arrays || UseSelectivePreponedArrays(total_arrs));
+  }
+
+  [[nodiscard]] bool NeedsDirtyTrackingForPreponed(const StateBuffer& state) const noexcept {
+    const bool sel_arrs = UseSelectivePreponedArrays(state.ArrayCount());
+    const bool sel_sigs = UseSelectivePreponedSignals(state.SignalCount(), state.ArrayCount());
+    const bool need_sig_dt = needs_preponed_signals && !sel_sigs;
+    const bool need_arr_dt = needs_preponed_arrays && !sel_arrs;
+    return need_sig_dt || need_arr_dt;
+  }
+
+  [[nodiscard]] bool CanFilterParallelUnchangedWrites() const noexcept {
+    return gls_timing == nullptr && gate_switch == nullptr && proc_assigns.empty() &&
+           xprop_overlay_ == nullptr && active_hdl_mirrors_.empty() &&
+           !signal_unique_writer_flags_.empty() &&
+           (owner_kernel_ == nullptr ||
+            (owner_kernel_->hook_ == nullptr && owner_kernel_->vpi_ckpt_hook_ == nullptr &&
+             owner_kernel_->uvm_hdl_hook_ == nullptr && owner_kernel_->dpi_ == nullptr &&
+             owner_kernel_->lp_ == nullptr));
+  }
+
+  [[nodiscard]] bool CanDropUnchangedParallelSigWrite(const StateBuffer& state, SignalId sig,
+                                                      uint8_t req_flag,
+                                                      const std::optional<int64_t>& slice_lsb,
+                                                      const Logic4& val) const noexcept {
+    return !slice_lsb.has_value() && sig.IsValid() &&
+           sig.Index() < signal_unique_writer_flags_.size() &&
+           (signal_unique_writer_flags_[sig.Index()] & req_flag) != 0u &&
+           state.DrivenEqualsUnchecked(sig, val);
+  }
+
+  template <typename Vec>
+  void FilterUnchangedSigWrites(const StateBuffer& state, Vec& vec, size_t start_idx,
+                                uint8_t req_flag) const noexcept {
+    const size_t sz = vec.size();
+    if (sz == start_idx + 1u) [[likely]] {
+      const auto& w = vec[start_idx];
+      if (CanDropUnchangedParallelSigWrite(state, w.sig, req_flag, w.slice_lsb, w.value)) {
+        vec.pop_back();
+      }
+      return;
+    }
+    size_t widx = start_idx;
+    for (size_t i = start_idx; i < sz; ++i) {
+      if (CanDropUnchangedParallelSigWrite(state, vec[i].sig, req_flag, vec[i].slice_lsb,
+                                           vec[i].value))
+        continue;
+      if (widx != i) vec[widx] = std::move(vec[i]);
+      ++widx;
+    }
+    vec.resize(widx);
+  }
 
   [[nodiscard]] const std::string& ReadStringSignal(const StateBuffer& state,
                                                     SignalId sid) const noexcept {
@@ -976,22 +1045,45 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     }
     const auto t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
                                            : std::chrono::steady_clock::time_point{};
+    const bool sel_arrs = UseSelectivePreponedArrays(state.ArrayCount());
+    const bool sel_sigs = UseSelectivePreponedSignals(state.SignalCount(), state.ArrayCount());
     size_t synced_sigs = 0u;
     if (!preponed_synced_once_) {
-      if (needs_preponed_arrays) {
+      if (needs_preponed_arrays && !sel_arrs) {
         preponed_state.CopyAllPlanesFrom(state);
       } else {
         preponed_state.CopySignalPlanesFrom(state);
+        if (needs_preponed_arrays) {
+          preponed_state.CopySelectedArraysFrom(state, preponed_needed_arrays_);
+        }
       }
+      if (state.HasDirtyTracking()) {
+        if (sel_sigs) {
+          state.SuspendDirtyTracking();
+        } else {
+          state.ResetDirtyTracking();
+        }
+      }
+      preponed_synced_once_ = true;
+      synced_sigs = sel_sigs ? preponed_needed_signals_.size() : state.SignalCount();
+    } else if (sel_sigs) {
+      synced_sigs = preponed_state.SyncSelectedSignalPlanesFrom(state, preponed_needed_signals_);
+      if (needs_preponed_arrays) {
+        preponed_state.SyncSelectedArraysFrom(state, preponed_needed_arrays_);
+      }
+    } else if (needs_preponed_arrays && sel_arrs) {
+      synced_sigs = preponed_state.SyncSignalPlanesFrom(state);
+      preponed_state.SyncSelectedArraysFrom(state, preponed_needed_arrays_);
       if (state.HasDirtyTracking()) {
         state.ResetDirtyTracking();
       }
-      preponed_synced_once_ = true;
-      synced_sigs = state.SignalCount();
     } else if (needs_preponed_arrays) {
       synced_sigs = preponed_state.SyncAllPlanesFrom(state, true);
     } else {
       synced_sigs = preponed_state.SyncSignalPlanesFrom(state);
+      if (state.HasDirtyTracking()) {
+        state.ResetDirtyTracking();
+      }
     }
     CapturePreponedAuxState();
     preponed_captured = true;
@@ -2156,6 +2248,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                const ir::SysFuncIrExpr& node, const std::vector<Logic4>& locals,
                                uint64_t now, uint32_t rec_depth);
   void InitProgramAndSvaRuntime(const ir::SimDesign& design);
+  void InitParallelUniqueWriterMask(const ir::SimDesign& design);
   void FlushDeferredAssertionsForProcess(ProcessId pid);
   void ExecImmediateOrDeferredAssert(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
                                      const ir::IrStmt* cur_stmt, const ir::AssertIrStmt& node,
@@ -2443,5 +2536,293 @@ struct Kernel::Impl::ScopedRefContext {
   ScopedRefContext(const ScopedRefContext&) = delete;
   ScopedRefContext& operator=(const ScopedRefContext&) = delete;
 };
+
+namespace detail {
+
+using UniqueWriteVec = std::vector<std::pair<uint32_t, uint8_t>>;
+
+struct UniqueWriterScan {
+  size_t nsigs = 0u;
+  bool disable_ff_global = false;
+
+  static void AddSat(uint8_t& dst, uint8_t inc) noexcept {
+    dst = static_cast<uint8_t>(std::min<uint32_t>(uint32_t{dst} + uint32_t{inc}, 2u));
+  }
+  static void PutAdd(UniqueWriteVec& out, uint32_t key, uint8_t inc) {
+    for (auto& [ek, ev] : out) {
+      if (ek == key) {
+        AddSat(ev, inc);
+        return;
+      }
+    }
+    out.emplace_back(key, std::min<uint8_t>(inc, 2u));
+  }
+  static void PutMax(UniqueWriteVec& out, uint32_t key, uint8_t val) {
+    for (auto& [ek, ev] : out) {
+      if (ek == key) {
+        ev = std::max(ev, val);
+        return;
+      }
+    }
+    out.emplace_back(key, val);
+  }
+  void WalkSig(SignalId sig, std::span<const SignalId> sm, UniqueWriteVec& out, uint8_t w) const {
+    if (const SignalId rs = ir::ResolveTemplateSignal(sig, sm);
+        rs.IsValid() && rs.Index() < nsigs) {
+      PutAdd(out, rs.raw, w);
+    }
+  }
+  void WalkLval(const ir::IrLvalue& lv, std::span<const SignalId> sm, UniqueWriteVec& out,
+                uint8_t w);
+  void WalkExpr(const ir::IrExpr* ex, std::span<const SignalId> sm, UniqueWriteVec& out);
+
+  template <typename = void>
+  void WalkSvaSeq(const ir::SvaSeqNode* sn, UniqueWriteVec& out) {
+    if (sn == nullptr) {
+      return;
+    }
+    for (const auto& mi : sn->match_items) {
+      WalkExpr(mi.rhs.get(), {}, out);
+      WalkStmt(mi.call_stmt.get(), {}, out, true);
+    }
+    WalkSvaSeq(sn->lhs.get(), out);
+    WalkSvaSeq(sn->rhs.get(), out);
+  }
+
+  template <typename = void>
+  void WalkSvaProp(const ir::SvaPropNode* pn, UniqueWriteVec& out) {
+    if (pn == nullptr) {
+      return;
+    }
+    WalkSvaSeq(pn->seq.get(), out);
+    WalkSvaProp(pn->lhs.get(), out);
+    WalkSvaProp(pn->rhs.get(), out);
+  }
+
+  template <typename = void>
+  void WalkProcess(const ir::SimDesign& design, const ir::SimProcess& proc, UniqueWriteVec& out) {
+    const auto sm = design.ProcessSigTable(proc);
+    WalkStmt(design.ProcessBody(proc), sm, out, false);
+    WalkExpr(design.ProcessContRhs(proc), sm, out);
+    for (const ir::Sensitivity& ev : proc.sensitivity) {
+      WalkExpr(ev.iff_expr.get(), sm, out);
+    }
+    if (proc.cont_net_target.has_value() && proc.cont_net_target->net.Index() < design.nets.size()) {
+      WalkSig(design.nets[proc.cont_net_target->net.Index()].signal, sm, out, 2u);
+    }
+    if (proc.gate_spec.has_value()) {
+      WalkExpr(proc.gate_spec->data_expr.get(), sm, out);
+      WalkExpr(proc.gate_spec->ctrl_expr.get(), sm, out);
+      for (const ir::IrExprPtr& ex : proc.gate_spec->extra_inputs) {
+        WalkExpr(ex.get(), sm, out);
+      }
+      if (proc.gate_spec->direct_target.has_value()) {
+        WalkLval(*proc.gate_spec->direct_target, sm, out, 1u);
+      }
+    }
+  }
+
+  template <typename = void>
+  void WalkStmt(const ir::IrStmt* st, std::span<const SignalId> sm, UniqueWriteVec& out,
+                bool loop) {
+    if (st == nullptr) {
+      return;
+    }
+    const uint8_t w = loop ? 2u : 1u;
+    auto we = [&](const ir::IrExprPtr& e) { WalkExpr(e.get(), sm, out); };
+    auto wvec = [&](const std::vector<ir::IrExprPtr>& es) {
+      for (const ir::IrExprPtr& e : es) {
+        we(e);
+      }
+    };
+    auto wlvs = [&](const std::vector<std::optional<ir::IrLvalue>>& lvs) {
+      for (const auto& lv : lvs) {
+        if (lv.has_value()) {
+          WalkLval(*lv, sm, out, 2u);
+        }
+      }
+    };
+    std::visit(
+        [&](const auto& nd) {
+          using T = std::decay_t<decltype(nd)>;
+          if constexpr (std::is_same_v<T, ir::BlockIrStmt>) {
+            for (const auto& s : nd.stmts) {
+              WalkStmt(s.get(), sm, out, loop);
+            }
+          } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
+            WalkLval(nd.lhs, sm, out, w);
+            we(nd.rhs);
+            if (nd.intra != nullptr) {
+              we(nd.intra->delay);
+              we(nd.intra->cycle_delay);
+            }
+          } else if constexpr (std::is_same_v<T, ir::ForceReleaseIrStmt>) {
+            WalkSig(nd.signal, sm, out, 2u);
+            if (nd.slice) {
+              we(nd.slice->lsb_expr);
+            }
+            we(nd.rhs);
+          } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
+            we(nd.cond);
+            UniqueWriteVec ta;
+            UniqueWriteVec tb;
+            WalkStmt(nd.then_branch.get(), sm, ta, loop);
+            WalkStmt(nd.else_branch.get(), sm, tb, loop);
+            for (const auto& [k, v] : tb) {
+              PutMax(ta, k, v);
+            }
+            for (const auto& [k, v] : ta) {
+              PutAdd(out, k, v);
+            }
+          } else if constexpr (std::is_same_v<T, ir::CaseIrStmt>) {
+            we(nd.selector);
+            UniqueWriteVec mx;
+            for (const auto& it : nd.items) {
+              wvec(it.patterns);
+              UniqueWriteVec br;
+              WalkStmt(it.body.get(), sm, br, loop);
+              for (const auto& [k, v] : br) {
+                PutMax(mx, k, v);
+              }
+            }
+            for (const auto& [k, v] : mx) {
+              PutAdd(out, k, v);
+            }
+          } else if constexpr (std::is_same_v<T, ir::ForIrStmt>) {
+            for (const auto& s : nd.init) {
+              WalkStmt(s.get(), sm, out, true);
+            }
+            we(nd.cond);
+            for (const auto& s : nd.step) {
+              WalkStmt(s.get(), sm, out, true);
+            }
+            WalkStmt(nd.body.get(), sm, out, true);
+          } else if constexpr (std::is_same_v<T, ir::WhileIrStmt>) {
+            we(nd.cond);
+            WalkStmt(nd.body.get(), sm, out, true);
+          } else if constexpr (std::is_same_v<T, ir::RepeatIrStmt>) {
+            we(nd.count);
+            WalkStmt(nd.body.get(), sm, out, true);
+          } else if constexpr (std::is_same_v<T, ir::ForeverIrStmt>) {
+            WalkStmt(nd.body.get(), sm, out, true);
+          } else if constexpr (std::is_same_v<T, ir::DelayIrStmt>) {
+            we(nd.delay);
+            WalkStmt(nd.body.get(), sm, out, loop);
+          } else if constexpr (std::is_same_v<T, ir::EventWaitIrStmt>) {
+            for (const auto& ev : nd.events) {
+              WalkExpr(ev.iff_expr.get(), sm, out);
+            }
+            for (const auto& dev : nd.dynamic_events) {
+              we(dev.target_expr);
+              WalkExpr(dev.iff_expr.get(), sm, out);
+            }
+            WalkStmt(nd.body.get(), sm, out, loop);
+          } else if constexpr (std::is_same_v<T, ir::WaitCondIrStmt>) {
+            we(nd.cond);
+            WalkStmt(nd.body.get(), sm, out, loop);
+          } else if constexpr (std::is_same_v<T, ir::WaitEventHandleIrStmt>) {
+            WalkStmt(nd.body.get(), sm, out, loop);
+          } else if constexpr (std::is_same_v<T, ir::WaitOrderIrStmt>) {
+            wvec(nd.events);
+            WalkStmt(nd.pass_stmt.get(), sm, out, true);
+            WalkStmt(nd.fail_stmt.get(), sm, out, true);
+          } else if constexpr (std::is_same_v<T, ir::CycleDelayIrStmt>) {
+            we(nd.cycles);
+            WalkStmt(nd.body.get(), sm, out, loop);
+          } else if constexpr (std::is_same_v<T, ir::ForkIrStmt>) {
+            for (const auto& b : nd.branches) {
+              WalkStmt(b.get(), sm, out, true);
+            }
+          } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
+            wvec(nd.args);
+            wlvs(nd.arg_lvals);
+          } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrStmt>>) {
+            if (nd != nullptr) {
+              we(nd->receiver);
+              if (nd->receiver_lval.has_value()) {
+                WalkLval(*nd->receiver_lval, sm, out, 2u);
+              }
+              wvec(nd->args);
+              wlvs(nd->arg_lvals);
+            }
+          } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::CastIrStmt>>) {
+            if (nd != nullptr) {
+              WalkLval(nd->dest, sm, out, 2u);
+              we(nd->src);
+            }
+          } else if constexpr (std::is_same_v<T, ir::FileIoIrStmt>) {
+            we(nd.fd_expr);
+            wvec(nd.args);
+            wlvs(nd.arg_lvals);
+          } else if constexpr (std::is_same_v<T, ir::ReadMemIrStmt>) {
+            we(nd.filename_expr);
+            we(nd.start_expr);
+            we(nd.finish_expr);
+          } else if constexpr (std::is_same_v<T, ir::RandomizeIrStmt>) {
+            if (nd.expr != nullptr) {
+              for (const ir::IrLvalue& lv : nd.expr->std_targets) {
+                WalkLval(lv, sm, out, 2u);
+              }
+              we(nd.expr->receiver);
+              for (const auto& [nm, ce] : nd.expr->captured_state) {
+                (void)nm;
+                we(ce);
+              }
+            }
+          } else if constexpr (std::is_same_v<T, ir::HdlXmrOpIrStmt>) {
+            disable_ff_global = true;
+            we(nd.arg0);
+            we(nd.arg1);
+          } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::AssertIrStmt>>) {
+            if (nd != nullptr) {
+              we(nd->cond);
+              WalkStmt(nd->pass_stmt.get(), sm, out, true);
+              WalkStmt(nd->fail_stmt.get(), sm, out, true);
+            }
+          } else if constexpr (std::is_same_v<T, ir::ExpectIrStmt>) {
+            WalkStmt(nd.pass_stmt.get(), sm, out, true);
+            WalkStmt(nd.fail_stmt.get(), sm, out, true);
+          } else if constexpr (std::is_same_v<T, ir::ReturnIrStmt>) {
+            we(nd.value);
+          } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt> ||
+                               std::is_same_v<T, ir::TimeSysTaskIrStmt>) {
+            wvec(nd.args);
+          } else if constexpr (std::is_same_v<T, ir::FinishIrStmt>) {
+            we(nd.diag_level);
+          } else if constexpr (std::is_same_v<T, ir::AssertControlIrStmt>) {
+            we(nd.control_type);
+            we(nd.assertion_type);
+            we(nd.directive_type);
+            we(nd.levels);
+          } else if constexpr (std::is_same_v<T, ir::TriggerEventIrStmt>) {
+            we(nd.event_expr);
+            we(nd.delay);
+          } else if constexpr (std::is_same_v<T, ir::CrvModeIrStmt>) {
+            we(nd.obj_expr);
+            we(nd.value_expr);
+          } else if constexpr (std::is_same_v<T, ir::CovDbIrStmt>) {
+            we(nd.path_expr);
+          } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrStmt>) {
+            we(nd.collection_expr);
+            we(nd.with_expr);
+          } else if constexpr (std::is_same_v<T, ir::DumpControlIrStmt>) {
+            we(nd.path_or_stream_expr);
+            we(nd.level_or_limit_or_id_expr);
+            we(nd.label_or_status_expr);
+          } else if constexpr (std::is_same_v<T, ir::NopStmt> ||
+                               std::is_same_v<T, ir::BreakIrStmt> ||
+                               std::is_same_v<T, ir::ContinueIrStmt> ||
+                               std::is_same_v<T, ir::WaitForkIrStmt> ||
+                               std::is_same_v<T, ir::DisableForkIrStmt> ||
+                               std::is_same_v<T, ir::DisableBlockIrStmt>) {
+          } else {
+            static_assert(!std::is_same_v<T, T>, "Unhandled IrStmt in UniqueWriterScan");
+          }
+        },
+        st->node);
+  }
+};
+
+}  // namespace detail
 
 }  // namespace svpp::sim

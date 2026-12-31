@@ -3561,4 +3561,778 @@ TEST(SvppSimCrvPerfTest, BatchFlopPreInitCheckpointAndMixedNbaParity) {
   }
 }
 
+TEST(SvppSimCrvPerfTest, BenchSelectivePreponed10KFlopsOneSva) {
+  constexpr uint32_t kNumFlops = 10000u;
+  constexpr uint32_t kCycles = 200u;
+
+  SimDesign d;
+  d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+  d.InsertScopePath(ScopeId(0));
+
+  const SignalId clk = AddSig(d, ScopeId(0), "clk", 1, 0);
+  const SignalId req = AddSig(d, ScopeId(0), "req", 1, 0);
+  const SignalId gnt = AddSig(d, ScopeId(0), "gnt", 1, 0);
+  std::vector<SignalId> flops;
+  flops.reserve(kNumFlops);
+  for (uint32_t i = 0; i < kNumFlops; ++i) {
+    flops.push_back(AddSig(d, ScopeId(0), "q_" + std::to_string(i), 32, i));
+  }
+
+  // 10K independent toggling FFs (`always_ff @(posedge clk) q_i <= q_i + 1;`).
+  uint32_t pid = 0u;
+  for (uint32_t i = 0; i < kNumFlops; ++i) {
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(pid++),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlwaysFf,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node =
+                EventWaitIrStmt{
+                    .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                    .body = MakeSigAssign(
+                        flops[i], 32, MakeBin(IrBinaryOp::kAdd, MakeSigRead(flops[i]), MakeConst(1)),
+                        /*nba=*/true),
+                },
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+  }
+
+  // Stimulus: drive req/gnt on negedge, pulse posedge for kCycles cycles.
+  // Cycles 10, 50, 100 inject `req=1, gnt=0` (3 expected SVA failures);
+  // other even cycles drive `req=1, gnt=1` (non-vacuous passes); odd cycles drive `req=0, gnt=0`.
+  std::vector<IrStmtPtr> stim;
+  for (uint32_t c = 0; c < kCycles; ++c) {
+    const bool fail_cyc = (c == 10u || c == 50u || c == 100u);
+    const bool pass_cyc = (!fail_cyc && (c % 2u == 0u));
+    const uint64_t r_val = (fail_cyc || pass_cyc) ? 1u : 0u;
+    const uint64_t g_val = pass_cyc ? 1u : 0u;
+    stim.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = MakeBlock([&]() {
+                              std::vector<IrStmtPtr> v;
+                              v.push_back(MakeSigAssign(clk, 1, MakeConst(0, 1)));
+                              v.push_back(MakeSigAssign(req, 1, MakeConst(r_val, 1)));
+                              v.push_back(MakeSigAssign(gnt, 1, MakeConst(g_val, 1)));
+                              return v;
+                            }())},
+        .loc = SourceLoc::Unknown(),
+    }));
+    stim.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node =
+            DelayIrStmt{.delay = MakeConst(5, 64), .body = MakeSigAssign(clk, 1, MakeConst(1, 1))},
+        .loc = SourceLoc::Unknown(),
+    }));
+  }
+  stim.push_back(std::make_unique<IrStmt>(IrStmt{
+      .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                          .body = std::make_unique<IrStmt>(
+                              IrStmt{.node = FinishIrStmt{}, .loc = SourceLoc::Unknown()})},
+      .loc = SourceLoc::Unknown(),
+  }));
+  d.processes.push_back(SimProcess{
+      .id = ProcessId(pid++),
+      .scope = ScopeId(0),
+      .kind = SimProcessKind::kInitial,
+      .body = MakeBlock(std::move(stim)),
+  });
+
+  // Single concurrent SVA assertion watching ONLY `req` and `gnt`: `@(posedge clk) req |-> gnt`.
+  SimConcurrentAssert sva;
+  sva.id = 0u;
+  sva.label = "p_req_gnt";
+  sva.scope = ScopeId(0);
+  sva.kind = AssertKind::kAssert;
+  sva.clock_sig = clk;
+  sva.clock_edge = IrEdge::kPosedge;
+  sva.root_prop = std::make_unique<SvaPropNode>(SvaPropNode{
+      .kind = SvaPropNode::Kind::kOverlapImpl,
+      .seq = std::make_unique<SvaSeqNode>(
+          SvaSeqNode{.kind = SvaSeqNode::Kind::kBool, .expr = MakeSigRead(req)}),
+      .rhs = std::make_unique<SvaPropNode>(SvaPropNode{
+          .kind = SvaPropNode::Kind::kSequence,
+          .seq = std::make_unique<SvaSeqNode>(
+              SvaSeqNode{.kind = SvaSeqNode::Kind::kBool, .expr = MakeSigRead(gnt)}),
+      }),
+  });
+  d.assertions.push_back(std::move(sva));
+
+  // Timed unprofiled run (pure throughput measurement).
+  const auto t0 = std::chrono::steady_clock::now();
+  Kernel k_perf(d, RunOptions{.backend = BackendKind::kCpuScalar});
+  auto r_perf = k_perf.Run();
+  const auto dt_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  ASSERT_TRUE(r_perf.has_value()) << r_perf.error().Format();
+  EXPECT_EQ(r_perf->assertions_failed, 3u);
+  EXPECT_EQ(r_perf->assertions_passed, (kCycles / 2u) - 3u);
+  EXPECT_EQ(k_perf.State().ReadEffective(flops.front())->ToU64().value_or(0u), kCycles);
+  EXPECT_EQ(k_perf.State().ReadEffective(flops.back())->ToU64().value_or(0u),
+            (kNumFlops - 1u) + kCycles);
+
+  // Profiled run to verify exact preponed sync count.
+  RunOptions prof_opts;
+  prof_opts.backend = BackendKind::kCpuScalar;
+  prof_opts.profile.phase_profile = true;
+  Kernel k_prof(d, prof_opts);
+  auto r_prof = k_prof.Run();
+  ASSERT_TRUE(r_prof.has_value()) << r_prof.error().Format();
+  EXPECT_EQ(r_prof->assertions_failed, 3u);
+  EXPECT_EQ(r_prof->assertions_passed, (kCycles / 2u) - 3u);
+  const ProfileReport rep = k_prof.CaptureProfileReport();
+  const auto& ps = rep.phase_stats;
+  EXPECT_TRUE(ps.enabled);
+  EXPECT_GT(ps.preponed_sync_calls, kCycles);
+  // Selective Preponed sync must touch ONLY the 2 watched signals (`req`, `gnt`), never all 10K!
+  EXPECT_GT(ps.total_dirty_signals_synced, 0u);
+  EXPECT_LE(ps.total_dirty_signals_synced, (kCycles * 2u) + 8u)
+      << "Selective Preponed sync unexpectedly touched unwatched 10K flops";
+  std::printf(
+      "[BENCH] SelectivePreponed10KFlopsOneSva (10K FFs, 1 SVA, %u cyc): time=%.2f ms "
+      "preponed_ms=%.2f calls=%llu dirty_synced=%llu\n",
+      kCycles, static_cast<double>(dt_us) / 1000.0, static_cast<double>(ps.preponed_sync_ns) * 1e-6,
+      static_cast<unsigned long long>(ps.preponed_sync_calls),
+      static_cast<unsigned long long>(ps.total_dirty_signals_synced));
+
+  // Verify selective Preponed array sync keeps an unwatched 64K-element SRAM unallocated in
+  // `preponed_state` while faithfully syncing a small watched array referenced in SVA.
+  {
+    SimDesign da;
+    da.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+    da.InsertScopePath(ScopeId(0));
+    const SignalId aclk = AddSig(da, ScopeId(0), "clk", 1, 0);
+    for (uint32_t i = 0; i < 64u; ++i) {
+      (void)AddSig(da, ScopeId(0), "idle_" + std::to_string(i), 32, i);
+    }
+    const ArrayId small_arr(0u);
+    da.arrays.push_back(SimArray{
+        .id = small_arr,
+        .scope = ScopeId(0),
+        .name = "watched_mem",
+        .full_path = "top.watched_mem",
+        .elem_width = 8,
+        .elem_signed = false,
+        .elem_four_state = true,
+        .dims = {ArrayDimInfo{.left = 0, .right = 3, .count = 4}},
+        .total_elems = 4,
+        .elem_init = Logic4::Zero(8, false),
+    });
+    da.InsertArrayPath(small_arr);
+    const ArrayId big_arr(1u);
+    da.arrays.push_back(SimArray{
+        .id = big_arr,
+        .scope = ScopeId(0),
+        .name = "big_sram",
+        .full_path = "top.big_sram",
+        .elem_width = 32,
+        .elem_signed = false,
+        .elem_four_state = true,
+        .dims = {ArrayDimInfo{.left = 0, .right = 65535, .count = 65536}},
+        .total_elems = 65536,
+        .elem_init = Logic4::Zero(32, false),
+    });
+    da.InsertArrayPath(big_arr);
+
+    auto make_arr_assign = [](ArrayId aid, uint32_t idx, uint32_t w, uint64_t val) {
+      auto alv = std::make_unique<ArrayLval>(ArrayLval{.array = aid});
+      alv->indices.push_back(MakeConst(idx, 32, false));
+      return std::make_unique<IrStmt>(IrStmt{
+          .node = AssignIrStmt{.non_blocking = false,
+                               .lhs = IrLvalue{.target = std::move(alv), .width = w},
+                               .rhs = MakeConst(val, w, false)},
+          .loc = SourceLoc::Unknown(),
+      });
+    };
+    std::vector<IrStmtPtr> stmts;
+    stmts.push_back(make_arr_assign(big_arr, 100u, 32u, 0xCAFEBABEu));
+    stmts.push_back(make_arr_assign(small_arr, 1u, 8u, 1u));
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = MakeSigAssign(aclk, 1, MakeConst(1, 1))},
+        .loc = SourceLoc::Unknown(),
+    }));
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = MakeBlock([&]() {
+                              std::vector<IrStmtPtr> v;
+                              v.push_back(MakeSigAssign(aclk, 1, MakeConst(0, 1)));
+                              v.push_back(make_arr_assign(small_arr, 1u, 8u, 0u));
+                              return v;
+                            }())},
+        .loc = SourceLoc::Unknown(),
+    }));
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = MakeSigAssign(aclk, 1, MakeConst(1, 1))},
+        .loc = SourceLoc::Unknown(),
+    }));
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = std::make_unique<IrStmt>(
+                                IrStmt{.node = FinishIrStmt{}, .loc = SourceLoc::Unknown()})},
+        .loc = SourceLoc::Unknown(),
+    }));
+    da.processes.push_back(SimProcess{
+        .id = ProcessId(0),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kInitial,
+        .body = MakeBlock(std::move(stmts)),
+    });
+
+    auto arr_rd = std::make_unique<IrExpr>(IrExpr{
+        .node = ArrayReadExpr{.array = small_arr},
+        .loc = SourceLoc::Unknown(),
+    });
+    std::get<ArrayReadExpr>(arr_rd->node).indices.push_back(MakeConst(1u, 32, false));
+    SimConcurrentAssert asva;
+    asva.id = 0u;
+    asva.label = "p_arr_nonzero";
+    asva.scope = ScopeId(0);
+    asva.kind = AssertKind::kAssert;
+    asva.clock_sig = aclk;
+    asva.clock_edge = IrEdge::kPosedge;
+    asva.root_prop = std::make_unique<SvaPropNode>(SvaPropNode{
+        .kind = SvaPropNode::Kind::kSequence,
+        .seq = std::make_unique<SvaSeqNode>(
+            SvaSeqNode{.kind = SvaSeqNode::Kind::kBool, .expr = std::move(arr_rd)}),
+    });
+    da.assertions.push_back(std::move(asva));
+
+    Kernel ka(da, RunOptions{.backend = BackendKind::kCpuScalar});
+    auto ra = ka.Run();
+    ASSERT_TRUE(ra.has_value()) << ra.error().Format();
+    EXPECT_EQ(ra->assertions_passed, 1u);
+    EXPECT_EQ(ra->assertions_failed, 1u);
+    const KernelSnapshot snap = ka.CaptureSnapshot();
+    ASSERT_EQ(snap.preponed_state.ArrayCount(), 2u);
+    EXPECT_TRUE(snap.preponed_state.ArrayLayouts()[0].storage_allocated);
+    EXPECT_FALSE(snap.preponed_state.ArrayLayouts()[1].storage_allocated)
+        << "Unwatched 64K SRAM must remain unallocated in selective preponed_state";
+  }
+}
+
+TEST(SvppSimCrvPerfTest, BenchWorkerUnchangedWriteFilter10KAndSoundness) {
+  // Part A: 10K FFs where 90% are written with their unchanged value each cycle, 10% increment.
+  {
+    constexpr uint32_t kNumFlops = 10000u;
+    constexpr uint32_t kCycles = 200u;
+
+    SimDesign d;
+    d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+    d.InsertScopePath(ScopeId(0));
+
+    const SignalId clk = AddSig(d, ScopeId(0), "clk", 1, 0);
+    std::vector<SignalId> flops;
+    flops.reserve(kNumFlops);
+    for (uint32_t i = 0; i < kNumFlops; ++i) {
+      flops.push_back(AddSig(d, ScopeId(0), "f_" + std::to_string(i), 32, i + 1u));
+    }
+
+    uint32_t pid = 0u;
+    for (uint32_t i = 0; i < kNumFlops; ++i) {
+      // 90% of flops write back their exact current value (`f_i <= f_i`); 10% increment.
+      IrExprPtr rhs = (i % 10u == 0u)
+                          ? MakeBin(IrBinaryOp::kAdd, MakeSigRead(flops[i]), MakeConst(1))
+                          : MakeSigRead(flops[i]);
+      d.processes.push_back(SimProcess{
+          .id = ProcessId(pid++),
+          .scope = ScopeId(0),
+          .kind = SimProcessKind::kAlwaysFf,
+          .body = std::make_unique<IrStmt>(IrStmt{
+              .node =
+                  EventWaitIrStmt{
+                      .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                      .body = MakeSigAssign(flops[i], 32, std::move(rhs), /*nba=*/true),
+                  },
+              .loc = SourceLoc::Unknown(),
+          }),
+      });
+    }
+
+    std::vector<IrStmtPtr> stim;
+    for (uint32_t c = 0; c < kCycles; ++c) {
+      stim.push_back(std::make_unique<IrStmt>(IrStmt{
+          .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                              .body = MakeSigAssign(clk, 1, MakeConst(1, 1))},
+          .loc = SourceLoc::Unknown(),
+      }));
+      stim.push_back(std::make_unique<IrStmt>(IrStmt{
+          .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                              .body = MakeSigAssign(clk, 1, MakeConst(0, 1))},
+          .loc = SourceLoc::Unknown(),
+      }));
+    }
+    stim.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = std::make_unique<IrStmt>(
+                                IrStmt{.node = FinishIrStmt{}, .loc = SourceLoc::Unknown()})},
+        .loc = SourceLoc::Unknown(),
+    }));
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(pid++),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kInitial,
+        .body = MakeBlock(std::move(stim)),
+    });
+
+    const auto ts0 = std::chrono::steady_clock::now();
+    Kernel k_sca(d, RunOptions{.backend = BackendKind::kCpuScalar});
+    auto rs = k_sca.Run();
+    const auto sca_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - ts0)
+                            .count();
+    ASSERT_TRUE(rs.has_value()) << rs.error().Format();
+
+    const auto tp0 = std::chrono::steady_clock::now();
+    Kernel k_par(d, RunOptions{.backend = BackendKind::kCpuParallel, .threads = 4});
+    auto rp = k_par.Run();
+    const auto par_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - tp0)
+                            .count();
+    ASSERT_TRUE(rp.has_value()) << rp.error().Format();
+
+    EXPECT_EQ(k_par.State(), k_sca.State())
+        << "Parallel vs scalar state mismatch on 10K 90%-unchanged FFs";
+    for (uint32_t i = 0; i < kNumFlops; ++i) {
+      const uint64_t expected = (i % 10u == 0u) ? (i + 1u + kCycles) : (i + 1u);
+      EXPECT_EQ(k_par.State().ReadEffective(flops[i])->ToU64().value_or(0u), expected);
+    }
+    std::printf(
+        "[BENCH] WorkerUnchangedWriteFilter10K (90%% unchanged, %u cyc): scalar=%.2f ms "
+        "parallel=%.2f ms\n",
+        kCycles, static_cast<double>(sca_us) / 1000.0, static_cast<double>(par_us) / 1000.0);
+  }
+
+  // Part B: Double-NBA soundness (`a <= 1; a <= 0;` when `a` starts at 0) + parallel FF wave.
+  // The second write MUST override the first write AND preserve the 0->1->0 edge transitions!
+  {
+    SimDesign d;
+    d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+    d.InsertScopePath(ScopeId(0));
+
+    const SignalId clk = AddSig(d, ScopeId(0), "clk", 1, 0);
+    const SignalId a = AddSig(d, ScopeId(0), "a", 32, 0);
+    const SignalId rises = AddSig(d, ScopeId(0), "rises", 32, 0);
+
+    // Pad with 1200 simple FFs so parallel FF wave exceeds kParallelCostCutoff.
+    uint32_t pid = 0u;
+    for (uint32_t i = 0; i < 1200u; ++i) {
+      const SignalId q = AddSig(d, ScopeId(0), "pad_" + std::to_string(i), 32, i);
+      d.processes.push_back(SimProcess{
+          .id = ProcessId(pid++),
+          .scope = ScopeId(0),
+          .kind = SimProcessKind::kAlwaysFf,
+          .body = std::make_unique<IrStmt>(IrStmt{
+              .node =
+                  EventWaitIrStmt{
+                      .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                      .body = MakeSigAssign(q, 32, MakeSigRead(q), /*nba=*/true),
+                  },
+              .loc = SourceLoc::Unknown(),
+          }),
+      });
+    }
+
+    // Target process: `always_ff @(posedge clk) begin a <= 32'd1; a <= 32'd0; end`
+    std::vector<IrStmtPtr> dbl;
+    dbl.push_back(MakeSigAssign(a, 32, MakeConst(1, 32), /*nba=*/true));
+    dbl.push_back(MakeSigAssign(a, 32, MakeConst(0, 32), /*nba=*/true));
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(pid++),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlwaysFf,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node =
+                EventWaitIrStmt{
+                    .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                    .body = MakeBlock(std::move(dbl)),
+                },
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+
+    // Edge monitor on `a`: `always @(posedge a) rises <= rises + 1;`
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(pid++),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlways,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node =
+                EventWaitIrStmt{
+                    .events = {Sensitivity{.signal = a, .edge = IrEdge::kPosedge}},
+                    .body = MakeSigAssign(
+                        rises, 32, MakeBin(IrBinaryOp::kAdd, MakeSigRead(rises), MakeConst(1)),
+                        /*nba=*/true),
+                },
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+
+    std::vector<IrStmtPtr> stim;
+    for (uint32_t c = 0; c < 10u; ++c) {
+      stim.push_back(std::make_unique<IrStmt>(IrStmt{
+          .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                              .body = MakeSigAssign(clk, 1, MakeConst(1, 1))},
+          .loc = SourceLoc::Unknown(),
+      }));
+      stim.push_back(std::make_unique<IrStmt>(IrStmt{
+          .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                              .body = MakeSigAssign(clk, 1, MakeConst(0, 1))},
+          .loc = SourceLoc::Unknown(),
+      }));
+    }
+    stim.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = std::make_unique<IrStmt>(
+                                IrStmt{.node = FinishIrStmt{}, .loc = SourceLoc::Unknown()})},
+        .loc = SourceLoc::Unknown(),
+    }));
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(pid++),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kInitial,
+        .body = MakeBlock(std::move(stim)),
+    });
+
+    Kernel k_sca(d, RunOptions{.backend = BackendKind::kCpuScalar});
+    Kernel k_par(d, RunOptions{.backend = BackendKind::kCpuParallel, .threads = 4});
+    ASSERT_TRUE(k_sca.Run().has_value());
+    ASSERT_TRUE(k_par.Run().has_value());
+    EXPECT_EQ(k_par.State(), k_sca.State());
+    EXPECT_EQ(k_par.State().ReadEffective(a)->ToU64().value_or(99u), 0u)
+        << "Second NBA `a <= 0` must override first NBA `a <= 1`";
+    EXPECT_EQ(k_par.State().ReadEffective(rises)->ToU64().value_or(0u),
+              k_sca.State().ReadEffective(rises)->ToU64().value_or(0u));
+    EXPECT_EQ(k_par.State().ReadEffective(rises)->ToU64().value_or(0u), 10u);
+  }
+
+  // Part C: Multi-driver `wire` resolution soundness in parallel comb wave.
+  {
+    SimDesign d;
+    d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+    d.InsertScopePath(ScopeId(0));
+
+    const SignalId sel = AddSig(d, ScopeId(0), "sel", 2, 0);
+    const SignalId d0 = AddSig(d, ScopeId(0), "d0", 8, 0);
+    const SignalId d1 = AddSig(d, ScopeId(0), "d1", 8, 0);
+    const SignalId bus_sig(static_cast<uint32_t>(d.signals.size()));
+    const NetId bus_net(0u);
+    d.signals.push_back(SimSignal{
+        .id = bus_sig,
+        .scope = ScopeId(0),
+        .name = "bus",
+        .full_path = "top.bus",
+        .width = 8,
+        .is_signed = false,
+        .four_state = true,
+        .net_kind = NetKind::kWire,
+        .init_val = Logic4::AllZ(8, false),
+        .backing_net = bus_net,
+    });
+    d.InsertSignalPath(bus_sig);
+    d.nets.push_back(SimNet{
+        .id = bus_net,
+        .signal = bus_sig,
+        .kind = NetKind::kWire,
+        .width = 8,
+        .drivers = {NetDriverSlot{.id = DriverId(0), .bit_lsb = 0, .width = 8},
+                    NetDriverSlot{.id = DriverId(1), .bit_lsb = 0, .width = 8}},
+    });
+
+    uint32_t pid = 0u;
+    // Two continuous drivers onto `bus` (driver 0 drives `d0` when sel[0] else 8'hZZ,
+    // driver 1 drives `d1` when sel[1] else 8'hZZ).
+    auto make_z = []() {
+      return std::make_unique<IrExpr>(IrExpr{
+          .node = ConstExpr{.value = Logic4::AllZ(8, false)},
+          .loc = SourceLoc::Unknown(),
+      });
+    };
+    auto make_drv = [&](DriverId did, uint64_t mask, SignalId src) {
+      d.processes.push_back(SimProcess{
+          .id = ProcessId(pid++),
+          .scope = ScopeId(0),
+          .kind = SimProcessKind::kContinuousAssign,
+          .sensitivity = {Sensitivity{.signal = sel, .edge = IrEdge::kLevel},
+                          Sensitivity{.signal = src, .edge = IrEdge::kLevel}},
+          .cont_rhs = std::make_unique<IrExpr>(IrExpr{
+              .node =
+                  TernaryIrExpr{
+                      .cond = MakeBin(IrBinaryOp::kBitAnd, MakeSigRead(sel), MakeConst(mask, 2)),
+                      .then_expr = MakeSigRead(src),
+                      .else_expr = make_z(),
+                  },
+              .loc = SourceLoc::Unknown(),
+          }),
+          .cont_net_target = NetDriverTarget{.net = bus_net, .driver = did, .width = 8},
+      });
+    };
+    make_drv(DriverId(0), 1u, d0);
+    make_drv(DriverId(1), 2u, d1);
+
+    // Pad with 1200 pure `always_comb` processes so parallel comb wave exceeds kParallelCostCutoff.
+    for (uint32_t i = 0; i < 1200u; ++i) {
+      const SignalId c_out = AddSig(d, ScopeId(0), "comb_" + std::to_string(i), 8, 0);
+      d.processes.push_back(SimProcess{
+          .id = ProcessId(pid++),
+          .scope = ScopeId(0),
+          .kind = SimProcessKind::kAlwaysComb,
+          .sensitivity = {Sensitivity{.signal = sel, .edge = IrEdge::kLevel},
+                          Sensitivity{.signal = d0, .edge = IrEdge::kLevel}},
+          .body = MakeSigAssign(c_out, 8,
+                                (i % 10u == 0u) ? MakeSigRead(d0) : MakeConst(0, 8), /*nba=*/false),
+      });
+    }
+
+    // Exercise: Z+Z -> Z, d0+Z -> 0xA5, d0+d1(same 0xA5) -> 0xA5, d0+d1(0x5A conflict) -> X,
+    // then Z+d1(0x5A) -> 0x5A!
+    std::vector<IrStmtPtr> stim;
+    auto step = [&](uint64_t s_v, uint64_t d0_v, uint64_t d1_v) {
+      stim.push_back(std::make_unique<IrStmt>(IrStmt{
+          .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                              .body = MakeBlock([&]() {
+                                std::vector<IrStmtPtr> v;
+                                v.push_back(MakeSigAssign(sel, 2, MakeConst(s_v, 2)));
+                                v.push_back(MakeSigAssign(d0, 8, MakeConst(d0_v, 8)));
+                                v.push_back(MakeSigAssign(d1, 8, MakeConst(d1_v, 8)));
+                                return v;
+                              }())},
+          .loc = SourceLoc::Unknown(),
+      }));
+    };
+    step(0u, 0xA5u, 0xA5u);  // Z
+    step(1u, 0xA5u, 0xA5u);  // 0xA5
+    step(3u, 0xA5u, 0xA5u);  // 0xA5 (both agree)
+    step(3u, 0xA5u, 0x5Au);  // X (conflict)
+    step(2u, 0xA5u, 0x5Au);  // 0x5A (drv0 releases to Z, drv1 still holds 0x5A!)
+    stim.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = std::make_unique<IrStmt>(
+                                IrStmt{.node = FinishIrStmt{}, .loc = SourceLoc::Unknown()})},
+        .loc = SourceLoc::Unknown(),
+    }));
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(pid++),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kInitial,
+        .body = MakeBlock(std::move(stim)),
+    });
+
+    Kernel k_sca(d, RunOptions{.backend = BackendKind::kCpuScalar});
+    Kernel k_par(d, RunOptions{.backend = BackendKind::kCpuParallel, .threads = 4});
+    ASSERT_TRUE(k_sca.Run().has_value());
+    ASSERT_TRUE(k_par.Run().has_value());
+    EXPECT_EQ(k_par.State(), k_sca.State())
+        << "Multi-driver wire parallel vs scalar state mismatch";
+    EXPECT_EQ(k_par.State().ReadEffective(bus_sig)->ToU64().value_or(0u), 0x5Au);
+  }
+}
+
+TEST(SvppSimCrvPerfTest, ParallelFfUniqueWriterSoundness) {
+  // Active-vs-NBA multi-writer invariant: `RunParallelFfWave` must NEVER drop an unchanged NBA
+  // `q <= 0` when any other writer in the design (non-parallel `always`, parallel `always_comb`,
+  // or expression-side-effect lvalue like `q++`) can mutate `q` before NBA drain.
+  SimDesign d;
+  d.scopes.push_back(SimScope{.id = ScopeId(0), .name = "top", .full_path = "top"});
+  d.InsertScopePath(ScopeId(0));
+
+  const SignalId clk = AddSig(d, ScopeId(0), "clk", 1, 0);
+  const SignalId trig = AddSig(d, ScopeId(0), "trig", 1, 0);
+  const SignalId q_serial = AddSig(d, ScopeId(0), "q_serial", 32, 0);
+  const SignalId q_comb = AddSig(d, ScopeId(0), "q_comb", 32, 0);
+  const SignalId q_inc = AddSig(d, ScopeId(0), "q_inc", 32, 0);
+
+  uint32_t pid = 0u;
+  // Pad with 1200 simple parallel FFs so the FF wave exceeds kParallelCostCutoff.
+  for (uint32_t i = 0; i < 1200u; ++i) {
+    const SignalId pad = AddSig(d, ScopeId(0), "pad_" + std::to_string(i), 32, i);
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(pid++),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlwaysFf,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node =
+                EventWaitIrStmt{
+                    .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                    .body = MakeSigAssign(pad, 32, MakeSigRead(pad), /*nba=*/true),
+                },
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+  }
+
+  // Case 1: `always_ff @(posedge clk) q_serial <= 0;` paired with non-parallel
+  // `always @(posedge clk) begin $display("tick"); q_serial = 1; end`
+  d.processes.push_back(SimProcess{
+      .id = ProcessId(pid++),
+      .scope = ScopeId(0),
+      .kind = SimProcessKind::kAlwaysFf,
+      .body = std::make_unique<IrStmt>(IrStmt{
+          .node =
+              EventWaitIrStmt{
+                  .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                  .body = MakeSigAssign(q_serial, 32, MakeConst(0, 32), /*nba=*/true),
+              },
+          .loc = SourceLoc::Unknown(),
+      }),
+  });
+  {
+    std::vector<IrStmtPtr> stmts;
+    std::vector<IrExprPtr> dargs;
+    dargs.push_back(std::make_unique<IrExpr>(IrExpr{
+        .node = StringConstExpr{.value = "tick"},
+        .loc = SourceLoc::Unknown(),
+    }));
+    stmts.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DisplayIrStmt{.kind = DisplayKind::kDisplay, .args = std::move(dargs)},
+        .loc = SourceLoc::Unknown(),
+    }));
+    stmts.push_back(MakeSigAssign(q_serial, 32, MakeConst(1, 32), /*nba=*/false));
+    stmts.push_back(MakeSigAssign(trig, 1, MakeConst(1, 1), /*nba=*/false));
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(pid++),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlways,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node =
+                EventWaitIrStmt{
+                    .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                    .body = MakeBlock(std::move(stmts)),
+                },
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+  }
+
+  // Case 2: `always_ff @(posedge clk) q_comb <= 0;` paired with parallel
+  // `always_comb if (trig) q_comb = 1;` (triggered in delta after `ff_wave`, before NBA drain).
+  d.processes.push_back(SimProcess{
+      .id = ProcessId(pid++),
+      .scope = ScopeId(0),
+      .kind = SimProcessKind::kAlwaysFf,
+      .body = std::make_unique<IrStmt>(IrStmt{
+          .node =
+              EventWaitIrStmt{
+                  .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                  .body = MakeSigAssign(q_comb, 32, MakeConst(0, 32), /*nba=*/true),
+              },
+          .loc = SourceLoc::Unknown(),
+      }),
+  });
+  d.processes.push_back(SimProcess{
+      .id = ProcessId(pid++),
+      .scope = ScopeId(0),
+      .kind = SimProcessKind::kAlwaysComb,
+      .sensitivity = {Sensitivity{.signal = trig, .edge = IrEdge::kLevel}},
+      .body = std::make_unique<IrStmt>(IrStmt{
+          .node =
+              IfIrStmt{
+                  .cond = MakeSigRead(trig),
+                  .then_branch = MakeSigAssign(q_comb, 32, MakeConst(1, 32), /*nba=*/false),
+              },
+          .loc = SourceLoc::Unknown(),
+      }),
+  });
+
+  // Case 3: `always_ff @(posedge clk) q_inc <= 0;` paired with non-parallel process mutating
+  // `q_inc` via `UnaryIrExpr::incdec_lval` (`q_inc++` inside `$display` arg).
+  d.processes.push_back(SimProcess{
+      .id = ProcessId(pid++),
+      .scope = ScopeId(0),
+      .kind = SimProcessKind::kAlwaysFf,
+      .body = std::make_unique<IrStmt>(IrStmt{
+          .node =
+              EventWaitIrStmt{
+                  .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                  .body = MakeSigAssign(q_inc, 32, MakeConst(0, 32), /*nba=*/true),
+              },
+          .loc = SourceLoc::Unknown(),
+      }),
+  });
+  {
+    std::vector<IrExprPtr> dargs;
+    dargs.push_back(std::make_unique<IrExpr>(IrExpr{
+        .node = StringConstExpr{.value = "inc=%0d"},
+        .loc = SourceLoc::Unknown(),
+    }));
+    dargs.push_back(std::make_unique<IrExpr>(IrExpr{
+        .node =
+            UnaryIrExpr{
+                .op = IrUnaryOp::kPostInc,
+                .operand = MakeSigRead(q_inc),
+                .incdec_lval = std::make_unique<IrLvalue>(IrLvalue{
+                    .target = SignalLval{.signal = q_inc},
+                    .width = 32,
+                    .is_signed = false,
+                }),
+            },
+        .loc = SourceLoc::Unknown(),
+    }));
+    d.processes.push_back(SimProcess{
+        .id = ProcessId(pid++),
+        .scope = ScopeId(0),
+        .kind = SimProcessKind::kAlways,
+        .body = std::make_unique<IrStmt>(IrStmt{
+            .node =
+                EventWaitIrStmt{
+                    .events = {Sensitivity{.signal = clk, .edge = IrEdge::kPosedge}},
+                    .body = std::make_unique<IrStmt>(IrStmt{
+                        .node = DisplayIrStmt{.kind = DisplayKind::kDisplay,
+                                              .args = std::move(dargs)},
+                        .loc = SourceLoc::Unknown(),
+                    }),
+                },
+            .loc = SourceLoc::Unknown(),
+        }),
+    });
+  }
+
+  // Stimulus: 8 clock edges, resetting `trig = 0` on negedge so `always_comb` fires every cycle.
+  std::vector<IrStmtPtr> stim;
+  for (uint32_t c = 0; c < 8u; ++c) {
+    stim.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                            .body = MakeSigAssign(clk, 1, MakeConst(1, 1))},
+        .loc = SourceLoc::Unknown(),
+    }));
+    std::vector<IrStmtPtr> neg_stmts;
+    neg_stmts.push_back(MakeSigAssign(clk, 1, MakeConst(0, 1)));
+    neg_stmts.push_back(MakeSigAssign(trig, 1, MakeConst(0, 1)));
+    stim.push_back(std::make_unique<IrStmt>(IrStmt{
+        .node = DelayIrStmt{.delay = MakeConst(5, 64), .body = MakeBlock(std::move(neg_stmts))},
+        .loc = SourceLoc::Unknown(),
+    }));
+  }
+  stim.push_back(std::make_unique<IrStmt>(IrStmt{
+      .node = DelayIrStmt{.delay = MakeConst(5, 64),
+                          .body = std::make_unique<IrStmt>(
+                              IrStmt{.node = FinishIrStmt{}, .loc = SourceLoc::Unknown()})},
+      .loc = SourceLoc::Unknown(),
+  }));
+  d.processes.push_back(SimProcess{
+      .id = ProcessId(pid++),
+      .scope = ScopeId(0),
+      .kind = SimProcessKind::kInitial,
+      .body = MakeBlock(std::move(stim)),
+  });
+
+  Kernel k_sca(d, RunOptions{.backend = BackendKind::kCpuScalar});
+  Kernel k_par(d, RunOptions{.backend = BackendKind::kCpuParallel, .threads = 4});
+  auto rs = k_sca.Run();
+  auto rp = k_par.Run();
+  ASSERT_TRUE(rs.has_value()) << rs.error().Format();
+  ASSERT_TRUE(rp.has_value()) << rp.error().Format();
+
+  EXPECT_EQ(k_par.State(), k_sca.State())
+      << "Parallel 4T vs scalar state mismatch when non-FF writers share FF target signals";
+  EXPECT_EQ(rs->stdout_text, rp->stdout_text);
+  EXPECT_EQ(k_sca.State().ReadEffective(q_serial)->ToU64().value_or(99u), 0u);
+  EXPECT_EQ(k_par.State().ReadEffective(q_serial)->ToU64().value_or(99u), 0u);
+  EXPECT_EQ(k_sca.State().ReadEffective(q_comb)->ToU64().value_or(99u), 0u);
+  EXPECT_EQ(k_par.State().ReadEffective(q_comb)->ToU64().value_or(99u), 0u);
+  EXPECT_EQ(k_sca.State().ReadEffective(q_inc)->ToU64().value_or(99u), 0u);
+  EXPECT_EQ(k_par.State().ReadEffective(q_inc)->ToU64().value_or(99u), 0u);
+}
+
 }  // namespace

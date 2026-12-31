@@ -7,6 +7,7 @@
 #include <yyjson.h>
 
 #ifndef _WIN32
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -21,6 +22,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -1654,5 +1656,159 @@ endmodule
   std::error_code ec;
   (void)std::filesystem::remove_all(tmp_dir, ec);
 }
+
+TEST(SvppIrMemoryTest, EarlyTokenAstElabFreeingSelfContainedDesignAndFileCompile) {
+  // Exercises all four token consumers preserved across pre-elaboration compaction:
+  //   1. PortSyntax (`output signed`, `input var`)
+  //   2. IndexClassSyntax (`class Derived extends p::Base`, `p::Base::TAG`)
+  //   3. `$unit` variable declaration ordering
+  //   4. `#delay` on nets, continuous assigns, and gate primitives
+  // plus a 64-instance RTL hierarchy compiled via both `CompileString` and `CompileFiles`.
+  constexpr std::string_view kRichSrc = R"sv(
+int unit_bias = 32'd5;
+
+package p_base;
+  class Base;
+    static int TAG = 7;
+    int v;
+    function new(int x = 0);
+      v = x + TAG;
+    endfunction
+  endclass
+endpackage
+
+class Derived extends p_base::Base;
+  function new(int x = 0);
+    super.new(x);
+    v = v + unit_bias;
+  endfunction
+endclass
+
+module delay_port_cell (
+  input  var logic [7:0] a,
+  input  logic [7:0]     b,
+  output signed [7:0]    s_out,
+  output wire            g_out
+);
+  wire [7:0] w_xor;
+  assign #2 w_xor = a ^ b;
+  assign s_out = $signed(w_xor);
+  and #3 u_and (g_out, a[0], b[0]);
+endmodule
+
+module top;
+  logic [7:0] a = 8'h15;
+  logic [7:0] b = 8'h03;
+  logic signed [7:0] s_out [0:63];
+  wire g_out [0:63];
+
+  genvar i;
+  generate
+    for (i = 0; i < 64; i = i + 1) begin : g_u
+      wire go;
+      logic signed [7:0] so;
+      delay_port_cell u_cell (.a(a), .b(b), .s_out(so), .g_out(go));
+      assign s_out[i] = so;
+      assign g_out[i] = go;
+    end
+  endgenerate
+
+  initial begin
+    automatic Derived d = new(10);
+    #10;
+    $display("D=%0d S0=%0d S63=%0d G0=%0d G63=%0d",
+             d.v, s_out[0], s_out[63], g_out[0], g_out[63]);
+    $finish;
+  end
+endmodule
+)sv";
+
+  // 1. CompileString destroys SourceManager, tokens, AST, and ElaboratedDesign before returning.
+  auto str_design = svpp::frontend::CompileString("early_free_rich.sv", std::string(kRichSrc));
+  ASSERT_TRUE(str_design.has_value()) << str_design.error().Format();
+  const svpp::ir::IrMemoryStats m_str = str_design->ComputeIrMemoryStats();
+  EXPECT_EQ(m_str.total_bytes, SumBuckets(m_str));
+
+  // 2. CompileFiles path (direct file read + early token/AST/elab freeing).
+  const std::filesystem::path tmp_dir = MakeTempDir("early_free");
+  const std::filesystem::path sv_file = tmp_dir / "early_free_rich.sv";
+  WriteTextFile(sv_file, kRichSrc);
+  auto file_design = svpp::frontend::CompileFiles({sv_file});
+  ASSERT_TRUE(file_design.has_value()) << file_design.error().Format();
+
+  // Expected: d.v = 10 + 7 + 5 = 22; s_out = 0x15 ^ 0x03 = 0x16 = 22; g_out = 1 & 1 = 1.
+  const std::string kExpected = "D=22 S0=22 S63=22 G0=1 G63=1\n";
+  for (const svpp::ir::SimDesign* d : {&*str_design, &*file_design}) {
+    for (auto backend :
+         {svpp::sim::BackendKind::kCpuScalar, svpp::sim::BackendKind::kCpuParallel}) {
+      svpp::sim::Kernel k(*d, svpp::sim::RunOptions{.backend = backend, .threads = 4u});
+      auto r = k.Run();
+      ASSERT_TRUE(r.has_value()) << r.error().Format();
+      EXPECT_EQ(r->stdout_text, kExpected);
+    }
+  }
+
+  // 3. Repeated 256-tile compiles via CompileString must succeed cleanly with deterministic IR stats.
+  const std::string tile_sv = MakeIdenticalRtlTileSv(256u, false);
+  uint64_t ref_bytes = 0u;
+  const auto t0 = std::chrono::steady_clock::now();
+  for (int rep = 0; rep < 3; ++rep) {
+    auto d = svpp::frontend::CompileString("tile256_repeat.sv", tile_sv);
+    ASSERT_TRUE(d.has_value()) << d.error().Format();
+    const auto stats = d->ComputeIrMemoryStats();
+    EXPECT_EQ(stats.total_bytes, SumBuckets(stats));
+    if (rep == 0) {
+      ref_bytes = stats.total_bytes;
+    } else {
+      EXPECT_EQ(stats.total_bytes, ref_bytes);
+    }
+  }
+  const auto dt_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
+          .count();
+  std::cout << "[svpp_ir_memory_test] 3x 256-tile CompileString (early token+AST+elab free): "
+            << (static_cast<double>(dt_us) / 1000.0) << " ms, ir_total_bytes=" << ref_bytes
+            << "\n";
+
+  std::error_code ec;
+  (void)std::filesystem::remove_all(tmp_dir, ec);
+}
+
+#ifndef _WIN32
+TEST(SvppIrMemoryTest, CompileFilesFromNonSeekablePosixFifo) {
+  constexpr std::string_view kFifoSv = R"sv(
+module top;
+  initial begin
+    $display("FIFO_OK=%0d", 6 * 7);
+    $finish;
+  end
+endmodule
+)sv";
+
+  const std::filesystem::path tmp_dir = MakeTempDir("fifo");
+  const std::filesystem::path fifo_path = tmp_dir / "non_seekable_input.sv";
+  ASSERT_EQ(::mkfifo(fifo_path.c_str(), 0600), 0);
+
+  std::thread writer([&]() {
+    std::ofstream ofs(fifo_path, std::ios::binary);
+    if (ofs.is_open()) {
+      ofs.write(kFifoSv.data(), static_cast<std::streamsize>(kFifoSv.size()));
+      ofs.flush();
+    }
+  });
+
+  auto design = svpp::frontend::CompileFiles({fifo_path});
+  writer.join();
+
+  std::error_code ec;
+  (void)std::filesystem::remove_all(tmp_dir, ec);
+
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::Kernel kernel(*design);
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+  EXPECT_EQ(run->stdout_text, "FIFO_OK=42\n");
+}
+#endif
 
 }  // namespace

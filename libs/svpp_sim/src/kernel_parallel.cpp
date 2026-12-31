@@ -306,6 +306,7 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
     uint32_t nparts;
     bool record_branches;
     bool record_cov;
+    bool filter_unchanged;
   };
   SplitCtx sctx{
       .impl = this,
@@ -317,6 +318,7 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
       .nparts = nparts,
       .record_branches = WantsBranchDecisions(),
       .record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr),
+      .filter_unchanged = CanFilterParallelUnchangedWrites(),
   };
 
   auto work = [](void* raw, uint32_t w) {
@@ -352,6 +354,9 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
         EvalPureStmt(pctx, *c->blk->stmts[i]);
       }
     }
+    if (c->filter_unchanged)
+      c->impl->FilterUnchangedSigWrites(*c->state, pctx.log.direct_writes, 0u,
+                                        Kernel::Impl::kUniqueCombWriter);
   };
 
   if (wave_pool != nullptr && nparts > 1u) {
@@ -393,6 +398,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
 
   const bool record_branches = WantsBranchDecisions();
   const bool record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr);
+  const bool can_filter_comb = CanFilterParallelUnchangedWrites();
 
   // Always sort `comb_wave` by ascending ProcessId so scalar and N-worker parallel runs evaluate
   // and commit combinational writes, fanout wakeups, and waveform edges in bit-identical order.
@@ -434,7 +440,10 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       pctx.loop_broke = false;
       pctx.loop_continued = false;
       pctx.xprop_mode = ActiveXPropMode(pid);
+      const size_t dw_mark = pctx.log.direct_writes.size();
       EvalPureWaveProcess(pctx, proc, layout_cert, plan, /*ff_nba_mode=*/false);
+      if (can_filter_comb)
+        FilterUnchangedSigWrites(state, pctx.log.direct_writes, dw_mark, kUniqueCombWriter);
       if (const auto& werr = parallel_logs[0].worker_error; werr.has_value()) {
         return std::unexpected(werr->second);
       }
@@ -497,6 +506,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
     uint64_t now;
     bool record_branches;
     bool record_cov;
+    bool filter_unchanged;
   };
   WaveCtx wctx{
       .impl = this,
@@ -505,6 +515,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       .now = now,
       .record_branches = record_branches,
       .record_cov = record_cov,
+      .filter_unchanged = can_filter_comb,
   };
 
   auto work = [](void* raw, uint32_t w) {
@@ -540,7 +551,11 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       pctx.loop_broke = false;
       pctx.loop_continued = false;
       pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
+      const size_t dw_mark = pctx.log.direct_writes.size();
       EvalPureWaveProcess(pctx, proc, c->impl->layout_cert, c->impl->plan, /*ff_nba_mode=*/false);
+      if (c->filter_unchanged)
+        c->impl->FilterUnchangedSigWrites(*c->state, pctx.log.direct_writes, dw_mark,
+                                          Kernel::Impl::kUniqueCombWriter);
       if (pctx.log.worker_error.has_value()) {
         break;
       }
@@ -592,6 +607,8 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
       want_parallel && ff_wave.size() >= 2u && total_cost >= kParallelCostCutoff;
   const bool record_branches = WantsBranchDecisions();
   const bool record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr);
+  const bool can_filter_nba = nba_signal_queue.empty() && nba_synch_callbacks.empty() &&
+                              CanFilterParallelUnchangedWrites();
 
   uint32_t active_workers = 1u;
   if (!dispatch_parallel) {
@@ -627,7 +644,10 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
       pctx.loop_broke = false;
       pctx.loop_continued = false;
       pctx.xprop_mode = ActiveXPropMode(pid);
+      const size_t nba_mark = pctx.log.nba_sig_writes.size();
       EvalPureWaveProcess(pctx, proc, layout_cert, plan, /*ff_nba_mode=*/true);
+      if (can_filter_nba)
+        FilterUnchangedSigWrites(state, pctx.log.nba_sig_writes, nba_mark, kUniqueFfWriter);
       if (pctx.log.worker_error.has_value()) {
         break;
       }
@@ -661,6 +681,7 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
       uint64_t now;
       bool record_branches;
       bool record_cov;
+      bool filter_unchanged;
     };
     FfCtx fctx{
         .impl = this,
@@ -669,6 +690,7 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
         .now = now,
         .record_branches = record_branches,
         .record_cov = record_cov,
+        .filter_unchanged = can_filter_nba,
     };
 
     auto work = [](void* raw, uint32_t w) {
@@ -705,7 +727,11 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
         pctx.loop_broke = false;
         pctx.loop_continued = false;
         pctx.xprop_mode = c->impl->ActiveXPropMode(pid);
+        const size_t nba_mark = pctx.log.nba_sig_writes.size();
         EvalPureWaveProcess(pctx, proc, c->impl->layout_cert, c->impl->plan, /*ff_nba_mode=*/true);
+        if (c->filter_unchanged)
+          c->impl->FilterUnchangedSigWrites(*c->state, pctx.log.nba_sig_writes, nba_mark,
+                                            Kernel::Impl::kUniqueFfWriter);
         if (pctx.log.worker_error.has_value()) {
           break;
         }

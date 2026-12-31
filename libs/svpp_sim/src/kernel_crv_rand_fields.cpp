@@ -22,13 +22,6 @@ namespace svpp::sim::detail {
 
 namespace {
 
-[[nodiscard]] bool IsMultiFixedDims(const ir::ClassFieldMeta& fm) noexcept {
-  return fm.unpacked_dims.size() >= 2u &&
-         std::ranges::all_of(fm.unpacked_dims, [](const ir::ClassFieldDim& d) {
-           return d.kind == ir::HvlKind::kDynArray && d.fixed_size > 0u;
-         });
-}
-
 [[nodiscard]] ir::ConstraintExprPtr MkConstI32(int64_t v, SourceLoc loc) {
   return std::make_shared<const ir::ConstraintExpr>(
       ir::ConstraintExpr{.node = ir::CConstExpr{.value = Logic4::FromI64(32u, v, true)},
@@ -500,7 +493,7 @@ std::vector<Logic4> SnapshotCrvArrayField(const HvlHeap& heap, uint32_t dh,
   }
   std::vector<Logic4> elems;
   const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
-  if (IsMultiFixedDims(fm)) {
+  if (IsCrvMultiFixedDims(fm)) {
     auto read_nested = [&](auto& self, uint32_t cur_h, size_t dim_idx) -> void {
       const auto* da = heap.GetDynArray(cur_h);
       if (da == nullptr) {
@@ -554,7 +547,7 @@ void WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
     WriteAssocArrayValues(heap, dh, ew, fm.elem_signed, vals);
     return;
   }
-  if (IsMultiFixedDims(fm)) {
+  if (IsCrvMultiFixedDims(fm)) {
     size_t cursor = 0u;
     auto write_nested = [&](auto& self, uint32_t cur_h, size_t dim_idx) -> void {
       auto* da = heap.GetDynArray(cur_h);

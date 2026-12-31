@@ -36,12 +36,24 @@ bool IsRefParamSlot(const SampleClockScanCtx& ctx, uint32_t slot) noexcept {
   return false;
 }
 
-void CollectObjFieldHistoryTargets(SampleClockScanCtx& ctx, const ir::ObjFieldReadIrExpr& node) {
+void CollectObjFieldTargets(SampleClockScanCtx& ctx, const ir::ObjFieldReadIrExpr& node,
+                            bool record_preponed, bool record_history) {
+  auto add_sig = [&](SignalId sid) {
+    if (!sid.IsValid()) {
+      return;
+    }
+    if (record_preponed) {
+      RecordPreponedSignal(ctx, sid);
+    }
+    if (record_history) {
+      ctx.history_sig_set.insert(sid.raw);
+    }
+  };
   if (!node.clocking_name.empty()) {
     for (const ir::SimClockingBlock& cb : ctx.design.clockings) {
       if (cb.name == node.clocking_name) {
         if (const auto sit = cb.signals.find(node.field_name); sit != cb.signals.end()) {
-          ctx.history_sig_set.insert(sit->second.raw);
+          add_sig(sit->second);
         }
       }
     }
@@ -54,7 +66,7 @@ void CollectObjFieldHistoryTargets(SampleClockScanCtx& ctx, const ir::ObjFieldRe
     for (SignalId sid : ctx.design.scopes[sc_id.Index()].signals) {
       if (sid.Index() < ctx.design.signals.size() &&
           ctx.design.signals[sid.Index()].name == node.field_name) {
-        ctx.history_sig_set.insert(sid.raw);
+        add_sig(sid);
       }
     }
   };
@@ -77,14 +89,25 @@ void CollectObjFieldHistoryTargets(SampleClockScanCtx& ctx, const ir::ObjFieldRe
   for (const ir::SimClassDef& cdef : ctx.design.classes) {
     if (const auto sfit = cdef.static_fields.find(node.field_name);
         sfit != cdef.static_fields.end()) {
-      ctx.history_sig_set.insert(sfit->second.raw);
+      add_sig(sfit->second);
     }
   }
   if (ctx.array_reading_vtable_methods.contains(node.field_name)) {
-    ctx.needs_full_history_signals = true;
-    ctx.needs_full_history_arrays = ctx.needs_full_history_arrays || ctx.has_arrays;
+    if (record_preponed) {
+      ctx.preponed_all_signals = true;
+      ctx.preponed_all_arrays = ctx.preponed_all_arrays || ctx.has_arrays;
+    }
+    if (record_history) {
+      ctx.needs_full_history_signals = true;
+      ctx.needs_full_history_arrays = ctx.needs_full_history_arrays || ctx.has_arrays;
+    }
   } else if (ctx.vtable_method_names.contains(node.field_name)) {
-    ctx.needs_full_history_signals = true;
+    if (record_preponed) {
+      ctx.preponed_all_signals = true;
+    }
+    if (record_history) {
+      ctx.needs_full_history_signals = true;
+    }
   }
 }
 
@@ -205,8 +228,13 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
     if (eff_sampled && ctx.has_arrays) {
       mark_array();
     }
-    if (!ctx.probe_array_mode && st.hist && expr->format_print->array_id.IsValid()) {
-      ctx.history_arr_set.insert(expr->format_print->array_id.raw);
+    if (!ctx.probe_array_mode && expr->format_print->array_id.IsValid()) {
+      if (st.sampled) {
+        ctx.preponed_arr_set.insert(expr->format_print->array_id.raw);
+      }
+      if (st.hist) {
+        ctx.history_arr_set.insert(expr->format_print->array_id.raw);
+      }
     }
   }
   std::visit(
@@ -277,8 +305,13 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
               node.array_target.IsValid()) {
             mark_array();
           }
-          if (!ctx.probe_array_mode && (st.hist || hist_fn) && node.array_target.IsValid()) {
-            ctx.history_arr_set.insert(node.array_target.raw);
+          if (!ctx.probe_array_mode && node.array_target.IsValid()) {
+            if (sub_st.sampled) {
+              ctx.preponed_arr_set.insert(node.array_target.raw);
+            }
+            if (st.hist || hist_fn) {
+              ctx.history_arr_set.insert(node.array_target.raw);
+            }
           }
           for (size_t i = 0; i < node.args.size(); ++i) {
             const bool arg_hist_root =
@@ -290,20 +323,30 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
           }
           ScanOptLvalsSampleClocks(node.arg_lvals, ctx, sub_st);
         } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-          if (!ctx.probe_array_mode && st.hist) {
+          if (!ctx.probe_array_mode && (st.sampled || st.hist)) {
             const SignalId rs = ir::ResolveTemplateSignal(node.signal, ctx.active_sig_map);
             if (rs.IsValid()) {
-              ctx.history_sig_set.insert(rs.raw);
+              if (st.sampled) {
+                RecordPreponedSignal(ctx, rs);
+              }
+              if (st.hist) {
+                ctx.history_sig_set.insert(rs.raw);
+              }
             }
           }
         } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
           if (eff_sampled && ctx.has_arrays) {
             mark_array();
           }
-          if (!ctx.probe_array_mode && st.hist) {
+          if (!ctx.probe_array_mode && (st.sampled || st.hist)) {
             const ArrayId ra = ir::ResolveTemplateArray(node.array, ctx.active_arr_map);
             if (ra.IsValid()) {
-              ctx.history_arr_set.insert(ra.raw);
+              if (st.sampled) {
+                ctx.preponed_arr_set.insert(ra.raw);
+              }
+              if (st.hist) {
+                ctx.history_arr_set.insert(ra.raw);
+              }
             }
           }
           for (const ir::IrExprPtr& idx : node.indices) {
@@ -326,8 +369,8 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
               ctx.array_reading_vtable_methods.contains(node.field_name)) {
             ctx.needs_preponed_arrays = true;
           }
-          if (!ctx.probe_array_mode && st.hist) {
-            CollectObjFieldHistoryTargets(ctx, node);
+          if (!ctx.probe_array_mode && (sub_st.sampled || st.hist)) {
+            CollectObjFieldTargets(ctx, node, sub_st.sampled, st.hist);
           }
           ScanExprSampleClocks(node.obj_expr.get(), ctx, sub_st);
         } else if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
@@ -366,8 +409,11 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
             const bool reads_arr = ctx.has_arrays &&
                                    node.subprogram_id < ctx.sub_reads_array.size() &&
                                    ctx.sub_reads_array[node.subprogram_id];
-            if (st.sampled && reads_arr) {
-              ctx.needs_preponed_arrays = true;
+            if (st.sampled) {
+              if (reads_arr) {
+                ctx.needs_preponed_arrays = true;
+              }
+              ScanSubprogramPreponedBody(node.subprogram_id, ctx, st);
             }
             if (st.hist) {
               ScanSubprogramHistoryBody(node.subprogram_id, ctx, st);
@@ -393,11 +439,13 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
             const bool may_read_arr =
                 ctx.has_arrays && (ctx.array_reading_vtable_methods.contains(node->method) ||
                                    ctx.any_scope_sub_reads_array);
-            if (st.sampled && may_read_arr) {
-              ctx.needs_preponed_arrays = true;
-            }
             if (st.sampled) {
+              if (may_read_arr) {
+                ctx.needs_preponed_arrays = true;
+                ctx.preponed_all_arrays = true;
+              }
               ctx.needs_preponed_hvl_containers = true;
+              ctx.preponed_all_signals = true;
             }
             if (st.hist) {
               ctx.needs_full_history_signals = true;
@@ -421,15 +469,30 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
                node.kind == ir::HvlKind::kAssocArray || node.handle_expr != nullptr)) {
             ctx.needs_preponed_hvl_containers = true;
           }
-          if (!ctx.probe_array_mode && st.hist) {
+          if (!ctx.probe_array_mode && (st.sampled || st.hist)) {
             if (node.handle_sig.IsValid()) {
-              ctx.history_sig_set.insert(node.handle_sig.raw);
+              if (st.sampled) {
+                RecordPreponedSignal(ctx, node.handle_sig);
+              }
+              if (st.hist) {
+                ctx.history_sig_set.insert(node.handle_sig.raw);
+              }
             }
             if (is_ref_slot) {
-              ctx.needs_full_history_signals = true;
+              if (st.sampled) {
+                ctx.preponed_all_signals = true;
+              }
+              if (st.hist) {
+                ctx.needs_full_history_signals = true;
+              }
             }
             if (ctx.has_arrays && is_arr_ref) {
-              ctx.needs_full_history_arrays = true;
+              if (st.sampled) {
+                ctx.preponed_all_arrays = true;
+              }
+              if (st.hist) {
+                ctx.needs_full_history_arrays = true;
+              }
             }
           }
           se(node.handle_expr);
@@ -448,8 +511,13 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
               if (eff_sampled && ctx.has_arrays) {
                 mark_array();
               }
-              if (!ctx.probe_array_mode && st.hist) {
-                ctx.history_arr_set.insert(p.fixed_array.raw);
+              if (!ctx.probe_array_mode) {
+                if (st.sampled) {
+                  ctx.preponed_arr_set.insert(p.fixed_array.raw);
+                }
+                if (st.hist) {
+                  ctx.history_arr_set.insert(p.fixed_array.raw);
+                }
               }
             }
             se(p.expr);
@@ -462,11 +530,21 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
           if (eff_sampled && !ctx.probe_array_mode && !node.fixed_array.IsValid()) {
             ctx.needs_preponed_hvl_containers = true;
           }
-          if (!ctx.probe_array_mode && st.hist) {
+          if (!ctx.probe_array_mode && (st.sampled || st.hist)) {
             if (node.fixed_array.IsValid()) {
-              ctx.history_arr_set.insert(node.fixed_array.raw);
+              if (st.sampled) {
+                ctx.preponed_arr_set.insert(node.fixed_array.raw);
+              }
+              if (st.hist) {
+                ctx.history_arr_set.insert(node.fixed_array.raw);
+              }
             } else if (node.collection_kind == ir::HvlKind::kFixedArrayRef && ctx.has_arrays) {
-              ctx.needs_full_history_arrays = true;
+              if (st.sampled) {
+                ctx.preponed_all_arrays = true;
+              }
+              if (st.hist) {
+                ctx.needs_full_history_arrays = true;
+              }
             }
           }
           se(node.collection_expr);
@@ -489,9 +567,15 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
           if (eff_sampled && ctx.has_arrays && IsRefParamSlot(ctx, node.slot)) {
             mark_array();
           }
-          if (!ctx.probe_array_mode && st.hist && IsRefParamSlot(ctx, node.slot)) {
-            ctx.needs_full_history_signals = true;
-            ctx.needs_full_history_arrays = ctx.needs_full_history_arrays || ctx.has_arrays;
+          if (!ctx.probe_array_mode && (st.sampled || st.hist) && IsRefParamSlot(ctx, node.slot)) {
+            if (st.sampled) {
+              ctx.preponed_all_signals = true;
+              ctx.preponed_all_arrays = ctx.preponed_all_arrays || ctx.has_arrays;
+            }
+            if (st.hist) {
+              ctx.needs_full_history_signals = true;
+              ctx.needs_full_history_arrays = ctx.needs_full_history_arrays || ctx.has_arrays;
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::ConstExpr> ||
                              std::is_same_v<T, ir::StringConstExpr> ||
@@ -506,6 +590,191 @@ void ScanExprSampleClocks(const ir::IrExpr* expr, SampleClockScanCtx& ctx,
         }
       },
       expr->node);
+}
+
+void UniqueWriterScan::WalkLval(const ir::IrLvalue& lv, std::span<const SignalId> sm,
+                                UniqueWriteVec& out, uint8_t w) {
+  std::visit(
+      [&](const auto& nd) {
+        using T = std::decay_t<decltype(nd)>;
+        if constexpr (std::is_same_v<T, ir::SignalLval>) {
+          WalkSig(nd.signal, sm, out, w);
+          if (nd.slice) {
+            WalkExpr(nd.slice->lsb_expr.get(), sm, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
+          for (const ir::IrLvalue& p : nd.parts) {
+            WalkLval(p, sm, out, w);
+          }
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::StreamLval>>) {
+          if (!nd) {
+            return;
+          }
+          WalkExpr(nd->slice_size_expr.get(), sm, out);
+          for (const ir::StreamLvalItem& it : nd->items) {
+            if (it.lval != nullptr) {
+              WalkLval(*it.lval, sm, out, 2u);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ObjFieldLval>>) {
+          if (!nd) {
+            return;
+          }
+          if (!nd->clocking_name.empty() || nd->clocking_skew != 0u || nd->obj_expr == nullptr ||
+              !std::holds_alternative<ir::ThisIrExpr>(nd->obj_expr->node)) {
+            disable_ff_global = true;
+          }
+          WalkExpr(nd->obj_expr.get(), sm, out);
+          if (nd->slice) {
+            WalkExpr(nd->slice->lsb_expr.get(), sm, out);
+          }
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ArrayLval>>) {
+          if (!nd) {
+            return;
+          }
+          for (const ir::IrExprPtr& idx : nd->indices) {
+            WalkExpr(idx.get(), sm, out);
+          }
+          if (nd->slice) {
+            WalkExpr(nd->slice->lsb_expr.get(), sm, out);
+          }
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlIndexLval>>) {
+          if (!nd) {
+            return;
+          }
+          WalkExpr(nd->handle_expr.get(), sm, out);
+          WalkExpr(nd->key_expr.get(), sm, out);
+          if (nd->slice) {
+            WalkExpr(nd->slice->lsb_expr.get(), sm, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::LocalLval>) {
+          if (nd.slice) {
+            WalkExpr(nd.slice->lsb_expr.get(), sm, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ArrayRefLval>) {
+        } else {
+          static_assert(kAlwaysFalse<T>, "Unhandled IrLvalue in UniqueWriterScan");
+        }
+      },
+      lv.target);
+}
+
+void UniqueWriterScan::WalkExpr(const ir::IrExpr* ex, std::span<const SignalId> sm,
+                                UniqueWriteVec& out) {
+  if (ex == nullptr) {
+    return;
+  }
+  auto we = [&](const ir::IrExprPtr& e) { WalkExpr(e.get(), sm, out); };
+  auto wvec = [&](const std::vector<ir::IrExprPtr>& es) {
+    for (const ir::IrExprPtr& e : es) {
+      we(e);
+    }
+  };
+  auto wlvs = [&](const std::vector<std::optional<ir::IrLvalue>>& lvs) {
+    for (const auto& lv : lvs) {
+      if (lv.has_value()) {
+        WalkLval(*lv, sm, out, 2u);
+      }
+    }
+  };
+  std::visit(
+      [&](const auto& nd) {
+        using T = std::decay_t<decltype(nd)>;
+        if constexpr (std::is_same_v<T, ir::AssignmentIrExpr>) {
+          if (nd.lhs != nullptr) {
+            WalkLval(*nd.lhs, sm, out, 2u);
+          }
+          we(nd.rhs);
+        } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
+          if (nd.incdec_lval != nullptr) {
+            WalkLval(*nd.incdec_lval, sm, out, 2u);
+          }
+          we(nd.operand);
+        } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
+          we(nd.lhs);
+          we(nd.rhs);
+        } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
+          we(nd.cond);
+          we(nd.then_expr);
+          we(nd.else_expr);
+        } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr>) {
+          wvec(nd.parts);
+        } else if constexpr (std::is_same_v<T, ir::ReplicateIrExpr>) {
+          we(nd.dyn_count);
+          wvec(nd.parts);
+        } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
+          we(nd.base);
+          we(nd.lsb_expr);
+        } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
+          we(nd.operand);
+        } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
+          wvec(nd.indices);
+        } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr> ||
+                             std::is_same_v<T, ir::FuncCallIrExpr>) {
+          wlvs(nd.arg_lvals);
+          wvec(nd.args);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlNewIrExpr>>) {
+          if (nd != nullptr) {
+            we(nd->size_or_bound);
+            wvec(nd->args);
+          }
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrExpr>>) {
+          if (nd != nullptr) {
+            we(nd->receiver);
+            wlvs(nd->arg_lvals);
+            wvec(nd->args);
+          }
+        } else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>) {
+          we(nd.handle_expr);
+          we(nd.key_expr);
+        } else if constexpr (std::is_same_v<T, ir::ObjFieldReadIrExpr> ||
+                             std::is_same_v<T, ir::CrvModeIrExpr>) {
+          we(nd.obj_expr);
+        } else if constexpr (std::is_same_v<T, ir::ScopeArrayIndexIrExpr>) {
+          we(nd.index_expr);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::RandomizeIrExpr>>) {
+          if (nd != nullptr) {
+            for (const ir::IrLvalue& lv : nd->std_targets) {
+              WalkLval(lv, sm, out, 2u);
+            }
+            we(nd->receiver);
+            for (const auto& [nm, ce] : nd->captured_state) {
+              (void)nm;
+              we(ce);
+            }
+          }
+        } else if constexpr (std::is_same_v<T, ir::StreamIrExpr>) {
+          we(nd.slice_size_expr);
+          for (const ir::StreamIrItem& it : nd.items) {
+            we(it.expr);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrExpr>) {
+          we(nd.collection_expr);
+          we(nd.with_expr);
+        } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::CollectionLitIrExpr>>) {
+          if (nd != nullptr) {
+            wvec(nd->elems);
+          }
+        } else if constexpr (std::is_same_v<T, ir::InsideIrExpr>) {
+          we(nd.value);
+          for (const ir::InsideIrRange& rg : nd.ranges) {
+            we(rg.low);
+            we(rg.high);
+          }
+        } else if constexpr (std::is_same_v<T, ir::ConstExpr> ||
+                             std::is_same_v<T, ir::StringConstExpr> ||
+                             std::is_same_v<T, ir::SignalReadExpr> ||
+                             std::is_same_v<T, ir::LocalReadExpr> ||
+                             std::is_same_v<T, ir::ThisIrExpr> ||
+                             std::is_same_v<T, ir::NullIrExpr> ||
+                             std::is_same_v<T, ir::DollarIrExpr> ||
+                             std::is_same_v<T, ir::ScopeHandleIrExpr> ||
+                             std::is_same_v<T, ir::CovTypeQueryIrExpr>) {
+        } else {
+          static_assert(kAlwaysFalse<T>, "Unhandled IrExpr in UniqueWriterScan");
+        }
+      },
+      ex->node);
 }
 
 }  // namespace svpp::sim::detail
