@@ -399,7 +399,8 @@ std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
     const std::vector<std::pair<std::string, VarInfo>>& active_rand_scalars,
     const std::vector<std::pair<std::string, std::vector<VarInfo>>>& active_rand_arrays,
     const crave::VariableGenerator& var_gen, std::mt19937& active_rng,
-    std::vector<crave::SolverPtr>* warm_solvers, CrvProfileStats* profile) {
+    std::vector<crave::SolverPtr>* warm_solvers, CrvProfileStats* profile,
+    const std::unordered_map<int, VarInfo>* guarded_dist_refs) {
   std::unordered_map<int, Logic4> overrides;
   std::unordered_map<int, VarInfo> active_by_id;
   for (const auto& [name, vi] : active_rand_scalars) {
@@ -434,12 +435,32 @@ std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
   for (size_t pidx = 0u; pidx < partitions.size(); ++pidx) {
     const crave::ConstraintPartition& cp = partitions[pidx];
     bool has_dist_ref = false;
+    bool has_unguarded_dist_ref = false;
     std::vector<VarInfo> pinned_vars;
     std::vector<VarInfo> free_vars;
+    std::vector<VarInfo> dist_target_free_vars;
+    std::unordered_set<int> dist_target_ids;
+    for (const int vid : cp.supportSet()) {
+      if (const auto dit = vcon.dist_ref_to_var_map.find(vid);
+          dit != vcon.dist_ref_to_var_map.end()) {
+        has_dist_ref = true;
+        dist_target_ids.insert(dit->second);
+        if (guarded_dist_refs != nullptr) {
+          if (const auto git = guarded_dist_refs->find(vid); git != guarded_dist_refs->end()) {
+            pinned_vars.push_back(git->second);
+            continue;
+          }
+        }
+        has_unguarded_dist_ref = true;
+        break;
+      }
+    }
+    if (has_unguarded_dist_ref) {
+      continue;
+    }
     for (const int vid : cp.supportSet()) {
       if (vcon.dist_ref_to_var_map.contains(vid)) {
-        has_dist_ref = true;
-        break;
+        continue;
       }
       const auto ait = active_by_id.find(vid);
       if (ait == active_by_id.end()) {
@@ -447,11 +468,14 @@ std::unordered_map<int, Logic4> CanonicalizeMultiVarZ3Partitions(
       }
       if (ait->second.is_randc || ordered_before_ids.contains(vid)) {
         pinned_vars.push_back(ait->second);
+      } else if (has_dist_ref && dist_target_ids.contains(vid)) {
+        dist_target_free_vars.push_back(ait->second);
       } else {
         free_vars.push_back(ait->second);
       }
     }
-    if (has_dist_ref || free_vars.empty()) {
+    free_vars.insert(free_vars.end(), dist_target_free_vars.begin(), dist_target_free_vars.end());
+    if (free_vars.empty()) {
       continue;
     }
     // Fast-path: truly unconstrained single-variable partition containing only the synthetic

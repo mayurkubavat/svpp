@@ -170,59 +170,6 @@ namespace {
 // Fast-unique domain extraction helpers
 // -----------------------------------------------------------------------------
 
-void CollectItemNonSizeRefs(const ir::ConstraintItem& item, std::unordered_set<std::string>& out) {
-  auto sub_e = [&](const ir::ConstraintExprPtr& p) {
-    if (p) {
-      CollectExprNonSizeRefs(*p, out);
-    }
-  };
-  auto sub_i = [&](const std::vector<ir::ConstraintItem>& items) {
-    for (const ir::ConstraintItem& s : items) {
-      CollectItemNonSizeRefs(s, out);
-    }
-  };
-  std::visit(
-      [&](const auto& node) {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
-          sub_e(node.expr);
-        } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
-          sub_e(node.target);
-          for (const ir::DistItemIR& di : node.items) {
-            sub_e(di.low);
-            sub_e(di.high);
-            sub_e(di.weight);
-          }
-        } else if constexpr (std::is_same_v<T, ir::SolveOrderItem>) {
-          out.insert(node.before.begin(), node.before.end());
-          out.insert(node.after.begin(), node.after.end());
-          for (const auto& e : node.before_exprs) {
-            sub_e(e);
-          }
-          for (const auto& e : node.after_exprs) {
-            sub_e(e);
-          }
-        } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
-          sub_e(node.cond);
-          sub_i(node.body);
-        } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
-          sub_e(node.cond);
-          sub_i(node.then_body);
-          sub_i(node.else_body);
-        } else if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
-          for (const auto& t : node.targets) {
-            sub_e(t);
-          }
-        } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
-          if (!node.array_name.starts_with("__fixed:")) {
-            out.insert(node.array_name);
-          }
-          sub_i(node.body);
-        }
-      },
-      item.node);
-}
-
 struct FastUniqueCand {
   FastUniqueArraySpec spec;
   bool has_unique = false;
@@ -525,9 +472,15 @@ FastUniqueArrayPlan PlanFastUniqueArrays(
     return plan;
   }
 
+  std::vector<std::string> cand_names;
+  cand_names.reserve(cands.size());
+  for (const auto& [k, _] : cands) {
+    cand_names.push_back(k);
+  }
+
   auto disqualify_item = [&](const ir::ConstraintItem& item) {
     std::unordered_set<std::string> refs;
-    CollectItemNonSizeRefs(item, refs);
+    CollectItemNonSizeRefs(item, refs, &cand_names);
     for (const std::string& rn : refs) {
       if (const auto cit = cands.find(rn); cit != cands.end()) {
         cit->second.disqualified = true;
@@ -561,7 +514,7 @@ FastUniqueArrayPlan PlanFastUniqueArrays(
         continue;
       }
       if (const auto* fe = std::get_if<ir::ForeachConstraintItem>(&item.node);
-          fe != nullptr && !fe->body.empty()) {
+          fe != nullptr && fe->outer_hops.empty() && !fe->body.empty()) {
         const ForeachIterRange rng = ResolveForeachRange(fe->array_name, array_sizes);
         std::string target_arr;
         FastDomainIntervals combined_dom;

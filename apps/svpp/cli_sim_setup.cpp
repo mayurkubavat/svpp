@@ -69,16 +69,23 @@ svpp::Status BootstrapCliSimSession(svpp::ir::SimDesign& design, const ParsedInp
 #endif
   }
 
-  if (!in.sv_libs.empty()) {
+  const bool has_dpi_imports =
+      std::ranges::any_of(design.subprograms, [](const auto& s) { return s.is_dpi_import; });
+  if (!in.sv_libs.empty() || has_dpi_imports) {
     for (const auto& root : in.sv_roots) {
       out.dpi.AddSearchRoot(root);
     }
     if (in.cli_cwd.has_value()) {
       out.dpi.AddSearchRoot(*in.cli_cwd);
     }
-    SVPP_RETURN_IF_ERROR(out.dpi.PrepareExportStubs(design));
-    for (const auto& lib : in.sv_libs) {
-      SVPP_RETURN_IF_ERROR(out.dpi.LoadLibrary(lib));
+    if (!in.sv_libs.empty()) {
+      // Ensure `vpi_*` C ABI symbols remain exported before loading `-sv_lib` libraries
+      // that may invoke VPI routines alongside DPI-C functions.
+      svpp::vpi::RetainVpiAbiSymbols();
+      SVPP_RETURN_IF_ERROR(out.dpi.PrepareExportStubs(design));
+      for (const auto& lib : in.sv_libs) {
+        SVPP_RETURN_IF_ERROR(out.dpi.LoadLibrary(lib));
+      }
     }
     out.dpi.Attach(design, *out.kernel);
   }
@@ -112,7 +119,7 @@ svpp::Status BootstrapCliSimSession(svpp::ir::SimDesign& design, const ParsedInp
     }
   }
 
-  if (bopts.attach_vpi_session && !in.vpi_libs.empty()) {
+  if (bopts.attach_vpi_session && (!in.vpi_libs.empty() || !in.sv_libs.empty())) {
     out.vpi = std::make_unique<svpp::vpi::VpiSession>(design, *out.kernel);
     out.vpi->SetProductVersion(std::string(kSvppVersion));
     out.vpi->SetVlogArgs(run_opts.raw_argv);
@@ -135,7 +142,7 @@ svpp::Result<svpp::sim::RunResult> RunWithOptionalVpi(svpp::ir::SimDesign& desig
                                                       const ParsedInputs& in, int argc, char** argv,
                                                       std::string& vpi_log_out) {
   vpi_log_out.clear();
-  if (in.vpi_libs.empty()) {
+  if (in.vpi_libs.empty() && in.sv_libs.empty()) {
     return kernel.Run();
   }
   std::vector<std::string> vlog_args;
@@ -178,7 +185,7 @@ int RunCliInteractiveSession(svpp::ir::SimDesign& design, CliSimSession& sess,
   } else {
     sess.kernel->SetPhaseHook(&db_rec);
   }
-  if (!in.vpi_libs.empty()) {
+  if (sess.vpi == nullptr && (!in.vpi_libs.empty() || !in.sv_libs.empty())) {
     sess.vpi = std::make_unique<svpp::vpi::VpiSession>(design, *sess.kernel);
     sess.vpi->SetProductVersion(std::string(kSvppVersion));
     sess.vpi->SetVlogArgs(run_opts.raw_argv);

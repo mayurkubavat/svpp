@@ -4,6 +4,7 @@ add_library(svpp_crave STATIC
   src/crave_template_cache.cpp
   src/crave_expr.cpp
   src/crave_loop.cpp
+  src/crave_indexed_path.cpp
   src/crave_lower.cpp
   src/crave_dynarray.cpp
   src/crave_unsat.cpp

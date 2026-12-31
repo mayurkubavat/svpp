@@ -66,8 +66,18 @@ void CollectExprVarNames(const ir::ConstraintExpr& expr,
           if (rand_names.contains(node.array_name)) {
             out_vars.insert(node.array_name);
           }
-          if (!node.field_suffix.empty()) {
-            // Also record object-array field reference `arr.<field>` or matching prefixed rand var.
+          if (!node.outer_hops.empty()) {
+            for (const std::string& rn : rand_names) {
+              if (MatchOuterHopsFieldName(rn, node.outer_hops, node.field_suffix)) {
+                out_vars.insert(rn);
+              }
+            }
+            for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+              if (hop.index) {
+                CollectExprVarNames(*hop.index, rand_names, bound_iters, out_vars);
+              }
+            }
+          } else if (!node.field_suffix.empty()) {
             const std::string pfx_prefix = fmt::format("{}__elem_", node.array_name);
             const std::string sfx_dot = fmt::format(".{}", node.field_suffix);
             for (const std::string& rn : rand_names) {
@@ -82,6 +92,18 @@ void CollectExprVarNames(const ir::ConstraintExpr& expr,
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
           if (rand_names.contains(node.array_name)) {
             out_vars.insert(node.array_name);
+          }
+          for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+            if (hop.index) {
+              CollectExprVarNames(*hop.index, rand_names, bound_iters, out_vars);
+            }
+          }
+          if (!node.outer_hops.empty()) {
+            for (const std::string& rn : rand_names) {
+              if (MatchOuterHopsFieldName(rn, node.outer_hops)) {
+                out_vars.insert(rn);
+              }
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
           if (rand_names.contains(node.array_name)) {
@@ -224,6 +246,18 @@ void CollectItemVarNames(const ir::ConstraintItem& item,
           if (rand_names.contains(node.array_name)) {
             out_vars.insert(node.array_name);
           }
+          if (!node.outer_hops.empty()) {
+            for (const std::string& rn : rand_names) {
+              if (MatchOuterHopsFieldName(rn, node.outer_hops)) {
+                out_vars.insert(rn);
+              }
+            }
+            for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+              if (hop.index) {
+                CollectExprVarNames(*hop.index, rand_names, bound_iters, out_vars);
+              }
+            }
+          }
           auto next_iters = bound_iters;
           next_iters.insert(node.iter_var);
           for (const ir::ConstraintItem& sub : node.body) {
@@ -285,7 +319,14 @@ void CollectAllExprFieldRefs(const ir::ConstraintExpr& expr,
           if (!bound_iters.contains(node.array_name)) {
             out_names.insert(node.array_name);
           }
-          if (!node.field_suffix.empty()) {
+          if (!node.outer_hops.empty()) {
+            CollectOuterHopsReferencedFields(node.outer_hops, node.field_suffix, fields, out_names);
+            for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+              if (hop.index) {
+                CollectAllExprFieldRefs(*hop.index, fields, bound_iters, out_names);
+              }
+            }
+          } else if (!node.field_suffix.empty()) {
             const std::string pfx = fmt::format("{}__elem_", node.array_name);
             const std::string sfx = fmt::format(".{}", node.field_suffix);
             for (const ir::RandFieldDecl& f : fields) {
@@ -300,6 +341,14 @@ void CollectAllExprFieldRefs(const ir::ConstraintExpr& expr,
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
           if (!bound_iters.contains(node.array_name)) {
             out_names.insert(node.array_name);
+          }
+          if (!node.outer_hops.empty()) {
+            CollectOuterHopsReferencedFields(node.outer_hops, {}, fields, out_names);
+            for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+              if (hop.index) {
+                CollectAllExprFieldRefs(*hop.index, fields, bound_iters, out_names);
+              }
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
           if (!bound_iters.contains(node.array_name)) {
@@ -461,6 +510,14 @@ void CollectAllItemFieldRefs(const ir::ConstraintItem& item,
         } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
           if (!node.array_name.starts_with("__fixed:") && !bound_iters.contains(node.array_name)) {
             out_names.insert(node.array_name);
+          }
+          if (!node.outer_hops.empty()) {
+            CollectOuterHopsReferencedFields(node.outer_hops, {}, fields, out_names);
+            for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+              if (hop.index) {
+                CollectAllExprFieldRefs(*hop.index, fields, bound_iters, out_names);
+              }
+            }
           }
           auto next_iters = bound_iters;
           if (!node.iter_var.empty()) {

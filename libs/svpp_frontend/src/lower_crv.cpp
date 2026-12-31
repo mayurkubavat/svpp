@@ -412,6 +412,18 @@ Result<ir::ConstraintItem> Lowerer::LowerConstraintItem(
                                                       pkg_ctx, iter_vars, captures));
             body.push_back(std::move(sub_ir));
           }
+          if (!resolved_from_expr && node.array_expr != nullptr) {
+            auto lower_outer_idx = [&](const lang::Expr& e) {
+              return LowerConstraintExpr(e, target_cls, adhoc_fields, sidx, fb, pkg_ctx,
+                                         iter_guard.prev, captures);
+            };
+            if (auto idx_fe = TryLowerCrvIndexedForeach(*node.array_expr, vars, body, target_cls,
+                                                        design_.classes, class_field_types_,
+                                                        lower_outer_idx, item.loc);
+                idx_fe.has_value()) {
+              return std::move(*idx_fe);
+            }
+          }
           if (vars.empty())
             return ir::ConstraintItem{
                 .node = ir::ForeachConstraintItem{.array_name = arr_name, .body = std::move(body)},

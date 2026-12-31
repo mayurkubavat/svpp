@@ -40,12 +40,37 @@ namespace {
 
 ir::ConstraintExprPtr CloneConstraintExprWithPrefix(
     const ir::ConstraintExprPtr& expr, std::string_view prefix,
+    const std::unordered_set<std::string>& bound_iters);
+
+std::vector<ir::CIndexedPathHop> CloneOuterHopsWithPrefix(
+    const std::vector<ir::CIndexedPathHop>& hops, std::string_view prefix,
+    const std::unordered_set<std::string>& bound_iters) {
+  std::vector<ir::CIndexedPathHop> out;
+  out.reserve(hops.size());
+  for (size_t i = 0u; i < hops.size(); ++i) {
+    std::string arr = hops[i].array_name;
+    if (i == 0u && !bound_iters.contains(arr) && !arr.starts_with("__cap_") &&
+        !arr.starts_with("__svpp_static_sig_")) {
+      arr = fmt::format("{}.{}", prefix, arr);
+    }
+    out.push_back(ir::CIndexedPathHop{
+        .array_name = std::move(arr),
+        .index = CloneConstraintExprWithPrefix(hops[i].index, prefix, bound_iters),
+        .member_suffix = hops[i].member_suffix,
+    });
+  }
+  return out;
+}
+
+ir::ConstraintExprPtr CloneConstraintExprWithPrefix(
+    const ir::ConstraintExprPtr& expr, std::string_view prefix,
     const std::unordered_set<std::string>& bound_iters) {
   if (!expr) {
     return nullptr;
   }
   auto prefix_name = [&](const std::string& name) -> std::string {
-    if (bound_iters.contains(name) || name.starts_with("__cap_")) {
+    if (bound_iters.contains(name) || name.starts_with("__cap_") ||
+        name.starts_with("__svpp_static_sig_")) {
       return name;
     }
     return fmt::format("{}.{}", prefix, name);
@@ -68,9 +93,13 @@ ir::ConstraintExprPtr CloneConstraintExprWithPrefix(
               .elem_width = node.elem_width,
               .elem_signed = node.elem_signed,
               .field_suffix = node.field_suffix,
+              .outer_hops = CloneOuterHopsWithPrefix(node.outer_hops, prefix, bound_iters),
           };
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
-          return ir::CArraySizeExpr{.array_name = prefix_name(node.array_name)};
+          return ir::CArraySizeExpr{
+              .array_name = prefix_name(node.array_name),
+              .outer_hops = CloneOuterHopsWithPrefix(node.outer_hops, prefix, bound_iters),
+          };
         } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
           auto next_iters = bound_iters;
           if (!node.item_var.empty()) {
@@ -173,7 +202,8 @@ ir::ConstraintItem CloneConstraintItemWithPrefix(
     const ir::ConstraintItem& item, std::string_view prefix,
     const std::unordered_set<std::string>& bound_iters) {
   auto prefix_name = [&](const std::string& name) -> std::string {
-    if (bound_iters.contains(name) || name.starts_with("__cap_")) {
+    if (bound_iters.contains(name) || name.starts_with("__cap_") ||
+        name.starts_with("__svpp_static_sig_")) {
       return name;
     }
     return fmt::format("{}.{}", prefix, name);
@@ -252,6 +282,7 @@ ir::ConstraintItem CloneConstraintItemWithPrefix(
           fe.array_name = node.array_name.starts_with("__fixed:") ? node.array_name
                                                                   : prefix_name(node.array_name);
           fe.iter_var = node.iter_var;
+          fe.outer_hops = CloneOuterHopsWithPrefix(node.outer_hops, prefix, bound_iters);
           auto next_iters = bound_iters;
           next_iters.insert(node.iter_var);
           fe.body.reserve(node.body.size());

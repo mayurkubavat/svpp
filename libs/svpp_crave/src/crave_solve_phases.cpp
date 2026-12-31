@@ -745,7 +745,7 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizesOnce(
       canonical_overrides = CanonicalizeMultiVarZ3Partitions(
           vcon, vargen_parts, used_solve_order ? solve_order : empty_order, outcome.inactive_softs,
           active_rand_scalars, active_rand_arrays, *active_gen, active_rng,
-          /*warm_solvers=*/nullptr, prof_ptr);
+          /*warm_solvers=*/nullptr, prof_ptr, &lc.guarded_dist_refs);
     }
   }
   outcome.sat = true;

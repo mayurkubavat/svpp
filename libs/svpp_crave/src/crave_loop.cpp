@@ -264,11 +264,9 @@ std::optional<int64_t> TryEvalConstI64(
           }
           return std::nullopt;
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
-          if (const auto it = array_sizes.find(node.array_name); it != array_sizes.end()) {
-            if (it->second > static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
-              return std::nullopt;
-            }
-            return static_cast<int64_t>(it->second);
+          const auto sz = TryEvalArraySizeConst(node, state_values, iter_env, array_sizes, active_vars);
+          if (sz.has_value() && *sz <= static_cast<size_t>(std::numeric_limits<int64_t>::max())) {
+            return static_cast<int64_t>(*sz);
           }
           return std::nullopt;
         } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
@@ -538,10 +536,8 @@ std::optional<uint64_t> TryEvalConstU64(
           const auto sit = state_values.find(node.name);
           return (sit != state_values.end()) ? logic_to_u64(sit->second) : std::nullopt;
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
-          const auto it = array_sizes.find(node.array_name);
-          return (it != array_sizes.end())
-                     ? std::optional<uint64_t>(static_cast<uint64_t>(it->second))
-                     : std::nullopt;
+          const auto sz = TryEvalArraySizeConst(node, state_values, iter_env, array_sizes, active_vars);
+          return sz.has_value() ? std::optional<uint64_t>(static_cast<uint64_t>(*sz)) : std::nullopt;
         } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
           const auto v = node.operand ? eval(*node.operand) : std::nullopt;
           if (!v.has_value()) {

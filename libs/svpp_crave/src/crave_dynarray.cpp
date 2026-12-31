@@ -51,7 +51,26 @@ constexpr uint32_t kHardDynArraySizeCap = 4096u;
           if (dyn_arrays.contains(node.array_name)) {
             return true;
           }
+          if (!node.outer_hops.empty()) {
+            for (const std::string& d : dyn_arrays) {
+              if (MatchOuterHopsFieldName(d, node.outer_hops)) {
+                return true;
+              }
+            }
+            for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+              if (hop.index && ExprRefsDynArrayElem(*hop.index, dyn_arrays)) {
+                return true;
+              }
+            }
+          }
           return node.index && ExprRefsDynArrayElem(*node.index, dyn_arrays);
+        } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
+          for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+            if (hop.index && ExprRefsDynArrayElem(*hop.index, dyn_arrays)) {
+              return true;
+            }
+          }
+          return false;
         } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
           if (dyn_arrays.contains(node.array_name)) {
             return true;
@@ -151,7 +170,8 @@ struct SizeScopeEntry {
 };
 
 /// @brief Walks `expr` collecting `.size()` refs, scalar variable refs, and bounded constants.
-void CollectSizeScopeExpr(const ir::ConstraintExpr& expr, SizeScopeEntry& out) {
+void CollectSizeScopeExpr(const ir::ConstraintExpr& expr, SizeScopeEntry& out,
+                          const std::unordered_set<std::string>* candidate_dyn_arrays) {
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
@@ -162,77 +182,97 @@ void CollectSizeScopeExpr(const ir::ConstraintExpr& expr, SizeScopeEntry& out) {
         } else if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
           out.scalar_vars.insert(node.name);
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
-          out.size_arrays.insert(node.array_name);
+          if (node.outer_hops.empty()) {
+            out.size_arrays.insert(node.array_name);
+          } else {
+            if (candidate_dyn_arrays != nullptr) {
+              for (const std::string& cand : *candidate_dyn_arrays) {
+                if (MatchOuterHopsFieldName(cand, node.outer_hops)) {
+                  out.size_arrays.insert(cand);
+                }
+              }
+            }
+            for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+              if (hop.index) {
+                CollectSizeScopeExpr(*hop.index, out, candidate_dyn_arrays);
+              }
+            }
+          }
         } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
           out.scalar_vars.insert(node.array_name);
           if (node.with_expr) {
-            CollectSizeScopeExpr(*node.with_expr, out);
+            CollectSizeScopeExpr(*node.with_expr, out, candidate_dyn_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
           out.scalar_vars.insert(node.array_name);
           if (node.index) {
-            CollectSizeScopeExpr(*node.index, out);
+            CollectSizeScopeExpr(*node.index, out, candidate_dyn_arrays);
+          }
+          for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+            if (hop.index) {
+              CollectSizeScopeExpr(*hop.index, out, candidate_dyn_arrays);
+            }
           }
         } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
           if (node.operand) {
-            CollectSizeScopeExpr(*node.operand, out);
+            CollectSizeScopeExpr(*node.operand, out, candidate_dyn_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
           if (node.lhs) {
-            CollectSizeScopeExpr(*node.lhs, out);
+            CollectSizeScopeExpr(*node.lhs, out, candidate_dyn_arrays);
           }
           if (node.rhs) {
-            CollectSizeScopeExpr(*node.rhs, out);
+            CollectSizeScopeExpr(*node.rhs, out, candidate_dyn_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
           if (node.cond) {
-            CollectSizeScopeExpr(*node.cond, out);
+            CollectSizeScopeExpr(*node.cond, out, candidate_dyn_arrays);
           }
           if (node.then_expr) {
-            CollectSizeScopeExpr(*node.then_expr, out);
+            CollectSizeScopeExpr(*node.then_expr, out, candidate_dyn_arrays);
           }
           if (node.else_expr) {
-            CollectSizeScopeExpr(*node.else_expr, out);
+            CollectSizeScopeExpr(*node.else_expr, out, candidate_dyn_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
           if (node.base) {
-            CollectSizeScopeExpr(*node.base, out);
+            CollectSizeScopeExpr(*node.base, out, candidate_dyn_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
           if (node.operand) {
-            CollectSizeScopeExpr(*node.operand, out);
+            CollectSizeScopeExpr(*node.operand, out, candidate_dyn_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
           if (node.arg) {
-            CollectSizeScopeExpr(*node.arg, out);
+            CollectSizeScopeExpr(*node.arg, out, candidate_dyn_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
           if (node.value) {
-            CollectSizeScopeExpr(*node.value, out);
+            CollectSizeScopeExpr(*node.value, out, candidate_dyn_arrays);
           }
           for (const ir::CInsideRange& r : node.ranges) {
             if (r.low) {
-              CollectSizeScopeExpr(*r.low, out);
+              CollectSizeScopeExpr(*r.low, out, candidate_dyn_arrays);
             }
             if (r.high) {
-              CollectSizeScopeExpr(*r.high, out);
+              CollectSizeScopeExpr(*r.high, out, candidate_dyn_arrays);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
           if (node.init_expr) {
-            CollectSizeScopeExpr(*node.init_expr, out);
+            CollectSizeScopeExpr(*node.init_expr, out, candidate_dyn_arrays);
           }
           if (node.limit_expr) {
-            CollectSizeScopeExpr(*node.limit_expr, out);
+            CollectSizeScopeExpr(*node.limit_expr, out, candidate_dyn_arrays);
           }
           if (node.step_expr) {
-            CollectSizeScopeExpr(*node.step_expr, out);
+            CollectSizeScopeExpr(*node.step_expr, out, candidate_dyn_arrays);
           }
           if (node.init_acc) {
-            CollectSizeScopeExpr(*node.init_acc, out);
+            CollectSizeScopeExpr(*node.init_acc, out, candidate_dyn_arrays);
           }
           if (node.body_expr) {
-            CollectSizeScopeExpr(*node.body_expr, out);
+            CollectSizeScopeExpr(*node.body_expr, out, candidate_dyn_arrays);
           }
         }
       },
@@ -241,61 +281,62 @@ void CollectSizeScopeExpr(const ir::ConstraintExpr& expr, SizeScopeEntry& out) {
 
 /// @brief Flattens a constraint item into atomic `SizeScopeEntry` records (preserving guard deps).
 void CollectSizeScopeItem(const ir::ConstraintItem& item, const SizeScopeEntry& guard_ctx,
-                          std::vector<SizeScopeEntry>& out_entries) {
+                          std::vector<SizeScopeEntry>& out_entries,
+                          const std::unordered_set<std::string>* candidate_dyn_arrays) {
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
           SizeScopeEntry e = guard_ctx;
           if (node.expr) {
-            CollectSizeScopeExpr(*node.expr, e);
+            CollectSizeScopeExpr(*node.expr, e, candidate_dyn_arrays);
           }
           out_entries.push_back(std::move(e));
         } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
           SizeScopeEntry e = guard_ctx;
           if (node.target) {
-            CollectSizeScopeExpr(*node.target, e);
+            CollectSizeScopeExpr(*node.target, e, candidate_dyn_arrays);
           }
           for (const ir::DistItemIR& di : node.items) {
             if (di.low) {
-              CollectSizeScopeExpr(*di.low, e);
+              CollectSizeScopeExpr(*di.low, e, candidate_dyn_arrays);
             }
             if (di.high) {
-              CollectSizeScopeExpr(*di.high, e);
+              CollectSizeScopeExpr(*di.high, e, candidate_dyn_arrays);
             }
             if (di.weight) {
-              CollectSizeScopeExpr(*di.weight, e);
+              CollectSizeScopeExpr(*di.weight, e, candidate_dyn_arrays);
             }
           }
           out_entries.push_back(std::move(e));
         } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
           SizeScopeEntry next_g = guard_ctx;
           if (node.cond) {
-            CollectSizeScopeExpr(*node.cond, next_g);
+            CollectSizeScopeExpr(*node.cond, next_g, candidate_dyn_arrays);
           }
           for (const ir::ConstraintItem& sub : node.body) {
-            CollectSizeScopeItem(sub, next_g, out_entries);
+            CollectSizeScopeItem(sub, next_g, out_entries, candidate_dyn_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
           SizeScopeEntry next_g = guard_ctx;
           if (node.cond) {
-            CollectSizeScopeExpr(*node.cond, next_g);
+            CollectSizeScopeExpr(*node.cond, next_g, candidate_dyn_arrays);
           }
           for (const ir::ConstraintItem& sub : node.then_body) {
-            CollectSizeScopeItem(sub, next_g, out_entries);
+            CollectSizeScopeItem(sub, next_g, out_entries, candidate_dyn_arrays);
           }
           for (const ir::ConstraintItem& sub : node.else_body) {
-            CollectSizeScopeItem(sub, next_g, out_entries);
+            CollectSizeScopeItem(sub, next_g, out_entries, candidate_dyn_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
           for (const ir::ConstraintItem& sub : node.body) {
-            CollectSizeScopeItem(sub, guard_ctx, out_entries);
+            CollectSizeScopeItem(sub, guard_ctx, out_entries, candidate_dyn_arrays);
           }
         } else if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
           SizeScopeEntry e = guard_ctx;
           for (const ir::ConstraintExprPtr& t : node.targets) {
             if (t) {
-              CollectSizeScopeExpr(*t, e);
+              CollectSizeScopeExpr(*t, e, candidate_dyn_arrays);
             }
           }
           out_entries.push_back(std::move(e));
@@ -303,12 +344,12 @@ void CollectSizeScopeItem(const ir::ConstraintItem& item, const SizeScopeEntry& 
           SizeScopeEntry e = guard_ctx;
           for (const ir::ConstraintExprPtr& ex : node.before_exprs) {
             if (ex) {
-              CollectSizeScopeExpr(*ex, e);
+              CollectSizeScopeExpr(*ex, e, candidate_dyn_arrays);
             }
           }
           for (const ir::ConstraintExprPtr& ex : node.after_exprs) {
             if (ex) {
-              CollectSizeScopeExpr(*ex, e);
+              CollectSizeScopeExpr(*ex, e, candidate_dyn_arrays);
             }
           }
           out_entries.push_back(std::move(e));
@@ -322,23 +363,9 @@ void CollectSizeScopeItem(const ir::ConstraintItem& item, const SizeScopeEntry& 
 std::unordered_set<std::string> CollectSizeConstrainedDynArrays(
     const std::vector<ir::RandFieldDecl>& fields,
     const std::vector<const ir::ConstraintBlockIR*>& blocks, const sim::SolveRequest& req) {
-  std::vector<SizeScopeEntry> entries;
-  const SizeScopeEntry empty_guard;
-  for (const ir::ConstraintBlockIR* blk : blocks) {
-    if (blk == nullptr) {
-      continue;
-    }
-    for (const ir::ConstraintItem& item : blk->items) {
-      CollectSizeScopeItem(item, empty_guard, entries);
-    }
-  }
-  std::unordered_set<std::string> size_refs;
-  for (const SizeScopeEntry& e : entries) {
-    size_refs.insert(e.size_arrays.begin(), e.size_arrays.end());
-  }
-  std::unordered_set<std::string> result;
+  std::unordered_set<std::string> candidate_dyn;
   for (const ir::RandFieldDecl& f : fields) {
-    if (!f.is_array || !f.is_dynamic_array || !size_refs.contains(f.name)) {
+    if (!f.is_array || !f.is_dynamic_array) {
       continue;
     }
     bool effective_rand = (f.qual != ir::RandQualifier::kNone);
@@ -346,7 +373,28 @@ std::unordered_set<std::string> CollectSizeConstrainedDynArrays(
       effective_rand = effective_rand && mit->second;
     }
     if (effective_rand) {
-      result.insert(f.name);
+      candidate_dyn.insert(f.name);
+    }
+  }
+  if (candidate_dyn.empty()) {
+    return {};
+  }
+  std::vector<SizeScopeEntry> entries;
+  const SizeScopeEntry empty_guard;
+  for (const ir::ConstraintBlockIR* blk : blocks) {
+    if (blk == nullptr) {
+      continue;
+    }
+    for (const ir::ConstraintItem& item : blk->items) {
+      CollectSizeScopeItem(item, empty_guard, entries, &candidate_dyn);
+    }
+  }
+  std::unordered_set<std::string> result;
+  for (const SizeScopeEntry& e : entries) {
+    for (const std::string& s : e.size_arrays) {
+      if (candidate_dyn.contains(s)) {
+        result.insert(s);
+      }
     }
   }
   return result;
@@ -363,7 +411,7 @@ std::unordered_map<std::string, uint32_t> ComputeDynArraySizeCaps(
       continue;
     }
     for (const ir::ConstraintItem& item : blk->items) {
-      CollectSizeScopeItem(item, empty_guard, entries);
+      CollectSizeScopeItem(item, empty_guard, entries, &dyn_arrays);
     }
   }
 
@@ -563,10 +611,17 @@ Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
           }
           return OkStatus();
         } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
-          if (dyn_arrays.contains(node.array_name)) {
+          if (!node.outer_hops.empty()) {
+            const auto p = ResolveConcreteIndexedPath(node.outer_hops, lc.req.state_values,
+                                                      lc.iter_env, lc.array_sizes, &lc.vars,
+                                                      &lc.req.array_values);
+            if (!p.has_value() || p->empty() || dyn_arrays.contains(*p)) {
+              return OkStatus();
+            }
+          } else if (dyn_arrays.contains(node.array_name)) {
             return OkStatus();
           }
-          const ForeachIterRange rng = ResolveForeachRange(node.array_name, lc.array_sizes);
+          const ForeachIterRange rng = ResolveForeachItemRange(lc, node);
           const auto saved = lc.iter_env;
           for (size_t i = 0; i < rng.count; ++i) {
             lc.iter_env[node.iter_var] = rng.start + static_cast<int64_t>(i) * rng.step;
@@ -709,54 +764,6 @@ crave::NodePtr TryFoldCastConst(const crave::NodePtr& op, uint32_t target_width,
                            ? (WideSignedToU64(ConstSignedVal128Local(*oc)) & MaskForWidth(out_w))
                            : ((oc->value() & MaskForWidth(oc->bitsize())) & MaskForWidth(out_w));
   return {new crave::Constant(raw, out_w, want_signed)};
-}
-
-void CollectExprNonSizeRefs(const ir::ConstraintExpr& expr, std::unordered_set<std::string>& out) {
-  auto sub = [&](const ir::ConstraintExprPtr& p) {
-    if (p) {
-      CollectExprNonSizeRefs(*p, out);
-    }
-  };
-  std::visit(
-      [&](const auto& node) {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
-          out.insert(node.name);
-        } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
-          out.insert(node.array_name);
-          sub(node.index);
-        } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
-          out.insert(node.array_name);
-          sub(node.with_expr);
-        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr> ||
-                             std::is_same_v<T, ir::CCastExpr>) {
-          sub(node.operand);
-        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
-          sub(node.lhs);
-          sub(node.rhs);
-        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
-          sub(node.cond);
-          sub(node.then_expr);
-          sub(node.else_expr);
-        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
-          sub(node.base);
-        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
-          sub(node.arg);
-        } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
-          sub(node.value);
-          for (const ir::CInsideRange& r : node.ranges) {
-            sub(r.low);
-            sub(r.high);
-          }
-        } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
-          sub(node.init_expr);
-          sub(node.limit_expr);
-          sub(node.step_expr);
-          sub(node.init_acc);
-          sub(node.body_expr);
-        }
-      },
-      expr.node);
 }
 
 }  // namespace svpp::crave_adapter::detail

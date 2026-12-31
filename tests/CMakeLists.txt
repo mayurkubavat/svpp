@@ -201,6 +201,26 @@ add_dependencies(svpp_dpi_track2_test svpp_dpi_track2_lib svpp_dpi_extern_export
 svpp_apply_test_cxx(svpp_dpi_track2_test)
 gtest_discover_tests(svpp_dpi_track2_test)
 
+add_library(svpp_dpi_vpi_ext_lib MODULE dpi/dpi_vpi_ext_lib.c)
+target_include_directories(svpp_dpi_vpi_ext_lib PRIVATE
+  "${CMAKE_SOURCE_DIR}/libs/svpp_dpi/include"
+  "${CMAKE_SOURCE_DIR}/libs/svpp_vpi/include/svpp/vpi"
+)
+if(APPLE)
+  target_link_options(svpp_dpi_vpi_ext_lib PRIVATE "-Wl,-undefined,dynamic_lookup")
+endif()
+
+add_executable(svpp_dpi_vpi_ext_test dpi/svpp_dpi_vpi_ext_test.cpp)
+target_link_libraries(svpp_dpi_vpi_ext_test PRIVATE svpp::frontend svpp::sim svpp::dpi svpp::vpi GTest::gtest_main)
+set_target_properties(svpp_dpi_vpi_ext_test PROPERTIES ENABLE_EXPORTS ON)
+target_compile_definitions(svpp_dpi_vpi_ext_test PRIVATE
+  SVPP_DPI_VPI_EXT_LIB_PATH="$<TARGET_FILE:svpp_dpi_vpi_ext_lib>"
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_dpi_vpi_ext_test svpp_dpi_vpi_ext_lib svpp)
+svpp_apply_test_cxx(svpp_dpi_vpi_ext_test)
+gtest_discover_tests(svpp_dpi_vpi_ext_test)
+
 # IEEE Track 2: §36-§38 VPI completeness suite
 add_library(svpp_vpi_track2_plugin MODULE vpi/vpi_track2_plugin.c)
 target_include_directories(svpp_vpi_track2_plugin PRIVATE "${CMAKE_SOURCE_DIR}/libs/svpp_vpi/include")
@@ -433,6 +453,14 @@ if(SVPP_HAS_CRAVE)
   endif()
   svpp_apply_test_cxx(svpp_crv_ieee_test)
   gtest_discover_tests(svpp_crv_ieee_test)
+
+  add_executable(svpp_crv_ext_test crv_cov/svpp_crv_ext_test.cpp)
+  target_link_libraries(svpp_crv_ext_test PRIVATE svpp::frontend svpp::sim svpp::crave GTest::gtest_main)
+  if(SVPP_CRAVE_RPATH_DIRS)
+    set_target_properties(svpp_crv_ext_test PROPERTIES BUILD_RPATH "${SVPP_CRAVE_RPATH_DIRS}")
+  endif()
+  svpp_apply_test_cxx(svpp_crv_ext_test)
+  gtest_discover_tests(svpp_crv_ext_test)
 
   add_executable(svpp_crv_rng_stability_test
     crv_cov/svpp_crv_rng_stability_test.cpp

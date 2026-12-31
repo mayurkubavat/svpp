@@ -17,6 +17,34 @@ namespace svpp::sim::ir_cache_detail {
 
 namespace {
 
+Status WriteConstraintExpr(BinWriter& w, const ir::ConstraintExpr* expr);
+Result<ir::ConstraintExprPtr> ReadConstraintExpr(BinReader& r);
+
+Status WriteIndexedPathHops(BinWriter& w, const std::vector<ir::CIndexedPathHop>& hops) {
+  w.U32(static_cast<uint32_t>(hops.size()));
+  for (const ir::CIndexedPathHop& hop : hops) {
+    w.Str(hop.array_name);
+    SVPP_RETURN_IF_ERROR(WriteConstraintExpr(w, hop.index.get()));
+    w.Str(hop.member_suffix);
+  }
+  return OkStatus();
+}
+
+Result<std::vector<ir::CIndexedPathHop>> ReadIndexedPathHops(BinReader& r) {
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nh,
+                        ReadCount(r, kMaxCacheElements, "invalid CIndexedPathHop count"));
+  std::vector<ir::CIndexedPathHop> out;
+  out.reserve(nh);
+  for (uint32_t i = 0; i < nh && r.ok; ++i) {
+    ir::CIndexedPathHop hop;
+    hop.array_name = r.Str();
+    SVPP_ASSIGN_OR_RETURN(hop.index, ReadConstraintExpr(r));
+    hop.member_suffix = r.Str();
+    out.push_back(std::move(hop));
+  }
+  return out;
+}
+
 Status WriteConstraintExpr(BinWriter& w, const ir::ConstraintExpr* expr) {
   static_assert(std::variant_size_v<ir::ConstraintExprVariant> == 13u,
                 "Update IR cache CRV codec when ConstraintExprVariant changes");
@@ -48,9 +76,11 @@ Status WriteConstraintExpr(BinWriter& w, const ir::ConstraintExpr* expr) {
           w.U32(n.elem_width);
           w.Bool(n.elem_signed);
           w.Str(n.field_suffix);
+          SVPP_RETURN_IF_ERROR(WriteIndexedPathHops(w, n.outer_hops));
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
           w.U8(4u);
           w.Str(n.array_name);
+          SVPP_RETURN_IF_ERROR(WriteIndexedPathHops(w, n.outer_hops));
         } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
           w.U8(5u);
           w.Str(n.array_name);
@@ -156,12 +186,17 @@ Result<ir::ConstraintExprPtr> ReadConstraintExpr(BinReader& r) {
       a.elem_width = r.U32();
       a.elem_signed = r.Bool();
       a.field_suffix = r.Str();
+      SVPP_ASSIGN_OR_RETURN(a.outer_hops, ReadIndexedPathHops(r));
       e->node = std::move(a);
       break;
     }
-    case 4u:
-      e->node = ir::CArraySizeExpr{.array_name = r.Str()};
+    case 4u: {
+      ir::CArraySizeExpr as;
+      as.array_name = r.Str();
+      SVPP_ASSIGN_OR_RETURN(as.outer_hops, ReadIndexedPathHops(r));
+      e->node = std::move(as);
       break;
+    }
     case 5u: {
       ir::CArrayReduceExpr ar;
       ar.array_name = r.Str();
@@ -357,6 +392,7 @@ Status WriteConstraintItem(BinWriter& w, const ir::ConstraintItem& item) {
           w.U8(7u);
           w.Str(n.array_name);
           w.Str(n.iter_var);
+          SVPP_RETURN_IF_ERROR(WriteIndexedPathHops(w, n.outer_hops));
           SVPP_RETURN_IF_ERROR(WriteConstraintItems(w, n.body));
         }
         return OkStatus();
@@ -465,6 +501,7 @@ Result<ir::ConstraintItem> ReadConstraintItem(BinReader& r) {
       ir::ForeachConstraintItem fe;
       fe.array_name = r.Str();
       fe.iter_var = r.Str();
+      SVPP_ASSIGN_OR_RETURN(fe.outer_hops, ReadIndexedPathHops(r));
       SVPP_ASSIGN_OR_RETURN(fe.body, ReadConstraintItems(r));
       item.node = std::move(fe);
       break;

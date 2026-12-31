@@ -187,6 +187,11 @@ void PatchStructElementStrings(Logic4& bits, uint64_t key_base, uint32_t elem_wi
   return prod;
 }
 
+[[nodiscard]] bool HasValidDpiFixedDims(const ir::SubprogramArgMeta& meta) noexcept {
+  return !meta.is_open_array && !meta.dpi_fixed_dims.empty() &&
+         CheckedDimsProductFrom(meta.dpi_fixed_dims, 0u) > 0u;
+}
+
 }  // namespace
 
 void CollectDpiStructStrings(const std::vector<ir::DpiStructFieldLayout>& fields,
@@ -317,13 +322,19 @@ void WritebackDpiNestedDynArray(HvlHeap& heap, uint32_t handle, size_t dim_idx,
   DynArraySlot* slot = heap.GetDynArray(handle);
   if (slot == nullptr) return;
   const bool is_str = slot->elem_string || oa.elem_dpi_type == ir::DpiTypeKind::kString;
+  const bool has_fixed = HasValidDpiFixedDims(meta);
+  const uint32_t elem_w = std::max<uint32_t>(1u, oa.elem_width);
   if (is_leaf) {
-    if (slot->Size() < cnt && !meta.dpi_fixed_dims.empty()) {
-      slot->Resize(
-          cnt, is_str ? HvlValue::FromString({})
-                      : HvlValue::FromLogic(oa.elem_four_state
-                                                ? Logic4::AllX(oa.elem_width, oa.elem_signed)
-                                                : Logic4::Zero(oa.elem_width, oa.elem_signed)));
+    const uint64_t old_bytes = slot->ElemBytes();
+    if (slot->Size() == 0u && has_fixed) {
+      slot->index_lo = std::min(dims[dim_idx].left, dims[dim_idx].right);
+      slot->index_descending = (dims[dim_idx].left > dims[dim_idx].right);
+    }
+    if (slot->Size() < cnt && has_fixed) {
+      slot->Resize(cnt, is_str ? HvlValue::FromString({})
+                               : HvlValue::FromLogic(oa.elem_four_state
+                                                         ? Logic4::AllX(elem_w, oa.elem_signed)
+                                                         : Logic4::Zero(elem_w, oa.elem_signed)));
     }
     const size_t n = std::min<size_t>(slot->Size(), cnt);
     for (size_t i = 0u; i < n; ++i) {
@@ -333,20 +344,29 @@ void WritebackDpiNestedDynArray(HvlHeap& heap, uint32_t handle, size_t dim_idx,
           slot->Set(i, HvlValue::FromString(oa.str_elements[elem_idx]));
         }
       } else if (elem_idx < oa.elements.size()) {
-        Logic4 v = oa.elements[elem_idx].Resize(oa.elem_width, oa.elem_signed);
+        Logic4 v = oa.elements[elem_idx].Resize(elem_w, oa.elem_signed);
         if (meta.dpi_type == ir::DpiTypeKind::kUnpackedStruct && !oa.struct_strings.empty()) {
-          PatchStructElementStrings(v, static_cast<uint64_t>(elem_idx) * oa.elem_width,
-                                    oa.elem_width, oa.struct_strings, intern);
+          PatchStructElementStrings(v, static_cast<uint64_t>(elem_idx) * elem_w, elem_w,
+                                    oa.struct_strings, intern);
         }
         slot->Set(i, HvlValue::FromLogic(std::move(v)));
       }
     }
+    (void)heap.AdjustSlotBytes(old_bytes, slot->ElemBytes());
     if (cnt > n) cursor += (cnt - n);
     return;
   }
 
-  if (slot->Size() < cnt && !meta.dpi_fixed_dims.empty()) {
+  if (slot->Size() == 0u && has_fixed) {
+    slot->index_lo = std::min(dims[dim_idx].left, dims[dim_idx].right);
+    slot->index_descending = (dims[dim_idx].left > dims[dim_idx].right);
+    slot->elem_is_handle = true;
+    slot->elem_kind = ir::HvlKind::kDynArray;
+  }
+  if (slot->Size() < cnt && has_fixed) {
+    const uint64_t old_bytes = slot->ElemBytes();
     slot->Resize(cnt, HvlValue::FromHandle(0u));
+    (void)heap.AdjustSlotBytes(old_bytes, slot->ElemBytes());
   }
   const size_t n = std::min<size_t>(slot->Size(), cnt);
   for (size_t i = 0u; i < n; ++i) {
@@ -357,7 +377,7 @@ void WritebackDpiNestedDynArray(HvlHeap& heap, uint32_t handle, size_t dim_idx,
       const int64_t nlo = std::min(nd.left, nd.right);
       const bool ndesc = (nd.left > nd.right);
       child_h = heap.AllocDynArray(
-          next_leaf ? oa.elem_width : 64u, next_leaf ? oa.elem_signed : false,
+          next_leaf ? elem_w : 64u, next_leaf ? oa.elem_signed : false,
           next_leaf && (oa.elem_dpi_type == ir::DpiTypeKind::kString), nd.count,
           next_leaf && oa.elem_four_state, nlo, ndesc, !next_leaf, {}, 0u,
           next_leaf ? ir::HvlKind::kNone : ir::HvlKind::kDynArray, {});
@@ -385,9 +405,13 @@ bool Kernel::Impl::MarshalDpiOpenArrayIn(const ir::SimDesign& design, const Stat
                                          const ir::IrExpr& arg_expr,
                                          const std::vector<Logic4>& caller_locals, uint64_t now,
                                          uint32_t rec_depth, DpiArgVal& out_val) {
-  out_val.is_open_array = true;
+  const bool has_fixed = HasValidDpiFixedDims(meta);
+  if (!meta.is_open_array && !has_fixed) {
+    out_val.is_open_array = false;
+    return false;
+  }
   DpiOpenArrayData& oa = out_val.open_array;
-  oa.elem_width = meta.width;
+  oa.elem_width = std::max<uint32_t>(1u, meta.width);
   oa.elem_signed = meta.is_signed;
   oa.elem_four_state = meta.four_state;
   oa.elem_dpi_type = meta.dpi_type;
@@ -397,12 +421,9 @@ bool Kernel::Impl::MarshalDpiOpenArrayIn(const ir::SimDesign& design, const Stat
   oa.dims.clear();
 
   auto lookup_fn = [&](uint64_t sid) { return LookupLocalString(sid); };
-
-  // Case 1: Fixed unpacked `SimArray` passed by bare identifier (`ArrayReadExpr` with no indices).
-  if (const auto* aread = std::get_if<ir::ArrayReadExpr>(&arg_expr.node);
-      aread != nullptr && aread->indices.empty() && aread->array.IsValid() &&
-      aread->array.Index() < design.arrays.size()) {
-    const ir::SimArray& arr = design.arrays[aread->array.Index()];
+  auto marshal_sim_array = [&](ArrayId aid) -> bool {
+    const ir::SimArray& arr = design.arrays[aid.Index()];
+    out_val.is_open_array = true;
     oa.dims = arr.dims;
     oa.elem_width = arr.elem_width;
     oa.elem_signed = arr.elem_signed;
@@ -412,7 +433,7 @@ bool Kernel::Impl::MarshalDpiOpenArrayIn(const ir::SimDesign& design, const Stat
       Logic4 v = (meta.dir == ir::ArgDir::kOutput)
                      ? (arr.elem_four_state ? Logic4::AllX(arr.elem_width, arr.elem_signed)
                                             : Logic4::Zero(arr.elem_width, arr.elem_signed))
-                     : ReadArrayElemWithOverlay(state, aread->array, idx)
+                     : ReadArrayElemWithOverlay(state, aid, idx)
                            .value_or(arr.elem_four_state
                                          ? Logic4::AllX(arr.elem_width, arr.elem_signed)
                                          : Logic4::Zero(arr.elem_width, arr.elem_signed));
@@ -425,38 +446,92 @@ bool Kernel::Impl::MarshalDpiOpenArrayIn(const ir::SimDesign& design, const Stat
       oa.elements.push_back(std::move(v));
     }
     return true;
+  };
+
+  // Case 1: Fixed unpacked `SimArray` passed by bare identifier (`ArrayReadExpr` with no indices).
+  if (const auto* aread = std::get_if<ir::ArrayReadExpr>(&arg_expr.node);
+      aread != nullptr && aread->indices.empty() && aread->array.IsValid() &&
+      aread->array.Index() < design.arrays.size()) {
+    return marshal_sim_array(aread->array);
   }
 
-  // Case 2: Dynamic or nested fixed `DynArraySlot` in `HvlHeap` (signal, local, or class field).
+  // Case 2: Dynamic, fixed-in-HVL, or `kFixedArrayRef` handle (signal, local, or class field).
   bool is_dyn = false;
-  if (const auto* sread = std::get_if<ir::SignalReadExpr>(&arg_expr.node);
-      sread != nullptr && sread->signal.IsValid() &&
-      sread->signal.Index() < design.signals.size()) {
-    const ir::SimSignal& sig = design.signals[sread->signal.Index()];
-    if (sig.hvl_kind == ir::HvlKind::kDynArray) {
-      is_dyn = true;
-      oa.elem_width = sig.hvl_elem_width;
-      oa.elem_signed = sig.hvl_elem_signed;
-      oa.elem_four_state = sig.hvl_elem_four_state;
+  std::optional<uint32_t> resolved_handle;
+  if (const auto* sread = std::get_if<ir::SignalReadExpr>(&arg_expr.node); sread != nullptr) {
+    const SignalId rs = ResolveActiveSignal(sread->signal);
+    if (rs.IsValid() && rs.Index() < design.signals.size()) {
+      const ir::SimSignal& sig = design.signals[rs.Index()];
+      if (sig.hvl_kind == ir::HvlKind::kDynArray || sig.hvl_kind == ir::HvlKind::kFixedArrayRef) {
+        is_dyn = true;
+        if (sig.hvl_elem_width > 0u) {
+          oa.elem_width = sig.hvl_elem_width;
+          oa.elem_signed = sig.hvl_elem_signed;
+          oa.elem_four_state = sig.hvl_elem_four_state;
+        }
+      }
     }
   } else if (const auto* lread = std::get_if<ir::LocalReadExpr>(&arg_expr.node);
              lread != nullptr && current_local_metas_ != nullptr &&
              lread->slot < current_local_metas_->size()) {
     const ir::LocalSlotMeta& lm = (*current_local_metas_)[lread->slot];
-    if (lm.hvl_kind == ir::HvlKind::kDynArray) {
+    if (lm.hvl_kind == ir::HvlKind::kFixedArrayRef && active_ref_bindings_ != nullptr &&
+        lread->slot < active_ref_bindings_->size() && (*active_ref_bindings_)[lread->slot].has_value()) {
+      const RefBinding& rb = *(*active_ref_bindings_)[lread->slot];
+      if (rb.fixed_array.IsValid() && rb.fixed_array.Index() < design.arrays.size()) {
+        return marshal_sim_array(rb.fixed_array);
+      }
+      if (rb.lval != nullptr) {
+        const EvalVal rv = ReadRefBinding(design, state, rb, now, rec_depth + 1u);
+        resolved_handle = static_cast<uint32_t>(rv.logic.ToU64().value_or(0));
+        is_dyn = true;
+      }
+    }
+    if (!is_dyn &&
+        (lm.hvl_kind == ir::HvlKind::kDynArray || lm.hvl_kind == ir::HvlKind::kFixedArrayRef)) {
       is_dyn = true;
+    }
+    if (is_dyn && lm.hvl_elem_width > 0u) {
       oa.elem_width = lm.hvl_elem_width;
       oa.elem_signed = lm.hvl_elem_signed;
       oa.elem_four_state = lm.hvl_elem_four_state;
     }
-  } else if (std::holds_alternative<ir::ObjFieldReadIrExpr>(arg_expr.node)) {
-    is_dyn = true;
+  } else if (const auto* ofread = std::get_if<ir::ObjFieldReadIrExpr>(&arg_expr.node);
+             ofread != nullptr && ofread->obj_expr != nullptr) {
+    const EvalVal ov = EvalExpr(design, state, *ofread->obj_expr, caller_locals, now, rec_depth + 1, 64);
+    const ObjectId oid(static_cast<uint32_t>(ov.logic.ToU64().value_or(0)));
+    if (const auto* obj = hvl_heap.GetObject(oid);
+        obj != nullptr && obj->class_id.IsValid() &&
+        obj->class_id.Index() < design.classes.size()) {
+      const auto& cdef = design.classes[obj->class_id.Index()];
+      if (const auto fit = cdef.field_index.find(ofread->field_name);
+          fit != cdef.field_index.end() && fit->second < cdef.fields.size() &&
+          fit->second < obj->fields.size()) {
+        const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
+        if (fm.is_array || fm.hvl_kind == ir::HvlKind::kDynArray ||
+            fm.hvl_kind == ir::HvlKind::kFixedArrayRef) {
+          is_dyn = true;
+          resolved_handle = obj->fields[fit->second].AsHandle();
+          if (fm.elem_width > 0u) {
+            oa.elem_width = fm.elem_width;
+            oa.elem_signed = fm.elem_signed;
+            oa.elem_four_state = fm.four_state;
+          }
+        }
+      }
+    }
   }
 
   if (is_dyn) {
-    const EvalVal hv = EvalExpr(design, state, arg_expr, caller_locals, now, rec_depth + 1, 64);
-    const auto handle = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
-    if (!meta.dpi_fixed_dims.empty()) {
+    out_val.is_open_array = true;
+    const uint32_t handle =
+        resolved_handle.has_value()
+            ? *resolved_handle
+            : static_cast<uint32_t>(
+                  EvalExpr(design, state, arg_expr, caller_locals, now, rec_depth + 1, 64)
+                      .logic.ToU64()
+                      .value_or(0));
+    if (has_fixed) {
       oa.dims = meta.dpi_fixed_dims;
     } else if (handle != 0u) {
       DiscoverDpiNestedDynDims(hvl_heap, handle, oa.dims);
@@ -466,7 +541,7 @@ bool Kernel::Impl::MarshalDpiOpenArrayIn(const ir::SimDesign& design, const Stat
       return true;
     }
     if (meta.dpi_type == ir::DpiTypeKind::kUnpackedStruct) {
-      oa.elem_width = meta.width;
+      oa.elem_width = std::max<uint32_t>(1u, meta.width);
     }
     FlattenDpiNestedDynArray(hvl_heap, handle, 0u, oa.dims, meta.dir != ir::ArgDir::kOutput, oa);
     if (meta.dpi_type == ir::DpiTypeKind::kUnpackedStruct && meta.dir != ir::ArgDir::kOutput &&
@@ -479,6 +554,7 @@ bool Kernel::Impl::MarshalDpiOpenArrayIn(const ir::SimDesign& design, const Stat
     }
     return true;
   }
+  out_val.is_open_array = false;
   return false;
 }
 
@@ -486,17 +562,14 @@ void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuff
                                           const ir::SubprogramArgMeta& meta, const ir::IrLvalue& lv,
                                           const std::vector<Logic4>& caller_locals,
                                           const DpiArgVal& in_val) {
-  if (meta.dir == ir::ArgDir::kInput || !in_val.is_open_array) {
+  const bool has_fixed = HasValidDpiFixedDims(meta);
+  if (meta.dir == ir::ArgDir::kInput || !in_val.is_open_array || (!meta.is_open_array && !has_fixed)) {
     return;
   }
   const DpiOpenArrayData& oa = in_val.open_array;
   auto intern_fn = [&](std::string_view sv) { return InternLocalString(sv); };
-
-  // Case 1: Fixed unpacked `SimArray` target.
-  if (const auto* alv = ir::GetBoxedIf<ir::ArrayLval>(lv.target);
-      alv != nullptr && alv->indices.empty() && alv->array.IsValid() &&
-      alv->array.Index() < design.arrays.size()) {
-    const ir::SimArray& arr = design.arrays[alv->array.Index()];
+  auto write_sim_array = [&](ArrayId aid) {
+    const ir::SimArray& arr = design.arrays[aid.Index()];
     const uint32_t n =
         std::min<uint32_t>(arr.total_elems, static_cast<uint32_t>(oa.elements.size()));
     for (uint32_t idx = 0; idx < n; ++idx) {
@@ -505,25 +578,123 @@ void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuff
         PatchStructElementStrings(v, static_cast<uint64_t>(idx) * oa.elem_width, oa.elem_width,
                                   oa.struct_strings, intern_fn);
       }
-      CommitArrayWrite(mut_state, alv->array, idx, std::move(v));
+      CommitArrayWrite(mut_state, aid, idx, std::move(v));
+    }
+  };
+
+  // Case 1: Fixed unpacked `SimArray` target (`ArrayLval` or `ArrayRefLval`).
+  if (const auto* alv = ir::GetBoxedIf<ir::ArrayLval>(lv.target);
+      alv != nullptr && alv->indices.empty() && alv->array.IsValid() &&
+      alv->array.Index() < design.arrays.size()) {
+    write_sim_array(alv->array);
+    return;
+  }
+  if (const auto* arlv = std::get_if<ir::ArrayRefLval>(&lv.target);
+      arlv != nullptr && arlv->array.IsValid() && arlv->array.Index() < design.arrays.size()) {
+    write_sim_array(arlv->array);
+    return;
+  }
+
+  const std::vector<ir::ArrayDimInfo>& dims =
+      has_fixed ? meta.dpi_fixed_dims : oa.dims;
+  if (dims.empty()) {
+    return;
+  }
+  const bool is_str =
+      (oa.elem_dpi_type == ir::DpiTypeKind::kString) || (meta.dpi_type == ir::DpiTypeKind::kString);
+
+  auto write_or_lazy_alloc = [&](uint32_t cur_handle,
+                                 const std::function<void(uint32_t)>& store_new_handle) {
+    uint32_t h = cur_handle;
+    const bool needs_alloc = (h == 0u || hvl_heap.GetDynArray(h) == nullptr);
+    if (needs_alloc) {
+      if (!has_fixed && CheckedDimsProductFrom(dims, 0u) == 0u) {
+        return;
+      }
+      h = AllocDpiNestedDynArray(hvl_heap, 0u, dims, oa, is_str);
+      if (h == 0u) {
+        ReportHeapLimitIfExceeded();
+        return;
+      }
+    }
+    size_t cursor = 0u;
+    WritebackDpiNestedDynArray(hvl_heap, h, 0u, dims, meta, oa, cursor, intern_fn);
+    if (needs_alloc) {
+      store_new_handle(h);
+    }
+  };
+
+  // Case 2: `SignalLval` (`kDynArray` or `kFixedArrayRef`, e.g., static local fixed arrays).
+  if (const auto* slv = std::get_if<ir::SignalLval>(&lv.target); slv != nullptr) {
+    const SignalId rs = ResolveActiveSignal(slv->signal);
+    if (rs.IsValid() && rs.Index() < design.signals.size()) {
+      const ir::SimSignal& sig = design.signals[rs.Index()];
+      if (sig.hvl_kind == ir::HvlKind::kDynArray || sig.hvl_kind == ir::HvlKind::kFixedArrayRef) {
+        uint32_t handle = 0u;
+        if (const auto cur = ReadEffectiveSignal(mut_state, rs); cur.has_value()) {
+          handle = static_cast<uint32_t>(cur->ToU64().value_or(0));
+        }
+        write_or_lazy_alloc(handle, [&](uint32_t nh) {
+          CommitSignalWrite(design, mut_state, rs, Logic4::FromU64(64u, nh, false), current_proc_);
+        });
+      }
     }
     return;
   }
 
-  // Case 2: Dynamic or nested fixed `DynArraySlot` handle target (signal, local, or class field).
-  uint32_t handle = 0;
-  if (const auto* slv = std::get_if<ir::SignalLval>(&lv.target);
-      slv != nullptr && slv->signal.IsValid() && slv->signal.Index() < design.signals.size() &&
-      design.signals[slv->signal.Index()].hvl_kind == ir::HvlKind::kDynArray) {
-    if (const auto cur = ReadEffectiveSignal(mut_state, slv->signal); cur.has_value()) {
-      handle = static_cast<uint32_t>(cur->ToU64().value_or(0));
+  // Case 3: `LocalLval` (`kDynArray` or `kFixedArrayRef`, including `ref` formal bindings).
+  if (const auto* llv = std::get_if<ir::LocalLval>(&lv.target); llv != nullptr) {
+    const ir::LocalSlotMeta* lm =
+        (current_local_metas_ != nullptr && llv->slot < current_local_metas_->size())
+            ? &(*current_local_metas_)[llv->slot]
+            : nullptr;
+    const ir::HvlKind lhk =
+        (lv.hvl_kind != ir::HvlKind::kNone || lm == nullptr) ? lv.hvl_kind : lm->hvl_kind;
+    if (lhk != ir::HvlKind::kDynArray && lhk != ir::HvlKind::kFixedArrayRef) {
+      return;
     }
-  } else if (const auto* llv = std::get_if<ir::LocalLval>(&lv.target);
-             llv != nullptr && lv.hvl_kind == ir::HvlKind::kDynArray &&
-             llv->slot < caller_locals.size()) {
-    handle = static_cast<uint32_t>(caller_locals[llv->slot].ToU64().value_or(0));
-  } else if (const auto* oflv = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target);
-             oflv != nullptr && oflv->obj_expr != nullptr) {
+    if (active_ref_bindings_ != nullptr && llv->slot < active_ref_bindings_->size() &&
+        (*active_ref_bindings_)[llv->slot].has_value()) {
+      const RefBinding& rb = *(*active_ref_bindings_)[llv->slot];
+      if (rb.is_const) {
+        return;
+      }
+      if (rb.fixed_array.IsValid() && rb.fixed_array.Index() < design.arrays.size()) {
+        write_sim_array(rb.fixed_array);
+        return;
+      }
+      if (rb.lval != nullptr) {
+        const EvalVal cur_v = ReadRefBinding(design, mut_state, rb, 0, 0);
+        const auto handle = static_cast<uint32_t>(cur_v.logic.ToU64().value_or(0));
+        write_or_lazy_alloc(handle, [&](uint32_t nh) {
+          WriteRefBinding(design, mut_state, rb, std::nullopt, Logic4::FromU64(64u, nh, false),
+                          std::nullopt, caller_locals, 0, current_proc_, ir::HvlKind::kDynArray);
+        });
+        return;
+      }
+    }
+    if (llv->slot >= caller_locals.size()) {
+      return;
+    }
+    const auto handle =
+        static_cast<uint32_t>(ReadLocalSlot(llv->slot, caller_locals).ToU64().value_or(0));
+    write_or_lazy_alloc(handle, [&](uint32_t nh) {
+      const Logic4 hval = Logic4::FromU64(64u, nh, false);
+      if (caller_locals_for_calls_ != nullptr && &caller_locals == caller_locals_for_calls_ &&
+          llv->slot < caller_locals_for_calls_->size()) {
+        MutLocalSlot(llv->slot, *caller_locals_for_calls_) = hval;
+      } else if (current_proc_.IsValid() && current_proc_.Index() < procs.size() &&
+                 &caller_locals == &procs[current_proc_.Index()].locals &&
+                 llv->slot < procs[current_proc_.Index()].locals.size()) {
+        MutLocalSlot(llv->slot, procs[current_proc_.Index()].locals) = hval;
+      }
+    });
+    return;
+  }
+
+  // Case 4: `ObjFieldLval` (class-field dynamic or fixed-size unpacked array).
+  if (const auto* oflv = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target);
+      oflv != nullptr && oflv->obj_expr != nullptr) {
     const EvalVal ov = EvalExpr(design, mut_state, *oflv->obj_expr, caller_locals, 0, 0, 64);
     const ObjectId oid(static_cast<uint32_t>(ov.logic.ToU64().value_or(0)));
     if (const auto* obj = hvl_heap.GetObject(oid);
@@ -531,18 +702,22 @@ void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuff
         obj->class_id.Index() < design.classes.size()) {
       const auto& cdef = design.classes[obj->class_id.Index()];
       if (const auto fit = cdef.field_index.find(oflv->field_name);
-          fit != cdef.field_index.end() && fit->second < obj->fields.size()) {
-        handle = obj->fields[fit->second].AsHandle();
+          fit != cdef.field_index.end() && fit->second < cdef.fields.size() &&
+          fit->second < obj->fields.size()) {
+        const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
+        if (!fm.is_array && fm.hvl_kind != ir::HvlKind::kDynArray &&
+            fm.hvl_kind != ir::HvlKind::kFixedArrayRef) {
+          return;
+        }
+        const uint32_t fidx = fit->second;
+        const uint32_t handle = obj->fields[fidx].AsHandle();
+        write_or_lazy_alloc(handle, [&](uint32_t nh) {
+          if (auto* mut_obj = hvl_heap.GetObject(oid);
+              mut_obj != nullptr && fidx < mut_obj->fields.size()) {
+            mut_obj->fields[fidx] = HvlValue::FromHandle(nh);
+          }
+        });
       }
-    }
-  }
-
-  if (handle != 0u) {
-    const std::vector<ir::ArrayDimInfo>& dims =
-        !oa.dims.empty() ? oa.dims : meta.dpi_fixed_dims;
-    size_t cursor = 0u;
-    if (!dims.empty()) {
-      WritebackDpiNestedDynArray(hvl_heap, handle, 0u, dims, meta, oa, cursor, intern_fn);
     }
   }
 }

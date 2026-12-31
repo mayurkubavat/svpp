@@ -8,6 +8,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <unordered_set>
 
 #include "lower_internal.hpp"
@@ -388,50 +389,82 @@ void PopulateDpiArgMeta(const lang::SubprogramArg& arg, lang::ResolvedType& art,
   out.dpi_struct_fields.clear();
   if (out.dpi_type == ir::DpiTypeKind::kUnpackedStruct) {
     out.dpi_struct_fields.reserve(art.struct_fields.size());
-    for (const auto& sf : art.struct_fields) {
+    for (const auto& sf : art.struct_fields)
       out.dpi_struct_fields.push_back(BuildDpiStructFieldLayout(sf));
-    }
   }
   out.dpi_fixed_dims.clear();
   out.is_open_array = false;
+  bool has_non_dpi_unpacked = false, invalid_fixed_dim = false;
+  constexpr int64_t kI32Min = std::numeric_limits<int32_t>::min();
+  constexpr int64_t kI32Max = std::numeric_limits<int32_t>::max();
   auto push_range_dims = [&](const lang::CompactVector<lang::RangeDim>& rds) {
     for (const lang::RangeDim& ud : rds) {
-      if (ud.kind == lang::RangeDim::Kind::kDynamic || ud.kind == lang::RangeDim::Kind::kQueue ||
-          ud.kind == lang::RangeDim::Kind::kAssociative) {
+      if (ud.kind == lang::RangeDim::Kind::kDynamic) {
         out.is_open_array = true;
+      } else if (ud.kind == lang::RangeDim::Kind::kQueue ||
+                 ud.kind == lang::RangeDim::Kind::kAssociative) {
+        has_non_dpi_unpacked = true;
       } else if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
-        const auto cnt = static_cast<uint32_t>(std::max<int64_t>(0, eval_i64(*ud.msb).value_or(0)));
-        if (cnt > 0u)
+        if (const auto n = eval_i64(*ud.msb); n.has_value() && *n > 0 && *n <= kI32Max) {
+          const auto cnt = static_cast<uint32_t>(*n);
           out.dpi_fixed_dims.push_back(
               ir::ArrayDimInfo{.left = 0, .right = static_cast<int32_t>(cnt - 1u), .count = cnt});
-        else
-          out.is_open_array = true;
-      } else if (ud.msb != nullptr && ud.lsb != nullptr) {
-        const int64_t hi = eval_i64(*ud.msb).value_or(0);
-        const int64_t lo = eval_i64(*ud.lsb).value_or(0);
-        const auto cnt = static_cast<uint32_t>(std::abs(hi - lo) + 1);
-        out.dpi_fixed_dims.push_back(ir::ArrayDimInfo{
-            .left = static_cast<int32_t>(hi), .right = static_cast<int32_t>(lo), .count = cnt});
+        } else {
+          invalid_fixed_dim = true;
+        }
+      } else if (ud.kind == lang::RangeDim::Kind::kRange && ud.msb != nullptr &&
+                 ud.lsb != nullptr) {
+        const auto hi = eval_i64(*ud.msb), lo = eval_i64(*ud.lsb);
+        if (hi.has_value() && lo.has_value() && *hi >= kI32Min && *hi <= kI32Max &&
+            *lo >= kI32Min && *lo <= kI32Max) {
+          const uint64_t diff = (*hi >= *lo) ? (static_cast<uint64_t>(*hi) - static_cast<uint64_t>(*lo))
+                                             : (static_cast<uint64_t>(*lo) - static_cast<uint64_t>(*hi));
+          if (diff < static_cast<uint64_t>(kI32Max))
+            out.dpi_fixed_dims.push_back(ir::ArrayDimInfo{
+                .left = static_cast<int32_t>(*hi), .right = static_cast<int32_t>(*lo),
+                .count = static_cast<uint32_t>(diff + 1u)});
+          else invalid_fixed_dim = true;
+        } else invalid_fixed_dim = true;
       } else {
-        out.is_open_array = true;
+        invalid_fixed_dim = true;
       }
     }
   };
   push_range_dims(arg.unpacked_dims);
   if (!art.unpacked_dims.empty()) {
     for (const lang::ResolvedUnpackedDim& rd : art.unpacked_dims) {
-      if ((rd.kind == lang::RangeDim::Kind::kRange || rd.kind == lang::RangeDim::Kind::kSize) &&
-          rd.count > 0u) {
-        out.dpi_fixed_dims.push_back(
-            ir::ArrayDimInfo{.left = rd.left, .right = rd.right, .count = rd.count});
-      } else {
-        out.is_open_array = true;
-      }
+      if (rd.kind == lang::RangeDim::Kind::kDynamic) out.is_open_array = true;
+      else if (rd.kind == lang::RangeDim::Kind::kQueue ||
+               rd.kind == lang::RangeDim::Kind::kAssociative) has_non_dpi_unpacked = true;
+      else if ((rd.kind == lang::RangeDim::Kind::kRange || rd.kind == lang::RangeDim::Kind::kSize) &&
+               rd.count > 0u && rd.count <= static_cast<uint32_t>(kI32Max)) {
+        const uint64_t diff =
+            (rd.left >= rd.right)
+                ? static_cast<uint64_t>(static_cast<int64_t>(rd.left) - rd.right)
+                : static_cast<uint64_t>(static_cast<int64_t>(rd.right) - rd.left);
+        if (diff + 1u == static_cast<uint64_t>(rd.count))
+          out.dpi_fixed_dims.push_back(
+              ir::ArrayDimInfo{.left = rd.left, .right = rd.right, .count = rd.count});
+        else invalid_fixed_dim = true;
+      } else invalid_fixed_dim = true;
     }
   } else if (td_udims != nullptr && !td_udims->empty()) {
     push_range_dims(*td_udims);
   }
-  if (out.is_open_array) out.dpi_fixed_dims.clear();
+  if (has_non_dpi_unpacked) {
+    out.is_open_array = false, out.dpi_fixed_dims.clear();
+  } else if (out.is_open_array || invalid_fixed_dim) {
+    out.dpi_fixed_dims.clear();
+  } else if (!out.dpi_fixed_dims.empty()) {
+    uint64_t prod = 1u;
+    for (const auto& d : out.dpi_fixed_dims) {
+      if (d.count == 0u || prod > static_cast<uint64_t>(kI32Max) / d.count) {
+        out.dpi_fixed_dims.clear();
+        break;
+      }
+      prod *= d.count;
+    }
+  }
 }
 
 ir::DpiTypeKind Lowerer::ClassifyDpiType(const lang::DataType& dt, const lang::ResolvedType& rt) {
@@ -467,16 +500,10 @@ uint32_t Lowerer::RegisterDpiImportStub(std::string full_path, std::optional<siz
   for (const lang::SubprogramArg& arg : dpi.args) {
     lang::ResolvedType art = ResolveAstTypeQuick(arg.type, scope_idx);
     NormalizeUnpackedStructLayout(art);
-    ir::SubprogramArgMeta meta{
-        .name = arg.name,
-        .dir = PortDirToArgDir(arg.dir),
-        .local_slot = slot++,
-        .width = art.width,
-        .is_signed = art.is_signed,
-        .four_state = art.four_state,
-        .is_real = (art.kind == lang::BaseTypeKind::kReal),
-        .is_shortreal = (arg.type.is_shortreal || art.is_shortreal),
-    };
+    ir::SubprogramArgMeta meta{.name = arg.name, .dir = PortDirToArgDir(arg.dir),
+                               .local_slot = slot++, .width = art.width, .is_signed = art.is_signed,
+                               .four_state = art.four_state, .is_real = (art.kind == lang::BaseTypeKind::kReal),
+                               .is_shortreal = (arg.type.is_shortreal || art.is_shortreal)};
     PopulateDpiArgMeta(arg, art, LookupTypedefUnpackedDims(arg.type, scope_idx), eval_dim, meta);
     ir_sub.args.push_back(std::move(meta));
   }
@@ -504,8 +531,7 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
     ir_sub.return_signed = !ret_is_unpacked && rt.is_signed;
     ir_sub.return_four_state = !ret_is_unpacked && rt.four_state;
     ir_sub.return_is_real = !ret_is_unpacked && (rt.kind == lang::BaseTypeKind::kReal);
-    ir_sub.return_is_shortreal =
-        !ret_is_unpacked && (sub.return_type.is_shortreal || rt.is_shortreal);
+    ir_sub.return_is_shortreal = !ret_is_unpacked && (sub.return_type.is_shortreal || rt.is_shortreal);
     ir_sub.return_dpi_type = ClassifyDpiType(sub.return_type, rt);
   } else {
     ir_sub.returns_void = true;
@@ -514,23 +540,16 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
   for (const lang::SubprogramArg& arg : sub.args) {
     const lang::ResolvedType art = ResolveAstTypeQuick(arg.type, scope_idx);
     ir_sub.args.push_back(ir::SubprogramArgMeta{
-        .name = arg.name,
-        .dir = PortDirToArgDir(arg.dir),
-        .is_const = arg.is_const,
-        .local_slot = 0,
-        .width = art.width,
-        .is_signed = art.is_signed,
-        .four_state = art.four_state,
-        .is_real = (arg.type.kind == lang::BaseTypeKind::kReal),
-    });
+        .name = arg.name, .dir = PortDirToArgDir(arg.dir), .is_const = arg.is_const,
+        .local_slot = 0, .width = art.width, .is_signed = art.is_signed,
+        .four_state = art.four_state, .is_real = (arg.type.kind == lang::BaseTypeKind::kReal)});
   }
   design_.subprograms.push_back(std::move(ir_sub));
   return id;
 }
 
 const ir::SimClassDef* Lowerer::ResolveSubprogramReturnClassDef(uint32_t sub_id) const {
-  if (sub_id >= design_.subprograms.size())
-    return nullptr;
+  if (sub_id >= design_.subprograms.size()) return nullptr;
   const ir::SimSubprogram& sub = design_.subprograms[sub_id];
   if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
     const ir::LocalSlotMeta& rm = sub.locals[sub.return_slot];
@@ -540,24 +559,20 @@ const ir::SimClassDef* Lowerer::ResolveSubprogramReturnClassDef(uint32_t sub_id)
   }
   const PendingSubprogram* ps = FindSubprogramMeta(sub_id);
   if (ps == nullptr || ps->decl == nullptr || ps->decl->is_task ||
-      ps->decl->return_type.kind != lang::BaseTypeKind::kNamed)
-    return nullptr;
+      ps->decl->return_type.kind != lang::BaseTypeKind::kNamed) return nullptr;
   const lang::DataType& rt = ps->decl->return_type;
   std::string tname = rt.type_name;
   if (ps->owner_class.IsValid() && ps->owner_class.Index() < class_param_envs_.size() &&
       rt.package_name.empty()) {
     const auto& tps = class_param_envs_[ps->owner_class.Index()].type_params;
     if (const auto tit = tps.find(tname);
-        tit != tps.end() && tit->second.kind == lang::BaseTypeKind::kNamed)
-      tname = tit->second.type_name;
+        tit != tps.end() && tit->second.kind == lang::BaseTypeKind::kNamed) tname = tit->second.type_name;
   }
   if (const auto cid = LookupClassByName(tname, ps->scope_idx, rt.package_name);
-      cid.has_value() && cid->Index() < design_.classes.size())
-    return &design_.classes[cid->Index()];
+      cid.has_value() && cid->Index() < design_.classes.size()) return &design_.classes[cid->Index()];
   if (rt.package_name.empty() && !ps->pkg_name.empty())
     if (const auto cid = LookupClassByName(tname, ps->scope_idx, ps->pkg_name);
-        cid.has_value() && cid->Index() < design_.classes.size())
-      return &design_.classes[cid->Index()];
+        cid.has_value() && cid->Index() < design_.classes.size()) return &design_.classes[cid->Index()];
   return nullptr;
 }
 
@@ -582,8 +597,8 @@ void Lowerer::LowerPureSubprogramStubSignature(const PendingSubprogram& ps) {
   const ScopedClassCtx cls_guard(current_class_, ps.owner_class);
   const ScopedPkgCtx pkg_guard(current_pkg_ctx_, eff_pkg);
   const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, ps.gen_ctx.get(), ps.scope_idx);
-  const ScopedValue imp_guard(
-      active_local_imports_, static_cast<const std::vector<lang::ImportDecl>*>(&fb.local_imports));
+  const ScopedValue imp_guard(active_local_imports_,
+                              static_cast<const std::vector<lang::ImportDecl>*>(&fb.local_imports));
   const ScopedValue td_guard(block_typedefs_);
   const ScopedValue ret_guard(current_return_type_, std::optional<lang::ResolvedType>{});
   const ScopedActiveLocalFrame fb_guard(&fb);
@@ -596,9 +611,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
     if (ps.owner_class.IsValid() && IsUnspecializedTemplate(ps.owner_class)) {
       const lang::ClassDecl* owner_cls = class_ast_by_id_[ps.owner_class.Index()];
       const bool base_ok = design_.classes[ps.owner_class.Index()].base_class.IsValid();
-      if (owner_cls != nullptr && !owner_cls->base_name.empty() && !base_ok) {
-        continue;
-      }
+      if (owner_cls != nullptr && !owner_cls->base_name.empty() && !base_ok) continue;
       soft_mixin = (owner_cls != nullptr && IsMixinTypeParamTemplate(*owner_cls));
     }
     const size_t saved_gi = global_inits_.size();
@@ -612,27 +625,22 @@ Status Lowerer::LowerAllSubprogramBodies() {
     const lang::SubprogramDecl& sub = *ps.decl;
 
     LocalFrameBuilder fb;
-    fb.slots = &ir_sub.locals;
-    fb.subprogram = &sub;
+    fb.slots = &ir_sub.locals, fb.subprogram = &sub;
     fb.local_imports.assign(sub.local_imports.begin(), sub.local_imports.end());
     const ScopedClassCtx sub_cls_guard(current_class_, ps.owner_class);
     const ScopedPkgCtx sub_pkg_guard(current_pkg_ctx_, eff_pkg);
-    const ScopedGenCtx sub_gen_guard(active_gen_ctx_, active_gen_scope_, ps.gen_ctx.get(),
-                                     ps.scope_idx);
-    const ScopedValue sub_imp_guard(
-        active_local_imports_,
-        static_cast<const std::vector<lang::ImportDecl>*>(&fb.local_imports));
+    const ScopedGenCtx sub_gen_guard(active_gen_ctx_, active_gen_scope_, ps.gen_ctx.get(), ps.scope_idx);
+    const ScopedValue sub_imp_guard(active_local_imports_,
+                                    static_cast<const std::vector<lang::ImportDecl>*>(&fb.local_imports));
     const ScopedValue sub_td_guard(block_typedefs_);
     const ScopedValue sub_ret_guard(current_return_type_, std::optional<lang::ResolvedType>{});
     const ScopedActiveLocalFrame sub_fb_guard(&fb);
     const size_t eval_sidx = ps.scope_idx.value_or(scopes_.size());
-    auto total_udims = [&](const lang::DataType& dt,
-                           const lang::CompactVector<lang::RangeDim>& vdims,
+    auto total_udims = [&](const lang::DataType& dt, const lang::CompactVector<lang::RangeDim>& vdims,
                            const lang::ResolvedType& rt) -> uint32_t {
       size_t td_n = rt.unpacked_dims.size();
       if (td_n == 0u)
-        if (const auto* u = LookupTypedefUnpackedDims(dt, ps.scope_idx))
-          td_n = u->size();
+        if (const auto* u = LookupTypedefUnpackedDims(dt, ps.scope_idx)) td_n = u->size();
       return static_cast<uint32_t>(vdims.size() + td_n);
     };
     auto resolve_local_td = [&](const lang::TypedefDecl& td) -> lang::ResolvedType {
@@ -677,13 +685,33 @@ Status Lowerer::LowerAllSubprogramBodies() {
         // Persistent static variable backed by a hidden `SimSignal` in `StateBuffer`!
         const SignalId ssid = RegisterStaticLocalSignal(
             lv, lrt, sub.name + "." + lv.name, ir_sub.full_path + "." + lv.name, ps.scope_idx);
-        if (ps.owner_class.IsValid() && ps.owner_class.Index() < design_.classes.size()) {
-          design_.classes[ps.owner_class.Index()].static_fields.emplace(sub.name + "." + lv.name,
-                                                                        ssid);
+        const uint32_t s_udims = total_udims(lv.type, lv.unpacked_dims, lrt);
+        if (s_udims > 0u && design_.signals[ssid.Index()].hvl_kind == ir::HvlKind::kNone) {
+          ir::SimSignal& ssig = design_.signals[ssid.Index()];
+          const auto* eu = EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, ps.scope_idx);
+          uint32_t fsz = 0u;
+          int64_t flo = 0;
+          bool fdesc = false;
+          bool ok = (eu != nullptr && !eu->empty()) &&
+                    TryExtractFixedRangeDim((*eu)[0], eval_sidx, fsz, flo, fdesc);
+          if (!ok && !lrt.unpacked_dims.empty() && lrt.unpacked_dims[0].count > 0u &&
+              (lrt.unpacked_dims[0].kind == lang::RangeDim::Kind::kRange ||
+               lrt.unpacked_dims[0].kind == lang::RangeDim::Kind::kSize)) {
+            fsz = lrt.unpacked_dims[0].count, flo = std::min(lrt.unpacked_dims[0].left, lrt.unpacked_dims[0].right);
+            fdesc = lrt.unpacked_dims[0].left > lrt.unpacked_dims[0].right, ok = true;
+          }
+          if (ok && fsz > 0u) {
+            ssig.hvl_kind = ir::HvlKind::kDynArray, ssig.width = 64u, ssig.msb = 63, ssig.lsb = 0;
+            ssig.is_signed = false, ssig.four_state = false, ssig.is_real = false;
+            ssig.init_val = Logic4::Zero(64, false);
+            ssig.fixed_array_size = fsz, ssig.fixed_array_lo = flo, ssig.fixed_array_descending = fdesc;
+            if (s_udims >= 2u && ssig.hvl_elem_kind == ir::HvlKind::kNone) ssig.hvl_elem_kind = ir::HvlKind::kDynArray;
+            ssig.hvl_elem_width = lrt.width, ssig.hvl_elem_signed = lrt.is_signed;
+            ssig.hvl_elem_four_state = lrt.four_state, ssig.hvl_elem_is_real = (lrt.kind == lang::BaseTypeKind::kReal);
+          }
         }
-        // IEEE 1800-2023 §6.21: Static local variables with non-constant initializers
-        // execute once before any `initial` block. Snapshot prior static locals before inserting
-        // `lv.name` so `static int a = f(); static int b = a + 1;` resolves cleanly.
+        if (ps.owner_class.IsValid() && ps.owner_class.Index() < design_.classes.size())
+          design_.classes[ps.owner_class.Index()].static_fields.emplace(sub.name + "." + lv.name, ssid);
         if (lv.init != nullptr) {
           const ir::SimSignal& ssig = design_.signals[ssid.Index()];
           const bool folded_const =
@@ -691,72 +719,49 @@ Status Lowerer::LowerAllSubprogramBodies() {
               ((lrt.kind == lang::BaseTypeKind::kReal &&
                 std::holds_alternative<lang::RealLiteralExpr>(lv.init->node)) ||
                (lrt.kind != lang::BaseTypeKind::kReal && has_const_init));
-          if (!folded_const && !IsUnspecializedTemplate(ps.owner_class)) {
-            global_inits_.push_back({.decl = &lv,
-                                     .signal = ssid,
-                                     .pkg_name = eff_pkg,
-                                     .owner_class = ps.owner_class,
-                                     .scope_idx = ps.scope_idx,
-                                     .gen_ctx = ps.gen_ctx,
-                                     .local_static_signals = fb.static_signals,
+          if (!folded_const && !IsUnspecializedTemplate(ps.owner_class))
+            global_inits_.push_back({.decl = &lv, .signal = ssid, .pkg_name = eff_pkg,
+                                     .owner_class = ps.owner_class, .scope_idx = ps.scope_idx,
+                                     .gen_ctx = ps.gen_ctx, .local_static_signals = fb.static_signals,
                                      .local_static_types = fb.static_types,
                                      .local_val_params = fb.local_val_params});
-          }
         }
         fb.EraseLocalParam(lv.name);
-        fb.slot_by_name.erase(lv.name);
-        fb.type_by_name.erase(lv.name);
-        fb.static_arrays.erase(lv.name);
-        fb.static_signals.insert_or_assign(lv.name, ssid);
-        fb.static_types.insert_or_assign(lv.name, lrt);
-        fb.static_sig_unpacked_dims[ssid.raw] = total_udims(lv.type, lv.unpacked_dims, lrt);
+        fb.slot_by_name.erase(lv.name), fb.type_by_name.erase(lv.name), fb.static_arrays.erase(lv.name);
+        fb.static_signals.insert_or_assign(lv.name, ssid), fb.static_types.insert_or_assign(lv.name, lrt);
+        fb.static_sig_unpacked_dims[ssid.raw] = s_udims;
       } else {
         const uint32_t slot = AddBlockLocalSlot(
             fb, lv, lrt, total_udims(lv.type, lv.unpacked_dims, lrt), ps.scope_idx);
         const ir::LocalSlotMeta& lmeta = (*fb.slots)[slot];
         if (lv.init != nullptr) {
           ir::IrLvalue init_lhs{
-              .target = ir::LocalLval{.slot = slot,
-                                      .width = lmeta.width,
-                                      .is_signed = lmeta.is_signed,
-                                      .four_state = lmeta.four_state,
+              .target = ir::LocalLval{.slot = slot, .width = lmeta.width,
+                                      .is_signed = lmeta.is_signed, .four_state = lmeta.four_state,
                                       .slice = std::nullopt},
-              .width = lmeta.width,
-              .is_signed = lmeta.is_signed,
-              .four_state = lmeta.four_state,
-              .is_real = lmeta.is_real,
-              .hvl_kind = lmeta.hvl_kind,
-              .class_id = lmeta.class_id,
-              .enum_id = lmeta.enum_id,
-          };
+              .width = lmeta.width, .is_signed = lmeta.is_signed, .four_state = lmeta.four_state,
+              .is_real = lmeta.is_real, .hvl_kind = lmeta.hvl_kind,
+              .class_id = lmeta.class_id, .enum_id = lmeta.enum_id};
           Result<ir::IrExprPtr> init_res;
-          if (const auto* ne = std::get_if<lang::NewExpr>(&lv.init->node)) {
+          if (const auto* ne = std::get_if<lang::NewExpr>(&lv.init->node))
             init_res = LowerNewExpr(*ne, init_lhs, *lv.init, ps.scope_idx, &fb, eff_pkg, lv.loc);
-          } else if (IsCollectionLiteral(*lv.init, init_lhs.hvl_kind)) {
-            init_res =
-                LowerCollectionLiteral(*lv.init, init_lhs, ps.scope_idx, &fb, eff_pkg, lv.loc);
-          } else {
+          else if (IsCollectionLiteral(*lv.init, init_lhs.hvl_kind))
+            init_res = LowerCollectionLiteral(*lv.init, init_lhs, ps.scope_idx, &fb, eff_pkg, lv.loc);
+          else {
             init_res = LowerExpr(*lv.init, ps.scope_idx, &fb, &lrt, eff_pkg);
-            if (init_res.has_value() && init_lhs.hvl_kind == ir::HvlKind::kQueue &&
-                *init_res != nullptr) {
-              if (auto* clit = ir::GetBoxedIf<ir::CollectionLitIrExpr>((*init_res)->node);
-                  clit != nullptr) {
+            if (init_res.has_value() && init_lhs.hvl_kind == ir::HvlKind::kQueue && *init_res)
+              if (auto* clit = ir::GetBoxedIf<ir::CollectionLitIrExpr>((*init_res)->node))
                 clit->kind = ir::HvlKind::kQueue;
-              }
-            }
           }
           if (!init_res.has_value()) {
-            if (!Recovering())
-              return std::unexpected(std::move(init_res).error());
+            if (!Recovering()) return std::unexpected(std::move(init_res).error());
             RecordLowerError(init_res.error());
             continue;
           }
           ir_sub.body.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
-              .node = ir::AssignIrStmt{.non_blocking = false,
-                                       .lhs = std::move(init_lhs),
+              .node = ir::AssignIrStmt{.non_blocking = false, .lhs = std::move(init_lhs),
                                        .rhs = std::move(*init_res)},
-              .loc = lv.loc,
-          }));
+              .loc = lv.loc}));
         }
       }
     }

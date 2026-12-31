@@ -14,9 +14,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <ranges>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -501,5 +503,23 @@ void CollectClassEnabledConstraintSubObjRefs(const ir::SimDesign& design, ClassI
 ///        `rand`/`randc` field (excluding handle fields) or at least one enabled constraint block.
 [[nodiscard]] bool ClassHasActiveRandOrConstraint(const ir::SimDesign& design,
                                                   const ClassObjectSlot& obj, ClassId cid) noexcept;
+
+/// @brief Signal reader callback matching `Kernel::Impl::ReadEffectiveSignal`.
+using CrvReadSignalFn = std::function<Result<Logic4>(SignalId)>;
+
+/// @brief Snapshots all static properties (`static_fields`) across the inheritance hierarchy of
+///        @p cid into `req.state_values` / `req.array_values` under @p prefix.
+void SnapshotCrvClassStaticFields(const ir::SimDesign& design, const HvlHeap& heap, ClassId cid,
+                                  std::string_view prefix, const CrvReadSignalFn& read_sig,
+                                  SolveRequest& req, AssocKeyMap* sparse_assoc_keys);
+
+/// @brief Scans enabled constraint blocks of @p root_ccir and `req.inline_constraints` for
+///        `__svpp_static_sig_<id>` references (from scoped `Cfg::PROP` or `sub.PROP` static
+///        accesses) and snapshots their live runtime values into `req`.
+void SnapshotReferencedCrvStaticSignals(const ir::SimDesign& design, const HvlHeap& heap,
+                                        const ir::ConstraintClassIR* root_ccir,
+                                        const ClassObjectSlot& root_obj,
+                                        const CrvReadSignalFn& read_sig, SolveRequest& req,
+                                        AssocKeyMap* sparse_assoc_keys);
 
 }  // namespace svpp::sim::detail

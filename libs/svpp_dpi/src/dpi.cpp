@@ -444,9 +444,7 @@ void DpiRuntime::DetachKernelAndRegistries() {
 
 void DpiRuntime::Detach() {
   DetachKernelAndRegistries();
-  if (libs_.empty()) {
-    export_stub_.reset();
-  }
+  if (libs_.empty()) export_stub_.reset();
 }
 
 Result<void*> DpiRuntime::ResolveImportSymbol(std::string_view c_name) const {
@@ -455,9 +453,23 @@ Result<void*> DpiRuntime::ResolveImportSymbol(std::string_view c_name) const {
       return *sym;
     }
   }
+  if (!c_name.empty()) {
+    const std::string sym_name(c_name);
+#ifdef _WIN32
+    if (auto* p = reinterpret_cast<void*>(::GetProcAddress(::GetModuleHandleW(nullptr), sym_name.c_str())))
+      return p;
+    for (const wchar_t* mod_name : {L"ucrtbase.dll", L"ucrtbased.dll", L"msvcrt.dll"}) {
+      if (HMODULE crt = ::GetModuleHandleW(mod_name); crt != nullptr)
+        if (auto* p = reinterpret_cast<void*>(::GetProcAddress(crt, sym_name.c_str()))) return p;
+    }
+#else
+    if (void* p = ::dlsym(RTLD_DEFAULT, sym_name.c_str()); p != nullptr) return p;
+#endif
+  }
   return std::unexpected(Error::Make(
       ErrorCode::kRuntime,
-      fmt::format("DPI-C import symbol '{}' not found in any loaded -sv_lib library", c_name)));
+      fmt::format("DPI-C import symbol '{}' not found in loaded -sv_lib or default libc symbols",
+                  c_name)));
 }
 
 Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
@@ -507,17 +519,9 @@ void* DpiRuntime::GetExportShim(std::string_view c_name) const noexcept {
 
 namespace detail {
 
-std::optional<ExportFullEntry> FindScopedExportForAbi(std::string_view name) {
-  return FindScopedExport(name);
-}
-
-void* CaptureActiveDpiStatePtr() noexcept {
-  return &State();
-}
-
-void BindFiberActiveDpiStatePtr(void* state_ptr) noexcept {
-  g_fiber_dpi_state = static_cast<ActiveDpiState*>(state_ptr);
-}
+std::optional<ExportFullEntry> FindScopedExportForAbi(std::string_view name) { return FindScopedExport(name); }
+void* CaptureActiveDpiStatePtr() noexcept { return &State(); }
+void BindFiberActiveDpiStatePtr(void* state_ptr) noexcept { g_fiber_dpi_state = static_cast<ActiveDpiState*>(state_ptr); }
 
 }  // namespace detail
 
@@ -551,14 +555,8 @@ void RetainDpiAbiSymbols() noexcept {
 
 extern "C" {
 
-const char* svDpiVersion(void) {
-  // IEEE 1800-2023 Annex I §I.7 specifies the canonical ABI version string "1800-2005".
-  return "1800-2005";
-}
-
-svScope svGetScope(void) {
-  return svpp::dpi::g_current_dpi_scope;
-}
+const char* svDpiVersion(void) { return "1800-2005"; }  // IEEE 1800-2023 Annex I §I.7
+svScope svGetScope(void) { return svpp::dpi::g_current_dpi_scope; }
 
 svScope svSetScope(const svScope scope) {
   svScope prev = svpp::dpi::g_current_dpi_scope;

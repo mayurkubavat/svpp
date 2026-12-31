@@ -514,6 +514,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
   }
 
   // Constrained fallback: populate solver request for nested sub-objects and root object.
+  auto read_sig = [&](SignalId sid) { return ReadEffectiveSignal(state, sid); };
   req.class_id = cid;
   req.object_id = oid;
   req.rng_seed = NextObjectSolveSeed(oid);
@@ -572,6 +573,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
             pfx_name, sobj->fields[i].bits.Resize(sfm.width, sfm.is_signed));
       }
     }
+    SnapshotCrvClassStaticFields(design, hvl_heap, nested.cid, nested.prefix, read_sig, req,
+                                 &sparse_assoc_keys);
     if (nested.active_rand) {
       for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
         if (cc.class_id != nested.cid) {
@@ -630,6 +633,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
                                         obj->fields[i].bits.Resize(fm.width, fm.is_signed));
     }
   }
+  SnapshotCrvClassStaticFields(design, hvl_heap, cid, "", read_sig, req, &sparse_assoc_keys);
 
   const ir::ConstraintClassIR* root_ccir = nullptr;
   for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
@@ -638,6 +642,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
       break;
     }
   }
+  SnapshotReferencedCrvStaticSignals(design, hvl_heap, root_ccir, *obj, read_sig, req,
+                                     &sparse_assoc_keys);
   bool promotes_non_rand = false;
   if (!only_set.empty()) {
     for (const ir::ClassFieldMeta& fm : cdef.fields) {

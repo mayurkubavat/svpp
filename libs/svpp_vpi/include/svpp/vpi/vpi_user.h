@@ -74,12 +74,12 @@ typedef void* vpiHandle;
 #define vpiStringVar 616      /**< SystemVerilog string variable object type. */
 #define vpiEnumVar 617        /**< SystemVerilog enum variable object type. */
 #define vpiStructVar 618      /**< SystemVerilog struct variable object type. */
-#define vpiArrayVar 622       /**< Unpacked array variable object type. */
+#define vpiArrayVar vpiRegArray /**< Unpacked array variable object type (`vpiRegArray`). */
 #define vpiPackedArrayVar 623 /**< Packed array variable object type. */
 #define vpiPacked 630         /**< Boolean property indicating packed layout. */
 #define vpiEnumNet 680        /**< SystemVerilog enum net object type. */
 #define vpiStructNet 683      /**< SystemVerilog struct net object type. */
-#define vpiArrayNet 692       /**< Unpacked array net object type. */
+#define vpiArrayNet vpiNetArray /**< Unpacked array net object type (`vpiNetArray`). */
 #define vpiPackedArrayNet 693 /**< Packed array net object type. */
 #define vpiMember 742         /**< Struct/union member iteration relation. */
 #define vpiAssertion 744      /**< Assertion iteration relation (IEEE 1800 §39). */

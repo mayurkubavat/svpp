@@ -125,6 +125,17 @@ struct ConstraintExpr;
 /// @brief Shared immutable pointer to a constraint expression node.
 using ConstraintExprPtr = std::shared_ptr<const ConstraintExpr>;
 
+/// @brief One outer object-array indexing hop inside a nested CRV target path.
+///
+/// Models an indexed element selection `array_name[index]` (for example `obj_arr[i]` or flattened
+/// multi-dimensional `grid[i * C + j]`) followed by an optional dotted member suffix
+/// (`member_suffix`, for example `"sub.dyn_arr"` or `"cfg.vals"`).
+struct CIndexedPathHop {
+  std::string array_name;     ///< Array field name relative to the root or preceding hop.
+  ConstraintExprPtr index;    ///< Normalized flat element index expression into `array_name`.
+  std::string member_suffix;  ///< Optional dotted member path appended after indexing.
+};
+
 /// @brief Constant integral literal inside a constraint expression.
 struct CConstExpr {
   Logic4 value = Logic4::Zero(32, true);  ///< Constant bit value.
@@ -144,11 +155,13 @@ struct CArrayIndexExpr {
   uint32_t elem_width = 32;  ///< Element (or member field) bit width.
   bool elem_signed = true;   ///< Element signedness.
   std::string field_suffix;  ///< Non-empty for object-array member access `arr[i].field`.
+  std::vector<CIndexedPathHop> outer_hops = {};  ///< Optional outer object-array indexing hops.
 };
 
 /// @brief Dynamic array or queue length query `arr.size()` inside a constraint.
 struct CArraySizeExpr {
-  std::string array_name;  ///< Target array field name.
+  std::string array_name;                        ///< Target array field name.
+  std::vector<CIndexedPathHop> outer_hops = {};  ///< Optional outer object-array indexing hops.
 };
 
 /// @brief Array reduction method inside a solver constraint (IEEE 1800-2023 §18.5.8.2).
@@ -313,9 +326,10 @@ struct UniqueConstraintItem {
 
 /// @brief Iterative constraint `foreach (array_name[iter_var]) { body... }` (§18.5.8.1).
 struct ForeachConstraintItem {
-  std::string array_name;            ///< Target array name.
-  std::string iter_var;              ///< Loop index variable name.
-  std::vector<ConstraintItem> body;  ///< Body constraints instantiated per element.
+  std::string array_name;                   ///< Target array name (or `__fixed:<lo>:<sz>:<desc>`).
+  std::string iter_var;                     ///< Loop index variable name.
+  std::vector<ConstraintItem> body;              ///< Body constraints instantiated per element.
+  std::vector<CIndexedPathHop> outer_hops = {};  ///< Optional outer object-array indexing hops.
 };
 
 /// @brief Discriminated union of all constraint block statement payloads.

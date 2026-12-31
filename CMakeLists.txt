@@ -137,6 +137,7 @@ install(FILES libs/svpp_sdk/include/svpp/sdk.hpp
 install(FILES libs/svpp_dpi/include/svpp/dpi/svdpi.h
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/svpp/dpi")
 install(FILES libs/svpp_vpi/include/svpp/vpi/vpi_user.h
+              libs/svpp_vpi/include/svpp/vpi/sv_vpi_user.h
         DESTINATION "${CMAKE_INSTALL_INCLUDEDIR}/svpp/vpi")
 install(DIRECTORY share/uvm
         DESTINATION "${CMAKE_INSTALL_DATADIR}/svpp")

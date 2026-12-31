@@ -233,6 +233,9 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
           return crave::NodePtr(
               new crave::Constant(0u, std::max<uint32_t>(1u, node.width), node.is_signed));
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
+          if (!node.outer_hops.empty()) {
+            return LowerIndexedPathArraySize(lc, node);
+          }
           if (lc.array_size_vars != nullptr) {
             if (const auto svit = lc.array_size_vars->find(node.array_name);
                 svit != lc.array_size_vars->end()) {
@@ -254,6 +257,9 @@ Result<crave::NodePtr> LowerConstraintExpr(LowerContext& lc, const ir::Constrain
           }
           return crave::NodePtr(new crave::Constant(static_cast<uint64_t>(sz), 32u, true));
         } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
+          if (!node.outer_hops.empty()) {
+            return LowerIndexedPathArrayIndex(lc, node);
+          }
           const uint32_t ew = std::max<uint32_t>(1u, node.elem_width);
           const auto avit = lc.req.array_values.find(node.array_name);
           size_t sz = 0u;

@@ -21,7 +21,6 @@
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <charconv>
 #include <crave/ir/visitor/FixWidthVisitor.hpp>
 #include <memory>
 #include <sstream>
@@ -106,8 +105,20 @@ void CollectConstraintVarNames(const ir::ConstraintExpr& expr,
           if (node.index) {
             CollectConstraintVarNames(*node.index, out);
           }
+          for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+            out.insert(hop.array_name);
+            if (hop.index) {
+              CollectConstraintVarNames(*hop.index, out);
+            }
+          }
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
           out.insert(node.array_name);
+          for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+            out.insert(hop.array_name);
+            if (hop.index) {
+              CollectConstraintVarNames(*hop.index, out);
+            }
+          }
         } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
           out.insert(node.array_name);
           if (node.with_expr) {
@@ -211,15 +222,11 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
   if (!node.target) {
     return OkStatus();
   }
-  const VarInfo* target_vi = nullptr;
-  if (const auto* vref = std::get_if<ir::CVarRefExpr>(&node.target->node);
-      vref != nullptr && lc.vars.contains(vref->name) && lc.vars.at(vref->name).is_rand) {
-    target_vi = &lc.vars.at(vref->name);
-  } else if (const auto* szref = std::get_if<ir::CArraySizeExpr>(&node.target->node);
-             szref != nullptr && lc.array_size_vars != nullptr &&
-             lc.array_size_vars->contains(szref->array_name)) {
-    target_vi = &lc.array_size_vars->at(szref->array_name);
+  if (guard && lc.state_refs != nullptr) {
+    lc.state_refs->unsupported = true;
+    return OkStatus();
   }
+  const VarInfo* target_vi = ResolveDistTargetVar(lc, *node.target);
   static const std::unordered_map<std::string, Logic4> kEmptyStateVals;
   const auto& dist_fold_state = (lc.state_refs != nullptr) ? kEmptyStateVals : lc.req.state_values;
   auto eval_weight_u64 = [&](const ir::ConstraintExpr& wexpr) -> Result<std::optional<uint64_t>> {
@@ -237,26 +244,32 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
     }
     return TryEvalConstU64(wexpr, dist_fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
   };
-  if (target_vi == nullptr || guard) {
-    // Fallback when target is a state var or under a conditional guard:
-    // enforce membership in the non-zero-weight ranges.
+  auto emit_membership_fallback = [&]() -> Status {
     SVPP_ASSIGN_OR_RETURN(crave::NodePtr tgt, LowerConstraintExpr(lc, *node.target));
     crave::NodePtr any_range;
     for (const ir::DistItemIR& di : node.items) {
       if (!di.low) {
         continue;
       }
-      uint64_t wval = 1u;
+      crave::NodePtr dyn_pos_w;
       if (di.weight != nullptr) {
         SVPP_ASSIGN_OR_RETURN(const auto w_opt, eval_weight_u64(*di.weight));
-        if (!w_opt.has_value() && lc.state_refs != nullptr) {
-          lc.state_refs->unsupported = true;
-          return OkStatus();
+        if (!w_opt.has_value()) {
+          if (lc.state_refs != nullptr) {
+            lc.state_refs->unsupported = true;
+            return OkStatus();
+          }
+          SVPP_ASSIGN_OR_RETURN(crave::NodePtr wn, LowerConstraintExpr(lc, *di.weight));
+          if (crave::is_boolean_ir_node(*wn)) {
+            dyn_pos_w = wn;
+          } else {
+            const unsigned ww = std::max(1u, crave::expr_width_ir_node(*wn, true));
+            const bool ws = crave::expr_signed_ir_node(*wn, true);
+            dyn_pos_w = crave::NodePtr(new crave::GreaterOpr(wn, new crave::Constant(0u, ww, ws)));
+          }
+        } else if (*w_opt == 0u) {
+          continue;
         }
-        wval = w_opt.value_or(1u);
-      }
-      if (wval == 0u) {
-        continue;
       }
       SVPP_ASSIGN_OR_RETURN(crave::NodePtr lo, LowerConstraintExpr(lc, *di.low));
       crave::NodePtr rnode;
@@ -265,6 +278,9 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
       } else {
         SVPP_ASSIGN_OR_RETURN(crave::NodePtr hi, LowerConstraintExpr(lc, *di.high));
         rnode = crave::NodePtr(new crave::RangeExpr(tgt, lo, hi));
+      }
+      if (dyn_pos_w) {
+        rnode = crave::NodePtr(new crave::LogicalAndOpr(dyn_pos_w, rnode));
       }
       any_range = any_range ? crave::NodePtr(new crave::LogicalOrOpr(any_range, rnode)) : rnode;
     }
@@ -277,6 +293,9 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
                        any_range ? any_range : crave::NodePtr(new crave::Constant(false)), guard,
                        soft, soft ? &svars : nullptr);
     return OkStatus();
+  };
+  if (target_vi == nullptr) {
+    return emit_membership_fallback();
   }
 
   const VarInfo& vi = *target_vi;
@@ -295,6 +314,9 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
       if (lc.state_refs != nullptr) {
         lc.state_refs->unsupported = true;
         return OkStatus();
+      }
+      if (guard) {
+        return emit_membership_fallback();
       }
       return std::unexpected(Error::Make(
           ErrorCode::kRuntime,
@@ -315,6 +337,9 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
         if (lc.state_refs != nullptr) {
           lc.state_refs->unsupported = true;
           return OkStatus();
+        }
+        if (guard) {
+          return emit_membership_fallback();
         }
         return std::unexpected(Error::Make(
             ErrorCode::kRuntime,
@@ -350,6 +375,9 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
         lc.state_refs->unsupported = true;
         return OkStatus();
       }
+      if (guard) {
+        return emit_membership_fallback();
+      }
       return std::unexpected(Error::Make(
           ErrorCode::kRuntime,
           "dist range bounds and weights must evaluate to compile/state constants", loc));
@@ -357,10 +385,8 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
     if (w_u64 > 0u) {
       const int64_t lo = *lo_opt;
       const int64_t hi = *hi_opt;
-      // IEEE 1800-2023 §18.5.4: reversed range (`lo > hi`) is empty (matching unsigned `dist`).
       if (lo <= hi) {
         if (vi.width == 1u) {
-          // CRAVE represents 1-bit signed terminals as Z3 Bool (`false`==0, `true`==-1).
           const bool inc_neg1 = (lo <= -1 && -1 <= hi);
           const bool inc_zero = (lo <= 0 && 0 <= hi);
           if (inc_neg1 || inc_zero) {
@@ -390,21 +416,19 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
     }
   }
 
+  const bool soft = block_soft || node.is_soft;
+  std::unordered_set<std::string> svars;
+  if (soft) {
+    CollectConstraintVarNames(*node.target, svars);
+  }
   if (!has_nonzero) {
-    EmitConstraintNode(lc, bname, crave::NodePtr(new crave::Constant(false)), guard,
-                       block_soft || node.is_soft);
+    EmitConstraintNode(lc, bname, crave::NodePtr(new crave::Constant(false)), guard, soft,
+                       soft ? &svars : nullptr);
     return OkStatus();
   }
 
-  // Register `DynamicDistRefExpr` into `vcon` using CRAVE's Context protocol.
   const bool is_bool_1s = (vi.width == 1u && vi.is_signed);
   if (is_bool_1s) {
-    // 1-bit signed terminals are Z3 Bool in CRAVE; emit the exact membership constraint directly.
-    const bool soft = block_soft || node.is_soft;
-    std::unordered_set<std::string> svars;
-    if (soft) {
-      CollectConstraintVarNames(*node.target, svars);
-    }
     EmitConstraintNode(lc, bname,
                        in_ranges ? in_ranges : crave::NodePtr(new crave::Constant(false)), guard,
                        soft, soft ? &svars : nullptr);
@@ -417,15 +441,18 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
   lc.vcon.dist_references.emplace_back(tmp_id, std::move(ref_expr));
   lc.vcon.user_dist_references.insert(tmp_id);
   lc.vcon.dist_ref_to_var_map[tmp_id] = vi.id;
+  if (guard) {
+    lc.guarded_dist_refs.emplace(tmp_id, VarInfo{.id = tmp_id,
+                                                 .width = vi.width,
+                                                 .is_signed = vi.is_signed,
+                                                 .is_rand = false,
+                                                 .is_randc = false,
+                                                 .node = tmp_var});
+  }
 
   crave::NodePtr bind_eq(new crave::EqualOpr(vi.node, tmp_var));
   crave::NodePtr dist_node =
       in_ranges ? crave::NodePtr(new crave::LogicalAndOpr(bind_eq, in_ranges)) : bind_eq;
-  const bool soft = block_soft || node.is_soft;
-  std::unordered_set<std::string> svars;
-  if (soft) {
-    CollectConstraintVarNames(*node.target, svars);
-  }
   EmitConstraintNode(lc, bname, dist_node, guard, soft, soft ? &svars : nullptr);
   return OkStatus();
 }
@@ -459,7 +486,20 @@ void ResolveSolveOrderExprVars(const ir::ConstraintExpr& expr, LowerContext& lc,
           }
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
           if (lc.array_size_vars != nullptr) {
-            if (const auto svit = lc.array_size_vars->find(node.array_name);
+            std::string key = node.array_name;
+            if (!node.outer_hops.empty()) {
+              static const std::unordered_map<std::string, Logic4> kEmptyStateVals;
+              const auto& fold_state =
+                  (lc.state_refs != nullptr) ? kEmptyStateVals : lc.req.state_values;
+              const auto p = ResolveConcreteIndexedPath(node.outer_hops, fold_state, lc.iter_env,
+                                                        lc.array_sizes, &lc.vars,
+                                                        &lc.req.array_values);
+              if (!p.has_value() || p->empty()) {
+                return;
+              }
+              key = *p;
+            }
+            if (const auto svit = lc.array_size_vars->find(key);
                 svit != lc.array_size_vars->end() && svit->second.is_rand &&
                 !svit->second.is_randc) {
               out.push_back(svit->second.id);
@@ -472,6 +512,16 @@ void ResolveSolveOrderExprVars(const ir::ConstraintExpr& expr, LowerContext& lc,
           static const std::unordered_map<std::string, Logic4> kEmptyStateVals;
           const auto& fold_state =
               (lc.state_refs != nullptr) ? kEmptyStateVals : lc.req.state_values;
+          std::string arr_key = node.array_name;
+          if (!node.outer_hops.empty()) {
+            const auto p = ResolveConcreteIndexedPath(node.outer_hops, fold_state, lc.iter_env,
+                                                      lc.array_sizes, &lc.vars,
+                                                      &lc.req.array_values);
+            if (!p.has_value() || p->empty()) {
+              return;
+            }
+            arr_key = *p;
+          }
           const auto cidx =
               TryEvalConstI64(*node.index, fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
           if (!cidx.has_value()) {
@@ -483,11 +533,11 @@ void ResolveSolveOrderExprVars(const ir::ConstraintExpr& expr, LowerContext& lc,
           if (*cidx < 0) {
             return;
           }
-          if (const auto sz_it = lc.array_sizes.find(node.array_name);
+          if (const auto sz_it = lc.array_sizes.find(arr_key);
               sz_it != lc.array_sizes.end() && static_cast<size_t>(*cidx) >= sz_it->second) {
             return;
           }
-          std::string ename = ArrayElemKey(node.array_name, static_cast<size_t>(*cidx));
+          std::string ename = ArrayElemKey(arr_key, static_cast<size_t>(*cidx));
           if (!node.field_suffix.empty()) {
             ename.push_back('.');
             ename.append(node.field_suffix);
@@ -705,7 +755,7 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
           }
           return OkStatus();
         } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
-          const ForeachIterRange rng = ResolveForeachRange(node.array_name, lc.array_sizes);
+          const ForeachIterRange rng = ResolveForeachItemRange(lc, node);
           const auto saved = lc.iter_env;
           for (size_t i = 0; i < rng.count; ++i) {
             lc.iter_env[node.iter_var] = rng.start + static_cast<int64_t>(i) * rng.step;
@@ -718,39 +768,6 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
         }
       },
       item.node);
-}
-
-ForeachIterRange ResolveForeachRange(std::string_view array_name,
-                                     const std::unordered_map<std::string, size_t>& array_sizes) {
-  constexpr std::string_view kFixedPfx = "__fixed:";
-  if (array_name.starts_with(kFixedPfx)) {
-    std::string_view rest = array_name.substr(kFixedPfx.size());
-    const size_t c1 = rest.find(':');
-    const size_t c2 = (c1 != std::string_view::npos) ? rest.find(':', c1 + 1u) : c1;
-    if (c1 != std::string_view::npos && c2 != std::string_view::npos) {
-      int64_t lo = 0;
-      uint64_t sz = 0u;
-      int desc = 0;
-      const auto p1 = rest.substr(0u, c1);
-      const auto p2 = rest.substr(c1 + 1u, c2 - c1 - 1u);
-      const auto p3 = rest.substr(c2 + 1u);
-      auto r1 = std::from_chars(p1.data(), p1.data() + p1.size(), lo);
-      auto r2 = std::from_chars(p2.data(), p2.data() + p2.size(), sz);
-      auto r3 = std::from_chars(p3.data(), p3.data() + p3.size(), desc);
-      if (r1.ec == std::errc{} && r2.ec == std::errc{} && r3.ec == std::errc{}) {
-        const size_t cnt = static_cast<size_t>(std::min<uint64_t>(sz, 65536u));
-        if (desc != 0 && cnt > 0u) {
-          return ForeachIterRange{
-              .start = lo + static_cast<int64_t>(cnt - 1u), .step = -1, .count = cnt};
-        }
-        return ForeachIterRange{.start = lo, .step = 1, .count = cnt};
-      }
-    }
-    return {};
-  }
-  const size_t sz =
-      array_sizes.contains(std::string(array_name)) ? array_sizes.at(std::string(array_name)) : 0u;
-  return ForeachIterRange{.start = 0, .step = 1, .count = sz};
 }
 
 }  // namespace svpp::crave_adapter::detail

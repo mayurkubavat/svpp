@@ -53,7 +53,8 @@ inline constexpr ir::DpiTypeKind kMaxDpiTypeKind = ir::DpiTypeKind::kUnpackedStr
 /// `SimClockingBlock`, `LocalSlotMeta`, `SubprogramArgMeta`, `IrExpr`, `IrStmt`, `GlsTimingIR`, `UdpDefIR`,
 /// `UdpInstanceIR`, `SpecifyPathIR`, `TimingCheckIR`, `GateSwitchIR`, `SwitchPrimitiveIR`,
 /// `PullPrimitiveIR`, `NetAliasIR`, `NetStrengthDelayIR`, `DriverStrengthDelayIR`,
-/// `ArrayElemNetBridgeIR`), maximum enum enumerators (`HvlKind`, `SysFuncKind`, `DpiTypeKind`,
+/// `ArrayElemNetBridgeIR`, `CIndexedPathHop`, `CArrayIndexExpr`, `CArraySizeExpr`,
+/// `ForeachConstraintItem`), maximum enum enumerators (`HvlKind`, `SysFuncKind`, `DpiTypeKind`,
 /// `GlsEdgeKind`, `TimingCheckKind`, `SwitchPrimKind`, `StrengthLevel`), `IrExpr::node` and
 /// `IrStmt::node` variant alternative counts, and `SVPP_VERSION` (when defined) so any ABI or IR
 /// layout change automatically invalidates stale `.ircache` artifacts.
@@ -86,6 +87,10 @@ inline constexpr ir::DpiTypeKind kMaxDpiTypeKind = ir::DpiTypeKind::kUnpackedStr
   mix_u64(static_cast<uint64_t>(sizeof(ir::NetStrengthDelayIR)));
   mix_u64(static_cast<uint64_t>(sizeof(ir::DriverStrengthDelayIR)));
   mix_u64(static_cast<uint64_t>(sizeof(ir::ArrayElemNetBridgeIR)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::CIndexedPathHop)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::CArrayIndexExpr)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::CArraySizeExpr)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::ForeachConstraintItem)));
   mix_u64(static_cast<uint64_t>(kMaxHvlKind));
   mix_u64(static_cast<uint64_t>(kMaxSysFuncKind));
   mix_u64(static_cast<uint64_t>(kMaxDpiTypeKind));

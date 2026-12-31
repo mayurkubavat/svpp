@@ -179,6 +179,8 @@ struct LowerContext {
   std::unordered_set<std::string>
       emitted_constraint_names;  ///< Tracks all constraint names registered in `cm` to prevent
                                  ///< collisions.
+  std::unordered_map<int, VarInfo>
+      guarded_dist_refs;         ///< Guarded `dist` helper vars pinned during Z3 canonicalization.
   size_t item_seq = 0;           ///< Per-block item counter for unique `#N` constraint names.
   int next_local_cid = 1;        ///< Per-solve monotonic constraint ID counter.
 
@@ -596,6 +598,56 @@ struct ForeachIterRange {
 [[nodiscard]] ForeachIterRange ResolveForeachRange(
     std::string_view array_name, const std::unordered_map<std::string, size_t>& array_sizes);
 
+// -----------------------------------------------------------------------------
+// Indexed object-array path helpers (`crave_indexed_path.cpp`)
+// -----------------------------------------------------------------------------
+
+/// @brief Returns `true` iff flattened field name `fname` matches `hops` (plus optional
+///        `__elem_<idx>.<extra_suffix>` when `extra_suffix` is non-empty).
+[[nodiscard]] bool MatchOuterHopsFieldName(std::string_view fname,
+                                           const std::vector<ir::CIndexedPathHop>& hops,
+                                           std::string_view extra_suffix = {}) noexcept;
+
+/// @brief Resolves `hops` to a concrete flattened array key when every hop index constant-folds.
+/// Returns `std::nullopt` if any hop index is non-constant, or `""` if any hop index is OOB.
+[[nodiscard]] std::optional<std::string> ResolveConcreteIndexedPath(
+    const std::vector<ir::CIndexedPathHop>& hops,
+    const std::unordered_map<std::string, Logic4>& state_values,
+    const std::unordered_map<std::string, int64_t>& iter_env,
+    const std::unordered_map<std::string, size_t>& array_sizes,
+    const std::unordered_map<std::string, VarInfo>* active_vars = nullptr,
+    const std::unordered_map<std::string, std::vector<Logic4>>* array_values = nullptr);
+
+/// @brief Constant-evaluates `CArraySizeExpr` (both flat and `outer_hops` paths).
+[[nodiscard]] std::optional<size_t> TryEvalArraySizeConst(
+    const ir::CArraySizeExpr& node, const std::unordered_map<std::string, Logic4>& state_values,
+    const std::unordered_map<std::string, int64_t>& iter_env,
+    const std::unordered_map<std::string, size_t>& array_sizes,
+    const std::unordered_map<std::string, VarInfo>* active_vars = nullptr);
+
+/// @brief Resolves `ForeachConstraintItem` iteration bounds (both flat and `outer_hops` paths).
+[[nodiscard]] ForeachIterRange ResolveForeachItemRange(LowerContext& lc,
+                                                       const ir::ForeachConstraintItem& node);
+
+/// @brief Lowers a `CArraySizeExpr` with non-empty `outer_hops` (Phase-1 or Phase-2).
+[[nodiscard]] Result<crave::NodePtr> LowerIndexedPathArraySize(LowerContext& lc,
+                                                               const ir::CArraySizeExpr& node);
+
+/// @brief Lowers a `CArrayIndexExpr` with non-empty `outer_hops` (constant or dynamic indices).
+[[nodiscard]] Result<crave::NodePtr> LowerIndexedPathArrayIndex(LowerContext& lc,
+                                                                const ir::CArrayIndexExpr& node);
+
+/// @brief Resolves the active `rand` `VarInfo` targeted by a `dist` constraint (`CVarRefExpr`,
+///        `CArraySizeExpr`, or constant-indexed `CArrayIndexExpr`).
+[[nodiscard]] const VarInfo* ResolveDistTargetVar(LowerContext& lc,
+                                                  const ir::ConstraintExpr& target);
+
+/// @brief Records all flattened `fields` matching `hops` (plus outer array roots) into `out_names`.
+void CollectOuterHopsReferencedFields(const std::vector<ir::CIndexedPathHop>& hops,
+                                      std::string_view extra_suffix,
+                                      const std::vector<ir::RandFieldDecl>& fields,
+                                      std::unordered_set<std::string>& out_names);
+
 /// @brief Finds all active random dynamic/queue arrays whose `.size()` is referenced in
 /// constraints.
 [[nodiscard]] std::unordered_set<std::string> CollectSizeConstrainedDynArrays(
@@ -675,7 +727,8 @@ void ExtractSingleSolverZ3Partitions(const crave::VariableContainer& vcon,
     const std::vector<std::pair<std::string, VarInfo>>& active_rand_scalars,
     const std::vector<std::pair<std::string, std::vector<VarInfo>>>& active_rand_arrays,
     const crave::VariableGenerator& var_gen, std::mt19937& active_rng,
-    std::vector<crave::SolverPtr>* warm_solvers = nullptr, CrvProfileStats* profile = nullptr);
+    std::vector<crave::SolverPtr>* warm_solvers = nullptr, CrvProfileStats* profile = nullptr,
+    const std::unordered_map<int, VarInfo>* guarded_dist_refs = nullptr);
 
 // -----------------------------------------------------------------------------
 // Wide `randc` (`> 16` bits) & scalable large-array `unique` (`crave_randc_wide.cpp`)
@@ -691,8 +744,16 @@ inline constexpr size_t kFastUniqueArrayThreshold = 32u;
     const std::vector<const ir::ConstraintBlockIR*>& blocks,
     const std::unordered_map<std::string, size_t>& rand_array_sizes);
 
-/// @brief Collects non-`.size()` variable/array names referenced by `expr`.
-void CollectExprNonSizeRefs(const ir::ConstraintExpr& expr, std::unordered_set<std::string>& out);
+/// @brief Collects non-`.size()` variable/array names referenced by `expr`. When
+///        `candidate_names` is non-null, indexed `outer_hops` paths also record matching flattened
+///        candidate names (e.g. `items__elem_0.vals`).
+void CollectExprNonSizeRefs(const ir::ConstraintExpr& expr, std::unordered_set<std::string>& out,
+                            const std::vector<std::string>* candidate_names = nullptr);
+
+/// @brief Collects non-`.size()` variable/array names referenced by `item` (including `outer_hops`
+///        paths when `candidate_names` is provided).
+void CollectItemNonSizeRefs(const ir::ConstraintItem& item, std::unordered_set<std::string>& out,
+                            const std::vector<std::string>* candidate_names = nullptr);
 
 /// @brief Identifies large active `rand` arrays (`>= kFastUniqueArrayThreshold`) eligible for
 /// deterministic $O(N)$ distinct sampling without $O(N^2)$ pairwise Z3 clauses.
