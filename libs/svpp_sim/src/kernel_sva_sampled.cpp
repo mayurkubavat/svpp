@@ -575,6 +575,7 @@ void Kernel::Impl::FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, Sta
       RecordAssertionEvent(AssertionEvent{
           .time = now,
           .cycle = mon.cycle,
+          .scope = a.scope,
           .label = a.label,
           .kind = kstr,
           .outcome = AssertionOutcome::kFail,
@@ -587,10 +588,8 @@ void Kernel::Impl::FinalizePendingSvaAtEndOfSim(const ir::SimDesign& design, Sta
       });
       if (mon.ctl.fail_enabled && has_fail_action) {
         ++stats.fail_action_count;
-        queued_actions.push_back(QueuedSvaMatchCall{.stmt = fail_s,
-                                                    .locals = locs,
-                                                    .scope = a.scope,
-                                                    .scope_path = a.hier_scope_path});
+        queued_actions.push_back(QueuedSvaMatchCall{
+            .stmt = fail_s, .locals = locs, .scope = a.scope, .scope_path = a.hier_scope_path});
       }
     };
     for (const SvaPropAttempt& att : attempts) {

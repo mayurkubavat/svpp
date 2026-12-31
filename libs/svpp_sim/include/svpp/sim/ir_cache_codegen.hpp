@@ -35,7 +35,7 @@ namespace svpp::sim {
 
 /// @brief Canonical binary `.ircache` format schema version shared by the core
 ///        serializer/deserializer and CLI cache key computation.
-inline constexpr uint32_t kIrCacheSchemaVersion = 14u;
+inline constexpr uint32_t kIrCacheSchemaVersion = 16u;
 
 /// @brief Highest valid `ir::HvlKind` enumerator for `.ircache` codec bounds and fingerprinting.
 inline constexpr ir::HvlKind kMaxHvlKind = ir::HvlKind::kFixedArrayRef;
@@ -43,12 +43,17 @@ inline constexpr ir::HvlKind kMaxHvlKind = ir::HvlKind::kFixedArrayRef;
 /// @brief Highest valid `ir::SysFuncKind` enumerator for `.ircache` codec bounds and fingerprinting.
 inline constexpr ir::SysFuncKind kMaxSysFuncKind = ir::SysFuncKind::kSystem;
 
+/// @brief Highest valid `ir::DpiTypeKind` enumerator for `.ircache` codec bounds and
+///        fingerprinting.
+inline constexpr ir::DpiTypeKind kMaxDpiTypeKind = ir::DpiTypeKind::kUnpackedStruct;
+
 /// @brief Computes the compile-time 64-bit FNV-1a structural layout fingerprint for `.ircache`.
 ///
 /// Folds `kIrCacheSchemaVersion`, core IR structure sizes (`SimSignal`, `SimArray`,
-/// `LocalSlotMeta`, `IrExpr`, `IrStmt`), maximum enum enumerators (`HvlKind`, `SysFuncKind`),
-/// `IrExpr::node` and `IrStmt::node` variant alternative counts, and `SVPP_VERSION` (when
-/// defined) so any ABI or IR layout change automatically invalidates stale `.ircache` artifacts.
+/// `LocalSlotMeta`, `SubprogramArgMeta`, `IrExpr`, `IrStmt`), maximum enum enumerators
+/// (`HvlKind`, `SysFuncKind`, `DpiTypeKind`), `IrExpr::node` and `IrStmt::node` variant
+/// alternative counts, and `SVPP_VERSION` (when defined) so any ABI or IR layout change
+/// automatically invalidates stale `.ircache` artifacts.
 /// @return Deterministic 64-bit structural layout fingerprint for the current build.
 [[nodiscard]] constexpr uint64_t ComputeIrCacheStructuralFingerprint() noexcept {
   uint64_t h = 14695981039346656037ULL;
@@ -62,10 +67,12 @@ inline constexpr ir::SysFuncKind kMaxSysFuncKind = ir::SysFuncKind::kSystem;
   mix_u64(static_cast<uint64_t>(sizeof(ir::SimSignal)));
   mix_u64(static_cast<uint64_t>(sizeof(ir::SimArray)));
   mix_u64(static_cast<uint64_t>(sizeof(ir::LocalSlotMeta)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::SubprogramArgMeta)));
   mix_u64(static_cast<uint64_t>(sizeof(ir::IrExpr)));
   mix_u64(static_cast<uint64_t>(sizeof(ir::IrStmt)));
   mix_u64(static_cast<uint64_t>(kMaxHvlKind));
   mix_u64(static_cast<uint64_t>(kMaxSysFuncKind));
+  mix_u64(static_cast<uint64_t>(kMaxDpiTypeKind));
   mix_u64(static_cast<uint64_t>(std::variant_size_v<decltype(ir::IrExpr::node)>));
   mix_u64(static_cast<uint64_t>(std::variant_size_v<decltype(ir::IrStmt::node)>));
 #ifdef SVPP_VERSION

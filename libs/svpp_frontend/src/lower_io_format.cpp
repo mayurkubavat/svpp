@@ -506,11 +506,26 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerIoAndTimeStmt(
     return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(ts), .loc = loc});
   }
 
-  if (name == "$dumpfile" || name == "$dumpvars" || name == "$dumpoff" || name == "$dumpon" ||
-      name == "$dumplimit" || name == "$dumpflush" || name == "$svpp_tr_begin" ||
-      name == "$begin_tr" || name == "$svpp_tr_end" || name == "$end_tr") {
+  // Route waveform dump system-task aliases to standard `DumpControlIrStmt` kinds.
+  std::string_view dump_name = name;
+  if (name == "$fsdbDumpfile") {
+    dump_name = "$dumpfile";
+  } else if (name == "$fsdbDumpvars") {
+    dump_name = "$dumpvars";
+  } else if (name == "$fsdbDumpoff") {
+    dump_name = "$dumpoff";
+  } else if (name == "$fsdbDumpon") {
+    dump_name = "$dumpon";
+  } else if (name == "$fsdbDumpflush") {
+    dump_name = "$dumpflush";
+  }
+
+  if (dump_name == "$dumpfile" || dump_name == "$dumpvars" || dump_name == "$dumpoff" ||
+      dump_name == "$dumpon" || dump_name == "$dumplimit" || dump_name == "$dumpflush" ||
+      dump_name == "$dumpall" || dump_name == "$svpp_tr_begin" || dump_name == "$begin_tr" ||
+      dump_name == "$svpp_tr_end" || dump_name == "$end_tr") {
     ir::DumpControlIrStmt dc;
-    if (name == "$dumpfile") {
+    if (dump_name == "$dumpfile") {
       dc.kind = ir::DumpControlIrStmt::Kind::kDumpFile;
       if (!call.args.empty() && call.args[0] != nullptr) {
         auto e = LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx);
@@ -519,14 +534,19 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerIoAndTimeStmt(
         }
         dc.path_or_stream_expr = std::move(*e);
       }
-    } else if (name == "$dumpvars") {
+    } else if (dump_name == "$dumpvars") {
       dc.kind = ir::DumpControlIrStmt::Kind::kDumpVars;
+      size_t target_start = 1u;
       if (!call.args.empty() && call.args[0] != nullptr) {
-        auto e = LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx);
-        if (!e.has_value()) {
-          return std::unexpected(std::move(e).error());
+        if (ResolveHierarchicalScopeTarget(*call.args[0], sidx, fb).has_value()) {
+          target_start = 0u;
+        } else {
+          auto e = LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx);
+          if (!e.has_value()) {
+            return std::unexpected(std::move(e).error());
+          }
+          dc.level_or_limit_or_id_expr = std::move(*e);
         }
-        dc.level_or_limit_or_id_expr = std::move(*e);
       }
       auto extract_dotted_path = [](const lang::Expr& ex) -> std::string {
         std::vector<std::string> parts;
@@ -551,7 +571,7 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerIoAndTimeStmt(
         }
         return full;
       };
-      for (size_t i = 1u; i < call.args.size(); ++i) {
+      for (size_t i = target_start; i < call.args.size(); ++i) {
         if (call.args[i] == nullptr) {
           continue;
         }
@@ -576,11 +596,11 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerIoAndTimeStmt(
           dc.target_paths.push_back(raw_path);
         }
       }
-    } else if (name == "$dumpoff") {
+    } else if (dump_name == "$dumpoff") {
       dc.kind = ir::DumpControlIrStmt::Kind::kDumpOff;
-    } else if (name == "$dumpon") {
+    } else if (dump_name == "$dumpon") {
       dc.kind = ir::DumpControlIrStmt::Kind::kDumpOn;
-    } else if (name == "$dumplimit") {
+    } else if (dump_name == "$dumplimit") {
       dc.kind = ir::DumpControlIrStmt::Kind::kDumpLimit;
       if (!call.args.empty() && call.args[0] != nullptr) {
         auto e = LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx);
@@ -589,9 +609,11 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerIoAndTimeStmt(
         }
         dc.level_or_limit_or_id_expr = std::move(*e);
       }
-    } else if (name == "$dumpflush") {
+    } else if (dump_name == "$dumpflush") {
       dc.kind = ir::DumpControlIrStmt::Kind::kDumpFlush;
-    } else if (name == "$svpp_tr_begin" || name == "$begin_tr") {
+    } else if (dump_name == "$dumpall") {
+      dc.kind = ir::DumpControlIrStmt::Kind::kDumpAll;
+    } else if (dump_name == "$svpp_tr_begin" || dump_name == "$begin_tr") {
       dc.kind = ir::DumpControlIrStmt::Kind::kTrBegin;
       if (!call.args.empty() && call.args[0] != nullptr) {
         auto e = LowerExpr(*call.args[0], sidx, fb, nullptr, pkg_ctx);

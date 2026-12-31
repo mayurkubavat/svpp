@@ -100,6 +100,11 @@ class VcdWriter {
   /// @param include True to include unpacked memory arrays; false to exclude them.
   void SetIncludeMemories(bool include) noexcept { include_memories_ = include; }
 
+  /// @brief Writes a `$dumpall` checkpoint of all included signals at @p time.
+  /// @param time Current simulation timestamp.
+  /// @param state Current `StateBuffer` holding effective signal values.
+  void DumpAll(uint64_t time, const StateBuffer& state);
+
   /// @brief Flushes buffered VCD output to disk (`$dumpflush`).
   void Flush();
 

@@ -988,8 +988,8 @@ module top;
 endmodule
 )sv";
 
-  auto cr = svpp::frontend::CompileStringWithDiagnostics("uvm_hdl_multidim_2d3d.sv",
-                                                         std::string(kSrc));
+  auto cr =
+      svpp::frontend::CompileStringWithDiagnostics("uvm_hdl_multidim_2d3d.sv", std::string(kSrc));
   ASSERT_TRUE(cr.Ok() && cr.design.has_value()) << FormatDiags(cr);
   const auto& design = cr.design.value();
 
@@ -1179,6 +1179,130 @@ endmodule
   EXPECT_EQ(ReadU64(design, kernel, "top.ok_struct2d"), 1u);
   EXPECT_EQ(ReadU64(design, kernel, "top.ok_wide"), 1u);
   EXPECT_EQ(ReadU64(design, kernel, "top.ok_uarr"), 1u);
+}
+
+TEST(SvppUvm2020HdlBackdoorTest, Wide2048BitUvmHdlBackdoorDepositReadForceRelease) {
+  constexpr std::string_view kSv = R"sv(
+`timescale 1ns/1ps
+package uvm_pkg;
+  parameter int UVM_HDL_MAX_WIDTH = 2048;
+  typedef logic [UVM_HDL_MAX_WIDTH-1:0] uvm_hdl_data_t;
+endpackage
+
+module wide_dut;
+  logic [2047:0] wide_reg = '0;
+  logic [2047:0] wide_drv = '0;
+  logic [2079:0] too_wide_reg = '0;
+  wire  [2047:0] wide_wire;
+  assign wide_wire = wide_drv;
+  initial begin
+    wide_drv[31:0]      = 32'h1111_2222;
+    wide_drv[1055:1024] = 32'h3333_4444;
+    wide_drv[2047:2016] = 32'h5555_6666;
+    #50;
+    $finish;
+  end
+endmodule
+
+module top;
+  import uvm_pkg::*;
+  import "DPI-C" function int uvm_hdl_deposit(string path, input uvm_hdl_data_t value);
+  import "DPI-C" function int uvm_hdl_force(string path, input uvm_hdl_data_t value);
+  import "DPI-C" function int uvm_hdl_release(string path);
+  import "DPI-C" function int uvm_hdl_release_and_read(string path, output uvm_hdl_data_t value);
+  import "DPI-C" function int uvm_hdl_read(string path, output uvm_hdl_data_t value);
+
+  wide_dut u_dut();
+  int ok_sv_deposit = 0;
+  int ok_sv_force = 0;
+  int ok_sv_release = 0;
+
+  initial begin
+    automatic uvm_hdl_data_t wval = '0;
+    automatic uvm_hdl_data_t rval = '0;
+    #2;
+    wval[31:0]      = 32'hDEAD_BEEF;
+    wval[1055:1024] = 32'hCAFE_BABE;
+    wval[2047:2016] = 32'hA5A5_5A5A;
+    if (uvm_hdl_deposit("top.u_dut.wide_reg", wval) &&
+        uvm_hdl_read("top.u_dut.wide_reg", rval) &&
+        rval[31:0] == 32'hDEAD_BEEF &&
+        rval[1055:1024] == 32'hCAFE_BABE &&
+        rval[2047:2016] == 32'hA5A5_5A5A) begin
+      ok_sv_deposit = 1;
+    end
+
+    wval[31:0]      = 32'h0123_4567;
+    wval[1055:1024] = 32'h89AB_CDEF;
+    wval[2047:2016] = 32'hFEDC_BA98;
+    if (uvm_hdl_force("top.u_dut.wide_wire", wval) &&
+        uvm_hdl_read("top.u_dut.wide_wire", rval) &&
+        rval[31:0] == 32'h0123_4567 &&
+        rval[1055:1024] == 32'h89AB_CDEF &&
+        rval[2047:2016] == 32'hFEDC_BA98) begin
+      ok_sv_force = 1;
+    end
+
+    if (uvm_hdl_release_and_read("top.u_dut.wide_wire", rval) &&
+        rval[31:0] == 32'h1111_2222 &&
+        rval[1055:1024] == 32'h3333_4444 &&
+        rval[2047:2016] == 32'h5555_6666) begin
+      ok_sv_release = 1;
+    end
+  end
+endmodule
+)sv";
+
+  auto cr = svpp::frontend::CompileStringWithDiagnostics("uvm_hdl_2048b.sv", std::string(kSv));
+  ASSERT_TRUE(cr.Ok() && cr.design.has_value()) << FormatDiags(cr);
+  const auto& design = cr.design.value();
+
+  // 1. VPI-backed UVM HDL bridge (both SV DPI calls and direct C ABI on 2048-bit vectors).
+  svpp::sim::RunOptions cfg;
+  cfg.max_time = 20000;
+  svpp::sim::Kernel kernel(design, cfg);
+  svpp::vpi::VpiSession vpi(design, kernel);
+
+  auto st = kernel.Run();
+  ASSERT_TRUE(st.has_value()) << st.error().Format();
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_sv_deposit"), 1u);
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_sv_force"), 1u);
+  EXPECT_EQ(ReadU64(design, kernel, "top.ok_sv_release"), 1u);
+
+  // Direct C ABI exercise with 64-word (2048-bit) s_vpi_vecval_vpi buffers.
+  constexpr size_t kWords = 64u;
+  std::vector<s_vpi_vecval_vpi> wbuf(kWords, s_vpi_vecval_vpi{.aval = 0u, .bval = 0u});
+  std::vector<s_vpi_vecval_vpi> rbuf(kWords, s_vpi_vecval_vpi{.aval = 0u, .bval = 0u});
+  wbuf[0].aval = 0x13572468u;
+  wbuf[32].aval = 0x9BDF8ACEu;  // bits [1055:1024] (> 1024-bit boundary)
+  wbuf[63].aval = 0xFACEB00Cu;  // bits [2047:2016]
+
+  // Signals wider than UVM_HDL_MAX_WIDTH (2048) must still be rejected cleanly.
+  EXPECT_EQ(uvm_hdl_deposit("top.u_dut.too_wide_reg", wbuf.data()), 0);
+
+  EXPECT_EQ(uvm_hdl_deposit("top.u_dut.wide_reg", wbuf.data()), 1);
+  EXPECT_EQ(uvm_hdl_read("top.u_dut.wide_reg", rbuf.data()), 1);
+  EXPECT_EQ(rbuf[0].aval, 0x13572468u);
+  EXPECT_EQ(rbuf[32].aval, 0x9BDF8ACEu);
+  EXPECT_EQ(rbuf[63].aval, 0xFACEB00Cu);
+  EXPECT_EQ(rbuf[63].bval, 0u);
+
+  wbuf[0].aval = 0xAAAA1111u;
+  wbuf[32].aval = 0xBBBB2222u;
+  wbuf[63].aval = 0xCCCC3333u;
+  EXPECT_EQ(uvm_hdl_force("top.u_dut.wide_wire", wbuf.data()), 1);
+  std::fill(rbuf.begin(), rbuf.end(), s_vpi_vecval_vpi{.aval = 0u, .bval = 0u});
+  EXPECT_EQ(uvm_hdl_read("top.u_dut.wide_wire", rbuf.data()), 1);
+  EXPECT_EQ(rbuf[0].aval, 0xAAAA1111u);
+  EXPECT_EQ(rbuf[32].aval, 0xBBBB2222u);
+  EXPECT_EQ(rbuf[63].aval, 0xCCCC3333u);
+
+  EXPECT_EQ(uvm_hdl_release("top.u_dut.wide_wire"), 1);
+  std::fill(rbuf.begin(), rbuf.end(), s_vpi_vecval_vpi{.aval = 0u, .bval = 0u});
+  EXPECT_EQ(uvm_hdl_read("top.u_dut.wide_wire", rbuf.data()), 1);
+  EXPECT_EQ(rbuf[0].aval, 0x11112222u);
+  EXPECT_EQ(rbuf[32].aval, 0x33334444u);
+  EXPECT_EQ(rbuf[63].aval, 0x55556666u);
 }
 
 }  // namespace

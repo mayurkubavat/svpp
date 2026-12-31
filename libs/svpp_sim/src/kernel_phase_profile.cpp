@@ -622,6 +622,11 @@ void Kernel::Impl::RebuildSignalHookFlags(const ir::SimDesign& design) {
     }
     signal_hook_flags_[i] = f;
   }
+  for (const auto& [sig_raw, ids] : hdl_mirror_by_src_sig_) {
+    if (!ids.empty() && sig_raw < signal_hook_flags_.size()) {
+      signal_hook_flags_[sig_raw] |= kHookDynamicWaiterOrAssignForce;
+    }
+  }
   ApplyGlsHookFlags();
   ApplyGateSwitchHookFlags();
 }

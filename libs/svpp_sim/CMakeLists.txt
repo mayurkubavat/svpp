@@ -25,6 +25,7 @@ add_library(
   src/ir_sec_btor2.cpp
   src/kernel_scheduler.cpp
   src/kernel_scheduler_init.cpp
+  src/initreg_config.cpp
   src/kernel_regions.cpp
   src/kernel_regions_assert.cpp
   src/kernel_sample_clock_scan.cpp
@@ -78,6 +79,7 @@ add_library(
   src/kernel_sva_control.cpp
   src/debug_control.cpp
   src/kernel_debug_force.cpp
+  src/kernel_hdl_xmr.cpp
   src/kernel_profiler_debug.cpp
   src/kernel_phase_profile.cpp
   src/kernel_dump_tr.cpp

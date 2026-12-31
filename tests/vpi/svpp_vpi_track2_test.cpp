@@ -104,8 +104,8 @@ TEST(SvppVpiTrack2Test, HierarchyWalkRegionCallbacksForceReleaseAndInertialDelay
   EXPECT_NE(vlog.find("VC t=33 val=77"), std::string::npos) << vlog;
   EXPECT_NE(svout.find("SV_FINAL inert=77"), std::string::npos) << svout;
 
-  // 5. End-of-sim checks: ro_put_rejected=1, cbForce=1, cbRelease=1.
-  EXPECT_NE(vlog.find("ro_rej=1 fcb=1 rcb=1"), std::string::npos) << vlog;
+  // 5. End-of-sim checks: ro_put_rejected=1, cbForce=1, cbRelease=1, assertion sys lifecycle=1/1.
+  EXPECT_NE(vlog.find("ro_rej=1 fcb=1 rcb=1 asys_s=1 asys_e=1"), std::string::npos) << vlog;
 }
 
 TEST(SvppVpiTrack2Test, FourStateVectorAndHexFormatsRoundTrip) {
@@ -398,6 +398,636 @@ TEST(SvppVpiTrack2Test, SvObjectModelBitSlice2DArrayStructRealStringGenScopeAndV
   EXPECT_EQ(vpi_free_object(fld_hi), 1);
   EXPECT_EQ(vpi.ActiveCallbackCount(), 0u);
   EXPECT_EQ(vpi.ActiveTransientHandleCount(), 0u);
+}
+
+TEST(SvppVpiTrack2Test, AssertionVpiEnumerationIntrospectionAndInfo) {
+  constexpr std::string_view kSv = R"sv(
+    module child(input logic clk, input logic sig);
+      p_child: assert property (@(posedge clk) sig);
+    endmodule
+
+    module top;
+      logic clk = 0;
+      logic req = 0;
+      logic ack = 1;
+      always #5 clk = ~clk;
+
+      child u_child(.clk(clk), .sig(ack));
+
+      p_req_ack: assert property (@(posedge clk) req |=> ack);
+      m_ack_hi:  assume property (@(posedge clk) ack);
+      c_req_hit: cover  property (@(posedge clk) req);
+
+      initial begin
+        imm_chk: assert (ack == 1'b1);
+        def0_chk: assert #0 (ack == 1'b1);
+        fin_chk: assert final (ack == 1'b1);
+        #12;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("vpi_assert_enum.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::vpi::VpiSession vpi(*design, kernel);
+
+  // 1. Global enumeration with `vpi_iterate(vpiAssertion, nullptr)`.
+  std::vector<std::string> all_names;
+  vpiHandle it_all = vpi_iterate(vpiAssertion, nullptr);
+  ASSERT_NE(it_all, nullptr);
+  while (vpiHandle ah = vpi_scan(it_all)) {
+    all_names.emplace_back(vpi_get_str(vpiFullName, ah));
+  }
+  EXPECT_GE(all_names.size(), 7u);
+
+  // 2. Per-scope enumeration (`top` vs `top.u_child`).
+  vpiHandle top_h = vpi_handle_by_name("top", nullptr);
+  vpiHandle child_h = vpi_handle_by_name("top.u_child", nullptr);
+  ASSERT_NE(top_h, nullptr);
+  ASSERT_NE(child_h, nullptr);
+
+  int child_count = 0;
+  vpiHandle it_child = vpi_iterate(vpiAssertion, child_h);
+  ASSERT_NE(it_child, nullptr);
+  while (vpiHandle ah = vpi_scan(it_child)) {
+    ++child_count;
+    EXPECT_STREQ(vpi_get_str(vpiName, ah), "p_child");
+    EXPECT_STREQ(vpi_get_str(vpiFullName, ah), "top.u_child.p_child");
+    EXPECT_EQ(vpi_get(vpiType, ah), vpiAssert);
+    EXPECT_EQ(vpi_handle(vpiScope, ah), child_h);
+  }
+  EXPECT_EQ(child_count, 1);
+
+  int top_count = 0;
+  vpiHandle it_top = vpi_iterate(vpiAssertion, top_h);
+  ASSERT_NE(it_top, nullptr);
+  while (vpi_scan(it_top) != nullptr) {
+    ++top_count;
+  }
+  EXPECT_EQ(top_count, 6);
+
+  // 3. Direct lookup & `vpi_get_assertion_info` on concurrent + immediate/final assertions.
+  vpiHandle p_h = vpi_handle_by_name("top.p_req_ack", nullptr);
+  ASSERT_NE(p_h, nullptr);
+  EXPECT_EQ(vpi_get(vpiType, p_h), vpiAssert);
+  EXPECT_EQ(vpi_get(vpiAssertionDirective, p_h), vpiAssert);
+  EXPECT_EQ(vpi_get(vpiIsFinal, p_h), 0);
+  EXPECT_GT(vpi_get(vpiLineNo, p_h), 0);
+  EXPECT_STREQ(vpi_get_str(vpiName, p_h), "p_req_ack");
+  EXPECT_STREQ(vpi_get_str(vpiFullName, p_h), "top.p_req_ack");
+  EXPECT_STREQ(vpi_get_str(vpiFile, p_h), "vpi_assert_enum.sv");
+  EXPECT_EQ(vpi_handle(vpiScope, p_h), top_h);
+  vpiHandle clk_h = vpi_handle_by_name("top.clk", nullptr);
+  ASSERT_NE(clk_h, nullptr);
+  EXPECT_EQ(vpi_handle(vpiClockingEvent, p_h), clk_h);
+
+  s_vpi_assertion_info ainfo{};
+  ASSERT_EQ(vpi_get_assertion_info(p_h, &ainfo), 1);
+  EXPECT_STREQ(ainfo.assertname, "p_req_ack");
+  EXPECT_EQ(ainfo.instance, top_h);
+  EXPECT_STREQ(ainfo.defname, "top");
+  EXPECT_EQ(ainfo.clock, clk_h);
+  EXPECT_EQ(ainfo.directive_type, vpiAssert);
+  EXPECT_STREQ(ainfo.sourceinfo.fileName, "vpi_assert_enum.sv");
+  EXPECT_EQ(ainfo.sourceinfo.startLine, vpi_get(vpiLineNo, p_h));
+
+  vpiHandle m_h = vpi_handle_by_name("m_ack_hi", top_h);
+  ASSERT_NE(m_h, nullptr);
+  EXPECT_EQ(vpi_get(vpiType, m_h), vpiAssume);
+
+  vpiHandle c_h = vpi_handle_by_name("c_req_hit", top_h);
+  ASSERT_NE(c_h, nullptr);
+  EXPECT_EQ(vpi_get(vpiType, c_h), vpiCover);
+
+  vpiHandle imm_h = vpi_handle_by_name("imm_chk", top_h);
+  vpiHandle fin_h = vpi_handle_by_name("fin_chk", top_h);
+  ASSERT_NE(imm_h, nullptr);
+  ASSERT_NE(fin_h, nullptr);
+  EXPECT_EQ(vpi_get(vpiType, imm_h), vpiImmediateAssert);
+  EXPECT_EQ(vpi_get(vpiIsFinal, imm_h), 0);
+  EXPECT_EQ(vpi_get(vpiType, fin_h), vpiImmediateAssert);
+  EXPECT_EQ(vpi_get(vpiIsFinal, fin_h), 1);
+
+  EXPECT_EQ(vpi.ActiveTransientHandleCount(), 0u);
+}
+
+TEST(SvppVpiTrack2Test, AssertionVpiCallbacksAttemptTimesControlAndSafeRemoval) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 0;
+      logic req = 0;
+      logic ack_good = 0;
+      logic ack_bad = 0;
+
+      always #5 clk = ~clk;
+
+      p_pass: assert property (@(posedge clk) req |=> ack_good);
+      p_fail: assert property (@(posedge clk) req |=> ack_bad);
+
+      initial begin
+        // Cycle 1 (posedge at t=5): req=1; Cycle 2 (t=15): ack_good=1, ack_bad=0.
+        #2 req = 1; ack_good = 0; ack_bad = 0;
+        #10 req = 0; ack_good = 1; ack_bad = 0;
+        // Cycle 3 (posedge at t=25): req=1; Cycle 4 (t=35): ack_good=1, ack_bad=0.
+        #10 req = 1; ack_good = 0; ack_bad = 0;
+        #10 req = 0; ack_good = 1; ack_bad = 0;
+        #10 $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("vpi_assert_cb.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::vpi::VpiSession vpi(*design, kernel);
+
+  vpiHandle p_pass = vpi_handle_by_name("top.p_pass", nullptr);
+  vpiHandle p_fail = vpi_handle_by_name("top.p_fail", nullptr);
+  ASSERT_NE(p_pass, nullptr);
+  ASSERT_NE(p_fail, nullptr);
+
+  struct CbState {
+    int per_pass_cnt = 0;
+    int per_fail_cnt = 0;
+    int global_pass_cnt = 0;
+    int global_fail_cnt = 0;
+    int sys_start_cnt = 0;
+    int sys_end_cnt = 0;
+    int ctrl_disable_cnt = 0;
+    int ctrl_enable_cnt = 0;
+    vpiHandle self_remove_hdl = nullptr;
+    std::vector<uint64_t> global_fail_start_times;
+    std::vector<uint64_t> global_fail_event_times;
+    std::vector<uint64_t> per_pass_start_times;
+    bool saw_fail_expr = false;
+  };
+  CbState state;
+
+  auto on_per_pass = [](PLI_INT32 reason, p_vpi_time /*cb_time*/, vpiHandle assertion,
+                        p_vpi_attempt_info info, PLI_BYTE8* udata) -> PLI_INT32 {
+    auto* st = reinterpret_cast<CbState*>(udata);
+    if (reason == cbAssertionSuccess && assertion != nullptr && info != nullptr) {
+      ++st->per_pass_cnt;
+      const uint64_t start_t = (static_cast<uint64_t>(info->attemptStartTime.high) << 32u) |
+                               static_cast<uint64_t>(info->attemptStartTime.low);
+      st->per_pass_start_times.push_back(start_t);
+    }
+    return 0;
+  };
+
+  auto on_per_fail_self_remove = [](PLI_INT32 reason, p_vpi_time /*cb_time*/, vpiHandle assertion,
+                                    p_vpi_attempt_info info, PLI_BYTE8* udata) -> PLI_INT32 {
+    auto* st = reinterpret_cast<CbState*>(udata);
+    if (reason == cbAssertionFailure && assertion != nullptr && info != nullptr) {
+      ++st->per_fail_cnt;
+      if (info->detail.failExpr != nullptr) {
+        st->saw_fail_expr = true;
+      }
+      // Exercise reentrancy-safe `vpi_remove_cb()` from inside the callback itself!
+      if (st->self_remove_hdl != nullptr) {
+        EXPECT_EQ(vpi_remove_cb(st->self_remove_hdl), 1);
+        st->self_remove_hdl = nullptr;
+      }
+    }
+    return 0;
+  };
+
+  auto on_global_pass = [](PLI_INT32 reason, p_vpi_time /*cb_time*/, vpiHandle assertion,
+                           p_vpi_attempt_info /*info*/, PLI_BYTE8* udata) -> PLI_INT32 {
+    auto* st = reinterpret_cast<CbState*>(udata);
+    if (reason == cbAssertionSuccess && assertion != nullptr) {
+      ++st->global_pass_cnt;
+    }
+    return 0;
+  };
+
+  auto on_global_fail = [](PLI_INT32 reason, p_vpi_time cb_time, vpiHandle assertion,
+                           p_vpi_attempt_info info, PLI_BYTE8* udata) -> PLI_INT32 {
+    auto* st = reinterpret_cast<CbState*>(udata);
+    if (reason == cbAssertionFailure && assertion != nullptr && cb_time != nullptr &&
+        info != nullptr) {
+      ++st->global_fail_cnt;
+      const uint64_t ev_t =
+          (static_cast<uint64_t>(cb_time->high) << 32u) | static_cast<uint64_t>(cb_time->low);
+      const uint64_t start_t = (static_cast<uint64_t>(info->attemptStartTime.high) << 32u) |
+                               static_cast<uint64_t>(info->attemptStartTime.low);
+      st->global_fail_event_times.push_back(ev_t);
+      st->global_fail_start_times.push_back(start_t);
+    }
+    return 0;
+  };
+
+  auto on_sys_lifecycle = [](PLI_INT32 reason, p_vpi_time /*cb_time*/, vpiHandle assertion,
+                             p_vpi_attempt_info /*info*/, PLI_BYTE8* udata) -> PLI_INT32 {
+    auto* st = reinterpret_cast<CbState*>(udata);
+    EXPECT_EQ(assertion, nullptr);
+    if (reason == cbAssertionSysStart) {
+      ++st->sys_start_cnt;
+    } else if (reason == cbAssertionSysEnd) {
+      ++st->sys_end_cnt;
+    }
+    return 0;
+  };
+
+  auto on_ctrl = [](PLI_INT32 reason, p_vpi_time /*cb_time*/, vpiHandle assertion,
+                    p_vpi_attempt_info /*info*/, PLI_BYTE8* udata) -> PLI_INT32 {
+    auto* st = reinterpret_cast<CbState*>(udata);
+    EXPECT_NE(assertion, nullptr);
+    if (reason == cbAssertionDisable) {
+      ++st->ctrl_disable_cnt;
+    } else if (reason == cbAssertionEnable) {
+      ++st->ctrl_enable_cnt;
+    }
+    return 0;
+  };
+
+  auto* udata = reinterpret_cast<PLI_BYTE8*>(&state);
+  vpiHandle cb_per_pass = vpi_register_assertion_cb(p_pass, cbAssertionSuccess, on_per_pass, udata);
+  vpiHandle cb_per_fail =
+      vpi_register_assertion_cb(p_fail, cbAssertionFailure, on_per_fail_self_remove, udata);
+  state.self_remove_hdl = cb_per_fail;
+  vpiHandle cb_glob_pass =
+      vpi_register_assertion_cb(nullptr, cbAssertionSuccess, on_global_pass, udata);
+  vpiHandle cb_glob_fail =
+      vpi_register_assertion_cb(nullptr, cbAssertionFailure, on_global_fail, udata);
+  vpiHandle cb_sys_start =
+      vpi_register_assertion_cb(nullptr, cbAssertionSysStart, on_sys_lifecycle, udata);
+  vpiHandle cb_sys_end =
+      vpi_register_assertion_cb(nullptr, cbAssertionSysEnd, on_sys_lifecycle, udata);
+  vpiHandle cb_dis = vpi_register_assertion_cb(p_pass, cbAssertionDisable, on_ctrl, udata);
+  vpiHandle cb_ena = vpi_register_assertion_cb(p_pass, cbAssertionEnable, on_ctrl, udata);
+
+  ASSERT_NE(cb_per_pass, nullptr);
+  ASSERT_NE(cb_per_fail, nullptr);
+  ASSERT_NE(cb_glob_pass, nullptr);
+  ASSERT_NE(cb_glob_fail, nullptr);
+  ASSERT_NE(cb_sys_start, nullptr);
+  ASSERT_NE(cb_sys_end, nullptr);
+  ASSERT_NE(cb_dis, nullptr);
+  ASSERT_NE(cb_ena, nullptr);
+
+  // Verify `vpi_control` disable/enable callbacks before running.
+  EXPECT_EQ(vpi_control(vpiAssertionDisable, p_pass), 1);
+  EXPECT_EQ(vpi_control(vpiAssertionEnable, p_pass), 1);
+  EXPECT_EQ(state.ctrl_disable_cnt, 1);
+  EXPECT_EQ(state.ctrl_enable_cnt, 1);
+
+  auto res = vpi.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  EXPECT_EQ(state.sys_start_cnt, 1);
+  EXPECT_EQ(state.sys_end_cnt, 1);
+  EXPECT_EQ(state.per_pass_cnt, 2);
+  EXPECT_EQ(state.global_pass_cnt, 2);
+  // Per-assertion failure callback removed itself on first failure; global saw both failures!
+  EXPECT_EQ(state.per_fail_cnt, 1);
+  EXPECT_EQ(state.global_fail_cnt, 2);
+  EXPECT_TRUE(state.saw_fail_expr);
+  ASSERT_EQ(state.global_fail_event_times.size(), 2u);
+  EXPECT_EQ(state.global_fail_event_times[0], 15u);
+  EXPECT_EQ(state.global_fail_event_times[1], 35u);
+  ASSERT_EQ(state.global_fail_start_times.size(), 2u);
+  EXPECT_EQ(state.global_fail_start_times[0], 5u);
+  EXPECT_EQ(state.global_fail_start_times[1], 25u);
+  ASSERT_EQ(state.per_pass_start_times.size(), 2u);
+  EXPECT_EQ(state.per_pass_start_times[0], 5u);
+  EXPECT_EQ(state.per_pass_start_times[1], 25u);
+
+  // Clean up remaining callbacks & verify zero leaked slots/handles.
+  EXPECT_EQ(vpi_remove_cb(cb_per_pass), 1);
+  EXPECT_EQ(vpi_remove_cb(cb_per_fail), 0);  // Already removed inside callback.
+  EXPECT_EQ(vpi_remove_cb(cb_glob_pass), 1);
+  EXPECT_EQ(vpi_remove_cb(cb_glob_fail), 1);
+  EXPECT_EQ(vpi_remove_cb(cb_sys_start), 1);
+  EXPECT_EQ(vpi_remove_cb(cb_sys_end), 1);
+  EXPECT_EQ(vpi_remove_cb(cb_dis), 1);
+  EXPECT_EQ(vpi_remove_cb(cb_ena), 1);
+  EXPECT_EQ(vpi.ActiveCallbackCount(), 0u);
+  EXPECT_EQ(vpi.ActiveTransientHandleCount(), 0u);
+}
+
+TEST(SvppVpiTrack2Test, AssertionVpiVacuousSuccessFiresInDefaultSimulation) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 0;
+      logic req = 0;
+      logic ack = 0;
+      always #5 clk = ~clk;
+
+      p_req_ack: assert property (@(posedge clk) req |=> ack);
+
+      initial begin
+        // Cycles 1..3 (t=5, 15, 25): req=0 -> 3 vacuous passes.
+        // Cycle 4 (t=35): req=1 -> Cycle 5 (t=45): ack=1 -> 1 non-vacuous pass.
+        #32 req = 1;
+        #10 req = 0; ack = 1;
+        #10 $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("vpi_vacuous.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  // Default RunOptions (NO `+svpp_trace_vacuous_asserts`).
+  svpp::sim::Kernel kernel(*design);
+  svpp::vpi::VpiSession vpi(*design, kernel);
+
+  vpiHandle p_h = vpi_handle_by_name("top.p_req_ack", nullptr);
+  ASSERT_NE(p_h, nullptr);
+
+  struct VacState {
+    int vacuous_hits = 0;
+    int pass_hits = 0;
+  } st;
+  auto on_cb = [](PLI_INT32 reason, p_vpi_time /*cb_time*/, vpiHandle /*assertion*/,
+                  p_vpi_attempt_info /*info*/, PLI_BYTE8* udata) -> PLI_INT32 {
+    auto* s = reinterpret_cast<VacState*>(udata);
+    if (reason == cbAssertionVacuousSuccess) {
+      ++s->vacuous_hits;
+    } else if (reason == cbAssertionSuccess) {
+      ++s->pass_hits;
+    }
+    return 0;
+  };
+  auto* udata = reinterpret_cast<PLI_BYTE8*>(&st);
+  vpiHandle cb_vac = vpi_register_assertion_cb(p_h, cbAssertionVacuousSuccess, on_cb, udata);
+  vpiHandle cb_pass = vpi_register_assertion_cb(p_h, cbAssertionSuccess, on_cb, udata);
+  ASSERT_NE(cb_vac, nullptr);
+  ASSERT_NE(cb_pass, nullptr);
+
+  auto res = vpi.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  EXPECT_GE(st.vacuous_hits, 3);
+  EXPECT_EQ(st.pass_hits, 1);
+  EXPECT_GE(res->assertions_vacuous, 3u);
+  // Default simulation must not bloat `RunResult::assertion_events` with vacuous entries.
+  for (const auto& ev : res->assertion_events) {
+    EXPECT_NE(ev.outcome, svpp::sim::AssertionOutcome::kVacuous);
+  }
+
+  EXPECT_EQ(vpi_remove_cb(cb_vac), 1);
+  EXPECT_EQ(vpi_remove_cb(cb_pass), 1);
+  EXPECT_EQ(vpi.ActiveCallbackCount(), 0u);
+  EXPECT_EQ(vpi.ActiveTransientHandleCount(), 0u);
+}
+
+TEST(SvppVpiTrack2Test, AssertionVpiControlPropagatesToKernelExecution) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 0;
+      logic req = 0;
+      logic ack = 0;
+      int   fail_action_cnt = 0;
+      always #5 clk = ~clk;
+
+      p_chk: assert property (@(posedge clk) req |=> ack)
+        else begin
+          fail_action_cnt++;
+          $display("SV_FAIL_ACTION t=%0t", $time);
+        end
+
+      initial begin
+        // Window 1: Cycle 1 (t=5) req=1, Cycle 2 (t=15) ack=0 -> fails if enabled.
+        #2  req = 1; ack = 0;
+        #10 req = 0; ack = 0;
+        // Window 2: Cycle 3 (t=25) req=1, Cycle 4 (t=35) ack=0 -> fails if enabled.
+        #10 req = 1; ack = 0;
+        #10 req = 0; ack = 0;
+        #10 $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("vpi_ctrl_kernel.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  const auto sid_cnt = design->FindSignal("top.fail_action_cnt");
+  ASSERT_TRUE(sid_cnt.has_value());
+
+  // 1. Disabling via `vpi_control(vpiAssertionDisable, h)` stops kernel execution completely.
+  {
+    svpp::sim::Kernel kernel(*design);
+    svpp::vpi::VpiSession vpi(*design, kernel);
+    vpiHandle p_h = vpi_handle_by_name("top.p_chk", nullptr);
+    ASSERT_NE(p_h, nullptr);
+    ASSERT_EQ(vpi_control(vpiAssertionDisable, p_h), 1);
+
+    auto res = vpi.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 0u);
+    EXPECT_EQ(kernel.State().ReadEffective(*sid_cnt)->ToU64().value_or(99u), 0u);
+    EXPECT_EQ(res->stdout_text.find("SV_FAIL_ACTION"), std::string::npos) << res->stdout_text;
+  }
+
+  // 2. Disable across Window 1, then re-enable via `vpi_control(vpiAssertionEnable, h)` for
+  // Window 2.
+  {
+    svpp::sim::Kernel kernel(*design);
+    svpp::vpi::VpiSession vpi(*design, kernel);
+    vpiHandle p_h = vpi_handle_by_name("top.p_chk", nullptr);
+    ASSERT_NE(p_h, nullptr);
+
+    int fail_cb_hits = 0;
+    auto on_fail = [](PLI_INT32 reason, p_vpi_time /*cb_time*/, vpiHandle /*assertion*/,
+                      p_vpi_attempt_info /*info*/, PLI_BYTE8* udata) -> PLI_INT32 {
+      if (reason == cbAssertionFailure) {
+        ++(*reinterpret_cast<int*>(udata));
+      }
+      return 0;
+    };
+    vpiHandle cb_f = vpi_register_assertion_cb(p_h, cbAssertionFailure, on_fail,
+                                               reinterpret_cast<PLI_BYTE8*>(&fail_cb_hits));
+    ASSERT_NE(cb_f, nullptr);
+    ASSERT_EQ(vpi_control(vpiAssertionDisable, p_h), 1);
+
+    auto r1 = kernel.RunUntil(20u);
+    ASSERT_TRUE(r1.has_value()) << r1.error().Format();
+    EXPECT_EQ(r1->assertions_failed, 0u);
+    EXPECT_EQ(fail_cb_hits, 0);
+    EXPECT_EQ(kernel.State().ReadEffective(*sid_cnt)->ToU64().value_or(99u), 0u);
+
+    ASSERT_EQ(vpi_control(vpiAssertionEnable, p_h), 1);
+    auto r2 = kernel.Run();
+    ASSERT_TRUE(r2.has_value()) << r2.error().Format();
+    EXPECT_EQ(r2->assertions_failed, 1u);
+    EXPECT_EQ(fail_cb_hits, 1);
+    EXPECT_EQ(kernel.State().ReadEffective(*sid_cnt)->ToU64().value_or(0u), 1u);
+    EXPECT_NE(r2->stdout_text.find("SV_FAIL_ACTION"), std::string::npos) << r2->stdout_text;
+
+    EXPECT_EQ(vpi_remove_cb(cb_f), 1);
+    EXPECT_EQ(vpi.ActiveCallbackCount(), 0u);
+    EXPECT_EQ(vpi.ActiveTransientHandleCount(), 0u);
+  }
+}
+
+TEST(SvppVpiTrack2Test, AssertionVpiMultiInstanceScopingAndIeee1735Protection) {
+  constexpr std::string_view kSv = R"sv(
+    module inner_leaf(input logic clk_in);
+      logic secret_clk;
+      logic secret_sig = 1'b0;
+      assign secret_clk = clk_in;
+    endmodule
+
+    module unit_mod(input logic clk, input logic ok_in);
+      inner_leaf u_leaf(.clk_in(clk));
+      initial begin
+        #4;
+        imm_chk: assert (ok_in == 1'b1) else $display("UNIT_FAIL");
+      end
+    endmodule
+
+    module top;
+      logic clk = 0;
+      always #5 clk = ~clk;
+
+      unit_mod u0(.clk(clk), .ok_in(1'b0));
+      unit_mod u1(.clk(clk), .ok_in(1'b1));
+
+      p_cross: assert property (@(posedge u1.u_leaf.secret_clk) u1.u_leaf.secret_sig);
+
+      initial #12 $finish;
+    endmodule
+  )sv";
+
+  // 1. Two instances (`top.u0`, `top.u1`): per-instance callbacks never alias across instances.
+  {
+    auto design = svpp::frontend::CompileString("vpi_multi_inst.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+    svpp::sim::Kernel kernel(*design);
+    svpp::vpi::VpiSession vpi(*design, kernel);
+
+    vpiHandle h_u0 = vpi_handle_by_name("top.u0.imm_chk", nullptr);
+    vpiHandle h_u1 = vpi_handle_by_name("top.u1.imm_chk", nullptr);
+    ASSERT_NE(h_u0, nullptr);
+    ASSERT_NE(h_u1, nullptr);
+    EXPECT_NE(h_u0, h_u1);
+
+    struct InstCounts {
+      int pass = 0;
+      int fail = 0;
+    } c0, c1;
+    auto on_ev = [](PLI_INT32 reason, p_vpi_time /*cb_time*/, vpiHandle /*assertion*/,
+                    p_vpi_attempt_info /*info*/, PLI_BYTE8* udata) -> PLI_INT32 {
+      auto* c = reinterpret_cast<InstCounts*>(udata);
+      if (reason == cbAssertionSuccess) {
+        ++c->pass;
+      } else if (reason == cbAssertionFailure) {
+        ++c->fail;
+      }
+      return 0;
+    };
+    vpiHandle cb0_p = vpi_register_assertion_cb(h_u0, cbAssertionSuccess, on_ev,
+                                                reinterpret_cast<PLI_BYTE8*>(&c0));
+    vpiHandle cb0_f = vpi_register_assertion_cb(h_u0, cbAssertionFailure, on_ev,
+                                                reinterpret_cast<PLI_BYTE8*>(&c0));
+    vpiHandle cb1_p = vpi_register_assertion_cb(h_u1, cbAssertionSuccess, on_ev,
+                                                reinterpret_cast<PLI_BYTE8*>(&c1));
+    vpiHandle cb1_f = vpi_register_assertion_cb(h_u1, cbAssertionFailure, on_ev,
+                                                reinterpret_cast<PLI_BYTE8*>(&c1));
+    ASSERT_NE(cb0_p, nullptr);
+    ASSERT_NE(cb0_f, nullptr);
+    ASSERT_NE(cb1_p, nullptr);
+    ASSERT_NE(cb1_f, nullptr);
+
+    auto res = vpi.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(c0.pass, 0);
+    EXPECT_EQ(c0.fail, 1);
+    EXPECT_EQ(c1.pass, 1);
+    EXPECT_EQ(c1.fail, 0);
+
+    EXPECT_EQ(vpi_remove_cb(cb0_p), 1);
+    EXPECT_EQ(vpi_remove_cb(cb0_f), 1);
+    EXPECT_EQ(vpi_remove_cb(cb1_p), 1);
+    EXPECT_EQ(vpi_remove_cb(cb1_f), 1);
+  }
+
+  // 2. Marking `top.u1` IEEE 1735 IP-protected suppresses `u1` events and transitively blocks
+  //    `failExpr` and `vpiClockingEvent` handles inside `top.u1.u_leaf`.
+  {
+    auto design = svpp::frontend::CompileString("vpi_multi_inst_ip.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+    const auto u1_sc = design->FindScope("top.u1");
+    ASSERT_TRUE(u1_sc.has_value());
+    design->scopes[u1_sc->Index()].ip_protected = true;
+    design->scopes[u1_sc->Index()].ip_rights.allow_vpi = false;
+
+    svpp::sim::Kernel kernel(*design);
+    svpp::vpi::VpiSession vpi(*design, kernel);
+
+    EXPECT_EQ(vpi_handle_by_name("top.u1.imm_chk", nullptr), nullptr);
+    vpiHandle h_u0 = vpi_handle_by_name("top.u0.imm_chk", nullptr);
+    vpiHandle h_cross = vpi_handle_by_name("top.p_cross", nullptr);
+    ASSERT_NE(h_u0, nullptr);
+    ASSERT_NE(h_cross, nullptr);
+
+    // Transitive ancestor IP protection must hide `top.u1.u_leaf.secret_clk` on `vpiClockingEvent`.
+    EXPECT_EQ(vpi_handle(vpiClockingEvent, h_cross), nullptr);
+    s_vpi_assertion_info info{};
+    ASSERT_EQ(vpi_get_assertion_info(h_cross, &info), 1);
+    EXPECT_EQ(info.clock, nullptr);
+
+    struct IpState {
+      int global_pass = 0;
+      int u0_fail = 0;
+      int cross_fail = 0;
+      bool cross_saw_fail_expr = false;
+    } ips;
+    auto on_glob_pass = [](PLI_INT32 reason, p_vpi_time /*cb_time*/, vpiHandle /*assertion*/,
+                           p_vpi_attempt_info /*info*/, PLI_BYTE8* udata) -> PLI_INT32 {
+      if (reason == cbAssertionSuccess) {
+        ++reinterpret_cast<IpState*>(udata)->global_pass;
+      }
+      return 0;
+    };
+    auto on_u0_fail = [](PLI_INT32 reason, p_vpi_time /*cb_time*/, vpiHandle /*assertion*/,
+                         p_vpi_attempt_info /*info*/, PLI_BYTE8* udata) -> PLI_INT32 {
+      if (reason == cbAssertionFailure) {
+        ++reinterpret_cast<IpState*>(udata)->u0_fail;
+      }
+      return 0;
+    };
+    auto on_cross_fail = [](PLI_INT32 reason, p_vpi_time /*cb_time*/, vpiHandle /*assertion*/,
+                            p_vpi_attempt_info ainfo, PLI_BYTE8* udata) -> PLI_INT32 {
+      auto* s = reinterpret_cast<IpState*>(udata);
+      if (reason == cbAssertionFailure) {
+        ++s->cross_fail;
+        if (ainfo != nullptr && ainfo->detail.failExpr != nullptr) {
+          s->cross_saw_fail_expr = true;
+        }
+      }
+      return 0;
+    };
+    auto* udata = reinterpret_cast<PLI_BYTE8*>(&ips);
+    vpiHandle cb_gp = vpi_register_assertion_cb(nullptr, cbAssertionSuccess, on_glob_pass, udata);
+    vpiHandle cb_u0 = vpi_register_assertion_cb(h_u0, cbAssertionFailure, on_u0_fail, udata);
+    vpiHandle cb_cf = vpi_register_assertion_cb(h_cross, cbAssertionFailure, on_cross_fail, udata);
+    ASSERT_NE(cb_gp, nullptr);
+    ASSERT_NE(cb_u0, nullptr);
+    ASSERT_NE(cb_cf, nullptr);
+
+    auto res = vpi.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+    EXPECT_EQ(ips.global_pass, 0) << "Protected top.u1 immediate assertion leaked a VPI event!";
+    EXPECT_EQ(ips.u0_fail, 1);
+    EXPECT_GE(ips.cross_fail, 1);
+    EXPECT_FALSE(ips.cross_saw_fail_expr)
+        << "Protected top.u1.u_leaf.secret_sig leaked via failExpr!";
+
+    EXPECT_EQ(vpi_remove_cb(cb_gp), 1);
+    EXPECT_EQ(vpi_remove_cb(cb_u0), 1);
+    EXPECT_EQ(vpi_remove_cb(cb_cf), 1);
+    EXPECT_EQ(vpi.ActiveCallbackCount(), 0u);
+    EXPECT_EQ(vpi.ActiveTransientHandleCount(), 0u);
+  }
 }
 
 }  // namespace

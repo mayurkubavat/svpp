@@ -163,6 +163,7 @@ svpp::Result<RecordedSim> CompileAndRecord(const ParsedInputs& in,
   ropts.plusargs = in.plusargs;
   ropts.prng_seed = in.seed.value_or(1u);
   ropts.xprop = in.xprop;
+  ropts.initreg = in.initreg;
   if (in.cli_cwd.has_value()) {
     ropts.work_dir = *in.cli_cwd;
   }
@@ -336,6 +337,25 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   if (arg == "-sv_lib") {
     if (require_arg(arg)) {
       in.sv_libs.push_back(ResolveCliLibPath(in.cli_cwd, argv[++i]));
+    }
+    return true;
+  }
+  if (arg == "--dpi-export-stub-out" || arg.starts_with("--dpi-export-stub-out=")) {
+    std::string_view val;
+    if (arg == "--dpi-export-stub-out") {
+      if (!require_arg(arg)) {
+        return true;
+      }
+      val = argv[++i];
+    } else {
+      val = arg.substr(22u);
+    }
+    if (val.empty()) {
+      err_out = std::unexpected(
+          svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                            "missing argument for option '--dpi-export-stub-out'"));
+    } else {
+      in.dpi_export_stub_out = ResolveCliPath(in.cli_cwd, val);
     }
     return true;
   }
@@ -595,6 +615,64 @@ bool TryConsumeCommonOption(int argc, char** argv, int& i, ParsedInputs& in,
   }
   if (arg == "--xprop-warn-2state") {
     in.xprop.warn_two_state = true;
+    return true;
+  }
+  if (arg == "--initreg" || arg.starts_with("--initreg=")) {
+    std::string_view val;
+    if (arg == "--initreg") {
+      if (!require_arg(arg)) {
+        return true;
+      }
+      val = argv[++i];
+    } else {
+      val = arg.substr(10u);
+    }
+    const auto parsed = svpp::sim::ParseInitRegMode(val, /*allow_none=*/true);
+    if (!parsed.has_value()) {
+      err_out = std::unexpected(
+          svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                            fmt::format("invalid --initreg '{}' (expected 0|1|random)", val)));
+    } else {
+      in.initreg.mode = *parsed;
+      in.initreg.mode_explicit = true;
+    }
+    return true;
+  }
+  if (arg == "--initreg-seed" || arg.starts_with("--initreg-seed=")) {
+    std::string_view val;
+    if (arg == "--initreg-seed") {
+      if (!require_arg(arg)) {
+        return true;
+      }
+      val = argv[++i];
+    } else {
+      val = arg.substr(15u);
+    }
+    auto parsed = ParseCliU64("--initreg-seed", val);
+    if (!parsed.has_value()) {
+      err_out = std::unexpected(std::move(parsed).error());
+    } else {
+      in.initreg.seed = *parsed;
+      in.initreg.seed_explicit = true;
+    }
+    return true;
+  }
+  if (arg == "--initreg-config" || arg.starts_with("--initreg-config=")) {
+    std::string_view val;
+    if (arg == "--initreg-config") {
+      if (!require_arg(arg)) {
+        return true;
+      }
+      val = argv[++i];
+    } else {
+      val = arg.substr(17u);
+    }
+    if (val.empty()) {
+      err_out = std::unexpected(svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                                                  "missing argument for option '--initreg-config'"));
+    } else {
+      in.initreg.config_path = ResolveCliPath(in.cli_cwd, val);
+    }
     return true;
   }
   if (TryConsumeRuntimeLimitOption(argc, argv, i, in.limits, err_out)) {

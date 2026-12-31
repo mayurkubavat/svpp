@@ -1,10 +1,14 @@
 #include <gtest/gtest.h>
 
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include "svpp/frontend/lower.hpp"
 #include "svpp/sim/debug_control.hpp"
+#include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
 
 namespace {
@@ -700,6 +704,446 @@ TEST(SvppDebugForceTest, CyclicDynamicForceTerminatesAtBoundedSteps) {
   ASSERT_TRUE(r.has_value()) << r.error().Format();
   EXPECT_EQ(r->stop_event.reason, StopReason::kFinished);
   EXPECT_EQ(r->stdout_text, "CYCLE_DONE\nPOST_CYCLE mid=3c dst=3c\n");
+}
+
+TEST(SvppDebugForceTest, HdlXmrDepositForceReleaseSlicesArraysAndBind) {
+  constexpr const char* kSv = R"sv(
+    module dut(input logic clk, input logic [7:0] port_in, output logic [7:0] port_out);
+      logic [15:0] bus = 16'h1234;
+      logic [7:0]  mem [0:3];
+      logic [7:0]  direct_reg = 8'h11;
+      logic [7:0]  drv = 8'h22;
+      wire  [7:0]  w_sig;
+      assign w_sig = drv;
+      assign port_out = port_in;
+      initial begin
+        mem[0] = 8'h00;
+        mem[1] = 8'h01;
+        mem[2] = 8'h02;
+        mem[3] = 8'h03;
+      end
+      always @(posedge clk) begin
+        bus[7:0] <= 8'h56;
+        mem[2]   <= 8'h99;
+      end
+    endmodule
+
+    module dut_bind_probe(input logic clk);
+      initial begin
+        #3;
+        // Relative path resolved against bound parent scope + force on DUT input port.
+        $hdl_xmr_force("port_in", 8'hE7);
+        #4;
+        $hdl_xmr_release("port_in");
+      end
+    endmodule
+
+    bind dut dut_bind_probe u_probe(.clk(clk));
+
+    module top;
+      logic clk = 1'b0;
+      logic [7:0] top_in = 8'h33;
+      logic [7:0] top_out;
+      always #5 clk = ~clk;
+
+      dut u_dut(.clk(clk), .port_in(top_in), .port_out(top_out));
+
+      initial begin
+        #1;
+        // Deposit onto bit slice and unpacked array element via string paths.
+        $hdl_xmr_deposit("top.u_dut.bus[15:8]", 8'hAB);
+        $hdl_xmr_deposit("top.u_dut.mem[2]", 8'h44);
+        $hdl_xmr_deposit(u_dut.direct_reg, 8'h77);
+        #1;
+        $display("D1 bus=%04h mem2=%02h dir=%02h", u_dut.bus, u_dut.mem[2], u_dut.direct_reg);
+
+        // Force slice [15:8], array element mem[2], and wire w_sig across a posedge clk at t=5.
+        $hdl_xmr_force("top.u_dut.bus[15:8]", 8'hCD);
+        $hdl_xmr_force("top.u_dut.mem[2]", 8'hAA);
+        $hdl_xmr_force("top.u_dut.w_sig", 8'hFF);
+        #2;  // t=4: bind module has forced dut.port_in to 8'hE7
+        $display("B1 port_out=%02h top_in=%02h", top_out, top_in);
+        #2;  // t=6: posedge clk ran; bus[7:0]=56, bus[15:8] stays CD, mem[2] stays AA
+        $display("F1 bus=%04h mem2=%02h w=%02h", u_dut.bus, u_dut.mem[2], u_dut.w_sig);
+
+        // Release all forces; normal drivers resume (bus[15:8]=AB, mem[2]=99, w_sig=22).
+        $hdl_xmr_release("top.u_dut.bus[15:8]");
+        $hdl_xmr_release("top.u_dut.mem[2]");
+        $hdl_xmr_release("top.u_dut.w_sig");
+        #2;  // t=8: bind module also released port_in -> port_out back to 33
+        $display("R1 bus=%04h mem2=%02h w=%02h port_out=%02h",
+                 u_dut.bus, u_dut.mem[2], u_dut.w_sig, top_out);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = frontend::CompileString("hdl_xmr_ops.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto r = Kernel(*design).Run();
+  ASSERT_TRUE(r.has_value()) << r.error().Format();
+  EXPECT_NE(r->stdout_text.find("D1 bus=ab34 mem2=44 dir=77\n"), std::string::npos)
+      << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("B1 port_out=e7 top_in=33\n"), std::string::npos)
+      << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("F1 bus=cd56 mem2=aa w=ff\n"), std::string::npos)
+      << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("R1 bus=ab56 mem2=99 w=22 port_out=33\n"), std::string::npos)
+      << r->stdout_text;
+}
+
+TEST(SvppDebugForceTest, HdlXmrMirrorForceEventDrivenPropagationCycleGuardAndIrCache) {
+  constexpr const char* kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      logic [7:0] src = 8'h10;
+      logic [7:0] normal_drv = 8'hEE;
+      wire  [7:0] dst;
+      logic [7:0] dep_dst = 8'h00;
+      logic [7:0] cyc_a = 8'h01;
+      logic [7:0] cyc_b = 8'h02;
+      assign dst = normal_drv;
+      always #5 clk = ~clk;
+
+      int cycle = 0;
+      always @(posedge clk) begin
+        cycle <= cycle + 1;
+        if (cycle < 5) begin
+          src <= 8'h20 + cycle[7:0];
+        end
+      end
+
+      initial begin
+        #1;
+        $hdl_xmr_mirror_force("top.src", "top.dst");
+        $hdl_xmr_mirror("top.src", "top.dep_dst");
+        $display("M0 src=%02h dst=%02h dep=%02h", src, dst, dep_dst);
+
+        repeat (5) begin
+          @(posedge clk);
+          #1;
+          $display("MT t=%0t src=%02h dst=%02h dep=%02h", $time, src, dst, dep_dst);
+        end
+
+        // Release mirror_force -> dst immediately restores continuous driver 8'hEE.
+        $hdl_xmr_release("top.dst");
+        $hdl_xmr_release("top.dep_dst");
+        #1;
+        src = 8'h77;
+        #1;
+        $display("MREL src=%02h dst=%02h dep=%02h", src, dst, dep_dst);
+
+        // Cyclic mirror safety: mirror(a, b) + mirror(b, a) must not infinite-loop.
+        $hdl_xmr_mirror("top.cyc_a", "top.cyc_b");
+        $hdl_xmr_mirror("top.cyc_b", "top.cyc_a");
+        cyc_a = 8'h5A;
+        #1;
+        $display("MCYC a=%02h b=%02h", cyc_a, cyc_b);
+        $hdl_xmr_release("top.cyc_a");
+        $hdl_xmr_release("top.cyc_b");
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = frontend::CompileString("hdl_xmr_mirror.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto r_orig = Kernel(*design).Run();
+  ASSERT_TRUE(r_orig.has_value()) << r_orig.error().Format();
+  EXPECT_NE(r_orig->stdout_text.find("M0 src=10 dst=10 dep=10\n"), std::string::npos)
+      << r_orig->stdout_text;
+  EXPECT_NE(r_orig->stdout_text.find("MT t=6 src=20 dst=20 dep=20\n"), std::string::npos)
+      << r_orig->stdout_text;
+  EXPECT_NE(r_orig->stdout_text.find("MT t=16 src=21 dst=21 dep=21\n"), std::string::npos)
+      << r_orig->stdout_text;
+  EXPECT_NE(r_orig->stdout_text.find("MT t=26 src=22 dst=22 dep=22\n"), std::string::npos)
+      << r_orig->stdout_text;
+  EXPECT_NE(r_orig->stdout_text.find("MT t=36 src=23 dst=23 dep=23\n"), std::string::npos)
+      << r_orig->stdout_text;
+  EXPECT_NE(r_orig->stdout_text.find("MT t=46 src=24 dst=24 dep=24\n"), std::string::npos)
+      << r_orig->stdout_text;
+  EXPECT_NE(r_orig->stdout_text.find("MREL src=77 dst=ee dep=24\n"), std::string::npos)
+      << r_orig->stdout_text;
+  EXPECT_NE(r_orig->stdout_text.find("MCYC a=5a b=5a\n"), std::string::npos)
+      << r_orig->stdout_text;
+
+  // Verify lossless `.ircache` round-trip produces identical execution results.
+  const auto cache_path = std::filesystem::temp_directory_path() / "svpp_hdl_xmr_mirror.ircache";
+  std::filesystem::remove(cache_path);
+  auto saved = SaveSimDesignCache(*design, cache_path, "hdl_xmr_mirror_fp");
+  ASSERT_TRUE(saved.has_value()) << saved.error().Format();
+  auto loaded = LoadSimDesignCache(cache_path, "hdl_xmr_mirror_fp");
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
+  auto r_cached = Kernel(*loaded).Run();
+  ASSERT_TRUE(r_cached.has_value()) << r_cached.error().Format();
+  EXPECT_EQ(r_cached->stdout_text, r_orig->stdout_text);
+  std::filesystem::remove(cache_path);
+}
+
+TEST(SvppDebugForceTest, WaveformDumpTaskAliasesRouteToValidVcdOutput) {
+  const auto dir = std::filesystem::temp_directory_path() / "svpp_dump_alias_test";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const auto req_fsdb = dir / "wave_out.fsdb";
+  const auto out_vcd = dir / "wave_out.vcd";
+
+  const std::string sv =
+      "module top;\n"
+      "  logic clk = 1'b0;\n"
+      "  logic [7:0] cnt = 8'h00;\n"
+      "  always #5 clk = ~clk;\n"
+      "  always @(posedge clk) cnt <= cnt + 8'd1;\n"
+      "  initial begin\n"
+      "    $fsdbDumpfile(\"" +
+      req_fsdb.string() +
+      "\");\n"
+      "    $fsdbDumpvars(0, top);\n"
+      "    #12;\n"
+      "    $fsdbDumpoff;\n"
+      "    #10;\n"
+      "    $fsdbDumpon;\n"
+      "    $dumpall;\n"
+      "    #10;\n"
+      "    $fsdbDumpflush;\n"
+      "    $finish;\n"
+      "  end\n"
+      "endmodule\n";
+
+  auto design = frontend::CompileString("dump_alias.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto r = Kernel(*design).Run();
+  ASSERT_TRUE(r.has_value()) << r.error().Format();
+  ASSERT_TRUE(std::filesystem::exists(out_vcd)) << "Expected VCD fallback at " << out_vcd;
+  EXPECT_GT(std::filesystem::file_size(out_vcd), 0u);
+
+  std::ifstream ifs(out_vcd);
+  std::ostringstream ss;
+  ss << ifs.rdbuf();
+  const std::string text = ss.str();
+  EXPECT_NE(text.find("$enddefinitions $end"), std::string::npos);
+  EXPECT_NE(text.find("$dumpvars"), std::string::npos);
+  EXPECT_NE(text.find("$dumpoff"), std::string::npos);
+  EXPECT_NE(text.find("$dumpon"), std::string::npos);
+  EXPECT_NE(text.find("$dumpall"), std::string::npos);
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST(SvppDebugForceTest, HdlXmrMirrorSurvivesDynamicEventWaiterWakeup) {
+  constexpr const char* kSv = R"sv(
+    module top;
+      logic [7:0] src = 8'd0;
+      logic [7:0] dst = 8'd0;
+
+      initial begin
+        #1;
+        $hdl_xmr_mirror("top.src", "top.dst");
+        #2;
+        src = 8'd1;
+        #2;
+        $display("S1 src=%0d dst=%0d", src, dst);
+        src = 8'd2;
+        #2;
+        $display("S2 src=%0d dst=%0d", src, dst);
+        src = 8'd3;
+        #2;
+        $display("S3 src=%0d dst=%0d", src, dst);
+        $finish;
+      end
+
+      // One-shot dynamic waiter on `top.src`: when this waiter wakes at `src = 1`,
+      // `dynamic_waiters[src]` becomes empty; the active mirror must keep its hook bit set!
+      initial begin
+        @(src);
+        $display("WAITER_WOKE src=%0d", src);
+      end
+    endmodule
+  )sv";
+
+  auto design = frontend::CompileString("hdl_xmr_mirror_waiter.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto r = Kernel(*design).Run();
+  ASSERT_TRUE(r.has_value()) << r.error().Format();
+  EXPECT_NE(r->stdout_text.find("WAITER_WOKE src=1\n"), std::string::npos) << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("S1 src=1 dst=1\n"), std::string::npos) << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("S2 src=2 dst=2\n"), std::string::npos) << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("S3 src=3 dst=3\n"), std::string::npos) << r->stdout_text;
+}
+
+TEST(SvppDebugForceTest, HdlXmrMirrorClearedOnRestoreSnapshotAndLoadCheckpoint) {
+  constexpr const char* kSv = R"sv(
+    module top;
+      logic [7:0] src = 8'h11;
+      logic [7:0] dst = 8'h00;
+      logic       do_mirror = 1'b1;
+
+      initial begin
+        #5;
+        if (do_mirror) begin
+          $hdl_xmr_mirror("top.src", "top.dst");
+        end
+        #5;
+        src = 8'h42;
+        #5;
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = frontend::CompileString("hdl_xmr_mirror_restore.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  const auto sid_dst = design->FindSignal("top.dst");
+  const auto sid_src = design->FindSignal("top.src");
+  ASSERT_TRUE(sid_dst.has_value());
+  ASSERT_TRUE(sid_src.has_value());
+
+  const auto ckpt_path = std::filesystem::temp_directory_path() / "svpp_hdl_xmr_mirror.ckpt";
+  std::filesystem::remove(ckpt_path);
+
+  // 1. RestoreSnapshot clears post-snapshot mirrors.
+  {
+    Kernel kernel(*design);
+    ASSERT_TRUE(kernel.RunUntil(2).has_value());
+    EXPECT_EQ(kernel.State().ReadEffective(*sid_dst)->ToU64(), 0x00u);
+    const KernelSnapshot snap = kernel.CaptureSnapshot();
+    ASSERT_TRUE(kernel.SaveCheckpoint(ckpt_path).has_value());
+
+    // Advance past t=5 so the mirror activates (`dst` becomes `0x11`).
+    ASSERT_TRUE(kernel.RunUntil(8).has_value());
+    EXPECT_EQ(kernel.State().ReadEffective(*sid_dst)->ToU64(), 0x11u);
+
+    // Restore pre-mirror snapshot, disable future mirror install, and advance through `src = 0x42`.
+    kernel.RestoreSnapshot(snap);
+    EXPECT_EQ(kernel.State().ReadEffective(*sid_dst)->ToU64(), 0x00u);
+    ASSERT_TRUE(kernel.DepositSignal("top.do_mirror", Logic4::Zero(1, false)).has_value());
+    ASSERT_TRUE(kernel.Run().has_value());
+    EXPECT_EQ(kernel.State().ReadEffective(*sid_src)->ToU64(), 0x42u);
+    EXPECT_EQ(kernel.State().ReadEffective(*sid_dst)->ToU64(), 0x00u);
+  }
+
+  // 2. LoadCheckpoint clears post-checkpoint mirrors on an already-running kernel.
+  {
+    Kernel kernel(*design);
+    ASSERT_TRUE(kernel.RunUntil(8).has_value());
+    EXPECT_EQ(kernel.State().ReadEffective(*sid_dst)->ToU64(), 0x11u);
+
+    ASSERT_TRUE(kernel.LoadCheckpoint(ckpt_path).has_value());
+    EXPECT_EQ(kernel.State().ReadEffective(*sid_dst)->ToU64(), 0x00u);
+    ASSERT_TRUE(kernel.DepositSignal("top.do_mirror", Logic4::Zero(1, false)).has_value());
+    ASSERT_TRUE(kernel.Run().has_value());
+    EXPECT_EQ(kernel.State().ReadEffective(*sid_src)->ToU64(), 0x42u);
+    EXPECT_EQ(kernel.State().ReadEffective(*sid_dst)->ToU64(), 0x00u);
+  }
+
+  std::filesystem::remove(ckpt_path);
+}
+
+TEST(SvppDebugForceTest, HdlXmrMirrorForceSwitchToDepositAndPartialSliceRelease) {
+  constexpr const char* kSv = R"sv(
+    module top;
+      logic [7:0] a = 8'h11;
+      logic [7:0] b = 8'h22;
+      logic [7:0] dst = 8'h00;
+      logic [7:0] dst2 = 8'h00;
+
+      initial begin
+        #1;
+        // 1. Switch `$hdl_xmr_mirror_force("top.a", "top.dst")` -> `$hdl_xmr_mirror("top.b", "top.dst")`.
+        $hdl_xmr_mirror_force("top.a", "top.dst");
+        #1;
+        $display("MF1 dst=%02h", dst);
+        $hdl_xmr_mirror("top.b", "top.dst");
+        #1;
+        $display("MD1 dst=%02h", dst);
+        a = 8'h99;
+        b = 8'h55;
+        #1;
+        $display("MD2 dst=%02h", dst);
+        b = 8'h7A;
+        #1;
+        $display("MD3 dst=%02h", dst);
+
+        // 2. Partial slice release of a `[7:0]` force-mirror releases the full force-mirror mask.
+        $hdl_xmr_mirror_force("top.a", "top.dst2[7:0]");
+        #1;
+        $display("PF1 dst2=%02h", dst2);
+        $hdl_xmr_release("top.dst2[3:0]");
+        #1;
+        dst2 = 8'hC3;
+        #1;
+        $display("PF2 dst2=%02h", dst2);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = frontend::CompileString("hdl_xmr_mirror_switch.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto r = Kernel(*design).Run();
+  ASSERT_TRUE(r.has_value()) << r.error().Format();
+  EXPECT_NE(r->stdout_text.find("MF1 dst=11\n"), std::string::npos) << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("MD1 dst=22\n"), std::string::npos) << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("MD2 dst=55\n"), std::string::npos) << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("MD3 dst=7a\n"), std::string::npos) << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("PF1 dst2=99\n"), std::string::npos) << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("PF2 dst2=c3\n"), std::string::npos) << r->stdout_text;
+}
+
+TEST(SvppDebugForceTest, HdlXmrSupportsStringLocalparamsParametersAndImportedPackageStrings) {
+  constexpr const char* kSv = R"sv(
+    package xmr_paths_pkg;
+      string pkg_var_target = "top.u_dut.r";
+      localparam string PKG_PARAM_TARGET = "top.u_dut.s";
+    endpackage
+
+    module dut;
+      logic [7:0] q = 8'h00;
+      logic [7:0] p = 8'h00;
+      logic [7:0] r = 8'h00;
+      logic [7:0] s = 8'h00;
+    endmodule
+
+    module top #(
+      parameter string PARAM_TARGET = "top.u_dut.p"
+    );
+      import xmr_paths_pkg::*;
+      localparam string TARGET = "top.u_dut.q";
+
+      dut u_dut();
+
+      initial begin
+        #1;
+        $hdl_xmr_force(TARGET, 8'h5A);
+        $hdl_xmr_force(PARAM_TARGET, 8'hA5);
+        $hdl_xmr_force(pkg_var_target, 8'h3C);
+        $hdl_xmr_force(PKG_PARAM_TARGET, 8'hC3);
+        #1;
+        $display("FORCED q=%02h p=%02h r=%02h s=%02h", u_dut.q, u_dut.p, u_dut.r, u_dut.s);
+        $hdl_xmr_release(TARGET);
+        $hdl_xmr_release(PARAM_TARGET);
+        $hdl_xmr_release(pkg_var_target);
+        $hdl_xmr_release(PKG_PARAM_TARGET);
+        #1;
+        $display("RELEASED q=%02h p=%02h r=%02h s=%02h", u_dut.q, u_dut.p, u_dut.r, u_dut.s);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = frontend::CompileString("hdl_xmr_str_params.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto r = Kernel(*design).Run();
+  ASSERT_TRUE(r.has_value()) << r.error().Format();
+  EXPECT_NE(r->stdout_text.find("FORCED q=5a p=a5 r=3c s=c3\n"), std::string::npos)
+      << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("RELEASED q=00 p=00 r=00 s=00\n"), std::string::npos)
+      << r->stdout_text;
 }
 
 }  // namespace

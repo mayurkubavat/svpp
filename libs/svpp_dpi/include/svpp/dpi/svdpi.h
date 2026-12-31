@@ -27,6 +27,9 @@ extern "C" {
 /** @brief 4-state scalar encoding for logic `X` (`aval=1, bval=1`). */
 #define sv_x 3
 
+/** @brief Number of 32-bit canonical `svBitVecVal`/`svLogicVecVal` chunks for a @p WIDTH-bit vector. */
+#define SV_CANONICAL_SIZE(WIDTH) (((WIDTH) + 31) >> 5)
+
 /** @brief Canonical scalar storage type for IEEE 1800 Annex I `svBit` and `svLogic`. */
 typedef uint8_t svScalar;
 /** @brief Canonical 2-state scalar bit (`sv_0` or `sv_1`). */
@@ -103,6 +106,21 @@ int svPutUserData(const svScope scope, void* userKey, void* userData);
  * @return Stored user data pointer, or `NULL` if not present.
  */
 void* svGetUserData(const svScope scope, void* userKey);
+
+/* Disable-State Management (IEEE 1800-2023 §35.9 / Annex I.12) */
+
+/**
+ * @brief Returns non-zero (`1`) if the current DPI-C import task is in the disabled state
+ *        (e.g. due to SystemVerilog `disable` / `disable fork`), or `0` otherwise.
+ * @return `1` if disabled, `0` otherwise.
+ */
+int svIsDisabledState(void);
+
+/**
+ * @brief Acknowledges a pending disabled state on the current DPI-C import task so cleanup
+ *        can complete cleanly before returning to SystemVerilog.
+ */
+void svAckDisabledState(void);
 
 /* Bit-Select & Part-Select Helpers (IEEE 1800-2023 Annex I.9.2) */
 
@@ -402,6 +420,22 @@ void svGetLogicArrElem3VecVal(svLogicVecVal* d, const svOpenArrayHandle s, int i
                               int indx3);
 
 /**
+ * @brief Writes a 2-state canonical vector @p s into an N-dimensional open array element.
+ * @param d Destination open array handle.
+ * @param s Source 2-state vector words.
+ * @param indx1 Index along dimension 1 (followed by indices for dimensions 2..N).
+ */
+void svPutBitArrElemVecVal(const svOpenArrayHandle d, const svBitVecVal* s, int indx1, ...);
+
+/**
+ * @brief Reads an N-dimensional open array element into 2-state canonical vector @p d.
+ * @param d Destination 2-state vector words.
+ * @param s Source open array handle.
+ * @param indx1 Index along dimension 1 (followed by indices for dimensions 2..N).
+ */
+void svGetBitArrElemVecVal(svBitVecVal* d, const svOpenArrayHandle s, int indx1, ...);
+
+/**
  * @brief Writes a 4-state canonical vector @p s into an N-dimensional open array element.
  * @param d Destination open array handle.
  * @param s Source 4-state vector words.
@@ -416,6 +450,148 @@ void svPutLogicArrElemVecVal(const svOpenArrayHandle d, const svLogicVecVal* s, 
  * @param indx1 Index along dimension 1 (followed by indices for dimensions 2..N).
  */
 void svGetLogicArrElemVecVal(svLogicVecVal* d, const svOpenArrayHandle s, int indx1, ...);
+
+/**
+ * @brief Reads a 2-state scalar `svBit` element from an N-dimensional open array.
+ * @param s Source open array handle.
+ * @param indx1 Index along dimension 1 (followed by indices for dimensions 2..N).
+ * @return Scalar `svBit` (`sv_0` or `sv_1`), or `sv_0` if invalid or out of bounds.
+ */
+svBit svGetBitArrElem(const svOpenArrayHandle s, int indx1, ...);
+
+/**
+ * @brief Reads a 2-state scalar `svBit` element `[indx1]` from a 1D open array.
+ * @param s Source 1D open array handle.
+ * @param indx1 Index along dimension 1.
+ * @return Scalar `svBit` (`sv_0` or `sv_1`), or `sv_0` if invalid or out of bounds.
+ */
+svBit svGetBitArrElem1(const svOpenArrayHandle s, int indx1);
+
+/**
+ * @brief Reads a 2-state scalar `svBit` element `[indx1][indx2]` from a 2D open array.
+ * @param s Source 2D open array handle.
+ * @param indx1 Index along dimension 1.
+ * @param indx2 Index along dimension 2.
+ * @return Scalar `svBit` (`sv_0` or `sv_1`), or `sv_0` if invalid or out of bounds.
+ */
+svBit svGetBitArrElem2(const svOpenArrayHandle s, int indx1, int indx2);
+
+/**
+ * @brief Reads a 2-state scalar `svBit` element `[indx1][indx2][indx3]` from a 3D open array.
+ * @param s Source 3D open array handle.
+ * @param indx1 Index along dimension 1.
+ * @param indx2 Index along dimension 2.
+ * @param indx3 Index along dimension 3.
+ * @return Scalar `svBit` (`sv_0` or `sv_1`), or `sv_0` if invalid or out of bounds.
+ */
+svBit svGetBitArrElem3(const svOpenArrayHandle s, int indx1, int indx2, int indx3);
+
+/**
+ * @brief Reads a 4-state scalar `svLogic` element from an N-dimensional open array.
+ * @param s Source open array handle.
+ * @param indx1 Index along dimension 1 (followed by indices for dimensions 2..N).
+ * @return Scalar `svLogic` (`sv_0`, `sv_1`, `sv_z`, `sv_x`), or `sv_x` if invalid/out of bounds.
+ */
+svLogic svGetLogicArrElem(const svOpenArrayHandle s, int indx1, ...);
+
+/**
+ * @brief Reads a 4-state scalar `svLogic` element `[indx1]` from a 1D open array.
+ * @param s Source 1D open array handle.
+ * @param indx1 Index along dimension 1.
+ * @return Scalar `svLogic` (`sv_0`, `sv_1`, `sv_z`, `sv_x`), or `sv_x` if invalid/out of bounds.
+ */
+svLogic svGetLogicArrElem1(const svOpenArrayHandle s, int indx1);
+
+/**
+ * @brief Reads a 4-state scalar `svLogic` element `[indx1][indx2]` from a 2D open array.
+ * @param s Source 2D open array handle.
+ * @param indx1 Index along dimension 1.
+ * @param indx2 Index along dimension 2.
+ * @return Scalar `svLogic` (`sv_0`, `sv_1`, `sv_z`, `sv_x`), or `sv_x` if invalid/out of bounds.
+ */
+svLogic svGetLogicArrElem2(const svOpenArrayHandle s, int indx1, int indx2);
+
+/**
+ * @brief Reads a 4-state scalar `svLogic` element `[indx1][indx2][indx3]` from a 3D open array.
+ * @param s Source 3D open array handle.
+ * @param indx1 Index along dimension 1.
+ * @param indx2 Index along dimension 2.
+ * @param indx3 Index along dimension 3.
+ * @return Scalar `svLogic` (`sv_0`, `sv_1`, `sv_z`, `sv_x`), or `sv_x` if invalid/out of bounds.
+ */
+svLogic svGetLogicArrElem3(const svOpenArrayHandle s, int indx1, int indx2, int indx3);
+
+/**
+ * @brief Writes a 2-state scalar `svBit` @p value into an N-dimensional open array element.
+ * @param d Destination open array handle.
+ * @param value Scalar `svBit` value (`sv_0` or `sv_1`).
+ * @param indx1 Index along dimension 1 (followed by indices for dimensions 2..N).
+ */
+void svPutBitArrElem(const svOpenArrayHandle d, svBit value, int indx1, ...);
+
+/**
+ * @brief Writes a 2-state scalar `svBit` @p value into 1D open array element `[indx1]`.
+ * @param d Destination 1D open array handle.
+ * @param value Scalar `svBit` value (`sv_0` or `sv_1`).
+ * @param indx1 Index along dimension 1.
+ */
+void svPutBitArrElem1(const svOpenArrayHandle d, svBit value, int indx1);
+
+/**
+ * @brief Writes a 2-state scalar `svBit` @p value into 2D open array element `[indx1][indx2]`.
+ * @param d Destination 2D open array handle.
+ * @param value Scalar `svBit` value (`sv_0` or `sv_1`).
+ * @param indx1 Index along dimension 1.
+ * @param indx2 Index along dimension 2.
+ */
+void svPutBitArrElem2(const svOpenArrayHandle d, svBit value, int indx1, int indx2);
+
+/**
+ * @brief Writes a 2-state scalar `svBit` @p value into 3D open array element
+ *        `[indx1][indx2][indx3]`.
+ * @param d Destination 3D open array handle.
+ * @param value Scalar `svBit` value (`sv_0` or `sv_1`).
+ * @param indx1 Index along dimension 1.
+ * @param indx2 Index along dimension 2.
+ * @param indx3 Index along dimension 3.
+ */
+void svPutBitArrElem3(const svOpenArrayHandle d, svBit value, int indx1, int indx2, int indx3);
+
+/**
+ * @brief Writes a 4-state scalar `svLogic` @p value into an N-dimensional open array element.
+ * @param d Destination open array handle.
+ * @param value Scalar `svLogic` value (`sv_0`, `sv_1`, `sv_z`, or `sv_x`).
+ * @param indx1 Index along dimension 1 (followed by indices for dimensions 2..N).
+ */
+void svPutLogicArrElem(const svOpenArrayHandle d, svLogic value, int indx1, ...);
+
+/**
+ * @brief Writes a 4-state scalar `svLogic` @p value into 1D open array element `[indx1]`.
+ * @param d Destination 1D open array handle.
+ * @param value Scalar `svLogic` value (`sv_0`, `sv_1`, `sv_z`, or `sv_x`).
+ * @param indx1 Index along dimension 1.
+ */
+void svPutLogicArrElem1(const svOpenArrayHandle d, svLogic value, int indx1);
+
+/**
+ * @brief Writes a 4-state scalar `svLogic` @p value into 2D open array element `[indx1][indx2]`.
+ * @param d Destination 2D open array handle.
+ * @param value Scalar `svLogic` value (`sv_0`, `sv_1`, `sv_z`, or `sv_x`).
+ * @param indx1 Index along dimension 1.
+ * @param indx2 Index along dimension 2.
+ */
+void svPutLogicArrElem2(const svOpenArrayHandle d, svLogic value, int indx1, int indx2);
+
+/**
+ * @brief Writes a 4-state scalar `svLogic` @p value into 3D open array element
+ *        `[indx1][indx2][indx3]`.
+ * @param d Destination 3D open array handle.
+ * @param value Scalar `svLogic` value (`sv_0`, `sv_1`, `sv_z`, or `sv_x`).
+ * @param indx1 Index along dimension 1.
+ * @param indx2 Index along dimension 2.
+ * @param indx3 Index along dimension 3.
+ */
+void svPutLogicArrElem3(const svOpenArrayHandle d, svLogic value, int indx1, int indx2, int indx3);
 
 /* C->SV Export Trampolines & Direct C Export Shims (sv++ §35.8 runtime bridges) */
 

@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "svpp/frontend/lower.hpp"
+#include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
 
 namespace svpp::sim {
@@ -926,6 +927,403 @@ endmodule
   ASSERT_TRUE(res.has_value()) << res.error().Format();
   EXPECT_EQ(res->stdout_text,
             "CLS=1 OBJS=-2 OBJU=254 OBJSTR=B STSTR=C STTAG=-2 QS=-2 UQU=254 STIMEU=1 OH=0 CAT=D\n");
+}
+
+TEST(RuntimeSafetyTest, InitRegModesZeroOneRandomAndPreservePresetAndNets) {
+  const auto design = frontend::CompileString("initreg_modes.sv", R"(
+module top;
+  logic         r1;
+  logic [31:0]  r32;
+  logic [127:0] r128;
+  logic [255:0] r256;
+  logic [15:0]  mem2d [0:1][0:3];
+  logic [7:0]   preset = 8'hA5;
+  logic [7:0]   zero_preset = 8'h00;
+  bit   [7:0]   two_state = 8'h3C;
+  wire  [7:0]   float_net;
+  wire  [7:0]   driven_net;
+  assign driven_net = r32[7:0];
+
+  initial begin
+    #1;
+    $display("UNK=%0d,%0d,%0d,%0d,%0d,%0d",
+             $isunknown(r1), $isunknown(r32), $isunknown(r128), $isunknown(r256),
+             $isunknown(mem2d[0][2]), $isunknown(mem2d[1][3]));
+    $display("VALS=%b|%08x|%032x|%064x|%04x|%04x",
+             r1, r32, r128, r256, mem2d[0][2], mem2d[1][3]);
+    $display("KEEP=%02x|%02x|%02x|%b|%0d",
+             preset, zero_preset, two_state, float_net, (driven_net === r32[7:0]));
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  // Mode 0: all uninitialized 4-state registers and 2D array elements become 0.
+  {
+    RunOptions opts;
+    opts.initreg.mode = InitRegMode::kZero;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("UNK=0,0,0,0,0,0\n"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("VALS=0|00000000|00000000000000000000000000000000|"
+                                    "0000000000000000000000000000000000000000000000000000000000000000|"
+                                    "0000|0000\n"),
+              std::string::npos)
+        << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("KEEP=a5|00|3c|zzzzzzzz|1\n"), std::string::npos)
+        << res->stdout_text;
+  }
+
+  // Mode 1: all uninitialized 4-state registers and 2D array elements become all 1s.
+  {
+    RunOptions opts;
+    opts.initreg.mode = InitRegMode::kOne;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("UNK=0,0,0,0,0,0\n"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("VALS=1|ffffffff|ffffffffffffffffffffffffffffffff|"
+                                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff|"
+                                    "ffff|ffff\n"),
+              std::string::npos)
+        << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("KEEP=a5|00|3c|zzzzzzzz|1\n"), std::string::npos)
+        << res->stdout_text;
+  }
+
+  // Mode random: zero X/Z bits, preset & wire preserved, scalar == parallel bit-identically.
+  {
+    RunOptions opts_s;
+    opts_s.initreg.mode = InitRegMode::kRandom;
+    opts_s.initreg.seed = 42u;
+    opts_s.backend = BackendKind::kCpuScalar;
+    Kernel ks(*design, opts_s);
+    const auto rs = ks.Run();
+    ASSERT_TRUE(rs.has_value()) << rs.error().Format();
+    EXPECT_NE(rs->stdout_text.find("UNK=0,0,0,0,0,0\n"), std::string::npos) << rs->stdout_text;
+    EXPECT_NE(rs->stdout_text.find("KEEP=a5|00|3c|zzzzzzzz|1\n"), std::string::npos)
+        << rs->stdout_text;
+    EXPECT_EQ(rs->stdout_text.find("VALS=0|00000000|00000000000000000000000000000000|"),
+              std::string::npos);
+
+    RunOptions opts_p = opts_s;
+    opts_p.backend = BackendKind::kCpuParallel;
+    opts_p.threads = 2;
+    Kernel kp(*design, opts_p);
+    const auto rp = kp.Run();
+    ASSERT_TRUE(rp.has_value()) << rp.error().Format();
+    EXPECT_EQ(rs->stdout_text, rp->stdout_text);
+  }
+}
+
+TEST(RuntimeSafetyTest, InitRegPathHashedDeterminismAcrossHierarchyAndSeeds) {
+  const auto design_a = frontend::CompileString("initreg_det_a.sv", R"(
+module top;
+  logic [31:0]  target_reg;
+  logic [127:0] target_wide;
+  logic [15:0]  target_arr [0:1][0:2];
+
+  initial begin
+    $display("%08x|%032x|%04x|%04x|%04x",
+             target_reg, target_wide, target_arr[0][0], target_arr[0][2], target_arr[1][1]);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design_a.has_value()) << design_a.error().Format();
+
+  // Insert unrelated registers BEFORE `target_reg`, shifting all signal indices.
+  const auto design_b = frontend::CompileString("initreg_det_b.sv", R"(
+module top;
+  logic [31:0]  dummy_added;
+  logic [127:0] dummy_wide;
+  logic [7:0]   dummy_arr [0:3];
+  logic [31:0]  target_reg;
+  logic [127:0] target_wide;
+  logic [15:0]  target_arr [0:1][0:2];
+
+  initial begin
+    $display("%08x|%032x|%04x|%04x|%04x",
+             target_reg, target_wide, target_arr[0][0], target_arr[0][2], target_arr[1][1]);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design_b.has_value()) << design_b.error().Format();
+
+  RunOptions opts_42;
+  opts_42.initreg.mode = InitRegMode::kRandom;
+  opts_42.initreg.seed = 42u;
+
+  Kernel ka(*design_a, opts_42);
+  const auto ra = ka.Run();
+  ASSERT_TRUE(ra.has_value()) << ra.error().Format();
+
+  Kernel kb(*design_b, opts_42);
+  const auto rb = kb.Run();
+  ASSERT_TRUE(rb.has_value()) << rb.error().Format();
+  EXPECT_EQ(ra->stdout_text, rb->stdout_text)
+      << "Path-hashed initreg must be invariant to unrelated signals added earlier in the module";
+
+  RunOptions opts_43 = opts_42;
+  opts_43.initreg.seed = 43u;
+  Kernel ka2(*design_a, opts_43);
+  const auto ra2 = ka2.Run();
+  ASSERT_TRUE(ra2.has_value()) << ra2.error().Format();
+  EXPECT_NE(ra->stdout_text, ra2->stdout_text)
+      << "Changing --initreg-seed must change deterministic random values";
+}
+
+TEST(RuntimeSafetyTest, InitRegScopeConfigFilteringAndFailClosed) {
+  const auto design = frontend::CompileString("initreg_scope.sv", R"(
+module sub_blk;
+  logic [31:0] s_reg;
+endmodule
+
+module dut_blk;
+  logic [31:0] d_reg;
+  sub_blk u_sub();
+  sub_blk u_zero();
+endmodule
+
+module tb_probe;
+  logic [15:0] p_reg;
+endmodule
+
+module tb_mon;
+  logic [15:0] tb_reg;
+  sub_blk u_mon_child();
+endmodule
+
+module top;
+  dut_blk  u_dut();
+  tb_probe u_probe();
+  tb_mon   u_tb();
+
+  initial begin
+    $display("DUT_UNK=%0d SUB=%08x ZERO=%08x PROBE_UNK=%0d TB_UNK=%0d TB_CHILD_UNK=%0d",
+             $isunknown(u_dut.d_reg), u_dut.u_sub.s_reg, u_dut.u_zero.s_reg,
+             $isunknown(u_probe.p_reg), $isunknown(u_tb.tb_reg),
+             $isunknown(u_tb.u_mon_child.s_reg));
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / ("svpp_initreg_cfg_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(tmp_dir);
+  const auto good_cfg = tmp_dir / "initreg.cfg";
+  {
+    std::ofstream out(good_cfg);
+    out << "# Scope filtering config\n"
+        << "default random\n"
+        << "// Exclude probe module and TB subtree\n"
+        << "module tb_probe noinit\n"
+        << "tree top.u_tb noinit\n"
+        << "instance top.u_dut.u_sub 1\n"
+        << "instance top.u_dut.u_zero 0\n";
+  }
+
+  // 1. Direct config file via RunOptions::initreg.
+  RunOptions opts;
+  opts.initreg.seed = 77u;
+  opts.initreg.config_path = good_cfg;
+  Kernel k1(*design, opts);
+  const auto r1 = k1.Run();
+  ASSERT_TRUE(r1.has_value()) << r1.error().Format();
+  EXPECT_EQ(r1->stdout_text,
+            "DUT_UNK=0 SUB=ffffffff ZERO=00000000 PROBE_UNK=1 TB_UNK=1 TB_CHILD_UNK=1\n");
+
+  // 2. Same config via +initreg+* plusargs produces bit-identical result.
+  RunOptions pa_opts;
+  pa_opts.plusargs = {"initreg+seed+77", "initreg+config+" + good_cfg.string()};
+  Kernel k2(*design, pa_opts);
+  const auto r2 = k2.Run();
+  ASSERT_TRUE(r2.has_value()) << r2.error().Format();
+  EXPECT_EQ(r2->stdout_text, r1->stdout_text);
+
+  // 3. Instance glob exclusion (`instance top.u_tb.* noinit`).
+  const auto glob_cfg = tmp_dir / "glob.cfg";
+  {
+    std::ofstream out(glob_cfg);
+    out << "default 1\n"
+        << "instance top.u_tb.* noinit\n"
+        << "instance top.u_probe.* noinit\n"
+        << "instance top.u_dut.u_zero 0\n";
+  }
+  RunOptions g_opts;
+  g_opts.initreg.config_path = glob_cfg;
+  Kernel k3(*design, g_opts);
+  const auto r3 = k3.Run();
+  ASSERT_TRUE(r3.has_value()) << r3.error().Format();
+  EXPECT_EQ(r3->stdout_text,
+            "DUT_UNK=0 SUB=ffffffff ZERO=00000000 PROBE_UNK=1 TB_UNK=1 TB_CHILD_UNK=1\n");
+
+  // 4. Missing config file fails closed with ErrorCode::kIo.
+  RunOptions miss_opts;
+  miss_opts.initreg.config_path = tmp_dir / "does_not_exist.cfg";
+  Kernel km(*design, miss_opts);
+  const auto rm = km.Run();
+  ASSERT_FALSE(rm.has_value());
+  EXPECT_EQ(rm.error().code, ErrorCode::kIo);
+
+  // 5. Malformed config file fails closed with ErrorCode::kInvalidOption.
+  const auto bad_cfg = tmp_dir / "malformed.cfg";
+  {
+    std::ofstream out(bad_cfg);
+    out << "bogus_directive top.u_dut 1\n";
+  }
+  RunOptions bad_opts;
+  bad_opts.initreg.config_path = bad_cfg;
+  Kernel kb(*design, bad_opts);
+  const auto rb = kb.Run();
+  ASSERT_FALSE(rb.has_value());
+  EXPECT_EQ(rb.error().code, ErrorCode::kInvalidOption);
+
+  // 6. Malformed +initreg+ plusarg fails closed with ErrorCode::kInvalidOption.
+  RunOptions bad_pa;
+  bad_pa.plusargs = {"initreg+bogus"};
+  Kernel kbp(*design, bad_pa);
+  const auto rbp = kbp.Run();
+  ASSERT_FALSE(rbp.has_value());
+  EXPECT_EQ(rbp.error().code, ErrorCode::kInvalidOption);
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(RuntimeSafetyTest, InitRegPreservesExplicitStaticInitializersWithXBits) {
+  const auto design = frontend::CompileString("initreg_explicit_x.sv", R"(
+package init_pkg;
+  logic [7:0] pkg_x = 8'hAx;
+  logic [7:0] pkg_u;
+endpackage
+
+module top;
+  import init_pkg::*;
+  typedef struct packed {
+    logic [3:0] hi;
+    bit   [3:0] lo;
+  } mix_s;
+
+  logic [7:0] x = 8'hAx;
+  logic [7:0] y = 8'hxx;
+  logic [7:0] z;
+  mix_s       st;
+
+  initial begin
+    #1;
+    $display("X=%b Y=%b Z_UNK=%0d ST_HI_UNK=%0d ST_LO=%b PKGX=%b PKGU_UNK=%0d",
+             x, y, $isunknown(z), $isunknown(st.hi), st.lo, pkg_x, $isunknown(pkg_u));
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto check_design = [&](const ir::SimDesign& d) {
+    for (InitRegMode mode : {InitRegMode::kZero, InitRegMode::kOne, InitRegMode::kRandom}) {
+      RunOptions opts;
+      opts.initreg.mode = mode;
+      opts.initreg.seed = 123u;
+      Kernel k(d, opts);
+      const auto res = k.Run();
+      ASSERT_TRUE(res.has_value()) << res.error().Format();
+      EXPECT_EQ(res->stdout_text,
+                "X=1010xxxx Y=xxxxxxxx Z_UNK=0 ST_HI_UNK=0 ST_LO=0000 PKGX=1010xxxx PKGU_UNK=0\n")
+          << "mode=" << static_cast<int>(mode);
+    }
+  };
+
+  check_design(*design);
+
+  // Verify `SimSignal::has_explicit_init` survives `.ircache` save/load round-trip.
+  const auto cache_path = std::filesystem::temp_directory_path() / "svpp_initreg_expl_x.ircache";
+  std::filesystem::remove(cache_path);
+  ASSERT_TRUE(SaveSimDesignCache(*design, cache_path, "initreg_expl_x_fp").has_value());
+  auto loaded = LoadSimDesignCache(cache_path, "initreg_expl_x_fp");
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
+  check_design(*loaded);
+  std::filesystem::remove(cache_path);
+}
+
+TEST(RuntimeSafetyTest, InitRegInstanceVsTreeAndGlobbedTreeDescendants) {
+  const auto design = frontend::CompileString("initreg_inst_vs_tree.sv", R"(
+module leaf_blk;
+  logic [7:0] l_reg;
+endmodule
+
+module dut_blk;
+  logic [7:0] d_reg;
+  leaf_blk u_child();
+endmodule
+
+module lane_blk;
+  logic [7:0] ln_reg;
+  leaf_blk u_sub();
+endmodule
+
+module top;
+  dut_blk  u_dut();
+  dut_blk  u_dut2();
+  lane_blk u_lane0();
+
+  initial begin
+    #1;
+    $display("DUT=%02x DUT_CHILD_UNK=%0d DUT2_UNK=%0d DUT2_CHILD_UNK=%0d LANE0=%02x LANE0_SUB=%02x",
+             u_dut.d_reg, $isunknown(u_dut.u_child.l_reg), $isunknown(u_dut2.d_reg),
+             $isunknown(u_dut2.u_child.l_reg), u_lane0.ln_reg, u_lane0.u_sub.l_reg);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / ("svpp_initreg_tree_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(tmp_dir);
+
+  // 1. `instance top.u_dut 1` initializes `top.u_dut` WITHOUT overriding child `top.u_dut.u_child`,
+  //    and `tree top.u_lane? 0` matches both `top.u_lane0` and descendant `top.u_lane0.u_sub`.
+  const auto cfg1 = tmp_dir / "inst_vs_tree.cfg";
+  {
+    std::ofstream out(cfg1);
+    out << "default noinit\n"
+        << "instance top.u_dut 1\n"
+        << "tree top.u_lane? 0\n";
+  }
+  {
+    RunOptions opts;
+    opts.initreg.config_path = cfg1;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->stdout_text,
+              "DUT=ff DUT_CHILD_UNK=1 DUT2_UNK=1 DUT2_CHILD_UNK=1 LANE0=00 LANE0_SUB=00\n");
+  }
+
+  // 2. `tree top.u_dut 1` matches `top.u_dut` and `top.u_dut.u_child`, but NEVER `top.u_dut2`.
+  const auto cfg2 = tmp_dir / "tree_boundary.cfg";
+  {
+    std::ofstream out(cfg2);
+    out << "default noinit\n"
+        << "tree top.u_dut 1\n"
+        << "tree top.u_lane? 0\n";
+  }
+  {
+    RunOptions opts;
+    opts.initreg.config_path = cfg2;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->stdout_text,
+              "DUT=ff DUT_CHILD_UNK=0 DUT2_UNK=1 DUT2_CHILD_UNK=1 LANE0=00 LANE0_SUB=00\n");
+  }
+
+  std::filesystem::remove_all(tmp_dir);
 }
 
 }  // namespace

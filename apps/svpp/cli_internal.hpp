@@ -62,6 +62,7 @@ struct ParsedInputs {
   std::vector<std::filesystem::path> files;
   std::vector<std::filesystem::path> sv_libs;
   std::vector<std::filesystem::path> sv_roots;
+  std::optional<std::filesystem::path> dpi_export_stub_out;
   std::vector<std::filesystem::path> vpi_libs;
   std::optional<std::filesystem::path> upf_path;
   std::string lp_lint_str = "warn";
@@ -98,6 +99,7 @@ struct ParsedInputs {
   bool require_ir_cache = false;
   RuntimeLimitOptions limits;
   svpp::sim::XPropOptions xprop;
+  svpp::sim::InitRegConfig initreg;
 };
 
 struct RecordedSim {

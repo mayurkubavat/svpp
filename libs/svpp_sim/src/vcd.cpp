@@ -440,6 +440,28 @@ void VcdWriter::SetDumpEnabled(bool enabled, uint64_t time, const StateBuffer* s
   }
 }
 
+void VcdWriter::DumpAll(uint64_t time, const StateBuffer& state) {
+  if (!file_.is_open() || !dump_enabled_ || hit_limit_) {
+    return;
+  }
+  if (time != last_time_) {
+    if (!WriteChecked(fmt::format("#{}\n", time))) {
+      return;
+    }
+    last_time_ = time;
+  }
+  (void)WriteChecked("$dumpall\n");
+  for (size_t i = 0; i < signal_included_.size(); ++i) {
+    if (signal_included_[i]) {
+      const SignalId sid(static_cast<uint32_t>(i));
+      if (const auto v = state.ReadEffective(sid); v.has_value()) {
+        EmitValue(sid, *v);
+      }
+    }
+  }
+  (void)WriteChecked("$end\n");
+}
+
 VcdWriter::~VcdWriter() {
   Close();
 }

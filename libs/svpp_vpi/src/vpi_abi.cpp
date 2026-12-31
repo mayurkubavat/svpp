@@ -666,16 +666,15 @@ vpiHandle vpi_register_cb(p_cb_data cb_data_p) {
 
 PLI_INT32 vpi_remove_cb(vpiHandle cb_obj) {
   auto* ctx = svpp::vpi::ActiveVpiImpl();
-  if (ctx == nullptr || cb_obj == nullptr) {
+  const svpp::vpi::HandleObj* obj = (ctx != nullptr) ? ctx->ResolveHandle(cb_obj) : nullptr;
+  if (obj == nullptr) {
     return 0;
   }
-  const svpp::vpi::HandleObj* obj = ctx->ResolveHandle(cb_obj);
-  if (obj == nullptr || obj->kind != svpp::vpi::HandleKind::kCallback ||
-      obj->index >= ctx->callbacks.size()) {
-    return 0;
+  if (obj->kind == svpp::vpi::HandleKind::kAssertionCallback) {
+    return svpp::vpi::RemoveAssertionCb(*ctx, *obj);
   }
-  if (!ctx->callbacks[obj->index].active ||
-      ctx->callbacks[obj->index].generation != obj->sub_index) {
+  if (obj->kind != svpp::vpi::HandleKind::kCallback || obj->index >= ctx->callbacks.size() ||
+      !ctx->callbacks[obj->index].active || ctx->callbacks[obj->index].generation != obj->sub_index) {
     return 0;
   }
   ctx->DeactivateCallback(obj->index, /*recycle_handle=*/true);
@@ -684,7 +683,20 @@ PLI_INT32 vpi_remove_cb(vpiHandle cb_obj) {
 
 PLI_INT32 vpi_control(PLI_INT32 operation, ...) {
   auto* ctx = svpp::vpi::ActiveVpiImpl();
-  if (ctx != nullptr && (operation == vpiFinish || operation == vpiStop || operation == 2)) {
+  if (ctx == nullptr) {
+    return 1;
+  }
+  if (svpp::vpi::IsAssertionControlOp(operation)) {
+    vpiHandle target = nullptr;
+    if (svpp::vpi::IsPerAssertionControlOp(operation)) {
+      va_list ap;
+      va_start(ap, operation);
+      target = va_arg(ap, vpiHandle);
+      va_end(ap);
+    }
+    return svpp::vpi::HandleAssertionControl(*ctx, operation, target);
+  }
+  if (operation == vpiFinish || operation == vpiStop || operation == 2) {
     ctx->kernel.RequestFinish();
   }
   return 1;
@@ -692,20 +704,17 @@ PLI_INT32 vpi_control(PLI_INT32 operation, ...) {
 
 PLI_INT32 vpi_free_object(vpiHandle object) {
   auto* ctx = svpp::vpi::ActiveVpiImpl();
-  if (ctx == nullptr || object == nullptr) {
-    return 0;
-  }
-  const svpp::vpi::HandleObj* obj = ctx->ResolveHandle(object);
+  const svpp::vpi::HandleObj* obj = (ctx != nullptr) ? ctx->ResolveHandle(object) : nullptr;
   if (obj == nullptr) {
     return 0;
   }
-  if (obj->kind == svpp::vpi::HandleKind::kCallback) {
-    // IEEE 1800: freeing a callback handle does not cancel an active callback (use vpi_remove_cb);
-    // if already inactive, recycle safely.
-    if (obj->index < ctx->callbacks.size() && ctx->callbacks[obj->index].active &&
-        ctx->callbacks[obj->index].generation == obj->sub_index) {
-      return 1;
-    }
+  if (obj->kind == svpp::vpi::HandleKind::kAssertionCallback &&
+      svpp::vpi::IsAssertionCbActive(*ctx, *obj)) {
+    return 1;
+  }
+  if (obj->kind == svpp::vpi::HandleKind::kCallback && obj->index < ctx->callbacks.size() &&
+      ctx->callbacks[obj->index].active && ctx->callbacks[obj->index].generation == obj->sub_index) {
+    return 1;
   }
   ctx->FreeTransient(object);
   return 1;

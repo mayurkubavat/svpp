@@ -1065,6 +1065,9 @@ class Lowerer {
   [[nodiscard]] std::optional<Result<ir::IrStmtPtr>> TryLowerIoAndTimeStmt(
       const lang::CallExpr& call, std::string_view name, std::optional<size_t> sidx,
       LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc);
+  [[nodiscard]] std::optional<Result<ir::IrStmtPtr>> TryLowerHdlXmrStmt(
+      const lang::CallExpr& call, std::string_view name, std::optional<size_t> sidx,
+      LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc);
   [[nodiscard]] std::optional<Result<ir::IrExprPtr>> TryLowerIoSysFunc(
       const lang::CallExpr& call, std::string_view name, std::optional<size_t> sidx,
       LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc);

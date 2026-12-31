@@ -368,6 +368,8 @@ void ScanStmtForceTargets(const IrStmt* stmt, std::vector<bool>& forced_sigs,
           if (node.signal.IsValid() && node.signal.Index() < forced_sigs.size()) {
             forced_sigs[node.signal.Index()] = true;
           }
+        } else if constexpr (std::is_same_v<T, HdlXmrOpIrStmt>) {
+          any_force = true;
         } else if constexpr (std::is_same_v<T, BlockIrStmt>) {
           for (const IrStmtPtr& s : node.stmts) {
             ScanStmtForceTargets(s.get(), forced_sigs, any_force);

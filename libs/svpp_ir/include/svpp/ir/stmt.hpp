@@ -766,12 +766,31 @@ struct DumpControlIrStmt {
     kDumpFlush,  ///< `$dumpflush`
     kTrBegin,    ///< `$svpp_tr_begin(stream, label)`
     kTrEnd,      ///< `$svpp_tr_end(id, status)`
+    kDumpAll,    ///< `$dumpall`
   };
   Kind kind = Kind::kDumpVars;            ///< Dump control operation kind.
   IrExprPtr path_or_stream_expr;          ///< Filename (`$dumpfile`) or stream name (`$svpp_tr_*`).
   IrExprPtr level_or_limit_or_id_expr;    ///< Depth (`$dumpvars`), limit, or transaction ID.
   IrExprPtr label_or_status_expr;         ///< Label (`$svpp_tr_begin`) or status (`$svpp_tr_end`).
   std::vector<std::string> target_paths;  ///< Resolved scope or signal paths for `$dumpvars`.
+};
+
+/// @brief Native event-driven hierarchical HDL control system tasks
+///        (`$hdl_xmr_force`, `$hdl_xmr_release`, `$hdl_xmr_deposit`,
+///        `$hdl_xmr_mirror`, `$hdl_xmr_mirror_force`, `$hdl_xmr`).
+struct HdlXmrOpIrStmt {
+  /// @brief Hierarchical HDL control operation kind.
+  enum class Kind : uint8_t {
+    kForce = 0,    ///< `$hdl_xmr_force(target, value)`
+    kRelease,      ///< `$hdl_xmr_release(target)`
+    kDeposit,      ///< `$hdl_xmr_deposit(target, value)`
+    kMirror,       ///< `$hdl_xmr_mirror(src, dst)` / `$hdl_xmr(src, dst)`
+    kMirrorForce,  ///< `$hdl_xmr_mirror_force(src, dst)`
+  };
+  Kind kind = Kind::kForce;                   ///< Operation kind.
+  IrExprPtr arg0;                             ///< Target path (force/release/deposit) or src path.
+  IrExprPtr arg1;                             ///< Value expr (force/deposit) or dst path (mirror).
+  ScopeId caller_scope = ScopeId::Invalid();  ///< Caller scope for relative path fallback.
 };
 
 /// @brief Discriminated union of all procedural statement IR node payloads.
@@ -787,7 +806,7 @@ using IrStmtVariant =
                  DisableBlockIrStmt, std::unique_ptr<CastIrStmt>, FileIoIrStmt, TriggerEventIrStmt,
                  WaitEventHandleIrStmt, WaitOrderIrStmt, std::unique_ptr<HvlMethodCallIrStmt>,
                  CycleDelayIrStmt, RandomizeIrStmt, CrvModeIrStmt, CovDbIrStmt, ArrayMethodIrStmt,
-                 TimeSysTaskIrStmt, DumpControlIrStmt>;
+                 TimeSysTaskIrStmt, DumpControlIrStmt, HdlXmrOpIrStmt>;
 
 /// @brief Immutable procedural statement IR node with source location.
 struct IrStmt {

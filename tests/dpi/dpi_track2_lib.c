@@ -248,3 +248,306 @@ void c_xprop_write_4state_x(svLogicVecVal* out_v) {
     out_v[0].bval = 0x000000FFu; /* Low byte all X */
   }
 }
+
+/* 9. Compiled C `offsetof`/`sizeof` ABI oracle for nested unpacked structs. */
+typedef struct {
+  int8_t tag;
+  int64_t big;
+  int16_t half;
+  svLogicVecVal vec4[2]; /* logic [47:0] */
+} c_inner_s_t;
+
+typedef struct {
+  int8_t b0;
+  double dbl;
+  const char* label;
+  c_inner_s_t inner;
+  int16_t arr[2][2];
+  uint8_t tail_flag;
+} c_outer_s_t;
+
+int32_t c_verify_unpacked_struct_abi(const c_outer_s_t* in_s, c_outer_s_t* out_s,
+                                     c_outer_s_t* io_s) {
+  if (in_s == NULL || out_s == NULL || io_s == NULL) {
+    return -1;
+  }
+  if (in_s->b0 != -17) return -2;
+  if (in_s->dbl < 3.249 || in_s->dbl > 3.251) return -3;
+  if (in_s->label == NULL || strcmp(in_s->label, "hello_sv") != 0) return -4;
+  if (in_s->inner.tag != 42) return -5;
+  if (in_s->inner.big != 0x1122334455667788LL) return -6;
+  if (in_s->inner.half != -1234) return -7;
+  /* Check 4-state logic [47:0]: low nibble 01zx -> aval=0b0101=5, bval=0b0011=3, hi 16 bits=0xCAFE */
+  if ((in_s->inner.vec4[0].aval & 0xFu) != 0x5u || (in_s->inner.vec4[0].bval & 0xFu) != 0x3u) {
+    return -8;
+  }
+  if ((in_s->inner.vec4[1].aval & 0xFFFFu) != 0xCAFEu ||
+      (in_s->inner.vec4[1].bval & 0xFFFFu) != 0x0u) {
+    return -9;
+  }
+  if (in_s->arr[0][0] != 10 || in_s->arr[0][1] != -20 || in_s->arr[1][0] != 30 ||
+      in_s->arr[1][1] != -40) {
+    return -10;
+  }
+  if (in_s->tail_flag != 0xA5u) return -11;
+
+  /* Populate `out_s` completely from C. */
+  memset(out_s, 0, sizeof(*out_s));
+  out_s->b0 = 99;
+  out_s->dbl = -6.5;
+  out_s->label = "from_c_out";
+  out_s->inner.tag = -5;
+  out_s->inner.big = 0x0102030405060708LL;
+  out_s->inner.half = 2468;
+  out_s->inner.vec4[0].aval = 0xA5A5A50Au; /* low nibble 1010 with bval=0xC -> x,z,1,0 */
+  out_s->inner.vec4[0].bval = 0x0000000Cu;
+  out_s->inner.vec4[1].aval = 0x0000BEEFu;
+  out_s->inner.vec4[1].bval = 0x00000000u;
+  out_s->arr[0][0] = 101;
+  out_s->arr[0][1] = 102;
+  out_s->arr[1][0] = 103;
+  out_s->arr[1][1] = 104;
+  out_s->tail_flag = 0x5Au;
+
+  /* Mutate `io_s` in place. */
+  if (io_s->label == NULL || strcmp(io_s->label, "io_init") != 0) return -12;
+  io_s->b0 = (int8_t)(io_s->b0 + 3);
+  io_s->dbl += 1.25;
+  io_s->label = "from_c_io";
+  io_s->inner.big += 1000LL;
+  io_s->arr[1][1] = (int16_t)(io_s->arr[1][1] * 2);
+  io_s->tail_flag ^= 0xFFu;
+
+  return (int32_t)(sizeof(c_outer_s_t) * 1000u + offsetof(c_outer_s_t, inner) * 10u +
+                   offsetof(c_inner_s_t, big));
+}
+
+/* 10. 2D & 3D fixed-size unpacked arrays (direct C pointer ABI per IEEE §35.5.6). */
+int32_t c_fixed_2d_bit8(const svBitVecVal a[4][4], int32_t out_b[2][3]) {
+  int32_t sum = 0;
+  for (int r = 0; r < 4; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      sum += (int32_t)(a[r][c] & 0xFFu);
+    }
+  }
+  for (int r = 0; r < 2; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      out_b[r][c] = (r + 1) * 100 + c * 10 + (sum & 0xF);
+    }
+  }
+  return sum;
+}
+
+void c_fixed_3d_logic32_inout(svLogicVecVal c[2][2][2]) {
+  for (int i = 0; i < 2; ++i) {
+    for (int j = 0; j < 2; ++j) {
+      for (int k = 0; k < 2; ++k) {
+        svLogicVecVal* cell = &c[i][j][k];
+        if (cell->bval == 0u) {
+          cell->aval = cell->aval + 10u + (uint32_t)(i * 4 + j * 2 + k);
+        } else {
+          /* Flip bit 0 only if known; preserve X/Z bits in `aval`/`bval`. */
+          svLogic b0 = svGetBitselLogic(cell, 0);
+          if (b0 == sv_0) svPutBitselLogic(cell, 0, sv_1);
+          else if (b0 == sv_1) svPutBitselLogic(cell, 0, sv_0);
+        }
+      }
+    }
+  }
+}
+
+/* 11. >32 DPI arguments test (40 arguments: 36 ints, 2 doubles, 1 int64, 1 output int*). */
+int64_t c_sum_40_args(int32_t a0, int32_t a1, int32_t a2, int32_t a3, int32_t a4, int32_t a5,
+                      int32_t a6, int32_t a7, int32_t a8, int32_t a9, int32_t a10, int32_t a11,
+                      int32_t a12, int32_t a13, int32_t a14, int32_t a15, int32_t a16, int32_t a17,
+                      int32_t a18, int32_t a19, int32_t a20, int32_t a21, int32_t a22, int32_t a23,
+                      int32_t a24, int32_t a25, int32_t a26, int32_t a27, int32_t a28, int32_t a29,
+                      int32_t a30, int32_t a31, int32_t a32, int32_t a33, int32_t a34, int32_t a35,
+                      double d0, double d1, int64_t l0, int32_t* out_last) {
+  int32_t xs[36] = {a0,  a1,  a2,  a3,  a4,  a5,  a6,  a7,  a8,  a9,  a10, a11,
+                    a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23,
+                    a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35};
+  int64_t acc = 0;
+  for (int i = 0; i < 36; ++i) {
+    acc += (int64_t)xs[i] * (int64_t)(i + 1);
+  }
+  acc += (int64_t)(d0 * 10.0) + (int64_t)(d1 * 100.0) + l0;
+  if (out_last != NULL) {
+    *out_last = a35 * 100 + a0;
+  }
+  return acc;
+}
+
+/* 12. Annex I: svIsDisabledState / svAckDisabledState & 2D/3D scalar bit/logic open-array helpers.
+ */
+int32_t c_annex_i_2d_3d_scalar_oa(svOpenArrayHandle b2, svOpenArrayHandle l2, svOpenArrayHandle b3,
+                                  svOpenArrayHandle l3) {
+  if (svIsDisabledState() != 0) return -1;
+  svAckDisabledState();
+  if (svIsDisabledState() != 0) return -2;
+
+  /* 2D bit open array: invert every bit via svGetBitArrElem2 / svPutBitArrElem2. */
+  int b2_ones = 0;
+  for (int i = svLow(b2, 1); i <= svHigh(b2, 1); ++i) {
+    for (int j = svLow(b2, 2); j <= svHigh(b2, 2); ++j) {
+      svBit v = svGetBitArrElem2(b2, i, j);
+      svBit v_var = svGetBitArrElem(b2, i, j);
+      if (v != v_var) return -3;
+      b2_ones += (int)(v & 1u);
+      svPutBitArrElem2(b2, (svBit)(v ^ 1u), i, j);
+    }
+  }
+
+  /* 2D logic open array: flip known 0/1, preserve X/Z via svGetLogicArrElem2 / svPutLogicArrElem2.
+   */
+  int l2_known = 0;
+  for (int i = svLow(l2, 1); i <= svHigh(l2, 1); ++i) {
+    for (int j = svLow(l2, 2); j <= svHigh(l2, 2); ++j) {
+      svLogic v = svGetLogicArrElem2(l2, i, j);
+      svLogic v_var = svGetLogicArrElem(l2, i, j);
+      if (v != v_var) return -4;
+      if (v == sv_0) {
+        svPutLogicArrElem2(l2, sv_1, i, j);
+        ++l2_known;
+      } else if (v == sv_1) {
+        svPutLogicArrElem2(l2, sv_0, i, j);
+        ++l2_known;
+      }
+    }
+  }
+
+  /* 3D bit open array: invert every bit via svGetBitArrElem3 / svPutBitArrElem3. */
+  int b3_ones = 0;
+  for (int i = svLow(b3, 1); i <= svHigh(b3, 1); ++i) {
+    for (int j = svLow(b3, 2); j <= svHigh(b3, 2); ++j) {
+      for (int k = svLow(b3, 3); k <= svHigh(b3, 3); ++k) {
+        svBit v = svGetBitArrElem3(b3, i, j, k);
+        b3_ones += (int)(v & 1u);
+        svPutBitArrElem3(b3, (svBit)(v ^ 1u), i, j, k);
+      }
+    }
+  }
+
+  /* 3D logic open array: flip known 0/1, preserve X/Z via svGetLogicArrElem3 / svPutLogicArrElem3.
+   */
+  int l3_known = 0;
+  for (int i = svLow(l3, 1); i <= svHigh(l3, 1); ++i) {
+    for (int j = svLow(l3, 2); j <= svHigh(l3, 2); ++j) {
+      for (int k = svLow(l3, 3); k <= svHigh(l3, 3); ++k) {
+        svLogic v = svGetLogicArrElem3(l3, i, j, k);
+        if (v == sv_0) {
+          svPutLogicArrElem3(l3, sv_1, i, j, k);
+          ++l3_known;
+        } else if (v == sv_1) {
+          svPutLogicArrElem3(l3, sv_0, i, j, k);
+          ++l3_known;
+        }
+      }
+    }
+  }
+
+  return b2_ones * 1000 + l2_known * 100 + b3_ones * 10 + l3_known;
+}
+
+/* 13. Export "DPI-C" output 2D fixed array + inout 2D fixed array round-trip. */
+int32_t c_call_export_fixed_2d(void) {
+  typedef void (*fn_t)(int32_t out_m[2][3], int32_t io_m[2][2]);
+  void* raw = svpp_dpi_get_export_shim("sv_fill_and_scale_2d");
+  if (raw == NULL) return -1;
+  fn_t fn = NULL;
+  memcpy(&fn, &raw, sizeof(fn));
+
+  int32_t out_m[2][3];
+  memset(out_m, 0x5A, sizeof(out_m));
+  int32_t io_m[2][2] = {{10, 20}, {30, 40}};
+
+  fn(out_m, io_m);
+
+  for (int r = 0; r < 2; ++r) {
+    for (int c = 0; c < 3; ++c) {
+      int32_t want = (r + 1) * 100 + c * 10 + 7;
+      if (out_m[r][c] != want) return -(10 + r * 3 + c);
+    }
+  }
+  int32_t want_io[2][2] = {{20, 41}, {61, 82}};
+  for (int r = 0; r < 2; ++r) {
+    for (int c = 0; c < 2; ++c) {
+      if (io_m[r][c] != want_io[r][c]) return -(30 + r * 2 + c);
+    }
+  }
+  return out_m[0][0] + out_m[1][2] + io_m[0][0] + io_m[1][1];
+}
+
+/* 14. Export "DPI-C" output/inout unpacked struct containing string fields (zero UAF). */
+typedef struct {
+  int32_t id;
+  const char* name;
+  const char* tag;
+} c_str_rec_t;
+
+int32_t c_call_export_struct_strings(void) {
+  typedef void (*fn_t)(c_str_rec_t* out_s, c_str_rec_t* io_s);
+  void* raw = svpp_dpi_get_export_shim("sv_fill_str_struct");
+  if (raw == NULL) return -1;
+  fn_t fn = NULL;
+  memcpy(&fn, &raw, sizeof(fn));
+
+  c_str_rec_t out_s;
+  memset(&out_s, 0, sizeof(out_s));
+  c_str_rec_t io_s;
+  io_s.id = 7;
+  io_s.name = "c_in_name";
+  io_s.tag = "c_in_tag";
+
+  fn(&out_s, &io_s);
+
+  char stack_scrub[512];
+  memset(stack_scrub, 0xCC, sizeof(stack_scrub));
+  if (stack_scrub[0] == 0) return -99;
+
+  if (out_s.id != 42) return -2;
+  if (out_s.name == NULL || strcmp(out_s.name, "sv_out_alpha_long_string_no_sso") != 0) return -3;
+  if (out_s.tag == NULL || strcmp(out_s.tag, "sv_out_beta_long_string_no_sso") != 0) return -4;
+  if (io_s.id != 17) return -5;
+  if (io_s.name == NULL || strcmp(io_s.name, "c_in_name_updated_by_sv_long") != 0) return -6;
+  if (io_s.tag == NULL || strcmp(io_s.tag, "c_in_tag_suffix_long_heap_alloc") != 0) return -7;
+  return out_s.id + io_s.id;
+}
+
+/* 15. IEEE §35.9 disabled export "DPI-C" task returns 1 + svIsDisabledState/svAckDisabledState. */
+static int32_t g_disable_task_rc = -999;
+static int32_t g_disable_state_before_ack = -999;
+static int32_t g_disable_state_after_ack = -999;
+
+int32_t c_import_calls_disabled_export_task(void) {
+  typedef int (*task_fn_t)(void);
+  void* raw = svpp_dpi_get_export_shim("sv_blocking_export_task");
+  if (raw == NULL) {
+    g_disable_task_rc = -1;
+    return -1;
+  }
+  task_fn_t fn = NULL;
+  memcpy(&fn, &raw, sizeof(fn));
+
+  g_disable_task_rc = fn();
+  g_disable_state_before_ack = svIsDisabledState();
+  svAckDisabledState();
+  g_disable_state_after_ack = svIsDisabledState();
+  return g_disable_task_rc;
+}
+
+int32_t c_query_disable_task_results(int32_t* out_rc, int32_t* out_before, int32_t* out_after) {
+  if (out_rc != NULL) *out_rc = g_disable_task_rc;
+  if (out_before != NULL) *out_before = g_disable_state_before_ack;
+  if (out_after != NULL) *out_after = g_disable_state_after_ack;
+  return (g_disable_task_rc == 1 && g_disable_state_before_ack == 1 &&
+          g_disable_state_after_ack == 0)
+             ? 1
+             : 0;
+}
+
+/* 16. Empty unpacked-struct open array must yield NULL from svGetArrayPtr(). */
+int32_t c_check_empty_struct_open_array(const svOpenArrayHandle h) {
+  if (svLength(h, 1) != 0) return -1;
+  return (svGetArrayPtr(h) == NULL) ? 1 : 0;
+}

@@ -329,6 +329,7 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
       RecordAssertionEvent(AssertionEvent{
           .time = now,
           .cycle = mon.cycle,
+          .scope = a.scope,
           .label = a.label,
           .kind = kstr,
           .outcome = AssertionOutcome::kCover,
@@ -344,6 +345,7 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
       RecordAssertionEvent(AssertionEvent{
           .time = now,
           .cycle = mon.cycle,
+          .scope = a.scope,
           .label = a.label,
           .kind = kstr,
           .outcome = AssertionOutcome::kPass,
@@ -373,17 +375,25 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
     if (a.kind != ir::AssertKind::kCover) {
       ++assertions_vacuous;
       ++stats.vacuous_pass_count;
-      if (trace_vacuous_asserts_) {
-        RecordAssertionEvent(AssertionEvent{
+      const bool wants_vac_hook = owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr &&
+                                  owner_kernel_->hook_->WantsVacuousAssertionEvents();
+      if (trace_vacuous_asserts_ || wants_vac_hook) {
+        AssertionEvent ev{
             .time = now,
             .cycle = mon.cycle,
+            .scope = a.scope,
             .label = a.label,
             .kind = kstr,
             .outcome = AssertionOutcome::kVacuous,
             .is_concurrent = true,
             .loc = a.loc,
             .message = is_async ? "vacuous pass" : "vacuous pass (antecedent false)",
-        });
+        };
+        if (trace_vacuous_asserts_) {
+          RecordAssertionEvent(std::move(ev));
+        } else {
+          owner_kernel_->hook_->OnAssertionEvent(ev);
+        }
       }
       const bool run_pass = mon.ctl.pass_vacuous_enabled && (pass_s != nullptr);
       if (run_pass) {
@@ -412,6 +422,7 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
       RecordAssertionEvent(AssertionEvent{
           .time = now,
           .cycle = mon.cycle,
+          .scope = a.scope,
           .label = a.label,
           .kind = kstr,
           .outcome = AssertionOutcome::kFail,
@@ -473,6 +484,7 @@ void Kernel::Impl::CheckAsyncSvaAbortsForList(const ir::SimDesign& design, State
       RecordAssertionEvent(AssertionEvent{
           .time = now,
           .cycle = mon.cycle,
+          .scope = a.scope,
           .label = a.label,
           .kind = kstr,
           .outcome = AssertionOutcome::kDisabled,
@@ -584,6 +596,7 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
           RecordAssertionEvent(AssertionEvent{
               .time = now,
               .cycle = mon.cycle,
+              .scope = a.scope,
               .label = a.label,
               .kind = kstr,
               .outcome = AssertionOutcome::kDisabled,
@@ -669,17 +682,26 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
           if (a.kind != ir::AssertKind::kCover) {
             ++assertions_vacuous;
             ++stats.vacuous_pass_count;
-            if (trace_vacuous_asserts_) {
-              RecordAssertionEvent(AssertionEvent{
+            const bool wants_vac_hook = owner_kernel_ != nullptr &&
+                                        owner_kernel_->hook_ != nullptr &&
+                                        owner_kernel_->hook_->WantsVacuousAssertionEvents();
+            if (trace_vacuous_asserts_ || wants_vac_hook) {
+              AssertionEvent ev{
                   .time = now,
                   .cycle = mon.cycle,
+                  .scope = a.scope,
                   .label = a.label,
                   .kind = kstr,
                   .outcome = AssertionOutcome::kVacuous,
                   .is_concurrent = true,
                   .loc = a.loc,
                   .message = "vacuous pass (antecedent false)",
-              });
+              };
+              if (trace_vacuous_asserts_) {
+                RecordAssertionEvent(std::move(ev));
+              } else {
+                owner_kernel_->hook_->OnAssertionEvent(ev);
+              }
             }
             if (mon.ctl.pass_vacuous_enabled && a.pass_stmt != nullptr) {
               ++stats.pass_action_count;

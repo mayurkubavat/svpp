@@ -61,6 +61,7 @@ Simulation Options:
   -sv_lib <path>          Load compiled DPI-C shared library (.dylib/.so)
   -sv_root <dir>          Add search root directory for DPI-C/VPI shared libraries
   -sv_liblist <file>      Load DPI-C library list bootstrap file
+  --dpi-export-stub-out <path>  Emit portable C DPI-C export stub source to <path>
   --vpi <path>            Load compiled VPI plugin (.dylib/.so)
   --sim-only              Disable CRV & functional coverage (exit 4 on rand/covergroup)
   --seed <N>, -seed <N>, -svseed <N|random>  Deterministic PRNG & CRV seed (default: 1)
@@ -77,6 +78,9 @@ Simulation Options:
   --xprop-exclude <glob>  Exclude matching scopes or modules from X-prop
   --xprop-clock on|off    X-prop on ambiguous clock/reset edges (default: on)
   --xprop-warn-2state     Warn & count 4-state X/Z -> 2-state truncation
+  --initreg 0|1|random    Deterministic t=0 initialization of 4-state registers
+  --initreg-seed <N>      Deterministic 64-bit seed for --initreg random (default: 1)
+  --initreg-config <file> Scope/module filtering config file for --initreg
   --backend scalar|parallel  Execution backend (default: scalar)
   --threads <N>           Worker threads for parallel backend (default: 4)
   --max-time <T>          Stop simulation at time T

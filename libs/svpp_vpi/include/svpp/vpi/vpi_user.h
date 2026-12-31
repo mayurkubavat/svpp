@@ -82,7 +82,21 @@ typedef void* vpiHandle;
 #define vpiArrayNet 692       /**< Unpacked array net object type. */
 #define vpiPackedArrayNet 693 /**< Packed array net object type. */
 #define vpiMember 742         /**< Struct/union member iteration relation. */
+#define vpiAssertion 744      /**< Assertion iteration relation (IEEE 1800 §39). */
 #define vpiInstance 745       /**< Generic instance iteration relation. */
+
+/* Assertion object types & relations (IEEE 1800-2023 §39 / Annex N) */
+#define vpiImmediateAssert 665      /**< Immediate or deferred `assert` object type. */
+#define vpiAssert 686               /**< Concurrent `assert property` object type. */
+#define vpiAssume 687               /**< Concurrent `assume property` object type. */
+#define vpiCover 688                /**< Concurrent `cover property` object type. */
+#define vpiDisableCondition 689     /**< Assertion `disable iff` condition relation. */
+#define vpiClockingEvent 690        /**< Assertion clocking event relation. */
+#define vpiImmediateAssume 694      /**< Immediate or deferred `assume` object type. */
+#define vpiImmediateCover 695       /**< Immediate or deferred `cover` object type. */
+#define vpiAssertionStepSuccess 696 /**< Assertion step success status/object code. */
+#define vpiAssertionStepFailure 697 /**< Assertion step failure status/object code. */
+#define vpiRestrict 901             /**< Concurrent `restrict property` object type. */
 
 /* Properties */
 #define vpiUndefined (-1)   /**< Sentinel returned when a property is undefined. */
@@ -116,6 +130,9 @@ typedef void* vpiHandle;
 #define vpiAutomatic 50     /**< Boolean property: `1` for automatic lifetime. */
 #define vpiSigned 65        /**< Boolean property: `1` for signed types. */
 #define vpiLocalParam 70    /**< Boolean property: `1` for `localparam`. */
+#define vpiIsDeferred 657   /**< Boolean property: `1` for deferred immediate assertions. */
+#define vpiIsFinal 670      /**< Boolean property: `1` for `final` deferred assertions. */
+#define vpiAssertionDirective 671 /**< Assertion directive kind property (`vpiAssert`, etc.). */
 
 /* Timing check types & properties (IEEE 1800-2023 Annex K) */
 #define vpiTchkType 44 /**< System timing check kind integer property. */
@@ -197,10 +214,53 @@ typedef void* vpiHandle;
 #define cbNBASynch 30          /**< Non-blocking assignment region callback. */
 #define cbAtEndOfSimTime 31    /**< End of a simulation time slot callback. */
 
+/* Assertion callback reasons (IEEE 1800-2023 §39.5.2 / Annex N) */
+#define cbAssertionStart 606              /**< Assertion attempt started. */
+#define cbAssertionSuccess 607            /**< Assertion attempt succeeded non-vacuously. */
+#define cbAssertionFailure 608            /**< Assertion attempt failed. */
+#define cbAssertionStepSuccess 609        /**< Assertion evaluation step succeeded. */
+#define cbAssertionStepFailure 610        /**< Assertion evaluation step failed. */
+#define cbAssertionDisable 611            /**< Assertion was disabled. */
+#define cbAssertionEnable 612             /**< Assertion was enabled. */
+#define cbAssertionReset 613              /**< Assertion state was reset. */
+#define cbAssertionKill 614               /**< Active assertion attempt was killed. */
+#define cbAssertionSysInitialized 615     /**< Assertion system initialized. */
+#define cbAssertionSysOn 616              /**< Assertion system turned on. */
+#define cbAssertionSysOff 617             /**< Assertion system turned off. */
+#define cbAssertionSysEnd 618             /**< Assertion system ended at end of simulation. */
+#define cbAssertionSysReset 619           /**< Assertion system was reset. */
+#define cbAssertionSysKill 631            /**< All active assertion attempts killed. */
+#define cbAssertionVacuousSuccess 657     /**< Assertion attempt passed vacuously. */
+#define cbAssertionDisabledEvaluation 658 /**< Attempt disabled via `disable iff`. */
+#define cbAssertionSysLock 659            /**< Assertion system locked. */
+#define cbAssertionSysUnlock 660          /**< Assertion system unlocked. */
+#define cbAssertionLock 661               /**< Assertion locked. */
+#define cbAssertionUnlock 662             /**< Assertion unlocked. */
+#define cbAssertionSysStart 663           /**< Assertion system started at simulation start. */
+#define cbAssertionSysStop 664            /**< Assertion system stopped. */
+
 /* Control operations */
 #define vpiStop 66   /**< Stop simulation (`$stop`). */
 #define vpiFinish 67 /**< Finish simulation (`$finish`). */
 #define vpiReset 68  /**< Reset simulation operation code. */
+
+/* Assertion control operations (IEEE 1800-2023 §39.5.3 / Annex N) */
+#define vpiAssertionDisable 620     /**< Disable a target assertion. */
+#define vpiAssertionEnable 621      /**< Enable a target assertion. */
+#define vpiAssertionReset 622       /**< Reset a target assertion. */
+#define vpiAssertionKill 623        /**< Kill active attempts on a target assertion. */
+#define vpiAssertionEnableStep 624  /**< Enable step callbacks on a target assertion. */
+#define vpiAssertionDisableStep 625 /**< Disable step callbacks on a target assertion. */
+#define vpiAssertionClockSteps 626  /**< Clock-step assertion evaluation mode. */
+#define vpiAssertionSysOn 627       /**< Enable all unlocked assertions globally. */
+#define vpiAssertionSysOff 628      /**< Disable all unlocked assertions globally. */
+#define vpiAssertionSysEnd 629      /**< End the assertion system globally. */
+#define vpiAssertionSysReset 630    /**< Reset all unlocked assertions globally. */
+#define vpiAssertionSysKill 632     /**< Kill all active assertion attempts globally. */
+#define vpiAssertionLock 645        /**< Lock control state of a target assertion. */
+#define vpiAssertionUnlock 646      /**< Unlock control state of a target assertion. */
+#define vpiAssertionSysLock 647     /**< Lock assertion system control state globally. */
+#define vpiAssertionSysUnlock 648   /**< Unlock assertion system control state globally. */
 
 /* Error levels */
 #define vpiNotice 1   /**< Informational diagnostic severity. */
@@ -293,6 +353,60 @@ typedef struct t_vpi_error_info {
   PLI_INT32 line;      /**< Source line number (if available). */
 } s_vpi_error_info,    /**< Struct alias for `struct t_vpi_error_info`. */
     *p_vpi_error_info; /**< Pointer alias for `struct t_vpi_error_info*`. */
+
+/** @brief Source location span descriptor embedded in `s_vpi_assertion_info`. */
+typedef struct t_vpi_source_info {
+  PLI_BYTE8* fileName;   /**< Source file path string. */
+  PLI_INT32 startLine;   /**< Starting 1-based source line number. */
+  PLI_INT32 startColumn; /**< Starting 1-based source column number. */
+  PLI_INT32 endLine;     /**< Ending 1-based source line number. */
+  PLI_INT32 endColumn;   /**< Ending 1-based source column number. */
+} s_vpi_source_info,     /**< Struct alias for `struct t_vpi_source_info`. */
+    *p_vpi_source_info;  /**< Pointer alias for `struct t_vpi_source_info*`. */
+
+/** @brief Static metadata descriptor populated by `vpi_get_assertion_info()`. */
+typedef struct t_vpi_assertion_info {
+  PLI_BYTE8* assertname;        /**< Local assertion label or synthesized name. */
+  vpiHandle instance;           /**< Enclosing scope/instance handle. */
+  PLI_BYTE8* defname;           /**< Enclosing module/interface definition name. */
+  vpiHandle clock;              /**< Primary clocking event/signal handle, or `NULL`. */
+  PLI_INT32 directive_type;     /**< Directive type (`vpiAssert`, `vpiImmediateAssert`, etc.). */
+  s_vpi_source_info sourceinfo; /**< Declaration source file, line, and column span. */
+} s_vpi_assertion_info,         /**< Struct alias for `struct t_vpi_assertion_info`. */
+    *p_vpi_assertion_info;      /**< Pointer alias for `struct t_vpi_assertion_info*`. */
+
+/** @brief IEEE 1800-2023 Annex N assertion step transition detail descriptor. */
+typedef struct t_vpi_assertion_step_info {
+  PLI_INT32 matched_expression_count; /**< Number of matched expressions in `matched_exprs`. */
+  vpiHandle* matched_exprs;           /**< Array of matched expression handles. */
+  PLI_INT32 stateFrom;                /**< Source automaton state identifier. */
+  PLI_INT32 stateTo;                  /**< Destination automaton state identifier. */
+} s_vpi_assertion_step_info,          /**< Struct alias for `struct t_vpi_assertion_step_info`. */
+    *p_vpi_assertion_step_info;       /**< Pointer alias for `struct t_vpi_assertion_step_info*`. */
+
+/** @brief IEEE 1800-2023 Annex N assertion attempt detail passed to assertion callbacks. */
+typedef struct t_vpi_attempt_info {
+  /** @brief Reason-specific attempt detail union. */
+  union {
+    vpiHandle failExpr;            /**< Failing expression handle for `cbAssertionFailure`. */
+    p_vpi_assertion_step_info step; /**< Step transition detail for step callbacks. */
+  } detail;                        /**< Active detail union member. */
+  s_vpi_time attemptStartTime;     /**< Simulation time when this attempt began. */
+} s_vpi_attempt_info,              /**< Struct alias for `struct t_vpi_attempt_info`. */
+    *p_vpi_attempt_info;           /**< Pointer alias for `struct t_vpi_attempt_info*`. */
+
+/**
+ * @brief Callback function signature for IEEE 1800-2023 §39.5.2 `vpi_register_assertion_cb()`.
+ * @param reason Assertion callback reason (`cbAssertion*`).
+ * @param cb_time Simulation timestamp of the callback event.
+ * @param assertion Target assertion handle (`NULL` for system-level `cbAssertionSys*` callbacks).
+ * @param info Attempt detail record (`NULL` for system-level callbacks).
+ * @param user_data Opaque caller context pointer supplied at registration.
+ * @return User callback return code (typically `0`).
+ */
+typedef PLI_INT32(vpi_assertion_callback_func)(PLI_INT32 reason, p_vpi_time cb_time,
+                                               vpiHandle assertion, p_vpi_attempt_info info,
+                                               PLI_BYTE8* user_data);
 
 /**
  * @brief Obtains a 1-to-1 related handle (e.g. `vpiScope`, `vpiParent`, `vpiLeftRange`) from @p
@@ -399,15 +513,35 @@ vpiHandle vpi_register_cb(p_cb_data cb_data_p);
 
 /**
  * @brief Cancels and reclaims a previously registered VPI callback.
- * @param cb_obj Callback handle returned by `vpi_register_cb()`.
+ * @param cb_obj Callback handle returned by `vpi_register_cb()` or `vpi_register_assertion_cb()`.
  * @return `1` if removed, `0` if invalid or already inactive.
  */
 PLI_INT32 vpi_remove_cb(vpiHandle cb_obj);
 
 /**
- * @brief Issues a simulator control operation (`vpiStop`, `vpiFinish`, `vpiReset`).
+ * @brief Registers a per-assertion or global/system IEEE 1800-2023 §39 assertion callback.
+ * @param assertion Target assertion handle, or `NULL` for global/system assertion callbacks.
+ * @param reason Assertion callback reason (`cbAssertion*`).
+ * @param cb_rtn Callback function pointer (must be non-null).
+ * @param user_data Opaque caller context pointer passed back on invocation.
+ * @return Callback `vpiHandle` removable via `vpi_remove_cb()`, or `NULL` on error.
+ */
+vpiHandle vpi_register_assertion_cb(vpiHandle assertion, PLI_INT32 reason,
+                                    vpi_assertion_callback_func* cb_rtn, PLI_BYTE8* user_data);
+
+/**
+ * @brief Populates @p info with static metadata for assertion handle @p assert_handle.
+ * @param assert_handle Target assertion VPI handle.
+ * @param info Destination `s_vpi_assertion_info` structure.
+ * @return `1` on success, `0` if invalid or IP-protected.
+ */
+PLI_INT32 vpi_get_assertion_info(vpiHandle assert_handle, p_vpi_assertion_info info);
+
+/**
+ * @brief Issues a simulator or assertion control operation (`vpiStop`, `vpiFinish`,
+ *        `vpiAssertion*`).
  * @param operation Control operation constant.
- * @return `1` on acceptance.
+ * @return `1` on acceptance, `0` if rejected.
  */
 PLI_INT32 vpi_control(PLI_INT32 operation, ...);
 

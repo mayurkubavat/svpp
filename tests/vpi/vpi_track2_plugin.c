@@ -10,6 +10,32 @@ static int g_ro_fired = 0;
 static int g_ro_put_rejected = 0;
 static int g_force_cb_seen = 0;
 static int g_release_cb_seen = 0;
+static int g_assert_sys_start = 0;
+static int g_assert_sys_end = 0;
+
+static PLI_INT32 on_assert_sys_start(PLI_INT32 reason, p_vpi_time cb_time, vpiHandle assertion,
+                                     p_vpi_attempt_info info, PLI_BYTE8* user_data) {
+  (void)cb_time;
+  (void)assertion;
+  (void)info;
+  (void)user_data;
+  if (reason == cbAssertionSysStart) {
+    ++g_assert_sys_start;
+  }
+  return 0;
+}
+
+static PLI_INT32 on_assert_sys_end(PLI_INT32 reason, p_vpi_time cb_time, vpiHandle assertion,
+                                   p_vpi_attempt_info info, PLI_BYTE8* user_data) {
+  (void)cb_time;
+  (void)assertion;
+  (void)info;
+  (void)user_data;
+  if (reason == cbAssertionSysEnd) {
+    ++g_assert_sys_end;
+  }
+  return 0;
+}
 
 static PLI_INT32 on_val_change(p_cb_data cb) {
   ++g_val_changes;
@@ -296,8 +322,9 @@ static PLI_INT32 on_start(p_cb_data cb) {
 
 static PLI_INT32 on_end(p_cb_data cb) {
   (void)cb;
-  vpi_printf("END vc=%d ro_rej=%d fcb=%d rcb=%d\n", g_val_changes, g_ro_put_rejected,
-             g_force_cb_seen, g_release_cb_seen);
+  vpi_printf("END vc=%d ro_rej=%d fcb=%d rcb=%d asys_s=%d asys_e=%d\n", g_val_changes,
+             g_ro_put_rejected, g_force_cb_seen, g_release_cb_seen, g_assert_sys_start,
+             g_assert_sys_end);
   return 0;
 }
 
@@ -311,6 +338,8 @@ static void register_vpi_track2(void) {
   e.reason = cbEndOfSimulation;
   e.cb_rtn = on_end;
   vpi_register_cb(&e);
+  vpi_register_assertion_cb(NULL, cbAssertionSysStart, on_assert_sys_start, NULL);
+  vpi_register_assertion_cb(NULL, cbAssertionSysEnd, on_assert_sys_end, NULL);
 }
 
 void (*vlog_startup_routines[])(void) = {register_vpi_track2, NULL};

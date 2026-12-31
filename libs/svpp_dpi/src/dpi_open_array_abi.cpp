@@ -86,8 +86,26 @@ void RetainOpenArrayAbiSymbols() noexcept {
   anchor ^= reinterpret_cast<uintptr_t>(&svGetBitArrElem3VecVal);
   anchor ^= reinterpret_cast<uintptr_t>(&svPutLogicArrElem3VecVal);
   anchor ^= reinterpret_cast<uintptr_t>(&svGetLogicArrElem3VecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutBitArrElemVecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetBitArrElemVecVal);
   anchor ^= reinterpret_cast<uintptr_t>(&svPutLogicArrElemVecVal);
   anchor ^= reinterpret_cast<uintptr_t>(&svGetLogicArrElemVecVal);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetBitArrElem);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetBitArrElem1);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetBitArrElem2);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetBitArrElem3);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetLogicArrElem);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetLogicArrElem1);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetLogicArrElem2);
+  anchor ^= reinterpret_cast<uintptr_t>(&svGetLogicArrElem3);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutBitArrElem);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutBitArrElem1);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutBitArrElem2);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutBitArrElem3);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutLogicArrElem);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutLogicArrElem1);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutLogicArrElem2);
+  anchor ^= reinterpret_cast<uintptr_t>(&svPutLogicArrElem3);
 }
 
 }  // namespace svpp::dpi::detail
@@ -423,6 +441,24 @@ void svGetLogicArrElem3VecVal(svLogicVecVal* d, const svOpenArrayHandle s, int i
                                       svGetArrElemPtr3(s, indx1, indx2, indx3), d);
 }
 
+void svPutBitArrElemVecVal(const svOpenArrayHandle d, const svBitVecVal* s, int indx1, ...) {
+  auto* box = static_cast<svpp::dpi::detail::OpenArrayBox*>(d);
+  va_list ap;
+  va_start(ap, indx1);
+  void* ptr = svpp::dpi::detail::ResolveVariadicElemPtr(box, indx1, ap);
+  va_end(ap);
+  svpp::dpi::detail::PutBitVecAtPtr(box, ptr, s);
+}
+
+void svGetBitArrElemVecVal(svBitVecVal* d, const svOpenArrayHandle s, int indx1, ...) {
+  auto* box = static_cast<svpp::dpi::detail::OpenArrayBox*>(s);
+  va_list ap;
+  va_start(ap, indx1);
+  void* ptr = svpp::dpi::detail::ResolveVariadicElemPtr(box, indx1, ap);
+  va_end(ap);
+  svpp::dpi::detail::GetBitVecAtPtr(box, ptr, d);
+}
+
 void svPutLogicArrElemVecVal(const svOpenArrayHandle d, const svLogicVecVal* s, int indx1, ...) {
   auto* box = static_cast<svpp::dpi::detail::OpenArrayBox*>(d);
   va_list ap;
@@ -439,6 +475,104 @@ void svGetLogicArrElemVecVal(svLogicVecVal* d, const svOpenArrayHandle s, int in
   void* ptr = svpp::dpi::detail::ResolveVariadicElemPtr(box, indx1, ap);
   va_end(ap);
   svpp::dpi::detail::GetLogicVecAtPtr(box, ptr, d);
+}
+
+svBit svGetBitArrElem(const svOpenArrayHandle s, int indx1, ...) {
+  auto* box = static_cast<svpp::dpi::detail::OpenArrayBox*>(s);
+  va_list ap;
+  va_start(ap, indx1);
+  void* ptr = svpp::dpi::detail::ResolveVariadicElemPtr(box, indx1, ap);
+  va_end(ap);
+  return svpp::dpi::detail::GetBitScalarAtPtr(box, ptr);
+}
+
+svBit svGetBitArrElem1(const svOpenArrayHandle s, int indx1) {
+  return svpp::dpi::detail::GetBitScalarAtPtr(
+      static_cast<const svpp::dpi::detail::OpenArrayBox*>(s), svGetArrElemPtr1(s, indx1));
+}
+
+svBit svGetBitArrElem2(const svOpenArrayHandle s, int indx1, int indx2) {
+  return svpp::dpi::detail::GetBitScalarAtPtr(
+      static_cast<const svpp::dpi::detail::OpenArrayBox*>(s), svGetArrElemPtr2(s, indx1, indx2));
+}
+
+svBit svGetBitArrElem3(const svOpenArrayHandle s, int indx1, int indx2, int indx3) {
+  return svpp::dpi::detail::GetBitScalarAtPtr(
+      static_cast<const svpp::dpi::detail::OpenArrayBox*>(s),
+      svGetArrElemPtr3(s, indx1, indx2, indx3));
+}
+
+svLogic svGetLogicArrElem(const svOpenArrayHandle s, int indx1, ...) {
+  auto* box = static_cast<svpp::dpi::detail::OpenArrayBox*>(s);
+  va_list ap;
+  va_start(ap, indx1);
+  void* ptr = svpp::dpi::detail::ResolveVariadicElemPtr(box, indx1, ap);
+  va_end(ap);
+  return svpp::dpi::detail::GetLogicScalarAtPtr(box, ptr);
+}
+
+svLogic svGetLogicArrElem1(const svOpenArrayHandle s, int indx1) {
+  return svpp::dpi::detail::GetLogicScalarAtPtr(
+      static_cast<const svpp::dpi::detail::OpenArrayBox*>(s), svGetArrElemPtr1(s, indx1));
+}
+
+svLogic svGetLogicArrElem2(const svOpenArrayHandle s, int indx1, int indx2) {
+  return svpp::dpi::detail::GetLogicScalarAtPtr(
+      static_cast<const svpp::dpi::detail::OpenArrayBox*>(s), svGetArrElemPtr2(s, indx1, indx2));
+}
+
+svLogic svGetLogicArrElem3(const svOpenArrayHandle s, int indx1, int indx2, int indx3) {
+  return svpp::dpi::detail::GetLogicScalarAtPtr(
+      static_cast<const svpp::dpi::detail::OpenArrayBox*>(s),
+      svGetArrElemPtr3(s, indx1, indx2, indx3));
+}
+
+void svPutBitArrElem(const svOpenArrayHandle d, svBit value, int indx1, ...) {
+  auto* box = static_cast<svpp::dpi::detail::OpenArrayBox*>(d);
+  va_list ap;
+  va_start(ap, indx1);
+  void* ptr = svpp::dpi::detail::ResolveVariadicElemPtr(box, indx1, ap);
+  va_end(ap);
+  svpp::dpi::detail::PutBitScalarAtPtr(box, ptr, value);
+}
+
+void svPutBitArrElem1(const svOpenArrayHandle d, svBit value, int indx1) {
+  svpp::dpi::detail::PutBitScalarAtPtr(static_cast<svpp::dpi::detail::OpenArrayBox*>(d),
+                                       svGetArrElemPtr1(d, indx1), value);
+}
+
+void svPutBitArrElem2(const svOpenArrayHandle d, svBit value, int indx1, int indx2) {
+  svpp::dpi::detail::PutBitScalarAtPtr(static_cast<svpp::dpi::detail::OpenArrayBox*>(d),
+                                       svGetArrElemPtr2(d, indx1, indx2), value);
+}
+
+void svPutBitArrElem3(const svOpenArrayHandle d, svBit value, int indx1, int indx2, int indx3) {
+  svpp::dpi::detail::PutBitScalarAtPtr(static_cast<svpp::dpi::detail::OpenArrayBox*>(d),
+                                       svGetArrElemPtr3(d, indx1, indx2, indx3), value);
+}
+
+void svPutLogicArrElem(const svOpenArrayHandle d, svLogic value, int indx1, ...) {
+  auto* box = static_cast<svpp::dpi::detail::OpenArrayBox*>(d);
+  va_list ap;
+  va_start(ap, indx1);
+  void* ptr = svpp::dpi::detail::ResolveVariadicElemPtr(box, indx1, ap);
+  va_end(ap);
+  svpp::dpi::detail::PutLogicScalarAtPtr(box, ptr, value);
+}
+
+void svPutLogicArrElem1(const svOpenArrayHandle d, svLogic value, int indx1) {
+  svpp::dpi::detail::PutLogicScalarAtPtr(static_cast<svpp::dpi::detail::OpenArrayBox*>(d),
+                                         svGetArrElemPtr1(d, indx1), value);
+}
+
+void svPutLogicArrElem2(const svOpenArrayHandle d, svLogic value, int indx1, int indx2) {
+  svpp::dpi::detail::PutLogicScalarAtPtr(static_cast<svpp::dpi::detail::OpenArrayBox*>(d),
+                                         svGetArrElemPtr2(d, indx1, indx2), value);
+}
+
+void svPutLogicArrElem3(const svOpenArrayHandle d, svLogic value, int indx1, int indx2, int indx3) {
+  svpp::dpi::detail::PutLogicScalarAtPtr(static_cast<svpp::dpi::detail::OpenArrayBox*>(d),
+                                         svGetArrElemPtr3(d, indx1, indx2, indx3), value);
 }
 
 }  // extern "C"

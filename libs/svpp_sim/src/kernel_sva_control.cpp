@@ -224,6 +224,43 @@ bool ApplyControlType(CtlT& ctl, int64_t control_type) noexcept {
   }
 }
 
+std::string MakeScopedImmLabelKey(ScopeId sc, std::string_view label) {
+  return fmt::format("{}#{}", sc.raw, label);
+}
+
+template <typename CtlT>
+bool ApplyVpiControlOp(CtlT& ctl, AssertionControlOp op) noexcept {
+  if (op == AssertionControlOp::kLock) {
+    ctl.locked = true;
+    return false;
+  }
+  if (op == AssertionControlOp::kUnlock) {
+    ctl.locked = false;
+    return false;
+  }
+  if (ctl.locked) {
+    return false;
+  }
+  switch (op) {
+    case AssertionControlOp::kEnable:
+      ctl.enabled = true;
+      return false;
+    case AssertionControlOp::kDisable:
+      ctl.enabled = false;
+      return false;
+    case AssertionControlOp::kKill:
+      return true;
+    case AssertionControlOp::kReset:
+      ctl.enabled = true;
+      ctl.pass_nonvacuous_enabled = true;
+      ctl.pass_vacuous_enabled = true;
+      ctl.fail_enabled = true;
+      return true;
+    default:
+      return false;
+  }
+}
+
 std::string ResolveDeferredLabel(const ir::AssertIrStmt& as, const ir::IrStmt* stmt) {
   if (!as.label.empty()) {
     return as.label;
@@ -258,6 +295,12 @@ AssertionStats& Kernel::Impl::EnsureAssertionStats(std::string_view label, std::
 
 Kernel::Impl::SvaControlState Kernel::Impl::GetImmAssertControl(
     const ir::AssertIrStmt& as, const std::string& resolved_label) const {
+  if (as.scope.IsValid()) {
+    if (const auto sit = imm_assert_label_ctl.find(MakeScopedImmLabelKey(as.scope, resolved_label));
+        sit != imm_assert_label_ctl.end()) {
+      return sit->second;
+    }
+  }
   if (const auto lit = imm_assert_label_ctl.find(resolved_label);
       lit != imm_assert_label_ctl.end()) {
     return lit->second;
@@ -336,6 +379,7 @@ void Kernel::Impl::ExecAssertControlStmt(const ir::SimDesign& design, StateBuffe
         RecordAssertionEvent(AssertionEvent{
             .time = now,
             .cycle = mon.cycle,
+            .scope = a.scope,
             .label = a.label,
             .kind = kstr,
             .outcome = AssertionOutcome::kDisabled,
@@ -359,6 +403,7 @@ void Kernel::Impl::ExecAssertControlStmt(const ir::SimDesign& design, StateBuffe
         RecordAssertionEvent(AssertionEvent{
             .time = now,
             .cycle = mon.cycle,
+            .scope = a.scope,
             .label = a.label,
             .kind = kstr,
             .outcome = AssertionOutcome::kDisabled,
@@ -433,6 +478,7 @@ void Kernel::Impl::ExecAssertControlStmt(const ir::SimDesign& design, StateBuffe
         RecordAssertionEvent(AssertionEvent{
             .time = now,
             .cycle = 0,
+            .scope = as->scope.IsValid() ? as->scope : e.scope,
             .label = lbl,
             .kind = kstr,
             .outcome = AssertionOutcome::kDisabled,
@@ -513,6 +559,167 @@ AssertionStats& Kernel::Impl::MonitorAssertionStats(uint32_t aid, const ir::SimC
   const std::string_view kstr =
       kind_override.empty() ? std::string_view(SvaAssertKindStr(a.kind)) : kind_override;
   return EnsureAssertionStats(a.label, kstr, true);
+}
+
+bool Kernel::ApplyAssertionControl(AssertionControlOp op, std::optional<uint32_t> concurrent_idx,
+                                   ScopeId scope, std::string_view label) {
+  if (impl_ == nullptr) {
+    return false;
+  }
+  const uint64_t now = now_;
+  const bool record_kill = (op == AssertionControlOp::kKill);
+
+  auto kill_concurrent = [&](size_t aid) {
+    const ir::SimConcurrentAssert& a = design_.assertions[aid];
+    Kernel::Impl::SvaMonitorState& mon = impl_->sva_monitors[aid];
+    const char* kstr = SvaAssertKindStr(a.kind);
+    if (!mon.prop_attempts.empty()) {
+      std::vector<Kernel::Impl::SvaPropAttempt> killed = std::move(mon.prop_attempts);
+      mon.prop_attempts.clear();
+      AssertionStats& st = impl_->MonitorAssertionStats(static_cast<uint32_t>(aid), a);
+      for (const auto& att : killed) {
+        if (record_kill) {
+          ++impl_->assertions_killed;
+          ++st.killed_count;
+          impl_->assertion_events.push_back(AssertionEvent{
+              .time = now,
+              .cycle = mon.cycle,
+              .scope = a.scope,
+              .label = a.label,
+              .kind = kstr,
+              .outcome = AssertionOutcome::kDisabled,
+              .is_concurrent = true,
+              .loc = a.loc,
+              .message = fmt::format("killed via vpi_control (started cycle {})", att.start_cycle),
+          });
+        }
+        if (att.expect_waiter.IsValid()) {
+          impl_->ResumeExpectWaiter(att.expect_waiter, nullptr);
+        }
+      }
+    }
+    if (!mon.multiclk_attempts.empty()) {
+      const size_t mc_count = mon.multiclk_attempts.size();
+      mon.multiclk_attempts.clear();
+      if (record_kill) {
+        AssertionStats& st = impl_->MonitorAssertionStats(static_cast<uint32_t>(aid), a);
+        for (size_t k = 0; k < mc_count; ++k) {
+          ++impl_->assertions_killed;
+          ++st.killed_count;
+          impl_->assertion_events.push_back(AssertionEvent{
+              .time = now,
+              .cycle = mon.cycle,
+              .scope = a.scope,
+              .label = a.label,
+              .kind = kstr,
+              .outcome = AssertionOutcome::kDisabled,
+              .is_concurrent = true,
+              .loc = a.loc,
+              .message = "multi-clock attempt killed via vpi_control",
+          });
+        }
+      }
+    }
+  };
+
+  auto purge_deferred = [&](std::optional<ScopeId> tgt_scope, std::string_view tgt_label) {
+    auto purge_q = [&](std::vector<Kernel::Impl::DeferredAssertEntry>& queue) {
+      std::erase_if(queue, [&](const Kernel::Impl::DeferredAssertEntry& e) {
+        if (e.stmt == nullptr) {
+          return false;
+        }
+        const auto* as = ir::GetBoxedIf<ir::AssertIrStmt>(e.stmt->node);
+        if (as == nullptr) {
+          return false;
+        }
+        const std::string lbl = ResolveDeferredLabel(*as, e.stmt);
+        const ScopeId eff_sc = as->scope.IsValid() ? as->scope : e.scope;
+        if (tgt_scope.has_value() && eff_sc != *tgt_scope) {
+          return false;
+        }
+        if (!tgt_label.empty() && lbl != tgt_label) {
+          return false;
+        }
+        if (impl_->GetImmAssertControl(*as, lbl).locked) {
+          return false;
+        }
+        if (record_kill) {
+          ++impl_->assertions_killed;
+          const char* kstr = SvaAssertKindStr(as->kind);
+          ++impl_->EnsureAssertionStats(lbl, kstr, false).killed_count;
+          impl_->assertion_events.push_back(AssertionEvent{
+              .time = now,
+              .cycle = 0,
+              .scope = eff_sc,
+              .label = lbl,
+              .kind = kstr,
+              .outcome = AssertionOutcome::kDisabled,
+              .is_concurrent = false,
+              .loc = e.stmt->loc,
+              .message = "deferred assertion killed via vpi_control",
+          });
+        }
+        return true;
+      });
+    };
+    purge_q(impl_->observed_deferred_asserts);
+    purge_q(impl_->final_deferred_asserts);
+  };
+
+  if (concurrent_idx.has_value()) {
+    const size_t aid = *concurrent_idx;
+    if (aid >= design_.assertions.size() || aid >= impl_->sva_monitors.size() ||
+        design_.assertions[aid].event_sequence != nullptr) {
+      return false;
+    }
+    if (ApplyVpiControlOp(impl_->sva_monitors[aid].ctl, op)) {
+      kill_concurrent(aid);
+    }
+    return true;
+  }
+
+  if (scope.IsValid() || !label.empty()) {
+    const std::string key =
+        scope.IsValid() ? MakeScopedImmLabelKey(scope, label) : std::string(label);
+    if (ApplyVpiControlOp(impl_->imm_assert_label_ctl[key], op)) {
+      purge_deferred(scope.IsValid() ? std::optional<ScopeId>(scope) : std::nullopt, label);
+    }
+    return true;
+  }
+
+  // System-wide assertion control across all concurrent, expect, immediate, and deferred asserts.
+  for (size_t aid = 0; aid < design_.assertions.size() && aid < impl_->sva_monitors.size(); ++aid) {
+    if (design_.assertions[aid].event_sequence != nullptr) {
+      continue;
+    }
+    if (ApplyVpiControlOp(impl_->sva_monitors[aid].ctl, op)) {
+      kill_concurrent(aid);
+    }
+  }
+  static constexpr std::array<ir::AssertDeferKind, 3> kDefers = {
+      ir::AssertDeferKind::kImmediate,
+      ir::AssertDeferKind::kObserved,
+      ir::AssertDeferKind::kFinal,
+  };
+  static constexpr std::array<ir::AssertKind, 3> kKinds = {
+      ir::AssertKind::kAssert,
+      ir::AssertKind::kAssume,
+      ir::AssertKind::kCover,
+  };
+  for (const ir::SimScope& sc : design_.scopes) {
+    for (ir::AssertDeferKind dk : kDefers) {
+      for (ir::AssertKind ak : kKinds) {
+        (void)ApplyVpiControlOp(impl_->imm_assert_ctl[MakeImmCtlKey(sc.id, dk, ak)], op);
+      }
+    }
+  }
+  for (auto& [k, ctl] : impl_->imm_assert_label_ctl) {
+    (void)ApplyVpiControlOp(ctl, op);
+  }
+  if (op == AssertionControlOp::kKill || op == AssertionControlOp::kReset) {
+    purge_deferred(std::nullopt, {});
+  }
+  return true;
 }
 
 }  // namespace svpp::sim

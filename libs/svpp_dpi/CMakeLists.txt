@@ -6,6 +6,7 @@ add_library(svpp_dpi STATIC
   src/dpi_fiber_abi.cpp
   src/dpi_export_shims.cpp
   src/dpi_export_stub_gen.cpp
+  src/dpi_struct_abi.cpp
   src/native_exec_host.cpp
 )
 add_library(svpp::dpi ALIAS svpp_dpi)

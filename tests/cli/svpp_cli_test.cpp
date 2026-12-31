@@ -1162,4 +1162,159 @@ endmodule
   std::filesystem::remove_all(dir);
 }
 
+TEST(SvppCliTest, InitRegCliAndPlusargEndToEnd) {
+  const auto dir =
+      std::filesystem::temp_directory_path() / ("svpp_cli_initreg_" + std::to_string(::getpid()));
+  std::filesystem::create_directories(dir);
+  const auto sv_path = dir / "design.sv";
+  const auto cfg_path = dir / "initreg.cfg";
+  const auto bad_cfg = dir / "bad.cfg";
+
+  {
+    std::ofstream out(sv_path);
+    out << R"sv(
+module dut_blk;
+  logic         flag1;
+  logic [31:0]  reg32;
+  logic [127:0] reg128;
+  logic [15:0]  mem [0:1][0:1];
+  logic [7:0]   preset = 8'hA5;
+  wire  [7:0]   float_w;
+endmodule
+
+module tb_probe;
+  logic [15:0] probe_reg;
+endmodule
+
+module top;
+  dut_blk  u_dut();
+  tb_probe u_probe();
+
+  initial begin
+    $display("DUT=%b|%08x|%032x|%04x|%04x UNK=%0d,%0d,%0d,%0d KEEP=%02x|%b PROBE_UNK=%0d",
+             u_dut.flag1, u_dut.reg32, u_dut.reg128, u_dut.mem[0][1], u_dut.mem[1][0],
+             $isunknown(u_dut.flag1), $isunknown(u_dut.reg32), $isunknown(u_dut.reg128),
+             $isunknown(u_dut.mem[1][0]), u_dut.preset, u_dut.float_w,
+             $isunknown(u_probe.probe_reg));
+    $finish;
+  end
+endmodule
+)sv";
+  }
+  {
+    std::ofstream out(cfg_path);
+    out << "# Exclude testbench probe module\n"
+        << "module tb_probe noinit\n";
+  }
+  {
+    std::ofstream out(bad_cfg);
+    out << "instance top.u_dut invalid_mode\n";
+  }
+
+  // 1. CLI flags invocation.
+  const auto cli_run =
+      RunSvpp({"--initreg", "random", "--initreg-seed", "42", "--initreg-config",
+               cfg_path.string(), sv_path.string()});
+  ASSERT_EQ(cli_run.exit_code, 0) << cli_run.output;
+  EXPECT_NE(cli_run.output.find("UNK=0,0,0,0 KEEP=a5|zzzzzzzz PROBE_UNK=1\n"), std::string::npos)
+      << cli_run.output;
+
+  // 2. Plusargs invocation produces bit-identical output.
+  const auto pa_run =
+      RunSvpp({"+initreg+random", "+initreg+seed+42", "+initreg+config+" + cfg_path.string(),
+               sv_path.string()});
+  ASSERT_EQ(pa_run.exit_code, 0) << pa_run.output;
+  EXPECT_EQ(pa_run.output, cli_run.output);
+
+  // 3. CLI flag overrides plusarg (`--initreg 0` overrides `+initreg+1`).
+  const auto prec_run = RunSvpp({"--initreg", "0", "+initreg+1", sv_path.string()});
+  ASSERT_EQ(prec_run.exit_code, 0) << prec_run.output;
+  EXPECT_NE(prec_run.output.find(
+                "DUT=0|00000000|00000000000000000000000000000000|0000|0000 UNK=0,0,0,0 "
+                "KEEP=a5|zzzzzzzz PROBE_UNK=0\n"),
+            std::string::npos)
+      << prec_run.output;
+
+  // 4. Fail closed with exit code 3 on missing config, malformed config, and invalid mode.
+  const auto miss_run =
+      RunSvpp({"--initreg-config", (dir / "missing.cfg").string(), sv_path.string()});
+  EXPECT_EQ(miss_run.exit_code, 3) << miss_run.output;
+
+  const auto bad_cfg_run = RunSvpp({"--initreg-config", bad_cfg.string(), sv_path.string()});
+  EXPECT_EQ(bad_cfg_run.exit_code, 3) << bad_cfg_run.output;
+
+  const auto bad_mode_run = RunSvpp({"--initreg", "bogus", sv_path.string()});
+  EXPECT_EQ(bad_mode_run.exit_code, 3) << bad_mode_run.output;
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST(SvppCliTest, DpiExportStubOutFlagEmitsCompilableCFile) {
+  const auto dir = std::filesystem::temp_directory_path() / "svpp_cli_dpi_export_stub_out";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const auto sv_path = dir / "dpi_exp.sv";
+  const auto stub_c = dir / "out" / "dpi_stubs.c";
+  const auto stub_obj = dir / "out" / "dpi_stubs.o";
+  const auto lib_dir = dir / "work_libs";
+  const auto elab_snap = dir / "top.svppsnap";
+  const auto elab_stub_c = dir / "elab_stubs.c";
+
+  {
+    std::ofstream out(sv_path);
+    out << R"sv(
+module top;
+  export "DPI-C" function sv_add_pair;
+  function int sv_add_pair(input int a, input int b);
+    return a + b;
+  endfunction
+
+  export "DPI-C" task sv_tick_task;
+  task sv_tick_task(input int n, output int res);
+    #1;
+    res = n * 2;
+  endtask
+
+  initial begin
+    $finish;
+  end
+endmodule
+)sv";
+  }
+
+  // 1. Direct compile-only (`-c`) with `--dpi-export-stub-out <out.c>`.
+  const auto comp_run =
+      RunSvpp({"-c", "--dpi-export-stub-out", stub_c.string(), sv_path.string()});
+  ASSERT_EQ(comp_run.exit_code, 0) << comp_run.output;
+  ASSERT_TRUE(std::filesystem::exists(stub_c));
+  EXPECT_GT(std::filesystem::file_size(stub_c), 0u);
+
+  {
+    std::ifstream ifs(stub_c);
+    std::ostringstream ss;
+    ss << ifs.rdbuf();
+    const std::string src = ss.str();
+    EXPECT_NE(src.find("sv_add_pair"), std::string::npos);
+    EXPECT_NE(src.find("sv_tick_task"), std::string::npos);
+  }
+
+  // Verify the emitted standalone C file compiles cleanly with host `cc` (zero external headers).
+  const std::string cc_cmd = "cc -c -Wall -Wextra -Werror \"" + stub_c.string() + "\" -o \"" +
+                             stub_obj.string() + "\"";
+  EXPECT_EQ(std::system(cc_cmd.c_str()), 0) << "Failed compiling generated stub: " << cc_cmd;
+  EXPECT_TRUE(std::filesystem::exists(stub_obj));
+
+  // 2. 3-step `svpp analyze` + `svpp elaborate --dpi-export-stub-out <elab_stub.c>`.
+  const auto an_run = RunSvpp({"analyze", "--lib-dir", lib_dir.string(), sv_path.string()});
+  ASSERT_EQ(an_run.exit_code, 0) << an_run.output;
+  const auto el_run =
+      RunSvpp({"elaborate", "-top", "top", "--lib-dir", lib_dir.string(), "-o", elab_snap.string(),
+               "--dpi-export-stub-out", elab_stub_c.string()});
+  ASSERT_EQ(el_run.exit_code, 0) << el_run.output;
+  ASSERT_TRUE(std::filesystem::exists(elab_stub_c));
+  EXPECT_GT(std::filesystem::file_size(elab_stub_c), 0u);
+
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace

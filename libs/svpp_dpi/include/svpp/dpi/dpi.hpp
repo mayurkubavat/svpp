@@ -29,6 +29,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <iosfwd>
 #include <memory>
 #include <span>
 #include <string>
@@ -347,6 +348,29 @@ class DpiRuntime final : public sim::DpiDispatcher {
   sim::Kernel* kernel_ = nullptr;
   std::unordered_map<std::string, svScope> scope_handles_;
 };
+
+/// @brief Emits portable C source code defining native `extern "C"` export trampoline stubs
+///        for all `export "DPI-C"` functions and tasks in @p design.
+///
+/// The emitted C file is self-contained (zero external include dependencies) and can be
+/// compiled ahead of time and linked alongside user DPI-C shared libraries inside hermetic
+/// sandboxes without spawning a runtime compiler subprocess.
+///
+/// @param design Elaborated simulation design containing `dpi_exports` and `subprograms`.
+/// @param out Output stream receiving the generated C source text.
+/// @return `OkStatus()` on success, or `ErrorCode::kRuntime` if an export identifier is invalid.
+[[nodiscard]] Status EmitDpiExportStubSource(const ir::SimDesign& design, std::ostream& out);
+
+/// @brief Writes portable C export trampoline source code for all `export "DPI-C"` declarations
+///        in @p design to @p out_path.
+///
+/// Creates parent directories if needed and overwrites any existing file at @p out_path.
+///
+/// @param design Elaborated simulation design containing `dpi_exports` and `subprograms`.
+/// @param out_path Destination filesystem path for the generated C source file.
+/// @return `OkStatus()` on success, or an error on invalid export identifiers or I/O failure.
+[[nodiscard]] Status WriteDpiExportStubFile(const ir::SimDesign& design,
+                                            const std::filesystem::path& out_path);
 
 /// @brief Ensures all `extern "C"` IEEE 1800 §35 `svdpi.h` symbols are retained in linked binaries.
 void RetainDpiAbiSymbols() noexcept;

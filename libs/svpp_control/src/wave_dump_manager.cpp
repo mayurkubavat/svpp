@@ -606,6 +606,15 @@ void WaveDumpManager::OnDumpControl(const sim::DumpControlEvent& event) {
           }
         }
         break;
+      case sim::DumpControlEvent::Kind::kDumpAll:
+        if (entry->IsWriterOpen() && entry->state == DbState::kStreaming && kernel_ != nullptr) {
+          if (entry->format == DumpFormat::kFst) {
+            ResyncFstEntry(*entry, event.time, kernel_->State());
+          } else {
+            entry->vcd_writer.DumpAll(event.time, kernel_->State());
+          }
+        }
+        break;
       case sim::DumpControlEvent::Kind::kDumpFile:
       case sim::DumpControlEvent::Kind::kDumpVars:
         break;

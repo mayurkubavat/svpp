@@ -57,8 +57,8 @@ int HandleSimulateSubcommand(int argc, char** argv) {
             "  Supports --seed/-svseed, --solver, --backend, --threads, --max-time,\n"
             "  --strict-time-limit, --vcd, --fst, --fst-depth, --fst-scope, --save, --restart,\n"
             "  --cov-out, --code-cov, --code-cov-json, --ucis, --junit, --vpi, -sv_lib,\n"
-            "  --require-ir-cache, -i/--interactive, -do, -input, -ucli, -tcl, -l/--log, --json,\n"
-            "  --stats-json.\n");
+            "  --initreg, --initreg-seed, --initreg-config, --require-ir-cache,\n"
+            "  -i/--interactive, -do, -input, -ucli, -tcl, -l/--log, --json, --stats-json.\n");
         return 0;
       }
       if (arg == "--sim-only") {
@@ -325,6 +325,7 @@ int HandleSimulateSubcommand(int argc, char** argv) {
   }
   run_opts.prng_seed = crv_seed;
   run_opts.xprop = in.xprop;
+  run_opts.initreg = in.initreg;
   run_opts.stop_flag = sig_guard.StopFlag();
 
   const bool tcl_active = tcl_opts.Active() || (tcl_opts.ucli_mode && interactive_mode);

@@ -270,6 +270,7 @@ struct SimSignal {
   bool is_port = false;                           ///< True if signal is a module/interface port.
   bool is_input_port = false;                     ///< True if signal is an input port.
   bool is_inout = false;                          ///< True if signal is an inout port.
+  bool has_explicit_init = false;                 ///< True if declared with an explicit initializer.
   Logic4 init_val = Logic4::AllX(1);              ///< Elaboration-time initial value.
   NetId backing_net = NetId::Invalid();           ///< Multi-driver `SimNet` backing this signal.
   /// Shared canonical packed struct member descriptors (`nullptr` for non-struct signals).
@@ -419,18 +420,34 @@ enum class ArgDir : uint8_t {
 
 /// @brief IEEE 1800-2023 §35 DPI-C marshaling type tag for formal arguments and returns.
 enum class DpiTypeKind : uint8_t {
-  kVoid = 0,     ///< `void` return type.
-  kInt32,        ///< Signed 32-bit `int` / `byte` / `shortint`.
-  kUint32,       ///< Unsigned 32-bit `int unsigned`.
-  kInt64,        ///< 64-bit `longint`.
-  kReal,         ///< IEEE-754 `double` (`real`).
-  kShortReal,    ///< IEEE-754 `float` (`shortreal`).
-  kString,       ///< NUL-terminated `const char*` (`string`).
-  kLogicVec,     ///< 4-state packed vector (`svLogicVecVal*`).
-  kBitVec,       ///< 2-state packed vector (`svBitVecVal*`).
-  kChandle,      ///< Opaque C pointer (`void*`).
-  kLogicScalar,  ///< 1-bit 4-state `svLogic`.
-  kBitScalar,    ///< 1-bit 2-state `svBit`.
+  kVoid = 0,        ///< `void` return type.
+  kInt32,           ///< Signed 32-bit `int`.
+  kUint32,          ///< Unsigned 32-bit `int unsigned`.
+  kInt64,           ///< 64-bit `longint`.
+  kReal,            ///< IEEE-754 `double` (`real`).
+  kShortReal,       ///< IEEE-754 `float` (`shortreal`).
+  kString,          ///< NUL-terminated `const char*` (`string`).
+  kLogicVec,        ///< 4-state packed vector (`svLogicVecVal*`).
+  kBitVec,          ///< 2-state packed vector (`svBitVecVal*`).
+  kChandle,         ///< Opaque C pointer (`void*`).
+  kLogicScalar,     ///< 1-bit 4-state `svLogic`.
+  kBitScalar,       ///< 1-bit 2-state `svBit`.
+  kInt8,            ///< 8-bit `byte` (`int8_t`/`uint8_t`).
+  kInt16,           ///< 16-bit `shortint` (`int16_t`/`uint16_t`).
+  kUnpackedStruct,  ///< Unpacked struct passed by pointer (`struct S*`).
+};
+
+/// @brief Recursive IEEE 1800-2023 §35.5.5 / §35.5.6 C-ABI field layout descriptor for
+///        unpacked struct DPI-C parameters.
+struct DpiStructFieldLayout {
+  std::string name;                            ///< Member field identifier.
+  DpiTypeKind dpi_type = DpiTypeKind::kInt32;  ///< Canonical C-ABI field type category.
+  uint32_t sv_lsb_offset = 0;  ///< Zero-based bit LSB offset inside the SV `Logic4` payload.
+  uint32_t width = 32;         ///< Packed bit width of one element (leaf or nested struct).
+  bool is_signed = false;      ///< True for signed integral fields.
+  bool four_state = false;     ///< True for 4-state fields.
+  std::vector<ArrayDimInfo> unpacked_dims;   ///< Fixed unpacked dims on this field (outer first).
+  std::vector<DpiStructFieldLayout> fields;  ///< Nested member fields when `kUnpackedStruct`.
 };
 
 /// @brief Formal parameter metadata for a `SimSubprogram`.
@@ -446,6 +463,9 @@ struct SubprogramArgMeta {
   bool is_shortreal = false;    ///< True for `shortreal` parameters.
   bool is_open_array = false;   ///< True for DPI-C open array `[]` parameters.
   DpiTypeKind dpi_type = DpiTypeKind::kInt32;  ///< DPI-C ABI marshaling category.
+  std::vector<ArrayDimInfo> dpi_fixed_dims;    ///< Fixed unpacked dims for non-open DPI arrays.
+  std::vector<DpiStructFieldLayout>
+      dpi_struct_fields;  ///< Recursive field layout tree when `dpi_type == kUnpackedStruct`.
 };
 
 /// @brief Automatic/static local variable slot metadata inside a process, subprogram, or SVA.

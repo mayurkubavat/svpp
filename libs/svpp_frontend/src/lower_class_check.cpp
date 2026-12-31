@@ -675,6 +675,7 @@ SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang:
       .hvl_elem_four_state = !sh_elem && lrt.four_state,
       .queue_capacity = OuterQueueCapacity(lv.type, lv.unpacked_dims, sidx),
       .elem_queue_capacity = InnerQueueCapacity(lv.type, lv.unpacked_dims, sidx),
+      .has_explicit_init = (lv.init != nullptr),
       .init_val = std::move(init_val),
       .backing_net = NetId::Invalid(),
       .embedded_handle_offsets = std::move(emb_offs),

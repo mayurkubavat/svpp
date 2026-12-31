@@ -400,6 +400,7 @@ int HandleReplayCexSubcommand(int argc, char** argv) {
   ropts.max_time = max_time;
   ropts.plusargs = in.plusargs;
   ropts.xprop = in.xprop;
+  ropts.initreg = in.initreg;
   if (in.cli_cwd.has_value()) {
     ropts.work_dir = *in.cli_cwd;
   }

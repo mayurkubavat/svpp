@@ -81,6 +81,10 @@ void Kernel::Impl::ExecDumpControlStmt(const ir::SimDesign& design, const StateB
         if (p.is_relative() && !active_work_dir.empty() && !p.empty()) {
           p = active_work_dir / p;
         }
+        // Convert proprietary waveform container extension fallback cleanly to standard VCD.
+        if (p.extension() == ".fsdb" || p.extension() == ".FSDB") {
+          p.replace_extension(".vcd");
+        }
         pending_dumpfile_path = p;
         ev.path = p.string();
       }
@@ -159,6 +163,13 @@ void Kernel::Impl::ExecDumpControlStmt(const ir::SimDesign& design, const StateB
     case ir::DumpControlIrStmt::Kind::kDumpFlush:
       ev.kind = DumpControlEvent::Kind::kDumpFlush;
       vcd.Flush();
+      if (owner_kernel_->hook_ != nullptr) {
+        owner_kernel_->hook_->OnDumpControl(ev);
+      }
+      return;
+    case ir::DumpControlIrStmt::Kind::kDumpAll:
+      ev.kind = DumpControlEvent::Kind::kDumpAll;
+      vcd.DumpAll(now, state);
       if (owner_kernel_->hook_ != nullptr) {
         owner_kernel_->hook_->OnDumpControl(ev);
       }

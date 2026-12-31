@@ -374,6 +374,9 @@ PLI_INT32 vpi_get(PLI_INT32 property, vpiHandle object) {
     case svpp::vpi::HandleKind::kPrimitive:
       return svpp::vpi::GetDelayObjIntProp(*ctx, *obj, property).value_or(0);
 
+    case svpp::vpi::HandleKind::kAssertion:
+      return svpp::vpi::GetAssertionIntProp(*ctx, *obj, property);
+
     default:
       return 0;
   }
@@ -634,6 +637,9 @@ PLI_BYTE8* vpi_get_str(PLI_INT32 property, vpiHandle object) {
     case svpp::vpi::HandleKind::kTchk:
     case svpp::vpi::HandleKind::kPrimitive:
       return svpp::vpi::GetDelayObjStrProp(*ctx, *obj, property).value_or(ctx->InternStr(""));
+
+    case svpp::vpi::HandleKind::kAssertion:
+      return svpp::vpi::GetAssertionStrProp(*ctx, *obj, property);
 
     default:
       break;

@@ -425,6 +425,7 @@ int HandleBatchSubcommand(int argc, char** argv) {
     svpp::sim::RunOptions opts = run_opts;
     ApplyRuntimeLimits(in.limits, opts);
     opts.xprop = in.xprop;
+    opts.initreg = in.initreg;
     opts.prng_seed = case_seed;
     opts.stop_flag = sig_guard.StopFlag();
     if (in.cli_cwd.has_value()) {

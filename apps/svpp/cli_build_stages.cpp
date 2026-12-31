@@ -773,4 +773,12 @@ svpp::Result<std::filesystem::path> EmitNativeCompiledModel(const svpp::ir::SimD
   return svpp::sim::CompileNativeEmbedLibrary(arts, lib_out);
 }
 
+svpp::Status EmitDpiExportStubIfRequested(const ParsedInputs& in,
+                                          const svpp::ir::SimDesign& design) {
+  if (!in.dpi_export_stub_out.has_value()) {
+    return svpp::OkStatus();
+  }
+  return svpp::dpi::WriteDpiExportStubFile(design, *in.dpi_export_stub_out);
+}
+
 }  // namespace svpp::cli

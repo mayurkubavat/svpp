@@ -12,6 +12,7 @@
 // =============================================================================
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstdint>
 #include <optional>
@@ -25,7 +26,66 @@ namespace svpp::vpi {
 
 namespace {
 
-constexpr uint32_t kDefaultUvmHdlMaxWidth = 1024u;
+constexpr uint32_t kDefaultUvmHdlWidth = 1024u;
+constexpr uint32_t kMaxUvmHdlWidth = 65536u;
+constexpr size_t kStackVecValWords = 32u;  // 1024-bit stack fast path
+
+uint32_t ClampUvmHdlWidth(uint64_t raw) noexcept {
+  return static_cast<uint32_t>(std::clamp<uint64_t>(raw, 1u, kMaxUvmHdlWidth));
+}
+
+std::optional<uint32_t> PositiveLogic4ToWidth(const Logic4& lv) noexcept {
+  if (lv.IsSigned() && lv.Width() > 0u && lv.Bit(lv.Width() - 1u) == Bit4::kOne) {
+    return std::nullopt;
+  }
+  const auto v = lv.ToU64();
+  if (!v.has_value() || *v == 0u) {
+    return std::nullopt;
+  }
+  return ClampUvmHdlWidth(*v);
+}
+
+uint32_t ResolveUvmHdlMaxWidth(VpiSession::Impl& impl) {
+  if (const auto sid = impl.design.FindSignal("uvm_pkg::UVM_HDL_MAX_WIDTH"); sid.has_value()) {
+    const auto cur = impl.kernel.State().ReadEffective(*sid);
+    const Logic4& lv = cur.has_value() ? *cur : impl.design.signals[sid->Index()].init_val;
+    if (const auto w = PositiveLogic4ToWidth(lv); w.has_value()) {
+      return *w;
+    }
+  }
+  for (const ir::SimScope& sc : impl.design.scopes) {
+    if (sc.full_path == "uvm_pkg" || sc.name == "uvm_pkg") {
+      for (const auto& [pname, pval] : sc.localparams) {
+        if (pname == "UVM_HDL_MAX_WIDTH") {
+          if (const auto w = PositiveLogic4ToWidth(pval); w.has_value()) {
+            return *w;
+          }
+        }
+      }
+    }
+  }
+  uint32_t min_dpi_w = 0u;
+  for (const ir::SimSubprogram& sub : impl.design.subprograms) {
+    const bool is_uvm_pkg_sub = sub.full_path.starts_with("uvm_pkg::");
+    if (!sub.is_dpi_import && !is_uvm_pkg_sub) {
+      continue;
+    }
+    const std::string_view fn = !sub.dpi_c_name.empty() ? std::string_view(sub.dpi_c_name)
+                                                        : std::string_view(sub.full_path);
+    const bool is_uvm_hdl_val_fn =
+        fn == "uvm_hdl_read" || fn == "uvm_hdl_deposit" || fn == "uvm_hdl_force" ||
+        fn == "uvm_hdl_release_and_read" || fn == "uvm_pkg::uvm_hdl_read" ||
+        fn == "uvm_pkg::uvm_hdl_deposit" || fn == "uvm_pkg::uvm_hdl_force" ||
+        fn == "uvm_pkg::uvm_hdl_release_and_read";
+    if (is_uvm_hdl_val_fn && sub.args.size() >= 2u && sub.args[1].width > 0u) {
+      min_dpi_w = (min_dpi_w == 0u) ? sub.args[1].width : std::min(min_dpi_w, sub.args[1].width);
+    }
+  }
+  if (min_dpi_w > 0u) {
+    return ClampUvmHdlWidth(min_dpi_w);
+  }
+  return kDefaultUvmHdlWidth;
+}
 
 struct ParsedPartSelect {
   std::string base_path;
@@ -255,14 +315,21 @@ Logic4 ReadHandleAsLogic4(VpiSession::Impl& ctx, vpiHandle h, uint32_t width) {
 bool WriteHandleFromLogic4(vpiHandle h, const Logic4& lv, PLI_INT32 put_flag) {
   const auto vw = lv.ValWords();
   const auto xz = lv.XzWords();
-  std::vector<s_vpi_vecval_vpi> vec(std::max<size_t>(1u, vw.size()));
+  const size_t nwords = std::max<size_t>(1u, vw.size());
+  std::array<s_vpi_vecval_vpi, kStackVecValWords> stack_vec{};
+  std::vector<s_vpi_vecval_vpi> heap_vec;
+  s_vpi_vecval_vpi* vec = stack_vec.data();
+  if (nwords > kStackVecValWords) {
+    heap_vec.resize(nwords);
+    vec = heap_vec.data();
+  }
   for (size_t i = 0; i < vw.size(); ++i) {
     vec[i].aval = vw[i] ^ xz[i];
     vec[i].bval = xz[i];
   }
   s_vpi_value vv{};
   vv.format = vpiVectorVal;
-  vv.value.vector = vec.data();
+  vv.value.vector = vec;
   return vpi_put_value(h, &vv, nullptr, put_flag) != nullptr;
 }
 
@@ -311,9 +378,10 @@ std::optional<uint32_t> TargetBitWidth(VpiSession::Impl& impl, std::string_view 
   }
   const uint32_t w = tgt->is_part_select ? tgt->part_width : HandleWidth(tgt->handle);
   ReleaseTarget(*tgt);
-  if (w == 0u || w > kDefaultUvmHdlMaxWidth) {
+  const uint32_t max_w = ResolveUvmHdlMaxWidth(impl);
+  if (w == 0u || w > max_w) {
     impl.RecordError(vpiError, "UVM_HDL_WIDTH_EXCEEDED",
-                     "uvm_hdl target width exceeds UVM_HDL_MAX_WIDTH (1024 bits)");
+                     "uvm_hdl target width exceeds UVM_HDL_MAX_WIDTH");
     return std::nullopt;
   }
   return w;
@@ -377,8 +445,9 @@ bool VpiSession::Impl::Deposit(std::string_view path, const Logic4& value) {
     }
     if (sid.IsValid() && sid.Index() < design.signals.size()) {
       Logic4 cur = kernel.State().ReadDriven(sid).value_or(Logic4::Zero(full_w, false));
+      const Logic4 sized_val = value.Resize(tgt->part_width, false);
       for (uint32_t b = 0; b < tgt->part_width && (tgt->part_lsb_offset + b) < full_w; ++b) {
-        cur.SetBit(tgt->part_lsb_offset + b, value.Bit(b));
+        cur.SetBit(tgt->part_lsb_offset + b, sized_val.Bit(b));
       }
       ok = kernel.ExternalDeposit(sid, cur).has_value();
     }

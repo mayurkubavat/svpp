@@ -143,6 +143,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                     .enum_id = RegisterEnumType(lrt),
                     .is_port = false,
                     .is_inout = false,
+                    .has_explicit_init = (lv.init != nullptr),
                     .init_val = std::move(init_val),
                     .backing_net = NetId::Invalid(),
                     .embedded_handle_offsets = std::move(emb_offs),

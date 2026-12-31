@@ -225,6 +225,9 @@ void ScanStmtSampleClocks(const ir::IrStmt* stmt, SampleClockScanCtx& ctx, Signa
           se(node.path_or_stream_expr);
           se(node.level_or_limit_or_id_expr);
           se(node.label_or_status_expr);
+        } else if constexpr (std::is_same_v<T, ir::HdlXmrOpIrStmt>) {
+          se(node.arg0);
+          se(node.arg1);
         } else if constexpr (std::is_same_v<T, ir::NopStmt> || std::is_same_v<T, ir::BreakIrStmt> ||
                              std::is_same_v<T, ir::ContinueIrStmt> ||
                              std::is_same_v<T, ir::WaitForkIrStmt> ||

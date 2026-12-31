@@ -98,4 +98,8 @@ void MergeSnapshotRuntimeDefaults(const svpp::frontend::SnapshotRuntimeDefaults&
 [[nodiscard]] svpp::Result<std::filesystem::path> EmitNativeCompiledModel(
     const svpp::ir::SimDesign& design, const std::filesystem::path& out_dir);
 
+/// Emits a portable C DPI-C export stub source file when `--dpi-export-stub-out` is set.
+[[nodiscard]] svpp::Status EmitDpiExportStubIfRequested(const ParsedInputs& in,
+                                                        const svpp::ir::SimDesign& design);
+
 }  // namespace svpp::cli

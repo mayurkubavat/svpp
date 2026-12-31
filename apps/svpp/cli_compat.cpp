@@ -276,6 +276,38 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
     }
     return true;
   }
+  if (MatchCliFlagValue(argc, argv, i, {"-initreg"}, val, err_out)) {
+    if (err_out.has_value()) {
+      const auto parsed = svpp::sim::ParseInitRegMode(val, /*allow_none=*/true);
+      if (!parsed.has_value()) {
+        err_out = std::unexpected(
+            svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
+                              fmt::format("invalid -initreg '{}' (expected 0|1|random)", val)));
+      } else {
+        in.initreg.mode = *parsed;
+        in.initreg.mode_explicit = true;
+      }
+    }
+    return true;
+  }
+  if (MatchCliFlagValue(argc, argv, i, {"-initreg-seed"}, val, err_out)) {
+    if (err_out.has_value()) {
+      auto parsed = ParseCliU64("-initreg-seed", val);
+      if (!parsed.has_value()) {
+        err_out = std::unexpected(std::move(parsed).error());
+      } else {
+        in.initreg.seed = *parsed;
+        in.initreg.seed_explicit = true;
+      }
+    }
+    return true;
+  }
+  if (MatchCliFlagValue(argc, argv, i, {"-initreg-config"}, val, err_out)) {
+    if (err_out.has_value()) {
+      in.initreg.config_path = ResolveCliPath(in.cli_cwd, val);
+    }
+    return true;
+  }
 
   // 10. GLS & SDF flags.
   if (arg == "-maxdelays" || arg == "-mindelays" || arg == "-typdelays" || arg == "-nospecify" ||

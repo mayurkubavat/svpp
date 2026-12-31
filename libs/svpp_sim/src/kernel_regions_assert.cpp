@@ -113,6 +113,7 @@ void Kernel::Impl::ExecImmediateOrDeferredAssert(const ir::SimDesign& design, St
   RecordAssertionEvent(AssertionEvent{
       .time = now,
       .cycle = 0,
+      .scope = node.scope.IsValid() ? node.scope : ActiveScopeId(design),
       .label = resolved_label,
       .kind = kstr,
       .outcome = outcome,
@@ -186,6 +187,7 @@ void Kernel::Impl::FlushObservedDeferredAsserts(const ir::SimDesign& design, Sta
     RecordAssertionEvent(AssertionEvent{
         .time = now,
         .cycle = 0,
+        .scope = as->scope.IsValid() ? as->scope : e.scope,
         .label = resolved_label,
         .kind = kstr,
         .outcome = outcome,
@@ -260,6 +262,7 @@ void Kernel::Impl::FlushFinalDeferredAsserts(const ir::SimDesign& design, StateB
     RecordAssertionEvent(AssertionEvent{
         .time = now,
         .cycle = 0,
+        .scope = as->scope.IsValid() ? as->scope : e.scope,
         .label = resolved_label,
         .kind = kstr,
         .outcome = outcome,

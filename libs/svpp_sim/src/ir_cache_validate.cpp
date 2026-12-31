@@ -482,6 +482,13 @@ struct TemplateSlotValidator {
                      WalkExpr(n.level_or_limit_or_id_expr.get(), depth + 1u);
                      WalkExpr(n.label_or_status_expr.get(), depth + 1u);
                    },
+                   [&](const ir::HdlXmrOpIrStmt& n) {
+                     if (n.caller_scope.IsValid() && n.caller_scope.Index() >= d.scopes.size()) {
+                       ok = false;
+                     }
+                     WalkExpr(n.arg0.get(), depth + 1u);
+                     WalkExpr(n.arg1.get(), depth + 1u);
+                   },
                    [&](const auto&) {},
                },
                stmt->node);

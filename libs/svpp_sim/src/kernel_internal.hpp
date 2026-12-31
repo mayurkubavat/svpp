@@ -45,6 +45,22 @@
 
 namespace svpp::sim {
 
+/// Resolved hierarchical HDL signal, bit-slice, or unpacked array element target.
+struct KernelHdlTarget {
+  SignalId sig = SignalId::Invalid();
+  ArrayId arr = ArrayId::Invalid();
+  uint32_t linear_idx = 0;
+  bool is_slice = false;
+  uint32_t slice_lsb = 0;
+  uint32_t slice_width = 0;
+  bool from_collapsed_input_alias = false;
+};
+
+[[nodiscard]] std::optional<KernelHdlTarget> ResolveKernelHdlTarget(
+    const ir::SimDesign& design, std::string_view raw_path,
+    ScopeId caller_scope = ScopeId::Invalid());
+[[nodiscard]] Logic4 ExtractHdlSlice(const Logic4& sv, const KernelHdlTarget& tgt, uint32_t out_w);
+
 namespace detail {
 
 /// Returns declared `(index_lo, index_descending)` bounds for fixed-size unpacked arrays.
@@ -1292,6 +1308,20 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   std::deque<SignalId> force_reeval_queue_;
   bool in_force_reeval_ = false;
 
+  // Native event-driven hierarchical HDL mirrors (`$hdl_xmr_mirror` / `$hdl_xmr_mirror_force`).
+  struct ActiveHdlMirror {
+    uint64_t id = 0;
+    KernelHdlTarget src;
+    KernelHdlTarget dst;
+    bool is_force = false;
+  };
+  uint64_t next_hdl_mirror_id_ = 1u;
+  std::vector<ActiveHdlMirror> active_hdl_mirrors_;
+  std::unordered_map<uint32_t, std::vector<uint64_t>> hdl_mirror_by_src_sig_;
+  std::unordered_map<uint64_t, std::vector<uint64_t>> hdl_mirror_by_src_arr_;
+  std::vector<uint64_t> active_hdl_mirror_eval_;
+  uint32_t hdl_mirror_eval_depth_ = 0u;
+
   // Clocking runtime (`clocking_runtime.cpp`)
   [[nodiscard]] SignalId LookupScopeSignal(ScopeId scope, std::string_view name) const noexcept {
     if (!scope.IsValid() || scope.Index() >= scope_signal_by_name.size()) {
@@ -1571,6 +1601,22 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                         uint64_t now, ProcessId driver);
   void ReevalDynamicForcesOnDepChange(const ir::SimDesign& design, StateBuffer& state,
                                       SignalId dep_sig, uint64_t now);
+  [[nodiscard]] std::optional<Logic4> ReadHdlTargetValue(const ir::SimDesign& design,
+                                                         const StateBuffer& state,
+                                                         const KernelHdlTarget& tgt) const;
+  void WriteHdlTargetValue(const ir::SimDesign& design, StateBuffer& state,
+                           const KernelHdlTarget& tgt, const Logic4& val, bool is_force,
+                           ProcessId driver);
+  void RemoveHdlMirrorsForTarget(const KernelHdlTarget& dst);
+  void PropagateHdlMirrorIds(const ir::SimDesign& design, StateBuffer& state,
+                             const std::vector<uint64_t>& ids);
+  void PropagateHdlMirrorsOnSignalChange(const ir::SimDesign& design, StateBuffer& state,
+                                         SignalId sig);
+  void PropagateHdlMirrorsOnArrayChange(const ir::SimDesign& design, StateBuffer& state,
+                                        ArrayId arr, uint32_t linear_idx);
+  void ExecHdlXmrOpStmt(const ir::SimDesign& design, StateBuffer& state,
+                        const ir::HdlXmrOpIrStmt& stmt, const std::vector<Logic4>& locals,
+                        uint64_t now, ProcessId driver);
   std::optional<uint32_t> EvalArrayLinearIndex(const ir::SimDesign& design,
                                                const StateBuffer& state, const ir::SimArray& arr,
                                                const std::vector<ir::IrExprPtr>& idx_exprs,

@@ -25,32 +25,23 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
   std::unordered_map<std::string, std::unordered_map<std::string, OutOfBlockDef>> pkg_extern_defs;
   auto index_out_of_block = [&](const lang::SubprogramDecl* sub, std::optional<size_t> sidx,
                                 const std::string& pname) {
-    if (sub != nullptr && sub->name.find("::") != std::string::npos) {
-      OutOfBlockDef def{.decl = sub, .scope_idx = sidx, .pkg_name = pname};
-      if (!pname.empty()) {
-        pkg_extern_defs[pname].insert_or_assign(sub->name, def);
-      } else if (!sidx.has_value()) {
-        pkg_extern_defs["$unit"].insert_or_assign(sub->name, def);
-      }
-      extern_defs.try_emplace(sub->name, std::move(def));
-    }
+    if (sub == nullptr || sub->name.find("::") == std::string::npos) return;
+    OutOfBlockDef def{.decl = sub, .scope_idx = sidx, .pkg_name = pname};
+    if (!pname.empty()) pkg_extern_defs[pname].insert_or_assign(sub->name, def);
+    else if (!sidx.has_value()) pkg_extern_defs["$unit"].insert_or_assign(sub->name, def);
+    extern_defs.try_emplace(sub->name, std::move(def));
   };
   for (const auto& [uname, usub] : elab_.unit_subprograms) {
     (void)uname;
     index_out_of_block(usub, std::nullopt, {});
   }
-  for (const auto& [pname, pdecl] : elab_.packages) {
-    for (const lang::ModuleItem& item : pdecl->items) {
-      if (const auto* sub = std::get_if<lang::SubprogramDecl>(&item.node); sub != nullptr) {
+  for (const auto& [pname, pdecl] : elab_.packages)
+    for (const lang::ModuleItem& item : pdecl->items)
+      if (const auto* sub = std::get_if<lang::SubprogramDecl>(&item.node); sub != nullptr)
         index_out_of_block(sub, std::nullopt, pname);
-      }
-    }
-  }
-  for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
-    for (const lang::SubprogramDecl* sub : scopes_[sidx].elab->Subprograms()) {
+  for (size_t sidx = 0; sidx < scopes_.size(); ++sidx)
+    for (const lang::SubprogramDecl* sub : scopes_[sidx].elab->Subprograms())
       index_out_of_block(sub, sidx, {});
-    }
-  }
 
   // 0. Class methods (register own methods first, then compose vtables root -> derived so
   // specialized base classes appended later in `design_.classes` inherit properly!).
@@ -74,71 +65,48 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
           .owner_class = cdef.id};
       if (m.name != "new") {
         own_method_acc[ci].insert_or_assign(m.name, macc);
-        if (m.is_static) {
-          own_static_acc[ci].insert_or_assign(m.name, macc);
-        }
+        if (m.is_static) own_static_acc[ci].insert_or_assign(m.name, macc);
       }
       const lang::SubprogramDecl* impl_decl = &m;
       std::optional<size_t> impl_scope = std::nullopt;
-      if (ci < class_owner_inst_by_id_.size() && class_owner_inst_by_id_[ci] != nullptr) {
+      if (ci < class_owner_inst_by_id_.size() && class_owner_inst_by_id_[ci] != nullptr)
         if (const auto sit = scope_by_elab_.find(class_owner_inst_by_id_[ci]);
-            sit != scope_by_elab_.end()) {
+            sit != scope_by_elab_.end())
           impl_scope = sit->second;
-        }
-      }
       std::string impl_pkg = (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{};
       auto make_ps = [&](uint32_t sid, const lang::SubprogramDecl* d,
                          const lang::SubprogramDecl* proto = nullptr) {
-        return PendingSubprogram{.id = sid,
-                                 .scope_idx = impl_scope,
-                                 .pkg_name = impl_pkg,
-                                 .owner_class = cdef.id,
-                                 .decl = d,
-                                 .proto_decl = proto};
+        return PendingSubprogram{.id = sid, .scope_idx = impl_scope, .pkg_name = impl_pkg,
+                                 .owner_class = cdef.id, .decl = d, .proto_decl = proto};
       };
       if (m.is_pure || (cast->is_interface_class && m.body.empty())) {
         const uint32_t stub_id = RegisterSubprogramStub(cdef.name + "::" + m.name, impl_scope, m);
         pure_subprogram_meta_.insert_or_assign(stub_id, make_ps(stub_id, &m));
-        if (m.name != "new") {
-          own_vtable[ci].insert_or_assign(m.name, stub_id);
-        }
+        if (m.name != "new") own_vtable[ci].insert_or_assign(m.name, stub_id);
         continue;
       }
       if (m.is_extern) {
         const std::string oob_key = cast->name + "::" + m.name;
         const lang::SubprogramDecl* matched_oob = nullptr;
-        if (impl_scope.has_value()) {
-          for (const lang::SubprogramDecl* sub : scopes_[*impl_scope].elab->Subprograms()) {
-            if (sub != nullptr && sub->name == oob_key) {
-              matched_oob = sub;
-              break;
-            }
-          }
-        }
+        if (impl_scope.has_value())
+          for (const lang::SubprogramDecl* sub : scopes_[*impl_scope].elab->Subprograms())
+            if (sub != nullptr && sub->name == oob_key) { matched_oob = sub; break; }
         if (matched_oob != nullptr) {
           impl_decl = matched_oob;
         } else {
           const OutOfBlockDef* matched_pkg_oob = nullptr;
           const std::string pkg_key = impl_pkg.empty() ? std::string("$unit") : impl_pkg;
-          if (const auto pit = pkg_extern_defs.find(pkg_key); pit != pkg_extern_defs.end()) {
-            if (const auto oit = pit->second.find(oob_key); oit != pit->second.end()) {
+          if (const auto pit = pkg_extern_defs.find(pkg_key); pit != pkg_extern_defs.end())
+            if (const auto oit = pit->second.find(oob_key); oit != pit->second.end())
               matched_pkg_oob = &oit->second;
-            }
-          }
-          if (matched_pkg_oob == nullptr) {
+          if (matched_pkg_oob == nullptr)
             if (const auto oit = extern_defs.find(oob_key);
-                oit != extern_defs.end() && oit->second.pkg_name == impl_pkg) {
+                oit != extern_defs.end() && oit->second.pkg_name == impl_pkg)
               matched_pkg_oob = &oit->second;
-            }
-          }
-          if (matched_pkg_oob == nullptr) {
-            continue;
-          }
+          if (matched_pkg_oob == nullptr) continue;
           impl_decl = matched_pkg_oob->decl;
           impl_scope = matched_pkg_oob->scope_idx;
-          if (!matched_pkg_oob->pkg_name.empty()) {
-            impl_pkg = matched_pkg_oob->pkg_name;
-          }
+          if (!matched_pkg_oob->pkg_name.empty()) impl_pkg = matched_pkg_oob->pkg_name;
         }
       }
       if (m.name == "new" && m.has_default_ctor_arg && m.body.empty()) {
@@ -227,34 +195,24 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
   // 1. Package subprograms (skipping out-of-block `Class::method` already bound above).
   for (const auto& [pname, pdecl] : elab_.packages) {
     const ScopedPkgCtx pkg_guard(current_pkg_ctx_, pname);
-    for (const lang::ModuleItem& item : pdecl->items) {
-      if (const auto* sub = std::get_if<lang::SubprogramDecl>(&item.node); sub != nullptr) {
-        if (sub->name.find("::") != std::string::npos) {
-          continue;
-        }
+    for (const lang::ModuleItem& item : pdecl->items)
+      if (const auto* sub = std::get_if<lang::SubprogramDecl>(&item.node);
+          sub != nullptr && sub->name.find("::") == std::string::npos) {
         const uint32_t id = RegisterSubprogramStub(pname + "::" + sub->name, std::nullopt, *sub);
         pkg_subprograms_[pname].emplace(sub->name, id);
         pending_subprograms_.push_back(
             PendingSubprogram{.id = id, .scope_idx = std::nullopt, .pkg_name = pname, .decl = sub});
       }
-    }
   }
-
-  // 1b. Import `$unit`-level `import pkg::*;` subprograms into `unit_subprograms_`.
   for (const lang::ImportDecl& imp : elab_.unit_imports)
     if (const auto pit = pkg_subprograms_.find(imp.package_name); pit != pkg_subprograms_.end()) {
       if (imp.symbol_name == "*")
-        for (const auto& [fn, id] : pit->second)
-          unit_subprograms_.insert_or_assign(fn, id);
+        for (const auto& [fn, id] : pit->second) unit_subprograms_.insert_or_assign(fn, id);
       else if (const auto fit = pit->second.find(imp.symbol_name); fit != pit->second.end())
         unit_subprograms_.insert_or_assign(fit->first, fit->second);
     }
-
-  // 1c. Register `$unit`-level functions/tasks (skipping out-of-block `Class::method`).
   for (const auto& [uname, usub] : elab_.unit_subprograms) {
-    if (usub == nullptr || uname.find("::") != std::string::npos) {
-      continue;
-    }
+    if (usub == nullptr || uname.find("::") != std::string::npos) continue;
     const uint32_t id = RegisterSubprogramStub("$unit::" + uname, std::nullopt, *usub);
     unit_subprograms_.insert_or_assign(uname, id);
     pending_subprograms_.push_back(
@@ -264,199 +222,264 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
   // 2. Instance subprograms & package imports into each scope.
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {
     ScopeContext& ctx = scopes_[sidx];
-    // Bind imported package functions/tasks into scope.
-    for (const lang::ModuleItem& item : ctx.elab->decl->items) {
-      if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node); imp != nullptr) {
+    for (const lang::ModuleItem& item : ctx.elab->decl->items)
+      if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node); imp != nullptr)
         if (const auto pit = pkg_subprograms_.find(imp->package_name);
             pit != pkg_subprograms_.end()) {
-          if (imp->symbol_name == "*") {
-            for (const auto& [fn, id] : pit->second) {
-              ctx.subprograms.insert_or_assign(fn, id);
-            }
-          } else if (const auto fit = pit->second.find(imp->symbol_name);
-                     fit != pit->second.end()) {
+          if (imp->symbol_name == "*")
+            for (const auto& [fn, id] : pit->second) ctx.subprograms.insert_or_assign(fn, id);
+          else if (const auto fit = pit->second.find(imp->symbol_name); fit != pit->second.end())
             ctx.subprograms.insert_or_assign(fit->first, fit->second);
-          }
         }
-      }
-    }
-    // Register local module functions/tasks (skipping out-of-block `Class::method`).
     const auto& sub_list = ctx.elab->Subprograms();
     const auto& sub_gctxs = ctx.elab->SubprogramGenCtxs();
     for (size_t si = 0; si < sub_list.size(); ++si) {
       const lang::SubprogramDecl* sub = sub_list[si];
-      if (sub->name.find("::") != std::string::npos) {
-        continue;
-      }
-      const std::shared_ptr<const lang::GenerateContext> gctx =
-          (si < sub_gctxs.size()) ? sub_gctxs[si] : std::shared_ptr<const lang::GenerateContext>{};
+      if (sub->name.find("::") != std::string::npos) continue;
+      const auto gctx = (si < sub_gctxs.size()) ? sub_gctxs[si]
+                                                : std::shared_ptr<const lang::GenerateContext>{};
       const bool has_pfx = gctx != nullptr && !gctx->prefix.empty();
       const std::string pfx_name = has_pfx ? (gctx->prefix + "." + sub->name) : sub->name;
       const ScopedGenCtx stub_gen_guard(active_gen_ctx_, active_gen_scope_, gctx.get(), sidx);
       const uint32_t id = RegisterSubprogramStub(ctx.elab->full_path + "." + pfx_name, sidx, *sub);
-      if (has_pfx) {
-        ctx.subprograms.insert_or_assign(pfx_name, id);
-        design_.scopes[ctx.scope_id.Index()].subprograms.insert_or_assign(pfx_name, id);
-      } else {
-        ctx.subprograms.insert_or_assign(sub->name, id);
-        design_.scopes[ctx.scope_id.Index()].subprograms.insert_or_assign(sub->name, id);
-      }
+      const std::string& reg_name = has_pfx ? pfx_name : sub->name;
+      ctx.subprograms.insert_or_assign(reg_name, id);
+      design_.scopes[ctx.scope_id.Index()].subprograms.insert_or_assign(reg_name, id);
       pending_subprograms_.push_back(PendingSubprogram{
           .id = id, .scope_idx = sidx, .pkg_name = {}, .decl = sub, .gen_ctx = gctx});
     }
-    // Register local module DPI-C imports (`import "DPI-C" ...`).
-    for (const lang::DpiImportDecl* dpi : ctx.elab->DpiDecls()) {
-      if (!dpi->is_export) {
-        const std::string fpath = ctx.elab->full_path + "." + dpi->sv_name;
-        const uint32_t id = RegisterDpiImportStub(fpath, sidx, *dpi);
-        ctx.subprograms.insert_or_assign(dpi->sv_name, id);
-      }
-    }
+    for (const lang::DpiImportDecl* dpi : ctx.elab->DpiDecls())
+      if (!dpi->is_export)
+        ctx.subprograms.insert_or_assign(
+            dpi->sv_name, RegisterDpiImportStub(ctx.elab->full_path + "." + dpi->sv_name, sidx, *dpi));
   }
 
   // 3. `$unit` & package DPI-C imports.
-  for (const auto& [pname, pdecl] : elab_.packages) {
-    for (const lang::ModuleItem& item : pdecl->items) {
+  for (const auto& [pname, pdecl] : elab_.packages)
+    for (const lang::ModuleItem& item : pdecl->items)
       if (const auto* dpi = std::get_if<lang::DpiImportDecl>(&item.node);
-          dpi != nullptr && !dpi->is_export) {
-        const uint32_t id = RegisterDpiImportStub(pname + "::" + dpi->sv_name, std::nullopt, *dpi);
-        pkg_subprograms_[pname].insert_or_assign(dpi->sv_name, id);
-      }
-    }
-  }
-  for (const auto& [sv_name, dpi] : elab_.unit_dpi_decls) {
-    if (dpi != nullptr && !dpi->is_export) {
-      const uint32_t id = RegisterDpiImportStub(sv_name, std::nullopt, *dpi);
-      unit_subprograms_.insert_or_assign(sv_name, id);
-    }
-  }
+          dpi != nullptr && !dpi->is_export)
+        pkg_subprograms_[pname].insert_or_assign(
+            dpi->sv_name, RegisterDpiImportStub(pname + "::" + dpi->sv_name, std::nullopt, *dpi));
+  for (const auto& [sv_name, dpi] : elab_.unit_dpi_decls)
+    if (dpi != nullptr && !dpi->is_export)
+      unit_subprograms_.insert_or_assign(sv_name, RegisterDpiImportStub(sv_name, std::nullopt, *dpi));
 
   // 4. Resolve `export "DPI-C"` declarations to their lowered SV subprogram IDs.
-  for (ScopeContext& ctx : scopes_) {
-    for (const lang::DpiImportDecl* dpi : ctx.elab->DpiDecls()) {
-      if (dpi->is_export) {
-        if (const auto fit = ctx.subprograms.find(dpi->sv_name); fit != ctx.subprograms.end()) {
+  for (ScopeContext& ctx : scopes_)
+    for (const lang::DpiImportDecl* dpi : ctx.elab->DpiDecls())
+      if (dpi->is_export)
+        if (const auto fit = ctx.subprograms.find(dpi->sv_name); fit != ctx.subprograms.end())
           design_.dpi_exports.push_back(ir::SimDpiExport{
               .c_name = dpi->c_name.empty() ? dpi->sv_name : dpi->c_name,
               .sv_name = dpi->sv_name,
               .subprogram_id = fit->second,
-              .scope = ctx.scope_id,
-          });
-        }
-      }
-    }
-  }
-  for (const auto& [sv_name, dpi] : elab_.unit_dpi_decls) {
-    if (dpi != nullptr && dpi->is_export) {
-      if (const auto fit = unit_subprograms_.find(sv_name); fit != unit_subprograms_.end()) {
+              .scope = ctx.scope_id});
+  for (const auto& [sv_name, dpi] : elab_.unit_dpi_decls)
+    if (dpi != nullptr && dpi->is_export)
+      if (const auto fit = unit_subprograms_.find(sv_name); fit != unit_subprograms_.end())
         design_.dpi_exports.push_back(ir::SimDpiExport{
             .c_name = dpi->c_name.empty() ? dpi->sv_name : dpi->c_name,
             .sv_name = dpi->sv_name,
             .subprogram_id = fit->second,
-            .scope = ScopeId::Invalid(),
-        });
-      }
-    }
-  }
-  for (uint32_t sid = 0; sid < design_.subprograms.size(); ++sid) {
-    if (const auto pit = pure_subprogram_meta_.find(sid); pit != pure_subprogram_meta_.end()) {
+            .scope = ScopeId::Invalid()});
+  for (uint32_t sid = 0; sid < design_.subprograms.size(); ++sid)
+    if (const auto pit = pure_subprogram_meta_.find(sid); pit != pure_subprogram_meta_.end())
       LowerPureSubprogramStubSignature(pit->second);
-    }
-  }
   return OkStatus();
 }
 
-ir::DpiTypeKind Lowerer::ClassifyDpiType(const lang::DataType& dt, const lang::ResolvedType& rt) {
-  switch (dt.kind) {
-    case lang::BaseTypeKind::kVoid:
-      return ir::DpiTypeKind::kVoid;
-    case lang::BaseTypeKind::kString:
-      return ir::DpiTypeKind::kString;
-    case lang::BaseTypeKind::kChandle:
-      return ir::DpiTypeKind::kChandle;
-    case lang::BaseTypeKind::kLongint:
-      return ir::DpiTypeKind::kInt64;
+namespace {
+
+ir::ArgDir PortDirToArgDir(lang::PortDir d) noexcept {
+  if (d == lang::PortDir::kOutput) return ir::ArgDir::kOutput;
+  if (d == lang::PortDir::kInout) return ir::ArgDir::kInout;
+  if (d == lang::PortDir::kRef) return ir::ArgDir::kRef;
+  return ir::ArgDir::kInput;
+}
+
+ir::DpiStructFieldLayout BuildDpiStructFieldLayout(const lang::ResolvedStructField& sf) {
+  ir::DpiStructFieldLayout out;
+  out.name = sf.name;
+  out.sv_lsb_offset = sf.lsb_offset;
+  out.is_signed = sf.is_signed;
+  out.four_state = sf.four_state;
+  const uint32_t ew = (!sf.unpacked_dims.empty() && sf.packed_elem_width > 0u) ? sf.packed_elem_width
+                                                                               : sf.width;
+  out.width = ew;
+  for (const lang::ResolvedUnpackedDim& d : sf.unpacked_dims) {
+    if ((d.kind == lang::RangeDim::Kind::kRange || d.kind == lang::RangeDim::Kind::kSize) &&
+        d.count > 0u) {
+      out.unpacked_dims.push_back(ir::ArrayDimInfo{.left = d.left, .right = d.right, .count = d.count});
+    }
+  }
+  if (!sf.sub_fields.empty() && !sf.is_packed && !sf.is_union) {
+    out.dpi_type = ir::DpiTypeKind::kUnpackedStruct;
+    out.fields.reserve(sf.sub_fields.size());
+    for (const auto& sub : sf.sub_fields) out.fields.push_back(BuildDpiStructFieldLayout(sub));
+    return out;
+  }
+  if (!sf.sub_fields.empty()) {
+    out.dpi_type = sf.four_state ? ir::DpiTypeKind::kLogicVec : ir::DpiTypeKind::kBitVec;
+    return out;
+  }
+  if (sf.is_string) out.dpi_type = ir::DpiTypeKind::kString;
+  else if (sf.is_real) out.dpi_type = sf.is_shortreal ? ir::DpiTypeKind::kShortReal : ir::DpiTypeKind::kReal;
+  else if (sf.four_state)
+    out.dpi_type = (sf.packed_dims.empty() && ew == 1u) ? ir::DpiTypeKind::kLogicScalar
+                                                        : ir::DpiTypeKind::kLogicVec;
+  else if (!sf.packed_dims.empty()) out.dpi_type = ir::DpiTypeKind::kBitVec;
+  else if (ew == 1u) out.dpi_type = ir::DpiTypeKind::kBitScalar;
+  else if (ew == 8u) out.dpi_type = ir::DpiTypeKind::kInt8;
+  else if (ew == 16u) out.dpi_type = ir::DpiTypeKind::kInt16;
+  else if (ew == 32u) out.dpi_type = sf.is_signed ? ir::DpiTypeKind::kInt32 : ir::DpiTypeKind::kUint32;
+  else if (ew == 64u) out.dpi_type = sf.is_signed ? ir::DpiTypeKind::kInt64 : ir::DpiTypeKind::kChandle;
+  else out.dpi_type = ir::DpiTypeKind::kBitVec;
+  return out;
+}
+
+ir::DpiTypeKind ClassifyDpiTypeImpl(const lang::DataType& dt, const lang::ResolvedType& rt) {
+  if (!rt.is_packed && !rt.is_union && !rt.struct_fields.empty()) {
+    return ir::DpiTypeKind::kUnpackedStruct;
+  }
+  const lang::BaseTypeKind eff = (dt.kind == lang::BaseTypeKind::kNamed) ? rt.kind : dt.kind;
+  switch (eff) {
+    case lang::BaseTypeKind::kVoid: return ir::DpiTypeKind::kVoid;
+    case lang::BaseTypeKind::kString: return ir::DpiTypeKind::kString;
+    case lang::BaseTypeKind::kChandle: return ir::DpiTypeKind::kChandle;
+    case lang::BaseTypeKind::kLongint: return ir::DpiTypeKind::kInt64;
     case lang::BaseTypeKind::kReal:
       return (dt.is_shortreal || rt.is_shortreal) ? ir::DpiTypeKind::kShortReal
                                                   : ir::DpiTypeKind::kReal;
+    case lang::BaseTypeKind::kByte: return ir::DpiTypeKind::kInt8;
+    case lang::BaseTypeKind::kShortint: return ir::DpiTypeKind::kInt16;
     case lang::BaseTypeKind::kInt:
-    case lang::BaseTypeKind::kShortint:
-    case lang::BaseTypeKind::kByte:
-      return dt.explicit_unsigned ? ir::DpiTypeKind::kUint32 : ir::DpiTypeKind::kInt32;
+      return (dt.explicit_unsigned || !rt.is_signed) ? ir::DpiTypeKind::kUint32
+                                                     : ir::DpiTypeKind::kInt32;
     case lang::BaseTypeKind::kBit:
-      return dt.packed_dims.empty() ? ir::DpiTypeKind::kBitScalar : ir::DpiTypeKind::kBitVec;
+      return (dt.packed_dims.empty() && rt.packed_dims.empty() && rt.width == 1u)
+                 ? ir::DpiTypeKind::kBitScalar
+                 : ir::DpiTypeKind::kBitVec;
     case lang::BaseTypeKind::kLogic:
-      return dt.packed_dims.empty() ? ir::DpiTypeKind::kLogicScalar : ir::DpiTypeKind::kLogicVec;
+      return (dt.packed_dims.empty() && rt.packed_dims.empty() && rt.width == 1u)
+                 ? ir::DpiTypeKind::kLogicScalar
+                 : ir::DpiTypeKind::kLogicVec;
     case lang::BaseTypeKind::kInteger:
-    case lang::BaseTypeKind::kTime:
-      return ir::DpiTypeKind::kLogicVec;
+    case lang::BaseTypeKind::kTime: return ir::DpiTypeKind::kLogicVec;
     case lang::BaseTypeKind::kStructPacked:
       return rt.four_state ? ir::DpiTypeKind::kLogicVec : ir::DpiTypeKind::kBitVec;
     default:
-      if (rt.four_state) {
-        return ir::DpiTypeKind::kLogicVec;
-      }
-      if (!rt.struct_fields.empty() || !dt.packed_dims.empty() || rt.width > 32u) {
+      if (rt.four_state) return ir::DpiTypeKind::kLogicVec;
+      if (!rt.struct_fields.empty() || !dt.packed_dims.empty() || !rt.packed_dims.empty() ||
+          rt.width > 32u)
         return ir::DpiTypeKind::kBitVec;
-      }
-      return ir::DpiTypeKind::kInt32;
+      return rt.is_signed ? ir::DpiTypeKind::kInt32 : ir::DpiTypeKind::kUint32;
   }
+}
+
+}  // namespace
+
+void PopulateDpiArgMeta(const lang::SubprogramArg& arg, lang::ResolvedType& art,
+                        const lang::CompactVector<lang::RangeDim>* td_udims,
+                        const std::function<Result<int64_t>(const lang::Expr&)>& eval_i64,
+                        ir::SubprogramArgMeta& out) {
+  NormalizeUnpackedStructLayout(art);
+  out.dpi_type = ClassifyDpiTypeImpl(arg.type, art);
+  out.dpi_struct_fields.clear();
+  if (out.dpi_type == ir::DpiTypeKind::kUnpackedStruct) {
+    out.dpi_struct_fields.reserve(art.struct_fields.size());
+    for (const auto& sf : art.struct_fields) {
+      out.dpi_struct_fields.push_back(BuildDpiStructFieldLayout(sf));
+    }
+  }
+  out.dpi_fixed_dims.clear();
+  out.is_open_array = false;
+  auto push_range_dims = [&](const lang::CompactVector<lang::RangeDim>& rds) {
+    for (const lang::RangeDim& ud : rds) {
+      if (ud.kind == lang::RangeDim::Kind::kDynamic || ud.kind == lang::RangeDim::Kind::kQueue ||
+          ud.kind == lang::RangeDim::Kind::kAssociative) {
+        out.is_open_array = true;
+      } else if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
+        const auto cnt = static_cast<uint32_t>(std::max<int64_t>(0, eval_i64(*ud.msb).value_or(0)));
+        if (cnt > 0u)
+          out.dpi_fixed_dims.push_back(
+              ir::ArrayDimInfo{.left = 0, .right = static_cast<int32_t>(cnt - 1u), .count = cnt});
+        else
+          out.is_open_array = true;
+      } else if (ud.msb != nullptr && ud.lsb != nullptr) {
+        const int64_t hi = eval_i64(*ud.msb).value_or(0);
+        const int64_t lo = eval_i64(*ud.lsb).value_or(0);
+        const auto cnt = static_cast<uint32_t>(std::abs(hi - lo) + 1);
+        out.dpi_fixed_dims.push_back(ir::ArrayDimInfo{
+            .left = static_cast<int32_t>(hi), .right = static_cast<int32_t>(lo), .count = cnt});
+      } else {
+        out.is_open_array = true;
+      }
+    }
+  };
+  push_range_dims(arg.unpacked_dims);
+  if (!art.unpacked_dims.empty()) {
+    for (const lang::ResolvedUnpackedDim& rd : art.unpacked_dims) {
+      if ((rd.kind == lang::RangeDim::Kind::kRange || rd.kind == lang::RangeDim::Kind::kSize) &&
+          rd.count > 0u) {
+        out.dpi_fixed_dims.push_back(
+            ir::ArrayDimInfo{.left = rd.left, .right = rd.right, .count = rd.count});
+      } else {
+        out.is_open_array = true;
+      }
+    }
+  } else if (td_udims != nullptr && !td_udims->empty()) {
+    push_range_dims(*td_udims);
+  }
+  if (out.is_open_array) out.dpi_fixed_dims.clear();
+}
+
+ir::DpiTypeKind Lowerer::ClassifyDpiType(const lang::DataType& dt, const lang::ResolvedType& rt) {
+  return ClassifyDpiTypeImpl(dt, rt);
 }
 
 uint32_t Lowerer::RegisterDpiImportStub(std::string full_path, std::optional<size_t> scope_idx,
                                         const lang::DpiImportDecl& dpi) {
   const auto id = static_cast<uint32_t>(design_.subprograms.size());
   ir::SimSubprogram ir_sub;
-  ir_sub.id = id;
-  ir_sub.full_path = std::move(full_path);
-  ir_sub.is_task = dpi.is_task;
-  ir_sub.is_automatic = true;
-  ir_sub.is_dpi_import = true;
+  ir_sub.id = id, ir_sub.full_path = std::move(full_path);
+  ir_sub.is_task = dpi.is_task, ir_sub.is_automatic = true, ir_sub.is_dpi_import = true;
   ir_sub.dpi_is_context = dpi.is_context;
   ir_sub.dpi_c_name = dpi.c_name.empty() ? dpi.sv_name : dpi.c_name;
   ir_sub.dpi_scope = scope_idx.has_value() ? scopes_[*scope_idx].scope_id : ScopeId::Invalid();
-  ir_sub.owner_scope = ir_sub.dpi_scope;
-  ir_sub.loc = dpi.loc;
+  ir_sub.owner_scope = ir_sub.dpi_scope, ir_sub.loc = dpi.loc;
 
   if (!dpi.is_task && dpi.return_type.kind != lang::BaseTypeKind::kVoid) {
     ir_sub.returns_void = false;
     const lang::ResolvedType rt = ResolveAstTypeQuick(dpi.return_type, scope_idx);
-    ir_sub.return_width = rt.width;
-    ir_sub.return_signed = rt.is_signed;
+    ir_sub.return_width = rt.width, ir_sub.return_signed = rt.is_signed;
     ir_sub.return_four_state = rt.four_state;
     ir_sub.return_is_real = (rt.kind == lang::BaseTypeKind::kReal);
     ir_sub.return_is_shortreal = (dpi.return_type.is_shortreal || rt.is_shortreal);
     ir_sub.return_dpi_type = ClassifyDpiType(dpi.return_type, rt);
   } else {
-    ir_sub.returns_void = true;
-    ir_sub.return_dpi_type = ir::DpiTypeKind::kVoid;
+    ir_sub.returns_void = true, ir_sub.return_dpi_type = ir::DpiTypeKind::kVoid;
   }
 
+  const size_t eval_sidx = scope_idx.value_or(scopes_.size());
+  auto eval_dim = [&](const lang::Expr& e) { return EvalStaticI64(e, eval_sidx); };
   uint32_t slot = 0;
   for (const lang::SubprogramArg& arg : dpi.args) {
-    const lang::ResolvedType art = ResolveAstTypeQuick(arg.type, scope_idx);
-    ir::ArgDir ad = ir::ArgDir::kInput;
-    if (arg.dir == lang::PortDir::kOutput) {
-      ad = ir::ArgDir::kOutput;
-    } else if (arg.dir == lang::PortDir::kInout) {
-      ad = ir::ArgDir::kInout;
-    } else if (arg.dir == lang::PortDir::kRef) {
-      ad = ir::ArgDir::kRef;
-    }
-    ir_sub.args.push_back(ir::SubprogramArgMeta{
+    lang::ResolvedType art = ResolveAstTypeQuick(arg.type, scope_idx);
+    NormalizeUnpackedStructLayout(art);
+    ir::SubprogramArgMeta meta{
         .name = arg.name,
-        .dir = ad,
+        .dir = PortDirToArgDir(arg.dir),
         .local_slot = slot++,
         .width = art.width,
         .is_signed = art.is_signed,
         .four_state = art.four_state,
         .is_real = (art.kind == lang::BaseTypeKind::kReal),
         .is_shortreal = (arg.type.is_shortreal || art.is_shortreal),
-        .is_open_array = !arg.unpacked_dims.empty(),
-        .dpi_type = ClassifyDpiType(arg.type, art),
-    });
+    };
+    PopulateDpiArgMeta(arg, art, LookupTypedefUnpackedDims(arg.type, scope_idx), eval_dim, meta);
+    ir_sub.args.push_back(std::move(meta));
   }
-
   design_.subprograms.push_back(std::move(ir_sub));
   return id;
 }
@@ -465,10 +488,8 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
                                          const lang::SubprogramDecl& sub) {
   const auto id = static_cast<uint32_t>(design_.subprograms.size());
   ir::SimSubprogram ir_sub;
-  ir_sub.id = id;
-  ir_sub.full_path = std::move(full_path);
-  ir_sub.is_task = sub.is_task;
-  ir_sub.is_automatic = sub.is_automatic;
+  ir_sub.id = id, ir_sub.full_path = std::move(full_path);
+  ir_sub.is_task = sub.is_task, ir_sub.is_automatic = sub.is_automatic;
   ir_sub.owner_scope = scope_idx.has_value() ? scopes_[*scope_idx].scope_id : ScopeId::Invalid();
   ir_sub.loc = sub.loc;
 
@@ -490,21 +511,11 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
     ir_sub.returns_void = true;
   }
 
-  // Pre-populate argument directions & widths so forward calls in `LowerAllSubprogramBodies`
-  // know which arguments are `output`/`inout`/`ref` before the callee's body is lowered!
   for (const lang::SubprogramArg& arg : sub.args) {
     const lang::ResolvedType art = ResolveAstTypeQuick(arg.type, scope_idx);
-    ir::ArgDir ad = ir::ArgDir::kInput;
-    if (arg.dir == lang::PortDir::kOutput) {
-      ad = ir::ArgDir::kOutput;
-    } else if (arg.dir == lang::PortDir::kInout) {
-      ad = ir::ArgDir::kInout;
-    } else if (arg.dir == lang::PortDir::kRef) {
-      ad = ir::ArgDir::kRef;
-    }
     ir_sub.args.push_back(ir::SubprogramArgMeta{
         .name = arg.name,
-        .dir = ad,
+        .dir = PortDirToArgDir(arg.dir),
         .is_const = arg.is_const,
         .local_slot = 0,
         .width = art.width,
@@ -513,7 +524,6 @@ uint32_t Lowerer::RegisterSubprogramStub(std::string full_path, std::optional<si
         .is_real = (arg.type.kind == lang::BaseTypeKind::kReal),
     });
   }
-
   design_.subprograms.push_back(std::move(ir_sub));
   return id;
 }
@@ -552,15 +562,12 @@ const ir::SimClassDef* Lowerer::ResolveSubprogramReturnClassDef(uint32_t sub_id)
 }
 
 void Lowerer::LowerPureSubprogramStubSignature(const PendingSubprogram& ps) {
-  if (ps.id >= design_.subprograms.size() || ps.decl == nullptr) {
-    return;
-  }
+  if (ps.id >= design_.subprograms.size() || ps.decl == nullptr) return;
   if (ps.owner_class.IsValid() && IsUnspecializedTemplate(ps.owner_class)) {
     const lang::ClassDecl* owner_cls = class_ast_by_id_[ps.owner_class.Index()];
-    const bool base_ok = design_.classes[ps.owner_class.Index()].base_class.IsValid();
-    if (owner_cls != nullptr && !owner_cls->base_name.empty() && !base_ok) {
+    if (owner_cls != nullptr && !owner_cls->base_name.empty() &&
+        !design_.classes[ps.owner_class.Index()].base_class.IsValid())
       return;
-    }
   }
   ir::SimSubprogram& ir_sub = design_.subprograms[ps.id];
   const std::string eff_pkg =
@@ -570,15 +577,13 @@ void Lowerer::LowerPureSubprogramStubSignature(const PendingSubprogram& ps) {
                  ? class_pkg_by_id_[ps.owner_class.Index()]
                  : std::string{});
   LocalFrameBuilder fb;
-  fb.slots = &ir_sub.locals;
-  fb.subprogram = ps.decl;
+  fb.slots = &ir_sub.locals, fb.subprogram = ps.decl;
   fb.local_imports.assign(ps.decl->local_imports.begin(), ps.decl->local_imports.end());
   const ScopedClassCtx cls_guard(current_class_, ps.owner_class);
   const ScopedPkgCtx pkg_guard(current_pkg_ctx_, eff_pkg);
   const ScopedGenCtx gen_guard(active_gen_ctx_, active_gen_scope_, ps.gen_ctx.get(), ps.scope_idx);
   const ScopedValue imp_guard(
-      active_local_imports_,
-      static_cast<const std::vector<lang::ImportDecl>*>(&fb.local_imports));
+      active_local_imports_, static_cast<const std::vector<lang::ImportDecl>*>(&fb.local_imports));
   const ScopedValue td_guard(block_typedefs_);
   const ScopedValue ret_guard(current_return_type_, std::optional<lang::ResolvedType>{});
   const ScopedActiveLocalFrame fb_guard(&fb);
@@ -759,26 +764,17 @@ Status Lowerer::LowerAllSubprogramBodies() {
         ps.owner_class.IsValid() && (sub.name == "new" || sub.name.ends_with("::new"));
     if (is_class_ctor) {
       auto cr = LowerConstructorBody(ps, fb, ir_sub);
-      if (const auto* cr_err = cr.has_value() ? nullptr : &cr.error(); cr_err != nullptr) {
-        if (soft_mixin) {
-          ir_sub.body.clear();
-          global_inits_.resize(saved_gi);
-          continue;
-        }
-        return std::unexpected(*cr_err);
+      if (!cr.has_value()) {
+        if (soft_mixin) { ir_sub.body.clear(); global_inits_.resize(saved_gi); continue; }
+        return std::unexpected(cr.error());
       }
     } else {
       for (const lang::StmtPtr& st : sub.body) {
         const ScopedClassCtx cls_guard(current_class_, ps.owner_class);
         auto st_res = LowerStmt(*st, ps.scope_idx, &fb, eff_pkg);
         if (!st_res.has_value()) {
-          if (soft_mixin) {
-            ir_sub.body.clear();
-            global_inits_.resize(saved_gi);
-            break;
-          }
-          if (!Recovering())
-            return std::unexpected(std::move(st_res).error());
+          if (soft_mixin) { ir_sub.body.clear(); global_inits_.resize(saved_gi); break; }
+          if (!Recovering()) return std::unexpected(std::move(st_res).error());
           RecordLowerError(st_res.error());
           continue;
         }

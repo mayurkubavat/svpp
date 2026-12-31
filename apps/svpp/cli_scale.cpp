@@ -214,7 +214,7 @@ int HandleElaborateSubcommand(int argc, char** argv) {
             "[--cache-dir <dir>] [-o <snapshot>]\n"
             "  Step 2 of 3-step flow: resolve logical libraries and write a .svppsnap snapshot.\n"
             "  Supports repeated -top/--top or positional tops, --config, -L, -G, -timescale,\n"
-            "  -override_timescale, --json.\n");
+            "  -override_timescale, --dpi-export-stub-out <path>, --json.\n");
         return 0;
       }
       std::string_view val;
@@ -388,6 +388,10 @@ int HandleElaborateSubcommand(int argc, char** argv) {
     PrintDiagnostics(snap->diagnostics, snap->sources.get(), in.diag_opts, false, false);
   }
   PrintWaiverReportIfRequested(snap->diagnostics, in.diag_opts);
+  if (auto dst = EmitDpiExportStubIfRequested(in, snap->design); !dst.has_value()) {
+    PrintCliError(dst.error(), in.diag_opts, json_mode);
+    return static_cast<int>(dst.error().CliExitCode());
+  }
   bool wrote_binary_cache = false;
   if (requested_snap_out.has_value()) {
     snap->snapshot_path = *requested_snap_out;

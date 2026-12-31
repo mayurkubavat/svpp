@@ -565,6 +565,10 @@ int main(int argc, char** argv) {
       rc != 0) {
     return rc;
   }
+  if (auto dst = EmitDpiExportStubIfRequested(in, *comp.design); !dst.has_value()) {
+    PrintCliError(dst.error(), in.diag_opts, json_mode || stats_json);
+    return static_cast<int>(dst.error().CliExitCode());
+  }
   if (in.emit_kdb && (in.build_out_path.has_value() || in.build_dir.has_value())) {
     const std::string stem =
         in.build_out_path.has_value() ? in.build_out_path->stem().string() : "design";
@@ -613,6 +617,7 @@ int main(int argc, char** argv) {
   }
   run_opts.prng_seed = crv_seed;
   run_opts.xprop = in.xprop;
+  run_opts.initreg = in.initreg;
   run_opts.stop_flag = sig_guard.StopFlag();
 
   const bool tcl_active = tcl_opts.Active() || (tcl_opts.ucli_mode && interactive_mode);

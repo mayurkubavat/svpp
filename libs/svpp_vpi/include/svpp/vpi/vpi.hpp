@@ -1,5 +1,5 @@
 // =============================================================================
-// svpp/vpi/vpi.hpp — IEEE 1800-2023 §36-§38 VPI Runtime & `cocotb` Bridge
+// svpp/vpi/vpi.hpp — IEEE 1800-2023 §36-§39 VPI Runtime & `cocotb` Bridge
 // =============================================================================
 //
 // HOW THIS MODULE WORKS
@@ -7,9 +7,10 @@
 // Implements the IEEE 1800-2023 VPI C ABI over `svpp::ir::SimDesign` and
 // `svpp::sim::Kernel`:
 //   - Dense handle table mapping opaque `vpiHandle`s to scopes, signals,
-//     arrays, constant ranges, iterators, and registered callbacks
-//     (`cbStartOfSimulation`, `cbEndOfSimulation`, `cbValueChange`,
-//     `cbAfterDelay`, `cbReadWriteSynch`, `cbReadOnlySynch`, `cbNextSimTime`).
+//     arrays, constant ranges, assertions (§39), iterators, and registered
+//     callbacks (`cbStartOfSimulation`, `cbEndOfSimulation`, `cbValueChange`,
+//     `cbAfterDelay`, `cbReadWriteSynch`, `cbReadOnlySynch`, `cbNextSimTime`,
+//     and §39 `cbAssertion*` assertion lifecycle/attempt callbacks).
 //   - Dynamic VPI plugin loader (`dlopen` + `vlog_startup_routines`).
 //   - Portable `cocotb` environment discovery (`DiscoverCocotbEnv`) and
 //     end-to-end `LoadCocotb` runner so real Python `@cocotb.test()` suites
@@ -17,8 +18,8 @@
 // =============================================================================
 
 /// @file vpi.hpp
-/// @brief Public C++23 IEEE 1800-2023 §36-§38 VPI session manager, plugin
-///        loader, and Python `cocotb` bridge API.
+/// @brief Public C++23 IEEE 1800-2023 §36-§39 VPI session manager, assertion
+///        callback runtime, plugin loader, and Python `cocotb` bridge API.
 
 #pragma once
 
@@ -36,7 +37,7 @@
 #include "svpp/sim/kernel.hpp"
 #include "svpp/vpi/vpi_user.h"
 
-/// @brief IEEE 1800-2023 §36-§38 VPI runtime and `cocotb` bridge namespace.
+/// @brief IEEE 1800-2023 §36-§39 VPI runtime and `cocotb` bridge namespace.
 namespace svpp::vpi {
 
 /// @brief Discovered `cocotb` Python/VPI installation paths.

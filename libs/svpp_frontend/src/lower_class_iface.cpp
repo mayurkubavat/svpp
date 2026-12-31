@@ -13,6 +13,11 @@
 
 namespace svpp::frontend::detail {
 
+void PopulateDpiArgMeta(const lang::SubprogramArg& arg, lang::ResolvedType& art,
+                        const lang::CompactVector<lang::RangeDim>* td_udims,
+                        const std::function<Result<int64_t>(const lang::Expr&)>& eval_i64,
+                        ir::SubprogramArgMeta& out);
+
 namespace {
 using Bindings = std::unordered_map<std::string, lang::ClassSpecArg>;
 
@@ -520,7 +525,8 @@ void Lowerer::LowerSubprogramSignature(const PendingSubprogram& ps, ir::SimSubpr
   }
   for (size_t ai = 0; ai < sub.args.size(); ++ai) {
     const lang::SubprogramArg& arg = sub.args[ai];
-    const lang::ResolvedType art = ResolveDataTypeFull(arg.type, ps.scope_idx);
+    lang::ResolvedType art = ResolveDataTypeFull(arg.type, ps.scope_idx);
+    NormalizeUnpackedStructLayout(art);
     Logic4 arg_init = DefaultInitForType(art);
     std::string arg_init_str;
     const lang::Expr* def_expr = arg.default_value.get();
@@ -568,7 +574,7 @@ void Lowerer::LowerSubprogramSignature(const PendingSubprogram& ps, ir::SimSubpr
     const bool hvl_handle_w =
         IsScalarHandleHvlKind(sm.hvl_kind) || sm.hvl_kind == ir::HvlKind::kString ||
         (ad == ir::ArgDir::kRef && sm.hvl_kind != ir::HvlKind::kNone);
-    ir_sub.args.push_back(ir::SubprogramArgMeta{
+    ir::SubprogramArgMeta arg_meta{
         .name = arg.name,
         .dir = ad,
         .is_const = arg.is_const,
@@ -578,9 +584,11 @@ void Lowerer::LowerSubprogramSignature(const PendingSubprogram& ps, ir::SimSubpr
         .four_state = hvl_handle_w ? false : art.four_state,
         .is_real = is_real_arg,
         .is_shortreal = is_real_arg && (arg.type.is_shortreal || art.is_shortreal),
-        .is_open_array = !arg.unpacked_dims.empty(),
-        .dpi_type = ClassifyDpiType(arg.type, art),
-    });
+    };
+    PopulateDpiArgMeta(
+        arg, art, LookupTypedefUnpackedDims(arg.type, ps.scope_idx),
+        [&](const lang::Expr& e) { return EvalStaticI64(e, eval_sidx, &fb); }, arg_meta);
+    ir_sub.args.push_back(std::move(arg_meta));
   }
 }
 

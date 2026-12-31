@@ -38,7 +38,7 @@ Result<ir::Sensitivity> ReadSensitivity(BinReader& r) {
 }
 
 Status WriteStmt(BinWriter& w, const ir::IrStmt* stmt) {
-  static_assert(std::variant_size_v<ir::IrStmtVariant> == 40u,
+  static_assert(std::variant_size_v<ir::IrStmtVariant> == 41u,
                 "Update IR cache stmt codec when IrStmtVariant changes");
   w.Bool(stmt != nullptr);
   if (stmt == nullptr) {

@@ -319,6 +319,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
                EvalStaticLogic(*esig.init_expr, sidx).has_value()) {
       const auto cv = EvalStaticLogic(*esig.init_expr, sidx);
       ir::SimSignal& s = design_.signals[sid->Index()];
+      s.has_explicit_init = true;
       s.init_val = cv->Resize(s.width, s.is_signed);
       if (!s.four_state) {
         s.init_val = s.init_val.ToTwoState();
@@ -326,6 +327,7 @@ Status Lowerer::LowerScopeVarInits(size_t sidx) {
     } else if (sig_ref.hvl_kind != ir::HvlKind::kNone ||
                !std::holds_alternative<lang::AssignPatternExpr>(esig.init_expr->node) ||
                !esig.type.struct_fields.empty()) {
+      design_.signals[sid->Index()].has_explicit_init = true;
       ir::IrLvalue lhs = make_sig_lval(*sid, sig_ref);
       Result<ir::IrExprPtr> rhs =
           std::unexpected(Error::Make(ErrorCode::kInternal, "unreachable", esig.loc));

@@ -701,6 +701,10 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
           ExecTimeSysTask(design, state, node, locals, now);
         } else if constexpr (std::is_same_v<T, ir::DumpControlIrStmt>) {
           ExecDumpControlStmt(design, state, node, locals, now);
+        } else if constexpr (std::is_same_v<T, ir::HdlXmrOpIrStmt>) {
+          if (mut_state_for_calls_ != nullptr) {
+            ExecHdlXmrOpStmt(design, *mut_state_for_calls_, node, locals, now, current_proc_);
+          }
         } else if constexpr (std::is_same_v<T, ir::ForceReleaseIrStmt>) {
           if (mut_state_for_calls_ != nullptr) {
             if (node.kind == ir::ForceReleaseIrStmt::Kind::kForce && node.rhs != nullptr) {

@@ -731,6 +731,13 @@ void CacheStmtExprs(const TypePrecompCtx& ctx, IrStmt& stmt) {
           if (node.label_or_status_expr != nullptr) {
             (void)CacheExprType(ctx, *node.label_or_status_expr);
           }
+        } else if constexpr (std::is_same_v<T, HdlXmrOpIrStmt>) {
+          if (node.arg0 != nullptr) {
+            (void)CacheExprType(ctx, *node.arg0);
+          }
+          if (node.arg1 != nullptr) {
+            (void)CacheExprType(ctx, *node.arg1);
+          }
         }
       },
       stmt.node);

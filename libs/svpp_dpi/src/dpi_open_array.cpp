@@ -84,6 +84,10 @@ void* OpenArrayBox::DataPtr() noexcept {
       return buf_logic_scalar.empty() ? nullptr : static_cast<void*>(buf_logic_scalar.data());
     case ir::DpiTypeKind::kBitScalar:
       return buf_bit_scalar.empty() ? nullptr : static_cast<void*>(buf_bit_scalar.data());
+    case ir::DpiTypeKind::kInt8:
+      return buf_i8.empty() ? nullptr : static_cast<void*>(buf_i8.data());
+    case ir::DpiTypeKind::kInt16:
+      return buf_i16.empty() ? nullptr : static_cast<void*>(buf_i16.data());
     case ir::DpiTypeKind::kInt64:
     case ir::DpiTypeKind::kChandle:
       return buf_i64.empty() ? nullptr : static_cast<void*>(buf_i64.data());
@@ -95,6 +99,8 @@ void* OpenArrayBox::DataPtr() noexcept {
       return buf_u32.empty() ? nullptr : static_cast<void*>(buf_u32.data());
     case ir::DpiTypeKind::kString:
       return buf_cstr.empty() ? nullptr : static_cast<void*>(buf_cstr.data());
+    case ir::DpiTypeKind::kUnpackedStruct:
+      return (total_elems == 0u || buf_raw.empty()) ? nullptr : static_cast<void*>(buf_raw.data());
     case ir::DpiTypeKind::kVoid:
     case ir::DpiTypeKind::kInt32:
       return buf_i32.empty() ? nullptr : static_cast<void*>(buf_i32.data());
@@ -231,6 +237,36 @@ void MarshalOpenArrayToBox(const sim::DpiOpenArrayData& src, OpenArrayBox& box) 
       }
       break;
     }
+    case ir::DpiTypeKind::kInt8: {
+      box.elem_stride_bytes = sizeof(int8_t);
+      box.buf_i8.resize(box.total_elems, 0);
+      for (size_t i = 0; i < box.total_elems; ++i)
+        box.buf_i8[i] = static_cast<int8_t>(
+            src.elements[i].ToTwoState().Resize(8, box.elem_signed).ToU64().value_or(0));
+      break;
+    }
+    case ir::DpiTypeKind::kInt16: {
+      box.elem_stride_bytes = sizeof(int16_t);
+      box.buf_i16.resize(box.total_elems, 0);
+      for (size_t i = 0; i < box.total_elems; ++i)
+        box.buf_i16[i] = static_cast<int16_t>(
+            src.elements[i].ToTwoState().Resize(16, box.elem_signed).ToU64().value_or(0));
+      break;
+    }
+    case ir::DpiTypeKind::kUnpackedStruct: {
+      box.elem_stride_bytes = ComputeDpiStructLayout(box.elem_struct_fields).size;
+      box.buf_struct_strings.clear();
+      box.buf_raw.clear();
+      if (box.total_elems > 0u) {
+        ir::SubprogramArgMeta fake;
+        fake.dpi_type = ir::DpiTypeKind::kUnpackedStruct;
+        fake.width = box.elem_width;
+        fake.dpi_struct_fields = box.elem_struct_fields;
+        fake.dpi_fixed_dims = box.dims;
+        MarshalFixedArrayToC(fake, src, box.buf_raw, box.buf_struct_strings);
+      }
+      break;
+    }
     case ir::DpiTypeKind::kVoid:
     case ir::DpiTypeKind::kInt32: {
       box.elem_stride_bytes = sizeof(int32_t);
@@ -337,6 +373,32 @@ void WritebackOpenArrayToBoxInPlace(const sim::DpiOpenArrayData& src, OpenArrayB
       }
       break;
     }
+    case ir::DpiTypeKind::kInt8: {
+      const size_t n = std::min({box.total_elems, box.buf_i8.size(), src.elements.size()});
+      for (size_t i = 0; i < n; ++i)
+        box.buf_i8[i] = static_cast<int8_t>(
+            src.elements[i].ToTwoState().Resize(8, box.elem_signed).ToU64().value_or(0));
+      break;
+    }
+    case ir::DpiTypeKind::kInt16: {
+      const size_t n = std::min({box.total_elems, box.buf_i16.size(), src.elements.size()});
+      for (size_t i = 0; i < n; ++i)
+        box.buf_i16[i] = static_cast<int16_t>(
+            src.elements[i].ToTwoState().Resize(16, box.elem_signed).ToU64().value_or(0));
+      break;
+    }
+    case ir::DpiTypeKind::kUnpackedStruct: {
+      ir::SubprogramArgMeta fake;
+      fake.dpi_type = ir::DpiTypeKind::kUnpackedStruct;
+      fake.width = box.elem_width;
+      fake.dpi_struct_fields = box.elem_struct_fields;
+      fake.dpi_fixed_dims = box.dims;
+      std::vector<uint8_t> tmp;
+      MarshalFixedArrayToC(fake, src, tmp, box.buf_struct_strings);
+      const size_t nb = std::min(box.buf_raw.size(), tmp.size());
+      if (nb > 0u) std::memcpy(box.buf_raw.data(), tmp.data(), nb);
+      break;
+    }
     case ir::DpiTypeKind::kVoid:
     case ir::DpiTypeKind::kInt32: {
       const size_t n = std::min({box.total_elems, box.buf_i32.size(), src.elements.size()});
@@ -424,6 +486,30 @@ void MarshalBoxToOpenArray(const OpenArrayBox& box, sim::DpiOpenArrayData& dst) 
         dst.str_elements[i] = (box.buf_cstr[i] != nullptr) ? std::string(box.buf_cstr[i]) : "";
         dst.elements[i] = PackedStringToLogic4(box.buf_cstr[i], box.elem_width);
       }
+      break;
+    }
+    case ir::DpiTypeKind::kInt8: {
+      for (size_t i = 0; i < box.total_elems; ++i)
+        dst.elements[i] =
+            box.elem_signed ? Logic4::FromI64(box.elem_width, box.buf_i8[i], true)
+                            : Logic4::FromU64(box.elem_width, static_cast<uint8_t>(box.buf_i8[i]), false);
+      break;
+    }
+    case ir::DpiTypeKind::kInt16: {
+      for (size_t i = 0; i < box.total_elems; ++i)
+        dst.elements[i] =
+            box.elem_signed
+                ? Logic4::FromI64(box.elem_width, box.buf_i16[i], true)
+                : Logic4::FromU64(box.elem_width, static_cast<uint16_t>(box.buf_i16[i]), false);
+      break;
+    }
+    case ir::DpiTypeKind::kUnpackedStruct: {
+      ir::SubprogramArgMeta fake;
+      fake.dpi_type = ir::DpiTypeKind::kUnpackedStruct;
+      fake.width = box.elem_width;
+      fake.dpi_struct_fields = box.elem_struct_fields;
+      fake.dpi_fixed_dims = box.dims;
+      UnmarshalCToFixedArray(fake, box.buf_raw.data(), box.buf_raw.size(), dst);
       break;
     }
     case ir::DpiTypeKind::kVoid:
@@ -560,6 +646,94 @@ void GetLogicVecAtPtr(const OpenArrayBox* box, const void* ptr, svLogicVecVal* d
   const size_t nbytes = box->WordsPerElem() * sizeof(svLogicVecVal);
   if (box->elem_dpi_type == ir::DpiTypeKind::kLogicVec && box->elem_stride_bytes >= nbytes) {
     std::memcpy(d, ptr, nbytes);
+  }
+}
+
+svBit GetBitScalarAtPtr(const OpenArrayBox* box, const void* ptr) noexcept {
+  if (box == nullptr || ptr == nullptr) return sv_0;
+  if (box->elem_dpi_type == ir::DpiTypeKind::kBitScalar)
+    return static_cast<svBit>(*static_cast<const svBit*>(ptr) & 1u);
+  if (box->elem_dpi_type == ir::DpiTypeKind::kLogicScalar)
+    return (*static_cast<const svLogic*>(ptr) == sv_1) ? sv_1 : sv_0;
+  if (box->elem_dpi_type == ir::DpiTypeKind::kBitVec ||
+      box->elem_dpi_type == ir::DpiTypeKind::kInt32 ||
+      box->elem_dpi_type == ir::DpiTypeKind::kUint32) {
+    svBitVecVal v = 0u;
+    std::memcpy(&v, ptr, sizeof(v));
+    return static_cast<svBit>(v & 1u);
+  }
+  if (box->elem_dpi_type == ir::DpiTypeKind::kLogicVec) {
+    svLogicVecVal v{};
+    std::memcpy(&v, ptr, sizeof(v));
+    return ((v.bval & 1u) == 0u && (v.aval & 1u) != 0u) ? sv_1 : sv_0;
+  }
+  return sv_0;
+}
+
+void PutBitScalarAtPtr(OpenArrayBox* box, void* ptr, svBit value) noexcept {
+  if (box == nullptr || ptr == nullptr) return;
+  const svBit b = static_cast<svBit>(value & 1u);
+  if (box->elem_dpi_type == ir::DpiTypeKind::kBitScalar) {
+    *static_cast<svBit*>(ptr) = b;
+  } else if (box->elem_dpi_type == ir::DpiTypeKind::kLogicScalar) {
+    *static_cast<svLogic*>(ptr) = (b != 0u) ? sv_1 : sv_0;
+  } else if (box->elem_dpi_type == ir::DpiTypeKind::kBitVec ||
+             box->elem_dpi_type == ir::DpiTypeKind::kInt32 ||
+             box->elem_dpi_type == ir::DpiTypeKind::kUint32) {
+    svBitVecVal v = 0u;
+    std::memcpy(&v, ptr, sizeof(v));
+    v = (v & ~1u) | static_cast<svBitVecVal>(b);
+    std::memcpy(ptr, &v, sizeof(v));
+  } else if (box->elem_dpi_type == ir::DpiTypeKind::kLogicVec) {
+    svLogicVecVal v{};
+    std::memcpy(&v, ptr, sizeof(v));
+    v.aval = (v.aval & ~1u) | static_cast<uint32_t>(b);
+    v.bval &= ~1u;
+    std::memcpy(ptr, &v, sizeof(v));
+  }
+}
+
+svLogic GetLogicScalarAtPtr(const OpenArrayBox* box, const void* ptr) noexcept {
+  if (box == nullptr || ptr == nullptr) return sv_x;
+  if (box->elem_dpi_type == ir::DpiTypeKind::kLogicScalar)
+    return static_cast<svLogic>(*static_cast<const svLogic*>(ptr) & 3u);
+  if (box->elem_dpi_type == ir::DpiTypeKind::kBitScalar)
+    return ((*static_cast<const svBit*>(ptr) & 1u) != 0u) ? sv_1 : sv_0;
+  if (box->elem_dpi_type == ir::DpiTypeKind::kLogicVec) {
+    svLogicVecVal v{};
+    std::memcpy(&v, ptr, sizeof(v));
+    return static_cast<svLogic>(((v.bval & 1u) << 1u) | (v.aval & 1u));
+  }
+  if (box->elem_dpi_type == ir::DpiTypeKind::kBitVec ||
+      box->elem_dpi_type == ir::DpiTypeKind::kInt32 ||
+      box->elem_dpi_type == ir::DpiTypeKind::kUint32) {
+    svBitVecVal v = 0u;
+    std::memcpy(&v, ptr, sizeof(v));
+    return ((v & 1u) != 0u) ? sv_1 : sv_0;
+  }
+  return sv_x;
+}
+
+void PutLogicScalarAtPtr(OpenArrayBox* box, void* ptr, svLogic value) noexcept {
+  if (box == nullptr || ptr == nullptr) return;
+  const svLogic lv = static_cast<svLogic>(value & 3u);
+  if (box->elem_dpi_type == ir::DpiTypeKind::kLogicScalar) {
+    *static_cast<svLogic*>(ptr) = lv;
+  } else if (box->elem_dpi_type == ir::DpiTypeKind::kBitScalar) {
+    *static_cast<svBit*>(ptr) = (lv == sv_1) ? sv_1 : sv_0;
+  } else if (box->elem_dpi_type == ir::DpiTypeKind::kLogicVec) {
+    svLogicVecVal v{};
+    std::memcpy(&v, ptr, sizeof(v));
+    v.aval = (v.aval & ~1u) | static_cast<uint32_t>(lv & 1u);
+    v.bval = (v.bval & ~1u) | static_cast<uint32_t>((lv >> 1u) & 1u);
+    std::memcpy(ptr, &v, sizeof(v));
+  } else if (box->elem_dpi_type == ir::DpiTypeKind::kBitVec ||
+             box->elem_dpi_type == ir::DpiTypeKind::kInt32 ||
+             box->elem_dpi_type == ir::DpiTypeKind::kUint32) {
+    svBitVecVal v = 0u;
+    std::memcpy(&v, ptr, sizeof(v));
+    v = (v & ~1u) | static_cast<svBitVecVal>(lv == sv_1 ? 1u : 0u);
+    std::memcpy(ptr, &v, sizeof(v));
   }
 }
 

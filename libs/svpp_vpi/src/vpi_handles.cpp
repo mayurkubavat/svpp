@@ -233,6 +233,8 @@ vpiHandle vpi_handle(PLI_INT32 type, vpiHandle refHandle) {
       }
       break;
     }
+    case svpp::vpi::HandleKind::kAssertion:
+      return svpp::vpi::GetAssertionRelatedHandle(*ctx, *obj, type);
     default:
       break;
   }
@@ -500,6 +502,9 @@ vpiHandle vpi_handle_by_name(const PLI_BYTE8* name, vpiHandle scope) {
     }
     return pit->second;
   }
+  if (vpiHandle ah = svpp::vpi::FindAssertionByPath(*ctx, full_name); ah != nullptr) {
+    return ah;
+  }
   // Support direct `path.struct_sig.field` lookup when queried from root/module scope.
   const size_t dot = full_name.rfind('.');
   if (dot != std::string::npos && dot + 1u < full_name.size()) {
@@ -584,6 +589,8 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
         items.push_back(ctx->scope_handles[static_cast<uint32_t>(sc.id.Index())]);
       }
     }
+  } else if (refHandle == nullptr && svpp::vpi::IsAssertionIterType(type)) {
+    svpp::vpi::CollectAssertionIterItems(*ctx, type, std::nullopt, items);
   } else if (refHandle != nullptr) {
     const svpp::vpi::HandleObj* ref = ctx->ResolveHandle(refHandle);
     if (ref == nullptr) {
@@ -681,6 +688,8 @@ vpiHandle vpi_iterate(PLI_INT32 type, vpiHandle refHandle) {
         }
       } else if (type == vpiModPath || type == vpiTchk || type == vpiPrimitive) {
         svpp::vpi::CollectDelayIterItems(*ctx, type, sc.id, items);
+      } else if (svpp::vpi::IsAssertionIterType(type)) {
+        svpp::vpi::CollectAssertionIterItems(*ctx, type, sc.id, items);
       }
     } else if (ref->kind == svpp::vpi::HandleKind::kGenScopeArray &&
                ref->index < ctx->gen_arrays.size()) {

@@ -334,6 +334,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
       }
       if (auto io_time = TryLowerIoAndTimeStmt(*call, cid->name, sidx, fb, pkg_ctx, expr.loc))
         return std::move(*io_time);
+      if (auto hdl_xmr = TryLowerHdlXmrStmt(*call, cid->name, sidx, fb, pkg_ctx, expr.loc))
+        return std::move(*hdl_xmr);
       return MakeIrStmt(ir::NopStmt{}, expr.loc);
     }
 

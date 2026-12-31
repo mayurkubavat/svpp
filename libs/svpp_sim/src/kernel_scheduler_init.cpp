@@ -14,6 +14,7 @@
 #include <chrono>
 #include <limits>
 
+#include "initreg_config.hpp"
 #include "kernel_gate_switch_internal.hpp"
 #include "kernel_internal.hpp"
 
@@ -45,6 +46,12 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   }
 
   // 1. Populate `StateBuffer` with all signals & unpacked arrays, and pre-allocate HVL handles.
+  ResolvedInitRegPlan initreg_plan;
+  if (auto irp = ResolveInitRegPlan(options_); irp.has_value()) {
+    initreg_plan = std::move(*irp);
+  } else {
+    impl_->runtime_error = std::move(irp).error();
+  }
   const uint64_t max_state_words = std::min<uint64_t>(
       StateBuffer::kMaxPlanarWords, std::numeric_limits<size_t>::max() / sizeof(uint32_t));
   uint64_t total_sig_words = 0u;
@@ -102,6 +109,8 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
               s.hvl_elem_four_state, std::nullopt, s.fixed_array_size, s.fixed_array_lo,
               s.fixed_array_descending, leaf_h),
           false);
+    } else if (initreg_plan.active && s.hvl_kind == ir::HvlKind::kNone) {
+      init = initreg_plan.InitSignalValue(design_, s, init);
     }
     const SignalId sid = state_.AddSignal(s.width, s.is_signed, s.four_state, init);
     if (!sid.IsValid() || sid.Index() != i) {
@@ -129,8 +138,13 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   state_.ReserveArrays(design_.arrays.size(), static_cast<size_t>(total_arr_words));
   for (size_t i = 0; i < design_.arrays.size(); ++i) {
     const ir::SimArray& a = design_.arrays[i];
+    const InitRegMode arr_mode =
+        initreg_plan.active ? initreg_plan.ModeForArray(design_, a) : InitRegMode::kNone;
+    const Logic4 arr_init = (arr_mode == InitRegMode::kZero || arr_mode == InitRegMode::kOne)
+                                ? initreg_plan.InitArrayUniformValue(a, arr_mode)
+                                : a.elem_init;
     const ArrayId aid =
-        state_.AddArray(a.elem_width, a.total_elems, a.elem_signed, a.elem_four_state, a.elem_init);
+        state_.AddArray(a.elem_width, a.total_elems, a.elem_signed, a.elem_four_state, arr_init);
     if (!aid.IsValid() || aid.Index() != i) {
       impl_->runtime_error =
           Error::Make(ErrorCode::kResourceLimit,
@@ -143,6 +157,8 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
         (void)state_.WriteArrayElem(aid, ei,
                                     Logic4::FromU64(64, impl_->hvl_heap.AllocEvent(), false));
       }
+    } else if (arr_mode == InitRegMode::kRandom) {
+      initreg_plan.PopulateRandomArray(state_, aid, a);
     }
   }
   if (state_.SignalCount() != design_.signals.size() ||

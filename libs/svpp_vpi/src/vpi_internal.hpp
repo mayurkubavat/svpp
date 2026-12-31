@@ -50,6 +50,8 @@ enum class HandleKind : uint8_t {
   kModPath,
   kTchk,
   kPrimitive,
+  kAssertion,
+  kAssertionCallback,
 };
 
 struct HandleObj {
@@ -115,6 +117,46 @@ struct RegisteredCb {
   bool active = false;
 };
 
+struct AssertionEntry {
+  uint32_t id = 0;
+  std::optional<uint32_t> concurrent_idx;
+  ScopeId scope = ScopeId::Invalid();
+  SignalId clock_sig = SignalId::Invalid();
+  ir::IrEdge clock_edge = ir::IrEdge::kPosedge;
+  SignalId primary_expr_sig = SignalId::Invalid();
+  std::string name;
+  std::string full_name;
+  std::string event_label;
+  PLI_INT32 vpi_type = vpiAssert;
+  bool is_concurrent = true;
+  bool is_deferred = false;
+  bool is_final = false;
+  SourceLoc loc = SourceLoc::Unknown();
+  vpiHandle handle = nullptr;
+  bool locked = false;
+  bool enabled = true;
+  bool step_enabled = false;
+};
+
+struct AssertionCbEntry {
+  vpiHandle handle = nullptr;
+  PLI_INT32 reason = 0;
+  vpi_assertion_callback_func* rtn = nullptr;
+  vpiHandle assertion = nullptr;
+  std::optional<uint32_t> assertion_idx;
+  PLI_BYTE8* user_data = nullptr;
+  uint32_t generation = 0;
+  bool active = false;
+};
+
+struct AssertionClockHistory {
+  SignalId sig = SignalId::Invalid();
+  ir::IrEdge edge = ir::IrEdge::kPosedge;
+  Bit4 prev_bit = Bit4::kX;
+  bool has_prev = false;
+  std::deque<uint64_t> edge_times;
+};
+
 uint64_t ReadVpiTime(p_vpi_time tp, const ir::TimescaleInfo& ts,
                      int32_t global_precision_exp) noexcept;
 void FillVpiValue(const Logic4& lv, p_vpi_value value_p, bool is_real, VpiSession::Impl& ctx);
@@ -127,6 +169,30 @@ std::optional<PLI_BYTE8*> GetDelayObjStrProp(VpiSession::Impl& ctx, const Handle
                                              PLI_INT32 property);
 bool TryFillSignalStrengthVal(VpiSession::Impl& ctx, SignalId sig, uint32_t bit,
                               p_vpi_value value_p);
+[[nodiscard]] constexpr uint64_t MakeAssertionClockKey(SignalId sig, ir::IrEdge edge) noexcept {
+  return (static_cast<uint64_t>(sig.raw) << 8u) | static_cast<uint64_t>(static_cast<uint8_t>(edge));
+}
+
+[[nodiscard]] inline bool IsAssertionIterType(PLI_INT32 t) noexcept {
+  return t == vpiAssertion || t == vpiAssert || t == vpiAssume || t == vpiCover ||
+         t == vpiRestrict || t == vpiImmediateAssert || t == vpiImmediateAssume ||
+         t == vpiImmediateCover;
+}
+void CollectAssertionIterItems(VpiSession::Impl& ctx, PLI_INT32 type, std::optional<ScopeId> scope,
+                               std::vector<vpiHandle>& items);
+[[nodiscard]] vpiHandle FindAssertionByPath(VpiSession::Impl& ctx, std::string_view path);
+[[nodiscard]] vpiHandle GetAssertionRelatedHandle(VpiSession::Impl& ctx, const HandleObj& obj,
+                                                  PLI_INT32 type);
+[[nodiscard]] PLI_INT32 GetAssertionIntProp(VpiSession::Impl& ctx, const HandleObj& obj,
+                                            PLI_INT32 property);
+[[nodiscard]] PLI_BYTE8* GetAssertionStrProp(VpiSession::Impl& ctx, const HandleObj& obj,
+                                             PLI_INT32 property);
+[[nodiscard]] PLI_INT32 RemoveAssertionCb(VpiSession::Impl& ctx, const HandleObj& obj);
+[[nodiscard]] bool IsAssertionCbActive(const VpiSession::Impl& ctx, const HandleObj& obj) noexcept;
+[[nodiscard]] bool IsAssertionControlOp(PLI_INT32 op) noexcept;
+[[nodiscard]] PLI_INT32 HandleAssertionControl(VpiSession::Impl& ctx, PLI_INT32 op,
+                                               vpiHandle target);
+[[nodiscard]] bool IsPerAssertionControlOp(PLI_INT32 op) noexcept;
 void DynCloseLib(void* lib) noexcept;
 
 /// Encodes `(ArrayId, linear_idx)` into a single 64-bit lookup key.
@@ -222,6 +288,22 @@ struct VpiSession::Impl final : public sim::PhaseHook,
   std::vector<uint32_t> lifecycle_cbs;      ///< StartOfSim / EndOfSim
   std::vector<uint32_t> force_release_cbs;  ///< cbForce / cbRelease
 
+  // IEEE 1800-2023 §39 Assertion handle table, callback pool & zero-overhead gate.
+  std::vector<AssertionEntry> assertions;
+  std::unordered_map<std::string, uint32_t> assertion_by_path;
+  std::unordered_map<std::string, uint32_t> assertion_by_event_label;
+  std::unordered_map<std::string, uint32_t> assertion_by_scoped_label;
+  std::vector<AssertionCbEntry> assertion_cbs;
+  std::vector<uint32_t> free_assertion_cb_slots;
+  std::vector<uint32_t> deferred_free_assertion_cbs;
+  size_t active_assertion_cbs_ = 0;
+  size_t active_vacuous_assertion_cbs_ = 0;
+  bool has_vpi_assertion_cbs_ = false;
+  bool assertion_sys_locked = false;
+  bool assertion_sys_enabled = true;
+  std::unordered_map<uint64_t, AssertionClockHistory> assertion_clk_history;
+  std::unordered_map<uint32_t, std::vector<uint64_t>> assertion_clk_keys_by_sig;
+
   // Reentrancy-safe deferred reclamation while inside a VPI callback dispatch.
   uint32_t dispatch_depth = 0;
   std::vector<uint32_t> deferred_free_cbs;
@@ -259,6 +341,14 @@ struct VpiSession::Impl final : public sim::PhaseHook,
   ~Impl() override;
 
   void BuildGenScopeHierarchy();
+  void BuildAssertionTable();
+  void DrainDeferredAssertionFrees();
+  void RecordAssertionClockEdge(uint64_t time, SignalId sig, const Logic4& value);
+  void DispatchAssertionEvent(const sim::AssertionEvent& event);
+  void FireAssertionSysEvent(PLI_INT32 reason) { FireAssertionControlCb(reason, std::nullopt); }
+  void FireAssertionControlCb(PLI_INT32 reason, std::optional<uint32_t> assertion_idx);
+  [[nodiscard]] uint32_t AllocAssertionCbSlot();
+  void DeactivateAssertionCb(uint32_t cb_idx, bool recycle_handle);
   [[nodiscard]] static vpiHandle EncodeStaticHandle(uint32_t slot) noexcept;
   [[nodiscard]] static vpiHandle EncodeTransientHandle(uint32_t slot, uint32_t gen) noexcept;
   [[nodiscard]] HandleObj* ResolveHandle(vpiHandle raw) noexcept;
@@ -290,12 +380,19 @@ struct VpiSession::Impl final : public sim::PhaseHook,
   [[nodiscard]] bool WantsBranchDecisions() const noexcept override {
     return prev_hook != nullptr && prev_hook->WantsBranchDecisions();
   }
+  [[nodiscard]] bool WantsVacuousAssertionEvents() const noexcept override {
+    return active_vacuous_assertion_cbs_ > 0u ||
+           (prev_hook != nullptr && prev_hook->WantsVacuousAssertionEvents());
+  }
   void OnBranchDecision(const sim::BranchDecision& decision) override {
     if (prev_hook != nullptr) {
       prev_hook->OnBranchDecision(decision);
     }
   }
   void OnAssertionEvent(const sim::AssertionEvent& event) override {
+    if (has_vpi_assertion_cbs_) {
+      DispatchAssertionEvent(event);
+    }
     if (prev_hook != nullptr) {
       prev_hook->OnAssertionEvent(event);
     }
@@ -450,6 +547,12 @@ struct VpiSession::Impl final : public sim::PhaseHook,
       }
       return true;
     }
+    case HandleKind::kAssertion:
+      if (obj.index < ctx.assertions.size() && ctx.assertions[obj.index].scope.IsValid()) {
+        return IsScopeHierarchyVpiAllowed(ctx.design, ctx.assertions[obj.index].scope,
+                                          /*include_self=*/true);
+      }
+      return true;
     default:
       return true;
   }

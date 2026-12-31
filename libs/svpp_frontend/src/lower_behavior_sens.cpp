@@ -616,6 +616,8 @@ struct ReadCollector {
           } else if constexpr (std::is_same_v<T, ir::ArrayMethodIrStmt>) {
             RecordArray(node.fixed_array);
             OptExprs(&killed, node.collection_expr, node.with_expr);
+          } else if constexpr (std::is_same_v<T, ir::HdlXmrOpIrStmt>) {
+            OptExprs(&killed, node.arg0, node.arg1);
           } else if constexpr (std::is_same_v<T, ir::TaskCallIrStmt>) {
             CallArgs(node.subprogram_id, node.args, node.arg_lvals, &killed);
             if (SubprogramMaySuspend(design, node.subprogram_id)) {

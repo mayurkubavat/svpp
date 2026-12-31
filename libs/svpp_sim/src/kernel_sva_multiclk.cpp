@@ -508,6 +508,7 @@ void Kernel::Impl::CheckMultiClkAsyncAborts(const ir::SimDesign& design,
       RecordAssertionEvent(AssertionEvent{
           .time = now,
           .cycle = mon.cycle,
+          .scope = a.scope,
           .label = a.label,
           .kind = kstr,
           .outcome = is_cov ? AssertionOutcome::kCover : AssertionOutcome::kPass,
@@ -528,10 +529,14 @@ void Kernel::Impl::CheckMultiClkAsyncAborts(const ir::SimDesign& design,
         ++assertions_failed_unhandled;
       }
       ++(is_fail ? stats.fail_count : stats.vacuous_pass_count);
-      if (is_fail || trace_vacuous_asserts_) {
-        RecordAssertionEvent(AssertionEvent{
+      const bool wants_vac_hook = !is_fail && owner_kernel_ != nullptr &&
+                                  owner_kernel_->hook_ != nullptr &&
+                                  owner_kernel_->hook_->WantsVacuousAssertionEvents();
+      if (is_fail || trace_vacuous_asserts_ || wants_vac_hook) {
+        AssertionEvent ev{
             .time = now,
             .cycle = mon.cycle,
+            .scope = a.scope,
             .label = a.label,
             .kind = kstr,
             .outcome = is_fail ? AssertionOutcome::kFail : AssertionOutcome::kVacuous,
@@ -543,7 +548,12 @@ void Kernel::Impl::CheckMultiClkAsyncAborts(const ir::SimDesign& design,
                                      "{})",
                                      a.label, now, att->start_cycle)
                                : "vacuous pass",
-        });
+        };
+        if (is_fail || trace_vacuous_asserts_) {
+          RecordAssertionEvent(std::move(ev));
+        } else {
+          owner_kernel_->hook_->OnAssertionEvent(ev);
+        }
       }
       const bool en = is_fail ? mon.ctl.fail_enabled : mon.ctl.pass_vacuous_enabled;
       const ir::IrStmt* st = is_fail ? a.fail_stmt.get() : a.pass_stmt.get();
@@ -581,10 +591,11 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
                       .fired = fired_sva_clocks,
                       .now = now};
 
-  auto record_event = [&](AssertionOutcome outcome, std::string msg, bool has_fail_action = false) {
-    RecordAssertionEvent(AssertionEvent{
+  auto make_event = [&](AssertionOutcome outcome, std::string msg, bool has_fail_action = false) {
+    return AssertionEvent{
         .time = now,
         .cycle = mon.cycle,
+        .scope = a.scope,
         .label = a.label,
         .kind = kstr,
         .outcome = outcome,
@@ -592,7 +603,10 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
         .has_fail_action = has_fail_action,
         .loc = a.loc,
         .message = std::move(msg),
-    });
+    };
+  };
+  auto record_event = [&](AssertionOutcome outcome, std::string msg, bool has_fail_action = false) {
+    RecordAssertionEvent(make_event(outcome, std::move(msg), has_fail_action));
   };
   if (a.disable_iff != nullptr && ctx.EvalBool(*a.disable_iff, empty_locs, true)) {
     if (!mon.multiclk_attempts.empty()) {
@@ -654,6 +668,9 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
           ++assertions_failed_unhandled;
         }
         ++(is_fail ? stats.fail_count : stats.vacuous_pass_count);
+        const bool wants_vac_hook = !is_fail && owner_kernel_ != nullptr &&
+                                    owner_kernel_->hook_ != nullptr &&
+                                    owner_kernel_->hook_->WantsVacuousAssertionEvents();
         if (is_fail || trace_vacuous_asserts_) {
           record_event(is_fail ? AssertionOutcome::kFail : AssertionOutcome::kVacuous,
                        is_fail ? fmt::format("multi-clock assertion '{}' failed at t={} "
@@ -661,6 +678,9 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
                                              a.label, now, att->start_cycle)
                                : "multi-clock vacuous pass",
                        has_fail_action);
+        } else if (wants_vac_hook) {
+          owner_kernel_->hook_->OnAssertionEvent(
+              make_event(AssertionOutcome::kVacuous, "multi-clock vacuous pass", false));
         }
         const bool act_en = is_fail ? mon.ctl.fail_enabled : mon.ctl.pass_vacuous_enabled;
         const ir::IrStmt* act_st = is_fail ? a.fail_stmt.get() : a.pass_stmt.get();

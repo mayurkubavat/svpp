@@ -269,10 +269,9 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
     }
 
     if ((hflags & kHookDynamicWaiterOrAssignForce) != 0u && owner_kernel_ != nullptr) {
-      ReevalProcAssignsOnDepChange(owner_kernel_->design_, owner_kernel_->state_, sig,
-                                   owner_kernel_->now_);
-      ReevalDynamicForcesOnDepChange(owner_kernel_->design_, owner_kernel_->state_, sig,
-                                     owner_kernel_->now_);
+      ReevalProcAssignsOnDepChange(owner_kernel_->design_, owner_kernel_->state_, sig, owner_kernel_->now_);
+      ReevalDynamicForcesOnDepChange(owner_kernel_->design_, owner_kernel_->state_, sig, owner_kernel_->now_);
+      if (!active_hdl_mirrors_.empty()) PropagateHdlMirrorsOnSignalChange(owner_kernel_->design_, owner_kernel_->state_, sig);
     }
 
     // Wake edge-split persistent static waiters (`always`/`always_ff` top-level event waits).
@@ -446,7 +445,8 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
       dynamic_waiters[sidx] = std::move(remaining);
       if (dynamic_waiters[sidx].empty() && sidx < signal_hook_flags_.size() &&
           (sidx >= proc_assign_fanout.size() || proc_assign_fanout[sidx].empty()) &&
-          (sidx >= force_fanout.size() || force_fanout[sidx].empty())) {
+          (sidx >= force_fanout.size() || force_fanout[sidx].empty()) &&
+          (hdl_mirror_by_src_sig_.empty() || !hdl_mirror_by_src_sig_.contains(sig.raw))) {
         signal_hook_flags_[sidx] &= static_cast<uint8_t>(~kHookDynamicWaiterOrAssignForce);
       }
     }
@@ -571,13 +571,12 @@ void Kernel::Impl::NotifyArrayElemChanged(ArrayId arr, uint32_t linear_idx,
     }
   }
   if (arr.Index() < array_fanout.size()) {
-    for (ProcessId pid : array_fanout[arr.Index()]) {
-      EnqueueActive(pid);
-    }
+    for (ProcessId pid : array_fanout[arr.Index()]) EnqueueActive(pid);
   }
-  if (arr.Index() < cond_waiters_by_arr_.size() && !cond_waiters_by_arr_[arr.Index()].empty()) {
+  if (arr.Index() < cond_waiters_by_arr_.size() && !cond_waiters_by_arr_[arr.Index()].empty())
     MarkCondWaitersDirtyForArray(arr);
-  }
+  if (!active_hdl_mirrors_.empty() && owner_kernel_ != nullptr)
+    PropagateHdlMirrorsOnArrayChange(owner_kernel_->design_, owner_kernel_->state_, arr, linear_idx);
 }
 
 ir::HvlKind Kernel::Impl::ResolveLvalHvlKind(const ir::SimDesign& design,

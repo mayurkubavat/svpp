@@ -52,6 +52,7 @@ add_library(
   src/lower_cov_ext.cpp
   src/lower_stmt.cpp
   src/lower_expr_stmt.cpp
+  src/lower_hdl_xmr.cpp
   src/lower_process_ipc.cpp
   src/lower_lvalue.cpp
   src/lower_lvalue_struct.cpp

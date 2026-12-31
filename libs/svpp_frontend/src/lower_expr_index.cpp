@@ -471,6 +471,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
               dit != fb->slot_unpacked_dims.end()) {
             total_udims = dit->second;
           }
+          if (nested_hk == ir::HvlKind::kNone && total_udims >= 2u &&
+              lm.hvl_kind == ir::HvlKind::kDynArray) {
+            nested_hk = next_hk = ir::HvlKind::kDynArray;
+          }
         } else if (const auto stit = fb->static_signals.find(outer_id->name);
                    stit != fb->static_signals.end()) {
           const auto& sig = design_.signals[stit->second.Index()];

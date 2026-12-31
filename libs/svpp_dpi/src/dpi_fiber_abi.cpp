@@ -148,7 +148,7 @@ namespace svpp::dpi::detail {
 
 namespace {
 
-constexpr size_t kMaxDpiArgs = 32u;
+thread_local bool g_dpi_disabled_state = false;
 
 struct FiberBridge {
   enum class Phase : uint8_t {
@@ -290,70 +290,87 @@ struct AbiArgPushState {
 
   std::array<uint64_t, 8> gpr{};
   std::array<uint64_t, 8> fpr{};
-  std::array<uint8_t, 512> stack{};
+  std::array<uint8_t, 512> stack_inline{};
+  std::vector<uint8_t> stack_heap;
   size_t ngpr = 0;
   size_t nfpr = 0;
   size_t stack_off = 0;
 
-  void PushGpr(uint64_t val, size_t byte_size) noexcept {
+  void WriteStack(size_t align, const void* src, size_t nbytes) {
+    stack_off = AlignUp(stack_off, align);
+    const size_t end = stack_off + nbytes;
+    if (stack_heap.empty() && end <= stack_inline.size()) {
+      std::memcpy(stack_inline.data() + stack_off, src, nbytes);
+    } else {
+      if (stack_heap.empty()) {
+        stack_heap.assign(stack_inline.begin(),
+                          stack_inline.begin() + static_cast<std::ptrdiff_t>(stack_off));
+      }
+      if (stack_heap.size() < end) {
+        stack_heap.resize(end, 0u);
+      }
+      std::memcpy(stack_heap.data() + stack_off, src, nbytes);
+    }
+    stack_off = end;
+  }
+
+  [[nodiscard]] const uint8_t* StackData(size_t aligned_bytes) {
+    if (stack_heap.empty() && aligned_bytes <= stack_inline.size()) {
+      return stack_inline.data();
+    }
+    if (stack_heap.empty()) {
+      stack_heap.assign(stack_inline.begin(),
+                        stack_inline.begin() + static_cast<std::ptrdiff_t>(stack_off));
+    }
+    if (stack_heap.size() < aligned_bytes) {
+      stack_heap.resize(aligned_bytes, 0u);
+    }
+    return stack_heap.data();
+  }
+
+  void PushGpr(uint64_t val, size_t byte_size) {
     if (ngpr < kGprLimit) {
       gpr[ngpr++] = val;
       return;
     }
 #if defined(__aarch64__) && defined(__APPLE__)
     const size_t align = std::clamp<size_t>(byte_size, 1u, 8u);
-    stack_off = AlignUp(stack_off, align);
-    if (stack_off + byte_size <= stack.size()) {
-      std::memcpy(stack.data() + stack_off, &val, byte_size);
-    }
-    stack_off += byte_size;
+    WriteStack(align, &val, byte_size);
 #else
     (void)byte_size;
-    stack_off = AlignUp(stack_off, 8u);
-    if (stack_off + 8u <= stack.size()) {
-      std::memcpy(stack.data() + stack_off, &val, 8u);
-    }
-    stack_off += 8u;
+    WriteStack(8u, &val, 8u);
 #endif
   }
 
-  void PushDouble(double d) noexcept {
+  void PushDouble(double d) {
     const auto bits = std::bit_cast<uint64_t>(d);
     if (nfpr < kFprLimit) {
       fpr[nfpr++] = bits;
       return;
     }
-    stack_off = AlignUp(stack_off, 8u);
-    if (stack_off + 8u <= stack.size()) {
-      std::memcpy(stack.data() + stack_off, &bits, 8u);
-    }
-    stack_off += 8u;
+    WriteStack(8u, &bits, 8u);
   }
 
-  void PushFloat(float f) noexcept {
+  void PushFloat(float f) {
     const auto bits32 = std::bit_cast<uint32_t>(f);
     if (nfpr < kFprLimit) {
       fpr[nfpr++] = static_cast<uint64_t>(bits32);
       return;
     }
 #if defined(__aarch64__) && defined(__APPLE__)
-    stack_off = AlignUp(stack_off, 4u);
-    if (stack_off + 4u <= stack.size()) {
-      std::memcpy(stack.data() + stack_off, &bits32, 4u);
-    }
-    stack_off += 4u;
+    WriteStack(4u, &bits32, 4u);
 #else
-    stack_off = AlignUp(stack_off, 8u);
     const uint64_t bits64 = static_cast<uint64_t>(bits32);
-    if (stack_off + 8u <= stack.size()) {
-      std::memcpy(stack.data() + stack_off, &bits64, 8u);
-    }
-    stack_off += 8u;
+    WriteStack(8u, &bits64, 8u);
 #endif
   }
 };
 
 }  // namespace
+
+void SetThreadDpiDisabledState(bool disabled) noexcept {
+  g_dpi_disabled_state = disabled;
+}
 
 bool TryYieldActiveFiberForExport(uint32_t export_sub_id, std::vector<sim::DpiArgVal>& args,
                                   sim::DpiArgVal& out_ret, bool& out_failed) {
@@ -363,6 +380,7 @@ bool TryYieldActiveFiberForExport(uint32_t export_sub_id, std::vector<sim::DpiAr
   }
   std::unique_lock<std::mutex> lk(br->mu);
   if (br->phase == FiberBridge::Phase::kAborted) {
+    g_dpi_disabled_state = true;
     out_failed = true;
     return true;
   }
@@ -376,6 +394,7 @@ bool TryYieldActiveFiberForExport(uint32_t export_sub_id, std::vector<sim::DpiAr
            br->phase == FiberBridge::Phase::kAborted;
   });
   if (br->phase == FiberBridge::Phase::kAborted || br->rep_export_failed) {
+    if (br->phase == FiberBridge::Phase::kAborted) g_dpi_disabled_state = true;
     out_failed = true;
     return true;
   }
@@ -387,33 +406,35 @@ bool TryYieldActiveFiberForExport(uint32_t export_sub_id, std::vector<sim::DpiAr
 
 Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram& sub,
                                              std::vector<sim::DpiArgVal>& args) {
-  if (sub.args.size() > kMaxDpiArgs) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kRuntime,
-                    fmt::format("DPI-C import '{}' exceeds {}-argument marshaling limit (got {})",
-                                sub.dpi_c_name, kMaxDpiArgs, sub.args.size())));
-  }
   if (args.size() < sub.args.size()) {
     return std::unexpected(Error::Make(
         ErrorCode::kRuntime, fmt::format("DPI-C import '{}' requires {} arguments, got {}",
                                          sub.dpi_c_name, sub.args.size(), args.size())));
   }
-  if (!sub.returns_void && sub.return_dpi_type == ir::DpiTypeKind::kLogicVec &&
+  if (!sub.returns_void &&
+      (sub.return_dpi_type == ir::DpiTypeKind::kLogicVec ||
+       sub.return_dpi_type == ir::DpiTypeKind::kBitVec) &&
       sub.return_width > 32u) {
     return std::unexpected(Error::Make(
         ErrorCode::kRuntime,
         fmt::format(
-            "DPI-C import '{}' has {}-bit 4-state vector return; IEEE 1800 §35.5.5 limits "
-            "4-state DPI function return values to <= 32 bits (use an output argument instead)",
-            sub.dpi_c_name, sub.return_width)));
+            "DPI-C import '{}' has {}-bit {} vector return; IEEE 1800 §35.5.5 limits "
+            "packed vector DPI function return values to <= 32 bits (use an output argument "
+            "instead)",
+            sub.dpi_c_name, sub.return_width,
+            sub.return_dpi_type == ir::DpiTypeKind::kLogicVec ? "4-state" : "2-state")));
   }
 
   struct ArgStorage {
     std::vector<svLogicVecVal> logic_vec;
     std::vector<svBitVecVal> bit_vec;
     std::unique_ptr<OpenArrayBox> open_array;
+    std::vector<uint8_t> raw_buf;
+    std::deque<std::string> str_arena;
     svLogic logic_scalar = sv_x;
     svBit bit_scalar = sv_0;
+    int8_t i8 = 0;
+    int16_t i16 = 0;
     int32_t i32 = 0;
     uint32_t u32 = 0;
     int64_t i64 = 0;
@@ -431,12 +452,62 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
 
     if (meta.is_open_array && av.is_open_array) {
       storage[i].open_array = std::make_unique<OpenArrayBox>();
+      storage[i].open_array->elem_struct_fields = meta.dpi_struct_fields;
       MarshalOpenArrayToBox(av.open_array, *storage[i].open_array);
       abi.PushGpr(reinterpret_cast<uintptr_t>(storage[i].open_array.get()), sizeof(void*));
       continue;
     }
+    if (!meta.dpi_fixed_dims.empty()) {
+      MarshalFixedArrayToC(meta, av.open_array, storage[i].raw_buf, storage[i].str_arena);
+      if (storage[i].raw_buf.empty()) {
+        return std::unexpected(Error::Make(
+            ErrorCode::kRuntime, fmt::format("DPI-C import '{}' arg #{} fixed-array layout invalid "
+                                             "or exceeds size limit",
+                                             sub.dpi_c_name, i)));
+      }
+      abi.PushGpr(reinterpret_cast<uintptr_t>(storage[i].raw_buf.data()), sizeof(void*));
+      continue;
+    }
 
     switch (meta.dpi_type) {
+      case ir::DpiTypeKind::kUnpackedStruct: {
+        MarshalUnpackedStructToC(meta.dpi_struct_fields, av.bits, av.struct_strings,
+                                 storage[i].raw_buf, storage[i].str_arena);
+        if (storage[i].raw_buf.empty()) {
+          return std::unexpected(Error::Make(
+              ErrorCode::kRuntime, fmt::format("DPI-C import '{}' arg #{} unpacked-struct layout "
+                                               "invalid or exceeds size/depth limit",
+                                               sub.dpi_c_name, i)));
+        }
+        abi.PushGpr(reinterpret_cast<uintptr_t>(storage[i].raw_buf.data()), sizeof(void*));
+        break;
+      }
+      case ir::DpiTypeKind::kInt8: {
+        storage[i].i8 = static_cast<int8_t>(
+            av.bits.ToTwoState().Resize(8, meta.is_signed).ToU64().value_or(0));
+        if (is_out) {
+          abi.PushGpr(reinterpret_cast<uintptr_t>(&storage[i].i8), sizeof(void*));
+        } else {
+          const uint64_t ext = meta.is_signed
+                                   ? static_cast<uint64_t>(static_cast<int64_t>(storage[i].i8))
+                                   : static_cast<uint64_t>(static_cast<uint8_t>(storage[i].i8));
+          abi.PushGpr(ext, sizeof(int8_t));
+        }
+        break;
+      }
+      case ir::DpiTypeKind::kInt16: {
+        storage[i].i16 = static_cast<int16_t>(
+            av.bits.ToTwoState().Resize(16, meta.is_signed).ToU64().value_or(0));
+        if (is_out) {
+          abi.PushGpr(reinterpret_cast<uintptr_t>(&storage[i].i16), sizeof(void*));
+        } else {
+          const uint64_t ext = meta.is_signed
+                                   ? static_cast<uint64_t>(static_cast<int64_t>(storage[i].i16))
+                                   : static_cast<uint64_t>(static_cast<uint16_t>(storage[i].i16));
+          abi.PushGpr(ext, sizeof(int16_t));
+        }
+        break;
+      }
       case ir::DpiTypeKind::kLogicVec: {
         storage[i].logic_vec = Logic4ToSvLogicVec(av.bits.Resize(meta.width, meta.is_signed));
         if (storage[i].logic_vec.empty()) {
@@ -542,14 +613,16 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
   }
 
   const size_t stack_bytes = AlignUp(abi.stack_off, 16u);
+  const uint8_t* stack_ptr = abi.StackData(stack_bytes);
   SvppDpiAbiRet raw_ret{.gpr0 = 0, .fpr0 = 0};
 #if defined(__aarch64__)
-  svpp_dpi_arm64_call(sym, abi.gpr.data(), abi.fpr.data(), abi.stack.data(), stack_bytes, &raw_ret);
+  svpp_dpi_arm64_call(sym, abi.gpr.data(), abi.fpr.data(), stack_ptr, stack_bytes, &raw_ret);
 #elif defined(__x86_64__) && !defined(_WIN32)
-  svpp_dpi_x64_call(sym, abi.gpr.data(), abi.fpr.data(), abi.stack.data(), stack_bytes, &raw_ret);
+  svpp_dpi_x64_call(sym, abi.gpr.data(), abi.fpr.data(), stack_ptr, stack_bytes, &raw_ret);
 #else
   (void)sym;
   (void)stack_bytes;
+  (void)stack_ptr;
   return std::unexpected(
       Error::Make(ErrorCode::kUnsupportedConstruct, "unsupported CPU ABI for native DPI-C call"));
 #endif
@@ -593,6 +666,14 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
   } else if (sub.return_dpi_type == ir::DpiTypeKind::kInt64 ||
              sub.return_dpi_type == ir::DpiTypeKind::kChandle) {
     ret.bits = Logic4::FromU64(sub.return_width, raw_ret.gpr0, sub.return_signed);
+  } else if (sub.return_dpi_type == ir::DpiTypeKind::kInt8) {
+    const auto v8 = static_cast<int8_t>(raw_ret.gpr0 & 0xFFu);
+    ret.bits = sub.return_signed ? Logic4::FromI64(sub.return_width, v8, true)
+                                 : Logic4::FromU64(sub.return_width, raw_ret.gpr0 & 0xFFu, false);
+  } else if (sub.return_dpi_type == ir::DpiTypeKind::kInt16) {
+    const auto v16 = static_cast<int16_t>(raw_ret.gpr0 & 0xFFFFu);
+    ret.bits = sub.return_signed ? Logic4::FromI64(sub.return_width, v16, true)
+                                 : Logic4::FromU64(sub.return_width, raw_ret.gpr0 & 0xFFFFu, false);
   } else {
     const auto v32 = static_cast<int32_t>(raw_ret.gpr0 & 0xFFFF'FFFFu);
     ret.bits = sub.return_signed
@@ -609,7 +690,29 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
       MarshalBoxToOpenArray(*storage[i].open_array, args[i].open_array);
       continue;
     }
+    if (!meta.dpi_fixed_dims.empty()) {
+      args[i].is_open_array = true;
+      UnmarshalCToFixedArray(meta, storage[i].raw_buf.data(), storage[i].raw_buf.size(),
+                             args[i].open_array);
+      continue;
+    }
     switch (meta.dpi_type) {
+      case ir::DpiTypeKind::kUnpackedStruct:
+        UnmarshalCToUnpackedStruct(meta.dpi_struct_fields, storage[i].raw_buf.data(),
+                                   storage[i].raw_buf.size(), meta.width, args[i].bits,
+                                   args[i].struct_strings);
+        break;
+      case ir::DpiTypeKind::kInt8:
+        args[i].bits = meta.is_signed
+                           ? Logic4::FromI64(meta.width, storage[i].i8, true)
+                           : Logic4::FromU64(meta.width, static_cast<uint8_t>(storage[i].i8), false);
+        break;
+      case ir::DpiTypeKind::kInt16:
+        args[i].bits =
+            meta.is_signed
+                ? Logic4::FromI64(meta.width, storage[i].i16, true)
+                : Logic4::FromU64(meta.width, static_cast<uint16_t>(storage[i].i16), false);
+        break;
       case ir::DpiTypeKind::kLogicVec:
         args[i].bits = SvLogicVecToLogic4(storage[i].logic_vec.data(), meta.width, meta.is_signed);
         break;
@@ -670,3 +773,15 @@ std::unique_ptr<sim::DpiTaskFiberSession> StartNativeDpiTaskFiber(void* sym,
 }
 
 }  // namespace svpp::dpi::detail
+
+extern "C" {
+
+int svIsDisabledState(void) {
+  return svpp::dpi::detail::g_dpi_disabled_state ? 1 : 0;
+}
+
+void svAckDisabledState(void) {
+  svpp::dpi::detail::g_dpi_disabled_state = false;
+}
+
+}  // extern "C"

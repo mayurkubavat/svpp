@@ -189,6 +189,7 @@ int HandleCosimSubcommand(int argc, char** argv) {
   svpp::sim::RunOptions ropts;
   ropts.max_time = max_time;
   ropts.xprop = in.xprop;
+  ropts.initreg = in.initreg;
   ropts.prng_seed = in.seed.value_or(1u);
   if (in.cli_cwd.has_value()) {
     ropts.work_dir = *in.cli_cwd;
@@ -391,6 +392,7 @@ int HandleCocotbSubcommand(int argc, char** argv) {
   ropts.plusargs = in.plusargs;
   ropts.prng_seed = crv_seed;
   ropts.xprop = in.xprop;
+  ropts.initreg = in.initreg;
   if (in.cli_cwd.has_value()) {
     ropts.work_dir = *in.cli_cwd;
   }

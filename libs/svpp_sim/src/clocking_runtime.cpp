@@ -141,6 +141,11 @@ void Kernel::Impl::ResetClockingRuntimeOnRestore() {
   pending_cycle_drives_by_clk.clear();
   sim_array_view_handles_.clear();
   sim_array_aux_view_handles_.clear();
+  active_hdl_mirrors_.clear();
+  hdl_mirror_by_src_sig_.clear();
+  hdl_mirror_by_src_arr_.clear();
+  active_hdl_mirror_eval_.clear();
+  hdl_mirror_eval_depth_ = 0u;
   for (ClockingSigHistory& entry : tracked_clocking_history) {
     entry.entries.clear();
   }

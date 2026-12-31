@@ -536,6 +536,7 @@ struct IrMemWalker {
               Exprs(n.path_or_stream_expr, n.level_or_limit_or_id_expr, n.label_or_status_expr);
               sb += StrVec(n.target_paths);
             },
+            [&](const HdlXmrOpIrStmt& n) { Exprs(n.arg0, n.arg1); },
             [&](const auto&) {},
         },
         stmt->node);

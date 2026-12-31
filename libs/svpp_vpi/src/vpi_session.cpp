@@ -34,6 +34,22 @@ bool IsOneShotReason(PLI_INT32 reason) noexcept {
          reason == cbNextSimTime || reason == cbStartOfSimulation || reason == cbEndOfSimulation;
 }
 
+constexpr size_t kMaxClockHistoryEdges = 4096u;
+
+[[nodiscard]] bool MatchesAssertionEdge(ir::IrEdge edge, Bit4 prev, Bit4 cur) noexcept {
+  if (prev == cur) {
+    return false;
+  }
+  const bool pos =
+      (prev == Bit4::kZero) || ((prev == Bit4::kX || prev == Bit4::kZ) && cur == Bit4::kOne);
+  const bool neg =
+      (prev == Bit4::kOne) || ((prev == Bit4::kX || prev == Bit4::kZ) && cur == Bit4::kZero);
+  if (edge == ir::IrEdge::kPosedge) {
+    return pos;
+  }
+  return (edge == ir::IrEdge::kNegedge) ? neg : ((edge == ir::IrEdge::kEdge) ? (pos || neg) : true);
+}
+
 void EraseCbFromVec(std::vector<uint32_t>& vec, uint32_t cb_idx) {
   std::erase(vec, cb_idx);
 }
@@ -73,6 +89,7 @@ VpiSession::Impl::Impl(const ir::SimDesign& d, sim::Kernel& k) : design(d), kern
     array_handles[arr_idx] = AllocStatic(HandleKind::kArray, arr_idx);
   }
   BuildGenScopeHierarchy();
+  BuildAssertionTable();
   kernel.SetVpiCheckpointHook(this);
   kernel.SetUvmHdlHook(this);
 }
@@ -224,6 +241,7 @@ void VpiSession::Impl::DrainDeferredFrees() {
     }
   }
   deferred_free_handles.clear();
+  DrainDeferredAssertionFrees();
 }
 
 uint32_t VpiSession::Impl::AllocCallbackSlot() {
@@ -294,6 +312,91 @@ void VpiSession::Impl::DeactivateCallback(uint32_t cb_idx, bool recycle_handle) 
     deferred_free_cbs.push_back(cb_idx);
   } else {
     free_cb_slots.push_back(cb_idx);
+  }
+}
+
+void VpiSession::Impl::DrainDeferredAssertionFrees() {
+  if (dispatch_depth > 0u) {
+    return;
+  }
+  for (uint32_t cb_idx : deferred_free_assertion_cbs) {
+    if (cb_idx < assertion_cbs.size() && !assertion_cbs[cb_idx].active) {
+      free_assertion_cb_slots.push_back(cb_idx);
+    }
+  }
+  deferred_free_assertion_cbs.clear();
+}
+
+uint32_t VpiSession::Impl::AllocAssertionCbSlot() {
+  const bool was_active = has_vpi_assertion_cbs_;
+  uint32_t idx = 0u;
+  if (!free_assertion_cb_slots.empty()) {
+    idx = free_assertion_cb_slots.back();
+    free_assertion_cb_slots.pop_back();
+    assertion_cbs[idx] =
+        AssertionCbEntry{.generation = assertion_cbs[idx].generation + 1u, .active = true};
+  } else {
+    idx = static_cast<uint32_t>(assertion_cbs.size());
+    assertion_cbs.push_back(AssertionCbEntry{.generation = 1u, .active = true});
+  }
+  ++active_assertion_cbs_;
+  ++active_callbacks;
+  has_vpi_assertion_cbs_ = true;
+  if (!was_active) {
+    // Re-seed clock edge tracking from live state when assertion callbacks activate mid-sim.
+    for (auto& [key, hist] : assertion_clk_history) {
+      if (const auto v = kernel.State().ReadEffective(hist.sig); v.has_value() && v->Width() > 0u) {
+        hist.prev_bit = v->Bit(0u);
+        hist.has_prev = true;
+      }
+    }
+  }
+  return idx;
+}
+
+void VpiSession::Impl::DeactivateAssertionCb(uint32_t cb_idx, bool recycle_handle) {
+  if (cb_idx >= assertion_cbs.size() || !assertion_cbs[cb_idx].active) {
+    return;
+  }
+  vpiHandle h = assertion_cbs[cb_idx].handle;
+  const bool was_vacuous = (assertion_cbs[cb_idx].reason == cbAssertionVacuousSuccess);
+  assertion_cbs[cb_idx].active = false;
+  assertion_cbs[cb_idx].handle = nullptr;
+  assertion_cbs[cb_idx].rtn = nullptr;
+  if (was_vacuous && active_vacuous_assertion_cbs_ > 0u) {
+    --active_vacuous_assertion_cbs_;
+  }
+  active_assertion_cbs_ = (active_assertion_cbs_ > 0u) ? (active_assertion_cbs_ - 1u) : 0u;
+  active_callbacks = (active_callbacks > 0u) ? (active_callbacks - 1u) : 0u;
+  has_vpi_assertion_cbs_ = (active_assertion_cbs_ > 0u);
+  if (recycle_handle && h != nullptr) {
+    FreeTransient(h);
+  }
+  (dispatch_depth > 0u ? deferred_free_assertion_cbs : free_assertion_cb_slots).push_back(cb_idx);
+}
+
+void VpiSession::Impl::RecordAssertionClockEdge(uint64_t time, SignalId sig, const Logic4& value) {
+  const auto kit = assertion_clk_keys_by_sig.find(sig.raw);
+  if (kit == assertion_clk_keys_by_sig.end()) {
+    return;
+  }
+  const Bit4 cur_bit = (value.Width() > 0u) ? value.Bit(0u) : Bit4::kX;
+  for (uint64_t key : kit->second) {
+    auto hit = assertion_clk_history.find(key);
+    if (hit == assertion_clk_history.end()) {
+      continue;
+    }
+    AssertionClockHistory& hist = hit->second;
+    const Bit4 prev = hist.has_prev ? hist.prev_bit : Bit4::kX;
+    hist.prev_bit = cur_bit;
+    hist.has_prev = true;
+    if (MatchesAssertionEdge(hist.edge, prev, cur_bit) &&
+        (hist.edge_times.empty() || hist.edge_times.back() != time)) {
+      if (hist.edge_times.size() >= kMaxClockHistoryEdges) {
+        hist.edge_times.pop_front();
+      }
+      hist.edge_times.push_back(time);
+    }
   }
 }
 
@@ -503,6 +606,9 @@ void VpiSession::Impl::OnValueChange(uint64_t time, uint32_t delta, SignalId sig
   if (prev_hook != nullptr) {
     prev_hook->OnValueChange(time, delta, sig, value, driver);
   }
+  if (has_vpi_assertion_cbs_) {
+    RecordAssertionClockEdge(time, sig, value);
+  }
   const auto sig_idx = static_cast<uint32_t>(sig.Index());
   if (sig_idx >= sig_vc_watchers.size() || sig_vc_watchers[sig_idx].empty()) {
     return;
@@ -612,7 +718,14 @@ void VpiSession::SetProductVersion(std::string version) {
 Result<sim::RunResult> VpiSession::Run() {
   ActiveVpiImpl() = impl_.get();
   impl_->FireReason(cbStartOfSimulation);
+  if (impl_->has_vpi_assertion_cbs_) {
+    impl_->FireAssertionSysEvent(cbAssertionSysInitialized);
+    impl_->FireAssertionSysEvent(cbAssertionSysStart);
+  }
   SVPP_ASSIGN_OR_RETURN(sim::RunResult res, impl_->kernel.Run());
+  if (impl_->has_vpi_assertion_cbs_) {
+    impl_->FireAssertionSysEvent(cbAssertionSysEnd);
+  }
   impl_->FireReason(cbEndOfSimulation);
   return res;
 }
@@ -645,6 +758,8 @@ void RetainVpiAbiSymbols() noexcept {
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_get_time);
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_register_cb);
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_remove_cb);
+  anchor ^= reinterpret_cast<uintptr_t>(&vpi_register_assertion_cb);
+  anchor ^= reinterpret_cast<uintptr_t>(&vpi_get_assertion_info);
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_control);
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_free_object);
   anchor ^= reinterpret_cast<uintptr_t>(&vpi_release_handle);

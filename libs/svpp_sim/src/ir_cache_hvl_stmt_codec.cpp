@@ -174,6 +174,12 @@ Status WriteHvlStmt(BinWriter& w, const ir::IrStmt& stmt) {
           for (const auto& tp : n.target_paths) {
             w.Str(tp);
           }
+        } else if constexpr (std::is_same_v<T, ir::HdlXmrOpIrStmt>) {
+          w.U8(41u);
+          w.U8(static_cast<uint8_t>(n.kind));
+          SVPP_RETURN_IF_ERROR(WriteExpr(w, n.arg0.get()));
+          SVPP_RETURN_IF_ERROR(WriteExpr(w, n.arg1.get()));
+          w.U32(n.caller_scope.raw);
         } else {
           return std::unexpected(
               Error::Make(ErrorCode::kUnsupportedConstruct, "unsupported IrStmt kind in IR cache"));
@@ -386,7 +392,7 @@ Result<ir::IrStmtPtr> ReadHvlStmt(BinReader& r, ir::IrStmtPtr st, uint8_t tag) {
     }
     case 40u: {
       ir::DumpControlIrStmt dc;
-      dc.kind = ReadEnum<ir::DumpControlIrStmt::Kind, ir::DumpControlIrStmt::Kind::kTrEnd>(r);
+      dc.kind = ReadEnum<ir::DumpControlIrStmt::Kind, ir::DumpControlIrStmt::Kind::kDumpAll>(r);
       SVPP_ASSIGN_OR_RETURN(dc.path_or_stream_expr, ReadExpr(r));
       SVPP_ASSIGN_OR_RETURN(dc.level_or_limit_or_id_expr, ReadExpr(r));
       SVPP_ASSIGN_OR_RETURN(dc.label_or_status_expr, ReadExpr(r));
@@ -399,6 +405,15 @@ Result<ir::IrStmtPtr> ReadHvlStmt(BinReader& r, ir::IrStmtPtr st, uint8_t tag) {
       st->node = std::move(dc);
       break;
     }
+    case 41u: {
+      ir::HdlXmrOpIrStmt xmr;
+      xmr.kind = ReadEnum<ir::HdlXmrOpIrStmt::Kind, ir::HdlXmrOpIrStmt::Kind::kMirrorForce>(r);
+      SVPP_ASSIGN_OR_RETURN(xmr.arg0, ReadExpr(r));
+      SVPP_ASSIGN_OR_RETURN(xmr.arg1, ReadExpr(r));
+      xmr.caller_scope = ScopeId(r.U32());
+      st->node = std::move(xmr);
+      break;
+    }
     default:
       return std::unexpected(Error::Make(ErrorCode::kIo, "unknown IrStmt tag in IR cache"));
   }
@@ -407,6 +422,9 @@ Result<ir::IrStmtPtr> ReadHvlStmt(BinReader& r, ir::IrStmtPtr st, uint8_t tag) {
   }
   return st;
 }
+
+Status WriteDpiArgExtra(BinWriter& w, const ir::SubprogramArgMeta& arg);
+Status ReadDpiArgExtra(BinReader& r, ir::SubprogramArgMeta& arg);
 
 Status WriteSubprogram(BinWriter& w, const ir::SimSubprogram& sub) {
   w.U32(sub.id);
@@ -442,6 +460,7 @@ Status WriteSubprogram(BinWriter& w, const ir::SimSubprogram& sub) {
     w.Bool(arg.is_shortreal);
     w.Bool(arg.is_open_array);
     w.U8(static_cast<uint8_t>(arg.dpi_type));
+    SVPP_RETURN_IF_ERROR(WriteDpiArgExtra(w, arg));
   }
   w.U32(static_cast<uint32_t>(sub.locals.size()));
   for (const auto& lm : sub.locals) {
@@ -476,7 +495,7 @@ Result<ir::SimSubprogram> ReadSubprogram(BinReader& r) {
   sub.dpi_c_name = r.Str();
   sub.dpi_scope = ScopeId(r.U32());
   sub.owner_scope = ScopeId(r.U32());
-  sub.return_dpi_type = ReadEnum<ir::DpiTypeKind, ir::DpiTypeKind::kBitScalar>(r);
+  sub.return_dpi_type = ReadEnum<ir::DpiTypeKind, kMaxDpiTypeKind>(r);
   SVPP_ASSIGN_OR_RETURN(const uint32_t na,
                         ReadCount(r, kMaxCacheElements, "invalid Subprogram args count"));
   sub.args.reserve(na);
@@ -492,7 +511,8 @@ Result<ir::SimSubprogram> ReadSubprogram(BinReader& r) {
     arg.is_real = r.Bool();
     arg.is_shortreal = r.Bool();
     arg.is_open_array = r.Bool();
-    arg.dpi_type = ReadEnum<ir::DpiTypeKind, ir::DpiTypeKind::kBitScalar>(r);
+    arg.dpi_type = ReadEnum<ir::DpiTypeKind, kMaxDpiTypeKind>(r);
+    SVPP_RETURN_IF_ERROR(ReadDpiArgExtra(r, arg));
     sub.args.push_back(std::move(arg));
   }
   SVPP_ASSIGN_OR_RETURN(const uint32_t nl,

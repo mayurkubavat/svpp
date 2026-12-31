@@ -685,6 +685,8 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
           ExecTimeSysTask(design, state, node, procs[pid.Index()].locals, now);
         } else if constexpr (std::is_same_v<T, ir::DumpControlIrStmt>) {
           ExecDumpControlStmt(design, state, node, procs[pid.Index()].locals, now);
+        } else if constexpr (std::is_same_v<T, ir::HdlXmrOpIrStmt>) {
+          ExecHdlXmrOpStmt(design, state, node, procs[pid.Index()].locals, now, pid);
         } else if constexpr (std::is_same_v<T, ir::TriggerEventIrStmt>) {
           uint32_t h = 0u;
           if (node.event_sig.IsValid()) {

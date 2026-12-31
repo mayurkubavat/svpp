@@ -157,6 +157,103 @@ struct XPropOptions {
   std::vector<std::string> exclude;  ///< Exclude instance path or module name globs.
 };
 
+/// @brief Deterministic `t = 0` initialization mode for uninitialized 4-state registers.
+enum class InitRegMode : uint8_t {
+  kNone = 0,  ///< Standard IEEE 1800-2023 `X` initialization (no override).
+  kZero,      ///< Replace uninitialized 4-state register `X` bits with known `0`.
+  kOne,       ///< Replace uninitialized 4-state register `X` bits with known `1`.
+  kRandom,    ///< Replace uninitialized 4-state register `X` bits via path-hashed SplitMix64 PRNG.
+};
+
+/// @brief Returns the canonical lowercase token name of an `InitRegMode`.
+/// @param mode Register initialization mode enumerator.
+/// @return Canonical token (`"none"`, `"0"`, `"1"`, or `"random"`).
+[[nodiscard]] constexpr std::string_view InitRegModeName(InitRegMode mode) noexcept {
+  switch (mode) {
+    case InitRegMode::kNone:
+      return "none";
+    case InitRegMode::kZero:
+      return "0";
+    case InitRegMode::kOne:
+      return "1";
+    case InitRegMode::kRandom:
+      return "random";
+  }
+  return "none";
+}
+
+/// @brief Parses a textual register initialization mode token into `InitRegMode`.
+/// @param s Mode string (`"0"`, `"1"`, `"random"`, `"none"`, `"noinit"`).
+/// @param allow_none When true, accepts `"none"`/`"noinit"`/`"off"`; when false, only `"0"`,
+///                   `"1"`, or `"random"`.
+/// @return Parsed `InitRegMode`, or `std::nullopt` if unrecognized.
+[[nodiscard]] inline std::optional<InitRegMode> ParseInitRegMode(std::string_view s,
+                                                                 bool allow_none = true) noexcept {
+  if (s == "0" || s == "zero" || s == "ZERO") {
+    return InitRegMode::kZero;
+  }
+  if (s == "1" || s == "one" || s == "ONE") {
+    return InitRegMode::kOne;
+  }
+  if (s == "random" || s == "RANDOM") {
+    return InitRegMode::kRandom;
+  }
+  if (allow_none &&
+      (s == "none" || s == "NONE" || s == "noinit" || s == "NOINIT" || s == "off" || s == "OFF")) {
+    return InitRegMode::kNone;
+  }
+  return std::nullopt;
+}
+
+/// @brief Scope-matching domain for a line-based `--initreg-config` rule.
+enum class InitRegRuleKind : uint8_t {
+  kInstance = 0,  ///< Hierarchical instance path prefix or glob (`instance <pat> <mode>`).
+  kModule,        ///< Enclosing scope definition module name (`module <name> <mode>`).
+  kTree,          ///< Recursive hierarchical subtree match (`tree <hier_path> <mode>`).
+};
+
+/// @brief Single scope-filtering rule governing deterministic 4-state register initialization.
+struct InitRegRule {
+  InitRegRuleKind kind = InitRegRuleKind::kInstance;  ///< Scope matching domain.
+  std::string pattern;                                ///< Instance path, glob, or module name.
+  InitRegMode mode = InitRegMode::kNone;              ///< Effective mode when rule matches.
+  uint32_t line = 0;                                  ///< 1-based source line number in config.
+};
+
+/// @brief Configuration for deterministic path-hashed 4-state register initialization at `t = 0`.
+struct InitRegConfig {
+  /// @brief Default register initialization mode (`kNone` preserves IEEE 1800 `X` init).
+  InitRegMode mode = InitRegMode::kNone;
+  /// @brief True when `mode` was explicitly configured (taking precedence over `+initreg+<mode>`).
+  bool mode_explicit = false;
+  /// @brief Deterministic 64-bit seed mixed with each signal's FNV-1a hashed hierarchical path.
+  uint64_t seed = 1u;
+  /// @brief True when `seed` was explicitly configured (taking precedence over `+initreg+seed+N`).
+  bool seed_explicit = false;
+  /// @brief Optional path to a line-based scope configuration file (`--initreg-config`).
+  std::optional<std::filesystem::path> config_path;
+  /// @brief Ordered scope-filtering rules evaluated after file rules (last matching rule wins).
+  std::vector<InitRegRule> rules;
+
+  /// @brief Returns true if any initialization mode, config file, or scope rule is configured.
+  /// @return True when register initialization may be active.
+  [[nodiscard]] bool Active() const noexcept {
+    return mode != InitRegMode::kNone || config_path.has_value() || !rules.empty();
+  }
+};
+
+/// @brief Parses a line-based `--initreg-config` text document into an `InitRegConfig`.
+/// @param text Raw configuration file text.
+/// @param virtual_name Display path used in syntax error diagnostics.
+/// @return Parsed `InitRegConfig`, or `ErrorCode::kInvalidOption` on malformed syntax.
+[[nodiscard]] Result<InitRegConfig> ParseInitRegConfigString(
+    std::string_view text, std::string_view virtual_name = "<initreg-config>");
+
+/// @brief Loads and parses a line-based `--initreg-config` file from disk.
+/// @param path Filesystem path to the register initialization configuration file.
+/// @return Parsed `InitRegConfig`, or `ErrorCode::kIo`/`ErrorCode::kInvalidOption` on failure.
+[[nodiscard]] Result<InitRegConfig> ParseInitRegConfigFile(const std::filesystem::path& path);
+
 /// @brief Default automatic HVL garbage-collection allocation threshold.
 inline constexpr uint32_t kDefaultHvlGcThreshold = 8192u;
 
@@ -190,6 +287,7 @@ struct RunOptions {
   uint32_t hvl_gc_threshold =
       kDefaultHvlGcThreshold;  ///< Trigger GC after N allocations (`0` = manual only).
   XPropOptions xprop;          ///< Runtime X-propagation configuration.
+  InitRegConfig initreg;       ///< Deterministic `t = 0` 4-state register initialization config.
   GlsTimingOptions gls;        ///< Gate-level timing, SDF, and waiver configuration.
   ProfileOptions profile;      ///< Profiler configuration (also via `+svpp_profile`).
   /// @brief Optional live output callback invoked on every `$display`, `$write`, `$strobe`,
@@ -233,10 +331,11 @@ enum class AssertionOutcome : uint8_t {
 
 /// @brief Structured assertion event emitted to `PhaseHook`, `RunResult`, and diagnostic consumers.
 struct AssertionEvent {
-  uint64_t time = 0;   ///< Simulation timestamp of the assertion event.
-  uint32_t cycle = 0;  ///< Clocking cycle counter for concurrent assertions.
-  std::string label;   ///< Assertion label or synthesized name.
-  std::string kind;    ///< Assertion directive kind (`"assert"`, `"assume"`, `"cover"`).
+  uint64_t time = 0;                   ///< Simulation timestamp of the assertion event.
+  uint32_t cycle = 0;                  ///< Clocking cycle counter for concurrent assertions.
+  ScopeId scope = ScopeId::Invalid();  ///< Enclosing instance scope of the assertion, if known.
+  std::string label;                   ///< Assertion label or synthesized name.
+  std::string kind;  ///< Assertion directive kind (`"assert"`, `"assume"`, `"cover"`).
   AssertionOutcome outcome = AssertionOutcome::kPass;  ///< Evaluation outcome.
   bool is_concurrent = false;    ///< True for concurrent SVA; false for immediate assertions.
   bool has_fail_action = false;  ///< True when an explicit `else` fail action block is present.
@@ -300,6 +399,18 @@ class PhaseHook {
   /// @param decision Structured branch decision metadata.
   virtual void OnBranchDecision(const BranchDecision& decision) { (void)decision; }
 
+  /// @brief Returns true iff this hook consumes vacuous concurrent assertion events
+  ///        (`AssertionOutcome::kVacuous`) even when `+svpp_trace_vacuous_asserts` is unset.
+  ///
+  /// Defaults to `false` so standard simulations incur zero allocation overhead for vacuous
+  /// evaluation ticks. VPI adapters override this to return `true` while a
+  /// `cbAssertionVacuousSuccess` callback is active; forwarding adapters delegate to their
+  /// chained hook.
+  ///
+  /// @return True when `Kernel` should dispatch vacuous `AssertionEvent` notifications to this
+  /// hook.
+  [[nodiscard]] virtual bool WantsVacuousAssertionEvents() const noexcept { return false; }
+
   /// @brief Called when an immediate or concurrent assertion emits an evaluation event.
   /// @param event Structured assertion event.
   virtual void OnAssertionEvent(const AssertionEvent& event) { (void)event; }
@@ -331,6 +442,17 @@ class PhaseHook {
     (void)time;
     (void)state;
   }
+};
+
+/// @brief Assertion control operation applied via `Kernel::ApplyAssertionControl`
+///        (IEEE 1800-2023 §20.11 and §39.5.2).
+enum class AssertionControlOp : uint8_t {
+  kLock,     ///< Locks assertion control state against subsequent control operations.
+  kUnlock,   ///< Unlocks assertion control state.
+  kEnable,   ///< Enables starting new assertion attempts (`$asserton` / `vpiAssertionEnable`).
+  kDisable,  ///< Disables starting new assertion attempts (`$assertoff` / `vpiAssertionDisable`).
+  kKill,     ///< Kills all active in-progress attempts (`$assertkill` / `vpiAssertionKill`).
+  kReset,    ///< Kills active attempts and restores enabled defaults (`vpiAssertionReset`).
 };
 
 /// @brief Per-assertion summary statistics (IEEE 1800-2023 §16.14.8 and §20.11).
@@ -377,31 +499,35 @@ struct RunResult {
   StopEvent stop_event;  ///< Detailed reason and location of simulation stop.
 };
 
-/// @brief Unpacked open-array descriptor marshaled across the `svpp_sim` <-> `svpp_dpi` boundary
-///        for IEEE 1800-2023 §35.5.6.1 `svOpenArrayHandle` arguments.
+/// @brief Unpacked open-array or fixed-array descriptor marshaled across the `svpp_sim` <->
+///        `svpp_dpi` boundary for IEEE 1800-2023 §35.5.6 arguments.
 struct DpiOpenArrayData {
-  std::vector<Logic4> elements;           ///< Flattened 4-state array elements.
+  std::vector<Logic4> elements;           ///< Flattened row-major 4-state array elements.
   std::vector<std::string> str_elements;  ///< String elements when `elem_dpi_type == kString`.
-  std::vector<ir::ArrayDimInfo> dims;     ///< Unpacked dimension bounds (`left`, `right`, `count`).
-  uint32_t elem_width = 32;               ///< Element bit-width.
-  bool elem_signed = true;                ///< Element signedness.
-  bool elem_four_state = false;           ///< True if elements use 4-state `logic` representation.
+  std::vector<std::pair<uint64_t, std::string>>
+      struct_strings;                  ///< Embedded strings keyed by `elem_idx*elem_width+lsb`.
+  std::vector<ir::ArrayDimInfo> dims;  ///< Unpacked dimension bounds (`left`, `right`, `count`).
+  uint32_t elem_width = 32;            ///< Element bit-width.
+  bool elem_signed = true;             ///< Element signedness.
+  bool elem_four_state = false;        ///< True if elements use 4-state `logic` representation.
   ir::DpiTypeKind elem_dpi_type = ir::DpiTypeKind::kInt32;  ///< DPI-C element type category.
 };
 
 /// @brief Value marshaled across the `svpp_sim` <-> `svpp_dpi` runtime boundary.
 ///
 /// Keeps `svpp_sim` decoupled from dynamic-loader and `svdpi.h` headers while
-/// preserving full 4-state vectors, strings, floating-point values, and open
-/// arrays.
+/// preserving full 4-state vectors, strings, floating-point values, unpacked
+/// structs, and open/fixed arrays.
 struct DpiArgVal {
-  Logic4 bits = Logic4::Zero(32, true);  ///< Integral or 4-state vector payload.
+  Logic4 bits = Logic4::Zero(32, true);  ///< Integral or 4-state vector/struct payload.
   std::string str;                       ///< String payload when `is_string` is true.
   double real_val = 0.0;                 ///< Floating-point payload when `is_real` is true.
   bool is_string = false;                ///< True when argument is a DPI `string`.
   bool is_real = false;                  ///< True when argument is a DPI `real`/`shortreal`.
   bool is_open_array = false;            ///< True when argument carries `open_array`.
-  DpiOpenArrayData open_array;           ///< Open-array descriptor and element storage.
+  DpiOpenArrayData open_array;           ///< Open-array or fixed-array descriptor and elements.
+  std::vector<std::pair<uint32_t, std::string>>
+      struct_strings;  ///< Embedded `string` field values keyed by SV bit LSB offset.
 };
 
 /// @brief Optional VPI-backed IEEE 1800.2-2020 §21 UVM HDL backdoor hook (implemented by
@@ -1062,6 +1188,21 @@ class Kernel {
   /// @brief Returns the accumulated per-assertion SVA coverage statistics for this kernel.
   /// @return Read-only span of `AssertionStats` entries collected during simulation.
   [[nodiscard]] std::span<const AssertionStats> GetAssertionStats() const noexcept;
+
+  /// @brief Applies an IEEE 1800-2023 §39.5.2 assertion control operation to a specific assertion
+  ///        or across all assertions in the simulation.
+  /// @param op Control operation (`kLock`, `kUnlock`, `kEnable`, `kDisable`, `kKill`, or `kReset`).
+  /// @param concurrent_idx Optional index into `SimDesign::assertions` targeting a single
+  ///                       concurrent assertion.
+  /// @param scope Optional enclosing `ScopeId` for targeting a specific immediate or deferred
+  ///              assertion (ignored when @p concurrent_idx is set).
+  /// @param label Optional assertion label for targeting a specific immediate or deferred
+  ///              assertion (when empty alongside invalid @p scope and unset @p concurrent_idx,
+  ///              applies system-wide to all assertions).
+  /// @return True if the control operation applied to a valid target or system-wide.
+  bool ApplyAssertionControl(AssertionControlOp op,
+                             std::optional<uint32_t> concurrent_idx = std::nullopt,
+                             ScopeId scope = ScopeId::Invalid(), std::string_view label = {});
 
   /// @brief Returns read-only access to the live dynamic `HvlHeap`.
   /// @return Const reference to `HvlHeap`.

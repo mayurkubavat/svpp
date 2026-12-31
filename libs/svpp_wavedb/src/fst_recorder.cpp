@@ -56,7 +56,8 @@ void FstRecorder::OnDumpControl(const sim::DumpControlEvent& event) {
     case sim::DumpControlEvent::Kind::kDumpLimit:
       writer_.SetDumpLimitBytes(event.limit_bytes);
       break;
-    case sim::DumpControlEvent::Kind::kDumpFlush: {
+    case sim::DumpControlEvent::Kind::kDumpFlush:
+    case sim::DumpControlEvent::Kind::kDumpAll: {
       const Status st = writer_.Flush();
       (void)st;
       break;

@@ -86,14 +86,17 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
       });
     }
     if (id->name == "$dumpvars" || id->name == "$dumpoff" || id->name == "$dumpon" ||
-        id->name == "$dumpflush") {
+        id->name == "$dumpflush" || id->name == "$dumpall" || id->name == "$fsdbDumpvars" ||
+        id->name == "$fsdbDumpoff" || id->name == "$fsdbDumpon" || id->name == "$fsdbDumpflush") {
       ir::DumpControlIrStmt dc;
-      if (id->name == "$dumpoff") {
+      if (id->name == "$dumpoff" || id->name == "$fsdbDumpoff") {
         dc.kind = ir::DumpControlIrStmt::Kind::kDumpOff;
-      } else if (id->name == "$dumpon") {
+      } else if (id->name == "$dumpon" || id->name == "$fsdbDumpon") {
         dc.kind = ir::DumpControlIrStmt::Kind::kDumpOn;
-      } else if (id->name == "$dumpflush") {
+      } else if (id->name == "$dumpflush" || id->name == "$fsdbDumpflush") {
         dc.kind = ir::DumpControlIrStmt::Kind::kDumpFlush;
+      } else if (id->name == "$dumpall") {
+        dc.kind = ir::DumpControlIrStmt::Kind::kDumpAll;
       } else {
         dc.kind = ir::DumpControlIrStmt::Kind::kDumpVars;
       }

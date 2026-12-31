@@ -7,6 +7,7 @@ add_library(svpp_vpi STATIC
   src/vpi_props.cpp
   src/vpi_abi.cpp
   src/vpi_delays.cpp
+  src/vpi_assertion.cpp
   src/vpi_checkpoint.cpp
   src/vpi_uvm_hdl.cpp
 )

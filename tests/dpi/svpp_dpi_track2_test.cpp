@@ -25,6 +25,7 @@
 
 #include "svpp/dpi/dpi.hpp"
 #include "svpp/frontend/lower.hpp"
+#include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
 
 namespace {
@@ -659,6 +660,513 @@ TEST(SvppDpiTrack2Test, StandardCExternExportViaCliSvLib) {
   ASSERT_TRUE(WIFEXITED(raw_rc)) << output;
   EXPECT_EQ(WEXITSTATUS(raw_rc), 0) << output;
   EXPECT_NE(output.find("CLI_EXT v=1 m=42 d=31 t=3"), std::string::npos) << output;
+}
+
+TEST(SvppDpiTrack2Test, UnpackedStructRecursiveCAbiOffsetofOracleAndIrCacheRoundTrip) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      typedef struct {
+        byte tag;
+        longint big;
+        shortint half;
+        logic [47:0] vec4;
+      } inner_s_t;
+
+      typedef struct {
+        byte b0;
+        real dbl;
+        string label;
+        inner_s_t inner;
+        shortint arr[2][2];
+        byte unsigned tail_flag;
+      } outer_s_t;
+
+      import "DPI-C" function int c_verify_unpacked_struct_abi(
+          input outer_s_t in_s, output outer_s_t out_s, inout outer_s_t io_s);
+
+      outer_s_t s_in, s_out, s_io;
+      int abi_sig;
+
+      initial begin
+        s_in.b0 = -17;
+        s_in.dbl = 3.25;
+        s_in.label = "hello_sv";
+        s_in.inner.tag = 42;
+        s_in.inner.big = 64'h1122_3344_5566_7788;
+        s_in.inner.half = -1234;
+        s_in.inner.vec4 = {16'hCAFE, 28'h0, 4'b01zx};
+        s_in.arr[0][0] = 10;
+        s_in.arr[0][1] = -20;
+        s_in.arr[1][0] = 30;
+        s_in.arr[1][1] = -40;
+        s_in.tail_flag = 8'hA5;
+
+        s_io.b0 = 10;
+        s_io.dbl = 2.0;
+        s_io.label = "io_init";
+        s_io.inner.tag = 1;
+        s_io.inner.big = 500;
+        s_io.inner.half = 7;
+        s_io.inner.vec4 = 48'h0;
+        s_io.arr[0][0] = 1; s_io.arr[0][1] = 2;
+        s_io.arr[1][0] = 3; s_io.arr[1][1] = 21;
+        s_io.tail_flag = 8'h0F;
+
+        abi_sig = c_verify_unpacked_struct_abi(s_in, s_out, s_io);
+        $display("STRUCT sig=%0d out_b0=%0d out_dbl=%0.2f out_lbl=%s out_tag=%0d out_big=%016h out_half=%0d out_vhi=%04h out_vlo=%b out_arr=%0d,%0d,%0d,%0d out_tf=%02h",
+                 abi_sig, s_out.b0, s_out.dbl, s_out.label, s_out.inner.tag,
+                 s_out.inner.big, s_out.inner.half, s_out.inner.vec4[47:32],
+                 s_out.inner.vec4[3:0], s_out.arr[0][0], s_out.arr[0][1],
+                 s_out.arr[1][0], s_out.arr[1][1], s_out.tail_flag);
+        $display("STRUCT_IO b0=%0d dbl=%0.2f lbl=%s big=%0d arr11=%0d tf=%02h",
+                 s_io.b0, s_io.dbl, s_io.label, s_io.inner.big, s_io.arr[1][1], s_io.tail_flag);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_unpacked_struct.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  // Verify `.ircache` round-trip preserves recursive `dpi_struct_fields` and `dpi_fixed_dims`.
+  const std::filesystem::path cache_path =
+      std::filesystem::temp_directory_path() /
+      ("svpp_dpi_struct_abi_" + std::to_string(static_cast<long>(::getpid())) + ".ircache");
+  auto saved = svpp::sim::SaveSimDesignCache(*design, cache_path, "dpi_struct_fp");
+  ASSERT_TRUE(saved.has_value()) << saved.error().Format();
+  auto reloaded = svpp::sim::LoadSimDesignCache(cache_path, "dpi_struct_fp");
+  std::error_code ec;
+  std::filesystem::remove(cache_path, ec);
+  ASSERT_TRUE(reloaded.has_value()) << reloaded.error().Format();
+
+  for (const svpp::ir::SimDesign* d : {&*design, &*reloaded}) {
+    svpp::sim::Kernel kernel(*d);
+    svpp::dpi::DpiRuntime dpi;
+    ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+    dpi.Attach(*d, kernel);
+
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("out_b0=99 out_dbl=-6.50 out_lbl=from_c_out out_tag=-5 "
+                                    "out_big=0102030405060708 out_half=2468 out_vhi=beef "
+                                    "out_vlo=xz10 out_arr=101,102,103,104 out_tf=5a"),
+              std::string::npos)
+        << res->stdout_text;
+    EXPECT_NE(
+        res->stdout_text.find("STRUCT_IO b0=13 dbl=3.25 lbl=from_c_io big=1500 arr11=42 tf=f0"),
+        std::string::npos)
+        << res->stdout_text;
+  }
+}
+
+TEST(SvppDpiTrack2Test, FixedArray2DAnd3DRoundTripModuleLocalsAndClassFields) {
+  constexpr std::string_view kSv = R"sv(
+    class ArrHolder;
+      bit [7:0] ca[4][4];
+      int cb[2][3];
+      logic [31:0] cc[2][2][2];
+
+      function void init();
+        for (int r = 0; r < 4; r++)
+          for (int c = 0; c < 4; c++)
+            ca[r][c] = r * 4 + c + 1;
+        for (int i = 0; i < 2; i++)
+          for (int j = 0; j < 2; j++)
+            for (int k = 0; k < 2; k++)
+              cc[i][j][k] = 100 + i * 4 + j * 2 + k;
+        cc[1][0][1] = 32'h0000_xz10;
+      endfunction
+    endclass
+
+    module top;
+      import "DPI-C" function int c_fixed_2d_bit8(
+          input bit [7:0] a[4][4], output int out_b[2][3]);
+      import "DPI-C" function void c_fixed_3d_logic32_inout(
+          inout logic [31:0] c[2][2][2]);
+
+      bit [7:0] ma[4][4];
+      int mb[2][3];
+      logic [31:0] mc[2][2][2];
+      int sm, sl, sc;
+
+      initial begin
+        bit [7:0] la[4][4];
+        int lb[2][3];
+        logic [31:0] lc[2][2][2];
+        automatic ArrHolder h = new();
+
+        for (int r = 0; r < 4; r++) begin
+          for (int c = 0; c < 4; c++) begin
+            ma[r][c] = r * 4 + c + 1;
+            la[r][c] = r * 4 + c + 1;
+          end
+        end
+        for (int i = 0; i < 2; i++) begin
+          for (int j = 0; j < 2; j++) begin
+            for (int k = 0; k < 2; k++) begin
+              mc[i][j][k] = 100 + i * 4 + j * 2 + k;
+              lc[i][j][k] = 100 + i * 4 + j * 2 + k;
+            end
+          end
+        end
+        mc[1][0][1] = 32'h0000_xz10;
+        lc[1][0][1] = 32'h0000_xz10;
+        h.init();
+
+        sm = c_fixed_2d_bit8(ma, mb);
+        sl = c_fixed_2d_bit8(la, lb);
+        sc = c_fixed_2d_bit8(h.ca, h.cb);
+
+        c_fixed_3d_logic32_inout(mc);
+        c_fixed_3d_logic32_inout(lc);
+        c_fixed_3d_logic32_inout(h.cc);
+
+        $display("FIX2D sm=%0d mb=%0d,%0d sl=%0d lb=%0d,%0d sc=%0d cb=%0d,%0d",
+                 sm, mb[0][0], mb[1][2], sl, lb[0][0], lb[1][2], sc, h.cb[0][0], h.cb[1][2]);
+        $display("FIX3D mc0=%0d mc7=%0d mcx=%b lc0=%0d lcx=%b cc0=%0d ccx=%b",
+                 mc[0][0][0], mc[1][1][1], mc[1][0][1][15:0],
+                 lc[0][0][0], lc[1][0][1][15:0],
+                 h.cc[0][0][0], h.cc[1][0][1][15:0]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_fixed_nd.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::dpi::DpiRuntime dpi;
+  ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+  dpi.Attach(*design, kernel);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // sum(1..16) = 136 (0x88 -> low nibble 8): out_b[0][0] = 108, out_b[1][2] = 228.
+  EXPECT_NE(res->stdout_text.find("FIX2D sm=136 mb=108,228 sl=136 lb=108,228 sc=136 cb=108,228"),
+            std::string::npos)
+      << res->stdout_text;
+  // c[0][0][0]: 100 + 10 + 0 = 110; c[1][1][1]: 107 + 10 + 7 = 124;
+  // c[1][0][1] low 16 bits: 16'hxz10 -> bit 0 flips 0->1 -> xxxxzzzz00010001!
+  EXPECT_NE(res->stdout_text.find("FIX3D mc0=110 mc7=124 mcx=xxxxzzzz00010001 "
+                                  "lc0=110 lcx=xxxxzzzz00010001 cc0=110 ccx=xxxxzzzz00010001"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppDpiTrack2Test, FortyArgumentDpiImportCall) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      import "DPI-C" function longint c_sum_40_args(
+          input int a0, input int a1, input int a2, input int a3, input int a4, input int a5,
+          input int a6, input int a7, input int a8, input int a9, input int a10, input int a11,
+          input int a12, input int a13, input int a14, input int a15, input int a16, input int a17,
+          input int a18, input int a19, input int a20, input int a21, input int a22, input int a23,
+          input int a24, input int a25, input int a26, input int a27, input int a28, input int a29,
+          input int a30, input int a31, input int a32, input int a33, input int a34, input int a35,
+          input real d0, input real d1, input longint l0, output int out_last);
+
+      longint total;
+      int last_v;
+      initial begin
+        total = c_sum_40_args(
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+            13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24,
+            25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36,
+            1.5, 2.25, 64'd1000000, last_v);
+        $display("ARGS40 total=%0d last=%0d", total, last_v);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_40args.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::dpi::DpiRuntime dpi;
+  ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+  dpi.Attach(*design, kernel);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // sum_{i=1..36} i^2 = 36*37*73/6 = 16206; + 15 + 225 + 1000000 = 1016446; last = 36*100 + 1 = 3601
+  EXPECT_NE(res->stdout_text.find("ARGS40 total=1016446 last=3601"), std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppDpiTrack2Test, AnnexIDisabledStateAnd2D3DScalarBitLogicOpenArrays) {
+  EXPECT_EQ(svIsDisabledState(), 0);
+  svAckDisabledState();
+  EXPECT_EQ(svIsDisabledState(), 0);
+
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      import "DPI-C" function int c_annex_i_2d_3d_scalar_oa(
+          inout bit b2[][], inout logic l2[][], inout bit b3[][][], inout logic l3[][][]);
+
+      bit b2[2][2];
+      logic l2[2][2];
+      bit b3[2][2][2];
+      logic l3[2][2][2];
+      int rc;
+
+      initial begin
+        b2[0][0] = 1'b1; b2[0][1] = 1'b0; b2[1][0] = 1'b0; b2[1][1] = 1'b1;
+        l2[0][0] = 1'b0; l2[0][1] = 1'b1; l2[1][0] = 1'bx; l2[1][1] = 1'bz;
+
+        b3[0][0][0] = 1'b1; b3[0][0][1] = 1'b0; b3[0][1][0] = 1'b1; b3[0][1][1] = 1'b0;
+        b3[1][0][0] = 1'b0; b3[1][0][1] = 1'b1; b3[1][1][0] = 1'b0; b3[1][1][1] = 1'b0;
+
+        l3[0][0][0] = 1'b1; l3[0][0][1] = 1'bx; l3[0][1][0] = 1'bz; l3[0][1][1] = 1'b0;
+        l3[1][0][0] = 1'b0; l3[1][0][1] = 1'b1; l3[1][1][0] = 1'bx; l3[1][1][1] = 1'bz;
+
+        rc = c_annex_i_2d_3d_scalar_oa(b2, l2, b3, l3);
+        $display("ANNEXI rc=%0d b2=%b%b%b%b l2=%b%b%b%b b3=%b%b l3=%b%b%b%b",
+                 rc, b2[0][0], b2[0][1], b2[1][0], b2[1][1],
+                 l2[0][0], l2[0][1], l2[1][0], l2[1][1],
+                 b3[0][0][0], b3[1][1][1],
+                 l3[0][0][0], l3[0][0][1], l3[0][1][0], l3[0][1][1]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_annex_i.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::dpi::DpiRuntime dpi;
+  ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+  dpi.Attach(*design, kernel);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // b2_ones=2, l2_known=2, b3_ones=3, l3_known=4 -> rc = 2234
+  EXPECT_NE(res->stdout_text.find("ANNEXI rc=2234 b2=0110 l2=10xz b3=01 l3=0xz1"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppDpiTrack2Test, HermeticWriteDpiExportStubFileCompilesWithHostCc) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      typedef struct {
+        byte a;
+        longint b;
+      } s_t;
+
+      export "DPI-C" c_exp_add = function sv_add;
+      function int sv_add(input int x, output logic [7:0] y, inout real z);
+        y = x[7:0];
+        z = z + 1.0;
+        return x + 1;
+      endfunction
+
+      export "DPI-C" c_exp_struct = function sv_struct_fn;
+      function void sv_struct_fn(input s_t s, output int m[2][2]);
+        m[0][0] = s.a;
+      endfunction
+
+      export "DPI-C" c_exp_task = task sv_task;
+      task sv_task(input string msg, output int done);
+        done = (msg.len() > 0) ? 1 : 0;
+      endtask
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_hermetic_stub.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const std::filesystem::path tmp_dir =
+      std::filesystem::temp_directory_path() /
+      ("svpp_hermetic_stub_" + std::to_string(static_cast<long>(::getpid())));
+  const std::filesystem::path stub_c = tmp_dir / "dpi_exports_stub.c";
+  const std::filesystem::path stub_o = tmp_dir / "dpi_exports_stub.o";
+
+  auto wst = svpp::dpi::WriteDpiExportStubFile(*design, stub_c);
+  ASSERT_TRUE(wst.has_value()) << wst.error().Format();
+  ASSERT_TRUE(std::filesystem::exists(stub_c));
+
+  std::ifstream ifs(stub_c);
+  const std::string src((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  EXPECT_NE(src.find("c_exp_add"), std::string::npos);
+  EXPECT_NE(src.find("c_exp_struct"), std::string::npos);
+  EXPECT_NE(src.find("c_exp_task"), std::string::npos);
+  EXPECT_NE(src.find("svpp_dpi_get_export_shim"), std::string::npos);
+  EXPECT_NE(src.find("SVPP_DPI_EXPORT_API"), std::string::npos);
+  EXPECT_NE(src.find("INCLUDED_SVDPI"), std::string::npos);
+
+  const std::string cmd = "cc -std=c11 -Wall -Wextra -Wpedantic -Werror -c '" + stub_c.string() +
+                          "' -o '" + stub_o.string() + "' 2>&1";
+  FILE* pipe = ::popen(cmd.c_str(), "r");
+  ASSERT_NE(pipe, nullptr);
+  std::string cc_out;
+  std::array<char, 256> buf{};
+  while (const size_t n = std::fread(buf.data(), 1, buf.size(), pipe)) {
+    cc_out.append(buf.data(), n);
+  }
+  const int raw_rc = ::pclose(pipe);
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+
+  ASSERT_TRUE(WIFEXITED(raw_rc)) << cc_out;
+  EXPECT_EQ(WEXITSTATUS(raw_rc), 0) << cc_out;
+}
+
+TEST(SvppDpiTrack2Test, ExportFixed2DArrayOutputAndInoutRoundTrip) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      export "DPI-C" function sv_fill_and_scale_2d;
+      function void sv_fill_and_scale_2d(output int out_m[2][3], inout int io_m[2][2]);
+        for (int r = 0; r < 2; r++)
+          for (int c = 0; c < 3; c++)
+            out_m[r][c] = (r + 1) * 100 + c * 10 + 7;
+        for (int r = 0; r < 2; r++)
+          for (int c = 0; c < 2; c++)
+            io_m[r][c] = io_m[r][c] * 2 + r + c;
+      endfunction
+
+      import "DPI-C" context function int c_call_export_fixed_2d();
+      int rc;
+      initial begin
+        rc = c_call_export_fixed_2d();
+        $display("EXP_FIX2D rc=%0d", rc);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_exp_fix2d.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::dpi::DpiRuntime dpi;
+  ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+  dpi.Attach(*design, kernel);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("EXP_FIX2D rc=436"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppDpiTrack2Test, ExportUnpackedStructWithStringsOutputAndInoutNoUaf) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      typedef struct {
+        int id;
+        string name;
+        string tag;
+      } str_rec_t;
+
+      export "DPI-C" function sv_fill_str_struct;
+      function void sv_fill_str_struct(output str_rec_t out_s, inout str_rec_t io_s);
+        out_s.id = 42;
+        out_s.name = "sv_out_alpha_long_string_no_sso";
+        out_s.tag = "sv_out_beta_long_string_no_sso";
+        io_s.id = io_s.id + 10;
+        io_s.name = {io_s.name, "_updated_by_sv_long"};
+        io_s.tag = {io_s.tag, "_suffix_long_heap_alloc"};
+      endfunction
+
+      import "DPI-C" context function int c_call_export_struct_strings();
+      int rc;
+      initial begin
+        rc = c_call_export_struct_strings();
+        $display("EXP_STR_STRUCT rc=%0d", rc);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_exp_str_struct.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::dpi::DpiRuntime dpi;
+  ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+  dpi.Attach(*design, kernel);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("EXP_STR_STRUCT rc=59"), std::string::npos) << res->stdout_text;
+}
+
+TEST(SvppDpiTrack2Test, DisabledExportDpiTaskReturnsOneAndSetsDisabledState) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      import "DPI-C" context task c_import_calls_disabled_export_task();
+      import "DPI-C" function int c_query_disable_task_results(
+          output int rc, output int before_ack, output int after_ack);
+
+      export "DPI-C" task sv_blocking_export_task;
+      task sv_blocking_export_task();
+        #20;
+      endtask
+
+      int ok, rc, before_ack, after_ack;
+
+      initial begin : blk_disable_dpi
+        c_import_calls_disabled_export_task();
+      end
+
+      initial begin
+        #5;
+        disable blk_disable_dpi;
+        #2;
+        ok = c_query_disable_task_results(rc, before_ack, after_ack);
+        $display("DISABLE_DPI ok=%0d rc=%0d before=%0d after=%0d t=%0t",
+                 ok, rc, before_ack, after_ack, $time);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_disable_export_task.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::dpi::DpiRuntime dpi;
+  ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+  dpi.Attach(*design, kernel);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("DISABLE_DPI ok=1 rc=1 before=1 after=0 t=7"), std::string::npos)
+      << res->stdout_text;
+}
+
+TEST(SvppDpiTrack2Test, EmptyStructOpenArrayGetArrayPtrIsNull) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      typedef struct {
+        int a;
+        byte b;
+      } pair_s_t;
+
+      import "DPI-C" function int c_check_empty_struct_open_array(input pair_s_t arr[]);
+      pair_s_t empty_arr[];
+      int is_null;
+      initial begin
+        is_null = c_check_empty_struct_open_array(empty_arr);
+        $display("EMPTY_SOA_NULL=%0d", is_null);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_empty_soa.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::dpi::DpiRuntime dpi;
+  ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+  dpi.Attach(*design, kernel);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("EMPTY_SOA_NULL=1"), std::string::npos) << res->stdout_text;
 }
 
 #endif

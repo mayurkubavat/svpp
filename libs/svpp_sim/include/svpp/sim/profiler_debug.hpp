@@ -43,6 +43,7 @@ struct DumpControlEvent {
     kDumpOn,        ///< `$dumpon` resumed waveform value recording.
     kDumpLimit,     ///< `$dumplimit(bytes)` configured a hard output byte limit.
     kDumpFlush,     ///< `$dumpflush` requested flushing buffered waveform data to disk.
+    kDumpAll,       ///< `$dumpall` requested a full checkpoint of current dumped values.
   };
 
   Kind kind = Kind::kDumpVars;       ///< Dump control operation kind.

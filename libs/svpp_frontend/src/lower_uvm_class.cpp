@@ -704,7 +704,8 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
                                 ? uinfo.fm_udims[1].queue_capacity
                                 : InnerQueueCapacity(f.type, f.unpacked_dims, std::nullopt);
   sig.fixed_array_size = fixed_arr_sz, sig.fixed_array_lo = fixed_arr_lo;
-  sig.fixed_array_descending = fixed_arr_desc, sig.init_val = std::move(init_val);
+  sig.fixed_array_descending = fixed_arr_desc, sig.has_explicit_init = (f.init != nullptr),
+  sig.init_val = std::move(init_val);
   sig.struct_fields = InternStructFields(frt.struct_fields);
   sig.embedded_handle_offsets = std::move(emb_offs);
   sig.embedded_handle_kinds = std::move(emb_kinds), sig.loc = f.loc;

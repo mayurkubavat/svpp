@@ -166,6 +166,7 @@ void WriteSignal(BinWriter& w, const ir::SimSignal& s, ir::OptionalU32 struct_la
   w.Bool(s.is_port);
   w.Bool(s.is_input_port);
   w.Bool(s.is_inout);
+  w.Bool(s.has_explicit_init);
   w.Logic(s.init_val);
   w.U32(s.backing_net.raw);
   w.Loc(s.loc);
@@ -220,6 +221,7 @@ Result<ir::SimSignal> ReadSignal(BinReader& r, std::span<const SharedStructField
   s.is_port = r.Bool();
   s.is_input_port = r.Bool();
   s.is_inout = r.Bool();
+  s.has_explicit_init = r.Bool();
   s.init_val = r.Logic();
   s.backing_net = NetId(r.U32());
   s.loc = r.Loc();
@@ -671,6 +673,106 @@ Result<ir::SimClockingBlock> ReadClockingBlock(BinReader& r) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "truncated SimClockingBlock in IR cache"));
   }
   return cb;
+}
+
+namespace {
+
+Status WriteDpiStructField(BinWriter& w, const ir::DpiStructFieldLayout& f) {
+  WriteDepthGuard dg{w};
+  if (w.depth > kMaxCacheDepth) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, "DPI struct field nesting exceeds IR cache depth limit"));
+  }
+  w.Str(f.name);
+  w.U8(static_cast<uint8_t>(f.dpi_type));
+  w.U32(f.sv_lsb_offset);
+  w.U32(f.width);
+  w.Bool(f.is_signed);
+  w.Bool(f.four_state);
+  w.U32(static_cast<uint32_t>(f.unpacked_dims.size()));
+  for (const ir::ArrayDimInfo& d : f.unpacked_dims) {
+    w.I32(d.left);
+    w.I32(d.right);
+    w.U32(d.count);
+  }
+  w.U32(static_cast<uint32_t>(f.fields.size()));
+  for (const ir::DpiStructFieldLayout& sub : f.fields) {
+    SVPP_RETURN_IF_ERROR(WriteDpiStructField(w, sub));
+  }
+  return OkStatus();
+}
+
+Result<ir::DpiStructFieldLayout> ReadDpiStructField(BinReader& r) {
+  ReadDepthGuard dg{r};
+  if (r.depth > kMaxCacheDepth) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, "DPI struct field nesting exceeds IR cache depth limit"));
+  }
+  ir::DpiStructFieldLayout f;
+  f.name = r.Str();
+  f.dpi_type = ReadEnum<ir::DpiTypeKind, kMaxDpiTypeKind>(r);
+  f.sv_lsb_offset = r.U32();
+  f.width = r.U32();
+  f.is_signed = r.Bool();
+  f.four_state = r.Bool();
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nd,
+                        ReadCount(r, kMaxCacheElements, "invalid DPI struct field dims"));
+  f.unpacked_dims.reserve(nd);
+  for (uint32_t i = 0; i < nd && r.ok; ++i) {
+    ir::ArrayDimInfo d;
+    d.left = r.I32();
+    d.right = r.I32();
+    d.count = r.U32();
+    f.unpacked_dims.push_back(d);
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nf,
+                        ReadCount(r, kMaxCacheElements, "invalid DPI struct sub-fields"));
+  f.fields.reserve(nf);
+  for (uint32_t i = 0; i < nf && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto sub, ReadDpiStructField(r));
+    f.fields.push_back(std::move(sub));
+  }
+  if (!r.ok) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "truncated DpiStructFieldLayout"));
+  }
+  return f;
+}
+
+}  // namespace
+
+Status WriteDpiArgExtra(BinWriter& w, const ir::SubprogramArgMeta& arg) {
+  w.U32(static_cast<uint32_t>(arg.dpi_fixed_dims.size()));
+  for (const ir::ArrayDimInfo& d : arg.dpi_fixed_dims) {
+    w.I32(d.left);
+    w.I32(d.right);
+    w.U32(d.count);
+  }
+  w.U32(static_cast<uint32_t>(arg.dpi_struct_fields.size()));
+  for (const ir::DpiStructFieldLayout& f : arg.dpi_struct_fields) {
+    SVPP_RETURN_IF_ERROR(WriteDpiStructField(w, f));
+  }
+  return OkStatus();
+}
+
+Status ReadDpiArgExtra(BinReader& r, ir::SubprogramArgMeta& arg) {
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nd,
+                        ReadCount(r, kMaxCacheElements, "invalid DPI arg fixed dims"));
+  arg.dpi_fixed_dims.reserve(nd);
+  for (uint32_t i = 0; i < nd && r.ok; ++i) {
+    ir::ArrayDimInfo d;
+    d.left = r.I32();
+    d.right = r.I32();
+    d.count = r.U32();
+    arg.dpi_fixed_dims.push_back(d);
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nf,
+                        ReadCount(r, kMaxCacheElements, "invalid DPI arg struct fields"));
+  arg.dpi_struct_fields.reserve(nf);
+  for (uint32_t i = 0; i < nf && r.ok; ++i) {
+    SVPP_ASSIGN_OR_RETURN(auto f, ReadDpiStructField(r));
+    arg.dpi_struct_fields.push_back(std::move(f));
+  }
+  return OkStatus();
 }
 
 }  // namespace svpp::sim::ir_cache_detail

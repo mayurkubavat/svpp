@@ -20,165 +20,43 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "kernel_internal.hpp"
 
 namespace svpp::sim {
 
-bool Kernel::Impl::MarshalDpiOpenArrayIn(const ir::SimDesign& design, const StateBuffer& state,
-                                         const ir::SubprogramArgMeta& meta,
-                                         const ir::IrExpr& arg_expr,
-                                         const std::vector<Logic4>& caller_locals, uint64_t now,
-                                         uint32_t rec_depth, DpiArgVal& out_val) {
-  out_val.is_open_array = true;
-  DpiOpenArrayData& oa = out_val.open_array;
-  oa.elem_width = meta.width;
-  oa.elem_signed = meta.is_signed;
-  oa.elem_four_state = meta.four_state;
-  oa.elem_dpi_type = meta.dpi_type;
-  oa.elements.clear();
-  oa.str_elements.clear();
-  oa.dims.clear();
+namespace detail {
+void CollectDpiStructStrings(const std::vector<ir::DpiStructFieldLayout>& fields,
+                             const Logic4& bits, uint32_t base_lsb,
+                             std::vector<std::pair<uint32_t, std::string>>& out,
+                             const std::function<std::string(uint64_t)>& lookup);
+void CollectDpiStructElementStrings(const std::vector<ir::DpiStructFieldLayout>& fields,
+                                    const Logic4& bits, uint32_t base_lsb, uint64_t key_base,
+                                    std::vector<std::pair<uint64_t, std::string>>& out,
+                                    const std::function<std::string(uint64_t)>& lookup);
+void PatchDpiStructStrings(Logic4& bits, const std::vector<std::pair<uint32_t, std::string>>& strs,
+                           const std::function<uint64_t(std::string_view)>& intern);
+void DiscoverDpiNestedDynDims(const HvlHeap& heap, uint32_t handle,
+                              std::vector<ir::ArrayDimInfo>& out_dims);
+uint32_t AllocDpiNestedDynArray(HvlHeap& heap, size_t dim_idx,
+                                const std::vector<ir::ArrayDimInfo>& dims,
+                                const DpiOpenArrayData& oa, bool is_str);
+void FlattenDpiNestedDynArray(const HvlHeap& heap, uint32_t handle, size_t dim_idx,
+                              const std::vector<ir::ArrayDimInfo>& dims, bool read_values,
+                              DpiOpenArrayData& oa);
+void WritebackDpiNestedDynArray(HvlHeap& heap, uint32_t handle, size_t dim_idx,
+                                const std::vector<ir::ArrayDimInfo>& dims,
+                                const ir::SubprogramArgMeta& meta, const DpiOpenArrayData& oa,
+                                size_t& cursor,
+                                const std::function<uint64_t(std::string_view)>& intern);
+}  // namespace detail
 
-  // Case 1: Fixed unpacked array (`SimArray`) passed by bare identifier (`ArrayReadExpr` with no
-  // indices).
-  if (const auto* aread = std::get_if<ir::ArrayReadExpr>(&arg_expr.node);
-      aread != nullptr && aread->indices.empty() && aread->array.IsValid() &&
-      aread->array.Index() < design.arrays.size()) {
-    const ir::SimArray& arr = design.arrays[aread->array.Index()];
-    oa.dims = arr.dims;
-    oa.elem_width = arr.elem_width;
-    oa.elem_signed = arr.elem_signed;
-    oa.elem_four_state = arr.elem_four_state;
-    oa.elements.reserve(arr.total_elems);
-    for (uint32_t idx = 0; idx < arr.total_elems; ++idx) {
-      if (meta.dir == ir::ArgDir::kOutput) {
-        oa.elements.push_back(arr.elem_four_state ? Logic4::AllX(arr.elem_width, arr.elem_signed)
-                                                  : Logic4::Zero(arr.elem_width, arr.elem_signed));
-      } else {
-        oa.elements.push_back(ReadArrayElemWithOverlay(state, aread->array, idx)
-                                  .value_or(arr.elem_four_state
-                                                ? Logic4::AllX(arr.elem_width, arr.elem_signed)
-                                                : Logic4::Zero(arr.elem_width, arr.elem_signed)));
-      }
-    }
-    return true;
-  }
-
-  // Case 2: Dynamic array (`HvlKind::kDynArray`) stored in `HvlHeap` via signal or local slot.
-  bool is_dyn = false;
-  if (const auto* sread = std::get_if<ir::SignalReadExpr>(&arg_expr.node);
-      sread != nullptr && sread->signal.IsValid() &&
-      sread->signal.Index() < design.signals.size()) {
-    const ir::SimSignal& sig = design.signals[sread->signal.Index()];
-    if (sig.hvl_kind == ir::HvlKind::kDynArray) {
-      is_dyn = true;
-      oa.elem_width = sig.hvl_elem_width;
-      oa.elem_signed = sig.hvl_elem_signed;
-    }
-  } else if (const auto* lread = std::get_if<ir::LocalReadExpr>(&arg_expr.node);
-             lread != nullptr && current_local_metas_ != nullptr &&
-             lread->slot < current_local_metas_->size()) {
-    const ir::LocalSlotMeta& lm = (*current_local_metas_)[lread->slot];
-    if (lm.hvl_kind == ir::HvlKind::kDynArray) {
-      is_dyn = true;
-      oa.elem_width = lm.hvl_elem_width;
-      oa.elem_signed = lm.hvl_elem_signed;
-    }
-  }
-
-  if (is_dyn) {
-    const EvalVal hv = EvalExpr(design, state, arg_expr, caller_locals, now, rec_depth + 1, 64);
-    const auto handle = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
-    if (const DynArraySlot* slot = hvl_heap.GetDynArray(handle); slot != nullptr) {
-      const auto n = static_cast<uint32_t>(slot->elems.size());
-      oa.dims.push_back(ir::ArrayDimInfo{
-          .left = 0,
-          .right = (n > 0u) ? static_cast<int32_t>(n - 1u) : -1,
-          .count = n,
-      });
-      const bool is_str_arr = slot->elem_string || oa.elem_dpi_type == ir::DpiTypeKind::kString;
-      if (is_str_arr) {
-        oa.elem_dpi_type = ir::DpiTypeKind::kString;
-        oa.str_elements.reserve(n);
-        oa.elements.reserve(n);
-        for (uint32_t idx = 0; idx < n; ++idx) {
-          oa.str_elements.push_back(
-              (meta.dir == ir::ArgDir::kOutput)
-                  ? std::string{}
-                  : (slot->elems[idx].is_string ? slot->elems[idx].str : std::string{}));
-          oa.elements.push_back(Logic4::Zero(1, false));
-        }
-      } else {
-        oa.elements.reserve(n);
-        for (uint32_t idx = 0; idx < n; ++idx) {
-          oa.elements.push_back(slot->elems[idx].bits.Resize(oa.elem_width, oa.elem_signed));
-        }
-      }
-      return true;
-    }
-    oa.dims.push_back(ir::ArrayDimInfo{.left = 0, .right = -1, .count = 0});
-    return true;
-  }
-
-  return false;
-}
-
-void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuffer& mut_state,
-                                          const ir::SubprogramArgMeta& meta, const ir::IrLvalue& lv,
-                                          const std::vector<Logic4>& caller_locals,
-                                          const DpiArgVal& in_val) {
-  if (meta.dir == ir::ArgDir::kInput || !in_val.is_open_array) {
-    return;
-  }
-  const DpiOpenArrayData& oa = in_val.open_array;
-
-  // Case 1: Fixed unpacked `SimArray` target.
-  if (const auto* alv = ir::GetBoxedIf<ir::ArrayLval>(lv.target);
-      alv != nullptr && alv->indices.empty() && alv->array.IsValid() &&
-      alv->array.Index() < design.arrays.size()) {
-    const ir::SimArray& arr = design.arrays[alv->array.Index()];
-    const uint32_t n =
-        std::min<uint32_t>(arr.total_elems, static_cast<uint32_t>(oa.elements.size()));
-    for (uint32_t idx = 0; idx < n; ++idx) {
-      CommitArrayWrite(mut_state, alv->array, idx,
-                       oa.elements[idx].Resize(arr.elem_width, arr.elem_signed));
-    }
-    return;
-  }
-
-  // Case 2: Dynamic array handle target (signal or local).
-  uint32_t handle = 0;
-  if (const auto* slv = std::get_if<ir::SignalLval>(&lv.target);
-      slv != nullptr && slv->signal.IsValid() && slv->signal.Index() < design.signals.size() &&
-      design.signals[slv->signal.Index()].hvl_kind == ir::HvlKind::kDynArray) {
-    if (const auto cur = ReadEffectiveSignal(mut_state, slv->signal); cur.has_value()) {
-      handle = static_cast<uint32_t>(cur->ToU64().value_or(0));
-    }
-  } else if (const auto* llv = std::get_if<ir::LocalLval>(&lv.target);
-             llv != nullptr && lv.hvl_kind == ir::HvlKind::kDynArray &&
-             llv->slot < caller_locals.size()) {
-    handle = static_cast<uint32_t>(caller_locals[llv->slot].ToU64().value_or(0));
-  }
-
-  if (handle != 0u) {
-    if (DynArraySlot* slot = hvl_heap.GetDynArray(handle); slot != nullptr) {
-      if (slot->elem_string || oa.elem_dpi_type == ir::DpiTypeKind::kString) {
-        const size_t n = std::min(slot->elems.size(), oa.str_elements.size());
-        for (size_t idx = 0; idx < n; ++idx) {
-          slot->elems[idx] = HvlValue::FromString(oa.str_elements[idx]);
-        }
-      } else {
-        const size_t n = std::min(slot->elems.size(), oa.elements.size());
-        for (size_t idx = 0; idx < n; ++idx) {
-          slot->elems[idx] =
-              HvlValue::FromLogic(oa.elements[idx].Resize(slot->elem_width, slot->elem_signed));
-        }
-      }
-    }
-  }
-}
+// `MarshalDpiOpenArrayIn` and `MarshalDpiOpenArrayOut` are implemented in `kernel_dpi_call.cpp`.
 
 Result<Logic4> Kernel::InvokeSubprogramFull(uint32_t subprogram_id, std::vector<Logic4>& args) {
   if (subprogram_id >= design_.subprograms.size()) {
@@ -337,27 +215,29 @@ Result<DpiArgVal> Kernel::InvokeSubprogramDpi(uint32_t subprogram_id,
     if (slot >= flocs.size()) {
       continue;
     }
-    if (sub.args[i].is_open_array && args[i].is_open_array && slot < sub.locals.size() &&
+    const bool arg_is_arr = sub.args[i].is_open_array || !sub.args[i].dpi_fixed_dims.empty();
+    if (arg_is_arr && args[i].is_open_array && slot < sub.locals.size() &&
         sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray) {
       const DpiOpenArrayData& oa = args[i].open_array;
       const bool is_str =
           (oa.elem_dpi_type == ir::DpiTypeKind::kString) || sub.locals[slot].hvl_elem_is_string;
-      const size_t cnt =
-          is_str && !oa.str_elements.empty() ? oa.str_elements.size() : oa.elements.size();
-      const uint32_t dh =
-          impl_->hvl_heap.AllocDynArray(std::max<uint32_t>(1u, oa.elem_width), oa.elem_signed,
-                                        is_str, static_cast<uint32_t>(cnt), oa.elem_four_state);
-      if (DynArraySlot* ds = impl_->hvl_heap.GetDynArray(dh);
-          ds != nullptr && sub.args[i].dir != ir::ArgDir::kOutput) {
-        for (size_t idx = 0; idx < cnt && idx < ds->elems.size(); ++idx) {
-          if (is_str) {
-            ds->elems[idx] = HvlValue::FromString(
-                idx < oa.str_elements.size() ? oa.str_elements[idx] : std::string{});
-          } else {
-            ds->elems[idx] =
-                HvlValue::FromLogic(oa.elements[idx].Resize(ds->elem_width, ds->elem_signed));
-          }
-        }
+      std::vector<ir::ArrayDimInfo> dims =
+          !oa.dims.empty() ? oa.dims : sub.args[i].dpi_fixed_dims;
+      if (dims.empty()) {
+        const size_t cnt =
+            is_str && !oa.str_elements.empty() ? oa.str_elements.size() : oa.elements.size();
+        dims.push_back(ir::ArrayDimInfo{
+            .left = 0,
+            .right = (cnt == 0u) ? -1 : static_cast<int32_t>(cnt - 1u),
+            .count = static_cast<uint32_t>(cnt),
+        });
+      }
+      const uint32_t dh = detail::AllocDpiNestedDynArray(impl_->hvl_heap, 0u, dims, oa, is_str);
+      if (dh != 0u && sub.args[i].dir != ir::ArgDir::kOutput) {
+        size_t cursor = 0u;
+        auto intern_fn = [&](std::string_view sv) { return impl_->InternLocalString(sv); };
+        detail::WritebackDpiNestedDynArray(impl_->hvl_heap, dh, 0u, dims, sub.args[i], oa, cursor,
+                                           intern_fn);
       }
       flocs[slot] = Logic4::FromU64(64u, dh, false);
       continue;
@@ -376,6 +256,12 @@ Result<DpiArgVal> Kernel::InvokeSubprogramDpi(uint32_t subprogram_id,
       flocs[slot] = Logic4::FromU64(64u, std::bit_cast<uint64_t>(rv), false);
     } else {
       flocs[slot] = args[i].bits.Resize(sub.args[i].width, sub.args[i].is_signed);
+      if (sub.args[i].dpi_type == ir::DpiTypeKind::kUnpackedStruct &&
+          !args[i].struct_strings.empty()) {
+        detail::PatchDpiStructStrings(
+            flocs[slot], args[i].struct_strings,
+            [&](std::string_view sv) { return impl_->InternLocalString(sv); });
+      }
     }
   }
 
@@ -443,20 +329,27 @@ Result<DpiArgVal> Kernel::InvokeSubprogramDpi(uint32_t subprogram_id,
     if (slot >= flocs.size()) {
       continue;
     }
-    if (sub.args[i].is_open_array && args[i].is_open_array && slot < sub.locals.size() &&
+    const bool arg_is_arr = sub.args[i].is_open_array || !sub.args[i].dpi_fixed_dims.empty();
+    if (arg_is_arr && args[i].is_open_array && slot < sub.locals.size() &&
         sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray) {
       const auto dh = static_cast<uint32_t>(flocs[slot].ToU64().value_or(0));
-      if (const DynArraySlot* ds = impl_->hvl_heap.GetDynArray(dh); ds != nullptr) {
-        DpiOpenArrayData& oa = args[i].open_array;
-        if (ds->elem_string || oa.elem_dpi_type == ir::DpiTypeKind::kString) {
-          oa.str_elements.resize(ds->elems.size());
-          for (size_t idx = 0; idx < ds->elems.size(); ++idx) {
-            oa.str_elements[idx] = ds->elems[idx].is_string ? ds->elems[idx].str : std::string{};
-          }
-        } else {
-          oa.elements.resize(ds->elems.size());
-          for (size_t idx = 0; idx < ds->elems.size(); ++idx) {
-            oa.elements[idx] = ds->elems[idx].bits.Resize(oa.elem_width, oa.elem_signed);
+      DpiOpenArrayData& oa = args[i].open_array;
+      if (oa.dims.empty()) oa.dims = sub.args[i].dpi_fixed_dims;
+      if (oa.dims.empty() && dh != 0u) detail::DiscoverDpiNestedDynDims(impl_->hvl_heap, dh, oa.dims);
+      if (oa.elem_width == 0u) oa.elem_width = std::max<uint32_t>(1u, sub.args[i].width);
+      oa.elements.clear();
+      oa.str_elements.clear();
+      oa.struct_strings.clear();
+      if (dh != 0u && !oa.dims.empty()) {
+        detail::FlattenDpiNestedDynArray(impl_->hvl_heap, dh, 0u, oa.dims, /*read_values=*/true,
+                                         oa);
+        if (sub.args[i].dpi_type == ir::DpiTypeKind::kUnpackedStruct &&
+            !sub.args[i].dpi_struct_fields.empty()) {
+          auto lookup_fn = [&](uint64_t sid) { return impl_->LookupLocalString(sid); };
+          for (size_t idx = 0u; idx < oa.elements.size(); ++idx) {
+            detail::CollectDpiStructElementStrings(sub.args[i].dpi_struct_fields, oa.elements[idx],
+                                                   0u, static_cast<uint64_t>(idx) * oa.elem_width,
+                                                   oa.struct_strings, lookup_fn);
           }
         }
       }
@@ -472,6 +365,13 @@ Result<DpiArgVal> Kernel::InvokeSubprogramDpi(uint32_t subprogram_id,
       args[i].bits = flocs[slot].Resize(64, false);
     } else {
       args[i].bits = flocs[slot].Resize(sub.args[i].width, sub.args[i].is_signed);
+      args[i].struct_strings.clear();
+      if (sub.args[i].dpi_type == ir::DpiTypeKind::kUnpackedStruct &&
+          !sub.args[i].dpi_struct_fields.empty()) {
+        detail::CollectDpiStructStrings(
+            sub.args[i].dpi_struct_fields, args[i].bits, 0u, args[i].struct_strings,
+            [&](uint64_t sid) { return impl_->LookupLocalString(sid); });
+      }
     }
   }
 
@@ -503,6 +403,8 @@ namespace {
 
 [[nodiscard]] constexpr bool IsTwoStateDpiIntegralType(ir::DpiTypeKind kind) noexcept {
   switch (kind) {
+    case ir::DpiTypeKind::kInt8:
+    case ir::DpiTypeKind::kInt16:
     case ir::DpiTypeKind::kInt32:
     case ir::DpiTypeKind::kUint32:
     case ir::DpiTypeKind::kInt64:
@@ -516,6 +418,7 @@ namespace {
     case ir::DpiTypeKind::kLogicVec:
     case ir::DpiTypeKind::kChandle:
     case ir::DpiTypeKind::kLogicScalar:
+    case ir::DpiTypeKind::kUnpackedStruct:
       return false;
   }
   return false;
@@ -542,7 +445,8 @@ std::vector<DpiArgVal> Kernel::Impl::BuildDpiCallArgs(
     const bool arg_is_real = sub.args[i].is_real ||
                              sub.args[i].dpi_type == ir::DpiTypeKind::kReal ||
                              sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal;
-    if (sub.args[i].is_open_array && i < args.size()) {
+    const bool arg_is_arr = sub.args[i].is_open_array || !sub.args[i].dpi_fixed_dims.empty();
+    if (arg_is_arr && i < args.size()) {
       (void)MarshalDpiOpenArrayIn(design, state, sub.args[i], *args[i], caller_locals, now,
                                   rec_depth, dv);
       if (warn_two_state_inputs && sub.args[i].dir != ir::ArgDir::kOutput &&
@@ -569,6 +473,12 @@ std::vector<DpiArgVal> Kernel::Impl::BuildDpiCallArgs(
       }
       dv.bits = dv.is_real ? Logic4::FromU64(64, std::bit_cast<uint64_t>(dv.real_val), false)
                            : av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
+      if (sub.args[i].dpi_type == ir::DpiTypeKind::kUnpackedStruct &&
+          !sub.args[i].dpi_struct_fields.empty()) {
+        detail::CollectDpiStructStrings(sub.args[i].dpi_struct_fields, dv.bits, 0u,
+                                        dv.struct_strings,
+                                        [&](uint64_t sid) { return LookupLocalString(sid); });
+      }
     } else {
       dv.is_string = (sub.args[i].dpi_type == ir::DpiTypeKind::kString);
       dv.is_real = arg_is_real;
@@ -604,7 +514,8 @@ void Kernel::Impl::WritebackDpiCallOutputs(
     if (sub.args[i].dir == ir::ArgDir::kInput || !lv.has_value()) {
       continue;
     }
-    if (sub.args[i].is_open_array && dpi_args[i].is_open_array) {
+    const bool arg_is_arr = sub.args[i].is_open_array || !sub.args[i].dpi_fixed_dims.empty();
+    if (arg_is_arr && dpi_args[i].is_open_array) {
       MarshalDpiOpenArrayOut(design, state, sub.args[i], *lv, caller_locals, dpi_args[i]);
     } else if (sub.args[i].is_real || sub.args[i].dpi_type == ir::DpiTypeKind::kReal ||
                sub.args[i].dpi_type == ir::DpiTypeKind::kShortReal) {
@@ -616,9 +527,14 @@ void Kernel::Impl::WritebackDpiCallOutputs(
                            Logic4::FromU64(64u, std::bit_cast<uint64_t>(rv), false), caller_locals,
                            now, current_proc_);
     } else {
+      Logic4 val = dpi_args[i].bits.Resize(sub.args[i].width, sub.args[i].is_signed);
+      if (sub.args[i].dpi_type == ir::DpiTypeKind::kUnpackedStruct &&
+          !dpi_args[i].struct_strings.empty()) {
+        detail::PatchDpiStructStrings(val, dpi_args[i].struct_strings,
+                                      [&](std::string_view sv) { return InternLocalString(sv); });
+      }
       CommitBlockingLvalue(
-          design, state, *lv, dpi_args[i].bits.Resize(sub.args[i].width, sub.args[i].is_signed),
-          caller_locals, now, current_proc_,
+          design, state, *lv, val, caller_locals, now, current_proc_,
           dpi_args[i].is_string ? std::optional<std::string_view>(dpi_args[i].str) : std::nullopt);
     }
   }
