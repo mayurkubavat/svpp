@@ -765,8 +765,8 @@ endmodule
 )sv";
 
   for (const uint32_t gc_thresh : {0u, 4u}) {
-    auto design = svpp::frontend::CompileString("pkg_struct_cls.sv", std::string(kSrc),
-                                                CompileOptions{});
+    auto design =
+        svpp::frontend::CompileString("pkg_struct_cls.sv", std::string(kSrc), CompileOptions{});
     ASSERT_TRUE(design.has_value()) << design.error().Format();
     RunOptions opts;
     opts.max_time = 200;
@@ -977,8 +977,8 @@ module top;
 endmodule
 )sv";
 
-  auto design = svpp::frontend::CompileString("struct_iso_v11.sv", std::string(kSrc),
-                                              CompileOptions{});
+  auto design =
+      svpp::frontend::CompileString("struct_iso_v11.sv", std::string(kSrc), CompileOptions{});
   ASSERT_TRUE(design.has_value()) << design.error().Format();
 
   const std::string src_fp = svpp::sim::ComputeSha256Hex(kSrc);
@@ -1024,10 +1024,116 @@ endmodule
       end
     endmodule
   )sv";
-  const auto bad_lp = svpp::frontend::CompileString("bad_lp_shadow.sv",
-                                                    std::string(kBadLocalparamShadow),
-                                                    CompileOptions{});
+  const auto bad_lp = svpp::frontend::CompileString(
+      "bad_lp_shadow.sv", std::string(kBadLocalparamShadow), CompileOptions{});
   ASSERT_FALSE(bad_lp.has_value());
+}
+
+// Regression: Lazily-allocated struct-embedded queues & assoc arrays under GC:
+//   1. First push is `null`, followed by `new()` -> class handle survives GC.
+//   2. Struct-embedded queue and assoc array of inner structs containing class handle -> survives
+//   GC.
+//   3. Struct-embedded queue of `virtual interface` handles does not corrupt GC.
+TEST(SvppHvlStructCovTest, StructEmbeddedQueueNullFirstAndInnerStructGcSurvival) {
+  constexpr std::string_view kSrc = R"sv(
+interface sq_vif_if;
+  logic [7:0] sig;
+endinterface
+
+module top;
+  class item_c;
+    int v;
+    function new(int x = 0);
+      v = x;
+    endfunction
+    function int val();
+      return v;
+    endfunction
+  endclass
+
+  typedef struct {
+    item_c q[$];
+  } box_q_t;
+
+  typedef struct {
+    int tag;
+    item_c c;
+  } inner_t;
+
+  typedef struct {
+    inner_t q[$];
+  } outer_q_t;
+
+  typedef struct {
+    inner_t aa[int];
+  } outer_aa_t;
+
+  typedef struct {
+    virtual sq_vif_if vq[$];
+  } vif_q_t;
+
+  sq_vif_if u_if();
+  box_q_t b;
+  outer_q_t oq;
+  outer_aa_t oaa;
+  vif_q_t vq_box;
+
+  initial begin
+    automatic item_c live_c = new(42);
+    automatic inner_t x, y, rx, ry;
+    automatic virtual sq_vif_if rv;
+
+    // 1. First push is `null`, then push live class object.
+    b.q.push_back(null);
+    b.q.push_back(live_c);
+    live_c = null;
+
+    // 2. Push inner struct holding class handle into struct-embedded queue & assoc array.
+    x.tag = 7;
+    x.c = new(99);
+    oq.q.push_back(x);
+    x.c = null;
+
+    y.tag = 13;
+    y.c = new(77);
+    oaa.aa[1] = y;
+    y.c = null;
+
+    // 3. Push virtual interface handle into struct-embedded queue.
+    u_if.sig = 8'hA5;
+    vq_box.vq.push_back(u_if);
+
+    // Churn unreachable temporary objects to force multiple GC cycles.
+    for (int i = 0; i < 32; i++) begin
+      automatic item_c dead = new(1000 + i);
+      if (dead.val() < 0) $display("UNREACHABLE");
+    end
+
+    rx = oq.q[0];
+    ry = oaa.aa[1];
+    rv = vq_box.vq[0];
+    $display("BOX_Q %0d %0d", (b.q[0] == null) ? 1 : 0, b.q[1].val());
+    $display("OUTER_Q %0d %0d", rx.tag, rx.c.val());
+    $display("OUTER_AA %0d %0d", ry.tag, ry.c.val());
+    $display("VIF_Q %0h", rv.sig);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design =
+      svpp::frontend::CompileString("struct_q_gc_uaf.sv", std::string(kSrc), CompileOptions{});
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  RunOptions opts;
+  opts.max_time = 200;
+  opts.hvl_gc_threshold = 2u;
+  Kernel kernel(*design, opts);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_NE(res->stdout_text.find("BOX_Q 1 42\n"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("OUTER_Q 7 99\n"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("OUTER_AA 13 77\n"), std::string::npos) << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("VIF_Q a5\n"), std::string::npos) << res->stdout_text;
 }
 
 }  // namespace

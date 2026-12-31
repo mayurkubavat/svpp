@@ -200,8 +200,19 @@ void Lowerer::RegisterPackageVarItems(const std::string& pname,
       }
       if (all_fixed && arr_dims.size() >= 2u) {
         uint32_t total = 1u;
+        bool overflow = false;
         for (const ir::ArrayDimInfo& d : arr_dims) {
-          total *= std::max<uint32_t>(1u, d.count);
+          const uint32_t cnt = std::max<uint32_t>(1u, d.count);
+          if (cnt > std::numeric_limits<uint32_t>::max() / total) {
+            overflow = true;
+            break;
+          }
+          total *= cnt;
+        }
+        if (overflow) {
+          RecordLowerError(
+              Error::Make(ErrorCode::kElaboration, "unpacked array bounds overflow", vd->loc));
+          continue;
         }
         const bool is_sh = IsScalarHandleHvlKind(leaf_hk);
         const ArrayId aid(static_cast<uint32_t>(design_.arrays.size()));
@@ -230,6 +241,9 @@ void Lowerer::RegisterPackageVarItems(const std::string& pname,
         pkg_arrays_[pname].emplace(vd->name, aid);
         pkg_array_elem_types_.emplace(aid.raw, rt_ptr);
         pkg_array_ast_types_.emplace(aid.raw, std::make_pair(&vd->type, pname));
+        if (vd->init != nullptr) {
+          global_inits_.push_back({.decl = vd, .array = aid, .pkg_name = is_unit ? "" : pname});
+        }
         continue;
       }
     }
@@ -421,8 +435,7 @@ const lang::DataType* Lowerer::ChaseTypedefAst(const lang::DataType* dt, std::st
     auto visit_pkg_td = [&](const std::string& sp, bool allow_unexp) -> const lang::DataType* {
       const lang::DataType* hit = nullptr;
       std::unordered_set<std::string> visited;
-      (void)VisitPackageGraph(elab_, sp, tkey, visited, 0u, allow_unexp,
-                              [&](const std::string& p) {
+      (void)VisitPackageGraph(elab_, sp, tkey, visited, 0u, allow_unexp, [&](const std::string& p) {
         if (const auto pit = pkg_typedef_asts_by_pkg_.find(p);
             pit != pkg_typedef_asts_by_pkg_.end()) {
           if (const auto it = pit->second.find(tkey);

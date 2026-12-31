@@ -5,6 +5,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <unordered_set>
@@ -604,10 +605,9 @@ Status Lowerer::LowerAllSubprogramBodies() {
           arg_init = cv->Resize(art.width, art.is_signed);
         }
       }
-      const uint32_t slot = AddTypedLocalSlot(fb, arg.name, arg.type, arg.unpacked_dims, art,
-                                              std::move(arg_init),
-                                              total_udims(arg.type, arg.unpacked_dims, art),
-                                              ps.scope_idx);
+      const uint32_t slot =
+          AddTypedLocalSlot(fb, arg.name, arg.type, arg.unpacked_dims, art, std::move(arg_init),
+                            total_udims(arg.type, arg.unpacked_dims, art), ps.scope_idx);
       if (arg.dir == lang::PortDir::kRef && arg.is_const) {
         fb.const_ref_names.insert(arg.name);
       }
@@ -761,7 +761,6 @@ Status Lowerer::LowerAllSubprogramBodies() {
         }
       }
     }
-
     const bool is_class_ctor =
         ps.owner_class.IsValid() && (sub.name == "new" || sub.name.ends_with("::new"));
     if (is_class_ctor) {

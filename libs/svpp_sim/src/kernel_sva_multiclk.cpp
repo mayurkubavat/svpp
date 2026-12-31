@@ -522,7 +522,11 @@ void Kernel::Impl::CheckMultiClkAsyncAborts(const ir::SimDesign& design,
       }
     } else if (a.kind != ir::AssertKind::kCover) {
       const bool is_fail = IsSvaPropFail(st_res);
+      const bool has_fail_action = is_fail && (a.fail_stmt != nullptr);
       ++(is_fail ? assertions_failed : assertions_vacuous);
+      if (is_fail && !has_fail_action) {
+        ++assertions_failed_unhandled;
+      }
       ++(is_fail ? stats.fail_count : stats.vacuous_pass_count);
       if (is_fail || trace_vacuous_asserts_) {
         RecordAssertionEvent(AssertionEvent{
@@ -532,6 +536,7 @@ void Kernel::Impl::CheckMultiClkAsyncAborts(const ir::SimDesign& design,
             .kind = kstr,
             .outcome = is_fail ? AssertionOutcome::kFail : AssertionOutcome::kVacuous,
             .is_concurrent = true,
+            .has_fail_action = has_fail_action,
             .loc = a.loc,
             .message = is_fail ? fmt::format(
                                      "assertion '{}' rejected via reject_on at t={} (started cycle "
@@ -576,8 +581,7 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
                       .fired = fired_sva_clocks,
                       .now = now};
 
-  auto record_event = [&](AssertionOutcome outcome, std::string msg,
-                          bool has_fail_action = false) {
+  auto record_event = [&](AssertionOutcome outcome, std::string msg, bool has_fail_action = false) {
     RecordAssertionEvent(AssertionEvent{
         .time = now,
         .cycle = mon.cycle,

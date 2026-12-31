@@ -156,9 +156,11 @@ SvppCraveSolver::~SvppCraveSolver() {
     }
     randc_var_ids_.clear();
     wide_randc_history_.clear();
+    wide_randc_perm_.clear();
   } catch (...) {
     randc_var_ids_.clear();
     wide_randc_history_.clear();
+    wide_randc_perm_.clear();
   }
 }
 
@@ -266,6 +268,13 @@ void SvppCraveSolver::ResetObjectState(ObjectId object_id) noexcept {
         ++it;
       }
     }
+    for (auto it = wide_randc_perm_.begin(); it != wide_randc_perm_.end();) {
+      if (it->first.obj_raw == object_id.raw) {
+        it = wide_randc_perm_.erase(it);
+      } else {
+        ++it;
+      }
+    }
   } catch (...) {
     (void)object_id;
   }
@@ -281,6 +290,7 @@ std::shared_ptr<const sim::SolverSnapshotData> SvppCraveSolver::CaptureSnapshot(
     snap->rng_state = os.str();
     snap->randc_var_ids = randc_var_ids_;
     snap->wide_randc_history = wide_randc_history_;
+    snap->wide_randc_perm = wide_randc_perm_;
     for (const auto& [key, vid] : randc_var_ids_) {
       (void)key;
       crave::RandcState st;
@@ -319,6 +329,7 @@ void SvppCraveSolver::RestoreSnapshot(
     }
     randc_var_ids_ = csnap->randc_var_ids;
     wide_randc_history_ = csnap->wide_randc_history;
+    wide_randc_perm_ = csnap->wide_randc_perm;
     for (const auto& [vid, entry] : csnap->randc_states) {
       crave::restore_randc_state(vid, entry.first, entry.second);
     }
@@ -576,7 +587,7 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
     }
   }
 
-  auto commit_wide_history = [&](const sim::SolveOutcome& out,
+  auto commit_wide_history = [&](sim::SolveOutcome& out,
                                  const std::unordered_set<std::string>* reset_fields) {
     if (reset_fields != nullptr) {
       for (const std::string& fn : *reset_fields) {
@@ -584,8 +595,16 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
       }
     }
     for (const WideRandcFieldSpec& wf : active_wide_randc) {
+      const ObjectRandcKey rkey{.obj_raw = req.object_id.raw, .field_name = wf.name};
+      if (!wf.is_constrained) {
+        // Unconstrained wide `randc`: O(1)-memory bijective permutation (IEEE 1800-2023 §18.4.2).
+        wide_randc_history_.erase(rkey);
+        out.assignments[wf.name] =
+            NextUnconstrainedWideRandc(wide_randc_perm_[rkey], wf.width, wf.is_signed, active_rng);
+        continue;
+      }
+      wide_randc_perm_.erase(rkey);
       if (const auto ait = out.assignments.find(wf.name); ait != out.assignments.end()) {
-        const ObjectRandcKey rkey{.obj_raw = req.object_id.raw, .field_name = wf.name};
         wide_randc_history_[rkey].push_back(ait->second.Resize(wf.width, wf.is_signed));
       }
     }
@@ -649,10 +668,9 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
   restore_narrow_randc(baseline_narrow);
   std::unordered_set<std::string> best_skip(constrained_with_history.begin(),
                                             constrained_with_history.end());
-  SVPP_ASSIGN_OR_RETURN(
-      sim::SolveOutcome best_out,
-      SolveFixedSizesOnce(req, fields, blocks, size_overrides, active_rng, record_unsat,
-                          refine_unsat, consume_randc, &best_skip));
+  SVPP_ASSIGN_OR_RETURN(sim::SolveOutcome best_out,
+                        SolveFixedSizesOnce(req, fields, blocks, size_overrides, active_rng,
+                                            record_unsat, refine_unsat, consume_randc, &best_skip));
   if (!best_out.sat) {
     restore_narrow_randc(baseline_narrow);
     return best_out;
@@ -664,11 +682,10 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
       std::unordered_set<std::string> trial_skip = best_skip;
       trial_skip.erase(fn);
       restore_narrow_randc(baseline_narrow);
-      SVPP_ASSIGN_OR_RETURN(
-          sim::SolveOutcome trial_out,
-          SolveFixedSizesOnce(req, fields, blocks, size_overrides, active_rng,
-                              /*record_unsat=*/false, /*refine_unsat=*/false, consume_randc,
-                              &trial_skip));
+      SVPP_ASSIGN_OR_RETURN(sim::SolveOutcome trial_out,
+                            SolveFixedSizesOnce(req, fields, blocks, size_overrides, active_rng,
+                                                /*record_unsat=*/false, /*refine_unsat=*/false,
+                                                consume_randc, &trial_skip));
       if (trial_out.sat) {
         best_skip = std::move(trial_skip);
         best_out = std::move(trial_out);

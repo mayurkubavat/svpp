@@ -392,6 +392,7 @@ void RewriteUnitScopeType(lang::DataType& dt, std::string_view u) {
     dt.package_name = std::string(u);
   }
   RewriteQualified(dt.type_name, u);
+  RewriteScopeChain(dt.scope_segments, u);
   RewriteClassParamArgs(dt.class_param_args, u);
   for (auto& d : dt.packed_dims) {
     RewriteUnitScopeRangeDim(d, u);

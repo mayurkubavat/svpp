@@ -355,33 +355,37 @@ Status EmitDistConstraint(LowerContext& lc, const std::string& bname,
           "dist range bounds and weights must evaluate to compile/state constants", loc));
     }
     if (w_u64 > 0u) {
-      has_nonzero = true;
-      if (vi.width == 1u) {
-        // CRAVE represents 1-bit signed terminals as Z3 Bool (`false`==0, `true`==-1).
-        const int64_t lo = std::min(*lo_opt, *hi_opt);
-        const int64_t hi = std::max(*lo_opt, *hi_opt);
-        const bool inc_neg1 = (lo <= -1 && -1 <= hi);
-        const bool inc_zero = (lo <= 0 && 0 <= hi);
-        if (inc_neg1) {
-          crave::NodePtr rn(new crave::EqualOpr(vi.node, new crave::Constant(true)));
+      const int64_t lo = *lo_opt;
+      const int64_t hi = *hi_opt;
+      // IEEE 1800-2023 §18.5.4: reversed range (`lo > hi`) is empty (matching unsigned `dist`).
+      if (lo <= hi) {
+        if (vi.width == 1u) {
+          // CRAVE represents 1-bit signed terminals as Z3 Bool (`false`==0, `true`==-1).
+          const bool inc_neg1 = (lo <= -1 && -1 <= hi);
+          const bool inc_zero = (lo <= 0 && 0 <= hi);
+          if (inc_neg1 || inc_zero) {
+            has_nonzero = true;
+          }
+          if (inc_neg1) {
+            crave::NodePtr rn(new crave::EqualOpr(vi.node, new crave::Constant(true)));
+            in_ranges = in_ranges ? crave::NodePtr(new crave::LogicalOrOpr(in_ranges, rn)) : rn;
+          }
+          if (inc_zero) {
+            crave::NodePtr rn(new crave::EqualOpr(vi.node, new crave::Constant(false)));
+            in_ranges = in_ranges ? crave::NodePtr(new crave::LogicalOrOpr(in_ranges, rn)) : rn;
+          }
+        } else {
+          has_nonzero = true;
+          sdist(crave::weighted_range<int64_t>(lo, hi, w_u64, wk));
+          crave::NodePtr rn =
+              (lo == hi)
+                  ? crave::NodePtr(new crave::EqualOpr(
+                        vi.node, new crave::Constant(static_cast<uint64_t>(lo), vi.width, true)))
+                  : crave::NodePtr(new crave::RangeExpr(
+                        vi.node, new crave::Constant(static_cast<uint64_t>(lo), vi.width, true),
+                        new crave::Constant(static_cast<uint64_t>(hi), vi.width, true)));
           in_ranges = in_ranges ? crave::NodePtr(new crave::LogicalOrOpr(in_ranges, rn)) : rn;
         }
-        if (inc_zero) {
-          crave::NodePtr rn(new crave::EqualOpr(vi.node, new crave::Constant(false)));
-          in_ranges = in_ranges ? crave::NodePtr(new crave::LogicalOrOpr(in_ranges, rn)) : rn;
-        }
-      } else {
-        const int64_t lo = std::min(*lo_opt, *hi_opt);
-        const int64_t hi = std::max(*lo_opt, *hi_opt);
-        sdist(crave::weighted_range<int64_t>(lo, hi, w_u64, wk));
-        crave::NodePtr rn =
-            (lo == hi)
-                ? crave::NodePtr(new crave::EqualOpr(
-                      vi.node, new crave::Constant(static_cast<uint64_t>(lo), vi.width, true)))
-                : crave::NodePtr(new crave::RangeExpr(
-                      vi.node, new crave::Constant(static_cast<uint64_t>(lo), vi.width, true),
-                      new crave::Constant(static_cast<uint64_t>(hi), vi.width, true)));
-        in_ranges = in_ranges ? crave::NodePtr(new crave::LogicalOrOpr(in_ranges, rn)) : rn;
       }
     }
   }

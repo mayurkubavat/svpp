@@ -524,6 +524,7 @@ struct ParsedTimeLiteral {
 struct PendingGlobalInit {
   const lang::VarDecl* decl = nullptr;
   SignalId signal = SignalId::Invalid();
+  ArrayId array = ArrayId::Invalid();
   std::string pkg_name;
   ClassId owner_class = ClassId::Invalid();
   std::optional<size_t> scope_idx;

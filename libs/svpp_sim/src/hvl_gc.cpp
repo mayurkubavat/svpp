@@ -180,8 +180,7 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
   };
 
   auto mark_typed_handle = [&](ir::HvlKind hk, const Logic4& val, bool elem_handles,
-                               bool key_handles,
-                               const std::vector<uint32_t>* elem_offs = nullptr,
+                               bool key_handles, const std::vector<uint32_t>* elem_offs = nullptr,
                                ir::HvlKind elem_kind = ir::HvlKind::kNone) {
     if (!val.IsKnown()) {
       return;
@@ -266,7 +265,7 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
                                    const std::vector<ir::HvlKind>* kinds = nullptr) {
     for (size_t i = 0u; i < offsets.size(); ++i) {
       const uint32_t off = offsets[i];
-      if (off + 64u <= val.Width()) {
+      if (static_cast<uint64_t>(off) + 64u <= val.Width()) {
         const Logic4 sl = detail::ExtractSlice(val, off, 64u, false);
         const ir::HvlKind ek =
             (kinds != nullptr && i < kinds->size()) ? (*kinds)[i] : ir::HvlKind::kNone;
@@ -551,7 +550,9 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
       if (aw.arr.IsValid() && aw.arr.Index() < design.arrays.size()) {
         const ir::SimArray& arr = design.arrays[aw.arr.Index()];
         if (detail::IsGcTracedHvlKind(arr.hvl_elem_kind)) {
-          mark_typed_handle(arr.hvl_elem_kind, aw.value, true, true);
+          const auto* aoffs =
+              arr.embedded_handle_offsets.empty() ? nullptr : &arr.embedded_handle_offsets;
+          mark_typed_handle(arr.hvl_elem_kind, aw.value, true, true, aoffs);
         } else if (!arr.embedded_handle_offsets.empty()) {
           trace_nba_embedded(aw.value, aw.slice_lsb, aw.slice_width, arr.embedded_handle_offsets);
         }

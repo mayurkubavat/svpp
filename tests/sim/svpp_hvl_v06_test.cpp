@@ -1254,4 +1254,197 @@ TEST(SvppHvlTest, PositionalCtorNestedCollectionLiteralsDirectCall) {
   EXPECT_EQ(res->stdout_text, "ctor=2621,2650,2102\n");
 }
 
+TEST(SvppHvlTest, ParamClassScopedTypedefAndBareDefaultGrowth) {
+  constexpr const char* kSrc = R"sv(
+    class C #(int W = 4);
+      typedef logic [W-1:0] vec_t;
+    endclass
+
+    class Bd1 #(int V = 1);
+      localparam int VAL = V;
+    endclass
+    class Bd2 #(int V = 2);
+      localparam int VAL = V;
+    endclass
+    class Bd3 #(int V = 3);
+      localparam int VAL = V;
+    endclass
+    class Bd4 #(int V = 4);
+      localparam int VAL = V;
+    endclass
+
+    class Outer #(int M = 8);
+      typedef C#(M)::vec_t my_t;
+      localparam type T = C#(M)::vec_t;
+      Bd1 b1;
+      Bd2 b2;
+      Bd3 b3;
+      Bd4 b4;
+      C#(M)::vec_t data;
+      my_t mdata;
+      T tdata;
+
+      function int widths();
+        return $bits(data) * 10000 + $bits(mdata) * 100 + $bits(tdata);
+      endfunction
+    endclass
+
+    module top;
+      initial begin
+        automatic Outer#(16) o16 = new();
+        automatic Outer o8 = new();
+        o16.data = 16'ha55a;
+        o16.mdata = 16'h1234;
+        o16.tdata = 16'h00ff;
+        o8.data = 8'h5a;
+        $display("w16=%0d w8=%0d v=%0h,%0h,%0h,%0h bd=%0d",
+                 o16.widths(), o8.widths(), o16.data, o16.mdata, o16.tdata, o8.data,
+                 Bd1::VAL + Bd2::VAL + Bd3::VAL + Bd4::VAL);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(std::string(kSrc));
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "w16=161616 w8=80808 v=a55a,1234,ff,5a bd=10\n");
+}
+
+TEST(SvppHvlTest, ClassExtendsParameterizedScopedTypedefAlias) {
+  constexpr const char* kSrc = R"sv(
+    class RealBase #(int W = 4);
+      int w;
+      function new();
+        w = W;
+      endfunction
+    endclass
+
+    class C #(int W = 4);
+      typedef RealBase#(W) Base;
+    endclass
+
+    typedef C#(8)::Base alias_t;
+
+    class D extends alias_t;
+      function int get();
+        return w;
+      endfunction
+    endclass
+
+    class Holder #(int W = 4);
+      class Base;
+        int v = 42;
+      endclass
+    endclass
+
+    typedef Holder#(8)::Base nested_alias_t;
+
+    class D2 extends nested_alias_t;
+      function int get();
+        return v + 1;
+      endfunction
+    endclass
+
+    module top;
+      initial begin
+        automatic D d = new();
+        automatic D2 d2 = new();
+        $display("ext=%0d,%0d", d.get(), d2.get());
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(std::string(kSrc));
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "ext=8,43\n");
+}
+
+TEST(SvppHvlTest, TwoDimQueueMailboxLiteralSurvivesGc) {
+  constexpr const char* kSrc = R"sv(
+    class Junk;
+      int x;
+      function new(int v);
+        x = v;
+      endfunction
+    endclass
+
+    module top;
+      mailbox q[$][$];
+
+      initial begin
+        automatic mailbox lq[$][$];
+        automatic mailbox mb1 = new();
+        automatic mailbox mb2 = new();
+        automatic mailbox lmb1 = new();
+        automatic mailbox lmb2 = new();
+        automatic mailbox tm1, tm2;
+        automatic int v1, v2, lv1, lv2;
+
+        mb1.put(11);
+        mb2.put(22);
+        lmb1.put(33);
+        lmb2.put(44);
+
+        q.push_back('{});
+        q[0] = '{mb1, mb2};
+        lq.push_back('{});
+        lq[0] = '{lmb1, lmb2};
+
+        mb1 = null;
+        mb2 = null;
+        lmb1 = null;
+        lmb2 = null;
+
+        // Churn unreachable objects & mailboxes to trigger multiple mid-sim GC cycles.
+        for (int i = 0; i < 32; i++) begin
+          automatic Junk j = new(i);
+          automatic mailbox dead_mb = new();
+          dead_mb.put(i);
+          if (j.x < 0) $display("UNREACHABLE");
+        end
+
+        q[0][0].get(v1);
+        q[0][1].get(v2);
+        tm1 = lq[0][0];
+        tm2 = lq[0][1];
+        tm1.get(lv1);
+        tm2.get(lv2);
+        $display("mb=%0d,%0d,%0d,%0d", v1, v2, lv1, lv2);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("two_dim_q_mb_gc.sv", std::string(kSrc));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  svpp::sim::RunOptions opts;
+  opts.max_time = 200;
+  opts.hvl_gc_threshold = 2u;
+  svpp::sim::Kernel kernel(*design, opts);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "mb=11,22,33,44\n");
+}
+
+TEST(SvppHvlTest, PackageMultiDimFixedArrayInitializer) {
+  constexpr const char* kSrc = R"sv(
+    package p;
+      int mat[2][2] = '{'{1, 2}, '{3, 4}};
+    endpackage
+
+    module top;
+      initial begin
+        $display("mat=%0d,%0d,%0d,%0d",
+                 p::mat[0][0], p::mat[0][1], p::mat[1][0], p::mat[1][1]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(std::string(kSrc));
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "mat=1,2,3,4\n");
+}
+
 }  // namespace

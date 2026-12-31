@@ -588,8 +588,8 @@ class Lowerer {
   Status CheckMethodAccess(const ir::SimClassDef& cdef, std::string_view method_name,
                            SourceLoc loc) const;
   void DiscoverInstanceClassSpecs();
-  void InstantiateBareDefaultClassSpec(const lang::CompactVector<lang::ScopeSegment>& chain,
-                                       size_t ci, std::optional<size_t> sidx);
+  void InstantiateBareDefaultClassSpec(std::span<const lang::ScopeSegment> chain, size_t ci,
+                                       std::optional<size_t> sidx);
   void InstantiateNestedClassSpec(std::string_view base_name,
                                   const std::vector<lang::ClassParamArg>& ast_args);
   void ScanClassMethodAndFieldSpecs(ClassId cid, const lang::ClassDecl& cls,
@@ -997,8 +997,9 @@ class Lowerer {
   [[nodiscard]] bool HasInnerNonPackageBinding(const lang::IdentExpr& id,
                                                std::optional<size_t> sidx,
                                                const LocalFrameBuilder* fb) const;
-  [[nodiscard]] std::optional<ClassId> ResolveArrayElemClassId(
-      ArrayId aid, const lang::ResolvedType* elem, std::optional<size_t> sidx) const;
+  [[nodiscard]] std::optional<ClassId> ResolveArrayElemClassId(ArrayId aid,
+                                                               const lang::ResolvedType* elem,
+                                                               std::optional<size_t> sidx) const;
   void PopulateIndexedNewContainerMeta(const ir::IrLvalue& lhs, const lang::Expr& lhs_ast,
                                        std::optional<size_t> sidx, const LocalFrameBuilder* fb,
                                        ir::HvlNewIrExpr& hn) const;
@@ -1016,9 +1017,11 @@ class Lowerer {
                                                                     std::optional<size_t> sidx,
                                                                     LocalFrameBuilder* fb,
                                                                     const std::string& pkg_ctx);
-  std::optional<Result<ir::IrExprPtr>> TryLowerStructContainerIndexRead(
-      const lang::Expr& expr, const lang::IndexExpr& node, std::optional<size_t> sidx,
-      LocalFrameBuilder* fb, const std::string& pkg_ctx);
+  std::optional<Result<ir::IrExprPtr>> TryLowerStructContainerIndexRead(const lang::Expr& expr,
+                                                                        const lang::IndexExpr& node,
+                                                                        std::optional<size_t> sidx,
+                                                                        LocalFrameBuilder* fb,
+                                                                        const std::string& pkg_ctx);
   std::optional<Result<ir::IrLvalue>> TryLowerStructFieldIndexLval(const lang::Expr& expr,
                                                                    std::optional<size_t> sidx,
                                                                    LocalFrameBuilder* fb,
@@ -1456,9 +1459,10 @@ class Lowerer {
                           std::span<const lang::Token> tokens);
   void RegisterPackageVarItems(const std::string& pname, std::span<const lang::ModuleItem> items,
                                ScopeId root_scope);
-  [[nodiscard]] std::optional<SignalId> LookupPackageGlobalSignal(
-      const lang::IdentExpr& id, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
-      SourceLoc loc) const;
+  [[nodiscard]] std::optional<SignalId> LookupPackageGlobalSignal(const lang::IdentExpr& id,
+                                                                  std::optional<size_t> sidx,
+                                                                  const LocalFrameBuilder* fb,
+                                                                  SourceLoc loc) const;
   [[nodiscard]] std::optional<ArrayId> LookupPackageArray(const lang::IdentExpr& id,
                                                           std::optional<size_t> sidx,
                                                           const LocalFrameBuilder* fb) const;

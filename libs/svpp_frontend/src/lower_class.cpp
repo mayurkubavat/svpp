@@ -191,8 +191,8 @@ void Lowerer::RegisterAllClassDefinitions() {
     for (const CollectedClass& cc : class_decls_) {
       if (cc.decl == nullptr || cc.decl->base_name.empty())
         continue;
-      const auto bpit = class_base_pkg_by_loc_.find(
-          {cc.decl->loc.file, cc.decl->loc.line, cc.decl->loc.column});
+      const auto bpit =
+          class_base_pkg_by_loc_.find({cc.decl->loc.file, cc.decl->loc.line, cc.decl->loc.column});
       const std::string_view self_pkg =
           cc.pkg_name.empty() ? "$unit" : std::string_view(cc.pkg_name);
       if (bpit == class_base_pkg_by_loc_.end() || bpit->second == self_pkg)
@@ -235,8 +235,8 @@ void Lowerer::RegisterAllClassDefinitions() {
       const ScopedPkgCtx pg(c->self->current_pkg_ctx_, pkg_ctx);
       const ScopedTempInstScope ig(c->self->scopes_, c->self->scope_by_elab_,
                                    c->self->inst_local_classes_, inst);
-      const bool is_pkg_q = pkg_q.empty() || pkg_q == "$unit" ||
-                            c->self->elab_.packages.contains(std::string(pkg_q));
+      const bool is_pkg_q =
+          pkg_q.empty() || pkg_q == "$unit" || c->self->elab_.packages.contains(std::string(pkg_q));
       const std::string qn =
           is_pkg_q ? std::string{} : (std::string(pkg_q) + "::" + std::string(tname));
       const auto cid = is_pkg_q ? c->self->LookupClassByName(tname, ig.sidx, pkg_q)
@@ -492,11 +492,11 @@ void Lowerer::RegisterAllClassDefinitions() {
              frt.kind == lang::BaseTypeKind::kNamed))
           if (const auto fit = LookupClassByName(frt.type_name, owner_sidx))
             fcid = *fit;
-        const ir::RandQualifier rqual = (f.rand_qual == lang::AstRandQual::kRand)
-                                            ? ir::RandQualifier::kRand
-                                            : ((f.rand_qual == lang::AstRandQual::kRandc)
-                                                   ? ir::RandQualifier::kRandc
-                                                   : ir::RandQualifier::kNone);
+        const ir::RandQualifier rqual =
+            (f.rand_qual == lang::AstRandQual::kRand)
+                ? ir::RandQualifier::kRand
+                : ((f.rand_qual == lang::AstRandQual::kRandc) ? ir::RandQualifier::kRandc
+                                                              : ir::RandQualifier::kNone);
         Logic4 f_init = (is_array || hk != ir::HvlKind::kNone)
                             ? Logic4::Zero(64, false)
                             : ComputeStructDefaultInit(&f.type, frt, owner_sidx, f.name);
@@ -657,8 +657,8 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   }
   ClassId cid = ClassId::Invalid();
   std::optional<uint32_t> cgid;
-  const bool is_cont = (hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
-                        hk == ir::HvlKind::kAssocArray);
+  const bool is_cont =
+      (hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray || hk == ir::HvlKind::kAssocArray);
   if (hk == ir::HvlKind::kClassObject || (is_cont && rt.kind == lang::BaseTypeKind::kNamed))
     if (const auto cit = LookupClassByName(rt.type_name, sidx))
       cid = *cit;
@@ -711,6 +711,24 @@ Status Lowerer::EmitClassStaticInitProcess() {
     entry_fb.slots = &init_locals, entry_fb.static_signals = gi.local_static_signals;
     entry_fb.static_types = gi.local_static_types, entry_fb.local_val_params = gi.local_val_params;
     const ScopedActiveLocalFrame fb_guard(&entry_fb);
+    if (gi.array.IsValid()) {
+      const ir::SimArray& arr = design_.arrays[gi.array.Index()];
+      if (!arr.scope.IsValid() || arr.scope.Index() >= scopes_.size())
+        continue;
+      if (const auto* pat = std::get_if<lang::AssignPatternExpr>(&gi.decl->init->node)) {
+        auto blk = LowerFixedArrayPattern(gi.array, *pat, gi.scope_idx.value_or(arr.scope.Index()),
+                                          &entry_fb, gi.pkg_name, false, gi.decl->loc);
+        if (!blk.has_value()) {
+          if (!Recovering())
+            return std::unexpected(std::move(blk).error());
+          RecordLowerError(blk.error());
+          continue;
+        }
+        for (auto& st : blk->stmts)
+          init_blk.stmts.push_back(std::move(st));
+      }
+      continue;
+    }
     const ir::SimSignal& s = design_.signals[gi.signal.Index()];
     ir::IrLvalue lhs{.target = ir::SignalLval{.signal = gi.signal, .slice = std::nullopt},
                      .width = s.width,
@@ -753,8 +771,9 @@ Status Lowerer::EmitClassStaticInitProcess() {
       continue;
     }
     init_blk.stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
-        .node = ir::AssignIrStmt{
-            .non_blocking = false, .lhs = std::move(lhs), .rhs = std::move(*rhs_res)},
+        .node =
+            ir::AssignIrStmt{
+                .non_blocking = false, .lhs = std::move(lhs), .rhs = std::move(*rhs_res)},
         .loc = gi.decl->loc,
     }));
   }

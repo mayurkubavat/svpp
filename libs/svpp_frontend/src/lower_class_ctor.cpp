@@ -14,6 +14,7 @@ namespace svpp::frontend::detail {
 
 void AlignStructHandleKinds(const std::vector<lang::ResolvedStructField>& fields,
                             std::vector<uint32_t>& offs, std::vector<ir::HvlKind>& kinds);
+std::vector<lang::ScopeSegment> BuildDataTypeScopeChain(const lang::DataType& dt);
 
 namespace {
 
@@ -51,11 +52,11 @@ Status Lowerer::CheckFieldWriteAccess(const ir::SimClassDef& cdef, std::string_v
   SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, field_name, loc));
   const std::string key(field_name);
   auto const_err = [&](std::string_view pfx, std::string_view sfx = {}) -> Status {
-    return std::unexpected(Error::Make(
-        ErrorCode::kElaboration,
-        fmt::format("cannot modify {} '{}::{}'{} (IEEE 1800-2023 §8.19)", pfx, cdef.name,
-                    field_name, sfx),
-        loc));
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration,
+                    fmt::format("cannot modify {} '{}::{}'{} (IEEE 1800-2023 §8.19)", pfx,
+                                cdef.name, field_name, sfx),
+                    loc));
   };
   if (const auto fit = cdef.field_index.find(key); fit != cdef.field_index.end()) {
     const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
@@ -104,21 +105,14 @@ void Lowerer::SynthesizeDefaultConstructors() {
           }))
         fwd_base = design_.classes[cdef.base_class.Index()].constructor_id;
       const auto sub_id = static_cast<uint32_t>(design_.subprograms.size());
-      ir::SimSubprogram ir_sub{.id = sub_id,
-                               .full_path = cdef.name + "::new",
-                               .is_task = false,
-                               .is_automatic = true,
-                               .returns_void = true,
-                               .loc = cast->loc};
+      ir::SimSubprogram ir_sub;
+      ir_sub.id = sub_id, ir_sub.full_path = cdef.name + "::new", ir_sub.is_task = false;
+      ir_sub.is_automatic = true, ir_sub.returns_void = true, ir_sub.loc = cast->loc;
       if (fwd_base.has_value())
         CopyForwardCtorArgs(ir_sub, design_.subprograms[*fwd_base]);
       design_.subprograms.push_back(std::move(ir_sub)), cdef.constructor_id = sub_id;
-      synthesized_ctors_.push_back(
-          {.sub_id = sub_id,
-           .class_id = cdef.id,
-           .scope_idx = impl_scope,
-           .pkg_name = (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{},
-           .forward_base_ctor = fwd_base});
+      const std::string pkg = (ci < class_pkg_by_id_.size()) ? class_pkg_by_id_[ci] : std::string{};
+      synthesized_ctors_.push_back({sub_id, cdef.id, impl_scope, pkg, fwd_base});
       added = true;
     }
   }
@@ -163,15 +157,15 @@ Status Lowerer::EmitOwnClassFieldInits(ClassId cid, std::optional<size_t> sidx,
       if (const auto cfit = class_field_types_[cid.Index()].find(f.name);
           cfit != class_field_types_[cid.Index()].end())
         struct_hint = &cfit->second;
-    ir::IrLvalue lhs{
-        .target = std::make_unique<ir::ObjFieldLval>(ir::ObjFieldLval{
-            .obj_expr =
-                std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = f.loc}),
-            .field_name = f.name,
-            .clocking_skew = 0}),
-        .width = fm.width, .is_signed = fm.is_signed, .four_state = fm.four_state,
-        .is_real = fm.is_real, .hvl_kind = fm.hvl_kind, .class_id = fm.class_id,
-        .covergroup_id = fm.covergroup_id, .enum_id = fm.enum_id};
+    ir::IrLvalue lhs;
+    lhs.target = std::make_unique<ir::ObjFieldLval>(ir::ObjFieldLval{
+        .obj_expr =
+            std::make_unique<ir::IrExpr>(ir::IrExpr{.node = ir::ThisIrExpr{}, .loc = f.loc}),
+        .field_name = f.name,
+        .clocking_skew = 0});
+    lhs.width = fm.width, lhs.is_signed = fm.is_signed, lhs.four_state = fm.four_state;
+    lhs.is_real = fm.is_real, lhs.hvl_kind = fm.hvl_kind, lhs.class_id = fm.class_id;
+    lhs.covergroup_id = fm.covergroup_id, lhs.enum_id = fm.enum_id;
     Result<ir::IrExprPtr> rhs_res;
     if (const auto* ne = std::get_if<lang::NewExpr>(&f.init->node))
       rhs_res = LowerNewExpr(*ne, lhs, *f.init, sidx, fb, pkg_ctx, f.loc);
@@ -185,8 +179,9 @@ Status Lowerer::EmitOwnClassFieldInits(ClassId cid, std::optional<size_t> sidx,
       if (auto* clit = ir::GetBoxedIf<ir::CollectionLitIrExpr>((*rhs_res)->node))
         clit->kind = ir::HvlKind::kQueue;
     out_stmts.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
-        .node = ir::AssignIrStmt{
-            .non_blocking = false, .lhs = std::move(lhs), .rhs = std::move(*rhs_res)},
+        .node =
+            ir::AssignIrStmt{
+                .non_blocking = false, .lhs = std::move(lhs), .rhs = std::move(*rhs_res)},
         .loc = f.loc}));
   }
   return OkStatus();
@@ -205,9 +200,9 @@ Status Lowerer::LowerConstructorBody(const PendingSubprogram& ps, LocalFrameBuil
   } else if (cdef.base_class.IsValid())
     if (const auto& base_ctor = design_.classes[cdef.base_class.Index()].constructor_id;
         base_ctor.has_value())
-      ir_sub.body.push_back(std::make_unique<ir::IrStmt>(ir::IrStmt{
-          .node = ir::TaskCallIrStmt{.subprogram_id = *base_ctor, .preserve_this = true},
-          .loc = sub.loc}));
+      ir_sub.body.push_back(std::make_unique<ir::IrStmt>(
+          ir::IrStmt{.node = ir::TaskCallIrStmt{.subprogram_id = *base_ctor, .preserve_this = true},
+                     .loc = sub.loc}));
   // 2. THIS class's own property declaration initializers.
   SVPP_RETURN_IF_ERROR(
       EmitOwnClassFieldInits(ps.owner_class, ps.scope_idx, &fb, ps.pkg_name, ir_sub.body));
@@ -256,13 +251,12 @@ Status Lowerer::LowerSynthesizedConstructors() {
             implicit_sup.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
                 .node = ir::LocalReadExpr{a.local_slot, a.width, a.is_signed, a.four_state},
                 .loc = ir_sub.loc}));
-            if (a.dir != ir::ArgDir::kInput)
-              implicit_sup.arg_lvals.emplace_back(ir::IrLvalue{
-                  .target = ir::LocalLval{.slot = a.local_slot, .width = a.width,
-                                          .is_signed = a.is_signed, .four_state = a.four_state},
-                  .width = a.width, .is_signed = a.is_signed, .four_state = a.four_state,
-                  .hvl_kind = ahk});
-            else
+            if (a.dir != ir::ArgDir::kInput) {
+              ir::IrLvalue al;
+              al.target = ir::LocalLval{a.local_slot, a.width, a.is_signed, a.four_state, {}};
+              al.width = a.width, al.is_signed = a.is_signed, al.four_state = a.four_state;
+              al.hvl_kind = ahk, implicit_sup.arg_lvals.emplace_back(std::move(al));
+            } else
               implicit_sup.arg_lvals.emplace_back(std::nullopt);
           }
         ir_sub.body.push_back(std::make_unique<ir::IrStmt>(
@@ -329,6 +323,13 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
                            ir::HvlKind ek) {
     hn.elem_width = ew, hn.elem_signed = esg, hn.elem_is_string = estr;
     hn.elem_max_bound = emax, hn.elem_is_handle = ehdl, hn.elem_kind = ek;
+  };
+  auto lookup_cls_field_rt = [&](ClassId cid, const std::string& fn) -> const lang::ResolvedType* {
+    if (cid.IsValid() && cid.Index() < class_field_types_.size())
+      if (const auto it = class_field_types_[cid.Index()].find(fn);
+          it != class_field_types_[cid.Index()].end())
+        return &it->second;
+    return nullptr;
   };
   const ir::SimClassDef* ofl_owner = nullptr;
   if (resolved_struct_new) {
@@ -399,12 +400,8 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
                     fmeta->hvl_elem_kind);
       hn.elem_handle_offsets = fmeta->embedded_handle_offsets,
       hn.elem_handle_kinds = fmeta->embedded_handle_kinds;
-      const lang::ResolvedType* frt = nullptr;
-      if (ofl_owner != nullptr && ofl_owner->id.Index() < class_field_types_.size())
-        if (const auto cfit = class_field_types_[ofl_owner->id.Index()].find(ofl->field_name);
-            cfit != class_field_types_[ofl_owner->id.Index()].end())
-          frt = &cfit->second;
-      set_elem_default(frt, ofl->field_name, fmeta->four_state);
+      set_elem_default(ofl_owner ? lookup_cls_field_rt(ofl_owner->id, ofl->field_name) : nullptr,
+                       ofl->field_name, fmeta->four_state);
     }
   } else if (lhs.class_id.IsValid() || lhs.hvl_kind != ir::HvlKind::kNone) {
     hn.kind = (ne.array_size != nullptr) ? ir::HvlKind::kDynArray : lhs.hvl_kind;
@@ -418,12 +415,12 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     if (!scoped_cid.has_value()) {
       const std::string lbl =
           !ne.class_scope.empty() ? ne.class_scope : sv::sema::FormatScopeChain(ne.scope_chain);
-      return std::unexpected(Error::Make(
-          ErrorCode::kCompile,
-          fmt::format("unknown class '{}' in typed constructor call '{}::new(...)' "
-                      "(IEEE 1800-2023 §8.8)",
-                      lbl, lbl),
-          loc));
+      return std::unexpected(
+          Error::Make(ErrorCode::kCompile,
+                      fmt::format("unknown class '{}' in typed constructor call '{}::new(...)' "
+                                  "(IEEE 1800-2023 §8.8)",
+                                  lbl, lbl),
+                      loc));
     }
     if (hn.class_id.IsValid() && hn.class_id.Index() < design_.classes.size() &&
         !IsSubclassOrSame(*scoped_cid, hn.class_id))
@@ -450,10 +447,8 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
         lhs_type_name = rt->type_name;
     } else if (const auto* ofl = ir::GetBoxedIf<ir::ObjFieldLval>(lhs.target);
                ofl != nullptr && ofl_owner != nullptr) {
-      if (ofl_owner->id.Index() < class_field_types_.size())
-        if (const auto cfit = class_field_types_[ofl_owner->id.Index()].find(ofl->field_name);
-            cfit != class_field_types_[ofl_owner->id.Index()].end())
-          lhs_type_name = cfit->second.type_name;
+      if (const auto* frt = lookup_cls_field_rt(ofl_owner->id, ofl->field_name))
+        lhs_type_name = frt->type_name;
       if (lhs_type_name.empty())
         if (const auto fit = ofl_owner->field_index.find(ofl->field_name);
             fit != ofl_owner->field_index.end()) {
@@ -584,13 +579,17 @@ struct BareClassRefScanner {
   }
   void Type(const lang::DataType& dt) const {
     if (dt.kind == lang::BaseTypeKind::kNamed) {
-      const bool cls_q = !dt.package_name.empty() && dt.package_name != "$unit" &&
-                         !elab->packages.contains(dt.package_name);
-      if (cls_q)
-        Emit(dt.package_name);
-      if (dt.class_param_args.empty())
-        cls_q ? Emit(std::string(dt.package_name) + "::" + std::string(dt.type_name))
-              : Emit(dt.type_name, dt.package_name);
+      if (!dt.scope_segments.empty())
+        Chain(BuildDataTypeScopeChain(dt));
+      else {
+        const bool cls_q = !dt.package_name.empty() && dt.package_name != "$unit" &&
+                           !elab->packages.contains(dt.package_name);
+        if (cls_q)
+          Emit(dt.package_name);
+        if (dt.class_param_args.empty())
+          cls_q ? Emit(std::string(dt.package_name) + "::" + std::string(dt.type_name))
+                : Emit(dt.type_name, dt.package_name);
+      }
     }
     Args(dt.class_param_args), Expr(dt.type_op_expr.get());
     for (const auto& sf : dt.struct_fields)
@@ -669,7 +668,8 @@ struct BareClassRefScanner {
   }
   void Td(const lang::TypedefDecl& td) const {
     if (td.type.kind != lang::BaseTypeKind::kNamed || td.type.type_name != td.name ||
-        !td.type.package_name.empty() || !td.type.class_param_args.empty())
+        !td.type.package_name.empty() || !td.type.scope_segments.empty() ||
+        !td.type.class_param_args.empty())
       Type(td.type);
   }
   void Vars(std::span<const lang::VarDecl> v) const {

@@ -47,6 +47,10 @@
 #include <utility>
 #include <vector>
 
+#if !defined(__SIZEOF_INT128__) || defined(SVPP_FORCE_BOOST_INT128)
+#include <boost/multiprecision/cpp_int.hpp>
+#endif
+
 #include "svpp/base/error.hpp"
 #include "svpp/base/logic4.hpp"
 #include "svpp/crave/crave_solver.hpp"
@@ -260,10 +264,33 @@ struct WideRandcFieldSpec {
   bool is_constrained = false;
 };
 
-/// @brief Sorted, disjoint, non-adjacent closed `__int128` interval set for fast distinct sampling.
+/// @brief Sorted, disjoint, non-adjacent closed 128-bit interval set for fast distinct sampling.
+#if defined(__SIZEOF_INT128__) && !defined(SVPP_FORCE_BOOST_INT128)
 __extension__ using WideInt128 = __int128;
 __extension__ using WideUint128 = unsigned __int128;
+#else
+using WideInt128 = boost::multiprecision::int128_t;
+using WideUint128 = boost::multiprecision::uint128_t;
+#endif
 using FastDomainIntervals = std::vector<std::pair<WideInt128, WideInt128>>;
+
+/// @brief Portably extracts the low 64 two's-complement bits of a signed `WideInt128`.
+[[nodiscard]] inline uint64_t WideSignedToU64(const WideInt128& v) {
+  if (v >= WideInt128{0}) {
+    return static_cast<uint64_t>(static_cast<WideUint128>(v) & WideUint128{~uint64_t{0}});
+  }
+  const WideUint128 mag = static_cast<WideUint128>(-v) & WideUint128{~uint64_t{0}};
+  return uint64_t{0} - static_cast<uint64_t>(mag);
+}
+
+/// @brief O(1)-memory keyed bijective permutation state for an unconstrained wide `randc` field.
+struct WideRandcPermState {
+  uint64_t key0 = 0u;
+  uint64_t key1 = 0u;
+  uint64_t counter = 0u;
+  uint32_t width = 0u;
+  bool initialized = false;
+};
 
 /// @brief Fast $O(N)$ Floyd/Fisher-Yates distinct sampling plan for one large `unique` array.
 struct FastUniqueArraySpec {
@@ -272,7 +299,7 @@ struct FastUniqueArraySpec {
   uint32_t elem_width = 32;
   bool elem_signed = false;
   FastDomainIntervals domain;  ///< Used when `elem_width <= 64`.
-  WideUint128 cardinality = 0;
+  WideUint128 cardinality{0};
 };
 
 /// @brief Collection of large `unique` arrays handled via deterministic $O(N)$ sampling.
@@ -394,7 +421,9 @@ struct CraveSolverSnapshot final : sim::SolverSnapshotData {
   std::map<ObjectRandcKey, int> randc_var_ids;                     ///< Active object->vid map.
   std::map<int, std::pair<bool, crave::RandcState>> randc_states;  ///< Per-vid CRAVE randc state.
   std::map<ObjectRandcKey, std::vector<Logic4>>
-      wide_randc_history;  ///< Per-object history for wide (`> 16`-bit) `randc` fields.
+      wide_randc_history;  ///< Per-object history for constrained wide (`> 16`-bit) `randc` fields.
+  std::map<ObjectRandcKey, WideRandcPermState>
+      wide_randc_perm;  ///< Per-object O(1) permutation state for unconstrained wide `randc`.
 };
 
 /// @brief Concrete `sim::ConstraintSolver` adapter backed by Accellera CRAVE (Z3 / CUDD).
@@ -473,6 +502,7 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
   std::unordered_map<uint32_t, ir::ConstraintClassIR> classes_;
   std::map<ObjectRandcKey, int> randc_var_ids_;
   std::map<ObjectRandcKey, std::vector<Logic4>> wide_randc_history_;
+  std::map<ObjectRandcKey, WideRandcPermState> wide_randc_perm_;
   std::vector<sim::SolveOutcome> unsat_history_;
   std::unordered_map<TemplateCacheKey, std::unique_ptr<ClassSolveTemplate>, TemplateCacheKeyHash>
       template_cache_;
@@ -525,6 +555,11 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
 
 /// @brief Infers IEEE 1800-2023 signedness of a constant-foldable `ConstraintExpr`.
 [[nodiscard]] bool InferConstraintExprSigned(
+    const ir::ConstraintExpr& expr,
+    const std::unordered_map<std::string, Logic4>& state_values) noexcept;
+
+/// @brief Infers bit width (clamped to `[1, 64]`) of a constant-foldable `ConstraintExpr`.
+[[nodiscard]] uint32_t InferConstraintExprWidth(
     const ir::ConstraintExpr& expr,
     const std::unordered_map<std::string, Logic4>& state_values) noexcept;
 
@@ -656,6 +691,9 @@ inline constexpr size_t kFastUniqueArrayThreshold = 32u;
     const std::vector<const ir::ConstraintBlockIR*>& blocks,
     const std::unordered_map<std::string, size_t>& rand_array_sizes);
 
+/// @brief Collects non-`.size()` variable/array names referenced by `expr`.
+void CollectExprNonSizeRefs(const ir::ConstraintExpr& expr, std::unordered_set<std::string>& out);
+
 /// @brief Identifies large active `rand` arrays (`>= kFastUniqueArrayThreshold`) eligible for
 /// deterministic $O(N)$ distinct sampling without $O(N^2)$ pairwise Z3 clauses.
 [[nodiscard]] FastUniqueArrayPlan PlanFastUniqueArrays(
@@ -672,6 +710,11 @@ void SampleFastUniqueArrays(const FastUniqueArrayPlan& plan, std::mt19937& activ
 [[nodiscard]] Logic4 SampleUnconstrainedWideRandc(uint32_t width, bool is_signed,
                                                   const std::vector<Logic4>& history,
                                                   std::mt19937& active_rng);
+
+/// @brief Advances an O(1)-state keyed bijective permutation for an unconstrained wide `randc`
+/// field (`width > 16`), resetting and rekeying upon exact cycle exhaustion (IEEE 1800 §18.4.2).
+[[nodiscard]] Logic4 NextUnconstrainedWideRandc(WideRandcPermState& state, uint32_t width,
+                                                bool is_signed, std::mt19937& active_rng);
 
 /// @brief Emits `$pin_wide_randc_*` hard exclusion constraints (`vi != prev`) for `history`.
 void EmitWideRandcExclusions(crave::Context& ctx, crave::ConstraintManager& cm,

@@ -16,8 +16,8 @@ namespace svpp::frontend::detail {
 std::vector<lang::ScopeSegment> BuildDataTypeScopeChain(const lang::DataType& dt);
 std::string BuildDataTypeQualifiedBase(const lang::DataType& dt);
 
-void Lowerer::InstantiateBareDefaultClassSpec(const lang::CompactVector<lang::ScopeSegment>& chain,
-                                              size_t ci, std::optional<size_t> sidx) {
+void Lowerer::InstantiateBareDefaultClassSpec(std::span<const lang::ScopeSegment> chain, size_t ci,
+                                              std::optional<size_t> sidx) {
   if (ci >= chain.size() || design_.classes.size() >= 32768u) {
     return;
   }
@@ -37,8 +37,7 @@ void Lowerer::InstantiateBareDefaultClassSpec(const lang::CompactVector<lang::Sc
     return;
   }
   if (!lead_pkg && chain.size() == 1u && elab_.packages.contains(qname) &&
-      class_owner_inst_by_id_[bit->Index()] == nullptr &&
-      class_pkg_by_id_[bit->Index()] == qname) {
+      class_owner_inst_by_id_[bit->Index()] == nullptr && class_pkg_by_id_[bit->Index()] == qname) {
     return;
   }
   const lang::ClassDecl* cls = class_ast_by_id_[bit->Index()];
@@ -395,9 +394,8 @@ void Lowerer::InstantiateNestedClassSpec(std::string_view base_name,
     if (arg.is_type && arg.type_val != nullptr) {
       if (!arg.type_val->scope_segments.empty()) {
         const auto chain = BuildDataTypeScopeChain(*arg.type_val);
-        const bool lead_pkg =
-            chain.size() > 1u && chain[0].param_args.empty() &&
-            (chain[0].name == "$unit" || elab_.packages.contains(chain[0].name));
+        const bool lead_pkg = chain.size() > 1u && chain[0].param_args.empty() &&
+                              (chain[0].name == "$unit" || elab_.packages.contains(chain[0].name));
         std::string qual;
         for (size_t ci = lead_pkg ? 1u : 0u; ci < chain.size(); ++ci) {
           qual = qual.empty() ? chain[ci].name : (qual + "::" + chain[ci].name);
@@ -600,6 +598,48 @@ ResolvedBaseTypedef Lowerer::ResolveTypedefChainForBase(ClassId cid, std::string
       if (found_td->type.type_name == bare && found_td->type.package_name.empty() &&
           found_td->type.scope_segments.empty() && found_td->type.class_param_args.empty()) {
         return {.base_name = bare, .def_pkg = search_pkg, .param_args = nullptr};
+      }
+      if (!found_td->type.scope_segments.empty()) {
+        std::optional<ClassId> scoped_cid;
+        if (found_td->type.package_name.empty() && !td_pkg.empty()) {
+          auto chain = BuildDataTypeScopeChain(found_td->type);
+          chain.insert(chain.begin(), lang::ScopeSegment{.name = td_pkg});
+          scoped_cid = ResolveScopedClassChain(chain, {}, sidx);
+        }
+        if (!scoped_cid.has_value())
+          scoped_cid = ResolveScopedClassChain(BuildDataTypeScopeChain(found_td->type), {}, sidx);
+        bool resolved_member = false;
+        if (scoped_cid.has_value() && found_td->type.class_param_args.empty()) {
+          for (ClassId p = *scoped_cid; p.IsValid(); p = design_.classes[p.Index()].base_class) {
+            if (p.Index() >= class_param_envs_.size())
+              continue;
+            const ClassParamEnv& pe = class_param_envs_[p.Index()];
+            const lang::ResolvedType* hit = nullptr;
+            if (const auto it = pe.typedefs.find(found_td->type.type_name); it != pe.typedefs.end())
+              hit = &it->second;
+            else if (const auto pit = pe.type_params.find(found_td->type.type_name);
+                     pit != pe.type_params.end())
+              hit = &pit->second;
+            if (hit != nullptr && hit->kind == lang::BaseTypeKind::kNamed &&
+                !hit->type_name.empty()) {
+              cur_name = hit->type_name, cur_pkg.clear(), search_pkg = td_pkg;
+              resolved_member = true;
+              break;
+            }
+          }
+        }
+        if (resolved_member)
+          continue;
+        const std::string qbase =
+            scoped_cid.has_value()
+                ? (design_.classes[scoped_cid->Index()].name + "::" + found_td->type.type_name)
+                : BuildDataTypeQualifiedBase(found_td->type);
+        if (!found_td->type.class_param_args.empty())
+          return {.base_name = qbase,
+                  .def_pkg = td_pkg,
+                  .param_args = &found_td->type.class_param_args};
+        cur_name = qbase, cur_pkg.clear(), search_pkg = td_pkg;
+        continue;
       }
       if (!found_td->type.class_param_args.empty()) {
         std::string target_pkg;

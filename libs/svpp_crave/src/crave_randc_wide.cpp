@@ -46,8 +46,7 @@ namespace {
 // Exact `__int128` interval-set & uniform sampling helpers
 // -----------------------------------------------------------------------------
 
-[[nodiscard]] std::pair<WideInt128, WideInt128> FullBounds128(uint32_t width,
-                                                              bool is_signed) noexcept {
+[[nodiscard]] std::pair<WideInt128, WideInt128> FullBounds128(uint32_t width, bool is_signed) {
   if (!is_signed) {
     return {WideInt128{0}, (WideInt128{1} << width) - WideInt128{1}};
   }
@@ -127,22 +126,20 @@ namespace {
   return out;
 }
 
-[[nodiscard]] WideUint128 DomainCardinality128(const FastDomainIntervals& dom) noexcept {
-  WideUint128 total = 0;
+[[nodiscard]] WideUint128 DomainCardinality128(const FastDomainIntervals& dom) {
+  WideUint128 total{0};
   for (const auto& [lo, hi] : dom) {
     total += static_cast<WideUint128>(hi - lo) + WideUint128{1};
   }
   return total;
 }
 
-[[nodiscard]] WideUint128 DrawUniformU128(WideUint128 total, std::mt19937& rng) noexcept {
+[[nodiscard]] WideUint128 DrawUniformU128(const WideUint128& total, std::mt19937& rng) {
   if (total <= WideUint128{1}) {
-    return 0;
+    return WideUint128{0};
   }
   auto draw64 = [&]() noexcept {
-    const uint64_t lo = static_cast<uint64_t>(rng());
-    const uint64_t hi = static_cast<uint64_t>(rng());
-    return lo | (hi << 32u);
+    return static_cast<uint64_t>(rng()) | (static_cast<uint64_t>(rng()) << 32u);
   };
   if (total <= (WideUint128{1} << 32u)) {
     const uint64_t n = static_cast<uint64_t>(total);
@@ -170,147 +167,58 @@ namespace {
 }
 
 // -----------------------------------------------------------------------------
-// Fast-unique AST inspection helpers
+// Fast-unique domain extraction helpers
 // -----------------------------------------------------------------------------
 
-void CollectExprNonSizeRefs(const ir::ConstraintExpr& expr, std::unordered_set<std::string>& out) {
-  auto sub = [&](const ir::ConstraintExprPtr& p) {
-    if (p) {
-      CollectExprNonSizeRefs(*p, out);
-    }
-  };
-  std::visit(
-      [&](const auto& node) {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
-          out.insert(node.name);
-        } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
-          out.insert(node.array_name);
-          sub(node.index);
-        } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
-          out.insert(node.array_name);
-          sub(node.with_expr);
-        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr> ||
-                             std::is_same_v<T, ir::CCastExpr>) {
-          sub(node.operand);
-        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
-          sub(node.lhs);
-          sub(node.rhs);
-        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
-          sub(node.cond);
-          sub(node.then_expr);
-          sub(node.else_expr);
-        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
-          sub(node.base);
-        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
-          sub(node.arg);
-        } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
-          sub(node.value);
-          for (const ir::CInsideRange& r : node.ranges) {
-            sub(r.low);
-            sub(r.high);
-          }
-        } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
-          sub(node.init_expr);
-          sub(node.limit_expr);
-          sub(node.step_expr);
-          sub(node.init_acc);
-          sub(node.body_expr);
-        }
-      },
-      expr.node);
-}
-
 void CollectItemNonSizeRefs(const ir::ConstraintItem& item, std::unordered_set<std::string>& out) {
-  auto sub_expr = [&](const ir::ConstraintExprPtr& p) {
+  auto sub_e = [&](const ir::ConstraintExprPtr& p) {
     if (p) {
       CollectExprNonSizeRefs(*p, out);
     }
   };
-  auto sub_items = [&](const std::vector<ir::ConstraintItem>& items) {
-    for (const ir::ConstraintItem& sub : items) {
-      CollectItemNonSizeRefs(sub, out);
+  auto sub_i = [&](const std::vector<ir::ConstraintItem>& items) {
+    for (const ir::ConstraintItem& s : items) {
+      CollectItemNonSizeRefs(s, out);
     }
   };
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
-          sub_expr(node.expr);
+          sub_e(node.expr);
         } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
-          sub_expr(node.target);
+          sub_e(node.target);
           for (const ir::DistItemIR& di : node.items) {
-            sub_expr(di.low);
-            sub_expr(di.high);
-            sub_expr(di.weight);
+            sub_e(di.low);
+            sub_e(di.high);
+            sub_e(di.weight);
           }
         } else if constexpr (std::is_same_v<T, ir::SolveOrderItem>) {
           out.insert(node.before.begin(), node.before.end());
           out.insert(node.after.begin(), node.after.end());
-          for (const ir::ConstraintExprPtr& e : node.before_exprs) {
-            sub_expr(e);
+          for (const auto& e : node.before_exprs) {
+            sub_e(e);
           }
-          for (const ir::ConstraintExprPtr& e : node.after_exprs) {
-            sub_expr(e);
+          for (const auto& e : node.after_exprs) {
+            sub_e(e);
           }
         } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
-          sub_expr(node.cond);
-          sub_items(node.body);
+          sub_e(node.cond);
+          sub_i(node.body);
         } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
-          sub_expr(node.cond);
-          sub_items(node.then_body);
-          sub_items(node.else_body);
+          sub_e(node.cond);
+          sub_i(node.then_body);
+          sub_i(node.else_body);
         } else if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
-          for (const ir::ConstraintExprPtr& t : node.targets) {
-            sub_expr(t);
+          for (const auto& t : node.targets) {
+            sub_e(t);
           }
         } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
           if (!node.array_name.starts_with("__fixed:")) {
             out.insert(node.array_name);
           }
-          sub_items(node.body);
+          sub_i(node.body);
         }
-      },
-      item.node);
-}
-
-[[nodiscard]] bool ItemHasLargeUnique(
-    const ir::ConstraintItem& item,
-    const std::unordered_map<std::string, size_t>& rand_array_sizes) {
-  return std::visit(
-      [&](const auto& node) -> bool {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
-          for (const ir::ConstraintExprPtr& t : node.targets) {
-            if (!t) {
-              continue;
-            }
-            if (const auto* vr = std::get_if<ir::CVarRefExpr>(&t->node); vr != nullptr) {
-              if (const auto it = rand_array_sizes.find(vr->name);
-                  it != rand_array_sizes.end() && it->second >= kFastUniqueArrayThreshold) {
-                return true;
-              }
-            }
-          }
-          return false;
-        } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
-          return std::ranges::any_of(node.body, [&](const ir::ConstraintItem& sub) {
-            return ItemHasLargeUnique(sub, rand_array_sizes);
-          });
-        } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
-          return std::ranges::any_of(node.then_body,
-                                     [&](const ir::ConstraintItem& sub) {
-                                       return ItemHasLargeUnique(sub, rand_array_sizes);
-                                     }) ||
-                 std::ranges::any_of(node.else_body, [&](const ir::ConstraintItem& sub) {
-                   return ItemHasLargeUnique(sub, rand_array_sizes);
-                 });
-        } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
-          return std::ranges::any_of(node.body, [&](const ir::ConstraintItem& sub) {
-            return ItemHasLargeUnique(sub, rand_array_sizes);
-          });
-        }
-        return false;
       },
       item.node);
 }
@@ -348,6 +256,63 @@ struct FastUniqueCand {
   return out;
 }
 
+[[nodiscard]] bool IsContextWidthInvariantBound(
+    const ir::ConstraintExpr& expr, const std::unordered_map<std::string, Logic4>& state_values,
+    bool signed_cmp) {
+  auto sub = [&](const ir::ConstraintExprPtr& p) {
+    return p != nullptr && IsContextWidthInvariantBound(*p, state_values, signed_cmp);
+  };
+  return std::visit(
+      [&](const auto& node) -> bool {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::CConstExpr>) {
+          return !node.value.HasUnknown() && node.value.Width() <= 64u;
+        } else if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
+          if (const auto it = state_values.find(node.name); it != state_values.end()) {
+            return !it->second.HasUnknown() && it->second.Width() <= 64u;
+          }
+          return node.width >= 1u && node.width <= 64u;
+        } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
+          return true;
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
+          if (node.op == ir::CUnaryOp::kBitNot) {
+            return false;
+          }
+          if (node.op == ir::CUnaryOp::kMinus) {
+            if (!signed_cmp || !node.operand) {
+              return false;
+            }
+            const auto* c = std::get_if<ir::CConstExpr>(&node.operand->node);
+            return c != nullptr && !c->value.HasUnknown() && c->value.Width() >= 2u &&
+                   c->value.Width() <= 64u && c->value.IsSigned() &&
+                   c->value.Bit(c->value.Width() - 1u) == Bit4::kZero;
+          }
+          return sub(node.operand);
+        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
+          if (node.op == ir::CBinaryOp::kBitXnor ||
+              (signed_cmp && (node.op < ir::CBinaryOp::kLogAnd || node.op > ir::CBinaryOp::kGe)))
+            return false;
+          if (node.op >= ir::CBinaryOp::kEq && node.op <= ir::CBinaryOp::kGe && node.lhs &&
+              node.rhs && InferConstraintExprSigned(*node.lhs, state_values) &&
+              InferConstraintExprSigned(*node.rhs, state_values))
+            return IsContextWidthInvariantBound(*node.lhs, state_values, true) &&
+                   IsContextWidthInvariantBound(*node.rhs, state_values, true);
+          return sub(node.lhs) && sub(node.rhs);
+        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
+          return sub(node.base);
+        } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
+          return node.operand != nullptr &&
+                 IsContextWidthInvariantBound(
+                     *node.operand, state_values,
+                     signed_cmp || InferConstraintExprSigned(*node.operand, state_values));
+        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
+          return sub(node.arg);
+        }
+        return false;
+      },
+      expr.node);
+}
+
 [[nodiscard]] std::optional<FastDomainIntervals> EvalElemRelDomain(
     const FastUniqueArraySpec& sp, ir::CBinaryOp op, const ir::ConstraintExpr& bound_expr,
     std::string_view iter_var, const std::unordered_map<std::string, Logic4>& state_values,
@@ -361,7 +326,12 @@ struct FastUniqueCand {
   static const std::unordered_map<std::string, int64_t> kEmptyIter;
   const bool expr_signed = InferConstraintExprSigned(bound_expr, state_values);
   const bool signed_cmp = sp.elem_signed && expr_signed;
-  WideInt128 cv = 0;
+  if (!IsContextWidthInvariantBound(bound_expr, state_values, signed_cmp)) {
+    return std::nullopt;
+  }
+  const uint32_t ctx_w =
+      std::max(sp.elem_width, InferConstraintExprWidth(bound_expr, state_values));
+  WideInt128 cv{0};
   if (signed_cmp) {
     const auto v =
         TryEvalConstI64(bound_expr, state_values, kEmptyIter, array_sizes, &active_rand_vars);
@@ -369,27 +339,26 @@ struct FastUniqueCand {
       return std::nullopt;
     }
     cv = static_cast<WideInt128>(*v);
+    const auto ctx_b = FullBounds128(ctx_w, true);
+    if (cv < ctx_b.first || cv > ctx_b.second) {
+      return std::nullopt;
+    }
   } else {
     const auto v =
         TryEvalConstU64(bound_expr, state_values, kEmptyIter, array_sizes, &active_rand_vars);
-    if (!v.has_value()) {
+    if (!v.has_value() || *v > MaskForWidth(ctx_w)) {
       return std::nullopt;
     }
     cv = static_cast<WideInt128>(*v);
   }
   const auto bounds = FullBounds128(sp.elem_width, signed_cmp);
   FastDomainIntervals raw =
-      (op == ir::CBinaryOp::kEq)
-          ? ClampInterval128(cv, cv, bounds)
-          : (op == ir::CBinaryOp::kNeq)
-                ? ComplementDomain128(ClampInterval128(cv, cv, bounds), bounds)
-                : (op == ir::CBinaryOp::kLt)
-                      ? ClampInterval128(bounds.first, cv - WideInt128{1}, bounds)
-                      : (op == ir::CBinaryOp::kLe)
-                            ? ClampInterval128(bounds.first, cv, bounds)
-                            : (op == ir::CBinaryOp::kGt)
-                                  ? ClampInterval128(cv + WideInt128{1}, bounds.second, bounds)
-                                  : ClampInterval128(cv, bounds.second, bounds);
+      (op == ir::CBinaryOp::kEq)    ? ClampInterval128(cv, cv, bounds)
+      : (op == ir::CBinaryOp::kNeq) ? ComplementDomain128(ClampInterval128(cv, cv, bounds), bounds)
+      : (op == ir::CBinaryOp::kLt)  ? ClampInterval128(bounds.first, cv - WideInt128{1}, bounds)
+      : (op == ir::CBinaryOp::kLe)  ? ClampInterval128(bounds.first, cv, bounds)
+      : (op == ir::CBinaryOp::kGt)  ? ClampInterval128(cv + WideInt128{1}, bounds.second, bounds)
+                                    : ClampInterval128(cv, bounds.second, bounds);
   if (!signed_cmp && sp.elem_signed) {
     // IEEE 1800-2023 §11.8.1: map unsigned comparison bit-patterns onto signed element values.
     FastDomainIntervals mapped;
@@ -516,25 +485,10 @@ struct FastUniqueCand {
 // Fast-unique public entry points
 // -----------------------------------------------------------------------------
 
-bool HasLargeUniqueArrayCandidate(const std::vector<const ir::ConstraintBlockIR*>& blocks,
-                                  const std::unordered_map<std::string, size_t>& rand_array_sizes) {
-  for (const ir::ConstraintBlockIR* blk : blocks) {
-    if (blk == nullptr) {
-      continue;
-    }
-    for (const ir::ConstraintItem& item : blk->items) {
-      if (ItemHasLargeUnique(item, rand_array_sizes)) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-FastUniqueArrayPlan PlanFastUniqueArrays(const sim::SolveRequest& req,
-                                         const std::vector<const ir::RandFieldDecl*>& dedup_fields,
-                                         const std::vector<const ir::ConstraintBlockIR*>& blocks,
-                                         const std::unordered_map<std::string, size_t>& array_sizes) {
+FastUniqueArrayPlan PlanFastUniqueArrays(
+    const sim::SolveRequest& req, const std::vector<const ir::RandFieldDecl*>& dedup_fields,
+    const std::vector<const ir::ConstraintBlockIR*>& blocks,
+    const std::unordered_map<std::string, size_t>& array_sizes) {
   FastUniqueArrayPlan plan;
   std::unordered_map<std::string, FastUniqueCand> cands;
   std::unordered_map<std::string, VarInfo> active_rand_vars;
@@ -637,10 +591,9 @@ FastUniqueArrayPlan PlanFastUniqueArrays(const sim::SolveRequest& req,
         }
         if (ok && !target_arr.empty()) {
           const size_t len = cands[target_arr].spec.length;
-          const bool covers_all =
-              (rng.count == len) &&
-              ((rng.start == 0 && rng.step == 1) ||
-               (rng.start == static_cast<int64_t>(len - 1u) && rng.step == -1));
+          const bool covers_all = (rng.count == len) &&
+                                  ((rng.start == 0 && rng.step == 1) ||
+                                   (rng.start == static_cast<int64_t>(len - 1u) && rng.step == -1));
           if (covers_all) {
             FastUniqueCand& c = cands[target_arr];
             c.has_foreach_bound = true;
@@ -724,14 +677,13 @@ void SampleFastUniqueArrays(const FastUniqueArrayPlan& plan, std::mt19937& activ
     }
     // Fisher-Yates shuffle for uniformly random element ordering.
     for (size_t i = n; i > 1u; --i) {
-      const auto j =
-          static_cast<size_t>(DrawUniformU128(static_cast<WideUint128>(i), active_rng));
+      const auto j = static_cast<size_t>(DrawUniformU128(static_cast<WideUint128>(i), active_rng));
       std::swap(chosen[i - 1u], chosen[j]);
     }
 
     std::vector<WideUint128> prefix;
     prefix.reserve(spec.domain.size());
-    WideUint128 acc = 0;
+    WideUint128 acc{0};
     for (const auto& [lo, hi] : spec.domain) {
       acc += static_cast<WideUint128>(hi - lo) + WideUint128{1};
       prefix.push_back(acc);
@@ -742,27 +694,90 @@ void SampleFastUniqueArrays(const FastUniqueArrayPlan& plan, std::mt19937& activ
       const size_t iv_i = static_cast<size_t>(it - prefix.begin());
       const WideUint128 prev = (iv_i > 0u) ? prefix[iv_i - 1u] : WideUint128{0};
       const WideInt128 val = spec.domain[iv_i].first + static_cast<WideInt128>(k - prev);
+      const uint64_t raw = WideSignedToU64(val);
       elems.push_back(spec.elem_signed
-                          ? Logic4::FromI64(spec.elem_width, static_cast<int64_t>(val), true)
-                          : Logic4::FromU64(spec.elem_width, static_cast<uint64_t>(val), false));
+                          ? Logic4::FromI64(spec.elem_width, static_cast<int64_t>(raw), true)
+                          : Logic4::FromU64(spec.elem_width, raw, false));
     }
     out_arrays.emplace(aname, std::move(elems));
   }
 }
 
 // -----------------------------------------------------------------------------
-// Wide `randc` (`> 16` bits) helpers & cycle-resetting `SolveFixedSizes`
+// Wide `randc` (`> 16` bits) O(1) keyed Feistel bijection & exclusion helpers
 // -----------------------------------------------------------------------------
+
+namespace {
+
+[[nodiscard]] uint64_t FeistelMix64(uint64_t val, uint64_t rk) noexcept {
+  uint64_t z = val ^ rk;
+  z = (z ^ (z >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+  z = (z ^ (z >> 27u)) * 0x94D049BB133111EBULL;
+  return z ^ (z >> 31u);
+}
+
+/// @brief 4-round reversible Feistel bijection on `[0, 2^w - 1]` for any `2 <= w <= 64`.
+[[nodiscard]] uint64_t PermuteBitsU64(uint64_t x, uint32_t w, uint64_t k0, uint64_t k1) noexcept {
+  const uint32_t lo_bits = w / 2u;
+  const uint32_t hi_bits = w - lo_bits;
+  const uint64_t lo_mask = (uint64_t{1} << lo_bits) - 1u;
+  const uint64_t hi_mask = (uint64_t{1} << hi_bits) - 1u;
+  uint64_t l = (x >> lo_bits) & hi_mask;
+  uint64_t r = x & lo_mask;
+  for (uint32_t rnd = 0u; rnd < 4u; ++rnd) {
+    const uint64_t rk_a = k0 ^ (k1 * (2u * rnd + 1u)) ^ (0x9E3779B97F4A7C15ULL * (rnd + 1u));
+    const uint64_t rk_b = k1 ^ (k0 * (2u * rnd + 2u)) ^ (0xD1B54A32D192ED03ULL * (rnd + 1u));
+    l = (l ^ FeistelMix64(r, rk_a)) & hi_mask;
+    r = (r ^ FeistelMix64(l, rk_b)) & lo_mask;
+  }
+  return (l << lo_bits) | r;
+}
+
+}  // namespace
 
 Logic4 SampleUnconstrainedWideRandc(uint32_t width, bool is_signed,
                                     const std::vector<Logic4>& history, std::mt19937& active_rng) {
-  for (int attempt = 0; attempt < 128; ++attempt) {
+  for (int attempt = 0; attempt < 16; ++attempt) {
     Logic4 cand = DrawRandomLogic4(width, is_signed, active_rng);
-    if (std::ranges::find(history, cand) == history.end()) {
+    if (history.empty() || std::ranges::find(history, cand) == history.end()) {
       return cand;
     }
   }
   return DrawRandomLogic4(width, is_signed, active_rng);
+}
+
+Logic4 NextUnconstrainedWideRandc(WideRandcPermState& state, uint32_t width, bool is_signed,
+                                  std::mt19937& active_rng) {
+  auto draw_u64 = [&active_rng]() noexcept {
+    return static_cast<uint64_t>(active_rng()) | (static_cast<uint64_t>(active_rng()) << 32u);
+  };
+  if (!state.initialized || state.width != width) {
+    state = WideRandcPermState{draw_u64(), draw_u64(), 0u, width, true};
+  }
+  const uint64_t k0 = state.key0;
+  const uint64_t k1 = state.key1;
+  const uint64_t w0 = PermuteBitsU64(state.counter, std::min<uint32_t>(width, 64u), k0, k1);
+  if ((++state.counter == 0u && width >= 64u) ||
+      (width < 64u && state.counter == (uint64_t{1} << width))) {
+    state.counter = 0u;
+    state.key0 = draw_u64();
+    state.key1 = draw_u64();
+  }
+  if (width <= 64u) {
+    return Logic4::FromU64(width, w0, is_signed);
+  }
+  Logic4 out = Logic4::Zero(width, is_signed);
+  for (uint32_t wi = 0u; wi * 64u < width; ++wi) {
+    const uint64_t word =
+        (wi == 0u) ? w0
+                   : FeistelMix64(w0 ^ (static_cast<uint64_t>(wi) * 0x9E3779B97F4A7C15ULL),
+                                  k0 ^ (k1 + static_cast<uint64_t>(wi) * 0xBF58476D1CE4E5B9ULL));
+    const uint32_t base = wi * 64u;
+    for (uint32_t b = base, end = std::min(width, base + 64u); b < end; ++b) {
+      out.SetBit(b, (((word >> (b - base)) & 1u) != 0u) ? Bit4::kOne : Bit4::kZero);
+    }
+  }
+  return out;
 }
 
 void EmitWideRandcExclusions(crave::Context& ctx, crave::ConstraintManager& cm,

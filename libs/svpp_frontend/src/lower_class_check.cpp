@@ -7,6 +7,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <bit>
 #include <unordered_set>
 
 #include "lower_internal.hpp"
@@ -289,9 +290,9 @@ Status Lowerer::CheckMemberVisibility(std::string_view member_name,
           ? fmt::format("class '{}'", design_.classes[current_class_.Index()].name)
           : "outside class";
   if (access.is_local) {
-    const bool same_or_enc = current_class_.IsValid() &&
-                             (current_class_ == access.owner_class ||
-                              IsEnclosedByClass(current_class_, access.owner_class));
+    const bool same_or_enc =
+        current_class_.IsValid() && (current_class_ == access.owner_class ||
+                                     IsEnclosedByClass(current_class_, access.owner_class));
     const bool same_tmpl =
         !same_or_enc && current_class_.IsValid() && IsUnspecializedTemplate(current_class_) &&
         current_class_.Index() < class_ast_by_id_.size() &&

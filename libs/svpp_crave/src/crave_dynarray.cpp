@@ -553,9 +553,8 @@ Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
                 crave::FixWidthVisitor fwv;
                 crave::NodePtr fixed(fwv.fixWidth(*full));
                 const int cid = lc.AllocLocalConstraintId();
-                const std::string raw_name = (lc.item_seq == 0u)
-                                                 ? bname
-                                                 : fmt::format("{}#{}", bname, lc.item_seq);
+                const std::string raw_name =
+                    (lc.item_seq == 0u) ? bname : fmt::format("{}#{}", bname, lc.item_seq);
                 ++lc.item_seq;
                 const std::string cname = lc.AllocUniqueConstraintName(raw_name);
                 lc.cm.makeConstraint(cname, cid, fixed, &lc.ctx, block_soft, false);
@@ -604,7 +603,7 @@ namespace {
   return c->isBool() ? (c->value() != 0u) : ((c->value() & MaskForWidth(c->bitsize())) != 0u);
 }
 
-[[nodiscard]] WideInt128 ConstSignedVal128Local(const crave::Constant& c) noexcept {
+[[nodiscard]] WideInt128 ConstSignedVal128Local(const crave::Constant& c) {
   const uint32_t w = c.bitsize();
   const uint64_t m = MaskForWidth(w);
   const uint64_t bits = c.value() & m;
@@ -612,14 +611,6 @@ namespace {
     return static_cast<WideInt128>(static_cast<int64_t>(w >= 64u ? bits : (bits | ~m)));
   }
   return static_cast<WideInt128>(bits);
-}
-
-[[nodiscard]] bool FitsSignedWidthLocal(WideInt128 v, uint32_t w) noexcept {
-  if (w < 2u || w > 64u) {
-    return false;
-  }
-  const WideInt128 half = WideInt128{1} << (w - 1u);
-  return v >= -half && v <= (half - WideInt128{1});
 }
 
 }  // namespace
@@ -640,17 +631,11 @@ crave::NodePtr TryFoldUnaryConst(ir::CUnaryOp op, const crave::NodePtr& operand)
     case ir::CUnaryOp::kPlus:
       return operand;
     case ir::CUnaryOp::kMinus:
-      if (raw == 0u) {
-        return {new crave::Constant(0u, w, c->sign())};
-      }
-      if (c->sign() && FitsSignedWidthLocal(-ConstSignedVal128Local(*c), w)) {
-        return {
-            new crave::Constant(static_cast<uint64_t>(-ConstSignedVal128Local(*c)) & m, w, true)};
-      }
-      return {};
+      // IEEE 1800-2023 §11.8.2: only `-0` is invariant across wider unsigned/signed contexts.
+      return (raw == 0u) ? crave::NodePtr(new crave::Constant(0u, w, c->sign())) : crave::NodePtr();
     case ir::CUnaryOp::kBitNot:
-      return (c->sign() && w >= 2u) ? crave::NodePtr(new crave::Constant((~raw) & m, w, true))
-                                    : crave::NodePtr();
+      // Context-width-sensitive (`~0` fills extended bits with 1s); always keep unfolded for Z3.
+      return {};
     case ir::CUnaryOp::kRedOr:
       return {new crave::Constant(raw != 0u)};
     case ir::CUnaryOp::kRedNor:
@@ -682,9 +667,11 @@ crave::NodePtr TryFoldTernaryConst(const crave::NodePtr& cond, const crave::Node
     const bool rs = tc->sign() && ec->sign();
     if (!(rw == 1u && rs)) {
       const crave::Constant* pick = *cb ? tc : ec;
-      const uint64_t val =
-          rs ? (static_cast<uint64_t>(ConstSignedVal128Local(*pick)) & MaskForWidth(rw))
-             : (pick->value() & MaskForWidth(pick->bitsize()));
+      if (rs && pick->bitsize() != rw && ConstSignedVal128Local(*pick) < WideInt128{0}) {
+        return {};
+      }
+      const uint64_t val = rs ? (WideSignedToU64(ConstSignedVal128Local(*pick)) & MaskForWidth(rw))
+                              : (pick->value() & MaskForWidth(pick->bitsize()));
       return {new crave::Constant(val, rw, rs)};
     }
   } else if ((crave::is_boolean_ir_node(*then_n) && crave::is_boolean_ir_node(*else_n)) ||
@@ -718,10 +705,58 @@ crave::NodePtr TryFoldCastConst(const crave::NodePtr& op, uint32_t target_width,
   if (out_w > 64u || (out_w == 1u && want_signed)) {
     return {};
   }
-  const uint64_t raw =
-      oc->sign() ? (static_cast<uint64_t>(ConstSignedVal128Local(*oc)) & MaskForWidth(out_w))
-                 : ((oc->value() & MaskForWidth(oc->bitsize())) & MaskForWidth(out_w));
+  const uint64_t raw = oc->sign()
+                           ? (WideSignedToU64(ConstSignedVal128Local(*oc)) & MaskForWidth(out_w))
+                           : ((oc->value() & MaskForWidth(oc->bitsize())) & MaskForWidth(out_w));
   return {new crave::Constant(raw, out_w, want_signed)};
+}
+
+void CollectExprNonSizeRefs(const ir::ConstraintExpr& expr, std::unordered_set<std::string>& out) {
+  auto sub = [&](const ir::ConstraintExprPtr& p) {
+    if (p) {
+      CollectExprNonSizeRefs(*p, out);
+    }
+  };
+  std::visit(
+      [&](const auto& node) {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
+          out.insert(node.name);
+        } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
+          out.insert(node.array_name);
+          sub(node.index);
+        } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
+          out.insert(node.array_name);
+          sub(node.with_expr);
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr> ||
+                             std::is_same_v<T, ir::CCastExpr>) {
+          sub(node.operand);
+        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
+          sub(node.lhs);
+          sub(node.rhs);
+        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
+          sub(node.cond);
+          sub(node.then_expr);
+          sub(node.else_expr);
+        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
+          sub(node.base);
+        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
+          sub(node.arg);
+        } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
+          sub(node.value);
+          for (const ir::CInsideRange& r : node.ranges) {
+            sub(r.low);
+            sub(r.high);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
+          sub(node.init_expr);
+          sub(node.limit_expr);
+          sub(node.step_expr);
+          sub(node.init_acc);
+          sub(node.body_expr);
+        }
+      },
+      expr.node);
 }
 
 }  // namespace svpp::crave_adapter::detail

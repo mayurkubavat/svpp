@@ -852,4 +852,304 @@ module top; endmodule
   EXPECT_EQ(failures.load(), 0);
 }
 
+TEST(SvppCraveDiffTest, ConstFoldContextSignednessIeee11_8_2) {
+  CompileOptions copts;
+  copts.features.enable_crv = true;
+  auto design = CompileString("ctx_fold_11_8_2.sv", R"(
+class CtxFold;
+  rand logic [15:0] u_neg;
+  rand logic [15:0] u_not;
+  rand logic [15:0] u_neg_add;
+  rand logic [15:0] u_signed_add;
+  rand logic [15:0] u_xnor;
+  rand logic [15:0] u_tern;
+  constraint c {
+    u_neg == (-8'sd1);
+    u_not == (~8'sd0);
+    u_neg_add == (-8'sd1 + 8'sd1);
+    u_signed_add == (8'shFF + 8'sd1);
+    u_xnor == (8'sd0 ~^ 8'sd0);
+    u_tern == (1'b1 ? 8'shFF : 16'sd0);
+  }
+endclass
+module top; endmodule
+)",
+                              copts);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  ASSERT_EQ(design->constraint_classes.size(), 1u);
+  const auto& ccir = design->constraint_classes[0];
+
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 77});
+  ASSERT_TRUE(solver->RegisterClass(ccir).has_value());
+  svpp::sim::SolveRequest req;
+  req.class_id = ccir.class_id;
+  req.object_id = svpp::ObjectId(1);
+
+  auto res = solver->Solve(req);
+  ASSERT_TRUE(res.has_value() && res->sat);
+  EXPECT_EQ(res->assignments.at("u_neg").ToU64().value_or(0), 0xFFFFu);
+  EXPECT_EQ(res->assignments.at("u_not").ToU64().value_or(0), 0xFFFFu);
+  EXPECT_EQ(res->assignments.at("u_neg_add").ToU64().value_or(1), 0x0000u);
+  EXPECT_EQ(res->assignments.at("u_signed_add").ToU64().value_or(0), 0x0100u);
+  EXPECT_EQ(res->assignments.at("u_xnor").ToU64().value_or(0), 0xFFFFu);
+  EXPECT_EQ(res->assignments.at("u_tern").ToU64().value_or(0), 0x00FFu);
+}
+
+TEST(SvppCraveDiffTest, FastUniqueContextWidthMismatchFallback) {
+  CompileOptions copts;
+  copts.features.enable_crv = true;
+
+  // 1. 8-bit `unique` array with overflowing `8'd200 + 8'd200` (wraps to 144 in 8-bit context).
+  {
+    auto design = CompileString("unique_wrap8.sv", R"(
+class UniqueWrap8;
+  rand bit [7:0] a[32];
+  constraint c {
+    unique { a };
+    foreach (a[i]) a[i] < (8'd200 + 8'd200);
+  }
+endclass
+module top; endmodule
+)",
+                                copts);
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    const auto& ccir = design->constraint_classes[0];
+    auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 123});
+    ASSERT_TRUE(solver->RegisterClass(ccir).has_value());
+    svpp::sim::SolveRequest req;
+    req.class_id = ccir.class_id;
+    req.object_id = svpp::ObjectId(1);
+    auto res = solver->Solve(req);
+    ASSERT_TRUE(res.has_value() && res->sat);
+    const auto& arr = res->array_assignments.at("a");
+    ASSERT_EQ(arr.size(), 32u);
+    std::set<uint64_t> seen;
+    for (const Logic4& elem : arr) {
+      const uint64_t v = elem.ToU64().value_or(999u);
+      EXPECT_LT(v, 144u);
+      EXPECT_TRUE(seen.insert(v).second);
+    }
+  }
+
+  // 2. 16-bit `unique` array with `a[i] > (-8'd1)` (16'hFFFF -> UNSAT) and `a[i] > (~8'd0)`.
+  for (const std::string& expr : {std::string("(-8'd1)"), std::string("(~8'd0)")}) {
+    const std::string src =
+        "class UniqueUnsat16;\n"
+        "  rand bit [15:0] a[32];\n"
+        "  constraint c {\n"
+        "    unique { a };\n"
+        "    foreach (a[i]) a[i] > " +
+        expr +
+        ";\n"
+        "  }\n"
+        "endclass\n"
+        "module top; endmodule\n";
+    auto design = CompileString("unique_unsat16.sv", src, copts);
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    const auto& ccir = design->constraint_classes[0];
+    auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 124});
+    ASSERT_TRUE(solver->RegisterClass(ccir).has_value());
+    svpp::sim::SolveRequest req;
+    req.class_id = ccir.class_id;
+    req.object_id = svpp::ObjectId(1);
+    auto res = solver->Solve(req);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_FALSE(res->sat) << "Expected UNSAT for a[i] > " << expr;
+  }
+}
+
+TEST(SvppCraveDiffTest, UnconstrainedWideRandcBijectiveAndSignedDistReversed) {
+  CompileOptions copts;
+  copts.features.enable_crv = true;
+
+  // 1. Exact full cycle + cycle reset on 17-bit unconstrained `randc` (2^17 = 131072 draws).
+  {
+    auto design = CompileString("wide_randc_17.sv", R"(
+class Wide17;
+  randc bit [16:0] r17;
+endclass
+module top; endmodule
+)",
+                                copts);
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    const auto& ccir = design->constraint_classes[0];
+    auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 404});
+    ASSERT_TRUE(solver->RegisterClass(ccir).has_value());
+    svpp::sim::SolveRequest req;
+    req.class_id = ccir.class_id;
+    req.object_id = svpp::ObjectId(11);
+
+    constexpr size_t kCycle = size_t{1} << 17u;
+    std::vector<uint8_t> seen(kCycle, 0u);
+    std::vector<uint64_t> first_prefix;
+    first_prefix.reserve(64u);
+    for (size_t i = 0u; i < kCycle; ++i) {
+      auto res = solver->Solve(req);
+      ASSERT_TRUE(res.has_value() && res->sat);
+      const uint64_t v = res->assignments.at("r17").ToU64().value_or(kCycle);
+      ASSERT_LT(v, kCycle);
+      ASSERT_EQ(seen[v], 0u) << "Duplicate in 17-bit randc cycle at draw " << i;
+      seen[v] = 1u;
+      if (i < 64u) {
+        first_prefix.push_back(v);
+      }
+    }
+
+    // Cycle 2 must start cleanly with fresh distinct values and a new permutation key.
+    std::set<uint64_t> cycle2_seen;
+    std::vector<uint64_t> second_prefix;
+    second_prefix.reserve(64u);
+    for (size_t i = 0u; i < 1024u; ++i) {
+      auto res = solver->Solve(req);
+      ASSERT_TRUE(res.has_value() && res->sat);
+      const uint64_t v = res->assignments.at("r17").ToU64().value_or(kCycle);
+      ASSERT_LT(v, kCycle);
+      EXPECT_TRUE(cycle2_seen.insert(v).second);
+      if (i < 64u) {
+        second_prefix.push_back(v);
+      }
+    }
+    EXPECT_NE(first_prefix, second_prefix);
+  }
+
+  // 2. 32-bit & 80-bit unconstrained `randc` uniqueness, high-bit entropy, and snapshot rollback.
+  {
+    auto design = CompileString("wide_randc_32_80.sv", R"(
+class WideMulti;
+  randc bit [31:0] r32;
+  randc bit [79:0] r80;
+endclass
+module top; endmodule
+)",
+                                copts);
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    const auto& ccir = design->constraint_classes[0];
+    auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 505});
+    ASSERT_TRUE(solver->RegisterClass(ccir).has_value());
+    svpp::sim::SolveRequest req;
+    req.class_id = ccir.class_id;
+    req.object_id = svpp::ObjectId(12);
+
+    std::set<uint64_t> seen32;
+    std::set<std::string> seen80;
+    bool saw_high_bit = false;
+    for (int i = 0; i < 2048; ++i) {
+      auto res = solver->Solve(req);
+      ASSERT_TRUE(res.has_value() && res->sat);
+      EXPECT_TRUE(seen32.insert(res->assignments.at("r32").ToU64().value_or(0)).second);
+      const Logic4& v80 = res->assignments.at("r80");
+      EXPECT_TRUE(seen80.insert(v80.ToVcdBits()).second);
+      for (uint32_t b = 64u; b < 80u; ++b) {
+        if (v80.Bit(b) == Bit4::kOne) {
+          saw_high_bit = true;
+          break;
+        }
+      }
+    }
+    EXPECT_TRUE(saw_high_bit);
+
+    auto snap = solver->CaptureSnapshot();
+    ASSERT_NE(snap, nullptr);
+    auto a1 = solver->Solve(req);
+    ASSERT_TRUE(a1.has_value() && a1->sat);
+    solver->RestoreSnapshot(snap);
+    auto a2 = solver->Solve(req);
+    ASSERT_TRUE(a2.has_value() && a2->sat);
+    EXPECT_EQ(a1->assignments.at("r32"), a2->assignments.at("r32"));
+    EXPECT_EQ(a1->assignments.at("r80"), a2->assignments.at("r80"));
+  }
+
+  // 3. Signed `dist` reversed range `[10 : -5]` must be empty (UNSAT) per IEEE 1800-2023 §18.5.4.
+  {
+    auto design = CompileString("signed_dist_rev.sv", R"(
+class SignedDistRev;
+  rand byte signed s;
+  constraint c { s dist { [8'sd10 : -8'sd5] := 1 }; }
+endclass
+module top; endmodule
+)",
+                                copts);
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    const auto& ccir = design->constraint_classes[0];
+    auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 606});
+    ASSERT_TRUE(solver->RegisterClass(ccir).has_value());
+    svpp::sim::SolveRequest req;
+    req.class_id = ccir.class_id;
+    req.object_id = svpp::ObjectId(13);
+    auto res = solver->Solve(req);
+    ASSERT_TRUE(res.has_value());
+    EXPECT_FALSE(res->sat);
+  }
+
+  // 4. Self-determined signed cast & relational subexpressions inside unsigned `unique` bounds
+  // must fall back to Z3 instead of mis-evaluating 8-bit signed wrap in 64-bit arithmetic.
+  {
+    auto design = CompileString("fast_unique_self_det_signed.sv", R"(
+class SelfDetCastUnique;
+  byte signed s;
+  rand bit [15:0] a[32];
+  constraint c {
+    unique { a };
+    foreach (a[i]) a[i] >= 16'(s + s);
+  }
+endclass
+class SelfDetRelUnique;
+  byte signed s;
+  rand bit [15:0] a[32];
+  constraint c {
+    unique { a };
+    foreach (a[i]) a[i] >= (s + s < 8'sd0);
+    foreach (a[i]) a[i] < 16'd40;
+  }
+endclass
+module top; endmodule
+)",
+                                copts);
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 707});
+    const svpp::ir::ConstraintClassIR* c_cast = nullptr;
+    const svpp::ir::ConstraintClassIR* c_rel = nullptr;
+    for (const auto& ccir : design->constraint_classes) {
+      ASSERT_TRUE(solver->RegisterClass(ccir).has_value());
+      const std::string& cname = design->classes[ccir.class_id.Index()].name;
+      if (cname == "SelfDetCastUnique")
+        c_cast = &ccir;
+      if (cname == "SelfDetRelUnique")
+        c_rel = &ccir;
+    }
+    ASSERT_NE(c_cast, nullptr);
+    ASSERT_NE(c_rel, nullptr);
+    svpp::sim::SolveRequest req1;
+    req1.class_id = c_cast->class_id;
+    req1.object_id = svpp::ObjectId(14);
+    req1.state_values["s"] = Logic4::FromI64(8, 100, true);
+    auto r1 = solver->Solve(req1);
+    ASSERT_TRUE(r1.has_value() && r1->sat);
+    const auto& arr1 = r1->array_assignments.at("a");
+    ASSERT_EQ(arr1.size(), 32u);
+    std::set<uint64_t> seen1;
+    for (const Logic4& elem : arr1) {
+      const uint64_t v = elem.ToU64().value_or(0);
+      EXPECT_GE(v, 65480u);
+      EXPECT_TRUE(seen1.insert(v).second);
+    }
+
+    svpp::sim::SolveRequest req2;
+    req2.class_id = c_rel->class_id;
+    req2.object_id = svpp::ObjectId(15);
+    req2.state_values["s"] = Logic4::FromI64(8, 100, true);
+    auto r2 = solver->Solve(req2);
+    ASSERT_TRUE(r2.has_value() && r2->sat);
+    const auto& arr2 = r2->array_assignments.at("a");
+    ASSERT_EQ(arr2.size(), 32u);
+    std::set<uint64_t> seen2;
+    for (const Logic4& elem : arr2) {
+      const uint64_t v = elem.ToU64().value_or(0);
+      EXPECT_GE(v, 1u);
+      EXPECT_LT(v, 40u);
+      EXPECT_TRUE(seen2.insert(v).second);
+    }
+  }
+}
+
 }  // namespace

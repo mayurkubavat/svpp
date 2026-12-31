@@ -218,42 +218,21 @@ namespace {
 [[nodiscard]] bool EvalLoopCond(int64_t cur, uint32_t iter_w, int64_t lim, uint32_t lim_w,
                                 ir::CBinaryOp op, bool cond_signed, uint32_t cmp_w) noexcept {
   const uint32_t cw = std::clamp(cmp_w, 1u, 64u);
+  auto cmp = [op](auto a, auto b) noexcept -> bool {
+    return (op == ir::CBinaryOp::kLt)    ? (a < b)
+           : (op == ir::CBinaryOp::kLe)  ? (a <= b)
+           : (op == ir::CBinaryOp::kGt)  ? (a > b)
+           : (op == ir::CBinaryOp::kGe)  ? (a >= b)
+           : (op == ir::CBinaryOp::kNeq) ? (a != b)
+                                         : false;
+  };
   if (cond_signed) {
-    const int64_t a = WrapBitsI64(static_cast<uint64_t>(cur), cw, true);
-    const int64_t b = WrapBitsI64(static_cast<uint64_t>(lim), cw, true);
-    switch (op) {
-      case ir::CBinaryOp::kLt:
-        return a < b;
-      case ir::CBinaryOp::kLe:
-        return a <= b;
-      case ir::CBinaryOp::kGt:
-        return a > b;
-      case ir::CBinaryOp::kGe:
-        return a >= b;
-      case ir::CBinaryOp::kNeq:
-        return a != b;
-      default:
-        return false;
-    }
+    return cmp(WrapBitsI64(static_cast<uint64_t>(cur), cw, true),
+               WrapBitsI64(static_cast<uint64_t>(lim), cw, true));
   }
   const uint64_t mask = MaskForWidth(cw);
-  const uint64_t a =
-      (static_cast<uint64_t>(cur) & MaskForWidth(std::clamp(iter_w, 1u, 64u))) & mask;
-  const uint64_t b = (static_cast<uint64_t>(lim) & MaskForWidth(std::clamp(lim_w, 1u, 64u))) & mask;
-  switch (op) {
-    case ir::CBinaryOp::kLt:
-      return a < b;
-    case ir::CBinaryOp::kLe:
-      return a <= b;
-    case ir::CBinaryOp::kGt:
-      return a > b;
-    case ir::CBinaryOp::kGe:
-      return a >= b;
-    case ir::CBinaryOp::kNeq:
-      return a != b;
-    default:
-      return false;
-  }
+  return cmp((static_cast<uint64_t>(cur) & MaskForWidth(std::clamp(iter_w, 1u, 64u))) & mask,
+             (static_cast<uint64_t>(lim) & MaskForWidth(std::clamp(lim_w, 1u, 64u))) & mask);
 }
 
 }  // namespace
@@ -511,6 +490,12 @@ bool InferConstraintExprSigned(
   return InferConstSigned(expr, state_values);
 }
 
+uint32_t InferConstraintExprWidth(
+    const ir::ConstraintExpr& expr,
+    const std::unordered_map<std::string, Logic4>& state_values) noexcept {
+  return InferConstWidth(expr, state_values);
+}
+
 std::optional<uint64_t> TryEvalConstU64(
     const ir::ConstraintExpr& expr, const std::unordered_map<std::string, Logic4>& state_values,
     const std::unordered_map<std::string, int64_t>& iter_env,
@@ -564,15 +549,24 @@ std::optional<uint64_t> TryEvalConstU64(
           }
           const uint64_t m = MaskForWidth(InferConstWidth(*node.operand, state_values));
           switch (node.op) {
-            case ir::CUnaryOp::kPlus: return *v;
-            case ir::CUnaryOp::kMinus: return (uint64_t{0} - *v) & m;
-            case ir::CUnaryOp::kBitNot: return (~*v) & m;
+            case ir::CUnaryOp::kPlus:
+              return *v;
+            case ir::CUnaryOp::kMinus:
+              // Context-width-sensitive for non-zero values (e.g. `-8'd1` in 16b is `65535`).
+              return (*v == 0u) ? std::optional<uint64_t>(0u) : std::nullopt;
+            case ir::CUnaryOp::kBitNot:
+              return std::nullopt;
             case ir::CUnaryOp::kLogNot:
-            case ir::CUnaryOp::kRedNor: return (*v == 0u) ? 1u : 0u;
-            case ir::CUnaryOp::kRedOr: return (*v != 0u) ? 1u : 0u;
-            case ir::CUnaryOp::kRedAnd: return ((*v & m) == m) ? 1u : 0u;
-            case ir::CUnaryOp::kRedNand: return ((*v & m) != m) ? 1u : 0u;
-            case ir::CUnaryOp::kRedXor: return static_cast<uint64_t>(std::popcount(*v & m) & 1);
+            case ir::CUnaryOp::kRedNor:
+              return (*v == 0u) ? 1u : 0u;
+            case ir::CUnaryOp::kRedOr:
+              return (*v != 0u) ? 1u : 0u;
+            case ir::CUnaryOp::kRedAnd:
+              return ((*v & m) == m) ? 1u : 0u;
+            case ir::CUnaryOp::kRedNand:
+              return ((*v & m) != m) ? 1u : 0u;
+            case ir::CUnaryOp::kRedXor:
+              return static_cast<uint64_t>(std::popcount(*v & m) & 1);
             case ir::CUnaryOp::kRedXnor:
               return static_cast<uint64_t>((std::popcount(*v & m) & 1) ^ 1);
           }
@@ -608,56 +602,65 @@ std::optional<uint64_t> TryEvalConstU64(
           const uint64_t b = *rv;
           switch (node.op) {
             case ir::CBinaryOp::kAdd:
-              return (a > std::numeric_limits<uint64_t>::max() - b)
-                         ? std::nullopt
-                         : std::optional<uint64_t>(a + b);
+              return (a > mask || b > mask - a) ? std::nullopt : std::optional<uint64_t>(a + b);
             case ir::CBinaryOp::kSub:
               return (a < b) ? std::nullopt : std::optional<uint64_t>(a - b);
             case ir::CBinaryOp::kMul:
-              return (a != 0u && b > std::numeric_limits<uint64_t>::max() / a)
+              return (a > mask || b > mask || (a != 0u && b > mask / a))
                          ? std::nullopt
                          : std::optional<uint64_t>(a * b);
             case ir::CBinaryOp::kDiv:
               return (b == 0u) ? std::nullopt : std::optional<uint64_t>(a / b);
             case ir::CBinaryOp::kMod:
               return (b == 0u) ? std::nullopt : std::optional<uint64_t>(a % b);
-            case ir::CBinaryOp::kBitAnd: return (a & b) & mask;
-            case ir::CBinaryOp::kBitOr: return (a | b) & mask;
-            case ir::CBinaryOp::kBitXor: return (a ^ b) & mask;
-            case ir::CBinaryOp::kBitXnor: return (~(a ^ b)) & mask;
-            case ir::CBinaryOp::kLogAnd: return (a != 0u && b != 0u) ? 1u : 0u;
-            case ir::CBinaryOp::kLogOr: return (a != 0u || b != 0u) ? 1u : 0u;
-            case ir::CBinaryOp::kImplies: return (a == 0u || b != 0u) ? 1u : 0u;
-            case ir::CBinaryOp::kIff: return ((a != 0u) == (b != 0u)) ? 1u : 0u;
-            case ir::CBinaryOp::kEq: return (a == b) ? 1u : 0u;
-            case ir::CBinaryOp::kNeq: return (a != b) ? 1u : 0u;
-            case ir::CBinaryOp::kLt: return (a < b) ? 1u : 0u;
-            case ir::CBinaryOp::kLe: return (a <= b) ? 1u : 0u;
-            case ir::CBinaryOp::kGt: return (a > b) ? 1u : 0u;
-            case ir::CBinaryOp::kGe: return (a >= b) ? 1u : 0u;
+            case ir::CBinaryOp::kBitAnd:
+              return (a & b) & mask;
+            case ir::CBinaryOp::kBitOr:
+              return (a | b) & mask;
+            case ir::CBinaryOp::kBitXor:
+              return (a ^ b) & mask;
+            case ir::CBinaryOp::kBitXnor:
+              return std::nullopt;
+            case ir::CBinaryOp::kLogAnd:
+              return (a != 0u && b != 0u) ? 1u : 0u;
+            case ir::CBinaryOp::kLogOr:
+              return (a != 0u || b != 0u) ? 1u : 0u;
+            case ir::CBinaryOp::kImplies:
+              return (a == 0u || b != 0u) ? 1u : 0u;
+            case ir::CBinaryOp::kIff:
+              return ((a != 0u) == (b != 0u)) ? 1u : 0u;
+            case ir::CBinaryOp::kEq:
+              return (a == b) ? 1u : 0u;
+            case ir::CBinaryOp::kNeq:
+              return (a != b) ? 1u : 0u;
+            case ir::CBinaryOp::kLt:
+              return (a < b) ? 1u : 0u;
+            case ir::CBinaryOp::kLe:
+              return (a <= b) ? 1u : 0u;
+            case ir::CBinaryOp::kGt:
+              return (a > b) ? 1u : 0u;
+            case ir::CBinaryOp::kGe:
+              return (a >= b) ? 1u : 0u;
             case ir::CBinaryOp::kShl:
             case ir::CBinaryOp::kAShl:
-              if (b >= 64u || (b > 0u && (a >> (64u - static_cast<unsigned>(b))) != 0u)) {
+              if (b >= lw || a > MaskForWidth(lw) ||
+                  (b > 0u && (a >> (lw - static_cast<unsigned>(b))) != 0u)) {
                 return std::nullopt;
               }
               return a << static_cast<unsigned>(b);
             case ir::CBinaryOp::kShr:
               return (b >= 64u) ? 0u : ((a & MaskForWidth(lw)) >> static_cast<unsigned>(b));
             case ir::CBinaryOp::kAShr: {
-              if (!InferConstSigned(*node.lhs, state_values)) {
-                return (b >= 64u) ? 0u : ((a & MaskForWidth(lw)) >> static_cast<unsigned>(b));
+              if (InferConstSigned(*node.lhs, state_values) && WrapBitsI64(a, lw, true) < 0) {
+                return std::nullopt;
               }
-              const int64_t ls = WrapBitsI64(a, lw, true);
-              const uint64_t shifted = (b >= 64u)
-                                           ? (ls < 0 ? ~uint64_t{0} : 0u)
-                                           : static_cast<uint64_t>(ls >> static_cast<unsigned>(b));
-              return shifted & MaskForWidth(lw);
+              return (b >= 64u) ? 0u : ((a & MaskForWidth(lw)) >> static_cast<unsigned>(b));
             }
           }
           return std::nullopt;
         } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
-          const auto cv = (node.cond && node.then_expr && node.else_expr) ? eval(*node.cond)
-                                                                          : std::nullopt;
+          const auto cv =
+              (node.cond && node.then_expr && node.else_expr) ? eval(*node.cond) : std::nullopt;
           return cv.has_value() ? eval(*cv != 0u ? *node.then_expr : *node.else_expr)
                                 : std::nullopt;
         } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
@@ -665,10 +668,9 @@ std::optional<uint64_t> TryEvalConstU64(
             return std::nullopt;
           }
           const auto bv = eval(*node.base);
-          return bv.has_value()
-                     ? std::optional<uint64_t>((*bv >> node.lsb) &
-                                               MaskForWidth(node.msb - node.lsb + 1u))
-                     : std::nullopt;
+          return bv.has_value() ? std::optional<uint64_t>((*bv >> node.lsb) &
+                                                          MaskForWidth(node.msb - node.lsb + 1u))
+                                : std::nullopt;
         } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
           if (!node.operand) {
             return std::nullopt;

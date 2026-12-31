@@ -320,6 +320,7 @@ class HvlHeap {
   /// @param elem_max_bound Inner queue bound plus one for nested queues (`0` = unbounded).
   /// @param elem_kind Inner container kind when queue elements are containers.
   /// @param elem_handle_kinds Container kinds parallel to `elem_handle_offsets`.
+  /// @param elem_four_state True if integral elements default-initialize to `X` rather than `0`.
   /// @return 1-based queue handle.
   [[nodiscard]] uint32_t AllocQueue(uint32_t elem_width, bool elem_signed, bool elem_string = false,
                                     uint32_t max_bound = 0, bool elem_is_handle = false,
@@ -387,6 +388,10 @@ class HvlHeap {
   /// @param key_signed True when integral keys are signed.
   /// @param elem_four_state True when integral elements default-initialize to `X`.
   /// @param elem_default_val Optional field-wise default value for missing keys.
+  /// @param elem_fixed_size Fixed inner array length for assoc-of-fixed-array entries (`0` = none).
+  /// @param elem_fixed_lo Lower index bound of the fixed inner array.
+  /// @param elem_fixed_descending True if the fixed inner array range is descending (`[hi:lo]`).
+  /// @param elem_fixed_is_handle True if elements of the fixed inner array store HVL handles.
   /// @return 1-based associative array handle.
   [[nodiscard]] uint32_t AllocAssocArray(uint32_t elem_width, bool elem_signed, bool key_is_string,
                                          bool elem_is_handle = false, bool key_is_handle = false,

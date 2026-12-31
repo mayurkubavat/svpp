@@ -149,20 +149,19 @@ Status Lowerer::PopulateCollectionLitPattern(ir::CollectionLitIrExpr& clit,
         return std::make_unique<ir::IrExpr>(
             ir::IrExpr{.node = ir::StringConstExpr{.value = {}}, .loc = loc});
       }
-      return std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node =
-              ir::ConstExpr{.value = Logic4::Zero(std::max<uint32_t>(1u, hint.width),
-                                                  hint.is_signed)},
-          .loc = loc});
+      return std::make_unique<ir::IrExpr>(
+          ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(std::max<uint32_t>(1u, hint.width),
+                                                                 hint.is_signed)},
+                     .loc = loc});
     }
     const lang::ResolvedUnpackedDim& d0 = hint.unpacked_dims.front();
     ir::CollectionLitIrExpr sub;
     sub.kind = HvlKindForUnpackedDim(d0.kind);
     if (sub.kind == ir::HvlKind::kAssocArray) {
-      if (const auto aki = TryResolveAssocKeyDim(
-              lang::RangeDim{.kind = lang::RangeDim::Kind::kAssociative,
-                             .assoc_key_type = d0.assoc_key_type},
-              sidx)) {
+      if (const auto aki =
+              TryResolveAssocKeyDim(lang::RangeDim{.kind = lang::RangeDim::Kind::kAssociative,
+                                                   .assoc_key_type = d0.assoc_key_type},
+                                    sidx)) {
         ApplyAssocKeyInfo(sub, *aki);
       }
     }
@@ -240,18 +239,16 @@ Status Lowerer::PopulateCollectionLitPattern(ir::CollectionLitIrExpr& clit,
       if (vexpr != nullptr) {
         if (elem_has_udims && !std::holds_alternative<lang::AssignPatternExpr>(vexpr->node) &&
             slots[i] == nullptr) {
-          SVPP_ASSIGN_OR_RETURN(
-              ir::IrExprPtr ev,
-              build_broadcast_default(build_broadcast_default, vexpr, *elem_hint));
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev, build_broadcast_default(build_broadcast_default,
+                                                                          vexpr, *elem_hint));
           clit.elems.push_back(std::move(ev));
         } else {
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev, lower_item_expr(*vexpr));
           clit.elems.push_back(std::move(ev));
         }
       } else if (elem_has_udims) {
-        SVPP_ASSIGN_OR_RETURN(
-            ir::IrExprPtr ev,
-            build_broadcast_default(build_broadcast_default, nullptr, *elem_hint));
+        SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ev, build_broadcast_default(build_broadcast_default,
+                                                                        nullptr, *elem_hint));
         clit.elems.push_back(std::move(ev));
       } else if (clit.elem_is_string) {
         clit.elems.push_back(std::make_unique<ir::IrExpr>(
@@ -426,10 +423,10 @@ Result<ir::IrExprPtr> Lowerer::LowerAssignPatternExpr(const lang::AssignPatternE
   ir::CollectionLitIrExpr clit;
   clit.kind = has_udims ? HvlKindForUnpackedDim(this_dim->kind) : ir::HvlKind::kQueue;
   if (clit.kind == ir::HvlKind::kAssocArray && this_dim != nullptr) {
-    if (const auto aki = TryResolveAssocKeyDim(
-            lang::RangeDim{.kind = lang::RangeDim::Kind::kAssociative,
-                           .assoc_key_type = this_dim->assoc_key_type},
-            sidx)) {
+    if (const auto aki =
+            TryResolveAssocKeyDim(lang::RangeDim{.kind = lang::RangeDim::Kind::kAssociative,
+                                                 .assoc_key_type = this_dim->assoc_key_type},
+                                  sidx)) {
       ApplyAssocKeyInfo(clit, *aki);
     }
   }
@@ -538,8 +535,7 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
                        raw_elem_type->unpacked_dims.end());
       return;
     }
-    const size_t target_n =
-        std::max<size_t>(total_ud, IsContainerHvlKind(inner_hk) ? 2u : 1u);
+    const size_t target_n = std::max<size_t>(total_ud, IsContainerHvlKind(inner_hk) ? 2u : 1u);
     for (size_t d = 1u; d < target_n; ++d) {
       const ir::HvlKind dk =
           (d == 1u && IsContainerHvlKind(inner_hk)) ? inner_hk : ir::HvlKind::kDynArray;
@@ -551,15 +547,13 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
     copy_coll(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_four_state, s.hvl_elem_is_string,
               s.class_id.IsValid() || (!from_index && IsGcTracedHvlKind(s.hvl_elem_kind)),
               !from_index && s.hvl_key_is_string, from_index ? 0u : s.hvl_key_width,
-              from_index || s.hvl_key_signed,
-              from_index ? ir::HvlKind::kNone : s.hvl_elem_kind, s.embedded_handle_offsets,
-              s.embedded_handle_kinds);
+              from_index || s.hvl_key_signed, from_index ? ir::HvlKind::kNone : s.hvl_elem_kind,
+              s.embedded_handle_offsets, s.embedded_handle_kinds);
     has_lhs_handle_offsets = true;
     raw_elem_type = lookup_sig_type(s);
-    const std::optional<size_t> sig_sidx =
-        (s.scope.IsValid() && s.scope.Index() < scopes_.size())
-            ? std::optional<size_t>{s.scope.Index()}
-            : sidx;
+    const std::optional<size_t> sig_sidx = (s.scope.IsValid() && s.scope.Index() < scopes_.size())
+                                               ? std::optional<size_t>{s.scope.Index()}
+                                               : sidx;
     if (sig_sidx.has_value() && scopes_[*sig_sidx].elab != nullptr) {
       for (const lang::ElaboratedSignal& es : scopes_[*sig_sidx].elab->Signals()) {
         if (es.name == s.name) {
@@ -595,9 +589,8 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
     copy_coll(lm.hvl_elem_width, lm.hvl_elem_signed, lm.hvl_elem_four_state, lm.hvl_elem_is_string,
               lm.class_id.IsValid() || (!from_index && IsGcTracedHvlKind(lm.hvl_elem_kind)),
               !from_index && lm.hvl_key_is_string, from_index ? 0u : lm.hvl_key_width,
-              from_index || lm.hvl_key_signed,
-              from_index ? ir::HvlKind::kNone : lm.hvl_elem_kind, lm.embedded_handle_offsets,
-              lm.embedded_handle_kinds);
+              from_index || lm.hvl_key_signed, from_index ? ir::HvlKind::kNone : lm.hvl_elem_kind,
+              lm.embedded_handle_offsets, lm.embedded_handle_kinds);
     has_lhs_handle_offsets = true;
     if (const auto it = fb->type_by_name.find(lm.name); it != fb->type_by_name.end())
       raw_elem_type = &it->second;
@@ -719,10 +712,10 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
       (peel_count < full_dims.size()) ? &full_dims[peel_count] : nullptr;
   if (clit.kind == ir::HvlKind::kAssocArray && !clit.key_is_string && clit.key_width == 0u &&
       this_dim != nullptr && this_dim->kind == lang::RangeDim::Kind::kAssociative) {
-    if (const auto aki = TryResolveAssocKeyDim(
-            lang::RangeDim{.kind = lang::RangeDim::Kind::kAssociative,
-                           .assoc_key_type = this_dim->assoc_key_type},
-            sidx)) {
+    if (const auto aki =
+            TryResolveAssocKeyDim(lang::RangeDim{.kind = lang::RangeDim::Kind::kAssociative,
+                                                 .assoc_key_type = this_dim->assoc_key_type},
+                                  sidx)) {
       ApplyAssocKeyInfo(clit, *aki);
     }
   }
@@ -758,14 +751,16 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
       clit.elem_width = 64u, clit.elem_signed = false, clit.elem_four_state = false,
       clit.elem_is_string = false;
     }
+    if (raw_elem_type != nullptr && !clit.elem_is_handle) {
+      const ir::HvlKind leaf_hk = ClassifyHvlKind(*raw_elem_type, {}, sidx);
+      clit.elem_is_handle = IsGcTracedHvlKind(leaf_hk) && leaf_hk != ir::HvlKind::kString;
+    }
     if (raw_elem_type != nullptr && !raw_elem_type->struct_fields.empty()) {
-      elem_hint_storage = *raw_elem_type;
-      elem_hint_storage.unpacked_dims.clear();
+      elem_hint_storage = *raw_elem_type, elem_hint_storage.unpacked_dims.clear(),
       elem_hint = &elem_hint_storage;
       if (!has_lhs_handle_offsets ||
           clit.elem_handle_kinds.size() != clit.elem_handle_offsets.size()) {
-        clit.elem_handle_offsets.clear();
-        clit.elem_handle_kinds.clear();
+        clit.elem_handle_offsets.clear(), clit.elem_handle_kinds.clear();
         CollectStructHandleOffsets(nullptr, elem_hint_storage, sidx, {}, clit.elem_handle_offsets);
         AlignStructHandleKinds(elem_hint_storage.struct_fields, clit.elem_handle_offsets,
                                clit.elem_handle_kinds);

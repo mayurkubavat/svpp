@@ -419,11 +419,10 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
        leaf_hvl_kind == ir::HvlKind::kCovergroup)) {
     cgid = LookupCovergroupByName(sig_type.type_name, ctx_idx);
   }
-  const ir::HvlKind sig_elem_hk =
-      (inner_hvl_kind == ir::HvlKind::kNone && eff_udims.size() == 1u &&
-       IsScalarHandleHvlKind(leaf_hvl_kind))
-          ? leaf_hvl_kind
-          : inner_hvl_kind;
+  const ir::HvlKind sig_elem_hk = (inner_hvl_kind == ir::HvlKind::kNone && eff_udims.size() == 1u &&
+                                   IsScalarHandleHvlKind(leaf_hvl_kind))
+                                      ? leaf_hvl_kind
+                                      : inner_hvl_kind;
   const bool sh_elem = (eff_udims.size() == 1u && IsScalarHandleHvlKind(leaf_hvl_kind));
   AssocKeyInfo aki_val;
   if (!eff_udims.empty() && eff_udims[0].kind == lang::RangeDim::Kind::kAssociative) {
@@ -567,9 +566,8 @@ Lowerer::ClassFieldUnpackedInfo Lowerer::ResolveClassFieldUnpackedDims(
         rud = *pre_resolved;
       } else if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
         const auto n = EvalStaticI64(*ud.msb, d_eval_sidx);
-        const auto cnt = n.has_value()
-                             ? static_cast<uint32_t>(std::clamp<int64_t>(*n, 0, 1'048'576))
-                             : 1u;
+        const auto cnt =
+            n.has_value() ? static_cast<uint32_t>(std::clamp<int64_t>(*n, 0, 1'048'576)) : 1u;
         cfd.fixed_size = cnt;
         rud.left = 0;
         rud.right = (cnt > 0u) ? static_cast<int32_t>(cnt - 1u) : 0;
@@ -743,11 +741,24 @@ uint32_t Lowerer::AddTypedLocalSlot(LocalFrameBuilder& fb, std::string name,
   if (meta.hvl_elem_kind == ir::HvlKind::kNone && meta.hvl_kind == ir::HvlKind::kAssocArray &&
       var_udims.size() == 1u) {
     const auto td = LookupTypedefUnpackedDimsWithPkg(dt, sidx);
-    if (td.dims != nullptr && !td.dims->empty() &&
-        TryExtractFixedRangeDim((*td.dims)[0], sidx.value_or(scopes_.size()),
-                                meta.fixed_array_size, meta.fixed_array_lo,
-                                meta.fixed_array_descending)) {
-      meta.hvl_elem_kind = ir::HvlKind::kDynArray;
+    if (td.dims != nullptr && !td.dims->empty()) {
+      bool ok = false;
+      if (!td.defining_pkg.empty()) {
+        const ScopedActiveLocalFrame fb_guard(nullptr);
+        const ScopedValue<const std::vector<lang::ImportDecl>*> imp_guard(active_local_imports_,
+                                                                          nullptr);
+        const ScopedClassCtx cls_guard(current_class_, ClassId::Invalid());
+        const ScopedPkgCtx pkg_guard(current_pkg_ctx_, td.defining_pkg);
+        ok = TryExtractFixedRangeDim((*td.dims)[0], scopes_.size(), meta.fixed_array_size,
+                                     meta.fixed_array_lo, meta.fixed_array_descending);
+      } else {
+        ok = TryExtractFixedRangeDim((*td.dims)[0], sidx.value_or(scopes_.size()),
+                                     meta.fixed_array_size, meta.fixed_array_lo,
+                                     meta.fixed_array_descending);
+      }
+      if (ok) {
+        meta.hvl_elem_kind = ir::HvlKind::kDynArray;
+      }
     }
   }
   if (meta.hvl_elem_kind == ir::HvlKind::kNone && total_udims == 1u) {

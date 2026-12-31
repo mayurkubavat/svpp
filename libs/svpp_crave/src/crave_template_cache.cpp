@@ -39,9 +39,11 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "crave_internal.hpp"
@@ -545,7 +547,7 @@ namespace {
   return c->isBool() ? (c->value() != 0u) : ((c->value() & MaskForWidth(c->bitsize())) != 0u);
 }
 
-[[nodiscard]] WideInt128 ConstSignedVal128(const crave::Constant& c) noexcept {
+[[nodiscard]] WideInt128 ConstSignedVal128(const crave::Constant& c) {
   const uint32_t w = c.bitsize();
   const uint64_t m = MaskForWidth(w);
   const uint64_t bits = c.value() & m;
@@ -555,15 +557,14 @@ namespace {
   return static_cast<WideInt128>(bits);
 }
 
-[[nodiscard]] bool FitsSignedWidth(WideInt128 v, uint32_t w) noexcept {
+[[nodiscard]] bool FitsNonNegSigned(const WideInt128& v, uint32_t w) {
   if (w < 2u || w > 64u) {
     return false;
   }
-  const WideInt128 half = WideInt128{1} << (w - 1u);
-  return v >= -half && v <= (half - WideInt128{1});
+  return v >= WideInt128{0} && v < (WideInt128{1} << (w - 1u));
 }
 
-[[nodiscard]] bool FitsUnsignedWidth(WideUint128 v, uint32_t w) noexcept {
+[[nodiscard]] bool FitsUnsignedWidth(const WideUint128& v, uint32_t w) {
   return (w == 64u) ? (v <= static_cast<WideUint128>(~uint64_t{0}))
                     : (w >= 1u && w < 64u && v < (WideUint128{1} << w));
 }
@@ -650,11 +651,15 @@ crave::NodePtr TryFoldBinaryConst(ir::CBinaryOp op, const crave::NodePtr& lhs,
     case ir::CBinaryOp::kSub:
     case ir::CBinaryOp::kMul:
       if (bs) {
-        const WideInt128 r = (op == ir::CBinaryOp::kAdd)   ? (ls + rs)
-                             : (op == ir::CBinaryOp::kSub) ? (ls - rs)
-                                                           : (ls * rs);
-        if (FitsSignedWidth(r, w)) {
-          return {new crave::Constant(static_cast<uint64_t>(r) & m, w, true)};
+        // IEEE 1800-2023 §11.8.2: only fold signed context-determined ops when all operands and
+        // results are non-negative (fitting in `w-1` bits) so zero- and sign-extension agree.
+        if (ls >= WideInt128{0} && rs >= WideInt128{0}) {
+          const WideInt128 r = (op == ir::CBinaryOp::kAdd)   ? (ls + rs)
+                               : (op == ir::CBinaryOp::kSub) ? (ls - rs)
+                                                             : (ls * rs);
+          if (FitsNonNegSigned(r, w)) {
+            return {new crave::Constant(WideSignedToU64(r) & m, w, true)};
+          }
         }
       } else if (op == ir::CBinaryOp::kSub) {
         if (lu >= ru) {
@@ -671,12 +676,11 @@ crave::NodePtr TryFoldBinaryConst(ir::CBinaryOp op, const crave::NodePtr& lhs,
     case ir::CBinaryOp::kDiv:
     case ir::CBinaryOp::kMod:
       if (bs) {
-        if (rs == 0 || (w >= 2u && ls == -(WideInt128{1} << (w - 1u)) && rs == -1)) {
-          return {};
-        }
-        const WideInt128 r = (op == ir::CBinaryOp::kDiv) ? (ls / rs) : (ls % rs);
-        if (FitsSignedWidth(r, w)) {
-          return {new crave::Constant(static_cast<uint64_t>(r) & m, w, true)};
+        if (ls >= WideInt128{0} && rs > WideInt128{0}) {
+          const WideInt128 r = (op == ir::CBinaryOp::kDiv) ? (ls / rs) : (ls % rs);
+          if (FitsNonNegSigned(r, w)) {
+            return {new crave::Constant(WideSignedToU64(r) & m, w, true)};
+          }
         }
       } else if (ru != 0u) {
         const uint64_t r = (op == ir::CBinaryOp::kDiv) ? (lu / ru) : (lu % ru);
@@ -686,24 +690,24 @@ crave::NodePtr TryFoldBinaryConst(ir::CBinaryOp op, const crave::NodePtr& lhs,
     case ir::CBinaryOp::kBitAnd:
     case ir::CBinaryOp::kBitOr:
     case ir::CBinaryOp::kBitXor:
-      if (bs && w >= 2u) {
-        const WideInt128 r = (op == ir::CBinaryOp::kBitAnd)  ? (ls & rs)
-                             : (op == ir::CBinaryOp::kBitOr) ? (ls | rs)
-                                                             : (ls ^ rs);
-        return {new crave::Constant(static_cast<uint64_t>(r) & m, w, true)};
+      if (bs) {
+        if (w >= 2u && ls >= WideInt128{0} && rs >= WideInt128{0}) {
+          const uint64_t r = (op == ir::CBinaryOp::kBitAnd)  ? (lu & ru)
+                             : (op == ir::CBinaryOp::kBitOr) ? (lu | ru)
+                                                             : (lu ^ ru);
+          return {new crave::Constant(r & m, w, true)};
+        }
+        return {};
       }
-      if (!bs) {
+      {
         const uint64_t r = (op == ir::CBinaryOp::kBitAnd)  ? (lu & ru)
                            : (op == ir::CBinaryOp::kBitOr) ? (lu | ru)
                                                            : (lu ^ ru);
         return {new crave::Constant(r & m, w, false)};
       }
-      return {};
     case ir::CBinaryOp::kBitXnor:
-      return (bs && w >= 2u)
-                 ? crave::NodePtr(new crave::Constant((~static_cast<uint64_t>(ls ^ rs)) & m, w,
-                                                      true))
-                 : crave::NodePtr();
+      // Context-width-sensitive (`~(0 ^ 0) == 1` in extended bits); always keep unfolded for Z3.
+      return {};
     case ir::CBinaryOp::kShl:
     case ir::CBinaryOp::kAShl:
       if (ru == 0u) {
@@ -715,32 +719,79 @@ crave::NodePtr TryFoldBinaryConst(ir::CBinaryOp op, const crave::NodePtr& lhs,
           if (FitsUnsignedWidth(r, lw)) {
             return {new crave::Constant(static_cast<uint64_t>(r), lw, false)};
           }
-        } else if (lw >= 2u) {
+        } else if (lw >= 2u && ls >= WideInt128{0}) {
           const WideInt128 r = ls * (WideInt128{1} << static_cast<unsigned>(ru));
-          if (FitsSignedWidth(r, lw)) {
-            return {new crave::Constant(static_cast<uint64_t>(r) & MaskForWidth(lw), lw, true)};
+          if (FitsNonNegSigned(r, lw)) {
+            return {new crave::Constant(WideSignedToU64(r) & MaskForWidth(lw), lw, true)};
           }
         }
       }
       return {};
     case ir::CBinaryOp::kShr:
-      return !lc_c->sign()
-                 ? crave::NodePtr(new crave::Constant(
-                       ru >= 64u ? 0u : (lu >> static_cast<unsigned>(ru)), lw, false))
-                 : crave::NodePtr();
+      return !lc_c->sign() ? crave::NodePtr(new crave::Constant(
+                                 ru >= 64u ? 0u : (lu >> static_cast<unsigned>(ru)), lw, false))
+                           : crave::NodePtr();
     case ir::CBinaryOp::kAShr:
       if (!lc_c->sign()) {
         return {new crave::Constant(ru >= 64u ? 0u : (lu >> static_cast<unsigned>(ru)), lw, false)};
       }
-      if (lw >= 2u) {
-        const WideInt128 r = (ru >= 64u) ? (ls < 0 ? WideInt128{-1} : WideInt128{0})
-                                         : (ls >> static_cast<unsigned>(ru));
-        return {new crave::Constant(static_cast<uint64_t>(r) & MaskForWidth(lw), lw, true)};
+      if (lw >= 2u && ls >= WideInt128{0}) {
+        const uint64_t r = (ru >= 64u) ? 0u : (lu >> static_cast<unsigned>(ru));
+        return {new crave::Constant(r & MaskForWidth(lw), lw, true)};
       }
       return {};
     default:
       return {};
   }
+}
+
+namespace {
+
+[[nodiscard]] bool ItemHasLargeUnique(
+    const ir::ConstraintItem& item,
+    const std::unordered_map<std::string, size_t>& rand_array_sizes) {
+  auto any_sub = [&](const std::vector<ir::ConstraintItem>& subs) {
+    return std::ranges::any_of(
+        subs, [&](const ir::ConstraintItem& s) { return ItemHasLargeUnique(s, rand_array_sizes); });
+  };
+  return std::visit(
+      [&](const auto& node) -> bool {
+        using T = std::decay_t<decltype(node)>;
+        if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
+          for (const ir::ConstraintExprPtr& t : node.targets) {
+            if (t != nullptr) {
+              if (const auto* vr = std::get_if<ir::CVarRefExpr>(&t->node); vr != nullptr) {
+                if (const auto it = rand_array_sizes.find(vr->name);
+                    it != rand_array_sizes.end() && it->second >= kFastUniqueArrayThreshold) {
+                  return true;
+                }
+              }
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem> ||
+                             std::is_same_v<T, ir::ForeachConstraintItem>) {
+          return any_sub(node.body);
+        } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
+          return any_sub(node.then_body) || any_sub(node.else_body);
+        }
+        return false;
+      },
+      item.node);
+}
+
+}  // namespace
+
+bool HasLargeUniqueArrayCandidate(const std::vector<const ir::ConstraintBlockIR*>& blocks,
+                                  const std::unordered_map<std::string, size_t>& rand_array_sizes) {
+  for (const ir::ConstraintBlockIR* blk : blocks) {
+    if (blk != nullptr && std::ranges::any_of(blk->items, [&](const ir::ConstraintItem& item) {
+          return ItemHasLargeUnique(item, rand_array_sizes);
+        })) {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace svpp::crave_adapter::detail

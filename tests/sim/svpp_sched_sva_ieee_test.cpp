@@ -1353,4 +1353,97 @@ TEST(SvppSchedSvaIeeeTest, PastHistoryBeyond64CyclesAndGatedSamplingAcrossLongGa
   EXPECT_NE(res->stdout_text.find("PAST 5 3 1 1 1"), std::string::npos) << res->stdout_text;
 }
 
+// 15. Multi-clock SVA async `reject_on` tracks `assertions_failed_unhandled` and `has_fail_action`
+TEST(SvppSchedSvaIeeeTest, MultiClkAsyncRejectOnTracksUnhandledCounter) {
+  // Without an `else` action block: unhandled failure count must increment.
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        logic clk1 = 1'b0;
+        logic clk2 = 1'b0;
+        logic a = 1'b0;
+        logic b = 1'b0;
+        logic err = 1'b0;
+
+        p_mc_rej_unhandled: assert property (
+          @(posedge clk1) reject_on (err) (a |=> @(posedge clk2) b));
+
+        initial begin
+          a = 1'b1;
+          b = 1'b0;
+          #5 clk1 = 1'b1;
+          #2 a = 1'b0;
+          #1 err = 1'b1;
+          #1 err = 1'b0;
+          #6 clk2 = 1'b1;
+          #5 $finish;
+        end
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("mc_rej_unhandled.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    svpp::sim::Kernel kernel(*design);
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 1u);
+    EXPECT_EQ(res->assertions_failed_unhandled, 1u);
+    size_t fail_events = 0;
+    for (const auto& ev : res->assertion_events) {
+      if (ev.outcome == svpp::sim::AssertionOutcome::kFail) {
+        ++fail_events;
+        EXPECT_FALSE(ev.has_fail_action) << ev.label;
+        EXPECT_EQ(ev.time, 8u);
+      }
+    }
+    EXPECT_EQ(fail_events, 1u);
+  }
+
+  // With an `else` action block: handled failure must NOT increment unhandled count.
+  {
+    constexpr std::string_view kSv = R"sv(
+      module top;
+        logic clk1 = 1'b0;
+        logic clk2 = 1'b0;
+        logic a = 1'b0;
+        logic b = 1'b0;
+        logic err = 1'b0;
+        int handled = 0;
+
+        p_mc_rej_handled: assert property (
+          @(posedge clk1) reject_on (err) (a |=> @(posedge clk2) b))
+          else handled = handled + 1;
+
+        initial begin
+          a = 1'b1;
+          b = 1'b0;
+          #5 clk1 = 1'b1;
+          #2 a = 1'b0;
+          #1 err = 1'b1;
+          #1 err = 1'b0;
+          #6 clk2 = 1'b1;
+          #5 $display("HANDLED=%0d", handled);
+          $finish;
+        end
+      endmodule
+    )sv";
+    auto design = svpp::frontend::CompileString("mc_rej_handled.sv", std::string(kSv));
+    ASSERT_TRUE(design.has_value()) << design.error().Format();
+    svpp::sim::Kernel kernel(*design);
+    auto res = kernel.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->assertions_failed, 1u);
+    EXPECT_EQ(res->assertions_failed_unhandled, 0u);
+    EXPECT_NE(res->stdout_text.find("HANDLED=1"), std::string::npos) << res->stdout_text;
+    size_t fail_events = 0;
+    for (const auto& ev : res->assertion_events) {
+      if (ev.outcome == svpp::sim::AssertionOutcome::kFail) {
+        ++fail_events;
+        EXPECT_TRUE(ev.has_fail_action) << ev.label;
+        EXPECT_EQ(ev.time, 8u);
+      }
+    }
+    EXPECT_EQ(fail_events, 1u);
+  }
+}
+
 }  // namespace
