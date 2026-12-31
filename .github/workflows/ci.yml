@@ -39,7 +39,7 @@ jobs:
       - name: Build & Install CRAVE (Z3-only static)
         run: |
           git clone https://github.com/mayurkubavat/crave.git /tmp/crave
-          git -C /tmp/crave checkout 75657b898b5d875c8fa1fbcd78febc6f7fd7e8b5
+          git -C /tmp/crave checkout ed968bb6986e925b55b5c736a9d4019bf4f02df8
           cmake -S /tmp/crave/crave -B /tmp/crave-build -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_STANDARD=17 \

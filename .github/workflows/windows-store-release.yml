@@ -135,7 +135,7 @@ jobs:
           $cravePfx = (Join-Path $PWD "out/deps/crave-prefix") -replace '\\', '/'
           git clone https://github.com/mayurkubavat/crave.git $craveSrc
           if ($LASTEXITCODE -ne 0) { throw "git clone crave failed" }
-          git -C $craveSrc checkout 75657b898b5d875c8fa1fbcd78febc6f7fd7e8b5
+          git -C $craveSrc checkout ed968bb6986e925b55b5c736a9d4019bf4f02df8
           if ($LASTEXITCODE -ne 0) { throw "git checkout crave failed" }
           cmake -S "$craveSrc/crave" -B $craveBld -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
