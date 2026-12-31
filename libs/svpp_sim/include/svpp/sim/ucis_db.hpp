@@ -27,6 +27,34 @@
 
 namespace svpp::sim {
 
+struct AssertionStats;
+
+/// @brief Per-assertion SVA coverage metrics stored in UCIS 1.0 XML (`<assertionCoverage>`).
+struct AssertionCovItem {
+  std::string label;            ///< Assertion label or synthesized identifier.
+  std::string kind;             ///< Directive kind (`"assert"`, `"assume"`, `"cover"`, `"expect"`).
+  bool is_concurrent = false;   ///< True for concurrent SVA assertions.
+  uint64_t attempts = 0;        ///< Total evaluation attempts initiated.
+  uint64_t pass_count = 0;      ///< Total non-vacuous passes.
+  uint64_t vacuous_count = 0;   ///< Total vacuous passes.
+  uint64_t fail_count = 0;      ///< Total failures.
+  uint64_t cover_count = 0;     ///< Total cover property/sequence hits.
+  uint64_t disabled_count = 0;  ///< Total disabled evaluations.
+  uint64_t killed_count = 0;    ///< Total killed evaluations.
+};
+
+/// @brief Aggregated SVA assertion coverage summary across all items in `UnifiedCoverageDb`.
+struct AssertionCovSummary {
+  uint64_t total_assertions = 0;    ///< Total assertions/covers tracked.
+  uint64_t covered_assertions = 0;  ///< Assertions with non-zero pass or cover hits.
+  uint64_t total_attempts = 0;      ///< Sum of attempts across all assertions.
+  uint64_t total_passes = 0;        ///< Sum of non-vacuous passes.
+  uint64_t total_vacuous = 0;       ///< Sum of vacuous passes.
+  uint64_t total_fails = 0;         ///< Sum of failures.
+  uint64_t total_covers = 0;        ///< Sum of cover hits.
+  double pct = 0.0;                 ///< Percentage of assertions covered in `[0.0, 100.0]`.
+};
+
 /// @brief Target domain of a coverage exclusion / waiver rule.
 enum class ExclusionKind : uint8_t {
   kInstance = 0,       ///< Waive entire hierarchical scope prefix (functional + code).
@@ -72,12 +100,14 @@ struct ExclusionAuditReport {
   std::vector<ExclusionAuditEntry> entries;  ///< Per-rule match counts and metadata.
 };
 
-/// @brief Unified UCIS 1.0 coverage database combining functional and RTL code coverage.
+/// @brief Unified UCIS 1.0 coverage database combining functional, RTL code, and SVA coverage.
 struct UnifiedCoverageDb {
-  std::string test_name;                  ///< Primary test name for this database.
-  std::vector<std::string> merged_tests;  ///< Contributing test names after union merges.
-  CoverageReport functional;              ///< IEEE 1800 §19 functional coverage payload.
-  CodeCoverageReport code;                ///< RTL code coverage payload.
+  std::string test_name;                     ///< Primary test name for this database.
+  std::vector<std::string> merged_tests;     ///< Contributing test names after union merges.
+  CoverageReport functional;                 ///< IEEE 1800 §19 functional coverage payload.
+  CodeCoverageReport code;                   ///< RTL code coverage payload.
+  std::vector<AssertionCovItem> assertions;  ///< Per-assertion SVA coverage payload.
+  AssertionCovSummary assertion_summary;     ///< Aggregated SVA assertion coverage summary.
   std::vector<ExclusionRule>
       applied_exclusions;  ///< Audit log of waivers applied to this database.
 };
@@ -120,6 +150,32 @@ struct TestRankingReport {
 ///        (`excluded == true`) bins.
 /// @param report Functional coverage report to update in place.
 void RecomputeFunctionalCoverageSummaries(CoverageReport& report);
+
+/// @brief Recomputes aggregated SVA assertion coverage summary counters and percentage on @p db.
+/// @param db Unified coverage database whose `assertion_summary` will be updated in place.
+void RecomputeAssertionCoverageSummary(UnifiedCoverageDb& db);
+
+/// @brief Populates `db.assertions` and `db.assertion_summary` from simulation `AssertionStats`.
+/// @param db Unified coverage database to update in place.
+/// @param stats Per-assertion simulation statistics emitted by `Kernel::Run()`.
+void PopulateAssertionCoverageFromStats(UnifiedCoverageDb& db,
+                                        std::span<const AssertionStats> stats);
+
+/// @brief Renders a UCIS 1.0 XML `<assertionCoverage>` fragment for @p assertions.
+/// @param assertions Span of assertion coverage items to serialize.
+/// @return XML fragment string (empty when @p assertions is empty).
+[[nodiscard]] std::string FormatAssertionCoverageUcisFragment(
+    std::span<const AssertionCovItem> assertions);
+
+/// @brief Formats a human-readable SVA assertion coverage summary table for @p db.
+/// @param db Unified coverage database containing SVA assertion coverage entries.
+/// @return Multi-line text summary report.
+[[nodiscard]] std::string FormatAssertionCoverageSummaryText(const UnifiedCoverageDb& db);
+
+/// @brief Formats a deterministic JSON SVA assertion coverage report for @p db.
+/// @param db Unified coverage database containing SVA assertion coverage entries.
+/// @return JSON-encoded SVA assertion coverage summary and per-assertion array.
+[[nodiscard]] std::string FormatAssertionCoverageJson(const UnifiedCoverageDb& db);
 
 /// @brief Reads a standalone, functional-only, or unified UCIS 1.0 XML file into
 ///        `UnifiedCoverageDb`.

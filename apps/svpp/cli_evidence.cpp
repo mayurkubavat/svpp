@@ -499,31 +499,68 @@ int HandleCovReportSubcommand(int argc, char** argv) {
     }
     return 0;
   }
-#ifdef SVPP_HAS_FC4SC
-  auto rep = svpp::fc4sc_adapter::ReadUcisCoverageReport(inputs[0]);
-  if (!rep.has_value()) {
-    fmt::print(stderr, "{}\n", rep.error().Format());
-    return static_cast<int>(rep.error().CliExitCode());
-  }
-  if (json_out) {
-    fmt::print("{}\n", svpp::fc4sc_adapter::FormatCoverageReportJson(*rep));
-  } else {
-    fmt::print("{}", svpp::fc4sc_adapter::FormatCoverageReportText(*rep));
-  }
-  return 0;
-#else
   auto db = svpp::sim::ReadUnifiedUcisXml(inputs[0]);
   if (!db.has_value()) {
     fmt::print(stderr, "{}\n", db.error().Format());
     return static_cast<int>(db.error().CliExitCode());
   }
+  const bool has_func = !db->functional.covergroups.empty() || !db->functional.illegal_hits.empty();
+  const bool has_code = !db->code.lines.empty() || !db->code.branches.empty() ||
+                        !db->code.conditions.empty() || !db->code.toggles.empty() ||
+                        !db->code.fsms.empty();
+  const bool has_sva = !db->assertions.empty();
+  auto append_json_field = [](std::string& obj_json, std::string_view key,
+                              std::string_view val_json) {
+    if (!obj_json.empty() && obj_json.back() == '}') {
+      obj_json.pop_back();
+      obj_json += ",\"";
+      obj_json += key;
+      obj_json += "\":";
+      obj_json += val_json;
+      obj_json.push_back('}');
+    }
+  };
   if (json_out) {
-    fmt::print("{}\n", svpp::sim::FormatCodeCoverageJson(db->code));
-  } else {
+#ifdef SVPP_HAS_FC4SC
+    if (has_func || (!has_code && !has_sva)) {
+      std::string out = svpp::fc4sc_adapter::FormatCoverageReportJson(db->functional);
+      if (has_code) {
+        append_json_field(out, "code_coverage", svpp::sim::FormatCodeCoverageJson(db->code));
+      }
+      if (has_sva) {
+        append_json_field(out, "assertion_coverage", svpp::sim::FormatAssertionCoverageJson(*db));
+      }
+      fmt::print("{}\n", out);
+      return 0;
+    }
+#endif
+    if (has_code || !has_sva) {
+      std::string out = svpp::sim::FormatCodeCoverageJson(db->code);
+      if (has_sva) {
+        append_json_field(out, "assertion_coverage", svpp::sim::FormatAssertionCoverageJson(*db));
+      }
+      fmt::print("{}\n", out);
+    } else {
+      fmt::print("{}\n", svpp::sim::FormatAssertionCoverageJson(*db));
+    }
+    return 0;
+  }
+#ifdef SVPP_HAS_FC4SC
+  if (has_func || (!has_code && !has_sva)) {
+    fmt::print("{}", svpp::fc4sc_adapter::FormatCoverageReportText(db->functional));
+  }
+#else
+  if (!has_code && !has_sva) {
     fmt::print("{}", svpp::sim::FormatCodeCoverageSummaryText(db->code));
   }
-  return 0;
 #endif
+  if (has_code) {
+    fmt::print("{}", svpp::sim::FormatCodeCoverageSummaryText(db->code));
+  }
+  if (has_sva) {
+    fmt::print("{}", svpp::sim::FormatAssertionCoverageSummaryText(*db));
+  }
+  return 0;
 }
 
 }  // namespace svpp::cli

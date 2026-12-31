@@ -40,6 +40,12 @@ namespace {
 
 using namespace fst_detail;
 
+// Safe FST unpacked-array expansion caps: allow up to 64K-entry RTL SRAM/cache memories while
+// guarding against OOM from huge multi-megabyte behavioral DRAM arrays.
+constexpr uint32_t kMaxFstArrayElems = 65536u;
+constexpr uint64_t kMaxFstArrayTotalBits = 64ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxFstTotalArrayElems = 262144u;
+
 size_t CountDots(std::string_view sv) noexcept {
   size_t c = 0;
   for (char ch : sv) {
@@ -537,11 +543,17 @@ Status FstWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
   }
   std::vector<std::vector<uint32_t>> arr_map(design.arrays.size());
   if (filter.include_arrays) {
+    uint64_t total_expanded_elems = 0u;
     for (size_t ai = 0; ai < design.arrays.size(); ++ai) {
       const ir::SimArray& a = design.arrays[ai];
-      if (!design.IsArrayWaveformAllowed(a.id) || a.total_elems == 0u || a.total_elems > 4096u) {
+      const uint64_t total_bits =
+          static_cast<uint64_t>(a.total_elems) * static_cast<uint64_t>(a.elem_width);
+      if (!design.IsArrayWaveformAllowed(a.id) || a.total_elems == 0u ||
+          a.total_elems > kMaxFstArrayElems || total_bits > kMaxFstArrayTotalBits ||
+          total_expanded_elems + a.total_elems > kMaxFstTotalArrayElems) {
         continue;
       }
+      total_expanded_elems += a.total_elems;
       arr_map[ai].reserve(a.total_elems);
       for (uint32_t k = 0; k < a.total_elems; ++k) {
         const std::string suffix = detail::FormatArrayElementSuffix(a, k);

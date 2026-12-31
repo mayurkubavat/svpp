@@ -1,5 +1,5 @@
 /// @file cli_ir_cache.hpp
-/// @brief Direct-CLI binary `.ircache` v8 key computation, atomic persistence, load/save
+/// @brief Direct-CLI binary `.ircache` key computation, atomic persistence, load/save
 ///        orchestration, JSON telemetry annotation, and CLI flag parsing (`apps/svpp`).
 
 #pragma once
@@ -14,8 +14,8 @@
 
 namespace svpp::cli {
 
-/// Matches `kIrCacheSchemaVersion` in `libs/svpp_sim/src/ir_cache_serialize.cpp`.
-inline constexpr uint32_t kCliIrCacheSchemaVersion = 8u;
+/// Single-source alias of `svpp::sim::kIrCacheSchemaVersion`.
+inline constexpr uint32_t kCliIrCacheSchemaVersion = svpp::sim::kIrCacheSchemaVersion;
 
 /// Outcome of a CLI binary `.ircache` lookup / save attempt.
 enum class IrCacheStatus : uint8_t {
@@ -39,7 +39,7 @@ struct CliIrCacheReport {
 /// Returns the lowercase machine status string for `status`.
 [[nodiscard]] std::string_view IrCacheStatusName(IrCacheStatus status) noexcept;
 
-/// Returns an empty string view when `design` is eligible for `.ircache` v8 serialization,
+/// Returns an empty string view when `design` is eligible for binary `.ircache` serialization,
 /// or a concise human-readable reason explaining why it is ineligible.
 [[nodiscard]] std::string_view BinaryIrCacheIneligibilityReason(
     const svpp::ir::SimDesign& design) noexcept;
@@ -50,11 +50,11 @@ struct CliIrCacheReport {
                                            const CompatOptionPolicy& policy, svpp::Status& err_out);
 
 /// Computes a deterministic SHA-256 hex cache key from normalized source files & transitive
-/// `` `include `` contents, defines, include dirs, library/top/timescale/lowering flags, and
-/// `kCliIrCacheSchemaVersion`.
+/// `` `include `` contents, defines, include dirs, library/top/timescale/lowering flags,
+/// `kCliIrCacheSchemaVersion`, and `svpp::sim::kIrCacheLayoutFingerprint`.
 [[nodiscard]] svpp::Result<std::string> ComputeDirectCliIrCacheKey(const ParsedInputs& in);
 
-/// Atomically writes a binary `.ircache` v8 file via a same-directory temporary sibling + rename.
+/// Atomically writes a binary `.ircache` file via a same-directory temporary sibling + rename.
 [[nodiscard]] svpp::Result<svpp::sim::IrCacheMetadata> SaveSimDesignCacheAtomic(
     const svpp::ir::SimDesign& design, const std::filesystem::path& cache_path,
     std::string_view source_fingerprint);

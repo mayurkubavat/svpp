@@ -649,5 +649,284 @@ TEST(RuntimeSafetyTest, CliFlagsAndSigintGracefulFlush) {
   std::filesystem::remove_all(dir);
 }
 
+TEST(RuntimeSafetyTest, TypeExprCastPreservesSignedness) {
+  const auto design = frontend::CompileString("type_expr_cast_signed.sv", R"(
+module top;
+  logic signed [7:0] s_ref = -8'sd1;
+  logic        [7:0] u_ref = 8'hFF;
+  int s_ext;
+  int u_ext;
+  int s_lt;
+  int u_lt;
+  int s_add_lt;
+  int m_add_lt;
+  int dt_lt;
+
+  initial begin
+    s_ext    = type(s_ref)'(8'hFE);
+    u_ext    = type(u_ref)'(8'hFE);
+    s_lt     = (type(s_ref)'(8'hFF) < 0) ? 1 : 0;
+    u_lt     = (type(u_ref)'(8'hFF) < 0) ? 1 : 0;
+    s_add_lt = (type(s_ref + s_ref)'(8'h80) < 0) ? 1 : 0;
+    m_add_lt = (type(s_ref + u_ref)'(8'h80) < 0) ? 1 : 0;
+    dt_lt    = (type(logic signed [7:0])'(8'hFF) < 0) ? 1 : 0;
+    $display("SEXT=%0d UEXT=%0d SLT=%0d ULT=%0d SADD=%0d MADD=%0d DT=%0d",
+             s_ext, u_ext, s_lt, u_lt, s_add_lt, m_add_lt, dt_lt);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel k(*design);
+  const auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "SEXT=-2 UEXT=254 SLT=1 ULT=0 SADD=1 MADD=0 DT=1\n");
+}
+
+TEST(RuntimeSafetyTest, SvCallStackEmittedOnFatalAndRuntimeError) {
+  // 1. `$fatal` inside nested task -> function emits SV call stack.
+  const auto fatal_design = frontend::CompileString("stack_fatal.sv", R"(
+module top;
+  function automatic int inner_fn(int x);
+    $fatal(1, "boom_inner");
+    return x;
+  endfunction
+
+  task automatic outer_task();
+    int r;
+    r = inner_fn(7);
+  endtask
+
+  initial begin
+    outer_task();
+  end
+endmodule
+)");
+  ASSERT_TRUE(fatal_design.has_value()) << fatal_design.error().Format();
+
+  Kernel fk(*fatal_design);
+  const auto fres = fk.Run();
+  ASSERT_TRUE(fres.has_value()) << fres.error().Format();
+  EXPECT_EQ(fres->fatal_count, 1u);
+  const size_t hdr_pos = fres->stdout_text.find("SV call stack:");
+  const size_t f0_pos = fres->stdout_text.find("#0 top.inner_fn");
+  const size_t f1_pos = fres->stdout_text.find("#1 top.outer_task");
+  EXPECT_NE(hdr_pos, std::string::npos) << fres->stdout_text;
+  EXPECT_NE(f0_pos, std::string::npos) << fres->stdout_text;
+  EXPECT_NE(f1_pos, std::string::npos) << fres->stdout_text;
+  if (f0_pos != std::string::npos && f1_pos != std::string::npos) {
+    EXPECT_LT(f0_pos, f1_pos) << fres->stdout_text;
+  }
+
+  // 2. `[E_RUNTIME]` (null class handle dereference) inside nested functions emits SV call stack.
+  const auto rt_design = frontend::CompileString("stack_runtime_err.sv", R"(
+module top;
+  class Box;
+    int val;
+  endclass
+
+  function automatic int leaf_fn(Box b);
+    return b.val;
+  endfunction
+
+  function automatic int mid_fn(Box b);
+    return leaf_fn(b);
+  endfunction
+
+  int out_v;
+  initial begin
+    automatic Box b = null;
+    out_v = mid_fn(b);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(rt_design.has_value()) << rt_design.error().Format();
+
+  Kernel rk(*rt_design);
+  const auto rres = rk.Run();
+  ASSERT_FALSE(rres.has_value());
+  EXPECT_EQ(rres.error().code, ErrorCode::kRuntime);
+  const std::string& msg = rres.error().message;
+  const size_t rhdr = msg.find("SV call stack:");
+  const size_t rf0 = msg.find("#0 top.leaf_fn");
+  const size_t rf1 = msg.find("#1 top.mid_fn");
+  EXPECT_NE(rhdr, std::string::npos) << msg;
+  EXPECT_NE(rf0, std::string::npos) << msg;
+  EXPECT_NE(rf1, std::string::npos) << msg;
+  if (rf0 != std::string::npos && rf1 != std::string::npos) {
+    EXPECT_LT(rf0, rf1) << msg;
+  }
+}
+
+TEST(RuntimeSafetyTest, SystemTaskAndFuncReturnExitStatus) {
+  const auto design = frontend::CompileString("system_rc.sv", R"(
+module top;
+  int rc0;
+  int rc7;
+  initial begin
+    $system("exit 0");
+    rc0 = $system("exit 0");
+    rc7 = $system("exit 7");
+    $display("RC0=%0d RC7=%0d", rc0, rc7);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel k(*design);
+  const auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "RC0=0 RC7=7\n");
+}
+
+TEST(RuntimeSafetyTest, SuspendedTaskFramesDoNotLeakIntoUnrelatedFatalStacktrace) {
+  // 1. P0 suspends inside `suspended_task()` at #0 waiting `#10`, while an SVA `assert property`
+  //    action block fires `$fatal` at `#5`: `suspended_task` must NOT leak into the stacktrace.
+  const auto sva_design = frontend::CompileString("stack_no_leak_sva.sv", R"(
+module top;
+  logic clk = 0;
+  logic bad = 0;
+
+  task automatic suspended_task();
+    #10;
+  endtask
+
+  initial begin
+    suspended_task();
+  end
+
+  initial begin
+    #4;
+    bad = 1;
+    #1;
+    clk = 1;
+    #20;
+    $finish;
+  end
+
+  p_fail: assert property (@(posedge clk) !bad)
+    else $fatal(1, "sva_fail_at_5");
+endmodule
+)");
+  ASSERT_TRUE(sva_design.has_value()) << sva_design.error().Format();
+
+  Kernel sk(*sva_design);
+  const auto sres = sk.Run();
+  ASSERT_TRUE(sres.has_value()) << sres.error().Format();
+  EXPECT_EQ(sres->fatal_count, 1u);
+  EXPECT_NE(sres->stdout_text.find("sva_fail_at_5"), std::string::npos) << sres->stdout_text;
+  EXPECT_EQ(sres->stdout_text.find("suspended_task"), std::string::npos) << sres->stdout_text;
+
+  // 2. P0 suspends inside `suspended_task()` waiting `#10`, while P1 calls `other_fn()` at `#5`
+  //    which fires `$fatal`: stacktrace must show `other_fn` and NOT `suspended_task`.
+  const auto proc_design = frontend::CompileString("stack_no_leak_proc.sv", R"(
+module top;
+  task automatic suspended_task();
+    #10;
+  endtask
+
+  function automatic int other_fn();
+    $fatal(1, "proc_fail_at_5");
+    return 0;
+  endfunction
+
+  initial begin
+    suspended_task();
+  end
+
+  initial begin
+    int r;
+    #5;
+    r = other_fn();
+  end
+endmodule
+)");
+  ASSERT_TRUE(proc_design.has_value()) << proc_design.error().Format();
+
+  Kernel pk(*proc_design);
+  const auto pres = pk.Run();
+  ASSERT_TRUE(pres.has_value()) << pres.error().Format();
+  EXPECT_EQ(pres->fatal_count, 1u);
+  EXPECT_NE(pres->stdout_text.find("proc_fail_at_5"), std::string::npos) << pres->stdout_text;
+  EXPECT_NE(pres->stdout_text.find("top.other_fn"), std::string::npos) << pres->stdout_text;
+  EXPECT_EQ(pres->stdout_text.find("suspended_task"), std::string::npos) << pres->stdout_text;
+}
+
+TEST(RuntimeSafetyTest, TypeExprCastHandlesClassFieldsStringsAndContainerIndexing) {
+  const auto design = frontend::CompileString("type_expr_cast_hvl.sv", R"(
+module top;
+  typedef struct {
+    string label;
+    logic signed [7:0] tag;
+  } item_s;
+
+  class Packet;
+    logic signed [7:0] s_fld;
+    logic        [7:0] u_fld;
+    string             str_fld;
+
+    function automatic int check_in_class();
+      int s_val;
+      int u_val;
+      string s_cast;
+      s_val  = type(s_fld)'(8'hFE);
+      u_val  = type(u_fld)'(8'hFE);
+      s_cast = type(str_fld)'(8'h41);
+      return (s_val == -2 && u_val == 254 && s_cast == "A") ? 1 : 0;
+    endfunction
+  endclass
+
+  logic signed [7:0] q[$];
+  logic        [7:0] uq[$];
+  item_s st;
+  int cls_ok;
+  int obj_s;
+  int obj_u;
+  string obj_str;
+  string st_str;
+  int st_tag;
+  int q_s;
+  int uq_u;
+  int stime_u;
+  int oh_w;
+  string cat_str;
+
+  initial begin
+    automatic Packet pkt = new();
+    q.push_back(-8'sd1);
+    uq.push_back(8'hFF);
+    st.label = "hi";
+    st.tag = -8'sd1;
+
+    cls_ok  = pkt.check_in_class();
+    obj_s   = type(pkt.s_fld)'(8'hFE);
+    obj_u   = type(pkt.u_fld)'(8'hFE);
+    obj_str = type(pkt.str_fld)'(8'h42);
+    st_str  = type(st.label)'(8'h43);
+    st_tag  = type(st.tag)'(8'hFE);
+    q_s     = type(q[0])'(8'hFE);
+    uq_u    = type(uq[0])'(8'hFE);
+    stime_u = (type($stime)'(-1) > 0) ? 1 : 0;
+    oh_w    = type($onehot(uq[0]))'(2'b10);
+    cat_str = type({st.label, "!"})'(8'h44);
+
+    $display("CLS=%0d OBJS=%0d OBJU=%0d OBJSTR=%s STSTR=%s STTAG=%0d QS=%0d UQU=%0d STIMEU=%0d OH=%0d CAT=%s",
+             cls_ok, obj_s, obj_u, obj_str, st_str, st_tag, q_s, uq_u, stime_u, oh_w, cat_str);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel k(*design);
+  const auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "CLS=1 OBJS=-2 OBJU=254 OBJSTR=B STSTR=C STTAG=-2 QS=-2 UQU=254 STIMEU=1 OH=0 CAT=D\n");
+}
+
 }  // namespace
 }  // namespace svpp::sim

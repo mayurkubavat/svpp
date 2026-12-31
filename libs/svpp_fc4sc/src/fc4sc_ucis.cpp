@@ -291,7 +291,10 @@ Status MergeUcisCoverageFiles(const std::vector<std::string>& inputs,
             txt.find("<branchCoverage>") != std::string::npos ||
             txt.find("<conditionCoverage>") != std::string::npos ||
             txt.find("<toggleCoverage>") != std::string::npos ||
-            txt.find("<fsmCoverage>") != std::string::npos) {
+            txt.find("<fsmCoverage>") != std::string::npos ||
+            txt.find("<assertionCoverage>") != std::string::npos ||
+            (txt.find("<ucis") != std::string::npos &&
+             txt.find("<covergroupCoverage ") != std::string::npos)) {
           has_code_cov = true;
           break;
         }

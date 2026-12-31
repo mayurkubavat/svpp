@@ -149,7 +149,7 @@ Result<ir::IrLvalue> ReadLvalue(BinReader& r) {
   lv.is_signed = r.Bool();
   lv.four_state = r.Bool();
   lv.is_real = r.Bool();
-  lv.hvl_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+  lv.hvl_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
   lv.class_id = ClassId(r.U32());
   lv.covergroup_id = ReadOptionalU32(r);
   lv.enum_id = ReadOptionalU32(r);
@@ -518,7 +518,7 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
       s.is_real = r.Bool();
       s.is_string = r.Bool();
       s.index_offset = r.I32();
-      s.hvl_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+      s.hvl_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
       s.four_state = r.Bool();
       if (r.Bool()) {
         auto tc = std::make_unique<ir::TaggedMemberCheck>();
@@ -547,7 +547,7 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
     }
     case 13u: {
       ir::SysFuncIrExpr sf;
-      sf.kind = ReadEnum<ir::SysFuncKind, ir::SysFuncKind::kSampled>(r);
+      sf.kind = ReadEnum<ir::SysFuncKind, kMaxSysFuncKind>(r);
       SVPP_ASSIGN_OR_RETURN(const uint32_t n,
                             ReadCount(r, kMaxCacheElements, "invalid SysFuncIrExpr args"));
       sf.args.reserve(n);

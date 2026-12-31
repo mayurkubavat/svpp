@@ -471,6 +471,26 @@ Result<UnifiedCoverageDb> MergeUnifiedUcis(std::span<const UnifiedCoverageDb> in
       merged.functional.illegal_hits.push_back(ih);
     }
     MergeCodeInto(merged.code, src.code);
+    for (const AssertionCovItem& sa : src.assertions) {
+      AssertionCovItem* da = nullptr;
+      for (AssertionCovItem& a : merged.assertions) {
+        if (a.label == sa.label && a.kind == sa.kind && a.is_concurrent == sa.is_concurrent) {
+          da = &a;
+          break;
+        }
+      }
+      if (da == nullptr) {
+        merged.assertions.push_back(sa);
+      } else {
+        da->attempts += sa.attempts;
+        da->pass_count += sa.pass_count;
+        da->vacuous_count += sa.vacuous_count;
+        da->fail_count += sa.fail_count;
+        da->cover_count += sa.cover_count;
+        da->disabled_count += sa.disabled_count;
+        da->killed_count += sa.killed_count;
+      }
+    }
     for (const ExclusionRule& r : src.applied_exclusions) {
       merged.applied_exclusions.push_back(r);
     }
@@ -478,6 +498,7 @@ Result<UnifiedCoverageDb> MergeUnifiedUcis(std::span<const UnifiedCoverageDb> in
   merged.test_name = "merged";
   RecomputeFunctionalCoverageSummaries(merged.functional);
   RecomputeCodeCoverageSummaries(merged.code);
+  RecomputeAssertionCoverageSummary(merged);
   return merged;
 }
 

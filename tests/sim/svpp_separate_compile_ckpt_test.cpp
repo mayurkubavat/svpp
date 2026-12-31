@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -14,6 +15,7 @@
 #include "svpp/frontend/lower.hpp"
 #include "svpp/frontend/separate_compile.hpp"
 #include "svpp/sim/checkpoint.hpp"
+#include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
 #include "svpp_scale_test_helpers.hpp"
 
@@ -555,6 +557,273 @@ TEST(SvppSeparateCompileCkptTest, ElaborateFromLibrariesPreservesPerFilePathsAnd
   auto run2 = Kernel(reloaded->design).Run();
   ASSERT_TRUE(run2.has_value()) << run2.error().Format();
   EXPECT_EQ(run2->stdout_text, run1->stdout_text);
+}
+
+TEST(SvppSeparateCompileCkptTest, IrCacheAllHvlKindsRoundTripAndBounds) {
+  ScopedTempDir tmp("ircache_hvl_kinds");
+  const auto cache_path = tmp.dir / "all_hvl_kinds.ircache";
+
+  constexpr std::array<ir::HvlKind, 13> kAllHvlKinds = {
+      ir::HvlKind::kNone,          ir::HvlKind::kEvent,
+      ir::HvlKind::kSemaphore,     ir::HvlKind::kMailbox,
+      ir::HvlKind::kQueue,         ir::HvlKind::kDynArray,
+      ir::HvlKind::kAssocArray,    ir::HvlKind::kString,
+      ir::HvlKind::kClassObject,   ir::HvlKind::kVirtualInterface,
+      ir::HvlKind::kProcess,       ir::HvlKind::kCovergroup,
+      ir::HvlKind::kFixedArrayRef,
+  };
+  static_assert(static_cast<uint8_t>(ir::HvlKind::kFixedArrayRef) == 12u);
+
+  ir::SimDesign design;
+  ir::SimScope root;
+  root.id = ScopeId(0u);
+  root.name = "top";
+  root.full_path = "top";
+  root.module_name = "top";
+
+  ir::SimClassDef cls;
+  cls.id = ClassId(0u);
+  cls.name = "AllHvlCls";
+
+  ir::SimSubprogram sub;
+  sub.id = 0u;
+  sub.full_path = "top.fn_hvl";
+  sub.owner_scope = ScopeId(0u);
+
+  for (size_t i = 0; i < kAllHvlKinds.size(); ++i) {
+    const ir::HvlKind kind = kAllHvlKinds[i];
+    const auto idx = static_cast<uint32_t>(i);
+
+    ir::SimSignal sig;
+    sig.id = SignalId(idx);
+    sig.scope = ScopeId(0u);
+    sig.name = "s" + std::to_string(i);
+    sig.full_path = "top.s" + std::to_string(i);
+    sig.width = 64u;
+    sig.hvl_kind = kind;
+    sig.hvl_elem_kind = kind;
+    sig.hvl_elem_width = 64u;
+    sig.init_val = Logic4::Zero(64u);
+    sig.embedded_handle_offsets = {0u};
+    sig.embedded_handle_kinds = {kind};
+    design.signals.push_back(std::move(sig));
+    root.signals.push_back(SignalId(idx));
+
+    ir::SimArray arr;
+    arr.id = ArrayId(idx);
+    arr.scope = ScopeId(0u);
+    arr.name = "a" + std::to_string(i);
+    arr.full_path = "top.a" + std::to_string(i);
+    arr.elem_width = 64u;
+    arr.hvl_elem_kind = kind;
+    arr.dims.push_back(ir::ArrayDimInfo{.left = 0, .right = 1, .count = 2u});
+    arr.total_elems = 2u;
+    arr.elem_init = Logic4::Zero(64u);
+    design.arrays.push_back(std::move(arr));
+    root.arrays.push_back(ArrayId(idx));
+
+    ir::ClassFieldMeta fld;
+    fld.name = "f" + std::to_string(i);
+    fld.field_index = idx;
+    fld.width = 64u;
+    fld.hvl_kind = kind;
+    fld.hvl_elem_kind = kind;
+    fld.init_val = Logic4::Zero(64u);
+    fld.embedded_handle_offsets = {0u};
+    fld.embedded_handle_kinds = {kind};
+    ir::ClassFieldDim cdim;
+    cdim.kind = kind;
+    fld.unpacked_dims.push_back(cdim);
+    cls.fields.push_back(std::move(fld));
+
+    ir::LocalSlotMeta lm;
+    lm.name = "l" + std::to_string(i);
+    lm.width = 64u;
+    lm.hvl_kind = kind;
+    lm.hvl_elem_kind = kind;
+    lm.init_val = Logic4::Zero(64u);
+    lm.embedded_handle_offsets = {0u};
+    lm.embedded_handle_kinds = {kind};
+    sub.locals.push_back(std::move(lm));
+  }
+
+  design.scopes.push_back(std::move(root));
+  design.classes.push_back(std::move(cls));
+  design.class_by_name.emplace("AllHvlCls", ClassId(0u));
+  design.subprograms.push_back(std::move(sub));
+  design.RebuildPathIndices();
+
+  const std::string src_fp = ComputeSha256Hex("all_hvl_kinds_roundtrip");
+  auto saved = SaveSimDesignCache(design, cache_path, src_fp);
+  ASSERT_TRUE(saved.has_value()) << saved.error().Format();
+  EXPECT_EQ(saved->schema_version, kIrCacheSchemaVersion);
+  EXPECT_EQ(saved->layout_fingerprint, kIrCacheLayoutFingerprint);
+
+  for (const auto& entry : std::filesystem::directory_iterator(tmp.dir)) {
+    EXPECT_EQ(entry.path().filename().string().find(".tmp."), std::string::npos);
+  }
+
+  IrCacheMetadata loaded_meta;
+  auto loaded = LoadSimDesignCache(cache_path, src_fp, &loaded_meta);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
+  EXPECT_EQ(loaded_meta.schema_version, kIrCacheSchemaVersion);
+  EXPECT_EQ(loaded_meta.layout_fingerprint, kIrCacheLayoutFingerprint);
+  EXPECT_EQ(loaded_meta.content_sha256, saved->content_sha256);
+
+  ASSERT_EQ(loaded->signals.size(), kAllHvlKinds.size());
+  ASSERT_EQ(loaded->arrays.size(), kAllHvlKinds.size());
+  ASSERT_EQ(loaded->classes.size(), 1u);
+  ASSERT_EQ(loaded->classes[0].fields.size(), kAllHvlKinds.size());
+  ASSERT_EQ(loaded->subprograms.size(), 1u);
+  ASSERT_EQ(loaded->subprograms[0].locals.size(), kAllHvlKinds.size());
+
+  for (size_t i = 0; i < kAllHvlKinds.size(); ++i) {
+    const ir::HvlKind expected = kAllHvlKinds[i];
+    EXPECT_EQ(loaded->signals[i].hvl_kind, expected);
+    EXPECT_EQ(loaded->signals[i].hvl_elem_kind, expected);
+    ASSERT_EQ(loaded->signals[i].embedded_handle_kinds.size(), 1u);
+    EXPECT_EQ(loaded->signals[i].embedded_handle_kinds[0], expected);
+    EXPECT_EQ(loaded->arrays[i].hvl_elem_kind, expected);
+    EXPECT_EQ(loaded->classes[0].fields[i].hvl_kind, expected);
+    EXPECT_EQ(loaded->classes[0].fields[i].hvl_elem_kind, expected);
+    ASSERT_EQ(loaded->classes[0].fields[i].embedded_handle_kinds.size(), 1u);
+    EXPECT_EQ(loaded->classes[0].fields[i].embedded_handle_kinds[0], expected);
+    ASSERT_EQ(loaded->classes[0].fields[i].unpacked_dims.size(), 1u);
+    EXPECT_EQ(loaded->classes[0].fields[i].unpacked_dims[0].kind, expected);
+    EXPECT_EQ(loaded->subprograms[0].locals[i].hvl_kind, expected);
+    EXPECT_EQ(loaded->subprograms[0].locals[i].hvl_elem_kind, expected);
+    ASSERT_EQ(loaded->subprograms[0].locals[i].embedded_handle_kinds.size(), 1u);
+    EXPECT_EQ(loaded->subprograms[0].locals[i].embedded_handle_kinds[0], expected);
+  }
+
+  // Negative check: an out-of-range HvlKind value is rejected cleanly during deserialization.
+  ir::SimDesign bad_design;
+  ir::SimScope bad_root;
+  bad_root.id = ScopeId(0u);
+  bad_root.name = "top";
+  bad_root.full_path = "top";
+  bad_root.module_name = "top";
+  ir::SimSignal bad_sig;
+  bad_sig.id = SignalId(0u);
+  bad_sig.scope = ScopeId(0u);
+  bad_sig.name = "bad";
+  bad_sig.full_path = "top.bad";
+  bad_sig.width = 64u;
+  bad_sig.hvl_kind =
+      static_cast<ir::HvlKind>(static_cast<uint8_t>(ir::HvlKind::kFixedArrayRef) + 1u);
+  bad_sig.init_val = Logic4::Zero(64u);
+  bad_design.signals.push_back(std::move(bad_sig));
+  bad_root.signals.push_back(SignalId(0u));
+  bad_design.scopes.push_back(std::move(bad_root));
+  const auto bad_path = tmp.dir / "bad_hvl_kind.ircache";
+  ASSERT_TRUE(SaveSimDesignCache(bad_design, bad_path, "bad_hvl_fp").has_value());
+  auto bad_loaded = LoadSimDesignCache(bad_path, "bad_hvl_fp");
+  ASSERT_FALSE(bad_loaded.has_value());
+  EXPECT_EQ(bad_loaded.error().code, ErrorCode::kIo);
+}
+
+TEST(SvppSeparateCompileCkptTest, IrCacheStructuralFingerprintMismatchHardEvicts) {
+  ScopedTempDir tmp("ircache_layout_fp");
+  const auto cache_path = tmp.dir / "design.ircache";
+  const auto stale_path = tmp.dir / "stale_layout.ircache";
+  const std::string src_fp = ComputeSha256Hex("layout_fp_test_src");
+
+  auto design = CompileString("layout_fp.sv", MultiPartRtlSource() + MultiPartTbSource(4, 5));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto saved = SaveSimDesignCache(*design, cache_path, src_fp);
+  ASSERT_TRUE(saved.has_value()) << saved.error().Format();
+  ASSERT_TRUE(LoadSimDesignCache(cache_path, src_fp).has_value());
+
+  std::ifstream ifs(cache_path, std::ios::binary);
+  ASSERT_TRUE(ifs.is_open());
+  std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+  ifs.close();
+
+  const size_t payload_off = 8u + 4u + 8u + 32u + 4u + src_fp.size();
+  ASSERT_GT(raw.size(), payload_off);
+  EXPECT_EQ(raw[0], static_cast<uint8_t>('S'));
+  EXPECT_EQ(raw[1], static_cast<uint8_t>('V'));
+  EXPECT_EQ(raw[2], static_cast<uint8_t>('I'));
+  EXPECT_EQ(raw[3], static_cast<uint8_t>('R'));
+  EXPECT_EQ(raw[4], 0x02u);
+
+  // Recompute a valid SHA-256 digest using a different structural layout fingerprint to simulate
+  // a cache artifact produced by a binary with changed IR struct/enum layout.
+  auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+    for (uint32_t i = 0; i < 4u; ++i) {
+      b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
+    }
+  };
+  auto push_u64 = [](std::vector<uint8_t>& b, uint64_t v) {
+    for (uint32_t i = 0; i < 8u; ++i) {
+      b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
+    }
+  };
+  std::vector<uint8_t> digest_in;
+  push_u32(digest_in, kIrCacheSchemaVersion);
+  push_u64(digest_in, kIrCacheLayoutFingerprint ^ 0xA5A5A5A5A5A5A5A5ULL);
+  push_u32(digest_in, static_cast<uint32_t>(src_fp.size()));
+  digest_in.insert(digest_in.end(), src_fp.begin(), src_fp.end());
+  digest_in.insert(digest_in.end(), raw.begin() + static_cast<std::ptrdiff_t>(payload_off),
+                   raw.end());
+  const std::string stale_hex = ComputeSha256Hex(digest_in);
+  ASSERT_EQ(stale_hex.size(), 64u);
+  auto nibble = [](char c) -> uint8_t {
+    return (c >= '0' && c <= '9') ? static_cast<uint8_t>(c - '0')
+                                  : static_cast<uint8_t>(10 + (c - 'a'));
+  };
+  std::vector<uint8_t> stale_raw = raw;
+  for (size_t i = 0; i < 32u; ++i) {
+    stale_raw[20u + i] =
+        static_cast<uint8_t>((nibble(stale_hex[i * 2u]) << 4u) | nibble(stale_hex[i * 2u + 1u]));
+  }
+  {
+    std::ofstream ofs(stale_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(stale_raw.data()),
+              static_cast<std::streamsize>(stale_raw.size()));
+    ASSERT_TRUE(ofs.good());
+  }
+
+  auto evicted = LoadSimDesignCache(stale_path, src_fp);
+  ASSERT_FALSE(evicted.has_value());
+  EXPECT_EQ(evicted.error().code, ErrorCode::kIo);
+
+  // Forged legacy v1 magic (`0x01`) omitting `kIrCacheLayoutFingerprint` must also be rejected.
+  std::vector<uint8_t> legacy_digest_in;
+  push_u32(legacy_digest_in, kIrCacheSchemaVersion);
+  push_u32(legacy_digest_in, static_cast<uint32_t>(src_fp.size()));
+  legacy_digest_in.insert(legacy_digest_in.end(), src_fp.begin(), src_fp.end());
+  legacy_digest_in.insert(legacy_digest_in.end(),
+                          raw.begin() + static_cast<std::ptrdiff_t>(payload_off), raw.end());
+  const std::string legacy_hex = ComputeSha256Hex(legacy_digest_in);
+  ASSERT_EQ(legacy_hex.size(), 64u);
+  std::vector<uint8_t> legacy_raw = raw;
+  legacy_raw[4] = 0x01u;
+  for (size_t i = 0; i < 32u; ++i) {
+    legacy_raw[20u + i] =
+        static_cast<uint8_t>((nibble(legacy_hex[i * 2u]) << 4u) | nibble(legacy_hex[i * 2u + 1u]));
+  }
+  const auto legacy_path = tmp.dir / "legacy_v1.ircache";
+  {
+    std::ofstream ofs(legacy_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(legacy_raw.data()),
+              static_cast<std::streamsize>(legacy_raw.size()));
+    ASSERT_TRUE(ofs.good());
+  }
+  auto legacy_rejected = LoadSimDesignCache(legacy_path, src_fp);
+  ASSERT_FALSE(legacy_rejected.has_value());
+  EXPECT_EQ(legacy_rejected.error().code, ErrorCode::kIo);
+
+  // Atomic replacement overwrites stale file cleanly and restores loadability with no temp files.
+  auto resaved = SaveSimDesignCache(*design, stale_path, src_fp);
+  ASSERT_TRUE(resaved.has_value()) << resaved.error().Format();
+  EXPECT_TRUE(LoadSimDesignCache(stale_path, src_fp).has_value());
+  for (const auto& entry : std::filesystem::directory_iterator(tmp.dir)) {
+    EXPECT_EQ(entry.path().filename().string().find(".tmp."), std::string::npos);
+  }
 }
 
 }  // namespace

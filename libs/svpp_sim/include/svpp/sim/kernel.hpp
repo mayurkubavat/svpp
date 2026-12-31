@@ -351,24 +351,24 @@ struct AssertionStats {
 
 /// @brief Summary outcome returned by `Kernel::Run()`, `RunFor()`, `RunUntil()`, and step APIs.
 struct RunResult {
-  uint64_t end_time = 0;                 ///< Simulation timestamp when execution stopped.
-  uint64_t delta_count = 0;              ///< Total delta cycles executed during the run.
-  uint64_t wall_us = 0;                  ///< Elapsed wall-clock duration in microseconds.
-  bool finished_by_system_task = false;  ///< True if `$finish` ended the simulation.
-  bool hit_time_limit = false;           ///< True if `max_time` or target horizon was reached.
-  bool stopped_externally = false;       ///< True if halted via `RequestStop()` / `stop_flag`.
-  std::string stdout_text;               ///< Captured `$display`/`$write`/`$strobe` output.
-  uint64_t assertions_passed = 0;        ///< Total non-vacuous assertion passes.
-  uint64_t assertions_failed = 0;        ///< Total assertion failures.
+  uint64_t end_time = 0;                     ///< Simulation timestamp when execution stopped.
+  uint64_t delta_count = 0;                  ///< Total delta cycles executed during the run.
+  uint64_t wall_us = 0;                      ///< Elapsed wall-clock duration in microseconds.
+  bool finished_by_system_task = false;      ///< True if `$finish` ended the simulation.
+  bool hit_time_limit = false;               ///< True if `max_time` or target horizon was reached.
+  bool stopped_externally = false;           ///< True if halted via `RequestStop()` / `stop_flag`.
+  std::string stdout_text;                   ///< Captured `$display`/`$write`/`$strobe` output.
+  uint64_t assertions_passed = 0;            ///< Total non-vacuous assertion passes.
+  uint64_t assertions_failed = 0;            ///< Total assertion failures.
   uint64_t assertions_failed_unhandled = 0;  ///< Assertion failures without an explicit `else`.
-  uint64_t assertions_vacuous = 0;       ///< Total vacuous assertion passes.
-  uint64_t assertions_covered = 0;       ///< Total cover property/sequence hits.
-  uint64_t assertions_disabled = 0;      ///< Total disabled assertion evaluations.
-  uint64_t assertions_killed = 0;        ///< Total killed assertion evaluations.
-  uint64_t error_count = 0;              ///< Total `$error` severity messages emitted.
-  uint64_t fatal_count = 0;              ///< Total `$fatal` severity messages emitted.
-  uint64_t xprop_merges = 0;             ///< Total X-propagation branch/edge merges performed.
-  uint64_t xprop_2state_losses = 0;      ///< Total 4-state X/Z to 2-state truncations observed.
+  uint64_t assertions_vacuous = 0;           ///< Total vacuous assertion passes.
+  uint64_t assertions_covered = 0;           ///< Total cover property/sequence hits.
+  uint64_t assertions_disabled = 0;          ///< Total disabled assertion evaluations.
+  uint64_t assertions_killed = 0;            ///< Total killed assertion evaluations.
+  uint64_t error_count = 0;                  ///< Total `$error` severity messages emitted.
+  uint64_t fatal_count = 0;                  ///< Total `$fatal` severity messages emitted.
+  uint64_t xprop_merges = 0;                 ///< Total X-propagation branch/edge merges performed.
+  uint64_t xprop_2state_losses = 0;          ///< Total 4-state X/Z to 2-state truncations observed.
   std::vector<AssertionEvent> assertion_events;  ///< Chronological assertion event log.
   std::vector<AssertionStats> assertion_stats;   ///< Per-assertion aggregated statistics.
   std::vector<IllegalBinHit> illegal_bin_hits;   ///< Recorded functional coverage illegal-bin hits.
@@ -1058,6 +1058,10 @@ class Kernel {
   /// @brief Returns the number of fast-path direct evaluations executed so far.
   /// @return Cumulative fast-path evaluation count.
   [[nodiscard]] uint64_t FastPathEvalCount() const noexcept;
+
+  /// @brief Returns the accumulated per-assertion SVA coverage statistics for this kernel.
+  /// @return Read-only span of `AssertionStats` entries collected during simulation.
+  [[nodiscard]] std::span<const AssertionStats> GetAssertionStats() const noexcept;
 
   /// @brief Returns read-only access to the live dynamic `HvlHeap`.
   /// @return Const reference to `HvlHeap`.

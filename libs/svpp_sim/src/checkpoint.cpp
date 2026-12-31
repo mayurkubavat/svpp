@@ -13,7 +13,7 @@
 //   [16..19]                 uint32_t format version (1..6)
 //   [20..23]                 uint32_t JSON metadata header length (<= 1 MiB)
 //   [24..24+json_len-1]      UTF-8 JSON metadata summary
-//   [+0..+7]                 uint64_t binary payload length (<= 512 MiB)
+//   [+0..+7]                 uint64_t binary payload length (<= 4 GiB)
 //   [+8..+8+payload_len-1]   Deterministic binary kernel + HVL + UPF/DPI/VPI state
 //   [end-8..end-1]           uint64_t FNV-1a 64-bit checksum over all preceding bytes
 //
@@ -57,7 +57,7 @@ constexpr std::array<uint8_t, 16> kCkptMagic = {
 };
 constexpr uint32_t kCkptVersion = 6u;
 constexpr uint64_t kMaxCkptHeaderJsonBytes = 1024ULL * 1024ULL;
-constexpr uint64_t kMaxCkptPayloadBytes = 512ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kMaxCkptPayloadBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kCkptFramingOverheadBytes = 16ULL + 4ULL + 4ULL + 8ULL + 8ULL;
 constexpr uint64_t kMaxCkptFileBytes =
     kCkptFramingOverheadBytes + kMaxCkptHeaderJsonBytes + kMaxCkptPayloadBytes;

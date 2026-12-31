@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 #include <yyjson.h>
 
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -15,6 +16,7 @@
 #include "svpp/frontend/lower.hpp"
 #include "svpp/sim/code_coverage.hpp"
 #include "svpp/sim/kernel.hpp"
+#include "svpp/sim/ucis_db.hpp"
 #ifdef SVPP_HAS_FC4SC
 #include "svpp/fc4sc/fc4sc_collector.hpp"
 #endif
@@ -484,6 +486,179 @@ TEST(SvppCodeCovTest, CliCodeCovFlagsProduceSummaryJsonAndUcis) {
   EXPECT_NE(ucis_txt.find("<toggleCoverage>"), std::string::npos);
   EXPECT_TRUE(ucis_txt.contains(R"(simtime="15000" timeunit="ps")"));
   EXPECT_TRUE(ucis_txt.contains(R"(moduleName="measured_dut")"));
+
+  // Verify `sv++ cov-report` (text + JSON) does NOT drop RTL code coverage even with FC4SC=ON.
+  const auto rep_txt_file = tmp_dir / "cov_rep.txt";
+  const auto rep_json_file = tmp_dir / "cov_rep.json";
+  const std::string rep_txt_cmd = std::string("\"") + SVPP_CLI_BIN_PATH + "\" cov-report \"" +
+                                  ucis_file.string() + "\" > \"" + rep_txt_file.string() + "\"";
+  EXPECT_EQ(std::system(rep_txt_cmd.c_str()), 0);
+  const std::string rep_txt = ReadFileText(rep_txt_file);
+  EXPECT_NE(rep_txt.find("RTL Code Coverage Summary"), std::string::npos) << rep_txt;
+
+  const std::string rep_json_cmd = std::string("\"") + SVPP_CLI_BIN_PATH +
+                                   "\" cov-report --json \"" + ucis_file.string() + "\" > \"" +
+                                   rep_json_file.string() + "\"";
+  EXPECT_EQ(std::system(rep_json_cmd.c_str()), 0);
+  const std::string rep_json = ReadFileText(rep_json_file);
+  yyjson_doc* rdoc = yyjson_read(rep_json.data(), rep_json.size(), 0);
+  ASSERT_NE(rdoc, nullptr) << rep_json;
+  yyjson_val* rroot = yyjson_doc_get_root(rdoc);
+  EXPECT_STREQ(yyjson_get_str(yyjson_obj_get(rroot, "schema")), "svpp.code_cov/1");
+  yyjson_val* rsum = yyjson_obj_get(rroot, "summary");
+  ASSERT_TRUE(yyjson_is_obj(rsum));
+  EXPECT_GT(yyjson_get_uint(yyjson_obj_get(yyjson_obj_get(rsum, "toggle"), "covered")), 0u);
+  yyjson_doc_free(rdoc);
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
+TEST(SvppCodeCovTest, UnifiedUcisSvaAssertionCoverageAndCovReport) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  logic clk = 0;
+  logic req = 0;
+  logic gnt = 0;
+  logic y;
+
+  assign y = req ? gnt : 1'b0;
+  always #5 clk = ~clk;
+
+  p_req_gnt: assert property (@(posedge clk) req |-> gnt);
+  c_req_gnt: cover property (@(posedge clk) req && gnt);
+`ifdef SVPP_TEST_FC4SC
+  covergroup cg_req @(posedge clk);
+    cp_req: coverpoint req { bins lo = {0}; bins hi = {1}; }
+  endgroup
+  cg_req cg;
+`endif
+
+  initial begin
+`ifdef SVPP_TEST_FC4SC
+    cg = new();
+`endif
+    @(negedge clk); req = 1; gnt = 1;
+    @(negedge clk); req = 0; gnt = 0;
+    @(negedge clk);
+    $finish;
+  end
+endmodule
+)sv";
+
+  svpp::frontend::CompileOptions copts;
+#ifdef SVPP_HAS_FC4SC
+  copts.features.enable_coverage = true;
+  copts.defines.emplace("SVPP_TEST_FC4SC", "1");
+#endif
+  auto design = svpp::frontend::CompileString("sva_ucis.sv", kSrc, copts);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::CodeCoverageCollector code_cov(*design);
+  svpp::sim::Kernel kernel(*design, svpp::sim::RunOptions{.max_time = 200});
+  kernel.SetCodeCoverageCollector(&code_cov);
+#ifdef SVPP_HAS_FC4SC
+  auto fc4sc_cov = svpp::fc4sc_adapter::CreateFc4scCollector();
+  ASSERT_NE(fc4sc_cov, nullptr);
+  kernel.SetCoverageCollector(fc4sc_cov.get());
+#endif
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  ASSERT_FALSE(res->assertion_stats.empty());
+
+  svpp::sim::UnifiedCoverageDb db;
+  db.test_name = "sva_unified_test";
+  db.code = code_cov.BuildReport();
+#ifdef SVPP_HAS_FC4SC
+  db.functional = fc4sc_cov->BuildReport();
+#endif
+  svpp::sim::PopulateAssertionCoverageFromStats(db, res->assertion_stats);
+  EXPECT_GE(db.assertions.size(), 2u);
+  EXPECT_GT(db.assertion_summary.covered_assertions, 0u);
+  EXPECT_GT(db.assertion_summary.pct, 0.0);
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "svpp_sva_ucis_test";
+  std::filesystem::create_directories(tmp_dir);
+  const auto ucis_file = tmp_dir / "unified_sva.xml";
+  ASSERT_TRUE(svpp::sim::WriteUnifiedUcisXml(db, ucis_file.string()).has_value());
+
+  const std::string xml = ReadFileText(ucis_file);
+  EXPECT_NE(xml.find("<assertionCoverage>"), std::string::npos) << xml;
+  EXPECT_NE(xml.find("p_req_gnt"), std::string::npos) << xml;
+  EXPECT_NE(xml.find("c_req_gnt"), std::string::npos) << xml;
+
+  auto rt_db = svpp::sim::ReadUnifiedUcisXml(ucis_file.string());
+  ASSERT_TRUE(rt_db.has_value()) << rt_db.error().Format();
+  EXPECT_EQ(rt_db->assertions.size(), db.assertions.size());
+  EXPECT_EQ(rt_db->assertion_summary.covered_assertions, db.assertion_summary.covered_assertions);
+  EXPECT_GT(rt_db->code.lines.size(), 0u);
+
+  const auto rep_txt_file = tmp_dir / "rep.txt";
+  const auto rep_json_file = tmp_dir / "rep.json";
+  EXPECT_EQ(std::system((std::string("\"") + SVPP_CLI_BIN_PATH + "\" cov-report \"" +
+                         ucis_file.string() + "\" > \"" + rep_txt_file.string() + "\"")
+                            .c_str()),
+            0);
+  const std::string rep_txt = ReadFileText(rep_txt_file);
+  EXPECT_NE(rep_txt.find("RTL Code Coverage Summary"), std::string::npos) << rep_txt;
+  EXPECT_NE(rep_txt.find("SVA Assertion Coverage Summary"), std::string::npos) << rep_txt;
+#ifdef SVPP_HAS_FC4SC
+  EXPECT_NE(rep_txt.find("Total Coverage:"), std::string::npos) << rep_txt;
+#endif
+
+  EXPECT_EQ(std::system((std::string("\"") + SVPP_CLI_BIN_PATH + "\" cov-report --json \"" +
+                         ucis_file.string() + "\" > \"" + rep_json_file.string() + "\"")
+                            .c_str()),
+            0);
+  const std::string rep_json = ReadFileText(rep_json_file);
+  yyjson_doc* jdoc = yyjson_read(rep_json.data(), rep_json.size(), 0);
+  ASSERT_NE(jdoc, nullptr) << rep_json;
+  yyjson_val* jroot = yyjson_doc_get_root(jdoc);
+  ASSERT_TRUE(yyjson_is_obj(jroot));
+#ifdef SVPP_HAS_FC4SC
+  EXPECT_NE(yyjson_obj_get(jroot, "total_coverage_pct"), nullptr) << rep_json;
+  EXPECT_NE(yyjson_obj_get(jroot, "code_coverage"), nullptr) << rep_json;
+#else
+  EXPECT_NE(yyjson_obj_get(jroot, "summary"), nullptr) << rep_json;
+#endif
+  yyjson_val* sva_obj = yyjson_obj_get(jroot, "assertion_coverage");
+  ASSERT_TRUE(yyjson_is_obj(sva_obj)) << rep_json;
+  EXPECT_GT(yyjson_get_uint(yyjson_obj_get(yyjson_obj_get(sva_obj, "summary"), "covered")), 0u);
+  yyjson_doc_free(jdoc);
+
+  // Verify MergeUnifiedUcis merges SVA assertions and sums counts across seeds.
+  const std::array<svpp::sim::UnifiedCoverageDb, 2> pair{*rt_db, *rt_db};
+  auto merged_db = svpp::sim::MergeUnifiedUcis(pair);
+  ASSERT_TRUE(merged_db.has_value()) << merged_db.error().Format();
+  ASSERT_EQ(merged_db->assertions.size(), rt_db->assertions.size());
+  EXPECT_EQ(merged_db->assertion_summary.total_attempts,
+            2u * rt_db->assertion_summary.total_attempts);
+  EXPECT_EQ(merged_db->assertion_summary.total_passes, 2u * rt_db->assertion_summary.total_passes);
+
+  // Verify live CLI `sv++ --ucis` emits `<assertionCoverage>` directly without manual wiring.
+  const auto cli_sv = tmp_dir / "live_sva.sv";
+  const auto cli_ucis = tmp_dir / "live_sva.xml";
+  {
+    std::ofstream f(cli_sv);
+    f << "module top;\n"
+      << "  logic clk = 0, req = 0, gnt = 0;\n"
+      << "  always #5 clk = ~clk;\n"
+      << "  p_live: assert property (@(posedge clk) req |-> gnt);\n"
+      << "  c_live: cover property (@(posedge clk) req && gnt);\n"
+      << "  initial begin\n"
+      << "    @(negedge clk); req = 1; gnt = 1;\n"
+      << "    @(negedge clk); req = 0; gnt = 0;\n"
+      << "    @(negedge clk); $finish;\n"
+      << "  end\n"
+      << "endmodule\n";
+  }
+  EXPECT_EQ(std::system((std::string("\"") + SVPP_CLI_BIN_PATH + "\" --ucis \"" +
+                         cli_ucis.string() + "\" \"" + cli_sv.string() + "\"")
+                            .c_str()),
+            0);
+  const std::string live_xml = ReadFileText(cli_ucis);
+  EXPECT_NE(live_xml.find("<assertionCoverage>"), std::string::npos) << live_xml;
+  EXPECT_NE(live_xml.find("p_live"), std::string::npos) << live_xml;
+  EXPECT_NE(live_xml.find("c_live"), std::string::npos) << live_xml;
 
   std::filesystem::remove_all(tmp_dir);
 }

@@ -24,6 +24,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "svpp/base/error.hpp"
@@ -32,9 +33,60 @@
 
 namespace svpp::sim {
 
+/// @brief Canonical binary `.ircache` format schema version shared by the core
+///        serializer/deserializer and CLI cache key computation.
+inline constexpr uint32_t kIrCacheSchemaVersion = 14u;
+
+/// @brief Highest valid `ir::HvlKind` enumerator for `.ircache` codec bounds and fingerprinting.
+inline constexpr ir::HvlKind kMaxHvlKind = ir::HvlKind::kFixedArrayRef;
+
+/// @brief Highest valid `ir::SysFuncKind` enumerator for `.ircache` codec bounds and fingerprinting.
+inline constexpr ir::SysFuncKind kMaxSysFuncKind = ir::SysFuncKind::kSystem;
+
+/// @brief Computes the compile-time 64-bit FNV-1a structural layout fingerprint for `.ircache`.
+///
+/// Folds `kIrCacheSchemaVersion`, core IR structure sizes (`SimSignal`, `SimArray`,
+/// `LocalSlotMeta`, `IrExpr`, `IrStmt`), maximum enum enumerators (`HvlKind`, `SysFuncKind`),
+/// `IrExpr::node` and `IrStmt::node` variant alternative counts, and `SVPP_VERSION` (when
+/// defined) so any ABI or IR layout change automatically invalidates stale `.ircache` artifacts.
+/// @return Deterministic 64-bit structural layout fingerprint for the current build.
+[[nodiscard]] constexpr uint64_t ComputeIrCacheStructuralFingerprint() noexcept {
+  uint64_t h = 14695981039346656037ULL;
+  auto mix_u64 = [&](uint64_t v) noexcept {
+    for (uint32_t i = 0; i < 8u; ++i) {
+      h ^= (v >> (i * 8u)) & 0xFFu;
+      h *= 1099511628211ULL;
+    }
+  };
+  mix_u64(static_cast<uint64_t>(kIrCacheSchemaVersion));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::SimSignal)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::SimArray)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::LocalSlotMeta)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::IrExpr)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::IrStmt)));
+  mix_u64(static_cast<uint64_t>(kMaxHvlKind));
+  mix_u64(static_cast<uint64_t>(kMaxSysFuncKind));
+  mix_u64(static_cast<uint64_t>(std::variant_size_v<decltype(ir::IrExpr::node)>));
+  mix_u64(static_cast<uint64_t>(std::variant_size_v<decltype(ir::IrStmt::node)>));
+#ifdef SVPP_VERSION
+  constexpr std::string_view kVer = SVPP_VERSION;
+  mix_u64(static_cast<uint64_t>(kVer.size()));
+  for (const char c : kVer) {
+    h ^= static_cast<uint64_t>(static_cast<unsigned char>(c));
+    h *= 1099511628211ULL;
+  }
+#endif
+  return h;
+}
+
+/// @brief Compile-time structural layout fingerprint folded into `.ircache` digests and CLI keys.
+inline constexpr uint64_t kIrCacheLayoutFingerprint = ComputeIrCacheStructuralFingerprint();
+
 /// @brief Integrity metadata for a serialized `svpp::ir::SimDesign` binary cache.
 struct IrCacheMetadata {
-  uint32_t schema_version = 1u;    ///< Binary IR cache format version number.
+  uint32_t schema_version = kIrCacheSchemaVersion;  ///< Binary IR cache format version number.
+  uint64_t layout_fingerprint =
+      kIrCacheLayoutFingerprint;   ///< Compile-time 64-bit structural layout fingerprint.
   uint64_t payload_bytes = 0u;     ///< Size of the serialized IR payload in bytes.
   std::string content_sha256;      ///< Lowercase 64-char SHA-256 hex digest of the payload.
   std::string source_fingerprint;  ///< Caller-supplied source fingerprint stored in the cache.

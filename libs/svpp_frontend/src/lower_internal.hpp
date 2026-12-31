@@ -1650,4 +1650,18 @@ void NormalizeSvaConstructTokens(lang::PreprocessOutput& pp_out);
 /// so IEEE 1800-2023 §12.6 guarded pattern arms parse cleanly with zero line shifts.
 void NormalizeMatchesCaseGuardTokens(lang::PreprocessOutput& pp_out);
 
+/// Summary of inferred packed/string/real type attributes for a lowered `ir::IrExpr`.
+struct IrTypeSummary {
+  uint32_t w = 32u;
+  bool sgn = false;
+  bool is_str = false;
+  bool is_real = false;
+  std::optional<bool> four_state;
+};
+
+/// Infers width, signedness, string/real kind, and 4-state metadata for a lowered `ir::IrExpr`.
+[[nodiscard]] IrTypeSummary InferIrType(const ir::SimDesign& d, const ir::IrExpr& e,
+                                        const LocalFrameBuilder* fb,
+                                        ClassId current_class = ClassId::Invalid());
+
 }  // namespace svpp::frontend::detail

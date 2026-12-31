@@ -306,6 +306,7 @@ enum class SysFuncKind : uint8_t {
   kSeqTriggered,     ///< `seq.triggered` endpoint query
   kTrBegin,          ///< `$svpp_tr_begin(...)` transaction start ID
   kSampled,          ///< `$sampled(x)`
+  kSystem,           ///< `$system([cmd])` host shell command execution (IEEE 1800-2023 §20.18)
 };
 
 /// @brief Built-in system function call expression.

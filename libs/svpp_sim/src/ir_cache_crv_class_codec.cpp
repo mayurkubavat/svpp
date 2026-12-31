@@ -197,7 +197,7 @@ Result<ir::SimSignal> ReadSignal(BinReader& r, std::span<const SharedStructField
   s.is_signed = r.Bool();
   s.four_state = r.Bool();
   s.net_kind = ReadEnum<NetKind, NetKind::kTrireg>(r);
-  s.hvl_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+  s.hvl_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
   s.class_id = ClassId(r.U32());
   s.covergroup_id = ReadOptU32(r);
   s.enum_id = ReadOptU32(r);
@@ -208,7 +208,7 @@ Result<ir::SimSignal> ReadSignal(BinReader& r, std::span<const SharedStructField
   s.hvl_key_enum_id = ReadOptU32(r);
   s.hvl_elem_is_string = r.Bool();
   s.hvl_elem_is_real = r.Bool();
-  s.hvl_elem_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+  s.hvl_elem_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
   s.hvl_elem_width = r.U32();
   s.hvl_elem_signed = r.Bool();
   s.hvl_elem_four_state = r.Bool();
@@ -238,7 +238,7 @@ Result<ir::SimSignal> ReadSignal(BinReader& r, std::span<const SharedStructField
                         ReadCount(r, 65536u, "invalid signal embedded_handle_kinds count"));
   s.embedded_handle_kinds.reserve(n_ek);
   for (uint32_t i = 0; i < n_ek && r.ok; ++i) {
-    s.embedded_handle_kinds.push_back(ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r));
+    s.embedded_handle_kinds.push_back(ReadEnum<ir::HvlKind, kMaxHvlKind>(r));
   }
   const ir::OptionalU32 layout_idx = ReadOptionalU32(r);
   if (layout_idx.has_value()) {
@@ -300,7 +300,7 @@ Result<ir::LocalSlotMeta> ReadLocalMeta(BinReader& r) {
   lm.is_signed = r.Bool();
   lm.four_state = r.Bool();
   lm.is_real = r.Bool();
-  lm.hvl_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+  lm.hvl_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
   lm.class_id = ClassId(r.U32());
   lm.covergroup_id = ReadOptU32(r);
   lm.enum_id = ReadOptU32(r);
@@ -314,7 +314,7 @@ Result<ir::LocalSlotMeta> ReadLocalMeta(BinReader& r) {
   lm.hvl_key_enum_id = ReadOptU32(r);
   lm.hvl_elem_is_string = r.Bool();
   lm.hvl_elem_is_real = r.Bool();
-  lm.hvl_elem_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+  lm.hvl_elem_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
   lm.queue_capacity = r.U32();
   lm.elem_queue_capacity = r.U32();
   lm.fixed_array_size = r.U32();
@@ -332,7 +332,7 @@ Result<ir::LocalSlotMeta> ReadLocalMeta(BinReader& r) {
                         ReadCount(r, kMaxCacheElements, "invalid LocalSlotMeta handle kinds"));
   lm.embedded_handle_kinds.reserve(nehk);
   for (uint32_t i = 0; i < nehk && r.ok; ++i) {
-    lm.embedded_handle_kinds.push_back(ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r));
+    lm.embedded_handle_kinds.push_back(ReadEnum<ir::HvlKind, kMaxHvlKind>(r));
   }
   if (!r.ok) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "truncated LocalSlotMeta in IR cache"));
@@ -486,7 +486,7 @@ Result<ir::SimClassDef> ReadClassDef(BinReader& r) {
     f.is_signed = r.Bool();
     f.four_state = r.Bool();
     f.is_real = r.Bool();
-    f.hvl_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+    f.hvl_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
     f.class_id = ClassId(r.U32());
     f.enum_id = ReadOptU32(r);
     f.covergroup_id = ReadOptU32(r);
@@ -506,7 +506,7 @@ Result<ir::SimClassDef> ReadClassDef(BinReader& r) {
     f.hvl_key_class_id = ClassId(r.U32());
     f.hvl_key_enum_id = ReadOptU32(r);
     f.hvl_elem_is_string = r.Bool();
-    f.hvl_elem_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+    f.hvl_elem_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
     f.is_local = r.Bool();
     f.is_protected = r.Bool();
     f.is_const = r.Bool();
@@ -525,14 +525,14 @@ Result<ir::SimClassDef> ReadClassDef(BinReader& r) {
                           ReadCount(r, kMaxCacheElements, "invalid ClassField handle kinds"));
     f.embedded_handle_kinds.reserve(nehk);
     for (uint32_t j = 0; j < nehk && r.ok; ++j) {
-      f.embedded_handle_kinds.push_back(ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r));
+      f.embedded_handle_kinds.push_back(ReadEnum<ir::HvlKind, kMaxHvlKind>(r));
     }
     SVPP_ASSIGN_OR_RETURN(const uint32_t nud,
                           ReadCount(r, kMaxCacheElements, "invalid ClassField unpacked_dims"));
     f.unpacked_dims.reserve(nud);
     for (uint32_t j = 0; j < nud && r.ok; ++j) {
       ir::ClassFieldDim d;
-      d.kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+      d.kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
       d.fixed_size = r.U32();
       d.fixed_lo = r.I64();
       d.fixed_descending = r.Bool();

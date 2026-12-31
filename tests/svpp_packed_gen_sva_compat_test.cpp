@@ -1436,12 +1436,12 @@ endmodule
   const std::string fp = sim::ComputeSha256Hex(kSv);
   auto saved1 = sim::SaveSimDesignCache(design, cache1, fp);
   ASSERT_TRUE(saved1.has_value()) << saved1.error().message;
-  EXPECT_EQ(saved1->schema_version, 13u);
+  EXPECT_EQ(saved1->schema_version, sim::kIrCacheSchemaVersion);
 
   sim::IrCacheMetadata loaded_meta;
   auto loaded = sim::LoadSimDesignCache(cache1, fp, &loaded_meta);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
-  EXPECT_EQ(loaded_meta.schema_version, 13u);
+  EXPECT_EQ(loaded_meta.schema_version, sim::kIrCacheSchemaVersion);
   EXPECT_EQ(loaded->signal_packed_dims, design.signal_packed_dims);
   check_dims(*loaded);
 
@@ -1509,7 +1509,8 @@ TEST(SignalPackedDimsIrTest, IrCacheRejectsCorruptSignalPackedDims) {
   };
   auto write_v10 = [&](const std::vector<uint8_t>& payload) {
     std::vector<uint8_t> digest_in;
-    push_u32(digest_in, 13u);
+    push_u32(digest_in, sim::kIrCacheSchemaVersion);
+    push_u64(digest_in, sim::kIrCacheLayoutFingerprint);
     push_str(digest_in, fp);
     digest_in.insert(digest_in.end(), payload.begin(), payload.end());
     const std::string hex = sim::ComputeSha256Hex(digest_in);
@@ -1521,8 +1522,8 @@ TEST(SignalPackedDimsIrTest, IrCacheRejectsCorruptSignalPackedDims) {
     for (size_t i = 0; i < 32u; ++i) {
       digest[i] = static_cast<uint8_t>((nib(hex[i * 2u]) << 4u) | nib(hex[i * 2u + 1u]));
     }
-    std::vector<uint8_t> bytes = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
-    push_u32(bytes, 13u);
+    std::vector<uint8_t> bytes = {'S', 'V', 'I', 'R', 0x02, 0x00, 0x00, 0x00};
+    push_u32(bytes, sim::kIrCacheSchemaVersion);
     push_u64(bytes, static_cast<uint64_t>(payload.size()));
     bytes.insert(bytes.end(), digest.begin(), digest.end());
     push_str(bytes, fp);

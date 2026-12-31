@@ -17,9 +17,13 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <sstream>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <sys/wait.h>
+#endif
 
 #include "kernel_internal.hpp"
 
@@ -452,6 +456,33 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalSysFuncExpr(const ir::SimDesign& design,
     }
     case ir::SysFuncKind::kTrBegin:
       return EvalTrBeginSysFunc(design, state, node, locals, now, rec_depth);
+    case ir::SysFuncKind::kSystem: {
+      int rc = 0;
+      if (node.args.empty() || node.args[0] == nullptr) {
+        rc = std::system(nullptr);
+      } else {
+        const EvalVal av = EvalExpr(design, state, *node.args[0], locals, now, rec_depth + 1);
+        if (ShouldHaltExecution()) {
+          return scalar(Logic4::FromI64(32, -1, true));
+        }
+        const std::string cmd = av.is_string ? av.str : detail::UnpackBitsToString(av.logic);
+        const int raw = std::system(cmd.c_str());
+#ifndef _WIN32
+        if (raw < 0) {
+          rc = -1;
+        } else if (WIFEXITED(raw)) {
+          rc = WEXITSTATUS(raw);
+        } else if (WIFSIGNALED(raw)) {
+          rc = 128 + WTERMSIG(raw);
+        } else {
+          rc = -1;
+        }
+#else
+        rc = raw;
+#endif
+      }
+      return scalar(Logic4::FromI64(32, rc, true));
+    }
     case ir::SysFuncKind::kRealtime:
     case ir::SysFuncKind::kItor:
     case ir::SysFuncKind::kRtoi:

@@ -356,13 +356,13 @@ endmodule
 
   auto saved = sim::SaveSimDesignCache(*compiled.design, cache_path, "packed_slice_v5_fp");
   ASSERT_TRUE(saved.has_value()) << saved.error().message;
-  EXPECT_EQ(saved->schema_version, 13u);
+  EXPECT_EQ(saved->schema_version, sim::kIrCacheSchemaVersion);
 
   sim::IrCacheMetadata loaded_meta;
   auto loaded = sim::LoadSimDesignCache(cache_path, "packed_slice_v5_fp", &loaded_meta);
   std::filesystem::remove(cache_path, ec);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
-  EXPECT_EQ(loaded_meta.schema_version, 13u);
+  EXPECT_EQ(loaded_meta.schema_version, sim::kIrCacheSchemaVersion);
 
   sim::Kernel cached_kernel(*loaded);
   auto cached_res = cached_kernel.Run();
@@ -832,7 +832,7 @@ endmodule
   std::filesystem::remove(cache_path, ec);
   auto saved = sim::SaveSimDesignCache(*compiled.design, cache_path, "two_state_v12_fp");
   ASSERT_TRUE(saved.has_value()) << saved.error().message;
-  EXPECT_EQ(saved->schema_version, 13u);
+  EXPECT_EQ(saved->schema_version, sim::kIrCacheSchemaVersion);
 
   auto loaded = sim::LoadSimDesignCache(cache_path, "two_state_v12_fp");
   std::filesystem::remove(cache_path, ec);

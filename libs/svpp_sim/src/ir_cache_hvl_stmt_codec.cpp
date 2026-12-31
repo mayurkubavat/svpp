@@ -374,7 +374,7 @@ Result<ir::IrStmtPtr> ReadHvlStmt(BinReader& r, ir::IrStmtPtr st, uint8_t tag) {
       am.kind = ReadEnum<ir::ArrayMethodKind, ir::ArrayMethodKind::kShuffle>(r);
       am.fixed_array = ArrayId(r.U32());
       SVPP_ASSIGN_OR_RETURN(am.collection_expr, ReadExpr(r));
-      am.collection_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+      am.collection_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
       am.elem_width = r.U32();
       am.elem_signed = r.Bool();
       am.elem_is_string = r.Bool();

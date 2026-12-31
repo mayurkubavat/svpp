@@ -13,6 +13,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -29,8 +30,7 @@ namespace {
 
 using namespace ir_cache_detail;
 
-constexpr std::array<uint8_t, 8> kIrCacheMagic = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
-constexpr uint32_t kIrCacheSchemaVersion = 13u;
+constexpr std::array<uint8_t, 8> kIrCacheMagic = {'S', 'V', 'I', 'R', 0x02, 0x00, 0x00, 0x00};
 
 template <typename Vec, typename Fn>
 Status ReadResultVec(BinReader& r, Vec& out, const char* err, Fn&& fn) {
@@ -172,10 +172,12 @@ std::array<uint8_t, 32> Sha256Raw(std::span<const uint8_t> data) noexcept {
   return st.Final();
 }
 
-std::array<uint8_t, 32> ComputeCacheDigest(uint32_t schema, std::string_view src_fp,
+std::array<uint8_t, 32> ComputeCacheDigest(uint32_t schema, uint64_t layout_fp,
+                                           std::string_view src_fp,
                                            std::span<const uint8_t> payload) noexcept {
   BinWriter prefix;
   prefix.U32(schema);
+  prefix.U64(layout_fp);
   prefix.Str(src_fp);
   Sha256State st;
   st.Init();
@@ -546,7 +548,7 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     a.elem_four_state = r.Bool();
     a.net_kind = ReadEnum<NetKind, NetKind::kTrireg>(r);
     a.elem_is_real = r.Bool();
-    a.hvl_elem_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+    a.hvl_elem_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
     SVPP_ASSIGN_OR_RETURN(const uint32_t nd, ReadCount(r, 64u, "invalid array dims count"));
     a.dims.reserve(nd);
     for (uint32_t j = 0; j < nd && r.ok; ++j) {
@@ -610,8 +612,7 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     std::string k = r.Str();
     d.covergroup_by_name.emplace(std::move(k), r.U32());
   }
-  SVPP_RETURN_IF_ERROR(
-      ReadResultVec(r, d.clockings, "invalid clockings count", ReadClockingBlock));
+  SVPP_RETURN_IF_ERROR(ReadResultVec(r, d.clockings, "invalid clockings count", ReadClockingBlock));
   SVPP_RETURN_IF_ERROR(
       ReadResultVec(r, d.subprograms, "invalid subprograms count", ReadSubprogram));
   SVPP_ASSIGN_OR_RETURN(const uint32_t nex,
@@ -668,7 +669,8 @@ Result<IrCacheMetadata> SaveSimDesignCache(const ir::SimDesign& design,
   SVPP_RETURN_IF_ERROR(SerializeDesignPayload(design, payload));
   const std::string src_fp =
       source_fingerprint.empty() ? ComputeSha256Hex(payload.buf) : std::string(source_fingerprint);
-  const auto digest = ComputeCacheDigest(kIrCacheSchemaVersion, src_fp, payload.buf);
+  const auto digest =
+      ComputeCacheDigest(kIrCacheSchemaVersion, kIrCacheLayoutFingerprint, src_fp, payload.buf);
   const std::string digest_hex = BytesToHex(digest);
 
   BinWriter hdr_buf;
@@ -678,27 +680,10 @@ Result<IrCacheMetadata> SaveSimDesignCache(const ir::SimDesign& design,
   hdr_buf.buf.insert(hdr_buf.buf.end(), digest.begin(), digest.end());
   hdr_buf.Str(src_fp);
 
-  if (path.has_parent_path()) {
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-  }
-  std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
-  if (!ofs.is_open()) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("failed to open IR cache '{}'", path.string())));
-  }
-  ofs.write(reinterpret_cast<const char*>(hdr_buf.buf.data()),
-            static_cast<std::streamsize>(hdr_buf.buf.size()));
-  if (!payload.buf.empty()) {
-    ofs.write(reinterpret_cast<const char*>(payload.buf.data()),
-              static_cast<std::streamsize>(payload.buf.size()));
-  }
-  if (!ofs.good()) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("failed writing IR cache '{}'", path.string())));
-  }
+  SVPP_RETURN_IF_ERROR(WriteIrCacheFileAtomic(path, hdr_buf.buf, payload.buf));
   return IrCacheMetadata{
       .schema_version = kIrCacheSchemaVersion,
+      .layout_fingerprint = kIrCacheLayoutFingerprint,
       .payload_bytes = payload.buf.size(),
       .content_sha256 = digest_hex,
       .source_fingerprint = src_fp,
@@ -750,14 +735,18 @@ Result<ir::SimDesign> LoadSimDesignCache(const std::filesystem::path& path,
   }
   const std::span<const uint8_t> payload_span(raw.data() + hdr.pos,
                                               static_cast<size_t>(payload_len));
-  if (ComputeCacheDigest(schema, src_fp, payload_span) != stored_digest) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache SHA-256 integrity check failed"));
+  if (ComputeCacheDigest(schema, kIrCacheLayoutFingerprint, src_fp, payload_span) !=
+      stored_digest) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo,
+                    "IR cache SHA-256 integrity or structural layout fingerprint mismatch"));
   }
   BinReader payload_reader{.data = payload_span, .pos = 0u, .ok = true};
   SVPP_ASSIGN_OR_RETURN(ir::SimDesign design, DeserializeDesignPayload(payload_reader));
   if (out_meta != nullptr) {
     *out_meta = IrCacheMetadata{
         .schema_version = schema,
+        .layout_fingerprint = kIrCacheLayoutFingerprint,
         .payload_bytes = payload_len,
         .content_sha256 = BytesToHex(stored_digest),
         .source_fingerprint = src_fp,

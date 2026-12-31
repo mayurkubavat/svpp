@@ -1130,6 +1130,35 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   uint64_t sync_loop_iters = 0;
   uint64_t prng_state = 0x9E3779B97F4A7C15ULL;
 
+  struct SvCallFrame {
+    std::string_view subprogram;
+    SourceLoc call_loc = SourceLoc::Unknown();
+  };
+  static constexpr size_t kMaxSvCallStackDepth = 64u;
+  std::vector<SvCallFrame> sv_call_stack_;
+
+  struct ScopedSvCallFrame {
+    std::vector<SvCallFrame>& stack;
+    bool pushed = false;
+    ScopedSvCallFrame(std::vector<SvCallFrame>& s, std::string_view name, SourceLoc loc) noexcept
+        : stack(s) {
+      if (stack.size() < kMaxSvCallStackDepth) {
+        stack.push_back(SvCallFrame{.subprogram = name, .call_loc = loc});
+        pushed = true;
+      }
+    }
+    ~ScopedSvCallFrame() noexcept {
+      if (pushed && !stack.empty()) {
+        stack.pop_back();
+      }
+    }
+    ScopedSvCallFrame(const ScopedSvCallFrame&) = delete;
+    ScopedSvCallFrame& operator=(const ScopedSvCallFrame&) = delete;
+  };
+
+  [[nodiscard]] std::string FormatSvCallStack(const ir::SimDesign& design) const;
+  void AttachSvCallStackIfNeeded(const ir::SimDesign& design, Error& err) const;
+
   // Interactive debugger & breakpoint state (`debug_control.cpp`).
   DebugController debugger;
   std::optional<StopEvent> pending_stop;
@@ -1545,10 +1574,11 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     ir::FuncCallIrExpr call;
     std::vector<ir::HvlKind> arg_hvl_kinds;
   };
-  MarshaledSubprogramCall BuildMarshaledSubprogramCall(
-      const ir::SimDesign& design, const StateBuffer& state, uint32_t sub_id,
-      const std::vector<ir::IrExprPtr>& raw_args, const std::vector<Logic4>& caller_locals,
-      uint64_t now, uint32_t rec_depth);
+  MarshaledSubprogramCall BuildMarshaledSubprogramCall(const ir::SimDesign& design,
+                                                       const StateBuffer& state, uint32_t sub_id,
+                                                       const std::vector<ir::IrExprPtr>& raw_args,
+                                                       const std::vector<Logic4>& caller_locals,
+                                                       uint64_t now, uint32_t rec_depth);
 
   // HVL & OOP runtime (`kernel_hvl*.cpp`, `hvl_builtins.cpp`, `kernel_crv_cov*.cpp`)
   EvalVal EvalHvlNew(const ir::SimDesign& design, const StateBuffer& state,

@@ -1,5 +1,5 @@
 /// @file cli_ir_cache.cpp
-/// @brief Direct-CLI binary `.ircache` v7 key computation, atomic persistence, load/save
+/// @brief Direct-CLI binary `.ircache` key computation, atomic persistence, load/save
 ///        orchestration, JSON telemetry annotation, and CLI flag parsing (`apps/svpp`).
 
 #include "cli_ir_cache.hpp"
@@ -7,14 +7,7 @@
 #include <fmt/format.h>
 #include <yyjson.h>
 
-#ifdef _WIN32
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
-
 #include <algorithm>
-#include <atomic>
 #include <cctype>
 #include <cstdlib>
 #include <fstream>
@@ -308,6 +301,7 @@ svpp::Result<std::string> ComputeDirectCliIrCacheKey(const ParsedInputs& in) {
   key_buf.reserve(4096u);
   AppendStr(key_buf, "svpp.cli.ir_cache.key/v1");
   AppendU32(key_buf, kCliIrCacheSchemaVersion);
+  AppendU64(key_buf, svpp::sim::kIrCacheLayoutFingerprint);
 
   std::vector<std::filesystem::path> norm_incdirs;
   norm_incdirs.reserve(in.comp_opts.include_dirs.size());
@@ -453,40 +447,7 @@ svpp::Result<svpp::sim::IrCacheMetadata> SaveSimDesignCacheAtomic(
     const svpp::ir::SimDesign& design, const std::filesystem::path& cache_path,
     std::string_view source_fingerprint) {
   SVPP_RETURN_IF_ERROR(svpp::base::EnsureParentDir(cache_path));
-  static std::atomic<uint64_t> tmp_seq{0u};
-  const uint64_t seq = tmp_seq.fetch_add(1u, std::memory_order_relaxed);
-#ifdef _WIN32
-  const auto pid = static_cast<uint64_t>(::_getpid());
-#else
-  const auto pid = static_cast<uint64_t>(::getpid());
-#endif
-  std::filesystem::path tmp_path = cache_path;
-  tmp_path += fmt::format(".tmp.{}.{}", pid, seq);
-
-  auto saved = svpp::sim::SaveSimDesignCache(design, tmp_path, source_fingerprint);
-  if (!saved.has_value()) {
-    std::error_code rm_ec;
-    std::filesystem::remove(tmp_path, rm_ec);
-    return std::unexpected(std::move(saved).error());
-  }
-  std::error_code ec;
-  std::filesystem::rename(tmp_path, cache_path, ec);
-#ifdef _WIN32
-  if (ec) {
-    std::error_code rm_ec;
-    std::filesystem::remove(cache_path, rm_ec);
-    ec.clear();
-    std::filesystem::rename(tmp_path, cache_path, ec);
-  }
-#endif
-  if (ec) {
-    std::error_code rm_ec;
-    std::filesystem::remove(tmp_path, rm_ec);
-    return std::unexpected(svpp::Error::Make(
-        svpp::ErrorCode::kIo, fmt::format("failed atomically installing IR cache '{}': {}",
-                                          cache_path.string(), ec.message())));
-  }
-  return *saved;
+  return svpp::sim::SaveSimDesignCache(design, cache_path, source_fingerprint);
 }
 
 void EmitIrCacheVerboseNote(const CliIrCacheReport& report, const ParsedInputs& in,

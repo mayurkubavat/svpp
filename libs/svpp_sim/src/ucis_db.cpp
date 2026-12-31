@@ -23,13 +23,16 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <map>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
 #include "svpp/base/text_util.hpp"
+#include "svpp/sim/kernel.hpp"
 #include "ucis_internal.hpp"
 
 namespace svpp::sim {
@@ -200,6 +203,121 @@ void RecomputeFunctionalCoverageSummaries(CoverageReport& report) {
   report.total_coverage_pct = total_wtot > 0.0 ? (total_wsum / total_wtot) : 0.0;
 }
 
+void RecomputeAssertionCoverageSummary(UnifiedCoverageDb& db) {
+  AssertionCovSummary sum;
+  sum.total_assertions = db.assertions.size();
+  for (const AssertionCovItem& a : db.assertions) {
+    sum.total_attempts += a.attempts;
+    sum.total_passes += a.pass_count;
+    sum.total_vacuous += a.vacuous_count;
+    sum.total_fails += a.fail_count;
+    sum.total_covers += a.cover_count;
+    const bool covered = (a.cover_count > 0u || a.pass_count > 0u);
+    if (covered) {
+      ++sum.covered_assertions;
+    }
+  }
+  sum.pct = sum.total_assertions > 0u ? (100.0 * static_cast<double>(sum.covered_assertions) /
+                                         static_cast<double>(sum.total_assertions))
+                                      : 0.0;
+  db.assertion_summary = sum;
+}
+
+void PopulateAssertionCoverageFromStats(UnifiedCoverageDb& db,
+                                        std::span<const AssertionStats> stats) {
+  std::map<std::tuple<std::string, std::string, bool>, AssertionCovItem> agg;
+  for (const AssertionStats& st : stats) {
+    const auto key = std::make_tuple(st.label, st.kind, st.is_concurrent);
+    auto& item = agg[key];
+    if (item.label.empty() && item.kind.empty()) {
+      item.label = st.label;
+      item.kind = st.kind;
+      item.is_concurrent = st.is_concurrent;
+    }
+    item.attempts += st.attempts;
+    item.pass_count += st.nonvacuous_pass_count;
+    item.vacuous_count += st.vacuous_pass_count;
+    item.fail_count += st.fail_count;
+    item.cover_count += st.cover_count;
+    item.disabled_count += st.disabled_count;
+    item.killed_count += st.killed_count;
+  }
+  db.assertions.clear();
+  db.assertions.reserve(agg.size());
+  for (auto& [k, item] : agg) {
+    (void)k;
+    db.assertions.push_back(std::move(item));
+  }
+  RecomputeAssertionCoverageSummary(db);
+}
+
+std::string FormatAssertionCoverageUcisFragment(std::span<const AssertionCovItem> assertions) {
+  if (assertions.empty()) {
+    return {};
+  }
+  std::ostringstream oss;
+  oss << "    <assertionCoverage>\n";
+  for (const AssertionCovItem& a : assertions) {
+    oss << "      <assertion name=\"" << base::EscapeXml(a.label) << "\" kind=\""
+        << base::EscapeXml(a.kind) << "\" concurrent=\"" << (a.is_concurrent ? "true" : "false")
+        << "\">\n"
+        << R"(        <assertionBin name="attempts" coverageCount=")" << a.attempts << "\"/>\n"
+        << R"(        <assertionBin name="pass" coverageCount=")" << a.pass_count << "\"/>\n"
+        << R"(        <assertionBin name="vacuous" coverageCount=")" << a.vacuous_count << "\"/>\n"
+        << R"(        <assertionBin name="fail" coverageCount=")" << a.fail_count << "\"/>\n"
+        << R"(        <assertionBin name="cover" coverageCount=")" << a.cover_count << "\"/>\n"
+        << R"(        <assertionBin name="disabled" coverageCount=")" << a.disabled_count
+        << "\"/>\n"
+        << R"(        <assertionBin name="killed" coverageCount=")" << a.killed_count << "\"/>\n"
+        << "      </assertion>\n";
+  }
+  oss << "    </assertionCoverage>\n";
+  return oss.str();
+}
+
+std::string FormatAssertionCoverageSummaryText(const UnifiedCoverageDb& db) {
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(2);
+  oss << "==================== SVA Assertion Coverage Summary ====================\n";
+  oss << fmt::format("{:<24} {:<8} {:>8} {:>8} {:>8} {:>8} {:>8}\n", "Assertion", "Kind",
+                     "Attempts", "Pass", "Vacuous", "Fail", "Cover");
+  oss << "------------------------------------------------------------------------\n";
+  for (const AssertionCovItem& a : db.assertions) {
+    oss << fmt::format("{:<24} {:<8} {:>8} {:>8} {:>8} {:>8} {:>8}\n", a.label, a.kind, a.attempts,
+                       a.pass_count, a.vacuous_count, a.fail_count, a.cover_count);
+  }
+  oss << "------------------------------------------------------------------------\n";
+  oss << fmt::format("Covered: {}/{} ({:.2f}%)\n", db.assertion_summary.covered_assertions,
+                     db.assertion_summary.total_assertions, db.assertion_summary.pct);
+  oss << "========================================================================\n";
+  return oss.str();
+}
+
+std::string FormatAssertionCoverageJson(const UnifiedCoverageDb& db) {
+  std::ostringstream oss;
+  oss << std::fixed << std::setprecision(4);
+  const AssertionCovSummary& s = db.assertion_summary;
+  oss << R"({"summary":{"covered":)" << s.covered_assertions << R"(,"total":)" << s.total_assertions
+      << R"(,"attempts":)" << s.total_attempts << R"(,"passes":)" << s.total_passes
+      << R"(,"vacuous":)" << s.total_vacuous << R"(,"fails":)" << s.total_fails << R"(,"covers":)"
+      << s.total_covers << R"(,"pct":)" << s.pct << R"(},"assertions":[)";
+  for (size_t i = 0; i < db.assertions.size(); ++i) {
+    if (i > 0u) {
+      oss << ',';
+    }
+    const AssertionCovItem& a = db.assertions[i];
+    oss << R"({"label":")" << base::EscapeJson(a.label) << R"(","kind":")"
+        << base::EscapeJson(a.kind) << R"(","is_concurrent":)"
+        << (a.is_concurrent ? "true" : "false") << R"(,"attempts":)" << a.attempts
+        << R"(,"pass_count":)" << a.pass_count << R"(,"vacuous_count":)" << a.vacuous_count
+        << R"(,"fail_count":)" << a.fail_count << R"(,"cover_count":)" << a.cover_count
+        << R"(,"disabled_count":)" << a.disabled_count << R"(,"killed_count":)" << a.killed_count
+        << '}';
+  }
+  oss << "]}";
+  return oss.str();
+}
+
 Result<UnifiedCoverageDb> ReadUnifiedUcisXml(std::string_view path) {
   std::ifstream in{std::string(path)};
   if (!in.is_open()) {
@@ -257,6 +375,7 @@ Result<UnifiedCoverageDb> ReadUnifiedUcisXml(std::string_view path) {
 
   RecomputeFunctionalCoverageSummaries(db.functional);
   RecomputeCodeCoverageSummaries(db.code);
+  RecomputeAssertionCoverageSummary(db);
   return db;
 }
 
@@ -267,11 +386,12 @@ Status WriteUnifiedUcisXml(const UnifiedCoverageDb& db, std::string_view path) {
   SVPP_RETURN_IF_ERROR(WriteCodeCoverageUcisXml(
       db.code, path, db.functional.covergroups.empty() ? nullptr : &db.functional));
 
-  if (db.applied_exclusions.empty() && db.merged_tests.size() <= 1u && db.test_name.empty()) {
+  if (db.applied_exclusions.empty() && db.merged_tests.size() <= 1u && db.test_name.empty() &&
+      db.assertions.empty()) {
     return OkStatus();
   }
 
-  // Splice merged history nodes & exclusion audit block cleanly inside `</ucis:UCIS>`.
+  // Splice SVA assertion coverage, merged history nodes & exclusion audit block cleanly.
   std::ifstream in{std::string(path)};
   if (!in.is_open()) {
     return std::unexpected(
@@ -281,6 +401,18 @@ Status WriteUnifiedUcisXml(const UnifiedCoverageDb& db, std::string_view path) {
   buf << in.rdbuf();
   in.close();
   std::string xml = buf.str();
+
+  if (!db.assertions.empty()) {
+    const std::string sva_frag = FormatAssertionCoverageUcisFragment(db.assertions);
+    const size_t inst_close = xml.rfind("  </instanceCoverages>");
+    if (inst_close != std::string::npos) {
+      xml.insert(inst_close, sva_frag);
+    } else if (const size_t close_pos = xml.rfind("</ucis:UCIS>"); close_pos != std::string::npos) {
+      xml.insert(close_pos,
+                 "  <instanceCoverages name=\"svpp_assertions\" instanceId=\"999998\">\n" +
+                     sva_frag + "  </instanceCoverages>\n");
+    }
+  }
 
   std::ostringstream extra;
   if (db.merged_tests.size() > 1u) {

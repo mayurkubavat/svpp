@@ -29,6 +29,12 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
     procs[pid.Index()].resume_pending = true;
     return OkStatus();
   }
+  const ProcessId saved_proc = current_proc_;
+  struct ScopedCurrentProc {
+    ProcessId& cur;
+    ProcessId prev;
+    ~ScopedCurrentProc() noexcept { cur = prev; }
+  } proc_guard{current_proc_, saved_proc};
   current_proc_ = pid;
   mut_state_for_calls_ = &state;
   const ScopedTemplateContext tmpl_guard(*this,
@@ -131,6 +137,10 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
           st = std::unexpected(*runtime_error);
         }
         if (!st.has_value()) {
+          AttachSvCallStackIfNeeded(design, st.error());
+          if (runtime_error.has_value()) {
+            AttachSvCallStackIfNeeded(design, *runtime_error);
+          }
           clear_call_ctx();
           return st;
         }
@@ -324,7 +334,15 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
       }
 
       case ExecFrame::Kind::kDpiTaskResume: {
-        SVPP_RETURN_IF_ERROR(StepDpiTaskResumeFrame(design, state, pid, now));
+        Status st = StepDpiTaskResumeFrame(design, state, pid, now);
+        if (!st.has_value()) {
+          AttachSvCallStackIfNeeded(design, st.error());
+          if (runtime_error.has_value()) {
+            AttachSvCallStackIfNeeded(design, *runtime_error);
+          }
+          clear_call_ctx();
+          return st;
+        }
         continue;
       }
     }
@@ -332,6 +350,7 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
   }
 
   if (runtime_error.has_value()) {
+    AttachSvCallStackIfNeeded(design, *runtime_error);
     clear_call_ctx();
     return std::unexpected(*runtime_error);
   }
@@ -599,9 +618,8 @@ ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(
   for (size_t i = 0u; i < args.size(); ++i) {
     const ir::IrExprPtr& a = args[i];
     if (a == nullptr) {
-      call.args.push_back(std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(32u, true)},
-                     .loc = SourceLoc::Unknown()}));
+      call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ConstExpr{.value = Logic4::Zero(32u, true)}, .loc = SourceLoc::Unknown()}));
       continue;
     }
     const ir::SubprogramArgMeta* am = (i < sub.args.size()) ? &sub.args[i] : nullptr;
@@ -628,8 +646,8 @@ ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(
         const ArrayId ra = ResolveActiveArray(ar->array);
         if (ra.IsValid() && ra.Index() < design.arrays.size() &&
             ar->indices.size() < design.arrays[ra.Index()].dims.size()) {
-          Logic4 h = MarshalFixedArrayToContainer(design, state, *ar, *lm, locals, now,
-                                                  rec_depth + 1u);
+          Logic4 h =
+              MarshalFixedArrayToContainer(design, state, *ar, *lm, locals, now, rec_depth + 1u);
           current_this_ = saved_this;
           call.args.push_back(std::make_unique<ir::IrExpr>(
               ir::IrExpr{.node = ir::ConstExpr{.value = std::move(h)}, .loc = a->loc}));
@@ -654,18 +672,17 @@ ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(
     } else if (am != nullptr && am->dir != ir::ArgDir::kRef && lm != nullptr &&
                (lm->hvl_kind == ir::HvlKind::kAssocArray || lm->hvl_kind == ir::HvlKind::kQueue ||
                 lm->hvl_kind == ir::HvlKind::kDynArray)) {
-      Logic4 converted = CloneContainerIfNeeded(lm->hvl_kind, arg_hk, av.logic, lm->queue_capacity,
-                                                detail::FixedArrayBoundsOf(*lm), 0u,
-                                                lm->hvl_elem_four_state);
+      Logic4 converted =
+          CloneContainerIfNeeded(lm->hvl_kind, arg_hk, av.logic, lm->queue_capacity,
+                                 detail::FixedArrayBoundsOf(*lm), 0u, lm->hvl_elem_four_state);
       call.args.push_back(std::make_unique<ir::IrExpr>(
           ir::IrExpr{.node = ir::ConstExpr{.value = std::move(converted)}, .loc = a->loc}));
       if (ShouldHaltExecution()) {
         break;
       }
     } else {
-      call.args.push_back(std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::ConstExpr{.value = av.logic, .is_real = av.is_real},
-                     .loc = a->loc}));
+      call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::ConstExpr{.value = av.logic, .is_real = av.is_real}, .loc = a->loc}));
     }
   }
   return call;

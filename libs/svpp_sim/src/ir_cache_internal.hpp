@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -21,11 +22,15 @@
 #include "svpp/base/error.hpp"
 #include "svpp/base/logic4.hpp"
 #include "svpp/ir/design.hpp"
+#include "svpp/sim/ir_cache_codegen.hpp"
 
 namespace svpp::sim::ir_cache_detail {
 
 inline constexpr size_t kMaxCacheElements = 1'000'000u;
 inline constexpr uint32_t kMaxCacheDepth = 256u;
+using svpp::sim::kMaxHvlKind;
+using svpp::sim::kMaxSysFuncKind;
+inline constexpr uint8_t kMaxHvlKindRaw = static_cast<uint8_t>(kMaxHvlKind);
 
 struct BinWriter {
   std::vector<uint8_t> buf;
@@ -342,6 +347,8 @@ Result<ir::ProcessTemplate> ReadProcessTemplate(BinReader& r);
 Status WriteProcess(BinWriter& w, const ir::SimProcess& p);
 Result<ir::SimProcess> ReadProcess(BinReader& r);
 Status ValidateDeserializedTemplateSlots(const ir::SimDesign& d);
+Status WriteIrCacheFileAtomic(const std::filesystem::path& path, std::span<const uint8_t> header,
+                              std::span<const uint8_t> payload);
 
 // Signal, Local, Enum, Class & Clocking codecs (`ir_cache_crv_class_codec.cpp`)
 using SharedStructFields = std::shared_ptr<const std::vector<ir::StructFieldInfo>>;

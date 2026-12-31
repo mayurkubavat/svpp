@@ -814,13 +814,13 @@ TEST(SvppSchedForceProgramTest, DepositIrCacheRoundTrip_PreservesFlagAndAlwaysFf
 
   auto saved = svpp::sim::SaveSimDesignCache(*orig, cache_path, fp);
   ASSERT_TRUE(saved.has_value()) << saved.error().Format();
-  EXPECT_EQ(saved->schema_version, 13u);
+  EXPECT_EQ(saved->schema_version, svpp::sim::kIrCacheSchemaVersion);
 
   svpp::sim::IrCacheMetadata loaded_meta;
   auto loaded = svpp::sim::LoadSimDesignCache(cache_path, fp, &loaded_meta);
   std::filesystem::remove(cache_path, ec);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
-  EXPECT_EQ(loaded_meta.schema_version, 13u);
+  EXPECT_EQ(loaded_meta.schema_version, svpp::sim::kIrCacheSchemaVersion);
 
   uint32_t deposit_assigns = 0u;
   uint32_t normal_assigns = 0u;

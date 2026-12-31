@@ -5,11 +5,15 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <span>
 #include <string>
 #include <vector>
 
+#include "svpp/base/text_util.hpp"
 #include "svpp/dpi/dpi.hpp"
 #include "svpp/frontend/lower.hpp"
 #include "svpp/frontend/separate_compile.hpp"
@@ -800,6 +804,59 @@ endmodule
   auto r2 = k2.Run();
   ASSERT_TRUE(r2.has_value());
   EXPECT_EQ(r2->stdout_text, "VPI_INCR val=13\n");
+}
+
+TEST(SvppSeparateCompileCkptTest, CheckpointRejectsOversizedPayloadAndCorruptChecksum) {
+  ScopedTempDir tmp("ckpt_bounds_neg");
+  const auto oversized_ckpt = tmp.dir / "oversized_payload.ckpt";
+
+  auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
+    for (uint32_t i = 0; i < 4u; ++i) {
+      b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
+    }
+  };
+  auto push_u64 = [](std::vector<uint8_t>& b, uint64_t v) {
+    for (uint32_t i = 0; i < 8u; ++i) {
+      b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
+    }
+  };
+
+  constexpr std::array<uint8_t, 16> kMagic = {
+      'S', 'V', 'P', 'P', '_', 'C', 'K', 'P', 'T', '_', 'V', '1', 0, 0, 0, 0,
+  };
+  const std::string json_hdr = R"({"schema":"svpp.checkpoint/1","version":6})";
+  std::vector<uint8_t> raw(kMagic.begin(), kMagic.end());
+  push_u32(raw, 6u);
+  push_u32(raw, static_cast<uint32_t>(json_hdr.size()));
+  raw.insert(raw.end(), json_hdr.begin(), json_hdr.end());
+  // Claim a payload larger than the 4 GiB cap while keeping the file tiny and checksum-valid.
+  push_u64(raw, (4ULL * 1024ULL * 1024ULL * 1024ULL) + 1ULL);
+  const uint64_t checksum = base::Fnv1a64(std::span<const uint8_t>(raw));
+  push_u64(raw, checksum);
+
+  {
+    std::ofstream ofs(oversized_ckpt, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    ASSERT_TRUE(ofs.good());
+  }
+
+  auto res = InspectCheckpoint(oversized_ckpt);
+  ASSERT_FALSE(res.has_value());
+  EXPECT_EQ(res.error().code, ErrorCode::kIo);
+
+  // Flip a byte to verify checksum integrity check remains active.
+  raw[20] ^= 0xFFu;
+  const auto corrupt_ckpt = tmp.dir / "corrupt_checksum.ckpt";
+  {
+    std::ofstream ofs(corrupt_ckpt, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    ASSERT_TRUE(ofs.good());
+  }
+  auto corrupt_res = InspectCheckpoint(corrupt_ckpt);
+  ASSERT_FALSE(corrupt_res.has_value());
+  EXPECT_EQ(corrupt_res.error().code, ErrorCode::kIo);
 }
 
 }  // namespace

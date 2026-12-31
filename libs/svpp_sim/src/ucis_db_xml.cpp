@@ -419,8 +419,89 @@ void ParseUcisInstanceCoverages(const XmlElem& inst_node,
         }
         db.code.fsms.push_back(std::move(fi));
       }
+    } else if (ch.name == "assertionCoverage") {
+      for (const XmlElem* asrt : ch.Children("assertion")) {
+        AssertionCovItem item;
+        item.label = asrt->Attr("name");
+        item.kind = asrt->Attr("kind", "assert");
+        item.is_concurrent = ParseBoolAttr(asrt->Attr("concurrent"), false);
+        for (const XmlElem* bin : asrt->Children("assertionBin")) {
+          const std::string bname = bin->Attr("name");
+          uint64_t cnt = ParseU64(bin->Attr("coverageCount"), 0u);
+          if (const XmlElem* c = bin->Child("contents");
+              c != nullptr && bin->Attr("coverageCount").empty()) {
+            cnt = ParseU64(c->Attr("coverageCount"), 0u);
+          }
+          if (bname == "attempts") {
+            item.attempts += cnt;
+          } else if (bname == "pass") {
+            item.pass_count += cnt;
+          } else if (bname == "vacuous") {
+            item.vacuous_count += cnt;
+          } else if (bname == "fail") {
+            item.fail_count += cnt;
+          } else if (bname == "cover") {
+            item.cover_count += cnt;
+          } else if (bname == "disabled") {
+            item.disabled_count += cnt;
+          } else if (bname == "killed") {
+            item.killed_count += cnt;
+          }
+        }
+        db.assertions.push_back(std::move(item));
+      }
     } else if (ch.name == "covergroupCoverage") {
-      for (const XmlElem* cg : ch.Children("cgInstance")) {
+      const auto cg_instances = ch.Children("cgInstance");
+      if (cg_instances.empty() && !ch.Children("coverpoint").empty()) {
+        // Flat `<covergroupCoverage name="..."><coverpoint name="..."><bin name="..."
+        // count="..."/>` emitted by `--lp-ucis` PST coverage.
+        CovergroupSummary cgs;
+        cgs.inst_name = ch.Attr("name");
+        cgs.type_name = ch.Attr("alias");
+        if (cgs.type_name.empty()) {
+          cgs.type_name = cgs.inst_name;
+        }
+        for (const XmlElem* cp : ch.Children("coverpoint")) {
+          CoverpointSummary cps;
+          cps.name = cp->Attr("name");
+          uint32_t cp_al = 1u;
+          if (const XmlElem* opts = cp->Child("options")) {
+            cps.weight = static_cast<uint32_t>(ParseU64(opts->Attr("weight"), 1u));
+            cp_al = static_cast<uint32_t>(ParseU64(opts->Attr("at_least"), 1u));
+          }
+          for (const XmlElem* bn : cp->Children("bin")) {
+            CoverageBinSummary bs;
+            bs.name = bn->Attr("name");
+            bs.at_least = cp_al;
+            const std::string btype = bn->Attr("type");
+            bs.is_ignore = (btype == "ignore");
+            bs.is_illegal = (btype == "illegal");
+            bs.excluded = ParseBoolAttr(bn->Attr("excluded"), false);
+            bs.hits = ParseU64(bn->Attr("count"), 0u);
+            cps.bins.push_back(std::move(bs));
+          }
+          for (const XmlElem* bn : cp->Children("coverpointBin")) {
+            CoverageBinSummary bs;
+            bs.name = bn->Attr("name");
+            bs.at_least = cp_al;
+            const std::string btype = bn->Attr("type");
+            bs.is_ignore = (btype == "ignore");
+            bs.is_illegal = (btype == "illegal");
+            bs.excluded = ParseBoolAttr(bn->Attr("excluded"), false);
+            uint64_t total_hits = ParseU64(bn->Attr("count"), 0u);
+            for (const XmlElem* rn : bn->Children("range")) {
+              if (const XmlElem* stat = rn->Child("contents")) {
+                total_hits += ParseU64(stat->Attr("coverageCount"), 0u);
+              }
+            }
+            bs.hits = total_hits;
+            cps.bins.push_back(std::move(bs));
+          }
+          cgs.coverpoints.push_back(std::move(cps));
+        }
+        db.functional.covergroups.push_back(std::move(cgs));
+      }
+      for (const XmlElem* cg : cg_instances) {
         CovergroupSummary cgs;
         cgs.inst_name = cg->Attr("name");
         cgs.type_name = cg->Attr("alias");

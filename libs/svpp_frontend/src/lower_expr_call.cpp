@@ -123,6 +123,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
       sf.kind = ir::SysFuncKind::kUrandom;
     else if (cid->name == "$urandom_range")
       sf.kind = ir::SysFuncKind::kUrandomRange;
+    else if (cid->name == "$system")
+      sf.kind = ir::SysFuncKind::kSystem;
     else if (const auto rnm_k = TryClassifyRnmSysFunc(cid->name); rnm_k.has_value())
       sf.kind = *rnm_k;
     else

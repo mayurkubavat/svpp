@@ -986,14 +986,14 @@ endmodule
       std::filesystem::temp_directory_path() / "svpp_struct_iso_v11.svir";
   auto saved = svpp::sim::SaveSimDesignCache(*design, cache_path, src_fp);
   ASSERT_TRUE(saved.has_value()) << saved.error().Format();
-  EXPECT_EQ(saved->schema_version, 13u);
+  EXPECT_EQ(saved->schema_version, svpp::sim::kIrCacheSchemaVersion);
 
   svpp::sim::IrCacheMetadata loaded_meta;
   auto reloaded = svpp::sim::LoadSimDesignCache(cache_path, src_fp, &loaded_meta);
   std::error_code ec;
   std::filesystem::remove(cache_path, ec);
   ASSERT_TRUE(reloaded.has_value()) << reloaded.error().Format();
-  EXPECT_EQ(loaded_meta.schema_version, 13u);
+  EXPECT_EQ(loaded_meta.schema_version, svpp::sim::kIrCacheSchemaVersion);
 
   for (const svpp::ir::SimDesign* d : {&*design, &*reloaded}) {
     RunOptions opts;

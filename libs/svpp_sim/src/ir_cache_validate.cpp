@@ -6,7 +6,17 @@
 /// @brief Exhaustive post-deserialization bounds and tag validation for `.ircache` v8
 ///        `ProcessTemplate` tables, tagged signal/array slots, processes, and subprograms.
 
+#include <fmt/format.h>
+
+#ifdef _WIN32
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
+
 #include <algorithm>
+#include <atomic>
+#include <fstream>
 #include <unordered_set>
 
 #include "ir_cache_internal.hpp"
@@ -514,7 +524,13 @@ struct TemplateSlotValidator {
 }  // namespace
 
 Status ValidateDeserializedTemplateSlots(const ir::SimDesign& d) {
+  auto valid_hvl = [](ir::HvlKind k) noexcept { return static_cast<uint8_t>(k) <= kMaxHvlKindRaw; };
   for (const ir::SimSignal& s : d.signals) {
+    if (!valid_hvl(s.hvl_kind) || !valid_hvl(s.hvl_elem_kind) ||
+        !std::ranges::all_of(s.embedded_handle_kinds, valid_hvl)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "signal HvlKind out of range in IR cache"));
+    }
     if (s.embedded_handle_kinds.size() > s.embedded_handle_offsets.size()) {
       return std::unexpected(
           Error::Make(ErrorCode::kIo, "signal embedded_handle_kinds exceeds offsets in IR cache"));
@@ -525,6 +541,12 @@ Status ValidateDeserializedTemplateSlots(const ir::SimDesign& d) {
         return std::unexpected(
             Error::Make(ErrorCode::kIo, "signal embedded_handle_offset out of bounds in IR cache"));
       }
+    }
+  }
+  for (const ir::SimArray& a : d.arrays) {
+    if (!valid_hvl(a.hvl_elem_kind)) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "array hvl_elem_kind out of range in IR cache"));
     }
   }
   for (const ir::SimScope& sc : d.scopes) {
@@ -704,6 +726,65 @@ Status ValidateDeserializedTemplateSlots(const ir::SimDesign& d) {
       return std::unexpected(
           Error::Make(ErrorCode::kIo, "out-of-bounds ID in array_bridges table"));
     }
+  }
+  return OkStatus();
+}
+
+Status WriteIrCacheFileAtomic(const std::filesystem::path& path, std::span<const uint8_t> header,
+                              std::span<const uint8_t> payload) {
+  if (path.has_parent_path()) {
+    std::error_code dir_ec;
+    std::filesystem::create_directories(path.parent_path(), dir_ec);
+  }
+  static std::atomic<uint64_t> tmp_seq{0u};
+  const uint64_t seq = tmp_seq.fetch_add(1u, std::memory_order_relaxed);
+#ifdef _WIN32
+  const auto pid = static_cast<uint64_t>(::_getpid());
+#else
+  const auto pid = static_cast<uint64_t>(::getpid());
+#endif
+  std::filesystem::path tmp_path = path;
+  tmp_path += fmt::format(".tmp.{}.{}", pid, seq);
+  {
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open()) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kIo, fmt::format("failed to open IR cache '{}'", tmp_path.string())));
+    }
+    if (!header.empty()) {
+      ofs.write(reinterpret_cast<const char*>(header.data()),
+                static_cast<std::streamsize>(header.size()));
+    }
+    if (!payload.empty()) {
+      ofs.write(reinterpret_cast<const char*>(payload.data()),
+                static_cast<std::streamsize>(payload.size()));
+    }
+    ofs.flush();
+    const bool write_ok = ofs.good();
+    ofs.close();
+    if (!write_ok || ofs.fail()) {
+      std::error_code rm_ec;
+      std::filesystem::remove(tmp_path, rm_ec);
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, fmt::format("failed writing IR cache '{}'", path.string())));
+    }
+  }
+  std::error_code rename_ec;
+  std::filesystem::rename(tmp_path, path, rename_ec);
+#ifdef _WIN32
+  if (rename_ec) {
+    std::error_code rm_ec;
+    std::filesystem::remove(path, rm_ec);
+    rename_ec.clear();
+    std::filesystem::rename(tmp_path, path, rename_ec);
+  }
+#endif
+  if (rename_ec) {
+    std::error_code rm_ec;
+    std::filesystem::remove(tmp_path, rm_ec);
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, fmt::format("failed atomically installing IR cache '{}': {}",
+                                                path.string(), rename_ec.message())));
   }
   return OkStatus();
 }

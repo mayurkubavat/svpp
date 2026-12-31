@@ -40,9 +40,9 @@ struct ScopedDepth {
 
 template <typename Impl>
 [[nodiscard]] std::optional<uint32_t> EvalArrayPrefixLinear(
-    Impl& self, const ir::SimDesign& design, const StateBuffer& state,
-    const ir::SimArray& arr, const std::vector<ir::IrExprPtr>& idx_exprs,
-    const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth) {
+    Impl& self, const ir::SimDesign& design, const StateBuffer& state, const ir::SimArray& arr,
+    const std::vector<ir::IrExprPtr>& idx_exprs, const std::vector<Logic4>& locals, uint64_t now,
+    uint32_t rec_depth) {
   uint32_t linear = 0u;
   for (size_t d = 0u; d < idx_exprs.size(); ++d) {
     if (idx_exprs[d] == nullptr) {
@@ -72,7 +72,7 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
                        uint64_t now, uint32_t rec_depth, bool switch_scope,
                        std::optional<ObjectId> callee_this,
                        std::span<const ir::HvlKind> override_arg_hvl_kinds = {},
-                       bool args_pre_marshaled = false) {
+                       bool args_pre_marshaled = false, SourceLoc call_loc = SourceLoc::Unknown()) {
   const ir::SimSubprogram& sub = design.subprograms[sub_id];
   ScopedDepth depth_guard{self.sync_call_depth};
   flocs.reserve(sub.locals.size());
@@ -81,7 +81,8 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
   }
   for (size_t i = 0u; i < sub.args.size() && i < args.size(); ++i) {
     const ir::SubprogramArgMeta& am = sub.args[i];
-    if (!Impl::NeedsArgumentValue(am.dir, *args[i])) continue;
+    if (!Impl::NeedsArgumentValue(am.dir, *args[i]))
+      continue;
     const uint32_t slot = am.local_slot;
     const bool valid_slot = (slot < sub.locals.size() && slot < flocs.size());
     const ir::HvlKind shk = valid_slot ? sub.locals[slot].hvl_kind : ir::HvlKind::kNone;
@@ -102,8 +103,10 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
     }
     const auto av =
         self.EvalExpr(design, state, *args[i], caller_locals, now, rec_depth + 1u, am.width);
-    if (self.ShouldHaltExecution()) return false;
-    if (slot >= flocs.size()) continue;
+    if (self.ShouldHaltExecution())
+      return false;
+    if (slot >= flocs.size())
+      continue;
     if (shk == ir::HvlKind::kString) {
       flocs[slot] = Logic4::FromU64(64, self.InternLocalString(av.str), false);
     } else if (am.dir != ir::ArgDir::kRef &&
@@ -113,12 +116,11 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
           (i < override_arg_hvl_kinds.size() && override_arg_hvl_kinds[i] != ir::HvlKind::kNone)
               ? override_arg_hvl_kinds[i]
               : self.ResolveReceiverHvlKind(design, av, *args[i]);
-      flocs[slot] = args_pre_marshaled
-                        ? av.logic
-                        : self.CloneContainerIfNeeded(shk, src_hk, av.logic,
-                                                      sub.locals[slot].queue_capacity,
-                                                      detail::FixedArrayBoundsOf(sub.locals[slot]),
-                                                      0u, sub.locals[slot].hvl_elem_four_state);
+      flocs[slot] = args_pre_marshaled ? av.logic
+                                       : self.CloneContainerIfNeeded(
+                                             shk, src_hk, av.logic, sub.locals[slot].queue_capacity,
+                                             detail::FixedArrayBoundsOf(sub.locals[slot]), 0u,
+                                             sub.locals[slot].hvl_elem_four_state);
     } else if (am.is_real) {
       flocs[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(Impl::EvalValAsDouble(av)), false);
     } else {
@@ -164,6 +166,8 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
   }
   self.active_ref_bindings_ = ref_bindings.empty() ? nullptr : &ref_bindings;
   {
+    const typename Impl::ScopedSvCallFrame frame_guard(self.sv_call_stack_, sub.full_path,
+                                                       call_loc.IsKnown() ? call_loc : sub.loc);
     const typename Impl::ScopedTemplateContext tmpl_guard(self, std::span<const SignalId>{},
                                                           std::span<const ArrayId>{});
     for (const ir::IrStmtPtr& st : sub.body) {
@@ -172,6 +176,9 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
       if (returned || self.ShouldHaltExecution()) {
         break;
       }
+    }
+    if (self.runtime_error.has_value()) {
+      self.AttachSvCallStackIfNeeded(design, *self.runtime_error);
     }
   }
   if (!shared_cells.empty()) {
@@ -293,10 +300,10 @@ Logic4 Kernel::Impl::MarshalFixedArrayToContainer(const ir::SimDesign& design,
       }
     } else {
       const auto bounds = is_outer ? detail::FixedArrayBoundsOf(slot_meta) : std::nullopt;
-      const uint32_t h = hvl_heap.AllocDynArray(
-          is_leaf ? elem_w : 64u, is_leaf ? elem_sg : false, false, 0u, is_leaf && elem_4s,
-          bounds ? bounds->first : 0, bounds ? bounds->second : false, is_h, offs, elem_cap, ek,
-          ekinds);
+      const uint32_t h =
+          hvl_heap.AllocDynArray(is_leaf ? elem_w : 64u, is_leaf ? elem_sg : false, false, 0u,
+                                 is_leaf && elem_4s, bounds ? bounds->first : 0,
+                                 bounds ? bounds->second : false, is_h, offs, elem_cap, ek, ekinds);
       if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
         da->elems = std::move(vals);
         return h;
@@ -455,13 +462,12 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             if (lv != nullptr && !is_ref_slot) {
               const ir::LocalSlotMeta* lm =
                   lv->slot < sub.locals.size() ? &sub.locals[lv->slot] : nullptr;
-              WriteLocalLval(
-                  *lv,
-                  CloneContainerIfNeeded(
-                      ir::HvlKind::kQueue, ir::HvlKind::kQueue, qh, lm ? lm->queue_capacity : 0u,
-                      std::nullopt, 0u,
-                      lm ? std::optional<bool>(lm->hvl_elem_four_state) : std::nullopt),
-                  locals, design, state, now, rec_depth);
+              WriteLocalLval(*lv,
+                             CloneContainerIfNeeded(
+                                 ir::HvlKind::kQueue, ir::HvlKind::kQueue, qh,
+                                 lm ? lm->queue_capacity : 0u, std::nullopt, 0u,
+                                 lm ? std::optional<bool>(lm->hvl_elem_four_state) : std::nullopt),
+                             locals, design, state, now, rec_depth);
             } else if (mut_state_for_calls_ != nullptr) {
               CommitBlockingLvalue(design, *mut_state_for_calls_, node.lhs, qh, locals, now,
                                    current_proc_, std::nullopt, ir::HvlKind::kQueue);
@@ -644,7 +650,7 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             std::vector<Logic4> nlocs;
             (void)RunSyncSubprogram(*this, design, state, node.subprogram_id, node.args,
                                     node.arg_lvals, locals, &locals, nlocs, now, rec_depth, false,
-                                    std::nullopt);
+                                    std::nullopt, {}, false, stmt.loc);
           }
         } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
           EmitStdout(FormatDisplay(design, state, node, locals, now));

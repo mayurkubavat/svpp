@@ -413,6 +413,51 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
   return out;
 }
 
+std::string Kernel::Impl::FormatSvCallStack(const ir::SimDesign& design) const {
+  std::vector<SvCallFrame> frames;
+  if (current_proc_.IsValid() && current_proc_.Index() < procs.size() &&
+      procs[current_proc_.Index()].lifecycle == ProcLifecycle::kRunning) {
+    for (const ExecFrame& f : procs[current_proc_.Index()].frames) {
+      if (f.kind == ExecFrame::Kind::kTaskCall && f.subprogram_id < design.subprograms.size()) {
+        const ir::SimSubprogram& sub = design.subprograms[f.subprogram_id];
+        frames.push_back(SvCallFrame{.subprogram = sub.full_path, .call_loc = sub.loc});
+      }
+    }
+  }
+  for (const SvCallFrame& sf : sv_call_stack_) {
+    frames.push_back(sf);
+  }
+  if (frames.empty()) {
+    return {};
+  }
+  std::string out = "SV call stack:\n";
+  const size_t limit = std::min<size_t>(frames.size(), kMaxSvCallStackDepth);
+  for (size_t i = 0u; i < limit; ++i) {
+    const SvCallFrame& fr = frames[frames.size() - 1u - i];
+    std::string loc_str;
+    if (fr.call_loc.IsKnown() && fr.call_loc.file > 0u && fr.call_loc.file <= design.files.size()) {
+      loc_str = fmt::format(" ({}:{})", design.files[fr.call_loc.file - 1u].path, fr.call_loc.line);
+    }
+    out += fmt::format("  #{} {}{}\n", i, fr.subprogram, loc_str);
+  }
+  return out;
+}
+
+void Kernel::Impl::AttachSvCallStackIfNeeded(const ir::SimDesign& design, Error& err) const {
+  if (err.code != ErrorCode::kRuntime || err.message.find("SV call stack:") != std::string::npos) {
+    return;
+  }
+  std::string stack = FormatSvCallStack(design);
+  if (stack.empty()) {
+    return;
+  }
+  while (!stack.empty() && stack.back() == '\n') {
+    stack.pop_back();
+  }
+  err.message += "\n";
+  err.message += stack;
+}
+
 std::string Kernel::Impl::FormatDisplay(const ir::SimDesign& design, const StateBuffer& state,
                                         const ir::DisplayIrStmt& ds,
                                         const std::vector<Logic4>& locals, uint64_t now) {
@@ -420,7 +465,17 @@ std::string Kernel::Impl::FormatDisplay(const ir::SimDesign& design, const State
   if (ds.kind != ir::DisplayKind::kWrite) {
     out.push_back('\n');
   }
+  if (ds.kind == ir::DisplayKind::kFatal) {
+    const std::string stack = FormatSvCallStack(design);
+    if (!stack.empty()) {
+      out += stack;
+    }
+  }
   return out;
+}
+
+std::span<const AssertionStats> Kernel::GetAssertionStats() const noexcept {
+  return impl_->assertion_stats;
 }
 
 }  // namespace svpp::sim

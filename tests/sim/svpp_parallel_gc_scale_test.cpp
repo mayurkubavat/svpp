@@ -1072,11 +1072,11 @@ endmodule
   const auto cache_path = tmp.dir / "gc_s16.ircache";
   auto saved_meta = SaveSimDesignCache(*compiled, cache_path, "gc_s16_fp");
   ASSERT_TRUE(saved_meta.has_value()) << saved_meta.error().Format();
-  EXPECT_EQ(saved_meta->schema_version, 13u);
+  EXPECT_EQ(saved_meta->schema_version, kIrCacheSchemaVersion);
   IrCacheMetadata loaded_meta;
   auto loaded = LoadSimDesignCache(cache_path, "gc_s16_fp", &loaded_meta);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
-  EXPECT_EQ(loaded_meta.schema_version, 13u);
+  EXPECT_EQ(loaded_meta.schema_version, kIrCacheSchemaVersion);
   verify_run(*loaded, "ircache_roundtrip");
 }
 

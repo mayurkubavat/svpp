@@ -101,7 +101,7 @@ Result<std::unique_ptr<ir::FormatPrintInfo>> ReadFormatPrintInfo(BinReader& r) {
   fp->tag_width = r.U32();
   fp->enum_id = ReadOptU32(r);
   fp->array_id = ArrayId(r.U32());
-  fp->hvl_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+  fp->hvl_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
   fp->elem_is_string = r.Bool();
   fp->elem_is_real = r.Bool();
   fp->elem_enum_id = ReadOptU32(r);
@@ -183,7 +183,7 @@ Result<ir::IrLvalue> ReadHvlLvalue(BinReader& r, ir::IrLvalue lv, uint8_t tag) {
       hi.handle_sig = SignalId(r.U32());
       hi.local_slot = ReadOptU32(r);
       SVPP_ASSIGN_OR_RETURN(hi.handle_expr, ReadExpr(r));
-      hi.kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+      hi.kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
       hi.elem_is_real = r.Bool();
       SVPP_ASSIGN_OR_RETURN(hi.key_expr, ReadExpr(r));
       SVPP_ASSIGN_OR_RETURN(hi.slice, ReadSliceTarget(r));
@@ -221,7 +221,7 @@ Result<ir::IrLvalue> ReadHvlLvalue(BinReader& r, ir::IrLvalue lv, uint8_t tag) {
           it.lval = std::make_unique<ir::IrLvalue>(std::move(sub_lv));
         }
         it.fixed_array = ArrayId(r.U32());
-        it.hvl_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+        it.hvl_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
         it.elem_width = r.U32();
         it.elem_signed = r.Bool();
         it.elem_is_string = r.Bool();
@@ -503,7 +503,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
   switch (tag) {
     case 17u: {
       ir::HvlNewIrExpr hn;
-      hn.kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+      hn.kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
       hn.class_id = ClassId(r.U32());
       hn.covergroup_id = ReadOptU32(r);
       hn.inst_name = r.Str();
@@ -519,7 +519,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
       hn.elem_signed = r.Bool();
       hn.elem_is_string = r.Bool();
       hn.elem_is_handle = r.Bool();
-      hn.elem_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+      hn.elem_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
       hn.elem_max_bound = r.U32();
       SVPP_ASSIGN_OR_RETURN(const uint32_t nho,
                             ReadCount(r, kMaxCacheElements, "invalid HvlNew handle offsets"));
@@ -531,7 +531,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
                             ReadCount(r, kMaxCacheElements, "invalid HvlNew handle kinds"));
       hn.elem_handle_kinds.reserve(nhk);
       for (uint32_t i = 0; i < nhk && r.ok; ++i) {
-        hn.elem_handle_kinds.push_back(ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r));
+        hn.elem_handle_kinds.push_back(ReadEnum<ir::HvlKind, kMaxHvlKind>(r));
       }
       if (r.Bool()) {
         hn.elem_default_val = r.Logic();
@@ -570,8 +570,8 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
       hi.handle_sig = SignalId(r.U32());
       hi.local_slot = ReadOptU32(r);
       SVPP_ASSIGN_OR_RETURN(hi.handle_expr, ReadExpr(r));
-      hi.kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
-      hi.elem_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+      hi.kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
+      hi.elem_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
       hi.elem_is_real = r.Bool();
       SVPP_ASSIGN_OR_RETURN(hi.key_expr, ReadExpr(r));
       e->node = std::move(hi);
@@ -641,7 +641,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
         ir::StreamIrItem it;
         SVPP_ASSIGN_OR_RETURN(it.expr, ReadExpr(r));
         it.fixed_array = ArrayId(r.U32());
-        it.hvl_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+        it.hvl_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
         it.elem_width = r.U32();
         it.elem_is_string = r.Bool();
         se.items.push_back(std::move(it));
@@ -654,7 +654,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
       am.kind = ReadEnum<ir::ArrayMethodKind, ir::ArrayMethodKind::kShuffle>(r);
       am.fixed_array = ArrayId(r.U32());
       SVPP_ASSIGN_OR_RETURN(am.collection_expr, ReadExpr(r));
-      am.collection_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+      am.collection_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
       am.elem_width = r.U32();
       am.elem_signed = r.Bool();
       am.elem_is_string = r.Bool();
@@ -667,7 +667,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
     }
     case 31u: {
       ir::CollectionLitIrExpr cl;
-      cl.kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+      cl.kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
       cl.elem_width = r.U32();
       cl.elem_signed = r.Bool();
       cl.elem_four_state = r.Bool();
@@ -676,7 +676,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
       cl.key_is_string = r.Bool();
       cl.key_width = r.U32();
       cl.key_signed = r.Bool();
-      cl.elem_kind = ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r);
+      cl.elem_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
       SVPP_ASSIGN_OR_RETURN(const uint32_t nho, ReadCount(r, kMaxCacheElements,
                                                           "invalid CollectionLit handle offsets"));
       cl.elem_handle_offsets.reserve(nho);
@@ -687,7 +687,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
                             ReadCount(r, kMaxCacheElements, "invalid CollectionLit handle kinds"));
       cl.elem_handle_kinds.reserve(nhk);
       for (uint32_t i = 0; i < nhk && r.ok; ++i) {
-        cl.elem_handle_kinds.push_back(ReadEnum<ir::HvlKind, ir::HvlKind::kFixedArrayRef>(r));
+        cl.elem_handle_kinds.push_back(ReadEnum<ir::HvlKind, kMaxHvlKind>(r));
       }
       SVPP_ASSIGN_OR_RETURN(const uint32_t nak,
                             ReadCount(r, kMaxCacheElements, "invalid CollectionLit assoc_keys"));
